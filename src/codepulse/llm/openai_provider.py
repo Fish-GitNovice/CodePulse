@@ -1,0 +1,191 @@
+"""OpenAI 协议适配器（Responses API）：封装 AsyncOpenAI，统一吐出事件族。
+
+要点：
+- 走 /v1/responses：input 是扁平 item 结构（serialization.build_openai_input）；
+- 事件映射：output_text.delta → TextDelta，reasoning_summary_text.delta →
+  ThinkingDelta，function_call 三兄弟 → ToolCall*，response.completed →
+  StreamEnd（带 usage）；
+- system 由调用方传入，作为 input 首条注入；
+- 错误映射为统一业务异常，取消语义放行。
+
+与 Anthropic 线的分发方式不同：Responses 的事件**自带语义类型字符串**
+（event.type 直接是 "response.output_text.delta" 这种），不需要两层分发——
+一层 if/elif 就能路由完。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import TYPE_CHECKING, Any, AsyncIterator
+
+import openai as _openai
+from openai import AsyncOpenAI
+
+from ..config import ProviderConfig
+from . import (
+    Request,
+    StreamEnd,
+    StreamEvent,
+    TextDelta,
+    ThinkingDelta,
+    ToolCallComplete,
+    ToolCallDelta,
+    ToolCallStart,
+    normalize_request,
+)
+from .errors import (
+    AuthenticationError,
+    LLMError,
+    NetworkError,
+    PromptTooLongError,
+    RateLimitError,
+    TRANSIENT_STATUS,
+    UpstreamError,
+)
+from .serialization import build_openai_input
+from .tools import build_tool_definitions, complete_tool_call
+from .validator import resolve_context_window
+
+if TYPE_CHECKING:
+    from ..conversation import Conversation
+
+
+class OpenAIProvider:
+    def __init__(self, cfg: ProviderConfig) -> None:
+        # base_url 非空时覆盖官方端点——接中转站就靠它
+        self._client = AsyncOpenAI(api_key=cfg.api_key, base_url=cfg.base_url or None)
+        self._model = cfg.model
+        self._name = cfg.name
+        self._max_output_tokens = cfg.max_output_tokens
+        self._thinking = cfg.thinking
+        self._context_window = resolve_context_window(cfg.context_window, cfg.model, cfg.protocol)
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+    @property
+    def context_window(self) -> int:
+        return self._context_window
+
+    async def stream(
+        self,
+        request: Request | "Conversation",
+        system: str = "",
+        tools: list[dict[str, Any]] | None = None,
+    ) -> AsyncIterator[StreamEvent]:
+        req = normalize_request(request, system, tools)
+        # 1. 内部消息 → Responses 扁平 item；system 插队为第一条
+        #    （Responses 没有 Anthropic 那样的顶层 system 参数）
+        input_items = build_openai_input(req.messages)
+        if req.reminder:
+            input_items.append({"role": "user", "content": req.reminder})
+
+        # 注意：Responses 的预算参数叫 max_output_tokens（Chat Completions 叫 max_tokens）
+        kwargs: dict[str, Any] = {
+            "model": self._model,
+            "input": input_items,  # type: ignore[arg-type]
+            "max_output_tokens": self._max_output_tokens,
+            "stream": True,
+        }
+        instructions = "\n\n".join(part for part in (req.system.stable, req.system.environment) if part)
+        if instructions:
+            kwargs["instructions"] = instructions
+        if req.tools:
+            kwargs["tools"] = build_tool_definitions(req.tools, "openai")
+        if self._thinking:
+            # 开启扩展思考：让 gpt-5 一类推理模型回传可读的推理摘要
+            # （reasoning_summary_text.delta → ThinkingDelta → 界面"思考过程"区）。
+            # 部分中转站不认识该参数，可在 config.yaml 里把 thinking 关掉。
+            kwargs["reasoning"] = {"summary": "auto"}
+
+        usage_in = usage_out = 0
+        cache_read = cache_write = 0
+        stop_reason = "end_turn"
+        completed = False
+        has_calls = False
+        output_items: list[dict[str, Any]] = []
+        item_call_ids: dict[str, str] = {}
+
+        try:
+            # create(stream=True) 返回 AsyncStream，逐个吐"带语义类型名"的事件
+            stream = await self._client.responses.create(**kwargs)
+            async with stream:
+                async for event in stream:
+                    etype = event.type
+                    if etype == "response.output_text.delta":
+                        yield TextDelta(text=event.delta)
+                    elif etype == "response.reasoning_summary_text.delta":
+                        yield ThinkingDelta(text=event.delta)
+                    elif etype == "response.output_item.added":
+                        if getattr(event.item, "type", None) == "function_call":
+                            item_call_ids[event.item.id] = event.item.call_id
+                            yield ToolCallStart(event.item.call_id, event.item.name)
+                    elif etype == "response.function_call_arguments.delta":
+                        yield ToolCallDelta(event.delta, item_call_ids.get(event.item_id, ""))
+                    elif etype == "response.output_item.done":
+                        output_items.append(event.item.model_dump(mode="json", exclude_none=True))
+                        if getattr(event.item, "type", None) == "function_call":
+                            has_calls = True
+                            yield complete_tool_call(event.item.call_id, event.item.name, event.item.arguments)
+                    elif etype == "response.completed":
+                        completed = True
+                        usage = event.response.usage
+                        usage_in = usage.input_tokens if usage else 0
+                        usage_out = usage.output_tokens if usage else 0
+                        details = getattr(usage, "input_tokens_details", None) if usage else None
+                        cache_read = getattr(details, "cached_tokens", 0) or 0
+                        cache_write = getattr(details, "cache_write_tokens", 0) or 0
+                        if event.response.output:
+                            output_items = [item.model_dump(mode="json", exclude_none=True) for item in event.response.output]
+                        # The response is complete even if a relay keeps the SSE connection open.
+                        break
+                    elif etype in {"response.failed", "response.incomplete", "error"}:
+                        detail = getattr(getattr(event, "response", None), "error", None)
+                        detail = detail or getattr(getattr(event, "response", None), "incomplete_details", None)
+                        text = str(detail or getattr(event, "message", ""))
+                        if any(term in text.lower().replace("_", " ") for term in ("context length", "maximum context", "prompt is too long", "too many tokens")):
+                            raise PromptTooLongError(f"OpenAI 请求超过上下文窗口：{text}")
+                        raise LLMError(f"OpenAI 响应未成功完成：{etype}；{text}")
+            if not completed:
+                raise LLMError("OpenAI 响应异常断流，未收到 response.completed")
+            stop_reason = "tool_calls" if has_calls else "end_turn"
+            yield StreamEnd(
+                stop_reason=stop_reason,
+                input_tokens=usage_in,
+                output_tokens=usage_out,
+                cache_read=cache_read,
+                cache_creation=cache_write,
+                cache_write=cache_write,
+                response_items=output_items,
+                input_includes_cache=True,
+            )
+        except asyncio.CancelledError:
+            raise  # 取消语义：让上层正常结束任务
+        except _openai.AuthenticationError as e:
+            raise AuthenticationError(f"OpenAI 认证失败：{e}") from e
+        except _openai.RateLimitError as e:
+            retry: float | None = None
+            try:
+                retry = float(e.response.headers.get("retry-after"))
+            except Exception:
+                pass
+            raise RateLimitError(f"OpenAI 限流：{e}", retry_after=retry) from e
+        except _openai.APIConnectionError as e:
+            # 本机代理死亡、DNS 失败等都归这里
+            raise NetworkError(f"OpenAI 连接失败：{e}") from e
+        except _openai.APIStatusError as e:
+            detail = str(e).lower().replace("_", " ")
+            if any(term in detail for term in ("context length", "maximum context", "prompt is too long", "too many tokens")):
+                raise PromptTooLongError(f"OpenAI 请求超过上下文窗口：{e}") from e
+            status = getattr(e, "status_code", None)
+            if status in TRANSIENT_STATUS:
+                # 500/502/503/504 这类上游故障是瞬时的：归 UpstreamError（NetworkError
+                # 的子类）让 Agent 自动重试，而不是当作终态失败。措辞只说清故障本身，
+                # 「会自动重试」由 Agent 在决定重试时补——重试耗尽后那句承诺就是假的。
+                raise UpstreamError(f"上游返回 {status}：服务暂时不可用。") from e
+            raise LLMError(f"OpenAI API 错误：{e}") from e

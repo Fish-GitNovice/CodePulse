@@ -1,0 +1,105 @@
+"""serialization 单测：三套协议格式的核心规则。"""
+
+import pytest
+
+from codepulse.llm import Message, ThinkingBlock, ToolResultBlock, ToolUseBlock
+from codepulse.llm.serialization import (
+    build_anthropic_messages,
+    build_chat_completion_messages,
+    build_openai_input,
+)
+
+
+def test_anthropic_plain_user_text():
+    out = build_anthropic_messages([Message("user", "hi")])
+    assert out == [{"role": "user", "content": "hi"}]
+
+
+def test_anthropic_merges_consecutive_user_text():
+    out = build_anthropic_messages([Message("user", "a"), Message("user", "b")])
+    assert out == [{"role": "user", "content": "a\nb"}]
+
+
+def test_anthropic_no_merge_across_assistant():
+    out = build_anthropic_messages(
+        [Message("user", "a"), Message("assistant", "b"), Message("user", "c")]
+    )
+    assert [m["role"] for m in out] == ["user", "assistant", "user"]
+
+
+def test_anthropic_no_merge_into_tool_result_user():
+    tool_msg = Message("user", "", tool_results=[ToolResultBlock("t1", "结果")])
+    out = build_anthropic_messages([tool_msg, Message("user", "追问")])
+    assert out[0]["content"][0]["type"] == "tool_result"
+    assert out[1] == {"role": "user", "content": "追问"}  # 没被合并进 tool_result 消息
+
+
+def test_anthropic_assistant_block_order_and_signature():
+    m = Message(
+        "assistant",
+        "正文",
+        tool_uses=[ToolUseBlock("t1", "read_file", {"path": "a.py"})],
+        thinking_blocks=[ThinkingBlock("想想", "sig==")],
+    )
+    out = build_anthropic_messages([m])
+    blocks = out[0]["content"]
+    assert [b["type"] for b in blocks] == ["thinking", "text", "tool_use"]
+    assert blocks[0]["signature"] == "sig=="  # 签名原样保留
+    assert blocks[2]["input"] == {"path": "a.py"}
+
+
+def test_openai_input_function_call_items():
+    m = Message(
+        "assistant",
+        "",
+        tool_uses=[ToolUseBlock("t1", "read_file", {"path": "a.py"})],
+    )
+    out = build_openai_input([m])
+    assert out == [{
+        "type": "function_call",
+        "name": "read_file",
+        "call_id": "t1",
+        "arguments": '{"path": "a.py"}',
+    }]
+
+
+def test_openai_input_function_call_output():
+    m = Message("user", "", tool_results=[ToolResultBlock("t1", "内容")])
+    out = build_openai_input([m])
+    assert out == [{"type": "function_call_output", "call_id": "t1", "output": "内容"}]
+
+
+def test_chat_completion_tool_calls_embedded():
+    m = Message(
+        "assistant",
+        "",
+        tool_uses=[ToolUseBlock("t1", "read_file", {"path": "a.py"})],
+        thinking_blocks=[ThinkingBlock("想想", "sig==")],
+    )
+    out = build_chat_completion_messages([m])
+    assert out[0]["role"] == "assistant"
+    assert out[0]["tool_calls"][0]["function"]["name"] == "read_file"
+    assert "thinking" not in out[0]  # thinking 块跳过
+
+
+def test_chat_completion_tool_result_is_tool_role():
+    m = Message("user", "", tool_results=[ToolResultBlock("t1", "内容")])
+    out = build_chat_completion_messages([m])
+    assert out == [{"role": "tool", "tool_call_id": "t1", "content": "内容"}]
+@pytest.mark.parametrize("protocol", ["anthropic", "responses", "chat"])
+def test_user_image_and_persisted_file_context(protocol):
+    from codepulse.llm import ImageBlock, Message
+    from codepulse.llm.serialization import build_anthropic_messages, build_openai_input, build_chat_completion_messages
+    message = Message("user", "看这张图", images=[ImageBlock("image/png", "YWJj", "截图.png")],
+                      attachment_context="附件中的需求")
+    builders = {"anthropic": build_anthropic_messages, "responses": build_openai_input,
+                "chat": build_chat_completion_messages}
+    content = builders[protocol]([message])[0]["content"]
+    assert "附件中的需求" in content[0]["text"]
+    if protocol == "anthropic":
+        assert content[1]["source"] == {"type": "base64", "media_type": "image/png", "data": "YWJj"}
+    elif protocol == "responses":
+        assert content[1] == {"type": "input_image", "image_url": "data:image/png;base64,YWJj"}
+    else:
+        assert content[1] == {"type": "image_url", "image_url": {"url": "data:image/png;base64,YWJj"}}
+

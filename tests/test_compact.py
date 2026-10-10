@@ -1,0 +1,63 @@
+import asyncio
+
+from codepulse.compact import ContextManager, new_session_runtime
+from codepulse.conversation import Conversation
+from codepulse.llm import Message, StreamEnd, TextDelta, ToolResultBlock, ToolUseBlock
+from codepulse.compact.layer1 import offload_and_snip
+
+
+class SummaryProvider:
+    name = "test"
+    model = "summary"
+    context_window = 200_000
+
+    def __init__(self):
+        self.requests = []
+
+    async def stream(self, request):
+        self.requests.append(request)
+        yield TextDelta("<summary>保留了任务目标和最近工具结果。</summary>")
+        yield StreamEnd()
+
+
+def test_tool_result_spill_is_utf8_safe_and_idempotent(tmp_path):
+    runtime = new_session_runtime(tmp_path)
+    content = "中文内容\n" * 20_000
+    messages = [Message(role="user", content="x", tool_results=[ToolResultBlock("call-1", content)])]
+
+    first, count = offload_and_snip(messages, runtime)
+    second, count_again = offload_and_snip(messages, runtime)
+
+    assert count == 1
+    assert count_again == 0
+    assert first[0].tool_results[0].content == second[0].tool_results[0].content
+    assert messages[0].tool_results[0].content == content
+    path = runtime.tool_results_dir / "call-1"
+    assert path.read_bytes().decode("utf-8") == content
+
+
+def test_manual_compact_keeps_recovery_and_recent_tail(tmp_path):
+    provider = SummaryProvider()
+    runtime = new_session_runtime(tmp_path)
+    conversation = Conversation()
+    # 压缩必须真的变小才会替换，所以前面要有一段可被摘要掉的历史；
+    # 只有末尾那几条短消息时 keep_start() 会退到 0，替换反而变长。
+    for index in range(20):
+        conversation.add_user(f"旧输入 {index}：" + "u" * 6000)
+    conversation.add_user("任务目标")
+    conversation.add_assistant("读取文件", [ToolUseBlock("read-1", "read_file", {"path": "missing.txt"})])
+    conversation.add_tool_results([ToolResultBlock("read-1", "读取失败")])
+    conversation.add_user("继续")
+
+    async def run():
+        manager = ContextManager(provider, runtime)
+        await manager.acompact(conversation, [{"name": "read_file", "description": "读取文件"}])
+
+    asyncio.run(run())
+    assert len(provider.requests) == 1
+    assert provider.requests[0].tools == []
+    assert "<context-summary>" in conversation.history[0].content
+    assert "当前可用工具" in conversation.history[0].content
+    assert conversation.history[-1].content == "继续"
+    # 最近一轮工具对必须完整保留，不能被摘要吃进历史里。
+    assert conversation.history[-2].tool_results[0].tool_use_id == "read-1"

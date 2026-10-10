@@ -1,0 +1,14 @@
+# MCP Server 示例。不要把真实 token 写入此文件。
+mcp_servers:
+  local_docs:
+    type: stdio
+    command: python
+    args: ["-m", "my_docs_mcp"]
+    env:
+      DOCS_TOKEN: "${DOCS_TOKEN}"
+
+  remote_service:
+    type: http
+    url: https://example.invalid/mcp
+    headers:
+      Authorization: "Bearer ${MCP_TOKEN}"

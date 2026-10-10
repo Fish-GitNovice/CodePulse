@@ -1,0 +1,115 @@
+"""流式消费与计时：把 Provider 的事件流接到界面上。
+
+consume_stream 由 app 提交为后台 asyncio task 运行；tick 由 app 的
+set_interval 驱动。两者都通过 app 对象访问状态（app.py 持有全部状态，
+这里只做"事件 → 界面"的搬运）。
+
+事件分派用 isinstance：这就是 Agent Loop 消费端的雏形——
+接入工具系统时，ToolCallComplete 分支会把事件交给工具执行器。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import aclosing
+import time
+
+from ..agent import Agent, Phase
+from ..tool import with_cwd
+from .transcript import Transcript
+from .view import assistant_block
+
+
+def tick(app) -> None:
+    """定时器回调：推进动画帧并刷新 Imagining… (Ns) 计时。"""
+    if app.stream_task is None or app.compacting:
+        return
+    app.frame_index = (app.frame_index + 1) % len(app.FRAMES)
+    app.refresh_streaming_view()
+
+
+async def consume_stream(app) -> None:
+    """消费单轮 Agent 事件；历史归 Agent 管理，UI 不再重复写入回复。"""
+    try:
+        system = app.agent_system_prompt()
+        if app.team_mgr is not None:
+            from ..team.coordinator import LEAD_PROMPT
+            system += LEAD_PROMPT
+            if app.team_mgr.list():
+                import json
+                system += "\nCurrent teams: " + json.dumps([t.snapshot() for t in app.team_mgr.list()], ensure_ascii=False)
+        if app.coordinator_mode:
+            from ..team.coordinator import SYSTEM_SUFFIX
+            system += SYSTEM_SUFFIX
+        agent = app.session_controller.create_agent(
+            app.provider,
+            app.registry,
+            system,
+            version=app.version,
+            cwd=app.effective_cwd(),
+            max_iterations=app.preferences.max_iterations,
+            permission_engine=app.permission_engine,
+            permission_prompt=app.permission_prompt,
+            on_loop_complete=app.on_loop_complete,
+            active_skills=app.active_skills,
+            hook_engine=app.hook_engine,
+            tool_filter=app.team_tool_filter,
+            agent_factory=Agent,
+        )
+        # 进入 Worktree 后，本轮所有工具调用都以副本目录为工作目录（explicit cwd，
+        # 不改进程 cwd）；没进 Worktree 时 with_cwd("") 是空操作。
+        with with_cwd(app.active_cwd):
+            async with aclosing(app.session_controller.run(agent, mode=app.turn_mode)) as stream:
+                async for event in stream:
+                    if app._session_closing:
+                        return
+                    if event.notice:
+                        app.query_one("#log", Transcript).write(assistant_block(f"[上下文] {event.notice}"))
+                    if event.compact:
+                        status = event.compact
+                        label = "自动压缩" if status.reason == "auto" else "超限恢复"
+                        if status.phase == "before":
+                            text = f"[上下文] 正在{label}（约 {status.before:,} tokens）…"
+                        elif status.phase == "after":
+                            text = f"[上下文] {label}完成：约 {status.before:,} → {status.after:,} tokens。"
+                        else:
+                            text = f"[上下文] {status.error}"
+                        app.query_one("#log", Transcript).write(assistant_block(text))
+                    if event.reset_text:
+                        app.cur_reply = ""
+                        app.refresh_streaming_view()
+                    if event.input_tokens:
+                        app.input_tokens = event.input_tokens
+                        app.total_input_tokens += event.input_tokens
+                    if event.output_tokens:
+                        app.output_tokens += event.output_tokens
+                        app.total_output_tokens += event.output_tokens
+                    if event.cache_read:
+                        app.cache_read = event.cache_read
+                    if event.cache_write:
+                        app.cache_write = event.cache_write
+                    if getattr(event, "thinking", ""):
+                        app.append_thinking(event.thinking)
+                    if event.text:
+                        app.append_reply(event.text)
+                    if event.commit:
+                        app.commit_reply()
+                    if event.tool:
+                        if event.tool.phase == Phase.END:
+                            app.finish_tool(event.tool)
+                        else:
+                            app.show_tool(event.tool)
+                    if event.err:
+                        app.finish_with_error(event.err)
+                        return
+                    if event.done:
+                        app.finish_with_success()
+                        return
+    except asyncio.CancelledError:
+        # Agent.run normally converts cancellation into a balanced terminal event.
+        # This branch covers cancellation between two event deliveries.
+        if not app._session_closing:
+            app.finish_with_success()
+    except Exception as err:  # 分类异常统一在此展示：显示错误但不退出
+        if not app._session_closing:
+            app.finish_with_error(err)

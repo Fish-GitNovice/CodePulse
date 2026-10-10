@@ -1,0 +1,47 @@
+"""Per-project background agents and teams; no UI or active-window references."""
+from __future__ import annotations
+
+import asyncio
+
+from ..agent.agent_tool import AgentTool
+from ..subagent import load_catalog
+from ..task import Manager, SendMessageTool, TaskGetTool, TaskListTool, TaskStopTool
+from ..team import TeamManager, tools
+from ..team.runtime import TeamRuntime
+
+
+class ProjectBackend:
+    def __init__(self, project, worktree_manager=None):
+        self.catalog = load_catalog(project)
+        self.tasks = Manager()
+        self.teams = TeamManager(project)
+        self.host = None
+        self._resources = []
+        self.agent_tool = AgentTool(self.catalog, self.tasks, lambda: self.host,
+                                    worktree_mgr=worktree_manager, team_mgr=self.teams)
+        self.runtime = TeamRuntime(self.teams, self.agent_tool)
+        self.agent_tools = [self.agent_tool,
+                            tools.TaskListTool(self.teams, TaskListTool(self.tasks)),
+                            tools.TaskGetTool(self.teams, TaskGetTool(self.tasks)),
+                            TaskStopTool(self.tasks),
+                            tools.SendMessageTool(self.teams, SendMessageTool(self.tasks))]
+        self.team_tools = [cls(self.teams) for cls in (
+            tools.TeamCreateTool, tools.TeamDeleteTool, tools.SpawnTeammateTool,
+            tools.ListTeamsTool, tools.TaskCreateTool, tools.TaskUpdateTool)]
+
+    async def close(self):
+        self.tasks.cancel_all()
+        await asyncio.gather(self.tasks.wait_all(), self.runtime.close(), return_exceptions=True)
+        await asyncio.gather(*(resource.close() for resource in self._resources), return_exceptions=True)
+        self._resources.clear()
+
+    async def release_resources(self, *resources):
+        resources = [resource for resource in resources if resource is not None]
+        active = any(str(task.status) == "running" for task in self.tasks.list())
+        active = active or any(member.active for team in self.teams.list() for member in team.members.values()
+                              if member.name != "lead")
+        if active:
+            self._resources.extend(resources)
+        else:
+            await asyncio.gather(*(resource.close() for resource in [*resources, *self._resources]), return_exceptions=True)
+            self._resources.clear()

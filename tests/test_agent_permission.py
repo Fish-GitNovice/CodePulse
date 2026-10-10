@@ -1,0 +1,159 @@
+import asyncio
+import json
+
+from codepulse.agent import Agent
+from codepulse.conversation import Conversation
+from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
+from codepulse.permission import PermissionEngine
+from codepulse.tool import new_default_registry
+
+
+class Provider:
+    model = name = "offline"
+
+    def __init__(self, scripts):
+        self.scripts, self.requests = scripts, []
+
+    async def stream(self, request):
+        self.requests.append(request)
+        for event in self.scripts[len(self.requests) - 1]:
+            yield event
+
+
+def collect(tmp_path, scripts, prompt=None, engine=None):
+    provider = Provider(scripts)
+    conv = Conversation()
+    conv.add_user("task")
+    agent = Agent(provider, new_default_registry(tmp_path), permission_engine=engine, permission_prompt=prompt)
+    events = asyncio.run(run(agent, conv))
+    return provider, conv, events
+
+
+async def run(agent, conv):
+    return [event async for event in agent.run(conv)]
+
+
+def test_once_prompts_again_on_same_file_and_denial_continues_loop(tmp_path):
+    requests = []
+    async def prompt(request):
+        requests.append(request)
+        return "allow_once" if len(requests) == 1 else "deny"
+    scripts = [
+        [ToolCallComplete("first", "write_file", {"path": "file", "content": "one"}), StreamEnd(stop_reason="tool_calls")],
+        [ToolCallComplete("second", "write_file", {"path": "file", "content": "two"}), StreamEnd(stop_reason="tool_calls")],
+        [TextDelta("kept the first change"), StreamEnd()],
+    ]
+    provider, conv, events = collect(tmp_path, scripts, prompt)
+    assert len(requests) == 2
+    assert (tmp_path / "file").read_text() == "one"
+    results = provider.requests[2].messages[-1].tool_results
+    assert results[0].tool_use_id == "second"
+    assert json.loads(results[0].content)["code"] == "permission_denied"
+    assert conv.history[-1].content == "kept the first change"
+    assert events[-1].done and not any(event.err for event in events)
+
+
+def test_agent_defaults_to_permissions_when_no_engine_or_prompt_supplied(tmp_path):
+    _, _, events = collect(tmp_path, [
+        [ToolCallComplete("write", "write_file", {"path": "file", "content": "x"}), StreamEnd(stop_reason="tool_calls")],
+        [TextDelta("could not write"), StreamEnd()],
+    ])
+    assert not (tmp_path / "file").exists()
+    assert next(event.tool.result for event in events if event.tool and event.tool.result).code == "permission_denied"
+
+
+def test_permanent_allow_survives_new_agent_and_retains_file_scope(tmp_path):
+    engine = PermissionEngine(tmp_path, user_dir=tmp_path / "user")
+    async def approve(request):
+        return "allow_always"
+    call = lambda ident, path: [ToolCallComplete(ident, "write_file", {"path": path, "content": "x"}), StreamEnd(stop_reason="tool_calls")]
+    collect(tmp_path, [call("first", "file"), [TextDelta("done"), StreamEnd()]], approve, engine)
+    fresh = PermissionEngine(tmp_path, user_dir=tmp_path / "user")
+    _, _, events = collect(tmp_path, [call("second", "file"), call("third", "other"), [TextDelta("done"), StreamEnd()]], engine=fresh)
+    assert (tmp_path / "file").exists() and not (tmp_path / "other").exists()
+    results = [event.tool.result for event in events if event.tool and event.tool.result]
+    assert [result.code for result in results] == ["ok", "permission_denied"]
+
+
+def test_plan_mode_hides_writes_and_rejects_model_bypassing_definitions(tmp_path):
+    provider, _, events = collect(tmp_path, [
+        [ToolCallComplete("write", "write_file", {"path": "file", "content": "x"}), StreamEnd(stop_reason="tool_calls")],
+        [TextDelta("plan only"), StreamEnd()],
+    ], engine=PermissionEngine(tmp_path, "plan", user_dir=tmp_path / "user"))
+    assert {tool["name"] for tool in provider.requests[0].tools} == {"read_file", "read_image", "glob", "grep"}
+    assert provider.requests[0].reminder
+    assert not (tmp_path / "file").exists()
+    assert next(event.tool.result for event in events if event.tool and event.tool.result).code == "plan_mode_blocked"
+
+
+def test_cancel_while_waiting_for_approval_balances_tool_history(tmp_path):
+    async def check():
+        entered = asyncio.Event()
+        async def prompt(request):
+            entered.set()
+            await asyncio.Event().wait()
+        provider = Provider([[ToolCallComplete("write", "write_file", {"path": "file", "content": "x"}), StreamEnd(stop_reason="tool_calls")]])
+        conv = Conversation()
+        conv.add_user("task")
+        task = asyncio.create_task(run(Agent(provider, new_default_registry(tmp_path), permission_prompt=prompt), conv))
+        await asyncio.wait_for(entered.wait(), 2)
+        task.cancel()
+        events = await task
+        assert events[-1].stop_reason == "cancelled"
+        result = conv.messages()[-2].tool_results[0]
+        assert result.tool_use_id == "write" and result.is_error
+        assert not (tmp_path / "file").exists()
+    asyncio.run(check())
+
+
+def test_cancel_after_successful_tool_keeps_actual_result(tmp_path):
+    async def check():
+        entered = asyncio.Event()
+        async def approve(request):
+            if request.arguments["path"] == "second.txt":
+                entered.set()
+                await asyncio.Event().wait()
+            return "allow_once"
+        provider = Provider([[
+            ToolCallComplete("first", "write_file", {"path": "first.txt", "content": "completed"}),
+            ToolCallComplete("second", "write_file", {"path": "second.txt", "content": "pending"}),
+            StreamEnd(stop_reason="tool_calls"),
+        ]])
+        conv = Conversation()
+        conv.add_user("task")
+        agent = Agent(provider, new_default_registry(tmp_path), permission_prompt=approve,
+                      permission_engine=PermissionEngine(tmp_path, user_dir=tmp_path / "user"))
+        task = asyncio.create_task(run(agent, conv))
+        await asyncio.wait_for(entered.wait(), 3)
+        task.cancel()
+        await task
+        results = {result.tool_use_id: result for message in conv.messages() for result in message.tool_results}
+        assert not results["first"].is_error
+        assert results["second"].is_error
+        assert (tmp_path / "first.txt").read_text() == "completed"
+        assert not (tmp_path / "second.txt").exists()
+    asyncio.run(check())
+
+
+def test_cancel_streamed_text_persists_recoverable_partial_reply(tmp_path):
+    from codepulse.sessions import save_session, load_session
+    async def check():
+        entered = asyncio.Event()
+        class StreamingProvider:
+            model = name = "offline"
+            async def stream(self, request):
+                yield TextDelta("已经收到的部分回复")
+                entered.set()
+                await asyncio.Event().wait()
+        conv = Conversation()
+        conv.add_user("解释任务")
+        task = asyncio.create_task(run(Agent(StreamingProvider(), new_default_registry(tmp_path)), conv))
+        await asyncio.wait_for(entered.wait(), 3)
+        task.cancel()
+        await task
+        assert conv.history[-1].content == "已经收到的部分回复"
+        assert conv.history[-1].turn_status == "cancelled"
+        save_session(str(tmp_path), "partial-stop", conv)
+        _, restored = load_session(str(tmp_path), "partial-stop")
+        assert restored.history[-1].turn_status == "cancelled"
+    asyncio.run(check())

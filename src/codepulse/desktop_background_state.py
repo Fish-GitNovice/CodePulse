@@ -1,0 +1,86 @@
+"""Read and apply the committed wallpaper without writing a stale window snapshot."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtGui import QPixmap
+
+from .desktop_wallpaper import bounded_number
+
+
+BACKGROUND_FIELDS = (
+    "background_image_path", "background_image_name", "background_fit",
+    "background_position", "background_zoom", "background_focus_x", "background_focus_y",
+)
+
+
+def read_background_state(settings) -> dict:
+    """Return canonical window attributes; the caller owns storage synchronization."""
+    def string(key, default=""):
+        raw = settings.value(key, default)
+        return default if raw is None else str(raw)
+
+    fit = string("background_fit", "fit").strip().lower()
+    position = string("background_position", "center").strip().lower()
+    return {
+        "background_image_path": string("background_image"),
+        "background_image_name": string("background_name"),
+        "background_fit": fit if fit in {"fit", "fill", "custom"} else "fit",
+        "background_position": position if position in {"top", "center", "bottom"} else "center",
+        "background_zoom": bounded_number(settings.value("background_zoom", 1.), 1., 1., 4.),
+        "background_focus_x": bounded_number(settings.value("background_focus_x", .5), .5, 0., 1.),
+        "background_focus_y": bounded_number(settings.value("background_focus_y", .5), .5, 0., 1.),
+    }
+
+
+def _signature(state: dict) -> tuple:
+    path = state["background_image_path"]
+    stamp = None
+    if path:
+        try:
+            stat = Path(path).stat()
+            stamp = (stat.st_mtime_ns, stat.st_size)
+        except (OSError, ValueError):
+            pass
+    # Stored images historically share a fixed current.png filename. Including
+    # the file stamp detects replacement even when every QSettings key is equal.
+    return (*[state[name] for name in BACKGROUND_FIELDS], stamp)
+
+
+def background_signature(settings) -> tuple:
+    """A stable value signature, including changes to a file at the same path."""
+    return _signature(read_background_state(settings))
+
+
+def apply_saved_background(window) -> bool:
+    """Apply a changed canonical wallpaper; retain the old one if the new file is invalid.
+
+    This function does not sync or mutate QSettings. Explicit removal of the
+    image key clears the image, whereas an unreadable replacement leaves all
+    previous attributes and the last valid pixmap intact.
+    """
+    state = read_background_state(window._settings)
+    signature = _signature(state)
+    if signature == getattr(window, "_saved_background_signature", None):
+        return False
+    path = state["background_image_path"]
+    if path:
+        try:
+            picture = window._read_background(path, quiet=True)
+        except (OSError, ValueError, RuntimeError):
+            return False
+        if picture.isNull():
+            return False
+    else:
+        picture = QPixmap()
+    for name, value in state.items():
+        setattr(window, name, value)
+    window._background_pixmap = picture
+    window._background_cache_key = None
+    window._saved_background_signature = signature
+    window.update()
+    for name in ("side", "main_panel", "files_panel"):
+        panel = getattr(window, name, None)
+        if panel is not None:
+            panel.update()
+    return True

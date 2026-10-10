@@ -1,0 +1,121 @@
+"""Per-process session state used by context management."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import asyncio
+from pathlib import Path
+import secrets
+import threading
+import time
+
+
+@dataclass
+class ReplacementState:
+    seen_ids: set[str] = field(default_factory=set)
+    replacements: dict[str, str] = field(default_factory=dict)
+    lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+
+
+@dataclass(frozen=True)
+class FileReadRecord:
+    path: str
+    content: str
+    read_at: float
+    read_order: int = 0
+
+
+@dataclass
+class RecoveryState:
+    files: dict[str, FileReadRecord] = field(default_factory=dict)
+    lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+    _sequence: int = field(default=0, repr=False)
+
+    def record_file(self, path: str, content: str) -> None:
+        with self.lock:
+            limit = int(5_000 * 3.5)
+            snapshot = content[:limit] + ("\n(content truncated)" if len(content) > limit else "")
+            self._sequence += 1
+            self.files[path] = FileReadRecord(path, snapshot, time.time(), self._sequence)
+            # Recovery needs only the five most recently read files.
+            while len(self.files) > 5:
+                del self.files[min(self.files, key=lambda key: self.files[key].read_order)]
+
+    def recent_files(self, limit: int = 5) -> list[FileReadRecord]:
+        with self.lock:
+            return sorted(self.files.values(), key=lambda item: item.read_order, reverse=True)[:limit]
+
+
+@dataclass
+class AutoCompactState:
+    consecutive_failures: int = 0
+    lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+
+    def failed(self) -> bool:
+        with self.lock:
+            self.consecutive_failures += 1
+            return self.consecutive_failures >= 3
+
+    def succeeded(self) -> None:
+        with self.lock:
+            self.consecutive_failures = 0
+
+    def tripped(self) -> bool:
+        with self.lock:
+            return self.consecutive_failures >= 3
+
+
+@dataclass
+class SessionRuntime:
+    root: Path
+    session_id: str
+    replacements: ReplacementState = field(default_factory=ReplacementState)
+    recovery: RecoveryState = field(default_factory=RecoveryState)
+    auto_compact: AutoCompactState = field(default_factory=AutoCompactState)
+    # Names and SOP bodies are held by the UI's ActiveSkills object; this field
+    # keeps the session runtime extensible and makes reset semantics explicit.
+    active_skills: object | None = field(default=None, repr=False)
+    compact_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    # Hook 的 prompt 动作注入的提醒文本：只在下一轮请求装配时取用，不进对话历史
+    # （与 plan reminder 同语义）。
+    pending_reminders: list[str] = field(default_factory=list, repr=False)
+    hook_engine: object | None = field(default=None, repr=False)
+    reminder_lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+
+    @property
+    def tool_results_dir(self) -> Path:
+        path = self.root / ".codepulse" / "sessions" / self.session_id / "tool-results"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def session_dir(self) -> Path:
+        return self.root / ".codepulse" / "sessions" / self.session_id
+
+    def append_reminders(self, prompts: list[str]) -> None:
+        texts = [text for text in prompts if text and text.strip()]
+        if not texts:
+            return
+        with self.reminder_lock:
+            self.pending_reminders.extend(texts)
+
+    def take_reminders(self) -> list[str]:
+        """取出并清空：reminder 只对紧接着的那次请求有效。"""
+        with self.reminder_lock:
+            texts, self.pending_reminders = self.pending_reminders, []
+        return texts
+
+    def reset_for_new_session(self) -> None:
+        """新会话清空 Hook 的会话级状态：待注入提醒与 only_once 标记。"""
+        with self.reminder_lock:
+            self.pending_reminders.clear()
+        engine = self.hook_engine
+        reset = getattr(engine, "reset_for_new_session", None)
+        if callable(reset):
+            reset()
+
+
+def new_session_runtime(root: str | Path) -> SessionRuntime:
+    from ..sessions import new_session_id
+    runtime = SessionRuntime(Path(root).resolve(), new_session_id())
+    return runtime

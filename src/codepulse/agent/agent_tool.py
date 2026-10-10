@@ -1,0 +1,409 @@
+"""统一的 Agent 工具：把「子 Agent」包装成模型可以直接调用的工具。
+
+为什么是一个工具加 `subagent_type` 参数，而不是给每个角色注册一个独立工具？
+因为角色可以动态加载——用户在 `.codepulse/agents/` 里新建一个文件，下次调用就能
+用。若每个角色都是独立工具，工具列表会随定义文件增减而变化，系统提示也要跟着
+重渲染。统一成一个工具，模型看到的工具列表始终稳定。
+
+两条路径：
+
+* 定义式（给了 `subagent_type`）——从空白对话 + 角色系统提示启动，工具集受限，
+  默认前台同步执行，跑完把最终文本当工具结果返回。
+* Fork 式（没给 `subagent_type`）——克隆父对话历史 + Fork Boilerplate，无条件
+  后台执行，结果通过 `<task-notification>` 异步回传。
+
+主 Agent 完全不需要知道调用子 Agent 和调用 read_file 有什么区别：在它看来都是
+工具。子 Agent 在独立上下文里干活，中间过程不会污染主对话。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from dataclasses import dataclass, replace
+from typing import Any, Callable
+
+from ..conversation import Conversation
+from ..hook import Engine as HookEngine
+from ..llm import Provider
+from ..permission import PermissionEngine, PermissionPrompt
+from ..permission.models import PermissionRequest
+from ..subagent import Catalog, Definition
+from ..task import Manager
+from ..tool import Registry, Result, cwd_from_ctx
+from ..tool.filter import FilterParams, apply_agent_tool_filter, background_denied_tools
+from ..worktree import Manager as WorktreeManager, random_agent_name
+from . import MAX_ITERATIONS, Agent, MaxTurnsReached
+from .agent_worktree import run_in_worktree
+from .context import current_caller
+from .fork import build_forked_messages, is_fork_context
+
+# 前台子 Agent 的等待上限：超时切后台，主 Agent 不再阻塞。
+AUTO_BACKGROUND_SECONDS = 120.0
+# 前台阶段没有消费者，事件先攒在队列里等接管，容量给大一点少丢计数。
+FOREGROUND_EVENT_QUEUE = 256
+
+
+@dataclass
+class SubAgentHost:
+    """子 Agent 需要从主程序拿到的东西。
+
+    运行时状态（对话、权限账本、文件读缓存、token 计数）由子 Agent 自己新建，
+    这里给的都是可共享的基础设施：provider、工具注册表、Hook 引擎、文件系统。
+    """
+
+    provider: Provider | None
+    registry: Registry
+    permission_engine: PermissionEngine | None = None
+    permission_prompt: PermissionPrompt | None = None
+    hook_engine: HookEngine | None = None
+    version: str = ""
+    cwd: str = ""
+    system_prompt: str = ""          # 父 Agent 渲染好的系统提示，Fork 路径要继承
+    max_iterations: int = MAX_ITERATIONS
+    # 角色定义了 model 时用它换一个 provider；没有工厂就沿用当前 provider。
+    provider_factory: Callable[[str], Provider | None] | None = None
+
+
+@dataclass
+class AgentArgs:
+    prompt: str = ""
+    description: str = ""
+    subagent_type: str = ""
+    model: str = ""
+    run_in_background: bool = False
+    name: str = ""
+    team_name: str = ""
+    isolation: str = ""
+    plan_mode_required: bool = False
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes"}
+    return bool(value)
+
+
+class AgentTool:
+    """注册到 tool.Registry 的统一 Agent 工具。"""
+
+    name = "Agent"
+    read_only = False
+    requires_permission = True
+    is_system = False
+    # 前台最多等 AUTO_BACKGROUND_SECONDS 秒，注册表的整体超时得比它宽裕。
+    timeout = AUTO_BACKGROUND_SECONDS + 30
+    parameters: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "prompt": {"type": "string", "description": "交给子 Agent 的完整任务指令，子 Agent 看不到主对话，任务要自包含"},
+            "description": {"type": "string", "description": "一句话描述这个子任务，用于界面展示"},
+            "subagent_type": {"type": "string", "description": "预定义角色名；留空走 Fork（继承当前对话上下文，后台执行）"},
+            "model": {"type": "string", "description": "模型档位覆盖：haiku / sonnet / opus / inherit；档位名会直接作为模型名交给当前 provider，端点不认识时请用 inherit"},
+            "run_in_background": {"type": "boolean", "description": "true 时立刻返回 task id，结果稍后自动回传"},
+            "name": {"type": "string", "description": "给这次启动命名，之后可以用 SendMessage 续派任务"},
+            "team_name": {"type": "string", "description": "指定团队时启动长期队员；name 必填"},
+            "isolation": {"type": "string", "enum": ["", "worktree"]},
+            "plan_mode_required": {"type": "boolean", "description": "队员先提交计划，lead 审批后才实施"},
+        },
+        "required": ["prompt", "description"],
+        "additionalProperties": False,
+    }
+
+    def __init__(
+        self,
+        catalog: Catalog,
+        task_manager: Manager,
+        host: Callable[[], SubAgentHost | None],
+        *,
+        bg_enabled: bool = True,
+        worktree_mgr: WorktreeManager | None = None,
+        team_mgr=None,
+    ) -> None:
+        self.catalog = catalog
+        self.task_manager = task_manager
+        self.host = host
+        self.bg_enabled = bg_enabled
+        # 为 None 表示当前目录不是 git 仓库根（或管理器初始化失败）：isolation 角色会明确报错。
+        self.worktree_mgr = worktree_mgr
+        self.team_mgr = team_mgr
+
+    @property
+    def description(self) -> str:
+        """把可用角色写进描述，模型才知道 subagent_type 能填什么。"""
+        names = self.catalog.names()
+        listing = "、".join(names) if names else "（当前没有自定义角色）"
+        return (
+            "启动一个独立的子 Agent 来完成子任务：它有自己的上下文、工具集和权限边界，"
+            "完成后把结果交回来，中间过程不会污染当前对话。"
+            f"可用 subagent_type：{listing}。留空则 Fork 一个继承当前对话的子 Agent（后台执行）。"
+        )
+
+    # ── 工具入口 ──────────────────────────────────────────────
+
+    async def execute(self, args: str | dict[str, Any]) -> Result:
+        try:
+            parsed = self._parse(args)
+        except ValueError as exc:
+            return Result(str(exc), True, "invalid_arguments")
+        return await self._run(parsed)
+
+    @staticmethod
+    def _parse(args: str | dict[str, Any]) -> AgentArgs:
+        if isinstance(args, str):
+            try:
+                args = json.loads(args or "{}")
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"参数不是合法 JSON：{exc}") from exc
+        if not isinstance(args, dict):
+            raise ValueError("工具参数必须是对象")
+        for key in args:
+            if key not in AgentTool.parameters["properties"]:
+                raise ValueError(f"未知参数：{key}")
+        prompt = str(args.get("prompt") or "").strip()
+        description = str(args.get("description") or "").strip()
+        if not prompt:
+            raise ValueError("prompt 不能为空：子 Agent 看不到主对话，任务必须自包含")
+        if not description:
+            raise ValueError("description 不能为空：它用于界面展示这次委派在做什么")
+        return AgentArgs(
+            prompt=prompt,
+            description=description,
+            subagent_type=str(args.get("subagent_type") or "").strip(),
+            model=str(args.get("model") or "").strip(),
+            run_in_background=_as_bool(args.get("run_in_background", False)),
+            name=str(args.get("name") or "").strip(),
+            team_name=str(args.get("team_name") or "").strip(),
+            isolation=str(args.get("isolation") or "").strip(),
+            plan_mode_required=_as_bool(args.get("plan_mode_required", False)),
+        )
+
+    async def _run(self, args: AgentArgs) -> Result:
+        blocked = self._nested_block()
+        if blocked is not None:
+            return blocked
+        if args.team_name:
+            if self.team_mgr is None or self.team_mgr.runtime is None:
+                return Result("团队执行环境未启用", True, "team_unavailable")
+            if not args.name:
+                return Result("团队队员需要 name", True, "invalid_arguments")
+            try:
+                result = await self.team_mgr.runtime.spawn(args.team_name, args.name, args.prompt, args.subagent_type or "general-purpose", args.model or "inherit", args.isolation, args.plan_mode_required)
+                return Result(json.dumps(result, ensure_ascii=False))
+            except Exception as exc:
+                return Result(str(exc), True, "team_spawn_failed")
+        host = self.host() if callable(self.host) else self.host
+        if host is None or host.provider is None:
+            return Result("模型尚未就绪，暂时无法启动子 Agent", True, "provider_unavailable")
+
+        definition = self._resolve(args)
+        if isinstance(definition, Result):
+            return definition
+        is_fork = definition.is_fork()
+        isolated = definition.isolation == "worktree"
+        if isolated and self.worktree_mgr is None:
+            return Result(
+                "该角色要求 Worktree 隔离（isolation: worktree），但当前目录不是 git 仓库根目录，"
+                "Worktree 功能不可用",
+                True,
+                "worktree_unavailable",
+            )
+        # Worktree 隔离只走前台：后台跑完的清理时机与主 Agent 的 review 会打架。
+        background = bool(definition.background or args.run_in_background or is_fork) and not isolated
+        if background and not self.bg_enabled:
+            return Result(
+                "后台子 Agent 已被配置禁用（enableSubAgentBackground: false）："
+                "Fork 与 run_in_background 都不可用，请改用 subagent_type 前台调用",
+                True,
+                "background_disabled",
+            )
+
+        allowed = apply_agent_tool_filter(
+            FilterParams(
+                all=[str(item["name"]) for item in host.registry.definitions()],
+                source=int(definition.source),
+                background=background,
+                fork=is_fork,
+                allowed=list(definition.tools),
+                disallowed=list(definition.disallowed_tools),
+            )
+        )
+        denied = background_denied_tools(background)
+        label = args.name or definition.name
+        conv, task_text = self._prepare_conversation(args, definition)
+
+        if isolated:
+            return await self._run_isolated(host, definition, args, allowed, denied, conv, label)
+        agent = self._build_child(host, definition, args, allowed, denied, is_fork, background, label)
+
+        if background:
+            task_id = await self.task_manager.launch(agent, conv, args.name, args.prompt, run_task=task_text)
+            return Result(json.dumps({"task_id": task_id, "status": "async_launched"}, ensure_ascii=False))
+        return await self._run_inline(agent, conv, task_text, args)
+
+    async def _run_isolated(
+        self,
+        host: SubAgentHost,
+        definition: Definition,
+        args: AgentArgs,
+        allowed: list[str],
+        denied: list[str],
+        conv: Conversation,
+        label: str,
+    ) -> Result:
+        """isolation: worktree：开独立工作目录 → 跑子 Agent → 按变更决定保留或清理。"""
+        manager = self.worktree_mgr
+        name = random_agent_name()
+        try:
+            worktree = await manager.create(name, "HEAD", manual=False)
+        except (ValueError, RuntimeError) as exc:
+            return Result(f"无法创建 Worktree：{exc}", True, "worktree_create_failed")
+        # 子 Agent 的工作目录设成 Worktree 路径：环境提示、Hook payload、工具解析都用它。
+        agent = self._build_child(host, definition, args, allowed, denied, False, False, label, cwd=worktree.path)
+        try:
+            text = await run_in_worktree(
+                manager,
+                name,
+                worktree,
+                agent,
+                conv,
+                args.prompt,
+                parent_cwd=cwd_from_ctx() or host.cwd,
+            )
+        except asyncio.CancelledError:
+            raise
+        except MaxTurnsReached as exc:
+            return Result(f"子 Agent 达到最大轮次仍未完成。\n{exc.final_text}".strip(), True, "max_turns")
+        except Exception as exc:
+            return Result(f"子 Agent 执行失败：{type(exc).__name__}: {exc}", True, "subagent_error")
+        return Result(text or "子 Agent 没有返回文本")
+
+    # ── 内部 ──────────────────────────────────────────────────
+
+    @staticmethod
+    def _nested_block() -> Result | None:
+        """嵌套阻断：定义式靠工具列表，Fork 式靠这里的两道闸。"""
+        caller = current_caller()
+        if caller is None:
+            return None
+        agent, conversation = caller
+        if agent.origin == "fork" or is_fork_context(conversation.messages()):
+            return Result(
+                "Fork 子 Agent 不能再启动 Agent（检测到 fork 上下文）。请把需要进一步分发的任务交回主 Agent。",
+                True,
+                "nested_agent_blocked",
+            )
+        if agent.is_subagent:
+            return Result(
+                "子 Agent 不能再启动 Agent：嵌套委派会无限放大上下文，请把任务交回主 Agent 调度。",
+                True,
+                "nested_agent_blocked",
+            )
+        return None
+
+    def _resolve(self, args: AgentArgs) -> Definition | Result:
+        if not args.subagent_type:
+            return self.catalog.fork_definition()
+        definition = self.catalog.resolve(args.subagent_type)
+        if definition is None:
+            known = "、".join(self.catalog.names()) or "（无）"
+            return Result(f"未知 subagent_type: {args.subagent_type}。可用角色：{known}", True, "unknown_subagent")
+        return definition
+
+    @staticmethod
+    def _prepare_conversation(args: AgentArgs, definition: Definition) -> tuple[Conversation, str]:
+        """返回 (子对话, 交给 run_to_completion 的任务文本)。
+
+        Fork 路径的对话里已经装好 Boilerplate + 任务，所以任务文本传空串避免重复；
+        定义式从空白对话开始，任务由 run_to_completion 注入。
+        """
+        if not definition.is_fork():
+            return Conversation(), args.prompt
+        caller = current_caller()
+        parent_messages = caller[1].messages() if caller is not None else []
+        return Conversation.from_messages(build_forked_messages(parent_messages, args.prompt)), ""
+
+    def _build_child(
+        self,
+        host: SubAgentHost,
+        definition: Definition,
+        args: AgentArgs,
+        allowed: list[str],
+        denied: list[str],
+        is_fork: bool,
+        background: bool,
+        label: str,
+        cwd: str | None = None,
+    ) -> Agent:
+        # 子 Agent 的权限账本独立：模式取角色定义，同时继承父会话已批准的授权，
+        # 免得同一个操作在主 Agent 批过一次、子 Agent 还要再问一遍。
+        engine = PermissionEngine(host.cwd or host.registry.cwd, sandbox=getattr(host.registry, "sandbox", None))
+        engine.set_mode(definition.permission_mode)
+        if host.permission_engine is not None:
+            engine.adopt_session_grants(host.permission_engine)
+        upgrader = None if background else self._upgrader(host, label)
+        return Agent(
+            self._provider_for(host, definition, args),
+            host.registry,
+            system_prompt=definition.system_prompt or host.system_prompt or None,
+            version=host.version,
+            cwd=cwd or host.cwd or None,
+            max_turns=definition.max_turns,
+            permission_engine=engine,
+            # 后台子 Agent 没有人等着回答审批，只能靠 dontAsk / bypassPermissions
+            # 或者只读工具集把活干完（spec 的默认取值就是这么设计的）。
+            approval_upgrader=upgrader,
+            hook_engine=host.hook_engine,
+            allowed_tools=allowed,
+            denied_tools=denied,
+            dont_ask=definition.dont_ask,
+            origin="fork" if is_fork else "definition",
+        )
+
+    @staticmethod
+    def _provider_for(host: SubAgentHost, definition: Definition, args: AgentArgs) -> Provider | None:
+        """调用参数优先，其次角色定义；都没有（或为 inherit）就沿用父 provider。"""
+        wanted = args.model or definition.model
+        if not wanted or wanted == "inherit" or host.provider_factory is None:
+            return host.provider
+        try:
+            return host.provider_factory(wanted) or host.provider
+        except Exception as exc:  # 换模型失败不该让整次委派失败
+            print(f"[subagent] warning: 无法为 model={wanted} 建立 provider（{exc}），沿用父 provider", file=sys.stderr)
+            return host.provider
+
+    @staticmethod
+    def _upgrader(host: SubAgentHost, label: str):
+        base = host.permission_prompt
+        if base is None:
+            return None
+
+        async def upgrade(request: PermissionRequest) -> tuple[str, bool]:
+            # 审批弹窗上标出「来自哪个子 Agent」，用户才知道这条请求的来历。
+            return await base(replace(request, reason=f"[来自 SubAgent {label}] {request.reason}")), True
+
+        return upgrade
+
+    async def _run_inline(self, agent: Agent, conv: Conversation, task_text: str, args: AgentArgs) -> Result:
+        events: asyncio.Queue = asyncio.Queue(maxsize=FOREGROUND_EVENT_QUEUE)
+        work = asyncio.create_task(agent.run_to_completion(conv, task_text, events))
+        try:
+            # shield：超时只是「不等了」，子 Agent 继续在后台跑，不重头再来。
+            text = await asyncio.wait_for(asyncio.shield(work), AUTO_BACKGROUND_SECONDS)
+        except asyncio.TimeoutError:
+            task_id = await self.task_manager.adopt_running(agent, conv, args.name, events, work)
+            return Result(json.dumps({"task_id": task_id, "status": "timed_out_to_background"}, ensure_ascii=False))
+        except asyncio.CancelledError:
+            work.cancel()
+            raise
+        except MaxTurnsReached as exc:
+            return Result(f"子 Agent 达到最大轮次仍未完成。\n{exc.final_text}".strip(), True, "max_turns")
+        except Exception as exc:
+            return Result(f"子 Agent 执行失败：{type(exc).__name__}: {exc}", True, "subagent_error")
+        return Result(text or "子 Agent 没有返回文本")
+
+
+__all__ = ["AUTO_BACKGROUND_SECONDS", "AgentArgs", "AgentTool", "FOREGROUND_EVENT_QUEUE", "SubAgentHost"]

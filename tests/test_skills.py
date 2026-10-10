@@ -1,0 +1,206 @@
+import asyncio
+import io
+import json
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from codepulse.command import Command, Registry, SkillSummary
+from codepulse.command.skills import register_skills_as_commands
+from codepulse.skills import (
+    ActiveSkills,
+    Catalog,
+    SkillSource,
+    active_to_prompt_entries,
+    catalog_to_prompt_items,
+    parse_frontmatter_and_body,
+    parse_skill_dir,
+    parse_tool_json,
+    render_body,
+)
+from codepulse.skills.install import _download, _extract, _validate_entries, _zip_links
+from codepulse.skills.types import Skill, SkillMeta, ToolSpec
+from codepulse.tool.skill_tool import SkillTool
+from codepulse.command import Kind
+from codepulse.config import ProviderConfig
+from codepulse.llm import StreamEnd, TextDelta
+from codepulse.tool import new_default_registry
+from codepulse.tui.app import InputArea, CodePulseApp
+from codepulse.tui.transcript import Transcript
+from codepulse.permission import PermissionEngine
+
+
+def write_skill(root: Path, name="demo", description="demo description", body="body", **frontmatter):
+    directory = root / name
+    directory.mkdir(parents=True, exist_ok=True)
+    values = {"name": name, "description": description, **frontmatter}
+    lines = ["---", *[f"{key}: {json.dumps(value, ensure_ascii=False) if isinstance(value, (list, dict)) else value}" for key, value in values.items()], "---", "", body]
+    (directory / "SKILL.md").write_text("\n".join(lines), encoding="utf-8")
+    return directory
+
+
+def test_parser_supports_required_shape_aliases_and_rejects_missing_file(tmp_path):
+    directory = write_skill(tmp_path, allowedTools=["read_file"], context="recent", mode="fork")
+    (directory / "tool.json").write_text(json.dumps({"tools": [{
+        "name": "inspect", "description": "inspect", "input_schema": {"type": "object"}, "command": ["python", "inspect.py"]
+    }]}), encoding="utf-8")
+    skill = parse_skill_dir(directory, SkillSource.PROJECT)
+    assert skill.meta.allowed_tools == ["read_file"]
+    assert skill.meta.fork_context == "recent" and skill.meta.is_fork()
+    assert skill.tool_specs[0].base_dir == directory.resolve()
+    assert skill.source is SkillSource.PROJECT
+    with pytest.raises(FileNotFoundError):
+        parse_skill_dir(tmp_path / "missing", SkillSource.PROJECT)
+    spec = parse_tool_json(b'{"tools": [{"name":"x","command":["python","x.py"]}]}', base_dir=tmp_path)
+    assert spec[0].base_dir == tmp_path
+
+
+def test_parser_invalid_mode_falls_back_and_frontmatter_is_strict(capsys):
+    meta, body = parse_frontmatter_and_body("---\nname: x\ndescription: y\nmode: weird\n---\nhello")
+    assert meta.mode == "inline" and body == "hello"
+    assert "未知 mode" in capsys.readouterr().err
+    with pytest.raises(ValueError):
+        parse_frontmatter_and_body("name: x")
+
+
+def test_catalog_builtin_and_project_user_precedence(tmp_path):
+    user = tmp_path / "user-skills"
+    work = tmp_path / "work"
+    write_skill(user, "commit", "user commit")
+    write_skill(work / ".codepulse" / "skills", "commit", "project commit")
+    write_skill(work / ".codepulse" / "skills", "custom", "custom skill")
+    catalog = Catalog.load(work, user_dir=user)
+    assert catalog.names() == ["commit", "custom", "review", "test"]
+    assert catalog.get("commit").meta.description == "project commit"
+    catalog.reload(work, user_dir=user)
+    assert catalog.get("custom") is not None
+
+
+def test_catalog_validation_and_prompt_adapters(tmp_path):
+    catalog = Catalog()
+    skill = Skill(SkillMeta("demo", "demo", allowed_tools=["missing"]), "body", str(tmp_path), SkillSource.PROJECT)
+    catalog.register(skill)
+    class Tools:
+        def get(self, name): return None
+    issues = catalog.validate_tools(Tools())
+    assert [(x.skill_name, x.tool_name) for x in issues] == [("demo", "missing")]
+    assert catalog_to_prompt_items(catalog)[0].name == "demo"
+    active = ActiveSkills()
+    active.activate("demo", "body")
+    active.activate("demo", "updated")
+    assert active.names() == ["demo"]
+    assert active_to_prompt_entries(active)[0].body == "updated"
+    active.clear()
+    assert active.snapshot() == []
+
+
+@pytest.mark.parametrize("body,args,expected", [
+    ("hello $ARGUMENTS", "world", "hello world"),
+    ("hello", "world", "## User Request"),
+    ("hello", "", "hello"),
+])
+def test_render_body_replaces_or_appends_arguments(body, args, expected):
+    skill = Skill(SkillMeta("demo", "demo", allowed_tools=["read_file"]), body, ".", SkillSource.PROJECT)
+    rendered = render_body(skill, args)
+    assert expected in rendered and "read_file" in rendered
+
+
+def test_skill_commands_bind_each_skill_and_protect_builtins():
+    class Runner:
+        def __init__(self): self.calls = []
+        async def execute(self, ui, name, args=""): self.calls.append((name, args))
+    reg = Registry()
+    reg.register(Command("help", "builtin", Kind.LOCAL, lambda ui, args: None))
+    runner = Runner()
+    summaries = [SkillSummary("alpha", "A", "user", "inline"), SkillSummary("beta", "B", "project", "fork"), SkillSummary("help", "shadow", "project", "inline")]
+    assert register_skills_as_commands(reg, summaries, runner) == ["alpha", "beta"]
+    async def check():
+        await reg.lookup("alpha").handler(None, "one")
+        await reg.lookup("beta").handler(None, "two")
+    asyncio.run(check())
+    assert runner.calls == [("alpha", "one"), ("beta", "two")]
+
+
+def test_skill_tool_keeps_path_commands_relative_but_resolves_bare_executables(tmp_path):
+    local = ToolSpec("local", ["./script.py"], base_dir=str(tmp_path))
+    bare = ToolSpec("bare", ["python", "script.py"], base_dir=str(tmp_path))
+    assert SkillTool(local)._argv()[0] == str((tmp_path / "script.py").resolve())
+    assert SkillTool(bare)._argv() == ["python", "script.py"]
+
+
+def test_zip_validation_and_atomic_extract_require_one_skill_root(tmp_path):
+    assert _validate_entries(["demo/SKILL.md", "demo/references/a.md"]) == "demo"
+    for names in (["../evil"], ["demo/../evil"], ["demo\\..\\evil"], ["demo/SKILL.md", "other/a"]):
+        with pytest.raises(ValueError): _validate_entries(names)
+    payload = io.BytesIO()
+    with zipfile.ZipFile(payload, "w") as archive:
+        archive.writestr("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody")
+    payload.seek(0)
+    with zipfile.ZipFile(payload) as archive:
+        target = tmp_path / "skills" / "demo"
+        _extract(archive, target)
+    assert (tmp_path / "skills" / "demo" / "SKILL.md").is_file()
+    with pytest.raises(ValueError, match="http"):
+        _download("file:///tmp/skill.zip", 1)
+    assert _zip_links(b'<a href="packs/demo.zip">download</a>', "https://example.test/skills/") == [
+        "https://example.test/skills/packs/demo.zip"
+    ]
+
+
+def test_skill_extract_rejects_excessive_entry_count_and_expanded_size(monkeypatch, tmp_path):
+    import codepulse.skills.install as installer
+
+    monkeypatch.setattr(installer, "MAX_ARCHIVE_ENTRIES", 2)
+    payload = io.BytesIO()
+    with zipfile.ZipFile(payload, "w") as archive:
+        archive.writestr("demo/SKILL.md", "metadata")
+        archive.writestr("demo/extra.md", "extra")
+        archive.writestr("demo/third.md", "third")
+    payload.seek(0)
+    with zipfile.ZipFile(payload) as archive:
+        with pytest.raises(ValueError, match="条目数"):
+            _extract(archive, tmp_path / "skills" / "demo")
+
+    monkeypatch.setattr(installer, "MAX_ARCHIVE_ENTRIES", 10)
+    monkeypatch.setattr(installer, "MAX_EXTRACTED_BYTES", 16)
+    payload = io.BytesIO()
+    with zipfile.ZipFile(payload, "w") as archive:
+        archive.writestr("demo/SKILL.md", "x" * 32)
+    payload.seek(0)
+    with zipfile.ZipFile(payload) as archive:
+        with pytest.raises(ValueError, match="解压后"):
+            _extract(archive, tmp_path / "skills" / "demo")
+    assert not (tmp_path / "skills" / "demo").exists()
+
+
+def test_skill_declared_tools_use_permission_engine():
+    engine = PermissionEngine(".")
+    engine.register_skill_tool("write_report")
+    engine.register_skill_tool("inspect_report", read_only=True)
+    assert engine.check("write_report", {"path": "report.md"}).effect == "ask"
+    assert engine.check("inspect_report", {}).code == "read_only"
+
+
+def test_tui_startup_registers_builtin_skills_and_skill_list(monkeypatch, tmp_path):
+    class Provider:
+        name = model = "offline"
+        context_window = 100_000
+        async def stream(self, request):
+            yield TextDelta("done")
+            yield StreamEnd()
+
+    monkeypatch.setattr("codepulse.tui.app.new_provider", lambda config: Provider())
+    app = CodePulseApp([ProviderConfig("offline", "openai", "unused", "offline")], new_default_registry(tmp_path), preferences_path=str(tmp_path / ".codepulse" / "settings.yaml"))
+    assert [skill.name for skill in app.skill_summaries()] == ["commit", "review", "test"]
+    assert app.cmd_registry.lookup("commit") is not None
+    async def check():
+        async with app.run_test(size=(100, 32)) as pilot:
+            app.query_one("#input", InputArea).load_text("/skill")
+            await pilot.press("enter")
+            await pilot.pause(0.2)
+            blocks = "\n".join(str(widget.render()) for widget in app.query_one("#log", Transcript).query(".transcript-block"))
+            assert "Available skills (3):" in blocks
+            assert "/commit" in blocks and "/review" in blocks and "/test" in blocks
+            assert "Type /<skill-name> to invoke a skill." in blocks
+    asyncio.run(check())

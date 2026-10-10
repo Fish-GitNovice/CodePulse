@@ -1,0 +1,151 @@
+"""Skill 执行器：inline 把渲染后的 SOP 注入主对话，fork 起子 Agent 隔离执行。
+
+inline 复用 inject_and_send——SOP 以 user 消息进入主对话历史，能看到并影响
+后续轮次。fork 新建独立 Conversation，按 fork_context 决定带多少主对话历史，
+跑完只把最终文本作为 assistant 消息回流，主对话的其余状态不受影响。
+
+fork 不再自己拼装 Agent 与循环，改为走 SubAgent 公共底座
+（`agent.launch_fork`）——与 Agent 工具的 Fork 路径共用同一段构造逻辑。
+"""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from typing import TYPE_CHECKING, Callable
+
+from ..agent.launch import ForkLaunchOpts, launch_fork
+from ..config import ProviderConfig
+from ..conversation import Conversation
+from ..compact import ContextManager, new_session_runtime
+from ..llm import Provider, new_provider
+from .active import ActiveSkills
+from .catalog import Catalog
+from .parser import fresh_body
+from .render import render_body
+from .types import Skill
+
+if TYPE_CHECKING:
+    from ..command.ui import UI
+
+FORK_RECENT_MESSAGES = 5
+
+
+class Executor:
+    def __init__(
+        self,
+        catalog: Catalog,
+        active: ActiveSkills,
+        registry,
+        config: ProviderConfig,
+        system_builder: Callable[[], str],
+        *,
+        permission_engine=None,
+        permission_prompt=None,
+        version: str = "",
+        max_iterations: int = 25,
+        provider_factory: Callable[[ProviderConfig], Provider] = new_provider,
+        ready: Callable[[], bool] | None = None,
+    ) -> None:
+        self.catalog = catalog
+        self.active = active
+        self.registry = registry
+        self.config = config
+        self.system_builder = system_builder
+        self.permission_engine = permission_engine
+        self.permission_prompt = permission_prompt
+        self.version = version
+        self.max_iterations = max_iterations
+        self._provider_factory = provider_factory
+        self._ready = ready or (lambda: True)
+
+    async def execute(self, ui: "UI", name: str, args: str = "") -> None:
+        """Slash 命令入口；LoadSkill 意图触发不走这里（它只激活，不执行）。"""
+        skill = self.catalog.get(name)
+        if skill is None:
+            ui.error(f"skill not found: {name}")
+            return
+        if not self._ready():
+            ui.error("模型尚未就绪，请稍后重试。")
+            return
+        # 热加载：每次执行重读磁盘上的 SKILL.md，改完立即生效（失败回退缓存）。
+        skill.prompt_body = fresh_body(skill)
+        rendered = render_body(skill, args)
+        if not skill.meta.is_fork():
+            ui.inject_and_send(f"/{name}", rendered)
+            return
+        await self._run_fork(ui, skill, rendered)
+
+    async def _run_fork(self, ui: "UI", skill: Skill, rendered: str) -> None:
+        ui.lock_input()
+        try:
+            conversation = Conversation()
+            context_mode = skill.meta.fork_context
+            if context_mode in {"recent", "full"}:
+                if context_mode == "full":
+                    provider = self._provider_for(skill)
+                    summary = await ContextManager(provider, new_session_runtime(ui.cwd()))._summary_once(
+                        ui.recent_messages(10_000)
+                    )
+                    conversation.add_user(f"<context-summary>\n{summary}\n</context-summary>")
+                else:
+                    conversation = Conversation.from_messages(ui.recent_messages(FORK_RECENT_MESSAGES))
+            # 任务装进子对话，交给 SubAgent 公共底座跑到底（与 Agent 工具的
+            # Fork 路径共用同一段构造逻辑）。
+            conversation.add_user(rendered)
+            events: asyncio.Queue = asyncio.Queue()
+            failure = ""
+            try:
+                final_text = await launch_fork(
+                    ForkLaunchOpts(
+                        provider=self._provider_for(skill),
+                        registry=self.registry,
+                        conversation=conversation,
+                        allowed_tools=skill.meta.allowed_tools or None,
+                        system_prompt=self.system_builder(),
+                        version=self.version,
+                        permission_engine=self.permission_engine,
+                        permission_prompt=self.permission_prompt,
+                        max_iterations=self.max_iterations,
+                        cwd=ui.cwd(),
+                        events=events,
+                        origin="skill",
+                    )
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                final_text, failure = "", str(exc)
+            input_tokens, output_tokens = _drain_usage(events)
+            if input_tokens or output_tokens:
+                ui.add_usage(input_tokens, output_tokens)
+            final_text = final_text.strip()
+            if failure:
+                final_text = f"[skill {skill.meta.name} failed: {failure}]"
+            # 失败也要回流一条 assistant 消息，主对话不能卡死。
+            await ui.append_assistant_message(final_text or f"[skill {skill.meta.name} failed: 子 Agent 没有返回文本]")
+        except asyncio.CancelledError:
+            await ui.append_assistant_message(f"[skill {skill.meta.name} failed: 已取消]")
+        except Exception as exc:
+            await ui.append_assistant_message(f"[skill {skill.meta.name} failed: {exc}]")
+        finally:
+            ui.unlock_input()
+
+    def _provider_for(self, skill: Skill) -> Provider:
+        if not skill.meta.model:
+            return self._provider_factory(self.config)
+        return self._provider_factory(replace(self.config, model=skill.meta.model))
+
+
+def _drain_usage(events: asyncio.Queue) -> tuple[int, int]:
+    """子 Agent 的 token 用量记在主对话的累计值上（/status 可见）。"""
+    input_tokens = output_tokens = 0
+    while not events.empty():
+        event = events.get_nowait()
+        if event is None:
+            continue
+        input_tokens += event.input_tokens
+        output_tokens += event.output_tokens
+    return input_tokens, output_tokens
+
+
+__all__ = ["Executor", "FORK_RECENT_MESSAGES"]

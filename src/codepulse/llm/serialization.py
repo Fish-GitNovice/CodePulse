@@ -1,0 +1,197 @@
+"""三套消息序列化：把内部 Message 列表转成各协议的 API 请求格式。
+
+三个函数各管一套协议，适配器按自己的 protocol 直接调对应那个
+（不做按协议名分发的中间层：多一层跳转只会多一处能对不上的地方）。
+序列化是纯函数、可单测——这是把它从适配器里抽出来的核心原因：消息携带
+工具块后，转换逻辑复杂到必须独立验证（tests/test_serialization.py 覆盖了每个规则）。
+"""
+
+from __future__ import annotations
+
+import json
+
+from . import ImageBlock, Message
+
+
+def _data_url(image: ImageBlock) -> str:
+    return f"data:{image.media_type};base64,{image.data}"
+
+
+def _user_text(message: Message) -> str:
+    if message.attachment_context:
+        return message.content + "\n\n用户提供的附加上下文：\n" + message.attachment_context
+    return message.content
+
+
+def build_anthropic_messages(messages: list[Message]) -> list[dict]:
+    """Anthropic Messages API 格式。
+
+    - assistant 按 thinking → text → tool_use 顺序组装（协议规定的块顺序），
+      签名原样保留；
+    - user 的 tool_result 用 content block 列表携带；
+    - 连续 user 纯文本自动合并，但绝不合并到 tool_result 型 user 消息
+      （它们的 content 是 list，类型上就区分开了）——保证 user/assistant 严格交替。
+
+    合并示例：[user "a", user "b"] → [{"role": "user", "content": "a\\nb"}]
+    （API 本来也能自动合并相邻同角色，但客户端主动合并省 token、好调试。）
+    """
+    result: list[dict] = []
+    for m in messages:
+        text = _user_text(m) if m.role == "user" else m.content
+        if m.role == "assistant":
+            blocks: list[dict] = []
+            for tb in m.thinking_blocks:
+                # 签名字段必须原样带上：下一轮模型靠它确认思考块未被篡改
+                blocks.append({
+                    "type": "thinking",
+                    "thinking": tb.thinking,
+                    "signature": tb.signature,
+                })
+            if m.content:
+                blocks.append({"type": "text", "text": m.content})
+            for tu in m.tool_uses:
+                blocks.append({
+                    "type": "tool_use",
+                    "id": tu.tool_use_id,
+                    "name": tu.name,
+                    "input": tu.input,
+                })
+            if blocks:  # 空 assistant 消息没有意义，跳过
+                result.append({"role": "assistant", "content": blocks})
+            continue
+
+        # ── user 消息 ──
+        if m.tool_results:
+            # 带 tool_result 的 user 消息：content 必须是 block 列表
+            content: list[dict] | str = []
+            for tr in m.tool_results:
+                payload: str | list[dict] = tr.content
+                if tr.image is not None:
+                    payload = [
+                        {"type": "text", "text": tr.content},
+                        {"type": "image", "source": {"type": "base64", "media_type": tr.image.media_type, "data": tr.image.data}},
+                    ]
+                content.append({"type": "tool_result", "tool_use_id": tr.tool_use_id, "content": payload, "is_error": tr.is_error})
+            if text:
+                content = [{"type": "text", "text": text}] + content
+            result.append({"role": "user", "content": content})
+        elif m.images:
+            content = ([{"type": "text", "text": text}] if text else []) + [
+                {"type": "image", "source": {"type": "base64", "media_type": image.media_type, "data": image.data}}
+                for image in m.images
+            ]
+            result.append({"role": "user", "content": content})
+        elif (
+            result
+            and result[-1]["role"] == "user"
+            and isinstance(result[-1]["content"], str)
+        ):
+            # 只合并"纯文本 user"：上一条 content 是 list（tool_result 型）时不合并
+            result[-1]["content"] = result[-1]["content"] + "\n" + text
+        else:
+            result.append({"role": "user", "content": text})
+    return result
+
+
+def build_openai_input(messages: list[Message]) -> list[dict]:
+    """OpenAI Responses API 的扁平 input 结构。
+
+    与 Chat Completions 的嵌套式不同，Responses 里 function_call 与
+    function_call_output 是**独立 item**，不嵌套在消息里；
+    工具参数序列化为 JSON 字符串（协议要求）。thinking 块不发给 Responses API。
+    """
+    result: list[dict] = []
+    for m in messages:
+        text = _user_text(m) if m.role == "user" else m.content
+        if m.role == "assistant" and m.response_items:
+            result.extend(m.response_items)
+            continue
+        if m.role == "user":
+            # 先吐工具结果，再吐文本——顺序与执行时间线一致
+            for tr in m.tool_results:
+                output: str | list[dict] = tr.content
+                if tr.image is not None:
+                    output = [
+                        {"type": "input_text", "text": tr.content},
+                        {"type": "input_image", "image_url": _data_url(tr.image)},
+                    ]
+                result.append({
+                    "type": "function_call_output",
+                    "call_id": tr.tool_use_id,
+                    "output": output,
+                })
+            if m.images:
+                content = ([{"type": "input_text", "text": text}] if text else []) + [
+                    {"type": "input_image", "image_url": _data_url(image)} for image in m.images
+                ]
+                result.append({"role": "user", "content": content})
+            elif text:
+                result.append({"role": "user", "content": text})
+        else:
+            if m.content:
+                result.append({"role": "assistant", "content": m.content})
+            for tu in m.tool_uses:
+                result.append({
+                    "type": "function_call",
+                    "name": tu.name,
+                    "call_id": tu.tool_use_id,
+                    "arguments": tu.raw_arguments if tu.raw_arguments is not None else json.dumps(tu.input, ensure_ascii=False),
+                })
+    return result
+
+
+def build_chat_completion_messages(messages: list[Message]) -> list[dict]:
+    """OpenAI Chat Completions 格式（各类兼容端点的通用方言）。
+
+    - 工具调用嵌在 assistant 消息的 tool_calls 列表里，参数为 JSON 字符串；
+    - 工具结果用 role="tool" 的独立消息携带（tool_call_id 关联）；
+    - thinking 块跳过：Chat Completions 不支持；
+    - 不需要合并连续同角色消息（该协议不要求严格交替）。
+    """
+    result: list[dict] = []
+    for m in messages:
+        text = _user_text(m) if m.role == "user" else m.content
+        if m.role == "assistant":
+            # content 允许为 None：只有 tool_calls 的消息某些端点拒绝空串
+            msg: dict = {"role": "assistant", "content": m.content or None}
+            if m.tool_uses:
+                msg["tool_calls"] = [
+                    {
+                        "id": tu.tool_use_id,
+                        "type": "function",
+                        "function": {
+                            "name": tu.name,
+                            "arguments": tu.raw_arguments if tu.raw_arguments is not None else json.dumps(tu.input, ensure_ascii=False),
+                        },
+                    }
+                    for tu in m.tool_uses
+                ]
+            result.append(msg)
+        elif m.tool_results:
+            # 每个工具结果一条 role="tool" 消息
+            for tr in m.tool_results:
+                result.append({
+                    "role": "tool",
+                    "tool_call_id": tr.tool_use_id,
+                    "content": tr.content,
+                })
+            # All tool call IDs must be answered before introducing a new user image.
+            for tr in m.tool_results:
+                if tr.image is not None:
+                    result.append({
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": f"图片来自工具调用 {tr.tool_use_id}："},
+                            {"type": "image_url", "image_url": {"url": _data_url(tr.image)}},
+                        ],
+                    })
+            if text:
+                result.append({"role": "user", "content": text})
+        else:
+            content = text
+            if m.images:
+                content = ([{"type": "text", "text": text}] if text else []) + [
+                    {"type": "image_url", "image_url": {"url": _data_url(image)}} for image in m.images
+                ]
+            result.append({"role": "user", "content": content})
+    return result

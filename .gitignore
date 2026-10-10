@@ -1,0 +1,41 @@
+# 真实密钥配置，绝不提交
+.codepulse/config.yaml
+.codepulse/permissions.local.yaml
+.codepulse/settings.yaml
+.codepulse/sessions/
+.codepulse/prompt_history.jsonl
+.codepulse/memory/
+.codepulse/archive/
+.codepulse/teams/
+
+# Worktree 隔离副本（SubAgent 临时目录与手动创建的副本都不入库）
+.codepulse/worktrees/
+.codepulse/worktree_session.json
+
+# 界面预览截图（preview_* / glass_probe 脚本生成，非源码）
+.codepulse/ui-preview/
+
+# 根目录保真度预览图（手工截图产物）
+.fidelity-preview*.png
+
+# 权限界面 / 对话框照对截图（手工预览产物，非源码）
+_permission_preview/
+
+# 布局 / 主题 / 提示气泡的 QA 探针目录（截图与 probe 脚本，一次性的，非源码）
+.qa-*/
+
+# pytest 自定义 basetemp 残留目录
+.pytest_tmp*/
+
+# IDE 个人配置
+.idea/
+
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+build/
+dist/

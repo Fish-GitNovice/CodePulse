@@ -1,0 +1,14 @@
+from pathlib import Path
+from ..sessions import _load_jsonl, load_session as _load_legacy, rebuild_from_session
+
+
+def load_session(session_dir, session_id=None):
+    path = Path(session_dir)
+    if path.is_dir() and (path / "conversation.jsonl").exists():
+        return _load_jsonl(path / "conversation.jsonl", path.name)[1].messages()
+    if session_id is None:
+        session_id = path.name
+        path = path.parent.parent.parent
+    return _load_legacy(path, session_id)[1].messages()
+
+__all__ = ["load_session", "rebuild_from_session"]

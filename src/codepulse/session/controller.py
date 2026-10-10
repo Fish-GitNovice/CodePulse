@@ -1,0 +1,220 @@
+"""UI-independent ownership of one project's conversation and turn lifecycle."""
+from __future__ import annotations
+
+import logging
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+from ..compact import SessionRuntime
+from ..conversation import Conversation
+from ..filehistory import FileHistory
+from .. import sessions
+
+
+@dataclass(frozen=True)
+class SessionIdentity:
+    project: Path
+    session_id: str
+    generation: str
+    turn_id: str = ""
+
+
+class SessionController:
+    """Owns identity, persistence and cancellation; knows nothing about widgets.
+
+    Each binding has a generation even when the same session is reopened. This
+    lets adapters reject delayed events from an earlier binding or turn.
+    """
+    def __init__(self, project: str | Path):
+        self.project = Path(project).resolve()
+        self.writer = None
+        self.running = False
+        self.turn_id = ""
+        self._turn_prepared = False
+        self.persistence_error = None
+        self._conversation = Conversation()
+        self.bind(self.project, self._conversation)
+
+    @property
+    def conversation(self):
+        return self._conversation
+
+    @conversation.setter
+    def conversation(self, conversation):
+        if self.running:
+            raise RuntimeError("不能在回复生成期间替换会话")
+        old = getattr(self, "_conversation", None)
+        if old is not None:
+            old.on_append = old.on_replace = None
+        self._conversation = conversation
+        conversation.on_append = self.append
+        conversation.on_replace = self.replace
+
+    @property
+    def identity(self):
+        return SessionIdentity(self.project, self.runtime.session_id, self.generation, self.turn_id)
+
+    def bind(self, project, conversation=None, session_id=None, *, active_skills=None, hook_engine=None):
+        if self.running:
+            raise RuntimeError("不能在回复生成期间切换项目或会话")
+        self.close()
+        self.project = Path(project).resolve()
+        self.session_id = session_id
+        self.generation = uuid.uuid4().hex
+        self.turn_id = ""
+        self._turn_prepared = False
+        self.runtime = SessionRuntime(self.project, session_id or sessions.new_session_id())
+        self.runtime.active_skills = active_skills
+        self.runtime.hook_engine = hook_engine
+        self.file_history = FileHistory(self.project, self.runtime.session_id)
+        self.conversation = conversation if conversation is not None else Conversation()
+        self.persistence_error = None
+
+    def ensure_writer(self, *, model="", provider=""):
+        if self.writer is None:
+            self.session_id = self.session_id or self.runtime.session_id
+            self.writer = sessions.Writer(self.project, self.session_id, model=model, provider=provider)
+            # A replaced/forked in-memory conversation may have no archive yet.
+            # Seed its existing prefix before the first appended message.
+            _, stored = sessions.load_session(str(self.project), self.session_id)
+            if stored.messages() != self.conversation.messages():
+                self.writer.replace_all(self.conversation.messages())
+        if model:
+            self.writer.model = model
+        if provider:
+            self.writer.provider = provider
+        self.writer.save_metadata()
+        return self.writer
+
+    def append(self, message):
+        try:
+            self.ensure_writer().append(message)
+        except Exception as exc:
+            self.persistence_error = exc
+            raise
+
+    def create_empty(self):
+        """Materialize an explicit new chat using this binding's unique identity."""
+        if self.running or self.conversation.history:
+            raise RuntimeError("只能为未开始的新聊天创建空会话")
+        if self.session_id is None:
+            identity = self.runtime.session_id
+            while (sessions.get_session_file_path(self.project, identity).exists()
+                   or (sessions.sessions_dir(str(self.project))/(identity+".json")).exists()):
+                identity = sessions.new_session_id()
+            if identity != self.runtime.session_id:
+                self.bind(self.project, self.conversation, identity,
+                          active_skills=self.runtime.active_skills, hook_engine=self.runtime.hook_engine)
+        writer = self.ensure_writer()
+        writer.mark_created()
+        return self.session_id
+
+    def replace(self, messages):
+        try:
+            self.ensure_writer().replace_all(messages)
+        except Exception as exc:
+            self.persistence_error = exc
+            raise
+
+    def save(self, *, model="", provider="", title=None):
+        if not self.conversation.history and self.session_id is None:
+            return
+        writer = self.ensure_writer(model=model, provider=provider)
+        if self.persistence_error is not None or title is not None:
+            writer.snapshot(self.conversation.messages(), title or sessions.title_from_messages(self.conversation.messages()))
+            self.persistence_error = None
+        writer.flush()
+
+    def submit_user(self, text, *, images=None, attachment_context="", checkpoint_text=None):
+        if self.running:
+            raise RuntimeError("当前回复尚未结束")
+        try:
+            self.file_history.make_snapshot(self.conversation.messages(), checkpoint_text or text)
+        except (OSError, ValueError):
+            logging.getLogger(__name__).warning("无法保存检查点", exc_info=True)
+        self.conversation.add_user(text, images=images, attachment_context=attachment_context)
+
+    async def run(self, agent, *, mode=None):
+        """Both clients consume this stream; persistence is always finalized."""
+        if self.running:
+            raise RuntimeError("当前回复尚未结束")
+        if not self._turn_prepared:
+            self.prepare_turn()
+        self._turn_prepared = False
+        self.running = True
+        events = None
+        try:
+            provider = getattr(agent, "provider", None)
+            self.ensure_writer(model=getattr(provider, "model", ""), provider=getattr(provider, "name", ""))
+            events = agent.run(self.conversation) if mode is None else agent.run(self.conversation, mode=mode)
+            async for event in events:
+                yield event
+        finally:
+            try:
+                close = getattr(events, "aclose", None)
+                if close is not None:
+                    await close()
+            finally:
+                self.running = False
+                provider = getattr(agent, "provider", None)
+                self.save(model=getattr(provider, "model", ""), provider=getattr(provider, "name", ""))
+
+    def prepare_turn(self):
+        if self.running:
+            raise RuntimeError("当前回复尚未结束")
+        self.turn_id = uuid.uuid4().hex
+        self._turn_prepared = True
+
+    def create_agent(self, provider, registry, system, *, agent_factory=None, **options):
+        from ..agent import Agent
+        return (agent_factory or Agent)(provider, registry, system,
+                                       context_runtime=self.runtime, file_history=self.file_history, **options)
+
+    def close(self):
+        if self.writer is not None:
+            self.writer.close()
+            self.writer = None
+
+
+class SessionHost:
+    """Compatibility surface for UI adapters; all session state has one owner."""
+    @property
+    def conversation(self):
+        return self.session_controller.conversation
+
+    @conversation.setter
+    def conversation(self, value):
+        self.session_controller.conversation = value
+
+    @property
+    def session_id(self):
+        return self.session_controller.session_id
+
+    @session_id.setter
+    def session_id(self, value):
+        self.session_controller.session_id = value
+
+    @property
+    def context_runtime(self):
+        return self.session_controller.runtime
+
+    @context_runtime.setter
+    def context_runtime(self, value):
+        self.session_controller.runtime = value
+
+    @property
+    def file_history(self):
+        return self.session_controller.file_history
+
+    @file_history.setter
+    def file_history(self, value):
+        self.session_controller.file_history = value
+
+    @property
+    def writer(self):
+        return self.session_controller.writer
+
+    @writer.setter
+    def writer(self, value):
+        self.session_controller.writer = value

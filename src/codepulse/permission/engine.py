@@ -1,0 +1,243 @@
+"""Decision engine implementing the five permission defense layers."""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from .blacklist import dangerous_command_reason
+from .models import PermissionDecision, PermissionMode, PermissionRequest
+from .persist import persist_local_allow, persist_local_directory
+from .rule import RuleSet, normalize_tool
+from .sandbox import PathSandbox
+
+READ_TOOLS = {"read_file", "read_image", "glob", "grep", "load_skill"}
+WRITE_TOOLS = {"write_file", "edit_file"}
+COMMAND_TOOLS = {"bash"}
+SKILL_TOOLS = {"load_skill", "install_skill"}
+FILE_TOOLS = READ_TOOLS | WRITE_TOOLS
+_SAFE_COMMANDS = re.compile(r"^(?:pwd|git\s+status(?:\s+(?:--short|--branch|--porcelain(?:=v[12])?|-sb|-s|-b))*|git\s+log(?:\s+(?:--oneline|--stat|--no-decorate|--decorate|--all|-[0-9]+))*|git\s+diff(?:\s+(?:--stat|--name-only|--name-status|--cached|--staged|--check|--no-ext-diff|--no-textconv))*|git\s+branch(?:\s+(?:--list|--all|-a|-r))*|ls(?:\s+-(?:l|a|h|la|al|lah))*|dir(?:\s+/(?:b|a|s))*)$", re.I)
+
+
+def _content(tool: str, args: dict[str, Any]) -> str:
+    if tool == "bash":
+        return str(args.get("command", ""))
+    if tool in WRITE_TOOLS or tool in {"read_file", "read_image"}:
+        return str(args.get("path", ""))
+    if tool == "load_skill":
+        return str(args.get("name", ""))
+    if tool == "install_skill":
+        return str(args.get("source", ""))
+    return str(args.get("pattern", ""))
+
+
+class PermissionEngine:
+    def __init__(self, cwd: str | Path, mode: PermissionMode | None = None, *, user_dir: str | Path | None = None, sandbox: PathSandbox | None = None) -> None:
+        self.cwd = Path(cwd).resolve()
+        # 与工具层共享同一沙箱实例，additionalDirectories 的变更对两层同时生效。
+        self.sandbox = sandbox if sandbox is not None else PathSandbox(self.cwd)
+        self.rules = RuleSet(self.cwd, user_dir)
+        self._session_allows: set[tuple[str, str]] = set()
+        self.external_tools: dict[str, bool] = {}
+        self.skill_tools: dict[str, bool] = {}
+        # Agent / 任务管理这类内置元工具：它们不碰文件系统，判定方式与 Skill
+        # 专属工具同构，但审批理由要说清是「启动子 Agent」而不是「Skill 工具」。
+        self.agent_tools: dict[str, bool] = {}
+        self.sandbox.extra_roots = list(self.rules.additional_directories)
+        self.set_mode(mode or self.rules.default_mode)
+
+    def set_mode(self, mode: PermissionMode) -> None:
+        if mode not in {"default", "acceptEdits", "plan", "bypassPermissions"}:
+            raise ValueError(f"未知权限模式：{mode}")
+        self.mode: PermissionMode = mode
+
+    def cycle_mode(self) -> PermissionMode:
+        modes: tuple[PermissionMode, ...] = ("default", "acceptEdits", "plan", "bypassPermissions")
+        self.set_mode(modes[(modes.index(self.mode) + 1) % len(modes)])
+        return self.mode
+
+    def _plan_file(self, path: str) -> bool:
+        try:
+            return Path(self.sandbox.resolve(path)).is_relative_to(self.cwd / ".codepulse" / "plans")
+        except (OSError, ValueError, RuntimeError):
+            return False
+
+    def reload_rules(self) -> None:
+        """重新读取规则文件，并让沙箱同步最新的 additionalDirectories。"""
+        self.rules.reload()
+        self.sandbox.extra_roots = list(self.rules.additional_directories)
+
+    def register_external_tool(self, name: str, read_only: bool = False) -> None:
+        if name.startswith("mcp__"):
+            self.external_tools[name] = read_only
+
+    def register_skill_tool(self, name: str, read_only: bool = False) -> None:
+        """Register a tool declared by a Skill's tool.json."""
+        if name and not name.startswith("mcp__"):
+            # 与 check() 用同一套归一化：否则 Agent / TaskList 这类驼峰名注册进来，
+            # 判定时被小写成 agent / tasklist，就会掉进「未知工具」。
+            self.skill_tools[normalize_tool(name)] = read_only
+
+    def register_agent_tool(self, name: str, read_only: bool = False) -> None:
+        """注册 Agent / 任务管理这类内置元工具。"""
+        if name and not name.startswith("mcp__"):
+            self.agent_tools[normalize_tool(name)] = read_only
+
+    def _grant_value(self, tool: str, args: dict[str, Any]) -> str:
+        """会话与持久化授权共用的键；MCP 工具以工具名为键（参数随调用变化）。"""
+        if tool in self.external_tools or tool in self.agent_tools:
+            return tool
+        return _content(tool, args)
+
+    def check(self, tool_name: str, args: dict[str, Any]) -> PermissionDecision:
+        tool = normalize_tool(tool_name)
+        external = tool in self.external_tools
+        dynamic = tool in self.skill_tools
+        managed = tool in self.agent_tools
+        if tool not in FILE_TOOLS | COMMAND_TOOLS | SKILL_TOOLS and not external and not dynamic and not managed:
+            return PermissionDecision("deny", f"未知工具：{tool_name}", "unknown_tool")
+        if not isinstance(args, dict):
+            return PermissionDecision("deny", "工具参数必须是对象", "invalid_arguments")
+        if external:
+            rule = self.rules.evaluate(tool, tool)
+            if rule and rule[0] == "deny":
+                return PermissionDecision("deny", rule[1], "rule")
+            if rule:
+                return PermissionDecision("allow", rule[1], "rule")
+            if (tool, self._grant_value(tool, args)) in self._session_allows:
+                return PermissionDecision("allow", "本次会话已允许", "session_allow")
+            # readOnlyHint 来自 MCP server 自我声明，不作授权依据：声明失真
+            # （或恶意）时免确认执行就是一次完整的权限绕过。它只用于 agent 层
+            # 的只读并发分组；放行仍走规则 / 会话授权 / 模式 / 询问。
+            if self.mode == "bypassPermissions":
+                return PermissionDecision("allow", "bypassPermissions 模式", "mode_allow")
+            return PermissionDecision("ask", "MCP 工具可能产生副作用，需要确认", "mcp_confirmation")
+        if dynamic or managed:
+            # Skill 专属工具与 Agent 元工具的判定同构：规则优先，其次本次会话的
+            # 授权，再看工具自己声明的只读性，最后按模式或询问。
+            flags = self.skill_tools if dynamic else self.agent_tools
+            rule = self.rules.evaluate(tool, tool)
+            if rule and rule[0] == "deny":
+                return PermissionDecision("deny", rule[1], "rule")
+            if rule:
+                return PermissionDecision("allow", rule[1], "rule")
+            if (tool, self._grant_value(tool, args)) in self._session_allows:
+                return PermissionDecision("allow", "本次会话已允许", "session_allow")
+            if flags[tool]:
+                return PermissionDecision("allow", "工具声明为只读", "read_only")
+            if self.mode == "bypassPermissions":
+                return PermissionDecision("allow", "bypassPermissions 模式", "mode_allow")
+            if dynamic:
+                return PermissionDecision("ask", "Skill 专属工具可能产生副作用，需要确认", "skill_confirmation")
+            return PermissionDecision("ask", "委派子 Agent / 操作后台任务会启动独立上下文，需要确认", "agent_confirmation")
+        required = {"bash": ("command",), "read_file": ("path",), "read_image": ("path",), "write_file": ("path", "content"), "edit_file": ("path", "old_string", "new_string"), "glob": ("pattern",), "grep": ("pattern",), "load_skill": ("name",), "install_skill": ("source",)}[tool]
+        for key in required:
+            if not isinstance(args.get(key), str) or (key not in {"content", "new_string"} and not args[key].strip()):
+                return PermissionDecision("deny", f"参数 {key} 必须为有效字符串", "invalid_arguments")
+        optional = {"path", "glob"} if tool == "grep" else {"path"} if tool == "glob" else set()
+        for key, item in args.items():
+            if key not in set(required) | optional or not isinstance(item, str):
+                return PermissionDecision("deny", f"无效或未知参数：{key}", "invalid_arguments")
+        if tool in FILE_TOOLS and (not isinstance(args.get("path", "."), str) or "\0" in args.get("path", ".")):
+            return PermissionDecision("deny", "文件路径无效", "invalid_arguments")
+        if tool == "bash" and "\0" in args["command"]:
+            return PermissionDecision("deny", "命令包含空字符", "invalid_arguments")
+        value = _content(tool, args)
+        if tool == "bash":
+            reason = dangerous_command_reason(value)
+            if reason:
+                return PermissionDecision("deny", reason, "dangerous_command")
+
+        outside = tool in FILE_TOOLS and not self.sandbox.contains(str(args.get("path", ".")))
+
+        rule = self.rules.evaluate(tool, value)
+        if rule:
+            effect, reason = rule
+            if effect == "deny":
+                return PermissionDecision(effect, reason, "rule")
+
+        if tool in WRITE_TOOLS and self.mode == "plan" and self._plan_file(str(args.get("path", ""))):
+            return PermissionDecision("allow", "规划文件例外", "plan_file")
+        if self.mode == "plan" and tool not in READ_TOOLS:
+            return PermissionDecision("deny", "规划模式只允许读取项目和写入 .codepulse/plans 规划文件", "plan_mode_blocked")
+        # glob/grep 的规则和会话放行只约束模式，不约束搜索路径；项目外路径要单独确认。
+        # read/write/edit 的规则按具体路径授权，可以放行项目外目标。
+        path_scoped = tool in {"read_file", "read_image", "write_file", "edit_file"} and (rule is not None or (tool, value) in self._session_allows)
+        if outside and self.mode != "bypassPermissions" and not path_scoped:
+            return PermissionDecision(
+                "ask",
+                f"路径在工作目录与受信任目录之外：{args.get('path', '.')}；确认后执行，或将目录加入 permissions.yaml 的 additionalDirectories",
+                "path_outside_project",
+            )
+
+        if rule:
+            return PermissionDecision(rule[0], rule[1], "rule")
+
+        if (tool, value) in self._session_allows:
+            return PermissionDecision("allow", "本次会话已允许", "session_allow")
+
+        if tool == "bash" and not re.search(r"[\r\n]", value) and _SAFE_COMMANDS.fullmatch(value.strip()):
+            safe = True
+            if re.match(r"^git\s+diff\b", value.strip(), re.I):
+                flags = set(value.strip().split()[2:])
+                safe = {"--no-ext-diff", "--no-textconv"} <= flags
+            if safe:
+                return PermissionDecision("allow", "安全只读命令", "safe_command")
+
+        if tool in READ_TOOLS:
+            return PermissionDecision("allow", "只读工具", "read_only")
+        if self.mode == "bypassPermissions":
+            return PermissionDecision("allow", "bypassPermissions 模式", "mode_allow")
+        if self.mode == "acceptEdits" and tool in WRITE_TOOLS:
+            return PermissionDecision("allow", "acceptEdits 模式", "mode_allow")
+        category = "command" if tool == "bash" else "write"
+        return PermissionDecision("ask", "该操作需要确认", f"{category}_confirmation")
+
+    def request(self, tool_name: str, args: dict[str, Any], decision: PermissionDecision) -> PermissionRequest:
+        category = "read" if tool_name in READ_TOOLS else "write" if tool_name in WRITE_TOOLS else "command"
+        return PermissionRequest(tool_name, {str(k): str(v) for k, v in args.items()}, _content(tool_name, args), decision.reason, category)
+
+    def allow_once(self, tool_name: str, args: dict[str, Any]) -> None:
+        """A one-time answer deliberately leaves no reusable grant."""
+
+    def allow_for_session(self, tool_name: str, args: dict[str, Any]) -> None:
+        tool = normalize_tool(tool_name)
+        self._session_allows.add((tool, self._grant_value(tool, args)))
+
+    def session_grants(self) -> frozenset[tuple[str, str]]:
+        """本会话已批准的 (工具, 内容) 授权集合。"""
+        return frozenset(self._session_allows)
+
+    def adopt_session_grants(self, other: "PermissionEngine") -> None:
+        """继承另一个引擎的会话授权。
+
+        子 Agent 用独立账本（模式与规则判定互不干扰），但父对话这次会话里已经
+        批准过的操作没必要再问一遍用户——这正是权限决策链的第一层。
+        """
+        self._session_allows |= set(other.session_grants())
+
+    def allow_always(self, tool_name: str, args: dict[str, Any]) -> Path:
+        tool = normalize_tool(tool_name)
+        value = self._grant_value(tool, args)
+        if tool in WRITE_TOOLS or tool in {"read_file", "read_image"}:
+            value = str(self.sandbox.resolve(value))
+        elif tool in {"glob", "grep"}:
+            # glob / grep 是只读工具，本来就会走 READ_TOOLS 自动放行；唯一会弹窗的
+            # 是"搜索路径在项目外"这条检查，而它排在规则放行之前。所以对它们而言
+            # 存一条 pattern 规则永远轮不到生效——用户点了"永久允许"下次照样弹窗。
+            # 真正有效的持久化是把搜索根目录挂成受信任目录（范围比"该 pattern 全局
+            # 生效"更小，也没有放松任何写入权限）。
+            target = str(args.get("path") or ".")
+            if not self.sandbox.contains(target):
+                directory = self.sandbox.resolve(target)
+                if directory.is_file():
+                    directory = directory.parent
+                path = persist_local_directory(self.cwd, directory)
+                self.reload_rules()
+                return path
+        path = persist_local_allow(self.cwd, tool, value)
+        self.reload_rules()
+        return path
+
+
+PermissionPrompt = Callable[[PermissionRequest], Awaitable[str]]

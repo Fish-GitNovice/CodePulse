@@ -1,0 +1,244 @@
+"""Code cards size themselves independently from the surrounding reply."""
+
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+from codepulse import desktop_glass
+from codepulse.preferences import Preferences
+
+
+SHORT_CODE = "x = 1\ny = 2\nz = 3\nprint(x)"
+LONG_CODE = (
+    "result = calculate_total(" + ", ".join(f"value_{index}" for index in range(30)) + ")\n"
+    "count = len(result)\n"
+    "print(count)\n"
+    "return result"
+)
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    app = QApplication.instance() or QApplication([])
+    app.setStyle("Fusion")
+    app.setQuitOnLastWindowClosed(False)
+    yield app
+
+
+@pytest.fixture
+def window(qapp, monkeypatch, tmp_path):
+    providers = [SimpleNamespace(name="local", model="test-model")]
+    monkeypatch.setattr(desktop_glass, "load", lambda _path: SimpleNamespace(providers=providers))
+    client = desktop_glass.SilverDesktopApp(tmp_path)
+    client.user_config_path = tmp_path / "user-config.yaml"
+    client.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    client.resize(1440, 880)
+    client.show()
+    assert client._apply_settings(replace(client.preferences, theme="dark"), changed_fields={"theme"})
+    client._set_chat_mode(True)
+    settle(qapp)
+    yield client
+    client.close()
+    client.deleteLater()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    qapp.processEvents()
+
+
+def settle(qapp):
+    for _ in range(3):
+        qapp.processEvents()
+    QTest.qWait(25)
+    qapp.processEvents()
+
+
+def fenced(code):
+    return "```python\n" + code + "\n```"
+
+
+def cards_and_buttons(message):
+    cards = message.body._code_cards
+    buttons = [button for button in message._code_buttons if not button.isHidden()]
+    assert len(cards) == len(buttons)
+    for card, button in zip(cards, buttons):
+        assert card.left() >= 0
+        assert card.right() <= message.body.viewport().width() + 1
+        assert button.x() >= card.left()
+        assert button.x() + button.width() <= card.right() + 1
+        assert button.y() >= card.top()
+        assert button.y() + button.height() <= card.bottom() + 1
+    return cards, buttons
+
+
+def assert_text_fits(message):
+    body = message.body
+    assert body.horizontalScrollBar().maximum() == 0
+    assert body.document().size().width() <= body.viewport().width() + 2
+    assert body.document().size().height() <= body.viewport().height() + 2
+
+
+def right_edge(widget, ancestor):
+    return widget.mapTo(ancestor, QPoint(0, 0)).x() + widget.width()
+
+
+def test_short_code_card_stays_compact_inside_a_long_reply(window, qapp):
+    text = "这段正文需要正常换行，但不应该把下面的短代码框一起撑满。" * 12
+    message = window._start_message("assistant", text + "\n\n" + fenced(SHORT_CODE))
+    settle(qapp)
+
+    cards, _ = cards_and_buttons(message)
+    assert len(cards) == 1
+    assert message.body.viewport().width() > window.composer.width() * .75
+    assert cards[0].width() < message.body.viewport().width() * .6
+    assert_text_fits(message)
+
+
+def test_each_code_card_uses_its_own_content_width(window, qapp):
+    message = window._start_message(
+        "assistant", fenced(SHORT_CODE) + "\n\n第二段包含较长的代码。\n\n" + fenced(LONG_CODE)
+    )
+    settle(qapp)
+
+    cards, _ = cards_and_buttons(message)
+    assert len(cards) == 2
+    assert cards[0].width() + 100 < cards[1].width()
+    assert cards[0].bottom() < cards[1].top()
+    assert_text_fits(message)
+
+
+def test_copy_buttons_copy_only_their_own_card_and_remain_inside_it(window, qapp):
+    message = window._start_message(
+        "assistant", fenced(SHORT_CODE) + "\n\n下面是一段独立代码。\n\n" + fenced(LONG_CODE)
+    )
+    settle(qapp)
+    _, buttons = cards_and_buttons(message)
+    assert len(buttons) == 2
+
+    for button, expected in zip(buttons, (SHORT_CODE, LONG_CODE)):
+        button.click()
+        settle(qapp)
+        assert QApplication.clipboard().text().strip() == expected.strip()
+        assert button.text().startswith("已复制")
+        cards_and_buttons(message)
+
+
+def test_long_code_wraps_without_losing_text_and_can_scroll_vertically(window, qapp):
+    source = "\n".join(f"row_{index} = '" + "x" * 150 + "'" for index in range(40))
+    message = window._start_message("assistant", fenced(source))
+    window.resize(940, 820)
+    window.navigation_splitter.moveSplitter(round(window.width() * .4), 1)
+    settle(qapp)
+
+    cards, buttons = cards_and_buttons(message)
+    assert len(cards) == 1
+    assert buttons[0]._code_text.strip() == source
+    document = message.body.document()
+    block = document.firstBlock()
+    visual_lines = 0
+    while block.isValid():
+        visual_lines += block.layout().lineCount()
+        block = block.next()
+    assert visual_lines > len(source.splitlines())
+    assert window.transcript.verticalScrollBar().maximum() > 0
+    assert cards[0].height() > window.transcript.viewport().height()
+    assert_text_fits(message)
+
+
+def test_code_card_recalculates_width_when_chat_font_size_changes(window, qapp):
+    message = window._start_message(
+        "assistant", "周围正文比较长，保持消息列足够宽。" * 30 + "\n\n" + fenced(SHORT_CODE)
+    )
+    settle(qapp)
+    initial = cards_and_buttons(message)[0][0].width()
+    assert window._apply_settings(
+        replace(window.preferences, chat_font_size=20), changed_fields={"chat_font_size"}
+    )
+    settle(qapp)
+    enlarged = cards_and_buttons(message)[0][0].width()
+    assert enlarged > initial
+    assert window._apply_settings(
+        replace(window.preferences, chat_font_size=14), changed_fields={"chat_font_size"}
+    )
+    settle(qapp)
+    restored = cards_and_buttons(message)[0][0].width()
+    assert abs(restored - initial) <= 2
+    assert_text_fits(message)
+
+
+def test_wide_and_narrow_layouts_reflow_cards_independently(window, qapp):
+    message = window._start_message(
+        "assistant", fenced(SHORT_CODE) + "\n\n第二段代码要随窗口换行。\n\n" + fenced(LONG_CODE)
+    )
+    window.resize(1920, 880)
+    settle(qapp)
+    wide_cards, _ = cards_and_buttons(message)
+    short_width, long_width = (card.width() for card in wide_cards)
+    long_height = wide_cards[1].height()
+
+    window.resize(940, 820)
+    window.navigation_splitter.moveSplitter(round(window.width() * .4), 1)
+    settle(qapp)
+    narrow_cards, _ = cards_and_buttons(message)
+    assert abs(narrow_cards[0].width() - short_width) <= 2
+    assert narrow_cards[1].width() < long_width
+    assert narrow_cards[1].height() > long_height
+    assert_text_fits(message)
+
+
+def test_transcript_scroll_keeps_card_and_copy_button_attached_to_the_message(window, qapp):
+    source = "前面的正文需要多行展示。\n\n" * 50 + fenced(SHORT_CODE)
+    message = window._start_message("assistant", source)
+    settle(qapp)
+    window.transcript.follow_bottom = False
+    scrollbar = window.transcript.verticalScrollBar()
+    assert scrollbar.maximum() > 100
+    scrollbar.setValue(0)
+    settle(qapp)
+    cards, buttons = cards_and_buttons(message)
+    card_geometry = cards[0].getRect()
+    button_geometry = buttons[0].geometry()
+    original_top = message.body.mapTo(window, QPoint(0, 0)).y()
+
+    scrollbar.setValue(scrollbar.maximum() // 2)
+    settle(qapp)
+    cards, buttons = cards_and_buttons(message)
+    assert cards[0].getRect() == card_geometry
+    assert buttons[0].geometry() == button_geometry
+    assert original_top - message.body.mapTo(window, QPoint(0, 0)).y() == scrollbar.value()
+
+
+@pytest.mark.parametrize("window_width", [940, 1280, 1920])
+@pytest.mark.parametrize("scrollbar_width", [10, 32])
+def test_scrollbar_gutter_does_not_change_composer_alignment(window, qapp, window_width, scrollbar_width):
+    assert window._apply_settings(replace(window.preferences, scrollbar_width=scrollbar_width),
+                                  changed_fields={"scrollbar_width"})
+    window.resize(window_width, 880)
+    window.navigation_splitter.moveSplitter(round(window.width() * .4), 1)
+    user = window._start_message("user", "请检查边缘对齐。")
+    message = window._start_message("assistant", fenced(LONG_CODE))
+    settle(qapp)
+
+    composer_right = right_edge(window.composer, window)
+    scrollbar_left = window.transcript.verticalScrollBar().mapTo(window, QPoint(0, 0)).x()
+    assert scrollbar_left - composer_right >= 14
+    assert abs(right_edge(user.user_bubble, window) - composer_right) <= 2
+    for card in cards_and_buttons(message)[0]:
+        card_right = message.body.viewport().mapTo(window, QPoint(0, 0)).x() + card.right()
+        assert scrollbar_left - card_right >= 14
+
+
+def test_smaller_default_font_applies_without_overwriting_theme(window, qapp):
+    user = window._start_message("user", "新的聊天字号。")
+    message = window._start_message("assistant", fenced(SHORT_CODE))
+    settle(qapp)
+
+    assert Preferences().chat_font_size == 14
+    assert window.preferences.chat_font_size == 14
+    assert user.body.font().pixelSize() == 14
+    assert message.body.font().pixelSize() == 14
+    assert window.input.font().pixelSize() == 14
+    assert window.preferences.theme == "dark"
+    assert window._settings.value("preferences/theme") == "dark"

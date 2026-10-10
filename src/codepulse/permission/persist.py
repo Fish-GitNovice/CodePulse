@@ -1,0 +1,106 @@
+"""Persistence for explicit "allow always" decisions."""
+from __future__ import annotations
+
+from pathlib import Path
+import os
+import tempfile
+
+import yaml
+
+from .rule import normalize_tool
+from .sandbox import PathSandbox
+
+
+def _local_path(cwd: str | Path) -> Path:
+    return Path(cwd).resolve() / ".codepulse" / "permissions.local.yaml"
+
+
+def _load(target: Path) -> dict:
+    try:
+        data = yaml.safe_load(target.read_text(encoding="utf-8")) if target.exists() else None
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        raise ValueError("现有权限配置无法读取，已保留原文件") from exc
+    if data is None:
+        return {"rules": []}
+    if isinstance(data, list):
+        # 旧格式：裸 rules 列表。升级成带 additionalDirectories 的字典，
+        # 否则加受信任目录时会把已有规则整段丢掉。
+        return {"rules": list(data)}
+    if not isinstance(data, dict):
+        raise ValueError("现有权限配置格式无效，已保留原文件")
+    return data
+
+
+def _write(target: Path, data: dict) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, prefix="permissions-", suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(target)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def persist_local_allow(cwd: str | Path, tool_name: str, content: str) -> Path:
+    target = _local_path(cwd)
+    if not PathSandbox(cwd).contains(target):
+        raise ValueError("权限配置路径超出项目，无法保存永久授权")
+    data = _load(target)
+    rules = data.setdefault("rules", [])
+    if isinstance(rules, dict):
+        rules = data["rules"] = [rules]
+    if not isinstance(rules, list):
+        raise ValueError("现有 rules 必须为列表，已保留原文件")
+    normalized_tool = normalize_tool(tool_name)
+    # MCP calls are authorized by their stable names rather than an argument
+    # payload. A bare rule also avoids writing the misleading empty pattern
+    # ``mcp__server__tool()``.
+    if normalized_tool.startswith("mcp__"):
+        entry = {"rule": normalized_tool, "effect": "allow"}
+    else:
+        entry = {"rule": f"{normalized_tool}({content})", "effect": "allow", "match": "exact"}
+    if entry not in rules:
+        rules.append(entry)
+    _write(target, data)
+    return target
+
+
+def persist_local_directory(cwd: str | Path, directory: str | Path) -> Path:
+    """把目录写进本地权限文件的 additionalDirectories（受信任目录）。
+
+    glob / grep 是只读工具，本来就会被自动放行；唯一会弹窗的是"搜索路径在项目
+    之外"。这条检查排在规则放行之前，所以对它们而言存一条 pattern 规则永远轮不到
+    生效——真正有用的"永久允许"是把搜索根目录挂成受信任目录。
+    """
+    target = _local_path(cwd)
+    if not PathSandbox(cwd).contains(target):
+        raise ValueError("权限配置路径超出项目，无法保存永久授权")
+    resolved = Path(directory).expanduser()
+    if not resolved.is_absolute():
+        resolved = Path(cwd).resolve() / resolved
+    resolved = resolved.resolve(strict=False)
+    data = _load(target)
+    directories = data.setdefault("additionalDirectories", [])
+    if isinstance(directories, str):
+        directories = data["additionalDirectories"] = [directories]
+    if not isinstance(directories, list):
+        raise ValueError("现有 additionalDirectories 必须为列表，已保留原文件")
+    known = set()
+    for item in directories:
+        if isinstance(item, str) and item.strip():
+            candidate = Path(item).expanduser()
+            if not candidate.is_absolute():
+                candidate = Path(cwd).resolve() / candidate
+            try:
+                known.add(os.path.normcase(str(candidate.resolve(strict=False))))
+            except (OSError, ValueError, RuntimeError):
+                continue
+    if os.path.normcase(str(resolved)) not in known:
+        directories.append(str(resolved))
+    _write(target, data)
+    return target

@@ -1,0 +1,158 @@
+"""对话管理器：维护单次会话内的多轮消息历史。
+
+LLM API 是无状态的，"记住上下文"全靠客户端每轮把完整历史重新发送，
+所以这个列表是 Agent 的核心状态。序列化到各家协议格式由 llm.serialization
+负责，这里只管追加、读取和 token 估算。
+
+估算用上一轮完整输入、缓存与输出 usage 作锚点，
+之后按新增字符数 ÷ 3.5 估算增量；OpenAI 输入已包含缓存时不重复计入。
+锚点对应实际发送的消息副本和已保存的回复，历史替换后重置锚点。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from copy import deepcopy
+from dataclasses import dataclass, field
+from typing import Callable
+
+from .llm import ImageBlock, Message, ThinkingBlock, ToolResultBlock, ToolUseBlock
+
+
+def _block_chars(m: Message) -> int:
+    """按 anthropic / chat-completions 的口径计量：正文 + 工具参数 + 工具结果 + thinking。"""
+    total = len(m.content)
+    total += len(m.attachment_context)
+    total += len(m.images) * 5_250
+    for tu in m.tool_uses:
+        total += len(json.dumps(tu.input, ensure_ascii=False))
+    # Base64 length is a transport detail, while vision models charge by image
+    # resolution. Reserve a modest per-image budget until actual usage arrives.
+    total += sum(len(result.content) + (5_250 if result.image else 0) for result in m.tool_results)
+    total += sum(len(block.thinking) + len(block.signature) for block in m.thinking_blocks)
+    return total
+
+
+def _message_chars(m: Message) -> int:
+    """单条消息的字符量，取两种协议口径里更大的那个。
+
+    OpenAI Responses 只发 `response_items`（items 里已含正文、推理与工具调用）；
+    anthropic 与 chat-completions 则按 content + tool_uses + thinking_blocks 组装。
+    一条 assistant 消息可能同时带两组数据（Responses 收流时两者都填），而下一轮
+    由哪个 provider 发送并不知道——早前这里"有 items 就提前返回"，于是同一会话
+    换协议续答时估算口径对不上。取较大值保证不会低于任一协议的实际载荷。
+    """
+    items = sum(len(json.dumps(item, ensure_ascii=False)) for item in m.response_items)
+    return max(items, _block_chars(m))
+
+
+@dataclass
+class Conversation:
+    history: list[Message] = field(default_factory=list)
+    on_append: Callable[[Message], None] | None = field(default=None, repr=False)
+    on_replace: Callable[[list[Message]], None] | None = field(default=None, repr=False)
+    # 估算锚点：上一轮 provider 报的 usage 总量 + 当时的字符量。
+    # 只需这两个值：estimate_tokens() 用「锚点 token + 字符增量/3.5」外推。
+    # （原先还存了 output / cache_read / cache_creation 三个分量，但全仓无读取方，
+    #   已删除：留着只会让人以为估算用到了它们。）
+    _anchor_input_tokens: int | None = field(default=None, repr=False)
+    _anchor_chars: int = field(default=0, repr=False)
+
+    @classmethod
+    def from_messages(cls, messages: list[Message], on_append=None, on_replace=None) -> "Conversation":
+        return cls(history=deepcopy(list(messages)), on_append=on_append, on_replace=on_replace)
+
+    def add_user(self, text: str, images: list[ImageBlock] | None = None, *, attachment_context: str = "") -> None:
+        self._append(Message(role="user", content=text, images=list(images or []), attachment_context=attachment_context))
+
+    def _notify(self, callback, value) -> None:
+        if callback is not None:
+            try:
+                callback(deepcopy(value))
+            except Exception:
+                logging.getLogger(__name__).warning("会话持久化失败", exc_info=True)
+
+    def _append(self, message: Message) -> None:
+        if message.created_at is None:
+            message.created_at = time.time()
+        # Persist before publishing the message to the in-memory history.
+        self._notify(self.on_append, message)
+        self.history.append(message)
+
+    def add_assistant(
+        self,
+        text: str,
+        tool_uses: list[ToolUseBlock] | None = None,
+        thinking_blocks: list[ThinkingBlock] | None = None,
+        response_items: list[dict] | None = None,
+        turn_status: str = "",
+    ) -> None:
+        """追加 assistant 回复。thinking_blocks 带签名随历史保存，
+        下一轮请求原样回传（anthropic 协议的篡改校验需要它）。"""
+        self._append(
+            Message(
+                role="assistant",
+                content=text,
+                tool_uses=tool_uses or [],
+                thinking_blocks=thinking_blocks or [],
+                response_items=response_items or [],
+                turn_status=turn_status,
+            )
+        )
+
+    def add_tool_result(self, tool_use_id: str, content: str, is_error: bool = False) -> None:
+        """把工具执行结果作为 user 消息追加。
+
+        API 视角：你发给模型的一切都归 user——发成 assistant 会被
+        "roles must alternate" 直接拒绝。工具执行器调用。
+        """
+        result = ToolResultBlock(tool_use_id=tool_use_id, content=content, is_error=is_error)
+        self._append(
+            Message(role="user", content="", tool_results=[result])
+        )
+
+    def add_tool_results(self, results: list[ToolResultBlock]) -> None:
+        """同一 assistant 的所有工具结果放在一条内部消息，协议层负责转换。"""
+        self._append(Message(role="user", content="", tool_results=list(results)))
+
+    def update_usage(
+        self,
+        input_tokens: int,
+        output_tokens: int = 0,
+        cache_read: int = 0,
+        cache_creation: int = 0,
+        *,
+        input_includes_cache: bool = False,
+        messages: list[Message] | None = None,
+    ) -> None:
+        """保存上一轮完整 usage，作为下一轮估算锚点。
+
+        input_includes_cache 用来去掉重复计数：Anthropic 的 input_tokens 不含缓存，
+        OpenAI 的 prompt_tokens 已含 cached_tokens，两者相加的口径必须对齐。
+        """
+        self._anchor_input_tokens = input_tokens + output_tokens + (0 if input_includes_cache else cache_read + cache_creation)
+        self._anchor_chars = sum(_message_chars(m) for m in (self.history if messages is None else messages))
+
+    def estimate_tokens(self, messages: list[Message] | None = None) -> int:
+        """按真实 usage 锚点和字符变化估算当前请求的上下文量。"""
+        chars = sum(_message_chars(m) for m in (self.history if messages is None else messages))
+        if self._anchor_input_tokens is None:
+            return int(chars / 3.5)
+        delta = chars - self._anchor_chars
+        return max(0, self._anchor_input_tokens + int(delta / 3.5))
+
+    def _total_chars(self) -> int:
+        return sum(_message_chars(m) for m in self.history)
+
+    def messages(self) -> list[Message]:
+        """返回列表浅拷贝；块仍共享，改写请求必须先深拷贝。"""
+        return list(self.history)
+
+    def replace_messages(self, messages: list[Message]) -> None:
+        """用压缩后的历史替换当前历史，并清空旧 usage 锚点。"""
+        self._notify(self.on_replace, messages)
+        self.history = deepcopy(messages)
+        self._anchor_input_tokens = None
+        self._anchor_chars = 0
