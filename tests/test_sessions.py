@@ -2,8 +2,9 @@
 
 import json
 
+import codepulse.sessions as sessions_module
 from codepulse.conversation import Conversation
-from codepulse.llm import ThinkingBlock, ToolUseBlock
+from codepulse.llm import Message, ThinkingBlock, ToolUseBlock
 from codepulse.sessions import (
     delete_session,
     list_sessions,
@@ -57,6 +58,76 @@ def test_list_sessions_sorted_newest_first(tmp_path):
 
     metas = list_sessions(str(tmp_path))
     assert [m.session_id for m in metas] == ["new", "old"]
+
+
+def test_list_sessions_reuses_unchanged_metadata_and_invalidates_on_changes(tmp_path, monkeypatch):
+    save_session(str(tmp_path), "cached", _make_conversation())
+    original = sessions_module._scan_jsonl_meta
+    scans = []
+
+    def counted_scan(path, session_id):
+        scans.append(session_id)
+        return original(path, session_id)
+
+    monkeypatch.setattr(sessions_module, "_scan_jsonl_meta", counted_scan)
+    assert list_sessions(str(tmp_path))[0].message_count == 4
+    assert list_sessions(str(tmp_path))[0].message_count == 4
+    assert scans == ["cached"]
+
+    rename_session(tmp_path, "cached", "新标题")
+    assert list_sessions(str(tmp_path))[0].title == "新标题"
+    assert scans == ["cached", "cached"]
+
+    with sessions_module.Writer(tmp_path, "cached") as writer:
+        writer.append(Message("user", "下一轮"))
+    assert list_sessions(str(tmp_path))[0].message_count == 5
+    assert scans == ["cached", "cached", "cached"]
+
+    current = load_session(str(tmp_path), "cached")[0]
+    legacy = tmp_path / ".codepulse" / "sessions" / "cached.json"
+    legacy.write_text(json.dumps({
+        "id": "cached", "title": "较新的旧档", "updated_at": current.updated_at + 1,
+        "messages": [{"role": "user", "content": "旧档内容"}],
+    }, ensure_ascii=False), encoding="utf-8")
+    assert list_sessions(str(tmp_path))[0].title == "较新的旧档"
+    assert scans == ["cached", "cached", "cached", "cached"]
+
+
+def test_streamed_listing_matches_full_load_after_replacements_and_tool_chains(tmp_path):
+    from codepulse.sessions import get_session_file_path
+
+    path = get_session_file_path(tmp_path, "streamed")
+    path.parent.mkdir(parents=True)
+    rows = [
+        {"type": "snapshot", "title": "保存的标题", "ts": 1, "model": "first", "messages": [
+            {"role": "user", "content": "最初的问题"},
+            {"role": "assistant", "content": "回答"},
+        ]},
+        {"role": "user", "content": "后续问题", "ts": 2},
+        {"type": "compact", "ts": 3, "model": "latest", "messages": [
+            {"role": "user", "content": "压缩摘要"},
+            {"role": "assistant", "content": "", "tool_uses": [
+                {"tool_use_id": "call-1", "name": "read_file", "input": {}},
+            ]},
+        ]},
+        {"role": "user", "content": "", "tool_results": [
+            {"tool_use_id": "call-1", "content": "结果"},
+        ], "ts": 4},
+        {"role": "user", "content": "", "tool_results": [
+            {"tool_use_id": "orphan", "content": "孤儿结果"},
+        ], "ts": 5},
+        {"role": "assistant", "content": "完成", "ts": 6},
+        {"type": "snapshot", "title": "坏记录不能覆盖标题", "ts": 7, "messages": [
+            {"role": "invalid", "content": "bad"},
+        ]},
+    ]
+    path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n", encoding="utf-8")
+    listed = list_sessions(str(tmp_path))[0]
+    loaded, _ = load_session(str(tmp_path), "streamed")
+    assert listed == loaded
+    assert listed.message_count == 4
+    assert listed.title == "保存的标题"
+    assert listed.model == "latest"
 
 
 def test_corrupted_session_file_is_skipped(tmp_path):
@@ -197,3 +268,68 @@ def test_legacy_json_with_only_orphans_reports_zero(tmp_path):
     meta, conversation = load_session(str(tmp_path), "onlyorphans")
     assert listed["onlyorphans"].message_count == meta.message_count == 0
     assert conversation.history == []
+
+
+# ── 正开着的会话：不重扫档案 ──────────────────────────────────
+#
+# 侧栏的列表缓存按**文件指纹**失效，而活跃会话每写一条消息指纹就变一次——
+# 于是每轮刷新都要把整个档案重扫一遍（实测 0.6 MiB → 9.6 ms、29 MiB → 93 ms、
+# 58.6 MiB → 178 ms）。`live=` 就是让调用方把内存里的对话交进来，跳过这次扫描。
+
+
+def _scan_spy(monkeypatch):
+    """记录 `_scan_jsonl_meta` 被调用的会话 id。"""
+    scanned = []
+    original = sessions_module._scan_jsonl_meta
+    monkeypatch.setattr(
+        sessions_module, "_scan_jsonl_meta",
+        lambda path, session_id: (scanned.append(session_id), original(path, session_id))[1])
+    return scanned
+
+
+def _append_raw_message(tmp_path, session_id):
+    """模拟一轮回复落盘：指纹改变，旧缓存必然落空。"""
+    archive = sessions_module.get_session_file_path(str(tmp_path), session_id)
+    with archive.open("a", encoding="utf-8") as handle:
+        handle.write('{"role": "assistant", "content": "新回复"}\n')
+
+
+def test_a_changed_archive_is_rescanned_without_live(tmp_path, monkeypatch):
+    """对照组：不传 `live` 时，档案一变就重扫——这正是要避免的开销。"""
+    conversation = _make_conversation()
+    save_session(str(tmp_path), "chat", conversation, title="原始标题")
+    list_sessions(str(tmp_path))
+    scanned = _scan_spy(monkeypatch)
+
+    _append_raw_message(tmp_path, "chat")
+    list_sessions(str(tmp_path))
+
+    assert scanned == ["chat"]
+
+
+def test_a_live_session_is_summarised_without_rescanning(tmp_path, monkeypatch):
+    conversation = _make_conversation()
+    save_session(str(tmp_path), "chat", conversation, title="原始标题")
+    list_sessions(str(tmp_path))
+    scanned = _scan_spy(monkeypatch)
+
+    _append_raw_message(tmp_path, "chat")
+    listed = list_sessions(str(tmp_path), live={"chat": conversation.messages()})
+
+    assert scanned == [], "开着的会话不该再被重扫"
+    meta = next(m for m in listed if m.session_id == "chat")
+    # 标题等字段沿用上一次完整扫描的结果（改名走 metadata.json，不会丢）
+    assert meta.title == "原始标题"
+    # 会变的两个字段来自内存
+    assert meta.message_count == len(conversation.messages())
+
+
+def test_a_live_session_keeps_a_renamed_title(tmp_path):
+    """改名存在 metadata.json 里，覆盖后仍要显示改名后的标题。"""
+    conversation = _make_conversation()
+    save_session(str(tmp_path), "chat", conversation, title="原始标题")
+    rename_session(tmp_path, "chat", "改过的标题")
+    list_sessions(str(tmp_path))
+
+    listed = list_sessions(str(tmp_path), live={"chat": conversation.messages()})
+    assert next(m for m in listed if m.session_id == "chat").title == "改过的标题"

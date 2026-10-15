@@ -65,14 +65,14 @@ from .skills.active import ActiveSkills
 from .skills.catalog import load_catalog
 from .skills.executor import Executor
 from .tool import InstallSkillTool, LoadSkillTool, SkillTool, new_default_registry
-from .config import ConfigError, load, load_mcp_servers, remove_mcp_server, resolve_config_path, upsert_mcp_server, user_config_path
+from .config import ConfigError, load, load_mcp_servers, remove_mcp_server, resolve_config_path, save_providers, upsert_mcp_server, user_config_path
 from .conversation import Conversation
 from .mcp import MCPManager
 from .mcp.trust import remember_trust, server_fingerprint
 from .tool import Result
 from .worktree_adapter import WorktreeAdapter, open_manager
 from .desktop_loop import TurnRunner
-from .sessions import delete_session, export_session, list_sessions, load_session, rename_session
+from .sessions import delete_session, export_session, list_sessions, rename_session
 from .session.controller import SessionController, SessionHost
 from .session.projects import ProjectRegistry, ProjectView
 from .session.hooks import HookBinding
@@ -509,6 +509,29 @@ class LiquidButton(QPushButton):
                         painter.drawRect(QRectF(x-5, y-3, 8, 8))
                     else:
                         painter.drawRect(QRectF(x-4.5, y-4.5, 9, 9))
+                return
+            if name in {"settingsPrimary", "settingsGhost"}:
+                # 设置窗（恒白面板）页脚的动作对。玻璃透镜在白底上几乎不可见，
+                # 所以这里用实色：主操作=强调色实心 + 白字，次操作=白底描边 + 深墨。
+                # 取色是字面量，和 composer 分支同理——这块面板不跟主题翻档。
+                area = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5)
+                hover = self.underMouse() and self.isEnabled()
+                painter.setFont(self.font())
+                if name == "settingsPrimary":
+                    fill = "#2f74e0" if hover else "#3b82f6"
+                    if not self.isEnabled():
+                        fill = "#c3d5f0"
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QColor(fill))
+                    painter.drawRoundedRect(area, 10, 10)
+                    painter.setPen(QColor("#ffffff"))
+                else:
+                    painter.setPen(QPen(QColor("#aebac7" if hover else "#ccd5df"), 1))
+                    painter.setBrush(QColor("#f1f5f9" if hover else "#ffffff"))
+                    painter.drawRoundedRect(area, 10, 10)
+                    painter.setPen(QColor("#3a4654"))
+                painter.drawText(self.rect(), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
+                                 self.text())
                 return
             if name in {"send", "stop"}:
                 painter.setPen(Qt.PenStyle.NoPen)
@@ -1348,6 +1371,9 @@ class ProjectFiles(QSortFilterProxyModel):
 
 
 TOP_BAR_HEIGHT = 46
+# Reference layout: the transcript and composer share a 740px reading lane.
+# It narrows with the window but does not grow across a wide monitor.
+COMPOSER_WIDTH = 740
 
 
 class TopBar(QWidget):
@@ -1450,7 +1476,11 @@ class GlassDialog(QDialog):
         self._reclip_timer.start()
 
     def paintEvent(self, event):
-        with QPainter(self) as painter:
+        # `lightIsland` 的对话框是"恒白面板"（设置窗那棵子树里的表单窗，见
+        # `theme.make_light_island()`）：底色与描边都按浅色档取，否则深色档下
+        # 会出现"白控件压在深灰底上"的割裂感。
+        lens = theme.light_surface() if self.property("lightIsland") else nullcontext()
+        with lens, QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             fill = theme.color(245, 247, 249, 115) if self._acrylic else theme.color(246, 248, 251, 250)
             painter.setBrush(fill)
@@ -1522,18 +1552,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.project_registry = ProjectRegistry(self._settings, self.project, general_project=self._general_project)
         self.project_paths = self.project_registry.paths
         self._project_backends = {}
-        self.background_image_path = str(self._settings.value("background_image", ""))
-
-        self.background_image_name = str(self._settings.value("background_name", ""))
-        self.background_fit = str(self._settings.value("background_fit", "fit"))
-        self.background_position = str(self._settings.value("background_position", "center"))
-        self.background_zoom = bounded_number(self._settings.value("background_zoom", 1.), 1., 1., 4.)
-        self.background_focus_x = bounded_number(self._settings.value("background_focus_x", .5), .5, 0., 1.)
-        self.background_focus_y = bounded_number(self._settings.value("background_focus_y", .5), .5, 0., 1.)
-        if self.background_fit not in {"fit", "fill", "custom"}:
-            self.background_fit = "fit"
-        if self.background_position not in {"top", "center", "bottom"}:
-            self.background_position = "center"
+        # 记住"我读到的是哪一版档案"。关闭时只写回几何/上次项目这类
+        # 便利状态；若期间别的进程写过同一份档案，就跳过写回，别用旧快照
+        # 覆盖新值（多窗口场景下界面"被回退到旧版本"的根因）。
+        from .desktop_settings import profile_stamp
+        self._profile_stamp = profile_stamp(self._settings)
+        from .desktop_background_state import read_background_state
+        for name, value in read_background_state(self._settings).items():
+            setattr(self, name, value)
         self._background_pixmap = self._read_background(self.background_image_path, quiet=True)
         self._background_scaled = QPixmap()
         self._background_cache_key = None
@@ -1657,10 +1683,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         columns.setSpacing(0)
         self.navigation_splitter = NavigationSplitter(self._settings)
         columns.addWidget(self.navigation_splitter, 1)
-        # 顶栏属于**右侧栏**：只覆盖右侧面板的顶部，不横跨整个窗口。
-        # 左侧的侧栏保持整窗全高（顶到窗口上沿），顶上不能压东西——
-        # 原来那条 36px 悬浮标题栏也是这么定位的（`_layout_stage` 里
-        # `left = side.width()`，即"从侧栏右缘起"）。
+        # 顶栏从导航侧栏右缘一直延伸到窗口右缘。右侧面板只占下方内容区，
+        # 打开面板时不会改变顶栏宽度或移动窗口控件。
         self.right_column = QWidget()
         right = QVBoxLayout(self.right_column)
         right.setContentsMargins(0, 0, 0, 0)
@@ -1804,9 +1828,18 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
         self.main_panel = LiquidPanel()
         self.main_panel.setObjectName("mainGlass")
-        # 主区挂在右侧列里、顶栏之下——顶栏与主区同属右侧，视觉上是一条
-        # "不透明条 + 玻璃内容"的竖列。
-        right.addWidget(self.main_panel, 1)
+        content = QWidget()
+        right.addWidget(content, 1)
+        content_columns = QHBoxLayout(content)
+        content_columns.setContentsMargins(0, 0, 0, 0)
+        content_columns.setSpacing(0)
+        self.workspace_column = QWidget()
+        self.workspace_column.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        workspace_layout = QVBoxLayout(self.workspace_column)
+        workspace_layout.setContentsMargins(0, 0, 0, 0)
+        workspace_layout.setSpacing(0)
+        content_columns.addWidget(self.workspace_column, 1)
+        workspace_layout.addWidget(self.main_panel, 1)
         panel_layout = QVBoxLayout(self.main_panel)
         panel_layout.setContentsMargins(0, 0, 0, 0)
         self.main_stack = QStackedWidget()
@@ -1970,7 +2003,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.files_panel = LiquidPanel(radius=18, strength=.5)
         self.files_panel.setObjectName("dockPanel")
         self.files_panel.setFixedWidth(300)
-        columns.addWidget(self.files_panel)
+        content_columns.addWidget(self.files_panel)
         # 面板需要什么动作，这里一次性列清：dock 不再反过来调窗口私有方法，
         # 窗口也不再由面板动态挂属性（属性集与 dock 是否构造过无关）。
         self.dock = desktop_panels.DockController(
@@ -1984,6 +2017,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 clear_active_skills=self._clear_active_skills,
                 insert_prompt=self._insert_prompt,
                 rewind=self._rewind_command,
+                new_chat=self.new_chat,
+                relayout=self._layout_stage,
             ),
         )
         self._populate_files()
@@ -2009,6 +2044,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def eventFilter(self, watched, event):
         kind = event.type()
+        if watched is getattr(self, "stage", None) and kind == QEvent.Type.Resize:
+            relayout = getattr(self, "_compose_relayout", None)
+            if relayout is not None:
+                relayout.start()
         if watched is self and kind == QEvent.Type.WindowActivate:
             self._sync_appearance()
         if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton \
@@ -2261,12 +2300,13 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         navigation = getattr(self, "sidebar_navigation", None)
         if navigation is not None:
             navigation.sync_context_visibility()
-        # 标注图中的红线约从 x=338 到 x=815：以当时约 836px 的主区域
-        # 计算，目标输入卡片约占 57%，而不是铺满整个窗口。
+        # 输入卡片保持设定长度（`COMPOSER_WIDTH`），不随主区域宽度伸缩；
+        # 只有在主区域真的放不下时才按 `max_width` 收窄。
         scrollbar_width = self.transcript.verticalScrollBar().sizeHint().width()
         scroll_space = scrollbar_width+self.transcript.SCROLL_GAP
-        max_width = max(1, self.stage.width()-16-scroll_space)
-        width = min(max(410, round(self.stage.width()*.57)), 740, max_width)
+        # 两侧留出相同空隙，右侧空隙还需容纳对话滚动条。
+        max_width = max(1, self.stage.width()-2*(8+scroll_space))
+        width = min(COMPOSER_WIDTH, max_width)
         # 计划模式的徽标必须可见；仅此模式为额外控件预留空间。
         if self.plan_mode:
             width = min(max(width, 560), max_width)
@@ -2279,11 +2319,15 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 reserved += min(widget.maximumWidth(), max(widget.minimumWidth(), widget.sizeHint().width()))
         self.provider_menu.setMaximumWidth(max(85, min(240, width-reserved)))
         height = self.compose_layout.sizeHint().height()
-        # 标注左侧约 x=338（主区域起点约 x=209），即主区域左起 16%。
-        # 仅会话中按标注左对齐；欢迎语仍维持居中布局。
-        centered_x = (self.stage.width()-width)//2
-        x = max(8, min(self.stage.width()-width-scroll_space-8,
-                       round(self.stage.width()*.16) if self.showing_chat else centered_x))
+        # 输入卡片**严格水平居中**：左右两侧空白宽度必须相等。
+        # 曾经的写法是按主区域宽度的固定比例取 x（`round(width*.16)`），那是照着
+        # 745px 宽的参考窗口调的——宽度一变，左右间隙就不再相等（1440 偏左 14px、
+        # 1100 偏右 28px），用户直接截图报过。这里改成用剩余空间除以二，
+        # 与窗口宽度、窄屏回退、内容动态变化都无关。
+        # 右侧那一栏对滚动条的预留（`scroll_space`）已经通过 `max_width` 收进
+        # 卡片宽度里，所以横向只需对"stage 宽度减去卡片宽度"二分即可，
+        # 不能再额外扣，否则又会偏左。
+        x = max(0, round((self.stage.width()-width)/2))
         bottom_margin = 0 if self.showing_chat else 20
         desired_y = self.stage.height()-height-bottom_margin if self.showing_chat else round(self.stage.height()*.68-height/2)
         y = min(max(0, desired_y), max(0, self.stage.height()-height-bottom_margin))
@@ -2391,18 +2435,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     @staticmethod
     def _make_settings() -> QSettings:
-        """桌面端设置的统一入口：`QSettings("CodePulse", "Desktop")`。
+        """Use one explicit file across desktop and development launch contexts."""
+        from .desktop_settings import open_desktop_settings
+        return open_desktop_settings(settings_factory=QSettings)
 
-        单独抽成一个静态方法，是为了让测试能用 monkeypatch 把它指到临时文件里。
-        注意：`QSettings.setDefaultFormat(IniFormat) + setPath` 对这种「组织名/应用名」
-        形式的构造**根本不生效**（实测 `format()` 仍是 NativeFormat、`fileName()` 仍是
-        注册表），所以隔离必须靠 monkeypatch 这个工厂，而不是去动全局默认值。
-
-        这里通过模块级名字 `QSettings` 引用，是为了保留旧测试里
-        `monkeypatch.setattr(desktop_glass, "QSettings", ...)` 的注入点——直接写死
-        `PySide6.QtCore.QSettings` 会让那类测试失效。
-        """
-        return QSettings("CodePulse", "Desktop")
+    def _profile_stale(self) -> bool:
+        """别的进程在本次启动之后改过这份档案 —— 别再写回我的旧快照。"""
+        from .desktop_settings import overwritten_by_another_process
+        return overwritten_by_another_process(self._settings, getattr(self, "_profile_stamp", None))
 
     @staticmethod
     def _read_background(path, *, quiet=False):
@@ -2457,7 +2497,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def _commit_background(self, values):
         """Persist touched keys before applying them; a failed flush leaves the UI intact."""
-        from .desktop_background_state import apply_saved_background
+        from .desktop_background_state import BACKGROUND_IMAGE_COMMIT_KEY, apply_saved_background
+        from .desktop_appearance_audit import record_appearance_event
+
+        values = dict(values)
+        if "background_image" in values:
+            values[BACKGROUND_IMAGE_COMMIT_KEY] = values["background_image"] or ""
 
         settings = desktop_panels._settings_for_write(self._settings)
         settings.sync()
@@ -2481,7 +2526,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             if settings is not self._settings:
                 self._settings.sync()
             self._set_status(f"保存背景设置失败：{exc}")
+            record_appearance_event(settings, "wallpaper-save-failed", requested=values,
+                                    error=str(exc))
             return False
+        record_appearance_event(settings, "wallpaper-saved",
+                                before={key: raw for key, (_, raw) in previous.items()},
+                                after=values)
         # Tests may swap this window's settings backend after construction.
         # Apply its actual store before broadcasting through the coordinator.
         if settings is not self._settings:
@@ -2790,14 +2840,49 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _provider_changed(self, index):
         if not self.busy:
             self.provider_index = index
-            executor = getattr(self, "skill_executor", None)
-            if executor is not None and 0 <= index < len(self.providers):
-                executor.config = self.providers[index]
-            self.context_window = self._provider_window(index)
-            ring = getattr(self, "context_ring", None)
-            if ring is not None:
-                ring.refresh()
+            self._sync_provider_runtime()
             self._persist_preferences(provider_index=index)
+
+    def _sync_provider_runtime(self) -> None:
+        """把依赖"当前 provider"的运行时对象重新对齐。
+
+        模型配置变了（换模型、或在设置里改了接入列表）之后，skill 执行器、
+        上下文窗口和圆环都还指着旧的那一份，必须整体刷新一次。
+        """
+        if not self.providers:
+            return
+        index = min(max(self.provider_index, 0), len(self.providers) - 1)
+        executor = getattr(self, "skill_executor", None)
+        if executor is not None:
+            executor.config = self.providers[index]
+        self.context_window = self._provider_window(index)
+        ring = getattr(self, "context_ring", None)
+        if ring is not None:
+            ring.refresh()
+
+    def _persist_provider_changes(self, builder) -> Path | None:
+        """把设置窗「模型」页的草稿写回 config.yaml，并把新配置装回运行时。
+
+        写盘失败**不中断**偏好保存：权限 / 外观该存还是要存，模型这次没存上
+        只报一行状态，用户下次再点保存即可。
+        """
+        changed = getattr(builder, "providers_changed", None)
+        if not callable(changed) or not changed():
+            return None
+        providers = builder.result_providers()
+        if not providers:
+            return None
+        try:
+            path = save_providers(self.project, providers, user_config=self.user_config_path)
+            self.config = load(path)
+        except (OSError, ConfigError) as exc:
+            self._set_status(f"保存模型配置失败：{exc}")
+            return None
+        self.providers = self.config.providers
+        self.provider_index = min(max(self.provider_index, 0), max(0, len(self.providers) - 1))
+        self._rebuild_provider_menu()
+        self._sync_provider_runtime()
+        return path
 
     def _capability_changed(self, index):
         if not self.busy:
@@ -3062,27 +3147,59 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if getattr(controller, "_forcing", False):
             self._rendered_theme = None
         self.apply_theme(appearance.theme)
-        self._apply_appearance(appearance)
+        self._apply_appearance(appearance, fields=controller.preview_fields,
+                               live=controller.live_preview)
         builder = getattr(self, "_settings_builder", None)
         sync = getattr(builder, "sync_saved_appearance", None)
         if callable(sync):
             sync(controller.committed)
-        from .desktop_background_state import apply_saved_background
-        apply_saved_background(self)
+        # 拖动中的中间态不必再核一遍壁纸：它读 QSettings，还会对壁纸文件做一次
+        # stat——外观调节期间壁纸不可能被别的窗口换掉，逐帧核纯属白读。
+        if not controller.live_preview:
+            from .desktop_background_state import apply_saved_background
+            apply_saved_background(self)
 
-    def _preview_appearance(self, preferences, changed_fields=None):
-        """Keep the settings draft separate from committed preferences."""
-        self._appearance_controller.preview(self, preferences, changed_fields)
+    def _preview_appearance(self, preferences, changed_fields=None, *, live=False):
+        """Keep the settings draft separate from committed preferences.
 
-    def _apply_appearance(self, preferences):
+        `live=True` 是"用户正按着滑动条 / 步进按钮"的中间态。窗口据此走轻量档：
+        只做看得见的那部分（面板重绘、气泡、滚动条），把对话区那棵长文本树留到
+        松手后的一次完整落账——拖动时设置页正盖在它上面，重排它纯属白烧帧。
+        """
+        self._appearance_controller.preview(self, preferences, changed_fields, live=live)
+
+    def _apply_appearance(self, preferences, fields=None, *, live=False):
+        """把一份外观落到窗口上。
+
+        `fields` 是"本次真正改动的字段"（`None` / 空集 = 全部重来）。以前不管改哪一项
+        都走完整路径，于是**拖玻璃不透明度**也会把每条消息的富文本重排一遍——这才是
+        滑动卡顿的根。现在只有字体类改动才碰文本，其余各走各的便宜分支。
+        """
+        # 传进来的多半是 `controller.effective`——一份只由 `APPEARANCE_FIELDS` 拼出来
+        # 的"外观快照"。`show_elapsed` / `show_usage` / `show_thinking` 属于"怎么显示"
+        # 而非"长什么样"，不在 `APPEARANCE_FIELDS` 里，快照里带的是控制器**构造时**的
+        # 旧值（`refresh()` 也从不刷新它们）。消息只在 `ChatMessage.apply_appearance`
+        # 里读 `show_elapsed`，不把窗口自己的真实值盖回去，"关掉显示耗时"就永远落不到
+        # 任何一条消息上——这正是 `test_ui_audit_fixes` 里那条用例在断的东西。
+        preferences = replace(preferences, show_elapsed=self.show_elapsed,
+                              show_usage=self.show_usage,
+                              show_thinking=self.show_thinking)
         self._appearance_preferences = replace(preferences)
-        self.transcript.apply_appearance(self._appearance_preferences)
-        font = text_font(preferences.chat_font_size, family=preferences.chat_font_family)
-        self.input.setFont(font)
-        # 字号和白卡墨色必须同一条 setStyleSheet 路径（见 _apply_input_surface_style）。
-        self._apply_input_surface_style(preferences.chat_font_size)
-        # 字号变了行高就变了，单行基准高度和最大行数都要重新折算。
-        self.input.sync_height()
+        # 空集与 None 同义：草稿没有任何偏离时无从"按字段裁剪"，保守走完整路径。
+        full = not fields or "theme" in fields
+        fonts = full or bool(fields & {"chat_font_size", "chat_font_family"})
+        # 容器部分（滚动条、边距）永远当场生效；逐条重排消息由 `live` 决定。
+        self.transcript.apply_appearance(
+            self._appearance_preferences, None if full else fields, live=live)
+        # 拖动中的中间态若输入框不可见（设置页嵌在 main_stack 里就是这种情况），
+        # 就不必为它重贴一次样式表——setStyleSheet 会触发整棵子树的样式重抛光。
+        if fonts and not (live and not self.input.isVisible()):
+            font = text_font(preferences.chat_font_size, family=preferences.chat_font_family)
+            self.input.setFont(font)
+            # 字号和白卡墨色必须同一条 setStyleSheet 路径（见 _apply_input_surface_style）。
+            self._apply_input_surface_style(preferences.chat_font_size)
+            # 字号变了行高就变了，单行基准高度和最大行数都要重新折算。
+            self.input.sync_height()
         self.side.update()
         self.main_panel.update()
         self.files_panel.update()
@@ -3129,6 +3246,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             # Ignore late signals from a settings page that has been replaced.
             if self._settings_dialog is not dialog:
                 return
+            # 合流的预览定时器可能还挂着一次未落的草稿；先摘掉，免得它在本页
+            # 已经关闭之后又把旧草稿推给窗口。
+            stop_preview = getattr(builder, "_stop_preview", None)
+            if callable(stop_preview):
+                stop_preview()
             preferences = builder.result() if (
                 result == QDialog.DialogCode.Accepted and self.project == settings_project
             ) else None
@@ -3143,6 +3265,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 self.side.setVisible(side_visible)
                 dialog.deleteLater()
                 QTimer.singleShot(0, self, self._layout_stage)
+            saved_models = None
+            if preferences is not None:
+                # 先落模型配置再应用偏好：偏好里的 provider_index 要按**新的**
+                # provider 数量来钳制，顺序反过来会用到过期的列表长度。
+                saved_models = self._persist_provider_changes(builder)
             if preferences is not None and self._apply_settings(preferences, changed_fields=fields):
                 background = getattr(builder, "result_background", None)
                 background_changed = getattr(builder, "background_changed", lambda: True)
@@ -3152,6 +3279,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                         self._apply_background_layout(*builder.result_background_layout())
                 elif callable(background) and layout_changed():
                     self._apply_background_layout(*builder.result_background_layout())
+                if saved_models is not None:
+                    # _apply_settings 会把状态栏清空，所以这句要放在它之后。
+                    self._set_status(f"模型配置已写入 {saved_models}")
             self._appearance_controller.finish(self)
 
         dialog.finished.connect(finished)
@@ -3426,7 +3556,6 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if provider is None or registry is None:
             return None
         from .agent.agent_tool import SubAgentHost
-        from dataclasses import replace
         from .llm import new_provider
         cfg = self.providers[min(max(self.provider_index, 0), len(self.providers) - 1)]
 
@@ -3439,19 +3568,17 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             version=__version__,
             cwd=self.effective_cwd(),
             system_prompt=self._skill_system_prompt(),
-            provider_factory=lambda model: new_provider(replace(cfg, model=model)) if model else None,
+            provider_factory=lambda model: new_provider(cfg.for_model(model)) if model else None,
         )
 
     def _provider_for_model(self, model):
         """Role definitions may pin a model; other roles inherit the current one."""
         if not model or not self.providers:
             return None
-        from dataclasses import replace
-
         from .llm import new_provider
 
         index = min(max(self.provider_index, 0), len(self.providers) - 1)
-        return new_provider(replace(self.providers[index], model=model))
+        return new_provider(self.providers[index].for_model(model))
 
     def _start_task_notifications(self):
         loop = self.worker_loop()
@@ -4074,7 +4201,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._edit_draft = self.input.toPlainText()
             self._edit_attachments = (dict(self._attached_files), dict(self._attached_images))
         self._editing_message = message
-        self.input.setPlainText(message.body.toPlainText())
+        # Historical rows may show a short preview. Edit the original message,
+        # rather than the text currently laid out in its widget.
+        self.input.setPlainText(self.conversation.history[index].content)
         self._attached_files = {}
         self._attached_images = {f"history:{i}": image for i, image in enumerate(self.conversation.history[index].images)}
         self._refresh_attachments()
@@ -4611,26 +4740,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         except (OSError, UnicodeError, ValueError) as exc:
             self._set_status(f"无法预览 {path.name}：{exc}")
             return
-        viewer = GlassDialog(self)
-        viewer.setWindowTitle(f"{path.name} · CodePulse")
-        viewer.resize(850, 620)
-        layout = QVBoxLayout(viewer)
-        layout.setContentsMargins(22, 20, 22, 20)
-        row = QHBoxLayout()
-        row.addWidget(label(str(path.relative_to(self.project))))
-        row.addStretch()
-        row.addWidget(button("×", viewer.close, width=36))
-        layout.addLayout(row)
-        text = ChatPlainTextEdit(content)
-        text.setFont(text_font(14, mono=True))
-        text.setStyleSheet(
-            f"font-family:{typography.font_css(mono=True)};"
-            f" font-weight:{typography.font_weight(mono=True)}; font-size:14px; color:{typography.INK};")
-        text.setReadOnly(True)
-        layout.addWidget(text, 1)
+        from .desktop_file_preview import FilePreviewDialog
+
+        viewer = FilePreviewDialog(path, content, self)
         self._viewers.append(viewer)
         viewer.finished.connect(lambda _result: self._viewers.remove(viewer) if viewer in self._viewers else None)
         viewer.show()
+        viewer.raise_()
+        viewer.activateWindow()
 
     def change_project(self):
         if self.busy:
@@ -4687,6 +4804,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         ))
 
     def _restore_project_view(self):
+        self._project_restore_done = False
         view = self.project_registry.views.get(self.project)
         if view is not None:
             self.conversation = view.conversation
@@ -4702,29 +4820,46 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self.input.setPlainText(view.draft)
             self._refresh_attachments()
             self._set_status("")
+            self._finish_project_restore()
+            return
+        self._attached_files.clear()
+        self._attached_images.clear()
+        self.session_search.clear()
+        self.total_input_tokens = self.total_output_tokens = 0
+        self.cache_read_tokens = self.cache_write_tokens = 0
+        self._refresh_attachments()
+        session_id = self._settings.value(self._project_session_key(self.project), "")
+        if isinstance(session_id, str) and session_id:
+            # 走侧栏打开的同一条路径：首屏有界、超大档案交给后台线程读。
+            # 项目恢复因此不再取决于它上次会话的上下文有多大。
+            accepted = self.conversation_view._request_session_open(
+                self.project, session_id, title=None, from_sidebar=False, announce=False,
+                on_opened=self._finish_project_restore,
+                on_failure=self._forget_restored_session)
+            if not accepted:
+                self._finish_project_restore()
         else:
-            self._attached_files.clear()
-            self._attached_images.clear()
-            self.session_search.clear()
-            self.total_input_tokens = self.total_output_tokens = 0
-            self.cache_read_tokens = self.cache_write_tokens = 0
-            self._refresh_attachments()
-            session_id = self._settings.value(self._project_session_key(self.project), "")
-            if isinstance(session_id, str) and session_id:
-                try:
-                    metadata, self.conversation = load_session(str(self.project), session_id)
-                except (OSError, ValueError):
-                    self._settings.remove(self._project_session_key(self.project))
-                else:
-                    self._adopt_session(session_id)
-                    self._render_conversation()
-                    self._set_chat_mode(bool(self.conversation.history))
-                    self._set_chat_title(self.sidebar_navigation.title(metadata))
-        self._refresh_sessions()
+            self._finish_project_restore()
 
+    def _finish_project_restore(self):
+        """Close out a project restore once its conversation is actually bound.
+
+        The archive may still be loading in the background, so the restore
+        callback calls this again when it lands; the local flag keeps the
+        refresh and the SessionResume hook to exactly one run per restore.
+        """
+        if self._project_restore_done:
+            return
+        self._project_restore_done = True
+        self._refresh_sessions()
         if self.session_id:
             self._session_hooks_started = True
             self._spawn_hook_chain((HookEvent.SESSION_RESUME, self._hook_payload(HookEvent.SESSION_RESUME)))
+
+    def _forget_restored_session(self, _error=None):
+        """A remembered session that no longer loads must not be retried."""
+        self._settings.remove(self._project_session_key(self.project))
+        self._finish_project_restore()
 
     def _set_project(self, project: Path, *, opened: bool, silent: bool = False):
         # `opened` 原本决定要不要在输入框里显示「当前工作文件夹」胶囊。那个胶囊已经删掉
@@ -4811,7 +4946,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             # closing the window cannot drop the turn that is still running.
             join(timeout=3.0)
         self._remember_project_view()
-        if self._remember_geometry:
+        if self._remember_geometry and not self._profile_stale():
             self._settings.setValue("geometry", self.saveGeometry())
             self._settings.sync()
         for selector in (self.provider_menu, self.permission_menu):
@@ -4861,9 +4996,19 @@ def main():
     # 否则 FONT_STACK 里的主字体还不存在、这一轮会回退到雅黑。
     load_user_fonts()
     app.setFont(SilverDesktopApp._text_font(14))
+    # 单实例守卫必须先于窗口构造：多个窗口并存时，各自关闭都会把内存里的
+    # 设置快照写回同一份 desktop.ini，后关的覆盖先关的（界面"被回退"的根因）。
+    from .desktop_instance import SingleInstance, activate_existing_window, notify_already_running
+
+    instance = SingleInstance()
+    if not instance.acquire():
+        activate_existing_window()
+        notify_already_running()
+        return
+    app.aboutToQuit.connect(instance.release)
     try:
         window = SilverDesktopApp(Path(__file__).resolve().parents[2])
-    except ConfigError as exc:
+    except (ConfigError, OSError) as exc:
         dialog = GlassDialog()
         dialog.setWindowTitle("CodePulse 配置错误")
         dialog.setMinimumWidth(480)
@@ -4886,4 +5031,19 @@ def main():
     window._remember_geometry = True
     window.show()
     window.input.setFocus()
+    from .desktop_appearance_audit import record_appearance_event
+    def record_startup():
+        appearance = window._appearance_controller.effective
+        record_appearance_event(
+            window._settings, "desktop-started", source=str(Path(__file__).resolve()),
+            entrypoint=sys.argv[0],
+            project=str(window.project), saved_theme=appearance.theme,
+            rendered_theme=window._rendered_theme, runtime_theme=theme.current(),
+            reference_components=window.reference_chrome.active,
+            font_size=appearance.chat_font_size, background=window.background_image_path,
+            composer_width=window.composer.width(),
+            composer_x=window.composer.mapTo(window.stage, QPoint()).x(),
+            window_size=[window.width(), window.height()],
+        )
+    QTimer.singleShot(1200, window, record_startup)
     app.exec()

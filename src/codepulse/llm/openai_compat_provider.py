@@ -17,7 +17,17 @@ import openai as _openai
 from openai import AsyncOpenAI
 
 from ..config import ProviderConfig
-from . import Request, StreamEnd, StreamEvent, TextDelta, ToolCallStart, ToolCallDelta, normalize_request
+from . import (
+    Request,
+    StreamEnd,
+    StreamEvent,
+    TextDelta,
+    ToolCallStart,
+    ToolCallDelta,
+    client_options,
+    generation_options,
+    normalize_request,
+)
 from .errors import (
     AuthenticationError,
     LLMError,
@@ -37,11 +47,16 @@ if TYPE_CHECKING:
 
 class OpenAICompatProvider:
     def __init__(self, cfg: ProviderConfig) -> None:
-        self._client = AsyncOpenAI(api_key=cfg.api_key, base_url=cfg.base_url or None)
+        self._client = AsyncOpenAI(
+            api_key=cfg.api_key, base_url=cfg.base_url or None, **client_options(cfg)
+        )
         self._model = cfg.model
         self._name = cfg.name
         self._max_output_tokens = cfg.max_output_tokens
         self._context_window = resolve_context_window(cfg.context_window, cfg.model, cfg.protocol)
+        self._capabilities = cfg.capabilities
+        # Chat Completions 没有思考模式，采样参数永远可以发。
+        self._gen_options = generation_options(cfg)
 
     @property
     def name(self) -> str:
@@ -54,6 +69,10 @@ class OpenAICompatProvider:
     @property
     def context_window(self) -> int:
         return self._context_window
+
+    @property
+    def capabilities(self) -> frozenset[str]:
+        return self._capabilities
 
     async def stream(
         self,
@@ -78,6 +97,8 @@ class OpenAICompatProvider:
             "max_tokens": self._max_output_tokens,
             "stream": True,
         }
+        # 采样参数先铺底、结构字段后覆盖：用户 params 能调 temperature，但不能顶掉 messages。
+        kwargs = {**self._gen_options, **kwargs}
         if req.tools:
             kwargs["tools"] = build_tool_definitions(req.tools, "openai-compat")
 

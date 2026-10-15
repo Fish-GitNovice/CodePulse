@@ -6,26 +6,56 @@
 #   ~/.codepulse/config.yaml          → 用户级全局默认，所有没有项目配置的目录自动继承
 # （技能、MCP、记忆、指令同样是「项目级覆盖用户级」的两层结构。）
 #
-# protocol 三选一：
-#   anthropic     → Anthropic Messages API（/v1/messages，支持 thinking/prompt cache）
-#   openai        → OpenAI Responses API（/v1/responses，官方新一代接口）
-#   openai-compat → OpenAI Chat Completions（/v1/chat/completions，兼容端点通用）
+# ─────────────────────────────────────────────────────────────
+# 写法一（推荐）：用内置目录，一行接入
+#
+#   `use:` 引用内置 provider，自动补齐协议、端点与密钥环境变量名，
+#   你只需要回答"用哪家、哪个模型"。
+#
+#   可用：anthropic / openai / deepseek / moonshot / dashscope / zhipu
+#         siliconflow / openrouter / gemini / ollama
+# ─────────────────────────────────────────────────────────────
 providers:
-  - name: xiaoni                             # 显示在状态栏的名字，随便起
-    protocol: openai                         # 见上方三选一
-    base_url: https://api.example.com/v1     # 中转站地址（OpenAI 协议带 /v1）；官方端点可删掉这行
-    api_key: "${XIAONI_API_KEY}"            # 从环境变量读取，不要写真实 key
-    model: gpt-5.5                           # 模型名，以服务方列表为准
-    thinking: false                          # 仅 anthropic 协议生效
-    # max_output_tokens: 4096                # 单轮生成预算（可选，默认 4096）
-    # context_window: 128000                 # 按实际模型/中转站限制填写；用于压缩阈值
-    # 自动压缩在窗口减去 33000 tokens 时触发；小窗口提前到窗口的一半。
+  - use: deepseek                       # 内置 provider；协议与端点自动带上
+    model: deepseek-chat                # 模型名（目录里没有的照写，只是没有预设元数据）
+    # api_key: "${DEEPSEEK_API_KEY}"    # 不写就从 DEEPSEEK_API_KEY 读，无需手动指定
+    # name: 我的 DeepSeek                # 状态栏显示名，默认取 provider 名
+
+  # 本地模型不需要密钥，目录里已标记 api_key_required: false
+  # - use: ollama
+  #   model: qwen2.5-coder:7b
+
+# ─────────────────────────────────────────────────────────────
+# 写法二：完全自定义（中转站 / 私有端点 / 目录没收录的服务）
+#   protocol 三选一：
+#     anthropic     → Anthropic Messages API（/v1/messages，支持 thinking/prompt cache）
+#     openai        → OpenAI Responses API（/v1/responses，官方新一代接口）
+#     openai-compat → OpenAI Chat Completions（/v1/chat/completions，兼容端点通用）
+# ─────────────────────────────────────────────────────────────
+  # - name: xiaoni
+  #   protocol: openai
+  #   base_url: https://api.example.com/v1   # 中转站地址（OpenAI 协议带 /v1）；官方端点可删掉这行
+  #   api_key: "${XIAONI_API_KEY}"           # 从环境变量读取，不要写真实 key
+  #   model: gpt-5.5
+  #
+  #   # ── 以下全部可选 ──
+  #   thinking: false              # 扩展思考；协议不支持时会自动忽略并告警
+  #   max_output_tokens: 4096      # 单轮生成预算（默认 4096）
+  #   context_window: 128000       # 按实际模型/中转站限制填写；用于压缩阈值
+  #   temperature: 0.7             # 采样温度（0 ~ 2）
+  #   top_p: 0.9                   # 核采样（0 ~ 1）
+  #   timeout: 60                  # 单次请求超时（秒）
+  #   max_retries: 2               # SDK 层重试次数
+  #   capabilities: [tool_use, vision]        # 覆盖能力声明；不写则按「协议默认 + 目录预设」推断
+  #   headers:                     # 附加请求头，支持 ${ENV} 引用
+  #     X-Trace-Id: codepulse
+  #   params:                      # 附加请求体参数，原样透传（目录/协议没预料到的参数走这里）
+  #     enable_thinking: false
+  #
+  #   能力名：tool_use / vision / thinking / prompt_cache / json_mode / streaming
+  #   （vision 也接受 Continue 风格的别名 image_input）
+  #
+  #   自动压缩在窗口减去 33000 tokens 时触发；小窗口提前到窗口的一半。
+
 # 跨会话上下文：项目根/CODEPULSE.md、项目 .codepulse/CODEPULSE.md、用户 ~/.codepulse/CODEPULSE.md
 # 按项目到用户的优先级加载；.codepulse/sessions/ 保存 JSONL 会话，memory/ 保存自动笔记索引。
-
-  # 第二个 provider 示例（配置两条以上时，启动会出现选择列表）
-  # - name: official-claude
-  #   protocol: anthropic
-  #   api_key: sk-ant-xxxxxxxx
-  #   model: claude-sonnet-4-6
-  #   thinking: false

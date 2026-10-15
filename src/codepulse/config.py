@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import re
@@ -15,6 +15,14 @@ import sys
 from typing import Literal, Any
 
 import yaml
+
+from .provider_catalog import (
+    CAP_THINKING,
+    provider_keys,
+    resolve_capabilities,
+    resolve_model,
+    resolve_provider,
+)
 
 
 class ConfigError(Exception):
@@ -31,6 +39,43 @@ class ProviderConfig:
     thinking: bool = False                      # 扩展思考：anthropic 走思考预算，openai 请求推理摘要
     max_output_tokens: int = 4096               # 单轮生成预算
     context_window: int | None = None           # 显式上下文窗口；None 走 validator 探测
+
+    # ── 模型配置 v2：以下字段全部可选，旧配置逐字不改也照常工作 ──
+    # 目录预设 key（YAML 里写 `use: deepseek`）；空串表示"完全自定义"，不查目录。
+    provider: str = ""
+    # 已解析的能力集合（显式 > 目录预设 > 协议默认），见 provider_catalog。
+    capabilities: frozenset[str] = field(default_factory=frozenset)
+    temperature: float | None = None            # 采样温度；None 用服务端默认
+    top_p: float | None = None                  # 核采样；None 用服务端默认
+    timeout: float | None = None                # 单次请求超时（秒）；None 用 SDK 默认
+    max_retries: int | None = None              # SDK 层重试次数；None 用 SDK 默认
+    headers: dict[str, str] = field(default_factory=dict)   # 附加请求头（支持 ${ENV}）
+    params: dict[str, Any] = field(default_factory=dict)    # 附加请求体参数，原样透传
+    # 能力是否由用户显式声明：显式声明在换模型时保持不动，推断出来的则按新模型重算。
+    capabilities_explicit: bool = False
+
+    def supports(self, capability: str) -> bool:
+        """该 provider 是否声明了某项能力（vision / tool_use / thinking …）。"""
+        return capability in self.capabilities
+
+    def for_model(self, model: str) -> "ProviderConfig":
+        """换模型：重算"模型元数据"类派生字段，其余原样保留。
+
+        UI 换模型、子 Agent 角色 pin 模型都会走到这里。能力是**模型元数据**，
+        换了模型就该按新模型重新解析——否则换成不支持视觉的模型后，
+        上层还以为能收图。反过来，用户显式声明过能力就是"以我为准"，
+        换模型也不该被覆盖。
+
+        `context_window` 不在这里重算：它可能是用户按中转站限制手填的 provider 级配置，
+        而 provider 构造时 `resolve_context_window` 已经会在它是 None 时按新模型推断。
+        """
+        if self.capabilities_explicit:
+            return replace(self, model=model)
+        return replace(
+            self,
+            model=model,
+            capabilities=resolve_capabilities(self.protocol, provider=self.provider, model=model),
+        )
 
 
 @dataclass
@@ -59,7 +104,6 @@ class MCPServerConfig:
 
 
 _PROTOCOLS = ("anthropic", "openai", "openai-compat")
-_REQUIRED_FIELDS = ("name", "protocol", "api_key", "model")
 # 匹配 "${VAR_NAME}" 整体：变量名必须以下划线或字母开头
 _ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
@@ -91,6 +135,84 @@ def _expand_api_key(value: object, index: int) -> str:
             file=sys.stderr,
         )
     return os.path.expandvars(raw)
+
+
+def _expand_env_refs(value: str, where: str) -> str:
+    """把字符串里所有 ``${VAR}`` 替换成环境变量值；未设置的变量报错。
+
+    与 api_key 的 fullmatch 策略不同：headers 里常见 "Bearer ${TOKEN}" 这种混写，
+    所以要全局替换而不是整串匹配。报错也点名位置（providers[0].headers.Authorization）。
+    """
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        resolved = os.environ.get(name, "").strip()
+        if not resolved:
+            raise ConfigError(f"{where} 引用的环境变量 {name} 未设置")
+        return resolved
+
+    return _ENV_VAR_PATTERN.sub(replace, value)
+
+
+def _optional_number(
+    item: dict, key: str, index: int, *, low: float, high: float, low_exclusive: bool = False
+) -> float | None:
+    """解析可选浮点字段并做区间校验；未写返回 None（表示"用服务端默认"）。
+
+    ``low_exclusive=True`` 用于 timeout 这类"必须大于 0"的字段：0 秒超时没有意义，
+    但写成 ``low=0`` 的闭区间会把它放过去。
+    """
+    raw = item.get(key)
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ConfigError(f"providers[{index}].{key} 必须是数字")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"providers[{index}].{key} 必须是数字") from exc
+    in_range = (low < value <= high) if low_exclusive else (low <= value <= high)
+    if not in_range:
+        bound = f"({low}, {high}]" if low_exclusive else f"{low} ~ {high}"
+        raise ConfigError(f"providers[{index}].{key} 必须在 {bound} 之间，当前为 {value}")
+    return value
+
+
+def _optional_int(item: dict, key: str, index: int, *, minimum: int) -> int | None:
+    """解析可选整数字段；bool 与浮点一律拒绝（1.5 次重试没有意义）。"""
+    raw = item.get(key)
+    if raw is None:
+        return None
+    if isinstance(raw, (bool, float)):
+        raise ConfigError(f"providers[{index}].{key} 必须是整数")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"providers[{index}].{key} 必须是整数") from exc
+    if value < minimum:
+        raise ConfigError(f"providers[{index}].{key} 不能小于 {minimum}")
+    return value
+
+
+def _string_map(item: dict, key: str, index: int) -> dict[str, str]:
+    """解析字符串键值对字段（headers），值支持 ${ENV} 引用。"""
+    raw = item.get(key)
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in raw.items()
+    ):
+        raise ConfigError(f"providers[{index}].{key} 必须是字符串键值对")
+    return {k: _expand_env_refs(v, f"providers[{index}].{key}.{k}") for k, v in raw.items()}
+
+
+def _params_map(item: dict, index: int) -> dict[str, Any]:
+    """附加请求体参数：不做 ${ENV} 展开（它们是模型参数，不是密钥），原样透传。"""
+    raw = item.get("params")
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"providers[{index}].params 必须是键值映射")
+    return dict(raw)
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -209,6 +331,96 @@ def load_effective(root: str | Path, *, user_config: str | Path | None = None) -
     return load(path)
 
 
+def effective_config_path(root: str | Path, *, user_config: str | Path | None = None) -> Path:
+    """桌面端保存模型配置时该落到哪个文件。
+
+    口径是"你改的就是你看到的那个"：加载时生效的是哪个文件，就写回哪个文件
+    （项目自带配置 → 项目文件；只有全局默认 → 全局文件）；两者都没有时新建
+    项目级 ``.codepulse/config.yaml``。界面会把完整路径显示出来，不让人猜。
+    """
+    return resolve_config_path(root, user_config=user_config) or project_config_path(root)
+
+
+def provider_mapping(cfg: ProviderConfig) -> dict[str, Any]:
+    """:class:`ProviderConfig` → 可写回 YAML 的映射。
+
+    三个取舍，目标都是让写出来的配置**和手写的一样干净**：
+    - 等于默认值的字段不落盘，否则每个 provider 都会被灌满
+      ``thinking: false`` / ``max_output_tokens: 4096`` 这类噪音；
+    - 用 ``use:`` 引入的 provider，协议 / 端点 / 名字若与目录预设一致就不重复写，
+      保持"两行接入"的样子；改过（例如指向中转站）才显式落盘；
+    - ``context_window`` / ``max_output_tokens`` 与目录预设推断出的值相同时也不写——
+      那是推导出来的，不是用户钉死的，写进去反而会把预设锁死。
+    """
+    preset = resolve_provider(cfg.provider) if cfg.provider else None
+    model_preset = resolve_model(cfg.provider, cfg.model) if cfg.provider else None
+    data: dict[str, Any] = {}
+    if preset is not None:
+        data["use"] = cfg.provider
+    if preset is None or cfg.name != preset.key:
+        data["name"] = cfg.name
+    if preset is None or preset.protocol != cfg.protocol:
+        data["protocol"] = cfg.protocol
+    if cfg.base_url and (preset is None or preset.base_url != cfg.base_url):
+        data["base_url"] = cfg.base_url
+    data["api_key"] = cfg.api_key
+    data["model"] = cfg.model
+    if cfg.thinking:
+        data["thinking"] = True
+    derived_output = model_preset.max_output_tokens if model_preset is not None else None
+    if cfg.max_output_tokens != 4096 and cfg.max_output_tokens != derived_output:
+        data["max_output_tokens"] = cfg.max_output_tokens
+    derived_window = model_preset.context_window if model_preset is not None else None
+    if cfg.context_window is not None and cfg.context_window != derived_window:
+        data["context_window"] = cfg.context_window
+    if cfg.capabilities_explicit:
+        data["capabilities"] = sorted(cfg.capabilities)
+    if cfg.temperature is not None:
+        data["temperature"] = cfg.temperature
+    if cfg.top_p is not None:
+        data["top_p"] = cfg.top_p
+    if cfg.timeout is not None:
+        data["timeout"] = cfg.timeout
+    if cfg.max_retries is not None:
+        data["max_retries"] = cfg.max_retries
+    if cfg.headers:
+        data["headers"] = dict(cfg.headers)
+    if cfg.params:
+        data["params"] = dict(cfg.params)
+    return data
+
+
+def save_providers(
+    root: str | Path,
+    providers: list[ProviderConfig],
+    *,
+    user_config: str | Path | None = None,
+) -> Path:
+    """把 provider 列表写回生效的 config.yaml，返回写入的路径。
+
+    桌面端「模型」设置页保存时走这里。写入是**原子替换**（临时文件 + ``os.replace``），
+    并且**只替换 providers 段**——MCP、feature 开关等其余顶层键原样保留，
+    手工加的注释以外的结构不会被这次保存抹掉。
+
+    现有文件解析不了时直接报错而不是覆盖：宁可让用户先修好，也不能把一份
+    写坏的文件换成另一份写坏的文件。
+    """
+    path = effective_config_path(root, user_config=user_config)
+    data: dict[str, Any] = {}
+    if path.exists():
+        try:
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, yaml.YAMLError) as exc:
+            raise ConfigError(f"现有 {path.name} 无法解析，请先手动修复：{exc}") from exc
+        if loaded is not None:
+            if not isinstance(loaded, dict):
+                raise ConfigError(f"{path.name} 顶层必须是键值映射")
+            data = loaded
+    data["providers"] = [provider_mapping(item) for item in providers]
+    _atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+    return path
+
+
 def load(path: str | Path) -> Config:
     """加载并校验配置，任何问题都抛 ConfigError，绝不带出崩溃堆栈。
 
@@ -236,47 +448,152 @@ def load(path: str | Path) -> Config:
         if not isinstance(item, dict):
             raise ConfigError(f"providers[{i}] 应该是键值对")
 
-        # 必填字段逐个点名，报错精确到第几项第几个字段
-        for key in _REQUIRED_FIELDS:
-            value = item.get(key)
-            if value is None or not str(value).strip():
-                raise ConfigError(f"providers[{i}].{key} 不能为空")
+        # ① 目录预设：`use: deepseek` 从内置目录补齐 protocol / base_url / 环境变量名。
+        #    写错时列出可用项，而不是让人去翻文档。
+        use = item.get("use")
+        preset = None
+        if use is not None and str(use).strip():
+            preset = resolve_provider(str(use))
+            if preset is None:
+                raise ConfigError(
+                    f"providers[{i}].use 未知的内置 provider {use!r}；"
+                    f"可用：{', '.join(provider_keys())}"
+                )
 
-        protocol = str(item["protocol"]).strip().lower()
+        # ② protocol：显式优先，其次预设；两者都没有才报错。
+        raw_protocol = item.get("protocol")
+        if raw_protocol is None or not str(raw_protocol).strip():
+            if preset is None:
+                raise ConfigError(
+                    f"providers[{i}].protocol 不能为空"
+                    "（或写 `use: <内置 provider>` 让目录补齐）"
+                )
+            raw_protocol = preset.protocol
+        protocol = str(raw_protocol).strip().lower()
         if protocol not in _PROTOCOLS:
             raise ConfigError(
                 f"providers[{i}].protocol 必须是 {' / '.join(_PROTOCOLS)} 之一，"
-                f"当前为 {item['protocol']!r}"
+                f"当前为 {raw_protocol!r}"
             )
 
-        # 数值字段同样给可读错误，不让 int() 的异常裸奔到用户面前
+        # ③ name：显式优先，其次预设 key（显示名可以随便起）。
+        raw_name = item.get("name")
+        if raw_name is None or not str(raw_name).strip():
+            if preset is None:
+                raise ConfigError(f"providers[{i}].name 不能为空")
+            raw_name = preset.key
+
+        # ④ model：始终必填——目录不可能穷举所有中转站的模型名。
+        raw_model = item.get("model")
+        if raw_model is None or not str(raw_model).strip():
+            raise ConfigError(f"providers[{i}].model 不能为空")
+        model = str(raw_model).strip()
+
+        # ⑤ api_key：显式 → 预设声明的环境变量 → 本地端点占位串。
+        raw_key = item.get("api_key")
+        key_from_preset = False
+        if raw_key is None or not str(raw_key).strip():
+            if preset is None:
+                raise ConfigError(f"providers[{i}].api_key 不能为空")
+            if preset.api_key_required:
+                raw_key = "${" + preset.api_key_env + "}"
+                key_from_preset = True
+            else:
+                raw_key = "local"  # Ollama 一类不校验 key，但 SDK 要求非空
+        try:
+            api_key = _expand_api_key(raw_key, i)
+        except ConfigError as exc:
+            if key_from_preset:
+                raise ConfigError(
+                    f"{exc}\n提示：providers[{i}] 用了内置 provider {preset.key!r}，"
+                    f"密钥默认从环境变量 {preset.api_key_env} 读取；也可显式写 api_key 覆盖。"
+                ) from exc
+            raise
+
+        model_preset = resolve_model(preset.key, model) if preset is not None else None
+
+        # ⑥ 数值字段：显式 > 模型预设 > 默认。错误信息照旧精确到字段。
         raw_max_output = item.get("max_output_tokens")
+        if raw_max_output is not None:
+            if isinstance(raw_max_output, (bool, float)):
+                raise ConfigError(f"providers[{i}].max_output_tokens 必须是正整数")
+            try:
+                max_output_tokens = int(raw_max_output)
+            except (TypeError, ValueError) as exc:
+                raise ConfigError(f"providers[{i}].max_output_tokens 必须是整数") from exc
+            # 写 0 会被下游当成"没配"静默回落到默认值，写负数则原样发给 API 在运行期报错：
+            # 两种都在启动期拦掉，和 context_window 的校验保持一致。
+            if max_output_tokens <= 0:
+                raise ConfigError(f"providers[{i}].max_output_tokens 必须是正整数")
+        elif model_preset is not None and model_preset.max_output_tokens is not None:
+            max_output_tokens = model_preset.max_output_tokens
+        else:
+            max_output_tokens = 4096
+
+        raw_context = item.get("context_window")
+        if raw_context is not None:
+            if isinstance(raw_context, (bool, float)):
+                raise ConfigError(f"providers[{i}].context_window 必须是正整数")
+            try:
+                context_window = int(raw_context)
+            except (TypeError, ValueError) as exc:
+                raise ConfigError(f"providers[{i}].context_window 必须是整数") from exc
+            if context_window <= 0:
+                raise ConfigError(f"providers[{i}].context_window 必须是正整数")
+        elif model_preset is not None:
+            context_window = model_preset.context_window
+        else:
+            context_window = None
+
+        # ⑦ base_url：显式优先，其次预设；官方端点留 None 交给 SDK 默认。
+        raw_base = item.get("base_url")
+        base_url = (
+            str(raw_base).strip()
+            if raw_base is not None and str(raw_base).strip()
+            else (preset.base_url if preset is not None else None)
+        )
+
+        # ⑧ 能力：显式替换 > 目录预设 > 协议默认。
+        raw_capabilities = item.get("capabilities")
         try:
-            max_output_tokens = int(raw_max_output) if raw_max_output is not None else 4096
-        except (TypeError, ValueError) as exc:
-            raise ConfigError(f"providers[{i}].max_output_tokens 必须是整数") from exc
-        # 写 0 会被下游当成"没配"静默回落到默认值，写负数则原样发给 API 在运行期报错：
-        # 两种都在启动期拦掉，和 context_window 的校验保持一致。
-        if isinstance(raw_max_output, (bool, float)) or max_output_tokens <= 0:
-            raise ConfigError(f"providers[{i}].max_output_tokens 必须是正整数")
-        context_window_raw = item.get("context_window")
-        try:
-            context_window = int(context_window_raw) if context_window_raw is not None else None
-        except (TypeError, ValueError) as exc:
-            raise ConfigError(f"providers[{i}].context_window 必须是整数") from exc
-        if context_window is not None and (isinstance(context_window_raw, (bool, float)) or context_window <= 0):
-            raise ConfigError(f"providers[{i}].context_window 必须是正整数")
+            capabilities = resolve_capabilities(
+                protocol,
+                provider=preset.key if preset is not None else "",
+                model=model,
+                explicit=raw_capabilities,
+            )
+        except ValueError as exc:
+            raise ConfigError(f"providers[{i}].{exc}") from exc
+
+        # ⑨ thinking：协议不支持时降级并告警，而不是把无效参数发给 API 等它报错。
+        thinking = bool(item.get("thinking", False))
+        if thinking and CAP_THINKING not in capabilities:
+            print(
+                f"[config] warning: providers[{i}].thinking 已忽略——"
+                f"协议 {protocol} 的能力声明里没有 thinking",
+                file=sys.stderr,
+            )
+            thinking = False
 
         providers.append(
             ProviderConfig(
-                name=str(item["name"]),
+                name=str(raw_name),
                 protocol=protocol,  # type: ignore[arg-type]
-                api_key=_expand_api_key(item["api_key"], i),
-                model=str(item["model"]),
-                base_url=(str(item["base_url"]).strip() or None) if item.get("base_url") else None,
-                thinking=bool(item.get("thinking", False)),
+                api_key=api_key,
+                model=model,
+                base_url=base_url,
+                thinking=thinking,
                 max_output_tokens=max_output_tokens,
                 context_window=context_window,
+                provider=preset.key if preset is not None else "",
+                capabilities=capabilities,
+                temperature=_optional_number(item, "temperature", i, low=0.0, high=2.0),
+                top_p=_optional_number(item, "top_p", i, low=0.0, high=1.0),
+                timeout=_optional_number(item, "timeout", i, low=0.0, high=86_400.0, low_exclusive=True),
+                max_retries=_optional_int(item, "max_retries", i, minimum=0),
+                headers=_string_map(item, "headers", i),
+                params=_params_map(item, i),
+                capabilities_explicit=raw_capabilities is not None,
             )
         )
     background = data.get("enableSubAgentBackground")

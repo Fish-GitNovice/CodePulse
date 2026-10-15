@@ -12,9 +12,9 @@ class SessionInfo:
     dir: str
     session_id: str = ""
 
-def list_sessions(sessions_dir):
+def list_sessions(sessions_dir, **kwargs):
     root = Path(sessions_dir)
     cwd = root.parent.parent if root.name == "sessions" else root
-    return [SessionInfo(m.session_id, m.title, m.updated_at, m.model, m.size_bytes, str(root / m.session_id), m.session_id) for m in _list(cwd) if (root / m.session_id / "conversation.jsonl").exists()]
+    return [SessionInfo(m.session_id, m.title, m.updated_at, m.model, m.size_bytes, str(root / m.session_id), m.session_id) for m in _list(cwd, **kwargs) if (root / m.session_id / "conversation.jsonl").exists()]
 
 __all__ = ["SessionMeta", "SessionInfo", "list_sessions"]

@@ -9,6 +9,11 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from codepulse import desktop_glass
+from codepulse.history_window import (
+    ASSISTANT_PREVIEW_CHARS,
+    FENCE_OVERSHOOT_CHARS,
+    fence_safe_cut,
+)
 from codepulse.preferences import Preferences
 
 
@@ -55,8 +60,8 @@ def settle(qapp):
     qapp.processEvents()
 
 
-def fenced(code):
-    return "```python\n" + code + "\n```"
+def fenced(code, lang="python"):
+    return f"```{lang}\n{code}\n```"
 
 
 def cards_and_buttons(message):
@@ -145,6 +150,51 @@ def test_long_code_wraps_without_losing_text_and_can_scroll_vertically(window, q
     assert window.transcript.verticalScrollBar().maximum() > 0
     assert cards[0].height() > window.transcript.viewport().height()
     assert_text_fits(message)
+
+
+def test_restored_preview_keeps_the_card_of_a_long_fenced_answer(window, qapp):
+    """回归：历史恢复的预览不许把「完整的代码」的框切丢。
+
+    真实场景：一条远超预览预算的 ```java 回复，按字符数硬切时预览里的
+    围栏不再闭合——`_framed_ranges()` 匹配不到闭合围栏，代码卡片连同
+    复制按钮一起消失（用户反馈的丢框，见 history_window.fence_safe_cut）。
+    """
+    code = "\n".join(
+        f'        books.put("{index:013d}", new Book("{index:013d}", "书 {index}"));'
+        for index in range(260)
+    )
+    tail = "补充说明：" + "需要单元测试或者打包镜像的话再告诉我。" * 500
+    full = "好的，这是书架服务的完整实现。\n\n" + fenced(code, "java") + "\n\n" + tail
+    assert len(code) > ASSISTANT_PREVIEW_CHARS
+    assert len(full) > ASSISTANT_PREVIEW_CHARS + FENCE_OVERSHOOT_CHARS
+
+    cut = fence_safe_cut(full, ASSISTANT_PREVIEW_CHARS)
+    assert ASSISTANT_PREVIEW_CHARS < cut < len(full)    # 切点被顺到围栏里，没到消息末尾
+
+    # 与 _build_conversation 同一路径：先开一条空助手消息，再逐段 append 安全切片
+    message = window._start_message("assistant", "", historical=True)
+    message.append(full[:cut])
+    settle(qapp)
+
+    cards, buttons = cards_and_buttons(message)
+    assert len(cards) == 1
+    assert buttons[0]._code_text.strip() == code.strip()   # 框里是完整代码，不是半截
+
+    # 剩下的尾巴仍然走「查看全文」：展开后卡片与复制按钮都要回来
+    message.set_body_preview(full)
+    settle(qapp)
+    assert message.body_expand_button is not None
+    assert not message.body_expand_button.isHidden()
+    message.expand_body()
+    settle(qapp)
+    cards, buttons = cards_and_buttons(message)
+    assert len(cards) == 1
+    assert buttons[0]._code_text.strip() == code.strip()
+
+    # 对照：按字符数硬切（修复前的行为）会让围栏失闭合，卡片直接消失
+    naive = window._start_message("assistant", full[:ASSISTANT_PREVIEW_CHARS])
+    settle(qapp)
+    assert len(naive.body._code_cards) == 0
 
 
 def test_code_card_recalculates_width_when_chat_font_size_changes(window, qapp):

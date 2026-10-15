@@ -770,8 +770,8 @@ def test_welcome_and_chat_layout(window, size):
 
 @pytest.mark.parametrize("size", [(1045, 625), (1280, 820), (1660, 960)])
 @pytest.mark.parametrize("appearance", ["light", "dark"])
-def test_composer_matches_marked_width_and_message_edges(window, size, appearance):
-    """红线约为主区域 57%：长气泡两侧各对齐输入框，滚动后也不偏移。"""
+def test_composer_keeps_marked_width_and_message_edges(window, size, appearance):
+    """输入卡片恒为标注图二的长度（`COMPOSER_WIDTH`）：长气泡两侧各对齐输入框。"""
     from dataclasses import replace
     assert window._apply_settings(replace(window.preferences, theme=appearance), changed_fields={"theme"})
     window.resize(*size)
@@ -786,14 +786,91 @@ def test_composer_matches_marked_width_and_message_edges(window, size, appearanc
     composer = window.composer.mapTo(window.stage, QPoint(0, 0))
     composer_right = window.composer.mapTo(window.stage, QPoint(window.composer.width(), 0)).x()
     stage_width = window.stage.width()
-    assert abs(window.composer.width() - max(410, min(round(stage_width*.57), 740))) <= 2
-    assert abs(composer.x() - round(stage_width*.16)) <= 2
+    scroll_space = (window.transcript.verticalScrollBar().sizeHint().width()
+                    + window.transcript.SCROLL_GAP)
+    assert window.composer.width() <= desktop_glass.COMPOSER_WIDTH
+    if stage_width >= desktop_glass.COMPOSER_WIDTH + 2 * (scroll_space + 8):
+        assert window.composer.width() == desktop_glass.COMPOSER_WIDTH
+    else:
+        assert composer_right + scroll_space + 8 <= stage_width
+    # 输入卡片严格水平居中：两侧空白相等（不再是 16% 的阅读通道）。
+    assert abs(composer.x() - (stage_width - composer_right)) <= 1
 
     user, assistant = window.transcript.messages
     user_right = user.user_bubble.mapTo(window.stage, QPoint(user.user_bubble.width(), 0)).x()
     assistant_left = assistant.body.mapTo(window.stage, QPoint(0, 0)).x()
+    # 气泡仍与输入框左右对齐（transcript 跟随 composer，因此也跟着居中）。
     assert abs(user_right - composer_right) <= 2
     assert abs(assistant_left - composer.x()) <= 2
+
+
+@pytest.mark.parametrize("sidebar_ratio", [.20, .30, .40])
+@pytest.mark.parametrize("chat", [False, True])
+def test_composer_stays_centered_after_sidebar_drag(window, sidebar_ratio, chat):
+    """拖动侧栏分隔条改变主区域宽度后，输入框仍严格水平居中。
+
+    这里曾经断言"输入框落在主区域 16% 的阅读通道"。那是照着 745px 宽参考窗口
+    调的固定比例，宽屏上会偏（1440 偏左 14px、1100 偏右 28px），用户截图报过。
+    改成居中后，气泡因为 transcript 跟随 composer 也一起居中，所以这个用例
+    只需守住"左右间隙相等 + 气泡与输入框左右互相对齐"。
+    """
+    window.resize(1660, 960)
+    window._set_chat_mode(chat)
+    window._toggle_files()
+    QApplication.processEvents()
+    splitter = window.navigation_splitter
+    splitter.moveSplitter(round(window.width()*sidebar_ratio), 1)
+    QApplication.processEvents()
+    QTest.qWait(40)
+    assert window.side.isVisible() and window.files_panel.isVisible()
+    left = window.composer.mapTo(window, QPoint()).x()
+    right = left + window.composer.width()
+    middle_left = window.side.mapTo(window, QPoint()).x() + window.side.width()
+    middle_right = window.files_panel.mapTo(window, QPoint()).x()
+    stage_left = window.stage.mapTo(window, QPoint()).x()
+    stage_width = window.stage.width()
+    # 严格居中：两侧空白相等。
+    inset = left - stage_left
+    trailing = stage_width - inset - window.composer.width()
+    assert abs(inset - trailing) <= 1, f"左侧 {inset} / 右侧 {trailing} 不居中"
+    assert middle_left <= left < right <= middle_right
+    assert window.transcript.mapTo(window, QPoint()).x() == left
+
+
+@pytest.mark.parametrize("size", [(1045, 625), (1280, 820), (1660, 960)])
+def test_starting_a_chat_only_moves_the_composer_down(window, size):
+    """开始对话后输入框只做垂直平移：x 与长度都不许变。"""
+    window.resize(*size)
+    QApplication.processEvents()
+    window._layout_stage()
+    QApplication.processEvents()
+    before = window.composer.mapTo(window.stage, QPoint(0, 0))
+    width_before = window.composer.width()
+
+    window._set_chat_mode(True)
+    QApplication.processEvents()
+    window._layout_stage()
+    QApplication.processEvents()
+    after = window.composer.mapTo(window.stage, QPoint(0, 0))
+
+    assert after.x() == before.x()
+    assert window.composer.width() == width_before
+    assert after.y() > before.y()
+
+
+@pytest.mark.parametrize("appearance", ["light", "dark"])
+def test_composer_length_does_not_follow_the_window_width(window, appearance):
+    """长度写死成图二的长度，窗口变宽变窄都不再跟着伸缩。"""
+    from dataclasses import replace
+    assert window._apply_settings(replace(window.preferences, theme=appearance), changed_fields={"theme"})
+    widths = []
+    for size in [(1180, 700), (1280, 820), (1660, 960)]:
+        window.resize(*size)
+        QApplication.processEvents()
+        window._layout_stage()
+        QApplication.processEvents()
+        widths.append(window.composer.width())
+    assert widths == [desktop_glass.COMPOSER_WIDTH]*len(widths)
 
 
 def test_prompt_input_grows_with_its_content(window):
@@ -1036,12 +1113,14 @@ def test_wallpaper_panels_touch_and_navigation_is_whiter(window):
     window.update()
     QTest.qWait(40)
     assert window.right_column.x() == window.side.x() + window.side.width()
-    assert window.files_panel.x() == window.right_column.x() + window.right_column.width()
+    dock_origin = window.files_panel.mapTo(window, QPoint())
+    main_origin = window.main_panel.mapTo(window, QPoint())
+    assert dock_origin.x() == main_origin.x() + window.main_panel.width()
     image = window.grab().toImage()
     ratio = image.devicePixelRatio()
     y = round(window.height() * .52 * ratio)
     side_edge = window.side.x() + window.side.width()
-    dock_edge = window.files_panel.x()
+    dock_edge = dock_origin.x()
     colors = [image.pixelColor(round(x*ratio), y) for x in
               (side_edge-5, side_edge+5, dock_edge-5, dock_edge+5)]
     assert colors[0].red() > colors[1].red() + 120
@@ -1072,7 +1151,7 @@ def test_sidebar_drag_limits_restore_and_follow_window_size(window):
     restored.deleteLater()
 
 
-def test_reference_message_footer_stays_visible_and_restores_marks(window):
+def test_reference_message_footer_stays_visible_without_pin(window):
     from dataclasses import replace
     from codepulse.llm import ToolUseBlock
     assert window._apply_settings(replace(window.preferences, theme="dark"),
@@ -1102,19 +1181,17 @@ def test_reference_message_footer_stays_visible_and_restores_marks(window):
     assert answer.footer.isVisible()
     assert answer.geometry() == before
     assert answer.footer_slot.y() >= answer.body.geometry().bottom()
-    answer.pin_button.click()
-    assert answer.pin_button.isChecked()
+    assert not hasattr(answer, "pin_button")
     activity.summary_toggle.click()
     assert activity.process_content.isVisible()
     assert "1次操作" in activity.summary_toggle.text()
     window._render_conversation()
     restored = window.transcript.messages[-1]
-    assert restored.pin_button.isChecked()
-    restored.pin_button.click()
+    assert not hasattr(restored, "pin_button")
     assert window.conversation.history == original
     assert window._apply_settings(replace(window.preferences, theme="light"),
                                   changed_fields={"theme"})
-    assert restored.pin_button.isHidden()
+    assert not hasattr(restored, "pin_button")
     assert not restored.activity.divider.isHidden()
     assert restored.column_layout.indexOf(restored.footer_slot) >= 0
 
@@ -1150,7 +1227,7 @@ def test_reference_inline_code_wraps_and_never_paints_chips_over_fences(window):
     row.deleteLater()
 
 
-def test_reference_jump_to_latest_and_streaming_keep_manual_scroll_position(window):
+def test_streaming_keeps_manual_scroll_position(window):
     from dataclasses import replace
     assert window._apply_settings(replace(window.preferences, theme="dark"),
                                   changed_fields={"theme"})
@@ -1162,14 +1239,9 @@ def test_reference_jump_to_latest_and_streaming_keep_manual_scroll_position(wind
     bar = window.transcript.verticalScrollBar()
     assert bar.maximum() > 100
     bar.setValue(80)
-    assert window.transcript.jump_button.isVisible()
     answer.append("\n新的流式内容")
     QApplication.processEvents()
     assert bar.value() == 80
-    window.transcript.jump_button.click()
-    QApplication.processEvents()
-    assert bar.value() == bar.maximum()
-    assert window.transcript.jump_button.isHidden()
 
 
 def test_markdown_text_fonts_stay_uniform_after_code_and_stream_deltas(window):
@@ -2927,3 +2999,44 @@ def test_the_dark_chrome_drops_the_service_card(window):
     assert not hasattr(reference, "service_name")
     assert not hasattr(reference, "service_usage")
     window.apply_theme(theme.LIGHT)
+
+
+def test_composer_is_strictly_horizontally_centered(window, qapp):
+    """输入卡片必须严格水平居中：左右两侧空白宽度相等。
+
+    回归的是「输入框偏右」这个真实缺陷：原先 `_layout_stage` 用
+    `round(stage.width()*.16)` 取 x，那是照着 745px 宽参考窗口调的固定比例，
+    宽度一变左右间隙就不再相等（实测 1440 偏左 14px、1100 偏右 28px）。
+    改成用剩余空间二分之后，任何宽度、任何模式下都必须 `左 == 右`。
+    """
+
+    def gaps():
+        QApplication.processEvents()
+        stage, composer = window.stage, window.composer
+        left = composer.mapTo(stage, QPoint(0, 0)).x()
+        return left, stage.width() - (left + composer.width())
+
+    # 多个宽度 + 窄屏回退都要居中（左右差 1px 以内，取整允许的误差）。
+    for width in (1500, 1280, 1100, 940, 820, 700):
+        window.resize(width, 860)
+        qapp.processEvents()
+        window._layout_stage()
+        left, right = gaps()
+        assert abs(left - right) <= 1, f"{width}px 宽时左{left} / 右{right} 不居中"
+
+    # 欢迎页与对话页切换不能改变水平位置。
+    window.resize(1280, 860)
+    window._set_chat_mode(False)
+    welcome = gaps()
+    window._set_chat_mode(True)
+    chat = gaps()
+    assert abs(welcome[0] - welcome[1]) <= 1
+    assert abs(chat[0] - chat[1]) <= 1
+    assert welcome == chat, "欢迎页与对话页的输入框水平位置应当一致"
+
+    # 计划模式会额外预留宽度，但依然必须居中。
+    window.plan_mode = True
+    window._layout_stage()
+    left, right = gaps()
+    assert abs(left - right) <= 1, f"计划模式下左{left} / 右{right} 不居中"
+    window.plan_mode = False

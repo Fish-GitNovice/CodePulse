@@ -1,5 +1,6 @@
 """Shared wallpaper framing and the interactive crop preview."""
 import math
+from contextlib import nullcontext
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QPainter, QPainterPath, QPixmap
@@ -112,17 +113,22 @@ class WallpaperCanvas(QWidget):
     def paintEvent(self, event):
         viewport = self.viewport_rect()
         ratio = self.devicePixelRatioF()
+        # 恒白面板里的画布：取景框的衬底（以及 `compose_background` 折进预览位图的
+        # 留白底色）都得按浅色档取色，否则白面板正中会挖出一块深色"取景框"。
+        # `theme.light_surface()` 只包住这一次绘制，不跨事件循环。
+        island = bool(self.property(theme.LIGHT_ISLAND_PROPERTY))
         # 档位要进 key：折出来的预览位图里含主题相关的衬底，不进 key 的话
         # 切到深色后 `refresh_widgets` 虽然叫了 update()，也只会把旧位图重画一遍。
+        # 浅色岛同样要进 key —— 位图里折进去的衬底跟着它变。
         key = (viewport.width(), viewport.height(), ratio, self.zoom, self.focus_x, self.focus_y,
-               theme.current())
-        if key != self._preview_key:
-            size = QSize(max(1, round(viewport.width()*ratio)), max(1, round(viewport.height()*ratio)))
-            self._preview = compose_background(self.picture, size, "custom", zoom=self.zoom,
-                                               focus_x=self.focus_x, focus_y=self.focus_y)
-            self._preview.setDevicePixelRatio(ratio)
-            self._preview_key = key
-        with QPainter(self) as painter:
+               theme.current(), island)
+        with theme.light_surface() if island else nullcontext(), QPainter(self) as painter:
+            if key != self._preview_key:
+                size = QSize(max(1, round(viewport.width()*ratio)), max(1, round(viewport.height()*ratio)))
+                self._preview = compose_background(self.picture, size, "custom", zoom=self.zoom,
+                                                   focus_x=self.focus_x, focus_y=self.focus_y)
+                self._preview.setDevicePixelRatio(ratio)
+                self._preview_key = key
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.fillRect(self.rect(), theme.color(225, 230, 236))
             path = QPainterPath()

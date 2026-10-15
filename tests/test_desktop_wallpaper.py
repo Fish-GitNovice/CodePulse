@@ -1,10 +1,11 @@
 """Exercise interactive framing and full coverage rather than just slider values."""
 import pytest
-from PySide6.QtCore import QPoint, QPointF, QSize, Qt
+from PySide6.QtCore import QPoint, QPointF, QSettings, QSize, Qt
 from PySide6.QtGui import QColor, QPixmap, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 from codepulse.desktop_wallpaper import WallpaperCanvas, background_rect, compose_background
+from codepulse.desktop_background_state import BACKGROUND_IMAGE_COMMIT_KEY, read_background_state
 
 
 @pytest.fixture(scope="module")
@@ -82,3 +83,32 @@ def test_canceling_crop_editor_does_not_replace_the_wallpaper(qapp, monkeypatch,
     assert window._settings_builder.result_background() == original
     window._settings_dialog.reject()
     window.close()
+
+
+def test_committed_wallpaper_survives_legacy_overwrite_and_restart(qapp, monkeypatch, tmp_path):
+    from codepulse import desktop_glass
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(desktop_glass, "load", lambda _: SimpleNamespace(
+        providers=[SimpleNamespace(name="test", model="test")]))
+    selected = tmp_path / "selected.png"
+    old = tmp_path / "old.png"
+    for path, color in ((selected, "#146cb7"), (old, "#561b67")):
+        photo = QPixmap(32, 32)
+        photo.fill(QColor(color))
+        assert photo.save(str(path))
+
+    first = desktop_glass.SilverDesktopApp(tmp_path)
+    assert first._apply_background_selection(str(selected))
+    first.close()
+
+    settings = QSettings(first._settings.fileName(), first._settings.format())
+    assert settings.value(BACKGROUND_IMAGE_COMMIT_KEY)
+    settings.setValue("background_image", str(old))  # stale legacy instance
+    settings.sync()
+    assert read_background_state(settings)["background_image_path"] != str(old)
+
+    restarted = desktop_glass.SilverDesktopApp(tmp_path)
+    assert restarted.background_image_path == settings.value(BACKGROUND_IMAGE_COMMIT_KEY)
+    assert restarted._background_pixmap.toImage().pixelColor(0, 0) == QColor("#146cb7")
+    restarted.close()

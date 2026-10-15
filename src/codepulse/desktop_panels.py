@@ -10,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPoint, QRectF, QSignalBlocker, QSize, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -19,6 +19,7 @@ from PySide6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
+    QPolygonF,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -32,6 +33,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QPushButton,
     QScrollArea,
     QSlider,
     QSpinBox,
@@ -42,6 +44,7 @@ from PySide6.QtWidgets import (
 )
 
 from .compact.const import AUTO_SAFETY_MARGIN, SUMMARY_OUTPUT_RESERVE
+from .config import effective_config_path
 from .desktop_tools import BUILTIN_TOOLS, tool_label
 from . import desktop_theme as theme
 from . import desktop_typography as typography
@@ -75,6 +78,32 @@ DOCK_VIEWS = (
     ("rewind", "回滚"),
 )
 
+# 标签条药丸里那枚「favicon」（参照图二）：每个视图一个字形，画在描边圆角方框里。
+# 用字形而不是新增 7 个 SVG——这套 chrome 本来就靠 ＋ / × / › 这类字形拼，保持一致；
+# 但字形**必须落在当前字体真的有的区段**：默认字体（Resource Han Rounded CN）没有
+# ⟳ / ◫ / ⚙ / ✦ / ↺ / ☰ 这些，用了就是"方框打叉"的豆腐块（原来的 ⟳ 刷新键就是
+# 这么糊掉的）。下面这组是拿 QFontMetrics.inFontUcs4 逐个验过的。
+DOCK_VIEW_ICONS = {
+    "files": "▤",
+    "tasks": "✓",
+    "skills": "★",
+    "agents": "◉",
+    "mcp": "⇄",
+    "hooks": "❖",
+    "rewind": "⏎",
+}
+
+# 标签条右侧那三枚组件按钮的字形：＋ 新建会话 / ↗ 放大 / ▢ 显示·收起面板
+# （▢ = 圆角方框，就是图二那枚"面板开关"的轮廓；▥ 会渲染成竖条纹、像条形码）。
+DOCK_ICON_NEW = "＋"
+DOCK_ICON_WIDE = "↗"
+DOCK_ICON_PANEL = "▢"
+
+# 右侧面板的常规宽度；↗ 放大时按窗口宽度比例撑开（见 DockController.toggle_wide）。
+DOCK_NORMAL_WIDTH = 300
+DOCK_WIDE_RATIO = .42
+DOCK_WIDE_MAX = 620
+
 
 def _ui():
     from . import desktop_glass
@@ -101,12 +130,19 @@ def card() -> QFrame:
     return frame
 
 
-def row_label(text: str, *, muted: bool = False, wrap: bool = False, size: int = 13) -> QLabel:
+def row_label(text: str, *, muted: bool = False, wrap: bool = False, size: int = 13,
+              bold: bool = False) -> QLabel:
     label = QLabel(text)
     label.setWordWrap(wrap)
     label.setTextFormat(Qt.TextFormat.PlainText)
-    label.setStyleSheet(
-        f"background: transparent; border: none; color: {typography.MUTED if muted else typography.INK}; font-size: {size}px;"
+    # 模板一律存**浅色档**字面量，交给 `style_widget` 决定要不要翻深色档。
+    # 以前是就地写 `typography.INK`（当前档位的值）且不登记，于是既躲开了主题
+    # 刷新，也让设置窗这类"恒白面板"上的字留着深色档的浅墨（白底白字）。
+    theme.style_widget(
+        label,
+        f"background: transparent; border: none;"
+        f" color: {typography.LIGHT_MUTED if muted else typography.LIGHT_INK};"
+        f" font-size: {size}px;" + (" font-weight: 600;" if bold else ""),
     )
     return label
 
@@ -148,6 +184,188 @@ def tab_button(text: str, callback):
     return button
 
 
+def icon_button(glyph: str, callback, tooltip: str, *, size: int = 26, muted: bool = False):
+    """标签条右侧的组件按钮（参照图二那三枚：＋ ↗ ◫）。
+
+    扁平无边框，悬停才浮出一层圆角底——和 `mini_button` 的描边胶囊刻意区分开：
+    这里是"图标"，不是"按钮胶囊"。`muted` 给药丸里那枚 × 用（图二的关闭叉更浅）。
+    墨色走 `typography.LIGHT_*`（登记过的浅色档字面量），别写死 #3f4650 那类近黑：
+    近黑在深色档走"保留"规则，压在深色药丸上直接隐形。
+    """
+    from PySide6.QtWidgets import QPushButton
+
+    button = QPushButton(glyph)
+    button.setCursor(Qt.CursorShape.PointingHandCursor)
+    button.setFixedSize(size, size)
+    button.setToolTip(tooltip)
+    ink = typography.LIGHT_MUTED if muted else typography.LIGHT_INK
+    theme.style_widget(
+        button,
+        f"QPushButton {{ border: none; border-radius: 7px; padding: 0; font-size: {max(13, size - 11)}px;"
+        f" color: {ink}; background: transparent; }}"
+        "QPushButton:hover { background: rgba(211,220,230,125); }"
+        "QPushButton:pressed { background: rgba(211,220,230,125); }"
+        "QPushButton:disabled { color: #b0b4b9; }",
+    )
+    button.clicked.connect(callback)
+    return button
+
+
+# ── 尺寸步进器（外观页滑动条的配套）──────────────────────────────
+#
+# 参考图给的是一对**白色**圆角上下箭头。白箭头要有底色才看得见，所以按钮垫一层
+# 与滑动条同族的蓝底：`#5a93cf` 上白箭头的对比度约 3.3:1，过了图形元素 3:1 的线；
+# 更浅的 `#79afe5`（滑动条 sub-page）只有 2.2:1，白箭头会糊掉。
+_STEP_FILL = "#5a93cf"
+_STEP_FILL_HOVER = "#4e88c6"
+_STEP_FILL_PRESSED = "#457fbd"
+_STEP_FILL_DISABLED = "#e3e9f0"
+_STEP_INK = "#ffffff"
+_STEP_INK_DISABLED = "#b6c1cd"
+
+STEP_HOLD_DELAY_MS = 400        # 长按多久开始连发
+STEP_HOLD_INTERVAL_MS = 75      # 连发间隔
+STEP_HOLD_FAST_AFTER_MS = 1500  # 连发多久后提速
+STEP_HOLD_FAST_MS = 40          # 提速后的间隔
+STEP_HOLD_FAST_TICKS = max(1, round(STEP_HOLD_FAST_AFTER_MS / STEP_HOLD_INTERVAL_MS))
+
+
+class StepButton(QPushButton):
+    """滑动条旁边的一枚上下箭头按钮。
+
+    取值链路和滑动条完全同源——自己不存值，只把「一步」交给 `stepped` 信号，
+    由外观页统一钳制后写回滑动条。这样"单击微调 / 长按连发 / 恢复默认 / 拖滑动条"
+    四条路径最后都落在同一个落点上，不会各算各的。
+
+    交互：
+    * **单击** —— `pressed` 立即走一步（不接 `clicked`，否则按下 + 抬起会走两步）；
+    * **长按** —— 400ms 后开始连发，每 75ms 一步；持续 1.5s 后提到 40ms，
+      大范围（0~100）也能几秒走完，而步长始终是 1、不会因为加速而变粗；
+    * **边界** —— 到 min/max 时由外观页 `setEnabled(False)`，本类发现自己已被禁用
+      就停掉连发定时器，所以"按住到底"既不空转也不会越界。
+    """
+
+    stepped = Signal(int)
+
+    def __init__(self, step: int, parent=None):
+        super().__init__(parent)
+        self.step = 1 if step > 0 else -1
+        self._top = self.step > 0
+        self._ticks = 0
+        self._repeat = QTimer(self)
+        self._repeat.setSingleShot(False)
+        self._repeat.timeout.connect(self._repeat_step)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        # 步进器是滑动条的"微调旋钮"，不参与 Tab 焦点链——键盘用户走滑动条本身。
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFixedSize(22, 20)
+        self.setToolTip("增大" if self._top else "减小")
+        self.pressed.connect(self._begin)
+        self.released.connect(self._stop)
+
+    # ── 长按连发 ────────────────────────────────────────────
+    def _begin(self):
+        self._ticks = 0
+        self._advance()
+        if self.isEnabled():
+            self._repeat.start(STEP_HOLD_DELAY_MS)
+
+    def _repeat_step(self):
+        self._ticks += 1
+        self._advance()
+        if not self.isEnabled():
+            self._stop()
+            return
+        if self._ticks == 1:
+            # 起步那一次用的是"长按判定延时"（400ms）；首次连发之后换成连发节奏。
+            self._repeat.setInterval(STEP_HOLD_INTERVAL_MS)
+        elif self._ticks == STEP_HOLD_FAST_TICKS:
+            self._repeat.setInterval(STEP_HOLD_FAST_MS)
+
+    def _advance(self):
+        """发一步；落点若把自己顶到边界会同步禁用本按钮，这里据此收手。"""
+        self.stepped.emit(self.step)
+
+    def _stop(self):
+        self._repeat.stop()
+        self._ticks = 0
+
+    def hideEvent(self, event):
+        # 设置窗关掉时按钮可能正处于按住状态，别把定时器漏在后台。
+        self._stop()
+        super().hideEvent(event)
+
+    def holding(self) -> bool:
+        """是否正处于"按住"（含连发）状态——预览据此决定要不要走"轻量档"。"""
+        return self.isDown()
+
+    # ── 绘制：参考图的白色圆角箭头 ────────────────────────────
+    def paintEvent(self, event):
+        # 设置窗是恒白面板，所以这里用字面量取色、不跟主题翻档（与 settingsPrimary 同理）。
+        area = QRectF(self.rect())
+        radius = 8
+        path = QPainterPath()
+        # 上下两枚共用一颗胶囊：上枚圆上两角、下枚圆下两角，中间拼出直边。
+        if self._top:
+            path.moveTo(area.left(), area.bottom())
+            path.lineTo(area.left(), area.top() + radius)
+            path.quadTo(area.left(), area.top(), area.left() + radius, area.top())
+            path.lineTo(area.right() - radius, area.top())
+            path.quadTo(area.right(), area.top(), area.right(), area.top() + radius)
+            path.lineTo(area.right(), area.bottom())
+        else:
+            path.moveTo(area.left(), area.top())
+            path.lineTo(area.right(), area.top())
+            path.lineTo(area.right(), area.bottom() - radius)
+            path.quadTo(area.right(), area.bottom(), area.right() - radius, area.bottom())
+            path.lineTo(area.left() + radius, area.bottom())
+            path.quadTo(area.left(), area.bottom(), area.left(), area.bottom() - radius)
+        path.closeSubpath()
+        enabled = self.isEnabled()
+        if not enabled:
+            fill = _STEP_FILL_DISABLED
+        elif self.isDown():
+            fill = _STEP_FILL_PRESSED
+        elif self.underMouse():
+            fill = _STEP_FILL_HOVER
+        else:
+            fill = _STEP_FILL
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(fill))
+            painter.drawPath(path)
+            # 两枚之间一道发丝分隔线，否则蓝底连成一片、看不出是两个按钮。
+            if self._top:
+                painter.setPen(QPen(QColor(255, 255, 255, 70), 1))
+                painter.drawLine(QPointF(area.left() + 1, area.bottom() - .5),
+                                 QPointF(area.right() - 1, area.bottom() - .5))
+            pen = QPen(QColor(_STEP_INK if enabled else _STEP_INK_DISABLED), 2)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            center = area.center()
+            half, rise = 4.5, 3.2
+            if self._top:
+                points = (QPointF(center.x() - half, center.y() + rise),
+                          QPointF(center.x(), center.y() - rise),
+                          QPointF(center.x() + half, center.y() + rise))
+            else:
+                points = (QPointF(center.x() - half, center.y() - rise),
+                          QPointF(center.x(), center.y() + rise),
+                          QPointF(center.x() + half, center.y() - rise))
+            painter.drawPolyline(QPolygonF(list(points)))
+
+
+def stepper(step: int, *, name: str, accessible: str, tooltip: str) -> StepButton:
+    """外观页专用的一枚步进按钮（把 objectName / 无障碍名 / tooltip 一次配齐）。"""
+    button = StepButton(step)
+    button.setObjectName(name)
+    button.setAccessibleName(accessible)
+    button.setToolTip(tooltip)
+    return button
+
+
 def _clear(layout) -> None:
     while layout.count():
         item = layout.takeAt(0)
@@ -174,13 +392,16 @@ class DockActions:
     clear_active_skills: Callable[[], None]
     insert_prompt: Callable[[str], None]
     rewind: Callable[[str], None]
+    # 标签条右侧那三枚组件按钮：＋ 新建会话；↗ 改宽后要让宿主重排一次
+    # （composer 是绝对定位的，面板宽度变了它得跟着落位）。
+    new_chat: Callable[[], None]
+    relayout: Callable[[], None]
 
 
 class DockController:
     """Owns the dock's tab row, its pages, and their refresh."""
 
     def __init__(self, window, panel, actions: DockActions):
-        ui = _ui()
         # 只读宿主状态（project / task_manager / ...）；写入与动作一律走 actions。
         self.app_window = window
         self.actions = actions
@@ -198,16 +419,50 @@ class DockController:
             "rewind": self._build_rewind,
         }
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(14, 46, 12, 14)
+        layout.setContentsMargins(14, 0, 12, 14)
         layout.setSpacing(9)
-        header = QHBoxLayout()
-        header.setSpacing(6)
-        self.title = row_label("项目文件", size=13)
-        header.addWidget(self.title)
-        header.addStretch()
-        header.addWidget(mini_button("⟳", self.refresh, width=30))
-        header.addWidget(ui.button("×", actions.toggle_files, width=30))
-        layout.addLayout(header)
+        # ── 标签条（参照图二）─────────────────────────────────────
+        # 一枚圆角药丸承载当前视图（描边方框图标 + 视图名 + 收起），右侧三枚
+        # 组件按钮：＋ 新建会话 / ↗ 放大面板 / ▢ 显示·收起面板。原先的
+        # 「标题 + ⟳ + ×」整行换掉；⟳ 的刷新能力没丢——点当前视图那枚标签
+        # 同样走 show_view → refresh()，文件页也照旧重设根路径。
+        self.header = QWidget()
+        self.header.setFixedHeight(34)
+        strip = QHBoxLayout(self.header)
+        strip.setContentsMargins(0, 0, 0, 0)
+        strip.setSpacing(2)
+
+        self.pill = QFrame()
+        self.pill.setObjectName("dockTabPill")
+        self.pill.setFixedHeight(28)
+        pill = QHBoxLayout(self.pill)
+        pill.setContentsMargins(4, 0, 3, 0)
+        pill.setSpacing(7)
+        self.pill_icon = QLabel()
+        self.pill_icon.setObjectName("dockTabIcon")
+        self.pill_icon.setFixedSize(20, 20)
+        self.pill_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pill.addWidget(self.pill_icon)
+        self.title = row_label("项目文件", size=13, bold=True)
+        pill.addWidget(self.title)
+        pill.addStretch()
+        pill.addWidget(icon_button("×", actions.toggle_files, "收起面板", size=22, muted=True))
+        strip.addWidget(self.pill, 1)
+
+        strip.addWidget(icon_button(DOCK_ICON_NEW, actions.new_chat, "新建会话"))
+        self.wide_button = icon_button(DOCK_ICON_WIDE, self.toggle_wide, "放大面板")
+        strip.addWidget(self.wide_button)
+        strip.addWidget(icon_button(DOCK_ICON_PANEL, actions.toggle_files, "显示 / 收起面板"))
+        layout.addWidget(self.header)
+        theme.style_widget(
+            self.pill,
+            "QFrame#dockTabPill { background: rgba(255,255,255,165); border: none; border-radius: 9px; }",
+        )
+        theme.style_widget(
+            self.pill_icon,
+            "QLabel#dockTabIcon { background: transparent; border: 1px solid #82909d;"
+            f" border-radius: 5px; color: {typography.LIGHT_INK}; font-size: 12px; }}",
+        )
         tabs = QHBoxLayout()
         tabs.setSpacing(2)
         for key, name in DOCK_VIEWS:
@@ -262,9 +517,26 @@ class DockController:
         for name, tab in self.tabs.items():
             tab.setChecked(name == key)
         self.title.setText(dict(DOCK_VIEWS)[key] if key != "files" else "项目文件")
+        self.pill_icon.setText(DOCK_VIEW_ICONS.get(key, "▤"))
         self.stacked.setCurrentIndex(self.keys.index(key))
         if key != "files":
             self.refresh()
+
+    def toggle_wide(self):
+        """↗：放大 / 还原右侧面板宽度。
+
+        面板宽度是 `setFixedWidth` 的，改完要请宿主重排一次——composer 是绝对定位
+        的，它的落位按 `stage.width()` 算，面板变宽后不重排就会和面板重叠。
+        """
+        panel = self.panel
+        wide = panel.width() > DOCK_NORMAL_WIDTH
+        if wide:
+            panel.setFixedWidth(DOCK_NORMAL_WIDTH)
+        else:
+            panel.setFixedWidth(min(DOCK_WIDE_MAX, max(DOCK_NORMAL_WIDTH,
+                                                      round(self.app_window.width()*DOCK_WIDE_RATIO))))
+        self.wide_button.setToolTip("还原面板宽度" if not wide else "放大面板")
+        self.actions.relayout()
 
     def refresh(self):
         if self.current == "files":
@@ -740,11 +1012,13 @@ class WallpaperEditor:
         actions.addWidget(ui.button("一键铺满", lambda: self.canvas.set_transform(1., .5, .5)))
         actions.addWidget(ui.button("居中", lambda: self.canvas.set_transform(self.canvas.zoom, .5, .5)))
         actions.addStretch()
-        actions.addWidget(ui.button("取消", self.dialog.reject))
-        actions.addWidget(ui.button("应用", self.dialog.accept, "newChat"))
+        actions.addWidget(ui.button("取消", self.dialog.reject, "settingsGhost"))
+        actions.addWidget(ui.button("应用", self.dialog.accept, "settingsPrimary"))
         layout.addLayout(actions)
         self.slider.valueChanged.connect(lambda value: self.canvas.set_zoom(value/100))
         self.canvas.changed.connect(self._changed)
+        # 与设置窗同一套恒白面板：这是从「外观 → 选择图片」开出来的子窗。
+        theme.make_light_island(self.dialog)
         screen = window.screen().availableGeometry()
         self.dialog.resize(min(860, screen.width()-80), min(640, screen.height()-100))
 
@@ -769,18 +1043,24 @@ class SettingsPage(QDialog):
         self.setWindowFlags(Qt.WindowType.Widget)
         self._acrylic = False
         self.setObjectName("settingsPage")
+        # 设置窗是**恒白面板**：模板按浅色档贴住（`light=True`），整棵子树的翻档
+        # 由 `SettingsDialog.build()` 收尾时的 `theme.make_light_island()` 兜住。
+        # 选中的色调用**强调色的浅色调**，和全应用的选中态（基样式表里的
+        # `rgba(214,232,251,…)`）、以及「模型」页的服务商列表保持一致；
+        # 原来那支中性灰 `#e8edf1` 是整个设置窗里唯一的异类。
         theme.style_widget(self, _ui().STYLE + """
             QWidget#settingsNavigation { background:rgba(245,247,249,240); border-right:1px solid #dde2e7; }
-            QFrame#settingsCard { background:rgba(255,255,255,195); border:1px solid #e1e5e9; border-radius:14px; }
+            QFrame#settingsCard { background:#ffffff; border:1px solid #e1e5e9; border-radius:14px; }
             QLineEdit#settingsSearch { background:#e9edf0; border:none; border-radius:16px; padding:8px 12px; }
             QListWidget#settingsCategories { border:none; background:transparent; outline:none; }
             QListWidget#settingsCategories::item { padding:10px 12px; margin:2px 0; border-radius:9px; }
-            QListWidget#settingsCategories::item:selected { background:#e8edf1; color:#202124; }
-            QListWidget#settingsCategories::item:hover { background:#edf0f3; }
-        """)
+            QListWidget#settingsCategories::item:selected { background:#e2edfb; color:#17364f; }
+            QListWidget#settingsCategories::item:hover { background:#f1f6fc; }
+        """, light=True)
 
     def paintEvent(self, event):
-        with QPainter(self) as painter:
+        # 取色按浅色档走：`theme.color()` 在深色档会把这块近白底翻成深灰。
+        with theme.light_surface(), QPainter(self) as painter:
             painter.fillRect(self.rect(), theme.color(246, 248, 251, 250))
 
     def resizeEvent(self, event):
@@ -796,6 +1076,7 @@ class SettingsDialog:
     def __init__(self, window):
         self.app_window = window
         self._collect = None
+        self._models_page = None
         self._background_selection = window.background_image_path
         self._background_fit = window.background_fit
         self._background_position = window.background_position
@@ -808,7 +1089,45 @@ class SettingsDialog:
         self._initial_background_layout = self.result_background_layout()
         self._appearance_controls = {}
         self._appearance_labels = {}
+        self._appearance_steppers = {}
+        self._appearance_bounds = {}
         self._appearance_samples = ()
+        self._synced_appearance = None
+        self._preview_flush = None
+
+    # ── 预览的"轻重两档" ────────────────────────────────────
+    def _appearance_is_live(self) -> bool:
+        """用户此刻是否正"按着"某个调节控件（拖滑动条 / 按住步进按钮）。
+
+        用控件自身的按住状态判断，而不是记 press/release 的先后：Qt 按连接顺序
+        回调接收者，靠事件顺序推状态会在"先注册的内部处理器改了值"时错拍。
+        """
+        for slider in self._appearance_controls.values():
+            if isinstance(slider, QSlider) and slider.isSliderDown():
+                return True
+        for pair in self._appearance_steppers.values():
+            if any(button.holding() for button in pair):
+                return True
+        return False
+
+    def _sync_steppers(self, field, value):
+        """按当前值刷新这一行两侧步进按钮的可用态（到边界就关掉那一侧）。"""
+        pair = self._appearance_steppers.get(field)
+        bounds = self._appearance_bounds.get(field)
+        if not pair or not bounds:
+            return
+        low, high = bounds
+        pair[0].setEnabled(value < high)
+        pair[1].setEnabled(value > low)
+
+    def _flush_preview_now(self):
+        """松手时再推一次：此刻 `_appearance_is_live()` 已是 False，走完整落账。"""
+        if self._preview_flush is not None:
+            self._preview_flush()
+
+    def _stop_preview(self):
+        """设置页收尾：摘掉回调，免得页面已经关掉还被引用着。"""
+        self._preview_flush = None
 
     def build(self):
         ui = _ui()
@@ -835,7 +1154,7 @@ class SettingsDialog:
         categories = QListWidget()
         categories.setObjectName("settingsCategories")
         categories.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        for title in ("常规", "外观", "工具"):
+        for title in ("常规", "模型", "外观", "工具"):
             item = QListWidgetItem(title)
             item.setSizeHint(QSize(150, 38))
             categories.addItem(item)
@@ -872,7 +1191,8 @@ class SettingsDialog:
             content_layout.setContentsMargins(0, 0, 0, 0)
             content_layout.setSpacing(18)
             title_label = ui.label(title, font_size=28)
-            title_label.setStyleSheet(f"color:{typography.INK}; font-size:28px; font-weight:600;")
+            # 页面大标题只出现在设置窗里，直接钉浅色档的墨色。
+            title_label.setStyleSheet(f"color:{typography.LIGHT_INK}; font-size:28px; font-weight:600;")
             content_layout.addWidget(title_label)
             content_layout.addSpacing(12)
             centered.addStretch(1)
@@ -913,13 +1233,14 @@ class SettingsDialog:
             parent.addLayout(row)
 
         general = page("常规")
+        models = page("模型")
         appearance = page("外观")
         tools = page("工具")
         theme_rows = card(appearance, "主题")
         theme_box = QComboBox()
         theme_box.setObjectName("settingsTheme")
         theme_box.setAccessibleName("界面主题")
-        theme.style_widget(theme_box, _combo_style())
+        theme.style_widget(theme_box, _combo_style(light=True))
         style_combo_popup(theme_box)
         theme_box.setMinimumWidth(230)
         for title, value in theme.THEME_CHOICES:
@@ -937,19 +1258,10 @@ class SettingsDialog:
             window._preview_appearance(self._appearance, self.appearance_changed_fields())
 
         theme_box.currentIndexChanged.connect(preview_theme)
-        general_rows = card(general, "模型与权限")
-        provider_box = QComboBox()
-        provider_box.setObjectName("settingsProvider")
-        theme.style_widget(provider_box, _combo_style())
-        style_combo_popup(provider_box)
-        provider_box.setMinimumWidth(230)
-        for provider in window.providers:
-            provider_box.addItem(f"{provider.name} · {provider.model}")
-        provider_box.setCurrentIndex(min(max(current.provider_index, 0), provider_box.count() - 1))
-        setting_row(general_rows, "模型", provider_box)
+        general_rows = card(general, "权限与对话")
         permission_box = QComboBox()
         permission_box.setObjectName("settingsPermission")
-        theme.style_widget(permission_box, _combo_style())
+        theme.style_widget(permission_box, _combo_style(light=True))
         style_combo_popup(permission_box)
         permission_box.setMinimumWidth(230)
         for mode, title in PERMISSION_TITLES:
@@ -963,18 +1275,35 @@ class SettingsDialog:
         spinner.setObjectName("settingsMaxIterations")
         spinner.setRange(1, 100)
         spinner.setValue(int(current.max_iterations))
-        theme.style_widget(spinner, _spin_style())
+        theme.style_widget(spinner, _spin_style(light=True))
         spinner.setMinimumWidth(120)
         setting_row(general_rows, "最大工具轮数", spinner)
+
+        # 「模型」页：接入 / 编辑 / 测试 / 切换。全部逻辑在 desktop_models 里，
+        # 这里只把它挂进设置窗的页面骨架（card / setting_row 是本地闭包，得传进去）。
+        from . import desktop_models
+
+        models_page = desktop_models.ModelsPage(
+            layout=models,
+            card=card,
+            setting_row=setting_row,
+            providers=list(window.providers),
+            config_path=effective_config_path(window.project, user_config=window.user_config_path),
+            project=window.project,
+        )
+        provider_box = models_page.build()
+        self._models_page = models_page
+
         left = card(appearance, "界面背景")
         left.setSpacing(8)
         preview = QLabel()
         preview.setFixedSize(230, 140)
         preview.setObjectName("wallpaperPreview")
         preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # 描边不能用"白玻璃"那一支（`rgba(255,255,255,190)` 在白卡上完全看不见）。
         theme.style_widget(
             preview,
-            "QLabel { background:rgba(226,235,244,130); border:1px solid rgba(255,255,255,190);"
+            "QLabel { background:#eef3f9; border:1px solid #d3dae2;"
             " border-radius:10px; color:#626970; font-size:13px; }"
         )
         left.addWidget(preview)
@@ -988,7 +1317,7 @@ class SettingsDialog:
         fit_box = QComboBox()
         fit_box.setMaximumWidth(280)
         fit_box.setObjectName("wallpaperFit")
-        theme.style_widget(fit_box, _combo_style())
+        theme.style_widget(fit_box, _combo_style(light=True))
         style_combo_popup(fit_box)
         fit_box.addItem("完整适配（推荐）", "fit")
         fit_box.addItem("铺满裁剪", "fill")
@@ -998,7 +1327,7 @@ class SettingsDialog:
         position_box = QComboBox()
         position_box.setMaximumWidth(280)
         position_box.setObjectName("wallpaperPosition")
-        theme.style_widget(position_box, _combo_style())
+        theme.style_widget(position_box, _combo_style(light=True))
         style_combo_popup(position_box)
         for title, position in (("居中", "center"), ("靠上", "top"), ("靠下", "bottom")):
             position_box.addItem(title, position)
@@ -1100,6 +1429,8 @@ class SettingsDialog:
         appearance_rows = card(appearance, "阅读与玻璃效果")
         class AppearancePreview(QWidget):
             def paintEvent(self, event):
+                # 这张卡**不**翻浅色档：它是"对话区长什么样"的预览，衬底与样例
+                # 气泡都要跟着实际主题走（设置窗恒白，但聊天区不恒白）。
                 with QPainter(self) as painter:
                     clip = QPainterPath()
                     clip.addRoundedRect(QRectF(self.rect()), 12, 12)
@@ -1135,12 +1466,36 @@ class SettingsDialog:
         sample_layout.addWidget(assistant_sample)
         appearance_rows.addWidget(samples)
 
-        def preview_appearance():
-            window._preview_appearance(self._appearance, self.appearance_changed_fields())
+        def apply_samples():
+            """预览卡里的两个样例消息：永远同步、永远便宜（各一行字）。"""
             for sample in (user_sample, assistant_sample):
-                sample.apply_appearance(self._appearance)
+                sample.apply_appearance(self._appearance, self.appearance_changed_fields())
                 sample.set_width(max(150, samples.width()-16))
             samples.update()
+
+        def flush_preview():
+            """把当前草稿推给窗口。
+
+            `live` 由控件自己的"按住"状态推出来（滑动条 `isSliderDown()` /
+            步进按钮 `isDown()`），不是靠 press/release 事件先后——事件顺序一旦
+            被 Qt 的接收者排序搅乱，判定就会飘。
+
+            **不做定时器合流**：真正贵的是对话区那棵 O(消息数) 的长文本树，
+            而它在拖动期间由 `live` 直接跳过；剩下的都是常量级小活，逐次同步推
+            反而换来了"零延迟"的手感。攒到下一帧只会平白多一帧滞后。
+            """
+            window._preview_appearance(
+                self._appearance,
+                self.appearance_changed_fields(),
+                live=self._appearance_is_live(),
+            )
+
+        self._preview_flush = flush_preview
+
+        def preview_appearance():
+            # 样例卡和窗口状态都同步更新：拖动时"看得见的"必须立刻跟上。
+            apply_samples()
+            flush_preview()
 
         appearance_sliders = {}
         for field, title, low, high, unit, description in (
@@ -1152,10 +1507,12 @@ class SettingsDialog:
             controls = QWidget()
             row = QHBoxLayout(controls)
             row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(8)
             slider = QSlider(Qt.Orientation.Horizontal)
             slider.setObjectName("appearance_"+field)
             slider.setAccessibleName(title)
             slider.setRange(low, high)
+            slider.setSingleStep(1)
             slider.setValue(getattr(self._appearance, field))
             slider.setFixedWidth(140)
             theme.style_widget(
@@ -1167,20 +1524,67 @@ class SettingsDialog:
             )
             value_label = row_label(f"{slider.value()}{unit}", size=13)
             value_label.setFixedWidth(48)
+            # 步进器紧贴滑动条右侧、在数值标签之前：视线从"拖到哪儿"到"精确调一格"
+            # 不用跨过数值，且两种调节方式的手感是连续的。
+            increase = stepper(1, name=f"appearance_{field}_increase",
+                               accessible=f"{title} 增大", tooltip=f"增大 1{unit}（长按连续调节）")
+            decrease = stepper(-1, name=f"appearance_{field}_decrease",
+                               accessible=f"{title} 减小", tooltip=f"减小 1{unit}（长按连续调节）")
+            stepper_box = QWidget()
+            stepper_box.setObjectName(f"appearance_{field}_stepper")
+            stepper_box.setFixedSize(22, 40)
+            stack = QVBoxLayout(stepper_box)
+            stack.setContentsMargins(0, 0, 0, 0)
+            stack.setSpacing(0)
+            stack.addWidget(increase)
+            stack.addWidget(decrease)
             row.addWidget(slider)
+            row.addWidget(stepper_box)
             row.addWidget(value_label)
             setting_row(appearance_rows, title, controls, description)
-            def changed(value, field=field, value_label=value_label, unit=unit):
+
+            def commit(value, field=field, value_label=value_label, unit=unit,
+                       slider=slider, low=low, high=high):
+                """滑动条 / 步进器 / 恢复默认 三条路径唯一的落点。
+
+                钳制只在这里做一次，所以步进器按到边界和滑动条拖到尽头是同一个
+                结果；`setValue` 用信号屏蔽包住，避免写回滑动条时又绕回来。
+                """
+                value = max(low, min(high, int(value)))
+                if value != slider.value():
+                    with QSignalBlocker(slider):
+                        slider.setValue(value)
                 setattr(self._appearance, field, value)
                 value_label.setText(f"{value}{unit}")
+                # 到边界就把那一侧的按钮关掉：点不动比"点了没反应"诚实。
+                self._sync_steppers(field, value)
                 preview_appearance()
-            slider.valueChanged.connect(changed)
+
+            def step_by(delta, slider=slider, commit=commit):
+                # `slider` / `commit` 必须绑成默认参数：它们都是循环里的名字，
+                # 写成闭包会晚绑定到**最后一轮**（滚动条宽度）那一对上，
+                # 于是点任何一行的箭头都在改滚动条。
+                commit(slider.value() + delta)
+
+            slider.valueChanged.connect(commit)
+            # 步进按钮只发"一步"，值由 commit 统一算——不在按钮里存值。
+            increase.stepped.connect(step_by)
+            decrease.stepped.connect(step_by)
+            # 松手后再补一次（此刻 `_appearance_is_live()` 已是 False → 完整落账，
+            # 把拖动期间刻意跳过的对话区重排一次性补上）。
+            slider.sliderReleased.connect(self._flush_preview_now)
+            increase.released.connect(self._flush_preview_now)
+            decrease.released.connect(self._flush_preview_now)
             appearance_sliders[field] = slider
             self._appearance_controls[field] = slider
             self._appearance_labels[field] = (value_label, unit)
+            self._appearance_steppers[field] = (increase, decrease)
+            self._appearance_bounds[field] = (low, high)
+            # 初值已经在边界上的（比如滚动条宽度默认 10 = 下限）一开始就该关掉一侧。
+            self._sync_steppers(field, slider.value())
         family_box = QComboBox()
         family_box.setObjectName("appearance_chat_font_family")
-        theme.style_widget(family_box, _combo_style())
+        theme.style_widget(family_box, _combo_style(light=True))
         style_combo_popup(family_box)
         family_box.addItems(list(CHAT_FONT_CHOICES))
         family_box.setCurrentText(self._appearance.chat_font_family)
@@ -1243,7 +1647,12 @@ class SettingsDialog:
         categories.setCurrentRow(0)
 
         def filter_categories(text):
-            keywords = ("常规模型权限最大工具轮数对话显示用量耗时思考过程", "外观背景壁纸图片缩放位置适配阅读玻璃透明气泡文字字体滚动条", "工具内置读取写入编辑查找搜索命令")
+            keywords = (
+                "常规权限最大工具轮数对话显示用量耗时思考过程",
+                "模型接入服务商密钥apikey接口地址端点模型名添加编辑删除测试连接能力",
+                "外观背景壁纸图片缩放位置适配阅读玻璃透明气泡文字字体滚动条",
+                "工具内置读取写入编辑查找搜索命令",
+            )
             visible = []
             for index, terms in enumerate(keywords):
                 match = not text.strip() or text.strip().lower() in terms.lower()
@@ -1254,20 +1663,16 @@ class SettingsDialog:
                 categories.setCurrentRow(visible[0])
                 pages.setCurrentIndex(visible[0])
             else:
-                pages.setCurrentIndex(3)
+                pages.setCurrentIndex(4)
         search.textChanged.connect(filter_categories)
 
         actions = QHBoxLayout()
         actions.setContentsMargins(24, 12, 24, 0)
-        saved_note = row_label(
-            "这些设置是应用级的，所有项目与会话共用；同时会同步写入 "
-            f"{window.preferences_path.relative_to(window.project)}",
-            muted=True, size=12)
-        saved_note.setWordWrap(True)
-        actions.addWidget(saved_note, 1)
         actions.addStretch()
-        actions.addWidget(ui.button("取消", dialog.reject))
-        actions.addWidget(ui.button("保存", dialog.accept, "newChat"))
+        # 页脚这对按钮是设置窗里唯一的"动作对"：主操作给实心强调色，次操作给
+        # 白底描边，白面板上才有层级（两个都画成浅色药丸时看不出哪个是确定）。
+        actions.addWidget(ui.button("取消", dialog.reject, "settingsGhost"))
+        actions.addWidget(ui.button("保存", dialog.accept, "settingsPrimary"))
         layout.addLayout(actions)
 
         self._collect = lambda: Preferences(
@@ -1287,6 +1692,10 @@ class SettingsDialog:
             scrollbar_width=self._appearance.scrollbar_width,
         )
         self._appearance_samples = (user_sample, assistant_sample)
+        # 收尾：整棵设置窗子树钉成恒白面板。放在最后一步是必须的——上面每一处
+        # `style_widget()` 都是按**当时的档位**贴的，只有走完这一步，深色档下
+        # 打开设置窗才会是白底而不是一片深灰。
+        theme.make_light_island(dialog)
         return dialog
 
     def appearance_changed_fields(self):
@@ -1317,6 +1726,16 @@ class SettingsDialog:
             if name in self._appearance_labels:
                 label, unit = self._appearance_labels[name]
                 label.setText(f"{value}{unit}")
+            # 别的窗口把值顶到边界时，这一侧的步进按钮也要跟着变灰。
+            # （`name in dirty` 的字段在上面已经 `continue` 了，用户编辑过的值
+            #   与按钮状态本就一致，不必再刷。）
+            self._sync_steppers(name, value)
+        # 样例卡只在**已提交值真的动了**时重贴。这个回调挂在每次预览通知上，
+        # 拖动时逐帧重排两张样例卡是白烧的——草稿那部分由 `preview_appearance`
+        # 里的 `apply_samples()` 负责，这里只管"别的窗口提交了新值"。
+        if self._synced_appearance == preferences:
+            return
+        self._synced_appearance = replace(preferences)
         for sample in self._appearance_samples:
             sample.apply_appearance(self.app_window._appearance_controller.effective)
 
@@ -1335,6 +1754,16 @@ class SettingsDialog:
         """The edited preferences; called only after the dialog was accepted."""
         return self._collect() if self._collect is not None else None
 
+    def result_providers(self):
+        """「模型」页里的草稿 provider 列表；没有这一页时返回 None。"""
+        page = self._models_page
+        return page.providers() if page is not None else None
+
+    def providers_changed(self) -> bool:
+        """模型配置有没有被改动过——决定保存后要不要重载配置、重建模型下拉。"""
+        page = self._models_page
+        return bool(page is not None and page.providers_changed())
+
     def result_background(self) -> str:
         return self._background_selection
 
@@ -1344,10 +1773,65 @@ class SettingsDialog:
 
 def _check_style() -> str:
     # 这里只产出"浅色档模板"，套用与登记交给 theme.style_widget()。
-    return "QCheckBox { color: #202124; font-size: 13px; background: transparent; }"
+    #
+    # 指示器必须显式画：只给 `QCheckBox` 上色时，Qt 在样式表接管后不再画那个
+    # 方框，只剩一个光秃秃的"✓"（未勾选时干脆什么都没有），在白面板上根本
+    # 认不出是复选框。
+    return (
+        "QCheckBox { color: #202124; font-size: 13px; background: transparent; spacing: 7px; }"
+        "QCheckBox::indicator { width: 15px; height: 15px; border: 1px solid #c3cbd6;"
+        " border-radius: 4px; background: #ffffff; }"
+        "QCheckBox::indicator:hover { border-color: #a9bcd4; }"
+        "QCheckBox::indicator:checked { background: #3b82f6; border-color: #3b82f6;"
+        f' image: url("{_ASSETS}/field-check.svg"); }}'
+        "QCheckBox::indicator:checked:hover { background: #2f74e0; border-color: #2f74e0; }"
+        "QCheckBox::indicator:disabled { background: #f1f3f6; border-color: #e1e5ea; }"
+    )
 
 
-def _combo_style() -> str:
+# ── 恒白面板（设置窗那棵子树）的输入类控件配色 ────────────────
+#
+# 输入类控件原来那套"白玻璃"（半透明白底 + 白描边）压在白卡上等于隐形，只剩一行字。
+# 这里统一成实体白面 + 可见的浅灰描边，四个控件（下拉 / 微调 / 单行 / 数值）共用
+# 同一个 `light_field_sheet()`——免得各写一份、各自漂移。
+# 玻璃档（默认）留给主窗口里那些压在壁纸上的控件。
+LIGHT_FIELD_FILL = "#ffffff"
+LIGHT_FIELD_HOVER_BG = "#f7fafd"
+LIGHT_FIELD_INK = "#202124"
+LIGHT_FIELD_BORDER = "#d3dae2"
+LIGHT_FIELD_BORDER_HOVER = "#a9bcd4"
+LIGHT_FIELD_BORDER_FOCUS = "#7fa8d8"
+# 箭头复用滚动条那对三角（同一套视觉语言）。样式表里一写 `::drop-down`，
+# Qt 就不再画默认箭头了，必须自己给 `::down-arrow` 指图，否则白面板上的
+# 下拉/微调框看起来就是个纯文本框。
+_ASSETS = (Path(__file__).parent / "assets").as_posix()
+
+
+def light_field_sheet(selector: str, *, radius: int = 9, padding: str = "4px 10px",
+                      extra: str = "") -> str:
+    """恒白面板上输入类控件的统一样式：实体白面 + 可见描边 + 强调色焦点。"""
+    return (
+        f"{selector} {{ background: {LIGHT_FIELD_FILL}; border: 1px solid {LIGHT_FIELD_BORDER};"
+        f" border-radius: {radius}px; padding: {padding}; color: {LIGHT_FIELD_INK};"
+        " font-size: 13px; min-height: 22px; }"
+        f"{selector}:hover {{ border-color: {LIGHT_FIELD_BORDER_HOVER};"
+        f" background: {LIGHT_FIELD_HOVER_BG}; }}"
+        f"{selector}:focus {{ border-color: {LIGHT_FIELD_BORDER_FOCUS}; }}"
+        f"{extra}"
+    )
+
+
+def _combo_style(light: bool = False) -> str:
+    if light:
+        return light_field_sheet(
+            "QComboBox",
+            extra=(
+                "QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: center right;"
+                " border: none; background: transparent; width: 24px; }"
+                f'QComboBox::down-arrow {{ image: url("{_ASSETS}/scroll-down.svg");'
+                " width: 9px; height: 7px; }"
+            ),
+        )
     return (
         "QComboBox { background: rgba(255,255,255,130); border: 1px solid rgba(255,255,255,185);"
         " border-radius: 9px; padding: 4px 10px; color: #202124; font-size: 13px; min-height: 22px; }"
@@ -1356,7 +1840,19 @@ def _combo_style() -> str:
     )
 
 
-def _spin_style() -> str:
+def _spin_style(light: bool = False) -> str:
+    if light:
+        return light_field_sheet(
+            "QSpinBox", padding="4px 8px",
+            extra=(
+                "QSpinBox::up-button, QSpinBox::down-button { width: 20px; border: none;"
+                " background: transparent; }"
+                "QSpinBox::up-button { subcontrol-origin: border; subcontrol-position: top right; }"
+                "QSpinBox::down-button { subcontrol-origin: border; subcontrol-position: bottom right; }"
+                f'QSpinBox::up-arrow {{ image: url("{_ASSETS}/scroll-up.svg"); width: 8px; height: 6px; }}'
+                f'QSpinBox::down-arrow {{ image: url("{_ASSETS}/scroll-down.svg"); width: 8px; height: 6px; }}'
+            ),
+        )
     return (
         "QSpinBox { background: rgba(255,255,255,130); border: 1px solid rgba(255,255,255,185);"
         " border-radius: 9px; padding: 4px 8px; color: #202124; font-size: 13px; min-height: 22px; }"
@@ -1459,6 +1955,22 @@ def _preference_key(name: str) -> str:
     return "preferences/" + name
 
 
+THEME_COMMIT_KEY = "preferences/theme_committed"
+
+
+def committed_theme(settings):
+    """The last explicit theme commit wins over a legacy theme-only writer.
+
+    Older desktop processes know only ``preferences/theme``. If one saves an
+    obsolete snapshot later, it must not silently undo a newer explicit
+    choice. New processes update both keys in the same QSettings sync.
+    """
+    value = settings.value(THEME_COMMIT_KEY, None)
+    if isinstance(value, str) and value in {theme.LIGHT, theme.DARK, theme.SYSTEM}:
+        return value
+    return settings.value(_preference_key("theme"), None)
+
+
 def _sync_settings(settings) -> None:
     """QSettings.sync() has no success result; check status after flushing."""
     from PySide6.QtCore import QSettings
@@ -1488,7 +2000,8 @@ def _settings_for_write(settings):
     return writer
 
 
-def _store_preferences(settings, preferences: Preferences, *, fields=PREFERENCE_FIELDS) -> None:
+def _store_preferences(settings, preferences: Preferences, *, fields=PREFERENCE_FIELDS,
+                       source="preferences-save") -> None:
     """Commit only the requested keys; restore those keys on a failed sync."""
     original = settings
     settings = _settings_for_write(settings)
@@ -1498,11 +2011,21 @@ def _store_preferences(settings, preferences: Preferences, *, fields=PREFERENCE_
                                 settings.value(_preference_key(name), None))
         for name in fields
     }
+    from .desktop_appearance_audit import record_appearance_event
+    from .preferences import APPEARANCE_FIELDS
+    appearance = {name: getattr(preferences, name) for name in fields if name in APPEARANCE_FIELDS}
+    before = {name: previous[_preference_key(name)][1] for name in appearance}
+    if "theme" in fields:
+        previous[THEME_COMMIT_KEY] = (
+            settings.contains(THEME_COMMIT_KEY), settings.value(THEME_COMMIT_KEY, None)
+        )
     for name in fields:
         settings.setValue(_preference_key(name), getattr(preferences, name))
+    if "theme" in fields:
+        settings.setValue(THEME_COMMIT_KEY, preferences.theme)
     try:
         _sync_settings(settings)
-    except OSError:
+    except OSError as exc:
         for key, (present, raw) in previous.items():
             if present:
                 settings.setValue(key, raw)
@@ -1511,7 +2034,14 @@ def _store_preferences(settings, preferences: Preferences, *, fields=PREFERENCE_
         # QSettings.status() retains the first error. A second sync flushes the
         # restored values; that sticky status is not a new rollback failure.
         settings.sync()
+        if appearance:
+            record_appearance_event(settings, "preferences-save-failed", source=source,
+                                    before=before, requested=appearance, error=str(exc))
         raise
+    else:
+        if appearance:
+            record_appearance_event(settings, "preferences-saved", source=source,
+                                    before=before, after=appearance)
     finally:
         if settings is not original:
             # Import values written (or rolled back) through the fresh backend.
@@ -1594,6 +2124,10 @@ def _apply_stored_preferences(preferences: Preferences, settings, provider_count
             # Upgrade the earlier appearance-only profile without letting the
             # current project's old theme overwrite it.
             present[name] = settings.value("appearance/" + name, None)
+    # The explicit commit is authoritative even when a legacy instance has
+    # subsequently written a different value to the old key.
+    if settings.contains(THEME_COMMIT_KEY):
+        present["theme"] = committed_theme(settings)
     base = Preferences() if present else preferences
     if present and present.get("theme") is None:
         # A model / permission save can predate the first theme migration.
@@ -1625,7 +2159,8 @@ def _apply_stored_preferences(preferences: Preferences, settings, provider_count
         try:
             # Repair only missing / invalid fields. Do not rewrite a valid
             # theme when normalising an unrelated setting from an old reader.
-            _store_preferences(settings, applied, fields=migration_fields)
+            _store_preferences(settings, applied, fields=migration_fields,
+                               source="preferences-migration")
         except OSError:
             import logging
 

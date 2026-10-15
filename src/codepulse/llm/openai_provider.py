@@ -31,6 +31,8 @@ from . import (
     ToolCallComplete,
     ToolCallDelta,
     ToolCallStart,
+    client_options,
+    generation_options,
     normalize_request,
 )
 from .errors import (
@@ -53,12 +55,17 @@ if TYPE_CHECKING:
 class OpenAIProvider:
     def __init__(self, cfg: ProviderConfig) -> None:
         # base_url 非空时覆盖官方端点——接中转站就靠它
-        self._client = AsyncOpenAI(api_key=cfg.api_key, base_url=cfg.base_url or None)
+        self._client = AsyncOpenAI(
+            api_key=cfg.api_key, base_url=cfg.base_url or None, **client_options(cfg)
+        )
         self._model = cfg.model
         self._name = cfg.name
         self._max_output_tokens = cfg.max_output_tokens
         self._thinking = cfg.thinking
         self._context_window = resolve_context_window(cfg.context_window, cfg.model, cfg.protocol)
+        self._capabilities = cfg.capabilities
+        # 推理轮次不能同时带 temperature/top_p（Responses 会拒绝），构造期就定好。
+        self._gen_options = generation_options(cfg, allow_sampling=not cfg.thinking)
 
     @property
     def name(self) -> str:
@@ -71,6 +78,10 @@ class OpenAIProvider:
     @property
     def context_window(self) -> int:
         return self._context_window
+
+    @property
+    def capabilities(self) -> frozenset[str]:
+        return self._capabilities
 
     async def stream(
         self,
@@ -92,6 +103,8 @@ class OpenAIProvider:
             "max_output_tokens": self._max_output_tokens,
             "stream": True,
         }
+        # 采样参数先铺底、结构字段后覆盖：用户 params 能调 temperature，但不能顶掉 input。
+        kwargs = {**self._gen_options, **kwargs}
         instructions = "\n\n".join(part for part in (req.system.stable, req.system.environment) if part)
         if instructions:
             kwargs["instructions"] = instructions

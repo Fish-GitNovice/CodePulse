@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +34,7 @@ class SessionController:
         self.turn_id = ""
         self._turn_prepared = False
         self.persistence_error = None
+        self._file_history_lock = threading.Lock()
         self._conversation = Conversation()
         self.bind(self.project, self._conversation)
 
@@ -55,19 +57,35 @@ class SessionController:
     def identity(self):
         return SessionIdentity(self.project, self.runtime.session_id, self.generation, self.turn_id)
 
+    @property
+    def file_history(self):
+        # Checkpoints contain a copy of the conversation at every turn. Opening
+        # a chat should not parse that potentially large file until a turn or
+        # rewind actually needs it.
+        with self._file_history_lock:
+            if self._file_history is None:
+                self._file_history = FileHistory(self.project, self.runtime.session_id)
+            return self._file_history
+
+    @file_history.setter
+    def file_history(self, value):
+        with self._file_history_lock:
+            self._file_history = value
+
     def bind(self, project, conversation=None, session_id=None, *, active_skills=None, hook_engine=None):
         if self.running:
             raise RuntimeError("不能在回复生成期间切换项目或会话")
         self.close()
-        self.project = Path(project).resolve()
-        self.session_id = session_id
-        self.generation = uuid.uuid4().hex
-        self.turn_id = ""
-        self._turn_prepared = False
-        self.runtime = SessionRuntime(self.project, session_id or sessions.new_session_id())
-        self.runtime.active_skills = active_skills
-        self.runtime.hook_engine = hook_engine
-        self.file_history = FileHistory(self.project, self.runtime.session_id)
+        with self._file_history_lock:
+            self.project = Path(project).resolve()
+            self.session_id = session_id
+            self.generation = uuid.uuid4().hex
+            self.turn_id = ""
+            self._turn_prepared = False
+            self.runtime = SessionRuntime(self.project, session_id or sessions.new_session_id())
+            self.runtime.active_skills = active_skills
+            self.runtime.hook_engine = hook_engine
+            self._file_history = None
         self.conversation = conversation if conversation is not None else Conversation()
         self.persistence_error = None
 

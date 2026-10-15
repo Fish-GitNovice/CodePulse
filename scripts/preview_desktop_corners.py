@@ -8,6 +8,9 @@ from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 from codepulse import desktop_glass
+from _desktop_qa import isolate_desktop_settings
+
+isolate_desktop_settings()
 
 
 class Backdrop(QWidget):

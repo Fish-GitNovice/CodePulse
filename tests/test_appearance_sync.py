@@ -5,11 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QEvent, QSettings, Qt
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QSlider
 
 from codepulse import desktop_glass, desktop_panels, desktop_theme as theme
+from codepulse.desktop_background_state import BACKGROUND_IMAGE_COMMIT_KEY
 from codepulse import desktop_typography as typography
 from codepulse.preferences import Preferences, save_preferences
 
@@ -50,10 +51,12 @@ def windows(qapp, monkeypatch, tmp_path):
 
 
 def external_appearance(window, **changes):
-    """Use a separate settings reader, as another application process does."""
+    """Commit through another current-version process's settings instance."""
     settings = QSettings(window._settings.fileName(), window._settings.format())
     for name, value in changes.items():
         settings.setValue("preferences/" + name, value)
+        if name == "theme":
+            settings.setValue(desktop_panels.THEME_COMMIT_KEY, value)
     settings.sync()
     assert settings.status() == QSettings.Status.NoError
 
@@ -81,6 +84,73 @@ def assert_appearance(window, chosen, size=14):
     assert window._appearance_preferences.chat_font_size == size
     assert window.input.font().pixelSize() == size
     assert window.reference_chrome.active == (chosen == theme.DARK)
+
+
+def test_restart_restores_complete_dark_chrome_and_wallpaper(windows, tmp_path):
+    first = windows("first")
+    picture = tmp_path / "blue.png"
+    pixmap = QPixmap(32, 32)
+    pixmap.fill(QColor("#146cb7"))
+    assert pixmap.save(str(picture))
+    assert first._apply_settings(replace(first.preferences, theme=theme.DARK),
+                                 changed_fields={"theme"})
+    assert first._apply_background_selection(str(picture))
+    selected = first.background_image_path
+    first.close()
+
+    legacy = QSettings(first._settings.fileName(), first._settings.format())
+    legacy.setValue("preferences/theme", theme.LIGHT)
+    legacy.setValue("background_image", str(tmp_path / "old.png"))
+    legacy.sync()
+
+    restored = windows("first")
+    assert restored.preferences.theme == theme.DARK
+    assert restored.reference_chrome.active
+    assert all(widget.isVisible() for widget in (
+        restored.reference_chrome.state, restored.reference_chrome.stop,
+        restored.reference_chrome.execution, restored.reference_chrome.profile,
+        restored.reference_chrome.chip,
+    ))
+    assert restored.background_image_path == selected
+    assert restored._settings.value(BACKGROUND_IMAGE_COMMIT_KEY) == selected
+    assert restored._background_pixmap.toImage().pixelColor(0, 0) == QColor("#146cb7")
+
+
+@pytest.mark.parametrize("stale_component", ["theme-cache", "chrome"])
+def test_refresh_repairs_one_stale_window_when_global_theme_is_correct(windows, stale_component):
+    window = windows("first")
+    assert window._apply_settings(replace(window.preferences, theme=theme.DARK),
+                                  changed_fields={"theme"})
+    if stale_component == "theme-cache":
+        window._rendered_theme = theme.LIGHT
+    else:
+        window.reference_chrome.active = False
+        window.reference_chrome.execution.hide()
+    assert theme.current() == theme.DARK
+    window._sync_appearance()
+    assert window._rendered_theme == theme.DARK
+    assert window.reference_chrome.active
+    assert window.reference_chrome.execution.isVisible()
+
+
+def test_ignored_legacy_theme_write_is_logged_once_without_changing_theme(windows):
+    import json
+    from codepulse.desktop_appearance_audit import audit_path
+
+    window = windows("first")
+    assert window._apply_settings(replace(window.preferences, theme=theme.DARK),
+                                  changed_fields={"theme"})
+    legacy = QSettings(window._settings.fileName(), window._settings.format())
+    legacy.setValue("preferences/theme", theme.LIGHT)
+    legacy.sync()
+    window._sync_appearance()
+    window._sync_appearance()
+    records = [json.loads(line) for line in audit_path(window._settings).read_text(encoding="utf-8").splitlines()]
+    ignored = [record for record in records if record["event"] == "legacy-values-ignored"]
+    assert len(ignored) == 1
+    assert ignored[0]["conflicts"]["preferences/theme"] == {"ignored": "light", "effective": "dark"}
+    assert window.preferences.theme == theme.DARK
+    assert window.reference_chrome.active
 
 
 def test_committing_in_one_window_updates_every_window(windows):
@@ -119,6 +189,35 @@ def test_external_storage_update_refreshes_all_windows_without_writing_it_back(w
     second._restore_preferences()
     second._sync_appearance()
     assert first._settings.value("preferences/theme") == theme.DARK
+
+
+def test_legacy_theme_only_write_cannot_revert_explicit_dark_choice(windows):
+    first, second = windows("first"), windows("second")
+    assert first._apply_settings(replace(first.preferences, theme=theme.DARK),
+                                 changed_fields={"theme"})
+    stale = QSettings(first._settings.fileName(), first._settings.format())
+    stale.setValue("preferences/theme", theme.LIGHT)
+    stale.sync()
+    first._sync_appearance()
+    for window in (first, second):
+        assert_appearance(window, theme.DARK)
+    first._persist_preferences(permission_mode="acceptEdits")
+    assert desktop_panels.load_window_preferences(first.project, 1).theme == theme.DARK
+    # A fresh reader keeps the explicit choice, and startup migration repairs
+    # the compatibility key for old processes.
+    restarted = windows("restarted")
+    assert_appearance(restarted, theme.DARK)
+    fresh = QSettings(first._settings.fileName(), first._settings.format())
+    loaded = desktop_panels.load_window_preferences(first.project, 1, settings=fresh)
+    assert loaded.theme == theme.DARK
+    stale.sync()
+    assert stale.value("preferences/theme") == theme.DARK
+    assert stale.value(desktop_panels.THEME_COMMIT_KEY) == theme.DARK
+
+    assert first._apply_settings(replace(first.preferences, theme=theme.LIGHT),
+                                 changed_fields={"theme"})
+    stale.sync()
+    assert stale.value(desktop_panels.THEME_COMMIT_KEY) == theme.LIGHT
 
 
 def test_invalid_or_missing_external_fields_retain_last_good_appearance(windows):

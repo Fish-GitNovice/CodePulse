@@ -15,6 +15,12 @@
 # 界面预览截图（preview_* / glass_probe 脚本生成，非源码）
 .codepulse/ui-preview/
 
+# 一次性排查探针与对照截图（下划线开头，用后即删，非源码）。
+# 例外：scripts/_desktop_qa.py 是 preview_* / check_* 共用的 QA 基础设施，必须保留。
+scripts/_*
+!scripts/_desktop_qa.py
+scripts/__pycache__/
+
 # 根目录保真度预览图（手工截图产物）
 .fidelity-preview*.png
 

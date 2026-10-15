@@ -18,10 +18,13 @@ import uuid
 import re
 import shutil
 import threading
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 
 from .conversation import Conversation
+from .history_window import HISTORY_PAGE_CHARS, record_display_chars
 from .llm import ImageBlock, Message, ThinkingBlock, ToolResultBlock, ToolUseBlock
 
 TITLE_MAX_CHARS = 80
@@ -540,15 +543,270 @@ def _load_legacy(path: Path, session_id: str) -> tuple[SessionMeta, Conversation
     return meta, conversation
 
 
-def list_sessions(cwd: str) -> list[SessionMeta]:
-    """列出当前项目的会话，updated_at 从新到旧；坏文件静默跳过。"""
+def _file_fingerprint(path: Path) -> tuple[int, int, int] | None:
+    """A cheap cache key that changes when an archive or title sidecar changes."""
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
+
+
+class _ChainCount:
+    """Count the valid prefix with the same tool-chain rules as resume."""
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.last_valid = 0
+        self.pending: set[str] = set()
+        self.stopped = False
+
+    def add(self, message: Message) -> None:
+        if self.stopped:
+            return
+        if message.tool_results:
+            ids = {result.tool_use_id for result in message.tool_results}
+            if not ids <= self.pending:
+                return
+            self.pending -= ids
+        elif self.pending:
+            self.stopped = True
+            return
+        if message.tool_uses:
+            ids = [call.tool_use_id for call in message.tool_uses]
+            if not all(ids) or len(ids) != len(set(ids)):
+                self.stopped = True
+                return
+            self.pending.update(ids)
+        self.count += 1
+        if not self.pending:
+            self.last_valid = self.count
+
+
+def _title_candidate(message: Message) -> str | None:
+    if message.role != "user" or not message.content.strip():
+        return None
+    title = " ".join(message.content.split())
+    return title[:TITLE_MAX_CHARS] + "…" if len(title) > TITLE_MAX_CHARS else title
+
+
+def first_screen_work(cwd: str | Path, session_id: str, *, records: int) -> int:
+    """Estimate the render work a first page of the newest messages costs.
+
+    The pager bounds the first screen by record count *and* by the shared
+    character budget. Reproducing that same bound here is what makes this number
+    equal to what the first screen will actually paint — a raw archive size
+    cannot stand in for it, in either direction: a 21 MiB archive of one-line
+    messages has a 12 K page, while a 177 KB archive whose newest record carries
+    three 30 KB tool calls has a 90 K one.
+
+    The archive is parsed record by record and only ``record_display_chars`` runs
+    per message — no ``Conversation`` is built, no tool chain is validated. That
+    keeps the probe cheap enough to run before every open.
+    """
+
+
+    jsonl_path = get_session_file_path(str(cwd), session_id)
+    if not jsonl_path.exists():
+        # Legacy ``.json`` archives load whole; fall back to their size as a rough
+        # proxy, since a single JSON document cannot be scanned incrementally.
+        try:
+            return _session_json_path(str(cwd), session_id).stat().st_size
+        except OSError:
+            return 0
+
+    # Keep only the tail: the first screen shows the newest messages, so earlier
+    # ones never contribute to what opening would cost. A bounded deque holds
+    # that tail while streaming the file once, from start to end.
+    tail: deque[Message] = deque(maxlen=records)
+    try:
+        with jsonl_path.open(encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                try:
+                    record = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(record, dict) or record.get("type") == "metadata":
+                    continue
+                if record.get("type") in {"compact", "compact_boundary", "snapshot"}:
+                    # A snapshot replaces the whole transcript; reset the tail to
+                    # its contents so only post-snapshot records follow it.
+                    tail.clear()
+                    replacement = record.get("messages")
+                    if isinstance(replacement, list):
+                        for item in replacement:
+                            message = _valid_message(item)
+                            if message is not None:
+                                tail.append(message)
+                    continue
+                message = _valid_message(record)
+                if message is not None:
+                    tail.append(message)
+    except OSError:
+        return 0
+    # The count bound came from the deque; now apply the same character bound the
+    # pager uses, walking the tail from newest to oldest.
+    messages = list(tail)
+    work, kept = 0, 0
+    for message in reversed(messages):
+        cost = record_display_chars(message)
+        if kept and work + cost > HISTORY_PAGE_CHARS:
+            break
+        work += cost
+        kept += 1
+    return work
+
+
+def _scan_jsonl_meta(path: Path, session_id: str) -> SessionMeta:
+    """Read a listing summary without retaining or rebuilding the conversation."""
+    chain = _ChainCount()
+    original_count = 0
+    original_title = None
+    current_title = None
+    updated, model, provider = 0.0, "", ""
+    saved_title = None
+    explicitly_created = False
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            try:
+                record = json.loads(line)
+                if not isinstance(record, dict):
+                    continue
+                if record.get("type") == "metadata" and record.get("explicitly_created") is True:
+                    explicitly_created = True
+                timestamp = float(record.get("ts", 0))
+                if not math.isfinite(timestamp) or timestamp < 0:
+                    timestamp = 0.0
+                if record.get("type") in {"compact", "compact_boundary", "snapshot"}:
+                    replacement = [_valid_message(item) for item in record["messages"]] if "messages" in record else []
+                    next_chain = _ChainCount()
+                    next_title = None
+                    for message in replacement:
+                        next_chain.add(message)
+                        if next_title is None:
+                            next_title = _title_candidate(message)
+                    chain = next_chain
+                    current_title = next_title
+                    if not original_count:
+                        original_count = len(replacement)
+                        original_title = next_title
+                    if record.get("type") == "snapshot" and isinstance(record.get("title"), str):
+                        saved_title = record["title"]
+                elif record.get("type") != "metadata":
+                    message = _valid_message(record)
+                    chain.add(message)
+                    title = _title_candidate(message)
+                    if current_title is None:
+                        current_title = title
+                    if original_title is None:
+                        original_title = title
+                    original_count += 1
+                updated = max(updated, timestamp)
+                model = record.get("model", "") or model
+                provider = record.get("provider", "") or provider
+            except (ValueError, TypeError, KeyError, AttributeError):
+                continue
+    stat = path.stat()
+    title = _read_title_override(path.with_name("metadata.json")) or saved_title or (
+        original_title if original_count else current_title
+    ) or "未命名会话"
+    return SessionMeta(session_id, title, updated or stat.st_mtime, chain.last_valid,
+                       model, provider, stat.st_size, explicitly_created)
+
+
+@lru_cache(maxsize=1024)
+def _listed_jsonl_meta(cwd: str, session_id: str, fingerprint: tuple) -> SessionMeta:
+    # A listing needs only the summary. Reuse it until the archive, legacy
+    # backup, or editable title changes; opening a session still loads afresh.
+    path = get_session_file_path(cwd, session_id)
+    current = _scan_jsonl_meta(path, session_id)
+    legacy_path = _session_json_path(cwd, session_id)
+    if legacy_path.exists():
+        try:
+            legacy = _load_legacy(legacy_path, session_id)[0]
+        except (OSError, ValueError, TypeError):
+            pass
+        else:
+            if legacy.updated_at > current.updated_at:
+                return legacy
+    return current
+
+
+@lru_cache(maxsize=1024)
+def _listed_legacy_meta(path: Path, fingerprint: tuple[int, int, int]) -> SessionMeta:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("会话文件格式不正确")
+    messages = _legacy_messages(payload)
+    return SessionMeta(
+        session_id=payload.get("id", path.stem),
+        title=payload.get("title", "未命名会话"),
+        updated_at=float(payload.get("updated_at", 0.0)),
+        message_count=len(messages),
+        model=payload.get("model", ""),
+        provider=payload.get("provider", ""),
+    )
+
+
+# Last full summary per session, keyed by ``(cwd, session_id)``.
+#
+# The listing cache above is keyed by the archive's *file fingerprint*, so it
+# misses whenever the file changes — and the conversation that is open right now
+# rewrites its archive on every message. Without this memory-backed copy the
+# sidebar would re-scan that whole archive on each refresh, which is O(档案):
+# measured 9.6 ms for 0.6 MiB, 93 ms for 29 MiB, 178 ms for 58.6 MiB.
+#
+# Only ``message_count`` and ``updated_at`` are refreshed from the live
+# conversation (the only two fields an appended message can change); title,
+# model, provider, size and ``explicitly_created`` keep the value the last real
+# scan produced, so the sidebar reads exactly as it did before.
+_LAST_META: dict[tuple[str, str], SessionMeta] = {}
+_LAST_META_LIMIT = 4096
+
+
+def _remember_meta(cwd: str, session_id: str, meta: SessionMeta) -> SessionMeta:
+    if len(_LAST_META) >= _LAST_META_LIMIT:
+        _LAST_META.clear()
+    _LAST_META[(str(cwd), session_id)] = meta
+    return meta
+
+
+def _live_meta(cwd: str, session_id: str, messages) -> SessionMeta:
+    """Summarise an open conversation without re-reading its archive."""
+    meta = _LAST_META.get((str(cwd), session_id))
+    if meta is None:
+        # Never listed before (rare): pay one scan, then reuse it from here on.
+        path = get_session_file_path(str(cwd), session_id)
+        meta = _scan_jsonl_meta(path, session_id)
+    updated = max((float(m.created_at) for m in messages if m.created_at), default=0.0)
+    return _remember_meta(cwd, session_id, replace(
+        meta, message_count=len(messages), updated_at=updated or meta.updated_at))
+
+
+def list_sessions(cwd: str, *, live: dict[str, list] | None = None) -> list[SessionMeta]:
+    """列出当前项目的会话，updated_at 从新到旧；坏文件静默跳过。
+
+    ``live`` 是「此刻正开着的会话」的 {session_id: 内存中的消息}。这类会话的档案
+    每写一条消息就变，指纹缓存必然落空——传入后改用内存摘要，避免每次刷新重扫
+    整个档案（见 ``_LAST_META``）。
+    """
     directory = sessions_dir(cwd)
     if not directory.exists():
         return []
     metas: list[SessionMeta] = []
     for path in directory.glob("*/conversation.jsonl"):
         try:
-            meta, _ = load_session(cwd, path.parent.name)
+            session_id = path.parent.name
+            messages = live.get(session_id) if live else None
+            if messages is not None:
+                meta = _live_meta(cwd, session_id, messages)
+            else:
+                fingerprint = (
+                    _file_fingerprint(path),
+                    _file_fingerprint(path.with_name("metadata.json")),
+                    _file_fingerprint(directory / f"{session_id}.json"),
+                )
+                meta = _remember_meta(cwd, session_id, replace(_listed_jsonl_meta(cwd, session_id, fingerprint)))
             if meta.message_count or meta.explicitly_created or _read_title_override(path.with_name("metadata.json")):
                 metas.append(meta)
         except (OSError, ValueError):
@@ -558,20 +816,9 @@ def list_sessions(cwd: str) -> list[SessionMeta]:
         if path.stem in jsonl_ids:
             continue
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(payload, dict):
-                continue
-            messages = _legacy_messages(payload)
-            metas.append(
-                SessionMeta(
-                    session_id=payload.get("id", path.stem),
-                    title=payload.get("title", "未命名会话"),
-                    updated_at=float(payload.get("updated_at", 0.0)),
-                    message_count=len(messages),
-                    model=payload.get("model", ""),
-                    provider=payload.get("provider", ""),
-                )
-            )
+            fingerprint = _file_fingerprint(path)
+            if fingerprint is not None:
+                metas.append(replace(_listed_legacy_meta(path, fingerprint)))
         except (json.JSONDecodeError, OSError, TypeError, ValueError):
             continue
     metas.sort(key=lambda m: m.updated_at, reverse=True)

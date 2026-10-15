@@ -236,6 +236,42 @@ def stream_request(
     return stream(request)
 
 
+def client_options(cfg: ProviderConfig) -> dict[str, Any]:
+    """ProviderConfig 里与 **SDK 客户端构造**相关的字段 → 一份 kwargs。
+
+    anthropic 与 openai 两家的 SDK 都接受 ``timeout`` / ``max_retries`` /
+    ``default_headers``，所以收敛到一处，避免三个适配器各写一遍再各自漂移。
+    未配置的字段不出现在结果里——让 SDK 用它自己的默认值，比我们编一个"合理值"好。
+    """
+    options: dict[str, Any] = {}
+    if cfg.timeout is not None:
+        options["timeout"] = cfg.timeout
+    if cfg.max_retries is not None:
+        options["max_retries"] = cfg.max_retries
+    if cfg.headers:
+        options["default_headers"] = dict(cfg.headers)
+    return options
+
+
+def generation_options(cfg: ProviderConfig, *, allow_sampling: bool = True) -> dict[str, Any]:
+    """ProviderConfig 里与 **单次请求体**相关的采样参数 → 一份 kwargs。
+
+    ``allow_sampling=False`` 用于开了思考/推理的轮次：Anthropic 与 OpenAI 都拒绝
+    「thinking + temperature」同时出现，与其把参数发过去等 API 报错，不如在这里就不发。
+
+    ``params`` 最后合并，允许用户覆盖任何默认值——这是"接入任意模型"的逃生舱：
+    目录和协议都没预料到的参数，用户可以直接写进 config.yaml 透传。
+    """
+    options: dict[str, Any] = {}
+    if allow_sampling and cfg.temperature is not None:
+        options["temperature"] = cfg.temperature
+    if allow_sampling and cfg.top_p is not None:
+        options["top_p"] = cfg.top_p
+    if cfg.params:
+        options.update(cfg.params)
+    return options
+
+
 class Provider(Protocol):
     """协议无关的对话接口。stream() 是 async generator，逐个吐 StreamEvent。
 
@@ -252,6 +288,9 @@ class Provider(Protocol):
 
     @property
     def context_window(self) -> int: ...
+
+    @property
+    def capabilities(self) -> frozenset[str]: ...
 
     def stream(self, request: Request) -> AsyncIterator[StreamEvent]: ...
 

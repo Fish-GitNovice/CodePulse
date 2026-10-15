@@ -1,5 +1,7 @@
 import asyncio
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +15,49 @@ from codepulse.session.hooks import HookBinding
 from codepulse.session.backends import ProjectBackend
 from codepulse.sessions import Writer, get_session_file_path, list_sessions, load_session, save_session
 from codepulse.tool import new_default_registry
+
+
+def test_controller_loads_checkpoints_only_when_needed(tmp_path, monkeypatch):
+    import codepulse.session.controller as controller_module
+
+    original = controller_module.FileHistory
+    opened = []
+
+    def counted_history(project, session_id):
+        opened.append(session_id)
+        return original(project, session_id)
+
+    monkeypatch.setattr(controller_module, "FileHistory", counted_history)
+    controller = SessionController(tmp_path)
+    assert opened == []
+    controller.bind(tmp_path, session_id="existing")
+    assert opened == []
+    first = controller.file_history
+    assert first is controller.file_history
+    assert opened == ["existing"]
+    controller.bind(tmp_path, session_id="another")
+    assert opened == ["existing"]
+    assert controller.file_history.directory.parent.name == "another"
+    assert opened == ["existing", "another"]
+
+
+def test_controller_opens_one_file_history_for_concurrent_first_access(tmp_path, monkeypatch):
+    import codepulse.session.controller as controller_module
+
+    original = controller_module.FileHistory
+    opened = []
+
+    def slow_history(project, session_id):
+        time.sleep(0.02)
+        opened.append(session_id)
+        return original(project, session_id)
+
+    monkeypatch.setattr(controller_module, "FileHistory", slow_history)
+    controller = SessionController(tmp_path)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        histories = list(pool.map(lambda _index: controller.file_history, range(8)))
+    assert len(opened) == 1
+    assert all(history is histories[0] for history in histories)
 
 
 def test_explicit_empty_chats_are_distinct_durable_and_title_from_first_question(tmp_path):

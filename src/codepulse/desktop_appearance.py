@@ -32,7 +32,11 @@ class AppearanceCoordinator(QObject):
         self._draft = None
         self._fields = set()
         self._notifying = self._forcing = False
+        # 本次通知是不是"用户正按着控件"的中间态。窗口据此决定要不要走轻量档
+        # （跳过不可见的长文本重排）。它只在一次 `_notify()` 的生命周期内有效。
+        self._live = False
         self._background_signature = background_signature(settings)
+        self._legacy_conflicts = {}
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
         self._timer.timeout.connect(self.refresh)
@@ -74,6 +78,18 @@ class AppearanceCoordinator(QObject):
         }
         return replace(self.committed, **overrides)
 
+    @property
+    def preview_fields(self):
+        """本窗口草稿里相对已提交值真正改动的字段（`None` = 没有草稿）。"""
+        if self._draft is None:
+            return None
+        return frozenset(self._fields)
+
+    @property
+    def live_preview(self) -> bool:
+        """当前这次通知是否为"按住控件中"的中间态（轻量档）。"""
+        return self._live
+
     def attach(self, window):
         self._windows.add(window)
         self.changed.connect(window._on_appearance_changed)
@@ -94,7 +110,7 @@ class AppearanceCoordinator(QObject):
                 registry.pop(self._registry_key)
             self.deleteLater()
 
-    def preview(self, owner, preferences, fields=None):
+    def preview(self, owner, preferences, fields=None, *, live=False):
         previous_owner = self.preview_owner
         if previous_owner is not None and previous_owner is not owner:
             # There is one app-wide palette, so only one settings page may own
@@ -106,17 +122,19 @@ class AppearanceCoordinator(QObject):
         self._owner = weakref.ref(owner)
         self._draft = replace(preferences)
         self._fields = set(fields).intersection(APPEARANCE_FIELDS)
-        self._notify()
+        self._notify(live=live)
 
-    def _notify(self, *, force=False):
+    def _notify(self, *, force=False, live=False):
         if self._notifying:
             return
         self._notifying = True
         self._forcing = force
+        self._live = live
         try:
             self.changed.emit(self.effective)
         finally:
             self._notifying = self._forcing = False
+            self._live = False
 
     def cancel(self, owner):
         if self.preview_owner is not owner:
@@ -132,10 +150,18 @@ class AppearanceCoordinator(QObject):
 
     def refresh(self, *, force=False, notify=True):
         """Read saved appearance only; invalid or missing keys retain last good values."""
+        from .desktop_panels import committed_theme
+
         self.settings.sync()
+        from .desktop_appearance_audit import ignored_legacy_values, record_appearance_event
+        conflicts = ignored_legacy_values(self.settings)
+        if conflicts and conflicts != self._legacy_conflicts:
+            record_appearance_event(self.settings, "legacy-values-ignored", conflicts=conflicts)
+        self._legacy_conflicts = conflicts
         updates = {}
         for name in APPEARANCE_FIELDS:
-            raw = self.settings.value("preferences/" + name, None)
+            raw = (committed_theme(self.settings) if name == "theme" else
+                   self.settings.value("preferences/" + name, None))
             # Legacy aliases are migrated at startup. They must not reappear
             # when a canonical key is temporarily missing during runtime.
             if name == "theme":
@@ -164,7 +190,12 @@ class AppearanceCoordinator(QObject):
         background_changed = signature != self._background_signature
         self._background_signature = signature
         effective = self.effective
-        needs_render = theme.current() != theme.resolve(effective.theme)
+        chosen = theme.resolve(effective.theme)
+        needs_render = theme.current() != chosen or any(
+            window._rendered_theme != chosen or
+            window.reference_chrome.active != (chosen == theme.DARK)
+            for window in self._windows
+        )
         if notify and (changed or background_changed or force or needs_render):
             self._notify(force=force)
 

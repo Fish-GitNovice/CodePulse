@@ -428,6 +428,24 @@ def test_open_file_routes_images_to_the_image_preview(window, tmp_path, monkeypa
     assert called and called[0].name == "shot.png"
 
 
+def test_open_file_uses_source_preview(window, tmp_path):
+    from codepulse.desktop_file_preview import FilePreviewDialog
+    from PySide6.QtWidgets import QApplication
+
+    path = tmp_path / "sample.py"
+    path.write_text('"""预览"""\nvalue = 1\n', encoding="utf-8")
+    window._populate_files()
+    index = window.files_proxy.mapFromSource(window.file_model.index(str(path)))
+    window._open_file(index)
+    viewer = window._viewers[-1]
+    QApplication.processEvents()
+    assert isinstance(viewer, FilePreviewDialog)
+    assert viewer.isVisible()
+    assert viewer.isActiveWindow()
+    assert viewer.editor.toPlainText() == path.read_text(encoding="utf-8")
+    viewer.close()
+
+
 def test_worker_loop_is_shared_and_survives_a_turn(window):
     loop = window.worker_loop()
     assert window.worker_loop() is loop
