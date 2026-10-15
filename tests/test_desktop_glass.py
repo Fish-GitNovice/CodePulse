@@ -793,20 +793,27 @@ def test_composer_keeps_marked_width_and_message_edges(window, size, appearance)
         assert window.composer.width() == desktop_glass.COMPOSER_WIDTH
     else:
         assert composer_right + scroll_space + 8 <= stage_width
-    expected_left = max(8, min(stage_width-window.composer.width()-scroll_space-8,
-                               round(stage_width*.16)))
-    assert abs(composer.x()-expected_left) <= 1
+    # 输入卡片严格水平居中：两侧空白相等（不再是 16% 的阅读通道）。
+    assert abs(composer.x() - (stage_width - composer_right)) <= 1
 
     user, assistant = window.transcript.messages
     user_right = user.user_bubble.mapTo(window.stage, QPoint(user.user_bubble.width(), 0)).x()
     assistant_left = assistant.body.mapTo(window.stage, QPoint(0, 0)).x()
+    # 气泡仍与输入框左右对齐（transcript 跟随 composer，因此也跟着居中）。
     assert abs(user_right - composer_right) <= 2
     assert abs(assistant_left - composer.x()) <= 2
 
 
 @pytest.mark.parametrize("sidebar_ratio", [.20, .30, .40])
 @pytest.mark.parametrize("chat", [False, True])
-def test_composer_keeps_reference_inset_after_sidebar_drag(window, sidebar_ratio, chat):
+def test_composer_stays_centered_after_sidebar_drag(window, sidebar_ratio, chat):
+    """拖动侧栏分隔条改变主区域宽度后，输入框仍严格水平居中。
+
+    这里曾经断言"输入框落在主区域 16% 的阅读通道"。那是照着 745px 宽参考窗口
+    调的固定比例，宽屏上会偏（1440 偏左 14px、1100 偏右 28px），用户截图报过。
+    改成居中后，气泡因为 transcript 跟随 composer 也一起居中，所以这个用例
+    只需守住"左右间隙相等 + 气泡与输入框左右互相对齐"。
+    """
     window.resize(1660, 960)
     window._set_chat_mode(chat)
     window._toggle_files()
@@ -822,11 +829,10 @@ def test_composer_keeps_reference_inset_after_sidebar_drag(window, sidebar_ratio
     middle_right = window.files_panel.mapTo(window, QPoint()).x()
     stage_left = window.stage.mapTo(window, QPoint()).x()
     stage_width = window.stage.width()
-    scroll_space = (window.transcript.verticalScrollBar().sizeHint().width()
-                    + window.transcript.SCROLL_GAP)
-    expected = max(8, min(stage_width-window.composer.width()-scroll_space-8,
-                          round(stage_width*.16)))
-    assert abs(left-stage_left-expected) <= 1
+    # 严格居中：两侧空白相等。
+    inset = left - stage_left
+    trailing = stage_width - inset - window.composer.width()
+    assert abs(inset - trailing) <= 1, f"左侧 {inset} / 右侧 {trailing} 不居中"
     assert middle_left <= left < right <= middle_right
     assert window.transcript.mapTo(window, QPoint()).x() == left
 
@@ -2993,3 +2999,44 @@ def test_the_dark_chrome_drops_the_service_card(window):
     assert not hasattr(reference, "service_name")
     assert not hasattr(reference, "service_usage")
     window.apply_theme(theme.LIGHT)
+
+
+def test_composer_is_strictly_horizontally_centered(window, qapp):
+    """输入卡片必须严格水平居中：左右两侧空白宽度相等。
+
+    回归的是「输入框偏右」这个真实缺陷：原先 `_layout_stage` 用
+    `round(stage.width()*.16)` 取 x，那是照着 745px 宽参考窗口调的固定比例，
+    宽度一变左右间隙就不再相等（实测 1440 偏左 14px、1100 偏右 28px）。
+    改成用剩余空间二分之后，任何宽度、任何模式下都必须 `左 == 右`。
+    """
+
+    def gaps():
+        QApplication.processEvents()
+        stage, composer = window.stage, window.composer
+        left = composer.mapTo(stage, QPoint(0, 0)).x()
+        return left, stage.width() - (left + composer.width())
+
+    # 多个宽度 + 窄屏回退都要居中（左右差 1px 以内，取整允许的误差）。
+    for width in (1500, 1280, 1100, 940, 820, 700):
+        window.resize(width, 860)
+        qapp.processEvents()
+        window._layout_stage()
+        left, right = gaps()
+        assert abs(left - right) <= 1, f"{width}px 宽时左{left} / 右{right} 不居中"
+
+    # 欢迎页与对话页切换不能改变水平位置。
+    window.resize(1280, 860)
+    window._set_chat_mode(False)
+    welcome = gaps()
+    window._set_chat_mode(True)
+    chat = gaps()
+    assert abs(welcome[0] - welcome[1]) <= 1
+    assert abs(chat[0] - chat[1]) <= 1
+    assert welcome == chat, "欢迎页与对话页的输入框水平位置应当一致"
+
+    # 计划模式会额外预留宽度，但依然必须居中。
+    window.plan_mode = True
+    window._layout_stage()
+    left, right = gaps()
+    assert abs(left - right) <= 1, f"计划模式下左{left} / 右{right} 不居中"
+    window.plan_mode = False

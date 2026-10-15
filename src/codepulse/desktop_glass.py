@@ -2314,10 +2314,15 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 reserved += min(widget.maximumWidth(), max(widget.minimumWidth(), widget.sizeHint().width()))
         self.provider_menu.setMaximumWidth(max(85, min(240, width-reserved)))
         height = self.compose_layout.sizeHint().height()
-        # Keep the same horizontal position when a welcome page becomes a chat.
-        # The reference reading lane starts about 16% into the main stage.
-        x = max(8, min(self.stage.width()-width-scroll_space-8,
-                       round(self.stage.width()*.16)))
+        # 输入卡片**严格水平居中**：左右两侧空白宽度必须相等。
+        # 曾经的写法是按主区域宽度的固定比例取 x（`round(width*.16)`），那是照着
+        # 745px 宽的参考窗口调的——宽度一变，左右间隙就不再相等（1440 偏左 14px、
+        # 1100 偏右 28px），用户直接截图报过。这里改成用剩余空间除以二，
+        # 与窗口宽度、窄屏回退、内容动态变化都无关。
+        # 右侧那一栏对滚动条的预留（`scroll_space`）已经通过 `max_width` 收进
+        # 卡片宽度里，所以横向只需对"stage 宽度减去卡片宽度"二分即可，
+        # 不能再额外扣，否则又会偏左。
+        x = max(0, round((self.stage.width()-width)/2))
         bottom_margin = 0 if self.showing_chat else 20
         desired_y = self.stage.height()-height-bottom_margin if self.showing_chat else round(self.stage.height()*.68-height/2)
         y = min(max(0, desired_y), max(0, self.stage.height()-height-bottom_margin))
