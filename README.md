@@ -1,7 +1,4 @@
 # CodePulse
-
-从零构建的 Claude Code 风格终端 AI Agent。
-
 ## 桌面客户端
 
 会话业务由桌面与终端共用的 `SessionController` 管理，统一写入 JSONL；旧 JSON 历史仍可读取并在续聊时迁移，保留原文件。项目后台资源分别持有，桌面异步事件按项目、会话和回合过滤。职责划分与存储规则见 [会话与项目运行时](docs/session-architecture.md)。
