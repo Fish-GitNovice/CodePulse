@@ -1,0 +1,111 @@
+"""--teammate 自治循环：独立进程，不启动 TUI。"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+from dataclasses import asdict, replace
+from pathlib import Path
+
+from ..agent.agent_tool import AgentTool, SubAgentHost
+from ..agent import Phase
+from ..config import load_effective
+from ..llm import new_provider
+from ..permission import PermissionEngine
+from ..subagent import load_catalog
+from ..task import Manager
+from ..tool import new_default_registry
+from .mailbox import atomic_json
+from .manager import TeamManager
+from .runtime import TeamRuntime
+
+
+async def run(args):
+    root = Path(args.project).resolve()
+    # 与主程序同一套解析：项目没有自己的配置时继承 ~/.codepulse/config.yaml。
+    cfg = load_effective(root)
+    manager = TeamManager(root)
+    team = manager.require(args.team)
+    member = team.resolve(args.member)
+    provider_cfg = next((p for p in cfg.providers if p.name == member.provider_name), None)
+    if provider_cfg is None:
+        raise ValueError(f"找不到队员的 provider：{member.provider_name}")
+    provider = new_provider(provider_cfg)
+    registry = new_default_registry(root)
+    # 与工具层共享同一沙箱实例：否则规则里的 additionalDirectories 只对引擎生效，
+    # 工具层仍按项目根判定，受信任目录静默失效。
+    engine = PermissionEngine(root, mode=member.permission_mode, sandbox=registry.sandbox)
+    # Pane workers inherit explicit modes and persistent rules; interactive Ask
+    # remains denied because this process has no lead TUI permission prompt.
+    host = SubAgentHost(provider, registry, permission_engine=engine, cwd=str(root),
+                        provider_factory=lambda model: new_provider(replace(provider_cfg, model=model)))
+    tool = AgentTool(load_catalog(root), Manager(), lambda: host)
+    runtime = TeamRuntime(manager, tool)
+    agent = runtime._make_agent(team, member)
+    conv = runtime._conversation(member)
+    progress = team.directory / "progress" / f"{member.agent_id}.json"
+    mailbox = team.mailbox(member.name)
+    pending = not bool(conv.messages())
+    try:
+        while True:
+            messages = mailbox.read()
+            if any(m.type == "shutdown_request" for m in messages):
+                mailbox.receive()
+                break
+            approvals = [m for m in messages if m.type == "plan_approval_response"]
+            if member.plan_mode_required and not pending and not approvals:
+                await asyncio.sleep(0.5)
+                continue
+            if approvals:
+                member.plan_mode_required = not approvals[-1].payload["approve"]
+                agent.permission_engine.set_mode("plan" if member.plan_mode_required else engine.mode)
+            if not messages:
+                await asyncio.sleep(0.5)
+                continue
+            member.status = "planning" if member.plan_mode_required else "running"
+            atomic_json(progress, asdict(member))
+            events = asyncio.Queue()
+            async def record_progress():
+                while True:
+                    event = await events.get()
+                    if event is None:
+                        return
+                    if event.tool and event.tool.phase is Phase.END:
+                        member.tool_count += 1
+                        member.last_activity = event.tool.name
+                    member.tokens += event.input_tokens + event.output_tokens
+                    atomic_json(progress, asdict(member))
+            recorder = asyncio.create_task(record_progress())
+            try:
+                result = await agent.run_to_completion(conv, "处理团队邮箱中的指令。", events)
+            finally:
+                events.put_nowait(None)
+                await recorder
+            member.last_message = result
+            member.status = "awaiting_approval" if member.plan_mode_required else "idle"
+            atomic_json(progress, asdict(member))
+            team.mailbox("lead").send(member.name, result,
+                                      type="plan_approval_request" if member.plan_mode_required else "idle_notification",
+                                      summary=member.status)
+            pending = False
+    except Exception as exc:
+        member.status = "failed"
+        member.last_message = str(exc)
+        team.mailbox("lead").send(member.name, str(exc), type="idle_notification", summary="failed")
+        raise
+    finally:
+        if member.status != "failed":
+            member.status = "stopped"
+            team.mailbox("lead").send(member.name, "Shutdown acknowledged", type="shutdown_response")
+        atomic_json(progress, asdict(member))
+        for writer in runtime.writers.values():
+            writer.close()
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description="CodePulse team member")
+    parser.add_argument("--teammate", action="store_true")
+    parser.add_argument("--project", required=True)
+    parser.add_argument("--team", required=True)
+    parser.add_argument("--member", required=True)
+    args = parser.parse_args(argv)
+    asyncio.run(run(args))

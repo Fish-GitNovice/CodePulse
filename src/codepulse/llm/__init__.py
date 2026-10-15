@@ -1,0 +1,277 @@
+"""LLM 协议层：协议无关的类型、事件族与工厂。
+
+设计要点：
+- 上层（TUI / 未来的 Agent Loop）只认 Provider / Message / StreamEvent 事件族，
+  不感知底层走的是 Anthropic 还是 OpenAI；
+- 事件用 dataclass + Union 表达，消费端 isinstance 分派；
+- Message 可同时携带文本、思考块、工具调用与工具结果，供工具轮次使用。
+
+一轮对话的事件序列长这样（消费端按顺序收到）：
+
+    TextDelta('我是')            # 正文增量，一轮里可能有很多个
+    TextDelta(' CodePulse')
+    ...
+    ThinkingDelta('先想想…')      # 仅 anthropic 开 thinking 时出现
+    ThinkingComplete('先想想…', signature='sig==')
+    ToolCallStart('t1', 'read_file')          # 工具轮次中才会出现
+    ToolCallDelta('{"path"')
+    ToolCallComplete('t1', 'read_file', {'path': 'a.py'})
+    StreamEnd(stop_reason='end_turn', input_tokens=4434, output_tokens=17)
+
+注意两个"永远"：一轮里 TextDelta 可以有任意多个，但收尾事件是
+StreamEnd（正常结束）或异常（适配器直接 raise，不走事件）。
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, AsyncIterator, Literal, Protocol, Union
+
+from ..config import ProviderConfig
+
+if TYPE_CHECKING:
+    from ..conversation import Conversation
+
+
+# ───────── 内容块：一条 Message 可同时携带的多语义段 ─────────
+# 模型的一次回复本来就可能包含"一段话 + 请求调工具 + 思考过程"，
+# 所以消息里用 block 列表表达多语义段，而不是把所有东西塞进一个字符串。
+
+@dataclass
+class ThinkingBlock:
+    """思考块。signature 是模型签名，带工具调用的轮次必须原样回传——
+    它是模型确认自己上一轮决策的凭据，删了签名这一轮就接不上。"""
+
+    thinking: str
+    signature: str = ""
+
+
+@dataclass
+class ToolUseBlock:
+    """assistant 发起的工具调用请求。"""
+
+    tool_use_id: str
+    name: str
+    input: dict[str, Any] = field(default_factory=dict)
+    raw_arguments: str | None = None
+
+
+@dataclass
+class ImageBlock:
+    """Base64 image payload shared by tool results and provider serializers."""
+
+    media_type: str
+    data: str
+    name: str = field(default="图片", compare=False)
+
+
+@dataclass
+class ToolResultBlock:
+    """工具执行结果。注意：从 API 的视角看它由 user 角色回传
+    （你发给模型的一切都归 user），发成 assistant 会被拒绝。"""
+
+    tool_use_id: str
+    content: str
+    is_error: bool = False
+    image: ImageBlock | None = None
+
+
+# ───────── 消息 ─────────
+
+@dataclass
+class Message:
+    """API 层消息：role + content 是主体，块列表可选。
+
+    纯聊天轮次只有 role/content；带工具的轮次才会长出块。
+    列表字段用 default_factory=list，避免可变默认值的经典坑。
+    """
+
+    role: Literal["user", "assistant"]
+    content: str
+    tool_uses: list[ToolUseBlock] = field(default_factory=list)
+    tool_results: list[ToolResultBlock] = field(default_factory=list)
+    thinking_blocks: list[ThinkingBlock] = field(default_factory=list)
+    # Responses 原始 output（包含 reasoning items），续答原样回传。
+    response_items: list[dict[str, Any]] = field(default_factory=list)
+    # Local display metadata, excluded from provider payloads and equality.
+    created_at: float | None = field(default=None, compare=False)
+    images: list[ImageBlock] = field(default_factory=list)
+    attachment_context: str = field(default="", compare=False)
+    turn_status: str = field(default="", compare=False)
+
+
+# ───────── 流式事件族 ─────────
+
+@dataclass
+class TextDelta:
+    """正文文本增量。真实样例：'我是'、' M'、'ew'（切块按字节，不按词语）。"""
+
+    text: str
+
+
+@dataclass
+class ThinkingDelta:
+    """思考文本增量（是否展示由上层决定，本项目当前接收即丢弃）。"""
+
+    text: str
+
+
+@dataclass
+class ThinkingComplete:
+    """一个思考块结束：携带累积全文与签名，供下一轮请求原样回传。"""
+
+    thinking: str
+    signature: str = ""
+
+
+@dataclass
+class ToolCallStart:
+    """模型开始请求一个工具调用（参数还没到齐）。"""
+
+    tool_id: str
+    tool_name: str
+
+
+@dataclass
+class ToolCallDelta:
+    """工具调用参数的 JSON 片段（分片到达，上层可拼着看）。"""
+
+    text: str
+    tool_id: str = ""
+
+
+@dataclass
+class ToolCallComplete:
+    """工具调用参数到齐：arguments 已解析为 dict（解析失败给空 dict，不崩）。"""
+
+    tool_id: str
+    tool_name: str
+    arguments: dict[str, Any] = field(default_factory=dict)
+    raw_arguments: str | None = None
+    error: str | None = None
+
+
+@dataclass
+class StreamEnd:
+    """本轮流结束。携带停止原因与 token 用量（供 token 估算做锚点）。
+
+    token 字段带默认值 0：拿不到 usage 的协议（如 Chat Completions 流）
+    可以只传 stop_reason。stop_reason 透传协议原值（end_turn / stop / length…）。
+    """
+
+    stop_reason: str = "end_turn"
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read: int = 0
+    cache_creation: int = 0
+    cache_write: int = 0
+    response_items: list[dict[str, Any]] = field(default_factory=list)
+    input_includes_cache: bool = False
+
+
+# Union 别名：消费端 isinstance(event, Xxx) 分派，配合类型窄化直接访问字段
+StreamEvent = Union[
+    TextDelta,
+    ThinkingDelta,
+    ThinkingComplete,
+    ToolCallStart,
+    ToolCallDelta,
+    ToolCallComplete,
+    StreamEnd,
+]
+
+
+@dataclass(frozen=True)
+class System:
+    """Stable cacheable instructions and per-request environment context."""
+
+    stable: str = ""
+    environment: str = ""
+
+
+@dataclass
+class Request:
+    """Protocol-neutral model request; reminder is transient and not persisted."""
+
+    messages: list[Message] = field(default_factory=list)
+    tools: list[dict[str, Any]] = field(default_factory=list)
+    system: System = field(default_factory=System)
+    reminder: str = ""
+
+
+def normalize_request(
+    request: Request | "Conversation",
+    system: str = "",
+    tools: list[dict[str, Any]] | None = None,
+) -> Request:
+    """Accept the legacy call shape while providers migrate to Request."""
+    if isinstance(request, Request):
+        return request
+    return Request(messages=request.messages(), tools=tools or [], system=System(stable=system))
+
+
+# ───────── Provider 协议 ─────────
+
+def stream_request(
+    provider: "Provider",
+    request: Request,
+    *,
+    tools: list[dict[str, Any]] | None = None,
+) -> AsyncIterator[StreamEvent]:
+    """调用 provider.stream，兼容旧的 stream(conversation, system, tools) 签名。
+
+    本仓三个协议适配器的首参都是 Request（见下面的 Provider 协议）；旧签名只
+    出现在第三方自定义 provider 上。这段嗅探原先在 Agent 主循环、压缩摘要、
+    记忆提取三处各写一遍，收敛到这里，避免再加调用点时又抄一遍、又抄错。
+    `tools` 用于覆盖 request.tools（摘要 / 记忆提取这类请求要求空工具表）。
+    """
+    stream = provider.stream
+    if next(iter(inspect.signature(stream).parameters), "") == "conversation":
+        from ..conversation import Conversation  # 局部导入：llm ↔ conversation 互相引用
+
+        return stream(Conversation(request.messages), system=request.system.stable,
+                      tools=request.tools if tools is None else tools)
+    return stream(request)
+
+
+class Provider(Protocol):
+    """协议无关的对话接口。stream() 是 async generator，逐个吐 StreamEvent。
+
+    - conversation 需要 .messages() 方法（结构化鸭子类型，不强制继承）；
+    - system 每次调用可变（上层每轮动态构建）；
+    - tools 是协议无关的工具 schema 列表（在本版启用）。
+    """
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def model(self) -> str: ...
+
+    @property
+    def context_window(self) -> int: ...
+
+    def stream(self, request: Request) -> AsyncIterator[StreamEvent]: ...
+
+
+def new_provider(cfg: ProviderConfig) -> Provider:
+    """工厂：按 protocol 分派到具体适配器，调用方完全不碰具体类名。
+
+    适配器在分支内懒 import：没装对应 SDK 时不影响其他线启动；
+    也避免 llm 包加载时就拉起全部依赖。
+    """
+    if cfg.protocol == "anthropic":
+        from .anthropic_provider import AnthropicProvider
+
+        return AnthropicProvider(cfg)
+    if cfg.protocol == "openai":
+        from .openai_provider import OpenAIProvider
+
+        return OpenAIProvider(cfg)
+    if cfg.protocol == "openai-compat":
+        from .openai_compat_provider import OpenAICompatProvider
+
+        return OpenAICompatProvider(cfg)
+    raise ValueError(f"未知协议: {cfg.protocol!r}")

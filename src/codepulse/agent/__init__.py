@@ -1,0 +1,769 @@
+"""ReAct Agent Loop：模型、工具结果和模型之间的有界事件循环。
+
+同一个类同时承担主 Agent 与子 Agent（SubAgent）两种角色：
+
+* 主 Agent 用 ``run``——交互式，一轮一轮等用户输入，事件通过异步生成器交给界面。
+* 子 Agent 用 ``run_to_completion``——非交互式，任务直接注入，模型不再调工具即
+  结束，返回最后一条 assistant 文本。它内部复用 ``run``，所以 Hook、权限判定、
+  上下文压缩在子 Agent 里同样生效，不存在两套循环逻辑。
+
+子 Agent 的差异集中在构造参数：独立系统提示（角色定义正文）、更小的模型、
+自己的权限模式与 ``dont_ask`` 兜底、被过滤过的工具集（``allowed_tools`` /
+``denied_tools``），以及 ``origin`` 标记——它决定嵌套调用能否被拦下。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from dataclasses import dataclass, field, replace
+from enum import Enum
+from typing import AsyncIterator, Awaitable, Callable
+
+from ..conversation import Conversation
+from ..compact import ContextCompactionError, ContextManager, SessionRuntime, new_session_runtime
+from ..compact.manager import CompactEvent
+from ..compact.const import MANUAL_SAFETY_MARGIN
+from ..hook import DispatchResult, Engine as HookEngine, Event as HookEvent, is_blocking
+from ..llm import Provider, Request, StreamEnd, System, TextDelta, ThinkingBlock, ThinkingComplete, ThinkingDelta, ToolCallComplete, ToolCallStart, ToolResultBlock, ToolUseBlock, stream_request
+from ..llm.errors import LLMError, NetworkError, PromptTooLongError, RateLimitError, UpstreamError
+from ..permission.models import PermissionMode, PermissionRequest
+from ..prompt import build_system_prompt, gather_environment, plan_reminder, render_active_skills_block, system_reminder
+from ..tool import Registry, Result
+from ..permission import FILE_TOOLS, PermissionEngine, PermissionPrompt
+from ..permission.sandbox import call_grants
+from .context import active_agent
+
+MAX_ITERATIONS = 25
+MAX_UNKNOWN_TOOL_ROUNDS = 3
+# 限流/网络中断的自动重试：只在"尚未向 TUI 吐出任何事件"时进行，
+# 否则半截文本已经显示给用户，重放会造成内容重复。
+# 次数是**整轮对话**共用的，不是每次请求各 3 次——否则「第 3/3 次」后面
+# 还能再出现「第 1/3 次」（一轮里跑了好几个工具轮），提示就成了假话。
+STREAM_MAX_RETRIES = 3
+STREAM_RETRY_MAX_DELAY = 30.0
+PLAN_REMINDER_INTERVAL = 4
+MAX_ITERATIONS_NOTICE = "已达到自动执行轮次上限，已停止继续调用工具。"
+# Backward-compatible alias for older callers.
+LIMIT_NOTICE = MAX_ITERATIONS_NOTICE
+UNKNOWN_TOOL_NOTICE = "连续多次请求了不存在或不可用的工具，已停止自动执行。"
+CANCELLED_NOTICE = "本轮已取消，已保留当前对话历史。"
+ERROR_NOTICE = "本轮执行失败，已保留当前对话历史。"
+# 这些是系统自带工具，不走「Skill 专属工具」的自动注册——否则 Agent 与任务
+# 管理元工具的审批理由会被说成「Skill 专属工具」。
+BUILTIN_TOOL_NAMES = frozenset({
+    "read_file", "read_image", "write_file", "edit_file", "bash", "glob", "grep", "load_skill", "install_skill",
+    "Agent", "TaskList", "TaskGet", "TaskStop", "SendMessage", "TeamCreate", "TeamDelete", "SpawnTeammate", "ListTeams", "TaskCreate", "TaskUpdate",
+})
+# 元工具：注册进 registry 后要自动被权限引擎认识，否则会掉进「未知工具」被硬拒。
+META_TOOL_NAMES = ("Agent", "TaskList", "TaskGet", "TaskStop", "SendMessage", "TeamCreate", "TeamDelete", "SpawnTeammate", "ListTeams", "TaskCreate", "TaskUpdate")
+# 这些是循环自己写进历史的提示语，取子 Agent 最终文本时要跳过它们。
+_SYNTHETIC_TEXTS = frozenset({MAX_ITERATIONS_NOTICE, UNKNOWN_TOOL_NOTICE, CANCELLED_NOTICE, ERROR_NOTICE})
+
+def _retry_reason(exc: Exception) -> str:
+    """重试提示的前半句：分清限流 / 上游故障 / 本地网络。
+
+    上游 5xx 不是"网络错误"——用户按网络问题去查代理/DNS 是白费功夫。
+    """
+    if isinstance(exc, RateLimitError):
+        return "请求被限流"
+    if isinstance(exc, UpstreamError):
+        return "上游服务暂时不可用"
+    return "网络连接失败"
+
+
+def _retries_exhausted(exc: Exception, retries: int) -> Exception:
+    """重试预算用尽时的终态错误。
+
+    provider 只描述故障本身，这里补上「已经重试过、不会再重试」——否则弹出给
+    用户的最后一条错误会和事实相反（曾经会留下"将自动重试"却不再重试）。
+    """
+    message = f"{exc}（已自动重试 {retries} 次仍失败，不再重试，请稍后再试）"
+    if isinstance(exc, RateLimitError):
+        return RateLimitError(message, retry_after=exc.retry_after)
+    if isinstance(exc, UpstreamError):
+        return UpstreamError(message)
+    return NetworkError(message)
+
+
+# 子 Agent 的来源。主 Agent 是 "main"；其余都是子 Agent，一律不能再 spawn。
+Origin = str  # "main" | "definition" | "fork" | "skill"
+
+# 子 Agent 把审批请求升级到父界面：返回 (答复, 是否已处理)。
+# 答复取值与 permission_prompt 一致：allow_once / allow_always / deny。
+ApprovalUpgrader = Callable[[PermissionRequest], Awaitable[tuple[str, bool]]]
+
+
+class MaxTurnsReached(RuntimeError):
+    """子 Agent 跑满轮次仍未自然结束；final_text 是它已经产出的最后一段文本。"""
+
+    def __init__(self, final_text: str = "") -> None:
+        super().__init__(f"子 Agent 达到最大轮次仍未完成（已产出 {len(final_text)} 字）")
+        self.final_text = final_text
+
+
+class Phase(Enum):
+    REQUESTED = "requested"
+    START = "start"
+    END = "end"
+
+
+class PlanMode(Enum):
+    NORMAL = "normal"
+    PLAN = "plan"
+
+
+@dataclass
+class ToolEvent:
+    tool_id: str
+    name: str
+    arguments: dict
+    phase: Phase
+    result: Result | None = None
+
+
+@dataclass
+class Event:
+    text: str = ""
+    # 模型推理（reasoning / extended thinking）的文本增量。是否展示由界面决定：
+    # 桌面端把它显示在可折叠的"思考过程"区，随过程一起收起。
+    thinking: str = ""
+    tool: ToolEvent | None = None
+    commit: bool = False
+    done: bool = False
+    err: Exception | None = None
+    iteration: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    stop_reason: str = ""
+    cache_read: int = 0
+    cache_write: int = 0
+    reset_text: bool = False
+    compact: CompactEvent | None = None
+    notice: str = ""
+
+
+@dataclass
+class _Response:
+    text: str = ""
+    calls: list[ToolCallComplete] = field(default_factory=list)
+    thinking: list[ThinkingBlock] = field(default_factory=list)
+    end: StreamEnd | None = None
+
+
+class Agent:
+    """执行有界 ReAct 循环，并把每个可观察状态转成事件。"""
+
+    def __init__(self, provider: Provider, registry: Registry, system: str | None = None, *, version: str = "", cwd: str | None = None, max_iterations: int = MAX_ITERATIONS, max_unknown_tool_rounds: int = MAX_UNKNOWN_TOOL_ROUNDS, permission_engine: PermissionEngine | None = None, permission_prompt: PermissionPrompt | None = None, context_runtime: SessionRuntime | None = None, on_loop_complete=None, file_history=None, active_skills=None, allowed_tools: list[str] | None = None, hook_engine: HookEngine | None = None, system_prompt: str | None = None, max_turns: int = 0, permission_mode: PermissionMode | None = None, dont_ask: bool = False, approval_upgrader: ApprovalUpgrader | None = None, denied_tools: list[str] | None = None, origin: Origin = "main", notification_fn=None, tool_filter=None) -> None:
+        self.provider = provider
+        self.registry = registry
+        # system_prompt 与既有的 system 同义，供 SubAgent 按角色定义注入系统提示。
+        self.system = system_prompt or system or build_system_prompt()
+        self.version = version
+        self.cwd = cwd or str(registry.cwd)
+        # max_turns 与 max_iterations 同义：子 Agent 用角色定义里的轮数上限。
+        self.max_iterations = max(1, max_turns if max_turns > 0 else max_iterations)
+        self.max_unknown_tool_rounds = max(1, max_unknown_tool_rounds)
+        # 默认构造也要共享工具层的沙箱：引擎会从规则里载入 additionalDirectories
+        # 并写进 sandbox.extra_roots，工具层若拿着另一个实例就看不到这些目录，
+        # 于是"引擎判项目内、工具层判项目外"，受信任目录静默失效。
+        self.permission_engine = permission_engine or PermissionEngine(
+            self.cwd, sandbox=getattr(registry, "sandbox", None)
+        )
+        if permission_mode is not None:
+            self.permission_engine.set_mode(permission_mode)
+        self.permission_mode = permission_mode
+        # 子 Agent 的 dontAsk 兜底：规则与沙箱都判过之后，Ask 直接当 Allow。
+        self.dont_ask = dont_ask
+        self.approval_upgrader = approval_upgrader
+        self.origin = origin
+        self.notification_fn = notification_fn
+        self.tool_filter = tool_filter
+        for name, read_only in registry.external_permission_tools().items():
+            self.permission_engine.register_external_tool(name, read_only)
+        for definition in registry.definitions():
+            name = str(definition["name"])
+            if name not in BUILTIN_TOOL_NAMES and not name.startswith("mcp__"):
+                self.permission_engine.register_skill_tool(name, registry.is_read_only(name))
+        # 元工具只要注册进了 registry，权限引擎就应当认识它们。
+        for name in META_TOOL_NAMES:
+            if registry.get(name) is not None:
+                self.permission_engine.register_agent_tool(name, registry.is_read_only(name))
+        self.permission_prompt = permission_prompt
+        self.on_loop_complete = on_loop_complete
+        self.file_history = file_history
+        # 激活的 Skill（duck 类型：实现 activate/clear/snapshot 即可，见 skills.active）。
+        self.active_skills = active_skills
+        # allowedTools 非空时工具清单按白名单收窄（fork 模式的渐进式披露）；
+        # 系统工具豁免过滤，Skill 嵌套调用因此始终可用。
+        self.allowed_tools = None if allowed_tools is None else [name for name in allowed_tools if name]
+        # 显式剔除名单：系统工具会绕过白名单，后台子 Agent 靠它拿掉任务元工具。
+        self.denied_tools = frozenset(name for name in (denied_tools or []) if name)
+        # Hook 引擎：为 None 时所有 dispatchHook 调用都是空操作，Agent 行为与
+        # 未安装 Hook 系统时完全一致（测试与 fork 子 Agent 都走这条路径）。
+        self.hook_engine = hook_engine
+        runtime = context_runtime or new_session_runtime(self.cwd)
+        runtime.hook_engine = hook_engine
+        self.context_manager = ContextManager(provider, runtime)
+
+    @property
+    def is_subagent(self) -> bool:
+        return self.origin != "main"
+
+    # ── Hook 接入 ───────────────────────────────────────
+
+    def _hook_payload(self, event: HookEvent, **extra) -> dict:
+        payload = {
+            "event": event.value,
+            "session_id": self.context_manager.runtime.session_id,
+            "cwd": self.cwd,
+            "mode": self.permission_engine.mode if self.permission_engine is not None else "default",
+        }
+        payload.update(extra)
+        return payload
+
+    async def _dispatch_hook(self, event: HookEvent, **extra) -> DispatchResult:
+        """派发一个生命周期事件；prompt 动作的文本进入下一轮 reminder 队列。
+
+        Hook 是辅助机制：任何意外都在这里被吞掉并记日志，绝不中断 Agent 主流程
+        （asyncio.CancelledError 除外，取消必须继续传播）。唯一的例外是拦截类
+        事件（PreToolUse / UserPromptSubmit）：引擎连一次判定都没能返回时按
+        「拦住」处理——否决是这两个事件的语义，一次内部异常不该等于静默放行。
+        """
+        engine = self.hook_engine
+        if engine is None:
+            return DispatchResult()
+        try:
+            result = await engine.dispatch(event, self._hook_payload(event, **extra))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logging.getLogger(__name__).warning("hook dispatch failed: %s", exc, exc_info=True)
+            if is_blocking(event):
+                return DispatchResult(
+                    blocked=True,
+                    reason=f"拦截类 Hook 未能完成判定，已按拒绝处理：{type(exc).__name__}: {exc}",
+                    hook_name="<dispatch>",
+                )
+            return DispatchResult()
+        if result.injected_prompts:
+            self.context_manager.runtime.append_reminders(result.injected_prompts)
+        return result
+
+    def _build_reminder(self, mode: PlanMode, iteration: int) -> str:
+        parts: list[str] = []
+        if mode is PlanMode.PLAN:
+            parts.append(plan_reminder(iteration == 1 or (iteration - 1) % PLAN_REMINDER_INTERVAL == 0))
+        # Hook 注入的提醒排在 plan reminder 之后，取走即清空——它只对紧接着的
+        # 那次请求有效，不入持久对话历史。
+        parts.extend(system_reminder(text) for text in self.context_manager.runtime.take_reminders())
+        return "\n\n".join(parts)
+
+    @staticmethod
+    def _last_user_text(conv: Conversation) -> str:
+        return next((m.content for m in reversed(conv.history) if m.role == "user" and m.content), "")
+
+    async def _stream_once(self, conv: Conversation, response: _Response, request: Request) -> AsyncIterator[Event]:
+        async for event in stream_request(self.provider, request):
+            if isinstance(event, TextDelta):
+                response.text += event.text
+                yield Event(text=event.text)
+            elif isinstance(event, ThinkingDelta):
+                # 思考增量只用于实时展示：界面的"思考过程"区边收边渲染。
+                # 完整且带签名的思考块由 ThinkingComplete 收尾（见下），随回复
+                # 入库、并在下一轮原样回传——两条路径互不重复。
+                yield Event(thinking=event.text)
+            elif isinstance(event, ThinkingComplete):
+                response.thinking.append(ThinkingBlock(event.thinking, event.signature))
+            elif isinstance(event, ToolCallStart):
+                yield Event(tool=ToolEvent(event.tool_id, event.tool_name, {}, Phase.REQUESTED))
+            elif isinstance(event, ToolCallComplete):
+                response.calls.append(event)
+            elif isinstance(event, StreamEnd):
+                response.end = event
+                break
+        if response.end is None:
+            raise LLMError("模型响应异常结束，工具未执行")
+        ids = [call.tool_id for call in response.calls]
+        if any(not call_id for call_id in ids) or len(ids) != len(set(ids)):
+            raise LLMError("工具调用缺少 ID 或 ID 重复，无法可靠回传结果")
+        if response.calls and response.end.stop_reason not in {"tool_calls", "tool_use"}:
+            raise LLMError(f"模型未完整提交工具请求：{response.end.stop_reason}")
+        yield Event(
+            input_tokens=response.end.input_tokens,
+            output_tokens=response.end.output_tokens,
+            stop_reason=response.end.stop_reason,
+            cache_read=response.end.cache_read,
+            cache_write=response.end.cache_write or response.end.cache_creation,
+        )
+
+    @staticmethod
+    def _save(conv: Conversation, response: _Response) -> None:
+        conv.add_assistant(response.text, tool_uses=[ToolUseBlock(call.tool_id, call.tool_name, call.arguments, call.raw_arguments) for call in response.calls], thinking_blocks=response.thinking, response_items=response.end.response_items if response.end else [])
+
+    @staticmethod
+    def _usage(conv: Conversation, response: _Response, request: Request) -> None:
+        end = response.end
+        if end is not None and (end.input_tokens or end.cache_read or end.cache_creation):
+            # Anchor to exactly the sent copy plus its saved reply, not the raw
+            # history whose large outputs may have been replaced in layer 1.
+            conv.update_usage(end.input_tokens, end.output_tokens, end.cache_read, end.cache_creation or end.cache_write,
+                              input_includes_cache=end.input_includes_cache, messages=request.messages + [conv.history[-1]])
+
+    def _outside_grants(self, tool_name: str, arguments: dict) -> frozenset[str]:
+        """引擎批准的项目外路径，作为一次性授权下发给工具层沙箱。"""
+        engine = self.permission_engine
+        if engine is None or tool_name not in FILE_TOOLS:
+            return frozenset()
+        target = arguments.get("path")
+        if not isinstance(target, str) or not target.strip() or engine.sandbox.contains(target):
+            return frozenset()
+        try:
+            return frozenset({str(engine.sandbox.resolve(target))})
+        except (OSError, ValueError, RuntimeError):
+            return frozenset()
+
+    async def _execute_one(self, call: ToolCallComplete, mode: PlanMode, conv: Conversation, approval_lock: asyncio.Lock | None = None) -> Result:
+        """PreToolUse → 权限判定与执行 → PostToolUse，工具级的两个 Hook 点都在这里。
+
+        PreToolUse 在权限引擎之前派发：Hook 可以先于静态权限规则做基于参数的
+        细粒度判断，拦下之后连权限引擎都不必再问。
+
+        Hook 严格配对：只有派发过 PreToolUse 的调用才会派发 PostToolUse。被
+        allowed/denied 名单挡住的调用根本进不了 Hook 语义（也不经过权限引擎），
+        两个事件都不派发。
+        """
+        if not self._tool_allowed(call.tool_name):
+            return Result("该工具不在当前 Agent 的允许工具范围内", True, "tool_filtered")
+        blocked = await self._dispatch_hook(HookEvent.PRE_TOOL_USE, tool_name=call.tool_name, tool_input=call.arguments)
+        if blocked.blocked:
+            result = Result(blocked.blocked_result(), True, "hook_blocked")
+        else:
+            result = await self._execute_call(call, mode, conv, approval_lock)
+        await self._dispatch_hook(
+            HookEvent.POST_TOOL_USE,
+            tool_name=call.tool_name,
+            tool_input=call.arguments,
+            tool_result=result.content,
+            is_error=result.is_error,
+        )
+        return result
+
+    async def _execute_call(self, call: ToolCallComplete, mode: PlanMode, conv: Conversation, approval_lock: asyncio.Lock | None = None) -> Result:
+        # 工具执行期间声明「谁在调用」：Agent 工具靠它拦下子 Agent 的嵌套调用。
+        with active_agent(self, conv):
+            return await self._execute_guarded(call, mode, approval_lock)
+
+    async def _execute_guarded(self, call: ToolCallComplete, mode: PlanMode, approval_lock: asyncio.Lock | None = None) -> Result:
+        if call.error:
+            return Result(call.error, True, "invalid_arguments")
+        if self.registry.get(call.tool_name) is None:
+            return Result(f"工具未注册或已禁用：{call.tool_name}", True, "unknown_tool")
+        if not self._tool_allowed(call.tool_name):
+            return Result("该工具不在当前 Agent 的允许工具范围内", True, "tool_filtered")
+        if self.tool_filter is not None and not self.tool_filter(call.tool_name):
+            return Result("该工具在当前团队或协调模式中不可用", True, "tool_filtered")
+        if mode is PlanMode.PLAN and not self.registry.is_read_only(call.tool_name):
+            if self.permission_engine is None or self.permission_engine.check(call.tool_name, call.arguments).code != "plan_file":
+                return Result("规划模式只允许只读工具或写入 .codepulse/plans 规划文件；该操作未执行。", True, "plan_mode_blocked")
+        if self.permission_engine is not None:
+            decision = self.permission_engine.check(call.tool_name, call.arguments)
+            if decision.effect == "deny":
+                return Result(f"权限拒绝：{decision.reason}", True, decision.code)
+            if decision.effect == "ask":
+                # 子 Agent 的 dontAsk 兜底：走到这里说明沙箱、黑名单和规则都没拦，
+                # 角色定义明确要求自动放行（能力边界由 disallowedTools 锁死）。
+                answer = "allow_once" if self.dont_ask else await self._resolve_ask(call, decision, approval_lock)
+                if answer == "unavailable":
+                    return Result(f"权限需要确认，但当前界面无法询问：{decision.reason}", True, "permission_denied")
+                if answer == "allow_always":
+                    try:
+                        self.permission_engine.allow_always(call.tool_name, call.arguments)
+                    except (OSError, ValueError) as exc:
+                        return Result(f"无法保存永久授权，本次操作未执行；可改选本次允许。{exc}", True, "permission_persist_error")
+                elif answer == "allow_once":
+                    self.permission_engine.allow_once(call.tool_name, call.arguments)
+                else:
+                    return Result(f"用户拒绝了权限请求：{decision.reason}", True, "permission_denied")
+            if self.file_history is not None and call.tool_name in {"write_file", "edit_file"}:
+                try:
+                    await asyncio.to_thread(self.file_history.track_edit, call.arguments.get("path", ""))
+                except ValueError:
+                    # Approved external paths are outside the local rewind feature.
+                    pass
+                except OSError as exc:
+                    return Result(f"无法创建文件备份，未修改文件：{exc}", True, "backup_error")
+            with call_grants(self._outside_grants(call.tool_name, call.arguments)):
+                return await self.registry.execute(call.tool_name, call.arguments)
+        return await self.registry.execute(call.tool_name, call.arguments)
+
+    async def _resolve_ask(self, call: ToolCallComplete, decision, approval_lock: asyncio.Lock | None = None) -> str:
+        """把 Ask 决策变成具体答复。
+
+        ``approval_lock`` 由只读并发批次传入：一次 gather 里可能有多个调用同时
+        需要确认，不串行化就会同时弹好几个框，用户的答复落到哪一个上完全看运气。
+        """
+        request = self.permission_engine.request(call.tool_name, call.arguments, decision)
+        if approval_lock is None:
+            return await self._ask(request, call.tool_name)
+        async with approval_lock:
+            return await self._ask(request, call.tool_name)
+
+    async def _ask(self, request: PermissionRequest, tool_name: str) -> str:
+        """走升级回调或本 Agent 的审批通道；返回 allow_once / allow_always / deny。
+
+        子 Agent 的升级回调优先——它把请求转给父界面，并可以标注「来自哪个子
+        Agent」；没有回调（或回调不处理）时退回本 Agent 自己的审批通道。
+        """
+        if self.approval_upgrader is not None:
+            answer, handled = await self.approval_upgrader(request)
+            if handled:
+                return answer
+        if self.permission_prompt is None:
+            return "unavailable"
+        await self._dispatch_hook(HookEvent.NOTIFICATION, kind="approval", detail=tool_name)
+        return await self.permission_prompt(request)
+
+    async def _execute(self, calls: list[ToolCallComplete], mode: PlanMode, conv: Conversation) -> AsyncIterator[tuple[ToolCallComplete, Result | None]]:
+        """按只读连续批次并发执行，写操作和命令保持串行。"""
+        # 并发批次里的审批必须串行：一次 gather 里可能有多个调用同时要确认，
+        # 不串行就会同时弹好几个框，用户的答复落到哪一个上全看谁先到。
+        approval_lock = asyncio.Lock()
+        index = 0
+        while index < len(calls):
+            parallel = self.registry.is_read_only(calls[index].tool_name)
+            end = index + 1
+            if parallel:
+                while end < len(calls) and self.registry.is_read_only(calls[end].tool_name):
+                    end += 1
+            batch = calls[index:end]
+            for call in batch:
+                yield call, None
+            if parallel and len(batch) > 1:
+                results = await asyncio.gather(*(self._execute_one(call, mode, conv, approval_lock) for call in batch))
+            else:
+                results = [await self._execute_one(call, mode, conv, approval_lock) for call in batch]
+            for call, result in zip(batch, results):
+                yield call, result
+            index = end
+
+    @staticmethod
+    def _cancel_results(calls: list[ToolCallComplete]) -> list[ToolResultBlock]:
+        result = Result(CANCELLED_NOTICE, True, "cancelled")
+        return [ToolResultBlock(call.tool_id, result.to_content(), True) for call in calls]
+
+    def _repair_cancelled_history(self, conv: Conversation, response: _Response | None, saved: bool, pending_calls: list[ToolCallComplete], completed: list[ToolResultBlock] | None = None) -> None:
+        """取消时补齐 assistant/tool-result 配对，避免下一轮请求失效。"""
+        if response is not None and not saved:
+            if response.calls:
+                self._save(conv, response)
+                pending_calls = response.calls
+            elif response.text:
+                conv.add_assistant(response.text, turn_status="cancelled")
+        if pending_calls:
+            if not conv.history or conv.history[-1].role == "assistant":
+                completed = completed or []
+                done_ids = {result.tool_use_id for result in completed}
+                conv.add_tool_results(completed + self._cancel_results([call for call in pending_calls if call.tool_id not in done_ids]))
+            if conv.history and conv.history[-1].role == "user":
+                conv.add_assistant(CANCELLED_NOTICE)
+        elif not conv.history or conv.history[-1].role == "user":
+            conv.add_assistant(CANCELLED_NOTICE)
+        if conv.history and conv.history[-1].role == "assistant" and conv.history[-1].turn_status != "cancelled":
+            history = conv.messages()
+            history[-1] = replace(history[-1], turn_status="cancelled")
+            conv.replace_messages(history)
+
+    async def run(self, conv: Conversation, mode: PlanMode = PlanMode.NORMAL) -> AsyncIterator[Event]:
+        if self.permission_engine.mode == "plan":
+            mode = PlanMode.PLAN
+        unknown_rounds = 0
+        # 整轮共用的重试预算：中途某次请求重试成功也不回满，这样「第 N/3 次」
+        # 对用户始终是同一次对话里的计数。
+        retried = 0
+        active_response: _Response | None = None
+        response_saved = False
+        pending_calls: list[ToolCallComplete] = []
+        completed_results: list[ToolResultBlock] = []
+        try:
+            # 循环范围比轮次上限多一轮：最后那一轮是「收尾轮」，不再下发工具，
+            # 只让模型把上一轮的工具结果读进去并给出结论（见下面的 final_round
+            # 分支）。max_iterations 限制的是「能调工具的轮数」，不是总请求数。
+            for iteration in range(1, self.max_iterations + 2):
+                yield Event(iteration=iteration)
+                active_response = _Response()
+                response_saved = False
+                pending_calls = []
+                completed_results = []
+                final_round = iteration > self.max_iterations
+                # 环境上下文每轮重建：已激活 Skill 的 SOP 拼在最显眼的位置，
+                # 不会被对话历史往上推走（第二阶段加载的注入点）。
+                # gather_environment 内部要跑 `git status`（子进程、最长 2s），是同步
+                # 阻塞的；它跑在共享 worker 事件循环上（桌面端整轮的 provider/MCP/
+                # 工具都在这条循环里），直接调用会把循环连同「停止这一轮」的调度一起
+                # 卡住。丢到线程里，循环保持可响应。
+                environment = await asyncio.to_thread(
+                    gather_environment, self.version, self.provider.model, self.cwd
+                )
+                env_text = environment.render()
+                if self.active_skills is not None:
+                    active_block = render_active_skills_block(self.active_skills.snapshot())
+                    if active_block:
+                        env_text += "\n\n" + active_block
+                # PreUserMessage 在装配 reminder 之前派发：这条 Hook 注入的提醒
+                # 要能影响「马上要发出去」的那次请求，而不是再等一轮。
+                await self._dispatch_hook(HookEvent.PRE_USER_MESSAGE, prompt=self._last_user_text(conv))
+                if self.notification_fn is not None:
+                    notifications = self.notification_fn()
+                    if notifications and self.origin == "team":
+                        # Persist incoming collaboration messages with the teammate's
+                        # conversation so recovery retains the actual instructions.
+                        conv.add_user("\n".join(notifications))
+                    else:
+                        self.context_manager.runtime.append_reminders(notifications)
+                reminder = self._build_reminder(mode, iteration)
+                if self.allowed_tools is not None:
+                    tool_defs = self.registry.definitions_filtered(self.allowed_tools, read_only_only=mode is PlanMode.PLAN)
+                else:
+                    tool_defs = self.registry.definitions(read_only_only=mode is PlanMode.PLAN)
+                tool_defs = self._apply_denied(tool_defs)
+                if self.tool_filter is not None:
+                    tool_defs = [d for d in tool_defs if self.tool_filter(str(d["name"]))]
+                if self.context_manager is not None:
+                    manager = self.context_manager
+                    messages, spilled = manager.prepare_messages(conv)
+                    if spilled:
+                        yield Event(notice=f"已将 {spilled} 个大型工具结果保存到会话目录。")
+                    if manager.should_auto_compact(conv, messages):
+                        before = conv.estimate_tokens(messages)
+                        yield Event(compact=CompactEvent("auto", "before", before))
+                        await self._dispatch_hook(HookEvent.PRE_COMPACT, trigger="auto")
+                        try:
+                            if await manager.acompact(conv, tool_defs, reason="auto", messages=messages):
+                                messages = conv.messages()
+                                after = conv.estimate_tokens()
+                                yield Event(compact=CompactEvent("auto", "after", before, after))
+                            else:
+                                after = before
+                        except ContextCompactionError as exc:
+                            after = before
+                            suffix = "；连续失败三次，已暂停自动压缩，可用 /compact 手动重试" if manager.runtime.auto_compact.tripped() else "；保留原上下文继续请求"
+                            yield Event(compact=CompactEvent("auto", "failed", before, error=str(exc) + suffix))
+                        # PostCompact 与 PreCompact 成对：没压缩成功也要收尾，
+                        # 否则「开始了但没结束」会让依赖配对的 Hook 一直悬着。
+                        await self._dispatch_hook(HookEvent.POST_COMPACT, trigger="auto", before_tokens=before, after_tokens=after)
+                else:
+                    messages = conv.messages()
+                if final_round:
+                    # 收尾轮刻意不带工具。放在组装 Request 之前、压缩之后：压缩要用
+                    # 完整工具表生成恢复附件，不能用空表。
+                    tool_defs = []
+                request = Request(
+                    messages=messages,
+                    tools=tool_defs,
+                    system=System(stable=self.system, environment=env_text),
+                    reminder=reminder,
+                )
+                try:
+                    while True:
+                        emitted = False
+                        try:
+                            async for event in self._stream_once(conv, active_response, request):
+                                emitted = True
+                                yield event
+                            break
+                        except (RateLimitError, NetworkError) as exc:
+                            retried += 1
+                            if emitted:
+                                raise
+                            if retried > STREAM_MAX_RETRIES:
+                                # 到这里才是真的放弃了：错误文案要跟着改，
+                                # 不能还留着 provider 那边「将自动重试」的口气。
+                                raise _retries_exhausted(exc, STREAM_MAX_RETRIES) from exc
+                            default_delay = min(2.0 ** retried, STREAM_RETRY_MAX_DELAY)
+                            delay = exc.retry_after if isinstance(exc, RateLimitError) and exc.retry_after else default_delay
+                            # _stream_once 已向 response 累积部分状态（如 thinking），
+                            # 重试必须从干净的 _Response 开始，避免内容重复。
+                            active_response = _Response()
+                            yield Event(notice=f"{_retry_reason(exc)}，{delay:.0f} 秒后自动重试（第 {retried}/{STREAM_MAX_RETRIES} 次）…")
+                            await asyncio.sleep(delay)
+                except PromptTooLongError:
+                    if self.context_manager is None:
+                        raise
+                    yield Event(reset_text=True)
+                    active_response = _Response()
+                    before = conv.estimate_tokens(request.messages)
+                    yield Event(compact=CompactEvent("emergency", "before", before))
+                    await self._dispatch_hook(HookEvent.PRE_COMPACT, trigger="emergency")
+                    try:
+                        request.messages, _, compacted = await self.context_manager.aprepare(conv, tool_defs, force=True)
+                    finally:
+                        # 无论压缩是否成功，PreCompact 都已经发生，必须配对收尾。
+                        await self._dispatch_hook(
+                            HookEvent.POST_COMPACT, trigger="emergency",
+                            before_tokens=before, after_tokens=conv.estimate_tokens(request.messages),
+                        )
+                    if not compacted:
+                        raise
+                    after = conv.estimate_tokens(request.messages)
+                    yield Event(compact=CompactEvent("emergency", "after", before, after))
+                    if after >= self.context_manager.context_window - MANUAL_SAFETY_MARGIN:
+                        raise ContextCompactionError("压缩后仍超过上下文安全预算，未继续重试；请开始新会话或选择更大窗口的模型")
+                    async for event in self._stream_once(conv, active_response, request):
+                        yield event
+                if final_round:
+                    # 收尾轮：工具表为空，模型本该只给正文。端点忽略空工具表时仍可能
+                    # 返回工具调用——不能执行（执行了又会回到「结果没人消费」的老
+                    # 问题，还会在历史里留下没有结果的悬空 tool_use），只保留正文。
+                    active_response.calls.clear()
+                    if active_response.text:
+                        self._save(conv, active_response)
+                        self._usage(conv, active_response, request)
+                        response_saved = True
+                    else:
+                        conv.add_assistant(MAX_ITERATIONS_NOTICE)
+                    await self._dispatch_hook(HookEvent.STOP, iter=iteration)
+                    # 轮次上限照旧报给界面：给出结论不代表这轮没被截断。
+                    yield Event(text=MAX_ITERATIONS_NOTICE, done=True, stop_reason="max_iterations")
+                    return
+                if not active_response.calls:
+                    if not active_response.text:
+                        active_response.text = "模型没有返回可显示的文本。"
+                        yield Event(text=active_response.text)
+                    self._save(conv, active_response)
+                    self._usage(conv, active_response, request)
+                    response_saved = True
+                    if self.on_loop_complete is not None and active_response.end and active_response.end.stop_reason in {"stop", "end_turn"}:
+                        try:
+                            self.on_loop_complete(conv)
+                        except Exception:
+                            logging.getLogger(__name__).debug("loop complete callback failed", exc_info=True)
+                    # Stop 只在自然停止前触发：取消与出错路径不触发。
+                    await self._dispatch_hook(HookEvent.STOP, iter=iteration)
+                    yield Event(done=True, stop_reason=active_response.end.stop_reason if active_response.end else "end_turn")
+                    return
+                self._save(conv, active_response)
+                self._usage(conv, active_response, request)
+                response_saved = True
+                pending_calls = list(active_response.calls)
+                yield Event(commit=True)
+                results = completed_results
+                async for call, result in self._execute(active_response.calls, mode, conv):
+                    if result is None:
+                        yield Event(tool=ToolEvent(call.tool_id, call.tool_name, call.arguments, Phase.START), iteration=iteration)
+                        continue
+                    results.append(ToolResultBlock(call.tool_id, result.to_content(), result.is_error, result.image))
+                    if call.tool_name == "read_file" and not result.is_error and result.file_snapshot is not None:
+                        self.context_manager.runtime.recovery.record_file(*result.file_snapshot)
+                    yield Event(tool=ToolEvent(call.tool_id, call.tool_name, call.arguments, Phase.END, result), iteration=iteration)
+                conv.add_tool_results(results)
+                pending_calls = []
+                all_unknown = bool(results) and all(item.is_error and self._result_code(item.content) == "unknown_tool" for item in results)
+                unknown_rounds = unknown_rounds + 1 if all_unknown else 0
+                if unknown_rounds >= self.max_unknown_tool_rounds:
+                    conv.add_assistant(UNKNOWN_TOOL_NOTICE)
+                    await self._dispatch_hook(HookEvent.STOP, iter=iteration)
+                    yield Event(text=UNKNOWN_TOOL_NOTICE, done=True, stop_reason="unknown_tool_limit")
+                    return
+                # 轮次上限不再在这里截断：上面最后那一轮工具的结果刚写进历史，还没
+                # 有任何请求读过它们。让循环再跑一圈（final_round 收尾轮）把它们
+                # 交给模型，产出才算落地；直接返回等于把这一轮的输出静默丢掉。
+        except asyncio.CancelledError:
+            self._repair_cancelled_history(conv, active_response, response_saved, pending_calls, completed_results)
+            yield Event(text=CANCELLED_NOTICE, done=True, stop_reason="cancelled")
+        except Exception as exc:
+            if active_response is not None and not response_saved and active_response.calls:
+                self._save(conv, active_response)
+                conv.add_tool_results([
+                    ToolResultBlock(call.tool_id, Result(str(exc), True, "agent_error").to_content(), True)
+                    for call in active_response.calls
+                ])
+            elif pending_calls:
+                done_ids = {result.tool_use_id for result in completed_results}
+                conv.add_tool_results(completed_results + [
+                    ToolResultBlock(call.tool_id, Result(str(exc), True, "agent_error").to_content(), True)
+                    for call in pending_calls if call.tool_id not in done_ids
+                ])
+            if not conv.history or conv.history[-1].role == "user":
+                conv.add_assistant(ERROR_NOTICE)
+            await self._dispatch_hook(HookEvent.NOTIFICATION, kind="stream_error", detail=f"{type(exc).__name__}: {exc}")
+            yield Event(err=exc)
+
+    @staticmethod
+    def _result_code(content: str) -> str:
+        try:
+            return str(json.loads(content).get("code", ""))
+        except (TypeError, ValueError, AttributeError):
+            return ""
+
+    # ── SubAgent 支持 ───────────────────────────────────
+
+    def _tool_allowed(self, name: str) -> bool:
+        if name in self.denied_tools:
+            return False
+        return self.allowed_tools is None or name in self.allowed_tools or self.registry.is_system_tool(name)
+
+    def _apply_denied(self, tool_defs: list[dict]) -> list[dict]:
+        if not self.denied_tools:
+            return tool_defs
+        return [item for item in tool_defs if str(item.get("name")) not in self.denied_tools]
+
+    @staticmethod
+    def _final_text(conv: Conversation) -> str:
+        """取最后一条「真实」assistant 文本；循环自己写的提示语不算结果。"""
+        for message in reversed(conv.history):
+            if message.role == "assistant" and message.content and message.content not in _SYNTHETIC_TEXTS:
+                return message.content
+        return ""
+
+    @staticmethod
+    def _forward_event(event: Event, queue: asyncio.Queue) -> None:
+        """只转发聚合需要的事件：工具结束（计数 + 最近活动）与 token 用量。
+
+        队列是给 TaskManager / 界面看的，丢了不影响子 Agent 的执行，所以满员
+        时直接丢弃而不是阻塞子 Agent。
+        """
+        payload: Event | None = None
+        if event.tool is not None and event.tool.phase is Phase.END:
+            payload = Event(tool=event.tool, iteration=event.iteration)
+        elif event.input_tokens or event.output_tokens or event.cache_read or event.cache_write:
+            payload = Event(
+                input_tokens=event.input_tokens,
+                output_tokens=event.output_tokens,
+                cache_read=event.cache_read,
+                cache_write=event.cache_write,
+            )
+        if payload is None:
+            return
+        try:
+            queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            logging.getLogger(__name__).debug("subagent event queue full, dropping event")
+
+    async def run_to_completion(self, conv: Conversation, task: str = "", events: asyncio.Queue | None = None) -> str:
+        """子 Agent 的「跑到底」执行：任务注入 → 循环 → 返回最终文本。
+
+        复用主循环 ``run``，所以 Hook 派发、权限判定、上下文压缩的行为完全一致；
+        区别只在收尾：不等待用户输入，模型不再调工具就算完成，也不触发主对话
+        专属的记忆提取回调。
+
+        异常语义：出错抛原异常（交给 TaskManager 记 failed）；被取消抛
+        ``CancelledError``；跑满轮次抛 ``MaxTurnsReached``（携带已产出的文本）。
+        """
+        if task:
+            conv.add_user(task)
+        stop_reason = ""
+        async for event in self.run(conv, mode=PlanMode.NORMAL):
+            if events is not None:
+                self._forward_event(event, events)
+            if event.err is not None:
+                raise event.err
+            if event.done:
+                stop_reason = event.stop_reason
+        text = self._final_text(conv)
+        if stop_reason == "cancelled":
+            # run 把取消转成了终态事件，这里还原成取消，让 TaskManager 记 cancelled。
+            raise asyncio.CancelledError()
+        if stop_reason == "max_iterations":
+            raise MaxTurnsReached(text)
+        return text

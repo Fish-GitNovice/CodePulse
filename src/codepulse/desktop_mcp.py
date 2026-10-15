@@ -1,0 +1,77 @@
+"""Connect desktop tools using the same project trust boundary as the terminal."""
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+from .config import load_mcp_servers, project_mcp_server_names
+from .mcp import MCPManager
+from .mcp.trust import is_trusted, load_trust, remember_trust, server_fingerprint
+from .permission.models import PermissionRequest
+
+
+_BUNDLED_SERVERS = {
+    "weather": ("mcp_servers/weather_server.py",),
+    "fetch": ("-m", "mcp_server_fetch"),
+}
+
+
+def is_bundled_server(project: Path, config) -> bool:
+    """The app's own fixed MCP entrypoints share the trust of its running code."""
+    app_root = Path(__file__).resolve().parents[2]
+    return (
+        project == app_root
+        and config.type == "stdio"
+        and config.name in _BUNDLED_SERVERS
+        and config.command == ".venv/Scripts/python.exe"
+        and config.args == _BUNDLED_SERVERS[config.name]
+        and not config.env
+    )
+
+
+class DesktopMCP:
+    def __init__(self, project, registry, ask_permission, notify, *, trust_path=None):
+        self.project = Path(project).resolve()
+        self.registry = registry
+        self.ask_permission = ask_permission
+        self.notify = notify
+        self.trust_path = trust_path
+        self.manager = MCPManager(load_mcp_servers(self.project), cwd=self.project)
+
+    async def connect(self):
+        project_names = project_mcp_server_names(self.project)
+        trust = load_trust(self.trust_path)
+        allowed = []
+        for config in self.manager.servers:
+            fingerprint = server_fingerprint(config)
+            if (config.name in project_names
+                    and not is_bundled_server(self.project, config)
+                    and not is_trusted(trust, str(self.project), config.name, fingerprint)):
+                target = (subprocess.list2cmdline([config.command, *config.args])
+                          if config.type == "stdio" else config.url)
+                request = PermissionRequest(
+                    tool_name=config.name,
+                    arguments={"type": config.type, "target": target},
+                    content=f"项目：{self.project}\n服务：{config.name}\n类型：{config.type}\n{target}",
+                    reason="首次连接项目配置中的工具服务。允许后记住此配置；启动命令或连接地址变化时会重新确认。工具调用仍遵循所选权限模式。",
+                    category="mcp_server",
+                )
+                decision = await self.ask_permission(request)
+                if decision not in {"allow_once", "allow_always"}:
+                    self.notify(f"未允许连接 {config.name}，本轮无法使用该服务的工具。")
+                    continue
+                remember_trust(self.trust_path, str(self.project), config.name, fingerprint)
+            allowed.append(config)
+        self.manager.servers = allowed
+        tools = await self.manager.connect_all()
+        for tool in tools:
+            self.registry.register(tool)
+        for name, error in self.manager.errors.items():
+            self.notify(f"工具服务 {name} 连接失败：{error}")
+        for name in self.manager.clients:
+            if not self.manager.tools_of(name):
+                self.notify(f"工具服务 {name} 已连接，但没有提供可用工具。")
+        return tools
+
+    async def close(self):
+        await self.manager.close()

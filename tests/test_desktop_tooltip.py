@@ -1,0 +1,454 @@
+"""原生提示气泡必须是**圆角、带内边距、四角透明**的那一种，且每次都一样。
+
+两个独立的坑，各自都只能靠实测发现：
+
+1. **圆角要靠窗口带 alpha。** `TOOLTIP_STYLE` 里的 `border-radius` 只在窗口带
+   alpha 时才成立：圆角之外那圈像素 alpha=0，合成时应当露出底下的界面。Windows
+   后端只在窗口 flags 含 `FramelessWindowHint` 时才建分层窗口（`WS_EX_LAYERED`），
+   而 Qt 给 `QTipLabel` 的 flags 是 `ToolTip | BypassGraphicsProxyWidget` 加一串
+   title-bar 提示位——没有那一位。于是窗口是普通不透明窗口，alpha=0 的像素按
+   RGB(0,0,0) 合成，气泡四角就顶着四个黑方块。
+
+2. **Qt 会主动擦掉我们设的样式表。** `QTipLabel` 是进程级单例，Qt 复用同一个窗口
+   弹每一条提示，并在 `reuseTip()` 里写 `setStyleSheet("/* */")`（实测模板 350
+   字符 → 被换成 5 字符的空注释）。这条**复用路径不发 `Polish` 也不发 `Show`**，
+   只在 `StyleChange` 上留痕。只挂前两个事件，就会出现"第一次弹是圆角带内边距、
+   第二次变成方角零内边距"——同一操作两种结果。
+
+断言分四层，缺任何一层都可能是"改了个看起来对的参数、屏幕上照旧"：
+
+* 纯逻辑契约：标志位补得对、监听事件集合齐；
+* 复用路径：样式与 padding 都还在（用户实测到的那次退化）；
+* 外部擦除：不依赖 Qt 具体擦法的不变量——提示窗的样式表只可能是我们那份；
+* 一次真弹窗：标志位 → 原生窗口是否分层 → 四角像素。
+"""
+
+import ctypes
+import os
+import sys
+
+import pytest
+from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt
+from PySide6.QtGui import QFontMetrics, QHelpEvent
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QLabel, QToolTip, QWidget
+
+from codepulse import desktop_theme as theme
+from codepulse.desktop_tooltip import (
+    TIP_EVENTS,
+    TIP_PLACE_EVENTS,
+    TIP_SIDE_PROPERTY,
+    TIP_STYLE_EVENTS,
+    TOOLTIP_STYLE,
+    anchored_position,
+    configure_tooltips,
+    make_tip_bubble,
+    preferred_side,
+)
+
+TIP_PADDING = 14  # TOOLTIP_STYLE 的 `padding: 8px 14px` 里的左右值
+
+GWL_EXSTYLE = -20
+WS_EX_LAYERED = 0x00080000
+BUBBLE_RGB = (27, 29, 30)  # TOOLTIP_STYLE 的 #1b1d1e
+TIP_TEXT = "更改权限"
+
+
+def has_real_windowing() -> bool:
+    """是否跑在真正的窗口平台上（离屏/最小平台没有合成器，也就没有 alpha 合成）。"""
+    forced = os.environ.get("QT_QPA_PLATFORM", "").strip().lower()
+    if forced:
+        return forced not in {"offscreen", "minimal", "minimalegl"}
+    app = QApplication.instance()
+    if app is None:
+        return True
+    return app.platformName() not in {"offscreen", "minimal", "minimalegl"}
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    app = QApplication.instance() or QApplication([])
+    app.setStyle("Fusion")
+    app.setQuitOnLastWindowClosed(False)
+    return app
+
+
+@pytest.fixture
+def host(qapp):
+    """一块醒目的底板：提示气泡浮在上面，四角应当露出它，而不是黑色。"""
+    previous = theme.current()
+    theme.set_theme("dark")
+    widget = QWidget()
+    widget.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+    widget.setStyleSheet("background: #ff3b30;")
+    widget.resize(460, 260)
+    widget.move(200, 200)
+    widget.show()
+    QTest.qWait(400)
+    yield widget
+    QToolTip.hideText()
+    QTest.qWait(250)
+    widget.close()
+    QTest.qWait(150)
+    theme.set_theme(previous)
+
+
+def test_make_tip_bubble_adds_the_frameless_bit(qapp):
+    """补上的就是 FramelessWindowHint，且不改变窗口类型、可重复调用。
+
+    不断言"其它位一个没动"：`setWindowFlags` 自己会规整掉 Qt 在创建期才认的
+    提示位（`BypassGraphicsProxyWidget` 之类），那是 Qt 的正常行为，不是我们
+    动的手脚。真正要守的是窗口类型没被改掉、以及补位是幂等的。
+    """
+    tip = QLabel("x", None, Qt.WindowType.ToolTip | Qt.WindowType.BypassGraphicsProxyWidget)
+    assert not tip.windowFlags() & Qt.WindowType.FramelessWindowHint, \
+        "前提变了：Qt 已经自己带上这一位，这条用例就不再证明什么"
+
+    make_tip_bubble(tip)
+
+    flags = tip.windowFlags()
+    assert flags & Qt.WindowType.FramelessWindowHint
+    assert tip.windowType() == Qt.WindowType.ToolTip, "把提示窗改成了别的窗口类型"
+
+    make_tip_bubble(tip)  # Polish 与 Show 都会调它，必须是幂等的
+    assert tip.windowFlags() == flags
+    tip.deleteLater()
+
+
+def test_configure_tooltips_is_idempotent(qapp):
+    configure_tooltips()
+    guard = qapp._codepulse_tooltips
+    configure_tooltips()
+    assert qapp._codepulse_tooltips is guard, "重复配置装了两层事件过滤器"
+
+
+def test_the_guard_watches_every_event_a_wipe_can_hide_behind(qapp):
+    """三个事件各管一条路径，少一个就会漏掉一种"同一操作两种结果"。
+
+    这条用例是**契约**，不是实现细节：`StyleChange` 是复用路径唯一的痕迹
+    （Qt 在那里写 `/* */` 擦样式），`Polish` 是补 `FramelessWindowHint` 的唯一
+    时机（原生窗口建好之后再补只会触发一次 hide/show）。谁"顺手简化"掉其中
+    一个，屏幕上就会退化成方角或黑角气泡。
+    """
+    assert QEvent.Type.Polish in TIP_STYLE_EVENTS, "少了 Polish：黑角会回来"
+    assert QEvent.Type.Show in TIP_STYLE_EVENTS, "少了 Show：首弹尺寸会按未套样式的字身定格"
+    assert QEvent.Type.StyleChange in TIP_STYLE_EVENTS, "少了 StyleChange：方角零内边距会回来"
+
+
+def _the_tip():
+    tips = [w for w in QApplication.topLevelWidgets()
+            if w.windowType() == Qt.WindowType.ToolTip and type(w).__name__ == "QLabel"]
+    return tips[0] if tips else None
+
+
+@pytest.mark.skipif(not has_real_windowing(), reason="离屏平台没有窗口合成")
+def test_reusing_the_tip_keeps_the_style_and_the_padding(qapp, host):
+    """提示**还开着**的时候换一段文字——这是鼠标在同一条列表上挪动时的真实路径。
+
+    `QTipLabel` 是进程级单例，Qt 在 `reuseTip()` 里用 `setStyleSheet("/* */")` 把
+    我们的样式擦掉，而这条路径不发 `Polish`/`Show`。修之前实测：第一次弹
+    `styled=True 余量=28`，复用一次就变成 `styled=False 余量=1`（方角、贴着字）。
+    """
+    configure_tooltips()
+    point = host.mapToGlobal(QPoint(host.width() // 2, host.height() // 2))
+
+    QToolTip.showText(point, "第一段文字", host)
+    QTest.qWait(400)
+    first = _the_tip()
+    assert first is not None, "QToolTip 没弹出提示窗，用例无从断言"
+    assert first.styleSheet() == TOOLTIP_STYLE, "首弹就没套上样式，前提不成立"
+
+    QToolTip.showText(point, "第二段文字，明显更长一些", host)  # 提示没关：复用路径
+    QTest.qWait(400)
+    reused = _the_tip()
+    assert reused is not None, "复用之后提示窗不见了"
+
+    assert reused.styleSheet() == TOOLTIP_STYLE, (
+        "复用路径把提示样式擦掉了——气泡会退化成方角、零内边距（用户实测过）")
+    metrics = QFontMetrics(reused.font())
+    text_width = max(metrics.horizontalAdvance(line)
+                     for line in (reused.text() or "").splitlines())
+    slack = reused.width() - text_width
+    assert slack >= 2 * TIP_PADDING, (
+        f"气泡没有 QSS padding：宽={reused.width()} 文字={text_width} 余量={slack}")
+
+
+@pytest.mark.skipif(not has_real_windowing(), reason="离屏平台没有窗口合成")
+def test_any_external_style_wipe_is_repaired(qapp, host):
+    """不管**谁**把提示窗的样式擦掉，守卫都要补回来——不依赖 Qt 的具体擦除手法。
+
+    上面那条用例锁的是 Qt 现在的行为（`reuseTip()` 写 `/* */`）。这条锁的是**不变量**
+    本身：提示窗的样式表只可能是我们那份。将来 Qt 换一种擦法、或者我们自己某处
+    不小心清了一次，都会在这里挂掉，而不是等到用户截图来问"为什么又是方角"。
+    """
+    configure_tooltips()
+    point = host.mapToGlobal(QPoint(host.width() // 2, host.height() // 2))
+    QToolTip.showText(point, "样式会被别人擦掉", host)
+    QTest.qWait(400)
+    tip = _the_tip()
+    assert tip is not None, "QToolTip 没弹出提示窗，用例无从断言"
+    assert tip.styleSheet() == TOOLTIP_STYLE, "前提不成立：首弹就没套上样式"
+
+    tip.setStyleSheet("/* */")  # 模拟第三方（或 Qt）把样式抹掉
+    QTest.qWait(200)
+    assert tip.styleSheet() == TOOLTIP_STYLE, "样式被别人擦掉之后没有补回来"
+
+
+@pytest.mark.skipif(not has_real_windowing(), reason="离屏平台没有窗口合成")
+def test_the_real_tooltip_gets_a_layered_window_with_transparent_corners(qapp, host):
+    """真弹一个提示，一路查到像素：标志位 → 分层窗口 → 四角露出底板。"""
+    configure_tooltips()
+    # 提示窗偶尔要几拍才建出来（同一条进程级单例被上一条用例收走过）。
+    # 直接 `qWait(600)` 然后断言"一定在"会偶发假红，所以边等边试。
+    tip = None
+    for _attempt in range(3):
+        QToolTip.showText(host.mapToGlobal(QPoint(host.width() // 2, host.height() // 2)),
+                          TIP_TEXT, host)
+        for _ in range(25):
+            QTest.qWait(40)
+            tip = _the_tip()
+            if tip is not None:
+                break
+        if tip is not None:
+            break
+    assert tip is not None, "QToolTip 没弹出提示窗，用例无从断言"
+
+    flags = tip.windowFlags()
+    assert flags & Qt.WindowType.FramelessWindowHint, (
+        f"提示窗没有 FramelessWindowHint，Windows 不会给它建分层窗口：flags={hex(int(flags))}")
+    exstyle = ctypes.windll.user32.GetWindowLongPtrW(int(tip.winId()), GWL_EXSTYLE)
+    assert exstyle & WS_EX_LAYERED, f"提示窗不是分层窗口：exstyle={hex(exstyle)}"
+
+    screen = qapp.primaryScreen()
+    dpr = screen.devicePixelRatio()
+    geometry = tip.frameGeometry()
+    x0, y0 = int(geometry.x() * dpr), int(geometry.y() * dpr)
+    x1 = x0 + int(geometry.width() * dpr)
+    y1 = y0 + int(geometry.height() * dpr)
+
+    def sample(image, x, y):
+        colour = image.pixelColor(x, y)
+        return (colour.red(), colour.green(), colour.blue())
+
+    shown = screen.grabWindow(0).toImage()
+    centre = sample(shown, (x0 + x1) // 2, (y0 + y1) // 2)
+    assert centre == BUBBLE_RGB, f"采样点没落在气泡本体上：centre={centre}"
+
+    corners = {"左上": (x0, y0), "右上": (x1 - 1, y0),
+               "左下": (x0, y1 - 1), "右下": (x1 - 1, y1 - 1)}
+    with_tip = {name: sample(shown, *point) for name, point in corners.items()}
+
+    # 判据是**不变量**，不是"和背景逐像素相等"。背景会变（壁纸、别的窗口重绘），
+    # 圆角那一两个像素本来也会被抗锯齿混到边缘色——卡死容差只会做出一个随机红的用例。
+    #
+    # 用**精确相等**而不是"离气泡色够远"：本机壁纸是深蓝 (17,10,41)，和气泡的深灰
+    # (27,29,30) 只差 19，按距离判会把"透明露出的壁纸"误判成"气泡本体"。而气泡本体
+    # 的颜色是逐像素精确的（上面的 centre 断言就是精确相等），方角一定**恰好**是这个
+    # 颜色，所以 `!= BUBBLE_RGB` 既精确又能抓住方角。
+    for name, got in with_tip.items():
+        assert got != BUBBLE_RGB, (
+            f"{name}角是气泡本体的颜色 {got}：圆角没生效，四角是方的")
+
+    # 再补一层：四角应当和紧贴气泡外面的那圈底图接近。**从同一张截图里取色**——
+    # 早先是"收起气泡后再抓一张、比同样四个点"，那张图里只要别的窗口重绘过就会
+    # 假红（实测踩过一次）。这一层顺带抓住黑角（缺 `FramelessWindowHint` 时的样子）。
+    OFFSET = 5
+    outward = {"左上": (x0 - OFFSET, y0 - OFFSET), "右上": (x1 - 1 + OFFSET, y0 - OFFSET),
+               "左下": (x0 - OFFSET, y1 - 1 + OFFSET),
+               "右下": (x1 - 1 + OFFSET, y1 - 1 + OFFSET)}
+    for name, point in outward.items():
+        background = sample(shown, *point)
+        got = with_tip[name]
+        assert all(abs(a - b) <= 40 for a, b in zip(got, background)), (
+            f"{name}角没有露出底下的界面：气泡角={got} 紧邻的底图={background}")
+
+    # 收起提示并等它真的消失：`QTipLabel` 是进程级单例，留着不关会让下一条用例
+    # 拿到已经析构的 C++ 对象（实测报 "Internal C++ object already deleted"）。
+    QToolTip.hideText()
+    QTest.qWait(400)
+
+
+# ── 弹在哪：按锚点定位，不跟光标 ──────────────────────────────
+#
+# 这几条守的是"同一组件每次弹在同一处"。Qt 默认把提示摆在光标附近，并且在这一侧
+# 没地方时自己翻到另一侧——同一个「完全访问」胶囊，气泡一会儿在下面、一会儿在
+# 右下、一会儿在上面（用户拿三张截图说明过）。改成按锚点几何定位之后，位置只跟
+# 控件有关，跟光标落在控件哪个角落无关。
+
+
+def test_anchored_position_only_looks_at_the_anchor():
+    # QRect(100, 300, 90, 32)：left=100 top=300 right=189 bottom=331
+    # 外沿按半开区间算：右外沿 = 100+90 = 190，下外沿 = 300+32 = 332。
+    # 水平居中 = left + (90-84)//2 = 103（左右各留 3px；不要用 QRect.center()，
+    # 它按闭区间算，偶数宽度会偏 1px）
+    anchor = QRect(100, 300, 90, 32)
+    size = QSize(84, 36)
+    assert anchored_position(size, anchor, "above") == QPoint(103, 256)
+    assert anchored_position(size, anchor, "below") == QPoint(103, 340)
+    assert anchored_position(size, anchor, "right") == QPoint(198, 298)
+    assert anchored_position(size, anchor, "left") == QPoint(8, 298)
+
+
+def test_anchored_position_leaves_the_same_gap_on_every_side():
+    """四个方向的缝都恰好是 gap 像素——不能 `above` 满、`below` 少一格。"""
+    anchor = QRect(100, 300, 90, 32)
+    size = QSize(84, 36)
+    above = anchored_position(size, anchor, "above", gap=10)
+    below = anchored_position(size, anchor, "below", gap=10)
+    right = anchored_position(size, anchor, "right", gap=10)
+    left = anchored_position(size, anchor, "left", gap=10)
+    assert anchor.top() - (above.y() + size.height()) == 10
+    assert below.y() - (anchor.top() + anchor.height()) == 10
+    assert right.x() - (anchor.left() + anchor.width()) == 10
+    assert anchor.left() - (left.x() + size.width()) == 10
+
+
+def test_anchored_position_aligns_along_the_perpendicular_axis():
+    anchor = QRect(100, 300, 90, 32)
+    size = QSize(84, 36)
+    # right/left 的 align 管垂直对齐：start = 与锚点顶边对齐（卡片就是这么用的）
+    assert anchored_position(size, anchor, "right", align="start") == QPoint(198, 300)
+    assert anchored_position(size, anchor, "right", align="end") == QPoint(198, 296)
+    # above/below 的 align 管水平对齐
+    assert anchored_position(size, anchor, "above", align="start") == QPoint(100, 256)
+    assert anchored_position(size, anchor, "above", align="end") == QPoint(106, 256)
+
+
+def test_anchored_position_clamps_inside_the_window():
+    bounds = QRect(0, 0, 400, 400)
+    # 锚点贴着窗口顶边，气泡"上方"没地方 → 贴顶，而不是跑到窗口外面
+    position = anchored_position(QSize(200, 40), QRect(10, 10, 60, 20), "above", bounds=bounds)
+    assert position.y() == 0
+    assert 0 <= position.x() <= bounds.right() - 200 + 1
+    # 锚点贴着右边，气泡"右侧"没地方 → 贴右
+    position = anchored_position(QSize(200, 40), QRect(340, 100, 60, 20), "right", bounds=bounds)
+    assert position.x() == bounds.right() - 200 + 1
+
+
+def test_preferred_side_follows_the_anchor_not_the_cursor(qapp):
+    """下半部的控件弹上方、上半部的弹下方——判据是控件位置。"""
+    window = QWidget()
+    window.resize(400, 400)
+    low = QWidget(window)
+    low.setGeometry(10, 320, 80, 30)
+    high = QWidget(window)
+    high.setGeometry(10, 10, 80, 30)
+    assert preferred_side(low) == "above"
+    assert preferred_side(high) == "below"
+
+
+def test_preferred_side_honours_an_explicit_declaration_and_ancestors(qapp):
+    window = QWidget()
+    window.resize(400, 400)
+    group = QWidget(window)
+    group.setGeometry(10, 320, 200, 60)
+    group.setProperty(TIP_SIDE_PROPERTY, "above")
+    inner = QWidget(group)
+    inner.setGeometry(5, 5, 60, 20)
+
+    assert preferred_side(group) == "above", "控件自己声明的方向没生效"
+    assert preferred_side(inner) == "above", "祖先声明的方向没有往下传"
+    group.setProperty(TIP_SIDE_PROPERTY, "right")
+    assert preferred_side(inner) == "right", "显式声明应当压过默认规则"
+
+
+@pytest.mark.skipif(not has_real_windowing(), reason="离屏平台没有窗口合成")
+def test_a_real_tip_lands_above_its_anchor(qapp, host):
+    """真走一遍 help event：气泡必须落在锚点**正上方**，不是光标旁边。"""
+    configure_tooltips()
+    host.setToolTip(TIP_TEXT)
+    host.setProperty(TIP_SIDE_PROPERTY, "above")
+    local = QPoint(host.width() - 6, host.height() - 6)   # 光标故意压在右下角
+    QApplication.sendEvent(host, QHelpEvent(QEvent.Type.ToolTip, local, host.mapToGlobal(local)))
+    QTest.qWait(500)
+    tip = _the_tip()
+    assert tip is not None, "QToolTip 没弹出提示窗，用例无从断言"
+
+    anchor = QRect(host.mapToGlobal(QPoint(0, 0)), host.size())
+    geometry = tip.geometry()
+    assert geometry.bottom() < anchor.top(), (
+        f"气泡没有落在锚点上方：气泡={geometry} 锚点={anchor}")
+    assert abs(geometry.center().x() - anchor.center().x()) <= 2, (
+        f"气泡没有水平居中对齐：气泡中心 x={geometry.center().x()} 锚点中心 x={anchor.center().x()}")
+
+
+# ── 定位这一层：事件闸门、控件形状、以及"被挪走要拉回来" ──────────
+#
+# 用户的要求是"固定在稳定位置、不随内容滚动或布局变化而移动"。上面几条管的是
+# "按锚点算"，下面三条管的是"算完了真的落在那里、且一直待在那里"。
+
+
+def test_the_event_gate_does_not_swallow_the_place_only_events(qapp):
+    """`Resize` 只在定位集合里，早先用样式集合做闸门会把它整个拦掉。
+
+    这是"同一操作两种结果"的第三种形态：`Resize` 是复用路径里**唯一**在尺寸
+    定下来之后到达的事件，拦掉它，气泡就停在按旧尺寸算的位置上——位置对了尺寸
+    却不对，或者反过来。
+    """
+    assert TIP_PLACE_EVENTS <= TIP_EVENTS, "定位集合必须整体被闸门放行"
+    assert QEvent.Type.Resize in TIP_EVENTS, "Resize 被闸门拦掉了，尺寸变了不会再摆"
+    assert QEvent.Type.Move in TIP_PLACE_EVENTS, "少了 Move：Qt 自己那一手摆回来就没人纠"
+
+
+def test_every_place_event_really_reaches_the_placer(qapp, monkeypatch):
+    """上一条只查常量；这条查**行为**——常量对了闸门照样可能写错。
+
+    `Resize` 在 `TIP_PLACE_EVENTS` 里、却不在 `TIP_STYLE_EVENTS` 里，闸门一旦写成
+    `kind not in TIP_STYLE_EVENTS` 就会把它整条拦下，而常量断言完全看不出来。
+    """
+    configure_tooltips()
+    guard = qapp._codepulse_tooltips
+    tip = QLabel("x", None, Qt.WindowType.ToolTip | Qt.WindowType.BypassGraphicsProxyWidget)
+    calls = []
+    monkeypatch.setattr(guard, "_place", lambda widget: calls.append(widget))
+
+    for kind in sorted(TIP_PLACE_EVENTS, key=lambda k: k.name):
+        calls.clear()
+        guard.eventFilter(tip, QEvent(kind))
+        # 一次事件可能带出多次定位（`adjustSize()` 会引发 `Resize` 再绕回来一次），
+        # 所以只要求"走到了定位"，不要求恰好一次。
+        assert calls and all(call is tip for call in calls), (
+            f"{kind.name} 被闸门拦掉了，没走到定位")
+    tip.deleteLater()
+
+
+def test_preferred_side_puts_a_tall_bar_on_its_side(qapp):
+    """竖长条（侧栏分隔条 4x820）弹左右，不按"上下半部"判。
+
+    按上下半部判会判到"下方"，再被窗口边界一夹，气泡就跑到窗口底边去——离把手
+    十万八千里。这是探针在真窗口上实测到的（气泡 335,884，锚点 468,100）。
+    """
+    window = QWidget()
+    window.resize(900, 820)
+    left_bar = QWidget(window)
+    left_bar.setGeometry(180, 0, 4, 820)
+    right_bar = QWidget(window)
+    right_bar.setGeometry(700, 0, 4, 820)
+    assert preferred_side(left_bar) == "right", "左半边的竖长条该弹右侧"
+    assert preferred_side(right_bar) == "left", "右半边的竖长条该弹左侧"
+
+
+@pytest.mark.skipif(not has_real_windowing(), reason="离屏平台没有窗口合成")
+def test_a_tip_moved_off_its_anchor_is_pulled_back(qapp, host):
+    """Qt 自己也会摆一次提示窗（`QTipLabel::placeTip`，按光标算）。
+
+    谁后动手取决于 Qt 内部顺序，所以不能只靠"我们摆得比它晚"。这条模拟最坏情况：
+    气泡已经弹在正确位置了，再有人把它挪到别处——必须被拉回锚点旁。
+    """
+    configure_tooltips()
+    host.setToolTip(TIP_TEXT)
+    host.setProperty(TIP_SIDE_PROPERTY, "above")
+    local = QPoint(host.width() - 6, host.height() - 6)
+    QApplication.sendEvent(host, QHelpEvent(QEvent.Type.ToolTip, local, host.mapToGlobal(local)))
+    QTest.qWait(500)
+    tip = _the_tip()
+    assert tip is not None, "QToolTip 没弹出提示窗，用例无从断言"
+
+    anchor = QRect(host.mapToGlobal(QPoint(0, 0)), host.size())
+    settled = QPoint(tip.pos())
+    assert settled.y() + tip.height() - 1 < anchor.top(), "前提没成立：气泡本来就没在锚点上方"
+
+    tip.move(settled.x() + 137, settled.y() + 211)   # 模拟被 Qt 按光标挪走
+    QTest.qWait(120)
+    assert QPoint(tip.pos()) == settled, (
+        f"气泡被挪走后没有拉回锚点旁：被挪到 {tip.pos().toTuple()}，应当回到 {settled.toTuple()}")

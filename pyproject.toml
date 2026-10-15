@@ -1,0 +1,30 @@
+[project]
+name = "codepulse"
+version = "0.1.0"
+description = "CodePulse —— 从零构建的 Claude Code 风格终端 AI Agent（：Agent Teams 长期团队协作）"
+requires-python = ">=3.12"
+dependencies = [
+    "PySide6-Essentials>=6.8,<7",
+    "pillow>=11,<13",
+    "textual>=1.0",
+    "rich>=13",
+    "anthropic>=0.50",
+    "openai>=1.60",
+    "pyyaml>=6",
+    "httpx>=0.28,<1",
+    "mcp>=1.30,<2",
+    "mcp-server-fetch>=2026.8.18",
+]
+
+[project.scripts]
+codepulse = "codepulse.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/codepulse"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

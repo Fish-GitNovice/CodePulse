@@ -1,0 +1,484 @@
+"""桌面端配色：浅色 / 深色两套，以及"跟随系统"。
+
+之前颜色是散在 paintEvent 与样式表里的字面量，`Preferences.theme` 落了盘却没有任何
+绘制路径读它——于是"主题"只是个摆设。现在所有取色都走 `color()`（绘制代码）与
+`css()`（样式表字符串）：
+
+* **浅色档原样返回**，所以改造不会动到已经定型的浅色外观（这是硬要求：浅色是逐轮
+  对着截图调出来的，一个字面量都不能变）；
+* 深色档先查 `_EXPLICIT` 覆盖表（结构面：面板底、输入条、玻璃高光、描边），没命中的
+  再按规则回退（近白 → 深色面/低透明高光；近黑 → 保留；冷色 → 降亮度）。
+
+这样"再加一套主题"是往表里加行，而不是把整个绘制层重写一遍。
+"""
+from __future__ import annotations
+
+import re
+from contextlib import contextmanager
+
+from PySide6.QtGui import QColor
+
+from .desktop_typography import DARK_ERROR, DARK_INK, DARK_MUTED, LIGHT_ERROR, LIGHT_INK, LIGHT_MUTED
+
+LIGHT = "light"
+DARK = "dark"
+SYSTEM = "system"
+THEME_CHOICES = (
+    ("跟随系统", SYSTEM),
+    ("浅色", LIGHT),
+    ("深色", DARK),
+)
+DEFAULT_THEME = SYSTEM
+
+# 深色档的显式覆盖：键 = 浅色档的字面量 (r,g,b,a)，值 = 深色档取值。
+# 只放"结构色"——面板底、输入条、玻璃体与描边、边框；其余交给规则回退。
+_EXPLICIT: dict[tuple[int, int, int, int], tuple[int, int, int, int]] = {
+    # Neutral boundaries retain contrast in both themes.
+    (165, 171, 179, 190): (134, 145, 160, 190),
+    (182, 188, 196, 220): (118, 130, 147, 220),
+    (193, 198, 205, 255): (91, 103, 119, 255),
+    # ── 面板底（有背景图时的整片纱幕）────────────────────────
+    (248, 249, 251, 108): (20, 23, 28, 168),
+    (244, 245, 247, 96): (17, 20, 25, 160),
+    (248, 249, 251, 106): (20, 23, 28, 166),
+    # ── 侧栏 / 右侧面板（无背景图时的实体面）──────────────────
+    (238, 247, 255, 185): (30, 36, 45, 235),
+    (238, 249, 255, 157): (26, 31, 39, 231),
+    (229, 243, 255, 177): (28, 34, 43, 233),
+    # ── 侧栏 / 右侧面板（有背景图时压在图片上的白纱）──────────
+    (255, 255, 255, 86): (14, 17, 21, 170),
+    (255, 255, 255, 70): (12, 15, 19, 164),
+    (255, 255, 255, 80): (14, 17, 21, 168),
+    # ── 侧栏内侧描边：浅色是"高光 + 冷色阴影"，深色反过来 ─────
+    (255, 255, 255, 215): (255, 255, 255, 42),
+    (255, 255, 255, 155): (255, 255, 255, 32),
+    (105, 143, 182, 60): (0, 0, 0, 120),
+    (70, 107, 146, 36): (0, 0, 0, 80),
+    # ── 输入条 ─────────────────────────────────────────────
+    (255, 255, 255, 252): (38, 43, 50, 250),
+    (253, 253, 254, 247): (31, 36, 42, 246),
+    (220, 223, 228, 220): (255, 255, 255, 34),
+    # ── 玻璃控件（paint_lens）：体 ───────────────────────────
+    (255, 255, 255, 208): (62, 68, 77, 236),
+    (255, 255, 255, 185): (56, 62, 70, 232),
+    (250, 251, 252, 170): (50, 56, 64, 228),
+    (250, 251, 252, 148): (45, 50, 58, 224),
+    (239, 242, 246, 182): (41, 46, 53, 230),
+    (239, 242, 246, 160): (37, 42, 49, 226),
+    # ── 玻璃控件：描边 ─────────────────────────────────────
+    (176, 200, 225, 145): (140, 168, 200, 120),
+    (176, 200, 225, 112): (130, 158, 190, 96),
+    (140, 171, 202, 175): (120, 150, 186, 150),
+    (140, 171, 202, 132): (110, 140, 176, 124),
+    # ── 弹层／卡片：浅色实体面 ───────────────────────────────
+    (250, 252, 255, 212): (44, 50, 58, 236),
+    (241, 246, 250, 196): (38, 44, 51, 230),
+    (234, 241, 249, 204): (34, 40, 47, 232),
+    (246, 248, 251, 250): (36, 42, 49, 248),
+    (241, 245, 249, 68): (255, 255, 255, 20),
+    (245, 247, 249, 115): (24, 28, 34, 200),
+    (246, 248, 251, 250): (36, 42, 49, 248),
+    # ── 消息气泡 / 代码块卡片 ────────────────────────────────
+    (235, 246, 255, 246): (34, 40, 48, 244),
+    (218, 235, 253, 239): (31, 37, 44, 240),
+    (240, 245, 249, 250): (36, 42, 49, 248),
+    (219, 235, 252, 212): (33, 39, 47, 236),
+    (230, 237, 245, 255): (38, 44, 52, 248),
+    (230, 237, 245, 55): (255, 255, 255, 16),
+    (234, 237, 241, 170): (52, 58, 67, 200),
+    (237, 240, 244, 170): (52, 58, 67, 200),
+    (241, 244, 247, 195): (46, 52, 60, 225),
+    (246, 251, 255, 245): (36, 43, 51, 246),
+    (238, 243, 250, 255): (40, 46, 54, 250),
+    (176, 202, 227, 210): (96, 124, 158, 180),
+    (165, 194, 227, 170): (92, 120, 156, 150),
+    (138, 181, 227, 205): (74, 108, 150, 190),
+    (216, 235, 255, 224): (58, 78, 104, 220),
+    (216, 235, 255, 165): (48, 66, 90, 180),
+    (127, 178, 229, 145): (96, 148, 210, 150),
+    (127, 178, 229, 80): (80, 130, 190, 96),
+    (255, 255, 255, 235): (255, 255, 255, 44),
+    (255, 255, 255, 225): (255, 255, 255, 40),
+    (255, 255, 255, 230): (255, 255, 255, 42),
+    (255, 255, 255, 249): (255, 255, 255, 46),
+    (255, 255, 255, 178): (255, 255, 255, 34),
+    (255, 255, 255, 195): (255, 255, 255, 36),
+    (255, 255, 255, 200): (255, 255, 255, 36),
+    (255, 255, 255, 150): (255, 255, 255, 28),
+    (255, 255, 255, 125): (255, 255, 255, 24),
+    (255, 255, 255, 120): (255, 255, 255, 24),
+    (255, 255, 255, 95): (255, 255, 255, 20),
+    (255, 255, 255, 75): (255, 255, 255, 18),
+    (255, 255, 255, 65): (255, 255, 255, 16),
+    (255, 255, 255, 50): (255, 255, 255, 14),
+    (255, 255, 255, 48): (255, 255, 255, 14),
+    (255, 255, 255, 35): (255, 255, 255, 12),
+    (255, 255, 255, 26): (255, 255, 255, 10),
+    # ── 视图选中 / 悬停（列表）───────────────────────────────
+    (248, 252, 255, 175): (255, 255, 255, 20),
+    (214, 232, 251, 232): (44, 58, 76, 230),
+    (211, 220, 230, 125): (255, 255, 255, 26),
+    (206, 216, 229, 155): (58, 72, 92, 200),
+    (151, 187, 225, 180): (94, 132, 180, 160),
+    (252, 253, 255, 208): (44, 50, 58, 232),
+    (238, 242, 246, 130): (255, 255, 255, 22),
+    (221, 227, 233, 140): (255, 255, 255, 24),
+    (159, 172, 188, 100): (120, 138, 160, 90),
+    (117, 132, 150, 185): (110, 128, 150, 190),
+    (100, 118, 139, 225): (96, 114, 136, 230),
+    (126, 143, 160, 95): (150, 166, 184, 70),
+    (126, 143, 160, 140): (160, 176, 194, 110),
+    (204, 85, 95, 190): (198, 74, 84, 200),
+    (198, 80, 90, 145): (204, 84, 94, 160),
+    (244, 250, 255, 211): (40, 46, 54, 232),
+    (226, 240, 255, 222): (36, 50, 68, 226),
+    (145, 184, 224, 165): (86, 122, 164, 150),
+    (117, 153, 190, 92): (255, 255, 255, 18),
+    (62, 118, 170, 240): (86, 148, 208, 240),
+    # ── 不挂在控件上的两处：亚克力着色 / 壁纸预览衬底 ─────────
+    # 亚克力 tint 是塞给 DWM 的值（`apply_acrylic`）。浅色档几乎是全透明的暖白，
+    # 深色档必须换成压暗的冷黑——照抄浅色档的话，深色界面背后会透出一片发亮的壁纸。
+    (242, 243, 245, 16): (20, 23, 28, 48),
+    # 壁纸预览那张圆角卡片的衬底（`WallpaperCanvas.paintEvent`）。
+    # 不能交给"冷色降亮度"的规则回退：那是给描边用的，225/230/236 落进去会算出
+    # 101/115/132 这种中调蓝灰，压在深色设置窗里依然发亮。
+    (225, 230, 236, 255): (24, 27, 32, 255),
+}
+
+# 浅色档的文本色（与 desktop_typography 同源）与深色档对应值。
+# 这张表同时是 `css()`（样式表里的 #rrggbb）与 `color("#rrggbb")` 的查表依据，
+# 所以**凡是"字符串取色"用到的浅色字面量都要登记在这里**；漏一个，
+# 那个控件在深色档就会保持浅色（语法高亮与上下文环的状态色就栽过这个跟头）。
+_TEXT_DARK = {
+    LIGHT_INK: DARK_INK,
+    LIGHT_MUTED: DARK_MUTED,
+    LIGHT_ERROR: DARK_ERROR,
+    "#e0602c": "#ff9256",
+    "#17364f": "#e8eef5",
+    "#243950": "#e8eef5",
+    "#173b5e": "#dbe7f4",
+    "#303941": "#dfe6ee",
+    "#438bd8": "#6aa9e6",
+    "#47637c": "#b6c6d6",
+    # 侧栏小节标题「项目 / 最近」：浅色档比 muted 更深（压在有壁纸的纱幕上），
+    # 深色档相应比 MUTED 更亮。漏登记就会在深色档静默保持浅色。
+    "#38454f": "#b6c6d6",
+    "#526b82": "#b3c3d3",
+    "#2d5277": "#bcd2e8",
+    "#606b76": "#9aa4b0",
+    "#aeb8c5": "#5c646e",
+    "#2f7d43": "#6fc98b",
+    "#ffffff": "#f2f5f9",
+    # 纯黑在小标题/正文里是"最重的墨色"，深色档必须翻成浅色，否则直接隐形。
+    "#000000": "#f2f6fb",
+    # ── 代码块语法高亮（浅色是 VS Code Light，深色换 One Dark）────────
+    # 浅色档的紫/深橙/棕在深色卡片上对比度只有 1.6~2.6，基本读不出来。
+    "#a626a4": "#c678dd",   # 关键字
+    "#c18401": "#e5c07b",   # 类型 / 类名
+    "#4078f2": "#61afef",   # 方法调用
+    "#986801": "#d19a66",   # 数字
+    "#50a14f": "#98c379",   # 字符串
+    "#9da5b4": "#7f848e",   # 注释
+    # ── 上下文环的状态色（压力 <80% / 80~100% / ≥100%）────────────
+    "#6c85cc": "#93ace8",
+    "#c78a3b": "#e0a95e",
+    # ── 发送按钮与输入框 ────────────────────────────────────────
+    "#2874e5": "#4f93f0",
+    "#3b82f6": "#5b9bf7",
+    "#d3dae3": "#5b6570",
+    "#23456a": "#dbe7f4",
+    "#aeb2b8": "#7e868f",
+    # ── 组件描边 ───────────────────────────────────────────────
+    "#82909d": "#a9b6c2",
+    # ── 顶部不透明栏 ─────────────────────────────────────────────
+    # 顶栏是浅底实体条，其上的字/图标都是"深墨压浅底"。**必须逐条登记**：
+    # 这些近黑字面量若交给规则回退，会走"近黑 → 保留"，在深色档仍是黑的、
+    # 压在深色栏底上直接隐形（会话标题就栽过这个跟头）。
+    "#1f1f1f": "#e8ecf1",
+    "#23272c": "#dfe5eb",
+    "#333b44": "#c6ced7",
+    "#4c5560": "#9aa5b1",
+    "#b0b4b9": "#616a75",
+    "#4b525a": "#8b95a1",
+    "#2568dd": "#6fa5f2",
+}
+# CSS 里出现的浅色档三元组 → 深色档（表驱动，避免逐行改样式表）。
+_SURFACE_DARK = {
+    (255, 255, 255): (36, 42, 49),
+    (244, 250, 255): (40, 46, 54),
+    (226, 240, 255): (36, 50, 68),
+    (145, 184, 224): (86, 122, 164),
+    (221, 227, 233): (52, 58, 66),
+    (238, 242, 246): (44, 49, 57),
+    (248, 252, 255): (44, 50, 58),
+    (214, 232, 251): (44, 58, 76),
+    (206, 216, 229): (58, 72, 92),
+    (211, 220, 230): (52, 62, 78),
+    (151, 187, 225): (94, 132, 180),
+    (126, 143, 160): (150, 166, 184),
+    (117, 132, 150): (110, 128, 150),
+    (100, 118, 139): (96, 114, 136),
+    (159, 172, 188): (120, 138, 160),
+    (204, 85, 95): (198, 74, 84),
+    (230, 237, 242): (44, 49, 57),
+    (150, 175, 200): (96, 124, 158),
+    (105, 120, 135): (255, 255, 255),
+    # 顶栏（浅底 → 深底）。注意"栏底 / 下边框 / 悬停块"三者必须各自不同档，
+    # 否则深色档里边框和悬停都退化成同一个颜色、等于没有。
+    (250, 250, 250): (36, 42, 49),      # 栏底
+    (236, 237, 239): (56, 63, 72),      # 下边框（比栏底亮一档）
+    (236, 238, 241): (47, 54, 63),      # 图标按钮悬停块
+    (240, 242, 244): (47, 54, 63),      # 胶囊悬停块
+    (217, 220, 224): (98, 110, 125),    # 胶囊描边
+    (173, 181, 191): (130, 142, 160),
+    (251, 231, 240): (58, 40, 52),      # Spark 徽标底
+}
+
+_RGBA = re.compile(r"rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*(?:,\s*(\d{1,3})\s*)?\)")
+_HEX = re.compile(r"#([0-9a-fA-F]{6})\b")
+
+# 深色档已经产出的颜色（**只取映射结果，不含浅色档的键**），用来让
+# `color()` / `css()` 幂等：同一个字符串被套两层（比如重复 apply）不会再被映射一次。
+# 把键也算进来是错的——那样浅色档的输入会被当成"已经是深色"而原样放行。
+_DARK_RESULTS = set(_EXPLICIT.values())
+_DARK_HEX = {value.lower().lstrip("#") for value in _TEXT_DARK.values()} | {
+    f"{r:02x}{g:02x}{b:02x}" for (r, g, b) in _SURFACE_DARK.values()
+}
+
+# 权限档位的高亮色：浅色是暖橙，深色提亮一档，免得压在深底上发暗。
+_ACCENT = {LIGHT: "#e0602c", DARK: "#f1d451"}
+
+_dark = False
+
+
+def accent() -> str:
+    """高风险"完全访问"档的高亮色（唯一允许出现橙色的地方）。"""
+    return _ACCENT[DARK if _dark else LIGHT]
+
+
+def resolve(name: str, *, app=None) -> str:
+    """把「跟随系统」解析成具体档位；暂时读不到时保留当前档位。"""
+    if name in {LIGHT, DARK}:
+        return name
+    try:
+        from PySide6.QtCore import Qt
+
+        application = app
+        if application is None:
+            from PySide6.QtWidgets import QApplication
+
+            application = QApplication.instance()
+        if application is not None:
+            scheme = application.styleHints().colorScheme()
+            if scheme == Qt.ColorScheme.Dark:
+                return DARK
+            if scheme == Qt.ColorScheme.Light:
+                return LIGHT
+    except Exception:
+        pass
+    return current()
+
+
+def set_theme(name: str, *, app=None) -> str:
+    """切换主题并把文本色同步给 typography；返回真正生效的档位。"""
+    global _dark
+    chosen = resolve(name, app=app)
+    _dark = chosen == DARK
+    from . import desktop_typography
+
+    desktop_typography.set_dark(_dark)
+    return chosen
+
+
+def system_scheme_changed(app=None):
+    """系统配色变化的信号；拿不到这个信号就返回 ``None``。
+
+    ``resolve()`` 是"被问才读一次"的接口——系统在应用运行期间切深浅色时，它自己
+    不会知道，所以「跟随系统」必须额外挂这个监听，否则就只是"启动时读一次"。
+
+    ``QStyleHints.colorSchemeChanged``（Qt 6.5+）在部分版本 / 平台上不存在，
+    这时返回 ``None``，调用方静默退化回旧行为。
+    """
+    if app is None:
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance()
+    if app is None:
+        return None
+    try:
+        return app.styleHints().colorSchemeChanged
+    except (AttributeError, RuntimeError):
+        return None
+
+
+def is_dark() -> bool:
+    return _dark
+
+
+def current() -> str:
+    return DARK if _dark else LIGHT
+
+
+@contextmanager
+def light_surface():
+    """在深色档里把取色**临时**当浅色档用——"白色岛"。
+
+    composer 那张卡是恒白的（它不跟主题翻档，见 `LiquidPanel` 的 composer 分支），
+    可它的子控件全都走 `theme.color(typography.INK)` / `accent()` 取色。白底上再取
+    深色档的浅色墨就是白底白字，所以这些子控件必须在**绘制期间**按浅色档取色。
+
+    给每个子控件单独写一份浅色分支既啰嗦又必然漏（选择器、圆环、附件芯片是三处
+    不同的绘制路径），所以这里反过来压模块级的 `_dark`：`color()` / `css()` /
+    `_literal_color()` / `accent()` / `is_dark()` 读的都是它，整棵子树一起翻档。
+
+    两条使用约束：
+
+    * **只包住一次绘制**（`paintEvent` 里），别跨事件循环持有——它是全局状态，
+      持有期间任何其它重绘都会跟着变浅色；
+    * `typography.INK / MUTED / ERROR` 是另外一份副本（`set_dark()` 直接改写模块
+      属性），所以一起翻、一起还原。
+
+    浅色档下是空操作（嵌套也安全：还原的是进入前的值）。
+    """
+    global _dark
+    previous = _dark
+    if not previous:
+        yield
+        return
+    from . import desktop_typography
+
+    _dark = False
+    desktop_typography.set_dark(False)
+    try:
+        yield
+    finally:
+        _dark = previous
+        desktop_typography.set_dark(previous)
+
+
+def _map(r: int, g: int, b: int, a: int) -> tuple[int, int, int, int]:
+    """浅色字面量 → 深色字面量。显式表优先，其余按规则回退。"""
+    if (r, g, b, a) in _DARK_RESULTS:
+        # 已经是深色档的值：原样返回，保证重复映射不会二次变暗。
+        return (r, g, b, a)
+    override = _EXPLICIT.get((r, g, b, a))
+    if override is not None:
+        return override
+    if r >= 235 and g >= 235 and b >= 235:
+        # 近白：不透明的是"实体面"，半透明的是"叠上去的高光"。
+        if a >= 200:
+            return (36, 42, 49, a)
+        return (255, 255, 255, max(6, round(a * 0.30)))
+    if r <= 60 and g <= 60 and b <= 60:
+        # 近黑的多半是投影/遮罩，两种主题下都成立。
+        return (r, g, b, a)
+    if b > r and b > g:
+        # 冷色描边：降亮度、压一点透明度，免得在深底上发荧光。
+        return (round(r * 0.45), round(g * 0.50), round(b * 0.56), round(a * 0.85))
+    factor = (0.42, 0.45, 0.48)
+    return (round(r * factor[0]), round(g * factor[1]), round(b * factor[2]), a)
+
+
+def color(*args) -> QColor:
+    """绘制代码的统一取色入口：分量走规则映射，字符串走查表。
+
+    两条路径的口径不同，是刻意的：分量形式（`color(238, 243, 250)`）多半是
+    面板/玻璃/描边这类"层叠色"，规则回退能给出合理结果；字符串形式
+    （`color("#a626a4")`、`color("white")`）是**具名语义色**——语法高亮、
+    状态色、图标色——必须精确匹配，绝不能交给规则回退。否则 `color("white")`
+    会被"近白即实体面"的规则翻成深灰，发送按钮上的白色图标就没了。
+    """
+    if len(args) == 1 and isinstance(args[0], str):
+        return _literal_color(args[0])
+    if not _dark:
+        return QColor(*args)
+    values = list(args)
+    if len(values) == 3:
+        values.append(255)
+    r, g, b, a = (int(value) for value in values[:4])
+    return QColor(*_map(r, g, b, a))
+
+
+def _literal_color(text: str) -> QColor:
+    """字符串取色：浅色档原样返回；深色档在 `_TEXT_DARK` / `_SURFACE_DARK` 里精确查表。
+
+    查不到的一律原样返回（含 `#rrggbb` 之外的具名色）。这不是偷懒：调用方写死
+    某个字符串时，往往已经确定它在两种主题下都成立（深色提示气泡、"跟随但不改"
+    的品牌色），替它做主比放过更容易出事。
+    """
+    literal = QColor(text)
+    if not _dark or not literal.isValid():
+        return literal
+    r, g, b = literal.red(), literal.green(), literal.blue()
+    mapped = _TEXT_DARK.get("#{:02x}{:02x}{:02x}".format(r, g, b))
+    if mapped is None:
+        surface = _SURFACE_DARK.get((r, g, b))
+        mapped = "#{:02x}{:02x}{:02x}".format(*surface) if surface is not None else None
+    if mapped is None:
+        return literal
+    result = QColor(mapped)
+    # 带透明度的字面量（`rgba` 那类）只翻色相，alpha 是调用方自己调的。
+    result.setAlpha(literal.alpha())
+    return result
+
+
+def css(text: str) -> str:
+    """样式表字符串的主题化：`rgba()` 与 `#rrggbb` 都过一遍调色板。"""
+    if not _dark:
+        return text
+
+    def rgba(match: re.Match) -> str:
+        r, g, b = (int(match.group(i)) for i in (1, 2, 3))
+        a = int(match.group(4)) if match.group(4) is not None else 255
+        nr, ng, nb, na = _map(r, g, b, a)
+        return f"rgb({nr},{ng},{nb})" if na >= 255 else f"rgba({nr},{ng},{nb},{na})"
+
+    def hexcode(match: re.Match) -> str:
+        raw = match.group(1)
+        lower = "#" + raw.lower()
+        if lower in _TEXT_DARK:
+            return _TEXT_DARK[lower]
+        if raw.lower() in _DARK_HEX:
+            # 已经是深色档的值：原样返回（幂等）。
+            return lower
+        r, g, b = (int(raw[i:i + 2], 16) for i in (0, 2, 4))
+        nr, ng, nb = _SURFACE_DARK.get((r, g, b)) or _map(r, g, b, 255)[:3]
+        return f"#{nr:02x}{ng:02x}{nb:02x}"
+
+    return _HEX.sub(hexcode, _RGBA.sub(rgba, text))
+
+
+# 样式表「模板」存在控件的动态属性上：主题切换时只要遍历一遍控件树，
+# 把模板重新过一遍调色板即可。用属性而不是全局列表，是因为属性的寿命
+# 跟着控件走——控件销毁就自然消失，不会留下一堆悬空的强引用。
+STYLE_TEMPLATE_PROPERTY = "_codepulseThemeStyle"
+
+
+def style_widget(widget, text: str, *, light: bool = False) -> None:
+    """给控件设样式表，同时记住模板，供主题切换时整批重设。
+
+    `text` 必须是**浅色档的字面量**；套深色档发生在 `css()` 里，只做一次。
+    `light=True` 用于恒白弹层；模板在主题切换时保持原色。
+    """
+    widget.setProperty(STYLE_TEMPLATE_PROPERTY, text)
+    widget.setProperty("_codepulseLightSurface", light)
+    widget.setStyleSheet(text if light else css(text))
+
+
+def refresh_widgets(root=None) -> None:
+    """主题切换后重算所有登记过的样式表，并让绘制型控件重新上色。"""
+    from PySide6.QtWidgets import QApplication, QWidget
+
+    widgets = QApplication.allWidgets() if root is None else [root, *root.findChildren(QWidget)]
+    for widget in widgets:
+        template = widget.property(STYLE_TEMPLATE_PROPERTY)
+        if template:
+            widget.setStyleSheet(template if widget.property("_codepulseLightSurface") else css(template))
+        widget.update()
+
+
+__all__ = [
+    "DARK", "DEFAULT_THEME", "LIGHT", "SYSTEM", "THEME_CHOICES",
+    "accent", "color", "css", "current", "is_dark", "refresh_widgets",
+    "resolve", "set_theme", "style_widget", "system_scheme_changed",
+]

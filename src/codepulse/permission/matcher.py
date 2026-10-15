@@ -1,0 +1,134 @@
+"""四种匹配类型，权限规则与 Hook 条件共用同一套语义。
+
+显式匹配类型由规则串前缀决定，不带前缀则沿用单一通配：
+
+    =value   整串精确相等
+    ~regex   正则（search 语义，加载期编译并缓存）
+    !inner   对内层 matcher 取反，可嵌套（!=value / !~regex / !glob）
+    value    缺省 glob，沿用 wildcard / match_path 语义
+
+glob 又分两种场景：Bash / glob / grep 这类「命令串」字段走整串 fnmatch，
+文件路径走段感知匹配（`*` 不跨 `/`，`**/` 可跨多层目录）。Hook 条件里的
+字段都是 payload 值，统一按路径语义处理（见 hook.matcher）。
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import os
+import re
+from dataclasses import dataclass
+from typing import Protocol
+
+
+class Matcher(Protocol):
+    """规则匹配的统一接口；四种实现：Exact / Glob / Regex / Not。"""
+
+    def match(self, value: str) -> bool: ...
+
+    def __str__(self) -> str: ...
+
+
+def match_command(pattern: str, value: str) -> bool:
+    """整串通配：命令串不区分目录层级，`*` 可以跨空格和斜杠。"""
+    return fnmatch.fnmatchcase(value, pattern)
+
+
+def match_path(pattern: str, value: str) -> bool:
+    """段感知 glob：`*` 不跨 `/`，`**/` 匹配任意层级目录。"""
+    pattern = pattern.replace("\\", "/")
+    value = value.replace("\\", "/")
+    expression = ""
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "*":
+            if index + 1 < len(pattern) and pattern[index + 1] == "*":
+                if index + 2 < len(pattern) and pattern[index + 2] == "/":
+                    expression += "(?:.*/)?"
+                    index += 3
+                    continue
+                expression += ".*"
+                index += 2
+                continue
+            expression += "[^/]*"
+        elif char == "?":
+            expression += "[^/]"
+        else:
+            expression += re.escape(char)
+        index += 1
+    return re.fullmatch(expression, value, re.I if os.name == "nt" else 0) is not None
+
+
+@dataclass(frozen=True)
+class ExactMatcher:
+    value: str
+
+    def match(self, value: str) -> bool:
+        return value == self.value
+
+    def __str__(self) -> str:
+        return f"={self.value}"
+
+
+@dataclass(frozen=True)
+class GlobMatcher:
+    pattern: str
+    is_command: bool = False
+
+    def match(self, value: str) -> bool:
+        return match_command(self.pattern, value) if self.is_command else match_path(self.pattern, value)
+
+    def __str__(self) -> str:
+        return self.pattern
+
+
+@dataclass(frozen=True)
+class RegexMatcher:
+    source: str
+    compiled: re.Pattern[str]
+
+    def match(self, value: str) -> bool:
+        return self.compiled.search(value) is not None
+
+    def __str__(self) -> str:
+        return f"~{self.source}"
+
+
+@dataclass(frozen=True)
+class NotMatcher:
+    inner: Matcher
+
+    def match(self, value: str) -> bool:
+        return not self.inner.match(value)
+
+    def __str__(self) -> str:
+        return f"!{self.inner}"
+
+
+def compile_matcher(pattern: str, *, is_command: bool = False) -> Matcher:
+    """解析单条匹配描述串；非法写法抛 ValueError，由调用方报到 stderr。"""
+    if not pattern:
+        raise ValueError("empty matcher pattern")
+    head, rest = pattern[0], pattern[1:]
+    if head == "=":
+        return ExactMatcher(rest)
+    if head == "~":
+        try:
+            return RegexMatcher(rest, re.compile(rest))
+        except re.error as exc:
+            raise ValueError(f"invalid regex {rest!r}: {exc}") from exc
+    if head == "!":
+        return NotMatcher(compile_matcher(rest, is_command=is_command))
+    return GlobMatcher(pattern, is_command)
+
+
+def matcher_any(matcher: Matcher, values: list[str]) -> bool:
+    """候选形式（原始值 / 解析后绝对路径 / 项目内相对路径）任一命中即算命中。
+
+    `not` 对整个候选集合取反：只有所有候选形式都不命中内层 matcher 时才算命中。
+    逐候选取反会让同一个文件因为「相对路径不匹配」而自我命中反向规则。
+    """
+    if isinstance(matcher, NotMatcher):
+        return not matcher_any(matcher.inner, values)
+    return any(matcher.match(value) for value in values)

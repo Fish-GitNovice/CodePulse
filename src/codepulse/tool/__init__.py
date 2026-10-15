@@ -1,0 +1,120 @@
+"""注册中心：内置工具的启用/禁用、超时和错误兜底。"""
+from __future__ import annotations
+
+import asyncio
+from copy import deepcopy
+from pathlib import Path
+from typing import Any
+
+from ..permission.sandbox import PathSandbox
+from .base import BaseTool, DEFAULT_TIMEOUT, Result, Tool
+from .bash import Bash
+from .ctx import cwd_from_ctx, resolve_path, with_cwd
+from .files import EditFile, ReadFile, WriteFile
+from .images import ReadImage
+from .install_skill import InstallSkillTool
+from .load_skill import LoadSkillTool
+from .search import Glob, Grep
+from .skill_tool import SkillTool
+
+__all__ = ["BaseTool", "DEFAULT_TIMEOUT", "InstallSkillTool", "LoadSkillTool", "Result", "SkillTool", "Tool", "Registry", "cwd_from_ctx", "new_default_registry", "resolve_path", "with_cwd"]
+
+
+class Registry:
+    def __init__(self, cwd: Path | str | None = None, sandbox: PathSandbox | None = None) -> None:
+        self.cwd = Path(cwd or Path.cwd()).resolve()
+        self.sandbox = sandbox if sandbox is not None else PathSandbox(self.cwd)
+        self._tools: dict[str, Tool] = {}
+        self._disabled: set[str] = set()
+
+    def register(self, tool: Tool) -> None:
+        if tool.name in self._tools:
+            raise ValueError(f"工具已经注册：{tool.name}")
+        self._tools[tool.name] = tool
+
+    def register_skill_tool(self, tool: Tool) -> None:
+        """Only the same Skill may replace its own specialized implementation."""
+        existing = self._tools.get(tool.name)
+        if existing is not None:
+            same_skill = (
+                isinstance(existing, SkillTool) and isinstance(tool, SkillTool)
+                and Path(existing.spec.base_dir).resolve() == Path(tool.spec.base_dir).resolve()
+            )
+            same_system = type(existing) is type(tool) and isinstance(tool, (LoadSkillTool, InstallSkillTool))
+            if not same_skill and not same_system:
+                raise ValueError(f"工具名称已被其他工具占用：{tool.name}")
+        self._tools[tool.name] = tool
+
+    def get(self, name: str) -> Tool | None:
+        return None if name in self._disabled else self._tools.get(name)
+
+    def count(self) -> int:
+        """Number of available tools, including connected MCP tools."""
+        return len(self._tools) - len(self._disabled)
+
+    def is_read_only(self, name: str) -> bool:
+        """Return whether a registered and enabled tool is safe to batch."""
+        tool = self.get(name)
+        return bool(tool is not None and getattr(tool, "read_only", False))
+
+    def external_permission_tools(self) -> dict[str, bool]:
+        """Return metadata for tools whose permission policy is external."""
+        return {
+            name: bool(getattr(tool, "read_only", False))
+            for name, tool in self._tools.items()
+            if name.startswith("mcp__")
+        }
+
+    def enable(self, name: str) -> None:
+        if name not in self._tools:
+            raise KeyError(name)
+        self._disabled.discard(name)
+
+    def disable(self, name: str) -> None:
+        if name not in self._tools:
+            raise KeyError(name)
+        self._disabled.add(name)
+
+    def definitions(self, *, read_only_only: bool = False) -> list[dict[str, Any]]:
+        return [
+            {"name": tool.name, "description": tool.description, "input_schema": deepcopy(tool.parameters)}
+            for tool in self._tools.values()
+            if tool.name not in self._disabled
+            and (not read_only_only or getattr(tool, "read_only", False))
+        ]
+
+    def definitions_filtered(self, allowed: list[str], *, read_only_only: bool = False) -> list[dict[str, Any]]:
+        """按 allowedTools 白名单过滤；系统工具（如 load_skill）永远可见，
+        这是 Skill 嵌套调用的通道。空白名单只保留系统工具。"""
+        allow = set(allowed)
+        return [
+            definition
+            for definition in self.definitions(read_only_only=read_only_only)
+            if str(definition["name"]) in allow or self.is_system_tool(str(definition["name"]))
+        ]
+
+    def is_system_tool(self, name: str) -> bool:
+        tool = self._tools.get(name)
+        return bool(tool is not None and getattr(tool, "is_system", False))
+
+    async def execute(self, name: str, args: str | dict[str, Any], timeout: float | None = None) -> Result:
+        tool = self.get(name)
+        if tool is None:
+            return Result(f"工具未注册或已禁用：{name}", True, "unknown_tool")
+        # 每个工具可以声明自己的超时：Agent 工具要等子 Agent 跑完（上限 120 秒
+        # 才切后台），30 秒的默认值会把它误杀。
+        limit = timeout if timeout is not None else float(getattr(tool, "timeout", DEFAULT_TIMEOUT))
+        try:
+            return await asyncio.wait_for(tool.execute(args), limit)
+        except TimeoutError:
+            return Result(f"工具 {name} 执行超过 {limit:g} 秒，已超时", True, "timeout")
+        except Exception as exc:
+            return Result(f"{type(exc).__name__}: {exc}", True, "execution_error")
+
+
+def new_default_registry(cwd: Path | str | None = None, sandbox: PathSandbox | None = None) -> Registry:
+    root = Path(cwd or Path.cwd()).resolve()
+    registry = Registry(root, sandbox)
+    for cls in (ReadFile, ReadImage, WriteFile, EditFile, Bash, Glob, Grep):
+        registry.register(cls(root, sandbox=registry.sandbox))
+    return registry

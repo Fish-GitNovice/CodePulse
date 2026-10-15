@@ -1,0 +1,375 @@
+"""Worktree 生命周期管理。
+
+一个 Worktree 从生到死要经过创建、进入、退出、删除四个阶段，Manager 负责把它们
+串起来并保证并发安全（`asyncio.Lock` 保护 `active` 映射与状态变更）。
+
+两个设计要点值得先说明：
+
+* **进入 Worktree 不改进程 cwd**。进程级 cwd 是全局可变状态，后台子 Agent、并发
+  工具调用都会撞上「谁先 chdir」的时序问题。这里的做法是把 Worktree 路径记进
+  `WorktreeSession`，工具调用自己从 ctx 取——`os.chdir` 只在退出时做一次兜底。
+* **删除前必须确认没有价值**。未提交修改、本地多于 base 的 commit 一律拒绝删除；
+  git 命令出错时按「有变更」处理（fail-closed）。LLM 一个错误的 remove 调用不该
+  抹掉子 Agent 几个小时的工作。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import re
+import secrets
+import shutil
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum
+from pathlib import Path
+
+from .git import git_toplevel, has_unpushed_commits, has_worktree_changes, resolve_head_sha_from_fs, run_git
+from .session import WorktreeSession, load_session, save_session
+from .setup import DEFAULT_SYMLINK_DIRS, perform_post_creation_setup, warn
+from .slug import flat_slug, is_ephemeral, unflat_slug, validate_slug
+from ..memory.manager import atomic_write
+
+WORKTREE_DIRNAME = ".codepulse/worktrees"
+SESSION_FILENAME = ".codepulse/worktree_session.json"
+BRANCH_PREFIX = "worktree-"
+# `git worktree remove` 与 `git branch -D` 之间要留一点时间：太紧会因为 git 的
+# lockfile 还没释放而失败。
+REMOVE_DELAY_SECONDS = 0.1
+DEFAULT_STALE_HOURS = 24
+
+
+class ExitAction(str, Enum):
+    KEEP = "keep"
+    REMOVE = "remove"
+
+
+@dataclass
+class ExitOptions:
+    discard_changes: bool = False
+
+
+@dataclass
+class ExitReport:
+    removed: bool
+    path: str
+    branch: str
+
+
+@dataclass
+class AutoCleanupReport:
+    kept: bool
+    path: str = ""
+    branch: str = ""
+
+
+class WorktreeHasChangesError(RuntimeError):
+    """Worktree 有未提交修改或本地多于 base 的 commit，拒绝删除。"""
+
+
+@dataclass
+class Worktree:
+    name: str
+    path: str
+    branch: str
+    based_on: str
+    head_commit: str
+    created: datetime = field(default_factory=datetime.now)
+    manual: bool = False
+
+
+class Manager:
+    """一个仓库的 Worktree 管理器；同一时刻只服务一个 codepulse 进程。"""
+
+    def __init__(
+        self,
+        repo_root: str | Path,
+        *,
+        symlink_dirs: tuple[str, ...] | list[str] = DEFAULT_SYMLINK_DIRS,
+        user_dir: str | Path | None = None,
+    ) -> None:
+        self.repo_root = str(Path(repo_root).resolve())
+        top = git_toplevel(self.repo_root)
+        if top is None or os.path.normcase(str(Path(top).resolve())) != os.path.normcase(self.repo_root):
+            raise ValueError(f"不是 git 仓库根目录，无法启用 Worktree 隔离：{self.repo_root}")
+        self.worktree_dir = Path(self.repo_root) / WORKTREE_DIRNAME
+        self.session_file = Path(self.repo_root) / SESSION_FILENAME
+        self.metadata_dir = Path(self.repo_root) / ".codepulse" / "worktree_metadata"
+        self.symlink_dirs = tuple(symlink_dirs)
+        self.lock = asyncio.Lock()
+        self.active: dict[str, Worktree] = {}
+        self._session: WorktreeSession | None = None
+        self.worktree_dir.mkdir(parents=True, exist_ok=True)
+        self._load_session()
+        self._scan_existing()
+
+    # ── 查询 ──────────────────────────────────────────────────
+
+    def list(self) -> list[Worktree]:
+        return sorted(self.active.values(), key=lambda item: item.name)
+
+    def get(self, name: str) -> Worktree | None:
+        return self.active.get(name)
+
+    def current_session(self) -> WorktreeSession | None:
+        return self._session
+
+    # ── 创建 ──────────────────────────────────────────────────
+
+    async def create(self, name: str, base_ref: str = "HEAD", manual: bool = False) -> Worktree:
+        """创建（或快速恢复）一个 Worktree。
+
+        目录已经存在时走快速恢复：只读文件系统还原 HEAD，不启动任何 git 子进程。
+        """
+        validate_slug(name)
+        flat = flat_slug(name)
+        wt_path = self.worktree_dir / flat
+        branch = f"{BRANCH_PREFIX}{flat}"
+        async with self.lock:
+            if name in self.active:
+                raise ValueError(f"Worktree 已存在：{name}")
+            recovered = resolve_head_sha_from_fs(wt_path)
+            if recovered is not None:
+                worktree = self._recover_worktree(name, wt_path)
+                self.active[name] = worktree
+                return worktree
+            try:
+                # -B 而不是 -b：上次残留的孤儿分支不会让创建失败。
+                await run_git(self.repo_root, "worktree", "add", "-B", branch, str(wt_path), base_ref)
+            except RuntimeError:
+                shutil.rmtree(wt_path, ignore_errors=True)
+                raise
+            await perform_post_creation_setup(self.repo_root, wt_path, self.symlink_dirs)
+            head = await run_git(wt_path, "rev-parse", "HEAD")
+            worktree = Worktree(name=name, path=str(wt_path), branch=branch, based_on=base_ref, head_commit=head, manual=manual)
+            self._save_metadata(worktree)
+            self.active[name] = worktree
+            return worktree
+
+    # ── 进入与退出 ────────────────────────────────────────────
+
+    async def enter(self, name: str) -> WorktreeSession:
+        """进入 Worktree：只记会话状态，**不改进程 cwd**。"""
+        async with self.lock:
+            worktree = self.active.get(name)
+            if worktree is None:
+                raise ValueError(f"没有这个 Worktree：{name}")
+            session = WorktreeSession(
+                original_cwd=str(Path.cwd()),
+                worktree_path=worktree.path,
+                worktree_name=name,
+                original_branch=await self._git_or_empty("rev-parse", "--abbrev-ref", "HEAD"),
+                original_head_commit=await self._git_or_empty("rev-parse", "HEAD"),
+                session_id=secrets.token_hex(8),
+            )
+            self._session = session
+            save_session(self.session_file, session)
+            return session
+
+    async def exit(self, name: str, action: ExitAction = ExitAction.KEEP, opts: ExitOptions | None = None) -> ExitReport:
+        """退出当前 Worktree 会话，可选删除。"""
+        options = opts or ExitOptions()
+        async with self.lock:
+            worktree = self.active.get(name)
+            if worktree is None:
+                raise ValueError(f"没有这个 Worktree：{name}")
+            session = self._session
+            if session is None or session.worktree_name != name:
+                raise ValueError(f"当前没有进入 {name}，只能退出当前 Worktree 会话")
+            if action is ExitAction.REMOVE and not options.discard_changes:
+                if await has_worktree_changes(worktree.path, worktree.head_commit):
+                    raise WorktreeHasChangesError(
+                        f"Worktree {name} 有未提交修改或新增 commit；确认要丢弃请显式指定 --discard"
+                    )
+            # 兜底切回原 cwd：session 期间某个 Bash 调用可能残留过 chdir。
+            with contextlib.suppress(OSError):
+                os.chdir(session.original_cwd)
+            self._session = None
+            save_session(self.session_file, None)
+            removed = False
+            if action is ExitAction.REMOVE:
+                await self._remove_path(Path(worktree.path), worktree.branch)
+                self.active.pop(name, None)
+                removed = True
+            return ExitReport(removed=removed, path=worktree.path, branch=worktree.branch)
+
+    async def remove(self, name: str, opts: ExitOptions | None = None) -> None:
+        """删除一个 Worktree；允许删的不是当前会话，但同样受变更保护。"""
+        options = opts or ExitOptions()
+        async with self.lock:
+            worktree = self.active.get(name)
+            if worktree is None:
+                raise ValueError(f"没有这个 Worktree：{name}")
+            if not options.discard_changes and await has_worktree_changes(worktree.path, worktree.head_commit):
+                raise WorktreeHasChangesError(
+                    f"Worktree {name} 有未提交修改或新增 commit；确认要丢弃请显式指定 --discard"
+                )
+            if self._session is not None and self._session.worktree_name == name:
+                with contextlib.suppress(OSError):
+                    os.chdir(self._session.original_cwd)
+                self._session = None
+                save_session(self.session_file, None)
+            await self._remove_path(Path(worktree.path), worktree.branch)
+            self.active.pop(name, None)
+
+    async def auto_cleanup(self, name: str) -> AutoCleanupReport:
+        """子 Agent 跑完后的自动清理：干净就删，有东西就留着让主 Agent review。"""
+        worktree = self.active.get(name)
+        if worktree is None:
+            return AutoCleanupReport(kept=False)
+        if worktree.manual:
+            return AutoCleanupReport(kept=True, path=worktree.path, branch=worktree.branch)
+        if await has_worktree_changes(worktree.path, worktree.head_commit):
+            return AutoCleanupReport(kept=True, path=worktree.path, branch=worktree.branch)
+        try:
+            await self.remove(name)
+        except WorktreeHasChangesError:
+            return AutoCleanupReport(kept=True, path=worktree.path, branch=worktree.branch)
+        return AutoCleanupReport(kept=False)
+
+    # ── 过期清理 ──────────────────────────────────────────────
+
+    async def sweep_stale(self, cutoff: datetime) -> list[str]:
+        """清理过期的临时 Worktree，三层过滤 + fail-closed 变更检查。
+
+        只认 `agent-a<7hex>` 这种 SubAgent 临时命名：用户手动创建的 Worktree 永远
+        不会被自动清理。
+        """
+        removed: list[str] = []
+        if not self.worktree_dir.is_dir():
+            return removed
+        current = Path(self._session.worktree_path) if self._session is not None else None
+        for child in sorted(self.worktree_dir.iterdir()):
+            if not child.is_dir() or not is_ephemeral(child.name):
+                continue
+            if current is not None and child == current:
+                continue
+            try:
+                modified = datetime.fromtimestamp(child.stat().st_mtime)
+            except OSError:
+                continue
+            if modified > cutoff:
+                continue
+            worktree = self.active.get(unflat_slug(child.name))
+            if worktree is None or not worktree.head_commit or worktree.manual:
+                continue
+            if await has_worktree_changes(str(child), worktree.head_commit):
+                continue
+            if await has_unpushed_commits(str(child)):
+                continue
+            try:
+                await self._remove_path(child, f"{BRANCH_PREFIX}{child.name}")
+            except RuntimeError as exc:
+                warn(f"sweep {child.name}: {exc}")
+                continue
+            self.active.pop(unflat_slug(child.name), None)
+            removed.append(child.name)
+        return removed
+
+    # ── 内部 ──────────────────────────────────────────────────
+
+    async def _remove_path(self, path: Path, branch: str) -> None:
+        """底层删除：git worktree remove + 分支删除 + prune 兜底。"""
+        try:
+            await run_git(self.repo_root, "worktree", "remove", "--force", str(path))
+        except RuntimeError as exc:
+            # 目录还在但 git 已经不认它（例如手工删过）——退化成直接删目录。
+            if path.exists():
+                shutil.rmtree(path, ignore_errors=True)
+            warn(f"worktree remove {path.name}: {exc}")
+        await asyncio.sleep(REMOVE_DELAY_SECONDS)
+        if branch:
+            try:
+                await run_git(self.repo_root, "branch", "-D", branch)
+            except RuntimeError as exc:
+                warn(f"branch -D {branch}: {exc}")
+        with contextlib.suppress(RuntimeError):
+            await run_git(self.repo_root, "worktree", "prune")
+        (self.metadata_dir / f"{path.name}.json").unlink(missing_ok=True)
+
+    async def _git_or_empty(self, *args: str) -> str:
+        try:
+            return await run_git(self.repo_root, *args)
+        except RuntimeError:
+            return ""
+
+    def _load_session(self) -> None:
+        try:
+            session = load_session(self.session_file)
+        except ValueError as exc:
+            warn(f"{exc}；已清空会话文件")
+            save_session(self.session_file, None)
+            return
+        if session is None:
+            return
+        if not Path(session.worktree_path).is_dir():
+            warn(f"session worktree gone, cleared: {session.worktree_path}")
+            save_session(self.session_file, None)
+            return
+        self._session = session
+
+    def _scan_existing(self) -> None:
+        """把磁盘上已有的 Worktree 还原进 active（纯文件系统读，不调 git）。"""
+        if not self.worktree_dir.is_dir():
+            return
+        for child in sorted(self.worktree_dir.iterdir()):
+            if not child.is_dir():
+                continue
+            name = unflat_slug(child.name)
+            head = resolve_head_sha_from_fs(child)
+            if head is None:
+                continue
+            self.active.setdefault(
+                name,
+                self._recover_worktree(name, child),
+            )
+
+    def _save_metadata(self, worktree: Worktree) -> None:
+        data = {"name": worktree.name, "branch": worktree.branch, "based_on": worktree.based_on,
+                "head_commit": worktree.head_commit, "manual": worktree.manual,
+                "created": worktree.created.isoformat()}
+        atomic_write(self.metadata_dir / f"{flat_slug(worktree.name)}.json", json.dumps(data))
+
+    def _recover_worktree(self, name: str, path: Path) -> Worktree:
+        # Unknown/legacy baselines are intentionally invalid Git revisions:
+        # has_worktree_changes fails closed rather than comparing HEAD to itself.
+        worktree = Worktree(name, str(path), f"{BRANCH_PREFIX}{path.name}", "", "", manual=True)
+        try:
+            data = json.loads((self.metadata_dir / f"{path.name}.json").read_text(encoding="utf-8"))
+            if data["name"] != name or data["branch"] != worktree.branch:
+                return worktree
+            if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", data["head_commit"]):
+                return worktree
+            if not isinstance(data["manual"], bool) or not isinstance(data["based_on"], str):
+                return worktree
+            worktree.created = datetime.fromisoformat(data["created"])
+            worktree.head_commit, worktree.based_on, worktree.manual = data["head_commit"], data["based_on"], data["manual"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return worktree
+
+
+def random_agent_name() -> str:
+    """SubAgent 临时 Worktree 的名字：`agent-a<7 位 hex>`。"""
+    return f"agent-a{secrets.token_hex(4)[:7]}"
+
+
+__all__ = [
+    "AutoCleanupReport",
+    "BRANCH_PREFIX",
+    "DEFAULT_STALE_HOURS",
+    "ExitAction",
+    "ExitOptions",
+    "ExitReport",
+    "Manager",
+    "REMOVE_DELAY_SECONDS",
+    "SESSION_FILENAME",
+    "WORKTREE_DIRNAME",
+    "Worktree",
+    "WorktreeHasChangesError",
+    "random_agent_name",
+]

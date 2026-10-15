@@ -1,0 +1,176 @@
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+
+from codepulse.config import ProviderConfig
+from codepulse.conversation import Conversation
+from codepulse.llm import StreamEnd, TextDelta, ThinkingDelta, ToolCallComplete, ToolCallStart
+from codepulse.llm.errors import LLMError
+from codepulse.llm.openai_provider import OpenAIProvider
+
+
+class FakeStream:
+    def __init__(self, events):
+        self.events = events
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    def __aiter__(self):
+        return self._events()
+
+    async def _events(self):
+        for event in self.events:
+            yield event
+
+
+class FakeResponses:
+    def __init__(self, stream):
+        self.stream = stream
+        self.kwargs = None
+
+    async def create(self, **kwargs):
+        self.kwargs = kwargs
+        return self.stream
+
+
+def event(kind: str, **fields):
+    return SimpleNamespace(type=kind, **fields)
+
+
+def output_item(item_type: str, **fields):
+    item = SimpleNamespace(type=item_type, **fields)
+    item.model_dump = lambda **kwargs: {"type": item_type, **fields}
+    return item
+
+
+def provider_with(events):
+    cfg = ProviderConfig("test", "openai", "test-key", "gpt-test")
+    provider = OpenAIProvider(cfg)
+    responses = FakeResponses(FakeStream(events))
+    provider._client = SimpleNamespace(responses=responses)
+    return provider, responses
+
+
+def test_responses_tool_events_are_mapped_and_schema_is_sent():
+    asyncio.run(_test_responses_tool_events_are_mapped_and_schema_is_sent())
+
+
+async def _test_responses_tool_events_are_mapped_and_schema_is_sent():
+    item = output_item(
+        "function_call",
+        id="item_1",
+        call_id="call_1",
+        name="read_file",
+        arguments='{"path":"README.md"}',
+    )
+    response = SimpleNamespace(
+        usage=SimpleNamespace(input_tokens=4, output_tokens=3),
+        output=[item],
+    )
+    provider, client = provider_with([
+        event("response.output_item.added", item=item),
+        event("response.function_call_arguments.delta", delta='{"path":"README.md"}', item_id="item_1"),
+        event("response.output_item.done", item=item),
+        event("response.completed", response=response),
+    ])
+
+    conversation = Conversation()
+    conversation.add_user("读取 README")
+    events = [event async for event in provider.stream(conversation, tools=[{
+        "name": "read_file", "description": "read", "input_schema": {"type": "object"}
+    }])]
+
+    assert isinstance(events[0], ToolCallStart)
+    complete = next(item for item in events if isinstance(item, ToolCallComplete))
+    assert complete.arguments == {"path": "README.md"}
+    assert isinstance(events[-1], StreamEnd)
+    assert events[-1].stop_reason == "tool_calls"
+    assert client.kwargs["tools"][0]["type"] == "function"
+    assert client.kwargs["tools"][0]["parameters"] == {"type": "object"}
+
+
+def test_reasoning_summary_requested_and_mapped_when_thinking_on():
+    async def check():
+        response = SimpleNamespace(usage=None, output=[])
+        cfg = ProviderConfig("test", "openai", "test-key", "gpt-test", thinking=True)
+        provider = OpenAIProvider(cfg)
+        responses = FakeResponses(FakeStream([
+            event("response.reasoning_summary_text.delta", delta="先想一下"),
+            event("response.output_text.delta", delta="答"),
+            event("response.completed", response=response),
+        ]))
+        provider._client = SimpleNamespace(responses=responses)
+        events = [item async for item in provider.stream(Conversation())]
+        assert responses.kwargs["reasoning"] == {"summary": "auto"}
+        assert any(isinstance(item, ThinkingDelta) and item.text == "先想一下" for item in events)
+
+    asyncio.run(check())
+
+
+def test_no_reasoning_param_when_thinking_off():
+    async def check():
+        response = SimpleNamespace(usage=None, output=[])
+        provider, client = provider_with([event("response.completed", response=response)])
+        [item async for item in provider.stream(Conversation())]
+        assert "reasoning" not in client.kwargs
+
+    asyncio.run(check())
+
+
+def test_responses_stream_without_completed_is_rejected():
+    asyncio.run(_test_responses_stream_without_completed_is_rejected())
+
+
+def test_responses_context_length_error_is_classified_for_emergency_compaction():
+    from codepulse.llm.errors import PromptTooLongError
+    async def run():
+        response = SimpleNamespace(error={"code": "context_length_exceeded", "message": "request rejected"})
+        provider, _ = provider_with([event("response.failed", response=response)])
+        with pytest.raises(PromptTooLongError):
+            [item async for item in provider.stream(Conversation())]
+    asyncio.run(run())
+
+
+async def _test_responses_stream_without_completed_is_rejected():
+    provider, _ = provider_with([event("response.output_text.delta", delta="partial")])
+    with pytest.raises(LLMError, match="response.completed"):
+        [event async for event in provider.stream(Conversation())]
+
+
+def test_responses_completed_does_not_wait_for_connection_eof():
+    async def check():
+        class HeldOpenStream(FakeStream):
+            closed = False
+
+            async def _events(self):
+                async for item in super()._events():
+                    yield item
+                await asyncio.Event().wait()
+
+            async def __aexit__(self, exc_type, exc, tb):
+                self.closed = True
+                return False
+
+        response = SimpleNamespace(usage=None, output=[])
+        stream = HeldOpenStream([
+            event("response.output_text.delta", delta="hello"),
+            event("response.completed", response=response),
+        ])
+        provider, _ = provider_with([])
+        provider._client = SimpleNamespace(responses=FakeResponses(stream))
+
+        async def consume():
+            return [item async for item in provider.stream(Conversation())]
+
+        events = await asyncio.wait_for(consume(), timeout=1)
+        assert isinstance(events[-1], StreamEnd)
+        assert stream.closed
+
+    asyncio.run(check())

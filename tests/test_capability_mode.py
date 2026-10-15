@@ -1,0 +1,60 @@
+"""能力模式（快速/均匀/极致）的底层生效验证。
+
+不只验证界面下拉框存在，更验证档位真正改写了生成参数：
+1. token 硬约束——快速档把 max_output_tokens 压到 1024、极致档放大到 8192；
+2. prompt 软约束——三档分别注入对应的行为指令；
+3. 持久化——capability_mode 在 Preferences 中往返。
+"""
+
+from types import SimpleNamespace
+
+import pytest
+
+from codepulse import desktop_loop
+from codepulse.desktop_loop import CAPABILITY_DIRECTIVES, CAPABILITY_TOKEN_BUDGET, TurnRunner
+from codepulse.preferences import Preferences, load_preferences, save_preferences
+
+
+def test_capability_token_budget_maps_three_tiers():
+    # 快速档有硬约束，均匀档不覆盖（沿用 config 原值），极致档放大。
+    assert CAPABILITY_TOKEN_BUDGET["fast"] == 1024
+    assert CAPABILITY_TOKEN_BUDGET["thorough"] == 8192
+    assert "balanced" not in CAPABILITY_TOKEN_BUDGET
+
+
+def test_capability_directives_cover_three_tiers():
+    assert set(CAPABILITY_DIRECTIVES) == {"fast", "balanced", "thorough"}
+
+
+class _Host(TurnRunner):
+    def __init__(self, capability_mode):
+        from pathlib import Path
+
+        self.project = Path(".")
+        self.instruction_text = "项目指令"
+        self.memory_manager = None
+        self.skills_catalog = None
+        self.capability_mode = capability_mode
+
+
+def test_agent_system_prompt_injects_capability_directive():
+    for mode, directive in CAPABILITY_DIRECTIVES.items():
+        prompt = _Host(mode)._agent_system_prompt(None)
+        assert directive in prompt, f"档位 {mode} 的指令未注入系统提示词"
+
+
+def test_agent_system_prompt_without_capability_mode_is_silent():
+    prompt = _Host(None)._agent_system_prompt(None)
+    assert not any(d in prompt for d in CAPABILITY_DIRECTIVES.values())
+
+
+def test_capability_mode_preference_round_trip(tmp_path):
+    path = tmp_path / "settings.yaml"
+    save_preferences(path, Preferences(capability_mode="thorough"))
+    assert load_preferences(path, provider_count=1).capability_mode == "thorough"
+
+
+def test_capability_mode_invalid_falls_back(tmp_path):
+    path = tmp_path / "settings.yaml"
+    path.write_text("capability_mode: turbo\n", encoding="utf-8")
+    assert load_preferences(path, provider_count=1).capability_mode == "balanced"

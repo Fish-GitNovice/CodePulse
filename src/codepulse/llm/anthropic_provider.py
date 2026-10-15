@@ -1,0 +1,294 @@
+"""Anthropic 协议适配器：Messages API + 流式 + thinking + 工具事件 + 错误分类。
+
+要点：
+- system 是顶层独立参数，并打上 cache_control（Anthropic prompt cache）；
+- thinking 开启时按模型版本走自适应预算或固定预算；
+- 流里两层分发：外层事件类型 × 内层 block 类型，thinking 累积带签名，
+  tool_use 的 JSON 参数分片累积、block 结束时解析；
+- 错误映射为统一业务异常（errors.py），取消语义放行。
+
+一轮的流事件时间线（对应下面的分支）：
+    message_start          ── 记下 input_tokens / 缓存命中数
+    content_block_start    ── block 类型？thinking 置标志 / tool_use 发 ToolCallStart
+    content_block_delta    ── text_delta→TextDelta；thinking_delta→累积+ThinkingDelta；
+                              signature_delta→只累积；input_json_delta→累积+ToolCallDelta
+    content_block_stop     ── thinking 发 ThinkingComplete；tool_use 解析 JSON 发 ToolCallComplete
+    message_delta          ── stop_reason + 累计 output_tokens
+    （流自然结束）          ── 发 StreamEnd 收尾
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import TYPE_CHECKING, Any, AsyncIterator
+
+import anthropic as _anthropic
+from anthropic import AsyncAnthropic
+
+from ..config import ProviderConfig
+from . import (
+    Request,
+    StreamEnd,
+    StreamEvent,
+    TextDelta,
+    ThinkingComplete,
+    ThinkingDelta,
+    ToolCallComplete,
+    ToolCallDelta,
+    ToolCallStart,
+    normalize_request,
+)
+from .errors import (
+    AuthenticationError,
+    LLMError,
+    NetworkError,
+    PromptTooLongError,
+    RateLimitError,
+    TRANSIENT_STATUS,
+    UpstreamError,
+)
+from .serialization import build_anthropic_messages
+from .tools import build_tool_definitions, complete_tool_call
+from .validator import resolve_context_window
+
+if TYPE_CHECKING:
+    from ..conversation import Conversation
+
+
+def _supports_adaptive_thinking(model: str) -> bool:
+    """前缀匹配 + 主版本号检查：claude-opus-4-6 及以后走自适应思考预算。
+
+    用前缀匹配而非精确匹配：模型 ID 的日期戳后缀会随版本更新变化，
+    family 名 + 主版本号对上就够了。自适应模式由模型自己分配思考预算。
+    """
+    for family in ("claude-opus-4-", "claude-sonnet-4-"):
+        if model.startswith(family):
+            rest = model[len(family):]
+            if rest and rest[0].isdigit() and int(rest[0]) >= 6:
+                return True
+    return False
+
+
+def _mark_last_user_tail_for_cache(messages: list[dict]) -> None:
+    """在最后一条 user 消息的尾部 block 上打缓存断点（原地修改构建产物）。
+
+    prompt cache 的断点语义：标记处之前的内容若与前缀完全一致则命中缓存。
+    历史只增不改，所以"最后一条 user 消息的尾部"是下一轮仍稳定的前缀。
+    字符串 content 需要先转成 block 列表才能挂 cache_control。
+    """
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            content = m["content"]
+            if isinstance(content, str):
+                m["content"] = [{
+                    "type": "text",
+                    "text": content,
+                    "cache_control": {"type": "ephemeral"},
+                }]
+            elif isinstance(content, list) and content:
+                # tool_result 型 user 消息：只在最后一个 block 上标记
+                content[-1] = {**content[-1], "cache_control": {"type": "ephemeral"}}
+            return
+
+
+def _mark_last_tool_for_cache(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """给最后一个 tool schema 打缓存断点。返回浅拷贝，不改动注册表里的原列表——
+    tool schema 往往是模块级单例，原地改会污染其他调用。"""
+    marked = [dict(t) for t in tools]
+    if marked:
+        marked[-1] = {**marked[-1], "cache_control": {"type": "ephemeral"}}
+    return marked
+
+
+class AnthropicProvider:
+    def __init__(self, cfg: ProviderConfig) -> None:
+        self._client = AsyncAnthropic(api_key=cfg.api_key, base_url=cfg.base_url or None)
+        self._model = cfg.model
+        self._name = cfg.name
+        self._thinking = cfg.thinking
+        self._max_output_tokens = cfg.max_output_tokens
+        self._context_window = resolve_context_window(cfg.context_window, cfg.model, cfg.protocol)
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+    @property
+    def context_window(self) -> int:
+        return self._context_window
+
+    async def stream(
+        self,
+        request: Request | "Conversation",
+        system: str = "",
+        tools: list[dict[str, Any]] | None = None,
+    ) -> AsyncIterator[StreamEvent]:
+        req = normalize_request(request, system, tools)
+        # 1. 内部消息 → Anthropic 块结构（合并连续 user、保签名）
+        messages = build_anthropic_messages(req.messages)
+        # 2. 最后一条 user 尾部打缓存断点（下一轮前缀不变，可命中缓存）
+        _mark_last_user_tail_for_cache(messages)
+        # 临时提醒追加在缓存断点之后，避免把每轮变化的提醒写入缓存。
+        if req.reminder:
+            _append_reminder(messages, req.reminder)
+
+        kwargs: dict[str, Any] = {
+            "model": self._model,
+            "max_tokens": self._max_output_tokens,
+            "messages": messages,
+        }
+        # 3. system：顶层独立参数（与 OpenAI 系"塞 messages 首条"不同）+ 缓存断点
+        system_blocks = []
+        if req.system.stable:
+            system_blocks.append({
+                "type": "text",
+                "text": req.system.stable,
+                "cache_control": {"type": "ephemeral"},
+            })
+        if req.system.environment:
+            system_blocks.append({"type": "text", "text": req.system.environment})
+        if system_blocks:
+            kwargs["system"] = system_blocks
+        # 4. thinking：新模型使用 adaptive，老模型给固定预算。
+        #    （预算必须 < max_tokens，所以取 max_output_tokens - 1 保底 1024）
+        if self._thinking:
+            if _supports_adaptive_thinking(self._model):
+                kwargs["thinking"] = {"type": "adaptive"}
+            else:
+                if self._max_output_tokens <= 1024:
+                    raise LLMError("thinking 需要 max_output_tokens 大于 1024")
+                kwargs["thinking"] = {
+                    "type": "enabled",
+                    "budget_tokens": max(self._max_output_tokens - 1, 1024),
+                }
+        # 5. 工具 schema：浅拷贝打缓存断点（工具轮次才会用到）
+        if req.tools:
+            kwargs["tools"] = _mark_last_tool_for_cache(build_tool_definitions(req.tools, "anthropic"))
+
+        # ── 流式状态机：跨事件需要记住的"当前 block 在干嘛" ──
+        usage_in = usage_out = cache_read = cache_creation = 0
+        stop_reason = "end_turn"
+        in_thinking = False                # 当前 block 是否为 thinking
+        thinking_acc: list[str] = []       # 思考全文累积（边 yield 边攒）
+        signature_acc: list[str] = []      # 签名累积（只攒不 yield）
+        tool_id: str | None = None
+        tool_name: str | None = None
+        json_accum: list[str] = []         # 工具参数 JSON 分片累积
+        initial_input: dict[str, Any] = {}
+        stopped = False
+
+        try:
+            # async with：流结束 / 异常 / 取消时连接都由 SDK 自动释放
+            async with self._client.messages.stream(**kwargs) as stream:
+                async for event in stream:
+                    etype = event.type
+                    if etype == "message_start":
+                        # 整条消息的计量起点；缓存字段可能为 None，兜 0
+                        usage = event.message.usage
+                        usage_in = usage.input_tokens
+                        cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
+                        cache_creation = getattr(usage, "cache_creation_input_tokens", 0) or 0
+                    elif etype == "content_block_start":
+                        block = event.content_block
+                        in_thinking = block.type == "thinking"
+                        if block.type == "tool_use":
+                            # 工具调用开始：名字先到，参数随后分片到达
+                            tool_id, tool_name = block.id, block.name
+                            initial_input = getattr(block, "input", {}) or {}
+                            json_accum = []
+                            yield ToolCallStart(tool_id=tool_id, tool_name=tool_name)
+                    elif etype == "content_block_delta":
+                        delta = event.delta
+                        if delta.type == "text_delta":
+                            yield TextDelta(text=delta.text)
+                        elif delta.type == "thinking_delta":
+                            # 双通道：实时 yield 给上层 + 本地累积完整块
+                            thinking_acc.append(delta.thinking)
+                            yield ThinkingDelta(text=delta.thinking)
+                        elif delta.type == "signature_delta":
+                            signature_acc.append(delta.signature)  # 只攒不发
+                        elif delta.type == "input_json_delta":
+                            json_accum.append(delta.partial_json)
+                            yield ToolCallDelta(text=delta.partial_json, tool_id=tool_id or "")
+                    elif etype == "content_block_stop":
+                        if in_thinking:
+                            # 思考块收尾：交出完整全文 + 签名（下一轮回传的凭据）
+                            yield ThinkingComplete(
+                                thinking="".join(thinking_acc),
+                                signature="".join(signature_acc),
+                            )
+                            thinking_acc, signature_acc = [], []
+                            in_thinking = False
+                        elif tool_id is not None:
+                            # 工具参数收尾：JSON 解析失败给空 dict，绝不崩
+                            raw = "".join(json_accum) or json.dumps(initial_input)
+                            yield complete_tool_call(tool_id, tool_name or "", raw)
+                            tool_id, tool_name = None, None
+                    elif etype == "message_delta":
+                        # 消息级增量：停止原因 + 累计输出 token
+                        stop_reason = event.delta.stop_reason or stop_reason
+                        usage_out = event.usage.output_tokens
+                    elif etype == "message_stop":
+                        stopped = True
+            if not stopped:
+                raise LLMError("Anthropic 响应异常断流，未收到 message_stop")
+            if stop_reason == "model_context_window_exceeded":
+                raise PromptTooLongError("Anthropic 请求超过上下文窗口")
+            if stop_reason == "max_tokens":
+                raise LLMError(f"Anthropic 响应不完整：{stop_reason}")
+            # 流自然结束：交出带计量的收尾事件
+            yield StreamEnd(
+                stop_reason=stop_reason,
+                input_tokens=usage_in,
+                output_tokens=usage_out,
+                cache_read=cache_read,
+                cache_creation=cache_creation,
+                cache_write=cache_creation,
+            )
+        except asyncio.CancelledError:
+            # 取消语义：必须放行——吞掉会破坏 asyncio 的任务取消协议。
+            # 连接由上面的 async with 自动释放。
+            raise
+        except _anthropic.AuthenticationError as e:
+            raise AuthenticationError(f"Anthropic 认证失败：{e}") from e
+        except _anthropic.RateLimitError as e:
+            # retry-after 头告诉上层等多久（秒）；缺失时给 None
+            retry: float | None = None
+            try:
+                retry = float(e.response.headers.get("retry-after"))
+            except Exception:
+                pass
+            raise RateLimitError(f"Anthropic 限流：{e}", retry_after=retry) from e
+        except _anthropic.APIConnectionError as e:
+            # 代理挂掉、DNS 失败等都归到这里（真实踩过：127.0.0.1:7897 代理死亡）
+            raise NetworkError(f"Anthropic 连接失败：{e}") from e
+        except _anthropic.APIStatusError as e:
+            detail = str(e).lower()
+            if "prompt is too long" in detail or ("context" in detail and any(term in detail for term in ("length", "window", "token"))):
+                raise PromptTooLongError(f"Anthropic 请求超过上下文窗口：{e}") from e
+            status = getattr(e, "status_code", None)
+            if status in TRANSIENT_STATUS:
+                # 529 overloading / 5xx 是瞬时故障：归 UpstreamError 让 Agent 自动重试。
+                # 「会自动重试」由 Agent 在决定重试时补，provider 只说清故障本身。
+                raise UpstreamError(f"Anthropic 上游返回 {status}：服务暂时不可用。") from e
+            raise LLMError(f"Anthropic API 错误：{e}") from e
+
+
+def _append_reminder(messages: list[dict[str, Any]], reminder: str) -> None:
+    """Append a transient reminder without mutating the persisted conversation."""
+    if messages and messages[-1]["role"] == "user":
+        content = messages[-1]["content"]
+        if isinstance(content, str):
+            messages[-1]["content"] = [
+                {"type": "text", "text": content},
+                {"type": "text", "text": reminder},
+            ]
+        else:
+            content.append({"type": "text", "text": reminder})
+    else:
+        messages.append({"role": "user", "content": reminder})

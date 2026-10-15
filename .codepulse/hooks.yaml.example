@@ -1,0 +1,111 @@
+# Hook 配置示例
+# 复制为 hooks.yaml 才生效：cp hooks.yaml.example hooks.yaml
+# 也可以放到用户级 ~/.codepulse/hooks.yaml，两层叠加合并、同名以项目级为准。
+#
+# 一条 Hook 三要素：event（什么时候）+ if（什么情况下，可省略）+ action（做什么）。
+# 加载在启动期一次性完成：改完这个文件要重启 CodePulse 才生效。
+# 单条写错只跳过这一条并打一行 stderr，不会阻断启动。
+hooks:
+
+  # ── 工具执行之前：拦截 ─────────────────────────────────────
+  # 拦截用 shell 动作的退出码 2 表达：stderr（或 stdout）就是给模型的拒绝原因。
+  # 能说「不」的只有 PreToolUse 和 UserPromptSubmit 两个事件（见下方 warn-delete）；
+  # 工具层就是 PreToolUse，而且它不允许 async——异步没法表达拦截。
+  - name: block-json-write
+    event: PreToolUse
+    if:
+      all_of:
+        - field: tool_name
+          match: {type: exact, value: write_file}
+        # LLM 给的路径通常是绝对路径，glob 的 * 不跨 /，所以这里用正则按后缀匹配。
+        - field: tool_input.path
+          match: {type: regex, value: "[.]json$"}
+    action:
+      type: shell
+      command: 'echo "禁止直接写入 JSON 文件，请使用专用工具" >&2; exit 2'
+
+  # 另一种写法：reject: true 表示「动作输出即拒绝原因」，等价于上面的 exit 2。
+  # 简洁串条件里的 tool 指内部工具名（write_file / edit_file / bash / read_file …），
+  # args.xxx 指工具参数；&& 与 || 不能混用，需要复杂逻辑就拆成多条 Hook。
+  # 路径同样是绝对路径，所以用正则匹配「任意层级下的 vendor 目录」而不是 vendor/*。
+  - name: block-vendor
+    event: PreToolUse
+    if: 'tool == "write_file" && args.path =~ /(^|[/\\])vendor[/\\]/'
+    action:
+      type: command
+      command: 'echo "vendor 目录由包管理工具管理，请勿手动修改"'
+    reject: true
+
+  # ── 工具执行之后：副作用 ───────────────────────────────────
+  # 写 Python 文件后自动格式化。async 让 Agent 不必等格式化跑完。
+  # 命令通过 stdin 收到事件 payload 的单行 JSON（key 按字母序），脚本侧
+  # json.load(sys.stdin)["tool_input"]["path"] 就是刚写入的文件路径。
+  # 下面用 `python -c` 就地取字段（需要目标项目里装了 ruff），也可以换成自己的脚本。
+  - name: ruff-after-write
+    event: PostToolUse
+    if:
+      all_of:
+        - field: tool_name
+          match: {type: exact, value: write_file}
+        - field: tool_input.path
+          match: {type: glob, value: "**/*.py"}
+        - field: is_error
+          match: {type: exact, value: "false"}
+    action:
+      type: shell
+      command: "python -c \"import json,subprocess,sys;subprocess.run([sys.executable,'-m','ruff','format',json.load(sys.stdin)['tool_input']['path']])\""
+    async: true
+    timeout: 10s
+
+  # ── 会话级：注入上下文 ─────────────────────────────────────
+  # prompt 动作把文本注入下一轮请求的 reminder 区，不进对话历史、不参与压缩。
+  - name: project-context
+    event: SessionStart
+    only_once: true
+    action:
+      type: prompt
+      text: |
+        项目信息：
+        - 技术栈：Python 3.12 + Textual + Anthropic API
+        - 代码规范：参见 pyproject.toml 与 docs/
+        - 架构文档：参见 README.md
+
+  # ── 用户消息提交之前：拦截 ─────────────────────────────────
+  # UserPromptSubmit 拦下消息时不消费输入框内容，用户改完可以直接重发。
+  - name: warn-delete
+    event: UserPromptSubmit
+    if:
+      all_of:
+        - field: prompt
+          match: {type: regex, value: "(?i)delete"}
+    action:
+      type: shell
+      command: 'echo "消息含 delete 关键字，请确认删除范围后再发送" >&2; exit 2'
+
+  # ── 外部通知 ───────────────────────────────────────────────
+  # http 动作把事件 payload 作为 JSON 请求体 POST 出去；body 支持 {field} 插值。
+  # 响应 2xx 且 body 为 {"decision": "block", "reason": "..."} 时才算拦截。
+  - name: notify-stop
+    event: Stop
+    action:
+      type: http
+      url: "https://hooks.example.com/codepulse"
+      method: POST
+      headers:
+        X-Source: codepulse
+      body: '{"text": "CodePulse 本轮结束，共 {iter} 次迭代"}'
+    async: true
+
+  # ── 子 Agent（占位）────────────────────────────────────────
+  # 子 Agent 运行时尚未接入，这里只校验字段、运行期打一行占位日志。
+  - name: security-review
+    event: PostToolUse
+    if:
+      all_of:
+        - field: tool_name
+          match: {type: exact, value: write_file}
+    action:
+      type: subagent
+      agent_name: security-reviewer
+      prompt: "请检查刚才写入的文件是否有安全漏洞。"
+    async: true

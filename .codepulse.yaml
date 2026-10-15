@@ -1,0 +1,14 @@
+# CodePulse 项目级 MCP Server 配置
+# 重启 CodePulse 后生效；启动横幅会显示连接了几个服务器。
+mcp_servers:
+  # 天气查询：内置中文地理编码，"玉林"不会被查成"榆林"（见 mcp_servers/weather_server.py）。
+  weather:
+    type: stdio
+    command: .venv/Scripts/python.exe
+    args: ["mcp_servers/weather_server.py"]
+  # 网页抓取：让模型能获取 URL 内容（查文档、读网页等）。
+  # 需要 venv 里有 mcp-server-fetch（已安装）。
+  fetch:
+    type: stdio
+    command: .venv/Scripts/python.exe
+    args: ["-m", "mcp_server_fetch"]

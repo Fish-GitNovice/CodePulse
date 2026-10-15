@@ -1,0 +1,2929 @@
+"""Native silver-glass UI and unchanged conversation/tool flows, without network."""
+import asyncio
+import json
+import os
+import sys
+import time
+from types import SimpleNamespace
+
+import pytest
+from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
+from PySide6.QtGui import QColor, QContextMenuEvent, QPixmap, QTextCursor
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QLineEdit, QVBoxLayout
+
+from codepulse import desktop_glass, desktop_loop
+from codepulse import desktop_typography as typography
+from codepulse.desktop_chat import ChatLineEdit, TextContextPopup, show_text_context_popup
+from codepulse.conversation import Conversation
+from codepulse.hook import DispatchResult, Event as HookEvent
+from codepulse.sessions import load_session, save_session
+from codepulse import desktop_events
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    app = QApplication.instance() or QApplication([])
+    app.setStyle("Fusion")
+    app.setQuitOnLastWindowClosed(False)
+    yield app
+
+
+@pytest.fixture
+def window(qapp, monkeypatch, tmp_path):
+    providers = [SimpleNamespace(name="local", model="test-model"), SimpleNamespace(name="other", model="other-model")]
+    monkeypatch.setattr(desktop_glass, "load", lambda _path: SimpleNamespace(providers=providers))
+    client = desktop_glass.SilverDesktopApp(tmp_path)
+    # 指到一个不存在的路径：测试既不读也不写用户真实的 ~/.codepulse/config.yaml。
+    client.user_config_path = tmp_path / "user-config.yaml"
+    client.show()
+    qapp.processEvents()
+    QTest.qWait(80)
+    yield client
+    client.close()
+    client.deleteLater()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    qapp.processEvents()
+
+
+def assert_composer_visible(window):
+    QApplication.processEvents()
+    assert window.composer.isVisible()
+    group = window.compose_group.geometry()
+    assert group.top() >= 0
+    assert group.bottom() < window.stage.height()
+    assert group.width() > 400
+    assert window.send_button.isVisible()
+
+
+def test_old_project_events_cannot_finish_or_write_into_the_current_turn(window, tmp_path):
+    old_sink = window.messages.bind()
+    old_backend = window.project_backend
+    other = tmp_path / "second-project"
+    other.mkdir()
+    window._set_project(other, opened=True)
+    assert window.project_backend is not old_backend
+    window.busy = True
+    old_sink.put(desktop_events.ModelEvent(SimpleNamespace(text="old project's reply")))
+    old_sink.put(desktop_events.Finished())
+    window._drain()
+    assert window.busy
+    assert "old project's reply" not in window.transcript.toPlainText()
+    window.busy = False
+    window._set_project(tmp_path, opened=True)
+    assert window.project_backend is old_backend
+
+
+def test_desktop_continues_a_terminal_log_and_preserves_it_on_reopen(window, monkeypatch):
+    from codepulse.llm import Message, TextDelta, StreamEnd
+    from codepulse.sessions import Writer
+    with Writer(window.project, "terminal-log") as writer:
+        writer.append(Message("user", "terminal question"))
+        writer.append(Message("assistant", "terminal answer"))
+    window._open_session_by_id("terminal-log")
+
+    class Provider:
+        name = model = "offline"
+        context_window = 100000
+        async def stream(self, request):
+            assert request.messages[0].content == "terminal question"
+            yield TextDelta("desktop answer")
+            yield StreamEnd()
+    monkeypatch.setattr(desktop_loop, "new_provider", lambda cfg: Provider())
+    window.input.setPlainText("desktop question")
+    window.send()
+    deadline = time.monotonic() + 3
+    while window.busy and time.monotonic() < deadline:
+        # Release the GIL so the Python worker can finish while pumping Qt.
+        time.sleep(.01)
+        QApplication.processEvents()
+        window._drain()
+    assert not window.busy and not window._last_error
+    metadata, restored = load_session(str(window.project), "terminal-log")
+    assert metadata.model == window.providers[window.provider_index].model
+    assert metadata.provider == window.providers[window.provider_index].name
+    assert [message.content for message in restored.history] == [
+        "terminal question", "terminal answer", "desktop question", "desktop answer"]
+
+
+def test_scheduled_session_hook_keeps_the_original_project_binding(window, tmp_path):
+    old_runtime = window.context_runtime
+    calls = []
+    class Engine:
+        rules = [SimpleNamespace(event=HookEvent.SESSION_END)]
+        async def dispatch(self, event, payload):
+            await asyncio.sleep(.03)
+            calls.append(payload["cwd"])
+            return DispatchResult(injected_prompts=["old project reminder"])
+    window.hook_engine = Engine()
+    window._spawn_hook_chain((HookEvent.SESSION_END, window._hook_payload(HookEvent.SESSION_END)))
+    other = tmp_path / "other-hooks"
+    other.mkdir()
+    window._set_project(other, opened=True)
+    deadline = time.monotonic() + 2
+    while not calls and time.monotonic() < deadline:
+        QTest.qWait(20)
+    assert calls == [str(tmp_path)]
+    assert old_runtime.take_reminders() == ["old project reminder"]
+    assert window.context_runtime.take_reminders() == []
+
+
+def has_real_windowing() -> bool:
+    """是否跑在真正的窗口平台上（离屏/最小平台没有合成器）。
+
+    优先看 `QT_QPA_PLATFORM`：这个函数也要能在导入期（装饰器求值）调用，那时
+    QApplication 还不存在，`platformName()` 可能返回空串。
+    """
+    forced = os.environ.get("QT_QPA_PLATFORM", "").strip().lower()
+    if forced:
+        return forced not in {"offscreen", "minimal", "minimalegl"}
+    app = QApplication.instance()
+    if app is None:
+        return True
+    return app.platformName() not in {"offscreen", "minimal", "minimalegl"}
+
+
+def sample_until(property_owner, done, timeout=3.0, step_ms=1):
+    """以毫秒级粒度采样 arrowAngle，直到 done() 成立；返回采样序列。
+
+    中间态断言不能再靠"睡 70ms 再看一眼"——那样既可能太早（还停在 0）也可能
+    太晚（已经到 180）。逐帧采样后，中间态是否存在这件事对机器速度不敏感。
+    """
+    samples = []
+
+    def tick():
+        samples.append(property_owner.arrowAngle)
+        return done()
+
+    wait_until(tick, timeout=timeout, step_ms=step_ms)
+    return samples
+
+
+def wait_until(predicate, timeout=3.0, step_ms=10) -> bool:
+    """泵事件直到谓词成立（或超时），返回最后一次判定结果。
+
+    固定 `QTest.qWait(N)` 只在"动画一定在 N 毫秒内跑到那一帧"这个假设成立时
+    才可靠；机器一慢就会把"还没跑到中间态"误判成失败。改成轮询谓词后，慢
+    机器只是多等一会儿。
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        QApplication.processEvents()
+        if predicate():
+            return True
+        if time.monotonic() >= deadline:
+            return predicate()
+        QTest.qWait(step_ms)
+
+
+def test_adding_projects_retains_each_history_and_draft_and_survives_reopen(window, tmp_path, monkeypatch):
+    first = window.project
+    second = tmp_path / "RiskGuard"
+    second.mkdir()
+    for project, title in ((first, "CodePulse 的对话"), (second, "RiskGuard 的对话")):
+        conversation = Conversation()
+        conversation.add_user(title)
+        conversation.add_assistant(f"回答：{title}")
+        save_session(str(project), "same-id", conversation, title=title)
+    before = {project: (project / ".codepulse/sessions/same-id/conversation.jsonl").read_bytes()
+              for project in (first, second)}
+    def item_for(project, session_id="same-id"):
+        """两个项目用了同一个 session id，只能按「项目 + 会话」精确定位条目。"""
+        for index in range(window.sessions_box.count()):
+            item = window.sessions_box.item(index)
+            if (item.data(Qt.ItemDataRole.UserRole) == session_id
+                    and item.data(desktop_glass.SESSION_PROJECT_ROLE) == str(project)):
+                return item
+        return None
+
+    window._refresh_sessions()
+    # second 还没进 project_paths：这一刻列表里只有当前项目的会话。
+    assert window.sessions_box.count() == 1
+    window._open_selected_session(window.sessions_box.item(0))
+    window.input.setPlainText("CodePulse 的未发送草稿")
+    monkeypatch.setattr(desktop_glass.QFileDialog, "getExistingDirectory", lambda *args: str(second))
+    window.change_project()
+    assert first in window.project_buttons and second in window.project_buttons
+    assert window.project == second
+    # 「最近」是跨项目的：两个项目的会话都出现在同一条列表里。
+    assert window.sessions_box.count() == 2
+    assert item_for(first).text() == "CodePulse 的对话"
+    assert item_for(second).text() == "RiskGuard 的对话"
+    window._open_selected_session(item_for(second))
+    window.input.setPlainText("RiskGuard 的未发送草稿")
+    window.project_buttons[first].click()
+    assert window.project == first
+    assert window.session_id == "same-id"
+    assert "CodePulse 的对话" in window.transcript.toPlainText()
+    assert "RiskGuard 的对话" not in window.transcript.toPlainText()
+    assert window.input.toPlainText() == "CodePulse 的未发送草稿"
+    window.project_buttons[second].click()
+    assert window.input.toPlainText() == "RiskGuard 的未发送草稿"
+    assert "RiskGuard 的对话" in window.transcript.toPlainText()
+    assert "CodePulse 的对话" not in window.transcript.toPlainText()
+    window._set_project(second, opened=True)
+    assert window.project_paths.count(second) == 1
+    for project in (first, second):
+        assert (project / ".codepulse/sessions/same-id/conversation.jsonl").read_bytes() == before[project]
+    reopened = desktop_glass.SilverDesktopApp(first)
+    try:
+        assert first in reopened.project_buttons and second in reopened.project_buttons
+        assert reopened.session_id == "same-id"
+        assert "CodePulse 的对话" in reopened.transcript.toPlainText()
+        reopened.project_buttons[second].click()
+        assert "RiskGuard 的对话" in reopened.transcript.toPlainText()
+    finally:
+        reopened.close()
+        reopened.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def test_project_registry_uses_full_paths_and_unavailable_project_keeps_history(window, tmp_path):
+    projects = []
+    for parent in ("one", "two"):
+        project = tmp_path / parent / "same-name"
+        project.mkdir(parents=True)
+        projects.append(project)
+        window._set_project(project, opened=True)
+    assert all(project in window.project_buttons for project in projects)
+    assert len([path for path in window.project_paths if path in projects]) == 2
+    previous = window.project
+    window.conversation.add_user("还未落盘的对话")
+    window._set_project(tmp_path / "missing-project", opened=True)
+    assert window.project == previous
+    assert window.conversation.history[-1].content == "还未落盘的对话"
+    assert "目录不可用" in window.status.text()
+
+
+def test_project_switch_aborts_when_current_history_cannot_be_saved(window, tmp_path, monkeypatch):
+    original = window.project
+    other = tmp_path / "other"
+    other.mkdir()
+    window.conversation.add_user("不能丢失的当前对话")
+    def fail_save(*args, **kwargs):
+        raise PermissionError("磁盘不能写入")
+    monkeypatch.setattr(window.session_controller, "save", fail_save)
+    window._set_project(other, opened=True)
+    assert window.project == original
+    assert other not in window.project_paths
+    assert window.conversation.history[-1].content == "不能丢失的当前对话"
+    assert "无法切换项目" in window.status.text()
+
+
+def test_switching_to_a_project_without_config_reuses_the_current_one(window, tmp_path):
+    """加一个还没配置的项目文件夹应该直接进去，而不是被 config.yaml 挡住。"""
+    fresh = tmp_path / "fresh-project"
+    fresh.mkdir()
+    current_config = window.config
+    assert not (tmp_path / "user-config.yaml").exists()     # 没有全局默认，只能沿用当前
+
+    window._set_project(fresh, opened=True)
+
+    assert window.project == fresh
+    assert window.config is current_config           # 沿用，而不是去加载新项目的配置
+    assert fresh in window.project_buttons
+    assert "沿用当前" in window.status.text()
+
+
+def test_a_config_less_project_inherits_the_global_default(window, tmp_path, monkeypatch):
+    """项目没有自己的配置时继承用户级全局默认（~/.codepulse/config.yaml），而不是沿用上一个项目。"""
+    global_config = tmp_path / "user-config.yaml"
+    global_config.write_text("providers: []\n", encoding="utf-8")
+    loaded_from = []
+    monkeypatch.setattr(
+        desktop_glass, "load",
+        lambda path: loaded_from.append(path)
+        or SimpleNamespace(providers=[SimpleNamespace(name="g", model="gm")]),
+    )
+    fresh = tmp_path / "child-project"
+    fresh.mkdir()
+
+    window._set_project(fresh, opened=True)
+
+    assert window.project == fresh
+    assert loaded_from and loaded_from[-1] == global_config   # 读的是全局默认，不是新项目的路径
+    assert window.providers[0].name == "g"
+    assert "全局默认" in window.status.text()
+
+
+def test_a_broken_config_still_blocks_the_switch(window, tmp_path, monkeypatch):
+    """「没有配置」放行，「配置坏了」仍然要拦——这是两类完全不同的状态。"""
+    from codepulse.config import ConfigError
+
+    broken = tmp_path / "broken-project"
+    (broken / ".codepulse").mkdir(parents=True)
+    (broken / ".codepulse" / "config.yaml").write_text("providers: [", encoding="utf-8")
+    previous = window.project
+    draft = "还没发送的草稿"
+    window.input.setPlainText(draft)
+
+    def fake_load(path):
+        if "broken-project" in str(path):
+            raise ConfigError("yaml 解析失败")
+        return SimpleNamespace(providers=[SimpleNamespace(name="local", model="test-model")])
+
+    monkeypatch.setattr(desktop_glass, "load", fake_load)
+    window._set_project(broken, opened=True)
+
+    assert window.project == previous
+    assert "无法切换项目" in window.status.text()
+    # 失败的切换不能动当前项目的状态：草稿原样保留。
+    assert window.input.toPlainText() == draft
+
+
+def test_project_list_prunes_nonexistent_paths_and_preserves_registered_projects(qapp, tmp_path, monkeypatch):
+    """最近项目列表曾把 pytest 临时目录整批写进真实注册表（242 条全是垃圾）。
+
+    测试设置与真实设置隔离；已消失的目录在加载时清掉，已注册的有效项目全部保留。
+    用独立的 ini 文件模拟历史状态。
+    """
+    from PySide6.QtCore import QSettings
+
+    monkeypatch.setattr(desktop_glass, "load", lambda _path: SimpleNamespace(
+        providers=[SimpleNamespace(name="local", model="test-model")]))
+    ini = tmp_path / "desktop.ini"
+    settings = QSettings(str(ini), QSettings.Format.IniFormat)
+    # 已注册项目不能因超过 12 个而失去入口。
+    real = [tmp_path / f"real-{i}" for i in range(20)]
+    for path in real:
+        path.mkdir()
+    gone = [tmp_path / f"gone-{i}" for i in range(3)]
+    settings.setValue("projects/paths", [str(p) for p in real + gone])
+    settings.sync()
+
+    window = desktop_glass.SilverDesktopApp(tmp_path)
+    try:
+        # 不存在的目录被清掉。
+        assert all(g not in window.project_paths for g in gone)
+        # 当前项目被补进去，所有有效注册路径仍然在。
+        assert window.project_paths == real + [tmp_path]
+        # 当前项目一定在列表里。
+        assert window.project in window.project_paths
+    finally:
+        window.close()
+        window.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QApplication.processEvents()
+
+
+def test_recent_list_is_global_while_storage_stays_per_project(window, tmp_path):
+    """「最近」要跨项目公用（切到新项目不再是一片空白），点一条就切到它的项目。
+
+    存储仍然是分开的：各自项目的 `.codepulse/sessions/` 里各存各的。
+    """
+    home_project = window.project
+    other = tmp_path / "lab-agent"
+    other.mkdir()
+    conversation = Conversation()
+    conversation.add_user("讲一下反向代理")
+    conversation.add_assistant("反向代理是……")
+    save_session(str(other), "cross-id", conversation, title="讲一下反向代理")
+    # 真实场景里 lab-agent 已经被添加过（侧栏「项目」里能看到），所以会被扫到。
+    window.project_paths.append(other)
+
+    window._refresh_sessions()
+    item = next(item for index in range(window.sessions_box.count())
+                if (item := window.sessions_box.item(index)).data(Qt.ItemDataRole.UserRole) == "cross-id")
+    assert item.data(desktop_glass.SESSION_PROJECT_ROLE) == str(other)
+    assert "讲一下反向代理" in item.text()
+
+    # 此刻还在 CodePulse 项目：点这条 lab-agent 的会话，要先切项目再打开。
+    window._open_selected_session(item)
+    assert window.project == other
+    assert window.session_id == "cross-id"
+    assert "讲一下反向代理" in window.transcript.toPlainText()
+    # 存储没有混：这个会话只存在于 lab-agent 自己的目录下。
+    assert (other / ".codepulse" / "sessions" / "cross-id" / "conversation.jsonl").exists()
+    assert not (home_project / ".codepulse" / "sessions" / "cross-id" / "conversation.jsonl").exists()
+
+
+def test_sidebar_navigation(window):
+    """侧栏导航：文件面板与计划模式都从**真实可达**的入口走。
+
+    原来这排导航按钮（聊天 / 项目文件 / 计划模式 …）建好即隐藏、之后永不显示，
+    已整块删除（连同只挂在它们上面的 `_show_chat_nav`）。这里改成直接驱动窗口方法，
+    并顺带守住"别再加回来"。
+    """
+    for name in ("nav_chat", "nav_files", "nav_goal", "nav_plan", "nav_feedback", "send_hint"):
+        assert not hasattr(window, name), f"{name} 是死代码，别再加回来"
+    assert not hasattr(window, "_show_chat_nav")
+
+    window._toggle_files()
+    assert window.files_panel.isVisible()
+    window._toggle_files()
+    assert not window.files_panel.isVisible()
+    window._toggle_plan_mode()
+    assert window.plan_mode
+    assert not window.permission_menu.isEnabled()
+
+
+def test_composer_adds_and_removes_files_without_echoing_the_project(window, tmp_path):
+    assert window.attachment_strip.isHidden()
+    assert window.add_button.isVisible()
+    note = tmp_path / "brief.txt"
+    note.write_text("请检查这份需求", encoding="utf-8")
+    window._add_files([str(note)])
+    QApplication.processEvents()
+    assert window.attachment_strip.isVisible()
+    assert len(window.file_chip_buttons) == 1
+    assert window.send_button.isEnabled()
+    # 选中项目**不该**往输入框里塞项目相关的回显：输入框的内容是要发给 agent 的，
+    # 而"当前项目"是系统已知的信息（侧栏「项目」区和顶栏 crumb 已经在显示它）。
+    # 这三样是把项目回显进输入框的死代码，别再自动加回来。
+    other = tmp_path / "workspace"
+    other.mkdir()
+    window._set_project(other, opened=True)
+    QApplication.processEvents()
+    for name in ("folder_chip", "composer_project", "remove_project_button", "_opened_folder"):
+        assert not hasattr(window, name), f"{name} 会把项目回显进输入框，别再加回来"
+    assert "workspace" not in window.input.toPlainText()
+    # 取消项目选择的入口仍在（侧栏「＋ 打开项目文件夹」/ 项目菜单），只是不在输入框里。
+    window.clear_project_selection()
+    QApplication.processEvents()
+    assert window.selected_project is None
+    assert tmp_path in window.project_paths and other in window.project_paths
+    window._remove_file(str(note.resolve()))
+    QApplication.processEvents()
+    assert window.attachment_strip.isHidden()
+    assert not window.send_button.isEnabled()
+
+
+def test_binary_attachment_is_rejected(window, tmp_path):
+    image = tmp_path / "image.png"
+    image.write_bytes(b"\x89PNG\x00")
+    window._add_files([str(image)])
+    assert not window._attached_files
+    assert "暂不支持" in window.status.text()
+
+
+def test_clipboard_image_and_file_drop_are_real_persisted_attachments(window, tmp_path, monkeypatch):
+    from PySide6.QtCore import QMimeData, QUrl
+    from PySide6.QtGui import QImage
+    from codepulse.llm.serialization import build_chat_completion_messages
+    image = QImage(120, 80, QImage.Format.Format_RGB32)
+    image.fill(QColor("#427da5"))
+    mime = QMimeData()
+    mime.setImageData(image)
+    window.input.insertFromMimeData(mime)
+    window.input.insertFromMimeData(mime)  # Clipboard duplicates are deduplicated.
+    assert len(window._attached_images) == 1
+    assert window.send_button.isEnabled()
+    assert window.input.toPlainText() == ""
+    assert len(window.file_chip_buttons) == 1
+    path = tmp_path / "diagram.png"
+    image.save(str(path))
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(path))])
+    window.input.insertFromMimeData(mime)
+    assert len(window._attached_images) == 2
+    window._remove_file(str(path.resolve()))
+    assert len(window._attached_images) == 1
+    mime = QMimeData()
+    mime.setText("普通文字粘贴")
+    window.input.insertFromMimeData(mime)
+    assert window.input.toPlainText() == "普通文字粘贴"
+    monkeypatch.setattr(window, "_launch_turn", lambda: None)
+    window.send()
+    assert not window._attached_images
+    assert window.attachment_strip.isHidden()
+    user = window.conversation.history[0]
+    assert len(user.images) == 1
+    assert window.transcript.messages[0].image_strip is not None
+    save_session(str(tmp_path), window.session_id, window.conversation)
+    _, restored = load_session(str(tmp_path), window.session_id)
+    assert restored.history[0].images == user.images
+    assert build_chat_completion_messages(restored.messages())[0]["content"][1]["type"] == "image_url"
+    window.conversation = restored
+    window._render_conversation()
+    assert window.transcript.messages[0].image_strip is not None
+
+
+def test_images_are_bounded_and_busy_paste_keeps_draft(window):
+    from PySide6.QtGui import QImage
+    from codepulse.desktop_attachments import image_pixmap
+    image = QImage(3000, 1500, QImage.Format.Format_RGB32)
+    image.fill(QColor("#5094ba"))
+    window._paste_image(image)
+    pixmap = image_pixmap(next(iter(window._attached_images.values())))
+    assert (pixmap.width(), pixmap.height()) == (2048, 1024)
+    window.busy = True
+    window._paste_image(image)
+    assert len(window._attached_images) == 1
+    window.busy = False
+    window._attached_images.clear()
+    for number in range(5):
+        image.fill(QColor(number, 80, 100))
+        window._paste_image(image)
+    assert len(window._attached_images) == 4
+    assert "最多" in window.status.text()
+
+
+def test_cancel_edit_restores_draft_images_and_resend_keeps_old_context(window, monkeypatch):
+    from PySide6.QtGui import QImage
+    from codepulse.desktop_attachments import encode_image
+    original = QImage(80, 60, QImage.Format.Format_RGB32)
+    original.fill(QColor("#708090"))
+    history_image = encode_image(original, "history.png")
+    window.conversation.add_user("原问题", images=[history_image], attachment_context="旧文件中的需求")
+    window.conversation.add_assistant("原回答")
+    window._render_conversation()
+    draft = QImage(80, 60, QImage.Format.Format_RGB32)
+    draft.fill(QColor("#cc8844"))
+    window._paste_image(draft)
+    images_before = dict(window._attached_images)
+    window.input.setPlainText("尚未发送的草稿")
+    message = window.transcript.messages[0]
+    window._edit_message(message)
+    assert list(window._attached_images.values()) == [history_image]
+    window._cancel_message_edit()
+    assert window._attached_images == images_before
+    assert window.input.toPlainText() == "尚未发送的草稿"
+    window._edit_message(message)
+    monkeypatch.setattr(window, "_launch_turn", lambda: None)
+    window.input.setPlainText("修订后的问题")
+    window.send()
+    assert window.conversation.history[0].images == [history_image]
+    assert "旧文件中的需求" in window.conversation.history[0].attachment_context
+
+
+def test_appearance_preview_cancel_and_save_preserve_readable_text(window):
+    from PySide6.QtWidgets import QSlider, QComboBox
+    from codepulse.preferences import load_preferences
+    original = window.preferences
+    user = window._start_message("user", "测试文字")
+    assistant = window._start_message("assistant", "**加粗**和 `代码`")
+    window._open_settings_now()
+    page = window._settings_dialog
+    page.findChild(QSlider, "appearance_glass_opacity").setValue(60)
+    page.findChild(QSlider, "appearance_bubble_opacity").setValue(25)
+    page.findChild(QSlider, "appearance_chat_font_size").setValue(20)
+    page.findChild(QComboBox, "appearance_chat_font_family").setCurrentText("Microsoft YaHei UI")
+    assert window._appearance_preferences.glass_opacity == 60
+    assert user.user_bubble.opacity == 25
+    assert user.body.font().pixelSize() == 20
+    assert assistant.body.toPlainText() == "加粗和 代码"
+    assert user.body.document().begin().begin().fragment().charFormat().foreground().color().alpha() == 255
+    assert window.preferences == original  # Preview never writes settings.
+    page.reject()
+    assert window._appearance_preferences.glass_opacity == original.glass_opacity
+    assert user.body.font().pixelSize() == original.chat_font_size
+    window._open_settings_now()
+    page = window._settings_dialog
+    page.findChild(QSlider, "appearance_chat_font_size").setValue(18)
+    page.findChild(QSlider, "appearance_scrollbar_width").setValue(28)
+    page.accept()
+    stored = load_preferences(window.preferences_path, 2)
+    assert stored.chat_font_size == 18
+    assert stored.scrollbar_width == 28
+    assert window.input.font().pixelSize() == 18
+    assert "width:28px" in window.transcript.verticalScrollBar().styleSheet()
+    streamed = window._start_message("assistant")
+    streamed.append("新的流式消息")
+    assert streamed.body.font().pixelSize() == 18
+    assert streamed.body.document().begin().blockFormat().lineHeight() == 28
+
+
+def test_retry_preserves_tool_results_and_unsent_draft(window, monkeypatch):
+    from codepulse.agent import ERROR_NOTICE
+    from codepulse.llm import ToolUseBlock
+    window._set_chat_mode(True)
+    window.conversation.add_user("修改文件")
+    window.conversation.add_assistant("", tool_uses=[ToolUseBlock("write-1", "write_file", {"path": "a.txt"})])
+    window.conversation.add_tool_result("write-1", "已成功写入")
+    window.conversation.add_assistant(ERROR_NOTICE)
+    window._render_conversation()
+    assert window._recovery_available
+    window.input.setPlainText("尚未提交的新问题")
+    window._attached_files["draft.txt"] = "草稿附件"
+    launched = []
+    monkeypatch.setattr(window, "_launch_turn", lambda: launched.append(True))
+    window._recover_turn()
+    assert launched == [True]
+    assert len(window.conversation.history) == 3
+    assert window.conversation.history[-1].tool_results[0].content == "已成功写入"
+    assert sum(message.content == "修改文件" for message in window.conversation.history) == 1
+    assert window.input.toPlainText() == "尚未提交的新问题"
+    assert window._attached_files["draft.txt"] == "草稿附件"
+
+
+def test_continue_partial_reply_keeps_reply_and_balanced_history(window, monkeypatch):
+    from codepulse.agent import CANCELLED_NOTICE
+    window._set_chat_mode(True)
+    window.conversation.add_user("解释实现")
+    window.conversation.add_assistant("完成的前半段")
+    window.conversation.add_assistant(CANCELLED_NOTICE)
+    window._render_conversation()
+    launched = []
+    monkeypatch.setattr(window, "_launch_turn", lambda: launched.append(True))
+    window._recover_turn(True)
+    assert launched == [True]
+    assert window.conversation.history[1].content == "完成的前半段"
+    assert window.conversation.history[-1].role == "user"
+    assert "不要重复" in window.conversation.history[-1].content
+    assert sum(message.content == "解释实现" for message in window.conversation.history) == 1
+
+
+def test_restored_partial_reply_offers_continue_without_text_notice(window):
+    from PySide6.QtWidgets import QPushButton
+    window.conversation.add_user("分析任务")
+    window.conversation.add_assistant("尚未完成的部分回复", turn_status="cancelled")
+    save_session(str(window.project), "stopped-partial", window.conversation)
+    _, window.conversation = load_session(str(window.project), "stopped-partial")
+    window._render_conversation()
+    assert window._recovery_available
+    assert window.transcript.current.findChild(QPushButton, "continueTurn") is not None
+    assert window.transcript.current.findChild(QPushButton, "retryTurn") is None
+
+
+def test_failed_turn_retry_completes_without_repeating_write(window, monkeypatch):
+    from PySide6.QtWidgets import QPushButton
+    from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
+    requests = []
+    class FakeProvider:
+        model = name = "offline"
+        def __init__(self, attempt):
+            self.attempt = attempt
+            self.calls = 0
+        async def stream(self, request):
+            requests.append(request)
+            self.calls += 1
+            if self.attempt == 1 and self.calls == 1:
+                yield ToolCallComplete("completed-write", "write_file", {"path": "result.txt", "content": "只写一次"})
+                yield StreamEnd(stop_reason="tool_calls")
+            elif self.attempt == 1:
+                raise RuntimeError("模拟连接中断")
+            else:
+                assert any(result.tool_use_id == "completed-write" and not result.is_error
+                           for message in request.messages for result in message.tool_results)
+                yield TextDelta("任务已恢复完成")
+                yield StreamEnd()
+    attempts = []
+    def provider(_config):
+        attempts.append(True)
+        return FakeProvider(len(attempts))
+    monkeypatch.setattr(desktop_loop, "new_provider", provider)
+    window.permission_mode = "bypassPermissions"
+    window.input.setPlainText("写入文件并总结")
+    window.send()
+    assert wait_until(lambda: not window.busy and window.loop is None, timeout=6)
+    assert (window.project / "result.txt").read_text(encoding="utf-8") == "只写一次"
+    retry = window.transcript.current.findChild(QPushButton, "retryTurn")
+    assert retry is not None
+    retry.click()
+    assert wait_until(lambda: not window.busy and window.loop is None, timeout=6)
+    assert len(attempts) == 2
+    assert len(requests) == 3
+    assert sum(message.content == "写入文件并总结" for message in window.conversation.history) == 1
+    assert window.conversation.history[-1].content == "任务已恢复完成"
+    assert not window._recovery_available
+    _, restored = load_session(str(window.project), window.session_id)
+    assert restored.history[-1].content == "任务已恢复完成"
+
+
+def test_add_menu_and_send_include_selected_file(window, tmp_path, monkeypatch):
+    # 菜单在构造时捕获绑定方法，桩必须打在开菜单之前。
+    called = []
+    monkeypatch.setattr(window, "_choose_files", lambda: called.append(True))
+    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert [row.title for row in window._add_menu.rows] == ["文件", "目标", "计划", "反馈"]
+    # 点「文件」直接进文件选择流程，不再经过「添加文件/打开文件夹」那层子菜单。
+    window._add_menu.rows[0].click()
+    QApplication.processEvents()
+    assert called == [True]
+    note = tmp_path / "task.txt"
+    note.write_text("具体任务", encoding="utf-8")
+    window._add_files([str(note)])
+    class IdleThread:
+        def __init__(self, *, target, daemon):
+            self.target = target
+        def start(self):
+            pass
+    monkeypatch.setattr(desktop_glass.threading, "Thread", IdleThread)
+    window.input.setPlainText("请处理附件")
+    window.send()
+    assert json.loads(window._turn_attachment_context) == [{"path": str(note.resolve()), "content": "具体任务"}]
+    assert window.conversation.history[0].content == "请处理附件"
+    window.busy = False
+
+
+def test_goal_plan_and_feedback_menu_actions(window, monkeypatch):
+    monkeypatch.setattr(window, "_ask_text", lambda title, initial, placeholder, accept: "检查质量" if title == "长期任务目标" else "请减少冗余")
+    window._edit_goal()
+    assert window.goal_text == "检查质量"
+    assert window._settings.value(window._goal_key(window.project)) == "检查质量"
+    window._toggle_plan_mode()
+    assert window.plan_mode and window.plan_badge.isVisible()
+    assert not window.permission_menu.isEnabled()
+    window._toggle_plan_mode()
+    assert not window.plan_mode and not window.plan_badge.isVisible()
+    assert window.permission_menu.isEnabled()
+    window.conversation.add_user("你好")
+    window.conversation.add_assistant("你好")
+    window.input.setPlainText("保留的草稿")
+    class IdleThread:
+        def __init__(self, *, target, daemon):
+            pass
+        def start(self):
+            pass
+    monkeypatch.setattr(desktop_glass.threading, "Thread", IdleThread)
+    window._send_feedback()
+    assert window.conversation.history[-1].content == "关于当前会话的反馈：\n请减少冗余"
+    assert "检查质量" in window._turn_attachment_context
+    assert window.input.toPlainText() == "保留的草稿"
+    window.busy = False
+    window._settings.remove(window._goal_key(window.project))
+
+
+def test_plan_menu_reaches_read_only_agent_mode(window, monkeypatch):
+    modes = []
+    class InspectingAgent:
+        def __init__(self, *args, permission_engine, **kwargs):
+            modes.append(permission_engine.mode)
+        async def run(self, conv):
+            conv.add_assistant("只读计划")
+            yield SimpleNamespace(text="只读计划", tool=None, notice=None, err=None)
+    monkeypatch.setattr(desktop_loop, "Agent", InspectingAgent)
+    monkeypatch.setattr(desktop_loop, "new_provider", lambda _cfg: object())
+    window._toggle_plan_mode()
+    window.input.setPlainText("检查项目并制定计划")
+    window.send()
+    deadline = time.monotonic()+5
+    while window.busy and time.monotonic() < deadline:
+        time.sleep(.01)
+        QApplication.processEvents()
+    assert modes == ["plan"]
+    assert not window.busy
+
+
+@pytest.mark.parametrize("size", [(940, 640), (1280, 820), (1660, 960)])
+def test_welcome_and_chat_layout(window, size):
+    window.resize(*size)
+    QTest.qWait(40)
+    assert_composer_visible(window)
+    window._set_chat_mode(True)
+    window._append("长回答。"*200)
+    assert_composer_visible(window)
+    assert window.transcript.isVisible()
+    assert window.transcript.geometry().bottom() < window.compose_group.geometry().top()
+
+
+@pytest.mark.parametrize("size", [(1045, 625), (1280, 820), (1660, 960)])
+@pytest.mark.parametrize("appearance", ["light", "dark"])
+def test_composer_matches_marked_width_and_message_edges(window, size, appearance):
+    """红线约为主区域 57%：长气泡两侧各对齐输入框，滚动后也不偏移。"""
+    from dataclasses import replace
+    assert window._apply_settings(replace(window.preferences, theme=appearance), changed_fields={"theme"})
+    window.resize(*size)
+    window._set_chat_mode(True)
+    window._start_message("user", "这是一条较长的用户问题。"*100)
+    window._start_message("assistant", "这是一条较长的 AI 答复。"*100)
+    QApplication.processEvents()
+    QTest.qWait(40)
+    window._layout_stage()
+    QApplication.processEvents()
+
+    composer = window.composer.mapTo(window.stage, QPoint(0, 0))
+    composer_right = window.composer.mapTo(window.stage, QPoint(window.composer.width(), 0)).x()
+    stage_width = window.stage.width()
+    assert abs(window.composer.width() - max(410, min(round(stage_width*.57), 740))) <= 2
+    assert abs(composer.x() - round(stage_width*.16)) <= 2
+
+    user, assistant = window.transcript.messages
+    user_right = user.user_bubble.mapTo(window.stage, QPoint(user.user_bubble.width(), 0)).x()
+    assistant_left = assistant.body.mapTo(window.stage, QPoint(0, 0)).x()
+    assert abs(user_right - composer_right) <= 2
+    assert abs(assistant_left - composer.x()) <= 2
+
+
+def test_prompt_input_grows_with_its_content(window):
+    """输入框曾被打死在 43px：多行内容只显示一行，也不随内容长高。"""
+    box = window.input
+    QApplication.processEvents()
+    assert box.height() == box.BASE_HEIGHT
+
+    box.setPlainText("一\n二\n三")
+    QApplication.processEvents()
+    assert box.height() == box.BASE_HEIGHT + 2 * box.fontMetrics().height()
+
+
+def test_prompt_input_shrinks_back_when_lines_go_away(window):
+    box = window.input
+    pitch = box.fontMetrics().height()
+
+    box.setPlainText("\n".join(f"第 {index} 行" for index in range(4)))
+    QApplication.processEvents()
+    assert box.height() == box.BASE_HEIGHT + 3 * pitch
+
+    box.setPlainText("只剩一行")
+    QApplication.processEvents()
+    assert box.height() == box.BASE_HEIGHT
+
+    box.setPlainText("一\n二\n三")
+    QApplication.processEvents()
+    box.clear()
+    QApplication.processEvents()
+    assert box.height() == box.BASE_HEIGHT
+
+
+def test_prompt_input_caps_its_height_and_falls_back_to_scrolling(window):
+    box = window.input
+    box.setPlainText("\n".join(f"第 {index} 行" for index in range(40)))
+    QApplication.processEvents()
+    assert box.height() == box._max_height()
+    assert box.verticalScrollBar().maximum() > 0
+
+
+def test_prompt_input_counts_soft_wrapped_lines(window):
+    """自动换行折出来的行不发 textChanged，只改文档尺寸 —— 同样要长高。"""
+    box = window.input
+    box.setPlainText("z" * (box.viewport().width() * 3))
+    QApplication.processEvents()
+    assert box._visual_line_count() > 1
+    assert box.height() > box.BASE_HEIGHT
+
+
+def test_prompt_input_growth_pushes_the_composer_up(window):
+    box = window.input
+    window._set_chat_mode(True)
+    QApplication.processEvents()
+    window._layout_stage()
+    QApplication.processEvents()
+    composer_before = window.compose_group.height()
+    transcript_before = window.transcript.height()
+
+    box.setPlainText("\n".join(f"第 {index} 行" for index in range(6)))
+    QApplication.processEvents()
+
+    assert window.compose_group.height() > composer_before
+    assert window.transcript.height() < transcript_before
+
+
+@pytest.mark.parametrize("size", [(940, 640), (1280, 820)])
+def test_composer_geometry_stays_stable_through_response_and_status(window, monkeypatch, size):
+    class IdleThread:
+        def __init__(self, **kwargs):
+            pass
+        def start(self):
+            pass
+    monkeypatch.setattr(desktop_glass.threading, "Thread", IdleThread)
+    window.resize(*size)
+    window._set_chat_mode(True)
+    window.conversation.add_user("问题")
+    window._start_message("user", "问题")
+    window._start_message("assistant")
+    QTest.qWait(50)
+
+    def bounds():
+        QApplication.processEvents()
+        return (
+            window.composer.mapTo(window.stage, QPoint(0, 0)), window.composer.size(),
+            window.permission_menu.geometry(), window.context_ring.geometry(),
+            window.provider_menu.geometry(), window.capability_menu.geometry(),
+            window.send_controls.geometry(),
+        )
+    idle = bounds()
+    window._launch_turn()
+    assert window.send_controls.currentWidget() is window.stop_button
+    assert window.stop_button.isVisible()
+    assert bounds() == idle
+    for text in ("正在回答。", "\n```python\nprint('hello')\n```\n" * 15):
+        window.messages.put(("event", SimpleNamespace(text=text, tool=None, notice=None, err=None,
+                                                       input_tokens=1234, output_tokens=56)))
+        window._drain()
+        window._layout_stage()
+        assert bounds() == idle
+    window._set_status("正在处理工具结果…")
+    assert bounds() == idle
+    window.messages.put(("finished",))
+    window._drain()
+    assert window.send_controls.currentWidget() is window.send_button
+    assert window.send_button.isVisible()
+    assert "输入" in window.status.text()
+    assert bounds() == idle
+    window._set_status("很长的状态提示：" + "文件路径/" * 200)
+    assert bounds() == idle
+    window.total_input_tokens = window.total_output_tokens = 0
+    window._set_status("会话已删除", timeout_ms=50)
+    assert wait_until(window.status.isHidden, timeout=.5)
+    assert bounds() == idle
+
+
+def test_window_backdrop_and_text_opacity(window):
+    assert window.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+    assert window.windowOpacity() == 1.0
+    image = window.grab().toImage()
+    ratio = image.devicePixelRatio()
+    # A chosen picture seals the backdrop; the default glass remains translucent.
+    # 采样点必须避开顶栏——顶栏是整窗唯一的不透明带（下面单独断言）。
+    for x, y in ((15, 220), (500, 160), (1100, 200)):
+        alpha = image.pixelColor(round(x*ratio), round(y*ratio)).alpha()
+        assert alpha == 255 if not window._background_pixmap.isNull() else alpha < 255
+    # 顶栏不透明是刻意的：壁纸再花，面包屑那一条也不透出背景。
+    # 顶栏只在**右侧**、不横跨整窗，所以采样点要落在它自己的几何范围内。
+    top_y = round((window.topbar.height() - 6) * ratio)
+    origin = window.topbar.mapTo(window, QPoint(0, 0))
+    assert image.pixelColor(round((origin.x() + 40)*ratio), top_y).alpha() == 255
+    assert image.pixelColor(round((origin.x() + window.topbar.width() - 40)*ratio), top_y).alpha() == 255
+    if sys.platform == "win32" and has_real_windowing():
+        # 离屏平台下 DwmSetWindowAttribute 拿不到真实 HWND，这里必然为 False，
+        # 那是环境事实而不是功能回归。
+        assert window.acrylic_enabled
+    assert window.input.viewport().autoFillBackground() is False
+    window._toggle_files()
+    QApplication.processEvents()
+    assert window.files_panel.isVisible()
+    assert "rgba" in window.styleSheet()
+
+
+def test_topbar_left_side_is_untouched(window):
+    """☰ 与面包屑属于顶栏**左侧**，不在「右侧动作区」实现范围内。
+
+    这条是范围守卫：左侧一旦被顺手动到（改文案、改 objectName、丢掉侧栏开关），
+    这里就会红。
+    """
+    assert window.side_toggle.objectName() == "topBarTool"
+    assert window.side_toggle.text() == "☰"
+    assert window.side_toggle.toolTip() == "显示 / 隐藏侧栏"
+    assert window.crumb_project.text() == (window.project.name or str(window.project))
+    assert window.crumb_project.toolTip() == str(window.project)
+    assert window.chat_title.text() == "新会话"
+    assert not window.busy
+
+    window.side_toggle.click()
+    QApplication.processEvents()
+    assert window.side.isHidden()          # 开关仍然有效
+    window.side_toggle.click()
+    QApplication.processEvents()
+    assert not window.side.isHidden()
+
+
+def test_topbar_covers_only_the_right_column(window):
+    """顶栏属于右侧栏：只覆盖右侧面板顶部，左侧侧栏保持整窗全高。
+
+    这是用户明确纠正过的一条——「顶部不透明是对右侧面板说的」。
+    顶栏一旦又变回全宽，或侧栏被顶栏挤下去，这条就会红。
+    """
+    QApplication.processEvents()
+    side_origin = window.side.mapTo(window, QPoint(0, 0))
+    bar_origin = window.topbar.mapTo(window, QPoint(0, 0))
+
+    assert side_origin.y() == 0                     # 侧栏顶到窗口上沿
+    assert window.side.height() == window.height()  # 且是整窗全高
+    assert bar_origin.x() >= window.side.width()    # 顶栏从侧栏右缘起
+    assert bar_origin.y() == 0
+    assert window.topbar.width() < window.width()   # 不是全宽
+
+
+def test_topbar_spark_opens_the_capability_menu_and_sets_the_mode(window):
+    """⚡ Spark 是能力模式的快捷入口，与输入栏那个下拉共享同一份状态。"""
+    window._capability_menu_from_topbar()
+    labels = [row.text() for row in window._topbar_popup.rows]
+    window._topbar_popup.close()
+    assert labels == ["快速", "均匀（当前）", "极致"]      # 当前档带标记
+
+    window._pick_capability("thorough")
+
+    assert window.capability_mode == "thorough"
+    assert window.capability_menu.currentData() == "thorough"   # 输入栏那侧同步
+    assert window.preferences.capability_mode == "thorough"     # 落进偏好
+
+
+def test_topbar_copy_full_text_hits_the_clipboard(window):
+    """「复制全文」走 分享会话 菜单，仍然可用。"""
+    window.conversation.add_user("第一个问题")
+    window.conversation.add_assistant("第一条回复")
+    window.conversation.add_user("第二个问题")
+    window.conversation.add_assistant("第二条回复")
+
+    window._copy_conversation()
+    text = QApplication.clipboard().text()
+    assert "你：\n第一个问题" in text
+    assert "CodePulse：\n第二条回复" in text
+
+
+def test_topbar_drops_the_three_icon_capsule(window):
+    """三枚图标的胶囊（复制 / 回退 / 面板）已按用户要求移除，只保留 ⋯。
+
+    功能没丢：复制在消息悬停菜单里，回退在变更卡片上，项目文件面板在侧栏。
+    """
+    assert not hasattr(window, "topbar_group")
+    assert not hasattr(window, "icon_copy")
+    assert not hasattr(window, "icon_convert")
+    assert not hasattr(window, "icon_panel")
+    assert not hasattr(window, "_copy_last_reply")
+    assert window.more_button.parent() is window.topbar
+
+
+def test_topbar_share_and_more_menus_list_their_actions(window):
+    window._share_menu()
+    share = [row.text() for row in window._topbar_popup.rows]
+    window._topbar_popup.close()
+    assert share == ["导出 Markdown", "导出 JSON", "复制全文", "在文件夹中显示"]
+
+    window._more_menu()
+    more = [row.text() for row in window._topbar_popup.rows]
+    window._topbar_popup.close()
+    assert more == ["重命名会话", "导出会话", "删除会话", "设置"]
+
+
+def test_wallpaper_panels_touch_and_navigation_is_whiter(window):
+    background = QPixmap(8, 8)
+    background.fill(QColor(25, 88, 155))
+    window._background_pixmap = background
+    window._background_cache_key = None
+    window._toggle_files()
+    window.update()
+    QTest.qWait(40)
+    assert window.right_column.x() == window.side.x() + window.side.width()
+    assert window.files_panel.x() == window.right_column.x() + window.right_column.width()
+    image = window.grab().toImage()
+    ratio = image.devicePixelRatio()
+    y = round(window.height() * .52 * ratio)
+    side_edge = window.side.x() + window.side.width()
+    dock_edge = window.files_panel.x()
+    colors = [image.pixelColor(round(x*ratio), y) for x in
+              (side_edge-5, side_edge+5, dock_edge-5, dock_edge+5)]
+    assert colors[0].red() > colors[1].red() + 120
+    assert colors[3].red() > colors[2].red() + 100
+    assert abs(colors[1].red()-colors[2].red()) <= 2
+    assert background.toImage().pixelColor(0, 0).red() == 25
+
+
+def test_sidebar_drag_limits_restore_and_follow_window_size(window):
+    splitter = window.navigation_splitter
+    assert splitter.handle(1).cursor().shape() == Qt.CursorShape.SplitHCursor
+    for position, expected in ((100000, .40), (-100000, .20), (round(window.width()*.30), .30)):
+        splitter.moveSplitter(position, 1)
+        QApplication.processEvents()
+        assert abs(window.side.width()/window.width()-expected) < .002
+    remembered = float(window._settings.value("sidebar_ratio"))
+    window.resize(1420, 900)
+    QApplication.processEvents()
+    assert abs(window.side.width()/window.width()-remembered) < .002
+    window._toggle_sidebar()
+    QApplication.processEvents()
+    window._toggle_sidebar()
+    QApplication.processEvents()
+    assert abs(window.side.width()/window.width()-remembered) < .002
+    from codepulse.desktop_layout import NavigationSplitter
+    restored = NavigationSplitter(window._settings)
+    assert restored.ratio == remembered
+    restored.deleteLater()
+
+
+def test_reference_message_footer_stays_visible_and_restores_marks(window):
+    from dataclasses import replace
+    from codepulse.llm import ToolUseBlock
+    assert window._apply_settings(replace(window.preferences, theme="dark"),
+                                  changed_fields={"theme"})
+    window.conversation.add_user("检查这个文件")
+    window.conversation.add_assistant("先读取", tool_uses=[ToolUseBlock("read", "read_file", {"path": "README.md"})])
+    window.conversation.add_tool_result("read", "已读取")
+    window.conversation.add_assistant("文件 `README.md` 已检查，**保留原有记录**。")
+    original = list(window.conversation.history)
+    window._render_conversation()
+    window._set_chat_mode(True)
+    QApplication.processEvents()
+    QTest.qWait(80)
+    window._layout_stage()
+    QApplication.processEvents()
+    user, answer = window.transcript.messages
+    activity = answer.activity
+    assert activity.divider.isHidden()
+    assert "1次操作" in activity.summary_toggle.text()
+    assert user.user_bubble.height() <= 36
+    assert answer.column_layout.indexOf(answer.footer_slot) >= 0
+    assert answer.footer.isVisible()
+    assert answer.time_label.isVisible()
+    before = answer.geometry()
+    QApplication.sendEvent(answer, QEvent(QEvent.Type.Enter))
+    QApplication.processEvents()
+    assert answer.footer.isVisible()
+    assert answer.geometry() == before
+    assert answer.footer_slot.y() >= answer.body.geometry().bottom()
+    answer.pin_button.click()
+    assert answer.pin_button.isChecked()
+    activity.summary_toggle.click()
+    assert activity.process_content.isVisible()
+    assert "1次操作" in activity.summary_toggle.text()
+    window._render_conversation()
+    restored = window.transcript.messages[-1]
+    assert restored.pin_button.isChecked()
+    restored.pin_button.click()
+    assert window.conversation.history == original
+    assert window._apply_settings(replace(window.preferences, theme="light"),
+                                  changed_fields={"theme"})
+    assert restored.pin_button.isHidden()
+    assert not restored.activity.divider.isHidden()
+    assert restored.column_layout.indexOf(restored.footer_slot) >= 0
+
+
+def test_reference_inline_code_wraps_and_never_paints_chips_over_fences(window):
+    from dataclasses import replace
+    assert window._apply_settings(replace(window.preferences, theme="dark"),
+                                  changed_fields={"theme"})
+    from codepulse.desktop_chat import ChatMessage
+    row = ChatMessage("assistant", "", window)
+    row.append("检查 `release-catalog.json`。\n\n```python\nvalue = 1\n```\n\n")
+    row.append("`一个很长的行内代码字段名称用于验证窄窗口下的换行` 结束。\n\n```python\na = 1\nb = 2\nc = 3\nd = 4\n```\n")
+    row.set_width(230)
+    row.resize(230, row.sizeHint().height())
+    row.show()
+    QApplication.processEvents()
+    document = row.body.document()
+    chips = []
+    for begin, end in row.body._inline_codes:
+        cursor = QTextCursor(document)
+        cursor.setPosition(begin)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        chips.append(cursor.selectedText())
+    assert "release-catalog.json" in chips
+    assert not any("value =" in text or "a =" in text for text in chips)
+    rects = row.body.inline_code_rects()
+    assert len(rects) > len(chips)
+    assert all(rect.height() > 0 and rect.width() > 0 for rect in rects)
+    assert len(row.body._code_cards) == 1
+    assert len([button for button in row._code_buttons if not button.isHidden()]) == 1
+    assert "结束。" in row.body.toPlainText()
+    row.close()
+    row.deleteLater()
+
+
+def test_reference_jump_to_latest_and_streaming_keep_manual_scroll_position(window):
+    from dataclasses import replace
+    assert window._apply_settings(replace(window.preferences, theme="dark"),
+                                  changed_fields={"theme"})
+    window._set_chat_mode(True)
+    answer = window._start_message("assistant", "\n".join(f"第 {i} 行回复内容" for i in range(80)))
+    QApplication.processEvents()
+    window._layout_stage()
+    QApplication.processEvents()
+    bar = window.transcript.verticalScrollBar()
+    assert bar.maximum() > 100
+    bar.setValue(80)
+    assert window.transcript.jump_button.isVisible()
+    answer.append("\n新的流式内容")
+    QApplication.processEvents()
+    assert bar.value() == 80
+    window.transcript.jump_button.click()
+    QApplication.processEvents()
+    assert bar.value() == bar.maximum()
+    assert window.transcript.jump_button.isHidden()
+
+
+def test_markdown_text_fonts_stay_uniform_after_code_and_stream_deltas(window):
+    from PySide6.QtGui import QFont
+    from codepulse.desktop_typography import FONT_STACK
+    message = window._start_message("assistant", "")
+    message.append("# 标题\n\n普通正文与 **加粗中文**，以及 `inline code`。\n\n```python\nvalue = 1\n```\n")
+    message.append("\n- 列表正文\n\n代码后的普通中文。")
+    fragments = []
+    block = message.body.document().firstBlock()
+    while block.isValid():
+        iterator = block.begin()
+        while not iterator.atEnd():
+            fragment = iterator.fragment()
+            if fragment.isValid() and fragment.text().strip():
+                fragments.append((fragment.text(), fragment.charFormat()))
+            iterator += 1
+        block = block.next()
+    assert any("代码后的普通中文" in text for text, _ in fragments)
+    for text, fmt in fragments:
+        if fmt.fontFixedPitch():
+            assert fmt.fontFamilies()[0] == "Consolas"
+        else:
+            assert fmt.fontFamilies() == [message.font_family, *FONT_STACK]
+            assert fmt.fontHintingPreference() == QFont.HintingPreference.PreferFullHinting
+    assert any("加粗中文" in text and fmt.fontWeight() == 700 for text, fmt in fragments)
+    assert any("inline code" in text and fmt.fontFixedPitch() for text, fmt in fragments)
+
+
+@pytest.mark.parametrize("photo_size,target_size", [((120, 180), (320, 180)), ((240, 120), (160, 160)),
+                                                    ((120, 180), (640, 360))])
+def test_wallpaper_fit_preserves_all_four_edges(qapp, photo_size, target_size):
+    from PySide6.QtCore import QSize
+    from PySide6.QtGui import QPainter
+
+    photo = QPixmap(*photo_size)
+    photo.fill(QColor("#515151"))
+    w, h = photo_size
+    with QPainter(photo) as painter:
+        painter.fillRect(0, 0, w, 12, QColor("red"))
+        painter.fillRect(0, h-12, w, 12, QColor("green"))
+        painter.fillRect(0, 12, 12, h-24, QColor("blue"))
+        painter.fillRect(w-12, 12, 12, h-24, QColor("yellow"))
+    result = desktop_glass.SilverDesktopApp._compose_background(photo, QSize(*target_size)).toImage()
+    tw, th = target_size
+    scale = min(tw/w, th/h)
+    left, top = (tw-round(w*scale))//2, (th-round(h*scale))//2
+    right, bottom = tw-left-1, th-top-1
+    assert result.pixelColor(tw//2, top+2) == QColor("red")
+    assert result.pixelColor(tw//2, bottom-2) == QColor("green")
+    assert result.pixelColor(left+2, th//2) == QColor("blue")
+    assert result.pixelColor(right-2, th//2) == QColor("yellow")
+    assert result.pixelColor(0, 0).alpha() == 255
+    assert result.pixelColor(0, 0) != QColor("white")
+    assert photo.toImage().pixelColor(w//2, 0) == QColor("red")
+
+
+def test_wallpaper_fill_can_preserve_top_or_bottom(qapp):
+    from PySide6.QtCore import QSize
+    from PySide6.QtGui import QPainter
+
+    photo = QPixmap(60, 180)
+    with QPainter(photo) as painter:
+        for y, color in ((0, "red"), (60, "green"), (120, "blue")):
+            painter.fillRect(0, y, 60, 60, QColor(color))
+    for position, color in (("top", "red"), ("center", "green"), ("bottom", "blue")):
+        result = desktop_glass.SilverDesktopApp._compose_background(photo, QSize(180, 90), "fill", position)
+        assert result.toImage().pixelColor(90, 45) == QColor(color)
+
+
+def test_window_corners_have_filled_background(window):
+    background = QPixmap(8, 8)
+    background.fill(QColor(25, 88, 155))
+    window._background_pixmap = background
+    window._background_cache_key = None
+    window.update()
+    QTest.qWait(40)
+    image = window.grab().toImage()
+    ratio = image.devicePixelRatio()
+    for x in (4, window.width()-5):
+        for y in (4, window.height()-5):
+            assert image.pixelColor(round(x*ratio), round(y*ratio)).alpha() == 255
+
+
+def test_small_file_panel_and_restore_sidebar(window):
+    window.resize(940, 640)
+    QTest.qWait(40)
+    window._toggle_files()
+    QApplication.processEvents()
+    assert window.files_panel.isVisible()
+    assert window.side.isHidden()
+    assert_composer_visible(window)
+    window._toggle_files()
+    QApplication.processEvents()
+    assert window.side.isVisible()
+
+
+def test_history_restore_and_new_chat(window):
+    conv = Conversation()
+    conv.add_user("之前的问题")
+    conv.add_assistant("之前的回答")
+    save_session(str(window.project), "saved", conv, title="已保存的会话")
+    window._refresh_sessions()
+    window._open_selected_session(window.sessions_box.item(0))
+    assert window.session_id == "saved"
+    assert window.chat_title.text() == "已保存的会话"
+    assert "之前的回答" in window.transcript.toPlainText()
+    assert_composer_visible(window)
+    window.new_chat()
+    assert window.session_id is None
+    assert window.welcome.isVisible()
+    assert window.transcript.isHidden()
+    assert window.chat_title.text() == "新会话"
+    window.sessions_box.clear()
+    window._open_session_by_id("saved")
+    assert window.chat_title.text() == "已保存的会话"
+
+
+def test_first_prompt_sets_a_short_heading_after_assigning_the_session_id(window, monkeypatch):
+    class IdleThread:
+        def __init__(self, **kwargs):
+            pass
+        def start(self):
+            pass
+    monkeypatch.setattr(desktop_glass.threading, "Thread", IdleThread)
+    prompt = "调整权限规则与界面行为，保留现有功能并核对所有交互细节"
+    window._begin_turn(prompt)
+    assert window.session_id
+    assert window.chat_title.text() != "新会话"
+    assert len(window.chat_title.text()) <= 23
+    assert window.chat_title.toolTip() == prompt
+    heading = window.chat_title.text()
+    window.busy = False
+    window._begin_turn("再补充一个问题")
+    assert window.chat_title.text() == heading
+    window.busy = False
+
+
+@pytest.mark.parametrize("approve,expected", [(True, "allow_once"), (False, "deny")])
+def test_permission_dialog_returns_original_decisions(window, approve, expected):
+    loop = asyncio.new_event_loop()
+    try:
+        future = loop.create_future()
+        request = SimpleNamespace(tool_name="write_file", content="修改 example.py", arguments={}, reason="此操作需要授权")
+        window._show_permission(request, future, loop)
+        QApplication.processEvents()
+        assert window.permission_dialog.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        if approve:
+            window.permission_dialog.accept()
+        else:
+            window.permission_dialog.reject()
+        loop.run_until_complete(asyncio.sleep(0))
+        assert future.result() == expected
+    finally:
+        loop.close()
+
+
+def test_enter_streams_and_saves_without_network(window, monkeypatch):
+    class FakeAgent:
+        def __init__(self, *args, **kwargs):
+            pass
+        async def run(self, conversation):
+            for text in ("你好，", "银白主题已更新。"):
+                yield SimpleNamespace(text=text, tool=None, notice=None, err=None)
+            conversation.add_assistant("你好，银白主题已更新。")
+    monkeypatch.setattr(desktop_loop, "Agent", FakeAgent)
+    monkeypatch.setattr(desktop_loop, "new_provider", lambda _cfg: object())
+    window.provider_menu.setCurrentIndex(1)
+    assert window.provider_index == 1
+    window.input.setPlainText("检查新界面")
+    assert window.send_button.isEnabled()
+    QTest.keyClick(window.input, Qt.Key.Key_Return)
+    assert window.busy
+    assert not window.provider_menu.isEnabled()
+    deadline = time.monotonic()+5
+    while (window.busy or window.loop is not None) and time.monotonic() < deadline:
+        QTest.qWait(20)
+    assert not window.busy
+    assert "你好，银白主题已更新。" in window.transcript.toPlainText()
+    _, restored = load_session(str(window.project), window.session_id)
+    assert restored.history[-1].content == "你好，银白主题已更新。"
+    assert not window.send_button.isEnabled()
+    assert window.provider_menu.isEnabled()
+    assert_composer_visible(window)
+
+
+def test_shift_enter_adds_newline(window):
+    window.input.setPlainText("第一行")
+    window.input.moveCursor(window.input.textCursor().MoveOperation.End)
+    QTest.keyClick(window.input, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+    assert "\n" in window.input.toPlainText()
+    assert not window.busy
+
+
+def test_messages_are_right_and_left_with_regular_sans_font(window):
+    from PySide6.QtGui import QFont, QFontDatabase, QFontInfo
+    window._start_message("user", "用户第一行\n用户第二行")
+    window._start_message("assistant")
+    window._append("回复第一段\n回复第二段")
+    found = {}
+    for message in window.transcript.messages:
+        block = message.body.document().begin()
+        while block.isValid():
+            found[block.text()] = block.blockFormat().alignment()
+            block = block.next()
+    assert found["用户第一行"] & Qt.AlignmentFlag.AlignLeft
+    assert found["用户第二行"] & Qt.AlignmentFlag.AlignLeft
+    assert found["回复第一段"] & Qt.AlignmentFlag.AlignLeft
+    assert found["回复第二段"] & Qt.AlignmentFlag.AlignLeft
+    style = window.transcript.current.body.textCursor().charFormat()
+    # 字族断言打在这一个常量上：换字体（如现在换成苹方）时不必再改测试。
+    assert style.font().family() == typography.FONT_FAMILY
+    assert style.font().weight() == typography.font_weight()
+    assert style.font().pixelSize() == 16
+    assert style.font().hintingPreference() == QFont.HintingPreference.PreferFullHinting
+    assert style.foreground().color().name() == "#202124"
+    assert style.foreground().color().alpha() == 255
+    assert window.input.font().pixelSize() == 16
+    # QFontInfo 报告的是"实际解析到的字体"：测试进程不会加载 ~/.codepulse/fonts/，
+    # 所以只在系统真的装了这套字时才有确定答案，否则这层断言让位于环境。
+    if sys.platform == "win32" and typography.FONT_FAMILY in QFontDatabase.families():
+        resolved = QFontInfo(style.font())
+        assert resolved.family() == typography.FONT_FAMILY
+    assert window.transcript.current.body.document().begin().blockFormat().lineHeight() == 26
+    assert window.side.geometry().top() == 0
+
+
+def test_the_default_face_is_the_weight_heavier_one():
+    """界面与偏好共用随客户端分发的圆体 Medium 字重。"""
+    from codepulse import preferences
+
+    assert typography.FONT_FAMILY == typography.FONT_STACK[0]
+    assert preferences.CHAT_FONT_CHOICES[0] == typography.FONT_FAMILY
+    assert typography.FONT_FAMILY == "Resource Han Rounded CN"
+    assert typography.font_weight() == 500
+    # 设置里能选的每一项都要能在回退链里解析到，否则选了会静默退化到系统默认。
+    for name in preferences.CHAT_FONT_CHOICES:
+        assert name in typography.FONT_STACK
+
+
+def test_medium_face_puts_more_ink_on_the_page_than_regular(qapp):
+    """把"Medium 更清晰"钉成可回归的事实：同字号下墨量要明显更高。
+
+    墨量 = 纸面(白)与墨色之间的覆盖率均值，直接对应"看着实不实"。
+    """
+    from PySide6.QtGui import QFont, QFontDatabase, QImage, QPainter
+
+    if not typography.load_user_fonts():
+        pytest.skip("用户字体目录为空，没法比真实字面")
+    if "PingFang SC Medium" not in QFontDatabase.families():
+        pytest.skip("没装载苹方 Medium 字面")
+
+    def coverage(family):
+        dpr, width, height = 1.5, 600, 40
+        image = QImage(int(width * dpr), int(height * dpr), QImage.Format.Format_ARGB32_Premultiplied)
+        image.setDevicePixelRatio(dpr)
+        image.fill(QColor("#ffffff"))
+        painter = QPainter(image)
+        font = QFont(family)
+        font.setFamilies([family, *typography.FONT_STACK])
+        font.setPixelSize(14)
+        font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
+        painter.setFont(font)
+        painter.setPen(QColor("#000000"))
+        painter.drawText(4, 0, width - 8, height,
+                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                         "你看一下我这个项目和刚才的反向代理")
+        painter.end()
+        grey = image.convertToFormat(QImage.Format.Format_Grayscale8)
+        grey.setDevicePixelRatio(1.0)
+        raw = grey.constBits().tobytes()
+        stride, w, h = grey.bytesPerLine(), grey.width(), grey.height()
+        total = sum(255 - value for y in range(h) for value in raw[y * stride: y * stride + w])
+        return total / (255 * w * h)
+
+    heavy = coverage("PingFang SC Medium")
+    thin = coverage("PingFang SC")
+    assert heavy > thin * 1.1, f"Medium 墨量 {heavy:.4f} 未明显高于 Regular {thin:.4f}"
+
+
+def test_clicking_elsewhere_clears_selected_chat_and_input_text(window):
+    window._set_chat_mode(True)
+    message = window._start_message("assistant", "选中这段消息后，点击别处应取消高亮。")
+    QApplication.processEvents()
+    cursor = message.body.textCursor()
+    cursor.select(QTextCursor.SelectionType.Document)
+    message.body.setTextCursor(cursor)
+    assert message.body.textCursor().hasSelection()
+
+    QTest.mouseClick(window.chat_title, Qt.MouseButton.LeftButton)
+    assert not message.body.textCursor().hasSelection()
+
+    window.input.setPlainText("输入框中的选中文字")
+    cursor = window.input.textCursor()
+    cursor.select(QTextCursor.SelectionType.Document)
+    window.input.setTextCursor(cursor)
+    QTest.mouseClick(window.chat_title, Qt.MouseButton.LeftButton)
+    assert not window.input.textCursor().hasSelection()
+
+
+def test_message_footer_copy_and_existing_edit_cancel(window, monkeypatch):
+    window.conversation.add_user("原始问题\n第二行")
+    window.conversation.add_assistant("回复内容")
+    window._render_conversation()
+    window._set_chat_mode(True)
+    QApplication.processEvents()
+    # Native tests share the desktop pointer; establish the non-hover state.
+    QTest.mouseMove(window.input.viewport(), QPoint(8, 8))
+    QApplication.processEvents()
+    user, assistant = window.transcript.messages
+    assert user.heading.isHidden() and assistant.heading.isHidden()
+    assert user.footer.isVisible()
+    geometry = user.geometry()
+    QApplication.sendEvent(user.column, QEvent(QEvent.Type.Enter))
+    assert not user.footer.isHidden()
+    QApplication.processEvents()
+    assert user.geometry() == geometry
+    assert user.time_label.text()
+    assert user.footer_slot.geometry().top() >= user.body.geometry().bottom()
+    copied = []
+    monkeypatch.setattr(QApplication, "clipboard", staticmethod(lambda: SimpleNamespace(setText=copied.append)))
+    user.copy_button.click()
+    assert copied == ["原始问题\n第二行"]
+    assert user.copy_button.copied
+    QApplication.sendEvent(user.column, QEvent(QEvent.Type.Leave))
+    assert user.footer.isVisible()
+    assistant.copy_button.click()
+    assert copied[-1] == "回复内容"
+    window.input.setPlainText("未发草稿")
+    user.edit_button.click()
+    assert window.edit_notice.isVisible()
+    assert window.input.toPlainText() == "原始问题\n第二行"
+    assert window.conversation.history[0].content == "原始问题\n第二行"
+    window.cancel_edit_button.click()
+    assert window.input.toPlainText() == "未发草稿"
+    assert window.edit_notice.isHidden()
+    window.transcript.set_busy(True)
+    assert not user.edit_button.isEnabled()
+
+
+def test_edit_resend_creates_branch_and_preserves_original_history(window, monkeypatch):
+    from codepulse.llm import TextDelta, StreamEnd
+    captured = []
+    class LocalProvider:
+        name, model, context_window = "local", "test-model", 32768
+        async def stream(self, request):
+            captured.append([message.content for message in request.messages])
+            yield TextDelta("编辑后的回复")
+            yield StreamEnd("end_turn")
+    monkeypatch.setattr(desktop_loop, "new_provider", lambda _cfg: LocalProvider())
+    window.conversation.add_user("原始问题")
+    window.conversation.add_assistant("原始回复")
+    save_session(str(window.project), "original", window.conversation)
+    original_clock = window.conversation.history[0].created_at
+    window.session_id = "original"
+    window._render_conversation()
+    window._set_chat_mode(True)
+    window.transcript.messages[0].edit_button.click()
+    window.input.setPlainText("修改后的问题")
+    window.send()
+    deadline = time.monotonic()+5
+    while window.busy and time.monotonic() < deadline:
+        QTest.qWait(10)
+    assert not window.busy and not window._last_error
+    assert captured[0] == ["修改后的问题"]
+    assert window.session_id != "original"
+    assert [m.content for m in window.conversation.history] == ["修改后的问题", "编辑后的回复"]
+    _, original = load_session(str(window.project), "original")
+    assert [m.content for m in original.history] == ["原始问题", "原始回复"]
+    assert original.history[0].created_at == original_clock
+    _, edited = load_session(str(window.project), window.session_id)
+    assert edited.history[0].created_at is not None
+
+
+def test_exception_object_is_visible_and_does_not_break_queue(window):
+    window.busy = True
+    window.messages.put(("event", SimpleNamespace(text=None, tool=None, notice=None, err=RuntimeError("中转站返回 502"))))
+    window.messages.put(("finished",))
+    window._drain()
+    assert "中转站返回 502" in window.transcript.toPlainText()
+    assert "请求失败" in window.status.text()
+    assert not window.busy
+    assert window.provider_menu.isEnabled()
+
+
+@pytest.mark.parametrize("stop_immediately", [False, True])
+def test_stop_cancels_model_wait_and_worker_is_closed_before_ready(window, monkeypatch, stop_immediately):
+    class WaitingAgent:
+        def __init__(self, *args, **kwargs):
+            pass
+        async def run(self, conv):
+            await asyncio.sleep(100)
+            yield SimpleNamespace(text="不会到达", tool=None, notice=None, err=None)
+    monkeypatch.setattr(desktop_loop, "Agent", WaitingAgent)
+    monkeypatch.setattr(desktop_loop, "new_provider", lambda _cfg: object())
+    window.input.setPlainText("停止测试")
+    window.send()
+    deadline = time.monotonic()+3
+    if not stop_immediately:
+        while window.task is None and time.monotonic() < deadline:
+            time.sleep(.01)
+            QApplication.processEvents()
+    window.stop()
+    while window.busy and time.monotonic() < deadline:
+        time.sleep(.01)
+        QApplication.processEvents()
+    assert not window.busy
+    assert window.loop is None
+    assert window.task is None
+    assert "已停止" in window.status.text()
+    assert window.transcript.activity().phase_label.text() == "已停止"
+    assert not window.transcript.activity().running
+
+
+def test_actual_sdk_agent_and_desktop_stream_then_restore(window, monkeypatch):
+    import json
+    import httpx
+    from codepulse.config import ProviderConfig
+    from codepulse.llm.openai_provider import OpenAIProvider
+    captured = []
+    def respond(request):
+        captured.append(json.loads(request.content))
+        events = [
+            {"type": "response.output_text.delta", "delta": "连接正常。"},
+            {"type": "response.completed", "response": {"id": "resp_test", "output": [], "usage": {"input_tokens": 3, "output_tokens": 3, "total_tokens": 6}}},
+        ]
+        body = "".join("data: "+json.dumps(event, ensure_ascii=False)+"\n\n" for event in events)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
+    cfg = ProviderConfig("test", "openai", "test-key", "test-model", context_window=32768)
+    window.providers = [cfg]
+    window.provider_index = 0
+    def factory(_cfg):
+        provider = OpenAIProvider(cfg)
+        provider._client = provider._client.with_options(http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+        return provider
+    monkeypatch.setattr(desktop_loop, "new_provider", factory)
+    window.input.setPlainText("连接测试")
+    window.send()
+    deadline = time.monotonic()+5
+    while window.busy and time.monotonic() < deadline:
+        time.sleep(.01)
+        QApplication.processEvents()
+    assert not window.busy
+    assert not window._last_error
+    assert "连接正常。" in window.transcript.toPlainText()
+    assert captured and captured[0]["stream"] is True
+    assert any(item.get("content") == "连接测试" for item in captured[0]["input"])
+    _, conv = load_session(str(window.project), window.session_id)
+    assert conv.history[-1].content == "连接正常。"
+    window.new_chat()
+    window._open_selected_session(window.sessions_box.item(0))
+    assert "连接正常。" in window.transcript.toPlainText()
+
+
+def test_glass_model_popup_keyboard_selection_and_dismissal(window):
+    selector = window.provider_menu
+    selector.showPopup()
+    QApplication.processEvents()
+    popup = selector.popup
+    assert popup.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+    assert selector.screen().availableGeometry().contains(popup.frameGeometry())
+    assert popup.y()+popup.height() < selector.mapToGlobal(selector.rect().topLeft()).y()
+    QTest.keyClick(popup.rows[0], Qt.Key.Key_Down)
+    QApplication.processEvents()
+    QTest.keyClick(popup.rows[1], Qt.Key.Key_Return)
+    QApplication.processEvents()
+    assert selector.popup is None
+    assert window.provider_index == 1
+    assert selector.text() == "other-model"
+    selector.showPopup()
+    QApplication.processEvents()
+    QTest.keyClick(selector.popup.rows[1], Qt.Key.Key_Escape)
+    QApplication.processEvents()
+    assert selector.popup is None
+    assert window.provider_index == 1
+
+
+@pytest.mark.parametrize("button_name", ["add_button", "permission_menu", "provider_menu", "capability_menu"])
+@pytest.mark.parametrize("route", ["window", "widget"])
+def test_composer_menu_trigger_click_toggles_popup(window, button_name, route):
+    control = getattr(window, button_name)
+    point = control.mapTo(window, control.rect().center())
+    # Route through QWindow so Qt performs the real popup mouse grab/replay.
+    def click_trigger():
+        if route == "window":
+            QTest.mouseClick(window.windowHandle(), Qt.MouseButton.LeftButton, pos=point)
+        else:
+            QTest.mouseClick(control, Qt.MouseButton.LeftButton)
+    for _ in range(2):
+        click_trigger()
+        QApplication.processEvents()
+        popup = QApplication.activePopupWidget()
+        assert popup is not None and popup.isVisible()
+        click_trigger()
+        QApplication.processEvents()
+        assert QApplication.activePopupWidget() is None
+
+
+def test_add_button_keeps_clicked_shade_until_pointer_leaves(window, monkeypatch):
+    control = window.add_button
+    pointer = [control.mapToGlobal(control.rect().center())]
+    monkeypatch.setattr(desktop_glass.QCursor, "pos", lambda: pointer[0])
+    initial = control.grab().toImage().pixelColor(control.width() // 2, 4)
+
+    QTest.mouseClick(control, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert window._add_menu is not None and window._add_menu.isVisible()
+    # Opening a popup can send a synthetic Leave without moving the pointer.
+    QApplication.sendEvent(control, QEvent(QEvent.Type.Leave))
+    QTest.qWait(80)
+    clicked = control.grab().toImage().pixelColor(control.width() // 2, 4)
+    assert clicked.lightness() < initial.lightness()
+
+    QTest.mouseClick(control, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert window._add_menu is None
+    assert control.grab().toImage().pixelColor(control.width() // 2, 4) == clicked
+
+    # Keyboard focus must not keep the clicked background after the pointer exits.
+    control.setFocus()
+    pointer[0] = window.input.mapToGlobal(QPoint(3, 3))
+    assert wait_until(lambda: not control._clicked_hover, timeout=.5)
+    assert control.grab().toImage().pixelColor(control.width() // 2, 4) == initial
+    assert not control._hover_reset_timer.isActive()
+
+
+def test_text_context_menus_are_readable_and_localized(window):
+    message = window._start_message("assistant", "这是一条可以复制的回复。")
+    QApplication.processEvents()
+    position = message.body.viewport().rect().center()
+    QApplication.sendEvent(message.body.viewport(), QContextMenuEvent(
+        QContextMenuEvent.Reason.Mouse, position,
+        message.body.viewport().mapToGlobal(position)))
+    menu = QApplication.activePopupWidget()
+    assert isinstance(menu, TextContextPopup)
+    assert [row.title for row in menu.rows] == ["复制", "全选"]
+    assert menu.rows[0].isEnabled()
+    from codepulse.desktop_popup import POPUP_MARGIN
+    assert menu.grab().toImage().pixelColor(menu.width() // 2, POPUP_MARGIN+4).lightness() > 180
+    menu.rows[0].click()
+    assert QApplication.clipboard().text() == "这是一条可以复制的回复。"
+
+    event = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, position,
+                              message.body.viewport().mapToGlobal(position))
+    show_text_context_popup(message.body, event, link="https://example.org/history")
+    menu = QApplication.activePopupWidget()
+    assert [row.title for row in menu.rows] == ["复制", "复制链接地址", "全选"]
+    menu.rows[1].click()
+    assert QApplication.clipboard().text() == "https://example.org/history"
+
+    window.input.setPlainText("输入框文字")
+    position = window.input.viewport().rect().center()
+    QApplication.sendEvent(window.input.viewport(), QContextMenuEvent(
+        QContextMenuEvent.Reason.Mouse, position,
+        window.input.viewport().mapToGlobal(position)))
+    menu = QApplication.activePopupWidget()
+    assert isinstance(menu, TextContextPopup)
+    assert [row.title for row in menu.rows] == ["撤销", "重做", "剪切", "复制", "粘贴", "全选"]
+    menu.close()
+
+    field = ChatLineEdit("会话标题", window)
+    field.show()
+    position = field.rect().center()
+    QApplication.sendEvent(field, QContextMenuEvent(
+        QContextMenuEvent.Reason.Mouse, position, field.mapToGlobal(position)))
+    menu = QApplication.activePopupWidget()
+    assert isinstance(menu, TextContextPopup)
+    assert [row.title for row in menu.rows] == ["撤销", "重做", "剪切", "复制", "粘贴", "全选"]
+    menu.close()
+    field.deleteLater()
+
+
+def test_recent_session_menu_targets_the_chosen_duplicate_title(window, monkeypatch, tmp_path):
+    for session_id in ("one", "two"):
+        conv = Conversation()
+        conv.add_user("你好")
+        conv.add_assistant(f"来自 {session_id} 的回复")
+        save_session(str(window.project), session_id, conv)
+    window._refresh_sessions()
+    target = next(item for index in range(window.sessions_box.count())
+                  if (item := window.sessions_box.item(index)).data(Qt.ItemDataRole.UserRole) == "one")
+    position = window.sessions_box.visualItemRect(target).center()
+    QApplication.sendEvent(window.sessions_box.viewport(), QContextMenuEvent(
+        QContextMenuEvent.Reason.Mouse, position,
+        window.sessions_box.viewport().mapToGlobal(position)))
+    menu = QApplication.activePopupWidget()
+    assert isinstance(menu, desktop_glass.GlassSessionPopup)
+    assert menu.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+    assert [row.text() for row in menu.rows] == ["置顶", "重命名", "导出", "删除"]
+    monkeypatch.setattr(window, "_ask_session_title", lambda _current: "玉林天气")
+    QTest.mouseClick(menu.rows[1], Qt.MouseButton.LeftButton)
+    assert load_session(str(window.project), "one")[0].title == "玉林天气"
+    assert load_session(str(window.project), "two")[0].title == "你好"
+    export_path = tmp_path / "exported.md"
+    monkeypatch.setattr(desktop_glass.QFileDialog, "getSaveFileName", lambda *args, **kwargs: (str(export_path), "Markdown (*.md)"))
+    window._export_session(target)
+    assert "来自 one 的回复" in export_path.read_text(encoding="utf-8")
+    assert "来自 two 的回复" not in export_path.read_text(encoding="utf-8")
+    window._open_selected_session(target)
+    assert window.session_id == "one"
+    # Opening moves the conversation in "Recent" and replaces its list items.
+    target = next(window.sessions_box.item(i) for i in range(window.sessions_box.count())
+                  if window.sessions_box.item(i).data(Qt.ItemDataRole.UserRole) == "one")
+    window._show_session_menu(window.sessions_box.visualItemRect(target).center())
+    QTest.mouseClick(window._session_menu.rows[-1], Qt.MouseButton.LeftButton)
+    assert QApplication.activeModalWidget() is None
+    assert all(meta.session_id != "one" for meta in desktop_glass.list_sessions(str(window.project)))
+    assert load_session(str(window.project), "two")[0].title == "你好"
+    assert window.session_id is None and not window.transcript.messages
+    assert window.status.isVisible() and window.status.text() == "会话已删除"
+    assert wait_until(window.status.isHidden, timeout=4.0)
+    assert window.status.text() == ""
+    assert_composer_visible(window)
+
+
+def test_expiring_notification_does_not_clear_a_newer_error(window):
+    window._set_status("会话已删除", timeout_ms=50)
+    window._set_status("删除失败：会话不存在")
+    QTest.qWait(100)
+    assert window.status.isVisible()
+    assert window.status.text() == "删除失败：会话不存在"
+
+
+def test_rename_editor_uses_glass_dialog(window):
+    def complete():
+        dialog = QApplication.activeModalWidget()
+        assert isinstance(dialog, desktop_glass.GlassDialog)
+        assert dialog.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        field = dialog.findChild(QLineEdit)
+        field.setText("新标题")
+        dialog.accept()
+    QTimer.singleShot(0, complete)
+    assert window._ask_session_title("旧标题") == "新标题"
+
+
+def test_glass_dialog_region_matches_final_size(window):
+    """对话框的圆角区域必须按布局后的最终尺寸算。
+
+    回归：第一次裁剪发生在 `showEvent`，而原生窗口矩形比 Qt 的 `size()` 晚一拍，
+    那时按旧尺寸算出的区域会把对话框永久裁成顶部一条边——用户看到的就是"点开一片
+    空白、还点不动"。断言落在**实际下发的区域**上，而不是 Qt 的 `size()`：后者在裁剪
+    那一刻就已经是最终值，察觉不到这个 bug。
+    """
+    if sys.platform != "win32":
+        pytest.skip("窗口区域裁剪是 Win32 专有路径")
+    dialog = desktop_glass.GlassDialog(window)
+    dialog.setFixedWidth(420)
+    layout = QVBoxLayout(dialog)
+    layout.setContentsMargins(24, 22, 24, 22)
+    layout.addWidget(desktop_glass.label("长期任务目标", font_size=20))
+    dialog.show()
+    QApplication.processEvents()
+    QTest.qWait(80)
+    shape = dialog._native_shape
+    assert shape is not None, "对话框从未做过区域裁剪"
+    expected = round(dialog.height() * dialog.devicePixelRatio())
+    assert abs(shape[2] - expected) <= 2, f"区域高度 {shape[2]} 与最终高度 {expected} 不符"
+    dialog.close()
+
+
+def test_glass_dialog_escape_closes_without_title_bar(window):
+    """无边框对话框没有关闭按钮，Esc 必须能退出——否则界面看起来就是卡死。"""
+    dialog = desktop_glass.GlassDialog(window)
+    dialog.setModal(True)
+    layout = QVBoxLayout(dialog)
+    field = desktop_glass.ChatPlainTextEdit("")
+    layout.addWidget(field)
+    dialog.show()
+    QApplication.processEvents()
+    field.setFocus()
+    QTest.keyClick(field, Qt.Key.Key_Escape)
+    QApplication.processEvents()
+    assert not dialog.isVisible()
+    dialog.close()
+
+
+def test_permission_icon_renders_at_device_pixel_ratio(window):
+    """权限图标必须按目标 devicePixelRatio 渲染成物理像素再标回逻辑尺寸。
+
+    回归：在 150%/200% 缩放的屏幕上，18px 的位图若不按 dpr 渲染会被放大插值，
+    三个档位图标看着是糊的（用户实测截图缩放比 1.5）。另外 dpr 要进缓存键，
+    否则第二种缩放会命中第一种那份位图。
+    """
+    scaled = desktop_glass.permission_icon("permission-full", "#202124", 18, dpr=1.5)
+    assert scaled.devicePixelRatio() == 1.5
+    assert scaled.width() == 27, f"物理尺寸应为 18*1.5=27，实际 {scaled.width()}"
+    unscaled = desktop_glass.permission_icon("permission-full", "#202124", 18)
+    assert unscaled.width() == 18 and unscaled.devicePixelRatio() == 1.0
+
+
+@pytest.mark.parametrize("theme_name", ["light", "dark"])
+def test_full_access_selector_keeps_accent_while_disabled(qapp, theme_name):
+    selector = desktop_glass.GlassSelector("工具权限")
+    selector.setProperty("composerFlat", True)
+    selector.setProperty("hideArrow", True)
+    selector.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    selector.addItem("完全访问", "bypassPermissions", icon="permission-full")
+    selector.resize(180, 30)
+    original_theme = desktop_glass.theme.current()
+    try:
+        desktop_glass.theme.set_theme(theme_name)
+        # `composerFlat` 让选择器按「白色岛」绘制：`paintEvent` 里包了
+        # `theme.light_surface()`，两种主题下墨色都取**浅色档**的强调色。
+        # 期望值必须在同一个作用域里算，否则深色档会拿 #f1d451 比对实际画出的 #e0602c。
+        with desktop_glass.theme.light_surface():
+            accent = desktop_glass.theme.color(desktop_glass.theme.accent())
+
+        def rendered_accent_counts():
+            image = QPixmap(selector.size())
+            image.fill(Qt.GlobalColor.transparent)
+            selector.render(image)
+            pixels = image.toImage()
+            # 16px 图标的细线经过抗锯齿后与背景混色，按暖色像素判断；
+            # 文字的实心像素则必须精确匹配当前主题的权限强调色。
+            icon_pixels = sum(
+                pixels.pixelColor(x, y).red() - pixels.pixelColor(x, y).blue() > 30
+                and pixels.pixelColor(x, y).red() - pixels.pixelColor(x, y).green() > 15
+                for x in range(6, 22) for y in range(pixels.height())
+            )
+            text_pixels = sum(pixels.pixelColor(x, y) == accent
+                              for x in range(28, pixels.width() - 6) for y in range(pixels.height()))
+            return icon_pixels, text_pixels
+
+        enabled_counts = rendered_accent_counts()
+        assert all(count > 0 for count in enabled_counts), "图标和文字均应使用权限强调色"
+        selector.setEnabled(False)
+        assert rendered_accent_counts() == enabled_counts
+        selector.showPopup()
+        assert selector.popup is None
+    finally:
+        desktop_glass.theme.set_theme(original_theme)
+        selector.deleteLater()
+
+
+def test_reference_chrome_refreshes_only_its_own_window(window, monkeypatch):
+    """`apply()` 重刷样式表时只能刷自己这棵树。
+
+    无参 `refresh_widgets()` 等于遍历 `QApplication.allWidgets()`，也就是**进程里所有窗口**；
+    而 `apply()` 在 `ReferenceChrome.__init__` 里就会被调一次，那时窗口还没构造完。
+    多文件连跑时进程里还留着前面用例的窗口，逐条 `setStyleSheet`/`update` 踩到它们
+    就是 `Windows fatal exception 0xc0000374`（Qt 堆损坏，崩点还会漂移）。收窄到本窗口后，
+    9 个桌面测试文件连跑 287 条不再崩（原先是第 12 条必崩）。
+    """
+    theme = desktop_glass.theme
+    window.apply_theme(theme.LIGHT)  # 浅色档才会走 `refresh_widgets` 那条分支
+    calls = []
+    monkeypatch.setattr(theme, "refresh_widgets", lambda root=None: calls.append(root))
+    window.reference_chrome.apply()
+    assert calls == [window], f"应当只刷本窗口，实际 root={calls}"
+
+
+def test_permission_arrow_rotates_with_popup_and_reverses_on_close(window):
+    selector = window.permission_menu
+    assert selector.arrowAngle == 0
+    selector.click()
+    assert selector.popup is not None
+    # 逐帧采样替代固定 qWait：既等到终态，也保留"确实经过中间态"的断言。
+    opening = sample_until(selector, lambda: selector.arrowAngle == 180)
+    assert opening[-1] == 180
+    assert any(0 < angle < 180 for angle in opening), opening
+    selector.popup.close()
+    closing = sample_until(selector, lambda: selector.arrowAngle == 0)
+    assert closing[-1] == 0
+    assert any(0 < angle < 180 for angle in closing), closing
+
+
+@pytest.mark.parametrize("index,mode,write,command", [
+    (0, "default", "ask", "ask"),
+    (1, "acceptEdits", "allow", "ask"),
+    (2, "bypassPermissions", "allow", "allow"),
+])
+def test_permission_selector_controls_worker_decisions(window, monkeypatch, index, mode, write, command):
+    from codepulse.permission import PermissionEngine
+    received = []
+    class InspectingAgent:
+        def __init__(self, *args, permission_engine, **kwargs):
+            engine = permission_engine
+            received.append((engine.mode,
+                engine.check("write_file", {"path": "mode-check.txt", "content": "test"}).effect,
+                engine.check("bash", {"command": "echo permission-check"}).effect,
+                engine.check("bash", {"command": "git reset --hard HEAD"}).effect))
+        async def run(self, conv):
+            conv.add_assistant("模式检查完成")
+            yield SimpleNamespace(text="模式检查完成", tool=None, notice=None, err=None)
+    monkeypatch.setattr(desktop_loop, "Agent", InspectingAgent)
+    monkeypatch.setattr(desktop_loop, "new_provider", lambda _cfg: object())
+    monkeypatch.setattr(desktop_loop, "PermissionEngine", lambda cwd, **kwargs: PermissionEngine(cwd, user_dir=window.project/"test-home", **kwargs))
+    assert window.permission_menu.count() == 3
+    window.permission_menu.showPopup()
+    QApplication.processEvents()
+    window.permission_menu.popup.rows[index].click()
+    QApplication.processEvents()
+    assert window.permission_menu.currentData() == mode
+    assert window.permission_mode == mode
+    window.input.setPlainText("权限模式检查")
+    window.send()
+    assert not window.permission_menu.isEnabled()
+    window.permission_menu.showPopup()
+    assert window.permission_menu.popup is None
+    deadline = time.monotonic()+5
+    while window.busy and time.monotonic() < deadline:
+        time.sleep(.01)
+        QApplication.processEvents()
+    assert not window.busy
+    assert received == [(mode, write, command, "deny")]
+    assert window.permission_menu.isEnabled()
+
+
+def test_inline_waiting_time_freezes_after_reply(window, monkeypatch):
+    import threading
+    ready = threading.Event()
+    class WaitingAgent:
+        def __init__(self, *args, **kwargs):
+            pass
+        async def run(self, conv):
+            while not ready.is_set():
+                await asyncio.sleep(.01)
+            conv.add_assistant("完成回复")
+            yield SimpleNamespace(text="完成回复", tool=None, notice=None, err=None)
+    monkeypatch.setattr(desktop_loop, "Agent", WaitingAgent)
+    monkeypatch.setattr(desktop_loop, "new_provider", lambda _cfg: object())
+    window.input.setPlainText("检查处理过程")
+    window.send()
+    activity = window.transcript.activity()
+    QApplication.processEvents()
+    assert activity.isVisible()
+    assert "正在连接模型" in activity.phase_label.text()
+    activity.started = time.monotonic()-92
+    activity.tick()
+    assert "1分钟 32秒" in activity.elapsed_label.text()
+    assert window.status.isHidden()
+    ready.set()
+    deadline = time.monotonic()+5
+    while window.busy and time.monotonic() < deadline:
+        time.sleep(.01)
+        QApplication.processEvents()
+    assert not window.busy
+    assert not activity.running
+    assert activity.elapsed_label.text().startswith("已处理")
+    frozen = activity.elapsed_label.text()
+    activity.tick()
+    assert activity.elapsed_label.text() == frozen
+    assert "完成回复" in window.transcript.toPlainText()
+    window.new_chat()
+    assert window.transcript.activity() is None
+
+
+@pytest.mark.skipif(
+    not has_real_windowing(),
+    reason="离屏平台下真实子进程 + 事件泵轮询会触发 Qt access violation（平台插件产物，非产品缺陷）",
+)
+def test_real_read_and_command_records_are_expandable_and_restore(window, monkeypatch):
+    from codepulse.llm import TextDelta, ToolCallStart, ToolCallComplete, StreamEnd
+    (window.project/"hello.txt").write_text("<script>literal text</script>\n工具检查内容", encoding="utf-8")
+    class LocalProvider:
+        name = "local-check"
+        model = "test-model"
+        context_window = 32768
+        def __init__(self):
+            self.round = 0
+        async def stream(self, request):
+            self.round += 1
+            if self.round == 1:
+                yield TextDelta("我会读取文件，并执行一条检查命令。")
+                for identifier, name, args in [("read", "read_file", {"path":"hello.txt"}), ("shell", "bash", {"command":"echo UI_TOOL_CHECK_OK"})]:
+                    yield ToolCallStart(identifier, name)
+                    yield ToolCallComplete(identifier, name, args)
+                yield StreamEnd("tool_calls")
+            else:
+                yield TextDelta("文件读取和命令执行完成。")
+                yield StreamEnd("end_turn")
+    monkeypatch.setattr(desktop_loop, "new_provider", lambda _cfg: LocalProvider())
+    window.permission_menu.setCurrentIndex(2)
+    window.input.setPlainText("运行本地工具检查")
+    window.send()
+    deadline = time.monotonic()+8
+    while window.busy and time.monotonic() < deadline:
+        time.sleep(.01)
+        QApplication.processEvents()
+    assert not window.busy
+    assert not window._last_error
+    activity = window.transcript.activity()
+    assert activity.summary_toggle.isVisible()
+    assert activity.summary_toggle.text().startswith("用时 ")
+    assert activity.process_content.isHidden()
+    assert activity.records["read"].state == "end"
+    assert "<script>literal text</script>" in activity.records["read"].content.toPlainText()
+    shell = activity.records["shell"]
+    assert shell.state == "end"
+    assert "UI_TOOL_CHECK_OK" in shell.content.toPlainText()
+    assert "退出码：0" in shell.content.toPlainText()
+    assert "已运行命令" in shell.toggle.text()
+    assert "我会读取文件" in activity.commentary.toPlainText()
+    assert "文件读取和命令执行完成" in window.transcript.current.body.toPlainText()
+    activity.summary_toggle.click()
+    assert activity.process_content.isVisible()
+    assert shell.toggle.isChecked()
+    shell.toggle.click()
+    assert shell.details.isHidden()
+    shell.toggle.click()
+    assert not shell.details.isHidden()
+    assert not activity.records["read"].toggle.isChecked()
+    window.new_chat()
+    window._open_selected_session(window.sessions_box.item(0))
+    restored = [message.activity for message in window.transcript.messages if message.activity]
+    assert len(restored) == 1
+    assert restored[0].summary_toggle.isVisible()
+    assert restored[0].process_content.isHidden()
+    assert restored[0].records["shell"].state == "end"
+    assert "UI_TOOL_CHECK_OK" in restored[0].records["shell"].content.toPlainText()
+    assert "文件读取和命令执行完成" in window.transcript.messages[-1].body.toPlainText()
+
+
+def test_restored_multi_step_turn_keeps_one_collapsed_process_summary(window):
+    from codepulse.llm import ToolUseBlock
+    conv = Conversation()
+    conv.add_user("帮我查资料")
+    conv.add_assistant("先查询天气", tool_uses=[ToolUseBlock("weather", "mcp__weather__get_weather", {"city": "玉林"})])
+    conv.add_tool_result("weather", '{"天气":"晴"}')
+    conv.add_assistant("再读取文件", tool_uses=[ToolUseBlock("file", "read_file", {"path": "README.md"})])
+    conv.add_tool_result("file", "文件内容")
+    conv.add_assistant("这是最终答复。")
+    for index, message in enumerate(conv.history):
+        message.created_at = 100 + index*5
+    window.conversation = conv
+    window._render_conversation()
+    assistants = [message for message in window.transcript.messages if message.role == "assistant"]
+    assert len(assistants) == 1
+    assistant = assistants[0]
+    assert assistant.body.toPlainText() == "这是最终答复。"
+    assert assistant.activity.process_content.isHidden()
+    assert assistant.activity.summary_toggle.text().startswith("用时 25秒")
+    assert set(assistant.activity.records) == {"weather", "file"}
+
+
+def test_long_reply_grows_inside_chat_scroll_without_clipping(window):
+    window._set_chat_mode(True)
+    window._start_message("assistant")
+    window._append("一段较长的回复，验证换行和滚动。"*300)
+    QApplication.processEvents()
+    QTest.qWait(50)
+    body = window.transcript.current.body
+    assert body.height() >= body.document().size().height()
+    assert window.transcript.verticalScrollBar().maximum() > 0
+    assert window.transcript.verticalScrollBar().value() == window.transcript.verticalScrollBar().maximum()
+
+
+def test_chat_clip_reaches_header_and_composer_edges(window):
+    window._set_chat_mode(True)
+    QApplication.processEvents()
+    origin = window.transcript.viewport().mapTo(window, QPoint(0, 0))
+    header_end = window.topbar.mapTo(window, QPoint(0, window.topbar.height())).y()
+    assert origin.y() == header_end
+    assert window.transcript.geometry().bottom()+1 == window.compose_group.geometry().top()
+
+
+def test_project_sidebar_and_recent_keep_all_histories_and_compact_layout(window, tmp_path):
+    from codepulse import desktop_theme as theme
+    first = Conversation()
+    first.add_user("本项目的问题")
+    second = Conversation()
+    second.add_user("另一个项目的问题")
+    peer = tmp_path / "Lab"
+    peer.mkdir()
+    save_session(str(window.project), "reference-first", first)
+    save_session(str(peer), "reference-second", second)
+    window.project_registry.add(peer)
+    window.session_id = "reference-first"
+    window.apply_theme(theme.DARK)
+    reference = window.reference_chrome
+    assert reference.active
+    assert window.sessions_box.count() == 2
+    navigation = window.sidebar_navigation
+    # 深色档那四块侧栏控件（nav / filters / grouping / pins）已被删除：它们被
+    # `SidebarNavigation` 无条件隐藏，且后者覆盖了同样的需求。
+    for name in ("nav", "filters", "grouping", "pins"):
+        assert not hasattr(reference, name), f"深色档的 {name} 又被加回来了"
+    assert window.projects_scroll.isVisible() and window.sessions_heading.isVisible()
+    assert window.new_button.text() == "新聊天"
+    assert window.project in navigation.project_lists
+    assert navigation.project_lists[window.project].count() == 1
+    navigation.toggle_pin("reference-second", peer)
+    # 置顶现在真的会重排列表（原来只写 QSettings，没人读）。
+    assert window.sessions_box.item(0).data(Qt.ItemDataRole.UserRole) == "reference-second"
+    assert window.sessions_box.count() == 2
+    assert load_session(str(peer), "reference-second")[1].history[0].content == "另一个项目的问题"
+    navigation.toggle_pin("reference-second", peer)
+    window.apply_theme(theme.LIGHT)
+    QApplication.processEvents()
+    assert not reference.active
+    assert window.projects_scroll.isVisible()
+    assert window.session_search.isHidden()
+    assert window.new_button.isVisible()
+
+
+def test_new_chat_button_creates_independent_project_chats_and_preserves_old_history(window, tmp_path):
+    peer = tmp_path / "another-project"
+    peer.mkdir()
+    previous = Conversation()
+    previous.add_user("原有项目的历史问题")
+    previous.add_assistant("原有项目的回答")
+    save_session(str(window.project), "existing-chat", previous)
+    initial = window.project
+    window._set_project(peer, opened=True)
+    window.new_button.click()
+    first = window.session_id
+    assert first and not window.conversation.history
+    assert window.sidebar_navigation.context_project.text() == peer.name
+    assert window.sidebar_navigation.computer.text() == "此计算机"
+    assert window.sidebar_navigation.project_lists[peer].item(0).data(Qt.ItemDataRole.UserRole) == first
+    window.conversation.add_user("这个项目的新问题")
+    window.conversation.add_assistant("这条会话的回答")
+    window._refresh_sessions()
+    window.new_button.click()
+    second = window.session_id
+    assert first != second and not window.conversation.history
+    assert len(load_session(str(peer), first)[1].history) == 2
+    assert load_session(str(peer), second)[1].history == []
+    assert len(load_session(str(initial), "existing-chat")[1].history) == 2
+    children = window.sidebar_navigation.project_lists[peer]
+    older = next(children.item(i) for i in range(children.count()) if children.item(i).data(Qt.ItemDataRole.UserRole) == first)
+    window._open_selected_session(older)
+    assert window.conversation.history[0].content == "这个项目的新问题"
+    assert window.sessions_box.item(0).data(Qt.ItemDataRole.UserRole) == first
+    assert len(window.sidebar_navigation.project_lists[peer].findItems("新聊天", Qt.MatchFlag.MatchExactly)) == 1
+    window._remember_project_view(save=True)
+    reopened = desktop_glass.SilverDesktopApp(initial)
+    try:
+        reopened._set_project(peer, opened=True)
+        reopened._refresh_sessions()
+        assert {reopened.sidebar_navigation.project_lists[peer].item(i).data(Qt.ItemDataRole.UserRole)
+                for i in range(reopened.sidebar_navigation.project_lists[peer].count())} == {first, second}
+    finally:
+        reopened.close()
+        reopened.deleteLater()
+
+
+def test_opening_old_cross_project_chat_moves_it_to_recent_without_modifying_archive(window, tmp_path):
+    old = Conversation()
+    old.add_user("早期项目的老对话")
+    save_session(str(window.project), "old", old)
+    original_project = window.project
+    peer = tmp_path / "later-project"
+    peer.mkdir()
+    newer = Conversation()
+    newer.add_user("另一个项目更新的对话")
+    save_session(str(peer), "newer", newer)
+    window.project_registry.add(peer)
+    window._refresh_sessions()
+    assert window.sessions_box.item(0).data(Qt.ItemDataRole.UserRole) == "newer"
+    window._open_selected_session(window.sessions_box.item(0))
+    old_item = next(window.sessions_box.item(i) for i in range(window.sessions_box.count())
+                    if window.sessions_box.item(i).data(Qt.ItemDataRole.UserRole) == "old")
+    from codepulse.sessions import get_session_file_path
+    archive = get_session_file_path(original_project, "old")
+    before = archive.read_bytes()
+    window._open_selected_session(old_item)
+    assert window.project == original_project
+    assert window.sessions_box.item(0).data(Qt.ItemDataRole.UserRole) == "old"
+    assert archive.read_bytes() == before
+    assert original_project in window.sidebar_navigation.project_lists
+    # A background update must not count as reopening the peer conversation.
+    time.sleep(.01)
+    newer.add_assistant("后台补充的回答")
+    save_session(str(peer), "newer", newer)
+    window._refresh_sessions()
+    assert window.sessions_box.item(0).data(Qt.ItemDataRole.UserRole) == "old"
+
+
+def test_project_chat_menu_survives_refresh_and_targets_its_own_project(window, tmp_path, monkeypatch):
+    original = window.project
+    peer = tmp_path / "peer-menu"
+    peer.mkdir()
+    for project in (original, peer):
+        conversation = Conversation()
+        conversation.add_user("相同标题")
+        save_session(str(project), "same-id", conversation)
+    window._set_project(peer, opened=True)
+    window._refresh_sessions()
+    children = window.sidebar_navigation.project_lists[peer]
+    position = children.visualItemRect(children.item(0)).center()
+    window.conversation_view._show_session_menu(position, source=children)
+    menu = window._session_menu
+    window._refresh_sessions()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    monkeypatch.setattr(window, "_ask_session_title", lambda _: "只改另一个项目")
+    rename = next(row for row in menu.rows if row.text() == "重命名")
+    rename.click()
+    assert load_session(str(peer), "same-id")[0].title == "只改另一个项目"
+    assert load_session(str(original), "same-id")[0].title == "相同标题"
+    assert window.sidebar_navigation.project_lists[peer].item(0).text() == "只改另一个项目"
+
+
+def test_empty_project_chat_reopens_with_its_identity_and_welcome_layout(window):
+    from PySide6.QtGui import QShortcut
+    shortcut = next(s for s in window.findChildren(QShortcut) if s.key().toString() == "Ctrl+N")
+    shortcut.activated.emit()
+    identity = window.session_id
+    window.close()
+    reopened = desktop_glass.SilverDesktopApp(window.project)
+    try:
+        assert reopened.session_id == identity
+        assert not reopened.conversation.history
+        assert not reopened.showing_chat
+        assert reopened.chat_title.toolTip() == "新聊天"
+        assert reopened.sidebar_navigation.project_lists[reopened.project].item(0).data(Qt.ItemDataRole.UserRole) == identity
+    finally:
+        reopened.close()
+        reopened.deleteLater()
+
+
+def test_clearing_project_selection_preserves_project_history_and_separates_general_chats(window):
+    from codepulse import desktop_theme as theme
+    original = window.project
+    window.sidebar_navigation.new_chat()
+    project_id = window.session_id
+    window.conversation.add_user("属于项目的对话")
+    window.conversation.add_assistant("原有回答")
+    window.input.setPlainText("项目未发送草稿")
+    theme_before = theme.current()
+    window.sidebar_navigation.clear_project.click()
+    assert window.selected_project is None
+    assert window.sidebar_navigation.context_project.text() == "选择项目"
+    assert window.sidebar_navigation.clear_project.isHidden()
+    assert window.crumb_project.text() == "普通聊天"
+    assert theme.current() == theme_before
+    assert original in window.project_paths
+    assert window._general_project not in window.project_paths
+    assert not any(button.property("projectActive") for button in window.project_buttons.values())
+    assert [m.content for m in load_session(str(original), project_id)[1].history] == ["属于项目的对话", "原有回答"]
+    window.new_button.click()
+    general_id = window.session_id
+    window.conversation.add_user("没有项目的普通聊天")
+    window._refresh_sessions()
+    assert len(load_session(str(window._general_project), general_id)[1].history) == 1
+    assert {window.sessions_box.item(i).data(Qt.ItemDataRole.UserRole) for i in range(window.sessions_box.count())} == {project_id, general_id}
+    window._set_project(original, opened=True)
+    assert window.selected_project == original
+    assert window.session_id == project_id
+    assert window.input.toPlainText() == "项目未发送草稿"
+    assert not window.sidebar_navigation.clear_project.isHidden()
+    window.sidebar_navigation.clear_project.click()
+    assert window.session_id == general_id
+    assert window.conversation.history[0].content == "没有项目的普通聊天"
+
+
+def test_unselected_project_and_both_chat_histories_survive_reopen(window):
+    original = window.project
+    window.new_button.click()
+    project_id = window.session_id
+    window.conversation.add_user("重启之前的项目聊天")
+    window.sidebar_navigation.clear_project.click()
+    window.new_button.click()
+    general_id = window.session_id
+    window.conversation.add_user("重启之前的普通聊天")
+    window.close()
+    reopened = desktop_glass.SilverDesktopApp(original)
+    try:
+        assert reopened.selected_project is None
+        assert reopened.session_id == general_id
+        assert reopened.conversation.history[0].content == "重启之前的普通聊天"
+        assert reopened.sidebar_navigation.context_project.text() == "选择项目"
+        assert reopened._general_project not in reopened.project_paths
+        reopened._set_project(original, opened=True)
+        assert reopened.session_id == project_id
+        assert reopened.conversation.history[0].content == "重启之前的项目聊天"
+    finally:
+        reopened.close()
+        reopened.deleteLater()
+
+
+def test_clear_selection_during_reply_is_ignored(window):
+    original = window.project
+    window.busy = True
+    window.sidebar_navigation.clear_project.click()
+    assert window.selected_project == original
+    assert not window._general_project.exists()
+    window.busy = False
+
+
+def test_general_recent_entry_reopens_without_becoming_a_registered_project(window):
+    original = window.project
+    window.sidebar_navigation.clear_project.click()
+    window.new_button.click()
+    identity = window.session_id
+    window.conversation.add_user("从最近打开的普通聊天")
+    window._set_project(original, opened=True)
+    item = next(window.sessions_box.item(i) for i in range(window.sessions_box.count())
+                if window.sessions_box.item(i).data(Qt.ItemDataRole.UserRole) == identity)
+    window._open_selected_session(item)
+    assert window.selected_project is None
+    assert window.session_id == identity
+    assert window._general_project not in window.project_buttons
+    assert window.conversation.history[0].content == "从最近打开的普通聊天"
+    item = window.sessions_box.item(0)
+    window._delete_session(item)
+    assert window.selected_project is None and window.session_id is None
+    assert original in window.project_buttons
+
+
+def test_the_reference_chrome_draws_no_window_traffic_lights(window):
+    """侧栏顶部那排 macOS 红黄绿交通灯已被用户要求去掉，别再回来。
+
+    走**控件树**而不是 `grab()` 取像素：在这个文件靠后的位置对窗口做截图会触发
+    Qt 的堆损坏（Windows 0xc0000374），加了不划算。这里改为断言"侧栏里没有任何
+    控件带着交通灯那三个颜色"，复制粘贴回来也会被抓到。
+    视觉效果另用离线探针核对过（侧栏顶部 80px 内三色像素均为 0）。
+    """
+    from PySide6.QtWidgets import QPushButton, QWidget
+    from codepulse import desktop_theme as theme
+
+    window.apply_theme(theme.DARK)
+    QApplication.processEvents()
+    assert window.reference_chrome.active
+
+    side = window.side
+    lights = ("#ff6058", "#ffca2f", "#2bc93b", "#ff5f57", "#febc2e", "#28c840")
+    painted = [(w.objectName(), w.styleSheet()[:60])
+               for w in side.findChildren(QWidget)
+               if any(c in w.styleSheet().lower() for c in lights)]
+    assert not painted, f"侧栏里又有交通灯控件：{painted}"
+
+    named = [w for w in side.findChildren(QWidget)
+             if w.accessibleName() in {"关闭", "最小化", "最大化 / 还原"}]
+    assert not named, f"侧栏里又出现窗口控制按钮：{[w.accessibleName() for w in named]}"
+
+    assert not [b for b in side.findChildren(QPushButton)
+                if b.size().width() == 12 and b.size().height() == 12], "侧栏里又出现 12x12 的圆点"
+
+
+def test_dark_chrome_keeps_the_window_buttons_and_drops_the_more_menu(window):
+    """深色档顶栏右侧 =「■ 停止 + − □ ×」：工具胶囊和 ⋯ 都已被用户要求去掉。
+
+    这里额外盯住一个**功能性**的点，不只是外观：窗口是无边框的（`FramelessWindowHint`），
+    原先把 `window_controls` 和分享 / Spark 一起藏掉，深色档下屏幕上**没有任何关闭入口**。
+    所以「− □ × 在深色档必须可见」是硬要求，顺带盯住它们的字色不能还是浅色档的深灰。
+    """
+    from codepulse import desktop_theme as theme
+
+    window.apply_theme(theme.DARK)
+    QApplication.processEvents()
+    reference = window.reference_chrome
+    assert reference.active
+
+    assert not hasattr(reference, "tool_group"), "「文件夹 / 终端 / 面板」胶囊又被加回来了"
+    assert not window.more_button.isVisibleTo(window), "深色档顶栏的 ⋯ 应该隐藏"
+    assert window.window_controls.isVisibleTo(window), "深色档必须露出 − □ ×：窗口是无边框的"
+
+    sheet = window.min_button.styleSheet().replace(" ", "")
+    assert "background:transparent" in sheet, "全局 QPushButton 的浅色底会把按钮画成一块方块"
+    glyph = QColor(theme.color(typography.INK).name())
+    assert glyph.lightnessF() > 0.8, f"深色顶栏上的窗口按钮字色太暗，等于隐形：{glyph.name()}"
+    assert glyph.name().lower() in sheet.lower(), "窗口按钮没有按主题墨色重写样式表"
+
+    window.apply_theme(theme.LIGHT)
+    QApplication.processEvents()
+    assert window.more_button.isVisibleTo(window)
+    assert window.min_button.styleSheet() == "", "切回浅色档要清空，让全局 QSS 接管"
+
+
+def test_the_composer_is_a_white_island_in_the_dark_chrome(window):
+    """composer 输入卡**恒白**（用户要求），卡上的墨色在深色档必须按浅色档取。
+
+    `theme.color(typography.INK)` 在深色档是 #f1f2fa，落在白卡上就是白底白字。
+    所以绘制型子控件（按钮 / 选择器 / 圆环 / 芯片）在 paintEvent 里按
+    `lightIsland` / `composerFlat` / `composerCompact` 翻档；样式表型子控件
+    （输入框、编辑条、徽标）靠 `_style_composer_surface` 登记"不映射"的模板。
+    两路都要盯住——漏一路就是深色档下白卡上出现浅墨。
+    """
+    from PySide6.QtGui import QPalette
+
+    from codepulse import desktop_theme as theme
+
+    window.apply_theme(theme.DARK)
+    QApplication.processEvents()
+
+    for item, flag in ((window.add_button, "lightIsland"),
+                       (window.send_button, "lightIsland"),
+                       (window.stop_button, "lightIsland"),
+                       (window.cancel_edit_button, "lightIsland"),
+                       (window.permission_menu, "composerFlat"),
+                       (window.provider_menu, "composerFlat"),
+                       (window.capability_menu, "composerFlat"),
+                       (window.context_ring, "composerCompact")):
+        assert item.property(flag), \
+            f"{item.objectName() or type(item).__name__} 没挂 {flag}：深色档会在白卡上画浅墨"
+    # 翻档开关是 composer 专属的：侧栏的按钮不能被误伤。
+    assert not window.new_button.property("lightIsland")
+
+    template = window.input.property(theme.STYLE_TEMPLATE_PROPERTY) or ""
+    assert "#202124" in template, "输入框文字色模板丢了浅色墨（会被 css() 翻成浅色）"
+    assert "rgba(206,216,229" in template, "输入框选区色没有按白底登记"
+    dark_placeholder = window.input.palette().color(QPalette.ColorRole.PlaceholderText)
+    assert theme.is_dark(), "_style_composer_surface 不许把全局档位带跑"
+
+    window.apply_theme(theme.LIGHT)
+    QApplication.processEvents()
+    assert "#202124" in (window.input.property(theme.STYLE_TEMPLATE_PROPERTY) or "")
+    assert window.input.palette().color(QPalette.ColorRole.PlaceholderText) == dark_placeholder, \
+        "白卡上的占位符不跟主题翻：两种档位都得是同一份浅色灰"
+
+
+def test_white_input_and_attachment_templates_survive_cross_window_theme_refresh(window, tmp_path):
+    from dataclasses import replace
+
+    from PySide6.QtCore import QMimeData
+    from PySide6.QtGui import QImage, QPalette
+    from PySide6.QtWidgets import QLabel, QPushButton
+
+    from codepulse import desktop_theme as theme
+
+    assert window._apply_settings(replace(window.preferences, theme=theme.DARK),
+                                  changed_fields={"theme"})
+    note = tmp_path / "theme-check.txt"
+    note.write_text("白色输入卡上的附件也必须保持深色文字", encoding="utf-8")
+    window._add_files([str(note)])
+    image = QImage(40, 30, QImage.Format.Format_RGB32)
+    image.fill(QColor("#417bab"))
+    mime = QMimeData()
+    mime.setImageData(image)
+    window.input.insertFromMimeData(mime)
+    assert len(window.file_chip_buttons) == 2
+
+    other_project = tmp_path / "second-window"
+    other_project.mkdir()
+    other = desktop_glass.SilverDesktopApp(other_project)
+    other.user_config_path = tmp_path / "unused-other-config.yaml"
+    other.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    try:
+        other.show()
+        QApplication.processEvents()
+        for chosen in (theme.LIGHT, theme.DARK):
+            assert other._apply_settings(replace(other.preferences, theme=chosen),
+                                         changed_fields={"theme"})
+            # A global repaint performed by a different window must respect
+            # the explicit light-surface tag; a temporary palette scope is not
+            # enough to protect stored templates from this later refresh.
+            theme.refresh_widgets()
+            QApplication.processEvents()
+            assert theme.current() == chosen
+            for client in (window, other):
+                assert client.input.property("_codepulseLightSurface")
+                template = client.input.property(theme.STYLE_TEMPLATE_PROPERTY)
+                assert client.input.styleSheet() == template
+                assert "#202124" in client.input.styleSheet()
+                assert client.input.palette().color(QPalette.ColorRole.PlaceholderText) == \
+                    desktop_glass.PromptEdit.PLACEHOLDER_INK
+            labels = [label for chip in window.file_chip_buttons
+                      for label in chip.findChildren(QLabel)]
+            thumbnails = [button for chip in window.file_chip_buttons
+                          for button in chip.findChildren(QPushButton)
+                          if not isinstance(button, desktop_glass.LiquidButton)]
+            assert labels and thumbnails
+            for child in [*labels, *thumbnails]:
+                assert child.property("_codepulseLightSurface")
+                assert child.styleSheet() == child.property(theme.STYLE_TEMPLATE_PROPERTY)
+            assert all("#202124" in label.styleSheet() for label in labels)
+    finally:
+        other.close()
+        other.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QApplication.processEvents()
+
+
+def test_scrolled_chat_fades_to_wallpaper_at_both_edges(window):
+    from PySide6.QtWidgets import QFrame
+    background = QPixmap(8, 8)
+    background.fill(QColor("white"))
+    window._background_pixmap = background
+    window._background_cache_key = None
+    window._set_chat_mode(True)
+    chat = window.transcript
+    chat.rows.setContentsMargins(0, 0, 0, 0)
+    solid = QFrame()
+    solid.setStyleSheet("background: black;")
+    solid.setFixedHeight(3000)
+    chat.rows.addWidget(solid)
+    QApplication.processEvents()
+    QTest.qWait(30)
+    bar = chat.verticalScrollBar()
+    assert bar.maximum() > 0
+    bar.setValue(bar.maximum()//2)
+    QApplication.processEvents()
+    image = window.grab().toImage()
+    ratio = image.devicePixelRatio()
+    origin = chat.viewport().mapTo(window, QPoint(0, 0))
+    height = chat.viewport().height()
+    x = round((origin.x()+chat.viewport().width()/2)*ratio)
+    def red(y):
+        return image.pixelColor(x, round((origin.y()+y)*ratio)).red()
+    assert red(2) > red(12) > red(24) > red(40)
+    assert red(height-3) > red(height-13) > red(height-25) > red(height-41)
+    bar.setValue(bar.minimum())
+    QApplication.processEvents()
+    stops = chat.edge_fade.opacityMask().gradient().stops()
+    assert stops[0][1].alpha() == 255  # First content doesn't disappear.
+    bar.setValue(bar.maximum())
+    QApplication.processEvents()
+    stops = chat.edge_fade.opacityMask().gradient().stops()
+    assert stops[-1][1].alpha() == 255  # Last content remains fully readable.
+
+
+def test_activity_waits_for_real_permission_then_shows_denial(window, monkeypatch):
+    from codepulse.llm import TextDelta, ToolCallStart, ToolCallComplete, StreamEnd
+    from codepulse.permission import PermissionEngine
+    class LocalProvider:
+        name = "local"
+        model = "test-model"
+        context_window = 32768
+        def __init__(self): self.round = 0
+        async def stream(self, request):
+            self.round += 1
+            if self.round == 1:
+                yield ToolCallStart("edit", "write_file")
+                yield ToolCallComplete("edit", "write_file", {"path":"never-written.txt", "content":"test"})
+                yield StreamEnd("tool_calls")
+            else:
+                yield TextDelta("本次修改已拒绝。")
+                yield StreamEnd("end_turn")
+    monkeypatch.setattr(desktop_loop, "new_provider", lambda _cfg: LocalProvider())
+    monkeypatch.setattr(desktop_loop, "PermissionEngine", lambda cwd, **kwargs: PermissionEngine(cwd, user_dir=window.project/"test-home", **kwargs))
+    window.input.setPlainText("权限界面验证")
+    window.send()
+    deadline = time.monotonic()+5
+    while window.permission_dialog is None and time.monotonic() < deadline:
+        time.sleep(.01)
+        QApplication.processEvents()
+    assert window.permission_dialog is not None
+    activity = window.transcript.activity()
+    assert activity.records["edit"].state == "waiting"
+    assert "等待工具授权" in activity.phase_label.text()
+    window.permission_dialog.reject()
+    while window.busy and time.monotonic() < deadline:
+        time.sleep(.01)
+        QApplication.processEvents()
+    assert not window.busy
+    assert activity.records["edit"].state == "failed"
+    assert "拒绝" in activity.records["edit"].content.toPlainText()
+    assert not (window.project/"never-written.txt").exists()
+
+
+# ── Hook 收口：SessionEnd + 异步动作的收尾窗口 ──────────────────
+# 评审 P3-32：桌面端原先没有非 TUI 宿主的收口路径，退出时还在飞的异步 Hook
+# 随进程消失（脚本被杀、通知发一半）。这里锁住新的收尾顺序。
+
+class _RecordingHookEngine:
+    """记录派发的事件与收尾调用，替代真实 Hook 引擎。"""
+
+    def __init__(self, fail_session_end: bool = False) -> None:
+        self.events: list[tuple] = []
+        self.waited = 0
+        self.cancelled = 0
+        self.fail_session_end = fail_session_end
+
+    async def dispatch(self, event, payload):
+        self.events.append((event, payload))
+        if self.fail_session_end and event is HookEvent.SESSION_END:
+            raise RuntimeError("hook broke")
+        return DispatchResult()
+
+    async def wait_for_pending(self) -> None:
+        self.waited += 1
+
+    def cancel_pending(self) -> None:
+        self.cancelled += 1
+
+
+def test_close_dispatches_session_end_once_then_drains_hooks(window):
+    engine = _RecordingHookEngine()
+    window.hook_engine = engine
+    window._session_ended = False
+
+    asyncio.run(window._end_session_hooks())
+    asyncio.run(window._end_session_hooks())   # 关闭路径可能走两遍，只派发一次
+
+    assert [event for event, _ in engine.events] == [HookEvent.SESSION_END]
+    payload = engine.events[0][1]
+    assert payload["event"] == "SessionEnd" and payload["cwd"] == str(window.project)
+    assert payload["session_id"] == window.context_runtime.session_id
+    assert engine.waited == 1 and engine.cancelled == 1
+
+
+def test_new_session_rearms_the_session_end_hook(window):
+    engine = _RecordingHookEngine()
+    window.hook_engine = engine
+    asyncio.run(window._end_session_hooks())
+
+    window._reset_session_resources()
+    window.hook_engine = engine
+    asyncio.run(window._end_session_hooks())
+
+    assert len(engine.events) == 2
+
+
+def test_session_end_failure_still_drains_and_cancels(window):
+    engine = _RecordingHookEngine(fail_session_end=True)
+    window.hook_engine = engine
+    window._session_ended = False
+
+    asyncio.run(window._end_session_hooks())
+
+    # 引擎自己炸了也要把收尾走完：等一个有界窗口，再取消余下的异步动作。
+    assert engine.waited == 1 and engine.cancelled == 1
+
+
+def test_hook_payload_falls_back_when_session_id_is_missing(window):
+    window.session_id = None
+    assert window._hook_payload(HookEvent.SESSION_END)["session_id"] == window.context_runtime.session_id
+
+
+# ── 会话级 Hook：SessionStart / SessionResume / UserPromptSubmit ──────────
+# 桌面端原先只派发 SessionEnd，另外三个只在 TUI 触发。结果是同一份 hooks 配置
+# 在两个界面上行为不同，而且用户写的「拦下这条输入」规则在主界面上静默失效。
+
+class _GateEngine:
+    """会话级 Hook 的最小替身：rules 表 + 可编程的派发结果。
+
+    这里要锁的是「桌面宿主有没有在对的时机派发会话级事件」，引擎本身的行为由
+    test_hooks.py 覆盖。
+    """
+
+    def __init__(self, rules=(), responses=None):
+        self.rules = [SimpleNamespace(event=event) for event in rules]
+        self.responses = dict(responses or {})
+        self.events: list[tuple] = []
+
+    async def dispatch(self, event, payload):
+        self.events.append((event, payload))
+        return self.responses.get(event, DispatchResult())
+
+    def dispatched(self, event) -> list[dict]:
+        return [payload for recorded, payload in self.events if recorded is event]
+
+    def event_names(self) -> list[str]:
+        return [str(recorded.value) for recorded, _ in self.events]
+
+
+def _wait_idle(window, timeout=20.0):
+    """泵事件直到这一轮（含判定）收尾。"""
+    return wait_until(lambda: not window.busy, timeout=timeout)
+
+
+def _wait_dispatched(engine, event, count=1, timeout=5.0):
+    return wait_until(lambda: len(engine.dispatched(event)) >= count, timeout=timeout)
+
+
+def test_submit_without_hook_rules_never_touches_the_worker_loop(window):
+    """没配相关 Hook 时提交路径必须和以前完全一样，不做任何多余派发。"""
+    window.hook_engine = None
+    assert window._prompt_gate_events() == ()
+
+    window.new_chat()                       # 没有引擎时不应该留下任何事件链
+    assert not window._hook_chain_tasks
+
+    # 规则表里有别的规则、但不是会话级那两条 → 同样直接跳过，不进判定。
+    engine = _GateEngine(rules=[HookEvent.PRE_TOOL_USE])
+    window.hook_engine = engine
+    assert window._prompt_gate_events() == ()
+    window._session_hooks_started = True
+    window._spawn_hook_chain((HookEvent.SESSION_START, window._hook_payload(HookEvent.SESSION_START)))
+    assert engine.events == []
+    assert not window._hook_chain_tasks
+
+
+def test_prompt_gate_blocks_before_the_prompt_enters_the_conversation(window):
+    """UserPromptSubmit 是拦截类事件：判定必须在 add_user 之前，拦住就不消费草稿。"""
+    window.hook_engine = _GateEngine(
+        rules=[HookEvent.USER_PROMPT_SUBMIT],
+        responses={HookEvent.USER_PROMPT_SUBMIT: DispatchResult(
+            blocked=True, reason="blocked by policy", hook_name="warn-delete",
+        )},
+    )
+    window.input.setPlainText("请帮我 delete 那个文件")
+    window.send()
+
+    assert _wait_idle(window)
+    assert window.conversation.history == []                            # 没进对话
+    assert window.input.toPlainText() == "请帮我 delete 那个文件"        # 草稿保留
+    assert "[hook warn-delete] blocked by policy" in window.transcript.toPlainText()
+    assert window._pending_prompt is None
+    assert window.send_button.isEnabled()
+    payload = window.hook_engine.dispatched(HookEvent.USER_PROMPT_SUBMIT)[0]
+    assert payload["prompt"] == "请帮我 delete 那个文件"
+    assert payload["cwd"] == str(window.project)
+
+
+def test_prompt_gate_passes_and_the_turn_keeps_its_normal_shape(window, monkeypatch):
+    from codepulse.llm import StreamEnd, TextDelta
+
+    seen = []
+
+    class Provider:
+        name = model = "gate-check"
+        context_window = 10_000
+
+        async def stream(self, request):
+            seen.append(request)
+            yield TextDelta("收到")
+            yield StreamEnd("end_turn")
+
+    monkeypatch.setattr(desktop_loop, "new_provider", lambda _cfg: Provider())
+    window.hook_engine = _GateEngine(rules=[HookEvent.USER_PROMPT_SUBMIT])   # 放行
+
+    window.input.setPlainText("你好")
+    window.send()
+
+    assert _wait_idle(window)
+    assert len(seen) == 1
+    assert [m.content for m in window.conversation.history if m.role == "user"] == ["你好"]
+    assert window.input.toPlainText() == ""          # 放行后照常消费草稿
+    assert window._pending_prompt is None
+
+
+def test_session_start_fires_once_and_its_prompt_reaches_the_first_request(window, monkeypatch):
+    from codepulse.llm import StreamEnd, TextDelta
+
+    seen = []
+
+    class Provider:
+        name = model = "gate-check"
+        context_window = 10_000
+
+        async def stream(self, request):
+            seen.append(request)
+            yield TextDelta("好")
+            yield StreamEnd("end_turn")
+
+    monkeypatch.setattr(desktop_loop, "new_provider", lambda _cfg: Provider())
+    engine = _GateEngine(
+        rules=[HookEvent.SESSION_START, HookEvent.USER_PROMPT_SUBMIT],
+        responses={HookEvent.SESSION_START: DispatchResult(injected_prompts=["默认用 zh-CN 回复"])},
+    )
+    window.hook_engine = engine
+
+    window.input.setPlainText("hi there")
+    window.send()
+    assert _wait_idle(window)
+
+    assert len(seen) == 1
+    assert "默认用 zh-CN 回复" in seen[0].reminder
+    assert engine.event_names().count("SessionStart") == 1
+    assert engine.event_names()[0] == "SessionStart"          # 先于拦截判定
+
+    # 第二轮的提醒队列已经被第一轮取用，且 SessionStart 不再重复派发。
+    window.input.setPlainText("再来一次")
+    window.send()
+    assert _wait_idle(window)
+    assert engine.event_names().count("SessionStart") == 1
+    assert len(seen) == 2
+
+
+def test_new_chat_ends_the_session_and_the_next_submit_starts_a_new_one(window):
+    engine = _GateEngine(rules=[HookEvent.SESSION_START, HookEvent.SESSION_END])
+    window.hook_engine = engine
+    window._session_hooks_started = True          # 模拟"本会话已开始"
+    old_session = window._hook_payload(HookEvent.SESSION_END)["session_id"]
+
+    window.new_chat()
+
+    assert _wait_dispatched(engine, HookEvent.SESSION_END)
+    assert engine.dispatched(HookEvent.SESSION_END)[0]["session_id"] == old_session
+    assert window._session_hooks_started is False          # 新会话重新武装
+    window.hook_engine = engine          # new_chat 会按新会话重新加载引擎
+    assert window._prompt_gate_events() == (HookEvent.SESSION_START,)
+
+
+def test_new_chat_before_any_session_does_not_invent_a_session_end(window):
+    engine = _GateEngine(rules=[HookEvent.SESSION_START, HookEvent.SESSION_END])
+    window.hook_engine = engine
+    window._session_hooks_started = False
+
+    window.new_chat()
+
+    assert engine.events == []
+
+
+def test_opening_a_history_session_dispatches_session_resume(window):
+    from codepulse.conversation import Conversation
+
+    history = Conversation()
+    history.add_user("旧会话里的一句话")
+    save_session(str(window.project), "gate-old", history)
+
+    engine = _GateEngine(
+        rules=[HookEvent.SESSION_START, HookEvent.SESSION_END, HookEvent.SESSION_RESUME],
+    )
+    window.hook_engine = engine
+    window._session_hooks_started = True
+    old_session = window._hook_payload(HookEvent.SESSION_END)["session_id"]
+
+    window._refresh_sessions()
+    item = next(
+        window.sessions_box.item(index) for index in range(window.sessions_box.count())
+        if window.sessions_box.item(index).data(Qt.ItemDataRole.UserRole) == "gate-old"
+    )
+    window._open_selected_session(item)
+
+    assert _wait_dispatched(engine, HookEvent.SESSION_RESUME)
+    assert engine.event_names() == ["SessionEnd", "SessionResume"]
+    # 两个事件的 session_id 各自属于切换前后的会话，不能串。
+    assert engine.dispatched(HookEvent.SESSION_END)[0]["session_id"] == old_session
+    assert engine.dispatched(HookEvent.SESSION_RESUME)[0]["session_id"] == "gate-old"
+    assert window._session_hooks_started is True          # 恢复过的会话不再补 SessionStart
+    assert window._prompt_gate_events() == ()
+
+
+def test_session_event_chain_is_drained_before_exit(window):
+    """刚切完会话就退出：链上还没跑的事件必须被收尾窗口等出来，不能丢。"""
+    engine = _GateEngine(rules=[HookEvent.SESSION_END])
+    window.hook_engine = engine
+    window._session_hooks_started = True
+    window._session_ended = False
+
+    window._spawn_hook_chain((HookEvent.SESSION_END, window._hook_payload(HookEvent.SESSION_END)))
+    # 退出路径本来就在 worker 循环上跑收尾协程，所以这里也必须在同一条循环上驱动，
+    # 否则就是跨事件循环 await 别人的任务。
+    loop = window.worker_loop()
+    future = asyncio.run_coroutine_threadsafe(window._end_session_hooks(), loop)
+    future.result(timeout=10)
+
+    assert engine.event_names() == ["SessionEnd", "SessionEnd"]
+
+
+
+
+def test_the_dark_chrome_drops_the_service_card(window):
+    """侧栏底部的服务卡（liwang·模型 / 输入输出 / 查看上下文用量链接）已被用户要求去掉。
+
+    模型与用量的展示改由 composer 的上下文圆环承担（悬停弹一行气泡）。
+    """
+    from codepulse import desktop_theme as theme
+
+    window.apply_theme(theme.DARK)
+    QApplication.processEvents()
+    reference = window.reference_chrome
+    assert reference.active
+    assert not hasattr(reference, "service"), "侧栏服务卡又被加回来了"
+    assert not hasattr(reference, "service_name")
+    assert not hasattr(reference, "service_usage")
+    window.apply_theme(theme.LIGHT)
+
+
+def test_the_dark_chrome_drops_the_service_card(window):
+    """侧栏底部的服务卡（liwang·模型 / 输入输出 / 查看上下文用量链接）已被用户要求去掉。
+
+    模型与用量的展示改由 composer 的上下文圆环承担（悬停弹一行气泡）。
+    """
+    from codepulse import desktop_theme as theme
+
+    window.apply_theme(theme.DARK)
+    QApplication.processEvents()
+    reference = window.reference_chrome
+    assert reference.active
+    assert not hasattr(reference, "service"), "侧栏服务卡又被加回来了"
+    assert not hasattr(reference, "service_name")
+    assert not hasattr(reference, "service_usage")
+    window.apply_theme(theme.LIGHT)

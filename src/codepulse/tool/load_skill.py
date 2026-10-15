@@ -1,0 +1,55 @@
+"""LoadSkill：两阶段加载的第二阶段入口，也是 Skill 嵌套的通道。
+
+标记为 read_only + 系统工具：只改 Agent 自己的对话状态（激活 SOP、注册
+专属工具），没有外部副作用，权限系统不拦截；不受 allowedTools 白名单
+约束，Skill 内部才能委托其他 Skill。
+"""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from ..skills import ActiveSkills, Catalog, fresh_body
+from .base import Result, schema
+from .skill_tool import SkillTool
+
+
+class LoadSkillTool:
+    name = "load_skill"
+    description = (
+        "按名称激活一个 Skill：把它的完整 SOP 钉到环境上下文（每轮可见），"
+        "并注册它声明的专属工具。执行与某个 Skill 匹配的任务前调用。"
+    )
+    parameters = schema(["name"], name="要激活的 Skill 名称，见 Available Skills 清单")
+    requires_permission = False
+    read_only = True
+    is_system = True
+
+    def __init__(self, catalog: Catalog, active: ActiveSkills, registry) -> None:
+        self.catalog = catalog
+        self.active = active
+        self.registry = registry
+
+    async def execute(self, args: str | dict[str, Any]) -> Result:
+        try:
+            if isinstance(args, str):
+                args = json.loads(args or "{}")
+            name = args.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("参数 name 必须为非空字符串")
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            return Result(str(exc), True, "invalid_arguments")
+        skill = self.catalog.get(name.strip())
+        if skill is None:
+            return Result(f"unknown skill: {name}", True, "unknown_skill")
+        # 热加载语义：激活时重读磁盘最新正文，改完 SKILL.md 立即生效。
+        try:
+            for spec in skill.tool_specs:
+                self.registry.register_skill_tool(SkillTool(spec))
+        except ValueError as exc:
+            return Result(str(exc), True, "tool_name_conflict")
+        self.active.activate(skill.meta.name, fresh_body(skill))
+        return Result(
+            f"Skill {skill.meta.name} activated. SOP pinned to env context. "
+            f"{len(skill.tool_specs)} specialized tools registered."
+        )

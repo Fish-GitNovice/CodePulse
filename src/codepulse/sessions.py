@@ -1,0 +1,606 @@
+"""统一 JSONL 会话存储，兼容早期 JSON 存档。
+
+存储位置跟项目走：<cwd>/.codepulse/sessions/<id>/conversation.jsonl。会话文件保存
+完整 Message 列表——含思考块签名（带工具调用的轮次必须原样回传，
+见 llm/__init__.py 的 ThinkingBlock 注释），恢复后才能无缝续聊。
+
+列表按 updated_at 从新到旧排序（对齐 Codex 会话中心的体验）；
+单个文件损坏只跳过该条，不允许一颗坏文件拖垮整个列表。
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+import uuid
+import re
+import shutil
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+
+from .conversation import Conversation
+from .llm import ImageBlock, Message, ThinkingBlock, ToolResultBlock, ToolUseBlock
+
+TITLE_MAX_CHARS = 80
+
+
+@dataclass
+class SessionMeta:
+    """列表页展示用的会话摘要（不含消息体）。"""
+
+    session_id: str
+    title: str
+    updated_at: float
+    message_count: int
+    model: str
+    provider: str
+    size_bytes: int = 0
+    explicitly_created: bool = False
+
+
+def sessions_dir(cwd: str) -> Path:
+    return Path(cwd) / ".codepulse" / "sessions"
+
+
+def new_session_id() -> str:
+    """时间戳前缀 + UUID：文件名按创建时间排序，并避免新聊天 ID 碰撞。"""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    return f"{stamp}-{uuid.uuid4().hex}"
+
+
+def get_session_file_path(cwd: str | Path, session_id: str) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", session_id):
+        raise ValueError("无效的会话 ID")
+    directory = sessions_dir(str(cwd)).resolve()
+    path = directory / session_id / "conversation.jsonl"
+    if not path.resolve().is_relative_to(directory):
+        raise ValueError("会话路径超出项目范围")
+    return path
+
+
+def _session_json_path(cwd: str | Path, session_id: str) -> Path:
+    """旧版单文件会话 <sessions>/<id>.json 的路径，校验规则与会话目录一致。
+
+    save/load/delete 三个入口都必须经过这里：session_id 若含 ../ 之类字符，
+    会在拼接路径前被拒绝，而不是写出或读到项目之外。
+    """
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", session_id):
+        raise ValueError("无效的会话 ID")
+    directory = sessions_dir(str(cwd)).resolve()
+    path = directory / f"{session_id}.json"
+    if not path.resolve().is_relative_to(directory):
+        raise ValueError("会话路径超出项目范围")
+    return path
+
+
+def _title_metadata_path(cwd: str | Path, session_id: str) -> Path:
+    """JSONL sessions keep their editable title beside the append-only log."""
+    directory = sessions_dir(str(cwd)).resolve()
+    path = get_session_file_path(cwd, session_id).with_name("metadata.json")
+    if not path.resolve().is_relative_to(directory):
+        raise ValueError("会话路径超出项目范围")
+    return path
+
+
+def _read_title_override(path: Path) -> str | None:
+    if path.is_symlink():
+        return None
+    try:
+        title = json.loads(path.read_text(encoding="utf-8")).get("title")
+    except (OSError, UnicodeError, ValueError, AttributeError):
+        return None
+    return title if isinstance(title, str) and title.strip() else None
+
+
+def _write_json_atomic(path: Path, payload: dict) -> None:
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(temp, path)
+
+
+class Writer:
+    """Append-only, fsynced records; one complete replacement is one JSONL record."""
+
+    def __init__(self, cwd: str | Path, session_id: str | None = None, *, model: str = "", provider: str = "") -> None:
+        # Public API accepts a session directory; the app's legacy
+        # integration accepts (project_root, session_id).
+        if session_id is None:
+            self.path = Path(cwd).expanduser().resolve() / "conversation.jsonl"
+            self.session_id = self.path.parent.name
+        else:
+            self.path = get_session_file_path(cwd, session_id)
+            self.session_id = session_id
+        # Migration happens before opening the writer. Keep the legacy file as
+        # a backup, but seed the log from it if it contains the newest history.
+        legacy = None
+        if session_id is not None:
+            legacy_path = _session_json_path(cwd, session_id)
+            if legacy_path.exists():
+                try:
+                    legacy = _load_legacy(legacy_path, session_id)
+                except (OSError, ValueError, TypeError):
+                    if not self.path.exists():
+                        raise
+                if legacy is not None and self.path.exists() and _load_jsonl(self.path, session_id)[0].updated_at >= legacy[0].updated_at:
+                    legacy = None
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._file = self.path.open("ab")
+        self.model, self.provider = model, provider
+        stored = _load_jsonl(self.path, self.session_id)[0] if self.path.stat().st_size else None
+        self._timestamp_floor = stored.updated_at if stored is not None else 0.0
+        self._recorded_model = stored.model if stored is not None else ""
+        self._recorded_provider = stored.provider if stored is not None else ""
+        self._explicitly_created = stored.explicitly_created if stored is not None else False
+        # A truncated crash tail must not consume the first record appended on resume.
+        if self.path.stat().st_size:
+            with self.path.open("rb") as handle:
+                handle.seek(-1, os.SEEK_END)
+                if handle.read(1) != b"\n":
+                    self._file.write(b"\n")
+                    self._file.flush()
+                    os.fsync(self._file.fileno())
+        if legacy is not None:
+            metadata, conversation = legacy
+            try:
+                self._write({"type": "snapshot", "messages": [_message_to_dict(m) for m in conversation.messages()],
+                             "title": metadata.title, "model": metadata.model, "provider": metadata.provider},
+                            timestamp=max(time.time(), metadata.updated_at + .000001))
+            except BaseException:
+                self.close()
+                raise
+
+    def _write(self, record: dict, *, timestamp: float | None = None) -> None:
+        with self._lock:
+            stamp = max(time.time() if timestamp is None else timestamp, self._timestamp_floor + .000001)
+            record = {"model": self.model, "provider": self.provider, **record, "ts": stamp}
+            self._file.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
+            self.flush()
+            self._timestamp_floor = stamp
+            self._recorded_model = record.get("model", "") or self._recorded_model
+            self._recorded_provider = record.get("provider", "") or self._recorded_provider
+
+    def append(self, message: Message, model: str | None = None, is_first: bool = False) -> None:
+        if model is not None:
+            self.model = model
+        record = _message_to_dict(message)
+        self._write(record)
+
+    def replace_all(self, messages: list[Message]) -> None:
+        # Unlike marker + N writes, a crash cannot restore a half-written replacement.
+        self._write({"type": "compact", "messages": [_message_to_dict(m) for m in messages]})
+
+    def snapshot(self, messages: list[Message], title: str) -> None:
+        """One durable record replaces the view without truncating the log."""
+        self._write({"type": "snapshot", "messages": [_message_to_dict(m) for m in messages], "title": title})
+
+    def save_metadata(self):
+        if ((self.model and self.model != self._recorded_model)
+                or (self.provider and self.provider != self._recorded_provider)):
+            self._write({"type": "metadata"})
+
+    def mark_created(self):
+        """Keep a deliberately created empty chat visible without fake messages."""
+        if not self._explicitly_created:
+            self._write({"type": "metadata", "explicitly_created": True})
+            self._explicitly_created = True
+
+    def flush(self) -> None:
+        with self._lock:
+            self._file.flush()
+            os.fsync(self._file.fileno())
+
+    def close(self) -> None:
+        with self._lock:
+            self._file.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+def _valid_message(record: dict) -> Message:
+    record = dict(record)
+    if record.get("role") == "tool":
+        record["role"] = "user"
+        if "tool_results" not in record and record.get("tool_use_id"):
+            record["tool_results"] = [{"tool_use_id": record["tool_use_id"], "content": record.get("content", ""), "is_error": record.get("is_error", False)}]
+        record["content"] = ""
+    message = _message_from_dict(record)
+    if message.role not in {"user", "assistant"} or not isinstance(message.content, str):
+        raise ValueError("invalid message")
+    if not (message.content.strip() or message.images or message.tool_uses or message.tool_results or message.thinking_blocks or message.response_items):
+        raise ValueError("empty message")
+    return message
+
+
+def rebuild_from_session(messages: list[Message]) -> list[Message]:
+    """Retain only complete tool chains, dropping orphaned results and incomplete tails."""
+    result: list[Message] = []
+    pending: set[str] = set()
+    last_valid = 0
+    for message in messages:
+        if message.tool_results:
+            ids = {r.tool_use_id for r in message.tool_results}
+            if not ids <= pending:
+                continue
+            pending -= ids
+        elif pending:
+            break
+        if message.tool_uses:
+            ids = [u.tool_use_id for u in message.tool_uses]
+            if not all(ids) or len(ids) != len(set(ids)):
+                break
+            pending.update(ids)
+        result.append(message)
+        if not pending:
+            last_valid = len(result)
+    return result[:last_valid]
+
+
+def _load_jsonl(path: Path, session_id: str) -> tuple[SessionMeta, Conversation]:
+    messages: list[Message] = []
+    original: list[Message] = []
+    updated, model, provider = 0.0, "", ""
+    saved_title = None
+    explicitly_created = False
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            try:
+                record = json.loads(line)
+                if not isinstance(record, dict):
+                    continue
+                if record.get("type") == "metadata" and record.get("explicitly_created") is True:
+                    explicitly_created = True
+                timestamp = float(record.get("ts", 0))
+                if not math.isfinite(timestamp) or timestamp < 0:
+                    timestamp = 0.0
+                if record.get("type") in {"compact", "compact_boundary", "snapshot"}:
+                    replacement = [_valid_message(d) for d in record["messages"]] if "messages" in record else []
+                    messages = replacement
+                    if not original:
+                        original.extend(replacement)
+                    if record.get("type") == "snapshot" and isinstance(record.get("title"), str):
+                        saved_title = record["title"]
+                elif record.get("type") != "metadata":
+                    message = _valid_message(record)
+                    if message.created_at is None and math.isfinite(timestamp) and timestamp > 0:
+                        message.created_at = timestamp
+                    original.append(message)
+                    messages.append(message)
+                updated = max(updated, timestamp)
+                model = record.get("model", "") or model
+                provider = record.get("provider", "") or provider
+            except (ValueError, TypeError, KeyError, AttributeError):
+                continue
+    messages = rebuild_from_session(messages)
+    title = _read_title_override(path.with_name("metadata.json")) or saved_title or title_from_messages(original or messages)
+    meta = SessionMeta(session_id, title, updated or path.stat().st_mtime, len(messages), model, provider, path.stat().st_size, explicitly_created)
+    return meta, Conversation(messages)
+
+
+def clean_expired_sessions(cwd: str | Path, *, max_age_days: int = 30, current_session: str | None = None) -> list[str]:
+    """Clean inactive generated sessions; retain legacy IDs and recently resumed sessions."""
+    directory = sessions_dir(str(cwd))
+    removed: list[str] = []
+    if not directory.exists():
+        return removed
+    for entry in directory.iterdir():
+        if entry.name == current_session or not re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{4,32}", entry.name) or not entry.is_dir() or entry.is_symlink():
+            continue
+        try:
+            created = time.mktime(time.strptime(entry.name[:15], "%Y%m%d-%H%M%S"))
+            archive = entry / "conversation.jsonl"
+            modified = archive.stat().st_mtime if archive.exists() else entry.stat().st_mtime
+            if time.time() - max(created, modified) <= max_age_days * 86400:
+                continue
+            if not entry.resolve().is_relative_to(directory.resolve()):
+                continue
+            shutil.rmtree(entry)
+            removed.append(entry.name)
+        except (OSError, ValueError):
+            continue
+    return removed
+
+
+def title_from_messages(messages: list[Message]) -> str:
+    """取第一条有正文的用户消息做标题；截断加省略号。"""
+    for m in messages:
+        if m.role == "user" and m.content.strip():
+            text = " ".join(m.content.split())
+            if len(text) > TITLE_MAX_CHARS:
+                text = text[:TITLE_MAX_CHARS] + "…"
+            return text
+    return "未命名会话"
+
+
+def _message_to_dict(m: Message) -> dict:
+    tool_uses = [
+        {
+            "tool_use_id": tu.tool_use_id,
+            "name": tu.name,
+            "input": tu.input,
+            "raw_arguments": tu.raw_arguments,
+        }
+        for tu in m.tool_uses
+    ]
+    return {
+        "role": m.role,
+        "content": m.content,
+        "tool_uses": tool_uses,
+        "tool_calls": tool_uses,
+        "tool_results": [
+            {
+                "tool_use_id": tr.tool_use_id,
+                "content": tr.content,
+                "is_error": tr.is_error,
+                **({"image": {"media_type": tr.image.media_type, "data": tr.image.data}} if tr.image else {}),
+            }
+            for tr in m.tool_results
+        ],
+        "thinking_blocks": [
+            {"thinking": tb.thinking, "signature": tb.signature}
+            for tb in m.thinking_blocks
+        ],
+        "response_items": m.response_items,
+        **({"attachment_context": m.attachment_context} if m.attachment_context else {}),
+        **({"turn_status": m.turn_status} if m.turn_status else {}),
+        **({"images": [{"media_type": image.media_type, "data": image.data, "name": image.name} for image in m.images]} if m.images else {}),
+        **({"created_at": m.created_at} if m.created_at is not None else {}),
+    }
+
+
+def _message_from_dict(d: dict) -> Message:
+    stamp = d.get("created_at")
+    stamp = float(stamp) if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and math.isfinite(stamp) and stamp > 0 else None
+    return Message(
+        role=d["role"],
+        content=d.get("content", ""),
+        tool_uses=[
+            ToolUseBlock(
+                tool_use_id=tu["tool_use_id"],
+                name=tu["name"],
+                input=tu.get("input", {}),
+                raw_arguments=tu.get("raw_arguments"),
+            )
+            for tu in d.get("tool_uses", d.get("tool_calls", []))
+        ],
+        tool_results=[
+            ToolResultBlock(
+                tool_use_id=tr["tool_use_id"],
+                content=tr.get("content", ""),
+                is_error=tr.get("is_error", False),
+                image=ImageBlock(**tr["image"]) if isinstance(tr.get("image"), dict) else None,
+            )
+            for tr in d.get("tool_results", [])
+        ],
+        thinking_blocks=[
+            ThinkingBlock(thinking=tb["thinking"], signature=tb.get("signature", ""))
+            for tb in d.get("thinking_blocks", [])
+        ],
+        response_items=d.get("response_items", []),
+        images=[ImageBlock(**image) for image in d.get("images", [])],
+        attachment_context=d.get("attachment_context", ""),
+        turn_status=d.get("turn_status", ""),
+        created_at=stamp,
+    )
+
+
+def save_session(
+    cwd: str,
+    session_id: str,
+    conversation: Conversation,
+    *,
+    title: str | None = None,
+    model: str = "",
+    provider: str = "",
+) -> SessionMeta:
+    """Both clients commit to the same JSONL log; legacy JSON is read-only."""
+    directory = sessions_dir(cwd)
+    directory.mkdir(parents=True, exist_ok=True)
+    messages = conversation.messages()
+    path = _session_json_path(cwd, session_id)
+    jsonl_path = get_session_file_path(cwd, session_id)
+    saved_title = _read_title_override(_title_metadata_path(cwd, session_id))
+    if title is None and path.exists():
+        try:
+            previous = json.loads(path.read_text(encoding="utf-8"))
+            if saved_title is None and previous.get("custom_title") and isinstance(previous.get("title"), str):
+                saved_title = previous["title"]
+        except (OSError, ValueError, AttributeError):
+            pass
+    meta = SessionMeta(
+        session_id=session_id,
+        title=title if title is not None else saved_title if saved_title is not None else title_from_messages(messages),
+        updated_at=time.time(),
+        message_count=len(messages),
+        model=model,
+        provider=provider,
+    )
+    with Writer(cwd, session_id, model=model, provider=provider) as writer:
+        if title is not None or saved_title is not None:
+            _write_json_atomic(_title_metadata_path(cwd, session_id), {"title": meta.title})
+        writer.snapshot(messages, meta.title)
+    return _load_jsonl(jsonl_path, session_id)[0]
+
+
+def rename_session(cwd: str | Path, session_id: str, title: str) -> str:
+    title = " ".join(title.split())
+    if not title or len(title) > TITLE_MAX_CHARS:
+        raise ValueError(f"会话名称须为 1–{TITLE_MAX_CHARS} 个字符")
+    jsonl_path = get_session_file_path(cwd, session_id)
+    json_path = _session_json_path(cwd, session_id)
+    if not jsonl_path.is_file() and not json_path.is_file():
+        raise FileNotFoundError("会话不存在")
+    if jsonl_path.is_file():
+        _write_json_atomic(_title_metadata_path(cwd, session_id), {"title": title})
+    if json_path.is_file():
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("会话文件格式不正确")
+        payload["title"] = title
+        payload["custom_title"] = True
+        _write_json_atomic(json_path, payload)
+    return title
+
+
+def export_session(cwd: str | Path, session_id: str, destination: str | Path, *, format: str = "markdown") -> Path:
+    """Export a saved conversation in readable Markdown or lossless JSON."""
+    meta, conversation = load_session(str(cwd), session_id)
+    path = Path(destination)
+    if format not in {"markdown", "json"}:
+        raise ValueError("不支持的导出格式")
+    # Never replace the underlying archive through the export dialog.
+    if path.resolve().is_relative_to(sessions_dir(str(cwd)).resolve()):
+        raise ValueError("请选择会话存储目录之外的导出位置")
+    if format == "json":
+        payload = {"id": session_id, "title": meta.title, "model": meta.model,
+                   "provider": meta.provider,
+                   "messages": [_message_to_dict(message) for message in conversation.messages()]}
+        content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    else:
+        lines = [f"# {meta.title}", ""]
+        for message in conversation.messages():
+            if message.content.strip():
+                lines.extend((f"## {'你' if message.role == 'user' else 'CodePulse'}", "", message.content, ""))
+            for call in message.tool_uses:
+                lines.extend((f"### 工具调用：{call.name}", "", "```json",
+                              json.dumps(call.input, ensure_ascii=False, indent=2), "```", ""))
+            for result in message.tool_results:
+                lines.extend((f"### 工具结果：{result.tool_use_id}", "", "```text",
+                              result.content, "```", ""))
+        content = "\n".join(lines)
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+def _messages_from_payload(records: object) -> list[Message]:
+    """从 .json 会话的 messages 数组还原消息；坏条目跳过，不让单条坏数据炸掉恢复。"""
+    if not isinstance(records, list):
+        return []
+    messages: list[Message] = []
+    for d in records:
+        try:
+            if not isinstance(d, dict):
+                continue
+            messages.append(_valid_message(d))
+        except (ValueError, TypeError, KeyError, AttributeError):
+            continue
+    return messages
+
+
+def _legacy_messages(payload: dict) -> list[Message]:
+    """旧版 .json 会话的消息体，口径与 JSONL 完全一致。
+
+    两边都必须过 `_valid_message` + `rebuild_from_session`：坏条目跳过、孤儿工具
+    结果剔除、未闭合的工具链截断。以前只有 `load_session` 这么做，`list_sessions`
+    直接数原始条数，于是同一个 .json 会话在列表里和恢复后报的条数不一样。
+    """
+    return rebuild_from_session(_messages_from_payload(payload.get("messages", [])))
+
+
+def load_session(cwd: str, session_id: str) -> tuple[SessionMeta, Conversation]:
+    """按 id 恢复会话。消息体完整还原，token 锚点置空（首轮估算稍偏，之后自校准）。"""
+    jsonl_path = get_session_file_path(cwd, session_id)
+    path = _session_json_path(cwd, session_id)
+    if jsonl_path.exists():
+        current = _load_jsonl(jsonl_path, session_id)
+        if path.exists():
+            try:
+                legacy = _load_legacy(path, session_id)
+            except (OSError, ValueError, TypeError):
+                pass
+            else:
+                if legacy[0].updated_at > current[0].updated_at:
+                    return legacy
+        return current
+    return _load_legacy(path, session_id)
+
+
+def _load_legacy(path: Path, session_id: str) -> tuple[SessionMeta, Conversation]:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("会话文件格式不正确")
+    messages = _legacy_messages(payload)
+    meta = SessionMeta(
+        session_id=payload.get("id", session_id),
+        title=payload.get("title", "未命名会话"),
+        updated_at=payload.get("updated_at", 0.0),
+        message_count=len(messages),
+        model=payload.get("model", ""),
+        provider=payload.get("provider", ""),
+    )
+    conversation = Conversation()
+    conversation.history = messages
+    return meta, conversation
+
+
+def list_sessions(cwd: str) -> list[SessionMeta]:
+    """列出当前项目的会话，updated_at 从新到旧；坏文件静默跳过。"""
+    directory = sessions_dir(cwd)
+    if not directory.exists():
+        return []
+    metas: list[SessionMeta] = []
+    for path in directory.glob("*/conversation.jsonl"):
+        try:
+            meta, _ = load_session(cwd, path.parent.name)
+            if meta.message_count or meta.explicitly_created or _read_title_override(path.with_name("metadata.json")):
+                metas.append(meta)
+        except (OSError, ValueError):
+            continue
+    jsonl_ids = {m.session_id for m in metas}
+    for path in directory.glob("*.json"):
+        if path.stem in jsonl_ids:
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                continue
+            messages = _legacy_messages(payload)
+            metas.append(
+                SessionMeta(
+                    session_id=payload.get("id", path.stem),
+                    title=payload.get("title", "未命名会话"),
+                    updated_at=float(payload.get("updated_at", 0.0)),
+                    message_count=len(messages),
+                    model=payload.get("model", ""),
+                    provider=payload.get("provider", ""),
+                )
+            )
+        except (json.JSONDecodeError, OSError, TypeError, ValueError):
+            continue
+    metas.sort(key=lambda m: m.updated_at, reverse=True)
+    return metas
+
+
+def delete_session(cwd: str, session_id: str) -> bool:
+    json_path = _session_json_path(cwd, session_id)  # Validate before building deletion targets.
+    deleted = False
+    directory = get_session_file_path(cwd, session_id).parent
+    if directory.exists():
+        shutil.rmtree(directory)
+        deleted = True
+    try:
+        json_path.unlink()
+        return True
+    except OSError:
+        return deleted
+
+
+def time_ago(timestamp: float) -> str:
+    """相对时间文案：刚刚 / N 秒前 / N 分钟前 / N 小时前 / N 天前。"""
+    delta = max(0, int(time.time() - timestamp))
+    if delta < 10:
+        return "刚刚"
+    if delta < 60:
+        return f"{delta} 秒前"
+    if delta < 3600:
+        return f"{delta // 60} 分钟前"
+    if delta < 86400:
+        return f"{delta // 3600} 小时前"
+    return f"{delta // 86400} 天前"

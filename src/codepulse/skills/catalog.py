@@ -1,0 +1,126 @@
+"""Skill 目录（Catalog）：三层路径扫描、同名覆盖与 fail-fast 依赖检查。
+
+扫描顺序 builtin → user → project，后扫到的同名 Skill 覆盖前者，
+最终优先级为项目级 > 用户级 > 内置，与 npm / Git 的配置层级一致。
+"""
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+from .parser import parse_skill_dir, warn
+from .types import Skill, SkillSource
+
+BUILTIN_DIR = Path(__file__).parent / "builtin"
+# 系统工具不受 allowedTools 白名单约束（LoadSkill 还要靠它实现嵌套），
+# 因此依赖检查时视为永远可引用。
+SYSTEM_TOOL_NAMES = {"load_skill", "install_skill"}
+
+
+class ToolLookup(Protocol):
+    """Catalog 不依赖 tool 包：任何提供 get(name) 的注册中心都能做依赖检查。"""
+
+    def get(self, name: str) -> Any: ...
+
+
+@dataclass(frozen=True)
+class ValidationIssue:
+    skill_name: str
+    tool_name: str
+
+
+class Catalog:
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._by_name: dict[str, Skill] = {}
+
+    @classmethod
+    def load(cls, work_dir: str | Path, *, user_dir: Path | None = None) -> "Catalog":
+        """Build a catalog from builtin, user, and project directories."""
+        catalog = cls()
+        catalog.replace_all(scan_skills(work_dir, user_dir=user_dir))
+        return catalog
+
+    def register(self, skill: Skill) -> None:
+        with self._lock:
+            self._by_name[skill.meta.name] = skill
+
+    def remove(self, name: str) -> None:
+        with self._lock:
+            self._by_name.pop(name, None)
+
+    def get(self, name: str) -> Skill | None:
+        with self._lock:
+            return self._by_name.get(name)
+
+    def list(self) -> list[Skill]:
+        with self._lock:
+            return [self._by_name[name] for name in sorted(self._by_name)]
+
+    def names(self) -> list[str]:
+        with self._lock:
+            return sorted(self._by_name)
+
+    def to_prompt_items(self) -> list[tuple[str, str]]:
+        """第一阶段注入用：只有名字和一句话描述，正文按需加载。"""
+        return [(skill.meta.name, skill.meta.description) for skill in self.list()]
+
+    def replace_all(self, skills: list[Skill]) -> None:
+        """Reload 的原子替换：构造好新集合后一次性换掉内部状态。"""
+        with self._lock:
+            self._by_name = {skill.meta.name: skill for skill in skills}
+
+    def reload(self, work_dir: str | Path, *, user_dir: Path | None = None) -> None:
+        self.replace_all(scan_skills(work_dir, user_dir=user_dir))
+
+    def validate_tools(self, registry: ToolLookup) -> list[ValidationIssue]:
+        """fail-fast 依赖检查：allowed_tools 引用的工具必须已注册。"""
+        issues: list[ValidationIssue] = []
+        with self._lock:
+            skills = list(self._by_name.values())
+        for skill in skills:
+            for tool_name in skill.meta.allowed_tools:
+                if tool_name in SYSTEM_TOOL_NAMES:
+                    continue
+                if registry.get(tool_name) is None:
+                    issues.append(ValidationIssue(skill.meta.name, tool_name))
+        return issues
+
+
+def scan_skills(work_dir: str | Path, *, user_dir: Path | None = None) -> list[Skill]:
+    """按内置 → 用户级 → 项目级顺序扫描；单个目录解析失败跳过不阻断。"""
+    skills: list[Skill] = []
+    seen: dict[str, int] = {}
+    for root, source in (
+        (BUILTIN_DIR, SkillSource.BUILTIN),
+        (user_dir if user_dir is not None else Path.home() / ".codepulse" / "skills", SkillSource.USER),
+        (Path(work_dir) / ".codepulse" / "skills", SkillSource.PROJECT),
+    ):
+        _load_dir_into(skills, seen, root, source)
+    return skills
+
+
+def _load_dir_into(skills: list[Skill], seen: dict[str, int], base_dir: str | Path, source: SkillSource) -> None:
+    base = Path(base_dir)
+    if not base.is_dir():
+        return
+    for candidate in sorted(base.iterdir()):
+        if not candidate.is_dir():
+            continue
+        try:
+            skill = parse_skill_dir(candidate, source)
+        except (OSError, UnicodeError, ValueError) as exc:
+            warn(f"跳过 {candidate}：{exc}")
+            continue
+        position = seen.get(skill.meta.name)
+        if position is not None:
+            skills[position] = skill  # 同名覆盖：保留原位置，来源换成更高优先级
+        else:
+            seen[skill.meta.name] = len(skills)
+            skills.append(skill)
+
+
+def load_catalog(work_dir: str | Path, *, user_dir: Path | None = None) -> Catalog:
+    return Catalog.load(work_dir, user_dir=user_dir)

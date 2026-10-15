@@ -1,0 +1,31 @@
+# CodePulse 运行配置示例
+# 复制为 config.yaml 并填入你自己的信息：cp config.yaml.example config.yaml
+#
+# 可放两处（项目级优先）：
+#   <项目根>/.codepulse/config.yaml   → 只对该项目生效
+#   ~/.codepulse/config.yaml          → 用户级全局默认，所有没有项目配置的目录自动继承
+# （技能、MCP、记忆、指令同样是「项目级覆盖用户级」的两层结构。）
+#
+# protocol 三选一：
+#   anthropic     → Anthropic Messages API（/v1/messages，支持 thinking/prompt cache）
+#   openai        → OpenAI Responses API（/v1/responses，官方新一代接口）
+#   openai-compat → OpenAI Chat Completions（/v1/chat/completions，兼容端点通用）
+providers:
+  - name: xiaoni                             # 显示在状态栏的名字，随便起
+    protocol: openai                         # 见上方三选一
+    base_url: https://api.example.com/v1     # 中转站地址（OpenAI 协议带 /v1）；官方端点可删掉这行
+    api_key: "${XIAONI_API_KEY}"            # 从环境变量读取，不要写真实 key
+    model: gpt-5.5                           # 模型名，以服务方列表为准
+    thinking: false                          # 仅 anthropic 协议生效
+    # max_output_tokens: 4096                # 单轮生成预算（可选，默认 4096）
+    # context_window: 128000                 # 按实际模型/中转站限制填写；用于压缩阈值
+    # 自动压缩在窗口减去 33000 tokens 时触发；小窗口提前到窗口的一半。
+# 跨会话上下文：项目根/CODEPULSE.md、项目 .codepulse/CODEPULSE.md、用户 ~/.codepulse/CODEPULSE.md
+# 按项目到用户的优先级加载；.codepulse/sessions/ 保存 JSONL 会话，memory/ 保存自动笔记索引。
+
+  # 第二个 provider 示例（配置两条以上时，启动会出现选择列表）
+  # - name: official-claude
+  #   protocol: anthropic
+  #   api_key: sk-ant-xxxxxxxx
+  #   model: claude-sonnet-4-6
+  #   thinking: false

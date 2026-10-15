@@ -1,0 +1,162 @@
+"""OpenAI 兼容协议适配器（Chat Completions）：各类中转/兼容端点的通用方言。
+
+与 openai_provider（Responses API）的差异：
+- 请求体是 messages 结构（serialization.build_chat_completion_messages），
+  system 作为首条消息注入；
+- 思考块跳过（Chat Completions 不支持）；
+- usage 依赖中转端点自己附带（部分端点不带）：拿不到时字段为 0，
+  Conversation 的 token 估算会回退到纯字符估算。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import TYPE_CHECKING, Any, AsyncIterator
+
+import openai as _openai
+from openai import AsyncOpenAI
+
+from ..config import ProviderConfig
+from . import Request, StreamEnd, StreamEvent, TextDelta, ToolCallStart, ToolCallDelta, normalize_request
+from .errors import (
+    AuthenticationError,
+    LLMError,
+    NetworkError,
+    PromptTooLongError,
+    RateLimitError,
+    TRANSIENT_STATUS,
+    UpstreamError,
+)
+from .serialization import build_chat_completion_messages
+from .tools import build_tool_definitions, complete_tool_call
+from .validator import resolve_context_window
+
+if TYPE_CHECKING:
+    from ..conversation import Conversation
+
+
+class OpenAICompatProvider:
+    def __init__(self, cfg: ProviderConfig) -> None:
+        self._client = AsyncOpenAI(api_key=cfg.api_key, base_url=cfg.base_url or None)
+        self._model = cfg.model
+        self._name = cfg.name
+        self._max_output_tokens = cfg.max_output_tokens
+        self._context_window = resolve_context_window(cfg.context_window, cfg.model, cfg.protocol)
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+    @property
+    def context_window(self) -> int:
+        return self._context_window
+
+    async def stream(
+        self,
+        request: Request | "Conversation",
+        system: str = "",
+        tools: list[dict[str, Any]] | None = None,
+    ) -> AsyncIterator[StreamEvent]:
+        req = normalize_request(request, system, tools)
+        # 1. 内部消息 → Chat Completions 结构，system 插队为首条消息
+        #    （该协议没有独立 system 参数，和 Responses 不同）
+        messages = build_chat_completion_messages(req.messages)
+        instructions = "\n\n".join(part for part in (req.system.stable, req.system.environment) if part)
+        if instructions:
+            messages.insert(0, {"role": "system", "content": instructions})
+        if req.reminder:
+            messages.append({"role": "user", "content": req.reminder})
+
+        # 注意：这里的预算参数叫 max_tokens（Responses API 叫 max_output_tokens）
+        kwargs: dict[str, Any] = {
+            "model": self._model,
+            "messages": messages,  # type: ignore[arg-type]
+            "max_tokens": self._max_output_tokens,
+            "stream": True,
+        }
+        if req.tools:
+            kwargs["tools"] = build_tool_definitions(req.tools, "openai-compat")
+
+        stop_reason = None
+        usage_in = usage_out = cache_read = cache_write = 0
+        calls: dict[int, dict[str, Any]] = {}
+
+        try:
+            stream = await self._client.chat.completions.create(**kwargs)
+            async with stream:
+                async for chunk in stream:
+                    usage = getattr(chunk, "usage", None)
+                    if usage is not None:
+                        usage_in = getattr(usage, "prompt_tokens", 0) or 0
+                        usage_out = getattr(usage, "completion_tokens", 0) or 0
+                        details = getattr(usage, "prompt_tokens_details", None)
+                        cache_read = getattr(details, "cached_tokens", 0) or 0
+                        cache_write = getattr(details, "cache_write_tokens", 0) or 0
+                    if not chunk.choices:
+                        continue
+                    choice = chunk.choices[0]
+                    if choice.delta.content:
+                        yield TextDelta(text=choice.delta.content)
+                    for delta in choice.delta.tool_calls or []:
+                        state = calls.setdefault(delta.index, {"id": "", "name": "", "args": "", "started": False})
+                        if delta.id:
+                            state["id"] = delta.id
+                        if delta.function:
+                            if delta.function.name:
+                                state["name"] += delta.function.name
+                            if state["id"] and state["name"] and not state["started"]:
+                                state["started"] = True
+                                yield ToolCallStart(state["id"], state["name"])
+                            if delta.function.arguments:
+                                state["args"] += delta.function.arguments
+                                yield ToolCallDelta(delta.function.arguments, state["id"])
+                    if choice.finish_reason:
+                        stop_reason = choice.finish_reason
+            if stop_reason is None:
+                raise LLMError("Chat Completions 异常断流，未收到 finish_reason")
+            if stop_reason in {"length", "content_filter"}:
+                raise LLMError(f"Chat Completions 响应不完整：{stop_reason}")
+            for index in sorted(calls):
+                call = calls[index]
+                # 部分中转端点不发 tool_call id；置空会让 agent 层的 ID 校验
+                # 拒掉整轮。用流内序号合成稳定 ID，tool_result 依此回传即可配对。
+                call_id = call["id"] or f"call_{index}"
+                yield complete_tool_call(call_id, call["name"], call["args"])
+            yield StreamEnd(
+                stop_reason=stop_reason,
+                input_tokens=usage_in,
+                output_tokens=usage_out,
+                cache_read=cache_read,
+                cache_creation=cache_write,
+                cache_write=cache_write,
+                input_includes_cache=True,
+            )
+            # usage 只在端点主动附带时才拿得到（Chat Completions 需要 stream_options
+            # 扩展，部分兼容端点不支持）：拿不到时上面几个字段保持 0，Conversation
+            # 的 token 估算会自动回退到纯字符模式。
+        except asyncio.CancelledError:
+            raise  # 取消语义：让上层正常结束任务
+        except _openai.AuthenticationError as e:
+            raise AuthenticationError(f"OpenAI 认证失败：{e}") from e
+        except _openai.RateLimitError as e:
+            retry: float | None = None
+            try:
+                retry = float(e.response.headers.get("retry-after"))
+            except Exception:
+                pass
+            raise RateLimitError(f"OpenAI 限流：{e}", retry_after=retry) from e
+        except _openai.APIConnectionError as e:
+            raise NetworkError(f"OpenAI 连接失败：{e}") from e
+        except _openai.APIStatusError as e:
+            detail = str(e).lower().replace("_", " ")
+            if any(term in detail for term in ("context length", "maximum context", "prompt is too long", "too many tokens")):
+                raise PromptTooLongError(f"兼容接口请求超过上下文窗口：{e}") from e
+            status = getattr(e, "status_code", None)
+            if status in TRANSIENT_STATUS:
+                # 5xx 是上游故障而非本地网络问题；「会自动重试」由 Agent 补。
+                raise UpstreamError(f"上游返回 {status}：服务暂时不可用。") from e
+            raise LLMError(f"OpenAI API 错误：{e}") from e

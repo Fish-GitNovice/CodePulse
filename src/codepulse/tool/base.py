@@ -1,0 +1,108 @@
+"""工具协议、参数校验与结构化结果；与任何 LLM SDK 无关。"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+from ..permission.sandbox import PathSandbox
+from ..llm import ImageBlock
+from .ctx import resolve_path
+
+DEFAULT_TIMEOUT = 30.0
+MAX_CONTENT = 256 * 1024
+MAX_EDIT_BYTES = 16 * 1024 * 1024
+MAX_RESULTS = 100
+
+
+def truncate(text: str, limit: int = MAX_CONTENT) -> str:
+    return text if len(text) <= limit else text[:limit] + "\n[truncated]"
+
+
+@dataclass
+class Result:
+    content: str
+    is_error: bool = False
+    code: str = "ok"
+    # Successful read snapshot captured atomically by ReadFile, never serialized.
+    file_snapshot: tuple[str, str] | None = field(default=None, repr=False)
+    image: ImageBlock | None = field(default=None, repr=False)
+
+    def to_content(self) -> str:
+        """发给模型的统一结果；失败标记在三个协议下均不会丢失。"""
+        return json.dumps(
+            {"is_error": self.is_error, "code": self.code, "content": self.content},
+            ensure_ascii=False,
+        )
+
+
+class Tool(Protocol):
+    name: str
+    description: str
+    parameters: dict[str, Any]
+    requires_permission: bool
+    read_only: bool
+
+    async def execute(self, args: str | dict[str, Any]) -> Result: ...
+
+
+class BaseTool:
+    name = ""
+    description = ""
+    parameters: dict[str, Any] = {}
+    requires_permission = False  # Interactive approval is enforced by Agent.
+    # 只读工具可以在同一轮并发执行；写入和命令工具必须保持串行。
+    read_only = False
+
+    def __init__(self, cwd: Path | str, sandbox: PathSandbox | None = None) -> None:
+        self.cwd = Path(cwd).resolve()
+        # 与 PermissionEngine 共享实例时，additionalDirectories 在工具层同样生效。
+        self.sandbox = sandbox if sandbox is not None else PathSandbox(self.cwd)
+
+    def path(self, value: str) -> Path:
+        # ctx cwd（Worktree 隔离副本）优先；没有时原样交给沙箱按项目根解析。
+        target = resolve_path(value)
+        if not self.sandbox.contains(target):
+            raise PermissionError(f"{self.sandbox.check(target)}（也可在确认弹窗中允许）")
+        return self.sandbox.resolve(target)
+
+    async def execute(self, args: str | dict[str, Any]) -> Result:
+        try:
+            if isinstance(args, str):
+                args = json.loads(args or "{}")
+            if not isinstance(args, dict):
+                raise ValueError("工具参数必须是 JSON 对象")
+            properties = self.parameters.get("properties", {})
+            for name in self.parameters.get("required", []):
+                if name not in args:
+                    raise ValueError(f"缺少必填参数：{name}")
+            for name, value in args.items():
+                if name not in properties:
+                    raise ValueError(f"未知参数：{name}")
+                if not isinstance(value, str):
+                    raise ValueError(f"{name} 必须是字符串")
+            for name in ("path", "command", "pattern"):
+                if name in args and not args[name].strip():
+                    raise ValueError(f"{name} 不能为空")
+            result = await self._execute(args)
+            result.content = truncate(result.content)
+            return result
+        except (json.JSONDecodeError, ValueError, TypeError) as exc:
+            return Result(str(exc), True, "invalid_arguments")
+        except PermissionError as exc:
+            return Result(str(exc), True, "path_outside_project")
+        except Exception as exc:
+            return Result(f"{type(exc).__name__}: {exc}", True, "execution_error")
+
+    async def _execute(self, args: dict[str, Any]) -> Result:
+        raise NotImplementedError
+
+
+def schema(required: list[str], **properties: str) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {name: {"type": "string", "description": text} for name, text in properties.items()},
+        "required": required,
+        "additionalProperties": False,
+    }

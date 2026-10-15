@@ -1,0 +1,295 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from dataclasses import dataclass
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.request import Request as URLRequest, urlopen
+
+from ..config import MCPServerConfig
+from ..tool.base import Result, truncate
+
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+
+
+class MCPError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class MCPToolInfo:
+    name: str
+    description: str
+    schema: dict[str, Any]
+    read_only: bool
+
+
+def _json_line(value: dict[str, Any]) -> bytes:
+    return (json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+class _Transport:
+    async def request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def close(self) -> None:
+        return None
+
+
+class _StdioTransport(_Transport):
+    def __init__(self, config: MCPServerConfig, cwd: Path | str | None = None) -> None:
+        self.config = config
+        self.cwd = Path(cwd).resolve() if cwd is not None else None
+        self.process: asyncio.subprocess.Process | None = None
+        self._write_lock = asyncio.Lock()
+
+    async def start(self) -> None:
+        # MCP stdio servers are normal local processes. Preserve the host
+        # runtime environment (required by Node/Python on Windows), then let
+        # the server-specific map override selected values.
+        env = os.environ.copy()
+        env.update(self.config.env)
+        # Windows 下 npx/uvx 等启动器是 .cmd 批处理，CreateProcess 无法直接执行，
+        # 先按宿主 PATH 解析出真实路径，批处理再经 cmd.exe 转发。
+        command = self.config.command
+        if self.cwd is not None and not Path(command).is_absolute() and ("/" in command or "\\" in command):
+            command = str(self.cwd / command)
+        resolved = shutil.which(command) or command
+        argv: list[str] = [resolved, *self.config.args]
+        if resolved.lower().endswith((".cmd", ".bat")):
+            argv = [os.environ.get("COMSPEC", "cmd.exe"), "/c", *argv]
+        self.process = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=None,
+            cwd=self.cwd,
+            env=env,
+            limit=MAX_RESPONSE_BYTES + 1,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        )
+
+    async def request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.process is None or self.process.stdin is None or self.process.stdout is None:
+            raise MCPError("stdio server is not running")
+        async with self._write_lock:
+            self.process.stdin.write(_json_line(payload))
+            await self.process.stdin.drain()
+            while True:
+                try:
+                    line = await self.process.stdout.readline()
+                except ValueError as exc:
+                    raise MCPError(f"stdio response exceeds {MAX_RESPONSE_BYTES} bytes") from exc
+                if not line:
+                    raise MCPError("stdio server closed stdout")
+                if len(line) > MAX_RESPONSE_BYTES:
+                    raise MCPError(f"stdio response exceeds {MAX_RESPONSE_BYTES} bytes")
+                try:
+                    value = json.loads(line.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    print(f"[mcp] warning: ignored non-JSON stdout from {self.config.name}", file=sys.stderr)
+                    continue
+                if isinstance(value, dict) and value.get("id") == payload.get("id"):
+                    return value
+
+    async def close(self) -> None:
+        process = self.process
+        if process is None:
+            return
+        self.process = None
+        if process.stdin is not None and not process.stdin.is_closing():
+            process.stdin.close()
+        if process.returncode is None:
+            try:
+                await asyncio.wait_for(process.wait(), 2)
+            except asyncio.TimeoutError:
+                process.kill()
+                await process.wait()
+        # process.wait() only observes exit. On Windows the pipe transports may
+        # still be open when the event loop closes, producing unraisable errors.
+        if process.stdin is not None:
+            await process.stdin.wait_closed()
+        if process.stdout is not None:
+            while await process.stdout.read(8192):
+                pass
+
+
+class _HTTPTransport(_Transport):
+    def __init__(self, config: MCPServerConfig) -> None:
+        self.config = config
+        self.session_id: str | None = None
+
+    async def request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        def send() -> dict[str, Any]:
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "MCP-Protocol-Version": "2025-11-25",
+                **self.config.headers,
+            }
+            if self.session_id:
+                headers["Mcp-Session-Id"] = self.session_id
+            request = URLRequest(self.config.url, data=_json_line(payload), headers=headers, method="POST")
+            try:
+                with urlopen(request, timeout=30) as response:
+                    raw = response.read(MAX_RESPONSE_BYTES + 1)
+                    content_type = response.headers.get("Content-Type", "")
+                    session_id = response.headers.get("Mcp-Session-Id")
+            except (HTTPError, URLError, TimeoutError, OSError) as exc:
+                raise MCPError(f"HTTP request failed: {exc}") from exc
+            if session_id:
+                self.session_id = session_id
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise MCPError(f"HTTP response exceeds {MAX_RESPONSE_BYTES} bytes")
+            if "text/event-stream" in content_type:
+                for line in raw.decode("utf-8", errors="replace").splitlines():
+                    if line.startswith("data:"):
+                        try:
+                            value = json.loads(line[5:].strip())
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(value, dict) and value.get("id") == payload.get("id"):
+                            return value
+                raise MCPError("HTTP stream contained no matching JSON-RPC response")
+            try:
+                value = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise MCPError("HTTP response was not JSON") from exc
+            if not isinstance(value, dict):
+                raise MCPError("HTTP response was not a JSON object")
+            return value
+
+        return await asyncio.to_thread(send)
+
+    async def close(self) -> None:
+        session_id = self.session_id
+        if not session_id:
+            return
+
+        def terminate() -> None:
+            headers = {
+                "Mcp-Session-Id": session_id,
+                "MCP-Protocol-Version": "2025-11-25",
+                **self.config.headers,
+            }
+            request = URLRequest(self.config.url, headers=headers, method="DELETE")
+            try:
+                with urlopen(request, timeout=5):
+                    pass
+            except (HTTPError, URLError, TimeoutError, OSError):
+                print(f"[mcp] warning: failed to close HTTP session {self.config.name}", file=sys.stderr)
+
+        await asyncio.to_thread(terminate)
+
+
+class MCPClient:
+    """One MCP session: initialize, list tools, then call tools."""
+
+    def __init__(self, config: MCPServerConfig, cwd: Path | str | None = None) -> None:
+        self.config = config
+        self.cwd = cwd
+        self.transport: _Transport | None = None
+        self._next_id = 0
+        self._request_lock = asyncio.Lock()
+        self.tools: tuple[MCPToolInfo, ...] = ()
+        self._warned_non_text = False
+
+    async def connect(self) -> tuple[MCPToolInfo, ...]:
+        self.transport = _StdioTransport(self.config, self.cwd) if self.config.type == "stdio" else _HTTPTransport(self.config)
+        if isinstance(self.transport, _StdioTransport):
+            await self.transport.start()
+        await self._request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "codepulse", "version": "0.1.0"}})
+        if isinstance(self.transport, _StdioTransport):
+            await self._notify("notifications/initialized", {})
+        result = await self._request("tools/list", {})
+        raw_tools = (result.get("result") or {}).get("tools", [])
+        parsed: list[MCPToolInfo] = []
+        for raw in raw_tools if isinstance(raw_tools, list) else []:
+            if not isinstance(raw, dict) or not isinstance(raw.get("name"), str):
+                continue
+            name = raw["name"]
+            full_name = f"mcp__{self.config.name}__{name}"
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", full_name):
+                print(f"[mcp] warning: skip tool {full_name}: illegal name", file=sys.stderr)
+                continue
+            schema = raw.get("inputSchema")
+            if not isinstance(schema, dict):
+                schema = {"type": "object", "properties": {}}
+            annotations = raw.get("annotations")
+            read_only = isinstance(annotations, dict) and annotations.get("readOnlyHint") is True
+            parsed.append(MCPToolInfo(name, str(raw.get("description") or f"MCP tool {name}"), schema, read_only))
+        self.tools = tuple(parsed)
+        return self.tools
+
+    async def _notify(self, method: str, params: dict[str, Any]) -> None:
+        if self.transport is None:
+            raise MCPError("MCP client is not connected")
+        async with self._request_lock:
+            await self.transport_process_write_notification(method, params)
+
+    async def transport_process_write_notification(self, method: str, params: dict[str, Any]) -> None:
+        # Notifications are required only by stdio. HTTP
+        # servers receive the normal initialize/call sequence without it.
+        transport = self.transport
+        if isinstance(transport, _StdioTransport) and transport.process and transport.process.stdin:
+            transport.process.stdin.write(_json_line({"jsonrpc": "2.0", "method": method, "params": params}))
+            await transport.process.stdin.drain()
+
+    async def _request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if self.transport is None:
+            raise MCPError("MCP client is not connected")
+        async with self._request_lock:
+            self._next_id += 1
+            payload = {"jsonrpc": "2.0", "id": self._next_id, "method": method, "params": params}
+            response = await self.transport.request(payload)
+        if response.get("error") is not None:
+            error = response["error"]
+            raise MCPError(str(error.get("message", error)) if isinstance(error, dict) else str(error))
+        return response
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Result:
+        try:
+            response = await asyncio.wait_for(self._request("tools/call", {"name": name, "arguments": arguments}), 30)
+            result = response.get("result") or {}
+            chunks: list[str] = []
+            for item in result.get("content", []) if isinstance(result, dict) else []:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    chunks.append(str(item.get("text", "")))
+                elif isinstance(item, dict) and not self._warned_non_text:
+                    print(f"[mcp] warning: ignored non-text result content from {self.config.name}", file=sys.stderr)
+                    self._warned_non_text = True
+            return Result(truncate("\n".join(chunks)), bool(result.get("isError", False)), "mcp_error" if result.get("isError") else "ok")
+        except (MCPError, asyncio.TimeoutError) as exc:
+            return Result(f"MCP 工具调用失败：{exc}", True, "mcp_error")
+
+    async def close(self) -> None:
+        if self.transport is not None:
+            await self.transport.close()
+
+
+class MCPTool:
+    requires_permission = True
+
+    def __init__(self, client: MCPClient, info: MCPToolInfo) -> None:
+        self.client = client
+        self.info = info
+        self.name = f"mcp__{client.config.name}__{info.name}"
+        self.description = info.description
+        self.parameters = info.schema
+        self.read_only = info.read_only
+
+    async def execute(self, args: str | dict[str, Any]) -> Result:
+        try:
+            parsed = json.loads(args or "{}") if isinstance(args, str) else args
+            if not isinstance(parsed, dict):
+                raise ValueError("MCP 工具参数必须是对象")
+            return await self.client.call_tool(self.info.name, parsed)
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            return Result(str(exc), True, "invalid_arguments")

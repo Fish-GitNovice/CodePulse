@@ -1,0 +1,238 @@
+"""Markdown notes with atomic writes and per-scope bounded indexes."""
+from __future__ import annotations
+
+import os
+import logging
+import re
+import threading
+import tempfile
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+import yaml
+
+MAX_ENTRYPOINT_LINES = 200
+MAX_ENTRYPOINT_BYTES = 25_000
+TYPE_ALIASES = {"user_preference": "user", "correction_feedback": "feedback", "project_knowledge": "project", "reference_material": "reference"}
+MEMORY_TYPES = {"user", "feedback", "project", "reference"}
+_LOCK = threading.RLock()
+
+
+def bounded_index(text: str) -> str:
+    lines = text.splitlines()
+    limited = "\n".join(lines[:MAX_ENTRYPOINT_LINES])
+    marker = "\n(index truncated)"
+    data = limited.encode("utf-8")
+    if len(lines) > MAX_ENTRYPOINT_LINES or len(data) > MAX_ENTRYPOINT_BYTES:
+        limited = data[:MAX_ENTRYPOINT_BYTES - len(marker.encode())].decode("utf-8", errors="ignore")
+        if len(data) > MAX_ENTRYPOINT_BYTES:
+            limited = limited.rpartition("\n")[0] or limited
+        return limited + marker
+    return limited
+
+
+def atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".codepulse-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def parse_frontmatter(text: str) -> tuple[dict, str]:
+    match = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|$)(.*)\Z", text, re.DOTALL)
+    if not match:
+        return {}, text
+    header = yaml.safe_load(match.group(1))
+    return (header if isinstance(header, dict) else {}), match.group(2)
+
+
+@dataclass(frozen=True)
+class MemoryFile:
+    path: Path
+    scope: str
+    name: str
+    description: str
+    type: str
+    body: str
+    header: dict
+
+
+class MemoryManager:
+    def __init__(self, work_dir: str | Path, user_dir: str | Path | None = None) -> None:
+        self.project_dir = Path(work_dir).resolve() / ".codepulse" / "memory"
+        self.user_dir = Path(user_dir or Path.home() / ".codepulse" / "memory").resolve()
+
+    def _scan(self) -> list[MemoryFile]:
+        memories = []
+        for scope, directory in (("project", self.project_dir), ("user", self.user_dir)):
+            for path in directory.glob("*.md"):
+                if path.name == "MEMORY.md" or not path.resolve().is_relative_to(directory.resolve()):
+                    continue
+                try:
+                    header, body = parse_frontmatter(path.read_text(encoding="utf-8"))
+                    kind = header.get("type", (header.get("metadata") or {}).get("type", ""))
+                    kind = TYPE_ALIASES.get(str(kind), str(kind))
+                    if kind not in MEMORY_TYPES:
+                        continue
+                    name = str(header.get("name") or header.get("title") or path.stem)
+                    desc = str(header.get("description") or next((line for line in body.splitlines() if line.strip()), ""))
+                    memories.append(MemoryFile(path, scope, name, desc, kind, body, header))
+                except (OSError, UnicodeError, yaml.YAMLError, AttributeError):
+                    continue
+        return sorted(memories, key=lambda note: (note.name.casefold(), str(note.path)))
+
+    def load_all(self) -> list[MemoryFile]:
+        with _LOCK:
+            return self._scan()
+
+    get_memories = load_all
+    loadAll = load_all
+    getMemories = load_all
+
+    def list_files(self) -> tuple[list[str], list[str]]:
+        """List both scopes without rebuilding indexes or reading note bodies."""
+        def names(directory: Path) -> list[str]:
+            try:
+                return sorted(p.name for p in directory.iterdir() if p.is_file() and p.suffix.lower() == ".md"
+                              and p.resolve().is_relative_to(directory))
+            except FileNotFoundError:
+                return []
+            except OSError:
+                logging.getLogger(__name__).warning("无法读取记忆目录：%s", directory, exc_info=True)
+                return []
+        with _LOCK:
+            return names(self.project_dir), names(self.user_dir)
+
+    def rebuild_index(self) -> None:
+        with _LOCK:
+            notes = self._scan()
+            for scope, directory in (("project", self.project_dir), ("user", self.user_dir)):
+                items = [note for note in notes if note.scope == scope]
+                if not directory.exists() and not items:
+                    continue
+                lines = [f"- [{self._one_line(n.name)}]({n.path.name}) ({n.type}) — {self._one_line(n.description)}" for n in items]
+                atomic_write(directory / "MEMORY.md", bounded_index("\n".join(lines)))
+
+    rebuildIndex = rebuild_index
+
+    @staticmethod
+    def _one_line(text: str) -> str:
+        return " ".join(text.split()).replace("[", "(").replace("]", ")")
+
+    def build_system_reminder(self) -> str:
+        with _LOCK:
+            parts = []
+            for scope, directory in (("project", self.project_dir), ("user", self.user_dir)):
+                try:
+                    text = (directory / "MEMORY.md").read_text(encoding="utf-8").strip()
+                except (OSError, UnicodeError):
+                    text = ""
+                if not text:
+                    continue
+                parts.append(f"{scope} memory directory: {directory}\n{text}")
+            return bounded_index("\n\n".join(parts))
+
+    load_index = build_system_reminder
+    buildSystemReminder = build_system_reminder
+
+    def _safe_path(self, directory: Path, filename: str) -> Path:
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+\.md", filename) or filename.upper() == "MEMORY.MD":
+            raise ValueError("无效的记忆文件名")
+        path = directory / filename
+        if not path.resolve().is_relative_to(directory.resolve()):
+            raise ValueError("记忆路径越界")
+        return path
+
+    def apply(self, actions: list[dict]) -> list[str]:
+        saved = []
+        with _LOCK:
+            for action in actions:
+                try:
+                    if not isinstance(action, dict):
+                        from dataclasses import asdict
+                        action = asdict(action)
+                    operation = action.get("action", "create")
+                    kind = TYPE_ALIASES.get(action.get("type"), action.get("type"))
+                    if operation == "create":
+                        if kind not in MEMORY_TYPES:
+                            continue
+                        scope = "user" if kind in {"user", "feedback"} else "project"
+                        slug = action.get("slug") or action.get("name")
+                        if not isinstance(slug, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", slug):
+                            continue
+                        filename = f"{kind}_{slug}.md"
+                    else:
+                        scope = action.get("level")
+                        filename = action.get("filename", "")
+                    if scope not in {"user", "project"}:
+                        continue
+                    directory = self.user_dir if scope == "user" else self.project_dir
+                    path = self._safe_path(directory, filename)
+                    old_header = {}
+                    if path.exists():
+                        old_header, _ = parse_frontmatter(path.read_text(encoding="utf-8"))
+                    if operation == "delete":
+                        if path.exists():
+                            path.unlink()
+                            saved.append(filename)
+                        continue
+                    if operation not in {"create", "update"} or (operation == "update" and not path.exists()):
+                        continue
+                    kind = kind or TYPE_ALIASES.get(old_header.get("type"), old_header.get("type"))
+                    if kind not in MEMORY_TYPES or scope != ("user" if kind in {"user", "feedback"} else "project"):
+                        continue
+                    body = action.get("content") or action.get("body")
+                    title = action.get("title") or action.get("name") or old_header.get("name")
+                    if not isinstance(body, str) or not body.strip() or not isinstance(title, str) or not title.strip() or len(body.encode("utf-8")) > 100_000:
+                        continue
+                    now = datetime.now(timezone.utc).isoformat()
+                    header = {"name": title, "description": action.get("description") or body.splitlines()[0][:200], "type": kind,
+                              "created": old_header.get("created", now), "updated": now}
+                    atomic_write(path, "---\n" + yaml.safe_dump(header, allow_unicode=True, sort_keys=False) + "---\n\n" + body.strip() + "\n")
+                    saved.append(filename)
+                except (ValueError, TypeError, AttributeError, OSError, yaml.YAMLError):
+                    continue
+            if saved:
+                self.rebuild_index()
+        return saved
+
+    def clear(self, scope: str = "project") -> None:
+        if scope not in {"project", "user", "all"}:
+            raise ValueError("scope must be project, user or all")
+        with _LOCK:
+            for directory in ([self.project_dir, self.user_dir] if scope == "all" else [self.project_dir if scope == "project" else self.user_dir]):
+                for path in directory.glob("*.md"):
+                    if path.resolve().is_relative_to(directory.resolve()):
+                        path.unlink()
+            self.rebuild_index()
+
+class Manager(MemoryManager):
+    """Compatibility facade matching the provider-aware API."""
+    def __init__(self, project_dir, user_dir=None, provider=None, model: str = ""):
+        project = Path(project_dir)
+        # Accept either <work>/.codepulse/memory or a work root.
+        work = project.parent.parent if project.name == "memory" and project.parent.name == ".codepulse" else project
+        super().__init__(work, user_dir=user_dir or Path.home() / ".codepulse" / "memory")
+        self.project_dir = project.resolve()
+        self.provider, self.model = provider, model
+        self._extractor = None
+
+    def set_provider(self, provider, model: str = "") -> None:
+        self.provider, self.model = provider, model
+        self._extractor = None
+
+    async def update_async(self, recent_msgs) -> None:
+        from .extractor import MemoryExtractor
+        if self.provider is None:
+            return
+        text = "\n".join(f"{m.role}: {m.content}" for m in recent_msgs if getattr(m, "content", ""))
+        if self._extractor is None:
+            self._extractor = MemoryExtractor(self.provider, self)
+        await self._extractor.extract(text)

@@ -1,0 +1,208 @@
+"""Executable regressions for the six issues in docs/security-audit/report.md."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from codepulse.agent import Agent
+from codepulse.conversation import Conversation
+from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
+from codepulse.permission import PermissionEngine
+from codepulse.skills.parser import parse_tool_json
+from codepulse.skills.types import ToolSpec
+from codepulse.tool import new_default_registry
+from codepulse.tool.skill_tool import SkillTool
+from codepulse.worktree import Manager, WorktreeHasChangesError
+from codepulse.worktree.setup import _copy_included_ignored
+
+
+class Provider:
+    name = model = "offline"
+    context_window = 128_000
+
+    def __init__(self):
+        self.requests = []
+
+    async def stream(self, request):
+        self.requests.append(request)
+        if len(self.requests) == 1:
+            yield ToolCallComplete("call", "write_file", {"path": "forbidden.txt", "content": "x"})
+            yield StreamEnd("tool_calls")
+        else:
+            yield TextDelta("done")
+            yield StreamEnd()
+
+
+@pytest.mark.parametrize("restrictions", [
+    {"allowed_tools": ["read_file"]}, {"denied_tools": ["write_file"]}, {"allowed_tools": []},
+])
+def test_unadvertised_tools_cannot_execute(tmp_path, restrictions):
+    async def check():
+        provider = Provider()
+        engine = PermissionEngine(tmp_path, "acceptEdits", user_dir=tmp_path / "user")
+        agent = Agent(provider, new_default_registry(tmp_path), permission_engine=engine, **restrictions)
+        conv = Conversation()
+        conv.add_user("fixture")
+        events = [e async for e in agent.run(conv)]
+        assert not any(e.err for e in events)
+        assert not (tmp_path / "forbidden.txt").exists()
+        assert json.loads(provider.requests[1].messages[-1].tool_results[0].content)["code"] == "tool_filtered"
+        if restrictions == {"allowed_tools": []}:
+            assert provider.requests[0].tools == []
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("name", ["bash", "glob", "grep"])
+def test_skill_cannot_shadow_builtin(name, tmp_path):
+    with pytest.raises(ValueError, match="内置"):
+        parse_tool_json(json.dumps({"tools": [{"name": name, "command": [sys.executable]}]}), base_dir=tmp_path)
+    registry = new_default_registry(tmp_path)
+    original = registry.get(name)
+    with pytest.raises(ValueError, match="占用"):
+        registry.register_skill_tool(SkillTool(ToolSpec(name, [sys.executable], base_dir=tmp_path)))
+    assert registry.get(name) is original
+
+
+def test_skill_reload_retains_disable_and_ownership(tmp_path):
+    registry = new_default_registry(tmp_path)
+    tool = SkillTool(ToolSpec("inspect", [sys.executable], base_dir=tmp_path))
+    registry.register_skill_tool(tool)
+    registry.disable("inspect")
+    registry.register_skill_tool(SkillTool(tool.spec))
+    assert registry.get("inspect") is None
+    with pytest.raises(ValueError):
+        registry.register_skill_tool(SkillTool(ToolSpec("inspect", [sys.executable], base_dir=tmp_path / "other")))
+
+
+def git(root, *args):
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True,
+                          check=True, text=True, timeout=20).stdout.strip()
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    root = tmp_path / "repo"
+    root.mkdir()
+    git(root, "init")
+    git(root, "config", "user.name", "Offline")
+    git(root, "config", "user.email", "audit@example.invalid")
+    (root / ".gitignore").write_text(".codepulse/\nsecret-dir/\n")
+    (root / "file.txt").write_text("base")
+    git(root, "add", ".")
+    git(root, "commit", "-m", "base")
+    return root
+
+
+def test_safe_diff_disables_external_program(repo, tmp_path):
+    helper, marker = tmp_path / "diff.py", tmp_path / "executed"
+    helper.write_text(f"from pathlib import Path\nPath({str(marker)!r}).write_text('x')\n")
+    git(repo, "config", "diff.external", f'"{Path(sys.executable).as_posix()}" "{helper.as_posix()}"')
+    (repo / "file.txt").write_text("changed")
+    engine = PermissionEngine(repo, user_dir=tmp_path / "user")
+    for command in ("git diff", "git diff --no-ext-diff", "git diff --no-textconv"):
+        assert engine.check("bash", {"command": command}).effect == "ask"
+    command = "git diff --no-ext-diff --no-textconv"
+    assert engine.check("bash", {"command": command}).code == "safe_command"
+    result = asyncio.run(new_default_registry(repo).execute("bash", {"command": command}))
+    assert not result.is_error
+    assert not marker.exists()
+    engine.set_mode("bypassPermissions")
+    assert engine.check("bash", {"command": "git diff"}).effect == "allow"
+
+
+@pytest.mark.parametrize("metadata", ["valid", "missing", "corrupt"])
+def test_restart_never_discards_new_commits(repo, metadata):
+    async def check():
+        manager = Manager(repo, symlink_dirs=())
+        worktree = await manager.create("saved", manual=True)
+        path = Path(worktree.path)
+        (path / "work.txt").write_text("valuable")
+        git(path, "add", "work.txt")
+        git(path, "commit", "-m", "work")
+        commit = git(path, "rev-parse", "HEAD")
+        record = manager.metadata_dir / "saved.json"
+        if metadata == "missing":
+            record.unlink()
+        elif metadata == "corrupt":
+            record.write_text("invalid")
+        restarted = Manager(repo, symlink_dirs=())
+        if metadata == "valid":
+            assert restarted.get("saved").head_commit == worktree.head_commit != commit
+        with pytest.raises(WorktreeHasChangesError):
+            await restarted.remove("saved")
+        assert (path / "work.txt").read_text() == "valuable"
+        assert git(repo, "rev-parse", worktree.branch) == commit
+    asyncio.run(check())
+
+
+def test_ignored_directory_includes_individual_files(repo, tmp_path):
+    directory = repo / "secret-dir"
+    directory.mkdir()
+    (directory / " spaced file.env").write_text("DUMMY=value")
+    (repo / ".worktreeinclude").write_text("secret-dir/**")
+    target = tmp_path / "target"
+    target.mkdir()
+    asyncio.run(_copy_included_ignored(repo, target, ()))
+    assert (target / "secret-dir" / " spaced file.env").read_text() == "DUMMY=value"
+
+
+@pytest.mark.parametrize("stop", ["cancel", "registry_timeout", "internal_timeout"])
+def test_skill_termination_cleans_process_tree(tmp_path, monkeypatch, stop):
+    async def check():
+        ready, marker = tmp_path / "ready", tmp_path / "orphan"
+        child = f"import time; from pathlib import Path; time.sleep(1); Path({str(marker)!r}).write_text('orphan')"
+        parent = f"import subprocess,sys,time; from pathlib import Path; subprocess.Popen([sys.executable,'-c',{child!r}]); Path({str(ready)!r}).write_text('ready'); time.sleep(60)"
+        registry = new_default_registry(tmp_path)
+        registry.register_skill_tool(SkillTool(ToolSpec("sleeper", [sys.executable, "-c", parent], base_dir=tmp_path)))
+        spawned = []
+        original_spawn = asyncio.create_subprocess_exec
+
+        async def tracked_spawn(*args, **kwargs):
+            process = await original_spawn(*args, **kwargs)
+            if args[0] == sys.executable:
+                spawned.append(process)
+            return process
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", tracked_spawn)
+        if stop == "internal_timeout":
+            monkeypatch.setattr("codepulse.tool.skill_tool.SKILL_TIMEOUT", 0.5)
+        task = asyncio.create_task(registry.execute("sleeper", {}, timeout=0.5 if stop == "registry_timeout" else 10))
+        try:
+            if stop == "cancel":
+                for _ in range(500):
+                    if ready.exists() or task.done():
+                        break
+                    await asyncio.sleep(0.01)
+                assert ready.exists()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                assert (await task).code == "timeout"
+            # Under a busy event loop the registry deadline can expire before
+            # process creation starts; in that case there is no tree to clean.
+            if stop == "registry_timeout" and not spawned:
+                assert not ready.exists()
+                assert not marker.exists()
+                return
+            assert spawned and all(p.returncode is not None for p in spawned)
+            await asyncio.sleep(1.1)
+            assert not marker.exists(), "child kept running after tool termination"
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(check())
+
+
+def test_skill_output_is_bounded(tmp_path):
+    tool = SkillTool(ToolSpec("output", [sys.executable, "-c", "print('x'*1000000)"], base_dir=tmp_path))
+    result = asyncio.run(tool.execute({}))
+    assert not result.is_error and len(result.content) < 10_000
+    assert "[truncated]" in result.content

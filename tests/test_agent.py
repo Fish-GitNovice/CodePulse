@@ -1,0 +1,145 @@
+import asyncio
+import base64
+import json
+
+from codepulse.agent import Agent, MAX_ITERATIONS_NOTICE, Phase
+from codepulse.conversation import Conversation
+from codepulse.llm import StreamEnd, TextDelta, ThinkingComplete, ThinkingDelta, ToolCallComplete, ToolCallStart
+from codepulse.tool import new_default_registry
+
+
+class FakeProvider:
+    name = 'test'
+    model = 'test'
+    context_window = 10000
+
+    def __init__(self, scripts):
+        self.scripts = scripts
+        self.requests = []
+
+    async def stream(self, conversation, system='', tools=None):
+        index = len(self.requests)
+        self.requests.append((conversation.messages(), tools))
+        for event in self.scripts[index]:
+            if isinstance(event, Exception):
+                raise event
+            yield event
+
+
+def execute(tmp_path, scripts):
+    conv = Conversation()
+    conv.add_user('task')
+    provider = FakeProvider(scripts)
+    async def collect():
+        async def approve(request):
+            return 'allow_once'
+        return [event async for event in Agent(provider, new_default_registry(tmp_path), 'system', permission_prompt=approve).run(conv)]
+    events = asyncio.run(collect())
+    return conv, provider, events
+
+
+def test_plain_text_one_request_and_no_duplicate_history(tmp_path):
+    conv, provider, events = execute(tmp_path, [[TextDelta('hi'), TextDelta(' there'), StreamEnd()]])
+    assert len(provider.requests) == 1
+    assert [m.role for m in conv.history] == ['user', 'assistant']
+    assert conv.history[-1].content == 'hi there'
+    assert events[-1].done
+
+
+def test_real_tool_round_with_multiple_calls_and_thinking(tmp_path):
+    conv, provider, events = execute(tmp_path, [
+        [ThinkingComplete('think', 'sig'), TextDelta('I will write'),
+         ToolCallStart('a', 'write_file'), ToolCallComplete('a', 'write_file', {'path': 'a.txt', 'content': 'actual'}),
+         ToolCallComplete('b', 'read_file', {'path': 'a.txt'}), StreamEnd(stop_reason='tool_calls', input_tokens=10)],
+        [TextDelta('The file contains actual'), StreamEnd()],
+    ])
+    assert (tmp_path / 'a.txt').read_text(encoding='utf-8') == 'actual'
+    assert len(provider.requests) == 2 and len(provider.requests[0][1]) == 7
+    messages = provider.requests[1][0]
+    assert messages[1].thinking_blocks[0].signature == 'sig'
+    assert [r.tool_use_id for r in messages[2].tool_results] == ['a', 'b']
+    assert 'actual' in messages[2].tool_results[1].content
+    assert [e.tool.phase for e in events if e.tool and e.tool.phase != Phase.REQUESTED] == [Phase.START, Phase.END, Phase.START, Phase.END]
+    assert conv.history[-1].content == 'The file contains actual'
+
+
+def test_thinking_deltas_surface_for_display_and_block_is_saved(tmp_path):
+    conv, provider, events = execute(tmp_path, [[
+        ThinkingDelta('先看结构'), ThinkingDelta('，再动手'),
+        ThinkingComplete('先看结构，再动手', 'sig'),
+        TextDelta('done'), StreamEnd(),
+    ]])
+    # 展示路径：思考增量逐段转成 Event.thinking，界面据此渲染"思考过程"。
+    assert ''.join(e.thinking for e in events) == '先看结构，再动手'
+    assert not any(e.text == '先看结构' for e in events)   # 不混进正文
+    # 持久化路径：完整带签名的思考块仍随回复入库，供下一轮原样回传。
+    assert conv.history[-1].thinking_blocks[0].signature == 'sig'
+
+
+def test_image_tool_round_passes_image_to_next_request(tmp_path):
+    image = base64.b64decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlGAAAAAElFTkSuQmCC'
+    )
+    (tmp_path / 'screen.png').write_bytes(image)
+    conv, provider, _ = execute(tmp_path, [
+        [ToolCallComplete('image-1', 'read_image', {'path': 'screen.png'}), StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('A tiny image'), StreamEnd()],
+    ])
+    block = provider.requests[1][0][2].tool_results[0]
+    assert base64.b64decode(block.image.data) == image
+    assert conv.history[-1].content == 'A tiny image'
+
+
+def test_tool_failure_is_returned_then_final_answer(tmp_path):
+    conv, provider, events = execute(tmp_path, [
+        [ToolCallComplete('a', 'read_file', {'path': 'missing'}), StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('File not found'), StreamEnd()],
+    ])
+    result = provider.requests[1][0][2].tool_results[0]
+    assert result.is_error and json.loads(result.content)['is_error']
+    assert events[-1].done and conv.history[-1].content == 'File not found'
+
+
+def test_invalid_json_not_executed_and_returned(tmp_path):
+    conv, provider, events = execute(tmp_path, [
+        [ToolCallComplete('a', 'write_file', {'path': 'bad', 'content': 'bad'}, error='JSON broken'), StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('Arguments failed'), StreamEnd()],
+    ])
+    assert not (tmp_path / 'bad').exists()
+    assert 'JSON broken' in provider.requests[1][0][2].tool_results[0].content
+    assert events[-1].done
+
+
+def test_multiple_tool_rounds_continue_until_model_finishes(tmp_path):
+    conv, provider, events = execute(tmp_path, [
+        [ToolCallComplete('a', 'write_file', {'path': 'first', 'content': 'ok'}), StreamEnd(stop_reason='tool_calls')],
+        [ToolCallComplete('b', 'write_file', {'path': 'second', 'content': 'bad'}), StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('finished'), StreamEnd()],
+    ])
+    assert len(provider.requests) == 3
+    assert (tmp_path / 'first').exists() and (tmp_path / 'second').exists()
+    assert conv.history[-1].content == 'finished'
+    assert all(not e.err for e in events)
+
+
+def test_failed_stream_cannot_execute_buffered_call(tmp_path):
+    conv, provider, events = execute(tmp_path, [[
+        ToolCallComplete('a', 'write_file', {'path': 'bad', 'content': 'bad'}), RuntimeError('stream failed'),
+    ]])
+    assert not (tmp_path / 'bad').exists()
+    assert events[-1].err and conv.history[-1].role == 'assistant'
+    assert conv.history[-2].tool_results[0].is_error
+
+
+def test_duplicate_call_id_rejected_before_effects(tmp_path):
+    call = ToolCallComplete('a', 'write_file', {'path': 'bad', 'content': 'bad'})
+    conv, provider, events = execute(tmp_path, [[call, call, StreamEnd(stop_reason='tool_calls')]])
+    assert not (tmp_path / 'bad').exists() and events[-1].err
+
+
+def test_empty_followup_gets_visible_placeholder(tmp_path):
+    conv, provider, events = execute(tmp_path, [
+        [ToolCallComplete('a', 'glob', {'pattern': '*'}), StreamEnd(stop_reason='tool_calls')],
+        [StreamEnd()],
+    ])
+    assert conv.history[-1].content and events[-1].done
