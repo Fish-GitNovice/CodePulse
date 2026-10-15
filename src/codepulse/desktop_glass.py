@@ -1552,6 +1552,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.project_registry = ProjectRegistry(self._settings, self.project, general_project=self._general_project)
         self.project_paths = self.project_registry.paths
         self._project_backends = {}
+        # 记住"我读到的是哪一版档案"。关闭时只写回几何/上次项目这类
+        # 便利状态；若期间别的进程写过同一份档案，就跳过写回，别用旧快照
+        # 覆盖新值（多窗口场景下界面"被回退到旧版本"的根因）。
+        from .desktop_settings import profile_stamp
+        self._profile_stamp = profile_stamp(self._settings)
         from .desktop_background_state import read_background_state
         for name, value in read_background_state(self._settings).items():
             setattr(self, name, value)
@@ -2433,6 +2438,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         """Use one explicit file across desktop and development launch contexts."""
         from .desktop_settings import open_desktop_settings
         return open_desktop_settings(settings_factory=QSettings)
+
+    def _profile_stale(self) -> bool:
+        """别的进程在本次启动之后改过这份档案 —— 别再写回我的旧快照。"""
+        from .desktop_settings import overwritten_by_another_process
+        return overwritten_by_another_process(self._settings, getattr(self, "_profile_stamp", None))
 
     @staticmethod
     def _read_background(path, *, quiet=False):
@@ -4936,7 +4946,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             # closing the window cannot drop the turn that is still running.
             join(timeout=3.0)
         self._remember_project_view()
-        if self._remember_geometry:
+        if self._remember_geometry and not self._profile_stale():
             self._settings.setValue("geometry", self.saveGeometry())
             self._settings.sync()
         for selector in (self.provider_menu, self.permission_menu):
@@ -4986,6 +4996,16 @@ def main():
     # 否则 FONT_STACK 里的主字体还不存在、这一轮会回退到雅黑。
     load_user_fonts()
     app.setFont(SilverDesktopApp._text_font(14))
+    # 单实例守卫必须先于窗口构造：多个窗口并存时，各自关闭都会把内存里的
+    # 设置快照写回同一份 desktop.ini，后关的覆盖先关的（界面"被回退"的根因）。
+    from .desktop_instance import SingleInstance, activate_existing_window, notify_already_running
+
+    instance = SingleInstance()
+    if not instance.acquire():
+        activate_existing_window()
+        notify_already_running()
+        return
+    app.aboutToQuit.connect(instance.release)
     try:
         window = SilverDesktopApp(Path(__file__).resolve().parents[2])
     except (ConfigError, OSError) as exc:

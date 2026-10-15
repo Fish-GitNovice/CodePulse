@@ -60,3 +60,34 @@ def open_desktop_settings(path=None, *, legacy=None, settings_factory=QSettings)
     settings = settings_factory(str(target), QSettings.Format.IniFormat)
     settings.setFallbacksEnabled(False)
     return _checked(settings)
+
+
+def profile_stamp(settings) -> tuple | None:
+    """A cheap identity for the profile file's current on-disk state.
+
+    Two ints (mtime_ns, size) are enough to tell "someone else wrote since I
+    last looked". Returns None when the file cannot be stat'd, which callers
+    treat as "unknown — proceed", never as "changed".
+    """
+    try:
+        stat = Path(settings.fileName()).stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+def overwritten_by_another_process(settings, stamp: tuple | None) -> bool:
+    """True when the profile changed on disk since ``stamp`` was taken.
+
+    The multi-window failure mode: two windows both hold a snapshot in memory;
+    the one closed last writes its stale copy and undoes the other's change.
+    Callers that only *restore* convenience state (window geometry, last-viewed
+    project) should skip their write in that case and keep the newer values.
+    """
+    if stamp is None:
+        return False
+    current = profile_stamp(settings)
+    if current is None:
+        return False
+    return current != stamp
+
