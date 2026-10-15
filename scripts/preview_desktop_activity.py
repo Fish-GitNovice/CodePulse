@@ -8,6 +8,9 @@ from PySide6.QtWidgets import QApplication, QWidget
 from codepulse import desktop_loop
 from codepulse.desktop_glass import SilverDesktopApp
 from codepulse.llm import TextDelta, ToolCallStart, ToolCallComplete, StreamEnd
+from _desktop_qa import isolate_desktop_settings
+
+isolate_desktop_settings()
 
 root = Path.cwd()/'.codepulse/ui-preview/activity-check/CodePulse'
 (root/'.codepulse').mkdir(parents=True, exist_ok=True)

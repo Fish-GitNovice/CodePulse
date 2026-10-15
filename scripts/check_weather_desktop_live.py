@@ -15,6 +15,9 @@ from codepulse import desktop_glass
 from codepulse.config import load
 from codepulse.desktop_typography import text_font
 from codepulse.mcp import trust
+from _desktop_qa import isolate_desktop_settings
+
+isolate_desktop_settings()
 
 root = Path.cwd()
 out = root / ".codepulse" / "ui-preview"

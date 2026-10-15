@@ -35,6 +35,7 @@ def _isolate_qsettings(tmp_path):
     mp = MonkeyPatch()
     mp.setattr(desktop_glass.SilverDesktopApp, "_make_settings", staticmethod(isolated))
     mp.setattr(desktop_glass.SilverDesktopApp, "_general_chat_project", staticmethod(lambda: tmp_path / "general-chats"))
+    mp.setattr(desktop_glass.SilverDesktopApp, "_background_storage_dir", staticmethod(lambda: tmp_path / "desktop-backgrounds"))
     yield
     mp.undo()
 

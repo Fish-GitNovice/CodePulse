@@ -72,6 +72,11 @@ def error_block(err: Exception) -> Text:
     return Text.assemble(("✗ ", RED), (f"{err}\n", RED))
 
 
+def earlier_block(count: int) -> Text:
+    """首屏之上还有更早记录：可点击的浅色提示行（对齐桌面端「加载更早消息」）。"""
+    return Text(f"\n  ↑ 还有 {count} 条更早的记录 · 点击或按 Ctrl+O 加载\n", style=DIM)
+
+
 def thinking_block(text: str) -> Text:
     """思考过程：弱化色 + ※ 前缀，缩进对齐正文列，安静不抢视线。"""
     body = text.strip()

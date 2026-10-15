@@ -143,7 +143,7 @@ ChatTranscript (QScrollArea)
 ### P2
 1. **队列协议无 schema**：`kind` + 位置元组，生产端与 `_drain` 强耦合，漏改一处即静默丢事件。建议改成带类型的事件对象（或 `dataclass` 包装 + 联合类型），`_drain` 用 `match`/`isinstance` 分派。
 2. **单次 `_drain` 同步渲染**：一帧内事件多（长思考、超长工具输出）时会阻塞 GUI。工具输出已做 30000 字符截断与高度封顶，但思考流此前是 **每帧全量 `setPlainText`（O(n²)）**，长思考会明显卡顿；现已改为 **增量 `insertText`**，成本降到 O(delta)。
-3. **会话切换整体重建**：`_render_conversation` 会 `transcript.clear()` 再逐条重放，长会话切换有明显开销，且重放路径（`add_commentary` / `add_reasoning` / `tool_event`）与实时路径是两套代码，容易行为分叉（例如实时有 `reset_text` 而重放没有）。
+3. ~~**会话切换整体重建**~~ **已修复**：`_render_conversation` 此前会 `transcript.clear()` 再逐条重放整段历史，开销随上下文体量线性增长；`SessionController.bind()` 还会顺带解析 `file-history/checkpoints.json`（每个检查点都存一份完整对话，最多 100 份），`list_sessions` 每次刷新又完整加载一遍每个会话。现在改为四层：首屏只渲染最近 48 条 / 60000 字符（更早的按同一预算分页，顶部「加载更早消息」按钮），单条超长正文、思考、工具参数与工具输出先给预览 + 展开按钮，检查点推迟到第一次真正需要时才解析，列表页只流式扫描元数据并按文件指纹缓存；判定是否要把整份读取移到工作线程时，改看两项实测成本——档案解析量（约 6–14 ms/MiB，阈值 4 MiB）与首屏落屏工作量（与分页同口径，阈值即一页 60000 字符），任一超标才起线程，迟到的结果由代次 + 状态快照判旧丢弃。分页预算与「落屏成本」估算收敛到 `history_window.py`，桌面端与终端端 `tui/app.py::_resume_session` 共用同一套常量与 `history_window_start`，不会一端分页另一端全量重放。侧栏点击、`/resume` 和「恢复项目上次会话」三条入口共用 `_request_session_open`。重放与实时路径仍共用 `add_commentary` / `add_reasoning` / `tool_event`（新增的 `preview_limit` 默认不限长，实时路径行为不变）。回归见 `tests/test_session_switch_performance.py` 与 `tests/test_tui_session_switch_performance.py`。
 
 ### P3
 1. `_notice` / `_command_output` 每条提示都新建一个 `literal=True` 的 assistant 消息，提示密集时会堆积大量 widget。

@@ -207,3 +207,262 @@ def test_load_effective_error_names_both_candidate_paths(tmp_path):
     assert str(project / ".codepulse" / "config.yaml") in message
     assert str(missing_global) in message
 
+
+# ── 模型配置 v2：use 简写、能力声明、参数控制面 ──────────────────────
+
+def test_use_shorthand_fills_protocol_base_url_and_key(tmp_path, monkeypatch):
+    """`use: deepseek` 一行补齐协议 / 端点 / 环境变量名——这是"接入成本"的核心。"""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-from-env")
+    f = _write(tmp_path, "providers:\n  - use: deepseek\n    model: deepseek-chat\n")
+
+    p = load(f).providers[0]
+
+    assert p.name == "deepseek"          # 名字默认取预设 key
+    assert p.protocol == "openai-compat"
+    assert p.base_url == "https://api.deepseek.com"
+    assert p.api_key == "sk-from-env"
+    assert p.provider == "deepseek"
+
+
+def test_use_unknown_lists_available_providers(tmp_path):
+    f = _write(tmp_path, "providers:\n  - use: notreal\n    model: m\n")
+
+    with pytest.raises(ConfigError) as excinfo:
+        load(f)
+
+    message = str(excinfo.value)
+    assert "notreal" in message
+    assert "deepseek" in message  # 报错要顺手把可用项列出来
+
+
+def test_use_missing_env_names_the_variable_and_hints(tmp_path, monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    f = _write(tmp_path, "providers:\n  - use: deepseek\n    model: deepseek-chat\n")
+
+    with pytest.raises(ConfigError) as excinfo:
+        load(f)
+
+    message = str(excinfo.value)
+    assert "DEEPSEEK_API_KEY" in message
+    assert "内置 provider" in message  # 提示密钥来自哪里，而不是干巴巴一句"未设置"
+
+
+def test_explicit_fields_override_preset(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-from-env")
+    f = _write(
+        tmp_path,
+        "providers:\n  - use: deepseek\n    model: deepseek-chat\n"
+        "    name: 我的中转\n    base_url: https://relay.example.com/v1\n"
+        "    context_window: 32000\n",
+    )
+
+    p = load(f).providers[0]
+
+    assert p.name == "我的中转"
+    assert p.base_url == "https://relay.example.com/v1"
+    assert p.context_window == 32_000  # 显式覆盖了预设的 64000
+
+
+def test_model_preset_supplies_context_window(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "k")
+    f = _write(tmp_path, "providers:\n  - use: deepseek\n    model: deepseek-reasoner\n")
+
+    assert load(f).providers[0].context_window == 64_000
+
+
+def test_capabilities_resolved_from_protocol_and_model(tmp_path):
+    f = _write(tmp_path, "providers:\n  - name: a\n    protocol: anthropic\n    api_key: k\n    model: claude-sonnet-4-5\n")
+
+    caps = load(f).providers[0].capabilities
+
+    assert {"vision", "tool_use", "thinking", "prompt_cache"} <= caps
+
+
+def test_explicit_capabilities_replace_defaults(tmp_path):
+    f = _write(
+        tmp_path,
+        "providers:\n  - name: a\n    protocol: anthropic\n    api_key: k\n    model: m\n"
+        "    capabilities: [tool_use]\n",
+    )
+
+    caps = load(f).providers[0].capabilities
+
+    assert caps == frozenset({"tool_use"})  # 显式就是"以我为准"，不叠加
+
+
+def test_capability_alias_normalized(tmp_path):
+    f = _write(
+        tmp_path,
+        "providers:\n  - name: a\n    protocol: openai-compat\n    api_key: k\n    model: m\n"
+        "    capabilities: [image_input]\n",
+    )
+
+    assert load(f).providers[0].supports("vision")
+
+
+def test_unknown_capability_rejected(tmp_path):
+    f = _write(
+        tmp_path,
+        "providers:\n  - name: a\n    protocol: openai\n    api_key: k\n    model: m\n"
+        "    capabilities: [visoin]\n",
+    )
+
+    with pytest.raises(ConfigError, match="未知的能力名"):
+        load(f)
+
+
+def test_thinking_dropped_with_warning_when_protocol_lacks_it(tmp_path, capsys):
+    """Chat Completions 没有思考块——降级 + 告警，而不是把无效参数发给 API。"""
+    f = _write(
+        tmp_path,
+        "providers:\n  - name: a\n    protocol: openai-compat\n    api_key: k\n    model: m\n"
+        "    thinking: true\n",
+    )
+
+    p = load(f).providers[0]
+
+    assert p.thinking is False
+    assert "thinking 已忽略" in capsys.readouterr().err
+
+
+def test_thinking_kept_when_protocol_supports_it(tmp_path):
+    f = _write(
+        tmp_path,
+        "providers:\n  - name: a\n    protocol: anthropic\n    api_key: k\n    model: m\n"
+        "    thinking: true\n",
+    )
+
+    assert load(f).providers[0].thinking is True
+
+
+def test_sampling_and_client_fields(tmp_path):
+    f = _write(
+        tmp_path,
+        "providers:\n  - name: a\n    protocol: openai-compat\n    api_key: k\n    model: m\n"
+        "    temperature: 0.3\n    top_p: 0.9\n    timeout: 30\n    max_retries: 2\n"
+        "    headers:\n      X-Trace: abc\n    params:\n      enable_thinking: false\n",
+    )
+
+    p = load(f).providers[0]
+
+    assert p.temperature == 0.3
+    assert p.top_p == 0.9
+    assert p.timeout == 30.0
+    assert p.max_retries == 2
+    assert p.headers == {"X-Trace": "abc"}
+    assert p.params == {"enable_thinking": False}
+
+
+def test_headers_expand_env_reference(tmp_path, monkeypatch):
+    monkeypatch.setenv("RELAY_TOKEN", "tok-123")
+    f = _write(
+        tmp_path,
+        "providers:\n  - name: a\n    protocol: openai-compat\n    api_key: k\n    model: m\n"
+        "    headers:\n      Authorization: \"Bearer ${RELAY_TOKEN}\"\n",
+    )
+
+    assert load(f).providers[0].headers["Authorization"] == "Bearer tok-123"
+
+
+def test_headers_missing_env_names_location(tmp_path, monkeypatch):
+    monkeypatch.delenv("RELAY_TOKEN", raising=False)
+    f = _write(
+        tmp_path,
+        "providers:\n  - name: a\n    protocol: openai-compat\n    api_key: k\n    model: m\n"
+        "    headers:\n      Authorization: \"Bearer ${RELAY_TOKEN}\"\n",
+    )
+
+    with pytest.raises(ConfigError, match="RELAY_TOKEN"):
+        load(f)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("temperature", "3"),   # 超过 2
+    ("temperature", "-1"),  # 小于 0
+    ("top_p", "1.5"),
+    ("timeout", "0"),
+    ("max_retries", "-1"),
+    ("max_retries", "1.5"),
+])
+def test_out_of_range_parameter_rejected(tmp_path, field, value):
+    f = _write(
+        tmp_path,
+        "providers:\n  - name: a\n    protocol: openai\n    api_key: k\n    model: m\n"
+        f"    {field}: {value}\n",
+    )
+
+    with pytest.raises(ConfigError, match=field):
+        load(f)
+
+
+def test_params_must_be_mapping(tmp_path):
+    f = _write(
+        tmp_path,
+        "providers:\n  - name: a\n    protocol: openai\n    api_key: k\n    model: m\n"
+        "    params: [1, 2]\n",
+    )
+
+    with pytest.raises(ConfigError, match="params"):
+        load(f)
+
+
+def test_legacy_config_without_new_fields_still_loads(tmp_path):
+    """向后兼容：老配置逐字不改，新字段全部取默认值。"""
+    f = _write(
+        tmp_path,
+        "providers:\n  - name: xiaoni\n    protocol: openai\n    base_url: https://e.com/v1\n"
+        "    api_key: sk-x\n    model: gpt-5.5\n",
+    )
+
+    p = load(f).providers[0]
+
+    assert p.provider == ""
+    assert p.capabilities == frozenset({"tool_use", "vision", "thinking", "streaming"})
+    assert p.temperature is None and p.top_p is None
+    assert p.timeout is None and p.max_retries is None
+    assert p.headers == {} and p.params == {}
+
+
+# ── 换模型时重算派生字段 ─────────────────────────────────────────
+
+def test_for_model_recomputes_inferred_capabilities(tmp_path, monkeypatch):
+    """换到目录里另一个模型，能力要跟着重算——否则上层会以为还能收图。"""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "k")
+    f = _write(tmp_path, "providers:\n  - use: deepseek\n    model: deepseek-reasoner\n")
+    p = load(f).providers[0]
+
+    switched = p.for_model("deepseek-chat")
+
+    assert switched.model == "deepseek-chat"
+    assert "json_mode" in switched.capabilities  # deepseek-chat 的模型预设带 json_mode
+    assert p.capabilities != switched.capabilities
+
+
+def test_for_model_keeps_explicit_capabilities(tmp_path):
+    """用户显式声明过能力就是"以我为准"，换模型也不该被覆盖。"""
+    f = _write(
+        tmp_path,
+        "providers:\n  - name: a\n    protocol: openai-compat\n    api_key: k\n    model: m\n"
+        "    capabilities: [tool_use]\n",
+    )
+    p = load(f).providers[0]
+
+    assert p.for_model("another-model").capabilities == frozenset({"tool_use"})
+
+
+def test_for_model_preserves_other_config(tmp_path):
+    f = _write(
+        tmp_path,
+        "providers:\n  - name: a\n    protocol: openai-compat\n    api_key: k\n    model: m\n"
+        "    temperature: 0.3\n    timeout: 30\n",
+    )
+    p = load(f).providers[0]
+
+    switched = p.for_model("other")
+
+    assert switched.temperature == 0.3
+    assert switched.timeout == 30.0
+    assert switched.name == "a"
+
+
+

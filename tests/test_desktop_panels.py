@@ -70,6 +70,41 @@ def visible_texts(window, key):
 
 # ── 右侧面板 ──────────────────────────────────────────────────
 
+@pytest.mark.parametrize("theme_name", ["light", "dark"])
+@pytest.mark.parametrize("size", [(940, 640), (1280, 820), (1660, 960)])
+def test_dock_keeps_window_buttons_at_the_window_edge(window, request, theme_name, size):
+    from PySide6.QtCore import QPoint, QRect
+
+    previous_theme = desktop_glass.theme.current()
+    request.addfinalizer(lambda: window.apply_theme(previous_theme))
+    window.apply_theme(theme_name)
+    window.resize(*size)
+    QApplication.processEvents()
+    buttons = (window.min_button, window.max_button, window.close_button)
+
+    def positions():
+        return [QRect(button.mapTo(window, QPoint()), button.size()) for button in buttons]
+
+    before = positions()
+    execution = window.reference_chrome.execution
+    execution_action = execution.layout().itemAt(execution.layout().count() - 1).widget()
+    execution_before = QRect(execution_action.mapTo(window, QPoint()), execution_action.size())
+    for _ in range(2):
+        window._toggle_files()
+        QApplication.processEvents()
+        assert positions() == before
+        assert window.topbar.mapTo(window, QPoint()).x() + window.topbar.width() == window.width()
+        content_top = window.topbar.height()
+        if theme_name == "dark":
+            assert QRect(execution_action.mapTo(window, QPoint()), execution_action.size()) == execution_before
+            assert execution.mapTo(window, QPoint()).x() + execution.width() == window.width()
+            content_top += execution.height()
+        assert window.files_panel.mapTo(window, QPoint()).y() == content_top
+        window._toggle_files()
+        QApplication.processEvents()
+        assert positions() == before
+
+
 def test_dock_has_seven_views(window):
     assert [key for key, _ in desktop_panels.DOCK_VIEWS] == list(window.dock.keys)
     assert window.files_panel.isVisible() is False  # hidden until the dock opens
@@ -597,7 +632,7 @@ def test_settings_page_fills_remaining_area_at_different_sizes(window, size):
     assert dialog.geometry() == window.main_stack.contentsRect()
     assert window.side.isVisible()
     assert not window.chat_panel.isVisible()
-    assert len(dialog.findChildren(QScrollArea)) == 3
+    assert len(dialog.findChildren(QScrollArea)) == 4  # 常规 / 模型 / 外观 / 工具
     for action in ("保存", "取消"):
         button = next(b for b in dialog.findChildren(QPushButton) if b.text() == action)
         assert button.isVisible()
@@ -624,17 +659,17 @@ def test_settings_categories_keep_existing_controls_and_save_behavior(window):
     page = window._settings_dialog
     navigation = page.findChild(QListWidget, "settingsCategories")
     contents = page.findChild(QStackedWidget, "settingsContents")
-    assert [navigation.item(i).text() for i in range(navigation.count())] == ["常规", "外观", "工具"]
+    assert [navigation.item(i).text() for i in range(navigation.count())] == ["常规", "模型", "外观", "工具"]
     page.findChild(QComboBox, "settingsProvider").setCurrentIndex(1)
     permission = page.findChild(QComboBox, "settingsPermission")
     permission.setCurrentIndex(permission.findData("acceptEdits"))
     page.findChild(QSpinBox, "settingsMaxIterations").setValue(9)
     page.findChild(QCheckBox, "settingsUsage").setChecked(False)
-    navigation.setCurrentRow(1)
-    assert contents.currentIndex() == 1
-    assert page.findChild(QComboBox, "wallpaperFit").isVisible()
     navigation.setCurrentRow(2)
     assert contents.currentIndex() == 2
+    assert page.findChild(QComboBox, "wallpaperFit").isVisible()
+    navigation.setCurrentRow(3)
+    assert contents.currentIndex() == 3
     for name in desktop_panels.BUILTIN_TOOLS:
         page.findChild(QCheckBox, f"settingsTool_{name}").setChecked(name in {"read_file", "bash"})
     navigation.setCurrentRow(0)
@@ -813,6 +848,8 @@ def test_dock_builds_without_any_host_private_methods(qapp):
         clear_active_skills=lambda: calls.append("clear"),
         insert_prompt=lambda text: calls.append(("prompt", text)),
         rewind=lambda arguments: calls.append(("rewind", arguments)),
+        new_chat=lambda: calls.append("new"),
+        relayout=lambda: calls.append("relayout"),
     )
     host = QWidget()  # 刻意不用 SilverDesktopApp
     dock = desktop_panels.DockController(host, QWidget(), actions)

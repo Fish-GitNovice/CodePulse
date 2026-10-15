@@ -29,7 +29,6 @@ import os
 import shlex
 import sys
 import time
-from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
 import json
@@ -61,6 +60,7 @@ from ..session.controller import SessionController, SessionHost
 from ..session.hooks import HookBinding
 from ..compact import ContextCompactionError, ContextManager, SessionRuntime, new_session_runtime
 from ..hook import DispatchResult, Engine as HookEngine, Event as HookEvent
+from ..history_window import INITIAL_HISTORY_RECORDS, HISTORY_PAGE_RECORDS, history_window_start
 from ..preferences import Preferences, load_preferences, save_preferences
 from ..llm import Provider, StreamEnd, ThinkingBlock, new_provider
 from ..skills import ActiveSkills, load_catalog
@@ -246,6 +246,7 @@ class CodePulseApp(SessionHost, App):
     BINDINGS = [
         Binding("escape", "cancel_turn", "取消", priority=True),
         Binding("ctrl+t", "open_teams", "团队", priority=True),
+        Binding("ctrl+o", "load_earlier", "更早记录", priority=True),
         Binding("ctrl+c", "quit", "退出", priority=True),
         Binding("shift+tab", "cycle_permission_mode", "权限模式", priority=True),
     ]
@@ -274,6 +275,13 @@ class CodePulseApp(SessionHost, App):
         padding: 0;
     }
     #streaming {
+        height: auto;
+        display: none;
+        padding: 0;
+        background: transparent;
+    }
+    /* 首屏之上还有更早记录时，顶部这一行是可点击入口（加载更早的一页）。 */
+    #earlier {
         height: auto;
         display: none;
         padding: 0;
@@ -428,6 +436,10 @@ class CodePulseApp(SessionHost, App):
         self.turn_mode = PlanMode.NORMAL
         self.session_id: str | None = None          # 当前会话落盘 id（首轮结束后生成）
         self.session_title = ""                     # 会话标题：本会话的第一条用户消息
+        # 恢复会话的分页窗口：只回放 history[_history_start:]，更早的记录留在
+        # Conversation 里按需上翻。打开一个会话的耗时因此不再取决于历史多长。
+        self._history_start = 0
+        self._history_conversation: Conversation | None = None
         self.mcp_servers = list(mcp_servers or [])
         self.mcp_manager: MCPManager | None = MCPManager(self.mcp_servers) if self.mcp_servers else None
         self.instruction_text = load_instructions(self.cwd)
@@ -537,7 +549,7 @@ class CodePulseApp(SessionHost, App):
         if not model or not self.providers:
             return None
         index = min(max(self.current_provider_index, 0), len(self.providers) - 1)
-        return new_provider(replace(self.providers[index], model=model))
+        return new_provider(self.providers[index].for_model(model))
 
     def list_agents(self) -> list[AgentSummary]:
         if self.subagent_catalog is None:
@@ -1181,6 +1193,9 @@ class CodePulseApp(SessionHost, App):
         log.update_stream()
         log.write(header_block(self.version, prompt.TAGLINE, self.cwd))
         log.write(assistant_block("已结束当前会话并开启新会话；旧会话可通过 /resume 恢复。"))
+        # 新会话没有可上翻的历史：清掉分页窗口，避免 Ctrl+O 指向已废弃的会话。
+        self._history_start = 0
+        self._history_conversation = None
         model = self.provider.model if self.provider else "未连接"
         provider = self.provider.name if self.provider else "-"
         self.query_one("#statusbar", Static).update(status_bar(model, provider, 0, 0, 0, 0, self.preferences.show_usage, self.preferences.permission_mode))
@@ -1269,23 +1284,17 @@ class CodePulseApp(SessionHost, App):
         self.total_input_tokens = self.total_output_tokens = 0
         self.cache_read = 0
         self.cache_write = 0
-        # 回放转录：清屏 → 头部 → 用户/助手消息与工具调用行（工具结果不入屏，保持简洁）
+        # 回放转录：清屏 → 头部 → 首屏（最近若干条记录）。更早的消息不落屏，
+        # 由 _load_earlier 按页向上补齐——恢复耗时因此与上下文长度解耦。
         log = self.query_one("#log", Transcript)
+        start = history_window_start(conversation.history, len(conversation.history),
+                                     record_limit=INITIAL_HISTORY_RECORDS)
+        self._history_conversation = conversation
+        self._history_start = start
         log.clear()
-        log.write(header_block(self.version, prompt.TAGLINE, self.cwd))
-        for m in conversation.messages():
-            if m.role == "user" and m.content:
-                if m.content.startswith("<context-summary>"):
-                    summary = m.content.partition("<context-summary>")[2].partition("</context-summary>")[0].strip()
-                    log.write(assistant_block(f"已恢复压缩后的上下文：\n{summary}"))
-                else:
-                    log.write(user_block(m.content))
-            elif m.role == "assistant":
-                if m.content:
-                    log.write(assistant_block(m.content))
-                for tool_use in m.tool_uses:
-                    log.write(tool_line(tool_use.name, tool_use.input))
+        log.write_many(self._history_blocks(start, header=True))
         log.write(assistant_block(f"已恢复会话「{meta.title}」，可继续对话。"))
+        log.set_earlier_count(start)
         if self.provider is not None:
             manager = ContextManager(self.provider, self.context_runtime)
             if conversation.estimate_tokens() >= manager.auto_threshold:
@@ -1300,6 +1309,66 @@ class CodePulseApp(SessionHost, App):
             )
         self._session_ended = False
         self._spawn_hook_chain((HookEvent.SESSION_END, ended, ended_binding), (HookEvent.SESSION_RESUME, self._hook_payload(HookEvent.SESSION_RESUME)))
+
+    def _history_blocks(self, start: int, end: int | None = None, *, header: bool = False):
+        """Build the renderables for ``history[start:end]`` — one page of history.
+
+        Pure rendering: it never appends the "已恢复会话" notice, so the same
+        helper serves the first page (which adds the notice afterwards) and the
+        earlier pages (which must not repeat it). ``end`` defaults to the end of
+        history; paging passes the previous window edge so it renders only the
+        records that are not on screen yet.
+        """
+        blocks = []
+        if header:
+            blocks.append(header_block(self.version, prompt.TAGLINE, self.cwd))
+        history = self.conversation.history
+        for m in history[max(0, start):end]:
+            if m.role == "user" and m.content:
+                if m.content.startswith("<context-summary>"):
+                    summary = m.content.partition("<context-summary>")[2].partition("</context-summary>")[0].strip()
+                    blocks.append(assistant_block(f"已恢复压缩后的上下文：\n{summary}"))
+                else:
+                    blocks.append(user_block(m.content))
+            elif m.role == "assistant":
+                if m.content:
+                    blocks.append(assistant_block(m.content))
+                for tool_use in m.tool_uses:
+                    blocks.append(tool_line(tool_use.name, tool_use.input))
+        return blocks
+
+    def action_load_earlier(self) -> None:
+        self._load_earlier()
+
+    def on_transcript_load_earlier_requested(self, event: Transcript.LoadEarlierRequested) -> None:
+        event.stop()
+        self._load_earlier()
+
+    def _load_earlier(self) -> None:
+        """Prepend the previous page, keeping the reader's place in the flow."""
+        if self.stream_task is not None:
+            return
+        if self._history_conversation is not self.conversation or self._history_start <= 0:
+            return
+        log = self.query_one("#log", Transcript)
+        previous = self._history_start
+        start = history_window_start(self.conversation.history, previous,
+                                     record_limit=HISTORY_PAGE_RECORDS)
+        if start >= previous:
+            return
+        # A page of history goes *above* the current first block, so mount each
+        # block before the current head (the streaming area's predecessor, or the
+        # streaming area itself when the transcript is otherwise empty). Only the
+        # records that are not on screen yet are built — re-rendering the visible
+        # page would double it.
+        head = log.query_one("#streaming", Static)
+        existing = log.query(".transcript-block")
+        if existing:
+            head = existing.first()
+        for block in self._history_blocks(start, previous):
+            log.mount(Static(block, classes="transcript-block", markup=False), before=head)
+        self._history_start = start
+        log.set_earlier_count(start)
 
     # ── 退出 ──────────────────────────────────────────────────
 

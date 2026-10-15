@@ -236,3 +236,90 @@ def test_reasoning_is_reset_on_stream_retry(window, monkeypatch):
     assert "第一遍思考" not in text and "第二遍思考" in text
 
 
+# ── 过程区的重控件：用到才建 ──────────────────────────────────
+#
+# 恢复一页历史时，多数助手回复既没有思考也没有过程说明，却要为每个面板白建两个
+# QTextBrowser + 两个展开按钮（实测 `ActivityPanel.__init__` 因此占掉一页落屏成本
+# 的三分之一）。惰性化之后，过程区的**阅读顺序**必须与一次性建好时完全一致。
+
+
+def _process_order(panel):
+    layout = panel.process_content.layout()
+    names = []
+    for index in range(layout.count()):
+        widget = layout.itemAt(index).widget()
+        if widget is None:
+            names.append("tools")
+        elif widget is panel.reasoning_label:
+            names.append("reasoning_label")
+        elif widget is panel._reasoning_browser:
+            names.append("reasoning")
+        elif widget is panel._reasoning_expand_button:
+            names.append("reasoning_button")
+        elif widget is panel._commentary_browser:
+            names.append("commentary")
+        elif widget is panel._commentary_expand_button:
+            names.append("commentary_button")
+        elif widget is panel.phase_label:
+            names.append("phase_label")
+        else:
+            names.append("?")
+    return names
+
+
+def test_a_quiet_panel_does_not_build_its_heavy_children(qapp):
+    panel = desktop_chat.ActivityPanel()
+    assert panel._reasoning_browser is None and panel._commentary_browser is None
+    assert _process_order(panel) == ["reasoning_label", "phase_label", "tools"]
+
+    panel.tool_event(ToolEvent("t1", "read_file", {"path": "a"}, Phase.END, Result("ok", False)))
+    assert panel._reasoning_browser is None and panel._commentary_browser is None, \
+        "只有工具记录时也不该把两个浏览器造出来"
+
+
+def test_the_lazy_children_keep_the_reading_order(qapp):
+    commentary_only = desktop_chat.ActivityPanel()
+    commentary_only.add_commentary("过程说明")
+    assert _process_order(commentary_only) == [
+        "reasoning_label", "commentary", "commentary_button", "phase_label", "tools"]
+
+    both = desktop_chat.ActivityPanel()
+    both.add_reasoning("先思考")
+    both.add_commentary("再说明")
+    assert _process_order(both) == [
+        "reasoning_label", "reasoning", "reasoning_button",
+        "commentary", "commentary_button", "phase_label", "tools"]
+
+    # 流式顺序反过来（先过程说明、后思考）也要读得通：思考永远在过程说明之上。
+    reversed_order = desktop_chat.ActivityPanel()
+    reversed_order.add_commentary("先说明")
+    reversed_order.add_reasoning("后思考")
+    assert _process_order(reversed_order) == _process_order(both)
+
+
+def test_a_restore_batch_owns_the_width_pass(qapp):
+    """批量恢复期间 resize 不再逐条重算宽度——收尾会统一算一次。"""
+    transcript = desktop_chat.ChatTranscript()
+    transcript.show()
+    qapp.processEvents()
+    message = desktop_chat.ChatMessage("assistant", None, transcript.content)
+    transcript.messages.append(message)
+    transcript.rows.addWidget(message)
+
+    calls = []
+    original = desktop_chat.ChatMessage.set_width
+    desktop_chat.ChatMessage.set_width = lambda self, available: calls.append(available)
+    try:
+        with transcript.restore_batch():
+            calls.clear()
+            transcript.resize(400, 300)
+            assert calls == [], "批次内 resize 不该逐条重算宽度"
+        assert calls, "批次收尾仍要算一次宽度"
+        calls.clear()
+        transcript.resize(520, 300)
+        assert calls, "批次之外 resize 仍要跟着尺寸重算"
+    finally:
+        desktop_chat.ChatMessage.set_width = original
+        transcript.close()
+
+

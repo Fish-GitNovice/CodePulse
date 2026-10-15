@@ -7,26 +7,84 @@ so existing shortcuts and integrations retain their entry points.
 from __future__ import annotations
 
 import json
+import logging
 import queue
 import re
+import threading
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QSignalBlocker
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QSignalBlocker, Signal, Slot
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QHBoxLayout, QListWidgetItem, QVBoxLayout, QWidget
 
 from . import desktop_events as events, desktop_theme as theme
+from . import sessions
 from .agent import Phase, ToolEvent
 from .conversation import Conversation
 from .desktop_chat import ChatLineEdit
 from .desktop_navigation import PINNED_ROLE, TIP_ROLE
 from .desktop_typography import text_font
+from .history_window import (
+    ASSISTANT_PREVIEW_CHARS,
+    HISTORY_PAGE_CHARS,
+    HISTORY_PAGE_RECORDS,
+    INITIAL_HISTORY_RECORDS,
+    fence_safe_cut,
+    history_window_start,
+    record_display_chars,
+)
 from .hook import Event as HookEvent
-from .sessions import delete_session, export_session, list_sessions, load_session, rename_session
+from .sessions import delete_session, export_session, get_session_file_path, list_sessions, load_session, rename_session
 from .tool import Result
 
 SESSION_PROJECT_ROLE = Qt.ItemDataRole.UserRole + 1
+# What one synchronous open may cost the GUI thread, in two measured terms.
+#
+# Opening a chat does two jobs: `load_session` parses the whole archive, and the
+# transcript paints one bounded page. The old gate asked only "is the file bigger
+# than 8 MiB?" and used that as a proxy for both, which is wrong in both
+# directions — a 177 KB archive whose newest record carries three 30 KB tool
+# calls still needs a page worth of paint, while a 21 MiB archive of one-line
+# messages parses in ~220 ms and would only need a thread for that.
+#
+# Calibrated on this repo (min of repeated runs):
+#     archive      parse       first-page render work
+#     3.6 MiB      23 ms       12 K
+#     21.4 MiB     240 ms      12 K
+#     107 MiB      1.5 s       —
+# Parse runs ~6–14 ms per MiB, so the two limits below keep both terms near or
+# below the ~100 ms where a switch starts to feel like a hang.
+SYNC_LOAD_BYTES = 4 * 1024 * 1024
+SYNC_RENDER_BUDGET = HISTORY_PAGE_CHARS
 
+
+class _SessionLoadBridge(QObject):
+    """Carry one background archive read back onto the GUI thread.
+
+    The real host is a QWidget, but embedders and tests hand the view a plain
+    stand-in object. The bridge therefore owns nothing that requires the host
+    to be a QObject: it only parents itself to the host when that is possible,
+    so constructing the view never depends on the host's type.
+    """
+
+    completed = Signal(object)
+
+    def __init__(self, owner, parent=None):
+        super().__init__(parent if isinstance(parent, QObject) else None)
+        self._owner = owner
+        self.completed.connect(self._deliver, Qt.ConnectionType.QueuedConnection)
+        if self.parent() is not None:
+            # Closing the window must invalidate an archive still in flight.
+            self.parent().installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if watched is self.parent() and event.type() == QEvent.Type.Close:
+            self._owner._session_load_generation += 1
+        return False
+
+    @Slot(object)
+    def _deliver(self, payload):
+        self._owner._complete_background_load(payload)
 
 
 class DesktopConversationView:
@@ -36,6 +94,11 @@ class DesktopConversationView:
         self.session_popup_factory = session_popup_factory
         self.button_factory = button_factory
         self.label_factory = label_factory
+        self._history_conversation = None
+        self._history_start = 0
+        self._connected_transcript = None
+        self._session_load_generation = 0
+        self._session_load_bridge = _SessionLoadBridge(self, window)
 
     def _resume_from_command(self, arguments):
         w = self.window
@@ -58,18 +121,7 @@ class DesktopConversationView:
             if item.data(Qt.ItemDataRole.UserRole) == session_id:
                 w._open_selected_session(item)
                 return
-        try:
-            metadata, conversation = load_session(str(w.project), session_id)
-        except Exception as exc:
-            w._set_status(f"无法打开会话：{exc}")
-            return
-        w.conversation = conversation
-        w._adopt_session(session_id)
-        w._render_conversation()
-        w._set_chat_mode(bool(conversation.history))
-        navigation = getattr(w, "sidebar_navigation", None)
-        w._set_chat_title(navigation.title(metadata) if navigation is not None else metadata.title)
-        w._set_status(f"已恢复会话 {session_id}")
+        self._request_session_open(w.project, session_id, title=None, from_sidebar=False)
 
     def _drain(self):
         w = self.window
@@ -306,10 +358,13 @@ class DesktopConversationView:
         w = self.window
         if w.busy:
             return
+        self._session_load_generation += 1
         w._close_settings_page()
         w._end_session_hooks_for_switch()
         w._cancel_message_edit(restore=False)
         w.conversation = Conversation()
+        self._history_conversation = None
+        self._history_start = 0
         w._turn_attachment_context = ""
         w.session_id = None
         w._reset_session_resources()
@@ -333,14 +388,27 @@ class DesktopConversationView:
         记录的旧会话回落到更新时间，不存在的目录直接跳过。
         """
         w = self.window
+        live = self._live_conversations()
         entries = []
         for project in w.project_registry.session_paths:
             if not project.is_dir():
                 continue
-            for session in list_sessions(str(project)):
+            # 只有当前项目的这个会话是"正开着的"；别的项目里的会话档案不会因
+            # 这次刷新而变，照常走指纹缓存。
+            for session in list_sessions(str(project), live=live if project == w.project else None):
                 entries.append((session, project))
         entries.sort(key=lambda pair: w.project_registry.last_visited(pair[1], pair[0].session_id) or pair[0].updated_at, reverse=True)
         return entries
+
+    def _live_conversations(self):
+        """{session_id: 内存中的消息}——交给 `list_sessions` 免去重扫当前档案。"""
+        w = self.window
+        controller = getattr(w, "session_controller", None)
+        session_id = getattr(w, "session_id", None)
+        if controller is None or not session_id or controller.project != w.project:
+            return None
+        messages = controller.conversation.messages()
+        return {session_id: messages} if messages else None
 
     def _refresh_sessions(self):
         w = self.window
@@ -553,19 +621,131 @@ class DesktopConversationView:
         session_id = item.data(Qt.ItemDataRole.UserRole)
         project = w._session_project(item)
         title = item.text()
+        self._request_session_open(project, session_id, title=title, from_sidebar=True)
+
+    @staticmethod
+    def _requires_background_load(project, session_id):
+        """Keep ordinary chats synchronous; send the unavoidable work elsewhere.
+
+        The decision has two calibrated terms, because opening pays for two
+        different things (see the constants above): parsing the archive, which
+        scales with its size, and painting one page, which scales with the render
+        work the newest records represent. A size-only gate cannot see the second
+        one at all — a 177 KB archive whose newest record carries three 30 KB
+        tool calls has a 90 K page — so measure both, and only then decide.
+        """
+        try:
+            archive = get_session_file_path(str(project), session_id)
+        except ValueError:
+            return False  # Let load_session report the invalid ID normally.
+        try:
+            if archive.stat().st_size >= SYNC_LOAD_BYTES:
+                return True
+        except OSError:
+            pass  # A missing file is load_session's error to raise.
+        work = sessions.first_screen_work(str(project), session_id, records=INITIAL_HISTORY_RECORDS)
+        return work >= SYNC_RENDER_BUDGET
+
+    def _request_session_open(self, project, session_id, *, title, from_sidebar,
+                              announce=True, on_opened=None, on_failure=None):
+        """Open one archive without letting its size decide how long the GUI stalls.
+
+        Every entry point (sidebar click, ``/resume``, restoring a project's
+        remembered conversation) shares this: ordinary archives are read inline,
+        large ones go to a worker thread, and any newer navigation request
+        supersedes a read still in flight. Returns whether the request was
+        accepted; ``False`` means the caller still owns its follow-up work.
+        """
+        w = self.window
         if w.busy:
-            return
-        if session_id == w.session_id and project == w.project:
+            return False
+        # Any new navigation request supersedes an archive still loading.
+        self._session_load_generation += 1
+        request = self._session_load_generation
+        if from_sidebar and session_id == w.session_id and project == w.project:
             w.project_registry.visit_session(project, session_id)
             w._refresh_sessions()
-            return
+            w._set_status("")
+            return True
         # Read the target before touching the visible/session state. A missing
         # archive must leave the current conversation and project together.
+        if self._requires_background_load(project, session_id):
+            origin = (w.project, w.session_id, w.conversation,
+                      w.conversation.history, len(w.conversation.history))
+            bridge = self._session_load_bridge
+
+            def load_in_background():
+                try:
+                    metadata, conv = load_session(str(project), session_id)
+                    error = None
+                except Exception as exc:
+                    metadata = conv = None
+                    error = exc
+                try:
+                    bridge.completed.emit((request, origin, project, session_id, title,
+                                           from_sidebar, announce, on_opened, on_failure,
+                                           metadata, conv, error))
+                except RuntimeError:
+                    # The window may have been destroyed while I/O was running.
+                    pass
+
+            threading.Thread(target=load_in_background, name="codepulse-session-load", daemon=True).start()
+            if announce:
+                w._set_status("正在打开会话…")
+            return True
         try:
-            _, conv = load_session(str(project), session_id)
+            metadata, conv = load_session(str(project), session_id)
         except Exception as exc:
-            w._set_status(f"无法打开会话：{exc}")
+            self._report_open_failure(exc, on_failure)
+            return True
+        committed = self._commit_loaded_session(project, session_id, title, from_sidebar,
+                                                metadata, conv, announce=announce)
+        if committed and on_opened is not None:
+            on_opened()
+        if committed and from_sidebar:
+            w._set_status("")
+        return True
+
+    def _report_open_failure(self, error, on_failure):
+        if on_failure is not None:
+            try:
+                on_failure(error)
+            except Exception:
+                logging.getLogger(__name__).warning("会话打开失败回调出错", exc_info=True)
+        self.window._set_status(f"无法打开会话：{error}")
+
+    def _complete_background_load(self, payload):
+        (request, origin, project, session_id, title, from_sidebar, announce, on_opened, on_failure,
+         metadata, conv, error) = payload
+        w = self.window
+        if (request != self._session_load_generation or w.busy
+                or w.project != origin[0] or w.session_id != origin[1]
+                or w.conversation is not origin[2]
+                or w.conversation.history is not origin[3]
+                or len(w.conversation.history) != origin[4]):
             return
+        if error is not None:
+            self._report_open_failure(error, on_failure)
+            return
+        committed = self._commit_loaded_session(project, session_id, title, from_sidebar,
+                                                metadata, conv, announce=announce)
+        if committed and on_opened is not None:
+            on_opened()
+        if committed and from_sidebar:
+            w._set_status("")
+
+    def _commit_loaded_session(self, project, session_id, title, from_sidebar, metadata, conv, *, announce=True):
+        w = self.window
+        if not from_sidebar:
+            w.conversation = conv
+            w._adopt_session(session_id)
+            w._render_conversation()
+            w._set_chat_mode(bool(conv.history))
+            navigation = getattr(w, "sidebar_navigation", None)
+            w._set_chat_title(navigation.title(metadata) if navigation is not None else metadata.title)
+            if announce:
+                w._set_status(f"已恢复会话 {session_id}")
+            return True
         # 「最近」是跨项目的：点了一条别的项目的会话，先切到那个项目再打开。
         # `_set_project` 内部会 new_chat()，所以这里不带任何当前状态过去。
         # 用 silent：否则会先闪一下空会话的欢迎页，目标会话紧接着才加载出来
@@ -575,7 +755,7 @@ class DesktopConversationView:
             w._set_project(project, opened=True, silent=True)
             if w.busy or w.project != project:
                 w._set_status(f"无法打开会话：项目 {project} 切换失败")
-                return
+                return False
         # 会话级 Hook：旧会话先收尾，新会话再以 SessionResume 开场。payload 各自
         # 在对应会话的标识生效时抓——SessionEnd 在切换前、SessionResume 在切换后。
         with w.transcript.restore_batch():
@@ -598,35 +778,69 @@ class DesktopConversationView:
                 navigation.expanded.add(project)
             w._refresh_sessions()
             w._layout_stage()
+        return True
 
-    def _render_conversation(self):
-        with self.window.transcript.restore_batch():
-            self._build_conversation()
+    def _history_window_start(self, end, *, record_limit=HISTORY_PAGE_RECORDS):
+        return history_window_start(self.window.conversation.history, end, record_limit=record_limit)
+
+    def _load_earlier_messages(self):
+        if self._history_conversation is not self.window.conversation or self._history_start <= 0:
+            return
+        start = self._history_window_start(self._history_start)
+        self._render_conversation(start_index=start, preserve_scroll=True)
+
+    def _render_conversation(self, *, start_index=None, preserve_scroll=False):
+        w = self.window
+        if self._connected_transcript is not w.transcript:
+            w.transcript.loadEarlierRequested.connect(self._load_earlier_messages)
+            self._connected_transcript = w.transcript
+        if start_index is None:
+            if self._history_conversation is w.conversation:
+                start_index = min(self._history_start, len(w.conversation.history))
+            else:
+                start_index = self._history_window_start(len(w.conversation.history), record_limit=INITIAL_HISTORY_RECORDS)
+        self._history_conversation = w.conversation
+        self._history_start = start_index
+        with w.transcript.restore_batch(preserve_scroll=preserve_scroll):
+            self._build_conversation(start_index)
             self.window._layout_stage()
 
-    def _build_conversation(self):
+    def _build_conversation(self, start_index=0):
         w = self.window
         w.transcript.clear()
         w._recovery_available = False
         records = {}
         assistant_row = None
+        assistant_body_parts = []
+        assistant_visible_chars = 0
         turn_started = None
         turn_ended = None
+        earlier_calls = None
 
         def finish_turn():
             if assistant_row is not None and assistant_row.activity is not None:
+                if assistant_body_parts:
+                    full_body = "".join(assistant_body_parts)
+                    if assistant_visible_chars < len(full_body):
+                        assistant_row.set_body_preview(full_body)
                 elapsed = max(0, turn_ended-turn_started) if turn_started is not None and turn_ended is not None else 0
                 assistant_row.activity.finish(elapsed_seconds=elapsed)
 
-        for index, message in enumerate(w.conversation.history):
+        history = w.conversation.history
+        for index in range(start_index, len(history)):
+            message = history[index]
             if message.role == "user" and (message.content or message.images) and not message.tool_results:
                 finish_turn()
                 assistant_row = None
+                assistant_body_parts = []
+                assistant_visible_chars = 0
                 turn_started = message.created_at
                 turn_ended = None
                 records.clear()
-                row = w._start_message("user", message.content, created_at=message.created_at,
+                row = w._start_message("user", message.content[:ASSISTANT_PREVIEW_CHARS], created_at=message.created_at,
                                           history_index=index, historical=True)
+                if len(message.content) > ASSISTANT_PREVIEW_CHARS:
+                    row.set_body_preview(message.content)
                 row.set_images(message.images)
             elif message.role == "assistant":
                 turn_ended = message.created_at or turn_ended
@@ -634,33 +848,72 @@ class DesktopConversationView:
                     assistant_row = w._start_message("assistant", "", created_at=message.created_at,
                                                         historical=True)
                     assistant_row.add_activity()
+                    assistant_body_parts = []
+                    assistant_visible_chars = 0
                 if message.thinking_blocks and w.show_thinking:
                     for block in message.thinking_blocks:
-                        assistant_row.activity.add_reasoning(block.thinking)
+                        assistant_row.activity.add_reasoning(block.thinking, preview_limit=ASSISTANT_PREVIEW_CHARS)
                 if message.tool_uses:
+                    if assistant_body_parts:
+                        assistant_row.activity.add_commentary("".join(assistant_body_parts), preview_limit=ASSISTANT_PREVIEW_CHARS)
+                        assistant_row.reset_body()
+                        assistant_row.body.hide()
+                        assistant_body_parts = []
+                        assistant_visible_chars = 0
                     if message.content:
-                        assistant_row.activity.add_commentary(message.content)
+                        assistant_row.activity.add_commentary(message.content, preview_limit=ASSISTANT_PREVIEW_CHARS)
                 elif message.content:
-                    prefix = "\n\n" if assistant_row.body.toPlainText() else ""
-                    assistant_row.append(prefix+message.content)
+                    chunk = ("\n\n" if assistant_body_parts else "") + message.content
+                    assistant_body_parts.append(chunk)
+                    # 切点先吸到围栏边界再截：直接按字符数切会把代码块切一半，
+                    # 围栏不再闭合，代码卡片匹配不到闭合围栏就不画——预览里的
+                    # "完整的代码"会没了框（见 history_window.fence_safe_cut）。
+                    combined = "".join(assistant_body_parts)
+                    cut = fence_safe_cut(combined, ASSISTANT_PREVIEW_CHARS)
+                    if cut > assistant_visible_chars:
+                        assistant_row.append(combined[assistant_visible_chars:cut])
+                        assistant_visible_chars = cut
             for call in message.tool_uses:
-                w.transcript.tool_event(ToolEvent(call.tool_use_id, call.name, call.input, Phase.REQUESTED))
+                arguments = call.input if isinstance(call.input, dict) else {}
+                w.transcript.tool_event(ToolEvent(call.tool_use_id, call.name, arguments, Phase.REQUESTED))
                 records[call.tool_use_id] = w.transcript.activity()
             for result in message.tool_results:
                 activity = records.get(result.tool_use_id)
                 if activity is None:
-                    continue
+                    # A bounded first page can begin between a tool request and
+                    # its result. Recreate just that record from the earlier
+                    # source so the visible result remains inspectable.
+                    if earlier_calls is None:
+                        earlier_calls = {}
+                        for prior_index in range(start_index-1, -1, -1):
+                            for call in history[prior_index].tool_uses:
+                                earlier_calls.setdefault(call.tool_use_id, call)
+                    call = earlier_calls.get(result.tool_use_id)
+                    if call is None:
+                        continue
+                    if assistant_row is not None and assistant_body_parts:
+                        assistant_row.activity.add_commentary("".join(assistant_body_parts), preview_limit=ASSISTANT_PREVIEW_CHARS)
+                        assistant_row.reset_body()
+                        assistant_row.body.hide()
+                        assistant_body_parts = []
+                        assistant_visible_chars = 0
+                    arguments = call.input if isinstance(call.input, dict) else {}
+                    w.transcript.tool_event(ToolEvent(call.tool_use_id, call.name, arguments, Phase.REQUESTED))
+                    assistant_row = w.transcript.current
+                    activity = records[result.tool_use_id] = w.transcript.activity()
                 record = activity.records[result.tool_use_id]
                 content = result.content
-                try:
-                    decoded = json.loads(content)
-                    if isinstance(decoded, dict) and "content" in decoded:
-                        content = str(decoded["content"])
-                except (ValueError, TypeError):
-                    pass
+                if len(content) <= 30_000:
+                    try:
+                        decoded = json.loads(content)
+                        if isinstance(decoded, dict) and "content" in decoded:
+                            content = str(decoded["content"])
+                    except (ValueError, TypeError):
+                        pass
                 activity.tool_event(ToolEvent(result.tool_use_id, record.name, record.arguments, Phase.END, Result(content, result.is_error)))
                 activity.phase_label.hide()
         finish_turn()
+        w.transcript.set_earlier_count(start_index)
         if w.conversation.history:
             from .agent import CANCELLED_NOTICE, ERROR_NOTICE
             terminal = w.conversation.history[-1].content

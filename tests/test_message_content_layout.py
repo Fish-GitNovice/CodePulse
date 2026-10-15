@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication, QPushButton
 
 from codepulse import desktop_glass
 from codepulse.desktop_attachments import encode_image
+from codepulse.desktop_chat import natural_text_width
 
 
 @pytest.fixture(scope="module")
@@ -80,6 +81,19 @@ def test_short_user_and_model_messages_shrink_to_their_content(window, qapp):
     assert model.column.width() > user.user_bubble.width()
     assert_body_fits(user)
     assert_body_fits(model)
+
+
+def test_short_user_bubble_has_equal_horizontal_padding(window, qapp):
+    assert window._apply_settings(
+        replace(window.preferences, chat_font_size=18), changed_fields={"chat_font_size"}
+    )
+    user = window._start_message("user", "你能做些什么")
+    settle(qapp)
+
+    margins = user.user_bubble.layout().contentsMargins()
+    assert margins.left() == margins.right()
+    assert user.user_bubble.width() == natural_text_width(user.body) + margins.left() + margins.right()
+    assert_body_fits(user)
 
 
 def test_collapsed_activity_does_not_force_a_short_model_reply_to_full_width(window, qapp):

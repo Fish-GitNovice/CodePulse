@@ -40,8 +40,10 @@ SIGNALS = [
 INTERACTIVE = tuple(cls for cls, _ in SIGNALS)
 
 # 设置窗里「确定时统一收集」的控件：不单独 connect，由 _collect 读值。
+# 注意 `settingsProvider` **不在这里**——「模型」页要拿它的选择实时更新列表里的
+# 「使用中」标记，所以它是有处理器的（刻意的例外，见 desktop_models.ModelsPage.build）。
 READ_ON_COLLECT = {
-    "settingsProvider", "settingsPermission", "settingsMaxIterations",
+    "settingsPermission", "settingsMaxIterations",
     "settingsUsage", "settingsElapsed", "settingsThinking",
     "settingsTool_read_file", "settingsTool_read_image", "settingsTool_write_file",
     "settingsTool_edit_file", "settingsTool_bash", "settingsTool_glob",

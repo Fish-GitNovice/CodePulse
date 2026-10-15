@@ -37,6 +37,8 @@ from . import (
     ToolCallComplete,
     ToolCallDelta,
     ToolCallStart,
+    client_options,
+    generation_options,
     normalize_request,
 )
 from .errors import (
@@ -103,12 +105,17 @@ def _mark_last_tool_for_cache(tools: list[dict[str, Any]]) -> list[dict[str, Any
 
 class AnthropicProvider:
     def __init__(self, cfg: ProviderConfig) -> None:
-        self._client = AsyncAnthropic(api_key=cfg.api_key, base_url=cfg.base_url or None)
+        self._client = AsyncAnthropic(
+            api_key=cfg.api_key, base_url=cfg.base_url or None, **client_options(cfg)
+        )
         self._model = cfg.model
         self._name = cfg.name
         self._thinking = cfg.thinking
         self._max_output_tokens = cfg.max_output_tokens
         self._context_window = resolve_context_window(cfg.context_window, cfg.model, cfg.protocol)
+        self._capabilities = cfg.capabilities
+        # 思考打开时不能同时带 temperature/top_p（Anthropic 会拒绝），在构造期就定好。
+        self._gen_options = generation_options(cfg, allow_sampling=not cfg.thinking)
 
     @property
     def name(self) -> str:
@@ -121,6 +128,10 @@ class AnthropicProvider:
     @property
     def context_window(self) -> int:
         return self._context_window
+
+    @property
+    def capabilities(self) -> frozenset[str]:
+        return self._capabilities
 
     async def stream(
         self,
@@ -142,6 +153,8 @@ class AnthropicProvider:
             "max_tokens": self._max_output_tokens,
             "messages": messages,
         }
+        # 采样参数先铺底、结构字段后覆盖：用户 params 能调 temperature，但不能顶掉 messages。
+        kwargs = {**self._gen_options, **kwargs}
         # 3. system：顶层独立参数（与 OpenAI 系"塞 messages 首条"不同）+ 缓存断点
         system_blocks = []
         if req.system.stable:

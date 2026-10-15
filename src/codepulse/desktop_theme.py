@@ -465,6 +465,34 @@ def style_widget(widget, text: str, *, light: bool = False) -> None:
     widget.setStyleSheet(text if light else css(text))
 
 
+# 子树级"恒白面板"标记：见 `make_light_island()`。
+LIGHT_ISLAND_PROPERTY = "_codepulseLightIsland"
+
+
+def make_light_island(root) -> None:
+    """把一棵子树整体钉成"恒白面板"（设置窗用）。
+
+    和 composer 白卡是同一套机制，区别只在作用范围——那里是逐个控件手工登记，
+    这里一次覆盖整棵子树：
+
+    * 每个控件的样式表模板用 `light=True` 重贴一遍。模板里存的本来就是**浅色档
+      字面量**，所以这一步等于"深色档下也不翻档"，并登记 `_codepulseLightSurface`，
+      之后 `refresh_widgets()` 同样不会再把它翻深；
+    * 每个控件打上 `lightIsland`，绘制型控件（LiquidButton / LiquidPanel）在自己
+      的 `paintEvent` 里据此走 `light_surface()`。
+
+    必须在**整棵子树构建完成之后**调用一次；之后再新建的控件不在保护范围内。
+    """
+    from PySide6.QtWidgets import QWidget
+
+    for widget in (root, *root.findChildren(QWidget)):
+        widget.setProperty(LIGHT_ISLAND_PROPERTY, True)
+        widget.setProperty("lightIsland", True)
+        template = widget.property(STYLE_TEMPLATE_PROPERTY)
+        if template:
+            style_widget(widget, template, light=True)
+
+
 def refresh_widgets(root=None) -> None:
     """主题切换后重算所有登记过的样式表，并让绘制型控件重新上色。"""
     from PySide6.QtWidgets import QApplication, QWidget
@@ -478,7 +506,7 @@ def refresh_widgets(root=None) -> None:
 
 
 __all__ = [
-    "DARK", "DEFAULT_THEME", "LIGHT", "SYSTEM", "THEME_CHOICES",
-    "accent", "color", "css", "current", "is_dark", "refresh_widgets",
+    "DARK", "DEFAULT_THEME", "LIGHT", "LIGHT_ISLAND_PROPERTY", "SYSTEM", "THEME_CHOICES",
+    "accent", "color", "css", "current", "is_dark", "make_light_island", "refresh_widgets",
     "resolve", "set_theme", "style_widget", "system_scheme_changed",
 ]

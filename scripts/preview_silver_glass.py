@@ -5,6 +5,9 @@ from PySide6.QtCore import Qt, QTimer, QRectF
 from PySide6.QtGui import QPainter, QColor, QLinearGradient
 from PySide6.QtWidgets import QApplication, QWidget
 from codepulse.desktop_glass import SilverDesktopApp
+from _desktop_qa import isolate_desktop_settings
+
+isolate_desktop_settings()
 
 class Backdrop(QWidget):
     def paintEvent(self, event):

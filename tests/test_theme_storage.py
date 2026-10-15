@@ -324,7 +324,7 @@ def test_full_save_without_changed_fields_still_commits_every_field(settings, tm
                        chat_font_size=21, show_elapsed=False)
     settings.writes.clear()
     panels.save_window_preferences(tmp_path, selected, settings=settings)
-    assert settings.writes == ["preferences/" + name for name in PREFERENCE_FIELDS]
+    assert settings.writes == ["preferences/" + name for name in PREFERENCE_FIELDS] + [panels.THEME_COMMIT_KEY]
     assert panels.load_window_preferences(tmp_path, 1, settings=reopen(settings)) == selected
 
 
@@ -370,6 +370,23 @@ def test_failed_selective_commit_restores_only_selected_keys_and_exact_yaml(sett
     assert settings.writes == ["preferences/chat_font_size", "preferences/chat_font_size"]
     assert reopen(settings).value("preferences/theme") == "light"
     assert int(reopen(settings).value("preferences/chat_font_size")) == 19
+
+
+def test_failed_theme_commit_restores_both_theme_keys(settings, tmp_path):
+    old = write_project(tmp_path, theme="dark")
+    panels.save_window_preferences(tmp_path, old, settings=settings)
+    path = panels.preferences_path(tmp_path)
+    before = path.read_bytes()
+    settings.fail = True
+
+    with pytest.raises(OSError):
+        panels.save_window_preferences(tmp_path, replace(old, theme="light"),
+                                       settings=settings, changed_fields={"theme"})
+
+    fresh = reopen(settings)
+    assert fresh.value("preferences/theme") == "dark"
+    assert fresh.value(panels.THEME_COMMIT_KEY) == "dark"
+    assert path.read_bytes() == before
 
 
 def test_readonly_preference_reader_does_not_seed_or_repair_application_fields(settings, tmp_path):

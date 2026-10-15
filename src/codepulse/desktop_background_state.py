@@ -13,6 +13,11 @@ BACKGROUND_FIELDS = (
     "background_position", "background_zoom", "background_focus_x", "background_focus_y",
 )
 
+# Older desktop instances may still write the legacy image key from a stale
+# window snapshot. Keep the last explicit selection separate, just as the
+# appearance profile does for the theme.
+BACKGROUND_IMAGE_COMMIT_KEY = "background_image_committed"
+
 
 def read_background_state(settings) -> dict:
     """Return canonical window attributes; the caller owns storage synchronization."""
@@ -22,8 +27,10 @@ def read_background_state(settings) -> dict:
 
     fit = string("background_fit", "fit").strip().lower()
     position = string("background_position", "center").strip().lower()
+    committed_image = settings.value(BACKGROUND_IMAGE_COMMIT_KEY, None)
+    image = str(committed_image) if committed_image is not None else string("background_image")
     return {
-        "background_image_path": string("background_image"),
+        "background_image_path": image,
         "background_image_name": string("background_name"),
         "background_fit": fit if fit in {"fit", "fill", "custom"} else "fit",
         "background_position": position if position in {"top", "center", "bottom"} else "center",
