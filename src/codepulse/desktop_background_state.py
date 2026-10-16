@@ -86,7 +86,7 @@ def apply_saved_background(window) -> bool:
     window._background_cache_key = None
     window._saved_background_signature = signature
     window.update()
-    for name in ("side", "main_panel", "files_panel"):
+    for name in ("side", "main_panel"):
         panel = getattr(window, name, None)
         if panel is not None:
             panel.update()

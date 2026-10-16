@@ -1,7 +1,6 @@
-"""Right-hand dock views, the context meter and the settings dialog."""
+"""The context meter, workspace geometry and the settings dialog."""
 from __future__ import annotations
 
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +12,6 @@ from codepulse import desktop_glass, desktop_loop, desktop_panels
 from codepulse.conversation import Conversation
 from codepulse.desktop_typography import FONT_FAMILY
 from codepulse.preferences import Preferences
-from codepulse.task import BackgroundTask, Status
 
 
 @pytest.fixture(scope="module")
@@ -42,160 +40,24 @@ def window(qapp, monkeypatch, tmp_path):
     QApplication.processEvents()
 
 
-def page_texts(window, layout):
-    texts = []
-    for index in range(layout.count()):
-        widget = layout.itemAt(index).widget()
-        if widget is not None:
-            texts.extend(child.text() for child in widget.findChildren(type(window.meter.heading)))
-            for label in widget.findChildren(type(window.meter.heading)):
-                texts.append(label.text())
-    return texts
-
-
-def visible_texts(window, key):
-    from PySide6.QtWidgets import QLabel
-
-    layout = window.dock.layouts[key]
-    found = []
-    for index in range(layout.count()):
-        widget = layout.itemAt(index).widget()
-        if widget is None:
-            continue
-        if isinstance(widget, QLabel):
-            found.append(widget.text())
-        found.extend(label.text() for label in widget.findChildren(QLabel))
-    return found
-
-
-# ── 右侧面板 ──────────────────────────────────────────────────
-
 @pytest.mark.parametrize("theme_name", ["light", "dark"])
 @pytest.mark.parametrize("size", [(940, 640), (1280, 820), (1660, 960)])
-def test_dock_keeps_window_buttons_at_the_window_edge(window, request, theme_name, size):
-    from PySide6.QtCore import QPoint, QRect
+def test_workspace_keeps_window_buttons_at_the_window_edge(window, request, theme_name, size):
+    from PySide6.QtCore import QPoint
 
     previous_theme = desktop_glass.theme.current()
     request.addfinalizer(lambda: window.apply_theme(previous_theme))
     window.apply_theme(theme_name)
     window.resize(*size)
     QApplication.processEvents()
-    buttons = (window.min_button, window.max_button, window.close_button)
 
-    def positions():
-        return [QRect(button.mapTo(window, QPoint()), button.size()) for button in buttons]
-
-    before = positions()
-    execution = window.reference_chrome.execution
-    execution_action = execution.layout().itemAt(execution.layout().count() - 1).widget()
-    execution_before = QRect(execution_action.mapTo(window, QPoint()), execution_action.size())
-    for _ in range(2):
-        window._toggle_files()
-        QApplication.processEvents()
-        assert positions() == before
-        assert window.topbar.mapTo(window, QPoint()).x() + window.topbar.width() == window.width()
-        content_top = window.topbar.height()
-        if theme_name == "dark":
-            assert QRect(execution_action.mapTo(window, QPoint()), execution_action.size()) == execution_before
-            assert execution.mapTo(window, QPoint()).x() + execution.width() == window.width()
-            content_top += execution.height()
-        assert window.files_panel.mapTo(window, QPoint()).y() == content_top
-        window._toggle_files()
-        QApplication.processEvents()
-        assert positions() == before
-
-
-def test_dock_has_seven_views(window):
-    assert [key for key, _ in desktop_panels.DOCK_VIEWS] == list(window.dock.keys)
-    assert window.files_panel.isVisible() is False  # hidden until the dock opens
-    window._toggle_files()
-    QApplication.processEvents()
-    assert window.files_panel.isVisible()
-    assert set(window.dock.tabs) == set(window.dock.keys)
-
-
-def test_switching_views_keeps_the_file_tree(window):
-    window._toggle_files()
-    tree = window.files
-    window.dock.show_view("tasks")
-    QApplication.processEvents()
-    assert window.dock.current == "tasks"
-    assert window.files is tree
-    assert tree.parent() is not None
-    window.dock.show_view("files")
-    assert window.dock.stacked.currentIndex() == 0
-
-
-def test_tasks_view_lists_background_tasks(window):
-    manager = window.task_manager
-    task = BackgroundTask(id="t1", name="审计登录", sub_agent=None, conv=Conversation(), task="检查")
-    task.status = Status.RUNNING
-    manager._tasks["t1"] = task
-    window.dock.show_view("tasks")
-    labels = visible_texts(window, "tasks")
-    assert any("审计登录" in text for text in labels)
-    assert any("running" in text for text in labels)
-
-
-def test_tasks_view_empty_state(window):
-    window.dock.show_view("tasks")
-    labels = " ".join(visible_texts(window, "tasks"))
-    assert "暂无后台任务" in labels
-
-
-def test_skills_view_lists_catalog(window):
-    window.dock.show_view("skills")
-    labels = " ".join(visible_texts(window, "skills"))
-    assert "/commit" in labels and "/review" in labels
-
-
-def test_agents_view_lists_roles(window):
-    window.dock.show_view("agents")
-    labels = " ".join(visible_texts(window, "agents"))
-    assert "Explore" in labels
-
-
-def test_mcp_view_lists_configured_servers(window, monkeypatch):
-    monkeypatch.setattr(
-        desktop_glass, "configured_mcp_servers",
-        lambda _project: [("weather", "stdio", ".venv/Scripts/python.exe mcp_servers/weather_server.py")],
-    )
-    window.mcp_summary = [("weather", "已连接 · 1 个工具")]
-    window.dock.show_view("mcp")
-    labels = " ".join(visible_texts(window, "mcp"))
-    assert "weather" in labels and "已连接" in labels
-
-
-def test_hooks_view_reports_no_rules(window):
-    window.dock.show_view("hooks")
-    labels = " ".join(visible_texts(window, "hooks"))
-    assert "未加载" in labels
-
-
-def test_rewind_view_lists_checkpoints(window, monkeypatch):
-    monkeypatch.setattr(desktop_glass.threading, "Thread", _IdleThread)
-    window.input.setPlainText("第一轮")
-    window.send()
-    window.busy = False
-    window.dock.show_view("rewind")
-    labels = " ".join(visible_texts(window, "rewind"))
-    assert "第一轮" in labels
-
-
-class _IdleThread:
-    def __init__(self, *, target, daemon):
-        pass
-
-    def start(self):
-        pass
-
-
-def test_dock_refresh_is_safe_for_every_view(window):
-    window._toggle_files()
-    for key in window.dock.keys:
-        window.dock.show_view(key)
-        window.dock.refresh()
-    QApplication.processEvents()
+    assert window.topbar.mapTo(window, QPoint()).x() + window.topbar.width() == window.width()
+    for button in (window.min_button, window.max_button, window.close_button):
+        assert button.isVisible()
+        assert button.mapTo(window, QPoint()).x() + button.width() <= window.width()
+    if theme_name == "dark":
+        execution = window.reference_chrome.execution
+        assert execution.mapTo(window, QPoint()).x() + execution.width() == window.width()
 
 
 # ── 模型旁的上下文圆环 ────────────────────────────────────────
@@ -382,7 +244,9 @@ def test_open_settings_saves_and_applies(window, monkeypatch):
     window._settings_dialog.done(QDialog.DialogCode.Accepted)
     QApplication.processEvents()
     assert window._settings_dialog is None
-    assert window.preferences is new
+    # _apply_settings 保存后从磁盘重读（用户没改的字段要保留应用级的最新值），
+    # 所以这里断言的是**值**而不是对象同一性。
+    assert window.preferences == new
     assert window.provider_index == 1
     assert window.permission_mode == "acceptEdits"
     assert window.max_iterations == 9
@@ -684,17 +548,13 @@ def test_settings_categories_keep_existing_controls_and_save_behavior(window):
     assert window.main_stack.currentWidget() is window.chat_panel
 
 
-def test_closing_settings_restores_chat_and_files_panel(window):
+def test_closing_settings_restores_chat(window):
     window.resize(1280, 820)
     window._set_chat_mode(True)
     message = window._start_message("user", "保留当前对话")
-    window._toggle_files()
-    assert window.files_panel.isVisible()
     window._open_settings_now()
-    assert not window.files_panel.isVisible()
     window._settings_dialog.reject()
     QApplication.processEvents()
-    assert window.files_panel.isVisible()
     assert window.chat_panel.isVisible()
     assert window.transcript.messages[0] is message
     assert message.copy_text() == "保留当前对话"
@@ -796,78 +656,7 @@ def test_turn_registry_honours_enabled_tools(tmp_path, monkeypatch):
     assert captured["max_iterations"] == 5
 
 
-# ── 面板动作 ──────────────────────────────────────────────────
-
-def test_insert_prompt_fills_the_input(window):
-    window._insert_prompt("/commit ")
-    assert window.input.toPlainText() == "/commit "
-
-
-def test_clear_active_skills(window):
-    window.active_skills.activate("commit", "正文")
-    window._clear_active_skills()
-    assert window.active_skills.names() == []
-
-
-def test_show_task_detail_prints_summary(window):
-    task = BackgroundTask(id="t7", name="扫描", sub_agent=None, conv=Conversation(), task="扫描依赖")
-    task.status = Status.COMPLETED
-    task.result = "没有发现问题"
-    window.task_manager._tasks["t7"] = task
-    window._show_task_detail("t7")
-    text = window.transcript.toPlainText()
-    assert "t7" in text and "没有发现问题" in text
-
-
-def test_show_task_detail_reports_missing_task(window):
-    window._show_task_detail("nope")
-    assert "找不到任务" in window.status.text()
-
-
-# ── 面板与宿主的边界（P2-19）───────────────────────────────────
-
-def test_window_forwards_file_widgets_to_the_dock(window):
-    """窗口上的三个文件控件其实是 dock 的；窗口只做只读转发。"""
-    assert window.files is window.dock.files_tree
-    assert window.file_model is window.dock.file_model
-    assert window.files_proxy is window.dock.files_proxy
-    window._populate_files()  # 转发出来的代理/模型是可用的
-    assert window.files.model() is window.files_proxy
-
-
-def test_dock_builds_without_any_host_private_methods(qapp):
-    """面板只依赖注入的动作，宿主是谁、有没有那些私有方法都无所谓。"""
-    from PySide6.QtWidgets import QWidget
-
-    calls = []
-    actions = desktop_panels.DockActions(
-        toggle_files=lambda: calls.append("toggle"),
-        open_file=lambda index: calls.append(("open", index)),
-        cancel_background_task=lambda task_id: calls.append(("cancel", task_id)),
-        show_task_detail=lambda task_id: calls.append(("detail", task_id)),
-        clear_active_skills=lambda: calls.append("clear"),
-        insert_prompt=lambda text: calls.append(("prompt", text)),
-        rewind=lambda arguments: calls.append(("rewind", arguments)),
-        new_chat=lambda: calls.append("new"),
-        relayout=lambda: calls.append("relayout"),
-    )
-    host = QWidget()  # 刻意不用 SilverDesktopApp
-    dock = desktop_panels.DockController(host, QWidget(), actions)
-    try:
-        assert dock.files_tree is not None
-        assert dock.files_proxy.sourceModel() is dock.file_model
-        # 宿主没有被动态挂属性：窗口的属性集不再取决于 dock 是否构造过
-        for name in ("file_model", "files_proxy", "files", "dock"):
-            assert not hasattr(host, name)
-        # 动作是注入进来的，调用即回调宿主给的那两个
-        dock.actions.toggle_files()
-        dock.actions.insert_prompt("/commit ")
-        assert calls == ["toggle", ("prompt", "/commit ")]
-    finally:
-        host.deleteLater()
-
-
-def test_hovering_the_context_ring_shows_the_one_line_chip(window):
+def test_hovering_the_context_ring_shows_the_one_line_popup(window):
     """悬停圆环弹**一行气泡**（用户指定："鼠标放在小圈上就可以显示"）。
 
     内容就是 ContextPopup 的单行 usage（"0.6% · 713 / 128.0K 上下文已使用"）；

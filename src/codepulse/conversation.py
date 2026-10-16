@@ -106,7 +106,7 @@ class Conversation:
         """把工具执行结果作为 user 消息追加。
 
         API 视角：你发给模型的一切都归 user——发成 assistant 会被
-        "roles must alternate" 直接拒绝。工具执行器调用。
+        "roles must alternate" 直接拒绝。工具执行器从这里追加结果。
         """
         result = ToolResultBlock(tool_use_id=tool_use_id, content=content, is_error=is_error)
         self._append(

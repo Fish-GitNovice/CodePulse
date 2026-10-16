@@ -1,8 +1,8 @@
 """Small MCP client layer used to expose external tools to CodePulse.
 
-Only the tools primitive is implemented. Resources,
-prompts, sampling and server initiated notifications remain outside the host's
-tool registry for now.
+Only the tools primitive is implemented. Resources, prompts, sampling and
+server initiated notifications remain outside the host's tool registry
+until needed.
 """
 
 from .client import MCPError, MCPTool, MCPToolInfo, MCPClient

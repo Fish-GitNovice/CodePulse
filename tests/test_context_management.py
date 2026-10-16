@@ -1,4 +1,4 @@
-""" 8 failure, budget and Agent integration regressions."""
+"""Context compaction failure, budget and Agent integration regressions."""
 import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor

@@ -2,8 +2,7 @@
 
 子 Agent 在后台跑完，结果不能直接塞进对话——用户可能正在打字、主 Agent 可能
 正在流式输出。做法是把它包成一条 `<task-notification>` 放进 reminder 队列：
-主 Agent 下一次装配请求时自然读到（已有机制），用户视窗不受打扰
-。想知道进度就直接问主 Agent，它会用 TaskList / TaskGet 去查。
+主 Agent 下一次装配请求时自然读到（reminder 机制），用户视窗不受打扰。想知道进度就直接问主 Agent，它会用 TaskList / TaskGet 去查。
 """
 
 from __future__ import annotations

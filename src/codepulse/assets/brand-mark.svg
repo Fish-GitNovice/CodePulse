@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" fill="none">
+  <!--
+    CodePulse 品牌徽标：字母 C 环 + 心电脉冲
+    复刻自用户提供的品牌图：
+      · C 环开口朝右侧偏上，顺时针扫过约 3/4 圈
+      · 青(#29c2f5) → 蓝(#2f6df6) → 靛(#3d3ff0) → 紫(#5b2bf0) 渐变
+      · 脉冲波形横穿环内并向右探出
+    纯矢量，任意尺寸无损。
+  -->
+  <defs>
+    <linearGradient id="cpRing" x1="34" y1="26" x2="168" y2="176"
+                    gradientUnits="userSpaceOnUse">
+      <stop offset="0"    stop-color="#29c2f5"/>
+      <stop offset="0.42" stop-color="#2f6df6"/>
+      <stop offset="0.72" stop-color="#3d3ff0"/>
+      <stop offset="1"    stop-color="#5b2bf0"/>
+    </linearGradient>
+    <linearGradient id="cpBeat" x1="58" y1="74" x2="156" y2="126"
+                    gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2f6df6"/>
+      <stop offset="1" stop-color="#5b2bf0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- C 环 -->
+  <path d="M143 46 A 63 63 0 1 0 152 141"
+        stroke="url(#cpRing)" stroke-width="29"
+        stroke-linecap="round" fill="none"/>
+
+  <!-- 心电脉冲 -->
+  <path d="M58 100 H86 L99 74 L112 126 L124 90 L134 108 H156"
+        stroke="url(#cpBeat)" stroke-width="11.5"
+        stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</svg>

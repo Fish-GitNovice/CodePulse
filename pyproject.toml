@@ -1,7 +1,7 @@
 [project]
 name = "codepulse"
 version = "0.1.0"
-description = "CodePulse —— 从零构建的 Claude Code 风格终端 AI Agent（：Agent Teams 长期团队协作）"
+description = "CodePulse —— 从零构建的 Claude Code 风格终端与桌面 AI Agent"
 requires-python = ">=3.12"
 dependencies = [
     "PySide6-Essentials>=6.8,<7",

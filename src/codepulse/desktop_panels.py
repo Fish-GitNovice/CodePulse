@@ -1,4 +1,4 @@
-"""Extra desktop surfaces: the right-hand dock, the context meter, settings.
+"""Desktop context meter and settings.
 
 The glass widget kit lives in :mod:`codepulse.desktop_glass`, so this module
 imports it lazily — desktop_glass builds these components, and a module-level
@@ -6,8 +6,7 @@ import would be circular.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal
@@ -68,42 +67,6 @@ PERMISSION_TITLES = (
     ("bypassPermissions", "完全访问权限"),
 )
 
-DOCK_VIEWS = (
-    ("files", "文件"),
-    ("tasks", "任务"),
-    ("skills", "技能"),
-    ("agents", "角色"),
-    ("mcp", "服务"),
-    ("hooks", "钩子"),
-    ("rewind", "回滚"),
-)
-
-# 标签条药丸里那枚「favicon」（参照图二）：每个视图一个字形，画在描边圆角方框里。
-# 用字形而不是新增 7 个 SVG——这套 chrome 本来就靠 ＋ / × / › 这类字形拼，保持一致；
-# 但字形**必须落在当前字体真的有的区段**：默认字体（Resource Han Rounded CN）没有
-# ⟳ / ◫ / ⚙ / ✦ / ↺ / ☰ 这些，用了就是"方框打叉"的豆腐块（原来的 ⟳ 刷新键就是
-# 这么糊掉的）。下面这组是拿 QFontMetrics.inFontUcs4 逐个验过的。
-DOCK_VIEW_ICONS = {
-    "files": "▤",
-    "tasks": "✓",
-    "skills": "★",
-    "agents": "◉",
-    "mcp": "⇄",
-    "hooks": "❖",
-    "rewind": "⏎",
-}
-
-# 标签条右侧那三枚组件按钮的字形：＋ 新建会话 / ↗ 放大 / ▢ 显示·收起面板
-# （▢ = 圆角方框，就是图二那枚"面板开关"的轮廓；▥ 会渲染成竖条纹、像条形码）。
-DOCK_ICON_NEW = "＋"
-DOCK_ICON_WIDE = "↗"
-DOCK_ICON_PANEL = "▢"
-
-# 右侧面板的常规宽度；↗ 放大时按窗口宽度比例撑开（见 DockController.toggle_wide）。
-DOCK_NORMAL_WIDTH = 300
-DOCK_WIDE_RATIO = .42
-DOCK_WIDE_MAX = 620
-
 
 def _ui():
     from . import desktop_glass
@@ -119,15 +82,6 @@ def tokens_text(value: int) -> str:
             scaled = value / size
             return f"{scaled:.1f}{unit}" if abs(scaled - round(scaled)) > 0.05 else f"{round(scaled)}{unit}"
     return str(value)
-
-
-def card() -> QFrame:
-    frame = QFrame()
-    theme.style_widget(
-        frame,
-        "QFrame { background: rgba(255,255,255,60); border: 1px solid rgba(255,255,255,115); border-radius: 10px; }"
-    )
-    return frame
 
 
 def row_label(text: str, *, muted: bool = False, wrap: bool = False, size: int = 13,
@@ -161,51 +115,6 @@ def mini_button(text: str, callback, *, width: int | None = None):
         " font-size: 12px; color: #28425f; background: rgba(250,253,255,210); }"
         "QPushButton:hover { background: rgba(255,255,255,245); border-color: #8db7e1; }"
         "QPushButton:disabled { color: #9aa3ae; background: rgba(255,255,255,100); }"
-    )
-    button.clicked.connect(callback)
-    return button
-
-
-def tab_button(text: str, callback):
-    from PySide6.QtWidgets import QPushButton
-
-    button = QPushButton(text)
-    button.setCheckable(True)
-    button.setCursor(Qt.CursorShape.PointingHandCursor)
-    button.setFixedHeight(26)
-    theme.style_widget(
-        button,
-        "QPushButton { border: none; border-radius: 8px; padding: 0 6px; font-size: 12px; color: #55606e;"
-        " background: transparent; }"
-        "QPushButton:hover { background: rgba(255,255,255,70); }"
-        "QPushButton:checked { background: rgba(255,255,255,165); color: #202124; font-weight: 600; }"
-    )
-    button.clicked.connect(callback)
-    return button
-
-
-def icon_button(glyph: str, callback, tooltip: str, *, size: int = 26, muted: bool = False):
-    """标签条右侧的组件按钮（参照图二那三枚：＋ ↗ ◫）。
-
-    扁平无边框，悬停才浮出一层圆角底——和 `mini_button` 的描边胶囊刻意区分开：
-    这里是"图标"，不是"按钮胶囊"。`muted` 给药丸里那枚 × 用（图二的关闭叉更浅）。
-    墨色走 `typography.LIGHT_*`（登记过的浅色档字面量），别写死 #3f4650 那类近黑：
-    近黑在深色档走"保留"规则，压在深色药丸上直接隐形。
-    """
-    from PySide6.QtWidgets import QPushButton
-
-    button = QPushButton(glyph)
-    button.setCursor(Qt.CursorShape.PointingHandCursor)
-    button.setFixedSize(size, size)
-    button.setToolTip(tooltip)
-    ink = typography.LIGHT_MUTED if muted else typography.LIGHT_INK
-    theme.style_widget(
-        button,
-        f"QPushButton {{ border: none; border-radius: 7px; padding: 0; font-size: {max(13, size - 11)}px;"
-        f" color: {ink}; background: transparent; }}"
-        "QPushButton:hover { background: rgba(211,220,230,125); }"
-        "QPushButton:pressed { background: rgba(211,220,230,125); }"
-        "QPushButton:disabled { color: #b0b4b9; }",
     )
     button.clicked.connect(callback)
     return button
@@ -366,376 +275,6 @@ def stepper(step: int, *, name: str, accessible: str, tooltip: str) -> StepButto
     return button
 
 
-def _clear(layout) -> None:
-    while layout.count():
-        item = layout.takeAt(0)
-        widget = item.widget()
-        if widget is not None:
-            widget.setParent(None)
-            widget.deleteLater()
-
-
-# ── 右侧面板 ──────────────────────────────────────────────────
-
-@dataclass(frozen=True)
-class DockActions:
-    """宿主窗口需要为 dock 提供的动作。
-
-    面板只依赖这一小组回调，而不是 `window._xxx` 私有方法——窗口换皮肤、
-    换实现时，只要把这里拼出来就行，面板本身不必知道宿主的内部结构。
-    """
-
-    toggle_files: Callable[[], None]
-    open_file: Callable[[object], None]
-    cancel_background_task: Callable[[str], None]
-    show_task_detail: Callable[[str], None]
-    clear_active_skills: Callable[[], None]
-    insert_prompt: Callable[[str], None]
-    rewind: Callable[[str], None]
-    # 标签条右侧那三枚组件按钮：＋ 新建会话；↗ 改宽后要让宿主重排一次
-    # （composer 是绝对定位的，面板宽度变了它得跟着落位）。
-    new_chat: Callable[[], None]
-    relayout: Callable[[], None]
-
-
-class DockController:
-    """Owns the dock's tab row, its pages, and their refresh."""
-
-    def __init__(self, window, panel, actions: DockActions):
-        # 只读宿主状态（project / task_manager / ...）；写入与动作一律走 actions。
-        self.app_window = window
-        self.actions = actions
-        self.panel = panel
-        self.keys = [key for key, _ in DOCK_VIEWS]
-        self.current = "files"
-        self.tabs = {}
-        self.layouts = {}
-        self.builders = {
-            "tasks": self._build_tasks,
-            "skills": self._build_skills,
-            "agents": self._build_agents,
-            "mcp": self._build_mcp,
-            "hooks": self._build_hooks,
-            "rewind": self._build_rewind,
-        }
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(14, 0, 12, 14)
-        layout.setSpacing(9)
-        # ── 标签条（参照图二）─────────────────────────────────────
-        # 一枚圆角药丸承载当前视图（描边方框图标 + 视图名 + 收起），右侧三枚
-        # 组件按钮：＋ 新建会话 / ↗ 放大面板 / ▢ 显示·收起面板。原先的
-        # 「标题 + ⟳ + ×」整行换掉；⟳ 的刷新能力没丢——点当前视图那枚标签
-        # 同样走 show_view → refresh()，文件页也照旧重设根路径。
-        self.header = QWidget()
-        self.header.setFixedHeight(34)
-        strip = QHBoxLayout(self.header)
-        strip.setContentsMargins(0, 0, 0, 0)
-        strip.setSpacing(2)
-
-        self.pill = QFrame()
-        self.pill.setObjectName("dockTabPill")
-        self.pill.setFixedHeight(28)
-        pill = QHBoxLayout(self.pill)
-        pill.setContentsMargins(4, 0, 3, 0)
-        pill.setSpacing(7)
-        self.pill_icon = QLabel()
-        self.pill_icon.setObjectName("dockTabIcon")
-        self.pill_icon.setFixedSize(20, 20)
-        self.pill_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        pill.addWidget(self.pill_icon)
-        self.title = row_label("项目文件", size=13, bold=True)
-        pill.addWidget(self.title)
-        pill.addStretch()
-        pill.addWidget(icon_button("×", actions.toggle_files, "收起面板", size=22, muted=True))
-        strip.addWidget(self.pill, 1)
-
-        strip.addWidget(icon_button(DOCK_ICON_NEW, actions.new_chat, "新建会话"))
-        self.wide_button = icon_button(DOCK_ICON_WIDE, self.toggle_wide, "放大面板")
-        strip.addWidget(self.wide_button)
-        strip.addWidget(icon_button(DOCK_ICON_PANEL, actions.toggle_files, "显示 / 收起面板"))
-        layout.addWidget(self.header)
-        theme.style_widget(
-            self.pill,
-            "QFrame#dockTabPill { background: rgba(255,255,255,165); border: none; border-radius: 9px; }",
-        )
-        theme.style_widget(
-            self.pill_icon,
-            "QLabel#dockTabIcon { background: transparent; border: 1px solid #82909d;"
-            f" border-radius: 5px; color: {typography.LIGHT_INK}; font-size: 12px; }}",
-        )
-        tabs = QHBoxLayout()
-        tabs.setSpacing(2)
-        for key, name in DOCK_VIEWS:
-            tab = tab_button(name, lambda _checked=False, view=key: self.show_view(view))
-            tab.setToolTip(name)
-            self.tabs[key] = tab
-            tabs.addWidget(tab)
-        layout.addLayout(tabs)
-        self.stacked = QStackedWidget()
-        layout.addWidget(self.stacked, 1)
-        self._build_files_page()
-        for key in self.keys[1:]:
-            self._build_list_page(key)
-        self.show_view("files")
-
-    # ── 页面骨架 ──────────────────────────────────────────────
-    def _build_files_page(self):
-        """文件树三件套由 dock 自己持有，不再往宿主窗口上挂属性。"""
-        ui = _ui()
-        self.file_model = ui.QFileSystemModel(self.app_window)
-        self.file_model.setFilter(ui.QDir.Filter.AllDirs | ui.QDir.Filter.Files | ui.QDir.Filter.NoDotAndDotDot)
-        self.files_proxy = ui.ProjectFiles(self.app_window)
-        self.files_proxy.setSourceModel(self.file_model)
-        tree = ui.QTreeView()
-        tree.setModel(self.files_proxy)
-        tree.setHeaderHidden(True)
-        for column in (1, 2, 3):
-            tree.hideColumn(column)
-        tree.setStyleSheet("QTreeView { background: transparent; border: none; }")
-        tree.doubleClicked.connect(self.actions.open_file)
-        self.files_tree = tree
-        self.stacked.addWidget(tree)
-
-    def _build_list_page(self, key):
-        holder = QWidget()
-        holder.setAutoFillBackground(False)
-        layout = QVBoxLayout(holder)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(7)
-        layout.addStretch()
-        area = QScrollArea()
-        area.setWidgetResizable(True)
-        area.setFrameShape(QFrame.Shape.NoFrame)
-        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        area.viewport().setAutoFillBackground(False)
-        area.setWidget(holder)
-        self.layouts[key] = layout
-        self.stacked.addWidget(area)
-
-    def show_view(self, key):
-        self.current = key
-        for name, tab in self.tabs.items():
-            tab.setChecked(name == key)
-        self.title.setText(dict(DOCK_VIEWS)[key] if key != "files" else "项目文件")
-        self.pill_icon.setText(DOCK_VIEW_ICONS.get(key, "▤"))
-        self.stacked.setCurrentIndex(self.keys.index(key))
-        if key != "files":
-            self.refresh()
-
-    def toggle_wide(self):
-        """↗：放大 / 还原右侧面板宽度。
-
-        面板宽度是 `setFixedWidth` 的，改完要请宿主重排一次——composer 是绝对定位
-        的，它的落位按 `stage.width()` 算，面板变宽后不重排就会和面板重叠。
-        """
-        panel = self.panel
-        wide = panel.width() > DOCK_NORMAL_WIDTH
-        if wide:
-            panel.setFixedWidth(DOCK_NORMAL_WIDTH)
-        else:
-            panel.setFixedWidth(min(DOCK_WIDE_MAX, max(DOCK_NORMAL_WIDTH,
-                                                      round(self.app_window.width()*DOCK_WIDE_RATIO))))
-        self.wide_button.setToolTip("还原面板宽度" if not wide else "放大面板")
-        self.actions.relayout()
-
-    def refresh(self):
-        if self.current == "files":
-            # 文件树是 QFileSystemModel，自己盯着磁盘变化；⟳ 在这里的职责是把根重新
-            # 定位到当前项目（切换工作区后 dock 不会自动重挂）。此前直接 return，
-            # 于是停在「文件」标签时点 ⟳ 毫无反应。
-            self.app_window._populate_files()
-            return
-        layout = self.layouts[self.current]
-        _clear(layout)
-        layout.addStretch()
-        try:
-            self.builders[self.current](layout)
-        except Exception as exc:  # a broken view must not take the window down
-            layout.insertWidget(0, row_label(f"面板加载失败：{exc}", muted=True, wrap=True, size=12))
-
-    def insert(self, layout, widget):
-        layout.insertWidget(max(0, layout.count() - 1), widget)
-
-    # ── 各视图 ────────────────────────────────────────────────
-    def _build_tasks(self, layout):
-        manager = getattr(self.app_window, "task_manager", None)
-        tasks = manager.list() if manager is not None else []
-        if not tasks:
-            self.insert(layout, row_label("暂无后台任务。", muted=True, wrap=True, size=12))
-            self.insert(layout, row_label("让模型把子任务标记为 run_in_background，或角色定义里写 background: true。", muted=True, wrap=True, size=12))
-            return
-        from .task import task_detail
-
-        for task in reversed(tasks):
-            detail = task_detail(task)
-            box = card()
-            inner = QVBoxLayout(box)
-            inner.setContentsMargins(10, 8, 10, 8)
-            inner.setSpacing(4)
-            head = QHBoxLayout()
-            head.setSpacing(6)
-            head.addWidget(row_label(detail["name"] or detail["id"]))
-            head.addStretch()
-            head.addWidget(row_label(str(detail["status"]), muted=True, size=11))
-            inner.addLayout(head)
-            inner.addWidget(
-                row_label(
-                    f"{detail['tool_count']} 次工具 · {detail['duration']:.0f} 秒 · {detail['last_activity'] or '刚刚'}",
-                    muted=True, wrap=True, size=11,
-                )
-            )
-            actions = QHBoxLayout()
-            actions.addStretch()
-            if str(detail["status"]) == "running":
-                actions.addWidget(mini_button("停止", lambda _=False, tid=detail["id"]: self.actions.cancel_background_task(tid)))
-            actions.addWidget(mini_button("详情", lambda _=False, tid=detail["id"]: self.actions.show_task_detail(tid)))
-            inner.addLayout(actions)
-            self.insert(layout, box)
-
-    def _build_skills(self, layout):
-        catalog = getattr(self.app_window, "skills_catalog", None)
-        active = getattr(self.app_window, "active_skills", None)
-        names = active.names() if active is not None else []
-        if names:
-            box = card()
-            inner = QVBoxLayout(box)
-            inner.setContentsMargins(10, 8, 10, 8)
-            inner.setSpacing(4)
-            inner.addWidget(row_label("已激活", muted=True, size=11))
-            inner.addWidget(row_label("、".join(names), wrap=True, size=12))
-            row = QHBoxLayout()
-            row.addStretch()
-            row.addWidget(mini_button("清除", lambda _=False: self.actions.clear_active_skills()))
-            inner.addLayout(row)
-            self.insert(layout, box)
-        skills = catalog.list() if catalog is not None else []
-        if not skills:
-            self.insert(layout, row_label("没有扫描到 Skill。", muted=True, wrap=True, size=12))
-            return
-        for skill in skills:
-            box = card()
-            inner = QVBoxLayout(box)
-            inner.setContentsMargins(10, 8, 10, 8)
-            inner.setSpacing(4)
-            head = QHBoxLayout()
-            head.setSpacing(6)
-            head.addWidget(row_label(f"/{skill.meta.name}"))
-            head.addStretch()
-            head.addWidget(row_label(f"{skill.meta.mode} · {skill.source}", muted=True, size=11))
-            inner.addLayout(head)
-            inner.addWidget(row_label(skill.meta.description, muted=True, wrap=True, size=11))
-            row = QHBoxLayout()
-            row.addStretch()
-            row.addWidget(mini_button("填入输入框", lambda _=False, name=skill.meta.name: self.actions.insert_prompt(f"/{name} ")))
-            inner.addLayout(row)
-            self.insert(layout, box)
-
-    def _build_agents(self, layout):
-        catalog = getattr(self.app_window, "subagent_catalog", None)
-        roles = catalog.list() if catalog is not None else []
-        if not roles:
-            self.insert(layout, row_label("没有可用的子 Agent 角色。", muted=True, wrap=True, size=12))
-            return
-        for role in roles:
-            box = card()
-            inner = QVBoxLayout(box)
-            inner.setContentsMargins(10, 8, 10, 8)
-            inner.setSpacing(4)
-            head = QHBoxLayout()
-            head.setSpacing(6)
-            head.addWidget(row_label(role.name))
-            head.addStretch()
-            head.addWidget(row_label(f"{role.model} · {role.source}", muted=True, size=11))
-            inner.addLayout(head)
-            inner.addWidget(row_label(role.description, muted=True, wrap=True, size=11))
-            row = QHBoxLayout()
-            row.addStretch()
-            row.addWidget(
-                mini_button("委派", lambda _=False, name=role.name: self.actions.insert_prompt(f"请用 {name} 角色：\n"))
-            )
-            inner.addLayout(row)
-            self.insert(layout, box)
-
-    def _build_mcp(self, layout):
-        rows = _ui().configured_mcp_servers(self.app_window.project)
-        state = dict(getattr(self.app_window, "mcp_summary", []))
-        if not rows:
-            self.insert(layout, row_label("当前项目未配置 MCP 工具服务。", muted=True, wrap=True, size=12))
-            self.insert(layout, row_label("在 .codepulse.yaml 的 mcp_servers 里添加。", muted=True, wrap=True, size=12))
-            return
-        for name, kind, target in rows:
-            box = card()
-            inner = QVBoxLayout(box)
-            inner.setContentsMargins(10, 8, 10, 8)
-            inner.setSpacing(4)
-            head = QHBoxLayout()
-            head.setSpacing(6)
-            head.addWidget(row_label(name))
-            head.addStretch()
-            head.addWidget(row_label(kind, muted=True, size=11))
-            inner.addLayout(head)
-            inner.addWidget(row_label(state.get(name, "本轮未连接"), muted=True, wrap=True, size=11))
-            detail = row_label(target, muted=True, wrap=True, size=11)
-            detail.setToolTip(target)
-            inner.addWidget(detail)
-            self.insert(layout, box)
-
-    def _build_hooks(self, layout):
-        engine = getattr(self.app_window, "hook_engine", None)
-        rules = list(getattr(engine, "rules", [])) if engine is not None else []
-        if not rules:
-            self.insert(layout, row_label("未加载生命周期 Hook。", muted=True, wrap=True, size=12))
-            self.insert(layout, row_label("复制 .codepulse/hooks.yaml.example 为 hooks.yaml 后重启生效。", muted=True, wrap=True, size=12))
-            return
-        for rule in rules:
-            box = card()
-            inner = QVBoxLayout(box)
-            inner.setContentsMargins(10, 8, 10, 8)
-            inner.setSpacing(4)
-            head = QHBoxLayout()
-            head.setSpacing(6)
-            head.addWidget(row_label(rule.name or rule.event.value))
-            head.addStretch()
-            head.addWidget(row_label(rule.action.type, muted=True, size=11))
-            inner.addLayout(head)
-            flags = " ".join(
-                flag for flag, on in (("[once]", rule.only_once), ("[async]", rule.is_async), ("[reject]", rule.reject)) if on
-            )
-            inner.addWidget(row_label(f"{rule.event.value} {flags}".strip(), muted=True, wrap=True, size=11))
-            self.insert(layout, box)
-        sources = list(getattr(engine, "sources", []))
-        if sources:
-            self.insert(layout, row_label("来源：" + "、".join(str(item) for item in sources), muted=True, wrap=True, size=11))
-
-    def _build_rewind(self, layout):
-        history = getattr(self.app_window, "file_history", None)
-        snapshots = list(getattr(history, "snapshots", [])) if history is not None else []
-        if not snapshots:
-            self.insert(layout, row_label("还没有检查点。", muted=True, wrap=True, size=12))
-            self.insert(layout, row_label("每轮用户消息前会自动创建，工具改过的文件可以在这里回滚。", muted=True, wrap=True, size=12))
-            return
-        for index, snapshot in reversed(list(enumerate(snapshots))):
-            box = card()
-            inner = QVBoxLayout(box)
-            inner.setContentsMargins(10, 8, 10, 8)
-            inner.setSpacing(4)
-            head = QHBoxLayout()
-            head.setSpacing(6)
-            head.addWidget(row_label(f"#{index}"))
-            head.addStretch()
-            files = len(snapshot.backups)
-            head.addWidget(row_label(f"{files} 个文件", muted=True, size=11))
-            inner.addLayout(head)
-            inner.addWidget(row_label(snapshot.label or "（空）", muted=True, wrap=True, size=11))
-            row = QHBoxLayout()
-            row.addStretch()
-            row.addWidget(mini_button("回滚", lambda _=False, at=index: self.actions.rewind(str(at))))
-            inner.addLayout(row)
-            self.insert(layout, box)
-
-
-# ── 上下文与用量仪表 ──────────────────────────────────────────
-
 def compaction_threshold(window_tokens: int) -> int:
     """Where auto compaction kicks in, same formula the agent uses."""
     window_tokens = max(1, int(window_tokens))
@@ -864,16 +403,23 @@ class ContextRing(QWidget):
         glyphs = metrics.tightBoundingRect(text)
         return baseline + (glyphs.top() + glyphs.bottom()) / 2 - line_box_centre
 
-    def _numbers(self):
-        used = self.app_window.conversation.estimate_tokens()
+    def _numbers(self, used=None):
+        if used is None:
+            used = self.app_window.conversation.estimate_tokens()
         total = int(getattr(self.app_window, "context_window", 200_000))
         cache = getattr(self.app_window, "cache_read_tokens", 0)
         incoming = getattr(self.app_window, "total_input_tokens", 0)
         hit = round(cache / (incoming + cache) * 100) if (incoming + cache) else 0
         return used, total, compaction_threshold(total), hit
 
-    def refresh(self):
-        self.used, self.window_tokens, self.threshold, self.hit = self._numbers()
+    def refresh(self, *, used=None):
+        self.used, self.window_tokens, self.threshold, self.hit = self._numbers(used)
+        conversation = self.app_window.conversation
+        history = getattr(conversation, "history", None)
+        self.conversation_signature = (
+            id(history), len(history), id(history[-1]) if history else None,
+            getattr(conversation, "_anchor_input_tokens", None), getattr(conversation, "_anchor_chars", 0)
+        ) if history is not None else None
         self.setToolTip("")  # Only the custom tooltip should appear on hover.
         self.setAccessibleName("上下文用量")
         self.setAccessibleDescription(

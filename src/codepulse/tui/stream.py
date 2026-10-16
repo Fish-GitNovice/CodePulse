@@ -4,8 +4,8 @@ consume_stream 由 app 提交为后台 asyncio task 运行；tick 由 app 的
 set_interval 驱动。两者都通过 app 对象访问状态（app.py 持有全部状态，
 这里只做"事件 → 界面"的搬运）。
 
-事件分派用 isinstance：这就是 Agent Loop 消费端的雏形——
-接入工具系统时，ToolCallComplete 分支会把事件交给工具执行器。
+事件分派用 isinstance：这是 Agent Loop 消费端的雏形——
+ToolCallComplete 分支会把事件交给工具执行器。
 """
 
 from __future__ import annotations

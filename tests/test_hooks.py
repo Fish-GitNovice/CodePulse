@@ -1,4 +1,4 @@
-"""：Hook 生命周期钩子与自动化。
+"""Hook 生命周期钩子与自动化。
 
 覆盖四层：权限匹配器扩展、Hook 包（加载/执行/分派）、Agent Loop 接入、TUI 接入。
 所有测试都在临时目录里跑，shell 动作用当前解释器执行脚本文件，不依赖 POSIX shell
@@ -616,7 +616,7 @@ def test_shell_action_timeout_and_reject_marker(tmp_path):
     outcome = asyncio.run(executor.run(slow, {}, blocking=False))
     assert not outcome.blocked and "timed out" in outcome.error
 
-    #  reject: true：动作输出即拒绝原因。
+    # reject: true：动作输出即拒绝原因。
     reject = Rule("reject", Event.PRE_TOOL_USE, Action("shell", shell=ShellAction(script(tmp_path, 'import sys\nprint("nope", file=sys.stderr)\n', "reject.py"))), reject=True)
     outcome = asyncio.run(executor.run(reject, {}, blocking=True))
     assert outcome.blocked and outcome.reason == "nope"

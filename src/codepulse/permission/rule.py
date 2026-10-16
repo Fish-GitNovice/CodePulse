@@ -1,6 +1,6 @@
 """YAML allow/deny rules with layer and same-layer precedence.
 
-起，规则串支持显式匹配类型前缀（`=` 精确 / `~` 正则 / `!` 反向），
+规则串支持显式匹配类型前缀（`=` 精确 / `~` 正则 / `!` 反向），
 不带前缀仍是 glob 语义；解析与匹配统一走 permission.matcher，
 Hook 条件表达式复用同一套实现。
 """

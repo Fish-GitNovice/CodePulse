@@ -1,4 +1,4 @@
-"""Dark workspace chrome matching the supplied reference."""
+"""Shared workspace chrome matching the supplied reference in every theme."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -12,7 +12,7 @@ from . import desktop_typography as typography
 
 
 class ReferenceChrome:
-    """深色档专属的几件 chrome：状态灯、停止、执行条、账号行、待处理胶囊。
+    """各主题共用状态灯、停止和执行条；账号行仍保留原有主题行为。
 
     这里**只留仍然可达**的控件。原先还有四块——侧栏导航行（`nav`）、会话筛选
     （`filters`）、分组工具行（`grouping`）、置顶开关（`pins`）——它们在
@@ -37,24 +37,25 @@ class ReferenceChrome:
         self.state = QLabel()
         self.state.setObjectName("referenceState")
         self.state.setFixedHeight(24)
-        self.state.setStyleSheet("color:#e6c64c; background:rgba(98,74,13,120); border:1px solid #a18125; border-radius:12px; padding:3px 8px; font-size:12px;")
         self._header.insertWidget(6, self.state)
         self.stop = self.button("■  停止", w.stop, "停止当前回复")
         self._header.insertWidget(self._header.indexOf(w.more_button), self.stop)
         # 原来这里还有一个「文件夹 / 终端 / 面板」的图标胶囊，用户要求去掉：
         # 顶栏右侧现在只保留「● 状态 + ■ 停止 + − □ ×」。
-        # 三个功能仍可达——项目文件走侧栏「项目文件」，任务记录走 chip 与执行条的 ›，
-        # 打开项目文件夹走项目菜单。别再自动加回来。
+        # 待处理胶囊及其右侧面板也已按用户要求移除，别再加回入口。
         self.execution = QWidget()
+        self.execution.setObjectName("executionBar")
         self.execution.setFixedHeight(30)
-        self.execution.setStyleSheet("background:rgba(9,15,34,205);")
+        self.execution.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         row = QHBoxLayout(self.execution)
-        row.setContentsMargins(16, 0, 14, 0)
+        row.setContentsMargins(12, 2, 14, 2)
         self.execution_text = QLabel()
-        self.execution_text.setStyleSheet("color:#c0bfd4; font-size:12px;")
+        self.execution_text.setObjectName("executionStatus")
+        self.execution_text.setFixedHeight(24)
         row.addWidget(self.execution_text)
         row.addStretch()
-        row.addWidget(self.button("›", lambda: self.show_dock("tasks"), "查看任务记录"))
+        row.addWidget(w.pinned_summary.toggle)
+        w.pinned_summary.toggle.show()
         w.right_column.layout().insertWidget(1, self.execution)
         # 侧栏顶部原本在这里插一排 macOS 红黄绿交通灯（#ff6058/#ffca2f/#2bc93b）。
         # 用户要求去掉：它们不是本窗口的控件形态（窗口用右侧的 − □ ×），
@@ -76,10 +77,7 @@ class ReferenceChrome:
         profile.addWidget(self.project_name)
         w.side.layout().addWidget(self.profile)
         w.sessions_box.setMouseTracking(True)
-        self.chip = self.button("⌁  待处理 0 项  ›", lambda: self.show_dock("tasks"), "查看待处理任务")
-        self.chip.setParent(w.main_panel)
-        self.chip.setStyleSheet("color:#d5dfed; background:rgba(12,27,47,215); border:1px solid #334762; border-radius:15px; padding:6px 12px; font-size:12px;")
-        self.widgets = (self.state, self.stop, self.execution, self.profile, self.chip)
+        self.widgets = (self.state, self.stop, self.execution, self.profile)
         self._timer = QTimer(w)
         self._timer.setInterval(600)
         self._timer.timeout.connect(self.sync)
@@ -101,21 +99,23 @@ class ReferenceChrome:
     def apply(self):
         w = self.w
         self.active = theme.is_dark()
-        for widget in self.widgets:
-            widget.setVisible(self.active)
-        # 深色档要藏起来的：分享 / Spark / ⋯（⋯ 原有的重命名·导出已并入侧栏 ⋯ 与
-        # 会话右键菜单）。`window_controls` 反过来——深色档**必须露出来**：窗口是无边框的，
-        # 原先把 − □ × 一起藏掉，深色档下屏幕上根本没有任何关闭入口。
-        for widget in (w.share_button, w.spark_badge, w.more_button, w.projects_scroll, w.projects_heading, w.sessions_heading):
+        for widget in (self.state, self.stop, self.execution):
+            widget.show()
+        self.profile.setVisible(self.active)
+        # 新版顶部结构与主题无关，原有操作仍可从侧栏菜单和输入栏进入。
+        for widget in (w.share_button, w.spark_badge, w.more_button):
+            widget.hide()
+        for widget in (w.projects_scroll, w.projects_heading, w.sessions_heading):
             widget.setVisible(not self.active)
         w.window_controls.setVisible(True)
+        self._style_topbar()
         self._style_window_buttons()
         if self._agent_badge:
             self._agent_badge.setVisible(not self.active)
-        w.crumb_dot.setVisible(not self.active)
+        w.crumb_dot.hide()
         separators = w.topbar.findChildren(QLabel, "crumbSep")
         if len(separators) > 1:
-            separators[-1].setVisible(not self.active)
+            separators[-1].hide()
         for i in range(self._project_row.count()):
             widget = self._project_row.itemAt(i).widget()
             if widget:
@@ -136,9 +136,7 @@ class ReferenceChrome:
             w.sessions_box.setStyleSheet("QListWidget { background:transparent; border:0; padding:0; } QListWidget::item { margin:0; padding:0; border:0; }")
             w.side.layout().setContentsMargins(18, 10, 12, 12)
             w.status.setAlignment(Qt.AlignmentFlag.AlignLeft)
-            self._timer.start()
         else:
-            self._timer.stop()
             # 只刷本窗口的子树，别用 `refresh_widgets()`（无参 = `QApplication.allWidgets()`）。
             # `apply()` 会在 `__init__` 里被调一次，那时窗口还没构造完，而 allWidgets()
             # 会把**进程里所有**窗口（含之前用例遗留、C++ 已析构的）一起遍历——
@@ -150,9 +148,7 @@ class ReferenceChrome:
             w.sessions_box.setStyleSheet("")
             w.side.layout().setContentsMargins(13, 12, 13, 16)
             w.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self._brand_row.removeWidget(w.side_toggle)
-            self._header.insertWidget(0, w.side_toggle)
-            w.side_toggle.setText("☰")
+        self._timer.start()
         self.sync()
         navigation = getattr(w, "sidebar_navigation", None)
         if navigation is not None:
@@ -160,32 +156,45 @@ class ReferenceChrome:
         w._refresh_sessions()
         QTimer.singleShot(0, w, w._layout_stage)
 
-    def _style_window_buttons(self):
-        """顶栏右侧的 − □ ×：深色档要换一套颜色。
+    def _style_topbar(self):
+        """尺寸与边框形态共用，只按实际生效的主题选色。"""
+        dark = theme.is_dark()
+        ink, fill, edge = (("#e6c64c", "rgba(98,74,13,120)", "#a18125") if dark else
+                           ("#80640b", "rgba(250,240,199,200)", "#b59b48"))
+        self.state.setStyleSheet(
+            f"color:{ink}; background:{fill}; border:1px solid {edge}; "
+            "border-radius:12px; padding:3px 8px; font-size:12px;")
+        ink, fill, edge, hover = (("#e6eaf5", "rgba(15,31,51,180)", "#38495f", "rgba(54,75,99,210)") if dark else
+                                  ("#333b44", "rgba(250,250,250,180)", "#adb5bf", "rgba(236,238,241,210)"))
+        self.stop.setStyleSheet(
+            f"QPushButton {{ color:{ink}; background:{fill}; border:1px solid {edge}; "
+            "border-radius:10px; padding:4px 8px; font-size:12px; } "
+            f"QPushButton:hover {{ background:{hover}; }}")
+        self.execution.setStyleSheet(
+            "QWidget#executionBar { background:rgba(9,15,34,205); border:none; }" if dark else
+            "QWidget#executionBar { background:rgba(244,247,252,205); border:none; }")
+        ink, fill, edge = (("#c0bfd4", "rgba(255,255,255,14)", "rgba(157,173,204,38)") if dark else
+                           ("#526171", "rgba(255,255,255,155)", "rgba(150,170,194,80)"))
+        self.execution_text.setStyleSheet(
+            f"QLabel#executionStatus {{ color:{ink}; background:{fill}; border:1px solid {edge}; "
+            "border-radius:9px; padding:0 8px; font-size:12px; }")
 
-        浅色档的 QSS 是 `color:#4c5560`（深灰），压在深色顶栏上等于隐形，所以这里按主题
-        取墨色重写一份；切回浅色档时清空，让全局 QSS 接管（`refresh_widgets()` 只管
-        样式表、且只认 `_codepulseThemeStyle`，而这三个按钮的样式来自全局 QSS）。
-        """
+    def _style_window_buttons(self):
+        """所有主题使用相同的窗口按钮形态，墨色和悬停底随主题变化。"""
         w = self.w
-        if not self.active:
-            for button in (w.min_button, w.max_button, w.close_button):
-                button.setStyleSheet("")
-            return
         ink = theme.color(typography.INK).name()
+        hover_fill = "rgba(74,94,125,100)" if theme.is_dark() else "rgba(150,166,184,100)"
         for button, name, size in ((w.min_button, "windowButton", 18),
                                    (w.max_button, "windowButton", 18),
                                    (w.close_button, "closeButton", 20)):
             hover = ("QPushButton#closeButton:hover { color:white; background:rgba(204,85,95,205); }"
                      if name == "closeButton" else
-                     "QPushButton#windowButton:hover { background:rgba(74,94,125,100); }")
+                     f"QPushButton#windowButton:hover {{ background:{hover_fill}; }}")
             button.setStyleSheet(
                 f"QPushButton#{name} {{ color:{ink}; background:transparent; border:none; "
                 f"border-radius:8px; padding:0; font-size:{size}px; }}" + hover)
 
     def sync(self):
-        if not self.active:
-            return
         w = self.w
         if w.side.isHidden():
             if self._header.indexOf(w.side_toggle) < 0:
@@ -198,23 +207,13 @@ class ReferenceChrome:
         w.side_toggle.setText("◫")
         w.side_toggle.show()
         waiting = bool(w.busy and (w._pending_prompt is not None or w._input_locked or "等待" in w._turn_stage))
-        self.state.setText("●  仍在等待" if waiting else "●  运行中" if w.busy else "●  已完成" if w.showing_chat else "●  就绪")
-        self.execution_text.setText("⌁  "+("正在执行" if w.busy else "等待开始" if not w.showing_chat else "已完成"))
+        idle = "失败" if w._last_error else "已停止" if w._stopped else "已完成" if w.showing_chat else "就绪"
+        self.state.setText("●  仍在等待" if waiting else "●  运行中" if w.busy else "●  " + idle)
+        execution = "请求失败" if w._last_error else "已停止" if w._stopped else "已完成" if w.showing_chat else "等待开始"
+        self.execution_text.setText("⌁  "+("正在执行" if w.busy else execution))
         self.stop.setEnabled(w.busy)
         self.project_name.setText(w.selected_project.name if w.selected_project else "普通聊天")
-        manager = getattr(w, "task_manager", None)
-        tasks = manager.list() if manager else []
-        pending = sum(getattr(t.status, "value", "") in {"running", "pending"} for t in tasks)+int(w._pending_prompt is not None)
-        self.chip.setText(f"⌁  待处理 {pending} 项  ›")
-        self.chip.adjustSize()
-        self.chip.move(max(0, w.main_panel.width()-self.chip.width()-12), 12)
-        self.chip.raise_()
         snapshot = (w.busy, w._input_locked, w._pending_prompt is not None, w._last_error, w.session_id, w.project)
         if snapshot != self._snapshot:
             self._snapshot = snapshot
             w._refresh_sessions()
-
-    def show_dock(self, view):
-        if self.w.files_panel.isHidden():
-            self.w._toggle_files()
-        self.w.dock.show_view(view)

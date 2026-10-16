@@ -4,6 +4,14 @@
 审计方法：逐个读取组件构建代码 + 追踪信号连接 + 静态扫描窗口属性引用 + 运行时探针验证。
 结论口径：**组件是否具备"触发 → 数据来源 → 状态流转 → 结果反馈"的完整闭环**。
 
+> **界面更新（2026-10-15）：右侧面板已移除。**
+> 用户要求删除「⌁ 待处理 N 项 ›」及其打开的整块右侧面板。现已移除该胶囊、
+> 执行条的任务跳转箭头、侧栏更多菜单的「项目文件 / 任务记录」，以及文件、任务、
+> 技能、角色、服务、钩子、回滚七个视图、面板控件与刷新链路。
+> 后台任务运行时、斜杠命令、附件预览与对话内的变更查看和撤销继续保留。
+> 下文保留原始审计与修复历史；相关组件的当前状态以本段及更新后的清单为准，
+> 原始行号、组件计数和测试数量不代表当前版本。
+
 > **状态：已全部修复（2026-10-13）**
 > 本报告列出的 5 项缺陷与 4 组死代码已全部落地修复，回归测试见
 > `tests/test_ui_audit_fixes.py`（9 项）与更新后的 `tests/test_desktop_glass.py`。
@@ -109,7 +117,7 @@
 - **连带后果**：
   - `_show_chat_nav()`（`desktop_glass.py:4425`）**彻底不可达** —— 它只挂在 `nav_chat` 与 `reference.nav` 的「▢ 聊天」上，两者都被隐藏。
   - `_toggle_plan_mode` 里 `nav_plan.setProperty("navSelected", ...)` 与 `nav_chat/nav_files` 的 `navSelected` 翻转（`_toggle_files` / `_show_chat_nav` 内）全是**对不可见控件做的无用功**。
-- **建议**：删除这 5 个控件及其属性翻转代码；`_show_chat_nav` 一并删除。计划模式与文件面板的入口已在「添加菜单」与 dock 标签页里，功能不受影响。
+- **当时建议**：删除这 5 个控件及其属性翻转代码；`_show_chat_nav` 一并删除。计划模式由「添加菜单」承载；文件面板当时由 dock 标签页承载，现已整体移除（见顶部更新）。
 
 ### 3.2 输入栏提示 `send_hint`（「按 Enter 发送」） ✅ 已删除
 
@@ -132,10 +140,10 @@
   | `project_menu` | `grouping` 的文件夹 | 不可达 |
   | `SessionCardDelegate` | `sessions_box` 的 delegate | 被 `SidebarNavigation.apply()` 换成 `ConversationDelegate`，不可达 |
   | `_refresh_sessions` 的 340-361 行整段 | — | 死分支（见缺陷 3） |
-- **仍然可见且有效的深色档控件**（保留）：`state`（● 状态）、`stop`（■ 停止）、`execution`（执行条 + ›）、`profile`（M 头像）、`chip`（⌁ 待处理 N 项 ›）。
+- **当前保留的深色档控件**：`state`（● 状态）、`stop`（■ 停止）、`execution`（执行状态文字）、`profile`（M 头像）。`chip`（⌁ 待处理 N 项 ›）与执行条的跳转箭头已于 2026-10-15 移除。
 - **建议**：确认深色档侧栏的最终形态后二选一 —— ① 删除这四块 + `SidebarNavigation.apply()` 里的隐藏循环 + `_refresh_sessions` 的死分支（约 200 行）；② 恢复显示，并顺带修缺陷 2、缺陷 3。
 
-### 3.4 dock 的 ⟳ 刷新按钮在「文件」页无效 ✅ 已修复
+### 3.4 dock 的 ⟳ 刷新按钮在「文件」页无效 ✅ 历史修复，面板现已移除
 
 - **位置**：`desktop_panels.py:200`（按钮）→ `desktop_panels.py:261-263`（`refresh()` 对 `current == "files"` 直接 `return`）。
 - **现象**：停在「文件」标签时点 ⟳ 没有任何反应；其余 6 个标签正常重建。
@@ -161,7 +169,7 @@
 | 8 | `window_controls` − □ × | 最小化 / 最大化 / 关闭 | ✅ | `showMinimized` / `toggle_maximized` / `close`；`closeEvent` 会等 worker 落盘 |
 | 9 | `ReferenceChrome.state` ● 状态 | 显示运行状态 | ⚠️ 展示 | `sync()` 600ms 轮询 `busy` / `_pending_prompt` / `_input_locked` / `_turn_stage` → 文案切换；不可点击 |
 | 10 | `ReferenceChrome.stop` ■ 停止 | 停止当前回合 | ✅ | `w.stop` → `_cancel_requested.set()` + `task.cancel()` + 关掉授权框 |
-| 11 | `ReferenceChrome.execution` 执行条 + › | 显示阶段 + 打开任务面板 | ✅ | `sync()` 写文案；`›` → `show_dock("tasks")` |
+| 11 | `ReferenceChrome.execution` 执行条 | 显示执行状态 | ⚠️ 展示 | `sync()` 写文案；任务面板跳转箭头已移除 |
 | 12 | ~~`ReferenceChrome.nav`~~ | 聊天 / 需求处理 / 更多 | 💀 已删除 | 整块随 `ReferenceChrome` 死代码清理移除 |
 | 13 | ~~`ReferenceChrome.filters`~~ | 全部 / 运行中 / 需处理 | 💀 已删除 | 同上；`set_filter` 一并移除 |
 | 14 | ~~`ReferenceChrome.grouping`~~ | 分组 / 删除 / 项目 / 更多 | 💀 已删除 | 同上；`toggle_grouping` / `delete_current` / `project_menu` / `more` 一并移除 |
@@ -175,7 +183,7 @@
 | 17 | `search` ⌕（`SidebarNavigation.search`） | 展开 / 收起搜索框 | ✅ | `toggle_search` → `session_search.setVisible` + 聚焦 / 清空 |
 | 18 | `session_search` | 按标题 / session_id 过滤 | ✅ | `textChanged` → `_filter_sessions` → `session_query` → `_refresh_sessions` 逐条比对 |
 | 19 | `new_button` 新聊天 | 开新会话 | ✅ | `SidebarNavigation.new_chat` → 先 `session_controller.save()` → `new_chat()` → `create_empty()` → `visit_session` → `_refresh_sessions`。快捷键 `Ctrl+N` 同源 |
-| 20 | ~~`nav_chat` / `nav_files` / `nav_goal` / `nav_plan` / `nav_feedback`~~ | 聊天 / 项目文件 / 任务目标 / 计划模式 / 反馈 | 💀 已删除 | 五个按钮及 `_show_chat_nav` 与 `navSelected` 属性翻转全部移除；入口改由「添加菜单」与 dock 标签页承担 |
+| 20 | ~~`nav_chat` / `nav_files` / `nav_goal` / `nav_plan` / `nav_feedback`~~ | 聊天 / 项目文件 / 任务目标 / 计划模式 / 反馈 | 💀 已删除 | 五个按钮及 `_show_chat_nav` 与 `navSelected` 属性翻转全部移除；目标、计划与反馈由「添加菜单」承载，文件 dock 已移除 |
 | 21 | `projects_heading` 项目 | 分组标题 | ⚠️ 展示 | 静态 |
 | 22 | `workspace_add` ＋ | 添加项目目录 | ✅ | `change_project` → `QFileDialog.getExistingDirectory` → `_set_project(path, opened=True)` → 重载配置 / 偏好 / 重建模型下拉 |
 | 23 | `projects_scroll` + `ProjectButton` | 项目列表，点击展开该项目的会话 | ✅ | `SidebarNavigation.refresh_projects` 重建；`select_project` → 同项目则折叠展开（`expanded`），异项目则 `_set_project`；`ProjectButton.paintEvent` 画文件夹图标与 `⌄ / ›` 展开箭头；`toggle_all` 在 5 条上限外提供「展开显示 / 收起」 |
@@ -184,8 +192,8 @@
 | 26 | footer 「设置」 | 打开设置 | ✅ | `open_settings` → `QTimer.singleShot(0, _open_settings_now)` 避免嵌套事件循环；内嵌到 `main_stack`，再点一次关闭 |
 | 27 | footer 版本标签 | 显示版本号 | ⚠️ 展示 | `v{__version__}` |
 | 28 | `ReferenceChrome.profile` M 头像 | 打开设置 | ✅（深色档） | `open_settings`；`profile_name` / `project_name` 为展示，`project_name` 由 `sync()` 更新 |
-| 29 | `ReferenceChrome.chip` ⌁ 待处理 N 项 › | 显示待处理数 + 打开任务面板 | ✅（深色档） | `sync()` 从 `task_manager.list()` 统计 `running/pending` + `_pending_prompt`；点击 → `show_dock("tasks")` |
-| 30 | `SidebarNavigation.more` ⋯ | 重命名 / 导出 / 删除当前会话 + 项目文件 / 任务记录 / 任务目标 / 计划模式 / 反馈 / 设置 | ✅ | `open_menu` → `_topbar_menu`；**已补入会话级动作**，成为深色档下唯一可达的会话操作入口 |
+| 29 | ~~`ReferenceChrome.chip` ⌁ 待处理 N 项 ›~~ | 显示待处理数 + 打开任务面板 | 💀 已删除 | 胶囊、待处理数量轮询与 `show_dock` 跳转已随右侧面板移除 |
+| 30 | `SidebarNavigation.more` ⋯ | 重命名 / 导出 / 删除当前会话 + 任务目标 / 计划模式 / 反馈 / 设置 | ✅ | `open_menu` → `_topbar_menu`；会话级动作保留，「项目文件 / 任务记录」入口已移除 |
 | 31 | `NavigationSplitter` 拖拽手柄 | 拖拽调整侧栏宽度 | ✅ | `NavigationHandle` 光标 + tooltip；`splitterMoved` → `_remember_ratio` 存 `QSettings["sidebar_ratio"]`；约束 20%–40%（`apply_ratio`） |
 
 ### 4.3 Composer 区（构建于 `desktop_glass.py:1808-1971`）
@@ -223,20 +231,23 @@
 | 55 | 恢复条「重试 / 继续任务」 | 失败或停止后续跑 | ✅ | `_offer_recovery` → `_recover_turn(continuation)`；「重试」只在非 stopped 时出现 |
 | 56 | 文本右键菜单（`TextContextPopup`） | 复制 / 全选 | ✅ | `ChatTextBrowser/ChatPlainTextEdit/ChatLineEdit.contextMenuEvent` |
 
-### 4.5 右侧 Dock（`desktop_panels.DockController`）
+### 4.5 原右侧 Dock（已于 2026-10-15 整体移除）
+
+`DockController`、文件树、七个视图及其专属动作、样式和入口已删除。下表记录原组件的
+去向；运行时能力继续通过现有工具与斜杠命令提供。
 
 | # | 组件 | 期望功能 | 完成度 | 触发 → 数据来源 → 状态流转 → 结果反馈 |
 | --- | --- | --- | --- | --- |
-| 57 | dock 头部 ⟳ | 刷新当前页 | ✅ | `refresh()` 在 files 页调用 `_populate_files()` 重设根路径并重定位 root index，其余标签重建 |
-| 58 | dock 头部 × | 关闭面板 | ✅ | `toggle_files` |
-| 59 | 标签 文件 / 任务 / 技能 / 角色 / 服务 / 钩子 / 回滚 | 切换视图 | ✅ | `show_view(key)` → `setCurrentIndex` + 非 files 时 `refresh()` |
-| 60 | 文件树 | 浏览项目文件 | ✅ | `QFileSystemModel` + `ProjectFiles` 过滤 `.venv/.git/__pycache__/.pytest_cache/dist`；双击 → `open_file` → `_open_file`（图片走 `_preview_image`，文本 ≤1MB 走只读预览） |
-| 61 | 任务页 | 后台子 Agent 任务 | ✅ | 数据 `task_manager.list()`；`running` 时「停止」→ `cancel_background_task` → `run_coroutine_threadsafe(manager.stop())`；「详情」→ `show_task_detail` |
-| 62 | 技能页 | Skill 目录 + 激活态 | ✅ | 数据 `skills_catalog.list()` / `active_skills.names()`；「填入输入框」→ `insert_prompt(f"/{name} ")`；「清除」→ `clear_active_skills` |
-| 63 | 角色页 | 子 Agent 角色目录 | ✅ | 数据 `subagent_catalog.list()`；「委派」→ `insert_prompt("请用 <角色> 角色：\n")` |
-| 64 | 服务页 | MCP 服务清单 | ⚠️ 只读 | 数据 `configured_mcp_servers(project)` + `mcp_summary`；增删需走 `/mcp add|remove`（无 UI 入口） |
-| 65 | 钩子页 | Hook 规则清单 | ⚠️ 只读 | 数据 `hook_engine.rules` / `.sources`；无编辑入口 |
-| 66 | 回滚页 | 检查点清单 | ✅ | 数据 `file_history.snapshots`；「回滚」→ `rewind(str(index))` → `_rewind_command`（带确认，同时回退代码与对话） |
+| 57 | ~~dock 头部 ⟳~~ | 刷新当前页 | 💀 已删除 | 刷新动作及其回调移除 |
+| 58 | ~~dock 头部 ×~~ | 关闭面板 | 💀 已删除 | 面板开关移除 |
+| 59 | ~~七个视图标签~~ | 切换视图 | 💀 已删除 | 标签、堆叠页与视图切换移除 |
+| 60 | ~~文件树~~ | 浏览项目文件 | 💀 已删除 | 专属文件模型与预览入口移除；附件预览保留 |
+| 61 | ~~任务页~~ | 后台子 Agent 任务 | 💀 已删除 | 后台任务执行及 `/tasks`、`/task info\|cancel` 保留 |
+| 62 | ~~技能页~~ | Skill 目录 + 激活态 | 💀 已删除 | Skill 加载、工具与 `/skill` 保留 |
+| 63 | ~~角色页~~ | 子 Agent 角色目录 | 💀 已删除 | 角色与 `/agents` 保留 |
+| 64 | ~~服务页~~ | MCP 服务清单 | 💀 已删除 | MCP 连接与 `/mcp` 保留 |
+| 65 | ~~钩子页~~ | Hook 规则清单 | 💀 已删除 | Hook 执行与 `/hooks` 保留 |
+| 66 | ~~回滚页~~ | 检查点清单 | 💀 已删除 | `/rewind` 与对话内变更卡的查看、撤销保留 |
 
 ### 4.6 对话框与弹层
 
@@ -249,7 +260,7 @@
 | 71 | 设置 · 搜索 | 按关键词过滤分类 | ✅ | `filter_categories` 关键词表命中则切页，无命中切到「没有匹配的设置」页 |
 | 72 | 团队窗口（`_show_teams`） | 队员列表 / 进度 / 停止 | ✅ | `/teams` → `QTimer.singleShot(0, _show_teams)`；`QTimer` 按 `TEAM_POLL_SECONDS` 轮询 `team_manager.list()`；「优雅退出」→ 邮箱 shutdown_request，「终止」→ `team_runtime.stop_member` |
 | 73 | 工具授权框（`_show_permission`） | 工具调用授权 | ✅ | `PermissionNeeded` → `_show_permission`；结果经 `loop.call_soon_threadsafe` 回填 future；`stop()` 会自动 reject |
-| 74 | 图片 / 文件预览 | 预览附件与项目文件 | ✅ | `preview_image` / `_preview_image` / `_open_file`；12MB 图片上限、1MB 文本上限 |
+| 74 | 图片 / 文件预览 | 预览附件 | ✅ | 附件预览保留；原文件树的 `_open_file` 入口已随右侧面板移除 |
 | 75 | `WallpaperEditor` | 壁纸裁剪 | ✅ | 滑块缩放 + 画布拖拽；`changed` 回写滑块与百分比 |
 | 76 | `GlassAddPopup` / `GlassSessionPopup` / `GlassChoicePopup` | 添加菜单 / 会话菜单 / 选择器弹层 | ✅ | 键盘上下 / Home / End / Esc 导航；`choose()` 关闭并回调 |
 | 77 | `_ask_text` / `_confirm` / `_ask_session_title` | 通用输入 / 确认框 | ✅ | 模态 `exec()`，返回文本或 None |
@@ -298,7 +309,7 @@
 
 ## 六、完整性复核：「是否还有画得出来却点不动的控件」
 
-上面的审计靠**读代码**分类，容易漏。补一道**运行时**核对（守卫 `tests/test_ui_completeness.py`）：
+上面的审计靠**读代码**分类，容易漏。补一道**运行时**核对（守卫 `tests/test_ui_completeness.py`）。以下数量为面板移除前的历史记录：
 造一个真实窗口，枚举所有可交互控件（`QAbstractButton` / `QComboBox` / `QLineEdit` /
 `QAbstractSlider` / `QAbstractSpinBox`），用 `receivers("2信号(参数)")` 数每个控件挂了几个处理器。
 
@@ -308,7 +319,7 @@
 | 场景 | 可交互控件 | 零处理器 |
 | --- | --- | --- |
 | 主窗口 | 69 | **0** |
-| + dock（文件/任务/技能/角色/服务/钩子/回滚） | 69 | **0** |
+| + 原 dock（文件/任务/技能/角色/服务/钩子/回滚，现已删除） | 69 | **0** |
 | + 设置窗 | 128 | 13 |
 | + 消息区（多步回合 + 工具过程 + 代码块） | 147 | 13 |
 | + 变更汇总卡 + 恢复条 | 151 | 13 |

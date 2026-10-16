@@ -1,4 +1,4 @@
-"""：Git Worktree 并行隔离。
+"""Git Worktree 并行隔离。
 
 覆盖六层：slug 校验、会话持久化、git 判定、Worktree 全生命周期、工具层 explicit
 cwd、以及 SubAgent 的 isolation:worktree 集成。

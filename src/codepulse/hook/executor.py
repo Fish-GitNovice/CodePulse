@@ -209,7 +209,7 @@ class Executor:
         feed_task.cancel()
         await asyncio.gather(feed_task, return_exceptions=True)
         out, err = stdout, stderr
-        # 拦截信号： `exit 2`，`reject: true`（动作输出即原因）。
+        # 拦截信号：`exit 2`（stderr 作为原因）或 `reject: true`（动作输出作为原因）。
         if blocking and (code == 2 or (reject and code == 0)):
             return ExecutionResult(blocked=True, reason=_tail(err or out))
         if code == 0:

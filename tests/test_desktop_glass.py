@@ -7,14 +7,15 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
-from PySide6.QtGui import QColor, QContextMenuEvent, QPixmap, QTextCursor
+from PySide6.QtCore import QDateTime, QEvent, QPoint, Qt, QTimer
+from PySide6.QtGui import QColor, QContextMenuEvent, QFontMetricsF, QPixmap, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit, QVBoxLayout
 
 from codepulse import desktop_glass, desktop_loop
 from codepulse import desktop_typography as typography
 from codepulse.desktop_chat import ChatLineEdit, TextContextPopup, show_text_context_popup
+from codepulse.desktop_glass import CAPABILITY_PULSE_MS
 from codepulse.conversation import Conversation
 from codepulse.hook import DispatchResult, Event as HookEvent
 from codepulse.sessions import load_session, save_session
@@ -398,7 +399,7 @@ def test_recent_list_is_global_while_storage_stays_per_project(window, tmp_path)
 
 
 def test_sidebar_navigation(window):
-    """侧栏导航：文件面板与计划模式都从**真实可达**的入口走。
+    """侧栏只保留可达的聊天导航和计划模式。
 
     原来这排导航按钮（聊天 / 项目文件 / 计划模式 …）建好即隐藏、之后永不显示，
     已整块删除（连同只挂在它们上面的 `_show_chat_nav`）。这里改成直接驱动窗口方法，
@@ -408,10 +409,6 @@ def test_sidebar_navigation(window):
         assert not hasattr(window, name), f"{name} 是死代码，别再加回来"
     assert not hasattr(window, "_show_chat_nav")
 
-    window._toggle_files()
-    assert window.files_panel.isVisible()
-    window._toggle_files()
-    assert not window.files_panel.isVisible()
     window._toggle_plan_mode()
     assert window.plan_mode
     assert not window.permission_menu.isEnabled()
@@ -816,17 +813,16 @@ def test_composer_stays_centered_after_sidebar_drag(window, sidebar_ratio, chat)
     """
     window.resize(1660, 960)
     window._set_chat_mode(chat)
-    window._toggle_files()
     QApplication.processEvents()
     splitter = window.navigation_splitter
     splitter.moveSplitter(round(window.width()*sidebar_ratio), 1)
     QApplication.processEvents()
     QTest.qWait(40)
-    assert window.side.isVisible() and window.files_panel.isVisible()
+    assert window.side.isVisible()
     left = window.composer.mapTo(window, QPoint()).x()
     right = left + window.composer.width()
     middle_left = window.side.mapTo(window, QPoint()).x() + window.side.width()
-    middle_right = window.files_panel.mapTo(window, QPoint()).x()
+    middle_right = window.main_panel.mapTo(window, QPoint(window.main_panel.width(), 0)).x()
     stage_left = window.stage.mapTo(window, QPoint()).x()
     stage_width = window.stage.width()
     # 严格居中：两侧空白相等。
@@ -1007,21 +1003,15 @@ def test_window_backdrop_and_text_opacity(window):
         # 那是环境事实而不是功能回归。
         assert window.acrylic_enabled
     assert window.input.viewport().autoFillBackground() is False
-    window._toggle_files()
-    QApplication.processEvents()
-    assert window.files_panel.isVisible()
     assert "rgba" in window.styleSheet()
 
 
-def test_topbar_left_side_is_untouched(window):
-    """☰ 与面包屑属于顶栏**左侧**，不在「右侧动作区」实现范围内。
-
-    这条是范围守卫：左侧一旦被顺手动到（改文案、改 objectName、丢掉侧栏开关），
-    这里就会红。
-    """
+def test_topbar_breadcrumb_and_sidebar_toggle_remain_usable(window):
+    """各主题采用新版顶部布局，侧栏开关和面包屑仍可用。"""
     assert window.side_toggle.objectName() == "topBarTool"
-    assert window.side_toggle.text() == "☰"
-    assert window.side_toggle.toolTip() == "显示 / 隐藏侧栏"
+    assert window.side_toggle.text() == "◫"
+    assert window.reference_chrome._brand_row.indexOf(window.side_toggle) >= 0
+    assert window.side_toggle.toolTip() == "切换侧栏"
     assert window.crumb_project.text() == (window.project.name or str(window.project))
     assert window.crumb_project.toolTip() == str(window.project)
     assert window.chat_title.text() == "新会话"
@@ -1082,7 +1072,7 @@ def test_topbar_copy_full_text_hits_the_clipboard(window):
 def test_topbar_drops_the_three_icon_capsule(window):
     """三枚图标的胶囊（复制 / 回退 / 面板）已按用户要求移除，只保留 ⋯。
 
-    功能没丢：复制在消息悬停菜单里，回退在变更卡片上，项目文件面板在侧栏。
+    复制在消息悬停菜单里，回退在变更卡片上。
     """
     assert not hasattr(window, "topbar_group")
     assert not hasattr(window, "icon_copy")
@@ -1105,26 +1095,23 @@ def test_topbar_share_and_more_menus_list_their_actions(window):
 
 
 def test_wallpaper_panels_touch_and_navigation_is_whiter(window):
+    from codepulse import desktop_theme as theme
+
+    window.apply_theme(theme.LIGHT)
     background = QPixmap(8, 8)
     background.fill(QColor(25, 88, 155))
     window._background_pixmap = background
     window._background_cache_key = None
-    window._toggle_files()
     window.update()
     QTest.qWait(40)
     assert window.right_column.x() == window.side.x() + window.side.width()
-    dock_origin = window.files_panel.mapTo(window, QPoint())
-    main_origin = window.main_panel.mapTo(window, QPoint())
-    assert dock_origin.x() == main_origin.x() + window.main_panel.width()
     image = window.grab().toImage()
     ratio = image.devicePixelRatio()
     y = round(window.height() * .52 * ratio)
     side_edge = window.side.x() + window.side.width()
-    dock_edge = dock_origin.x()
     colors = [image.pixelColor(round(x*ratio), y) for x in
-              (side_edge-5, side_edge+5, dock_edge-5, dock_edge+5)]
+              (side_edge-5, side_edge+5, window.width()-5)]
     assert colors[0].red() > colors[1].red() + 120
-    assert colors[3].red() > colors[2].red() + 100
     assert abs(colors[1].red()-colors[2].red()) <= 2
     assert background.toImage().pixelColor(0, 0).red() == 25
 
@@ -1223,6 +1210,43 @@ def test_reference_inline_code_wraps_and_never_paints_chips_over_fences(window):
     assert len(row.body._code_cards) == 1
     assert len([button for button in row._code_buttons if not button.isHidden()]) == 1
     assert "结束。" in row.body.toPlainText()
+    row.close()
+    row.deleteLater()
+
+
+def test_inline_code_chip_is_symmetric_and_vertically_padded(window):
+    """芯片四边留白必须对称：用户明确报过"左右不对称、上下不居中"。"""
+    from dataclasses import replace
+    assert window._apply_settings(replace(window.preferences, theme="dark"),
+                                  changed_fields={"theme"})
+    from codepulse.desktop_chat import ChatMessage
+    row = ChatMessage("assistant", "", window)
+    row.append("以后如果要扩展 `AdminUser`，并在 `UserFactory` 中增加创建逻辑。\n\n")
+    row.set_width(560)
+    row.resize(560, row.sizeHint().height())
+    row.show()
+    QApplication.processEvents()
+    document = row.body.document()
+    rects = row.body.inline_code_rects()
+    assert len(rects) == len(row.body._inline_codes)
+    for (begin, end), rect in zip(row.body._inline_codes, rects):
+        cursor = QTextCursor(document)
+        cursor.setPosition(begin)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        metrics = QFontMetricsF(cursor.charFormat().font().resolve(document.defaultFont()))
+        ink = metrics.tightBoundingRect(cursor.selectedText())
+        block = document.findBlock(begin)
+        layout = block.layout()
+        origin = document.documentLayout().blockBoundingRect(block).topLeft()
+        line = layout.lineAt(0)
+        first = max(begin-block.position(), line.textStart())
+        ink_left = origin.x()+line.cursorToX(first)[0]+ink.left()
+        ink_right = ink_left+ink.width()
+        baseline = origin.y()+line.y()+line.ascent()
+        ink_top = baseline+ink.top()
+        # 左右内边距相等；上下内边距相等——这正是用户要的"对称 + 居中"。
+        assert abs((ink_left-rect.left())-(rect.right()-ink_right)) < 0.6
+        assert abs((ink_top-rect.top())-(rect.bottom()-(ink_top+ink.height()))) < 0.6
     row.close()
     row.deleteLater()
 
@@ -1326,17 +1350,17 @@ def test_window_corners_have_filled_background(window):
             assert image.pixelColor(round(x*ratio), round(y*ratio)).alpha() == 255
 
 
-def test_small_file_panel_and_restore_sidebar(window):
+def test_small_window_keeps_composer_visible_when_sidebar_is_toggled(window):
     window.resize(940, 640)
     QTest.qWait(40)
-    window._toggle_files()
+    window.side_toggle.click()
     QApplication.processEvents()
-    assert window.files_panel.isVisible()
     assert window.side.isHidden()
     assert_composer_visible(window)
-    window._toggle_files()
+    window.side_toggle.click()
     QApplication.processEvents()
     assert window.side.isVisible()
+    assert_composer_visible(window)
 
 
 def test_history_restore_and_new_chat(window):
@@ -2193,7 +2217,8 @@ def test_chat_clip_reaches_header_and_composer_edges(window):
     window._set_chat_mode(True)
     QApplication.processEvents()
     origin = window.transcript.viewport().mapTo(window, QPoint(0, 0))
-    header_end = window.topbar.mapTo(window, QPoint(0, window.topbar.height())).y()
+    execution = window.reference_chrome.execution
+    header_end = execution.mapTo(window, QPoint(0, execution.height())).y()
     assert origin.y() == header_end
     assert window.transcript.geometry().bottom()+1 == window.compose_group.geometry().top()
 
@@ -2472,8 +2497,8 @@ def test_the_reference_chrome_draws_no_window_traffic_lights(window):
                 if b.size().width() == 12 and b.size().height() == 12], "侧栏里又出现 12x12 的圆点"
 
 
-def test_dark_chrome_keeps_the_window_buttons_and_drops_the_more_menu(window):
-    """深色档顶栏右侧 =「■ 停止 + − □ ×」：工具胶囊和 ⋯ 都已被用户要求去掉。
+def test_shared_chrome_keeps_the_window_buttons_and_drops_the_more_menu(window):
+    """各主题顶栏右侧采用新版布局：停止和窗口控制始终保留。
 
     这里额外盯住一个**功能性**的点，不只是外观：窗口是无边框的（`FramelessWindowHint`），
     原先把 `window_controls` 和分享 / Spark 一起藏掉，深色档下屏幕上**没有任何关闭入口**。
@@ -2498,8 +2523,11 @@ def test_dark_chrome_keeps_the_window_buttons_and_drops_the_more_menu(window):
 
     window.apply_theme(theme.LIGHT)
     QApplication.processEvents()
-    assert window.more_button.isVisibleTo(window)
-    assert window.min_button.styleSheet() == "", "切回浅色档要清空，让全局 QSS 接管"
+    assert not window.more_button.isVisibleTo(window)
+    assert window.window_controls.isVisibleTo(window)
+    sheet = window.min_button.styleSheet().replace(" ", "")
+    assert "background:transparent" in sheet
+    assert theme.color(typography.INK).name().lower() in sheet.lower()
 
 
 def test_the_composer_is_a_white_island_in_the_dark_chrome(window):
@@ -3040,3 +3068,221 @@ def test_composer_is_strictly_horizontally_centered(window, qapp):
     left, right = gaps()
     assert abs(left - right) <= 1, f"计划模式下左{left} / 右{right} 不居中"
     window.plan_mode = False
+
+
+# ---- 顶栏底部状态线：空闲静态 / 工作彩虹脉动 ---------------------------
+
+
+def test_busy_line_idle_is_static_and_costs_nothing(window, qapp):
+    """空闲时线是静态的，且动画定时器不跑（不工作不烧 CPU）。"""
+    bar = window.topbar
+    assert not bar.is_busy()
+    assert bar._busy_spread == 0.0
+    assert not bar._timer.isActive(), "空闲时不应有动画定时器在跑"
+    assert bar._busy_target_spread == 0.0, "空闲时彩度目标应停在 0"
+
+    # 空闲态下推进时间，彩度也不应自己涨起来
+    for _ in range(30):
+        bar._on_busy_tick()
+    assert bar._busy_spread == 0.0
+
+    # 关键：**空闲态下调用 set_busy 不能启动定时器**。
+    # 仅断言 isActive() 不够——构造函数里本来就没 start 过，那个断言恒真。
+    # 这里从"干净空闲"出发显式调一次 set_busy(False)，才验得出启动条件
+    # 有没有同时看 busy。
+    bar.set_busy(False)
+    assert not bar._timer.isActive(), \
+        "空闲态下 set_busy(False) 不应启动定时器（启动条件必须同时看 busy）"
+
+    # 走完一个完整的忙→闲循环：淡出结束后必须停表
+    bar.set_busy(True)
+    assert bar._timer.isActive(), "置忙应启动定时器"
+    bar.set_busy(False)
+    # 置闲后定时器还要继续跑一会儿（淡出需要计时），这是设计如此
+    for _ in range(200):
+        bar._on_busy_tick()
+    assert bar._busy_spread == 0.0
+    assert not bar._timer.isActive(), "淡回静态线后必须停表"
+
+    # 停表后再置一次空闲：不应被重新拉起
+    bar.set_busy(False)
+    assert not bar._timer.isActive(), \
+        "空闲态重复赋值不应重新启动定时器（否则空闲也在白烧 CPU）"
+
+
+def test_busy_line_starts_animating_when_working(window, qapp):
+    """进入工作态：定时器启动，彩虹彩度爬升。"""
+    bar = window.topbar
+    window.busy = True
+    try:
+        assert bar.is_busy()
+        assert bar._timer.isActive(), "工作时应启动动画定时器"
+        for _ in range(60):
+            bar._on_busy_tick()
+        assert bar._busy_spread > 0.6, "工作态彩度应明显抬升"
+    finally:
+        window.busy = False
+
+
+def test_busy_line_fades_back_and_stops(window, qapp):
+    """停止工作：彩度平滑归零（不是瞬间断掉），随后定时器自动停表。"""
+    bar = window.topbar
+    window.busy = True
+    for _ in range(60):
+        bar._on_busy_tick()
+    peak = bar._busy_spread
+    assert peak > 0.6
+
+    window.busy = False
+    bar._on_busy_tick()
+    # 刚切回时只是"开始回落"，不是立刻归零 —— 这就是平滑淡出
+    assert 0.0 < bar._busy_spread < peak, "停止工作应是平滑淡出而非瞬间断掉"
+
+    for _ in range(200):
+        bar._on_busy_tick()
+    assert bar._busy_spread == 0.0
+    assert not bar._timer.isActive(), "淡回静态线后应停表"
+
+
+def test_busy_property_syncs_to_topbar(window, qapp):
+    """self.busy 的赋值必须自动同步到状态线（property 拦截，不靠各赋值点自觉）。"""
+    bar = window.topbar
+    window.busy = True
+    try:
+        assert bar.is_busy(), "self.busy = True 应同步到 TopBar"
+    finally:
+        window.busy = False
+    assert not bar.is_busy(), "self.busy = False 应同步回 TopBar"
+
+
+def test_rainbow_samples_are_colourful():
+    """彩虹色带：覆盖多个色相，且**色表首尾同色**（无缝循环）。"""
+    from codepulse.desktop_glass import TopBar
+
+    hues = set()
+    for i in range(12):
+        r, g, b = TopBar._rainbow_at(i / 12)
+        assert 0 <= r <= 255 and 0 <= g <= 255 and 0 <= b <= 255
+        hues.add((r // 48, g // 48, b // 48))
+    assert len(hues) >= 5, f"色带应覆盖多个色相，实际只有 {len(hues)} 档"
+
+    # 直接查色表首尾两项 —— 这才是"色表真的闭环"。
+    # （不能只断言 _rainbow_at(0.0) == _rainbow_at(1.0)：如果实现里对 t 取模，
+    #  1.0 会被折成 0.0，那个断言恒真，抓不到色表本身没闭环。）
+    band = TopBar._RAINBOW
+    assert band[0][0] == 0.0, "色带应从 0.0 起"
+    assert band[-1][0] == 1.0, "色带应到 1.0 止"
+    assert band[0][1:] == band[-1][1:], \
+        f"色带首尾必须同色才能无缝循环，实际 {band[0][1:]} vs {band[-1][1:]}"
+
+
+def test_busy_line_breath_is_smooth_not_blinking():
+    """呼吸曲线必须柔和：不能是开关式闪烁。
+
+    直接调用源码里的 ``_breath_brightness``——不能用测试内重写的公式，
+    否则源码改成闪烁测试也发现不了。
+    """
+    from codepulse.desktop_glass import TopBar
+
+    samples = [TopBar._breath_brightness(i / 240) for i in range(241)]
+
+    # ① 全程保持可见：谷底不为 0，不会"灭掉"
+    assert min(samples) > 0.5, "呼吸谷底仍应清晰可见，不能熄到黑"
+    # ② 峰值接近满亮
+    assert max(samples) > 0.95, "呼吸峰值应接近满亮"
+    # ③ 相邻步长足够小 —— 没有突变
+    steps = [abs(samples[i + 1] - samples[i]) for i in range(len(samples) - 1)]
+    assert max(steps) < 0.01, "呼吸应连续平滑，不应有开关式跳变"
+
+    # ④ 必须真的在起伏（不是一条直线），且一个周期内先升后降
+    assert max(samples) - min(samples) > 0.3, "呼吸幅度应明显可感"
+    peak = samples.index(max(samples))
+    assert 0 < peak < len(samples) - 1, "峰值应在周期中间，说明是先升后降"
+
+
+def test_pulse_speed_tiers_are_distinct_and_monotonic():
+    """三档脉动周期必须互不相同，且"快 → 均匀 → 极致"节奏依次变慢。"""
+    from codepulse.desktop_glass import CAPABILITY_PULSE_MS
+
+    values = [CAPABILITY_PULSE_MS[mode] for mode in ("fast", "balanced", "thorough")]
+    assert len(set(values)) == 3, f"三档周期必须互不相同，实际 {values}"
+    assert values[0] < values[1] < values[2], \
+        f"快速档应最急促（周期最小）、极致档最沉稳（周期最大），实际 {values}"
+
+
+def test_topbar_pulse_speed_changes_phase_advance_rate(qapp):
+    """改周期必须真的改变相位推进速度 —— 光存个字段不算实现。
+
+    驱动**真实的** ``_on_busy_tick``，用 ``bar._last_tick_ms`` 制造固定
+    间隔：每次调用前把它拨到 ``now - 16``，tick 读到的 dt 就恒为 16ms。
+    不 monkeypatch ``QDateTime``（动 Qt 元类会把解释器搞崩），也不照抄
+    ``dt / pulse_ms`` 的公式——源码把 tick 改回类常量的话，这个测试会红。
+    """
+    from codepulse.desktop_glass import TopBar
+
+    bar = TopBar()
+    bar._busy = True
+    try:
+        phases = {}
+        for mode in ("fast", "balanced", "thorough"):
+            bar.set_pulse_speed(CAPABILITY_PULSE_MS[mode])
+            assert bar.pulse_speed() == CAPABILITY_PULSE_MS[mode]
+            bar._busy_phase = 0.0
+            for _ in range(20):
+                bar._last_tick_ms = QDateTime.currentMSecsSinceEpoch() - 16
+                bar._on_busy_tick()
+            phases[mode] = bar._busy_phase
+        assert phases["fast"] > phases["balanced"] > phases["thorough"], \
+            f"相位推进速度应随档位递减，实际 {phases}"
+        # 快慢两档必须有可感差距，不能只是舍入噪声
+        assert phases["fast"] - phases["thorough"] > 0.05, \
+            f"快慢两档要有可感差距，实际 {phases}"
+    finally:
+        bar._busy = False
+        bar.deleteLater()
+
+
+def test_topbar_pulse_speed_ignores_invalid_values(qapp):
+    """非法周期（0/负数/非数字）必须被忽略，不能把动画搞成除以零。
+
+    必须带上 ``qapp``：``TopBar`` 是 QWidget，没有 QApplication 就构造
+    会直接把进程搞崩（实测：无夹具时 pytest 进程静默死掉、退出码 127）。
+    """
+    from codepulse.desktop_glass import TopBar
+
+    bar = TopBar()
+    try:
+        bar.set_pulse_speed(2000)
+        good = bar.pulse_speed()
+        assert good == 2000
+        for bad in (0, -1, None, "abc"):
+            bar.set_pulse_speed(bad)
+            assert bar.pulse_speed() == good, f"{bad!r} 不应改变已有周期"
+    finally:
+        bar.deleteLater()
+
+
+def test_capability_change_updates_pulse_speed(window, qapp):
+    """切换能力模式必须把对应节奏推给顶栏 —— 走真实的下拉信号路径。"""
+    for mode, expected in CAPABILITY_PULSE_MS.items():
+        for row in range(window.capability_menu.count()):
+            if window.capability_menu.itemData(row) == mode:
+                window.capability_menu.setCurrentIndex(row)
+                break
+        qapp.processEvents()
+        assert window.capability_mode == mode
+        assert window.topbar.pulse_speed() == expected, \
+            f"切到 {mode} 后状态线周期应为 {expected}，实际 {window.topbar.pulse_speed()}"
+
+
+def test_pulse_speed_survives_preference_restore(window, qapp):
+    """保存后重载偏好，节奏必须跟着能力模式一起恢复（不能退回默认档）。"""
+    from dataclasses import replace
+
+    target = "thorough"
+    assert window._apply_settings(replace(window.preferences, capability_mode=target),
+                                  changed_fields={"capability_mode"})
+    qapp.processEvents()
+    assert window.capability_mode == target
+    assert window.topbar.pulse_speed() == CAPABILITY_PULSE_MS[target], \
+        "恢复偏好后节奏应跟随 capability_mode，而不是停在构造默认值"
