@@ -2158,7 +2158,7 @@ def test_real_read_and_command_records_are_expandable_and_restore(window, monkey
     assert "UI_TOOL_CHECK_OK" in shell.content.toPlainText()
     assert "退出码：0" in shell.content.toPlainText()
     assert "已运行命令" in shell.toggle.text()
-    assert "我会读取文件" in activity.commentary.toPlainText()
+    assert "我会读取文件" in activity.sealed_text()
     assert "文件读取和命令执行完成" in window.transcript.current.body.toPlainText()
     activity.summary_toggle.click()
     assert activity.process_content.isVisible()
