@@ -1038,9 +1038,18 @@ class UserBubble(QWidget):
 class MessageSurface(QWidget):
     """Readable message card that still lets the chosen backdrop show around it."""
 
+    # 固定浅色面：置 True 后无论深浅色档都按浅色卡绘制（变更卡专用）。
+    stays_light = False
+
     def __init__(self, role):
         super().__init__()
         self.role = role
+
+    def surface_colors(self):
+        """(渐变起色, 渐变终色, 描边色)；分量形式交给 `theme.color` 做主题映射。"""
+        if self.role == "user":
+            return (235, 246, 255, 246), (218, 235, 253, 239), (138, 181, 227, 205)
+        return (255, 255, 255, 249), (246, 251, 255, 245), (176, 202, 227, 210)
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
@@ -1049,15 +1058,15 @@ class MessageSurface(QWidget):
             painter.setPen(QPen(theme.color(70, 107, 146, 36), 4))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(area, 16, 16)
-            surface = QLinearGradient(0, 0, 0, self.height())
-            if self.role == "user":
-                surface.setColorAt(0, theme.color(235, 246, 255, 246))
-                surface.setColorAt(1, theme.color(218, 235, 253, 239))
-                border = theme.color(138, 181, 227, 205)
+            top, bottom, border = self.surface_colors()
+            if self.stays_light:
+                # 深色档的近白分量会被规则映射成深灰，这里要的是"就是白的"。
+                top, bottom, border = QColor(*top), QColor(*bottom), QColor(*border)
             else:
-                surface.setColorAt(0, theme.color(255, 255, 255, 249))
-                surface.setColorAt(1, theme.color(246, 251, 255, 245))
-                border = theme.color(176, 202, 227, 210)
+                top, bottom, border = theme.color(*top), theme.color(*bottom), theme.color(*border)
+            surface = QLinearGradient(0, 0, 0, self.height())
+            surface.setColorAt(0, top)
+            surface.setColorAt(1, bottom)
             painter.setBrush(surface)
             painter.setPen(QPen(border, 1))
             painter.drawRoundedRect(area, 16, 16)
@@ -1068,6 +1077,7 @@ class TurnSummaryCard(MessageSurface):
 
     undoRequested = Signal()
     diffRequested = Signal(object)
+    stays_light = True  # 固定白卡：深色档也保持白底深字，不被主题映射成深灰
 
     def __init__(self, files, parent=None):
         super().__init__("assistant")
@@ -1078,7 +1088,7 @@ class TurnSummaryCard(MessageSurface):
         layout.setContentsMargins(14, 9, 12, 9)
         layout.setSpacing(10)
         self.heading = QLabel(f"已编辑 {len(self.files)} 个文件")
-        self.heading.setStyleSheet(f"background:transparent; border:none; color:{typography.INK}; font-size:14px;")
+        self.heading.setStyleSheet(f"background:transparent; border:none; color:{typography.LIGHT_INK}; font-size:14px;")
         layout.addWidget(self.heading)
         self.stats = QLabel()
         self.stats.setTextFormat(Qt.TextFormat.RichText)
