@@ -5,11 +5,11 @@ import queue
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QEvent
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel
 
-from codepulse import desktop_chat, desktop_glass
+from codepulse import desktop_chat, desktop_diff, desktop_glass
 from codepulse.agent import Event, Phase, ToolEvent
 from codepulse.tool import Result
 
@@ -170,9 +170,33 @@ def test_card_view_diff_shows_the_change(window, monkeypatch, tmp_path):
     QApplication.processEvents()
     assert len(window._viewers) == viewers_before + 1
     viewer = window._viewers[-1]
+    assert viewer.file_list.item(0).text() == "note.txt"
+    assert "+1" in viewer.totals_label.text()
     text = "\n".join(widget.toPlainText() for widget in viewer.findChildren(desktop_glass.ChatPlainTextEdit))
-    assert "a/note.txt" in text and "b/note.txt" in text
     assert "+新内容" in text
+    viewer.close()
+
+
+def test_diff_viewer_lists_files_with_badges_and_switches(qapp):
+    files = [
+        ("note.txt", "一\n二\n三\n", "一\n二改\n三\n"),
+        ("src/new_module.py", "", "import os\n"),
+    ]
+    viewer = desktop_diff.TurnDiffViewer(None, "本轮代码变更", files)
+    assert [viewer.file_list.item(i).text() for i in range(viewer.file_list.count())] == [
+        "note.txt", "src/new_module.py"]
+    assert viewer.file_list.item(1).data(Qt.ItemDataRole.UserRole)[0] == "A"
+    assert viewer.rows[0][3] == "M" and viewer.rows[1][3] == "A"
+    assert "+2" in viewer.totals_label.text() and "-1" in viewer.totals_label.text()
+    text = viewer.body.toPlainText()
+    assert "-二" in text and "+二改" in text
+    viewer.file_list.setCurrentRow(1)
+    qapp.processEvents()
+    assert "+import os" in viewer.body.toPlainText()
+    viewer.filter.setText("note")
+    qapp.processEvents()
+    assert viewer.file_list.item(1).isHidden()
+    assert not viewer.file_list.item(0).isHidden()
     viewer.close()
 
 
