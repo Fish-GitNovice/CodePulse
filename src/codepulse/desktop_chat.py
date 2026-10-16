@@ -411,11 +411,16 @@ class ToolRecord(QFrame):
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(6)
+        # 胶囊样式：小圆点报状态（运行中暖色、完成灰、失败红），整行收成
+        # 一颗圆角胶囊，与段落正文按发生顺序交错排布。
+        self.dot = QLabel(self)
+        self.dot.setStyleSheet(f"color:{typography.MUTED}; font-size:9px;")
+        header.addWidget(self.dot, 0)
         self.toggle = QPushButton()
         self.toggle.setCheckable(True)
-        self.toggle.setFixedHeight(29)
+        self.toggle.setFixedHeight(26)
         self.toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.toggle.setStyleSheet(f"QPushButton {{ text-align:left; padding:0 3px; border:none; border-radius:5px; color:{typography.MUTED}; background:transparent; font-size:14px; }} QPushButton:hover {{ background:rgba(255,255,255,35); }}")
+        self.toggle.setStyleSheet(f"QPushButton {{ text-align:left; padding:0 8px; border:none; border-radius:13px; color:{typography.MUTED}; background:rgba(255,255,255,26); font-size:13px; }} QPushButton:hover {{ background:rgba(255,255,255,55); }}")
         self.toggle.toggled.connect(self._toggle)
         self.toggle.clicked.connect(self._user_toggle)
         header.addWidget(self.toggle, 1)
@@ -500,6 +505,9 @@ class ToolRecord(QFrame):
     def _render_title(self):
         verb = tool_display(self.name)[0]
         prefix = {"requested": "准备", "start": "正在", "end": "已", "waiting": "等待授权 · ", "stopped": "已停止 · ", "failed": "执行失败 · "}[self.state]
+        dot_color = {"requested": "#c98a26", "start": "#c98a26", "waiting": "#c98a26",
+                     "failed": typography.ERROR}.get(self.state, typography.MUTED)
+        self.dot.setStyleSheet(f"color:{dot_color}; font-size:9px;")
         title = prefix+verb
         summary = self.summary()
         if summary:
@@ -619,16 +627,15 @@ class ActivityPanel(QWidget):
         process_layout.addWidget(self.reasoning_label)
         self._reasoning = ""
         self._reasoning_visible_length = 0
-        self._commentary_parts = []
-        self._commentary_visible_length = 0
-        # 正文/思考这两个 QTextBrowser 与两个展开按钮推迟到第一次真正用到时才建。
-        # 恢复一页历史时，绝大多数助手回复既没有思考也没有过程说明，却要为每个
-        # 面板白建两个浏览器 + 两个按钮——实测约占一页落屏成本的三分之一。
-        # 它们按索引插回布局，顺序与一次性建好时完全一致。
+        # 过程流里的叙述段落：工具调用前写下的正文封存成一段，与工具胶囊按
+        # 发生顺序交错排列——读到的就是「文字 → 做了什么 → 文字 → …」。
+        self._runs = []
+        self._runs_visible_length = 0
+        # 思考区的 QTextBrowser 与展开按钮推迟到第一次真正用到时才建。
+        # 恢复一页历史时，绝大多数助手回复没有思考，却要为每个面板白建两个
+        # 控件——实测约占一页落屏成本的三分之一。
         self._reasoning_browser = None
         self._reasoning_expand_button = None
-        self._commentary_browser = None
-        self._commentary_expand_button = None
         self.phase_label = QLabel("正在连接模型…" if self.running else "工具记录")
         self.phase_label.setStyleSheet(f"color:{typography.MUTED}; font-size:14px;")
         self.phase_label.setWordWrap(True)
@@ -647,18 +654,12 @@ class ActivityPanel(QWidget):
             self._build_reasoning_view()
         return self._reasoning_browser
 
-    @property
-    def commentary(self):
-        if self._commentary_browser is None:
-            self._build_commentary_view()
-        return self._commentary_browser
-
     def _insert_after(self, anchor, widget):
         """把 ``widget`` 插到 ``anchor`` 之后，保持过程区固定的阅读顺序。
 
-        两个浏览器与两个展开按钮是惰性建的，插进来的先后顺序不固定（可能只有
-        过程说明、没有思考），所以位置按当前布局里已存在的锚点算，而不是写死
-        索引——写死会让"后插的那一半"掉到 phase_label / 工具记录后面去。
+        思考区的浏览器与展开按钮是惰性建的，插进来的先后顺序不固定，所以位置
+        按当前布局里已存在的锚点算，而不是写死索引——写死会让后插的那一半掉
+        到 phase_label / 工具记录后面去。
         """
         index = self._process_layout.indexOf(anchor)
         self._process_layout.insertWidget(index + 1 if index >= 0 else 1, widget)
@@ -686,39 +687,16 @@ class ActivityPanel(QWidget):
         self._reasoning_expand_button = button
         self._wrap_reasoning()
 
-    def _build_commentary_view(self):
-        browser = ChatTextBrowser(self.process_content)
-        browser.setFrameShape(QFrame.Shape.NoFrame)
-        browser.setFont(chat_font())
-        browser.setStyleSheet(f"font-size:{BODY_SIZE}px; color:{typography.INK};")
-        browser.setOpenExternalLinks(False)
-        browser.setOpenLinks(False)
-        browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        browser.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        browser.viewport().setAutoFillBackground(False)
-        browser.document().setDocumentMargin(0)
-        browser.document().documentLayout().documentSizeChanged.connect(self._fit_commentary)
-        browser.hide()
-        # 过程说明排在思考之后；没有思考时就紧跟「思考过程」标签。
-        self._insert_after(self._reasoning_expand_button or self.reasoning_label, browser)
-        self._commentary_browser = browser
-        button = QPushButton("查看完整过程说明", self.process_content)
-        button.setObjectName("expandHistoricalCommentary")
-        button.clicked.connect(self._expand_commentary)
-        button.hide()
-        self._insert_after(browser, button)
-        self._commentary_expand_button = button
-        self._wrap_commentary()
-
     def _wrap_reasoning(self):
         browser = self._reasoning_browser
         if browser is not None:
             browser.setLineWrapMode(QTextBrowser.LineWrapMode.FixedPixelWidth)
             browser.setLineWrapColumnOrWidth(max(100, self.width()-4))
 
-    def _wrap_commentary(self):
-        browser = self._commentary_browser
-        if browser is not None:
+    def _wrap_runs(self):
+        """封存段落跟随过程区宽度换行（与正文同一套规则，只是宽度取面板的）。"""
+        for run in self._runs:
+            browser = run["browser"]
             browser.setLineWrapMode(QTextBrowser.LineWrapMode.FixedPixelWidth)
             browser.setLineWrapColumnOrWidth(max(100, self.width()-4))
 
@@ -756,51 +734,79 @@ class ActivityPanel(QWidget):
             # 关掉耗时后，没有操作记录时也得留一句话，否则这一行会变成空白按钮。
             self.summary_toggle.setText(f"{count}  {arrow}" if count else f"查看过程  {arrow}")
 
-    def add_commentary(self, text, *, preview_limit=None):
+    def seal_run(self, text, *, preview_limit=None):
+        """把一段叙述封存进过程流，排在此刻已就位的工具记录之前。
+
+        流式回复在工具调用前写下的文字先留在正文里；工具一出现就把这段文字
+        从正文移到这里，正文清零、给工具之后的下一段叙述腾位。历史恢复走同
+        一条路：每条带工具调用的历史消息都把累积的正文封存成一段。
+        """
         if not text:
             return
-        chunk = ("\n\n" if self._commentary_parts else "") + text
-        self._commentary_parts.append(chunk)
-        visible = chunk if preview_limit is None else chunk[:max(0, preview_limit-self._commentary_visible_length)]
-        self._commentary_visible_length += len(visible)
-        browser = self.commentary  # 第一次用到才把浏览器与展开按钮建出来
-        if len(visible) < len(chunk):
-            self._commentary_expand_button.show()
-        if not visible:
-            return
-        cursor = browser.textCursor()
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-        style = QTextCharFormat()
-        style.setFont(chat_font())
-        style.setForeground(theme.color(typography.INK))
-        block = QTextBlockFormat()
-        block.setLineHeight(BODY_SIZE+10, QTextBlockFormat.LineHeightTypes.FixedHeight.value)
-        cursor.setBlockFormat(block)
-        cursor.insertText(visible, style)
-        browser.show()
-        self._fit_commentary()
+        browser = ChatTextBrowser(self.process_content)
+        browser.setFrameShape(QFrame.Shape.NoFrame)
+        browser.setFont(chat_font())
+        browser.setStyleSheet(f"font-size:{BODY_SIZE}px; color:{typography.INK};")
+        browser.setOpenExternalLinks(False)
+        browser.setOpenLinks(False)
+        browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        browser.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        browser.viewport().setAutoFillBackground(False)
+        browser.document().setDocumentMargin(0)
+        run = {"browser": browser, "button": None, "text": text}
+        browser.document().documentLayout().documentSizeChanged.connect(lambda *_, run=run: self._fit_run(run))
+        visible = text if preview_limit is None else text[:max(0, preview_limit-self._runs_visible_length)]
+        self._runs_visible_length += len(visible)
+        if len(visible) < len(text):
+            button = QPushButton("查看完整过程说明", self.process_content)
+            button.setObjectName("expandHistoricalCommentary")
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(lambda *_, run=run: self._expand_run(run))
+            button.hide()
+            run["button"] = button
+        self.tools.addWidget(browser)
+        if run["button"] is not None:
+            self.tools.addWidget(run["button"])
+        self._runs.append(run)
+        if visible:
+            cursor = browser.textCursor()
+            style = QTextCharFormat()
+            style.setFont(chat_font())
+            style.setForeground(theme.color(typography.INK))
+            block = QTextBlockFormat()
+            block.setLineHeight(BODY_SIZE+10, QTextBlockFormat.LineHeightTypes.FixedHeight.value)
+            cursor.setBlockFormat(block)
+            cursor.insertText(visible, style)
+            browser.show()
+            self._wrap_runs()
+            self._fit_run(run)
+        else:
+            browser.hide()
+            if run["button"] is not None:
+                run["button"].show()
+        self.changed.emit()
 
-    def commentary_source(self):
-        if self._commentary_parts:
-            return "".join(self._commentary_parts)
-        return self._commentary_browser.toPlainText() if self._commentary_browser is not None else ""
+    def sealed_text(self):
+        """过程流里所有封存段落的原始文本，按发生顺序拼接。"""
+        return "\n\n".join(run["text"] for run in self._runs)
 
-    def _expand_commentary(self):
-        browser = self.commentary
+    def _expand_run(self, run):
+        browser = run["browser"]
         browser.clear()
         cursor = browser.textCursor()
         style = QTextCharFormat()
         style.setFont(chat_font())
         style.setForeground(theme.color(typography.INK))
-        cursor.insertText(self.commentary_source(), style)
-        self._commentary_expand_button.hide()
-        self._fit_commentary()
+        cursor.insertText(run["text"], style)
+        if run["button"] is not None:
+            run["button"].hide()
+        browser.show()
+        self._wrap_runs()
+        self._fit_run(run)
         self.changed.emit()
 
-    def _fit_commentary(self, *_):
-        browser = self._commentary_browser
-        if browser is None:
-            return
+    def _fit_run(self, run):
+        browser = run["browser"]
         height = max(22, math.ceil(browser.document().size().height())+4)
         if height != browser.height():
             browser.setFixedHeight(height)
@@ -872,8 +878,9 @@ class ActivityPanel(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._wrap_commentary()
-        self._fit_commentary()
+        self._wrap_runs()
+        for run in self._runs:
+            self._fit_run(run)
         self._wrap_reasoning()
         self._fit_reasoning()
 
@@ -945,8 +952,7 @@ class ActivityPanel(QWidget):
     def toPlainText(self):
         # 惰性控件还没建就等于「没有内容」，不要为了取文本把它们造出来。
         reasoning = self._reasoning_browser.toPlainText() if self._reasoning_browser is not None else ""
-        commentary = self._commentary_browser.toPlainText() if self._commentary_browser is not None else ""
-        return "\n".join([self.elapsed_label.text() if self.started is not None else "", reasoning, commentary, self.phase_label.text()]+[record.name+"\n"+record.content.toPlainText() for record in self.records.values()])
+        return "\n".join([self.elapsed_label.text() if self.started is not None else "", reasoning, self.sealed_text(), self.phase_label.text()]+[record.name+"\n"+record.content.toPlainText() for record in self.records.values()])
 
 
 class MessageAction(QPushButton):
@@ -1332,7 +1338,7 @@ class ChatMessage(QWidget):
 
     def copy_text(self):
         return (self._full_body_text if self._full_body_text is not None else self.body.toPlainText()) or (
-            self.activity.commentary_source() if self.activity else "")
+            self.activity.sealed_text() if self.activity else "")
 
     def set_body_preview(self, full_text):
         """Keep a long historical answer available without laying it out on open."""
@@ -1435,7 +1441,7 @@ class ChatMessage(QWidget):
                 if not widget.isHidden():
                     width = max(width, widget.fontMetrics().horizontalAdvance(widget.text())+4)
             # 直接看惰性控件本身：没建出来就是没内容，别为了量宽度把它们造出来。
-            for browser in (activity._reasoning_browser, activity._commentary_browser):
+            for browser in [activity._reasoning_browser]+[run["browser"] for run in activity._runs]:
                 if browser is not None and not browser.isHidden():
                     width = max(width, natural_text_width(browser)+4)
             for record in activity.records.values():
@@ -2149,7 +2155,7 @@ class ChatTranscript(QScrollArea):
             self.start_message("assistant")
         activity = self.current.add_activity()
         if event.phase in {Phase.REQUESTED, Phase.START} and self.current.body.toPlainText():
-            activity.add_commentary(self.current.body.toPlainText())
+            activity.seal_run(self.current.body.toPlainText())
             self.current.reset_body()
             self.current.body.hide()
         activity.tool_event(event)

@@ -1319,13 +1319,13 @@ class DesktopConversationView:
                         assistant_row.activity.add_reasoning(block.thinking, preview_limit=ASSISTANT_PREVIEW_CHARS)
                 if message.tool_uses:
                     if assistant_body_parts:
-                        assistant_row.activity.add_commentary("".join(assistant_body_parts), preview_limit=ASSISTANT_PREVIEW_CHARS)
+                        assistant_row.activity.seal_run("".join(assistant_body_parts), preview_limit=ASSISTANT_PREVIEW_CHARS)
                         assistant_row.reset_body()
                         assistant_row.body.hide()
                         assistant_body_parts = []
                         assistant_visible_chars = 0
                     if message.content:
-                        assistant_row.activity.add_commentary(message.content, preview_limit=ASSISTANT_PREVIEW_CHARS)
+                        assistant_row.activity.seal_run(message.content, preview_limit=ASSISTANT_PREVIEW_CHARS)
                 elif message.content:
                     chunk = ("\n\n" if assistant_body_parts else "") + message.content
                     assistant_body_parts.append(chunk)
@@ -1357,7 +1357,7 @@ class DesktopConversationView:
                     if call is None:
                         continue
                     if assistant_row is not None and assistant_body_parts:
-                        assistant_row.activity.add_commentary("".join(assistant_body_parts), preview_limit=ASSISTANT_PREVIEW_CHARS)
+                        assistant_row.activity.seal_run("".join(assistant_body_parts), preview_limit=ASSISTANT_PREVIEW_CHARS)
                         assistant_row.reset_body()
                         assistant_row.body.hide()
                         assistant_body_parts = []

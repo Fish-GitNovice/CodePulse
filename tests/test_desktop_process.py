@@ -236,12 +236,11 @@ def test_reasoning_is_reset_on_stream_retry(window, monkeypatch):
     assert "第一遍思考" not in text and "第二遍思考" in text
 
 
-# ── 过程区的重控件：用到才建 ──────────────────────────────────
+# ── 过程区：叙述段落与工具胶囊按发生顺序交错 ──────────────────
 #
-# 恢复一页历史时，多数助手回复既没有思考也没有过程说明，却要为每个面板白建两个
-# QTextBrowser + 两个展开按钮（实测 `ActivityPanel.__init__` 因此占掉一页落屏成本
-# 的三分之一）。惰性化之后，过程区的**阅读顺序**必须与一次性建好时完全一致。
-
+# 版式参考「正文段落 ↔ 工具胶囊」交错的阅读样式：工具调用前写下的正文封存
+# 成过程流里的一段（seal_run），与工具胶囊按发生顺序排列；思考区永远在最
+# 上方。思考浏览器仍然惰性：没有思考就不建。
 
 def _process_order(panel):
     layout = panel.process_content.layout()
@@ -256,10 +255,6 @@ def _process_order(panel):
             names.append("reasoning")
         elif widget is panel._reasoning_expand_button:
             names.append("reasoning_button")
-        elif widget is panel._commentary_browser:
-            names.append("commentary")
-        elif widget is panel._commentary_expand_button:
-            names.append("commentary_button")
         elif widget is panel.phase_label:
             names.append("phase_label")
         else:
@@ -267,34 +262,67 @@ def _process_order(panel):
     return names
 
 
+def _flow(panel):
+    """过程流内的交错顺序：叙述段落记「run」，工具胶囊记「record」。"""
+    layout = panel.tools
+    items = []
+    for index in range(layout.count()):
+        widget = layout.itemAt(index).widget()
+        if any(widget is run["browser"] for run in panel._runs):
+            items.append("run")
+        else:
+            items.append("record")
+    return items
+
+
 def test_a_quiet_panel_does_not_build_its_heavy_children(qapp):
     panel = desktop_chat.ActivityPanel()
-    assert panel._reasoning_browser is None and panel._commentary_browser is None
+    assert panel._reasoning_browser is None and panel._runs == []
     assert _process_order(panel) == ["reasoning_label", "phase_label", "tools"]
 
     panel.tool_event(ToolEvent("t1", "read_file", {"path": "a"}, Phase.END, Result("ok", False)))
-    assert panel._reasoning_browser is None and panel._commentary_browser is None, \
-        "只有工具记录时也不该把两个浏览器造出来"
+    assert panel._reasoning_browser is None and panel._runs == [], \
+        "只有工具记录时也不该把思考浏览器或叙述段落造出来"
 
 
-def test_the_lazy_children_keep_the_reading_order(qapp):
-    commentary_only = desktop_chat.ActivityPanel()
-    commentary_only.add_commentary("过程说明")
-    assert _process_order(commentary_only) == [
-        "reasoning_label", "commentary", "commentary_button", "phase_label", "tools"]
+def test_sealed_runs_interleave_with_tool_chips_in_reading_order(qapp):
+    panel = desktop_chat.ActivityPanel()
+    panel.seal_run("先说明")
+    panel.tool_event(ToolEvent("t1", "read_file", {"path": "a"}, Phase.END, Result("ok", False)))
+    panel.seal_run("再说明")
+    panel.tool_event(ToolEvent("t2", "bash", {"command": "ls"}, Phase.END, Result("ok", False)))
 
-    both = desktop_chat.ActivityPanel()
-    both.add_reasoning("先思考")
-    both.add_commentary("再说明")
-    assert _process_order(both) == [
-        "reasoning_label", "reasoning", "reasoning_button",
-        "commentary", "commentary_button", "phase_label", "tools"]
+    assert [run["text"] for run in panel._runs] == ["先说明", "再说明"]
+    # 过程流里的阅读顺序就是发生顺序：叙述、胶囊、叙述、胶囊。
+    assert _flow(panel) == ["run", "record", "run", "record"]
+    assert _process_order(panel) == ["reasoning_label", "phase_label", "tools"]
+    # 思考区永远压在最上方，即使它比叙述来得晚。
+    panel.add_reasoning("后补的思考")
+    assert _process_order(panel) == [
+        "reasoning_label", "reasoning", "reasoning_button", "phase_label", "tools"]
 
-    # 流式顺序反过来（先过程说明、后思考）也要读得通：思考永远在过程说明之上。
-    reversed_order = desktop_chat.ActivityPanel()
-    reversed_order.add_commentary("先说明")
-    reversed_order.add_reasoning("后思考")
-    assert _process_order(reversed_order) == _process_order(both)
+
+def test_live_turn_interleaves_narration_and_tool_chips(window, monkeypatch):
+    """流式正文遇到工具调用就封存成一段，与胶囊交替着往下长。"""
+    start_turn(window, monkeypatch, "先读再改")
+    window.messages.put(("event", Event(text="先看下文件。")))
+    window._drain()
+    feed(window, ToolEvent("r1", "read_file", {"path": "note.txt"}, Phase.START))
+    window.messages.put(("event", Event(text="再写下新内容。")))
+    window._drain()
+    feed(window, edit_event(phase=Phase.START))
+    window.messages.put(("event", Event(text="改完了。")))
+    window._drain()
+
+    activity = window.transcript.activity()
+    assert [run["text"] for run in activity._runs] == ["先看下文件。", "再写下新内容。"]
+    assert _flow(activity) == ["run", "record", "run", "record"]
+    # 最后一段还没有工具来封存，留在正文里（正文就接在过程区下面）。
+    assert window.transcript.current.body.toPlainText() == "改完了。"
+    # 完成后整段过程照旧收起，只留"用时 X"入口。
+    window.messages.put(("finished",))
+    window._drain()
+    assert activity.process_content.isHidden()
 
 
 def test_a_restore_batch_owns_the_width_pass(qapp):
