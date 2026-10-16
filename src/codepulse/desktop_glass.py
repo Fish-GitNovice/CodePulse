@@ -3894,8 +3894,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         history = getattr(self, "file_history", None)
         snapshots = list(getattr(history, "snapshots", [])) if history is not None else []
         backups = (snapshots[-1].backups or {}) if snapshots else {}
-        blocks = []
+        rows = []
+        seen = set()
         for name, _added, _removed in files or []:
+            if name in seen:
+                continue
+            seen.add(name)
             before = self._backup_text(history, backups.get(name))
             target = self.project / name
             after = ""
@@ -3904,32 +3908,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                     after = target.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     after = ""
-            diff = "\n".join(
-                difflib.unified_diff(before.splitlines(), after.splitlines(),
-                                     fromfile=f"a/{name}", tofile=f"b/{name}", lineterm="")
-            )
-            blocks.append(diff or f"{name}：没有内容差异（新建或已还原）")
-        viewer = GlassDialog(self)
-        viewer.setWindowTitle("本轮代码变更 · CodePulse")
-        viewer.resize(900, 640)
-        layout = QVBoxLayout(viewer)
-        layout.setContentsMargins(22, 20, 22, 20)
-        layout.setSpacing(10)
-        row = QHBoxLayout()
-        row.addWidget(label(f"本轮变更 · {len(files or [])} 个文件"))
-        row.addStretch()
-        row.addWidget(button("×", viewer.close, width=36))
-        layout.addLayout(row)
-        text = ChatPlainTextEdit("\n\n".join(blocks))
-        text.setFont(text_font(13, mono=True))
-        text.setStyleSheet(
-            f"font-family:{typography.font_css(mono=True)};"
-            f" font-weight:{typography.font_weight(mono=True)}; font-size:13px; color:{typography.INK};")
-        text.setReadOnly(True)
-        layout.addWidget(text, 1)
-        self._viewers.append(viewer)
-        viewer.finished.connect(lambda _result: self._viewers.remove(viewer) if viewer in self._viewers else None)
-        viewer.show()
+            rows.append((name, before, after))
+        # 面板模块反过来要导入本模块的 GlassDialog，所以在方法里延迟导入。
+        from .desktop_diff import show_turn_diff
+        show_turn_diff(self, "本轮代码变更", rows)
 
     def _rewind_command(self, arguments):
         history = getattr(self, "file_history", None)
