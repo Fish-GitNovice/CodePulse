@@ -1,6 +1,7 @@
 """Code cards size themselves independently from the surrounding reply."""
 
 from dataclasses import replace
+from time import monotonic
 from types import SimpleNamespace
 
 import pytest
@@ -195,6 +196,63 @@ def test_restored_preview_keeps_the_card_of_a_long_fenced_answer(window, qapp):
     naive = window._start_message("assistant", full[:ASSISTANT_PREVIEW_CHARS])
     settle(qapp)
     assert len(naive.body._code_cards) == 0
+
+
+def test_restoring_a_huge_code_answer_does_not_storm_the_document(window, qapp, monkeypatch):
+    """回归：超长 ```java 回复的重建不许把 GUI 线程卡成「无响应」。
+
+    真实场景：图书馆管理系统那条会话，整块代码随预览落屏（fence_safe_cut
+    把切点顺到闭合围栏）。修复前每次格式合并都会让 documentSizeChanged
+    同步触发整份文档重排 + 每个代码块重丈量，一次 append 放大成 355 次
+    全量遍历、约 6 秒的 GUI 阻塞——快速来回点会话就是「无响应」。
+    现在逐 run 的样式合并改在草稿文档上完成，围栏内只记脏标记。
+    """
+    code = "\n".join(
+        f'        shelf.add(new Book("{index:013d}"));' for index in range(480)
+    )
+    full = "好的，这是完整的实现。\n\n" + fenced(code, "java") + "\n\n补充说明：这是尾巴。"
+    cut = fence_safe_cut(full, ASSISTANT_PREVIEW_CHARS)
+    # 前提：整块代码确实在预览里落屏（否则这个回归就白测了）。
+    assert ASSISTANT_PREVIEW_CHARS < cut <= ASSISTANT_PREVIEW_CHARS + FENCE_OVERSHOOT_CHARS
+
+    from codepulse import desktop_chat
+
+    full_passes = []
+    original = desktop_chat.ChatMessage._refresh_code_overlays
+
+    def counting(self, *args):
+        if not getattr(self, "_defer_depth", 0):
+            full_passes.append(1)
+        return original(self, *args)
+
+    monkeypatch.setattr(desktop_chat.ChatMessage, "_refresh_code_overlays", counting)
+
+    message = window._start_message("assistant", "", historical=True)
+    started = monotonic()
+    message.append(full[:cut])
+    settle(qapp)
+    elapsed = monotonic() - started
+    print(f"\n[long code append] elapsed={elapsed:.3f}s full_passes={len(full_passes)}")
+
+    # 修复前这里是数百次全量遍历、几秒钟；现在只留个位数。
+    assert len(full_passes) <= 20, f"{len(full_passes)} full overlay passes"
+    assert elapsed < 2.5, f"one code answer took {elapsed:.2f}s to append"
+
+    # 观感不许退化：卡片、复制按钮、语法色、折行都还在。
+    cards, buttons = cards_and_buttons(message)
+    assert len(cards) == 1
+    assert buttons[0]._code_text.strip() == code.strip()
+    colours = set()
+    block = message.body.document().firstBlock()
+    while block.isValid():
+        iterator = block.begin()
+        while not iterator.atEnd():
+            colour = iterator.fragment().charFormat().foreground()
+            if colour.style() != Qt.BrushStyle.NoBrush and colour.color().isValid():
+                colours.add(colour.color().name())
+            iterator += 1
+        block = block.next()
+    assert len(colours) >= 3, f"syntax colours missing: {colours}"
 
 
 def test_code_card_recalculates_width_when_chat_font_size_changes(window, qapp):
