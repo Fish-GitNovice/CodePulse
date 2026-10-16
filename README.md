@@ -1,20 +1,20 @@
 # CodePulse
 ## 桌面客户端
 
+右上角的 **切换置顶摘要** 按钮展开一张白色摘要卡，显示当前会话的文件增删行数、子智能体状态和来源附件。点击变更可查看相对最早保留检查点的差异，点击子智能体可看任务详情，来源支持预览、添加和查看全部；发送后的附件会继续保留在摘要里。置顶状态会被记住，设置页暂时收起卡片，返回聊天后恢复。宽窗口中卡片位于右侧，窄窗口中浮在右上角。
+
 会话业务由桌面与终端共用的 `SessionController` 管理，统一写入 JSONL；旧 JSON 历史仍可读取并在续聊时迁移，保留原文件。项目后台资源分别持有，桌面异步事件按项目、会话和回合过滤。职责划分与存储规则见 [会话与项目运行时](docs/session-architecture.md)。
 
 打开历史会话的耗时不随上下文变长而增长：首屏只渲染最近一批消息（约 48 条 / 60000 字符），更早的用对话顶部的**加载更早消息**（桌面）或 `Ctrl+O` / 点击顶部提示行（终端）按同一预算分页；单条超长的正文、思考、工具参数与工具输出先给预览，点**查看全文**或展开该条工具记录再铺开；检查点文件推迟到第一次真正需要时才解析；左侧「最近」只流式扫描各会话的元数据并按文件指纹缓存。判定"要不要为这个会话起后台线程"时同时看两项实测成本——档案解析量（约 6–14 ms/MiB）与首屏落屏工作量，档案 ≥ 4 MiB 或首屏工作量超过一页预算即移到工作线程，等待期间界面不卡、也不会被迟到的旧结果覆盖。侧栏点击、`/resume` 与「切回项目时恢复上次会话」三条入口走同一条路径，桌面端回归见 `tests/test_session_switch_performance.py`，终端端回归见 `tests/test_tui_session_switch_performance.py`。
 
-Windows 桌面上的 **CodePulse 客户端** 快捷方式会打开银白色液态玻璃风格界面；也可双击项目目录中的 `start_codepulse_desktop.bat`，或运行 `.venv/Scripts/pythonw.exe -c "from codepulse.desktop_glass import main; main()"`。整窗、侧栏、输入框与文件面板使用半透明材质和圆润高光，Windows 原生背景模糊会透出窗口后方的颜色，文字保持清晰。在左下角“设置”的“外观”中可选择本地图片作为固定底层背景，选择后可拖动、缩放图片；图片会复制到本机 `.codepulse/desktop-backgrounds`，也可恢复原来的透明效果。界面随系统 DPI 缩放，窗口位置与大小会被记住。
-客户端支持流式对话、模型切换、新建与恢复会话、项目文件预览、更换工作目录、停止生成，以及工具执行时的权限确认。模型连接配置沿用 `.codepulse/config.yaml`。团队与 Worktree 仍使用终端版。
+Windows 桌面上的 **CodePulse 客户端** 快捷方式会打开银白色液态玻璃风格界面；也可双击项目目录中的 `start_codepulse_desktop.bat`，或运行 `.venv/Scripts/pythonw.exe -c "from codepulse.desktop_glass import main; main()"`。整窗、侧栏与输入框使用半透明材质和圆润高光，Windows 原生背景模糊会透出窗口后方的颜色，文字保持清晰。在左下角“设置”的“外观”中可选择本地图片作为固定底层背景，选择后可拖动、缩放图片；图片会复制到本机 `.codepulse/desktop-backgrounds`，也可恢复原来的透明效果。界面随系统 DPI 缩放，窗口位置与大小会被记住。
+客户端支持流式对话、模型切换、新建与恢复会话、附件预览、更换工作目录、停止生成，以及工具执行时的权限确认。模型连接配置沿用 `.codepulse/config.yaml`。团队与 Worktree 仍使用终端版。
 
 左侧“项目”旁的 **＋** 会追加项目文件夹，已有项目仍保留在列表中；再次添加同一路径不会重复。点击项目名称可切换，最近会话、当前对话及未发送草稿按项目分别恢复。项目列表和最近打开的会话会在重开客户端后保留，历史仍存放在各项目自己的 `.codepulse/sessions` 中。切换前若当前对话无法保存，会停留在原项目并显示原因。
 
 桌面端同样加载 **Skill**：内置 `commit`、`review`、`test` 与用户级 `~/.codepulse/skills/`、项目级 `.codepulse/skills/` 一起扫描，自动注册成斜杠命令（`/help` 与补全里带 `[skill]` 标记），`/skill` 列出目录与已激活项。`inline` Skill 把 SOP 正文作为本轮提示发送；`fork` Skill 在隔离对话里跑完只回流结果，执行期间输入框锁定。`load_skill` 与 `install_skill` 工具随每轮请求一起提供给模型，Skill 自己声明的 `tool.json` 工具也会注册。
 
 输入框直接支持斜杠命令，与终端版共用 `codepulse.command` 的注册表：**/help** 列出全部命令，**/status** 查看模式、用量、工具、记忆、模型与目录，**/session** 查看会话标识与存档路径，**/clear** 保留旧存档并开新会话，**/resume [id]** 恢复历史会话，**/permission [mode …| reload]** 查看或切换权限，**/plan** 与 **/do** 进入规划并开始实施，**/compact** 手动压缩上下文，**/memory** 查看或重建记忆，**/hooks** 列出已加载的生命周期 Hook，**/rewind** 列出或恢复代码与对话检查点，**/mcp** 查看已配置的工具服务与连接状态，**/settings** 打开设置面板，**/skill** 列出 Skill，**/agents** 列出子 Agent 角色，**/tasks** 与 **/task** 查看或取消后台任务。**/teams** 与 **/worktree** 会说明它们只在终端版可用。输入 `/` 时状态栏给出候选命令，**Tab** 补全；**↑/↓** 在输入区内回忆发送过的提示词。未知命令与非法参数只报错，不会当作提问发给模型。
-
-**右侧面板**把已经接好的能力显性化，顶部标签可在七个视图间切换：**文件**（项目树，生成目录自动隐藏）、**任务**（后台子 Agent 的状态、工具次数、耗时与最近活动，可停止或查看详情）、**技能**（Skill 目录、来源、inline/fork 与已激活项）、**角色**（子 Agent 角色，一键把委派提示填进输入框）、**服务**（MCP 服务器与连接状态）、**钩子**（按事件列出 Hook 与加载来源）、**回滚**（检查点列表，可就地回滚）。标题栏的 **项目文件** 按钮开关这个面板，⟳ 重新读取当前视图。
 
 模型名左侧的**上下文圆环**表示当前上下文占窗口的比例（超过自动压缩阈值的 80% 变琥珀色、达到阈值变红）。悬停时显示紧凑的深灰色单行气泡，例如 `44.0% · 132.1K / 300.0K 上下文已使用`，小三角对准圆环；移开鼠标、隐藏输入框或调整窗口时自动关闭，不会同时显示系统的黄色提示框。上下文窗口大小取自 provider 配置（`context_window`），未配置时按模型与协议推断，每轮还会用真实 provider 的值校正。左下角 **设置** 按钮（也可用 **/settings**）打开主区域中的设置页面，按常规、外观、工具分类，保存与取消始终可见。模型、工具权限、启用的内置工具、最大工具轮数、是否显示用量与耗时等偏好保存到 `.codepulse/settings.yaml` 并立即生效；桌面端与终端版共用偏好文件，工具开关会真正作用于每一轮请求。再次按设置、右上角 × 或取消可返回对话。
 
@@ -161,7 +161,6 @@ Windows 通常使用 `in-process` 后端；终端环境支持 `tmux` 和 `iterm2
 
 启动后可以输入：“创建团队 demo，使用 in-process 后端，派 alice 阅读 README.md 并总结；收到结果后汇总给我。”
 协调模式需要配置 `features.coordinatorMode: true`，并设置环境变量 `CODEPULSE_COORDINATOR_MODE=1`。
-详细配置、续派与审批
 
 ## 工具系统
 
@@ -220,8 +219,6 @@ Bash 匹配命令字符串，Glob/Grep 匹配搜索模式。Read 的 deny 不会
 这是应用内的文件边界与命令检查，**没有实现操作系统级进程沙箱**：获准运行的脚本、子进程
 仍具有当前用户的系统权限，命令黑名单也不能识别所有混淆命令。
 
-
-
 ## MCP 开放工具生态
 
 CodePulse 可以通过 MCP 接入外部工具 Server，不需要为每个 GitHub、数据库或企业服务改动 Agent 代码。启动时从用户级 `~/.codepulse/config.yaml` 和项目级 `.codepulse.yaml` 读取 `mcp_servers`，项目级同名 Server 完整覆盖用户级配置；支持本地 stdio 和远程 Streamable HTTP。
@@ -236,9 +233,9 @@ mcp_servers:
       DOCS_TOKEN: "${DOCS_TOKEN}"
 ```
 
-发现的工具以 `mcp__<server>__<tool>` 注册，并沿用权限入口。只读提示工具默认允许，其他工具仍会询问；Server 连接失败只影响自身，调用错误会作为结构化结果回灌模型。HTTP 与 stdio 单条响应限制为 8MB。当前范围只覆盖工具能力，不含 resources、prompts、sampling、roots、自动重连或热加载。
+发现的工具以 `mcp__<server>__<tool>` 注册，并沿用统一的权限入口。只读提示工具默认允许，其他工具仍会询问；Server 连接失败只影响自身，调用错误会作为结构化结果回灌模型。HTTP 与 stdio 单条响应限制为 8MB。当前范围只覆盖工具能力，不含 resources、prompts、sampling、roots、自动重连或热加载。
 
-阅读与验证步骤见 ，配置示例见 [mcp-servers.example.yaml](docs/mcp/mcp-servers.example.yaml)。
+配置示例见 [mcp-servers.example.yaml](docs/mcp/mcp-servers.example.yaml)。
 
 ## 上下文管理
 
@@ -285,8 +282,6 @@ Skill 是一个目录中的 `SKILL.md`，由 YAML frontmatter 和 Markdown SOP �
 
 系统 `load_skill` 工具可按需激活完整 SOP；`install_skill` 通过 zip URL 安装 Skill，限制下载 50MB、解压 100MB、2,000 个条目，并防止路径穿越、盘符路径和符号链接，完成后立即重载目录与命令。
 
-
-
 ## Hook 生命周期钩子与自动化
 
 Hook 在 Agent 的生命周期事件上挂载自动化动作，把「触发条件明确、动作固定」的重复劳动交给机器。
@@ -305,8 +300,6 @@ Hook 在 Agent 的生命周期事件上挂载自动化动作，把「触发条�
 执行控制有 `only_once`（会话内只跑一次，`/clear`、`/resume` 时重置）、`async`（后台执行，
 拦截类事件不允许）、`timeout`（shell / http 最长执行时间）。Hook 自身失败只记日志，绝不中断
 Agent 主流程。输入 `/hooks` 可查看已加载的规则与来源文件。
-
-
 
 ## SubAgent 子 Agent 与任务分发
 
@@ -411,5 +404,4 @@ Agent 主流程。输入 `/hooks` 可查看已加载的规则与来源文件。
   - 四个方向的缝一律恰好 `gap` 像素，按**半开区间**算（`left()+width()` 才是外沿）。`QRect.right()`/`bottom()` 是闭区间末列，直接拿它加缝会少 1px，`above` 满、`below` 少一格；居中同理不能用 `QRect.center()`（偶数宽度会偏 1px）。
   - `TIP_PLACE_EVENTS` 比 `TIP_STYLE_EVENTS` 多一个 `Resize` 和一个 `Move`，所以事件闸门必须取**并集** `TIP_EVENTS`——早先用样式集合做闸门会把 `Resize` 整个拦掉。`Move` 是为了纠回 Qt 自己那一次按光标摆放（`QTipLabel::placeTip`）：谁后动手取决于 Qt 内部顺序，不能只靠"我们摆得比它晚"。
 - 会话悬停信息卡 `desktop_popup.HoverCard`：会话行的悬停信息**不用原生提示**——它按光标摆放、还会落到行的右下方把下面那条记录整条盖住，内容又铺的是完整项目路径（用户给了图五/图六两张对照）。改成固定贴在行**右侧**、与行顶对齐的白色卡片，标题宽度封顶 300px（长的折行，不把卡片拉长），项目名只显示短名。`SessionList` 只负责报告"悬停的是哪一行、这一行在窗口里的矩形"，摆在哪由卡片自己按锚点算；列表滚动、指针离开、列表重建都会先收起卡片，免得钉在已经挪走的锚点上。
-- 材料：`..\CodePulse Agent \：工具系统\`
-- 理论概念可对照本仓库 `src/codepulse/` 下的实现
+

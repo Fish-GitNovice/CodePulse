@@ -5,7 +5,7 @@
 1. 全局禁止 `ALL_AGENT_DISALLOWED_TOOLS` —— 子 Agent 永远拿不到 Agent 工具，
    从根源上断绝无限嵌套。Fork 路径是唯一的例外：它的工具列表刻意保留 Agent
    工具（为了与父对话的 prompt cache 前缀一致），改由调用入口的嵌套检测拦截。
-2. 自定义角色额外禁止 `CUSTOM_AGENT_DISALLOWED_TOOLS` —— 为空，接口预留。
+2. 自定义角色额外禁止 `CUSTOM_AGENT_DISALLOWED_TOOLS` —— 默认空，接口预留。
 3. 后台白名单 `ASYNC_AGENT_ALLOWED_TOOLS` —— 后台子 Agent 只能用基础读写与
    网络工具，拿不到任何元工具。
 4. 角色定义层 `tools` 白名单 + `disallowedTools` 黑名单 —— 业务能力约束，
@@ -26,7 +26,7 @@ ALL_AGENT_DISALLOWED_TOOLS: list[str] = ["Agent"]
 # 团队成员由独立 Runtime 注入协作工具，普通子 Agent 不拥有团队控制权。
 TEAM_DISALLOWED_TOOLS = frozenset({"TeamCreate", "TeamDelete", "SpawnTeammate", "ListTeams", "TaskCreate", "TaskUpdate"})
 
-# 用户 / 项目 / 插件来源的角色比内置角色多禁用的工具。为空。
+# 用户 / 项目 / 插件来源的角色比内置角色多禁用的工具。默认空。
 CUSTOM_AGENT_DISALLOWED_TOOLS: list[str] = []
 
 # 后台子 Agent 的白名单：只有基础读写、搜索、命令与 Skill 工具。
@@ -69,7 +69,7 @@ def apply_agent_tool_filter(params: FilterParams) -> list[str]:
         allowed = set(ASYNC_AGENT_ALLOWED_TOOLS)
         # Fork 路径刻意保留 Agent 工具：它的工具列表要与父对话保持一致，
         # prompt cache 才能命中同一段前缀；嵌套改由 Agent 工具入口的
-        # 上下文检测拦截（ 的三道闸）。
+        # 上下文检测拦截（三道闸）。
         keep = set(ALL_AGENT_DISALLOWED_TOOLS) if params.fork else set()
         names = [name for name in names if name in allowed or is_mcp_or_skill(name) or name in keep]
     if params.disallowed:

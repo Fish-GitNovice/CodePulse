@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QTextBlockFormat, QTextCharFormat, QTextCursor
+from PySide6.QtGui import QBrush, QColor, QFontMetricsF, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QTextBlockFormat, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QLayout, QLineEdit, QPlainTextEdit, QPushButton,
     QScrollArea, QSizePolicy, QTextBrowser, QToolButton, QVBoxLayout, QWidget,
@@ -294,13 +294,20 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
             for rect in self._code_cards:
                 painter.drawRoundedRect(rect, 16, 16)
             painter.end()
-        if theme.is_dark() and self._inline_codes:
+        if self._inline_codes:
             painter = QPainter(self.viewport())
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(QPen(QColor(121, 157, 189, 85), .8))
-            painter.setBrush(QColor(49, 75, 104, 190))
+            if theme.is_dark():
+                painter.setPen(QPen(QColor(121, 157, 189, 85), .8))
+                painter.setBrush(QColor(49, 75, 104, 190))
+            else:
+                # 浅色档跟代码块卡片同一支笔：磨砂白底 + 浅描边。
+                painter.setPen(QPen(theme.color(255, 255, 255, 150), 1.2))
+                painter.setBrush(theme.color(255, 255, 255, 178))
             for rect in self.inline_code_rects():
-                painter.drawRoundedRect(rect, 5, 5)
+                # 圆角取短边一半以内即可接近胶囊形，跟 composer 芯片的圆润度一致。
+                radius = min(rect.height()/2., 9.)
+                painter.drawRoundedRect(rect, radius, radius)
             painter.end()
         super().paintEvent(event)
 
@@ -309,6 +316,10 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         document = self.document()
         result = []
         for begin, end in self._inline_codes:
+            cursor = QTextCursor(document)
+            cursor.setPosition(begin)
+            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+            metrics = QFontMetricsF(cursor.charFormat().font().resolve(document.defaultFont()))
             block = document.findBlock(begin)
             layout = block.layout()
             origin = document.documentLayout().blockBoundingRect(block).topLeft()
@@ -318,10 +329,26 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
                 last = min(end-block.position(), line.textStart()+line.textLength())
                 if last <= first:
                     continue
+                # cursorToX 返回的是"笔位"：末位已含字体右侧边距，直接拿它做
+                # 右边界会让右边比左边宽一个 rsb（实测 1~2px），左右看着不对
+                # 称。取整段墨迹的真实左右沿再统一加内边距。
                 x0 = line.cursorToX(first)[0]
                 x1 = line.cursorToX(last)[0]
-                result.append(QRectF(origin.x()+min(x0, x1)-2, origin.y()+line.y()+1,
-                                     abs(x1-x0)+4, max(1, line.height()-2)))
+                cursor.setPosition(block.position()+first)
+                cursor.setPosition(block.position()+last, QTextCursor.MoveMode.KeepAnchor)
+                ink = metrics.tightBoundingRect(cursor.selectedText())
+                pad_x, pad_y = 6., 3.
+                anchor_x = origin.x()+min(x0, x1)
+                left = anchor_x+ink.left()-pad_x
+                width = max(1., ink.width()+pad_x*2)
+                # 垂直：以墨迹自己的中线为锚，芯片上下各留 pad_y。
+                # 不能用行盒居中——行盒比拉丁字形高出一大截，会把芯片顶到
+                # 中文字缝里去。所以先算墨迹在文档坐标里的上下沿，再对称外扩。
+                baseline = origin.y()+line.y()+line.ascent()
+                ink_top = baseline+ink.top()
+                top = ink_top-pad_y
+                height = max(1., ink.height()+pad_y*2)
+                result.append(QRectF(left, top, width, height))
         return result
 
     def contextMenuEvent(self, event):
@@ -1902,6 +1929,7 @@ class ChatTranscript(QScrollArea):
         self.busy = False
         self.follow_bottom = True
         self._restore_depth = 0
+        self._laid_out_width = None
         self._scroll_timer = QTimer(self)
         self._scroll_timer.setSingleShot(True)
         self._scroll_timer.timeout.connect(self._scroll_bottom)
@@ -2010,10 +2038,12 @@ class ChatTranscript(QScrollArea):
                         message.show()
                     # Showing the vertical scrollbar can reduce the available
                     # width. Reflow once more at that final viewport width.
+                    last_available = None
                     for _ in range(2):
                         available = max(150, self.viewport().width())
                         for message in self.messages:
                             message.set_width(available)
+                        last_available = available
                         self.rows.invalidate()
                         self.rows.activate()
                         minimum = self.rows.minimumSize()
@@ -2022,6 +2052,7 @@ class ChatTranscript(QScrollArea):
                             max(self.viewport().height(), minimum.height()),
                         )
                         self.rows.activate()
+                    self._laid_out_width = last_available
                     if preserve_scroll:
                         bar.setValue(max(0, old_value + bar.maximum() - old_maximum))
                     else:
@@ -2160,6 +2191,9 @@ class ChatTranscript(QScrollArea):
             # 批次内部的每次 `content.resize()` 触发一次——实测恢复一页 48 条
             # 会在这一条路径上白算 288 次 `set_width`。
             return
-        for message in self.messages:
-            message.set_width(max(150, self.viewport().width()))
+        available = max(150, self.viewport().width())
+        if available != self._laid_out_width:
+            for message in self.messages:
+                message.set_width(available)
+            self._laid_out_width = available
         self._schedule_scroll()

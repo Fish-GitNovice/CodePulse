@@ -92,7 +92,7 @@ def test_the_dark_chrome_sidebar_blocks_are_gone(window):
     assert not hasattr(window, "_copy_last_reply")
     # 仍然可达的那几件必须还在。
     for name in ("state", "stop", "execution", "execution_text", "profile",
-                 "profile_name", "project_name", "chip"):
+                 "profile_name", "project_name"):
         assert hasattr(reference, name), f"深色档的 {name} 是可达控件，不能删"
 
 
@@ -104,12 +104,7 @@ def test_the_dead_sidebar_nav_buttons_and_send_hint_stay_deleted(window):
         assert not hasattr(window, name), f"{name} 是死代码，别再加回来"
     assert not hasattr(window, "_show_chat_nav")
 
-    # 功能入口仍然可达：文件面板开关 + 计划模式。
-    window._toggle_files()
-    assert window.files_panel.isVisible()
-    window._toggle_files()
-    assert not window.files_panel.isVisible()
-
+    # 计划模式入口仍然可达。
     window._toggle_plan_mode()
     assert window.plan_mode
     assert not window.permission_menu.isEnabled()
@@ -130,8 +125,10 @@ def test_the_sidebar_menu_keeps_the_current_session_actions(window):
     window.sidebar_navigation.open_menu()
     rows = [row.text() for row in window._topbar_popup.rows]
     window._topbar_popup.close()
-    for label in ("重命名会话", "导出会话", "删除会话", "项目文件", "设置"):
+    for label in ("重命名会话", "导出会话", "删除会话", "设置"):
         assert label in rows, f"侧栏 ⋯ 里缺了「{label}」：{rows}"
+    assert "项目文件" not in rows
+    assert "任务记录" not in rows
 
 
 # ── 缺陷 4：设置「显示用量」不生效 ─────────────────────────────
@@ -229,20 +226,3 @@ def test_the_session_menu_offers_pinning_in_both_themes(window, tmp_path):
         window._session_menu.close()
         assert labels[0] in {"置顶", "取消置顶"}, f"{scheme} 档的会话菜单没有置顶：{labels}"
     window.apply_theme(theme.LIGHT)
-
-
-# ── dock 的 ⟳ 在「文件」页无效 ───────────────────────────────
-
-def test_the_dock_refresh_relocates_the_file_root_on_the_files_page(window, monkeypatch):
-    calls = []
-    monkeypatch.setattr(window, "_populate_files", lambda: calls.append(1))
-
-    assert window.dock.current == "files"
-    window.dock.refresh()
-    assert calls == [1], "停在「文件」页时 ⟳ 必须把根重新定位到当前项目"
-
-    # 其余标签页仍然走重建，不该被这条改动影响。
-    window.dock.show_view("tasks")
-    assert window.dock.current == "tasks"
-    window.dock.refresh()
-    assert calls == [1], "非文件页不该再调 _populate_files"

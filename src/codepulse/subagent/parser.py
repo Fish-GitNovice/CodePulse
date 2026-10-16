@@ -62,7 +62,7 @@ def parse_definition(data: str | bytes, file_path: str, source: Source) -> Defin
     """解析一个 Agent 定义；name / description 缺失或非法时抛 ValueError。
 
     其余字段非法只降级：model 未知 → inherit，permissionMode 未知 → default
-    （：codepulse 不阻断启动，该角色仍可被 resolve 与调用）。
+    （不阻断启动，该角色仍可被 resolve 与调用）。
     """
     text = data.decode("utf-8", "replace") if isinstance(data, bytes) else data
     raw, body = split_frontmatter_and_body(text)

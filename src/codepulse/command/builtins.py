@@ -85,14 +85,14 @@ def register_builtins(reg: Registry) -> None:
         Command("session", "查看当前会话标识与存档路径", Kind.LOCAL, session),
         # /review 不是内置命令：由内置 review Skill（fork 模式）接管。
         Command("skill", "列出已加载的 Skill", Kind.LOCAL, handle_skill),
-        # ：Hook 规则列表，按事件分组显示，末尾标加载来源。
+        # Hook 规则列表，按事件分组显示，末尾标加载来源。
         Command("hooks", "列出已加载的生命周期 Hook", Kind.LOCAL, handle_hooks),
-        # ：子 Agent 角色与后台任务。
+        # 子 Agent 角色与后台任务。
         Command("agents", "列出可用的子 Agent 角色", Kind.LOCAL, handle_agents),
         Command("teams", "打开团队窗口（Ctrl+T）", Kind.UI, teams, aliases=("team",)),
         Command("tasks", "列出后台子 Agent 任务", Kind.LOCAL, handle_tasks),
         Command("task", "查看或取消后台任务：/task info <id> | cancel <id>", Kind.LOCAL, handle_task, accepts_arguments=True),
-        # ：Git Worktree 隔离副本的手动管理。
+        # Git Worktree 隔离副本的手动管理。
         Command("worktree", "管理隔离副本：create / list / enter / exit / remove", Kind.LOCAL, handle_worktree, accepts_arguments=True),
     ):
         reg.register(cmd)

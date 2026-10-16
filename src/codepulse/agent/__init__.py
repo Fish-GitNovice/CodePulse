@@ -210,7 +210,7 @@ class Agent:
     def is_subagent(self) -> bool:
         return self.origin != "main"
 
-    # ── Hook 接入 ───────────────────────────────────────
+    # ── Hook 接入───────────────────────────────────────
 
     def _hook_payload(self, event: HookEvent, **extra) -> dict:
         payload = {
@@ -696,7 +696,7 @@ class Agent:
         except (TypeError, ValueError, AttributeError):
             return ""
 
-    # ── SubAgent 支持 ───────────────────────────────────
+    # ── SubAgent 支持───────────────────────────────────
 
     def _tool_allowed(self, name: str) -> bool:
         if name in self.denied_tools:

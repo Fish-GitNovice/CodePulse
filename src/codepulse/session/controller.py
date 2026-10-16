@@ -89,6 +89,14 @@ class SessionController:
         self.conversation = conversation if conversation is not None else Conversation()
         self.persistence_error = None
 
+    def restore_runtime(self, runtime):
+        """Resume session context without reviving a previous event generation."""
+        if self.running:
+            raise RuntimeError("不能在回复生成期间恢复会话状态")
+        if Path(runtime.root).resolve() != self.project or runtime.session_id != self.session_id:
+            raise ValueError("运行状态不属于当前项目和会话")
+        self.runtime = runtime
+
     def ensure_writer(self, *, model="", provider=""):
         if self.writer is None:
             self.session_id = self.session_id or self.runtime.session_id

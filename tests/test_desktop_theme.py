@@ -203,6 +203,78 @@ def test_apply_theme_is_a_no_op_when_the_scheme_did_not_change(window):
     assert window.styleSheet() == ""
 
 
+def test_top_chrome_keeps_the_reference_layout_across_all_theme_choices(window, monkeypatch):
+    """切换选项与系统配色时，顶部结构和几何一致，配色仍跟随主题。"""
+    scheme = {"value": theme.LIGHT}
+    original_resolve = theme.resolve
+    monkeypatch.setattr(theme, "resolve", lambda name, app=None:
+                        scheme["value"] if name == theme.SYSTEM else original_resolve(name, app=app))
+    chrome = window.reference_chrome
+    reference_geometry = None
+    sheets = {}
+    for choice, effective in ((theme.DARK, theme.DARK), (theme.LIGHT, theme.LIGHT),
+                              (theme.SYSTEM, theme.LIGHT), (theme.SYSTEM, theme.DARK),
+                              (theme.LIGHT, theme.LIGHT), (theme.DARK, theme.DARK)):
+        scheme["value"] = effective
+        assert window.apply_theme(choice) == effective
+        QApplication.processEvents()
+        window._layout_stage()
+        QApplication.processEvents()
+        assert all(item.isVisible() for item in (chrome.state, chrome.stop, chrome.execution,
+                                                 window.window_controls))
+        assert all(item.isHidden() for item in (window.share_button, window.spark_badge,
+                                                window.more_button, window.crumb_dot))
+        assert window.topbar.findChildren(desktop_glass.QLabel, "crumbSep")[-1].isHidden()
+        assert chrome._brand_row.indexOf(window.side_toggle) >= 0
+        assert chrome._timer.isActive()
+        geometry = tuple((item.x(), item.y(), item.width(), item.height()) for item in
+                         (window.topbar, chrome.state, chrome.stop, window.window_controls,
+                          chrome.execution))
+        if reference_geometry is None:
+            reference_geometry = geometry
+        assert geometry == reference_geometry
+        sheets[effective] = (chrome.state.styleSheet(), chrome.stop.styleSheet(),
+                             chrome.execution.styleSheet(), chrome.execution_text.styleSheet(),
+                             window.min_button.styleSheet())
+    assert all(light != dark for light, dark in zip(sheets[theme.LIGHT], sheets[theme.DARK]))
+
+
+@pytest.mark.parametrize("chosen", [theme.LIGHT, theme.DARK])
+def test_shared_top_chrome_updates_status_stop_and_sidebar_toggle(window, chosen, monkeypatch):
+    window.apply_theme(chosen)
+    chrome = window.reference_chrome
+    window.busy = True
+    chrome.sync()
+    assert "运行中" in chrome.state.text()
+    assert "正在执行" in chrome.execution_text.text()
+    assert chrome.stop.isEnabled()
+    called = []
+    monkeypatch.setattr(window, "stop", lambda: called.append(True))
+    chrome.stop.click()
+    assert called == [True]
+    window._pending_prompt = "等待中的请求"
+    chrome.sync()
+    assert "仍在等待" in chrome.state.text()
+    window._pending_prompt = None
+    window.busy = False
+    window.showing_chat = True
+    chrome.sync()
+    assert "已完成" in chrome.state.text()
+    assert "已完成" in chrome.execution_text.text()
+    assert not chrome.stop.isEnabled()
+    window.side_toggle.click()
+    QApplication.processEvents()
+    window._layout_stage()
+    assert window.side.isHidden()
+    assert chrome._header.indexOf(window.side_toggle) == 0
+    assert window.side_toggle.isVisible()
+    window.side_toggle.click()
+    QApplication.processEvents()
+    window._layout_stage()
+    assert not window.side.isHidden()
+    assert chrome._brand_row.indexOf(window.side_toggle) >= 0
+
+
 def test_theme_setting_round_trips_through_the_settings_dialog(window):
     """设置窗里的主题下拉框要能读能写；取消要回到打开前的档位。
 

@@ -40,7 +40,6 @@ class WallpaperWindow(CountingWidget):
         self.read_count = 0
         self.side = CountingWidget(self)
         self.main_panel = CountingWidget(self)
-        self.files_panel = CountingWidget(self)
         for name, value in read_background_state(settings).items():
             setattr(self, name, value)
 
@@ -112,7 +111,7 @@ def test_applies_image_crop_and_invalidates_all_panels(qapp, settings, tmp_path)
     assert window._background_pixmap.toImage().pixelColor(0, 0) == QColor("blue")
     assert window._background_cache_key is None
     assert window.update_count == 1
-    assert all(panel.update_count == 1 for panel in (window.side, window.main_panel, window.files_panel))
+    assert all(panel.update_count == 1 for panel in (window.side, window.main_panel))
     assert not apply_saved_background(window)
     assert window.read_count == 1
     assert window.update_count == 1

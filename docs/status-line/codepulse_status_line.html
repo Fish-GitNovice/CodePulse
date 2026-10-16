@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CodePulse 状态线 · 彩虹脉动演示</title>
+<style>
+  :root{
+    /* 与 Qt 端一致的品牌色带 */
+    --c1:#29c2f5; --c2:#2f6df6; --c3:#5b2bf0;
+    --c4:#b02bf0; --c5:#f02b9b; --c6:#f5a62b;
+    --bg-top:#141822; --bg-bot:#1b2231;
+    --idle:#a98219;               /* 空闲态：暗金（与截图实测一致） */
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; padding:40px 24px 60px;
+    background:#0d1119; color:#e8ecf5;
+    font:14px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+  }
+  h1{font-size:19px;font-weight:650;margin:0 0 6px}
+  .sub{color:#8b96ab;font-size:13px;margin-bottom:28px}
+  .panel{
+    max-width:900px;margin:0 auto 30px;border-radius:14px;overflow:hidden;
+    background:linear-gradient(180deg,var(--bg-top),var(--bg-bot));
+    box-shadow:0 10px 34px rgba(0,0,0,.42);
+  }
+  /* 顶栏本体 */
+  .bar{
+    position:relative; height:46px; display:flex; align-items:center;
+    padding:0 16px; color:#c7d2e6; font-size:12px; letter-spacing:.3px;
+  }
+  /* 底部状态线：空闲是一条静态暗金线 */
+  .line{
+    position:absolute; left:0; right:0; bottom:0; height:1.5px;
+    background:var(--idle);
+  }
+  /* 工作态：叠一层彩虹 + 呼吸 + 横向流动 */
+  .line.busy::after{
+    content:""; position:absolute; inset:-1.75px 0;
+    background:linear-gradient(90deg,
+      var(--c1),var(--c2),var(--c3),var(--c4),var(--c5),var(--c6),var(--c1),
+      var(--c2),var(--c3),var(--c4),var(--c5),var(--c6),var(--c1));
+    background-size:200% 100%;
+    /* 两端渐隐，避免在窗口边缘被硬切 */
+    -webkit-mask-image:linear-gradient(90deg,transparent,#000 14%,#000 86%,transparent);
+            mask-image:linear-gradient(90deg,transparent,#000 14%,#000 86%,transparent);
+    animation:pulse 2.6s ease-in-out infinite, flow 5.2s linear infinite;
+  }
+  /* 呼吸：亮度在小范围内柔和起伏（谷底不熄，保持可辨） */
+  @keyframes pulse{
+    0%,100%{opacity:.62}
+    50%    {opacity:1}
+  }
+  /* 流动：彩虹带缓慢横向推移 */
+  @keyframes flow{
+    from{background-position:0% 0}
+    to  {background-position:200% 0}
+  }
+  .label{
+    position:absolute; right:14px; top:50%; transform:translateY(-50%);
+    font-size:11px; color:#7c869c;
+  }
+  .ctl{display:flex;gap:10px;align-items:center;margin:0 auto 26px;max-width:900px}
+  button{
+    background:#1e2738;color:#dbe4f2;
+    border:1px solid #2c3a52;border-radius:8px;padding:8px 16px;
+    font-size:13px;cursor:pointer;transition:.18s;
+  }
+  button:hover{background:#26324a;border-color:#3b4d6b}
+  button.on{background:#2f6df6;border-color:#2f6df6;color:#fff}
+  .hint{color:#7c869c;font-size:12px;margin-left:auto}
+  code{background:#161d2a;padding:1px 6px;border-radius:5px;color:#8fb8ff;font-size:12px}
+
+  /* 尊重系统"减少动态效果"偏好 */
+  @media (prefers-reduced-motion: reduce){
+    .line.busy::after{animation:none;opacity:.85}
+  }
+</style>
+</head>
+<body>
+
+<h1>CodePulse 顶栏底部状态线</h1>
+<div class="sub">空闲 = 静态暗金线；模型工作时 = 彩虹脉动（呼吸 + 流动）</div>
+
+<div class="ctl">
+  <button id="toggle" class="on">模型工作中</button>
+  <span class="hint">呼吸周期 2.6s · 色带流动 5.2s</span>
+</div>
+
+<div class="panel">
+  <div class="bar">
+    <span>CodePulse</span>
+    <span class="label" id="state">工作中</span>
+    <div class="line busy" id="line"></div>
+  </div>
+</div>
+
+<h1 style="margin-top:44px">技术要点</h1>
+<div class="sub" style="margin-bottom:14px">Qt 桌面端（<code>desktop_glass.py</code>）的实现方式</div>
+<div class="panel" style="padding:20px 22px;font-size:13px;color:#b9c4d8">
+  <p style="margin:0 0 12px"><b style="color:#e8ecf5">1. 彩虹来自静态色表插值</b><br>
+  <code>_RAINBOW</code> 七档首尾同色（青→蓝→靛→紫→品红→金→青），沿 x 线性插值构造
+  <code>QLinearGradient</code>。不用逐帧改 pen 颜色，主线程压力极小。</p>
+
+  <p style="margin:0 0 12px"><b style="color:#e8ecf5">2. 呼吸用余弦，不用开关</b><br>
+  <code>_breath_brightness()</code> 取 <code>0.62 + 0.38 × (0.5 − 0.5·cos(2π·phase))</code>。
+  谷底仍保持 62% 亮度，线永远不会"灭掉"；曲线连续，无跳变。</p>
+
+  <p style="margin:0 0 12px"><b style="color:#e8ecf5">3. 相位按真实时间推进</b><br>
+  每次 tick 用 <code>QDateTime</code> 取实际时间差再推进相位，掉帧时节奏不漂。</p>
+
+  <p style="margin:0 0 12px"><b style="color:#e8ecf5">4. 停止工作 = 平滑淡出 + 自动停表</b><br>
+  彩度（spread）指数缓动归零，约 512ms 回到静态线，然后
+  <code>timer.stop()</code>——空闲时零 CPU 占用。</p>
+
+  <p style="margin:0"><b style="color:#e8ecf5">5. 几何完全不变</b><br>
+  线仍在 <code>y = height − 0.75</code>，粗细 1.5px（工作时内芯 2px + 柔光）。位置与指向不受动效影响。</p>
+</div>
+
+<script>
+  const btn   = document.getElementById('toggle');
+  const line  = document.getElementById('line');
+  const state = document.getElementById('state');
+
+  btn.addEventListener('click', () => {
+    const busy = !line.classList.contains('busy');
+    line.classList.toggle('busy', busy);
+    btn.classList.toggle('on', busy);
+    btn.textContent = busy ? '模型工作中' : '空闲';
+    state.textContent = busy ? '工作中' : '空闲';
+  });
+
+  // 同步系统的"减少动态效果"偏好
+  const mq = matchMedia('(prefers-reduced-motion: reduce)');
+  document.documentElement.dataset.reduced = mq.matches;
+</script>
+</body>
+</html>

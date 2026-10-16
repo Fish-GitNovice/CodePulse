@@ -174,7 +174,7 @@ class SidebarNavigation:
         self._project_snapshot = None
         self.search_open = False
         self.search = self.utility("⌕", self.toggle_search, "搜索所有项目的会话")
-        self.more = self.utility("⋯", self.open_menu, "项目文件、任务和设置")
+        self.more = self.utility("⋯", self.open_menu, "会话操作和设置")
         w.reference_chrome._brand_row.addWidget(self.search)
         w.reference_chrome._brand_row.addWidget(self.more)
         w.new_button.clicked.disconnect()
@@ -480,7 +480,7 @@ class SidebarNavigation:
             children.setStyleSheet(w.sessions_box.styleSheet())
             children.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             children.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            children.itemClicked.connect(w._open_selected_session)
+            children.itemClicked.connect(w._queue_selected_session)
             children.menuRequested.connect(lambda pos, source=children: w.conversation_view._show_session_menu(pos, source=source))
             visible = sessions if project in self.show_all else sessions[:5]
             for session in visible:
@@ -597,8 +597,6 @@ class SidebarNavigation:
             ("导出会话", lambda: w._export_current_session("markdown")),
             ("删除会话", w._delete_current_session),
             (None, None),
-            ("项目文件", lambda: w.reference_chrome.show_dock("files")),
-            ("任务记录", lambda: w.reference_chrome.show_dock("tasks")),
             ("任务目标", w._edit_goal),
             ("计划模式", w._toggle_plan_mode),
             ("反馈", w._send_feedback),

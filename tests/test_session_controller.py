@@ -41,6 +41,29 @@ def test_controller_loads_checkpoints_only_when_needed(tmp_path, monkeypatch):
     assert opened == ["existing", "another"]
 
 
+def test_restoring_runtime_preserves_context_but_not_old_event_generation(tmp_path):
+    controller = SessionController(tmp_path)
+    controller.bind(tmp_path, session_id="alpha")
+    runtime = controller.runtime
+    runtime.append_reminders(["alpha context"])
+    generation = controller.generation
+    controller.bind(tmp_path, session_id="beta")
+    with pytest.raises(ValueError):
+        controller.restore_runtime(runtime)
+    controller.bind(tmp_path, session_id="alpha")
+    rebound = controller.generation
+    controller.restore_runtime(runtime)
+    assert controller.runtime.pending_reminders == ["alpha context"]
+    assert controller.generation == rebound != generation
+    controller.running = True
+    with pytest.raises(RuntimeError):
+        controller.restore_runtime(runtime)
+    controller.running = False
+    controller.bind(tmp_path / "another-project", session_id="alpha")
+    with pytest.raises(ValueError):
+        controller.restore_runtime(runtime)
+
+
 def test_controller_opens_one_file_history_for_concurrent_first_access(tmp_path, monkeypatch):
     import codepulse.session.controller as controller_module
 

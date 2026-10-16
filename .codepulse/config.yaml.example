@@ -41,7 +41,7 @@ providers:
   #   # ── 以下全部可选 ──
   #   thinking: false              # 扩展思考；协议不支持时会自动忽略并告警
   #   max_output_tokens: 4096      # 单轮生成预算（默认 4096）
-  #   context_window: 128000       # 按实际模型/中转站限制填写；用于压缩阈值
+  #   context_window: 128000       # 按实际模型/中转站限制填写；用于上下文压缩阈值
   #   temperature: 0.7             # 采样温度（0 ~ 2）
   #   top_p: 0.9                   # 核采样（0 ~ 1）
   #   timeout: 60                  # 单次请求超时（秒）

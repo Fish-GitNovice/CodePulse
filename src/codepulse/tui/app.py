@@ -1177,7 +1177,7 @@ class CodePulseApp(SessionHost, App):
         # SessionEnd 的 payload 必须在旧会话状态被清掉之前构造好。
         ended = self._hook_payload(HookEvent.SESSION_END)
         ended_binding = HookBinding(self.hook_engine, self.context_runtime)
-        # 旧会话激活的 SOP 不能带进新会话（：发生在新建会话状态前）。
+        # 旧会话激活的 SOP 不能带进新会话。
         self.active_skills.clear()
         self.conversation = Conversation()
         self._reset_session_state()

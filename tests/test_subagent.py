@@ -1,4 +1,4 @@
-"""：SubAgent 子 Agent 与任务分发。
+"""SubAgent 子 Agent 与任务分发。
 
 覆盖五层：角色定义（解析 / 目录 / 内置）、工具过滤多层防线、Agent 的
 run_to_completion、统一 Agent 工具的两条路径与嵌套阻断、后台任务管理与通知。

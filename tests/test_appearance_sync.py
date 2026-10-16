@@ -7,7 +7,7 @@ import pytest
 from PySide6.QtCore import QEvent, QSettings, Qt
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QSlider
+from PySide6.QtWidgets import QApplication, QComboBox, QSlider
 
 from codepulse import desktop_glass, desktop_panels, desktop_theme as theme
 from codepulse.desktop_background_state import BACKGROUND_IMAGE_COMMIT_KEY
@@ -109,7 +109,6 @@ def test_restart_restores_complete_dark_chrome_and_wallpaper(windows, tmp_path):
     assert all(widget.isVisible() for widget in (
         restored.reference_chrome.state, restored.reference_chrome.stop,
         restored.reference_chrome.execution, restored.reference_chrome.profile,
-        restored.reference_chrome.chip,
     ))
     assert restored.background_image_path == selected
     assert restored._settings.value(BACKGROUND_IMAGE_COMMIT_KEY) == selected
@@ -415,14 +414,12 @@ def test_new_window_joins_active_preview_without_changing_committed_theme(window
     assert_appearance(second, theme.LIGHT)
 
 
-def test_dynamic_messages_dock_and_settings_follow_synchronized_mode(windows):
+def test_dynamic_messages_and_settings_follow_synchronized_mode(windows):
     first, second = windows("first"), windows("second")
     assert first._apply_settings(replace(first.preferences, theme=theme.DARK, chat_font_size=19))
     message = second._start_message("assistant", "")
     message.append("动态正文与 **加粗**\n")
     message.append("后续流式内容。")
-    second.dock.show_view("tasks")
-    second._refresh_dock()
     page = open_settings(second)
     box = page.findChild(QComboBox, "settingsTheme")
     assert box.currentData() == theme.DARK
@@ -430,9 +427,6 @@ def test_dynamic_messages_dock_and_settings_follow_synchronized_mode(windows):
     fragment = message.body.document().firstBlock().begin().fragment()
     assert fragment.charFormat().foreground().color() == QColor(typography.DARK_INK)
     assert theme.current() == theme.DARK
-    labels = second.dock.stacked.findChildren(QLabel)
-    assert any("暂无后台任务" in label.text() and typography.DARK_MUTED in label.styleSheet()
-               for label in labels)
     page.reject()
     assert_appearance(second, theme.DARK, 19)
 

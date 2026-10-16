@@ -1,5 +1,6 @@
 """Project rows stay stable while opening and refreshing conversations."""
 from types import SimpleNamespace
+from time import monotonic
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
@@ -76,6 +77,9 @@ def test_repeated_refresh_keeps_rows_and_does_not_duplicate_click_signals(client
     assert listing.item(1) is item
     QTest.mouseClick(listing.viewport(), Qt.MouseButton.LeftButton,
                      pos=listing.visualItemRect(item).center())
+    deadline = monotonic() + 3
+    while client.session_id != item.data(Qt.ItemDataRole.UserRole) and monotonic() < deadline:
+        QTest.qWait(5)
     assert spy.count() == 1
     assert client.session_id == item.data(Qt.ItemDataRole.UserRole)
 

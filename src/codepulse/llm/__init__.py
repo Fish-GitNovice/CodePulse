@@ -277,7 +277,7 @@ class Provider(Protocol):
 
     - conversation 需要 .messages() 方法（结构化鸭子类型，不强制继承）；
     - system 每次调用可变（上层每轮动态构建）；
-    - tools 是协议无关的工具 schema 列表（在本版启用）。
+    - tools 是协议无关的工具 schema 列表（摘要、记忆提取类请求传 None）。
     """
 
     @property

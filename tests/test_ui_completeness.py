@@ -113,19 +113,12 @@ def describe(widget):
 def test_every_interactive_widget_in_the_main_window_has_a_handler(window):
     """主窗口里不该有"画得出来、点了没反应"的控件。"""
     widgets = interactive_widgets(window)
-    assert len(widgets) > 50, "窗口里的可交互控件太少了，说明枚举口径错了"
+    assert all(control in widgets for control in
+               (window.send_button, window.add_button, window.side_toggle)), "枚举必须覆盖主要操作控件"
     orphans = unconnected(window)
     assert not orphans, "以下控件没有任何信号处理器（疑似死代码）：\n  " + "\n  ".join(
         f"{type(w).__name__} {describe(w)!r} ({w.objectName()!r})" for w in orphans
     )
-
-
-def test_the_dock_pages_add_no_unconnected_widgets(window, qapp):
-    """打开 dock（文件/任务/…）后依然不该冒出无处理器控件。"""
-    window._toggle_files()
-    qapp.processEvents()
-    orphans = unconnected(window)
-    assert not orphans, [f"{type(w).__name__} {describe(w)!r}" for w in orphans]
 
 
 def test_the_message_area_widgets_are_all_wired(window, qapp):
@@ -133,6 +126,7 @@ def test_the_message_area_widgets_are_all_wired(window, qapp):
     from codepulse.conversation import Conversation
     from codepulse.llm import ToolUseBlock
 
+    before = len(interactive_widgets(window))
     conv = Conversation()
     conv.add_user("帮我查资料并改文件")
     conv.add_assistant("先查询天气",
@@ -147,10 +141,9 @@ def test_the_message_area_widgets_are_all_wired(window, qapp):
     message.add_change_summary([("a.py", 3, 1), ("b.py", 0, 4)])
     qapp.processEvents()
 
-    before = len(interactive_widgets(window))
     orphans = unconnected(window)
     assert not orphans, [f"{type(w).__name__} {describe(w)!r}" for w in orphans]
-    assert before > 50
+    assert len(interactive_widgets(window)) > before
 
 
 def test_the_settings_dialog_unconnected_controls_are_exactly_read_on_collect(window, qapp):

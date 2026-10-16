@@ -289,7 +289,7 @@ def _compile_action(raw: Any, name: str) -> Action:
             raise ValueError(f'hook "{name}": http 动作的 body 必须是字符串')
         return Action(ACTION_HTTP, http=HttpAction(url, method.strip().upper(), tuple(headers.items()), body))
     if kind == ACTION_SUBAGENT:
-        # 占位：字段照样校验，运行期只打日志，对接真实运行时。
+        # 占位实现：字段照样校验，运行期只打日志，等真实运行时接入。
         return Action(
             ACTION_SUBAGENT,
             subagent=SubagentAction(_required_text(raw, "agent_name", name, "subagent"), _required_text(raw, "prompt", name, "subagent")),
