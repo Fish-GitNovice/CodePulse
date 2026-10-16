@@ -1202,6 +1202,14 @@ class ChatMessage(QWidget):
         self.body.setTextCursor(cursor)
         self.body.document().documentLayout().documentSizeChanged.connect(self._fit_body)
         self._code_buttons = []
+        # 一段 Markdown 的样式是逐片段 merge 出来的，而每次 merge 都会让
+        # `documentSizeChanged`/`resized` 触发一次：`_fit_body` 强制整份文档重排、
+        # `_refresh_code_overlays` 重新丈量每个代码块。长代码块于是把一次 append
+        # 放大成几百次整文档遍历（实测图书馆那条约 355 次、占 6.0s 建页里的 4.4s，
+        # 用户看到的就是"无响应"）。围栏内两个处理器只记脏标记，围栏关闭时各跑一次。
+        self._defer_depth = 0
+        self._body_fit_dirty = False
+        self._overlays_dirty = False
         self.body.document().documentLayout().documentSizeChanged.connect(self._refresh_code_overlays)
         self.body.resized.connect(self._refresh_code_overlays)
         self.user_bubble = UserBubble() if role == "user" else None
@@ -1326,22 +1334,23 @@ class ChatMessage(QWidget):
             return
         self.font_size = preferences.chat_font_size
         self.font_family = preferences.chat_font_family
-        self.body.setFont(self._body_font())
-        self.body.setStyleSheet(
-            f"font-family:{typography.font_css(self.font_family)};"
-            f" font-weight:{typography.font_weight(self.font_family)};"
-            f" font-size:{self.font_size}px; color:{typography.INK};")
-        cursor = QTextCursor(self.body.document())
-        cursor.select(QTextCursor.SelectionType.Document)
-        style = QTextCharFormat()
-        style.setProperty(QTextFormat.Property.FontPixelSize, self.font_size)
-        cursor.mergeCharFormat(style)
-        # Keep code spans monospace and existing bold/italic/error colours.
-        self._normalize_text_fonts(0, self.body.document().characterCount()-1)
-        cursor.select(QTextCursor.SelectionType.Document)
-        line = QTextBlockFormat()
-        line.setLineHeight(self.font_size+10, QTextBlockFormat.LineHeightTypes.FixedHeight.value)
-        cursor.mergeBlockFormat(line)
+        with self._defer_document_work():
+            self.body.setFont(self._body_font())
+            self.body.setStyleSheet(
+                f"font-family:{typography.font_css(self.font_family)};"
+                f" font-weight:{typography.font_weight(self.font_family)};"
+                f" font-size:{self.font_size}px; color:{typography.INK};")
+            cursor = QTextCursor(self.body.document())
+            cursor.select(QTextCursor.SelectionType.Document)
+            style = QTextCharFormat()
+            style.setProperty(QTextFormat.Property.FontPixelSize, self.font_size)
+            cursor.mergeCharFormat(style)
+            # Keep code spans monospace and existing bold/italic/error colours.
+            self._normalize_text_fonts(0, self.body.document().characterCount()-1)
+            cursor.select(QTextCursor.SelectionType.Document)
+            line = QTextBlockFormat()
+            line.setLineHeight(self.font_size+10, QTextBlockFormat.LineHeightTypes.FixedHeight.value)
+            cursor.mergeBlockFormat(line)
         if self._available_width:
             self.set_width(self._available_width)
         self._fit_body()
@@ -1466,10 +1475,29 @@ class ChatMessage(QWidget):
         self.changed.emit()
 
     def _fit_body(self, *_):
+        if self._defer_depth:
+            self._body_fit_dirty = True
+            return
         height = max(20, math.ceil(self.body.document().size().height())+4)
         if height != self.body.height():
             self.body.setFixedHeight(height)
             self.changed.emit()
+
+    @contextmanager
+    def _defer_document_work(self):
+        """Consolidate the handler storm one styling pass produces (see __init__)."""
+        self._defer_depth += 1
+        try:
+            yield
+        finally:
+            self._defer_depth -= 1
+            if self._defer_depth == 0:
+                if self._body_fit_dirty:
+                    self._body_fit_dirty = False
+                    self._fit_body()
+                if self._overlays_dirty:
+                    self._overlays_dirty = False
+                    self._refresh_code_overlays()
 
     def append(self, text, tag="assistant"):
         if not text:
@@ -1477,7 +1505,8 @@ class ChatMessage(QWidget):
         if self.literal or tag != "assistant" or self.role != "assistant":
             self._append_plain(text, tag)
         else:
-            self._append_markdown(text)
+            with self._defer_document_work():
+                self._append_markdown(text)
         self.body.show()
         if self._available_width:
             self.set_width(self._available_width)
@@ -1576,6 +1605,22 @@ class ChatMessage(QWidget):
         scratch = QTextDocument()
         scratch.setDefaultFont(self._body_font())
         scratch.setMarkdown(text)
+        # Everything per-run happens on this throwaway document: ink colour,
+        # explicit font families and syntax colours. Merging formats run by run
+        # into the *live* document makes Qt re-shape the text on each merge, and
+        # every later merge pays for the dirty layout too (measured: the library
+        # session spent ~0.9 s of a 1.3 s page build styling one code block —
+        # 905 colour merges at 0.6 ms each; the same merges cost ~4 ms here,
+        # because this document is never laid out).
+        end = max(0, scratch.characterCount()-1)
+        cursor = QTextCursor(scratch)
+        cursor.setPosition(0)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        ink = QTextCharFormat()
+        ink.setForeground(theme.color(typography.INK))
+        cursor.mergeCharFormat(ink)
+        self._normalize_text_fonts(0, end, document=scratch)
+        self._highlight_code_blocks(self._code_block_ranges(document=scratch), document=scratch)
         source = QTextCursor(scratch)
         source.select(QTextCursor.SelectionType.Document)
         return source.selection()
@@ -1591,12 +1636,8 @@ class ChatMessage(QWidget):
         block.setAlignment(Qt.AlignmentFlag.AlignLeft)
         block.setLineHeight(self.font_size+10, QTextBlockFormat.LineHeightTypes.FixedHeight.value)
         cursor.mergeBlockFormat(block)
-        # Code spans and blocks carry their own monospace family from the
-        # importer, so only the text colour is forced here.
-        style = QTextCharFormat()
-        style.setForeground(theme.color(typography.INK))
-        cursor.mergeCharFormat(style)
-        self._normalize_text_fonts(start, end)
+        # Text colour, families and syntax colours already arrived with the
+        # fragment (see `_markdown_fragment`); only block formats stay live.
         ranges = self._code_block_ranges()
         framed = self._framed_ranges(ranges)
         # Even short fences imported as <pre> must wrap instead of clipping.
@@ -1609,10 +1650,9 @@ class ChatMessage(QWidget):
             cursor.mergeBlockFormat(wrapping)
         # 缩进/防裁折行只给真围栏块；行内代码独占行不上框也不动布局。
         self._wrap_code_blocks(framed)
-        self._highlight_code_blocks(ranges)
         self._refresh_code_overlays()
 
-    def _normalize_text_fonts(self, start, end):
+    def _normalize_text_fonts(self, start, end, *, document=None):
         """Give every imported run explicit families, including after code.
 
         A Markdown fragment doesn't carry its document's default font. Runs
@@ -1620,7 +1660,8 @@ class ChatMessage(QWidget):
         Check code's requested fixed pitch rather than an installed font's
         resolved pitch, which varies with available platform fallbacks.
         """
-        document = self.body.document()
+        if document is None:
+            document = self.body.document()
         ranges = []
         block = document.findBlock(start)
         while block.isValid() and block.position() <= end:
@@ -1654,13 +1695,14 @@ class ChatMessage(QWidget):
             style.setFontStyleStrategy(font.styleStrategy())
             cursor.mergeCharFormat(style)
 
-    def _code_block_ranges(self):
+    def _code_block_ranges(self, *, document=None):
         """找出围栏代码块：连续整行都是等宽字体的段落。
 
         行内 code span 会和正文混在同一行，只有整段等宽的连续行才可能是
         ``` 包起来的块——这正是要加卡片和复制按钮的对象。
         """
-        document = self.body.document()
+        if document is None:
+            document = self.body.document()
         runs, current = [], None
         block = document.firstBlock()
         while block.isValid():
@@ -1754,29 +1796,42 @@ class ChatMessage(QWidget):
         """
         document = self.body.document()
         for begin, finish in ranges:
-            blocks = []
             probe = document.findBlock(begin)
+            if not probe.isValid():
+                continue
+            first_position = probe.position()
+            last_position = first_position
             while probe.isValid() and probe.position() < finish:
-                blocks.append(probe)
+                last_position = probe.position()
                 probe = probe.next()
-            for index, item in enumerate(blocks):
-                layout = QTextBlockFormat()
-                layout.setLeftMargin(10)
-                layout.setRightMargin(10)
-                layout.setNonBreakableLines(False)
-                if index == 0:
-                    # Keep the copy action above code, rather than over its
-                    # first line when the card is compact.
-                    layout.setTopMargin(CODE_HEADER_HEIGHT+8)
-                if index == len(blocks) - 1:
-                    layout.setBottomMargin(8)
-                setter = QTextCursor(document)
-                setter.setPosition(item.position())
-                setter.mergeBlockFormat(layout)
+            # 整段一次 merge：早年逐行 merge 时每一行都让文档重排一次
+            # （图书馆那条会话实测 652 行 ≈ 344ms）。首行/末行的页眉留白
+            # 仍然是单块 merge，保持原样。
+            run = QTextCursor(document)
+            run.setPosition(first_position)
+            run.setPosition(max(first_position, finish-1), QTextCursor.MoveMode.KeepAnchor)
+            layout = QTextBlockFormat()
+            layout.setLeftMargin(10)
+            layout.setRightMargin(10)
+            layout.setNonBreakableLines(False)
+            run.mergeBlockFormat(layout)
+            header = QTextCursor(document)
+            header.setPosition(first_position)
+            top = QTextBlockFormat()
+            # Keep the copy action above code, rather than over its
+            # first line when the card is compact.
+            top.setTopMargin(CODE_HEADER_HEIGHT+8)
+            header.mergeBlockFormat(top)
+            footer = QTextCursor(document)
+            footer.setPosition(last_position)
+            bottom = QTextBlockFormat()
+            bottom.setBottomMargin(8)
+            footer.mergeBlockFormat(bottom)
 
-    def _highlight_code_blocks(self, ranges):
+    def _highlight_code_blocks(self, ranges, *, document=None):
         """轻量语法高亮：关键字/类型/方法/数字/字符串/注释，按块逐行上色。"""
-        document = self.body.document()
+        if document is None:
+            document = self.body.document()
         # 每次绘制都重新取色：主题可能在两次渲染之间被切换过。
         palette = {kind: theme.color(value) for kind, value in CODE_COLORS.items()}
         for begin, finish in ranges:
@@ -1816,6 +1871,9 @@ class ChatMessage(QWidget):
 
     def _refresh_code_overlays(self, *_):
         """维护每个代码块右上角的「复制」悬浮按钮的位置与显隐。"""
+        if self._defer_depth:
+            self._overlays_dirty = True
+            return
         ranges = self._framed_ranges(self._code_block_ranges())
         viewport = self.body.viewport()
         while len(self._code_buttons) < len(ranges):
