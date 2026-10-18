@@ -17,7 +17,7 @@ class TeamsScreen(ModalScreen):
     #team-list { height: 1fr; }
     #team-detail { height: 8; overflow-y: auto; }
     """
-    BINDINGS = [Binding("escape", "dismiss", "关闭"), Binding("s", "shutdown", "优雅退出"), Binding("k", "kill", "终止")]
+    BINDINGS = [Binding("escape", "cancel", "关闭"), Binding("s", "shutdown", "优雅退出"), Binding("k", "kill", "终止")]
 
     def __init__(self, manager, task_manager=None):
         super().__init__()
@@ -31,8 +31,16 @@ class TeamsScreen(ModalScreen):
             yield Static(id="team-detail")
 
     def on_mount(self):
+        # 列表必须拿到焦点：否则 ↑↓ / s / k 看似"没反应"。
+        self.query_one("#team-list", OptionList).focus()
         self.refresh_teams()
         self.set_interval(0.5, self.refresh_teams)
+
+    def action_cancel(self) -> None:
+        # 主应用对 Esc 有 priority 绑定（cancel_turn），弹屏必须提供
+        # action_cancel 才能被它委派关闭——漏掉这个动作，Esc 就会被吞掉，
+        # 用户会被困在弹屏里（历史 bug：团队面板关不掉）。
+        self.dismiss(None)
 
     def refresh_teams(self):
         options = self.query_one("#team-list", OptionList)

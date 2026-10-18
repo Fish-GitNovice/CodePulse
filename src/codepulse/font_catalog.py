@@ -19,7 +19,7 @@ CHAT_FONT_CHOICES = (
     "Segoe UI",
 )
 FONT_STACK_CSS = ", ".join(f"'{name}'" for name in FONT_STACK)
-BODY_SIZE = 14
+BODY_SIZE = 15
 UI_SIZE = 14
 
 

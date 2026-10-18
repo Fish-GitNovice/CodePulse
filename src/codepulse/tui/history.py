@@ -34,30 +34,30 @@ class SessionScreen(ModalScreen[tuple[str, str | None]]):
     CSS = """
     SessionScreen {
         align: left top;
-        background: #0d1117;
+        background: #090e16;
     }
-    #history-shell { width: 1fr; height: 1fr; background: #0d1117; }
+    #history-shell { width: 1fr; height: 1fr; background: #090e16; }
     #history-topbar {
         width: 1fr; height: 2; padding: 0 2; align: left middle;
-        border-bottom: solid #30363d;
+        border-bottom: solid #293443;
     }
-    #history-title { width: auto; color: #f0f6fc; text-style: bold; }
+    #history-title { width: auto; color: #e4eaf4; text-style: bold; }
     #history-project { width: 1fr; color: #6e7681; padding-left: 2; }
-    #history-top-hint { width: auto; color: #8b949e; }
+    #history-top-hint { width: auto; color: #8290a6; }
     #history-body { width: 1fr; height: 1fr; }
     #history-table { width: 1fr; height: 1fr; background: transparent; border: none; }
-    #history-table > .datatable--header { background: transparent; color: #8b949e; }
+    #history-table > .datatable--header { background: transparent; color: #8290a6; }
     #history-table > .datatable--cursor { background: #212b36; }
     #history-table > .datatable--hover { background: #1c2430; }
     #history-detail {
         width: 30; height: 1fr; padding: 1 2;
-        border-left: solid #30363d; color: #8b949e;
+        border-left: solid #293443; color: #8290a6;
     }
-    #history-detail-title { color: #f0f6fc; text-style: bold; }
-    #history-empty { padding: 1 2; color: #8b949e; }
+    #history-detail-title { color: #e4eaf4; text-style: bold; }
+    #history-empty { padding: 1 2; color: #8290a6; }
     #history-search { height: 3; margin: 0 2; }
-    #history-footer { height: 2; padding: 0 2; align: left middle; border-top: solid #30363d; }
-    #history-hints { color: #8b949e; }
+    #history-footer { height: 2; padding: 0 2; align: left middle; border-top: solid #293443; }
+    #history-hints { color: #8290a6; }
     ConfirmScreen { align: center middle; }
     """
 
@@ -73,7 +73,10 @@ class SessionScreen(ModalScreen[tuple[str, str | None]]):
                 yield Static("会话历史", id="history-title")
                 yield Static(f"Group: {_short(self._project_dir, 60)}", id="history-project")
                 yield Static("Esc 返回", id="history-top-hint")
-            yield Input(placeholder="输入关键词搜索会话 · ↓ 选择", id="history-search")
+            search = Input(placeholder="输入关键词搜索会话 · ↓ 选择", id="history-search")
+            # 关闭光标闪烁：与主输入框一致，光标常显不再一亮一灭。
+            search.cursor_blink = False
+            yield search
             with Horizontal(id="history-body"):
                 table = DataTable(id="history-table", cursor_type="row", zebra_stripes=False)
                 table.add_columns("会话", "消息", "更新时间", "模型", "大小")

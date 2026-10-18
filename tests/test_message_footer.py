@@ -7,12 +7,14 @@ import time
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QEnterEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 from codepulse import desktop_glass, desktop_theme as theme
+from codepulse import sessions as session_store
 from codepulse.conversation import Conversation
 from codepulse.desktop_chat import ChatMessage
-from codepulse.llm import Message
+from codepulse.llm import Message, ThinkingBlock
 from codepulse.preferences import Preferences
 from codepulse.sessions import save_session
 
@@ -59,6 +61,16 @@ def make_message(qapp):
 
 def bounds(widget, ancestor):
     return widget.rect().translated(widget.mapTo(ancestor, QPoint()))
+
+
+def settle_layout(qapp):
+    # The renderer now owns a catch-up clock; allow its scheduled commits and
+    # 250 ms cursor retirement before comparing completed layout/actions.
+    QTest.qWait(300)
+    # Resizing a QTextBrowser posts another nested layout request after the
+    # first pass; wait for those requests before comparing painted geometry.
+    for _ in range(5):
+        qapp.processEvents()
 
 
 def hover_event(event_type):
@@ -126,9 +138,93 @@ def test_clock_stays_separate_from_live_and_finished_elapsed_time(make_message):
     assert message.time_label.text() == "09:05"
     activity.finish(elapsed_seconds=90)
     message._refresh_footer()
-    assert "用时" in activity.summary_toggle.text()
+    assert activity.summary_toggle.text() == "已处理 1m30s"
     assert message.time_label.text() == "09:05"
     assert message.time_label.isVisible()
+
+
+@pytest.mark.parametrize("chosen", [theme.LIGHT, theme.DARK])
+@pytest.mark.parametrize("historical", [False, True])
+def test_process_precedes_answer_without_owning_its_content(make_message, qapp, chosen, historical):
+    message = make_message(chosen=chosen, text="", historical=historical)
+    activity = message.add_activity(None if historical else time.monotonic())
+    activity.add_reasoning("先收到的思考过程")
+    for chunk in ("## 回答\n\n", "正文第一段。\n\n", "正文第二段。"):
+        message.append(chunk)
+        settle_layout(qapp)
+        assert message.column_layout.indexOf(activity) < message.column_layout.indexOf(message.body)
+        if activity.isVisible():
+            assert bounds(activity, message).bottom() < bounds(message.body, message).top()
+    if historical:
+        message.set_body_preview("完整历史正文。\n\n" * 10)
+        settle_layout(qapp)
+        button = message.body_expand_button
+        assert bounds(message.body, message).bottom() < bounds(button, message).top()
+        assert message.column_layout.indexOf(activity) < message.column_layout.indexOf(button)
+        button.click()
+    activity.finish()
+    settle_layout(qapp)
+    assert activity.summary_toggle.isVisible()
+    assert bounds(activity.summary_toggle, message).bottom() < bounds(message.body, message).top()
+    activity.summary_toggle.click()
+    settle_layout(qapp)
+    assert activity.reasoning.isVisible()
+    assert bounds(activity.summary_toggle, message).bottom() < bounds(message.body, message).top()
+    assert bounds(activity, message).bottom() < bounds(message.body, message).top()
+    assert bounds(message.body, message).bottom() < bounds(message.footer_slot, message).top()
+
+
+def test_elapsed_header_stays_above_reply_through_theme_changes_and_collapse(make_message, qapp):
+    message = make_message(text="回答正文。")
+    activity = message.add_activity(time.monotonic())
+    activity.add_reasoning("思考过程。")
+    assert activity.summary_toggle.isHidden()
+    activity.finish(elapsed_seconds=15)
+    for chosen in (theme.DARK, theme.LIGHT):
+        theme.set_theme(chosen)
+        message.apply_appearance(Preferences(theme=chosen, chat_font_size=14))
+        for _ in range(2):
+            activity.summary_toggle.click()
+            settle_layout(qapp)
+            assert activity.summary_toggle.text().startswith("已处理 15s")
+            assert bounds(activity.summary_toggle, message).bottom() < bounds(message.body, message).top()
+            if activity.isVisible():
+                assert bounds(activity, message).bottom() < bounds(message.body, message).top()
+            assert message.body.isVisible() and '回答正文' in message.body.toPlainText()
+    activity.set_show_elapsed(False)
+    settle_layout(qapp)
+    assert activity.summary_toggle.isVisible() and "已处理" not in activity.summary_toggle.text()
+    assert bounds(activity.summary_toggle, message).bottom() < bounds(message.body, message).top()
+
+
+@pytest.mark.parametrize("ending", [{}, {"error": "offline"}, {"stopped": True}])
+def test_reply_footer_waits_for_turn_end_through_theme_and_timestamp_changes(make_message, qapp, ending):
+    message = make_message(text="")
+    message.set_generating(True)
+    activity = message.add_activity(time.monotonic())
+    assert message.footer.isHidden() and not message.copy_button.isEnabled()
+    activity.add_reasoning("正在分析")
+    message.append("逐步生成的正文。")
+    message.set_timestamp(datetime(2025, 7, 16, 12, 24).timestamp())
+    for chosen in (theme.DARK, theme.LIGHT):
+        theme.set_theme(chosen)
+        message.apply_appearance(Preferences(theme=chosen, chat_font_size=14))
+        settle_layout(qapp)
+        assert message.footer.isHidden()
+        assert not message.time_label.isVisible() and not message.copy_button.isVisible()
+        assert not message.copy_button.isEnabled()
+        assert message.footer_slot.isVisible() and message.footer_slot.height() == 28
+    # Activity finishes before the turn's busy flag is cleared. Timestamp sync
+    # or this signal must not expose actions in the intervening state.
+    activity.finish(**ending)
+    settle_layout(qapp)
+    assert message.footer.isHidden()
+    before = (message.height(), message.column.geometry(), bounds(message.footer_slot, message))
+    message.set_generating(False)
+    settle_layout(qapp)
+    assert message.footer.isVisible() and message.time_label.text() == "12:24"
+    assert message.copy_button.isVisible() and message.copy_button.isEnabled()
+    assert (message.height(), message.column.geometry(), bounds(message.footer_slot, message)) == before
 
 
 def test_theme_round_trip_keeps_footer_in_layout_and_visible(make_message, qapp):
@@ -160,9 +256,13 @@ def test_restored_history_retains_clock_and_first_aggregated_assistant_timestamp
     base = datetime(2025, 7, 16, 12, 24).timestamp()
     conversation = Conversation.from_messages([
         Message("user", "历史问题", created_at=base),
-        Message("assistant", "第一段回答", created_at=base + 60),
+        Message("assistant", "第一段回答", created_at=base + 60,
+                thinking_blocks=[ThinkingBlock("历史思考过程")]),
         Message("assistant", "第二段回答", created_at=base + 180),
     ])
+    # 预置档案归桌面端作用域：会话记录按客户端分域后，按默认（终端）作用域写下的
+    # 会话不会出现在桌面端窗口里。
+    session_store.set_client(session_store.CLIENT_DESKTOP)
     save_session(str(tmp_path), "clock-history", conversation, title="历史时间")
     window = desktop_glass.SilverDesktopApp(tmp_path)
     window.user_config_path = tmp_path / "unused-config.yaml"
@@ -178,6 +278,11 @@ def test_restored_history_retains_clock_and_first_aggregated_assistant_timestamp
             assert "第一段回答" in assistant.body.toPlainText()
             assert "第二段回答" in assistant.body.toPlainText()
             assert user.footer.isVisible() and assistant.footer.isVisible()
+            if assistant.activity.process_content.isHidden():
+                assistant.activity.summary_toggle.click()
+            settle_layout(qapp)
+            assert bounds(assistant.activity.summary_toggle, assistant).bottom() < bounds(assistant.body, assistant).top()
+            assert bounds(assistant.activity, assistant).bottom() < bounds(assistant.body, assistant).top()
     finally:
         window.close()
         window.deleteLater()

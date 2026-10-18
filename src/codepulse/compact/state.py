@@ -9,6 +9,8 @@ import secrets
 import threading
 import time
 
+from .const import AUTO_FAILURE_LIMIT
+
 
 @dataclass
 class ReplacementState:
@@ -54,7 +56,7 @@ class AutoCompactState:
     def failed(self) -> bool:
         with self.lock:
             self.consecutive_failures += 1
-            return self.consecutive_failures >= 3
+            return self.consecutive_failures >= AUTO_FAILURE_LIMIT
 
     def succeeded(self) -> None:
         with self.lock:
@@ -62,7 +64,7 @@ class AutoCompactState:
 
     def tripped(self) -> bool:
         with self.lock:
-            return self.consecutive_failures >= 3
+            return self.consecutive_failures >= AUTO_FAILURE_LIMIT
 
 
 @dataclass
@@ -84,13 +86,19 @@ class SessionRuntime:
 
     @property
     def tool_results_dir(self) -> Path:
-        path = self.root / ".codepulse" / "sessions" / self.session_id / "tool-results"
+        path = self.session_dir / "tool-results"
         path.mkdir(parents=True, exist_ok=True)
         return path
 
     @property
     def session_dir(self) -> Path:
-        return self.root / ".codepulse" / "sessions" / self.session_id
+        """会话目录；必须经 `sessions.sessions_dir` 取，才带上客户端作用域。
+
+        这里曾手写 `root/".codepulse"/"sessions"/<id>`：路径写死之后，桌面端的
+        工具结果与压缩归档会落进终端的会话目录，两端又串在一起。
+        """
+        from ..sessions import sessions_dir
+        return sessions_dir(self.root) / self.session_id
 
     def append_reminders(self, prompts: list[str]) -> None:
         texts = [text for text in prompts if text and text.strip()]

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QApplication
 from PySide6.QtTest import QTest
 
 from codepulse import desktop_conversations, desktop_glass, desktop_theme as theme
+from codepulse import sessions as session_store
 from codepulse.conversation import Conversation
 from codepulse.sessions import save_session
 
@@ -26,6 +27,9 @@ def qapp():
 def window(qapp, monkeypatch, tmp_path):
     monkeypatch.setattr(desktop_glass, "load", lambda _: SimpleNamespace(
         providers=[SimpleNamespace(name="local", model="offline")]))
+    # 预置的档案必须写进**桌面端**的存储根（`sessions/desktop/`）：两端会话记录
+    # 现在互不可见，按默认（终端）作用域写下的会话，桌面端列表里根本不会出现。
+    session_store.set_client(session_store.CLIENT_DESKTOP)
     for name in ("alpha", "beta", "gamma"):
         conversation = Conversation()
         for index in range(64):

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -42,6 +43,7 @@ async def run_git(work_dir: str | Path, *args: str) -> str:
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        **({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}),
     ))
     try:
         stdout, stderr = await asyncio.wait_for(process.communicate(), GIT_TIMEOUT)
@@ -57,8 +59,6 @@ async def run_git(work_dir: str | Path, *args: str) -> str:
 
 def git_toplevel(path: str | Path) -> str | None:
     """同步取仓库根目录（仅构造 Manager 时用一次）；不是 git 仓库返回 None。"""
-    import subprocess
-
     try:
         result = subprocess.run(
             ["git", "-C", str(path), "rev-parse", "--show-toplevel"],

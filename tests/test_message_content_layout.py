@@ -6,13 +6,13 @@ import time
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, Qt
-from PySide6.QtGui import QColor, QImage
+from PySide6.QtGui import QColor, QFontMetricsF, QImage, QTextDocument
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
 from codepulse import desktop_glass
+from codepulse import desktop_typography as typography
 from codepulse.desktop_attachments import encode_image
-from codepulse.desktop_chat import natural_text_width
 
 
 @pytest.fixture(scope="module")
@@ -83,16 +83,23 @@ def test_short_user_and_model_messages_shrink_to_their_content(window, qapp):
     assert_body_fits(model)
 
 
-def test_short_user_bubble_has_equal_horizontal_padding(window, qapp):
+@pytest.mark.parametrize('text', ['你能做些什么', '这个东西适合进公开仓吗？', '可以了吗？', 'Hello!', '你好'])
+def test_short_user_bubble_has_equal_visible_padding(window, qapp, text):
     assert window._apply_settings(
         replace(window.preferences, chat_font_size=18), changed_fields={"chat_font_size"}
     )
-    user = window._start_message("user", "你能做些什么")
+    user = window._start_message("user", text)
     settle(qapp)
 
-    margins = user.user_bubble.layout().contentsMargins()
-    assert margins.left() == margins.right()
-    assert user.user_bubble.width() == natural_text_width(user.body) + margins.left() + margins.right()
+    image = user.body.viewport().grab().toImage()
+    ink = [x for y in range(image.height()) for x in range(image.width())
+           if min(image.pixelColor(x, y).getRgb()[:3]) > 225]
+    assert ink
+    origin = user.body.viewport().mapTo(user.user_bubble, QPoint()).x()
+    scale = image.devicePixelRatio()
+    left = origin+min(ink)/scale
+    right = user.user_bubble.width()-origin-(max(ink)+1)/scale
+    assert abs(left-right) <= 2, (left, right)
     assert_body_fits(user)
 
 
@@ -108,7 +115,7 @@ def test_collapsed_activity_does_not_force_a_short_model_reply_to_full_width(win
 
 
 @pytest.mark.parametrize("window_width", [940, 1280, 1920])
-@pytest.mark.parametrize("sidebar_fraction", [.20, .40])
+@pytest.mark.parametrize("sidebar_fraction", [.16, .20, .40])
 def test_user_message_right_edge_tracks_input_card_at_responsive_sizes(
     window, qapp, window_width, sidebar_fraction
 ):
@@ -193,6 +200,8 @@ def test_theme_padding_and_large_fonts_reflow_existing_messages(window, qapp, ap
     window.navigation_splitter.moveSplitter(round(window.width()*.4), 1)
     assert window._apply_settings(replace(window.preferences, theme=appearance), changed_fields={"theme"})
     settle(qapp)
+    ink = user.body.document().firstBlock().begin().fragment().charFormat().foreground().color()
+    assert ink == QColor(typography.INK)
     assert_body_fits(user)
     assert_body_fits(model)
     assert window._apply_settings(replace(window.preferences, chat_font_size=24), changed_fields={"chat_font_size"})
@@ -257,3 +266,83 @@ def test_code_copy_overlay_tracks_the_content_sized_viewport(window, qapp, code)
     settle(qapp)
     assert button.x()+button.width() <= model.body.viewport().width()
     assert button.text().startswith("已复制")
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_markdown_keeps_heading_levels_and_list_gutters(window, qapp, streamed):
+    source = (
+        "这是一段导语，保持普通正文。\n\n"
+        "## 目录与主要模块\n\n### 后端\n\n"
+        "路径：`backend`\n\n"
+        "- `backend/run.py`\n  - 启动入口\n  - 开启服务\n"
+        "- `backend/app/main.py`\n\n"
+        "## 检查顺序\n\n1. 安装依赖\n2. 启动服务\n\n最后一段正文。"
+    )
+    row = window._start_message("assistant")
+    if streamed:
+        for offset in range(0, len(source), 23):
+            row.append(source[offset:offset+23])
+    else:
+        row.append(source)
+    settle(qapp)
+    document = row.body.document()
+    expected = QTextDocument()
+    expected.setMarkdown(row._with_hard_breaks(source))
+    assert document.toPlainText() == expected.toPlainText()
+    headings, depths = {}, {}
+    block = document.firstBlock()
+    while block.isValid():
+        if block.blockFormat().headingLevel():
+            headings[block.text()] = block.blockFormat().headingLevel()
+        if block.textList():
+            depths[block.text()] = block.textList().format().indent()
+            marker_font = block.charFormat().font().resolve(document.defaultFont())
+            assert block.begin().fragment().charFormat().fontWordSpacing() == 0
+            if block.text() in {"backend/run.py", "backend/app/main.py", "启动入口", "开启服务"}:
+                assert QFontMetricsF(marker_font).horizontalAdvance(" ") >= 8
+        block = block.next()
+    assert headings == {"目录与主要模块": 2, "后端": 3, "检查顺序": 2}
+    assert depths == {"backend/run.py": 1, "启动入口": 2, "开启服务": 2,
+                      "backend/app/main.py": 1, "安装依赖": 1, "启动服务": 1}
+    assert row._md_text == source
+    assert_body_fits(row)
+
+
+def test_painted_list_bullet_leaves_a_clear_gap_before_inline_code(window, qapp):
+    row = window._start_message("assistant", "- `backend/run.py`\n- `backend/app/main.py`")
+    row.body.setStyleSheet(row.body.styleSheet()+" background:#000000;")
+    settle(qapp)
+    rect = row.body.inline_code_rects()[0]
+    pixmap = row.body.viewport().grab()
+    pixels = pixmap.toImage()
+    scale = pixmap.devicePixelRatio()
+    rightmost = -1
+    for x in range(max(0, round((rect.left()-30)*scale)), round(rect.left()*scale)):
+        for y in range(max(0, round((rect.top()-3)*scale)), min(pixels.height(), round((rect.bottom()+3)*scale))):
+            color = pixels.pixelColor(x, y)
+            if color.red() > 220 and color.green() > 220 and color.blue() > 220:
+                rightmost = max(rightmost, x)
+    assert rightmost >= 0, "The actual painted marker must be visible"
+    assert rect.left()-(rightmost+1)/scale >= 4, "The bullet must not touch the code background"
+
+
+@pytest.mark.parametrize("appearance", ["dark", "light"])
+def test_heading_spacing_scales_with_font_and_keeps_code_header(window, qapp, appearance):
+    source = "## 章节标题\n\n### 小节标题\n\n正文段落。\n\n```python\nx = 1\ny = 2\nz = 3\nw = 4\n```"
+    row = window._start_message("assistant", source)
+    assert window._apply_settings(replace(window.preferences, theme=appearance, chat_font_size=24),
+                                  changed_fields={"theme", "chat_font_size"})
+    settle(qapp)
+    heading_sizes = []
+    block = row.body.document().firstBlock()
+    while block.isValid():
+        if block.blockFormat().headingLevel():
+            font = block.begin().fragment().charFormat().font().resolve(row.body.document().defaultFont())
+            heading_sizes.append(font.pixelSize())
+            assert block.blockFormat().lineHeight() > font.pixelSize()
+            assert block.blockFormat().bottomMargin() > 0
+        if block.text() == "x = 1":
+            assert block.blockFormat().topMargin() >= 30
+        block = block.next()
+    assert heading_sizes[0] > heading_sizes[1] > 24
+    assert_body_fits(row)

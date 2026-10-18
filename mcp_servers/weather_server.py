@@ -1,7 +1,7 @@
 """CodePulse 天气查询 MCP Server。
 
-专治拼音歧义：中文城市名先经 Open-Meteo 地理编码 API（language=zh）解析，
-按省份过滤后取坐标，再做天气预报查询——"玉林"不会被查成"榆林"。
+中文城市名先精确核对地理编码候选，再按省份筛选和坐标消重。
+搜索结果不匹配时报告未找到，不用相近名称替代用户原文。
 免费公开 API，无需任何密钥。
 
 在 .codepulse.yaml 中的接法：
@@ -17,6 +17,7 @@ import time
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+from codepulse.entities import resolve_places
 
 GEOCODING_API = "https://geocoding-api.open-meteo.com/v1/search"
 FORECAST_API = "https://api.open-meteo.com/v1/forecast"
@@ -74,48 +75,40 @@ WMO_CODES = {
 mcp = FastMCP("codepulse-weather")
 
 
-def _geocode(city: str, province: str) -> dict | list[dict]:
+def _geocode(city: str, province: str, location_id: str = '') -> dict | list[dict]:
     """把中文城市名解析成坐标；有歧义时返回候选列表。"""
     data = _get_json(
         GEOCODING_API,
         {"name": city, "language": "zh", "count": 10},
     )
-    results = data.get("results") or []
+    results = resolve_places(city, province, data.get("results") or [])
     if not results:
-        raise ValueError(f"没有找到城市「{city}」，请确认名称或改用坐标。")
-    if province:
-        results = [r for r in results if province in str(r.get("admin1", ""))]
-        if not results:
-            raise ValueError(f"没有找到「{province}{city}」，请确认省份和城市名称。")
-    distinct = {}
-    for item in results:
-        key = (item.get("admin1", ""), item.get("name", ""))
-        distinct.setdefault(key, item)
-    if province or len(distinct) <= 1:
-        chosen = next(iter(distinct.values()))
-        return {
-            "name": chosen.get("name"),
-            "admin1": chosen.get("admin1", ""),
-            "latitude": chosen["latitude"],
-            "longitude": chosen["longitude"],
-        }
-    return [
-        {"name": item.get("name"), "admin1": item.get("admin1", ""), "latitude": item["latitude"], "longitude": item["longitude"]}
-        for item in distinct.values()
-    ]
+        raise ValueError(f"没有找到「{province}{city}」的精确匹配，未用相近名称替代。")
+    locations = [{**item, 'location_id': str(item.get('id') or f"{item['latitude']},{item['longitude']}")}
+                 for item in results]
+    if location_id:
+        locations = [item for item in locations if item['location_id'] == location_id]
+        if not locations:
+            raise ValueError(f"没有找到「{province}{city}」对应的地点标识。")
+    return locations[0] if len(locations) == 1 else locations
 
 
 @mcp.tool(annotations={"readOnlyHint": True})
-def get_weather(city: str, province: str = "") -> str:
-    """查询中国城市当前天气和未来 7 天预报（含今天）。城市重名时请用 province 参数区分省份，例如 get_weather(city="玉林", province="广西")。"""
-    resolved = _geocode(city, province)
+def get_weather(city: str, province: str = "", location_id: str = '') -> str:
+    """按用户原文的中文城市名查询中国城市当前天气和七天预报。可附省份；仅工具返回 needs_confirmation 时结合上下文选候选，仍无法确定才询问；同省重名可用返回的 location_id 重查。"""
+    try:
+        resolved = _geocode(city, province, location_id) if location_id else _geocode(city, province)
+    except ValueError as exc:
+        return json.dumps({'status': 'not_found', 'query': {'city': city, 'province': province},
+                           'message': str(exc)}, ensure_ascii=False)
     if isinstance(resolved, list):
-        options = "；".join(f"{item['admin1']}{item['name']}（{item['latitude']},{item['longitude']}）" for item in resolved)
-        return (
-            f"城市「{city}」存在多个同名地点：{options}。"
-            "请确认用户指哪一个（必要时先询问），然后用 province 参数重新调用，"
-            f'例如 get_weather(city="{city}", province="{resolved[0]["admin1"]}")。'
-        )
+        return json.dumps({'status': 'needs_confirmation', 'query': {'city': city, 'province': province},
+                           'missing_information': '地点所属行政区或地点标识',
+                           'options': [{'label': ''.join(str(item.get(k, '')) for k in ('admin1', 'admin2', 'admin3', 'name')),
+                                        'value': str(item['name']), 'province': item.get('admin1', ''),
+                                        'location_id': item.get('location_id', f"{item['latitude']},{item['longitude']}"),
+                                        'latitude': item['latitude'], 'longitude': item['longitude']}
+                                       for item in resolved]}, ensure_ascii=False)
     latitude, longitude = resolved["latitude"], resolved["longitude"]
     place = f"{resolved['admin1']}{resolved['name']}"
     data = _get_json(
@@ -132,6 +125,7 @@ def get_weather(city: str, province: str = "") -> str:
     current = data["current"]
     daily = data["daily"]
     forecast = {
+        'status': 'ok',
         "地点": place,
         "坐标": f"{latitude},{longitude}",
         "当前天气": _wmo_text(current["weather_code"]),

@@ -76,3 +76,83 @@ def test_switching_provider_with_history_requires_confirmation(monkeypatch, tmp_
             assert app.conversation.history[0].content == "keep this until confirmed"
 
     asyncio.run(check())
+
+
+def _last_log_text(app) -> str:
+    from rich.text import Text as RichText
+
+    blocks = list(app.query_one("#log").query(".transcript-block"))
+    assert blocks, "转录流里应该已经写入提示"
+    content = blocks[-1].render() if hasattr(blocks[-1], "render") else blocks[-1].content
+    return content.plain if isinstance(content, RichText) else str(content)
+
+
+def test_open_settings_without_providers_writes_hint_instead_of_crashing(monkeypatch, tmp_path):
+    """0 个 provider 时设置页的 Select 会抛 EmptySelectError；
+    正确行为是不弹屏、把配置方法写进转录。"""
+    async def check():
+        app = CodePulseApp([], registry=new_default_registry(tmp_path), preferences_path=str(tmp_path / "settings.yaml"))
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.press("enter")
+            await pilot.press("left")
+            await pilot.pause()
+            assert len(app.screen_stack) == 1, "空 provider 不应弹出设置屏（会崩）"
+            assert "尚未配置任何 provider" in _last_log_text(app)
+
+    asyncio.run(check())
+
+
+def test_submit_without_provider_reports_instead_of_silent_drop(monkeypatch, tmp_path):
+    """provider 未就绪时提交消息：必须有可见报错，不能静默吞掉（会被当成卡死）。"""
+    from codepulse.tui.app import InputArea
+
+    async def check():
+        app = CodePulseApp([], registry=new_default_registry(tmp_path), preferences_path=str(tmp_path / "settings.yaml"))
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.press("enter")
+            await app._submit(InputArea.Submitted("你好"))
+            await pilot.pause()
+            assert app.stream_task is None
+            assert "模型尚未就绪" in _last_log_text(app)
+
+    asyncio.run(check())
+
+
+def _last_log_text(app) -> str:
+    from rich.text import Text as RichText
+
+    blocks = list(app.query_one("#log").query(".transcript-block"))
+    assert blocks, "转录流里应该已经写入提示"
+    content = blocks[-1].render() if hasattr(blocks[-1], "render") else blocks[-1].content
+    return content.plain if isinstance(content, RichText) else str(content)
+
+
+def test_open_settings_without_providers_writes_hint_instead_of_crashing(monkeypatch, tmp_path):
+    """0 个 provider 时设置页的 Select 会抛 EmptySelectError；
+    正确行为是不弹屏、把配置方法写进转录。"""
+    async def check():
+        app = CodePulseApp([], registry=new_default_registry(tmp_path), preferences_path=str(tmp_path / "settings.yaml"))
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.press("enter")
+            await pilot.press("left")
+            await pilot.pause()
+            assert len(app.screen_stack) == 1, "空 provider 不应弹出设置屏（会崩）"
+            assert "尚未配置任何 provider" in _last_log_text(app)
+
+    asyncio.run(check())
+
+
+def test_submit_without_provider_reports_instead_of_silent_drop(monkeypatch, tmp_path):
+    """provider 未就绪时提交消息：必须有可见报错，不能静默吞掉（会被当成卡死）。"""
+    from codepulse.tui.app import InputArea
+
+    async def check():
+        app = CodePulseApp([], registry=new_default_registry(tmp_path), preferences_path=str(tmp_path / "settings.yaml"))
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.press("enter")
+            await app._submit(InputArea.Submitted("你好"))
+            await pilot.pause()
+            assert app.stream_task is None
+            assert "模型尚未就绪" in _last_log_text(app)
+
+    asyncio.run(check())

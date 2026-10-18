@@ -41,12 +41,14 @@ from .errors import (
     NetworkError,
     PromptTooLongError,
     RateLimitError,
+    ResponseIncompleteError,
     TRANSIENT_STATUS,
     UpstreamError,
 )
 from .serialization import build_openai_input
 from .tools import build_tool_definitions, complete_tool_call
 from .validator import resolve_context_window
+from ..request_trace import record_transport
 
 if TYPE_CHECKING:
     from ..conversation import Conversation
@@ -97,10 +99,11 @@ class OpenAIProvider:
             input_items.append({"role": "user", "content": req.reminder})
 
         # 注意：Responses 的预算参数叫 max_output_tokens（Chat Completions 叫 max_tokens）
+        # 请求级覆盖优先（压缩摘要需要比 provider 默认更长的输出预算）。
         kwargs: dict[str, Any] = {
             "model": self._model,
             "input": input_items,  # type: ignore[arg-type]
-            "max_output_tokens": self._max_output_tokens,
+            "max_output_tokens": req.max_output_tokens or self._max_output_tokens,
             "stream": True,
         }
         # 采样参数先铺底、结构字段后覆盖：用户 params 能调 temperature，但不能顶掉 input。
@@ -114,13 +117,18 @@ class OpenAIProvider:
             # 开启扩展思考：让 gpt-5 一类推理模型回传可读的推理摘要
             # （reasoning_summary_text.delta → ThinkingDelta → 界面"思考过程"区）。
             # 部分中转站不认识该参数，可在 config.yaml 里把 thinking 关掉。
-            kwargs["reasoning"] = {"summary": "auto"}
+            reasoning = dict(kwargs.get('reasoning') or {})
+            reasoning.setdefault('summary', 'auto')
+            kwargs['reasoning'] = reasoning
+
+        record_transport(req, kwargs, 'openai')
 
         usage_in = usage_out = 0
         cache_read = cache_write = 0
         stop_reason = "end_turn"
         completed = False
         has_calls = False
+        response_id = response_model = ''
         output_items: list[dict[str, Any]] = []
         item_call_ids: dict[str, str] = {}
 
@@ -147,6 +155,8 @@ class OpenAIProvider:
                             yield complete_tool_call(event.item.call_id, event.item.name, event.item.arguments)
                     elif etype == "response.completed":
                         completed = True
+                        response_id = getattr(event.response, 'id', '') or ''
+                        response_model = getattr(event.response, 'model', '') or ''
                         usage = event.response.usage
                         usage_in = usage.input_tokens if usage else 0
                         usage_out = usage.output_tokens if usage else 0
@@ -163,7 +173,7 @@ class OpenAIProvider:
                         text = str(detail or getattr(event, "message", ""))
                         if any(term in text.lower().replace("_", " ") for term in ("context length", "maximum context", "prompt is too long", "too many tokens")):
                             raise PromptTooLongError(f"OpenAI 请求超过上下文窗口：{text}")
-                        raise LLMError(f"OpenAI 响应未成功完成：{etype}；{text}")
+                        raise ResponseIncompleteError(f"OpenAI 响应未成功完成：{etype}；{text}")
             if not completed:
                 raise LLMError("OpenAI 响应异常断流，未收到 response.completed")
             stop_reason = "tool_calls" if has_calls else "end_turn"
@@ -176,6 +186,8 @@ class OpenAIProvider:
                 cache_write=cache_write,
                 response_items=output_items,
                 input_includes_cache=True,
+                response_id=response_id,
+                response_model=response_model,
             )
         except asyncio.CancelledError:
             raise  # 取消语义：让上层正常结束任务

@@ -1,18 +1,4 @@
-"""第二轮审计：设置界面配色的**一致性**。
-
-第一轮解决的是"主界面深色时，设置窗必须是白的"。第二轮要保证的是：**同一块
-白面板里，所有控件用的是同一套白底配色**，不再有孤岛式的异类。回归这几条：
-
-- 「添加 / 编辑模型」表单窗也是恒白面板——它挂在设置窗底下，漏了它就成了
-  "白控件压在深灰底上"（用户截图里那块雾面灰的由来）；
-- 服务商列表走**登记模板**而不是裸 `setStyleSheet`——裸调用不随面板翻档，
-  主题刷新时会原地留一块浅灰；
-- 白底复选框要**显式画指示器**——样式表一接管 `QCheckBox`，Qt 就不再画默认
-  指示器，只剩一个孤零零的"✓"；
-- 壁纸编辑器的取景框衬底也要翻浅色，否则白面板正中挖出一块深色框；
-- 选中态色板全应用共用一支强调色浅色调，别的地方是 `#e2edfb`，设置分类不
-  该是另一支中性灰。
-"""
+"""Settings, provider forms and wallpaper controls share the selected palette."""
 
 from __future__ import annotations
 
@@ -90,11 +76,11 @@ def open_settings(window):
     return dialog
 
 
-def unmarked(root) -> list[str]:
-    """整棵子树里没有拿到浅色面板标记的控件（返回可读名字）。"""
+def forced_light_widgets(root) -> list[str]:
+    """Settings must not leave child controls pinned to the light theme."""
     widgets = [root, *root.findChildren(QWidget)]
     return [w.objectName() or type(w).__name__ for w in widgets
-            if w.property(theme.LIGHT_ISLAND_PROPERTY) is not True]
+            if w.property(theme.LIGHT_ISLAND_PROPERTY) is True]
 
 
 def sample_picture() -> QPixmap:
@@ -105,15 +91,11 @@ def sample_picture() -> QPixmap:
 
 # ── 子窗也是恒白面板 ──────────────────────────────────────────
 
-def test_provider_form_dialog_is_a_light_island(window):
-    """「添加 / 编辑模型」表单窗整棵子树都登记成浅色面板。
-
-    它挂在设置窗底下（`parent=window`），漏了这一步就是深色底 + 白色输入框。
-    """
+def test_provider_form_dialog_follows_the_app_theme(window):
     form = desktop_models.ProviderForm(window, existing=[], editing=None)
     try:
         assert len(form.dialog.findChildren(QWidget)) > 25, "表单窗应当构建出足够多的控件"
-        missing = unmarked(form.dialog)
+        missing = forced_light_widgets(form.dialog)
         assert not missing, f"这些控件没被登记成浅色面板：{missing[:8]}"
     finally:
         form.dialog.close()
@@ -121,11 +103,10 @@ def test_provider_form_dialog_is_a_light_island(window):
         QApplication.processEvents()
 
 
-def test_wallpaper_editor_is_a_light_island(window):
-    """壁纸编辑器（外观 → 调整大小与位置）同样恒白，且主次按钮有明确角色。"""
+def test_wallpaper_editor_follows_the_app_theme(window):
     editor = desktop_panels.WallpaperEditor(window, window, sample_picture(), 1.2, .5, .5)
     try:
-        missing = unmarked(editor.dialog)
+        missing = forced_light_widgets(editor.dialog)
         assert not missing, f"这些控件没被登记成浅色面板：{missing[:8]}"
         roles = {button.text(): button.objectName()
                  for button in editor.dialog.findChildren(desktop_glass.LiquidButton)}
@@ -134,6 +115,78 @@ def test_wallpaper_editor_is_a_light_island(window):
     finally:
         editor.dialog.close()
         editor.dialog.deleteLater()
+        QApplication.processEvents()
+
+
+# ── 下拉弹层：弹出列表也要跟主题 ─────────────────────────────
+
+def test_combo_popup_rules_are_part_of_the_combo_style():
+    """`_combo_style` 必须带 `QComboBox QAbstractItemView` 规则。
+
+    弹层是独立顶层窗口，`QComboBox` 那条只管闭合态；漏掉弹层规则的话，深色
+    面板上一拉就是一块白底 + 浅字的列表（字色继承深档，反而更看不清）。
+    """
+    style = desktop_panels._combo_style(light=True)
+    assert "QComboBox QAbstractItemView" in style, "弹层列表必须显式上色"
+    assert "selection-background-color" in style, "选中项也要有配色"
+    glass = desktop_panels._combo_style()
+    assert "QComboBox QAbstractItemView" in glass
+    assert glass != style, "两个档位不能共享同一份字面量（要各自走翻档）"
+
+
+def test_combo_popup_container_is_recolored(window):
+    """弹层**容器**（四周那圈边）不认父控件的样式表选择器，必须单独贴。"""
+    from codepulse.desktop_settings_style import palette, style_combo_popups
+
+    form = desktop_models.ProviderForm(window, existing=[], editing=None)
+    try:
+        style_combo_popups(form.dialog)
+        container = form._protocol.view().window()
+        assert palette()["field"] in container.styleSheet(), "弹层容器必须贴上当前档配色"
+        assert palette()["border"] in container.styleSheet()
+    finally:
+        form.dialog.close()
+        form.dialog.deleteLater()
+        QApplication.processEvents()
+
+
+def test_nested_settings_surface_refreshes_with_the_theme(qapp):
+    """嵌套的设置面（自己带 ROOT_PROPERTY 的弹窗）也要随主题重贴整表。
+
+    `refresh_surface(root)` 遍历子树时，内部控件走模板翻档；而嵌套 root（模型
+    表单弹窗）的模板被 `finish_surface` 清空了，以前没有任何分支会替它重贴
+    `stylesheet(p)`——对它直接调一次外层 refresh 就会漏。真实链路里
+    `refresh_widgets()` 会逐个 root 重刷，所以这条是给"直接对外层调 refresh"的
+    调用方上的保险。
+    """
+    from codepulse.desktop_settings_style import (
+        DARK_PALETTE,
+        LIGHT_PALETTE,
+        finish_surface,
+        refresh_surface,
+    )
+
+    was_dark = theme.is_dark()
+    page = QWidget()
+    page.setObjectName("settingsPage")
+    finish_surface(page, sheet=True)
+    form = desktop_models.ProviderForm(page, existing=[], editing=None)
+    page.show()
+    QApplication.processEvents()
+    try:
+        for name, shell in (("dark", DARK_PALETTE["shell"]), ("light", LIGHT_PALETTE["shell"])):
+            theme.set_theme(name)
+            refresh_surface(page)
+            QApplication.processEvents()
+            sheet = form.dialog.styleSheet()
+            assert shell in sheet, f"切到 {name} 档后，嵌套弹窗的样式表应当重贴（缺 {shell}）"
+            stale = LIGHT_PALETTE["shell"] if name == "dark" else DARK_PALETTE["shell"]
+            assert stale not in sheet, f"切到 {name} 档后仍残留旧档 shell 色 {stale}"
+    finally:
+        theme.set_theme("dark" if was_dark else "light")
+        form.dialog.close()
+        form.dialog.deleteLater()
+        page.deleteLater()
         QApplication.processEvents()
 
 
@@ -158,7 +211,9 @@ def test_provider_picker_registers_a_light_template(window):
 
         theme.refresh_widgets(window)
         QApplication.processEvents()
-        assert listing.styleSheet() == template, "主题刷新把服务商列表翻档了"
+        from codepulse.desktop_settings_style import palette
+        assert palette()["field"] in listing.styleSheet()
+        assert palette()["text"] in listing.styleSheet()
     finally:
         form.dialog.close()
         form.dialog.deleteLater()
@@ -175,7 +230,8 @@ def test_checkbox_indicator_is_drawn_explicitly():
     style = desktop_panels._check_style()
     assert "QCheckBox::indicator" in style, "必须显式声明指示器，否则 Qt 不画方框"
     assert "width: 15px" in style and "height: 15px" in style
-    assert "#3b82f6" in style, "勾选态应当用强调色实心底"
+    from codepulse.desktop_settings_style import adapt_sheet, palette
+    assert palette()["accent"] in adapt_sheet(style, palette())
     assert "field-check.svg" in style, "勾选态应当用白色对勾图"
     assert "background: #ffffff" in style, "未勾选态应当是白底方框"
 
@@ -200,22 +256,20 @@ def test_wallpaper_preview_border_is_visible_on_white(window):
     assert "#d3dae2" in sheet, "预览框要有可见的浅灰描边"
 
 
-# ── 选中态色板全应用共用 ──────────────────────────────────────
+# ── 设置页内的选中态色板共用 ──────────────────────────────────
 
 def test_selection_palette_is_shared_across_white_panels(window):
-    """设置分类的选中 / 悬停色要和「模型」页服务商列表用同一支强调色浅色调。
-
-    原来是中性灰 `#e8edf1`，是整个设置窗里唯一的异类。
-    """
+    """设置分类和服务商列表的选中 / 悬停色保持一致。"""
     dialog = open_settings(window)
     # `SettingsDialog.build()` 返回的就是 `SettingsPage` 本身（objectName 同名），
     # 所以模板挂在 dialog 上，而不是某个子控件上。
     assert dialog.objectName() == "settingsPage"
-    template = dialog.property(theme.STYLE_TEMPLATE_PROPERTY)
-    assert template, "设置页应当登记过样式表模板"
+    template = dialog.styleSheet()
+    assert template
 
-    picker = desktop_models._picker_style(light=True)
-    for colour in ("#e2edfb", "#f1f6fc"):
+    from codepulse.desktop_settings_style import adapt_sheet, palette
+    picker = adapt_sheet(desktop_models._picker_style(light=True), palette())
+    for colour in (palette()["selected"], palette()["hover"]):
         assert colour in template, f"设置分类缺了 {colour}"
         assert colour in picker, f"服务商列表缺了 {colour}"
 

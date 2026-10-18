@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ..permission.sandbox import PathSandbox
-from .base import BaseTool, DEFAULT_TIMEOUT, Result, Tool
+from .base import BaseTool, DEFAULT_BASH_TIMEOUT, DEFAULT_TIMEOUT, MAX_BASH_TIMEOUT, Result, Tool
 from .bash import Bash
 from .ctx import cwd_from_ctx, resolve_path, with_cwd
 from .files import EditFile, ReadFile, WriteFile
@@ -16,8 +16,9 @@ from .install_skill import InstallSkillTool
 from .load_skill import LoadSkillTool
 from .search import Glob, Grep
 from .skill_tool import SkillTool
+from .ask_user import AskUser
 
-__all__ = ["BaseTool", "DEFAULT_TIMEOUT", "InstallSkillTool", "LoadSkillTool", "Result", "SkillTool", "Tool", "Registry", "cwd_from_ctx", "new_default_registry", "resolve_path", "with_cwd"]
+__all__ = ["BaseTool", "DEFAULT_BASH_TIMEOUT", "DEFAULT_TIMEOUT", "MAX_BASH_TIMEOUT", "InstallSkillTool", "LoadSkillTool", "Result", "SkillTool", "Tool", "Registry", "cwd_from_ctx", "new_default_registry", "resolve_path", "with_cwd"]
 
 
 class Registry:
@@ -102,7 +103,7 @@ class Registry:
         if tool is None:
             return Result(f"工具未注册或已禁用：{name}", True, "unknown_tool")
         # 每个工具可以声明自己的超时：Agent 工具要等子 Agent 跑完（上限 120 秒
-        # 才切后台），30 秒的默认值会把它误杀。
+        # 才切后台），bash 要跑构建 / 测试这类长命令，30 秒的默认值会把它们误杀。
         limit = timeout if timeout is not None else float(getattr(tool, "timeout", DEFAULT_TIMEOUT))
         try:
             return await asyncio.wait_for(tool.execute(args), limit)
@@ -112,9 +113,18 @@ class Registry:
             return Result(f"{type(exc).__name__}: {exc}", True, "execution_error")
 
 
-def new_default_registry(cwd: Path | str | None = None, sandbox: PathSandbox | None = None) -> Registry:
+def new_default_registry(cwd: Path | str | None = None, sandbox: PathSandbox | None = None, bash_timeout: float | None = None) -> Registry:
+    """内置工具注册中心。
+
+    ``bash_timeout`` 覆盖单条 shell 命令的默认预算（秒）；不传时由
+    ``CODEPULSE_BASH_TIMEOUT`` 或内置默认值决定，见 :mod:`codepulse.tool.bash`。
+    """
     root = Path(cwd or Path.cwd()).resolve()
     registry = Registry(root, sandbox)
-    for cls in (ReadFile, ReadImage, WriteFile, EditFile, Bash, Glob, Grep):
+    for cls in (ReadFile, ReadImage, WriteFile, EditFile):
         registry.register(cls(root, sandbox=registry.sandbox))
+    registry.register(Bash(root, sandbox=registry.sandbox, timeout=bash_timeout))
+    for cls in (Glob, Grep):
+        registry.register(cls(root, sandbox=registry.sandbox))
+    registry.register(AskUser())
     return registry

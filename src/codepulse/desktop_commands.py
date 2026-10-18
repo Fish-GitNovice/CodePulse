@@ -116,7 +116,7 @@ class DesktopCommandUI:
         json_path = jsonl_path.parent.parent / f"{session_id}.json"
         if json_path.exists():
             return str(json_path)
-        return str(Path(self.window.project) / ".codepulse" / "sessions" / session_id / "conversation.jsonl")
+        return str(jsonl_path)
 
     def session_id(self) -> str:
         return self.window.session_id or "（未开始）"

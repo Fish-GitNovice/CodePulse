@@ -61,7 +61,6 @@ class SessionPage:
     files: dict
     images: dict
     usage: tuple
-    recovery_available: bool
 
 
 class SessionPageCache:

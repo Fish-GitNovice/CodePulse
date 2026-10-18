@@ -102,6 +102,34 @@ def test_geocode_rejects_province_without_match(monkeypatch):
         weather_server._geocode("玉林", "陕西")
 
 
+def test_exact_hanzi_wins_over_homophone_candidates(monkeypatch):
+    candidates = {'results': [
+        {'name': '榆林', 'admin1': '陕西', 'latitude': 38.29, 'longitude': 109.75},
+        {'name': '玉林', 'admin1': '广西', 'latitude': 22.65, 'longitude': 110.18}]}
+    monkeypatch.setattr(weather_server, '_get_json', lambda *a, **k: candidates)
+    assert weather_server._geocode('玉林', '')['admin1'] == '广西'
+    assert weather_server._geocode('榆林', '')['admin1'] == '陕西'
+
+
+def test_province_match_cannot_replace_the_requested_city(monkeypatch):
+    candidates = {'results': [{'name': '桂林', 'admin1': '广西', 'latitude': 25.27, 'longitude': 110.29}]}
+    monkeypatch.setattr(weather_server, '_get_json', lambda *a, **k: candidates)
+    result = json.loads(weather_server.get_weather('玉林', '广西'))
+    assert result['status'] == 'not_found'
+
+
+def test_true_homonyms_return_structured_options_and_can_be_selected(monkeypatch):
+    candidates = {'results': [
+        {'id': 1, 'name': '长安', 'admin1': '甲省', 'admin2': '甲县', 'latitude': 30, 'longitude': 110},
+        {'id': 2, 'name': '长安', 'admin1': '甲省', 'admin2': '乙县', 'latitude': 31, 'longitude': 111}]}
+    monkeypatch.setattr(weather_server, '_get_json', lambda *a, **k: candidates)
+    result = json.loads(weather_server.get_weather('长安', '甲省'))
+    assert result['status'] == 'needs_confirmation'
+    assert len(result['options']) == 2
+    assert '请确认用户' not in json.dumps(result, ensure_ascii=False)
+    assert weather_server._geocode('长安', '甲省', '2')['admin2'] == '乙县'
+
+
 @pytest.mark.parametrize("failure", [httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError])
 def test_transient_network_error_is_retried(monkeypatch, failure):
     calls = []

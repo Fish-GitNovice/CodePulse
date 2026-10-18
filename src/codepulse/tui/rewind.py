@@ -8,7 +8,7 @@ class RewindScreen(ModalScreen[tuple[int, str] | None]):
     BINDINGS = [("escape", "cancel", "取消")]
     CSS = """
     RewindScreen { align: center middle; }
-    #rewind-options { width: 85%; height: auto; max-height: 75%; border: round #58a6ff; padding: 1; }
+    #rewind-options { width: 85%; height: auto; max-height: 75%; border: round #319cff; padding: 1; }
     #rewind-title { width: 85%; height: auto; }
     """
 

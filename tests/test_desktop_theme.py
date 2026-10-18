@@ -68,6 +68,18 @@ def test_mapping_is_idempotent():
     assert theme.css(theme.css(css)) == theme.css(css)
 
 
+def test_pinned_card_border_and_toggle_lighten_in_dark():
+    """摘要卡的描边要比卡面亮一档、置顶开关的选中底不再是浅蓝。"""
+    theme.set_theme(theme.DARK)
+    surface = theme.color(255, 255, 255)
+    border = theme.color(224, 225, 228)
+    assert border.lightness() > surface.lightness()
+    toggle = theme.color(237, 243, 255, 255)
+    assert toggle.lightness() < 128
+    theme.set_theme(theme.LIGHT)
+    assert theme.color(224, 225, 228) == QColor(224, 225, 228)
+
+
 def test_accent_is_the_only_orange_and_lightens_in_dark():
     theme.set_theme(theme.LIGHT)
     light = QColor(theme.accent())
@@ -83,6 +95,9 @@ NAMED_LITERALS = (
     "#a626a4", "#c18401", "#4078f2", "#986801", "#50a14f", "#9da5b4",   # 代码高亮
     "#b4233b", "#c78a3b", "#6c85cc",                                    # 上下文环状态
     "#2874e5", "#3b82f6", "#d3dae3", "#23456a", "#aeb2b8", "#82909d",   # 按钮 / 输入框 / 描边
+    # 置顶摘要卡（卡内文字 / 图标 / 行数 / 选中态，跟主题翻档）
+    "#73767b", "#91959a", "#a5a7aa", "#94b7fb",
+    "#4386ff", "#313740", "#00ae54", "#df2626",
 )
 
 

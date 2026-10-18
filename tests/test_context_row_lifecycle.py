@@ -205,7 +205,7 @@ def test_prompt_gate_keeps_header_visible_while_pending_and_after_rejection(wind
     assert_header(window, True)
 
 
-def test_failed_model_turn_and_retry_do_not_restore_the_header(window, qapp, monkeypatch):
+def test_failed_model_turn_does_not_restore_the_header(window, qapp, monkeypatch):
     class FailingProvider(OfflineProvider):
         async def stream(self, request):
             raise RuntimeError("offline connection failed")
@@ -216,15 +216,6 @@ def test_failed_model_turn_and_retry_do_not_restore_the_header(window, qapp, mon
     window.send()
     wait_idle(window, qapp)
     assert window._last_error
-    assert window._recovery_available
-    assert_header(window, False)
-
-    monkeypatch.setattr(desktop_loop, "new_provider", lambda _cfg: OfflineProvider())
-    window._recover_turn()
-    assert_header(window, False)
-    wait_idle(window, qapp)
-    assert not window._last_error
-    assert sum(message.content == "已提交的问题" for message in window.conversation.history) == 1
     assert_header(window, False)
 
 

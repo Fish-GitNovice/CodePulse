@@ -47,12 +47,14 @@ from .errors import (
     NetworkError,
     PromptTooLongError,
     RateLimitError,
+    ResponseIncompleteError,
     TRANSIENT_STATUS,
     UpstreamError,
 )
 from .serialization import build_anthropic_messages
 from .tools import build_tool_definitions, complete_tool_call
 from .validator import resolve_context_window
+from ..request_trace import record_transport
 
 if TYPE_CHECKING:
     from ..conversation import Conversation
@@ -148,9 +150,12 @@ class AnthropicProvider:
         if req.reminder:
             _append_reminder(messages, req.reminder)
 
+        # 请求级覆盖优先（压缩摘要需要比 provider 默认更长的输出预算）。thinking 预算
+        # 必须小于 max_tokens，所以下面统一按这个生效值推导，免得覆盖后越界被 API 拒。
+        output_budget = req.max_output_tokens or self._max_output_tokens
         kwargs: dict[str, Any] = {
             "model": self._model,
-            "max_tokens": self._max_output_tokens,
+            "max_tokens": output_budget,
             "messages": messages,
         }
         # 采样参数先铺底、结构字段后覆盖：用户 params 能调 temperature，但不能顶掉 messages。
@@ -168,20 +173,21 @@ class AnthropicProvider:
         if system_blocks:
             kwargs["system"] = system_blocks
         # 4. thinking：新模型使用 adaptive，老模型给固定预算。
-        #    （预算必须 < max_tokens，所以取 max_output_tokens - 1 保底 1024）
+        #    （预算必须 < max_tokens，所以取生效预算 - 1 保底 1024）
         if self._thinking:
             if _supports_adaptive_thinking(self._model):
                 kwargs["thinking"] = {"type": "adaptive"}
             else:
-                if self._max_output_tokens <= 1024:
+                if output_budget <= 1024:
                     raise LLMError("thinking 需要 max_output_tokens 大于 1024")
                 kwargs["thinking"] = {
                     "type": "enabled",
-                    "budget_tokens": max(self._max_output_tokens - 1, 1024),
+                    "budget_tokens": max(output_budget - 1, 1024),
                 }
         # 5. 工具 schema：浅拷贝打缓存断点（工具轮次才会用到）
         if req.tools:
             kwargs["tools"] = _mark_last_tool_for_cache(build_tool_definitions(req.tools, "anthropic"))
+        record_transport(req, kwargs, 'anthropic')
 
         # ── 流式状态机：跨事件需要记住的"当前 block 在干嘛" ──
         usage_in = usage_out = cache_read = cache_creation = 0
@@ -253,7 +259,7 @@ class AnthropicProvider:
             if stop_reason == "model_context_window_exceeded":
                 raise PromptTooLongError("Anthropic 请求超过上下文窗口")
             if stop_reason == "max_tokens":
-                raise LLMError(f"Anthropic 响应不完整：{stop_reason}")
+                raise ResponseIncompleteError(f"Anthropic 响应不完整：{stop_reason}")
             # 流自然结束：交出带计量的收尾事件
             yield StreamEnd(
                 stop_reason=stop_reason,

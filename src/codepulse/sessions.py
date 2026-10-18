@@ -1,7 +1,19 @@
 """统一 JSONL 会话存储，兼容早期 JSON 存档。
 
-存储位置跟项目走：<cwd>/.codepulse/sessions/<id>/conversation.jsonl。会话文件保存
-完整 Message 列表——含思考块签名（带工具调用的轮次必须原样回传，
+存储位置跟项目走，并按**客户端作用域**分开：
+
+* 终端（TUI）：<cwd>/.codepulse/sessions/<id>/conversation.jsonl
+* 桌面端：<cwd>/.codepulse/sessions/desktop/<id>/conversation.jsonl
+
+两端曾经共用同一个目录，于是同一个项目里「终端聊过的记录」会直接出现在桌面端的
+「最近」列表里（反之亦然）——一边的会话历史污染另一边的列表。分域之后两端的
+会话记录互不可见：桌面端的列表只由桌面端写出的档案组成，终端 `/resume` 同理。
+
+终端沿用历史路径（`sessions/` 根）而不是改到 `sessions/terminal/`，是为了让既有
+档案原地可用、不做任何迁移；作用域出现之前写下的档案都归终端，桌面端从修复后
+开始只看到自己写出的会话。
+
+会话文件保存完整 Message 列表——含思考块签名（带工具调用的轮次必须原样回传，
 见 llm/__init__.py 的 ThinkingBlock 注释），恢复后才能无缝续聊。
 
 列表按 updated_at 从新到旧排序（对齐 Codex 会话中心的体验）；
@@ -23,11 +35,55 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 
+from . import session_cache
 from .conversation import Conversation
 from .history_window import HISTORY_PAGE_CHARS, record_display_chars
 from .llm import ImageBlock, Message, ThinkingBlock, ToolResultBlock, ToolUseBlock
 
 TITLE_MAX_CHARS = 80
+
+# ── 客户端作用域 ──────────────────────────────────────────────────────────
+#
+# 一个进程就是一个客户端，作用域在入口处设定一次（终端 `cli.main` / TUI 的
+# `CodePulseApp.__init__` 设 terminal，桌面端 `desktop_glass.main` /
+# `SilverDesktopApp.__init__` 设 desktop）。所有路径函数都从
+# `sessions_dir()` 取根，因此**不必逐个调用点传参**；需要显式区分时
+# （测试、迁移工具）可以给 `client=` 传值。
+CLIENT_TERMINAL = "terminal"
+CLIENT_DESKTOP = "desktop"
+CLIENTS = (CLIENT_TERMINAL, CLIENT_DESKTOP)
+
+# 作用域要能跨进程传递：团队功能会用 `python -m codepulse --teammate` 起子进程
+# （tmux / iTerm2 pane），那条路径不会经过 `cli.main` 里的 set_client。子进程
+# 继承这个环境变量，即使没人显式设定也不会回落到终端。
+CLIENT_ENV = "CODEPULSE_CLIENT"
+
+
+def _initial_client() -> str:
+    raw = os.environ.get(CLIENT_ENV, "").strip()
+    return raw if raw in CLIENTS else CLIENT_TERMINAL
+
+
+_client = _initial_client()
+
+
+def normalize_client(client: str | None = None) -> str:
+    """校验并归一化作用域名；未知值直接报错，避免拼出越界的目录名。"""
+    name = _client if client is None else str(client)
+    if name not in CLIENTS:
+        raise ValueError(f"未知的客户端作用域：{name}")
+    return name
+
+
+def set_client(client: str) -> str:
+    """设定本进程所属的客户端；必须在读取任何会话路径之前调用。"""
+    global _client
+    _client = normalize_client(client)
+    return _client
+
+
+def current_client() -> str:
+    return _client
 
 
 @dataclass
@@ -44,8 +100,16 @@ class SessionMeta:
     explicitly_created: bool = False
 
 
-def sessions_dir(cwd: str) -> Path:
-    return Path(cwd) / ".codepulse" / "sessions"
+def sessions_dir(cwd: str | Path, client: str | None = None) -> Path:
+    """本客户端的会话存储根：<cwd>/.codepulse/sessions[/<client>]。
+
+    终端沿用 `sessions/`（历史档案原地可用），桌面端落在 `sessions/desktop/`。
+    两端的根互不包含（只共享 `sessions/` 这一层父目录），因此一边的
+    `*/conversation.jsonl` 扫描永远看不到另一边的档案。
+    """
+    root = Path(cwd) / ".codepulse" / "sessions"
+    name = normalize_client(client)
+    return root if name == CLIENT_TERMINAL else root / name
 
 
 def new_session_id() -> str:
@@ -77,6 +141,17 @@ def _session_json_path(cwd: str | Path, session_id: str) -> Path:
     if not path.resolve().is_relative_to(directory):
         raise ValueError("会话路径超出项目范围")
     return path
+
+
+def _legacy_json_beside(archive: Path, session_id: str) -> Path | None:
+    """<store>/<id>.json：与会话目录同级的早期单文件档案。
+
+    只按档案路径推导（不接 cwd），列表页因此不必知道工程根就能找到历史备份；
+    ID 形状不合法时返回 None，让调用方跳过而不是拼出越界路径。
+    """
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", session_id):
+        return None
+    return archive.parent.parent / f"{session_id}.json"
 
 
 def _title_metadata_path(cwd: str | Path, session_id: str) -> Path:
@@ -127,13 +202,13 @@ class Writer:
                 except (OSError, ValueError, TypeError):
                     if not self.path.exists():
                         raise
-                if legacy is not None and self.path.exists() and _load_jsonl(self.path, session_id)[0].updated_at >= legacy[0].updated_at:
+                if legacy is not None and self.path.exists() and _load_jsonl(self.path, session_id, cache_write=False)[0].updated_at >= legacy[0].updated_at:
                     legacy = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._file = self.path.open("ab")
         self.model, self.provider = model, provider
-        stored = _load_jsonl(self.path, self.session_id)[0] if self.path.stat().st_size else None
+        stored = _load_jsonl(self.path, self.session_id, cache_write=False)[0] if self.path.stat().st_size else None
         self._timestamp_floor = stored.updated_at if stored is not None else 0.0
         self._recorded_model = stored.model if stored is not None else ""
         self._recorded_provider = stored.provider if stored is not None else ""
@@ -246,45 +321,246 @@ def rebuild_from_session(messages: list[Message]) -> list[Message]:
     return result[:last_valid]
 
 
-def _load_jsonl(path: Path, session_id: str) -> tuple[SessionMeta, Conversation]:
-    messages: list[Message] = []
-    original: list[Message] = []
-    updated, model, provider = 0.0, "", ""
-    saved_title = None
-    explicitly_created = False
-    with path.open(encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            try:
-                record = json.loads(line)
-                if not isinstance(record, dict):
-                    continue
-                if record.get("type") == "metadata" and record.get("explicitly_created") is True:
-                    explicitly_created = True
-                timestamp = float(record.get("ts", 0))
-                if not math.isfinite(timestamp) or timestamp < 0:
-                    timestamp = 0.0
-                if record.get("type") in {"compact", "compact_boundary", "snapshot"}:
-                    replacement = [_valid_message(d) for d in record["messages"]] if "messages" in record else []
-                    messages = replacement
-                    if not original:
-                        original.extend(replacement)
-                    if record.get("type") == "snapshot" and isinstance(record.get("title"), str):
-                        saved_title = record["title"]
-                elif record.get("type") != "metadata":
-                    message = _valid_message(record)
-                    if message.created_at is None and math.isfinite(timestamp) and timestamp > 0:
-                        message.created_at = timestamp
-                    original.append(message)
-                    messages.append(message)
-                updated = max(updated, timestamp)
-                model = record.get("model", "") or model
-                provider = record.get("provider", "") or provider
-            except (ValueError, TypeError, KeyError, AttributeError):
-                continue
-    messages = rebuild_from_session(messages)
-    title = _read_title_override(path.with_name("metadata.json")) or saved_title or title_from_messages(original or messages)
-    meta = SessionMeta(session_id, title, updated or path.stat().st_mtime, len(messages), model, provider, path.stat().st_size, explicitly_created)
-    return meta, Conversation(messages)
+def _load_jsonl(path: Path, session_id: str, *, cache_write: bool = True) -> tuple[SessionMeta, Conversation]:
+    """按 JSONL 恢复会话；磁盘缓存命中时只解析「上次之后」的尾部。
+
+    缓存（`session_cache`）只影响速度，不影响口径：完整解析与增量解析必须得到
+    同一份结果，校验不过就整档重读。`cache_write=False` 供 Writer 初始化这类
+    「只要摘要、且跑在界面线程」的调用方使用，避免把大档案的缓存写进交互路径。
+    """
+    store = _store_root(path)
+    cached = _cached_replay(store, session_id, session_cache.STATE, path) if store is not None else None
+    if cached is not None:
+        replay, exact = cached
+        if not exact:
+            start = replay.offset
+            before = session_cache.fingerprint(path)
+            replay.feed_file(path, start)
+            # 每次打开都重写大缓存会拖慢命中路径；只有尾部攒到一定量才回写，
+            # 平时的重复打开只是重放这点新增记录。
+            if cache_write and replay.offset - start >= _CACHE_REWRITE_BYTES:
+                _store_replay(store, session_id, path, replay, before)
+        return replay.meta(path, session_id), Conversation(replay.messages)
+    before = session_cache.fingerprint(path)
+    replay = _ArchiveReplay()
+    replay.feed_file(path)
+    if store is not None and cache_write:
+        _store_replay(store, session_id, path, replay, before)
+    return replay.meta(path, session_id), Conversation(replay.messages)
+
+
+# 尾部攒到这个字节数才回写磁盘缓存：小追加不值得每次打开都重写大缓存。
+_CACHE_REWRITE_BYTES = 1024 * 1024
+
+
+def _store_root(path: Path) -> str | None:
+    """档案所属的会话存储根（已含客户端作用域），找不到就不缓存。
+
+    路径形状是 <root>/.codepulse/sessions[/<client>]/<id>/conversation.jsonl，
+    所以存储根要么是档案的上两级、要么是上三级。缓存键取这个目录而不是工程根：
+    两个客户端在同一项目下各有存储根，缓存因此不会互相命中。
+    """
+    store = path.parent.parent
+    if store.name == "sessions" and store.parent.name == ".codepulse":
+        return str(store)
+    if store.parent.name == "sessions" and store.parent.parent.name == ".codepulse":
+        return str(store)
+    return None
+
+
+def _cached_replay(store: str, session_id: str, name: str, path: Path):
+    hit = session_cache.read(store, session_id, name, path)
+    if hit is None:
+        return None
+    try:
+        replay = _ArchiveReplay.from_cache(hit.payload, keep_messages=(name == session_cache.STATE))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    replay.offset = hit.offset
+    return replay, hit.exact
+
+
+def _store_replay(store: str, session_id: str, path: Path, replay: "_ArchiveReplay",
+                  fingerprint_before=None) -> None:
+    position = session_cache.position(path, replay.offset, fingerprint_before=fingerprint_before)
+    if position is None:
+        return
+    if replay.keep_messages:
+        session_cache.write(store, session_id, session_cache.STATE,
+                            replay.cache_payload(position, with_messages=True), position)
+    session_cache.write(store, session_id, session_cache.META,
+                        replay.cache_payload(position, with_messages=False), position)
+
+
+class _ArchiveReplay:
+    """把一份 JSONL 档案流式回放成可缓存、可续读的状态。
+
+    `_load_jsonl`（完整列表）与 `_scan_jsonl_meta`（只算摘要）各自有一份逐行循环，
+    口径必须一字不差：列表条数 = 恢复后条数，标题口径相同。这里把口径收成一份，
+    `messages`/`result_tail`/`pending` 与 `rebuild_from_session` 的状态机完全对应
+    （`messages == result[:last_valid]`），`keep_messages=False` 只记数不存消息。
+
+    状态可以整体存进磁盘缓存（`cache_payload`），下次只回放「偏移之后」的尾部
+    （`feed_file`）。追加式档案只在尾部增长，续读与整档回放的等价性正是由此而来。
+    """
+
+    def __init__(self, *, keep_messages: bool = True) -> None:
+        self.keep_messages = keep_messages
+        self.messages: list[Message] = []
+        self.result_tail: list[Message] = []
+        self.count = 0
+        self.last_valid = 0
+        self.pending: set[str] = set()
+        self.stopped = False
+        self.saved_title: str | None = None
+        self.fallback_title: str | None = None
+        self.original_seen = False
+        self.updated = 0.0
+        self.model = ""
+        self.provider = ""
+        self.explicitly_created = False
+        self.offset = 0
+
+    # ── 回放 ────────────────────────────────────────────────────────────
+
+    def feed_file(self, path: Path, offset: int = 0) -> int:
+        """二进制逐行读取：偏移是真实字节位置，续读才能精确对位。
+
+        二进制解码（`errors="replace"`）与原先文本模式对合法 JSONL 完全一致；
+        按 b"\\n" 切行不会做换行翻译，偏移也就不会漂。"""
+        consumed = offset
+        with path.open("rb") as handle:
+            handle.seek(offset)
+            for raw in handle:
+                consumed += len(raw)
+                self.feed(raw)
+        self.offset = consumed
+        return consumed
+
+    def feed(self, raw: bytes) -> None:
+        try:
+            record = json.loads(raw.decode("utf-8", errors="replace"))
+            if not isinstance(record, dict):
+                return
+            if record.get("type") == "metadata" and record.get("explicitly_created") is True:
+                self.explicitly_created = True
+            timestamp = float(record.get("ts", 0))
+            if not math.isfinite(timestamp) or timestamp < 0:
+                timestamp = 0.0
+            kind = record.get("type")
+            if kind in {"compact", "compact_boundary", "snapshot"}:
+                replacement = [_valid_message(item) for item in record["messages"]] if "messages" in record else []
+                self._replace(replacement)
+                if kind == "snapshot" and isinstance(record.get("title"), str):
+                    self.saved_title = record["title"]
+            elif kind != "metadata":
+                message = _valid_message(record)
+                if message.created_at is None and timestamp > 0:
+                    message.created_at = timestamp
+                self._accept(message)
+                self._remember_original(message)
+            self.updated = max(self.updated, timestamp)
+            self.model = record.get("model", "") or self.model
+            self.provider = record.get("provider", "") or self.provider
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return
+
+    def _replace(self, replacement: list[Message]) -> None:
+        self.messages = []
+        self.result_tail = []
+        self.count = 0
+        self.last_valid = 0
+        self.pending = set()
+        self.stopped = False
+        for message in replacement:
+            self._accept(message)
+        if not self.original_seen:
+            for message in replacement:
+                self._remember_original(message)
+
+    def _accept(self, message: Message) -> None:
+        """`rebuild_from_session` 的单步：孤儿结果跳过、断链即停、干净点记账。"""
+        if self.stopped:
+            return
+        if message.tool_results:
+            ids = {result.tool_use_id for result in message.tool_results}
+            if not ids <= self.pending:
+                return
+            self.pending -= ids
+        elif self.pending:
+            self.stopped = True
+            return
+        if message.tool_uses:
+            ids = [call.tool_use_id for call in message.tool_uses]
+            if not all(ids) or len(ids) != len(set(ids)):
+                self.stopped = True
+                return
+            self.pending.update(ids)
+        self.count += 1
+        if self.keep_messages:
+            self.result_tail.append(message)
+        if not self.pending:
+            self.last_valid = self.count
+            if self.keep_messages:
+                self.messages.extend(self.result_tail)
+                self.result_tail.clear()
+
+    def _remember_original(self, message: Message) -> None:
+        """标题回退口径：原始流里第一条有正文的用户消息（`title_from_messages`）。"""
+        self.original_seen = True
+        if self.fallback_title is None:
+            self.fallback_title = _title_candidate(message)
+
+    # ── 结果 ────────────────────────────────────────────────────────────
+
+    def meta(self, path: Path, session_id: str) -> SessionMeta:
+        stat = path.stat()
+        title = (_read_title_override(path.with_name("metadata.json")) or self.saved_title
+                 or self.fallback_title or "未命名会话")
+        return SessionMeta(session_id, title, self.updated or stat.st_mtime, self.last_valid,
+                           self.model, self.provider, stat.st_size, self.explicitly_created)
+
+    # ── 缓存往返 ────────────────────────────────────────────────────────
+
+    def cache_payload(self, position: dict, *, with_messages: bool) -> dict:
+        payload = {
+            "position": position,
+            "count": self.count,
+            "last_valid": self.last_valid,
+            "pending": sorted(self.pending),
+            "stopped": self.stopped,
+            "saved_title": self.saved_title,
+            "fallback_title": self.fallback_title,
+            "original_seen": self.original_seen,
+            "updated": self.updated,
+            "model": self.model,
+            "provider": self.provider,
+            "explicitly_created": self.explicitly_created,
+        }
+        if with_messages:
+            payload["messages"] = self.messages
+            payload["result_tail"] = self.result_tail
+        return payload
+
+    @classmethod
+    def from_cache(cls, payload: dict, *, keep_messages: bool = True) -> "_ArchiveReplay":
+        replay = cls(keep_messages=keep_messages)
+        if keep_messages:
+            replay.messages = list(payload["messages"])
+            replay.result_tail = list(payload["result_tail"])
+        replay.count = int(payload["count"])
+        replay.last_valid = int(payload["last_valid"])
+        replay.pending = set(payload["pending"])
+        replay.stopped = bool(payload["stopped"])
+        replay.saved_title = payload["saved_title"]
+        replay.fallback_title = payload["fallback_title"]
+        replay.original_seen = bool(payload["original_seen"])
+        replay.updated = float(payload["updated"])
+        replay.model = payload["model"] or ""
+        replay.provider = payload["provider"] or ""
+        replay.explicitly_created = bool(payload["explicitly_created"])
+        replay.offset = int(payload["position"]["offset"])
+        return replay
 
 
 def clean_expired_sessions(cwd: str | Path, *, max_age_days: int = 30, current_session: str | None = None) -> list[str]:
@@ -305,6 +581,7 @@ def clean_expired_sessions(cwd: str | Path, *, max_age_days: int = 30, current_s
             if not entry.resolve().is_relative_to(directory.resolve()):
                 continue
             shutil.rmtree(entry)
+            session_cache.forget(str(directory), entry.name)
             removed.append(entry.name)
         except (OSError, ValueError):
             continue
@@ -552,37 +829,6 @@ def _file_fingerprint(path: Path) -> tuple[int, int, int] | None:
     return stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
 
 
-class _ChainCount:
-    """Count the valid prefix with the same tool-chain rules as resume."""
-
-    def __init__(self) -> None:
-        self.count = 0
-        self.last_valid = 0
-        self.pending: set[str] = set()
-        self.stopped = False
-
-    def add(self, message: Message) -> None:
-        if self.stopped:
-            return
-        if message.tool_results:
-            ids = {result.tool_use_id for result in message.tool_results}
-            if not ids <= self.pending:
-                return
-            self.pending -= ids
-        elif self.pending:
-            self.stopped = True
-            return
-        if message.tool_uses:
-            ids = [call.tool_use_id for call in message.tool_uses]
-            if not all(ids) or len(ids) != len(set(ids)):
-                self.stopped = True
-                return
-            self.pending.update(ids)
-        self.count += 1
-        if not self.pending:
-            self.last_valid = self.count
-
-
 def _title_candidate(message: Message) -> str | None:
     if message.role != "user" or not message.content.strip():
         return None
@@ -658,70 +904,42 @@ def first_screen_work(cwd: str | Path, session_id: str, *, records: int) -> int:
 
 
 def _scan_jsonl_meta(path: Path, session_id: str) -> SessionMeta:
-    """Read a listing summary without retaining or rebuilding the conversation."""
-    chain = _ChainCount()
-    original_count = 0
-    original_title = None
-    current_title = None
-    updated, model, provider = 0.0, "", ""
-    saved_title = None
-    explicitly_created = False
-    with path.open(encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            try:
-                record = json.loads(line)
-                if not isinstance(record, dict):
-                    continue
-                if record.get("type") == "metadata" and record.get("explicitly_created") is True:
-                    explicitly_created = True
-                timestamp = float(record.get("ts", 0))
-                if not math.isfinite(timestamp) or timestamp < 0:
-                    timestamp = 0.0
-                if record.get("type") in {"compact", "compact_boundary", "snapshot"}:
-                    replacement = [_valid_message(item) for item in record["messages"]] if "messages" in record else []
-                    next_chain = _ChainCount()
-                    next_title = None
-                    for message in replacement:
-                        next_chain.add(message)
-                        if next_title is None:
-                            next_title = _title_candidate(message)
-                    chain = next_chain
-                    current_title = next_title
-                    if not original_count:
-                        original_count = len(replacement)
-                        original_title = next_title
-                    if record.get("type") == "snapshot" and isinstance(record.get("title"), str):
-                        saved_title = record["title"]
-                elif record.get("type") != "metadata":
-                    message = _valid_message(record)
-                    chain.add(message)
-                    title = _title_candidate(message)
-                    if current_title is None:
-                        current_title = title
-                    if original_title is None:
-                        original_title = title
-                    original_count += 1
-                updated = max(updated, timestamp)
-                model = record.get("model", "") or model
-                provider = record.get("provider", "") or provider
-            except (ValueError, TypeError, KeyError, AttributeError):
-                continue
-    stat = path.stat()
-    title = _read_title_override(path.with_name("metadata.json")) or saved_title or (
-        original_title if original_count else current_title
-    ) or "未命名会话"
-    return SessionMeta(session_id, title, updated or stat.st_mtime, chain.last_valid,
-                       model, provider, stat.st_size, explicitly_created)
+    """Read a listing summary without retaining the conversation, then cache it.
+
+    A cold scan also lands in the on-disk meta cache, so the next process start
+    lists this session without touching the archive again.
+    """
+    store = _store_root(path)
+    before = session_cache.fingerprint(path)
+    replay = _ArchiveReplay(keep_messages=False)
+    replay.feed_file(path)
+    if store is not None:
+        _store_replay(store, session_id, path, replay, before)
+    return replay.meta(path, session_id)
 
 
 @lru_cache(maxsize=1024)
-def _listed_jsonl_meta(cwd: str, session_id: str, fingerprint: tuple) -> SessionMeta:
+def _listed_jsonl_meta(archive: Path, session_id: str, fingerprint: tuple) -> SessionMeta:
     # A listing needs only the summary. Reuse it until the archive, legacy
     # backup, or editable title changes; opening a session still loads afresh.
-    path = get_session_file_path(cwd, session_id)
-    current = _scan_jsonl_meta(path, session_id)
-    legacy_path = _session_json_path(cwd, session_id)
-    if legacy_path.exists():
+    #
+    # 缓存键用**档案路径**而不是工程根：档案路径里带着客户端作用域，
+    # 两个客户端在同一项目下的列表因此不会互相命中对方的摘要。
+    store = _store_root(archive)
+    cached = _cached_replay(store, session_id, session_cache.META, archive) if store is not None else None
+    if cached is not None:
+        replay, exact = cached
+        if not exact:
+            start = replay.offset
+            before = session_cache.fingerprint(archive)
+            replay.feed_file(archive, start)
+            if replay.offset - start >= _CACHE_REWRITE_BYTES and store is not None:
+                _store_replay(store, session_id, archive, replay, before)
+        current = replay.meta(archive, session_id)
+    else:
+        current = _scan_jsonl_meta(archive, session_id)
+    legacy_path = _legacy_json_beside(archive, session_id)
+    if legacy_path is not None and legacy_path.exists():
         try:
             legacy = _load_legacy(legacy_path, session_id)[0]
         except (OSError, ValueError, TypeError):
@@ -784,11 +1002,14 @@ def _live_meta(cwd: str, session_id: str, messages) -> SessionMeta:
 
 
 def list_sessions(cwd: str, *, live: dict[str, list] | None = None) -> list[SessionMeta]:
-    """列出当前项目的会话，updated_at 从新到旧；坏文件静默跳过。
+    """列出**本客户端**在当前项目下的会话，updated_at 从新到旧；坏文件静默跳过。
 
     ``live`` 是「此刻正开着的会话」的 {session_id: 内存中的消息}。这类会话的档案
     每写一条消息就变，指纹缓存必然落空——传入后改用内存摘要，避免每次刷新重扫
     整个档案（见 ``_LAST_META``）。
+
+    只扫 ``sessions_dir(cwd)``：终端看 ``sessions/``，桌面端看
+    ``sessions/desktop/``，两端的记录因此互不出现。
     """
     directory = sessions_dir(cwd)
     if not directory.exists():
@@ -806,7 +1027,7 @@ def list_sessions(cwd: str, *, live: dict[str, list] | None = None) -> list[Sess
                     _file_fingerprint(path.with_name("metadata.json")),
                     _file_fingerprint(directory / f"{session_id}.json"),
                 )
-                meta = _remember_meta(cwd, session_id, replace(_listed_jsonl_meta(cwd, session_id, fingerprint)))
+                meta = _remember_meta(cwd, session_id, replace(_listed_jsonl_meta(path, session_id, fingerprint)))
             if meta.message_count or meta.explicitly_created or _read_title_override(path.with_name("metadata.json")):
                 metas.append(meta)
         except (OSError, ValueError):
@@ -827,16 +1048,19 @@ def list_sessions(cwd: str, *, live: dict[str, list] | None = None) -> list[Sess
 
 def delete_session(cwd: str, session_id: str) -> bool:
     json_path = _session_json_path(cwd, session_id)  # Validate before building deletion targets.
-    deleted = False
+    removed = False
     directory = get_session_file_path(cwd, session_id).parent
     if directory.exists():
         shutil.rmtree(directory)
-        deleted = True
+        removed = True
     try:
         json_path.unlink()
-        return True
+        removed = True
     except OSError:
-        return deleted
+        pass
+    if removed:
+        session_cache.forget(str(sessions_dir(cwd)), session_id)
+    return removed
 
 
 def time_ago(timestamp: float) -> str:

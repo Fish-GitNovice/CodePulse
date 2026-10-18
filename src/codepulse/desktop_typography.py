@@ -22,6 +22,14 @@ from .font_catalog import BODY_SIZE, FONT_FAMILY, FONT_STACK, FONT_STACK_CSS, UI
 TEXT_STRATEGY = (QFont.StyleStrategy.PreferOutline | QFont.StyleStrategy.PreferAntialias
                  | QFont.StyleStrategy.NoSubpixelAntialias)
 
+CHAT_LETTER_SPACING = 97.
+CHAT_LINE_HEIGHT_RATIO = 1.45
+CHAT_PARAGRAPH_GAP = 8
+
+
+def chat_line_height(size):
+    return round(size * CHAT_LINE_HEIGHT_RATIO)
+
 LIGHT_INK = "#202124"
 LIGHT_MUTED = "#626970"
 LIGHT_ERROR = "#b4233b"

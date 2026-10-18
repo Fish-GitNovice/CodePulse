@@ -494,6 +494,7 @@ def test_settings_page_fills_remaining_area_at_different_sizes(window, size):
     dialog = window._settings_dialog
     assert dialog is not None
     assert dialog.geometry() == window.main_stack.contentsRect()
+    # 设置页只占右侧内容区：左侧导航栏保持可见，用户改设置时仍能看到会话 / 项目。
     assert window.side.isVisible()
     assert not window.chat_panel.isVisible()
     assert len(dialog.findChildren(QScrollArea)) == 4  # 常规 / 模型 / 外观 / 工具
@@ -502,6 +503,43 @@ def test_settings_page_fills_remaining_area_at_different_sizes(window, size):
         assert button.isVisible()
         assert dialog.rect().contains(QRect(button.mapTo(dialog, QPoint()), button.size()))
     dialog.reject()
+    QApplication.processEvents()
+    assert window.side.isVisible()
+
+
+def test_settings_shell_fills_the_available_area(window):
+    """设置面板铺满整个右侧内容区，四周不留空档。"""
+    from PySide6.QtWidgets import QFrame
+
+    window.resize(1024, 720)
+    window._open_settings_now()
+    QApplication.processEvents()
+    dialog = window._settings_dialog
+    shell = dialog.findChild(QFrame, "settingsShell")
+    assert shell is not None
+    # 内容区宽度没超过面板上限时，面板应当贴着侧栏 / 窗口边缘铺满。
+    assert shell.width() == dialog.width()
+    assert shell.height() == dialog.height()
+    dialog.reject()
+    QApplication.processEvents()
+
+
+def test_settings_page_keeps_the_navigation_sidebar_visible(window):
+    """设置页嵌在右侧内容区：左侧导航栏一直可见，关闭设置也不回写它的可见性。"""
+    window.side.show()
+    window._open_settings_now()
+    QApplication.processEvents()
+    assert window._settings_dialog is not None
+    assert window.side.isVisible()
+    # 打开设置期间用户自己收起侧栏：关闭设置不该把它又强行弹回来。
+    window._toggle_sidebar()
+    QApplication.processEvents()
+    assert window.side.isHidden()
+    window._settings_dialog.reject()
+    QApplication.processEvents()
+    assert window._settings_dialog is None
+    assert window.side.isHidden()
+    window._toggle_sidebar()          # 还原，别影响同一进程里的后续用例
     QApplication.processEvents()
 
 

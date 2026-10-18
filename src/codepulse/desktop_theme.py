@@ -114,6 +114,9 @@ _EXPLICIT: dict[tuple[int, int, int, int], tuple[int, int, int, int]] = {
     (255, 255, 255, 48): (255, 255, 255, 14),
     (255, 255, 255, 35): (255, 255, 255, 12),
     (255, 255, 255, 26): (255, 255, 255, 10),
+    # ── 置顶摘要卡（跟主题翻档；composer / 弹出菜单才是"恒白岛"）────
+    (224, 225, 228, 255): (56, 63, 72, 255),    # 卡片描边（比卡底亮一档）
+    (237, 243, 255, 255): (43, 58, 84, 255),    # 置顶开关选中底：浅蓝 → 暗蓝
     # ── 视图选中 / 悬停（列表）───────────────────────────────
     (248, 252, 255, 175): (255, 255, 255, 20),
     (214, 232, 251, 232): (44, 58, 76, 230),
@@ -190,6 +193,15 @@ _TEXT_DARK = {
     "#aeb2b8": "#7e868f",
     # ── 组件描边 ───────────────────────────────────────────────
     "#82909d": "#a9b6c2",
+    # ── 置顶摘要卡（与卡片一起随主题翻档）────────────────────────
+    "#73767b": "#9aa4b0",   # 卡内正文 / 默认图标色
+    "#91959a": "#7e868f",   # 「变更」禁用态
+    "#a5a7aa": "#7e868f",   # 禁用按钮与「暂无来源」
+    "#94b7fb": "#5b9bf7",   # 焦点描边
+    "#4386ff": "#6fa8ff",   # 置顶开关选中描边
+    "#313740": "#e8eef5",   # 置顶开关选中图标
+    "#00ae54": "#4ecb7f",   # 变更行数：新增
+    "#df2626": "#ff7b7b",   # 变更行数：删除
     # ── 顶部不透明栏 ─────────────────────────────────────────────
     # 顶栏是浅底实体条，其上的字/图标都是"深墨压浅底"。**必须逐条登记**：
     # 这些近黑字面量若交给规则回退，会走"近黑 → 保留"，在深色档仍是黑的、
@@ -232,6 +244,9 @@ _SURFACE_DARK = {
     (217, 220, 224): (98, 110, 125),    # 胶囊描边
     (173, 181, 191): (130, 142, 160),
     (251, 231, 240): (58, 40, 52),      # Spark 徽标底
+    # 置顶摘要卡：悬停块与分隔线（CSS 字面量走这张表）。
+    (245, 246, 248): (47, 54, 63),      # 卡内按钮悬停
+    (236, 236, 238): (47, 54, 63),      # 卡内分隔线（比描边更接近卡底，更轻）
 }
 
 _RGBA = re.compile(r"rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*(?:,\s*(\d{1,3})\s*)?\)")
@@ -503,6 +518,12 @@ def refresh_widgets(root=None) -> None:
         if template:
             widget.setStyleSheet(template if widget.property("_codepulseLightSurface") else css(template))
         widget.update()
+    # Settings use their own explicit light/dark palette, rather than the
+    # wallpaper-oriented color conversion used by the chat surfaces.
+    from .desktop_settings_style import ROOT_PROPERTY, refresh_surface
+    for widget in widgets:
+        if widget.property(ROOT_PROPERTY):
+            refresh_surface(widget)
 
 
 __all__ = [

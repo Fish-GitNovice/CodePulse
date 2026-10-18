@@ -48,6 +48,8 @@ def gather_environment(version: str, model: str, cwd: str | Path | None = None) 
                 text=True,
                 timeout=2.0,
                 check=False,
+                # pythonw has no console to inherit; keep this per-turn probe hidden.
+                **({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}),
             )
             if result.returncode == 0:
                 changed = [line for line in result.stdout.splitlines() if line.strip()]

@@ -11,11 +11,17 @@ from . import desktop_theme as theme
 from .desktop_wallpaper import bounded_number
 
 
+# 侧栏宽度约束（窗口宽度的比例）。下限从 20% 放宽到 16%：被旧下限卡住、
+# 想再窄一点的用户可以直接拖到位，不必等改代码。
+MIN_RATIO = .16
+MAX_RATIO = .40
+
+
 class NavigationHandle(QSplitterHandle):
     def __init__(self, orientation, parent):
         super().__init__(orientation, parent)
         self.setCursor(Qt.CursorShape.SplitHCursor)
-        self.setToolTip("左右拖动调整侧栏宽度（20%～40%）")
+        self.setToolTip(f"左右拖动调整侧栏宽度（{MIN_RATIO:.0%}～{MAX_RATIO:.0%}）")
         self.setAccessibleName("调整侧栏宽度")
 
     def paintEvent(self, event):
@@ -34,7 +40,7 @@ class NavigationSplitter(QSplitter):
     def __init__(self, settings, parent=None):
         super().__init__(Qt.Orientation.Horizontal, parent)
         self.settings = settings
-        self.ratio = bounded_number(settings.value("sidebar_ratio", .20), .20, .20, .40)
+        self.ratio = bounded_number(settings.value("sidebar_ratio", MIN_RATIO), MIN_RATIO, MIN_RATIO, MAX_RATIO)
         self._applying = False
         self._layout_timer = QTimer(self)
         self._layout_timer.setSingleShot(True)
@@ -71,8 +77,8 @@ class NavigationSplitter(QSplitter):
         try:
             total = self.window().width()
             side = self.widget(0)
-            side.setMinimumWidth(math.ceil(total*.20))
-            side.setMaximumWidth(math.floor(total*.40))
+            side.setMinimumWidth(math.ceil(total*MIN_RATIO))
+            side.setMaximumWidth(math.floor(total*MAX_RATIO))
             if not side.isHidden():
                 width = max(side.minimumWidth(), min(side.maximumWidth(), round(total*self.ratio)))
                 self.setSizes([width, max(0, self.width()-width)])
@@ -82,5 +88,5 @@ class NavigationSplitter(QSplitter):
     def _remember_ratio(self, position, index):
         if self._applying or self.widget(0).isHidden():
             return
-        self.ratio = bounded_number(self.widget(0).width()/max(1, self.window().width()), .20, .20, .40)
+        self.ratio = bounded_number(self.widget(0).width()/max(1, self.window().width()), MIN_RATIO, MIN_RATIO, MAX_RATIO)
         self.settings.setValue("sidebar_ratio", self.ratio)

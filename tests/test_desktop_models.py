@@ -93,8 +93,8 @@ def test_use_button_switches_the_active_combo(qapp, tmp_path):
 
 def test_row_count_matches_the_draft(qapp, tmp_path):
     page = build_page(tmp_path, [provider(), provider("other", "other-model")])
-    # 两行之间有一条分隔线
-    assert page._list_layout.count() == 3
+    # Each connection is an independent card.
+    assert page._list_layout.count() == 2
 
 
 def test_empty_draft_shows_a_hint_instead_of_nothing(qapp, tmp_path):
@@ -130,11 +130,11 @@ def test_equivalent_but_distinct_objects_are_not_a_change(qapp, tmp_path):
     assert page.providers_changed() is False
 
 
-def test_note_names_the_file_that_will_be_written(qapp, tmp_path):
+def test_note_exposes_the_config_file_in_its_tooltip(qapp, tmp_path):
     page = build_page(tmp_path, [provider()])
-    texts = " ".join(label.text() for label in page.host.findChildren(QLabel))
-    assert "config.yaml" in texts
-    assert "MCP" in texts  # 明说其它配置不受影响
+    notes = page.host.findChildren(QLabel)
+    assert any("config.yaml" in label.toolTip() for label in notes)
+    assert any("MCP" in label.toolTip() for label in notes)
 
 
 # ── 增删改（表单用替身，避开模态 exec） ─────────────────────
@@ -285,6 +285,144 @@ def test_editing_opens_directly_on_the_form_with_existing_values(qapp):
     assert form._name.text() == "deepseek"
     assert form._api_key.text() == "sk-live"
     assert form._model.currentText() == "deepseek-reasoner"
+
+
+# ── 表单：窗口不越出可视区域 ────────────────────────────────
+
+def test_form_never_overflows_a_short_window_when_advanced_expands(qapp):
+    """回归：展开「高级选项」后，表单窗必须完整落在可视区域内。
+
+    此前表单页直接堆在对话框布局里，布局一变高，无边框顶层窗就按 sizeHint
+    自动长高（实测 620 → 892px），且没有任何钳制——在可用高度不足 900px 的
+    屏幕 / 高 DPI 缩放 / 窗口化运行时，底部的「保存」按钮会被屏幕或任务栏
+    吞掉，点不到也算保存不了。
+    """
+    from PySide6.QtWidgets import QScrollArea
+
+    host = QWidget()
+    host.resize(760, 520)
+    host.show()
+    QApplication.processEvents()
+    form = ProviderForm(host, existing=[provider()], editing=provider("deepseek", "m"))
+    dialog = form.dialog
+    dialog.show()
+    QApplication.processEvents()
+    try:
+        form._toggle_advanced()
+        QApplication.processEvents()
+
+        area = dialog.screen().availableGeometry()
+        window_rect = host.frameGeometry()
+        assert area.contains(dialog.frameGeometry()), (dialog.frameGeometry(), area)
+        # 主窗在屏幕内时，弹窗也得收在应用窗口边界里（"软件界面"的可视范围）
+        if area.contains(window_rect):
+            assert window_rect.contains(dialog.frameGeometry()), (dialog.frameGeometry(), window_rect)
+        # 超出部分必须滚得到，而不是被裁掉：页脚留在滚动区外，底部按钮永远可见
+        assert dialog.findChild(QScrollArea, "modelFormScroll") is form._scroll
+        assert form._scroll.verticalScrollBar().maximum() > 0
+        assert form._test.isVisible()
+        assert form._scroll.widget() is form._pages
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        host.close()
+        host.deleteLater()
+        QApplication.processEvents()
+
+
+def test_form_shrinks_back_when_advanced_collapses(qapp):
+    """收起折叠区后窗口跟着回缩；高度永远不超过可视区域。"""
+    form = make_form(qapp)
+    dialog = form.dialog
+    dialog.show()
+    QApplication.processEvents()
+    try:
+        collapsed = dialog.height()
+        form._toggle_advanced()
+        QApplication.processEvents()
+        area = dialog.screen().availableGeometry()
+        assert dialog.height() >= collapsed
+        assert dialog.height() <= area.height()
+        form._toggle_advanced()
+        QApplication.processEvents()
+        assert dialog.height() == collapsed
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        QApplication.processEvents()
+
+
+def test_form_content_never_clips_horizontally(qapp):
+    """回归：表单内容不能比滚动视口更宽。
+
+    窗口宽度以前是按 `dialog.sizeHint().width()` 算的，而滚动容器的 sizeHint 被
+    Qt 用 `boundedTo(36*h, 24*h)` 封过，永远报不出内容的真实最小宽——窗口宽度
+    于是恒等于 `minimumWidth`(560)，内容更宽时右侧被窗口边缘**直接裁掉**（横向
+    滚动条当时是关的，滚也滚不到）。用户看到的是 API Key 的「显示」勾选框只剩
+    半个、能力行最后一个 chip 被切。
+    """
+    host = QWidget()
+    host.resize(1080, 744)
+    host.show()
+    QApplication.processEvents()
+    form = ProviderForm(host, existing=[provider()], editing=provider("deepseek", "m"))
+    dialog = form.dialog
+    dialog.show()
+    QApplication.processEvents()
+    try:
+        for expanded in (False, True):
+            if expanded:
+                form._toggle_advanced()
+                QApplication.processEvents()
+            viewport = form._scroll.viewport().width()
+            assert form._pages.minimumSizeHint().width() <= viewport, (
+                f"内容最小宽 {form._pages.minimumSizeHint().width()} > 视口 {viewport}"
+                f"（expanded={expanded}）")
+            if expanded:
+                chips = form._capability_boxes["vision"].parentWidget()
+                right = chips.mapTo(form._scroll.viewport(), chips.rect().topRight()).x()
+                assert right <= viewport, "能力 chip 行越过了视口右边缘"
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        host.close()
+        host.deleteLater()
+        QApplication.processEvents()
+
+
+def test_expanding_advanced_keeps_the_window_when_content_cannot_fit(qapp):
+    """装不下时窗口不"被拉长"，改为滚动，并且新展开的块自动滚进视野。
+
+    以前的 `_fit_to_content()` 无条件把窗口撑到可视区上限（620 → 752），剩下的
+    内容落在视口之外；用户既看不到「模型能力」那一行，也看不出下面还有东西。
+    """
+    host = QWidget()
+    host.resize(1080, 744)
+    host.show()
+    QApplication.processEvents()
+    form = ProviderForm(host, existing=[provider()], editing=provider("deepseek", "m"))
+    dialog = form.dialog
+    dialog.show()
+    QApplication.processEvents()
+    try:
+        collapsed = dialog.height()
+        form._toggle_advanced()
+        QApplication.processEvents()
+        QApplication.processEvents()
+        assert dialog.height() == collapsed, "内容装不下时不应改变窗口尺寸"
+        bar = form._scroll.verticalScrollBar()
+        assert bar.maximum() > 0
+        top = bar.value()
+        bottom = top + form._scroll.viewport().height()
+        block = form._advanced
+        assert block.y() >= top and block.y() + block.height() <= bottom, (
+            "展开后的块应当自动滚进视口")
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        host.close()
+        host.deleteLater()
+        QApplication.processEvents()
 
 
 # ── 表单：collect 校验 ──────────────────────────────────────

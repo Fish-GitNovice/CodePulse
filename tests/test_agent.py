@@ -54,7 +54,7 @@ def test_real_tool_round_with_multiple_calls_and_thinking(tmp_path):
         [TextDelta('The file contains actual'), StreamEnd()],
     ])
     assert (tmp_path / 'a.txt').read_text(encoding='utf-8') == 'actual'
-    assert len(provider.requests) == 2 and len(provider.requests[0][1]) == 7
+    assert len(provider.requests) == 2 and len(provider.requests[0][1]) == 8
     messages = provider.requests[1][0]
     assert messages[1].thinking_blocks[0].signature == 'sig'
     assert [r.tool_use_id for r in messages[2].tool_results] == ['a', 'b']

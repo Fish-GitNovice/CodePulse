@@ -21,7 +21,7 @@ from .view import assistant_block
 
 
 def tick(app) -> None:
-    """定时器回调：推进动画帧并刷新 Imagining… (Ns) 计时。"""
+    """定时器回调：推进等待动画帧并刷新「思考中 / 正在输出」计时。"""
     if app.stream_task is None or app.compacting:
         return
     app.frame_index = (app.frame_index + 1) % len(app.FRAMES)
@@ -63,8 +63,14 @@ async def consume_stream(app) -> None:
                 async for event in stream:
                     if app._session_closing:
                         return
+                    # 过程详情：轮次 / 首个输出时刻 / 本轮累计 token。状态行和
+                    # 耗时行据此显示「第 N 轮 · ↑x ↓y · 首字 Ns」，排查"卡在哪一步"。
+                    if event.iteration:
+                        app.turn_iteration = max(app.turn_iteration, event.iteration)
+                    if app.first_output_at is None and (event.text or event.thinking or event.tool):
+                        app.first_output_at = time.monotonic()
                     if event.notice:
-                        app.query_one("#log", Transcript).write(assistant_block(f"[上下文] {event.notice}"))
+                        app.show_notice(event.notice, event.notice_kind)
                     if event.compact:
                         status = event.compact
                         label = "自动压缩" if status.reason == "auto" else "超限恢复"
@@ -77,13 +83,18 @@ async def consume_stream(app) -> None:
                         app.query_one("#log", Transcript).write(assistant_block(text))
                     if event.reset_text:
                         app.cur_reply = ""
+                        app.query_one("#log", Transcript).reset_typing()
                         app.refresh_streaming_view()
                     if event.input_tokens:
                         app.input_tokens = event.input_tokens
                         app.total_input_tokens += event.input_tokens
+                        app.turn_input_tokens += event.input_tokens
+                        # usage 锚点更新后重算上下文占用（状态栏的 ctx 百分比）。
+                        app._update_context_meter()
                     if event.output_tokens:
                         app.output_tokens += event.output_tokens
                         app.total_output_tokens += event.output_tokens
+                        app.turn_output_tokens += event.output_tokens
                     if event.cache_read:
                         app.cache_read = event.cache_read
                     if event.cache_write:
@@ -103,13 +114,15 @@ async def consume_stream(app) -> None:
                         app.finish_with_error(event.err)
                         return
                     if event.done:
-                        app.finish_with_success()
+                        app.finish_with_success(animate=event.stop_reason != "cancelled")
+                        if getattr(event, 'outcome', '') == 'needs_input':
+                            app.show_notice('等待补充信息，请直接输入答复继续。')
                         return
     except asyncio.CancelledError:
         # Agent.run normally converts cancellation into a balanced terminal event.
         # This branch covers cancellation between two event deliveries.
         if not app._session_closing:
-            app.finish_with_success()
+            app.finish_with_success(animate=False)
     except Exception as err:  # 分类异常统一在此展示：显示错误但不退出
         if not app._session_closing:
             app.finish_with_error(err)

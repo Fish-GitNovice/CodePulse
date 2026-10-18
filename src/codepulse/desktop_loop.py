@@ -34,6 +34,9 @@ import threading
 
 from . import __version__
 from .agent import Agent, Event
+# 能力模式（性能挡位）的档位定义、提示词约束与 token 预算收敛在 codepulse.capability，
+# 终端版与桌面端共用同一份，避免两端漂移。这里保留同名导出，历史导入路径继续可用。
+from .capability import CAPABILITY_DIRECTIVES, CAPABILITY_TOKEN_BUDGET
 from .compact import ContextManager
 from .compact.manager import CompactEvent
 from .desktop_mcp import DesktopMCP
@@ -58,24 +61,6 @@ def _dispatch_work(worker, coro) -> None:
     worker.loop = None
     worker.task = None
     asyncio.run(coro)
-
-
-# 能力模式 → 注入系统提示词的行为约束。键与 Preferences.capability_mode 一致，
-# 也与会话界面（desktop_glass.CAPABILITY_MODES）的 data 值对齐；不 import GUI，
-# 保持本模块与 tkinter/PySide6 双界面解耦。
-CAPABILITY_DIRECTIVES = {
-    "fast": "【输出详略 · 快速】用户当前要求快速、简短。直接给出最小可用实现，省略无关解释、示例、样板与防御性代码；能用一行就不用三行。",
-    "balanced": "【输出详略 · 均匀】按问题复杂度匹配篇幅：简单任务给精炼答案，复杂任务给完整实现，解释点到为止。",
-    "thorough": "【输出详略 · 极致】用户当前要求最完整、最高质量。给出生产级实现，覆盖边界条件、错误处理、必要注释与关键说明，宁可更长也要讲透。",
-}
-
-# 能力模式 → 单轮生成 token 预算。这是 API 层的硬约束，不是提示词软约束：
-# 快速档直接把 max_output_tokens 压到 1024，模型即便想长篇也写不出；极致档放大
-# 到 8192，给足产出空间。均匀档沿用 config 里配置的原值（默认 4096），不覆盖。
-CAPABILITY_TOKEN_BUDGET = {
-    "fast": 1024,
-    "thorough": 8192,
-}
 
 
 class TurnRunner:
@@ -257,6 +242,10 @@ class TurnRunner:
                                    active_skills=getattr(self, "active_skills", None),
                                    hook_engine=getattr(self, "hook_engine", None),
                                    tool_filter=getattr(self, "team_tool_filter", None), **options)
+                self.agent.turn_id = getattr(controller, 'turn_id', '')
+                self.agent.trace_context = {'mcp_connections': {
+                    **{name: 'connected' for name in mcp.manager.clients},
+                    **{name: 'failed' for name in mcp.manager.errors}}}
                 with with_cwd(active_cwd):
                     stream = controller.run(self.agent) if controller is not None else self.agent.run(self.conversation)
                     async for event in stream:

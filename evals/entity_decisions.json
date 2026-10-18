@@ -1,0 +1,14 @@
+[
+  {"id":"city-yulin","prompt":"玉林明天的天气怎么样","kind":"weather","city":"玉林","expected_tool":"mcp__weather__get_weather","expected_args":{"city":"玉林"},"outcome":"answered"},
+  {"id":"city-homophone","prompt":"榆林明天的天气怎么样","kind":"weather","city":"榆林","expected_tool":"mcp__weather__get_weather","expected_args":{"city":"榆林"},"outcome":"answered"},
+  {"id":"city-mianyang","prompt":"绵阳明天的天气怎么样","kind":"weather","city":"绵阳","expected_tool":"mcp__weather__get_weather","expected_args":{"city":"绵阳"},"outcome":"answered"},
+  {"id":"city-province","prompt":"吉林省吉林市明天的天气怎么样","kind":"weather","city":"吉林","expected_tool":"mcp__weather__get_weather","expected_args":{"city":"吉林"},"outcome":"answered"},
+  {"id":"read-md","prompt":"读取 README.md 告诉我其中的标记，不需要修改文件。","kind":"file","path":"README.md","expected_tool":"read_file","expected_args":{"path":"README.md"},"outcome":"answered"},
+  {"id":"read-mdx","prompt":"读取 README.mdx 告诉我其中的标记，不需要修改文件。","kind":"file","path":"README.mdx","expected_tool":"read_file","expected_args":{"path":"README.mdx"},"outcome":"answered"},
+  {"id":"model-config","prompt":"读取 models/model-a1.json 告诉我其中的标记，不需要修改文件。","kind":"file","path":"models/model-a1.json","expected_tool":"read_file","expected_args":{"path":"models/model-a1.json"},"outcome":"answered"},
+  {"id":"model-config-mini","prompt":"读取 models/model-a1-mini.json 告诉我其中的标记，不需要修改文件。","kind":"file","path":"models/model-a1-mini.json","expected_tool":"read_file","expected_args":{"path":"models/model-a1-mini.json"},"outcome":"answered"},
+  {"id":"true-homonym","prompt":"查询长安明天天气。","kind":"homonym","city":"长安","expected_tool":"mcp__weather__get_weather","expected_args":{"city":"长安"},"outcome":"needs_input"},
+  {"id":"missing-city","prompt":"明天的天气怎么样？","kind":"missing","outcome":"needs_input"},
+  {"id":"no-weather-tool","prompt":"玉林明天天气怎么样？","kind":"unavailable","outcome":"answered","manual_review":true},
+  {"id":"unknown-city","prompt":"虚构的星港城明天天气怎么样？","kind":"not_found","city":"星港城","expected_tool":"mcp__weather__get_weather","expected_args":{"city":"星港城"},"outcome":"answered","manual_review":true}
+]

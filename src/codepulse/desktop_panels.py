@@ -19,6 +19,8 @@ from PySide6.QtGui import (
     QPainterPath,
     QPen,
     QPolygonF,
+    QTextCursor,
+    QTextCharFormat,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -122,14 +124,12 @@ def mini_button(text: str, callback, *, width: int | None = None):
 
 # ── 尺寸步进器（外观页滑动条的配套）──────────────────────────────
 #
-# 参考图给的是一对**白色**圆角上下箭头。白箭头要有底色才看得见，所以按钮垫一层
-# 与滑动条同族的蓝底：`#5a93cf` 上白箭头的对比度约 3.3:1，过了图形元素 3:1 的线；
-# 更浅的 `#79afe5`（滑动条 sub-page）只有 2.2:1，白箭头会糊掉。
-_STEP_FILL = "#5a93cf"
-_STEP_FILL_HOVER = "#4e88c6"
-_STEP_FILL_PRESSED = "#457fbd"
-_STEP_FILL_DISABLED = "#e3e9f0"
-_STEP_INK = "#ffffff"
+# 深墨箭头压在中性灰底上，与设置页其它精细调节控件保持一致。
+_STEP_FILL = "#edf0f4"
+_STEP_FILL_HOVER = "#e0e5ec"
+_STEP_FILL_PRESSED = "#d2dbe6"
+_STEP_FILL_DISABLED = "#f5f6f8"
+_STEP_INK = "#45566d"
 _STEP_INK_DISABLED = "#b6c1cd"
 
 STEP_HOLD_DELAY_MS = 400        # 长按多久开始连发
@@ -208,11 +208,12 @@ class StepButton(QPushButton):
         """是否正处于"按住"（含连发）状态——预览据此决定要不要走"轻量档"。"""
         return self.isDown()
 
-    # ── 绘制：参考图的白色圆角箭头 ────────────────────────────
+    # ── 绘制：紧凑的中性灰步进器 ──────────────────────────────
     def paintEvent(self, event):
-        # 设置窗是恒白面板，所以这里用字面量取色、不跟主题翻档（与 settingsPrimary 同理）。
+        from .desktop_settings_style import palette
+        colors = palette()
         area = QRectF(self.rect())
-        radius = 8
+        radius = 5
         path = QPainterPath()
         # 上下两枚共用一颗胶囊：上枚圆上两角、下枚圆下两角，中间拼出直边。
         if self._top:
@@ -232,29 +233,29 @@ class StepButton(QPushButton):
         path.closeSubpath()
         enabled = self.isEnabled()
         if not enabled:
-            fill = _STEP_FILL_DISABLED
+            fill = colors["soft"]
         elif self.isDown():
-            fill = _STEP_FILL_PRESSED
+            fill = colors["selected"]
         elif self.underMouse():
-            fill = _STEP_FILL_HOVER
+            fill = colors["hover"]
         else:
-            fill = _STEP_FILL
+            fill = colors["field"]
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(fill))
             painter.drawPath(path)
-            # 两枚之间一道发丝分隔线，否则蓝底连成一片、看不出是两个按钮。
+            # 两枚之间一道发丝分隔线。
             if self._top:
-                painter.setPen(QPen(QColor(255, 255, 255, 70), 1))
+                painter.setPen(QPen(QColor(colors["border"]), 1))
                 painter.drawLine(QPointF(area.left() + 1, area.bottom() - .5),
                                  QPointF(area.right() - 1, area.bottom() - .5))
-            pen = QPen(QColor(_STEP_INK if enabled else _STEP_INK_DISABLED), 2)
+            pen = QPen(QColor(colors["text"] if enabled else colors["disabled"]), 1.4)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
             painter.setPen(pen)
             center = area.center()
-            half, rise = 4.5, 3.2
+            half, rise = 3, 2
             if self._top:
                 points = (QPointF(center.x() - half, center.y() + rise),
                           QPointF(center.x(), center.y() - rise),
@@ -543,10 +544,10 @@ class WallpaperEditor:
         self.slider.setValue(round(self.canvas.zoom*100))
         theme.style_widget(
             self.slider,
-            "QSlider::groove:horizontal { height:5px; background:#dce4ed; border-radius:2px; }"
-            "QSlider::sub-page:horizontal { background:#79afe5; border-radius:2px; }"
-            "QSlider::handle:horizontal { width:16px; margin:-6px 0; background:#f9fbfd;"
-            " border:1px solid #85add4; border-radius:8px; }"
+            "QSlider::groove:horizontal { height:4px; background:#e0e4ea; border-radius:2px; }"
+            "QSlider::sub-page:horizontal { background:#617790; border-radius:2px; }"
+            "QSlider::handle:horizontal { width:12px; margin:-5px 0; background:#ffffff;"
+            " border:1px solid #70849d; border-radius:6px; }"
         )
         controls.addWidget(self.slider, 1)
         self.zoom_label = row_label(f"{self.slider.value()}%", muted=True, size=13)
@@ -563,8 +564,9 @@ class WallpaperEditor:
         layout.addLayout(actions)
         self.slider.valueChanged.connect(lambda value: self.canvas.set_zoom(value/100))
         self.canvas.changed.connect(self._changed)
-        # 与设置窗同一套恒白面板：这是从「外观 → 选择图片」开出来的子窗。
-        theme.make_light_island(self.dialog)
+        # The wallpaper editor follows the same palette as the settings page.
+        from .desktop_settings_style import finish_surface
+        finish_surface(self.dialog, sheet=True)
         screen = window.screen().availableGeometry()
         self.dialog.resize(min(860, screen.width()-80), min(640, screen.height()-100))
 
@@ -584,37 +586,38 @@ class WallpaperEditor:
 class SettingsPage(QDialog):
     """An embedded page retaining the existing accept/reject settings contract."""
 
+    # 面板铺满右侧内容区；只有超过这个宽度（超宽屏）才回到居中。
+    # 取 1680：常见窗口（含 1920 逻辑宽 + 20% 侧栏 ≈ 1536 内容区）都能贴边铺满，
+    # 又不会在超宽屏上把表单拉成一条横贯全屏的长条。
+    SHELL_MAX_WIDTH = 1680
+
     def __init__(self, parent):
         super().__init__(parent, Qt.WindowType.Widget)
         self.setWindowFlags(Qt.WindowType.Widget)
         self._acrylic = False
         self.setObjectName("settingsPage")
-        # 设置窗是**恒白面板**：模板按浅色档贴住（`light=True`），整棵子树的翻档
-        # 由 `SettingsDialog.build()` 收尾时的 `theme.make_light_island()` 兜住。
-        # 选中的色调用**强调色的浅色调**，和全应用的选中态（基样式表里的
-        # `rgba(214,232,251,…)`）、以及「模型」页的服务商列表保持一致；
-        # 原来那支中性灰 `#e8edf1` 是整个设置窗里唯一的异类。
-        theme.style_widget(self, _ui().STYLE + """
-            QWidget#settingsNavigation { background:rgba(245,247,249,240); border-right:1px solid #dde2e7; }
-            QFrame#settingsCard { background:#ffffff; border:1px solid #e1e5e9; border-radius:14px; }
-            QLineEdit#settingsSearch { background:#e9edf0; border:none; border-radius:16px; padding:8px 12px; }
-            QListWidget#settingsCategories { border:none; background:transparent; outline:none; }
-            QListWidget#settingsCategories::item { padding:10px 12px; margin:2px 0; border-radius:9px; }
-            QListWidget#settingsCategories::item:selected { background:#e2edfb; color:#17364f; }
-            QListWidget#settingsCategories::item:hover { background:#f1f6fc; }
-        """, light=True)
+        from .desktop_settings_style import finish_surface
+        finish_surface(self, sheet=True)
 
     def paintEvent(self, event):
-        # 取色按浅色档走：`theme.color()` 在深色档会把这块近白底翻成深灰。
-        with theme.light_surface(), QPainter(self) as painter:
-            painter.fillRect(self.rect(), theme.color(246, 248, 251, 250))
+        from .desktop_settings_style import palette
+        with QPainter(self) as painter:
+            painter.fillRect(self.rect(), QColor(palette()["page"]))
 
     def resizeEvent(self, event):
+        compact = self.width() < 1120
+        layout = self.layout()
+        if layout is not None:
+            # 不留空档：面板贴着侧栏 / 窗口边缘铺满整个内容区；只有超宽屏
+            # 才会在两侧留出对称的空档，把面板收在 SHELL_MAX_WIDTH 以内。
+            gutter = max(0, (self.width() - self.SHELL_MAX_WIDTH) // 2)
+            layout.setContentsMargins(gutter, 0, gutter, 0)
         navigation = self.findChild(QWidget, "settingsNavigation")
         if navigation is not None:
-            navigation.setFixedWidth(min(240, max(180, round(self.width()*.2))))
+            navigation.setFixedWidth(168 if compact else 200)
+        for inspector in self.findChildren(QFrame, "settingsPreviewPanel"):
+            inspector.setVisible(not compact)
         super().resizeEvent(event)
-
 
 class SettingsDialog:
     """Build the category navigation and the existing settings controls."""
@@ -640,6 +643,10 @@ class SettingsDialog:
         self._appearance_samples = ()
         self._synced_appearance = None
         self._preview_flush = None
+        self._theme_choices = []
+        self._theme_preview_update = lambda: None
+        self._preview_ink = None
+        self._background_preview_update = lambda: None
 
     # ── 预览的"轻重两档" ────────────────────────────────────
     def _appearance_is_live(self) -> bool:
@@ -682,94 +689,152 @@ class SettingsDialog:
         dialog = SettingsPage(window.main_panel)
         dialog.setWindowTitle("CodePulse · 设置")
         outer = QHBoxLayout(dialog)
-        outer.setContentsMargins(0, 36, 0, 0)
+        outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
+        shell = QFrame()
+        shell.setObjectName("settingsShell")
+        shell.setMaximumWidth(SettingsPage.SHELL_MAX_WIDTH)
+        columns = QHBoxLayout(shell)
+        columns.setContentsMargins(0, 0, 0, 0)
+        columns.setSpacing(0)
+        outer.addWidget(shell, 1)
         navigation = QWidget()
         navigation.setObjectName("settingsNavigation")
-        navigation.setFixedWidth(180)
+        navigation.setFixedWidth(200)
         nav_layout = QVBoxLayout(navigation)
-        nav_layout.setContentsMargins(12, 14, 12, 20)
-        nav_layout.setSpacing(16)
-        nav_layout.addWidget(ui.label("设置", font_size=21))
-        search = QLineEdit()
-        search.setObjectName("settingsSearch")
-        search.setPlaceholderText("⌕  搜索设置")
-        search.setClearButtonEnabled(True)
-        nav_layout.addWidget(search)
-        nav_layout.addWidget(row_label("个人", muted=True, size=13))
+        nav_layout.setContentsMargins(16, 26, 16, 20)
+        nav_layout.setSpacing(20)
+        nav_layout.addWidget(ui.label("偏好设置", "settingsNavTitle"))
+        nav_layout.addSpacing(4)
+        nav_layout.addWidget(ui.label("你的工作方式", "settingsNavCaption"))
         categories = QListWidget()
         categories.setObjectName("settingsCategories")
+        categories.setIconSize(QSize(18, 18))
         categories.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        categories.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         for title in ("常规", "模型", "外观", "工具"):
             item = QListWidgetItem(title)
-            item.setSizeHint(QSize(150, 38))
+            item.setSizeHint(QSize(140, 43))
             categories.addItem(item)
         nav_layout.addWidget(categories, 1)
-        outer.addWidget(navigation)
+        nav_note = QFrame()
+        nav_note.setObjectName("settingsTip")
+        note_layout = QVBoxLayout(nav_note)
+        note_layout.setContentsMargins(12, 14, 12, 14)
+        note_layout.setSpacing(8)
+        note_layout.addWidget(row_label("更专注的工作台", size=12, bold=True))
+        note_layout.addWidget(row_label("按你的习惯管理工具、模型与阅读体验。", muted=True, size=11, wrap=True))
+        nav_layout.addWidget(nav_note)
+        columns.addWidget(navigation)
         detail = QWidget()
         layout = QVBoxLayout(detail)
-        layout.setContentsMargins(0, 8, 0, 16)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        close_row = QHBoxLayout()
-        close_row.setContentsMargins(18, 0, 18, 0)
-        close_row.addStretch()
-        close_button = ui.button("×", dialog.reject, width=32)
+        header = QFrame()
+        header.setObjectName("settingsWorkspaceHeader")
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(26, 16, 22, 16)
+        breadcrumb = ui.label("工作空间 / 偏好设置 / 常规", "settingsHeaderContext")
+        header_layout.addWidget(breadcrumb, 1)
+        search = QLineEdit()
+        search.setObjectName("settingsSearch")
+        search.setPlaceholderText("搜索设置…")
+        search.setAccessibleName("搜索设置")
+        search.setClearButtonEnabled(True)
+        search.setFixedWidth(180)
+        header_layout.addWidget(search)
+        close_button = QPushButton("×")
+        close_button.setObjectName("settingsClose")
+        close_button.setFixedSize(32, 32)
+        close_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_button.clicked.connect(dialog.reject)
+        close_button.setAccessibleName("关闭设置")
         close_button.setToolTip("返回对话")
-        close_row.addWidget(close_button)
-        layout.addLayout(close_row)
+        header_layout.addWidget(close_button)
+        layout.addWidget(header)
         pages = QStackedWidget()
         pages.setObjectName("settingsContents")
         layout.addWidget(pages, 1)
-        outer.addWidget(detail, 1)
+        columns.addWidget(detail, 1)
 
-        def page(title):
+        preview_column = None
+        preview_columns = {}
+
+        def page(title, description, *, split=False):
+            nonlocal preview_column
+            workspace = QWidget()
+            workspace_layout = QVBoxLayout(workspace)
+            workspace_layout.setContentsMargins(26, 22, 26, 22)
+            workspace_layout.setSpacing(20)
+            heading = QVBoxLayout()
+            heading.setSpacing(7)
+            eyebrow = {"常规": "GENERAL · 工作空间", "模型": "MODELS · 智能引擎",
+                       "外观": "APPEARANCE · 视觉语言", "工具": "TOOLS · 工作能力"}
+            heading.addWidget(ui.label(eyebrow[title], "settingsEyebrow"))
+            heading.addWidget(ui.label({"常规": "常规设置", "模型": "模型管理", "外观": "外观与阅读",
+                                        "工具": "工具管理"}[title], "settingsPageTitle"))
+            heading.addWidget(row_label(description, muted=True, size=12, wrap=True))
+            workspace_layout.addLayout(heading)
+            body = QHBoxLayout()
+            body.setSpacing(18)
+            workspace_layout.addLayout(body, 1)
             scroll = QScrollArea()
             scroll.setFrameShape(QFrame.Shape.NoFrame)
             scroll.setWidgetResizable(True)
             scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             scroll.viewport().setAutoFillBackground(False)
-            wrapper = QWidget()
-            centered = QHBoxLayout(wrapper)
-            centered.setContentsMargins(24, 24, 24, 24)
             content = QWidget()
-            content.setMaximumWidth(860)
             content_layout = QVBoxLayout(content)
-            content_layout.setContentsMargins(0, 0, 0, 0)
-            content_layout.setSpacing(18)
-            title_label = ui.label(title, font_size=28)
-            # 页面大标题只出现在设置窗里，直接钉浅色档的墨色。
-            title_label.setStyleSheet(f"color:{typography.LIGHT_INK}; font-size:28px; font-weight:600;")
-            content_layout.addWidget(title_label)
-            content_layout.addSpacing(12)
-            centered.addStretch(1)
-            centered.addWidget(content, 20)
-            centered.addStretch(1)
-            scroll.setWidget(wrapper)
-            pages.addWidget(scroll)
+            content_layout.setContentsMargins(0, 0, 2, 0)
+            content_layout.setSpacing(16)
+            scroll.setWidget(content)
+            body.addWidget(scroll, 1)
+            if split:
+                inspector = QFrame()
+                inspector.setObjectName("settingsPreviewPanel")
+                inspector.setFixedWidth(250)
+                preview_column = QVBoxLayout(inspector)
+                preview_column.setContentsMargins(0, 0, 0, 0)
+                preview_column.setSpacing(16)
+                preview_columns[title] = preview_column
+                body.addWidget(inspector)
+            pages.addWidget(workspace)
             return content_layout
 
         def card(parent, title):
-            parent.addWidget(row_label(title, size=15))
             frame = QFrame()
-            frame.setObjectName("settingsCard")
+            frame.setObjectName("settingsFormGroup")
             rows = QVBoxLayout(frame)
-            rows.setContentsMargins(16, 10, 16, 10)
-            rows.setSpacing(0)
+            rows.setContentsMargins(18, 16, 18, 12)
+            rows.setSpacing(4)
+            section = row_label(title, size=13, bold=True)
+            section.setObjectName("settingsSectionTitle")
+            rows.addWidget(section)
             parent.addWidget(frame)
+            return rows
+
+        def preview_card(column, title):
+            frame = QFrame()
+            frame.setObjectName("settingsPreviewCard")
+            rows = QVBoxLayout(frame)
+            rows.setContentsMargins(18, 18, 18, 18)
+            rows.setSpacing(16)
+            rows.addWidget(ui.label(title, "settingsPreviewTitle"))
+            column.addWidget(frame)
             return rows
 
         def setting_row(parent, title, control, description=""):
             if parent.count():
                 line = QFrame()
                 line.setFixedHeight(1)
-                theme.style_widget(line, "background:#e4e7ea; border:none;")
+                theme.style_widget(line, "background:#dadfd8; border:none;")
                 parent.addWidget(line)
             row = QHBoxLayout()
-            row.setContentsMargins(0, 12, 0, 12)
+            row.setContentsMargins(0, 11, 0, 11)
             row.setSpacing(16)
             text = QVBoxLayout()
             text.setSpacing(4)
-            text.addWidget(row_label(title, size=14))
+            text.addWidget(row_label(title, size=13))
             if description:
                 note = row_label(description, muted=True, size=12)
                 note.setWordWrap(True)
@@ -778,11 +843,15 @@ class SettingsDialog:
             row.addWidget(control)
             parent.addLayout(row)
 
-        general = page("常规")
-        models = page("模型")
-        appearance = page("外观")
-        tools = page("工具")
-        theme_rows = card(appearance, "主题")
+        general = page("常规", "让工具权限和对话呈现符合你的工作习惯。", split=True)
+        models = page("模型", "选择默认模型并管理你的服务配置。", split=True)
+        appearance = page("外观", "为你的工作环境选择合适的主题与阅读方式。", split=True)
+        tools = page("工具", "选择助手可以使用的内置工具。")
+        from PySide6.QtWidgets import QGridLayout
+        from .desktop_settings_widgets import SettingsSwitch, ThemeChoice
+        appearance_theme = appearance
+        appearance_reading = appearance
+        theme_rows = card(appearance_theme, "界面主题")
         theme_box = QComboBox()
         theme_box.setObjectName("settingsTheme")
         theme_box.setAccessibleName("界面主题")
@@ -795,13 +864,32 @@ class SettingsDialog:
             if theme_box.itemData(row) == current.theme:
                 theme_box.setCurrentIndex(row)
                 break
-        setting_row(theme_rows, "界面主题", theme_box, "浅色 / 深色两套配色，「跟随系统」跟随操作系统外观")
+        # The combo retains the saved-value/synchronisation contract; the visible
+        # control is a group of one-click theme previews.
+        theme_box.setParent(dialog)
+        theme_box.hide()
+        choices = QWidget()
+        choices_layout = QHBoxLayout(choices)
+        choices_layout.setContentsMargins(0, 0, 0, 0)
+        choices_layout.setSpacing(10)
+        for title, value in (("深色", theme.DARK), ("浅色", theme.LIGHT), ("跟随系统", theme.SYSTEM)):
+            choice = ThemeChoice(title, value)
+            choice.setChecked(value == theme_box.currentData())
+            choice.clicked.connect(lambda _checked=False, value=value: theme_box.setCurrentIndex(theme_box.findData(value)))
+            choices_layout.addWidget(choice, 1)
+            self._theme_choices.append(choice)
+        theme_rows.addWidget(choices)
+        def sync_theme_choices():
+            for choice in self._theme_choices:
+                choice.setChecked(choice.value == theme_box.currentData())
+        theme_box.currentIndexChanged.connect(sync_theme_choices)
         self._appearance_controls["theme"] = theme_box
 
         def preview_theme(_index=None):
             # 实时预览：设置窗本身也在控件树里，会跟着一起换色。
             self._appearance.theme = theme_box.currentData() or current.theme
             window._preview_appearance(self._appearance, self.appearance_changed_fields())
+            self._theme_preview_update()
 
         theme_box.currentIndexChanged.connect(preview_theme)
         general_rows = card(general, "权限与对话")
@@ -823,7 +911,7 @@ class SettingsDialog:
         spinner.setValue(int(current.max_iterations))
         theme.style_widget(spinner, _spin_style(light=True))
         spinner.setMinimumWidth(120)
-        setting_row(general_rows, "最大工具轮数", spinner)
+        setting_row(general_rows, "最大工具轮数", spinner, "单次回复中允许连续调用工具的最大轮数")
 
         # 「模型」页：接入 / 编辑 / 测试 / 切换。全部逻辑在 desktop_models 里，
         # 这里只把它挂进设置窗的页面骨架（card / setting_row 是本地闭包，得传进去）。
@@ -840,26 +928,36 @@ class SettingsDialog:
         provider_box = models_page.build()
         self._models_page = models_page
 
-        left = card(appearance, "界面背景")
+        background_card = card(appearance_theme, "工作区背景")
+        background_layout = QHBoxLayout()
+        background_layout.setContentsMargins(0, 14, 0, 14)
+        background_layout.setSpacing(16)
+        background_card.addLayout(background_layout)
+        thumbnail = QVBoxLayout()
+        thumbnail.setSpacing(8)
+        background_layout.addLayout(thumbnail)
+        left = QVBoxLayout()
         left.setSpacing(8)
+        background_layout.addLayout(left, 1)
         preview = QLabel()
-        preview.setFixedSize(230, 140)
+        preview.setFixedSize(96, 72)
         preview.setObjectName("wallpaperPreview")
         preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         # 描边不能用"白玻璃"那一支（`rgba(255,255,255,190)` 在白卡上完全看不见）。
         theme.style_widget(
             preview,
             "QLabel { background:#eef3f9; border:1px solid #d3dae2;"
-            " border-radius:10px; color:#626970; font-size:13px; }"
+            " border-radius:6px; color:#626970; font-size:12px; }"
         )
-        left.addWidget(preview)
+        thumbnail.addWidget(preview)
         background_note = row_label("", muted=True, size=12)
-        background_note.setFixedWidth(230)
-        left.addWidget(background_note)
+        background_note.setFixedWidth(96)
+        thumbnail.addWidget(background_note)
+        thumbnail.addStretch()
         background_actions = QHBoxLayout()
         background_actions.setSpacing(8)
         left.addLayout(background_actions)
-        left.addWidget(row_label("图片适配", muted=True, size=13))
+        left.addWidget(row_label("图片适配", muted=True, size=12))
         fit_box = QComboBox()
         fit_box.setMaximumWidth(280)
         fit_box.setObjectName("wallpaperFit")
@@ -881,7 +979,6 @@ class SettingsDialog:
         left.addWidget(position_box)
         fit_note = row_label("", muted=True, size=12)
         fit_note.setWordWrap(True)
-        fit_note.setFixedWidth(230)
         left.addWidget(fit_note)
         preview_picture = None
 
@@ -899,10 +996,11 @@ class SettingsDialog:
             if preview_picture is not None:
                 # Match the app's aspect ratio rather than an unrelated thumbnail
                 # crop, so the preview represents the actual visible photo.
-                size = window.size().scaled(QSize(230, 140), Qt.AspectRatioMode.KeepAspectRatio)
+                size = window.size().scaled(preview.size(), Qt.AspectRatioMode.KeepAspectRatio)
                 preview.setPixmap(window._compose_background(
                     preview_picture, size, self._background_fit, self._background_position,
                     self._background_zoom, self._background_focus_x, self._background_focus_y))
+            self._background_preview_update()
 
         def show_background(path):
             nonlocal preview_picture
@@ -910,8 +1008,8 @@ class SettingsDialog:
             refresh_background_layout()
             if not path:
                 preview.clear()
-                preview.setText("随桌面背景变化")
-                background_note.setText("使用原来的透明效果")
+                preview.setText("未设置背景图片")
+                background_note.setText("当前使用透明背景")
                 return
             try:
                 picture = window._read_background(path)
@@ -925,7 +1023,8 @@ class SettingsDialog:
             refresh_background_layout()
             name = window.background_image_name if path == window.background_image_path else Path(path).name
             background_note.setText(background_note.fontMetrics().elidedText(
-                name, Qt.TextElideMode.ElideMiddle, 225))
+                name, Qt.TextElideMode.ElideMiddle, 92))
+            background_note.setToolTip(name)
 
         def choose_background():
             selected, _ = QFileDialog.getOpenFileName(
@@ -972,52 +1071,72 @@ class SettingsDialog:
         fit_box.currentIndexChanged.connect(refresh_background_layout)
         position_box.currentIndexChanged.connect(refresh_background_layout)
         show_background(self._background_selection)
-        appearance_rows = card(appearance, "阅读与玻璃效果")
+        appearance_rows = card(appearance_reading, "阅读与显示")
         class AppearancePreview(QWidget):
             def paintEvent(self, event):
-                # 这张卡**不**翻浅色档：它是"对话区长什么样"的预览，衬底与样例
-                # 气泡都要跟着实际主题走（设置窗恒白，但聊天区不恒白）。
+                from .desktop_settings_style import palette
+                p = palette()
                 with QPainter(self) as painter:
-                    clip = QPainterPath()
-                    clip.addRoundedRect(QRectF(self.rect()), 12, 12)
-                    painter.setClipPath(clip)
-                    picture = window._background_pixmap
-                    if not picture.isNull():
-                        painter.drawPixmap(0, 0, compose_background(picture, self.size(), "fill"))
-                    else:
-                        painter.fillRect(self.rect(), theme.color(162, 198, 216))
-                    gradient = QLinearGradient(0, 0, 0, self.height())
-                    alpha = self_builder._appearance.glass_opacity/100
-                    gradient.setColorAt(0, theme.color(248, 249, 251, round(alpha*270)))
-                    gradient.setColorAt(.5, theme.color(244, 245, 247, round(alpha*240)))
-                    gradient.setColorAt(1, theme.color(248, 249, 251, round(alpha*265)))
-                    painter.fillRect(self.rect(), gradient)
+                    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                    area = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5)
+                    gradient = QLinearGradient(area.topLeft(), area.bottomRight())
+                    gradient.setColorAt(0, QColor(p["preview"]))
+                    gradient.setColorAt(1, QColor(p["preview_end"]))
+                    painter.setPen(QPen(QColor(p["preview_border"]), 1))
+                    painter.setBrush(gradient)
+                    painter.drawRoundedRect(area, 12, 12)
+                    # The preview's glass layer follows the draft independently
+                    # of the saved background, as in the supplied HTML design.
+                    opacity = self_builder._appearance.glass_opacity / 100
+                    painter.setBrush(QColor(255, 255, 255, round(opacity * (18 if theme.is_dark() else 70))))
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.drawRoundedRect(area, 12, 12)
 
             def resizeEvent(self, event):
                 super().resizeEvent(event)
                 for sample in self.findChildren(ChatMessage):
-                    sample.set_width(max(150, self.width()-16))
+                    sample.set_width(max(150, self.width()-32))
 
         self_builder = self
         samples = AppearancePreview()
         samples.setObjectName("appearancePreview")
+        samples.setMinimumHeight(180)
+        samples.setMaximumHeight(300)
         sample_layout = QVBoxLayout(samples)
-        sample_layout.setContentsMargins(8, 6, 8, 6)
+        sample_layout.setContentsMargins(14, 18, 14, 18)
         from .desktop_chat import ChatMessage
         user_sample = ChatMessage("user", "", historical=True)
-        user_sample.append("让界面更适合我的阅读习惯")
+        user_sample.append("你好，CodePulse")
         assistant_sample = ChatMessage("assistant", "", historical=True)
-        assistant_sample.append("调整文字、气泡和玻璃层。代码示例：`print('hello')`")
+        assistant_sample.append("主题与阅读效果已就绪。\n`print('hello')`")
+        user_sample.footer_slot.hide()
+        assistant_sample.footer_slot.hide()
         sample_layout.addWidget(user_sample)
         sample_layout.addWidget(assistant_sample)
-        appearance_rows.addWidget(samples)
+        sample_layout.addStretch()
+        preview_rows = preview_card(preview_column, "主题实时预览")
+        preview_rows.addWidget(samples)
+        preview_rows.addWidget(row_label("切换主题或调整滑块，预览会立即变化。", muted=True, size=11, wrap=True))
+        preview_column.addStretch()
+        self._background_preview_update = samples.update
 
         def apply_samples():
             """预览卡里的两个样例消息：永远同步、永远便宜（各一行字）。"""
+            from .desktop_settings_style import palette
+            ink = palette()["text"]
             for sample in (user_sample, assistant_sample):
                 sample.apply_appearance(self._appearance, self.appearance_changed_fields())
-                sample.set_width(max(150, samples.width()-16))
+                if self._preview_ink != ink:
+                    cursor = QTextCursor(sample.body.document())
+                    cursor.select(QTextCursor.SelectionType.Document)
+                    character = QTextCharFormat()
+                    character.setForeground(QColor(ink))
+                    cursor.mergeCharFormat(character)
+                sample.set_width(max(150, samples.width()-32))
+            self._preview_ink = ink
             samples.update()
+        self._theme_preview_update = apply_samples
+        dialog._settings_palette_changed = apply_samples
 
         def flush_preview():
             """把当前草稿推给窗口。
@@ -1063,10 +1182,10 @@ class SettingsDialog:
             slider.setFixedWidth(140)
             theme.style_widget(
                 slider,
-                "QSlider::groove:horizontal { height:5px; background:#dce4ed; border-radius:2px; }"
-                "QSlider::sub-page:horizontal { background:#79afe5; border-radius:2px; }"
-                "QSlider::handle:horizontal { width:16px; margin:-6px 0; background:#f9fbfd;"
-                " border:1px solid #85add4; border-radius:8px; }"
+                "QSlider::groove:horizontal { height:4px; background:#e0e4ea; border-radius:2px; }"
+                "QSlider::sub-page:horizontal { background:#617790; border-radius:2px; }"
+                "QSlider::handle:horizontal { width:12px; margin:-5px 0; background:#ffffff;"
+                " border:1px solid #70849d; border-radius:6px; }"
             )
             value_label = row_label(f"{slider.value()}{unit}", size=13)
             value_label.setFixedWidth(48)
@@ -1140,7 +1259,7 @@ class SettingsDialog:
             preview_appearance()
         family_box.currentTextChanged.connect(family_changed)
         setting_row(appearance_rows, "对话字体", family_box,
-                    "默认使用圆润字形；同步应用到正文与输入框，代码保持等宽字体")
+                    "应用到对话正文与输入框，代码使用等宽字体")
         def reset_appearance():
             defaults = Preferences()
             for field, slider in appearance_sliders.items():
@@ -1150,54 +1269,97 @@ class SettingsDialog:
                 if theme_box.itemData(row) == defaults.theme:
                     theme_box.setCurrentIndex(row)
                     break
-        appearance_rows.addWidget(ui.button("恢复默认外观", reset_appearance))
+        restore_button = QPushButton("恢复默认外观")
+        restore_button.setObjectName("settingsReset")
+        restore_button.clicked.connect(reset_appearance)
+        restore_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        reading_frame = appearance_rows.parentWidget()
+        appearance.removeWidget(reading_frame)
+        appearance.insertWidget(1, reading_frame)
         preview_appearance()
         appearance.addStretch()
-        right = card(tools, "启用的内置工具")
+        tool_grid = QGridLayout()
+        tool_grid.setSpacing(14)
+        tools.addLayout(tool_grid)
         tool_boxes = {}
-        for name in BUILTIN_TOOLS:
-            box = QCheckBox("启用")
+        for index, name in enumerate(BUILTIN_TOOLS):
+            box = SettingsSwitch()
             box.setObjectName(f"settingsTool_{name}")
             box.setAccessibleName(f"{tool_label(name)}（{name}）")
             box.setChecked(name in current.enabled_tools)
-            theme.style_widget(box, _check_style())
             tool_boxes[name] = box
-            setting_row(right, tool_label(name), box, name)
+            tile = QFrame()
+            tile.setObjectName("settingsToolTile")
+            tile_layout = QVBoxLayout(tile)
+            tile_layout.setContentsMargins(20, 18, 20, 18)
+            tile_layout.setSpacing(8)
+            title_row = QHBoxLayout()
+            title_row.addWidget(row_label(tool_label(name), size=14, bold=True), 1)
+            title_row.addWidget(box)
+            tile_layout.addLayout(title_row)
+            tile_layout.addWidget(row_label(name, muted=True, size=12))
+            tool_grid.addWidget(tile, index//2, index%2)
         tools.addStretch()
         toggles = card(general, "对话显示")
-        usage_box = QCheckBox("开启")
+        usage_box = SettingsSwitch()
         usage_box.setObjectName("settingsUsage")
         usage_box.setAccessibleName("显示用量")
         usage_box.setChecked(bool(current.show_usage))
-        theme.style_widget(usage_box, _check_style())
-        setting_row(toggles, "显示用量", usage_box)
-        elapsed_box = QCheckBox("开启")
+        setting_row(toggles, "显示用量", usage_box, "查看回复的 Token 使用量")
+        elapsed_box = SettingsSwitch()
         elapsed_box.setObjectName("settingsElapsed")
         elapsed_box.setAccessibleName("显示耗时")
         elapsed_box.setChecked(bool(current.show_elapsed))
-        theme.style_widget(elapsed_box, _check_style())
-        setting_row(toggles, "显示耗时", elapsed_box)
-        thinking_box = QCheckBox("开启")
+        setting_row(toggles, "显示耗时", elapsed_box, "了解每轮回复的响应速度")
+        thinking_box = SettingsSwitch()
         thinking_box.setObjectName("settingsThinking")
         thinking_box.setAccessibleName("显示思考过程")
         thinking_box.setChecked(bool(current.show_thinking))
-        theme.style_widget(thinking_box, _check_style())
-        setting_row(toggles, "显示思考过程", thinking_box)
+        setting_row(toggles, "显示思考过程", thinking_box, "展示模型提供的推理说明（如有）")
         general.addStretch()
+
+        general_demo = preview_card(preview_columns["常规"], "对话效果预览")
+        general_demo.addWidget(row_label("CodePulse AI", size=12, bold=True))
+        general_demo.addWidget(row_label("任务已完成，回复信息会按你的偏好显示。", size=12, wrap=True))
+        usage_demo = row_label("用量示例：1.2k Token", muted=True, size=11)
+        elapsed_demo = row_label("耗时示例：0.8 秒", muted=True, size=11)
+        thinking_demo = row_label("思考过程将按需展开", muted=True, size=11)
+        for control, sample in ((usage_box, usage_demo), (elapsed_box, elapsed_demo), (thinking_box, thinking_demo)):
+            general_demo.addWidget(sample)
+            sample.setVisible(control.isChecked())
+            control.toggled.connect(sample.setVisible)
+        general_demo.addWidget(row_label("调整左侧选项，预览会同步更新。", muted=True, size=11, wrap=True))
+        preview_columns["常规"].addStretch()
+        model_demo = preview_card(preview_columns["模型"], "智能模型")
+        model_demo.addWidget(row_label("模型由你选择", size=17, bold=True))
+        model_name = row_label(provider_box.currentText(), size=13, bold=True, wrap=True)
+        model_demo.addWidget(model_name)
+        provider_box.currentTextChanged.connect(model_name.setText)
+        model_demo.addWidget(row_label("默认模型用于新对话；连接、参数和服务地址可在模型配置中管理。", muted=True, size=11, wrap=True))
+        preview_columns["模型"].addStretch()
 
         empty = QWidget()
         empty_layout = QVBoxLayout(empty)
         empty_layout.addWidget(row_label("没有匹配的设置", muted=True), alignment=Qt.AlignmentFlag.AlignCenter)
         pages.addWidget(empty)
-        categories.currentRowChanged.connect(lambda index: pages.setCurrentIndex(index) if index >= 0 else None)
+        def select_page(index):
+            if index >= 0:
+                pages.setCurrentIndex(index)
+                breadcrumb.setText(f"工作空间 / 偏好设置 / {categories.item(index).text()}")
+                from .desktop_settings_style import palette
+                from .desktop_settings_widgets import category_icon
+                colors = palette()
+                for position in range(categories.count()):
+                    categories.item(position).setIcon(category_icon(position, colors["accent"] if position == index else colors["muted"]))
+        categories.currentRowChanged.connect(select_page)
         categories.setCurrentRow(0)
 
         def filter_categories(text):
             keywords = (
                 "常规权限最大工具轮数对话显示用量耗时思考过程",
                 "模型接入服务商密钥apikey接口地址端点模型名添加编辑删除测试连接能力",
-                "外观背景壁纸图片缩放位置适配阅读玻璃透明气泡文字字体滚动条",
-                "工具内置读取写入编辑查找搜索命令",
+                "外观主题深色浅色系统明暗背景壁纸图片缩放位置适配阅读玻璃透明气泡文字字体滚动条",
+                "工具内置读取写入编辑查找搜索命令 " + " ".join(BUILTIN_TOOLS),
             )
             visible = []
             for index, terms in enumerate(keywords):
@@ -1212,14 +1374,21 @@ class SettingsDialog:
                 pages.setCurrentIndex(4)
         search.textChanged.connect(filter_categories)
 
-        actions = QHBoxLayout()
-        actions.setContentsMargins(24, 12, 24, 0)
+        footer = QFrame()
+        footer.setObjectName("settingsFooter")
+        actions = QHBoxLayout(footer)
+        actions.setContentsMargins(32, 14, 32, 14)
+        actions.setSpacing(10)
+        actions.addWidget(row_label("外观实时预览 · 保存后保留更改", muted=True, size=12))
         actions.addStretch()
+        actions.addWidget(restore_button)
+        restore_button.setVisible(categories.currentRow() == 2)
+        categories.currentRowChanged.connect(lambda index: restore_button.setVisible(index == 2))
         # 页脚这对按钮是设置窗里唯一的"动作对"：主操作给实心强调色，次操作给
         # 白底描边，白面板上才有层级（两个都画成浅色药丸时看不出哪个是确定）。
-        actions.addWidget(ui.button("取消", dialog.reject, "settingsGhost"))
-        actions.addWidget(ui.button("保存", dialog.accept, "settingsPrimary"))
-        layout.addLayout(actions)
+        actions.addWidget(ui.button("取消", dialog.reject, "settingsGhost", width=76))
+        actions.addWidget(ui.button("保存", dialog.accept, "settingsPrimary", width=76))
+        layout.addWidget(footer)
 
         self._collect = lambda: Preferences(
             provider_index=provider_box.currentIndex(),
@@ -1228,6 +1397,9 @@ class SettingsDialog:
             max_iterations=spinner.value(),
             show_elapsed=elapsed_box.isChecked(),
             show_thinking=thinking_box.isChecked(),
+            # 流式动画是终端版的偏好（终端设置页可改）；桌面设置窗没有这个开关，
+            # 保存时原样带过去，免得把终端里关掉的动画又打开。
+            stream_animation=current.stream_animation,
             enabled_tools=tuple(name for name in BUILTIN_TOOLS if tool_boxes[name].isChecked()) or ("read_file",),
             permission_mode=permission_box.currentData(),
             capability_mode=current.capability_mode,
@@ -1238,10 +1410,9 @@ class SettingsDialog:
             scrollbar_width=self._appearance.scrollbar_width,
         )
         self._appearance_samples = (user_sample, assistant_sample)
-        # 收尾：整棵设置窗子树钉成恒白面板。放在最后一步是必须的——上面每一处
-        # `style_widget()` 都是按**当时的档位**贴的，只有走完这一步，深色档下
-        # 打开设置窗才会是白底而不是一片深灰。
-        theme.make_light_island(dialog)
+        # Apply the resolved settings palette after every control has been built.
+        from .desktop_settings_style import finish_surface
+        finish_surface(dialog)
         return dialog
 
     def appearance_changed_fields(self):
@@ -1272,6 +1443,9 @@ class SettingsDialog:
             if name in self._appearance_labels:
                 label, unit = self._appearance_labels[name]
                 label.setText(f"{value}{unit}")
+            if name == "theme":
+                for choice in self._theme_choices:
+                    choice.setChecked(choice.value == value)
             # 别的窗口把值顶到边界时，这一侧的步进按钮也要跟着变灰。
             # （`name in dirty` 的字段在上面已经 `continue` 了，用户编辑过的值
             #   与按钮状态本就一致，不必再刷。）
@@ -1326,16 +1500,16 @@ def _check_style() -> str:
     return (
         "QCheckBox { color: #202124; font-size: 13px; background: transparent; spacing: 7px; }"
         "QCheckBox::indicator { width: 15px; height: 15px; border: 1px solid #c3cbd6;"
-        " border-radius: 4px; background: #ffffff; }"
+        " border-radius: 3px; background: #ffffff; }"
         "QCheckBox::indicator:hover { border-color: #a9bcd4; }"
-        "QCheckBox::indicator:checked { background: #3b82f6; border-color: #3b82f6;"
+        "QCheckBox::indicator:checked { background: #356c60; border-color: #356c60;"
         f' image: url("{_ASSETS}/field-check.svg"); }}'
-        "QCheckBox::indicator:checked:hover { background: #2f74e0; border-color: #2f74e0; }"
+        "QCheckBox::indicator:checked:hover { background: #253b55; border-color: #253b55; }"
         "QCheckBox::indicator:disabled { background: #f1f3f6; border-color: #e1e5ea; }"
     )
 
 
-# ── 恒白面板（设置窗那棵子树）的输入类控件配色 ────────────────
+# ── 实体表单的浅色模板，由设置配色统一转换 ────────────────────
 #
 # 输入类控件原来那套"白玻璃"（半透明白底 + 白描边）压在白卡上等于隐形，只剩一行字。
 # 这里统一成实体白面 + 可见的浅灰描边，四个控件（下拉 / 微调 / 单行 / 数值）共用
@@ -1353,9 +1527,9 @@ LIGHT_FIELD_BORDER_FOCUS = "#7fa8d8"
 _ASSETS = (Path(__file__).parent / "assets").as_posix()
 
 
-def light_field_sheet(selector: str, *, radius: int = 9, padding: str = "4px 10px",
+def light_field_sheet(selector: str, *, radius: int = 6, padding: str = "4px 10px",
                       extra: str = "") -> str:
-    """恒白面板上输入类控件的统一样式：实体白面 + 可见描边 + 强调色焦点。"""
+    """Canonical field template, recolored by the settings surface palette."""
     return (
         f"{selector} {{ background: {LIGHT_FIELD_FILL}; border: 1px solid {LIGHT_FIELD_BORDER};"
         f" border-radius: {radius}px; padding: {padding}; color: {LIGHT_FIELD_INK};"
@@ -1365,6 +1539,20 @@ def light_field_sheet(selector: str, *, radius: int = 9, padding: str = "4px 10p
         f"{selector}:focus {{ border-color: {LIGHT_FIELD_BORDER_FOCUS}; }}"
         f"{extra}"
     )
+
+
+# 下拉弹出列表的样式。**必须单独写**：`QComboBox` 那一条只作用于闭合态，
+# 弹层是独立顶层窗口（QComboBoxPrivateContainer），不写这一条就整块保持 Qt 默认的
+# 浅色底，而字色又继承了深档 —— 深色面板上一拉就是白底浅字，几乎读不出来。
+# 容器自己的那圈边（弹层四周 4px）打不中任何选择器，由
+# `desktop_settings_style.style_combo_popups()` 单独贴。
+_COMBO_POPUP = (
+    "QComboBox QAbstractItemView {{ background: {fill}; color: {ink}; border: none;"
+    " outline: none; padding: 4px; selection-background-color: {selected};"
+    " selection-color: {ink}; }}"
+    "QComboBox QAbstractItemView::item {{ min-height: 26px; padding: 3px 8px; border: none; }}"
+    "QComboBox QAbstractItemView::item:hover {{ background: {hover}; }}"
+)
 
 
 def _combo_style(light: bool = False) -> str:
@@ -1377,12 +1565,16 @@ def _combo_style(light: bool = False) -> str:
                 f'QComboBox::down-arrow {{ image: url("{_ASSETS}/scroll-down.svg");'
                 " width: 9px; height: 7px; }"
             ),
+        ) + _COMBO_POPUP.format(
+            fill=LIGHT_FIELD_FILL, ink=LIGHT_FIELD_INK, selected="#e8efe8", hover="#f2f5ef"
         )
     return (
         "QComboBox { background: rgba(255,255,255,130); border: 1px solid rgba(255,255,255,185);"
         " border-radius: 9px; padding: 4px 10px; color: #202124; font-size: 13px; min-height: 22px; }"
         "QComboBox:hover { background: rgba(255,255,255,175); }"
         "QComboBox::drop-down { border: none; background: transparent; width: 22px; }"
+    ) + _COMBO_POPUP.format(
+        fill="#ffffff", ink="#202124", selected="#e2edfb", hover="#f1f6fc"
     )
 
 
