@@ -54,8 +54,8 @@ class ReferenceChrome:
         self.execution_text.setFixedHeight(24)
         row.addWidget(self.execution_text)
         row.addStretch()
-        row.addWidget(w.pinned_summary.toggle)
-        w.pinned_summary.toggle.show()
+        w.file_workspace.toggle_button.setFixedSize(26, 26)
+        row.addWidget(w.file_workspace.toggle_button)
         w.right_column.layout().insertWidget(1, self.execution)
         # 侧栏顶部原本在这里插一排 macOS 红黄绿交通灯（#ff6058/#ffca2f/#2bc93b）。
         # 用户要求去掉：它们不是本窗口的控件形态（窗口用右侧的 − □ ×），
@@ -208,11 +208,16 @@ class ReferenceChrome:
         w.side_toggle.show()
         waiting = bool(w.busy and (w._pending_prompt is not None or w._input_locked or "等待" in w._turn_stage))
         idle = "失败" if w._last_error else "已停止" if w._stopped else "已完成" if w.showing_chat else "就绪"
+        outcome = getattr(w, '_turn_outcome', '')
+        if not w._last_error and not w._stopped:
+            idle = {'needs_input': '等待补充信息', 'blocked': '需要处理', 'answered': '已回复'}.get(outcome, idle)
         self.state.setText("●  仍在等待" if waiting else "●  运行中" if w.busy else "●  " + idle)
         execution = "请求失败" if w._last_error else "已停止" if w._stopped else "已完成" if w.showing_chat else "等待开始"
+        if not w._last_error and not w._stopped:
+            execution = {'needs_input': '等待补充信息', 'blocked': '需要处理', 'answered': '已回复'}.get(outcome, execution)
         self.execution_text.setText("⌁  "+("正在执行" if w.busy else execution))
         self.stop.setEnabled(w.busy)
-        self.project_name.setText(w.selected_project.name if w.selected_project else "普通聊天")
+        self.project_name.setText(w.project_registry.display_name(w.selected_project) if w.selected_project else "普通聊天")
         snapshot = (w.busy, w._input_locked, w._pending_prompt is not None, w._last_error, w.session_id, w.project)
         if snapshot != self._snapshot:
             self._snapshot = snapshot

@@ -25,6 +25,7 @@ BUILTIN_TOOLS: tuple[str, ...] = (
 # 工具名 -> (展示名, 分类标签)。分类标签用于工具行右侧的小字。
 # 这里只登记"值得说人话"的工具；其余回落到工具原名 + "工具"分类。
 TOOL_VOCABULARY: dict[str, tuple[str, str]] = {
+    'ask_user': ('补充必要信息', '对话'),
     "read_file": ("读取文件", "文件"),
     "read_image": ("读取图片", "图片"),
     "write_file": ("写入文件", "文件"),
@@ -32,6 +33,15 @@ TOOL_VOCABULARY: dict[str, tuple[str, str]] = {
     "bash": ("运行命令", "Shell"),
     "glob": ("查找文件", "搜索"),
     "grep": ("搜索内容", "搜索"),
+    "TeamCreate": ("创建团队", "协作"),
+    "TeamDelete": ("结束团队", "协作"),
+    "ListTeams": ("查看团队", "协作"),
+    "SpawnTeammate": ("启动协作成员", "协作"),
+    "SendMessage": ("发送协作消息", "协作"),
+    "TaskCreate": ("创建任务", "任务"),
+    "TaskGet": ("查看任务", "任务"),
+    "TaskList": ("查看任务列表", "任务"),
+    "TaskUpdate": ("更新任务", "任务"),
     # 常见 MCP 工具：取不到服务端描述时的兜底展示名。
     "mcp__weather__get_weather": ("查询天气", "天气"),
     "mcp__fetch__fetch": ("读取网页", "网页"),

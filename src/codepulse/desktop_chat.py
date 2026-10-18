@@ -11,15 +11,22 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFontMetricsF, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QTextBlockFormat, QTextCharFormat, QTextCursor
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextListFormat
 from PySide6.QtWidgets import (
     QApplication, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QLayout, QLineEdit, QPlainTextEdit, QPushButton,
-    QScrollArea, QSizePolicy, QTextBrowser, QToolButton, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QTextBrowser, QToolButton, QVBoxLayout, QWidget, QMessageBox,
 )
 from PySide6.QtGui import QTextDocument, QTextFormat, QTextOption
 
 from .agent import Phase
+# 行数增减估算与终端版共用（终端也要在工具行 / 回合汇总里显示 +A -D）；
+# 放在独立模块避免终端为了一个纯函数把 PySide6 拖进来。
+from .editstat import EDIT_TOOLS, edit_stats
 from .desktop_tools import tool_display
+from .desktop_thinking import ThinkingLabel
+from .desktop_stream import MarkdownStream, ReasoningMarkdown, StreamRenderer
+from .stream_widgets import PlanCard, PhaseBar, ThoughtBlock
+from .stream_markdown import fence_regions
 from . import desktop_theme as theme
 from . import desktop_typography as typography
 from .desktop_typography import BODY_SIZE, FONT_STACK, UI_SIZE, text_font
@@ -34,7 +41,10 @@ MESSAGE_APPEARANCE_FIELDS = frozenset(
 
 
 def chat_font(size=BODY_SIZE, mono=False, *, family=None):
-    return text_font(size, mono=mono, family=family)
+    font = text_font(size, mono=mono, family=family)
+    font.setLetterSpacing(QFont.SpacingType.PercentageSpacing,
+                          100. if mono else typography.CHAT_LETTER_SPACING)
+    return font
 
 
 def natural_text_width(browser):
@@ -69,7 +79,14 @@ def duration(seconds):
             f"{minutes}分钟 {seconds}秒" if minutes else f"{seconds}秒")
 
 
-EDIT_TOOLS = {"write_file", "edit_file"}
+def short_duration(seconds):
+    minutes, seconds = divmod(max(0, int(seconds)), 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m{seconds:02d}s"
+    return f"{minutes}m{seconds:02d}s" if minutes else f"{seconds}s"
+
+
 CODE_HEADER_HEIGHT = 30
 
 # 代码块语法高亮底色（对应 VS Code Light 风格，参考用户提供的截图）。
@@ -103,26 +120,6 @@ CODE_TOKEN_RE = re.compile(
 )
 
 # 少于这个行数的围栏块（比如 `javac xxx` 两行命令提示）不上框。
-MIN_FRAME_LINES = 4
-
-
-def edit_stats(name, arguments) -> tuple[int, int]:
-    """(+added, -removed) lines for a file-writing tool call, from its arguments.
-
-    The row only needs an immediate figure; the post-turn card recomputes the
-    authoritative totals against the checkpoint snapshot.
-    """
-    if name not in EDIT_TOOLS or not isinstance(arguments, dict):
-        return 0, 0
-    if name == "edit_file":
-        old = str(arguments.get("old_string") or "")
-        new = str(arguments.get("new_string") or "")
-    else:
-        old = ""
-        new = str(arguments.get("content") or "")
-    def lines(text):
-        return text.count("\n") + int(bool(text) and not text.endswith("\n")) if len(text) > 30_000 else len(text.splitlines())
-    return lines(new), lines(old)
 
 
 class TextContextRow(QPushButton):
@@ -279,6 +276,12 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
     _code_cards = ()
     _inline_codes = ()
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Conversation output is read-only. Neither Qt's focus caret nor a
+        # second, manually painted caret belongs in the streamed answer.
+        self.setCursorWidth(0)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.resized.emit()
@@ -288,11 +291,10 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         if self._code_cards:
             painter = QPainter(self.viewport())
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            # 70% 不透明磨砂白底 + 浅描边：壁纸隐约透出。
-            painter.setPen(QPen(theme.color(255, 255, 255, 150), 1.2))
-            painter.setBrush(theme.color(255, 255, 255, 178))
+            painter.setPen(QPen(QColor(94, 117, 147, 110), 1))
+            painter.setBrush(QColor(25, 32, 44, 242))
             for rect in self._code_cards:
-                painter.drawRoundedRect(rect, 16, 16)
+                painter.drawRoundedRect(rect, 10, 10)
             painter.end()
         if self._inline_codes:
             painter = QPainter(self.viewport())
@@ -305,8 +307,8 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
                 painter.setPen(QPen(theme.color(255, 255, 255, 150), 1.2))
                 painter.setBrush(theme.color(255, 255, 255, 178))
             for rect in self.inline_code_rects():
-                # 圆角取短边一半以内即可接近胶囊形，跟 composer 芯片的圆润度一致。
-                radius = min(rect.height()/2., 9.)
+                # Inline code is a small annotation, distinct from UI pills.
+                radius = 4.
                 painter.drawRoundedRect(rect, radius, radius)
             painter.end()
         super().paintEvent(event)
@@ -337,7 +339,7 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
                 cursor.setPosition(block.position()+first)
                 cursor.setPosition(block.position()+last, QTextCursor.MoveMode.KeepAnchor)
                 ink = metrics.tightBoundingRect(cursor.selectedText())
-                pad_x, pad_y = 6., 3.
+                pad_x, pad_y = 4., 2.
                 anchor_x = origin.x()+min(x0, x1)
                 left = anchor_x+ink.left()-pad_x
                 width = max(1., ink.width()+pad_x*2)
@@ -409,18 +411,21 @@ class ToolRecord(QFrame):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(5)
         header = QHBoxLayout()
-        header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(6)
+        header.setContentsMargins(10, 6, 10, 6)
+        header.setSpacing(8)
+        self.setObjectName('streamToolPill')
+        theme.style_widget(self, 'QFrame#streamToolPill { border:1px solid rgba(140,155,175,50); border-radius:8px; background:rgba(110,130,155,18); }')
         # 胶囊样式：小圆点报状态（运行中暖色、完成灰、失败红），整行收成
         # 一颗圆角胶囊，与段落正文按发生顺序交错排布。
         self.dot = QLabel(self)
-        self.dot.setStyleSheet(f"color:{typography.MUTED}; font-size:9px;")
+        self.dot.setFixedSize(7, 7)
         header.addWidget(self.dot, 0)
         self.toggle = QPushButton()
         self.toggle.setCheckable(True)
+        self.toggle.setFont(chat_font(13))
         self.toggle.setFixedHeight(26)
         self.toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.toggle.setStyleSheet(f"QPushButton {{ text-align:left; padding:0 8px; border:none; border-radius:13px; color:{typography.MUTED}; background:rgba(255,255,255,26); font-size:13px; }} QPushButton:hover {{ background:rgba(255,255,255,55); }}")
+        self.toggle.setStyleSheet(f"QPushButton {{ text-align:left; padding:0; border:none; color:{typography.MUTED}; background:transparent; font-size:13px; }} QPushButton:hover {{ color:{typography.INK}; }}")
         self.toggle.toggled.connect(self._toggle)
         self.toggle.clicked.connect(self._user_toggle)
         header.addWidget(self.toggle, 1)
@@ -437,7 +442,7 @@ class ToolRecord(QFrame):
         detail.setSpacing(5)
         self.kind = QLabel(tool_display(self.name)[1])
         self.kind.setStyleSheet(f"background:transparent; border:none; color:{typography.MUTED}; font-size:14px;")
-        detail.addWidget(self.kind)
+        header.addWidget(self.kind, 0)
         self.content = ChatPlainTextEdit()
         self.content.setReadOnly(True)
         self.content.setFont(chat_font(14, mono=True))
@@ -470,7 +475,8 @@ class ToolRecord(QFrame):
     def summary(self):
         value = (self.arguments.get("command") or self.arguments.get("path")
                  or self.arguments.get("pattern") or self.arguments.get("city")
-                 or self.arguments.get("url") or "")
+                 or self.arguments.get("url") or self.arguments.get("name")
+                 or self.arguments.get("description") or "")
         if isinstance(value, (dict, list, tuple)):
             return "复杂参数"
         return " ".join(str(value)[:500].split())
@@ -505,13 +511,15 @@ class ToolRecord(QFrame):
     def _render_title(self):
         verb = tool_display(self.name)[0]
         prefix = {"requested": "准备", "start": "正在", "end": "已", "waiting": "等待授权 · ", "stopped": "已停止 · ", "failed": "执行失败 · "}[self.state]
-        dot_color = {"requested": "#c98a26", "start": "#c98a26", "waiting": "#c98a26",
-                     "failed": typography.ERROR}.get(self.state, typography.MUTED)
-        self.dot.setStyleSheet(f"color:{dot_color}; font-size:9px;")
+        dot_color = {"requested": "#438de0", "start": "#438de0", "waiting": "#438de0",
+                     "end": "#2f9c68", "failed": typography.ERROR}.get(self.state, typography.MUTED)
+        self.dot.setStyleSheet(f"background:{dot_color}; border-radius:3px; font-size:0px;")
         title = prefix+verb
         summary = self.summary()
         if summary:
             title += "  "+summary
+        if hasattr(self, 'canonical_title'):
+            title = self.canonical_title
         width = max(100, self.width()-28)
         title = self.toggle.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, width)
         self.toggle.setText(("▾  " if self.toggle.isChecked() else "▸  ")+title)
@@ -556,8 +564,6 @@ class ToolRecord(QFrame):
         else:
             self._deferred_content = None
             self._set_content(self._format_arguments(), output)
-        if event.phase == Phase.START:
-            self.toggle.setChecked(True)
         self._render_title()
         self.changed.emit()
 
@@ -591,40 +597,57 @@ class ActivityPanel(QWidget):
         super().__init__(parent)
         self.started = started
         self.running = started is not None
+        self._finished = False
+        self._waiting_for_response = self.running
+        self._streaming_response = False
+        self._response_iteration = 0
+        self._response_kind = None
+        self._answer_started = False
+        self._reasoning_choice = False
         self.elapsed = 0
         # 设置里的「显示耗时」开关（`Preferences.show_elapsed`）。关掉后不再显示
-        # 「用时 X」，但**展开过程区的入口必须留着**，否则本轮的工具记录就点不开了。
+        # 「已处理 X」，但**展开过程区的入口必须留着**，否则本轮的工具记录就点不开了。
         self.show_elapsed = True
         self.records = {}
+        self.notices = {}
+        self._notices_label = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(7)
         self.elapsed_label = QLabel(self)
         self.elapsed_label.setStyleSheet(f"color:{typography.MUTED}; font-size:14px;")
         self.elapsed_label.hide()
-        self.summary_toggle = QPushButton(self)
+        self.header = QWidget(self)
+        heading = QHBoxLayout(self.header)
+        heading.setContentsMargins(0, 0, 0, 0)
+        heading.setSpacing(12)
+        self.phase_label = PhaseBar('', self.header)
+        self.phase_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.phase_label.dismissed.connect(self.changed)
+        self.summary_toggle = QPushButton(self.header)
         self.summary_toggle.setFixedHeight(28)
         self.summary_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.summary_toggle.setStyleSheet(f"QPushButton {{ text-align:left; padding:0; border:none; background:transparent; color:{typography.MUTED}; font-size:14px; }} QPushButton:hover {{ color:{typography.INK}; }}")
         self.summary_toggle.clicked.connect(self._toggle_history)
-        self.summary_toggle.hide()
-        layout.addWidget(self.summary_toggle)
-        divider = self.divider = QFrame()
-        divider.setFixedHeight(1)
-        theme.style_widget(divider, "background:rgba(105,120,135,60); border:none;")
-        layout.addWidget(divider)
+        self.summary_toggle.setVisible(self.running)
+        heading.addWidget(self.summary_toggle)
+        heading.addStretch()
+        layout.addWidget(self.header)
         self.apply_layout()
         self.process_content = QWidget(self)
         process_layout = self._process_layout = QVBoxLayout(self.process_content)
         process_layout.setContentsMargins(0, 0, 0, 0)
         process_layout.setSpacing(7)
-        # 思考过程：模型推理（reasoning / extended thinking）的实时展示区。
-        # 风格刻意安静（弱化色 + 斜体），置于过程区最上方；本轮结束时随
-        # process_content 一起收起，只在"用时 X"那行留下入口。
-        self.reasoning_label = QLabel("思考过程", self)
-        self.reasoning_label.setStyleSheet(f"color:{typography.MUTED}; font-size:13px;")
+        self.tools = QVBoxLayout()
+        self.tools.setSpacing(5)
+        # 过程组在正文之前：思考在上、单行工具摘要在下。正文独立保存。
+        self.reasoning_label = ThoughtBlock(self)
+        self.reasoning_label.toggled.connect(self._toggle_reasoning)
+        self.reasoning_label.clicked.connect(lambda: setattr(self, '_reasoning_choice', True))
+        self.reasoning_label.setStyleSheet(f"QToolButton {{ color:{typography.MUTED}; font-size:16px; border:none; background:transparent; padding:0; text-align:left; }}")
         self.reasoning_label.hide()
         process_layout.addWidget(self.reasoning_label)
+        process_layout.addLayout(self.tools)
         self._reasoning = ""
         self._reasoning_visible_length = 0
         # 过程流里的叙述段落：工具调用前写下的正文封存成一段，与工具胶囊按
@@ -636,14 +659,13 @@ class ActivityPanel(QWidget):
         # 控件——实测约占一页落屏成本的三分之一。
         self._reasoning_browser = None
         self._reasoning_expand_button = None
-        self.phase_label = QLabel("正在连接模型…" if self.running else "工具记录")
-        self.phase_label.setStyleSheet(f"color:{typography.MUTED}; font-size:14px;")
-        self.phase_label.setWordWrap(True)
-        process_layout.addWidget(self.phase_label)
-        self.tools = QVBoxLayout()
-        self.tools.setSpacing(5)
-        process_layout.addLayout(self.tools)
+        if self.running:
+            self.phase_label.start("正在连接模型…")
+        else:
+            self.phase_label.show_status('')
         layout.addWidget(self.process_content)
+        layout.addWidget(self.phase_label)
+        self.process_content.hide()
         self.tick()
 
     # ── 过程区的重控件：第一次用到才建 ────────────────────────
@@ -658,8 +680,7 @@ class ActivityPanel(QWidget):
         """把 ``widget`` 插到 ``anchor`` 之后，保持过程区固定的阅读顺序。
 
         思考区的浏览器与展开按钮是惰性建的，插进来的先后顺序不固定，所以位置
-        按当前布局里已存在的锚点算，而不是写死索引——写死会让后插的那一半掉
-        到 phase_label / 工具记录后面去。
+        按当前布局里已存在的锚点算，而不是写死索引，确保等待提示始终在最下面。
         """
         index = self._process_layout.indexOf(anchor)
         self._process_layout.insertWidget(index + 1 if index >= 0 else 1, widget)
@@ -667,8 +688,9 @@ class ActivityPanel(QWidget):
     def _build_reasoning_view(self):
         browser = ChatTextBrowser(self.process_content)
         browser.setFrameShape(QFrame.Shape.NoFrame)
-        browser.setFont(chat_font(14))
-        browser.setStyleSheet(f"font-size:14px; color:{typography.MUTED}; font-style:italic;")
+        browser.setFont(chat_font(13))
+        browser.setMinimumWidth(0)
+        browser.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         browser.setOpenExternalLinks(False)
         browser.setOpenLinks(False)
         browser.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -679,6 +701,8 @@ class ActivityPanel(QWidget):
         browser.hide()
         self._insert_after(self.reasoning_label, browser)
         self._reasoning_browser = browser
+        self._reasoning_markdown = ReasoningMarkdown(browser, chat_font(13), theme.color(typography.MUTED))
+        self._style_reasoning()
         button = QPushButton("查看完整思考过程", self.process_content)
         button.setObjectName("expandHistoricalReasoning")
         button.clicked.connect(self._expand_reasoning)
@@ -690,8 +714,30 @@ class ActivityPanel(QWidget):
     def _wrap_reasoning(self):
         browser = self._reasoning_browser
         if browser is not None:
-            browser.setLineWrapMode(QTextBrowser.LineWrapMode.FixedPixelWidth)
-            browser.setLineWrapColumnOrWidth(max(100, self.width()-4))
+            browser.setLineWrapMode(QTextBrowser.LineWrapMode.WidgetWidth)
+
+    def _style_reasoning(self):
+        browser = self._reasoning_browser
+        if browser is None:
+            return
+        rule = "#626b7c" if theme.is_dark() else "#dfe2e6"
+        handle = "#828b9b" if theme.is_dark() else "#c4c7cc"
+        browser.setStyleSheet(
+            f"QTextBrowser {{ background:transparent; border:0; border-left:4px solid {rule};"
+            f" padding:0 12px; color:{typography.MUTED}; font-size:13px; font-style:normal; }}"
+            "QScrollBar:vertical { background:transparent; width:8px; margin:2px 0; }"
+            f"QScrollBar::handle:vertical {{ background:{handle}; border-radius:3px; min-height:28px; }}"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }"
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }")
+        cursor = QTextCursor(browser.document())
+        cursor.select(QTextCursor.SelectionType.Document)
+        ink = QTextCharFormat()
+        ink.setForeground(theme.color(typography.MUTED))
+        cursor.mergeCharFormat(ink)
+        self._reasoning_markdown.ink = theme.color(typography.MUTED)
+        block = QTextBlockFormat()
+        block.setLineHeight(20, QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
+        cursor.mergeBlockFormat(block)
 
     def _wrap_runs(self):
         """封存段落跟随过程区宽度换行（与正文同一套规则，只是宽度取面板的）。"""
@@ -701,19 +747,27 @@ class ActivityPanel(QWidget):
             browser.setLineWrapColumnOrWidth(max(100, self.width()-4))
 
     def _toggle_history(self):
-        expanded = not self.process_content.isVisible()
+        if not self.has_details():
+            return
+        expanded = self.process_content.isHidden()
         self.process_content.setVisible(expanded)
+        self.setVisible(expanded)
+        if expanded and self._reasoning:
+            self.reasoning_label.setChecked(True)
         self._refresh_summary(expanded)
         self.changed.emit()
 
     def apply_layout(self):
-        self.divider.setVisible(not theme.is_dark())
-        self.summary_toggle.setFixedHeight(20 if theme.is_dark() else 28)
+        self.summary_toggle.setFixedHeight(28)
         self.layout().setSpacing(4 if theme.is_dark() else 7)
         self.summary_toggle.setStyleSheet(
             f"QPushButton {{ text-align:left; padding:0; border:none; background:transparent;"
-            f" color:{typography.MUTED}; font-size:{12 if theme.is_dark() else 14}px; }}"
+            f" color:{typography.MUTED}; font-size:13px; font-weight:400; }}"
             f"QPushButton:hover {{ color:{typography.INK}; }}")
+        if hasattr(self, "reasoning_label"):
+            self.reasoning_label.setStyleSheet(f"QToolButton {{ color:{typography.MUTED}; font-size:13px; border:none; background:transparent; padding:0; text-align:left; }}")
+            self._style_reasoning()
+        self.phase_label.setStyleSheet(f"color:{typography.MUTED}; font-size:13px; background:transparent;")
 
     def set_show_elapsed(self, enabled) -> None:
         """设置里的「显示耗时」：只影响文案，不影响过程区的折叠入口。"""
@@ -721,25 +775,56 @@ class ActivityPanel(QWidget):
         if enabled == self.show_elapsed:
             return
         self.show_elapsed = enabled
-        self._refresh_summary(self.process_content.isVisible())
+        self.phase_label.show_elapsed = enabled
+        self.phase_label.update()
+        self._refresh_summary(not self.process_content.isHidden())
         self.changed.emit()
 
     def _refresh_summary(self, expanded=False):
-        arrow = "⌄" if expanded else "›"
         count = f"{len(self.records)}次操作" if self.records else ""
-        if self.show_elapsed:
-            self.summary_toggle.setText(f"用时 {duration(self.elapsed)}  {arrow}  {count}" if count
-                                        else f"用时 {duration(self.elapsed)}  {arrow}")
+        details = self.has_details()
+        if self.running:
+            text = count or "查看过程"
+            visible = False
         else:
-            # 关掉耗时后，没有操作记录时也得留一句话，否则这一行会变成空白按钮。
-            self.summary_toggle.setText(f"{count}  {arrow}" if count else f"查看过程  {arrow}")
+            timed = self.show_elapsed and self.elapsed >= 1
+            text = f"已处理 {short_duration(self.elapsed)}" if timed else "处理过程"
+            if count:
+                text += " · "+count
+            visible = details or timed
+        if details:
+            text += "  ▾" if expanded else "  ▸"
+        self.summary_toggle.setText(text)
+        self.summary_toggle.setVisible(visible)
+        self.header.setVisible(visible)
+        action = "收起过程" if expanded else "展开过程"
+        self.summary_toggle.setToolTip(f"{action} · {count}" if count else action)
+        self.summary_toggle.setAccessibleDescription(self.summary_toggle.toolTip())
+
+    def has_details(self):
+        return bool(self.records or self._reasoning or self._runs or self.notices)
+
+    def add_notice(self, text, *, key=None):
+        """Keep operational notices inspectable without creating answer rows."""
+        if not text.strip():
+            return
+        self.notices[key if key is not None else len(self.notices)] = text.strip()
+        if self._notices_label is None:
+            self._notices_label = QLabel(self.process_content)
+            self._notices_label.setTextFormat(Qt.TextFormat.PlainText)
+            self._notices_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            self._notices_label.setWordWrap(True)
+            self._notices_label.setStyleSheet(f'color:{typography.MUTED}; font-size:13px; background:transparent;')
+            self._process_layout.insertWidget(0, self._notices_label)
+        self._notices_label.setText('\n'.join(self.notices.values()))
+        self._notices_label.setVisible(not self.running)
+        self._refresh_summary(not self.process_content.isHidden())
+        self.changed.emit()
 
     def seal_run(self, text, *, preview_limit=None):
         """把一段叙述封存进过程流，排在此刻已就位的工具记录之前。
 
-        流式回复在工具调用前写下的文字先留在正文里；工具一出现就把这段文字
-        从正文移到这里，正文清零、给工具之后的下一段叙述腾位。历史恢复走同
-        一条路：每条带工具调用的历史消息都把累积的正文封存成一段。
+        仅保存显式提供的过程说明，不移动或清空已经显示的回答正文。
         """
         if not text:
             return
@@ -774,7 +859,7 @@ class ActivityPanel(QWidget):
             style.setFont(chat_font())
             style.setForeground(theme.color(typography.INK))
             block = QTextBlockFormat()
-            block.setLineHeight(BODY_SIZE+10, QTextBlockFormat.LineHeightTypes.FixedHeight.value)
+            block.setLineHeight(typography.chat_line_height(BODY_SIZE), QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
             cursor.setBlockFormat(block)
             cursor.insertText(visible, style)
             browser.show()
@@ -812,10 +897,22 @@ class ActivityPanel(QWidget):
             browser.setFixedHeight(height)
 
     def add_reasoning(self, text, *, preview_limit=None):
+        owner = getattr(self, '_stream_owner', None)
+        if owner is not None:
+            self._stream_preview_limit = preview_limit
+            owner.stream.thinking(text)
+            if not owner._generating:
+                owner.stream.flush()
+            return
+        self._render_reasoning(text, preview_limit=preview_limit)
+
+    def _render_reasoning(self, text, *, preview_limit=None):
         """追加一段模型推理文本；增量插入，避免长思考时每帧全量重排。"""
         if not text:
             return
+        self.response_started('reasoning')
         self._reasoning += text
+        self.reasoning_label.set_count(len(self._reasoning), live=self.running)
         visible = text if preview_limit is None else text[:max(0, preview_limit-self._reasoning_visible_length)]
         self._reasoning_visible_length += len(visible)
         browser = self.reasoning  # 第一次用到才把浏览器与展开按钮建出来
@@ -823,31 +920,52 @@ class ActivityPanel(QWidget):
             self._reasoning_expand_button.show()
         if not visible:
             return
-        cursor = browser.textCursor()
+        bar = browser.verticalScrollBar()
+        follow_bottom = bar.value() >= bar.maximum()-8
+        scroll_value = bar.value()
+        self._reasoning_markdown.append(visible, live=self.running)
+        cursor = QTextCursor(browser.document())
         cursor.movePosition(QTextCursor.MoveOperation.End)
-        cursor.insertText(visible, self._reasoning_format())
-        browser.setTextCursor(cursor)
         if not self.reasoning_label.isVisible():
             self.reasoning_label.show()
-        browser.show()
+        if self.running:
+            self.process_content.show()
+            self.show()
+            if not self._answer_started and not self._reasoning_choice:
+                self.reasoning_label.setChecked(True)
+        browser.setVisible(self.reasoning_label.isChecked())
+        self._refresh_summary(not self.process_content.isHidden())
         self._fit_reasoning()
+        if follow_bottom:
+            browser.setTextCursor(cursor)
+            browser.ensureCursorVisible()
+        else:
+            bar.setValue(scroll_value)
+        self.changed.emit()
+
+    def _toggle_reasoning(self, opened):
+        if self._reasoning_browser is not None:
+            self._reasoning_browser.setVisible(opened)
         self.changed.emit()
 
     def _expand_reasoning(self):
         browser = self.reasoning
         browser.clear()
-        cursor = browser.textCursor()
-        cursor.insertText(self._reasoning, self._reasoning_format())
+        self._style_reasoning()
+        self._reasoning_markdown = ReasoningMarkdown(browser, chat_font(13), theme.color(typography.MUTED))
+        self._reasoning_markdown.append(self._reasoning, done=not self.running, live=self.running)
         self._reasoning_expand_button.hide()
         self._fit_reasoning()
         self.changed.emit()
 
     @staticmethod
     def _reasoning_format():
-        """思考文本的字符格式：弱化色 + 斜体，不依赖 QSS 是否透传到文档。"""
+        """Keep streamed reasoning readable and visually separate from the answer."""
         style = QTextCharFormat()
         style.setForeground(theme.color(typography.MUTED))
-        style.setFontItalic(True)
+        style.setFont(chat_font(13))
+        style.setFontWeight(400)
+        style.setFontItalic(False)
         return style
 
     def reset_reasoning(self):
@@ -858,6 +976,8 @@ class ActivityPanel(QWidget):
         self._reasoning_visible_length = 0
         if self._reasoning_browser is not None:
             self._reasoning_browser.clear()
+            self._reasoning_markdown = ReasoningMarkdown(self._reasoning_browser, chat_font(13), theme.color(typography.MUTED))
+            self._style_reasoning()
             self._reasoning_browser.hide()
         self.reasoning_label.hide()
         if self._reasoning_expand_button is not None:
@@ -868,11 +988,11 @@ class ActivityPanel(QWidget):
         return bool(self._reasoning)
 
     def _fit_reasoning(self, *_):
-        """思考区随内容长高，但封顶 360px：超长的推理改为内部滚动。"""
+        """Cap reasoning at 200px; long thoughts retain their own scroll position."""
         browser = self._reasoning_browser
         if browser is None:
             return
-        height = max(20, min(360, math.ceil(browser.document().size().height())+6))
+        height = max(20, min(200, math.ceil(browser.document().size().height())+6))
         if height != browser.height():
             browser.setFixedHeight(height)
 
@@ -887,18 +1007,63 @@ class ActivityPanel(QWidget):
     def tick(self):
         if self.running:
             self.elapsed = time.monotonic()-self.started
-        self.elapsed_label.setText(("正在处理 " if self.running else "已处理 ")+duration(self.elapsed))
-        self.elapsedChanged.emit(self.elapsed_label.text())
+            self.phase_label.elapsed_origin = self.started
+            self.phase_label.update()
+        text = ("正在处理 " if self.running else "已处理 ")+duration(self.elapsed)
+        if text != self.elapsed_label.text():
+            self.elapsed_label.setText(text)
+            self._refresh_summary(not self.process_content.isHidden())
+            self.elapsedChanged.emit(text)
+
+    def begin_waiting(self, iteration=None):
+        """A new model request (or retry) can wait again after tool output."""
+        if not self.running or (iteration is not None and iteration <= self._response_iteration):
+            return
+        if iteration is not None:
+            self._response_iteration = iteration
+        self._waiting_for_response = True
+        self._streaming_response = False
+        self._answer_started = False
+        self._response_kind = None
+        self.set_phase("等待模型响应")
+
+    def response_started(self, kind='text'):
+        if self.running:
+            self._waiting_for_response = False
+            self._streaming_response = True
+            self._response_kind = kind
+            self.phase_label.phase = 'model_streaming'
+            if kind == 'text':
+                if not self._answer_started:
+                    if self._reasoning_browser is not None:
+                        self._reasoning_markdown.append(done=True)
+                    self.reasoning_label.setChecked(False)
+                self._answer_started = True
+            self.phase_label.start('思考中' if kind == 'reasoning' else '生成回复中')
 
     def set_phase(self, phase):
-        if self.running:
+        if self.running and not self._streaming_response:
             text = phase+"…" if not phase.endswith(("…", "。")) else phase
             if text != self.phase_label.text() or self.phase_label.isHidden():
-                self.phase_label.setText(text)
-                self.phase_label.show()
+                if self._waiting_for_response:
+                    self.phase_label.start(text)
+                else:
+                    self.phase_label.show_status(text)
                 self.changed.emit()
 
     def tool_event(self, event):
+        owner = getattr(self, '_stream_owner', None)
+        if owner is not None:
+            owner.stream.tool(event)
+        else:
+            self._render_tool_event(event)
+
+    def _render_tool_event(self, event):
+        if self.running:
+            self._waiting_for_response = False
+            self._streaming_response = False
+            self._response_kind = 'tool'
+            self.phase_label.start("正在执行工具…")
         if event.phase == Phase.START:
             for previous in self.records.values():
                 if previous.tool_id != event.tool_id and previous.state in {"end", "failed"} and not previous.user_toggled:
@@ -911,9 +1076,15 @@ class ActivityPanel(QWidget):
             record.changed.connect(self.changed)
         else:
             record.update_event(event)
+        if self.running:
+            self.process_content.show()
+            self.show()
+        self._refresh_summary(not self.process_content.isHidden())
         self.changed.emit()
 
     def waiting(self, name):
+        self._waiting_for_response = False
+        self._streaming_response = False
         for record in reversed(list(self.records.values())):
             if record.name == name and record.state == "start":
                 record.state = "waiting"
@@ -922,21 +1093,36 @@ class ActivityPanel(QWidget):
         self.set_phase("等待工具授权")
 
     def finish(self, error="", stopped=False, elapsed_seconds=None):
+        self._finished = True
+        owner = getattr(self, '_stream_owner', None)
+        if owner is not None:
+            owner.stream.finish('error' if error else 'cancel' if stopped else 'end',
+                                {'code': 'request_error', 'message': str(error)} if error else None)
         self.tick()
         self.running = False
+        self.phase_label.elapsed_origin = None
+        self._waiting_for_response = self._streaming_response = False
         if elapsed_seconds is not None:
             self.elapsed = max(0, elapsed_seconds)
         self.tick()
-        self.phase_label.setText("请求失败" if error else "已停止" if stopped else "")
-        self.phase_label.setVisible(bool(error or stopped))
+        self.phase_label.show_status("请求失败" if error else "已停止" if stopped else "")
         for record in self.records.values():
             if record.state in {"requested", "start", "waiting"}:
                 record.state = "stopped" if stopped else "failed"
                 record.content.setPlainText(record.content.toPlainText().replace("等待执行结果…", "已停止，未收到执行结果" if stopped else "本轮结束，未收到执行结果"))
                 record._render_title()
-        self._refresh_summary()
-        self.summary_toggle.show()
+        self._refresh_summary(expanded=False)
         self.process_content.hide()
+        self.hide()
+        if self._reasoning_browser is not None:
+            self._reasoning_markdown.append(done=True)
+        if self._notices_label is not None:
+            self._notices_label.show()
+        self.reasoning_label.set_count(len(self._reasoning), live=False)
+        self.reasoning_label.setChecked(False)
+        for record in self.records.values():
+            if not record.user_toggled:
+                record.toggle.setChecked(False)
         self.changed.emit()
 
     def edited_files(self):
@@ -952,7 +1138,7 @@ class ActivityPanel(QWidget):
     def toPlainText(self):
         # 惰性控件还没建就等于「没有内容」，不要为了取文本把它们造出来。
         reasoning = self._reasoning_browser.toPlainText() if self._reasoning_browser is not None else ""
-        return "\n".join([self.elapsed_label.text() if self.started is not None else "", reasoning, self.sealed_text(), self.phase_label.text()]+[record.name+"\n"+record.content.toPlainText() for record in self.records.values()])
+        return "\n".join([self.elapsed_label.text() if self.started is not None else "", reasoning, self.sealed_text(), self.phase_label.text(), *self.notices.values()]+[record.name+"\n"+record.content.toPlainText() for record in self.records.values()])
 
 
 class MessageAction(QPushButton):
@@ -1023,16 +1209,30 @@ class MessageAction(QPushButton):
 
 
 class UserBubble(QWidget):
-    """Borderless user message, with actions rendered outside the bubble."""
+    """Translucent message surface with an outline visible over wallpaper."""
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(QPen(QColor(116, 160, 171, 90), 1) if theme.is_dark() else QPen(Qt.PenStyle.NoPen))
-            alpha = round(255 * getattr(self, "opacity", 50) / 100)
-            painter.setBrush(QColor(46, 72, 85, alpha) if theme.is_dark() else theme.color(231, 242, 252, alpha))
-            radius = 12 if theme.is_dark() else 18
-            painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), radius, radius)
+            opacity = max(0, min(100, getattr(self, 'opacity', 50)))/100
+            rect = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5)
+            # A neutral glass surface separates the bubble from blue skies
+            # and busy images. Opacity applies only to its paint, never text.
+            if theme.is_dark():
+                top, bottom = (60, 77, 96), (32, 46, 64)
+                edge_top, edge_bottom = (202, 224, 242), (112, 153, 188)
+            else:
+                top, bottom = (246, 251, 255), (218, 231, 245)
+                edge_top, edge_bottom = (107, 147, 183), (89, 124, 161)
+            surface = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+            surface.setColorAt(0, QColor(*top, round(255*opacity)))
+            surface.setColorAt(1, QColor(*bottom, round(255*opacity)))
+            edge = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+            edge.setColorAt(0, QColor(*edge_top, round(200*opacity)))
+            edge.setColorAt(1, QColor(*edge_bottom, round(150*opacity)))
+            painter.setBrush(surface)
+            painter.setPen(QPen(QBrush(edge), 1))
+            painter.drawRoundedRect(rect, 12, 12)
 
 
 class MessageSurface(QWidget):
@@ -1138,14 +1338,19 @@ class ChatMessage(QWidget):
     def __init__(self, role, heading, parent=None, *, created_at=None, history_index=None, historical=False, literal=False):
         super().__init__(parent)
         self.role = role
+        self._historical = historical
+        self._generating = False
         # Command output and notices must keep literal columns, so they skip
         # Markdown rendering even though they share this row type.
         self.literal = literal
         self.history_index = history_index
         # Streaming Markdown run: raw text plus the document range it occupies.
         self._md_text = ""
+        self._sealed_md_sources = []
         self._md_start = None
         self._md_end = None
+        self._markdown_stream = None
+        self._md_pending = False
         self._full_body_text = None
         self.body_expand_button = None
         self.clock = message_clock(created_at, heading, historical=historical)
@@ -1189,19 +1394,23 @@ class ChatMessage(QWidget):
         self.body.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.body.viewport().setAutoFillBackground(False)
         self.body.document().setDocumentMargin(0)
+        self.body.document().setIndentWidth(max(24, round(self.font_size * 1.8)))
         self.body.setFont(chat_font())
         self.body.setStyleSheet(
             f"font-family:{typography.font_css(self.font_family)};"
             f" font-weight:{typography.font_weight(self.font_family)};"
-            f" font-size:{self.font_size}px; color:{typography.INK};")
+            f" font-size:{self.font_size}px; color:{typography.INK}; background:transparent; border:none;")
         cursor = self.body.textCursor()
         block = QTextBlockFormat()
         block.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        block.setLineHeight(self.font_size+10, QTextBlockFormat.LineHeightTypes.FixedHeight.value)
+        block.setLineHeight(typography.chat_line_height(self.font_size), QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
         cursor.setBlockFormat(block)
         self.body.setTextCursor(cursor)
         self.body.document().documentLayout().documentSizeChanged.connect(self._fit_body)
         self._code_buttons = []
+        self._pending_code = QLabel('输入中', self.body.viewport())
+        self._pending_code.setStyleSheet(f'background:transparent; color:{typography.MUTED}; font-size:12px;')
+        self._pending_code.hide()
         # 一段 Markdown 的样式是逐片段 merge 出来的，而每次 merge 都会让
         # `documentSizeChanged`/`resized` 触发一次：`_fit_body` 强制整份文档重排、
         # `_refresh_code_overlays` 重新丈量每个代码块。长代码块于是把一次 append
@@ -1261,6 +1470,7 @@ class ChatMessage(QWidget):
             row.addStretch()
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         self._apply_layout()
+        self.stream = StreamRenderer(self)
 
     def _apply_layout(self):
         dark = theme.is_dark()
@@ -1268,8 +1478,7 @@ class ChatMessage(QWidget):
         self.column_layout.setContentsMargins(*margins)
         self.column_layout.setSpacing(8)
         self.time_label.setStyleSheet(f"color:{typography.MUTED}; font-size:12px;")
-        self.time_label.show()
-        self.footer.show()
+        self._refresh_footer()
         self.row_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         if self.user_bubble:
             self.user_bubble.layout().setContentsMargins(*(12, 2, 12, 2) if dark else (16, 5, 16, 5))
@@ -1326,6 +1535,14 @@ class ChatMessage(QWidget):
         if bubbles and self.user_bubble is not None:
             self.user_bubble.opacity = preferences.bubble_opacity
             self.user_bubble.update()
+        if full and self.user_bubble is not None:
+            # Existing messages must switch ink with the glass surface even
+            # when neither font size nor family changes below.
+            cursor = QTextCursor(self.body.document())
+            cursor.select(QTextCursor.SelectionType.Document)
+            ink = QTextCharFormat()
+            ink.setForeground(theme.color(typography.INK))
+            cursor.mergeCharFormat(ink)
         if not fonts:
             return
         if self.font_size == preferences.chat_font_size and self.font_family == preferences.chat_font_family:
@@ -1339,7 +1556,7 @@ class ChatMessage(QWidget):
             self.body.setStyleSheet(
                 f"font-family:{typography.font_css(self.font_family)};"
                 f" font-weight:{typography.font_weight(self.font_family)};"
-                f" font-size:{self.font_size}px; color:{typography.INK};")
+                f" font-size:{self.font_size}px; color:{typography.INK}; background:transparent; border:none;")
             cursor = QTextCursor(self.body.document())
             cursor.select(QTextCursor.SelectionType.Document)
             style = QTextCharFormat()
@@ -1347,10 +1564,15 @@ class ChatMessage(QWidget):
             cursor.mergeCharFormat(style)
             # Keep code spans monospace and existing bold/italic/error colours.
             self._normalize_text_fonts(0, self.body.document().characterCount()-1)
-            cursor.select(QTextCursor.SelectionType.Document)
-            line = QTextBlockFormat()
-            line.setLineHeight(self.font_size+10, QTextBlockFormat.LineHeightTypes.FixedHeight.value)
-            cursor.mergeBlockFormat(line)
+            self.body.document().setIndentWidth(max(24, round(self.font_size * 1.8)))
+            if self._md_start is not None:
+                self._format_markdown_blocks(self.body.document(), 0, self.body.document().characterCount()-1)
+                self._style_markdown(0, self.body.document().characterCount()-1)
+            else:
+                cursor.select(QTextCursor.SelectionType.Document)
+                line = QTextBlockFormat()
+                line.setLineHeight(typography.chat_line_height(self.font_size), QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
+                cursor.mergeBlockFormat(line)
         if self._available_width:
             self.set_width(self._available_width)
         self._fit_body()
@@ -1368,7 +1590,8 @@ class ChatMessage(QWidget):
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             theme.style_widget(button, "QPushButton { border:0; color:#397bb6; text-align:left; padding:4px 0; background:transparent; }")
             button.clicked.connect(self.expand_body)
-            self.column_layout.insertWidget(self.column_layout.indexOf(self.footer_slot), button)
+            body_widget = self.user_bubble if self.user_bubble is not None else self.body
+            self.column_layout.insertWidget(self.column_layout.indexOf(body_widget)+1, button)
             self.body_expand_button = button
         self._refresh_footer()
         self.changed.emit()
@@ -1379,6 +1602,7 @@ class ChatMessage(QWidget):
         full_text = self._full_body_text
         self.reset_body()
         self.append(full_text)
+        self.stream.finish()
         self._full_body_text = full_text
         if self.body_expand_button is not None:
             self.body_expand_button.hide()
@@ -1391,16 +1615,52 @@ class ChatMessage(QWidget):
             self.copy_button.confirm_copy()
 
     def _refresh_footer(self, *_):
+        generating = self.role == "assistant" and (
+            self._generating or (self.activity is not None and self.activity.running))
         self.time_label.setText(self.clock)
         self.time_label.setToolTip("时间未记录" if self.clock == "--:--" else "消息时间")
         self.time_label.show()
-        self.copy_button.setEnabled(bool(self.copy_text()))
+        # Keep footer_slot's height, but reveal its contents only at turn end.
+        # A theme change, timestamp sync or a retry must not reveal them early.
+        self.footer.setVisible(not generating)
+        if self.activity is not None:
+            self.activity.phase_label.setVisible(generating and bool(self.activity.phase_label.text()))
+        self.copy_button.setEnabled(not generating and bool(self.copy_text()))
+
+    def set_generating(self, generating):
+        if self._generating != generating:
+            self._generating = generating
+            if not generating and hasattr(self, 'stream'):
+                self.stream.finish()
+            self._refresh_footer()
 
     def set_timestamp(self, created_at):
         self.clock = message_clock(created_at, historical=True)
         self._refresh_footer()
         if self._available_width:
             self.set_width(self._available_width)
+
+    def render_presentation(self, state):
+        if state.plan:
+            if not hasattr(self, 'plan_card'):
+                self.plan_card = PlanCard(self.column)
+                self.column_layout.insertWidget(0, self.plan_card)
+            self.plan_card.set_steps(state.plan)
+        elif hasattr(self, 'plan_card'):
+            self.plan_card.set_steps(())
+        if self.activity is not None:
+            bar = self.activity.phase_label
+            # Existing provider phase descriptions remain available, while
+            # the canonical pipeline drives the same native phase component.
+            if state.phase == 'streaming' and self.activity._response_kind not in {'text', 'reasoning', 'tool'}:
+                bar.set_phase(state.agent_phase)
+            if state.phase == 'streaming' and state.error:
+                bar.show_status('连接错误 · 等待重试：'+state.error['message'])
+            elif not self.activity.running:
+                bar.set_phase('idle')
+        self.context_usage = state.usage
+        if state.title:
+            self.setAccessibleName(state.title)
 
     def set_width(self, available):
         self._available_width = available
@@ -1414,17 +1674,21 @@ class ChatMessage(QWidget):
         if self.user_bubble is not None:
             bubble_margins = self.user_bubble.layout().contentsMargins()
             padding += bubble_margins.left()+bubble_margins.right()
-        # A short user bubble uses equal layout margins on both sides. The
-        # extra width is only useful for assistant content; on a user bubble
-        # it becomes four empty pixels entirely to the right of the text.
-        width = max(40, natural_text_width(self.body)+padding+(0 if self.role == "user" else 4))
+        # Keep the text's full advance width so punctuation never wraps merely
+        # because its ink is narrower. Balance its visible margins below.
+        width = (limit if self._generating else
+                 max(40, natural_text_width(self.body)+padding+(0 if self.role == "user" else 4)))
         if self.image_strip is not None:
             count = len(self.image_thumbnails)
             width = max(width, count*64+max(0, count-1)*6+padding)
         if self.activity is not None:
             width = max(width, self._activity_width()+column_margins.left()+column_margins.right())
+            if self.activity.has_reasoning():
+                width = limit
         if self.summary_card is not None:
             width = max(width, self.summary_card.sizeHint().width())
+        if hasattr(self, 'plan_card') and not self.plan_card.isHidden():
+            width = limit
         for button in self._code_buttons:
             if not button.isHidden():
                 width = max(width, button.sizeHint().width()+60+padding)
@@ -1433,9 +1697,41 @@ class ChatMessage(QWidget):
         self.column.setFixedWidth(width)
         if self.image_strip is not None:
             self._reflow_images(max(1, width-padding))
+        if self.user_bubble is not None:
+            self._align_user_text(max(1, width-padding))
         self.body.setLineWrapMode(QTextBrowser.LineWrapMode.FixedPixelWidth)
-        self.body.setLineWrapColumnOrWidth(max(1, width-padding))
+        wrap_width = max(1, width-padding)
+        if self.body.lineWrapColumnOrWidth() != wrap_width:
+            self.body.setLineWrapColumnOrWidth(wrap_width)
         self._fit_body()
+
+    def _align_user_text(self, content_width):
+        """Center a short message's ink, including full-width punctuation."""
+        document = self.body.document()
+        block = document.firstBlock()
+        centered = (self.image_strip is None and document.blockCount() == 1
+                    and natural_text_width(self.body) <= content_width)
+        shift = 0
+        if centered and block.text():
+            fragment = block.begin().fragment()
+            font = fragment.charFormat().font().resolve(document.defaultFont())
+            metrics = QFontMetricsF(font)
+            ink = metrics.tightBoundingRect(block.text())
+            if not ink.isEmpty():
+                shift = round((metrics.horizontalAdvance(block.text())-ink.left()-ink.right())/2)
+        layout = self.user_bubble.layout()
+        margins = layout.contentsMargins()
+        inset = (margins.left()+margins.right())//2
+        shift = max(4-inset, min(inset-4, shift))
+        if margins.left() != inset+shift or margins.right() != inset-shift:
+            layout.setContentsMargins(inset+shift, margins.top(), inset-shift, margins.bottom())
+        alignment = Qt.AlignmentFlag.AlignHCenter if centered else Qt.AlignmentFlag.AlignLeft
+        if block.blockFormat().alignment() != alignment:
+            cursor = QTextCursor(document)
+            cursor.select(QTextCursor.SelectionType.Document)
+            style = QTextBlockFormat()
+            style.setAlignment(alignment)
+            cursor.mergeBlockFormat(style)
 
     def _reflow_images(self, width):
         columns = max(1, min(len(self.image_thumbnails), (width+6)//70))
@@ -1451,14 +1747,15 @@ class ChatMessage(QWidget):
 
     def _activity_width(self):
         activity = self.activity
-        width = 0
-        for widget in (activity.elapsed_label, activity.summary_toggle):
+        width = activity.header.sizeHint().width() if not activity.header.isHidden() else 0
+        for widget in (activity.elapsed_label, activity.summary_toggle, activity.phase_label):
             if not widget.isHidden():
                 width = max(width, widget.sizeHint().width())
         if not activity.process_content.isHidden():
             for widget in (activity.reasoning_label, activity.phase_label):
                 if not widget.isHidden():
-                    width = max(width, widget.fontMetrics().horizontalAdvance(widget.text())+4)
+                    width = max(width, widget.sizeHint().width() if isinstance(widget, PhaseBar)
+                                else widget.fontMetrics().horizontalAdvance(widget.text())+4)
             # 直接看惰性控件本身：没建出来就是没内容，别为了量宽度把它们造出来。
             for browser in [activity._reasoning_browser]+[run["browser"] for run in activity._runs]:
                 if browser is not None and not browser.isHidden():
@@ -1502,11 +1799,15 @@ class ChatMessage(QWidget):
     def append(self, text, tag="assistant"):
         if not text:
             return
-        if self.literal or tag != "assistant" or self.role != "assistant":
-            self._append_plain(text, tag)
-        else:
-            with self._defer_document_work():
-                self._append_markdown(text)
+        if not self.literal and tag == 'assistant' and self.role == 'assistant':
+            self.stream.text(text)
+            return
+        if not self.literal and self.role == 'assistant':
+            self.stream.notice(text, tag)
+            return
+        if self.role == 'assistant' and hasattr(self, 'stream'):
+            self.stream.feed(self.stream.adapter.close('text'), immediate=True)
+        self._append_plain(text, tag)
         self.body.show()
         if self._available_width:
             self.set_width(self._available_width)
@@ -1514,15 +1815,29 @@ class ChatMessage(QWidget):
         self._refresh_footer()
         self.changed.emit()
 
-    def reset_body(self):
+    def _render_text(self, text, *, done=False, live=False):
+        if self.activity is not None and text:
+            self.activity.response_started()
+        with self._defer_document_work():
+            self._append_markdown(text, done=done, live=live)
+        self.body.show()
+
+    def reset_body(self, *, keep_stream=False):
         """Drop the rendered text and the Markdown run it belonged to."""
         self.body.clear()
         self._full_body_text = None
         self._md_text = ""
+        self._sealed_md_sources.clear()
         self._md_start = None
         self._md_end = None
+        self._markdown_stream = None
+        self._md_pending = False
+        self._pending_code.hide()
+        if not keep_stream and hasattr(self, 'stream'):
+            self.stream.reset()
         for button in self._code_buttons:
             button.hide()
+            button._language_label.hide()
         self.body._inline_codes = ()
         self.body._code_cards = ()
 
@@ -1531,16 +1846,26 @@ class ChatMessage(QWidget):
         cursor.movePosition(QTextCursor.MoveOperation.End)
         block = QTextBlockFormat()
         block.setAlignment(Qt.AlignmentFlag.AlignRight if right else Qt.AlignmentFlag.AlignLeft)
-        block.setLineHeight(self.font_size+10, QTextBlockFormat.LineHeightTypes.FixedHeight.value)
+        block.setLineHeight(typography.chat_line_height(self.font_size), QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
         cursor.setBlockFormat(block)
         return cursor
 
     def _append_plain(self, text, tag):
+        # Appending nothing must not end the Markdown run. A `command` / `error`
+        # block is flushed again when its `done` flag flips, and that second
+        # flush carries an empty delta; tearing the run down there orphaned the
+        # reply's pending tail, leaving the model's `**bold**`, `##` and `- `
+        # markers on screen as literal characters.
+        if not text:
+            return
         # Notices and command output keep literal columns, so they end any
         # Markdown run that was streaming above them.
+        if self._md_text:
+            self._sealed_md_sources.append(self._md_text)
         self._md_text = ""
         self._md_start = None
         self._md_end = None
+        self._markdown_stream = None
         cursor = self._cursor_at_end()
         style = QTextCharFormat()
         if tag == "command":
@@ -1558,23 +1883,29 @@ class ChatMessage(QWidget):
         cursor.insertText(text, style)
         self.body.setTextCursor(cursor)
 
-    def _append_markdown(self, text):
-        """Re-render the whole Markdown run: constructs can span stream deltas."""
-        document = self.body.document()
-        if self._md_start is None:
-            cursor = self.body.textCursor()
-            cursor.movePosition(QTextCursor.MoveOperation.End)
-            self._md_start = self._md_end = cursor.position()
-        editor = QTextCursor(document)
-        editor.setPosition(self._md_start)
-        editor.setPosition(self._md_end, QTextCursor.MoveMode.KeepAnchor)
-        editor.removeSelectedText()
-        editor.setPosition(self._md_start)
-        editor.insertFragment(self._markdown_fragment(self._with_hard_breaks(self._md_text + text)))
+    def _plain_stream_format(self, *, code=False):
+        style = QTextCharFormat()
+        style.setFont(chat_font(self.font_size, mono=code, family=self.font_family))
+        style.setForeground(QColor('#e1e8f3') if code else theme.color(typography.INK))
+        style.setFontFixedPitch(code)
+        return style
+
+    def _append_markdown(self, text, *, done=False, live=False):
+        """Append to the unfinished tail; never reparse frozen document ranges."""
+        if self._markdown_stream is None:
+            self._markdown_stream = MarkdownStream(self)
+            self._markdown_stream.end = self.body.document().characterCount()-1
         self._md_text += text
-        self._md_end = editor.position()
-        self._style_markdown(self._md_start, self._md_end)
-        cursor = QTextCursor(document)
+        cursor = QTextCursor(self.body.document())
+        # Replacing the live tail involves removal, insertion and block
+        # formatting. Publish them together so Qt never lays out the temporary
+        # empty paragraph and leaves the final text with no paintable lines.
+        cursor.beginEditBlock()
+        try:
+            self._markdown_stream.render(self._md_text, done=done, live=live)
+            self._style_markdown(self._md_start, self._md_end)
+        finally:
+            cursor.endEditBlock()
         cursor.setPosition(self._md_end)
         self.body.setTextCursor(cursor)
 
@@ -1601,10 +1932,32 @@ class ChatMessage(QWidget):
                 out.append(line)
         return "\n".join(out)
 
-    def _markdown_fragment(self, text):
+    def _markdown_fragment(self, text, *, highlight=True, with_formats=False):
         scratch = QTextDocument()
         scratch.setDefaultFont(self._body_font())
-        scratch.setMarkdown(text)
+        scratch.setIndentWidth(max(24, round(self.font_size * 1.8)))
+        scratch.setMarkdown(text, QTextDocument.MarkdownFeature.MarkdownDialectGitHub
+                            | QTextDocument.MarkdownFeature.MarkdownNoHTML)
+        # Raw HTML is disabled; additionally strip executable link schemes.
+        block = scratch.firstBlock()
+        unsafe = []
+        while block.isValid():
+            it = block.begin()
+            while not it.atEnd():
+                fragment = it.fragment()
+                href = fragment.charFormat().anchorHref() if fragment.isValid() else ''
+                if re.match(r'\s*(?:javascript|vbscript|data):', href, re.I):
+                    unsafe.append((fragment.position(), fragment.length()))
+                it += 1
+            block = block.next()
+        for position, length in unsafe:
+            cursor = QTextCursor(scratch)
+            cursor.setPosition(position)
+            cursor.setPosition(position+length, QTextCursor.MoveMode.KeepAnchor)
+            fmt = QTextCharFormat()
+            fmt.setAnchor(False)
+            fmt.setAnchorHref('')
+            cursor.mergeCharFormat(fmt)
         # Everything per-run happens on this throwaway document: ink colour,
         # explicit font families and syntax colours. Merging formats run by run
         # into the *live* document makes Qt re-shape the text on each merge, and
@@ -1620,24 +1973,23 @@ class ChatMessage(QWidget):
         ink.setForeground(theme.color(typography.INK))
         cursor.mergeCharFormat(ink)
         self._normalize_text_fonts(0, end, document=scratch)
-        self._highlight_code_blocks(self._code_block_ranges(document=scratch), document=scratch)
+        self._format_markdown_blocks(scratch, 0, end)
+        if highlight:
+            self._highlight_code_blocks(self._code_block_ranges(document=scratch), document=scratch)
         source = QTextCursor(scratch)
         source.select(QTextCursor.SelectionType.Document)
+        if with_formats:
+            first = scratch.firstBlock()
+            return source.selection(), first.blockFormat(), first.charFormat()
         return source.selection()
 
     def _style_markdown(self, start, end):
         """Use the selected text face without losing Markdown emphasis or code."""
         if end <= start:
             return
-        cursor = QTextCursor(self.body.document())
-        cursor.setPosition(start)
-        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-        block = QTextBlockFormat()
-        block.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        block.setLineHeight(self.font_size+10, QTextBlockFormat.LineHeightTypes.FixedHeight.value)
-        cursor.mergeBlockFormat(block)
         # Text colour, families and syntax colours already arrived with the
-        # fragment (see `_markdown_fragment`); only block formats stay live.
+        # fragment, including semantic paragraph/list/heading spacing. Applying
+        # one fixed line height here used to squash the larger headings.
         ranges = self._code_block_ranges()
         framed = self._framed_ranges(ranges)
         # Even short fences imported as <pre> must wrap instead of clipping.
@@ -1651,6 +2003,94 @@ class ChatMessage(QWidget):
         # 缩进/防裁折行只给真围栏块；行内代码独占行不上框也不动布局。
         self._wrap_code_blocks(framed)
         self._refresh_code_overlays()
+
+    def _format_markdown_blocks(self, document, start, end):
+        """A shared reading rhythm for paragraphs, headings and native lists.
+
+        Run on the scratch document during streaming, before it is laid out;
+        changing font preferences also reapplies these styles to existing text.
+        """
+        document.setIndentWidth(max(24, round(self.font_size * 1.8)))
+        seen_lists = set()
+        number_gutters = {}
+        code_ranges = self._code_block_ranges(document=document)
+        block = document.findBlock(start)
+        while block.isValid() and block.position() <= end:
+            cursor = QTextCursor(block)
+            layout = block.blockFormat()
+            # Qt imports Markdown thematic breaks as full-width rules in the
+            # text colour (white in dark mode). Use paragraph spacing instead,
+            # including in frozen stream fragments and restored messages.
+            layout.clearProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth)
+            level = layout.headingLevel()
+            listing = block.textList()
+            layout.setAlignment(Qt.AlignmentFlag.AlignLeft)
+            layout.setTopMargin(0)
+            layout.setBottomMargin(typography.CHAT_PARAGRAPH_GAP)
+            line_height = typography.chat_line_height(self.font_size)
+            if any(begin <= block.position() < finish for begin, finish in code_ranges):
+                line_height = self.font_size+10
+            if level:
+                size = self.font_size + {1: 8, 2: 5, 3: 3}.get(level, 1)
+                layout.setTopMargin(0 if block.position() == start else self.font_size)
+                layout.setBottomMargin(round(self.font_size * .45))
+                line_height = typography.chat_line_height(size)
+                # Markdown's relative FontSizeAdjustment wins over pixel size.
+                # Remove it from each run, preserving links and inline emphasis.
+                runs = []
+                iterator = block.begin()
+                while not iterator.atEnd():
+                    fragment = iterator.fragment()
+                    if fragment.isValid():
+                        runs.append((fragment.position(), fragment.length(), fragment.charFormat()))
+                    iterator += 1
+                for position, length, emphasis in runs:
+                    emphasis.clearProperty(QTextFormat.Property.FontSizeAdjustment)
+                    emphasis.clearProperty(QTextFormat.Property.FontPointSize)
+                    emphasis.setProperty(QTextFormat.Property.FontPixelSize, size)
+                    emphasis.setFontWeight(700)
+                    cursor.setPosition(position)
+                    cursor.setPosition(position+length, QTextCursor.MoveMode.KeepAnchor)
+                    cursor.setCharFormat(emphasis)
+            elif listing is not None:
+                layout.setTopMargin(1)
+                following = block.next()
+                layout.setBottomMargin(2 if following.isValid() and following.textList() else round(self.font_size * .45))
+                # Qt measures a single space glyph for its marker gap, ignoring
+                # word/letter spacing. Stretch the marker-only space advance;
+                # disc/circle geometry uses line height and stays circular.
+                marker = block.charFormat()
+                identity = listing.objectIndex()
+                list_style = listing.format().style()
+                unordered = list_style in {QTextListFormat.Style.ListDisc, QTextListFormat.Style.ListCircle, QTextListFormat.Style.ListSquare}
+                marker_font = self._body_font()
+                if unordered:
+                    space = QFontMetricsF(marker_font).horizontalAdvance(" ")
+                    marker_font.setStretch(round(100 * max(10, self.font_size * .7) / max(1, space)))
+                marker.setFont(marker_font)
+                marker.setForeground(theme.color(typography.INK))
+                cursor.setBlockCharFormat(marker)
+                if identity not in seen_lists:
+                    seen_lists.add(identity)
+                    style = listing.format()
+                    if unordered:
+                        style.setStyle(QTextListFormat.Style.ListDisc if style.indent() == 1 else QTextListFormat.Style.ListCircle)
+                    else:
+                        style.setNumberSuffix(style.numberSuffix().rstrip() + "\u2002")
+                    listing.setFormat(style)
+                    if not unordered:
+                        metrics = QFontMetricsF(marker_font)
+                        widest = max(metrics.horizontalAdvance(listing.itemText(listing.item(index)))
+                                     for index in range(listing.count()))
+                        number_gutters[identity] = max(0, widest+metrics.horizontalAdvance(" ")+4
+                                                       - document.indentWidth()*style.indent())
+                if not unordered:
+                    layout.setLeftMargin(number_gutters[identity])
+            layout.setLineHeight(line_height, QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
+            cursor.clearSelection()
+            cursor.setPosition(block.position())
+            cursor.setBlockFormat(layout)
+            block = block.next()
 
     def _normalize_text_fonts(self, start, end, *, document=None):
         """Give every imported run explicit families, including after code.
@@ -1688,7 +2128,10 @@ class ChatMessage(QWidget):
             style = QTextCharFormat()
             style.setFontFamilies(["Consolas", *FONT_STACK] if code else [self.font_family, *FONT_STACK])
             style.setFontFixedPitch(code)
+            style.setProperty(QTextFormat.Property.FontPixelSize, self.font_size)
             font = chat_font(self.font_size, mono=code, family=self.font_family)
+            style.setFontLetterSpacingType(font.letterSpacingType())
+            style.setFontLetterSpacing(font.letterSpacing())
             if code or weight < 600:
                 style.setFontWeight(font.weight())
             style.setFontHintingPreference(font.hintingPreference())
@@ -1742,33 +2185,21 @@ class ChatMessage(QWidget):
 
         只有闭合的围栏才算：尾部未闭合的（流式进行中）不返回。
         """
-        regions, current = [], None
-        for line in self._md_text.splitlines():
-            if line.lstrip().startswith(("```", "~~~")):
-                if current is None:
-                    current = []
-                else:
-                    regions.append(current)
-                    current = None
-                continue
-            if current is not None:
-                current.append(line)
-        if include_open and current is not None:
-            regions.append(current)
+        regions = []
+        for source in [*self._sealed_md_sources, self._md_text]:
+            regions.extend(fence_regions(source, include_open=include_open))
         return regions
 
     def _framed_ranges(self, ranges=None):
-        """够格上框的代码块：内容必须真的来自一个 ``` 围栏，且行数够多。
+        """Only genuine fences get a card, from their first line onward.
 
-        按字体找出的"整行等宽"段落里混着行内代码独占一行的情况
-        （比如 `javac xxx`、`java xxx` 这类命令），它们不是完整代码；
-    另外 `javac ...` 两三行的命令提示就算被模型包进围栏，也不值得上框——
-        只有达到 MIN_FRAME_LINES 行的才算"完整的代码"。
+        Inline code occupying a whole paragraph remains an inline annotation.
+        Keeping short and pending fences framed prevents height jumps at EOF.
         """
         if ranges is None:
             ranges = self._code_block_ranges()
         document = self.body.document()
-        regions = self._fence_contents()
+        regions = self._fence_contents(include_open=True)
         used = [False] * len(regions)
         framed = []
         for begin, finish in ranges:
@@ -1777,8 +2208,6 @@ class ChatMessage(QWidget):
             while block.isValid() and block.position() < finish:
                 lines.append(block.text().rstrip())
                 block = block.next()
-            if len(lines) < MIN_FRAME_LINES:
-                continue
             for index, content in enumerate(regions):
                 if used[index]:
                     continue
@@ -1803,6 +2232,10 @@ class ChatMessage(QWidget):
             last_position = first_position
             while probe.isValid() and probe.position() < finish:
                 last_position = probe.position()
+                # Qt imports empty fenced lines without a font run. Give the
+                # empty paragraph the same metrics it had while streaming.
+                if not probe.text() and not probe.charFormat().fontFixedPitch():
+                    QTextCursor(probe).mergeBlockCharFormat(self._plain_stream_format(code=True))
                 probe = probe.next()
             # 整段一次 merge：早年逐行 merge 时每一行都让文档重排一次
             # （图书馆那条会话实测 652 行 ≈ 344ms）。首行/末行的页眉留白
@@ -1813,6 +2246,8 @@ class ChatMessage(QWidget):
             layout = QTextBlockFormat()
             layout.setLeftMargin(10)
             layout.setRightMargin(10)
+            layout.setTopMargin(0)
+            layout.setBottomMargin(0)
             layout.setNonBreakableLines(False)
             run.mergeBlockFormat(layout)
             header = QTextCursor(document)
@@ -1833,17 +2268,25 @@ class ChatMessage(QWidget):
         if document is None:
             document = self.body.document()
         # 每次绘制都重新取色：主题可能在两次渲染之间被切换过。
-        palette = {kind: theme.color(value) for kind, value in CODE_COLORS.items()}
+        palette = {kind: QColor(value) for kind, value in {
+            'comment': '#8e9bb0', 'string': '#a5d69b', 'number': '#e9b787',
+            'keyword': '#c8a1ed', 'method': '#83bdf0', 'type': '#83d3ce'}.items()}
         for begin, finish in ranges:
+            base = QTextCursor(document)
+            base.setPosition(begin)
+            base.setPosition(finish-1, QTextCursor.MoveMode.KeepAnchor)
+            ink = QTextCharFormat()
+            ink.setForeground(QColor('#e1e8f3'))
+            base.mergeCharFormat(ink)
             block = document.findBlock(begin)
             while block.isValid() and block.position() < finish:
                 text = block.text()
                 offset = block.position()
                 for match in CODE_TOKEN_RE.finditer(text):
                     kind = match.lastgroup
-                    color, italic = None, False
+                    color = None
                     if kind == "comment":
-                        color, italic = palette["comment"], True
+                        color = palette["comment"]
                     elif kind == "string":
                         color = palette["string"]
                     elif kind == "number":
@@ -1864,8 +2307,6 @@ class ChatMessage(QWidget):
                     cursor.setPosition(offset + match.end(), QTextCursor.MoveMode.KeepAnchor)
                     style = QTextCharFormat()
                     style.setForeground(color)
-                    if italic:
-                        style.setFontItalic(True)
                     cursor.mergeCharFormat(style)
                 block = block.next()
 
@@ -1874,26 +2315,58 @@ class ChatMessage(QWidget):
         if self._defer_depth:
             self._overlays_dirty = True
             return
+        key = (self.body.document().revision(), self.body.viewport().size(), self._md_pending,
+               self.font_size, theme.is_dark(), tuple(button.text() for button in self._code_buttons))
+        if getattr(self, '_overlay_key', None) == key:
+            return
+        self._overlay_key = key
+        if ('`' not in self._md_text and '~~~' not in self._md_text
+                and not self._sealed_md_sources and not self._code_buttons):
+            self.body._code_cards = ()
+            self.body._inline_codes = ()
+            return
         ranges = self._framed_ranges(self._code_block_ranges())
         viewport = self.body.viewport()
+        pending_position = self._markdown_stream.tail_position if self._markdown_stream else 0
+        if self._md_pending and not any(begin >= pending_position for begin, _ in ranges):
+            self._pending_code.adjustSize()
+            anchor = QTextCursor(self.body.document())
+            anchor.setPosition(pending_position)
+            self._pending_code.move(10, max(0, self.body.cursorRect(anchor).y()-CODE_HEADER_HEIGHT))
+            self._pending_code.show()
+        else:
+            self._pending_code.hide()
         while len(self._code_buttons) < len(ranges):
             button = QToolButton(viewport)
             button.setText("复制")
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             theme.style_widget(
                 button,
-                "QToolButton { background: rgba(255,255,255,232); border: 1px solid #b9cfe6;"
-                " border-radius: 9px; color: #23456a; font-size: 11px; padding: 2px 9px; }"
-                "QToolButton:hover { border-color: #5d9bdb; background: white; }")
+                "QToolButton { background:#29384c; border:1px solid #536982;"
+                " border-radius:6px; color:#e1e8f3; font-size:11px; padding:2px 9px; }"
+                "QToolButton:hover { background:#384c66; }")
             button.clicked.connect(lambda _checked=False, b=button: self._copy_code_block(b))
+            button._language_label = QLabel(viewport)
+            button._language_label.setTextFormat(Qt.TextFormat.PlainText)
+            button._language_label.setStyleSheet('color:#aabbd1; background:transparent; font-size:12px;')
+            button._language_label.hide()
             self._code_buttons.append(button)
         document = self.body.document()
         cards = []
+        languages = []
+        for source in [*self._sealed_md_sources, self._md_text]:
+            starts = list(re.finditer(r'^```([^\n]*)', source, re.MULTILINE))
+            languages.extend(match.group(1).strip() or 'text' for match in starts[::2])
         for index, button in enumerate(self._code_buttons):
             if index >= len(ranges):
                 button.hide()
+                button._language_label.hide()
                 continue
             begin, finish = ranges[index]
+            pending = self._md_pending and begin >= pending_position
+            if pending or button.text() == '输入中':
+                button.setText('输入中' if pending else '复制')
+            button.setEnabled(not pending)
             reader = QTextCursor(document)
             reader.setPosition(begin)
             reader.setPosition(finish - 1, QTextCursor.MoveMode.KeepAnchor)
@@ -1924,6 +2397,11 @@ class ChatMessage(QWidget):
                 card = QRectF(2, y0, width, y1-y0)
                 cards.append(card)
                 button.move(max(4, round(card.right())-button.width()-12), round(card.top())+6)
+                language = button._language_label
+                language.setText(languages[index] if index < len(languages) else 'text')
+                language.adjustSize()
+                language.move(round(card.left())+10, round(card.top())+8)
+                language.show()
                 button.show()
                 button.raise_()
         self.body._code_cards = cards
@@ -1964,12 +2442,21 @@ class ChatMessage(QWidget):
     def add_activity(self, started=None):
         if self.activity is None:
             self.activity = ActivityPanel(started, self.column)
+            self.activity._stream_owner = self
             self.activity.set_show_elapsed(self._show_elapsed)
             self.activity.changed.connect(self._refresh_content_width)
             self.activity.changed.connect(self._refresh_footer)
             self.activity.elapsedChanged.connect(self._refresh_footer)
             self.activity.elapsedChanged.connect(self._refresh_content_width)
-            self.column_layout.insertWidget(0, self.activity)
+            # Completed summary and live process precede the answer. The only
+            # progress indicator lives in the stable footer, never in its text.
+            self.activity.layout().removeWidget(self.activity.header)
+            self.column_layout.insertWidget(0, self.activity.header)
+            self.activity.layout().removeWidget(self.activity.phase_label)
+            self.footer_slot.layout().addWidget(self.activity.phase_label)
+            self.activity._refresh_summary(not self.activity.process_content.isHidden())
+            self.column_layout.insertWidget(1, self.activity)
+            self.activity.hide()
             self._refresh_footer()
             if self._available_width and not self.defer_width:
                 self.set_width(self._available_width)
@@ -2053,6 +2540,99 @@ class ChatTranscript(QScrollArea):
             return
         self.follow_bottom = value >= self.verticalScrollBar().maximum()-24
         self._update_edge_fade()
+
+    def bind_codex(self, client, thread_id):
+        """Bind one app-server thread to this existing native message list.
+
+        Provider selection/execution stays owned by the host. The transport's
+        signal boundary is also suitable for an external app-server backend.
+        """
+        old = getattr(self, '_codex_binding', None)
+        if old:
+            previous, handlers, old_dialogs = old
+            for dialog in list(old_dialogs.values()):
+                dialog.close()
+            for signal, handler in zip((previous.notificationReceived, previous.failed, previous.requestReceived), handlers):
+                signal.disconnect(handler)
+        dialogs = {}
+
+        def notification(message):
+            p = message.get('params', {})
+            if p.get('threadId', thread_id) != thread_id:
+                return
+            method = message['method']
+            if method == 'turn/started':
+                self.set_busy(True)
+                if self.current is None or self.current.role != 'assistant' or self.current.stream.state.phase in {'done', 'error', 'cancelled'}:
+                    self.start_message('assistant')
+                self.current._codex_turn_id = p['turn']['id']
+                self.start_activity(time.monotonic())
+            if self.current is None:
+                self.start_message('assistant')
+            active = getattr(self.current, '_codex_turn_id', None)
+            incoming = p.get('turnId') or (p.get('turn', {}).get('id') if method == 'turn/completed' else None)
+            if active and incoming and incoming != active:
+                return
+            if method == 'serverRequest/resolved':
+                dialog = dialogs.pop(p['requestId'], None)
+                if dialog:
+                    dialog.close()
+            try:
+                self.current.stream.notification(message)
+            except (ValueError, KeyError, TypeError) as exc:
+                self.current.stream.transport_error(f'Codex 通知无效：{exc}')
+            if method == 'turn/completed' or (method == 'error' and not p['willRetry']):
+                self.set_busy(False)
+                activity = self.current.activity
+                if activity:
+                    error = self.current.stream.state.error
+                    activity.finish(error['message'] if error else '', self.current.stream.state.phase == 'cancelled')
+
+        def failure(message):
+            for dialog in list(dialogs.values()):
+                dialog.close()
+            if self.current is None or self.current.role != 'assistant':
+                self.start_message('assistant')
+            self.current.stream.transport_error(message)
+            self.set_busy(False)
+
+        def approval(message):
+            from .transport.codex_client import decline_result
+            method, p = message['method'], message.get('params', {})
+            fallback = decline_result(method)
+            if p.get('threadId', thread_id) != thread_id:
+                client.respond(message['id'], fallback)
+                return
+            if method not in {'item/commandExecution/requestApproval', 'item/fileChange/requestApproval',
+                              'applyPatchApproval', 'execCommandApproval'}:
+                # No fabricated answers to user-input/forms or permission
+                # grants. Respond negatively so unsupported UI cannot hang.
+                client.respond(message['id'], fallback)
+                return
+            dialog = QMessageBox(self)
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            dialog.setWindowTitle('Codex 操作审批')
+            dialog.setTextFormat(Qt.TextFormat.PlainText)
+            dialog.setText(str(p.get('command') or p.get('reason') or '允许本次文件修改？'))
+            dialog.setInformativeText(str(p.get('cwd') or ''))
+            dialog.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            dialog.setDefaultButton(QMessageBox.StandardButton.No)
+            key = message['id']
+            dialogs[key] = dialog
+
+            def answered(result):
+                dialogs.pop(key, None)
+                accepted = result == QMessageBox.StandardButton.Yes.value
+                decision = ('approved' if method in {'applyPatchApproval', 'execCommandApproval'} else 'accept')
+                client.respond(key, {'decision': decision} if accepted else fallback)
+
+            dialog.finished.connect(answered)
+            dialog.open()
+
+        handlers = (notification, failure, approval)
+        for signal, handler in zip((client.notificationReceived, client.failed, client.requestReceived), handlers):
+            signal.connect(handler)
+        self._codex_binding = client, handlers, dialogs
 
     def _update_edge_fade(self):
         """Fade only edges with hidden content, leaving the wallpaper visible."""
@@ -2146,6 +2726,8 @@ class ChatTranscript(QScrollArea):
 
     def start_message(self, role, text="", heading=None, **metadata):
         message = ChatMessage(role, heading, self.content, **metadata)
+        if self.busy and role == "assistant" and not message._historical and not message.literal:
+            message.set_generating(True)
         # 恢复批次里的行不必逐条重算宽度：批次收尾会对整页算一次。
         message.defer_width = self._restore_depth > 0
         message.editRequested.connect(self.editRequested)
@@ -2161,7 +2743,8 @@ class ChatTranscript(QScrollArea):
         message.append(text)
         if self.appearance is not None:
             message.apply_appearance(self.appearance)
-        self.follow_bottom = True
+        if role == 'user':
+            self.follow_bottom = True
         self._schedule_scroll()
         return message
 
@@ -2203,15 +2786,25 @@ class ChatTranscript(QScrollArea):
     def set_busy(self, busy):
         self.busy = busy
         for message in self.messages:
+            if not busy:
+                if message.activity is not None and message.activity.running:
+                    message.activity.finish()
+                message.set_generating(False)
+            elif (message is self.current and message.role == "assistant"
+                  and not message._historical and not message.literal):
+                message.set_generating(True)
             if message.edit_button:
                 message.edit_button.setEnabled(not busy and message.history_index is not None)
 
     def append_text(self, text, tag="assistant"):
-        if self.current is None:
+        if self.current is None or (tag == 'assistant' and self.current.literal):
             self.start_message("assistant")
         self.current.append(text, tag)
+        if not getattr(self, '_stream_batch', False) and not self.current._generating:
+            self.current.stream.flush()
 
     def start_activity(self, started):
+        self.current.stream.feed(self.current.stream.adapter.start(started))
         self.current.add_activity(started)
         self._schedule_scroll()
 
@@ -2219,22 +2812,18 @@ class ChatTranscript(QScrollArea):
         return self.current.activity if self.current is not None else None
 
     def tool_event(self, event):
-        if self.current is None or self.current.role != "assistant":
+        if self.current is None or self.current.role != "assistant" or self.current.literal:
             self.start_message("assistant")
-        activity = self.current.add_activity()
-        if event.phase in {Phase.REQUESTED, Phase.START} and self.current.body.toPlainText():
-            activity.seal_run(self.current.body.toPlainText())
-            self.current.reset_body()
-            self.current.body.hide()
-        activity.tool_event(event)
+        self.current.stream.tool(event, immediate=not getattr(self, '_stream_batch', False) and not self.current._generating)
         self._schedule_scroll()
 
     def reasoning(self, text):
         """模型推理增量 → 当前回合过程区的"思考过程"栏。"""
-        if self.current is None or self.current.role != "assistant":
+        if self.current is None or self.current.role != "assistant" or self.current.literal:
             self.start_message("assistant")
-        activity = self.current.add_activity()
-        activity.add_reasoning(text)
+        self.current.stream.thinking(text)
+        if not getattr(self, '_stream_batch', False) and not self.current._generating:
+            self.current.stream.flush()
         self._schedule_scroll()
 
     def clear(self):

@@ -4,10 +4,11 @@ from __future__ import annotations
 from collections import defaultdict
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QFontMetrics, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
-from PySide6.QtWidgets import QHBoxLayout, QListWidgetItem, QPushButton, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidgetItem, QPushButton, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget
 
 from . import desktop_theme as theme, desktop_typography as typography
 from .desktop_popup import HoverCard
+from .desktop_project_menu import ProjectActions
 from .desktop_typography import text_font
 from .session.projects import ProjectRegistry
 from .sessions import time_ago
@@ -86,6 +87,10 @@ class ProjectButton(QPushButton):
             if self.underMouse():
                 painter.drawText(QRectF(self.width()-20, 0, 15, self.height()), Qt.AlignmentFlag.AlignVCenter,
                                  "⌄" if self.property("expanded") else "›")
+            elif self.property("projectPinned"):
+                painter.setPen(theme.color(typography.MUTED))
+                painter.drawEllipse(QRectF(self.width()-18, y-3, 5, 5))
+                painter.drawLine(QPointF(self.width()-15.5, y+2), QPointF(self.width()-15.5, y+7))
 
 
 class ProjectDismissButton(QPushButton):
@@ -166,6 +171,7 @@ class ContextBar(QWidget):
 class SidebarNavigation:
     def __init__(self, window):
         self.w = w = window
+        self.project_actions = ProjectActions(self)
         self.expanded = {w.project}
         self._active_project = w.project
         self.show_all = set()
@@ -324,7 +330,7 @@ class SidebarNavigation:
         # 原来这里挂的是原生提示，它按光标摆放、空间不够还自己翻转，落在行的右下方
         # 把下面的会话记录整条盖住（用户给的图六）。而且它铺的是完整项目路径，很长。
         item.setData(TIP_ROLE, (title, float(getattr(session, "updated_at", 0.0)),
-                                project.name or str(project)))
+                                self.w.project_registry.display_name(project)))
         return item
 
     # ── 悬停信息卡 ────────────────────────────────────────────
@@ -390,11 +396,12 @@ class SidebarNavigation:
         for session, project in self.entries:
             grouped[project].append(session)
         snapshot = []
-        for project in w.project_paths:
+        for project in w.project_registry.ordered_projects():
             sessions = grouped[project]
             sessions.sort(key=lambda s: (not self.is_pinned(s.session_id, project), -s.updated_at))
             visible = sessions if project in self.show_all else sessions[:5]
-            snapshot.append((project, project in self.expanded, project in self.show_all,
+            snapshot.append((project, w.project_registry.display_name(project), w.project_registry.is_pinned(project),
+                             w.project_registry.section(project), project in self.expanded, project in self.show_all,
                              len(sessions), tuple((s.session_id, self.title(s), self.is_pinned(s.session_id, project))
                                                   for s in visible if project in self.expanded)))
         snapshot = (theme.current(), tuple(snapshot))
@@ -421,7 +428,7 @@ class SidebarNavigation:
                     w.projects_scroll.setUpdatesEnabled(True)
         self._sync_project_selection()
         w.project_label = w.project_buttons.get(w.selected_project)
-        w.crumb_project.setText(w.project.name if w.selected_project else "普通聊天")
+        w.crumb_project.setText(w.project_registry.display_name(w.project) if w.selected_project else "普通聊天")
         w.crumb_project.setToolTip(str(w.selected_project) if w.selected_project else "未选择项目")
         w.project_registry.persist()
         self.sync_context()
@@ -454,15 +461,29 @@ class SidebarNavigation:
                 widget.hide()
                 widget.deleteLater()
         w.project_buttons = {}
-        for project in w.project_paths:
-            button = ProjectButton(project.name or str(project))
+        previous_section = None
+        for project in w.project_registry.ordered_projects():
+            section = "置顶" if w.project_registry.is_pinned(project) else w.project_registry.section(project)
+            if section != previous_section and (section or previous_section):
+                heading = QLabel(section or "未分区")
+                heading.setTextFormat(Qt.TextFormat.PlainText)
+                heading.setObjectName("projectSectionHeading")
+                heading.setContentsMargins(9, 7, 0, 3)
+                heading.setStyleSheet(f"color:{typography.MUTED}; font-size:12px; background:transparent;")
+                w.projects_layout.addWidget(heading)
+            previous_section = section
+            button = ProjectButton(w.project_registry.display_name(project))
             button.setObjectName("projectButton")
             button.setProperty("projectActive", project == w.project)
             button.setProperty("expanded", project in self.expanded)
+            button.setProperty("projectPinned", w.project_registry.is_pinned(project))
             button.setFixedHeight(34)
             button.setToolTip(str(project))
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.clicked.connect(lambda _=False, p=project: self.select_project(p))
+            button.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            button.customContextMenuRequested.connect(
+                lambda pos, p=project, source=button: self.project_actions.show(p, source.mapToGlobal(pos)))
             w.projects_layout.addWidget(button)
             w.project_buttons[project] = button
             sessions = grouped[project]
@@ -497,7 +518,7 @@ class SidebarNavigation:
 
     def sync_context(self):
         selected = self.w.selected_project
-        self.context_project.setText(selected.name if selected else "选择项目")
+        self.context_project.setText(self.w.project_registry.display_name(selected) if selected else "选择项目")
         self.context_project.setToolTip(("更改聊天项目" if selected else "选择项目")+"\nCtrl+Alt+Shift+O")
         self.context_project.setIcon(self.context_icon("folder", "#30343b" if selected else "#8b8f93"))
         # 圆角 = 按钮高的一半，跟着按钮走。写死 15px 的话，按钮一缩小圆角就比控件还大，
@@ -607,7 +628,8 @@ class SidebarNavigation:
         w = self.w
         if w.busy:
             return
-        actions = [(p.name, lambda _=False, p=p: w._set_project(p, opened=True)) for p in w.project_paths]
+        actions = [(w.project_registry.display_name(p), lambda _=False, p=p: w._set_project(p, opened=True))
+                   for p in w.project_registry.ordered_projects()]
         if w.selected_project is not None:
             actions.extend([(None, None), ("取消项目选择", w.clear_project_selection)])
         actions.append((None, None))

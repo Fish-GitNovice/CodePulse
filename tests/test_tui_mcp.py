@@ -169,3 +169,44 @@ def test_mcp_remove_disables_tools_and_cleans_config(monkeypatch, tmp_path):
             assert "fakesrv" not in data.get("mcp_servers", {})
 
     asyncio.run(check())
+
+
+def test_project_mcp_trust_prompt_renders_instead_of_blank_screen(monkeypatch, tmp_path):
+    """项目级 MCP 的信任确认屏必须真的画出来，且不能堵住首帧。
+
+    回归点：确认屏要等用户点击，而点击要等消息泵把屏幕挂载出来。若在 on_mount 里
+    await 这个结果，消息泵就停转——弹屏挂不上、首帧也画不出，用户看到的是一块全黑
+    的终端窗口（无报错、无输出、进程还活着）。
+    """
+    monkeypatch.setattr("codepulse.tui.app.MCP_TRUST_PATH", tmp_path / "mcp_trust.yaml")
+
+    async def check():
+        server_file = tmp_path / "fake_server.py"
+        server_file.write_text(fake_server_script(), encoding="utf-8")
+        (tmp_path / ".codepulse.yaml").write_text(
+            yaml.safe_dump(
+                {"mcp_servers": {"fakesrv": {"type": "stdio", "command": sys.executable, "args": ["-u", str(server_file)]}}}
+            ),
+            encoding="utf-8",
+        )
+        app = _make_app(monkeypatch, tmp_path)
+        async with app.run_test(size=(124, 30)) as pilot:
+            await pilot.pause()
+            for _ in range(100):
+                if "ConfirmScreen" in [type(screen).__name__ for screen in app.screen_stack]:
+                    break
+                await asyncio.sleep(0.1)
+            # 弹窗挂上了，说明消息泵没被堵住
+            assert [type(screen).__name__ for screen in app.screen_stack] == ["Screen", "ConfirmScreen"]
+            # 首帧真的画出来了（黑屏时这里什么都没有）
+            assert "CodePulse" in app.export_screenshot()
+            # 拒绝后回到主屏，且不会去启动子进程
+            await pilot.press("escape")
+            for _ in range(100):
+                if "ConfirmScreen" not in [type(screen).__name__ for screen in app.screen_stack]:
+                    break
+                await asyncio.sleep(0.1)
+            assert [type(screen).__name__ for screen in app.screen_stack] == ["Screen"]
+            assert not app.mcp_manager.clients
+
+    asyncio.run(asyncio.wait_for(check(), 60))

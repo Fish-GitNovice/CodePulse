@@ -144,10 +144,11 @@ def test_loading_earlier_prepends_the_previous_page_in_order(monkeypatch, tmp_pa
             for block in first_blocks:
                 if block.strip():
                     assert block in after
-            # 旧的一页整体排在新的一页之后，阅读顺序才成立。
-            head_index = after.index(next(b for b in after if ">_" in b))
-            assert head_index > 0
-            assert any(f"问题 {expected_start // 2}" in b for b in after[:head_index])
+            # 旧的一页整体排在新的一页之后，阅读顺序才成立。品牌头固定在顶栏、
+            # 不再作为转录流的第一块参与分页，所以用"原有内容的第一条"做锚点。
+            anchor = after.index(next(b for b in after if f"问题 {first_start // 2}" in b))
+            assert anchor > 0
+            assert any(f"问题 {expected_start // 2}" in b for b in after[:anchor])
 
     asyncio.run(check())
 

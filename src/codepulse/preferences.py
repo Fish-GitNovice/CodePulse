@@ -17,6 +17,8 @@ class Preferences:
     max_iterations: int = 25
     show_elapsed: bool = True
     show_thinking: bool = True
+    # 流式动画：关掉后模型输出"收到即显示"，不做打字机逐字揭示。
+    stream_animation: bool = True
     enabled_tools: tuple[str, ...] = (
         "read_file", "read_image", "write_file", "edit_file", "bash", "glob", "grep"
     )
@@ -45,9 +47,9 @@ APPEARANCE_FIELDS = ("theme", "chat_font_family", *APPEARANCE_BOUNDS)
 # hook、skill 这些真正的项目数据。
 PREFERENCE_FIELDS = (
     "provider_index", "show_usage", "theme", "max_iterations", "show_elapsed",
-    "show_thinking", "enabled_tools", "permission_mode", "capability_mode",
-    "glass_opacity", "bubble_opacity", "chat_font_size", "chat_font_family",
-    "scrollbar_width",
+    "show_thinking", "stream_animation", "enabled_tools", "permission_mode",
+    "capability_mode", "glass_opacity", "bubble_opacity", "chat_font_size",
+    "chat_font_family", "scrollbar_width",
 )
 
 _VALID_THEMES = {"system", "dark", "light"}
@@ -113,6 +115,7 @@ def preferences_from_mapping(
         max_iterations = integer(value("max_iterations"), base.max_iterations)
         show_elapsed = value("show_elapsed")
         show_thinking = value("show_thinking")
+        stream_animation = value("stream_animation")
         raw_tools = data.get("enabled_tools")
         if isinstance(raw_tools, str):
             # QSettings 把单元素列表读回来就是字符串。
@@ -146,6 +149,8 @@ def preferences_from_mapping(
         show_elapsed = True
     if not isinstance(show_thinking, bool):
         show_thinking = True
+    if not isinstance(stream_animation, bool):
+        stream_animation = True
     valid_tools = set(Preferences.enabled_tools)
     enabled_tools = tuple(name for name in enabled_tools if name in valid_tools)
     if permission_mode not in _VALID_PERMISSIONS:
@@ -159,6 +164,7 @@ def preferences_from_mapping(
         max_iterations=max_iterations,
         show_elapsed=show_elapsed,
         show_thinking=show_thinking,
+        stream_animation=stream_animation,
         enabled_tools=enabled_tools,
         permission_mode=permission_mode,
         capability_mode=capability_mode,
@@ -180,6 +186,7 @@ def save_preferences(path: str | Path, preferences: Preferences) -> None:
                 "max_iterations": preferences.max_iterations,
                 "show_elapsed": preferences.show_elapsed,
                 "show_thinking": preferences.show_thinking,
+                "stream_animation": preferences.stream_animation,
                 "enabled_tools": list(preferences.enabled_tools),
                 "permission_mode": preferences.permission_mode,
                 "capability_mode": preferences.capability_mode,

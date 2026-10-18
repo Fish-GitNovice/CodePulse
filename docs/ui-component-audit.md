@@ -194,7 +194,7 @@
 | 28 | `ReferenceChrome.profile` M 头像 | 打开设置 | ✅（深色档） | `open_settings`；`profile_name` / `project_name` 为展示，`project_name` 由 `sync()` 更新 |
 | 29 | ~~`ReferenceChrome.chip` ⌁ 待处理 N 项 ›~~ | 显示待处理数 + 打开任务面板 | 💀 已删除 | 胶囊、待处理数量轮询与 `show_dock` 跳转已随右侧面板移除 |
 | 30 | `SidebarNavigation.more` ⋯ | 重命名 / 导出 / 删除当前会话 + 任务目标 / 计划模式 / 反馈 / 设置 | ✅ | `open_menu` → `_topbar_menu`；会话级动作保留，「项目文件 / 任务记录」入口已移除 |
-| 31 | `NavigationSplitter` 拖拽手柄 | 拖拽调整侧栏宽度 | ✅ | `NavigationHandle` 光标 + tooltip；`splitterMoved` → `_remember_ratio` 存 `QSettings["sidebar_ratio"]`；约束 20%–40%（`apply_ratio`） |
+| 31 | `NavigationSplitter` 拖拽手柄 | 拖拽调整侧栏宽度 | ✅ | `NavigationHandle` 光标 + tooltip；`splitterMoved` → `_remember_ratio` 存 `QSettings["sidebar_ratio"]`；约束 16%–40%（`apply_ratio`） |
 
 ### 4.3 Composer 区（构建于 `desktop_glass.py:1808-1971`）
 
@@ -228,7 +228,7 @@
 | 52 | `TurnSummaryCard` 「已编辑 N 个文件」 | 本轮变更汇总 | ✅ | `_show_turn_changes` → `add_change_summary`；「撤销」→ `undoRequested` → `_undo_turn_changes` → `_rewind_command(last)`（带确认）；「查看变更」→ `diffRequested` → `_show_turn_diff` 弹 `difflib.unified_diff` 视图 |
 | 53 | 代码块「复制」按钮 | 复制代码块 | ✅ | `_copy_code_block` → 剪贴板 + 按钮文案变「已复制 ✓」1.2s |
 | 54 | `jump_button` ⌄ | 回到最新消息 | ✅ | `jump_to_latest`；`_update_edge_fade` 决定显隐（深色档 + 有下方内容 + 未跟随底部） |
-| 55 | 恢复条「重试 / 继续任务」 | 失败或停止后续跑 | ✅ | `_offer_recovery` → `_recover_turn(continuation)`；「重试」只在非 stopped 时出现 |
+| 55 | ~~恢复条「重试 / 继续任务」~~ | 失败或停止后续跑 | 💀 已删除 | 恢复按钮及其 `_offer_recovery` / `_recover_turn` 逻辑移除；失败 / 停止只保留状态栏提示 |
 | 56 | 文本右键菜单（`TextContextPopup`） | 复制 / 全选 | ✅ | `ChatTextBrowser/ChatPlainTextEdit/ChatLineEdit.contextMenuEvent` |
 
 ### 4.5 原右侧 Dock（已于 2026-10-15 整体移除）

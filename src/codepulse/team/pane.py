@@ -21,7 +21,17 @@ async def command(*argv: str) -> str:
 
 
 async def spawn_pane(team, member, root) -> str:
-    argv = [sys.executable, "-m", "codepulse", "--teammate", "--project", str(root), "--team", team.name, "--member", member.name]
+    # 队员进程会写自己的会话档案。作用域必须跟着发起方走，否则桌面端派出的
+    # 队员会把会话落进终端目录，出现在终端的 `/resume` 列表里。
+    from .. import sessions
+
+    argv = [
+        sys.executable, "-m", "codepulse", "--teammate",
+        "--project", str(root),
+        "--team", team.name,
+        "--member", member.name,
+        "--client", sessions.current_client(),
+    ]
     if member.backend_type == "tmux":
         if os.environ.get("TMUX"):
             return await command("tmux", "split-window", "-h", "-d", "-P", "-F", "#{pane_id}", "-c", str(root), "--", *argv)

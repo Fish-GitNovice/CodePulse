@@ -431,7 +431,7 @@ def test_background_task_notification_reaches_reminders(window):
         time.sleep(0.02)
     reminders = window.context_runtime.pending_reminders
     assert any("后台结果文本" in text for text in reminders)
-    assert "后台任务" in transcript(window)
+    assert "后台任务" in transcript(window) or "后台任务" in window.status.text()
 
 
 def test_task_notification_text_matches_the_terminal_format(window):
@@ -538,10 +538,10 @@ def test_model_usage_reaches_the_status_line(window):
 def test_context_compaction_is_visible(window):
     window.messages.put(("event", Event(compact=CompactEvent("auto", "before", 12000))))
     window._drain()
-    assert "压缩上下文" in transcript(window)
+    assert "压缩上下文" in window.status.text()
     window.messages.put(("event", Event(compact=CompactEvent("auto", "after", 12000, 3000))))
     window._drain()
-    assert "12,000 → 3,000" in transcript(window)
+    assert "12,000 → 3,000" in window.status.text()
     window.messages.put(("event", Event(compact=CompactEvent("auto", "failed", 12000, error="摘要失败"))))
     window._drain()
     assert "压缩失败：摘要失败" in transcript(window)
@@ -746,7 +746,8 @@ def test_command_output_and_notices_stay_literal(window):
     text = window.transcript.current.body.toPlainText()
     assert "**原样**" in text and "`命令`" in text
     window._notice("**提示**")
-    assert "**提示**" in window.transcript.current.body.toPlainText()
+    assert "**提示**" in window.status.text()
+    assert window.transcript.current.body.toPlainText() == text
 
 
 def test_user_messages_are_not_markdown_rendered(window):
@@ -775,22 +776,23 @@ def test_markdown_streams_across_deltas(window):
     assert any("Consolas" in name or name == "monospace" for name in families)
 
 
-def test_notice_row_stays_literal_next_to_markdown(window):
+def test_notice_does_not_replace_the_markdown_reply(window):
     window._start_message("assistant")
     window._append("**第一段**")
     window._notice("工具服务连接失败")
-    assert window.transcript.current.literal is True
+    assert window.transcript.current.literal is False
     text = transcript(window)
     assert "第一段" in text and "工具服务连接失败" in text
     assert "**" not in text
 
 
-def test_plain_tag_inside_one_row_ends_the_markdown_run(window):
+def test_meta_tag_keeps_notice_outside_the_markdown_reply(window):
     window._start_message("assistant")
     window._append("**第一段**")
     row = window.transcript.current
     row.append("\n提示\n", "meta")
     row.append("`第二段`")
     text = row.body.toPlainText()
-    assert "第一段" in text and "提示" in text and "第二段" in text
+    assert "第一段" in text and "提示" not in text and "第二段" in text
+    assert '提示' in row.activity.toPlainText()
     assert "**" not in text and "`" not in text

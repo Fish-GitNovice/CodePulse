@@ -13,8 +13,19 @@ from typing import Any
 
 from ..conversation import Conversation
 from ..llm import Message, Provider, Request, StreamEnd, System, TextDelta, ToolCallStart, ToolCallComplete, stream_request
-from ..llm.errors import PromptTooLongError
-from .const import AUTO_SAFETY_MARGIN, MANUAL_SAFETY_MARGIN, RECENT_MESSAGE_MINIMUM, RECENT_TOKEN_MINIMUM, SUMMARY_OUTPUT_RESERVE, SUMMARY_PTL_DIRECT_RETRIES, PTL_DROP_RATIO
+from ..llm.errors import NetworkError, PromptTooLongError, RateLimitError, ResponseIncompleteError
+from .const import (
+    AUTO_SAFETY_MARGIN,
+    MANUAL_SAFETY_MARGIN,
+    RECENT_MESSAGE_MINIMUM,
+    RECENT_TOKEN_MINIMUM,
+    SUMMARY_MAX_RETRIES,
+    SUMMARY_MIN_OUTPUT,
+    SUMMARY_OUTPUT_RESERVE,
+    SUMMARY_PTL_DIRECT_RETRIES,
+    SUMMARY_RETRY_MAX_DELAY,
+    PTL_DROP_RATIO,
+)
 from .layer1 import offload_and_snip
 from .recovery import build_recovery_attachment
 from .state import SessionRuntime
@@ -92,14 +103,25 @@ class ContextManager:
         # Small-window models cannot reserve 33k; start at half their window.
         return max(self.context_window // 2, self.context_window - SUMMARY_OUTPUT_RESERVE - AUTO_SAFETY_MARGIN)
 
+    @property
+    def summary_output_budget(self) -> int:
+        """摘要请求的输出预算。
+
+        SUMMARY_OUTPUT_RESERVE 此前只用来**扣减输入**，摘要请求本身不带输出预算，
+        实际受 provider 的 max_output_tokens（默认 4096）约束：长历史写不完就被截断，
+        而 openai-compat 遇到 length 是直接抛异常，不是降级——于是每次压缩都失败、
+        连续三次把整个会话的自动压缩停掉。这里把它真正下发下去，并按窗口收窄，
+        避免小窗口模型收到超过窗口的 max_tokens。
+        """
+        return max(SUMMARY_MIN_OUTPUT, min(SUMMARY_OUTPUT_RESERVE, self.context_window // 4))
+
     def prepare_messages(self, conv: Conversation) -> tuple[list[Message], int]:
         return offload_and_snip(conv.messages(), self.runtime)
 
     def should_auto_compact(self, conv: Conversation, messages: list[Message]) -> bool:
         return bool(messages) and not self.runtime.auto_compact.tripped() and conv.estimate_tokens(messages) >= self.auto_threshold
 
-    async def _summary_once(self, messages: list[Message]) -> str:
-        request = Request(messages=[Message(role="user", content=_summary_text(messages))], tools=[], system=System(stable=SUMMARY_SYSTEM_PROMPT))
+    async def _summary_stream(self, request: Request) -> str:
         events = stream_request(self.provider, request, tools=[])
         output: list[str] = []
         complete = False
@@ -109,7 +131,11 @@ class ContextManager:
             elif isinstance(event, (ToolCallStart, ToolCallComplete)):
                 raise ContextCompactionError("摘要请求不能调用工具")
             elif isinstance(event, StreamEnd):
-                complete = event.stop_reason in {"end_turn", "stop"}
+                # 截断（max_tokens / length / content_filter）已由协议层抛成
+                # ResponseIncompleteError，所以能走到这里就是完整响应。不再按
+                # stop_reason 白名单卡，否则中转站回一个不常见但正常的收尾原因
+                # （function_call 之类）会被误判成"摘要未完整结束"。
+                complete = True
                 break
         if not complete:
             raise ContextCompactionError("摘要响应未完整结束")
@@ -123,9 +149,35 @@ class ContextManager:
             raise ContextCompactionError("模型没有返回摘要")
         return text
 
+    async def _summary_once(self, messages: list[Message]) -> str:
+        """跑一次摘要请求；限流 / 网络 / 上游 5xx 在内部退避重试。
+
+        摘要是全应用最大的一次请求，也是中转站最容易 429 的一次。没有这层重试，
+        三次网络抖动就够把熔断推上去、停掉整个会话的自动压缩——而那是与摘要质量
+        无关的原因。截断（ResponseIncompleteError）不在这里重试：同样的输入重试
+        只会再截断一次，交给 request_summary 缩小输入。
+        """
+        request = Request(
+            messages=[Message(role="user", content=_summary_text(messages))],
+            tools=[],
+            system=System(stable=SUMMARY_SYSTEM_PROMPT),
+            max_output_tokens=self.summary_output_budget,
+        )
+        attempt = 0
+        while True:
+            try:
+                return await self._summary_stream(request)
+            except (RateLimitError, NetworkError) as exc:
+                attempt += 1
+                if attempt > SUMMARY_MAX_RETRIES:
+                    raise
+                delay = exc.retry_after if isinstance(exc, RateLimitError) and exc.retry_after else min(2.0 ** attempt, SUMMARY_RETRY_MAX_DELAY)
+                await asyncio.sleep(delay)
+
     async def request_summary(self, messages: list[Message]) -> str:
         groups = group_by_user_turn(messages)
         reductions = 0
+        truncated = False
         budget = max(self.context_window // 2, self.context_window - SUMMARY_OUTPUT_RESERVE - MANUAL_SAFETY_MARGIN)
         while groups:
             candidate = [item for group in groups for item in group]
@@ -134,11 +186,20 @@ class ContextManager:
                 if size > budget:
                     raise PromptTooLongError("摘要输入超过预留预算")
                 return await self._summary_once(candidate)
-            except PromptTooLongError:
+            except (PromptTooLongError, ResponseIncompleteError) as exc:
+                # 输入放不下 → 丢最旧轮次；输出写不完（被截断）→ 也丢最旧轮次。
+                # 截断唯一能自救的方向就是把输入变短，否则重试只会再截断一次。
+                # 丢的都是最旧的轮次，最近窗口由 keep_start 原样保留。
+                truncated = isinstance(exc, ResponseIncompleteError)
                 # Drop complete oldest turns, never orphan tool results.
                 drop = 1 if reductions < SUMMARY_PTL_DIRECT_RETRIES else max(1, math.ceil(len(groups) * PTL_DROP_RATIO))
                 groups = groups[drop:]
                 reductions += 1
+        if truncated:
+            raise ContextCompactionError(
+                f"摘要连续被输出上限截断（本次预算 {self.summary_output_budget:,} tokens），"
+                "输入已缩到只剩一个轮次；原对话已保留。可调大 provider 的 max_output_tokens 或换更大窗口的模型"
+            )
         raise ContextCompactionError("摘要输入仍然过长，无法保留一个完整轮次；原对话已保留")
 
     async def acompact(self, conv: Conversation, tool_defs: list[dict[str, Any]], *, reason: str = "manual", messages: list[Message] | None = None) -> bool:
@@ -162,6 +223,10 @@ class ContextManager:
                 # 那时请求本来就已经放不下，压缩哪怕不缩小也比直接失败好，
                 # 且 Agent 会在压缩后立即复核安全预算（agent/__init__.py）。
                 if reason != "emergency" and after_chars >= before_chars:
+                    if reason == "auto":
+                        # 确定性失败：同样的输入下一轮还会得到同样的结论。不计入熔断
+                        # 就会每轮白跑一次摘要（全应用最贵的一次请求）且永不停止。
+                        self.runtime.auto_compact.failed()
                     self.last_error = (
                         f"压缩结果（约 {after_chars:,} 字符）不小于原上下文"
                         f"（约 {before_chars:,} 字符），替换只会让上下文更大，已放弃"
@@ -171,7 +236,7 @@ class ContextManager:
                 # Failure to preserve it must leave the conversation unchanged.
                 archive_data = json.dumps([asdict(m) for m in conv.messages()], ensure_ascii=False, indent=2)
                 def archive() -> str:
-                    directory = self.runtime.root / ".codepulse" / "sessions" / self.runtime.session_id / "compactions"
+                    directory = self.runtime.session_dir / "compactions"
                     directory.mkdir(parents=True, exist_ok=True)
                     path = directory / f"{time.time_ns()}-{secrets.token_hex(3)}.json"
                     with path.open("x", encoding="utf-8") as handle:

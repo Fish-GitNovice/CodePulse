@@ -70,18 +70,20 @@ def test_list_sessions_reuses_unchanged_metadata_and_invalidates_on_changes(tmp_
         return original(path, session_id)
 
     monkeypatch.setattr(sessions_module, "_scan_jsonl_meta", counted_scan)
+    # 打开/保存时已经把摘要写进磁盘缓存：列表刷新不必再整档扫描。
     assert list_sessions(str(tmp_path))[0].message_count == 4
     assert list_sessions(str(tmp_path))[0].message_count == 4
-    assert scans == ["cached"]
+    assert scans == []
 
     rename_session(tmp_path, "cached", "新标题")
     assert list_sessions(str(tmp_path))[0].title == "新标题"
-    assert scans == ["cached", "cached"]
+    assert scans == []
 
     with sessions_module.Writer(tmp_path, "cached") as writer:
         writer.append(Message("user", "下一轮"))
+    # 追加式变化只重放新增尾部，仍然不需要整档扫描。
     assert list_sessions(str(tmp_path))[0].message_count == 5
-    assert scans == ["cached", "cached", "cached"]
+    assert scans == []
 
     current = load_session(str(tmp_path), "cached")[0]
     legacy = tmp_path / ".codepulse" / "sessions" / "cached.json"
@@ -89,8 +91,9 @@ def test_list_sessions_reuses_unchanged_metadata_and_invalidates_on_changes(tmp_
         "id": "cached", "title": "较新的旧档", "updated_at": current.updated_at + 1,
         "messages": [{"role": "user", "content": "旧档内容"}],
     }, ensure_ascii=False), encoding="utf-8")
+    # 旧格式备份比 JSONL 新：沿用旧档案的标题，但也不重扫 JSONL。
     assert list_sessions(str(tmp_path))[0].title == "较新的旧档"
-    assert scans == ["cached", "cached", "cached", "cached"]
+    assert scans == []
 
 
 def test_streamed_listing_matches_full_load_after_replacements_and_tool_chains(tmp_path):
@@ -270,11 +273,11 @@ def test_legacy_json_with_only_orphans_reports_zero(tmp_path):
     assert conversation.history == []
 
 
-# ── 正开着的会话：不重扫档案 ──────────────────────────────────
+# ── 档案变化：追加只重放尾部，改写才整档重扫 ─────────────────
 #
-# 侧栏的列表缓存按**文件指纹**失效，而活跃会话每写一条消息指纹就变一次——
-# 于是每轮刷新都要把整个档案重扫一遍（实测 0.6 MiB → 9.6 ms、29 MiB → 93 ms、
-# 58.6 MiB → 178 ms）。`live=` 就是让调用方把内存里的对话交进来，跳过这次扫描。
+# 侧栏的列表缓存按**文件指纹**失效，而活跃会话每写一条消息指纹就变一次。
+# 两层应对：磁盘缓存记下「解析到哪个字节」，追加式变化只重放新增尾部；
+# `live=` 则进一步用内存摘要跳过所有解析（见 `_LAST_META`）。
 
 
 def _scan_spy(monkeypatch):
@@ -288,23 +291,52 @@ def _scan_spy(monkeypatch):
 
 
 def _append_raw_message(tmp_path, session_id):
-    """模拟一轮回复落盘：指纹改变，旧缓存必然落空。"""
+    """模拟一轮回复落盘：指纹改变，但内容只是在尾部追加。"""
     archive = sessions_module.get_session_file_path(str(tmp_path), session_id)
     with archive.open("a", encoding="utf-8") as handle:
         handle.write('{"role": "assistant", "content": "新回复"}\n')
 
 
-def test_a_changed_archive_is_rescanned_without_live(tmp_path, monkeypatch):
-    """对照组：不传 `live` 时，档案一变就重扫——这正是要避免的开销。"""
+def _rewrite_raw_archive(tmp_path, session_id):
+    """模拟档案被原地改写（非追加）：缓存的位置校验必然失败。"""
+    archive = sessions_module.get_session_file_path(str(tmp_path), session_id)
+    archive.write_text(
+        '{"type": "snapshot", "title": "重写的标题", "ts": 42, '
+        '"messages": [{"role": "user", "content": "重写后的问题"}]}\n',
+        encoding="utf-8")
+
+
+def test_an_appended_archive_replays_only_the_tail(tmp_path, monkeypatch):
+    """追加式变化不整档重扫：磁盘缓存只重放新增的尾部记录。"""
     conversation = _make_conversation()
     save_session(str(tmp_path), "chat", conversation, title="原始标题")
     list_sessions(str(tmp_path))
     scanned = _scan_spy(monkeypatch)
 
     _append_raw_message(tmp_path, "chat")
-    list_sessions(str(tmp_path))
+    listed = list_sessions(str(tmp_path))
 
-    assert scanned == ["chat"]
+    assert scanned == [], "追加式变化不该触发整档扫描"
+    meta = next(m for m in listed if m.session_id == "chat")
+    assert meta.message_count == len(conversation.messages()) + 1
+    assert meta.title == "原始标题"
+
+
+def test_a_rewritten_archive_is_rescanned(tmp_path, monkeypatch):
+    """对照：档案被原地改写（非追加）时，位置校验不过，必须退回整档重扫。"""
+    conversation = _make_conversation()
+    save_session(str(tmp_path), "chat", conversation, title="原始标题")
+    list_sessions(str(tmp_path))
+    scanned = _scan_spy(monkeypatch)
+
+    _rewrite_raw_archive(tmp_path, "chat")
+    listed = list_sessions(str(tmp_path))
+
+    assert scanned == ["chat"], "改写过的档案必须重新扫描"
+    meta = next(m for m in listed if m.session_id == "chat")
+    assert meta.message_count == 1
+    # 改名存在 metadata.json 里，覆盖优先级高于快照内的标题
+    assert meta.title == "原始标题"
 
 
 def test_a_live_session_is_summarised_without_rescanning(tmp_path, monkeypatch):

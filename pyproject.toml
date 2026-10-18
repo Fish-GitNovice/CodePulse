@@ -19,6 +19,9 @@ dependencies = [
 [project.scripts]
 codepulse = "codepulse.cli:main"
 
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-asyncio>=0.24", "jsonschema>=4.20,<5"]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"

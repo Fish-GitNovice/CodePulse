@@ -19,18 +19,20 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QPoint, Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
     QDoubleSpinBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QScrollArea,
     QSpinBox,
     QStackedWidget,
     QVBoxLayout,
@@ -109,7 +111,9 @@ def _row_label(text: str, *, muted: bool = False, size: int = 13, wrap: bool = F
 
 
 def _mini(text: str, callback, *, width: int | None = None):
-    return _styles().mini_button(text, callback, width=width)
+    button = _ui().button(text, callback, "settingsGhost", width=width)
+    button.setFixedHeight(30)
+    return button
 
 
 def _field_style(light: bool = False) -> str:
@@ -147,8 +151,8 @@ def _picker_style(light: bool = False) -> str:
             " outline: none; padding: 4px; }"
             f"QListWidget::item {{ padding: 8px 10px; border-radius: 8px;"
             f" color: {panels.LIGHT_FIELD_INK}; }}"
-            "QListWidget::item:selected { background: #e2edfb; color: #17364f; }"
-            "QListWidget::item:hover { background: #f1f6fc; }"
+            "QListWidget::item:selected { background: #e8efe8; color: #285749; border: none; }"
+            "QListWidget::item:hover:!selected { background: #f2f5ef; }"
         )
     return (
         "QListWidget { background: rgba(255,255,255,120); border: 1px solid rgba(255,255,255,180);"
@@ -232,9 +236,18 @@ class ProviderForm:
         header.addWidget(ui.button("×", dialog.reject, width=32))
         outer.addLayout(header)
 
+        # 表单页比一般屏幕高（展开「高级选项」后约 900px），必须放在滚动容器里：
+        # 窗口按内容长高、高度由 `_fit_to_content()` 以可视区域封顶，装不下的
+        # 部分靠滚动条触达。页脚刻意留在滚动区外，底部按钮永远点得到。
         self._pages = QStackedWidget()
         self._pages.setObjectName("modelFormPages")
-        outer.addWidget(self._pages, 1)
+        self._scroll = QScrollArea()
+        self._scroll.setObjectName("modelFormScroll")
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._scroll.setWidget(self._pages)
+        outer.addWidget(self._scroll, 1)
         self._pages.addWidget(self._build_picker())
         self._pages.addWidget(self._build_form())
 
@@ -256,9 +269,70 @@ class ProviderForm:
             self._apply_preset()
         self._pages.setCurrentIndex(1 if self.editing is not None else 0)
         self._sync_navigation()
-        # 收尾：整棵表单窗钉成恒白面板——它挂在设置窗底下，主界面是深色时也得是
-        # 白底，否则"白控件压在深灰底上"，正是用户截图里那块雾面灰的由来。
-        theme.make_light_island(self.dialog)
+        # Provider forms share the settings palette, including live theme changes.
+        from .desktop_settings_style import finish_surface
+        finish_surface(self.dialog, sheet=True)
+        # 开窗尺寸按当前内容定（滚动容器自己的 sizeHint 被 Qt 封在 24 行以内，
+        # 不量内容的话窗会开小、白给一条滚动条）。
+        self._fit_to_content()
+
+    # ── 尺寸 ──────────────────────────────────────────────
+
+    def _content_height(self) -> int:
+        """整张表单"全部铺开"需要的高度；滚动区按内容本高计，不按视口。"""
+        outer = self.dialog.layout()
+        margins = outer.contentsMargins()
+        total = margins.top() + margins.bottom()
+        for index in range(outer.count()):
+            item = outer.itemAt(index)
+            if index:
+                total += outer.spacing()
+            if item.widget() is self._scroll:
+                total += self._pages.sizeHint().height()
+            else:
+                total += item.sizeHint().height()
+        return total
+
+    def _content_width(self) -> int:
+        """窗口至少要多宽才装得下表单内容（含边距与滚动条）。
+
+        不能拿 `dialog.sizeHint().width()` 当内容宽度：滚动容器自己的 sizeHint 被
+        Qt 用 `boundedTo(36*h, 24*h)` 封过，报不出内容的真实最小宽。结果窗口宽度
+        永远落在 `minimumWidth`（560）这个下限上，内容更宽时（展开「高级选项」后
+        能力 chip 行撑到 555）右侧就被窗口边缘直接裁掉——API Key 的「显示」勾选框
+        只剩半个、最后一个 chip 被切，都是这 54px 的去处。
+        """
+        margins = self.dialog.layout().contentsMargins()
+        chrome = margins.left() + margins.right()
+        scrollbar = self._scroll.verticalScrollBar().sizeHint().width()
+        return self._pages.minimumSizeHint().width() + chrome + scrollbar
+
+    def _fit_to_content(self, *, only_if_fits: bool = False) -> None:
+        """让窗口尺寸跟着内容走，但以可视区域为上限；超出部分交给滚动条。
+
+        不依赖 Qt 的"布局变化自动长高"：那种自动调整只在窗口未被显式定尺寸时
+        生效，而这里开窗就要精确定尺寸；展开/收起折叠区时由 `_toggle_advanced`
+        显式再调一次，行为可预期。窗口本体越界的兜底在 `GlassDialog` 里。
+
+        `only_if_fits=True` 用于展开/收起折叠区：只有内容**整块装得下**时才改窗口
+        尺寸，装不下就保持原尺寸、让滚动区去滚。否则窗口会先长到可视区上限再停住，
+        新展开的下级控件整块落在视口之外——用户看到的就是"窗口被拉长、内容显示
+        不全"，而滚动条只有 7px 宽、轨道透明，等于没有提示。
+        """
+        dialog = self.dialog
+        ui = _ui()
+        width = max(dialog.sizeHint().width(), dialog.minimumWidth(), self._content_width())
+        height = self._content_height()
+        area = ui.visible_dialog_area(dialog)
+        if area is not None:
+            width = min(width, max(area.width() - 2 * ui.DIALOG_EDGE, dialog.minimumWidth()))
+            limit = area.height() - 2 * ui.DIALOG_EDGE
+            if only_if_fits and height > limit:
+                # 装不下：尺寸原样不动，高度差交给滚动区。
+                height = dialog.height()
+            else:
+                height = min(height, limit)
+        dialog.resize(width, height)
 
     def _build_picker(self) -> QWidget:
         page = QWidget()
@@ -444,17 +518,21 @@ class ProviderForm:
         self._auto_capabilities.toggled.connect(self._sync_capability_boxes)
         layout.addWidget(self._auto_capabilities)
         chips = QWidget()
-        chip_layout = QHBoxLayout(chips)
+        # 六项单行排开时最小宽 555，比窗口的可用宽度还宽——展开「高级选项」后
+        # 最后一个 chip 必被右边缘切掉。改成三列网格，最小宽降到 ~360，窄窗口
+        # 也放得下；列宽由每列最宽的一项决定，视觉上仍然是整齐的几块。
+        chip_layout = QGridLayout(chips)
         chip_layout.setContentsMargins(0, 0, 0, 0)
-        chip_layout.setSpacing(12)
-        for name, title in CAPABILITY_LABELS:
+        chip_layout.setHorizontalSpacing(12)
+        chip_layout.setVerticalSpacing(6)
+        for index, (name, title) in enumerate(CAPABILITY_LABELS):
             chip = QCheckBox(title)
             chip.setObjectName(f"modelCapability_{name}")
             chip.setEnabled(False)
             theme.style_widget(chip, _styles()._check_style())
             self._capability_boxes[name] = chip
-            chip_layout.addWidget(chip)
-        chip_layout.addStretch()
+            chip_layout.addWidget(chip, index // 3, index % 3)
+        chip_layout.setColumnStretch(3, 1)
         layout.addWidget(chips)
         return container
 
@@ -542,9 +620,35 @@ class ProviderForm:
                 box.setChecked(name in inferred)
 
     def _toggle_advanced(self) -> None:
-        shown = not self._advanced.isVisible()
+        # 用 `isVisibleTo(页面)` 而不是 `isVisible()`：后者在表单页不是当前页
+        # （或整窗还没显示）时恒为 False，展开状态会被判反、收不回去。
+        shown = not self._advanced.isVisibleTo(self._pages)
         self._advanced.setVisible(shown)
         self._advanced_toggle.setText("▾ 高级选项" if shown else "▸ 高级选项")
+        # 内容高度变了：装得下就让窗口跟上，装不下就保持原尺寸由滚动区消化。
+        self._fit_to_content(only_if_fits=True)
+        if shown:
+            # 布局要等一轮事件循环才落位，滚动条最大值也得那之后才准。
+            QTimer.singleShot(0, self._reveal_advanced)
+
+    def _reveal_advanced(self) -> None:
+        """把刚展开的那一段滚进视口。
+
+        窗口装不下时不会长高，新展开的内容就落在视口下方；这里按"块底边超出
+        视口多少"补一次滚动，保证点完就能看到，而不是让用户猜下面还有东西。
+        """
+        try:
+            block = self._advanced
+            visible = block.isVisibleTo(self._pages)
+        except RuntimeError:  # 弹窗已经销毁（定时器晚于 close 触发）
+            return
+        if not visible:
+            return
+        bar = self._scroll.verticalScrollBar()
+        bottom = block.mapTo(self._pages, QPoint(0, block.height())).y()
+        overflow = bottom - (bar.value() + self._scroll.viewport().height())
+        if overflow > 0:
+            bar.setValue(min(bar.maximum(), bar.value() + overflow + 12))
 
     # ── 取值 ──────────────────────────────────────────────
 
@@ -679,7 +783,7 @@ class ModelsPage:
         current_rows = self._card(layout, "当前使用的模型")
         self.active_combo = QComboBox()
         self.active_combo.setObjectName("settingsProvider")
-        # 这一页挂在**恒白**的设置窗里，下拉要用白面变体（玻璃变体在白卡上隐形）。
+        # Use an opaque field template; finish_surface applies the selected palette.
         theme.style_widget(self.active_combo, _styles()._combo_style(light=True))
         self.active_combo.setMinimumWidth(260)
         # 这个下拉**要**接信号：它决定下面列表里哪一行显示「使用中」。
@@ -689,28 +793,31 @@ class ModelsPage:
                           "对话默认使用的模型；也可在输入框下方随时切换")
         self._refresh_active_combo()
 
-        layout.addWidget(_row_label("已接入的模型", size=15))
+        section = _row_label("已接入的模型", size=13)
+        section.setObjectName("settingsSectionTitle")
+        layout.addSpacing(4)
+        section_row = QHBoxLayout()
+        section_row.addWidget(section)
+        section_row.addStretch()
+        section_row.addWidget(ui.button("＋ 添加模型", self._add, "settingsGhost"))
+        layout.addLayout(section_row)
         holder = QFrame()
-        holder.setObjectName("settingsCard")
+        holder.setObjectName("settingsModelList")
         holder_layout = QVBoxLayout(holder)
-        holder_layout.setContentsMargins(16, 12, 16, 12)
+        holder_layout.setContentsMargins(0, 0, 0, 0)
         holder_layout.setSpacing(0)
         self._list_container = QWidget()
         self._list_layout = QVBoxLayout(self._list_container)
         self._list_layout.setContentsMargins(0, 0, 0, 0)
-        self._list_layout.setSpacing(0)
+        self._list_layout.setSpacing(12)
         holder_layout.addWidget(self._list_container)
         layout.addWidget(holder)
 
-        add_row = QHBoxLayout()
-        add_row.addWidget(ui.button("＋ 添加模型", self._add))
-        add_row.addStretch()
-        layout.addLayout(add_row)
-
         note = _row_label(
-            f"保存后写入 {self._config_path}；该文件里的 MCP、功能开关等其它配置保持不变。",
+            "模型配置将在保存后生效。",
             muted=True, size=12, wrap=True,
         )
+        note.setToolTip(f"配置文件：{self._config_path}\n仅更新模型配置，MCP 与其他配置保持不变。")
         layout.addWidget(note)
         layout.addStretch()
 
@@ -733,30 +840,32 @@ class ModelsPage:
             self._list_layout.addWidget(empty)
             return
         for index, provider in enumerate(self._draft):
-            if index:
-                line = QFrame()
-                line.setFixedHeight(1)
-                theme.style_widget(line, "background:#e4e7ea; border:none;")
-                self._list_layout.addWidget(line)
             self._list_layout.addWidget(self._provider_row(index, provider))
 
     def _provider_row(self, index: int, provider: ProviderConfig) -> QWidget:
-        row = QWidget()
+        row = QFrame()
+        row.setObjectName("settingsModelItem")
+        row.setProperty("activeProvider", index == self.active_index())
         outer = QHBoxLayout(row)
-        outer.setContentsMargins(0, 10, 0, 10)
-        outer.setSpacing(12)
+        outer.setContentsMargins(20, 18, 20, 18)
+        outer.setSpacing(16)
+        mark = QLabel((provider.name or provider.model or "M")[0].upper())
+        mark.setObjectName("settingsModelMark")
+        mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        mark.setFixedSize(44, 44)
+        outer.addWidget(mark)
 
         text = QVBoxLayout()
         text.setSpacing(3)
         title = QHBoxLayout()
         title.setSpacing(8)
-        title.addWidget(_row_label(f"{provider.name} · {provider.model}", size=14))
+        title.addWidget(_styles().row_label(f"{provider.name} · {provider.model}", size=14, bold=True, wrap=True))
         if index == self.active_index():
             badge = QLabel("使用中")
             theme.style_widget(
                 badge,
-                "QLabel { background: rgba(158,203,161,190); border-radius: 7px;"
-                " padding: 1px 7px; color: #1d4a22; font-size: 11px; }",
+                "QLabel { background: #edf2ee; border: 1px solid #dbe5de; border-radius: 4px;"
+                " padding: 2px 7px; color: #42624c; font-size: 11px; }",
             )
             title.addWidget(badge)
         title.addStretch()
@@ -773,6 +882,8 @@ class ModelsPage:
         outer.addWidget(_mini("测试", lambda i=index: self._test(i), width=56))
         outer.addWidget(_mini("编辑", lambda i=index: self._edit(i), width=56))
         outer.addWidget(_mini("删除", lambda i=index: self._delete(i), width=56))
+        from .desktop_settings_style import finish_surface
+        finish_surface(row)
         return row
 
     # ── 交互 ──────────────────────────────────────────────

@@ -16,7 +16,7 @@ def run(registry, name, args, timeout=30):
 
 def test_registry_definitions_and_enable_disable(tmp_path):
     registry = new_default_registry(tmp_path)
-    assert [d['name'] for d in registry.definitions()] == ['read_file', 'read_image', 'write_file', 'edit_file', 'bash', 'glob', 'grep']
+    assert [d['name'] for d in registry.definitions()] == ['read_file', 'read_image', 'write_file', 'edit_file', 'bash', 'glob', 'grep', 'ask_user']
     definitions = registry.definitions()
     definitions[0]['input_schema']['properties'].clear()
     assert registry.definitions()[0]['input_schema']['properties']
@@ -24,9 +24,9 @@ def test_registry_definitions_and_enable_disable(tmp_path):
         registry.register(registry.get('read_file'))
     registry.disable('read_file')
     assert run(registry, 'read_file', {'path': 'a'}).code == 'unknown_tool'
-    assert len(registry.definitions()) == 6
-    registry.enable('read_file')
     assert len(registry.definitions()) == 7
+    registry.enable('read_file')
+    assert len(registry.definitions()) == 8
     assert registry.get('write_file').requires_permission
 
 
@@ -144,3 +144,48 @@ def test_registry_exception_and_timeout(tmp_path):
     registry = Registry()
     registry.register(Slow(tmp_path))
     assert run(registry, 'slow', {}, timeout=0.01).code == 'timeout'
+
+
+def test_bash_timeout_budget_is_configurable(tmp_path, monkeypatch):
+    from codepulse.tool import DEFAULT_BASH_TIMEOUT, MAX_BASH_TIMEOUT
+    monkeypatch.delenv('CODEPULSE_BASH_TIMEOUT', raising=False)
+    assert new_default_registry(tmp_path).get('bash').default_timeout == DEFAULT_BASH_TIMEOUT
+    assert new_default_registry(tmp_path, bash_timeout=5).get('bash').default_timeout == 5.0
+    monkeypatch.setenv('CODEPULSE_BASH_TIMEOUT', '7.5')
+    assert new_default_registry(tmp_path).get('bash').default_timeout == 7.5
+    # 环境变量写坏不能拖垮启动，退回内置默认值
+    monkeypatch.setenv('CODEPULSE_BASH_TIMEOUT', 'nonsense')
+    assert new_default_registry(tmp_path).get('bash').default_timeout == DEFAULT_BASH_TIMEOUT
+    # 超上限收敛；外层护栏始终高于内层上限，保证内层先触发
+    bash = new_default_registry(tmp_path, bash_timeout=99_999).get('bash')
+    assert bash.default_timeout == MAX_BASH_TIMEOUT
+    assert bash.timeout > MAX_BASH_TIMEOUT
+
+
+def test_bash_timeout_argument_parsing(tmp_path):
+    registry = new_default_registry(tmp_path)
+    assert registry.get('bash')._limit(None) == registry.get('bash').default_timeout
+    assert registry.get('bash')._limit('') == registry.get('bash').default_timeout
+    assert registry.get('bash')._limit('15') == 15.0
+    assert registry.get('bash')._limit('999999') == registry.get('bash').max_timeout
+    for bad in ('abc', '0', '-3'):
+        assert run(registry, 'bash', {'command': 'echo hi', 'timeout': bad}).code == 'invalid_arguments'
+    # 模型把数值写成 JSON number 也要能用，不能白扔一轮往返
+    result = run(registry, 'bash', {'command': python_command('print("ok")'), 'timeout': 5})
+    assert not result.is_error and 'ok' in json.loads(result.content)['stdout']
+
+
+def test_bash_inner_timeout_kills_process_tree(tmp_path):
+    registry = new_default_registry(tmp_path, bash_timeout=1.5)
+    code = 'import time,pathlib; time.sleep(4); pathlib.Path("late.txt").write_text("bad")'
+
+    async def exercise():
+        result = await registry.execute('bash', {'command': python_command(code)}, timeout=30)
+        assert result.code == 'timeout'
+        payload = json.loads(result.content.splitlines()[0])
+        assert payload['timed_out'] is True and payload['timeout_seconds'] == 1.5
+        # 内层超时同样必须回收进程树，而不是只停止等待
+        await asyncio.sleep(3.5)
+        assert not (tmp_path / 'late.txt').exists(), 'child survived the inner timeout'
+
+    asyncio.run(exercise())

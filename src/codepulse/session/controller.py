@@ -194,8 +194,10 @@ class SessionController:
 
     def create_agent(self, provider, registry, system, *, agent_factory=None, **options):
         from ..agent import Agent
-        return (agent_factory or Agent)(provider, registry, system,
-                                       context_runtime=self.runtime, file_history=self.file_history, **options)
+        agent = (agent_factory or Agent)(provider, registry, system,
+                                        context_runtime=self.runtime, file_history=self.file_history, **options)
+        agent.turn_id = self.turn_id
+        return agent
 
     def close(self):
         if self.writer is not None:

@@ -11,10 +11,11 @@ from codepulse.compact import ContextCompactionError, ContextManager, new_sessio
 from codepulse.compact.layer1 import offload_and_snip
 from codepulse.compact.manager import keep_start
 from codepulse.compact.recovery import build_recovery_attachment
+from codepulse.compact.const import SUMMARY_MAX_RETRIES
 from codepulse.command import parse
 from codepulse.conversation import Conversation
 from codepulse.llm import Message, StreamEnd, TextDelta, ToolCallComplete, ToolResultBlock, ToolUseBlock
-from codepulse.llm.errors import PromptTooLongError
+from codepulse.llm.errors import NetworkError, PromptTooLongError, RateLimitError, ResponseIncompleteError
 from codepulse.llm.validator import resolve_context_window
 from codepulse.tool import new_default_registry
 from codepulse.tui.commands import new_command_registry
@@ -329,3 +330,84 @@ def test_protocol_defaults_and_command_registry():
     assert not registry.lookup("compact").accepts_arguments
     assert registry.lookup("permission").accepts_arguments
     assert registry.lookup("unknown-command") is None
+
+
+# ── 摘要请求的稳定性：输出预算、瞬时重试、截断降级 ──────────────
+
+def test_summary_request_carries_a_real_output_budget(tmp_path):
+    """摘要必须把输出预算真的下发下去。
+
+    回归点：SUMMARY_OUTPUT_RESERVE 此前只用来扣减输入，摘要请求吃 provider 的
+    max_output_tokens（默认 4096）；长历史写不完就被截断，而 openai-compat 遇到
+    length 是直接抛异常，连续三次就把整个会话的自动压缩停掉。
+    """
+    provider = ScriptProvider([SUMMARY])
+    manager = ContextManager(provider, new_session_runtime(tmp_path))
+    asyncio.run(manager.request_summary([Message("user", "task")]))
+    assert provider.requests[0].max_output_tokens == manager.summary_output_budget
+    assert manager.summary_output_budget > 4096
+
+
+def test_summary_budget_shrinks_with_a_small_window(tmp_path):
+    """小窗口模型不能收到超过窗口的输出预算。"""
+    manager = ContextManager(ScriptProvider([SUMMARY]), new_session_runtime(tmp_path), context_window=8_000)
+    assert manager.summary_output_budget == 2_000
+
+
+def test_transient_errors_are_retried_before_counting_a_failure(tmp_path, monkeypatch):
+    """限流 / 网络抖动在内部退避重试：三次抖动不该停掉整个会话的自动压缩。"""
+    monkeypatch.setattr("codepulse.compact.manager.SUMMARY_RETRY_MAX_DELAY", 0.01)
+    provider = ScriptProvider([[RateLimitError("429", 0.01)], [NetworkError("reset")], SUMMARY])
+    runtime = new_session_runtime(tmp_path)
+    manager = ContextManager(provider, runtime)
+    asyncio.run(manager.request_summary([Message("user", "task")]))
+    assert len(provider.requests) == 3
+    assert runtime.auto_compact.consecutive_failures == 0
+
+
+def test_transient_exhaustion_counts_as_exactly_one_failure(tmp_path):
+    provider = ScriptProvider([[RateLimitError("429", 0.01)]] * (SUMMARY_MAX_RETRIES + 1))
+    runtime = new_session_runtime(tmp_path)
+    conv = Conversation([Message("user", "task")])
+    with pytest.raises(ContextCompactionError):
+        asyncio.run(ContextManager(provider, runtime).acompact(conv, [], reason="auto"))
+    assert len(provider.requests) == SUMMARY_MAX_RETRIES + 1
+    assert runtime.auto_compact.consecutive_failures == 1
+
+
+def test_truncated_summary_shrinks_the_input_instead_of_failing(tmp_path):
+    """输出被截断时缩小输入重试：同样的输入再试只会再截断一次。"""
+    provider = ScriptProvider([[ResponseIncompleteError("length")], SUMMARY])
+    messages = [Message("user", f"turn-{i}") for i in range(6)]
+    asyncio.run(ContextManager(provider, new_session_runtime(tmp_path)).request_summary(messages))
+    assert [request.messages[0].content.count("turn-") for request in provider.requests] == [6, 5]
+
+
+def test_truncated_summary_reports_the_real_cause(tmp_path):
+    provider = ScriptProvider([[ResponseIncompleteError("length")]] * 8)
+    messages = [Message("user", f"turn-{i}") for i in range(6)]
+    with pytest.raises(ContextCompactionError, match="截断"):
+        asyncio.run(ContextManager(provider, new_session_runtime(tmp_path)).request_summary(messages))
+
+
+def test_auto_path_counts_a_refused_compaction_toward_the_fuse(tmp_path):
+    """「压了反而更大」是确定性失败。
+
+    同样的输入下一轮还会得到同样的结论，不计数就会每轮白跑一次摘要——那是全应用
+    最贵的一次请求——而且永不停止。手动路径仍不计数（由调用方直接看到原因）。
+    """
+    provider = ScriptProvider([SUMMARY] * 4)
+    runtime = new_session_runtime(tmp_path)
+    manager = ContextManager(provider, runtime)
+    conv = Conversation([Message("user", "hi"), Message("assistant", "ok")])
+    conv.update_usage(90_000)  # 越过自动阈值，但历史短到 keep_start() 退化成 0
+
+    async def run():
+        for _ in range(3):
+            _, _, changed = await manager.aprepare(conv, [])
+            assert not changed
+            assert "不小于原上下文" in manager.last_error
+
+    asyncio.run(run())
+    assert len(provider.requests) == 3
+    assert runtime.auto_compact.tripped()

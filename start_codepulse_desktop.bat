@@ -1,7 +1,12 @@
 @echo off
-rem 双击 .bat 时 Windows 必须先分配一个 cmd 控制台窗口，因此会有一次黑窗口闪过。
-rem 想去掉它，请用桌面快捷方式（直调 pythonw.exe，不经 cmd），
-rem 或自行运行：.venv\Scripts\pythonw.exe scripts\launch_desktop.py
+rem Desktop launcher -- double-click to run. Windows must allocate a console
+rem window for a .bat, so a black window flashes briefly. To avoid it, use the
+rem desktop shortcut (which calls pythonw.exe directly, no cmd), or run:
+rem     .venv\Scripts\pythonw.exe scripts\launch_desktop.py
+rem
+rem Keep this file ASCII-only: cmd.exe re-reads a batch file while the code
+rem page is changing and mis-splits multi-byte lines -- with Chinese comments
+rem here a chopped-off fragment got executed as a command on every launch.
 chcp 65001 >nul
 cd /d "%~dp0"
 start "CodePulse" "%~dp0.venv\Scripts\pythonw.exe" "%~dp0scripts\launch_desktop.py"

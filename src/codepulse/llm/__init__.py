@@ -169,6 +169,8 @@ class StreamEnd:
     cache_write: int = 0
     response_items: list[dict[str, Any]] = field(default_factory=list)
     input_includes_cache: bool = False
+    response_id: str = ''
+    response_model: str = ''
 
 
 # Union 别名：消费端 isinstance(event, Xxx) 分派，配合类型窄化直接访问字段
@@ -199,6 +201,12 @@ class Request:
     tools: list[dict[str, Any]] = field(default_factory=list)
     system: System = field(default_factory=System)
     reminder: str = ""
+    # 单次请求的输出预算覆盖；None 表示沿用 provider 配置（默认 4096）。
+    # 目前只有压缩摘要用：它必须一次写完整，被输出上限截断时协议层会直接抛
+    # ResponseIncompleteError，靠 provider 默认预算撑不住长历史。
+    max_output_tokens: int | None = None
+    # Local-only diagnostics callback; serializers never send it to a provider.
+    audit: Any = field(default=None, repr=False, compare=False)
 
 
 def normalize_request(

@@ -1,0 +1,54 @@
+"""A non-blocking, structured request for genuinely missing user information."""
+from __future__ import annotations
+
+import json
+
+from .base import Result
+
+
+class AskUser:
+    name = 'ask_user'
+    description = ('仅当缺失信息阻止下一步且无法从用户原文、上下文或可用只读查询中确定时使用。'
+                   '需要说明缺失项及原因；不要因同音、相近拼写或名称相似而制造歧义。'
+                   '选项 value 使用对象的准确原名，label 可补充行政区/路径等信息；'
+                   '真正同名对象允许相同 value。调用后本轮暂停等待用户回复；不能用于绕过操作审批。')
+    parameters = {
+        'type': 'object', 'additionalProperties': False,
+        'properties': {
+            'question': {'type': 'string', 'description': '给用户的简短问题'},
+            'missing_information': {'type': 'string', 'description': '具体缺少哪个必要信息'},
+            'reason': {'type': 'string', 'description': '为何会影响下一步，已有上下文/查询为何无法确定'},
+            'options': {'type': 'array', 'maxItems': 8, 'items': {
+                'type': 'object', 'additionalProperties': False,
+                'properties': {'label': {'type': 'string'}, 'value': {'type': 'string'}},
+                'required': ['label', 'value']}},
+        }, 'required': ['question', 'missing_information', 'reason'],
+    }
+    read_only = True
+    requires_permission = False
+    is_system = True
+
+    async def execute(self, args):
+        from ..agent.context import current_caller
+        from ..agent.decision import Clarification
+        try:
+            if isinstance(args, str):
+                args = json.loads(args)
+            clarification = Clarification.parse(args)
+        except (ValueError, TypeError) as exc:
+            return Result(str(exc), True, 'invalid_arguments')
+        caller = current_caller()
+        if caller is None:
+            return Result('追问工具必须从 Agent 回合调用', True, 'missing_context')
+        agent, conversation = caller
+        if agent.is_subagent:
+            return Result('协作成员应把缺失信息报告给主 Agent，不能直接打断用户', True, 'subagent_clarification')
+        provided = clarification.redundant_value(agent._last_user_text(conversation))
+        if provided is not None:
+            # This is evidence of a mention, not an automatic consent/selection.
+            return Result(json.dumps({'status': 'information_present', 'mentioned_value': provided,
+                                      'message': '用户原文已经提及此准确名称；结合否定、比较等语义重新检查，不要以同音或相近名称要求重复确认。'},
+                                     ensure_ascii=False), True, 'redundant_clarification')
+        agent.pending_clarification = clarification
+        return Result(json.dumps({'status': 'needs_input', 'missing_information': clarification.missing_information},
+                                 ensure_ascii=False), False, 'needs_input')

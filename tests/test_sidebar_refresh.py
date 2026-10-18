@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QApplication
 
 from codepulse import desktop_glass
 from codepulse import desktop_navigation as navigation
+from codepulse import sessions as session_store
 from codepulse.conversation import Conversation
 from codepulse.desktop_popup import CARD_GAP
 from codepulse.sessions import rename_session, save_session
@@ -27,6 +28,9 @@ def qapp():
 def client(qapp, monkeypatch, tmp_path):
     monkeypatch.setattr(desktop_glass, "load", lambda _: SimpleNamespace(
         providers=[SimpleNamespace(name="local", model="test-model")]))
+    # 预置档案要写进桌面端的作用域（`sessions/desktop/`）：会话记录按客户端分域后，
+    # 按默认（终端）作用域写下的会话，桌面端列表里不会出现。
+    session_store.set_client(session_store.CLIENT_DESKTOP)
     for index in range(24):
         conversation = Conversation()
         conversation.add_user(f"问题 {index}")

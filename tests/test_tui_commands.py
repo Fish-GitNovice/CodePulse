@@ -12,6 +12,8 @@ from codepulse.tool import new_default_registry
 from codepulse.tui.app import InputArea, CodePulseApp
 from codepulse.tui.settings import HelpScreen
 
+from tui_wait import settle
+
 
 class OfflineProvider:
     name = model = "offline"
@@ -118,7 +120,7 @@ def test_completion_keyboard_navigation_esc_tab_unknown_and_multiline(monkeypatc
             await pilot.press("tab")
             await pilot.pause()
             assert not input_area.text and not app.completion.active
-            assert "Directory" in app.export_screenshot()
+            assert await settle(pilot, lambda: "Directory" in app.export_screenshot())
             input_area.load_text("/s")
             await pilot.pause()
             await pilot.press("escape")
@@ -130,7 +132,7 @@ def test_completion_keyboard_navigation_esc_tab_unknown_and_multiline(monkeypatc
             assert not app.completion.active and input_area.text == "/foobar"
             await pilot.press("enter")
             await pilot.pause()
-            assert "未知命令" in app.export_screenshot()
+            assert await settle(pilot, lambda: "未知命令" in app.export_screenshot())
             input_area.load_text("/help\nextra")
             await pilot.pause()
             assert not app.completion.active
@@ -144,7 +146,7 @@ def test_completion_keyboard_navigation_esc_tab_unknown_and_multiline(monkeypatc
             assert not app.completion.active
             # Uppercase aliases and raw argument tails use the dispatcher.
             await submit(app, pilot, "/?")
-            assert "review" in app.export_screenshot()
+            assert await settle(pilot, lambda: "review" in app.export_screenshot())
     asyncio.run(check())
 
 
@@ -156,6 +158,9 @@ def test_busy_local_commands_read_only_and_mutations_rejected(monkeypatch, tmp_p
             await submit(app, pilot, "held request")
             task = app.stream_task
             assert task is not None
+            # 首轮请求要等 Agent 的 gather_environment（git status 子进程）跑完
+            # 才会到达 provider；固定次数的 pause 在这台机器上快不过它。
+            assert await settle(pilot, lambda: len(provider.requests) == 1), "首轮请求没有到达 provider"
             original = app.conversation.messages()
             old_id = app.session_id
             for command in ("/help", "/status", "/memory", "/permission", "/session"):
@@ -168,8 +173,7 @@ def test_busy_local_commands_read_only_and_mutations_rejected(monkeypatch, tmp_p
             assert app.conversation.messages() == original
             assert "请等待当前任务完成" in app.export_screenshot()
             provider.release.set()
-            await pilot.pause()
-            assert app.stream_task is None
+            assert await settle(pilot, lambda: app.stream_task is None), "这一轮没有收尾"
     asyncio.run(check())
 
 

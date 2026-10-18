@@ -1,0 +1,491 @@
+"""Real embedded workspace interactions, local files and stale background results."""
+from pathlib import Path
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QThreadPool
+from PySide6.QtGui import QColor, QImage
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+from codepulse import desktop_glass
+from codepulse import desktop_theme as theme
+from codepulse.desktop_workspace_data import read_preview, search_files, session_changes
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    app = QApplication.instance() or QApplication([])
+    app.setStyle("Fusion")
+    app.setQuitOnLastWindowClosed(False)
+    return app
+
+
+@pytest.fixture
+def window(qapp, monkeypatch, tmp_path):
+    providers = [SimpleNamespace(name="local", model="offline", context_window=200_000)]
+    monkeypatch.setattr(desktop_glass, "load", lambda _path: SimpleNamespace(providers=providers))
+    client = desktop_glass.SilverDesktopApp(tmp_path)
+    client.user_config_path = tmp_path / "user-config.yaml"
+    client.show()
+    qapp.processEvents()
+    yield client
+    client.close()
+    QThreadPool.globalInstance().waitForDone(3000)
+    client.deleteLater()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    qapp.processEvents()
+
+
+def wait_until(predicate, timeout=4):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        QApplication.processEvents()
+        if predicate():
+            return
+        QTest.qWait(10)
+    assert predicate(), "background workspace operation did not finish"
+
+
+def picture(path, color="blue"):
+    image = QImage(640, 360, QImage.Format.Format_ARGB32)
+    image.fill(QColor(color))
+    assert image.save(str(path))
+
+
+@pytest.mark.parametrize("width", [940, 1280, 1920, 3200])
+def test_workspace_is_embedded_and_chat_remains_usable(window, width):
+    window.resize(width, 820)
+    workspace = window.file_workspace
+    assert workspace.isHidden() and not workspace.poll_timer.isActive()
+    assert workspace._root is None
+    workspace.toggle_button.click()
+    QApplication.processEvents()
+    window._layout_stage()
+    assert workspace.isVisible() and not workspace.isWindow()
+    assert window.workspace_splitter.widget(0) is window.workspace_column
+    assert window.workspace_splitter.widget(1) is workspace
+    chat_right = window.workspace_column.mapTo(window, QPoint(window.workspace_column.width(), 0)).x()
+    workspace_left = workspace.mapTo(window, QPoint()).x()
+    assert chat_right == workspace_left
+    assert workspace_left + workspace.width() <= window.width()
+    assert window.stage.width() >= 380
+    assert workspace.width() <= 720
+    assert workspace.width() <= window.workspace_column.width()
+    window.workspace_splitter.moveSplitter(-100000, 1)
+    QApplication.processEvents()
+    assert workspace.width() <= 720
+    assert workspace.width() <= window.workspace_column.width()
+    assert window.stage.width() >= 380
+    assert window.input.isVisible() and window.send_button.isVisible()
+    assert window.composer.mapTo(window.stage, QPoint()).x() >= 0
+    assert window.composer.mapTo(window.stage, QPoint(window.composer.width(), 0)).x() <= window.stage.width()
+    workspace.toggle_button.click()
+    QApplication.processEvents()
+    assert workspace.isHidden() and not workspace.poll_timer.isActive()
+    assert window.workspace_column.width() == window.workspace_splitter.width()
+
+
+def test_closing_the_workspace_collapses_the_column_in_the_same_call(window):
+    """收起面板必须当场收拢，不能留下"面板已隐藏、会话列还没铺开"的中间帧。
+
+    旧实现里 `reflow()` 遇到隐藏的面板直接 return，把收拢交给 QSplitter 的
+    延迟重算。于是关闭后会先出现一帧"面板没了、会话列还是原宽"的状态：腾出来
+    的那条竖带没人绘制，直接露出窗口背景，表现为关闭面板时的闪烁。这里刻意
+    不调 processEvents，断言收拢在 `set_open(False)` 返回前就已经完成。
+    """
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    QApplication.processEvents()
+    assert workspace.isVisible()
+    opened_width = workspace.width()
+
+    workspace.set_open(False)
+    assert workspace.isHidden()
+    assert window.workspace_splitter.sizes()[1] == 0
+    assert window.workspace_column.width() == window.workspace_splitter.width()
+    assert window.main_panel.width() == window.workspace_splitter.width()
+    # 输入卡片也要在同一帧里按新宽度重新居中，否则会先画一帧旧位置再跳过去。
+    left = window.composer.mapTo(window.stage, QPoint(0, 0)).x()
+    right = window.composer.mapTo(window.stage, QPoint(window.composer.width(), 0)).x()
+    assert abs((left + right) - window.stage.width()) <= 2
+
+    # 收拢不能吃掉记住的宽度：再打开时按原宽度还原。
+    workspace.set_open(True)
+    QApplication.processEvents()
+    assert workspace.isVisible()
+    assert workspace.width() == opened_width
+
+
+def test_nested_search_tabs_read_only_and_file_refresh(window):
+    nested = window.project / "nested" / "deeper"
+    nested.mkdir(parents=True)
+    first = nested / "same.py"
+    first.write_text("print('first')\n", encoding="utf-8")
+    second = window.project / "same.py"
+    second.write_text("print('second')\n", encoding="utf-8")
+    workspace = window.file_workspace
+    workspace.toggle_button.click()
+    workspace.search.setText("deeper/same")
+    wait_until(lambda: workspace.results.count() == 1)
+    item = workspace.results.item(0)
+    assert item.text() == "nested/deeper/same.py"
+    workspace.results.itemClicked.emit(item)
+    wait_until(lambda: workspace.pages.currentWidget() is workspace.text)
+    assert workspace.text.toPlainText() == "print('first')\n"
+    assert workspace.text.isReadOnly()
+    workspace.open_file(second)
+    wait_until(lambda: workspace.text.toPlainText() == "print('second')\n")
+    assert workspace.tabs.count() == 3
+    assert workspace.tabs.tabToolTip(1) != workspace.tabs.tabToolTip(2)
+    workspace.tabs.setCurrentIndex(1)
+    wait_until(lambda: workspace.text.toPlainText() == "print('first')\n")
+    first.write_text("updated from disk\n", encoding="utf-8")
+    workspace.sync_context()
+    wait_until(lambda: workspace.text.toPlainText() == "updated from disk\n")
+    workspace.close_tab(1)
+    wait_until(lambda: workspace.text.toPlainText() == "print('second')\n")
+    assert first.read_text(encoding="utf-8") == "updated from disk\n"
+
+
+def test_images_zoom_navigation_and_save_without_attaching(window, monkeypatch):
+    first, second = window.project / "a.png", window.project / "b.png"
+    picture(first)
+    picture(second, "red")
+    workspace = window.file_workspace
+    workspace.open_file(first)
+    wait_until(lambda: workspace._preview_kind == "image" and len(workspace.neighbors) == 2)
+    assert workspace.pages.currentWidget() is workspace.image_scroll
+    initial = workspace.canvas.target.width()
+    workspace.zoom_in.click()
+    assert workspace.canvas.target.width() > initial
+    workspace.fit_button.click()
+    assert not workspace.fit and workspace.zoom == 100
+    assert workspace.canvas.target.width() == 640
+    workspace.next.click()
+    wait_until(lambda: workspace._preview_kind == "image" and workspace.active_path == second)
+    target = window.project / "copy.png"
+    monkeypatch.setattr(desktop_glass.QFileDialog, "getSaveFileName", lambda *a, **kw: (str(target), ""))
+    workspace.save_button.click()
+    assert target.read_bytes() == second.read_bytes()
+    assert not window._attached_files and not window._attached_images
+
+
+def test_real_session_changes_refresh_after_edit_and_rewind(window):
+    path = window.project / "demo.txt"
+    path.write_text("base\n", encoding="utf-8")
+    history = window.file_history
+    history.make_snapshot([], "first")
+    history.track_edit("demo.txt")
+    path.write_text("base\nadded\n", encoding="utf-8")
+    workspace = window.file_workspace
+    workspace.toggle_button.click()
+    workspace.tabs.tabBarClicked.emit(0)
+    wait_until(lambda: len(workspace.change_rows) == 1)
+    assert workspace.change_rows[0][:3] == ("demo.txt", 1, 0)
+    assert "+added" in workspace.diff.toPlainText()
+    history.rewind(0)
+    workspace.refresh()
+    wait_until(lambda: not workspace.change_rows)
+    assert workspace.diff.toPlainText() == ""
+
+
+def test_project_switch_discards_slow_preview(window, monkeypatch):
+    import codepulse.desktop_workspace as module
+    original = module.read_preview
+    entered, release = threading.Event(), threading.Event()
+
+    def slow(path, cancel):
+        entered.set()
+        release.wait(3)
+        return original(path, cancel)
+
+    first = window.project / "private.txt"
+    first.write_text("old project", encoding="utf-8")
+    monkeypatch.setattr(module, "read_preview", slow)
+    workspace = window.file_workspace
+    workspace.open_file(first)
+    wait_until(entered.is_set)
+    other = window.project / "other"
+    other.mkdir()
+    try:
+        window._set_project(other, opened=True)
+        workspace.sync_context()
+    finally:
+        release.set()
+    wait_until(lambda: not workspace._pending("preview"))
+    assert workspace._root == other.resolve()
+    assert workspace.active_path is None and workspace.tabs.count() == 1
+    assert workspace.pages.currentWidget() is workspace.empty
+    assert "old project" not in workspace.text.toPlainText()
+
+
+def test_workspace_width_and_open_preferences_restore(window):
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    window.resize(1920, 900)
+    QApplication.processEvents()
+    window.workspace_splitter.moveSplitter(700, 1)
+    preferred = window.workspace_splitter.preferred_width
+    window._settings.setValue("workspace/theme", "light" if theme.is_dark() else "dark")
+    window._settings.sync()
+    reopened = desktop_glass.SilverDesktopApp(window.project)
+    reopened.user_config_path = window.user_config_path
+    try:
+        reopened.show()
+        QApplication.processEvents()
+        assert reopened.file_workspace.isVisible()
+        assert reopened.file_workspace.dark == theme.is_dark()
+        assert reopened.workspace_splitter.preferred_width == preferred
+        reopened.resize(940, 820)
+        QApplication.processEvents()
+        assert reopened.workspace_splitter.preferred_width == preferred
+        reopened.file_workspace.toggle_button.click()
+        assert reopened.file_workspace.isHidden()
+    finally:
+        reopened.close()
+        reopened.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def test_workspace_follows_app_theme_while_open_and_hidden(window):
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    for chosen in ("light", "dark", "light"):
+        window.apply_theme(chosen)
+        assert workspace.dark == (chosen == "dark")
+        assert workspace.canvas.dark == workspace.dark
+        assert workspace.diff_highlighter.dark == workspace.dark
+        assert ("#eeedfa" if workspace.dark else "#222633") in workspace.styleSheet()
+    workspace.set_open(False)
+    window.apply_theme("dark")
+    workspace.set_open(True)
+    assert workspace.dark
+    assert not hasattr(workspace, "theme_button")
+    assert not [button for button in workspace.findChildren(desktop_glass.QPushButton)
+                if button.accessibleName() == "切换工作区明暗主题"]
+
+
+@pytest.mark.parametrize("appearance", ["light", "dark"])
+@pytest.mark.parametrize("width", [940, 1920])
+def test_workspace_toggle_is_at_the_right_end_of_the_execution_row(window, width, appearance):
+    window.resize(width, 820)
+    window.apply_theme(appearance)
+    QApplication.processEvents()
+    toggle = window.file_workspace.toggle_button
+    execution = window.reference_chrome.execution
+    assert toggle.isVisible() and toggle.parentWidget() is execution
+    assert window.topbar.layout().indexOf(toggle) == -1
+    assert 0 <= toggle.y() and toggle.y() + toggle.height() <= execution.height()
+    assert execution.width() - 18 <= toggle.x() + toggle.width() <= execution.width()
+    toggle.click()
+    QApplication.processEvents()
+    assert window.file_workspace.isVisible()
+    assert toggle.parentWidget() is execution
+
+
+def test_settings_hides_workspace_then_restores_it(window):
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    window._open_settings_now()
+    QApplication.processEvents()
+    assert workspace.isHidden() and not workspace.poll_timer.isActive()
+    assert workspace.toggle_button.isChecked()
+    window._settings_dialog.reject()
+    QApplication.processEvents()
+    assert workspace.isVisible() and workspace.poll_timer.isActive()
+
+
+def test_read_errors_truncation_and_search_ignore_dependencies(window):
+    path = window.project / "binary.bin"
+    path.write_bytes(b"hello\x00world")
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_until(lambda: "二进制" in workspace.empty.text())
+    assert workspace.pages.currentWidget() is workspace.empty
+    path.unlink()
+    workspace.refresh()
+    wait_until(lambda: "二进制" not in workspace.empty.text() and "正在读取" not in workspace.empty.text())
+    large = window.project / "large.txt"
+    large.write_text("x" * 2_000_001, encoding="utf-8")
+    result = read_preview(large, threading.Event())
+    assert result["truncated"] and len(result["text"]) == 2_000_000
+    deps = window.project / "node_modules"
+    deps.mkdir()
+    (deps / "needle.txt").write_text("ignore", encoding="utf-8")
+    (window.project / "needle.txt").write_text("found", encoding="utf-8")
+    found, _ = search_files(window.project, "needle", threading.Event())
+    assert found == [window.project / "needle.txt"]
+
+
+def test_file_tree_opens_real_file(window):
+    path = window.project / "click.txt"
+    path.write_text("opened from tree", encoding="utf-8")
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    wait_until(lambda: workspace.file_model.index(str(path)).isValid())
+    workspace.tree.clicked.emit(workspace.file_model.index(str(path)))
+    wait_until(lambda: workspace.text.toPlainText() == "opened from tree")
+
+
+def test_quick_close_reopen_and_keyboard_toggle(window):
+    path = window.project / "readme.md"
+    path.write_text("# Preview", encoding="utf-8")
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    workspace.set_open(False)
+    workspace.set_open(True)
+    wait_until(lambda: workspace.pages.currentWidget() is workspace.text)
+    window.activateWindow()
+    window.setFocus()
+    QTest.keyClick(window, Qt.Key.Key_B, Qt.KeyboardModifier.ControlModifier)
+    QApplication.processEvents()
+    assert workspace.isHidden()
+    QTest.keyClick(window, Qt.Key.Key_B, Qt.KeyboardModifier.ControlModifier)
+    QApplication.processEvents()
+    assert workspace.isVisible()
+
+
+def test_unchanged_diff_is_reused_and_disk_edits_invalidate_it(window, monkeypatch):
+    import codepulse.desktop_workspace_data as module
+    path = window.project / "counts.txt"
+    path.write_text("before\n", encoding="utf-8")
+    history = window.file_history
+    history.make_snapshot([], "start")
+    history.track_edit("counts.txt")
+    path.write_text("++plus\n--minus\n", encoding="utf-8")
+    cache = {}
+    context = (window.project, window.context_runtime.session_id, threading.Event())
+    first, omitted = session_changes(*context, cache)
+    assert first[0][1:3] == (2, 1) and omitted == 0
+    original = module.difflib.unified_diff
+    monkeypatch.setattr(module.difflib, "unified_diff", lambda *a, **kw: pytest.fail("unchanged file diff was recalculated"))
+    assert session_changes(*context, cache) == (first, 0)
+    monkeypatch.setattr(module.difflib, "unified_diff", original)
+    path.write_text("before\n", encoding="utf-8")
+    assert session_changes(*context, cache) == ([], 0)
+
+
+def test_cancelled_search_restarts_after_reopening(window, monkeypatch):
+    import codepulse.desktop_workspace as module
+    original = module.search_files
+    entered, release = threading.Event(), threading.Event()
+    (window.project / "target.py").write_text("pass", encoding="utf-8")
+
+    def slow(root, query, cancel):
+        entered.set()
+        release.wait(3)
+        return original(root, query, cancel)
+
+    monkeypatch.setattr(module, "search_files", slow)
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.search.setText("target.py")
+    wait_until(entered.is_set)
+    workspace.set_open(False)
+    release.set()
+    workspace.set_open(True)
+    wait_until(lambda: workspace.results.count() == 1)
+    assert workspace.results.item(0).text() == "target.py"
+
+
+def test_switching_sessions_clears_the_previous_sessions_changes(window):
+    path = window.project / "session.txt"
+    path.write_text("before\n", encoding="utf-8")
+    history = window.file_history
+    history.make_snapshot([], "first")
+    history.track_edit("session.txt")
+    path.write_text("after\n", encoding="utf-8")
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    wait_until(lambda: len(workspace.change_rows) == 1)
+    window.new_chat()
+    assert not workspace.change_rows and workspace.diff.toPlainText() == ""
+    wait_until(lambda: not workspace._pending("changes"))
+    assert not workspace.change_rows
+
+
+def test_new_workspace_starts_in_file_preview_and_changes_remain_accessible(window):
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    assert workspace.pages.currentWidget() is workspace.empty
+    assert workspace.viewer_name.text() == "文件预览"
+    workspace.tabs.tabBarClicked.emit(0)
+    assert workspace.pages.currentWidget() is workspace.changes_page
+    assert workspace.viewer_name.text() == "工作区变更"
+
+
+@pytest.mark.parametrize("dpr", [1.0, 1.25, 1.5, 2.0])
+@pytest.mark.parametrize("kind", ["folder", "workspace", "refresh", "search", "image"])
+def test_workspace_icons_keep_all_edges_at_high_dpi(qapp, kind, dpr):
+    from codepulse.desktop_workspace import icon
+
+    rendered = icon(kind, "#ffffff", dpr).pixmap(QSize(18, 18), dpr).toImage()
+    assert not rendered.isNull()
+    points = [(x, y) for x in range(rendered.width()) for y in range(rendered.height())
+              if rendered.pixelColor(x, y).alpha() > 32]
+    assert points
+    assert all(0 < x < rendered.width() - 1 and 0 < y < rendered.height() - 1 for x, y in points)
+
+
+def test_workspace_has_one_collapse_entry_and_a_separate_directory_toggle(window):
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    assert workspace.toggle_button.parentWidget() is window.reference_chrome.execution
+    assert not [button for button in workspace.findChildren(desktop_glass.QPushButton)
+                if button.property("workspaceIcon") == "workspace"]
+    assert workspace.explorer_button.accessibleName() == "显示 / 隐藏项目目录"
+    workspace.toggle_button.click()
+    assert workspace.isHidden()
+
+
+def test_remembered_image_reopens_with_selected_tree_path(window):
+    folder = window.project / "images" / "screenshots"
+    folder.mkdir(parents=True)
+    path = folder / "preview.png"
+    picture(path)
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_until(lambda: workspace._preview_kind == "image")
+    assert "640 × 360" in workspace.metadata.text()
+    assert workspace.metadata.parentWidget() is workspace.viewer_bar
+    window._settings.sync()
+    reopened = desktop_glass.SilverDesktopApp(window.project)
+    reopened.user_config_path = window.user_config_path
+    try:
+        reopened.show()
+        current = reopened.file_workspace
+        wait_until(lambda: current._preview_kind == "image")
+        assert current.active_path == path
+        assert current.tabs.currentIndex() == 1
+        wait_until(lambda: current.file_model.filePath(current.tree.currentIndex()) == path.as_posix())
+        assert current.tree.isExpanded(current.file_model.index(str(folder)))
+        assert current.pages.currentWidget() is current.image_scroll
+        assert not current.tabs.drawBase()
+    finally:
+        reopened.close()
+        QThreadPool.globalInstance().waitForDone(3000)
+        reopened.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def test_preview_is_remembered_separately_for_each_project(window):
+    first_root = window.project
+    first = first_root / "one.txt"
+    first.write_text("first project", encoding="utf-8")
+    second_root = first_root / "other-project"
+    second_root.mkdir()
+    second = second_root / "two.txt"
+    second.write_text("second project", encoding="utf-8")
+    workspace = window.file_workspace
+    workspace.open_file(first)
+    wait_until(lambda: workspace.text.toPlainText() == "first project")
+    window._set_project(second_root, opened=True)
+    workspace.open_file(second)
+    wait_until(lambda: workspace.text.toPlainText() == "second project")
+    window._set_project(first_root, opened=True)
+    wait_until(lambda: workspace.text.toPlainText() == "first project")
+    assert workspace.active_path == first
+    assert workspace.tabs.count() == 2

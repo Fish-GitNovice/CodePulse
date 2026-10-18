@@ -166,15 +166,15 @@ def test_the_activity_summary_respects_the_show_elapsed_setting(window):
 
     activity = window.transcript.messages[-1].activity
     assert activity is not None
-    assert activity.summary_toggle.text().startswith("用时 "), activity.summary_toggle.text()
-    assert "1次操作" in activity.summary_toggle.text()
+    assert activity.summary_toggle.text().startswith("已处理 "), activity.summary_toggle.text()
+    assert "1次操作" in activity.summary_toggle.toolTip()
 
     window.preferences = replace(window.preferences, show_elapsed=False)
     window._restore_preferences()
     QApplication.processEvents()
 
     text = activity.summary_toggle.text()
-    assert not text.startswith("用时 "), f"关掉「显示耗时」还在显示用时：{text}"
+    assert not text.startswith("已处理 "), f"关掉「显示耗时」还在显示用时：{text}"
     assert "1次操作" in text, f"关掉耗时后操作计数不能一起丢：{text}"
     # 展开过程区的入口必须留着，否则这一轮的工具记录就点不开了。
     assert text.strip(), "摘要行不能变成空按钮"

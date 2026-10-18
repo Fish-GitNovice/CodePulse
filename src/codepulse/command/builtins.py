@@ -1,4 +1,5 @@
 """The course commands; handlers depend exclusively on the UI protocol."""
+from ..permission.settings import MODE_DESCRIPTIONS, MODE_LABELS, PERMISSION_MODES
 from ..prompt import EXECUTE_DIRECTIVE
 from .builtin_agent import handle_agents, handle_task, handle_tasks
 from .builtin_hook import handle_hooks
@@ -26,8 +27,16 @@ async def memory(ui: UI, arguments: str = "") -> None:
 async def permission(ui: UI, arguments: str = "") -> None:
     if arguments:
         ui.extension("permission", arguments)
-    else:
-        ui.println(ui.mode())
+        return
+    # 无参数：把四个档位连同解释摆出来（转录里的列表，不是弹层）——
+    # 具体切换走 Shift+Tab 或 /permission mode <名称>，与 /model 的面板是两种交互。
+    current = ui.mode()
+    lines = [f"当前权限模式：{MODE_LABELS.get(current, current)}（{current}）"]
+    for mode in PERMISSION_MODES:
+        marker = "●" if mode == current else "○"
+        lines.append(f"  {marker} {MODE_LABELS[mode]}（{mode}）：{MODE_DESCRIPTIONS[mode]}")
+    lines.append("切换：Shift+Tab 循环切换；/permission mode <名称> 直接切换；/permission reload 重新读取规则。")
+    ui.println("\n".join(lines))
 
 
 async def session(ui: UI, arguments: str = "") -> None:

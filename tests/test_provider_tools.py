@@ -124,6 +124,21 @@ def test_no_reasoning_param_when_thinking_off():
     asyncio.run(check())
 
 
+def test_summary_does_not_overwrite_explicit_reasoning_effort():
+    async def check():
+        response = SimpleNamespace(usage=None, output=[], id='response-a', model='reported-model')
+        cfg = ProviderConfig('test', 'openai', 'test-key', 'gpt-test', thinking=True,
+                             params={'reasoning': {'effort': 'high'}})
+        provider = OpenAIProvider(cfg)
+        responses = FakeResponses(FakeStream([event('response.completed', response=response)]))
+        provider._client = SimpleNamespace(responses=responses)
+        events = [item async for item in provider.stream(Conversation())]
+        assert responses.kwargs['reasoning'] == {'effort': 'high', 'summary': 'auto'}
+        assert cfg.params == {'reasoning': {'effort': 'high'}}
+        assert events[-1].response_model == 'reported-model' and events[-1].response_id == 'response-a'
+    asyncio.run(check())
+
+
 def test_responses_stream_without_completed_is_rejected():
     asyncio.run(_test_responses_stream_without_completed_is_rejected())
 

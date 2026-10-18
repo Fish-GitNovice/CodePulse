@@ -57,6 +57,31 @@ def assert_composer_visible(window):
     assert window.send_button.isVisible()
 
 
+@pytest.mark.parametrize("width", [940, 1280, 1920])
+@pytest.mark.parametrize("theme_name", ["light", "dark"])
+def test_removed_summary_stays_absent_with_saved_pin(window, width, theme_name):
+    window._settings.setValue("summary/pinned", True)
+    window._settings.sync()
+    reopened = desktop_glass.SilverDesktopApp(window.project)
+    reopened.user_config_path = window.user_config_path
+    try:
+        reopened.resize(width, 820)
+        reopened.show()
+        reopened.apply_theme(theme_name)
+        QApplication.processEvents()
+        reopened._layout_stage()
+        assert reopened.findChild(desktop_glass.QWidget, "pinnedSummaryRail") is None
+        assert reopened.findChild(desktop_glass.QWidget, "pinnedSummaryCard") is None
+        assert reopened.findChild(desktop_glass.QWidget, "summaryToggle") is None
+        assert reopened.main_stack.width() == reopened.main_panel.width()
+        assert_composer_visible(reopened)
+    finally:
+        reopened.close()
+        reopened.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QApplication.processEvents()
+
+
 def test_old_project_events_cannot_finish_or_write_into_the_current_turn(window, tmp_path):
     old_sink = window.messages.bind()
     old_backend = window.project_backend
@@ -177,6 +202,11 @@ def wait_until(predicate, timeout=3.0, step_ms=10) -> bool:
         QTest.qWait(step_ms)
 
 
+def desktop_archive(project, session_id="same-id"):
+    """桌面端会话档案的路径：会话按客户端分域，桌面端落在 `sessions/desktop/`。"""
+    return project / ".codepulse" / "sessions" / "desktop" / session_id / "conversation.jsonl"
+
+
 def test_adding_projects_retains_each_history_and_draft_and_survives_reopen(window, tmp_path, monkeypatch):
     first = window.project
     second = tmp_path / "RiskGuard"
@@ -186,7 +216,7 @@ def test_adding_projects_retains_each_history_and_draft_and_survives_reopen(wind
         conversation.add_user(title)
         conversation.add_assistant(f"回答：{title}")
         save_session(str(project), "same-id", conversation, title=title)
-    before = {project: (project / ".codepulse/sessions/same-id/conversation.jsonl").read_bytes()
+    before = {project: desktop_archive(project).read_bytes()
               for project in (first, second)}
     def item_for(project, session_id="same-id"):
         """两个项目用了同一个 session id，只能按「项目 + 会话」精确定位条目。"""
@@ -225,7 +255,7 @@ def test_adding_projects_retains_each_history_and_draft_and_survives_reopen(wind
     window._set_project(second, opened=True)
     assert window.project_paths.count(second) == 1
     for project in (first, second):
-        assert (project / ".codepulse/sessions/same-id/conversation.jsonl").read_bytes() == before[project]
+        assert desktop_archive(project).read_bytes() == before[project]
     reopened = desktop_glass.SilverDesktopApp(first)
     try:
         assert first in reopened.project_buttons and second in reopened.project_buttons
@@ -370,7 +400,8 @@ def test_project_list_prunes_nonexistent_paths_and_preserves_registered_projects
 def test_recent_list_is_global_while_storage_stays_per_project(window, tmp_path):
     """「最近」要跨项目公用（切到新项目不再是一片空白），点一条就切到它的项目。
 
-    存储仍然是分开的：各自项目的 `.codepulse/sessions/` 里各存各的。
+    存储仍然是分开的：各自项目的 `.codepulse/sessions/desktop/` 里各存各的
+    （桌面端与终端也各存各的，见 `test_client_session_isolation.py`）。
     """
     home_project = window.project
     other = tmp_path / "lab-agent"
@@ -393,9 +424,10 @@ def test_recent_list_is_global_while_storage_stays_per_project(window, tmp_path)
     assert window.project == other
     assert window.session_id == "cross-id"
     assert "讲一下反向代理" in window.transcript.toPlainText()
-    # 存储没有混：这个会话只存在于 lab-agent 自己的目录下。
-    assert (other / ".codepulse" / "sessions" / "cross-id" / "conversation.jsonl").exists()
-    assert not (home_project / ".codepulse" / "sessions" / "cross-id" / "conversation.jsonl").exists()
+    # 存储没有混：这个会话只存在于 lab-agent 自己（桌面端作用域）的目录下，
+    # 也不会落进当前项目的目录。
+    assert desktop_archive(other, "cross-id").exists()
+    assert not desktop_archive(home_project, "cross-id").exists()
 
 
 def test_sidebar_navigation(window):
@@ -580,103 +612,6 @@ def test_appearance_preview_cancel_and_save_preserve_readable_text(window):
     assert streamed.body.document().begin().blockFormat().lineHeight() == 28
 
 
-def test_retry_preserves_tool_results_and_unsent_draft(window, monkeypatch):
-    from codepulse.agent import ERROR_NOTICE
-    from codepulse.llm import ToolUseBlock
-    window._set_chat_mode(True)
-    window.conversation.add_user("修改文件")
-    window.conversation.add_assistant("", tool_uses=[ToolUseBlock("write-1", "write_file", {"path": "a.txt"})])
-    window.conversation.add_tool_result("write-1", "已成功写入")
-    window.conversation.add_assistant(ERROR_NOTICE)
-    window._render_conversation()
-    assert window._recovery_available
-    window.input.setPlainText("尚未提交的新问题")
-    window._attached_files["draft.txt"] = "草稿附件"
-    launched = []
-    monkeypatch.setattr(window, "_launch_turn", lambda: launched.append(True))
-    window._recover_turn()
-    assert launched == [True]
-    assert len(window.conversation.history) == 3
-    assert window.conversation.history[-1].tool_results[0].content == "已成功写入"
-    assert sum(message.content == "修改文件" for message in window.conversation.history) == 1
-    assert window.input.toPlainText() == "尚未提交的新问题"
-    assert window._attached_files["draft.txt"] == "草稿附件"
-
-
-def test_continue_partial_reply_keeps_reply_and_balanced_history(window, monkeypatch):
-    from codepulse.agent import CANCELLED_NOTICE
-    window._set_chat_mode(True)
-    window.conversation.add_user("解释实现")
-    window.conversation.add_assistant("完成的前半段")
-    window.conversation.add_assistant(CANCELLED_NOTICE)
-    window._render_conversation()
-    launched = []
-    monkeypatch.setattr(window, "_launch_turn", lambda: launched.append(True))
-    window._recover_turn(True)
-    assert launched == [True]
-    assert window.conversation.history[1].content == "完成的前半段"
-    assert window.conversation.history[-1].role == "user"
-    assert "不要重复" in window.conversation.history[-1].content
-    assert sum(message.content == "解释实现" for message in window.conversation.history) == 1
-
-
-def test_restored_partial_reply_offers_continue_without_text_notice(window):
-    from PySide6.QtWidgets import QPushButton
-    window.conversation.add_user("分析任务")
-    window.conversation.add_assistant("尚未完成的部分回复", turn_status="cancelled")
-    save_session(str(window.project), "stopped-partial", window.conversation)
-    _, window.conversation = load_session(str(window.project), "stopped-partial")
-    window._render_conversation()
-    assert window._recovery_available
-    assert window.transcript.current.findChild(QPushButton, "continueTurn") is not None
-    assert window.transcript.current.findChild(QPushButton, "retryTurn") is None
-
-
-def test_failed_turn_retry_completes_without_repeating_write(window, monkeypatch):
-    from PySide6.QtWidgets import QPushButton
-    from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
-    requests = []
-    class FakeProvider:
-        model = name = "offline"
-        def __init__(self, attempt):
-            self.attempt = attempt
-            self.calls = 0
-        async def stream(self, request):
-            requests.append(request)
-            self.calls += 1
-            if self.attempt == 1 and self.calls == 1:
-                yield ToolCallComplete("completed-write", "write_file", {"path": "result.txt", "content": "只写一次"})
-                yield StreamEnd(stop_reason="tool_calls")
-            elif self.attempt == 1:
-                raise RuntimeError("模拟连接中断")
-            else:
-                assert any(result.tool_use_id == "completed-write" and not result.is_error
-                           for message in request.messages for result in message.tool_results)
-                yield TextDelta("任务已恢复完成")
-                yield StreamEnd()
-    attempts = []
-    def provider(_config):
-        attempts.append(True)
-        return FakeProvider(len(attempts))
-    monkeypatch.setattr(desktop_loop, "new_provider", provider)
-    window.permission_mode = "bypassPermissions"
-    window.input.setPlainText("写入文件并总结")
-    window.send()
-    assert wait_until(lambda: not window.busy and window.loop is None, timeout=6)
-    assert (window.project / "result.txt").read_text(encoding="utf-8") == "只写一次"
-    retry = window.transcript.current.findChild(QPushButton, "retryTurn")
-    assert retry is not None
-    retry.click()
-    assert wait_until(lambda: not window.busy and window.loop is None, timeout=6)
-    assert len(attempts) == 2
-    assert len(requests) == 3
-    assert sum(message.content == "写入文件并总结" for message in window.conversation.history) == 1
-    assert window.conversation.history[-1].content == "任务已恢复完成"
-    assert not window._recovery_available
-    _, restored = load_session(str(window.project), window.session_id)
-    assert restored.history[-1].content == "任务已恢复完成"
-
-
 def test_add_menu_and_send_include_selected_file(window, tmp_path, monkeypatch):
     # 菜单在构造时捕获绑定方法，桩必须打在开菜单之前。
     called = []
@@ -767,8 +702,8 @@ def test_welcome_and_chat_layout(window, size):
 
 @pytest.mark.parametrize("size", [(1045, 625), (1280, 820), (1660, 960)])
 @pytest.mark.parametrize("appearance", ["light", "dark"])
-def test_composer_keeps_marked_width_and_message_edges(window, size, appearance):
-    """输入卡片恒为标注图二的长度（`COMPOSER_WIDTH`）：长气泡两侧各对齐输入框。"""
+def test_composer_keeps_responsive_width_and_message_edges(window, size, appearance):
+    """输入卡片居中缩放，长消息与卡片两侧对齐，滚动条位于卡片外。"""
     from dataclasses import replace
     assert window._apply_settings(replace(window.preferences, theme=appearance), changed_fields={"theme"})
     window.resize(*size)
@@ -786,10 +721,7 @@ def test_composer_keeps_marked_width_and_message_edges(window, size, appearance)
     scroll_space = (window.transcript.verticalScrollBar().sizeHint().width()
                     + window.transcript.SCROLL_GAP)
     assert window.composer.width() <= desktop_glass.COMPOSER_WIDTH
-    if stage_width >= desktop_glass.COMPOSER_WIDTH + 2 * (scroll_space + 8):
-        assert window.composer.width() == desktop_glass.COMPOSER_WIDTH
-    else:
-        assert composer_right + scroll_space + 8 <= stage_width
+    assert composer_right + scroll_space + 8 <= stage_width
     # 输入卡片严格水平居中：两侧空白相等（不再是 16% 的阅读通道）。
     assert abs(composer.x() - (stage_width - composer_right)) <= 1
 
@@ -801,7 +733,7 @@ def test_composer_keeps_marked_width_and_message_edges(window, size, appearance)
     assert abs(assistant_left - composer.x()) <= 2
 
 
-@pytest.mark.parametrize("sidebar_ratio", [.20, .30, .40])
+@pytest.mark.parametrize("sidebar_ratio", [.16, .20, .30, .40])
 @pytest.mark.parametrize("chat", [False, True])
 def test_composer_stays_centered_after_sidebar_drag(window, sidebar_ratio, chat):
     """拖动侧栏分隔条改变主区域宽度后，输入框仍严格水平居中。
@@ -855,18 +787,21 @@ def test_starting_a_chat_only_moves_the_composer_down(window, size):
 
 
 @pytest.mark.parametrize("appearance", ["light", "dark"])
-def test_composer_length_does_not_follow_the_window_width(window, appearance):
-    """长度写死成图二的长度，窗口变宽变窄都不再跟着伸缩。"""
+def test_composer_narrows_with_window_and_caps_on_wide_screens(window, appearance):
+    """窗口缩小时保留明显留白；宽屏到达上限后保持稳定长度。"""
     from dataclasses import replace
     assert window._apply_settings(replace(window.preferences, theme=appearance), changed_fields={"theme"})
     widths = []
-    for size in [(1180, 700), (1280, 820), (1660, 960)]:
+    for size in [(1280, 820), (1440, 820), (1920, 1080), (2560, 1440)]:
         window.resize(*size)
         QApplication.processEvents()
         window._layout_stage()
         QApplication.processEvents()
         widths.append(window.composer.width())
-    assert widths == [desktop_glass.COMPOSER_WIDTH]*len(widths)
+        if size[0] <= 1440:
+            assert .64 <= window.composer.width()/window.stage.width() <= .72
+    assert widths[0] < widths[1] < widths[2]
+    assert widths[2:] == [desktop_glass.COMPOSER_WIDTH]*2
 
 
 def test_prompt_input_grows_with_its_content(window):
@@ -967,6 +902,10 @@ def test_composer_geometry_stays_stable_through_response_and_status(window, monk
         window._layout_stage()
         assert bounds() == idle
     window._set_status("正在处理工具结果…")
+    assert window.status.isHidden()
+    assert bounds() == idle
+    window._set_status("无法打开会话：[Errno 2] No such file or directory: conversation.jsonl")
+    assert window.status.isHidden()
     assert bounds() == idle
     window.messages.put(("finished",))
     window._drain()
@@ -1119,7 +1058,7 @@ def test_wallpaper_panels_touch_and_navigation_is_whiter(window):
 def test_sidebar_drag_limits_restore_and_follow_window_size(window):
     splitter = window.navigation_splitter
     assert splitter.handle(1).cursor().shape() == Qt.CursorShape.SplitHCursor
-    for position, expected in ((100000, .40), (-100000, .20), (round(window.width()*.30), .30)):
+    for position, expected in ((100000, .40), (-100000, .16), (round(window.width()*.30), .30)):
         splitter.moveSplitter(position, 1)
         QApplication.processEvents()
         assert abs(window.side.width()/window.width()-expected) < .002
@@ -1157,7 +1096,7 @@ def test_reference_message_footer_stays_visible_without_pin(window):
     user, answer = window.transcript.messages
     activity = answer.activity
     assert activity.divider.isHidden()
-    assert "1次操作" in activity.summary_toggle.text()
+    assert "1次操作" in activity.summary_toggle.toolTip()
     assert user.user_bubble.height() <= 36
     assert answer.column_layout.indexOf(answer.footer_slot) >= 0
     assert answer.footer.isVisible()
@@ -1171,7 +1110,7 @@ def test_reference_message_footer_stays_visible_without_pin(window):
     assert not hasattr(answer, "pin_button")
     activity.summary_toggle.click()
     assert activity.process_content.isVisible()
-    assert "1次操作" in activity.summary_toggle.text()
+    assert "1次操作" in activity.summary_toggle.toolTip()
     window._render_conversation()
     restored = window.transcript.messages[-1]
     assert not hasattr(restored, "pin_button")
@@ -1207,8 +1146,8 @@ def test_reference_inline_code_wraps_and_never_paints_chips_over_fences(window):
     rects = row.body.inline_code_rects()
     assert len(rects) > len(chips)
     assert all(rect.height() > 0 and rect.width() > 0 for rect in rects)
-    assert len(row.body._code_cards) == 1
-    assert len([button for button in row._code_buttons if not button.isHidden()]) == 1
+    assert len(row.body._code_cards) == 2
+    assert len([button for button in row._code_buttons if not button.isHidden()]) == 2
     assert "结束。" in row.body.toPlainText()
     row.close()
     row.deleteLater()
@@ -1479,17 +1418,17 @@ def test_messages_are_right_and_left_with_regular_sans_font(window):
     # 字族断言打在这一个常量上：换字体（如现在换成苹方）时不必再改测试。
     assert style.font().family() == typography.FONT_FAMILY
     assert style.font().weight() == typography.font_weight()
-    assert style.font().pixelSize() == 16
+    assert style.font().pixelSize() == window.preferences.chat_font_size
     assert style.font().hintingPreference() == QFont.HintingPreference.PreferFullHinting
     assert style.foreground().color().name() == "#202124"
     assert style.foreground().color().alpha() == 255
-    assert window.input.font().pixelSize() == 16
+    assert window.input.font().pixelSize() == window.preferences.chat_font_size
     # QFontInfo 报告的是"实际解析到的字体"：测试进程不会加载 ~/.codepulse/fonts/，
     # 所以只在系统真的装了这套字时才有确定答案，否则这层断言让位于环境。
     if sys.platform == "win32" and typography.FONT_FAMILY in QFontDatabase.families():
         resolved = QFontInfo(style.font())
         assert resolved.family() == typography.FONT_FAMILY
-    assert window.transcript.current.body.document().begin().blockFormat().lineHeight() == 26
+    assert window.transcript.current.body.document().begin().blockFormat().lineHeight() == round(window.preferences.chat_font_size*1.45)
     assert window.side.geometry().top() == 0
 
 
@@ -1875,9 +1814,8 @@ def test_recent_session_menu_targets_the_chosen_duplicate_title(window, monkeypa
     assert all(meta.session_id != "one" for meta in desktop_glass.list_sessions(str(window.project)))
     assert load_session(str(window.project), "two")[0].title == "你好"
     assert window.session_id is None and not window.transcript.messages
-    assert window.status.isVisible() and window.status.text() == "会话已删除"
-    assert wait_until(window.status.isHidden, timeout=4.0)
-    assert window.status.text() == ""
+    assert window.status.isHidden() and window.status.text() == "会话已删除"
+    assert wait_until(lambda: window.status.text() == "", timeout=4.0)
     assert_composer_visible(window)
 
 
@@ -1885,7 +1823,7 @@ def test_expiring_notification_does_not_clear_a_newer_error(window):
     window._set_status("会话已删除", timeout_ms=50)
     window._set_status("删除失败：会话不存在")
     QTest.qWait(100)
-    assert window.status.isVisible()
+    assert window.status.isHidden()
     assert window.status.text() == "删除失败：会话不存在"
 
 
@@ -1924,6 +1862,41 @@ def test_glass_dialog_region_matches_final_size(window):
     expected = round(dialog.height() * dialog.devicePixelRatio())
     assert abs(shape[2] - expected) <= 2, f"区域高度 {shape[2]} 与最终高度 {expected} 不符"
     dialog.close()
+
+
+def test_glass_dialog_is_clamped_into_the_visible_area(window):
+    """GlassDialog 兜底：尺寸被撑大/顶到屏幕外时，显示时必须钳回可视区域。
+
+    这是"界面溢出"类问题的共用闸门（「编辑模型」展开高级选项即是触发现场）：
+    无边框窗不受窗口管理器约束，所以每个 GlassDialog 都保证完整落在
+    `visible_dialog_area`（屏幕可用区域 ∩ 父窗口）之内，而不是各窗自己记得钳。
+    """
+    dialog = desktop_glass.GlassDialog(window)
+    layout = QVBoxLayout(dialog)
+    layout.addWidget(desktop_glass.label("随便一段内容，尺寸由下面的 resize 决定"))
+    area = desktop_glass.visible_dialog_area(dialog)
+    assert area is not None
+    dialog.resize(area.width() + 400, area.height() + 300)
+    dialog.show()
+    QApplication.processEvents()
+    try:
+        box = dialog.frameGeometry()
+        assert area.contains(box), f"弹窗越出可视区域：{box} ⊄ {area}"
+        assert dialog.maximumWidth() <= area.width()
+        assert dialog.maximumHeight() <= area.height()
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        QApplication.processEvents()
+
+
+def test_visible_dialog_area_falls_back_to_the_screen_without_a_window(qapp):
+    """父窗口不可见（无父 / 最小化 / 尚未显示）时退回屏幕可用区域。"""
+    dialog = desktop_glass.GlassDialog()
+    screen = dialog.screen() or QApplication.primaryScreen()
+    assert desktop_glass.visible_dialog_area(dialog) == screen.availableGeometry()
+    dialog.deleteLater()
+    QApplication.processEvents()
 
 
 def test_glass_dialog_escape_closes_without_title_bar(window):
@@ -2149,7 +2122,7 @@ def test_real_read_and_command_records_are_expandable_and_restore(window, monkey
     assert not window._last_error
     activity = window.transcript.activity()
     assert activity.summary_toggle.isVisible()
-    assert activity.summary_toggle.text().startswith("用时 ")
+    assert activity.summary_toggle.text().startswith("已处理 ")
     assert activity.process_content.isHidden()
     assert activity.records["read"].state == "end"
     assert "<script>literal text</script>" in activity.records["read"].content.toPlainText()
@@ -2197,7 +2170,7 @@ def test_restored_multi_step_turn_keeps_one_collapsed_process_summary(window):
     assistant = assistants[0]
     assert assistant.body.toPlainText() == "这是最终答复。"
     assert assistant.activity.process_content.isHidden()
-    assert assistant.activity.summary_toggle.text().startswith("用时 25秒")
+    assert assistant.activity.summary_toggle.text() == "已处理 25s"
     assert set(assistant.activity.records) == {"weather", "file"}
 
 
@@ -2220,7 +2193,7 @@ def test_chat_clip_reaches_header_and_composer_edges(window):
     execution = window.reference_chrome.execution
     header_end = execution.mapTo(window, QPoint(0, execution.height())).y()
     assert origin.y() == header_end
-    assert window.transcript.geometry().bottom()+1 == window.compose_group.geometry().top()
+    assert window.transcript.geometry().bottom()+1 == window.compose_group.geometry().top()-12
 
 
 def test_project_sidebar_and_recent_keep_all_histories_and_compact_layout(window, tmp_path):
@@ -3155,21 +3128,21 @@ def test_busy_property_syncs_to_topbar(window, qapp):
     assert not bar.is_busy(), "self.busy = False 应同步回 TopBar"
 
 
-def test_rainbow_samples_are_colourful():
-    """彩虹色带：覆盖多个色相，且**色表首尾同色**（无缝循环）。"""
+def test_working_line_samples_stay_orange_yellow():
+    """工作色带保持橙黄色，色表首尾同色以便无缝循环。"""
     from codepulse.desktop_glass import TopBar
 
-    hues = set()
+    samples = set()
     for i in range(12):
-        r, g, b = TopBar._rainbow_at(i / 12)
-        assert 0 <= r <= 255 and 0 <= g <= 255 and 0 <= b <= 255
-        hues.add((r // 48, g // 48, b // 48))
-    assert len(hues) >= 5, f"色带应覆盖多个色相，实际只有 {len(hues)} 档"
+        r, g, b = TopBar._work_color_at(i / 12)
+        assert 240 <= r <= 255 and 150 <= g <= 210 and 0 <= b <= 50
+        samples.add((r, g, b))
+    assert len(samples) >= 3
 
     # 直接查色表首尾两项 —— 这才是"色表真的闭环"。
-    # （不能只断言 _rainbow_at(0.0) == _rainbow_at(1.0)：如果实现里对 t 取模，
+    # （不能只断言 _work_color_at(0.0) == _work_color_at(1.0)：如果实现里对 t 取模，
     #  1.0 会被折成 0.0，那个断言恒真，抓不到色表本身没闭环。）
-    band = TopBar._RAINBOW
+    band = TopBar._WORK_BAND
     assert band[0][0] == 0.0, "色带应从 0.0 起"
     assert band[-1][0] == 1.0, "色带应到 1.0 止"
     assert band[0][1:] == band[-1][1:], \

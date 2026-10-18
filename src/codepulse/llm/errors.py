@@ -38,6 +38,16 @@ class PromptTooLongError(LLMError):
     """Provider rejected a request because it exceeded the context window."""
 
 
+class ResponseIncompleteError(LLMError):
+    """响应被输出上限或内容过滤截断，正文不完整。
+
+    与 ``PromptTooLongError`` 正好相对：那个是**输入**放不下，这个是**输出**写不完。
+    分开的意义在于上层能做出不同反应——输入超限只能缩小输入，输出截断还可以把
+    输出预算放大后重试。压缩摘要属于"必须一次写完整"的请求，此前只能把它当成
+    普通失败计入熔断，连续三次就把整个会话的自动压缩停掉。
+    """
+
+
 # 瞬时上游故障的状态码：网关/上游 5xx、以及 Anthropic 的 529 overloading。
 # 这些统一归入 NetworkError 家族，交给 Agent 的重试循环自动重试；
 # 归成基类 LLMError 会被当作终态失败直接抛给用户（中转站抖一下就失败）。

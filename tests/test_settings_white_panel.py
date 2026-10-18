@@ -1,12 +1,4 @@
-"""设置窗是**恒白面板**：主界面处于深色档时，它也必须整块白。
-
-回归两条：
-
-- 设置窗整棵子树（含「模型」页）登记成浅色面板——深色档下打开是白底，
-  之后的主题刷新也不会把它翻深；
-- 白底上的输入类控件不再用"白玻璃"（半透明白底 + 白描边）——那压在白卡上
-  等于隐形，只剩一行字；同时下拉/微调要有可见的箭头，否则看着像纯文本框。
-"""
+"""Settings surfaces follow light, dark and system modes without losing drafts."""
 
 from __future__ import annotations
 
@@ -80,59 +72,95 @@ def light_fraction(image) -> float:
 
 # ── 白面板本身 ────────────────────────────────────────────────
 
-def test_settings_window_renders_white_in_dark_theme(window):
-    """深色档下打开设置窗，它整块都是浅色——不是一片深灰。
-
-    两处都查：整体浅色像素占比（内容区 + 卡片），以及左侧导航条本身。
-    只查整体是不够的——设置页自己的 paintEvent 与样式表是显式钉浅色的，
-    导航条则靠 `make_light_island()` 兜住；漏了后者时内容区仍然白，整体占比
-    照样过线，只有导航条会变回深色。
-    """
+def test_settings_window_renders_dark_with_the_app(window):
     dialog = open_settings(window)
     QApplication.processEvents()
-    fraction = light_fraction(dialog.grab().toImage())
-    assert fraction > .75, f"深色档下设置窗只有 {fraction:.0%} 的像素是浅色"
+    assert light_fraction(dialog.grab().toImage()) < .15
 
 
-def test_settings_subtree_is_registered_as_a_light_island(window):
-    """整棵子树（含「模型」页的控件）都打了浅色面板标记，实际样式表也确实是浅色。"""
+def test_settings_subtree_is_not_a_forced_light_island(window):
     from PySide6.QtWidgets import QLabel
-
+    from codepulse.desktop_settings_style import ROOT_PROPERTY, palette
     dialog = open_settings(window)
+    assert dialog.property(ROOT_PROPERTY)
     widgets = [dialog, *dialog.findChildren(QWidget)]
-    assert len(widgets) > 40, "设置窗应当构建出足够多的控件"
-    not_marked = [w.objectName() or type(w).__name__ for w in widgets
-                  if w.property(theme.LIGHT_ISLAND_PROPERTY) is not True]
-    assert not not_marked, f"这些控件没被登记成浅色面板：{not_marked[:8]}"
-    not_flagged = [w.objectName() or type(w).__name__ for w in widgets
-                   if w.property("lightIsland") is not True]
-    assert not not_flagged, f"这些控件没拿到 lightIsland（绘制型控件不会翻浅色）：{not_flagged[:8]}"
-
-    # 落点检查：卡里的文字必须是**深墨压白底**。少了这一步，"标记打了但样式表
-    # 还是深色档"（浅墨压白底 = 白底白字）照样会溜过去。
-    #
-    # 外观页那张预览卡是例外：它是"对话区长什么样"的样例，刻意跟着实际主题走，
-    # 所以连它整棵子树一起排除。
-    preview = dialog.findChild(QWidget, "appearancePreview")
-    previewed = {preview, *preview.findChildren(QWidget)} if preview is not None else set()
-    labels = [label for label in dialog.findChildren(QLabel)
-              if label.text() and label not in previewed]
-    assert labels, "设置窗里应当有带文字的标签"
-    wrong = [(label.text(), label.styleSheet()) for label in labels
-             if "#f1f2fa" in label.styleSheet() or "#bdc3d4" in label.styleSheet()]
-    assert not wrong, f"这些标签在白面板上仍是深色档的浅墨：{wrong[:4]}"
+    assert len(widgets) > 40
+    assert all(w.property(theme.LIGHT_ISLAND_PROPERTY) is not True for w in widgets)
+    assert all(w.property("lightIsland") is not True for w in widgets)
+    label = next(label for label in dialog.findChildren(QLabel) if label.text() == "工具权限")
+    assert palette()["text"] in label.styleSheet()
 
 
-def test_settings_style_templates_are_not_flipped_by_theme_refresh(window):
-    """主题刷新重贴模板时，设置窗的样式表必须保持浅色字面量。"""
-    dialog = open_settings(window)
-    template = dialog.property(theme.STYLE_TEMPLATE_PROPERTY)
-    assert template, "设置窗应当登记过样式表模板"
-    # 侧栏底的浅色字面量；翻深档后会变成 20/23/28 那一族。
-    assert "rgba(245,247,249,240)" in template
-    theme.refresh_widgets(window)
+def choose_mode(dialog, mode):
+    from codepulse.desktop_settings_widgets import ThemeChoice
+    button = dialog.findChild(ThemeChoice, "themeChoice_" + mode)
+    assert button is not None
+    button.click()
     QApplication.processEvents()
-    assert dialog.styleSheet() == template, "主题刷新把设置窗的样式表翻档了"
+    assert button.isChecked()
+
+
+def test_theme_choices_update_the_existing_page_and_controls(window):
+    from PySide6.QtWidgets import QSpinBox, QComboBox
+    from codepulse.desktop_settings_style import palette
+    dialog = open_settings(window)
+    spinner = dialog.findChild(QSpinBox, "settingsMaxIterations")
+    spinner.setValue(9)
+    for mode in (theme.LIGHT, theme.DARK, theme.LIGHT):
+        choose_mode(dialog, mode)
+        assert theme.current() == mode
+        assert palette()["shell"] in dialog.styleSheet()
+        combo = dialog.findChild(QComboBox, "settingsPermission")
+        assert palette()["field"] in combo.styleSheet()
+        assert dialog.findChild(QSpinBox, "settingsMaxIterations") is spinner
+        assert spinner.value() == 9
+        theme.refresh_widgets(window)
+        assert palette()["shell"] in dialog.styleSheet()
+    assert light_fraction(dialog.grab().toImage()) > .75
+
+
+def test_cancel_restores_the_committed_theme(window):
+    dialog = open_settings(window)
+    choose_mode(dialog, theme.LIGHT)
+    dialog.reject()
+    QApplication.processEvents()
+    assert window.preferences.theme == theme.DARK
+    assert theme.current() == theme.DARK
+    assert window.side.isVisible()
+
+
+def test_system_mode_follows_live_system_changes(window, monkeypatch):
+    from PySide6.QtWidgets import QComboBox
+    from codepulse.desktop_settings_style import palette
+    scheme = {"tier": theme.LIGHT}
+    original = theme.resolve
+    monkeypatch.setattr(theme, "resolve", lambda name, **kwargs:
+                        scheme["tier"] if name == theme.SYSTEM else original(name, **kwargs))
+    dialog = open_settings(window)
+    choose_mode(dialog, theme.SYSTEM)
+    for mode in (theme.DARK, theme.LIGHT, theme.DARK):
+        scheme["tier"] = mode
+        window._on_system_scheme_changed()
+        QApplication.processEvents()
+        assert theme.current() == mode
+        assert palette()["shell"] in dialog.styleSheet()
+        assert dialog.findChild(QComboBox, "settingsTheme").currentData() == theme.SYSTEM
+    choose_mode(dialog, theme.LIGHT)
+    scheme["tier"] = theme.DARK
+    window._on_system_scheme_changed()
+    assert theme.current() == theme.LIGHT
+
+
+def test_preview_text_keeps_contrast_when_switching_modes(window):
+    from PySide6.QtGui import QTextCursor
+    dialog = open_settings(window)
+    for mode in (theme.LIGHT, theme.DARK, theme.LIGHT):
+        choose_mode(dialog, mode)
+        for sample in window._settings_builder._appearance_samples:
+            cursor = QTextCursor(sample.body.document())
+            cursor.movePosition(QTextCursor.MoveOperation.NextCharacter)
+            lightness = cursor.charFormat().foreground().color().lightness()
+            assert (lightness < 120) if mode == theme.LIGHT else (lightness > 180)
 
 
 # ── 白底上的控件样式 ──────────────────────────────────────────

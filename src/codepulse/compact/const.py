@@ -12,6 +12,13 @@ FILE_SNAPSHOT_TOKEN_LIMIT = 5_000
 AUTO_FAILURE_LIMIT = 3
 SUMMARY_PTL_DIRECT_RETRIES = 3
 PTL_DROP_RATIO = 0.2
+# 摘要请求遇到限流 / 网络 / 上游 5xx 时的内部重试次数。摘要是全应用最大的一次
+# 请求，也是中转站最容易 429 的一次；没有这层重试，三次抖动就够把熔断推上去、
+# 停掉整个会话的自动压缩。
+SUMMARY_MAX_RETRIES = 2
+SUMMARY_RETRY_MAX_DELAY = 8.0
+# 摘要输出预算的下限：小窗口模型按窗口 1/4 收窄后仍不低于这个值。
+SUMMARY_MIN_OUTPUT = 1024
 CHARS_PER_TOKEN = 3.5
 PREVIEW_BYTE_LIMIT = 2_048
 PREVIEW_LINE_LIMIT = 20

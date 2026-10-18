@@ -41,6 +41,33 @@ def _isolate_qsettings(tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_session_cache(monkeypatch, tmp_path_factory):
+    """把磁盘解析缓存重定向到测试目录，绝不碰用户级 ~/.codepulse/cache。
+
+    每条用例一个独立缓存根：用例内多次读取共享它（这才测得到跨"进程"命中），
+    用例之间互不可见，避免留下跨用例的脏数据。
+    """
+    root = tmp_path_factory.mktemp("session-cache")
+    monkeypatch.setenv("CODEPULSE_CACHE_DIR", str(root))
+    return root
+
+
+@pytest.fixture(autouse=True)
+def _restore_session_client():
+    """会话作用域是进程级的，用例之间必须还原。
+
+    构造 `SilverDesktopApp` 会把作用域设成 desktop（真实进程里就是"这个进程是桌面端"），
+    但同一个 pytest 进程后面还要跑终端用例；不还原的话，后面的用例会往
+    `sessions/desktop/` 里写、再按终端路径去断言，失败原因极难定位。
+    """
+    from codepulse import sessions
+
+    before = sessions.current_client()
+    yield
+    sessions.set_client(before)
+
+
+@pytest.fixture(autouse=True)
 def _no_leaked_worker_thread():
     """每个用例收尾时，不许留下 `codepulse-worker` 线程。
 

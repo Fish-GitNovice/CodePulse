@@ -16,6 +16,7 @@ from PySide6.QtCore import QEvent, QSettings, Qt
 from PySide6.QtWidgets import QApplication
 
 from codepulse import desktop_glass, desktop_panels as panels, desktop_theme as theme
+from codepulse import sessions as session_store
 from codepulse.conversation import Conversation
 from codepulse.preferences import (
     APPEARANCE_FIELDS,
@@ -70,6 +71,8 @@ def two_projects(qapp, monkeypatch, tmp_path):
     _write_settings(proj_b, **OTHER_PROJECT_SETTINGS)
 
     for proj, sid in ((proj_a, "alpha"), (proj_b, "beta")):
+        # 会话记录按客户端分域：这些档案要给桌面端窗口看，必须写进桌面端的作用域。
+        session_store.set_client(session_store.CLIENT_DESKTOP)
         conv = Conversation()
         conv.add_user("问题")
         conv.add_assistant("回答")

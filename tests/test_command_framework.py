@@ -193,7 +193,8 @@ def test_completion_scrolling_filtering_and_boundaries():
     reg = new_command_registry()
     menu = CompletionMenu()
     menu.update("/", reg)
-    assert menu.active and len(menu.items) == 21
+    # 终端版命令 = 18 个内置 + settings / model / mcp / rewind / capability / paste。
+    assert menu.active and len(menu.items) == 24
     for _ in range(12): menu.move(1)
     assert menu.offset > 0
     assert len(menu.render(60).plain.splitlines()) <= MAX_ROWS

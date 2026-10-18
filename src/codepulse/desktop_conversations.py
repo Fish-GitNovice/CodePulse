@@ -1,4 +1,4 @@
-"""Qt conversation adapter: renders events, history and recovery actions.
+"""Qt conversation adapter: renders events and history.
 
 Session business state belongs to SessionController; this adapter only reads
 and updates its explicit window view. The window keeps small callback forwarders
@@ -13,12 +13,11 @@ import re
 import threading
 import time
 import weakref
-from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QSignalBlocker, Signal, Slot
 from PySide6.QtGui import QTextCursor
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QHBoxLayout, QListWidgetItem, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QHBoxLayout, QListWidgetItem, QVBoxLayout
 
 from . import desktop_events as events, desktop_theme as theme
 from . import sessions
@@ -170,9 +169,6 @@ class DesktopConversationView:
         ring = getattr(w, "context_ring", None)
         signature = self._context_signature(conversation)
         history = controller._file_history
-        summary = getattr(getattr(w, "pinned_summary", None), "data", None)
-        if history is None and summary is not None and summary._loaded_key == summary._session_key():
-            history = summary._loaded_history
         checkpoint = None
         if history is not None and hasattr(history, "directory"):
             try:
@@ -185,7 +181,7 @@ class DesktopConversationView:
             w.input.toPlainText(), dict(w._attached_files), dict(w._attached_images),
             (w.total_input_tokens, w.total_output_tokens, w.cache_read_tokens, w.cache_write_tokens),
             {name: getattr(w, name) for name in (
-                "_turn_stage", "_last_error", "_stopped", "_input_locked", "_recovery_available",
+                "_turn_stage", "_last_error", "_stopped", "_input_locked",
                 "_session_hooks_started", "_session_ended", "_turn_attachment_context") if hasattr(w, name)},
             {name: getattr(w, name) for name in (
                 "active_skills", "skills_catalog", "skills_registry", "skill_tools", "skill_executor") if hasattr(w, name)},
@@ -235,8 +231,6 @@ class DesktopConversationView:
                     w._last_error = last.content or "请求失败"
                 if last.turn_status == "cancelled" or last.content == CANCELLED_NOTICE:
                     w._stopped = True
-            current = w.transcript.current
-            w._recovery_available = current is not None and getattr(current, "recovery_widget", None) is not None
             # Skill tools close over ActiveSkills; create a separate binding for
             # a first visit rather than sharing another session's activated SOPs.
             w._setup_skills()
@@ -312,8 +306,7 @@ class DesktopConversationView:
             self._history_start, w.transcript.verticalScrollBar().value(), w.transcript.follow_bottom,
             theme.current(), (size + checkpoint_size) * 3 + len(w.transcript.messages) * 16_384,
             w.input.toPlainText(), dict(w._attached_files), dict(w._attached_images),
-            (w.total_input_tokens, w.total_output_tokens, w.cache_read_tokens, w.cache_write_tokens),
-            w._recovery_available)
+            (w.total_input_tokens, w.total_output_tokens, w.cache_read_tokens, w.cache_write_tokens))
         self.session_cache.put(page)
         return True
 
@@ -397,10 +390,12 @@ class DesktopConversationView:
 
     def _drain(self):
         w = self.window
+        w.transcript._stream_batch = True
         while True:
             try:
                 item = w.messages.get_nowait()
             except queue.Empty:
+                w.transcript._stream_batch = False
                 return
             if item.scope is not None and not item.scope.accepts(w.session_controller.identity):
                 if isinstance(item, events.PermissionNeeded):
@@ -433,8 +428,13 @@ class DesktopConversationView:
                 w._input_changed()
             elif isinstance(item, events.AssistantMessage):
                 w.conversation.add_assistant(item.text)
+                active = w.transcript.current if w.busy else None
                 row = w.transcript.start_message("assistant", created_at=w.conversation.history[-1].created_at)
                 row.append(item.text)
+                row.set_generating(False)
+                row.stream.finish()
+                if active is not None and not active.literal:
+                    w.transcript.current = active
                 w.transcript.set_busy(w.busy)
                 if w.session_id is not None:
                     try:
@@ -453,6 +453,8 @@ class DesktopConversationView:
                 w._turn_stage = item.text
             elif isinstance(item, events.ModelEvent):
                 event = item.event
+                if getattr(event, 'outcome', ''):
+                    w._turn_outcome = event.outcome
                 if getattr(event, "input_tokens", 0):
                     w.total_input_tokens += event.input_tokens
                 if getattr(event, "output_tokens", 0):
@@ -466,7 +468,10 @@ class DesktopConversationView:
                 if getattr(event, "compact", None) is not None:
                     w._show_compact(event.compact)
                 if getattr(event, "iteration", 0):
-                    w._turn_stage = "正在处理请求"
+                    w._turn_stage = "等待模型响应"
+                    activity = w.transcript.activity()
+                    if activity is not None:
+                        activity.begin_waiting(event.iteration)
                 if getattr(event, "reset_text", False) and w.transcript.current is not None:
                     w.transcript.current.reset_body()
                     w.transcript.current.body.hide()
@@ -474,6 +479,8 @@ class DesktopConversationView:
                     activity = w.transcript.activity()
                     if activity is not None:
                         activity.reset_reasoning()
+                        activity.begin_waiting()
+                        w._turn_stage = "正在重新连接模型"
                 if getattr(event, "thinking", "") and w.show_thinking:
                     w.transcript.reasoning(event.thinking)
                     w._turn_stage = "正在思考"
@@ -487,22 +494,30 @@ class DesktopConversationView:
                     w._append("\n"+event.notice+"\n", "meta")
                     w._turn_stage = event.notice
                 if event.err:
-                    w._append("\n错误："+str(event.err)+"\n", "error")
                     w._last_error = str(event.err)
+                    if w.transcript.current is None:
+                        w.transcript.start_message('assistant')
+                    w.transcript.current.stream.finish('error', {
+                        'code': type(event.err).__name__, 'message': str(event.err)})
                 if getattr(event, "stop_reason", None) == "cancelled":
                     w._stopped = True
             elif isinstance(item, events.PermissionNeeded):
                 w._turn_stage = "等待工具授权"
+                if w.transcript.current is not None:
+                    w.transcript.current.stream.flush()
                 activity = w.transcript.activity()
                 if activity is not None:
                     activity.waiting(item.request.tool_name)
                 w._show_permission(item.request, item.future, item.loop)
             elif isinstance(item, (events.Failure, events.Cancelled)):
-                w._append("\n"+(item.text if isinstance(item, events.Failure) else "已停止。")+"\n", "error" if isinstance(item, events.Failure) else "meta")
                 if isinstance(item, events.Failure):
                     w._last_error = item.text
                 else:
                     w._stopped = True
+                if w.transcript.current is None:
+                    w.transcript.start_message('assistant')
+                w.transcript.current.stream.finish('error' if isinstance(item, events.Failure) else 'cancel',
+                    {'code': 'request_error', 'message': item.text} if isinstance(item, events.Failure) else None)
             elif isinstance(item, events.Finished):
                 self._sync_reply_timestamp()
                 activity = w.transcript.activity()
@@ -515,17 +530,11 @@ class DesktopConversationView:
                 w.permission_menu.setEnabled(not w.plan_mode)
                 w.send_controls.setCurrentWidget(w.send_button)
                 w._input_changed()
-                w._set_status(
-                    "请求失败  ·  可重试，或切换模型后重试" if w._last_error
-                    else "已停止  ·  可继续任务" if w._stopped
-                    else w._usage_text()
-                )
+                w._set_status("请求失败" if w._last_error else "已停止" if w._stopped else w._usage_text())
                 w._refresh_sessions()
                 ring = getattr(w, "context_ring", None)
                 if ring is not None:
                     ring.refresh()
-                if w._last_error or w._stopped:
-                    w._offer_recovery(stopped=w._stopped and not w._last_error)
                 w.input.setFocus()
                 # 本轮结束后才处理攒下的队员消息：运行中开新轮会把正在跑的回合截断。
                 w._flush_team_messages()
@@ -533,72 +542,6 @@ class DesktopConversationView:
                 activity = w.transcript.activity()
                 if activity is not None:
                     activity.set_phase(w._turn_stage)
-
-    def _offer_recovery(self, *, stopped=False):
-        w = self.window
-        if not w.conversation.history:
-            return
-        row = w.transcript.current
-        if row is None:
-            return
-        w._recovery_available = True
-        previous = getattr(row, "recovery_widget", None)
-        if previous is not None:
-            row.column_layout.removeWidget(previous)
-            previous.deleteLater()
-        controls = QWidget()
-        controls.setObjectName("turnRecovery")
-        layout = QHBoxLayout(controls)
-        layout.setContentsMargins(0, 4, 0, 0)
-        if not stopped:
-            retry = self.button_factory("重试", lambda: w._recover_turn(False))
-            retry.setObjectName("retryTurn")
-            retry.setToolTip("保留已有工具结果，重新连接当前模型")
-            layout.addWidget(retry)
-        resume = self.button_factory("继续任务", lambda: w._recover_turn(True))
-        resume.setObjectName("continueTurn")
-        resume.setToolTip("基于已完成的步骤继续；不会重新发送原始问题")
-        layout.addWidget(resume)
-        layout.addStretch()
-        row.column_layout.addWidget(controls)
-        row.recovery_widget = controls
-        row.changed.emit()
-
-    def _recover_turn(self, continuation=False):
-        w = self.window
-        if w.busy or w._input_locked or not w._recovery_available:
-            return
-        from .agent import CANCELLED_NOTICE, ERROR_NOTICE
-        history = w.conversation.messages()
-        if history and history[-1].role == "assistant" and history[-1].content in {CANCELLED_NOTICE, ERROR_NOTICE}:
-            history.pop()
-            w.conversation.replace_messages(history)
-        if not history:
-            return
-        instruction = (
-            "继续完成上一项任务，先检查已保存的工具结果及当前文件状态。"
-            "不要重复已成功的修改或命令；结果未知的操作先核对再决定是否重做。"
-        )
-        w._turn_attachment_context = ""
-        if history[-1].role == "assistant":
-            # A partial reply must remain in the transcript and history. Give
-            # providers a real follow-up user turn rather than assistant prefill.
-            w.conversation.add_user(instruction)
-            w._start_message("user", instruction, created_at=w.conversation.history[-1].created_at,
-                                history_index=len(w.conversation.history)-1)
-        else:
-            # Preserve the draft/attachments waiting in the composer. Recovery
-            # belongs to the submitted turn, not to that unsent draft.
-            if continuation or any(message.tool_results for message in history):
-                for index in range(len(history)-1, -1, -1):
-                    message = history[index]
-                    if message.role == "user" and not message.tool_results:
-                        context = message.attachment_context
-                        history[index] = replace(message, attachment_context=(context+"\n\n"+instruction).strip() if instruction not in context else context)
-                        w.conversation.replace_messages(history)
-                        break
-        w._start_message("assistant")
-        w._launch_turn()
 
     def _sync_reply_timestamp(self):
         """The live grouped reply uses the same first record as history restore."""
@@ -645,8 +588,8 @@ class DesktopConversationView:
         w.session_id = None
         w._reset_session_resources()
         w._setup_skills()
-        w._recovery_available = False
         w._turn_stage = w._last_error = ""
+        w._turn_outcome = ''
         w._stopped = w._input_locked = False
         w.input.clear()
         w.sessions_box.clearSelection()
@@ -673,8 +616,10 @@ class DesktopConversationView:
                 continue
             # 只有当前项目的这个会话是"正开着的"；别的项目里的会话档案不会因
             # 这次刷新而变，照常走指纹缓存。
+            archived = w.project_registry.archived_sessions(project)
             for session in list_sessions(str(project), live=live if project == w.project else None):
-                entries.append((session, project))
+                if session.session_id not in archived:
+                    entries.append((session, project))
         entries.sort(key=lambda pair: w.project_registry.last_visited(pair[1], pair[0].session_id) or pair[0].updated_at, reverse=True)
         return entries
 
@@ -1108,8 +1053,7 @@ class DesktopConversationView:
                 state.follow_bottom if state else True, job["theme"],
                 sum(item[2] for item in version if item) * 3 + len(page.messages) * 16_384,
                 state.draft if state else "", dict(state.files) if state else {},
-                dict(state.images) if state else {}, state.usage if state else (0, 0, 0, 0),
-                getattr(page, "_history_recovery_stopped", None) is not None)
+                dict(state.images) if state else {}, state.usage if state else (0, 0, 0, 0))
             self._staged_restore = None
             committed = self._commit_loaded_session(
                 project, session_id, title, from_sidebar, metadata, conversation,
@@ -1140,6 +1084,7 @@ class DesktopConversationView:
         if not from_sidebar:
             self._activate_page(conv, session_key(project, session_id), cached)
             w.conversation = conv
+            w._turn_outcome = next((m.turn_status for m in reversed(conv.history) if m.role == 'assistant'), '')
             w._adopt_session(session_id)
             self._view_metadata = metadata
             if cached is None:
@@ -1187,9 +1132,6 @@ class DesktopConversationView:
                 w._render_conversation()
             self._restore_session_state(state, rebuilt=cached is None or getattr(w.transcript, "_needs_state_replay", False))
             w.transcript._needs_state_replay = False
-            if cached is not None and getattr(w.transcript, "_history_recovery_stopped", None) is not None:
-                if not w._recovery_available:
-                    w._offer_recovery(stopped=w.transcript._history_recovery_stopped)
             steps.append((HookEvent.SESSION_RESUME, w._hook_payload(HookEvent.SESSION_RESUME)))
             w._session_hooks_started = True
             w._spawn_hook_chain(*steps)
@@ -1270,9 +1212,6 @@ class DesktopConversationView:
         transcript = w.transcript if transcript is None else transcript
         conversation = w.conversation if conversation is None else conversation
         transcript.clear()
-        transcript._history_recovery_stopped = None
-        if transcript is w.transcript:
-            w._recovery_available = False
         records = {}
         assistant_row = None
         assistant_body_parts = []
@@ -1317,16 +1256,10 @@ class DesktopConversationView:
                 if message.thinking_blocks and w.show_thinking:
                     for block in message.thinking_blocks:
                         assistant_row.activity.add_reasoning(block.thinking, preview_limit=ASSISTANT_PREVIEW_CHARS)
-                if message.tool_uses:
-                    if assistant_body_parts:
-                        assistant_row.activity.seal_run("".join(assistant_body_parts), preview_limit=ASSISTANT_PREVIEW_CHARS)
-                        assistant_row.reset_body()
-                        assistant_row.body.hide()
-                        assistant_body_parts = []
-                        assistant_visible_chars = 0
-                    if message.content:
-                        assistant_row.activity.seal_run(message.content, preview_limit=ASSISTANT_PREVIEW_CHARS)
-                elif message.content:
+                # Narration belongs to the answer, including assistant
+                # messages that also invoke tools. Never move it into the
+                # process panel, which is collapsed when the turn finishes.
+                if message.content:
                     chunk = ("\n\n" if assistant_body_parts else "") + message.content
                     assistant_body_parts.append(chunk)
                     # 切点先吸到围栏边界再截：直接按字符数切会把代码块切一半，
@@ -1356,12 +1289,6 @@ class DesktopConversationView:
                     call = earlier_calls.get(result.tool_use_id)
                     if call is None:
                         continue
-                    if assistant_row is not None and assistant_body_parts:
-                        assistant_row.activity.seal_run("".join(assistant_body_parts), preview_limit=ASSISTANT_PREVIEW_CHARS)
-                        assistant_row.reset_body()
-                        assistant_row.body.hide()
-                        assistant_body_parts = []
-                        assistant_visible_chars = 0
                     arguments = call.input if isinstance(call.input, dict) else {}
                     transcript.tool_event(ToolEvent(call.tool_use_id, call.name, arguments, Phase.REQUESTED))
                     assistant_row = transcript.current
@@ -1381,11 +1308,3 @@ class DesktopConversationView:
             yield index
         finish_turn()
         transcript.set_earlier_count(start_index)
-        if conversation.history:
-            from .agent import CANCELLED_NOTICE, ERROR_NOTICE
-            terminal = conversation.history[-1].content
-            state = conversation.history[-1].turn_status
-            if terminal in {CANCELLED_NOTICE, ERROR_NOTICE} or state in {"cancelled", "failed"}:
-                transcript._history_recovery_stopped = terminal == CANCELLED_NOTICE or state == "cancelled"
-                if transcript is w.transcript:
-                    w._offer_recovery(stopped=transcript._history_recovery_stopped)

@@ -1,0 +1,349 @@
+"""PORT-SPEC section 6: native Qt equivalents of all ten acceptance items."""
+import random
+import time
+from html.parser import HTMLParser
+
+import pytest
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QTextCursor
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
+
+from codepulse.desktop_chat import ChatMessage, ChatTranscript
+from codepulse.desktop_stream import StreamAdapter
+from codepulse.stream_contract import initialState, reduce
+from codepulse.stream_markdown import UTF8Stream
+
+
+@pytest.fixture(scope='module')
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def rows(app):
+    hosts = []
+    def make(live=True, scroll=False):
+        host = QWidget()
+        host.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        layout = QVBoxLayout(host)
+        if scroll:
+            transcript = ChatTranscript()
+            layout.addWidget(transcript)
+            row = transcript.start_message('assistant', created_at=1)
+            row._scroll_view = transcript
+        else:
+            row = ChatMessage('assistant', '', created_at=1)
+            layout.addWidget(row)
+            layout.addStretch()
+        row.set_width(640)
+        row.set_generating(live)
+        host.resize(660, 700)
+        host.show()
+        hosts.append(host)
+        return row
+    yield make
+    for host in hosts:
+        host.close()
+        host.deleteLater()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
+
+
+def settle(app):
+    for _ in range(4):
+        app.processEvents()
+
+
+def test_01_utf8_random_one_to_eight_byte_chunks_and_final_flush():
+    text = ('中文、emoji 🧑🏽‍💻、é 与代码 ```python\nprint(42)\n```。') * 20
+    source = text.encode('utf8')
+    for seed in range(30):
+        rng, decoder, out, pos = random.Random(seed), UTF8Stream(), [], 0
+        while pos < len(source):
+            size = rng.randint(1, 8)
+            out.append(decoder.feed(source[pos:pos+size]))
+            pos += size
+        out.append(decoder.finish())
+        assert ''.join(out) == text
+
+
+class Balanced(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.stack = []
+    def handle_starttag(self, tag, attrs):
+        if tag not in {'meta', 'img', 'br', 'hr', 'input', 'link'}:
+            self.stack.append(tag)
+    def handle_endtag(self, tag):
+        if tag in {'meta', 'img', 'br', 'hr', 'input', 'link'}:
+            return
+        assert self.stack.pop() == tag
+
+
+def test_02_03_04_all_prefixes_are_safe_balanced_and_pending_fences_are_visible(rows):
+    row = rows()
+    source = '## 中文\n\n正文含行内 ``` 但不是围栏。\n\n```python\nprint("你好")\nx = 1\n```\n\n**结束**'
+    for end in range(1, len(source)+1):
+        row.reset_body()
+        row.append(source[:end])
+        row.stream.flush()
+        parser = Balanced()
+        parser.feed(row.body.document().toHtml())
+        assert not parser.stack
+        prefix = source[:end]
+        if prefix.count('\n```') == 1:
+            assert row._md_pending
+            labels = [row._pending_code]+row._code_buttons
+            assert any(not label.isHidden() and label.text() == '输入中' for label in labels)
+
+
+def test_05_batch_replay_and_boundaries_are_idempotent():
+    adapter = StreamAdapter('turn')
+    events = adapter.delta('text', '你好')+adapter.stop()
+    state = initialState
+    for event in events:
+        state = reduce(state, event)
+    repeated = state
+    for event in events:
+        repeated = reduce(repeated, event)
+    assert repeated == state
+    assert reduce(state, events[-2]) is state
+
+
+def test_06_closed_or_unknown_blocks_reject_deltas():
+    adapter = StreamAdapter('turn')
+    state = initialState
+    for event in adapter.delta('text', '保留')+adapter.close('text'):
+        state = reduce(state, event)
+    for blockId in ('text:1', 'missing'):
+        assert reduce(state, {'t': 'delta', 'blockId': blockId, 'kind': 'text', 'text': '丢弃'}) is state
+
+
+def test_07_cancel_preserves_partial_text_and_stops_finish_timer(rows, app):
+    row = rows()
+    row.append('已经输出的内容。\n\n```python\nx = 1')
+    row.stream.flush()
+    row.stream.finish('cancel')
+    assert row.stream.state.phase == 'cancelled'
+    assert '已经输出的内容。' in row.body.toPlainText()
+    assert 'x = 1' in row.body.toPlainText()
+    assert row.body.toPlainText().count('已中断') == 1
+    row.stream.flush()
+    assert row.body.toPlainText().count('已中断') == 1
+    assert row.body.cursorWidth() == 0 and not row.stream.finish_timer.isActive()
+
+
+def test_08_long_answer_frame_budget_and_frozen_blocks(rows, app, record_property):
+    row = rows(scroll=True)
+    row.append(('完成的段落，内容应冻结并保持可读。'*12+'\n\n')*60)
+    row.stream.flush()
+    parses = row._markdown_stream.parses
+    settle(app)
+    times = []
+    for i in range(60):
+        start = time.perf_counter()
+        row.append('新增文本')
+        row.stream.flush()
+        bar = row._scroll_view.verticalScrollBar()
+        bar.setValue(max(0, bar.maximum()-i*40))
+        row._scroll_view.viewport().update()
+        app.processEvents()
+        times.append(time.perf_counter()-start)
+    assert len(row._md_text) > 10000
+    assert row._markdown_stream.parses == parses
+    # Native equivalent: p95 combined update/scroll/paint fits a 55fps frame.
+    p95 = sorted(times)[int(len(times)*.95)]
+    record_property('p95_frame_ms', round(p95*1000, 3))
+    record_property('characters', len(row._md_text))
+    assert p95 < 1/55, times
+
+
+@pytest.mark.parametrize('closing', ['\n```', '\n```\n'])
+@pytest.mark.parametrize('code', ['x = 1\ny = 2\nz = 3\nprint(x)',
+                                 'from pathlib import Path\n\nmessage = "你好，世界"\n# 注释\nprint(message)'])
+def test_09_fence_upgrade_changes_only_ink_without_layout_shift(rows, app, closing, code):
+    row = rows()
+    row.append('```python\n'+code)
+    row.stream.flush()
+    settle(app)
+    def geometry():
+        doc = row.body.document()
+        return [(doc.documentLayout().blockBoundingRect(doc.findBlockByNumber(i)))
+                for i in range(doc.blockCount())]
+    before = geometry()
+    row.append(closing)
+    row.stream.flush()
+    settle(app)
+    assert geometry() == before
+    assert not row._md_pending
+
+
+def test_10_live_and_history_final_document_and_pixels_match(rows, app):
+    source = '## 标题\n\n第一段 **加粗** 与 `行内代码`。\n\n- 项目一\n- 项目二\n\n```python\nx = 1\ny = 2\nprint(x+y)\n```\n\n结尾。'
+    live, history = rows(), rows(False)
+    for offset in range(0, len(source), 3):
+        live.append(source[offset:offset+3])
+        live.stream.flush()
+    live.stream.finish()
+    live.set_generating(False)
+    history.append(source)
+    history.stream.finish()
+    live.set_width(640)
+    history.set_width(640)
+    # Allow the final phase transition to settle before comparing the pixels.
+    QTest.qWait(300)
+    settle(app)
+    assert live.body.document().toHtml() == history.body.document().toHtml()
+    assert live.body.viewport().grab().toImage() == history.body.viewport().grab().toImage()
+
+
+def test_completed_paragraph_has_paintable_lines_after_restore(rows, app):
+    row = rows(False, scroll=True)
+    view = row._scroll_view
+    source = ' 你好！我是 CodePulse。有什么可以帮你？'
+    row.append(source)
+    row.add_activity().finish()
+    view.start_message('user', '下一条消息')
+    settle(app)
+    document = row.body.document()
+    assert document.toPlainText() == source.strip()
+    assert document.documentLayout().blockBoundingRect(document.firstBlock()).height() > 0
+    assert document.firstBlock().layout().lineCount() > 0
+
+
+def test_frame_coalescing_and_thinking_channel_are_independent(rows, app):
+    row = rows()
+    for _ in range(40):
+        row.append('文')
+        row.stream.thinking('思')
+    assert row.stream.flushes == 0
+    deadline = time.monotonic()+.3
+    while not row.stream.flushes and time.monotonic() < deadline:
+        QTest.qWait(10)
+        app.processEvents()
+    assert row.stream.flushes == 1
+    assert row.body.toPlainText() and len(row.body.toPlainText()) < 40
+    assert row.activity.reasoning.toPlainText() and len(row.activity.reasoning.toPlainText()) < 40
+    deadline = time.monotonic()+2
+    while row.stream.pending() and time.monotonic() < deadline:
+        QTest.qWait(5)
+    assert row.body.toPlainText() == '文'*40
+    assert row.activity.reasoning.toPlainText() == '思'*40
+
+
+def test_partial_json_is_parsed_only_when_closed_and_error_is_distinct(rows):
+    row = rows()
+    for event in [
+        {'t': 'turn.start', 'turnId': 't', 'at': 0},
+        {'t': 'block.start', 'blockId': 'tool:x:use', 'kind': 'tool_use', 'name': 'read_file'},
+        {'t': 'delta', 'blockId': 'tool:x:use', 'kind': 'json', 'text': '{"path":'},
+    ]:
+        row.stream.apply(event)
+    row.stream.flush()
+    assert row.activity.records['x'].arguments == {}
+    assert row.activity.records['x'].content.toPlainText() == '{"path":'
+    row.stream.apply({'t': 'delta', 'blockId': 'tool:x:use', 'kind': 'json', 'text': '"a"}'})
+    row.stream.apply({'t': 'block.stop', 'blockId': 'tool:x:use'})
+    row.stream.flush()
+    assert row.activity.records['x'].arguments == {'path': 'a'}
+    row.stream.apply({'t': 'turn.stop', 'turnId': 't', 'reason': 'error',
+                      'error': {'code': 'network', 'message': '连接中断'}})
+    row.stream.flush()
+    assert '错误 [network]' in row.body.toPlainText()
+    assert row.body.cursorWidth() == 0
+
+
+def test_raw_html_and_executable_links_are_inert(rows):
+    row = rows(False)
+    row.append('<script>alert(1)</script>\n\n[unsafe](javascript:alert)')
+    cursor = QTextCursor(row.body.document())
+    while not cursor.atEnd():
+        assert not cursor.charFormat().anchorHref().startswith('javascript:')
+        cursor.movePosition(QTextCursor.MoveOperation.NextCharacter)
+
+
+def test_notice_before_reply_keeps_the_reply_markdown(rows, app):
+    """通知之后的正文仍是 Markdown，不是字面量的 `**`、`##` 与 `- `。
+
+    通知块在 turn 结束时会再 flush 一次（done 由 False 翻成 True），那一次
+    携带的增量是空字符串。空增量不能拆掉正在流的 Markdown 段：拆掉之后回复
+    里尚未稳定的尾巴会被遗弃成纯文本，屏幕上就留下模型源码里的标记。
+    """
+    notice = '后台任务 1234 已完成，结果会在下一轮请求中带给你。'
+    source = ('看完了。这是一个 **实验室预约管理系统**。\n\n## 项目结构\n\n'
+              '- Python\n- SQLAlchemy\n')
+    live, history = rows(), rows(False)
+    live.stream.notice(notice, 'meta')
+    live.stream.flush()
+    for offset in range(0, len(source), 4):
+        live.stream.text(source[offset:offset+4])
+        live.stream.flush()
+    live.stream.finish()
+    live.set_generating(False)
+    history.stream.notice(notice, 'meta')
+    history.stream.text(source)
+    history.stream.finish()
+    live.set_width(640)
+    history.set_width(640)
+    QTest.qWait(300)
+    settle(app)
+
+    for row in (live, history):
+        plain = row.body.toPlainText()
+        assert notice not in plain
+        assert notice in row.activity.toPlainText()
+        assert '**' not in plain, plain
+        assert '##' not in plain, plain
+        assert '实验室预约管理系统' in plain
+    weights = []
+    block = live.body.document().firstBlock()
+    while block.isValid():
+        it = block.begin()
+        while not it.atEnd():
+            fragment = it.fragment()
+            if fragment.isValid():
+                weights.append(fragment.charFormat().fontWeight())
+            it += 1
+        block = block.next()
+    assert 700 in weights, weights
+    # 正文与字重一致即可。段首标题的上边距在两条路径上略有差别（流式那条会
+    # 单独重排标题块），那是排版取舍，不属于这条用例要守的回归面。
+    assert live.body.toPlainText() == history.body.toPlainText()
+
+
+def test_empty_run_leaves_no_zero_second_summary_row(rows):
+    """空转一轮不该在消息流里留下一个「已处理 0s」的空标签。"""
+    row = rows()
+    row.add_activity().finish()
+    assert row.activity.summary_toggle.isHidden()
+    # 有耗时可读时入口必须留着，那是「过程」这一行存在的理由。
+    timed = rows()
+    timed.add_activity(time.monotonic()-25).finish()
+    assert timed.activity.summary_toggle.isVisible()
+    assert timed.activity.summary_toggle.text() == '已处理 25s'
+
+
+def test_command_notice_does_not_orphan_the_streaming_markdown_run(rows, app):
+    """`command` 提示块在 turn 结束时会被再 flush 一次，那一次增量是空串。
+
+    空增量不能拆掉正在流的 Markdown 段：拆掉之后回复里还没稳定的尾巴会被
+    遗弃成纯文本，屏幕上就留下 `**`、`` ` `` 这类模型源码里的标记。
+    """
+    row = rows()
+    row.stream.notice('$ ls -la', 'command')
+    row.stream.flush()
+    source = ('看完了。这是一个 **实验室预约管理系统**。\n\n'
+              '### 项目结构\n\n- `backend/`：FastAPI 后端\n')
+    for offset in range(0, len(source), 4):
+        row.stream.text(source[offset:offset+4])
+        row.stream.flush()
+    row.stream.finish()
+    row.set_generating(False)
+    QTest.qWait(300)
+    settle(app)
+    plain = row.body.toPlainText()
+    assert '$ ls -la' in plain
+    assert '`' not in plain, plain
+    assert '**' not in plain, plain
+    assert 'backend/：FastAPI 后端' in plain

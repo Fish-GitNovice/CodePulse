@@ -105,7 +105,8 @@ def test_saving_the_models_page_writes_and_reloads(qapp, window, tmp_path):
     assert written["providers"][0]["model"] == "deepseek-reasoner"
     # 运行时也换了，不只是文件变了
     assert window.providers[0].model == "deepseek-reasoner"
-    assert "模型配置已写入" in window.status.text()
+    # 保存成功是预期内的静默结果：状态栏不再弹「模型配置已写入 …」提示
+    assert "模型配置已写入" not in window.status.text()
 
 
 def test_saving_models_keeps_other_top_level_sections(qapp, window):

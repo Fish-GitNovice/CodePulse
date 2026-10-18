@@ -11,6 +11,7 @@ from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import QApplication
 
 from codepulse import desktop_conversations, desktop_glass
+from codepulse import sessions as session_store
 from codepulse.conversation import Conversation
 from codepulse.sessions import save_session
 
@@ -24,6 +25,9 @@ def qapp():
 
 
 def _seed(project, session_id, turns):
+    # 会话记录按客户端分域：这些档案是给桌面端窗口用的，必须写进桌面端的作用域
+    # （`sessions/desktop/`），否则窗口的列表里根本看不到它们。
+    session_store.set_client(session_store.CLIENT_DESKTOP)
     conv = Conversation()
     for i in range(turns):
         conv.add_user(f"问题 {i}")

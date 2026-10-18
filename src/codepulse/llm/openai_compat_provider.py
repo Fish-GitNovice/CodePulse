@@ -34,12 +34,14 @@ from .errors import (
     NetworkError,
     PromptTooLongError,
     RateLimitError,
+    ResponseIncompleteError,
     TRANSIENT_STATUS,
     UpstreamError,
 )
 from .serialization import build_chat_completion_messages
 from .tools import build_tool_definitions, complete_tool_call
 from .validator import resolve_context_window
+from ..request_trace import record_transport
 
 if TYPE_CHECKING:
     from ..conversation import Conversation
@@ -91,16 +93,18 @@ class OpenAICompatProvider:
             messages.append({"role": "user", "content": req.reminder})
 
         # 注意：这里的预算参数叫 max_tokens（Responses API 叫 max_output_tokens）
+        # 请求级覆盖优先（压缩摘要需要比 provider 默认更长的输出预算）。
         kwargs: dict[str, Any] = {
             "model": self._model,
             "messages": messages,  # type: ignore[arg-type]
-            "max_tokens": self._max_output_tokens,
+            "max_tokens": req.max_output_tokens or self._max_output_tokens,
             "stream": True,
         }
         # 采样参数先铺底、结构字段后覆盖：用户 params 能调 temperature，但不能顶掉 messages。
         kwargs = {**self._gen_options, **kwargs}
         if req.tools:
             kwargs["tools"] = build_tool_definitions(req.tools, "openai-compat")
+        record_transport(req, kwargs, 'openai-compat')
 
         stop_reason = None
         usage_in = usage_out = cache_read = cache_write = 0
@@ -140,7 +144,7 @@ class OpenAICompatProvider:
             if stop_reason is None:
                 raise LLMError("Chat Completions 异常断流，未收到 finish_reason")
             if stop_reason in {"length", "content_filter"}:
-                raise LLMError(f"Chat Completions 响应不完整：{stop_reason}")
+                raise ResponseIncompleteError(f"Chat Completions 响应不完整：{stop_reason}")
             for index in sorted(calls):
                 call = calls[index]
                 # 部分中转端点不发 tool_call id；置空会让 agent 层的 ID 校验

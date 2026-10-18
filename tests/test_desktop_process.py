@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import queue
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,7 @@ from PySide6.QtWidgets import QApplication, QLabel
 
 from codepulse import desktop_chat, desktop_diff, desktop_glass
 from codepulse.agent import Event, Phase, ToolEvent
+from codepulse.desktop_events import AssistantMessage, CommandOutput, Finished, ModelEvent, TaskNotice
 from codepulse.tool import Result
 
 
@@ -51,7 +53,17 @@ def window(qapp, monkeypatch, tmp_path):
 
 def feed(window, tool_event):
     window.messages.put(("event", Event(tool=tool_event)))
+    drain(window)
+
+
+def drain(window):
+    """The UI consumes events on its scheduled batch/frame callbacks."""
     window._drain()
+    row = window.transcript.current
+    deadline = time.monotonic()+2
+    while row is not None and (row.stream.pending() or row.stream.timer.isActive()) and time.monotonic() < deadline:
+        QTest.qWait(5)
+    QApplication.processEvents()
 
 
 def edit_event(tool_id="edit-1", path="note.txt", old="旧内容\n", new="旧内容\n新内容\n",
@@ -66,6 +78,134 @@ def start_turn(window, monkeypatch, prompt="改一下 note.txt"):
     window.input.setPlainText(prompt)
     window.send()
     window.busy = False
+
+
+@pytest.mark.parametrize("reasoning", ["", "先确认当前模型信息。"])
+@pytest.mark.parametrize("source", [
+    " 我是 CodePulse，当前运行的底层模型显示为 **gpt-5.6-sol**。",
+    "第一段回答。\n\n第二段包含 **加粗** 内容。\n\n第三段仍应保留。",
+])
+def test_queued_stream_keeps_answer_after_finished(window, monkeypatch, qapp, source, reasoning):
+    """Replay whitespace, Markdown and a finish arriving during catch-up."""
+    start_turn(window, monkeypatch, "你是什么模型呀")
+    window.busy = True
+    message = window.transcript.current
+    window.messages.put(ModelEvent(Event(text=source[:1])))
+    window._drain()
+    QTest.qWait(80)
+    if reasoning:
+        window.messages.put(ModelEvent(Event(thinking=reasoning)))
+    halfway = len(source) // 2
+    window.messages.put(ModelEvent(Event(text=source[1:halfway])))
+    window._drain()
+    QTest.qWait(100)
+    assert message.body.isVisible() and message.body.toPlainText().strip()
+    window.messages.put(ModelEvent(Event(text=source[halfway:])))
+    window.conversation.add_assistant(source)
+    window.messages.put(Finished())
+    drain(window)
+    QTest.qWait(350)
+    expected = source.replace("**", "").strip()
+    actual = message.body.toPlainText().strip()
+    assert actual.replace("\n\n", "\n") == expected.replace("\n\n", "\n")
+    assert message.body.isVisible() and message.footer.isVisible()
+    assert message.body.verticalScrollBar().value() == 0
+    assert message.copy_text().strip() == actual
+    assert not message.stream.pending()
+    document = message.body.document()
+    assert document.documentLayout().blockBoundingRect(document.firstBlock()).height() > 0
+    assert document.firstBlock().layout().lineCount() > 0
+
+
+def test_background_notice_keeps_the_reply_target_and_markdown(window, monkeypatch):
+    start_turn(window, monkeypatch, '检查项目')
+    window.busy = True
+    reply = window.transcript.current
+    window.messages.put(ModelEvent(Event(text='先检查项目。')))
+    drain(window)
+    count = len(window.transcript.messages)
+    window.messages.put(TaskNotice('task-1', 'team:review:inspector'))
+    window._drain()
+    assert window.transcript.current is reply
+    assert len(window.transcript.messages) == count
+    window.messages.put(ModelEvent(Event(notice='已收到后台结果。')))
+    window.messages.put(ModelEvent(Event(text='\n\n### 项目结构\n\n这是 **最终回答**。')))
+    window.messages.put(Finished())
+    drain(window)
+    assert not reply.literal and not reply.activity.running
+    assert '###' not in reply.body.toPlainText() and '**' not in reply.body.toPlainText()
+    assert '最终回答' in reply.body.toPlainText()
+    assert '后台任务' not in reply.body.toPlainText()
+    assert '已收到后台结果' not in reply.body.toPlainText()
+    assert any(reply.body.document().findBlockByNumber(i).blockFormat().headingLevel() == 3
+               for i in range(reply.body.document().blockCount()))
+    assert not reply.activity.phase_label._timer.isActive()
+    assert all(not message.activity.running for message in window.transcript.messages if message.activity)
+
+
+def test_live_process_details_are_explicitly_expandable(window, monkeypatch):
+    start_turn(window, monkeypatch, '检查项目')
+    window.busy = True
+    reply = window.transcript.current
+    window.messages.put(ModelEvent(Event(thinking='检查目录和说明文件。')))
+    feed(window, ToolEvent('team', 'TeamCreate', {'name': 'review'}, Phase.START))
+    activity = reply.activity
+    record = activity.records['team']
+    assert activity.process_content.isVisible()
+    assert not record.toggle.isChecked() and record.details.isHidden()
+    assert activity.phase_label.isVisible()
+    assert activity.summary_toggle.isHidden()
+    assert activity.process_content.isVisible()
+    assert record.details.isHidden()
+    record.toggle.click()
+    assert record.details.isVisible()
+    feed(window, ToolEvent('team', 'TeamCreate', {}, Phase.END, Result('{"backend":"in-process"}', False)))
+    assert record.details.isVisible()  # Respect a deliberate expansion.
+    window.messages.put(Finished())
+    drain(window)
+    assert activity.process_content.isHidden()
+
+
+def test_async_messages_and_commands_do_not_redirect_an_active_reply(window, monkeypatch):
+    start_turn(window, monkeypatch)
+    window.busy = True
+    reply = window.transcript.current
+    window.messages.put(CommandOutput('命令执行结果'))
+    window.messages.put(AssistantMessage('额外的 **说明**。'))
+    window._drain()
+    assert window.transcript.current is reply
+    window.messages.put(ModelEvent(Event(text='### 最终结论\n\n回复仍然正常。')))
+    window.messages.put(Finished())
+    drain(window)
+    assert '最终结论' in reply.body.toPlainText() and '###' not in reply.body.toPlainText()
+    assert all(not message._generating for message in window.transcript.messages)
+
+
+def test_team_continuation_uses_no_literal_announcement_row(window, monkeypatch):
+    start_turn(window, monkeypatch)
+    window.messages.put(Finished())
+    drain(window)
+    before = len(window.transcript.messages)
+    window._resume_turn_for_team('协作成员的检查结果。')
+    assert len(window.transcript.messages) == before+1
+    assert not window.transcript.current.literal
+    assert window.transcript.current.activity.running
+    window.messages.put(ModelEvent(Event(text='已整理协作结果。')))
+    window.messages.put(Finished())
+    drain(window)
+    assert not window.transcript.current.activity.running
+
+
+def test_end_busy_state_stops_orphaned_process_panels(qapp):
+    view = desktop_chat.ChatTranscript()
+    first = view.start_message('assistant')
+    view.start_activity(time.monotonic()-60)
+    second = view.start_message('assistant')
+    view.start_activity(time.monotonic())
+    view.set_busy(False)
+    assert not first.activity.running and not second.activity.running
+    assert not first.activity.phase_label._timer.isActive()
+    view.deleteLater()
 
 
 # ── 过程行：编辑统计 ──────────────────────────────────────────
@@ -128,7 +268,8 @@ def test_turn_finish_collapses_process_and_adds_change_card(window, monkeypatch,
 
     activity = window.transcript.activity()
     assert activity.process_content.isHidden()            # 过程收起来了
-    assert activity.summary_toggle.text().startswith("用时")
+    assert '1次操作' in activity.summary_toggle.text()
+    assert '0s' not in activity.summary_toggle.text()
     card = window.transcript.current.summary_card
     assert card is not None
     assert "已编辑 1 个文件" in card.heading.text()
@@ -211,20 +352,24 @@ def test_diff_counts_helper():
 def test_thinking_streams_into_activity_then_collapses(window, monkeypatch):
     start_turn(window, monkeypatch, "分析一下目录")
     window.messages.put(("event", Event(thinking="先看目录结构")))
-    window._drain()
+    drain(window)
     window.messages.put(("event", Event(thinking="，再读关键文件")))
-    window._drain()
+    drain(window)
 
     activity = window.transcript.activity()
     assert activity.has_reasoning()
     assert "先看目录结构，再读关键文件" in activity.reasoning.toPlainText()
-    assert not activity.reasoning.isHidden()          # 处理中：思考可见
-    assert not activity.process_content.isHidden()
+    assert activity.reasoning.isVisible()
+    assert activity.process_content.isVisible()
+    window.messages.put(ModelEvent(Event(text='正文开始。')))
+    drain(window)
+    assert activity.reasoning.isHidden()  # Answer arrival folds only the thought.
+    assert window.transcript.current.body.isVisible()
 
     window.messages.put(("finished",))
     window._drain()
     assert activity.process_content.isHidden()         # 完成后：随过程一起收起
-    assert activity.summary_toggle.text().startswith("用时")
+    assert activity.summary_toggle.isVisible() and '0s' not in activity.summary_toggle.text()
 
 
 def test_thinking_ignored_when_preference_off(window, monkeypatch):
@@ -245,17 +390,17 @@ def test_open_activity_without_reasoning_stays_quiet(window, monkeypatch):
 def test_reasoning_is_reset_on_stream_retry(window, monkeypatch):
     start_turn(window, monkeypatch, "分析一下")
     window.messages.put(("event", Event(thinking="第一遍思考")))
-    window._drain()
+    drain(window)
     activity = window.transcript.activity()
     assert activity.has_reasoning()
 
     # 流式重试：Agent 发 reset_text，界面要一并清掉重放前的思考，否则会显示两份
     window.messages.put(("event", Event(reset_text=True)))
-    window._drain()
+    drain(window)
     assert not activity.has_reasoning()
 
     window.messages.put(("event", Event(thinking="第二遍思考")))
-    window._drain()
+    drain(window)
     text = activity.reasoning.toPlainText()
     assert "第一遍思考" not in text and "第二遍思考" in text
 
@@ -263,8 +408,8 @@ def test_reasoning_is_reset_on_stream_retry(window, monkeypatch):
 # ── 过程区：叙述段落与工具胶囊按发生顺序交错 ──────────────────
 #
 # 版式参考「正文段落 ↔ 工具胶囊」交错的阅读样式：工具调用前写下的正文封存
-# 成过程流里的一段（seal_run），与工具胶囊按发生顺序排列；思考区永远在最
-# 上方。思考浏览器仍然惰性：没有思考就不建。
+# 成过程流里的一段（seal_run），与工具胶囊按发生顺序排列；思考和等待提示
+# 始终跟在下方。思考浏览器仍然惰性：没有思考就不建。
 
 def _process_order(panel):
     layout = panel.process_content.layout()
@@ -302,7 +447,7 @@ def _flow(panel):
 def test_a_quiet_panel_does_not_build_its_heavy_children(qapp):
     panel = desktop_chat.ActivityPanel()
     assert panel._reasoning_browser is None and panel._runs == []
-    assert _process_order(panel) == ["reasoning_label", "phase_label", "tools"]
+    assert _process_order(panel) == ["reasoning_label", "tools"]
 
     panel.tool_event(ToolEvent("t1", "read_file", {"path": "a"}, Phase.END, Result("ok", False)))
     assert panel._reasoning_browser is None and panel._runs == [], \
@@ -319,15 +464,15 @@ def test_sealed_runs_interleave_with_tool_chips_in_reading_order(qapp):
     assert [run["text"] for run in panel._runs] == ["先说明", "再说明"]
     # 过程流里的阅读顺序就是发生顺序：叙述、胶囊、叙述、胶囊。
     assert _flow(panel) == ["run", "record", "run", "record"]
-    assert _process_order(panel) == ["reasoning_label", "phase_label", "tools"]
-    # 思考区永远压在最上方，即使它比叙述来得晚。
+    assert _process_order(panel) == ["reasoning_label", "tools"]
+    # 思考区始终位于记录下方，即使它比叙述来得晚。
     panel.add_reasoning("后补的思考")
     assert _process_order(panel) == [
-        "reasoning_label", "reasoning", "reasoning_button", "phase_label", "tools"]
+        "reasoning_label", "reasoning", "reasoning_button", "tools"]
 
 
-def test_live_turn_interleaves_narration_and_tool_chips(window, monkeypatch):
-    """流式正文遇到工具调用就封存成一段，与胶囊交替着往下长。"""
+def test_live_turn_keeps_narration_outside_collapsible_tool_history(window, monkeypatch):
+    """工具记录可以收起，但已经显示的所有回答段落必须保留。"""
     start_turn(window, monkeypatch, "先读再改")
     window.messages.put(("event", Event(text="先看下文件。")))
     window._drain()
@@ -339,14 +484,17 @@ def test_live_turn_interleaves_narration_and_tool_chips(window, monkeypatch):
     window._drain()
 
     activity = window.transcript.activity()
-    assert [run["text"] for run in activity._runs] == ["先看下文件。", "再写下新内容。"]
-    assert _flow(activity) == ["run", "record", "run", "record"]
-    # 最后一段还没有工具来封存，留在正文里（正文就接在过程区下面）。
-    assert window.transcript.current.body.toPlainText() == "改完了。"
-    # 完成后整段过程照旧收起，只留"用时 X"入口。
+    window.transcript.current.stream.flush()
+    assert activity._runs == []
+    assert _flow(activity) == ["record", "record"]
+    expected = "先看下文件。\n再写下新内容。\n改完了。"
+    assert window.transcript.current.body.toPlainText() == expected
+    # 完成后整段过程照旧收起，只留"已处理 X"入口。
     window.messages.put(("finished",))
     window._drain()
     assert activity.process_content.isHidden()
+    assert window.transcript.current.body.isVisible()
+    assert window.transcript.current.body.toPlainText() == expected
 
 
 def test_a_restore_batch_owns_the_width_pass(qapp):

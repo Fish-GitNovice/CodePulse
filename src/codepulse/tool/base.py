@@ -11,6 +11,11 @@ from ..llm import ImageBlock
 from .ctx import resolve_path
 
 DEFAULT_TIMEOUT = 30.0
+# 命令类工具的长任务预算。构建 / 测试 / 安装这类命令经常超过 30 秒，被硬超时
+# 打断后模型只能把同一条命令拆成多次重跑，每次重跑都多出一整轮模型往返——
+# 这是"检查一个项目要跑好几分钟"的主要来源，所以给 bash 单独放宽预算。
+DEFAULT_BASH_TIMEOUT = 120.0
+MAX_BASH_TIMEOUT = 1800.0
 MAX_CONTENT = 256 * 1024
 MAX_EDIT_BYTES = 16 * 1024 * 1024
 MAX_RESULTS = 100

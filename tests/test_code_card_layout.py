@@ -195,7 +195,7 @@ def test_restored_preview_keeps_the_card_of_a_long_fenced_answer(window, qapp):
     # 对照：按字符数硬切（修复前的行为）会让围栏失闭合，卡片直接消失
     naive = window._start_message("assistant", full[:ASSISTANT_PREVIEW_CHARS])
     settle(qapp)
-    assert len(naive.body._code_cards) == 0
+    assert len(naive.body._code_cards) == 1  # Unclosed fences now retain their streaming card.
 
 
 def test_restoring_a_huge_code_answer_does_not_storm_the_document(window, qapp, monkeypatch):
@@ -343,10 +343,10 @@ def test_smaller_default_font_applies_without_overwriting_theme(window, qapp):
     message = window._start_message("assistant", fenced(SHORT_CODE))
     settle(qapp)
 
-    assert Preferences().chat_font_size == 14
-    assert window.preferences.chat_font_size == 14
-    assert user.body.font().pixelSize() == 14
-    assert message.body.font().pixelSize() == 14
-    assert window.input.font().pixelSize() == 14
+    assert Preferences().chat_font_size == 15
+    assert window.preferences.chat_font_size == 15
+    assert user.body.font().pixelSize() == 15
+    assert message.body.font().pixelSize() == 15
+    assert window.input.font().pixelSize() == 15
     assert window.preferences.theme == "dark"
     assert window._settings.value("preferences/theme") == "dark"

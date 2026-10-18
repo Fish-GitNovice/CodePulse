@@ -11,6 +11,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, OptionList, Select, Static
 from textual.widgets.option_list import Option
 
+from ..permission.settings import MODE_DESCRIPTIONS, MODE_LABELS, PERMISSION_MODES
 from .view import ACCENT, DIM
 
 
@@ -24,6 +25,7 @@ class SettingsResult:
     enabled_tools: tuple[str, ...]
     permission_mode: str = "default"
     show_thinking: bool = True
+    stream_animation: bool = True
 
 
 class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
@@ -38,49 +40,49 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
     CSS = """
     SettingsScreen {
         align: left top;
-        background: #0d1117;
+        background: #090e16;
     }
     #settings-shell {
         width: 100%;
         height: 100%;
-        background: #0d1117;
+        background: #090e16;
     }
     #settings-topbar {
         width: 1fr;
         height: 2;
         padding: 0 2;
         align: left middle;
-        color: #f0f6fc;
+        color: #e4eaf4;
     }
-    #settings-title { width: auto; color: #f0f6fc; text-style: bold; }
+    #settings-title { width: auto; color: #e4eaf4; text-style: bold; }
     #settings-group { width: 1fr; color: #6e7681; padding-left: 2; }
-    #settings-top-hint { width: auto; color: #8b949e; }
+    #settings-top-hint { width: auto; color: #8290a6; }
     #settings-tabs {
         width: 1fr;
         height: 2;
         padding: 0 2;
         align: left middle;
-        border-bottom: solid #30363d;
-        color: #8b949e;
+        border-bottom: solid #293443;
+        color: #8290a6;
     }
     .settings-tab { width: auto; margin-right: 3; }
-    .settings-tab.-active { color: #f0f6fc; text-style: bold; }
+    .settings-tab.-active { color: #e4eaf4; text-style: bold; }
     #settings-body { width: 1fr; height: 1fr; }
     #settings-sidebar {
         width: 28;
         height: 1fr;
         padding: 1 2;
-        background: #0d1117;
-        border-right: solid #30363d;
+        background: #090e16;
+        border-right: solid #293443;
     }
-    #settings-sidebar-title { color: #8b949e; padding: 0 1 1 1; }
+    #settings-sidebar-title { color: #8290a6; padding: 0 1 1 1; }
     #settings-nav {
         width: 1fr;
         height: 1fr;
         padding: 0;
         border: none;
         background: transparent;
-        color: #8b949e;
+        color: #8290a6;
     }
     #settings-nav:focus { border: none; background: transparent; }
     #settings-nav > .option-list--option,
@@ -91,14 +93,14 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
     }
     #settings-nav > .option-list--option-highlighted {
         background: #212b36;
-        color: #f0f6fc;
+        color: #e4eaf4;
         text-style: bold;
-        border-left: thick #58a6ff;
+        border-left: thick #319cff;
     }
-    #settings-nav > .option-list--option-hover { background: #1c2430; color: #f0f6fc; }
+    #settings-nav > .option-list--option-hover { background: #1c2430; color: #e4eaf4; }
     #settings-main { width: 1fr; height: 1fr; padding: 1 2; }
-    #settings-heading { height: auto; padding: 0 1; text-style: bold; color: #f0f6fc; }
-    #settings-description { height: auto; padding: 0 1 1 1; color: #8b949e; }
+    #settings-heading { height: auto; padding: 0 1; text-style: bold; color: #e4eaf4; }
+    #settings-description { height: auto; padding: 0 1 1 1; color: #8290a6; }
     #settings-pages { width: 1fr; height: 1fr; }
     .settings-page { width: 1fr; height: auto; min-height: 1fr; padding: 0 1 2 1; display: none; }
     .settings-page.-visible { display: block; }
@@ -108,20 +110,20 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
         min-height: 4;
         padding: 1 0;
         align: left middle;
-        border-bottom: solid #30363d;
+        border-bottom: solid #293443;
     }
     .setting-copy { width: 1fr; height: auto; padding-right: 2; }
-    .setting-label { margin: 0; color: #c9d1d9; text-style: bold; }
-    .setting-note { color: #8b949e; margin: 0; }
-    .setting-row Select { width: 28; margin: 0; background: #21262d; border: solid #30363d; }
-    .setting-row Checkbox { width: 28; margin: 0; color: #c9d1d9; }
-    Checkbox { margin: 1 0; color: #c9d1d9; }
+    .setting-label { margin: 0; color: #e4eaf4; text-style: bold; }
+    .setting-note { color: #8290a6; margin: 0; }
+    .setting-row Select { width: 28; margin: 0; background: #21262d; border: solid #293443; }
+    .setting-row Checkbox { width: 28; margin: 0; color: #e4eaf4; }
+    Checkbox { margin: 1 0; color: #e4eaf4; }
     #tool-grid { height: auto; layout: grid; grid-size: 2; grid-gutter: 1 2; grid-rows: 3; }
     #tool-grid Checkbox { margin: 0; }
-    #settings-footer { height: 2; padding: 0 2; align: left middle; border-top: solid #30363d; }
-    #settings-hints { color: #8b949e; }
+    #settings-footer { height: 2; padding: 0 2; align: left middle; border-top: solid #293443; }
+    #settings-hints { color: #8290a6; }
     ConfirmScreen, HelpScreen { align: center middle; }
-    #dialog-panel { width: 68; height: auto; border: solid #30363d; padding: 2; background: #161b22; }
+    #dialog-panel { width: 68; height: auto; border: solid #293443; padding: 2; background: #0d1420; }
     #dialog-actions { height: 3; align: right middle; }
     #dialog-actions Button { margin-left: 1; }
     """
@@ -137,6 +139,7 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
         enabled_tools: tuple[str, ...] = (),
         permission_mode: str = "default",
         show_thinking: bool = True,
+        stream_animation: bool = True,
     ) -> None:
         super().__init__()
         self._providers = providers
@@ -148,6 +151,7 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
         self._enabled_tools = set(enabled_tools)
         self._permission_mode = permission_mode
         self._show_thinking = show_thinking
+        self._stream_animation = stream_animation
 
     def compose(self) -> ComposeResult:
         with Vertical(id="settings-shell"):
@@ -215,10 +219,15 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
                                 yield Checkbox("显示", value=self._show_thinking, id="thinking")
                             with Horizontal(classes="setting-row"):
                                 with Vertical(classes="setting-copy"):
+                                    yield Static("流式动画", classes="setting-label")
+                                    yield Static("关闭后模型输出收到即显示，不做逐字揭示。", classes="setting-note")
+                                yield Checkbox("启用", value=self._stream_animation, id="stream-animation")
+                            with Horizontal(classes="setting-row"):
+                                with Vertical(classes="setting-copy"):
                                     yield Static("工具权限模式", classes="setting-label")
                                     yield Static("控制写入文件和执行命令前是否需要确认。", classes="setting-note")
                                 yield Select(
-                                    [("请求批准（写入和命令需确认）", "default"), ("帮我批准（写入自动允许，命令仍需确认）", "acceptEdits"), ("规划（只允许规划文件写入）", "plan"), ("完全访问权限（可不受限制地访问互联网和电脑上的任何文件）", "bypassPermissions")],
+                                    [(f"{MODE_LABELS[mode]}（{MODE_DESCRIPTIONS[mode]}）", mode) for mode in PERMISSION_MODES],
                                     value=getattr(self, "_permission_mode", "default"), allow_blank=False, id="permission-mode",
                                 )
                         with Vertical(classes="settings-page", id="page-appearance"):
@@ -283,6 +292,7 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
             enabled_tools=enabled,
             permission_mode=str(self.query_one("#permission-mode", Select).value),
             show_thinking=self.query_one("#thinking", Checkbox).value,
+            stream_animation=self.query_one("#stream-animation", Checkbox).value,
         )
 
     def action_cancel(self) -> None:
@@ -341,6 +351,9 @@ class HelpScreen(ModalScreen[None]):
                 "Esc         关闭补全 / 取消生成\n"
                 "←           打开设置\n"
                 "Shift+Tab   切换权限模式\n"
+                "Ctrl+G      选择性能挡位（快速 / 均匀 / 极致）\n"
+                "Ctrl+A      全选输入框\n"
+                "Ctrl+P      粘贴剪贴板图片（存为文件，只插路径）\n"
                 "Ctrl+C      取消本轮 / 退出\n\n"
                 + self.registry.help_text(), markup=False,
             )
@@ -363,7 +376,7 @@ class InlinePermission(Static):
 
     can_focus = True
     OPTIONS = (("allow_once", "仅允许这一次"), ("allow_always", "始终允许"), ("deny", "拒绝"))
-    AMBER = "#e3b341"
+    AMBER = "#f8ca34"
 
     CSS = """
     InlinePermission { padding: 0 0 0 2; background: transparent; }

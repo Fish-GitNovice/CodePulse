@@ -14,6 +14,7 @@ from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtWidgets import QApplication
 
 from codepulse import desktop_conversations, desktop_glass
+from codepulse import sessions as session_store
 from codepulse.conversation import Conversation
 from codepulse.llm import ToolUseBlock
 from codepulse.sessions import save_session
@@ -42,6 +43,9 @@ def window(qapp, monkeypatch, tmp_path):
             providers=[SimpleNamespace(name="local", model="test-model")]
         ),
     )
+    # 预置档案写进桌面端的作用域：会话记录按客户端分域后，按默认（终端）作用域
+    # 写下的会话不会出现在桌面端窗口里。
+    session_store.set_client(session_store.CLIENT_DESKTOP)
     for session_id, turns in (("small", 3), ("paged", 55),
                               ("large", LARGE_TURNS), ("thousand", 1_000)):
         conversation = Conversation()
@@ -478,7 +482,7 @@ def test_the_background_gate_catches_a_heavy_page_in_a_small_archive(window, qap
     """
     view = window.conversation_view
     project = str(window.project)
-    archive = window.project / ".codepulse" / "sessions" / "heavy-tool-calls" / "conversation.jsonl"
+    archive = window.project / ".codepulse" / "sessions" / "desktop" / "heavy-tool-calls" / "conversation.jsonl"
     assert archive.stat().st_size < 8 * 1024 * 1024  # 老阈值会放它同步走
     assert view._requires_background_load(project, "heavy-tool-calls") is True
 

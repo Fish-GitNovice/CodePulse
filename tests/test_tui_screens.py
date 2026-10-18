@@ -19,6 +19,7 @@ from codepulse.tool import new_default_registry
 from codepulse.tui.app import CodePulseApp
 from codepulse.tui.rewind import RewindScreen
 from codepulse.tui.select import ProviderSelectScreen
+from codepulse.tui.teams import TeamsScreen
 from codepulse.tui.tasks import build_task_notification, consume_task_done
 from codepulse.tui.worktree_adapter import WorktreeAdapter
 from codepulse.worktree import ExitAction
@@ -83,6 +84,61 @@ def test_provider_select_treats_a_missing_option_id_as_cancel():
     probe.on_option_list_option_selected(SimpleNamespace(option_id=None))
     probe.on_option_list_option_selected(SimpleNamespace(option_id="1"))
     assert probe.dismissed == [None, 1]
+
+
+def test_provider_select_without_providers_shows_how_to_configure_and_escape_exits():
+    """空列表也要有出路：提示怎么配置，Esc 能退出——不能晾成一个"卡死"的空面板。"""
+
+    async def check():
+        app = App()
+        picked = []
+        async with app.run_test() as pilot:
+            app.push_screen(ProviderSelectScreen([]), picked.append)
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, ProviderSelectScreen)
+            texts = " ".join(str(static.render()) for static in screen.query(Static))
+            assert "尚未配置任何 provider" in texts
+            assert "config.yaml" in texts
+            await pilot.press("escape")
+            await pilot.pause()
+        return picked
+
+    assert asyncio.run(check()) == [None]
+
+
+# ── teams.py：团队面板必须能被 Esc 关掉 ─────────────────────────
+
+def test_teams_screen_escape_closes_the_screen():
+    """回归：TeamsScreen 缺 action_cancel 时，主应用的 priority Esc 委派会
+    把按键整个吞掉，用户被困在琥珀色面板里。Esc 必须能关掉它。"""
+
+    async def check():
+        app = App()
+        async with app.run_test() as pilot:
+            app.push_screen(TeamsScreen(manager=None))
+            await pilot.pause()
+            assert isinstance(app.screen, TeamsScreen)
+            # 契约：主应用 action_cancel_turn 只会调 screen.action_cancel，
+            # 这个动作缺失 = Esc 被吞。
+            assert callable(getattr(TeamsScreen, "action_cancel", None))
+            await pilot.press("escape")
+            await pilot.pause()
+            assert len(app.screen_stack) == 1, "Esc 之后团队面板应当已关闭"
+
+    asyncio.run(check())
+
+
+def test_teams_screen_lists_placeholder_when_there_are_no_members():
+    async def check():
+        app = App()
+        async with app.run_test() as pilot:
+            app.push_screen(TeamsScreen(manager=None))
+            await pilot.pause()
+            labels = _labels(app.screen)
+            assert labels == ["当前没有队员；让 Agent 创建团队并派发任务。"]
+
+    asyncio.run(check())
 
 
 # ── rewind.py：两步回滚选单 ────────────────────────────────────

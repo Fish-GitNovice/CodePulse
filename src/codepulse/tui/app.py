@@ -3,9 +3,9 @@
 布局（自上而下）：
   Transcript#log     同一个滚动区包含历史消息和当前流式回复
     Static#streaming  紧接最后一条消息的等待动画与回复增量
-  Horizontal#inputbar 输入行：独立的 › 提示符 + 多行输入框
-  Static#command-hint 命令入口提示；展开补全菜单时隐藏
-  Static#statusbar    底部状态栏：左 模型名 · provider，右 快捷键提示
+  Horizontal#inputbar 输入行：独立的 ❯ 提示符 + 多行输入框
+  Static#capability-menu 性能挡位选择器（Ctrl+G，默认隐藏）
+  Static#statusbar    底部状态栏：左 模型 / 权限 / 上下文 / 用量，右 ⚡ 挡位 + Shift+Tab 权限
 
 状态与职责边界：本文件持有**全部**可变状态（provider / conversation /
 cur_reply / stream_task / turn_thinking）；stream.py 只是"事件 → 界面"的
@@ -43,8 +43,21 @@ from textual.message import Message
 from textual.timer import Timer
 from textual.widgets import Static, TextArea
 
+from dataclasses import replace
+
 from .. import __version__, prompt, sessions
 from ..agent import Phase, PlanMode, ToolEvent
+from ..capability import (
+    CAPABILITY_DIRECTIVES,
+    CAPABILITY_MODES,
+    VALID_CAPABILITIES,
+    capability_description,
+    capability_title,
+    cycle_capability,
+    normalize_capability,
+    token_budget,
+)
+from ..editstat import EDIT_TOOLS, edit_stats
 from ..agent.agent_tool import AgentTool, SubAgentHost
 from ..permission import PermissionEngine, PermissionRequest
 from ..config import ProviderConfig
@@ -79,8 +92,17 @@ from ..memory import MemoryManager, MemoryExtractor, load_instructions
 from ..filehistory import FileHistory
 from .rewind import RewindScreen
 from .history import SessionScreen
+from .clipboard_image import (
+    ClipboardImageError,
+    attachments_dir,
+    clean_pasted_text,
+    clipboard_text_available,
+    display_path,
+    store_pasted_image,
+)
 from .commands import CommandUI, dispatch_slash, new_command_registry
-from .complete import CompletionMenu
+from .complete import CapabilityMenu, CompletionMenu
+from .model_menu import MAX_ROWS as MODEL_MENU_ROWS, ModelEntry, ModelMenu, build_entries
 from .settings import ConfirmScreen, HelpScreen, InlinePermission, SettingsResult, SettingsScreen
 from .select import ProviderSelectScreen
 from .stream import consume_stream, tick
@@ -88,16 +110,34 @@ from .tasks import consume_task_done
 from .transcript import Transcript
 from .worktree_adapter import WorktreeAdapter
 from .view import (
+    MARKDOWN_THEME,
     elapsed_block,
     assistant_block,
+    capability_menu_view,
     error_block,
-    header_block,
+    failure_context_block,
+    hint_block,
+    model_menu_view,
+    model_switch_block,
+    notice_block,
+    permission_strip,
+    startup_block,
     status_bar,
+    stream_meta,
     streaming_view,
+    topbar_view,
+    turn_change_block,
     user_block,
     tool_line,
     tool_result_summary,
-    tool_running_view,
+)
+
+
+# 没有任何 provider 时的统一提示：设置页、/model 面板与 /model <名称> 共用一份文案，
+# 免得同一件事在不同入口说法不一致。
+NO_PROVIDER_HINT = (
+    "尚未配置任何 provider：请在 config.yaml 的 providers 段添加至少一项"
+    "（含 name / model / api_key），保存后重启。"
 )
 
 
@@ -106,7 +146,25 @@ class InputArea(TextArea):
 
     TextArea 默认把 Enter 当作"插入换行"，所以必须拦截：
     stop + prevent_default 之后自己 post_message 给 app 处理。
+
+    另有两处覆盖 TextArea 的默认绑定：
+
+    - **Ctrl+A**：TextArea 把它绑成 home 的别名（光标到行首），文本框的通用语义
+      是"全选"——粘贴完长文本要整体替换 / 重来，第一反应就是它。Home 键仍然到行首。
+    - **Ctrl+P / Ctrl+V**：图片粘贴。终端把 Ctrl+V 留给自己且只送文本，剪贴板里
+      只有位图时什么都不会到应用里（详见 clipboard_image 模块），所以图片粘贴
+      由 Ctrl+P 承担；Ctrl+V 只在终端不接管它时生效，先看图片再看文本。
     """
+
+    # 关闭光标闪烁：Textual 默认让光标一亮一灭（0.5s 周期），截屏/录屏时
+    # 光标时有时无，观感也躁。改为常显——打字位置仍然可见，只是不再闪。
+    cursor_blink = False
+
+    BINDINGS = [
+        Binding("ctrl+a", "select_all", "全选", show=False),
+        Binding("ctrl+p", "paste_image", "粘贴图片", show=False),
+        Binding("ctrl+v", "paste", "粘贴", show=False),
+    ]
 
     class Submitted(Message):
         def __init__(self, value: str) -> None:
@@ -119,6 +177,12 @@ class InputArea(TextArea):
         self._history_index: int | None = None
         self._history_draft = ""
         self._history_change_pending = False
+
+    def load_history(self, entries: list[str]) -> None:
+        """装载启动时读到的历史（App 在挂载后注入），随后由本组件自己维护。"""
+        self._input_history = list(entries)
+        self._history_index = None
+        self._history_draft = ""
 
     def remember_submission(self, text: str) -> None:
         """Remember a submitted prompt for arrow-key history navigation."""
@@ -157,6 +221,43 @@ class InputArea(TextArea):
             return
         self._load_history_entry(self._input_history[self._history_index])
 
+    def insert_path(self, text: str) -> None:
+        """把路径插到光标处（有选区就整体替换），供 Ctrl+P / `/paste` 复用。"""
+        if result := self._replace_via_keyboard(text, *self.selection):
+            self.move_cursor(result.end_location)
+        self.focus()
+
+    def action_paste_image(self) -> None:
+        """Ctrl+P：剪贴板里的图片存成文件，输入框里只插路径。"""
+        paste = getattr(self.app, "paste_clipboard_image", None)
+        if paste is not None:
+            paste()
+
+    def action_paste(self) -> None:
+        """Ctrl+V：剪贴板里有图片就插路径，否则走 TextArea 原本的文本粘贴。
+
+        重写而不是另加动作：终端不接管 Ctrl+V 时（Linux / macOS 上多数终端）
+        这本就是粘贴的唯一入口，文本粘贴的行为必须原样保留。剪贴板里同时有文本
+        和图片时以文本为准（复制网页图文时不能把整段文字换成一个路径）。
+        """
+        paste = getattr(self.app, "paste_clipboard_image", None)
+        if clipboard_text_available() is not True and paste is not None and paste(quiet=True):
+            return
+        super().action_paste()
+
+    async def _on_paste(self, event: events.Paste) -> None:
+        """粘贴事件：普通文本照旧；粘进来的正好是图片文件路径时留下干净地址。
+
+        Windows Terminal 会把"复制的文件"当路径文本送进来（带引号的绝对路径），
+        拖拽文件进窗口同路；位图剪贴板它什么都不送，那条路走 Ctrl+P / `/paste`。
+        """
+        cleaned = clean_pasted_text(event.text, getattr(self.app, "cwd", os.getcwd()))
+        if cleaned is None:
+            return  # 交给 TextArea 的默认粘贴
+        event.prevent_default()
+        event.stop()
+        self.insert_path(cleaned)
+
     @on(TextArea.Changed)
     def _input_changed(self, event: TextArea.Changed) -> None:
         if self._history_change_pending:
@@ -169,6 +270,18 @@ class InputArea(TextArea):
         self._history_draft = ""
 
     async def _on_key(self, event: events.Key) -> None:
+        # 模型选择器 / 性能挡位选择器 / 斜杠补全共用"输入框内的键盘弹层"：
+        # 谁开着谁先吃按键。
+        handle_model = getattr(self.app, "_handle_model_key", None)
+        if handle_model is not None and handle_model(event):
+            event.stop()
+            event.prevent_default()
+            return
+        handle_capability = getattr(self.app, "_handle_capability_key", None)
+        if handle_capability is not None and handle_capability(event):
+            event.stop()
+            event.prevent_default()
+            return
         handle_completion = getattr(self.app, "_handle_completion_key", None)
         if handle_completion is not None and handle_completion(event):
             event.stop()
@@ -188,6 +301,11 @@ class InputArea(TextArea):
         if event.key == "enter":
             event.stop()
             event.prevent_default()
+            # 权限回显条：选好档位后按 Enter 立刻收起，不必等 2.5 秒的定时器。
+            # 组件不依赖 app 内部：先 getattr 探测，独立复用时跳过。
+            dismiss_strip = getattr(self.app, "dismiss_permission_strip", None)
+            if dismiss_strip is not None:
+                dismiss_strip()
             text = self.text.strip()
             if text:
                 # post_message 而非直接调用：让事件走 Textual 的消息循环，
@@ -211,26 +329,20 @@ class InputArea(TextArea):
 class CodePulseApp(SessionHost, App):
     TITLE = "CodePulse"
 
-    @staticmethod
-    def _host_background() -> str:
-        """Choose the same kind of background as the terminal host."""
-        emulator = os.environ.get("TERMINAL_EMULATOR", "").lower()
-        term_program = os.environ.get("TERM_PROGRAM", "").lower()
-        if (
-            os.environ.get("PYCHARM_HOSTED")
-            or "jetbrains" in emulator
-            or "jetbrains" in term_program
-        ):
-            # Matches the dark gray used by JetBrains' integrated terminal.
-            return "#191a1c"
-        return "ansi_default"
+    # Textual 默认把 Ctrl+P 绑给自带的命令面板，而且是 priority 绑定——App 层先于
+    # 输入框执行，会把图片粘贴的 Ctrl+P 整个吃掉。面板在这个应用里还只进不出：
+    # 关闭它的 Esc 会被本应用的取消绑定先接走（cancel_turn 只认带 action_cancel 的
+    # 模态屏，面板没有），按下 Ctrl+P 就卡在面板里。CodePulse 自己的入口是 `/` 补全、
+    # Ctrl+K 总览和设置里的帮助，用不到 Textual 面板，直接关掉，把 Ctrl+P 让给
+    # 图片粘贴（见 InputArea）。
+    ENABLE_COMMAND_PALETTE = False
 
     def _background_for_theme(self) -> str:
-        if self.preferences.theme == "dark":
-            return "#0d1117"
+        # 深色是终端版的默认形态（顶栏 / 状态栏的 chrome 色基于它取对比度）；
+        # light 保留给浅底终端，system 与 dark 同色。
         if self.preferences.theme == "light":
             return "#f6f8fa"
-        return self._host_background()
+        return "#090e16"
 
     def _apply_theme(self) -> None:
         background = self._background_for_theme()
@@ -238,6 +350,13 @@ class CodePulseApp(SessionHost, App):
         input_area = self.query_one("#input", InputArea)
         input_area.styles.background = background
         input_area.styles.background_tint = background + " 0%"
+
+    def _apply_stream_animation(self) -> None:
+        """把「流式动画」偏好同步到转录流：关闭时收到即显示，不做逐字揭示。"""
+        try:
+            self.query_one("#log", Transcript).instant = not self.preferences.stream_animation
+        except Exception:
+            return
 
     # 流式等待动画的帧序列（braille 字符轮播）
     FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
@@ -249,20 +368,37 @@ class CodePulseApp(SessionHost, App):
         Binding("ctrl+o", "load_earlier", "更早记录", priority=True),
         Binding("ctrl+c", "quit", "退出", priority=True),
         Binding("shift+tab", "cycle_permission_mode", "权限模式", priority=True),
+        # 性能挡位（能力模式）：Ctrl+G 打开输入框内的纯键盘选择器。
+        Binding("ctrl+g", "open_capability", "性能挡位", priority=True),
+        # 命令与快捷键总览：和设置页里的「帮助」是同一个屏，但不必先开设置。
+        Binding("ctrl+k", "show_help", "帮助", priority=True),
+        # 长篇回答翻页：priority 抢在 TextArea 之前，输入框只有几行不需要翻页。
+        Binding("pageup", "scroll_page_up", "上翻", priority=True),
+        Binding("pagedown", "scroll_page_down", "下翻", priority=True),
     ]
 
     CSS = """
-    /* Let the host terminal or IDE terminal provide the background. */
+    /* 深色主背景；chrome 行（顶栏 / 状态栏）用略亮的 #0d1420 区分层级。 */
     App {
-        background: transparent;
+        background: #090e16;
+        /* 默认前景：正文块用 Rich 样式覆盖，这里兜住没有显式着色的文本。 */
+        color: #e4eaf4;
         &:ansi {
             background: ansi_default;
         }
     }
     Screen {
-        background: transparent;
+        background: #090e16;
+        color: #e4eaf4;
         width: 100%;
         height: 100%;
+    }
+    /* 固定顶栏：品牌与全局快捷键，不参与转录流滚动。 */
+    #topbar {
+        height: 1;
+        width: 100%;
+        padding: 0 1;
+        background: #0d1420;
     }
     #log {
         height: 1fr;
@@ -272,7 +408,7 @@ class CodePulseApp(SessionHost, App):
         scrollbar-size-vertical: 0;
         scrollbar-size-horizontal: 0;
         background: transparent;
-        padding: 0;
+        padding: 0 1;
     }
     #streaming {
         height: auto;
@@ -293,19 +429,25 @@ class CodePulseApp(SessionHost, App):
         padding: 0;
         background: transparent;
     }
+    /* 输入区：圆角描边，聚焦时描边转品牌蓝。 */
     #inputbar {
         height: auto;
-        min-height: 1;
-        max-height: 6;
+        min-height: 3;
+        max-height: 8;
         width: 100%;
-        padding: 0;
+        margin: 0 1;
+        padding: 0 1;
         align: left top;
         background: transparent;
+        border: round #293443;
+    }
+    #inputbar:focus-within {
+        border: round #319cff;
     }
     #glyph {
         width: 2;
         height: 1;
-        color: #7d8590;
+        color: #319cff;
         background: transparent;
     }
     #input {
@@ -315,15 +457,14 @@ class CodePulseApp(SessionHost, App):
         max-height: 6;
         border: none;
         outline: none;
-        /* TextArea's syntax theme needs a concrete background; ansi_default
-           follows the terminal instead of painting a surface rectangle. */
-        background: ansi_default !important;
-        background-tint: ansi_default 0% !important;
+        /* TextArea 的语法主题需要具体背景；用主背景色让圆角内部看起来是镂空的。 */
+        background: #0b111b !important;
+        background-tint: #0b111b 0% !important;
         padding: 0;
     }
     #input:focus {
         border: none;
-        background: ansi_default !important;
+        background: #0b111b !important;
     }
     #input .text-area--cursor-line {
         background: transparent;
@@ -336,35 +477,42 @@ class CodePulseApp(SessionHost, App):
         background: transparent;
         padding: 0;
     }
-    #command-hint {
-        height: 1;
+    /* 性能挡位选择器：Ctrl+G 打开，纯键盘操作，位于输入框与状态栏之间。 */
+    #capability-menu {
+        height: auto;
         width: 100%;
-        padding: 0 0 0 2;
-        color: #7d8590;
+        display: none;
+        padding: 0 0 0 3;
         background: transparent;
     }
+    /* 权限切换回显条：Shift+Tab 后亮几秒，单行无边框，不接管任何按键。 */
+    #permission-strip {
+        height: auto;
+        width: 100%;
+        display: none;
+        padding: 0;
+        background: transparent;
+    }
+    /* 模型选择器：/model 打开，位于转录区与输入框之间（与输入框同宽的圆角面板）。 */
+    #model-menu {
+        height: auto;
+        width: 100%;
+        display: none;
+        margin: 1 1 0 1;
+        padding: 0;
+        background: transparent;
+    }
+    /* 底部状态栏：与顶栏同色，上下 chrome 夹住内容区。 */
     #statusrow {
         height: 1;
         width: 100%;
-        margin-top: 1;
         align: left middle;
-        background: transparent;
+        background: #0d1420;
     }
-    #settings-button {
-        /* 保留模型原来的起始位置，箭头在预留区右对齐靠近模型。 */
-        width: 5;
-        min-width: 5;
-        height: 1;
-        padding: 0;
-        content-align: right middle;
-        background: transparent;
-        color: #7d8590;
-    }
-    #settings-button:hover { color: #58a6ff; background: transparent; }
     #statusbar {
         height: 1;
         width: 1fr;
-        padding: 0 0 0 1;
+        padding: 0 1 0 0;
         background: transparent;
     }
     """
@@ -377,15 +525,41 @@ class CodePulseApp(SessionHost, App):
         self.cmd_registry = new_command_registry()
         self.command_ui = CommandUI(self)
         self.completion = CompletionMenu()
+        # 性能挡位（能力模式）：输入框内的键盘选择器状态 + 当前档位。
+        self.capability_menu = CapabilityMenu()
+        # 模型选择器（/model）：与挡位同属输入框上方的键盘面板，状态独立。
+        self.model_menu = ModelMenu()
         self.cwd = str(self.registry.cwd)
+        # 终端是本进程的客户端作用域：会话只写进终端自己的存储根，桌面端的记录
+        # 不会出现在 `/resume` 列表里（反之亦然）。必须在建 `SessionController`
+        # 之前定下来——它构造 `SessionRuntime` 时就会用到会话目录。
+        sessions.set_client(sessions.CLIENT_TERMINAL)
         self.session_controller = SessionController(self.cwd)
         self.current_tools: dict[str, ToolEvent] = {}
+        # 工具行 widget：状态（⠋ → ✓/✗）在同一行里原地更新，避免重复打印。
+        self._tool_widgets: dict[str, Static] = {}
         self.providers = providers
         self.preferences_path = preferences_path or os.path.join(self.cwd, ".codepulse", "settings.yaml")
         self.permission_engine = PermissionEngine(self.cwd, sandbox=getattr(self.registry, "sandbox", None))
         self.preferences = load_preferences(self.preferences_path, len(providers), default_permission_mode=self.permission_engine.mode)
         self.permission_engine.set_mode(self.preferences.permission_mode)
-        self.current_provider_index = self.preferences.provider_index
+        # 钳制到当前 providers 范围：preferences 里可能残留被删掉的 provider 序号
+        # （config 从 3 条减到 1 条后旧 index=2 会在启动时 IndexError）。
+        self.current_provider_index = (
+            min(max(self.preferences.provider_index, 0), len(providers) - 1) if providers else 0
+        )
+        # 性能挡位：与权限模式一样，是"应用级偏好"，跨会话 / 换项目保持不变。
+        self.capability_mode = normalize_capability(self.preferences.capability_mode)
+        # 权限切换回显条的自动消失计时器：同一时间最多一个（新切换会覆盖旧的）。
+        self._permission_strip_timer: Timer | None = None
+        # provider 出厂时的单轮输出预算，用于均匀档恢复原值（见 _apply_capability_budget）。
+        self._base_max_output_tokens: int | None = None
+        # 上下文占用可视化：只在 token 事件 / 回合边界重算，避免每帧遍历历史。
+        self._context_tokens = 0
+        self._context_window = 0
+        self._context_threshold = 0
+        # 本轮写文件类工具的行数增减，回合结束时汇总成变更卡。
+        self._turn_edits: list[tuple[str, int, int]] = []
         # 子 Agent：角色目录与后台任务管理器都由 cli 在启动期构造好传进来；
         # 两个都为 None 时（部分测试）相关命令退化成空列表，不影响主流程。
         self.subagent_catalog = subagent_catalog
@@ -420,6 +594,11 @@ class CodePulseApp(SessionHost, App):
         self.cur_reply = ""                         # 本轮流式回复的增量缓冲
         self.cur_thinking = ""                      # 本轮模型推理缓冲（展示用）
         self.turn_start = 0.0                       # 本轮计时起点（time.monotonic）
+        self.turn_iteration = 0                     # 本轮已开始的循环轮次（第几轮请求）
+        self.first_output_at: float | None = None   # 本轮第一个输出事件时刻（首字延迟）
+        self.turn_input_tokens = 0                  # 本轮累计输入 token（跨轮次累加）
+        self.turn_output_tokens = 0                 # 本轮累计输出 token（跨轮次累加）
+        self._tool_started_at: dict[str, float] = {}  # 工具开始执行时刻（tool_id → monotonic）
         self.stream_task: asyncio.Task | None = None  # 非空 = 正在流式（拒绝新提交）
         self._active_prompt: InlinePermission | None = None  # 当前待回答的内联权限确认条
         self._prompt_lock = asyncio.Lock()  # 并发只读确认逐个出现，避免焦点争夺
@@ -521,11 +700,17 @@ class CodePulseApp(SessionHost, App):
             if self.stream_task is None and self.provider is not None and not self._session_closing:
                 self.turn_mode = PlanMode.PLAN if self.plan_mode else PlanMode.NORMAL
                 self.turn_start = time.monotonic()
+                self.turn_iteration = 0
+                self.first_output_at = None
+                self.turn_input_tokens = self.turn_output_tokens = 0
+                self._tool_started_at.clear()
+                self.query_one("#log", Transcript).begin_stream()
                 self.cur_reply = ""
                 self.frame_index = 0
                 self.input_tokens = self.output_tokens = self.cache_read = self.cache_write = 0
                 self.stream_task = asyncio.create_task(consume_stream(self))
                 self.refresh_timer = self.set_interval(0.1, lambda: tick(self))
+                self.refresh_streaming_view()
 
     def subagent_host(self) -> SubAgentHost | None:
         """给子 Agent 的可共享基础设施；模型未就绪时返回 None。"""
@@ -693,25 +878,33 @@ class CodePulseApp(SessionHost, App):
     # ── 界面组装 ──────────────────────────────────────────────
 
     def compose(self) -> ComposeResult:
+        # 顶栏是固定 chrome：品牌与全局快捷键任何时候都可见，不随转录流滚走。
+        yield Static(id="topbar", markup=False)
         yield Transcript(id="log")
-        # 命令提示/补全位于输入框上方，和常见终端 Composer 的交互一致。
-        yield Static("/help 帮助 · /skill 技能 · Ctrl+T 团队", id="command-hint", markup=False)
+        # 补全菜单位于输入框上方，和常见终端 Composer 的交互一致。
+        # 常驻的命令提示行不再提供：帮助入口收在 Ctrl+K 总览与 /help 命令里，
+        # chrome 只挂不显然的开关，不铺提示。
         yield Static("", id="team-status", markup=False)
+        # 模型选择面板：/model 打开，压在输入框上方（与补全菜单同一层，互斥）。
+        yield Static(id="model-menu", markup=False)
         yield Static(id="completion", markup=False)
         with Horizontal(id="inputbar"):
-            yield Static("›", id="glyph")
-            yield InputArea(id="input", placeholder="Ask CodePulse to do anything…")
+            yield Static("❯", id="glyph")
+            yield InputArea(id="input", placeholder="输入问题，按 Enter 发送…")
+        # 性能挡位选择器：Ctrl+G 打开，纯键盘操作，位于输入框与状态栏之间。
+        # 当前档位不在这里常驻——它已经收进状态栏右侧的 ⚡ 徽标，省一行高度。
+        yield Static(id="capability-menu", markup=False)
+        # 权限模式的切换回显条：Shift+Tab 拨一档时亮出来看一眼，几秒后自动消失。
+        # 与模型面板（输入框上方、带边框、接管按键）刻意是两种交互。
+        yield Static(id="permission-strip", markup=False)
         with Horizontal(id="statusrow"):
-            yield Static("←", id="settings-button")
+            # 状态栏最左就是运行指示（模型名前的绿点），不再放设置入口——
+            # 设置已由命令面板承担（设计稿 status-left 同样只有 led + 模型名）。
             yield Static(id="statusbar")
 
-    @on(events.Click, "#settings-button")
-    def _settings_button_clicked(self, event: events.Click) -> None:
-        event.stop()
-        self.action_open_settings()
-
     async def on_mount(self) -> None:
-        self.query_one("#input", InputArea)._input_history = prompt_history.load(Path(self.cwd) / ".codepulse")
+        self._apply_input_height_cap()
+        self.query_one("#input", InputArea).load_history(prompt_history.load(Path(self.cwd) / ".codepulse"))
         self.memory_manager.rebuild_index()
         cleanup = asyncio.create_task(asyncio.to_thread(sessions.clean_expired_sessions, self.cwd, current_session=self.context_runtime.session_id))
         self._background_tasks.add(cleanup)
@@ -720,18 +913,22 @@ class CodePulseApp(SessionHost, App):
             sweep = asyncio.create_task(self._sweep_stale_worktrees())
             self._background_tasks.add(sweep)
             sweep.add_done_callback(self._background_tasks.discard)
-        host_background = self._background_for_theme()
-        # Textual renders terminal cells itself, so explicitly paint the host
-        # color when the IDE exposes its terminal identity.
-        self.screen.styles.background = host_background
-        self.query_one("#input", InputArea).styles.background = host_background
-        self.query_one("#input", InputArea).styles.background_tint = host_background + " 0%"
-        self.query_one("#log", Transcript).write(
-            header_block(__version__, prompt.TAGLINE, self.cwd)
-        )
-        self.query_one("#statusbar", Static).update(status_bar("未连接", "-", permission_mode=self.preferences.permission_mode))
+        # Markdown 的标题 / 代码块配色靠 console 主题覆盖 Rich 默认值
+        # （默认 h2 是洋红，与品牌蓝的主调冲突）。
+        self.console.push_theme(MARKDOWN_THEME)
+        self._apply_theme()
+        self._apply_stream_animation()
+        self.query_one("#topbar", Static).update(topbar_view(__version__))
+        self.query_one("#log", Transcript).write(startup_block(self.cwd))
+        self._render_capability()
+        self._refresh_statusbar()
         if self.mcp_manager is not None:
-            await self._connect_mcp_servers()
+            # 只发起，不等待。连接 MCP 会弹信任确认屏并等用户点击，而弹屏本身也要靠
+            # 消息泵挂载和绘制：在 on_mount 里 await「等界面回应」，泵就停转，首帧永远
+            # 画不出来——终端只剩一块全黑窗口（工具表和状态栏都在，但看不见）。
+            mcp_task = asyncio.create_task(self._connect_mcp_servers())
+            self._background_tasks.add(mcp_task)
+            mcp_task.add_done_callback(self._background_tasks.discard)
         # 单 provider 直接就绪；多条先弹选择屏，选定后回调 _setup_provider
         if len(self.providers) == 1:
             self._setup_provider(0)
@@ -754,7 +951,13 @@ class CodePulseApp(SessionHost, App):
         await self._dispatch_hook(HookEvent.SESSION_START)
 
     async def _confirm_modal(self, message: str) -> bool:
-        """弹 ConfirmScreen 并异步等待结果（on_mount 阶段可安全 await）。"""
+        """弹 ConfirmScreen 并异步等待结果。
+
+        只能在后台任务 / worker 里 await。弹屏要等消息泵把它挂载出来、用户点击后
+        才 dismiss，而 on_mount 里 await 它会把消息泵堵死：弹屏挂不上、首帧也画不出，
+        表现为启动后一块全黑的终端窗口（Textual 的 push_screen_wait 同样要求有
+        active worker，是同一个道理）。
+        """
         fut = asyncio.get_running_loop().create_future()
         self.push_screen(ConfirmScreen(message), lambda ok: fut.set_result(bool(ok)))
         return await fut
@@ -802,16 +1005,53 @@ class CodePulseApp(SessionHost, App):
         if not manager.clients:
             self.query_one("#log", Transcript).write(assistant_block("MCP：没有成功连接的服务器，内置工具仍可用。"))
 
-    def _setup_provider(self, index: int) -> None:
+    def _setup_provider(self, index: int | None) -> None:
+        if index is None:
+            # 选择屏被 Esc 关掉：没有 provider 就没有可运行的后端，直接退出，
+            # 不能留一个"看起来卡死"的空壳界面。
+            self.exit()
+            return
         self.current_provider_index = index
         cfg = self.providers[index]
         self.provider = new_provider(cfg)
         self.memory_extractor = MemoryExtractor(self.provider, self.memory_manager)
         if self.writer is not None:
             self.writer.model, self.writer.provider = self.provider.model, self.provider.name
-        self.query_one("#statusbar", Static).update(
-            status_bar(self.provider.model, self.provider.name, self.input_tokens, self.output_tokens, self.cache_read, self.cache_write, self.preferences.show_usage, self.preferences.permission_mode)
-        )
+        # 记下新 provider 出厂时的输出预算，再按当前性能挡位覆盖（均匀档恢复原值）。
+        underlying = getattr(self.provider, "provider", self.provider)
+        self._base_max_output_tokens = getattr(underlying, "_max_output_tokens", None)
+        self._apply_capability_budget()
+        self._update_context_meter()
+        self._render_capability()
+        self._refresh_statusbar()
+
+    # ── 图片粘贴 ──────────────────────────────────────────────
+
+    def paste_clipboard_image(self, *, quiet: bool = False) -> bool:
+        """Ctrl+P / `/paste` / 能收到 Ctrl+V 的终端：剪贴板图片 → 文件 → 插路径。
+
+        返回是否插入成功。`quiet=True` 是 Ctrl+V 的兜底路径用的：剪贴板里没有
+        图片时不要报错（那种情况该让 TextArea 的普通文本粘贴接管）。
+        """
+        log = self.query_one("#log", Transcript)
+        input_area = self.query_one("#input", InputArea)
+        try:
+            stored = store_pasted_image(attachments_dir(self.cwd))
+        except ClipboardImageError as exc:
+            log.write(error_block(str(exc)))
+            return False
+        if stored is None:
+            if not quiet:
+                log.write(error_block(
+                    "剪贴板里没有图片。截图或复制图片后按 Ctrl+P（也可以输入 /paste）；"
+                    "剪贴板的文本粘贴由终端负责，Ctrl+V 只在终端不接管它时才会走到这里。"
+                ))
+            return False
+        shown = display_path(stored, self.cwd)
+        # 尾随一个空格：接着打字时路径和后面的正文不会粘在一起（提交前会 strip）。
+        input_area.insert_path(shown + " ")
+        log.write(hint_block(f"图片已存为 {shown}，模型可用 read_image 读取"))
+        return True
 
     # ── 提交与流式 ────────────────────────────────────────────
 
@@ -823,7 +1063,6 @@ class CodePulseApp(SessionHost, App):
     def _render_completion(self) -> None:
         widget = self.query_one("#completion", Static)
         widget.display = self.completion.active
-        self.query_one("#command-hint", Static).display = not self.completion.active
         widget.update(self.completion.render(self.size.width) if self.completion.active else "")
 
     def _handle_completion_key(self, event: events.Key) -> bool:
@@ -876,6 +1115,11 @@ class CodePulseApp(SessionHost, App):
             await dispatch_slash(text, self.cmd_registry, self.command_ui)
             return
         if self.provider is None:
+            # 静默 return 会让用户以为"卡死没反应"——至少要告诉为什么不动。
+            self.query_one("#log", Transcript).write(error_block(
+                "模型尚未就绪：当前没有可用的 provider。用 ← 或 /settings 打开设置选择模型。"
+            ))
+            input_area.focus()
             return
         self._send_user_message(text, text)
 
@@ -883,6 +1127,7 @@ class CodePulseApp(SessionHost, App):
         """Normal prompts and preset commands share persistence and streaming."""
         self.turn_mode = PlanMode.PLAN if self.plan_mode else PlanMode.NORMAL
         log = self.query_one("#log", Transcript)
+        log.finish_typing()
         self.query_one("#input", InputArea).clear()  # 接受提交后才清空，忙碌时保留草稿。
 
         # ⓪ 本会话第一条消息：作为会话历史列表里显示的标题
@@ -897,12 +1142,19 @@ class CodePulseApp(SessionHost, App):
         self.cur_reply = ""
         self.cur_thinking = ""
         self.turn_start = time.monotonic()
+        self.turn_iteration = 0
+        self.first_output_at = None
+        self.turn_input_tokens = 0
+        self.turn_output_tokens = 0
+        self._tool_started_at.clear()
         self.frame_index = 0
         self.turn_thinking = []
+        self._turn_edits = []
         self.input_tokens = 0
         self.output_tokens = 0
         self.cache_read = 0
         self.cache_write = 0
+        self._update_context_meter()
         # ③ 后台任务消费事件流（界面不被网络阻塞的关键）
         self.stream_task = asyncio.create_task(consume_stream(self))
         # ④ 计时动画：0.1s 一跳，顺便推进动画帧
@@ -910,13 +1162,27 @@ class CodePulseApp(SessionHost, App):
         self.refresh_streaming_view()
 
     def append_reply(self, text: str) -> None:
+        first_chunk = not self.cur_reply
+        if first_chunk and text:
+            self.commit_thinking()
         self.cur_reply += text
-        self.refresh_streaming_view()
+        self.query_one("#log", Transcript).append_reply(text)
+        if first_chunk and text:
+            # Attach the renderable once; subsequent deltas only fill its buffer.
+            self.refresh_streaming_view()
 
     def append_thinking(self, text: str) -> None:
         """模型推理增量：攒进本轮缓冲，随流式视图实时显示。"""
+        first_chunk = not self.cur_thinking
         self.cur_thinking += text
-        self.refresh_streaming_view()
+        if self.preferences.show_thinking:
+            self.query_one("#log", Transcript).append_thinking(text)
+            if first_chunk and text:
+                self.refresh_streaming_view()
+
+    def commit_thinking(self) -> None:
+        self.query_one("#log", Transcript).commit_thinking()
+        self.cur_thinking = ""
 
     def collect_thinking(self, thinking: str, signature: str) -> None:
         """ThinkingComplete 到达：把完整思考块（带签名）攒进本轮，随回复入库。"""
@@ -924,44 +1190,131 @@ class CodePulseApp(SessionHost, App):
             ThinkingBlock(thinking=thinking, signature=signature)
         )
 
+    def show_notice(self, text: str, kind: str = "") -> None:
+        """过程提示落到转录流：重试类（retry）是琥珀色警告，其余走上下文样式。"""
+        self.query_one("#log", Transcript).write(notice_block(text, kind))
+
     def refresh_streaming_view(self) -> None:
         elapsed = max(0, int(time.monotonic() - self.turn_start))
         frame = self.FRAMES[self.frame_index % len(self.FRAMES)]
-        thinking = self.cur_thinking if self.preferences.show_thinking else ""
-        view = tool_running_view(list(self.current_tools.values()), elapsed, frame, thinking) if self.current_tools else streaming_view(self.cur_reply, elapsed, frame, thinking)
-        self.query_one("#log", Transcript).update_stream(view)
+        meta = stream_meta(self.turn_iteration)
+        log = self.query_one("#log", Transcript)
+        thinking = log.typing_thinking if self.preferences.show_thinking else ""
+        reply = log.typing_reply if self.cur_reply and log.typing_reply is not None else self.cur_reply
+        # 工具行的状态由工具行自己原地更新（见 _refresh_running_tools），动态区
+        # 只交代"整体在做什么"：有工具在跑就是执行中，否则是思考 / 输出。
+        log.update_stream(streaming_view(reply, elapsed, frame, thinking, meta,
+                                         working=bool(self.current_tools)))
+        self._refresh_running_tools(frame)
         if self.provider is not None:
-            self.query_one("#statusbar", Static).update(status_bar(self.provider.model, self.provider.name, self.input_tokens, self.output_tokens, self.cache_read, self.cache_write, self.preferences.show_usage, self.preferences.permission_mode))
+            self._refresh_statusbar()
 
-    def commit_reply(self) -> None:
+    def _refresh_running_tools(self, frame: str) -> None:
+        """把仍在执行的工具行刷成当前动画帧与已耗时——原地更新，不新增行。"""
+        now = time.monotonic()
+        for tool_id, tool in self.current_tools.items():
+            widget = self._tool_widgets.get(tool_id)
+            if widget is None:
+                continue
+            started = self._tool_started_at.get(tool_id)
+            widget.update(tool_line(
+                tool.name, tool.arguments, status="running", frame=frame,
+                duration=(now - started) if started is not None else None,
+                width=self.size.width,
+            ))
+
+    def commit_reply(self, *, animate: bool = True) -> None:
         if self.cur_reply:
-            self.query_one("#log", Transcript).update_stream()
-            self.query_one("#log", Transcript).write(assistant_block(self.cur_reply))
+            self.query_one("#log", Transcript).commit_reply(self.cur_reply, animate=animate)
             self.cur_reply = ""
 
     def show_tool(self, tool: ToolEvent) -> None:
-        if tool.phase == Phase.START:
+        if tool.phase == Phase.REQUESTED:
+            # 模型刚请求工具、参数还在流式解析：先占一行 pending，START 时原地
+            # 换成 running——请求 / 执行 / 结束三个阶段共用同一行。
+            if tool.tool_id not in self._tool_widgets:
+                self._tool_widgets[tool.tool_id] = self.query_one("#log", Transcript).write(
+                    tool_line(tool.name, tool.arguments, status="pending", width=self.size.width)
+                )
+        elif tool.phase == Phase.START:
+            self.commit_thinking()
             self.current_tools[tool.tool_id] = tool
-            self.query_one("#log", Transcript).write(tool_line(tool.name, tool.arguments))
+            self._tool_started_at[tool.tool_id] = time.monotonic()
+            # 状态（○ → ⠋ → ✓/✗）在这一行里原地变化，同一个工具全程只占一行，
+            # 不会"开始时写一行、运行时又画一遍"。
+            widget = self._tool_widgets.get(tool.tool_id)
+            if widget is None:
+                widget = self.query_one("#log", Transcript).write(
+                    tool_line(tool.name, tool.arguments, status="running", width=self.size.width)
+                )
+                self._tool_widgets[tool.tool_id] = widget
+            else:
+                widget.update(tool_line(tool.name, tool.arguments, status="running",
+                                        width=self.size.width))
         self.refresh_streaming_view()
 
     def finish_tool(self, tool: ToolEvent) -> None:
-        self.query_one("#log", Transcript).write(tool_result_summary(tool.result))
+        started = self._tool_started_at.pop(tool.tool_id, None)
+        duration = time.monotonic() - started if started is not None else None
+        # 行数增减只对真正落盘的编辑有意义：失败 / 出错的编辑不记账、不显示，
+        # 否则「已编辑 N 个文件」会把没发生的改动也算进去（桌面端以检查点比对兜底，
+        # 终端直接用即时数字，所以这里必须更保守）。
+        failed = tool.result is not None and tool.result.is_error
+        stats = edit_stats(tool.name, tool.arguments) if (tool.name in EDIT_TOOLS and not failed) else None
+        if stats is not None:
+            path = tool.arguments.get("path") or tool.arguments.get("file_path")
+            if path and (stats[0] or stats[1]):
+                self._turn_edits.append((str(path), stats[0], stats[1]))
+        # 先把工具行定格（✓/✗ + 实际耗时），再补结果行——顺序反了的话结果会
+        # 跑到状态还没更新的那一行上面。
+        widget = self._tool_widgets.pop(tool.tool_id, None)
+        if widget is not None:
+            widget.update(tool_line(tool.name, tool.arguments,
+                                    status="error" if failed else "ok",
+                                    duration=duration, width=self.size.width))
+        # 成功的工具不再往对话里铺结果：工具行本身就是"做了什么、花了多久"的
+        # 全部信息，输出是给模型看的。失败必须显示——静默失败比刷屏更糟。
+        if failed:
+            self.query_one("#log", Transcript).write_animated(
+                tool_result_summary(tool.result, stats=stats)
+            )
         self.current_tools.pop(tool.tool_id, None)
+        # 工具结果会撑大上下文：重算占用，状态栏的 ctx 百分比跟着走。
+        self._update_context_meter()
         self.refresh_streaming_view()
 
-    def finish_with_success(self) -> None:
+    def finish_with_success(self, *, animate: bool = True) -> None:
         total = int(time.monotonic() - self.turn_start)
-        self.commit_reply()
+        self.commit_thinking()
+        self.commit_reply(animate=animate)
         log = self.query_one("#log", Transcript)
+        if not animate:
+            log.finish_typing()
         if self.preferences.show_elapsed:
-            log.write(elapsed_block(total))
+            first = self.first_output_at - self.turn_start if self.first_output_at else None
+            log.write_completion(elapsed_block(
+                total,
+                first_seconds=first,
+                rounds=self.turn_iteration,
+                input_tokens=self.turn_input_tokens if self.preferences.show_usage else 0,
+                output_tokens=self.turn_output_tokens if self.preferences.show_usage else 0,
+            ))
         self._end_turn()
 
     def finish_with_error(self, err: Exception) -> None:
         # 到这里的 err 已是分类后的业务异常（AuthenticationError / NetworkError…）
-        # 红色显示、程序不退出，用户可以继续下一轮
-        self.query_one("#log", Transcript).write(error_block(err))
+        # 红色显示、程序不退出，用户可以继续下一轮；带一行诊断（模型 · 第几轮 ·
+        # 已运行多久），网络类故障时能立刻判断"卡在哪一轮、是不是重试耗尽"。
+        log = self.query_one("#log", Transcript)
+        self.commit_thinking()
+        self.commit_reply(animate=False)
+        log.finish_typing()
+        log.write(error_block(err))
+        log.write(failure_context_block(
+            self.provider.model if self.provider is not None else "",
+            self.turn_iteration,
+            time.monotonic() - self.turn_start,
+        ))
         self._end_turn()
 
     def _end_turn(self) -> None:
@@ -973,13 +1326,25 @@ class CodePulseApp(SessionHost, App):
         self.cur_reply = ""
         self.cur_thinking = ""
         self.turn_thinking = []
+        # 回合结束仍停在 pending / running 的工具行（用户取消、出错中断，或模型
+        # 没等结果就收尾）：定格为已取消，避免界面永远停在旋转帧上。
+        for tool_id, tool in self.current_tools.items():
+            widget = self._tool_widgets.get(tool_id)
+            if widget is not None:
+                widget.update(tool_line(tool.name, tool.arguments, status="cancelled",
+                                        width=self.size.width))
         self.current_tools.clear()
-        self.query_one("#log", Transcript).update_stream()
+        self._tool_widgets.clear()
+        self._tool_started_at.clear()
+        # 本轮改过文件就补一张变更汇总（对齐桌面端「已编辑 N 个文件」变更卡）。
+        if self._turn_edits:
+            self.query_one("#log", Transcript).write(turn_change_block(self._turn_edits))
+            self._turn_edits = []
+        self.query_one("#log", Transcript).end_stream()
         self._save_session()  # 每轮结束自动落盘，会话历史列表因此总是最新
         if self.provider is not None:
-            self.query_one("#statusbar", Static).update(
-                status_bar(self.provider.model, self.provider.name, self.input_tokens, self.output_tokens, self.cache_read, self.cache_write, self.preferences.show_usage, self.preferences.permission_mode)
-            )
+            self._update_context_meter()
+            self._refresh_statusbar()
 
     async def _compact_now(self, reason: str = "manual") -> None:
         # trigger 会进 PreCompact / PostCompact 的 payload：手动 /compact 是 manual，
@@ -1022,6 +1387,8 @@ class CodePulseApp(SessionHost, App):
         finally:
             self.stream_task = None
             self.compacting = False
+            self._update_context_meter()
+            self._refresh_statusbar()
             if not self._session_closing:
                 self.query_one("#input", InputArea).focus()
 
@@ -1029,6 +1396,11 @@ class CodePulseApp(SessionHost, App):
         if self.stream_task is not None:
             return
         providers = [(provider.name, provider.model) for provider in self.providers]
+        if not providers:
+            # 空列表会让设置页的 Select 抛 EmptySelectError（弹屏构建即崩溃）；
+            # 先把配置方法写在转录里，而不是把用户推进一个必崩的界面。
+            self.query_one("#log", Transcript).write(error_block(NO_PROVIDER_HINT))
+            return
         self.push_screen(
             SettingsScreen(
                 providers,
@@ -1040,6 +1412,7 @@ class CodePulseApp(SessionHost, App):
                 self.preferences.enabled_tools,
                 self.preferences.permission_mode,
                 show_thinking=self.preferences.show_thinking,
+                stream_animation=self.preferences.stream_animation,
             ),
             self._handle_settings_action,
         )
@@ -1070,7 +1443,9 @@ class CodePulseApp(SessionHost, App):
         if clear_history:
             self._clear_and_new_session()
         provider_changed = values.provider_index != self.current_provider_index
-        self.preferences = Preferences(
+        # replace 只覆盖设置页管辖的字段，能力模式等应用级偏好原样保留。
+        self.preferences = replace(
+            self.preferences,
             provider_index=values.provider_index,
             show_usage=values.show_usage,
             theme=values.theme,
@@ -1079,18 +1454,19 @@ class CodePulseApp(SessionHost, App):
             enabled_tools=values.enabled_tools,
             permission_mode=values.permission_mode,
             show_thinking=values.show_thinking,
+            stream_animation=values.stream_animation,
         )
         save_preferences(self.preferences_path, self.preferences)
         self.permission_engine.set_mode(values.permission_mode)
         self.plan_mode = values.permission_mode == "plan"
         self._apply_tool_preferences()
+        self._apply_stream_animation()
         self._apply_theme()
         if provider_changed:
             self._setup_provider(values.provider_index)
         elif self.provider is not None:
-            self.query_one("#statusbar", Static).update(
-                status_bar(self.provider.model, self.provider.name, self.input_tokens, self.output_tokens, self.cache_read, self.cache_write, self.preferences.show_usage, self.preferences.permission_mode)
-            )
+            self._update_context_meter()
+            self._refresh_statusbar()
 
     def _setup_skills(self) -> None:
         """启动期 Skill 接线：三层扫描 → 注册 LoadSkill/InstallSkill → fail-fast 校验 → 注册命令。
@@ -1116,7 +1492,9 @@ class CodePulseApp(SessionHost, App):
             self.skills_catalog,
             self.active_skills,
             self.registry,
-            self.providers[self.current_provider_index],
+            # 0 providers 时这里是 None：Executor 只在 _ready()（provider 就绪）
+            # 之后才真正用它创建 provider，占位不会被执行路径碰到。
+            self.providers[self.current_provider_index] if self.providers else None,
             self.agent_system_prompt,
             permission_engine=self.permission_engine,
             permission_prompt=self.permission_prompt,
@@ -1147,12 +1525,18 @@ class CodePulseApp(SessionHost, App):
 
         第一阶段 Skill 清单（只有名字和描述）落在这里，位于 prompt cache
         稳定前缀区；完整 SOP 由 LoadSkill 激活后走环境上下文。
+        性能挡位（能力模式）的行为约束也拼进 instructions——与桌面端 desktop_loop
+        同一份 CAPABILITY_DIRECTIVES，保证两端档位语义一致。
         """
+        instructions = self.instruction_text
+        directive = CAPABILITY_DIRECTIVES.get(self.capability_mode, "")
+        if directive:
+            instructions = f"{instructions}\n\n{directive}".strip()
         return prompt.build_system_prompt(
             self.cwd,
             self.provider.model if self.provider else "",
             self.provider.name if self.provider else "",
-            instructions=self.instruction_text,
+            instructions=instructions,
             memory=self.memory_manager.build_system_reminder(),
             skills_catalog=prompt.render_skills_catalog(self.skills_catalog.to_prompt_items()),
         )
@@ -1184,21 +1568,25 @@ class CodePulseApp(SessionHost, App):
         self._ensure_writer()
         self.input_tokens = self.output_tokens = 0
         self.total_input_tokens = self.total_output_tokens = 0
+        self.turn_input_tokens = self.turn_output_tokens = 0
+        self.turn_iteration = 0
+        self.first_output_at = None
+        self._tool_started_at.clear()
         self.cache_read = self.cache_write = 0
         self.cur_reply = ""
         self.turn_thinking = []
         self.current_tools.clear()
+        self._tool_widgets.clear()
         log = self.query_one("#log", Transcript)
         log.clear()
         log.update_stream()
-        log.write(header_block(self.version, prompt.TAGLINE, self.cwd))
         log.write(assistant_block("已结束当前会话并开启新会话；旧会话可通过 /resume 恢复。"))
         # 新会话没有可上翻的历史：清掉分页窗口，避免 Ctrl+O 指向已废弃的会话。
         self._history_start = 0
         self._history_conversation = None
-        model = self.provider.model if self.provider else "未连接"
-        provider = self.provider.name if self.provider else "-"
-        self.query_one("#statusbar", Static).update(status_bar(model, provider, 0, 0, 0, 0, self.preferences.show_usage, self.preferences.permission_mode))
+        self._turn_edits = []
+        self._update_context_meter()
+        self._refresh_statusbar()
         self._session_ended = False
         self._spawn_hook_chain((HookEvent.SESSION_END, ended, ended_binding), (HookEvent.SESSION_START, self._hook_payload(HookEvent.SESSION_START)))
 
@@ -1278,7 +1666,12 @@ class CodePulseApp(SessionHost, App):
         self.cur_reply = ""
         self.turn_thinking = []
         self.current_tools.clear()
+        self._tool_widgets.clear()
+        self._tool_started_at.clear()
         self.turn_start = time.monotonic()
+        self.turn_iteration = 0
+        self.first_output_at = None
+        self.turn_input_tokens = self.turn_output_tokens = 0
         self.input_tokens = 0
         self.output_tokens = 0
         self.total_input_tokens = self.total_output_tokens = 0
@@ -1292,7 +1685,7 @@ class CodePulseApp(SessionHost, App):
         self._history_conversation = conversation
         self._history_start = start
         log.clear()
-        log.write_many(self._history_blocks(start, header=True))
+        log.write_many(self._history_blocks(start))
         log.write(assistant_block(f"已恢复会话「{meta.title}」，可继续对话。"))
         log.set_earlier_count(start)
         if self.provider is not None:
@@ -1301,16 +1694,12 @@ class CodePulseApp(SessionHost, App):
                 self.compacting = True
                 self.stream_task = asyncio.create_task(self._compact_now("auto"))
         if self.provider is not None:
-            self.query_one("#statusbar", Static).update(
-                status_bar(
-                    self.provider.model, self.provider.name, 0, 0, 0, 0,
-                    self.preferences.show_usage, self.preferences.permission_mode,
-                )
-            )
+            self._update_context_meter()
+            self._refresh_statusbar()
         self._session_ended = False
         self._spawn_hook_chain((HookEvent.SESSION_END, ended, ended_binding), (HookEvent.SESSION_RESUME, self._hook_payload(HookEvent.SESSION_RESUME)))
 
-    def _history_blocks(self, start: int, end: int | None = None, *, header: bool = False):
+    def _history_blocks(self, start: int, end: int | None = None):
         """Build the renderables for ``history[start:end]`` — one page of history.
 
         Pure rendering: it never appends the "已恢复会话" notice, so the same
@@ -1318,10 +1707,11 @@ class CodePulseApp(SessionHost, App):
         earlier pages (which must not repeat it). ``end`` defaults to the end of
         history; paging passes the previous window edge so it renders only the
         records that are not on screen yet.
+
+        品牌信息自 v0.1 起固定在顶栏，不再作为历史的第一块参与分页——因此
+        向上翻页时不会有"头部被顶到中间"的错位。
         """
         blocks = []
-        if header:
-            blocks.append(header_block(self.version, prompt.TAGLINE, self.cwd))
         history = self.conversation.history
         for m in history[max(0, start):end]:
             if m.role == "user" and m.content:
@@ -1334,8 +1724,14 @@ class CodePulseApp(SessionHost, App):
                 if m.content:
                     blocks.append(assistant_block(m.content))
                 for tool_use in m.tool_uses:
-                    blocks.append(tool_line(tool_use.name, tool_use.input))
+                    blocks.append(tool_line(tool_use.name, tool_use.input, width=self.size.width))
         return blocks
+
+    def action_scroll_page_up(self) -> None:
+        self.query_one("#log", Transcript).scroll_page_up(animate=False)
+
+    def action_scroll_page_down(self) -> None:
+        self.query_one("#log", Transcript).scroll_page_down(animate=False)
 
     def action_load_earlier(self) -> None:
         self._load_earlier()
@@ -1643,6 +2039,14 @@ class CodePulseApp(SessionHost, App):
             if cancel is not None:
                 cancel()
             return
+        if self.model_menu.active:
+            self._close_model_menu()
+            return
+        if self.capability_menu.active:
+            self.capability_menu.hide()
+            self._render_capability()
+            self.query_one("#input", InputArea).focus()
+            return
         if self.completion.active:
             self.completion.hide()
             self._render_completion()
@@ -1653,9 +2057,14 @@ class CodePulseApp(SessionHost, App):
             # 本轮被取消，Hook 注入的提醒也属于本轮：留着会串到下一次对话
             # reminder 队列仅本轮有效。
             self.context_runtime.take_reminders()
+        else:
+            self.query_one("#log", Transcript).finish_typing()
 
     def action_cycle_permission_mode(self) -> None:
         if self.stream_task is not None or len(self.screen_stack) > 1:
+            return
+        # 模型面板开着时 Shift+Tab 不该在背后改权限档。
+        if self.model_menu.active:
             return
         mode = self.permission_engine.cycle_mode()
         self._set_permission_mode(mode)
@@ -1663,20 +2072,356 @@ class CodePulseApp(SessionHost, App):
     def _set_permission_mode(self, mode: str) -> None:
         self.permission_engine.set_mode(mode)
         self.plan_mode = mode == "plan"
-        self.preferences = Preferences(
-            provider_index=self.preferences.provider_index,
-            show_usage=self.preferences.show_usage,
-            theme=self.preferences.theme,
-            max_iterations=self.preferences.max_iterations,
-            show_elapsed=self.preferences.show_elapsed,
-            enabled_tools=self.preferences.enabled_tools,
-            permission_mode=mode,
-            show_thinking=self.preferences.show_thinking,
-        )
+        # 用 replace 只改权限字段：手工重建 Preferences 时漏掉能力模式，会把用户
+        # 选的性能挡位悄悄打回默认档（终端版早期的坑，桌面端同样要避免）。
+        self.preferences = replace(self.preferences, permission_mode=mode)
         save_preferences(self.preferences_path, self.preferences)
-        model = self.provider.model if self.provider else "未连接"
-        provider = self.provider.name if self.provider else "-"
-        self.query_one("#statusbar", Static).update(status_bar(model, provider, self.input_tokens, self.output_tokens, self.cache_read, self.cache_write, self.preferences.show_usage, mode))
+        self._refresh_statusbar()
+        self._flash_permission_strip()
+
+    # ── 权限切换的回显条 ─────────────────────────────────────
+
+    PERMISSION_STRIP_SECONDS = 2.5
+
+    def _flash_permission_strip(self, seconds: float | None = None) -> None:
+        """切档后把四个档位亮在输入框下方几秒：看得见改了什么，又不打断打字。
+
+        与模型面板（接管全部按键、要按 Enter 确认）不同——这条本身**不接管任何按键**，
+        纯粹是状态的回声；用户切完直接继续打字，条自己消失，等不及就按 Enter 收起。
+        """
+        try:
+            strip = self.query_one("#permission-strip", Static)
+        except Exception:  # 组件尚未挂载（早期测试）时静默跳过
+            return
+        strip.update(permission_strip(self.permission_engine.mode, self.size.width))
+        strip.display = True
+        if self._permission_strip_timer is not None:
+            self._permission_strip_timer.stop()
+        self._permission_strip_timer = self.set_timer(
+            self.PERMISSION_STRIP_SECONDS if seconds is None else seconds,
+            self._hide_permission_strip,
+        )
+
+    def _hide_permission_strip(self) -> None:
+        self._permission_strip_timer = None
+        try:
+            strip = self.query_one("#permission-strip", Static)
+        except Exception:
+            return
+        strip.display = False
+        strip.update("")
+
+    def dismiss_permission_strip(self) -> None:
+        """Enter：选好档位立刻收起回显条，不等它自己消失。
+
+        只在回显条亮着时动手——平时 Enter 的语义（发送）完全不变。
+        """
+        if self._permission_strip_timer is None:
+            return
+        timer, self._permission_strip_timer = self._permission_strip_timer, None
+        timer.stop()
+        self._hide_permission_strip()
+
+    # ── 性能挡位（能力模式）────────────────────────────────────
+
+    def action_show_help(self) -> None:
+        """Ctrl+K：命令与快捷键总览。
+
+        和设置页里的「帮助」是同一个屏，区别只是不必先进设置——顶栏把
+        ``Ctrl+K 帮助`` 当常驻入口，点开就该直接看到。
+        """
+        if len(self.screen_stack) > 1:
+            return
+        self.push_screen(HelpScreen(self.cmd_registry))
+
+    def action_open_capability(self) -> None:
+        """Ctrl+G：在输入框内打开性能挡位选择器（纯键盘）。"""
+        if self.stream_task is not None or self.compacting or len(self.screen_stack) > 1:
+            return
+        if self.model_menu.active:
+            # 两个弹层共用输入框上方的位置，先关模型面板再开挡位选择器。
+            self._close_model_menu()
+        self._hide_permission_strip()
+        self.completion.hide()
+        self._render_completion()
+        self.capability_menu.open(self.capability_mode)
+        self._render_capability()
+        self.query_one("#input", InputArea).focus()
+
+    def _handle_capability_key(self, event: events.Key) -> bool:
+        """选择器开着时独占按键：↑/↓ 移动、数字直选、Enter 确认、Esc 取消。"""
+        menu = self.capability_menu
+        if not menu.active:
+            return False
+        if event.key in {"up", "down"}:
+            menu.move(-1 if event.key == "up" else 1)
+            self._render_capability()
+            return True
+        if event.key == "enter":
+            self._commit_capability(menu.selected())
+            return True
+        if event.key in {"1", "2", "3"}:
+            menu.select(int(event.key) - 1)
+            self._commit_capability(menu.selected())
+            return True
+        if event.key == "escape":
+            menu.hide()
+            self._render_capability()
+            return True
+        if event.character and event.character.isprintable():
+            # 用户改主意要打字：收起选择器，字符照常进入输入框。
+            menu.hide()
+            self._render_capability()
+        return False
+
+    def _commit_capability(self, mode: str) -> None:
+        self.capability_menu.hide()
+        self._set_capability_mode(mode)
+        self.query_one("#input", InputArea).focus()
+
+    def _set_capability_mode(self, mode: str) -> None:
+        """切换性能挡位：写偏好 + 落盘 + 同步提示词与 token 预算 + 刷新可视化。"""
+        self.capability_mode = normalize_capability(mode)
+        self.preferences = replace(self.preferences, capability_mode=self.capability_mode)
+        save_preferences(self.preferences_path, self.preferences)
+        self._apply_capability_budget()
+        self._render_capability()
+        self._refresh_statusbar()
+
+    def _apply_capability_budget(self) -> None:
+        """把当前档位对应的单轮输出预算写进 provider（硬约束）。
+
+        快速档压到 1024、极致档放大到 8192；均匀档恢复 provider 出厂值，不覆盖。
+        与桌面端 desktop_loop 的口径一致——提示词是软约束，这里才是真正卡住篇幅。
+        """
+        provider = self.provider
+        if provider is None:
+            return
+        underlying = getattr(provider, "provider", provider)
+        if not hasattr(underlying, "_max_output_tokens"):
+            return
+        budget = token_budget(self.capability_mode)
+        underlying._max_output_tokens = budget if budget else self._base_max_output_tokens
+
+    def _capability_command(self, arguments: str) -> None:
+        """``/capability`` 落点：查看或切换性能挡位（与 Ctrl+G 选择器同一份状态）。"""
+        log = self.query_one("#log", Transcript)
+        requested = arguments.strip().lower()
+        if requested in {"next", "prev", "+", "-"}:
+            self._set_capability_mode(cycle_capability(self.capability_mode, -1 if requested in {"prev", "-"} else 1))
+            log.write(assistant_block(f"性能挡位已切换为「{capability_title(self.capability_mode)}」：{capability_description(self.capability_mode)}"))
+            return
+        if requested in VALID_CAPABILITIES:
+            self._set_capability_mode(requested)
+            log.write(assistant_block(f"性能挡位已切换为「{capability_title(requested)}」：{capability_description(requested)}"))
+            return
+        if requested:
+            log.write(error_block(f"未知挡位：{requested}。可选 fast / balanced / thorough，或 next / prev。"))
+            return
+        lines = [f"当前性能挡位：{capability_title(self.capability_mode)}"]
+        for title, key, description in CAPABILITY_MODES:
+            marker = "●" if key == self.capability_mode else "○"
+            lines.append(f"  {marker} {key:<9} {title}  {description}")
+        lines.append("用法：/capability fast|balanced|thorough|next|prev（或按 Ctrl+G 在输入框内选择）")
+        log.write(assistant_block("\n".join(lines)))
+
+    def _render_capability(self) -> None:
+        """刷新挡位选择器；当前档位由状态栏右侧的 ``⚡ 徽标`` 常驻显示。"""
+        try:
+            menu = self.query_one("#capability-menu", Static)
+        except Exception:  # 组件尚未挂载（早期测试）时静默跳过
+            return
+        menu.display = self.capability_menu.active
+        menu.update(capability_menu_view(self.capability_menu.cursor) if self.capability_menu.active else "")
+        self._refresh_statusbar()
+
+    # ── 模型切换（/model）──────────────────────────────────────
+
+    def open_model_picker(self) -> None:
+        """``/model`` 落点：在输入框上方打开模型选择面板（纯键盘）。"""
+        if self.stream_task is not None or self.compacting or len(self.screen_stack) > 1:
+            return
+        if not self.providers:
+            self.query_one("#log", Transcript).write(error_block(NO_PROVIDER_HINT))
+            return
+        # 三个弹层互斥：面板打开时收起补全与挡位选择器，避免叠在一起。
+        self._hide_permission_strip()
+        self.completion.hide()
+        self._render_completion()
+        self.capability_menu.hide()
+        self._render_capability()
+        self.model_menu.open(build_entries(self.providers), self.current_provider_index, MODEL_MENU_ROWS)
+        self._render_model_menu()
+        self.query_one("#input", InputArea).focus()
+
+    def _close_model_menu(self) -> None:
+        self.model_menu.hide()
+        self._render_model_menu()
+        self.query_one("#input", InputArea).focus()
+
+    def _handle_model_key(self, event: events.Key) -> bool:
+        """面板开着时独占按键：↑/↓ 选择、打字过滤、Enter 切换、Esc 取消。"""
+        menu = self.model_menu
+        if not menu.active:
+            return False
+        if event.key in {"up", "down"}:
+            menu.move(-1 if event.key == "up" else 1, MODEL_MENU_ROWS)
+        elif event.key == "enter":
+            entry = menu.selected()
+            self._close_model_menu()
+            if entry is not None:
+                self._request_model_switch(entry.index)
+            return True
+        elif event.key == "escape":
+            self._close_model_menu()
+            return True
+        elif event.key in {"backspace", "ctrl+h"}:
+            menu.backspace(MODEL_MENU_ROWS)
+        elif event.key == "ctrl+u":
+            menu.clear_query(MODEL_MENU_ROWS)
+        elif event.key == "tab":
+            # 面板里 Tab 没有可跳转的目标，吃掉它免得焦点跑到别处。
+            return True
+        elif event.character and event.character.isprintable():
+            menu.type_char(event.character, MODEL_MENU_ROWS)
+        else:
+            return False
+        self._render_model_menu()
+        return True
+
+    def _render_model_menu(self) -> None:
+        """刷新模型面板；收起时把高度也让出去（display:none）。"""
+        try:
+            widget = self.query_one("#model-menu", Static)
+        except Exception:  # 组件尚未挂载（早期测试）时静默跳过
+            return
+        widget.display = self.model_menu.active
+        widget.update(model_menu_view(self.model_menu, MODEL_MENU_ROWS) if self.model_menu.active else "")
+
+    def _model_command(self, arguments: str) -> None:
+        """``/model`` 落点：无参数开面板，带参数按序号或名称直接切换。"""
+        log = self.query_one("#log", Transcript)
+        if not self.providers:
+            log.write(error_block(NO_PROVIDER_HINT))
+            return
+        requested = arguments.strip()
+        if not requested:
+            self.open_model_picker()
+            return
+        hits = self._match_models(build_entries(self.providers), requested)
+        if not hits:
+            log.write(error_block(f"没有找到模型「{requested}」。输入 /model 打开选择面板查看全部模型。"))
+            return
+        if len(hits) > 1:
+            names = "、".join(f"{entry.model}（{entry.name}）" for entry in hits[:4])
+            log.write(error_block(f"「{requested}」匹配到多个模型：{names}。请输入更完整的名称或序号。"))
+            return
+        self._request_model_switch(hits[0].index)
+
+    @staticmethod
+    def _match_models(entries: list[ModelEntry], requested: str) -> list[ModelEntry]:
+        """按序号（1 起）或名称找模型；名称先精确匹配，再退回子串。"""
+        if requested.isdigit():
+            position = int(requested) - 1
+            return [entries[position]] if 0 <= position < len(entries) else []
+        needle = requested.casefold()
+        exact = [entry for entry in entries if needle in {entry.model.casefold(), entry.name.casefold()}]
+        if exact:
+            return exact
+        return [
+            entry for entry in entries
+            if needle in entry.model.casefold() or needle in entry.name.casefold()
+        ]
+
+    def _request_model_switch(self, index: int) -> None:
+        """切换前的必要提示：有对话历史时先确认，避免悄悄清空上下文。"""
+        log = self.query_one("#log", Transcript)
+        if index == self.current_provider_index and self.provider is not None:
+            config = self.providers[index]
+            log.write(assistant_block(f"当前已经在使用「{config.name} · {config.model}」，无需切换。"))
+            return
+        if self.conversation.history:
+            self.push_screen(
+                ConfirmScreen("切换模型会开启新会话并清空当前对话，是否继续？"),
+                lambda confirmed: self._apply_model_switch(index, clear_history=True) if confirmed else None,
+            )
+            return
+        self._apply_model_switch(index)
+
+    def _apply_model_switch(self, index: int, clear_history: bool = False) -> None:
+        """真正切换：写偏好 →（必要时）新会话 → 重建 provider → 回执。"""
+        if not 0 <= index < len(self.providers):
+            return
+        if clear_history:
+            self._clear_and_new_session()
+        self.preferences = replace(self.preferences, provider_index=index)
+        save_preferences(self.preferences_path, self.preferences)
+        self._setup_provider(index)
+        config = self.providers[index]
+        self.query_one("#log", Transcript).write(
+            model_switch_block(config.name, config.model, cleared=clear_history)
+        )
+        self.query_one("#input", InputArea).focus()
+
+    # ── 状态栏与上下文占用 ─────────────────────────────────────
+
+    def _refresh_statusbar(self) -> None:
+        """渲染状态栏：模型 · 权限 · 上下文占用 · 用量 + 挡位与命令入口。
+
+        降级按**实际宽度**选档（见 ``view.status_bar``），不再写死列数阈值——
+        模型名长度不受控，阈值一写死就会溢出。
+        """
+        model = self.provider.model if self.provider is not None else "未连接"
+        provider = self.provider.name if self.provider is not None else "-"
+        try:
+            self.query_one("#statusbar", Static).update(
+                status_bar(
+                    model, provider, self.input_tokens, self.output_tokens,
+                    self.cache_read, self.cache_write, self.preferences.show_usage,
+                    self.preferences.permission_mode,
+                    context_tokens=self._context_tokens,
+                    context_window=self._context_window,
+                    context_threshold=self._context_threshold,
+                    capability=self.capability_mode,
+                    width=self.size.width,
+                )
+            )
+        except Exception:
+            return
+
+    def _apply_input_height_cap(self) -> None:
+        """按窗口高度收紧输入区上限：大窗口维持 8 行，矮窗口按比例缩小到最少 3 行。
+
+        纯 CSS 的固定 max-height（3~8 行）在小窗口下占比过大，会挤掉对话流；
+        这里在 resize 时动态改写行数上限，保证输入框始终只占屏幕的一小部分。
+        """
+        cap = max(3, min(8, self.size.height // 4))
+        try:
+            self.query_one("#inputbar").styles.max_height = cap
+            self.query_one("#input", InputArea).styles.max_height = max(1, cap - 2)
+        except Exception:
+            return
+
+    def on_resize(self, event: events.Resize) -> None:
+        """宽度变化只影响状态栏的降级档位（顶栏文案固定），重画一次即可。"""
+        self._apply_input_height_cap()
+        self._refresh_statusbar()
+        self._render_model_menu()
+
+    def _update_context_meter(self) -> None:
+        """重算上下文窗口占用（较贵：遍历历史），只在 token 事件与回合边界调用。"""
+        provider = self.provider
+        if provider is None:
+            self._context_tokens = self._context_window = self._context_threshold = 0
+            return
+        window = int(getattr(provider, "context_window", 0) or 0)
+        self._context_window = window
+        self._context_tokens = self.conversation.estimate_tokens() if window else 0
+        if window:
+            manager = ContextManager(provider, self.context_runtime)
+            self._context_threshold = int(getattr(manager, "auto_threshold", 0) or 0)
+        else:
+            self._context_threshold = 0
 
     async def permission_prompt(self, request: PermissionRequest) -> str:
         """内联权限确认：挂在对话流当前工具行下方，答完即移除，不在会话中留痕。"""

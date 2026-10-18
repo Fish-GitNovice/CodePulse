@@ -3,9 +3,38 @@ from dataclasses import dataclass, field
 
 from rich.text import Text
 
+from ..capability import CAPABILITY_ORDER, normalize_capability
 from ..command import Command, Registry
 
 MAX_ROWS = 8
+
+
+@dataclass
+class CapabilityMenu:
+    """性能挡位的行内选择器状态：开关 + 高亮项。
+
+    与补全菜单同属"输入框内的键盘弹层"：按键路由留在输入组件，这里只管状态。
+    纯键盘——↑/↓ 移动、数字直选、Enter 确认、Esc 取消，不依赖任何鼠标点击。
+    """
+
+    cursor: int = 0
+    active: bool = False
+
+    def open(self, current: str) -> None:
+        self.cursor = CAPABILITY_ORDER.index(normalize_capability(current))
+        self.active = True
+
+    def hide(self) -> None:
+        self.active = False
+
+    def move(self, step: int) -> None:
+        self.cursor = (self.cursor + step) % len(CAPABILITY_ORDER)
+
+    def select(self, index: int) -> None:
+        self.cursor = max(0, min(index, len(CAPABILITY_ORDER) - 1))
+
+    def selected(self) -> str:
+        return CAPABILITY_ORDER[self.cursor]
 
 
 @dataclass
