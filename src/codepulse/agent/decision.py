@@ -27,13 +27,15 @@ class Clarification:
             if not isinstance(data.get(key), str) or not 1 <= len(data[key].strip()) <= 1000:
                 raise ValueError(f'{key} 必须为 1–1000 字符的非空字符串')
         options = data.get('options', [])
-        if not isinstance(options, list) or len(options) > 8:
-            raise ValueError('options 必须是最多 8 个选项的列表')
+        if not isinstance(options, list) or len(options) == 1 or len(options) > 8:
+            raise ValueError('options 应省略、为空，或包含 2–8 个真实选项')
         for option in options:
             if (not isinstance(option, dict) or set(option) != {'label', 'value'}
                     or any(not isinstance(option.get(k), str) or not 1 <= len(option[k].strip()) <= 300
                            for k in ('label', 'value'))):
                 raise ValueError('每个选项必须包含非空 label 与用户原名 value')
+        if len({(o['label'].strip(), o['value'].strip()) for o in options}) != len(options):
+            raise ValueError('不能重复同一个选项制造歧义')
         return cls(*(data[key].strip() for key in ('question', 'missing_information', 'reason')),
                    tuple({'label': o['label'].strip(), 'value': o['value'].strip()} for o in options))
 

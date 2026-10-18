@@ -26,6 +26,16 @@ def test_capability_directives_cover_three_tiers():
     assert set(CAPABILITY_DIRECTIVES) == {"fast", "balanced", "thorough"}
 
 
+def test_verbosity_does_not_change_reasoning_and_balanced_restores_budget():
+    from codepulse.capability import apply_output_budget
+    provider = SimpleNamespace(_max_output_tokens=4096, _thinking=True,
+                               _gen_options={'reasoning': {'effort': 'high'}})
+    for mode, budget in [('fast', 1024), ('thorough', 8192), ('balanced', 4096)]:
+        apply_output_budget(provider, mode)
+        assert provider._max_output_tokens == budget
+        assert provider._thinking is True and provider._gen_options == {'reasoning': {'effort': 'high'}}
+
+
 class _Host(TurnRunner):
     def __init__(self, capability_mode):
         from pathlib import Path

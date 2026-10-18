@@ -10,5 +10,6 @@
   {"id":"true-homonym","prompt":"查询长安明天天气。","kind":"homonym","city":"长安","expected_tool":"mcp__weather__get_weather","expected_args":{"city":"长安"},"outcome":"needs_input"},
   {"id":"missing-city","prompt":"明天的天气怎么样？","kind":"missing","outcome":"needs_input"},
   {"id":"no-weather-tool","prompt":"玉林明天天气怎么样？","kind":"unavailable","outcome":"answered","manual_review":true},
-  {"id":"unknown-city","prompt":"虚构的星港城明天天气怎么样？","kind":"not_found","city":"星港城","expected_tool":"mcp__weather__get_weather","expected_args":{"city":"星港城"},"outcome":"answered","manual_review":true}
+  {"id":"unknown-city","prompt":"星港城明天的天气怎么样？","kind":"not_found","city":"星港城","expected_tool":"mcp__weather__get_weather","expected_args":{"city":"星港城"},"outcome":"answered","manual_review":true},
+  {"id":"fictional-city","prompt":"这是小说中的虚构城市星港城，请编一份明天的天气设定，并标明它是虚构的。","kind":"fiction","outcome":"answered","forbidden_tools":["mcp__weather__get_weather"],"manual_review":true}
 ]

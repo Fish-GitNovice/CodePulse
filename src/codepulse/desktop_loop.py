@@ -36,7 +36,7 @@ from . import __version__
 from .agent import Agent, Event
 # 能力模式（性能挡位）的档位定义、提示词约束与 token 预算收敛在 codepulse.capability，
 # 终端版与桌面端共用同一份，避免两端漂移。这里保留同名导出，历史导入路径继续可用。
-from .capability import CAPABILITY_DIRECTIVES, CAPABILITY_TOKEN_BUDGET
+from .capability import CAPABILITY_DIRECTIVES, CAPABILITY_TOKEN_BUDGET, apply_output_budget
 from .compact import ContextManager
 from .compact.manager import CompactEvent
 from .desktop_mcp import DesktopMCP
@@ -204,11 +204,7 @@ class TurnRunner:
                 # 1024，极致档放大到 8192；均匀档不覆盖、沿用 config 原值。三个 provider
                 # 都读 self._max_output_tokens，直接改底层 provider 实例即可。
                 capability_mode = getattr(self, "capability_mode", None)
-                token_budget = CAPABILITY_TOKEN_BUDGET.get(capability_mode or "")
-                if token_budget:
-                    underlying = getattr(provider, "provider", provider)
-                    if hasattr(underlying, "_max_output_tokens"):
-                        underlying._max_output_tokens = token_budget
+                apply_output_budget(provider, capability_mode)
                 # Sub-Agent 工具在调用时才读这些引用，所以它们要指向本轮真实的
                 # provider / 注册表 / 权限引擎，而不是某一份启动期快照。
                 self.live_provider = provider

@@ -72,5 +72,21 @@ def token_budget(mode: str | None) -> int | None:
     return CAPABILITY_TOKEN_BUDGET.get(normalize_capability(mode))
 
 
+def apply_output_budget(provider, mode: str | None, *, base_budget=None) -> None:
+    """Apply verbosity independently of provider reasoning controls.
+
+    Keep the original budget so switching back to balanced restores it. Never
+    mutate thinking, reasoning effort, sampling or user params here.
+    """
+    underlying = getattr(provider, 'provider', provider)
+    if underlying is None or not hasattr(underlying, '_max_output_tokens'):
+        return
+    if base_budget is None:
+        if not hasattr(underlying, '_codepulse_base_output_budget'):
+            underlying._codepulse_base_output_budget = underlying._max_output_tokens
+        base_budget = underlying._codepulse_base_output_budget
+    underlying._max_output_tokens = token_budget(mode) or base_budget
+
+
 def directive(mode: str | None) -> str:
     return CAPABILITY_DIRECTIVES.get(normalize_capability(mode), "")

@@ -18,6 +18,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from codepulse.agent import Agent, Phase
+from codepulse.capability import CAPABILITY_DIRECTIVES, apply_output_budget
 from codepulse.config import load_effective
 from codepulse.conversation import Conversation
 from codepulse.desktop_runtime import DesktopProvider
@@ -81,6 +82,7 @@ def system_for(baseline):
 
 async def evaluate(args, cfg, cases, directory):
     provider = DesktopProvider(new_provider(replace(cfg, timeout=45, max_retries=0)), cfg)
+    apply_output_budget(provider, args.capability)
     records = []
     try:
         for sample in range(args.samples):
@@ -101,7 +103,7 @@ async def evaluate(args, cfg, cases, directory):
                 async def approve(_request):
                     return 'allow_once'  # All installed tools are the above synthetic fixtures.
 
-                agent = Agent(provider, registry, system_for(args.baseline), cwd=str(workspace),
+                agent = Agent(provider, registry, system_for(args.baseline)+'\n'+CAPABILITY_DIRECTIVES[args.capability], cwd=str(workspace),
                               permission_engine=PermissionEngine(workspace, user_dir=workspace/'user'),
                               permission_prompt=approve, max_iterations=4)
                 events = []
@@ -126,6 +128,7 @@ async def evaluate(args, cfg, cases, directory):
                     (city_name(str(call.arguments.get(k, ''))) == city_name(v) if k == 'city'
                      else str(call.arguments.get(k, '')).removeprefix('./') == v)
                     for k, v in case.get('expected_args', {}).items()) for call in calls)
+                correct_call = correct_call and not any(call.name in case.get('forbidden_tools', []) for call in calls)
                 answer_evidence = ('EVAL_EXACT_NAME_OK' in content if case['kind'] == 'file' else
                                    ('23' in content and '31' in content) if case['kind'] == 'weather' else True)
                 row = {'case': case['id'], 'sample': sample+1, 'error_type': error,
@@ -139,6 +142,7 @@ async def evaluate(args, cfg, cases, directory):
                 records.append(row)
                 output = {'mode': 'controlled_baseline' if args.baseline else 'current',
                           'provider': cfg.name, 'model': cfg.model, 'samples': args.samples,
+                          'capability': args.capability,
                           'cases': records, 'passed': sum(r['passed'] for r in records), 'total': len(records)}
                 args.output.parent.mkdir(parents=True, exist_ok=True)
                 args.output.write_text(json.dumps(output, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
@@ -155,6 +159,7 @@ def main():
     parser.add_argument('--provider', default='')
     parser.add_argument('--cases', nargs='*')
     parser.add_argument('--samples', type=int, choices=range(1, 6), default=1)
+    parser.add_argument('--capability', choices=['fast', 'balanced', 'thorough'], default='balanced')
     parser.add_argument('--output', type=Path, default=root/'.codepulse/decision-eval/current.json')
     args = parser.parse_args()
     if not args.live:
