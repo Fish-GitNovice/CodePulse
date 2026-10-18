@@ -113,3 +113,24 @@ def test_invalid_clarification_schema_is_rejected():
         Clarification.parse({'question': '？'})
     with pytest.raises(ValueError):
         Clarification.parse(ask('a', 'b') | {'options': [{'label': 'a', 'value': ''}]})
+    with pytest.raises(ValueError):
+        Clarification.parse(ask('a', 'a'))
+
+
+def test_user_can_resume_a_suspended_turn_with_balanced_history(tmp_path):
+    conv, _, events, agent = run(tmp_path, '查明天天气', [
+        [ToolCallComplete('q', 'ask_user', ask('甲地区', '乙地区')), StreamEnd(stop_reason='tool_calls')],
+    ])
+    assert events[-1].outcome == 'needs_input'
+    conv.add_user('甲地区')
+    resumed = Provider([[TextDelta('收到，继续处理甲地区。'), StreamEnd()]])
+    agent.provider = resumed
+
+    async def collect():
+        return [e async for e in agent.run(conv)]
+    assert asyncio.run(collect())[-1].outcome == 'answered'
+    assert agent.pending_clarification is None
+    from codepulse.llm.serialization import build_openai_input
+    wire = build_openai_input(resumed.requests[0].messages)
+    assert any(item.get('type') == 'function_call_output' and item['call_id'] == 'q' for item in wire)
+    assert wire[-1]['content'] == '甲地区'

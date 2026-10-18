@@ -143,6 +143,20 @@ def test_background_notice_keeps_the_reply_target_and_markdown(window, monkeypat
     assert all(not message.activity.running for message in window.transcript.messages if message.activity)
 
 
+def test_needs_input_is_distinct_from_a_completed_reply(window, monkeypatch):
+    start_turn(window, monkeypatch, '查天气')
+    window.busy = True
+    window.messages.put(ModelEvent(Event(text='请提供城市。', done=True,
+                                        outcome='needs_input', stop_reason='needs_input')))
+    window.messages.put(Finished())
+    drain(window)
+    window.reference_chrome.sync()
+    assert not window.busy
+    assert '等待补充信息' in window.reference_chrome.state.text()
+    assert '等待补充信息' in window.reference_chrome.execution_text.text()
+    assert '请提供城市' in window.transcript.current.body.toPlainText()
+
+
 def test_live_process_details_are_explicitly_expandable(window, monkeypatch):
     start_turn(window, monkeypatch, '检查项目')
     window.busy = True

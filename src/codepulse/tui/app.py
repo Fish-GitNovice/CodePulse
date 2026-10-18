@@ -2197,11 +2197,8 @@ class CodePulseApp(SessionHost, App):
         provider = self.provider
         if provider is None:
             return
-        underlying = getattr(provider, "provider", provider)
-        if not hasattr(underlying, "_max_output_tokens"):
-            return
-        budget = token_budget(self.capability_mode)
-        underlying._max_output_tokens = budget if budget else self._base_max_output_tokens
+        from ..capability import apply_output_budget
+        apply_output_budget(provider, self.capability_mode, base_budget=self._base_max_output_tokens)
 
     def _capability_command(self, arguments: str) -> None:
         """``/capability`` 落点：查看或切换性能挡位（与 Ctrl+G 选择器同一份状态）。"""

@@ -1125,6 +1125,7 @@ class DesktopConversationView:
             w.conversation = conv
             w._adopt_session(session_id)
             self._view_metadata = metadata
+            w._turn_outcome = next((m.turn_status for m in reversed(conv.history) if m.role == 'assistant'), '')
             if cached is None:
                 if state is not None:
                     self._history_conversation = conv

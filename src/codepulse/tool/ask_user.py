@@ -18,7 +18,7 @@ class AskUser:
             'question': {'type': 'string', 'description': '给用户的简短问题'},
             'missing_information': {'type': 'string', 'description': '具体缺少哪个必要信息'},
             'reason': {'type': 'string', 'description': '为何会影响下一步，已有上下文/查询为何无法确定'},
-            'options': {'type': 'array', 'maxItems': 8, 'items': {
+            'options': {'type': 'array', 'maxItems': 8, 'description': '省略或提供2–8个可区分的真实候选，不能重复相同选项', 'items': {
                 'type': 'object', 'additionalProperties': False,
                 'properties': {'label': {'type': 'string'}, 'value': {'type': 'string'}},
                 'required': ['label', 'value']}},
