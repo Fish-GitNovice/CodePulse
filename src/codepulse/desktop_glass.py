@@ -64,12 +64,12 @@ from .mcp import MCPManager
 from .mcp.trust import remember_trust, server_fingerprint
 from .worktree_adapter import WorktreeAdapter, open_manager
 from .desktop_loop import TurnRunner
-from .sessions import delete_session, export_session, rename_session
+from .sessions import delete_session, export_session, list_sessions, rename_session
 from .session.controller import SessionController, SessionHost
 from .session.projects import ProjectRegistry, ProjectView
 from .session.hooks import HookBinding
 from .session.backends import ProjectBackend
-from .desktop_conversations import DesktopConversationView
+from .desktop_conversations import DesktopConversationView, SESSION_PROJECT_ROLE
 
 
 # ── 玻璃控件层（已拆到 glass 子包，这里 re-export 保持旧 import 路径与
