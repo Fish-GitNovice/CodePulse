@@ -8,7 +8,7 @@ from PySide6.QtCore import (
     QEasingCurve, QPoint, QPointF, QPropertyAnimation, Property, QRect, QRectF,
     QSize, Qt, QTimer, Signal,
 )
-from PySide6.QtGui import QColor, QCursor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QCursor, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QFrame, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
 from .. import desktop_theme as theme
@@ -334,11 +334,11 @@ class GlassChoiceRow(QPushButton):
                                                    theme.accent() if highlight else typography.INK,
                                                    dpr=self.devicePixelRatioF()))
                 left += 24
-            painter.setFont(SilverDesktopApp._text_font(14))
+            painter.setFont(text_font(14))
             painter.setPen(title_color)
             painter.drawText(QRectF(left, 4 if self.description else 0, self.width()-left-33, 24 if self.description else self.height()), Qt.AlignmentFlag.AlignVCenter, self.title)
             if self.description:
-                painter.setFont(SilverDesktopApp._text_font(12))
+                painter.setFont(text_font(12))
                 painter.setPen(body_color)
                 # 说明与图标左缘对齐，不缩进到标题那一列（参考图就是这个排布），
                 # 顺带把整行宽度都让给长句，避免「可不受限制地访问…」被截断。
@@ -680,7 +680,7 @@ class GlassSelector(QPushButton):
                 bolt.closeSubpath()
                 painter.fillPath(bolt, theme.color(typography.INK if self.isEnabled() else typography.MUTED))
                 left += 22
-            painter.setFont(SilverDesktopApp._text_font(14))
+            painter.setFont(text_font(14))
             painter.setPen(theme.color(theme.accent() if accent else typography.INK if self.isEnabled() else typography.MUTED))
             trailing = 6 if self.property("hideArrow") else 24
             text = painter.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, self.width()-left-trailing)
