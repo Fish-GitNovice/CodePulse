@@ -61,3 +61,5 @@ dist/
 !.codepulse/hooks.yaml.example
 !.codepulse/agents/
 !.codepulse/agents/**
+
+# 助手工作目录里的临时产物：探针脚本、QA 截图、中间文档都不入库。
