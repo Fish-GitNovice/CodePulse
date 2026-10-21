@@ -134,3 +134,30 @@ def test_user_can_resume_a_suspended_turn_with_balanced_history(tmp_path):
     wire = build_openai_input(resumed.requests[0].messages)
     assert any(item.get('type') == 'function_call_output' and item['call_id'] == 'q' for item in wire)
     assert wire[-1]['content'] == '甲地区'
+
+
+@pytest.mark.parametrize('policy,code', [({'origin': 'definition'}, 'subagent_clarification'),
+                                        ({'denied_tools': ['ask_user']}, 'tool_filtered')])
+def test_clarification_respects_agent_boundaries(tmp_path, policy, code):
+    _, provider, events, agent = run(tmp_path, '查天气', [
+        [ToolCallComplete('q', 'ask_user', ask('甲地区', '乙地区')), StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('向主对话报告缺失信息。'), StreamEnd()],
+    ], **policy)
+    assert 'ask_user' not in {tool['name'] for tool in provider.requests[0].tools}
+    feedback = provider.requests[1].messages[-1].tool_results[0]
+    assert json.loads(feedback.content)['code'] == code
+    assert agent.pending_clarification is None and events[-1].outcome == 'answered'
+
+
+def test_explicit_permission_deny_still_blocks_clarification(tmp_path):
+    settings = tmp_path/'.codepulse'
+    settings.mkdir()
+    (settings/'permissions.yaml').write_text(json.dumps({
+        'rules': [{'rule': 'ask_user', 'effect': 'deny'}],
+    }), encoding='utf-8')
+    _, provider, _, agent = run(tmp_path, '查天气', [
+        [ToolCallComplete('q', 'ask_user', ask('甲地区', '乙地区')), StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('追问工具被权限规则拒绝。'), StreamEnd()],
+    ])
+    assert provider.requests[1].messages[-1].tool_results[0].is_error
+    assert agent.pending_clarification is None

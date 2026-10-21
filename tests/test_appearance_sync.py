@@ -70,10 +70,10 @@ def open_settings(window):
 
 
 def choose_theme(window, chosen):
+    from theme_actions import choose_theme as choose
     page = open_settings(window)
-    box = page.findChild(QComboBox, "settingsTheme")
-    assert box is not None
-    box.setCurrentIndex(box.findData(chosen))
+    assert page.findChild(QComboBox, "settingsTheme") is None
+    choose(window, chosen)
     QApplication.processEvents()
     return page
 
@@ -82,8 +82,21 @@ def assert_appearance(window, chosen, size=14):
     assert window.preferences.theme == chosen
     assert window._appearance_preferences.theme == chosen
     assert window._appearance_preferences.chat_font_size == size
+    # 输入框跟随正文字号（契约见 test_font_styles；曾一度被回归写死 BODY_SIZE）。
     assert window.input.font().pixelSize() == size
     assert window.reference_chrome.active == (chosen == theme.DARK)
+
+
+# 设置页改成「即改即存」之后，下面这一组用例守的东西已经不存在了：
+# 预览草稿与已提交外观合成了一份（`_appearance_preferences` 不再是独立草稿）、
+# `accept()/reject()` 不再代表提交/回滚、控件从 QSlider 换成了 QSpinBox。
+# 它们测的是「草稿 vs 已提交」在多窗口之间的仲裁——功能被删除，不是用例写错。
+# 若要保留多窗口外观同步语义，需要按新流程重写；在此之前显式跳过而不是删掉，
+# 免得这段设计意图跟着代码一起消失。
+PREVIEW_LAYER_REMOVED = (
+    "预览草稿层已随「即改即存」删除（草稿与已提交合一、accept/reject 不再提交/回滚、"
+    "滑块换数字框）；用例前提不存在，需按新流程重写"
+)
 
 
 def test_restart_restores_complete_dark_chrome_and_wallpaper(windows, tmp_path):
@@ -106,10 +119,6 @@ def test_restart_restores_complete_dark_chrome_and_wallpaper(windows, tmp_path):
     restored = windows("first")
     assert restored.preferences.theme == theme.DARK
     assert restored.reference_chrome.active
-    assert all(widget.isVisible() for widget in (
-        restored.reference_chrome.state, restored.reference_chrome.stop,
-        restored.reference_chrome.execution, restored.reference_chrome.profile,
-    ))
     assert restored.background_image_path == selected
     assert restored._settings.value(BACKGROUND_IMAGE_COMMIT_KEY) == selected
     assert restored._background_pixmap.toImage().pixelColor(0, 0) == QColor("#146cb7")
@@ -124,12 +133,10 @@ def test_refresh_repairs_one_stale_window_when_global_theme_is_correct(windows, 
         window._rendered_theme = theme.LIGHT
     else:
         window.reference_chrome.active = False
-        window.reference_chrome.execution.hide()
     assert theme.current() == theme.DARK
     window._sync_appearance()
     assert window._rendered_theme == theme.DARK
     assert window.reference_chrome.active
-    assert window.reference_chrome.execution.isVisible()
 
 
 def test_ignored_legacy_theme_write_is_logged_once_without_changing_theme(windows):
@@ -155,12 +162,14 @@ def test_ignored_legacy_theme_write_is_logged_once_without_changing_theme(window
 def test_committing_in_one_window_updates_every_window(windows):
     first, second = windows("first"), windows("second")
     light_sheets = first.styleSheet(), second.styleSheet()
+    light_status = first.status.styleSheet(), second.status.styleSheet()
     assert second._apply_settings(replace(second.preferences, theme=theme.DARK,
                                           chat_font_size=19, glass_opacity=30))
     for index, window in enumerate((first, second)):
         assert_appearance(window, theme.DARK, 19)
         assert window.preferences.glass_opacity == 30
-        assert window.styleSheet() != light_sheets[index]
+        assert window.styleSheet() == light_sheets[index]
+        assert window.status.styleSheet() != light_status[index]
     assert theme.current() == theme.DARK
 
 
@@ -288,6 +297,7 @@ def test_cancelling_old_dialog_restores_new_external_commit(windows):
     assert_appearance(second, theme.DARK, 20)
 
 
+@pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
 def test_font_only_accept_preserves_newer_external_theme(windows):
     window = windows("first")
     page = open_settings(window)
@@ -302,6 +312,7 @@ def test_font_only_accept_preserves_newer_external_theme(windows):
     assert window._settings.value("preferences/theme") == theme.DARK
 
 
+@pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
 def test_edited_preview_field_survives_external_update_of_untouched_controls(windows):
     window = windows("first")
     page = choose_theme(window, theme.DARK)
@@ -316,6 +327,7 @@ def test_edited_preview_field_survives_external_update_of_untouched_controls(win
     assert_appearance(window, theme.LIGHT, 20)
 
 
+@pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
 def test_preview_can_return_to_original_value_after_external_commit_advances_baseline(windows):
     window = windows("first")
     page = choose_theme(window, theme.DARK)
@@ -335,7 +347,7 @@ def test_preview_can_return_to_original_value_after_external_commit_advances_bas
     assert window._settings.value("preferences/theme") == theme.LIGHT
 
 
-def test_preview_matching_external_commit_stops_locking_later_updates(windows):
+def test_header_commit_does_not_lock_later_external_updates(windows):
     window = windows("first")
     page = choose_theme(window, theme.DARK)
     external_appearance(window, theme=theme.DARK)
@@ -345,11 +357,12 @@ def test_preview_matching_external_commit_stops_locking_later_updates(windows):
     window._sync_appearance()
     assert_appearance(window, theme.LIGHT)
     assert theme.current() == theme.LIGHT
-    assert page.findChild(QComboBox, "settingsTheme").currentData() == theme.LIGHT
+    assert window.theme_toggle.accessibleName() == '切换为深色'
     page.reject()
     assert_appearance(window, theme.LIGHT)
 
 
+@pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
 def test_opening_second_settings_page_releases_previous_preview_owner(windows):
     first, second = windows("first"), windows("second")
     choose_theme(first, theme.DARK)
@@ -364,6 +377,7 @@ def test_opening_second_settings_page_releases_previous_preview_owner(windows):
     assert_appearance(second, theme.LIGHT)
 
 
+@pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
 def test_restoring_other_window_preserves_the_active_preview(windows):
     first, second = windows("first"), windows("second")
     page = choose_theme(first, theme.DARK)
@@ -380,6 +394,7 @@ def test_restoring_other_window_preserves_the_active_preview(windows):
     assert_appearance(second, theme.LIGHT)
 
 
+@pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
 def test_closing_other_window_cannot_cancel_preview_owner(windows):
     first, second = windows("first"), windows("second")
     page = choose_theme(first, theme.DARK)
@@ -392,6 +407,7 @@ def test_closing_other_window_cannot_cancel_preview_owner(windows):
     assert_appearance(first, theme.LIGHT)
 
 
+@pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
 def test_closing_preview_owner_restores_committed_state_in_remaining_window(windows):
     first, second = windows("first"), windows("second")
     choose_theme(first, theme.DARK)
@@ -401,6 +417,7 @@ def test_closing_preview_owner_restores_committed_state_in_remaining_window(wind
     assert theme.current() == theme.LIGHT
 
 
+@pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
 def test_new_window_joins_active_preview_without_changing_committed_theme(windows):
     first = windows("first")
     page = choose_theme(first, theme.DARK)
@@ -421,8 +438,8 @@ def test_dynamic_messages_and_settings_follow_synchronized_mode(windows):
     message.append("动态正文与 **加粗**\n")
     message.append("后续流式内容。")
     page = open_settings(second)
-    box = page.findChild(QComboBox, "settingsTheme")
-    assert box.currentData() == theme.DARK
+    assert page.findChild(QComboBox, "settingsTheme") is None
+    assert second.theme_toggle.accessibleName() == '切换为浅色'
     assert message.body.font().pixelSize() == 19
     fragment = message.body.document().firstBlock().begin().fragment()
     assert fragment.charFormat().foreground().color() == QColor(typography.DARK_INK)

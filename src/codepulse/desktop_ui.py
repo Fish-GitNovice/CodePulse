@@ -1,0 +1,547 @@
+"""Shared presentation primitives for the monochrome workbench.
+
+CJK UI text uses the installed sans-serif stack; technical content uses a
+monospaced stack. Semantic colors and keyboard focus are shared across pages.
+"""
+from __future__ import annotations
+
+from PySide6.QtCore import (
+    QEasingCurve, QEvent, QObject, QPointF, Property, QPropertyAnimation, QRectF, Qt, QTimer, Signal,
+)
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import QComboBox, QPushButton, QWidget
+
+from . import desktop_theme as theme
+from .font_catalog import FONT_STACK
+
+# Noto Sans SC has native Regular/Medium/Bold faces. Keep the rounded face as
+# an explicit alternate rather than making every control inherit its shape.
+UI_STACK = FONT_STACK
+DISPLAY_STACK = UI_STACK
+# 技术信息：时间、计数、快捷键、分类编号、设置页 eyebrow。
+MONO_STACK = (
+    "Cascadia Mono",
+    "Consolas",
+    "SF Mono",
+    "Menlo",
+    "Noto Sans Mono",
+    "Courier New",
+)
+
+DISPLAY_TRACKING = 0.0
+UI_TRACKING = 0.1
+MONO_TRACKING = 0.5
+
+def _font(stack, size, weight, *, tracking=0.0, italic=False) -> QFont:
+    font = QFont(stack[0])
+    font.setFamilies(list(stack))
+    font.setPixelSize(max(1, round(size)))
+    font.setKerning(True)
+    font.setItalic(italic)
+    font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
+    from .desktop_typography import TEXT_STRATEGY, apply_font_weight
+
+    apply_font_weight(font, weight)
+    font.setStyleStrategy(TEXT_STRATEGY)
+    if tracking:
+        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, float(tracking))
+    return font
+
+
+class KeyboardFocusMixin:
+    """Keep the focus shade for keyboard users only.
+
+    Qt reports ``PopupFocusReason`` when a closing menu hands focus back to its
+    trigger. Painting on every ``hasFocus()`` therefore leaves the trigger
+    shaded after the popup is gone. Tab/Backtab focus stays visible; a mouse
+    click clears the shade; the remaining reasons (popup return, window
+    activation) keep whatever the last explicit input established.
+    """
+
+    _keyboard_focus = False
+
+    def focusInEvent(self, event):
+        reason = event.reason()
+        if reason in (Qt.FocusReason.TabFocusReason,
+                      Qt.FocusReason.BacktabFocusReason,
+                      Qt.FocusReason.ShortcutFocusReason):
+            self._keyboard_focus = True
+        elif reason == Qt.FocusReason.MouseFocusReason:
+            self._keyboard_focus = False
+        super().focusInEvent(event)
+        self.update()
+
+    def paints_keyboard_focus(self) -> bool:
+        return bool(self.hasFocus() and self._keyboard_focus)
+
+
+class HoverSuppressionMixin:
+    """Let a popup trigger fall back to rest as soon as its popup closes.
+
+    Clicking the trigger a second time leaves the pointer on the control, so
+    Qt still reports ``underMouse()``; painting the hover pill from that alone
+    keeps the menu's "open" look after it is gone. Suppress hover until the
+    pointer actually leaves and enters again.
+    """
+
+    _hover_suppressed = False
+
+    def suppress_hover_until_leave(self):
+        self._hover_suppressed = True
+        self.update()
+
+    def leaveEvent(self, event):
+        # Enter is not the reset point: closing the popup can make Qt deliver a
+        # synthetic Enter while the pointer never actually left the trigger.
+        self._hover_suppressed = False
+        super().leaveEvent(event)
+        self.update()
+
+    def hover_is_visible(self) -> bool:
+        return not self._hover_suppressed and self.underMouse()
+
+
+def display_font(size: float = 34, weight: int = 600, *, tracking: float = DISPLAY_TRACKING) -> QFont:
+    """Welcome and settings headings in the same clear sans family."""
+    return _font(DISPLAY_STACK, size, weight, tracking=tracking)
+
+
+def ui_font(size: float = 15, weight: int = 500, *, tracking: float = UI_TRACKING) -> QFont:
+    """界面主体字体（默认 Medium：正文/控件文字比常规重一档，可读性更好）。"""
+    return _font(UI_STACK, size, weight, tracking=tracking)
+
+
+def mono_font(size: float = 12, weight: int = 500, *, tracking: float = MONO_TRACKING) -> QFont:
+    """时间、计数、快捷键等技术信息。"""
+    return _font(MONO_STACK, size, weight, tracking=tracking)
+
+
+def font_css(stack=UI_STACK) -> str:
+    return ", ".join(f"'{name}'" for name in stack)
+
+
+def make_font(widget, font: QFont) -> None:
+    widget.setFont(font)
+
+
+def text_width(text: str, font: QFont) -> int:
+    return round(QFontMetricsF(font).horizontalAdvance(text))
+
+
+def elide(text: str, font: QFont, width: float) -> str:
+    return QFontMetricsF(font).elidedText(text, Qt.TextElideMode.ElideRight, max(1, round(width)))
+
+
+def paper_path(rect: QRectF, radius: float) -> QPainterPath:
+    path = QPainterPath()
+    path.addRoundedRect(rect, radius, radius)
+    return path
+
+
+def draw_paper(
+    painter: QPainter,
+    rect: QRectF,
+    *,
+    radius: float = 12,
+    fill: str | QColor | None = None,
+    border: str | QColor | None = None,
+    border_width: float = 1.0,
+) -> QPainterPath:
+    """一块纸面：实色填充 + 1px 发丝边，不叠渐变、不叠高光。"""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    area = QRectF(rect).adjusted(.5, .5, -.5, -.5)
+    path = paper_path(area, radius)
+    if fill is not None:
+        painter.fillPath(path, QColor(fill) if isinstance(fill, str) else fill)
+    if border is not None:
+        pen = QPen(QColor(border) if isinstance(border, str) else border, border_width)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+    painter.restore()
+    return path
+
+
+def draw_hairline(painter: QPainter, x1: float, y: float, x2: float, *, color: str | None = None) -> None:
+    pen = QPen(QColor(color or theme.token("hairline")), 1)
+    pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+    painter.save()
+    painter.setPen(pen)
+    painter.drawLine(QPointF(x1, y), QPointF(x2, y))
+    painter.restore()
+
+
+PULSE_BARS = (
+    (0.0, 0.42, 2.7),
+    (0.22, 0.78, 2.7),
+    (0.44, 1.0, 2.7),
+    (0.66, 0.58, 2.7),
+    (0.88, 0.30, 2.7),
+)
+
+
+def draw_pulse_mark(
+    painter: QPainter,
+    rect: QRectF,
+    *,
+    color: str | QColor | None = None,
+    alpha: int = 255,
+) -> None:
+    """CodePulse 的脉冲记号：五根不等高的竖线，像一小段心电图。
+
+    不用现成图片：它在标题、空态与加载态里都会出现，矢量绘制能跟着 DPR
+    和强调色走，也不会在缩放时发糊。
+    """
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    tone = QColor(color or theme.token("accent"))
+    tone.setAlpha(alpha)
+    pen = QPen(tone, max(1.4, rect.width() * 0.105))
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(pen)
+    for u, height, _weight in PULSE_BARS:
+        x = rect.left() + 2 + u * (rect.width() - 4)
+        half = rect.height() * height / 2
+        painter.drawLine(QPointF(x, rect.center().y() - half), QPointF(x, rect.center().y() + half))
+    painter.restore()
+
+
+def draw_chevron(
+    painter: QPainter,
+    center: QPointF,
+    *,
+    size: float = 4.5,
+    color: str | QColor | None = None,
+    direction: str = "down",
+    angle: float = 0.0,
+) -> None:
+    """Draw a chevron; `angle` rotates it around `center` (degrees, clockwise).
+
+    Every dropdown in the app animates this angle instead of swapping glyphs,
+    so the motion reads the same from the workspace pill down to settings
+    combo boxes.
+    """
+    pen = QPen(QColor(color or theme.token("muted")), 1.15)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.save()
+    painter.setPen(pen)
+    painter.translate(center)
+    if angle:
+        painter.rotate(angle)
+    if direction == "up":
+        painter.rotate(180.0)
+    elif direction == "right":
+        painter.rotate(-90.0)
+    s = size
+    painter.drawLine(QPointF(-s, -s / 2), QPointF(0, s / 2))
+    painter.drawLine(QPointF(0, s / 2), QPointF(s, -s / 2))
+    painter.restore()
+
+
+class ChevronAnimator(QObject):
+    """A 0↔180° chevron rotation shared by pickers and combo boxes.
+
+    It owns the animation so a widget only has to call :meth:`set_open` and
+    paint with :attr:`angle`; the easing/duration stay identical everywhere.
+    """
+
+    changed = Signal()
+
+    def __init__(self, parent=None, *, duration: int = 180):
+        super().__init__(parent)
+        self._angle = 0.0
+        self._animation = QPropertyAnimation(self, b"angle", self)
+        self._animation.setDuration(duration)
+        self._animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
+
+    @Property(float)
+    def angle(self):
+        return self._angle
+
+    @angle.setter
+    def angle(self, value):
+        self._angle = float(value)
+        self.changed.emit()
+
+    def set_open(self, is_open: bool, *, animate: bool = True) -> None:
+        target = 180.0 if is_open else 0.0
+        if not animate:
+            self._animation.stop()
+            self.angle = target
+            return
+        if abs(self._angle - target) < 0.01:
+            return
+        self._animation.stop()
+        self._animation.setStartValue(self._angle)
+        self._animation.setEndValue(target)
+        self._animation.start()
+
+    def reset(self) -> None:
+        self._animation.stop()
+        self.angle = 0.0
+
+
+class AnimatedComboBox(QComboBox):
+    """QComboBox whose dropdown chevron rotates while the list is open.
+
+    The stylesheet's static arrow image is neutralised for this subclass and
+    the chevron is painted in ``paintEvent`` so the rotation can be animated.
+    """
+
+    _ARROW_OFF = (
+        'QComboBox[animatedChevron="true"]::down-arrow'
+        " { image: none; width: 0px; height: 0px; }"
+    )
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setProperty("animatedChevron", True)
+        self.chevron = ChevronAnimator(self)
+        self._choice_popup = None
+        self.chevron.changed.connect(self.update)
+        # Install the arrow-hiding rule even when this combo is styled only by
+        # an ancestor sheet (the settings page does exactly that).
+        self.setStyleSheet("")
+        # 再点一次下拉就收起。`showPopup` 的"已有弹层就 return"守卫只挡重复打开，
+        # 自己不会收起——第二下点上去原本毫无反应（用户实测报的就是这个）。
+        from .desktop_popup import PopupToggle, popup_open
+        self.popup_toggle = PopupToggle.attach(
+            self, lambda: popup_open(self._choice_popup), self.hidePopup)
+
+    def setStyleSheet(self, sheet: str) -> None:  # noqa: N802 (Qt API)
+        sheet = sheet or ""
+        if self._ARROW_OFF not in sheet:
+            sheet = f"{sheet}\n{self._ARROW_OFF}".strip()
+        super().setStyleSheet(sheet)
+
+    def showPopup(self) -> None:  # noqa: N802 (Qt API)
+        if not self.count() or not self.isEnabled() or self._choice_popup is not None:
+            return
+        from .desktop_combo_popup import ComboPopup
+        popup = self._choice_popup = ComboPopup(self)
+        popup.closed.connect(self._choice_closed)
+        popup.open_at_combo()
+        self.chevron.set_open(True)
+
+    def hidePopup(self) -> None:  # noqa: N802 (Qt API)
+        if getattr(self, '_choice_popup', None) is not None:
+            self._choice_popup.close()
+        super().hidePopup()
+        if hasattr(self, 'chevron'):
+            self.chevron.set_open(False)
+
+    def _choice_closed(self):
+        self._choice_popup = None
+        self.chevron.set_open(False)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            center = QPointF(self.width() - 13, self.height() / 2)
+            draw_chevron(
+                painter,
+                center,
+                size=3.2,
+                color=theme.token_color("muted" if self.isEnabled() else "faint"),
+                direction="down",
+                angle=self.chevron.angle,
+            )
+
+
+class StartAction(QPushButton):
+    """A task starting point, presented as a quiet two-column command row."""
+
+    def __init__(self, title, detail, parent=None):
+        super().__init__(parent)
+        self.title, self.detail = title, detail
+        self.setMinimumHeight(52)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAccessibleName(f"{title}：{detail}")
+
+    def paintEvent(self, event):
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            area = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5)
+            p.fillRect(area, theme.token_color("hover" if self.underMouse() or self.hasFocus() else "canvas"))
+            draw_hairline(p, 0, area.bottom(), area.right())
+            p.setFont(ui_font(15, 500))
+            p.setPen(theme.token_color("ink"))
+            p.drawText(QRectF(12, 0, 105, self.height()), Qt.AlignmentFlag.AlignVCenter, self.title)
+            p.setFont(ui_font(13))
+            p.setPen(theme.token_color("muted"))
+            detail = elide(self.detail, p.font(), self.width() - 155)
+            p.drawText(QRectF(118, 0, max(1, self.width() - 155), self.height()), Qt.AlignmentFlag.AlignVCenter, detail)
+            draw_chevron(p, QPointF(self.width() - 15, self.height() / 2), direction="right", size=3.5)
+
+
+class StatusToast(QWidget):
+    """A quiet, non-blocking status card at the top of the work area.
+
+    The legacy status label lives in the layout and is intentionally hidden
+    (tests pin that contract). This widget is the visible feedback channel:
+    it floats, never changes geometry, and disappears on its own. It only
+    appears for real notices — not for the ambient usage text.
+
+    The card is white with a tone-colored icon and a soft shadow, anchored to
+    the top edge of the chat pane. It deliberately stays away from the
+    composer: a notice should be visible without covering the next action.
+    """
+
+    CARD_HEIGHT = 38
+    SHADOW_PAD = 22
+    ICON_DIAMETER = 18.0
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setVisible(False)
+        self._text = ""
+        self._tone = "accent"
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.hide)
+        if parent is not None:
+            parent.installEventFilter(self)
+            panel = getattr(parent, "main_panel", None)
+            if panel is not None:
+                panel.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if self.isVisible() and event.type() in (QEvent.Type.Move, QEvent.Type.Resize):
+            self._reposition()
+        return super().eventFilter(watched, event)
+
+    @staticmethod
+    def tone_for(text: str) -> str:
+        if any(word in text for word in ("失败", "无法", "错误", "不存在", "不可用", "只读", "拒绝")):
+            return "danger"
+        if any(word in text for word in ("已保存", "已完成", "已复制", "已删除", "移除", "已恢复",
+                                          "已导出", "已重命名", "已置顶", "成功")):
+            return "positive"
+        return "accent"
+
+    def show_message(self, text: str, *, tone: str | None = None, timeout: int = 3000) -> None:
+        text = " ".join((text or "").split())
+        if not text:
+            return
+        self._text = text
+        self._tone = tone or self.tone_for(text)
+        font = ui_font(13, 500, tracking=.1)
+        metrics = QFontMetricsF(font)
+        card_width = min(560, max(150, round(metrics.horizontalAdvance(text)) + 58))
+        self.resize(card_width + self.SHADOW_PAD * 2, self.CARD_HEIGHT + self.SHADOW_PAD * 2)
+        self._reposition()
+        self._timer.stop()
+        self.show()
+        self.raise_()
+        self._timer.start(max(900, int(timeout)))
+
+    def _reposition(self) -> None:
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        panel = getattr(parent, "main_panel", None)
+        if panel is not None and panel.width() > 0:
+            try:
+                origin = panel.mapTo(parent, QPointF(0, 0))
+            except RuntimeError:
+                origin = QPointF(0, 0)
+            area = QRectF(origin.x(), origin.y(), panel.width(), panel.height())
+        else:
+            area = QRectF(0, 0, parent.width(), parent.height())
+        x = round(area.center().x() - self.width() / 2)
+        min_x = 8 - self.SHADOW_PAD
+        max_x = max(min_x, parent.width() - self.width() - 8 + self.SHADOW_PAD)
+        x = max(min_x, min(x, max_x))
+        y = max(8 - self.SHADOW_PAD, round(area.top() + 12 - self.SHADOW_PAD))
+        self.move(x, y)
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            pad = float(self.SHADOW_PAD)
+            card = QRectF(self.rect()).adjusted(pad, pad, -pad, -pad)
+            radius = 10.0
+            # A soft, layered shadow. Keeping it inside this widget (instead of
+            # QGraphicsDropShadowEffect) avoids platform-specific clipping and
+            # keeps the grab()/screenshot output identical to what users see.
+            shadow = QColor(theme.token_color("shadow"))
+            painter.setPen(Qt.PenStyle.NoPen)
+            # More, fainter layers than before: the old seven-layer ring read as
+            # a dark outline. This spreads the same shadow over a wider radius.
+            for step in range(20, 0, -1):
+                spread = step * .85
+                shadow.setAlpha(1 + (20 - step) * 2 // 19)
+                painter.setBrush(shadow)
+                bounds = card.adjusted(-spread, -spread + 2, spread, spread + 4)
+                painter.drawRoundedRect(bounds, radius + spread, radius + spread)
+            draw_paper(painter, card, radius=radius, fill=theme.token("canvas"),
+                       border=theme.token("border") if theme.is_dark() else None)
+
+            center = QPointF(card.left() + 17, card.center().y())
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(theme.token_color(self._tone))
+            painter.drawEllipse(center, self.ICON_DIAMETER / 2, self.ICON_DIAMETER / 2)
+            pen = QPen(theme.token_color("white"), 2.0,
+                       Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            if self._tone == "danger":
+                painter.drawLine(QPointF(center.x(), center.y() - 4),
+                                 QPointF(center.x(), center.y() + 1))
+                painter.setBrush(theme.token_color("white"))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawEllipse(QPointF(center.x(), center.y() + 4), 1.1, 1.1)
+            else:
+                path = QPainterPath(QPointF(center.x() - 4, center.y()))
+                path.lineTo(center.x() - 1, center.y() + 3)
+                path.lineTo(center.x() + 4.5, center.y() - 3.5)
+                painter.drawPath(path)
+
+            font = ui_font(13, 500, tracking=.1)
+            painter.setFont(font)
+            painter.setPen(theme.token_color("ink"))
+            text_left = card.left() + 34
+            text_width = max(1, round(card.right() - 14 - text_left))
+            text = QFontMetricsF(font).elidedText(self._text, Qt.TextElideMode.ElideRight, text_width)
+            painter.drawText(QRectF(text_left, card.top(), text_width, card.height()),
+                             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+
+
+class PulseMark(QWidget):
+    """A small native pulse glyph used in the welcome header and brand rows."""
+
+    def __init__(self, parent=None, *, size=(26, 14), tone=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setFixedSize(*size)
+        self._tone = tone
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            draw_pulse_mark(painter, QRectF(self.rect()), color=self._tone or theme.token("accent"))
+
+
+def paint_sheet_background(widget, painter: QPainter, *, radius: float | None = None) -> None:
+    """一块跟随主题的纸面，供自绘控件复用。"""
+    rect = QRectF(widget.rect())
+    draw_paper(
+        painter,
+        rect,
+        radius=widget.property("sheetRadius") or radius or 12,
+        fill=theme.token("sheet"),
+        border=theme.token("border"),
+    )
+
+
+__all__ = [
+    "AnimatedComboBox", "ChevronAnimator", "DISPLAY_STACK", "MONO_STACK", "UI_STACK",
+    "display_font", "draw_chevron",
+    "draw_hairline", "draw_paper", "draw_pulse_mark", "elide",
+    "PulseMark", "StartAction", "StatusToast", "font_css", "mono_font",
+    "paint_sheet_background", "paper_path", "text_width", "ui_font",
+]

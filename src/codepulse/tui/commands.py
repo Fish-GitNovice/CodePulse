@@ -193,6 +193,14 @@ class CommandUI:
     def hook_sources(self) -> list[str]:
         return self.app.hook_sources()
 
+    # 信任门：项目级 shell / http hooks 在确认前不进引擎（见 hook/trust.py）。
+    # app 上 pending_hook_rules 是属性（随引擎重算），直接读。
+    def pending_hook_rules(self) -> list:
+        return list(getattr(self.app, "pending_hook_rules", []) or [])
+
+    def allow_hook(self, name: str) -> "str | None":
+        return self.app.allow_hook(name)
+
     # ── SubAgent 系统 ──────────────────────────────────
 
     def list_agents(self) -> list[AgentSummary]:

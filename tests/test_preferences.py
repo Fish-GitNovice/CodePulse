@@ -5,6 +5,8 @@ def test_preferences_round_trip(tmp_path):
     path = tmp_path / ".codepulse" / "settings.yaml"
     expected = Preferences(
         provider_index=2,
+        provider_key='remembered-model-identity',
+        provider_source=str(tmp_path / 'config.yaml'),
         show_usage=False,
         theme="dark",
         max_iterations=50,

@@ -122,7 +122,7 @@ def test_a_cross_project_switch_never_shows_the_empty_welcome_state(two_projects
 
 
 def test_an_ordinary_new_chat_still_shows_the_welcome_screen(two_projects, qapp):
-    """silent 只给跨项目切换用；点「新聊天」该有的欢迎页不能少。"""
+    """silent 只给跨项目切换用；点「新任务」该有的欢迎页不能少。"""
     window = two_projects
     assert len(window.transcript.messages) > 0
 

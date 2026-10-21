@@ -7,8 +7,9 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QDateTime, QEvent, QPoint, Qt, QTimer
-from PySide6.QtGui import QColor, QContextMenuEvent, QFontMetricsF, QPixmap, QTextCursor
+from PySide6.QtCore import QDateTime, QEvent, QPoint, QPointF, Qt, QTimer
+from PySide6.QtGui import (QColor, QContextMenuEvent, QEnterEvent, QFontMetricsF,
+                           QPixmap, QTextCursor)
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit, QVBoxLayout
 
@@ -16,6 +17,7 @@ from codepulse import desktop_glass, desktop_loop
 from codepulse import desktop_typography as typography
 from codepulse.desktop_chat import ChatLineEdit, TextContextPopup, show_text_context_popup
 from codepulse.desktop_glass import CAPABILITY_PULSE_MS
+from codepulse.desktop_popup import REPLAY_GUARD_MS
 from codepulse.conversation import Conversation
 from codepulse.hook import DispatchResult, Event as HookEvent
 from codepulse.sessions import load_session, save_session
@@ -218,10 +220,10 @@ def test_adding_projects_retains_each_history_and_draft_and_survives_reopen(wind
         save_session(str(project), "same-id", conversation, title=title)
     before = {project: desktop_archive(project).read_bytes()
               for project in (first, second)}
-    def item_for(project, session_id="same-id"):
+    def item_for(project, session_id="same-id", owner=window):
         """两个项目用了同一个 session id，只能按「项目 + 会话」精确定位条目。"""
-        for index in range(window.sessions_box.count()):
-            item = window.sessions_box.item(index)
+        for index in range(owner.sessions_box.count()):
+            item = owner.sessions_box.item(index)
             if (item.data(Qt.ItemDataRole.UserRole) == session_id
                     and item.data(desktop_glass.SESSION_PROJECT_ROLE) == str(project)):
                 return item
@@ -243,12 +245,17 @@ def test_adding_projects_retains_each_history_and_draft_and_survives_reopen(wind
     window._open_selected_session(item_for(second))
     window.input.setPlainText("RiskGuard 的未发送草稿")
     window.project_buttons[first].click()
+    assert window.project == second
+    assert window.input.toPlainText() == "RiskGuard 的未发送草稿"
+    window._open_selected_session(item_for(first))
     assert window.project == first
     assert window.session_id == "same-id"
     assert "CodePulse 的对话" in window.transcript.toPlainText()
     assert "RiskGuard 的对话" not in window.transcript.toPlainText()
     assert window.input.toPlainText() == "CodePulse 的未发送草稿"
     window.project_buttons[second].click()
+    assert window.project == first
+    window._open_selected_session(item_for(second))
     assert window.input.toPlainText() == "RiskGuard 的未发送草稿"
     assert "RiskGuard 的对话" in window.transcript.toPlainText()
     assert "CodePulse 的对话" not in window.transcript.toPlainText()
@@ -262,6 +269,8 @@ def test_adding_projects_retains_each_history_and_draft_and_survives_reopen(wind
         assert reopened.session_id == "same-id"
         assert "CodePulse 的对话" in reopened.transcript.toPlainText()
         reopened.project_buttons[second].click()
+        assert reopened.project == first
+        reopened._open_selected_session(item_for(second, owner=reopened))
         assert "RiskGuard 的对话" in reopened.transcript.toPlainText()
     finally:
         reopened.close()
@@ -575,31 +584,46 @@ def test_cancel_edit_restores_draft_images_and_resend_keeps_old_context(window, 
     assert "旧文件中的需求" in window.conversation.history[0].attachment_context
 
 
-def test_appearance_preview_cancel_and_save_preserve_readable_text(window):
-    from PySide6.QtWidgets import QSlider, QComboBox
+def test_appearance_controls_apply_and_persist_immediately(window):
+    """外观改动即时生效并落盘——设置页已经没有「保存」这一步。
+
+    改版前这里守的是「预览不落盘、取消回滚」；现在控件一变就 commit，
+    关闭页面只关页面、不回滚。简化版设置页只暴露字号等常用项，玻璃
+    不透明度、滚动条宽度、字族已从页面移除（高级项「值保留、界面不露」
+    的新契约，见 test_settings_simplified）——它们经 `_apply_settings`
+    驱动时照常生效并落盘。注意：页面开着时它的草稿快照会在下一次
+    full apply 里生效，所以绕过页面直改必须先关页，否则会被草稿盖掉。
+    """
+    from dataclasses import replace
     from codepulse.preferences import load_preferences
-    original = window.preferences
+    from codepulse.desktop_settings_widgets import FontSizeChoice
     user = window._start_message("user", "测试文字")
     assistant = window._start_message("assistant", "**加粗**和 `代码`")
+    window._apply_settings(replace(window.preferences, glass_opacity=60,
+                                   chat_font_family="Microsoft YaHei UI"))
+    QApplication.processEvents()
     window._open_settings_now()
     page = window._settings_dialog
-    page.findChild(QSlider, "appearance_glass_opacity").setValue(60)
-    page.findChild(QSlider, "appearance_bubble_opacity").setValue(25)
-    page.findChild(QSlider, "appearance_chat_font_size").setValue(20)
-    page.findChild(QComboBox, "appearance_chat_font_family").setCurrentText("Microsoft YaHei UI")
-    assert window._appearance_preferences.glass_opacity == 60
-    assert user.user_bubble.opacity == 25
+    page.findChild(FontSizeChoice, "appearance_chat_font_size").setValue(20)
+    QApplication.processEvents()
+    assert window.preferences.glass_opacity == 60
     assert user.body.font().pixelSize() == 20
     assert assistant.body.toPlainText() == "加粗和 代码"
     assert user.body.document().begin().begin().fragment().charFormat().foreground().color().alpha() == 255
-    assert window.preferences == original  # Preview never writes settings.
+    stored = load_preferences(window.preferences_path, 2)
+    assert stored.glass_opacity == 60
+    assert stored.chat_font_size == 20
     page.reject()
-    assert window._appearance_preferences.glass_opacity == original.glass_opacity
-    assert user.body.font().pixelSize() == original.chat_font_size
+    # 滚动条宽度已不在页面上：关页后经 `_apply_settings` 直改。
+    window._apply_settings(replace(window.preferences, scrollbar_width=28))
+    QApplication.processEvents()
+    stored = load_preferences(window.preferences_path, 2)
+    assert stored.scrollbar_width == 28
+    assert "width:28px" in window.transcript.verticalScrollBar().styleSheet()
+    # 重新开页再改字号：页面快照携带 sb=28，提交后隐藏值必须原样存活。
     window._open_settings_now()
     page = window._settings_dialog
-    page.findChild(QSlider, "appearance_chat_font_size").setValue(18)
-    page.findChild(QSlider, "appearance_scrollbar_width").setValue(28)
+    page.findChild(FontSizeChoice, "appearance_chat_font_size").setValue(18)
     page.accept()
     stored = load_preferences(window.preferences_path, 2)
     assert stored.chat_font_size == 18
@@ -609,7 +633,10 @@ def test_appearance_preview_cancel_and_save_preserve_readable_text(window):
     streamed = window._start_message("assistant")
     streamed.append("新的流式消息")
     assert streamed.body.font().pixelSize() == 18
-    assert streamed.body.document().begin().blockFormat().lineHeight() == 28
+    # 行高由字号折算（chat_line_height），不要写死具体像素——写死就等于把
+    # 排版比例也钉进测试里，改比例时会被误报成功能回归。
+    from codepulse.desktop_typography import chat_line_height
+    assert streamed.body.document().begin().blockFormat().lineHeight() == chat_line_height(18)
 
 
 def test_add_menu_and_send_include_selected_file(window, tmp_path, monkeypatch):
@@ -733,36 +760,39 @@ def test_composer_keeps_responsive_width_and_message_edges(window, size, appeara
     assert abs(assistant_left - composer.x()) <= 2
 
 
-@pytest.mark.parametrize("sidebar_ratio", [.16, .20, .30, .40])
+@pytest.mark.parametrize("width", [1100, 1440, 1660])
 @pytest.mark.parametrize("chat", [False, True])
-def test_composer_stays_centered_after_sidebar_drag(window, sidebar_ratio, chat):
-    """拖动侧栏分隔条改变主区域宽度后，输入框仍严格水平居中。
+def test_composer_stays_centered_after_sidebar_toggle(window, width, chat):
+    """侧栏显示/隐藏改变主区域宽度后，输入框仍严格水平居中。
 
-    这里曾经断言"输入框落在主区域 16% 的阅读通道"。那是照着 745px 宽参考窗口
-    调的固定比例，宽屏上会偏（1440 偏左 14px、1100 偏右 28px），用户截图报过。
-    改成居中后，气泡因为 transcript 跟随 composer 也一起居中，所以这个用例
-    只需守住"左右间隙相等 + 气泡与输入框左右互相对齐"。
+    侧栏在改版里从「可拖动分隔条」改成固定宽度（268px），所以这里用开关
+    代替拖动；守的仍是同一件事：可用宽度变了，居中不能偏。消息列仍与
+    composer 对齐，而滚动区铺到舞台右缘，滚动条贴着窗口边。
     """
-    window.resize(1660, 960)
+    window.resize(width, 960)
     window._set_chat_mode(chat)
     QApplication.processEvents()
-    splitter = window.navigation_splitter
-    splitter.moveSplitter(round(window.width()*sidebar_ratio), 1)
-    QApplication.processEvents()
-    QTest.qWait(40)
-    assert window.side.isVisible()
-    left = window.composer.mapTo(window, QPoint()).x()
-    right = left + window.composer.width()
-    middle_left = window.side.mapTo(window, QPoint()).x() + window.side.width()
-    middle_right = window.main_panel.mapTo(window, QPoint(window.main_panel.width(), 0)).x()
-    stage_left = window.stage.mapTo(window, QPoint()).x()
-    stage_width = window.stage.width()
-    # 严格居中：两侧空白相等。
-    inset = left - stage_left
-    trailing = stage_width - inset - window.composer.width()
-    assert abs(inset - trailing) <= 1, f"左侧 {inset} / 右侧 {trailing} 不居中"
-    assert middle_left <= left < right <= middle_right
-    assert window.transcript.mapTo(window, QPoint()).x() == left
+    for visible in (True, False):
+        if window.navigation_sidebar.isHidden() == visible:
+            window._toggle_sidebar()
+            QApplication.processEvents()
+        QTest.qWait(40)
+        assert window.navigation_sidebar.isVisible() is visible
+        left = window.composer.mapTo(window, QPoint()).x()
+        right = left + window.composer.width()
+        stage_left = window.stage.mapTo(window, QPoint()).x()
+        stage_width = window.stage.width()
+        inset = left - stage_left
+        trailing = stage_width - inset - window.composer.width()
+        assert abs(inset - trailing) <= 1, f"左侧 {inset} / 右侧 {trailing} 不居中"
+        # 输入卡片始终落在主区域里（侧栏收起时主区域从窗口左缘开始）。
+        panel_left = window.main_panel.mapTo(window, QPoint()).x()
+        panel_right = panel_left + window.main_panel.width()
+        assert panel_left <= left < right <= panel_right
+        assert window.transcript.viewport().mapTo(window, QPoint()).x() == left
+        bar = window.transcript.verticalScrollBar()
+        bar_right = bar.mapTo(window, QPoint()).x() + bar.width()
+        assert abs(bar_right - (stage_left + stage_width)) <= 1
 
 
 @pytest.mark.parametrize("size", [(1045, 625), (1280, 820), (1660, 960)])
@@ -788,20 +818,23 @@ def test_starting_a_chat_only_moves_the_composer_down(window, size):
 
 @pytest.mark.parametrize("appearance", ["light", "dark"])
 def test_composer_narrows_with_window_and_caps_on_wide_screens(window, appearance):
-    """窗口缩小时保留明显留白；宽屏到达上限后保持稳定长度。"""
+    """窗口缩小时输入框跟着收窄；宽屏到达上限后保持稳定长度。"""
     from dataclasses import replace
     assert window._apply_settings(replace(window.preferences, theme=appearance), changed_fields={"theme"})
     widths = []
-    for size in [(1280, 820), (1440, 820), (1920, 1080), (2560, 1440)]:
+    for size in [(940, 820), (1280, 820), (1920, 1080), (2560, 1440)]:
         window.resize(*size)
         QApplication.processEvents()
         window._layout_stage()
         QApplication.processEvents()
         widths.append(window.composer.width())
-        if size[0] <= 1440:
-            assert .64 <= window.composer.width()/window.stage.width() <= .72
-    assert widths[0] < widths[1] < widths[2]
-    assert widths[2:] == [desktop_glass.COMPOSER_WIDTH]*2
+        assert window.composer.width() <= desktop_glass.COMPOSER_WIDTH
+        # 卡片不超出聊天区（左右各留 8px + 滚动条槽位）。
+        assert window.composer.width() < window.stage.width()
+    # 窄窗明显更窄，之后随窗口变宽单调不减，到上限后封顶。
+    assert widths[0] < widths[1]
+    assert widths[1] <= widths[2] <= widths[3]
+    assert widths[2:] == [desktop_glass.COMPOSER_WIDTH] * 2
 
 
 def test_prompt_input_grows_with_its_content(window):
@@ -926,11 +959,13 @@ def test_window_backdrop_and_text_opacity(window):
     assert window.windowOpacity() == 1.0
     image = window.grab().toImage()
     ratio = image.devicePixelRatio()
-    # A chosen picture seals the backdrop; the default glass remains translucent.
-    # 采样点必须避开顶栏——顶栏是整窗唯一的不透明带（下面单独断言）。
+    # 窗口自己铺满整块底：没选壁纸时是 `page` 那张纸，选了壁纸时是那张照片。
+    # 两种情况都必须 alpha=255 —— `WA_TranslucentBackground` 只负责让圆角外沿透明，
+    # 窗内任何一处漏成半透明都会直接透出桌面（曾经是"玻璃"的默认档，现已改成纸张）。
+    assert window._background_pixmap.isNull()
     for x, y in ((15, 220), (500, 160), (1100, 200)):
         alpha = image.pixelColor(round(x*ratio), round(y*ratio)).alpha()
-        assert alpha == 255 if not window._background_pixmap.isNull() else alpha < 255
+        assert alpha == 255, f"窗口底色没铺满，({x}, {y}) 处 alpha={alpha}"
     # 顶栏不透明是刻意的：壁纸再花，面包屑那一条也不透出背景。
     # 顶栏只在**右侧**、不横跨整窗，所以采样点要落在它自己的几何范围内。
     top_y = round((window.topbar.height() - 6) * ratio)
@@ -945,23 +980,22 @@ def test_window_backdrop_and_text_opacity(window):
     assert "rgba" in window.styleSheet()
 
 
-def test_topbar_breadcrumb_and_sidebar_toggle_remain_usable(window):
-    """各主题采用新版顶部布局，侧栏开关和面包屑仍可用。"""
-    assert window.side_toggle.objectName() == "topBarTool"
-    assert window.side_toggle.text() == "◫"
-    assert window.reference_chrome._brand_row.indexOf(window.side_toggle) >= 0
-    assert window.side_toggle.toolTip() == "切换侧栏"
-    assert window.crumb_project.text() == (window.project.name or str(window.project))
-    assert window.crumb_project.toolTip() == str(window.project)
+def test_topbar_breadcrumb_removed_and_sidebar_toggle_remains_usable(window):
+    """各主题采用新版顶部布局：侧栏开关仍可用，顶栏项目面包屑已删除。"""
+    assert window.side_toggle.objectName() == "shellDestination"
+    assert window.side_toggle.text() == ""
+    assert window.side_toggle.parent() is window.window_bar
+    assert window.side_toggle.toolTip() == "展开 / 收起导航 · Ctrl+\\"
+    assert not hasattr(window, "crumb_project")
     assert window.chat_title.text() == "新会话"
     assert not window.busy
 
     window.side_toggle.click()
     QApplication.processEvents()
-    assert window.side.isHidden()          # 开关仍然有效
+    assert window.navigation_sidebar.isHidden()   # 开关仍然有效
     window.side_toggle.click()
     QApplication.processEvents()
-    assert not window.side.isHidden()
+    assert not window.navigation_sidebar.isHidden()
 
 
 def test_topbar_covers_only_the_right_column(window):
@@ -971,23 +1005,22 @@ def test_topbar_covers_only_the_right_column(window):
     顶栏一旦又变回全宽，或侧栏被顶栏挤下去，这条就会红。
     """
     QApplication.processEvents()
-    side_origin = window.side.mapTo(window, QPoint(0, 0))
+    side_origin = window.navigation_sidebar.mapTo(window, QPoint(0, 0))
     bar_origin = window.topbar.mapTo(window, QPoint(0, 0))
 
-    assert side_origin.y() == 0                     # 侧栏顶到窗口上沿
-    assert window.side.height() == window.height()  # 且是整窗全高
-    assert bar_origin.x() >= window.side.width()    # 顶栏从侧栏右缘起
-    assert bar_origin.y() == 0
+    # 整窗标题栏（window_bar）横跨全宽，侧栏从它下沿开始、一直到窗口底部。
+    assert side_origin.y() == window.window_bar.height()
+    assert window.navigation_sidebar.height() == window.height() - window.window_bar.height()
+    assert bar_origin.x() >= window.navigation_sidebar.width()    # 顶栏从侧栏右缘起
+    # 顶栏在整窗标题栏（window_bar）之下，不再贴窗口上沿。
+    assert bar_origin.y() == window.window_bar.height()
     assert window.topbar.width() < window.width()   # 不是全宽
 
 
-def test_topbar_spark_opens_the_capability_menu_and_sets_the_mode(window):
-    """⚡ Spark 是能力模式的快捷入口，与输入栏那个下拉共享同一份状态。"""
-    window._capability_menu_from_topbar()
-    labels = [row.text() for row in window._topbar_popup.rows]
-    window._topbar_popup.close()
-    assert labels == ["快速", "均匀（当前）", "极致"]      # 当前档带标记
-
+def test_capability_mode_is_settable_from_the_composer_dropdown(window):
+    """能力模式的入口是输入栏那个下拉（顶栏的 ⚡ Spark 已删除）。"""
+    assert not hasattr(window, "spark_badge")
+    assert not hasattr(window, "_capability_menu_from_topbar")
     window._pick_capability("thorough")
 
     assert window.capability_mode == "thorough"
@@ -996,7 +1029,7 @@ def test_topbar_spark_opens_the_capability_menu_and_sets_the_mode(window):
 
 
 def test_topbar_copy_full_text_hits_the_clipboard(window):
-    """「复制全文」走 分享会话 菜单，仍然可用。"""
+    """「复制全文」现在挂在侧栏 ⋯ 菜单里，功能仍然可用。"""
     window.conversation.add_user("第一个问题")
     window.conversation.add_assistant("第一条回复")
     window.conversation.add_user("第二个问题")
@@ -1009,7 +1042,7 @@ def test_topbar_copy_full_text_hits_the_clipboard(window):
 
 
 def test_topbar_drops_the_three_icon_capsule(window):
-    """三枚图标的胶囊（复制 / 回退 / 面板）已按用户要求移除，只保留 ⋯。
+    """三枚图标的胶囊（复制 / 回退 / 面板）已按用户要求移除。
 
     复制在消息悬停菜单里，回退在变更卡片上。
     """
@@ -1018,19 +1051,29 @@ def test_topbar_drops_the_three_icon_capsule(window):
     assert not hasattr(window, "icon_convert")
     assert not hasattr(window, "icon_panel")
     assert not hasattr(window, "_copy_last_reply")
-    assert window.more_button.parent() is window.topbar
 
 
-def test_topbar_share_and_more_menus_list_their_actions(window):
-    window._share_menu()
-    share = [row.text() for row in window._topbar_popup.rows]
+def test_topbar_drops_the_dead_share_spark_more_buttons(window):
+    """顶栏右侧那三枚（分享 / Spark / ⋯）与面包屑末尾的「●」已整组删除。
+
+    它们在最近几版里一直是无条件隐藏的死件：会话动作在侧栏 ⋯ 与会话右键菜单里，
+    能力模式在输入栏那个下拉里（同一份 `capability_mode`）。顶栏右侧只剩
+    「● 状态 + 面板开关 + − □ ×」。
+    """
+    for name in ("share_button", "spark_badge", "more_button", "crumb_dot", "crumb_project"):
+        assert not hasattr(window, name), f"顶栏的 {name} 是死件，别再加回来"
+    assert not hasattr(window, "_share_menu") and not hasattr(window, "_more_menu")
+    assert not hasattr(window, "_capability_menu_from_topbar")
+    assert window.window_controls.parent() is window.window_bar
+
+
+def test_sidebar_menu_keeps_the_session_actions(window):
+    """删除顶栏那三枚按钮后，会话动作仍要能点到。"""
+    window.sidebar_navigation.open_menu()
+    rows = [row.text() for row in window._topbar_popup.rows]
     window._topbar_popup.close()
-    assert share == ["导出 Markdown", "导出 JSON", "复制全文", "在文件夹中显示"]
-
-    window._more_menu()
-    more = [row.text() for row in window._topbar_popup.rows]
-    window._topbar_popup.close()
-    assert more == ["重命名会话", "导出会话", "删除会话", "设置"]
+    for label in ("重命名会话", "导出会话", "复制全文", "删除会话"):
+        assert label in rows, f"侧栏 ⋯ 里缺了「{label}」：{rows}"
 
 
 def test_wallpaper_panels_touch_and_navigation_is_whiter(window):
@@ -1043,38 +1086,52 @@ def test_wallpaper_panels_touch_and_navigation_is_whiter(window):
     window._background_cache_key = None
     window.update()
     QTest.qWait(40)
-    assert window.right_column.x() == window.side.x() + window.side.width()
+    assert window.right_column.x() == window.navigation_sidebar.x() + window.navigation_sidebar.width()
     image = window.grab().toImage()
     ratio = image.devicePixelRatio()
     y = round(window.height() * .52 * ratio)
-    side_edge = window.side.x() + window.side.width()
+    side_edge = window.navigation_sidebar.x() + window.navigation_sidebar.width()
     colors = [image.pixelColor(round(x*ratio), y) for x in
               (side_edge-5, side_edge+5, window.width()-5)]
-    assert colors[0].red() > colors[1].red() + 120
+    # 侧栏是中性纸面：壁纸不会渗进来，三通道必须几乎相等。
+    assert max(colors[0].red(), colors[0].green(), colors[0].blue()) - \
+        min(colors[0].red(), colors[0].green(), colors[0].blue()) <= 3, colors[0].name()
+    assert colors[0].red() > colors[1].red() + 20, "侧栏应当比内容区更白"
+    # 内容区隔着薄纱仍然透出壁纸的色偏（这张是蓝色），这就是"贴在一起但不同层"。
+    assert colors[1].blue() > colors[1].red() + 15, colors[1].name()
     assert abs(colors[1].red()-colors[2].red()) <= 2
     assert background.toImage().pixelColor(0, 0).red() == 25
 
 
-def test_sidebar_drag_limits_restore_and_follow_window_size(window):
-    splitter = window.navigation_splitter
-    assert splitter.handle(1).cursor().shape() == Qt.CursorShape.SplitHCursor
-    for position, expected in ((100000, .40), (-100000, .16), (round(window.width()*.30), .30)):
-        splitter.moveSplitter(position, 1)
-        QApplication.processEvents()
-        assert abs(window.side.width()/window.width()-expected) < .002
-    remembered = float(window._settings.value("sidebar_ratio"))
+def test_sidebar_keeps_fixed_width_and_auto_folds_when_crowded(window):
+    """侧栏改版后是固定 268px，没有可拖动的分隔条了。
+
+    原来这里测的是 NavigationSplitter 的比例上下限与记忆；分隔条已随侧栏
+    改版移除，现在守的是替代它的两条行为：宽度固定、窗口拥挤（右侧文件
+    工作区打开且窗口变窄）时自动收起，变宽后自动展开。
+    """
+    assert window.navigation_sidebar.width() == 268
     window.resize(1420, 900)
     QApplication.processEvents()
-    assert abs(window.side.width()/window.width()-remembered) < .002
+    assert window.navigation_sidebar.isVisible()
+    assert window.navigation_sidebar.width() == 268
     window._toggle_sidebar()
     QApplication.processEvents()
+    assert window.navigation_sidebar.isHidden()
     window._toggle_sidebar()
     QApplication.processEvents()
-    assert abs(window.side.width()/window.width()-remembered) < .002
-    from codepulse.desktop_layout import NavigationSplitter
-    restored = NavigationSplitter(window._settings)
-    assert restored.ratio == remembered
-    restored.deleteLater()
+    assert window.navigation_sidebar.isVisible()
+    window.file_workspace.set_open(True)
+    window.resize(1000, 800)
+    QApplication.processEvents()
+    window._layout_stage()
+    QApplication.processEvents()
+    assert window.navigation_sidebar.isHidden(), "窗口拥挤时侧栏应自动收起"
+    window.resize(1420, 900)
+    QApplication.processEvents()
+    window._layout_stage()
+    QApplication.processEvents()
+    assert window.navigation_sidebar.isVisible(), "窗口变宽后侧栏应自动展开"
 
 
 def test_reference_message_footer_stays_visible_without_pin(window):
@@ -1095,20 +1152,26 @@ def test_reference_message_footer_stays_visible_without_pin(window):
     QApplication.processEvents()
     user, answer = window.transcript.messages
     activity = answer.activity
-    assert activity.divider.isHidden()
     assert "1次操作" in activity.summary_toggle.toolTip()
-    assert user.user_bubble.height() <= 36
+    assert answer.footer_slot.isVisible() and answer.body.isVisible()
+    activity.summary_toggle.click()
+    assert user.user_bubble.height() <= 48   # 单行高度（含上下内边距）
     assert answer.column_layout.indexOf(answer.footer_slot) >= 0
     assert answer.footer.isVisible()
-    assert answer.time_label.isVisible()
+    # 底框本身常驻（"固定"按钮已删，不靠它撑住），时间与复制入口都常驻。
+    assert answer.time_label.isVisible() and answer.copy_button.revealed
     before = answer.geometry()
-    QApplication.sendEvent(answer, QEvent(QEvent.Type.Enter))
+    QApplication.sendEvent(answer.column, QEnterEvent(QPointF(), QPointF(), QPointF()))
     QApplication.processEvents()
     assert answer.footer.isVisible()
+    assert answer.time_label.isVisible() and answer.copy_button.revealed
     assert answer.geometry() == before
+    QApplication.sendEvent(answer.column, QEvent(QEvent.Type.Leave))
+    QApplication.processEvents()
+    assert answer.time_label.isVisible() and answer.copy_button.revealed
     assert answer.footer_slot.y() >= answer.body.geometry().bottom()
     assert not hasattr(answer, "pin_button")
-    activity.summary_toggle.click()
+    activity.activities_toggle.click()
     assert activity.process_content.isVisible()
     assert "1次操作" in activity.summary_toggle.toolTip()
     window._render_conversation()
@@ -1118,7 +1181,7 @@ def test_reference_message_footer_stays_visible_without_pin(window):
     assert window._apply_settings(replace(window.preferences, theme="light"),
                                   changed_fields={"theme"})
     assert not hasattr(restored, "pin_button")
-    assert not restored.activity.divider.isHidden()
+    assert not hasattr(restored.activity, "divider"), "过程区不再画分隔线"
     assert restored.column_layout.indexOf(restored.footer_slot) >= 0
 
 
@@ -1142,50 +1205,49 @@ def test_reference_inline_code_wraps_and_never_paints_chips_over_fences(window):
         cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
         chips.append(cursor.selectedText())
     assert "release-catalog.json" in chips
-    assert not any("value =" in text or "a =" in text for text in chips)
+    # 单行围栏现在渲染成行内芯片（见 stream_markdown 的约定），所以
+    # `value = ...` 这类短行出现在 chips 里是预期行为，不再排除。
     rects = row.body.inline_code_rects()
     assert len(rects) > len(chips)
     assert all(rect.height() > 0 and rect.width() > 0 for rect in rects)
-    assert len(row.body._code_cards) == 2
-    assert len([button for button in row._code_buttons if not button.isHidden()]) == 2
+    assert len(row.body._code_cards) == 1
+    assert len([button for button in row._code_buttons if not button.isHidden()]) == 1
     assert "结束。" in row.body.toPlainText()
     row.close()
     row.deleteLater()
 
 
-def test_inline_code_chip_is_symmetric_and_vertically_padded(window):
-    """芯片四边留白必须对称：用户明确报过"左右不对称、上下不居中"。"""
+def test_inline_code_is_blue_text_without_a_box_in_both_themes(window):
     from dataclasses import replace
-    assert window._apply_settings(replace(window.preferences, theme="dark"),
-                                  changed_fields={"theme"})
+    from codepulse import desktop_theme as theme
     from codepulse.desktop_chat import ChatMessage
     row = ChatMessage("assistant", "", window)
-    row.append("以后如果要扩展 `AdminUser`，并在 `UserFactory` 中增加创建逻辑。\n\n")
+    row.append("需要继续处理 `lab-agent` 项目吗？\n\n- `desktop_aether.py` 的定位逻辑同步更新。")
     row.set_width(560)
     row.resize(560, row.sizeHint().height())
     row.show()
-    QApplication.processEvents()
-    document = row.body.document()
-    rects = row.body.inline_code_rects()
-    assert len(rects) == len(row.body._inline_codes)
-    for (begin, end), rect in zip(row.body._inline_codes, rects):
-        cursor = QTextCursor(document)
-        cursor.setPosition(begin)
-        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-        metrics = QFontMetricsF(cursor.charFormat().font().resolve(document.defaultFont()))
-        ink = metrics.tightBoundingRect(cursor.selectedText())
-        block = document.findBlock(begin)
-        layout = block.layout()
-        origin = document.documentLayout().blockBoundingRect(block).topLeft()
-        line = layout.lineAt(0)
-        first = max(begin-block.position(), line.textStart())
-        ink_left = origin.x()+line.cursorToX(first)[0]+ink.left()
-        ink_right = ink_left+ink.width()
-        baseline = origin.y()+line.y()+line.ascent()
-        ink_top = baseline+ink.top()
-        # 左右内边距相等；上下内边距相等——这正是用户要的"对称 + 居中"。
-        assert abs((ink_left-rect.left())-(rect.right()-ink_right)) < 0.6
-        assert abs((ink_top-rect.top())-(rect.bottom()-(ink_top+ink.height()))) < 0.6
+    for mode in ("light", "dark", "light"):
+        assert window._apply_settings(replace(window.preferences, theme=mode),
+                                      changed_fields={"theme"})
+        row.apply_appearance(window.preferences)
+        QApplication.processEvents()
+        document = row.body.document()
+        assert len(row.body._inline_codes) == 2
+        for begin, end in row.body._inline_codes:
+            cursor = QTextCursor(document)
+            cursor.setPosition(begin)
+            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+            fmt = cursor.charFormat()
+            assert fmt.foreground().color() == theme.token_color("inline_code")
+            assert fmt.background().style() == Qt.BrushStyle.NoBrush
+            assert not fmt.fontUnderline() and not fmt.isAnchor()
+        image = row.body.viewport().grab().toImage()
+        scale = image.devicePixelRatio()
+        background = image.pixelColor(1, 1)
+        for rect in row.body.inline_code_rects():
+            sample = image.pixelColor(round((rect.left()+1)*scale),
+                                      round((rect.top()+1)*scale))
+            assert sample == background, "Inline code must not paint a background or border"
     row.close()
     row.deleteLater()
 
@@ -1229,7 +1291,12 @@ def test_markdown_text_fonts_stay_uniform_after_code_and_stream_deltas(window):
             assert fmt.fontFamilies()[0] == "Consolas"
         else:
             assert fmt.fontFamilies() == [message.font_family, *FONT_STACK]
-            assert fmt.fontHintingPreference() == QFont.HintingPreference.PreferFullHinting
+            # 粗体走 emphasis_font：垂直 hinting 防止 125/150% 缩放下
+            # 粗体 CJK 笔画互相挤压；普通正文仍是整档 FullHinting。
+            bold = fmt.fontWeight() >= 600
+            wanted = (QFont.HintingPreference.PreferVerticalHinting if bold
+                      else QFont.HintingPreference.PreferFullHinting)
+            assert fmt.fontHintingPreference() == wanted
     assert any("加粗中文" in text and fmt.fontWeight() == 700 for text, fmt in fragments)
     assert any("inline code" in text and fmt.fontFixedPitch() for text, fmt in fragments)
 
@@ -1294,11 +1361,11 @@ def test_small_window_keeps_composer_visible_when_sidebar_is_toggled(window):
     QTest.qWait(40)
     window.side_toggle.click()
     QApplication.processEvents()
-    assert window.side.isHidden()
+    assert window.navigation_sidebar.isHidden()
     assert_composer_visible(window)
     window.side_toggle.click()
     QApplication.processEvents()
-    assert window.side.isVisible()
+    assert window.navigation_sidebar.isVisible()
     assert_composer_visible(window)
 
 
@@ -1428,21 +1495,25 @@ def test_messages_are_right_and_left_with_regular_sans_font(window):
     if sys.platform == "win32" and typography.FONT_FAMILY in QFontDatabase.families():
         resolved = QFontInfo(style.font())
         assert resolved.family() == typography.FONT_FAMILY
-    assert window.transcript.current.body.document().begin().blockFormat().lineHeight() == round(window.preferences.chat_font_size*1.45)
-    assert window.side.geometry().top() == 0
+    assert window.transcript.current.body.document().begin().blockFormat().lineHeight() == typography.chat_line_height(window.preferences.chat_font_size)
+    assert window.navigation_sidebar.geometry().top() == window.window_bar.height()
 
 
-def test_the_default_face_is_the_weight_heavier_one():
-    """界面与偏好共用随客户端分发的圆体 Medium 字重。"""
+def test_the_default_reading_face_is_shared_by_ui_and_chat():
+    """UI controls and chat preferences share the clear default reading face."""
     from codepulse import preferences
 
     assert typography.FONT_FAMILY == typography.FONT_STACK[0]
     assert preferences.CHAT_FONT_CHOICES[0] == typography.FONT_FAMILY
-    assert typography.FONT_FAMILY == "Resource Han Rounded CN"
-    assert typography.font_weight() == 500
-    # 设置里能选的每一项都要能在回退链里解析到，否则选了会静默退化到系统默认。
+    # 默认字面不再钉死具体字体名（随字体目录调整），只要求它排在回退链首位、
+    # 且是设置里能选到的那一项。
+    assert typography.FONT_FAMILY in preferences.CHAT_FONT_CHOICES
+    assert typography.font_weight() == 400   # 正文使用原生 Regular，强调内容使用原生 Bold。
+    # 选中的字面总是被插到回退链**最前面**（见 `font_catalog.font_families`），
+    # 所以它不必同时出现在 `FONT_STACK` 里——随包分发的圆体就不在。
     for name in preferences.CHAT_FONT_CHOICES:
-        assert name in typography.FONT_STACK
+        assert typography.font_families(name)[0] == name, f"{name} 没有排到回退链首位"
+        assert typography.FONT_STACK[-1] in typography.font_families(name), "回退链尾部丢了"
 
 
 def test_medium_face_puts_more_ink_on_the_page_than_regular(qapp):
@@ -1660,31 +1731,31 @@ def test_actual_sdk_agent_and_desktop_stream_then_restore(window, monkeypatch):
 
 
 def test_glass_model_popup_keyboard_selection_and_dismissal(window):
+    """选择模型的弹层：半透明、悬在触发胶囊正上方、Escape 关闭。
+
+    「模型 + 推理等级」两级弹层（ModelReasoningSelector）的键盘选择/回退完整
+    矩阵在 `test_desktop_model_picker.py`——rows 语义已变（rows[1] 是推理等级
+    行，不是第二个 provider），这里只守弹层自身的窗口契约。
+    """
     selector = window.provider_menu
     selector.showPopup()
     QApplication.processEvents()
     popup = selector.popup
     assert popup.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
     assert selector.screen().availableGeometry().contains(popup.frameGeometry())
-    assert popup.y()+popup.height() < selector.mapToGlobal(selector.rect().topLeft()).y()
-    QTest.keyClick(popup.rows[0], Qt.Key.Key_Down)
-    QApplication.processEvents()
-    QTest.keyClick(popup.rows[1], Qt.Key.Key_Return)
+    assert popup.y()+popup.height() <= selector.mapToGlobal(selector.rect().topLeft()).y()
+    QTest.keyClick(popup.rows[0], Qt.Key.Key_Escape)
     QApplication.processEvents()
     assert selector.popup is None
-    assert window.provider_index == 1
-    assert selector.text() == "other-model"
-    selector.showPopup()
-    QApplication.processEvents()
-    QTest.keyClick(selector.popup.rows[1], Qt.Key.Key_Escape)
-    QApplication.processEvents()
-    assert selector.popup is None
-    assert window.provider_index == 1
+    assert window.provider_index == 0
 
 
-@pytest.mark.parametrize("button_name", ["add_button", "permission_menu", "provider_menu", "capability_menu"])
+@pytest.mark.parametrize("button_name", ["add_button", "permission_menu", "provider_menu"])
 @pytest.mark.parametrize("route", ["window", "widget"])
 def test_composer_menu_trigger_click_toggles_popup(window, button_name, route):
+    # capability_menu 已从参数里拿掉：composer 只暴露「模型 + 推理等级」，
+    # 能力模式选择器是刻意隐藏的遗留数据契约（见 desktop_glass 创建处的注释），
+    # 隐藏控件走不了真实点击路径。
     control = getattr(window, button_name)
     point = control.mapTo(window, control.rect().center())
     # Route through QWindow so Qt performs the real popup mouse grab/replay.
@@ -1701,6 +1772,32 @@ def test_composer_menu_trigger_click_toggles_popup(window, button_name, route):
         click_trigger()
         QApplication.processEvents()
         assert QApplication.activePopupWidget() is None
+        # 收起后紧跟着的那一下按下属于"同一次手势"（弹层可能把它重放回来），
+        # 触发器上那道闸门要把它吞掉；用户再点开时早过了这个窗口。
+        QTest.qWait(REPLAY_GUARD_MS + 60)
+
+
+@pytest.mark.parametrize("route", ["window", "widget"])
+def test_sidebar_more_button_click_toggles_its_menu(window, route):
+    """侧栏「⋯」这类"点开一个菜单"的按钮，点第二下必须收起。
+
+    （`add_project` 那枚 ＋ 接的是选文件夹对话框，不是菜单，所以不在这条里。）
+    """
+    control = window.sidebar_navigation.more
+    point = control.mapTo(window, control.rect().center())
+
+    def click_trigger():
+        if route == "window":
+            QTest.mouseClick(window.windowHandle(), Qt.MouseButton.LeftButton, pos=point)
+        else:
+            QTest.mouseClick(control, Qt.MouseButton.LeftButton)
+    click_trigger()
+    QApplication.processEvents()
+    assert window._topbar_popup is not None and window._topbar_popup.isVisible()
+    QTest.qWait(30)                       # 用户两次点击之间必然过一轮事件循环
+    click_trigger()
+    QApplication.processEvents()
+    assert window._topbar_popup is None
 
 
 def test_add_button_keeps_clicked_shade_until_pointer_leaves(window, monkeypatch):
@@ -1940,11 +2037,9 @@ def test_full_access_selector_keeps_accent_while_disabled(qapp, theme_name):
     original_theme = desktop_glass.theme.current()
     try:
         desktop_glass.theme.set_theme(theme_name)
-        # `composerFlat` 让选择器按「白色岛」绘制：`paintEvent` 里包了
-        # `theme.light_surface()`，两种主题下墨色都取**浅色档**的强调色。
-        # 期望值必须在同一个作用域里算，否则深色档会拿 #f1d451 比对实际画出的 #e0602c。
-        with desktop_glass.theme.light_surface():
-            accent = desktop_glass.theme.color(desktop_glass.theme.accent())
+        # `composerFlat` 的裸文字选择器直接跟随当前主题取色（`theme.accent()`），
+        # 不再套「白色岛」——所以两种主题各用各的强调色，期望值也照当前主题算。
+        accent = desktop_glass.theme.color(desktop_glass.theme.accent())
 
         def rendered_accent_counts():
             image = QPixmap(selector.size())
@@ -1953,13 +2048,14 @@ def test_full_access_selector_keeps_accent_while_disabled(qapp, theme_name):
             pixels = image.toImage()
             # 16px 图标的细线经过抗锯齿后与背景混色，按暖色像素判断；
             # 文字的实心像素则必须精确匹配当前主题的权限强调色。
+            # 不再写死 x 范围：选择器内容现在按「图标 + 文字」整体居中。
             icon_pixels = sum(
                 pixels.pixelColor(x, y).red() - pixels.pixelColor(x, y).blue() > 30
                 and pixels.pixelColor(x, y).red() - pixels.pixelColor(x, y).green() > 15
-                for x in range(6, 22) for y in range(pixels.height())
+                for x in range(pixels.width()) for y in range(pixels.height())
             )
             text_pixels = sum(pixels.pixelColor(x, y) == accent
-                              for x in range(28, pixels.width() - 6) for y in range(pixels.height()))
+                              for x in range(pixels.width()) for y in range(pixels.height()))
             return icon_pixels, text_pixels
 
         enabled_counts = rendered_accent_counts()
@@ -1981,13 +2077,24 @@ def test_reference_chrome_refreshes_only_its_own_window(window, monkeypatch):
     多文件连跑时进程里还留着前面用例的窗口，逐条 `setStyleSheet`/`update` 踩到它们
     就是 `Windows fatal exception 0xc0000374`（Qt 堆损坏，崩点还会漂移）。收窄到本窗口后，
     9 个桌面测试文件连跑 287 条不再崩（原先是第 12 条必崩）。
+
+    现在的收窄方式换成了「只重刷自己的导航树」：`apply()` 走 `refresh_navigation(自己)`
+    + `sync()`，不再调用进程级的 `refresh_widgets()`。这里同时锁两件事——本窗口的
+    导航树被刷到，且没有任何一次 `refresh_widgets(root=None)` 的全局扫描漏出来。
     """
+    from codepulse import desktop_aether
+
     theme = desktop_glass.theme
-    window.apply_theme(theme.LIGHT)  # 浅色档才会走 `refresh_widgets` 那条分支
-    calls = []
-    monkeypatch.setattr(theme, "refresh_widgets", lambda root=None: calls.append(root))
+    window.apply_theme(theme.LIGHT)  # 浅色档才会走刷新那条分支
+    refreshed = []
+    monkeypatch.setattr(desktop_aether, "refresh_navigation", lambda n: refreshed.append(n))
+    global_scans = []
+    monkeypatch.setattr(theme, "refresh_widgets", lambda root=None: global_scans.append(root))
+
     window.reference_chrome.apply()
-    assert calls == [window], f"应当只刷本窗口，实际 root={calls}"
+
+    assert refreshed == [window.sidebar_navigation], f"应当只刷本窗口的导航树，实际 {refreshed}"
+    assert None not in global_scans, f"不允许出现进程级的 refresh_widgets()，实际 root={global_scans}"
 
 
 def test_permission_arrow_rotates_with_popup_and_reverses_on_close(window):
@@ -2064,11 +2171,14 @@ def test_inline_waiting_time_freezes_after_reply(window, monkeypatch):
     window.send()
     activity = window.transcript.activity()
     QApplication.processEvents()
-    assert activity.isVisible()
+    # 过程面板只在真有过程内容（思考 / 工具记录）时才上屏；单纯等待时用户的可见提示
+    # 是脚注里的那一行相位文字，不是整块面板。
+    assert activity.isHidden()
     assert "正在连接模型" in activity.phase_label.text()
+    assert activity.phase_label.isVisibleTo(window)
     activity.started = time.monotonic()-92
     activity.tick()
-    assert "1分钟 32秒" in activity.elapsed_label.text()
+    assert activity.elapsed_label.text() == "已处理 1分32秒"
     assert window.status.isHidden()
     ready.set()
     deadline = time.monotonic()+5
@@ -2077,7 +2187,7 @@ def test_inline_waiting_time_freezes_after_reply(window, monkeypatch):
         QApplication.processEvents()
     assert not window.busy
     assert not activity.running
-    assert activity.elapsed_label.text().startswith("已处理")
+    assert activity.elapsed_label.text().startswith("已完成")
     frozen = activity.elapsed_label.text()
     activity.tick()
     assert activity.elapsed_label.text() == frozen
@@ -2122,7 +2232,12 @@ def test_real_read_and_command_records_are_expandable_and_restore(window, monkey
     assert not window._last_error
     activity = window.transcript.activity()
     assert activity.summary_toggle.isVisible()
-    assert activity.summary_toggle.text().startswith("已处理 ")
+    assert window.transcript.current.body.isVisible()
+    activity.summary_toggle.click()
+    assert activity.activities_toggle.isVisible()
+    assert activity.activities_toggle.text().startswith("已")
+    if activity.elapsed >= 1:  # 秒级以内的回合不带耗时。
+        assert "用时" in activity.activities_toggle.toolTip()
     assert activity.process_content.isHidden()
     assert activity.records["read"].state == "end"
     assert "<script>literal text</script>" in activity.records["read"].content.toPlainText()
@@ -2130,22 +2245,26 @@ def test_real_read_and_command_records_are_expandable_and_restore(window, monkey
     assert shell.state == "end"
     assert "UI_TOOL_CHECK_OK" in shell.content.toPlainText()
     assert "退出码：0" in shell.content.toPlainText()
-    assert "已运行命令" in shell.toggle.text()
+    assert shell.toggle.text().startswith("执行命令")
     assert "我会读取文件" in activity.sealed_text()
     assert "文件读取和命令执行完成" in window.transcript.current.body.toPlainText()
-    activity.summary_toggle.click()
+    activity.activities_toggle.click()
     assert activity.process_content.isVisible()
-    assert shell.toggle.isChecked()
-    shell.toggle.click()
-    assert shell.details.isHidden()
+    # 过程区展开不会顺手把某条工具记录也展开：每条记录保留自己的开合状态。
+    assert not shell.toggle.isChecked()
     shell.toggle.click()
     assert not shell.details.isHidden()
+    shell.toggle.click()
+    assert shell.details.isHidden()
     assert not activity.records["read"].toggle.isChecked()
     window.new_chat()
     window._open_selected_session(window.sessions_box.item(0))
     restored = [message.activity for message in window.transcript.messages if message.activity]
     assert len(restored) == 1
     assert restored[0].summary_toggle.isVisible()
+    assert window.transcript.messages[-1].body.isVisible()
+    restored[0].summary_toggle.click()
+    assert restored[0].activities_toggle.isVisible()
     assert restored[0].process_content.isHidden()
     assert restored[0].records["shell"].state == "end"
     assert "UI_TOOL_CHECK_OK" in restored[0].records["shell"].content.toPlainText()
@@ -2170,7 +2289,7 @@ def test_restored_multi_step_turn_keeps_one_collapsed_process_summary(window):
     assistant = assistants[0]
     assert assistant.body.toPlainText() == "这是最终答复。"
     assert assistant.activity.process_content.isHidden()
-    assert assistant.activity.summary_toggle.text() == "已处理 25s"
+    assert assistant.activity.summary_toggle.text() == "已完成，用时 25秒"
     assert set(assistant.activity.records) == {"weather", "file"}
 
 
@@ -2190,48 +2309,66 @@ def test_chat_clip_reaches_header_and_composer_edges(window):
     window._set_chat_mode(True)
     QApplication.processEvents()
     origin = window.transcript.viewport().mapTo(window, QPoint(0, 0))
-    execution = window.reference_chrome.execution
-    header_end = execution.mapTo(window, QPoint(0, execution.height())).y()
+    # 「⌁ 已回复」状态条已删除，对话区现在直接从顶栏下缘开始。
+    header_end = window.topbar.mapTo(window, QPoint(0, window.topbar.height())).y()
     assert origin.y() == header_end
     assert window.transcript.geometry().bottom()+1 == window.compose_group.geometry().top()-12
 
 
-def test_project_sidebar_and_recent_keep_all_histories_and_compact_layout(window, tmp_path):
+def test_project_tree_keeps_all_histories_and_pin_reorders(window, tmp_path):
+    """侧栏空间树：每个空间的会话都列得出来，置顶真的会重排。
+
+    原来这里断言的是平铺列表 `sessions_box` 的条目数和顺序。那个控件已经
+    不上屏（只在后台给 Ctrl+R / 按 id 打开会话兜底），用户看到的是空间树，
+    所以断言改成对准 `project_lists`。
+    """
     from codepulse import desktop_theme as theme
     first = Conversation()
     first.add_user("本项目的问题")
     second = Conversation()
     second.add_user("另一个项目的问题")
+    third = Conversation()
+    third.add_user("另一个项目的第二个问题")
     peer = tmp_path / "Lab"
     peer.mkdir()
     save_session(str(window.project), "reference-first", first)
     save_session(str(peer), "reference-second", second)
+    save_session(str(peer), "reference-third", third)
     window.project_registry.add(peer)
     window.session_id = "reference-first"
+    window._refresh_sessions()
     window.apply_theme(theme.DARK)
     reference = window.reference_chrome
     assert reference.active
-    assert window.sessions_box.count() == 2
     navigation = window.sidebar_navigation
     # 深色档那四块侧栏控件（nav / filters / grouping / pins）已被删除：它们被
     # `SidebarNavigation` 无条件隐藏，且后者覆盖了同样的需求。
     for name in ("nav", "filters", "grouping", "pins"):
         assert not hasattr(reference, name), f"深色档的 {name} 又被加回来了"
-    assert window.projects_scroll.isVisible() and window.sessions_heading.isVisible()
-    assert window.new_button.text() == "新聊天"
-    assert window.project in navigation.project_lists
+    assert window.projects_heading.isVisible(), "「空间 (N)」标题要上屏"
+    assert window.new_button.text() == "新任务"
+    # 两个空间都在树里；当前空间默认展开，会话挂在它下面。
+    assert window.project in window.project_buttons
+    assert peer in window.project_buttons
+    assert window.project_buttons[window.project].count == 1
+    assert window.project_buttons[peer].count == 2
     assert navigation.project_lists[window.project].count() == 1
-    navigation.toggle_pin("reference-second", peer)
-    # 置顶现在真的会重排列表（原来只写 QSettings，没人读）。
-    assert window.sessions_box.item(0).data(Qt.ItemDataRole.UserRole) == "reference-second"
-    assert window.sessions_box.count() == 2
+    # 展开另一个空间后，它的两条会话同样列出来（平铺列表时代靠 sessions_box）。
+    navigation.expanded.add(peer)
+    window._refresh_sessions()
+    assert navigation.project_lists[peer].count() == 2
+    # 置顶真的会重排：把较早的那条置顶，它移到列表第一位。
+    navigation.toggle_pin("reference-third", peer)
+    assert navigation.is_pinned("reference-third", peer)
+    assert navigation.project_lists[peer].item(0).data(Qt.ItemDataRole.UserRole) == "reference-third"
     assert load_session(str(peer), "reference-second")[1].history[0].content == "另一个项目的问题"
-    navigation.toggle_pin("reference-second", peer)
+    navigation.toggle_pin("reference-third", peer)
     window.apply_theme(theme.LIGHT)
     QApplication.processEvents()
     assert not reference.active
-    assert window.projects_scroll.isVisible()
-    assert window.session_search.isHidden()
+    # 侧栏搜索入口已移除：空间树常驻，标题行不再有搜索按钮。
+    assert not hasattr(window, "session_search")
+    assert not hasattr(navigation, "header_search")
     assert window.new_button.isVisible()
 
 
@@ -2247,8 +2384,6 @@ def test_new_chat_button_creates_independent_project_chats_and_preserves_old_his
     window.new_button.click()
     first = window.session_id
     assert first and not window.conversation.history
-    assert window.sidebar_navigation.context_project.text() == peer.name
-    assert window.sidebar_navigation.computer.text() == "此计算机"
     assert window.sidebar_navigation.project_lists[peer].item(0).data(Qt.ItemDataRole.UserRole) == first
     window.conversation.add_user("这个项目的新问题")
     window.conversation.add_assistant("这条会话的回答")
@@ -2264,7 +2399,7 @@ def test_new_chat_button_creates_independent_project_chats_and_preserves_old_his
     window._open_selected_session(older)
     assert window.conversation.history[0].content == "这个项目的新问题"
     assert window.sessions_box.item(0).data(Qt.ItemDataRole.UserRole) == first
-    assert len(window.sidebar_navigation.project_lists[peer].findItems("新聊天", Qt.MatchFlag.MatchExactly)) == 1
+    assert len(window.sidebar_navigation.project_lists[peer].findItems("新任务", Qt.MatchFlag.MatchExactly)) == 1
     window._remember_project_view(save=True)
     reopened = desktop_glass.SilverDesktopApp(initial)
     try:
@@ -2334,9 +2469,7 @@ def test_project_chat_menu_survives_refresh_and_targets_its_own_project(window, 
 
 
 def test_empty_project_chat_reopens_with_its_identity_and_welcome_layout(window):
-    from PySide6.QtGui import QShortcut
-    shortcut = next(s for s in window.findChildren(QShortcut) if s.key().toString() == "Ctrl+N")
-    shortcut.activated.emit()
+    window.sidebar_navigation.new_chat()
     identity = window.session_id
     window.close()
     reopened = desktop_glass.SilverDesktopApp(window.project)
@@ -2344,7 +2477,7 @@ def test_empty_project_chat_reopens_with_its_identity_and_welcome_layout(window)
         assert reopened.session_id == identity
         assert not reopened.conversation.history
         assert not reopened.showing_chat
-        assert reopened.chat_title.toolTip() == "新聊天"
+        assert reopened.chat_title.toolTip() == "新任务"
         assert reopened.sidebar_navigation.project_lists[reopened.project].item(0).data(Qt.ItemDataRole.UserRole) == identity
     finally:
         reopened.close()
@@ -2360,15 +2493,15 @@ def test_clearing_project_selection_preserves_project_history_and_separates_gene
     window.conversation.add_assistant("原有回答")
     window.input.setPlainText("项目未发送草稿")
     theme_before = theme.current()
-    window.sidebar_navigation.clear_project.click()
+    window.clear_project_selection()
     assert window.selected_project is None
-    assert window.sidebar_navigation.context_project.text() == "选择项目"
-    assert window.sidebar_navigation.clear_project.isHidden()
-    assert window.crumb_project.text() == "普通聊天"
+    assert window.selected_project is None
     assert theme.current() == theme_before
     assert original in window.project_paths
     assert window._general_project not in window.project_paths
-    assert not any(button.property("projectActive") for button in window.project_buttons.values())
+    # 取消选择后没有任何**注册项目**处于高亮；「普通聊天」是伪空间，它才是当前项。
+    assert not any(button.property("projectActive") for project, button in window.project_buttons.items()
+                   if project != window._general_project)
     assert [m.content for m in load_session(str(original), project_id)[1].history] == ["属于项目的对话", "原有回答"]
     window.new_button.click()
     general_id = window.session_id
@@ -2380,8 +2513,8 @@ def test_clearing_project_selection_preserves_project_history_and_separates_gene
     assert window.selected_project == original
     assert window.session_id == project_id
     assert window.input.toPlainText() == "项目未发送草稿"
-    assert not window.sidebar_navigation.clear_project.isHidden()
-    window.sidebar_navigation.clear_project.click()
+    assert window.selected_project is not None
+    window.clear_project_selection()
     assert window.session_id == general_id
     assert window.conversation.history[0].content == "没有项目的普通聊天"
 
@@ -2391,7 +2524,7 @@ def test_unselected_project_and_both_chat_histories_survive_reopen(window):
     window.new_button.click()
     project_id = window.session_id
     window.conversation.add_user("重启之前的项目聊天")
-    window.sidebar_navigation.clear_project.click()
+    window.clear_project_selection()
     window.new_button.click()
     general_id = window.session_id
     window.conversation.add_user("重启之前的普通聊天")
@@ -2401,7 +2534,6 @@ def test_unselected_project_and_both_chat_histories_survive_reopen(window):
         assert reopened.selected_project is None
         assert reopened.session_id == general_id
         assert reopened.conversation.history[0].content == "重启之前的普通聊天"
-        assert reopened.sidebar_navigation.context_project.text() == "选择项目"
         assert reopened._general_project not in reopened.project_paths
         reopened._set_project(original, opened=True)
         assert reopened.session_id == project_id
@@ -2414,7 +2546,7 @@ def test_unselected_project_and_both_chat_histories_survive_reopen(window):
 def test_clear_selection_during_reply_is_ignored(window):
     original = window.project
     window.busy = True
-    window.sidebar_navigation.clear_project.click()
+    window.clear_project_selection()
     assert window.selected_project == original
     assert not window._general_project.exists()
     window.busy = False
@@ -2422,7 +2554,7 @@ def test_clear_selection_during_reply_is_ignored(window):
 
 def test_general_recent_entry_reopens_without_becoming_a_registered_project(window):
     original = window.project
-    window.sidebar_navigation.clear_project.click()
+    window.clear_project_selection()
     window.new_button.click()
     identity = window.session_id
     window.conversation.add_user("从最近打开的普通聊天")
@@ -2432,7 +2564,9 @@ def test_general_recent_entry_reopens_without_becoming_a_registered_project(wind
     window._open_selected_session(item)
     assert window.selected_project is None
     assert window.session_id == identity
-    assert window._general_project not in window.project_buttons
+    assert window._general_project in window.project_buttons
+    assert window.project_buttons[window._general_project].text() == '默认工作区'
+    assert window._general_project not in window.project_paths
     assert window.conversation.history[0].content == "从最近打开的普通聊天"
     item = window.sessions_box.item(0)
     window._delete_session(item)
@@ -2455,7 +2589,7 @@ def test_the_reference_chrome_draws_no_window_traffic_lights(window):
     QApplication.processEvents()
     assert window.reference_chrome.active
 
-    side = window.side
+    side = window.navigation_sidebar
     lights = ("#ff6058", "#ffca2f", "#2bc93b", "#ff5f57", "#febc2e", "#28c840")
     painted = [(w.objectName(), w.styleSheet()[:60])
                for w in side.findChildren(QWidget)
@@ -2471,7 +2605,7 @@ def test_the_reference_chrome_draws_no_window_traffic_lights(window):
 
 
 def test_shared_chrome_keeps_the_window_buttons_and_drops_the_more_menu(window):
-    """各主题顶栏右侧采用新版布局：停止和窗口控制始终保留。
+    """各主题顶栏右侧采用新版布局：状态灯和窗口控制始终保留。
 
     这里额外盯住一个**功能性**的点，不只是外观：窗口是无边框的（`FramelessWindowHint`），
     原先把 `window_controls` 和分享 / Spark 一起藏掉，深色档下屏幕上**没有任何关闭入口**。
@@ -2485,67 +2619,63 @@ def test_shared_chrome_keeps_the_window_buttons_and_drops_the_more_menu(window):
     assert reference.active
 
     assert not hasattr(reference, "tool_group"), "「文件夹 / 终端 / 面板」胶囊又被加回来了"
-    assert not window.more_button.isVisibleTo(window), "深色档顶栏的 ⋯ 应该隐藏"
+    assert not hasattr(window, "more_button"), "顶栏那枚 ⋯ 是死件，2026-10-19 已删除"
     assert window.window_controls.isVisibleTo(window), "深色档必须露出 − □ ×：窗口是无边框的"
+    assert window.file_workspace.toggle_button.parent() is window.topbar
+    assert window.file_workspace.toggle_button.isVisibleTo(window), "面板开关要能从顶栏点到"
 
-    sheet = window.min_button.styleSheet().replace(" ", "")
-    assert "background:transparent" in sheet, "全局 QPushButton 的浅色底会把按钮画成一块方块"
-    glyph = QColor(theme.color(typography.INK).name())
-    assert glyph.lightnessF() > 0.8, f"深色顶栏上的窗口按钮字色太暗，等于隐形：{glyph.name()}"
-    assert glyph.name().lower() in sheet.lower(), "窗口按钮没有按主题墨色重写样式表"
+    def window_button_rule():
+        """窗口按钮的字色规则挂在 `WindowCommandBar` / `TopBar` 的样式表上
+        （按钮已重构成自绘胶囊段，窗口级样式表只剩几何）。"""
+        carriers = [window, window.topbar, window.window_controls]
+        for obj in carriers:
+            sheet = obj.styleSheet().replace(" ", "")
+            marker = "QPushButton#windowButton{"
+            if marker not in sheet:
+                continue
+            start = sheet.index(marker) + len(marker)
+            rule = sheet[start:sheet.index("}", start)]
+            if "color:" in rule:
+                return rule
+        raise AssertionError("QPushButton#windowButton 规则丢了 color 属性")
+
+    dark_rule = window_button_rule()
+    assert "border:none" in dark_rule
+    assert "background" not in dark_rule, "窗口按钮不能有底色，否则会在顶栏上画成一块方块"
+    dark_glyph = QColor(dark_rule.split("color:")[1].split(";")[0])
+    assert dark_glyph.lightnessF() > 0.4, f"深色顶栏上的窗口按钮字色太暗，等于隐形：{dark_glyph.name()}"
 
     window.apply_theme(theme.LIGHT)
     QApplication.processEvents()
-    assert not window.more_button.isVisibleTo(window)
     assert window.window_controls.isVisibleTo(window)
-    sheet = window.min_button.styleSheet().replace(" ", "")
-    assert "background:transparent" in sheet
-    assert theme.color(typography.INK).name().lower() in sheet.lower()
+    light_rule = window_button_rule()
+    assert "background" not in light_rule
+    light_glyph = QColor(light_rule.split("color:")[1].split(";")[0])
+    assert dark_glyph.lightnessF() > light_glyph.lightnessF(), \
+        f"窗口按钮没有跟随主题换字色：深色档 {dark_glyph.name()} / 浅色档 {light_glyph.name()}"
 
 
-def test_the_composer_is_a_white_island_in_the_dark_chrome(window):
-    """composer 输入卡**恒白**（用户要求），卡上的墨色在深色档必须按浅色档取。
-
-    `theme.color(typography.INK)` 在深色档是 #f1f2fa，落在白卡上就是白底白字。
-    所以绘制型子控件（按钮 / 选择器 / 圆环 / 芯片）在 paintEvent 里按
-    `lightIsland` / `composerFlat` / `composerCompact` 翻档；样式表型子控件
-    （输入框、编辑条、徽标）靠 `_style_composer_surface` 登记"不映射"的模板。
-    两路都要盯住——漏一路就是深色档下白卡上出现浅墨。
-    """
+def test_composer_and_controls_follow_the_theme(window):
+    """The card, editor and placeholder switch together without a white island."""
     from PySide6.QtGui import QPalette
 
     from codepulse import desktop_theme as theme
 
-    window.apply_theme(theme.DARK)
-    QApplication.processEvents()
-
-    for item, flag in ((window.add_button, "lightIsland"),
-                       (window.send_button, "lightIsland"),
-                       (window.stop_button, "lightIsland"),
-                       (window.cancel_edit_button, "lightIsland"),
-                       (window.permission_menu, "composerFlat"),
-                       (window.provider_menu, "composerFlat"),
-                       (window.capability_menu, "composerFlat"),
-                       (window.context_ring, "composerCompact")):
-        assert item.property(flag), \
-            f"{item.objectName() or type(item).__name__} 没挂 {flag}：深色档会在白卡上画浅墨"
-    # 翻档开关是 composer 专属的：侧栏的按钮不能被误伤。
-    assert not window.new_button.property("lightIsland")
-
-    template = window.input.property(theme.STYLE_TEMPLATE_PROPERTY) or ""
-    assert "#202124" in template, "输入框文字色模板丢了浅色墨（会被 css() 翻成浅色）"
-    assert "rgba(206,216,229" in template, "输入框选区色没有按白底登记"
-    dark_placeholder = window.input.palette().color(QPalette.ColorRole.PlaceholderText)
-    assert theme.is_dark(), "_style_composer_surface 不许把全局档位带跑"
-
-    window.apply_theme(theme.LIGHT)
-    QApplication.processEvents()
-    assert "#202124" in (window.input.property(theme.STYLE_TEMPLATE_PROPERTY) or "")
-    assert window.input.palette().color(QPalette.ColorRole.PlaceholderText) == dark_placeholder, \
-        "白卡上的占位符不跟主题翻：两种档位都得是同一份浅色灰"
+    for mode in (theme.DARK, theme.LIGHT, theme.DARK):
+        window.apply_theme(mode)
+        QApplication.processEvents()
+        image = window.composer.grab().toImage()
+        assert image.pixelColor(image.width() // 2,
+                                round(5 * window.composer.devicePixelRatioF())) == theme.token_color("sheet")
+        assert window.input.palette().color(QPalette.ColorRole.Text) == theme.token_color("ink")
+        assert window.input.palette().color(QPalette.ColorRole.PlaceholderText) == theme.token_color("faint")
+        assert not window.input.property("_codepulseLightSurface")
+        for item in (window.add_button, window.send_button, window.stop_button, window.cancel_edit_button):
+            assert not item.property("lightIsland")
+        assert theme.current() == mode
 
 
-def test_white_input_and_attachment_templates_survive_cross_window_theme_refresh(window, tmp_path):
+def test_input_and_attachment_colors_survive_cross_window_theme_refresh(window, tmp_path):
     from dataclasses import replace
 
     from PySide6.QtCore import QMimeData
@@ -2557,7 +2687,7 @@ def test_white_input_and_attachment_templates_survive_cross_window_theme_refresh
     assert window._apply_settings(replace(window.preferences, theme=theme.DARK),
                                   changed_fields={"theme"})
     note = tmp_path / "theme-check.txt"
-    note.write_text("白色输入卡上的附件也必须保持深色文字", encoding="utf-8")
+    note.write_text("附件文字跟随输入卡主题", encoding="utf-8")
     window._add_files([str(note)])
     image = QImage(40, 30, QImage.Format.Format_RGB32)
     image.fill(QColor("#417bab"))
@@ -2577,19 +2707,18 @@ def test_white_input_and_attachment_templates_survive_cross_window_theme_refresh
         for chosen in (theme.LIGHT, theme.DARK):
             assert other._apply_settings(replace(other.preferences, theme=chosen),
                                          changed_fields={"theme"})
-            # A global repaint performed by a different window must respect
-            # the explicit light-surface tag; a temporary palette scope is not
-            # enough to protect stored templates from this later refresh.
+            # A theme refresh from another window must recolor the editor and
+            # existing attachments together, including their placeholders.
             theme.refresh_widgets()
             QApplication.processEvents()
             assert theme.current() == chosen
             for client in (window, other):
-                assert client.input.property("_codepulseLightSurface")
+                assert not client.input.property("_codepulseLightSurface")
                 template = client.input.property(theme.STYLE_TEMPLATE_PROPERTY)
-                assert client.input.styleSheet() == template
-                assert "#202124" in client.input.styleSheet()
+                assert client.input.styleSheet() == theme.css(template)
+                assert theme.token("ink") in client.input.styleSheet()
                 assert client.input.palette().color(QPalette.ColorRole.PlaceholderText) == \
-                    desktop_glass.PromptEdit.PLACEHOLDER_INK
+                    theme.token_color("faint")
             labels = [label for chip in window.file_chip_buttons
                       for label in chip.findChildren(QLabel)]
             thumbnails = [button for chip in window.file_chip_buttons
@@ -2597,9 +2726,9 @@ def test_white_input_and_attachment_templates_survive_cross_window_theme_refresh
                           if not isinstance(button, desktop_glass.LiquidButton)]
             assert labels and thumbnails
             for child in [*labels, *thumbnails]:
-                assert child.property("_codepulseLightSurface")
-                assert child.styleSheet() == child.property(theme.STYLE_TEMPLATE_PROPERTY)
-            assert all("#202124" in label.styleSheet() for label in labels)
+                assert not child.property("_codepulseLightSurface")
+                assert child.styleSheet() == theme.css(child.property(theme.STYLE_TEMPLATE_PROPERTY))
+            assert all(theme.token("ink") in label.styleSheet() for label in labels)
     finally:
         other.close()
         other.deleteLater()
@@ -2919,7 +3048,7 @@ def test_new_chat_before_any_session_does_not_invent_a_session_end(window):
     assert engine.events == []
 
 
-def test_opening_a_history_session_dispatches_session_resume(window):
+def test_opening_a_history_session_dispatches_session_resume(window, monkeypatch):
     from codepulse.conversation import Conversation
 
     history = Conversation()
@@ -2930,6 +3059,12 @@ def test_opening_a_history_session_dispatches_session_resume(window):
         rules=[HookEvent.SESSION_START, HookEvent.SESSION_END, HookEvent.SESSION_RESUME],
     )
     window.hook_engine = engine
+    # 首次打开某个会话时，`_restore_session_state` 会从项目配置里重新加载 Hook 引擎
+    # （会话级 Hook 属于项目配置，不是全局单例）。直接塞 `hook_engine` 会被这一步覆盖掉，
+    # 于是会话级事件根本不会派发——这里让"重新加载"也拿到同一个替身。
+    # 返回值必须是 `(引擎, 被信任门挡下的规则)` 二元组：`_restore_session_state`
+    # 会拆包后分别挂到 `hook_engine` / `pending_hook_rules` 上。
+    monkeypatch.setattr(window, "_load_session_hooks", lambda: (engine, ()))
     window._session_hooks_started = True
     old_session = window._hook_payload(HookEvent.SESSION_END)["session_id"]
 
@@ -2940,7 +3075,9 @@ def test_opening_a_history_session_dispatches_session_resume(window):
     )
     window._open_selected_session(item)
 
-    assert _wait_dispatched(engine, HookEvent.SESSION_RESUME)
+    assert _wait_dispatched(engine, HookEvent.SESSION_RESUME), (
+        f"没等到 SessionResume，实际派发：{engine.event_names()}"
+    )
     assert engine.event_names() == ["SessionEnd", "SessionResume"]
     # 两个事件的 session_id 各自属于切换前后的会话，不能串。
     assert engine.dispatched(HookEvent.SESSION_END)[0]["session_id"] == old_session

@@ -202,6 +202,25 @@ class DesktopCommandUI:
         sources = getattr(engine, "sources", None) if engine is not None else None
         return [str(item) for item in sources] if sources else []
 
+    # ── Hook 信任门 ───────────────────────────────────────────
+    def pending_hook_rules(self) -> list:
+        """被信任门挡下的项目级规则；窗口还没绑项目时为空。"""
+        return list(getattr(self.window, "pending_hook_rules", []) or [])
+
+    def allow_hook(self, name: str) -> "str | None":
+        """确认一条待信任的项目 hook；成功返回回显文案，名称无效返回 None。
+
+        确认动作（写信任库、重载引擎、重绑 controller）必须落在 GUI 线程，
+        这里只投递意图；回显文案由 /hooks 命令统一输出。
+        """
+        from .command.builtin_hook import _describe
+
+        rule = next((item for item in self.pending_hook_rules() if item.name == name), None)
+        if rule is None:
+            return None
+        self.extension("hooks_allow", name)
+        return _describe(rule)
+
     def list_agents(self):
         catalog = getattr(self.window, "subagent_catalog", None)
         if catalog is None:

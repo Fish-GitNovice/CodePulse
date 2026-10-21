@@ -14,12 +14,17 @@ from .sandbox import PathSandbox
 READ_TOOLS = {"read_file", "read_image", "glob", "grep", "load_skill"}
 WRITE_TOOLS = {"write_file", "edit_file"}
 COMMAND_TOOLS = {"bash"}
+NETWORK_TOOLS = {"web_search", "web_fetch", "get_weather"}
 SKILL_TOOLS = {"load_skill", "install_skill"}
 FILE_TOOLS = READ_TOOLS | WRITE_TOOLS
 _SAFE_COMMANDS = re.compile(r"^(?:pwd|git\s+status(?:\s+(?:--short|--branch|--porcelain(?:=v[12])?|-sb|-s|-b))*|git\s+log(?:\s+(?:--oneline|--stat|--no-decorate|--decorate|--all|-[0-9]+))*|git\s+diff(?:\s+(?:--stat|--name-only|--name-status|--cached|--staged|--check|--no-ext-diff|--no-textconv))*|git\s+branch(?:\s+(?:--list|--all|-a|-r))*|ls(?:\s+-(?:l|a|h|la|al|lah))*|dir(?:\s+/(?:b|a|s))*)$", re.I)
 
 
 def _content(tool: str, args: dict[str, Any]) -> str:
+    if tool in NETWORK_TOOLS:
+        if tool == "get_weather":
+            return " ".join(str(args.get(key, "")) for key in ("province", "city", "location_id")).strip()
+        return str(args.get("query" if tool == "web_search" else "url", ""))
     if tool == "bash":
         return str(args.get("command", ""))
     if tool in WRITE_TOOLS or tool in {"read_file", "read_image"}:
@@ -94,10 +99,26 @@ class PermissionEngine:
         external = tool in self.external_tools
         dynamic = tool in self.skill_tools
         managed = tool in self.agent_tools
-        if tool not in FILE_TOOLS | COMMAND_TOOLS | SKILL_TOOLS and not external and not dynamic and not managed:
+        if tool not in FILE_TOOLS | COMMAND_TOOLS | SKILL_TOOLS | NETWORK_TOOLS and not external and not dynamic and not managed:
             return PermissionDecision("deny", f"未知工具：{tool_name}", "unknown_tool")
         if not isinstance(args, dict):
             return PermissionDecision("deny", "工具参数必须是对象", "invalid_arguments")
+        if tool in NETWORK_TOOLS:
+            key = {"web_search": "query", "web_fetch": "url", "get_weather": "city"}[tool]
+            optional = {"province", "location_id"} if tool == "get_weather" else {"focus", "intent"} if tool == "web_search" else set()
+            if (key not in args or not set(args) <= {key} | optional
+                    or not isinstance(args[key], str) or not args[key].strip()
+                    or any(not isinstance(item, str) for item in args.values())):
+                return PermissionDecision("deny", f"参数 {key} 必须为有效字符串", "invalid_arguments")
+            value = _content(tool, args)
+            rule = self.rules.evaluate(tool, value)
+            if rule:
+                return PermissionDecision(rule[0], rule[1], "rule")
+            if (tool, value) in self._session_allows:
+                return PermissionDecision("allow", "本次会话已允许", "session_allow")
+            if self.mode in {"acceptEdits", "bypassPermissions"}:
+                return PermissionDecision("allow", "只读联网查询", "mode_allow")
+            return PermissionDecision("ask", "将向互联网发送搜索词或读取指定网页，需要确认", "network_confirmation")
         if external:
             rule = self.rules.evaluate(tool, tool)
             if rule and rule[0] == "deny":
@@ -194,7 +215,7 @@ class PermissionEngine:
         return PermissionDecision("ask", "该操作需要确认", f"{category}_confirmation")
 
     def request(self, tool_name: str, args: dict[str, Any], decision: PermissionDecision) -> PermissionRequest:
-        category = "read" if tool_name in READ_TOOLS else "write" if tool_name in WRITE_TOOLS else "command"
+        category = "network" if tool_name in NETWORK_TOOLS else "read" if tool_name in READ_TOOLS else "write" if tool_name in WRITE_TOOLS else "command"
         return PermissionRequest(tool_name, {str(k): str(v) for k, v in args.items()}, _content(tool_name, args), decision.reason, category)
 
     def allow_once(self, tool_name: str, args: dict[str, Any]) -> None:

@@ -53,13 +53,13 @@ from .desktop_typography import FONT_STACK_CSS, text_font
 
 TOOLTIP_STYLE = f"""
 QToolTip, QLabel {{
-    background-color: #1b1d1e;
-    color: #ffffff;
+    background-color: #34373c;
+    color: #f5f6f7;
     border: none;
-    border-radius: 14px;
-    padding: 8px 14px;
+    border-radius: 9px;
+    padding: 5px 10px;
     font-family: {FONT_STACK_CSS};
-    font-size: 14px;
+    font-size:13px;
     font-weight: 500;
     opacity: 255;
 }}
@@ -127,7 +127,7 @@ def ensure_tip_style(tip: QWidget) -> bool:
         return False
     # 主题刷新或白色菜单祖先的样式都可能顺手改到这个气泡，所以模板由我们自己持有。
     tip.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-    tip.setFont(text_font(14))
+    tip.setFont(text_font(13))
     theme.style_widget(tip, TOOLTIP_STYLE, light=True)
     return True
 
@@ -179,6 +179,10 @@ def anchored_position(size: QSize, anchor: QRect, side: str, *,
 
 def anchor_rect(anchor: QWidget) -> QRect:
     """锚点控件在全局坐标里的矩形。"""
+    content = getattr(anchor, 'tooltip_anchor_rect', None)
+    if callable(content):
+        rect = content()
+        return QRect(anchor.mapToGlobal(rect.topLeft()), rect.size())
     return QRect(anchor.mapToGlobal(QPoint(0, 0)), anchor.size())
 
 
@@ -291,11 +295,11 @@ def configure_tooltips():
         return
     palette = QToolTip.palette()
     for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive, QPalette.ColorGroup.Disabled):
-        palette.setColor(group, QPalette.ColorRole.ToolTipBase, QColor("#1b1d1e"))
+        palette.setColor(group, QPalette.ColorRole.ToolTipBase, QColor("#34373c"))
         for role in (QPalette.ColorRole.ToolTipText, QPalette.ColorRole.WindowText, QPalette.ColorRole.Text):
-            palette.setColor(group, role, QColor("#ffffff"))
+            palette.setColor(group, role, QColor("#f5f6f7"))
     QToolTip.setPalette(palette)
-    QToolTip.setFont(text_font(14))
+    QToolTip.setFont(text_font(13))
     guard = _TooltipStyle(app)
     app.installEventFilter(guard)
     app._codepulse_tooltips = guard

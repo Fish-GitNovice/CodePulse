@@ -321,7 +321,7 @@ def test_setup_configures_git_hooks(repo):
     assert configured.replace("\\", "/").endswith(".husky")
 
 
-def test_setup_symlinks_large_dirs(repo, capsys):
+def test_setup_symlinks_large_dirs(repo, capsys, tmp_path):
     (repo / "node_modules").mkdir()
     (repo / "node_modules" / "pkg.js").write_text("x", encoding="utf-8")
     manager = Manager(repo)
@@ -330,9 +330,25 @@ def test_setup_symlinks_large_dirs(repo, capsys):
     if link.is_symlink():
         assert link.resolve() == (repo / "node_modules").resolve()
     else:
-        # Windows 未开开发者模式时 os.symlink 会失败：这是文档化的 best-effort 降级，
-        # 但必须留下警告，不能悄悄跳过。
-        assert "symlink node_modules" in capsys.readouterr().err
+        err = capsys.readouterr().err
+        if "symlink node_modules" in err:
+            pass    # 文档化的 best-effort 降级：失败必须留警告 ✓
+        else:
+            # 既不是链接也没有警告 = os.symlink 静默无效（返回成功但不创建任何东西）。
+            # 正常 Windows 要么成链、要么抛 OSError 走警告分支；某些机器上安全软件 /
+            # 文件系统过滤层会把链接创建**无声吞掉**。用独立探针区分：探针也静默失效
+            # 就跳过（环境无法验证），探针正常则这是真回归。
+            probe_target = tmp_path / "symlink-probe-target"
+            probe_target.mkdir()
+            probe_link = tmp_path / "symlink-probe-link"
+            try:
+                os.symlink(probe_target, probe_link, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                pytest.fail("os.symlink 失败但 _symlink_large_dirs 没有留下警告")
+            if os.path.islink(probe_link):
+                pytest.fail("os.symlink 能创建链接，但 worktree 里没有链接且没有警告")
+            pytest.skip("本机 os.symlink 静默无效（返回成功但不创建链接，mklink /D 同样被吞）："
+                        "环境无法创建符号链接也无法触发失败路径，此用例在该环境不可验证")
     assert ".venv" in DEFAULT_SYMLINK_DIRS
 
 

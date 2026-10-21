@@ -62,8 +62,6 @@ class PromptEdit(ChatPlainTextEdit):
     # 最多长到这么多行，再多就交给滚动条。取 12 行是按参考界面（约 10 行仍完整可见）
     # 留一点余量；真正的上限还受窗口高度 45% 约束，小窗口不会把对话区挤没。
     MAX_VISIBLE_LINES = 12
-    # composer 是恒白的卡，占位符在两种档位下都用这份浅灰——不跟 QSS 的 color 走。
-    PLACEHOLDER_INK = QColor("#aeb2b8")
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -156,12 +154,11 @@ class PromptEdit(ChatPlainTextEdit):
             super().dropEvent(event)
 
     def _restore_placeholder_palette(self):
-        """白卡的占位色不跟 QSS 走：任何重磨（Polish / StyleChange）都会把
-        PlaceholderText 冲成 QSS 的 color——深色档那就是浅墨，白底上直接看不见。
-        自愈写在组件里（`event` 磨完调用），不依赖外部的调用顺序。"""
+        """Restore the current theme's placeholder after QSS style changes."""
         palette = self.palette()
-        if palette.color(QPalette.ColorRole.PlaceholderText) != self.PLACEHOLDER_INK:
-            palette.setColor(QPalette.ColorRole.PlaceholderText, self.PLACEHOLDER_INK)
+        tone = theme.token_color("faint")
+        if palette.color(QPalette.ColorRole.PlaceholderText) != tone:
+            palette.setColor(QPalette.ColorRole.PlaceholderText, tone)
             self.setPalette(palette)
 
     def setPlaceholderText(self, text):
@@ -205,8 +202,8 @@ class PromptEdit(ChatPlainTextEdit):
             return True
         result = super().event(event)
         if event.type() in {QEvent.Type.Polish, QEvent.Type.StyleChange}:
-            # QSS 的 color 规则会在重磨时把 PlaceholderText 一并冲成前景色
-            # （深色档=浅墨），白卡上就看不见了——磨完立刻改回来。
+            # QSS also sets PlaceholderText to the foreground; restore its
+            # quieter semantic color after polishing.
             self._restore_placeholder_palette()
         return result
 
@@ -260,7 +257,7 @@ class PromptEdit(ChatPlainTextEdit):
         return True
 
 
-TOP_BAR_HEIGHT = 46
+TOP_BAR_HEIGHT = 58
 class TopBar(QWidget):
     """各主题共用的顶部栏：面包屑、运行状态和窗口操作。
 
@@ -399,60 +396,18 @@ class TopBar(QWidget):
         return band[-1][1:] if t >= band[-1][0] else band[0][1:]
 
     def _paint_busy_line(self, painter):
-        """画底部状态线。
-
-        静止时是一条朴素直线（旧观感，零开销）。
-        工作时：底色已是静态线 → 再叠一层沿 x 走的橙黄渐变，整层带有
-        呼吸亮度；最后把线两端用 alpha 渐隐掉，避免在窗口边缘被硬切。
-
-        性能：不用定时器逐帧 setPen；颜色由静态色表线性插值算出，
-        每帧只构造一个 QLinearGradient（几十个 stop），主线程压力极小。
-        """
-        y = self.height() - 0.75
-        x0, x1 = 0.0, float(self.width())
-        dark = theme.is_dark()
-        spread = self._busy_spread
-
+        """A fine divider with a short, monochrome running indicator."""
         painter.save()
-        painter.setRenderHint(QPainter.Antialiasing, True)
-
-        # ① 静态底线：始终画，颜色随工作态在"暗金 ↔ 更亮"之间平滑抬升
-        base = QColor(self._IDLE_DARK if dark else self._IDLE_LIGHT)
-        if spread > 0:
-            base.setRed(min(255, round(base.red() + (255 - base.red()) * spread * 0.55)))
-            base.setGreen(min(255, round(base.green() + (255 - base.green()) * spread * 0.35)))
-        painter.setPen(QPen(base, 1.5))
-        painter.drawLine(QPointF(x0, y), QPointF(x1, y))
-
-        # ② 工作态：叠一层橙黄渐变 + 呼吸，并横向流动
-        if spread > 0.004:
-            brightness = self._breath_brightness(self._busy_phase)
-
-            grad = QLinearGradient(x0, 0.0, x1, 0.0)
-            # 相位驱动的横向偏移：让暖色色带缓慢流动，不带出可见接缝。
-            # 速度与呼吸同源（都吃 _busy_phase）→ 换档时波形与呼吸一起变，
-            # 不会出现"呼吸快了、流动还是原速"的割裂。
-            drift = (self._busy_phase / self._FLOW_RATIO) % 1.0
-            n = 32
-            for i in range(n + 1):
-                k = i / n
-                # 染色时按周期取模：色带首尾同色，循环处无缝
-                r, g, b = self._work_color_at((k * self._HUE_LOOP + drift) % 1.0)
-                # 沿 x 的两端渐隐（各占 14%）：线在窗口边缘自然收进去，
-                # 而不是被硬切成一条彩带。
-                ramp = 0.14
-                edge = max(0.0, min(1.0, k / ramp, (1.0 - k) / ramp))
-                edge = edge * edge * (3 - 2 * edge)   # smoothstep，收得更柔
-                a = int(255 * spread * brightness * edge)
-                grad.setColorAt(k, QColor(r, g, b, a))
-
-            # 柔光垫底：1.5px 的线承载渐变偏窄，先画一道更宽更淡的同色带，
-            # 让颜色"溢"出来一点；线本身保持 2px，位置与指向不受影响。
-            painter.setPen(QPen(QBrush(grad), 5.0))
-            painter.drawLine(QPointF(x0, y), QPointF(x1, y))
-            painter.setPen(QPen(QBrush(grad), 2.0))
-            painter.drawLine(QPointF(x0, y), QPointF(x1, y))
-
+        y = self.height() - 1
+        painter.setPen(QPen(theme.token_color("border"), 1))
+        painter.drawLine(QPointF(0, y), QPointF(self.width(), y))
+        if self._busy_spread > .004:
+            tone = theme.token_color("ink")
+            tone.setAlpha(round(180 * self._busy_spread))
+            painter.setPen(QPen(tone, 2))
+            length = min(140, self.width() * .16)
+            x = (self._busy_phase % 1) * (self.width() + length) - length
+            painter.drawLine(QPointF(x, y), QPointF(x + length, y))
         painter.restore()
 
     def paintEvent(self, event):
@@ -474,7 +429,10 @@ class TopBar(QWidget):
                 painter.translate(-origin.x(), -origin.y())
                 window._paint_background_image(painter)
                 painter.restore()
-            painter.fillRect(self.rect(), QColor(6, 13, 29, 228) if theme.is_dark()
-                             else QColor(250, 250, 250, 228 if has_wallpaper else 255))
+                veil = QColor(theme.token("topbar"))
+                veil.setAlpha(246 if theme.is_dark() else 242)
+                painter.fillRect(self.rect(), veil)
+            else:
+                painter.fillRect(self.rect(), QColor(theme.token("topbar")))
             self._paint_busy_line(painter)
 

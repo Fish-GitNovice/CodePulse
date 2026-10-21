@@ -233,7 +233,7 @@ class SplashScreen(QWidget):
         # 状态文字放在进度条下方，居中、极小
         mf = QFont(FONT_FAMILY)
         mf.setFamilies(list(FONT_STACK))
-        mf.setPixelSize(12)
+        mf.setPixelSize(13)
         mf.setWeight(QFont.Medium)
         p.setFont(mf)
         p.setPen(DARK_SLOGAN if self._is_dark() else SLOGAN_GREY)

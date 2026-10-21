@@ -88,12 +88,87 @@ def test_repeated_refresh_keeps_rows_and_does_not_duplicate_click_signals(client
     assert client.session_id == item.data(Qt.ItemDataRole.UserRole)
 
 
+def _seed_default_workspace(client):
+    general = client._general_project
+    general.mkdir(parents=True, exist_ok=True)
+    for index in range(11):
+        conversation = Conversation()
+        conversation.add_user(f"默认工作区的会话 {index}")
+        save_session(str(general), f"general-{index:02}", conversation)
+    client._settings.setValue(client._project_session_key(general), 'general-10')
+    client._refresh_sessions()
+    client.sidebar_navigation.select_project(general)
+    return general
+
+
+def test_default_workspace_uses_workspace_icon_and_refreshes_its_own_sessions(client, monkeypatch):
+    def no_git_probe(*args):
+        pytest.fail('默认工作区不需要在界面线程探测 Git 仓库')
+    monkeypatch.setattr(desktop_glass, 'open_manager', no_git_probe)
+    general = _seed_default_workspace(client)
+    navigation = client.sidebar_navigation
+    button = client.project_buttons[general]
+    assert button.text() == '默认工作区' and button.count == 11
+    assert client.project_tree_layout.itemAt(0).widget() is button
+    assert button._icon_name() == 'project'
+    assert client.project_registry.display_name(general) == '默认工作区'
+    assert client.selected_project is None and client.session_id == 'general-10'
+    assert client.worktree_manager is None
+    listing = navigation.project_lists[general]
+    assert listing.isVisible() and listing.count() == 5
+    button.click()
+    assert not listing.isVisible() and not button.property('expanded')
+    button.click()
+    assert listing.isVisible() and button.property('expanded')
+    navigation.toggle_all(general)
+    assert navigation.project_lists[general].count() == 11
+    rename_session(general, 'general-09', '更新后的默认会话')
+    client._refresh_sessions()
+    assert any(navigation.project_lists[general].item(i).text() == '更新后的默认会话'
+               for i in range(navigation.project_lists[general].count()))
+    project = client.project_registry.paths[0]
+    client.project_registry.toggle_pin(project)
+    client._refresh_sessions()
+    assert client.project_tree_layout.itemAt(0).widget() is client.project_buttons[general]
+
+
+def test_default_workspace_toggle_reuses_widgets_without_disk_or_whole_tree_refresh(client, monkeypatch, record_property):
+    general = _seed_default_workspace(client)
+    navigation = client.sidebar_navigation
+    button = client.project_buttons[general]
+    listing = navigation.project_lists[general]
+    item = listing.item(0)
+    other = next(row for project, row in client.project_buttons.items() if project != general)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('展开/收起工作区不得重扫会话、重建其他分组或同步写设置')
+
+    samples = []
+    with monkeypatch.context() as guard:
+        guard.setattr(navigation, '_rebuild_projects', forbidden)
+        guard.setattr(client, '_iter_recent_sessions', forbidden)
+        guard.setattr(client._settings, 'sync', forbidden)
+        guard.setattr(client.file_workspace, 'sync_context', forbidden)
+        for _ in range(20):
+            started = monotonic()
+            button.click()
+            samples.append(monotonic()-started)
+        assert navigation.project_lists[general] is listing and listing.item(0) is item
+        assert other in client.project_buttons.values()
+        assert button.property('expanded') and listing.isVisible()
+        record_property('default_workspace_toggle_max_ms', round(max(samples)*1000, 2))
+        assert max(samples) < .1
+        # An unchanged sidebar refresh must also retain the same cached groups.
+        navigation.refresh_projects()
+        assert navigation.project_lists[general] is listing
+
+
 def test_switching_selection_does_not_reset_project_scroll(client, qapp):
     navigation = client.sidebar_navigation
     navigation.show_all.add(client.project)
     navigation.refresh_projects()
     qapp.processEvents()
-    bar = client.projects_scroll.verticalScrollBar()
+    bar = client.project_tree_scroll.verticalScrollBar()
     assert bar.maximum() > 80
     bar.setValue(80)
     listing = navigation.project_lists[client.project]
@@ -111,7 +186,7 @@ def test_changed_project_rows_rebuild_atomically_and_keep_scroll(client, qapp):
     navigation.show_all.add(client.project)
     navigation.refresh_projects()
     qapp.processEvents()
-    bar = client.projects_scroll.verticalScrollBar()
+    bar = client.project_tree_scroll.verticalScrollBar()
     bar.setValue(80)
     listing = navigation.project_lists[client.project]
     item = listing.item(0)
@@ -119,7 +194,7 @@ def test_changed_project_rows_rebuild_atomically_and_keep_scroll(client, qapp):
 
     client._refresh_sessions()
     # Geometry and scroll position must be ready before the next paint.
-    assert client.projects_scroll.updatesEnabled()
+    assert client.project_tree_scroll.updatesEnabled()
     assert bar.value() == 80
     assert navigation.project_lists[client.project] is not listing
     assert navigation.project_lists[client.project].item(0).text() == "新的标题"
@@ -133,10 +208,10 @@ def test_project_refresh_preserves_an_outer_update_lock(client):
     try:
         navigation.show_all.add(client.project)
         navigation.refresh_projects()
-        assert not client.projects_scroll.updatesEnabled()
+        assert not client.project_tree_scroll.updatesEnabled()
     finally:
         client.setUpdatesEnabled(True)
-    assert client.projects_scroll.updatesEnabled()
+    assert client.project_tree_scroll.updatesEnabled()
 
 
 def test_project_refresh_restores_updates_when_rebuilding_fails(client, monkeypatch):
@@ -149,7 +224,7 @@ def test_project_refresh_restores_updates_when_rebuilding_fails(client, monkeypa
     monkeypatch.setattr(navigation, "_rebuild_projects", fail)
     with pytest.raises(RuntimeError, match="模拟更新失败"):
         navigation.refresh_projects()
-    assert client.projects_scroll.updatesEnabled()
+    assert client.project_tree_scroll.updatesEnabled()
 
 
 def test_recent_refresh_reuses_rows_and_preserves_scroll(client, qapp):
@@ -230,6 +305,36 @@ def test_hovering_a_session_row_puts_the_card_on_the_right(client, qapp):
     assert card.title.text() == item.text()
     assert card.project.text() == client.project.name
     assert "\\" not in card.project.text() and "/" not in card.project.text()
+    assert card.preview.isVisible()
+    assert card.preview.text().startswith("回答 ")
+
+
+def test_clicking_the_hover_card_opens_and_follows_the_session(client, qapp, monkeypatch):
+    listing = client.sessions_box
+    navigation = client.sidebar_navigation
+    item, anchor = _row_anchor(client, listing, 1)
+    session_id = item.data(Qt.ItemDataRole.UserRole)
+    if session_id == client.session_id:
+        item, anchor = _row_anchor(client, listing, 2)
+        session_id = item.data(Qt.ItemDataRole.UserRole)
+    listing.rowHovered.emit(item, anchor)
+    qapp.processEvents()
+
+    opened = {}
+    def fake_open(project, target, **kwargs):
+        opened.update(project=project, session_id=target, kwargs=kwargs)
+        callback = kwargs.get("on_opened")
+        if callback is not None:
+            callback()
+        return True
+    monkeypatch.setattr(client.conversation_view, "_request_session_open", fake_open)
+
+    navigation.hover_card.activated.emit()
+    qapp.processEvents()
+    assert opened["session_id"] == session_id
+    assert opened["project"] == client.project
+    assert opened["kwargs"]["from_sidebar"] is True
+    assert client.transcript.follow_bottom is True
 
 
 def test_the_session_card_hides_when_the_pointer_leaves_the_list(client, qapp):
@@ -292,63 +397,168 @@ def test_a_mouse_move_over_a_row_raises_the_card_without_a_click(client, qapp):
     assert navigation.hover_card.title.text() == item.text()
 
 
-# ── composer 上方的上下文条：尺寸由内容决定 ──────────────────────
+# ── 侧栏项目树：项目行 + 缩进在下面的会话 ──────────────────────
 #
-# 用户先反馈"上下有点宽了"，接着说"不用固定大小，要根据内容智能判断尺寸，自适应地
-# 调整布局"。原来这里写死 `setFixedHeight(39)` + 按钮 30，文字只有 13px，上下各堆
-# 出十来像素空白。这几条守的是"别再写死"。
+# 侧栏不再是平铺的「最近会话」清单：一行一个项目，点开展开该项目下的会话。
+# 这几条守的是树的结构（会话确实挂在项目下面）、展开/收起，以及搜索只筛会话、
+# 不会把项目行整块弄丢。
 
 
-def test_context_button_height_comes_from_the_font(qapp, monkeypatch):
-    """按钮高 = 字号行高 + 内边距，不是常量。"""
-    monkeypatch.setattr(navigation, "CONTEXT_BAR_TEXT_SIZE", 13)
-    small = navigation.context_button_height()
-    monkeypatch.setattr(navigation, "CONTEXT_BAR_TEXT_SIZE", 24)
-    big = navigation.context_button_height()
-    assert big > small, "字号调大了，按钮却没跟着长——说明高度还是写死的"
-    # 再小的字号也不能低于可点下限
-    monkeypatch.setattr(navigation, "CONTEXT_BAR_TEXT_SIZE", 4)
-    assert navigation.context_button_height() == navigation.CONTEXT_BAR_MIN_BUTTON
+def test_sessions_are_nested_under_their_project_row(client, qapp):
+    navigation = client.sidebar_navigation
+    layout = client.project_tree_layout
+    row = client.project_buttons[client.project]
+    listing = navigation.project_lists[client.project]
+    container = listing.parentWidget()
+
+    assert row.property("expanded") is True
+    assert row.count == 24
+    assert listing.count() == 5, "默认只展开最近 5 条，更多靠「展开全部」"
+    assert layout.indexOf(row) >= 0
+    assert layout.indexOf(container) == layout.indexOf(row) + 1, "会话没有紧跟在项目行下面"
+    # Only the title is indented. The task surface spans the same width as its
+    # project, so its selection background has a complete left rounded edge.
+    assert listing.mapTo(client.project_tree_scroll.widget(), QPoint()).x() == row.x()
+    assert listing.width() == row.width()
 
 
-def test_the_context_bar_is_not_a_fixed_height(client, qapp):
-    """条高由布局按内容算：不设 `setFixedHeight`，且恰好等于按钮高 + 上下留白。"""
-    context = client.sidebar_navigation.context
-    assert context.maximumHeight() > context.minimumHeight(), \
-        "条高被写死了（min == max），字号一变就会把文字挤住"
+def test_clicking_the_current_project_row_collapses_and_reopens_it(client, qapp):
+    navigation = client.sidebar_navigation
+    listing = navigation.project_lists[client.project]
+    client.project_buttons[client.project].click()
+    qapp.processEvents()
 
-    buttons = [client.sidebar_navigation.context_project,
-               client.sidebar_navigation.clear_project,
-               client.sidebar_navigation.computer]
-    tallest = max(b.height() for b in buttons)
-    assert context.height() == tallest + navigation.CONTEXT_BAR_PAD_Y * 2, \
-        (f"条高 {context.height()} 不等于按钮高 {tallest} + 上下留白 "
-         f"{navigation.CONTEXT_BAR_PAD_Y * 2}")
+    assert client.project not in navigation.expanded
+    assert not listing.isVisible()
+    assert client.project_buttons[client.project].property("expanded") is False
 
+    client.project_buttons[client.project].click()
+    qapp.processEvents()
 
-def test_the_context_bar_radius_follows_its_height(client, qapp):
-    """圆角按实际高度算，不写死——否则按钮一缩小，圆角就比控件还大。"""
-    context = client.sidebar_navigation.context
-    expected = max(6, min(navigation.CONTEXT_BAR_MAX_RADIUS, context.height() // 2))
-    assert context._radius == expected
-    assert f"border-top-left-radius:{expected}px" in context.styleSheet()
+    assert client.project in navigation.expanded
+    assert navigation.project_lists[client.project] is listing
+    assert navigation.project_lists[client.project].count() == 5
 
 
-def test_the_context_bar_actually_paints_its_background(client, qapp):
-    """QSS 的 `background` 对"自己接管绘制的 QWidget 子类"不生效，必须开
-    `WA_StyledBackground`。
+@pytest.mark.parametrize('target_kind', ['default', 'peer', 'empty'])
+@pytest.mark.parametrize('busy', [False, True])
+def test_other_workspace_rows_only_disclose_sessions_and_keep_current_chat(client, qapp, monkeypatch, target_kind, busy):
+    navigation = client.sidebar_navigation
+    client._open_selected_session(navigation.project_lists[client.project].item(2))
+    qapp.processEvents()
+    original_project, session_id = client.project, client.session_id
+    original_conversation, original_page = client.conversation, client.transcript
+    original_rows = tuple(client.transcript.messages)
+    original_text = client.transcript.toPlainText()
+    client.input.setPlainText('当前会话尚未发送的草稿')
+    if target_kind == 'default':
+        target = client._general_project
+    else:
+        target = client.project / target_kind
+        target.mkdir()
+        client.project_registry.add(target)
+    if target_kind != 'empty':
+        history = Conversation()
+        history.add_user('其他工作区的问题')
+        history.add_assistant('其他工作区的回答')
+        save_session(str(target), 'other-chat', history, title='其他会话')
+    client._refresh_sessions()
+    qapp.processEvents()
+    row = client.project_buttons[target]
+    assert not row.property('expanded')
+    client.busy = busy
 
-    把裸 `QWidget` 换成 `ContextBar` 子类（为了在 `resizeEvent` 里重算圆角）时
-    踩过一次：整条变透明，直接透出壁纸。
+    def forbidden(*args, **kwargs):
+        pytest.fail('展开/收起其他工作区不应切换项目、读取档案或改变当前会话')
+
+    try:
+        with monkeypatch.context() as guard:
+            for name in ('_set_project', 'clear_project_selection', '_iter_recent_sessions', '_open_selected_session'):
+                guard.setattr(client, name, forbidden)
+            guard.setattr(navigation, 'new_chat', forbidden)
+            guard.setattr(client._settings, 'sync', forbidden)
+            guard.setattr(client.file_workspace, 'sync_context', forbidden)
+            for expected in (True, False, True):
+                QTest.mouseClick(row, Qt.MouseButton.LeftButton)
+                qapp.processEvents()
+                assert row.property('expanded') is expected
+                if target_kind != 'empty':
+                    assert navigation.project_lists[target].isVisible() is expected
+                assert client.project == original_project
+                assert client.session_id == session_id
+                assert client.conversation is original_conversation
+                assert client.transcript is original_page
+                assert tuple(client.transcript.messages) == original_rows
+                assert client.transcript.toPlainText() == original_text
+                assert client.input.toPlainText() == '当前会话尚未发送的草稿'
+                assert client.project_buttons[original_project].property('projectActive')
+                assert not row.property('projectActive')
+    finally:
+        client.busy = False
+
+
+def test_only_clicking_a_session_in_another_workspace_switches_context(client, qapp):
+    navigation = client.sidebar_navigation
+    original_project = client.project
+    client._open_selected_session(navigation.project_lists[original_project].item(2))
+    original_session = client.session_id
+    client.input.setPlainText('原会话的草稿')
+    other = client._general_project
+    history = Conversation()
+    history.add_user('默认工作区的会话内容')
+    history.add_assistant('默认工作区的回答')
+    save_session(str(other), 'explicit-target', history, title='目标会话')
+    client._refresh_sessions()
+    client.project_buttons[other].click()
+    assert client.project == original_project and client.session_id == original_session
+    listing = navigation.project_lists[other]
+    item = next(listing.item(index) for index in range(listing.count())
+                if listing.item(index).data(Qt.ItemDataRole.UserRole) == 'explicit-target')
+    QTest.mouseClick(listing.viewport(), Qt.MouseButton.LeftButton,
+                     pos=listing.visualItemRect(item).center())
+    deadline = monotonic() + 3
+    while client.session_id != 'explicit-target' and monotonic() < deadline:
+        QTest.qWait(5)
+    assert client.project == other and client.session_id == 'explicit-target'
+    assert '默认工作区的会话内容' in client.transcript.toPlainText()
+    assert client.selected_project is None
+    client.project_buttons[original_project].click()
+    if original_project not in navigation.expanded:
+        client.project_buttons[original_project].click()
+    client._refresh_sessions()
+    navigation.toggle_all(original_project)
+    listing = navigation.project_lists[original_project]
+    original = next(listing.item(index) for index in range(listing.count())
+                    if listing.item(index).data(Qt.ItemDataRole.UserRole) == original_session)
+    client._open_selected_session(original)
+    qapp.processEvents()
+    assert client.project == original_project and client.session_id == original_session
+    assert client.input.toPlainText() == '原会话的草稿'
+
+
+def test_sidebar_has_no_session_search_field(client, qapp):
+    assert not hasattr(client, "session_search")
+    assert not hasattr(client.sidebar_navigation, "header_search")
+    assert client.project_tree_scroll.isVisible()
+    assert not client.sidebar_navigation.empty.isVisible()
+
+
+def test_the_space_heading_counts_spaces_not_conversations(client, qapp):
+    """标题写「空间 (N)」：N 是空间数量，会话数只出现在每行末尾。
+
+    这里夹具里只有一个空间、24 条会话——标题必须写 (1) 而不是 (24)。
     """
-    context = client.sidebar_navigation.context
-    assert context.testAttribute(Qt.WidgetAttribute.WA_StyledBackground), \
-        "没开 WA_StyledBackground：QSS 的背景色不会被画出来"
-    assert "background:rgba(245,245,247,238)" in context.styleSheet()
+    assert len(client.project_buttons) == 1
+    assert client.projects_heading.text() == "空间 (1)"
 
 
-def test_the_context_chip_radius_follows_the_button_height(client, qapp):
-    """芯片圆角 = 按钮高的一半，写死 15px 在缩小后会让芯片变成胶囊。"""
-    navigation_ = client.sidebar_navigation
-    expected = navigation_.context_project.height() // 2
-    assert f"border-radius:{expected}px" in navigation_.project_chip.styleSheet()
+def test_a_space_row_shows_an_open_or_closed_folder_instead_of_a_chevron(client, qapp):
+    """开合状态由文件夹本身表达，左侧不再画折叠箭头。"""
+    row = client.project_buttons[client.project]
+
+    assert not hasattr(row, "ARROW_LEFT"), "折叠箭头已按用户要求删除"
+    assert row._icon_name() == "folder_open", "展开的空间用打开的文件夹"
+
+    row.click()
+    qapp.processEvents()
+    assert client.project_buttons[client.project]._icon_name() == "folder_closed"

@@ -31,10 +31,11 @@ import pickle
 import shutil
 import sys
 import threading
+import time
 from functools import lru_cache
 from pathlib import Path
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 # 偏移前用于校验「前缀没被原地改写」的字节数。档案是追加式的，读这点尾巴
 # 就能拦住截断和一般的原地改写；再靠数量级更小的成本兜住大档案的缓存校验。
 GUARD_BYTES = 64 * 1024
@@ -42,6 +43,12 @@ GUARD_BYTES = 64 * 1024
 BUDGET_BYTES = 512 * 1024 * 1024
 STATE = "state"
 META = "meta"
+PRUNE_INTERVAL = 60.0
+PRUNE_WRITE_BYTES = 32 * 1024 * 1024
+_prune_lock = threading.Lock()
+_prune_pending: set[Path] = set()
+_prune_last: dict[Path, float] = {}
+_prune_written: dict[Path, int] = {}
 
 
 def cache_root() -> Path | None:
@@ -194,7 +201,52 @@ def write(project, session_id: str, name: str, payload: dict, position_entry: di
         except OSError:
             pass
         return
-    prune_budget()
+    try:
+        _schedule_prune(directory.parent.parent.parent, path.stat().st_size)
+    except OSError:
+        pass
+
+
+def _schedule_prune(root: Path, written: int = 0) -> None:
+    """Coalesce cache maintenance; never scan the cache on the calling thread.
+
+    Capture the root before dispatch: tests, profiles and embedded clients may
+    change CODEPULSE_CACHE_DIR while a previous root is still being pruned.
+    """
+    now = time.monotonic()
+    with _prune_lock:
+        _prune_written[root] = _prune_written.get(root, 0) + written
+        if root in _prune_pending:
+            return
+        if now - _prune_last.get(root, float('-inf')) < PRUNE_INTERVAL and _prune_written[root] < PRUNE_WRITE_BYTES:
+            return
+        _prune_pending.add(root)
+        _prune_last[root] = now
+        _prune_written[root] = 0
+        # Keep bookkeeping bounded when callers use disposable cache roots.
+        for old in tuple(_prune_last)[:-128]:
+            if old not in _prune_pending:
+                _prune_last.pop(old, None)
+                _prune_written.pop(old, None)
+
+    def maintain():
+        try:
+            prune_budget(root=root)
+        except Exception:
+            pass  # Optional maintenance must never affect archive persistence.
+        finally:
+            with _prune_lock:
+                _prune_pending.discard(root)
+                again = _prune_written.get(root, 0) >= PRUNE_WRITE_BYTES
+            # Writes arriving during this scan may have crossed the next batch.
+            if again:
+                _schedule_prune(root)
+
+    try:
+        threading.Thread(target=maintain, name='codepulse-cache-prune', daemon=True).start()
+    except (RuntimeError, OSError):
+        with _prune_lock:
+            _prune_pending.discard(root)
 
 
 def forget(project, session_id: str) -> None:
@@ -203,9 +255,9 @@ def forget(project, session_id: str) -> None:
         shutil.rmtree(directory, ignore_errors=True)
 
 
-def prune_budget() -> None:
+def prune_budget(*, root: Path | None = None) -> None:
     """超预算时按条目最近更新时间淘汰最旧的会话；正在写入的条目最新，不会被误删。"""
-    root = cache_root()
+    root = cache_root() if root is None else root
     if root is None:
         return
     sessions = root / "sessions"

@@ -102,7 +102,8 @@ class StreamAdapter:
 
 def native_tool_kind(name):
     return {'read_file': 'read', 'read_image': 'read', 'write_file': 'edit', 'edit_file': 'edit',
-            'glob': 'search', 'grep': 'search', 'bash': 'execute'}.get(name, 'other')
+            'glob': 'search', 'grep': 'search', 'web_search': 'search',
+            'web_fetch': 'read', 'get_weather': 'search', 'bash': 'execute'}.get(name, 'other')
 
 
 class MarkdownStream:
@@ -128,7 +129,11 @@ class MarkdownStream:
         cursor.movePosition(QTextCursor.MoveOperation.End, QTextCursor.MoveMode.KeepAnchor)
         cursor.removeSelectedText()
         if self.frozen:
-            keep = QTextCursor(block)
+            # Removing the tail can invalidate/reassign an empty QTextBlock
+            # handle (notably after a thematic break). Restore by position so
+            # its format cannot migrate onto the preceding frozen paragraph.
+            keep = self._cursor()
+            keep.setPosition(self.end)
             keep.setBlockFormat(block_format)
             keep.setBlockCharFormat(marker_format)
         return cursor
@@ -193,10 +198,10 @@ class MarkdownStream:
                     cursor.setCharFormat(row._plain_stream_format(code=True))
                     block = QTextBlockFormat()
                     block.setLineHeight(row.font_size+10, QTextBlockFormat.LineHeightTypes.FixedHeight.value)
-                    block.setLeftMargin(10)
-                    block.setRightMargin(10)
-                    block.setTopMargin(38)
-                    block.setBottomMargin(8)
+                    block.setLeftMargin(14)
+                    block.setRightMargin(14)
+                    block.setTopMargin(30)
+                    block.setBottomMargin(12)
                     cursor.setBlockFormat(block)
                     cursor.insertText(fence[1], row._plain_stream_format(code=True))
                     if fence[2]:
@@ -253,7 +258,7 @@ class ReasoningMarkdown:
             layout.clearProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth)
             layout.setTopMargin(0)
             layout.setBottomMargin(4)
-            layout.setLineHeight(20, QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
+            layout.setLineHeight(22, QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
             QTextCursor(block).setBlockFormat(layout)
             block = block.next()
         cursor.select(QTextCursor.SelectionType.Document)
@@ -463,10 +468,15 @@ class StreamRenderer(QObject):
                     if len(block.buf) > len(before):
                         activity = row.add_activity()
                         activity._render_reasoning(block.buf[len(before):],
-                                                   preview_limit=getattr(activity, '_stream_preview_limit', None))
+                                                   preview_limit=getattr(activity, '_stream_preview_limit', None),
+                                                   block_id=block.id)
                 elif block.kind == 'tool':
+                    if previous is None:
+                        row.seal_before_tool()
                     self._canonical_tool(block, previous)
                 else:
+                    if previous is None and block.kind == 'tool_use':
+                        row.seal_before_tool()
                     self._tool(block, previous)
                 self.rendered[block.id] = block
             if presentation != self.presented:
@@ -484,7 +494,7 @@ class StreamRenderer(QObject):
                     row.activity._waiting_for_response = False
                     row.activity._streaming_response = True
                     row.activity.phase_label.show_status('已中断' if self.state.phase == 'cancelled' else '请求失败')
-            if row._available_width:
+            if row._available_width and not row.defer_width:
                 row.set_width(row._available_width)
         row._fit_body()
         row._refresh_footer()
@@ -511,8 +521,10 @@ class StreamRenderer(QObject):
         kind = tool_display(name)[1] if native else {
             'read': '读取', 'edit': '编辑', 'search': '搜索',
             'execute': '运行', 'other': '工具'}.get(block.tool_kind, '工具')
+        if getattr(record, 'source_count', None) is not None:
+            kind = f'{record.source_count} 个来源'
         record.kind.setText(kind)
-        record.kind.setVisible(kind != '工具')
+        record.kind.hide()
         if not native:
             record.canonical_title = block.title
             record._render_title()

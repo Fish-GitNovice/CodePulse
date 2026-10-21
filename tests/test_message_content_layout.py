@@ -6,7 +6,7 @@ import time
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, Qt
-from PySide6.QtGui import QColor, QFontMetricsF, QImage, QTextDocument
+from PySide6.QtGui import QColor, QFontMetricsF, QImage, QTextCursor, QTextDocument
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
@@ -77,7 +77,7 @@ def test_short_user_and_model_messages_shrink_to_their_content(window, qapp):
 
     available = window.transcript.viewport().width()
     assert user.user_bubble.width() < available * .5
-    assert model.column.width() < available * .5
+    assert model.column.width() == available
     assert model.column.width() > user.user_bubble.width()
     assert_body_fits(user)
     assert_body_fits(model)
@@ -99,7 +99,9 @@ def test_short_user_bubble_has_equal_visible_padding(window, qapp, text):
     scale = image.devicePixelRatio()
     left = origin+min(ink)/scale
     right = user.user_bubble.width()-origin-(max(ink)+1)/scale
-    assert abs(left-right) <= 2, (left, right)
+    # Closing CJK punctuation has a full advance but half-width ink. Keeping
+    # that advance avoids clipping/wrapping it at the end of a user bubble.
+    assert abs(left-right) <= user.font_size / 2 + 2, (left, right)
     assert_body_fits(user)
 
 
@@ -110,7 +112,7 @@ def test_collapsed_activity_does_not_force_a_short_model_reply_to_full_width(win
     settle(qapp)
 
     assert activity.process_content.isHidden()
-    assert model.column.width() < window.transcript.viewport().width() * .75
+    assert model.column.width() == window.transcript.viewport().width()
     assert_body_fits(model)
 
 
@@ -120,16 +122,15 @@ def test_user_message_right_edge_tracks_input_card_at_responsive_sizes(
     window, qapp, window_width, sidebar_fraction
 ):
     window.resize(window_width, 900)
-    window.navigation_splitter.moveSplitter(round(window.width() * sidebar_fraction), 1)
+    window.navigation_sidebar.setFixedWidth(round(window.width() * sidebar_fraction))
     user = window._start_message("user", "请检查这个布局。")
     model = window._start_message("assistant", "这是需要换行的较长回复，" * 100)
     settle(qapp)
 
     card_edge = right_edge(window.composer, window)
     bubble_edge = right_edge(user.user_bubble, window)
-    context_edge = right_edge(window.sidebar_navigation.context, window)
     assert abs(bubble_edge - card_edge) <= 2
-    assert abs(card_edge - context_edge) > 2
+    assert abs(right_edge(model.column, window) - card_edge) <= 2
     assert model.column.width() <= window.composer.width() + 2
     assert visual_lines(model.body) > 1
     assert_body_fits(user)
@@ -146,7 +147,7 @@ def test_streamed_content_grows_then_wraps_without_exceeding_chat_width(window, 
     message.append("，这是逐步追加的内容。" * 5)
     settle(qapp)
     grown_width = message.column.width()
-    assert grown_width > initial_width
+    assert grown_width > initial_width if role == "user" else grown_width == initial_width
 
     tail = "abcdefghijklmnopqrstuvwxyz0123456789" * 80
     message.append(tail)
@@ -166,7 +167,7 @@ def test_streamed_content_grows_then_wraps_without_exceeding_chat_width(window, 
 ])
 def test_rich_text_and_unbroken_tokens_remain_inside_the_message(window, qapp, source):
     window.resize(940, 820)
-    window.navigation_splitter.moveSplitter(round(window.width() * .40), 1)
+    window.navigation_sidebar.setFixedWidth(round(window.width() * .40))
     model = window._start_message("assistant", source)
     settle(qapp)
 
@@ -197,7 +198,7 @@ def test_theme_padding_and_large_fonts_reflow_existing_messages(window, qapp, ap
     user = window._start_message("user", "窄窗口中，文字也应该保持完整。" * 12)
     model = window._start_message("assistant", "**字形和换行都需要随设置更新。** " * 15)
     window.resize(940, 820)
-    window.navigation_splitter.moveSplitter(round(window.width()*.4), 1)
+    window.navigation_sidebar.setFixedWidth(round(window.width()*.4))
     assert window._apply_settings(replace(window.preferences, theme=appearance), changed_fields={"theme"})
     settle(qapp)
     ink = user.body.document().firstBlock().begin().fragment().charFormat().foreground().color()
@@ -218,11 +219,11 @@ def test_running_activity_reflows_when_phase_content_changes(window, qapp):
     initial_width = model.column.width()
     activity.set_phase("正在检查项目文件并同步新的布局设置")
     settle(qapp)
-    assert model.column.width() > initial_width
+    assert model.column.width() == initial_width
     assert model.column.width() <= window.composer.width()
     activity.finish(elapsed_seconds=9)
     settle(qapp)
-    assert model.column.width() < window.transcript.viewport().width()*.75
+    assert model.column.width() == window.transcript.viewport().width()
     assert_body_fits(model)
 
 
@@ -230,12 +231,12 @@ def test_multiple_thumbnails_wrap_when_the_window_narrows(window, qapp):
     image = QImage(80, 60, QImage.Format.Format_RGB32)
     image.fill(QColor("#427da5"))
     user = window._start_message("user", "这些图片请一起检查。")
-    user.set_images([encode_image(image, f"layout-{index}.png") for index in range(7)])
+    user.set_images([encode_image(image, f"layout-{index}.png") for index in range(12)])
     window.resize(940, 820)
-    window.navigation_splitter.moveSplitter(round(window.width()*.4), 1)
+    window.navigation_sidebar.setFixedWidth(round(window.width()*.4))
     settle(qapp)
     thumbnails = user.image_strip.findChildren(QPushButton)
-    assert len(thumbnails) == 7
+    assert len(thumbnails) == 12
     assert len({thumbnail.y() for thumbnail in thumbnails}) > 1
     for thumbnail in thumbnails:
         point = thumbnail.mapTo(user.user_bubble, QPoint(0, 0))
@@ -248,24 +249,26 @@ def test_multiple_thumbnails_wrap_when_the_window_narrows(window, qapp):
 
 
 @pytest.mark.parametrize("code", ["x\ny\nz\nw", "value = '"+"x"*160+"'\n"+"x = 1\n"*3])
-def test_code_copy_overlay_tracks_the_content_sized_viewport(window, qapp, code):
+def test_code_copy_overlay_tracks_the_full_width_viewport(window, qapp, code):
     model = window._start_message("assistant", "```python\n"+code+"\n```")
     settle(qapp)
     for window_width in (1920, 940):
         window.resize(window_width, 820)
-        window.navigation_splitter.moveSplitter(round(window.width()*.4), 1)
+        window.navigation_sidebar.setFixedWidth(round(window.width()*.4))
         settle(qapp)
         buttons = [button for button in model._code_buttons if not button.isHidden()]
         assert len(buttons) == 1
         button = buttons[0]
         assert 0 <= button.x() < model.body.viewport().width()
         assert button.x()+button.width() <= model.body.viewport().width()
-        assert all(rect.right() <= model.body.viewport().width() for rect in model.body._code_cards)
+        cards = model.body._code_cards
+        assert all(rect.right() <= model.body.viewport().width() for rect in cards)
+        assert abs(cards[0].width() - (model.body.viewport().width()-4)) <= 2
         assert_body_fits(model)
     button.click()
     settle(qapp)
     assert button.x()+button.width() <= model.body.viewport().width()
-    assert button.text().startswith("已复制")
+    assert button.copied
 
 
 @pytest.mark.parametrize("streamed", [False, True])
@@ -345,4 +348,52 @@ def test_heading_spacing_scales_with_font_and_keeps_code_header(window, qapp, ap
             assert block.blockFormat().topMargin() >= 30
         block = block.next()
     assert heading_sizes[0] > heading_sizes[1] > 24
+    assert_body_fits(row)
+
+
+def _chip_texts(row):
+    document = row.body.document()
+    chips = []
+    for begin, end in row.body._inline_codes:
+        cursor = QTextCursor(document)
+        cursor.setPosition(begin)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        chips.append(cursor.selectedText())
+    return chips
+
+
+def test_code_heading_after_a_fence_keeps_the_card_and_whole_chips(window, qapp):
+    """整行都是 code span 的标题不能并进上一个代码块，也不能碎成多个芯片。"""
+    source = (
+        "#### `tools_of(name)`\n\n"
+        "获取指定服务提供的全部工具：\n\n"
+        "```python\n"
+        'manager.tools_of("server_name")\n'
+        "disconnect(name)\n"
+        "```\n\n"
+        "#### `disconnect(name)`\n\n"
+        "断开指定服务。"
+    )
+    row = window._start_message("assistant", source)
+    settle(qapp)
+    assert len(row.body._code_cards) == 1
+    assert _chip_texts(row) == ["tools_of(name)", "disconnect(name)"]
+    assert len(row.body.inline_code_rects()) == 2
+    assert_body_fits(row)
+
+
+def test_single_line_fence_is_a_chip_instead_of_a_card(window, qapp):
+    """一行示例不值得配「语言 + 复制」的卡片，按行内代码渲染。"""
+    source = (
+        "获取指定服务提供的全部工具：\n\n"
+        "```python\n"
+        'manager.tools_of("server_name")\n'
+        "```\n"
+    )
+    row = window._start_message("assistant", source)
+    settle(qapp)
+    assert row.body._code_cards == []
+    assert not any(not button.isHidden() for button in row._code_buttons)
+    assert _chip_texts(row) == ['manager.tools_of("server_name")']
+    assert len(row.body.inline_code_rects()) == 1
     assert_body_fits(row)

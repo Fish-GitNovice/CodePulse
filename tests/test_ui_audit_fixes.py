@@ -53,19 +53,19 @@ def window(qapp, monkeypatch, tmp_path):
 def test_the_computer_button_reveals_a_folder_instead_of_raising(window, monkeypatch):
     """composer 上方的「此计算机」原来绑 `w.reveal`——全项目没有这个方法。
 
-    `QPushButton.click()` 会在 Qt 槽里吞掉异常，所以界面上只表现为"点了没反应"。
-    这里直接调按钮的槽，异常不会再被吞掉。
+    按钮本身已被项目右键菜单的「在资源管理器中打开」（`desktop_project_menu`）
+    取代，但它背后的 `_reveal_folder` 仍是同一个入口，继续在这里守行为：
+    打开资源管理器 + 状态栏反馈；目录不存在时给一条状态而不是抛异常。
     """
     opened = []
     monkeypatch.setattr(desktop_glass.QDesktopServices, "openUrl",
                         staticmethod(lambda url: opened.append(url.toLocalFile())))
-    assert hasattr(window, "_reveal_folder"), "「此计算机」依赖的 _reveal_folder 不见了"
+    assert hasattr(window, "_reveal_folder"), "「在资源管理器中打开」依赖的 _reveal_folder 不见了"
     assert not hasattr(window, "reveal"), "别再用不存在的 w.reveal"
 
-    window.sidebar_navigation.computer.click()
+    window._reveal_folder(window.selected_project or window._general_project.parent.parent)
     from pathlib import Path
-    assert opened, "点了「此计算机」什么都没打开"
-    assert Path(opened[0]) == Path(window.selected_project or window._general_project.parent.parent)
+    assert opened, "调用 _reveal_folder 什么都没打开"
     assert "已在文件管理器中打开" in window.status.text()
 
     # 目录不存在时给一条状态，而不是抛异常或静默。
@@ -87,13 +87,20 @@ def test_the_dark_chrome_sidebar_blocks_are_gone(window):
         assert not hasattr(reference, name), f"深色档的 {name} 又被加回来了"
     for name in ("more", "set_filter", "toggle_grouping", "toggle_pinned",
                  "delete_current", "project_menu", "accepts", "decorate",
-                 "is_pinned", "toggle_pin"):
+                 "is_pinned", "toggle_pin",
+                 # 2026-10-19：与顶栏状态胶囊重复的执行条整条删除。
+                 "execution", "execution_text"):
         assert not hasattr(reference, name), f"{name} 只挂在已删除的控件上，不该留着"
     assert not hasattr(window, "_copy_last_reply")
-    # 仍然可达的那几件必须还在。
-    for name in ("state", "stop", "execution", "execution_text", "profile",
-                 "profile_name", "project_name"):
-        assert hasattr(reference, name), f"深色档的 {name} 是可达控件，不能删"
+    # 顶栏的「■ 停止」已按用户要求去掉（停止入口只剩输入栏那一枚）。
+    assert not hasattr(reference, "stop"), "顶栏的停止按钮又被加回来了"
+    # 顶栏右侧的「分享会话 / Spark / ⋯」与面包屑末尾的「●」同样删除：它们一直
+    # 被无条件隐藏，动作在侧栏 ⋯ / 会话右键菜单 / 输入栏下拉里。项目面包屑本体
+    # 也按用户要求删除（空间切换在侧栏空间树 / Ctrl+Alt+Shift+O）。
+    for name in ("share_button", "spark_badge", "more_button", "crumb_dot", "crumb_project"):
+        assert not hasattr(window, name), f"顶栏的 {name} 是死件，别再加回来"
+    # 顶栏的状态胶囊（“就绪 / 运行中”）也按用户要求删除，只保留文件工作区入口。
+    assert not hasattr(reference, "state"), "顶栏状态胶囊又被加回来了"
 
 
 # ── 死代码：nav_* / send_hint / _show_chat_nav ──────────────────
@@ -166,19 +173,26 @@ def test_the_activity_summary_respects_the_show_elapsed_setting(window):
 
     activity = window.transcript.messages[-1].activity
     assert activity is not None
-    assert activity.summary_toggle.text().startswith("已处理 "), activity.summary_toggle.text()
+    # 摘要 = 结果词 + 用时；用时只有跑满 1 秒才显示，刚渲染完只有结果词。
+    assert activity.summary_toggle.text().startswith("已完成"), activity.summary_toggle.text()
     assert "1次操作" in activity.summary_toggle.toolTip()
+
+    # 给一个"跑了一会儿"的状态（tick 会用 elapsed 刷新摘要），确认开着开关时显示用时。
+    activity.elapsed = 5
+    activity.tick()
+    QApplication.processEvents()
+    assert "用时 5秒" in activity.summary_toggle.text(), activity.summary_toggle.text()
 
     window.preferences = replace(window.preferences, show_elapsed=False)
     window._restore_preferences()
     QApplication.processEvents()
 
     text = activity.summary_toggle.text()
-    assert not text.startswith("已处理 "), f"关掉「显示耗时」还在显示用时：{text}"
-    assert "1次操作" in text, f"关掉耗时后操作计数不能一起丢：{text}"
+    assert text == "已完成", f"关掉「显示耗时」还在显示用时：{text}"
+    assert text.startswith("已完成") and text.strip(), "关掉耗时后结果词和展开入口不能一起丢"
     # 展开过程区的入口必须留着，否则这一轮的工具记录就点不开了。
-    assert text.strip(), "摘要行不能变成空按钮"
     activity.summary_toggle.click()
+    activity.activities_toggle.click()
     assert activity.process_content.isVisible()
 
 

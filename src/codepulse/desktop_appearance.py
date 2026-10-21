@@ -26,6 +26,9 @@ class AppearanceCoordinator(QObject):
         super().__init__(parent)
         self.settings = settings
         self.committed = replace(preferences)
+        # 上一次**通知出去**的外观快照。`preview_fields` 拿它求差，才能回答
+        # "这一次到底改了什么"——见该属性的说明。
+        self._notified = replace(preferences)
         self.revision = 0
         self._windows = weakref.WeakSet()
         self._owner = None
@@ -80,9 +83,18 @@ class AppearanceCoordinator(QObject):
 
     @property
     def preview_fields(self):
-        """本窗口草稿里相对已提交值真正改动的字段（`None` = 没有草稿）。"""
-        if self._draft is None:
-            return None
+        """本次通知相对**上一次通知**真正变动的字段（空集 = 外观没有变化）。
+
+        这里以前返回"草稿里的全部字段"，而 `preview(fields=None)` 会把整份
+        `APPEARANCE_FIELDS` 放进 `_fields`。于是每一次落盘（提交后的 `refresh()`、
+        关闭设置页的 `cancel()`）都带着整份字段集进来，`_apply_appearance` 见
+        "含 theme"就走完整路径——每条消息的富文本都要重排一遍，"只改玻璃层不
+        透明度"的调节也会把整段对话重新排一次。
+
+        差值在 `_notify()` 里算好存进 `_fields`（在 emit 之前，且只算一次）：
+        同一份通知会依次送到多个窗口，谁都不能按"已经推进过的" `_notified`
+        再算一遍，否则第二个窗口看到的永远是空差。
+        """
         return frozenset(self._fields)
 
     @property
@@ -131,7 +143,14 @@ class AppearanceCoordinator(QObject):
         self._forcing = force
         self._live = live
         try:
-            self.changed.emit(self.effective)
+            target = self.effective
+            # `_fields` 与 `_notified` 必须在 emit 之前定好：槽里会读
+            # `preview_fields`，读到的是"相对上一次通知的差"。
+            self._fields = (set(APPEARANCE_FIELDS) if force else
+                            {name for name in APPEARANCE_FIELDS
+                             if getattr(target, name) != getattr(self._notified, name)})
+            self._notified = replace(target)
+            self.changed.emit(target)
         finally:
             self._notifying = self._forcing = False
             self._live = False

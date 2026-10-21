@@ -7,7 +7,7 @@ import pytest
 
 from codepulse.config import ProviderConfig
 from codepulse.conversation import Conversation
-from codepulse.llm import StreamEnd, TextDelta, ThinkingDelta, ToolCallComplete, ToolCallStart
+from codepulse.llm import StreamEnd, TextComplete, TextDelta, ThinkingDelta, ToolCallComplete, ToolCallStart
 from codepulse.llm.errors import LLMError
 from codepulse.llm.openai_provider import OpenAIProvider
 
@@ -188,4 +188,30 @@ def test_responses_completed_does_not_wait_for_connection_eof():
         assert isinstance(events[-1], StreamEnd)
         assert stream.closed
 
+    asyncio.run(check())
+
+
+def test_text_done_is_reported_before_final_response_confirmation():
+    async def check():
+        provider, _ = provider_with([
+            event('response.output_text.delta', delta='你好'),
+            event('response.output_text.done', text='你好'),
+            event('response.completed', response=SimpleNamespace(usage=None, output=[])),
+        ])
+        stream = provider.stream(Conversation())
+        assert isinstance(await anext(stream), TextDelta)
+        assert isinstance(await anext(stream), TextComplete)
+        assert isinstance(await anext(stream), StreamEnd)
+        await stream.aclose()
+    asyncio.run(check())
+
+
+def test_text_done_without_terminal_response_is_still_a_failure():
+    async def check():
+        provider, _ = provider_with([
+            event('response.output_text.delta', delta='看起来完整的文字'),
+            event('response.output_text.done', text='看起来完整的文字'),
+        ])
+        with pytest.raises(LLMError, match='response.completed'):
+            [item async for item in provider.stream(Conversation())]
     asyncio.run(check())

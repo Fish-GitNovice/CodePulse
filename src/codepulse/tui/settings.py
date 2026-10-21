@@ -12,6 +12,7 @@ from textual.widgets import Button, Checkbox, OptionList, Select, Static
 from textual.widgets.option_list import Option
 
 from ..permission.settings import MODE_DESCRIPTIONS, MODE_LABELS, PERMISSION_MODES
+from ..desktop_tools import BUILTIN_TOOLS, tool_label
 from .view import ACCENT, DIM
 
 
@@ -183,10 +184,10 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
                         with Vertical(classes="settings-page -visible", id="page-model"):
                             with Horizontal(classes="setting-row"):
                                 with Vertical(classes="setting-copy"):
-                                    yield Static("默认 provider / 模型", classes="setting-label")
+                                    yield Static("默认模型", classes="setting-label")
                                     yield Static("切换模型会在确认后清空当前会话。", classes="setting-note")
                                 yield Select(
-                                    [(f"{name}  ·  {model}", index) for index, (name, model) in enumerate(self._providers)],
+                                    [(model, index) for index, (_name, model) in enumerate(self._providers)],
                                     value=self._provider_index,
                                     allow_blank=False,
                                     id="provider",
@@ -244,12 +245,8 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
                         with Vertical(classes="settings-page", id="page-tools"):
                             yield Static("允许 CodePulse 使用的工具", classes="setting-label")
                             with Vertical(id="tool-grid"):
-                                for name, label in (
-                                    ("read_file", "读取文件"), ("read_image", "读取图片"), ("write_file", "写入文件"),
-                                    ("edit_file", "编辑文件"), ("bash", "执行命令"),
-                                    ("glob", "查找文件"), ("grep", "搜索内容"),
-                                ):
-                                    yield Checkbox(label, value=name in self._enabled_tools, id=f"tool-{name}")
+                                for name in BUILTIN_TOOLS:
+                                    yield Checkbox(tool_label(name), value=name in self._enabled_tools, id=f"tool-{name}")
                             yield Static("关闭工具后，模型本轮不会收到对应工具，也无法调用它。", classes="setting-note")
                     with Horizontal(id="settings-footer"):
                         yield Static("? 帮助   Esc 返回   ↑/↓ 移动   Enter 打开   Ctrl+S 保存", id="settings-hints")
@@ -280,7 +277,7 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
 
     def _read_result(self) -> SettingsResult:
         enabled = tuple(
-            name for name in ("read_file", "read_image", "write_file", "edit_file", "bash", "glob", "grep")
+            name for name in BUILTIN_TOOLS
             if self.query_one(f"#tool-{name}", Checkbox).value
         )
         return SettingsResult(
@@ -447,6 +444,8 @@ class InlinePermission(Static):
             text = f"{label} {args.get('pattern', '')}"
             if args.get("path"):
                 text += f"（范围 {args['path']}）"
+        elif tool in {"web_search", "web_fetch", "get_weather"}:
+            text = f"{tool_label(tool)} {args.get('query') or args.get('url') or args.get('city', '')}"
         else:
             verb = {"read_file": "读取文件", "read_image": "读取图片", "write_file": "写入文件", "edit_file": "编辑文件"}.get(tool, tool)
             text = f"{verb} {args.get('path', '')}"

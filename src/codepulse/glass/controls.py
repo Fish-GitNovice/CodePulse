@@ -5,18 +5,37 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QEasingCurve, QPoint, QPointF, QPropertyAnimation, Property, QRect, QRectF,
+    QPoint, QPointF, Property, QRect, QRectF,
     QSize, Qt, QTimer, Signal,
 )
-from PySide6.QtGui import QColor, QCursor, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QCursor, QFontMetricsF, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QFrame, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
 from .. import desktop_theme as theme
 from .. import desktop_typography as typography
-from ..desktop_popup import MENU_ROW_STYLE, POPUP_MARGIN, POPUP_MUTED, POPUP_RULE, WhitePopup
+from ..desktop_popup import (
+    MENU_ROW_STYLE, POPUP_MARGIN, POPUP_MUTED, POPUP_RULE, PopupToggle, WhitePopup, popup_font, popup_open,
+)
 from ..desktop_tooltip import TIP_SIDE_PROPERTY
 from ..desktop_typography import text_font
+from ..desktop_ui import (
+    ChevronAnimator, HoverSuppressionMixin, KeyboardFocusMixin, elide, ui_font,
+)
 from .surface import ASSETS_DIR, label, paint_lens, paint_panel_surface, permission_icon
+
+# composer 发送键的淡蓝底：参考图里是一个浅蓝圆 + 白色箭头，和全局品牌蓝分开。
+# The active send button retains its soft blue accent in either theme.
+SEND_FILL = QColor("#a8c7fa")
+SEND_FILL_HOVER = QColor("#8ab4f8")
+
+# composer 工具条上的裸选择器统一用同一套内边距。文字/图标作为一组在胶囊里
+# 居中，避免「均匀」「完全访问」这类短标签贴着左边、看上去歪歪扭扭。
+FLAT_SELECTOR_PAD = 10
+FLAT_SELECTOR_ICON = 16
+FLAT_SELECTOR_ICON_GAP = 6
+FLAT_SELECTOR_ARROW = 16
+# 字宽取整/字距会让「刚好等于 sizeHint」的文本被省略号截掉，留几像素余量。
+FLAT_SELECTOR_SLACK = 4
 
 
 class LiquidPanel(QFrame):
@@ -30,26 +49,11 @@ class LiquidPanel(QFrame):
             if paint_panel_surface(self, painter, name):
                 return
             if name == "composer":
-                # composer 是**浅色岛**：卡面不跟主题翻档（用户要求输入框用白底），
-                # 所以这里的颜色是字面量、不是 theme.color()——后者在深色档会把
-                # 近白按"实体面"规则映射成深灰。卡上子控件的墨色靠
-                # `theme.light_surface()` 翻回浅色档（选择器、圆环、附件芯片），
-                # 样式表型的子控件靠 `SilverDesktopApp._style_composer_surface()`。
-                # 深色档用**半透明白**：纯白压在深壁纸上太扎眼（用户："淡化点"），
-                # 透一点壁纸出来就是磨砂感；浅色档保持原本的近实白，一个字面量不动。
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                 outer = QRectF(self.rect()).adjusted(.8, .8, -.8, -.8)
-                body = QLinearGradient(0, 0, 0, self.height())
-                if theme.is_dark():
-                    body.setColorAt(0, QColor(255, 255, 255, 208))
-                    body.setColorAt(1, QColor(253, 253, 254, 196))
-                else:
-                    body.setColorAt(0, QColor(255, 255, 255, 252))
-                    body.setColorAt(1, QColor(253, 253, 254, 247))
-                painter.setBrush(body)
-                painter.setPen(QPen(QColor(182, 188, 196, 190 if theme.is_dark() else 220), 1.25))
-                radius = 18 if theme.is_dark() else self.radius
-                painter.drawRoundedRect(outer, radius, radius)
+                painter.setBrush(theme.token_color("sheet"))
+                painter.setPen(QPen(theme.token_color("border"), 1.25))
+                painter.drawRoundedRect(outer, self.radius, self.radius)
                 return
             # 附件芯片 / 文件夹芯片是画在白色卡上的玻璃，取色也得按浅色档来。
             lens = theme.light_surface() if self.property("lightIsland") else nullcontext()
@@ -157,101 +161,104 @@ class LiquidButton(QPushButton):
                     painter.drawRoundedRect(area, 6, 6)
                     painter.setPen(QColor(colors["primary_ink"]))
                 else:
-                    painter.setPen(QPen(QColor(colors["accent"] if hover else colors["border"]), 1))
+                    painter.setPen(QPen(QColor(colors["preview_border"] if hover else colors["border"]), 1))
                     painter.setBrush(QColor(colors["selected"] if self.isDown() else colors["hover"] if hover else colors["field"]))
                     painter.drawRoundedRect(area, 6, 6)
                     painter.setPen(QColor(colors["sub"] if self.isEnabled() else colors["disabled"]))
-                if self.hasFocus():
-                    painter.setPen(QPen(QColor(colors["accent"]), 1.5))
-                    painter.setBrush(Qt.BrushStyle.NoBrush)
-                    painter.drawRoundedRect(area.adjusted(2, 2, -2, -2), 4, 4)
-                    painter.setPen(QColor(colors["primary_ink"] if name == "settingsPrimary" else colors["text"]))
                 painter.drawText(self.rect(), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
                                  self.text())
                 return
             if name in {"send", "stop"}:
+                area = QRectF(self.rect()).adjusted(2.5, 2.5, -2.5, -2.5)
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(theme.color("#2874e5" if self.underMouse() else "#3b82f6") if self.isEnabled() else theme.color("#d3dae3"))
-                painter.drawEllipse(QRectF(self.rect()).adjusted(3, 3, -3, -3))
-                pen = QPen(theme.color("white"), 1.8)
+                if name == "stop":
+                    painter.setBrush(theme.token_color("danger"))
+                elif not self.isEnabled():
+                    painter.setBrush(theme.token_color("field"))
+                else:
+                    painter.setBrush(SEND_FILL_HOVER
+                                     if self.underMouse() or self.isDown()
+                                     else SEND_FILL)
+                painter.drawRoundedRect(area, area.height()/2, area.height()/2)
+                ink = (theme.token_color("accent_ink") if self.isEnabled()
+                       else theme.token_color("faint"))
+                pen = QPen(ink, 1.8)
                 pen.setCapStyle(Qt.PenCapStyle.RoundCap)
                 painter.setPen(pen)
                 x, y = self.width()/2, self.height()/2
                 if name == "stop":
                     painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(theme.color("white"))
+                    painter.setBrush(theme.token_color("accent_ink"))
                     painter.drawRoundedRect(QRectF(x-4.5, y-4.5, 9, 9), 1, 1)
-                    return
-                painter.drawLine(QPointF(x, y+6), QPointF(x, y-6))
-                painter.drawLine(QPointF(x-4.5, y-1.5), QPointF(x, y-6))
-                painter.drawLine(QPointF(x+4.5, y-1.5), QPointF(x, y-6))
+                else:
+                    painter.drawLine(QPointF(x, y+6), QPointF(x, y-6))
+                    painter.drawLine(QPointF(x-4.5, y-1.5), QPointF(x, y-6))
+                    painter.drawLine(QPointF(x+4.5, y-1.5), QPointF(x, y-6))
                 return
             elif name == "addAttachment":
-                if self._clicked_hover or self.underMouse():
+                # 参考图里「＋」是裸图标：静止时没有灰色圆底，只保留点击/悬停反馈。
+                active = self._clicked_hover or self.underMouse()
+                if active:
+                    area = QRectF(self.rect()).adjusted(.8, .8, -.8, -.8)
                     painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(theme.color(207, 212, 219, 225) if self._clicked_hover
-                                     else theme.color(234, 237, 241, 170))
-                    painter.drawRoundedRect(QRectF(self.rect()), 8, 8)
-                pen = QPen(theme.color(typography.INK if self.isEnabled() else typography.MUTED), 1.7)
+                    painter.setBrush(theme.token_color("selected" if self._clicked_hover else "hover"))
+                    radius = min(area.width(), area.height())/2
+                    painter.drawRoundedRect(area, radius, radius)
+                pen = QPen(theme.token_color("ink" if self.isEnabled() else "faint"), 1.55)
                 pen.setCapStyle(Qt.PenCapStyle.RoundCap)
                 painter.setPen(pen)
                 x, y = self.width()/2, self.height()/2
-                painter.drawLine(QPointF(x-6, y), QPointF(x+6, y))
-                painter.drawLine(QPointF(x, y-6), QPointF(x, y+6))
+                painter.drawLine(QPointF(x-5.5, y), QPointF(x+5.5, y))
+                painter.drawLine(QPointF(x, y-5.5), QPointF(x, y+5.5))
                 return
             elif name == "sidebarNewChat" or name == "sidebarUtility" \
                     or (name == "projectButton" and self.property("sidebarProject")):
-                if self.underMouse() or self.isDown():
+                area = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5)
+                center = area.center()
+                if name == "sidebarNewChat":
+                    fill = theme.token_color("accent_strong" if self.underMouse() or self.isDown() else "accent")
                     painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(theme.color(220, 225, 231, 160 if self.isDown() else 105))
-                    painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 7, 7)
-                painter.setPen(QPen(theme.color(typography.INK), 1.6))
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                y = self.height()/2
-                if name == "sidebarNewChat" and theme.is_dark() and not self.property("sidebarNewLayout"):
-                    painter.drawLine(QPointF(10, y), QPointF(22, y))
-                    painter.drawLine(QPointF(16, y-6), QPointF(16, y+6))
-                elif name == "sidebarNewChat":
-                    frame = QPainterPath()
-                    frame.moveTo(22, y+1)
-                    frame.lineTo(22, y+5)
-                    frame.quadTo(22, y+7, 20, y+7)
-                    frame.lineTo(11, y+7)
-                    frame.quadTo(9, y+7, 9, y+5)
-                    frame.lineTo(9, y-5)
-                    frame.quadTo(9, y-7, 11, y-7)
-                    frame.lineTo(16, y-7)
-                    painter.drawPath(frame)
-                    pencil = QPainterPath()
-                    pencil.moveTo(14, y+2)
-                    pencil.lineTo(15, y-2)
-                    pencil.lineTo(23, y-10)
-                    pencil.lineTo(26, y-7)
-                    pencil.lineTo(18, y+1)
-                    pencil.closeSubpath()
-                    painter.drawPath(pencil)
-                elif name == "projectButton":
+                    painter.setBrush(fill)
+                    painter.drawRoundedRect(area, 7, 7)
+                    ink = theme.token_color("accent_ink")
+                    pen = QPen(ink, 1.7)
+                    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                    painter.setPen(pen)
+                    x, y = 15.0, center.y()
+                    painter.drawLine(QPointF(x-4.5, y), QPointF(x+4.5, y))
+                    painter.drawLine(QPointF(x, y-4.5), QPointF(x, y+4.5))
+                    painter.setFont(self.font())
+                    painter.setPen(ink)
+                    text = painter.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight,
+                                                           self.width()-40)
+                    painter.drawText(QRectF(29, 0, self.width()-37, self.height()),
+                                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+                elif name == "sidebarUtility":
+                    if self.underMouse() or self.isDown():
+                        painter.setPen(Qt.PenStyle.NoPen)
+                        painter.setBrush(theme.token_color("hover"))
+                        painter.drawRoundedRect(area, 6, 6)
+                    pen = QPen(theme.token_color("muted" if not self.underMouse() else "ink"), 1.35)
+                    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                    painter.setPen(pen)
+                    painter.drawLine(center+QPointF(-4.5, 0), center+QPointF(4.5, 0))
+                    painter.drawLine(center+QPointF(0, -4.5), center+QPointF(0, 4.5))
+                else:
+                    if self.underMouse() or self.isDown():
+                        painter.setPen(Qt.PenStyle.NoPen)
+                        painter.setBrush(theme.token_color("hover"))
+                        painter.drawRoundedRect(area, 6, 6)
+                    painter.setPen(QPen(theme.token_color("ink"), 1.6))
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    y = self.height()/2
                     painter.drawRoundedRect(QRectF(9, y-5, 16, 12), 2, 2)
                     painter.drawLine(QPointF(10, y-7), QPointF(16, y-7))
                     painter.drawLine(QPointF(16, y-7), QPointF(18, y-5))
-                elif name == "sidebarUtility":
-                    # This icon-only button has no trailing text inset. Draw
-                    # the plus around its geometric centre, independent of
-                    # font side bearings and baseline metrics.
-                    pen = painter.pen()
-                    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-                    painter.setPen(pen)
-                    center = QRectF(self.rect()).center()
-                    painter.drawLine(center+QPointF(-5, 0), center+QPointF(5, 0))
-                    painter.drawLine(center+QPointF(0, -5), center+QPointF(0, 5))
-                    return
-                painter.setFont(self.font())
-                inset = 35 if name != "sidebarUtility" else 0
-                text = painter.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight,
-                                                       self.width()-inset-6)
-                painter.drawText(QRectF(inset, 0, self.width()-inset-6, self.height()),
-                                 Qt.AlignmentFlag.AlignVCenter | (Qt.AlignmentFlag.AlignLeft
-                                 if inset else Qt.AlignmentFlag.AlignHCenter), text)
+                    painter.setFont(self.font())
+                    text = painter.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight,
+                                                           self.width()-35)
+                    painter.drawText(QRectF(35, 0, self.width()-39, self.height()),
+                                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
                 return
             elif name == "newChat":
                 area = QRectF(self.rect()).adjusted(1, 1, -1, -1)
@@ -259,10 +266,11 @@ class LiquidButton(QPushButton):
                 painter.setBrush(theme.color(246, 251, 255, 188 if self.underMouse() else 115))
                 painter.drawRoundedRect(area, 10, 10)
             elif name not in {"projectButton", "attachmentRemove"}:
-                radius = 19 if name == "addAttachment" else 12
+                radius = self.height()/2 if self.property("composerRounded") else 12
                 paint_lens(painter, self.rect(), radius, strength=1.12 if self.underMouse() else .8)
             painter.setFont(self.font())
-            painter.setPen(theme.color("#ffffff" if name == "send" else typography.MUTED if not self.isEnabled() else "#23456a" if name == "newChat" else typography.INK))
+            painter.setPen(theme.token_color("faint") if not self.isEnabled()
+                           else theme.token_color("ink"))
             if name == "projectButton":
                 inset = 39 if self.property("sidebarProject") else 0
                 text = painter.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, self.width()-inset-12)
@@ -306,25 +314,33 @@ class GlassChoiceRow(QPushButton):
         self.popup, self.index = popup, index
         self.title, self.description = title, description
         self.icon = icon
-        self.setFixedHeight(52 if description else 36)
+        self.title_font = popup_font(14, 500)
+        self.selected_title_font = popup_font(14, 700)
+        self.detail_font = popup_font(14)
+        self.setFont(self.title_font)
+        width = popup.choice_width - 2*(POPUP_MARGIN+6) - 20
+        bounds = QFontMetricsF(self.detail_font).boundingRect(
+            QRectF(0, 0, width, 1000), int(Qt.TextFlag.TextWordWrap), description)
+        self.setFixedHeight(max(52, 38 + round(bounds.height())) if description else 36)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(title)
-        self.setToolTip(title)
+        self.setToolTip(title + ("\n" + description if description else ""))
         self.clicked.connect(lambda: popup.choose(index))
 
     def paintEvent(self, event):
-        with theme.light_surface(), QPainter(self) as painter:
+        with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
             selected = self.popup.selector.currentIndex() == self.index
             if selected or self.underMouse() or self.hasFocus():
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor("#edf0f4" if self.underMouse() or self.hasFocus() else "#f4f5f7"))
-                painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 8, 8)
+                painter.setBrush(theme.token_color("hover" if self.underMouse() or self.hasFocus() else "selected"))
+                painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 5, 5)
             # 强调色只留给「完全访问权限」这一档（高风险提示）：选中它整行走橙色，
             # 其余档位无论是否选中一律普通黑，选中与否只靠右侧的勾选标记区分。
             selected = self.popup.selector.currentIndex() == self.index
             highlight = selected and self.popup.selector.itemData(self.index) == "bypassPermissions"
-            accent = theme.color(theme.accent()) if highlight else theme.color(typography.INK)
+            accent = theme.token_color("warning" if highlight else "ink")
             title_color = accent
             body_color = accent
             left = 10
@@ -334,15 +350,17 @@ class GlassChoiceRow(QPushButton):
                                                    theme.accent() if highlight else typography.INK,
                                                    dpr=self.devicePixelRatioF()))
                 left += 24
-            painter.setFont(text_font(14))
+            painter.setFont(self.selected_title_font if selected else self.title_font)
             painter.setPen(title_color)
             painter.drawText(QRectF(left, 4 if self.description else 0, self.width()-left-33, 24 if self.description else self.height()), Qt.AlignmentFlag.AlignVCenter, self.title)
             if self.description:
-                painter.setFont(text_font(12))
-                painter.setPen(body_color)
+                painter.setFont(self.detail_font)
+                painter.setPen(theme.token_color("muted"))
                 # 说明与图标左缘对齐，不缩进到标题那一列（参考图就是这个排布），
                 # 顺带把整行宽度都让给长句，避免「可不受限制地访问…」被截断。
-                painter.drawText(QRectF(10, 28, self.width()-20, 18), Qt.AlignmentFlag.AlignVCenter, self.description)
+                painter.drawText(QRectF(10, 28, self.width()-20, self.height()-30),
+                                 int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop) | int(Qt.TextFlag.TextWordWrap),
+                                 self.description)
             if selected:
                 x, y = self.width()-22, 18 if self.description else self.height()/2
                 painter.setPen(QPen(accent, 1.5))
@@ -359,29 +377,31 @@ class GlassChoiceRow(QPushButton):
 
 
 class GlassPopup(WhitePopup):
-    def mousePressEvent(self, event):
-        trigger = self.parentWidget()
-        if event.button() == Qt.MouseButton.LeftButton \
-                and not self.rect().contains(event.position().toPoint()) \
-                and isinstance(trigger, QPushButton) \
-                and trigger.rect().contains(trigger.mapFromGlobal(event.globalPosition().toPoint())):
-            # Qt closes popups before replaying outside presses. Don't replay
-            # this press onto the trigger, which would immediately reopen it.
-            self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay)
-        super().mousePressEvent(event)
+    """玻璃弹层基类。
+
+    不再自己拦"再点触发器"的那一下：`WhitePopup.mousePressEvent` 统一按
+    `trigger` 判断并设 `WA_NoMouseReplay`，对所有弹层生效（这里原先只认
+    `QPushButton` 作触发器，选择器那种自绘控件就漏掉了）。
+    """
 
 
 class GlassChoicePopup(GlassPopup):
+    corner_radius = 18
+
     def __init__(self, selector):
         super().__init__(selector, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
         self.selector = selector
-        self.setFont(text_font(14))
+        detail_metrics = QFontMetricsF(popup_font(14))
+        content_width = max((detail_metrics.horizontalAdvance(item[2]) for item in selector.items), default=0)
+        minimum = 300 if selector.heading == "工具权限" else 260
+        self.choice_width = min(360, max(minimum, round(content_width)+2*(POPUP_MARGIN+6)+22))
+        self.setFont(text_font(15))
         layout = QVBoxLayout(self)
         layout.setContentsMargins(POPUP_MARGIN+6, POPUP_MARGIN+7, POPUP_MARGIN+6, POPUP_MARGIN+6)
         layout.setSpacing(5)
         heading = label(selector.heading, "muted")
         heading.setContentsMargins(10, 0, 0, 0)
-        theme.style_widget(heading, f"color:{POPUP_MUTED}; font-size:12px;", light=True)
+        theme.style_widget(heading, "color:@muted; font-size:13px;")
         layout.addWidget(heading)
         self.scroll = QScrollArea()
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -402,7 +422,7 @@ class GlassChoicePopup(GlassPopup):
         row_height = sum(row.height() for row in self.rows)+3*max(0, len(self.rows)-1)
         self.scroll.setFixedHeight(min(330, row_height))
         layout.addWidget(self.scroll)
-        self.setFixedWidth(300 if selector.heading == "工具权限" else 260)
+        self.setFixedWidth(self.choice_width)
         self.adjustSize()
 
     def showEvent(self, event):
@@ -440,34 +460,46 @@ class GlassAddRow(QPushButton):
     def __init__(self, icon, title, english, detail, callback, parent):
         super().__init__(parent)
         self.title, self.english, self.detail = title, english, detail
+        self.title_font = popup_font(15, 500)
+        self.detail_font = popup_font(14)
+        self.setFont(self.title_font)
         self.setIcon(QIcon(str(ASSETS_DIR / f"add-{icon}.svg")))
         self.setFixedHeight(49)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(title)
+        self.setToolTip(detail)
         self.clicked.connect(lambda: parent.choose(callback))
 
     def paintEvent(self, event):
-        with theme.light_surface(), QPainter(self) as painter:
+        with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
             if self.underMouse() or self.hasFocus():
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor("#f0f2f5"))
-                painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 11, 11)
-            painter.drawPixmap(QRect(13, 15, 19, 19), self.icon().pixmap(19, 19))
-            title_font = text_font(16)
-            painter.setFont(title_font)
+                painter.setBrush(theme.token_color("hover"))
+                painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 5, 5)
+            painter.setPen(theme.token_color("accent"))
+            painter.setFont(typography.text_font(19))
+            painter.drawText(QRectF(12, 0, 22, self.height()), Qt.AlignmentFlag.AlignCenter, "+")
+            painter.setFont(self.title_font)
             painter.setPen(theme.color(typography.INK))
             painter.drawText(QRectF(42, 0, self.width()-54, self.height()), Qt.AlignmentFlag.AlignVCenter, self.title)
             title_width = painter.fontMetrics().horizontalAdvance(self.title)
-            painter.setFont(text_font(13))
             painter.setPen(theme.color(typography.MUTED))
-            painter.drawText(QRectF(50+title_width, 0, 110, self.height()), Qt.AlignmentFlag.AlignVCenter, self.english)
+            # Action names and their descriptions carry the meaning; no decorative bilingual labels.
             if self.detail:
-                painter.drawText(QRectF(self.width()-365, 0, 350, self.height()),
-                                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, self.detail)
+                painter.setFont(self.detail_font)
+                detail_width = painter.fontMetrics().horizontalAdvance(self.detail)
+                left = max(42 + title_width + 24, self.width()-detail_width-15)
+                width = max(0, self.width()-left-15)
+                detail = painter.fontMetrics().elidedText(self.detail, Qt.TextElideMode.ElideRight, width)
+                painter.drawText(QRectF(left, 0, width, self.height()),
+                                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, detail)
 
 
 class GlassAddPopup(GlassPopup):
+    corner_radius = 18
+
     def __init__(self, owner, actions, width, heading="添加"):
         super().__init__(owner, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
         self.setFixedWidth(width)
@@ -476,7 +508,7 @@ class GlassAddPopup(GlassPopup):
         layout.setSpacing(2)
         heading_label = label(heading, "muted")
         heading_label.setContentsMargins(12, 0, 0, 0)
-        theme.style_widget(heading_label, f"color:{POPUP_MUTED}; font-size:13px;", light=True)
+        theme.style_widget(heading_label, "color:@muted; font-size:14px;")
         heading_label.setFixedHeight(29)
         layout.addWidget(heading_label)
         self.rows = []
@@ -525,21 +557,33 @@ class GlassSessionPopup(GlassAddPopup):
             if title is None:
                 rule = QFrame(self)
                 rule.setFixedHeight(1)
-                theme.style_widget(rule, f"background: {POPUP_RULE}; border: none;", light=True)
+                theme.style_widget(rule, "background:@hairline; border:none;")
                 layout.addWidget(rule)
                 continue
             row = QPushButton(title, self)
-            row.setFixedHeight(37)
-            row.setFont(text_font(15))
+            row.setFixedHeight(34)
+            row.setFont(text_font(14))
             row.setCursor(Qt.CursorShape.PointingHandCursor)
-            theme.style_widget(row, MENU_ROW_STYLE, light=True)
+            theme.style_widget(row, MENU_ROW_STYLE)
             row.clicked.connect(lambda _checked=False, fn=callback: self.choose(fn))
             layout.addWidget(row)
             self.rows.append(row)
         self.adjustSize()
 
+    def closeEvent(self, event):
+        # 顶栏菜单的锚点状态记在窗口上（`_topbar_menu` 每次重新登记），收起时
+        # 一并清掉——留着已销毁的包装对象会让锚点永远开不出菜单。
+        parent = self.parentWidget()
+        owner = parent.window() if parent is not None else None
+        try:
+            if owner is not None and getattr(owner, "_topbar_popup", None) is self:
+                owner._topbar_popup = None
+        except RuntimeError:      # 窗口已经销毁，没有残留可清
+            pass
+        super().closeEvent(event)
 
-class GlassSelector(QPushButton):
+
+class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
     currentIndexChanged = Signal(int)
 
     def __init__(self, heading):
@@ -554,10 +598,8 @@ class GlassSelector(QPushButton):
         self._current = -1
         self._icon = ""
         self.popup = None
-        self._arrow_angle = 0.0
-        self._arrow_animation = QPropertyAnimation(self, b"arrowAngle", self)
-        self._arrow_animation.setDuration(180)
-        self._arrow_animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self._chevron = ChevronAnimator(self)
+        self._chevron.changed.connect(self.update)
         self.setFixedHeight(32)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(heading)
@@ -566,6 +608,13 @@ class GlassSelector(QPushButton):
         # 代码里读得出来的事实，而不是靠锚点位置倒推出来的巧合。
         self.setProperty(TIP_SIDE_PROPERTY, "above")
         self.clicked.connect(self.showPopup)
+        # 「再点一次就收起」交给 PopupToggle：键盘/重放/直接投递三种路径行为一致。
+        self.popup_toggle = PopupToggle.attach(
+            self, lambda: popup_open(self.popup), self._dismiss_popup)
+
+    def _dismiss_popup(self):
+        if self.popup is not None:
+            self.popup.close()
 
     def addItem(self, title, data=None, description="", icon="", short=""):
         """登记一个候选项。`short` 是折叠态胶囊上的短名，缺省与标题相同。"""
@@ -614,86 +663,119 @@ class GlassSelector(QPushButton):
         self.currentIndexChanged.emit(index)
 
     def sizeHint(self):
+        if self.property("composerFlat"):
+            # 宽度用实际绘制字体（14px）计算，和 paintEvent 保持一致；否则
+            # sizeHint 多出来的几十像素会全部堆在文字右边，看起来像没对齐。
+            font = ui_font(14, 500)
+            text = round(QFontMetricsF(font).horizontalAdvance(self.text()))
+            icon = FLAT_SELECTOR_ICON + FLAT_SELECTOR_ICON_GAP if self._icon else 0
+            if self.property("composerSuffix"):
+                # 能力档位是模型名后的灰色后缀：不画箭头，左右留白对称。
+                extra = FLAT_SELECTOR_PAD * 2
+                minimum = 56
+            elif self.property("hideArrow"):
+                extra = FLAT_SELECTOR_PAD * 2 + icon
+                minimum = 85
+            else:
+                extra = FLAT_SELECTOR_PAD * 2 + icon + FLAT_SELECTOR_ARROW
+                minimum = 85
+            return QSize(min(300, max(minimum, text + extra + FLAT_SELECTOR_SLACK)), 30)
         # 带图标时左侧要多留图标与间距；箭头那侧本来就含在余量里。
         extra = 66 if self._icon else 44
-        if self.property("composerFlat"):
-            extra = 34 if self.property("hideArrow") else 54 if self.property("modelSelector") else 38
-        return QSize(min(300, max(85, self.fontMetrics().horizontalAdvance(self.text())+extra)), 30)
+        return QSize(min(300, max(85, self.fontMetrics().horizontalAdvance(self.text()) + extra)), 30)
 
     @Property(float)
     def arrowAngle(self):
-        return self._arrow_angle
-
-    @arrowAngle.setter
-    def arrowAngle(self, angle):
-        self._arrow_angle = angle
-        self.update()
+        return self._chevron.angle
 
     def _set_popup_open(self, is_open):
-        self._arrow_animation.stop()
-        self._arrow_animation.setStartValue(self._arrow_angle)
-        self._arrow_animation.setEndValue(180.0 if is_open else 0.0)
-        self._arrow_animation.start()
+        self._chevron.set_open(is_open)
 
     def paintEvent(self, event):
-        """composer 里的选择器画在白卡上，墨色要按浅色档取。
-
-        `composerFlat` 只有 composer 里那三个选择器（权限 / 模型 / 能力）会设，
-        所以它同时就是"在白底上画"的标志——不用再额外挂一个属性。
-        """
-        if self.property("composerFlat"):
-            with theme.light_surface():
-                self._paint_selector(event)
-            return
+        """Selectors share the editing surface semantic palette."""
         self._paint_selector(event)
 
     def _paint_selector(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             flat = bool(self.property("composerFlat"))
+            suffix = bool(self.property("composerSuffix"))
+            hover = not self._hover_suppressed and self.underMouse()
+            active = hover or self.paints_keyboard_focus() or self.popup is not None
             if not flat:
-                paint_lens(painter, self.rect(), 10, strength=1.08 if self.underMouse() else .94,
-                           hover=self.hasFocus())
-            elif self.underMouse() or self.hasFocus():
+                paint_lens(painter, self.rect(), 8, strength=1.08 if hover else .94,
+                           hover=self.paints_keyboard_focus())
+            elif active:
+                # 参考图的工具栏是裸文字/裸图标：静止时不画胶囊底，只留悬停反馈。
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(theme.color(237, 240, 244, 170))
-                painter.drawRoundedRect(QRectF(self.rect()), 7, 7)
+                painter.setBrush(theme.token_color("hover"))
+                area = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+                painter.drawRoundedRect(area, area.height()/2, area.height()/2)
             # 带图标的选择器（权限档位）只在「完全访问权限」档走强调色，与弹层规则一致；
             # 其余档位普通黑，避免用户误以为橙=选中态。
             # 回复期间禁用切换仅锁定操作，当前权限档位的强调色仍需保留。
             accent = self.currentData() == "bypassPermissions"
-            left = 6 if flat else 12
+            hide_arrow = bool(self.property("hideArrow"))
+            label_font = ui_font(14, 500)
+            painter.setFont(label_font)
+            metrics = QFontMetricsF(label_font)
+            if accent:
+                ink = theme.color(theme.accent())
+            elif suffix:
+                ink = theme.token_color("ink_soft" if active else "muted")
+            else:
+                ink = theme.token_color("ink" if self.isEnabled() else "muted")
+            painter.setPen(ink)
+
+            icon_space = FLAT_SELECTOR_ICON + FLAT_SELECTOR_ICON_GAP if self._icon else 0
+            arrow_space = 0 if (suffix or hide_arrow) else FLAT_SELECTOR_ARROW
+            if flat:
+                # 先在可用的文字宽度里做省略，再把「图标 + 文字」这个整体
+                # 放进胶囊中央。短标签（如「均匀」）不会再被挤到左边。
+                available = self.width() - FLAT_SELECTOR_PAD * 2 - icon_space - arrow_space
+                text = elide(self.text(), label_font, available)
+                shown = metrics.horizontalAdvance(text)
+                if suffix:
+                    if self._icon:
+                        group = icon_space + shown
+                        icon_left = max(FLAT_SELECTOR_PAD, round((self.width() - group) / 2))
+                        text_left = icon_left + icon_space
+                    else:
+                        icon_left = text_left = max(FLAT_SELECTOR_PAD, round((self.width() - shown) / 2))
+                    text_width = self.width() - text_left
+                elif hide_arrow:
+                    group = icon_space + shown
+                    icon_left = max(FLAT_SELECTOR_PAD, round((self.width() - group) / 2))
+                    text_left = icon_left + icon_space
+                    text_width = self.width() - text_left
+                else:
+                    icon_left = text_left = FLAT_SELECTOR_PAD
+                    text_width = self.width() - text_left - FLAT_SELECTOR_PAD - arrow_space
+            else:
+                left = 4 if suffix else 6
+                icon_left = left
+                if self._icon:
+                    left += 22
+                trailing = 4 if suffix else 6 if hide_arrow else 22
+                text_left = left
+                text_width = self.width() - left - trailing
+                text = elide(self.text(), label_font, text_width)
             if self._icon:
-                painter.drawPixmap(left, (self.height()-16)//2,
-                                   permission_icon(self._icon, theme.accent() if accent else typography.MUTED, 16,
-                                                   dpr=self.devicePixelRatioF()))
-                left += 22
-            elif self.property("modelSelector"):
-                bolt = QPainterPath()
-                center = self.height()/2
-                bolt.moveTo(left+9, center-6)
-                bolt.lineTo(left+3, center+1)
-                bolt.lineTo(left+8, center+1)
-                bolt.lineTo(left+6, center+7)
-                bolt.lineTo(left+14, center-1)
-                bolt.lineTo(left+9, center-1)
-                bolt.closeSubpath()
-                painter.fillPath(bolt, theme.color(typography.INK if self.isEnabled() else typography.MUTED))
-                left += 22
-            painter.setFont(text_font(14))
-            painter.setPen(theme.color(theme.accent() if accent else typography.INK if self.isEnabled() else typography.MUTED))
-            trailing = 6 if self.property("hideArrow") else 24
-            text = painter.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, self.width()-left-trailing)
-            painter.drawText(QRectF(left, 0, self.width()-left-trailing, self.height()), Qt.AlignmentFlag.AlignVCenter, text)
-            if self.property("hideArrow"):
+                painter.drawPixmap(icon_left, (self.height() - FLAT_SELECTOR_ICON) // 2,
+                                   permission_icon(self._icon,
+                                                   theme.accent() if accent else theme.token("muted"),
+                                                   FLAT_SELECTOR_ICON, dpr=self.devicePixelRatioF()))
+            painter.drawText(QRectF(text_left, 0, max(1, text_width), self.height()),
+                             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+            if suffix or hide_arrow:
                 return
-            painter.setPen(QPen(theme.color(typography.MUTED), 1.1))
-            x, y = self.width()-15, self.height()/2
-            painter.translate(x, y)
-            painter.rotate(self._arrow_angle)
-            painter.translate(-x, -y)
-            painter.drawLine(QPointF(x-3, y-1.5), QPointF(x, y+1.5))
-            painter.drawLine(QPointF(x, y+1.5), QPointF(x+3, y-1.5))
+            x = self.width() - FLAT_SELECTOR_PAD - 5 if flat else self.width() - 13
+            y = self.height() / 2
+            from ..desktop_ui import draw_chevron
+
+            draw_chevron(painter, QPointF(x, y), size=3.2,
+                         color=theme.token_color("faint"), direction="down",
+                         angle=self._chevron.angle)
 
     def showPopup(self):
         if not self.isEnabled() or not self.items:

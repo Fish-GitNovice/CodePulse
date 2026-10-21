@@ -20,6 +20,9 @@ BUILTIN_TOOLS: tuple[str, ...] = (
     "bash",
     "glob",
     "grep",
+    "web_search",
+    "web_fetch",
+    "get_weather",
 )
 
 # 工具名 -> (展示名, 分类标签)。分类标签用于工具行右侧的小字。
@@ -33,6 +36,9 @@ TOOL_VOCABULARY: dict[str, tuple[str, str]] = {
     "bash": ("运行命令", "Shell"),
     "glob": ("查找文件", "搜索"),
     "grep": ("搜索内容", "搜索"),
+    "web_search": ("网页搜索", "联网"),
+    "web_fetch": ("读取网页", "网页"),
+    "get_weather": ("查询天气", "天气"),
     "TeamCreate": ("创建团队", "协作"),
     "TeamDelete": ("结束团队", "协作"),
     "ListTeams": ("查看团队", "协作"),

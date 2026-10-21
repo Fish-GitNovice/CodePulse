@@ -156,6 +156,9 @@ TOOL_ICONS = {
     "bash": "❯",
     "glob": "▸",
     "grep": "⌕",
+    "web_search": "◎",
+    "web_fetch": "↗",
+    "get_weather": "☀",
 }
 
 
@@ -502,7 +505,7 @@ def model_menu_view(menu, rows: int = MODEL_MENU_ROWS) -> Panel:
 
     版式对齐设计稿：整块圆角面板（与输入框同一种描边），首行是命令与关闭提示，
     第二行是搜索框，列表每条两行——模型名 + 右侧状态（``✓ 当前使用``），
-    下面一行是 provider · 协议 · 端点。选中行铺一层浅底，光标不再只靠颜色区分。
+    下面一行是协议 · 端点。选中行铺一层浅底，光标不再只靠颜色区分。
     """
     table = Table.grid(expand=True, padding=0)
     # 每条只占两行：副标题里的端点可能很长，用省略号截断而不是折行——
@@ -534,7 +537,7 @@ def model_menu_view(menu, rows: int = MODEL_MENU_ROWS) -> Panel:
         title = Text()
         title.append("❯ " if selected else "  ", style=f"bold {ACCENT}" if selected else FAINT)
         title.append(entry.model, style=f"bold {ACCENT}" if selected else f"bold {TEXT}")
-        subtitle = Text(f"  {entry.name} · {entry.protocol} · {entry.endpoint}",
+        subtitle = Text(f"  {entry.protocol} · {entry.endpoint}",
                         style=DIM if selected else FAINT)
         badge = (
             Text("✓ 当前使用", style=f"bold {GREEN}")
@@ -552,10 +555,10 @@ def model_menu_view(menu, rows: int = MODEL_MENU_ROWS) -> Panel:
     return Panel(table, box=box.ROUNDED, border_style=LINE, padding=(0, 1), expand=True)
 
 
-def model_switch_block(name: str, model: str, cleared: bool = False) -> Text:
-    """切换模型的回执：绿勾 + provider · 模型，并说明后续对话的影响。"""
+def model_switch_block(model: str, cleared: bool = False) -> Text:
+    """切换模型的回执：绿勾 + 模型名，并说明后续对话的影响。"""
     tail = "，已开启新会话。\n" if cleared else "，后续对话将使用该模型。\n"
-    return Text.assemble(("✓ ", GREEN), ("已切换到 ", DIM), (f"{name} · {model}", f"bold {TEXT}"), (tail, DIM))
+    return Text.assemble(("✓ ", GREEN), ("已切换到 ", DIM), (model, f"bold {TEXT}"), (tail, DIM))
 
 
 def turn_change_block(files) -> Text:
@@ -586,6 +589,12 @@ def tool_summary(name: str, arguments: dict) -> str:
     """工具行的参数摘要：bash 取命令、搜索取模式、其余取路径。"""
     if name == "bash":
         value = arguments.get("command", "")
+    elif name == "web_search":
+        value = arguments.get("query", "")
+    elif name == "web_fetch":
+        value = arguments.get("url", "")
+    elif name == "get_weather":
+        value = " ".join(str(arguments.get(key, "")) for key in ("province", "city")).strip()
     elif name in {"glob", "grep"}:
         value = arguments.get("pattern", "")
     else:

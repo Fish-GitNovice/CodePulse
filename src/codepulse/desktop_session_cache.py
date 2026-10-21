@@ -42,6 +42,7 @@ class SessionState:
     token_anchor: tuple = (None, 0)
     cursor: tuple = (0, 0)
     checkpoint: tuple | None = None
+    activity_disclosures: tuple = ()
 
 
 @dataclass

@@ -6,6 +6,7 @@ from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontInfo, QImage, QPain
 from PySide6.QtWidgets import QApplication
 
 from codepulse import desktop_typography as typography
+from codepulse.font_catalog import BUNDLED_FAMILY, FONT_FAMILY
 
 
 @pytest.fixture(scope="module")
@@ -17,16 +18,74 @@ def qapp():
 
 def test_bundled_medium_and_bold_resolve_without_system_install(qapp):
     families = typography.load_bundled_fonts()
-    assert typography.FONT_FAMILY in families
-    assert set(QFontDatabase.styles(typography.FONT_FAMILY)) >= {"Medium", "Bold"}
-    font = typography.text_font()
+    assert BUNDLED_FAMILY in families
+    assert set(QFontDatabase.styles(BUNDLED_FAMILY)) >= {"Medium", "Bold"}
+    font = typography.text_font(family=BUNDLED_FAMILY)
     info = QFontInfo(font)
-    assert info.family() == typography.FONT_FAMILY and info.styleName() == "Medium"
+    assert info.family() == BUNDLED_FAMILY and info.styleName() == "Medium"
     font.setWeight(QFont.Weight.Bold)
     assert QFontInfo(font).styleName() == "Bold"
     raw = QRawFont.fromFont(font)
-    assert all(raw.supportsCharacter(ord(character)) for character in "新聊天项目最近取消选择输入框CodePulse0123")
+    assert all(raw.supportsCharacter(ord(character)) for character in "新任务项目最近取消选择输入框CodePulse0123")
     assert typography.load_bundled_fonts() == families
+
+
+def test_default_reading_face_uses_clear_native_sans(qapp):
+    from codepulse.desktop_ui import UI_STACK, ui_font
+
+    assert FONT_FAMILY == UI_STACK[0] == "Noto Sans SC"
+    assert typography.text_font(14).families()[0] == FONT_FAMILY
+    assert ui_font(14).families()[0] == FONT_FAMILY
+    if FONT_FAMILY in QFontDatabase.families():
+        assert QFontInfo(typography.text_font(14)).family() == FONT_FAMILY
+        assert QFontInfo(typography.emphasis_font(14)).styleName() == "Bold"
+
+
+@pytest.mark.parametrize('ratio', [1., 1.25, 1.5])
+def test_selected_weight_actually_paints_more_ink_instead_of_thin(qapp, ratio):
+    from codepulse.desktop_ui import ui_font
+
+    if FONT_FAMILY not in QFontDatabase.families():
+        pytest.skip('Reference family is not installed on this host')
+    ink = []
+    for weight in (400, 500, 600, 700):
+        font = ui_font(14, weight, tracking=0)
+        assert font.styleName()
+        image = QImage(round(500*ratio), round(44*ratio), QImage.Format.Format_ARGB32_Premultiplied)
+        image.setDevicePixelRatio(ratio)
+        image.fill(Qt.GlobalColor.transparent)
+        with QPainter(image) as painter:
+            painter.setFont(font)
+            painter.setPen(QColor('black'))
+            painter.drawText(5, 0, 490, 44, Qt.AlignmentFlag.AlignVCenter,
+                             'deepseek-r1-distill-llama-70b 15 选择模型')
+        ink.append(sum(image.pixelColor(x, y).alpha()
+                       for y in range(image.height()) for x in range(image.width())))
+    assert ink[1] > ink[0] * 1.05
+    assert ink[2] >= ink[1] and ink[3] >= ink[2]
+
+
+def test_desktop_styles_only_request_real_native_weights(qapp):
+    import ast
+    import re
+    from pathlib import Path
+
+    if FONT_FAMILY not in QFontDatabase.families():
+        pytest.skip('Reference family is not installed on this host')
+    weights = {int(QFontDatabase.weight(FONT_FAMILY, style))
+               for style in QFontDatabase.styles(FONT_FAMILY)}
+    source = Path(typography.__file__).parent
+    files = [*source.glob('desktop*.py'), *source.joinpath('glass').glob('*.py')]
+    unsupported = []
+    for path in files:
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        docs = {id(node.value) for node in ast.walk(tree)
+                if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs:
+                unsupported.extend((path.name, value) for value in re.findall(r'font-weight\s*:\s*(\d+)', node.value)
+                                   if int(value) not in weights)
+    assert not unsupported, f'CSS weights can resolve to thin variable faces: {unsupported}'
 
 
 @pytest.mark.parametrize("ratio", [1., 1.25, 1.5, 2.])

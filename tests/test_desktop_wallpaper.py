@@ -62,7 +62,13 @@ def test_preview_wheel_drag_and_resize_keep_the_framing(qapp):
     canvas.close()
 
 
-def test_canceling_crop_editor_does_not_replace_the_wallpaper(qapp, monkeypatch, tmp_path):
+def test_choosing_a_picture_applies_at_once_and_cancel_keeps_framing(qapp, monkeypatch, tmp_path):
+    """选图即生效；裁切编辑器里按取消只丢掉这次的裁切变换。
+
+    设置项改成"即改即存"之后，`choose_background()` 选完文件就提交了，编辑器只负责
+    调整裁切。所以"取消后壁纸还是原来那张"这条老契约不成立——它守的是"取消 = 整页
+    回滚"，而那一步已经不存在了。现在守的是：图立刻换掉，但取消不能顺手改掉裁切参数。
+    """
     from codepulse import desktop_glass, desktop_panels
     from PySide6.QtWidgets import QPushButton
     from types import SimpleNamespace
@@ -76,12 +82,16 @@ def test_canceling_crop_editor_does_not_replace_the_wallpaper(qapp, monkeypatch,
     monkeypatch.setattr(desktop_panels.QFileDialog, "getOpenFileName", lambda *_: (str(path), ""))
     monkeypatch.setattr(desktop_panels.WallpaperEditor, "exec", lambda _: desktop_panels.QDialog.DialogCode.Rejected)
     window = desktop_glass.SilverDesktopApp(tmp_path)
-    original = window.background_image_path
-    window._open_settings_now()
-    button = next(b for b in window._settings_dialog.findChildren(QPushButton) if b.text() == "选择图片")
-    button.click()
-    assert window._settings_builder.result_background() == original
-    window._settings_dialog.reject()
+    framing = (window.background_zoom, window.background_focus_x, window.background_focus_y)
+    # 简化版设置页已不再放壁纸选择入口（见 test_settings_simplified），这里直接驱动
+    # 选图服务：契约守的是"选完即生效 + 取消裁切编辑器不动裁切参数"，与入口无关。
+    window._apply_background_selection(str(path))
+    # 选中的图片会被复制进 `desktop-backgrounds/`（改名成内容哈希），所以比像素而不是比路径。
+    assert window._background_pixmap.toImage().pixelColor(0, 0) == QColor("blue"), \
+        "选完图应当立刻生效"
+    assert "desktop-backgrounds" in window.background_image_path
+    assert (window.background_zoom, window.background_focus_x, window.background_focus_y) == framing, \
+        "取消裁切编辑器不能改动裁切参数"
     window.close()
 
 

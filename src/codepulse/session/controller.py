@@ -123,7 +123,7 @@ class SessionController:
     def create_empty(self):
         """Materialize an explicit new chat using this binding's unique identity."""
         if self.running or self.conversation.history:
-            raise RuntimeError("只能为未开始的新聊天创建空会话")
+            raise RuntimeError("只能为未开始的新任务创建空会话")
         if self.session_id is None:
             identity = self.runtime.session_id
             while (sessions.get_session_file_path(self.project, identity).exists()

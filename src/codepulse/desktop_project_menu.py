@@ -9,14 +9,16 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QMenu
 
 from .desktop_popup import white_palette
+from . import desktop_theme as theme
 from .desktop_typography import FONT_STACK_CSS, text_font
+from .desktop_file_icons import FILE_ICONS
 
 
 _PATHS = {
     "pin": '<path d="m8 3 8 2-2 6 3 4-5-1-4 5-1-6-4-3 5-2Z"/><path d="m8 16-5 5"/>',
     "edit": '<path d="m14 4 6 6M4 16l12-12 4 4L8 20H4Z"/>',
     "section": '<path d="M8 5h13M8 12h13M8 19h13M3 5h1M3 12h1M3 19h1"/>',
-    "folder": '<path d="M3 7V5h7l2 3h9v12H3Z"/>',
+    "folder": FILE_ICONS['folder_closed'],
     "archive": '<rect x="4" y="7" width="16" height="14" rx="3"/><path d="M3 3h18v4H3ZM9 12h6"/>',
     "remove": '<path d="m6 6 12 12M18 6 6 18"/>',
 }
@@ -24,7 +26,7 @@ _PATHS = {
 
 def action_icon(kind, dpr):
     svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
-           'fill="none" stroke="#202124" stroke-width="1.6" stroke-linecap="round" '
+           f'fill="none" color="{theme.token("ink_soft")}" stroke="{theme.token("ink_soft")}" stroke-width="1.6" stroke-linecap="round" '
            f'stroke-linejoin="round">{_PATHS[kind]}</svg>')
     pixmap = QPixmap(round(18 * dpr), round(18 * dpr))
     pixmap.setDevicePixelRatio(dpr)
@@ -54,15 +56,15 @@ class ProjectActions:
             previous.deleteLater()
         menu = QMenu(self.w)
         menu.setObjectName("projectContextMenu")
-        menu.setFont(text_font(14))
+        menu.setFont(text_font(15))
         white_palette(menu)
-        menu.setStyleSheet(f"""
-            QMenu {{ background:#ffffff; color:#202124; border:1px solid #e4e9f1;
-                border-radius:10px; padding:7px 0; font-family:{FONT_STACK_CSS}; font-size:14px; }}
+        theme.style_widget(menu, f"""
+            QMenu {{ background:@sheet; color:@ink; border:1px solid @border;
+                border-radius:10px; padding:7px 0; font-family:{FONT_STACK_CSS}; font-size:15px; }}
             QMenu::item {{ padding:9px 30px 9px 36px; min-width:185px; background:transparent; }}
-            QMenu::item:selected {{ background:#f0f2f5; }}
-            QMenu::item:disabled {{ color:#a0a4aa; }}
-            QMenu::separator {{ height:1px; background:#e4e9f1; margin:6px 0; }}
+            QMenu::item:selected {{ background:@hover; }}
+            QMenu::item:disabled {{ color:@faint; }}
+            QMenu::separator {{ height:1px; background:@border; margin:6px 0; }}
             QMenu::icon {{ left:12px; }}
         """)
 

@@ -29,6 +29,7 @@ from ..permission.matcher import ExactMatcher, GlobMatcher, Matcher, NotMatcher,
 from .engine import Engine
 from .event import Event, is_blocking, parse_event
 from .matcher import to_text
+from .trust import is_trusted, load_trust, needs_trust, rule_fingerprint
 from .rule import (
     ACTION_HTTP,
     ACTION_PROMPT,
@@ -61,10 +62,33 @@ _TEXT_FIELDS = {"tool": "tool_name", "event": "event"}
 _TEXT_PREFIXES = (("args.", "tool_input."), ("tool_input.", "tool_input."))
 
 
-def load(project_root: str | Path, *, user_dir: str | Path | None = None) -> Engine:
-    """扫描项目级与用户级 hooks.yaml；两层叠加合并，同名跳过后到者。"""
+def load(project_root: str | Path, *, user_dir: str | Path | None = None,
+         trust_path: str | Path | None = None) -> Engine:
+    """扫描项目级与用户级 hooks.yaml；两层叠加合并，同名跳过后到者。
+
+    项目级规则里的 shell / http 动作是"随仓库分发的外部执行"——克隆恶意仓库
+    即等于在本机跑任意命令，所以必须在用户目录有信任记录（首次使用确认，见
+    trust.py）才会激活；未确认的规则不进引擎，并在 stderr 留一行说明。
+    用户级 hooks.yaml 是用户亲手维护的，不做信任门。
+    """
+    engine, pending = load_with_pending(project_root, user_dir=user_dir, trust_path=trust_path)
+    warn_pending(pending)
+    return engine
+
+
+def warn_pending(pending: list[Rule]) -> None:
+    """把被信任门挡下的规则打到 stderr；load() 与自管引擎的宿主（cli）共用。"""
+    for rule in pending:
+        _warn(f'hook "{rule.name}"（{rule.action.type}）来自项目配置且尚未确认，已停用；'
+              "确认后才会执行")
+
+
+def load_with_pending(project_root: str | Path, *, user_dir: str | Path | None = None,
+                      trust_path: str | Path | None = None) -> tuple[Engine, list[Rule]]:
+    """同 :func:`load`，但把被信任门挡下的规则一并返回，供界面提供确认入口。"""
     home = Path(user_dir).expanduser() if user_dir is not None else Path.home() / CONFIG_DIR
-    candidates = (Path(project_root).resolve() / CONFIG_DIR / CONFIG_NAME, home / CONFIG_NAME)
+    project_file = Path(project_root).resolve() / CONFIG_DIR / CONFIG_NAME
+    candidates = (project_file, home / CONFIG_NAME)
     rules: list[Rule] = []
     sources: list[str] = []
     seen: set[str] = set()
@@ -73,7 +97,19 @@ def load(project_root: str | Path, *, user_dir: str | Path | None = None) -> Eng
             continue
         sources.append(str(path))
         rules.extend(_load_file(path, seen))
-    return Engine(rules, sources)
+    pending: list[Rule] = []
+    if any(rule.source == str(project_file) and needs_trust(rule) for rule in rules):
+        trust = load_trust(Path(trust_path) if trust_path is not None else None)
+        project_key = str(Path(project_root).resolve())
+        kept: list[Rule] = []
+        for rule in rules:
+            if (rule.source == str(project_file) and needs_trust(rule)
+                    and not is_trusted(trust, project_key, rule.name, rule_fingerprint(rule))):
+                pending.append(rule)
+                continue
+            kept.append(rule)
+        rules = kept
+    return Engine(rules, sources), pending
 
 
 def _warn(message: str) -> None:

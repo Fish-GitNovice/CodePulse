@@ -81,6 +81,9 @@ class RecordingUI:
     def list_active_skills(self): return []
     def hook_summaries(self): return []
     def hook_sources(self): return []
+    # 信任门：项目级 shell / http hooks 在确认前不进引擎（hook/trust.py）。
+    def pending_hook_rules(self): return []
+    def allow_hook(self, name): return None
     def list_agents(self): return []
     def task_summaries(self): return []
     async def cancel_task(self, task_id): return False

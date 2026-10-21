@@ -6,12 +6,13 @@ import sys
 from ctypes import wintypes
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QPoint, QRectF, Qt
-from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QByteArray, QPoint, QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QLabel, QWidget
 
 from .. import desktop_theme as theme
+from ..desktop_scrim import MAIN_PANEL_TINT, MAIN_PANEL_VEIL_ALPHAS
 from ..desktop_typography import FONT_STACK_CSS
 
 # 资源目录：glass 是 codepulse 的子包，assets 仍在包根。
@@ -50,65 +51,97 @@ def permission_icon(name: str, color: str, size: int = 18, dpr: float = 1.0) -> 
     return pixmap
 
 STYLE = """
-QWidget { background: transparent; color: #202124; font-family: __FONT__; font-size: 14px; font-weight: 500; }
-QLabel { border: none; }
+QWidget { background: transparent; color: @ink; font-family: __UI_FONT__; font-size:15px; font-weight: 500; }
+QLabel { border: none; background: transparent; }
+QFrame#appRail { background: transparent; border-top: 1px solid @border; }
+QPushButton#railBrand {
+    background: @accent; color: @accent_ink; border: none; border-radius: 7px;
+    font-size:11px; font-weight: 700; letter-spacing: .5px;
+}
+QPushButton#railBrand:hover { background: @accent_strong; }
 QFrame#sidebar { background: transparent; border: none; }
 QFrame#composer { background: transparent; border: none; }
-QLabel#brand { font-size: 19px; font-weight: 650; color: #243950; }
-QLabel#agentBadge, QLabel#badge { color: #47637c; background: rgba(244, 250, 255, 211); border: 1px solid rgba(255,255,255,225); border-radius: 7px; padding: 3px 7px; font-size: 12px; }
-QLabel#hero { font-size: 31px; font-weight: 550; color: #17364f; letter-spacing: 4px; }
-QLabel#muted { color: #626970; font-size: 14px; }
-QLabel#sideHeading { color: #38454f; font-size: 14px; font-weight: 500; }
-QPlainTextEdit#promptInput { font-size: 14px; color: #202124; }
-QLabel#composerKicker { color: #526b82; font-size: 12px; font-weight: 600; }
-QLabel#modeBadge { color: #2d5277; background: rgba(226,240,255,222); border: 1px solid rgba(145,184,224,165); border-radius: 11px; padding: 5px 10px; font-size: 12px; }
-QPushButton { background: rgba(255,255,255,48); border: 1px solid rgba(255,255,255,0); border-radius: 10px; padding: 8px 13px; }
-QPushButton:hover { background: rgba(255,255,255,120); border-color: rgba(255,255,255,180); }
-QPushButton:pressed { background: rgba(221,227,233,140); }
-QPushButton:focus { border-color: #aeb8c5; }
-QPushButton#newChat { background: rgba(255,255,255,75); border-color: rgba(255,255,255,200); border-radius: 12px; }
+QPushButton#shellDestination { border:0; border-radius:4px; color:@muted; padding:6px 16px; font-size:14px; }
+QPushButton#shellDestination:checked { background:@selected; color:@ink; }
+QPushButton#shellDestination:focus { background:@hover; }
+QWidget#conversationHeader { border:0; }
+QPushButton#aetherPrimary { background:@accent; color:@accent_ink; border:0; border-radius:9px; padding:9px 16px; }
+QPushButton#aetherPrimary:hover { background:@accent_strong; }
+QLabel#brand {
+    font-size:20px; font-weight: 700; color: @ink; letter-spacing: 0.1px;
+}
+/* 空会话的问候语：压在输入卡上方，居中显示。
+   负字距收掉 CJK 自带的左右边距（26px 下每字约 2px 空隙），只收半像素。
+   字重用 Medium(500)：字族只有 Regular/DemiLight/Medium/Bold/Black 五档，
+   600 会被 Qt 归到 Bold，26px 下明显偏重。 */
+QLabel#hero { color: @ink; font-size:26px; font-weight: 500; letter-spacing: -0.5px; }
+QLabel#sidebarTitle { color: @ink_soft; font-size:13px; font-weight: 700; }
+QLabel#badge {
+    color: @muted; background: @sheet_alt; border: 1px solid @border;
+    border-radius: 5px; padding: 3px 8px; font-size:13px;
+}
+QLabel#muted { color: @muted; font-size:14px; }
+QLabel#sideHeading {
+    color: @muted; font-size:12px; font-weight: 500; letter-spacing: 0.3px;
+}
+QPlainTextEdit#promptInput { font-size:15px; color: #202124; }
+QLabel#composerKicker { color: @faint; font-size:12px; font-weight: 700; }
+QLabel#navigationEmpty { color: @muted; font-size:13px; padding: 24px 6px; }
+QLabel#modeBadge {
+    color: @accent; background: @accent_soft; border: 1px solid transparent;
+    border-radius: 4px; padding: 4px 8px; font-size:12px; font-weight: 700;
+    font-family: 'Cascadia Mono', 'Consolas'; letter-spacing: .5px;
+}
+QPushButton { background: transparent; border: 1px solid transparent; border-radius: 8px; padding: 6px 10px; color: @ink; }
+QPushButton:hover { background: @hover; }
+QPushButton:pressed { background: @selected; }
+QPushButton:focus { background: @hover; }
+QPushButton#newChat { background: @ink; color: @canvas; border: none; border-radius: 8px; }
 QPushButton#projectButton { background: transparent; font-weight: 500; padding: 0; text-align: left; }
 QPushButton#projectButton[projectActive="true"] { font-weight: 700; }
-QPushButton#addAttachment { background: rgba(238,242,246,130); border-radius: 19px; padding: 0; font-size: 25px; }
+QPushButton#addAttachment { background: @field; border-radius: 17px; padding: 0; font-size: 25px; }
 QPushButton#attachmentRemove { background: transparent; border: none; padding: 0; font-size: 17px; }
-QPushButton#send { background: rgba(117,132,150,185); border: 1px solid rgba(255,255,255,125); color: white; border-radius: 19px; font-size: 23px; padding: 0; }
-QPushButton#send:hover { background: rgba(100,118,139,225); }
-QPushButton#send:disabled { background: rgba(159,172,188,100); color: rgba(255,255,255,225); }
-QPushButton#windowButton { border: none; border-radius: 8px; padding: 0; color: #4c5560; font-size: 18px; }
-QPushButton#closeButton { border: none; border-radius: 8px; padding: 0; color: #4c5560; font-size: 20px; }
-QPushButton#closeButton:hover { color: white; background: rgba(204,85,95,190); }
-QPushButton#topBarTool { background: transparent; border: none; border-radius: 8px; padding: 0; }
-QPushButton#topBarTool:hover { background: #eceef1; }
-QPushButton#topBarPill { background: transparent; border: 1px solid #adb5bf; border-radius: 15px; padding: 0 13px; color: #23272c; font-size: 13px; font-weight: 600; }
-QPushButton#topBarPill:hover { background: #f0f2f4; }
-QPushButton#topBarCircle { background: transparent; border: 1px solid #adb5bf; border-radius: 15px; padding: 0; }
-QPushButton#topBarCircle:hover { background: #f0f2f4; }
-QPushButton#windowButton:hover { background: #eceef1; }
-QPushButton#sparkBadge { background: #fbe7f0; border: none; border-radius: 15px; padding: 0 13px; color: #2568dd; font-size: 13px; font-weight: 600; }
-QLabel#crumbProject { color: #1f1f1f; font-size: 14px; font-weight: 600; }
-QLabel#crumbTitle { color: #333b44; font-size: 14px; }
-QLabel#crumbSep { color: #b0b4b9; font-size: 12px; }
-QLabel#crumbDot { color: #4b525a; font-size: 8px; }
-QListWidget, QTextBrowser, QPlainTextEdit { background: transparent; border: none; selection-background-color: rgba(206,216,229,155); selection-color: #303941; outline: none; }
-QListWidget#sessionList { font-size: 14px; padding: 0; }
-QListWidget#sessionList::item { height: 30px; padding: 3px 5px; margin: 1px 0; border: none; border-radius: 7px; }
-QListWidget#sessionList::item:hover { background: rgba(220,225,231,105); }
-QListWidget#sessionList::item:selected { background: rgba(220,225,231,160); border: none; color: #202124; }
-QListWidget::item { padding: 5px 10px; margin: 2px 0; border: 1px solid transparent; border-left: 3px solid transparent; border-radius: 9px; }
-QListWidget::item:hover { background: rgba(248,252,255,175); }
-QListWidget::item:selected { background: rgba(214,232,251,232); border: 1px solid rgba(151,187,225,180); border-left: 3px solid #438bd8; color: #173b5e; }
-QScrollBar:vertical { background: transparent; width: 10px; margin: 13px 0; }
-QScrollBar::handle:vertical { background: rgba(126,143,160,95); border-radius: 3px; min-height: 25px; margin: 0 2px; }
-QScrollBar::handle:vertical:hover { background: rgba(126,143,160,140); }
-QScrollBar::sub-line:vertical { background: transparent; border: none; height: 13px; subcontrol-origin: margin; subcontrol-position: top; }
-QScrollBar::add-line:vertical { background: transparent; border: none; height: 13px; subcontrol-origin: margin; subcontrol-position: bottom; }
-QScrollBar::up-arrow:vertical { image: url("__ASSETS__/scroll-up.svg"); width: 8px; height: 6px; }
-QScrollBar::down-arrow:vertical { image: url("__ASSETS__/scroll-down.svg"); width: 8px; height: 6px; }
+QPushButton#send { background: @accent; border: 1px solid @accent; color: #ffffff; border-radius: 17px; font-size: 23px; padding: 0; }
+QPushButton#send:hover { background: @accent_strong; }
+QPushButton#send:disabled { background: @border; border-color: @border; color: rgba(255,255,255,220); }
+QPushButton#windowButton { border: none; border-radius: 6px; padding: 0; color: @muted; font-size: 17px; }
+QPushButton#closeButton { border: none; border-radius: 6px; padding: 0; color: @muted; font-size:20px; }
+QPushButton#closeButton:hover { color: white; background: @danger; }
+QPushButton#topBarTool { background: transparent; border: none; border-radius: 6px; padding: 0; color: @muted; }
+QPushButton#topBarTool:hover { background: @hover; color: @ink; }
+QPushButton#topBarPill { background: transparent; border: 1px solid @border_strong; border-radius: 14px; padding: 0 13px; color: @ink; font-size:13px; font-weight: 700; }
+QPushButton#topBarPill:hover { background: @hover; }
+QPushButton#topBarCircle { background: transparent; border: 1px solid @border_strong; border-radius: 14px; padding: 0; }
+QPushButton#topBarCircle:hover { background: @hover; }
+QPushButton#windowButton:hover { background: @hover; color: @ink; }
+QPushButton#sparkBadge { background: @accent_soft; border: none; border-radius: 14px; padding: 0 13px; color: @accent; font-size:13px; font-weight: 700; }
+QLabel#crumbProject { color: @ink; font-size:15px; font-weight: 700; }
+QLabel#crumbTitle { color: @ink; font-size:16px; font-weight:500; }
+QLabel#crumbSep { color: @faint; font-size:12px; }
+QLabel#crumbDot { color: @muted; font-size: 8px; }
+QListWidget, QTextBrowser, QPlainTextEdit {
+    background: transparent; border: none; selection-background-color: @selected;
+    selection-color: @ink; outline: none;
+}
+QListWidget#sessionList { font-size:15px; padding: 0; }
+QListWidget#sessionList::item { height: 30px; padding: 3px 5px; margin: 1px 0; border: none; border-radius: 6px; }
+QListWidget#sessionList::item:hover { background: @hover; }
+QListWidget#sessionList::item:selected { background: @selected; border: none; color: @ink; }
+QListWidget::item { padding: 5px 10px; margin: 2px 0; border: 1px solid transparent; border-radius: 6px; }
+QListWidget::item:hover { background: @hover; }
+QListWidget::item:selected { background: @selected; border: 1px solid transparent; color: @ink; }
+QScrollBar:vertical { background: transparent; width: 10px; margin: 8px 0; }
+QScrollBar::handle:vertical { background: @border_strong; border-radius: 2px; min-height: 28px; margin: 0 3px; }
+QScrollBar::handle:vertical:hover { background: @muted; }
+QScrollBar::sub-line:vertical { background: transparent; border: none; height: 0; }
+QScrollBar::add-line:vertical { background: transparent; border: none; height: 0; }
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
 """
 STYLE = STYLE.replace("__ASSETS__", ASSETS_DIR.as_posix())
-# 字族只有一个来源（desktop_typography.FONT_STACK），别在样式表里另写一份。
-STYLE = STYLE.replace("__FONT__", FONT_STACK_CSS)
+# 字族只有一个来源；界面字体走 desktop_ui 的 UI 栈。
+from ..desktop_ui import font_css as _ui_font_css  # noqa: E402
+
+STYLE = STYLE.replace("__FONT__", FONT_STACK_CSS).replace("__UI_FONT__", _ui_font_css())
 
 
 def acrylic_tint() -> int:
@@ -195,70 +228,161 @@ def label(text: str, name="", *, font_size=None) -> QLabel:
     return item
 
 
+class OutlineLabel(QLabel):
+    """展示级大字号文本：按字形轮廓填充，绕开 ClearType 的次像素彩边。
+
+    Windows 的 DirectWrite 对 `drawText` 一律走次像素（ClearType）渲染，笔画
+    边缘是 R/G/B 三段分开着色的——26px 的中文一眼就是蓝橙描边，像没对上焦。
+    Qt 6.12 里 `QFont.NoSubpixelAntialias` 对它不生效：同一段文字用「无策略 /
+    仅 NoSubpixelAntialias / 项目的 TEXT_STRATEGY」各渲一遍，带彩边的墨迹像素
+    都是 70%，只有 `NoAntialias` 会变（变全锯齿）。所以靠字体策略救不回来。
+
+    轮廓填充走普通灰阶抗锯齿，代价是没有 hinting（不做整像素对齐），所以只给
+    20px 以上的展示文本用；正文继续交给 QLabel 自己的排版，那里 hinting 比
+    灰阶抗锯齿更重要。
+
+    样式照旧走样式表（`font-size` / `font-weight` / `letter-spacing` / `color`）：
+    字号字距字重进 `self.font()`，颜色进 palette，本类只负责画。两条约定：
+
+    - **字距**：`QPainterPath.addText` 不吃 `QFont` 的 letter-spacing（整串画下来
+      间距照旧），所以设了字距就按 `QFontMetricsF.horizontalAdvance` 逐字排。
+    - **加粗**：字族最粗只有 Bold(700)，`font-weight: 800/900` 在路径填充下没有
+      合成粗体可用，这里按请求字重给轮廓补一圈同色描边，越粗描得越多。
+    """
+
+    # 700 以上每高一档补多少（按字号的比例）：800 → 0.019em，900 → 0.031em。
+    _STROKE_EM = {800: .019, 900: .031}
+
+    def _text_path(self, font, text):
+        spacing = font.letterSpacing()
+        plain = spacing == 0 or (
+            font.letterSpacingType() == QFont.SpacingType.PercentageSpacing and spacing == 100)
+        path = QPainterPath()
+        if plain:
+            path.addText(QPointF(0, 0), font, text)
+            return path
+        # metrics 里的 advance 已经含字距，直接拿来做步进即可。
+        metrics = QFontMetricsF(font)
+        x = 0.0
+        for char in text:
+            path.addText(QPointF(x, 0), font, char)
+            x += metrics.horizontalAdvance(char)
+        return path
+
+    def _stroke_width(self, font):
+        weight = font.weight()
+        ratio = self._STROKE_EM.get(800 if weight < 900 else 900, 0.0)
+        if not ratio:
+            return 0.0
+        em = font.pixelSize() if font.pixelSize() > 0 else QFontMetricsF(font).height()
+        return em * ratio
+
+    def paintEvent(self, event):
+        text = self.text()
+        if not text:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        font = self.font()
+        path = self._text_path(font, text)
+        stroke = self._stroke_width(font)
+        # 描边向外扩，居中时要把它算进墨迹宽度，否则加粗后整体会偏左。
+        ink = path.boundingRect().adjusted(-stroke / 2, 0, stroke / 2, 0)
+        metrics = QFontMetricsF(font)
+        # 横向按字形实际宽度对齐（含左 bearing），纵向按 ascent/descent 居中，
+        # 与 QLabel 自己排版时的视觉重心一致。
+        align = self.alignment()
+        if align & Qt.AlignmentFlag.AlignRight:
+            x = self.width() - ink.width() - ink.left()
+        elif align & Qt.AlignmentFlag.AlignHCenter:
+            x = (self.width() - ink.width()) / 2 - ink.left()
+        else:
+            x = -ink.left()
+        baseline = (self.height() - (metrics.ascent() + metrics.descent())) / 2 + metrics.ascent()
+        painter.translate(x, baseline)
+        color = self.palette().color(self.foregroundRole())
+        painter.fillPath(path, color)
+        if stroke:
+            pen = QPen(color)
+            pen.setWidthF(stroke)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.strokePath(path, pen)
+
+
 def paint_lens(painter, rect, radius, *, strength=1.0, hover=False):
-    """Raised glass control with enough fill to read over a detailed image."""
+    """A quiet paper control: flat fill + hairline, no gradient or highlight.
+
+    旧版的名字叫"透镜"，因为它是半透明玻璃。新语言不再用玻璃：控件就是一
+    小块纸，hover 只把纸色抬一档。保留函数名与参数，调用点不需要改。
+    """
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    area = QRectF(rect).adjusted(1, 1, -1, -1)
-    radius = min(radius, area.height()/2)
-    body = QLinearGradient(area.topLeft(), area.bottomLeft())
-    body.setColorAt(0, theme.color(255, 255, 255, round((208 if hover else 185)*strength)))
-    body.setColorAt(.3, theme.color(250, 251, 252, round((170 if hover else 148)*strength)))
-    body.setColorAt(1, theme.color(239, 242, 246, round((182 if hover else 160)*strength)))
+    area = QRectF(rect).adjusted(.6, .6, -.6, -.6)
+    radius = min(radius, area.height() / 2)
     path = QPainterPath()
     path.addRoundedRect(area, radius, radius)
-    painter.fillPath(path, body)
-    edge = QLinearGradient(area.topLeft(), area.bottomRight())
-    edge.setColorAt(0, theme.color(255, 255, 255, 235 if hover else 215))
-    edge.setColorAt(.45, theme.color(176, 200, 225, 145 if hover else 112))
-    edge.setColorAt(1, theme.color(140, 171, 202, 175 if hover else 132))
-    painter.setPen(QPen(edge, 1.5 if hover else 1.25))
+    fill = QColor(theme.token("sheet_alt" if hover else "sheet"))
+    fill.setAlpha(255 if hover else round(245 * min(1.2, max(.55, strength))))
+    painter.fillPath(path, fill)
+    edge = QColor(theme.token("border_strong" if hover else "border"))
+    edge.setAlpha(230 if hover else 190)
+    painter.setPen(QPen(edge, 1.2 if hover else 1.0))
     painter.drawPath(path)
 
 
 def paint_panel_surface(widget, painter, name):
-    """Paint navigation and workspace with the same window-aligned glass."""
-    if name in {"sidebar", "mainGlass"} and not widget.window()._background_pixmap.isNull():
-        window = widget.window()
-        origin = widget.mapTo(window, QPoint(0, 0))
-        clip = window._window_path().translated(-origin.x(), -origin.y())
-        bounds = QPainterPath()
-        bounds.addRect(QRectF(widget.rect()))
-        painter.setClipPath(clip.intersected(bounds))
+    """Paint navigation and canvas as two sheets of the same paper system.
+
+    有壁纸时，壁纸仍然属于窗口的一部分，只是被一层厚得多的纸纱压住：导航与
+    阅读区各自有一层 tint，默认不透明度下仍能看见壁纸的色块与纹理，但不参与
+    正文的对比度。用户把「玻璃层不透明度」调低时，这层纸纱会变薄——设置项
+    仍然真实生效，只是基准从"几乎透明"改成了"可读优先"。
+    """
+    if name not in {"sidebar", "mainGlass"}:
+        return False
+    window = widget.window()
+    origin = widget.mapTo(window, QPoint(0, 0))
+    clip = window._window_path().translated(-origin.x(), -origin.y())
+    bounds = QPainterPath()
+    bounds.addRect(QRectF(widget.rect()))
+    surface = clip.intersected(bounds)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+    has_wallpaper = False
+    try:
+        has_wallpaper = not window._background_pixmap.isNull()
+    except (AttributeError, RuntimeError):
+        has_wallpaper = False
+    fill = QColor(theme.token("sidebar" if name == "sidebar" else "canvas"))
+    if has_wallpaper:
         painter.save()
+        painter.setClipPath(surface)
         painter.translate(-origin.x(), -origin.y())
         window._paint_background_image(painter, soft=True)
         painter.restore()
-        veil = QLinearGradient(0, -origin.y(), 0, window.height()-origin.y())
-        opacity = getattr(window, "_appearance_preferences", window.preferences).glass_opacity / 40
-        # Different veil strengths separate the panels without an
-        # outline, keeping the wallpaper continuous at each boundary.
-        alphas = {
-            "sidebar": (180, 166, 175) if theme.is_dark() else (242, 236, 240),
-            "mainGlass": (138, 126, 136) if theme.is_dark() else (56, 44, 52),
-        }[name]
-        for stop, alpha in zip((0, .5, 1), alphas):
-            tint = QColor(12, 12, 32) if theme.is_dark() and name == "sidebar" else QColor(8, 17, 33) if theme.is_dark() else theme.color(250, 250, 251)
-            tint.setAlpha(min(255, round(alpha*opacity)))
-            veil.setColorAt(stop, tint)
-        painter.fillRect(widget.rect(), veil)
-        return True
-    if name == "mainGlass":
-        return True
+        preferences = getattr(window, "_appearance_preferences", None) or getattr(window, "preferences", None)
+        try:
+            glass = float(getattr(preferences, "glass_opacity", 40))
+        except (TypeError, ValueError):
+            glass = 40.0
+        # 40% 是设计基准；更低时纸纱变薄，更高时最多再厚一点。
+        density = .70 + .30 * min(1.0, max(0.0, glass) / 40)
+        if glass > 40:
+            density += min(.10, (glass - 40) / 40 * .10)
+        # 导航更实（它是索引），阅读区更薄（壁纸是工作环境的一部分）。
+        # 阅读栏另有 `desktop_scrim` 按实际亮度补纱，薄一点不会牺牲可读性。
+        base_alpha = (238 if name == "sidebar" else 190) if not theme.is_dark() else (
+            246 if name == "sidebar" else 208)
+        fill = QColor(theme.token("sidebar_veil" if name == "sidebar" else "canvas_veil"))
+        fill.setAlpha(min(255, round(base_alpha * density)))
+    painter.setClipPath(surface)
+    painter.fillRect(widget.rect(), fill)
+    painter.setClipping(False)
     if name == "sidebar":
-        # A neutral navigation surface also works without wallpaper.
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        origin = widget.mapTo(widget.window(), QPoint(0, 0))
-        surface = widget.window()._window_path().translated(-origin.x(), -origin.y())
-        bounds = QPainterPath()
-        bounds.addRect(QRectF(widget.rect()))
-        fill = QLinearGradient(0, 0, 0, widget.height())
-        opacity = getattr(widget.window(), "_appearance_preferences", widget.window().preferences).glass_opacity / 40
-        for stop, alpha in ((0, 242), (1, 236)):
-            tint = theme.color(250, 250, 251)
-            tint.setAlpha(min(255, round(alpha*opacity)))
-            fill.setColorAt(stop, tint)
-        painter.fillPath(surface.intersected(bounds), fill)
-        return True
-    return False
+        # 发丝分隔线取代原来的玻璃高光边界。
+        pen = QPen(QColor(theme.token("border")), 1)
+        painter.setPen(pen)
+        x = widget.width() - .5
+        painter.drawLine(QPointF(x, 18), QPointF(x, widget.height() - 18))
+    return True
 
 

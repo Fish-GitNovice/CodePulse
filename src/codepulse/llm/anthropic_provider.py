@@ -143,7 +143,8 @@ class AnthropicProvider:
     ) -> AsyncIterator[StreamEvent]:
         req = normalize_request(request, system, tools)
         # 1. 内部消息 → Anthropic 块结构（合并连续 user、保签名）
-        messages = build_anthropic_messages(req.messages)
+        messages = build_anthropic_messages(req.messages, include_unsigned_thinking=
+                                            self._model.lower().split("/")[-1].startswith("deepseek"))
         # 2. 最后一条 user 尾部打缓存断点（下一轮前缀不变，可命中缓存）
         _mark_last_user_tail_for_cache(messages)
         # 临时提醒追加在缓存断点之后，避免把每轮变化的提醒写入缓存。

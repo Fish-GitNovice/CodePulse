@@ -6,7 +6,7 @@ import sys
 
 from . import __version__
 from .config import ConfigError, load_effective, load_mcp_servers
-from .hook import load as load_hooks
+from .hook import load_with_pending as load_hooks_with_pending, warn_pending as warn_pending_hooks
 from .subagent import load_catalog
 from .task import Manager as TaskManager
 from .tui.app import CodePulseApp
@@ -81,11 +81,16 @@ def main() -> None:
     root = "."
     # Hook 规则、子 Agent 角色、Worktree 管理器都在启动期一次性准备好：加载错误
     # 只打 stderr，不阻断启动。过期 Worktree 的清理由界面在挂载后异步跑一次。
+    # 项目级 shell / http hooks 需要用户确认才激活（hook/trust.py）：待确认规则
+    # 传给界面，由 /hooks allow 提供确认入口。
+    hook_engine, pending_hook_rules = load_hooks_with_pending(root)
+    warn_pending_hooks(pending_hook_rules)
     CodePulseApp(
         cfg.providers,
         registry=new_default_registry(root),
         mcp_servers=load_mcp_servers(root),
-        hook_engine=load_hooks(root),
+        hook_engine=hook_engine,
+        pending_hook_rules=pending_hook_rules,
         # 角色目录与后台任务管理器由界面持有：Agent 工具与 4 个任务工具在
         # CodePulseApp 构造时注册，parent 回调因此能读到当时的主 Agent 基础设施。
         subagent_catalog=load_catalog(root),

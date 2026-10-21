@@ -1,39 +1,165 @@
 """Native controls for the settings workspace."""
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import QCheckBox, QPushButton
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import QCheckBox, QPushButton, QFrame, QLabel, QBoxLayout, QGridLayout, QVBoxLayout, QScrollArea, QSizePolicy, QWidget
 from .desktop_settings_style import palette
+from .desktop_ui import mono_font, ui_font
+from .desktop_ui import AnimatedComboBox, draw_chevron
+from . import desktop_theme as theme
 
 
-def category_icon(index, color):
-    image = QPixmap(36, 36)
-    image.setDevicePixelRatio(2)
-    image.fill(Qt.GlobalColor.transparent)
-    with QPainter(image) as painter:
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pen = QPen(QColor(color), 1.3)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        if index == 0:
-            for y, x in ((4, 6), (9, 12), (14, 8)):
-                painter.drawLine(QPointF(2, y), QPointF(16, y))
-                painter.setBrush(QColor(color))
-                painter.drawEllipse(QPointF(x, y), 1.8, 1.8)
-        elif index == 1:
-            for x, y in ((6, 5), (12, 8), (6, 12)):
-                painter.drawRoundedRect(QRectF(x-3, y-3, 6, 6), 1, 1)
-        elif index == 2:
-            painter.drawEllipse(QRectF(2, 2, 14, 14))
-            painter.setBrush(QColor(color))
-            painter.drawChord(QRectF(2, 2, 14, 14), 90*16, 180*16)
-        else:
-            painter.drawLine(QPointF(4, 14), QPointF(14, 4))
-            painter.drawEllipse(QPointF(4, 14), 2, 2)
-            painter.drawArc(QRectF(9, 1, 8, 8), 30*16, 270*16)
-    icon = QIcon(image)
-    icon.addPixmap(image, QIcon.Mode.Selected, QIcon.State.Off)
-    return icon
+class FontSizeChoice(AnimatedComboBox):
+    """Conversation font size: a quiet value field, px unit and disclosure."""
+
+    def __init__(self, value=14, parent=None):
+        super().__init__(parent)
+        for size in range(12, 25):
+            self.addItem(str(size), size)
+        self.setValue(value)
+        self.setFixedSize(126, 36)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def value(self):
+        return self.currentData()
+
+    def setValue(self, value):
+        self.setCurrentIndex(max(0, self.findData(value)))
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(theme.token_color('hover'))
+            field = QRectF(0, 0, 72, self.height())
+            painter.drawRoundedRect(field, 10, 10)
+            painter.setFont(ui_font(14))
+            painter.setPen(theme.token_color('ink'))
+            painter.drawText(field, Qt.AlignmentFlag.AlignCenter, self.currentText())
+            painter.setPen(theme.token_color('muted'))
+            painter.drawText(QRectF(80, 0, 24, self.height()), Qt.AlignmentFlag.AlignVCenter, 'px')
+            draw_chevron(painter, QPointF(118, self.height()/2), size=3, angle=self.chevron.angle)
+            if self.hasFocus():
+                painter.setPen(QPen(theme.token_color('focus'), 1))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRoundedRect(field.adjusted(.5, .5, -.5, -.5), 10, 10)
+
+
+class CenteredSettingsPage(QScrollArea):
+    """Default settings template: a page intro and a centered, bounded form.
+
+    All categories, including future additions, share this width rule.
+    """
+
+    CONTENT_MAX_WIDTH = 640
+
+    def __init__(self, category, parent=None):
+        super().__init__(parent)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        canvas = QWidget()
+        canvas.setObjectName("settingsScrollCanvas")
+        self.canvas_layout = QVBoxLayout(canvas)
+        self.canvas_layout.setContentsMargins(40, 28, 40, 32)
+        self.canvas_layout.setSpacing(28)
+        self.intro_layout = QVBoxLayout()
+        self.intro_layout.setSpacing(6)
+        self.canvas_layout.addLayout(self.intro_layout)
+        self.content = QWidget()
+        self.content.setObjectName("settingsContentColumn")
+        self.content.setProperty("settingsCategory", category)
+        self.content.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+        self.content_layout = QVBoxLayout(self.content)
+        self.content_layout.setContentsMargins(0, 0, 0, 0)
+        self.content_layout.setSpacing(20)
+        self.canvas_layout.addWidget(self.content, 1, Qt.AlignmentFlag.AlignHCenter)
+        self.setWidget(canvas)
+        self._sync_width()
+
+    def _sync_width(self):
+        available = self.viewport().width()
+        gutter = 20 if available < 560 else 40
+        self.canvas_layout.setContentsMargins(gutter, 28, gutter, 32)
+        self.content.setFixedWidth(max(1, min(self.CONTENT_MAX_WIDTH, available - gutter * 2)))
+
+    def viewportEvent(self, event):
+        result = super().viewportEvent(event)
+        if event.type() == QEvent.Type.Resize and hasattr(self, "content"):
+            self._sync_width()
+        return result
+
+
+class ThemeChoiceGroup(QWidget):
+    """Equal theme cards, stacked only when the content column is narrow."""
+
+    def __init__(self, choices, parent=None):
+        super().__init__(parent)
+        self.choices = choices
+        self.grid = QGridLayout(self)
+        self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setSpacing(14)
+        self._columns = 0
+        self._reflow(3)
+
+    def _reflow(self, columns):
+        if columns == self._columns:
+            return
+        while self.grid.count():
+            self.grid.takeAt(0)
+        for column in range(3):
+            self.grid.setColumnStretch(column, 0)
+        for index, choice in enumerate(self.choices):
+            self.grid.addWidget(choice, index // columns, index % columns)
+        for column in range(columns):
+            self.grid.setColumnStretch(column, 1)
+        self._columns = columns
+
+    def resizeEvent(self, event):
+        self._reflow(1 if self.width() < 360 else 3)
+        super().resizeEvent(event)
+
+
+class SettingRow(QFrame):
+    """A labelled form row which stacks before its text becomes cramped."""
+
+    def __init__(self, title, control, description="", parent=None):
+        super().__init__(parent)
+        self.setObjectName("settingRow")
+        self.search_text = f"{title} {description} {control.objectName()}".lower()
+        self.row = QBoxLayout(QBoxLayout.Direction.LeftToRight, self)
+        self.row.setContentsMargins(0, 14, 0, 14)
+        self.row.setSpacing(16)
+        self.copy = QWidget()
+        copy = QVBoxLayout(self.copy)
+        copy.setContentsMargins(0, 0, 0, 0)
+        copy.setSpacing(5)
+        self.title = QLabel(title)
+        self.title.setFont(ui_font(14, 400))
+        self.title.setWordWrap(True)
+        copy.addWidget(self.title)
+        if description:
+            note = QLabel(description)
+            note.setObjectName("settingDescription")
+            note.setWordWrap(True)
+            note.setFont(ui_font(13, 400))
+            copy.addWidget(note)
+        self.copy.setMinimumWidth(0)
+        self.row.addWidget(self.copy, 1)
+        self.control = control
+        control.setAccessibleName(control.accessibleName() or title)
+        self.title.setBuddy(control)
+        self.row.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self._stacked = False
+
+    def resizeEvent(self, event):
+        stacked = self.width() < max(510, self.control.minimumSizeHint().width() + 270)
+        if stacked != self._stacked:
+            self._stacked = stacked
+            self.row.setDirection(QBoxLayout.Direction.TopToBottom if stacked else QBoxLayout.Direction.LeftToRight)
+            self.row.setSpacing(10 if stacked else 16)
+            self.row.setAlignment(self.control, Qt.AlignmentFlag.AlignLeft if stacked else Qt.AlignmentFlag.AlignVCenter)
+        super().resizeEvent(event)
 
 
 class SettingsSwitch(QCheckBox):
@@ -57,59 +183,5 @@ class SettingsSwitch(QCheckBox):
                 fill = p["soft"]
             painter.setBrush(QColor(fill))
             painter.drawRoundedRect(QRectF(1, 3, 40, 20), 10, 10)
-            painter.setBrush(QColor("#ffffff"))
+            painter.setBrush(QColor(p["primary_ink"] if self.isChecked() else p["text"] if p["page"] == "#141414" else "#ffffff"))
             painter.drawEllipse(QPointF(31 if self.isChecked() else 11, 13), 7, 7)
-            if self.hasFocus():
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.setPen(QPen(QColor(p["accent"]), 1))
-                painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 12, 12)
-
-
-class ThemeChoice(QPushButton):
-    """A one-click theme choice with a miniature surface preview."""
-
-    def __init__(self, text, value, parent=None):
-        super().__init__(text, parent)
-        self.value = value
-        self.setObjectName("themeChoice_" + value)
-        self.setCheckable(True)
-        self.setAutoExclusive(True)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setAccessibleName(text + "主题")
-        self.setMinimumWidth(96)
-        self.setFixedHeight(106)
-
-    def sizeHint(self):
-        return QSize(128, 106)
-
-    def paintEvent(self, event):
-        p = palette()
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            area = QRectF(self.rect()).adjusted(1, 1, -1, -1)
-            painter.setPen(QPen(QColor(p["accent"] if self.isChecked() else p["border"]), 2 if self.isChecked() else 1))
-            painter.setBrush(QColor(p["selected"] if self.isChecked() else p["field"]))
-            painter.drawRoundedRect(area, 7, 7)
-            screen = area.adjusted(12, 12, -12, -34)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor("#1a1b2a" if self.value == "dark" else "#f7f5f4"))
-            painter.drawRoundedRect(screen, 4, 4)
-            if self.value == "system":
-                painter.save()
-                painter.setClipRect(QRectF(screen.center().x(), screen.top(), screen.width()/2, screen.height()))
-                painter.setBrush(QColor("#1a1b2a"))
-                painter.drawRoundedRect(screen, 4, 4)
-                painter.restore()
-            painter.setBrush(QColor("#77718f" if self.value == "dark" else "#d1cddc"))
-            painter.drawRoundedRect(QRectF(screen.left()+7, screen.top()+7, screen.width()*.22, screen.height()-14), 2, 2)
-            painter.setBrush(QColor("#55516b" if self.value == "dark" else "#d1cddc"))
-            for row, width in enumerate((.42, .32, .46)):
-                painter.drawRoundedRect(QRectF(screen.left()+screen.width()*.38, screen.top()+10+row*10,
-                                               screen.width()*width, 4), 2, 2)
-            painter.setFont(self.font())
-            painter.setPen(QColor(p["text"] if self.isChecked() else p["sub"]))
-            painter.drawText(QRectF(8, self.height()-31, self.width()-16, 24), Qt.AlignmentFlag.AlignCenter, self.text())
-            if self.hasFocus():
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.setPen(QPen(QColor(p["accent"]), 1, Qt.PenStyle.DotLine))
-                painter.drawRoundedRect(area.adjusted(3, 3, -3, -3), 5, 5)

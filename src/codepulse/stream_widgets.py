@@ -15,6 +15,7 @@ class ThoughtBlock(QToolButton):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setCheckable(True)
+        self.completed = False
         self.setChecked(False)
         self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.setText('思考过程')
@@ -22,10 +23,17 @@ class ThoughtBlock(QToolButton):
         self._arrow(False)
 
     def _arrow(self, opened):
-        self.setArrowType(Qt.ArrowType.DownArrow if opened else Qt.ArrowType.RightArrow)
+        self.setArrowType(Qt.ArrowType.NoArrow if self.completed else
+                          Qt.ArrowType.DownArrow if opened else Qt.ArrowType.RightArrow)
+
+    def set_completed(self):
+        self.completed = True
+        self.setText('深度思考')
+        self.setEnabled(False)
+        self._arrow(self.isChecked())
 
     def set_count(self, count, *, live):
-        self.setText('思考过程')
+        self.setText('深度思考' if self.completed else '思考过程')
         self.setToolTip(f'{count} 字'+(' · 生成中' if live else ''))
         self.setAccessibleDescription(self.toolTip())
 
@@ -53,7 +61,7 @@ class PlanCard(QFrame):
             label.setTextFormat(Qt.TextFormat.PlainText)
             label.setWordWrap(True)
             color = '#2f9c68' if status == 'completed' else '#438de0' if status == 'in_progress' else typography.MUTED
-            label.setStyleSheet(f'color:{color}; font-size:14px; background:transparent; border:none;')
+            label.setStyleSheet(f'color:{color}; font-size:15px; background:transparent; border:none;')
             self.rows.addWidget(label)
         self.setVisible(bool(steps))
 

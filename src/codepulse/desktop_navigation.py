@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QFontMetrics, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidgetItem, QPushButton, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget
+from pathlib import Path
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import QCursor, QColor, QFontMetrics, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidgetItem, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget, QTabBar, QFrame
 
 from . import desktop_theme as theme, desktop_typography as typography
 from .desktop_popup import HoverCard
 from .desktop_project_menu import ProjectActions
+from .desktop_session_cache import session_key
 from .desktop_typography import text_font
+from .desktop_ui import elide, ui_font
+from .glass.chrome import SessionList
 from .session.projects import ProjectRegistry
 from .sessions import time_ago
 
@@ -19,153 +23,86 @@ PINNED_ROLE = int(Qt.ItemDataRole.UserRole)+2
 # 是因为列表会被 `_refresh_sessions` 原地复用条目——载荷跟着条目走就不会错位。
 TIP_ROLE = int(Qt.ItemDataRole.UserRole)+3
 
-# composer 上方那条上下文条（项目 / 此计算机 / 设置）的尺寸**全部由内容算出来**，
-# 不写死高度。
-#
-# 用户先反馈"上下有点宽了"，接着说"不用固定大小，要根据内容智能判断尺寸，自适应地
-# 调整布局"。原来这里是 `setFixedHeight(39)`，而按钮写死 30、文字只有 13px——上下各
-# 堆出十来像素空白，铺满整条宽度就是那"一大片空白"。写死的另一个毛病是：设置里能改
-# 聊天字体，字号一变大，文字就会被挤在一条不变的高度里。
-#
-# 所以改成：按钮高度 = 字号行高 + 上下内边距（不低于可点下限），条高再由按钮决定。
-CONTEXT_BAR_TEXT_PAD = 3      # 按钮内上下留白（每边）
-CONTEXT_BAR_PAD_Y = 3         # 条内、按钮外还要留一点：芯片的圆角背景贴着条边会糊在一起
-CONTEXT_BAR_MIN_BUTTON = 24   # 可点面积下限，再小就不好点了
-CONTEXT_BAR_MAX_RADIUS = 18   # 顶角圆角上限，再大就成了胶囊
-CONTEXT_BAR_TEXT_SIZE = 13
+
+def is_empty_task(session):
+    """Only unnamed, message-free tasks share the space's new-task entry."""
+    return session.message_count == 0 and session.title in {"未命名会话", "新任务"}
 
 
 class ConversationDelegate(QStyledItemDelegate):
+    """会话行：完整的圆角背景、缩进标题，以及清晰的三点操作入口。
+
+    当前会话和悬停行都显示操作入口；三个圆点独立绘制，不依赖字体字形。
+
+    项目树里挂在项目下面的子列表是**紧凑档**（`compactConversation`）：项目名
+    已经写在父行上，副标题再重复一遍只是噪音，所以只留一行标题、行高压到 30。
+    """
+
+    ROW_HEIGHT = 52
+    COMPACT_ROW_HEIGHT = 30
+
+    @staticmethod
+    def _compact(option) -> bool:
+        widget = getattr(option, "widget", None)
+        return bool(widget is not None and widget.property("compactConversation"))
+
     def sizeHint(self, option, index):
-        return QSize(150, 32)
+        return QSize(150, self.COMPACT_ROW_HEIGHT if self._compact(option) else self.ROW_HEIGHT)
 
     def paint(self, painter, option, index):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        area = QRectF(option.rect).adjusted(1, 1, -2, -1)
+        compact = self._compact(option)
+        area = (QRectF(option.rect).adjusted(1, 1, -1, -1) if compact
+                else QRectF(option.rect).adjusted(1, 3, -2, -3))
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
-        if selected or hovered:
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(164, 157, 188, 85 if selected else 40) if theme.is_dark()
-                             else QColor(221, 226, 231, 140 if selected else 80))
-            painter.drawRoundedRect(area, 9, 9)
         pinned = bool(index.data(PINNED_ROLE))
-        painter.setPen(theme.color(typography.INK))
-        painter.setFont(text_font(14))
-        width = int(area.width())-18-(24 if hovered else 0)-(16 if pinned else 0)
-        title = painter.fontMetrics().elidedText(index.data() or "", Qt.TextElideMode.ElideRight, max(1, width))
-        painter.drawText(area.adjusted(9, 0, -9, 0), Qt.AlignmentFlag.AlignVCenter, title)
-        if pinned and not hovered:
-            painter.setPen(theme.color(typography.MUTED))
-            painter.drawText(area.adjusted(0, 0, -9, 0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, "♧")
-        if hovered:
-            painter.setPen(theme.color(typography.INK))
-            painter.drawText(area.adjusted(0, 0, -9, 0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, "⋯")
-        painter.restore()
-
-
-class ProjectButton(QPushButton):
-    def paintEvent(self, event):
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            active = bool(self.property("projectActive"))
-            if self.underMouse() or active:
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(151, 143, 179, 50 if active else 30) if theme.is_dark()
-                                 else QColor(225, 229, 234, 90))
-                painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 8, 8)
-            painter.setPen(QPen(theme.color(typography.INK), 1.3))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            y = self.height()/2
-            painter.drawRoundedRect(QRectF(9, y-5, 16, 12), 2, 2)
-            painter.drawLine(10, int(y-7), 16, int(y-7))
-            painter.drawLine(16, int(y-7), 19, int(y-5))
-            painter.setFont(text_font(14))
-            title = painter.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, max(1, self.width()-55))
-            painter.drawText(QRectF(35, 0, self.width()-55, self.height()), Qt.AlignmentFlag.AlignVCenter, title)
-            if self.underMouse():
-                painter.drawText(QRectF(self.width()-20, 0, 15, self.height()), Qt.AlignmentFlag.AlignVCenter,
-                                 "⌄" if self.property("expanded") else "›")
-            elif self.property("projectPinned"):
-                painter.setPen(theme.color(typography.MUTED))
-                painter.drawEllipse(QRectF(self.width()-18, y-3, 5, 5))
-                painter.drawLine(QPointF(self.width()-15.5, y+2), QPointF(self.width()-15.5, y+7))
-
-
-class ProjectDismissButton(QPushButton):
-    """A separate hit target keeps clearing a chip from opening its menu.
-
-    圆和叉的比例**按控件实际尺寸算**，不写死像素：上下文条的高度现在是内容决定的，
-    字号一变按钮就跟着变，写死的 7px 内缩会在小按钮上把圆压没、在大按钮上留一圈空。
-    """
-
-    # 圆直径 / 控件短边 = 1 - 2×0.23 ≈ 0.54；叉臂 / 圆直径 = 0.125。
-    _INSET_RATIO = 0.23
-    _ARM_RATIO = 0.125
-
-    def paintEvent(self, event):
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if selected:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor("#60656b" if self.underMouse() else "#8b8f93"))
-            side = min(self.width(), self.height())
-            inset = round(side * self._INSET_RATIO)
-            circle = QRectF(self.rect()).adjusted(inset, inset, -inset, -inset)
-            painter.drawEllipse(circle)
-            pen = max(1.0, round(circle.width() * self._ARM_RATIO * 10) / 10)
-            painter.setPen(QPen(QColor("#ffffff"), pen, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            arm = circle.width() * self._ARM_RATIO
-            center = circle.center()
-            painter.drawLine(center+QPointF(-arm, -arm), center+QPointF(arm, arm))
-            painter.drawLine(center+QPointF(arm, -arm), center+QPointF(-arm, arm))
+            painter.setBrush(theme.token_color("selected"))
+            painter.drawRoundedRect(area, 12, 12)
+        elif hovered:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(theme.token_color("hover"))
+            painter.drawRoundedRect(area, 12, 12)
 
-
-def context_button_height() -> int:
-    """上下文条里按钮的高度 = 字号行高 + 上下内边距，不低于可点下限。
-
-    问的是**字体度量**而不是常量，所以用户在设置里把聊天字体调大之后，条会跟着长，
-    不会把文字挤在一条写死的高度里。
-    """
-    line = QFontMetrics(text_font(CONTEXT_BAR_TEXT_SIZE)).height()
-    return max(CONTEXT_BAR_MIN_BUTTON, line + CONTEXT_BAR_TEXT_PAD * 2)
-
-
-class ContextBar(QWidget):
-    """composer 上方的上下文条。
-
-    **不设固定高度**：高度由布局按内容算（子控件最高的那个），顶角圆角在
-    `resizeEvent` 里按**实际高度**重算，所以"条高"和"圆角"永远配得上——换个字号、
-    换个 dpr 都不会出现"圆角比控件还大"或者"圆角留一圈方边"。
-
-    圆角只在数值真的变了才重设样式表：`setStyleSheet` 自己会发 `StyleChange`，
-    无条件重设就是拿事件换事件，会打转。
-    """
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setObjectName("projectContext")
-        # **必须显式开这一位**：QSS 里的 `background` 只对"没自己接管绘制的 QWidget
-        # 子类"生效——换成子类（这里是为了在 resizeEvent 里重算圆角）之后，Qt 就
-        # 不再画那份背景，整条会变透明、直接透出壁纸。原来的裸 `QWidget` 是能画的，
-        # 所以这个坑只有把控件升级成子类时才会冒出来。
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self._radius = None
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.apply_radius()
-
-    def apply_radius(self) -> None:
-        radius = max(6, min(CONTEXT_BAR_MAX_RADIUS, self.height() // 2))
-        if radius == self._radius:
-            return
-        self._radius = radius
-        theme.style_widget(
-            self,
-            f"#projectContext {{ background:rgba(245,245,247,238); border:0; "
-            f"border-top-left-radius:{radius}px; border-top-right-radius:{radius}px; }}",
-            light=True)
+        ink = theme.token_color("ink" if selected else "ink_soft")
+        if selected:
+            ink = theme.token_color("ink")
+        title_font = ui_font(13 if compact else 14, 500, tracking=0)
+        painter.setFont(title_font)
+        painter.setPen(ink)
+        # Indent the title, while keeping the task's rounded surface as wide as
+        # its project row. Indenting the whole list cuts off its left side.
+        left = area.left() + (32 if compact else 12)
+        show_menu = hovered or selected
+        reserve = 36 if compact or show_menu else 12
+        if pinned:
+            painter.setBrush(theme.token_color("accent"))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(QPointF(area.left() + 5.5, area.center().y()), 2.0, 2.0)
+        title = elide(index.data() or "", title_font, max(1, area.width() - (left - area.left()) - reserve))
+        top = area.top() + (1 if compact else 4)
+        painter.drawText(QRectF(left, top, area.width() - (left - area.left()) - reserve, area.height() if compact else 23),
+                         Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, title)
+        payload = index.data(TIP_ROLE)
+        if payload and not compact:
+            _, updated, project = payload
+            detail_font = ui_font(12)
+            painter.setFont(detail_font)
+            painter.setPen(theme.token_color("muted"))
+            detail = elide(f"{project}  ·  {time_ago(updated) if updated else '刚刚'}", detail_font, area.width() - 25)
+            painter.drawText(QRectF(left, area.top()+28, area.width()-25, 19), Qt.AlignmentFlag.AlignVCenter, detail)
+        if show_menu:
+            # Paint real dots at the display's DPR. The font's ellipsis glyph
+            # can be almost invisible at the sidebar's compact text size.
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(theme.token_color("ink_soft"))
+            center = QPointF(area.right()-17, area.center().y())
+            for offset in (-4.5, 0, 4.5):
+                painter.drawEllipse(center + QPointF(offset, 0), 1.25, 1.25)
+        painter.restore()
 
 
 class SidebarNavigation:
@@ -177,147 +114,52 @@ class SidebarNavigation:
         self.show_all = set()
         self.entries = []
         self.project_lists = {}
+        self.project_groups = {}
         self._project_snapshot = None
-        self.search_open = False
-        self.search = self.utility("⌕", self.toggle_search, "搜索所有项目的会话")
-        self.more = self.utility("⋯", self.open_menu, "会话操作和设置")
-        w.reference_chrome._brand_row.addWidget(self.search)
-        w.reference_chrome._brand_row.addWidget(self.more)
+        self._visible_sessions = 0
+        self._hover_key = None
+        self._hover_target = None
+        self._hover_hide_timer = QTimer(w)
+        self._hover_hide_timer.setSingleShot(True)
+        self._hover_hide_timer.timeout.connect(self._hide_session_card)
+        self.hover_card = HoverCard(w)
+        self.hover_card.activated.connect(self._activate_hovered_session)
+        self.hover_card.entered.connect(self._hover_hide_timer.stop)
+        self.hover_card.left.connect(self._hide_session_card)
+        self.bind_hover_card(w.sessions_box)
+        w.sessions_box.setItemDelegate(ConversationDelegate(w.sessions_box))
         w.new_button.clicked.disconnect()
         w.new_button.clicked.connect(self.new_chat)
-        w.new_button.setProperty("sidebarNewLayout", True)
-        w.sessions_box.setItemDelegate(ConversationDelegate(w.sessions_box))
-        w.sessions_box.setProperty("compactConversation", True)
-        # 悬停信息卡是**窗口的子控件**（不是独立弹窗）：它要能盖住侧栏右边的对话区，
-        # 所以父级必须是窗口本身，而不是侧栏。鼠标穿透见 `HoverCard.__init__`。
-        self.hover_card = HoverCard(w)
-        self._hover_key = None
-        self.bind_hover_card(w.sessions_box)
-        self.context = ContextBar(w.compose_group)
-        button_height = context_button_height()
-        row = QHBoxLayout(self.context)
-        # 上下留 `CONTEXT_BAR_PAD_Y`，条高 = 按钮高 + 2×这个值，**由布局算出来**，
-        # 不设 `setFixedHeight`。字号一变，按钮变、条也跟着变。
-        row.setContentsMargins(14, CONTEXT_BAR_PAD_Y, 12, CONTEXT_BAR_PAD_Y)
-        row.setSpacing(14)
-        self.context_project = self.utility("", self.select_project_menu, "选择当前聊天所属的项目",
-                                            height=button_height)
-        self.context_project.setIcon(self.context_icon("folder"))
-        self.context_project.setIconSize(QSize(round(button_height * 2 / 3), round(button_height * 2 / 3)))
-        self.context_project.setMinimumWidth(90)
-        self.context_project.setMaximumWidth(250)
-        self.project_chip = QWidget(self.context)
-        self.project_chip.setObjectName("projectSelection")
-        chip_row = QHBoxLayout(self.project_chip)
-        chip_row.setContentsMargins(4, 0, 0, 0)
-        chip_row.setSpacing(0)
-        chip_row.addWidget(self.context_project)
-        self.clear_project = ProjectDismissButton()
-        self.clear_project.setFixedSize(button_height, button_height)
-        self.clear_project.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.clear_project.setToolTip("取消项目选择")
-        self.clear_project.setAccessibleName("取消项目选择")
-        self.clear_project.clicked.connect(w.clear_project_selection)
-        chip_row.addWidget(self.clear_project)
-        row.addWidget(self.project_chip)
-        self.computer = self.utility("此计算机", lambda: w._reveal_folder(w.selected_project or w._general_project.parent.parent), "打开本机目录",
-                                     height=button_height)
-        self.computer.setIcon(self.context_icon("computer"))
-        self.computer.setIconSize(QSize(round(button_height * 2 / 3), round(button_height * 2 / 3)))
-        row.addWidget(self.computer)
-        row.addStretch()
-        row.addWidget(self.utility("⚙", w.open_settings, "设置", height=button_height))
-        index = w.compose_layout.indexOf(w.composer)
-        w.compose_layout.removeWidget(w.composer)
-        self.surface = QWidget(w.compose_group)
-        surface = QVBoxLayout(self.surface)
-        surface.setContentsMargins(0, 0, 0, 0)
-        surface.setSpacing(0)
-        self.context_header = QWidget(self.surface)
-        header_layout = QHBoxLayout(self.context_header)
-        header_layout.setContentsMargins(14, 0, 14, 0)
-        header_layout.addWidget(self.context)
-        surface.addWidget(self.context_header)
-        surface.addWidget(w.composer)
-        # Keep the stable notification slot, without an extra blank gap under
-        # the input card. This lets the card sit closer to the window bottom.
-        w.compose_layout.removeWidget(w.status_slot)
-        surface.addWidget(w.status_slot)
-        w.compose_layout.insertWidget(index, self.surface)
+        from .desktop_aether import build_navigation
+        build_navigation(self)
         self.project_shortcut = QShortcut(QKeySequence("Ctrl+Alt+Shift+O"), w, activated=self.select_project_menu)
         self.apply()
         self.refresh(w._iter_recent_sessions())
 
     @staticmethod
-    def context_icon(kind, color="#30343b"):
-        pixmap = QPixmap(36, 36)
-        pixmap.fill(Qt.GlobalColor.transparent)
-        pixmap.setDevicePixelRatio(2.)
-        with QPainter(pixmap) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(QPen(QColor(color), 1.2))
-            if kind == "folder":
-                painter.drawRoundedRect(QRectF(1, 6, 16, 11), 2, 2)
-                painter.drawLine(2, 4, 7, 4)
-                painter.drawLine(7, 4, 10, 6)
-            else:
-                painter.drawRoundedRect(QRectF(2, 2, 14, 11), 1.5, 1.5)
-                painter.drawRoundedRect(QRectF(0, 14, 18, 3), 1, 1)
-        return QIcon(pixmap)
-
-    @staticmethod
     def utility(text, callback, tooltip, height=30):
-        """一个工具按钮。`height=None` 时按字号行高算，别写死。"""
-        button = QPushButton(text)
-        button.setFont(text_font(CONTEXT_BAR_TEXT_SIZE))
-        button.setCursor(Qt.CursorShape.PointingHandCursor)
-        button.setToolTip(tooltip)
-        button.setAccessibleName(tooltip)
-        button.clicked.connect(callback)
-        button.setFixedHeight(context_button_height() if height is None else height)
-        return button
+        item = QPushButton(text)
+        item.setFont(ui_font(14))
+        item.setFixedHeight(height or 30)
+        item.setToolTip(tooltip)
+        item.clicked.connect(callback)
+        return item
 
     def apply(self):
         w = self.w
-        reference = w.reference_chrome
-        if reference._agent_badge:
-            reference._agent_badge.hide()
-        for widget in (w.projects_heading, w.projects_scroll, w.sessions_heading):
-            widget.show()
-        for i in range(reference._project_row.count()):
-            widget = reference._project_row.itemAt(i).widget()
-            if widget:
-                widget.show()
-        side = w.side.layout()
-        side.removeWidget(w.new_button)
-        side.insertWidget(1, w.new_button)
-        w.new_button.setText("新聊天")
-        w.session_search.setVisible(self.search_open)
-        w.session_search.setStyleSheet(
-            f"QLineEdit {{ color:{typography.INK}; background:rgba(130,130,150,35); border:1px solid rgba(140,140,160,75); border-radius:10px; padding:0 10px; }}")
-        w.sessions_box.setItemDelegate(w.sessions_box.itemDelegate() if isinstance(w.sessions_box.itemDelegate(), ConversationDelegate)
-                                       else ConversationDelegate(w.sessions_box))
-        w.sessions_box.setStyleSheet("QListWidget { background:transparent; border:0; padding:0; } QListWidget::item { border:0; margin:0; padding:0; }")
-        w.projects_scroll.setStyleSheet("QScrollArea { background:transparent; border:0; }")
-        w.projects_heading.setContentsMargins(8, 16, 0, 6)
-        w.sessions_heading.setContentsMargins(8, 18, 0, 7)
-        for spacer, height in reference._spacers:
-            spacer.changeSize(0, 0)
-        muted = typography.MUTED
-        for button in (self.search, self.more):
-            button.setFixedWidth(28)
-            button.setStyleSheet(f"QPushButton {{ color:{muted}; border:0; border-radius:7px; background:transparent; padding:0; font-size:19px; }} QPushButton:hover {{ background:rgba(150,150,170,45); }}")
-        # 圆角由 `ContextBar` 按**实际高度**算（见 `apply_radius`），这里不写死。
-        self.context.apply_radius()
-        for button in self.context.findChildren(QPushButton):
-            theme.style_widget(button, "QPushButton { color:#2c3037; background:transparent; border:0; border-radius:6px; padding:0 4px; } QPushButton:hover { background:rgba(180,184,193,60); }", light=True)
-        self.sync_context()
-        self.context.show()
-        self.fit_projects()
+        theme.style_widget(w.sessions_box,
+            "QListWidget { background:transparent; border:none; padding:0; }"
+            "QListWidget::item { border:none; padding:0; margin:0; }")
+        theme.style_widget(self.scope,
+            "QTabBar::tab { padding:8px 16px; color:@muted; border-bottom:2px solid transparent; }"
+            "QTabBar::tab:selected { color:@ink; border-bottom-color:@ink; }"
+            "QTabBar::tab:hover { background:@hover; }")
+        from .desktop_aether import refresh_navigation
+        refresh_navigation(self)
 
     @staticmethod
     def title(session):
-        return "新聊天" if not session.message_count and session.title == "未命名会话" else " ".join(session.title.split()) or "未命名会话"
+        return "新任务" if not session.message_count and session.title == "未命名会话" else " ".join(session.title.split()) or "未命名会话"
 
     def item(self, session, project):
         title = self.title(session)
@@ -330,7 +172,8 @@ class SidebarNavigation:
         # 原来这里挂的是原生提示，它按光标摆放、空间不够还自己翻转，落在行的右下方
         # 把下面的会话记录整条盖住（用户给的图六）。而且它铺的是完整项目路径，很长。
         item.setData(TIP_ROLE, (title, float(getattr(session, "updated_at", 0.0)),
-                                self.w.project_registry.display_name(project)))
+                                self.w.project_registry.display_name(project),
+                                str(getattr(session, "preview", "") or "")))
         return item
 
     # ── 悬停信息卡 ────────────────────────────────────────────
@@ -341,7 +184,7 @@ class SidebarNavigation:
         不同实例；两处都要绑，否则展开项目之后悬停就没有卡片了。
         """
         listing.rowHovered.connect(self._show_session_card)
-        listing.hoverCleared.connect(self._hide_session_card)
+        listing.hoverCleared.connect(self._request_hide_session_card)
         # 滚动时行会挪位置，而卡片是"钉"在锚点上的——直接收起来，而不是跟着飘。
         # 用户的要求原话就是"不要随内容滚动或布局变化而移动"。
         listing.verticalScrollBar().valueChanged.connect(self._hide_session_card)
@@ -350,17 +193,59 @@ class SidebarNavigation:
         payload = item.data(TIP_ROLE)
         if not payload:
             return
-        title, updated_at, project = payload
+        title, updated_at, project = payload[:3]
+        preview = payload[3] if len(payload) > 3 else ""
         key = (item.data(Qt.ItemDataRole.UserRole), row_rect)
         if key == self._hover_key and self.hover_card.isVisible():
             return  # 鼠标在同一行里挪：锚点和内容都没变，不必每帧重排一次卡片
         self._hover_key = key
+        self._hover_target = (item.data(PROJECT_ROLE), item.data(Qt.ItemDataRole.UserRole),
+                              title)
+        self._hover_hide_timer.stop()
         self.hover_card.show_for(title, time_ago(updated_at) if updated_at else "",
-                                 project, row_rect)
+                                 project, row_rect, preview)
+
+    def _request_hide_session_card(self, *_ignored) -> None:
+        """Keep the card alive while the pointer crosses the row-to-card gap."""
+        if not self.hover_card.isVisible():
+            self._hide_session_card()
+            return
+        cursor = QCursor.pos()
+        card = QRect(self.hover_card.mapToGlobal(QPoint(0, 0)), self.hover_card.size())
+        anchor = self._hover_key[1] if self._hover_key else QRect()
+        anchor_global = QRect(self.w.mapToGlobal(anchor.topLeft()), anchor.size())
+        bridge = QRect(anchor_global.right(), min(anchor_global.top(), card.top()),
+                       max(1, card.left() - anchor_global.right() + 8),
+                       max(anchor_global.height(), card.height()))
+        if card.adjusted(-8, -8, 8, 8).contains(cursor) or bridge.contains(cursor):
+            if not self._hover_hide_timer.isActive():
+                self._hover_hide_timer.start(220)
+            return
+        self._hide_session_card()
 
     def _hide_session_card(self, *_ignored) -> None:
+        self._hover_hide_timer.stop()
         self._hover_key = None
+        self._hover_target = None
         self.hover_card.hide()
+
+    def _activate_hovered_session(self) -> None:
+        target, self._hover_target = self._hover_target, None
+        self._hover_hide_timer.stop()
+        self.hover_card.hide()
+        if target is None:
+            return
+        project, session_id, title = target
+        if not project or not session_id:
+            return
+        w = self.w
+        follow = lambda: w.transcript.follow_latest()
+        if w.project == Path(project) and w.session_id == session_id:
+            follow()
+            return
+        w.conversation_view._request_session_open(
+            Path(project), session_id, title=title, from_sidebar=True,
+            on_opened=follow)
 
     # ── 置顶 ──────────────────────────────────────────────────
     def pin_key(self, session_id, project) -> str:
@@ -395,43 +280,44 @@ class SidebarNavigation:
         grouped = defaultdict(list)
         for session, project in self.entries:
             grouped[project].append(session)
-        snapshot = []
-        for project in w.project_registry.ordered_projects():
-            sessions = grouped[project]
-            sessions.sort(key=lambda s: (not self.is_pinned(s.session_id, project), -s.updated_at))
-            visible = sessions if project in self.show_all else sessions[:5]
-            snapshot.append((project, w.project_registry.display_name(project), w.project_registry.is_pinned(project),
-                             w.project_registry.section(project), project in self.expanded, project in self.show_all,
-                             len(sessions), tuple((s.session_id, self.title(s), self.is_pinned(s.session_id, project))
-                                                  for s in visible if project in self.expanded)))
-        snapshot = (theme.current(), tuple(snapshot))
+        snapshot = self._projects_state(grouped)
         if snapshot != self._project_snapshot:
-            scroll = w.projects_scroll.verticalScrollBar()
-            position = scroll.value()
-            updates_enabled = w.projects_scroll.updatesEnabled()
-            # Keep a list replacement and its new geometry in the same frame.
-            # An enclosing switch may already have disabled updates; leave that
-            # state alone rather than explicitly disabling its child again.
+            tree = w.project_tree_scroll
+            bar = tree.verticalScrollBar()
+            position = bar.value()
+            updates_enabled = tree.updatesEnabled()
             if updates_enabled:
-                w.projects_scroll.setUpdatesEnabled(False)
+                tree.setUpdatesEnabled(False)
             try:
                 self._rebuild_projects(grouped)
                 self._project_snapshot = snapshot
-                for index in range(w.projects_layout.count()):
-                    widget = w.projects_layout.itemAt(index).widget()
-                    if widget:
-                        widget.show()
                 self.fit_projects()
-                scroll.setValue(min(position, scroll.maximum()))
+                bar.setValue(min(position, bar.maximum()))
             finally:
                 if updates_enabled:
-                    w.projects_scroll.setUpdatesEnabled(True)
+                    tree.setUpdatesEnabled(True)
         self._sync_project_selection()
         w.project_label = w.project_buttons.get(w.selected_project)
-        w.crumb_project.setText(w.project_registry.display_name(w.project) if w.selected_project else "普通聊天")
-        w.crumb_project.setToolTip(str(w.selected_project) if w.selected_project else "未选择项目")
         w.project_registry.persist()
-        self.sync_context()
+
+    def _projects_state(self, grouped):
+        """Include the default workspace in the same invalidation as projects."""
+        w = self.w
+        snapshot = []
+        projects = w.project_registry.ordered_projects()
+        general = w.project_registry.general_project
+        if general is not None and (grouped.get(general) or w.project == general):
+            projects.insert(0, general)
+        for project in projects:
+            sessions = grouped[project]
+            sessions.sort(key=lambda s: (not self.is_pinned(s.session_id, project), -s.updated_at))
+            visible = sessions if project in self.show_all else sessions[:5]
+            title = '默认工作区' if project == general else w.project_registry.display_name(project)
+            snapshot.append((project, title, w.project_registry.is_pinned(project),
+                             w.project_registry.section(project), project in self.expanded, project in self.show_all,
+                             len(sessions), tuple((s.session_id, self.title(s), self.is_pinned(s.session_id, project))
+                                                  for s in visible if project in self.expanded)))
+        return theme.current(), tuple(snapshot)
 
     def _sync_project_selection(self):
         """A conversation change only changes selection, not project widgets."""
@@ -452,127 +338,207 @@ class SidebarNavigation:
                 children.verticalScrollBar().setValue(position)
 
     def _rebuild_projects(self, grouped):
+        """重建侧栏空间树。
+
+        空间导航只有这一处：一行一个空间，展开后会话就排在下面（参考界面的结构）。
+        原「空间工作区」总览页（一屏大卡片）与其平铺列表已删除。
+        """
         w = self.w
-        self._hide_session_card()   # 列表要整批换掉，钉在旧行上的卡片必须先收
+        self._hide_session_card()
+        self._clear_layout(w.project_tree_layout)
         self.project_lists = {}
-        while w.projects_layout.count():
-            widget = w.projects_layout.takeAt(0).widget()
-            if widget:
-                widget.hide()
-                widget.deleteLater()
+        self.project_groups = {}
         w.project_buttons = {}
-        previous_section = None
+        self._visible_sessions = sum(len(sessions) for sessions in grouped.values())
+        # The built-in workspace always precedes user project sections.
+        general = w.project_registry.general_project
+        if general is not None and (grouped.get(general) or w.project == general):
+            self._project_row(general, grouped.get(general, []), title="默认工作区", symbol="project")
+        groups = {}
         for project in w.project_registry.ordered_projects():
             section = "置顶" if w.project_registry.is_pinned(project) else w.project_registry.section(project)
-            if section != previous_section and (section or previous_section):
-                heading = QLabel(section or "未分区")
-                heading.setTextFormat(Qt.TextFormat.PlainText)
-                heading.setObjectName("projectSectionHeading")
-                heading.setContentsMargins(9, 7, 0, 3)
-                heading.setStyleSheet(f"color:{typography.MUTED}; font-size:12px; background:transparent;")
-                w.projects_layout.addWidget(heading)
-            previous_section = section
-            button = ProjectButton(w.project_registry.display_name(project))
-            button.setObjectName("projectButton")
-            button.setProperty("projectActive", project == w.project)
-            button.setProperty("expanded", project in self.expanded)
-            button.setProperty("projectPinned", w.project_registry.is_pinned(project))
-            button.setFixedHeight(34)
-            button.setToolTip(str(project))
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.clicked.connect(lambda _=False, p=project: self.select_project(p))
-            button.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            button.customContextMenuRequested.connect(
-                lambda pos, p=project, source=button: self.project_actions.show(p, source.mapToGlobal(pos)))
-            w.projects_layout.addWidget(button)
-            w.project_buttons[project] = button
-            sessions = grouped[project]
-            if project not in self.expanded or not sessions:
-                continue
-            container = QWidget()
-            layout = QVBoxLayout(container)
-            layout.setContentsMargins(26, 0, 0, 0)
-            layout.setSpacing(1)
-            children = type(w.sessions_box)()
-            children.setItemDelegate(ConversationDelegate(children))
-            children.setProperty("compactConversation", True)
-            children.setMouseTracking(True)
-            self.bind_hover_card(children)
-            children.setStyleSheet(w.sessions_box.styleSheet())
-            children.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            children.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            children.itemClicked.connect(w._queue_selected_session)
-            children.menuRequested.connect(lambda pos, source=children: w.conversation_view._show_session_menu(pos, source=source))
-            visible = sessions if project in self.show_all else sessions[:5]
-            for session in visible:
-                item = self.item(session, project)
-                children.addItem(item)
-            children.setFixedHeight(len(visible)*32+2)
-            layout.addWidget(children)
-            if len(sessions) > 5:
-                more = self.utility("收起" if project in self.show_all else "展开显示", lambda _=False, p=project: self.toggle_all(p), "展开或收起此项目的会话")
-                more.setStyleSheet(f"QPushButton {{ text-align:left; color:{typography.MUTED}; background:transparent; border:0; padding-left:9px; }}")
-                layout.addWidget(more)
-            w.projects_layout.addWidget(container)
-            self.project_lists[project] = children
+            groups.setdefault(section, []).append(project)
+        for section, projects in groups.items():
+            if section:
+                w.project_tree_layout.addWidget(self._tree_heading(section))
+            for project in projects:
+                self._project_row(project, grouped[project])
+        w.project_tree_layout.addStretch(1)
+        # 标题记的是**空间（项目）数量**，不是会话数：「空间 (6)」。会话数每行
+        # 末尾已经有了，标题再报一遍总数只会误导。默认工作区是内置空间，
+        # 不计入这个数——它只是会话的兜底去处。
+        spaces = len([project for project in w.project_buttons if project != general])
+        w.projects_heading.setText(f"空间 ({spaces})" if spaces else "空间")
+        w.projects_heading.setToolTip(
+            f"{spaces} 个空间" + (f" · 当前列出 {self._visible_sessions} 个会话"
+                                 if self._visible_sessions else ""))
+        # 刚建出来的控件带 WA_WState_Hidden：不 show() 的话布局把它们当空项跳过，
+        # 树的高度会算成 0，滚动区永远不出滚动条。老版本也是靠这一手。
+        for index in range(w.project_tree_layout.count()):
+            widget = w.project_tree_layout.itemAt(index).widget()
+            if widget is not None:
+                widget.show()
+        # 树的真实高度要当场定下来：`widgetResizable` 的滚动区只在自身尺寸变化时
+        # 重算内容高度，而刷新项目时滚动区并没变——不把最小高度写上，内容再高
+        # 也会被压进视口，滚动条永远是 0，恢复滚动位置也就无从谈起。
+        w.project_tree_layout.activate()
+        content = w.project_tree_scroll.widget()
+        if content is not None:
+            content.setMinimumHeight(w.project_tree_layout.sizeHint().height())
 
-    def sync_context(self):
-        selected = self.w.selected_project
-        self.context_project.setText(self.w.project_registry.display_name(selected) if selected else "选择项目")
-        self.context_project.setToolTip(("更改聊天项目" if selected else "选择项目")+"\nCtrl+Alt+Shift+O")
-        self.context_project.setIcon(self.context_icon("folder", "#30343b" if selected else "#8b8f93"))
-        # 圆角 = 按钮高的一半，跟着按钮走。写死 15px 的话，按钮一缩小圆角就比控件还大，
-        # 芯片会从"圆角块"变成"胶囊"。
-        chip_radius = self.context_project.height() // 2
-        theme.style_widget(self.context_project,
-            f"QPushButton {{ color:{'#2c3037' if selected else '#8b8f93'}; background:transparent; border:0; border-radius:{max(4, chip_radius - 6)}px; padding:0 4px; }} QPushButton:hover {{ background:rgba(180,184,193,60); }}", light=True)
-        theme.style_widget(self.project_chip, f"#projectSelection {{ background:{'#e6e7e9' if selected else 'transparent'}; border:0; border-radius:{chip_radius}px; }}", light=True)
-        self.clear_project.setVisible(selected is not None)
+    @staticmethod
+    def _clear_layout(layout):
+        while layout.count():
+            widget = layout.takeAt(0).widget()
+            if widget is not None:
+                widget.hide()
+                widget.deleteLater()
 
-    def sync_context_visibility(self):
-        """The project/computer row belongs to the unsent conversation draft."""
+    @staticmethod
+    def _tree_heading(section):
+        heading = QLabel(section)
+        heading.setObjectName("treeSectionHeading")
+        theme.style_widget(heading,
+            "QLabel { color:@faint; font-size:11px; font-weight:700; letter-spacing:.6px;"
+            " background:transparent; padding:8px 0 2px 8px; }")
+        return heading
+
+    def _project_row(self, project, sessions, *, title=None, symbol="folder"):
+        """项目行 +（展开时）它下面的会话子列表。"""
+        from .desktop_aether import ProjectRow
         w = self.w
-        session_id = w.session_id or w.context_runtime.session_id
-        state_key = f"chat_started/{w._project_session_key(w.project)}/{session_id}"
-        started = str(w._settings.value(state_key, False)).lower() in {"true", "1"}
-        has_user_message = any(
-            message.role == "user" and not message.tool_results
-            and bool(message.content.strip() or message.images or message.attachment_context)
-            for message in w.conversation.history
-        )
-        if has_user_message and not started:
-            # Rewind/compaction may replace history. The same session stays
-            # started; a new chat gets a fresh identity and no started marker.
-            started = True
-            w._settings.setValue(state_key, True)
-            w._settings.sync()
-        visible = not started
-        if self.context_header.isHidden() == visible:
-            # Hide the whole header, including its layout height. Hiding only
-            # the inner context widget leaves an empty strip above the input.
-            self.context_header.setVisible(visible)
-            self.surface.layout().invalidate()
-            self.surface.layout().activate()
-            self.surface.updateGeometry()
-            self.w.compose_layout.invalidate()
+        row = ProjectRow(title or w.project_registry.display_name(project), len(sessions),
+                         expanded=project in self.expanded, symbol=symbol)
+        row.setProperty("projectActive", project == w.project)
+        row.setProperty("projectPinned", w.project_registry.is_pinned(project))
+        row.setToolTip(str(project))
+        row.clicked.connect(lambda _=False, p=project: self.select_project(p, toggle=True))
+        if project in w.project_registry.paths:
+            row.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            row.customContextMenuRequested.connect(
+                lambda pos, p=project, source=row: self.project_actions.show(p, source.mapToGlobal(pos)))
+        w.project_tree_layout.addWidget(row)
+        w.project_buttons[project] = row
+        if project in self.expanded and sessions:
+            w.project_tree_layout.addWidget(self._session_group(project, sessions))
+
+    def _session_group(self, project, sessions):
+        """展开项目下的会话：背景铺满行，只将标题缩进一个层级。"""
+        w = self.w
+        container = QWidget()
+        # 固定高度：树里剩下的空间留给末尾的 stretch，否则容器会被撑高、
+        # 会话列表被挤到中间去（第一版就是这个样子）。
+        container.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        layout = QVBoxLayout(container)
+        # The delegate supplies the text indent; the list itself shares the
+        # project's full width so selection and hover backgrounds stay whole.
+        layout.setContentsMargins(0, 0, 0, 4)
+        layout.setSpacing(0)
+        children = SessionList()
+        children.setObjectName("sessionList")
+        children.setProperty("compactConversation", True)
+        children.setItemDelegate(ConversationDelegate(children))
+        children.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        children.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.bind_hover_card(children)
+        children.itemClicked.connect(w._queue_selected_session)
+        children.menuRequested.connect(
+            lambda pos, source=children: w.conversation_view._show_session_menu(pos, source=source))
+        visible = sessions if project in self.show_all else sessions[:5]
+        for session in visible:
+            children.addItem(self.item(session, project))
+        children.setFixedHeight(len(visible) * ConversationDelegate.COMPACT_ROW_HEIGHT + 2)
+        layout.addWidget(children)
+        if len(sessions) > 5:
+            more = self.utility("收起" if project in self.show_all else "展开全部",
+                                lambda _=False, p=project: self.toggle_all(p),
+                                "展开或收起此项目的会话")
+            more.setCursor(Qt.CursorShape.PointingHandCursor)
+            theme.style_widget(more,
+                "QPushButton { text-align:left; color:@muted; background:transparent; border:0;"
+                " padding:0 0 0 8px; font-size:12px; }"
+                "QPushButton:hover { color:@accent; }")
+            layout.addWidget(more)
+        self.project_lists[project] = children
+        self.project_groups[project] = container
+        container.session_signature = self._session_signature(project, sessions)
+        return container
+
+    def _session_signature(self, project, sessions):
+        visible = sessions if project in self.show_all else sessions[:5]
+        return (project in self.show_all, len(sessions),
+                tuple((s.session_id, self.title(s), self.is_pinned(s.session_id, project)) for s in visible))
+
+    def _toggle_project(self, project):
+        """Expand only this group; keep other rows, selections and widgets alive."""
+        w = self.w
+        self._hide_session_card()
+        self.expanded.symmetric_difference_update({project})
+        expanded = project in self.expanded
+        row = w.project_buttons[project]
+        row.setProperty('expanded', expanded)
+        row.update()
+        grouped = defaultdict(list)
+        for session, owner in self.entries:
+            grouped[owner].append(session)
+        snapshot = self._projects_state(grouped)
+        sessions = grouped[project]
+        group = self.project_groups.get(project)
+        if expanded and sessions and (group is None or group.session_signature != self._session_signature(project, sessions)):
+            if group is not None:
+                w.project_tree_layout.removeWidget(group)
+                group.hide()
+                group.deleteLater()
+            group = self._session_group(project, sessions)
+            w.project_tree_layout.insertWidget(w.project_tree_layout.indexOf(row)+1, group)
+        if group is not None:
+            group.setVisible(expanded and bool(sessions))
+        self._project_snapshot = snapshot
+        bar = w.project_tree_scroll.verticalScrollBar()
+        position = bar.value()
+        w.project_tree_layout.invalidate()
+        w.project_tree_layout.activate()
+        w.project_tree_scroll.widget().setMinimumHeight(w.project_tree_layout.sizeHint().height())
+        bar.setValue(min(position, bar.maximum()))
+        self._sync_project_selection()
 
     def fit_projects(self):
         w = self.w
-        w.projects_layout.activate()
-        height = w.projects_layout.sizeHint().height()+2
-        w.projects_scroll.setFixedHeight(min(height, max(90, int(w.side.height()*.43))))
+        has_projects = bool(w.project_buttons)
+        w.project_tree_scroll.setVisible(has_projects)
+        self.empty.setVisible(not has_projects)
+        self.empty.setText("还没有空间\n点右上角 ＋ 添加一个目录。")
 
-    def select_project(self, project):
+    def select_project(self, project, *, toggle=False):
+        """Sidebar rows only disclose groups; explicit project actions may switch."""
         w = self.w
+        if toggle:
+            self._toggle_project(project)
+            return
         if w.busy:
             return
-        if project == w.project:
-            self.expanded.symmetric_difference_update({project})
-        else:
-            self.expanded.add(project)
-            w._set_project(project, opened=True)
-        w._refresh_sessions()
-        w._layout_stage()
+        self.expanded.add(project)
+        switched = project != w.project
+        if switched:
+            # `_set_project` 已经把空间上次的会话、草稿恢复回来了。这里再调一次
+            # `new_chat()` 会把它顶掉，凭空多落一条空任务——用户看到的就是
+            # "每切一次空间就多一个「新任务」"。
+            if project == w._general_project:
+                w.clear_project_selection()
+            else:
+                w._set_project(project, opened=True)
+            if w.project != project:
+                return
+        self.scope.setCurrentIndex(0)
+        w._show_chat()
+        if w.session_id is None and getattr(w, "_project_restore_done", True):
+            # 这个空间没有可恢复的会话：按「新任务」同一套规则来——优先复用
+            # 已有的空任务（连带它的草稿），没有才把当前这张空白页就地落盘。
+            # 还原还在后台读大档案时（`_project_restore_done` 仍为 False）
+            # 不要抢先落一条空任务，否则档案一落地就多出一条"新任务"。
+            self.new_chat()
+        w.file_workspace.sync_visibility()
+        self.refresh_projects()
 
     def toggle_all(self, project):
         self.show_all.symmetric_difference_update({project})
@@ -587,35 +553,53 @@ class SidebarNavigation:
         except OSError as exc:
             w._set_status(f"无法保存当前会话：{exc}")
             return
-        w.new_chat()
+        w._close_settings_page()
+        w._show_chat()
+        view = w.conversation_view
+        if w.session_id and not w.conversation.history:
+            # Keep the binding, unsent text and attachments when New Task is
+            # pressed again. Also supersede any queued sidebar navigation.
+            view.cancel_pending_navigation()
+            w.input.setFocus()
+            return
+        unsaved_draft = not w.session_id and (w.input.toPlainText() or w._attached_files or w._attached_images)
+        reusable = None if unsaved_draft else next(
+            (session for session, project in w._iter_recent_sessions()
+             if project == w.project and is_empty_task(session)), None)
+        if reusable is not None:
+            view._request_session_open(
+                w.project, reusable.session_id, title=self.title(reusable),
+                from_sidebar=True, announce=False)
+            return
+        if w.conversation.history:
+            w.new_chat()
+        else:
+            # The initial, unsaved task can already contain a composer draft.
+            # Materialize it in place instead of resetting its page and input.
+            view.cancel_pending_navigation()
+            view._activate_page(w.conversation, session_key(w.project, None))
         try:
             w.session_controller.create_empty()
         except OSError as exc:
-            w._set_status(f"无法创建新聊天：{exc}")
+            w._set_status(f"无法创建新任务：{exc}")
             return
         if w.selected_project is not None:
             self.expanded.add(w.project)
         w.project_registry.visit_session(w.project, w.session_id)
-        w._set_chat_title("新聊天")
+        w._set_chat_title("新任务")
         w._remember_project_view()
         w._refresh_sessions()
         w._layout_stage()
-
-    def toggle_search(self):
-        self.search_open = not self.search_open
-        self.w.session_search.setVisible(self.search_open)
-        if self.search_open:
-            self.w.session_search.setFocus()
-        else:
-            self.w.session_search.clear()
+        w.input.setFocus()
 
     def open_menu(self):
         w = self.w
-        # 会话级动作放最前：深色档顶栏的「分享会话 / ⋯」都被隐藏了，这里（以及会话
-        # 右键菜单）是重命名 / 导出 / 删除在深色档唯一还看得见的入口。
+        # 会话级动作放在最前：顶栏那三枚按钮（分享 / Spark / ⋯）已整组删除，这里
+        # （以及会话右键菜单）是重命名 / 导出 / 删除 / 复制全文唯一还看得见的入口。
         w._topbar_menu(self.more, [
             ("重命名会话", w._rename_current_session),
             ("导出会话", lambda: w._export_current_session("markdown")),
+            ("复制全文", w._copy_conversation),
             ("删除会话", w._delete_current_session),
             (None, None),
             ("任务目标", w._edit_goal),
@@ -631,7 +615,8 @@ class SidebarNavigation:
         actions = [(w.project_registry.display_name(p), lambda _=False, p=p: w._set_project(p, opened=True))
                    for p in w.project_registry.ordered_projects()]
         if w.selected_project is not None:
-            actions.extend([(None, None), ("取消项目选择", w.clear_project_selection)])
+            actions.extend([(None, None), ("取消空间选择", w.clear_project_selection)])
         actions.append((None, None))
-        actions.append(("＋ 添加项目", w.change_project))
-        w._topbar_menu(self.context_project, actions)
+        actions.append(("＋ 添加空间", w.change_project))
+        # 顶栏项目面包屑已删除：键盘入口改为锚在侧栏「空间」标题的 ＋ 上。
+        w._topbar_menu(self.add_project, actions)

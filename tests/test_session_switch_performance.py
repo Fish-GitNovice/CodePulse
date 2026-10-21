@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from codepulse import desktop_conversations, desktop_glass
@@ -122,6 +123,18 @@ def _open(window, qapp, session_id):
     return perf_counter() - started
 
 
+def _scroll_earlier(window, qapp):
+    view = window.conversation_view
+    before = view._history_start
+    window.transcript.verticalScrollBar().setValue(0)
+    window.transcript._check_earlier_history()
+    deadline = monotonic() + 4
+    while view._history_start == before and monotonic() < deadline:
+        qapp.processEvents()
+        QTest.qWait(8)
+    assert view._history_start < before
+
+
 def test_small_history_is_fully_visible(window, qapp):
     elapsed = _open(window, qapp, "small")
 
@@ -151,10 +164,11 @@ def test_large_history_opens_with_bounded_first_screen(window, qapp):
     # range without replacing the complete model history.
     first_index = window.transcript.messages[0].history_index
     assert first_index is not None and first_index > 0
-    assert not window.transcript.more_button.isHidden()
-    window.transcript.more_button.click()
-    qapp.processEvents()
+    page, last = window.transcript, window.transcript.messages[-1]
+    assert not hasattr(page, 'more_button')
+    _scroll_earlier(window, qapp)
     assert window.transcript.messages[0].history_index < first_index
+    assert window.transcript is page and page.messages[-1] is last
     assert "回答 149" in window.transcript.messages[-1].body.toPlainText()
     assert len(window.conversation.history) == LARGE_TURNS * 2
 
@@ -165,16 +179,15 @@ def test_pages_eventually_reach_the_first_message(window, qapp):
     assert previous_index is not None and previous_index > 0
 
     for _ in range(10):
-        if window.transcript.more_button.isHidden():
+        if window.conversation_view._history_start == 0:
             break
-        window.transcript.more_button.click()
-        qapp.processEvents()
+        _scroll_earlier(window, qapp)
         current_index = window.transcript.messages[0].history_index
         assert current_index is not None and current_index < previous_index
         previous_index = current_index
 
     assert previous_index == 0
-    assert window.transcript.more_button.isHidden()
+    assert window.transcript._earlier_count == 0
     assert len(window.transcript.messages) == len(window.conversation.history) == 110
     assert "回答 54" in window.transcript.messages[-1].body.toPlainText()
 

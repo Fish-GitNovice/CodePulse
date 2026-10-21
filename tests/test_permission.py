@@ -26,9 +26,14 @@ def test_path_sandbox_resolves_symlink_and_new_children(tmp_path):
     try:
         link.symlink_to(outside, target_is_directory=True)
     except OSError:
-        if os.name != "nt":
-            raise
-        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], check=True, capture_output=True)
+        pass
+    if not link.exists():
+        # 两种情况都落到这里：① 无特权的 Windows 上 os.symlink 抛 OSError（常态）；
+        # ② 某些机器上安全软件/过滤层把链接创建**静默吞掉**——symlink_to 返回成功
+        # 却不创建任何东西。junction 不需要特权，且对 PathSandbox 的解析语义等价
+        # （同样是指向工程外目录的链接），用它兜底。
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+                       check=True, capture_output=True)
     sandbox = PathSandbox(project)
     assert sandbox.check("link/file.txt") is not None
     assert sandbox.check("inside/new.txt") is None

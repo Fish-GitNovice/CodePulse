@@ -107,7 +107,7 @@ def _ghost_button(text):
     theme.style_widget(
         item,
         "QPushButton { border: 1px solid rgba(150,175,200,150); border-radius: 8px; padding: 0 12px;"
-        " font-size: 13px; color: #2b3444; background: rgba(255,255,255,190); }"
+        " font-size:14px; color: #2b3444; background: rgba(255,255,255,190); }"
         "QPushButton:hover { background: rgba(255,255,255,235); }"
         "QPushButton:disabled { color: rgba(120,135,150,150); background: rgba(255,255,255,90); }")
     return item
@@ -136,7 +136,7 @@ class _FileRowDelegate(QStyledItemDelegate):
         state, added, removed = index.data(Qt.ItemDataRole.UserRole) or ("M", 0, 0)
         right = rect.right() - 10
         # 右侧 ± 统计先排，名字用剩下的宽度（- 在右、+ 在左，与 diff 习惯一致）。
-        stat_font = text_font(12)
+        stat_font = text_font(13)
         stat_metrics = QFontMetrics(stat_font)
         painter.setFont(stat_font)
         for text, color in ((f"-{removed}" if removed else "", "#b4233b"),
@@ -149,7 +149,7 @@ class _FileRowDelegate(QStyledItemDelegate):
             right -= width + 6
         # 徽标
         x = rect.x() + 10
-        badge_font = text_font(12)
+        badge_font = text_font(13)
         badge_font.setBold(True)
         painter.setFont(badge_font)
         painter.setPen(theme.color(_BADGE_COLORS.get(state, _BADGE_COLORS["M"])))
@@ -158,13 +158,13 @@ class _FileRowDelegate(QStyledItemDelegate):
         # 名字 + 目录：按现实宽度掐省略号
         path = Path(name)
         folder = str(path.parent).replace("\\", "/")
-        folder_font = text_font(12)
+        folder_font = text_font(13)
         folder_metrics = QFontMetrics(folder_font)
         folder_text = ""
         if folder not in ("", "."):
             folder_text = folder_metrics.elidedText(folder + "/", Qt.TextElideMode.ElideMiddle, 84)
         folder_width = folder_metrics.horizontalAdvance(folder_text) + 6 if folder_text else 0
-        name_font = text_font(13)
+        name_font = text_font(14)
         name_metrics = QFontMetrics(name_font)
         name_space = max(24, right - 6 - x - folder_width)
         name_text = name_metrics.elidedText(path.name, Qt.TextElideMode.ElideMiddle, name_space)
@@ -204,13 +204,13 @@ class TurnDiffViewer(GlassDialog):
         head = QHBoxLayout()
         head.setSpacing(10)
         self.title_label = QLabel(title)
-        self.title_label.setStyleSheet(f"background:transparent; color:{typography.INK}; font-size:15px;")
+        self.title_label.setStyleSheet(f"background:transparent; color:{typography.INK}; font-size:16px;")
         head.addWidget(self.title_label)
         total_added = sum(row[4] for row in self.rows)
         total_removed = sum(row[5] for row in self.rows)
         self.totals_label = QLabel()
         self.totals_label.setTextFormat(Qt.TextFormat.RichText)
-        self.totals_label.setStyleSheet("background:transparent; font-size:13px;")
+        self.totals_label.setStyleSheet("background:transparent; font-size:14px;")
         totals = _stats_html(total_added, total_removed)
         self.totals_label.setText(
             f'<span style="color:{typography.MUTED};">{len(self.rows)} 个文件</span>' + (f"　{totals}" if totals else ""))
@@ -233,7 +233,7 @@ class TurnDiffViewer(GlassDialog):
         theme.style_widget(
             self.filter,
             "QLineEdit { background: rgba(255,255,255,120); border: 1px solid rgba(150,175,200,120);"
-            " border-radius: 8px; padding: 0 10px; color: #2b3444; font-size: 13px; }")
+            " border-radius: 8px; padding: 0 10px; color: #2b3444; font-size:14px; }")
         left.addWidget(self.filter)
         self.file_list = QListWidget()
         self.file_list.setFrameShape(QFrame.Shape.NoFrame)
@@ -252,23 +252,23 @@ class TurnDiffViewer(GlassDialog):
         file_head.setSpacing(8)
         self.file_label = QLabel()
         self.file_label.setTextFormat(Qt.TextFormat.RichText)
-        self.file_label.setStyleSheet("background:transparent; font-size:13px;")
+        self.file_label.setStyleSheet("background:transparent; font-size:14px;")
         file_head.addWidget(self.file_label)
         file_head.addStretch()
         self.file_stats = QLabel()
         self.file_stats.setTextFormat(Qt.TextFormat.RichText)
-        self.file_stats.setStyleSheet("background:transparent; font-size:13px;")
+        self.file_stats.setStyleSheet("background:transparent; font-size:14px;")
         file_head.addWidget(self.file_stats)
         right.addLayout(file_head)
         self.body = ChatPlainTextEdit()
         self.body.setReadOnly(True)
-        self.body.setFont(text_font(13, mono=True))
+        self.body.setFont(text_font(14, mono=True))
         self.body.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         theme.style_widget(
             self.body,
             f"background: transparent; border: none; color: {typography.INK};"
             f" font-family: {typography.font_css(mono=True)};"
-            f" font-weight: {typography.font_weight(mono=True)}; font-size: 13px;")
+            f" font-weight: {typography.font_weight(mono=True)}; font-size:14px;")
         self.body.viewport().setAutoFillBackground(False)
         right.addWidget(self.body, 1)
         foot = QHBoxLayout()
@@ -278,7 +278,7 @@ class TurnDiffViewer(GlassDialog):
         self.next_button = _ghost_button("下一处")
         self.next_button.clicked.connect(lambda: self._jump_hunk(1))
         self.hint = QLabel()
-        self.hint.setStyleSheet(f"background:transparent; color:{typography.MUTED}; font-size:12px;")
+        self.hint.setStyleSheet(f"background:transparent; color:{typography.MUTED}; font-size:13px;")
         foot.addWidget(self.prev_button)
         foot.addWidget(self.next_button)
         foot.addStretch()
@@ -326,7 +326,7 @@ class TurnDiffViewer(GlassDialog):
         name, before, after, state, added, removed = self.rows[index]
         path = Path(name)
         folder = str(path.parent).replace("\\", "/")
-        badge = f'<span style="color:{theme.color(_BADGE_COLORS[state]).name()}; font-weight:600;">{state}</span>'
+        badge = f'<span style="color:{theme.color(_BADGE_COLORS[state]).name()}; font-weight:700;">{state}</span>'
         where = f'<span style="color:{typography.MUTED};">　{folder}/</span>' if folder not in ("", ".") else ""
         self.file_label.setText(f'{badge}　<span style="color:{typography.INK};">{path.name}</span>{where}')
         self.file_stats.setText(_stats_html(added, removed))

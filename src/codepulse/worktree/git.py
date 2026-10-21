@@ -81,7 +81,11 @@ async def has_worktree_changes(wt_path: str | Path, base_commit: str) -> bool:
     if not base_commit:
         return True
     try:
-        status = await run_git(wt_path, "status", "--porcelain")
+        # `.codepulse/sessions/` 是运行时自己写的诊断日志（requests.jsonl、工具结果
+        # 归档），不是子 Agent 留下的工作。不排除它的话，哪怕子 Agent 一个字没改，
+        # 跑完的 worktree 也永远"有未跟踪文件"，auto_cleanup 就从不清理了。
+        status = await run_git(wt_path, "status", "--porcelain", "--", ".",
+                               ":(exclude).codepulse/sessions")
     except RuntimeError:
         return True
     if status.strip():

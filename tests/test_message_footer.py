@@ -6,14 +6,14 @@ import time
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
-from PySide6.QtGui import QEnterEvent
+from PySide6.QtGui import QContextMenuEvent, QEnterEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 from codepulse import desktop_glass, desktop_theme as theme
 from codepulse import sessions as session_store
 from codepulse.conversation import Conversation
-from codepulse.desktop_chat import ChatMessage
+from codepulse.desktop_chat import ChatMessage, ChatTranscript
 from codepulse.llm import Message, ThinkingBlock
 from codepulse.preferences import Preferences
 from codepulse.sessions import save_session
@@ -46,6 +46,10 @@ def make_message(qapp):
         layout.addStretch()
         host.resize(620, 500)
         host.show()
+        qapp.processEvents()
+        message.body.clearFocus()
+        message.copy_button.clearFocus()
+        QApplication.sendEvent(message.column, QEvent(QEvent.Type.Leave))
         qapp.processEvents()
         windows.append(host)
         return message
@@ -80,36 +84,89 @@ def hover_event(event_type):
 
 @pytest.mark.parametrize("chosen", [theme.LIGHT, theme.DARK])
 @pytest.mark.parametrize("role", ["user", "assistant"])
-def test_clock_and_copy_are_visible_below_message_and_align_by_role(make_message, role, chosen):
+def test_clock_and_copy_are_always_visible_and_align_by_role(make_message, role, chosen, qapp):
     stamp = datetime(2025, 7, 16, 12, 24).timestamp()
     message = make_message(role, chosen, created_at=stamp)
     assert message.footer.isVisible()
     assert message.copy_button.isVisible() and message.copy_button.isEnabled()
     assert message.time_label.isVisible()
-    assert message.time_label.text() == "12:24"
+    assert message.copy_button.revealed
+    assert not hasattr(message, "more_button") and not hasattr(message, "model_label")
+    QApplication.sendEvent(message.column, hover_event(QEvent.Type.Enter))
+    qapp.processEvents()
+    assert message.time_label.isVisible() and message.copy_button.revealed
+    assert message.time_label.text() == "7月16日 12:24"
     assert message.column_layout.indexOf(message.footer_slot) >= 0
     content = message.user_bubble if role == "user" else message.body
     assert bounds(message.footer_slot, message).top() > bounds(content, message).bottom()
     icon = bounds(message.copy_button, message.column)
     if role == "user":
         assert message.column.width() - 1 - icon.right() <= 1
+        # 编辑入口常驻在「时间」与「复制」之间。
+        edit = bounds(message.edit_button, message.column)
+        assert edit.right() <= icon.left()
+        assert edit.left() >= bounds(message.time_label, message.column).right()
     else:
-        assert bounds(message.time_label, message.column).left() <= 1
-    assert message.edit_button is None or message.edit_button.isHidden()
+        assert icon.left() <= 1
+        assert bounds(message.time_label, message.column).left() > icon.right()
+        assert message.edit_button is None
 
 
 @pytest.mark.parametrize("chosen", [theme.LIGHT, theme.DARK])
-def test_pointer_enter_leave_never_hides_or_repositions_footer(make_message, qapp, chosen):
-    message = make_message("user", chosen, text="稍长一些的内容。" * 12)
+def test_narrow_user_column_keeps_the_full_date_and_actions(make_message, qapp, chosen):
+    message = make_message("user", chosen, text="你好", created_at=datetime(2026, 10, 20, 19, 5).timestamp())
+    message.set_width(180)
+    settle_layout(qapp)
+    assert message.column.width() <= 180
+    assert message.user_bubble.width() < message.column.width()
+    assert message.time_label.width() >= message.time_label.sizeHint().width()
+    clock, edit, copy = [bounds(widget, message.column)
+                         for widget in (message.time_label, message.edit_button, message.copy_button)]
+    assert 0 <= clock.left() < clock.right() < edit.left() < edit.right() < copy.left()
+    assert copy.right() < message.column.width()
+
+
+@pytest.mark.parametrize("chosen", [theme.LIGHT, theme.DARK])
+@pytest.mark.parametrize("role", ["user", "assistant"])
+def test_pointer_enter_leave_keeps_footer_visible_without_repositioning(make_message, qapp, chosen, role):
+    message = make_message(role, chosen, text="稍长一些的内容。" * 12)
     before = (message.height(), message.column.geometry(), bounds(message.footer_slot, message))
-    for watched in (message, message.column, message.body, message.copy_button):
+    for _ in range(3):
         for event_type in (QEvent.Type.Enter, QEvent.Type.Leave):
-            QApplication.sendEvent(watched, hover_event(event_type))
+            QApplication.sendEvent(message.column, hover_event(event_type))
             qapp.processEvents()
             assert message.footer.isVisible()
             assert message.time_label.isVisible()
             assert message.copy_button.isVisible()
+            assert message.copy_button.revealed
             assert (message.height(), message.column.geometry(), bounds(message.footer_slot, message)) == before
+
+
+@pytest.mark.parametrize("role", ["user", "assistant"])
+def test_keyboard_focus_keeps_timestamp_and_copy_visible(make_message, qapp, role):
+    message = make_message(role)
+    QApplication.setActiveWindow(message.window())
+    qapp.processEvents()
+    assert message.time_label.isVisible()
+    message.copy_button.setFocus(Qt.FocusReason.TabFocusReason)
+    qapp.processEvents()
+    assert message.copy_button.hasFocus()
+    assert message.time_label.isVisible() and message.copy_button.revealed
+    QTest.keyClick(message.copy_button, Qt.Key.Key_Space)
+    assert QApplication.clipboard().text() == message.copy_text()
+    message.copy_button.clearFocus()
+    qapp.processEvents()
+    assert message.time_label.isVisible()
+    assert message.copy_button.revealed
+
+
+def test_mouse_copy_keeps_user_footer_visible_after_pointer_leaves(make_message, qapp):
+    message = make_message('user')
+    QTest.mouseClick(message.copy_button, Qt.MouseButton.LeftButton)
+    QApplication.sendEvent(message.column, hover_event(QEvent.Type.Leave))
+    qapp.processEvents()
+    assert message.copy_button.copied
+    assert message.time_label.isVisible() and message.copy_button.revealed
 
 
 def test_copy_preserves_rendered_markdown_newlines_code_and_confirmation(make_message, qapp):
@@ -134,12 +191,14 @@ def test_clock_stays_separate_from_live_and_finished_elapsed_time(make_message):
     message = make_message(created_at=stamp)
     activity = message.add_activity(time.monotonic() - 90)
     activity.tick()
-    assert "正在处理" in activity.elapsed_label.text()
-    assert message.time_label.text() == "09:05"
+    assert activity.elapsed_label.text() == "已处理 1分30秒"
+    assert message.time_label.text() == "7月16日 09:05"
     activity.finish(elapsed_seconds=90)
     message._refresh_footer()
-    assert activity.summary_toggle.text() == "已处理 1m30s"
-    assert message.time_label.text() == "09:05"
+    assert activity.summary_toggle.isVisible() and activity.elapsed >= 90
+    assert activity.summary_toggle.text() == "已完成，用时 1分30秒"
+    assert not activity.summary_toggle.isEnabled()  # No empty disclosure.
+    assert message.time_label.text() == "7月16日 09:05"
     assert message.time_label.isVisible()
 
 
@@ -164,12 +223,13 @@ def test_process_precedes_answer_without_owning_its_content(make_message, qapp, 
         button.click()
     activity.finish()
     settle_layout(qapp)
-    assert activity.summary_toggle.isVisible()
-    assert bounds(activity.summary_toggle, message).bottom() < bounds(message.body, message).top()
+    assert activity.summary_toggle.isVisible() and message.body.isVisible()
     activity.summary_toggle.click()
+    assert activity.activities_toggle.isVisible() and activity.process_content.isHidden()
+    activity.activities_toggle.click()
     settle_layout(qapp)
-    assert activity.reasoning.isVisible()
-    assert bounds(activity.summary_toggle, message).bottom() < bounds(message.body, message).top()
+    assert next(iter(activity._thought_rows.values())).isVisible()
+    assert activity.reasoning_label.isHidden()
     assert bounds(activity, message).bottom() < bounds(message.body, message).top()
     assert bounds(message.body, message).bottom() < bounds(message.footer_slot, message).top()
 
@@ -180,21 +240,112 @@ def test_elapsed_header_stays_above_reply_through_theme_changes_and_collapse(mak
     activity.add_reasoning("思考过程。")
     assert activity.summary_toggle.isHidden()
     activity.finish(elapsed_seconds=15)
+    activity.summary_toggle.click()
     for chosen in (theme.DARK, theme.LIGHT):
         theme.set_theme(chosen)
         message.apply_appearance(Preferences(theme=chosen, chat_font_size=14))
         for _ in range(2):
-            activity.summary_toggle.click()
+            activity.activities_toggle.click()
             settle_layout(qapp)
-            assert activity.summary_toggle.text().startswith("已处理 15s")
-            assert bounds(activity.summary_toggle, message).bottom() < bounds(message.body, message).top()
+            assert activity.activities_toggle.isVisible()
+            assert activity.elapsed >= 15
+            assert '用时 15秒' in activity.activities_toggle.toolTip()
             if activity.isVisible():
                 assert bounds(activity, message).bottom() < bounds(message.body, message).top()
             assert message.body.isVisible() and '回答正文' in message.body.toPlainText()
     activity.set_show_elapsed(False)
     settle_layout(qapp)
-    assert activity.summary_toggle.isVisible() and "已处理" not in activity.summary_toggle.text()
-    assert bounds(activity.summary_toggle, message).bottom() < bounds(message.body, message).top()
+    assert activity.activities_toggle.isVisible() and '用时' not in activity.activities_toggle.toolTip()
+    assert activity.process_content.isHidden()
+    assert bounds(activity, message).bottom() < bounds(message.body, message).top()
+
+
+@pytest.mark.parametrize('historical', [False, True])
+@pytest.mark.parametrize('chosen', [theme.LIGHT, theme.DARK])
+def test_completion_arrow_never_hides_answer_or_its_actions(make_message, qapp, historical, chosen):
+    message = make_message(chosen=chosen, text='保留这段 **模型回复**。', historical=historical)
+    activity = message.add_activity()
+    activity.add_reasoning('只应随完成箭头收起的思考过程。')
+    if historical:
+        message.set_body_preview('完整历史回复。' * 100)
+    card = message.add_change_summary([('example.py', 1, 0)])
+    activity.finish(elapsed_seconds=15)
+    expected = message.body.toPlainText()
+    for expanded in (False, True, False, True, False):
+        if activity._history_expanded != expanded:
+            activity.summary_toggle.click()
+        qapp.processEvents()
+        assert activity.isVisible() == expanded
+        assert activity.summary_toggle.isVisible()
+        assert message.body.isVisible() and message.body.toPlainText() == expected
+        assert message.footer.isVisible() and message.time_label.isVisible()
+        assert message.copy_button.isVisible() and message.copy_button.isEnabled()
+        assert card.isVisible()
+        if historical:
+            assert message.body_expand_button.isVisible()
+    message.copy_button.click()
+    expected_copy = '完整历史回复。' * 100 if historical else '保留这段 模型回复。'
+    assert QApplication.clipboard().text() == expected_copy
+
+
+@pytest.mark.parametrize('ending, title', [({}, '已完成'), ({'error': 'offline'}, '请求失败'),
+                                        ({'stopped': True}, '已停止')])
+def test_completion_disclosure_reports_actual_outcome(make_message, qapp, ending, title):
+    message = make_message(text='保留已生成的正文。')
+    activity = message.add_activity(time.monotonic())
+    activity.add_reasoning('已有的思考记录。')
+    activity.finish(elapsed_seconds=2709, **ending)
+    settle_layout(qapp)
+    assert activity.summary_toggle.isVisible()
+    assert activity.summary_toggle.text() == title + '，用时 45分9秒'
+    assert message.body.isVisible()
+    QTest.keyClick(activity.summary_toggle, Qt.Key.Key_Space)
+    assert activity.activities_toggle.isVisible()
+    assert '用时 45分9秒' in activity.activities_toggle.toolTip()
+    assert activity.process_content.isHidden()
+    QTest.keyClick(activity.activities_toggle, Qt.Key.Key_Space)
+    settle_layout(qapp)
+    thought = next(iter(activity._thought_rows.values()))
+    assert thought.isVisible() and activity.summary_toggle.expanded
+    assert thought.toggle.text() == '深度思考'
+    assert thought.browser is None
+    assert '保留已生成的正文' in message.body.toPlainText()
+
+
+def test_long_completed_process_opens_at_header_without_bottom_jump(qapp):
+    view = ChatTranscript()
+    view.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    view.resize(640, 420)
+    message = view.start_message('assistant')
+    activity = message.add_activity(time.monotonic())
+    activity.add_reasoning('逐项检查入口、依赖和测试结果。\n\n' * 50)
+    message.append('最终回答始终保留。')
+    activity.finish(elapsed_seconds=286)
+    view.show()
+    try:
+        settle_layout(qapp)
+        before = activity.header.mapTo(view.viewport(), QPoint()).y()
+        assert view.follow_bottom
+        QTest.mouseClick(activity.summary_toggle, Qt.MouseButton.LeftButton)
+        QTest.mouseClick(activity.activities_toggle, Qt.MouseButton.LeftButton,
+                         pos=activity.activities_toggle.interactive_rect().center())
+        thought = next(iter(activity._thought_rows.values()))
+        thought.toggle.click()
+        settle_layout(qapp)
+        assert not view.follow_bottom and activity.process_content.isVisible()
+        assert abs(activity.header.mapTo(view.viewport(), QPoint()).y()-before) <= 1
+        assert thought.browser.height() > 200
+        assert thought.browser.height() >= thought.browser.document().size().height()
+        assert thought.browser.verticalScrollBar().maximum() == 0
+        assert view.verticalScrollBar().maximum() > 0
+        assert message.body.isVisible()
+        activity.activities_toggle.click()
+        settle_layout(qapp)
+        assert not activity.process_content.isVisible() and message.body.isVisible()
+    finally:
+        view.close()
+        view.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 @pytest.mark.parametrize("ending", [{}, {"error": "offline"}, {"stopped": True}])
@@ -222,9 +373,12 @@ def test_reply_footer_waits_for_turn_end_through_theme_and_timestamp_changes(mak
     before = (message.height(), message.column.geometry(), bounds(message.footer_slot, message))
     message.set_generating(False)
     settle_layout(qapp)
-    assert message.footer.isVisible() and message.time_label.text() == "12:24"
-    assert message.copy_button.isVisible() and message.copy_button.isEnabled()
+    assert message.footer_slot.isVisible() and message.body.isVisible()
     assert (message.height(), message.column.geometry(), bounds(message.footer_slot, message)) == before
+    activity.summary_toggle.click()
+    settle_layout(qapp)
+    assert message.footer.isVisible() and message.time_label.text() == "7月16日 12:24"
+    assert message.copy_button.isVisible() and message.copy_button.isEnabled()
 
 
 def test_theme_round_trip_keeps_footer_in_layout_and_visible(make_message, qapp):
@@ -237,7 +391,7 @@ def test_theme_round_trip_keeps_footer_in_layout_and_visible(make_message, qapp)
         assert message.column_layout.indexOf(message.footer_slot) >= 0
         assert message.footer.isVisible()
         assert message.time_label.isVisible()
-        assert message.copy_button.isVisible()
+        assert message.copy_button.revealed
         assert bounds(message.footer_slot, message).top() > bounds(message.user_bubble, message).bottom()
 
 
@@ -273,15 +427,20 @@ def test_restored_history_retains_clock_and_first_aggregated_assistant_timestamp
             window._open_session_by_id("clock-history")
             qapp.processEvents()
             user, assistant = window.transcript.messages
-            assert user.time_label.text() == "12:24"
-            assert assistant.time_label.text() == "12:25"
+            assert user.time_label.text() == "7月16日 12:24"
+            assert assistant.time_label.text() == "7月16日 12:25"
             assert "第一段回答" in assistant.body.toPlainText()
             assert "第二段回答" in assistant.body.toPlainText()
+            assert assistant.activity.summary_toggle.isVisible()
+            if not assistant.activity._history_expanded:
+                assert assistant.body.isVisible()
+                assistant.activity.summary_toggle.click()
             assert user.footer.isVisible() and assistant.footer.isVisible()
             if assistant.activity.process_content.isHidden():
-                assistant.activity.summary_toggle.click()
+                assistant.activity.activities_toggle.click()
             settle_layout(qapp)
-            assert bounds(assistant.activity.summary_toggle, assistant).bottom() < bounds(assistant.body, assistant).top()
+            assert assistant.activity.summary_toggle.isVisible()
+            assert assistant.activity.activities_toggle.isVisible()
             assert bounds(assistant.activity, assistant).bottom() < bounds(assistant.body, assistant).top()
     finally:
         window.close()
@@ -312,7 +471,7 @@ def test_live_reply_clock_matches_the_first_stored_reply(make_message):
     adapter = DesktopConversationView(window, dialog_factory=None, session_popup_factory=None,
                                       button_factory=None, label_factory=None)
     adapter._sync_reply_timestamp()
-    assert message.time_label.text() == "12:25"
+    assert message.time_label.text() == "7月16日 12:25"
     assert [record.created_at for record in conversation.history] == [base, base+60, base+180]
 
 
@@ -321,3 +480,17 @@ def test_malformed_old_timestamp_stays_visible_without_inventing_a_clock(make_me
     assert message.time_label.text() == "--:--"
     assert message.time_label.isVisible()
     assert message.copy_button.isVisible()
+
+
+def test_user_message_body_has_no_context_menu(make_message, qapp):
+    """用户消息的复制/编辑都在页脚常驻，右键不再弹那层菜单。"""
+    message = make_message("user", theme.LIGHT, text="为什么要这样")
+    assert message.body.suppress_context_menu
+    position = message.body.viewport().rect().center()
+    QApplication.sendEvent(message.body.viewport(), QContextMenuEvent(
+        QContextMenuEvent.Reason.Mouse, position,
+        message.body.viewport().mapToGlobal(position)))
+    qapp.processEvents()
+    assert QApplication.activePopupWidget() is None
+    # 助手正文仍保留复制/全选/链接这些纯文本操作。
+    assert not make_message("assistant", theme.LIGHT, text="助手回复").body.suppress_context_menu

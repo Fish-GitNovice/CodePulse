@@ -41,6 +41,7 @@ from .history_window import HISTORY_PAGE_CHARS, record_display_chars
 from .llm import ImageBlock, Message, ThinkingBlock, ToolResultBlock, ToolUseBlock
 
 TITLE_MAX_CHARS = 80
+PREVIEW_MAX_CHARS = 320
 
 # ── 客户端作用域 ──────────────────────────────────────────────────────────
 #
@@ -98,6 +99,29 @@ class SessionMeta:
     provider: str
     size_bytes: int = 0
     explicitly_created: bool = False
+    # Latest assistant prose, kept short for the sidebar's hover preview.
+    preview: str = ""
+
+
+def _preview_text(content: str) -> str:
+    """Flatten assistant markdown into a quiet one-paragraph card preview."""
+    text = content or ""
+    text = re.sub(r"```.*?```", " ", text, flags=re.S)
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"`([^`]*)`", r"\1", text)
+    text = re.sub(r"[*_#>]+", "", text)
+    text = " ".join(text.split())
+    if len(text) > PREVIEW_MAX_CHARS:
+        text = text[:PREVIEW_MAX_CHARS].rstrip() + "…"
+    return text
+
+
+def _last_assistant_preview(messages) -> str:
+    for message in reversed(messages):
+        if message.role == "assistant" and message.content.strip():
+            return _preview_text(message.content)
+    return ""
 
 
 def sessions_dir(cwd: str | Path, client: str | None = None) -> Path:
@@ -113,7 +137,7 @@ def sessions_dir(cwd: str | Path, client: str | None = None) -> Path:
 
 
 def new_session_id() -> str:
-    """时间戳前缀 + UUID：文件名按创建时间排序，并避免新聊天 ID 碰撞。"""
+    """时间戳前缀 + UUID：文件名按创建时间排序，并避免新任务 ID 碰撞。"""
     stamp = time.strftime("%Y%m%d-%H%M%S")
     return f"{stamp}-{uuid.uuid4().hex}"
 
@@ -414,6 +438,7 @@ class _ArchiveReplay:
         self.stopped = False
         self.saved_title: str | None = None
         self.fallback_title: str | None = None
+        self.preview = ""
         self.original_seen = False
         self.updated = 0.0
         self.model = ""
@@ -472,6 +497,7 @@ class _ArchiveReplay:
         self.last_valid = 0
         self.pending = set()
         self.stopped = False
+        self.preview = ""
         for message in replacement:
             self._accept(message)
         if not self.original_seen:
@@ -497,6 +523,8 @@ class _ArchiveReplay:
                 return
             self.pending.update(ids)
         self.count += 1
+        if message.role == "assistant" and message.content.strip():
+            self.preview = _preview_text(message.content)
         if self.keep_messages:
             self.result_tail.append(message)
         if not self.pending:
@@ -518,7 +546,8 @@ class _ArchiveReplay:
         title = (_read_title_override(path.with_name("metadata.json")) or self.saved_title
                  or self.fallback_title or "未命名会话")
         return SessionMeta(session_id, title, self.updated or stat.st_mtime, self.last_valid,
-                           self.model, self.provider, stat.st_size, self.explicitly_created)
+                           self.model, self.provider, stat.st_size, self.explicitly_created,
+                           self.preview)
 
     # ── 缓存往返 ────────────────────────────────────────────────────────
 
@@ -536,6 +565,7 @@ class _ArchiveReplay:
             "model": self.model,
             "provider": self.provider,
             "explicitly_created": self.explicitly_created,
+            "preview": self.preview,
         }
         if with_messages:
             payload["messages"] = self.messages
@@ -559,6 +589,7 @@ class _ArchiveReplay:
         replay.model = payload["model"] or ""
         replay.provider = payload["provider"] or ""
         replay.explicitly_created = bool(payload["explicitly_created"])
+        replay.preview = str(payload.get("preview", ""))
         replay.offset = int(payload["position"]["offset"])
         return replay
 
@@ -701,6 +732,7 @@ def save_session(
         message_count=len(messages),
         model=model,
         provider=provider,
+        preview=_last_assistant_preview(messages),
     )
     with Writer(cwd, session_id, model=model, provider=provider) as writer:
         if title is not None or saved_title is not None:
@@ -814,6 +846,7 @@ def _load_legacy(path: Path, session_id: str) -> tuple[SessionMeta, Conversation
         message_count=len(messages),
         model=payload.get("model", ""),
         provider=payload.get("provider", ""),
+        preview=_last_assistant_preview(messages),
     )
     conversation = Conversation()
     conversation.history = messages
@@ -836,6 +869,52 @@ def _title_candidate(message: Message) -> str | None:
     return title[:TITLE_MAX_CHARS] + "…" if len(title) > TITLE_MAX_CHARS else title
 
 
+# 首屏探针的读取窗口：从档案尾部倒着读，够首屏条数就停。
+_PROBE_WINDOW_BYTES = 128 * 1024
+# 倒着读的上限：尾部全是巨型记录时不再继续扩窗，按已读到的内容估计即可。
+_PROBE_WINDOW_LIMIT = 8 * 1024 * 1024
+
+
+def _probe_tail(path: Path, records: int, window: int) -> deque[Message]:
+    """Newest messages found in the last ``window`` bytes of a JSONL archive.
+
+    A snapshot/compact record replaces everything written before it, so the
+    records that survive inside the window are the newest ones whether that
+    replacement marker sits inside the window or before it.
+    """
+    size = path.stat().st_size
+    start = max(0, size - window)
+    with path.open("rb") as handle:
+        handle.seek(start)
+        blob = handle.read(size - start)
+    lines = blob.split(b"\n")
+    if start > 0:
+        lines = lines[1:]  # The first piece is a partial line; the probe starts after it.
+    tail: deque[Message] = deque(maxlen=records)
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            record = json.loads(raw.decode("utf-8", "replace"))
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(record, dict) or record.get("type") == "metadata":
+            continue
+        if record.get("type") in {"compact", "compact_boundary", "snapshot"}:
+            tail.clear()
+            replacement = record.get("messages")
+            if isinstance(replacement, list):
+                for item in replacement:
+                    message = _valid_message(item)
+                    if message is not None:
+                        tail.append(message)
+            continue
+        message = _valid_message(record)
+        if message is not None:
+            tail.append(message)
+    return tail
+
+
 def first_screen_work(cwd: str | Path, session_id: str, *, records: int) -> int:
     """Estimate the render work a first page of the newest messages costs.
 
@@ -849,9 +928,11 @@ def first_screen_work(cwd: str | Path, session_id: str, *, records: int) -> int:
     The archive is parsed record by record and only ``record_display_chars`` runs
     per message — no ``Conversation`` is built, no tool chain is validated. That
     keeps the probe cheap enough to run before every open.
+
+    只读文件尾部：首屏画的是**最新**的那几条，更早的记录对"打开要多久"没有
+    贡献。以前这里从头流式扫完整档，等于把即将在后台/内联执行的 `load_session`
+    先预演一遍——一个 20 MB 的档案光探针就要几十毫秒，还跑在界面线程上。
     """
-
-
     jsonl_path = get_session_file_path(str(cwd), session_id)
     if not jsonl_path.exists():
         # Legacy ``.json`` archives load whole; fall back to their size as a rough
@@ -861,35 +942,20 @@ def first_screen_work(cwd: str | Path, session_id: str, *, records: int) -> int:
         except OSError:
             return 0
 
-    # Keep only the tail: the first screen shows the newest messages, so earlier
-    # ones never contribute to what opening would cost. A bounded deque holds
-    # that tail while streaming the file once, from start to end.
+    # Keep only the tail: a bounded deque holds the newest messages while the
+    # window is grown backwards until it is full or the file runs out.
     tail: deque[Message] = deque(maxlen=records)
-    try:
-        with jsonl_path.open(encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                try:
-                    record = json.loads(line)
-                except (ValueError, TypeError):
-                    continue
-                if not isinstance(record, dict) or record.get("type") == "metadata":
-                    continue
-                if record.get("type") in {"compact", "compact_boundary", "snapshot"}:
-                    # A snapshot replaces the whole transcript; reset the tail to
-                    # its contents so only post-snapshot records follow it.
-                    tail.clear()
-                    replacement = record.get("messages")
-                    if isinstance(replacement, list):
-                        for item in replacement:
-                            message = _valid_message(item)
-                            if message is not None:
-                                tail.append(message)
-                    continue
-                message = _valid_message(record)
-                if message is not None:
-                    tail.append(message)
-    except OSError:
-        return 0
+    window = _PROBE_WINDOW_BYTES
+    while True:
+        try:
+            tail = _probe_tail(jsonl_path, records, window)
+        except OSError:
+            return 0
+        if len(tail) >= records or window >= _PROBE_WINDOW_LIMIT:
+            break
+        if window >= jsonl_path.stat().st_size:
+            break
+        window *= 4
     # The count bound came from the deque; now apply the same character bound the
     # pager uses, walking the tail from newest to oldest.
     messages = list(tail)
@@ -963,6 +1029,7 @@ def _listed_legacy_meta(path: Path, fingerprint: tuple[int, int, int]) -> Sessio
         message_count=len(messages),
         model=payload.get("model", ""),
         provider=payload.get("provider", ""),
+        preview=_last_assistant_preview(messages),
     )
 
 
@@ -997,8 +1064,10 @@ def _live_meta(cwd: str, session_id: str, messages) -> SessionMeta:
         path = get_session_file_path(str(cwd), session_id)
         meta = _scan_jsonl_meta(path, session_id)
     updated = max((float(m.created_at) for m in messages if m.created_at), default=0.0)
+    preview = _last_assistant_preview(messages) or meta.preview
     return _remember_meta(cwd, session_id, replace(
-        meta, message_count=len(messages), updated_at=updated or meta.updated_at))
+        meta, message_count=len(messages), updated_at=updated or meta.updated_at,
+        preview=preview))
 
 
 def list_sessions(cwd: str, *, live: dict[str, list] | None = None) -> list[SessionMeta]:

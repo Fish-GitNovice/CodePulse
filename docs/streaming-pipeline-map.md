@@ -104,10 +104,10 @@
 | --- | --- |
 | `desktop_chat.py` `ChatTranscript` | 消息滚动区：贴底跟随（`follow_bottom`，用户上翻暂停）、边缘渐隐、批次恢复 `restore_batch`、`start_message` / `append_text` / `reasoning` / `tool_event` / `start_activity` / `activity` / `set_busy` |
 | `desktop_chat.py` `ChatMessage` | 单条消息容器（正文 `body`、过程区 `activity`、footer、图片）。`append()` 把 assistant 文本导入 `stream`；`_render_text` → `_append_markdown` → `MarkdownStream.render`；`_style_markdown` / `_markdown_fragment` / `_highlight_code_blocks` / `_refresh_code_overlays`；`_defer_document_work()` 合并样式风暴（否则一次 append 触发几百次整文档重排） |
-| `desktop_chat.py` `ChatTextBrowser` | 圆角代码卡与复制按钮的 paint；不绘制流式光标（按需求移除） |
+| `desktop_chat.py` `ChatTextBrowser` | 整列宽圆角代码卡与右上角复制图标的 paint；不绘制流式光标（按需求移除） |
 | `desktop_chat.py` `ActivityPanel` | 过程区：思考块（`ThoughtBlock`）、工具记录（`ToolRecord`）、叙述 run、阶段条（`PhaseBar`）、耗时。`tool_event` → `_render_tool_event`；`begin_waiting` / `response_started` / `set_phase` / `waiting` / `finish`（**finish 会驱动 `stream.finish`，最终把 Markdown 定稿**） |
 | `desktop_chat.py` `ToolRecord` | 工具卡：标题 / kind / 状态点 / 计时 / `+A -D` / 输出折叠 |
-| `desktop_chat.py` `MessageSurface` `UserBubble` `TurnSummaryCard` | 气泡 / 变更汇总卡（diff、撤销） |
+| `desktop_chat.py` `MessageSurface` `UserBubble` `TurnSummaryCard` | 用户消息容器（无底框，只留内边距）/ 变更汇总卡（diff、撤销） |
 | `desktop_thinking.py` `ThinkingLabel` | 扫光等待指示：16ms 重绘、光带 1.8s 循环、淡出 0.18s；只画字，不碰文档 |
 | `stream_widgets.py` `ThoughtBlock` / `PlanCard` / `PhaseBar` | 可折叠思考入口 / 计划卡 / 阶段+耗时条（2.2s 扫光，阶段文案见 `LABELS`） |
 
@@ -120,7 +120,7 @@
   flush 即时。回合结束时 `activity.finish(elapsed_seconds=…)` 触发 `stream.finish()` 定稿 Markdown。
 - 首屏默认最近 **48 条 / 每条正文预览 12 000 字符**（`history_window.py`：
   `INITIAL_HISTORY_RECORDS` / `HISTORY_PAGE_RECORDS` / `ASSISTANT_PREVIEW_CHARS`），
-  更长内容用「查看全文」展开；「加载更早消息」分页。
+  更长内容用「查看全文」展开；桌面历史消息在接近顶部时自动增补，不再显示加载按钮。
 
 ### 1.8 终端 TUI 的对应物（独立渲染）
 

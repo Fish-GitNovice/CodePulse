@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QEvent, QSize, Qt
-from PySide6.QtGui import QColor, QPainter, QPixmap
+from PySide6.QtGui import QColor, QPainter, QPalette, QPixmap
 from PySide6.QtWidgets import QApplication
 
 from codepulse import desktop_glass, desktop_theme as theme, desktop_typography as typography
@@ -196,14 +196,17 @@ def test_apply_theme_retints_stylesheets_and_paint(window):
     window.apply_theme(theme.DARK)
     dark_sheet = window.styleSheet()
     dark_status_sheet = window.status.styleSheet()
+    dark_title = window.chat_title.palette().color(QPalette.ColorRole.WindowText)
     assert theme.is_dark() is True
     assert typography.INK == typography.DARK_INK
 
     window.apply_theme(theme.LIGHT)
     assert theme.is_dark() is False
     assert theme.current() == theme.LIGHT
-    # 主窗口用的是登记过模板的那份样式表：必须真的换了内容。
-    assert window.styleSheet() != dark_sheet
+    # The window's metrics stylesheet stays fixed; bounded chrome branches
+    # change colors without repolishing every offscreen historical widget.
+    assert window.styleSheet() == dark_sheet
+    assert window.chat_title.palette().color(QPalette.ColorRole.WindowText) != dark_title
     assert window.status.styleSheet() != dark_status_sheet
     assert typography.INK == typography.LIGHT_INK
 
@@ -226,7 +229,6 @@ def test_top_chrome_keeps_the_reference_layout_across_all_theme_choices(window, 
                         scheme["value"] if name == theme.SYSTEM else original_resolve(name, app=app))
     chrome = window.reference_chrome
     reference_geometry = None
-    sheets = {}
     for choice, effective in ((theme.DARK, theme.DARK), (theme.LIGHT, theme.LIGHT),
                               (theme.SYSTEM, theme.LIGHT), (theme.SYSTEM, theme.DARK),
                               (theme.LIGHT, theme.LIGHT), (theme.DARK, theme.DARK)):
@@ -235,68 +237,45 @@ def test_top_chrome_keeps_the_reference_layout_across_all_theme_choices(window, 
         QApplication.processEvents()
         window._layout_stage()
         QApplication.processEvents()
-        assert all(item.isVisible() for item in (chrome.state, chrome.stop, chrome.execution,
-                                                 window.window_controls))
-        assert all(item.isHidden() for item in (window.share_button, window.spark_badge,
-                                                window.more_button, window.crumb_dot))
-        assert window.topbar.findChildren(desktop_glass.QLabel, "crumbSep")[-1].isHidden()
-        assert chrome._brand_row.indexOf(window.side_toggle) >= 0
+        assert all(item.isVisible() for item in (window.window_controls,
+                                                 window.file_workspace.toggle_button))
+        # 顶栏右侧那几枚按钮与面包屑末尾的「●」已整组删除（见 desktop_glass 注释）。
+        assert not any(hasattr(window, name) for name in
+                       ("share_button", "spark_badge", "more_button", "crumb_dot",
+                        "crumb_project"))
         assert chrome._timer.isActive()
         geometry = tuple((item.x(), item.y(), item.width(), item.height()) for item in
-                         (window.topbar, chrome.state, chrome.stop, window.window_controls,
-                          chrome.execution))
+                         (window.topbar, window.window_controls,
+                          window.file_workspace.toggle_button))
         if reference_geometry is None:
             reference_geometry = geometry
         assert geometry == reference_geometry
-        sheets[effective] = (chrome.state.styleSheet(), chrome.stop.styleSheet(),
-                             chrome.execution.styleSheet(), chrome.execution_text.styleSheet(),
-                             window.min_button.styleSheet())
-    assert all(light != dark for light, dark in zip(sheets[theme.LIGHT], sheets[theme.DARK]))
 
 
 @pytest.mark.parametrize("chosen", [theme.LIGHT, theme.DARK])
-def test_shared_top_chrome_updates_status_stop_and_sidebar_toggle(window, chosen, monkeypatch):
+def test_shared_top_chrome_updates_sidebar_toggle(window, chosen):
     window.apply_theme(chosen)
     chrome = window.reference_chrome
-    window.busy = True
-    chrome.sync()
-    assert "运行中" in chrome.state.text()
-    assert "正在执行" in chrome.execution_text.text()
-    assert chrome.stop.isEnabled()
-    called = []
-    monkeypatch.setattr(window, "stop", lambda: called.append(True))
-    chrome.stop.click()
-    assert called == [True]
-    window._pending_prompt = "等待中的请求"
-    chrome.sync()
-    assert "仍在等待" in chrome.state.text()
-    window._pending_prompt = None
-    window.busy = False
-    window.showing_chat = True
-    chrome.sync()
-    assert "已完成" in chrome.state.text()
-    assert "已完成" in chrome.execution_text.text()
-    assert not chrome.stop.isEnabled()
+    # 顶栏的执行状态胶囊（“就绪 / 运行中”）已按用户要求删除。
+    assert not hasattr(chrome, "state"), "顶栏状态胶囊又被加回来了"
+    # 顶栏的「■ 停止」已按用户要求去掉，停止入口只剩输入栏那一枚
+    # （`send_controls` → `stop_button`），别再在顶栏加回来。
+    assert not hasattr(chrome, "stop"), "顶栏的停止按钮又被加回来了"
     window.side_toggle.click()
     QApplication.processEvents()
     window._layout_stage()
-    assert window.side.isHidden()
-    assert chrome._header.indexOf(window.side_toggle) == 0
+    assert window.navigation_sidebar.isHidden()
     assert window.side_toggle.isVisible()
     window.side_toggle.click()
     QApplication.processEvents()
     window._layout_stage()
-    assert not window.side.isHidden()
-    assert chrome._brand_row.indexOf(window.side_toggle) >= 0
+    assert not window.navigation_sidebar.isHidden()
 
 
-def test_theme_setting_round_trips_through_the_settings_dialog(window):
-    """设置窗里的主题下拉框要能读能写；取消要回到打开前的档位。
-
-    先把偏好钉成浅色，否则「跟随系统」解析成什么取决于跑测试的机器，
-    断言就成了环境相关的。
-    """
+def test_header_theme_action_round_trips_while_settings_are_open(window):
+    """Theme lives in the header, commits immediately, and survives closing settings."""
     from codepulse import desktop_panels
+    from theme_actions import choose_theme
 
     assert window._apply_settings(replace(window.preferences, theme=theme.LIGHT),
                                   changed_fields={"theme"})
@@ -306,33 +285,29 @@ def test_theme_setting_round_trips_through_the_settings_dialog(window):
     QApplication.processEvents()
     dialog = window._settings_dialog
     assert dialog is not None
-    box = dialog.findChild(desktop_panels.QComboBox, "settingsTheme")
-    assert box is not None
-    choices = [name for _title, name in theme.THEME_CHOICES]
-    assert [box.itemData(row) for row in range(box.count())] == choices
-    assert box.currentData() == theme.LIGHT
-
-    box.setCurrentIndex(choices.index(theme.DARK))
+    assert dialog.findChild(desktop_panels.QComboBox, "settingsTheme") is None
+    choose_theme(window, theme.DARK)
     QApplication.processEvents()
-    assert theme.is_dark() is True                  # 实时预览
+    assert theme.is_dark() is True                  # 即时生效
 
-    # 取消：主题要回到打开前的档位，不能留在预览的那一档。
+    # 关页不回滚：设置项即改即存，没有"取消"这一步。
     dialog.reject()
     QApplication.processEvents()
-    assert theme.is_dark() is False
-    assert window.preferences.theme != theme.DARK
+    assert theme.is_dark() is True
+    assert window.preferences.theme == theme.DARK
 
 
 def test_settings_accept_persists_the_chosen_theme(window, tmp_path):
-    """保存路径：`_collect()` 必须真的把下拉框的值写进 Preferences。"""
+    """Accepting unrelated settings must preserve the header's committed theme."""
     from codepulse import desktop_panels
+    from theme_actions import choose_theme
 
     assert window._apply_settings(replace(window.preferences, theme=theme.LIGHT),
                                   changed_fields={"theme"})
     window._open_settings_now()
     QApplication.processEvents()
-    box = window._settings_dialog.findChild(desktop_panels.QComboBox, "settingsTheme")
-    box.setCurrentIndex([name for _title, name in theme.THEME_CHOICES].index(theme.DARK))
+    assert window._settings_dialog.findChild(desktop_panels.QComboBox, "settingsTheme") is None
+    choose_theme(window, theme.DARK)
     QApplication.processEvents()
 
     window._settings_dialog.accept()
@@ -506,3 +481,17 @@ def test_light_surface_is_a_noop_in_light_mode():
         assert theme.color(typography.INK).name() == typography.LIGHT_INK
         assert theme.accent() == "#e0602c"
     assert not theme.is_dark()
+
+
+def test_rendered_assistant_text_recolors_on_theme_switch(window):
+    """Existing rich-text fragments carry explicit ink; switching back to light
+    must not leave a dark-mode reply unreadably pale on the light canvas."""
+    window._set_chat_mode(True)
+    message = window._start_message("assistant", "这段正文必须跟着主题换色。")
+    window.apply_theme(theme.DARK)
+    window.apply_theme(theme.LIGHT)
+    QApplication.processEvents()
+    cursor = message.body.textCursor()
+    cursor.setPosition(0)
+    cursor.movePosition(cursor.MoveOperation.NextCharacter, cursor.MoveMode.KeepAnchor)
+    assert cursor.charFormat().foreground().color().name() == typography.LIGHT_INK
