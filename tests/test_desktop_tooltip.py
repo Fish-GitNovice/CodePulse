@@ -46,11 +46,11 @@ from codepulse.desktop_tooltip import (
     preferred_side,
 )
 
-TIP_PADDING = 14  # TOOLTIP_STYLE 的 `padding: 8px 14px` 里的左右值
+TIP_PADDING = 10  # TOOLTIP_STYLE 的 `padding: 5px 10px` 里的左右值
 
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
-BUBBLE_RGB = (27, 29, 30)  # TOOLTIP_STYLE 的 #1b1d1e
+BUBBLE_RGB = (52, 55, 60)  # TOOLTIP_STYLE 的 #34373c
 TIP_TEXT = "更改权限"
 
 
@@ -241,10 +241,10 @@ def test_the_real_tooltip_gets_a_layered_window_with_transparent_corners(qapp, h
     # 判据是**不变量**，不是"和背景逐像素相等"。背景会变（壁纸、别的窗口重绘），
     # 圆角那一两个像素本来也会被抗锯齿混到边缘色——卡死容差只会做出一个随机红的用例。
     #
-    # 用**精确相等**而不是"离气泡色够远"：本机壁纸是深蓝 (17,10,41)，和气泡的深灰
-    # (27,29,30) 只差 19，按距离判会把"透明露出的壁纸"误判成"气泡本体"。而气泡本体
-    # 的颜色是逐像素精确的（上面的 centre 断言就是精确相等），方角一定**恰好**是这个
-    # 颜色，所以 `!= BUBBLE_RGB` 既精确又能抓住方角。
+    # 用**精确相等**而不是"离气泡色够远"：壁纸颜色会变，按距离判容易把"透明露出的
+    # 背景"误判成"气泡本体"。而气泡本体的颜色是逐像素精确的（上面的 centre 断言
+    # 就是精确相等），方角一定**恰好**是这个颜色，所以 `!= BUBBLE_RGB` 既精确又能
+    # 抓住方角。
     for name, got in with_tip.items():
         assert got != BUBBLE_RGB, (
             f"{name}角是气泡本体的颜色 {got}：圆角没生效，四角是方的")

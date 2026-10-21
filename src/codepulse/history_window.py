@@ -21,7 +21,7 @@ import re
 
 # 首屏：打开会话时立刻重放的记录条数上限。
 INITIAL_HISTORY_RECORDS = 48
-# 向上翻页：每次「加载更早消息」最多再补这么多条。
+# 向上翻页：桌面端接近历史顶部时自动补齐，终端保留手动入口。
 HISTORY_PAGE_RECORDS = 48
 # 向上翻页的字符预算：条数与字符任一先到就停，避免"48 条但每条 200 KB"。
 HISTORY_PAGE_CHARS = 60_000

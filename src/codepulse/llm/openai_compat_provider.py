@@ -3,7 +3,7 @@
 与 openai_provider（Responses API）的差异：
 - 请求体是 messages 结构（serialization.build_chat_completion_messages），
   system 作为首条消息注入；
-- 思考块跳过（Chat Completions 不支持）；
+- 接收兼容端点的 reasoning_content；DeepSeek 工具请求完整回传思考上下文；
 - usage 依赖中转端点自己附带（部分端点不带）：拿不到时字段为 0，
   Conversation 的 token 估算会回退到纯字符估算。
 """
@@ -22,6 +22,8 @@ from . import (
     StreamEnd,
     StreamEvent,
     TextDelta,
+    ThinkingComplete,
+    ThinkingDelta,
     ToolCallStart,
     ToolCallDelta,
     client_options,
@@ -57,8 +59,8 @@ class OpenAICompatProvider:
         self._max_output_tokens = cfg.max_output_tokens
         self._context_window = resolve_context_window(cfg.context_window, cfg.model, cfg.protocol)
         self._capabilities = cfg.capabilities
-        # Chat Completions 没有思考模式，采样参数永远可以发。
-        self._gen_options = generation_options(cfg)
+        # Reasoning models can reject sampling overrides while thinking.
+        self._gen_options = generation_options(cfg, allow_sampling=not cfg.thinking)
 
     @property
     def name(self) -> str:
@@ -85,7 +87,9 @@ class OpenAICompatProvider:
         req = normalize_request(request, system, tools)
         # 1. 内部消息 → Chat Completions 结构，system 插队为首条消息
         #    （该协议没有独立 system 参数，和 Responses 不同）
-        messages = build_chat_completion_messages(req.messages)
+        messages = build_chat_completion_messages(
+            req.messages, include_reasoning=bool(req.tools) and
+            self._model.lower().split("/")[-1].startswith("deepseek"))
         instructions = "\n\n".join(part for part in (req.system.stable, req.system.environment) if part)
         if instructions:
             messages.insert(0, {"role": "system", "content": instructions})
@@ -109,6 +113,7 @@ class OpenAICompatProvider:
         stop_reason = None
         usage_in = usage_out = cache_read = cache_write = 0
         calls: dict[int, dict[str, Any]] = {}
+        thinking_parts: list[str] = []
 
         try:
             stream = await self._client.chat.completions.create(**kwargs)
@@ -124,6 +129,10 @@ class OpenAICompatProvider:
                     if not chunk.choices:
                         continue
                     choice = chunk.choices[0]
+                    reasoning = getattr(choice.delta, "reasoning_content", None)
+                    if reasoning:
+                        thinking_parts.append(reasoning)
+                        yield ThinkingDelta(text=reasoning)
                     if choice.delta.content:
                         yield TextDelta(text=choice.delta.content)
                     for delta in choice.delta.tool_calls or []:
@@ -145,6 +154,8 @@ class OpenAICompatProvider:
                 raise LLMError("Chat Completions 异常断流，未收到 finish_reason")
             if stop_reason in {"length", "content_filter"}:
                 raise ResponseIncompleteError(f"Chat Completions 响应不完整：{stop_reason}")
+            if thinking_parts:
+                yield ThinkingComplete(thinking="".join(thinking_parts))
             for index in sorted(calls):
                 call = calls[index]
                 # 部分中转端点不发 tool_call id；置空会让 agent 层的 ID 校验

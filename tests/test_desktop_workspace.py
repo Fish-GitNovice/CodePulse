@@ -218,7 +218,7 @@ def test_project_switch_discards_slow_preview(window, monkeypatch):
     wait_until(lambda: not workspace._pending("preview"))
     assert workspace._root == other.resolve()
     assert workspace.active_path is None and workspace.tabs.count() == 1
-    assert workspace.pages.currentWidget() is workspace.empty
+    assert workspace.pages.currentWidget() is workspace.home
     assert "old project" not in workspace.text.toPlainText()
 
 
@@ -258,7 +258,7 @@ def test_workspace_follows_app_theme_while_open_and_hidden(window):
         assert workspace.dark == (chosen == "dark")
         assert workspace.canvas.dark == workspace.dark
         assert workspace.diff_highlighter.dark == workspace.dark
-        assert ("#eeedfa" if workspace.dark else "#222633") in workspace.styleSheet()
+        assert theme.token("ink") in workspace.styleSheet()
     workspace.set_open(False)
     window.apply_theme("dark")
     workspace.set_open(True)
@@ -270,20 +270,22 @@ def test_workspace_follows_app_theme_while_open_and_hidden(window):
 
 @pytest.mark.parametrize("appearance", ["light", "dark"])
 @pytest.mark.parametrize("width", [940, 1920])
-def test_workspace_toggle_is_at_the_right_end_of_the_execution_row(window, width, appearance):
+def test_workspace_toggle_sits_in_the_topbar(window, width, appearance):
     window.resize(width, 820)
     window.apply_theme(appearance)
     QApplication.processEvents()
     toggle = window.file_workspace.toggle_button
-    execution = window.reference_chrome.execution
-    assert toggle.isVisible() and toggle.parentWidget() is execution
-    assert window.topbar.layout().indexOf(toggle) == -1
-    assert 0 <= toggle.y() and toggle.y() + toggle.height() <= execution.height()
-    assert execution.width() - 18 <= toggle.x() + toggle.width() <= execution.width()
+    assert toggle.isVisible() and toggle.parentWidget() is window.topbar
+    # Pane commands stay with the conversation; OS controls own the window strip.
+    topbar = window.topbar.layout()
+    assert topbar.indexOf(toggle) > 0
+    assert window.window_controls.parentWidget() is window.window_bar
+    assert topbar.indexOf(window.window_controls) == -1
+    assert 0 <= toggle.y() and toggle.y() + toggle.height() <= window.topbar.height()
     toggle.click()
     QApplication.processEvents()
     assert window.file_workspace.isVisible()
-    assert toggle.parentWidget() is execution
+    assert toggle.parentWidget() is window.topbar
 
 
 def test_settings_hides_workspace_then_restores_it(window):
@@ -337,7 +339,7 @@ def test_quick_close_reopen_and_keyboard_toggle(window):
     workspace.open_file(path)
     workspace.set_open(False)
     workspace.set_open(True)
-    wait_until(lambda: workspace.pages.currentWidget() is workspace.text)
+    wait_until(lambda: workspace.pages.currentWidget() is workspace.document_preview)
     window.activateWindow()
     window.setFocus()
     QTest.keyClick(window, Qt.Key.Key_B, Qt.KeyboardModifier.ControlModifier)
@@ -410,7 +412,7 @@ def test_switching_sessions_clears_the_previous_sessions_changes(window):
 def test_new_workspace_starts_in_file_preview_and_changes_remain_accessible(window):
     workspace = window.file_workspace
     workspace.set_open(True)
-    assert workspace.pages.currentWidget() is workspace.empty
+    assert workspace.pages.currentWidget() is workspace.home
     assert workspace.viewer_name.text() == "文件预览"
     workspace.tabs.tabBarClicked.emit(0)
     assert workspace.pages.currentWidget() is workspace.changes_page
@@ -418,7 +420,8 @@ def test_new_workspace_starts_in_file_preview_and_changes_remain_accessible(wind
 
 
 @pytest.mark.parametrize("dpr", [1.0, 1.25, 1.5, 2.0])
-@pytest.mark.parametrize("kind", ["folder", "workspace", "refresh", "search", "image"])
+@pytest.mark.parametrize("kind", ["folder", "folder_open", "file", "code", "directory", "project",
+                                   "workspace", "refresh", "search", "image"])
 def test_workspace_icons_keep_all_edges_at_high_dpi(qapp, kind, dpr):
     from codepulse.desktop_workspace import icon
 
@@ -430,10 +433,30 @@ def test_workspace_icons_keep_all_edges_at_high_dpi(qapp, kind, dpr):
     assert all(0 < x < rendered.width() - 1 and 0 < y < rendered.height() - 1 for x, y in points)
 
 
+def test_directory_icon_follows_expansion_without_changing_open_file(window):
+    folder = window.project / 'source'
+    folder.mkdir()
+    path = folder / 'main.py'
+    path.write_text('value = 1\n', encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.explorer_enabled = True
+    workspace.open_file(path)
+    wait_until(lambda: workspace.file_model.index(str(folder)).isValid())
+    index = workspace.file_model.index(str(folder))
+    workspace.tree.collapse(index)
+    closed = workspace.file_model.data(index, Qt.ItemDataRole.DecorationRole).cacheKey()
+    workspace.tree.expand(index)
+    opened = workspace.file_model.data(index, Qt.ItemDataRole.DecorationRole).cacheKey()
+    assert closed != opened
+    workspace.tree.collapse(index)
+    assert workspace.file_model.data(index, Qt.ItemDataRole.DecorationRole).cacheKey() == closed
+    assert workspace.active_path == path
+
+
 def test_workspace_has_one_collapse_entry_and_a_separate_directory_toggle(window):
     workspace = window.file_workspace
     workspace.set_open(True)
-    assert workspace.toggle_button.parentWidget() is window.reference_chrome.execution
+    assert workspace.toggle_button.parentWidget() is window.topbar
     assert not [button for button in workspace.findChildren(desktop_glass.QPushButton)
                 if button.property("workspaceIcon") == "workspace"]
     assert workspace.explorer_button.accessibleName() == "显示 / 隐藏项目目录"
@@ -450,7 +473,7 @@ def test_remembered_image_reopens_with_selected_tree_path(window):
     workspace.open_file(path)
     wait_until(lambda: workspace._preview_kind == "image")
     assert "640 × 360" in workspace.metadata.text()
-    assert workspace.metadata.parentWidget() is workspace.viewer_bar
+    assert workspace.metadata.parentWidget() is workspace.viewer
     window._settings.sync()
     reopened = desktop_glass.SilverDesktopApp(window.project)
     reopened.user_config_path = window.user_config_path

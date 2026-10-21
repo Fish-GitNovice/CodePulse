@@ -40,7 +40,7 @@ class NavigationSplitter(QSplitter):
     def __init__(self, settings, parent=None):
         super().__init__(Qt.Orientation.Horizontal, parent)
         self.settings = settings
-        self.ratio = bounded_number(settings.value("sidebar_ratio", MIN_RATIO), MIN_RATIO, MIN_RATIO, MAX_RATIO)
+        self.ratio = bounded_number(settings.value("sidebar_ratio", .22), .22, MIN_RATIO, MAX_RATIO)
         self._applying = False
         self._layout_timer = QTimer(self)
         self._layout_timer.setSingleShot(True)
@@ -77,8 +77,8 @@ class NavigationSplitter(QSplitter):
         try:
             total = self.window().width()
             side = self.widget(0)
-            side.setMinimumWidth(math.ceil(total*MIN_RATIO))
-            side.setMaximumWidth(math.floor(total*MAX_RATIO))
+            side.setMinimumWidth(max(218, math.ceil(total*MIN_RATIO)))
+            side.setMaximumWidth(max(240, math.floor(total*MAX_RATIO)))
             if not side.isHidden():
                 width = max(side.minimumWidth(), min(side.maximumWidth(), round(total*self.ratio)))
                 self.setSizes([width, max(0, self.width()-width)])

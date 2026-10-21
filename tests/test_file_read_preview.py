@@ -1,0 +1,84 @@
+"""File tools render their captured source, independent of diagnostic JSON."""
+from PySide6.QtWidgets import QApplication
+
+from codepulse import desktop_theme as theme
+from codepulse.desktop_file_preview import FileReadPreview, snapshot_lines
+from test_readable_tool_details import record_factory  # noqa: F401
+from test_desktop_redesign import app, window  # noqa: F401
+
+
+def test_numbered_snapshot_preserves_indent_and_original_numbers():
+    rows, truncated = snapshot_lines('  2740\t    dialog.open()\n  2741\t\treturn True\n[truncated]', {})
+    assert rows == [(2740, '    dialog.open()'), (2741, '\treturn True')]
+    assert truncated
+    assert snapshot_lines('（空文件）', {}) == ([], False)
+    assert snapshot_lines('first\nsecond', {'start_line': 40})[0] == [(40, 'first'), (41, 'second')]
+
+
+def test_long_file_folds_middle_but_copy_keeps_every_captured_line(record_factory, tmp_path):
+    path = tmp_path / 'snapshot.py'
+    path.write_text('different current content', encoding='utf-8')
+    lines = ['def saved_function():'] + [f'    item_{index} = {index}' for index in range(1, 40)]
+    output = '\n'.join(f'{2740 + index:6d}\t{line}' for index, line in enumerate(lines))
+    record = record_factory('read_file', {'path': str(path)}, output)
+    card = record._card
+    assert isinstance(card, FileReadPreview)
+    assert card.language.text() == 'py' and card.path_label.text() == str(path)
+    assert card.code.line_numbers == [2740, 2741, 2742, 2743, None, 2776, 2777, 2778, 2779]
+    assert '… 其余 32 行' in card.code.toPlainText()
+    assert not record.content.isVisible()
+    card.copy_button.click()
+    assert QApplication.clipboard().text() == '\n'.join(lines)
+    card.expand_button.click()
+    assert card.code.line_numbers == list(range(2740, 2780))
+    assert card.code.toPlainText() == '\n'.join(lines) and card.code.isReadOnly()
+    card.expand_button.click()
+    assert len(card.code.line_numbers) == 9
+    assert not hasattr(record, 'raw_button') and not record.content.isVisible()
+
+
+def test_syntax_palette_follows_theme_and_unicode_offsets(record_factory):
+    record = record_factory('read_file', {'path': 'source.py'}, "1\t'😀'; return 1\n2\t@contextmanager")
+    card = record._card
+    for mode in ('dark', 'light'):
+        theme.set_theme(mode)
+        card.apply_theme()
+        QApplication.processEvents()
+        ranges = card.code.document().firstBlock().layout().formats()
+        assert any(item.start == 6 and item.format.foreground().color() == theme.token_color('code_keyword')
+                   for item in ranges)
+
+
+def test_json_file_is_source_code_and_failed_reads_are_plain_errors(record_factory):
+    record = record_factory('read_file', {'path': 'settings.json'}, '1\t{\n2\t  "enabled": true\n3\t}')
+    assert isinstance(record._card, FileReadPreview)
+    assert record._card.code.toPlainText() == '{\n  "enabled": true\n}'
+    assert record._card.expand_button.isHidden()
+    failed = record_factory('read_file', {'path': 'missing.py'}, '文件不存在', failed=True)
+    assert not isinstance(failed._card, FileReadPreview)
+    assert not failed.content.isVisible()
+
+
+def test_open_file_preview_follows_the_real_window_theme_and_narrow_layout(window, app):
+    from codepulse.agent import Phase, ToolEvent
+    from codepulse.tool import Result
+    window._set_chat_mode(True)
+    row = window._start_message('assistant')
+    row.stream.tool(ToolEvent('read', 'read_file', {'path': 'src/example.py'}, Phase.END,
+                             Result('1\tdef example():\n2\t    return 42')), immediate=True)
+    row.append('读取完成。')
+    row.activity.finish(elapsed_seconds=3)
+    row.activity.summary_toggle.click()
+    row.activity.activities_toggle.click()
+    record = row.activity.records['read']
+    record.toggle.click()
+    card = record._card
+    for mode in ('dark', 'light'):
+        window.apply_theme(mode)
+        window.resize(940, 640)
+        app.processEvents()
+        assert card.isVisible() and not record.content.isVisible()
+        assert card.code.width() <= card.width()
+        assert row.body.isVisible()
+        formats = card.code.document().firstBlock().layout().formats()
+        assert any(item.format.foreground().color() == theme.token_color('code_keyword') for item in formats)

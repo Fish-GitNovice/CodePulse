@@ -365,3 +365,74 @@ def test_a_live_session_keeps_a_renamed_title(tmp_path):
 
     listed = list_sessions(str(tmp_path), live={"chat": conversation.messages()})
     assert next(m for m in listed if m.session_id == "chat").title == "改过的标题"
+
+
+def test_first_screen_probe_reads_only_the_tail(tmp_path, monkeypatch):
+    """首屏探针只读文件尾部：一次窗口就够，绝不把整档解析一遍。
+
+    探针跑在界面线程上，而它要回答的问题只关于**最新**那几条记录。以前这里从
+    头流式扫完整档，等于在 `load_session` 之前先预演一次全量解析。
+    """
+    from codepulse.history_window import history_window_start, record_display_chars
+
+    conversation = Conversation()
+    for index in range(400):
+        conversation.add_user(f"问题 {index}：" + "正文" * 300)
+        conversation.add_assistant("回答" + "正文" * 300)
+    save_session(str(tmp_path), "long", conversation, title="long")
+    # `save_session` 落的是一个整档快照（单行）；真实使用里后续每轮都是逐条追加，
+    # 探针要读的正是这些可切的尾部记录。
+    archive = sessions_module.get_session_file_path(str(tmp_path), "long")
+    tail = Conversation()
+    with archive.open("a", encoding="utf-8") as handle:
+        for index in range(100):
+            if index % 2 == 0:
+                tail.add_user("尾" * 300)
+            else:
+                tail.add_assistant("尾" * 300)
+            handle.write(json.dumps(
+                {"role": "user" if index % 2 == 0 else "assistant", "content": "尾" * 300},
+                ensure_ascii=False) + "\n")
+    size = archive.stat().st_size
+    assert size > sessions_module._PROBE_WINDOW_BYTES * 4
+
+    windows = []
+    original = sessions_module._probe_tail
+
+    def probe(path, records, window):
+        windows.append(window)
+        return original(path, records, window)
+
+    monkeypatch.setattr(sessions_module, "_probe_tail", probe)
+    work = sessions_module.first_screen_work(str(tmp_path), "long", records=48)
+
+    assert windows == [sessions_module._PROBE_WINDOW_BYTES], "尾部一次就读够了，不该扩窗"
+    # 与"整档扫描 + 同一套预算"对同一批尾部记录的结果一致。
+    window = history_window_start(tail.history, len(tail.history), record_limit=48)
+    assert work == sum(record_display_chars(m) for m in tail.history[window:]) == 48 * 300
+
+
+def test_first_screen_probe_keeps_the_newest_snapshot_reset(tmp_path, monkeypatch):
+    """窗口里出现快照记录时仍要整块重置：压缩后的会话只按压缩后的内容计价。"""
+    from codepulse.history_window import record_display_chars
+
+    conversation = Conversation()
+    for index in range(300):
+        conversation.add_user(f"旧问题 {index}：" + "旧" * 300)
+        conversation.add_assistant("旧回答" + "旧" * 300)
+    save_session(str(tmp_path), "compacted", conversation, title="压缩前")
+
+    compacted = Conversation()
+    compacted.add_user("压缩后的问题")
+    compacted.add_assistant("压缩后的回答")
+    archive = sessions_module.get_session_file_path(str(tmp_path), "compacted")
+    with archive.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(
+            {"type": "snapshot", "title": "压缩后",
+             "messages": [sessions_module._message_to_dict(m) for m in compacted.messages()]},
+            ensure_ascii=False) + "\n")
+
+    # 窗口压到最小：探针必须一路扩窗到文件开头，仍然按快照重置后的内容计价。
+    monkeypatch.setattr(sessions_module, "_PROBE_WINDOW_BYTES", 256)
+    work = sessions_module.first_screen_work(str(tmp_path), "compacted", records=48)
+    assert work == sum(record_display_chars(m) for m in compacted.messages())

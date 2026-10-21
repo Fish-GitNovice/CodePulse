@@ -21,7 +21,7 @@ UserPromptSubmit 是拦截类事件，能阻止工具执行或阻止消息进入
 from .engine import DispatchResult, Engine
 from .event import BLOCKING_EVENTS, Event, is_blocking, parse_event
 from .executor import ExecutionResult, Executor
-from .loader import DEFAULT_TIMEOUT, load
+from .loader import DEFAULT_TIMEOUT, load, load_with_pending, warn_pending
 from .matcher import eval_condition, get_by_path, lookup_path
 from .rule import (
     Action,
@@ -56,6 +56,8 @@ __all__ = [
     "get_by_path",
     "is_blocking",
     "load",
+    "load_with_pending",
     "lookup_path",
     "parse_event",
+    "warn_pending",
 ]

@@ -1,0 +1,170 @@
+"""Project workbench actions use real files, diffs and the existing chat draft."""
+import subprocess
+import threading
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QTextCursor
+from PySide6.QtTest import QTest
+
+from codepulse.desktop_workspace_git import working_tree_changes
+from test_desktop_workspace import qapp, window, wait_until
+
+
+def git(root, *args):
+    return subprocess.run(['git', '-C', str(root), *args], check=True, capture_output=True,
+                          creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+
+
+def init_repo(root):
+    git(root, 'init', '-q')
+    git(root, 'config', 'user.email', 'test@example.invalid')
+    git(root, 'config', 'user.name', 'Offline Test')
+    path = root / 'main.py'
+    path.write_text('value = 1\n', encoding='utf-8')
+    git(root, 'add', 'main.py')
+    git(root, 'commit', '-qm', 'initial')
+    return path
+
+
+def test_worktree_includes_manual_and_untracked_changes_with_cached_reads(tmp_path, monkeypatch):
+    path = init_repo(tmp_path)
+    path.write_text('value = 2\n', encoding='utf-8')
+    (tmp_path / '说明.md').write_text('# 文档\n', encoding='utf-8')
+    cache = {}
+    rows, omitted, branch = working_tree_changes(tmp_path, threading.Event(), cache)
+    assert omitted == 0 and branch
+    assert {row[0] for row in rows} == {'main.py', '说明.md'}
+    changed = next(row for row in rows if row[0] == 'main.py')
+    assert changed[1:3] == (1, 1)
+    assert '-value = 1' in changed[3] and '+value = 2' in changed[3]
+    import codepulse.desktop_workspace_git as module
+    def unexpected(*args, **kwargs):
+        raise AssertionError('Unchanged working-tree files must reuse the diff cache')
+    monkeypatch.setattr(module.difflib, 'unified_diff', unexpected)
+    assert working_tree_changes(tmp_path, threading.Event(), cache)[0] == rows
+
+
+def test_worktree_handles_unborn_repo_and_cancellation(tmp_path):
+    assert working_tree_changes(tmp_path, threading.Event()) == ([], 0, '当前项目未使用 Git')
+    git(tmp_path, 'init', '-q')
+    (tmp_path / 'first.py').write_text('pass\n', encoding='utf-8')
+    rows, _, _ = working_tree_changes(tmp_path, threading.Event())
+    assert rows[0][:3] == ('first.py', 1, 0)
+    cancelled = threading.Event()
+    cancelled.set()
+    assert working_tree_changes(tmp_path, cancelled)[0] == []
+
+
+def test_code_selection_is_added_to_current_draft_with_real_path_and_lines(window):
+    path = window.project / 'selected.py'
+    path.write_text('first = 1\nsecond = 2\nthird = 3\n', encoding='utf-8')
+    workspace = window.file_workspace
+    window.input.setPlainText('解释这段代码')
+    workspace.open_file(path)
+    wait_until(lambda: workspace._preview_kind == 'text')
+    assert list(workspace.text.line_numbers) == [1, 2, 3, 4]
+    cursor = workspace.text.textCursor()
+    cursor.movePosition(QTextCursor.MoveOperation.Start)
+    cursor.movePosition(QTextCursor.MoveOperation.NextBlock)
+    cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
+    workspace.text.setTextCursor(cursor)
+    QTest.mouseClick(workspace.attach_button, Qt.MouseButton.LeftButton)
+    key, content = next(iter(window._attached_files.items()))
+    assert str(path) in key and 'L2–L2' in key
+    assert 'second = 2' in content and 'first = 1' not in content
+    assert window.input.toPlainText() == '解释这段代码'
+    assert workspace.breadcrumb.text() == 'selected.py'
+    workspace.code_find.open()
+    workspace.code_find.query.setText('third')
+    workspace.code_find.find_next()
+    assert workspace.text.textCursor().selectedText() == 'third'
+
+
+def test_workbench_reads_git_changes_and_attaches_diff_without_sending(window):
+    path = init_repo(window.project)
+    path.write_text('value = 20\n', encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace._tab_changed(0)
+    workspace.change_source.setCurrentIndex(1)
+    wait_until(lambda: any(row[0] == 'main.py' for row in workspace.change_rows))
+    assert 'Git 工作区' in workspace.changes_caption.text()
+    workspace.review_changed.click()
+    assert any('+value = 20' in content for content in window._attached_files.values())
+    assert not window.busy
+    assert not window.conversation.history
+    workspace.open_changed.click()
+    wait_until(lambda: workspace._preview_kind == 'text')
+    assert workspace.active_path == path
+
+
+def test_home_entries_open_existing_project_files(window):
+    path = window.project / 'README.md'
+    path.write_text('# 项目说明\n', encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    assert workspace.pages.currentWidget() is workspace.home
+    button = workspace.home.entries.itemAt(0).widget()
+    assert button.text() == 'README.md'
+    button.click()
+    wait_until(lambda: workspace._preview_kind == 'text')
+    assert workspace.active_path == path
+
+
+def test_review_list_moves_to_sidebar_and_returns_in_compact_panel(window, qapp):
+    path = init_repo(window.project)
+    path.write_text('value = 42\n', encoding='utf-8')
+    workspace = window.file_workspace
+    window.resize(1920, 900)
+    workspace.explorer_enabled = True
+    workspace.set_open(True)
+    workspace.show_changes()
+    workspace.change_source.setCurrentIndex(1)
+    qapp.processEvents()
+    wait_until(lambda: workspace.change_rows)
+    assert workspace.file_views.currentWidget() is workspace.change_list
+    workspace.search.setText('missing-file')
+    assert workspace.change_list.item(0).isHidden()
+    workspace.search.clear()
+    assert not workspace.change_list.item(0).isHidden()
+    workspace.resize(400, workspace.height())
+    qapp.processEvents()
+    assert workspace.file_views.indexOf(workspace.change_list) < 0
+    assert workspace._change_layout.indexOf(workspace.change_list) >= 0
+
+
+def test_worktree_empty_files_renames_deletions_and_binary_omissions(tmp_path):
+    path = init_repo(tmp_path)
+    git(tmp_path, 'mv', 'main.py', 'renamed.py')
+    (tmp_path / 'empty.txt').touch()
+    (tmp_path / 'image.bin').write_bytes(b'\0\1\2')
+    rows, omitted, _ = working_tree_changes(tmp_path, threading.Event())
+    assert omitted == 1
+    by_name = {row[0]: row for row in rows}
+    assert 'rename from main.py' in by_name['renamed.py'][3]
+    assert by_name['empty.txt'][1:3] == (0, 0)
+    assert not path.exists()
+
+
+def test_diff_gutter_uses_source_line_numbers(window):
+    editor = window.file_workspace.diff
+    editor.set_patch('--- a/example.py\n+++ b/example.py\n@@ -2740,2 +2740,2 @@\n old\n-removed\n+added')
+    assert editor.line_numbers == [None, None, None, 2740, 2741, 2741]
+
+
+def test_theme_does_not_rehighlight_the_entire_large_preview(window, monkeypatch, qapp):
+    path = window.project / 'large.py'
+    path.write_text('\n'.join(f'value_{i} = {i}' for i in range(3000)), encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_until(lambda: workspace._preview_kind == 'text')
+    from codepulse import desktop_theme as theme
+    def forbidden():
+        raise AssertionError('Theme changes must not rehighlight all 3000 code lines')
+    monkeypatch.setattr(workspace.text.highlighter, 'rehighlight', forbidden)
+    target = 'light' if theme.is_dark() else 'dark'
+    window.apply_theme(target)
+    assert workspace.text.firstVisibleBlock().userState() == int(theme.is_dark())
+    workspace.text.verticalScrollBar().setValue(2000)
+    qapp.processEvents()
+    assert workspace.text.firstVisibleBlock().userState() == int(theme.is_dark())

@@ -60,7 +60,8 @@ def test_first_output_shows_streaming_phase_without_delaying_content(transcript,
     assert label.phase == 'model_streaming'
     QTest.qWait(240)
     activity.set_phase("正在回复")
-    assert label.isVisible() and label._timer.isActive()
+    assert label.isHidden() and not label._timer.isActive()
+    assert activity.elapsed_label.isVisible()
 
 
 def test_hidden_parent_pauses_and_resumes_only_live_waiting(transcript, qapp):
@@ -134,25 +135,62 @@ def test_animation_frames_do_not_emit_layout_changes_or_edit_document(transcript
     assert message.column.geometry() == geometry
 
 
-def test_live_phase_uses_only_the_footer_and_does_not_touch_text(transcript, qapp):
+def test_response_hides_generation_spinner_and_keeps_elapsed_time_above_reply(transcript, qapp):
     message = transcript.current
     activity = transcript.activity()
     transcript.append_text('正文逐步显示。')
     qapp.processEvents()
     bar = activity.phase_label
     assert bar.parentWidget() is message.footer_slot
-    assert bar.isVisible() and activity.header.isHidden()
+    assert bar.isHidden() and not bar._timer.isActive()
+    assert activity.header.isVisible() and activity.elapsed_label.isVisible()
+    assert activity.header.mapTo(message, QPoint()).y() < message.body.mapTo(message, QPoint()).y()
     assert bar.mapTo(message, QPoint()).y() >= message.body.mapTo(message, QPoint()).y()+message.body.height()
     revision = message.body.document().revision()
     geometry = bar.geometry()
-    bar._started = time.monotonic()
-    first = bar.grab().toImage()
-    bar._started = time.monotonic()-.4
-    second = bar.grab().toImage()
-    assert first != second and bar.geometry() == geometry
+    activity.tick()
+    message._refresh_footer()
+    assert bar.isHidden() and bar.geometry() == geometry
     assert message.body.document().revision() == revision
     activity.finish()
     assert not bar._timer.isActive() and bar.isHidden()
+
+
+@pytest.mark.parametrize('ending', [{}, {'stopped': True}, {'error': 'offline'}])
+def test_live_processing_time_survives_response_and_retry_then_freezes(transcript, qapp, monkeypatch, ending):
+    from codepulse import desktop_chat
+    clock = [1000.0]
+    monkeypatch.setattr(desktop_chat.time, 'monotonic', lambda: clock[0])
+    message = transcript.current
+    activity = transcript.activity()
+    activity.started = clock[0]
+    activity.tick()
+    assert activity.elapsed_label.isVisible() and activity.elapsed_label.text() == '已处理 0分0秒'
+    assert activity.header.parentWidget() is message.column
+    clock[0] += 65
+    activity.tick()
+    assert activity.elapsed_label.text() == '已处理 1分5秒'
+    transcript.append_text('模型回复保持显示。')
+    message.stream.flush()
+    revision = message.body.document().revision()
+    clock[0] += 12
+    activity.tick()
+    assert activity.elapsed_label.text() == '已处理 1分17秒'
+    assert message.body.isVisible() and message.body.document().revision() == revision
+    activity.begin_waiting(2)
+    activity.tick()
+    assert activity.elapsed_label.text() == '已处理 1分17秒'
+    activity.set_show_elapsed(False)
+    assert activity.elapsed_label.isHidden() and activity.header.isHidden()
+    activity.set_show_elapsed(True)
+    assert activity.elapsed_label.isVisible()
+    activity.finish(**ending)
+    assert activity.elapsed_label.isHidden() and activity.summary_toggle.isVisible()
+    assert message.body.isVisible()
+    frozen = activity.summary_toggle.text()
+    clock[0] += 120
+    activity.tick()
+    assert activity.summary_toggle.text() == frozen
 
 
 def test_actual_reasoning_collapses_for_answer_and_reopens_as_markdown(transcript, qapp):
@@ -164,14 +202,18 @@ def test_actual_reasoning_collapses_for_answer_and_reopens_as_markdown(transcrip
     transcript.append_text('### 结果\n\n正文保持可见。')
     qapp.processEvents()
     assert not activity.reasoning_label.isChecked() and activity.reasoning.isHidden()
-    assert activity.phase_label.text() == '生成回复中'
+    assert activity.phase_label.text() == '' and activity.phase_label.isHidden()
     activity.finish()
     answer = message.body.toPlainText()
     activity.summary_toggle.click()
-    assert activity.reasoning.isVisible()
-    assert '**' not in activity.reasoning.toPlainText()
+    activity.activities_toggle.click()
+    thought = next(iter(activity._thought_rows.values()))
+    assert thought.browser is None and thought.isVisible()
+    thought.toggle.click()
+    assert thought.browser.isVisible()
+    assert '**' not in thought.browser.toPlainText()
     assert message.body.isVisible() and message.body.toPlainText() == answer
-    cursor = QTextCursor(activity.reasoning.document())
+    cursor = QTextCursor(thought.browser.document())
     cursor.movePosition(QTextCursor.MoveOperation.NextCharacter)
     assert cursor.charFormat().fontWeight() >= 600
 
@@ -249,11 +291,13 @@ def test_reasoning_uses_scrollable_upright_text_and_preserves_reading_position(t
         assert str(len(text)) in activity.reasoning_label.toolTip()
         assert browser.toPlainText() == text
         assert browser.height() <= 200 and browser.verticalScrollBar().maximum() > 0
-        assert "border-left:4px" in browser.styleSheet()
+        # 思考区现在是"2px 左侧竖线 + 内缩"的引用条样式（desktop_chat._apply_reasoning_style），
+        # 与正文拉开层级——旧契约"无边框"已随该设计废弃。
+        assert "border-left:2px solid" in browser.styleSheet()
         cursor = QTextCursor(browser.document())
         cursor.movePosition(QTextCursor.MoveOperation.Start)
         assert not cursor.charFormat().fontItalic()
-        assert browser.font().pixelSize() == 13
+        assert browser.font().pixelSize() == 14
         browser.verticalScrollBar().setValue(0)
         transcript.reasoning("新增的思考内容。")
         for _ in range(5):
@@ -264,7 +308,9 @@ def test_reasoning_uses_scrollable_upright_text_and_preserves_reading_position(t
         assert not activity.phase_label.show_elapsed
         assert activity.summary_toggle.isHidden()  # Live process already visible.
         activity.finish()
-        assert not activity.summary_toggle.isHidden()  # Completed records remain expandable.
+        assert activity.summary_toggle.isVisible()
+        activity.summary_toggle.click()
+        assert activity.activities_toggle.isVisible() and activity.activities_toggle.text() == '进行了思考'
     finally:
         theme.set_theme(original)
 
@@ -314,9 +360,11 @@ def test_thinking_precedes_tool_rounds_and_footer_follows_answer(transcript, qap
             for record in activity.records.values():
                 assert reasoning_top + activity.reasoning_label.height() <= record.mapTo(activity, QPoint()).y()
             message = transcript.current
-            assert (activity.mapTo(message, QPoint()).y()+activity.height()
-                    <= message.body.mapTo(message, QPoint()).y())
+            if message.body.isVisible():
+                assert (activity.mapTo(message, QPoint()).y()+activity.height()
+                        <= message.body.mapTo(message, QPoint()).y())
         transcript.append_text("工具完成后的最终回答。")
+        transcript.current.stream.flush()
         for _ in range(5):
             qapp.processEvents()
         message = transcript.current
@@ -377,11 +425,13 @@ def test_event_queue_retries_and_tool_rounds(qapp, monkeypatch, tmp_path):
         assert label._fade_started == fade_started
         QTest.qWait(240)
         window._drain()
-        assert label.isVisible() and label._timer.isActive()
+        assert label.isHidden() and not label._timer.isActive()
         window.messages.put(Finished())
         window._drain()
         assert not window.busy and not label._timer.isActive()
         qapp.processEvents()
+        assert message.footer_slot.isVisible()
+        activity.summary_toggle.click()
         assert message.footer.isVisible() and message.copy_button.isEnabled()
     finally:
         window.close()

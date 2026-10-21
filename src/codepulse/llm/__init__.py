@@ -154,6 +154,11 @@ class ToolCallComplete:
 
 
 @dataclass
+class TextComplete:
+    """当前文字内容块结束；整轮响应仍可能有工具或最终状态，不能视为成功。"""
+
+
+@dataclass
 class StreamEnd:
     """本轮流结束。携带停止原因与 token 用量（供 token 估算做锚点）。
 
@@ -176,6 +181,7 @@ class StreamEnd:
 # Union 别名：消费端 isinstance(event, Xxx) 分派，配合类型窄化直接访问字段
 StreamEvent = Union[
     TextDelta,
+    TextComplete,
     ThinkingDelta,
     ThinkingComplete,
     ToolCallStart,

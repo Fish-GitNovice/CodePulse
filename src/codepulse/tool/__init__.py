@@ -17,6 +17,8 @@ from .load_skill import LoadSkillTool
 from .search import Glob, Grep
 from .skill_tool import SkillTool
 from .ask_user import AskUser
+from .web import WebFetch, WebSearch
+from .weather import GetWeather
 
 __all__ = ["BaseTool", "DEFAULT_BASH_TIMEOUT", "DEFAULT_TIMEOUT", "MAX_BASH_TIMEOUT", "InstallSkillTool", "LoadSkillTool", "Result", "SkillTool", "Tool", "Registry", "cwd_from_ctx", "new_default_registry", "resolve_path", "with_cwd"]
 
@@ -127,4 +129,6 @@ def new_default_registry(cwd: Path | str | None = None, sandbox: PathSandbox | N
     for cls in (Glob, Grep):
         registry.register(cls(root, sandbox=registry.sandbox))
     registry.register(AskUser())
+    for cls in (WebSearch, WebFetch, GetWeather):
+        registry.register(cls(root, sandbox=registry.sandbox))
     return registry

@@ -42,6 +42,9 @@ _permission_preview/
 # IDE 个人配置
 .idea/
 
+# 一次性测试运行日志
+.pytest_settings_run.txt
+
 
 # Python
 .venv/

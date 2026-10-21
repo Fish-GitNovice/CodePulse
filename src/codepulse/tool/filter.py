@@ -33,6 +33,7 @@ CUSTOM_AGENT_DISALLOWED_TOOLS: list[str] = []
 ASYNC_AGENT_ALLOWED_TOOLS: list[str] = [
     "read_file", "read_image", "write_file", "edit_file",
     "glob", "grep",
+    "web_search", "web_fetch", "get_weather",
     "bash",
     "load_skill", "install_skill",
 ]

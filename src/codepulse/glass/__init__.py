@@ -5,6 +5,7 @@ controls 依赖 surface；desktop_glass 聚合本包并保留 SilverDesktopApp�
 """
 from .surface import (
     STYLE,
+    OutlineLabel,
     acrylic_tint,
     apply_acrylic,
     clip_native_glass,

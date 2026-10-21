@@ -45,9 +45,7 @@ def test_provider_select_lists_every_provider_and_returns_the_chosen_index():
             await pilot.pause()
             screen = app.screen
             assert isinstance(screen, ProviderSelectScreen)
-            assert _labels(screen) == [
-                "one  (model-one)", "two  (model-two)", "three  (model-three)",
-            ]
+            assert _labels(screen) == ["model-one", "model-two", "model-three"]
             await pilot.press("down", "enter")          # 第二个
             await pilot.pause()
         return picked

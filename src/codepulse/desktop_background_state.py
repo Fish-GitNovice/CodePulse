@@ -86,7 +86,9 @@ def apply_saved_background(window) -> bool:
     window._background_cache_key = None
     window._saved_background_signature = signature
     window.update()
-    for name in ("side", "main_panel"):
+    # 侧栏改名成 `navigation_sidebar` 之后这里漏改过一次：`getattr(..., None)`
+    # 会安静地跳过不存在的名字，于是换壁纸时侧栏一直画着旧图。
+    for name in ("navigation_sidebar", "main_panel", "stage"):
         panel = getattr(window, name, None)
         if panel is not None:
             panel.update()

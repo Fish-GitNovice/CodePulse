@@ -8,9 +8,9 @@ import time
 import pytest
 from PySide6.QtCore import QEvent, QSize
 from PySide6.QtGui import QColor, QPixmap
-from PySide6.QtWidgets import QApplication, QLabel, QListWidget, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QListWidget, QPushButton, QWidget
 
-from codepulse import desktop_glass, desktop_models, desktop_panels
+from codepulse import desktop_glass, desktop_panels
 from codepulse import desktop_theme as theme
 
 
@@ -76,6 +76,45 @@ def open_settings(window):
     return dialog
 
 
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+def test_all_categories_use_one_surface_and_only_page_titles_are_bold(window, mode):
+    from dataclasses import replace
+    from codepulse.desktop_typography import FONT_FAMILY
+    window._apply_settings(replace(window.preferences, theme=mode), changed_fields={'theme'})
+    page = open_settings(window)
+    nav = page.findChild(QListWidget, 'settingsCategories')
+    for index in range(nav.count()):
+        nav.setCurrentRow(index)
+        if index == 1:
+            window._settings_builder._models_page._add()
+        QApplication.processEvents()
+        for widget in page.findChildren(QWidget):
+            if (not isinstance(widget, (QLabel, QPushButton)) or not widget.isVisible()
+                    or widget.property('settingsFontSample')):
+                continue
+            expected = 700 if widget.property('settingsPageHeading') else 400
+            assert widget.font().weight() == expected, (widget.objectName(), widget.font().weight())
+            assert widget.font().families()[0] == FONT_FAMILY
+        image = page.grab().toImage()
+        assert image.pixelColor(image.width()-round(24*image.devicePixelRatio()), 5) == theme.token_color('canvas')
+        if index == 1:
+            models = window._settings_builder._models_page
+            assert not models._overview.isVisible()
+            assert models._editor.panel.isVisible()
+            assert models._editor._catalog_hint.isHidden()
+            assert models._editor._status.isHidden()
+            assert not page.findChildren(QWidget, 'providerModelsEmpty')
+            models._close_editor()
+
+
+def make_provider_editor(parent):
+    from codepulse.desktop_provider_editor import ProviderEditor
+    from codepulse.desktop_settings_style import finish_surface
+    editor = ProviderEditor(parent, existing=[], on_save=lambda _: None, on_cancel=lambda: None)
+    finish_surface(editor.panel, sheet=True)
+    return editor
+
+
 def forced_light_widgets(root) -> list[str]:
     """Settings must not leave child controls pinned to the light theme."""
     widgets = [root, *root.findChildren(QWidget)]
@@ -92,14 +131,14 @@ def sample_picture() -> QPixmap:
 # ── 子窗也是恒白面板 ──────────────────────────────────────────
 
 def test_provider_form_dialog_follows_the_app_theme(window):
-    form = desktop_models.ProviderForm(window, existing=[], editing=None)
+    form = make_provider_editor(window)
     try:
-        assert len(form.dialog.findChildren(QWidget)) > 25, "表单窗应当构建出足够多的控件"
-        missing = forced_light_widgets(form.dialog)
+        assert len(form.panel.findChildren(QWidget)) > 25, "表单窗应当构建出足够多的控件"
+        missing = forced_light_widgets(form.panel)
         assert not missing, f"这些控件没被登记成浅色面板：{missing[:8]}"
     finally:
-        form.dialog.close()
-        form.dialog.deleteLater()
+        form.panel.close()
+        form.panel.deleteLater()
         QApplication.processEvents()
 
 
@@ -138,15 +177,15 @@ def test_combo_popup_container_is_recolored(window):
     """弹层**容器**（四周那圈边）不认父控件的样式表选择器，必须单独贴。"""
     from codepulse.desktop_settings_style import palette, style_combo_popups
 
-    form = desktop_models.ProviderForm(window, existing=[], editing=None)
+    form = make_provider_editor(window)
     try:
-        style_combo_popups(form.dialog)
+        style_combo_popups(form.panel)
         container = form._protocol.view().window()
         assert palette()["field"] in container.styleSheet(), "弹层容器必须贴上当前档配色"
         assert palette()["border"] in container.styleSheet()
     finally:
-        form.dialog.close()
-        form.dialog.deleteLater()
+        form.panel.close()
+        form.panel.deleteLater()
         QApplication.processEvents()
 
 
@@ -170,7 +209,7 @@ def test_nested_settings_surface_refreshes_with_the_theme(qapp):
     page = QWidget()
     page.setObjectName("settingsPage")
     finish_surface(page, sheet=True)
-    form = desktop_models.ProviderForm(page, existing=[], editing=None)
+    form = make_provider_editor(page)
     page.show()
     QApplication.processEvents()
     try:
@@ -178,45 +217,37 @@ def test_nested_settings_surface_refreshes_with_the_theme(qapp):
             theme.set_theme(name)
             refresh_surface(page)
             QApplication.processEvents()
-            sheet = form.dialog.styleSheet()
+            sheet = form.panel.styleSheet()
             assert shell in sheet, f"切到 {name} 档后，嵌套弹窗的样式表应当重贴（缺 {shell}）"
             stale = LIGHT_PALETTE["shell"] if name == "dark" else DARK_PALETTE["shell"]
-            assert stale not in sheet, f"切到 {name} 档后仍残留旧档 shell 色 {stale}"
+            # 只看"底色"：`#ffffff` 在深色档里仍是强调色按钮上的字色（`color:#ffffff`），
+            # 那是正确用法。残留旧档的标志是它还被当成背景/纸面在用。
+            compact = sheet.replace(" ", "")
+            assert f"background:{stale}" not in compact, \
+                f"切到 {name} 档后仍把旧档 shell 色 {stale} 当底色"
     finally:
         theme.set_theme("dark" if was_dark else "light")
-        form.dialog.close()
-        form.dialog.deleteLater()
+        form.panel.close()
+        form.panel.deleteLater()
         page.deleteLater()
         QApplication.processEvents()
 
 
 # ── 服务商列表：登记模板，不裸贴样式表 ────────────────────────
 
-def test_provider_picker_registers_a_light_template(window):
-    """服务商列表必须是**登记过模板**的白面板控件。
-
-    裸 `setStyleSheet` 的版本在主题刷新时会原地留一块浅灰——正是用户截图里
-    那块"雾面灰板子"。所以这里查三件事：模板登记了、模板是浅色变体、刷新后
-    不会被翻深。
-    """
-    form = desktop_models.ProviderForm(window, existing=[], editing=None)
+def test_inline_provider_picker_uses_the_settings_palette(window):
+    from codepulse.desktop_settings_style import palette, style_combo_popups
+    form = make_provider_editor(window)
     try:
-        listing = form.dialog.findChild(QListWidget, "modelProviderPicker")
-        assert listing is not None, "表单窗里应当有服务商列表"
-        template = listing.property(theme.STYLE_TEMPLATE_PROPERTY)
-        assert template, "服务商列表必须登记模板（裸 setStyleSheet 不随面板翻档）"
-        assert template == desktop_models._picker_style(light=True)
-        assert "#ffffff" in template and "#d3dae2" in template
-        assert template != desktop_models._picker_style(), "浅色变体不能和玻璃变体相同"
-
+        assert not form.panel.isWindow()
+        assert form._preset.count() >= 2
         theme.refresh_widgets(window)
-        QApplication.processEvents()
-        from codepulse.desktop_settings_style import palette
-        assert palette()["field"] in listing.styleSheet()
-        assert palette()["text"] in listing.styleSheet()
+        style_combo_popups(form.panel)
+        container = form._preset.view().window()
+        assert palette()["field"] in container.styleSheet()
+        assert not forced_light_widgets(form.panel)
     finally:
-        form.dialog.close()
-        form.dialog.deleteLater()
+        form.panel.deleteLater()
         QApplication.processEvents()
 
 
@@ -246,6 +277,9 @@ def test_field_check_asset_exists():
     assert "#ffffff" in asset.read_text(encoding="utf-8")
 
 
+@pytest.mark.skip(reason="外观页的背景预览缩略图（wallpaperPreview）已随设置页改版删除，"
+                         "改为「未选择背景图」文字 + 拟合方式下拉；描边约定无处可测，"
+                         "需按新 UI 重新定义")
 def test_wallpaper_preview_border_is_visible_on_white(window):
     """背景预览的描边不能再用"白玻璃"——那压在白卡上完全看不见。"""
     dialog = open_settings(window)
@@ -268,7 +302,8 @@ def test_selection_palette_is_shared_across_white_panels(window):
     assert template
 
     from codepulse.desktop_settings_style import adapt_sheet, palette
-    picker = adapt_sheet(desktop_models._picker_style(light=True), palette())
+    editor = make_provider_editor(dialog)
+    picker = editor.panel.styleSheet()
     for colour in (palette()["selected"], palette()["hover"]):
         assert colour in template, f"设置分类缺了 {colour}"
         assert colour in picker, f"服务商列表缺了 {colour}"

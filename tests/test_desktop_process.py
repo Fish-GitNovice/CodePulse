@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QApplication, QLabel
 
 from codepulse import desktop_chat, desktop_diff, desktop_glass
 from codepulse.agent import Event, Phase, ToolEvent
-from codepulse.desktop_events import AssistantMessage, CommandOutput, Finished, ModelEvent, TaskNotice
+from codepulse.desktop_events import AssistantMessage, CommandOutput, Failure, Finished, ModelEvent, TaskNotice
 from codepulse.tool import Result
 
 
@@ -108,6 +108,9 @@ def test_queued_stream_keeps_answer_after_finished(window, monkeypatch, qapp, so
     expected = source.replace("**", "").strip()
     actual = message.body.toPlainText().strip()
     assert actual.replace("\n\n", "\n") == expected.replace("\n\n", "\n")
+    if reasoning:
+        assert message.body.isVisible() and message.activity.summary_toggle.isVisible()
+        message.activity.summary_toggle.click()
     assert message.body.isVisible() and message.footer.isVisible()
     assert message.body.verticalScrollBar().value() == 0
     assert message.copy_text().strip() == actual
@@ -152,9 +155,110 @@ def test_needs_input_is_distinct_from_a_completed_reply(window, monkeypatch):
     drain(window)
     window.reference_chrome.sync()
     assert not window.busy
-    assert '等待补充信息' in window.reference_chrome.state.text()
-    assert '等待补充信息' in window.reference_chrome.execution_text.text()
+    assert window._turn_outcome == 'needs_input'
     assert '请提供城市' in window.transcript.current.body.toPlainText()
+
+
+def test_reply_done_stops_generation_before_worker_cleanup(window, monkeypatch):
+    start_turn(window, monkeypatch, '你好')
+    window.busy = True
+    row = window.transcript.current
+    answer = '你好！我是 **CodePulse**。有什么需要帮忙的？'
+    window.messages.put(ModelEvent(Event(text=answer)))
+    drain(window)
+    assert row.activity.running and row.activity.phase_label.isHidden()
+    assert not row.activity.phase_label._timer.isActive()
+    window.conversation.add_assistant(answer)
+    window.messages.put(ModelEvent(Event(done=True, outcome='answered', stop_reason='end_turn')))
+    drain(window)
+    assert window.busy  # 连接仍在清理，不能启动下一轮抢用资源。
+    assert not row._generating and not row.activity.running
+    assert row.activity.phase_label.isHidden() and not row.activity.phase_label._timer.isActive()
+    assert row.footer.isVisible()
+    assert 'CodePulse' in row.body.toPlainText()
+    elapsed = row.activity.elapsed
+    window.messages.put(Finished())
+    drain(window)
+    assert not window.busy and row.activity.elapsed == elapsed
+    assert not row.stream.pending()
+
+
+def test_text_done_waits_for_confirmation_without_restart_from_typewriter(window, monkeypatch):
+    start_turn(window, monkeypatch, '你好')
+    window.busy = True
+    row = window.transcript.current
+    window.messages.put(ModelEvent(Event(text='收到文字但仍需要确认最终状态。'*15)))
+    window.messages.put(ModelEvent(Event(text_done=True)))
+    drain(window)
+    assert row.activity.running and window.busy
+    assert row.activity.phase_label.isHidden() and row.activity.elapsed_label.isVisible()
+    assert not row.activity.phase_label._shimmer
+    assert not row.activity.phase_label._timer.isActive()
+    assert not row.stream.adapter.stopped  # 文字块结束不等于整个 Agent 结束。
+    window.messages.put(ModelEvent(Event(text='还有下一段。')))
+    drain(window)
+    assert not row.activity.phase_label._shimmer and row.activity.phase_label.isHidden()
+    window.messages.put(Finished())
+    drain(window)
+
+
+def test_text_done_does_not_skip_subsequent_tools(window, monkeypatch):
+    start_turn(window, monkeypatch, '检查项目')
+    window.busy = True
+    row = window.transcript.current
+    window.messages.put(ModelEvent(Event(text='我先查看文件。')))
+    window.messages.put(ModelEvent(Event(text_done=True)))
+    drain(window)
+    feed(window, ToolEvent('read-after-text', 'read_file', {'path': 'note.txt'}, Phase.START))
+    assert row.activity.running and window.busy
+    assert row.activity.records['read-after-text'].state == 'start'
+    assert '正在执行工具' in row.activity.phase_label.text()
+    feed(window, ToolEvent('read-after-text', 'read_file', {'path': 'note.txt'}, Phase.END, Result('内容')))
+    window.messages.put(ModelEvent(Event(text='\n\n已检查。', done=True, outcome='answered')))
+    window.messages.put(Finished())
+    drain(window)
+    assert '已检查' in row.body.toPlainText()
+    assert row.activity.records['read-after-text'].state == 'end'
+
+
+def test_cleanup_failure_after_reply_done_remains_visible(window, monkeypatch):
+    start_turn(window, monkeypatch, '你好')
+    window.busy = True
+    row = window.transcript.current
+    window.messages.put(ModelEvent(Event(text='你好！', done=True, outcome='answered')))
+    drain(window)
+    window.messages.put(Failure('保存会话失败：磁盘不可写'))
+    window.messages.put(Finished())
+    drain(window)
+    assert not window.busy
+    assert '你好' in row.body.toPlainText()
+    assert '保存会话失败' in row.body.toPlainText()
+    assert window._last_error and not row.activity.running
+
+
+def test_search_process_preserves_query_and_source_count_through_canonical_stream(window, monkeypatch):
+    import json
+    start_turn(window, monkeypatch, '搜索明天玉林天气')
+    window.busy = True
+    args = {'query': '玉林 2026-10-19 天气'}
+    feed(window, ToolEvent('web-test', 'web_search', args, Phase.START))
+    record = window.transcript.current.activity.records['web-test']
+    assert record.summary() == args['query']
+    payload = json.dumps({'provider': 'Bing Web', 'results': [
+        {'title': '玉林天气预报', 'url': 'https://example.com/weather', 'snippet': '来源摘要'}],
+        'attempts': [{'provider': '360 Search', 'query': args['query'], 'status': 'irrelevant'},
+                     {'provider': 'Bing Web', 'query': args['query'], 'status': 'matched'}]}, ensure_ascii=False)
+    feed(window, ToolEvent('web-test', 'web_search', args, Phase.END, Result(payload)))
+    assert record.kind.text() == '1 个来源'
+    assert '网页搜索' in record.toggle.text()
+    assert '玉林' in record.toggle.toolTip()
+    record.toggle.click()
+    assert record.details.isVisible()
+    assert 'https://example.com/weather' in record.content.toPlainText()
+    assert '结果不相关，已过滤' in record.content.toPlainText()
+    assert '找到相关结果' in record.content.toPlainText()
+    window.messages.put(Finished())
+    drain(window)
 
 
 def test_live_process_details_are_explicitly_expandable(window, monkeypatch):
@@ -230,8 +334,9 @@ def test_edit_row_shows_added_and_removed_lines(window):
     record.update_event(edit_event())
     # the row reports the tool's own fragments: 2 new lines replacing 1
     assert (record.added, record.removed) == (2, 1)
+    record.toggle.click()
     assert "+2" in record.stats.text() and "-1" in record.stats.text()
-    assert "已编辑" in record.toggle.text()
+    assert "修改文件" in record.toggle.text()
 
 
 def test_write_row_counts_added_lines(window):
@@ -282,13 +387,16 @@ def test_turn_finish_collapses_process_and_adds_change_card(window, monkeypatch,
 
     activity = window.transcript.activity()
     assert activity.process_content.isHidden()            # 过程收起来了
-    assert '1次操作' in activity.summary_toggle.text()
+    assert activity.summary_toggle.text().startswith('已完成')
+    assert '1次操作' in activity.summary_toggle.toolTip()
     assert '0s' not in activity.summary_toggle.text()
     card = window.transcript.current.summary_card
     assert card is not None
     assert "已编辑 1 个文件" in card.heading.text()
     assert "+1" in card.stats.text()
     QApplication.processEvents()
+    assert card.isVisible()
+    activity.summary_toggle.click()
     assert card.isVisible() and card.diff_button.isVisible() and card.undo_button.isVisible()
 
 
@@ -383,7 +491,9 @@ def test_thinking_streams_into_activity_then_collapses(window, monkeypatch):
     window.messages.put(("finished",))
     window._drain()
     assert activity.process_content.isHidden()         # 完成后：随过程一起收起
-    assert activity.summary_toggle.isVisible() and '0s' not in activity.summary_toggle.text()
+    assert activity.summary_toggle.isVisible()
+    activity.summary_toggle.click()
+    assert activity.activities_toggle.isVisible() and '0s' not in activity.activities_toggle.toolTip()
 
 
 def test_thinking_ignored_when_preference_off(window, monkeypatch):
@@ -485,8 +595,8 @@ def test_sealed_runs_interleave_with_tool_chips_in_reading_order(qapp):
         "reasoning_label", "reasoning", "reasoning_button", "tools"]
 
 
-def test_live_turn_keeps_narration_outside_collapsible_tool_history(window, monkeypatch):
-    """工具记录可以收起，但已经显示的所有回答段落必须保留。"""
+def test_live_turn_keeps_narration_in_process_and_final_answer_outside(window, monkeypatch):
+    """叙述与工具按顺序收起，最终回答和全文复制保持可用。"""
     start_turn(window, monkeypatch, "先读再改")
     window.messages.put(("event", Event(text="先看下文件。")))
     window._drain()
@@ -499,16 +609,20 @@ def test_live_turn_keeps_narration_outside_collapsible_tool_history(window, monk
 
     activity = window.transcript.activity()
     window.transcript.current.stream.flush()
-    assert activity._runs == []
-    assert _flow(activity) == ["record", "record"]
-    expected = "先看下文件。\n再写下新内容。\n改完了。"
-    assert window.transcript.current.body.toPlainText() == expected
-    # 完成后整段过程照旧收起，只留"已处理 X"入口。
+    assert [run['text'] for run in activity._runs] == ['先看下文件。', '再写下新内容。']
+    assert _flow(activity) == ["run", "record", "run", "record"]
+    assert window.transcript.current.body.toPlainText() == '改完了。'
+    # 完成后整段过程照旧收起，只留"已完成 X"入口。
     window.messages.put(("finished",))
     window._drain()
     assert activity.process_content.isHidden()
     assert window.transcript.current.body.isVisible()
-    assert window.transcript.current.body.toPlainText() == expected
+    activity.summary_toggle.click()
+    assert window.transcript.current.body.isVisible()
+    assert window.transcript.current.body.toPlainText() == '改完了。'
+    assert window.transcript.current.copy_text() == '先看下文件。\n\n再写下新内容。\n\n改完了。'
+    activity.activities_toggle.click()
+    assert all(run['browser'].isVisible() for run in activity._runs)
 
 
 def test_a_restore_batch_owns_the_width_pass(qapp):

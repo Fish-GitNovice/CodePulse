@@ -1,31 +1,36 @@
-"""Font families shared by preferences and the Qt rendering layer."""
+"""Shared fonts: clear Noto Sans SC for reading, bundled rounded face optional.
 
-FONT_FAMILY = "Resource Han Rounded CN"
+System fonts are resolved locally; no font download is required. The optional
+bundled family retains its SIL OFL license in assets/fonts.
+"""
+
+BUNDLED_FAMILY = "Resource Han Rounded CN"
+FONT_FAMILY = "Noto Sans SC"
+# Native UI styles use 400/500/700. Intermediate weights must go through
+# desktop_typography.apply_font_weight; Windows can misrender inferred VF faces.
 FONT_STACK = (
     FONT_FAMILY,
-    "PingFang SC Medium",
-    "PingFang SC",
     "Microsoft YaHei UI",
     "Microsoft YaHei",
-    "Noto Sans SC",
+    "PingFang SC",
     "Segoe UI",
 )
 CHAT_FONT_CHOICES = (
     FONT_FAMILY,
+    BUNDLED_FAMILY,
+    "Microsoft YaHei UI",
     "PingFang SC Medium",
     "PingFang SC",
-    "Microsoft YaHei UI",
-    "Noto Sans SC",
     "Segoe UI",
 )
 FONT_STACK_CSS = ", ".join(f"'{name}'" for name in FONT_STACK)
-BODY_SIZE = 15
+BODY_SIZE = 14
 UI_SIZE = 14
 
 
 def font_weight(family=None, *, mono=False):
-    """Use the bundled Medium face for the rounded family, regular for code."""
-    return 500 if not mono and (family or FONT_FAMILY) == FONT_FAMILY else 400
+    """Regular system text; the optional rounded face has a native Medium face."""
+    return 500 if not mono and (family or FONT_FAMILY) == BUNDLED_FAMILY else 400
 
 
 def font_families(family=None, *, mono=False):

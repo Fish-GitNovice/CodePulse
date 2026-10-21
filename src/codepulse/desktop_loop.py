@@ -153,6 +153,9 @@ class TurnRunner:
         controller = getattr(self, "session_controller", None)
         messages = events.bind_events(self.messages, controller.identity if controller is not None else None)
         provider_cfg = self.providers[self.provider_index]
+        effective_config = getattr(self, "_effective_provider_config", None)
+        if callable(effective_config):
+            provider_cfg = effective_config(provider_cfg)
         cancel_requested = getattr(self, "_cancel_requested", None)
         if cancel_requested is not None and cancel_requested.is_set():
             messages.put(events.Finished())

@@ -9,7 +9,6 @@ from PySide6.QtWidgets import QApplication, QLabel
 
 from codepulse import desktop_glass
 from codepulse.conversation import Conversation
-from codepulse.desktop_navigation import ProjectButton
 from codepulse.sessions import get_session_file_path, save_session
 
 
@@ -51,8 +50,14 @@ def action(menu, title):
 
 
 def project_order(window):
-    return [item.text() for i in range(window.projects_layout.count())
-            if isinstance(item := window.projects_layout.itemAt(i).widget(), ProjectButton)]
+    """侧栏空间树的显示顺序（「空间总览」页删除后只剩这一处空间列表）。"""
+    from codepulse.desktop_aether import ProjectRow
+    rows = []
+    for index in range(window.project_tree_layout.count()):
+        widget = window.project_tree_layout.itemAt(index).widget()
+        if isinstance(widget, ProjectRow):
+            rows.append(widget.text())
+    return rows
 
 
 def add_history(root, identity, text):
@@ -71,7 +76,8 @@ def test_right_click_opens_the_project_menu_in_both_themes(window, appearance):
     assert [item.text() for item in menu.actions() if not item.isSeparator()] == [
         "置顶", "编辑", "分区", "在资源管理器中打开", "归档聊天", "移除项目"]
     assert action(menu, "分区").menu() is not None
-    assert menu.palette().window().color() == QColor("#ffffff")
+    from codepulse import desktop_theme as theme
+    assert menu.palette().window().color() == QColor(theme.token("sheet"))
 
 
 def test_pin_reorders_projects_and_persists(window):
@@ -110,7 +116,6 @@ def test_edit_targets_the_clicked_project_and_never_renames_its_folder(window, m
     assert window.project_buttons[second].text() == "后端项目"
     assert second.is_dir() and file.read_text(encoding="utf-8") == "keep"
     window._set_project(second, opened=True)
-    assert window.crumb_project.text() == "后端项目"
 
 
 def test_sections_create_move_and_clear_persisted_membership(window, monkeypatch):
@@ -120,7 +125,8 @@ def test_sections_create_move_and_clear_persisted_membership(window, monkeypatch
     action(submenu, "新建分区…").trigger()
     assert window.project_registry.section(root) == "工作"
     assert "工作" in window.project_registry.sections()
-    assert any(label.text() == "工作" for label in window.side.findChildren(QLabel, "projectSectionHeading"))
+    assert any(label.text() == "工作"
+               for label in window.project_tree_scroll.findChildren(QLabel, "treeSectionHeading"))
     submenu = action(open_menu(window), "分区").menu()
     assert action(submenu, "工作").isChecked()
     action(submenu, "未分区").trigger()

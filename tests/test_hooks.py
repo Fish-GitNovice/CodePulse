@@ -39,8 +39,10 @@ from codepulse.hook import (
     get_by_path,
     is_blocking,
     load,
+    load_with_pending,
     parse_event,
 )
+from codepulse.hook.trust import remember_trust, rule_fingerprint
 from codepulse.hook.executor import Executor, marshal_payload, render_template
 from codepulse.hook.matcher import lookup_path
 from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
@@ -89,6 +91,22 @@ def write_rules(root: Path, rules: list[dict]) -> None:
     directory = root / ".codepulse"
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "permissions.yaml").write_text(yaml.safe_dump({"rules": rules}, allow_unicode=True), encoding="utf-8")
+
+
+def trusted_load(root, *, user_dir=None) -> Engine:
+    """加载 hooks 并把被信任门挡下的项目级规则全部预信任。
+
+    信任库写在 root/.codepulse 下（不污染真实 ~/.codepulse），loader 其余
+    行为不变。绝大多数 loader / 引擎测试只关心解析与执行，不关心信任门
+    本身——信任门行为由 test_hook_trust.py 专测。
+    """
+    trust_path = Path(root) / ".codepulse" / "hook_trust_test.yaml"
+    trust_path.parent.mkdir(parents=True, exist_ok=True)
+    engine, pending = load_with_pending(root, user_dir=user_dir, trust_path=trust_path)
+    project_key = str(Path(root).resolve())
+    for rule in pending:
+        remember_trust(trust_path, project_key, rule.name, rule_fingerprint(rule))
+    return load_with_pending(root, user_dir=user_dir, trust_path=trust_path)[0]
 
 
 def shell_rule(name: str, event: Event, command: str, **kwargs) -> Rule:
@@ -363,7 +381,7 @@ hooks:
     event: Stop
     action: {type: shell, command: echo ok}
 """)
-    engine = load(tmp_path, user_dir=tmp_path / "no-user")
+    engine = trusted_load(tmp_path, user_dir=tmp_path / "no-user")
     assert [rule.name for rule in engine.rules] == ["good"]
     err = capsys.readouterr().err
     for fragment in (
@@ -420,7 +438,7 @@ hooks:
           match: {type: not, inner: {type: exact, value: "false"}}
     action: {type: prompt, text: 检查失败}
 """)
-    engine = load(tmp_path, user_dir=tmp_path / "no-user")
+    engine = trusted_load(tmp_path, user_dir=tmp_path / "no-user")
     text_form, http_form, subagent, negated = engine.rules
     assert text_form.timeout == 5.0
     assert [(atom.field, str(atom.matcher)) for atom in text_form.condition.atoms] == [("tool_name", "=write_file"), ("tool_input.path", "~\\.py$")]
@@ -461,10 +479,11 @@ hooks:
     event: Stop
     action: {type: shell, command: echo ok}
 """)
-    engine = load(tmp_path, user_dir=tmp_path / "no-user")
+    engine = trusted_load(tmp_path, user_dir=tmp_path / "no-user")
     assert [rule.name for rule in engine.rules] == ["good"]
     err = capsys.readouterr().err
-    assert "timeout 必须大于 0" in err and err.count("timeout 必须大于 0") == 2
+    # trusted_load 为了预信任会跑两遍加载，逐条告警随之翻倍（2 条 × 2 次）。
+    assert "timeout 必须大于 0" in err and err.count("timeout 必须大于 0") == 4
     assert "url 必须以 http:// 或 https:// 开头" in err
 
 
@@ -493,7 +512,7 @@ hooks:
     event: Stop
     action: {type: shell, command: echo ok}
 """)
-    engine = load(tmp_path, user_dir=tmp_path / "no-user")
+    engine = trusted_load(tmp_path, user_dir=tmp_path / "no-user")
     assert [rule.name for rule in engine.rules] == ["good"]
     assert "条件嵌套过深" in capsys.readouterr().err
 
@@ -503,7 +522,7 @@ def test_loader_survives_unparseable_document(tmp_path, capsys):
     depth = 2000
     nested = "{type: not, inner: " * depth + "{type: exact, value: x}" + "}" * depth
     write_hooks(tmp_path, f"hooks:\n  - name: deep\n    event: Stop\n    if:\n      all_of:\n        - field: event\n          match: {nested}\n    action: {{type: shell, command: echo x}}\n")
-    engine = load(tmp_path, user_dir=tmp_path / "no-user")
+    engine = trusted_load(tmp_path, user_dir=tmp_path / "no-user")
     assert engine.rules == []
     assert "无法解析" in capsys.readouterr().err
 
@@ -521,7 +540,7 @@ hooks:
           match: {{type: exact, value: {spelling}}}
     action: {{type: shell, command: echo x}}
 """)
-        engine = load(tmp_path, user_dir=tmp_path / "no-user")
+        engine = trusted_load(tmp_path, user_dir=tmp_path / "no-user")
         assert [rule.name for rule in engine.rules] == ["check"], spelling
         payload = {"is_error": False}
         assert eval_condition(engine.rules[0].condition, payload), spelling
@@ -570,7 +589,7 @@ def test_shipped_example_config_loads_without_warnings(tmp_path, capsys):
     root = tmp_path / "work"
     (root / ".codepulse").mkdir(parents=True)
     shutil.copy(example, root / ".codepulse" / "hooks.yaml")
-    engine = load(root, user_dir=tmp_path / "no-user")
+    engine = trusted_load(root, user_dir=tmp_path / "no-user")
     assert capsys.readouterr().err == ""
     assert [rule.name for rule in engine.rules] == [
         "block-json-write", "block-vendor", "ruff-after-write", "project-context",
@@ -1042,7 +1061,7 @@ hooks:
     async: true
     action: {type: http, url: 'http://127.0.0.1:9/notify'}
 """)
-        engine = load(tmp_path, user_dir=tmp_path / "no-user")
+        engine = trusted_load(tmp_path, user_dir=tmp_path / "no-user")
         app = make_app(monkeypatch, tmp_path, TuiProvider(), engine)
         async with app.run_test(size=(110, 32)) as pilot:
             await submit(app, pilot, "/hooks")
@@ -1064,6 +1083,33 @@ def test_tui_hooks_command_without_rules(monkeypatch, tmp_path):
         async with app.run_test(size=(110, 32)) as pilot:
             await submit(app, pilot, "/hooks")
             assert "No hooks loaded." in screen_text(app)
+    asyncio.run(run())
+
+
+def test_tui_hooks_allow_activates_project_rule(monkeypatch, tmp_path):
+    async def run():
+        write_hooks(tmp_path, """
+hooks:
+  - name: 记录工具
+    event: PostToolUse
+    action: {type: shell, command: 'echo done'}
+""")
+        trust_path = tmp_path / ".codepulse" / "hook_trust_test.yaml"
+        engine, pending = load_with_pending(tmp_path, user_dir=tmp_path / "no-user", trust_path=trust_path)
+        assert [rule.name for rule in pending] == ["记录工具"]
+        assert engine.rules == []
+        monkeypatch.setattr("codepulse.tui.app.new_provider", lambda config: TuiProvider())
+        app = CodePulseApp(
+            [ProviderConfig("offline", "openai", "unused", "offline")],
+            registry=new_default_registry(tmp_path), hook_engine=engine, pending_hook_rules=pending)
+        app.hook_trust_path = trust_path
+        async with app.run_test(size=(110, 32)) as pilot:
+            await submit(app, pilot, "/hooks allow 记录工具")
+            # 终端单线程：allow 直接写信任库并重载引擎，规则立刻转正。
+            assert [rule.name for rule in app.hook_engine.rules] == ["记录工具"]
+            assert app.pending_hook_rules == []
+            assert "已确认并激活 hook「记录工具」" in screen_text(app)
+            assert "将执行命令：echo done" in screen_text(app)
     asyncio.run(run())
 
 

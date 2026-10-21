@@ -4,6 +4,15 @@
 审计方法：逐个读取组件构建代码 + 追踪信号连接 + 静态扫描窗口属性引用 + 运行时探针验证。
 结论口径：**组件是否具备"触发 → 数据来源 → 状态流转 → 结果反馈"的完整闭环**。
 
+> **界面更新（2026-10-19）：顶栏与状态条去重。**
+> 顶栏右侧的「分享会话 / Spark / ⋯」三枚按钮与面包屑末尾的「●」已整组删除：
+> 它们在最近几版里始终被无条件隐藏（两种主题都点不到），而会话动作在侧栏 ⋯ 与
+> 会话右键菜单里、能力模式在输入栏的下拉（同一份状态）。「⌁ 已回复」整条状态条
+> （`ReferenceChrome.execution` / `executionBar`）也已删除——它与顶栏的「● 已回复」
+> 状态胶囊来自同一份 `_turn_outcome`，同一句话在相邻两行里出现两次；条上唯一还有
+> 用的文件工作区开关改挂到顶栏右端，「复制全文」迁入侧栏 ⋯ 菜单。
+> 组件清单 4.1 中 #4–#7、#11 的当前状态以本段为准。
+
 > **界面更新（2026-10-15）：右侧面板已移除。**
 > 用户要求删除「⌁ 待处理 N 项 ›」及其打开的整块右侧面板。现已移除该胶囊、
 > 执行条的任务跳转箭头、侧栏更多菜单的「项目文件 / 任务记录」，以及文件、任务、
@@ -140,7 +149,7 @@
   | `project_menu` | `grouping` 的文件夹 | 不可达 |
   | `SessionCardDelegate` | `sessions_box` 的 delegate | 被 `SidebarNavigation.apply()` 换成 `ConversationDelegate`，不可达 |
   | `_refresh_sessions` 的 340-361 行整段 | — | 死分支（见缺陷 3） |
-- **当前保留的深色档控件**：`state`（● 状态）、`stop`（■ 停止）、`execution`（执行状态文字）、`profile`（M 头像）。`chip`（⌁ 待处理 N 项 ›）与执行条的跳转箭头已于 2026-10-15 移除。
+- **当前保留的深色档控件**：`state`（● 状态）、`profile`（M 头像）。（`stop` 已于早前移除；`execution` 执行状态文字于 2026-10-19 移除——与 `state` 重复。）
 - **建议**：确认深色档侧栏的最终形态后二选一 —— ① 删除这四块 + `SidebarNavigation.apply()` 里的隐藏循环 + `_refresh_sessions` 的死分支（约 200 行）；② 恢复显示，并顺带修缺陷 2、缺陷 3。
 
 ### 3.4 dock 的 ⟳ 刷新按钮在「文件」页无效 ✅ 历史修复，面板现已移除
@@ -160,16 +169,16 @@
 | # | 组件 | 期望功能 | 完成度 | 触发 → 数据来源 → 状态流转 → 结果反馈 |
 | --- | --- | --- | --- | --- |
 | 1 | `side_toggle` ☰ | 显示 / 隐藏侧栏 | ✅ | `_toggle_sidebar` → `side.isHidden()` → `side.setVisible()` → `_layout_stage()` 重排 |
-| 2 | `crumb_project` | 显示当前项目名 | ⚠️ 展示 | `_refresh_projects()` / `navigation.refresh_projects()` 写 `text`；**不可点击** |
+| 2 | ~~`crumb_project`~~ | 显示当前项目名 | 💀 已删除 | 2026-10-19 按用户要求移除顶栏项目面包屑；空间切换保留侧栏空间树、`＋` 菜单与 Ctrl+Alt+Shift+O |
 | 3 | `chat_title` | 显示当前会话标题 | ⚠️ 展示 | `_set_chat_title()`（超 20 字截断，全文进 tooltip）；**不可点击** |
-| 4 | `crumb_dot` ● | 装饰 | ⚠️ 展示 | 无数据无交互，深色档隐藏 |
-| 5 | `share_button` 分享会话 | 导出 / 复制全文 / 打开文件夹 | ✅（浅色档） | `_share_menu` → `_export_current_session` / `_copy_conversation` / `_reveal_project_folder`；`QFileDialog` 选路径 → `export_session()` → `_set_status("已导出到 …")`。深色档被隐藏（`desktop_reference.py:206`） |
-| 6 | `spark_badge` Spark | 能力模式快捷切换 | ✅（浅色档） | `_capability_menu_from_topbar` → `_pick_capability` → `capability_menu.setCurrentIndex` → `_capability_changed` → `capability_mode` + `_persist_preferences` → `desktop_loop.CAPABILITY_DIRECTIVES` 注入系统提示词。深色档被隐藏 |
-| 7 | `more_button` ⋯ | 会话级重命名 / 导出 / 删除 + 设置 | ✅（浅色档） | `_more_menu` → `_rename_current_session` / `_export_current_session` / `_delete_current_session`（带确认框）/ `open_settings`。深色档被隐藏 |
+| 4 | ~~`crumb_dot` ●~~ | 装饰 | 💀 已删除 | 2026-10-19 随顶栏去重整组移除 |
+| 5 | ~~`share_button` 分享会话~~ | 导出 / 复制全文 / 打开文件夹 | 💀 已删除 | 动作仍在：导出 / 重命名在侧栏 ⋯ 与会话右键菜单，「复制全文」迁入侧栏 ⋯ |
+| 6 | ~~`spark_badge` Spark~~ | 能力模式快捷切换 | 💀 已删除 | 同一份 `capability_mode` 仍由输入栏的能力下拉承载 |
+| 7 | ~~`more_button` ⋯~~ | 会话级重命名 / 导出 / 删除 + 设置 | 💀 已删除 | 动作仍在侧栏 ⋯（`SidebarNavigation.open_menu`）与会话右键菜单 |
 | 8 | `window_controls` − □ × | 最小化 / 最大化 / 关闭 | ✅ | `showMinimized` / `toggle_maximized` / `close`；`closeEvent` 会等 worker 落盘 |
 | 9 | `ReferenceChrome.state` ● 状态 | 显示运行状态 | ⚠️ 展示 | `sync()` 600ms 轮询 `busy` / `_pending_prompt` / `_input_locked` / `_turn_stage` → 文案切换；不可点击 |
 | 10 | `ReferenceChrome.stop` ■ 停止 | 停止当前回合 | ✅ | `w.stop` → `_cancel_requested.set()` + `task.cancel()` + 关掉授权框 |
-| 11 | `ReferenceChrome.execution` 执行条 | 显示执行状态 | ⚠️ 展示 | `sync()` 写文案；任务面板跳转箭头已移除 |
+| 11 | ~~`ReferenceChrome.execution` 执行条~~ | 显示执行状态 | 💀 已删除 | 与 #9 状态胶囊重复；文件工作区开关改挂顶栏右端（2026-10-19） |
 | 12 | ~~`ReferenceChrome.nav`~~ | 聊天 / 需求处理 / 更多 | 💀 已删除 | 整块随 `ReferenceChrome` 死代码清理移除 |
 | 13 | ~~`ReferenceChrome.filters`~~ | 全部 / 运行中 / 需处理 | 💀 已删除 | 同上；`set_filter` 一并移除 |
 | 14 | ~~`ReferenceChrome.grouping`~~ | 分组 / 删除 / 项目 / 更多 | 💀 已删除 | 同上；`toggle_grouping` / `delete_current` / `project_menu` / `more` 一并移除 |
@@ -179,10 +188,10 @@
 
 | # | 组件 | 期望功能 | 完成度 | 触发 → 数据来源 → 状态流转 → 结果反馈 |
 | --- | --- | --- | --- | --- |
-| 16 | `brand` "CodePulse" + `agentBadge` "AGENT" | 品牌标识 | ⚠️ 展示 | `agentBadge` 被 `navigation.apply()` 隐藏 |
-| 17 | `search` ⌕（`SidebarNavigation.search`） | 展开 / 收起搜索框 | ✅ | `toggle_search` → `session_search.setVisible` + 聚焦 / 清空 |
-| 18 | `session_search` | 按标题 / session_id 过滤 | ✅ | `textChanged` → `_filter_sessions` → `session_query` → `_refresh_sessions` 逐条比对 |
-| 19 | `new_button` 新聊天 | 开新会话 | ✅ | `SidebarNavigation.new_chat` → 先 `session_controller.save()` → `new_chat()` → `create_empty()` → `visit_session` → `_refresh_sessions`。快捷键 `Ctrl+N` 同源 |
+| 16 | `brand` "CodePulse" | 品牌标识（居中，右侧收起按钮） | ✅ 展示 | `Agent` 徽标已删除 |
+| 17 | ~~`search` ⌕（`SidebarNavigation.search`）~~ | 展开 / 收起搜索框 | 💀 已删除 | 2026-10-20 移除侧栏搜索入口，标题行不再有放大镜按钮 |
+| 18 | ~~`session_search`~~ | 按标题 / session_id 过滤 | 💀 已删除 | 搜索框、`session_query` 与 `_filter_sessions` 过滤链路一并移除；空间树常驻显示全部会话 |
+| 19 | `new_button` 新任务 | 开新会话 | ✅ | `SidebarNavigation.new_chat` → 先 `session_controller.save()` → `new_chat()` → `create_empty()` → `visit_session` → `_refresh_sessions`。 |
 | 20 | ~~`nav_chat` / `nav_files` / `nav_goal` / `nav_plan` / `nav_feedback`~~ | 聊天 / 项目文件 / 任务目标 / 计划模式 / 反馈 | 💀 已删除 | 五个按钮及 `_show_chat_nav` 与 `navSelected` 属性翻转全部移除；目标、计划与反馈由「添加菜单」承载，文件 dock 已移除 |
 | 21 | `projects_heading` 项目 | 分组标题 | ⚠️ 展示 | 静态 |
 | 22 | `workspace_add` ＋ | 添加项目目录 | ✅ | `change_project` → `QFileDialog.getExistingDirectory` → `_set_project(path, opened=True)` → 重载配置 / 偏好 / 重建模型下拉 |
@@ -200,7 +209,7 @@
 
 | # | 组件 | 期望功能 | 完成度 | 触发 → 数据来源 → 状态流转 → 结果反馈 |
 | --- | --- | --- | --- | --- |
-| 32 | `welcome` hero 问候 | 空态欢迎语 | ⚠️ 展示 | 按 `QTime.currentTime().hour()` 选「早上好 / 下午好 / 晚上好」；`_set_chat_mode` 控制显隐 |
+| 32 | `welcome` hero 问候 | 空态欢迎语 | ✅ | 按 `time.localtime().tm_hour` 选「早上好 / 上午好 / 中午好 / 下午好 / 晚上好 / 夜深了」，末尾固定「，让我们向未知前行。」；`_layout_stage` 绝对定位在输入卡正上方（空态输入卡抬至舞台 55% 处），`_set_chat_mode` 控制显隐 |
 | 33 | ~~`folder_chip` + `composer_project` + `remove_project_button`~~ | ~~当前工作文件夹胶囊~~ **已删除** | ➖ | 用户反馈：选中项目后输入框里多出一个 `▱ 项目名 ×` 胶囊，而输入框的内容是要发给 agent 的——项目是**系统已知**的信息（侧栏「项目」区 + 顶栏 crumb 已在显示），不该在输入框里再回显一遍，语义上还像一份会被一起发出去的附件。换 / 取消项目仍有侧栏入口（「＋ 打开项目文件夹」、项目菜单的「取消项目选择」）。回归守卫见 `test_composer_adds_and_removes_files_without_echoing_the_project`（断言这几个属性不存在）。 |
 | 34 | `attachment_strip` 文件 / 图片芯片 | 展示已附加文件与截图 | ✅ | `_add_files` / `_paste_image` / `_remove_file`；文本 ≤4 个 / 96KB，图片 ≤4 张，总量 ≤192KB；缩略图点击 → `preview_image`；芯片重建后 `_style_attachment_surface()` 重贴浅色模板 |
 | 35 | `composer` 白卡 | 输入区容器 | ✅ | `lightIsland` 恒白；`_style_composer_surface()` 统一钉浅色模板 |
@@ -221,15 +230,15 @@
 
 | # | 组件 | 期望功能 | 完成度 | 触发 → 数据来源 → 状态流转 → 结果反馈 |
 | --- | --- | --- | --- | --- |
-| 48 | 用户气泡（`ChatMessage(role="user")` + `UserBubble`） | 显示提问 + 悬停操作 | ✅ | `_copy` → 剪贴板 + `MessageAction.confirm_copy()` 打勾 1.6s；`edit_button` → `editRequested` → `_edit_message`（busy 或非用户消息时禁用）；图片缩略图 → `preview_image` |
+| 48 | 用户消息（`ChatMessage(role="user")` + `UserBubble`，**无底框**） | 显示提问 + 常驻操作 | ✅ | 正文直接落在画布上，颜色取主题墨色（浅色档近黑 / 深色档近白）；页脚顺序固定为「时间 → 编辑 → 复制」（`edit_button` 2026-10-21 起常驻，不再藏在右键菜单里），`_copy` → 剪贴板 + `MessageAction.confirm_copy()` 打勾 1.6s；`edit_button` → `editRequested` → `_edit_message`（busy 或非用户消息时禁用）；图片缩略图 → `preview_image` |
 | 49 | 助手行（`ChatMessage(role="assistant")`） | 显示回复 + 悬停操作 | ✅ | `_copy`；深色档 `pin_button`（`_toggle_bookmark` → `QSettings["message_marks/<sha>"]`） |
 | 50 | `ActivityPanel` 过程区 | 折叠展示思考 / 工具过程 | ✅ | `summary_toggle` → `_toggle_history` 折叠 `process_content`；`elapsed_label` 由 `tick()` 刷新；`set_phase` 显示阶段；思考区 `add_reasoning` / `reset_reasoning`（重试时清空防重复）；`_refresh_summary` 显示「用时 X › N 次操作」（**`show_elapsed` 已生效**：关时改为「N 次操作 › / 查看过程 ›」，展开能力保留） |
 | 51 | `ToolRecord` | 单次工具调用详情 | ✅ | `toggle` → `_toggle` 展开 `details`（参数 + 输出，>30000 字符截断）；`_render_stats` 显示 `+A/-D`；`update_event` 按 `Phase` 推进状态机（requested/start/end/waiting/stopped/failed） |
 | 52 | `TurnSummaryCard` 「已编辑 N 个文件」 | 本轮变更汇总 | ✅ | `_show_turn_changes` → `add_change_summary`；「撤销」→ `undoRequested` → `_undo_turn_changes` → `_rewind_command(last)`（带确认）；「查看变更」→ `diffRequested` → `_show_turn_diff` 弹 `difflib.unified_diff` 视图 |
-| 53 | 代码块「复制」按钮 | 复制代码块 | ✅ | `_copy_code_block` → 剪贴板 + 按钮文案变「已复制 ✓」1.2s |
+| 53 | 代码块复制图标 | 复制代码块 | ✅ | `_copy_code_block` → 剪贴板 + `MessageAction.confirm_copy()` 打勾 1.6s；无语言标签与文字按钮，图标仅在代码块悬停 / 键盘聚焦时显示 |
 | 54 | `jump_button` ⌄ | 回到最新消息 | ✅ | `jump_to_latest`；`_update_edge_fade` 决定显隐（深色档 + 有下方内容 + 未跟随底部） |
 | 55 | ~~恢复条「重试 / 继续任务」~~ | 失败或停止后续跑 | 💀 已删除 | 恢复按钮及其 `_offer_recovery` / `_recover_turn` 逻辑移除；失败 / 停止只保留状态栏提示 |
-| 56 | 文本右键菜单（`TextContextPopup`） | 复制 / 全选 | ✅ | `ChatTextBrowser/ChatPlainTextEdit/ChatLineEdit.contextMenuEvent` |
+| 56 | 文本右键菜单（`TextContextPopup`） | 复制 / 全选 | ✅ | `ChatTextBrowser/ChatPlainTextEdit/ChatLineEdit.contextMenuEvent`；**用户消息正文例外**：`ChatTextBrowser.suppress_context_menu = True` 直接吞掉右键（复制/编辑已在页脚常驻，2026-10-21），助手正文保留 |
 
 ### 4.5 原右侧 Dock（已于 2026-10-15 整体移除）
 
@@ -255,15 +264,32 @@
 | --- | --- | --- | --- | --- |
 | 67 | `GlassDialog` | 无边框玻璃对话框基类 | ✅ | 尺寸变化时重做窗口区域裁剪 |
 | 68 | 设置 · 常规 | 模型 / 工具权限 / 最大轮数 / 显示用量 / 显示耗时 / 显示思考过程 | ✅ 全部生效 | 模型 ✅ / 权限 ✅ / 轮数 ✅（`desktop_loop` 的 `max_iterations`）/ 思考过程 ✅（`_drain` 里 `w.show_thinking` 门控）；**显示用量 ✅**（`ContextPopup.set_values` 按 `show_usage` 出文案）、**显示耗时 ✅**（`ActivityPanel.set_show_elapsed` 控制前缀） |
-| 69 | 设置 · 外观 | 主题 / 界面背景 / 阅读与玻璃效果 | ✅ | 主题实时预览 `apply_theme`，取消时还原；背景图 `choose_background` → `WallpaperEditor`（缩放 / 聚焦拖拽）→ `_apply_background_selection` + `_apply_background_layout`；玻璃不透明度 / 气泡不透明度 / 对话字号 / 字体 / 滚动条宽度 → `_apply_appearance` → `ChatTranscript.apply_appearance` 逐条下发 |
+| 69 | 设置 · 外观 | 主题 / 界面背景 / 阅读与玻璃效果 | ✅ | 主题实时预览 `apply_theme`，取消时还原；背景图 `choose_background` → `WallpaperEditor`（缩放 / 聚焦拖拽）→ `_apply_background_selection` + `_apply_background_layout`；玻璃不透明度 / 对话字号 / 字体 / 滚动条宽度 → `_apply_appearance` → `ChatTranscript.apply_appearance` 逐条下发（「用户气泡浓度」随气泡底框一起移除） |
 | 70 | 设置 · 工具 | 内置工具开关 | ✅ | `enabled_tools` → `desktop_loop` 里 `allowed_tools` |
 | 71 | 设置 · 搜索 | 按关键词过滤分类 | ✅ | `filter_categories` 关键词表命中则切页，无命中切到「没有匹配的设置」页 |
 | 72 | 团队窗口（`_show_teams`） | 队员列表 / 进度 / 停止 | ✅ | `/teams` → `QTimer.singleShot(0, _show_teams)`；`QTimer` 按 `TEAM_POLL_SECONDS` 轮询 `team_manager.list()`；「优雅退出」→ 邮箱 shutdown_request，「终止」→ `team_runtime.stop_member` |
 | 73 | 工具授权框（`_show_permission`） | 工具调用授权 | ✅ | `PermissionNeeded` → `_show_permission`；结果经 `loop.call_soon_threadsafe` 回填 future；`stop()` 会自动 reject |
 | 74 | 图片 / 文件预览 | 预览附件 | ✅ | 附件预览保留；原文件树的 `_open_file` 入口已随右侧面板移除 |
 | 75 | `WallpaperEditor` | 壁纸裁剪 | ✅ | 滑块缩放 + 画布拖拽；`changed` 回写滑块与百分比 |
-| 76 | `GlassAddPopup` / `GlassSessionPopup` / `GlassChoicePopup` | 添加菜单 / 会话菜单 / 选择器弹层 | ✅ | 键盘上下 / Home / End / Esc 导航；`choose()` 关闭并回调 |
+| 76 | `GlassAddPopup` / `GlassSessionPopup` / `GlassChoicePopup` | 添加菜单 / 会话菜单 / 选择器弹层 | ✅ | 键盘上下 / Home / End / Esc 导航；`choose()` 关闭并回调；**点回触发器即收起**（`PopupToggle`，见下） |
 | 77 | `_ask_text` / `_confirm` / `_ask_session_title` | 通用输入 / 确认框 | ✅ | 模态 `exec()`，返回文本或 None |
+
+#### 「点回触发器 = 收起」的唯一实现（`desktop_popup.PopupToggle`）
+
+所有"点一下开菜单"的触发器（`GlassSelector`、`AnimatedComboBox`、`WorkspacePicker`、composer 的 ＋、侧栏 ⋯、顶栏菜单锚点）都挂同一个开关，不再各写一份 `if popup: close; return`：
+
+- 弹层开着时按下触发器 → 收起，并且**吞掉这次按下**，`clicked` 不会再跑一遍打开逻辑；
+- **双击也算一次按下**：连点两下时系统只投递 `MouseButtonDblClick`（没有普通 press），漏掉它就会落到 `QWidget::mouseDoubleClickEvent` → 默认转调 `mousePressEvent` → 弹层刚收起又被打开（用户看到的就是"点了没反应"）；
+- 判断"还开着吗"一律走 `popup_open()`：`WA_DeleteOnClose` 之后残留的包装对象算已关闭，否则锚点会永远开不出菜单。
+
+**Qt 的重放**（`WhitePopup.mousePressEvent` + `PopupToggle.arm`）。弹层抓着鼠标时，点触发器的按下先落到**弹层窗口**：Qt 用 `closePopup` 收起弹层（只 `hide()`，不发 `QCloseEvent`），然后把这一下**重放**给触发器——触发器的打开逻辑正挂在那次按下上，于是弹层刚收起又打开。两道保险：
+
+1. `WA_NoMouseReplay`（在处理这次按下时设上，Qt 收起弹层时就不再重放）——主机制；
+2. 触发器上的闸门：弹层收起时 `arm()` 一次，**紧随其后的一次按下**被吞掉。窗口只有 `REPLAY_GUARD_MS = 250ms`，用户再点一次的正常间隔远大于它；重放是否发生取决于平台的输入路由（同一套代码能观测到"有重放"和"没重放"两种结果），所以不能只靠第 1 条。
+
+只对**左键**生效：右键上下文菜单的重放是期望行为（在别处再右键 = 把菜单挪过去），拦掉的话要右键两次才看得到菜单。
+
+回归用例：`tests/test_combo_popup.py::test_press_on_the_trigger_arms_no_mouse_replay`（机制）、`tests/test_desktop_popups.py::test_press_on_the_popup_over_the_trigger_swallows_the_replayed_press`（闸门）、`tests/test_desktop_glass.py::test_composer_menu_trigger_click_toggles_popup`（真实窗口路由的点开→收起→再点开）。
 
 ### 4.7 斜杠命令（全链路已通）
 

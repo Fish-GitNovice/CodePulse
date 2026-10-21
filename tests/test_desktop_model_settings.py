@@ -18,7 +18,7 @@ from dataclasses import replace
 import pytest
 import yaml
 from PySide6.QtCore import QEvent
-from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QStackedWidget
+from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QPushButton, QStackedWidget
 
 from codepulse import desktop_glass
 from codepulse.config import project_config_path
@@ -79,18 +79,20 @@ def test_settings_has_a_models_category(qapp, window):
 
     dialog, _page = open_models_page(window)
     nav = dialog.findChild(QListWidget, "settingsCategories")
-    assert [nav.item(i).text() for i in range(nav.count())] == ["常规", "模型", "外观", "工具"]
-    # 4 个分类页 + 1 个「没有匹配的设置」空状态页
+    assert [nav.item(i).text() for i in range(nav.count())] == ["通用设置", "模型", "工具"]
+    # 3 个分类页 + 1 个空状态页
     contents = dialog.findChild(QStackedWidget, "settingsContents")
-    assert contents.count() == 5
+    assert contents.count() == 4
     dialog.done(QDialog.DialogCode.Rejected)
 
 
-def test_provider_selector_moved_onto_the_models_page(qapp, window):
-    """「当前使用的模型」下拉现在属于「模型」页，不再挂在「常规」页上。"""
+def test_settings_omits_the_duplicate_default_model_selector(qapp, window):
+    """The composer selects models; settings only manages available connections."""
     dialog, page = open_models_page(window)
-    combo = dialog.findChild(QComboBox, "settingsProvider")
-    assert combo is page.active_combo
+    assert dialog.findChild(QComboBox, "settingsProvider") is None
+    assert page.active_combo.isHidden()
+    assert window.provider_menu.count() == 1
+    assert any(button.text() == '打开工作区配置' for button in dialog.findChildren(QPushButton))
     dialog.done(QDialog.DialogCode.Rejected)
 
 
@@ -171,3 +173,24 @@ def test_active_model_selection_is_persisted(qapp, window):
     # 偏好里的 provider_index 要按**新的**列表长度钳制，不能停在越界值上
     assert window.provider_index == 1
     assert window.providers[window.provider_index].name == "moonshot"
+
+
+def test_external_model_deletion_cannot_be_undone_by_stale_settings(qapp, window):
+    dialog, page = open_models_page(window)
+    page._edit(0)
+    editor = page._editor
+    editor._model.setCurrentText('deepseek-v4-pro')
+    editor._add_model()
+    write_config(window.project, [{"use": "deepseek", "api_key": "sk-test",
+                                   "model": "deepseek-reasoner"}])
+
+    editor._accept()
+    QApplication.processEvents()
+
+    assert page._editor is None
+    assert [item.model for item in window.providers] == ['deepseek-reasoner']
+    assert [item.model for item in page.providers()] == ['deepseek-reasoner']
+    assert not page.providers_changed()
+    assert [item['model'] for item in yaml.safe_load(
+        project_config_path(window.project).read_text(encoding='utf-8'))['providers']] == ['deepseek-reasoner']
+    assert '已被其他窗口或程序修改' in window.status.text()

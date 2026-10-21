@@ -286,7 +286,8 @@ def test_process_base64_chunks_and_finished_cards_keep_all_output(view):
     record = row.activity.records['process']
     assert record.output == '中文'
     assert record.kind.text() == '运行'
-    assert '#2f9c68' in record.dot.styleSheet()
+    assert record.state == 'end' and not record.failed
+    assert not record.dot.pixmap().isNull()
 
 
 def test_completed_process_is_hidden_and_late_tools_do_not_reopen_it(view):
@@ -303,6 +304,7 @@ def test_completed_process_is_hidden_and_late_tools_do_not_reopen_it(view):
     assert row.activity.reasoning.isHidden()
     assert row.activity.process_content.isHidden()
     assert row.activity.summary_toggle.isVisible()
+    assert not row.activity.activities_toggle.isVisible()
     assert '5 字' in row.activity.reasoning_label.toolTip()
     # A buffered tool commit after completion must not reopen the process.
     row.stream.feed([
@@ -312,14 +314,15 @@ def test_completed_process_is_hidden_and_late_tools_do_not_reopen_it(view):
     row.stream.flush()
     assert row.activity.process_content.isHidden()
     row.activity.summary_toggle.click()
+    row.activity.activities_toggle.click()
     assert row.activity.records['late'].isVisible()
     assert row.activity.records['late'].output == 'kept'
-    assert row.activity.reasoning.isVisible()
+    assert next(iter(row.activity._thought_rows.values())).isVisible()
 
 
 @pytest.mark.parametrize('after_tool', ['', '补充说明也应保持可见。'])
 @pytest.mark.parametrize('buffered', [False, True])
-def test_answer_stays_visible_when_tools_arrive_and_process_collapses(view, after_tool, buffered):
+def test_tool_narration_is_folded_without_losing_final_answer_or_copy(view, after_tool, buffered):
     row = view.current
     view.start_activity(time.monotonic())
     answer = '你好！我在这里，可以帮你检查代码。'
@@ -331,24 +334,29 @@ def test_answer_stays_visible_when_tools_arrive_and_process_collapses(view, afte
     row.stream.tool(ToolEvent('task', 'TaskGet', {}, Phase.END, Result('done', False)))
     if not buffered:
         row.stream.flush()
-        assert row.body.isVisible() and row.body.toPlainText() == answer
+        assert row.activity.sealed_text() == answer
     if after_tool:
         row.append(after_tool)
     row.activity.finish()
     view.set_busy(False)
     until(lambda: not row.stream.pending() and not row.stream.timer.isActive())
     QTest.qWait(300)  # The final phase transition must leave the answer intact.
-    expected = answer+('\n'+after_tool if after_tool else '')
-    assert row._md_text == answer+('\n\n'+after_tool if after_tool else '')
-    assert row.body.isVisible()
-    assert row.body.toPlainText() == expected
-    assert row.copy_text() == expected
+    assert row._md_text == after_tool
+    assert row.body.toPlainText() == after_tool
+    if after_tool:
+        assert row.body.isVisible()
+    row.activity.summary_toggle.click()
+    if after_tool:
+        assert row.body.isVisible()
+    assert row.copy_text() == answer+('\n\n'+after_tool if after_tool else '')
     assert row.activity.process_content.isHidden()
-    assert row.activity._runs == []
+    assert row.activity.sealed_text() == answer
+    row.activity.activities_toggle.click()
+    assert row.activity._runs[0]['browser'].isVisible()
 
 
 @pytest.mark.parametrize('after_tool', ['', '后续回答也保留。'])
-def test_history_restores_tool_message_text_as_visible_answer(view, after_tool):
+def test_history_restores_tool_narration_in_collapsed_process(view, after_tool):
     answer = '工具调用前已经显示的回答。'
     history = [
         Message('user', '你好'),
@@ -363,11 +371,18 @@ def test_history_restores_tool_message_text_as_visible_answer(view, after_tool):
             conversation=SimpleNamespace(history=history)))
     QApplication.processEvents()
     row = view.current
-    expected = answer+('\n'+after_tool if after_tool else '')
-    assert row._md_text == answer+('\n\n'+after_tool if after_tool else '')
-    assert row.body.isVisible() and row.body.toPlainText() == expected
-    assert row.copy_text() == expected
+    assert row._md_text.strip() == after_tool
+    assert row.body.toPlainText().strip() == after_tool
+    if after_tool:
+        assert row.body.isVisible()
+    row.activity.summary_toggle.click()
+    if after_tool:
+        assert row.body.isVisible()
+    assert row.activity.sealed_text() == answer
+    assert row.copy_text().split() == (answer+' '+after_tool).split()
     assert row.activity.process_content.isHidden()
+    row.activity.activities_toggle.click()
+    assert row.activity._runs[0]['browser'].isVisible()
 
 
 @pytest.mark.parametrize('completed', [False, True])

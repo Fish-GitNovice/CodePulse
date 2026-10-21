@@ -4,7 +4,7 @@ import json
 
 from codepulse.agent import Agent, MAX_ITERATIONS_NOTICE, Phase
 from codepulse.conversation import Conversation
-from codepulse.llm import StreamEnd, TextDelta, ThinkingComplete, ThinkingDelta, ToolCallComplete, ToolCallStart
+from codepulse.llm import StreamEnd, TextComplete, TextDelta, ThinkingComplete, ThinkingDelta, ToolCallComplete, ToolCallStart
 from codepulse.tool import new_default_registry
 
 
@@ -46,6 +46,20 @@ def test_plain_text_one_request_and_no_duplicate_history(tmp_path):
     assert events[-1].done
 
 
+def test_text_complete_is_not_agent_completion_and_does_not_skip_tools(tmp_path):
+    conv, provider, events = execute(tmp_path, [
+        [TextDelta('先写入文件。'), TextComplete(),
+         ToolCallComplete('write', 'write_file', {'path': 'proof.txt', 'content': 'verified'}),
+         StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('已完成。'), TextComplete(), StreamEnd()],
+    ])
+    assert (tmp_path/'proof.txt').read_text(encoding='utf-8') == 'verified'
+    assert len(provider.requests) == 2
+    assert sum(e.text_done for e in events) == 2
+    assert not any(e.done for e in events if e.text_done)
+    assert events[-1].done and conv.history[-1].content == '已完成。'
+
+
 def test_real_tool_round_with_multiple_calls_and_thinking(tmp_path):
     conv, provider, events = execute(tmp_path, [
         [ThinkingComplete('think', 'sig'), TextDelta('I will write'),
@@ -54,7 +68,7 @@ def test_real_tool_round_with_multiple_calls_and_thinking(tmp_path):
         [TextDelta('The file contains actual'), StreamEnd()],
     ])
     assert (tmp_path / 'a.txt').read_text(encoding='utf-8') == 'actual'
-    assert len(provider.requests) == 2 and len(provider.requests[0][1]) == 8
+    assert len(provider.requests) == 2 and len(provider.requests[0][1]) == 11
     messages = provider.requests[1][0]
     assert messages[1].thinking_blocks[0].signature == 'sig'
     assert [r.tool_use_id for r in messages[2].tool_results] == ['a', 'b']

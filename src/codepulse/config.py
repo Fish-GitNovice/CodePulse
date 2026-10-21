@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -27,6 +28,21 @@ from .provider_catalog import (
 
 class ConfigError(Exception):
     """配置文件缺失、格式错误或字段非法时抛出，message 面向用户可读。"""
+
+
+class ConfigChangedError(ConfigError):
+    """A model config changed since the settings page read it."""
+
+
+_UNSET_VERSION = object()
+
+
+def config_version(path: str | Path) -> str | None:
+    """Fingerprint the exact file so an older settings page cannot restore removed models."""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except FileNotFoundError:
+        return None
 
 
 @dataclass
@@ -53,6 +69,9 @@ class ProviderConfig:
     params: dict[str, Any] = field(default_factory=dict)    # 附加请求体参数，原样透传
     # 能力是否由用户显式声明：显式声明在换模型时保持不动，推断出来的则按新模型重算。
     capabilities_explicit: bool = False
+    # Optional UI grouping; each model still has an independent runtime config.
+    connection_id: str = ""
+    display_name: str = ""
 
     def supports(self, capability: str) -> bool:
         """该 provider 是否声明了某项能力（vision / tool_use / thinking …）。"""
@@ -365,6 +384,10 @@ def provider_mapping(cfg: ProviderConfig) -> dict[str, Any]:
         data["base_url"] = cfg.base_url
     data["api_key"] = cfg.api_key
     data["model"] = cfg.model
+    if cfg.connection_id:
+        data["connection_id"] = cfg.connection_id
+    if cfg.display_name:
+        data["display_name"] = cfg.display_name
     if cfg.thinking:
         data["thinking"] = True
     derived_output = model_preset.max_output_tokens if model_preset is not None else None
@@ -395,6 +418,8 @@ def save_providers(
     providers: list[ProviderConfig],
     *,
     user_config: str | Path | None = None,
+    expected_version: str | None | object = _UNSET_VERSION,
+    config_path: str | Path | None = None,
 ) -> Path:
     """把 provider 列表写回生效的 config.yaml，返回写入的路径。
 
@@ -402,10 +427,15 @@ def save_providers(
     并且**只替换 providers 段**——MCP、feature 开关等其余顶层键原样保留，
     手工加的注释以外的结构不会被这次保存抹掉。
 
+    ``config_path`` pins a catalogue borrowed by the desktop's default workspace;
+    edits must go back to the file displayed in settings, not the launch folder.
+
     现有文件解析不了时直接报错而不是覆盖：宁可让用户先修好，也不能把一份
     写坏的文件换成另一份写坏的文件。
     """
-    path = effective_config_path(root, user_config=user_config)
+    path = Path(config_path) if config_path is not None else effective_config_path(root, user_config=user_config)
+    if expected_version is not _UNSET_VERSION and config_version(path) != expected_version:
+        raise ConfigChangedError("模型配置已被其他窗口或程序修改，请重新打开设置后再保存。")
     data: dict[str, Any] = {}
     if path.exists():
         try:
@@ -416,7 +446,25 @@ def save_providers(
             if not isinstance(loaded, dict):
                 raise ConfigError(f"{path.name} 顶层必须是键值映射")
             data = loaded
-    data["providers"] = [provider_mapping(item) for item in providers]
+    sources = {str(item.get('name') or item.get('use')): item
+               for item in data.get('providers', []) if isinstance(item, dict)}
+    rows = []
+    for cfg in providers:
+        row = provider_mapping(cfg)
+        source = sources.get(cfg.name, {})
+        raw_key = source.get('api_key', '')
+        preset = resolve_provider(source.get('use', ''))
+        if not raw_key and preset and preset.api_key_env:
+            raw_key = '${' + preset.api_key_env + '}'
+        if isinstance(raw_key, str) and '$' in raw_key and os.path.expandvars(raw_key) == cfg.api_key:
+            row['api_key'] = raw_key
+        for key, value in source.get('headers', {}).items() if isinstance(source.get('headers'), dict) else ():
+            if isinstance(value, str) and '$' in value and os.path.expandvars(value) == cfg.headers.get(key):
+                row.setdefault('headers', {})[key] = value
+        rows.append(row)
+    data["providers"] = rows
+    # Validate the complete replacement before touching a working config file.
+    _config_from_mapping(data)
     _atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
     return path
 
@@ -436,6 +484,11 @@ def load(path: str | Path) -> Config:
     except yaml.YAMLError as exc:
         raise ConfigError(f"YAML 解析失败: {exc}") from exc
 
+    return _config_from_mapping(data)
+
+
+def _config_from_mapping(data) -> Config:
+
     if not isinstance(data, dict) or "providers" not in data:
         raise ConfigError("配置缺少顶层 providers 列表")
 
@@ -447,6 +500,9 @@ def load(path: str | Path) -> Config:
     for i, item in enumerate(raw_list):
         if not isinstance(item, dict):
             raise ConfigError(f"providers[{i}] 应该是键值对")
+        for field_name in ('connection_id', 'display_name'):
+            if item.get(field_name) is not None and not isinstance(item[field_name], str):
+                raise ConfigError(f"providers[{i}].{field_name} 必须是文字")
 
         # ① 目录预设：`use: deepseek` 从内置目录补齐 protocol / base_url / 环境变量名。
         #    写错时列出可用项，而不是让人去翻文档。
@@ -594,6 +650,8 @@ def load(path: str | Path) -> Config:
                 headers=_string_map(item, "headers", i),
                 params=_params_map(item, i),
                 capabilities_explicit=raw_capabilities is not None,
+                connection_id=str(item.get("connection_id", "") or "").strip(),
+                display_name=str(item.get("display_name", "") or "").strip(),
             )
         )
     background = data.get("enableSubAgentBackground")

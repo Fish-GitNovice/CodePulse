@@ -8,6 +8,7 @@ import json
 import os
 import pickle
 import time
+import threading
 
 import codepulse.session_cache as session_cache_module
 import codepulse.sessions as sessions_module
@@ -151,6 +152,22 @@ def test_a_truncated_archive_is_reparsed_from_scratch(tmp_path, monkeypatch):
     assert feeds == [(0, archive.stat().st_size)]
     assert meta.message_count == 1
     assert [m.content for m in loaded.messages()] == ["只剩这一段"]
+
+
+def test_listing_and_loading_expose_the_last_assistant_preview(tmp_path):
+    conversation = Conversation()
+    conversation.add_user("继续完善侧栏")
+    conversation.add_assistant("旧回答")
+    conversation.add_user("换一个方向")
+    conversation.add_assistant("**中性** 的 `桌面` 工具，不再靠换色冒充重设计。")
+    save_session(str(tmp_path), "preview", conversation, title="预览")
+
+    cold = list_sessions(str(tmp_path))[0]
+    warm = list_sessions(str(tmp_path))[0]
+    meta, _loaded = load_session(str(tmp_path), "preview")
+
+    assert cold.preview == warm.preview == meta.preview
+    assert cold.preview == "中性 的 桌面 工具，不再靠换色冒充重设计。"
 
 
 def test_a_corrupt_cache_falls_back_to_a_full_parse(tmp_path, monkeypatch):
@@ -358,3 +375,71 @@ def test_entry_dir_rejects_unsafe_ids_and_separates_projects(tmp_path):
     other = tmp_path / "另一个项目"
     other.mkdir()
     assert _cache_entry(tmp_path, "chat") != _cache_entry(other, "chat")
+
+
+def test_cache_writes_coalesce_pruning_off_the_caller_thread(tmp_path, monkeypatch):
+    root = session_cache_module.cache_root()
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+
+    def blocked_prune(*, root):
+        calls.append((root, threading.get_ident()))
+        entered.set()
+        try:
+            assert release.wait(3)
+        finally:
+            finished.set()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(session_cache_module, 'prune_budget', blocked_prune)
+        try:
+            # This must return while pruning is still blocked in its worker.
+            for index in range(6):
+                session_cache_module.write(str(tmp_path), f'chat-{index}', session_cache_module.META,
+                                           {'sample': index}, {})
+            assert entered.wait(1) and not finished.is_set()
+            assert len(calls) == 1 and calls[0][0] == root
+            assert calls[0][1] != threading.get_ident()
+        finally:
+            release.set()
+            assert finished.wait(2)
+
+
+def test_pruning_worker_captures_root_before_environment_changes(tmp_path, monkeypatch):
+    original = session_cache_module.cache_root()
+    jobs = []
+
+    class DeferredThread:
+        def __init__(self, *, target, **kwargs):
+            jobs.append(target)
+
+        def start(self):
+            pass
+
+    with monkeypatch.context() as patch:
+        patch.setattr(session_cache_module.threading, 'Thread', DeferredThread)
+        session_cache_module.write(str(tmp_path), 'capture', session_cache_module.META, {}, {})
+    monkeypatch.setenv('CODEPULSE_CACHE_DIR', str(tmp_path / 'new-root'))
+    seen = []
+    monkeypatch.setattr(session_cache_module, 'prune_budget', lambda *, root: seen.append(root))
+    jobs[0]()
+    assert seen == [original]
+    assert original not in session_cache_module._prune_pending
+
+
+def test_cache_budget_maintenance_still_evicts_only_cached_files(tmp_path, monkeypatch):
+    root = session_cache_module.cache_root()
+    cache = root / 'sessions' / 'project'
+    for index in range(3):
+        entry = cache / f'entry-{index}'
+        entry.mkdir(parents=True)
+        content = entry / 'meta.json'
+        content.write_bytes(b'x' * 100)
+        os.utime(content, (index+1, index+1))
+    archive = tmp_path / 'conversation.jsonl'
+    archive.write_text('preserved archive', encoding='utf-8')
+    monkeypatch.setattr(session_cache_module, 'BUDGET_BYTES', 200)
+    session_cache_module.prune_budget(root=root)
+    assert not (cache / 'entry-0').exists()
+    assert (cache / 'entry-1').exists() and (cache / 'entry-2').exists()
+    assert archive.read_text(encoding='utf-8') == 'preserved archive'

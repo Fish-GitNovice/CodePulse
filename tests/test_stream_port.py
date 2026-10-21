@@ -313,15 +313,18 @@ def test_notice_before_reply_keeps_the_reply_markdown(rows, app):
 
 
 def test_empty_run_leaves_no_zero_second_summary_row(rows):
-    """空转一轮不该在消息流里留下一个「已处理 0s」的空标签。"""
+    """空转一轮不该在消息流里留下一个「已完成 0s」的空标签。"""
     row = rows()
     row.add_activity().finish()
     assert row.activity.summary_toggle.isHidden()
-    # 有耗时可读时入口必须留着，那是「过程」这一行存在的理由。
+    # A real elapsed time produces a quiet label, without an empty chevron.
     timed = rows()
     timed.add_activity(time.monotonic()-25).finish()
     assert timed.activity.summary_toggle.isVisible()
-    assert timed.activity.summary_toggle.text() == '已处理 25s'
+    assert timed.activity.summary_toggle.text().startswith('已完成，用时 ')
+    assert not timed.activity.summary_toggle.isEnabled()
+    assert timed.activity.isHidden()
+    assert timed.activity.elapsed >= 25
 
 
 def test_command_notice_does_not_orphan_the_streaming_markdown_run(rows, app):

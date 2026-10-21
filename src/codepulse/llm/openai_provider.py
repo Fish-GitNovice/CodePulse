@@ -27,6 +27,7 @@ from . import (
     StreamEnd,
     StreamEvent,
     TextDelta,
+    TextComplete,
     ThinkingDelta,
     ToolCallComplete,
     ToolCallDelta,
@@ -140,6 +141,8 @@ class OpenAIProvider:
                     etype = event.type
                     if etype == "response.output_text.delta":
                         yield TextDelta(text=event.delta)
+                    elif etype == "response.output_text.done":
+                        yield TextComplete()
                     elif etype == "response.reasoning_summary_text.delta":
                         yield ThinkingDelta(text=event.delta)
                     elif etype == "response.output_item.added":

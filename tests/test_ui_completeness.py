@@ -42,13 +42,9 @@ INTERACTIVE = tuple(cls for cls, _ in SIGNALS)
 # 设置窗里「确定时统一收集」的控件：不单独 connect，由 _collect 读值。
 # 注意 `settingsProvider` **不在这里**——「模型」页要拿它的选择实时更新列表里的
 # 「使用中」标记，所以它是有处理器的（刻意的例外，见 desktop_models.ModelsPage.build）。
-READ_ON_COLLECT = {
-    "settingsPermission", "settingsMaxIterations",
-    "settingsUsage", "settingsElapsed", "settingsThinking",
-    "settingsTool_read_file", "settingsTool_read_image", "settingsTool_write_file",
-    "settingsTool_edit_file", "settingsTool_bash", "settingsTool_glob",
-    "settingsTool_grep",
-}
+# 设置页改成「即改即存」后，原来靠 _collect 统一收集的控件全部接上了信号，
+# 白名单随之清空；今后再出现"确定时统一收集"的控件要在这里登记。
+READ_ON_COLLECT = set()
 
 
 @pytest.fixture(scope="module")

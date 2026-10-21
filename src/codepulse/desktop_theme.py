@@ -1,15 +1,8 @@
-"""桌面端配色：浅色 / 深色两套，以及"跟随系统"。
+"""Shared black and white desktop palettes.
 
-之前颜色是散在 paintEvent 与样式表里的字面量，`Preferences.theme` 落了盘却没有任何
-绘制路径读它——于是"主题"只是个摆设。现在所有取色都走 `color()`（绘制代码）与
-`css()`（样式表字符串）：
-
-* **浅色档原样返回**，所以改造不会动到已经定型的浅色外观（这是硬要求：浅色是逐轮
-  对着截图调出来的，一个字面量都不能变）；
-* 深色档先查 `_EXPLICIT` 覆盖表（结构面：面板底、输入条、玻璃高光、描边），没命中的
-  再按规则回退（近白 → 深色面/低透明高光；近黑 → 保留；冷色 → 降亮度）。
-
-这样"再加一套主题"是往表里加行，而不是把整个绘制层重写一遍。
+New presentation uses semantic tokens. Literal mapping below remains only for
+older transcript/rendering consumers and backwards-compatible preference data.
+The public desktop has two choices; legacy `system` values can still be read.
 """
 from __future__ import annotations
 
@@ -24,11 +17,116 @@ LIGHT = "light"
 DARK = "dark"
 SYSTEM = "system"
 THEME_CHOICES = (
-    ("跟随系统", SYSTEM),
     ("浅色", LIGHT),
     ("深色", DARK),
 )
-DEFAULT_THEME = SYSTEM
+DEFAULT_THEME = LIGHT
+
+# Semantic colors are independently tuned for white and black surfaces.
+# User bubbles use a subdued surface; their text keeps the theme's normal ink.
+# Interactive states use surface fills rather than extra focus outlines.
+DESIGN_TOKENS = {'light': {'user_bg': '#edf3fe', 'page': '#f6f7f9',
+           'page_veil': '#f6f7f9',
+           'topbar': '#ffffff',
+           'sidebar': '#f5f5f5',
+           'sidebar_veil': '#f5f5f5',
+           'canvas': '#ffffff',
+           'canvas_veil': '#ffffff',
+           'sheet': '#ffffff',
+           'sheet_alt': '#f9fafb',
+           'field': '#f5f7f9',
+           'hover': '#f0f2f5',
+           'selected': '#e9ecf0',
+           'border': '#e5e7eb',
+           'border_strong': '#d1d5db',
+           'hairline': '#edf0f3',
+           'ink': '#111827',
+           'ink_soft': '#4b5563',
+           'muted': '#6b7280',
+           'faint': '#9ca3af',
+           'accent': '#2563eb',
+           'accent_strong': '#1d4ed8',
+           'accent_soft': '#e9effd',
+           'accent_ink': '#ffffff',
+           'positive': '#27845e',
+           'positive_soft': '#eaf5ef',
+           'warning': '#966d22',
+           'warning_soft': '#faf3e5',
+           'danger': '#c44750',
+           'danger_soft': '#fceff0',
+           'focus': '#737373',
+           'code_bg': '#ffffff',
+           'code_border': '#e5e7eb',
+           'code_ink': '#111827',
+           'inline_code': '#3046d3',
+           'shadow': '#000000',
+           'white': '#ffffff',
+           'code_comment': '#626d80',
+           'code_key': '#d6336c',
+           'code_string': '#2e7d32',
+           'code_number': '#2e7d32',
+           'code_keyword': '#7951b0',
+           'code_method': '#225fa2',
+           'code_type': '#176779'},
+ 'dark': {'user_bg': '#26334a', 'page': '#0b0c0e',
+          'page_veil': '#0b0c0e',
+          'topbar': '#16181d',
+          'sidebar': '#111317',
+          'sidebar_veil': '#111317',
+          'canvas': '#16181d',
+          'canvas_veil': '#16181d',
+          'sheet': '#1e2028',
+          'sheet_alt': '#121418',
+          'field': '#22252e',
+          'hover': '#24272f',
+          'selected': '#2c303a',
+          'border': '#262934',
+          'border_strong': '#343846',
+          'hairline': '#232630',
+          'ink': '#f3f4f6',
+          'ink_soft': '#b0b7c3',
+          'muted': '#949cab',
+          'faint': '#717b8b',
+          'accent': '#3b82f6',
+          'accent_strong': '#60a5fa',
+          'accent_soft': '#1c2b46',
+          'accent_ink': '#ffffff',
+          'positive': '#65bd92',
+          'positive_soft': '#1c332a',
+          'warning': '#d6b475',
+          'warning_soft': '#332d22',
+          'danger': '#ed8790',
+          'danger_soft': '#38252b',
+          'focus': '#a3a3a3',
+          'code_bg': '#0d0f13',
+          'code_border': '#262934',
+          'code_ink': '#e5e7eb',
+          'inline_code': '#8aabff',
+          'shadow': '#000000',
+          'white': '#ffffff',
+          'code_comment': '#8e9bb0',
+          'code_key': '#f783ac',
+          'code_string': '#8ce99a',
+          'code_number': '#8ce99a',
+          'code_keyword': '#c8a1ed',
+          'code_method': '#83bdf0',
+          'code_type': '#83d3ce'}}
+
+_TOKEN_NAME = re.compile(r"@([a-z_]+)")
+
+
+def tokens() -> dict[str, str]:
+    """当前生效档位的语义色板（浅色 / 深色）。"""
+    return DESIGN_TOKENS[DARK if _dark else LIGHT]
+
+
+def token(name: str, fallback: str = "") -> str:
+    """按语义名取色：`token("ink")`。查不到时返回 fallback。"""
+    return tokens().get(name, fallback)
+
+
+def token_color(name: str, fallback: str = "#000000") -> QColor:
+    return QColor(token(name, fallback))
 
 # 深色档的显式覆盖：键 = 浅色档的字面量 (r,g,b,a)，值 = 深色档取值。
 # 只放"结构色"——面板底、输入条、玻璃体与描边、边框；其余交给规则回退。
@@ -182,6 +280,8 @@ _TEXT_DARK = {
     "#986801": "#d19a66",   # 数字
     "#50a14f": "#98c379",   # 字符串
     "#9da5b4": "#7f848e",   # 注释
+    "#d6336c": "#f783ac",   # JSON / dict 键
+    "#2e7d32": "#8ce99a",   # JSON 字符串与数字
     # ── 上下文环的状态色（压力 <80% / 80~100% / ≥100%）────────────
     "#6c85cc": "#93ace8",
     "#c78a3b": "#e0a95e",
@@ -258,6 +358,14 @@ _HEX = re.compile(r"#([0-9a-fA-F]{6})\b")
 _DARK_RESULTS = set(_EXPLICIT.values())
 _DARK_HEX = {value.lower().lstrip("#") for value in _TEXT_DARK.values()} | {
     f"{r:02x}{g:02x}{b:02x}" for (r, g, b) in _SURFACE_DARK.values()
+}
+# 语义 token 的值已经是设计好的当前档颜色，绝不能落进下面的历史映射再被
+# 翻一次（深色 @ink 是暖白，翻一次就变成深灰）。两档的值都登记进来。
+_DARK_HEX |= {
+    value.lower().lstrip("#")
+    for palette in DESIGN_TOKENS.values()
+    for value in palette.values()
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", value)
 }
 
 # 权限档位的高亮色：浅色是暖橙，深色提亮一档，免得压在深底上发暗。
@@ -437,8 +545,18 @@ def _literal_color(text: str) -> QColor:
     return result
 
 
+def _substitute_tokens(text: str, palette: dict[str, str]) -> str:
+    """把 `@ink` 这类语义 token 换成当前档位的字面量。
+
+    先换 token、再做深色映射：token 的值本身是已设计好的深/浅字面量，不能再
+    让历史映射规则"猜"一遍。浅色档因此也支持 token，而普通字面量仍原样返回。
+    """
+    return _TOKEN_NAME.sub(lambda match: palette.get(match.group(1), match.group(0)), text)
+
+
 def css(text: str) -> str:
-    """样式表字符串的主题化：`rgba()` 与 `#rrggbb` 都过一遍调色板。"""
+    """样式表字符串的主题化：语义 token、`rgba()` 与 `#rrggbb` 都过一遍。"""
+    text = _substitute_tokens(text, tokens())
     if not _dark:
         return text
 
@@ -468,6 +586,13 @@ def css(text: str) -> str:
 # 跟着控件走——控件销毁就自然消失，不会留下一堆悬空的强引用。
 STYLE_TEMPLATE_PROPERTY = "_codepulseThemeStyle"
 
+def style_window(widget, template):
+    """Keep metrics on the window; apply color rules to bounded chrome branches."""
+    widget.setProperty('_codepulseWindowTemplate', template)
+    # Theme-dependent declarations move to chrome branches and message rows.
+    # The common ancestor of every historical row never changes its stylesheet.
+    neutral = re.sub(r'[\w-]+\s*:[^;{}]*@\w+[^;{}]*(?:;|(?=\}))', '', template)
+    widget.setStyleSheet(neutral)
 
 def style_widget(widget, text: str, *, light: bool = False) -> None:
     """给控件设样式表，同时记住模板，供主题切换时整批重设。
@@ -477,7 +602,10 @@ def style_widget(widget, text: str, *, light: bool = False) -> None:
     """
     widget.setProperty(STYLE_TEMPLATE_PROPERTY, text)
     widget.setProperty("_codepulseLightSurface", light)
-    widget.setStyleSheet(text if light else css(text))
+    combined = (widget.property('_codepulseScopeStyle') or '') + text
+    rendered = _substitute_tokens(combined, DESIGN_TOKENS[LIGHT]) if light else css(combined)
+    if widget.styleSheet() != rendered:
+        widget.setStyleSheet(rendered)
 
 
 # 子树级"恒白面板"标记：见 `make_light_island()`。
@@ -512,11 +640,43 @@ def refresh_widgets(root=None) -> None:
     """主题切换后重算所有登记过的样式表，并让绘制型控件重新上色。"""
     from PySide6.QtWidgets import QApplication, QWidget
 
-    widgets = QApplication.allWidgets() if root is None else [root, *root.findChildren(QWidget)]
+    if root is None:
+        widgets = QApplication.allWidgets()
+    else:
+        # Transcript contents can contain thousands of widgets, including warm
+        # cached pages. Their owner updates rows as they enter the viewport.
+        from PySide6.QtCore import Qt
+        widgets, pending, boundaries = [], [root], []
+        while pending:
+            widget = pending.pop()
+            if widget is not root and widget.property('_codepulseDeferredTheme'):
+                boundaries.append(widget)
+                continue
+            widgets.append(widget)
+            pending.extend(widget.findChildren(QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly))
+        template = root.property('_codepulseWindowTemplate')
+        if template:
+            ancestors = {root}
+            for boundary in boundaries:
+                parent = boundary.parentWidget()
+                while parent is not None and parent is not root:
+                    ancestors.add(parent)
+                    parent = parent.parentWidget()
+            for widget in widgets:
+                if widget not in ancestors and widget.parentWidget() in ancestors:
+                    if not widget.property('_codepulseScopeStyle'):
+                        local = widget.property(STYLE_TEMPLATE_PROPERTY) or widget.styleSheet()
+                        widget.setProperty('_codepulseScopeStyle', template)
+                        widget.setProperty(STYLE_TEMPLATE_PROPERTY, local)
     for widget in widgets:
         template = widget.property(STYLE_TEMPLATE_PROPERTY)
-        if template:
-            widget.setStyleSheet(template if widget.property("_codepulseLightSurface") else css(template))
+        scoped = widget.property('_codepulseScopeStyle') or ''
+        if template or scoped:
+            combined = scoped + (template or '')
+            rendered = (_substitute_tokens(combined, DESIGN_TOKENS[LIGHT])
+                        if widget.property("_codepulseLightSurface") else css(combined))
+            if widget.styleSheet() != rendered:
+                widget.setStyleSheet(rendered)
         widget.update()
     # Settings use their own explicit light/dark palette, rather than the
     # wallpaper-oriented color conversion used by the chat surfaces.
@@ -527,7 +687,8 @@ def refresh_widgets(root=None) -> None:
 
 
 __all__ = [
-    "DARK", "DEFAULT_THEME", "LIGHT", "LIGHT_ISLAND_PROPERTY", "SYSTEM", "THEME_CHOICES",
-    "accent", "color", "css", "current", "is_dark", "make_light_island", "refresh_widgets",
-    "resolve", "set_theme", "style_widget", "system_scheme_changed",
+    "DARK", "DEFAULT_THEME", "DESIGN_TOKENS", "LIGHT", "LIGHT_ISLAND_PROPERTY",
+    "SYSTEM", "THEME_CHOICES", "accent", "color", "css", "current", "is_dark",
+    "make_light_island", "refresh_widgets", "resolve", "set_theme", "style_widget",
+    "system_scheme_changed", "token", "token_color", "tokens",
 ]

@@ -1,7 +1,11 @@
 """Restored conversations must be at their final position before the first paint."""
 
+from dataclasses import replace
+from datetime import datetime
+import math
+
 import pytest
-from PySide6.QtCore import QEvent, QObject
+from PySide6.QtCore import QEvent, QObject, QPoint
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -117,4 +121,55 @@ def test_streaming_still_follows_bottom_but_preserves_reader_position(transcript
     assert not chat.follow_bottom
     assert bar.value() == reading_position
     assert not chat._scroll_timer.isActive()
+
+
+@pytest.mark.parametrize("source_width", [150, 1100])
+def test_prepended_history_reflows_at_the_reading_width(transcript, qapp, source_width):
+    chat = transcript
+    with chat.restore_batch():
+        _history(chat)
+    bar = chat.verticalScrollBar()
+    bar.setValue(bar.maximum() // 2)
+    anchor = chat.messages[8]
+    before = anchor.mapTo(chat.viewport(), QPoint()).y()
+    prefix = ChatTranscript()
+    prefix.apply_appearance(Preferences())
+    stamp = datetime(2026, 10, 20, 19, 5).timestamp()
+    try:
+        with prefix.restore_batch():
+            user = prefix.start_message("user", "玉林明天的天气怎么样", historical=True,
+                                        created_at=stamp, history_index=0)
+            answer = prefix.start_message("assistant", "历史回复应按当前阅读栏宽度换行。" * 30,
+                                          historical=True, created_at=stamp)
+            answer.stream.finish()
+        # A hidden staging page can retain an earlier viewport geometry.
+        for message in prefix.messages:
+            message.set_width(source_width)
+        chat.prepend_history(prefix)
+        QTest.qWait(30)
+        assert not chat.follow_bottom
+        assert abs(anchor.mapTo(chat.viewport(), QPoint()).y() - before) <= 1
+        assert chat.messages[:2] == [user, answer]
+        assert not prefix.messages
+        assert user.clock == "10月20日 19:05"
+        for width, size in [(680, 16), (420, 24), (900, 20), (680, 16)]:
+            chat.resize(width, 420)
+            chat.apply_appearance(replace(Preferences(), chat_font_size=size))
+            QTest.qWait(20)
+            for message in (user, answer):
+                assert message._available_width == chat.viewport().width()
+                assert message.body.horizontalScrollBar().maximum() == 0
+                assert message.body.verticalScrollBar().maximum() == 0
+                height = math.ceil(message.body.document().size().height())
+                assert 0 <= message.body.height() - height <= 4
+                content = message.user_bubble or message.body
+                gap = (message.footer_slot.mapTo(message.column, QPoint()).y()
+                       - content.mapTo(message.column, QPoint()).y() - content.height())
+                assert 0 <= gap <= 6
+                assert message.time_label.width() >= message.time_label.sizeHint().width()
+            assert answer.column.width() == chat.viewport().width()
+        assert "历史回复应按当前阅读栏宽度换行。" in answer.copy_text()
+    finally:
+        prefix.close()
+        prefix.deleteLater()
 

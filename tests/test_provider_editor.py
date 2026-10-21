@@ -1,0 +1,340 @@
+"""Provider groups keep real model configs, credentials and draft isolation."""
+from dataclasses import replace
+from threading import Event
+
+import httpx
+import pytest
+import yaml
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+from codepulse import desktop_provider_editor as editor_module
+from codepulse.config import ConfigError, load, project_config_path, save_providers
+from codepulse.llm.catalog import list_provider_models
+from test_desktop_models import qapp, build_page, fill_custom_editor, provider  # noqa: F401
+from test_desktop_model_settings import window  # noqa: F401
+
+
+def test_multiple_models_share_one_card_and_survive_save_reload(qapp, tmp_path):
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = fill_custom_editor(page)
+    editor._display_name.setText('我的网关')
+    editor._model.setCurrentText('second-model')
+    editor._add_model()
+    editor._accept()
+    entries = page.providers()
+    assert [cfg.model for cfg in entries] == ['test-model', 'added-model', 'second-model']
+    assert entries[1].connection_id == entries[2].connection_id == 'added'
+    assert entries[1].display_name == entries[2].display_name == '我的网关'
+    assert len({cfg.name for cfg in entries}) == 3
+    assert page._list_layout.count() == 2
+    path = save_providers(tmp_path, entries)
+    reloaded = load(path).providers
+    reopened = build_page(tmp_path, reloaded)
+    assert reopened._list_layout.count() == 2
+    reopened._edit(2)
+    assert reopened._editor._selected_models == ['added-model', 'second-model']
+    assert reopened._editor._display_name.text() == '我的网关'
+
+
+def test_edit_preserves_unexposed_and_per_model_options(qapp, tmp_path):
+    first = provider('gateway', 'one', connection_id='gateway', display_name='网关',
+                     top_p=.8, max_retries=4, headers={'X-Route': 'team'},
+                     params={'extra_body': {'route': 'local'}}, context_window=128000)
+    second = replace(first, name='gateway-2', model='two', context_window=256000,
+                     temperature=.2, params={'extra_body': {'route': 'other'}})
+    page = build_page(tmp_path, [first, second])
+    page.active_combo.setCurrentIndex(1)
+    page._edit(0)
+    page._editor._display_name.setText('新名称')
+    page._editor._accept()
+    updated = page.providers()
+    assert updated[0].top_p == .8 and updated[0].max_retries == 4
+    assert updated[0].headers == first.headers and updated[0].params == first.params
+    assert updated[1].params == second.params
+    assert updated[1].context_window == 256000 and updated[1].temperature == .2
+    assert page.active_index() == 1
+    assert first.display_name == '网关'  # Editing did not mutate the original runtime objects.
+    page._edit(0)
+    page._editor._timeout.setValue(60)
+    page._editor._accept()
+    assert page.providers()[0].timeout == page.providers()[1].timeout == 60
+    assert page.providers()[1].context_window == 256000
+    assert page.providers()[1].temperature == .2
+
+
+def test_failed_save_keeps_editor_contents_and_previous_model_list(qapp, tmp_path):
+    page = build_page(tmp_path, [provider()])
+    page._notify = lambda: False
+    page._add()
+    editor = fill_custom_editor(page)
+    editor._accept()
+    assert page._editor is editor
+    assert editor._selected_models == ['added-model']
+    assert '保存失败' in editor._status.text()
+    assert [cfg.name for cfg in page.providers()] == ['local']
+    assert page.active_index() == 0 and not page.providers_changed()
+
+
+def test_switching_modes_preserves_unsaved_connection_drafts(qapp, tmp_path):
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = fill_custom_editor(page)
+    editor._display_name.setText('尚未保存的网关')
+    editor._mode.button(0).click()
+    editor._preset.setCurrentIndex(editor._preset.findData('deepseek'))
+    editor._api_key.setText('offline-deepseek-key')
+    editor._model.setCurrentText('deepseek-v4-pro')
+    editor._add_model()
+    editor._mode.button(1).click()
+    assert editor._id.text() == 'added'
+    assert editor._display_name.text() == '尚未保存的网关'
+    assert editor._api_key.text() == 'offline-key'
+    assert editor._selected_models == ['added-model']
+    editor._mode.button(0).click()
+    assert editor._api_key.text() == 'offline-deepseek-key'
+    assert editor._selected_models == ['deepseek-v4-pro']
+    assert not page.providers_changed()
+
+
+def test_missing_environment_key_cannot_be_saved(qapp, tmp_path, monkeypatch):
+    monkeypatch.delenv('CODEPULSE_MISSING_EDITOR_KEY', raising=False)
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = fill_custom_editor(page)
+    editor._api_key.setText('${CODEPULSE_MISSING_EDITOR_KEY}')
+    editor._accept()
+    assert page._editor is editor
+    assert not page.providers_changed()
+    assert '未设置' in editor._status.text()
+
+
+def test_environment_reference_is_not_replaced_by_plaintext_during_edit(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv('CODEPULSE_EDITOR_KEY', 'offline-secret')
+    path = project_config_path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump({'providers': [{
+        'name': 'gateway', 'protocol': 'openai-compat',
+        'api_key': '${CODEPULSE_EDITOR_KEY}', 'model': 'one',
+        'base_url': 'https://example.test/v1'}]}), encoding='utf-8')
+    page = build_page(tmp_path, load(path).providers)
+    page._edit(0)
+    assert page._editor._api_key.text() == '${CODEPULSE_EDITOR_KEY}'
+    assert page._editor._api_key.echoMode() == page._editor._api_key.EchoMode.Password
+    page._editor._display_name.setText('新名称')
+    page._editor._accept()
+    save_providers(tmp_path, page.providers())
+    raw = yaml.safe_load(path.read_text(encoding='utf-8'))
+    assert raw['providers'][0]['api_key'] == '${CODEPULSE_EDITOR_KEY}'
+
+
+def test_invalid_replacement_never_overwrites_a_working_config(tmp_path, monkeypatch):
+    path = save_providers(tmp_path, [provider()])
+    before = path.read_bytes()
+    monkeypatch.delenv('CODEPULSE_UNDEFINED_KEY', raising=False)
+    with pytest.raises(ConfigError):
+        save_providers(tmp_path, [provider(api_key='${CODEPULSE_UNDEFINED_KEY}')])
+    assert path.read_bytes() == before
+
+
+def test_saving_loaded_config_preserves_environment_header_references(tmp_path, monkeypatch):
+    monkeypatch.setenv('CODEPULSE_HEADER_TOKEN', 'offline-header-token')
+    path = save_providers(tmp_path, [provider(headers={'Authorization': 'Bearer ${CODEPULSE_HEADER_TOKEN}'})])
+    configs = load(path).providers
+    configs[0].display_name = '新名称'
+    save_providers(tmp_path, configs)
+    raw = yaml.safe_load(path.read_text(encoding='utf-8'))
+    assert raw['providers'][0]['headers']['Authorization'] == 'Bearer ${CODEPULSE_HEADER_TOKEN}'
+
+
+@pytest.mark.parametrize('identity, endpoint', [
+    ('Bad ID', 'https://example.test/v1'), ('gateway', 'sk-this-is-not-a-url')])
+def test_custom_validation_rejects_invalid_id_or_endpoint(qapp, tmp_path, identity, endpoint):
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = fill_custom_editor(page, name=identity)
+    editor._base_url.setText(endpoint)
+    with pytest.raises(ConfigError):
+        editor.collect_all()
+    assert not page.providers_changed()
+
+
+def test_empty_model_directory_and_duplicate_ids_are_rejected(qapp, tmp_path):
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = fill_custom_editor(page, name='local')
+    with pytest.raises(ConfigError, match='已存在'):
+        editor.collect_all()
+    editor._id.setText('other')
+    editor._remove_model('added-model')
+    assert not editor._save.isEnabled()
+    with pytest.raises(ConfigError, match='至少'):
+        editor.collect_all()
+
+
+def test_last_group_cannot_be_deleted_and_removing_active_model_keeps_group(qapp, tmp_path):
+    entries = [provider('gateway', 'one', connection_id='gateway'),
+               provider('gateway-2', 'two', connection_id='gateway')]
+    page = build_page(tmp_path, entries)
+    hints = []
+    page._status_hint = hints.append
+    page._delete(0)
+    assert len(page.providers()) == 2 and hints
+    page.active_combo.setCurrentIndex(1)
+    page._edit(0)
+    page._editor._remove_model('two')
+    page._editor._accept()
+    assert page.providers()[page.active_index()].model == 'one'
+
+
+@pytest.mark.parametrize('protocol, expected_path', [('openai-compat', '/v1/models'),
+                                                     ('anthropic', '/v1/models')])
+def test_catalog_discovery_uses_real_sdk_list_protocol(monkeypatch, protocol, expected_path):
+    import openai
+    import anthropic
+    if protocol == 'anthropic':
+        from anthropic import _base_client
+        transport = getattr(_base_client, 'httpx2', httpx)
+    else:
+        transport = httpx
+    requests = []
+    def respond(request):
+        requests.append(request)
+        data = [{'id': 'model-b', 'object': 'model', 'type': 'model', 'display_name': 'B',
+                 'created_at': '2025-01-01T00:00:00Z', 'created': 1, 'owned_by': 'local'},
+                {'id': 'model-a', 'object': 'model', 'type': 'model', 'display_name': 'A',
+                 'created_at': '2025-01-01T00:00:00Z', 'created': 1, 'owned_by': 'local'}]
+        return transport.Response(200, json={'object': 'list', 'data': data, 'has_more': False})
+    module, name = (anthropic, 'Anthropic') if protocol == 'anthropic' else (openai, 'OpenAI')
+    original = getattr(module, name)
+    monkeypatch.setattr(module, name, lambda **kwargs: original(
+        **kwargs, http_client=transport.Client(transport=transport.MockTransport(respond))))
+    cfg = provider(protocol=protocol, headers={'X-Route': 'team'},
+                   base_url='https://example.test' if protocol == 'anthropic' else 'https://example.test/v1')
+    assert list_provider_models(cfg) == ['model-a', 'model-b']
+    assert len(requests) == 1 and requests[0].url.path == expected_path
+    assert requests[0].headers['X-Route'] == 'team'
+    assert '/messages' not in requests[0].url.path and '/completions' not in requests[0].url.path
+
+
+def test_fetch_is_async_and_ignores_results_for_changed_connection(qapp, tmp_path, monkeypatch):
+    from codepulse.llm import catalog
+    entered, released = Event(), Event()
+    def fetch(cfg):
+        entered.set()
+        released.wait(2)
+        return ['remote-model']
+    monkeypatch.setattr(catalog, 'list_provider_models', fetch)
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = fill_custom_editor(page)
+    editor._fetch_models()
+    job = editor._fetch_job
+    try:
+        for _ in range(50):
+            QTest.qWait(10)
+            if entered.is_set():
+                break
+        assert entered.is_set() and not editor._fetch.isEnabled()
+        editor._base_url.setText('https://different.test/v1')
+        released.set()
+        for _ in range(50):
+            QTest.qWait(10)
+            if editor._fetch_job is None:
+                break
+        assert '已改变' in editor._catalog_hint.text()
+        assert editor._model.findText('remote-model') == -1
+        assert editor._selected_models == ['added-model']
+    finally:
+        released.set()
+        if editor._fetch_job is not None:
+            editor._fetch_job.wait(3000)
+
+
+def test_probe_uses_saved_headers_and_masks_secrets_in_feedback(qapp, tmp_path, monkeypatch):
+    from codepulse import desktop_models
+    seen = []
+    def probe(config):
+        seen.append(config)
+        return False, '上游认证失败：' + config.api_key
+    monkeypatch.setattr(desktop_models, 'probe_provider', probe)
+    original = provider(api_key='offline-sensitive-token', headers={'X-Route': 'team'},
+                        params={'extra_body': {'route': 'private'}})
+    page = build_page(tmp_path, [original])
+    page._edit(0)
+    editor = page._editor
+    editor._run_probe()
+    for _ in range(100):
+        QTest.qWait(10)
+        if editor._probe is None:
+            break
+    assert seen and seen[0].headers == original.headers
+    assert seen[0].params == original.params
+    assert '认证失败' in editor._status.text()
+    assert original.api_key not in editor._status.text()
+    assert editor._test.isEnabled()
+    assert not page.providers_changed()
+
+
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+def test_inline_editor_does_not_clip_controls_in_narrow_settings(qapp, tmp_path, mode):
+    from codepulse import desktop_theme as theme
+    from codepulse.desktop_settings_style import finish_surface
+    theme.set_theme(mode)
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = fill_custom_editor(page)
+    finish_surface(page.host, sheet=True)
+    page.host.setFixedWidth(400)
+    page.host.show()
+    QApplication.processEvents()
+    for field in (editor._id, editor._base_url, editor._protocol, editor._api_key, editor._save):
+        origin = field.mapTo(editor.panel, field.rect().topLeft())
+        assert origin.x() >= 0
+        assert origin.x()+field.width() <= editor.panel.width()
+    assert editor._mode.button(1).geometry().top() >= editor._mode.button(0).geometry().bottom()
+    page.host.close()
+
+
+def test_inline_save_reloads_runtime_models_and_preserves_other_sections(qapp, window):
+    window._open_settings_now()
+    page = window._settings_builder._models_page
+    page._edit(0)
+    editor = page._editor
+    editor._model.setCurrentText('deepseek-v4-pro')
+    editor._add_model()
+    editor._accept()
+    assert page._editor is None
+    assert [cfg.model for cfg in window.providers] == ['deepseek-chat', 'deepseek-v4-pro']
+    assert window.provider_menu.count() == 2
+    assert page._list_layout.count() == 1
+    page.active_combo.setCurrentIndex(1)
+    assert window.provider_index == 1
+    assert window.provider_menu.text() == 'deepseek-v4-pro'
+    assert window.provider_menu.level_text() == 'High'
+    raw = yaml.safe_load(project_config_path(window.project).read_text(encoding='utf-8'))
+    assert raw['mcp_servers'] == {'echo': {'command': 'echo-server'}}
+    assert len(load(project_config_path(window.project)).providers) == 2
+
+
+def test_actual_disk_failure_keeps_runtime_and_form_intact(qapp, window, monkeypatch):
+    from codepulse import desktop_glass
+    path = project_config_path(window.project)
+    before = path.read_bytes()
+    def fail(*args, **kwargs):
+        raise PermissionError('文件不可写')
+    monkeypatch.setattr(desktop_glass, 'save_providers', fail)
+    window._open_settings_now()
+    page = window._settings_builder._models_page
+    page._edit(0)
+    editor = page._editor
+    editor._model.setCurrentText('deepseek-v4-pro')
+    editor._add_model()
+    editor._accept()
+    assert page._editor is editor and '保存失败' in editor._status.text()
+    assert editor._selected_models == ['deepseek-chat', 'deepseek-v4-pro']
+    assert [cfg.model for cfg in window.providers] == ['deepseek-chat']
+    assert page.providers_changed() is False
+    assert path.read_bytes() == before

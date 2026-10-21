@@ -18,8 +18,18 @@ def file_lock(path: Path, *, timeout: float = 5.0):
     # Kernel locks are released on process death, so crashed owners cannot leave
     # a stale exclusive lock behind even if the file remains on disk.
     path.parent.mkdir(parents=True, exist_ok=True)
-    handle = path.open("a+b")
     deadline = time.monotonic() + timeout
+    handle = None
+    while handle is None:
+        try:
+            handle = path.open("a+b")
+        except PermissionError:
+            # Windows 上 open() 也会吃共享冲突：杀软 / 索引器拿到一个不共享的句柄
+            # 短暂独占锁文件时，Errno 13 是瞬时的，跟下面的锁等待是同一类等待，
+            # 共用同一个超时预算重试，而不是当场炸掉整次收发。
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
     acquired = False
     try:
         while True:

@@ -25,7 +25,7 @@ from ..compact import ContextCompactionError, ContextManager, SessionRuntime, ne
 from ..compact.manager import CompactEvent
 from ..compact.const import MANUAL_SAFETY_MARGIN
 from ..hook import DispatchResult, Engine as HookEngine, Event as HookEvent, is_blocking
-from ..llm import Provider, Request, StreamEnd, System, TextDelta, ThinkingBlock, ThinkingComplete, ThinkingDelta, ToolCallComplete, ToolCallStart, ToolResultBlock, ToolUseBlock, stream_request
+from ..llm import Provider, Request, StreamEnd, System, TextComplete, TextDelta, ThinkingBlock, ThinkingComplete, ThinkingDelta, ToolCallComplete, ToolCallStart, ToolResultBlock, ToolUseBlock, stream_request
 from ..llm.errors import LLMError, NetworkError, PromptTooLongError, RateLimitError, UpstreamError
 from ..permission.models import PermissionMode, PermissionRequest
 from ..prompt import build_system_prompt, gather_environment, plan_reminder, render_active_skills_block, system_reminder
@@ -54,6 +54,7 @@ ERROR_NOTICE = "本轮执行失败，已保留当前对话历史。"
 # 管理元工具的审批理由会被说成「Skill 专属工具」。
 BUILTIN_TOOL_NAMES = frozenset({
     "read_file", "read_image", "write_file", "edit_file", "bash", "glob", "grep", "load_skill", "install_skill",
+    "web_search", "web_fetch", "get_weather",
     "Agent", "TaskList", "TaskGet", "TaskStop", "SendMessage", "TeamCreate", "TeamDelete", "SpawnTeammate", "ListTeams", "TaskCreate", "TaskUpdate", "ask_user",
 })
 # 元工具：注册进 registry 后要自动被权限引擎认识，否则会掉进「未知工具」被硬拒。
@@ -147,6 +148,7 @@ class Event:
     notice_kind: str = ""
     # Protocol stop_reason remains unchanged; this is the host-visible outcome.
     outcome: str = ""
+    text_done: bool = False
 
 
 @dataclass
@@ -278,6 +280,8 @@ class Agent:
             if isinstance(event, TextDelta):
                 response.text += event.text
                 yield Event(text=event.text)
+            elif isinstance(event, TextComplete):
+                yield Event(text_done=True)
             elif isinstance(event, ThinkingDelta):
                 # 思考增量只用于实时展示：界面的"思考过程"区边收边渲染。
                 # 完整且带签名的思考块由 ThinkingComplete 收尾（见下），随回复

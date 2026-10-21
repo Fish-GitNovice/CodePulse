@@ -69,19 +69,64 @@ def probe_city_resolution():
     wrong_city = {'name': '桂林', 'admin1': '广西', 'latitude': 25.27, 'longitude': 110.29}
     with patch.object(weather_server, '_get_json', return_value={'results': [exact, homophone]}):
         mixed = weather_server._geocode('玉林', '')
-        message = weather_server.get_weather('玉林')
     with patch.object(weather_server, '_get_json', return_value={'results': [wrong_city]}):
-        wrong = weather_server._geocode('玉林', '广西')
+        try:
+            weather_server._geocode('玉林', '广西')
+        except ValueError:
+            wrong_rejected = True
+        else:
+            wrong_rejected = False
     same_name = [dict(exact, admin2='甲县'), dict(exact, admin2='乙县', latitude=23.0)]
     with patch.object(weather_server, '_get_json', return_value={'results': same_name}):
         merged = weather_server._geocode('玉林', '')
     return {
         'kind': 'synthetic_candidates_not_live_service_results',
         'mixed_hanzi_candidates_reported_as_ambiguous': isinstance(mixed, list) and len(mixed) == 2,
-        'mixed_candidates_generate_clarification': '请确认用户' in message,
-        'province_only_match_accepts_wrong_city': wrong['name'] != '玉林',
+        'exact_hanzi_candidate_selected': isinstance(mixed, dict) and mixed['name'] == '玉林',
+        'province_only_match_accepts_wrong_city': not wrong_rejected,
         'different_places_with_same_province_and_name_are_merged': isinstance(merged, dict),
     }
+
+
+async def replay_structured(root, user_text, reply_text):
+    """Locate the new enforced boundary; a scripted reply is not a quality eval."""
+    from codepulse.llm import ToolCallComplete
+    from codepulse.tool.ask_user import AskUser
+
+    class StructuredProvider(RecordedReplyProvider):
+        async def stream(self, request):
+            self.requests.append(request)
+            if len(self.requests) == 1:
+                yield ToolCallComplete('q', 'ask_user', {
+                    'question': self.reply, 'missing_information': '城市',
+                    'reason': '需要区分候选城市',
+                    'options': [{'label': '广西玉林', 'value': '玉林'},
+                                {'label': '陕西榆林', 'value': '榆林'}],
+                })
+                yield StreamEnd(stop_reason='tool_calls')
+            else:
+                yield TextDelta('已退回模型，按用户原文重新处理。')
+                yield StreamEnd(stop_reason='end_turn')
+
+    with tempfile.TemporaryDirectory(prefix='structured-', dir=root/'.codepulse/agent-decision-audit') as directory:
+        workspace = Path(directory)
+        registry = Registry(workspace)
+        registry.register(AskUser())
+        provider = StructuredProvider(reply_text)
+        conversation = Conversation()
+        conversation.add_user(user_text)
+        agent = Agent(provider, registry, cwd=str(workspace),
+                      permission_engine=PermissionEngine(workspace, user_dir=workspace/'user'))
+        events = [event async for event in agent.run(conversation)]
+        feedback = provider.requests[1].messages[-1].tool_results[0]
+        return {
+            'kind': 'offline_controlled_structured_replay',
+            'live_model_requests': 0,
+            'provider_requests': len(provider.requests),
+            'feedback_code': json.loads(feedback.content)['code'],
+            'redundant_question_shown': reply_text in ''.join(event.text for event in events),
+            'outcome': events[-1].outcome,
+        }
 
 
 async def replay(root, user_text, reply_text):
@@ -128,7 +173,7 @@ def main():
                         '20261018-004645-2177b3a7de864b61a4600457186471cf/conversation.jsonl')
     parser.add_argument('--user-line', type=int, default=13)
     parser.add_argument('--output', type=Path,
-                        default=root / '.codepulse/agent-decision-audit/runtime-replay.json')
+                        default=root / '.codepulse/agent-decision-audit/current-replay.json')
     args = parser.parse_args()
     records = [json.loads(line) for line in args.archive.read_text(encoding='utf-8').splitlines()]
     user, reply = records[args.user_line-1:args.user_line+1]
@@ -141,6 +186,7 @@ def main():
         'recorded_tool_results': len(reply.get('tool_results', [])),
         'recorded_output_types': [item.get('type') for item in reply.get('response_items', [])],
         'replay': asyncio.run(replay(root, user['content'], reply['content'])),
+        'structured_replay': asyncio.run(replay_structured(root, user['content'], reply['content'])),
         'city_resolution': probe_city_resolution(),
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)

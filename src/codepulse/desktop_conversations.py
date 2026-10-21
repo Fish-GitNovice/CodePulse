@@ -28,7 +28,7 @@ from .desktop_session_cache import (
     SessionPage, SessionPageCache, SessionState, archive_version, history_version, session_key,
 )
 from .desktop_session_loader import LatestSessionLoader
-from .desktop_navigation import PINNED_ROLE, TIP_ROLE
+from .desktop_navigation import PINNED_ROLE, TIP_ROLE, is_empty_task
 from .desktop_typography import text_font
 from .history_window import (
     ASSISTANT_PREVIEW_CHARS,
@@ -62,6 +62,16 @@ SESSION_PROJECT_ROLE = Qt.ItemDataRole.UserRole + 1
 # below the ~100 ms where a switch starts to feel like a hang.
 SYNC_LOAD_BYTES = 4 * 1024 * 1024
 SYNC_RENDER_BUDGET = HISTORY_PAGE_CHARS
+
+# 首次打开的分两步首屏：先画这么多条就上屏，整页随后补齐。
+#
+# 一页 60 K 字符的完整首屏在真实档案上要 0.6–1.2 s（每行 25–75 ms：一行消息
+# 是十几个控件 + 一个 QTextBrowser 的富文本排版），期间用户对着旧会话什么都
+# 看不到——这就是"第一次点开会话很卡"。先用很小的窗口把最新一轮对话画出来
+# 并提交（~150 ms），完整那页在 6 ms 一片的切片里建好再整页换上去；因为两页
+# 都贴着底部，换页时用户看到的那几行一个字都不动。
+FIRST_PAINT_RECORDS = 6
+FIRST_PAINT_CHARS = 8_000
 
 
 class _SessionLoadBridge(QObject):
@@ -124,6 +134,10 @@ class DesktopConversationView:
         self._render_timer = QTimer(self._session_load_bridge)
         self._render_timer.setSingleShot(True)
         self._render_timer.timeout.connect(self._advance_staged_restore)
+        self._earlier_restore = None
+        self._earlier_timer = QTimer(self._session_load_bridge)
+        self._earlier_timer.setSingleShot(True)
+        self._earlier_timer.timeout.connect(self._advance_earlier_restore)
 
     def close(self):
         self._closed = True
@@ -132,6 +146,7 @@ class DesktopConversationView:
         self._pending_selection = None
         self._loader.close()
         self._cancel_staged_restore()
+        self._cancel_earlier_restore()
         self.session_cache.clear()
         self.session_states.clear()
 
@@ -159,8 +174,12 @@ class DesktopConversationView:
             # Do not stamp externally changed data as if the current model had read it.
             version = self._view_archive_version
         expanded = []
+        activity_disclosures = []
         for index, row in enumerate(w.transcript.messages):
             activity = row.activity
+            if activity is not None and activity._finished:
+                thoughts = tuple(i for i, thought in enumerate(activity._thought_rows.values()) if thought.toggle.isChecked())
+                activity_disclosures.append((index, activity._history_expanded, thoughts))
             tools = tuple(key for key, record in activity.records.items() if record.toggle.isChecked()) if activity else ()
             process = activity is not None and not activity.process_content.isHidden()
             full = row.body_expand_button is not None and row.body_expand_button.isHidden()
@@ -188,7 +207,8 @@ class DesktopConversationView:
             tuple(expanded), signature,
             ring.used if ring is not None and getattr(ring, "conversation_signature", None) == signature else None,
             (conversation._anchor_input_tokens, conversation._anchor_chars),
-            (w.input.textCursor().position(), w.input.textCursor().anchor()), checkpoint)
+            (w.input.textCursor().position(), w.input.textCursor().anchor()), checkpoint,
+            activity_disclosures=tuple(activity_disclosures))
 
     def _restore_session_state(self, state, *, rebuilt=False):
         w = self.window
@@ -211,8 +231,12 @@ class DesktopConversationView:
                             w.file_history = history
                     except OSError:
                         pass
-            if state.runtime.hook_engine is not None:
+            if callable(getattr(state.runtime.hook_engine, 'dispatch', None)):
                 w.hook_engine = state.runtime.hook_engine
+            else:
+                # Repair old cached bindings through the trust-aware loader.
+                w.hook_engine, w.pending_hook_rules = w._load_session_hooks()
+                w.context_runtime.hook_engine = w.hook_engine
             for name, value in state.skills.items():
                 setattr(w, name, value)
             if state.skills:
@@ -235,7 +259,11 @@ class DesktopConversationView:
             # a first visit rather than sharing another session's activated SOPs.
             w._setup_skills()
             w.context_runtime.active_skills = w.active_skills
-            w.hook_engine = w._load_session_hooks()
+            # `_load_session_hooks()` 返回 (引擎, 被信任门挡下的规则)，必须拆包：
+            # 把元组直接挂到 hook_engine 上，之后每一轮 Agent 的 PreToolUse 派发
+            # 都会抛 AttributeError（'tuple' object has no attribute 'dispatch'），
+            # 而拦截类事件按拒绝处理——所有工具调用都会变成 hook_blocked。
+            w.hook_engine, w.pending_hook_rules = w._load_session_hooks()
             w.context_runtime.hook_engine = w.hook_engine
         if state is not None:
             with QSignalBlocker(w.input):
@@ -259,10 +287,20 @@ class DesktopConversationView:
                         row.expand_body()
                     if row.activity is not None:
                         if process and row.activity.process_content.isHidden():
-                            row.activity._toggle_history()
+                            row.activity.activities_toggle.setChecked(True)
                         for key in tools:
                             if key in row.activity.records:
                                 row.activity.records[key].toggle.setChecked(True)
+                for index, group, thoughts in state.activity_disclosures:
+                    if index >= len(w.transcript.messages):
+                        continue
+                    activity = w.transcript.messages[index].activity
+                    if activity is None:
+                        continue
+                    if activity._history_expanded != group:
+                        activity._toggle_history()
+                    for i, thought in enumerate(activity._thought_rows.values()):
+                        thought.toggle.setChecked(i in thoughts)
             w._layout_stage()
             self._restore_cached_scroll(state)
         ring = getattr(w, "context_ring", None)
@@ -310,10 +348,27 @@ class DesktopConversationView:
         self.session_cache.put(page)
         return True
 
+    def _connect_session_actions(self, transcript):
+        """Wire one page's edit/undo/diff actions to this view exactly once.
+
+        侧栏点开的会话页是 `_start_staged_restore` 里新建的，而 `_activate_page`
+        只在"新建 transcript"那条分支里接过这三个信号——于是暂存页（也就是所有
+        从侧栏点开的会话）上的编辑/撤销/差异按钮从来没有接线。按页打标记，谁先
+        接上都只接一次。
+        """
+        if transcript.property("sessionActionsConnected"):
+            return
+        w = self.window
+        transcript.editRequested.connect(w._edit_message)
+        transcript.undoRequested.connect(w._undo_turn_changes)
+        transcript.diffRequested.connect(w._show_turn_diff)
+        transcript.setProperty("sessionActionsConnected", True)
+
     def _activate_page(self, conversation, key, cached=None):
         w = self.window
         if conversation is self._view_conversation and cached is None:
             return
+        self._cancel_earlier_restore()
         previous = w.transcript
         retained = self._save_current_page()
         previous.hide()
@@ -323,12 +378,11 @@ class DesktopConversationView:
             w.transcript = previous
         else:
             w.transcript = type(previous)(w.stage)
-            w.transcript.editRequested.connect(w._edit_message)
-            w.transcript.undoRequested.connect(w._undo_turn_changes)
-            w.transcript.diffRequested.connect(w._show_turn_diff)
+            self._connect_session_actions(w.transcript)
             w.transcript.hide()
         if not retained and previous is not w.transcript:
             previous.deleteLater()
+        w.stage.transcript = w.transcript
         w.transcript.setGeometry(previous.geometry())
         self._view_conversation = conversation
         self._view_key = key
@@ -343,6 +397,7 @@ class DesktopConversationView:
                 w.transcript.loadEarlierRequested.connect(self._load_earlier_messages)
                 w.transcript.setProperty("sessionHistoryConnected", True)
             self._connected_transcript = w.transcript
+        self._connect_session_actions(w.transcript)
         preferences = getattr(w, "_appearance_preferences", None)
         if preferences is not None and (w.transcript.appearance != preferences
                                          or cached is not None and cached.theme != theme.current()):
@@ -363,16 +418,17 @@ class DesktopConversationView:
         with QSignalBlocker(bar):
             bar.setValue(bar.maximum() if page.follow_bottom else page.scroll)
         transcript.follow_bottom = page.follow_bottom
+        transcript._sync_visible_appearance()
         transcript._update_edge_fade()
 
     def _resume_from_command(self, arguments):
         w = self.window
         session_id = arguments.strip()
         if not session_id:
-            if w.side.isHidden():
-                w._toggle_sidebar()
+            # 没有可恢复的 id：打开侧栏空间树让用户自己挑一条会话。
+            w._toggle_sidebar()
             if w.sessions_box.count():
-                w._set_status("在左侧“最近会话”中选择要恢复的会话")
+                w._set_status("在左侧空间中选择要恢复的会话")
                 w.sessions_box.setFocus()
             else:
                 w._set_status("当前项目还没有历史会话")
@@ -407,7 +463,7 @@ class DesktopConversationView:
                 w._apply_permission_mode(item.value)
             elif isinstance(item, events.CommandIntent) and item.action is events.Action.CLEAR:
                 w.new_chat()
-                w._command_output("已开始新会话；旧会话仍保留在左侧“最近会话”。")
+                w._command_output("已开始新会话；旧会话仍保留在左侧空间。")
             elif isinstance(item, events.CommandIntent) and item.action is events.Action.QUIT:
                 w.close()
             elif isinstance(item, events.CommandIntent) and item.action is events.Action.RESUME:
@@ -487,8 +543,14 @@ class DesktopConversationView:
                 if event.text:
                     w._append(event.text)
                     w._turn_stage = "正在回复"
+                if getattr(event, 'text_done', False):
+                    activity = w.transcript.activity()
+                    if activity is not None:
+                        activity.response_text_done()
+                    w._turn_stage = '等待模型结束确认'
                 if event.tool:
                     w.transcript.tool_event(event.tool)
+                    w.file_workspace.present_tool_output(event.tool)
                     w._turn_stage = "正在准备工具调用" if event.tool.phase == Phase.REQUESTED else "正在执行工具" if event.tool.phase == Phase.START else "正在处理工具结果"
                 if event.notice:
                     w._append("\n"+event.notice+"\n", "meta")
@@ -501,6 +563,12 @@ class DesktopConversationView:
                         'code': type(event.err).__name__, 'message': str(event.err)})
                 if getattr(event, "stop_reason", None) == "cancelled":
                     w._stopped = True
+                if getattr(event, 'done', False):
+                    # Agent 完成与连接/会话清理分开。保留 busy 防止新轮抢用资源，
+                    # 但不要把后台清理时间算成模型还在打字。
+                    self._finish_reply()
+                    w._turn_stage = '正在收尾'
+                    w._set_status('回复已结束，正在收尾')
             elif isinstance(item, events.PermissionNeeded):
                 w._turn_stage = "等待工具授权"
                 if w.transcript.current is not None:
@@ -516,13 +584,16 @@ class DesktopConversationView:
                     w._stopped = True
                 if w.transcript.current is None:
                     w.transcript.start_message('assistant')
-                w.transcript.current.stream.finish('error' if isinstance(item, events.Failure) else 'cancel',
-                    {'code': 'request_error', 'message': item.text} if isinstance(item, events.Failure) else None)
+                stream = w.transcript.current.stream
+                if isinstance(item, events.Failure) and stream.adapter.stopped:
+                    stream.transport_error(item.text)
+                else:
+                    stream.finish('error' if isinstance(item, events.Failure) else 'cancel',
+                        {'code': 'request_error', 'message': item.text} if isinstance(item, events.Failure) else None)
             elif isinstance(item, events.Finished):
-                self._sync_reply_timestamp()
+                self._finish_reply()
                 activity = w.transcript.activity()
                 if activity is not None:
-                    activity.finish(w._last_error, w._stopped)
                     w._show_turn_changes(activity)
                 w.busy = False
                 w.transcript.set_busy(False)
@@ -543,6 +614,18 @@ class DesktopConversationView:
                 if activity is not None:
                     activity.set_phase(w._turn_stage)
 
+    def _finish_reply(self):
+        w = self.window
+        self._sync_reply_timestamp()
+        activity = w.transcript.activity()
+        if activity is not None:
+            activity.finish(w._last_error, w._stopped)
+        if w.transcript.current is not None:
+            w.transcript.current.set_generating(False)
+            # Once execution is complete, expose the whole answer before the
+            # input and model controls become available for the next task.
+            w.transcript.current.stream.flush()
+
     def _sync_reply_timestamp(self):
         """The live grouped reply uses the same first record as history restore."""
         w = self.window
@@ -558,6 +641,14 @@ class DesktopConversationView:
         if first_reply is not None:
             row.set_timestamp(first_reply.created_at)
 
+    def cancel_pending_navigation(self):
+        """Let a new-task action supersede delayed sidebar/session loads."""
+        self._session_load_generation += 1
+        self._navigation_timer.stop()
+        self._pending_selection = None
+        self._loader.cancel_pending()
+        self._cancel_staged_restore()
+
     def new_chat(self, *, silent=False):
         """Start a fresh session.
 
@@ -571,11 +662,7 @@ class DesktopConversationView:
         w = self.window
         if w.busy:
             return
-        self._session_load_generation += 1
-        self._navigation_timer.stop()
-        self._pending_selection = None
-        self._loader.cancel_pending()
-        self._cancel_staged_restore()
+        self.cancel_pending_navigation()
         w._close_settings_page()
         w._end_session_hooks_for_switch()
         w._cancel_message_edit(restore=False)
@@ -621,7 +708,16 @@ class DesktopConversationView:
                 if session.session_id not in archived:
                     entries.append((session, project))
         entries.sort(key=lambda pair: w.project_registry.last_visited(pair[1], pair[0].session_id) or pair[0].updated_at, reverse=True)
-        return entries
+        # Older versions created an empty archive on every New Task click.
+        # Show one reusable entry per space without deleting those archives
+        # or hiding deliberately named drafts. Prefer the currently open task.
+        empty_tasks = {}
+        for session, project in entries:
+            if is_empty_task(session):
+                if project not in empty_tasks or (project == w.project and session.session_id == w.session_id):
+                    empty_tasks[project] = session.session_id
+        return [(session, project) for session, project in entries
+                if not is_empty_task(session) or session.session_id == empty_tasks[project]]
 
     def _live_conversations(self):
         """{session_id: 内存中的消息}——交给 `list_sessions` 免去重扫当前档案。"""
@@ -635,7 +731,6 @@ class DesktopConversationView:
 
     def _refresh_sessions(self):
         w = self.window
-        query = w.session_query
         navigation = getattr(w, "sidebar_navigation", None)
         if navigation is None:
             # 只在 `SidebarNavigation` 构造出来之前会走到（`ReferenceChrome.__init__`
@@ -647,9 +742,9 @@ class DesktopConversationView:
         # 置顶压过"最近打开"：`_iter_recent_sessions` 是按访问时间排的，置顶要排在最前，
         # 否则「置顶」这个动作在界面上看不出任何变化。
         entries.sort(key=lambda pair: not navigation.is_pinned(pair[0].session_id, pair[1]))
-        visible = [(session, project) for session, project in entries
-                   if not query or query in navigation.title(session).casefold()
-                   or query in session.session_id.casefold()]
+        visible = entries
+        if navigation.scope.currentIndex() == 1:
+            visible = [(session, project) for session, project in visible if project == w.project]
         listing = w.sessions_box
         scroll = listing.verticalScrollBar().value()
         updates = listing.updatesEnabled()
@@ -694,22 +789,16 @@ class DesktopConversationView:
         finally:
             if updates:
                 listing.setUpdatesEnabled(True)
-        navigation.refresh(all_entries)
-        w.sessions_heading.setText("最近")
-        pinned = sum(navigation.is_pinned(session.session_id, project) for session, project in entries)
-        w.sessions_heading.setToolTip(
-            f"所有项目共 {len(visible)} 个会话" + (f"，其中 {pinned} 个置顶" if pinned else ""))
+        # 侧栏项目树用同一份（未按 scope 过滤的）会话清单重建；
+        # 标题上的计数（「空间 (6)」）由 `navigation.refresh` 一起更新——它数的是
+        # 空间数量，不是这里的会话数。
+        navigation.refresh(entries)
 
     def _session_project(self, item) -> Path:
         """这条会话属于哪个项目；旧条目没记项目时回落到当前项目。"""
         w = self.window
         stored = item.data(SESSION_PROJECT_ROLE)
         return Path(stored) if stored else w.project
-
-    def _filter_sessions(self, text):
-        w = self.window
-        w.session_query = (text or "").strip().casefold()
-        w._refresh_sessions()
 
     def _show_session_menu(self, position, *, source=None):
         w = self.window
@@ -757,7 +846,7 @@ class DesktopConversationView:
         layout.setSpacing(15)
         layout.addWidget(self.label_factory("重命名会话", font_size=20))
         field = ChatLineEdit(current)
-        field.setFont(text_font(16))
+        field.setFont(text_font(17))
         field.setFixedHeight(43)
         theme.style_widget(field, "QLineEdit { background: rgba(255,255,255,75); border: 1px solid rgba(255,255,255,155); border-radius: 11px; padding: 0 12px; color: #202124; selection-background-color: #b5c9df; }")
         field.returnPressed.connect(dialog.accept)
@@ -1001,13 +1090,25 @@ class DesktopConversationView:
             job["page"]._restore_depth = 0
             job["page"].deleteLater()
 
-    def _start_staged_restore(self, payload):
+    def _start_staged_restore(self, payload, *, start=None, phase=1, follow_up=None):
         w = self.window
         request, origin, project, session_id, *_ = payload
         metadata, conversation, _error = payload[-3:]
         state = self.session_states.get(session_key(project, session_id))
-        start = (min(state.history_start, max(0, len(conversation.history)-1)) if state else
-                 history_window_start(conversation.history, len(conversation.history), record_limit=INITIAL_HISTORY_RECORDS))
+        if start is None:
+            if state is not None:
+                start = min(state.history_start, max(0, len(conversation.history)-1))
+            else:
+                total = len(conversation.history)
+                start = history_window_start(conversation.history, total,
+                                             record_limit=INITIAL_HISTORY_RECORDS)
+                # 首次打开的大会话分两步画：先用很小的窗口把最新几条上屏，
+                # 完整首屏随后在后台补齐再整页换进来（见 `_swap_restored_page`）。
+                quick = history_window_start(conversation.history, total,
+                                             record_limit=FIRST_PAINT_RECORDS,
+                                             char_limit=FIRST_PAINT_CHARS)
+                if quick > start:
+                    start, follow_up = quick, start
         page = type(w.transcript)(w.stage)
         page.hide()
         page.setGeometry(w.transcript.geometry())
@@ -1016,10 +1117,11 @@ class DesktopConversationView:
         page._restore_depth = 1
         self._staged_restore = {
             "payload": payload, "page": page, "state": state, "start": start,
-            "theme": theme.current(),
+            "theme": theme.current(), "phase": phase, "follow_up": follow_up,
             "iterator": self._iter_build_conversation(start, transcript=page, conversation=conversation),
         }
-        self._render_timer.start(0)
+        # 第二步要等第一步那一页真的画出来再开工，否则用户仍然盯着旧会话。
+        self._render_timer.start(16 if phase > 1 else 0)
 
     def _advance_staged_restore(self):
         job = self._staged_restore
@@ -1029,9 +1131,20 @@ class DesktopConversationView:
         (request, origin, project, session_id, title, from_sidebar, announce, on_opened, on_failure,
          metadata, conversation, _error) = payload
         w = self.window
-        if (request != self._session_load_generation or w.busy or w.project != origin[0]
-                or w.session_id != origin[1] or w.conversation is not origin[2]
-                or w.conversation.history is not origin[3] or len(w.conversation.history) != origin[4]):
+        if job["phase"] > 1:
+            # 第二步跑在会话已经提交之后：`origin` 里的旧会话早被换掉了，
+            # 这时要校验的是"用户还停在同一个会话上"。
+            valid = (request == self._session_load_generation and not w.busy
+                     and w.project == project and w.session_id == session_id
+                     and w.conversation is conversation
+                     and self._view_conversation is conversation)
+        else:
+            valid = not (request != self._session_load_generation or w.busy
+                         or w.project != origin[0] or w.session_id != origin[1]
+                         or w.conversation is not origin[2]
+                         or w.conversation.history is not origin[3]
+                         or len(w.conversation.history) != origin[4])
+        if not valid:
             self._cancel_staged_restore()
             return
         deadline = time.perf_counter() + .006
@@ -1055,6 +1168,10 @@ class DesktopConversationView:
                 state.draft if state else "", dict(state.files) if state else {},
                 dict(state.images) if state else {}, state.usage if state else (0, 0, 0, 0))
             self._staged_restore = None
+            if job["phase"] > 1:
+                if not self._swap_restored_page(prepared, conversation, session_id):
+                    SessionPageCache.dispose(page)
+                return
             committed = self._commit_loaded_session(
                 project, session_id, title, from_sidebar, metadata, conversation,
                 announce=announce, cached=prepared)
@@ -1063,6 +1180,8 @@ class DesktopConversationView:
                     on_opened()
                 if from_sidebar:
                     w._set_status("")
+                if job["follow_up"] is not None:
+                    self._start_staged_restore(payload, start=job["follow_up"], phase=2)
             else:
                 page.deleteLater()
             return
@@ -1071,6 +1190,51 @@ class DesktopConversationView:
             self._report_open_failure(error, on_failure)
             return
         self._render_timer.start(0)
+
+    def _swap_restored_page(self, prepared, conversation, session_id):
+        """把后台补全的整页换到用户正在看的位置，不重跑一次会话提交。
+
+        首屏为了"点开就有"只画了最新几条；完整那页建好后在这里换上去。刻意不
+        走 `_commit_loaded_session`：会话早已提交，再跑一遍会重发 SessionResume
+        Hook、重建侧栏、重放草稿——用户等的是内容，不是又一轮副作用。
+        """
+        w = self.window
+        page = prepared.transcript
+        previous = w.transcript
+        if page is previous:
+            return False
+        if self._view_conversation is not conversation or w.conversation is not conversation:
+            return False
+        # 用户在后台补页期间往上读了：整页换上去会顶掉阅读位置。
+        # 保留当前页，接近顶部时自动增补更早的消息。
+        if not previous.follow_bottom or self._history_start < prepared.history_start:
+            return False
+        page._restore_depth = 0
+        page._needs_state_replay = False
+        page.setUpdatesEnabled(True)
+        page.setGeometry(previous.geometry())
+        w.transcript = page
+        w.stage.transcript = page
+        self._connected_transcript = page
+        if not page.property('sessionHistoryConnected'):
+            page.loadEarlierRequested.connect(self._load_earlier_messages)
+            page.setProperty('sessionHistoryConnected', True)
+        self._connect_session_actions(page)
+        self._history_conversation = conversation
+        self._history_start = prepared.history_start
+        self._view_history_version = prepared.history_version
+        self._view_archive_version = prepared.archive_version
+        page.follow_bottom = previous.follow_bottom
+        page.show()
+        previous.hide()
+        previous.deleteLater()
+        w._layout_stage()
+        bar = page.verticalScrollBar()
+        with QSignalBlocker(bar):
+            bar.setValue(bar.maximum())
+        page._update_edge_fade()
+        return True
+
 
     def _commit_loaded_session(self, project, session_id, title, from_sidebar, metadata, conv, *, announce=True, cached=None):
         w = self.window
@@ -1159,10 +1323,80 @@ class DesktopConversationView:
     def _load_earlier_messages(self):
         if self._history_conversation is not self.window.conversation or self._history_start <= 0:
             return
+        if self._earlier_restore is not None:
+            return
+        # Keep the existing rows and disclosures. Only the older prefix is built
+        # in short GUI slices, rather than replaying the entire growing page.
+        self._cancel_staged_restore()
+        w = self.window
         start = self._history_window_start(self._history_start)
-        self._render_conversation(start_index=start, preserve_scroll=True)
+        history = w.conversation.history
+        while start > 0 and not (history[start].role == 'user' and not history[start].tool_results):
+            start -= 1
+        leading = 0
+        for row in w.transcript.messages:
+            if row.role == 'user' and row.history_index is not None:
+                break
+            leading += 1
+        end = (w.transcript.messages[leading].history_index
+               if leading < len(w.transcript.messages) else len(history))
+        page = type(w.transcript)(w.stage)
+        page.hide()
+        page.setGeometry(w.transcript.geometry())
+        page.apply_appearance(w._appearance_preferences)
+        page._restore_depth = 1
+        self._earlier_restore = {
+            'target': w.transcript, 'conversation': w.conversation, 'start': start,
+            'page': page, 'leading': leading,
+            'iterator': self._iter_build_conversation(start, transcript=page,
+                         conversation=w.conversation, end_index=end),
+        }
+        self._earlier_timer.start(0)
+
+    def _cancel_earlier_restore(self):
+        self._earlier_timer.stop()
+        job, self._earlier_restore = self._earlier_restore, None
+        if job is not None:
+            job['iterator'].close()
+            job['page'].deleteLater()
+
+    def _advance_earlier_restore(self):
+        job = self._earlier_restore
+        if job is None:
+            return
+        w = self.window
+        if (self._closed or w.transcript is not job['target']
+                or w.conversation is not job['conversation']):
+            self._cancel_earlier_restore()
+            return
+        # A theme reveal owns a fixed pair of frames; don't insert rows during
+        # the animation or compete with its frame budget.
+        if getattr(w, '_theme_reveal', None) is not None:
+            self._earlier_timer.start(32)
+            return
+        deadline = time.perf_counter() + .006
+        try:
+            while time.perf_counter() < deadline:
+                next(job['iterator'])
+        except StopIteration:
+            page = job['page']
+            page._restore_depth = 0
+            with page.restore_batch():
+                pass
+            self._earlier_restore = None
+            self._history_start = job['start']
+            w.transcript.set_earlier_count(job['start'])
+            w.transcript.prepend_history(page, replace_leading=job['leading'])
+            page.deleteLater()
+            return
+        except Exception:
+            self._cancel_earlier_restore()
+            logging.getLogger(__name__).exception('历史消息加载失败')
+            return
+        self._earlier_timer.start(8)
 
     def _render_conversation(self, *, start_index=None, preserve_scroll=False):
+        self._cancel_earlier_restore()
         w = self.window
         restored_state = None
         if self._view_conversation is not w.conversation:
@@ -1208,7 +1442,7 @@ class DesktopConversationView:
         for _ in self._iter_build_conversation(start_index):
             pass
 
-    def _iter_build_conversation(self, start_index=0, *, transcript=None, conversation=None):
+    def _iter_build_conversation(self, start_index=0, *, transcript=None, conversation=None, end_index=None):
         w = self.window
         transcript = w.transcript if transcript is None else transcript
         conversation = w.conversation if conversation is None else conversation
@@ -1231,7 +1465,7 @@ class DesktopConversationView:
                 assistant_row.activity.finish(elapsed_seconds=elapsed)
 
         history = conversation.history
-        for index in range(start_index, len(history)):
+        for index in range(start_index, len(history) if end_index is None else end_index):
             message = history[index]
             if message.role == "user" and (message.content or message.images) and not message.tool_results:
                 finish_turn()
@@ -1257,9 +1491,8 @@ class DesktopConversationView:
                 if message.thinking_blocks and w.show_thinking:
                     for block in message.thinking_blocks:
                         assistant_row.activity.add_reasoning(block.thinking, preview_limit=ASSISTANT_PREVIEW_CHARS)
-                # Narration belongs to the answer, including assistant
-                # messages that also invoke tools. Never move it into the
-                # process panel, which is collapsed when the turn finishes.
+                # Tool boundaries seal public progress into the timeline;
+                # the final response remains in the independent answer body.
                 if message.content:
                     chunk = ("\n\n" if assistant_body_parts else "") + message.content
                     assistant_body_parts.append(chunk)
@@ -1276,6 +1509,9 @@ class DesktopConversationView:
                 transcript.tool_event(ToolEvent(call.tool_use_id, call.name, arguments, Phase.REQUESTED))
                 records[call.tool_use_id] = transcript.activity()
                 yield index
+            if message.tool_uses:
+                assistant_body_parts = []
+                assistant_visible_chars = 0
             for result in message.tool_results:
                 activity = records.get(result.tool_use_id)
                 if activity is None:

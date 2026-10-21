@@ -18,7 +18,6 @@ class ProjectView:
     draft: str = ""
     files: dict = field(default_factory=dict)
     images: dict = field(default_factory=dict)
-    search: str = ""
     usage: tuple[int, int, int, int] = (0, 0, 0, 0)
 
 
@@ -71,6 +70,8 @@ class ProjectRegistry:
 
     def display_name(self, project):
         project = Path(project).resolve()
+        if project == self.general_project:
+            return "默认工作区"
         return str(self.settings.value(self.metadata_key(project) + "/name", "")) or project.name or str(project)
 
     def rename(self, project, name):
@@ -134,7 +135,10 @@ class ProjectRegistry:
         return paths
 
     def persist(self):
-        self.settings.setValue("projects/paths", [str(path) for path in self.paths])
+        paths = [str(path) for path in self.paths]
+        if self.settings.value("projects/paths", []) == paths:
+            return
+        self.settings.setValue("projects/paths", paths)
         self.settings.sync()
 
     @staticmethod

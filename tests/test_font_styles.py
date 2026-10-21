@@ -80,6 +80,8 @@ def test_markdown_render_flags_survive_stream_deltas_without_losing_emphasis(win
     for _, fmt in fragments:
         code = fmt.fontFixedPitch()
         expected = typography.text_font(18, mono=code, family=family)
+        if not code and fmt.fontWeight() >= 600:
+            expected = typography.emphasis_font(18, family=family)
         assert fmt.fontHintingPreference() == expected.hintingPreference()
         assert fmt.fontStyleStrategy() == expected.styleStrategy()
         assert fmt.fontFamilies()[0] == ("Consolas" if code else family)
@@ -88,12 +90,12 @@ def test_markdown_render_flags_survive_stream_deltas_without_losing_emphasis(win
         assert fmt.foreground().color().alpha() == 255
 
 
-def test_welcome_text_has_no_blurred_text_effect(window):
-    title = window.findChild(QLabel, "hero")
-    assert title is not None
-    assert title.graphicsEffect() is None
-    # Keep the card's soft shadow and the established conversation edge fade.
-    assert window.composer.graphicsEffect() is not None
+def test_the_card_shadow_and_conversation_fade_survive(window):
+    # 空会话的问候标题（按时间问候）回来了，这里守另外两件事：
+    # 输入卡不再挂模糊投影（现版是有描边的内嵌卡，见 LiquidPanel.paintEvent 的
+    # composer 分支），而对话区顶部的边缘渐隐必须还在——它常被"去模糊"顺手删掉。
+    assert window.findChild(QLabel, "hero") is not None
+    assert window.composer.graphicsEffect() is None
     assert window.transcript.viewport().graphicsEffect() is window.transcript.edge_fade
 
 

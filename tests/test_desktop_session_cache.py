@@ -262,15 +262,13 @@ def test_logical_context_and_usage_survive_page_eviction(window, retain_page):
     assert window.context_ring.used == used
     assert window._last_error == "alpha failure"
     assert window._turn_stage == "alpha stopped stage" and window._stopped
-    window.reference_chrome.sync()
-    assert "失败" in window.reference_chrome.state.text()
     assert len(window.conversation.history) == 128
 
 
 def test_eviction_keeps_loaded_history_reader_position_and_draft(window):
     open_chat(window, "alpha")
-    window.transcript.more_button.click()
-    QApplication.processEvents()
+    from test_session_switch_performance import _scroll_earlier
+    _scroll_earlier(window, QApplication.instance())
     expected_start = window.conversation_view._history_start
     expected_rows = len(window.transcript.messages)
     page = window.transcript
@@ -353,20 +351,27 @@ def test_close_cancels_navigation_rendering_and_logical_states(window):
     assert view.session_states == {} and not view.session_cache.pages
 
 
-def test_evicted_tool_details_are_restored_through_real_sidebar_navigation(window):
-    from codepulse.llm import ToolUseBlock
+@pytest.mark.parametrize('fold_group', [False, True])
+def test_evicted_tool_details_are_restored_through_real_sidebar_navigation(window, fold_group):
+    from codepulse.llm import ThinkingBlock, ToolUseBlock
+    window.show_thinking = True
     conversation = Conversation()
     conversation.add_user("inspect the file")
     conversation.add_assistant("reading", tool_uses=[ToolUseBlock("read-delta", "read_file", {"path": "note.txt"})])
     conversation.add_tool_result("read-delta", "saved tool output")
-    conversation.add_assistant("done")
+    conversation.add_assistant("done", thinking_blocks=[ThinkingBlock('检查完成。')])
     save_session(str(window.project), "delta", conversation, title="delta")
     window._refresh_sessions()
     open_chat(window, "delta")
     activity = window.transcript.messages[-1].activity
+    activity.summary_toggle.click()
     if activity.process_content.isHidden():
-        activity._toggle_history()
+        activity.activities_toggle.click()
     activity.records["read-delta"].toggle.setChecked(True)
+    thought = next(iter(activity._thought_rows.values()))
+    thought.toggle.setChecked(True)
+    if fold_group:
+        activity.summary_toggle.click()
     window.conversation_view.session_cache.max_pages = 0
     open_chat(window, "beta")
     window.sessions_box.itemClicked.emit(session_item(window, "delta"))
@@ -375,9 +380,21 @@ def test_evicted_tool_details_are_restored_through_real_sidebar_navigation(windo
     assert not activity.process_content.isHidden()
     assert activity.records["read-delta"].toggle.isChecked()
     assert "saved tool output" in activity.records["read-delta"].content.toPlainText()
+    assert activity._history_expanded == (not fold_group)
+    thought = next(iter(activity._thought_rows.values()))
+    assert thought.toggle.isChecked() and thought.browser.toPlainText() == '检查完成。'
 
 
-def test_incremental_render_yields_to_input_and_only_publishes_complete_page(window, monkeypatch):
+def test_incremental_render_yields_to_input_and_publishes_the_newest_rows_first(window, monkeypatch):
+    """首屏分两步：先上屏最新几条，整页随后在切片里补齐并原地换页。
+
+    以前这条用例断言"整页建完才发布"（切会话期间 `session_id` 一直是 alpha）。
+    那正是"第一次点开大会话要对着旧会话等一秒"的来源：一页 60 K 字符在真实
+    档案上要 0.6–1.2 s。现在第一步只画最新几条就提交，第二步把完整那页建好再
+    整页换上去——所以这里改成断言：过程中**两种** session 都能被观察到（说明
+    先发布、后补齐），行数一路增长（说明仍在切片里让出事件循环），最终页面
+    与整页行数一致（说明换页没丢内容）。
+    """
     from time import sleep
     open_chat(window, "alpha")
     view = window.conversation_view
@@ -403,8 +420,10 @@ def test_incremental_render_yields_to_input_and_only_publishes_complete_page(win
     try:
         window.sessions_box.itemClicked.emit(session_item(window, "beta"))
         assert wait_for(lambda: window.session_id == "beta")
+        assert wait_for(lambda: len(window.transcript.messages) == 48)
         assert len(samples) >= 4
-        assert all(session_id == "alpha" for session_id, _rows in samples)
+        assert any(session_id == "alpha" for session_id, _rows in samples)
+        assert any(session_id == "beta" for session_id, _rows in samples)
         assert len({rows for _session_id, rows in samples}) >= 3
         assert len(window.conversation.history) == 128
         assert len(window.transcript.messages) == 48
@@ -424,3 +443,25 @@ def test_cached_context_keeps_loaded_checkpoints_without_reparsing(window, monke
     monkeypatch.setattr(controller, "FileHistory", forbidden)
     open_chat(window, "alpha")
     assert window.file_history is history
+
+
+def test_old_cached_hook_tuple_is_reloaded_as_an_engine(window, monkeypatch):
+    import asyncio
+    from codepulse.hook import Engine, Event
+    open_chat(window, 'alpha')
+    runtime = window.context_runtime
+    open_chat(window, 'beta')
+    runtime.hook_engine = (runtime.hook_engine, [])
+    repaired = Engine()
+    calls = []
+
+    def reload_hooks():
+        calls.append(True)
+        return repaired, []
+
+    monkeypatch.setattr(window, '_load_session_hooks', reload_hooks)
+    open_chat(window, 'alpha')
+    assert calls == [True]
+    assert window.hook_engine is repaired and window.context_runtime.hook_engine is repaired
+    result = asyncio.run(window.hook_engine.dispatch(Event.PRE_TOOL_USE, {'tool_name': 'get_weather'}))
+    assert not result.blocked

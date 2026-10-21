@@ -1,0 +1,230 @@
+"""Focused checks for the workspace-pill clear affordance and chevrons."""
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtGui import QColor, QEnterEvent, QImage, QMouseEvent, QPainter, QRegion
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
+
+from codepulse import desktop_theme as theme
+from codepulse.desktop_ui import AnimatedComboBox
+from codepulse.desktop_aether import WorkspacePicker, WorkspaceRow
+from test_desktop_redesign import app, window, settle  # noqa: F401 (fixtures)
+
+
+def _hover(picker):
+    """Deliver a real enter event; QTest.mouseMove is unreliable offscreen."""
+    event = QEnterEvent(QPointF(1, 1), QPointF(1, 1), QPointF(1, 1))
+    QApplication.sendEvent(picker, event)
+    QApplication.processEvents()
+
+
+def test_workspace_picker_fill_only_appears_on_hover(app):
+    previous = theme.current()
+    theme.set_theme(theme.LIGHT)
+    picker = WorkspacePicker()
+    try:
+        picker.set_title("CodePulse")
+        picker.resize(picker.sizeHint())
+        picker.show()
+        app.processEvents()
+        # 独立顶层控件 show() 后会自动抢焦点；应用里焦点在输入框。
+        picker.clearFocus()
+        app.processEvents()
+
+        def sample():
+            ratio = picker.devicePixelRatioF()
+            image = QImage(round(picker.width() * ratio), round(picker.height() * ratio),
+                           QImage.Format.Format_ARGB32_Premultiplied)
+            image.setDevicePixelRatio(ratio)
+            image.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(image)
+            picker.render(painter, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+            painter.end()
+            return image.pixelColor(round(picker.width() / 2 * ratio), round(5 * ratio))
+
+        assert sample().alpha() == 0, "静止时胶囊不应有底色"
+        _hover(picker)
+        hovered = sample()
+        assert hovered.alpha() == 255, "悬停时应铺出胶囊底"
+        assert hovered.name() == QColor(theme.token("hover")).name()
+    finally:
+        picker.close()
+        theme.set_theme(previous)
+
+
+def test_workspace_picker_drops_its_fill_after_closing_the_popup(app):
+    previous = theme.current()
+    theme.set_theme(theme.LIGHT)
+    picker = WorkspacePicker()
+    try:
+        picker.set_title("CodePulse")
+        picker.resize(picker.sizeHint())
+        picker.show()
+        app.processEvents()
+        _hover(picker)
+
+        def sample():
+            ratio = picker.devicePixelRatioF()
+            image = QImage(round(picker.width() * ratio), round(picker.height() * ratio),
+                           QImage.Format.Format_ARGB32_Premultiplied)
+            image.setDevicePixelRatio(ratio)
+            image.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(image)
+            picker.render(painter, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+            painter.end()
+            return image.pixelColor(round(picker.width() / 2 * ratio), round(5 * ratio))
+
+        picker.open_menu([(1, "CodePulse")], 1, lambda _: None, lambda: None)
+        app.processEvents()
+        assert picker.popup is not None
+
+        # The second click closes the menu while the pointer is still on the
+        # pill; the pill must return to rest instead of keeping hover/focus fill.
+        QTest.mouseClick(picker, Qt.MouseButton.LeftButton, pos=picker.rect().center())
+        app.processEvents()
+        assert picker.popup is None
+        assert sample().alpha() == 0, "收起弹窗后不应留下灰底"
+    finally:
+        picker.close()
+        theme.set_theme(previous)
+
+
+def test_workspace_picker_hover_clear_returns_to_default(window):
+    picker = window.workspace_picker
+    window._select_workspace(window.project)
+    settle(window)
+    assert window.selected_project == window.project
+    assert picker.isVisibleTo(window)
+    assert picker._clearable
+    assert not picker._show_close()
+
+    _hover(picker)
+    assert picker._show_close()
+
+    # 叉号在胶囊最左侧（原文件夹图标的位置），不在右端。
+    assert picker._close_rect().center().x() < picker.width() / 3
+    QTest.mouseClick(picker, Qt.MouseButton.LeftButton,
+                     pos=QPoint(16, picker.height() // 2))
+    settle(window)
+    assert window.selected_project is None
+    assert picker._title == "默认工作区"
+    assert not picker._clearable
+
+
+def test_workspace_picker_chevron_rotates_with_popup(window):
+    picker = window.workspace_picker
+    assert picker.chevron.angle == 0
+    window._choose_workspace()
+    QTest.qWait(260)
+    assert picker.chevron.angle == 180
+    picker.close_popup()
+    QTest.qWait(260)
+    assert picker.chevron.angle == 0
+
+
+def test_animated_combo_hides_native_arrow_and_rotates(app):
+    root = QWidget()
+    layout = QVBoxLayout(root)
+    combo = AnimatedComboBox()
+    combo.addItems(["alpha", "beta"])
+    layout.addWidget(combo)
+    root.show()
+    app.processEvents()
+
+    # The stylesheet's static SVG arrow is neutralised; paintEvent draws the
+    # rotating one instead, so there must never be two chevrons at once.
+    assert "down-arrow" in combo.styleSheet()
+    assert combo.chevron.angle == 0
+    combo.showPopup()
+    # The first translucent native window can delay animation timer delivery
+    # on Windows. Wait for completion rather than assuming a fixed frame rate.
+    for _ in range(20):
+        QTest.qWait(50)
+        if combo.chevron.angle == 180:
+            break
+    assert combo.chevron.angle == 180
+    combo.hidePopup()
+    for _ in range(20):
+        QTest.qWait(50)
+        if combo.chevron.angle == 0:
+            break
+    assert combo.chevron.angle == 0
+    root.close()
+
+
+def test_clicking_the_pill_again_closes_the_workspace_menu(app):
+    """点回空间胶囊 = 收起菜单（重放路径上也一样）。"""
+    picker = WorkspacePicker()
+    picker.open_menu([(1, "CodePulse"), (2, "RiskGuard")], 1, lambda _: None, lambda: None)
+    app.processEvents()
+    assert picker.popup is not None
+    for kind, buttons in ((QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton),
+                          (QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton)):
+        position = picker.rect().center()
+        QApplication.sendEvent(picker, QMouseEvent(
+            kind, position, picker.mapToGlobal(position), Qt.MouseButton.LeftButton,
+            buttons, Qt.KeyboardModifier.NoModifier))
+    assert picker.popup is None
+    QTest.qWait(30)
+    picker.open_menu([(1, "CodePulse"), (2, "RiskGuard")], 1, lambda _: None, lambda: None)
+    picker.popup.close()        # Qt 先收起，再把这次按下重放给胶囊
+    for kind, buttons in ((QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton),
+                          (QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton)):
+        position = picker.rect().center()
+        QApplication.sendEvent(picker, QMouseEvent(
+            kind, position, picker.mapToGlobal(position), Qt.MouseButton.LeftButton,
+            buttons, Qt.KeyboardModifier.NoModifier))
+    assert picker.popup is None
+    picker.close()
+
+
+def test_workspace_search_filters_case_insensitively_and_enter_selects(app):
+    picker = WorkspacePicker()
+    chosen = []
+    picker.open_menu([(1, "CodePulse"), (2, "RiskGuard"), (3, "lab-agent")],
+                     1, chosen.append, lambda: None)
+    popup = picker.popup
+    app.processEvents()
+    assert popup.search.hasFocus()
+    QTest.keyClicks(popup.search, "GUARD")
+    assert [row.text() for row in popup.project_rows if not row.isHidden()] == ["RiskGuard"]
+    QTest.keyClick(popup.search, Qt.Key.Key_Return)
+    assert chosen == [2]
+    assert picker.popup is None
+    picker.close()
+
+
+def test_workspace_search_empty_state_keeps_add_action_and_escape(app):
+    picker = WorkspacePicker()
+    added = []
+    picker.open_menu([], None, lambda _: None, lambda: added.append(True))
+    popup = picker.popup
+    app.processEvents()
+    assert popup.empty.isVisible()
+    QTest.keyClick(popup.search, Qt.Key.Key_Return)
+    assert picker.popup is popup
+    QTest.keyClick(popup.search, Qt.Key.Key_Down)
+    assert popup.rows[-1].hasFocus()
+    QTest.keyClick(popup.rows[-1], Qt.Key.Key_Space)
+    assert added == [True]
+    picker.open_menu([(None, "默认工作区")], None, lambda _: None, lambda: None)
+    QTest.keyClick(picker.popup.search, Qt.Key.Key_Escape)
+    assert picker.popup is None
+    picker.close()
+
+
+def test_workspace_keyboard_navigation_skips_filtered_rows_and_scrolls(app):
+    picker = WorkspacePicker()
+    chosen = []
+    entries = [(index, f"Project {index}") for index in range(20)]
+    picker.open_menu(entries, 0, chosen.append, lambda: None)
+    popup = picker.popup
+    app.processEvents()
+    assert popup.scroll.height() == popup.MAX_VISIBLE_ROWS * WorkspaceRow.HEIGHT
+    popup.search.setText("Project 1")
+    QTest.keyClick(popup.search, Qt.Key.Key_Down)
+    assert popup.project_rows[1].hasFocus()
+    QTest.keyClick(popup.project_rows[1], Qt.Key.Key_Down)
+    assert popup.project_rows[10].hasFocus()
+    QTest.keyClick(popup.project_rows[10], Qt.Key.Key_Space)
+    assert chosen == [10]
+    picker.close()

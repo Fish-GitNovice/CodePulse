@@ -13,7 +13,8 @@ from codepulse import desktop_commands, desktop_glass
 from codepulse.agent import Event
 from codepulse.compact.manager import CompactEvent
 from codepulse.conversation import Conversation
-from codepulse.hook.loader import load as load_hooks
+from codepulse.hook.loader import load_with_pending as load_hooks_with_pending
+from codepulse.hook.trust import is_trusted, load_trust, rule_fingerprint
 from codepulse.prompt import EXECUTE_DIRECTIVE
 from codepulse.sessions import new_session_id, save_session
 from codepulse.tool import new_default_registry
@@ -547,19 +548,7 @@ def test_context_compaction_is_visible(window):
     assert "压缩失败：摘要失败" in transcript(window)
 
 
-# ── 会话搜索与恢复 ────────────────────────────────────────────
-
-def test_session_search_filters_the_sidebar(window):
-    saved_session(window, "玉林天气", "明天天气如何")
-    saved_session(window, "重构计划", "帮我拆分模块")
-    window._refresh_sessions()
-    assert window.sessions_box.count() == 2
-    window.session_search.setText("天气")
-    assert window.sessions_box.count() == 1
-    assert "玉林天气" in window.sessions_box.item(0).text()
-    window.session_search.setText("")
-    assert window.sessions_box.count() == 2
-
+# ── 会话恢复 ─────────────────────────────────────────────────
 
 def test_resume_command_opens_a_saved_session(window):
     session_id = saved_session(window, "历史会话", "历史问题")
@@ -603,17 +592,43 @@ def test_system_prompt_carries_project_instructions(window, tmp_path):
     assert "get_weather" in prompt
 
 
-def test_hooks_command_lists_project_rules(window, tmp_path):
+def _install_project_hooks(window, tmp_path):
+    """写一条项目级 shell hook，并用窗口自己的加载器装进信任门流程。
+
+    信任库指到 tmp_path，避免污染真实的 ~/.codepulse/hook_trust.yaml。
+    """
     (tmp_path / ".codepulse").mkdir(exist_ok=True)
     (tmp_path / ".codepulse" / "hooks.yaml").write_text(
         "hooks:\n  - name: 记录工具\n    event: PostToolUse\n"
         "    action:\n      type: shell\n      command: echo done\n",
         encoding="utf-8",
     )
-    window.hook_engine = load_hooks(tmp_path)
+    window.hook_trust_path = tmp_path / ".codepulse" / "hook_trust.yaml"
+    window.hook_engine, window.pending_hook_rules = window._load_session_hooks()
+    return window.pending_hook_rules
+
+
+def test_hooks_command_lists_project_rules(window, tmp_path):
+    pending = _install_project_hooks(window, tmp_path)
+    # 信任门：shell 动作来自项目配置，确认前不进引擎、只进未确认区。
+    assert [rule.name for rule in pending] == ["记录工具"]
+    assert [rule.name for rule in window.hook_engine.rules] == []
     run(window, "/hooks")
     assert "记录工具" in transcript(window)
-    assert "PostToolUse" in transcript(window)
+    assert "未确认" in transcript(window)
+    assert "将执行命令：echo done" in transcript(window)
+
+
+def test_hooks_allow_activates_project_rule(window, tmp_path):
+    _install_project_hooks(window, tmp_path)
+    run(window, "/hooks allow 记录工具")
+    # GUI 线程落地：写信任库 → 重载引擎 → 规则转正。
+    assert [rule.name for rule in window.hook_engine.rules] == ["记录工具"]
+    assert window.pending_hook_rules == []
+    assert "已确认并激活 hook「记录工具」" in transcript(window)
+    trust = load_trust(window.hook_trust_path)
+    assert is_trusted(trust, str(tmp_path.resolve()), "记录工具",
+                      rule_fingerprint(window.hook_engine.rules[0]))
 
 
 def test_compact_command_starts_a_compaction_turn(window):

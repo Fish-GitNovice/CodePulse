@@ -11,6 +11,7 @@ QFont、偏好默认值、设置里的下拉）都从这里取，别就地再写
 总会漏掉几处，表现为"局部没变"。
 """
 from pathlib import Path
+from functools import lru_cache
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont, QFontDatabase, QGuiApplication
@@ -22,9 +23,9 @@ from .font_catalog import BODY_SIZE, FONT_FAMILY, FONT_STACK, FONT_STACK_CSS, UI
 TEXT_STRATEGY = (QFont.StyleStrategy.PreferOutline | QFont.StyleStrategy.PreferAntialias
                  | QFont.StyleStrategy.NoSubpixelAntialias)
 
-CHAT_LETTER_SPACING = 97.
-CHAT_LINE_HEIGHT_RATIO = 1.45
-CHAT_PARAGRAPH_GAP = 8
+CHAT_LETTER_SPACING = 100.
+CHAT_LINE_HEIGHT_RATIO = 1.65
+CHAT_PARAGRAPH_GAP = 10
 
 
 def chat_line_height(size):
@@ -33,9 +34,9 @@ def chat_line_height(size):
 LIGHT_INK = "#202124"
 LIGHT_MUTED = "#626970"
 LIGHT_ERROR = "#b4233b"
-DARK_INK = "#f1f2fa"
-DARK_MUTED = "#bdc3d4"
-DARK_ERROR = "#ff8b98"
+DARK_INK = "#e7e9ea"
+DARK_MUTED = "#a5acb4"
+DARK_ERROR = "#ff9a8c"
 
 INK = LIGHT_INK
 MUTED = LIGHT_MUTED
@@ -59,6 +60,29 @@ _USER_FONTS_LOADED: list[str] | None = None
 _BUNDLED_FONTS_LOADED: list[str] | None = None
 
 
+@lru_cache(maxsize=128)
+def _native_weight_style(family, weight, italic):
+    styles = [(int(QFontDatabase.weight(family, style)), style)
+              for style in QFontDatabase.styles(family)
+              if QFontDatabase.italic(family, style) == italic]
+    if not styles:
+        return None
+    return min(styles, key=lambda item: (abs(item[0]-weight), -item[0]))
+
+
+def apply_font_weight(font: QFont, weight: int) -> QFont:
+    """Pin a real face: Windows variable fonts can paint an inferred 600 as Thin."""
+    font.setStyleName('')
+    font.setWeight(QFont.Weight(weight))
+    if QGuiApplication.instance() is not None and font.families():
+        native = _native_weight_style(font.families()[0], int(weight), font.italic())
+        if native:
+            actual, name = native
+            font.setWeight(QFont.Weight(actual))
+            font.setStyleName(name)
+    return font
+
+
 def configure_high_dpi():
     """Preserve native 125%/150% scale factors before creating QApplication."""
     if QGuiApplication.instance() is None:
@@ -76,6 +100,7 @@ def load_bundled_fonts() -> list[str]:
             if font_id >= 0:
                 families.extend(QFontDatabase.applicationFontFamilies(font_id))
         _BUNDLED_FONTS_LOADED = list(dict.fromkeys(families))
+        _native_weight_style.cache_clear()
     return list(_BUNDLED_FONTS_LOADED)
 
 
@@ -103,6 +128,7 @@ def load_user_fonts(user_dir: str | Path | None = None) -> list[str]:
             if font_id >= 0:
                 families.extend(QFontDatabase.applicationFontFamilies(font_id))
     _USER_FONTS_LOADED = families
+    _native_weight_style.cache_clear()
     return list(dict.fromkeys([*bundled, *families]))
 
 
@@ -121,4 +147,19 @@ def text_font(size=BODY_SIZE, *, mono=False, family=None):
     font.setStyleStrategy(TEXT_STRATEGY)
     font.setKerning(True)
     font.setFixedPitch(mono)
+    return font
+
+
+def emphasis_font(size=BODY_SIZE, *, family=None):
+    """Use a real bold face and preserve CJK counters at fractional scaling."""
+    font = text_font(size, family=family)
+    font.setWeight(QFont.Weight.Bold)
+    available = QFontDatabase.styles(family or FONT_FAMILY)
+    native = next((style for style in available if style.casefold() in {'bold', '粗体'}), '')
+    if native:
+        font.setStyleName(native)
+    # Full horizontal grid fitting can squeeze adjacent bold CJK stems at
+    # 125/150%. Vertical fitting keeps baselines crisp and outlines balanced.
+    font.setHintingPreference(QFont.HintingPreference.PreferVerticalHinting)
+    font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 102.)
     return font

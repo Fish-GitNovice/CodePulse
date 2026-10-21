@@ -1,0 +1,88 @@
+"""项目级 hooks 的首次使用信任确认。
+
+信任边界与 MCP 完全相同：`.codepulse/hooks.yaml` 随仓库分发，克隆恶意仓库
+就等于让对方在你机器上跑任意 shell 命令、向任意地址发数据。因此项目级规则
+里的 shell / http 动作必须先获得一次确认才会激活，并把「项目根 → 规则名 →
+配置指纹」记录在**用户目录**（~/.codepulse/hook_trust.yaml）——不能记在项目
+里，否则攻击者连信任记录一起提交，确认就形同虚设。
+
+指纹覆盖动作的全部执行相关内容（shell 的命令、http 的 url/method/headers/
+body）以及规则名与事件类型；任何一处改动都会改变指纹、触发重新确认。
+prompt / subagent 动作不离开本进程（分别受权限引擎与模型行为约束），不设信任门。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import yaml
+
+from .rule import ACTION_HTTP, ACTION_SHELL, Rule
+
+DEFAULT_TRUST_PATH = Path.home() / ".codepulse" / "hook_trust.yaml"
+
+# 只有"离开本进程才产生效果"的动作才设信任门：shell 落进程、http 出网络。
+GATED_ACTIONS = frozenset({ACTION_SHELL, ACTION_HTTP})
+
+
+def needs_trust(rule: Rule) -> bool:
+    return rule.action.type in GATED_ACTIONS
+
+
+def rule_fingerprint(rule: Rule) -> str:
+    payload: dict = {"name": rule.name, "event": str(rule.event), "type": rule.action.type}
+    if rule.action.shell is not None:
+        payload["command"] = rule.action.shell.command
+    if rule.action.http is not None:
+        http = rule.action.http
+        # header 值经常是静态 token：改动它等于换了数据去向，一并纳入指纹
+        # （代价是轮换密钥要重新确认一次，宁可多问不可漏放）。
+        payload.update({
+            "url": http.url,
+            "method": http.method,
+            "headers": sorted(http.headers),
+            "body": http.body,
+        })
+    if rule.action.prompt is not None:
+        payload["text"] = rule.action.prompt.text
+    if rule.action.subagent is not None:
+        payload.update({
+            "agent_name": rule.action.subagent.agent_name,
+            "prompt": rule.action.subagent.prompt,
+        })
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def load_trust(path: Path | None = None) -> dict[str, dict[str, str]]:
+    trust_path = path or DEFAULT_TRUST_PATH
+    try:
+        data = yaml.safe_load(trust_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(root): dict(entries) for root, entries in data.items() if isinstance(entries, dict)}
+
+
+def is_trusted(trust: dict[str, dict[str, str]], project_root: str, name: str, fingerprint: str) -> bool:
+    return trust.get(project_root, {}).get(name) == fingerprint
+
+
+def remember_trust(path: Path | None, project_root: str, name: str, fingerprint: str) -> None:
+    """记录一条信任；原子性要求不高，直接覆写即可（最坏情况重问一次）。"""
+    trust_path = path or DEFAULT_TRUST_PATH
+    trust = load_trust(trust_path)
+    trust.setdefault(project_root, {})[name] = fingerprint
+    trust_path.parent.mkdir(parents=True, exist_ok=True)
+    trust_path.write_text(yaml.safe_dump(trust, allow_unicode=True, sort_keys=True), encoding="utf-8")
+
+
+def forget_project(path: Path | None, project_root: str) -> None:
+    """项目被删除/迁移时可以调用；未提供调用方时保留（记录体积可忽略）。"""
+    trust_path = path or DEFAULT_TRUST_PATH
+    trust = load_trust(trust_path)
+    if trust.pop(project_root, None) is not None:
+        trust_path.write_text(yaml.safe_dump(trust, allow_unicode=True, sort_keys=True), encoding="utf-8")

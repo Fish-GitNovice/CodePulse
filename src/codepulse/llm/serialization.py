@@ -23,7 +23,7 @@ def _user_text(message: Message) -> str:
     return message.content
 
 
-def build_anthropic_messages(messages: list[Message]) -> list[dict]:
+def build_anthropic_messages(messages: list[Message], *, include_unsigned_thinking: bool = False) -> list[dict]:
     """Anthropic Messages API 格式。
 
     - assistant 按 thinking → text → tool_use 顺序组装（协议规定的块顺序），
@@ -41,6 +41,10 @@ def build_anthropic_messages(messages: list[Message]) -> list[dict]:
         if m.role == "assistant":
             blocks: list[dict] = []
             for tb in m.thinking_blocks:
+                # Other providers' reasoning has no Anthropic signature. A
+                # model switch must not send unverifiable thinking to Claude.
+                if not tb.signature and not include_unsigned_thinking:
+                    continue
                 # 签名字段必须原样带上：下一轮模型靠它确认思考块未被篡改
                 blocks.append({
                     "type": "thinking",
@@ -140,12 +144,12 @@ def build_openai_input(messages: list[Message]) -> list[dict]:
     return result
 
 
-def build_chat_completion_messages(messages: list[Message]) -> list[dict]:
+def build_chat_completion_messages(messages: list[Message], *, include_reasoning: bool = False) -> list[dict]:
     """OpenAI Chat Completions 格式（各类兼容端点的通用方言）。
 
     - 工具调用嵌在 assistant 消息的 tool_calls 列表里，参数为 JSON 字符串；
     - 工具结果用 role="tool" 的独立消息携带（tool_call_id 关联）；
-    - thinking 块跳过：Chat Completions 不支持；
+    - thinking 默认跳过；DeepSeek 工具请求可显式回传 reasoning_content；
     - 不需要合并连续同角色消息（该协议不要求严格交替）。
     """
     result: list[dict] = []
@@ -154,6 +158,8 @@ def build_chat_completion_messages(messages: list[Message]) -> list[dict]:
         if m.role == "assistant":
             # content 允许为 None：只有 tool_calls 的消息某些端点拒绝空串
             msg: dict = {"role": "assistant", "content": m.content or None}
+            if include_reasoning:
+                msg["reasoning_content"] = "".join(block.thinking for block in m.thinking_blocks)
             if m.tool_uses:
                 msg["tool_calls"] = [
                     {

@@ -36,11 +36,11 @@ class ProviderSelectScreen(ModalScreen[int]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="panel"):
-            yield Static("选择一个 provider（↑↓ 移动，Enter 确认，Esc 退出）")
+            yield Static("选择一个模型（↑↓ 移动，Enter 确认，Esc 退出）")
             if self._providers:
                 yield OptionList(
                     *[
-                        Option(f"{p.name}  ({p.model})", id=str(i))
+                        Option(p.model, id=str(i))
                         for i, p in enumerate(self._providers)
                     ]
                 )

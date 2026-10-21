@@ -44,7 +44,8 @@ def test_unadvertised_tools_cannot_execute(tmp_path, restrictions):
     async def check():
         provider = Provider()
         engine = PermissionEngine(tmp_path, "acceptEdits", user_dir=tmp_path / "user")
-        agent = Agent(provider, new_default_registry(tmp_path), permission_engine=engine, **restrictions)
+        registry = new_default_registry(tmp_path)
+        agent = Agent(provider, registry, permission_engine=engine, **restrictions)
         conv = Conversation()
         conv.add_user("fixture")
         events = [e async for e in agent.run(conv)]
@@ -52,7 +53,14 @@ def test_unadvertised_tools_cannot_execute(tmp_path, restrictions):
         assert not (tmp_path / "forbidden.txt").exists()
         assert json.loads(provider.requests[1].messages[-1].tool_results[0].content)["code"] == "tool_filtered"
         if restrictions == {"allowed_tools": []}:
-            assert provider.requests[0].tools == []
+            # 空白名单不等于"一个工具都不给"：`is_system` 的工具（ask_user /
+            # load_skill 这类通道）永远可见，这是注册表写明的约定。要守的是
+            # "业务工具一个都不能露出来"。
+            advertised = {tool["name"] for tool in provider.requests[0].tools}
+            system = {definition["name"] for definition in registry.definitions()
+                      if registry.is_system_tool(definition["name"])}
+            assert advertised == system, advertised - system
+            assert "write_file" not in advertised
     asyncio.run(check())
 
 

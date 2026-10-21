@@ -94,8 +94,9 @@ def register_builtins(reg: Registry) -> None:
         Command("session", "查看当前会话标识与存档路径", Kind.LOCAL, session),
         # /review 不是内置命令：由内置 review Skill（fork 模式）接管。
         Command("skill", "列出已加载的 Skill", Kind.LOCAL, handle_skill),
-        # Hook 规则列表，按事件分组显示，末尾标加载来源。
-        Command("hooks", "列出已加载的生命周期 Hook", Kind.LOCAL, handle_hooks),
+        # Hook 规则列表，按事件分组显示，末尾标加载来源；`allow <名称>` 确认
+        # 项目级 shell / http 动作（hook/trust.py 的信任门）。
+        Command("hooks", "列出已加载的生命周期 Hook；allow <名称> 确认项目级动作", Kind.LOCAL, handle_hooks, accepts_arguments=True),
         # 子 Agent 角色与后台任务。
         Command("agents", "列出可用的子 Agent 角色", Kind.LOCAL, handle_agents),
         Command("teams", "打开团队窗口（Ctrl+T）", Kind.UI, teams, aliases=("team",)),

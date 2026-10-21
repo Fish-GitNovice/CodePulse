@@ -68,11 +68,14 @@ from ..mcp.trust import load_trust as load_mcp_trust
 from ..mcp.trust import remember_trust as remember_mcp_trust
 from ..mcp.trust import server_fingerprint as mcp_server_fingerprint
 from ..command import AgentSummary, HookSummary, SkillSummary, TaskSummary, register_skills_as_commands, remove_skill_commands
+from ..command.builtin_hook import _describe as describe_hook_rule
 from ..conversation import Conversation
 from ..session.controller import SessionController, SessionHost
 from ..session.hooks import HookBinding
 from ..compact import ContextCompactionError, ContextManager, SessionRuntime, new_session_runtime
 from ..hook import DispatchResult, Engine as HookEngine, Event as HookEvent
+from ..hook.loader import load_with_pending as load_hooks_with_pending
+from ..hook.trust import remember_trust as remember_hook_trust, rule_fingerprint as hook_rule_fingerprint
 from ..history_window import INITIAL_HISTORY_RECORDS, HISTORY_PAGE_RECORDS, history_window_start
 from ..preferences import Preferences, load_preferences, save_preferences
 from ..llm import Provider, StreamEnd, ThinkingBlock, new_provider
@@ -517,7 +520,7 @@ class CodePulseApp(SessionHost, App):
     }
     """
 
-    def __init__(self, providers: list[ProviderConfig], registry: Registry | None = None, preferences_path: str | None = None, mcp_servers: list[MCPServerConfig] | None = None, hook_engine: HookEngine | None = None, task_mgr: TaskManager | None = None, subagent_catalog: SubAgentCatalog | None = None, subagent_background: bool = True, worktree_mgr: WorktreeManager | None = None, team_mgr: TeamManager | None = None, coordinator_mode: bool = False) -> None:
+    def __init__(self, providers: list[ProviderConfig], registry: Registry | None = None, preferences_path: str | None = None, mcp_servers: list[MCPServerConfig] | None = None, hook_engine: HookEngine | None = None, pending_hook_rules: list | None = None, task_mgr: TaskManager | None = None, subagent_catalog: SubAgentCatalog | None = None, subagent_background: bool = True, worktree_mgr: WorktreeManager | None = None, team_mgr: TeamManager | None = None, coordinator_mode: bool = False) -> None:
         super().__init__()
         self.cwd = os.getcwd()
         self.version = __version__
@@ -585,6 +588,10 @@ class CodePulseApp(SessionHost, App):
         # Hook 引擎由 cli.main 在启动期加载一次并注入；为 None 时全部 Hook 路径
         # 都是空操作（测试默认走这条路径，不受用户级 hooks.yaml 影响）。
         self.hook_engine = hook_engine
+        # 被信任门挡下的项目级规则（见 hook/trust.py）；allow_hook 确认后随引擎
+        # 一起重算。hook_trust_path 与桌面端一样可被测试覆盖，避免污染真实信任库。
+        self.pending_hook_rules = list(pending_hook_rules or [])
+        self.hook_trust_path = None
         self._session_ended = False
         self.context_runtime = new_session_runtime(self.cwd)
         self.context_runtime.active_skills = self.active_skills
@@ -874,6 +881,23 @@ class CodePulseApp(SessionHost, App):
 
     def hook_sources(self) -> list[str]:
         return list(self.hook_engine.sources) if self.hook_engine is not None else []
+
+    def allow_hook(self, name: str) -> "str | None":
+        """确认一条待信任的项目 hook；成功返回回显文案，名称无效返回 None。
+
+        终端是单线程事件循环，这里直接写信任库并重载引擎，不像桌面端那样
+        走意图队列。
+        """
+        rule = next((item for item in self.pending_hook_rules if item.name == name), None)
+        if rule is None:
+            return None
+        # 信任键与 loader 口径一致：loader 内部对 project_root 做 resolve()。
+        remember_hook_trust(self.hook_trust_path, str(Path(self.cwd).resolve()),
+                            rule.name, hook_rule_fingerprint(rule))
+        self.hook_engine, self.pending_hook_rules = load_hooks_with_pending(
+            self.cwd, trust_path=self.hook_trust_path)
+        self.context_runtime.hook_engine = self.hook_engine
+        return describe_hook_rule(rule)
 
     # ── 界面组装 ──────────────────────────────────────────────
 
@@ -1545,7 +1569,8 @@ class CodePulseApp(SessionHost, App):
         # 设置页只管理内置工具；MCP 与 Skill 相关工具不在这份清单的管辖
         # 范围内，按旧逻辑全量比对会把后接入的工具整批误关。
         enabled = set(self.preferences.enabled_tools)
-        for name in ("read_file", "read_image", "write_file", "edit_file", "bash", "glob", "grep"):
+        from ..desktop_tools import BUILTIN_TOOLS
+        for name in BUILTIN_TOOLS:
             if name in enabled:
                 self.registry.enable(name)
             else:
@@ -2356,7 +2381,7 @@ class CodePulseApp(SessionHost, App):
         self._setup_provider(index)
         config = self.providers[index]
         self.query_one("#log", Transcript).write(
-            model_switch_block(config.name, config.model, cleared=clear_history)
+            model_switch_block(config.model, cleared=clear_history)
         )
         self.query_one("#input", InputArea).focus()
 

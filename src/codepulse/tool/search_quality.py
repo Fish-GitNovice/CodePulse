@@ -1,0 +1,124 @@
+"""Evidence checks and bounded query rewrites, without inferring identities."""
+from __future__ import annotations
+
+from collections import Counter
+import re
+import unicodedata
+
+from ..entities import mentions
+
+GENERIC = frozenset({'搜索', '查询', '查找', '资料', '介绍', '相关', '最新', '新闻', '官网', '官方',
+                     '主播', '网络主播', '网络', '人物', '是谁', '知道', '了解', '信息', 'the', 'a',
+                     'about', 'search', 'official', 'information', 'who', 'is', 'what'})
+
+# 中文常把修饰词和名称连写（“少羽主播是谁”）。这些词留在关键词里会让
+# 结果必须字面包含整句，等于把相关页面全部过滤掉。
+PARTICLES = ('请问', '帮我', '查一下', '搜索一下', '一下', '的', '了', '吗', '呢', '啊', '吧')
+
+_LATIN = re.compile(r'[a-z0-9][a-z0-9_+.-]*')
+_WORD = re.compile(r'[a-z0-9][a-z0-9_+.-]*|[\u3400-\u9fff]+')
+# 日期是约束条件，不是内容词：页面正文很少重复写“2026-10-19”，
+# 把它算进覆盖度会把当天正确的天气页判成不相关。
+_DATE = re.compile(r'\d{4}[-/.]\d{1,2}([-/.]\d{1,2})?|\d{1,2}月\d{1,2}日|\d{1,2}日')
+_CJK_GENERIC = tuple(sorted((word for word in GENERIC if not word.isascii()), key=len, reverse=True))
+
+
+def normalize(text: str) -> str:
+    return unicodedata.normalize('NFKC', text).casefold()
+
+
+def _cjk_term(run: str) -> str:
+    for word in _CJK_GENERIC:
+        run = run.replace(word, '')
+    for word in PARTICLES:
+        run = run.replace(word, '')
+    return run
+
+
+def terms(query: str) -> list[str]:
+    found = []
+    for run in _WORD.findall(normalize(query)):
+        word = run if _LATIN.fullmatch(run) else _cjk_term(run)
+        if len(word) > 1 and word not in GENERIC and not word.isdigit() and word not in found:
+            found.append(word)
+    return found
+
+
+def focus_from_query(query: str, explicit: str = '') -> str:
+    if explicit:
+        return explicit.strip()
+    quoted = re.findall(r'["“「]([^"”」]{2,80})["”」]', query)
+    if quoted:
+        return quoted[0].strip()
+    # Repeated non-generic names are strong hints in model-written keyword
+    # lists. Don't invent a person/name from arbitrary Chinese substrings.
+    counts = Counter(re.findall(r'[a-zA-Z0-9_+.-]+|[\u3400-\u9fff]+', query))
+    repeated = [word for word, count in counts.items() if count > 1 and normalize(word) not in GENERIC and 1 < len(word) <= 80]
+    return max(repeated, key=counts.get) if repeated else ''
+
+
+def rewrite_queries(query: str, focus: str = '') -> list[str]:
+    """Ordered, deduplicated retries. Never invents a name or a domain term.
+
+    With a focus the first variant keeps a discriminator so that a common name
+    stays attached to its context; the second drops everything but the exact
+    name for maximum recall. Without a focus only duplicated keywords are
+    collapsed, because guessing synonyms would silently change the question.
+    """
+    variants = []
+    if focus:
+        rest = [word for word in terms(query) if normalize(word) != normalize(focus)]
+        if not rest:
+            # 名称之外只剩通用词时，保留一个能区分同名对象的上下文词（如“主播”）。
+            rest = [word for word in re.split(r'\s+', query)
+                    if word and normalize(word) in GENERIC and normalize(word) != normalize(focus)][:1]
+        quoted = f'"{focus}"'
+        variants.append(' '.join([quoted, *rest[:2]]))
+        variants.append(quoted)
+    else:
+        tokens = query.split()
+        variants.append(' '.join(dict.fromkeys(tokens)))
+    seen = {query.strip()}
+    ordered = []
+    for variant in variants:
+        variant = ' '.join(variant.split())
+        if variant and variant not in seen:
+            seen.add(variant)
+            ordered.append(variant)
+    return ordered
+
+
+def focus_mention(text: str, focus: str) -> bool:
+    return bool(focus) and mentions(normalize(text), normalize(focus))
+
+
+def excerpt_around(text: str, focus: str, width: int) -> str:
+    """Keep the passage that actually names the subject, not just the page head."""
+    flat = ' '.join(text.split())
+    if focus:
+        match = re.search(re.escape(normalize(focus)), normalize(flat))
+        if match:
+            start = max(0, match.start() - width // 3)
+            return flat[start:start + width]
+    return flat[:width]
+
+
+def select_relevant(results: list[dict], query: str, focus: str = '') -> tuple[list[dict], int]:
+    keywords = terms(query)
+    # 没有核心名称时，只命中一个词就收货等于把“OpenAI 招生页”当成
+    # “OpenAI 最新模型发布说明”。内容词多于两个时至少要求命中两个。
+    content = [word for word in keywords if not _DATE.fullmatch(word)]
+    needed = 1 if len(content) <= 2 else 2
+    ranked = []
+    for position, item in enumerate(results):
+        text = normalize(' '.join(str(item.get(k) or '') for k in ('title', 'snippet', 'content')))
+        if focus and not mentions(text, normalize(focus)):
+            continue
+        matches = sum(mentions(text, word) for word in keywords)
+        if not focus and keywords and matches < needed:
+            continue
+        title = normalize(str(item.get('title') or ''))
+        score = (4 if focus and mentions(title, normalize(focus)) else 0) + matches
+        ranked.append((score, position, item))
+    ranked.sort(key=lambda row: (-row[0], row[1]))
+    return [item for _, _, item in ranked], len(results) - len(ranked)

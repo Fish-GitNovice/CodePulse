@@ -12,19 +12,29 @@ from .font_catalog import BODY_SIZE, CHAT_FONT_CHOICES
 @dataclass
 class Preferences:
     provider_index: int = 0
+    # Desktop restores by identity; the index remains for older/TUI clients.
+    provider_key: str = ""
+    provider_source: str = ""
     show_usage: bool = True
-    theme: str = "system"
+    theme: str = "light"
     max_iterations: int = 25
     show_elapsed: bool = True
     show_thinking: bool = True
     # 流式动画：关掉后模型输出"收到即显示"，不做打字机逐字揭示。
     stream_animation: bool = True
+    auto_expand_artifacts: bool = True
     enabled_tools: tuple[str, ...] = (
-        "read_file", "read_image", "write_file", "edit_file", "bash", "glob", "grep"
+        "read_file", "read_image", "write_file", "edit_file", "bash", "glob", "grep",
+        "web_search", "web_fetch", "get_weather",
     )
+    network_tools_version: int = 2
     permission_mode: str = "default"
     capability_mode: str = "balanced"
+    # Empty preserves the model's configured/default effort until explicitly chosen.
+    reasoning_level: str = ""
     glass_opacity: int = 40
+    # 已废弃：用户消息的底框（气泡）已经移除，这个值不再参与任何绘制。
+    # 保留字段只为兼容旧配置文件——读进来会被忽略，写回时按默认值落盘。
     bubble_opacity: int = 50
     chat_font_size: int = BODY_SIZE
     chat_font_family: str = CHAT_FONT_CHOICES[0]
@@ -36,9 +46,11 @@ class Preferences:
 # 否则切项目时"整个界面会变回之前的"（用户报过）。
 APPEARANCE_BOUNDS = {
     "glass_opacity": (0, 80),
-    "bubble_opacity": (0, 100),
     "chat_font_size": (12, 24),
     "scrollbar_width": (10, 32),
+    # 气泡不透明度曾经游离在钳制表外：存得进、读不回（每次加载都静默回落默认值）。
+    # 归位到外观口径后与其它透明度一样按 0–100 夹取并完整往返。
+    "bubble_opacity": (0, 100),
 }
 APPEARANCE_FIELDS = ("theme", "chat_font_family", *APPEARANCE_BOUNDS)
 
@@ -46,10 +58,10 @@ APPEARANCE_FIELDS = ("theme", "chat_font_family", *APPEARANCE_BOUNDS)
 # 它们是"用户怎么用这个应用"，不是"这个文件夹是什么"。项目目录里只留会话、记忆、
 # hook、skill 这些真正的项目数据。
 PREFERENCE_FIELDS = (
-    "provider_index", "show_usage", "theme", "max_iterations", "show_elapsed",
+    "provider_index", "provider_key", "provider_source", "show_usage", "theme", "max_iterations", "show_elapsed",
     "show_thinking", "stream_animation", "enabled_tools", "permission_mode",
-    "capability_mode", "glass_opacity", "bubble_opacity", "chat_font_size",
-    "chat_font_family", "scrollbar_width",
+    "capability_mode", "reasoning_level", "glass_opacity", "bubble_opacity", "chat_font_size",
+    "chat_font_family", "scrollbar_width", "network_tools_version", "auto_expand_artifacts",
 )
 
 _VALID_THEMES = {"system", "dark", "light"}
@@ -125,8 +137,19 @@ def preferences_from_mapping(
         if (isinstance(raw_tools, list) and version is not None and version < 2
                 and "read_image" not in enabled_tools):
             enabled_tools += ("read_image",)
+        # Upgrade the old all-tools default once. A custom restricted list is
+        # deliberate; don't expand it. The marker preserves subsequent opt-outs.
+        legacy_tools = {"read_file", "read_image", "write_file", "edit_file", "bash", "glob", "grep"}
+        if (isinstance(raw_tools, list) and set(enabled_tools) == legacy_tools
+                and integer(data.get("network_tools_version"), 0) < 1):
+            enabled_tools += ("web_search", "web_fetch")
+        if (isinstance(raw_tools, list) and "web_search" in enabled_tools
+                and "get_weather" not in enabled_tools
+                and integer(data.get("network_tools_version"), 0) < 2):
+            enabled_tools += ("get_weather",)
         permission_mode = str(value("permission_mode"))
         capability_mode = str(value("capability_mode"))
+        reasoning_level = str(value("reasoning_level"))
         appearance = {}
         for name in APPEARANCE_BOUNDS:
             low, high = APPEARANCE_BOUNDS[name]
@@ -143,7 +166,9 @@ def preferences_from_mapping(
     if provider_count < 1 or not 0 <= index < provider_count:
         index = 0
     if theme not in _VALID_THEMES:
-        theme = "system"
+        # 回退到数据类的默认值，而不是写死某一档：默认值改了这里也会跟着走，
+        # 否则「非法值」会被规范化成一个谁也没配置过的档位。
+        theme = base.theme
     max_iterations = max(1, min(max_iterations, 100))
     if not isinstance(show_elapsed, bool):
         show_elapsed = True
@@ -159,15 +184,19 @@ def preferences_from_mapping(
         capability_mode = "balanced"
     return Preferences(
         provider_index=index,
+        provider_key=value("provider_key") if isinstance(value("provider_key"), str) else "",
+        provider_source=value("provider_source") if isinstance(value("provider_source"), str) else "",
         show_usage=show_usage,
         theme=theme,
         max_iterations=max_iterations,
         show_elapsed=show_elapsed,
         show_thinking=show_thinking,
         stream_animation=stream_animation,
+        auto_expand_artifacts=value("auto_expand_artifacts") if isinstance(value("auto_expand_artifacts"), bool) else True,
         enabled_tools=enabled_tools,
         permission_mode=permission_mode,
         capability_mode=capability_mode,
+        reasoning_level=reasoning_level if reasoning_level in {"low", "high", "max"} else "",
         **appearance,
     )
 
@@ -181,15 +210,20 @@ def save_preferences(path: str | Path, preferences: Preferences) -> None:
             {
                 "version": 3,
                 "provider_index": preferences.provider_index,
+                "provider_key": preferences.provider_key,
+                "provider_source": preferences.provider_source,
                 "show_usage": preferences.show_usage,
                 "theme": preferences.theme,
                 "max_iterations": preferences.max_iterations,
                 "show_elapsed": preferences.show_elapsed,
                 "show_thinking": preferences.show_thinking,
                 "stream_animation": preferences.stream_animation,
+                "auto_expand_artifacts": preferences.auto_expand_artifacts,
                 "enabled_tools": list(preferences.enabled_tools),
+                "network_tools_version": preferences.network_tools_version,
                 "permission_mode": preferences.permission_mode,
                 "capability_mode": preferences.capability_mode,
+                "reasoning_level": preferences.reasoning_level,
                 "glass_opacity": preferences.glass_opacity,
                 "bubble_opacity": preferences.bubble_opacity,
                 "chat_font_size": preferences.chat_font_size,

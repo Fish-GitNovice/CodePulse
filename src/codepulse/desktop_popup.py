@@ -1,41 +1,45 @@
-"""Opaque white popup surfaces, independent of the wallpaper and window theme."""
+"""Opaque menus and hover details using the shared semantic surface palette."""
 from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QRect, QRectF, Qt
+from PySide6.QtCore import QByteArray, QEvent, QObject, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from . import desktop_theme as theme
 from .desktop_tooltip import anchored_position
-from .desktop_typography import FONT_STACK_CSS, text_font
+from .desktop_typography import FONT_STACK_CSS, apply_font_weight, text_font
 
 
 POPUP_MARGIN = 8
+# 弹层被"点触发器"那一下收起后，触发器上那道一次性闸门的存活时间（毫秒）。
+# 只用来兜住 Qt 的重放（实测比收起晚不止一轮事件循环），远短于用户再点一次
+# 的正常间隔，不会让人"点了没反应"。
+REPLAY_GUARD_MS = 250
 POPUP_INK = "#202124"
 POPUP_MUTED = "#70757d"
 POPUP_HOVER = "#f0f2f5"
 POPUP_RULE = "#e4e9f1"
 POPUP_STYLE = f"""
-QWidget {{ background: transparent; color: {POPUP_INK}; font-family: {FONT_STACK_CSS}; font-size: 14px; }}
+QWidget {{ background: transparent; color: {POPUP_INK}; font-family: {FONT_STACK_CSS}; font-size:15px; }}
 QLabel {{ border: none; }}
-QPushButton {{ background: transparent; color: {POPUP_INK}; border: none; border-radius: 8px; padding: 0; }}
+QPushButton {{ background: transparent; color: {POPUP_INK}; border: none; border-radius: 5px; padding: 0; }}
 QPushButton:hover, QPushButton:focus {{ background: {POPUP_HOVER}; }}
-QPushButton:pressed {{ background: #e4e8ee; }}
+QPushButton:pressed {{ background: #e9edef; }}
 QPushButton:disabled {{ color: #a0a4aa; }}
 QScrollArea, QAbstractItemView {{ background: transparent; border: none; outline: none; }}
 QScrollBar:vertical {{ background: transparent; width: 8px; }}
-QScrollBar::handle:vertical {{ background: #c5cad1; border-radius: 3px; min-height: 25px; }}
+QScrollBar::handle:vertical {{ background: #c4c9ce; border-radius: 2px; min-height: 25px; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
 """
 MENU_ROW_STYLE = f"""
-QPushButton {{ background: transparent; border: none; border-radius: 8px;
- text-align: left; padding: 0 15px; color: {POPUP_INK}; }}
+QPushButton {{ background: transparent; border: none; border-radius: 5px;
+ text-align: left; padding: 0 12px; color: {POPUP_INK}; }}
 QPushButton:hover, QPushButton:focus {{ background: {POPUP_HOVER}; }}
-QPushButton:pressed {{ background: #e4e8ee; }}
+QPushButton:pressed {{ background: #e9edef; }}
 QPushButton:disabled {{ color: #a0a4aa; }}
 """
 COMBO_VIEW_STYLE = f"""
@@ -47,33 +51,241 @@ QAbstractItemView::item:selected {{ background: {POPUP_HOVER}; color: {POPUP_INK
 """
 
 
+# Store semantic templates, so detached popup windows refresh with their owner.
+def _semantic(sheet):
+    replacements = {POPUP_INK: "@ink", POPUP_MUTED: "@muted", POPUP_HOVER: "@hover",
+                    POPUP_RULE: "@border", "#ffffff": "@sheet", "#a0a4aa": "@faint",
+                    "#e9edef": "@selected", "#c4c9ce": "@border_strong"}
+    for source, target in replacements.items():
+        sheet = sheet.replace(source, target)
+    return sheet
+
+POPUP_STYLE = _semantic(POPUP_STYLE)
+MENU_ROW_STYLE = _semantic(MENU_ROW_STYLE)
+COMBO_VIEW_STYLE = _semantic(COMBO_VIEW_STYLE)
+
+
 def _bold(size: int) -> QFont:
     font = text_font(size)
-    font.setWeight(QFont.Weight.DemiBold)
+    apply_font_weight(font, 700)
     return font
+
+
+def popup_font(size: int, weight: int = 400) -> QFont:
+    """Use the reading face for menu text, including custom-painted rows."""
+    font = text_font(size)
+    apply_font_weight(font, weight)
+    return font
+
+
+def refresh_popup_fonts(root):
+    """Restore outline rendering after Qt's font stylesheet has been polished."""
+    from .desktop_ui import MONO_STACK
+
+    root.ensurePolished()
+    for widget in (root, *root.findChildren(QWidget)):
+        current = widget.font()
+        font = popup_font(current.pixelSize() if current.pixelSize() > 0 else 14,
+                          int(current.weight()))
+        font.setItalic(current.italic())
+        if current.fixedPitch() or any(name in MONO_STACK for name in current.families()):
+            continue
+        if current != font:
+            widget.setFont(font)
 
 
 def white_palette(widget):
     palette = widget.palette()
     for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive, QPalette.ColorGroup.Disabled):
         for role in (QPalette.ColorRole.Window, QPalette.ColorRole.Base, QPalette.ColorRole.Button):
-            palette.setColor(group, role, QColor("#ffffff"))
+            palette.setColor(group, role, theme.token_color("sheet"))
         for role in (QPalette.ColorRole.Text, QPalette.ColorRole.WindowText, QPalette.ColorRole.ButtonText):
-            palette.setColor(group, role, QColor(POPUP_MUTED if group == QPalette.ColorGroup.Disabled else POPUP_INK))
-        palette.setColor(group, QPalette.ColorRole.Highlight, QColor(POPUP_HOVER))
-        palette.setColor(group, QPalette.ColorRole.HighlightedText, QColor(POPUP_INK))
+            palette.setColor(group, role, theme.token_color("faint" if group == QPalette.ColorGroup.Disabled else "ink"))
+        palette.setColor(group, QPalette.ColorRole.Highlight, theme.token_color("hover"))
+        palette.setColor(group, QPalette.ColorRole.HighlightedText, theme.token_color("ink"))
     widget.setPalette(palette)
 
 
+def popup_open(popup) -> bool:
+    """弹层还开着吗？
+
+    持有已被 `WA_DeleteOnClose` 销毁的包装对象时按"已关闭"处理——直接问
+    `isVisible()` 会抛 RuntimeError，那会让触发器永远开不出菜单。
+    """
+    if popup is None:
+        return False
+    try:
+        return bool(popup.isVisible())
+    except RuntimeError:
+        return False
+
+
+class PopupToggle(QObject):
+    """让"再点一次触发器"稳定地收起弹层，而不是关掉又立刻打开。
+
+    Qt::Popup 打开时，在触发器上按下有两条路径：
+
+    * **按下直接落到触发器**（弹层的鼠标 grab 还没建立、合成事件）：弹层根本
+      不知道，得由触发器自己关。这类触发器常写成"弹层已存在就 return"
+      （`AnimatedComboBox.showPopup`），于是第二下毫无反应。
+    * **按下先落到弹层窗口**：Qt 收起弹层，然后把这次按下**重放**给触发器；
+      重放的那一下会在弹层已经关掉之后又跑一遍打开逻辑，看上去还是"没反应"。
+      这条靠两道保险：`WhitePopup.mousePressEvent` 先设 `WA_NoMouseReplay` 从
+      源头掐掉重放；真被重放了，再由下面的 `arm()` 闸门吞掉那一下。
+
+    两条路径都要求"吞掉这次按下"，否则 `clicked` / `showPopup` 会再跑一遍打开
+    逻辑。两种按下事件都要认——连点两下时系统只发 `MouseButtonDblClick`。
+    """
+
+    def __init__(self, trigger, is_open, close):
+        super().__init__(trigger)
+        self._trigger = trigger
+        self._is_open = is_open
+        self._close = close
+        self._armed = False
+        self._guard = QTimer(self)
+        self._guard.setSingleShot(True)
+        self._guard.timeout.connect(self._expire)
+        trigger.installEventFilter(self)
+
+    @classmethod
+    def attach(cls, trigger, is_open, close):
+        """一个触发器只挂一个开关；顶栏按钮每次弹菜单都重新登记取状态的方法。"""
+        toggle = getattr(trigger, "_popup_toggle", None)
+        if toggle is None:
+            toggle = cls(trigger, is_open, close)
+            trigger._popup_toggle = toggle
+        else:
+            toggle._is_open, toggle._close = is_open, close
+        return toggle
+
+    def arm(self, ms: int | None = None) -> None:
+        """弹层刚被"点触发器"的那一下收起，给触发器上一道一次性闸门。
+
+        为什么不按事件循环轮次过期：实测重放会比收起晚不止一轮（按下→hide→
+        release→重放按下），`singleShot(0)` 式的标记到那时已经失效。所以按"刚收起
+        之后的紧接着一次按下"来认，窗口取得很短（见 `REPLAY_GUARD_MS`）——用户
+        自己再点一次的正常间隔远大于它，不会被误吞。
+        """
+        self._armed = True
+        self._guard.start(REPLAY_GUARD_MS if ms is None else ms)
+
+    def _expire(self) -> None:
+        self._armed = False
+        self._guard.stop()
+
+    def eventFilter(self, watched, event):
+        # **双击必须一起处理**：用户"点开→马上再点同一个位置"时，第二下在系统看来
+        # 不是 MouseButtonPress 而是 MouseButtonDblClick（默认 500ms 内、同一位置）。
+        # 只认 press 的话这一下会漏到 `QWidget::mouseDoubleClickEvent`，而它的默认
+        # 实现就是转调 mousePressEvent——弹层刚收起又被打开，看起来就是"点了没反应"。
+        if (event.type() not in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick)
+                or event.button() != Qt.MouseButton.LeftButton):
+            return False
+        if self._is_open():
+            self._close()
+            self._expire()
+            # The pointer is still on the trigger after this "click again to
+            # close" gesture. Let custom-painted chips fall back to rest
+            # instead of keeping the hover pill until the pointer leaves.
+            suppress = getattr(self._trigger, "suppress_hover_until_leave", None)
+            if callable(suppress):
+                suppress()
+            # Also drop the focus Qt handed back when the popup closed. Mouse
+            # users should not keep a focus ring/shade on a dismissed trigger;
+            # keyboard dismissal (Escape) never takes this branch.
+            self._trigger.clearFocus()
+            return True
+        if self._armed:
+            # 这就是被重放回来的那一下：弹层已经被它自己关掉了，不能再开回来。
+            self._expire()
+            return True
+        return False
+
+
+def arm_trigger_replay_guard(trigger, ms: int | None = None) -> None:
+    """让触发器的开关进入"下一按下作废"状态；没挂开关就什么也不做。"""
+    try:
+        toggle = getattr(trigger, "_popup_toggle", None)
+    except RuntimeError:          # 触发器已被销毁
+        return
+    if toggle is not None:
+        toggle.arm(ms)
+
+
 class WhitePopup(QWidget):
-    """A white rounded card with a soft shadow drawn inside its own bounds."""
+    """Opaque themed menu with a small neutral shadow inside its own bounds."""
+    corner_radius = 9
+    # 谁点开的这个弹层：按下落在它身上时，用来判断"这一下其实点在触发器上"。
+    # 子类在构造里显式登记——`parentWidget()` 不一定就是触发器（顶栏菜单挂在窗口上）。
+    trigger = None
+
     def __init__(self, owner, flags=Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint):
         super().__init__(owner, flags)
+        self._font_refresh_pending = False
+        self._typography_ready = False
+        self.trigger = owner
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setFont(text_font(14))
         white_palette(self)
-        theme.style_widget(self, POPUP_STYLE, light=True)
+        theme.style_widget(self, POPUP_STYLE, light=False)
+        self._typography_ready = True
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if (event.type() == QEvent.Type.StyleChange and getattr(self, '_typography_ready', False)
+                and not self._font_refresh_pending):
+            self._font_refresh_pending = True
+            QTimer.singleShot(0, self, self._refresh_fonts)
+
+    def _refresh_fonts(self):
+        self._font_refresh_pending = False
+        refresh_popup_fonts(self)
+
+    def showEvent(self, event):
+        # 重放开关是**一次性**的：每次弹出都从"允许重放"起算。同一个弹层对象被
+        # 复用（不重建）时，上一次点触发器留下的开关不能带到下一次。
+        self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay, False)
+        super().showEvent(event)
+        self._refresh_fonts()
+
+    def mousePressEvent(self, event):
+        """点在**触发器**上时，别让 Qt 把这次按下重放回触发器。
+
+        Qt::Popup 会抢走所有按下：点触发器时，按下先到弹层窗口，Qt 随即用
+        `QApplicationPrivate::closePopup` 收起弹层（只 `hide()`，不发 QCloseEvent），
+        然后把这一下**重放**给触发器。触发器的打开逻辑（`showPopup` / `clicked`）
+        正好就挂在那次按下上——弹层刚收起，重放的那一下又把它打开，用户看到的就是
+        "再点一次没反应"。
+
+        两道保险，因为重放是否发生取决于平台的输入路由（同一套代码在不同环境下
+        能观测到"有重放"和"没重放"两种结果）：
+
+        * `WA_NoMouseReplay`——Qt 为这个场景准备的开关，设上之后收起弹层时不再
+          重放。它必须**在处理这次按下时**就设好，重放与否紧跟着这次按下决定；
+        * 触发器上的闸门（`PopupToggle.arm`）——万一还是重放了，那一下也会被吞掉。
+
+        **只处理左键**：右键上下文菜单的重放是期望行为——在别处再右键 = 把菜单
+        挪过去；拦掉的话用户得右键两次才看得到菜单。
+        """
+        if event.button() == Qt.MouseButton.LeftButton and self._press_on_trigger(event):
+            self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay)
+            arm_trigger_replay_guard(self.trigger)
+        super().mousePressEvent(event)
+
+    def _press_on_trigger(self, event) -> bool:
+        # 先排除"点在弹层自己身上"：那是菜单行，不是触发器。不加这条的话，菜单行
+        # 恰好压在触发器上方时也会上闸门，紧跟着的那次点击就被白白吞掉。
+        if self.rect().contains(event.position().toPoint()):
+            return False
+        trigger = self.trigger
+        try:
+            if not isinstance(trigger, QWidget):
+                return False
+            return trigger.rect().contains(trigger.mapFromGlobal(event.globalPosition().toPoint()))
+        except RuntimeError:          # 触发器已销毁，谈不上"点在它上面"
+            return False
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
@@ -84,11 +296,11 @@ class WhitePopup(QWidget):
             for spread in range(POPUP_MARGIN-1, 0, -1):
                 shadow = surface.adjusted(-spread, -spread+2, spread, spread+2)
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(28, 35, 46, 2 + (POPUP_MARGIN-spread)//2))
-                painter.drawRoundedRect(shadow, 12+spread, 12+spread)
-            painter.setPen(QPen(QColor("#eceef2"), .8))
-            painter.setBrush(QColor("#ffffff"))
-            painter.drawRoundedRect(surface.adjusted(.4, .4, -.4, -.4), 12, 12)
+                painter.setBrush(QColor(0, 0, 0, 2 + (POPUP_MARGIN-spread)//2))
+                painter.drawRoundedRect(shadow, self.corner_radius+spread, self.corner_radius+spread)
+            painter.setPen(QPen(theme.token_color("border"), .8))
+            painter.setBrush(theme.token_color("sheet"))
+            painter.drawRoundedRect(surface.adjusted(.4, .4, -.4, -.4), self.corner_radius, self.corner_radius)
 
 
 def style_combo_popup(combo):
@@ -96,11 +308,11 @@ def style_combo_popup(combo):
     view = combo.view()
     white_palette(view)
     white_palette(view.viewport())
-    theme.style_widget(view, COMBO_VIEW_STYLE, light=True)
+    theme.style_widget(view, COMBO_VIEW_STYLE, light=False)
     container = view.parentWidget()
     if container is not None:
         white_palette(container)
-        theme.style_widget(container, "QFrame { background: #ffffff; border: none; border-radius: 9px; }", light=True)
+        theme.style_widget(container, "QFrame { background: @sheet; border: none; border-radius: 6px; }", light=False)
 
 
 # ── 悬停信息卡 ────────────────────────────────────────────────
@@ -109,8 +321,9 @@ def style_combo_popup(combo):
 #
 # * 它是**子控件**，画在窗口自己的 backing store 里，不是独立顶层窗口——没有焦点 /
 #   激活 / 层级问题，也不会被 Windows 的 popup 语义当成菜单抢走点击；
-# * `WA_TransparentForMouseEvents`：鼠标穿透。悬停卡绝不能把悬停从底下的列表抢走，
-#   否则鼠标一进卡片就触发 leave、卡片自己闪掉；
+# * 卡片本身可点击：悬停先看摘要，点一下直接打开对应会话并跟到最新消息。列表和
+#   卡片之间留出的那条窄走廊由 SidebarNavigation 用短定时器兜住，避免鼠标刚离开
+#   列表、还没进卡片时就被收起；
 # * 尺寸是**算出来的**（宽度有上限、标题最多两行），不是让内容撑开——用户明确要求
 #   "不要这么长"：把整条项目路径铺开会把卡片撑到四百多像素。
 
@@ -125,7 +338,7 @@ CARD_TITLE_MIN_W = 96
 CARD_GAP = 10
 
 HOVER_CARD_STYLE = f"""
-QWidget {{ background: transparent; color: {POPUP_INK}; font-family: {FONT_STACK_CSS}; font-size: 14px; }}
+QWidget {{ background: transparent; color: {POPUP_INK}; font-family: {FONT_STACK_CSS}; font-size:15px; }}
 QLabel {{ border: none; background: transparent; }}
 """
 
@@ -159,11 +372,15 @@ def glyph_pixmap(name: str, colour: str, size: int = 14, dpr: float = 1.0) -> QP
 class HoverCard(QWidget):
     """一张固定在锚点旁边的白色信息卡；位置由锚点几何算出，不跟光标。"""
 
+    entered = Signal()
+    left = Signal()
+    activated = Signal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setVisible(False)
-        theme.style_widget(self, HOVER_CARD_STYLE, light=True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        theme.style_widget(self, _semantic(HOVER_CARD_STYLE))
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(POPUP_MARGIN + CARD_PAD_X, POPUP_MARGIN + CARD_PAD_Y,
@@ -176,7 +393,7 @@ class HoverCard(QWidget):
         self.title.setWordWrap(True)
         self.title.setTextFormat(Qt.TextFormat.PlainText)
         self.title.setFont(_bold(14))
-        self.title.setStyleSheet(f"color: {POPUP_INK};")
+        theme.style_widget(self.title, "color:@ink;")
         head.addWidget(self.title)
         head.addStretch(1)
         self.meta = QWidget()
@@ -187,10 +404,18 @@ class HoverCard(QWidget):
         meta.addWidget(self.device)
         self.time = QLabel("")
         self.time.setFont(text_font(12))
-        self.time.setStyleSheet(f"color: {POPUP_MUTED};")
+        theme.style_widget(self.time, "color:@muted;")
         meta.addWidget(self.time)
         head.addWidget(self.meta, 0, Qt.AlignmentFlag.AlignTop)
         layout.addLayout(head)
+
+        self.preview = QLabel("")
+        self.preview.setWordWrap(True)
+        self.preview.setTextFormat(Qt.TextFormat.PlainText)
+        self.preview.setFont(text_font(13))
+        theme.style_widget(self.preview, "color:@muted;")
+        self.preview.setVisible(False)
+        layout.addWidget(self.preview)
 
         row = QHBoxLayout()
         row.setSpacing(7)
@@ -199,25 +424,59 @@ class HoverCard(QWidget):
         self.project = QLabel("")
         self.project.setTextFormat(Qt.TextFormat.PlainText)
         self.project.setFont(text_font(13))
-        self.project.setStyleSheet(f"color: {POPUP_INK};")
+        theme.style_widget(self.project, "color:@ink;")
         row.addWidget(self.project)
         row.addStretch(1)
         layout.addLayout(row)
 
-    def show_for(self, title: str, meta: str, project: str, anchor: QRect) -> None:
+        # The card itself owns the click; labels must not swallow it.
+        for label in (self.title, self.time, self.device, self.preview,
+                      self.project, self.folder):
+            label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    def show_for(self, title: str, meta: str, project: str, anchor: QRect,
+                 preview: str = "") -> None:
         """填内容、按锚点摆好再显示。`anchor` 是锚点在**父控件坐标**里的矩形。"""
         dpr = self.devicePixelRatioF()
         self.title.setText(title)
         self.time.setText(meta)
         self.project.setText(project)
-        self.device.setPixmap(glyph_pixmap("card-monitor", POPUP_MUTED, 14, dpr))
-        self.folder.setPixmap(glyph_pixmap("card-folder", POPUP_MUTED, 15, dpr))
-        self._fit(title)
+        self.device.setPixmap(glyph_pixmap("card-monitor", theme.token("muted"), 14, dpr))
+        self.folder.setPixmap(glyph_pixmap("card-folder", theme.token("muted"), 15, dpr))
+        self.preview.setText(preview or "")
+        self.preview.setVisible(bool(preview))
+        self._fit(title, preview)
         self._place(anchor)
         self.raise_()
         self.show()
+        refresh_popup_fonts(self)
 
-    def _fit(self, title: str) -> None:
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self.entered.emit()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self.left.emit()
+
+    def mousePressEvent(self, event):
+        # QWidget ignores mouse presses by default. Accepting the press is what
+        # makes the matching release land on the card instead of the window
+        # underneath, so the whole card behaves as one click target.
+        if event.button() == Qt.MouseButton.LeftButton:
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if (event.button() == Qt.MouseButton.LeftButton
+                and self.rect().contains(event.position().toPoint())):
+            self.activated.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def _fit(self, title: str, preview: str | None = None) -> None:
         """尺寸**算出来**，不靠布局的 sizeHint。
 
         两条都不能省：
@@ -237,11 +496,34 @@ class HoverCard(QWidget):
         self.title.setFixedHeight(title_height)
 
         meta_width = self.meta.sizeHint().width()
+        content_width = title_width + CARD_META_GAP + meta_width
+        if preview is None:
+            preview = self.preview.text()
+        preview_block = 0
+        if preview:
+            metrics = QFontMetrics(self.preview.font())
+            # Two lines at this width; keep a real ellipsis instead of letting
+            # QLabel clip a half-visible third line.
+            sample = "中" if any(ord(char) > 127 for char in preview) else "M"
+            per_line = max(8, content_width // max(1, metrics.horizontalAdvance(sample)))
+            limit = max(16, per_line * 2)
+            if len(preview) > limit:
+                preview = preview[:max(1, limit - 1)].rstrip() + "…"
+            self.preview.setText(preview)
+            self.preview.setFixedWidth(content_width)
+            preview_height = self.preview.heightForWidth(content_width)
+            if preview_height <= 0:
+                preview_height = metrics.height()
+            preview_height = min(preview_height, metrics.lineSpacing() * 2 + 2)
+            self.preview.setFixedHeight(preview_height)
+            preview_block = CARD_ROW_GAP + preview_height
+
         row_height = max(self.folder.sizeHint().height(),
                          self.project.sizeHint().height(),
                          self.project.fontMetrics().height())
-        self.setFixedSize(POPUP_MARGIN * 2 + CARD_PAD_X * 2 + title_width + CARD_META_GAP + meta_width,
-                          POPUP_MARGIN * 2 + CARD_PAD_Y * 2 + title_height + CARD_ROW_GAP + row_height)
+        self.setFixedSize(POPUP_MARGIN * 2 + CARD_PAD_X * 2 + content_width,
+                          POPUP_MARGIN * 2 + CARD_PAD_Y * 2 + title_height
+                          + preview_block + CARD_ROW_GAP + row_height)
 
     def _place(self, anchor: QRect) -> None:
         # 顶对齐锚点行：卡片和它标注的那一行从同一条上边线开始，视线不用来回找。
@@ -256,10 +538,10 @@ class HoverCard(QWidget):
             for spread in range(POPUP_MARGIN - 1, 0, -1):
                 shadow = surface.adjusted(-spread, -spread + 2, spread, spread + 2)
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(28, 35, 46, 2 + (POPUP_MARGIN - spread) // 2))
-                painter.drawRoundedRect(shadow, 12 + spread, 12 + spread)
-            painter.setPen(QPen(QColor("#eceef2"), .8))
-            painter.setBrush(QColor("#ffffff"))
-            painter.drawRoundedRect(surface.adjusted(.4, .4, -.4, -.4), 12, 12)
+                painter.setBrush(QColor(31, 35, 40, 2 + (POPUP_MARGIN - spread) // 2))
+                painter.drawRoundedRect(shadow, 9 + spread, 9 + spread)
+            painter.setPen(QPen(theme.token_color("border"), .8))
+            painter.setBrush(theme.token_color("sheet"))
+            painter.drawRoundedRect(surface.adjusted(.4, .4, -.4, -.4), 9, 9)
 
 
