@@ -19,6 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from ..subagent.definition import Source
+from ..toolnames import canonical_tool_name
 
 # 任何子 Agent 都不能用的工具名。
 ALL_AGENT_DISALLOWED_TOOLS: list[str] = ["Agent"]
@@ -31,10 +32,10 @@ CUSTOM_AGENT_DISALLOWED_TOOLS: list[str] = []
 
 # 后台子 Agent 的白名单：只有基础读写、搜索、命令与 Skill 工具。
 ASYNC_AGENT_ALLOWED_TOOLS: list[str] = [
-    "read_file", "read_image", "write_file", "edit_file", "generate_image",
-    "glob", "grep",
+    "read", "read_image", "write", "edit", "generate_image",
+    "find", "search",
     "web_search", "web_fetch", "get_weather",
-    "bash",
+    "run",
     "load_skill", "install_skill",
 ]
 
@@ -61,6 +62,10 @@ class FilterParams:
 def apply_agent_tool_filter(params: FilterParams) -> list[str]:
     """按顺序应用四层过滤，返回最终允许的工具名列表。"""
     names = list(dict.fromkeys(params.all))
+    # 角色定义里可能还写着改名前的工具名（bash / read_file…），先归一化，
+    # 否则老的自定义角色会突然"什么工具都没有"。
+    allowed_names = {canonical_tool_name(name) for name in params.allowed}
+    disallowed_names = {canonical_tool_name(name) for name in params.disallowed}
     names = [name for name in names if name not in TEAM_DISALLOWED_TOOLS]
     if not params.fork:
         names = [name for name in names if name not in set(ALL_AGENT_DISALLOWED_TOOLS)]
@@ -73,12 +78,10 @@ def apply_agent_tool_filter(params: FilterParams) -> list[str]:
         # 上下文检测拦截（三道闸）。
         keep = set(ALL_AGENT_DISALLOWED_TOOLS) if params.fork else set()
         names = [name for name in names if name in allowed or is_mcp_or_skill(name) or name in keep]
-    if params.disallowed:
-        blocked = set(params.disallowed)
-        names = [name for name in names if name not in blocked]
-    if params.allowed:
-        whitelist = set(params.allowed)
-        names = [name for name in names if name in whitelist]
+    if disallowed_names:
+        names = [name for name in names if name not in disallowed_names]
+    if allowed_names:
+        names = [name for name in names if name in allowed_names]
     return names
 
 

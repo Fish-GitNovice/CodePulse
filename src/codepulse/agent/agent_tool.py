@@ -12,7 +12,7 @@
 * Fork 式（没给 `subagent_type`）——克隆父对话历史 + Fork Boilerplate，无条件
   后台执行，结果通过 `<task-notification>` 异步回传。
 
-主 Agent 完全不需要知道调用子 Agent 和调用 read_file 有什么区别：在它看来都是
+主 Agent 完全不需要知道调用子 Agent 和调用 read 有什么区别：在它看来都是
 工具。子 Agent 在独立上下文里干活，中间过程不会污染主对话。
 """
 
@@ -22,6 +22,7 @@ import asyncio
 import json
 import sys
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Callable
 
 from ..conversation import Conversation
@@ -62,6 +63,7 @@ class SubAgentHost:
     cwd: str = ""
     system_prompt: str = ""          # 父 Agent 渲染好的系统提示，Fork 路径要继承
     max_iterations: int = MAX_ITERATIONS
+    file_history: object | None = None
     # 角色定义了 model 时用它换一个 provider；没有工厂就沿用当前 provider。
     provider_factory: Callable[[str], Provider | None] | None = None
 
@@ -345,13 +347,18 @@ class AgentTool:
         if host.permission_engine is not None:
             engine.adopt_session_grants(host.permission_engine)
         upgrader = None if background else self._upgrader(host, label)
+        caller = current_caller()
+        history = host.file_history or (caller[0].file_history if caller is not None else None)
+        if history is not None and Path(cwd or host.cwd or host.registry.cwd).resolve() != Path(history.root).resolve():
+            history = None  # Isolated worktrees are reviewed/merged separately.
         return Agent(
             self._provider_for(host, definition, args),
             host.registry,
             system_prompt=definition.system_prompt or host.system_prompt or None,
             version=host.version,
             cwd=cwd or host.cwd or None,
-            max_turns=definition.max_turns,
+            max_turns=min(definition.max_turns or host.max_iterations, host.max_iterations),
+            file_history=history,
             permission_engine=engine,
             # 后台子 Agent 没有人等着回答审批，只能靠 dontAsk / bypassPermissions
             # 或者只读工具集把活干完（spec 的默认取值就是这么设计的）。
@@ -389,15 +396,22 @@ class AgentTool:
 
     async def _run_inline(self, agent: Agent, conv: Conversation, task_text: str, args: AgentArgs) -> Result:
         events: asyncio.Queue = asyncio.Queue(maxsize=FOREGROUND_EVENT_QUEUE)
-        work = asyncio.create_task(agent.run_to_completion(conv, task_text, events))
+        work = asyncio.create_task(self.task_manager.run_inline(agent, conv, task_text, events))
         try:
             # shield：超时只是「不等了」，子 Agent 继续在后台跑，不重头再来。
             text = await asyncio.wait_for(asyncio.shield(work), AUTO_BACKGROUND_SECONDS)
         except asyncio.TimeoutError:
+            if work.done():
+                try:
+                    text = work.result()
+                except asyncio.TimeoutError:
+                    return Result("子 Agent 达到执行时限，已停止。", True, "subagent_timeout")
+                return Result(text or "子 Agent 没有返回文本")
             task_id = await self.task_manager.adopt_running(agent, conv, args.name, events, work)
             return Result(json.dumps({"task_id": task_id, "status": "timed_out_to_background"}, ensure_ascii=False))
         except asyncio.CancelledError:
             work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
             raise
         except MaxTurnsReached as exc:
             return Result(f"子 Agent 达到最大轮次仍未完成。\n{exc.final_text}".strip(), True, "max_turns")

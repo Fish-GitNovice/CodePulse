@@ -39,7 +39,7 @@ def row(app, request):
     theme.set_theme(before)
 
 
-def tool(row, key, name='read_file', arguments=None, failed=False):
+def tool(row, key, name='read', arguments=None, failed=False):
     row.stream.tool(ToolEvent(key, name, arguments or {'path': key+'.py'}, Phase.END,
                               Result('output '+key, failed)), immediate=True)
 
@@ -83,7 +83,7 @@ def test_thought_deltas_stay_with_their_own_block_between_tools(row, app):
     tool(row, 'read')
     row.stream.feed([{'t': 'thought.delta', 'itemId': 'second', 'text': '**再核对**。'}])
     row.stream.flush()
-    tool(row, 'edit', 'edit_file')
+    tool(row, 'edit', 'edit')
     activity = row.activity
     activity.finish(elapsed_seconds=8)
     activity.summary_toggle.click()
@@ -108,7 +108,7 @@ def test_late_result_does_not_open_a_closed_group_or_its_details(row, ending):
     activity.summary_toggle.click()
     activity.summary_toggle.click()
     row.stream.feed([
-        {'t': 'tool.start', 'id': 'late', 'title': 'read_file', 'kind': 'read', 'status': 'in_progress'},
+        {'t': 'tool.start', 'id': 'late', 'title': 'read', 'kind': 'read', 'status': 'in_progress'},
         {'t': 'tool.update', 'id': 'late', 'output': 'output late', 'status': 'completed'},
     ])
     row.stream.flush()
@@ -123,8 +123,8 @@ def test_late_result_does_not_open_a_closed_group_or_its_details(row, ending):
 
 
 def test_summary_uses_actual_operations_deduplicates_and_keeps_unknown_tools(row):
-    tool(row, 'a', 'bash', {'command': 'pwd'})
-    tool(row, 'b', 'edit_file')
+    tool(row, 'a', 'run', {'command': 'pwd'})
+    tool(row, 'b', 'edit')
     tool(row, 'c')
     tool(row, 'd')
     tool(row, 'e', 'custom_tool')

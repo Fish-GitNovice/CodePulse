@@ -233,6 +233,30 @@ def test_turn_diff_handles_deleted_files_and_context_switch(window):
     assert '-old line' not in workspace.diff.toPlainText()
 
 
+def test_changes_empty_state_hides_editor_and_actions_and_restores_them(window):
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.show_changes()
+    wait_until(lambda: not workspace._pending('changes'))
+    assert workspace.change_content.currentWidget() is workspace.change_empty
+    assert not workspace.diff.isVisible()
+    assert not workspace.open_changed.isVisible()
+    assert not workspace.change_totals.isVisible()
+    assert not workspace.changes_caption.isVisible()
+    assert not workspace.change_source.isTabVisible(2)
+    workspace.show_turn_changes([('demo.py', 1, 0, '@@ -0,0 +1 @@\n+hello\n')], title='本轮代码变更')
+    QApplication.processEvents()
+    assert workspace.change_content.currentWidget() is workspace.change_data
+    assert workspace.diff.isVisible() and workspace.open_changed.isVisible()
+    assert workspace.change_list.height() <= 76
+    assert '+hello' in workspace.diff.toPlainText()
+    assert workspace.change_source.isTabVisible(2)
+    workspace.show_turn_changes([], title='本轮代码变更')
+    QApplication.processEvents()
+    assert workspace.change_content.currentWidget() is workspace.change_empty
+    assert not workspace.diff.isVisible() and not workspace.open_changed.isVisible()
+
+
 def test_project_switch_discards_slow_preview(window, monkeypatch):
     import codepulse.desktop_workspace as module
     original = module.read_preview

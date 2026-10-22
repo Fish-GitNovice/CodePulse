@@ -5,32 +5,46 @@ import hashlib
 import json
 import re
 import secrets
-from dataclasses import asdict, dataclass, field
+import os
+import tempfile
+from contextlib import ExitStack
+import threading
 from pathlib import Path
 
 from .llm import Message
 from .memory.manager import atomic_write
 from .sessions import _message_from_dict, _message_to_dict, get_session_file_path
+from .checkpoint_store import MessageStore
+from .mutations import file_lock, path_lock
+from .tool.base import MAX_EDIT_BYTES
 
 MAX_SNAPSHOTS = 100
 
 
-@dataclass
 class Snapshot:
-    label: str
-    messages: list[dict]
-    backups: dict[str, str | None] = field(default_factory=dict)
+    def __init__(self, label, messages=None, backups=None, *, message_ref=None, store=None):
+        self.label = label
+        self.backups = dict(backups or {})
+        self._messages = messages
+        self.message_ref = message_ref
+        self.store = store
+
+    @property
+    def messages(self):
+        return self._messages if self._messages is not None else self.store.load(self.message_ref)
 
 
 class FileHistory:
     def __init__(self, work_dir: str | Path, session_id: str) -> None:
         self.root = Path(work_dir).resolve()
         self.directory = get_session_file_path(self.root, session_id).parent / "file-history"
+        self._lock = threading.RLock()
+        self.store = MessageStore(self.directory)
         self.snapshots: list[Snapshot] = []
         self.tracked: dict[str, str | None] = {}
         try:
             data = json.loads((self.directory / "checkpoints.json").read_text(encoding="utf-8"))
-            self.snapshots = [Snapshot(**item) for item in data["snapshots"]][-MAX_SNAPSHOTS:]
+            self.snapshots = [Snapshot(**item, store=self.store) for item in data["snapshots"]][-MAX_SNAPSHOTS:]
             raw = data.get("tracked", {})
             self.tracked = raw if isinstance(raw, dict) else {name: None for name in raw}
         except (OSError, ValueError, KeyError, TypeError):
@@ -46,25 +60,54 @@ class FileHistory:
     def _backup(self, path: Path) -> str | None:
         if not path.exists():
             return None
-        content = path.read_bytes()
+        with path.open("rb") as handle:
+            content = handle.read(MAX_EDIT_BYTES + 1)
+        if len(content) > MAX_EDIT_BYTES:
+            raise ValueError("检查点文件超过 16 MiB 上限")
         name = hashlib.sha256(content).hexdigest() + ".bak"
         self.directory.mkdir(parents=True, exist_ok=True)
         backup = self.directory / name
-        if not backup.exists():
-            backup.write_bytes(content)
+        if not backup.resolve().is_relative_to(self.directory.resolve()):
+            raise ValueError("备份路径越界")
+        if backup.exists():
+            with backup.open("rb") as source:
+                if source.read(MAX_EDIT_BYTES + 1) == content:
+                    return name
+        fd, temporary = tempfile.mkstemp(prefix=".codepulse-backup-", dir=self.directory)
+        try:
+            with os.fdopen(fd, "wb") as target:
+                target.write(content)
+                target.flush()
+                os.fsync(target.fileno())
+            os.replace(temporary, backup)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
         return name
 
     def make_snapshot(self, messages: list[Message], user_text: str) -> None:
+        with path_lock(self.root), self._lock:
+            self._make_snapshot(messages, user_text)
+
+    def _make_snapshot(self, messages, user_text):
         # A new user turn starts from the current disk contents. ``tracked``
         # still contains pre-edit bytes from the preceding turn.
         backups = {name: self._backup(self._path(name)) for name in self.tracked}
         label = " ".join(user_text.split())
-        self.snapshots.append(Snapshot(label[:60] + ("…" if len(label) > 60 else ""), [_message_to_dict(m) for m in messages], backups))
+        reference = self.store.save(_message_to_dict(m) for m in messages)
+        self.snapshots.append(Snapshot(label[:60] + ("…" if len(label) > 60 else ""), backups=backups,
+                                       message_ref=reference, store=self.store))
+        dropped = len(self.snapshots) > MAX_SNAPSHOTS
         self.snapshots = self.snapshots[-MAX_SNAPSHOTS:]
         self.tracked = dict(backups)
         self.save()
+        if dropped:
+            self.store.collect(s.message_ref for s in self.snapshots)
 
     def track_edit(self, value: str) -> None:
+        with path_lock(self.root), self._lock:
+            self._track_edit(value)
+
+    def _track_edit(self, value):
         path = self._path(value)
         name = str(path.relative_to(self.root))
         backup = self._backup(path)
@@ -76,6 +119,13 @@ class FileHistory:
         self.save()
 
     def rewind(self, index: int, *, restore_files: bool = True) -> tuple[list[str], list[Message]]:
+        with path_lock(self.root), self._lock, ExitStack() as locks:
+            if restore_files:
+                for name in sorted(self.snapshots[index].backups):
+                    locks.enter_context(file_lock(self._path(name)))
+            return self._rewind(index, restore_files=restore_files)
+
+    def _rewind(self, index, *, restore_files):
         snapshot = self.snapshots[index]
         messages = [_message_from_dict(d) for d in snapshot.messages]
         changes = []
@@ -91,7 +141,10 @@ class FileHistory:
                     backup = self.directory / backup_name
                     if not backup.resolve().is_relative_to(self.directory.resolve()):
                         raise ValueError("备份路径越界")
-                    content = backup.read_bytes()
+                    with backup.open("rb") as source:
+                        content = source.read(MAX_EDIT_BYTES + 1)
+                    if hashlib.sha256(content).hexdigest() + ".bak" != backup_name:
+                        raise ValueError("检查点文件备份校验失败，未恢复任何文件")
                 prepared.append((path, content))
             for path, content in prepared:
                 if content is None:
@@ -113,4 +166,14 @@ class FileHistory:
         return changes, messages
 
     def save(self) -> None:
-        atomic_write(self.directory / "checkpoints.json", json.dumps({"tracked": self.tracked, "snapshots": [asdict(s) for s in self.snapshots]}, ensure_ascii=False))
+        with self._lock:
+            records = []
+            for snapshot in self.snapshots:
+                # Migrate legacy inline histories on the next successful save.
+                if snapshot._messages is not None:
+                    snapshot.message_ref = self.store.save(snapshot._messages)
+                    snapshot._messages = None
+                records.append({"label": snapshot.label, "message_ref": snapshot.message_ref,
+                                "backups": snapshot.backups})
+            atomic_write(self.directory / "checkpoints.json", json.dumps(
+                {"version": 2, "tracked": self.tracked, "snapshots": records}, ensure_ascii=False))

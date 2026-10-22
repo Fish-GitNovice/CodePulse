@@ -81,7 +81,8 @@ class TeamRuntime:
         agent = TeammateAgent(
             base.provider, registry, system_prompt=system, cwd=cwd, version=host.version,
             permission_engine=base.permission_engine, approval_upgrader=base.approval_upgrader,
-            hook_engine=host.hook_engine, max_turns=definition.max_turns or host.max_iterations,
+            hook_engine=host.hook_engine, max_turns=min(definition.max_turns or host.max_iterations, host.max_iterations),
+            file_history=base.file_history,
             allowed_tools=allowed, denied_tools=list(definition.disallowed_tools),
             dont_ask=definition.dont_ask, origin="team", team_context=TeamContext(team.name, member.name),
             notification_fn=lambda: self.manager.drain(team.name, member.name),
@@ -216,16 +217,16 @@ class TeamRuntime:
         if member.status == "stopped":
             raise ValueError("队员已经终止，请重新创建队员")
         bt = self.tasks.get(member.task_id)
-        if message_type == "plan_approval_response" and bt and bt.status is Status.RUNNING:
+        if message_type == "plan_approval_response" and bt and not bt.terminated:
             raise ValueError("队员仍在生成计划")
-        if bt and bt.status is Status.RUNNING:
+        if bt and not bt.terminated:
             return  # next loop iteration reads the mailbox
         if member.plan_mode_required and message_type != "plan_approval_response":
             return
         if message_type == "plan_approval_response":
             if not member.plan_mode_required:
                 raise ValueError("队员没有待审批的计划")
-            if bt and bt.status is Status.RUNNING:
+            if bt and not bt.terminated:
                 raise ValueError("队员仍在生成计划")
             member.plan_mode_required = not payload["approve"]
         if bt is None:

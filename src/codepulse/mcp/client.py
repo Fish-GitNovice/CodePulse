@@ -17,6 +17,8 @@ from ..config import MCPServerConfig
 from ..tool.base import Result, truncate
 
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+MAX_TOOL_PAGES = 128
+MAX_DISCOVERED_TOOLS = 10000
 
 
 class MCPError(RuntimeError):
@@ -139,25 +141,38 @@ class _HTTPTransport(_Transport):
             request = URLRequest(self.config.url, data=_json_line(payload), headers=headers, method="POST")
             try:
                 with urlopen(request, timeout=30) as response:
-                    raw = response.read(MAX_RESPONSE_BYTES + 1)
                     content_type = response.headers.get("Content-Type", "")
                     session_id = response.headers.get("Mcp-Session-Id")
+                    if session_id:
+                        self.session_id = session_id
+                    if "id" not in payload:
+                        return {}  # HTTP notifications are acknowledged with 202.
+                    if "text/event-stream" in content_type:
+                        # Stop at our event rather than waiting for SSE EOF.
+                        total, data = 0, []
+                        while True:
+                            line = response.readline(MAX_RESPONSE_BYTES + 1)
+                            total += len(line)
+                            if total > MAX_RESPONSE_BYTES:
+                                raise MCPError(f"HTTP response exceeds {MAX_RESPONSE_BYTES} bytes")
+                            if not line:
+                                break
+                            if line.startswith(b"data:"):
+                                data.append(line[5:].strip())
+                            if not line.strip() and data:
+                                try:
+                                    value = json.loads(b"\n".join(data))
+                                except (UnicodeDecodeError, json.JSONDecodeError):
+                                    value = None
+                                data = []
+                                if isinstance(value, dict) and value.get("id") == payload["id"]:
+                                    return value
+                        raise MCPError("HTTP stream contained no matching JSON-RPC response")
+                    raw = response.read(MAX_RESPONSE_BYTES + 1)
             except (HTTPError, URLError, TimeoutError, OSError) as exc:
                 raise MCPError(f"HTTP request failed: {exc}") from exc
-            if session_id:
-                self.session_id = session_id
             if len(raw) > MAX_RESPONSE_BYTES:
                 raise MCPError(f"HTTP response exceeds {MAX_RESPONSE_BYTES} bytes")
-            if "text/event-stream" in content_type:
-                for line in raw.decode("utf-8", errors="replace").splitlines():
-                    if line.startswith("data:"):
-                        try:
-                            value = json.loads(line[5:].strip())
-                        except json.JSONDecodeError:
-                            continue
-                        if isinstance(value, dict) and value.get("id") == payload.get("id"):
-                            return value
-                raise MCPError("HTTP stream contained no matching JSON-RPC response")
             try:
                 value = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -206,10 +221,25 @@ class MCPClient:
         if isinstance(self.transport, _StdioTransport):
             await self.transport.start()
         await self._request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "codepulse", "version": "0.1.0"}})
-        if isinstance(self.transport, _StdioTransport):
-            await self._notify("notifications/initialized", {})
-        result = await self._request("tools/list", {})
-        raw_tools = (result.get("result") or {}).get("tools", [])
+        await self._notify("notifications/initialized", {})
+        raw_tools, cursors, params = [], set(), {}
+        for _ in range(MAX_TOOL_PAGES):
+            response = await self._request("tools/list", params)
+            result = response.get("result") or {}
+            if not isinstance(result, dict) or not isinstance(result.get("tools", []), list):
+                raise MCPError("tools/list returned an invalid result")
+            raw_tools.extend(result.get("tools", []))
+            if len(raw_tools) > MAX_DISCOVERED_TOOLS:
+                raise MCPError("MCP tool discovery exceeded the tool limit")
+            cursor = result.get("nextCursor")
+            if cursor is None:
+                break
+            if not isinstance(cursor, str) or not cursor or cursor in cursors:
+                raise MCPError("MCP tools/list returned an invalid or repeated cursor")
+            cursors.add(cursor)
+            params = {"cursor": cursor}
+        else:
+            raise MCPError("MCP tool discovery exceeded the page limit")
         parsed: list[MCPToolInfo] = []
         for raw in raw_tools if isinstance(raw_tools, list) else []:
             if not isinstance(raw, dict) or not isinstance(raw.get("name"), str):
@@ -235,12 +265,12 @@ class MCPClient:
             await self.transport_process_write_notification(method, params)
 
     async def transport_process_write_notification(self, method: str, params: dict[str, Any]) -> None:
-        # Notifications are required only by stdio. HTTP
-        # servers receive the normal initialize/call sequence without it.
         transport = self.transport
         if isinstance(transport, _StdioTransport) and transport.process and transport.process.stdin:
             transport.process.stdin.write(_json_line({"jsonrpc": "2.0", "method": method, "params": params}))
             await transport.process.stdin.drain()
+        elif transport is not None:
+            await transport.request({"jsonrpc": "2.0", "method": method, "params": params})
 
     async def _request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if self.transport is None:

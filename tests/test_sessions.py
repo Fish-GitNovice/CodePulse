@@ -23,7 +23,7 @@ def _make_conversation() -> Conversation:
     c.add_user("帮我看看这个仓库")
     c.add_assistant(
         "我先读一下文件",
-        tool_uses=[ToolUseBlock("tu_1", "read_file", {"path": "README.md"}, '{"path": "README.md"}')],
+        tool_uses=[ToolUseBlock("tu_1", "read", {"path": "README.md"}, '{"path": "README.md"}')],
         thinking_blocks=[ThinkingBlock(thinking="需要先看结构", signature="sig-abc")],
     )
     c.add_tool_result("tu_1", "# CodePulse", is_error=False)
@@ -110,7 +110,7 @@ def test_streamed_listing_matches_full_load_after_replacements_and_tool_chains(t
         {"type": "compact", "ts": 3, "model": "latest", "messages": [
             {"role": "user", "content": "压缩摘要"},
             {"role": "assistant", "content": "", "tool_uses": [
-                {"tool_use_id": "call-1", "name": "read_file", "input": {}},
+                {"tool_use_id": "call-1", "name": "read", "input": {}},
             ]},
         ]},
         {"role": "user", "content": "", "tool_results": [

@@ -82,7 +82,7 @@ feed(Event(text=intro))
 feed(Event(tool=ToolEvent('team', 'TeamCreate', {'name': 'review', 'backend': 'in-process'}, Phase.START)))
 feed(Event(tool=ToolEvent('team', 'TeamCreate', {}, Phase.END, Result('{"name":"review","members":[{"name":"lead","status":"idle"}]}', False))))
 feed(Event(thinking='检查目录与关键配置，再整理需要关注的项目。'))
-feed(Event(tool=ToolEvent('read', 'read_file', {'path': 'README.md'}, Phase.END, Result('项目说明文档。', False))))
+feed(Event(tool=ToolEvent('read', 'read', {'path': 'README.md'}, Phase.END, Result('项目说明文档。', False))))
 window.messages.put(TaskNotice('task-demo', 'team:review:inspector'))
 drain()
 window._turn_stage = '正在整理检查结果'

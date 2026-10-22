@@ -732,6 +732,7 @@ class CodePulseApp(SessionHost, App):
             version=self.version,
             cwd=self.cwd,
             system_prompt=self.agent_system_prompt(),
+            file_history=self.file_history,
             max_iterations=self.preferences.max_iterations,
             provider_factory=self._provider_for_model,
         )
@@ -1160,7 +1161,7 @@ class CodePulseApp(SessionHost, App):
 
         # ① 历史先落账（失忆实验注释的就是 app.py 里的 add_assistant，
         #    这两行是一对：user 进、assistant 回，缺一不可）
-        self.session_controller.submit_user(text, checkpoint_text=visible_text)
+        self.session_controller.submit_user(text, checkpoint_text=visible_text, defer_checkpoint=True)
         log.write(user_block(visible_text))
         # ② 开新一轮的临时状态
         self.cur_reply = ""
@@ -1527,6 +1528,8 @@ class CodePulseApp(SessionHost, App):
             # 运行期取模块级 new_provider：测试 monkeypatch 的是 codepulse.tui.app 的名字。
             provider_factory=new_provider,
             ready=lambda: self.provider is not None,
+            file_history=lambda: self.file_history,
+            make_checkpoint=lambda label: self.session_controller.checkpoint(label),
         )
         expected = set(self.skills_catalog.names())
         registered = set(register_skills_as_commands(self.cmd_registry, self.skill_summaries(), self.skill_executor))

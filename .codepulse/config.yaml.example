@@ -25,6 +25,15 @@ providers:
   # - use: ollama
   #   model: qwen2.5-coder:7b
 
+  # 图片生成也在同一个模型列表中定义（需要服务支持 /images/generations）。
+  # 桌面设置中可直接给已有提供商添加生图模型，复用地址与密钥。
+  # - name: image-model
+  #   protocol: openai-compat
+  #   base_url: https://api.example.com/v1
+  #   api_key: "${IMAGE_API_KEY}"
+  #   model: your-image-model-id
+  #   purpose: image
+
 # ─────────────────────────────────────────────────────────────
 # 写法二：完全自定义（中转站 / 私有端点 / 目录没收录的服务）
 #   protocol 三选一：
@@ -57,16 +66,13 @@ providers:
   #
   #   自动压缩在窗口减去 33000 tokens 时触发；小窗口提前到窗口的一半。
 
-# 图片生成独立于聊天模型，桌面「设置 → 模型 → 图片服务接入」也可自动保存此配置。
-# 需要支持 POST /images/generations 的 Images API；聊天兼容地址不一定支持生图。
-# 填写服务文档中的生图模型 ID 与独立密钥后自动可用；一次生成一张，可能产生费用。
-image_generation:
-  base_url: https://api.openai.com/v1
-  api_key: "${IMAGE_API_KEY}"
-  model: ""                         # 填写你有权限使用的生图模型 ID
-  size: 1024x1024                    # 按服务支持填写，亦可 auto
-  quality: ""                        # 留空使用服务默认值
-  timeout: 180                       # 10–600 秒，失败不会自动重试
+# 多个生图模型可指定默认项；只有一个时自动使用。
+# image_generation:
+#   provider: image-model            # 引用上面的 name
+#   size: 1024x1024                   # 按服务支持填写，亦可 auto
+#   quality: ""                       # 留空使用服务默认值
+#   timeout: 180                      # 10–600 秒，失败不会自动重试
+# 旧版在 image_generation 中直接配置 base_url/api_key/model 的写法仍兼容。
 
 # 跨会话上下文：项目根/CODEPULSE.md、项目 .codepulse/CODEPULSE.md、用户 ~/.codepulse/CODEPULSE.md
 # 按项目到用户的优先级加载；.codepulse/sessions/ 保存 JSONL 会话，memory/ 保存自动笔记索引。

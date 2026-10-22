@@ -41,12 +41,12 @@ def write_skill(root: Path, name="demo", description="demo description", body="b
 
 
 def test_parser_supports_required_shape_aliases_and_rejects_missing_file(tmp_path):
-    directory = write_skill(tmp_path, allowedTools=["read_file"], context="recent", mode="fork")
+    directory = write_skill(tmp_path, allowedTools=["read"], context="recent", mode="fork")
     (directory / "tool.json").write_text(json.dumps({"tools": [{
         "name": "inspect", "description": "inspect", "input_schema": {"type": "object"}, "command": ["python", "inspect.py"]
     }]}), encoding="utf-8")
     skill = parse_skill_dir(directory, SkillSource.PROJECT)
-    assert skill.meta.allowed_tools == ["read_file"]
+    assert skill.meta.allowed_tools == ["read"]
     assert skill.meta.fork_context == "recent" and skill.meta.is_fork()
     assert skill.tool_specs[0].base_dir == directory.resolve()
     assert skill.source is SkillSource.PROJECT
@@ -101,9 +101,9 @@ def test_catalog_validation_and_prompt_adapters(tmp_path):
     ("hello", "", "hello"),
 ])
 def test_render_body_replaces_or_appends_arguments(body, args, expected):
-    skill = Skill(SkillMeta("demo", "demo", allowed_tools=["read_file"]), body, ".", SkillSource.PROJECT)
+    skill = Skill(SkillMeta("demo", "demo", allowed_tools=["read"]), body, ".", SkillSource.PROJECT)
     rendered = render_body(skill, args)
-    assert expected in rendered and "read_file" in rendered
+    assert expected in rendered and "read" in rendered
 
 
 def test_skill_commands_bind_each_skill_and_protect_builtins():

@@ -90,7 +90,7 @@ def test_cancellation_stops_active_weather_request(monkeypatch,tmp_path):
 
 
 def test_existing_network_preferences_add_weather_once():
-    tools=['read_file','web_search','web_fetch']
+    tools=['read','web_search','web_fetch']
     migrated=preferences_from_mapping({'enabled_tools':tools,'network_tools_version':1},1)
     assert 'get_weather' in migrated.enabled_tools
     disabled=preferences_from_mapping({'enabled_tools':tools,'network_tools_version':2},1)

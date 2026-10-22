@@ -187,7 +187,7 @@ def test_project_switch_closes_old_draft_without_saving_it(window, tmp_path):
     other.mkdir()
     path = desktop_panels.preferences_path(other)
     save_preferences(path, Preferences(theme=theme.SYSTEM, chat_font_family="Noto Sans SC",
-                                       enabled_tools=("read_file",)))
+                                       enabled_tools=("read",)))
     before = path.read_bytes()
     page = choose_theme(window, theme.DARK)
     page.findChild(FontSizeChoice, "appearance_chat_font_size").setValue(19)

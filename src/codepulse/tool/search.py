@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -15,8 +16,10 @@ from .base import BaseTool, MAX_CONTENT, MAX_RESULTS, Result, schema
 from ..hook.executor import _spawn_protected
 from ..permission.sandbox import PathSandbox
 
-IGNORED_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__"}
+IGNORED_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".codepulse",
+                ".pytest_cache", ".ruff_cache", ".mypy_cache", ".tox", ".next"}
 MAX_SCAN_FILES = 10000
+MAX_PATH_LIST_BYTES = 4 * 1024 * 1024
 
 
 def matches(path: str, pattern: str) -> bool:
@@ -38,9 +41,33 @@ def iter_files(root: Path):
         return
     if not root.is_dir():
         raise FileNotFoundError(f"搜索路径不存在：{root}")
+    sandbox = PathSandbox(root)
+    # Git applies nested ignore files, negations and .git/info/exclude itself.
+    # Spooling bounds Python memory and keeps directory traversal out of the UI.
+    try:
+        with tempfile.TemporaryFile() as output:
+            options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+            result = subprocess.run(["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."],
+                                    stdout=output, stderr=subprocess.DEVNULL, timeout=5, **options)
+            if result.returncode == 0:
+                output.seek(0)
+                raw = output.read(MAX_PATH_LIST_BYTES + 1)
+                if len(raw) > MAX_PATH_LIST_BYTES:
+                    raise ValueError("Git 文件清单超过 4 MiB，请缩小搜索目录")
+                seen = set()
+                for item in raw.split(b"\0"):
+                    if not item or item in seen:
+                        continue
+                    seen.add(item)
+                    relative = Path(os.fsdecode(item))
+                    candidate = root / relative
+                    if not any(part in IGNORED_DIRS for part in relative.parts) and sandbox.contains(candidate) and candidate.is_file():
+                        yield candidate
+                return
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass  # Plain directories and machines without Git retain bounded walking.
     def fail(error):
         raise error
-    sandbox = PathSandbox(root)
     for directory, dirs, files in os.walk(root, onerror=fail, followlinks=False):
         dirs[:] = sorted(name for name in dirs if name not in IGNORED_DIRS and sandbox.contains(Path(directory) / name))
         for name in sorted(files):
@@ -50,18 +77,21 @@ def iter_files(root: Path):
 
 
 class Glob(BaseTool):
-    name = "glob"
+    name = "find"
     read_only = True
-    description = "按 glob 模式查找文件（如 **/*.py）。默认从工作目录搜索，最多返回 100 项；跳过 .git、.venv、node_modules 等依赖目录。"
+    description = "按 glob 模式查找文件（如 **/*.py），最多返回 100 项。Git 项目遵循忽略规则；跳过依赖、缓存和 CodePulse 运行目录。"
     parameters = schema(["pattern"], pattern="相对于搜索根目录的 glob 模式", path="可选搜索目录，默认为当前工作目录")
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         root = self.path(args.get("path", "."))
+        return await asyncio.to_thread(self._search, root, args["pattern"])
+
+    def _search(self, root, pattern):
         results = []
         clipped = False
         for count, file in enumerate(iter_files(root), 1):
             relative = file.relative_to(root).as_posix() if root.is_dir() else file.name
-            if matches(relative, args["pattern"]):
+            if matches(relative, pattern):
                 if len(results) == MAX_RESULTS:
                     clipped = True
                     break
@@ -69,16 +99,14 @@ class Glob(BaseTool):
             if count >= MAX_SCAN_FILES:
                 clipped = True
                 break
-            if count % 64 == 0:
-                await asyncio.sleep(0)
         results.sort()
         return Result(("\n".join(results) or "未找到匹配文件") + ("\n[truncated: 文件数量或扫描上限]" if clipped else ""))
 
 
 class Grep(BaseTool):
-    name = "grep"
+    name = "search"
     read_only = True
-    description = "用 Python 正则表达式搜索 UTF-8 文本内容，返回 文件:行号:内容。可选 path 范围、glob 文件过滤。最多 100 条，每文件扫描前 256 KiB；跳过二进制与依赖目录。"
+    description = "用 Python 正则搜索文本，返回 文件:行号:内容。可选 path、glob 过滤。最多 100 条，每文件扫描前 256 KiB；Git 项目遵循忽略规则，跳过二进制、依赖和运行目录。"
     parameters = schema(["pattern"], pattern="Python 正则表达式", path="可选文件或目录，默认工作目录", glob="可选文件名过滤，如 **/*.py")
 
     async def _execute(self, args: dict[str, Any]) -> Result:

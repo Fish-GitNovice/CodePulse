@@ -19,14 +19,17 @@ import yaml
 from .matcher import Matcher, compile_matcher, matcher_any
 
 
-_COMMAND_TOOLS = {"bash", "glob", "grep"}
+_COMMAND_TOOLS = {"run", "find", "search"}
 
+# 工具改过名（read_file→read、bash→run、glob→find、grep→search）。旧名保留成别名：
+# 用户配置里写的老规则、历史会话里的工具名都不能因为改名而失效。
 _TOOL_ALIASES = {
-    "bash": "bash", "shell": "bash", "command": "bash",
-    "read": "read_file", "readfile": "read_file", "read_file": "read_file",
-    "write": "write_file", "writefile": "write_file", "write_file": "write_file",
-    "edit": "edit_file", "editfile": "edit_file", "edit_file": "edit_file",
-    "glob": "glob", "grep": "grep",
+    "run": "run", "bash": "run", "shell": "run", "command": "run",
+    "read": "read", "readfile": "read", "read_file": "read",
+    "write": "write", "writefile": "write", "write_file": "write",
+    "edit": "edit", "editfile": "edit", "edit_file": "edit",
+    "find": "find", "glob": "find",
+    "search": "search", "grep": "search",
 }
 
 
@@ -145,7 +148,7 @@ class RuleSet:
     def _matches_rule(self, rule: Rule, tool: str, value: str) -> bool:
         if rule.tool != "*" and not fnmatch.fnmatchcase(tool, rule.tool):
             return False
-        if tool in {"read_file", "read_image", "write_file", "edit_file", "generate_image"}:
+        if tool in {"read", "read_image", "write", "edit", "generate_image"}:
             candidate = Path(value).expanduser()
             if not candidate.is_absolute():
                 candidate = self.cwd / candidate

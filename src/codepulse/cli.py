@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 from . import __version__
 from .config import ConfigError, load_effective, load_mcp_servers
@@ -94,7 +95,7 @@ def main() -> None:
         # 角色目录与后台任务管理器由界面持有：Agent 工具与 4 个任务工具在
         # CodePulseApp 构造时注册，parent 回调因此能读到当时的主 Agent 基础设施。
         subagent_catalog=load_catalog(root),
-        task_mgr=TaskManager(),
+        task_mgr=TaskManager(storage_dir=Path(root) / '.codepulse' / 'tasks' / 'terminal'),
         subagent_background=cfg.effective_enable_subagent_background(),
         worktree_mgr=_load_worktrees(root),
         team_mgr=TeamManager(root),

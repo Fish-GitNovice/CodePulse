@@ -61,7 +61,7 @@ def _decode(buffer: bytearray) -> str:
 
 
 class Bash(BaseTool):
-    name = "bash"
+    name = "run"
     description = (
         "在当前工作目录执行系统 shell 命令。Windows 使用 cmd.exe，非 Windows 使用 /bin/sh。"
         f"默认最长 {int(DEFAULT_BASH_TIMEOUT)} 秒，可用 timeout 参数申请更长时间（上限 {int(MAX_BASH_TIMEOUT)} 秒）；"

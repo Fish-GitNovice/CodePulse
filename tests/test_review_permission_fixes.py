@@ -2,7 +2,7 @@
 
 - P2-10：权限引擎与工具层必须共用同一个 PathSandbox 实例，否则规则里的
   additionalDirectories 只对引擎生效，工具层仍按项目根判定。
-- P2-11：glob / grep 的"永久允许"原先存成 pattern 规则，而项目外路径检查排在
+- P2-11：find / search 的"永久允许"原先存成 pattern 规则，而项目外路径检查排在
   规则放行之前 —— 规则永远轮不到生效，用户点了"永久允许"下次照样弹窗。
 - P3-31：黑名单先把所有引号删掉再匹配，`echo "rm -rf /"` 这类纯文本命令被硬拒，
   而硬拒按设计不可绕过。
@@ -49,7 +49,7 @@ def test_additional_directories_are_visible_to_both_layers(tmp_path):
 
     assert registry.sandbox.contains(trusted / "note.txt")
     assert engine.sandbox is registry.sandbox
-    assert engine.check("read_file", {"path": str(trusted / "note.txt")}).allowed
+    assert engine.check("read", {"path": str(trusted / "note.txt")}).allowed
 
 
 def test_engine_without_registry_still_gets_its_own_sandbox(tmp_path):
@@ -58,7 +58,7 @@ def test_engine_without_registry_still_gets_its_own_sandbox(tmp_path):
     assert engine.sandbox.contains(tmp_path / "a.txt")
 
 
-# ── P2-11 glob / grep 的"永久允许"必须真的生效 ──────────────────
+# ── P2-11 find / search 的"永久允许"必须真的生效 ──────────────────
 
 def _project(tmp_path):
     project = tmp_path / "project"
@@ -73,17 +73,17 @@ def test_allow_always_for_outside_search_trusts_the_directory(tmp_path):
     engine = PermissionEngine(project)
     args = {"pattern": "*.log", "path": str(outside)}
 
-    before = engine.check("glob", args)
+    before = engine.check("find", args)
     assert before.effect == "ask" and before.code == "path_outside_project"
 
-    engine.allow_always("glob", args)
+    engine.allow_always("find", args)
 
-    after = engine.check("glob", args)
+    after = engine.check("find", args)
     assert after.allowed and after.code == "read_only"
     # 持久化的应是受信任目录，而不是一条永远排不上队的 pattern 规则。
     persisted = (project / ".codepulse" / "permissions.local.yaml").read_text(encoding="utf-8")
     assert "additionalDirectories" in persisted
-    assert "glob(" not in persisted
+    assert "find(" not in persisted
 
 
 def test_allow_always_for_outside_grep_trusts_the_file_parent(tmp_path):
@@ -95,22 +95,22 @@ def test_allow_always_for_outside_grep_trusts_the_file_parent(tmp_path):
     engine = PermissionEngine(project)
     args = {"pattern": "rm", "path": str(target)}
 
-    assert engine.check("grep", args).effect == "ask"
-    engine.allow_always("grep", args)
+    assert engine.check("search", args).effect == "ask"
+    engine.allow_always("search", args)
 
-    assert engine.check("grep", args).allowed
+    assert engine.check("search", args).allowed
     # 受信任的是目录：同目录下另一个文件也不必再弹窗。
-    assert engine.check("grep", {"pattern": "rm", "path": str(outside / "other.txt")}).allowed
+    assert engine.check("search", {"pattern": "rm", "path": str(outside / "other.txt")}).allowed
 
 
 def test_allow_always_for_inside_search_keeps_the_pattern_rule(tmp_path):
     """项目内搜索本来就不弹窗，保持原有持久化形态，不要多写受信任目录。"""
     project = _project(tmp_path)
     engine = PermissionEngine(project)
-    engine.allow_always("glob", {"pattern": "*.log", "path": "."})
+    engine.allow_always("find", {"pattern": "*.log", "path": "."})
 
     persisted = (project / ".codepulse" / "permissions.local.yaml").read_text(encoding="utf-8")
-    assert "glob(" in persisted
+    assert "find(" in persisted
     assert "additionalDirectories" not in persisted
 
 
@@ -123,12 +123,12 @@ def test_allow_always_for_outside_write_still_uses_an_exact_path_rule(tmp_path):
     target = outside / "note.txt"
     args = {"path": str(target), "content": "x"}
 
-    assert engine.check("write_file", args).effect == "ask"
-    engine.allow_always("write_file", args)
+    assert engine.check("write", args).effect == "ask"
+    engine.allow_always("write", args)
 
-    assert engine.check("write_file", args).allowed
+    assert engine.check("write", args).allowed
     persisted = (project / ".codepulse" / "permissions.local.yaml").read_text(encoding="utf-8")
-    assert "write_file(" in persisted
+    assert "write(" in persisted
     assert "additionalDirectories" not in persisted
 
 
@@ -136,16 +136,16 @@ def test_legacy_flat_rule_file_upgrades_without_losing_rules(tmp_path):
     """旧格式（裸 rules 列表）在追加 additionalDirectories 时不能丢掉已有规则。"""
     project = _project(tmp_path)
     local = project / ".codepulse" / "permissions.local.yaml"
-    local.write_text("- rule: bash(ls)\n  effect: allow\n", encoding="utf-8")
+    local.write_text("- rule: run(ls)\n  effect: allow\n", encoding="utf-8")
     outside = tmp_path / "outside"
     outside.mkdir()
 
     engine = PermissionEngine(project)
-    engine.allow_always("glob", {"pattern": "*", "path": str(outside)})
+    engine.allow_always("find", {"pattern": "*", "path": str(outside)})
 
     text = local.read_text(encoding="utf-8")
-    assert "bash(ls)" in text and "additionalDirectories" in text
-    assert engine.check("bash", {"command": "ls"}).allowed
+    assert "run(ls)" in text and "additionalDirectories" in text
+    assert engine.check("run", {"command": "ls"}).allowed
 
 
 # ── P3-31 黑名单：纯文本命令不该被硬拒 ──────────────────────────

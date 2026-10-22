@@ -148,7 +148,7 @@ def test_failed_auto_summary_is_not_repeated_in_each_tool_iteration(tmp_path):
                 raise RuntimeError("summary unavailable")
             self.replies += 1
             if self.replies == 1:
-                yield ToolCallComplete("read", "read_file", {"path": "file.txt"})
+                yield ToolCallComplete("read", "read", {"path": "file.txt"})
             else:
                 yield TextDelta("finished")
             yield StreamEnd(stop_reason="tool_calls" if self.replies == 1 else "end_turn",

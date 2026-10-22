@@ -43,7 +43,7 @@ def _conversation() -> Conversation:
     c.add_user("第一条问题")
     c.add_assistant(
         "先看下文件",
-        tool_uses=[ToolUseBlock("tu_1", "read_file", {"path": "a.py"}, '{"path": "a.py"}')],
+        tool_uses=[ToolUseBlock("tu_1", "read", {"path": "a.py"}, '{"path": "a.py"}')],
         thinking_blocks=[ThinkingBlock(thinking="想", signature="sig")],
     )
     c.add_tool_result("tu_1", "文件内容", is_error=False)
@@ -242,7 +242,7 @@ def test_incremental_replay_matches_a_cold_rebuild_on_tricky_archives(tmp_path, 
         ]},
         {"role": "user", "content": "后续问题", "ts": 2},
         {"role": "assistant", "content": "", "ts": 3, "tool_uses": [
-            {"tool_use_id": "call-1", "name": "read_file", "input": {}},
+            {"tool_use_id": "call-1", "name": "read", "input": {}},
         ]},
         {"role": "user", "content": "", "ts": 4, "tool_results": [
             {"tool_use_id": "call-1", "content": "结果"},
@@ -255,7 +255,7 @@ def test_incremental_replay_matches_a_cold_rebuild_on_tricky_archives(tmp_path, 
         {"type": "compact", "ts": 7, "model": "m2", "messages": [
             {"role": "user", "content": "压缩摘要"},
             {"role": "assistant", "content": "", "tool_uses": [
-                {"tool_use_id": "call-2", "name": "read_file", "input": {}},
+                {"tool_use_id": "call-2", "name": "read", "input": {}},
             ]},
         ]},
         {"role": "user", "content": "", "ts": 8, "tool_results": [
@@ -273,12 +273,12 @@ def test_incremental_replay_matches_a_cold_rebuild_on_tricky_archives(tmp_path, 
     _write_rows(archive, [
         {"role": "user", "content": "追加问题", "ts": 10},
         {"role": "assistant", "content": "", "ts": 11, "tool_uses": [
-            {"tool_use_id": "call-3", "name": "read_file", "input": {}},
+            {"tool_use_id": "call-3", "name": "read", "input": {}},
         ]},
         {"type": "snapshot", "title": "追加快照", "ts": 12, "messages": [
             {"role": "user", "content": "新视角"},
             {"role": "assistant", "content": "", "tool_uses": [
-                {"tool_use_id": "call-4", "name": "read_file", "input": {}},
+                {"tool_use_id": "call-4", "name": "read", "input": {}},
             ]},
         ]},
         "坏行2",

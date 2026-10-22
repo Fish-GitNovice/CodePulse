@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from contextlib import contextmanager
 
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QPen
 
 from .desktop_typography import DARK_ERROR, DARK_INK, DARK_MUTED, LIGHT_ERROR, LIGHT_INK, LIGHT_MUTED
 
@@ -28,8 +28,9 @@ DEFAULT_THEME = LIGHT
 DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'page_veil': '#f6f7f9',
            'topbar': '#ffffff',
-           'sidebar': '#f5f5f5',
-           'sidebar_veil': '#f5f5f5',
+           'sidebar': '#f9fbfd',
+           'sidebar_veil': '#f9fbfd',
+           'sidebar_border': '#dde3e7',
            'canvas': '#ffffff',
            'canvas_veil': '#ffffff',
            'sheet': '#ffffff',
@@ -37,9 +38,9 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'field': '#f5f7f9',
            'hover': '#f0f2f5',
            'selected': '#e9ecf0',
-           'border': '#e5e7eb',
-           'border_strong': '#d1d5db',
-           'hairline': '#edf0f3',
+           'border': '#e3e8ed',
+           'border_strong': '#cdd6df',
+           'hairline': '#edf1f5',
            'ink': '#111827',
            'ink_soft': '#4b5563',
            'muted': '#6b7280',
@@ -56,7 +57,7 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'danger_soft': '#fceff0',
            'focus': '#737373',
            'code_bg': '#ffffff',
-           'code_border': '#e5e7eb',
+           'code_border': '#e3e8ed',
            'code_ink': '#111827',
            'inline_code': '#3046d3',
            'shadow': '#000000',
@@ -73,6 +74,7 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
           'topbar': '#16181d',
           'sidebar': '#111317',
           'sidebar_veil': '#111317',
+          'sidebar_border': '#2b3038',
           'canvas': '#16181d',
           'canvas_veil': '#16181d',
           'sheet': '#1e2028',
@@ -80,9 +82,9 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
           'field': '#22252e',
           'hover': '#24272f',
           'selected': '#2c303a',
-          'border': '#262934',
-          'border_strong': '#343846',
-          'hairline': '#232630',
+          'border': '#2b3038',
+          'border_strong': '#3a424c',
+          'hairline': '#23282f',
           'ink': '#f3f4f6',
           'ink_soft': '#b0b7c3',
           'muted': '#949cab',
@@ -99,7 +101,7 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
           'danger_soft': '#38252b',
           'focus': '#a3a3a3',
           'code_bg': '#0d0f13',
-          'code_border': '#262934',
+          'code_border': '#2b3038',
           'code_ink': '#e5e7eb',
           'inline_code': '#8aabff',
           'shadow': '#000000',
@@ -127,6 +129,18 @@ def token(name: str, fallback: str = "") -> str:
 
 def token_color(name: str, fallback: str = "#000000") -> QColor:
     return QColor(token(name, fallback))
+
+
+def border_pen(name: str = "border") -> QPen:
+    """A shared, one-physical-pixel outline for desktop surfaces."""
+    return outline_pen(token_color(name))
+
+
+def outline_pen(color: QColor | str) -> QPen:
+    """Keep decorative strokes thin without changing icon or focus metrics."""
+    pen = QPen(QColor(color), 1.0)
+    pen.setCosmetic(True)
+    return pen
 
 # 深色档的显式覆盖：键 = 浅色档的字面量 (r,g,b,a)，值 = 深色档取值。
 # 只放"结构色"——面板底、输入条、玻璃体与描边、边框；其余交给规则回退。
@@ -689,5 +703,5 @@ __all__ = [
     "DARK", "DEFAULT_THEME", "DESIGN_TOKENS", "LIGHT", "LIGHT_ISLAND_PROPERTY",
     "SYSTEM", "THEME_CHOICES", "accent", "color", "css", "current", "is_dark",
     "make_light_island", "refresh_widgets", "resolve", "set_theme", "style_widget",
-    "system_scheme_changed", "token", "token_color", "tokens",
+    "system_scheme_changed", "token", "token_color", "tokens", "border_pen", "outline_pen",
 ]

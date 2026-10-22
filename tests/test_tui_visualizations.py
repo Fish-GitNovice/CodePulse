@@ -67,7 +67,7 @@ def test_edit_tool_records_delta_and_turn_summary_is_written(tmp_path, monkeypat
         async with app.run_test(size=(90, 30)) as pilot:
             await pilot.pause()
             tool = ToolEvent(
-                tool_id="t1", name="edit_file",
+                tool_id="t1", name="edit",
                 arguments={"path": "src/a.py", "old_string": "x", "new_string": "x\ny\nz"},
                 phase=Phase.END,
                 result=Result(content="ok", is_error=False, code="ok"),
@@ -97,7 +97,7 @@ def test_non_edit_tool_has_no_line_delta(tmp_path, monkeypatch):
         async with app.run_test(size=(90, 30)) as pilot:
             await pilot.pause()
             tool = ToolEvent(
-                tool_id="t2", name="read_file", arguments={"path": "src/a.py"},
+                tool_id="t2", name="read", arguments={"path": "src/a.py"},
                 phase=Phase.END, result=Result(content="ok", is_error=False, code="ok"),
             )
             app.finish_tool(tool)
@@ -119,7 +119,7 @@ def test_failed_edit_is_not_counted_as_edited(tmp_path, monkeypatch):
         async with app.run_test(size=(90, 30)) as pilot:
             await pilot.pause()
             tool = ToolEvent(
-                tool_id="t3", name="edit_file",
+                tool_id="t3", name="edit",
                 arguments={"path": "src/a.py", "old_string": "x", "new_string": "x\ny"},
                 phase=Phase.END,
                 result=Result(content="not found", is_error=True, code="not_found"),
@@ -144,7 +144,7 @@ def test_failed_edit_is_not_counted_as_edited(tmp_path, monkeypatch):
         async with app.run_test(size=(90, 30)) as pilot:
             await pilot.pause()
             tool = ToolEvent(
-                tool_id="t3", name="edit_file",
+                tool_id="t3", name="edit",
                 arguments={"path": "src/a.py", "old_string": "x", "new_string": "x\ny"},
                 phase=Phase.END,
                 result=Result(content="not found", is_error=True, code="not_found"),

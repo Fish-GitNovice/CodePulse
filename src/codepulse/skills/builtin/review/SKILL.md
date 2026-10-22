@@ -1,7 +1,7 @@
 ---
 name: review
 description: 在隔离上下文中客观审查代码变更
-allowed_tools: [read_file, grep, glob, bash]
+allowed_tools: [read, search, find, run]
 mode: fork
 fork_context: none
 ---
@@ -12,7 +12,7 @@ fork_context: none
 
 ## 步骤
 
-1. 运行 `git diff` 与 `git diff --staged` 收集当前变更；变更涉及多个文件时先用 `glob`/`grep` 了解相关模块的结构。
+1. 运行 `git diff` 与 `git diff --staged` 收集当前变更；变更涉及多个文件时先用 `find`/`search` 了解相关模块的结构。
 2. 逐个文件阅读变更及其调用位置，按以下五个维度审查：
    - 逻辑正确性：边界条件、错误分支、并发与状态一致性
    - 安全性：注入、路径穿越、秘密泄露、危险命令

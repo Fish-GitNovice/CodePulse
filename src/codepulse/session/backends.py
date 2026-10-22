@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
+from ..sessions import current_client
 
 from ..agent.agent_tool import AgentTool
 from ..subagent import load_catalog
@@ -14,7 +16,7 @@ from .resources import ConnectionPool
 class ProjectBackend:
     def __init__(self, project, worktree_manager=None):
         self.catalog = load_catalog(project)
-        self.tasks = Manager()
+        self.tasks = Manager(storage_dir=Path(project) / '.codepulse' / 'tasks' / current_client())
         self.teams = TeamManager(project)
         self.host = None
         self._resources = []
@@ -39,7 +41,7 @@ class ProjectBackend:
         await self.connections.close()
 
     def background_active(self):
-        return (any(str(task.status) == "running" for task in self.tasks.list()) or
+        return (any(not task.terminated for task in self.tasks.list()) or
                 any(member.active for team in self.teams.list() for member in team.members.values()
                     if member.name != "lead"))
 

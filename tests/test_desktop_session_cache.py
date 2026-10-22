@@ -357,7 +357,7 @@ def test_evicted_tool_details_are_restored_through_real_sidebar_navigation(windo
     window.show_thinking = True
     conversation = Conversation()
     conversation.add_user("inspect the file")
-    conversation.add_assistant("reading", tool_uses=[ToolUseBlock("read-delta", "read_file", {"path": "note.txt"})])
+    conversation.add_assistant("reading", tool_uses=[ToolUseBlock("read-delta", "read", {"path": "note.txt"})])
     conversation.add_tool_result("read-delta", "saved tool output")
     conversation.add_assistant("done", thinking_blocks=[ThinkingBlock('检查完成。')])
     save_session(str(window.project), "delta", conversation, title="delta")

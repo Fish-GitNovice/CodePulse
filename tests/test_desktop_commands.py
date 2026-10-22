@@ -1,6 +1,7 @@
 """Slash commands, usage display, session search and prompt recall on the desktop."""
 from __future__ import annotations
 
+import asyncio
 import time
 from types import SimpleNamespace
 
@@ -403,21 +404,21 @@ def test_preferences_restore_model_and_permission(window):
         show_usage=False,
         max_iterations=7,
         show_elapsed=False,
-        enabled_tools=("read_file", "bash"),
+        enabled_tools=("read", "run"),
         permission_mode="acceptEdits",
     )
     window._restore_preferences()
     assert window.provider_index == 1
     assert window.permission_mode == "acceptEdits"
     assert window.permission_menu.currentData() == "acceptEdits"
-    assert window.max_iterations == 7
-    assert window.enabled_tools == {"read_file", "bash"}
+    assert window.max_iterations == 200
+    assert window.enabled_tools == {"read", "run"}
     assert window.show_usage is False
 
 
 def test_settings_loader_clamps_bad_values(tmp_path):
     from codepulse import desktop_panels
-    from codepulse.preferences import MAX_ITERATIONS_CEILING
+    from codepulse.runtime_policy import MAX_AGENT_ITERATIONS
 
     (tmp_path / ".codepulse").mkdir()
     (tmp_path / ".codepulse" / "settings.yaml").write_text(
@@ -427,35 +428,27 @@ def test_settings_loader_clamps_bad_values(tmp_path):
     preferences = desktop_panels.load_window_preferences(tmp_path, 2)
     assert preferences.provider_index == 0
     assert preferences.permission_mode == "default"
-    assert preferences.max_iterations == MAX_ITERATIONS_CEILING
+    assert preferences.max_iterations == MAX_AGENT_ITERATIONS
     assert preferences.enabled_tools == ()
 
 
-def test_legacy_default_iterations_are_raised_once(tmp_path):
-    """旧配置里存着的 25（旧默认）要抬到新默认值，而且只迁一次。"""
+def test_saved_execution_knobs_are_ignored_in_application_profile(tmp_path):
     from PySide6.QtCore import QSettings
-
     from codepulse import desktop_panels
-    from codepulse.preferences import LEGACY_DEFAULT_ITERATIONS, Preferences
+    from codepulse.runtime_policy import MAX_AGENT_ITERATIONS
 
     settings = QSettings(str(tmp_path / "migrate.ini"), QSettings.Format.IniFormat)
-    settings.setValue("preferences/max_iterations", LEGACY_DEFAULT_ITERATIONS)
+    settings.setValue("preferences/max_iterations", 25)
+    settings.setValue("preferences/auto_expand_artifacts", False)
     settings.setValue("preferences/theme", "dark")
     settings.sync()
-
-    preferences = desktop_panels.load_window_preferences(tmp_path, 1, settings=settings)
-    assert preferences.max_iterations == Preferences().max_iterations
-    # 其它偏好原样保留，迁移只动轮次上限。
-    assert preferences.theme == "dark"
-    # 迁移结果写回存储，并打上"已迁移"标记。
-    assert int(settings.value("preferences/max_iterations")) == Preferences().max_iterations
-    assert settings.contains(desktop_panels.ITERATIONS_DEFAULT_KEY)
-
-    # 用户之后自己把上限调回 25：标记位保证不会再被覆盖。
-    settings.setValue("preferences/max_iterations", LEGACY_DEFAULT_ITERATIONS)
-    settings.sync()
-    again = desktop_panels.load_window_preferences(tmp_path, 1, settings=settings)
-    assert again.max_iterations == LEGACY_DEFAULT_ITERATIONS
+    for _ in range(2):
+        preferences = desktop_panels.load_window_preferences(tmp_path, 1, settings=settings)
+        assert preferences.max_iterations == MAX_AGENT_ITERATIONS
+        assert preferences.auto_expand_artifacts is True
+        assert preferences.theme == "dark"
+        settings.setValue("preferences/max_iterations", 99999)
+        settings.sync()
 
 
 def test_worker_loop_is_shared_and_survives_a_turn(window):
@@ -624,14 +617,17 @@ def test_resume_with_unknown_id_reports(window):
 # ── 运行时装配（记忆 / 指令 / Hook / 检查点）──────────────────
 
 def test_turn_binds_runtime_session_and_takes_a_checkpoint(window, monkeypatch):
-    monkeypatch.setattr(desktop_glass.threading, "Thread", IdleThread)
+    monkeypatch.setattr(window, "_launch_turn", lambda: setattr(window, "busy", True))
     window.input.setPlainText("第一轮")
     window.send()
     assert window.session_id == window.context_runtime.session_id
+    assert len(window.file_history.snapshots) == 0
+    asyncio.run(window.session_controller.flush_checkpoints())
     assert len(window.file_history.snapshots) == 1
     window.busy = False
     window.input.setPlainText("第二轮")
     window.send()
+    asyncio.run(window.session_controller.flush_checkpoints())
     assert len(window.file_history.snapshots) == 2
 
 
@@ -708,12 +704,14 @@ def test_compact_without_history_is_refused(window):
 
 
 def test_rewind_lists_and_restores_checkpoints(window, monkeypatch):
-    monkeypatch.setattr(desktop_glass.threading, "Thread", IdleThread)
+    monkeypatch.setattr(window, "_launch_turn", lambda: setattr(window, "busy", True))
     window.input.setPlainText("第一轮")
     window.send()
+    asyncio.run(window.session_controller.flush_checkpoints())
     window.busy = False
     window.input.setPlainText("第二轮")
     window.send()
+    asyncio.run(window.session_controller.flush_checkpoints())
     window.busy = False
     run(window, "/rewind")
     assert "第一轮" in transcript(window) and "第二轮" in transcript(window)

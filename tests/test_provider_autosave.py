@@ -90,21 +90,17 @@ def test_advanced_changes_preserve_per_model_values_and_environment_key(qapp, tm
     page._notify = persist
     page._edit(0)
     editor = page._editor
-    editor._thinking.setCurrentIndex(1)
-    QTest.qWait(20)
-    editor._timeout.setValue(90)
-    QTest.qWait(20)
     editor._auto_capabilities.setChecked(False)
     editor._capability_boxes['vision'].setChecked(True)
     QTest.qWait(20)
     configs = load(path).providers
     assert [cfg.context_window for cfg in configs] == [128000, 256000]
     assert [cfg.params for cfg in configs] == [first.params, second.params]
-    assert all(cfg.timeout == 90 and cfg.thinking is True for cfg in configs)
+    assert all(cfg.timeout is None and cfg.thinking is None for cfg in configs)
     assert all(cfg.capabilities_explicit and 'vision' in cfg.capabilities for cfg in configs)
     assert all(raw['api_key'] == '${CODEPULSE_AUTO_KEY}'
                for raw in yaml.safe_load(path.read_text(encoding='utf-8'))['providers'])
-    assert len(writes) == 3 and not page.providers_changed()
+    assert len(writes) == 1 and not page.providers_changed()
 
 
 def test_invalid_edit_keeps_disk_and_runtime_then_corrected_edit_saves(qapp, window):

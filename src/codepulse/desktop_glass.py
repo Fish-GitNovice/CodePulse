@@ -380,7 +380,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         shell.setSpacing(0)
         outer.addLayout(shell, 1)
         from .desktop_shell import WORKSPACE_HEADER_HEIGHT
-        self.navigation_sidebar = QFrame()
+        from .desktop_aether import NavigationSidebar
+
+        self.navigation_sidebar = NavigationSidebar()
         self.navigation_sidebar.setObjectName("aetherSidebar")
         self.navigation_sidebar.setFixedWidth(268)
         shell.addWidget(self.navigation_sidebar)
@@ -1149,7 +1151,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             painter.fillRect(area, QColor(theme.token("page")))
             if not self.isMaximized():
                 painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.setPen(QPen(QColor(theme.token("border_strong")), .8))
+                painter.setPen(theme.border_pen("border_strong"))
                 painter.drawRoundedRect(area.adjusted(.4, .4, -.4, -.4), radius, radius)
 
     @staticmethod
@@ -1648,16 +1650,17 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             if path != page.config_path():
                 raise ConfigChangedError("模型配置来源已改变，请重新打开设置后再保存。")
             path = save_providers(self.project, providers, user_config=self.user_config_path,
-                                  expected_version=page.source_version(), config_path=path)
+                                  expected_version=page.source_version(), config_path=path,
+                                  image_provider=page.image_provider(), image_defaults=page.image_defaults)
             loaded = load(path)
-            self.config = (replace(self.config, providers=loaded.providers)
+            self.config = (replace(self.config, providers=loaded.providers, image_providers=loaded.image_providers)
                            if getattr(self, "_model_source_override", None) else loaded)
         except ConfigChangedError as exc:
             latest = self._model_config_path()
             try:
                 selected = self.providers[min(max(self.provider_index, 0), len(self.providers) - 1)].name
                 loaded = load(latest)
-                self.config = (replace(self.config, providers=loaded.providers)
+                self.config = (replace(self.config, providers=loaded.providers, image_providers=loaded.image_providers)
                                if getattr(self, "_model_source_override", None) else loaded)
                 self.providers = self.config.providers
                 self.provider_index = next((i for i, cfg in enumerate(self.providers)
@@ -1773,7 +1776,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.provider_index = self.preferences.provider_index
         self.context_window = self._provider_window()
         self.enabled_tools = set(self.preferences.enabled_tools)
-        self.max_iterations = self.preferences.max_iterations
+        self.max_iterations = MAX_ITERATIONS
         self.show_usage = self.preferences.show_usage
         self.show_elapsed = self.preferences.show_elapsed
         self.show_thinking = self.preferences.show_thinking
@@ -1829,7 +1832,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._sync_provider_runtime()
         self._apply_pulse_speed()
         self.enabled_tools = set(preferences.enabled_tools)
-        self.max_iterations = preferences.max_iterations
+        self.max_iterations = MAX_ITERATIONS
         self.show_usage = preferences.show_usage
         self.show_elapsed = preferences.show_elapsed
         self.show_thinking = preferences.show_thinking
@@ -2298,6 +2301,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             version=__version__,
             # fork 出去的 Skill 也吃用户设的轮次上限：写项目时它同样会跑很久。
             max_iterations=getattr(self, "max_iterations", MAX_ITERATIONS),
+            file_history=lambda: self.file_history,
+            make_checkpoint=lambda label: self.session_controller.checkpoint(label),
         )
         self._reload_skill_commands()
 
@@ -2395,6 +2400,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             hook_engine=getattr(self, "hook_engine", None),
             version=__version__,
             cwd=self.effective_cwd(),
+            file_history=self.file_history,
+            max_iterations=self.max_iterations,
             system_prompt=self._skill_system_prompt(),
             provider_factory=lambda model: new_provider(self._effective_provider_config(cfg.for_model(model))) if model else None,
         )
@@ -3184,7 +3191,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if not any(message.role == "user" for message in self.conversation.history):
             self._set_chat_title(prompt)
         self.session_controller.submit_user(prompt, images=list(self._attached_images.values()),
-                                            attachment_context=self._turn_attachment_context)
+                                            attachment_context=self._turn_attachment_context, defer_checkpoint=True)
         # Only an accepted user message starts the conversation. Draft edits
         # and a prompt still waiting at a hook gate keep the project row.
         self._set_chat_mode(True)

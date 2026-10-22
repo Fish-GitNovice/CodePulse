@@ -1,6 +1,7 @@
 """Process rows with line stats, and the post-turn change summary card."""
 from __future__ import annotations
 
+import asyncio
 import queue
 import time
 from types import SimpleNamespace
@@ -70,13 +71,14 @@ def edit_event(tool_id="edit-1", path="note.txt", old="旧内容\n", new="旧内
                phase=Phase.END, error=False):
     arguments = {"path": path, "old_string": old, "new_string": new}
     result = Result("已写入", error) if phase == Phase.END else None
-    return ToolEvent(tool_id, "edit_file", arguments, phase, result)
+    return ToolEvent(tool_id, "edit", arguments, phase, result)
 
 
 def start_turn(window, monkeypatch, prompt="改一下 note.txt"):
-    monkeypatch.setattr(desktop_glass.threading, "Thread", IdleThread)
+    monkeypatch.setattr(window, "_run_turn", lambda: None)
     window.input.setPlainText(prompt)
     window.send()
+    asyncio.run(window.session_controller.flush_checkpoints())
     window.busy = False
 
 
@@ -209,11 +211,11 @@ def test_text_done_does_not_skip_subsequent_tools(window, monkeypatch):
     window.messages.put(ModelEvent(Event(text='我先查看文件。')))
     window.messages.put(ModelEvent(Event(text_done=True)))
     drain(window)
-    feed(window, ToolEvent('read-after-text', 'read_file', {'path': 'note.txt'}, Phase.START))
+    feed(window, ToolEvent('read-after-text', 'read', {'path': 'note.txt'}, Phase.START))
     assert row.activity.running and window.busy
     assert row.activity.records['read-after-text'].state == 'start'
     assert '正在执行工具' in row.activity.phase_label.text()
-    feed(window, ToolEvent('read-after-text', 'read_file', {'path': 'note.txt'}, Phase.END, Result('内容')))
+    feed(window, ToolEvent('read-after-text', 'read', {'path': 'note.txt'}, Phase.END, Result('内容')))
     window.messages.put(ModelEvent(Event(text='\n\n已检查。', done=True, outcome='answered')))
     window.messages.put(Finished())
     drain(window)
@@ -336,11 +338,11 @@ def test_edit_row_shows_added_and_removed_lines(window):
     assert (record.added, record.removed) == (2, 1)
     record.toggle.click()
     assert "+2" in record.stats.text() and "-1" in record.stats.text()
-    assert "修改文件" in record.toggle.text()
+    assert "edit" in record.toggle.text()
 
 
 def test_write_row_counts_added_lines(window):
-    event = ToolEvent("w1", "write_file", {"path": "new.txt", "content": "a\nb\nc\n"},
+    event = ToolEvent("w1", "write", {"path": "new.txt", "content": "a\nb\nc\n"},
                       Phase.END, Result("ok", False))
     record = desktop_chat.ToolRecord(event, None)
     assert (record.added, record.removed) == (3, 0)
@@ -348,7 +350,7 @@ def test_write_row_counts_added_lines(window):
 
 
 def test_read_rows_have_no_stats(window):
-    event = ToolEvent("r1", "read_file", {"path": "note.txt"}, Phase.END, Result("内容", False))
+    event = ToolEvent("r1", "read", {"path": "note.txt"}, Phase.END, Result("内容", False))
     record = desktop_chat.ToolRecord(event, None)
     assert (record.added, record.removed) == (0, 0)
     assert record.stats.isHidden()
@@ -358,7 +360,7 @@ def test_activity_panel_edited_files(window, monkeypatch):
     start_turn(window, monkeypatch)
     feed(window, edit_event(phase=Phase.REQUESTED))
     feed(window, edit_event())
-    feed(window, ToolEvent("r1", "read_file", {"path": "note.txt"}, Phase.END, Result("x", False)))
+    feed(window, ToolEvent("r1", "read", {"path": "note.txt"}, Phase.END, Result("x", False)))
     activity = window.transcript.activity()
     files = activity.edited_files()
     assert [item[0] for item in files] == ["note.txt"]
@@ -401,7 +403,7 @@ def test_turn_finish_collapses_process_and_adds_change_card(window, monkeypatch,
 
 def test_no_card_when_nothing_was_edited(window, monkeypatch):
     start_turn(window, monkeypatch, "看一下 note.txt")
-    feed(window, ToolEvent("r1", "read_file", {"path": "note.txt"}, Phase.END, Result("x", False)))
+    feed(window, ToolEvent("r1", "read", {"path": "note.txt"}, Phase.END, Result("x", False)))
     window.messages.put(("finished",))
     window._drain()
     assert window.transcript.current.summary_card is None
@@ -508,7 +510,7 @@ def test_thinking_ignored_when_preference_off(window, monkeypatch):
 
 def test_open_activity_without_reasoning_stays_quiet(window, monkeypatch):
     start_turn(window, monkeypatch)
-    feed(window, ToolEvent("r1", "read_file", {"path": "note.txt"}, Phase.END, Result("x", False)))
+    feed(window, ToolEvent("r1", "read", {"path": "note.txt"}, Phase.END, Result("x", False)))
     activity = window.transcript.activity()
     assert not activity.has_reasoning() and activity.reasoning.isHidden()
 
@@ -575,7 +577,7 @@ def test_a_quiet_panel_does_not_build_its_heavy_children(qapp):
     assert panel._reasoning_browser is None and panel._runs == []
     assert _process_order(panel) == ["reasoning_label", "tools"]
 
-    panel.tool_event(ToolEvent("t1", "read_file", {"path": "a"}, Phase.END, Result("ok", False)))
+    panel.tool_event(ToolEvent("t1", "read", {"path": "a"}, Phase.END, Result("ok", False)))
     assert panel._reasoning_browser is None and panel._runs == [], \
         "只有工具记录时也不该把思考浏览器或叙述段落造出来"
 
@@ -583,9 +585,9 @@ def test_a_quiet_panel_does_not_build_its_heavy_children(qapp):
 def test_sealed_runs_interleave_with_tool_chips_in_reading_order(qapp):
     panel = desktop_chat.ActivityPanel()
     panel.seal_run("先说明")
-    panel.tool_event(ToolEvent("t1", "read_file", {"path": "a"}, Phase.END, Result("ok", False)))
+    panel.tool_event(ToolEvent("t1", "read", {"path": "a"}, Phase.END, Result("ok", False)))
     panel.seal_run("再说明")
-    panel.tool_event(ToolEvent("t2", "bash", {"command": "ls"}, Phase.END, Result("ok", False)))
+    panel.tool_event(ToolEvent("t2", "run", {"command": "ls"}, Phase.END, Result("ok", False)))
 
     assert [run["text"] for run in panel._runs] == ["先说明", "再说明"]
     # 过程流里的阅读顺序就是发生顺序：叙述、胶囊、叙述、胶囊。
@@ -602,7 +604,7 @@ def test_live_turn_keeps_narration_in_process_and_final_answer_outside(window, m
     start_turn(window, monkeypatch, "先读再改")
     window.messages.put(("event", Event(text="先看下文件。")))
     window._drain()
-    feed(window, ToolEvent("r1", "read_file", {"path": "note.txt"}, Phase.START))
+    feed(window, ToolEvent("r1", "read", {"path": "note.txt"}, Phase.START))
     window.messages.put(("event", Event(text="再写下新内容。")))
     window._drain()
     feed(window, edit_event(phase=Phase.START))

@@ -14,7 +14,7 @@ from PIL import Image, UnidentifiedImageError
 import yaml
 
 from .config import (ConfigChangedError, ConfigError, _atomic_write_text,
-                     _expand_env_refs, config_version, effective_config_path,
+                     _config_from_mapping, _expand_env_refs, config_version, effective_config_path,
                      project_config_path, user_config_path)
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
@@ -76,17 +76,42 @@ def image_config_path(root, *, user_config=None, fallback=None):
     if fallback is not None:
         candidates.append(Path(fallback))
     for path in candidates:
-        if path.exists() and "image_generation" in read_mapping(path):
-            return path
+        if path.exists():
+            data = read_mapping(path)
+            rows = data.get("providers", [])
+            if "image_generation" in data or any(
+                    isinstance(item, dict) and item.get("purpose") == "image"
+                    for item in (rows if isinstance(rows, list) else [])):
+                return path
     if fallback is not None and not any(path.exists() for path in candidates[:2]):
         return Path(fallback)
     return effective_config_path(root, user_config=user_config)
 
 
 def load_image_config(path):
-    raw = read_mapping(path).get("image_generation", {})
+    data = read_mapping(path)
+    raw = data.get("image_generation", {})
     if not isinstance(raw, dict):
         raise ConfigError("image_generation 需要为键值映射。")
+    rows = data.get("providers", [])
+    images = [item for item in rows if isinstance(item, dict) and item.get("purpose") == "image"] if isinstance(rows, list) else []
+    if "provider" in raw or images:
+        selected = raw.get("provider", (images[0].get("name") or images[0].get("use")) if images else None)
+        if selected is None:
+            return ImageGenerationConfig()
+        if not isinstance(selected, str):
+            raise ConfigError("image_generation.provider 需要为模型标识。")
+        item = next((item for item in images if (item.get("name") or item.get("use")) == selected), None)
+        if item is None:
+            raise ConfigError("所选图片生成模型已被删除，请在设置 → 模型中重新选择。")
+        provider = _config_from_mapping({"providers": [item]}).image_providers[0]
+        if provider.protocol == "anthropic":
+            raise ConfigError("图片生成模型需要使用兼容图片生成的接口地址。")
+        raw = {key: value for key, value in raw.items() if key in {"size", "quality", "timeout"}}
+        raw.update(base_url=provider.base_url or "https://api.openai.com/v1",
+                   api_key=provider.api_key, model=provider.model)
+        if provider.timeout is not None and "timeout" not in raw:
+            raw["timeout"] = max(10, min(600, int(provider.timeout)))
     fields = ImageGenerationConfig.__dataclass_fields__
     values = {key: value for key, value in raw.items() if key in fields}
     if "timeout" in values and (type(values["timeout"]) is not int):

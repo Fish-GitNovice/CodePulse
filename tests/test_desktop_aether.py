@@ -11,19 +11,14 @@ from codepulse.conversation import Conversation
 from codepulse.sessions import save_session, get_session_file_path
 
 
-def test_artifact_preference_applies_and_persists_immediately(window):
-    """设置项即改即存：开关一动就生效并落盘，关页不再回滚。"""
-    baseline = window.preferences.auto_expand_artifacts
+def test_artifact_opening_is_managed_internally(window):
     window._open_settings_now()
     page = window._settings_dialog
-    page.findChild(SettingsSwitch, "settingsAutoArtifacts").setChecked(not baseline)
-    settle(window)
-    assert window.preferences.auto_expand_artifacts is not baseline
-    assert window._settings.value("preferences/auto_expand_artifacts", type=bool) is not baseline
-    # 关页不回滚——这正是"没有保存按钮"的含义。
+    assert page.findChild(SettingsSwitch, "settingsAutoArtifacts") is None
+    assert window.preferences.auto_expand_artifacts is True
     page.reject()
     settle(window)
-    assert window.preferences.auto_expand_artifacts is not baseline
+    assert window.preferences.auto_expand_artifacts is True
 
 
 def test_font_search_opens_the_compact_conversation_size_setting(window):

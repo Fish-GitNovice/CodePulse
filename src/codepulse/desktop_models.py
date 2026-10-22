@@ -8,13 +8,14 @@ Persistence belongs to config.save_providers; generation probes to llm.probe.
 from __future__ import annotations
 
 from pathlib import Path
+from dataclasses import replace
 from typing import Callable
 
 from PySide6.QtCore import QPoint, Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
 
 from . import desktop_theme as theme
-from .config import ProviderConfig, config_version, project_config_path, provider_mapping
+from .config import ConfigError, ProviderConfig, config_version, project_config_path, provider_mapping
 from .desktop_ui import AnimatedComboBox
 from .llm.probe import probe_provider
 from .provider_catalog import resolve_provider
@@ -117,6 +118,7 @@ class ModelsPage:
         config_path: Path,
         project: Path,
         notify: Callable[[], None] | None = None,
+        image_path: Path | None = None,
     ) -> None:
         self._layout = layout
         self._card = card
@@ -128,10 +130,83 @@ class ModelsPage:
         self._config_path = config_path
         self._source_version = config_version(config_path)
         self._project = project
+        self._image_path = image_path or config_path
+        self._image_error = None
+        self._renamed_images = {}
+        self._draft.extend(self._image_entries())
+        self._original = list(self._draft)
+        from .image_generation import read_mapping
+        try:
+            raw = read_mapping(self._image_path).get("image_generation", {})
+            self._image_provider = raw.get("provider") if isinstance(raw, dict) else None
+            self._image_provider = self._renamed_images.get(self._image_provider, self._image_provider)
+        except (ConfigError, OSError):
+            raw = {}
+            self._image_provider = None
+        self.image_defaults = {key: value for key, value in raw.items()
+                               if key in {"size", "quality", "timeout"}} if isinstance(raw, dict) else {}
+        self._original_image_provider = self._image_provider
         self._list_container: QWidget | None = None
         self._list_layout: QVBoxLayout | None = None
         self._editor = None
         self._generation = 0
+
+    def _image_entries(self):
+        """Read unified and legacy image models without writing on navigation."""
+        from .config import _config_from_mapping
+        from .image_generation import load_image_config, read_mapping
+        images = []
+        for path in dict.fromkeys((self._config_path, self._image_path)):
+            try:
+                data = read_mapping(path)
+                rows = [row for row in data.get("providers", [])
+                        if isinstance(row, dict) and row.get("purpose") == "image"]
+                if rows:
+                    images = _config_from_mapping({"providers": rows}).image_providers
+                    images = [replace(cfg, api_key=row.get("api_key") or cfg.api_key,
+                                      headers=row.get("headers", cfg.headers)) for cfg, row in zip(images, rows)]
+                    break
+            except (ConfigError, OSError, TypeError) as exc:
+                self._image_error = str(exc)
+                continue
+        if not images:
+            try:
+                config = load_image_config(self._image_path)
+                if config.configured:
+                    name = "image-service"
+                    taken = {cfg.name for cfg in self._draft}
+                    while name in taken:
+                        name += "-image"
+                    images = [ProviderConfig(name, "openai-compat", config.api_key, config.model,
+                                             base_url=config.base_url, purpose="image",
+                                             display_name="图片生成", connection_id=name)]
+            except (ConfigError, OSError) as exc:
+                self._image_error = str(exc)
+        existing = {cfg.name for cfg in self._draft}
+        groups = {cfg.connection_id or cfg.name for cfg in self._draft}
+        imported_groups = {}
+        result = []
+        for cfg in images:
+            if any(item.name == cfg.name and item.purpose == "image" for item in self._draft):
+                continue
+            name = cfg.name
+            while name in existing:
+                name += "-image"
+            existing.add(name)
+            self._renamed_images[cfg.name] = name
+            group = cfg.connection_id or cfg.name
+            if path != self._config_path:
+                # Identical IDs in independent files need not be the same
+                # connection. Never merge inherited credentials into a local one.
+                if group not in imported_groups:
+                    unique = group
+                    while unique in groups:
+                        unique += "-images"
+                    imported_groups[group] = unique
+                    groups.add(unique)
+                group = imported_groups[group]
+            result.append(replace(cfg, name=name, connection_id=group))
+        return result
 
     # ── 组装 ──────────────────────────────────────────────
 
@@ -155,7 +230,7 @@ class ModelsPage:
         self.active_combo.currentIndexChanged.connect(lambda _index: self._notify())
         self._refresh_active_combo()
 
-        section = _row_label("模型提供商", size=14)
+        section = _row_label("模型", size=14)
         section.setObjectName("settingsSectionTitle")
         overview.addSpacing(4)
         section_row = QHBoxLayout()
@@ -166,7 +241,7 @@ class ModelsPage:
         self._open_config_button = open_config
         open_config.setToolTip(f"配置文件：{self._config_path}\n仅更新模型配置，MCP 与其他配置保持不变。")
         section_row.addWidget(open_config)
-        section_row.addWidget(action("＋ 添加提供商", self._add))
+        section_row.addWidget(action("＋ 添加模型", self._add))
         overview.addLayout(section_row)
         holder = QFrame()
         holder.setObjectName("settingsModelList")
@@ -179,6 +254,12 @@ class ModelsPage:
         self._list_layout.setSpacing(12)
         holder_layout.addWidget(self._list_container)
         overview.addWidget(holder)
+        self.image_combo = AnimatedComboBox(self._overview)
+        self.image_combo.setObjectName("settingsImageModel")
+        self.image_combo.setToolTip("生成图片时使用的默认模型")
+        self.image_combo.currentIndexChanged.connect(self._select_image)
+        overview.addWidget(self.image_combo)
+        self._refresh_image_combo()
         self._editor_holder = QWidget()
         self._editor_layout = QVBoxLayout(self._editor_holder)
         self._editor_layout.setContentsMargins(0, 0, 0, 0)
@@ -190,6 +271,8 @@ class ModelsPage:
         # 每个模型的「测试」在编辑表单的模型行上，结果也显示在那里。
         self._probe_status = FeedbackLabel()
         self._probe_status.setObjectName("modelConnectionStatus")
+        if self._image_error:
+            self._probe_status.setText("图片模型配置无法读取，请先修复配置文件：" + self._image_error)
         overview.addWidget(self._probe_status)
         layout.addStretch()
 
@@ -221,7 +304,8 @@ class ModelsPage:
     def _provider_row(self, index: int, provider: ProviderConfig, indices=None) -> QWidget:
         from .desktop_provider_editor import action, note, ProviderMoreButton
         indices = indices or [index]
-        active = self.active_index()
+        active = next((i for i, cfg in enumerate(self._draft)
+                       if cfg.name == self.active_combo.currentData()), -1)
         row = QFrame()
         row.setObjectName("providerCard")
         outer = QVBoxLayout(row)
@@ -248,7 +332,7 @@ class ModelsPage:
         # 连通性测试只在编辑表单里做（每个模型行都有自己的「测试」按钮）：
         # 卡片这一层不再放测试入口，菜单只留删除。
         delete = menu.addAction('删除提供商', lambda: self._delete(index))
-        delete.setEnabled(len(self._draft) > len(indices))
+        delete.setEnabled(any(cfg.purpose == "chat" for i, cfg in enumerate(self._draft) if i not in indices))
         header.addWidget(more)
         outer.addLayout(header)
         detail = note(self._model_summary(indices, active))
@@ -263,7 +347,7 @@ class ModelsPage:
 
         只写"共 N 个模型"时，用户根本看不到另一个模型叫什么。
         """
-        models = [self._draft[i].model for i in indices]
+        models = [self._draft[i].model + ("（图片生成）" if self._draft[i].purpose == "image" else "") for i in indices]
         shown = '、'.join(models[:3]) + (f' 等 {len(models)} 个模型' if len(models) > 3 else '')
         return shown + (' · 当前使用' if active in indices else '')
 
@@ -278,13 +362,43 @@ class ModelsPage:
         try:
             combo.clear()
             for provider in self._draft:
-                combo.addItem(provider.model, provider.name)
-            if self._draft:
+                if provider.purpose == "chat":
+                    combo.addItem(provider.model, provider.name)
+            if combo.count():
                 found = combo.findData(selected_name) if selected_name else -1
-                combo.setCurrentIndex(found if found >= 0 else min(max(previous, 0), len(self._draft) - 1))
+                combo.setCurrentIndex(found if found >= 0 else min(max(previous, 0), combo.count() - 1))
         finally:
             combo.blockSignals(False)
         self._render_list()
+        if hasattr(self, "image_combo"):
+            self._refresh_image_combo()
+
+    def _refresh_image_combo(self):
+        self.image_combo.blockSignals(True)
+        try:
+            self.image_combo.clear()
+            for cfg in self._draft:
+                if cfg.purpose == "image":
+                    self.image_combo.addItem("图片生成使用：" + cfg.model, cfg.name)
+            selected = self.image_combo.findData(self._image_provider)
+            self.image_combo.setCurrentIndex(max(0, selected))
+            self.image_combo.setVisible(self.image_combo.count() > 1)
+        finally:
+            self.image_combo.blockSignals(False)
+
+    def _select_image(self, *_):
+        if self._image_error:
+            self._refresh_image_combo()
+            return
+        previous = self._image_provider
+        self._image_provider = self.image_combo.currentData()
+        if self._notify() is False:
+            self._image_provider = previous
+            self._refresh_image_combo()
+
+    def image_provider(self):
+        images = [cfg.name for cfg in self._draft if cfg.purpose == "image"]
+        return self._image_provider if self._image_provider in images else next(iter(images), None)
 
     def _use(self, index: int) -> None:
         if index == self.active_combo.currentIndex():
@@ -357,15 +471,18 @@ class ModelsPage:
         return self._editor.flush_pending() if self._editor is not None else True
 
     def _save_editor(self, indices, entries):
+        if self._image_error:
+            self._editor._status.setText("尚未保存 · 图片模型配置无法读取：" + self._image_error)
+            return False
         previous = list(self._draft)
         generation = self._generation
         original_selection = selected_name = self.active_combo.currentData()
         start = min(indices) if indices else len(self._draft)
         self._draft = [cfg for i, cfg in enumerate(self._draft) if i not in indices]
         self._draft[start:start] = entries
-        if not self._draft:
+        if not any(cfg.purpose == "chat" for cfg in self._draft):
             self._draft = previous
-            self._editor._status.setText("至少要保留一个模型。")
+            self._editor._status.setText("至少要保留一个聊天模型。")
             return False
         if indices and selected_name in {previous[i].name for i in indices}:
             if selected_name not in {cfg.name for cfg in entries}:
@@ -399,11 +516,14 @@ class ModelsPage:
                 else "打开模型配置")
 
     def _delete(self, index: int) -> None:
+        if self._image_error:
+            self._probe_status.setText("尚未保存 · 图片模型配置无法读取：" + self._image_error)
+            return
         provider = self._draft[index]
         group = provider.connection_id or provider.name
         indices = [i for i, cfg in enumerate(self._draft) if (cfg.connection_id or cfg.name) == group]
-        if len(self._draft) == len(indices):
-            self._status_hint("至少要保留一个模型")
+        if not any(cfg.purpose == "chat" for i, cfg in enumerate(self._draft) if i not in indices):
+            self._status_hint("至少要保留一个聊天模型")
             return
         if self._close_editor() is False:
             return
@@ -448,7 +568,7 @@ class ModelsPage:
 
     def providers_changed(self) -> bool:
         """按"将要落盘的内容"比较，而不是按对象身份——避免顺序相同却判成改动。"""
-        return [provider_mapping(item) for item in self._original] != [
+        return self._image_provider != self._original_image_provider or [provider_mapping(item) for item in self._original] != [
             provider_mapping(item) for item in self._draft
         ]
 
@@ -456,6 +576,7 @@ class ModelsPage:
         """成功落盘后，草稿成为新的比较基线。"""
         self._original = [_as_provider_config(item) for item in self._draft]
         self._source_version = config_version(self._config_path)
+        self._original_image_provider = self._image_provider
 
     def replace_from_disk(self, providers: list[ProviderConfig], index: int, path: Path) -> None:
         """Discard a stale settings draft after another writer changed the file."""
@@ -467,6 +588,15 @@ class ModelsPage:
         self._config_path = path
         self._source_version = config_version(path)
         self._draft = [_as_provider_config(item) for item in providers]
+        self._image_path = path
+        self._image_error = None
+        self._renamed_images = {}
+        self._draft.extend(self._image_entries())
+        from .image_generation import read_mapping
+        raw = read_mapping(path).get("image_generation", {})
+        self._image_provider = raw.get("provider") if isinstance(raw, dict) else None
+        self._image_provider = self._renamed_images.get(self._image_provider, self._image_provider)
+        self._original_image_provider = self._image_provider
         self._original = list(self._draft)
         self._open_config_button.setText(self._config_action_text())
         self._open_config_button.setToolTip(
@@ -474,7 +604,7 @@ class ModelsPage:
         self._refresh_active_combo()
         self.active_combo.blockSignals(True)
         try:
-            self.active_combo.setCurrentIndex(min(max(index, 0), max(0, len(self._draft) - 1)))
+            self.active_combo.setCurrentIndex(min(max(index, 0), max(0, self.active_combo.count() - 1)))
         finally:
             self.active_combo.blockSignals(False)
         self._render_list()

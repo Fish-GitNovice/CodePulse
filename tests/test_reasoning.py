@@ -91,14 +91,14 @@ def test_deepseek_tool_continuation_replays_the_complete_reasoning_content():
     config = ProviderConfig("offline", "openai-compat", "key", "deepseek-v4-pro")
     provider = new_provider(with_reasoning_level(config, "max"))
     call = SimpleNamespace(index=0, id="call-read", function=SimpleNamespace(
-        name="read_file", arguments='{"path":"note.txt"}'))
+        name="read", arguments='{"path":"note.txt"}'))
     chunk = SimpleNamespace(usage=None, choices=[SimpleNamespace(delta=SimpleNamespace(
         content=None, reasoning_content="Read the file first.", tool_calls=[call]), finish_reason="tool_calls")])
     client = FakeResponses(FakeStream([chunk]))
     provider._client = SimpleNamespace(chat=SimpleNamespace(completions=client))
     conversation = Conversation()
     conversation.add_user("read the note")
-    tools = [{"name": "read_file", "description": "read a file", "input_schema": {"type": "object"}}]
+    tools = [{"name": "read", "description": "read a file", "input_schema": {"type": "object"}}]
     async def collect():
         return [event async for event in provider.stream(conversation, tools=tools)]
     events = asyncio.run(collect())

@@ -149,13 +149,13 @@ _SUMMARY_MAX = 96        # 工具行参数摘要的长度上限
 
 # 工具类型图标：纯 Unicode 几何符号，宽度稳定，不依赖 emoji 字体。
 TOOL_ICONS = {
-    "read_file": "▤",
+    "read": "▤",
     "read_image": "▣",
-    "write_file": "✎",
-    "edit_file": "✎",
-    "bash": "❯",
-    "glob": "▸",
-    "grep": "⌕",
+    "write": "✎",
+    "edit": "✎",
+    "run": "❯",
+    "find": "▸",
+    "search": "⌕",
     "web_search": "◎",
     "web_fetch": "↗",
     "get_weather": "☀",
@@ -586,8 +586,8 @@ def turn_change_block(files) -> Text:
 
 
 def tool_summary(name: str, arguments: dict) -> str:
-    """工具行的参数摘要：bash 取命令、搜索取模式、其余取路径。"""
-    if name == "bash":
+    """工具行的参数摘要：run 取命令、搜索取模式、其余取路径。"""
+    if name == "run":
         value = arguments.get("command", "")
     elif name == "web_search":
         value = arguments.get("query", "")
@@ -595,7 +595,7 @@ def tool_summary(name: str, arguments: dict) -> str:
         value = arguments.get("url", "")
     elif name == "get_weather":
         value = " ".join(str(arguments.get(key, "")) for key in ("province", "city")).strip()
-    elif name in {"glob", "grep"}:
+    elif name in {"find", "search"}:
         value = arguments.get("pattern", "")
     else:
         value = arguments.get("path") or arguments.get("file_path") or ""
@@ -629,7 +629,7 @@ def _clip_to(text: str, limit: int) -> str:
 
 def tool_line(name: str, arguments: dict, *, status: str = "", frame: str = "⠋",
               duration: float | None = None, width: int = 0) -> Text:
-    """工具调用行：``  │  ⌕ grep  PermissionEngine        ✓ 1.1s``。
+    """工具调用行：``  │  ⌕ search  PermissionEngine        ✓ 1.1s``。
 
     对应设计稿的 ``.work-timeline``：工具条目挂在一条竖向 thread 线右侧
     （HTML 用 ``border-left`` 实现，终端用 ``│`` 字符画在 marker 列），线在
@@ -647,8 +647,9 @@ def tool_line(name: str, arguments: dict, *, status: str = "", frame: str = "⠋
     line = Text("  ")
     line.append("│  ", style=LINE)
     line.append(f"{TOOL_ICONS.get(name, '◆')} ", style=ACCENT)
-    label = name if len(name) < _TOOL_NAME_W else name[:_TOOL_NAME_W - 1] + "…"
-    line.append(label.ljust(_TOOL_NAME_W), style=TEXT)
+    # 工具行直接显示工具名（read / run / find…），超宽按显示宽度截断。
+    label = name if cell_len(name) < _TOOL_NAME_W else _clip_to(name, _TOOL_NAME_W)
+    line.append(label + " " * max(_TOOL_NAME_W - cell_len(label), 1), style=TEXT)
 
     # 摘要可用宽度 = 总宽 - 状态列预留；没有 width（单测直接调用）时用固定上限。
     limit = (width - _TOOL_STATUS_COL - _TOOL_STATUS_W) if width else _SUMMARY_MAX
@@ -691,7 +692,7 @@ def tool_result_summary(result: Result, duration: float | None = None,
                         stats: tuple[int, int] | None = None) -> Text:
     """工具结果摘要：内容行 + 末尾一行耗时/退出码等排查信息。
 
-    bash 的结果是 ``{"stdout": …, "stderr": …, "exit_code": …}`` 的 JSON；这里
+    run 的结果是 ``{"stdout": …, "stderr": …, "exit_code": …}`` 的 JSON；这里
     把它拆开显示（stderr 带 ``[stderr]`` 标记），而不是把 JSON 结构糊在界面上。
     失败结果展示更多行，且超过窗口时取首尾两段——报错的堆栈和结论通常在尾部。
 
@@ -720,7 +721,7 @@ def _assemble_body(body: str, meta: Text, result: Result) -> Text:
 
 
 def _tool_output(result: Result) -> tuple[list[str], int | None]:
-    """把工具结果拆成展示行；bash 的 JSON 结构顺带解析出退出码。"""
+    """把工具结果拆成展示行；run 的 JSON 结构顺带解析出退出码。"""
     content = result.content or ""
     if content.lstrip().startswith("{"):
         try:

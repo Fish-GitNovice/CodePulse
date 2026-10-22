@@ -22,10 +22,10 @@
 ◉ 分析当前项目的代码结构，并给出详细说明
 
 ⠹ Thinking...  12s
-  │  ⌕ grep          src/**/*.py          ✓ 2.3s
-  │  ▤ read_file     package.json         ✓ 0.8s
-  │  ▸ glob          src/                 ✓ 1.1s
-  │  ⌕ grep          PermissionEngine     ⠹ 0.6s  ....
+  │  ⌕ search          src/**/*.py          ✓ 2.3s
+  │  ▤ read            package.json         ✓ 0.8s
+  │  ▸ find            src/                 ✓ 1.1s
+  │  ⌕ search          PermissionEngine     ⠹ 0.6s  ....
 我已经分析了当前项目的代码结构，下面是详细说明：
 
 ## 项目概述

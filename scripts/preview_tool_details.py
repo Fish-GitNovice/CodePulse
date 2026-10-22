@@ -46,7 +46,7 @@ for mode in ('light', 'dark'):
     source = Path('src/codepulse/desktop_chat.py').read_text(encoding='utf-8').splitlines()
     start = max(0, next(index for index, line in enumerate(source) if 'def restore_batch(' in line) - 5)
     captured = '\n'.join(f'{index + 1:6d}\t{source[index]}' for index in range(start, min(start + 40, len(source))))
-    record = ToolRecord(ToolEvent('file', 'read_file', {'path': r'src\codepulse\desktop_chat.py'}, Phase.END, Result(captured)))
+    record = ToolRecord(ToolEvent('file', 'read', {'path': r'src\codepulse\desktop_chat.py'}, Phase.END, Result(captured)))
     layout.addWidget(record)
     layout.addStretch()
     host.resize(920, 350)

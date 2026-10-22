@@ -1,6 +1,7 @@
 """UI-independent ownership of one project's conversation and turn lifecycle."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 import uuid
@@ -82,6 +83,7 @@ class SessionController:
             self.generation = uuid.uuid4().hex
             self.turn_id = ""
             self._turn_prepared = False
+            self._pending_checkpoints = []
             self.runtime = SessionRuntime(self.project, session_id or sessions.new_session_id())
             self.runtime.active_skills = active_skills
             self.runtime.hook_engine = hook_engine
@@ -152,14 +154,44 @@ class SessionController:
             self.persistence_error = None
         writer.flush()
 
-    def submit_user(self, text, *, images=None, attachment_context="", checkpoint_text=None):
+    def submit_user(self, text, *, images=None, attachment_context="", checkpoint_text=None, defer_checkpoint=False):
         if self.running:
             raise RuntimeError("当前回复尚未结束")
+        messages, label = self.conversation.messages(), checkpoint_text or text
+        if defer_checkpoint:
+            self._pending_checkpoints.append((messages, label))
+        else:
+            self._make_checkpoint(messages, label)
+        self.conversation.add_user(text, images=images, attachment_context=attachment_context)
+
+    def _make_checkpoint(self, messages, label):
         try:
-            self.file_history.make_snapshot(self.conversation.messages(), checkpoint_text or text)
+            self.file_history.make_snapshot(messages, label)
         except (OSError, ValueError):
             logging.getLogger(__name__).warning("无法保存检查点", exc_info=True)
-        self.conversation.add_user(text, images=images, attachment_context=attachment_context)
+
+    async def flush_checkpoints(self):
+        pending, self._pending_checkpoints = self._pending_checkpoints, []
+        if not pending:
+            return
+        def save():
+            for messages, label in pending:
+                self._make_checkpoint(messages, label)
+        work = asyncio.create_task(asyncio.to_thread(save))
+        cancelled = False
+        while not work.done():
+            try:
+                await asyncio.shield(work)
+            except asyncio.CancelledError:
+                cancelled = True
+        work.result()
+        if cancelled:
+            raise asyncio.CancelledError()
+
+    async def checkpoint(self, label):
+        """Capture command-driven work before a Skill can change project files."""
+        self._pending_checkpoints.append((self.conversation.messages(), label))
+        await self.flush_checkpoints()
 
     async def run(self, agent, *, mode=None):
         """Both clients consume this stream; persistence is always finalized."""
@@ -171,6 +203,7 @@ class SessionController:
         self.running = True
         events = None
         try:
+            await self.flush_checkpoints()
             provider = getattr(agent, "provider", None)
             self.ensure_writer(model=getattr(provider, "model", ""), provider=getattr(provider, "name", ""))
             events = agent.run(self.conversation) if mode is None else agent.run(self.conversation, mode=mode)

@@ -40,10 +40,10 @@ def row(app, request):
 
 def test_completion_click_only_toggles_process_and_keeps_reply_visible(row, app):
     row.append('先检查 **项目文件**。')
-    row.stream.tool(ToolEvent('edit', 'edit_file', {'path': 'app.py'}, Phase.END,
+    row.stream.tool(ToolEvent('edit', 'edit', {'path': 'app.py'}, Phase.END,
                               Result('updated', False)), immediate=True)
     row.append('然后运行检查。')
-    row.stream.tool(ToolEvent('run', 'bash', {'command': 'python -m pytest'}, Phase.END,
+    row.stream.tool(ToolEvent('run', 'run', {'command': 'python -m pytest'}, Phase.END,
                               Result('passed', False)), immediate=True)
     row.append('所有检查已通过。')
     row.activity.finish(elapsed_seconds=8)
@@ -60,8 +60,8 @@ def test_completion_click_only_toggles_process_and_keeps_reply_visible(row, app)
     edit, run = activity.records.values()
     assert activity.tools.indexOf(first['browser']) < activity.tools.indexOf(edit)
     assert activity.tools.indexOf(edit) < activity.tools.indexOf(second['browser']) < activity.tools.indexOf(run)
-    assert edit.toggle.text().startswith('修改文件') and edit.summary() == 'app.py'
-    assert run.toggle.text().startswith('执行命令') and run.summary() == 'python -m pytest'
+    assert edit.toggle.text().startswith('edit') and edit.summary() == 'app.py'
+    assert run.toggle.text().startswith('run') and run.summary() == 'python -m pytest'
     for expanded in (True, False):
         activity.activities_toggle.click()
         app.processEvents()

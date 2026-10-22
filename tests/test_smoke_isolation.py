@@ -31,7 +31,7 @@ def test_smoke_uses_temporary_workspace_and_memory(monkeypatch, tmp_path):
         async def stream(self, request):
             self.calls += 1
             if self.calls == 3:
-                yield ToolCallComplete("read-config", "read_file", {"path": "pyproject.toml"})
+                yield ToolCallComplete("read-config", "read", {"path": "pyproject.toml"})
                 yield StreamEnd(stop_reason="tool_calls")
             else:
                 yield TextDelta("42" if self.calls == 2 else "codepulse")

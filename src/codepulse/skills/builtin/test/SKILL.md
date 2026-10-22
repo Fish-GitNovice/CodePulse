@@ -1,7 +1,7 @@
 ---
 name: test
 description: 运行项目测试并分析失败原因
-allowed_tools: [bash, read_file, grep, glob]
+allowed_tools: [run, read, search, find]
 mode: inline
 ---
 

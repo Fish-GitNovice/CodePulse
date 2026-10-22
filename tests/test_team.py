@@ -226,11 +226,11 @@ def test_plan_approval_gates_file_tools(tmp_path):
         await settled(rt)
         member = team.resolve("alice")
         assert member.status == "awaiting_approval"
-        assert "write_file" not in {t["name"] for t in provider.requests[0].tools}
+        assert "write" not in {t["name"] for t in provider.requests[0].tools}
         await mgr.send("demo", "lead", "alice", "Approved", type="plan_approval_response", payload={"approve": True})
         await settled(rt)
         assert member.status == "idle"
-        assert "write_file" in {t["name"] for t in provider.requests[1].tools}
+        assert "write" in {t["name"] for t in provider.requests[1].tools}
         await rt.close()
     asyncio.run(check())
 
@@ -259,14 +259,14 @@ def test_coordinator_and_regular_subagent_filters(tmp_path):
     assert not is_enabled(False, {"CODEPULSE_COORDINATOR_MODE": "true"})
     assert not is_enabled(True, {})
     assert is_enabled(True, {"CODEPULSE_COORDINATOR_MODE": "YeS"})
-    assert "write_file" not in COORDINATOR_TOOLS and "SpawnTeammate" in COORDINATOR_TOOLS
-    names = apply_agent_tool_filter(FilterParams(all=["Agent", "TeamCreate", "SpawnTeammate", "TaskCreate", "read_file"]))
-    assert names == ["read_file"]
+    assert "write" not in COORDINATOR_TOOLS and "SpawnTeammate" in COORDINATOR_TOOLS
+    names = apply_agent_tool_filter(FilterParams(all=["Agent", "TeamCreate", "SpawnTeammate", "TaskCreate", "read"]))
+    assert names == ["read"]
 
 
 def test_coordinator_filter_is_enforced_at_execution(tmp_path):
     async def check():
-        provider = Provider([[ToolCallComplete("x", "write_file", {"path": "bad.txt", "content": "bad"}), StreamEnd(stop_reason="tool_calls")], [TextDelta("stopped"), StreamEnd()]])
+        provider = Provider([[ToolCallComplete("x", "write", {"path": "bad.txt", "content": "bad"}), StreamEnd(stop_reason="tool_calls")], [TextDelta("stopped"), StreamEnd()]])
         agent = Agent(provider, new_default_registry(tmp_path), permission_mode="bypassPermissions", tool_filter=lambda n: n in COORDINATOR_TOOLS)
         conv = Conversation()
         await agent.run_to_completion(conv, "Task")
@@ -311,7 +311,7 @@ def test_invalid_approval_does_not_enter_mailbox_and_rejection_keeps_plan(tmp_pa
         await mgr.send("demo", "lead", "alice", "revise plan", type="plan_approval_response", payload={"approve": False})
         await settled(rt)
         assert team.resolve("alice").status == "awaiting_approval"
-        assert "write_file" not in {t["name"] for t in provider.requests[-1].tools}
+        assert "write" not in {t["name"] for t in provider.requests[-1].tools}
         await rt.close()
     asyncio.run(check())
 
@@ -346,10 +346,10 @@ def test_two_teammates_worktree_edit_commit_merge(tmp_path):
             calls = [use for msg in request.messages for use in msg.tool_uses]
             section = "A" if request.messages[0].content == "alice" else "B"
             if not calls:
-                yield ToolCallComplete("read", "read_file", {"path": "DEMO.md"})
+                yield ToolCallComplete("read", "read", {"path": "DEMO.md"})
                 yield StreamEnd(stop_reason="tool_calls")
             elif len(calls) == 1:
-                yield ToolCallComplete("edit", "edit_file", {"path": "DEMO.md", "old_string": f"Section {section}: old", "new_string": f"Section {section}: new"})
+                yield ToolCallComplete("edit", "edit", {"path": "DEMO.md", "old_string": f"Section {section}: old", "new_string": f"Section {section}: new"})
                 yield StreamEnd(stop_reason="tool_calls")
             else:
                 yield TextDelta("edited")

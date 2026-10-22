@@ -15,7 +15,7 @@ from .desktop_typography import FONT_STACK_CSS
 
 QUESTION_STYLE = """
 QWidget { font-family:__QUESTION_FONT__; }
-QFrame#clarificationCard { background:@sheet; border:1px solid @border_strong; border-radius:16px; }
+QFrame#clarificationCard { background:@sheet; border:1px solid @border; border-radius:16px; }
 QLabel { background:transparent; border:none; color:@ink; font-size:14px; }
 QLabel#clarificationHeading, QLabel#clarificationHint { color:@muted; font-size:12px; }
 QLabel#clarificationQuestion { font-size:15px; font-weight:600; }

@@ -27,7 +27,7 @@ class LocalProvider:
         if self.round == 1:
             await asyncio.sleep(1)
             yield TextDelta('我会先读取项目说明，再运行一条检查命令，确认工具能够正常执行。')
-            for identifier, name, args in [('read', 'read_file', {'path':'README.md'}), ('shell', 'bash', {'command':'echo UI_TOOL_CHECK_OK'})]:
+            for identifier, name, args in [('read', 'read', {'path':'README.md'}), ('shell', 'run', {'command':'echo UI_TOOL_CHECK_OK'})]:
                 yield ToolCallStart(identifier, name)
                 yield ToolCallComplete(identifier, name, args)
             yield StreamEnd('tool_calls')

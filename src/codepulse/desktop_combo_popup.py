@@ -71,7 +71,7 @@ class ChoiceDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = QRectF(option.rect).adjusted(0, 1, 0, -1)
         if index.data(Qt.ItemDataRole.AccessibleDescriptionRole) == 'separator':
-            painter.setPen(QPen(theme.token_color('border'), 1))
+            painter.setPen(theme.border_pen())
             painter.drawLine(QPointF(rect.left()+10, rect.center().y()), QPointF(rect.right()-10, rect.center().y()))
             painter.restore()
             return

@@ -210,7 +210,7 @@ async def test_dynamic_context_is_instruction_and_preserves_real_history(protoco
         provider._client = SimpleNamespace(messages=SimpleNamespace(stream=stream))
     history = [Message("user", "earlier"), Message("assistant", "answer"), Message("user", "latest")]
     if after_tool:
-        history += [Message('assistant', 'checking', tool_uses=[ToolUseBlock('call-1', 'read_file', {'path': 'a'})]),
+        history += [Message('assistant', 'checking', tool_uses=[ToolUseBlock('call-1', 'read', {'path': 'a'})]),
                     Message('user', '', tool_results=[ToolResultBlock('call-1', 'file contents')])]
     before = deepcopy(history)
     payloads = []

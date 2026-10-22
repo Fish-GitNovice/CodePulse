@@ -7,6 +7,10 @@ from pathlib import Path
 
 import yaml
 from .font_catalog import BODY_SIZE, CHAT_FONT_CHOICES
+from .runtime_policy import AUTO_EXPAND_ARTIFACTS, MAX_AGENT_ITERATIONS
+# 老配置里存的是改名前（read_file / bash / glob…）的工具名，读回来先映射，
+# 否则会被下面的"未知工具"过滤全部丢掉——用户看到的是一夜之间所有工具被关掉。
+from .toolnames import LEGACY_TOOL_NAMES
 
 
 @dataclass
@@ -17,16 +21,15 @@ class Preferences:
     provider_source: str = ""
     show_usage: bool = True
     theme: str = "light"
-    # 单轮对话里模型最多自动跑多少个工具轮次。默认 200：写项目这类长任务动辄
-    # 几十上百轮（每次读写文件都算一轮），25 轮会在任务中途被截断。
-    max_iterations: int = 200
+    # Runtime compatibility fields; not user settings and never persisted.
+    max_iterations: int = MAX_AGENT_ITERATIONS
     show_elapsed: bool = True
     show_thinking: bool = True
     # 流式动画：关掉后模型输出"收到即显示"，不做打字机逐字揭示。
     stream_animation: bool = True
-    auto_expand_artifacts: bool = True
+    auto_expand_artifacts: bool = AUTO_EXPAND_ARTIFACTS
     enabled_tools: tuple[str, ...] = (
-        "read_file", "read_image", "generate_image", "write_file", "edit_file", "bash", "glob", "grep",
+        "read", "read_image", "generate_image", "write", "edit", "run", "find", "search",
         "web_search", "web_fetch", "get_weather",
     )
     network_tools_version: int = 2
@@ -56,26 +59,19 @@ APPEARANCE_BOUNDS = {
 }
 APPEARANCE_FIELDS = ("theme", "chat_font_family", *APPEARANCE_BOUNDS)
 
-# Preferences 的全部字段。桌面端把这些当**应用级**偏好存（换会话/换项目都不该动它们）：
+# 用户可设置的字段（不含兼容运行字段）。桌面端把这些当**应用级**偏好存（换会话/换项目都不该动它们）：
 # 它们是"用户怎么用这个应用"，不是"这个文件夹是什么"。项目目录里只留会话、记忆、
 # hook、skill 这些真正的项目数据。
 PREFERENCE_FIELDS = (
-    "provider_index", "provider_key", "provider_source", "show_usage", "theme", "max_iterations", "show_elapsed",
+    "provider_index", "provider_key", "provider_source", "show_usage", "theme", "show_elapsed",
     "show_thinking", "stream_animation", "enabled_tools", "permission_mode",
     "capability_mode", "reasoning_level", "glass_opacity", "bubble_opacity", "chat_font_size",
-    "chat_font_family", "scrollbar_width", "network_tools_version", "auto_expand_artifacts",
+    "chat_font_family", "scrollbar_width", "network_tools_version",
 )
 
 _VALID_THEMES = {"system", "dark", "light"}
 _VALID_PERMISSIONS = {"default", "acceptEdits", "plan", "bypassPermissions"}
 _VALID_CAPABILITIES = {"fast", "balanced", "thorough"}
-# 轮次上限的钳制口径。上限放宽到 1000：它只是防"模型原地打转"的护栏，
-# 不该比一个真实项目的工具轮数还小（原来 100 的上限用户很容易顶到）。
-MAX_ITERATIONS_CEILING = 1000
-# 旧版本的默认轮次上限。25 轮写不完一个项目（用户报过"写项目都写不了"），
-# 读到"还是 25"的旧配置时按"从没改过"处理、抬到新默认值；迁移只做一次，
-# 之后用户自己调回 25 也照样生效（标记位见 desktop_panels）。
-LEGACY_DEFAULT_ITERATIONS = 25
 
 
 def load_preferences(path: str | Path, provider_count: int, *, default_permission_mode: str = "default") -> Preferences:
@@ -133,7 +129,6 @@ def preferences_from_mapping(
         index = integer(value("provider_index"), base.provider_index)
         show_usage = value("show_usage")
         theme = str(value("theme"))
-        max_iterations = integer(value("max_iterations"), base.max_iterations)
         show_elapsed = value("show_elapsed")
         show_thinking = value("show_thinking")
         stream_animation = value("stream_animation")
@@ -141,14 +136,14 @@ def preferences_from_mapping(
         if isinstance(raw_tools, str):
             # QSettings 把单元素列表读回来就是字符串。
             raw_tools = [raw_tools]
-        enabled_tools = (tuple(str(item) for item in raw_tools)
+        enabled_tools = (tuple(LEGACY_TOOL_NAMES.get(str(item), str(item)) for item in raw_tools)
                          if isinstance(raw_tools, list) else tuple(base.enabled_tools))
         if (isinstance(raw_tools, list) and version is not None and version < 2
                 and "read_image" not in enabled_tools):
             enabled_tools += ("read_image",)
         # Upgrade the old all-tools default once. A custom restricted list is
         # deliberate; don't expand it. The marker preserves subsequent opt-outs.
-        legacy_tools = {"read_file", "read_image", "write_file", "edit_file", "bash", "glob", "grep"}
+        legacy_tools = {"read", "read_image", "write", "edit", "run", "find", "search"}
         if (isinstance(raw_tools, list) and set(enabled_tools) == legacy_tools
                 and integer(data.get("network_tools_version"), 0) < 1):
             enabled_tools += ("web_search", "web_fetch")
@@ -178,7 +173,6 @@ def preferences_from_mapping(
         # 回退到数据类的默认值，而不是写死某一档：默认值改了这里也会跟着走，
         # 否则「非法值」会被规范化成一个谁也没配置过的档位。
         theme = base.theme
-    max_iterations = max(1, min(max_iterations, MAX_ITERATIONS_CEILING))
     if not isinstance(show_elapsed, bool):
         show_elapsed = True
     if not isinstance(show_thinking, bool):
@@ -197,11 +191,11 @@ def preferences_from_mapping(
         provider_source=value("provider_source") if isinstance(value("provider_source"), str) else "",
         show_usage=show_usage,
         theme=theme,
-        max_iterations=max_iterations,
+        max_iterations=MAX_AGENT_ITERATIONS,
         show_elapsed=show_elapsed,
         show_thinking=show_thinking,
         stream_animation=stream_animation,
-        auto_expand_artifacts=value("auto_expand_artifacts") if isinstance(value("auto_expand_artifacts"), bool) else True,
+        auto_expand_artifacts=AUTO_EXPAND_ARTIFACTS,
         enabled_tools=enabled_tools,
         permission_mode=permission_mode,
         capability_mode=capability_mode,
@@ -223,11 +217,9 @@ def save_preferences(path: str | Path, preferences: Preferences) -> None:
                 "provider_source": preferences.provider_source,
                 "show_usage": preferences.show_usage,
                 "theme": preferences.theme,
-                "max_iterations": preferences.max_iterations,
                 "show_elapsed": preferences.show_elapsed,
                 "show_thinking": preferences.show_thinking,
                 "stream_animation": preferences.stream_animation,
-                "auto_expand_artifacts": preferences.auto_expand_artifacts,
                 "enabled_tools": list(preferences.enabled_tools),
                 "network_tools_version": preferences.network_tools_version,
                 "permission_mode": preferences.permission_mode,

@@ -45,13 +45,13 @@ def test_manual_compact_keeps_recovery_and_recent_tail(tmp_path):
     for index in range(20):
         conversation.add_user(f"旧输入 {index}：" + "u" * 6000)
     conversation.add_user("任务目标")
-    conversation.add_assistant("读取文件", [ToolUseBlock("read-1", "read_file", {"path": "missing.txt"})])
+    conversation.add_assistant("读取文件", [ToolUseBlock("read-1", "read", {"path": "missing.txt"})])
     conversation.add_tool_results([ToolResultBlock("read-1", "读取失败")])
     conversation.add_user("继续")
 
     async def run():
         manager = ContextManager(provider, runtime)
-        await manager.acompact(conversation, [{"name": "read_file", "description": "读取文件"}])
+        await manager.acompact(conversation, [{"name": "read", "description": "读取文件"}])
 
     asyncio.run(run())
     assert len(provider.requests) == 1

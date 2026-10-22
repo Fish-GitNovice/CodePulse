@@ -49,7 +49,7 @@ def test_plain_text_one_request_and_no_duplicate_history(tmp_path):
 def test_text_complete_is_not_agent_completion_and_does_not_skip_tools(tmp_path):
     conv, provider, events = execute(tmp_path, [
         [TextDelta('先写入文件。'), TextComplete(),
-         ToolCallComplete('write', 'write_file', {'path': 'proof.txt', 'content': 'verified'}),
+         ToolCallComplete('write', 'write', {'path': 'proof.txt', 'content': 'verified'}),
          StreamEnd(stop_reason='tool_calls')],
         [TextDelta('已完成。'), TextComplete(), StreamEnd()],
     ])
@@ -63,8 +63,8 @@ def test_text_complete_is_not_agent_completion_and_does_not_skip_tools(tmp_path)
 def test_real_tool_round_with_multiple_calls_and_thinking(tmp_path):
     conv, provider, events = execute(tmp_path, [
         [ThinkingComplete('think', 'sig'), TextDelta('I will write'),
-         ToolCallStart('a', 'write_file'), ToolCallComplete('a', 'write_file', {'path': 'a.txt', 'content': 'actual'}),
-         ToolCallComplete('b', 'read_file', {'path': 'a.txt'}), StreamEnd(stop_reason='tool_calls', input_tokens=10)],
+         ToolCallStart('a', 'write'), ToolCallComplete('a', 'write', {'path': 'a.txt', 'content': 'actual'}),
+         ToolCallComplete('b', 'read', {'path': 'a.txt'}), StreamEnd(stop_reason='tool_calls', input_tokens=10)],
         [TextDelta('The file contains actual'), StreamEnd()],
     ])
     assert (tmp_path / 'a.txt').read_text(encoding='utf-8') == 'actual'
@@ -106,7 +106,7 @@ def test_image_tool_round_passes_image_to_next_request(tmp_path):
 
 def test_tool_failure_is_returned_then_final_answer(tmp_path):
     conv, provider, events = execute(tmp_path, [
-        [ToolCallComplete('a', 'read_file', {'path': 'missing'}), StreamEnd(stop_reason='tool_calls')],
+        [ToolCallComplete('a', 'read', {'path': 'missing'}), StreamEnd(stop_reason='tool_calls')],
         [TextDelta('File not found'), StreamEnd()],
     ])
     result = provider.requests[1][0][2].tool_results[0]
@@ -116,7 +116,7 @@ def test_tool_failure_is_returned_then_final_answer(tmp_path):
 
 def test_invalid_json_not_executed_and_returned(tmp_path):
     conv, provider, events = execute(tmp_path, [
-        [ToolCallComplete('a', 'write_file', {'path': 'bad', 'content': 'bad'}, error='JSON broken'), StreamEnd(stop_reason='tool_calls')],
+        [ToolCallComplete('a', 'write', {'path': 'bad', 'content': 'bad'}, error='JSON broken'), StreamEnd(stop_reason='tool_calls')],
         [TextDelta('Arguments failed'), StreamEnd()],
     ])
     assert not (tmp_path / 'bad').exists()
@@ -126,8 +126,8 @@ def test_invalid_json_not_executed_and_returned(tmp_path):
 
 def test_multiple_tool_rounds_continue_until_model_finishes(tmp_path):
     conv, provider, events = execute(tmp_path, [
-        [ToolCallComplete('a', 'write_file', {'path': 'first', 'content': 'ok'}), StreamEnd(stop_reason='tool_calls')],
-        [ToolCallComplete('b', 'write_file', {'path': 'second', 'content': 'bad'}), StreamEnd(stop_reason='tool_calls')],
+        [ToolCallComplete('a', 'write', {'path': 'first', 'content': 'ok'}), StreamEnd(stop_reason='tool_calls')],
+        [ToolCallComplete('b', 'write', {'path': 'second', 'content': 'bad'}), StreamEnd(stop_reason='tool_calls')],
         [TextDelta('finished'), StreamEnd()],
     ])
     assert len(provider.requests) == 3
@@ -138,7 +138,7 @@ def test_multiple_tool_rounds_continue_until_model_finishes(tmp_path):
 
 def test_failed_stream_cannot_execute_buffered_call(tmp_path):
     conv, provider, events = execute(tmp_path, [[
-        ToolCallComplete('a', 'write_file', {'path': 'bad', 'content': 'bad'}), RuntimeError('stream failed'),
+        ToolCallComplete('a', 'write', {'path': 'bad', 'content': 'bad'}), RuntimeError('stream failed'),
     ]])
     assert not (tmp_path / 'bad').exists()
     assert events[-1].err and conv.history[-1].role == 'assistant'
@@ -146,14 +146,14 @@ def test_failed_stream_cannot_execute_buffered_call(tmp_path):
 
 
 def test_duplicate_call_id_rejected_before_effects(tmp_path):
-    call = ToolCallComplete('a', 'write_file', {'path': 'bad', 'content': 'bad'})
+    call = ToolCallComplete('a', 'write', {'path': 'bad', 'content': 'bad'})
     conv, provider, events = execute(tmp_path, [[call, call, StreamEnd(stop_reason='tool_calls')]])
     assert not (tmp_path / 'bad').exists() and events[-1].err
 
 
 def test_empty_followup_gets_visible_placeholder(tmp_path):
     conv, provider, events = execute(tmp_path, [
-        [ToolCallComplete('a', 'glob', {'pattern': '*'}), StreamEnd(stop_reason='tool_calls')],
+        [ToolCallComplete('a', 'find', {'pattern': '*'}), StreamEnd(stop_reason='tool_calls')],
         [StreamEnd()],
     ])
     assert conv.history[-1].content and events[-1].done

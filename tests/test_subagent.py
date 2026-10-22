@@ -40,7 +40,7 @@ from codepulse.tool.filter import (
 )
 
 ALL_TOOLS = [
-    "read_file", "write_file", "edit_file", "bash", "glob", "grep",
+    "read", "write", "edit", "run", "find", "search",
     "Agent", "TaskList", "TaskGet", "TaskStop", "SendMessage",
     "load_skill", "install_skill", "mcp__docs__search",
 ]
@@ -130,8 +130,8 @@ def test_parse_definition_full_and_minimal():
         """---
 name: security-reviewer
 description: 代码安全审查专家
-tools: [read_file, grep]
-disallowedTools: [write_file, bash]
+tools: [read, search]
+disallowedTools: [write, run]
 model: opus
 maxTurns: 20
 permissionMode: acceptEdits
@@ -144,8 +144,8 @@ background: true
         Source.PROJECT,
     )
     assert (full.name, full.description) == ("security-reviewer", "代码安全审查专家")
-    assert full.tools == ["read_file", "grep"]
-    assert full.disallowed_tools == ["write_file", "bash"]
+    assert full.tools == ["read", "search"]
+    assert full.disallowed_tools == ["write", "run"]
     assert full.model == "opus" and full.max_turns == 20
     assert full.permission_mode == "acceptEdits" and full.dont_ask is False
     assert full.background is True
@@ -187,7 +187,7 @@ def test_builtin_definitions_are_shipped_with_the_package():
     # 内置 Explore 用 inherit 而不是写死 haiku：本仓库的 model 是用户配置的模型名
     # （可能是 gpt-5.5 之类），写死一个 Anthropic 档位会让别的端点直接报错。
     assert definitions["Explore"].model == "inherit"
-    assert definitions["Explore"].disallowed_tools == ["write_file", "edit_file"]
+    assert definitions["Explore"].disallowed_tools == ["write", "edit"]
     assert definitions["Plan"].permission_mode == "plan" and definitions["Plan"].max_turns == 15
     assert definitions["general-purpose"].disallowed_tools == []
     assert definitions["Explore"].source is Source.BUILTIN
@@ -229,28 +229,28 @@ def test_empty_catalog_is_valid(tmp_path):
 
 def test_filter_constants():
     assert ALL_AGENT_DISALLOWED_TOOLS == ["Agent"]
-    assert "bash" in ASYNC_AGENT_ALLOWED_TOOLS and "Agent" not in ASYNC_AGENT_ALLOWED_TOOLS
+    assert "run" in ASYNC_AGENT_ALLOWED_TOOLS and "Agent" not in ASYNC_AGENT_ALLOWED_TOOLS
     assert AGENT_META_TOOLS == ["TaskList", "TaskGet", "TaskStop", "SendMessage"]
-    assert is_mcp_or_skill("mcp__x__y") and not is_mcp_or_skill("bash")
+    assert is_mcp_or_skill("mcp__x__y") and not is_mcp_or_skill("run")
 
 
 def test_apply_agent_tool_filter_layers():
     plain = apply_agent_tool_filter(FilterParams(all=ALL_TOOLS))
-    assert "Agent" not in plain and "TaskList" in plain and "read_file" in plain
+    assert "Agent" not in plain and "TaskList" in plain and "read" in plain
 
     background = apply_agent_tool_filter(FilterParams(all=ALL_TOOLS, background=True))
-    assert set(background) == {"read_file", "write_file", "edit_file", "bash", "glob", "grep", "load_skill", "install_skill", "mcp__docs__search"}
+    assert set(background) == {"read", "write", "edit", "run", "find", "search", "load_skill", "install_skill", "mcp__docs__search"}
 
     forked = apply_agent_tool_filter(FilterParams(all=ALL_TOOLS, background=True, fork=True))
     assert "Agent" in forked  # Fork 保留 Agent 工具，靠调用入口拦截
 
-    assert "bash" not in apply_agent_tool_filter(FilterParams(all=ALL_TOOLS, disallowed=["bash"]))
-    assert apply_agent_tool_filter(FilterParams(all=ALL_TOOLS, allowed=["read_file", "grep"])) == ["read_file", "grep"]
-    both = apply_agent_tool_filter(FilterParams(all=ALL_TOOLS, allowed=["read_file", "bash"], disallowed=["bash"]))
-    assert both == ["read_file"]
+    assert "run" not in apply_agent_tool_filter(FilterParams(all=ALL_TOOLS, disallowed=["run"]))
+    assert apply_agent_tool_filter(FilterParams(all=ALL_TOOLS, allowed=["read", "search"])) == ["read", "search"]
+    both = apply_agent_tool_filter(FilterParams(all=ALL_TOOLS, allowed=["read", "run"], disallowed=["run"]))
+    assert both == ["read"]
 
     # 后台 + 白名单：先取后台白名单交集，再按角色白名单收窄
-    assert apply_agent_tool_filter(FilterParams(all=ALL_TOOLS, background=True, allowed=["bash", "grep", "Agent"])) == ["bash", "grep"]
+    assert apply_agent_tool_filter(FilterParams(all=ALL_TOOLS, background=True, allowed=["run", "search", "Agent"])) == ["run", "search"]
     # 后台元工具：is_system 会绕过白名单，必须显式剔除
     assert background_denied_tools(True) == AGENT_META_TOOLS
     assert background_denied_tools(False) == []
@@ -266,9 +266,9 @@ def test_build_forked_messages_copies_history_and_fixes_dangling_tool_use():
 
     parent = Conversation()
     parent.add_user("原始需求")
-    parent.add_assistant("我来看看", tool_uses=[ToolUseBlock("a", "read_file", {"path": "x"})])
+    parent.add_assistant("我来看看", tool_uses=[ToolUseBlock("a", "read", {"path": "x"})])
     parent.add_tool_results([ToolResultBlock("a", "内容", False)])
-    parent.add_assistant("看完了", tool_uses=[ToolUseBlock("b", "read_file", {"path": "y"}), ToolUseBlock("c", "grep", {"pattern": "z"})])
+    parent.add_assistant("看完了", tool_uses=[ToolUseBlock("b", "read", {"path": "y"}), ToolUseBlock("c", "search", {"pattern": "z"})])
     forked = build_forked_messages(parent.messages(), "继续")
 
     assert len(forked) == 6  # 4 条父消息 + 补齐的 placeholder + 任务
@@ -302,7 +302,7 @@ def test_run_to_completion_returns_last_assistant_text(tmp_path):
 
 def test_run_to_completion_executes_tools_and_reports_events(tmp_path):
     provider = FakeProvider([
-        [ToolCallComplete("a", "write_file", {"path": "a.txt", "content": "hello"}), StreamEnd(stop_reason="tool_calls", input_tokens=10)],
+        [ToolCallComplete("a", "write", {"path": "a.txt", "content": "hello"}), StreamEnd(stop_reason="tool_calls", input_tokens=10)],
         [TextDelta("写好了"), StreamEnd(input_tokens=5, output_tokens=2)],
     ])
 
@@ -320,12 +320,12 @@ def test_run_to_completion_executes_tools_and_reports_events(tmp_path):
     forwarded = []
     while not events.empty():
         forwarded.append(events.get_nowait())
-    assert [e.tool.name for e in forwarded if e.tool] == ["write_file"]
+    assert [e.tool.name for e in forwarded if e.tool] == ["write"]
     assert sum(e.input_tokens for e in forwarded) == 15
 
 
 def test_run_to_completion_raises_on_max_turns(tmp_path):
-    script = [[ToolCallComplete("a", "glob", {"pattern": "*"}), StreamEnd(stop_reason="tool_calls")]]
+    script = [[ToolCallComplete("a", "find", {"pattern": "*"}), StreamEnd(stop_reason="tool_calls")]]
     provider = FakeProvider(script)
     agent = Agent(provider, new_default_registry(tmp_path), "system", cwd=str(tmp_path), max_turns=2, origin="definition")
 
@@ -361,7 +361,7 @@ def test_run_to_completion_maps_cancellation_and_errors(tmp_path):
 
 def test_dont_ask_short_circuits_ask_decisions(tmp_path):
     provider = FakeProvider([
-        [ToolCallComplete("a", "bash", {"command": "echo hi"}), StreamEnd(stop_reason="tool_calls")],
+        [ToolCallComplete("a", "run", {"command": "echo hi"}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("done"), StreamEnd()],
     ])
     agent = Agent(provider, new_default_registry(tmp_path), "system", cwd=str(tmp_path), dont_ask=True, origin="definition")
@@ -379,12 +379,12 @@ def test_approval_upgrader_receives_labelled_request(tmp_path):
         return "allow_once", True
 
     script = [
-        [ToolCallComplete("a", "bash", {"command": "echo hi"}), StreamEnd(stop_reason="tool_calls")],
+        [ToolCallComplete("a", "run", {"command": "echo hi"}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("done"), StreamEnd()],
     ]
     agent = Agent(FakeProvider(script), new_default_registry(tmp_path), "system", cwd=str(tmp_path), approval_upgrader=upgrader, origin="definition")
     asyncio.run(agent.run_to_completion(Conversation(), "跑命令"))
-    assert seen and seen[0].tool_name == "bash"
+    assert seen and seen[0].tool_name == "run"
 
     # upgrader 说「没处理」时退回自己的审批通道；没有审批通道就是明确的拒绝理由
     async def decline(request):
@@ -430,7 +430,7 @@ def test_agent_tool_definition_path_returns_final_text(tmp_path):
     request = provider.requests[0]
     assert request.system.stable.startswith("你是一个文件搜索专家")   # 角色系统提示生效
     names = [item["name"] for item in request.tools]
-    assert "write_file" not in names and "edit_file" not in names and "Agent" not in names
+    assert "write" not in names and "edit" not in names and "Agent" not in names
 
 
 def test_agent_tool_unknown_type_and_ready_guard(tmp_path):
@@ -548,7 +548,7 @@ def test_agent_tool_switches_model_through_the_host_factory(tmp_path):
         built.append(model)
         return FakeProvider([[TextDelta("小模型答的"), StreamEnd()]])
 
-    write_agent(tmp_path, "tiny", "只读小活", description="小模型", model="haiku", disallowedTools=["write_file"])
+    write_agent(tmp_path, "tiny", "只读小活", description="小模型", model="haiku", disallowedTools=["write"])
     catalog = load_catalog(tmp_path, user_dir=tmp_path / "nouser")
     host = make_host(FakeProvider([[TextDelta("父模型答的"), StreamEnd()]]), tmp_path)
     host.provider_factory = factory
@@ -591,7 +591,7 @@ def test_manager_launch_completes_and_notifies(tmp_path):
         agent = Agent(provider, new_default_registry(tmp_path), "system", cwd=str(tmp_path), origin="definition")
         manager = Manager()
         task_id = await manager.launch(agent, Conversation(), "w1", "任务")
-        assert manager.get(task_id).status is Status.RUNNING
+        assert manager.get(task_id).status is Status.QUEUED
         assert await manager.subscribe_done().get() == task_id
         await manager.wait_all()
         task = manager.get(task_id)
@@ -755,10 +755,10 @@ def test_launch_fork_shares_the_subagent_base(tmp_path):
     events: asyncio.Queue = asyncio.Queue()
 
     async def run():
-        return await launch_fork(ForkLaunchOpts(provider=provider, registry=new_default_registry(tmp_path), conversation=conv, allowed_tools=["read_file"], events=events, origin="skill", cwd=str(tmp_path)))
+        return await launch_fork(ForkLaunchOpts(provider=provider, registry=new_default_registry(tmp_path), conversation=conv, allowed_tools=["read"], events=events, origin="skill", cwd=str(tmp_path)))
 
     assert asyncio.run(run()) == "fork 文本"
-    assert [item["name"] for item in provider.requests[0].tools] == ["read_file"]
+    assert [item["name"] for item in provider.requests[0].tools] == ["read"]
     assert provider.requests[0].messages[0].content == "渲染后的 SOP"
 
 
@@ -787,7 +787,7 @@ def test_shipped_example_role_parses(tmp_path):
     assert definition.name == "security-reviewer"
     assert definition.dont_ask is True and definition.permission_mode == "default"
     assert definition.max_turns == 20
-    assert definition.disallowed_tools == ["Agent", "write_file", "edit_file", "bash"]
+    assert definition.disallowed_tools == ["Agent", "write", "edit", "run"]
     assert "安全审查" in definition.system_prompt
     # 示例文件的扩展名不是 .md，因此不会被自动加载
     catalog = load_catalog(example.parents[2], user_dir=tmp_path / "nouser")

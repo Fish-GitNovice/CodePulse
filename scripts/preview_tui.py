@@ -74,12 +74,12 @@ def _seed(app: CodePulseApp) -> None:
     log.write(user_block("分析当前项目的代码结构，并给出详细说明"))
     log.write(status_line("⠹", "Thinking", 12))
     for name, arguments, status, duration in (
-        ("grep", {"pattern": "src/**/*.py"}, "ok", 2.3),
-        ("read_file", {"path": "package.json"}, "ok", 0.8),
-        ("glob", {"pattern": "src/"}, "ok", 1.1),
+        ("search", {"pattern": "src/**/*.py"}, "ok", 2.3),
+        ("read", {"path": "package.json"}, "ok", 0.8),
+        ("find", {"pattern": "src/"}, "ok", 1.1),
     ):
         log.write(tool_line(name, arguments, status=status, duration=duration, width=width))
-    log.write(tool_line("grep", {"pattern": "PermissionEngine"},
+    log.write(tool_line("search", {"pattern": "PermissionEngine"},
                         status="running", frame="⠹", duration=0.6, width=width))
     log.write(assistant_block(SAMPLE_REPLY))
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import math
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -11,9 +12,9 @@ from .persist import persist_local_allow, persist_local_directory
 from .rule import RuleSet, normalize_tool
 from .sandbox import PathSandbox
 
-READ_TOOLS = {"read_file", "read_image", "glob", "grep", "load_skill"}
-WRITE_TOOLS = {"write_file", "edit_file", "generate_image"}
-COMMAND_TOOLS = {"bash"}
+READ_TOOLS = {"read", "read_image", "find", "search", "load_skill"}
+WRITE_TOOLS = {"write", "edit", "generate_image"}
+COMMAND_TOOLS = {"run"}
 NETWORK_TOOLS = {"web_search", "web_fetch", "get_weather"}
 SKILL_TOOLS = {"load_skill", "install_skill"}
 FILE_TOOLS = READ_TOOLS | WRITE_TOOLS
@@ -25,9 +26,9 @@ def _content(tool: str, args: dict[str, Any]) -> str:
         if tool == "get_weather":
             return " ".join(str(args.get(key, "")) for key in ("province", "city", "location_id")).strip()
         return str(args.get("query" if tool == "web_search" else "url", ""))
-    if tool == "bash":
+    if tool == "run":
         return str(args.get("command", ""))
-    if tool in WRITE_TOOLS or tool in {"read_file", "read_image"}:
+    if tool in WRITE_TOOLS or tool in {"read", "read_image"}:
         return str(args.get("path", ""))
     if tool == "load_skill":
         return str(args.get("name", ""))
@@ -151,20 +152,32 @@ class PermissionEngine:
             if dynamic:
                 return PermissionDecision("ask", "Skill 专属工具可能产生副作用，需要确认", "skill_confirmation")
             return PermissionDecision("ask", "委派子 Agent / 操作后台任务会启动独立上下文，需要确认", "agent_confirmation")
-        required = {"bash": ("command",), "read_file": ("path",), "read_image": ("path",), "generate_image": ("prompt", "path"), "write_file": ("path", "content"), "edit_file": ("path", "old_string", "new_string"), "glob": ("pattern",), "grep": ("pattern",), "load_skill": ("name",), "install_skill": ("source",)}[tool]
+        required = {"run": ("command",), "read": ("path",), "read_image": ("path",), "generate_image": ("prompt", "path"), "write": ("path", "content"), "edit": ("path", "old_string", "new_string"), "find": ("pattern",), "search": ("pattern",), "load_skill": ("name",), "install_skill": ("source",)}[tool]
         for key in required:
             if not isinstance(args.get(key), str) or (key not in {"content", "new_string"} and not args[key].strip()):
                 return PermissionDecision("deny", f"参数 {key} 必须为有效字符串", "invalid_arguments")
-        optional = {"path", "glob"} if tool == "grep" else {"path"} if tool == "glob" else {"size"} if tool == "generate_image" else set()
+        optional = {"path", "glob"} if tool == "search" else {"path"} if tool == "find" else {"size"} if tool == "generate_image" else {"timeout"} if tool == "run" else {"offset", "limit"} if tool == "read" else set()
         for key, item in args.items():
+            if tool == "read" and key in {"offset", "limit"}:
+                if isinstance(item, bool) or not isinstance(item, int) or not 1 <= item <= (2000 if key == "limit" else 10000000):
+                    return PermissionDecision("deny", f"{key} 超出允许的整数范围", "invalid_arguments")
+                continue
+            if tool == "run" and key == "timeout":
+                try:
+                    seconds = float(item)
+                    if isinstance(item, bool) or not math.isfinite(seconds) or seconds <= 0:
+                        raise ValueError
+                except (ValueError, TypeError, OverflowError):
+                    return PermissionDecision("deny", "timeout 必须为正的有限秒数", "invalid_arguments")
+                continue
             if key not in set(required) | optional or not isinstance(item, str):
                 return PermissionDecision("deny", f"无效或未知参数：{key}", "invalid_arguments")
         if tool in FILE_TOOLS and (not isinstance(args.get("path", "."), str) or "\0" in args.get("path", ".")):
             return PermissionDecision("deny", "文件路径无效", "invalid_arguments")
-        if tool == "bash" and "\0" in args["command"]:
+        if tool == "run" and "\0" in args["command"]:
             return PermissionDecision("deny", "命令包含空字符", "invalid_arguments")
         value = _content(tool, args)
-        if tool == "bash":
+        if tool == "run":
             reason = dangerous_command_reason(value)
             if reason:
                 return PermissionDecision("deny", reason, "dangerous_command")
@@ -177,13 +190,13 @@ class PermissionEngine:
             if effect == "deny":
                 return PermissionDecision(effect, reason, "rule")
 
-        if tool in {"write_file", "edit_file"} and self.mode == "plan" and self._plan_file(str(args.get("path", ""))):
+        if tool in {"write", "edit"} and self.mode == "plan" and self._plan_file(str(args.get("path", ""))):
             return PermissionDecision("allow", "规划文件例外", "plan_file")
         if self.mode == "plan" and tool not in READ_TOOLS:
             return PermissionDecision("deny", "规划模式只允许读取项目和写入 .codepulse/plans 规划文件", "plan_mode_blocked")
-        # glob/grep 的规则和会话放行只约束模式，不约束搜索路径；项目外路径要单独确认。
+        # find/search 的规则和会话放行只约束模式，不约束搜索路径；项目外路径要单独确认。
         # read/write/edit 的规则按具体路径授权，可以放行项目外目标。
-        path_scoped = tool in {"read_file", "read_image", *WRITE_TOOLS} and (rule is not None or (tool, value) in self._session_allows)
+        path_scoped = tool in {"read", "read_image", *WRITE_TOOLS} and (rule is not None or (tool, value) in self._session_allows)
         if outside and self.mode != "bypassPermissions" and not path_scoped:
             return PermissionDecision(
                 "ask",
@@ -197,7 +210,7 @@ class PermissionEngine:
         if (tool, value) in self._session_allows:
             return PermissionDecision("allow", "本次会话已允许", "session_allow")
 
-        if tool == "bash" and not re.search(r"[\r\n]", value) and _SAFE_COMMANDS.fullmatch(value.strip()):
+        if tool == "run" and not re.search(r"[\r\n]", value) and _SAFE_COMMANDS.fullmatch(value.strip()):
             safe = True
             if re.match(r"^git\s+diff\b", value.strip(), re.I):
                 flags = set(value.strip().split()[2:])
@@ -211,7 +224,7 @@ class PermissionEngine:
             return PermissionDecision("allow", "bypassPermissions 模式", "mode_allow")
         if self.mode == "acceptEdits" and tool in WRITE_TOOLS:
             return PermissionDecision("allow", "acceptEdits 模式", "mode_allow")
-        category = "command" if tool == "bash" else "write"
+        category = "command" if tool == "run" else "write"
         return PermissionDecision("ask", "该操作需要确认", f"{category}_confirmation")
 
     def request(self, tool_name: str, args: dict[str, Any], decision: PermissionDecision) -> PermissionRequest:
@@ -240,10 +253,10 @@ class PermissionEngine:
     def allow_always(self, tool_name: str, args: dict[str, Any]) -> Path:
         tool = normalize_tool(tool_name)
         value = self._grant_value(tool, args)
-        if tool in WRITE_TOOLS or tool in {"read_file", "read_image"}:
+        if tool in WRITE_TOOLS or tool in {"read", "read_image"}:
             value = str(self.sandbox.resolve(value))
-        elif tool in {"glob", "grep"}:
-            # glob / grep 是只读工具，本来就会走 READ_TOOLS 自动放行；唯一会弹窗的
+        elif tool in {"find", "search"}:
+            # find / search 是只读工具，本来就会走 READ_TOOLS 自动放行；唯一会弹窗的
             # 是"搜索路径在项目外"这条检查，而它排在规则放行之前。所以对它们而言
             # 存一条 pattern 规则永远轮不到生效——用户点了"永久允许"下次照样弹窗。
             # 真正有效的持久化是把搜索根目录挂成受信任目录（范围比"该 pattern 全局

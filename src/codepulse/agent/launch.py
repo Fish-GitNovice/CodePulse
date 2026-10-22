@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..compact import new_session_runtime
@@ -21,6 +22,7 @@ from ..llm import Provider
 from ..permission import PermissionEngine, PermissionPrompt
 from ..tool import Registry
 from . import MAX_ITERATIONS, Agent, Origin
+from .context import current_caller
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..compact import SessionRuntime
@@ -49,6 +51,7 @@ class ForkLaunchOpts:
     origin: Origin = "fork"
     denied_tools: list[str] = field(default_factory=list)
     runtime: "SessionRuntime | None" = None
+    file_history: object | None = None
 
 
 async def launch_fork(opts: ForkLaunchOpts) -> str:
@@ -57,13 +60,21 @@ async def launch_fork(opts: ForkLaunchOpts) -> str:
     异常直接透传：调用方（Agent 工具 / Skill 执行器）自己决定怎么呈现失败。
     """
     runtime = opts.runtime or new_session_runtime(opts.cwd or opts.registry.cwd)
+    caller = current_caller()
+    history, limit = opts.file_history, opts.max_iterations
+    if caller is not None:
+        parent = caller[0]
+        limit = min(limit, parent.max_iterations)
+        if history is None and Path(opts.cwd or opts.registry.cwd).resolve() == Path(parent.cwd).resolve():
+            history = parent.file_history
     agent = Agent(
         opts.provider,
         opts.registry,
         system_prompt=opts.system_prompt or None,
         version=opts.version,
         cwd=opts.cwd,
-        max_turns=opts.max_iterations,
+        max_turns=limit,
+        file_history=history,
         permission_engine=opts.permission_engine,
         permission_prompt=opts.permission_prompt,
         context_runtime=runtime,

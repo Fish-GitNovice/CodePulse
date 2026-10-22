@@ -67,9 +67,9 @@ def test_blank_activity_space_never_hovers_opens_or_shows_tooltip(qapp, monkeypa
 
 
 @pytest.mark.parametrize('name, arguments', [
-    ('read_file', {'path': 'C:/project/README.md'}),
-    ('bash', {'command': 'dir /b C:/project'}),
-    ('glob', {'pattern': 'C:/project/*'}),
+    ('read', {'path': 'C:/project/README.md'}),
+    ('run', {'command': 'dir /b C:/project'}),
+    ('find', {'pattern': 'C:/project/*'}),
 ])
 def test_real_tool_rows_retain_noninteractive_trailing_space(qapp, name, arguments):
     record = ToolRecord(ToolEvent('hit-check', name, arguments, Phase.END, Result('done', False)))

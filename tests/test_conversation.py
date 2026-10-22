@@ -35,17 +35,17 @@ def test_add_assistant_with_blocks():
     c = Conversation()
     c.add_assistant(
         "好的",
-        tool_uses=[ToolUseBlock(tool_use_id="t1", name="read_file", input={"path": "a.py"})],
+        tool_uses=[ToolUseBlock(tool_use_id="t1", name="read", input={"path": "a.py"})],
         thinking_blocks=[ThinkingBlock(thinking="想想", signature="sig==")],
     )
     m = c.messages()[0]
-    assert m.tool_uses[0].name == "read_file"
+    assert m.tool_uses[0].name == "read"
     assert m.thinking_blocks[0].signature == "sig=="
 
 
 def test_add_tool_result_is_user_message():
     c = Conversation()
-    c.add_assistant("查一下", tool_uses=[ToolUseBlock("t1", "read_file", {})])
+    c.add_assistant("查一下", tool_uses=[ToolUseBlock("t1", "read", {})])
     c.add_tool_result("t1", "文件内容")
     msgs = c.messages()
     assert msgs[-1].role == "user"
@@ -81,9 +81,9 @@ def test_message_chars_takes_the_larger_protocol_view():
     c = Conversation()
     c.add_assistant(
         long_text,
-        tool_uses=[ToolUseBlock("tu_1", "read_file", {"path": "a" * 200}, "{}")],
+        tool_uses=[ToolUseBlock("tu_1", "read", {"path": "a" * 200}, "{}")],
         thinking_blocks=[ThinkingBlock("思考" * 100, "sig")],
-        response_items=[{"type": "function_call", "name": "read_file", "arguments": "{}"}],
+        response_items=[{"type": "function_call", "name": "read", "arguments": "{}"}],
     )
     message = c.history[0]
     blocks_view = len(long_text) + len('{"path": "' + "a" * 200 + '"}') + len("思考" * 100) + len("sig")
@@ -98,6 +98,6 @@ def test_message_chars_without_response_items_is_unchanged():
 
     c = Conversation()
     c.add_user("你好")
-    c.add_assistant("回复", tool_uses=[ToolUseBlock("tu_1", "bash", {"command": "ls"}, "{}")])
+    c.add_assistant("回复", tool_uses=[ToolUseBlock("tu_1", "run", {"command": "ls"}, "{}")])
     assert _message_chars(c.history[0]) == len("你好")
     assert _message_chars(c.history[1]) == len("回复") + len('{"command": "ls"}')

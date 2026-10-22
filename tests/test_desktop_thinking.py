@@ -346,8 +346,8 @@ def test_thinking_precedes_tool_rounds_and_footer_follows_answer(transcript, qap
         for index in (1, 2):
             transcript.append_text(f"第 {index} 步说明。")
             tool_id = f"read-{index}"
-            transcript.tool_event(ToolEvent(tool_id, "read_file", {"path": "a"}, Phase.START))
-            transcript.tool_event(ToolEvent(tool_id, "read_file", {"path": "a"}, Phase.END, Result("ok", False)))
+            transcript.tool_event(ToolEvent(tool_id, "read", {"path": "a"}, Phase.START))
+            transcript.tool_event(ToolEvent(tool_id, "read", {"path": "a"}, Phase.END, Result("ok", False)))
             if not reasoning_first:
                 transcript.reasoning("工具之后收到的思考。")
             activity.begin_waiting(index)
@@ -411,10 +411,10 @@ def test_event_queue_retries_and_tool_rounds(qapp, monkeypatch, tmp_path):
         assert window.transcript.current.body.toPlainText() == ""
         feed(Event(text="重试后的内容"))
         # Starting a tool during the fade must cancel the old fade callback.
-        feed(Event(tool=ToolEvent("read-1", "read_file", {"path": "a"}, Phase.START), iteration=1))
+        feed(Event(tool=ToolEvent("read-1", "read", {"path": "a"}, Phase.START), iteration=1))
         assert label._timer.isActive() and "执行工具" in label.text()
         assert "思考" not in label.text()
-        feed(Event(tool=ToolEvent("read-1", "read_file", {"path": "a"}, Phase.END, Result("ok", False)), iteration=1))
+        feed(Event(tool=ToolEvent("read-1", "read", {"path": "a"}, Phase.END, Result("ok", False)), iteration=1))
         feed(Event(iteration=2))
         assert label._shimmer and label._timer.isActive()
         # Repeated usage/iteration metadata cannot restart a streaming label.

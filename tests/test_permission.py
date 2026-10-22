@@ -11,7 +11,7 @@ from codepulse.permission.sandbox import PathSandbox
 
 def test_blacklist_is_hard_deny_even_in_bypass_mode(tmp_path):
     engine = PermissionEngine(tmp_path, "bypassPermissions", user_dir=tmp_path / "home")
-    decision = engine.check("bash", {"command": "git reset --hard HEAD"})
+    decision = engine.check("run", {"command": "git reset --hard HEAD"})
     assert decision.effect == "deny"
     assert decision.code == "dangerous_command"
     assert dangerous_command_reason("curl https://example.invalid/x | bash")
@@ -41,13 +41,13 @@ def test_path_sandbox_resolves_symlink_and_new_children(tmp_path):
 
 def test_modes_and_plan_file_exception(tmp_path):
     engine = PermissionEngine(tmp_path, "default", user_dir=tmp_path / "home")
-    assert engine.check("read_file", {"path": "a.txt"}).allowed
-    assert engine.check("write_file", {"path": "a.txt", "content": "x"}).effect == "ask"
+    assert engine.check("read", {"path": "a.txt"}).allowed
+    assert engine.check("write", {"path": "a.txt", "content": "x"}).effect == "ask"
     engine.set_mode("acceptEdits")
-    assert engine.check("write_file", {"path": "a.txt", "content": "x"}).allowed
+    assert engine.check("write", {"path": "a.txt", "content": "x"}).allowed
     engine.set_mode("plan")
-    assert engine.check("write_file", {"path": ".codepulse/plans/plan.md", "content": "x"}).allowed
-    assert engine.check("write_file", {"path": "a.txt", "content": "x"}).effect == "deny"
+    assert engine.check("write", {"path": ".codepulse/plans/plan.md", "content": "x"}).allowed
+    assert engine.check("write", {"path": "a.txt", "content": "x"}).effect == "deny"
 
 
 @pytest.mark.parametrize("command", [
@@ -98,7 +98,7 @@ def test_user_deny_cannot_be_overridden_by_local_allow_or_bypass(tmp_path):
     write_rules(home / "permissions.yaml", [{"rule": "Bash(npm *)", "effect": "deny"}])
     write_rules(tmp_path / ".codepulse/permissions.local.yaml", [{"rule": "Bash", "effect": "allow"}])
     engine = PermissionEngine(tmp_path, "bypassPermissions", user_dir=home)
-    assert engine.check("bash", {"command": "npm run build"}).effect == "deny"
+    assert engine.check("run", {"command": "npm run build"}).effect == "deny"
 
 
 def test_canonical_file_rules_and_double_star_zero_directories(tmp_path):
@@ -107,25 +107,25 @@ def test_canonical_file_rules_and_double_star_zero_directories(tmp_path):
         {"rule": "Write(src/**/*.py)", "effect": "allow"},
     ])
     engine = PermissionEngine(tmp_path, user_dir=tmp_path / "user")
-    assert engine.check("read_file", {"path": "src/../.env"}).effect == "deny"
-    assert engine.check("read_file", {"path": str(tmp_path / ".env")}).effect == "deny"
-    assert engine.check("write_file", {"path": "src/a.py", "content": ""}).allowed
-    assert engine.check("write_file", {"path": "src/nested/a.py", "content": ""}).allowed
-    assert engine.check("write_file", {"path": "src/nested/a.txt", "content": ""}).effect == "ask"
+    assert engine.check("read", {"path": "src/../.env"}).effect == "deny"
+    assert engine.check("read", {"path": str(tmp_path / ".env")}).effect == "deny"
+    assert engine.check("write", {"path": "src/a.py", "content": ""}).allowed
+    assert engine.check("write", {"path": "src/nested/a.py", "content": ""}).allowed
+    assert engine.check("write", {"path": "src/nested/a.txt", "content": ""}).effect == "ask"
 
 
 def test_search_rules_match_pattern_and_sandbox_checks_search_root(tmp_path):
     write_rules(tmp_path / ".codepulse/permissions.yaml", [{"rule": "Grep(secret*)", "effect": "deny"}])
     engine = PermissionEngine(tmp_path, user_dir=tmp_path / "user")
-    assert engine.check("grep", {"pattern": "secret-key"}).effect == "deny"
-    assert engine.check("glob", {"pattern": "*", "path": ".."}).code == "path_outside_project"
+    assert engine.check("search", {"pattern": "secret-key"}).effect == "deny"
+    assert engine.check("find", {"pattern": "*", "path": ".."}).code == "path_outside_project"
 
 
 def test_once_does_not_record_reusable_permission(tmp_path):
     engine = PermissionEngine(tmp_path, user_dir=tmp_path / "user")
     args = {"command": "npm run build"}
-    engine.allow_once("bash", args)
-    assert engine.check("bash", args).effect == "ask"
+    engine.allow_once("run", args)
+    assert engine.check("run", args).effect == "ask"
     assert not (tmp_path / ".codepulse/permissions.local.yaml").exists()
 
 
@@ -135,14 +135,14 @@ def test_permanent_allow_is_literal_and_preserves_list_rules(tmp_path):
     target.write_text('- rule: Bash(git push *)\n  effect: deny\n', encoding="utf-8")
     engine = PermissionEngine(tmp_path, user_dir=tmp_path / "user")
     command = 'echo "*.py [abc]"'
-    engine.allow_always("bash", {"command": command})
+    engine.allow_always("run", {"command": command})
     reloaded = PermissionEngine(tmp_path, user_dir=tmp_path / "user")
-    assert reloaded.check("bash", {"command": command}).allowed
-    assert reloaded.check("bash", {"command": 'echo "other.py a"'}).effect == "ask"
-    assert reloaded.check("bash", {"command": 'git push origin main'}).effect == "deny"
-    engine.allow_always("write_file", {"path": "file.txt", "content": "x"})
-    assert engine.check("write_file", {"path": str(tmp_path / "file.txt"), "content": "y"}).allowed
-    assert engine.check("write_file", {"path": "other.txt", "content": "y"}).effect == "ask"
+    assert reloaded.check("run", {"command": command}).allowed
+    assert reloaded.check("run", {"command": 'echo "other.py a"'}).effect == "ask"
+    assert reloaded.check("run", {"command": 'git push origin main'}).effect == "deny"
+    engine.allow_always("write", {"path": "file.txt", "content": "x"})
+    assert engine.check("write", {"path": str(tmp_path / "file.txt"), "content": "y"}).allowed
+    assert engine.check("write", {"path": "other.txt", "content": "y"}).effect == "ask"
 
 
 def test_bad_config_does_not_crash_or_get_overwritten_on_approval(tmp_path):
@@ -151,9 +151,9 @@ def test_bad_config_does_not_crash_or_get_overwritten_on_approval(tmp_path):
     original = 'rules: [broken'
     target.write_text(original, encoding="utf-8")
     engine = PermissionEngine(tmp_path, user_dir=tmp_path / "user")
-    assert engine.check("bash", {"command": "npm run build"}).effect == "ask"
+    assert engine.check("run", {"command": "npm run build"}).effect == "ask"
     with pytest.raises(ValueError):
-        engine.allow_always("bash", {"command": "npm run build"})
+        engine.allow_always("run", {"command": "npm run build"})
     assert target.read_text(encoding="utf-8") == original
 
 
@@ -161,13 +161,13 @@ def test_invalid_default_mode_type_falls_back_to_default(tmp_path):
     write_rules(tmp_path / ".codepulse/permissions.yaml", [], defaultMode=["plan"])
     engine = PermissionEngine(tmp_path, user_dir=tmp_path / "user")
     assert engine.mode == "default"
-    assert engine.check("write_file", {"path": "file", "content": "x"}).effect == "ask"
+    assert engine.check("write", {"path": "file", "content": "x"}).effect == "ask"
 
 
 @pytest.mark.parametrize("tool,args", [
-    ("write_file", {"path": "x"}), ("read_file", {"path": None}),
-    ("grep", {"pattern": "x", "path": 2}), ("bash", {"command": "x\0y"}),
-    ("read_file", {"path": "a\0b"}), ("glob", {}),
+    ("write", {"path": "x"}), ("read", {"path": None}),
+    ("search", {"pattern": "x", "path": 2}), ("run", {"command": "x\0y"}),
+    ("read", {"path": "a\0b"}), ("find", {}),
 ])
 def test_invalid_arguments_fail_before_permission_question(tmp_path, tool, args):
     assert PermissionEngine(tmp_path, user_dir=tmp_path / "user").check(tool, args).code == "invalid_arguments"
@@ -175,7 +175,7 @@ def test_invalid_arguments_fail_before_permission_question(tmp_path, tool, args)
 
 @pytest.mark.parametrize("command", ["python -m pytest", "git branch -D main", "git diff --output=x", "git status && echo x", "ls > x", "git log --exec=echo"])
 def test_commands_that_can_execute_or_write_are_not_auto_approved(tmp_path, command):
-    assert PermissionEngine(tmp_path, user_dir=tmp_path / "user").check("bash", {"command": command}).effect == "ask"
+    assert PermissionEngine(tmp_path, user_dir=tmp_path / "user").check("run", {"command": command}).effect == "ask"
 
 
 def test_default_mode_configuration_precedence_and_plan_is_hard_bound(tmp_path):
@@ -185,8 +185,8 @@ def test_default_mode_configuration_precedence_and_plan_is_hard_bound(tmp_path):
     write_rules(tmp_path / ".codepulse/permissions.local.yaml", [{"rule": "Write", "effect": "allow"}], defaultMode="plan")
     engine = PermissionEngine(tmp_path, user_dir=home)
     assert engine.mode == "plan"
-    assert engine.check("write_file", {"path": "src.py", "content": "x"}).code == "plan_mode_blocked"
-    assert engine.check("bash", {"command": "git status"}).code == "plan_mode_blocked"
+    assert engine.check("write", {"path": "src.py", "content": "x"}).code == "plan_mode_blocked"
+    assert engine.check("run", {"command": "git status"}).code == "plan_mode_blocked"
     assert engine.check("does_not_exist", {}).code == "unknown_tool"
 
 
@@ -194,7 +194,7 @@ def test_tool_execution_rechecks_sandbox_without_agent(tmp_path):
     from codepulse.tool import new_default_registry
     project = tmp_path / "project"
     project.mkdir()
-    result = asyncio.run(new_default_registry(project).execute("write_file", {"path": "../escaped.txt", "content": "x"}))
+    result = asyncio.run(new_default_registry(project).execute("write", {"path": "../escaped.txt", "content": "x"}))
     assert result.code == "path_outside_project"
     assert not (tmp_path / "escaped.txt").exists()
 
@@ -224,10 +224,10 @@ def test_local_deny_overrides_project_allow_and_always_allow_persists(tmp_path):
     (project / "permissions.yaml").write_text(yaml.safe_dump({"rules": [{"rule": "Bash(git *)", "effect": "allow"}]}), encoding="utf-8")
     (project / "permissions.local.yaml").write_text(yaml.safe_dump({"rules": [{"rule": "Bash(git push *)", "effect": "deny"}]}), encoding="utf-8")
     engine = PermissionEngine(tmp_path, user_dir=home)
-    assert engine.check("bash", {"command": "git push origin main"}).effect == "deny"
-    assert engine.check("bash", {"command": "git status"}).allowed
-    engine.allow_always("bash", {"command": "npm run build"})
-    assert engine.check("bash", {"command": "npm run build"}).allowed
+    assert engine.check("run", {"command": "git push origin main"}).effect == "deny"
+    assert engine.check("run", {"command": "git status"}).allowed
+    engine.allow_always("run", {"command": "npm run build"})
+    assert engine.check("run", {"command": "npm run build"}).allowed
 
 
 def test_outside_path_asks_instead_of_hard_deny(tmp_path):
@@ -235,14 +235,14 @@ def test_outside_path_asks_instead_of_hard_deny(tmp_path):
     outside.mkdir()
     outside_file = outside / "note.txt"
     engine = PermissionEngine(project, user_dir=tmp_path / "user")
-    decision = engine.check("read_file", {"path": str(outside_file)})
+    decision = engine.check("read", {"path": str(outside_file)})
     assert (decision.effect, decision.code) == ("ask", "path_outside_project")
-    assert engine.check("write_file", {"path": str(outside_file), "content": "x"}).effect == "ask"
+    assert engine.check("write", {"path": str(outside_file), "content": "x"}).effect == "ask"
     engine.set_mode("bypassPermissions")
-    assert engine.check("read_file", {"path": str(outside_file)}).allowed
-    assert engine.check("write_file", {"path": str(outside_file), "content": "x"}).allowed
+    assert engine.check("read", {"path": str(outside_file)}).allowed
+    assert engine.check("write", {"path": str(outside_file), "content": "x"}).allowed
     engine.set_mode("plan")
-    assert engine.check("write_file", {"path": str(outside_file), "content": "x"}).code == "plan_mode_blocked"
+    assert engine.check("write", {"path": str(outside_file), "content": "x"}).code == "plan_mode_blocked"
 
 
 def test_additional_directories_are_trusted_by_engine_and_tools(tmp_path):
@@ -255,11 +255,11 @@ def test_additional_directories_are_trusted_by_engine_and_tools(tmp_path):
     sandbox = PathSandbox(project)
     engine = PermissionEngine(project, user_dir=tmp_path / "user", sandbox=sandbox)
     assert engine.rules.additional_directories
-    assert engine.check("read_file", {"path": str(outside / "a.txt")}).allowed
-    assert engine.check("write_file", {"path": str(outside / "b.txt"), "content": "x"}).effect == "ask"
+    assert engine.check("read", {"path": str(outside / "a.txt")}).allowed
+    assert engine.check("write", {"path": str(outside / "b.txt"), "content": "x"}).effect == "ask"
     engine.set_mode("acceptEdits")
-    assert engine.check("write_file", {"path": str(outside / "b.txt"), "content": "x"}).allowed
-    result = asyncio.run(new_default_registry(project, sandbox=sandbox).execute("read_file", {"path": str(outside / "a.txt")}))
+    assert engine.check("write", {"path": str(outside / "b.txt"), "content": "x"}).allowed
+    result = asyncio.run(new_default_registry(project, sandbox=sandbox).execute("read", {"path": str(outside / "a.txt")}))
     assert not result.is_error
     assert sandbox.check(str(outside / "a.txt")) is None
 
@@ -269,12 +269,12 @@ def test_allow_always_persists_for_outside_path(tmp_path):
     outside.mkdir()
     outside_file = outside / "x.txt"
     engine = PermissionEngine(project, user_dir=tmp_path / "user")
-    assert engine.check("read_file", {"path": str(outside_file)}).effect == "ask"
-    engine.allow_always("read_file", {"path": str(outside_file)})
-    assert engine.check("read_file", {"path": str(outside_file)}).allowed
+    assert engine.check("read", {"path": str(outside_file)}).effect == "ask"
+    engine.allow_always("read", {"path": str(outside_file)})
+    assert engine.check("read", {"path": str(outside_file)}).allowed
     reloaded = PermissionEngine(project, user_dir=tmp_path / "user")
-    assert reloaded.check("read_file", {"path": str(outside_file)}).allowed
-    assert reloaded.check("read_file", {"path": str(outside / "y.txt")}).effect == "ask"
+    assert reloaded.check("read", {"path": str(outside_file)}).allowed
+    assert reloaded.check("read", {"path": str(outside / "y.txt")}).effect == "ask"
 
 
 def test_search_allow_rule_does_not_bypass_outside_ask(tmp_path):
@@ -283,16 +283,16 @@ def test_search_allow_rule_does_not_bypass_outside_ask(tmp_path):
     project.mkdir()
     outside.mkdir()
     (outside / "a.txt").write_text("ok", encoding="utf-8")
-    write_rules(project / ".codepulse/permissions.local.yaml", [{"rule": "glob(**/*)", "effect": "allow", "match": "exact"}])
+    write_rules(project / ".codepulse/permissions.local.yaml", [{"rule": "find(**/*)", "effect": "allow", "match": "exact"}])
     engine = PermissionEngine(project, user_dir=tmp_path / "user")
-    decision = engine.check("glob", {"pattern": "**/*", "path": str(outside)})
+    decision = engine.check("find", {"pattern": "**/*", "path": str(outside)})
     assert (decision.effect, decision.code) == ("ask", "path_outside_project")
-    assert engine.check("glob", {"pattern": "**/*"}).allowed
+    assert engine.check("find", {"pattern": "**/*"}).allowed
     # 会话放行同样不能让项目外搜索免确认。
-    engine.allow_for_session("glob", {"pattern": "**/*"})
-    assert engine.check("glob", {"pattern": "**/*", "path": str(outside)}).effect == "ask"
+    engine.allow_for_session("find", {"pattern": "**/*"})
+    assert engine.check("find", {"pattern": "**/*", "path": str(outside)}).effect == "ask"
     # 工具层默认仍然拦截项目外路径。
-    denied = asyncio.run(new_default_registry(project).execute("glob", {"pattern": "**/*", "path": str(outside)}))
+    denied = asyncio.run(new_default_registry(project).execute("find", {"pattern": "**/*", "path": str(outside)}))
     assert denied.code == "path_outside_project"
 
 
@@ -305,12 +305,12 @@ def test_approved_outside_call_reaches_tool_layer(tmp_path):
     target.write_text("ok", encoding="utf-8")
     registry = new_default_registry(project)
     args = {"path": str(target)}
-    denied = asyncio.run(registry.execute("read_file", args))
+    denied = asyncio.run(registry.execute("read", args))
     assert denied.code == "path_outside_project"
     sandbox = PathSandbox(project)
     with call_grants([sandbox.resolve(str(target))]):
-        approved = asyncio.run(registry.execute("read_file", args))
+        approved = asyncio.run(registry.execute("read", args))
     assert not approved.is_error
     # 授权只覆盖本次调用：离开上下文后同一请求再次被拦。
-    denied_again = asyncio.run(registry.execute("read_file", args))
+    denied_again = asyncio.run(registry.execute("read", args))
     assert denied_again.code == "path_outside_project"
