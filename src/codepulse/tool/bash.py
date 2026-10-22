@@ -74,6 +74,8 @@ class Bash(BaseTool):
         command="完整 shell 命令，支持管道与重定向",
         timeout=f"可选，本命令最长执行秒数（1-{int(MAX_BASH_TIMEOUT)}），默认 {int(DEFAULT_BASH_TIMEOUT)}；长命令显式给出",
     )
+    # The executor accepts numeric seconds as well as the legacy string form.
+    parameters['properties']['timeout']['type'] = ['string', 'number']
     requires_permission = True
 
     # 单条命令的默认预算与硬上限（秒）；实例可用构造参数或环境变量覆盖。

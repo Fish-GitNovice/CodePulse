@@ -5,6 +5,7 @@ from pathlib import Path
 from contextlib import nullcontext
 from functools import lru_cache
 import hashlib
+import json
 import shutil
 
 from PySide6.QtCore import QByteArray, QDir, QEvent, QRectF, QSize, Qt, QThreadPool, QTimer, Slot
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
 from . import desktop_theme as theme
 from . import desktop_typography as typography
 from .desktop_typography import text_font
+from .desktop_diff import ADDED_COLOR, REMOVED_COLOR, DiffStatsLabel
 from .desktop_wallpaper import bounded_number
 from .desktop_file_icons import FILE_ICONS
 from .desktop_workspace_widgets import CodeFind, WorkbenchChangeDelegate, WorkbenchHome, WorkspaceCode
@@ -41,7 +43,7 @@ ICONS = {
     "close": '<path d="M6 6l12 12M18 6 6 18"/>',
     "fit": '<path d="M8 3H4v4m12-4h4v4M4 17v4h4m12-4v4h-4"/>',
     "save": '<path d="M12 3v12m-5-5 5 5 5-5M4 18v3h16v-3"/>',
-    "refresh": '<path d="M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 12-2l2 3M4 16l2 3a7 7 0 0 0 12-2"/>',
+    "refresh": '<path d="M20.5 10a8.5 8.5 0 1 0-2.5 8M20.5 4.5V10H15"/>',
     "changes": '<path d="M6 4v11a4 4 0 0 0 4 4h8M6 9h6a4 4 0 0 1 4 4v6"/><circle cx="6" cy="4" r="2"/><circle cx="18" cy="19" r="2"/>',
     "search": '<circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/>',
     "list": '<path d="M9 6h12M9 12h12M9 18h12M3 6h1M3 12h1M3 18h1"/>',
@@ -72,6 +74,25 @@ def _render_icon(source, color, dpr, size):
         # scaling. An implicit viewport clips the right/bottom at 125% and up.
         QSvgRenderer(QByteArray(svg.encode())).render(painter, QRectF(0, 0, size, size))
     return QIcon(pixmap)
+
+
+class WorkspaceEdge(QWidget):
+    """One-pixel divider between the conversation column and the workbench.
+
+    The outer splitter deliberately uses a zero-width handle so hidden panels
+    collapse without a wallpaper strip. A zero-width handle cannot paint the
+    separator itself, and the panel's own stylesheet border is covered by its
+    child pages, so draw the line in a thin overlay above the panel content.
+    """
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setFixedWidth(1)
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.fillRect(self.rect(), theme.token_color("border_strong"))
 
 
 class ImageCanvas(QWidget):
@@ -130,13 +151,13 @@ class DiffHighlighter(QSyntaxHighlighter):
     dark = True
 
     def highlightBlock(self, text):
-        green, red, purple = (("#54cda0", "#ef8590", "#a794e9") if self.dark else
-                              ("#267b50", "#b8404f", "#7055aa"))
-        color = (green if text.startswith("+") else red if text.startswith("-")
-                 else purple if text.startswith("@@") else None)
+        color = (theme.token_color('muted') if text.startswith(('+++ ', '--- ')) else
+                 theme.color(ADDED_COLOR) if text.startswith('+') else
+                 theme.color(REMOVED_COLOR) if text.startswith('-') else
+                 QColor('#a794e9' if self.dark else '#7055aa') if text.startswith('@@') else None)
         if color:
             fmt = QTextCharFormat()
-            fmt.setForeground(QColor(color))
+            fmt.setForeground(color)
             self.setFormat(0, len(text), fmt)
 
 
@@ -223,6 +244,10 @@ class FileWorkspace(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         self.dark = theme.is_dark()
         self.explorer_enabled = host._settings.value("workspace/explorer", False, type=bool)
+        self._compact_explorer = False
+        self._explorer_width = max(160, min(360, host._settings.value(
+            "workspace/explorer_width", 200, type=int)))
+        self._syncing_explorer = False
         self._root = None
         self._context = None
         self._closed = False
@@ -238,6 +263,8 @@ class FileWorkspace(QWidget):
         self.change_rows = []
         self._changes_cache = {}
         self._git_cache = {}
+        self._turn_changes = None
+        self._turn_title = ''
         self._showing_changes = False
         self._build()
         self.apply_palette()
@@ -257,7 +284,7 @@ class FileWorkspace(QWidget):
         self.toggle_button.setToolTip("打开右侧栏 (Ctrl+B)")
         self.toggle_button.setAccessibleName("打开右侧栏")
         QShortcut(QKeySequence("Ctrl+B"), host, activated=self.toggle_button.click)
-        escape = QShortcut(QKeySequence("Escape"), self, activated=lambda: self.set_open(False))
+        escape = QShortcut(QKeySequence("Escape"), self, activated=self._escape)
         escape.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.refresh_toggle_icon()
         host.main_stack.currentChanged.connect(self.sync_visibility)
@@ -318,6 +345,8 @@ class FileWorkspace(QWidget):
         self.open_button = self._tool("plus", "打开本地文件", self.choose_files, row)
         row.addStretch(1)
         self.explorer_button = self._tool("tree", "显示 / 隐藏项目目录", self.toggle_explorer, row)
+        self.explorer_button.setCheckable(True)
+        self.explorer_button.setObjectName("workspaceExplorerToggle")
         self.close_panel = self._tool("close", "收起右侧栏", lambda: self.set_open(False), row)
         self.close_panel.setObjectName("artifactClose")
         outer.addWidget(self.header)
@@ -333,10 +362,13 @@ class FileWorkspace(QWidget):
         column.setContentsMargins(9, 9, 9, 7)
         column.setSpacing(7)
         project_row = QHBoxLayout()
-        self.project_mark = QLabel()
+        self.project_mark = QPushButton()
         self.project_mark.setObjectName("workspaceProjectMark")
         self.project_mark.setFixedSize(27, 27)
-        self.project_mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.project_mark.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.project_mark.setToolTip("收起文件目录")
+        self.project_mark.setAccessibleName("收起文件目录")
+        self.project_mark.clicked.connect(self.toggle_explorer)
         project_row.addWidget(self.project_mark)
         self.project_label = QLabel()
         self.project_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -411,7 +443,6 @@ class FileWorkspace(QWidget):
         toolbar.addWidget(self.attach_button)
         self.find_button = self._tool('search', '查找当前文件 · Ctrl+F', lambda: self.code_find.open(), toolbar)
         self.copy_artifact = self._tool("copy", "复制当前内容", self.copy_content, toolbar)
-        self.export_artifact = self._tool("save", "另存当前文件", self.export_file, toolbar)
         self.metadata = QLabel()
         self.metadata.setObjectName("workspaceMuted")
         self.metadata.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
@@ -471,24 +502,39 @@ class FileWorkspace(QWidget):
         self.change_source.setDrawBase(False)
         self.change_source.addTab('本会话')
         self.change_source.addTab('Git 工作区')
+        self.change_source.addTab('本轮')
+        self.change_source.setTabEnabled(2, False)
         self.change_source.currentChanged.connect(self._change_source)
         change_layout.addWidget(self.change_source)
         change_layout.addWidget(self.changes_caption)
-        self.change_totals = QLabel('暂无文件改动')
+        self.change_totals = DiffStatsLabel('暂无文件改动')
         self.change_totals.setObjectName('workspaceChangeTotals')
         change_layout.addWidget(self.change_totals)
         self.change_list = QListWidget()
         self.change_list.setMaximumHeight(190)
         self.change_list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.change_list.currentRowChanged.connect(self._select_change)
+        self.change_list.itemClicked.connect(self._preview_change_item)
+        self.change_list.itemActivated.connect(self._open_change_item)
         self.change_list.setItemDelegate(WorkbenchChangeDelegate(self.change_list))
         change_actions = QHBoxLayout()
+        change_actions.setSpacing(7)
         self.open_changed = QPushButton('打开文件')
+        self.open_changed.setObjectName('workspaceChangeAction')
+        self.open_changed.setToolTip('在右侧打开选中的文件；也可双击文件行')
         self.open_changed.clicked.connect(self.open_selected_change)
         self.review_changed = QPushButton('将变更加入对话')
+        self.review_changed.setObjectName('workspaceChangeAction')
+        self.review_changed.setToolTip('把全部变更差异加入当前对话草稿')
         self.review_changed.clicked.connect(self.attach_changes)
+        self.save_changes = QPushButton('另存补丁')
+        self.save_changes.setObjectName('workspaceChangeAction')
+        self.save_changes.setToolTip('把当前变更另存为 .patch 文件')
+        self.save_changes.clicked.connect(self.export_patch)
+        self.save_changes.setEnabled(False)
         change_actions.addWidget(self.open_changed)
         change_actions.addWidget(self.review_changed)
+        change_actions.addWidget(self.save_changes)
         change_actions.addStretch(1)
         change_layout.addWidget(self.change_list)
         self.diff = WorkspaceCode()
@@ -517,13 +563,17 @@ class FileWorkspace(QWidget):
         self.body.addWidget(self.viewer)
         self.body.setStretchFactor(1, 1)
         self.body.setSizes([200, 520])
+        self.body.splitterMoved.connect(self._remember_explorer_width)
         self._image_controls(False)
         self.pages.setCurrentWidget(self.home)
-        for control in (self.attach_button, self.view_modes, self.find_button, self.copy_artifact, self.export_artifact):
+        for control in (self.attach_button, self.view_modes, self.find_button, self.copy_artifact):
             control.hide()
         self.tabs.currentChanged.connect(self._tab_changed)
         self.tabs.tabBarClicked.connect(lambda index: self._tab_changed(0) if index == 0 else None)
         self.tabs.tabCloseRequested.connect(self.close_tab)
+        self.divider = WorkspaceEdge(self)
+        self.divider.setObjectName('workspaceDivider')
+        self.divider.raise_()
 
     def apply_palette(self):
         self.dark = theme.is_dark()
@@ -539,10 +589,12 @@ class FileWorkspace(QWidget):
             #fileWorkspace QTabBar#artifactViewModes::tab:selected {{ background:{elevated}; color:{ink}; border-radius:6px; }}
             #fileWorkspace QTabBar#artifactViewModes::tab:disabled {{ color:{theme.token('faint')}; }}
             #fileWorkspace #workspaceHeader, #fileWorkspace #workspaceViewerBar {{ border-bottom:1px solid {border}; }}
-            #fileWorkspace #workspaceExplorer {{ background:transparent; border-right:1px solid {border}; }}
+            #fileWorkspace #workspaceExplorer {{ background:transparent; border-right:1px solid {theme.token('border_strong')}; }}
             #fileWorkspace #workspaceMuted {{ color:{muted}; font-size:12px; }}
             #fileWorkspace #workspaceEmpty {{ color:{muted}; padding:24px; font-size:14px; }}
             #fileWorkspace #workspaceProjectMark {{ background:{elevated}; border-radius:7px; color:{muted}; font-size:19px; }}
+            #fileWorkspace #workspaceProjectMark:hover {{ background:{hover}; }}
+            #fileWorkspace #workspaceExplorerToggle:checked {{ background:{selection}; color:{ink}; }}
             #fileWorkspace #workspaceTitle {{ font-weight:700; padding:0 5px; }}
             #fileWorkspace #workbenchProjectTitle {{ font-size:24px; font-weight:700; }}
             #fileWorkspace #workbenchEyebrow {{ color:{muted}; font-size:12px; }}
@@ -551,6 +603,10 @@ class FileWorkspace(QWidget):
             #fileWorkspace #workbenchPrimary {{ color:{ink}; border:1px solid {border}; background:{elevated}; border-radius:8px; padding:7px 12px; }}
             #fileWorkspace #workbenchEntry {{ text-align:left; padding:8px 10px; border-bottom:1px solid {border}; border-radius:0; }}
             #fileWorkspace #workspaceAttach {{ color:{ink}; padding:5px 9px; border:1px solid {border}; border-radius:7px; }}
+            #fileWorkspace QPushButton#workspaceChangeAction {{ color:{ink}; background:{elevated}; border:1px solid {border}; border-radius:7px; padding:5px 11px; }}
+            #fileWorkspace QPushButton#workspaceChangeAction:hover {{ background:{hover}; border-color:{theme.token('border_strong')}; }}
+            #fileWorkspace QPushButton#workspaceChangeAction:pressed {{ background:{selection}; }}
+            #fileWorkspace QPushButton#workspaceChangeAction:disabled {{ color:{theme.token('faint')}; background:transparent; border-color:{border}; }}
             #fileWorkspace QPushButton {{ padding:3px; border-radius:6px; color:{muted}; }}
             #fileWorkspace QPushButton:hover {{ background:{hover}; color:{ink}; }}
             #fileWorkspace QPushButton:disabled {{ color:{theme.token("faint")}; }}
@@ -574,14 +630,15 @@ class FileWorkspace(QWidget):
         """)
         self.canvas.dark = self.dark
         self.canvas.update()
+        self.divider.update()
         self.diff_highlighter.dark = self.dark
         self.diff_highlighter.rehighlight()
         self.text.refresh_colors()
         if self._preview_kind == "text":
             self._render_document()
         self.file_model.dark = self.dark
-        self.project_mark.setPixmap(icon("directory", muted, self.devicePixelRatioF(), size=16)
-                                    .pixmap(QSize(16, 16), self.devicePixelRatioF()))
+        self.project_mark.setIcon(icon("directory", muted, self.devicePixelRatioF(), size=16))
+        self.project_mark.setIconSize(QSize(16, 16))
         self.tree.viewport().update()
         self.tabs.setTabIcon(0, icon("changes", muted, self.devicePixelRatioF()))
         for index, path in enumerate(self.paths, 1):
@@ -607,10 +664,61 @@ class FileWorkspace(QWidget):
             self.apply_palette()
 
     def toggle_explorer(self):
-        self.explorer_enabled = not self.explorer.isVisible()
+        # A narrow pane folds the tree automatically. An explicit click must
+        # still open it, regardless of the saved preference from a wider pane.
+        self.explorer_enabled = self.explorer.isHidden()
+        self._compact_explorer = self.explorer_enabled and self.width() < 520
         self.host._settings.setValue("workspace/explorer", self.explorer_enabled)
-        self.explorer.setVisible(self.explorer_enabled)
-        self.body.setSizes([min(240, self.width() // 2), max(1, self.width() - 240)])
+        self._sync_explorer()
+        if self.explorer_enabled:
+            self.search.setFocus()
+        else:
+            self.explorer_button.setFocus()
+
+    def _sync_explorer(self):
+        if self._syncing_explorer:
+            return
+        self._syncing_explorer = True
+        try:
+            compact = self.width() < 520
+            if not compact:
+                self._compact_explorer = False
+            visible = self.explorer_enabled and (not compact or self._compact_explorer)
+            restore_width = self.explorer.isHidden() or self.viewer.isHidden()
+            self.explorer.setMaximumWidth(16_777_215 if compact else 360)
+            self.viewer.setVisible(not (compact and visible))
+            self.explorer.setVisible(visible)
+            if visible and not compact and restore_width:
+                width = min(self._explorer_width, max(160, self.body.width() - 240))
+                self.body.setSizes([width, max(1, self.body.width() - width - self.body.handleWidth())])
+            self.explorer_button.setChecked(visible)
+            description = "收起文件目录" if visible else "展开文件目录"
+            self.explorer_button.setToolTip(description)
+            self.explorer_button.setAccessibleName(description)
+            self._place_change_list()
+        finally:
+            self._syncing_explorer = False
+
+    def _remember_explorer_width(self, _position, _index):
+        if not self._syncing_explorer and not self.explorer.isHidden() and not self.viewer.isHidden():
+            self._explorer_width = max(160, min(360, self.body.sizes()[0]))
+            self.host._settings.setValue("workspace/explorer_width", self._explorer_width)
+
+    def _leave_compact_explorer(self):
+        if self._compact_explorer:
+            self._compact_explorer = False
+            self._sync_explorer()
+
+    def _escape(self):
+        if not self.code_find.isHidden():
+            self.code_find.close_find()
+        elif self.search.hasFocus() and self.search.text():
+            self.search.clear()
+        elif self._compact_explorer:
+            self._leave_compact_explorer()
+            self.explorer_button.setFocus()
+        else:
+            self.set_open(False)
 
     def set_open(self, opened):
         self.requested_open = bool(opened)
@@ -700,10 +808,17 @@ class FileWorkspace(QWidget):
             self.empty.setText("从左侧目录选择图片或文件\n\n在这里预览，聊天可继续进行")
             self.metadata.clear()
             self.pages.setCurrentWidget(self.home)
-            for control in (self.attach_button, self.view_modes, self.find_button, self.copy_artifact, self.export_artifact):
+            for control in (self.attach_button, self.view_modes, self.find_button, self.copy_artifact):
                 control.hide()
         if context != self._context:
             self._context = context
+            self._turn_changes = None
+            self._turn_title = ''
+            self.change_source.blockSignals(True)
+            if self.change_source.currentIndex() == 2:
+                self.change_source.setCurrentIndex(0)
+            self.change_source.setTabEnabled(2, False)
+            self.change_source.blockSignals(False)
             self._changes_cache = {}
             self._git_cache = {}
             self._invalidate("changes")
@@ -713,6 +828,7 @@ class FileWorkspace(QWidget):
             self.change_totals.setText('暂无文件改动')
             self.open_changed.setEnabled(False)
             self.review_changed.setEnabled(False)
+            self.save_changes.setEnabled(False)
             self.changes_caption.setText("本会话的文件变更 · 相对最早保留的检查点")
             self.tabs.setTabText(0, "0 个文件已更改")
         if project_changed:
@@ -730,6 +846,7 @@ class FileWorkspace(QWidget):
         if self.active_path is not None and self.tabs.currentIndex() > 0:
             self._load_preview(self.active_path)
         self.sync_context()
+        self.host._set_status('已刷新文件与变更', timeout_ms=1600)
 
     def _invalidate(self, kind):
         self._tickets[kind] += 1
@@ -781,7 +898,6 @@ class FileWorkspace(QWidget):
             self.view_modes.show()
             self.find_button.setVisible(not error and result['kind'] == 'text')
             self.copy_artifact.setVisible(not error)
-            self.export_artifact.setVisible(not error)
             if error:
                 self._preview_kind = None
                 self.view_modes.setTabEnabled(0, False)
@@ -820,7 +936,8 @@ class FileWorkspace(QWidget):
                 self.changes_caption.setText("读取变更失败：" + error)
                 return
             rows, omitted, *repository = result
-            caption = ('Git 工作区 · ' + repository[0] if repository else
+            caption = (self._turn_title if self.change_source.currentIndex() == 2 else
+                       'Git 工作区 · ' + repository[0] if repository else
                        "本会话的文件变更 · 相对最早保留的检查点")
             self.changes_caption.setText(caption + (f"\n{omitted} 个大文件、二进制或不可读文件未计入" if omitted else ""))
             self.tabs.setTabText(0, f"{len(rows)} 个文件已更改")
@@ -828,6 +945,7 @@ class FileWorkspace(QWidget):
                                       if rows else '暂无文件改动')
             self.open_changed.setEnabled(bool(rows))
             self.review_changed.setEnabled(bool(rows))
+            self.save_changes.setEnabled(bool(rows))
             if rows == self.change_rows:
                 return
             selected = self.change_list.currentRow()
@@ -910,10 +1028,17 @@ class FileWorkspace(QWidget):
         """Open actual successful file output, never infer it from prompt words."""
         from .agent import Phase
         if (not self.host.preferences.auto_expand_artifacts or event.phase != Phase.END
-                or event.name not in {"write_file", "edit_file"} or event.result is None
+                or event.name not in {"write_file", "edit_file", "generate_image"} or event.result is None
                 or event.result.is_error):
             return
         raw = event.arguments.get("path")
+        if event.name == "generate_image":
+            try:
+                generated = json.loads(event.result.content)
+                if isinstance(generated, dict) and generated.get("status") == "ok":
+                    raw = generated.get("path", raw)
+            except (ValueError, TypeError):
+                pass
         if not isinstance(raw, str) or not raw:
             return
         path = Path(raw).expanduser()
@@ -922,38 +1047,31 @@ class FileWorkspace(QWidget):
         if path.is_file():
             self.open_file(path)
 
+    def active_editor(self):
+        """The widget whose text is currently visible, not just the last tab flag."""
+        page = self.pages.currentWidget()
+        if page is self.changes_page:
+            return self.diff
+        if page is self.document_preview:
+            return self.document_preview
+        return self.text
+
     def copy_content(self):
-        if self._showing_changes:
-            content = self.diff.toPlainText()
-        elif self._preview_kind == "image" and self._image is not None:
+        if self.pages.currentWidget() is self.image_scroll and self._image is not None:
             from PySide6.QtWidgets import QApplication
             QApplication.clipboard().setImage(self._image)
             self.host._set_status("已复制图片", timeout_ms=2200)
             return
-        else:
-            content = self.text.toPlainText()
+        editor = self.active_editor()
+        cursor = editor.textCursor()
+        content = (cursor.selectedText().replace('\u2029', '\n')
+                   if cursor.hasSelection() else editor.toPlainText())
         if not content:
-            self.host._set_status("请先选择有内容的文件", timeout_ms=2600)
+            self.host._set_status("当前视图没有可复制的内容", timeout_ms=2600)
             return
         from PySide6.QtWidgets import QApplication
         QApplication.clipboard().setText(content)
-        self.host._set_status("已复制内容", timeout_ms=2200)
-
-    def export_file(self):
-        source = self.active_path
-        if source is None or not source.is_file():
-            self.host._set_status("请先选择要另存的文件", timeout_ms=2600)
-            return
-        selected, _ = QFileDialog.getSaveFileName(self.host, "另存产出文件", str(source))
-        if not selected:
-            return
-        try:
-            if Path(selected).resolve() != source.resolve():
-                shutil.copy2(source, selected)
-        except OSError as exc:
-            self.host._set_status("另存失败：" + str(exc))
-        else:
-            self.host._set_status("文件已另存", timeout_ms=2200)
+        self.host._set_status("已复制选区" if cursor.hasSelection() else "已复制内容", timeout_ms=2200)
 
     def _display_file(self, path):
         if path not in self.paths:
@@ -993,7 +1111,6 @@ class FileWorkspace(QWidget):
             self.viewer_name.show()
             self.pages.setCurrentWidget(self.changes_page)
             self.attach_button.hide()
-            self.export_artifact.hide()
             self.view_modes.hide()
             self.copy_artifact.show()
             self.find_button.show()
@@ -1018,6 +1135,7 @@ class FileWorkspace(QWidget):
 
     def _load_preview(self, path):
         self._showing_changes = False
+        self._leave_compact_explorer()
         self._place_change_list()
         self.active_path = path
         self.host._settings.setValue(self._preview_key(), str(path))
@@ -1071,6 +1189,9 @@ class FileWorkspace(QWidget):
     def _load_changes(self):
         if self._root is None or self._pending("changes"):
             return
+        if self.change_source.currentIndex() == 2:
+            self._completed(('changes', self._tickets['changes'], (self._turn_changes or [], 0), ''))
+            return
         root, session_id, _generation = self._context
         cache = self._changes_cache
         if self.change_source.currentIndex() == 1:
@@ -1087,6 +1208,7 @@ class FileWorkspace(QWidget):
         self.change_totals.setText('正在读取…')
         self.open_changed.setEnabled(False)
         self.review_changed.setEnabled(False)
+        self.save_changes.setEnabled(False)
         self.changes_caption.setText('正在读取文件变更…')
         self._load_changes()
 
@@ -1095,6 +1217,20 @@ class FileWorkspace(QWidget):
             self.tabs.setCurrentIndex(0)
         else:
             self._tab_changed(0)
+
+    def show_turn_changes(self, rows, *, title):
+        """Show exactly the clicked card's checkpoint, including deleted files."""
+        self.set_open(True)
+        self.sync_context()
+        self._invalidate('changes')
+        self._turn_changes = rows
+        self._turn_title = title
+        self.change_source.setTabEnabled(2, True)
+        if self.change_source.currentIndex() == 2:
+            self._change_source(2)
+        else:
+            self.change_source.setCurrentIndex(2)
+        self.show_changes()
 
     def _place_change_list(self):
         in_sidebar = self.file_views.indexOf(self.change_list) >= 0
@@ -1114,8 +1250,18 @@ class FileWorkspace(QWidget):
                 self.change_list.show()
             self.file_views.setCurrentWidget(self.results if self.search.text().strip() else self.tree)
 
+    def _open_change_item(self, item):
+        row = self.change_list.row(item)
+        self._open_change_row(row)
+
+    def _preview_change_item(self, item):
+        self._select_change(self.change_list.row(item))
+        self._leave_compact_explorer()
+
     def open_selected_change(self):
-        index = self.change_list.currentRow()
+        self._open_change_row(self.change_list.currentRow())
+
+    def _open_change_row(self, index):
         if 0 <= index < len(self.change_rows):
             path = self._root / self.change_rows[index][0]
             if path.is_file():
@@ -1140,8 +1286,17 @@ class FileWorkspace(QWidget):
     def attach_context(self):
         if self.active_path is None or self._preview_kind is None:
             return
+        page = self.pages.currentWidget()
+        if page is self.document_preview:
+            cursor = self.document_preview.textCursor()
+            if cursor.hasSelection():
+                key = str(self.active_path) + ' (预览选区)'
+                content = (f'文件：{self.active_path}\n来源：Markdown / HTML 预览选区\n\n'
+                           + cursor.selectedText().replace('\u2029', '\n'))
+                self._attach_text(key, content)
+                return
         cursor = self.text.textCursor()
-        if self._preview_kind == 'text' and cursor.hasSelection():
+        if self._preview_kind == 'text' and page is self.text and cursor.hasSelection():
             document = self.text.document()
             start = document.findBlock(cursor.selectionStart()).blockNumber() + 1
             end = document.findBlock(max(cursor.selectionStart(), cursor.selectionEnd() - 1)).blockNumber() + 1
@@ -1153,11 +1308,33 @@ class FileWorkspace(QWidget):
         else:
             self.host._add_files([str(self.active_path)])
 
-    def attach_changes(self):
+    def _patch_text(self):
         if not self.change_rows:
+            return ''
+        source = ('当前会话', 'Git 工作区', '本轮')[self.change_source.currentIndex()]
+        return source + '文件变更\n\n' + '\n\n'.join(row[3] for row in self.change_rows)
+
+    def export_patch(self):
+        if not self.change_rows or self._root is None:
+            self.host._set_status('当前没有可另存的变更', timeout_ms=2200)
             return
-        source = 'Git 工作区' if self.change_source.currentIndex() else '当前会话'
-        content = source + '文件变更\n\n' + '\n\n'.join(row[3] for row in self.change_rows)
+        name = ('session-changes.patch', 'git-working-tree.patch', 'turn-changes.patch')[self.change_source.currentIndex()]
+        target, _ = QFileDialog.getSaveFileName(
+            self.host, '另存变更补丁', str(self._root / name), 'Patch (*.patch);;所有文件 (*)')
+        if not target:
+            return
+        try:
+            Path(target).write_text(self._patch_text(), encoding='utf-8')
+        except OSError as exc:
+            self.host._set_status('另存补丁失败：' + str(exc))
+        else:
+            self.host._set_status('变更已另存为补丁', timeout_ms=2200)
+
+    def attach_changes(self):
+        content = self._patch_text()
+        if not content:
+            return
+        source = ('当前会话', 'Git 工作区', '本轮')[self.change_source.currentIndex()]
         self._attach_text(str(self._root / (source + '变更.patch')), content)
 
     def _select_change(self, index):
@@ -1220,13 +1397,21 @@ class FileWorkspace(QWidget):
                 return True
         return super().eventFilter(watched, event)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._fit_divider()
+
+    def _fit_divider(self):
+        self.divider.setGeometry(0, 0, 1, self.height())
+        self.divider.raise_()
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.explorer.setVisible(self.explorer_enabled and self.width() >= 520)
+        self._fit_divider()
+        self._sync_explorer()
         self.metadata.setVisible(self._preview_kind is not None and not self._showing_changes)
         self.viewer_name.setVisible(self.pages.currentWidget() is self.home or self._showing_changes)
         self.workbench_title.hide()
-        self._place_change_list()
 
     def shutdown(self):
         self._closed = True

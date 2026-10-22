@@ -123,7 +123,9 @@ def test_wrap_up_round_never_executes_stray_tool_calls(tmp_path):
 
     assert len(provider.requests) == 2
     assert events[-1].stop_reason == "max_iterations"
-    assert events[-1].text == MAX_ITERATIONS_NOTICE
+    # 提示语带上本轮实际上限，但前缀仍是判定用的常量（子 Agent / 界面据此识别）。
+    assert events[-1].text.startswith(MAX_ITERATIONS_NOTICE)
+    assert "1 轮" in events[-1].text
     assert [message.role for message in conv.history] == ["user", "assistant", "user", "assistant"]
     # 只执行过一次工具：收尾轮的工具调用被丢弃。
     assert len([message for message in conv.history if message.tool_results]) == 1

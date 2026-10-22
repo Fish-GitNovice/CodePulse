@@ -184,7 +184,8 @@ def test_external_model_deletion_cannot_be_undone_by_stale_settings(qapp, window
     write_config(window.project, [{"use": "deepseek", "api_key": "sk-test",
                                    "model": "deepseek-reasoner"}])
 
-    editor._accept()
+    editor._display_name.setText('stale update')
+    editor._display_name.editingFinished.emit()
     QApplication.processEvents()
 
     assert page._editor is None

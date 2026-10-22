@@ -19,7 +19,7 @@ from codepulse.tool import Result
 class IdleThread:
     """Keeps the model worker out of the test (same stub the other suites use)."""
 
-    def __init__(self, *, target, daemon):
+    def __init__(self, *, target, daemon, **kwargs):
         pass
 
     def start(self):
@@ -367,19 +367,18 @@ def test_activity_panel_edited_files(window, monkeypatch):
 
 # ── 完成后：收起过程 + 变更汇总卡 ─────────────────────────────
 
-def _prepare_change(window, tmp_path, *, before="旧内容\n", after="旧内容\n新内容\n"):
+def _prepare_change(window, tmp_path, *, before="旧内容\n"):
     target = tmp_path / "note.txt"
     target.write_text(before, encoding="utf-8")
     history = window.file_history
     history.track_edit("note.txt")
-    history.make_snapshot([], "改一下 note.txt")
-    target.write_text(after, encoding="utf-8")
     return target
 
 
 def test_turn_finish_collapses_process_and_adds_change_card(window, monkeypatch, tmp_path):
-    _prepare_change(window, tmp_path)
+    target = _prepare_change(window, tmp_path)
     start_turn(window, monkeypatch)
+    target.write_text('旧内容\n新内容\n', encoding='utf-8')
     feed(window, edit_event(phase=Phase.REQUESTED))
     feed(window, edit_event())
     window.messages.put(("finished",))
@@ -409,8 +408,9 @@ def test_no_card_when_nothing_was_edited(window, monkeypatch):
 
 
 def test_card_undo_rewinds_to_the_turn_checkpoint(window, monkeypatch, tmp_path):
-    _prepare_change(window, tmp_path)
+    target = _prepare_change(window, tmp_path)
     start_turn(window, monkeypatch)
+    target.write_text('旧内容\n新内容\n', encoding='utf-8')
     feed(window, edit_event(phase=Phase.REQUESTED))
     feed(window, edit_event())
     window.messages.put(("finished",))
@@ -422,8 +422,9 @@ def test_card_undo_rewinds_to_the_turn_checkpoint(window, monkeypatch, tmp_path)
 
 
 def test_card_view_diff_shows_the_change(window, monkeypatch, tmp_path):
-    _prepare_change(window, tmp_path)
+    target = _prepare_change(window, tmp_path)
     start_turn(window, monkeypatch)
+    target.write_text('旧内容\n新内容\n', encoding='utf-8')
     feed(window, edit_event(phase=Phase.REQUESTED))
     feed(window, edit_event())
     window.messages.put(("finished",))
@@ -431,36 +432,37 @@ def test_card_view_diff_shows_the_change(window, monkeypatch, tmp_path):
     viewers_before = len(window._viewers)
     window.transcript.current.summary_card.diff_button.click()
     QApplication.processEvents()
-    assert len(window._viewers) == viewers_before + 1
-    viewer = window._viewers[-1]
-    assert viewer.file_list.item(0).text() == "note.txt"
-    assert "+1" in viewer.totals_label.text()
-    text = "\n".join(widget.toPlainText() for widget in viewer.findChildren(desktop_glass.ChatPlainTextEdit))
-    assert "+新内容" in text
-    viewer.close()
+    assert len(window._viewers) == viewers_before
+    workspace = window.file_workspace
+    assert workspace.isVisible()
+    assert workspace.pages.currentWidget() is workspace.changes_page
+    assert workspace.change_source.currentIndex() == 2
+    assert workspace.change_list.item(0).text() == 'note.txt'
+    assert '+1' in workspace.change_totals.text()
+    assert '+新内容' in workspace.diff.toPlainText()
 
 
-def test_diff_viewer_lists_files_with_badges_and_switches(qapp):
+def test_turn_diff_uses_workspace_file_list_and_filter(window, qapp):
     files = [
         ("note.txt", "一\n二\n三\n", "一\n二改\n三\n"),
         ("src/new_module.py", "", "import os\n"),
     ]
-    viewer = desktop_diff.TurnDiffViewer(None, "本轮代码变更", files)
-    assert [viewer.file_list.item(i).text() for i in range(viewer.file_list.count())] == [
+    viewer = desktop_diff.show_turn_diff(window, '本轮代码变更', files)
+    assert [viewer.change_list.item(i).text() for i in range(viewer.change_list.count())] == [
         "note.txt", "src/new_module.py"]
-    assert viewer.file_list.item(1).data(Qt.ItemDataRole.UserRole)[0] == "A"
-    assert viewer.rows[0][3] == "M" and viewer.rows[1][3] == "A"
-    assert "+2" in viewer.totals_label.text() and "-1" in viewer.totals_label.text()
-    text = viewer.body.toPlainText()
+    assert viewer.change_list.item(1).data(Qt.ItemDataRole.UserRole)[0] == 'A'
+    assert viewer.change_rows[0][1:3] == (1, 1)
+    assert '+2' in viewer.change_totals.text() and '−1' in viewer.change_totals.text()
+    text = viewer.diff.toPlainText()
     assert "-二" in text and "+二改" in text
-    viewer.file_list.setCurrentRow(1)
+    viewer.change_list.setCurrentRow(1)
     qapp.processEvents()
-    assert "+import os" in viewer.body.toPlainText()
-    viewer.filter.setText("note")
+    assert '+import os' in viewer.diff.toPlainText()
+    viewer.toggle_explorer()
+    viewer.search.setText('note')
     qapp.processEvents()
-    assert viewer.file_list.item(1).isHidden()
-    assert not viewer.file_list.item(0).isHidden()
-    viewer.close()
+    assert viewer.change_list.item(1).isHidden()
+    assert not viewer.change_list.item(0).isHidden()
 
 
 def test_diff_counts_helper():

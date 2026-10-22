@@ -184,6 +184,26 @@ def test_context_window_follows_the_turn(window):
     assert desktop_panels.compaction_threshold(128_000) == max(64_000, 128_000 - 33_000)
 
 
+def test_qwen_200k_config_is_used_by_the_meter_and_agent_threshold(window, tmp_path):
+    from codepulse.config import ProviderConfig
+    from codepulse.compact import ContextManager, new_session_runtime
+    from types import SimpleNamespace as NS
+
+    window.providers[0] = ProviderConfig('dashscope', 'openai-compat', 'offline-key',
+                                        'qwen3.6-flash', context_window=200_000)
+    window.provider_index = 0
+    window.context_window = window._provider_window()
+    window.show_usage = True
+    window.conversation.update_usage(36_400)
+    window.context_ring.refresh()
+    ring = window.context_ring
+    ring.show_popup()
+    assert '18.2% · 36.4K / 200.0K' in ring.popup.usage.text()
+    manager = ContextManager(NS(context_window=window.context_window), new_session_runtime(tmp_path))
+    assert ring.threshold == manager.auto_threshold == 167_000
+    ring.hide_popup()
+
+
 def test_sidebar_no_longer_holds_the_meter(window):
     assert not hasattr(window, "meter")
 
@@ -454,17 +474,22 @@ def test_open_settings_cancel_changes_nothing(window, monkeypatch):
     assert window.preferences is before
 
 
-def test_open_settings_is_blocked_while_busy(window, monkeypatch):
-    called = []
-    monkeypatch.setattr(desktop_panels, "SettingsDialog", lambda target: called.append(target))
+def test_open_settings_is_available_while_busy(window):
     window.busy = True
     try:
         window.open_settings()
         QApplication.processEvents()
+        dialog = window._settings_dialog
+        assert dialog is not None
+        assert window.main_stack.currentWidget() is dialog
+        assert window.busy
+        window.open_settings()
+        QApplication.processEvents()
+        assert window._settings_dialog is None
+        assert window.main_stack.currentWidget() is window.chat_panel
+        assert window.busy
     finally:
         window.busy = False
-    assert called == []
-    assert "等待" in window.status.text()
 
 
 @pytest.mark.skip(reason="设置页信息架构已重排（分类与控件数量都变了），本用例按旧结构数控件；需按新 IA 重写")

@@ -85,6 +85,25 @@ def test_model_choice_page_switches_model_and_uses_its_supported_effort_levels(c
     assert client.provider_menu.level_text() == "Max"
 
 
+def test_explicit_off_disables_effort_picker_without_erasing_saved_preference(client):
+    from dataclasses import replace
+    client.preferences.reasoning_level = 'max'
+    client.providers[0] = replace(client.providers[0], thinking=False)
+    client._sync_reasoning_picker()
+    assert not client.reasoning_menu.isEnabled()
+    assert client.provider_menu.level_text() == '已关闭'
+    cfg = client._effective_provider_config(client.providers[0])
+    assert cfg.thinking is False
+    client.provider_menu.showPopup()
+    popup = client.provider_menu.popup
+    assert not popup.rows[1].isEnabled()
+    popup.close()
+    assert client.preferences.reasoning_level == 'max'
+    client.providers[0] = replace(client.providers[0], thinking=None)
+    client._sync_reasoning_picker()
+    assert client.reasoning_menu.isEnabled() and client.provider_menu.level_text() == 'Max'
+
+
 def test_keyboard_can_open_choose_and_back_out_of_choice_pages(client):
     client.provider_menu.showPopup()
     root = client.provider_menu.popup

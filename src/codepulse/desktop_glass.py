@@ -8,7 +8,6 @@ import hashlib
 import json
 import logging
 import math
-import queue
 import re
 import shlex
 import sys
@@ -28,6 +27,7 @@ from PySide6.QtWidgets import (
 
 from . import __version__
 from . import desktop_panels
+from .agent import MAX_ITERATIONS
 from .desktop_attachments import IMAGE_SUFFIXES, MAX_IMAGES, encode_image, image_pixmap, preview_image, read_image
 from . import history as prompt_history
 from .desktop_chat import ChatLineEdit, ChatPlainTextEdit, ChatTextBrowser, ChatTranscript, MessageNavigator, NAV_RAIL_EDGE_GAP, TranscriptStage, editors_with_selection
@@ -51,7 +51,7 @@ from .desktop_reference import ReferenceChrome
 from .desktop_workspace import FileWorkspace, WorkspaceSplitter
 from .hook import DispatchResult, Event as HookEvent
 from .hook.loader import load_with_pending as load_hooks_with_pending
-from .hook.trust import remember_trust, rule_fingerprint
+from .hook.trust import remember_trust as remember_hook_trust, rule_fingerprint
 from .memory.instructions import load_instructions
 from .memory.manager import MemoryManager
 from .permission import PermissionEngine
@@ -62,7 +62,7 @@ from .tool import InstallSkillTool, LoadSkillTool, SkillTool, new_default_regist
 from .config import ConfigChangedError, ConfigError, effective_config_path, load, load_mcp_servers, remove_mcp_server, resolve_config_path, save_providers, upsert_mcp_server, user_config_path
 from .conversation import Conversation
 from .mcp import MCPManager
-from .mcp.trust import remember_trust, server_fingerprint
+from .mcp.trust import remember_trust as remember_mcp_trust, server_fingerprint
 from .worktree_adapter import WorktreeAdapter, open_manager
 from .desktop_loop import TurnRunner
 from .desktop_model_selection import model_index, model_key
@@ -211,7 +211,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def selected_project(self):
         return None if self.project == self._general_project else self.project
 
-    def __init__(self, project: Path):
+    def __init__(self, project: Path, *, start_on_home: bool = False):
         super().__init__()
         load_user_fonts()
         configure_tooltips()
@@ -354,10 +354,22 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._light_timer.start(LIGHT_INTERVAL_MS)
         QShortcut(QKeySequence("Ctrl+,"), self, activated=self.open_settings)
         QApplication.instance().installEventFilter(self)
-        self._restore_project_view()
-        if (self._settings.value("chat/project_unselected", False, type=bool)
-                or self.project_registry.is_removed(self.project)):
-            self.clear_project_selection()
+        if start_on_home:
+            # A launch is not a request to resume a saved conversation. Keep its
+            # pointer intact until the user explicitly opens or creates a chat.
+            self._startup_home_conversation = self.conversation
+            if (self._settings.value("chat/project_unselected", False, type=bool)
+                    or self.project_registry.is_removed(self.project)):
+                self.clear_project_selection(silent=True)
+            self._startup_home_conversation = self.conversation
+            self._set_chat_mode(False)
+            self._project_restore_done = False
+            self._finish_project_restore()
+        else:
+            self._restore_project_view()
+            if (self._settings.value("chat/project_unselected", False, type=bool)
+                    or self.project_registry.is_removed(self.project)):
+                self.clear_project_selection()
 
     def _build(self):
         outer = QVBoxLayout(self)
@@ -1031,7 +1043,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             navigation.fit_projects()
 
     def _set_chat_mode(self, active):
-        if self.main_stack.currentWidget() is not self.chat_panel:
+        # A prompt gate or background continuation can start while settings is
+        # open. Update the chat underneath without taking over the visible page.
+        if self._settings_dialog is None and self.main_stack.currentWidget() is not self.chat_panel:
             self.main_stack.setCurrentWidget(self.chat_panel)
         self.showing_chat = active
         workspace = getattr(self, "file_workspace", None)
@@ -1575,6 +1589,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         options = reasoning_options(config)
         requested = getattr(self.preferences, "reasoning_level", "")
         level = effective_reasoning_level(config, requested)
+        disabled = getattr(config, 'thinking', None) is False
         with QSignalBlocker(selector):
             selector.clear()
             for key, _api_value in options:
@@ -1583,12 +1598,16 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 selector.setCurrentIndex(next(i for i, item in enumerate(options) if item[0] == level))
             else:
                 selector._current = -1
-                selector.setText("默认" if options else "不支持")
-            selector.setEnabled(bool(options))
+                selector.setText("已关闭" if disabled else "默认" if options else "不支持")
+            selector.setEnabled(bool(options) and not disabled)
+            selector.setToolTip('思考已关闭，可在模型设置中重新开启。' if disabled else '选择推理等级')
         self.provider_menu.refresh_summary()
 
     def _reasoning_changed(self, index):
         if self.busy or index < 0:
+            return
+        if getattr(self.providers[self.provider_index], 'thinking', None) is False:
+            self._sync_reasoning_picker()
             return
         self._persist_preferences(reasoning_level=self.reasoning_menu.itemData(index))
         self._sync_provider_runtime()
@@ -2012,12 +2031,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.file_workspace.update()
 
     def open_settings(self):
-        """Open or close the dedicated preference workspace."""
+        """Toggle preferences while the active turn keeps running independently."""
         if getattr(self, "_settings_dialog", None) is not None:
             self._settings_dialog.close()
-            return
-        if self.busy:
-            self._set_status("请等待当前任务完成。")
             return
         # Opening from a fresh event-loop turn avoids a nested loop on the stack.
         QTimer.singleShot(0, self._open_settings_now)
@@ -2231,8 +2247,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             # 意图排队期间规则可能已随项目切换消失：静默作废，只提示不落地。
             self._command_output(f"没有待确认的 hook「{name}」。", True)
             return
-        remember_trust(self.hook_trust_path, str(Path(self.project).resolve()),
-                       rule.name, rule_fingerprint(rule))
+        remember_hook_trust(self.hook_trust_path, str(Path(self.project).resolve()),
+                            rule.name, rule_fingerprint(rule))
         # 重载引擎：被挡下的规则此刻转正，其余状态不变。只把新引擎挂到当前
         # runtime 上——bind() 会重置会话身份（新 session_id、丢 writer），
         # 确认一条 hook 不该让用户丢掉正在进行的会话。
@@ -2280,6 +2296,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             permission_engine=PermissionEngine(self.project, sandbox=registry.sandbox),
             permission_prompt=self._ask_permission,
             version=__version__,
+            # fork 出去的 Skill 也吃用户设的轮次上限：写项目时它同样会跑很久。
+            max_iterations=getattr(self, "max_iterations", MAX_ITERATIONS),
         )
         self._reload_skill_commands()
 
@@ -2721,7 +2739,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 except OSError:
                     after = ""
             rows.append((name, before, after))
-        # 面板模块反过来要导入本模块的 GlassDialog，所以在方法里延迟导入。
+        # Reuse the right-hand workspace for turn and checkpoint differences.
         from .desktop_diff import show_turn_diff
         show_turn_diff(self, title, rows)
 
@@ -2884,7 +2902,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             return
         # 用户刚刚亲手写下了启动命令，等于已经确认过来源：直接记住信任，
         # 免得下一条消息又为同一个服务弹一次确认框。
-        remember_trust(self.mcp_trust_path, str(self.project.resolve()), name, server_fingerprint(config))
+        remember_mcp_trust(self.mcp_trust_path, str(self.project.resolve()), name, server_fingerprint(config))
         self._command_output(f"已写入 {path}，正在验证连接 …")
         self._verify_mcp_connection(config)
 
@@ -2971,10 +2989,15 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         phase = getattr(compact, "phase", "")
         trigger = "手动" if getattr(compact, "reason", "") == "manual" else "自动"
         if phase == "before":
+            self._turn_stage = "正在压缩上下文"
+            self._set_status("正在压缩上下文，可随时停止…")
             self._notice(f"{trigger}压缩上下文：当前约 {compact.before:,} tokens，正在生成摘要…")
         elif phase == "after":
+            self._turn_stage = "等待模型响应"
+            self._refresh_usage()
             self._notice(f"{trigger}压缩完成：{compact.before:,} → {compact.after:,} tokens")
         elif phase == "failed":
+            self._turn_stage = "正在检查上下文预算"
             self._notice(f"{trigger}压缩失败：{getattr(compact, 'error', '')}", True)
 
     @staticmethod
@@ -3048,6 +3071,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         """
         if self.busy or not prompt:
             return
+        from .desktop_clarification import close_question
+        close_question(self)
         events = self._prompt_gate_events()
         if events:
             self._hold_prompt_for_gate(prompt, events, draft)
@@ -3202,7 +3227,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._flush_team_messages()
 
     def _flush_team_messages(self):
-        if self.busy or not self._pending_team_messages:
+        if self.busy or self._turn_outcome == 'needs_input' or not self._pending_team_messages:
             return
         text = "\n".join(self._pending_team_messages)
         self._pending_team_messages.clear()
@@ -3560,6 +3585,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         return ProjectRegistry.session_key(project)
 
     def _remember_project_view(self, *, save=False):
+        if (self.session_id is None
+                and self.conversation is getattr(self, "_startup_home_conversation", None)):
+            return
         if save:
             self.session_controller.save()
         self.project_registry.remember(self.project, ProjectView(
@@ -3619,6 +3647,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if self.session_id:
             self._session_hooks_started = True
             self._spawn_hook_chain((HookEvent.SESSION_RESUME, self._hook_payload(HookEvent.SESSION_RESUME)))
+            from .desktop_clarification import show_question
+            show_question(self)
 
     def _forget_restored_session(self, _error=None):
         """A remembered session that no longer loads must not be retried."""
@@ -3706,6 +3736,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._set_project(self._general_project, opened=False, silent=silent)
 
     def closeEvent(self, event):
+        from .desktop_clarification import close_question
+        close_question(self)
         if self.busy:
             self.stop()
         thread = getattr(self, "_turn_thread", None)
@@ -3809,7 +3841,7 @@ def main():
     try:
         splash.bump(0.35, "正在读取设置…")
         app.processEvents()
-        window = SilverDesktopApp(Path(__file__).resolve().parents[2])
+        window = SilverDesktopApp(Path(__file__).resolve().parents[2], start_on_home=True)
     except (ConfigError, OSError) as exc:
         splash.close()
         dialog = GlassDialog()

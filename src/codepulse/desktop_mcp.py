@@ -8,6 +8,7 @@ from .config import load_mcp_servers, project_mcp_server_names
 from .mcp import MCPManager
 from .mcp.trust import is_trusted, load_trust, remember_trust, server_fingerprint
 from .permission.models import PermissionRequest
+from .request_trace import digest
 
 
 _BUNDLED_SERVERS = {
@@ -37,6 +38,33 @@ class DesktopMCP:
         self.notify = notify
         self.trust_path = trust_path
         self.manager = MCPManager(load_mcp_servers(self.project), cwd=self.project)
+
+    def connection_key(self):
+        return digest([(config.name, server_fingerprint(config)) for config in self.manager.servers])
+
+    def can_reuse(self, existing):
+        """Recheck trust and process health before lending an existing session."""
+        if existing.manager.errors:
+            return False
+        project_names = project_mcp_server_names(self.project)
+        trust = load_trust(self.trust_path)
+        for config in self.manager.servers:
+            if (config.name in project_names and not is_bundled_server(self.project, config) and
+                    not is_trusted(trust, str(self.project), config.name, server_fingerprint(config))):
+                return False
+            client = existing.manager.clients.get(config.name)
+            if client is None or client.transport is None or not getattr(client, 'healthy', True):
+                return False
+            if config.type == 'stdio':
+                process = getattr(client.transport, 'process', None)
+                if process is None or process.returncode is not None:
+                    return False
+        return True
+
+    def reuse(self, existing):
+        self.manager = existing.manager
+        for tool in self.manager.tools:
+            self.registry.register(tool)
 
     async def connect(self):
         project_names = project_mcp_server_names(self.project)

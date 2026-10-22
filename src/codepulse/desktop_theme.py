@@ -25,7 +25,7 @@ DEFAULT_THEME = LIGHT
 # Semantic colors are independently tuned for white and black surfaces.
 # User bubbles use a subdued surface; their text keeps the theme's normal ink.
 # Interactive states use surface fills rather than extra focus outlines.
-DESIGN_TOKENS = {'light': {'user_bg': '#edf3fe', 'page': '#f6f7f9',
+DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'page_veil': '#f6f7f9',
            'topbar': '#ffffff',
            'sidebar': '#f5f5f5',
@@ -68,7 +68,7 @@ DESIGN_TOKENS = {'light': {'user_bg': '#edf3fe', 'page': '#f6f7f9',
            'code_keyword': '#7951b0',
            'code_method': '#225fa2',
            'code_type': '#176779'},
- 'dark': {'user_bg': '#26334a', 'page': '#0b0c0e',
+ 'dark': {'user_bg': '#2b2b2b', 'page': '#0b0c0e',
           'page_veil': '#0b0c0e',
           'topbar': '#16181d',
           'sidebar': '#111317',
@@ -175,7 +175,6 @@ _EXPLICIT: dict[tuple[int, int, int, int], tuple[int, int, int, int]] = {
     (246, 248, 251, 250): (36, 42, 49, 248),
     (241, 245, 249, 68): (255, 255, 255, 20),
     (245, 247, 249, 115): (24, 28, 34, 200),
-    (246, 248, 251, 250): (36, 42, 49, 248),
     # ── 消息气泡 / 代码块卡片 ────────────────────────────────
     (235, 246, 255, 246): (34, 40, 48, 244),
     (218, 235, 253, 239): (31, 37, 44, 240),

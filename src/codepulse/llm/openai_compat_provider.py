@@ -17,6 +17,7 @@ import openai as _openai
 from openai import AsyncOpenAI
 
 from ..config import ProviderConfig
+from ..reasoning import output_budget
 from . import (
     Request,
     StreamEnd,
@@ -29,6 +30,7 @@ from . import (
     client_options,
     generation_options,
     normalize_request,
+    request_context,
 )
 from .errors import (
     AuthenticationError,
@@ -56,11 +58,14 @@ class OpenAICompatProvider:
         )
         self._model = cfg.model
         self._name = cfg.name
-        self._max_output_tokens = cfg.max_output_tokens
+        self._max_output_tokens = output_budget(cfg)
         self._context_window = resolve_context_window(cfg.context_window, cfg.model, cfg.protocol)
         self._capabilities = cfg.capabilities
+        self.strict_tools = cfg.strict_tools
+        self._auto_stream_usage = 'stream_options' not in cfg.params
+        self._stream_usage_supported = True
         # Reasoning models can reject sampling overrides while thinking.
-        self._gen_options = generation_options(cfg, allow_sampling=not cfg.thinking)
+        self._gen_options = generation_options(cfg)
 
     @property
     def name(self) -> str:
@@ -90,11 +95,13 @@ class OpenAICompatProvider:
         messages = build_chat_completion_messages(
             req.messages, include_reasoning=bool(req.tools) and
             self._model.lower().split("/")[-1].startswith("deepseek"))
-        instructions = "\n\n".join(part for part in (req.system.stable, req.system.environment) if part)
-        if instructions:
-            messages.insert(0, {"role": "system", "content": instructions})
-        if req.reminder:
-            messages.append({"role": "user", "content": req.reminder})
+        if req.system.stable:
+            messages.insert(0, {"role": "system", "content": req.system.stable})
+        context = request_context(req)
+        if context:
+            # Runtime context is an application instruction, never a new user
+            # turn. Keep the real user/tool history and its cache prefix intact.
+            messages.append({"role": "system", "content": context})
 
         # 注意：这里的预算参数叫 max_tokens（Responses API 叫 max_output_tokens）
         # 请求级覆盖优先（压缩摘要需要比 provider 默认更长的输出预算）。
@@ -106,25 +113,49 @@ class OpenAICompatProvider:
         }
         # 采样参数先铺底、结构字段后覆盖：用户 params 能调 temperature，但不能顶掉 messages。
         kwargs = {**self._gen_options, **kwargs}
+        # Compatible relays may opt out with params.stream_options: null.
+        if self._auto_stream_usage and self._stream_usage_supported:
+            kwargs["stream_options"] = {"include_usage": True}
         if req.tools:
-            kwargs["tools"] = build_tool_definitions(req.tools, "openai-compat")
+            kwargs["tools"] = build_tool_definitions(req.tools, "openai-compat", strict=self.strict_tools)
         record_transport(req, kwargs, 'openai-compat')
 
         stop_reason = None
         usage_in = usage_out = cache_read = cache_write = 0
+        usage_available = cache_read_available = False
         calls: dict[int, dict[str, Any]] = {}
         thinking_parts: list[str] = []
 
         try:
-            stream = await self._client.chat.completions.create(**kwargs)
+            try:
+                stream = await self._client.chat.completions.create(**kwargs)
+            except _openai.BadRequestError as exc:
+                detail = str(exc).lower()
+                # Retry only a rejected optional usage parameter, before any
+                # stream exists. Authentication, schema and other 400s propagate.
+                if not (self._auto_stream_usage and 'stream_options' in kwargs and
+                        any(key in detail for key in ('stream_options', 'include_usage')) and
+                        any(word in detail for word in ('unsupported', 'unknown', 'unrecognized', 'unexpected', 'not permitted', 'not support'))):
+                    raise
+                self._stream_usage_supported = False
+                kwargs.pop('stream_options')
+                if req.audit is not None:
+                    req.audit('usage_fallback')
+                record_transport(req, kwargs, 'openai-compat')
+                stream = await self._client.chat.completions.create(**kwargs)
             async with stream:
                 async for chunk in stream:
                     usage = getattr(chunk, "usage", None)
                     if usage is not None:
+                        usage_available = True
                         usage_in = getattr(usage, "prompt_tokens", 0) or 0
                         usage_out = getattr(usage, "completion_tokens", 0) or 0
                         details = getattr(usage, "prompt_tokens_details", None)
-                        cache_read = getattr(details, "cached_tokens", 0) or 0
+                        cached = getattr(details, "cached_tokens", None)
+                        if cached is None:
+                            cached = getattr(usage, "prompt_cache_hit_tokens", None)
+                        cache_read_available = cached is not None
+                        cache_read = cached or 0
                         cache_write = getattr(details, "cache_write_tokens", 0) or 0
                     if not chunk.choices:
                         continue
@@ -170,10 +201,10 @@ class OpenAICompatProvider:
                 cache_creation=cache_write,
                 cache_write=cache_write,
                 input_includes_cache=True,
+                usage_available=usage_available,
+                cache_read_available=cache_read_available,
             )
-            # usage 只在端点主动附带时才拿得到（Chat Completions 需要 stream_options
-            # 扩展，部分兼容端点不支持）：拿不到时上面几个字段保持 0，Conversation
-            # 的 token 估算会自动回退到纯字符模式。
+            # Missing usage retains zero counters, with availability reported separately.
         except asyncio.CancelledError:
             raise  # 取消语义：让上层正常结束任务
         except _openai.AuthenticationError as e:

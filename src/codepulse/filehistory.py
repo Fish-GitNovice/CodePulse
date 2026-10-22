@@ -55,14 +55,13 @@ class FileHistory:
         return name
 
     def make_snapshot(self, messages: list[Message], user_text: str) -> None:
-        # ``tracked`` contains the bytes captured before the latest edits.
-        # Capture those as the checkpoint, then refresh the working baseline
-        # for the next user turn.
-        backups = dict(self.tracked)
+        # A new user turn starts from the current disk contents. ``tracked``
+        # still contains pre-edit bytes from the preceding turn.
+        backups = {name: self._backup(self._path(name)) for name in self.tracked}
         label = " ".join(user_text.split())
         self.snapshots.append(Snapshot(label[:60] + ("…" if len(label) > 60 else ""), [_message_to_dict(m) for m in messages], backups))
         self.snapshots = self.snapshots[-MAX_SNAPSHOTS:]
-        self.tracked = {name: self._backup(self._path(name)) for name in self.tracked}
+        self.tracked = dict(backups)
         self.save()
 
     def track_edit(self, value: str) -> None:

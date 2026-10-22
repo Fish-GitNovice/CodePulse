@@ -267,6 +267,7 @@ class MCPClient:
                     self._warned_non_text = True
             return Result(truncate("\n".join(chunks)), bool(result.get("isError", False)), "mcp_error" if result.get("isError") else "ok")
         except (MCPError, asyncio.TimeoutError) as exc:
+            self.healthy = False
             return Result(f"MCP 工具调用失败：{exc}", True, "mcp_error")
 
     async def close(self) -> None:

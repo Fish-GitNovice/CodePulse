@@ -505,10 +505,8 @@ def test_artifact_panel_uses_real_successful_outputs(window, kind, failed, enabl
         assert not panel.isVisible()
 
 
-def test_artifact_copy_and_export_preserve_actual_file(window, monkeypatch):
-    from codepulse import desktop_workspace
+def test_artifact_copy_preserves_actual_file(window):
     path = window.project / "output.txt"
-    destination = window.project / "saved.txt"
     path.write_text("输出内容\nline 2", encoding="utf-8")
     panel = window.file_workspace
     panel.open_file(path)
@@ -518,9 +516,7 @@ def test_artifact_copy_and_export_preserve_actual_file(window, monkeypatch):
             break
     panel.copy_artifact.click()
     assert QApplication.clipboard().text() == "输出内容\nline 2"
-    monkeypatch.setattr(desktop_workspace.QFileDialog, "getSaveFileName", lambda *a, **k: (str(destination), ""))
-    panel.export_artifact.click()
-    assert destination.read_bytes() == path.read_bytes()
+    assert path.read_text(encoding="utf-8") == "输出内容\nline 2"
 
 
 def test_user_bubble_contrast_survives_theme_switch(window):
@@ -531,7 +527,8 @@ def test_user_bubble_contrast_survives_theme_switch(window):
         window.apply_theme(mode)
         settle(window)
         fragment = row.body.document().firstBlock().begin().fragment()
-        # 气泡底框已经移除：用户消息的正文和助手消息一样，只跟主题取墨色
-        # （深色档近白、浅色档近黑），不再跟着"气泡底"反色。
+        # Both existing text and its bubble follow live theme changes.
         assert fragment.charFormat().foreground().color().name() == theme.color(typography.INK).name()
+        bubble = row.user_bubble.grab().toImage()
+        assert bubble.pixelColor(bubble.width() // 2, 3).name() == theme.tokens()['user_bg']
         assert row.column.width() < window.transcript.viewport().width()

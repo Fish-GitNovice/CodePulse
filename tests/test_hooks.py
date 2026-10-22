@@ -887,6 +887,18 @@ def test_agent_injects_hook_prompts_into_the_next_request_reminder(tmp_path):
     assert executor.calls[0][1]["prompt"] == "task"
 
 
+def test_tool_continuation_does_not_repeat_user_message_hook(tmp_path):
+    executor = RecordingExecutor({"ctx": ExecutionResult(prompt="本轮用户消息提醒")})
+    engine = Engine([shell_rule("ctx", Event.PRE_USER_MESSAGE, "x")], executor=executor)
+    _, provider, _, _ = run_agent(tmp_path, [
+        [ToolCallComplete('a', 'glob', {'pattern': '*'}), StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('done'), StreamEnd()],
+    ], engine=engine)
+    assert executor.events() == ['ctx']
+    assert '本轮用户消息提醒' in provider.requests[0].reminder
+    assert '本轮用户消息提醒' not in provider.requests[1].reminder
+
+
 def test_agent_fires_stop_before_done_and_notification_on_failure(tmp_path):
     executor = RecordingExecutor()
     engine = Engine([shell_rule("stop", Event.STOP, "x"), shell_rule("notify", Event.NOTIFICATION, "x")], executor=executor)

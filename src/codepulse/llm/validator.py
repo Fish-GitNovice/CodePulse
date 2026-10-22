@@ -20,6 +20,9 @@ import re
 
 # (匹配器, 窗口)。匹配器要么是子串，要么是带边界的正则——`1m` 必须走后者。
 _MODEL_CONTEXT_WINDOWS = [
+    # Model Studio lists this model's input tiers through 1M tokens:
+    # https://help.aliyun.com/zh/model-studio/model-pricing
+    (re.compile(r"(?:^|/)qwen3\.6-flash(?:-\d{4}-\d{2}-\d{2})?(?:-us)?$"), 1_000_000),
     (re.compile(r"(?:^|[-_.])1m(?:$|[-_.])"), 1_000_000),
     ("gpt-4.1", 1_000_000),
     ("gpt-4o", 128_000),
@@ -40,7 +43,7 @@ def resolve_context_window(explicit: int | None, model: str, protocol: str | Non
     """
     if explicit:
         return explicit
-    lowered = model.lower()
+    lowered = model.strip().lower()
     for pattern, window in _MODEL_CONTEXT_WINDOWS:
         if _matches(pattern, lowered):
             return window

@@ -6,7 +6,6 @@ from pathlib import Path
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize, Qt
 from PySide6.QtGui import QImage, QImageReader, QPixmap
-from PySide6.QtWidgets import QDialog, QLabel, QVBoxLayout
 
 from .llm import ImageBlock
 
@@ -53,22 +52,11 @@ def image_pixmap(image: ImageBlock) -> QPixmap:
     return pixmap
 
 
-def preview_image(image: ImageBlock, parent) -> QDialog:
-    from .desktop_glass import GlassDialog, button, label
+def preview_image(image: ImageBlock, parent):
+    """打开图片灯箱（实现见 :mod:`desktop_lightbox`）。
 
-    dialog = GlassDialog(parent.window())
-    dialog.setWindowTitle(image.name + " · 图片预览")
-    layout = QVBoxLayout(dialog)
-    layout.setContentsMargins(20, 20, 20, 20)
-    layout.addWidget(label(image.name))
-    pixmap = image_pixmap(image)
-    bounds = parent.screen().availableGeometry()
-    canvas = QLabel()
-    canvas.setAlignment(Qt.AlignmentFlag.AlignCenter)
-    canvas.setPixmap(pixmap.scaled(min(960, bounds.width()-100), min(650, bounds.height()-180),
-                                   Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-    layout.addWidget(canvas, 1)
-    layout.addWidget(button("关闭", dialog.accept), alignment=Qt.AlignmentFlag.AlignRight)
-    dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-    dialog.show()
-    return dialog
+    保留这个入口：缩略图点击处只关心"看大图"，不该知道浮层挂在哪一层。
+    """
+    from .desktop_lightbox import preview_image as open_lightbox
+
+    return open_lightbox(image, parent)

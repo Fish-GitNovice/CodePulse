@@ -13,6 +13,7 @@ import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING, Callable
 
+from ..agent import MAX_ITERATIONS
 from ..agent.launch import ForkLaunchOpts, launch_fork
 from ..config import ProviderConfig
 from ..conversation import Conversation
@@ -42,7 +43,7 @@ class Executor:
         permission_engine=None,
         permission_prompt=None,
         version: str = "",
-        max_iterations: int = 25,
+        max_iterations: int = MAX_ITERATIONS,
         provider_factory: Callable[[ProviderConfig], Provider] = new_provider,
         ready: Callable[[], bool] | None = None,
     ) -> None:

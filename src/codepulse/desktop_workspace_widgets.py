@@ -7,6 +7,7 @@ from PySide6.QtGui import QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QStyledItemDelegate, QStyle, QVBoxLayout, QWidget
 
 from .desktop_file_preview import NumberedCode
+from .desktop_diff import ADDED_COLOR, REMOVED_COLOR
 from .desktop_typography import text_font
 from . import desktop_theme as theme
 
@@ -93,9 +94,14 @@ class WorkbenchChangeDelegate(QStyledItemDelegate):
         painter.setFont(text_font(12))
         painter.setPen(theme.token_color('muted'))
         painter.drawText(QRect(rect.x() + 6, rect.y() + 2, 18, 20), Qt.AlignmentFlag.AlignVCenter, state)
-        stats = f'+{added} −{removed}'
-        width = painter.fontMetrics().horizontalAdvance(stats)
-        painter.drawText(QRect(rect.right() - width - 6, rect.y() + 2, width, 20), Qt.AlignmentFlag.AlignVCenter, stats)
+        stats = ((f'+{added}', ADDED_COLOR), (f' −{removed}', REMOVED_COLOR))
+        width = sum(painter.fontMetrics().horizontalAdvance(text) for text, _ in stats)
+        x = rect.right() - width - 6
+        for text, color in stats:
+            span = painter.fontMetrics().horizontalAdvance(text)
+            painter.setPen(theme.color(color))
+            painter.drawText(QRect(x, rect.y() + 2, span, 20), Qt.AlignmentFlag.AlignVCenter, text)
+            x += span
         painter.setFont(text_font(13))
         painter.setPen(theme.token_color('ink'))
         available = max(16, rect.width() - width - 37)
@@ -180,24 +186,29 @@ class CodeFind(QWidget):
         next_button.clicked.connect(self.find_next)
         row.addWidget(next_button)
         close = QPushButton('关闭')
-        close.clicked.connect(self.hide)
+        close.clicked.connect(self.close_find)
         row.addWidget(close)
         self.hide()
         self.shortcut = QShortcut(QKeySequence.StandardKey.Find, owner)
         self.shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.shortcut.activated.connect(self.open)
-        self.escape = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
-        self.escape.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self.escape.activated.connect(self.hide)
 
     def open(self):
+        if self.owner.viewer.isHidden() or self.owner.pages.currentWidget() not in (
+            self.owner.text, self.owner.document_preview, self.owner.changes_page
+        ):
+            return
         self.show()
         self.query.setFocus()
         self.query.selectAll()
 
+    def close_find(self):
+        self.hide()
+        self.owner.active_editor().setFocus()
+
     def find_next(self):
         text = self.query.text()
-        editor = self.owner.diff if self.owner._showing_changes else self.owner.text
+        editor = self.owner.active_editor()
         if text and not editor.find(text):
             cursor = editor.textCursor()
             cursor.movePosition(QTextCursor.MoveOperation.Start)

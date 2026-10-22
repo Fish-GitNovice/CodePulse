@@ -98,6 +98,45 @@ def test_workbench_reads_git_changes_and_attaches_diff_without_sending(window):
     assert workspace.active_path == path
 
 
+def test_change_view_saves_patch_and_double_click_opens_the_file(window, monkeypatch):
+    import codepulse.desktop_workspace as workspace_module
+    path = init_repo(window.project)
+    path.write_text('value = 24\n', encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace._tab_changed(0)
+    workspace.change_source.setCurrentIndex(1)
+    wait_until(lambda: any(row[0] == 'main.py' for row in workspace.change_rows))
+    target = window.project / 'changes.patch'
+    monkeypatch.setattr(workspace_module.QFileDialog, 'getSaveFileName',
+                        lambda *args, **kwargs: (str(target), ''))
+    workspace.save_changes.click()
+    saved = target.read_text(encoding='utf-8')
+    assert 'Git 工作区文件变更' in saved and '+value = 24' in saved
+    item = next(workspace.change_list.item(index) for index in range(workspace.change_list.count())
+                if workspace.change_list.item(index).text() == 'main.py')
+    workspace.change_list.itemActivated.emit(item)
+    wait_until(lambda: workspace._preview_kind == 'text')
+    assert workspace.active_path == path
+
+
+def test_markdown_preview_find_and_selection_join_the_conversation(window):
+    path = window.project / 'notes.md'
+    path.write_text('# 标题\n\nalpha beta gamma\n', encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_until(lambda: workspace._preview_kind == 'text' and
+               workspace.pages.currentWidget() is workspace.document_preview)
+    workspace.find_button.click()
+    workspace.code_find.query.setText('beta')
+    workspace.code_find.find_next()
+    assert workspace.document_preview.textCursor().selectedText() == 'beta'
+    workspace.attach_button.click()
+    key, content = next(iter(window._attached_files.items()))
+    assert '预览选区' in content and 'beta' in content and 'alpha' not in content
+    assert 'notes.md' in key
+
+
 def test_home_entries_open_existing_project_files(window):
     path = window.project / 'README.md'
     path.write_text('# 项目说明\n', encoding='utf-8')
@@ -127,10 +166,59 @@ def test_review_list_moves_to_sidebar_and_returns_in_compact_panel(window, qapp)
     assert workspace.change_list.item(0).isHidden()
     workspace.search.clear()
     assert not workspace.change_list.item(0).isHidden()
-    workspace.resize(400, workspace.height())
+    # Resize the owning window: QSplitter controls the child's geometry and
+    # may immediately undo a direct resize of the workspace widget.
+    window.resize(1000, 900)
     qapp.processEvents()
+    assert workspace.width() < 520
     assert workspace.file_views.indexOf(workspace.change_list) < 0
     assert workspace._change_layout.indexOf(workspace.change_list) >= 0
+
+
+def test_collapsing_directory_keeps_change_review_and_can_restore_it(window, qapp):
+    path = init_repo(window.project)
+    path.write_text('value = 42\n', encoding='utf-8')
+    window.resize(1920, 900)
+    workspace = window.file_workspace
+    workspace.explorer_enabled = True
+    workspace.set_open(True)
+    workspace.show_changes()
+    workspace.change_source.setCurrentIndex(1)
+    wait_until(lambda: workspace.change_rows)
+    original_diff = workspace.diff.toPlainText()
+    QTest.mouseClick(workspace.project_mark, Qt.MouseButton.LeftButton)
+    qapp.processEvents()
+    assert workspace.explorer.isHidden() and workspace.pages.currentWidget() is workspace.changes_page
+    assert workspace._change_layout.indexOf(workspace.change_list) >= 0
+    assert workspace.diff.toPlainText() == original_diff
+    QTest.mouseClick(workspace.explorer_button, Qt.MouseButton.LeftButton)
+    qapp.processEvents()
+    assert workspace.file_views.currentWidget() is workspace.change_list
+    assert workspace.change_source.currentIndex() == 1
+    assert workspace.diff.toPlainText() == original_diff
+
+
+def test_compact_change_row_click_shows_diff_and_keeps_selected_source(window, qapp):
+    path = init_repo(window.project)
+    path.write_text('value = 42\n', encoding='utf-8')
+    window.resize(1000, 820)
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.show_changes()
+    workspace.change_source.setCurrentIndex(1)
+    wait_until(lambda: workspace.change_rows)
+    QTest.mouseClick(workspace.explorer_button, Qt.MouseButton.LeftButton)
+    qapp.processEvents()
+    assert workspace.file_views.currentWidget() is workspace.change_list
+    assert workspace.explorer.isVisible() and workspace.viewer.isHidden()
+    item = workspace.change_list.item(0)
+    QTest.mouseClick(workspace.change_list.viewport(), Qt.MouseButton.LeftButton,
+                     pos=workspace.change_list.visualItemRect(item).center())
+    qapp.processEvents()
+    assert workspace.explorer.isHidden() and workspace.viewer.isVisible()
+    assert workspace.pages.currentWidget() is workspace.changes_page
+    assert '+value = 42' in workspace.diff.toPlainText()
+    assert workspace.change_source.currentIndex() == 1
 
 
 def test_worktree_empty_files_renames_deletions_and_binary_omissions(tmp_path):

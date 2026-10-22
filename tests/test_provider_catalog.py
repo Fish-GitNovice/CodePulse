@@ -61,7 +61,7 @@ def test_protocol_default_used_when_nothing_else():
 
 
 def test_model_preset_adds_capability():
-    caps = resolve_capabilities("openai-compat", provider="deepseek", model="deepseek-chat")
+    caps = resolve_capabilities("openai-compat", provider="deepseek", model="deepseek-flash")
     assert CAP_JSON_MODE in caps  # 来自模型预设
     assert CAP_TOOL_USE in caps   # 来自协议默认
 
@@ -92,9 +92,25 @@ def test_resolve_provider_unknown_is_none():
 
 
 def test_resolve_model_exact_and_prefix():
-    assert resolve_model("deepseek", "deepseek-chat").context_window == 64_000
+    assert resolve_model("deepseek", "deepseek-flash").context_window == 1_000_000
     # 带日期戳的变体走前缀匹配
-    assert resolve_model("deepseek", "deepseek-chat-0324") is not None
+    assert resolve_model("deepseek", "deepseek-flash-1017") is not None
+
+
+def test_deepseek_catalog_drops_retired_model_names():
+    """`deepseek-chat` / `deepseek-reasoner` 已于 2026-07-24 下线，不能再挂在目录里。"""
+    retired = {"deepseek-chat", "deepseek-reasoner"}
+    assert retired.isdisjoint(PROVIDERS["deepseek"].models)
+    assert resolve_model("deepseek", "deepseek-chat") is None
+
+
+def test_deepseek_declares_thinking_and_vision():
+    """思考默认开启、flash 收图——不声明 thinking 会让配置层把 thinking 悄悄关掉。"""
+    flash = resolve_capabilities("openai-compat", provider="deepseek", model="deepseek-flash")
+    pro = resolve_capabilities("openai-compat", provider="deepseek", model="deepseek-v4-pro")
+    assert {CAP_THINKING, CAP_VISION, CAP_JSON_MODE} <= flash
+    assert CAP_THINKING in pro
+    assert CAP_VISION not in pro  # v4-pro 官方不支持视觉
 
 
 def test_resolve_model_unknown_is_none():
@@ -105,6 +121,15 @@ def test_resolve_model_unknown_is_none():
 def test_ollama_needs_no_api_key():
     """本地端点不校验 key，但要能被标记出来，否则配置层会强制用户填一个假 key。"""
     assert resolve_provider("ollama").api_key_required is False
+
+
+def test_selfhosted_is_a_keyless_generic_endpoint():
+    """自托管端点（vLLM / SGLang / DeepInfer）同样不校验 key，且不预设模型名。"""
+    preset = resolve_provider("selfhosted")
+    assert preset.api_key_required is False
+    assert preset.protocol == "openai-compat"
+    assert preset.base_url
+    assert preset.models == {}  # 跑什么模型只有端点自己的 /v1/models 知道
 
 
 def test_every_preset_has_usable_metadata():
@@ -138,7 +163,7 @@ def test_ordered_provider_keys_never_drops_a_new_entry():
 
 
 def test_suggested_models_lists_the_catalog_entries():
-    assert suggested_models("deepseek") == ["deepseek-chat", "deepseek-reasoner"]
+    assert suggested_models("deepseek") == ["deepseek-flash", "deepseek-v4-pro"]
 
 
 def test_suggested_models_is_empty_for_unknown_provider():

@@ -34,3 +34,35 @@ def test_failed_trace_write_does_not_abort_requests(tmp_path):
 def test_unknown_generation_fields_are_not_persisted():
     assert effective_generation({'temperature': .4, 'reasoning': {'effort': 'SECRET', 'summary': 'auto'},
                                  'password': 'secret'}) == {'temperature': .4, 'reasoning': {'summary': 'auto'}}
+
+
+def test_transport_records_bounded_prefix_metadata_and_detects_changed_system(tmp_path):
+    trace = TurnTrace(tmp_path)
+    request = Request()
+    payload = {'instructions': 'stable', 'input': [{'role': 'user', 'content': 'first'}]}
+    trace.begin(request, 1)
+    record_transport(request, payload, 'openai')
+    trace.begin(request, 2)
+    record_transport(request, {**payload, 'input': payload['input'] + [{'role': 'assistant', 'content': 'reply'}]}, 'openai')
+    trace.begin(request, 3)
+    record_transport(request, {**payload, 'instructions': 'changed'}, 'openai')
+    records = [json.loads(line) for line in trace.path.read_text(encoding='utf-8').splitlines()]
+    transports = [item for item in records if item['event'] == 'transport']
+    assert [item['shared_input_items'] for item in transports] == [None, 1, 0]
+    assert all('input_hashes' not in item for item in transports)
+
+
+def test_analyzer_distinguishes_missing_usage_and_provider_cache_accounting():
+    import runpy
+    from pathlib import Path
+    analyze = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts' / 'analyze_requests.py'))['analyze']
+    report = analyze([
+        {'event': 'response', 'input_tokens': 100, 'cache_read': 80, 'input_includes_cache': True,
+         'usage_available': True, 'cache_read_available': True, 'elapsed_ms': 10},
+        {'event': 'response', 'input_tokens': 20, 'cache_read': 80, 'input_includes_cache': False,
+         'usage_available': True, 'cache_read_available': True, 'elapsed_ms': 30},
+        {'event': 'response', 'usage_available': False},
+    ])
+    assert report['cache_hit_fraction'] == .8
+    assert report['usage_unavailable'] == 1
+    assert report['timings_ms']['model_response'] == {'samples': 2, 'p50': 20, 'p95': 30}

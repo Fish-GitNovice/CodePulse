@@ -28,7 +28,7 @@ from tui_wait import settle
 class ControlledProvider:
     name = "offline"
     model = "test"
-    context_window = 10000
+    context_window = 100_000
 
     def __init__(self, reply="hello", tool=False):
         self.reply = reply

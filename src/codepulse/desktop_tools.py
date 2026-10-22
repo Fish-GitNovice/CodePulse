@@ -15,6 +15,7 @@ from __future__ import annotations
 BUILTIN_TOOLS: tuple[str, ...] = (
     "read_file",
     "read_image",
+    "generate_image",
     "write_file",
     "edit_file",
     "bash",
@@ -31,6 +32,7 @@ TOOL_VOCABULARY: dict[str, tuple[str, str]] = {
     'ask_user': ('补充必要信息', '对话'),
     "read_file": ("读取文件", "文件"),
     "read_image": ("读取图片", "图片"),
+    "generate_image": ("生成图片", "图片"),
     "write_file": ("写入文件", "文件"),
     "edit_file": ("编辑文件", "编辑"),
     "bash": ("运行命令", "Shell"),

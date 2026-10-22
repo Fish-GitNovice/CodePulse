@@ -192,6 +192,47 @@ def test_real_session_changes_refresh_after_edit_and_rewind(window):
     assert workspace.diff.toPlainText() == ""
 
 
+def test_turn_card_opens_exact_checkpoint_in_right_panel(window):
+    path = window.project / 'turn.py'
+    path.write_text('first\n', encoding='utf-8')
+    history = window.file_history
+    history.make_snapshot([], 'session start')
+    history.track_edit('turn.py')
+    path.write_text('first\nprevious\n', encoding='utf-8')
+    history.make_snapshot([], 'current turn')
+    path.write_text('first\ncurrent\n', encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.change_source.setCurrentIndex(1)
+    window._show_turn_diff([('turn.py', 1, 1)])
+    assert workspace.isVisible()
+    assert workspace.change_source.currentIndex() == 2
+    assert workspace.changes_caption.text() == '本轮代码变更'
+    patch = workspace.diff.toPlainText()
+    assert '-previous' in patch and '+current' in patch
+    workspace.sync_context()  # A poll must not replace this with session/Git data.
+    wait_until(lambda: not workspace._pending('changes'))
+    assert workspace.diff.toPlainText() == patch
+    assert workspace._patch_text().startswith('本轮文件变更')
+    workspace.change_source.setCurrentIndex(0)
+    wait_until(lambda: '+current' in workspace.diff.toPlainText())
+    assert '-previous' not in workspace.diff.toPlainText()
+
+
+def test_turn_diff_handles_deleted_files_and_context_switch(window):
+    from codepulse.desktop_diff import show_turn_diff
+    workspace = show_turn_diff(window, '检查点变更', [('deleted.py', 'old line\n', '')])
+    assert '-old line' in workspace.diff.toPlainText()
+    assert workspace.change_rows[0][1:3] == (0, 1)
+    other = window.project / 'other-project'
+    other.mkdir()
+    window._set_project(other, opened=True)
+    wait_until(lambda: workspace._root == other.resolve())
+    assert workspace._turn_changes is None
+    assert not workspace.change_source.isTabEnabled(2)
+    assert '-old line' not in workspace.diff.toPlainText()
+
+
 def test_project_switch_discards_slow_preview(window, monkeypatch):
     import codepulse.desktop_workspace as module
     original = module.read_preview
@@ -409,6 +450,18 @@ def test_switching_sessions_clears_the_previous_sessions_changes(window):
     assert not workspace.change_rows
 
 
+def test_workspace_has_a_visible_separator_from_the_conversation(window):
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    QApplication.processEvents()
+    assert workspace.isVisible()
+    assert workspace.divider.parentWidget() is workspace
+    assert workspace.divider.isVisible()
+    assert workspace.divider.width() == 1
+    assert workspace.divider.geometry().height() == workspace.height()
+    assert workspace.divider.geometry().left() == 0
+
+
 def test_new_workspace_starts_in_file_preview_and_changes_remain_accessible(window):
     workspace = window.file_workspace
     workspace.set_open(True)
@@ -459,9 +512,114 @@ def test_workspace_has_one_collapse_entry_and_a_separate_directory_toggle(window
     assert workspace.toggle_button.parentWidget() is window.topbar
     assert not [button for button in workspace.findChildren(desktop_glass.QPushButton)
                 if button.property("workspaceIcon") == "workspace"]
-    assert workspace.explorer_button.accessibleName() == "显示 / 隐藏项目目录"
+    assert workspace.explorer_button.accessibleName() == "展开文件目录"
     workspace.toggle_button.click()
     assert workspace.isHidden()
+
+
+def test_project_mark_collapses_directory_and_header_restores_state(window, qapp):
+    window.resize(1920, 900)
+    path = window.project / "main.py"
+    path.write_text("value = 1\n", encoding="utf-8")
+    workspace = window.file_workspace
+    workspace.explorer_enabled = True
+    workspace.open_file(path)
+    wait_until(lambda: workspace._preview_kind == "text")
+    workspace.text.selectAll()
+    workspace.search.setText("main")
+    wait_until(lambda: workspace.results.count() == 1)
+    workspace.body.moveSplitter(265, 1)
+    qapp.processEvents()
+    remembered_width = workspace.body.sizes()[0]
+    original_tab = workspace.tabs.currentIndex()
+    QTest.mouseClick(workspace.project_mark, Qt.MouseButton.LeftButton)
+    qapp.processEvents()
+    assert workspace.explorer.isHidden() and workspace.viewer.isVisible()
+    assert not workspace.explorer_button.isChecked()
+    assert workspace.explorer_button.toolTip() == "展开文件目录"
+    assert not window._settings.value("workspace/explorer", type=bool)
+    assert workspace.text.textCursor().selectedText() == "value = 1\u2029"
+    QTest.mouseClick(workspace.explorer_button, Qt.MouseButton.LeftButton)
+    qapp.processEvents()
+    assert workspace.explorer.isVisible() and workspace.viewer.isVisible()
+    assert workspace.explorer_button.isChecked()
+    assert workspace.explorer_button.accessibleName() == "收起文件目录"
+    assert workspace.tabs.currentIndex() == original_tab
+    assert workspace.active_path == path
+    assert workspace.search.text() == "main" and workspace.results.count() == 1
+    assert abs(workspace.body.sizes()[0] - remembered_width) <= 2
+    assert window._settings.value("workspace/explorer_width", type=int) == remembered_width
+
+
+def test_narrow_directory_can_be_opened_and_file_click_returns_to_preview(window, qapp):
+    path = window.project / "main.py"
+    path.write_text("value = 2\n", encoding="utf-8")
+    window.resize(1000, 820)
+    workspace = window.file_workspace
+    workspace.explorer_enabled = True
+    workspace.set_open(True)
+    qapp.processEvents()
+    assert workspace.width() < 520 and workspace.explorer.isHidden()
+    QTest.mouseClick(workspace.explorer_button, Qt.MouseButton.LeftButton)
+    qapp.processEvents()
+    assert workspace.explorer.isVisible() and workspace.viewer.isHidden()
+    assert workspace.explorer.width() >= workspace.width() - 3
+    wait_until(lambda: workspace.file_model.index(str(path)).isValid())
+    index = workspace.file_model.index(str(path))
+    workspace.tree.scrollTo(index)
+    qapp.processEvents()
+    QTest.mouseClick(workspace.tree.viewport(), Qt.MouseButton.LeftButton,
+                     pos=workspace.tree.visualRect(index).center())
+    wait_until(lambda: workspace._preview_kind == "text")
+    assert workspace.active_path == path
+    assert workspace.explorer.isHidden() and workspace.viewer.isVisible()
+    assert not workspace.explorer_button.isChecked()
+    QTest.mouseClick(workspace.explorer_button, Qt.MouseButton.LeftButton)
+    QTest.mouseClick(workspace.project_mark, Qt.MouseButton.LeftButton)
+    assert workspace.explorer.isHidden() and workspace.viewer.isVisible()
+    assert workspace.active_path == path
+
+
+def test_escape_closes_find_before_closing_workspace(window, qapp):
+    path = window.project / "find.py"
+    path.write_text("needle = 1\n", encoding="utf-8")
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_until(lambda: workspace._preview_kind == "text")
+    window.activateWindow()
+    workspace.text.setFocus()
+    qapp.processEvents()
+    QTest.keyClick(workspace.text, Qt.Key.Key_F, Qt.KeyboardModifier.ControlModifier)
+    assert workspace.code_find.isVisible()
+    QTest.keyClick(workspace.code_find.query, Qt.Key.Key_Escape)
+    assert workspace.code_find.isHidden() and workspace.isVisible()
+    assert workspace.text.hasFocus()
+    QTest.keyClick(workspace.text, Qt.Key.Key_Escape)
+    assert workspace.isHidden()
+
+
+def test_escape_clears_filter_then_leaves_compact_directory(window, qapp):
+    window.resize(1000, 820)
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    QTest.mouseClick(workspace.explorer_button, Qt.MouseButton.LeftButton)
+    window.activateWindow()
+    workspace.search.setFocus()
+    workspace.search.setText("missing")
+    qapp.processEvents()
+    QTest.keyClick(workspace.search, Qt.Key.Key_Escape)
+    assert workspace.search.text() == "" and workspace.explorer.isVisible()
+    QTest.keyClick(workspace.search, Qt.Key.Key_Escape)
+    assert workspace.explorer.isHidden() and workspace.viewer.isVisible()
+    assert workspace.isVisible()
+
+
+def test_find_shortcut_does_not_open_a_hidden_editor_on_workbench_home(window, qapp):
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    assert workspace.pages.currentWidget() is workspace.home
+    workspace.code_find.open()
+    assert workspace.code_find.isHidden()
 
 
 def test_remembered_image_reopens_with_selected_tree_path(window):

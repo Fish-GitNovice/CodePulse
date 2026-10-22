@@ -176,6 +176,9 @@ class StreamEnd:
     input_includes_cache: bool = False
     response_id: str = ''
     response_model: str = ''
+    # An absent usage block is different from a measured zero-token response.
+    usage_available: bool = False
+    cache_read_available: bool = False
 
 
 # Union 别名：消费端 isinstance(event, Xxx) 分派，配合类型窄化直接访问字段
@@ -213,6 +216,11 @@ class Request:
     max_output_tokens: int | None = None
     # Local-only diagnostics callback; serializers never send it to a provider.
     audit: Any = field(default=None, repr=False, compare=False)
+
+
+def request_context(request: Request) -> str:
+    """Application context, serialized as instructions rather than user input."""
+    return "\n\n".join(part for part in (request.system.environment, request.reminder) if part)
 
 
 def normalize_request(
@@ -267,23 +275,15 @@ def client_options(cfg: ProviderConfig) -> dict[str, Any]:
     return options
 
 
-def generation_options(cfg: ProviderConfig, *, allow_sampling: bool = True) -> dict[str, Any]:
+def generation_options(cfg: ProviderConfig, *, allow_sampling: bool | None = None) -> dict[str, Any]:
     """ProviderConfig 里与 **单次请求体**相关的采样参数 → 一份 kwargs。
 
-    ``allow_sampling=False`` 用于开了思考/推理的轮次：Anthropic 与 OpenAI 都拒绝
-    「thinking + temperature」同时出现，与其把参数发过去等 API 报错，不如在这里就不发。
-
-    ``params`` 最后合并，允许用户覆盖任何默认值——这是"接入任意模型"的逃生舱：
-    目录和协议都没预料到的参数，用户可以直接写进 config.yaml 透传。
+    默认由共享的思考/采样策略分别决定 temperature 和 top_p 是否发送。
+    allow_sampling=False 保留给旧调用者，显式禁止两项采样参数。
+    params 保留扩展参数；已知无效的采样字段和冲突的思考开关统一规范化。
     """
-    options: dict[str, Any] = {}
-    if allow_sampling and cfg.temperature is not None:
-        options["temperature"] = cfg.temperature
-    if allow_sampling and cfg.top_p is not None:
-        options["top_p"] = cfg.top_p
-    if cfg.params:
-        options.update(cfg.params)
-    return options
+    from ..reasoning import generation_parameters
+    return generation_parameters(cfg, allow_sampling=allow_sampling)
 
 
 class Provider(Protocol):

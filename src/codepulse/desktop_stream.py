@@ -15,7 +15,7 @@ from .stream_markdown import fence_tail, stable_cut, UTF8Stream
 from .stream.adapt import adapt
 from .render.batcher import FrameBatcher
 from .render.typewriter import advance
-from .desktop_typography import chat_line_height
+from .desktop_typography import BODY_SIZE, chat_line_height
 from .desktop_tools import tool_display
 
 
@@ -101,7 +101,7 @@ class StreamAdapter:
 
 
 def native_tool_kind(name):
-    return {'read_file': 'read', 'read_image': 'read', 'write_file': 'edit', 'edit_file': 'edit',
+    return {'read_file': 'read', 'read_image': 'read', 'generate_image': 'edit', 'write_file': 'edit', 'edit_file': 'edit',
             'glob': 'search', 'grep': 'search', 'web_search': 'search',
             'web_fetch': 'read', 'get_weather': 'search', 'bash': 'execute'}.get(name, 'other')
 
@@ -220,8 +220,8 @@ class MarkdownStream:
 
 
 class ReasoningMarkdown:
-    """A small MarkdownStream host with reasoning's quieter, fixed typography."""
-    font_size = 13
+    """A small MarkdownStream host using the answer's reading font."""
+    font_size = BODY_SIZE
 
     def __init__(self, browser, font, ink):
         self.body, self.font, self.ink = browser, font, ink
@@ -229,6 +229,40 @@ class ReasoningMarkdown:
         self.renderer = MarkdownStream(self)
         self._md_start = self._md_end = 0
         self._md_pending = False
+        self.font_size = font.pixelSize()
+        browser.setFont(font)
+        browser.document().setDefaultFont(font)
+
+    def set_font(self, font):
+        if self.font == font:
+            return
+        self.font, self.font_size = font, font.pixelSize()
+        self.body.setFont(font)
+        self.body.document().setDefaultFont(font)
+        # Appearance changes are rare; rebuild once so already frozen Markdown
+        # and future stream fragments use the same font and line metrics.
+        self.body.clear()
+        self.renderer = MarkdownStream(self)
+        self.renderer.render(self.source, done=True)
+
+    def set_ink(self, ink):
+        self.ink = ink
+        document = self.body.document()
+        cursor = QTextCursor(document)
+        style = QTextCharFormat()
+        style.setForeground(ink)
+        cursor.beginEditBlock()
+        try:
+            cursor.select(QTextCursor.SelectionType.Document)
+            cursor.mergeCharFormat(style)
+            block = document.firstBlock()
+            while block.isValid():
+                if block.textList() is not None and block.charFormat().foreground().color() != ink:
+                    cursor.setPosition(block.position())
+                    cursor.mergeBlockCharFormat(style)
+                block = block.next()
+        finally:
+            cursor.endEditBlock()
 
     @staticmethod
     def _with_hard_breaks(text):
@@ -249,7 +283,12 @@ class ReasoningMarkdown:
         cursor.select(QTextCursor.SelectionType.Document)
         style = QTextCharFormat()
         style.setFontFamilies(self.font.families())
-        style.setProperty(QTextFormat.Property.FontPixelSize, 13)
+        style.setProperty(QTextFormat.Property.FontPixelSize, self.font_size)
+        style.setFontStyleName(self.font.styleName())
+        style.setFontLetterSpacingType(self.font.letterSpacingType())
+        style.setFontLetterSpacing(self.font.letterSpacing())
+        style.setFontHintingPreference(self.font.hintingPreference())
+        style.setFontStyleStrategy(self.font.styleStrategy())
         style.setForeground(self.ink)
         cursor.mergeCharFormat(style)
         block = document.firstBlock()
@@ -258,8 +297,11 @@ class ReasoningMarkdown:
             layout.clearProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth)
             layout.setTopMargin(0)
             layout.setBottomMargin(4)
-            layout.setLineHeight(22, QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
-            QTextCursor(block).setBlockFormat(layout)
+            layout.setLineHeight(chat_line_height(self.font_size), QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
+            block_cursor = QTextCursor(block)
+            block_cursor.setBlockFormat(layout)
+            if block.textList() is not None:
+                block_cursor.mergeBlockCharFormat(style)
             block = block.next()
         cursor.select(QTextCursor.SelectionType.Document)
         fragment = cursor.selection()
@@ -436,7 +478,7 @@ class StreamRenderer(QObject):
         if not dirty and presentation == self.presented and (self.state.phase not in {'cancelled', 'error'} or self.marker):
             return
         self.flushes += 1
-        with row._defer_document_work():
+        with row._stream_frame(), row._defer_document_work():
             for block, previous in dirty:
                 if animate and block.kind == 'tool':
                     preceding = self.state.blocks[:self.state.blocks.index(block)]
@@ -496,9 +538,9 @@ class StreamRenderer(QObject):
                     row.activity.phase_label.show_status('已中断' if self.state.phase == 'cancelled' else '请求失败')
             if row._available_width and not row.defer_width:
                 row.set_width(row._available_width)
-        row._fit_body()
-        row._refresh_footer()
-        row.changed.emit()
+            row._fit_body()
+            row._refresh_footer()
+            row.changed.emit()
         if self.pending():
             self.timer.schedule()
         elif self.finishing and not self.finish_timer.isActive() and not self.settling:

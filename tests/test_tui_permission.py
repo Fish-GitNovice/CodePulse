@@ -17,7 +17,7 @@ from tui_wait import settle
 
 class WriteProvider:
     name = model = "offline"
-    context_window = 10000
+    context_window = 100_000
 
     def __init__(self):
         self.requests = 0
@@ -142,7 +142,7 @@ def test_mode_shortcuts_settings_and_plan_commands_stay_in_sync(monkeypatch, tmp
 def test_outside_path_prompt_marks_and_denies_without_trace(monkeypatch, tmp_path):
     class OutsideGlobProvider:
         name = model = "offline"
-        context_window = 10000
+        context_window = 100_000
 
         def __init__(self):
             self.requests = 0

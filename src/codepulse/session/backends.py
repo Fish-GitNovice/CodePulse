@@ -8,6 +8,7 @@ from ..subagent import load_catalog
 from ..task import Manager, SendMessageTool, TaskGetTool, TaskListTool, TaskStopTool
 from ..team import TeamManager, tools
 from ..team.runtime import TeamRuntime
+from .resources import ConnectionPool
 
 
 class ProjectBackend:
@@ -17,6 +18,7 @@ class ProjectBackend:
         self.teams = TeamManager(project)
         self.host = None
         self._resources = []
+        self.connections = ConnectionPool()
         self.agent_tool = AgentTool(self.catalog, self.tasks, lambda: self.host,
                                     worktree_mgr=worktree_manager, team_mgr=self.teams)
         self.runtime = TeamRuntime(self.teams, self.agent_tool)
@@ -34,12 +36,16 @@ class ProjectBackend:
         await asyncio.gather(self.tasks.wait_all(), self.runtime.close(), return_exceptions=True)
         await asyncio.gather(*(resource.close() for resource in self._resources), return_exceptions=True)
         self._resources.clear()
+        await self.connections.close()
+
+    def background_active(self):
+        return (any(str(task.status) == "running" for task in self.tasks.list()) or
+                any(member.active for team in self.teams.list() for member in team.members.values()
+                    if member.name != "lead"))
 
     async def release_resources(self, *resources):
         resources = [resource for resource in resources if resource is not None]
-        active = any(str(task.status) == "running" for task in self.tasks.list())
-        active = active or any(member.active for team in self.teams.list() for member in team.members.values()
-                              if member.name != "lead")
+        active = self.background_active()
         if active:
             self._resources.extend(resources)
         else:

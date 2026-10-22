@@ -144,6 +144,9 @@ PROVIDERS: dict[str, ProviderPreset] = {
             "gpt-4o": ModelPreset(context_window=128_000),
         },
     ),
+    # DeepSeek 于 2026-07-24 下线了 `deepseek-chat` / `deepseek-reasoner` 两个旧模型名，
+    # 现行只有 `deepseek-flash`（V4.1-Flash）与 `deepseek-v4-pro`（V4-Pro）：上下文 1M，
+    # 思考默认开启，视觉只有 flash 有。旧名不再写进目录——留着只会让人选到必然报错的条目。
     "deepseek": ProviderPreset(
         key="deepseek",
         label="DeepSeek 深度求索",
@@ -151,8 +154,14 @@ PROVIDERS: dict[str, ProviderPreset] = {
         base_url="https://api.deepseek.com",
         api_key_env="DEEPSEEK_API_KEY",
         models={
-            "deepseek-chat": ModelPreset(context_window=64_000, capabilities=frozenset({CAP_JSON_MODE})),
-            "deepseek-reasoner": ModelPreset(context_window=64_000),
+            "deepseek-flash": ModelPreset(
+                context_window=1_000_000,
+                capabilities=frozenset({CAP_JSON_MODE, CAP_THINKING, CAP_VISION}),
+            ),
+            "deepseek-v4-pro": ModelPreset(
+                context_window=1_000_000,
+                capabilities=frozenset({CAP_JSON_MODE, CAP_THINKING}),
+            ),
         },
     ),
     "moonshot": ProviderPreset(
@@ -205,6 +214,17 @@ PROVIDERS: dict[str, ProviderPreset] = {
         api_key_env="OLLAMA_API_KEY",
         api_key_required=False,
     ),
+    # 通用自托管端点：vLLM / SGLang / DeepInfer / LM Studio / llama.cpp server 都归这一类。
+    # 刻意不写 models——自托管端点上跑什么模型只有它自己的 /v1/models 知道，
+    # 目录里写死等于骗人（上下文窗口会跟着错，压缩阈值也就跟着错）。
+    "selfhosted": ProviderPreset(
+        key="selfhosted",
+        label="自托管 / OpenAI 兼容端点",
+        protocol="openai-compat",
+        base_url="http://localhost:8000/v1",
+        api_key_env="SELFHOSTED_API_KEY",
+        api_key_required=False,
+    ),
 }
 
 
@@ -225,6 +245,7 @@ DISPLAY_ORDER: tuple[str, ...] = (
     "openrouter",
     "gemini",
     "ollama",
+    "selfhosted",
 )
 
 
@@ -253,7 +274,7 @@ def resolve_model(provider: str, model: str) -> ModelPreset | None:
     """按 provider + 模型名取模型预设。
 
     先用整串精确匹配；不中再退回"模型名是预设键的前缀"（覆盖
-    `deepseek-chat-0324` 这类带日期戳的变体）。
+    `deepseek-flash-1017` 这类带日期戳的变体）。
     """
     preset = PROVIDERS.get(str(provider).strip().lower())
     if preset is None or not model:

@@ -77,6 +77,10 @@ def apply_output_budget(provider, mode: str | None, *, base_budget=None) -> None
 
     Keep the original budget so switching back to balanced restores it. Never
     mutate thinking, reasoning effort, sampling or user params here.
+
+    ``thorough`` 是**下限**而不是固定值：思考类模型的基预算（见
+    ``reasoning.output_budget``，DeepSeek 思考档是 65536）本来就高于 8192，
+    按固定值写会把"极致"调成比"均匀"还小。
     """
     underlying = getattr(provider, 'provider', provider)
     if underlying is None or not hasattr(underlying, '_max_output_tokens'):
@@ -85,7 +89,13 @@ def apply_output_budget(provider, mode: str | None, *, base_budget=None) -> None
         if not hasattr(underlying, '_codepulse_base_output_budget'):
             underlying._codepulse_base_output_budget = underlying._max_output_tokens
         base_budget = underlying._codepulse_base_output_budget
-    underlying._max_output_tokens = token_budget(mode) or base_budget
+    budget = token_budget(mode)
+    if budget is None:
+        underlying._max_output_tokens = base_budget
+    elif normalize_capability(mode) == "thorough":
+        underlying._max_output_tokens = max(budget, base_budget)
+    else:
+        underlying._max_output_tokens = budget
 
 
 def directive(mode: str | None) -> str:

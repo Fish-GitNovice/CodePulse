@@ -20,6 +20,45 @@ from codepulse.permission import PermissionEngine
 from codepulse.tool import new_default_registry
 
 
+def test_project_mcp_reuses_process_and_rechecks_revoked_trust(configured_project):
+    from codepulse.session.resources import ConnectionPool
+    root = configured_project
+    approvals = []
+    async def approve(request):
+        approvals.append(request)
+        return 'allow_once'
+    async def check():
+        pool = ConnectionPool()
+        def candidate():
+            return DesktopMCP(root, new_default_registry(root), approve, lambda _: None)
+        first = candidate()
+        async def connect_first():
+            await first.connect()
+            return first
+        lease = await pool.acquire('mcp', first.connection_key(), connect_first, reusable=first.can_reuse)
+        await pool.release([lease])
+        second = candidate()
+        async def must_not_connect():
+            raise AssertionError('Trusted live MCP connection should be reused')
+        reused = await pool.acquire('mcp', second.connection_key(), must_not_connect, reusable=second.can_reuse)
+        second.reuse(reused.resource)
+        assert second.manager is first.manager
+        assert second.registry.get('mcp__weather__get_weather') is not None
+        assert len(approvals) == 1
+        # A broken transport and a revoked trust record both prevent reuse.
+        client = first.manager.clients['weather']
+        client.healthy = False
+        assert not candidate().can_reuse(first)
+        client.healthy = True
+        from codepulse.mcp import trust
+        trust.DEFAULT_TRUST_PATH.write_text('{}', encoding='utf-8')
+        assert not candidate().can_reuse(first)
+        await pool.release([reused])
+        await pool.close()
+        assert client.transport.process is None
+    asyncio.run(check())
+
+
 @pytest.fixture
 def configured_project(tmp_path, monkeypatch):
     # A real stdio server with a relative script path catches missing cwd.
