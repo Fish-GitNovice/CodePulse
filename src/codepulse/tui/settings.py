@@ -13,6 +13,7 @@ from textual.widgets.option_list import Option
 
 from ..permission.settings import MODE_DESCRIPTIONS, MODE_LABELS, PERMISSION_MODES
 from ..desktop_tools import BUILTIN_TOOLS, tool_label
+from ..runtime_policy import MAX_AGENT_ITERATIONS
 from .view import ACCENT, DIM
 
 
@@ -135,7 +136,7 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
         provider_index: int,
         show_usage: bool,
         theme: str = "system",
-        max_iterations: int = 200,
+        max_iterations: int = MAX_AGENT_ITERATIONS,
         show_elapsed: bool = True,
         enabled_tools: tuple[str, ...] = (),
         permission_mode: str = "default",
@@ -147,19 +148,11 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
         self._provider_index = provider_index
         self._show_usage = show_usage
         self._theme = theme
-        self._max_iterations = max_iterations
         self._show_elapsed = show_elapsed
         self._enabled_tools = set(enabled_tools)
         self._permission_mode = permission_mode
         self._show_thinking = show_thinking
         self._stream_animation = stream_animation
-
-    def _round_choices(self) -> tuple[int, ...]:
-        """轮次上限的候选档位；当前值不在档位里时也要能显示（否则 Select 报错）。"""
-        choices = (10, 25, 50, 100, 200, 500, 1000)
-        if self._max_iterations in choices:
-            return choices
-        return tuple(sorted({*choices, max(1, self._max_iterations)}))
 
     def compose(self) -> ComposeResult:
         with Vertical(id="settings-shell"):
@@ -200,16 +193,6 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
                                     id="provider",
                                 )
                         with Vertical(classes="settings-page", id="page-chat"):
-                            with Horizontal(classes="setting-row"):
-                                with Vertical(classes="setting-copy"):
-                                    yield Static("Agent 循环上限", classes="setting-label")
-                                    yield Static("限制工具调用循环，不限制普通回复长度。", classes="setting-note")
-                                yield Select(
-                                    [(f"{value} 轮", value) for value in self._round_choices()],
-                                    value=self._max_iterations,
-                                    allow_blank=False,
-                                    id="max-iterations",
-                                )
                             with Horizontal(classes="setting-row"):
                                 with Vertical(classes="setting-copy"):
                                     yield Static("Token 用量", classes="setting-label")
@@ -291,7 +274,7 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
             provider_index=int(self.query_one("#provider", Select).value),
             show_usage=self.query_one("#usage", Checkbox).value,
             theme=str(self.query_one("#theme", Select).value),
-            max_iterations=int(self.query_one("#max-iterations", Select).value),
+            max_iterations=MAX_AGENT_ITERATIONS,
             show_elapsed=self.query_one("#elapsed", Checkbox).value,
             enabled_tools=enabled,
             permission_mode=str(self.query_one("#permission-mode", Select).value),
@@ -444,24 +427,24 @@ class InlinePermission(Static):
     def _summary(self) -> str:
         args = self.request.arguments
         tool = self.request.tool_name
-        if tool == "bash":
+        if tool == "run":
             text = "执行命令 " + " ".join(str(args.get("command", "")).split())
-        elif tool in {"glob", "grep"}:
-            label = "查找文件" if tool == "glob" else "搜索内容"
+        elif tool in {"find", "search"}:
+            label = "查找文件" if tool == "find" else "搜索内容"
             text = f"{label} {args.get('pattern', '')}"
             if args.get("path"):
                 text += f"（范围 {args['path']}）"
         elif tool in {"web_search", "web_fetch", "get_weather"}:
             text = f"{tool_label(tool)} {args.get('query') or args.get('url') or args.get('city', '')}"
         else:
-            verb = {"read_file": "读取文件", "read_image": "读取图片", "write_file": "写入文件", "edit_file": "编辑文件"}.get(tool, tool)
+            verb = {"read": "读取文件", "read_image": "读取图片", "write": "写入文件", "edit": "编辑文件"}.get(tool, tool)
             text = f"{verb} {args.get('path', '')}"
         if len(text) > 110:
             text = text[:110] + "…"
         return text
 
     def _summary_outside(self) -> bool:
-        if self._engine is None or self.request.tool_name == "bash":
+        if self._engine is None or self.request.tool_name == "run":
             return False
         target = self.request.arguments.get("path", ".")
         if not isinstance(target, str) or not target.strip():

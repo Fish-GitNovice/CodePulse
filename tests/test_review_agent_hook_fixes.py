@@ -93,7 +93,7 @@ def shell_rule(name: str, event: HookEvent, action_name: str = "x", **kwargs) ->
 def test_final_round_feeds_the_last_tool_result_back_to_the_model(tmp_path):
     (tmp_path / "a.txt").write_text("hello", encoding="utf-8")
     provider = ScriptedProvider([
-        [ToolCallComplete("a", "read_file", {"path": "a.txt"}), StreamEnd(stop_reason="tool_calls")],
+        [ToolCallComplete("a", "read", {"path": "a.txt"}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("文件内容是 hello"), StreamEnd()],
     ])
 
@@ -116,7 +116,7 @@ def test_wrap_up_round_never_executes_stray_tool_calls(tmp_path):
     """端点忽略空工具表时模型可能继续返回工具调用：不能执行，也不能写进历史。"""
     (tmp_path / "a.txt").write_text("hello", encoding="utf-8")
     provider = ScriptedProvider([
-        [ToolCallComplete("a", "read_file", {"path": "a.txt"}), StreamEnd(stop_reason="tool_calls")],
+        [ToolCallComplete("a", "read", {"path": "a.txt"}), StreamEnd(stop_reason="tool_calls")],
     ])
 
     conv, events = run_turn(tmp_path, provider, max_iterations=1)
@@ -157,8 +157,8 @@ def test_unknown_tool_limit_still_wins_over_the_wrap_up_round(tmp_path):
 
 def test_subagent_final_text_carries_the_last_round_output(tmp_path):
     provider = ScriptedProvider([
-        [ToolCallComplete("a", "glob", {"pattern": "*"}), StreamEnd(stop_reason="tool_calls")],
-        [ToolCallComplete("b", "glob", {"pattern": "*"}), StreamEnd(stop_reason="tool_calls")],
+        [ToolCallComplete("a", "find", {"pattern": "*"}), StreamEnd(stop_reason="tool_calls")],
+        [ToolCallComplete("b", "find", {"pattern": "*"}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("总结：目录里只有 a.txt"), StreamEnd()],
     ])
     agent = Agent(provider, new_default_registry(tmp_path), "system", cwd=str(tmp_path), max_turns=2, origin="definition")
@@ -208,7 +208,7 @@ def test_reject_failure_is_fail_closed_through_the_real_executor(tmp_path):
     )
     engine = Engine([rule], executor=Executor())
 
-    result = asyncio.run(engine.dispatch(HookEvent.PRE_TOOL_USE, {"tool_name": "bash"}))
+    result = asyncio.run(engine.dispatch(HookEvent.PRE_TOOL_USE, {"tool_name": "run"}))
 
     assert result.blocked and "exit 3" in result.reason
 
@@ -225,7 +225,7 @@ def test_reject_rule_that_returns_its_verdict_still_blocks_with_that_reason(tmp_
     )
     engine = Engine([rule], executor=Executor())
 
-    result = asyncio.run(engine.dispatch(HookEvent.PRE_TOOL_USE, {"tool_name": "bash"}))
+    result = asyncio.run(engine.dispatch(HookEvent.PRE_TOOL_USE, {"tool_name": "run"}))
 
     assert result.blocked and result.reason == "policy says no"
 
@@ -252,7 +252,7 @@ class StopExplodingEngine:
 
 def test_agent_blocks_the_tool_when_a_blocking_hook_dispatch_explodes(tmp_path):
     provider = ScriptedProvider([
-        [ToolCallComplete("a", "write_file", {"path": "a.txt", "content": "x"}), StreamEnd(stop_reason="tool_calls")],
+        [ToolCallComplete("a", "write", {"path": "a.txt", "content": "x"}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("换个方式"), StreamEnd()],
     ])
 
@@ -291,12 +291,12 @@ class RecordingEngine:
 def test_tools_outside_the_allowed_list_fire_neither_hook(tmp_path):
     """allowed/denied 名单挡住的调用进不了 Hook 语义：两个事件都不派发。"""
     provider = ScriptedProvider([
-        [ToolCallComplete("a", "write_file", {"path": "a.txt", "content": "x"}), StreamEnd(stop_reason="tool_calls")],
+        [ToolCallComplete("a", "write", {"path": "a.txt", "content": "x"}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("done"), StreamEnd()],
     ])
     engine = RecordingEngine()
 
-    conv, _ = run_turn(tmp_path, provider, hook_engine=engine, allowed_tools=["read_file"])
+    conv, _ = run_turn(tmp_path, provider, hook_engine=engine, allowed_tools=["read"])
 
     assert HookEvent.PRE_TOOL_USE not in engine.events
     assert HookEvent.POST_TOOL_USE not in engine.events
@@ -306,12 +306,12 @@ def test_tools_outside_the_allowed_list_fire_neither_hook(tmp_path):
 def test_tools_rejected_by_tool_filter_fire_both_hooks(tmp_path):
     """tool_filter 的拒绝发生在 PreToolUse 之后：Pre / Post 必须成对出现。"""
     provider = ScriptedProvider([
-        [ToolCallComplete("a", "write_file", {"path": "a.txt", "content": "x"}), StreamEnd(stop_reason="tool_calls")],
+        [ToolCallComplete("a", "write", {"path": "a.txt", "content": "x"}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("done"), StreamEnd()],
     ])
     engine = RecordingEngine()
 
-    conv, _ = run_turn(tmp_path, provider, hook_engine=engine, tool_filter=lambda name: name != "write_file")
+    conv, _ = run_turn(tmp_path, provider, hook_engine=engine, tool_filter=lambda name: name != "write")
 
     assert engine.events.count(HookEvent.PRE_TOOL_USE) == 1
     assert engine.events.count(HookEvent.POST_TOOL_USE) == 1
@@ -334,7 +334,7 @@ def test_concurrent_read_only_approvals_are_serialized(tmp_path):
     registry = new_default_registry(project)
     engine = PermissionEngine(project, sandbox=registry.sandbox, user_dir=tmp_path / "no-user")
     provider = ScriptedProvider([
-        [ToolCallComplete(str(i), "read_file", {"path": str(target)}) for i, target in enumerate(targets)]
+        [ToolCallComplete(str(i), "read", {"path": str(target)}) for i, target in enumerate(targets)]
         + [StreamEnd(stop_reason="tool_calls")],
         [TextDelta("done"), StreamEnd()],
     ])

@@ -298,7 +298,7 @@ class WhitePopup(QWidget):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor(0, 0, 0, 2 + (POPUP_MARGIN-spread)//2))
                 painter.drawRoundedRect(shadow, self.corner_radius+spread, self.corner_radius+spread)
-            painter.setPen(QPen(theme.token_color("border"), .8))
+            painter.setPen(theme.border_pen())
             painter.setBrush(theme.token_color("sheet"))
             painter.drawRoundedRect(surface.adjusted(.4, .4, -.4, -.4), self.corner_radius, self.corner_radius)
 
@@ -540,7 +540,7 @@ class HoverCard(QWidget):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor(31, 35, 40, 2 + (POPUP_MARGIN - spread) // 2))
                 painter.drawRoundedRect(shadow, 9 + spread, 9 + spread)
-            painter.setPen(QPen(theme.token_color("border"), .8))
+            painter.setPen(theme.border_pen())
             painter.setBrush(theme.token_color("sheet"))
             painter.drawRoundedRect(surface.adjusted(.4, .4, -.4, -.4), 9, 9)
 

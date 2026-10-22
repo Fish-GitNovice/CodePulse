@@ -1,6 +1,22 @@
 from codepulse.preferences import Preferences, load_preferences, save_preferences
 
 
+def test_legacy_runtime_values_are_ignored_and_not_written_back(tmp_path):
+    import yaml
+    from codepulse.runtime_policy import MAX_AGENT_ITERATIONS
+    path = tmp_path / 'settings.yaml'
+    path.write_text('version: 3\nmax_iterations: 1\nauto_expand_artifacts: false\ntheme: dark\n'
+                    'permission_mode: acceptEdits\nshow_usage: false\n', encoding='utf-8')
+    loaded = load_preferences(path, 1)
+    assert loaded.max_iterations == MAX_AGENT_ITERATIONS
+    assert loaded.auto_expand_artifacts is True
+    assert loaded.theme == 'dark' and loaded.permission_mode == 'acceptEdits'
+    assert loaded.show_usage is False
+    save_preferences(path, loaded)
+    data = yaml.safe_load(path.read_text(encoding='utf-8'))
+    assert 'max_iterations' not in data and 'auto_expand_artifacts' not in data
+
+
 def test_preferences_round_trip(tmp_path):
     path = tmp_path / ".codepulse" / "settings.yaml"
     expected = Preferences(
@@ -9,10 +25,9 @@ def test_preferences_round_trip(tmp_path):
         provider_source=str(tmp_path / 'config.yaml'),
         show_usage=False,
         theme="dark",
-        max_iterations=50,
         show_elapsed=False,
         show_thinking=False,
-        enabled_tools=("read_file", "grep"),
+        enabled_tools=("read", "search"),
     )
 
     save_preferences(path, expected)
@@ -80,3 +95,35 @@ def test_invalid_numeric_fields_do_not_reset_a_valid_saved_theme(tmp_path):
     assert loaded.provider_index == 0
     assert loaded.max_iterations == Preferences().max_iterations
     assert loaded.glass_opacity == Preferences().glass_opacity
+
+
+def test_renamed_tools_in_old_settings_keep_their_switches(tmp_path):
+    """改名前存下的工具开关必须继续生效。
+
+    read_file / bash / glob 这些老名字在设置里躺了很久；改名后如果直接按
+    "未知工具"过滤掉，用户升级后会以为所有内置工具都被关掉了。
+    """
+    path = tmp_path / "settings.yaml"
+    path.write_text(
+        "version: 3\nnetwork_tools_version: 2\n"
+        "enabled_tools: [read_file, bash, glob, web_search]\n",
+        encoding="utf-8",
+    )
+    loaded = load_preferences(path, 1)
+    assert loaded.enabled_tools == ("read", "run", "find", "web_search")
+
+
+def test_renamed_tools_in_old_settings_keep_their_switches(tmp_path):
+    """改名前存下的工具开关必须继续生效。
+
+    read_file / bash / glob 这些老名字在设置里躺了很久；改名后如果直接按
+    "未知工具"过滤掉，用户升级后会以为所有内置工具都被关掉了。
+    """
+    path = tmp_path / "settings.yaml"
+    path.write_text(
+        "version: 3\nnetwork_tools_version: 2\n"
+        "enabled_tools: [read_file, bash, glob, web_search]\n",
+        encoding="utf-8",
+    )
+    loaded = load_preferences(path, 1)
+    assert loaded.enabled_tools == ("read", "run", "find", "web_search")

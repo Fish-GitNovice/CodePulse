@@ -545,14 +545,14 @@ def test_six_core_tools_follow_ctx_cwd(repo):
 
     async def check():
         results = {}
-        results["main"] = await registry.execute("read_file", {"path": "probe.txt"})
+        results["main"] = await registry.execute("read", {"path": "probe.txt"})
         with with_cwd(str(worktree)):
-            results["read"] = await registry.execute("read_file", {"path": "probe.txt"})
-            results["write"] = await registry.execute("write_file", {"path": "new.txt", "content": "written"})
-            results["edit"] = await registry.execute("edit_file", {"path": "probe.txt", "old_string": "in-worktree", "new_string": "edited"})
-            results["glob"] = await registry.execute("glob", {"pattern": "*.txt"})
-            results["grep"] = await registry.execute("grep", {"pattern": "edited"})
-            results["bash"] = await registry.execute("bash", {"command": "cd" if os.name == "nt" else "pwd"})
+            results["read"] = await registry.execute("read", {"path": "probe.txt"})
+            results["write"] = await registry.execute("write", {"path": "new.txt", "content": "written"})
+            results["edit"] = await registry.execute("edit", {"path": "probe.txt", "old_string": "in-worktree", "new_string": "edited"})
+            results["find"] = await registry.execute("find", {"pattern": "*.txt"})
+            results["search"] = await registry.execute("search", {"pattern": "edited"})
+            results["run"] = await registry.execute("run", {"command": "cd" if os.name == "nt" else "pwd"})
         return results
 
     results = asyncio.run(check())
@@ -561,12 +561,12 @@ def test_six_core_tools_follow_ctx_cwd(repo):
     assert (worktree / "new.txt").read_text(encoding="utf-8") == "written"
     assert not (repo / "new.txt").exists()
     assert "edited" in (worktree / "probe.txt").read_text(encoding="utf-8")
-    assert all("worktrees" in line for line in results["glob"].content.splitlines())
-    assert "edited" in results["grep"].content and "worktrees" in results["grep"].content
-    assert "worktrees" in results["bash"].content
-    # 工具 schema 不变：ctx 注入不暴露新参数（bash 的 timeout 是显式参数，非 ctx 注入）
-    assert registry.get("read_file").parameters["properties"].keys() == {"path"}
-    assert registry.get("bash").parameters["properties"].keys() == {"command", "timeout"}
+    assert all("worktrees" in line for line in results["find"].content.splitlines())
+    assert "edited" in results["search"].content and "worktrees" in results["search"].content
+    assert "worktrees" in results["run"].content
+    # 工具 schema 不变：ctx 注入不暴露新参数（run 的 timeout 是显式参数，非 ctx 注入）
+    assert registry.get("read").parameters["properties"].keys() == {"path", "offset", "limit"}
+    assert registry.get("run").parameters["properties"].keys() == {"command", "timeout"}
 
 
 # ── subagent isolation ────────────────────────────────────────
@@ -585,7 +585,7 @@ def test_build_worktree_notice():
     notice = build_worktree_notice("/repo", "/repo/.codepulse/worktrees/agent-a1")
     assert notice.startswith("<worktree-context>") and notice.rstrip().endswith("</worktree-context>")
     assert "/repo/.codepulse/worktrees/agent-a1" in notice and "- 父目录: /repo" in notice
-    assert "read_file" in notice          # 提醒重新读取，避免用过时内容
+    assert "read" in notice          # 提醒重新读取，避免用过时内容
 
 
 def test_run_in_worktree_cleans_or_keeps(repo):
@@ -649,7 +649,7 @@ def test_agent_tool_isolated_run_keeps_main_dir_clean(repo):
     (repo / "scratch.txt").write_text("MAIN", encoding="utf-8")
     catalog = load_catalog(repo, user_dir=repo / "nouser")
     provider = ScriptedProvider([
-        [ToolCallComplete("a", "write_file", {"path": "scratch.txt", "content": "SUBAGENT"}), StreamEnd(stop_reason="tool_calls")],
+        [ToolCallComplete("a", "write", {"path": "scratch.txt", "content": "SUBAGENT"}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("已覆盖 scratch.txt"), StreamEnd()],
     ])
     manager = Manager(repo)
@@ -707,7 +707,7 @@ def test_agent_tool_isolation_failure_mentions_worktree(repo):
     write_agent(repo, "wt-writer", "body", description="写", isolation="worktree", permissionMode="dontAsk")
     catalog = load_catalog(repo, user_dir=repo / "nouser")
     provider = ScriptedProvider([
-        [ToolCallComplete("a", "write_file", {"path": "half.txt", "content": "half"}), StreamEnd(stop_reason="tool_calls")],
+        [ToolCallComplete("a", "write", {"path": "half.txt", "content": "half"}), StreamEnd(stop_reason="tool_calls")],
         [RuntimeError("模型炸了")],
     ])
     tool = AgentTool(catalog, TaskManager(), lambda: make_host(provider, repo), worktree_mgr=Manager(repo))
@@ -840,9 +840,9 @@ def test_tui_worktree_commands(monkeypatch, repo):
 def test_tui_worktree_enter_injects_cwd_into_tool_calls(monkeypatch, repo):
     async def run():
         provider = TuiProvider([
-            [ToolCallComplete("a", "read_file", {"path": "probe.txt"}), StreamEnd(stop_reason="tool_calls")],
+            [ToolCallComplete("a", "read", {"path": "probe.txt"}), StreamEnd(stop_reason="tool_calls")],
             [TextDelta("读到了"), StreamEnd()],
-            [ToolCallComplete("b", "read_file", {"path": "probe.txt"}), StreamEnd(stop_reason="tool_calls")],
+            [ToolCallComplete("b", "read", {"path": "probe.txt"}), StreamEnd(stop_reason="tool_calls")],
             [TextDelta("主目录没有这个文件"), StreamEnd()],
         ])
         app = make_app(monkeypatch, repo, provider, Manager(repo))

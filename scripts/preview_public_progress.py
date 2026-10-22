@@ -43,15 +43,15 @@ for mode in ('light', 'dark'):
 
     row.append('我会先检查回复区的状态切换，再把过程说明与最终答复分开显示。')
     capture('introduction')
-    row.stream.tool(ToolEvent('read', 'read_file', {'path': 'src/codepulse/desktop_chat.py'},
+    row.stream.tool(ToolEvent('read', 'read', {'path': 'src/codepulse/desktop_chat.py'},
                               Phase.END, Result('captured source code')), immediate=True)
     row.append('已定位到状态提示的入口。接下来调整生成正文时的显示，并验证回复内容始终可见。')
     row.stream.flush()
-    row.stream.tool(ToolEvent('edit', 'edit_file', {'path': 'src/codepulse/desktop_chat.py'},
+    row.stream.tool(ToolEvent('edit', 'edit', {'path': 'src/codepulse/desktop_chat.py'},
                               Phase.END, Result('updated')), immediate=True)
     row.append('修改已完成，正在核对等待、生成和结束三个阶段的行为。')
     capture('working')
-    row.stream.tool(ToolEvent('checks', 'bash', {'command': 'python -m pytest tests/test_public_progress_flow.py'},
+    row.stream.tool(ToolEvent('checks', 'run', {'command': 'python -m pytest tests/test_public_progress_flow.py'},
                               Phase.END, Result('checks passed')), immediate=True)
     row.append('现在会先说明行动、执行中更新进展，最后给出独立答复。生成正文时不再显示转圈提示。')
     activity.finish(elapsed_seconds=205)

@@ -17,12 +17,16 @@ import asyncio
 import secrets
 import sys
 import time
-from dataclasses import dataclass, field
+from pathlib import Path
+import json
+from dataclasses import asdict, dataclass, field
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any
 
 from ..agent import Agent, Phase
 from ..conversation import Conversation
+from ..memory.manager import atomic_write
+from ..sessions import _message_from_dict, _message_to_dict
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..agent import Event
@@ -35,9 +39,11 @@ class Status(IntEnum):
     COMPLETED = 1
     FAILED = 2
     CANCELLED = 3
+    QUEUED = 4
+    INTERRUPTED = 5
 
     def __str__(self) -> str:
-        return ("running", "completed", "failed", "cancelled")[int(self)]
+        return ("running", "completed", "failed", "cancelled", "queued", "interrupted")[int(self)]
 
 
 class TaskNotFound(LookupError):
@@ -95,10 +101,11 @@ class BackgroundTask:
     usage: Usage = field(default_factory=Usage)
     tool_count: int = 0
     last_activity: str = ""
+    finalized: bool = False
 
     @property
     def terminated(self) -> bool:
-        return self.status is not Status.RUNNING
+        return self.status not in (Status.RUNNING, Status.QUEUED)
 
     def duration(self) -> float:
         end = self.end_time or time.monotonic()
@@ -108,13 +115,20 @@ class BackgroundTask:
 class Manager:
     """后台任务管理器；单事件循环内使用，协程安全。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_running=4, max_pending=64, max_retained=100,
+                 task_timeout=1800, storage_dir=None) -> None:
         self._lock = asyncio.Lock()
         self._tasks: dict[str, BackgroundTask] = {}
         self._by_name: dict[str, str] = {}
         # 完成通知队列不设上限：有界队列在积压时 put_nowait 丢帧，主 Agent 会
         # 永远错过"任务已完成"这件事。消费循环只取 id、开销极低，无界安全。
         self._done: asyncio.Queue[str] = asyncio.Queue()
+        self._slots = asyncio.Semaphore(max(1, max_running))
+        self.max_pending = max(1, max_pending)
+        self.max_retained = max(1, max_retained)
+        self.task_timeout = task_timeout
+        self.storage_dir = Path(storage_dir) if storage_dir is not None else None
+        self._restore()
 
     # ── 查询 ──────────────────────────────────────────────────
 
@@ -144,8 +158,9 @@ class Manager:
         bt = BackgroundTask(
             id=self._next_id(), name=name, sub_agent=agent, conv=conv, task=task_text, events=events,
         )
+        bt.status = Status.QUEUED
         await self._register(bt)
-        bt.work = asyncio.create_task(agent.run_to_completion(conv, task_text if run_task is None else run_task, events))
+        bt.work = asyncio.create_task(self._run(bt, task_text if run_task is None else run_task))
         self._watch(bt)
         return bt.id
 
@@ -170,7 +185,12 @@ class Manager:
             bt.tool_count = partial.tool_count
             bt.last_activity = partial.last_activity
             bt.usage = Usage(partial.usage.input, partial.usage.output, partial.usage.cache_write, partial.usage.cache_read)
-        await self._register(bt)
+        try:
+            await self._register(bt)
+        except BaseException:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+            raise
         self._watch(bt)
         return bt.id
 
@@ -181,13 +201,17 @@ class Manager:
             raise TaskNotFound(f"没有名为 {name} 的后台任务")
         if bt.status is not Status.COMPLETED:
             raise TaskBusy(f"任务 {bt.id} 当前是 {bt.status}，无法接收新消息")
+        if bt.sub_agent is None:
+            raise TaskBusy("该任务来自上次运行；请依据保存的结果新建任务，不自动重放外部操作。")
         if not message.strip():
             raise ValueError("message 不能为空")
+        if sum(not task.terminated for task in self._tasks.values()) >= self.max_pending:
+            raise TaskBusy("后台任务队列已满，请等待或停止部分任务")
         bt.conv.add_user(message)
-        bt.status = Status.RUNNING
+        bt.status = Status.QUEUED
         bt.end_time = 0.0
         bt.events = asyncio.Queue(maxsize=EVENT_QUEUE_SIZE)
-        bt.work = asyncio.create_task(bt.sub_agent.run_to_completion(bt.conv, "", bt.events))
+        bt.work = asyncio.create_task(self._run(bt, ""))
         self._watch(bt)
         return bt.id
 
@@ -195,7 +219,7 @@ class Manager:
 
     async def stop(self, task_id: str) -> bool:
         bt = self._tasks.get(task_id)
-        if bt is None or bt.status is not Status.RUNNING or bt.work is None:
+        if bt is None or bt.terminated or bt.work is None:
             return False
         bt.work.cancel()
         return True
@@ -211,7 +235,7 @@ class Manager:
     def cancel_all(self) -> None:
         """退出时取消所有还在跑的任务。"""
         for bt in self._tasks.values():
-            if bt.status is Status.RUNNING and bt.work is not None:
+            if not bt.terminated and bt.work is not None:
                 bt.work.cancel()
 
     # ── 内部 ──────────────────────────────────────────────────
@@ -221,10 +245,82 @@ class Manager:
 
     async def _register(self, bt: BackgroundTask) -> None:
         async with self._lock:
+            if sum(not task.terminated for task in self._tasks.values()) >= self.max_pending:
+                raise TaskBusy("后台任务队列已满，请等待或停止部分任务")
             self._tasks[bt.id] = bt
             if bt.name:
                 # 同名后启动的覆盖前面的弱引用。
                 self._by_name[bt.name] = bt.id
+            self._prune()
+        try:
+            await self._persist(bt)
+        except BaseException:
+            async with self._lock:
+                self._tasks.pop(bt.id, None)
+                if self._by_name.get(bt.name) == bt.id:
+                    self._by_name.pop(bt.name, None)
+            raise
+
+    async def _run(self, bt, task):
+        async with self._slots:
+            bt.status = Status.RUNNING
+            await self._persist(bt)
+            work = bt.sub_agent.run_to_completion(bt.conv, task, bt.events)
+            return await asyncio.wait_for(work, self.task_timeout) if self.task_timeout else await work
+
+    async def run_inline(self, agent, conv, task, events):
+        """Foreground children share the same execution budget as background ones."""
+        async with self._slots:
+            work = agent.run_to_completion(conv, task, events)
+            return await asyncio.wait_for(work, self.task_timeout) if self.task_timeout else await work
+
+    def _prune(self):
+        old = sorted((t for t in self._tasks.values() if t.terminated and t.finalized), key=lambda t: t.end_time)
+        while len(self._tasks) > self.max_retained and old:
+            task = old.pop(0)
+            self._tasks.pop(task.id, None)
+            if self._by_name.get(task.name) == task.id:
+                self._by_name.pop(task.name, None)
+            if self.storage_dir is not None:
+                (self.storage_dir / (task.id + ".json")).unlink(missing_ok=True)
+
+    async def _persist(self, bt):
+        if self.storage_dir is None:
+            return
+        value = {"version": 1, "id": bt.id, "name": bt.name, "task": bt.task,
+                 "status": str(bt.status), "result": bt.result,
+                 "error": str(bt.err) if bt.err is not None else "",
+                 "duration": bt.duration(), "usage": asdict(bt.usage),
+                 "tool_count": bt.tool_count, "last_activity": bt.last_activity,
+                 "messages": [_message_to_dict(m) for m in bt.conv.messages()]}
+        await asyncio.to_thread(atomic_write, self.storage_dir / (bt.id + ".json"),
+                                json.dumps(value, ensure_ascii=False))
+
+    def _restore(self):
+        if self.storage_dir is None or not self.storage_dir.exists():
+            return
+        for path in sorted(self.storage_dir.glob("task_*.json"), key=lambda p: p.stat().st_mtime)[-self.max_retained:]:
+            try:
+                value = json.loads(path.read_text(encoding="utf-8"))
+                if value["id"] != path.stem or not path.stem.startswith("task_"):
+                    continue
+                status = next(s for s in Status if str(s) == value["status"])
+                if status in (Status.RUNNING, Status.QUEUED):
+                    status = Status.INTERRUPTED
+                end = time.monotonic()
+                bt = BackgroundTask(path.stem, value["name"], None,
+                                    Conversation.from_messages([_message_from_dict(m) for m in value.get("messages", [])]),
+                                    value["task"], status=status, result=value.get("result", ""),
+                                    start_time=end-max(0, value.get("duration", 0)), end_time=end,
+                                    usage=Usage(**value.get("usage", {})), tool_count=value.get("tool_count", 0),
+                                    last_activity=value.get("last_activity", ""), finalized=True)
+                if value.get("error"):
+                    bt.err = RuntimeError(value["error"])
+                self._tasks[bt.id] = bt
+                if bt.name:
+                    self._by_name[bt.name] = bt.id
+            except (OSError, ValueError, KeyError, TypeError, StopIteration):
+                continue
 
     def _watch(self, bt: BackgroundTask) -> None:
         bt.handle = asyncio.create_task(self._observe(bt))
@@ -246,10 +342,17 @@ class Manager:
             bt.end_time = time.monotonic()
             if bt.events is not None:
                 try:
-                    bt.events.put_nowait(None)  # 哨兵：让聚合器把剩余事件统计完
-                except asyncio.QueueFull:
+                    await bt.events.put(None)  # Drain accounting before publishing.
+                except asyncio.CancelledError:
                     aggregator.cancel()
             await asyncio.gather(aggregator, return_exceptions=True)
+            try:
+                async with self._lock:
+                    await self._persist(bt)
+                    bt.finalized = True
+                    self._prune()
+            except OSError as exc:
+                print(f"[task] 无法保存后台任务状态：{exc}", file=sys.stderr)
             self._publish(bt.id)
 
     async def _aggregate(self, bt: BackgroundTask) -> None:
@@ -258,6 +361,13 @@ class Manager:
         while True:
             event: "Event | None" = await bt.events.get()
             if event is None:
+                pending = getattr(bt.events, "codepulse_overflow", {})
+                bt.tool_count += pending.pop("tool_count", 0)
+                pending.pop("last_activity", None)
+                bt.last_activity = getattr(bt.events, "codepulse_last_activity", bt.last_activity)
+                for name, value in pending.items():
+                    setattr(bt.usage, name, getattr(bt.usage, name) + value)
+                bt.events.codepulse_overflow = {}
                 return
             if event.tool is not None and event.tool.phase is Phase.END:
                 bt.tool_count += 1

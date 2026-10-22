@@ -39,8 +39,8 @@ def test_once_prompts_again_on_same_file_and_denial_continues_loop(tmp_path):
         requests.append(request)
         return "allow_once" if len(requests) == 1 else "deny"
     scripts = [
-        [ToolCallComplete("first", "write_file", {"path": "file", "content": "one"}), StreamEnd(stop_reason="tool_calls")],
-        [ToolCallComplete("second", "write_file", {"path": "file", "content": "two"}), StreamEnd(stop_reason="tool_calls")],
+        [ToolCallComplete("first", "write", {"path": "file", "content": "one"}), StreamEnd(stop_reason="tool_calls")],
+        [ToolCallComplete("second", "write", {"path": "file", "content": "two"}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("kept the first change"), StreamEnd()],
     ]
     provider, conv, events = collect(tmp_path, scripts, prompt)
@@ -55,7 +55,7 @@ def test_once_prompts_again_on_same_file_and_denial_continues_loop(tmp_path):
 
 def test_agent_defaults_to_permissions_when_no_engine_or_prompt_supplied(tmp_path):
     _, _, events = collect(tmp_path, [
-        [ToolCallComplete("write", "write_file", {"path": "file", "content": "x"}), StreamEnd(stop_reason="tool_calls")],
+        [ToolCallComplete("write", "write", {"path": "file", "content": "x"}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("could not write"), StreamEnd()],
     ])
     assert not (tmp_path / "file").exists()
@@ -66,7 +66,7 @@ def test_permanent_allow_survives_new_agent_and_retains_file_scope(tmp_path):
     engine = PermissionEngine(tmp_path, user_dir=tmp_path / "user")
     async def approve(request):
         return "allow_always"
-    call = lambda ident, path: [ToolCallComplete(ident, "write_file", {"path": path, "content": "x"}), StreamEnd(stop_reason="tool_calls")]
+    call = lambda ident, path: [ToolCallComplete(ident, "write", {"path": path, "content": "x"}), StreamEnd(stop_reason="tool_calls")]
     collect(tmp_path, [call("first", "file"), [TextDelta("done"), StreamEnd()]], approve, engine)
     fresh = PermissionEngine(tmp_path, user_dir=tmp_path / "user")
     _, _, events = collect(tmp_path, [call("second", "file"), call("third", "other"), [TextDelta("done"), StreamEnd()]], engine=fresh)
@@ -77,10 +77,10 @@ def test_permanent_allow_survives_new_agent_and_retains_file_scope(tmp_path):
 
 def test_plan_mode_hides_writes_and_rejects_model_bypassing_definitions(tmp_path):
     provider, _, events = collect(tmp_path, [
-        [ToolCallComplete("write", "write_file", {"path": "file", "content": "x"}), StreamEnd(stop_reason="tool_calls")],
+        [ToolCallComplete("write", "write", {"path": "file", "content": "x"}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("plan only"), StreamEnd()],
     ], engine=PermissionEngine(tmp_path, "plan", user_dir=tmp_path / "user"))
-    assert {tool["name"] for tool in provider.requests[0].tools} == {"read_file", "read_image", "glob", "grep", "ask_user", "web_search", "web_fetch", "get_weather"}
+    assert {tool["name"] for tool in provider.requests[0].tools} == {"read", "read_image", "find", "search", "ask_user", "web_search", "web_fetch", "get_weather"}
     assert provider.requests[0].reminder
     assert not (tmp_path / "file").exists()
     assert next(event.tool.result for event in events if event.tool and event.tool.result).code == "plan_mode_blocked"
@@ -92,7 +92,7 @@ def test_cancel_while_waiting_for_approval_balances_tool_history(tmp_path):
         async def prompt(request):
             entered.set()
             await asyncio.Event().wait()
-        provider = Provider([[ToolCallComplete("write", "write_file", {"path": "file", "content": "x"}), StreamEnd(stop_reason="tool_calls")]])
+        provider = Provider([[ToolCallComplete("write", "write", {"path": "file", "content": "x"}), StreamEnd(stop_reason="tool_calls")]])
         conv = Conversation()
         conv.add_user("task")
         task = asyncio.create_task(run(Agent(provider, new_default_registry(tmp_path), permission_prompt=prompt), conv))
@@ -115,8 +115,8 @@ def test_cancel_after_successful_tool_keeps_actual_result(tmp_path):
                 await asyncio.Event().wait()
             return "allow_once"
         provider = Provider([[
-            ToolCallComplete("first", "write_file", {"path": "first.txt", "content": "completed"}),
-            ToolCallComplete("second", "write_file", {"path": "second.txt", "content": "pending"}),
+            ToolCallComplete("first", "write", {"path": "first.txt", "content": "completed"}),
+            ToolCallComplete("second", "write", {"path": "second.txt", "content": "pending"}),
             StreamEnd(stop_reason="tool_calls"),
         ]])
         conv = Conversation()

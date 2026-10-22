@@ -326,7 +326,7 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         if self._code_cards:
             painter = QPainter(self.viewport())
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(QPen(theme.token_color("code_border"), 1))
+            painter.setPen(theme.border_pen("code_border"))
             painter.setBrush(theme.token_color("code_bg"))
             for rect in self._code_cards:
                 painter.drawRoundedRect(rect, 8, 8)
@@ -841,7 +841,7 @@ class ToolRecord(QFrame):
         self.details = QFrame()
         self.details.setObjectName("streamToolDetail")
         theme.style_widget(self.details,
-            "QFrame#streamToolDetail { background:transparent; border:0; border-left:2px solid @border; }")
+            "QFrame#streamToolDetail { background:transparent; border:0; border-left:1px solid @border; }")
         detail = self._detail_layout = QVBoxLayout(self.details)
         detail.setContentsMargins(14, 10, 14, 10)
         detail.setSpacing(6)
@@ -927,21 +927,23 @@ class ToolRecord(QFrame):
         ICONS.setdefault("tool_edit", '<path d="m15 4 5 5M4 16 16 4l4 4L8 20H4z"/>')
         ICONS.setdefault("tool_terminal", '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/>')
         ICONS.setdefault("tool_weather", '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>')
-        symbol = ("tool_edit" if self.name in EDIT_TOOLS else "tool_terminal" if self.name == "bash"
+        symbol = ("tool_edit" if self.name in EDIT_TOOLS else "tool_terminal" if self.name == "run"
                   else "tool_weather" if self.name == "get_weather"
-                  else "image" if self.name in {"read_image", "generate_image"} else "search" if self.name in {"grep", "glob", "web_search"} else "file")
+                  else "image" if self.name in {"read_image", "generate_image"} else "search" if self.name in {"search", "find", "web_search"} else "file")
         self.dot.setStyleSheet("background:transparent; border:0;")
         self.dot.setPixmap(icon(symbol, theme.token("danger" if self.failed else "muted"), self.devicePixelRatioF()).pixmap(QSize(18, 18)))
         # 执行中让图标自己呼吸，替代原来"一行蓝点 + 静态图标"的双重状态提示。
         self.dot.set_pulsing(self.state in {"requested", "start", "waiting"})
         self.kind.hide()
-        title = prefix+verb
+        # 基础工具用英文工具名当标题（read / run / find…），不再拼中文前缀；
+        # 需要说清的状态（等待授权、已停止、失败）仍保留前缀。
+        title = verb if verb == self.name else prefix+verb
+        if verb == self.name and self.state in {"waiting", "stopped", "failed"}:
+            title = prefix+verb
         summary = self.summary()
         if self.state == "end":
-            title = {"read_image": "查看图像", "generate_image": "生成图片", "bash": "执行命令", "read_file": "读取",
-                     "grep": "搜索文件内容", "glob": "查找文件", "web_search": "网页搜索",
-                     "web_fetch": "读取网页", "get_weather": "查询天气",
-                     "write_file": "创建文件", "edit_file": "修改文件"}.get(self.name, title)
+            title = {"read_image": "查看图像", "generate_image": "生成图片", "web_search": "网页搜索",
+                     "web_fetch": "读取网页", "get_weather": "查询天气"}.get(self.name, title)
         # Keep each operation identifiable in the timeline without opening its
         # arguments: paths, queries, commands, and locations stay in the row.
         # 动作与参数分成两段画（中间不插「·」），参数由 RowTitle 自己省略。
@@ -1042,7 +1044,7 @@ class ToolRecord(QFrame):
                     output = f"{data.get('title', '')}\n{data.get('url', '')}\n\n{data['content']}"
             except (ValueError, TypeError):
                 pass
-        if self.name == "bash" and output != "等待执行结果…":
+        if self.name == "run" and output != "等待执行结果…":
             try:
                 shell = json.loads(output)
                 if isinstance(shell, dict) and "stdout" in shell:
@@ -1063,7 +1065,7 @@ class ToolRecord(QFrame):
 
     def _build_card(self, output):
         """Every operation exposes only its readable result view."""
-        if self.name == 'read_file' and not self.failed and self.state == 'end':
+        if self.name == 'read' and not self.failed and self.state == 'end':
             from .desktop_file_preview import FileReadPreview
             card = FileReadPreview(self.arguments, output, self.details)
             card.changed.connect(self.changed)
@@ -1101,7 +1103,7 @@ class ToolRecord(QFrame):
         margin = 0 if file_preview else 14
         self._detail_layout.setContentsMargins(margin, 0 if file_preview else 10, margin, 0 if file_preview else 10)
         theme.style_widget(self.details, 'QFrame#streamToolDetail { background:transparent; border:0;'
-                           + ('' if file_preview else 'border-left:2px solid @border;') + ' }')
+                           + ('' if file_preview else 'border-left:1px solid @border;') + ' }')
         self.content.hide()
 
     def resizeEvent(self, event):
@@ -1243,7 +1245,7 @@ class ActivityThought(QFrame):
             self.markdown.set_font(font)
             # 引用条：2px 竖线 + 内缩，和正文拉开层级，不用边框也不用底色。
             theme.style_widget(self.browser,
-                "QTextBrowser { background:transparent; border:0; border-left:2px solid @border_strong;"
+                "QTextBrowser { background:transparent; border:0; border-left:1px solid @border_strong;"
                 " padding:4px 0 6px 20px; color:@muted;"
                 f" font-family:{typography.font_css(font.families()[0])};"
                 f" font-size:{font.pixelSize()}px; font-weight:400; font-style:normal; }}")
@@ -1408,7 +1410,7 @@ class ActivityPanel(QWidget):
         self._reasoning_markdown.set_font(font)
         handle = "#828b9b" if theme.is_dark() else "#c4c7cc"
         browser.setStyleSheet(
-            f"QTextBrowser {{ background:transparent; border:0; border-left:2px solid {theme.token('border_strong')};"
+            f"QTextBrowser {{ background:transparent; border:0; border-left:1px solid {theme.token('border')};"
             f" padding:2px 0 2px 12px; color:{typography.MUTED};"
             f" font-family:{typography.font_css(font.families()[0])};"
             f" font-size:{font.pixelSize()}px; font-weight:400; font-style:normal; }}"
@@ -1520,9 +1522,9 @@ class ActivityPanel(QWidget):
 
     def _refresh_activities(self):
         labels = {
-            'bash': '执行了命令', 'edit_file': '修改了文件', 'write_file': '创建了文件',
-            'read_file': '已读取文件', 'read_image': '查看了图像', 'generate_image': '生成了图片', 'grep': '搜索了文件内容',
-            'glob': '查找了文件', 'web_search': '搜索了网页', 'web_fetch': '读取了网页',
+            'run': '执行了命令', 'edit': '修改了文件', 'write': '创建了文件',
+            'read': '已读取文件', 'read_image': '查看了图像', 'generate_image': '生成了图片', 'search': '搜索了文件内容',
+            'find': '查找了文件', 'web_search': '搜索了网页', 'web_fetch': '读取了网页',
             'get_weather': '查询了天气',
         }
         parts = list(dict.fromkeys(labels.get(record.name, '调用了'+tool_display(record.name)[0])
@@ -2059,7 +2061,7 @@ class MessageSurface(QWidget):
             else:
                 fill, border = theme.token_color("sheet"), theme.token_color("border")
             painter.setBrush(fill)
-            painter.setPen(QPen(border, 1))
+            painter.setPen(theme.outline_pen(border))
             painter.drawRoundedRect(area, 10, 10)
 
 
@@ -4485,7 +4487,7 @@ class MessageHistoryCard(QWidget):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor(31, 35, 40, 2 + (POPUP_MARGIN - spread) // 2))
                 painter.drawRoundedRect(shadow, 14 + spread, 14 + spread)
-            painter.setPen(QPen(theme.token_color("border"), .8))
+            painter.setPen(theme.border_pen())
             painter.setBrush(theme.token_color("sheet"))
             painter.drawRoundedRect(surface.adjusted(.4, .4, -.4, -.4), 14, 14)
 

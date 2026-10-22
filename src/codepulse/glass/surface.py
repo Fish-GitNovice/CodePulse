@@ -325,7 +325,7 @@ def paint_lens(painter, rect, radius, *, strength=1.0, hover=False):
     painter.fillPath(path, fill)
     edge = QColor(theme.token("border_strong" if hover else "border"))
     edge.setAlpha(230 if hover else 190)
-    painter.setPen(QPen(edge, 1.2 if hover else 1.0))
+    painter.setPen(theme.outline_pen(edge))
     painter.drawPath(path)
 
 
@@ -379,7 +379,7 @@ def paint_panel_surface(widget, painter, name):
     painter.setClipping(False)
     if name == "sidebar":
         # 发丝分隔线取代原来的玻璃高光边界。
-        pen = QPen(QColor(theme.token("border")), 1)
+        pen = theme.border_pen()
         painter.setPen(pen)
         x = widget.width() - .5
         painter.drawLine(QPointF(x, 18), QPointF(x, widget.height() - 18))

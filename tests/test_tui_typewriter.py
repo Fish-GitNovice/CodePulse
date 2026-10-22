@@ -201,7 +201,7 @@ def test_tool_handoff_keeps_reply_animating_before_tool_output(monkeypatch, tmp_
             self.requests += 1
             if self.requests == 1:
                 yield TextDelta("先检查目录。" * 20)
-                yield ToolCallComplete("call1", "glob", {"pattern": "*"})
+                yield ToolCallComplete("call1", "find", {"pattern": "*"})
                 yield StreamEnd(stop_reason="tool_calls")
                 return
             await self.finish.wait()
@@ -220,8 +220,8 @@ def test_tool_handoff_keeps_reply_animating_before_tool_output(monkeypatch, tmp_
             blocks = list(log.query(".transcript-block"))
             assert blocks[2].content.text == "先检查目录。" * 20
             assert not blocks[2].content.finished
-            # 工具行统一用小写工具名（图标 + 名称 + 摘要 + 状态）。
-            assert "glob" in plain(blocks[3].content)
+            # 工具行显示英文工具名（图标 + 名称 + 摘要 + 状态）。
+            assert "find" in plain(blocks[3].content)
             # 成功的工具不再补结果行：转录里只有 启动提示 / 问题 / 正文 / 工具行。
             assert len(blocks) == 4, "成功的工具不该再写结果块"
             provider.finish.set()
@@ -440,9 +440,9 @@ def test_burst_reasoning_tool_and_reply_keep_typing_across_handoffs(monkeypatch,
             yield Event(thinking="THINKSTART " + "a " * 12 + "THINKEND")
             yield Event(text="BODYSTART " + "b " * 12 + "BODYEND")
             yield Event(commit=True)
-            yield Event(tool=ToolEvent("call", "glob", {}, Phase.START))
+            yield Event(tool=ToolEvent("call", "find", {}, Phase.START))
                         # 用失败结果，因为只有失败的工具才会补一行可打字的结果摘要。
-            yield Event(tool=ToolEvent("call", "glob", {}, Phase.END,
+            yield Event(tool=ToolEvent("call", "find", {}, Phase.END,
                                        Result("TOOLSTART c c TOOLEND", True, "execution_error")))
             yield Event(done=True)
 

@@ -71,7 +71,7 @@ def window(qapp, monkeypatch, tmp_path):
 
     long_tool = Conversation()
     long_tool.add_user("读取长文件")
-    long_tool.add_assistant("开始读取", tool_uses=[ToolUseBlock("read-1", "read_file", {"path": "large.txt"})])
+    long_tool.add_assistant("开始读取", tool_uses=[ToolUseBlock("read-1", "read", {"path": "large.txt"})])
     long_tool.add_tool_result("read-1", "结" * LONG_CONTENT_SIZE)
     long_tool.add_assistant("读取完成")
     save_session(str(tmp_path), "long-tool", long_tool, title="long-tool")
@@ -80,7 +80,7 @@ def window(qapp, monkeypatch, tmp_path):
     long_tool_input.add_user("运行长命令")
     long_tool_input.add_assistant(
         "",
-        tool_uses=[ToolUseBlock("input-1", "bash", {"command": "x" * LONG_CONTENT_SIZE})],
+        tool_uses=[ToolUseBlock("input-1", "run", {"command": "x" * LONG_CONTENT_SIZE})],
     )
     long_tool_input.add_tool_result("input-1", "完成")
     long_tool_input.add_assistant("命令完成")
@@ -93,7 +93,7 @@ def window(qapp, monkeypatch, tmp_path):
         heavy_tool_calls.add_user(f"轻量问题 {index}")
     heavy_tool_calls.add_assistant(
         "批量执行",
-        tool_uses=[ToolUseBlock(f"call-{i}", "bash", {"command": "x" * 30_000}) for i in range(3)],
+        tool_uses=[ToolUseBlock(f"call-{i}", "run", {"command": "x" * 30_000}) for i in range(3)],
     )
     save_session(str(tmp_path), "heavy-tool-calls", heavy_tool_calls, title="heavy-tool-calls")
 

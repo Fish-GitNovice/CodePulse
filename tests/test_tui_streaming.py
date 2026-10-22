@@ -40,7 +40,7 @@ class ControlledProvider:
     async def stream(self, conversation, system="", tools=None):
         self.requests += 1
         if self.tool and self.requests == 1:
-            yield ToolCallComplete("call1", "glob", {"pattern": "*"})
+            yield ToolCallComplete("call1", "find", {"pattern": "*"})
             yield StreamEnd(stop_reason="tool_calls")
             return
         await self.send_reply.wait()

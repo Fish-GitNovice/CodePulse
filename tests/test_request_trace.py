@@ -7,7 +7,7 @@ from codepulse.request_trace import TurnTrace, effective_generation, record_tran
 def test_trace_only_contains_whitelisted_metadata(tmp_path):
     secret = 'PRIVATE_CONTENT_AND_API_KEY'
     request = Request(messages=[Message('user', secret)], system=System(secret, secret), reminder=secret,
-                      tools=[{'name': 'read_file', 'input_schema': {'type': 'object'}}])
+                      tools=[{'name': 'read', 'input_schema': {'type': 'object'}}])
     trace = TurnTrace(tmp_path, turn_id='turn-a', provider='test', model='model-a',
                       context={'mcp_connections': {'weather': 'connected', 'fetch': secret}})
     record = trace.begin(request, 1)

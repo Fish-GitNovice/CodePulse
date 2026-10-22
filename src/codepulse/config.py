@@ -74,6 +74,7 @@ class ProviderConfig:
     display_name: str = ""
     # Explicit opt-in for endpoints supporting constrained function arguments.
     strict_tools: bool = False
+    purpose: Literal["chat", "image"] = "chat"
 
     def supports(self, capability: str) -> bool:
         """该 provider 是否声明了某项能力（vision / tool_use / thinking …）。"""
@@ -106,6 +107,11 @@ class Config:
     # 关闭后 run_in_background / 超时切后台 / Fork 全部失效，子 Agent 强制前台。
     enable_subagent_background: bool | None = None
     coordinator_mode: bool = False
+    image_providers: list[ProviderConfig] = field(default_factory=list)
+
+    @property
+    def all_providers(self) -> list[ProviderConfig]:
+        return [*self.providers, *self.image_providers]
 
     def effective_enable_subagent_background(self) -> bool:
         return True if self.enable_subagent_background is None else self.enable_subagent_background
@@ -389,6 +395,8 @@ def provider_mapping(cfg: ProviderConfig) -> dict[str, Any]:
         data["base_url"] = cfg.base_url
     data["api_key"] = cfg.api_key
     data["model"] = cfg.model
+    if cfg.purpose != "chat":
+        data["purpose"] = cfg.purpose
     if cfg.connection_id:
         data["connection_id"] = cfg.connection_id
     if cfg.display_name:
@@ -427,6 +435,8 @@ def save_providers(
     user_config: str | Path | None = None,
     expected_version: str | None | object = _UNSET_VERSION,
     config_path: str | Path | None = None,
+    image_provider: str | None | object = _UNSET_VERSION,
+    image_defaults: dict[str, Any] | None = None,
 ) -> Path:
     """把 provider 列表写回生效的 config.yaml，返回写入的路径。
 
@@ -470,8 +480,21 @@ def save_providers(
                 row.setdefault('headers', {})[key] = value
         rows.append(row)
     data["providers"] = rows
+    if image_provider is not _UNSET_VERSION:
+        images = [cfg for cfg in providers if cfg.purpose == "image"]
+        if image_provider is not None and image_provider not in {cfg.name for cfg in images}:
+            raise ConfigError("所选图片生成模型不存在，请重新选择。")
+        # A reference replaces legacy connection fields only after an explicit
+        # models edit. Keep rendering defaults, never retain a second API key.
+        previous = data.get("image_generation", image_defaults or {})
+        if not isinstance(previous, dict):
+            raise ConfigError("image_generation 需要为键值映射。")
+        data["image_generation"] = {key: value for key, value in previous.items()
+                                    if key in {"size", "quality", "timeout"}}
+        data["image_generation"]["provider"] = image_provider
     # Validate the complete replacement before touching a working config file.
-    _config_from_mapping(data)
+    if not _config_from_mapping(data).providers:
+        raise ConfigError("至少要保留一个聊天模型。")
     _atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
     return path
 
@@ -507,6 +530,9 @@ def _config_from_mapping(data) -> Config:
     for i, item in enumerate(raw_list):
         if not isinstance(item, dict):
             raise ConfigError(f"providers[{i}] 应该是键值对")
+        purpose = item.get("purpose", "chat")
+        if not isinstance(purpose, str) or purpose not in {"chat", "image"}:
+            raise ConfigError(f"providers[{i}].purpose 必须是 chat 或 image")
         for field_name in ('connection_id', 'display_name'):
             if item.get(field_name) is not None and not isinstance(item[field_name], str):
                 raise ConfigError(f"providers[{i}].{field_name} 必须是文字")
@@ -667,6 +693,7 @@ def _config_from_mapping(data) -> Config:
                 connection_id=str(item.get("connection_id", "") or "").strip(),
                 display_name=str(item.get("display_name", "") or "").strip(),
                 strict_tools=strict_tools,
+                purpose=purpose,
             )
         )
     background = data.get("enableSubAgentBackground")
@@ -675,7 +702,9 @@ def _config_from_mapping(data) -> Config:
     features = data.get("features", {})
     if not isinstance(features, dict) or not isinstance(features.get("coordinatorMode", False), bool):
         raise ConfigError("features.coordinatorMode 必须是 true 或 false")
-    return Config(providers=providers, enable_subagent_background=background, coordinator_mode=features.get("coordinatorMode", False))
+    return Config(providers=[cfg for cfg in providers if cfg.purpose == "chat"],
+                  image_providers=[cfg for cfg in providers if cfg.purpose == "image"],
+                  enable_subagent_background=background, coordinator_mode=features.get("coordinatorMode", False))
 
 
 _MCP_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")

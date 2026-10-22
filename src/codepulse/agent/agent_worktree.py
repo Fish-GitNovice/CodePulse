@@ -24,7 +24,7 @@ WORKTREE_NOTICE_TEMPLATE = """<worktree-context>
 - 父目录: {parent_cwd}
 - 你的工作目录: {worktree_path}
 - 父 Agent 提到的绝对路径基于父目录，你需要把前缀替换成本地工作目录后再读写
-- 编辑文件前，必须先在本地 Worktree 重新 read_file 一次，避免使用过时内容
+- 编辑文件前，必须先在本地 Worktree 重新 read 一次，避免使用过时内容
 - 完成后按任务要求提交改动；是否合并回主分支由父 Agent 决定
 </worktree-context>"""
 

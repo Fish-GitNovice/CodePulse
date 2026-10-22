@@ -1140,7 +1140,7 @@ def test_reference_message_footer_stays_visible_without_pin(window):
     assert window._apply_settings(replace(window.preferences, theme="dark"),
                                   changed_fields={"theme"})
     window.conversation.add_user("检查这个文件")
-    window.conversation.add_assistant("先读取", tool_uses=[ToolUseBlock("read", "read_file", {"path": "README.md"})])
+    window.conversation.add_assistant("先读取", tool_uses=[ToolUseBlock("read", "read", {"path": "README.md"})])
     window.conversation.add_tool_result("read", "已读取")
     window.conversation.add_assistant("文件 `README.md` 已检查，**保留原有记录**。")
     original = list(window.conversation.history)
@@ -1415,7 +1415,7 @@ def test_permission_dialog_returns_original_decisions(window, approve, expected)
     loop = asyncio.new_event_loop()
     try:
         future = loop.create_future()
-        request = SimpleNamespace(tool_name="write_file", content="修改 example.py", arguments={}, reason="此操作需要授权")
+        request = SimpleNamespace(tool_name="write", content="修改 example.py", arguments={}, reason="此操作需要授权")
         window._show_permission(request, future, loop)
         QApplication.processEvents()
         assert window.permission_dialog.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -2124,9 +2124,9 @@ def test_permission_selector_controls_worker_decisions(window, monkeypatch, inde
         def __init__(self, *args, permission_engine, **kwargs):
             engine = permission_engine
             received.append((engine.mode,
-                engine.check("write_file", {"path": "mode-check.txt", "content": "test"}).effect,
-                engine.check("bash", {"command": "echo permission-check"}).effect,
-                engine.check("bash", {"command": "git reset --hard HEAD"}).effect))
+                engine.check("write", {"path": "mode-check.txt", "content": "test"}).effect,
+                engine.check("run", {"command": "echo permission-check"}).effect,
+                engine.check("run", {"command": "git reset --hard HEAD"}).effect))
         async def run(self, conv):
             conv.add_assistant("模式检查完成")
             yield SimpleNamespace(text="模式检查完成", tool=None, notice=None, err=None)
@@ -2213,7 +2213,7 @@ def test_real_read_and_command_records_are_expandable_and_restore(window, monkey
             self.round += 1
             if self.round == 1:
                 yield TextDelta("我会读取文件，并执行一条检查命令。")
-                for identifier, name, args in [("read", "read_file", {"path":"hello.txt"}), ("shell", "bash", {"command":"echo UI_TOOL_CHECK_OK"})]:
+                for identifier, name, args in [("read", "read", {"path":"hello.txt"}), ("shell", "run", {"command":"echo UI_TOOL_CHECK_OK"})]:
                     yield ToolCallStart(identifier, name)
                     yield ToolCallComplete(identifier, name, args)
                 yield StreamEnd("tool_calls")
@@ -2245,7 +2245,7 @@ def test_real_read_and_command_records_are_expandable_and_restore(window, monkey
     assert shell.state == "end"
     assert "UI_TOOL_CHECK_OK" in shell.content.toPlainText()
     assert "退出码：0" in shell.content.toPlainText()
-    assert shell.toggle.text().startswith("执行命令")
+    assert shell.toggle.text().startswith("run")
     assert "我会读取文件" in activity.sealed_text()
     assert "文件读取和命令执行完成" in window.transcript.current.body.toPlainText()
     activity.activities_toggle.click()
@@ -2277,7 +2277,7 @@ def test_restored_multi_step_turn_keeps_one_collapsed_process_summary(window):
     conv.add_user("帮我查资料")
     conv.add_assistant("先查询天气", tool_uses=[ToolUseBlock("weather", "mcp__weather__get_weather", {"city": "玉林"})])
     conv.add_tool_result("weather", '{"天气":"晴"}')
-    conv.add_assistant("再读取文件", tool_uses=[ToolUseBlock("file", "read_file", {"path": "README.md"})])
+    conv.add_assistant("再读取文件", tool_uses=[ToolUseBlock("file", "read", {"path": "README.md"})])
     conv.add_tool_result("file", "文件内容")
     conv.add_assistant("这是最终答复。")
     for index, message in enumerate(conv.history):
@@ -2829,8 +2829,8 @@ def test_activity_waits_for_real_permission_then_shows_denial(window, monkeypatc
         async def stream(self, request):
             self.round += 1
             if self.round == 1:
-                yield ToolCallStart("edit", "write_file")
-                yield ToolCallComplete("edit", "write_file", {"path":"never-written.txt", "content":"test"})
+                yield ToolCallStart("edit", "write")
+                yield ToolCallComplete("edit", "write", {"path":"never-written.txt", "content":"test"})
                 yield StreamEnd("tool_calls")
             else:
                 yield TextDelta("本次修改已拒绝。")

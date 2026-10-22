@@ -102,14 +102,14 @@ def test_unsafe_tool_ids_cannot_collide_or_escape(tmp_path):
 
 def test_recent_tail_keeps_both_minima_and_call_owner():
     messages = [Message("user", "old"), Message("assistant", "old"), Message("user", "read"),
-                Message("assistant", "", tool_uses=[ToolUseBlock("a", "read_file")]),
+                Message("assistant", "", tool_uses=[ToolUseBlock("a", "read")]),
                 Message("user", "", tool_results=[ToolResultBlock("a", "x" * 35_000)]),
                 Message("assistant", "ok"), Message("user", "continue"), Message("assistant", "ok"), Message("user", "latest")]
     assert keep_start(messages) == 3
     assert len(messages[keep_start(messages):]) >= 5
 
 
-@pytest.mark.parametrize("events", [[TextDelta("partial")], [TextDelta("<analysis>unfinished") , StreamEnd()], [StreamEnd()], [ToolCallComplete("a", "bash"), StreamEnd()]])
+@pytest.mark.parametrize("events", [[TextDelta("partial")], [TextDelta("<analysis>unfinished") , StreamEnd()], [StreamEnd()], [ToolCallComplete("a", "run"), StreamEnd()]])
 def test_bad_summary_preserves_history_and_manual_does_not_trip_fuse(tmp_path, events):
     provider = ScriptProvider([events])
     runtime = new_session_runtime(tmp_path)
@@ -146,7 +146,7 @@ def test_summary_ptl_drops_whole_turns_then_twenty_percent(tmp_path):
     provider = ScriptProvider([[PromptTooLongError("too long")]] * 4 + [SUMMARY])
     messages = []
     for i in range(10):
-        messages.extend([Message("user", f"turn-{i}"), Message("assistant", "", tool_uses=[ToolUseBlock(f"call-{i}", "read_file")]),
+        messages.extend([Message("user", f"turn-{i}"), Message("assistant", "", tool_uses=[ToolUseBlock(f"call-{i}", "read")]),
                          Message("user", "", tool_results=[ToolResultBlock(f"call-{i}", "ok")])])
     manager = ContextManager(provider, new_session_runtime(tmp_path))
     asyncio.run(manager.request_summary(messages))
@@ -272,7 +272,7 @@ def test_legacy_provider_receives_spilled_request_copy(tmp_path):
             yield StreamEnd()
     provider = LegacyProvider()
     raw = "大" * 30_000
-    conv = Conversation([Message("user", "task"), Message("assistant", "", tool_uses=[ToolUseBlock("call", "read_file")]),
+    conv = Conversation([Message("user", "task"), Message("assistant", "", tool_uses=[ToolUseBlock("call", "read")]),
                          Message("user", "", tool_results=[ToolResultBlock("call", raw)])])
     async def run():
         return [event async for event in Agent(provider, new_default_registry(tmp_path)).run(conv)]
@@ -295,8 +295,8 @@ def test_legacy_provider_can_generate_summary(tmp_path):
 
 def test_read_snapshots_are_exact_successful_bounded_and_restored_with_schema(tmp_path):
     (tmp_path / "source.txt").write_bytes("中文原文\nsecond line".encode("utf-8"))
-    provider = ScriptProvider([[ToolCallComplete("read", "read_file", {"path": "source.txt"}),
-                                ToolCallComplete("failed", "read_file", {"path": "missing.txt"}), StreamEnd("tool_calls")],
+    provider = ScriptProvider([[ToolCallComplete("read", "read", {"path": "source.txt"}),
+                                ToolCallComplete("failed", "read", {"path": "missing.txt"}), StreamEnd("tool_calls")],
                                [TextDelta("done"), StreamEnd(input_tokens=100, output_tokens=20)]])
     runtime = new_session_runtime(tmp_path)
     registry = new_default_registry(tmp_path)
@@ -313,7 +313,7 @@ def test_read_snapshots_are_exact_successful_bounded_and_restored_with_schema(tm
     assert [item.path for item in records] == ["6", "5", "4", "3", "2"]
     assert all(item.content.endswith("(content truncated)") and len(item.content) < 17_550 for item in records)
     attachment = build_recovery_attachment(runtime.recovery, registry.definitions(read_only_only=True))
-    assert '"input_schema"' in attachment and '"bash"' not in attachment
+    assert '"input_schema"' in attachment and '"run"' not in attachment
 
 
 def test_agent_usage_anchor_saved_after_reply(tmp_path):

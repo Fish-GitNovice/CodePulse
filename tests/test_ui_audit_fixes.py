@@ -164,7 +164,7 @@ def test_the_context_bubble_respects_the_show_usage_setting(window):
 
 def test_the_activity_summary_respects_the_show_elapsed_setting(window):
     window.conversation.add_user("检查这个文件")
-    window.conversation.add_assistant("先读取", tool_uses=[ToolUseBlock("read", "read_file", {"path": "README.md"})])
+    window.conversation.add_assistant("先读取", tool_uses=[ToolUseBlock("read", "read", {"path": "README.md"})])
     window.conversation.add_tool_result("read", "已读取")
     window.conversation.add_assistant("看完了。")
     window._render_conversation()

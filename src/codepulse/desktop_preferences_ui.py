@@ -4,14 +4,13 @@ from dataclasses import replace
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
+    QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from . import desktop_theme as theme
 from .desktop_settings_widgets import CenteredSettingsPage, SettingsSwitch, SettingRow, FontSizeChoice
 from .desktop_ui import AnimatedComboBox, ui_font
 from .desktop_tools import BUILTIN_TOOLS, tool_label
-from .preferences import MAX_ITERATIONS_CEILING
 
 
 def build_settings(builder):
@@ -158,29 +157,12 @@ def build_settings(builder):
     permission.setMinimumWidth(180)
     group = section(general, "操作授权")
     option(group, "默认权限", permission, "选择文件修改与命令执行的授权方式")
-    # 自动执行轮次：写项目这类长任务一次要跑几十上百个工具轮，默认值不再是
-    # 25（那样任务做到一半就被截断），并且允许用户在这里按需调高/调低。
-    execution = section(general, "自动执行")
-    rounds = QSpinBox()
-    rounds.setObjectName("settingsMaxIterations")
-    rounds.setRange(10, MAX_ITERATIONS_CEILING)
-    rounds.setSingleStep(10)
-    rounds.setSuffix(" 轮")
-    # 手敲数字时不要每按一个键就落盘一次（2 → 20 → 200）；回车或失焦才提交。
-    rounds.setKeyboardTracking(False)
-    rounds.setAlignment(Qt.AlignmentFlag.AlignRight)
-    rounds.setMinimumWidth(140)
-    rounds.setValue(max(rounds.minimum(), min(current.max_iterations, rounds.maximum())))
-    rounds_row = option(execution, "自动执行轮次上限", rounds,
-                        "单轮对话里模型最多自动调用工具的轮数；任务较长时调高，避免中途停下。")
-    rounds_row.search_text += " 轮次 上限 循环 iterations max_iterations 自动执行"
     display = section(general, "对话中展示")
     display_controls = {}
     for field, name, title, description in (
         ("show_usage", "settingsUsage", "用量", "显示每轮 Token 使用情况"),
         ("show_elapsed", "settingsElapsed", "耗时", "显示实际响应时间"),
         ("show_thinking", "settingsThinking", "推理过程", "展示模型提供的思考说明；部分模型不提供"),
-        ("auto_expand_artifacts", "settingsAutoArtifacts", "按需展开右侧栏", "成功创建或修改文件时打开；普通问答保持专注对话。"),
         ("stream_animation", "settingsStreamAnimation", "流式显示动效", "关闭后直接显示已收到的内容。"),
     ):
         control = SettingsSwitch()
@@ -189,42 +171,28 @@ def build_settings(builder):
         option(display, title, control, description)
         display_controls[field] = control
 
-    model_page = ModelsPage(layout=models, card=section, setting_row=option,
-                            providers=list(w.providers), project=w.project,
-                            notify=commit,
-                            config_path=w._model_config_path())
-    provider = model_page.build()
-    provider.setCurrentIndex(min(current.provider_index, provider.count()-1))
-    b._models_page = model_page
-    from .config import ConfigError, config_version
-    from .desktop_image_generation import ImageGenerationSettings
+    from .config import ConfigError
     from .image_generation import image_config_path
-
-    def image_saved(path, before, configured):
-        # Only acknowledge our own write; retain real provider edit conflicts.
-        if path == model_page.config_path() and model_page.source_version() == before:
-            model_page._source_version = config_version(path)
-        if configured:
-            tool_boxes["generate_image"].setChecked(True)
-
-    # ModelsPage leaves a stretch at the end. Keep the image service next to
-    # the connection cards instead of below an expanding blank area.
-    models.takeAt(models.count() - 1)
     try:
         image_path = image_config_path(w.project, user_config=getattr(w, "user_config_path", None),
                                       fallback=w._model_config_path())
     except ConfigError:
         image_path = w._model_config_path()
-    image_settings = ImageGenerationSettings(image_path, on_saved=image_saved)
-    b._image_generation_settings = image_settings
-    models.addWidget(image_settings)
-    models.addStretch()
 
-    def flush_model_edits():
-        if model_page.flush_pending() is False:
-            return False
-        return image_settings.flush_pending()
-    root.flush_pending_edits = flush_model_edits
+    def models_saved():
+        result = commit()
+        if result is True and model_page.image_provider() is not None:
+            tool_boxes["generate_image"].setChecked(True)
+        return result
+
+    model_page = ModelsPage(layout=models, card=section, setting_row=option,
+                            providers=list(w.providers), project=w.project,
+                            notify=models_saved, image_path=image_path,
+                            config_path=w._model_config_path())
+    provider = model_page.build()
+    provider.setCurrentIndex(min(current.provider_index, provider.count()-1))
+    b._models_page = model_page
+    root.flush_pending_edits = model_page.flush_pending
 
     def preview():
         b._appearance.chat_font_size = size.value()
@@ -240,18 +208,18 @@ def build_settings(builder):
 
     tool_boxes = {}
     tool_descriptions = {
-        'read_file': '读取文件中的文本内容', 'read_image': '查看图片内容',
-        'generate_image': '调用独立生图服务并保存图片素材',
-        'glob': '按文件名查找文件', 'grep': '在文件中搜索文字',
-        'write_file': '创建或写入文件', 'edit_file': '修改现有文件内容',
-        'bash': '执行终端命令', 'web_search': '搜索互联网信息',
+        'read': '读取文件中的文本内容', 'read_image': '查看图片内容',
+        'generate_image': '使用已配置的图片生成模型保存图片素材',
+        'find': '按文件名查找文件', 'search': '在文件中搜索文字',
+        'write': '创建或写入文件', 'edit': '修改现有文件内容',
+        'run': '执行终端命令', 'web_search': '搜索互联网信息',
         'web_fetch': '读取网页内容', 'get_weather': '查询天气与预报',
     }
     summary = note("")
     tools.addWidget(summary)
     for title, entries in (
-        ("阅读与定位", ("read_file", "read_image", "glob", "grep")),
-        ("修改与运行", ("write_file", "edit_file", "generate_image", "bash")),
+        ("阅读与定位", ("read", "read_image", "find", "search")),
+        ("修改与运行", ("write", "edit", "generate_image", "run")),
         ("联网信息", ("web_search", "web_fetch", "get_weather")),
     ):
         group = section(tools, title)
@@ -323,7 +291,6 @@ def build_settings(builder):
     outer.addWidget(footer)
 
     permission.currentIndexChanged.connect(commit)
-    rounds.valueChanged.connect(commit)
     for control in display_controls.values():
         control.toggled.connect(commit)
     for box in tool_boxes.values():
@@ -331,7 +298,7 @@ def build_settings(builder):
 
     b._collect = lambda: replace(b._baseline,
         provider_index=provider.currentIndex(), permission_mode=permission.currentData(),
-        chat_font_size=size.value(), max_iterations=rounds.value(),
+        chat_font_size=size.value(),
         **{field:control.isChecked() for field, control in display_controls.items()},
         enabled_tools=tuple(name for name in BUILTIN_TOOLS if tool_boxes[name].isChecked()))
     finish_surface(root)

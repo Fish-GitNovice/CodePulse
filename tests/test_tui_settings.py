@@ -33,9 +33,9 @@ def test_settings_save_persists_provider_and_usage(monkeypatch, tmp_path):
             app.screen.query_one("#provider", Select).value = 1
             app.screen.query_one("#usage", Checkbox).value = False
             app.screen.query_one("#theme", Select).value = "dark"
-            app.screen.query_one("#max-iterations", Select).value = 50
+            assert not app.screen.query("#max-iterations")
             app.screen.query_one("#elapsed", Checkbox).value = False
-            app.screen.query_one("#tool-bash", Checkbox).value = False
+            app.screen.query_one("#tool-run", Checkbox).value = False
             await pilot.press("ctrl+s")
             await pilot.pause()
 
@@ -45,9 +45,9 @@ def test_settings_save_persists_provider_and_usage(monkeypatch, tmp_path):
             saved = load_preferences(path, provider_count=2)
             assert not saved.show_usage
             assert saved.theme == "dark"
-            assert saved.max_iterations == 50
+            assert saved.max_iterations == 200
             assert not saved.show_elapsed
-            assert "bash" not in saved.enabled_tools
+            assert "run" not in saved.enabled_tools
 
     asyncio.run(check())
 

@@ -210,14 +210,14 @@ def paint_tables(browser, painter):
             boundaries = [header_bottom] + [y + offset.y() for y in rows[1:]] + [rect.bottom()]
             for index in range(1, len(boundaries) - 1, 2):
                 painter.fillRect(QRectF(rect.left(), boundaries[index], rect.width(), boundaries[index + 1] - boundaries[index]), theme.token_color('sheet_alt'))
-        painter.setPen(QPen(theme.token_color('border'), 1))
+        painter.setPen(theme.border_pen())
         if kind == 'comparison':
             for x in columns:
                 painter.drawLine(QPointF(x + offset.x(), rect.top()), QPointF(x + offset.x(), rect.bottom()))
         for y in rows:
             painter.drawLine(QPointF(rect.left(), y + offset.y()), QPointF(rect.right(), y + offset.y()))
         painter.restore()
-        painter.setPen(QPen(theme.token_color('border'), 1))
+        painter.setPen(theme.border_pen())
         painter.setBrush(Qt.BrushStyle.NoBrush)
         if kind != 'description':
             painter.drawPath(path)

@@ -87,7 +87,7 @@ def parse_tool_json(data: str | bytes, *, base_dir: str | Path) -> list[ToolSpec
         command = entry.get("command")
         if not NAME_PATTERN.fullmatch(name):
             raise ValueError(f"tool.json 中非法的工具名：{name!r}")
-        if name in {"bash", "glob", "grep"}:
+        if name in {"run", "find", "search"}:
             raise ValueError(f"tool.json 不能覆盖内置工具：{name}")
         if name in seen:
             raise ValueError(f"tool.json 中工具名重复：{name}")

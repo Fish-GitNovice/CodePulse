@@ -13,31 +13,32 @@ from __future__ import annotations
 
 # 用户可在设置里逐个开关的内置工具。顺序即设置面板里的显示顺序。
 BUILTIN_TOOLS: tuple[str, ...] = (
-    "read_file",
+    "read",
     "read_image",
     "generate_image",
-    "write_file",
-    "edit_file",
-    "bash",
-    "glob",
-    "grep",
+    "write",
+    "edit",
+    "run",
+    "find",
+    "search",
     "web_search",
     "web_fetch",
     "get_weather",
 )
 
 # 工具名 -> (展示名, 分类标签)。分类标签用于工具行右侧的小字。
-# 这里只登记"值得说人话"的工具；其余回落到工具原名 + "工具"分类。
+# 基础工具（read / write / edit / run / find / search）的展示名就是英文工具名本身；
+# 其余工具（图片、联网、天气等）仍给中文动作名。未登记的回落到原名 + "工具"分类。
 TOOL_VOCABULARY: dict[str, tuple[str, str]] = {
     'ask_user': ('补充必要信息', '对话'),
-    "read_file": ("读取文件", "文件"),
+    "read": ("read", "文件"),
     "read_image": ("读取图片", "图片"),
     "generate_image": ("生成图片", "图片"),
-    "write_file": ("写入文件", "文件"),
-    "edit_file": ("编辑文件", "编辑"),
-    "bash": ("运行命令", "Shell"),
-    "glob": ("查找文件", "搜索"),
-    "grep": ("搜索内容", "搜索"),
+    "write": ("write", "文件"),
+    "edit": ("edit", "编辑"),
+    "run": ("run", "Shell"),
+    "find": ("find", "搜索"),
+    "search": ("search", "搜索"),
     "web_search": ("网页搜索", "联网"),
     "web_fetch": ("读取网页", "网页"),
     "get_weather": ("查询天气", "天气"),

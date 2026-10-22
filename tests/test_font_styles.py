@@ -100,7 +100,7 @@ def test_the_card_shadow_and_conversation_fade_survive(window):
 
 
 def test_tool_output_keeps_regular_monospace_under_rounded_parent_qss(window):
-    record = ToolRecord(ToolEvent("font-check", "bash", {"command": "echo test"}, Phase.START), window)
+    record = ToolRecord(ToolEvent("font-check", "run", {"command": "echo test"}, Phase.START), window)
     record.content.ensurePolished()
     font = record.content.font()
     assert font.families()[0] == "Consolas"

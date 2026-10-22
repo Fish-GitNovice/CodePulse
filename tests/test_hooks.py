@@ -217,19 +217,19 @@ def test_permission_rules_support_prefix_syntax(tmp_path):
 
     # 精确：整串相等，`git status -s` 不命中。
     exact = engine_for("exact", "Bash(=git status)")
-    assert exact.check("bash", {"command": "git status"}).effect == "deny"
-    assert exact.check("bash", {"command": "git status -s"}).effect != "deny"
+    assert exact.check("run", {"command": "git status"}).effect == "deny"
+    assert exact.check("run", {"command": "git status -s"}).effect != "deny"
 
     # 正则：`npm install` 命中，`npm run dev` 不命中。
     regex = engine_for("regex", "Bash(~^npm (install|test)$)")
-    assert regex.check("bash", {"command": "npm install"}).effect == "allow"
-    assert regex.check("bash", {"command": "npm run dev"}).effect != "allow"
+    assert regex.check("run", {"command": "npm install"}).effect == "allow"
+    assert regex.check("run", {"command": "npm run dev"}).effect != "allow"
 
     # 反向：`ls -lh` 不以 rm 起头 → 命中（拒绝）；安全的 rm 命令不命中。
     negated = engine_for("negated", "Bash(!~^rm)")
-    assert negated.check("bash", {"command": "ls -lh"}).effect == "deny"
-    assert negated.check("bash", {"command": "rm notes.txt"}).effect != "deny"
-    assert negated.check("bash", {"command": "rm -rf ."}).code == "dangerous_command"
+    assert negated.check("run", {"command": "ls -lh"}).effect == "deny"
+    assert negated.check("run", {"command": "rm notes.txt"}).effect != "deny"
+    assert negated.check("run", {"command": "rm -rf ."}).code == "dangerous_command"
 
 
 def test_bad_permission_rule_reports_and_skips_only_itself(tmp_path, capsys):
@@ -241,20 +241,20 @@ def test_bad_permission_rule_reports_and_skips_only_itself(tmp_path, capsys):
     err = capsys.readouterr().err
     assert "parse failed" in err and "Bash(~[invalid)" in err
     # 非法规则被跳过，同一份文件里的其它规则照常生效。
-    assert engine.check("bash", {"command": "git log"}).effect == "deny"
+    assert engine.check("run", {"command": "git log"}).effect == "deny"
 
 
 def test_legacy_glob_and_persisted_exact_rules_still_work(tmp_path):
     write_rules(tmp_path, [
         {"rule": "Write(**/*.py)", "effect": "deny"},
         {"rule": "ReadFile(src/app.py)", "effect": "allow", "match": "exact"},
-        {"rule": "glob", "effect": "allow"},
+        {"rule": "find", "effect": "allow"},
     ])
     engine = PermissionEngine(tmp_path, user_dir=tmp_path / "no-user")
-    assert engine.check("write_file", {"path": "src/deep/a.py", "content": "x"}).effect == "deny"
-    assert engine.check("read_file", {"path": "src/app.py"}).effect == "allow"
-    assert engine.check("read_file", {"path": "src/other.py"}).effect == "allow"  # 只读工具默认放行
-    assert engine.check("glob", {"pattern": "**/*"}).effect == "allow"
+    assert engine.check("write", {"path": "src/deep/a.py", "content": "x"}).effect == "deny"
+    assert engine.check("read", {"path": "src/app.py"}).effect == "allow"
+    assert engine.check("read", {"path": "src/other.py"}).effect == "allow"  # 只读工具默认放行
+    assert engine.check("find", {"pattern": "**/*"}).effect == "allow"
 
 
 # ── 事件与条件 ────────────────────────────────────────────────
@@ -274,8 +274,8 @@ def test_event_names_accept_both_cases_and_only_two_are_blocking():
 
 
 def test_payload_field_lookup_and_condition_combining():
-    payload = {"event": "PreToolUse", "tool_name": "write_file", "tool_input": {"path": "src/a.py", "flags": ["x"]}, "is_error": False}
-    assert get_by_path(payload, "tool_name") == "write_file"
+    payload = {"event": "PreToolUse", "tool_name": "write", "tool_input": {"path": "src/a.py", "flags": ["x"]}, "is_error": False}
+    assert get_by_path(payload, "tool_name") == "write"
     assert get_by_path(payload, "tool_input.path") == "src/a.py"
     assert get_by_path(payload, "tool_input.flags.0") == "x"
     assert get_by_path(payload, "is_error") == "false"
@@ -284,17 +284,17 @@ def test_payload_field_lookup_and_condition_combining():
     assert lookup_path(payload, "is_error") == (True, "false")
     assert lookup_path(payload, "nope") == (False, "")
 
-    exact = Condition("all_of", (AtomCondition("tool_name", ExactMatcher("write_file")), AtomCondition("is_error", ExactMatcher("false"))))
+    exact = Condition("all_of", (AtomCondition("tool_name", ExactMatcher("write")), AtomCondition("is_error", ExactMatcher("false"))))
     assert eval_condition(exact, payload)
     assert eval_condition(None, payload)
-    any_of = Condition("any_of", (AtomCondition("tool_name", ExactMatcher("bash")), AtomCondition("tool_input.path", GlobMatcher("**/*.py"))))
+    any_of = Condition("any_of", (AtomCondition("tool_name", ExactMatcher("run")), AtomCondition("tool_input.path", GlobMatcher("**/*.py"))))
     assert eval_condition(any_of, payload)
-    assert not eval_condition(Condition("all_of", (AtomCondition("tool_name", ExactMatcher("bash")),)), payload)
+    assert not eval_condition(Condition("all_of", (AtomCondition("tool_name", ExactMatcher("run")),)), payload)
 
 
 def test_marshal_payload_and_template_rendering():
-    payload = {"tool_name": "write_file", "tool_input": {"path": "a.py"}}
-    assert marshal_payload(payload) == '{"tool_input": {"path": "a.py"}, "tool_name": "write_file"}'
+    payload = {"tool_name": "write", "tool_input": {"path": "a.py"}}
+    assert marshal_payload(payload) == '{"tool_input": {"path": "a.py"}, "tool_name": "write"}'
     assert render_template("changed {tool_input.path}", payload) == "changed a.py"
     # JSON 字面量里的花括号不会被当成插值。
     assert render_template('{"text": "hi"}', payload) == '{"text": "hi"}'
@@ -415,7 +415,7 @@ def test_loader_parses_action_variants_conditions_and_timeouts(tmp_path):
 hooks:
   - name: text-form
     event: PostToolUse
-    if: 'tool == "write_file" && args.path =~ /\\.py$/'
+    if: 'tool == "write" && args.path =~ /\\.py$/'
     action: {type: command, command: 'echo x'}
     timeout: 5s
   - name: http-form
@@ -441,7 +441,7 @@ hooks:
     engine = trusted_load(tmp_path, user_dir=tmp_path / "no-user")
     text_form, http_form, subagent, negated = engine.rules
     assert text_form.timeout == 5.0
-    assert [(atom.field, str(atom.matcher)) for atom in text_form.condition.atoms] == [("tool_name", "=write_file"), ("tool_input.path", "~\\.py$")]
+    assert [(atom.field, str(atom.matcher)) for atom in text_form.condition.atoms] == [("tool_name", "=write"), ("tool_input.path", "~\\.py$")]
     assert text_form.condition.mode == "all_of"
     assert http_form.action.http.method == "PUT" and http_form.action.http.header_map() == {"X-Token": "abc"}
     assert http_form.timeout == 30.0
@@ -527,6 +527,13 @@ def test_loader_survives_unparseable_document(tmp_path, capsys):
     assert "无法解析" in capsys.readouterr().err
 
 
+def test_loader_rejects_oversized_configuration_before_parsing(tmp_path, capsys):
+    write_hooks(tmp_path, "hooks: []\n#" + "x" * (1024 * 1024))
+    engine = trusted_load(tmp_path, user_dir=tmp_path / "no-user")
+    assert engine.rules == []
+    assert "1 MiB" in capsys.readouterr().err
+
+
 def test_exact_match_normalizes_boolean_literals(tmp_path):
     """`value: false` / `"false"` / `"False"` 三种写法都该命中 is_error=false。"""
     for spelling in ("false", '"false"', '"False"'):
@@ -601,7 +608,7 @@ def test_shipped_example_config_loads_without_warnings(tmp_path, capsys):
 
 
 def test_shell_action_exit_codes(tmp_path):
-    payload = {"event": "PreToolUse", "tool_name": "write_file"}
+    payload = {"event": "PreToolUse", "tool_name": "write"}
     executor = Executor()
 
     async def run(command, blocking):
@@ -623,10 +630,10 @@ def test_shell_action_receives_sorted_json_on_stdin(tmp_path):
     capture = tmp_path / "captured.json"
     body = f'import pathlib, sys\npathlib.Path(r"{capture}").write_text(sys.stdin.read(), encoding="utf-8")\n'
     executor = Executor()
-    payload = {"tool_name": "bash", "event": "PreToolUse", "tool_input": {"command": "ls"}}
+    payload = {"tool_name": "run", "event": "PreToolUse", "tool_input": {"command": "ls"}}
     asyncio.run(executor.run(shell_rule("h", Event.PRE_TOOL_USE, script(tmp_path, body, "cap.py")), payload, blocking=True))
     assert json.loads(capture.read_text(encoding="utf-8")) == payload
-    assert capture.read_text(encoding="utf-8") == '{"event": "PreToolUse", "tool_input": {"command": "ls"}, "tool_name": "bash"}'
+    assert capture.read_text(encoding="utf-8") == '{"event": "PreToolUse", "tool_input": {"command": "ls"}, "tool_name": "run"}'
 
 
 def test_shell_action_timeout_and_reject_marker(tmp_path):
@@ -686,7 +693,7 @@ def test_http_action_blocking_template_and_failures(tmp_path, monkeypatch):
     }
     with http_stub(replies) as (server, base):
         blocking = Rule("check", Event.PRE_TOOL_USE, Action("http", http=HttpAction(f"{base}/check")))
-        outcome = asyncio.run(executor.run(blocking, {"event": "PreToolUse", "tool_name": "bash"}, blocking=True))
+        outcome = asyncio.run(executor.run(blocking, {"event": "PreToolUse", "tool_name": "run"}, blocking=True))
         assert outcome.blocked and outcome.reason == "network policy"
 
         # 非拦截事件下的同一响应不产生拦截。
@@ -729,12 +736,11 @@ def test_http_action_blocking_template_and_failures(tmp_path, monkeypatch):
         assert "body template failed" in outcome.error
 
 
-def test_subagent_action_is_a_placeholder(tmp_path, capsys):
+def test_unsupported_subagent_action_returns_explicit_failure(tmp_path):
     executor = Executor()
     rule = Rule("audit", Event.SESSION_START, Action("subagent", subagent=SubagentAction("reviewer", "check the file")))
     outcome = asyncio.run(executor.run(rule, {}, blocking=False))
-    assert outcome == ExecutionResult()
-    assert capsys.readouterr().err == "[hook subagent] not yet implemented, skipped: reviewer\n"
+    assert "未实现" in outcome.error and "reviewer" in outcome.error
 
 
 # ── 引擎分派 ──────────────────────────────────────────────────
@@ -749,7 +755,7 @@ def test_engine_stops_at_first_blocking_rule_in_declaration_order():
         [shell_rule("first", Event.PRE_TOOL_USE, "x"), shell_rule("second", Event.PRE_TOOL_USE, "x"), shell_rule("third", Event.PRE_TOOL_USE, "x")],
         executor=executor,
     )
-    result = asyncio.run(engine.dispatch(Event.PRE_TOOL_USE, {"tool_name": "write_file"}))
+    result = asyncio.run(engine.dispatch(Event.PRE_TOOL_USE, {"tool_name": "write"}))
     assert result.blocked and result.hook_name == "first"
     assert result.blocked_result() == "[hook first] package-lock.json 由 npm 生成"
     # 前面命中拦截后，后面的规则完全不跑——写 Hook 时位置很重要。
@@ -843,7 +849,7 @@ def test_agent_pretooluse_block_skips_tool_and_feeds_reason_back(tmp_path):
         shell_rule("audit", Event.POST_TOOL_USE, "x"),
     ], executor=executor)
     conv, provider, events, _ = run_agent(tmp_path, [
-        [ToolCallComplete("a", "write_file", {"path": "config.json", "content": "{}"}), StreamEnd(stop_reason="tool_calls")],
+        [ToolCallComplete("a", "write", {"path": "config.json", "content": "{}"}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("换个方式"), StreamEnd()],
     ], engine=engine)
 
@@ -855,7 +861,7 @@ def test_agent_pretooluse_block_skips_tool_and_feeds_reason_back(tmp_path):
     assert payload["code"] == "hook_blocked"
     # 用户仍然能看到工具被尝试过：PhaseStart/PhaseEnd 照常发出。
     assert [e.tool.phase for e in events if e.tool and e.tool.phase != Phase.REQUESTED] == [Phase.START, Phase.END]
-    assert executor.calls[0][1]["tool_name"] == "write_file"
+    assert executor.calls[0][1]["tool_name"] == "write"
     assert executor.calls[0][1]["tool_input"] == {"path": "config.json", "content": "{}"}
     # PostToolUse 在拦截路径上也触发，is_error=true。
     assert executor.calls[1][1]["is_error"] is True and executor.calls[1][1]["tool_result"].startswith("[hook block-json]")
@@ -865,13 +871,13 @@ def test_agent_posttooluse_reports_success(tmp_path):
     executor = RecordingExecutor()
     engine = Engine([shell_rule("after", Event.POST_TOOL_USE, "x")], executor=executor)
     run_agent(tmp_path, [
-        [ToolCallComplete("a", "write_file", {"path": "a.txt", "content": "hello"}), StreamEnd(stop_reason="tool_calls")],
+        [ToolCallComplete("a", "write", {"path": "a.txt", "content": "hello"}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("done"), StreamEnd()],
     ], engine=engine)
     assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "hello"
     assert executor.events() == ["after"]
     payload = executor.calls[0][1]
-    assert payload["is_error"] is False and payload["tool_name"] == "write_file"
+    assert payload["is_error"] is False and payload["tool_name"] == "write"
     assert "a.txt" in payload["tool_result"]
     assert payload["event"] == "PostToolUse" and payload["mode"] == "default" and payload["cwd"] == str(tmp_path)
 
@@ -891,7 +897,7 @@ def test_tool_continuation_does_not_repeat_user_message_hook(tmp_path):
     executor = RecordingExecutor({"ctx": ExecutionResult(prompt="本轮用户消息提醒")})
     engine = Engine([shell_rule("ctx", Event.PRE_USER_MESSAGE, "x")], executor=executor)
     _, provider, _, _ = run_agent(tmp_path, [
-        [ToolCallComplete('a', 'glob', {'pattern': '*'}), StreamEnd(stop_reason='tool_calls')],
+        [ToolCallComplete('a', 'find', {'pattern': '*'}), StreamEnd(stop_reason='tool_calls')],
         [TextDelta('done'), StreamEnd()],
     ], engine=engine)
     assert executor.events() == ['ctx']
@@ -928,13 +934,13 @@ def test_agent_notifies_on_permission_approval(tmp_path):
     executor = RecordingExecutor()
     engine = Engine([shell_rule("notify", Event.NOTIFICATION, "x")], executor=executor)
     run_agent(tmp_path, [
-        [ToolCallComplete("a", "bash", {"command": "echo hi"}), StreamEnd(stop_reason="tool_calls")],
+        [ToolCallComplete("a", "run", {"command": "echo hi"}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("done"), StreamEnd()],
     ], engine=engine)
     assert executor.events() == ["notify"]
     assert executor.calls[0][1] == {
         "event": "Notification", "session_id": executor.calls[0][1]["session_id"], "cwd": str(tmp_path), "mode": "default",
-        "kind": "approval", "detail": "bash",
+        "kind": "approval", "detail": "run",
     }
 
 
@@ -950,16 +956,16 @@ def test_end_to_end_shell_hook_blocks_and_releases_a_real_write(tmp_path):
         "block-write",
         Event.PRE_TOOL_USE,
         Action("shell", shell=ShellAction(script(tmp_path, EXIT_TWO, "block.py"))),
-        Condition("all_of", (AtomCondition("tool_name", ExactMatcher("write_file")),)),
+        Condition("all_of", (AtomCondition("tool_name", ExactMatcher("write")),)),
     )
     release = Rule(
         "allow-write",
         Event.PRE_TOOL_USE,
         Action("shell", shell=ShellAction(script(tmp_path, EXIT_ZERO, "allow.py"))),
-        Condition("all_of", (AtomCondition("tool_name", ExactMatcher("write_file")),)),
+        Condition("all_of", (AtomCondition("tool_name", ExactMatcher("write")),)),
     )
     scripts = [
-        [ToolCallComplete("a", "write_file", {"path": "hello.txt", "content": "hi"}), StreamEnd(stop_reason="tool_calls")],
+        [ToolCallComplete("a", "write", {"path": "hello.txt", "content": "hi"}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("done"), StreamEnd()],
     ]
 
@@ -1063,7 +1069,7 @@ hooks:
     if:
       all_of:
         - field: tool_name
-          match: {type: exact, value: write_file}
+          match: {type: exact, value: write}
         - field: tool_input.path
           match: {type: regex, value: "[.]json$"}
     action: {type: shell, command: 'echo blocked'}

@@ -4,7 +4,7 @@ import os
 COORDINATOR_TOOLS = frozenset({
     "Agent", "TeamCreate", "TeamDelete", "SpawnTeammate", "ListTeams",
     "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TaskStop", "SendMessage",
-    "read_file", "glob", "grep", "bash", "load_skill",
+    "read", "find", "search", "run", "load_skill",
 })
 LEAD_PROMPT = """
 You are the lead of persistent Agent Teams. Create a team and a shared task board
@@ -15,7 +15,7 @@ After dispatch, return a brief progress reply and wait for team notifications.
 Do not poll TaskList or use shell sleep loops. Idle members remain available:
 use SendMessage instead of spawning the same name again. To approve/reject a
 submitted plan, send type=plan_approval_response and payload={"approve": true/false}.
-Review results, run verification, and use bash git merge to integrate each
+Review results, run verification, and use run git merge to integrate each
 verified Worktree branch. Resolve conflicts only when confident; otherwise run
 git merge --abort and report the blocker while retaining work. Shut down members
 and delete the team when the user goal is complete. TeamDelete retains Worktrees

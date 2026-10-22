@@ -291,7 +291,7 @@ def test_agent_uses_real_generated_path_in_frontend_and_can_rewind(tmp_path, mon
                 saved = json.loads(json.loads(result.content)["content"])
                 assert Image.open(saved["path"]).size == (32, 24)
                 assert result.image is None
-                yield ToolCallComplete("page", "write_file", {"path": "index.html", "content": '<img src="/images/hero.png" alt="Coffee shop">'})
+                yield ToolCallComplete("page", "write", {"path": "index.html", "content": '<img src="/images/hero.png" alt="Coffee shop">'})
                 yield StreamEnd(stop_reason="tool_calls")
             else:
                 yield TextDelta("Page and image saved")

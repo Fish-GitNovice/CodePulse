@@ -1,7 +1,7 @@
 ---
 name: commit
 description: 分析 git diff 并生成规范的 commit
-allowed_tools: [bash, read_file, grep]
+allowed_tools: [run, read, search]
 mode: inline
 ---
 

@@ -29,8 +29,8 @@ def test_model_progress_precedes_tools_and_final_answer_stays_independent(window
                 key, path = ('one', 'first.py') if index == 0 else ('two', 'second.py')
                 if index == 1:
                     assert any('FIRST_SNAPSHOT' in result.content for message in request.messages for result in message.tool_results)
-                yield ToolCallStart(key, 'read_file')
-                yield ToolCallComplete(key, 'read_file', {'path': path})
+                yield ToolCallStart(key, 'read')
+                yield ToolCallComplete(key, 'read', {'path': path})
                 yield StreamEnd(stop_reason='tool_calls')
             else:
                 assert any('SECOND_SNAPSHOT' in result.content for message in request.messages for result in message.tool_results)
@@ -72,7 +72,7 @@ def test_long_restored_final_preview_does_not_include_progress(window):
     introduction = '我会先检查文件，再说明检查结果。'
     final = '这是最终答复。\n' * (ASSISTANT_PREVIEW_CHARS // 8 + 100)
     window.conversation.add_user('检查文件并给出详细说明。')
-    window.conversation.add_assistant(introduction, tool_uses=[ToolUseBlock('one', 'read_file', {'path': 'first.py'})])
+    window.conversation.add_assistant(introduction, tool_uses=[ToolUseBlock('one', 'read', {'path': 'first.py'})])
     window.conversation.add_tool_result('one', 'captured file content')
     window.conversation.add_assistant(final)
     window._render_conversation()

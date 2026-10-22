@@ -101,9 +101,9 @@ class StreamAdapter:
 
 
 def native_tool_kind(name):
-    return {'read_file': 'read', 'read_image': 'read', 'generate_image': 'edit', 'write_file': 'edit', 'edit_file': 'edit',
-            'glob': 'search', 'grep': 'search', 'web_search': 'search',
-            'web_fetch': 'read', 'get_weather': 'search', 'bash': 'execute'}.get(name, 'other')
+    return {'read': 'read', 'read_image': 'read', 'generate_image': 'edit', 'write': 'edit', 'edit': 'edit',
+            'find': 'search', 'search': 'search', 'web_search': 'search',
+            'web_fetch': 'read', 'get_weather': 'search', 'run': 'execute'}.get(name, 'other')
 
 
 class MarkdownStream:

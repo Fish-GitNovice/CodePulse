@@ -95,7 +95,7 @@ def test_question_punctuation_does_not_trigger_a_retry(tmp_path):
 def test_clarification_cannot_be_batched_with_file_writes(tmp_path):
     _, provider, _, _ = run(tmp_path, '需要修改文件', [
         [ToolCallComplete('q', 'ask_user', ask('a', 'b')),
-         ToolCallComplete('w', 'write_file', {'path': 'unsafe.txt', 'content': 'no'}), StreamEnd(stop_reason='tool_calls')],
+         ToolCallComplete('w', 'write', {'path': 'unsafe.txt', 'content': 'no'}), StreamEnd(stop_reason='tool_calls')],
         [TextDelta('本批操作未执行。'), StreamEnd()],
     ])
     assert not (tmp_path/'unsafe.txt').exists()

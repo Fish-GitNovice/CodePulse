@@ -145,7 +145,7 @@ class GlassDialog(QDialog):
             with QPainter(self) as painter:
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                 painter.setBrush(QColor(colors["shell"]))
-                painter.setPen(QPen(QColor(colors["border"]), 1))
+                painter.setPen(theme.outline_pen(colors["border"]))
                 painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 12, 12)
             return
         # Other explicitly light dialog surfaces retain their own contract.
@@ -155,7 +155,7 @@ class GlassDialog(QDialog):
             fill = theme.token_color("sheet")
             fill.setAlpha(255)
             painter.setBrush(fill)
-            painter.setPen(QPen(theme.token_color("border"), 1))
+            painter.setPen(theme.border_pen())
             painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 12, 12)
 
 

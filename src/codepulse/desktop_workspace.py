@@ -92,7 +92,8 @@ class WorkspaceEdge(QWidget):
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
-            painter.fillRect(self.rect(), theme.token_color("border_strong"))
+            painter.fillRect(QRectF(0, 0, 1 / self.devicePixelRatioF(), self.height()),
+                             theme.token_color("border"))
 
 
 class ImageCanvas(QWidget):
@@ -491,43 +492,72 @@ class FileWorkspace(QWidget):
         self.image_scroll.viewport().installEventFilter(self)
         self.pages.addWidget(self.image_scroll)
         self.changes_page = QWidget()
+        self.changes_page.setObjectName('workspaceChanges')
         change_layout = QVBoxLayout(self.changes_page)
-        self._change_layout = change_layout
-        change_layout.setContentsMargins(14, 15, 14, 10)
+        change_layout.setContentsMargins(12, 0, 12, 12)
+        change_layout.setSpacing(0)
         self.changes_caption = QLabel("本会话的文件变更 · 相对最早保留的检查点")
         self.changes_caption.setWordWrap(True)
         self.changes_caption.setObjectName("workspaceMuted")
+        self.changes_caption.hide()
         self.change_source = QTabBar()
         self.change_source.setObjectName('workspaceChangeSource')
         self.change_source.setDrawBase(False)
+        self.change_source.setExpanding(False)
+        self.change_source.setUsesScrollButtons(True)
         self.change_source.addTab('本会话')
         self.change_source.addTab('Git 工作区')
         self.change_source.addTab('本轮')
         self.change_source.setTabEnabled(2, False)
+        self.change_source.setTabVisible(2, False)
         self.change_source.currentChanged.connect(self._change_source)
+        self.change_source.setFixedHeight(42)
         change_layout.addWidget(self.change_source)
-        change_layout.addWidget(self.changes_caption)
         self.change_totals = DiffStatsLabel('暂无文件改动')
         self.change_totals.setObjectName('workspaceChangeTotals')
         change_layout.addWidget(self.change_totals)
+        self.change_content = QStackedWidget()
+        change_layout.addWidget(self.change_content, 1)
+        self.change_empty = QWidget()
+        self.change_empty.setObjectName('workspaceChangesEmpty')
+        empty_layout = QVBoxLayout(self.change_empty)
+        empty_layout.setContentsMargins(20, 28, 20, 28)
+        empty_layout.setSpacing(0)
+        empty_layout.addStretch(2)
+        self.change_empty_title = QLabel('暂无文件变更')
+        self.change_empty_title.setObjectName('workspaceEmptyTitle')
+        self.change_empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_layout.addWidget(self.change_empty_title)
+        empty_layout.addStretch(3)
+        self.change_content.addWidget(self.change_empty)
+        self.change_data = QWidget()
+        self.change_data.setObjectName('workspaceChangeData')
+        self._change_layout = QVBoxLayout(self.change_data)
+        self._change_layout.setContentsMargins(0, 0, 0, 0)
+        self._change_layout.setSpacing(0)
+        self.change_content.addWidget(self.change_data)
         self.change_list = QListWidget()
+        self.change_list.setObjectName('workspaceChangedFiles')
         self.change_list.setMaximumHeight(190)
         self.change_list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.change_list.currentRowChanged.connect(self._select_change)
         self.change_list.itemClicked.connect(self._preview_change_item)
         self.change_list.itemActivated.connect(self._open_change_item)
         self.change_list.setItemDelegate(WorkbenchChangeDelegate(self.change_list))
-        change_actions = QHBoxLayout()
-        change_actions.setSpacing(7)
+        self.change_actions = QWidget()
+        self.change_actions.setObjectName('workspaceChangeToolbar')
+        change_actions = QHBoxLayout(self.change_actions)
+        change_actions.setContentsMargins(0, 7, 0, 7)
+        change_actions.setSpacing(6)
         self.open_changed = QPushButton('打开文件')
         self.open_changed.setObjectName('workspaceChangeAction')
         self.open_changed.setToolTip('在右侧打开选中的文件；也可双击文件行')
         self.open_changed.clicked.connect(self.open_selected_change)
-        self.review_changed = QPushButton('将变更加入对话')
+        self.review_changed = QPushButton('加入对话')
         self.review_changed.setObjectName('workspaceChangeAction')
         self.review_changed.setToolTip('把全部变更差异加入当前对话草稿')
         self.review_changed.clicked.connect(self.attach_changes)
-        self.save_changes = QPushButton('另存补丁')
+        self.save_changes = QPushButton('导出补丁')
         self.save_changes.setObjectName('workspaceChangeAction')
         self.save_changes.setToolTip('把当前变更另存为 .patch 文件')
         self.save_changes.clicked.connect(self.export_patch)
@@ -536,16 +566,18 @@ class FileWorkspace(QWidget):
         change_actions.addWidget(self.review_changed)
         change_actions.addWidget(self.save_changes)
         change_actions.addStretch(1)
-        change_layout.addWidget(self.change_list)
+        self._change_layout.addWidget(self.change_list)
         self.diff = WorkspaceCode()
+        self.diff.setObjectName('workspaceDiff')
         self.diff.highlighter.setDocument(None)
         self.diff.setReadOnly(True)
         self.diff.setFont(text_font(13, mono=True))
         self.diff.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.diff.setPlaceholderText("当前会话暂无文件变更")
         self.diff_highlighter = DiffHighlighter(self.diff.document())
-        change_layout.addLayout(change_actions)
-        change_layout.addWidget(self.diff, 1)
+        self._change_layout.addWidget(self.change_actions)
+        self._change_layout.addWidget(self.diff, 1)
+        self._update_change_state()
         self.pages.addWidget(self.changes_page)
         self.document_preview = DocumentPreview()
         self.document_preview.setObjectName("artifactDocumentPreview")
@@ -622,6 +654,24 @@ class FileWorkspace(QWidget):
             #fileWorkspace QTabBar::tab {{ background:transparent; color:{muted}; padding:6px 9px; border-radius:6px; max-width:180px; }}
             #fileWorkspace QTabBar::tab:selected {{ background:{selection}; color:{ink}; }}
             #fileWorkspace QTabBar::tab:hover {{ background:{hover}; }}
+            #fileWorkspace QTabBar#workspaceChangeSource {{ border-bottom:1px solid {border}; }}
+            #fileWorkspace QTabBar#workspaceChangeSource::tab {{
+                padding:10px 12px; margin-right:4px; min-width:40px; max-width:120px;
+                border:0; border-bottom:2px solid transparent; border-radius:0;
+                font-size:13px; color:{muted}; background:transparent;
+            }}
+            #fileWorkspace QTabBar#workspaceChangeSource::tab:selected {{
+                color:{ink}; border-bottom-color:{ink}; background:transparent;
+            }}
+            #fileWorkspace QTabBar#workspaceChangeSource::tab:hover:!selected {{ background:{hover}; }}
+            #fileWorkspace QTabBar#workspaceChangeSource::tab:disabled {{ color:{theme.token('faint')}; }}
+            #fileWorkspace #workspaceChanges > QLabel#workspaceMuted {{ padding:9px 0 10px; font-size:12px; color:{muted}; }}
+            #fileWorkspace #workspaceChangeTotals {{ padding:0 0 10px; font-size:12px; }}
+            #fileWorkspace #workspaceEmptyTitle {{ color:{muted}; font-size:13px; font-weight:400; }}
+            #fileWorkspace #workspaceChangedFiles {{ background:{theme.token('sheet_alt')}; border:1px solid {border}; border-radius:7px; padding:3px; }}
+            #fileWorkspace #workspaceChangedFiles::item {{ padding:0 8px; margin:0; border-radius:4px; }}
+            #fileWorkspace QPushButton#workspaceChangeAction {{ background:transparent; font-size:12px; padding:5px 8px; border-radius:6px; }}
+            #fileWorkspace #workspaceDiff {{ border:1px solid {border}; border-radius:7px; padding:8px; }}
             #fileWorkspace QScrollBar:vertical {{ background:transparent; width:7px; }}
             #fileWorkspace QScrollBar:horizontal {{ background:transparent; height:7px; }}
             #fileWorkspace QScrollBar::handle {{ background:{border}; border-radius:3px; min-height:22px; min-width:22px; }}
@@ -818,6 +868,7 @@ class FileWorkspace(QWidget):
             if self.change_source.currentIndex() == 2:
                 self.change_source.setCurrentIndex(0)
             self.change_source.setTabEnabled(2, False)
+            self.change_source.setTabVisible(2, False)
             self.change_source.blockSignals(False)
             self._changes_cache = {}
             self._git_cache = {}
@@ -829,6 +880,7 @@ class FileWorkspace(QWidget):
             self.open_changed.setEnabled(False)
             self.review_changed.setEnabled(False)
             self.save_changes.setEnabled(False)
+            self._update_change_state()
             self.changes_caption.setText("本会话的文件变更 · 相对最早保留的检查点")
             self.tabs.setTabText(0, "0 个文件已更改")
         if project_changed:
@@ -934,6 +986,7 @@ class FileWorkspace(QWidget):
         elif kind == "changes":
             if error:
                 self.changes_caption.setText("读取变更失败：" + error)
+                self._update_change_state(error=error)
                 return
             rows, omitted, *repository = result
             caption = (self._turn_title if self.change_source.currentIndex() == 2 else
@@ -947,9 +1000,11 @@ class FileWorkspace(QWidget):
             self.review_changed.setEnabled(bool(rows))
             self.save_changes.setEnabled(bool(rows))
             if rows == self.change_rows:
+                self._update_change_state()
                 return
             selected = self.change_list.currentRow()
             self.change_rows = rows
+            self._update_change_state()
             self.change_list.clear()
             self.tabs.setTabText(0, f"{len(rows)} 个文件已更改")
             for name, added, removed, _ in rows:
@@ -1028,7 +1083,7 @@ class FileWorkspace(QWidget):
         """Open actual successful file output, never infer it from prompt words."""
         from .agent import Phase
         if (not self.host.preferences.auto_expand_artifacts or event.phase != Phase.END
-                or event.name not in {"write_file", "edit_file", "generate_image"} or event.result is None
+                or event.name not in {"write", "edit", "generate_image"} or event.result is None
                 or event.result.is_error):
             return
         raw = event.arguments.get("path")
@@ -1115,6 +1170,7 @@ class FileWorkspace(QWidget):
             self.copy_artifact.show()
             self.find_button.show()
             self._place_change_list()
+            self._update_change_state()
             if hasattr(self, "poll_timer") and not self.isHidden():
                 self._load_changes()
         elif index <= len(self.paths):
@@ -1210,6 +1266,7 @@ class FileWorkspace(QWidget):
         self.review_changed.setEnabled(False)
         self.save_changes.setEnabled(False)
         self.changes_caption.setText('正在读取文件变更…')
+        self._update_change_state(loading=True)
         self._load_changes()
 
     def show_changes(self):
@@ -1226,11 +1283,25 @@ class FileWorkspace(QWidget):
         self._turn_changes = rows
         self._turn_title = title
         self.change_source.setTabEnabled(2, True)
+        self.change_source.setTabVisible(2, True)
         if self.change_source.currentIndex() == 2:
             self._change_source(2)
         else:
             self.change_source.setCurrentIndex(2)
         self.show_changes()
+
+    def _update_change_state(self, *, loading=False, error=''):
+        has_rows = bool(self.change_rows) and not loading and not error
+        self.change_totals.setVisible(has_rows)
+        self.change_content.setCurrentWidget(self.change_data if has_rows else self.change_empty)
+        self.change_empty_title.setText('正在读取变更' if loading else '无法读取变更' if error else '暂无文件变更')
+        self.change_empty_title.setToolTip(error)
+        self.change_source.setToolTip(self.changes_caption.text())
+        if self.file_views.indexOf(self.change_list) < 0:
+            self.change_list.setMaximumHeight(min(190, max(40, len(self.change_rows) * 44 + 10)))
+        if self._showing_changes:
+            for control in (self.copy_artifact, self.find_button):
+                control.setVisible(has_rows)
 
     def _place_change_list(self):
         in_sidebar = self.file_views.indexOf(self.change_list) >= 0
@@ -1245,8 +1316,8 @@ class FileWorkspace(QWidget):
         else:
             if in_sidebar:
                 self.file_views.removeWidget(self.change_list)
-                self._change_layout.insertWidget(3, self.change_list)
-                self.change_list.setMaximumHeight(190)
+                self._change_layout.insertWidget(0, self.change_list)
+                self.change_list.setMaximumHeight(min(190, max(40, len(self.change_rows) * 44 + 10)))
                 self.change_list.show()
             self.file_views.setCurrentWidget(self.results if self.search.text().strip() else self.tree)
 

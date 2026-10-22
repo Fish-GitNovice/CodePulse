@@ -37,7 +37,7 @@ def _spill(content: str, tool_use_id: str, runtime: SessionRuntime) -> str | Non
         return (
             f"<persisted-output>\n原始内容：{len(content.encode('utf-8'))} 字节。\n"
             f"完整内容已保存到：{path}\n\n预览（最多前 {PREVIEW_LINE_LIMIT} 行 / {PREVIEW_BYTE_LIMIT} 字节）：\n"
-            f"{preview}\n\n如需完整内容，请使用 read_file 读取该路径。\n</persisted-output>"
+            f"{preview}\n\n如需完整内容，请使用 read 读取该路径。\n</persisted-output>"
         )
     except OSError:
         return None

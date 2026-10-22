@@ -1,0 +1,174 @@
+"""Serialized, atomic file commits with cancellation and checkpoint ownership.
+
+Process-local locks cover all registries/agents. Advisory OS locks additionally
+serialize cooperating CodePulse processes. External editors are checked again
+before replace; they need not cooperate with our lock protocol.
+"""
+from __future__ import annotations
+
+import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
+import hashlib
+import os
+from pathlib import Path
+import stat
+import tempfile
+import threading
+import time
+from weakref import WeakValueDictionary
+
+_locks = WeakValueDictionary()
+_guard = threading.Lock()
+_history = ContextVar("codepulse_mutation_history", default=None)
+
+
+def path_lock(path):
+    key = os.path.normcase(str(Path(path).resolve()))
+    with _guard:
+        lock = _locks.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _locks[key] = lock
+        return lock
+
+
+@contextmanager
+def mutation_history(history):
+    token = _history.set(history)
+    try:
+        yield
+    finally:
+        _history.reset(token)
+
+
+class MutationCancelled(Exception):
+    pass
+
+
+class FileConflict(Exception):
+    pass
+
+
+class BackupError(Exception):
+    pass
+
+
+def backup(history, path):
+    if history is not None and path.is_relative_to(history.root):
+        try:
+            history.track_edit(str(path))
+        except (OSError, ValueError) as exc:
+            raise BackupError(f"无法创建文件备份，未修改文件：{exc}") from exc
+
+
+@contextmanager
+def file_lock(path, operation=None):
+    """The lock file stays in place: unlinking it would race other processes."""
+    with path_lock(path):
+        key = hashlib.sha256(os.path.normcase(str(Path(path).resolve())).encode()).hexdigest()
+        directory = Path(tempfile.gettempdir()) / "codepulse-file-locks"
+        directory.mkdir(exist_ok=True)
+        with (directory / key).open("a+b") as handle:
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            while True:
+                if operation is not None:
+                    operation.check()
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except (BlockingIOError, PermissionError):
+                    time.sleep(.02)
+            try:
+                yield
+            finally:
+                if os.name == "nt":
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+class Operation:
+    def __init__(self):
+        self.cancelled = threading.Event()
+        self.committed = False
+
+    def check(self):
+        if self.cancelled.is_set() and not self.committed:
+            raise MutationCancelled()
+
+    def publish(self, path: Path, data: bytes, expected: bytes | None, *, exclusive=False):
+        self.check()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=".codepulse-write-", dir=path.parent)
+        temporary = Path(temporary)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if expected is not None:
+                mode = stat.S_IMODE(path.stat().st_mode)
+                os.chmod(temporary, mode)
+            current = None
+            if path.exists():
+                with path.open("rb") as stream:
+                    current = stream.read(len(expected) + 1 if expected is not None else 1)
+            if current != expected:
+                if exclusive:
+                    raise FileExistsError(path)
+                raise FileConflict("文件在读取后已被其他程序修改，请重新读取后再编辑。")
+            self.check()
+            # Once replace begins, cancellation waits for its actual result.
+            if exclusive:
+                os.link(temporary, path)
+            else:
+                os.replace(temporary, path)
+            self.committed = True
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+async def run_mutation(root, path, action):
+    operation = Operation()
+    history = _history.get()
+
+    def work():
+        # All checkpoints and restores use this same project transaction lock.
+        with path_lock(root), file_lock(path, operation):
+            operation.check()
+            return action(operation, history)
+
+    task = asyncio.create_task(asyncio.to_thread(work))
+    cancelled = False
+    while True:
+        try:
+            result = await asyncio.shield(task)
+            if cancelled and not operation.committed:
+                raise asyncio.CancelledError()
+            return result
+        except asyncio.CancelledError:
+            if task.done():
+                # Retrieve the worker's real result even on repeated cancel().
+                try:
+                    result = task.result()
+                except MutationCancelled:
+                    raise asyncio.CancelledError() from None
+                if operation.committed:
+                    return result
+                raise
+            cancelled = True
+            operation.cancelled.set()
+        except MutationCancelled:
+            raise asyncio.CancelledError() from None

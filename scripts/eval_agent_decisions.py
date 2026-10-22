@@ -94,7 +94,7 @@ async def evaluate(args, cfg, cases, directory):
                 if not args.baseline:
                     registry.register(AskUser())
                 if case['kind'] == 'file':
-                    registry.register(FixtureTool(case, 'read_file'))
+                    registry.register(FixtureTool(case, 'read'))
                 elif case['kind'] != 'unavailable':
                     registry.register(FixtureTool(case, 'mcp__weather__get_weather'))
                 conv = Conversation()

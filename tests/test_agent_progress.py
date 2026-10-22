@@ -9,7 +9,7 @@ from codepulse.llm import Request, StreamEnd, TextDelta, ToolCallComplete, ToolR
 from codepulse.tool import new_default_registry
 
 
-def observation(tracker, name='read_file', value='same', path='a'):
+def observation(tracker, name='read', value='same', path='a'):
     call = ToolCallComplete('id', name, {'path': path})
     return tracker.observe([call], [ToolResultBlock('id', value)])
 
@@ -22,7 +22,7 @@ def test_repeated_and_alternating_checks_count_but_new_evidence_resets():
     assert observation(tracker, path='b') == 2
     assert observation(tracker) == 3
     assert observation(tracker, value='changed') == 0
-    assert observation(tracker, name='write_file', value='written') == 0
+    assert observation(tracker, name='write', value='written') == 0
 
 
 def test_task_status_polling_is_not_a_stalled_task():
@@ -45,13 +45,13 @@ class RepeatingProvider:
         if not request.tools:
             # Even a provider ignoring the empty tool list must not execute it.
             yield TextDelta('无法推进，文件内容没有变化。')
-            yield ToolCallComplete('ignored', 'write_file', {'path': 'must-not-write', 'content': 'bad'})
+            yield ToolCallComplete('ignored', 'write', {'path': 'must-not-write', 'content': 'bad'})
         elif self.recover and index == 5:
             yield TextDelta('根据文件内容，已经找到原因。')
         else:
             yield TextDelta('你好！先检查当前状态。')
-            yield ToolCallComplete(str(index), 'read_file', {'path': 'a.txt'})
-        raw_calls = [{'type': 'function_call', 'call_id': 'ignored', 'name': 'write_file',
+            yield ToolCallComplete(str(index), 'read', {'path': 'a.txt'})
+        raw_calls = [{'type': 'function_call', 'call_id': 'ignored', 'name': 'write',
                       'arguments': '{"path":"must-not-write","content":"bad"}'}] if not request.tools else []
         yield StreamEnd(stop_reason='end_turn' if self.recover and index == 5 else 'tool_calls',
                         response_items=raw_calls)

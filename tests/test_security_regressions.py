@@ -30,7 +30,7 @@ class Provider:
     async def stream(self, request):
         self.requests.append(request)
         if len(self.requests) == 1:
-            yield ToolCallComplete("call", "write_file", {"path": "forbidden.txt", "content": "x"})
+            yield ToolCallComplete("call", "write", {"path": "forbidden.txt", "content": "x"})
             yield StreamEnd("tool_calls")
         else:
             yield TextDelta("done")
@@ -38,7 +38,7 @@ class Provider:
 
 
 @pytest.mark.parametrize("restrictions", [
-    {"allowed_tools": ["read_file"]}, {"denied_tools": ["write_file"]}, {"allowed_tools": []},
+    {"allowed_tools": ["read"]}, {"denied_tools": ["write"]}, {"allowed_tools": []},
 ])
 def test_unadvertised_tools_cannot_execute(tmp_path, restrictions):
     async def check():
@@ -60,11 +60,11 @@ def test_unadvertised_tools_cannot_execute(tmp_path, restrictions):
             system = {definition["name"] for definition in registry.definitions()
                       if registry.is_system_tool(definition["name"])}
             assert advertised == system, advertised - system
-            assert "write_file" not in advertised
+            assert "write" not in advertised
     asyncio.run(check())
 
 
-@pytest.mark.parametrize("name", ["bash", "glob", "grep"])
+@pytest.mark.parametrize("name", ["run", "find", "search"])
 def test_skill_cannot_shadow_builtin(name, tmp_path):
     with pytest.raises(ValueError, match="内置"):
         parse_tool_json(json.dumps({"tools": [{"name": name, "command": [sys.executable]}]}), base_dir=tmp_path)
@@ -114,14 +114,14 @@ def test_safe_diff_disables_external_program(repo, tmp_path):
     (repo / "file.txt").write_text("changed")
     engine = PermissionEngine(repo, user_dir=tmp_path / "user")
     for command in ("git diff", "git diff --no-ext-diff", "git diff --no-textconv"):
-        assert engine.check("bash", {"command": command}).effect == "ask"
+        assert engine.check("run", {"command": command}).effect == "ask"
     command = "git diff --no-ext-diff --no-textconv"
-    assert engine.check("bash", {"command": command}).code == "safe_command"
-    result = asyncio.run(new_default_registry(repo).execute("bash", {"command": command}))
+    assert engine.check("run", {"command": command}).code == "safe_command"
+    result = asyncio.run(new_default_registry(repo).execute("run", {"command": command}))
     assert not result.is_error
     assert not marker.exists()
     engine.set_mode("bypassPermissions")
-    assert engine.check("bash", {"command": "git diff"}).effect == "allow"
+    assert engine.check("run", {"command": "git diff"}).effect == "allow"
 
 
 @pytest.mark.parametrize("metadata", ["valid", "missing", "corrupt"])

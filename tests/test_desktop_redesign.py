@@ -214,11 +214,11 @@ def test_settings_search_filters_actual_options_and_closing_keeps_the_choice(win
     assert page is not None
     categories = page.findChild(QListWidget, "settingsCategories")
     search = page.findChild(QLineEdit, "settingsSearch")
-    search.setText("运行命令")
+    search.setText("run")
     settle(window)
     assert categories.currentRow() == 2
     visible = [row for row in page.findChildren(SettingRow) if row.isVisible()]
-    assert len(visible) == 1 and visible[0].control.objectName() == "settingsTool_bash"
+    assert len(visible) == 1 and visible[0].control.objectName() == "settingsTool_run"
     search.setText("definitely-no-setting")
     settle(window)
     assert not any(row.isVisible() for row in page.findChildren(SettingRow))
@@ -268,7 +268,7 @@ def test_tool_selection_cannot_silently_enable_a_disabled_tool_on_save(window):
         box.setChecked(False)
     remaining = [box for box in switches if box.isChecked()]
     assert len(remaining) == 1 and not remaining[0].isEnabled()
-    assert window._settings_builder.result().enabled_tools == ("read_file",)
+    assert window._settings_builder.result().enabled_tools == ("read",)
 
 
 @pytest.mark.parametrize("mode", [theme.LIGHT, theme.DARK])
@@ -482,9 +482,9 @@ def test_legacy_system_theme_follows_system_without_a_settings_selector(window, 
 
 
 @pytest.mark.parametrize("kind,failed,enabled,opens", [
-    ("write_file", False, True, True), ("edit_file", False, True, True),
-    ("read_file", False, True, False), ("write_file", True, True, False),
-    ("write_file", False, False, False),
+    ("write", False, True, True), ("edit", False, True, True),
+    ("read", False, True, False), ("write", True, True, False),
+    ("write", False, False, False),
 ])
 def test_artifact_panel_uses_real_successful_outputs(window, kind, failed, enabled, opens):
     from codepulse.agent import Phase, ToolEvent

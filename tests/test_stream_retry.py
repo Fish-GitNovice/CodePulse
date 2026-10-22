@@ -69,8 +69,8 @@ def error_of(events):
 
 
 TOOL_ROUND = [TextDelta("准备读取"),
-              ToolCallStart("a", "read_file"),
-              ToolCallComplete("a", "read_file", {"path": "a.txt"}),
+              ToolCallStart("a", "read"),
+              ToolCallComplete("a", "read", {"path": "a.txt"}),
               StreamEnd(stop_reason="tool_calls")]
 
 

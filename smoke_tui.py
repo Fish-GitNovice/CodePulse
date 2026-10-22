@@ -2,7 +2,7 @@
 
 场景：
   1. 纯对话两轮（验证上下文记忆："记住 42"）
-  2. 工具调用单轮闭环（模型请求 read_file → 执行 → 结果回灌 → 最终答复）
+  2. 工具调用单轮闭环（模型请求 read → 执行 → 结果回灌 → 最终答复）
 
 用法：.venv/Scripts/python smoke_tui.py
 使用临时工作目录，退出时清理测试会话、输入历史和笔记；真实 API 会消耗 token。
@@ -67,7 +67,7 @@ async def run_scenarios(app: CodePulseApp) -> None:
         # 场景 2：工具调用单轮闭环
         await _submit_and_wait(
             pilot, app,
-            "用 read_file 工具读取 pyproject.toml，然后告诉我项目名叫什么。",
+            "用 read 工具读取 pyproject.toml，然后告诉我项目名叫什么。",
         )
         history = app.conversation.messages()
         tool_round = [m for m in history if getattr(m, "tool_uses", None)]

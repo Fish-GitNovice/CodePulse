@@ -67,7 +67,7 @@ async def _test_responses_tool_events_are_mapped_and_schema_is_sent():
         "function_call",
         id="item_1",
         call_id="call_1",
-        name="read_file",
+        name="read",
         arguments='{"path":"README.md"}',
     )
     response = SimpleNamespace(
@@ -84,7 +84,7 @@ async def _test_responses_tool_events_are_mapped_and_schema_is_sent():
     conversation = Conversation()
     conversation.add_user("读取 README")
     events = [event async for event in provider.stream(conversation, tools=[{
-        "name": "read_file", "description": "read", "input_schema": {"type": "object"}
+        "name": "read", "description": "read", "input_schema": {"type": "object"}
     }])]
 
     assert isinstance(events[0], ToolCallStart)

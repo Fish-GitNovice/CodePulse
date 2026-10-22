@@ -31,6 +31,7 @@ def tick(app) -> None:
 async def consume_stream(app) -> None:
     """消费单轮 Agent 事件；历史归 Agent 管理，UI 不再重复写入回复。"""
     try:
+        await app.session_controller.flush_checkpoints()
         system = app.agent_system_prompt()
         if app.team_mgr is not None:
             from ..team.coordinator import LEAD_PROMPT

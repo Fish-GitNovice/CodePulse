@@ -46,6 +46,8 @@ class Executor:
         max_iterations: int = MAX_ITERATIONS,
         provider_factory: Callable[[ProviderConfig], Provider] = new_provider,
         ready: Callable[[], bool] | None = None,
+        file_history=None,
+        make_checkpoint=None,
     ) -> None:
         self.catalog = catalog
         self.active = active
@@ -58,6 +60,8 @@ class Executor:
         self.max_iterations = max_iterations
         self._provider_factory = provider_factory
         self._ready = ready or (lambda: True)
+        self._file_history = file_history
+        self._make_checkpoint = make_checkpoint
 
     async def execute(self, ui: "UI", name: str, args: str = "") -> None:
         """Slash 命令入口；LoadSkill 意图触发不走这里（它只激活，不执行）。"""
@@ -79,6 +83,8 @@ class Executor:
     async def _run_fork(self, ui: "UI", skill: Skill, rendered: str) -> None:
         ui.lock_input()
         try:
+            if self._make_checkpoint is not None:
+                await self._make_checkpoint(f"/skill {skill.meta.name}")
             conversation = Conversation()
             context_mode = skill.meta.fork_context
             if context_mode in {"recent", "full"}:
@@ -110,6 +116,7 @@ class Executor:
                         cwd=ui.cwd(),
                         events=events,
                         origin="skill",
+                        file_history=self._file_history() if self._file_history is not None else None,
                     )
                 )
             except asyncio.CancelledError:

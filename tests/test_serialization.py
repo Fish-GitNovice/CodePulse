@@ -38,7 +38,7 @@ def test_anthropic_assistant_block_order_and_signature():
     m = Message(
         "assistant",
         "正文",
-        tool_uses=[ToolUseBlock("t1", "read_file", {"path": "a.py"})],
+        tool_uses=[ToolUseBlock("t1", "read", {"path": "a.py"})],
         thinking_blocks=[ThinkingBlock("想想", "sig==")],
     )
     out = build_anthropic_messages([m])
@@ -52,12 +52,12 @@ def test_openai_input_function_call_items():
     m = Message(
         "assistant",
         "",
-        tool_uses=[ToolUseBlock("t1", "read_file", {"path": "a.py"})],
+        tool_uses=[ToolUseBlock("t1", "read", {"path": "a.py"})],
     )
     out = build_openai_input([m])
     assert out == [{
         "type": "function_call",
-        "name": "read_file",
+        "name": "read",
         "call_id": "t1",
         "arguments": '{"path": "a.py"}',
     }]
@@ -73,12 +73,12 @@ def test_chat_completion_tool_calls_embedded():
     m = Message(
         "assistant",
         "",
-        tool_uses=[ToolUseBlock("t1", "read_file", {"path": "a.py"})],
+        tool_uses=[ToolUseBlock("t1", "read", {"path": "a.py"})],
         thinking_blocks=[ThinkingBlock("想想", "sig==")],
     )
     out = build_chat_completion_messages([m])
     assert out[0]["role"] == "assistant"
-    assert out[0]["tool_calls"][0]["function"]["name"] == "read_file"
+    assert out[0]["tool_calls"][0]["function"]["name"] == "read"
     assert "thinking" not in out[0]  # thinking 块跳过
 
 

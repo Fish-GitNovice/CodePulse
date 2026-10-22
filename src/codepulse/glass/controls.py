@@ -52,7 +52,7 @@ class LiquidPanel(QFrame):
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                 outer = QRectF(self.rect()).adjusted(.8, .8, -.8, -.8)
                 painter.setBrush(theme.token_color("sheet"))
-                painter.setPen(QPen(theme.token_color("border"), 1.25))
+                painter.setPen(theme.border_pen())
                 painter.drawRoundedRect(outer, self.radius, self.radius)
                 return
             # 附件芯片 / 文件夹芯片是画在白色卡上的玻璃，取色也得按浅色档来。
@@ -161,7 +161,7 @@ class LiquidButton(QPushButton):
                     painter.drawRoundedRect(area, 6, 6)
                     painter.setPen(QColor(colors["primary_ink"]))
                 else:
-                    painter.setPen(QPen(QColor(colors["preview_border"] if hover else colors["border"]), 1))
+                    painter.setPen(theme.outline_pen(colors["preview_border"] if hover else colors["border"]))
                     painter.setBrush(QColor(colors["selected"] if self.isDown() else colors["hover"] if hover else colors["field"]))
                     painter.drawRoundedRect(area, 6, 6)
                     painter.setPen(QColor(colors["sub"] if self.isEnabled() else colors["disabled"]))

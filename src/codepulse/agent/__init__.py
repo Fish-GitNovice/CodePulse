@@ -34,17 +34,16 @@ from ..llm.tools import strict_schema, strip_optional_nulls
 from ..permission.models import PermissionMode, PermissionRequest
 from ..prompt import build_system_prompt, gather_environment, plan_reminder, render_active_skills_block, system_reminder
 from ..tool import Registry, Result
+from ..toolnames import canonical_tool_name
 from ..permission import FILE_TOOLS, PermissionEngine, PermissionPrompt
 from ..permission.sandbox import call_grants
 from .context import active_agent
 from .progress import ToolProgress
 from ..request_trace import TurnTrace
+from ..mutations import mutation_history
+from ..runtime_policy import MAX_AGENT_ITERATIONS as MAX_ITERATIONS
 
-# 单轮对话里模型最多能自动跑多少个「模型请求 → 工具执行」轮次。
-# 早期是 25：写一个小项目都不够用（每次读写文件都算一轮），任务做到一半就被
-# 截断，用户得手动说「继续」。默认值放宽到 200，仍然是有界的——真正的护栏是
-# 用户随时可以停、以及设置页里的轮次上限。
-MAX_ITERATIONS = 200
+# 自动执行使用内部轮次护栏；停滞检测和用户中断可提前结束当前任务。
 MAX_UNKNOWN_TOOL_ROUNDS = 3
 MAX_PARALLEL_TOOLS = 4
 # 限流/网络中断的自动重试：只在"尚未向 TUI 吐出任何事件"时进行，
@@ -64,7 +63,7 @@ NO_PROGRESS_NOTICE = "检测到工具调用反复返回相同结果，已停止�
 # 这些是系统自带工具，不走「Skill 专属工具」的自动注册——否则 Agent 与任务
 # 管理元工具的审批理由会被说成「Skill 专属工具」。
 BUILTIN_TOOL_NAMES = frozenset({
-    "read_file", "read_image", "generate_image", "write_file", "edit_file", "bash", "glob", "grep", "load_skill", "install_skill",
+    "read", "read_image", "generate_image", "write", "edit", "run", "find", "search", "load_skill", "install_skill",
     "web_search", "web_fetch", "get_weather",
     "Agent", "TaskList", "TaskGet", "TaskStop", "SendMessage", "TeamCreate", "TeamDelete", "SpawnTeammate", "ListTeams", "TaskCreate", "TaskUpdate", "ask_user",
 })
@@ -78,11 +77,11 @@ def max_iterations_notice(limit: int) -> str:
     """轮次上限的收尾提示：带上本轮实际上限，并说明怎么接着做。
 
     只说"已停止"会让用户以为任务废了——实际上历史是完整的，再发一句「继续」
-    就能接着跑，或者去设置里把上限调高。前缀保持 `MAX_ITERATIONS_NOTICE`
+    就能接着跑。前缀保持 `MAX_ITERATIONS_NOTICE`
     原样，界面与子 Agent 仍按那个常量识别"这是系统提示语"。
     """
     return (f"{MAX_ITERATIONS_NOTICE}本轮上限 {limit} 轮，"
-            "回复「继续」可以接着做，也可以在设置里调高上限。")
+            "回复「继续」可以接着做。")
 
 
 def _retry_reason(exc: Exception) -> str:
@@ -231,9 +230,10 @@ class Agent:
         self.active_skills = active_skills
         # allowedTools 非空时工具清单按白名单收窄（fork 模式的渐进式披露）；
         # 系统工具豁免过滤，Skill 嵌套调用因此始终可用。
-        self.allowed_tools = None if allowed_tools is None else [name for name in allowed_tools if name]
+        # 旧工具名（bash / read_file…）先归一化：老的角色定义与 Skill 仍然可用。
+        self.allowed_tools = None if allowed_tools is None else [canonical_tool_name(name) for name in allowed_tools if name]
         # 显式剔除名单：系统工具会绕过白名单，后台子 Agent 靠它拿掉任务元工具。
-        self.denied_tools = frozenset(name for name in (denied_tools or []) if name)
+        self.denied_tools = frozenset(canonical_tool_name(name) for name in (denied_tools or []) if name)
         # Hook 引擎：为 None 时所有 dispatchHook 调用都是空操作，Agent 行为与
         # 未安装 Hook 系统时完全一致（测试与 fork 子 Agent 都走这条路径）。
         self.hook_engine = hook_engine
@@ -468,17 +468,10 @@ class Agent:
                     self.permission_engine.allow_once(call.tool_name, call.arguments)
                 else:
                     return Result(f"用户拒绝了权限请求：{decision.reason}", True, "permission_denied")
-            if self.file_history is not None and call.tool_name in {"write_file", "edit_file", "generate_image"}:
-                try:
-                    await asyncio.to_thread(self.file_history.track_edit, call.arguments.get("path", ""))
-                except ValueError:
-                    # Approved external paths are outside the local rewind feature.
-                    pass
-                except OSError as exc:
-                    return Result(f"无法创建文件备份，未修改文件：{exc}", True, "backup_error")
-            with call_grants(self._outside_grants(call.tool_name, call.arguments)):
+            with call_grants(self._outside_grants(call.tool_name, call.arguments)), mutation_history(self.file_history):
                 return await self.registry.execute(call.tool_name, call.arguments)
-        return await self.registry.execute(call.tool_name, call.arguments)
+        with mutation_history(self.file_history):
+            return await self.registry.execute(call.tool_name, call.arguments)
 
     async def _resolve_ask(self, call: ToolCallComplete, decision, approval_lock: asyncio.Lock | None = None) -> str:
         """把 Ask 决策变成具体答复。
@@ -528,6 +521,8 @@ class Agent:
         approval_lock = asyncio.Lock()
         index = 0
         while index < len(calls):
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError()
             parallel = self.registry.is_read_only(calls[index].tool_name)
             end = index + 1
             if parallel:
@@ -584,6 +579,10 @@ class Agent:
                         audit('tool_timing', tool_id=call.tool_id, tool_name=call.tool_name,
                               queue_ms=0, run_ms=round((time.perf_counter() - started) * 1000, 3))
                     yield call, result
+                    # Atomic commits may settle cancellation by returning their
+                    # real result. Record it, then honor stop before another call.
+                    if asyncio.current_task().cancelling():
+                        raise asyncio.CancelledError()
             index = end
 
     @staticmethod
@@ -888,7 +887,7 @@ class Agent:
                     results.append(ToolResultBlock(call.tool_id, result.to_content(), result.is_error, result.image))
                     request.audit('tool_result', tool_name=call.tool_name, tool_id=call.tool_id,
                                   code=result.code, is_error=result.is_error)
-                    if call.tool_name == "read_file" and not result.is_error and result.file_snapshot is not None:
+                    if call.tool_name == "read" and not result.is_error and result.file_snapshot is not None:
                         self.context_manager.runtime.recovery.record_file(*result.file_snapshot)
 
                 async with aclosing(self._execute(active_response.calls, mode, conv,
@@ -1010,22 +1009,27 @@ class Agent:
         队列是给 TaskManager / 界面看的，丢了不影响子 Agent 的执行，所以满员
         时直接丢弃而不是阻塞子 Agent。
         """
-        payload: Event | None = None
-        if event.tool is not None and event.tool.phase is Phase.END:
-            payload = Event(tool=event.tool, iteration=event.iteration)
-        elif event.input_tokens or event.output_tokens or event.cache_read or event.cache_write:
-            payload = Event(
-                input_tokens=event.input_tokens,
-                output_tokens=event.output_tokens,
-                cache_read=event.cache_read,
-                cache_write=event.cache_write,
-            )
-        if payload is None:
+        tool = event.tool if event.tool is not None and event.tool.phase is Phase.END else None
+        if tool is None and not (event.input_tokens or event.output_tokens or event.cache_read or event.cache_write):
             return
+        payload = Event(tool=tool, iteration=event.iteration,
+                        input_tokens=event.input_tokens, output_tokens=event.output_tokens,
+                        cache_read=event.cache_read, cache_write=event.cache_write)
+        if tool is not None:
+            queue.codepulse_last_activity = tool.name
         try:
             queue.put_nowait(payload)
         except asyncio.QueueFull:
-            logging.getLogger(__name__).debug("subagent event queue full, dropping event")
+            # UI detail may be dropped; counters must remain lossless when an
+            # inline task runs before the background consumer is attached.
+            pending = getattr(queue, "codepulse_overflow", {})
+            if payload.tool is not None:
+                pending['tool_count'] = pending.get('tool_count', 0) + 1
+                pending['last_activity'] = payload.tool.name
+            for source, target in (('input_tokens', 'input'), ('output_tokens', 'output'),
+                                   ('cache_read', 'cache_read'), ('cache_write', 'cache_write')):
+                pending[target] = pending.get(target, 0) + getattr(payload, source)
+            queue.codepulse_overflow = pending
 
     async def run_to_completion(self, conv: Conversation, task: str = "", events: asyncio.Queue | None = None) -> str:
         """子 Agent 的「跑到底」执行：任务注入 → 循环 → 返回最终文本。

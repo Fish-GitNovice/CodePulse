@@ -45,7 +45,7 @@ def _write_settings(project: Path, **values):
 OTHER_PROJECT_SETTINGS = dict(
     theme="system", provider_index=0, permission_mode="default",
     capability_mode="balanced", max_iterations=25,
-    enabled_tools=["read_file", "read_image", "write_file", "edit_file", "bash", "glob", "grep"],
+    enabled_tools=["read", "read_image", "write", "edit", "run", "find", "search"],
     glass_opacity=40, chat_font_family="Noto Sans SC", show_usage=True,
 )
 
@@ -67,7 +67,7 @@ def two_projects(qapp, monkeypatch, tmp_path):
     proj_b.mkdir()
     _write_settings(proj_a, theme="dark", glass_opacity=30,
                     chat_font_family="Resource Han Rounded CN",
-                    enabled_tools=["read_file", "edit_file"])
+                    enabled_tools=["read", "edit"])
     _write_settings(proj_b, **OTHER_PROJECT_SETTINGS)
 
     for proj, sid in ((proj_a, "alpha"), (proj_b, "beta")):
@@ -98,7 +98,7 @@ def two_projects(qapp, monkeypatch, tmp_path):
     client._apply_settings(replace(
         client.preferences, theme="dark", provider_index=1,
         permission_mode="bypassPermissions", capability_mode="thorough",
-        max_iterations=42, enabled_tools=("read_file", "bash"),
+        max_iterations=42, enabled_tools=("read", "run"),
     ))
     qapp.processEvents()
 
@@ -206,11 +206,12 @@ def test_changing_the_model_dropdown_persists_without_error(two_projects, qapp):
     assert int(client._settings.value("preferences/provider_index")) == 0
 
 
-def test_preference_fields_match_the_dataclass():
-    """PREFERENCE_FIELDS 必须覆盖 Preferences 的每一个字段，漏一个就是"换会话会变"。"""
+def test_preference_fields_cover_user_choices_and_exclude_runtime_policy():
+    """用户偏好都需跨会话保存，内部执行策略不从偏好文件恢复。"""
     from dataclasses import fields
 
-    assert set(PREFERENCE_FIELDS) == {f.name for f in fields(Preferences)}
+    runtime_fields = {"max_iterations", "auto_expand_artifacts"}
+    assert set(PREFERENCE_FIELDS) == {f.name for f in fields(Preferences)} - runtime_fields
     assert len(PREFERENCE_FIELDS) == len(set(PREFERENCE_FIELDS))
 
 
@@ -240,14 +241,14 @@ def test_a_settings_less_project_cannot_hijack_the_first_migration(tmp_path):
     (real / ".codepulse").mkdir(parents=True)
     save_preferences(panels.preferences_path(real), Preferences(
         theme="dark", permission_mode="bypassPermissions",
-        enabled_tools=("read_file", "edit_file"), glass_opacity=30))
+        enabled_tools=("read", "edit"), glass_opacity=30))
 
     panels.load_window_preferences(empty, 2, settings=settings)      # 先撞上空项目
     loaded = panels.load_window_preferences(real, 2, settings=settings)
 
     assert loaded.theme == "dark", "深色主题被空项目的默认值顶掉了"
     assert loaded.permission_mode == "bypassPermissions"
-    assert loaded.enabled_tools == ("read_file", "edit_file")
+    assert loaded.enabled_tools == ("read", "edit")
     assert loaded.glass_opacity == 30
     assert settings.value("preferences/theme") == "dark"
 
@@ -257,7 +258,7 @@ def test_a_project_without_settings_yaml_keeps_an_existing_profile_intact(tmp_pa
     settings = _ini(tmp_path, "existing.ini")
     panels._store_preferences(settings, Preferences(
         theme="dark", permission_mode="bypassPermissions",
-        enabled_tools=("read_file", "edit_file"), glass_opacity=30))
+        enabled_tools=("read", "edit"), glass_opacity=30))
     empty = tmp_path / "no-settings"
     empty.mkdir()
 
@@ -265,7 +266,7 @@ def test_a_project_without_settings_yaml_keeps_an_existing_profile_intact(tmp_pa
 
     assert loaded.theme == "dark"
     assert loaded.permission_mode == "bypassPermissions"
-    assert loaded.enabled_tools == ("read_file", "edit_file")
+    assert loaded.enabled_tools == ("read", "edit")
     assert loaded.glass_opacity == 30
     assert settings.value("preferences/theme") == "dark"
 

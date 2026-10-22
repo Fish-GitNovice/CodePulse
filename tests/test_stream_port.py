@@ -75,7 +75,7 @@ def test_stream_frame_commits_height_and_scroll_before_paint(rows, app):
         settle(app)
         assert geometry() == immediate
 
-    row.stream.tool(ToolEvent('frame-tool', 'read_file', {'path': 'a'}, Phase.START))
+    row.stream.tool(ToolEvent('frame-tool', 'read', {'path': 'a'}, Phase.START))
     row.stream.flush()
     immediate = geometry()
     assert row.activity.sealed_text()
@@ -102,7 +102,7 @@ def test_reading_previous_message_does_not_jump_when_reply_grows(rows, app):
     assert not view.follow_bottom
     assert abs(bar.value()-before) <= 1
     anchor = view._reading_anchor()
-    row.stream.tool(ToolEvent('reading-tool', 'read_file', {'path': 'a'}, Phase.START))
+    row.stream.tool(ToolEvent('reading-tool', 'read', {'path': 'a'}, Phase.START))
     row.stream.flush()
     settle(app)
     remapped = view._reading_anchor()
@@ -292,7 +292,7 @@ def test_partial_json_is_parsed_only_when_closed_and_error_is_distinct(rows):
     row = rows()
     for event in [
         {'t': 'turn.start', 'turnId': 't', 'at': 0},
-        {'t': 'block.start', 'blockId': 'tool:x:use', 'kind': 'tool_use', 'name': 'read_file'},
+        {'t': 'block.start', 'blockId': 'tool:x:use', 'kind': 'tool_use', 'name': 'read'},
         {'t': 'delta', 'blockId': 'tool:x:use', 'kind': 'json', 'text': '{"path":'},
     ]:
         row.stream.apply(event)

@@ -20,7 +20,7 @@ def test_long_file_folds_middle_but_copy_keeps_every_captured_line(record_factor
     path.write_text('different current content', encoding='utf-8')
     lines = ['def saved_function():'] + [f'    item_{index} = {index}' for index in range(1, 40)]
     output = '\n'.join(f'{2740 + index:6d}\t{line}' for index, line in enumerate(lines))
-    record = record_factory('read_file', {'path': str(path)}, output)
+    record = record_factory('read', {'path': str(path)}, output)
     card = record._card
     assert isinstance(card, FileReadPreview)
     assert card.language.text() == 'py' and card.path_label.text() == str(path)
@@ -38,7 +38,7 @@ def test_long_file_folds_middle_but_copy_keeps_every_captured_line(record_factor
 
 
 def test_syntax_palette_follows_theme_and_unicode_offsets(record_factory):
-    record = record_factory('read_file', {'path': 'source.py'}, "1\t'😀'; return 1\n2\t@contextmanager")
+    record = record_factory('read', {'path': 'source.py'}, "1\t'😀'; return 1\n2\t@contextmanager")
     card = record._card
     for mode in ('dark', 'light'):
         theme.set_theme(mode)
@@ -50,11 +50,11 @@ def test_syntax_palette_follows_theme_and_unicode_offsets(record_factory):
 
 
 def test_json_file_is_source_code_and_failed_reads_are_plain_errors(record_factory):
-    record = record_factory('read_file', {'path': 'settings.json'}, '1\t{\n2\t  "enabled": true\n3\t}')
+    record = record_factory('read', {'path': 'settings.json'}, '1\t{\n2\t  "enabled": true\n3\t}')
     assert isinstance(record._card, FileReadPreview)
     assert record._card.code.toPlainText() == '{\n  "enabled": true\n}'
     assert record._card.expand_button.isHidden()
-    failed = record_factory('read_file', {'path': 'missing.py'}, '文件不存在', failed=True)
+    failed = record_factory('read', {'path': 'missing.py'}, '文件不存在', failed=True)
     assert not isinstance(failed._card, FileReadPreview)
     assert not failed.content.isVisible()
 
@@ -64,7 +64,7 @@ def test_open_file_preview_follows_the_real_window_theme_and_narrow_layout(windo
     from codepulse.tool import Result
     window._set_chat_mode(True)
     row = window._start_message('assistant')
-    row.stream.tool(ToolEvent('read', 'read_file', {'path': 'src/example.py'}, Phase.END,
+    row.stream.tool(ToolEvent('read', 'read', {'path': 'src/example.py'}, Phase.END,
                              Result('1\tdef example():\n2\t    return 42')), immediate=True)
     row.append('读取完成。')
     row.activity.finish(elapsed_seconds=3)

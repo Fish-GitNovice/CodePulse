@@ -249,7 +249,7 @@ def test_open_settings_saves_and_applies(window, monkeypatch):
     from PySide6.QtWidgets import QDialog
 
     new = Preferences(provider_index=1, show_usage=False, max_iterations=9,
-                      show_elapsed=False, enabled_tools=("read_file", "bash"),
+                      show_elapsed=False, enabled_tools=("read", "run"),
                       permission_mode="acceptEdits")
 
     class FakeBuilder:
@@ -274,10 +274,10 @@ def test_open_settings_saves_and_applies(window, monkeypatch):
     assert window.provider_index == 1
     assert window.permission_mode == "acceptEdits"
     assert window.max_iterations == 9
-    assert window.enabled_tools == {"read_file", "bash"}
+    assert window.enabled_tools == {"read", "run"}
     saved = desktop_panels.load_window_preferences(window.project, 2)
     assert saved.max_iterations == 9
-    assert saved.enabled_tools == ("read_file", "bash")
+    assert saved.enabled_tools == ("read", "run")
     assert saved.permission_mode == "acceptEdits"
     # 保存成功不弹提示：状态栏回落到常规内容（用量文本 / 空），不是一句"已保存"。
     assert window.status.text() == window._usage_text()
@@ -606,7 +606,7 @@ def test_settings_categories_keep_existing_controls_and_save_behavior(window):
     navigation.setCurrentRow(3)
     assert contents.currentIndex() == 3
     for name in desktop_panels.BUILTIN_TOOLS:
-        page.findChild(QCheckBox, f"settingsTool_{name}").setChecked(name in {"read_file", "bash"})
+        page.findChild(QCheckBox, f"settingsTool_{name}").setChecked(name in {"read", "run"})
     navigation.setCurrentRow(0)
     assert page.findChild(QSpinBox, "settingsMaxIterations").value() == 9
     page.accept()
@@ -615,7 +615,7 @@ def test_settings_categories_keep_existing_controls_and_save_behavior(window):
     assert window.permission_mode == "acceptEdits"
     assert window.max_iterations == 9
     assert not window.show_usage
-    assert window.enabled_tools == {"read_file", "bash"}
+    assert window.enabled_tools == {"read", "run"}
     assert window.main_stack.currentWidget() is window.chat_panel
 
 
@@ -716,15 +716,15 @@ def test_turn_registry_honours_enabled_tools(tmp_path, monkeypatch):
     worker = SimpleNamespace(
         project=tmp_path, providers=[SimpleNamespace(name="t", model="t")], provider_index=0,
         conversation=Conversation(), session_id="tools-test", messages=__import__("queue").Queue(),
-        permission_mode="default", enabled_tools={"read_file", "grep"}, max_iterations=5,
+        permission_mode="default", enabled_tools={"read", "search"}, max_iterations=5,
         _ask_permission=lambda request: None,
         _submit_worker=lambda coro: __import__("asyncio").run(coro),
     )
     worker.conversation.add_user("你好")
     desktop_loop.TurnRunner._run_turn(worker)
     names = {item["name"] for item in worker.live_registry.definitions()}
-    assert {"read_file", "grep"} <= names
-    assert "bash" not in names and "write_file" not in names
+    assert {"read", "search"} <= names
+    assert "run" not in names and "write" not in names
     assert captured["max_iterations"] == 5
 
 

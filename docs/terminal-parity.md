@@ -49,7 +49,7 @@ MCP / 会话运行时）两端完全共享，这部分没有缺口。缺口全�
   例外**：剪贴板里的位图按 **Ctrl+P** / **/paste** 落盘为
   `.codepulse/attachments/pasted-*.png`，输入框里只插路径，模型用 `read_image`
   工具读图；终端的 Ctrl+V 由宿主处理且只送文本，送不出位图。
-- **右侧工作区（文件树 / diff 页）**：桌面专属面板；终端读文件走 `read_file` 工具。
+- **右侧工作区（文件树 / diff 页）**：桌面专属面板；终端读文件走 `read` 工具。
 - **项目侧栏（多项目切换）**：终端以进程 cwd 为项目边界，`worktree` 已覆盖
   隔离副本场景。
 - **顶栏 Spark 脉动**：能力模式的视觉节奏；终端无顶栏动效，挡位状态改由
@@ -97,7 +97,7 @@ token 预算（`CAPABILITY_TOKEN_BUDGET`）与脉动周期全部收敛到这个*
 
 ### 3.4 行数增减与回合变更
 
-`finish_tool()` 对 `write_file` / `edit_file` 调用 `edit_stats()`：数字进工具结果
+`finish_tool()` 对 `write` / `edit` 调用 `edit_stats()`：数字进工具结果
 元信息行，路径进 `self._turn_edits`；`_end_turn()` 统一输出变更汇总块（成功 /
 失败 / 取消都覆盖，因为三条路径都走 `_end_turn`），随后清空。
 

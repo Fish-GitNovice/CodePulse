@@ -40,6 +40,20 @@ def glyph(name, color, dpr=1, size=18):
     return icon(name, color, dpr, size=size)
 
 
+class NavigationSidebar(QFrame):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        # Keep the divider one physical pixel wide at Windows display scales.
+        ratio = self.devicePixelRatioF()
+        pixel = 1.0 / ratio
+        right = int(self.width() * ratio + 0.5) / ratio
+        with QPainter(self) as painter:
+            painter.fillRect(
+                QRectF(right - pixel, 0, pixel, self.height()),
+                theme.token_color("sidebar_border"),
+            )
+
+
 class StarterButton(QPushButton):
     def __init__(self, symbol, title, detail):
         super().__init__()
@@ -53,7 +67,7 @@ class StarterButton(QPushButton):
         with QPainter(self) as p:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             area = QRectF(self.rect()).adjusted(1, 1, -1, -1)
-            p.setPen(QPen(theme.token_color("border")))
+            p.setPen(theme.border_pen())
             p.setBrush(theme.token_color("hover" if self.underMouse() or self.hasFocus() else "sheet"))
             p.drawRoundedRect(area, 10, 10)
             glyph(self.symbol, theme.token("accent"), self.devicePixelRatioF()).paint(p, 12, 14, 18, 18)
@@ -81,7 +95,7 @@ class NavigationButton(QPushButton):
             area = QRectF(self.rect()).adjusted(.7, .7, -.7, -.7)
             fill = "accent_soft" if self.isChecked() else "hover" if self.underMouse() or self.hasFocus() else "sheet" if self.elevated else "sidebar"
             p.setBrush(theme.token_color(fill))
-            p.setPen(QPen(theme.token_color("border")) if self.elevated else Qt.PenStyle.NoPen)
+            p.setPen(theme.border_pen() if self.elevated else Qt.PenStyle.NoPen)
             p.drawRoundedRect(area, 10, 10)
             ink = "accent" if self.isChecked() else "ink_soft"
             glyph(self.symbol, theme.token(ink), self.devicePixelRatioF(), size=20).paint(p, 12, 11, 20, 20)
@@ -637,7 +651,7 @@ def build_navigation(n):
 def refresh_navigation(n):
     w = n.w
     theme.style_widget(w.navigation_sidebar,
-        "QFrame#aetherSidebar { background:@sidebar; border-right:1px solid @border; }"
+        "QFrame#aetherSidebar { background:@sidebar; border:0; }"
         "QPushButton#aetherNav { text-align:left; padding:8px 12px; border-radius:10px; color:@ink_soft; }"
         "QPushButton#aetherNav:checked { background:@accent_soft; color:@accent; }"
         "QPushButton#aetherNewChat { background:@sheet; border:1px solid @border; border-radius:11px; padding:8px 10px; font-size:14px; text-align:left; }"

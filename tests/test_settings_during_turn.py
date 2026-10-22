@@ -117,7 +117,7 @@ def test_runtime_preferences_save_for_later_turn_without_replacing_active_agent(
         name, model, api_key = selected.name, selected.model, selected.api_key
     provider = Provider()
     registry = new_default_registry(window.project)
-    registry.disable("bash")
+    registry.disable("run")
     permission = PermissionEngine(window.project, "default", user_dir=window.project / "test-home")
     agent = Agent(provider, registry, permission_engine=permission, max_iterations=10)
     window.agent, window.live_provider, window.live_registry, window.live_permission = agent, provider, registry, permission
@@ -130,15 +130,15 @@ def test_runtime_preferences_save_for_later_turn_without_replacing_active_agent(
     page._editor._api_key.editingFinished.emit()
     mode = dialog.findChild(QComboBox, "settingsPermission")
     mode.setCurrentIndex(mode.findData("bypassPermissions"))
-    dialog.findChild(QSpinBox, "settingsMaxIterations").setValue(200)
-    dialog.findChild(SettingsSwitch, "settingsTool_bash").setChecked(True)
+    assert dialog.findChild(QSpinBox, "settingsMaxIterations") is None
+    dialog.findChild(SettingsSwitch, "settingsTool_run").setChecked(True)
     assert load(project_config_path(window.project)).providers[0].api_key == "next-turn-key"
     assert window.providers[0].api_key == "next-turn-key"
     assert window.permission_mode == "bypassPermissions" and window.max_iterations == 200
-    assert "bash" in window.enabled_tools
+    assert "run" in window.enabled_tools
     assert window.agent is agent and agent.provider is provider and agent.registry is registry
     assert provider.api_key == selected.api_key and agent.max_iterations == 10
-    assert permission.mode == "default" and registry.get("bash") is None
+    assert permission.mode == "default" and registry.get("run") is None
     assert window.busy and not window._cancel_requested.is_set()
     assert not window.provider_menu.isEnabled()
     dialog.reject()

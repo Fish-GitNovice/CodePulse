@@ -13,9 +13,9 @@
     ...
     ThinkingDelta('先想想…')      # 仅 anthropic 开 thinking 时出现
     ThinkingComplete('先想想…', signature='sig==')
-    ToolCallStart('t1', 'read_file')          # 工具轮次中才会出现
+    ToolCallStart('t1', 'read')          # 工具轮次中才会出现
     ToolCallDelta('{"path"')
-    ToolCallComplete('t1', 'read_file', {'path': 'a.py'})
+    ToolCallComplete('t1', 'read', {'path': 'a.py'})
     StreamEnd(stop_reason='end_turn', input_tokens=4434, output_tokens=17)
 
 注意两个"永远"：一轮里 TextDelta 可以有任意多个，但收尾事件是

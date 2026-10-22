@@ -92,7 +92,7 @@ for mode in ('light', 'dark'):
                                      Result(SEARCH, False))], open_record='s', open_thought=True)
     build(mode, 'thought', [ToolEvent('w', 'get_weather', {'city': '玉林'}, Phase.END,
                                       Result(WEATHER, False))], open_thought=True)
-    build(mode, 'shell', [ToolEvent('b', 'bash', {'command': 'python -m pytest tests/test_activity_timeline.py -q'},
+    build(mode, 'shell', [ToolEvent('b', 'run', {'command': 'python -m pytest tests/test_activity_timeline.py -q'},
                                     Phase.END, Result(json.dumps({'stdout': '51 passed in 26.96s', 'stderr': '', 'exit_code': 0}), False))],
           open_record='b')
 

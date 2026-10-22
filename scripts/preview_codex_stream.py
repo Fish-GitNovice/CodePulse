@@ -28,7 +28,7 @@ def preview(app, output, chosen):
     transcript.start_activity(time.monotonic())
     row.stream.feed([
         {'t': 'thought.delta', 'text': '先核对协议字段，再检查增量合并、工具状态和滚动行为。', 'itemId': 'thought'},
-        {'t': 'tool.start', 'id': 'read', 'title': 'read_file · ServerNotification.json', 'kind': 'read', 'status': 'in_progress'},
+        {'t': 'tool.start', 'id': 'read', 'title': 'read · ServerNotification.json', 'kind': 'read', 'status': 'in_progress'},
         {'t': 'tool.update', 'id': 'read', 'output': '84 notification variants; schema verified.', 'status': 'completed'},
         {'t': 'tool.start', 'id': 'test', 'title': 'pytest · stream acceptance', 'kind': 'execute', 'status': 'in_progress'},
         {'t': 'tool.update', 'id': 'test', 'output': 'Batching, first character, scroll, geometry and errors verified.', 'status': 'completed'},

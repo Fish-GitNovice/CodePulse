@@ -1,4 +1,4 @@
-"""Image settings, provider auto-save and workspace previews work together."""
+"""Unified model settings route images without a second connection form."""
 from dataclasses import replace
 import json
 import time
@@ -10,159 +10,206 @@ import yaml
 
 from codepulse.agent import Phase, ToolEvent
 from codepulse.config import config_version, load, project_config_path
-from codepulse.desktop_image_generation import ImageGenerationSettings
 from codepulse.image_generation import ImageGenerationConfig, load_image_config, read_mapping, save_image_config
 from codepulse.tool import Result
 from test_desktop_model_settings import qapp, window, open_models_page  # noqa: F401
 
 
-def fill(settings):
-    if not settings.connection_button.isChecked():
-        settings.connection_button.click()
-    settings.base_url.setText("https://images.example/v1")
-    settings.model.setText("offline-image-model")
-    settings.api_key.setText("offline-image-key")
+def add_image(page, model="offline-image-model"):
+    page._edit(0)
+    editor = page._editor
+    editor._model_purpose.setCurrentIndex(1)
+    editor._model.setCurrentText(model)
+    editor._add_model()
+    return editor
 
 
-def test_image_settings_are_discoverable_and_browsing_does_not_write(qapp, window):
+def test_browsing_unified_models_does_not_write_or_show_separate_image_form(qapp, window):
     path = project_config_path(window.project)
     before = path.read_bytes(), path.stat().st_mtime_ns
-    dialog, _ = open_models_page(window)
-    settings = window._settings_builder._image_generation_settings
-    assert settings.controls.isHidden()
-    assert settings.findChild(QWidget, "imageGenerationEnabled") is None
-    assert settings.findChild(QWidget, "imageGenerationSize") is None
-    assert settings.findChild(QWidget, "imageGenerationQuality") is None
-    assert settings.findChild(QWidget, "imageGenerationTimeout") is None
-    search = dialog.findChild(QLineEdit, "settingsSearch")
-    search.setText("生图")
+    dialog, page = open_models_page(window)
+    assert dialog.findChild(QWidget, "imageServiceConnection") is None
+    assert dialog.findChild(QWidget, "imageGenerationApiKey") is None
+    dialog.findChild(QLineEdit, "settingsSearch").setText("生图")
     qapp.processEvents()
     assert dialog.findChild(QListWidget, "settingsCategories").currentRow() == 1
-    assert settings.isVisible()
+    assert page.image_combo.isHidden()
     dialog.reject()
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
 
 
-def test_image_settings_autosave_enable_tool_and_keep_chat_provider(qapp, window):
-    window._apply_settings(replace(window.preferences, enabled_tools=("read_file", "write_file")))
+def test_image_model_reuses_connection_and_stays_out_of_chat_picker(qapp, window):
+    window._apply_settings(replace(window.preferences, enabled_tools=("read", "write")))
     dialog, page = open_models_page(window)
-    settings = window._settings_builder._image_generation_settings
-    before = read_mapping(settings.path)
-    fill(settings)
-    QTest.qWait(650)
-    actual = load_image_config(settings.path)
+    before = read_mapping(page.config_path())
+    add_image(page)
+    actual = load_image_config(page.config_path())
     assert actual.configured and actual.model == "offline-image-model"
-    assert "enabled" not in read_mapping(settings.path)["image_generation"]
-    assert "generate_image" in window.preferences.enabled_tools and "generate_image" in window.enabled_tools
-    data = read_mapping(settings.path)
-    assert data["providers"] == before["providers"] and data["mcp_servers"] == before["mcp_servers"]
-    assert page.source_version() == config_version(settings.path)
-    assert "已自动保存" in settings.status.text()
+    assert actual.api_key == window.providers[0].api_key == "sk-test"
+    assert actual.base_url == window.providers[0].base_url
+    assert "generate_image" in window.preferences.enabled_tools
+    assert window.provider_menu.count() == page.active_combo.count() == 1
     assert window.providers[0].model == "deepseek-chat"
+    assert len(load(page.config_path()).image_providers) == 1
+    data = read_mapping(page.config_path())
+    assert data["mcp_servers"] == before["mcp_servers"]
+    assert set(data["image_generation"]) == {"provider"}
+    assert page.source_version() == config_version(page.config_path())
     dialog.reject()
 
 
-def test_chat_and_image_autosave_can_alternate_without_conflict(qapp, window):
+def test_connection_changes_update_chat_and_image_together(qapp, window):
     _, page = open_models_page(window)
-    settings = window._settings_builder._image_generation_settings
-    fill(settings)
-    assert settings.flush_pending()
-    page._edit(0)
-    page._editor._api_key.setText("changed-chat-key")
-    page._editor._api_key.editingFinished.emit()
-    assert load(settings.path).providers[0].api_key == "changed-chat-key"
-    settings.model.setText("second-image-model")
-    assert settings.flush_pending()
-    page._editor._api_key.setText("second-chat-key")
-    page._editor._api_key.editingFinished.emit()
-    data = read_mapping(settings.path)
-    assert data["providers"][0]["api_key"] == "second-chat-key"
-    assert data["image_generation"]["model"] == "second-image-model"
-    assert data["image_generation"]["api_key"] == "offline-image-key"
+    editor = add_image(page)
+    editor._api_key.setText("changed-shared-key")
+    editor._api_key.editingFinished.emit()
+    actual = load(page.config_path())
+    assert actual.providers[0].api_key == actual.image_providers[0].api_key == "changed-shared-key"
+    assert load_image_config(page.config_path()).api_key == "changed-shared-key"
 
 
-def test_closing_settings_flushes_pending_image_fields(qapp, window):
-    dialog, _ = open_models_page(window)
-    settings = window._settings_builder._image_generation_settings
-    fill(settings)
+def test_closing_settings_flushes_pending_shared_connection(qapp, window):
+    dialog, page = open_models_page(window)
+    editor = add_image(page)
+    editor._api_key.setText("closing-key")
     dialog.reject()
-    assert load_image_config(settings.path).model == "offline-image-model"
+    assert load_image_config(page.config_path()).api_key == "closing-key"
 
 
-def test_invalid_image_draft_keeps_inputs_and_disk(qapp, window):
-    dialog, _ = open_models_page(window)
-    settings = window._settings_builder._image_generation_settings
-    before = settings.path.read_bytes()
-    fill(settings)
-    settings.base_url.setText("invalid-url")
-    assert settings.flush_pending() is False
-    assert settings.path.read_bytes() == before
-    assert settings.model.text() == "offline-image-model"
-    assert "尚未保存" in settings.status.text()
-    settings.base_url.setText("https://images.example/v1")
-    assert settings.flush_pending() is True
+def test_invalid_draft_keeps_fields_and_working_configuration(qapp, window):
+    dialog, page = open_models_page(window)
+    editor = add_image(page)
+    before = page.config_path().read_bytes()
+    editor._base_url.setText("invalid-url")
+    assert editor.flush_pending() is False
+    assert page.config_path().read_bytes() == before
+    assert editor._base_url.text() == "invalid-url"
+    editor._base_url.setText("https://images.example/v1")
+    assert editor.flush_pending() is True
     dialog.reject()
 
 
-def test_external_image_deletion_is_detected_and_preserved(qapp, tmp_path):
-    path = tmp_path / "config.yaml"
-    config = ImageGenerationConfig(model="image-model", api_key="offline-key")
-    save_image_config(path, config)
-    saved = []
-    settings = ImageGenerationSettings(path, on_saved=lambda *args: saved.append(args))
-    path.write_text(yaml.safe_dump({"providers": []}), encoding="utf-8")
-    settings.model.setText("new-image-model")
-    assert settings.flush_pending() is False
-    assert "其他窗口" in settings.status.text() and not saved
-    assert "image_generation" not in read_mapping(path)
-    settings.deleteLater()
-
-
-def test_connection_edits_preserve_existing_rendering_defaults(qapp, tmp_path):
-    path = tmp_path / "config.yaml"
-    config = ImageGenerationConfig(model="image-model", api_key="offline-key",
-                                  size="1536x1024", quality="high", timeout=300)
-    save_image_config(path, config)
-    settings = ImageGenerationSettings(path, on_saved=lambda *args: None)
-    settings.model.setText("new-image-model")
-    assert settings.flush_pending()
+def test_legacy_connection_migrates_only_after_edit_and_preserves_defaults(qapp, window):
+    path = project_config_path(window.project)
+    save_image_config(path, ImageGenerationConfig(model="legacy-image", api_key="offline-key",
+                                                size="1536x1024", quality="high", timeout=300))
+    before = path.read_bytes()
+    dialog, page = open_models_page(window)
+    assert [cfg.model for cfg in page.providers()] == ["deepseek-chat", "legacy-image"]
+    assert path.read_bytes() == before and not page.providers_changed()
+    page._edit(1)
+    page._editor._display_name.setText("我的图片模型")
+    assert page.flush_pending()
     actual = load_image_config(path)
-    assert (actual.size, actual.quality, actual.timeout) == ("1536x1024", "high", 300)
-    settings.deleteLater()
+    assert (actual.model, actual.api_key, actual.size, actual.quality, actual.timeout) == (
+        "legacy-image", "offline-key", "1536x1024", "high", 300)
+    assert set(read_mapping(path)["image_generation"]) == {"provider", "size", "quality", "timeout"}
+    dialog.reject()
 
 
-def test_partial_connection_autosaves_without_enabling_or_contacting_service(qapp, tmp_path):
-    path = tmp_path / "config.yaml"
-    saved = []
-    settings = ImageGenerationSettings(path, on_saved=lambda *args: saved.append(args))
-    settings.model.setText("image-model")
-    assert settings.flush_pending()
-    assert not load_image_config(path).configured
-    assert saved[-1][-1] is False
-    settings.api_key.setText("offline-key")
-    assert settings.flush_pending()
-    assert load_image_config(path).configured and saved[-1][-1] is True
-    settings.deleteLater()
+def test_multiple_image_models_default_switch_survives_reopening(qapp, window):
+    dialog, page = open_models_page(window)
+    editor = add_image(page, "image-one")
+    editor._model.setCurrentText("image-two")
+    editor._add_model()
+    assert page.image_combo.count() == 2
+    page.image_combo.setCurrentIndex(1)
+    assert load_image_config(page.config_path()).model == "image-two"
+    assert window.provider_index == 0
+    dialog.reject()
+    _, reopened = open_models_page(window)
+    assert reopened.image_combo.currentText().endswith("image-two")
+    assert reopened.active_combo.count() == 1
 
 
-def test_image_save_does_not_acknowledge_external_provider_changes(qapp, window):
+def test_inherited_legacy_defaults_are_copied_without_changing_global_file(qapp, window):
+    path = window.user_config_path
+    save_image_config(path, ImageGenerationConfig(model="inherited-image", api_key="inherited-key",
+                                                size="1536x1024", quality="high", timeout=300))
+    before = path.read_bytes()
     _, page = open_models_page(window)
-    settings = window._settings_builder._image_generation_settings
-    original_version = page.source_version()
-    data = read_mapping(settings.path)
-    data["providers"][0]["api_key"] = "external-chat-change"
-    settings.path.write_text(yaml.safe_dump(data), encoding="utf-8")
-    fill(settings)
-    assert settings.flush_pending()
-    assert page.source_version() == original_version
-    assert read_mapping(settings.path)["providers"][0]["api_key"] == "external-chat-change"
+    page._edit(1)
+    page._editor._display_name.setText("继承的图片模型")
+    assert page.flush_pending()
+    actual = load_image_config(page.config_path())
+    assert (actual.model, actual.size, actual.quality, actual.timeout) == (
+        "inherited-image", "1536x1024", "high", 300)
+    assert path.read_bytes() == before
+
+
+def test_inherited_unified_image_model_keeps_environment_reference(qapp, window, monkeypatch):
+    from codepulse.config import ProviderConfig, save_providers
+    monkeypatch.setenv("CODEPULSE_INHERITED_IMAGE_KEY", "inherited-expanded-secret")
+    chat = ProviderConfig("global-chat", "openai-compat", "offline", "global-chat")
+    image = replace(chat, name="global-image", model="inherited-image", purpose="image",
+                    api_key="${CODEPULSE_INHERITED_IMAGE_KEY}")
+    save_providers(window.project, [chat, image], config_path=window.user_config_path,
+                   image_provider=image.name)
+    before = window.user_config_path.read_bytes()
+    _, page = open_models_page(window)
+    page._edit(1)
+    page._editor._display_name.setText("继承模型")
+    assert page.flush_pending()
+    text = page.config_path().read_text(encoding="utf-8")
+    assert "${CODEPULSE_INHERITED_IMAGE_KEY}" in text
+    assert "inherited-expanded-secret" not in text
+    assert window.user_config_path.read_bytes() == before
+
+
+def test_inherited_name_collision_keeps_selected_model_and_connections_separate(qapp, window):
+    from codepulse.config import ProviderConfig, save_providers
+    chat = ProviderConfig("global-chat", "openai-compat", "offline", "global-chat")
+    first = replace(chat, name="first-image", model="first-image", purpose="image")
+    selected = replace(chat, name="deepseek", model="selected-image", purpose="image",
+                       base_url="https://images.example/v1", connection_id="deepseek")
+    save_providers(window.project, [chat, first, selected], config_path=window.user_config_path,
+                   image_provider="deepseek")
+    _, page = open_models_page(window)
+    assert page.image_combo.currentText().endswith("selected-image")
+    assert page.image_provider() == "deepseek-image"
+    assert len({cfg.connection_id or cfg.name for cfg in page.providers()}) == 3
+    page._edit(0)
+    page._editor._display_name.setText("本地聊天")
+    assert page.flush_pending()
+    assert load_image_config(page.config_path()).base_url == "https://images.example/v1"
+    assert load_image_config(page.config_path()).model == "selected-image"
+
+
+def test_removing_last_image_model_does_not_fall_back_to_legacy(qapp, window):
+    _, page = open_models_page(window)
+    editor = add_image(page)
+    editor._remove_model("offline-image-model")
+    assert not load_image_config(page.config_path()).configured
+    assert read_mapping(page.config_path())["image_generation"]["provider"] is None
+    assert len(window.providers) == 1 and page.image_combo.count() == 0
+
+
+def test_last_chat_model_cannot_be_converted_to_image(qapp, window):
+    _, page = open_models_page(window)
+    editor = add_image(page)
+    before = page.config_path().read_bytes()
+    editor._change_model_purpose("deepseek-chat", "image")
+    assert "聊天模型" in editor._status.text()
+    assert page.config_path().read_bytes() == before
+    editor._change_model_purpose("deepseek-chat", "chat")
+
+
+def test_external_changes_are_kept_when_image_editor_is_stale(qapp, window):
+    _, page = open_models_page(window)
+    editor = add_image(page)
+    data = read_mapping(page.config_path())
+    data["providers"][0]["api_key"] = "external-chat-key"
+    page.config_path().write_text(yaml.safe_dump(data), encoding="utf-8")
+    editor._api_key.setText("stale-shared-key")
+    assert editor.flush_pending() is False
+    assert read_mapping(page.config_path())["providers"][0]["api_key"] == "external-chat-key"
+    assert load_image_config(page.config_path()).model == "offline-image-model"
 
 
 def test_success_opens_real_generated_image_in_right_workspace(qapp, window):
     window._apply_settings(replace(window.preferences, auto_expand_artifacts=True))
     path = window.project / "hero.png"
-    image = Image.new("RGB", (32, 24), "blue")
-    image.save(path)
+    Image.new("RGB", (32, 24), "blue").save(path)
     workspace = window.file_workspace
     assert workspace.isHidden()
     failed = ToolEvent("image", "generate_image", {"path": "hero.png"}, Phase.END,

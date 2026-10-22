@@ -25,7 +25,7 @@ class WriteProvider:
     async def stream(self, conversation, system="", tools=None):
         self.requests += 1
         if self.requests == 1:
-            yield ToolCallComplete("write", "write_file", {"path": "file", "content": "[red]plain text[/red]"})
+            yield ToolCallComplete("write", "write", {"path": "file", "content": "[red]plain text[/red]"})
             yield StreamEnd(stop_reason="tool_calls")
         else:
             yield TextDelta("finished")
@@ -150,7 +150,7 @@ def test_outside_path_prompt_marks_and_denies_without_trace(monkeypatch, tmp_pat
         async def stream(self, conversation, system="", tools=None):
             self.requests += 1
             if self.requests == 1:
-                yield ToolCallComplete("g", "glob", {"pattern": "*", "path": str(tmp_path.parent / "elsewhere")})
+                yield ToolCallComplete("g", "find", {"pattern": "*", "path": str(tmp_path.parent / "elsewhere")})
                 yield StreamEnd(stop_reason="tool_calls")
             else:
                 yield TextDelta("finished")

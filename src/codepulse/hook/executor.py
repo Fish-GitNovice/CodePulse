@@ -164,10 +164,7 @@ class Executor:
         if action.type == ACTION_HTTP and action.http is not None:
             return await self._run_http(action.http, rule.timeout, payload, blocking, rule.reject)
         if action.type == ACTION_SUBAGENT and action.subagent is not None:
-            # 子 Agent 运行时尚未接入；这里只打一行固定格式的占位日志，
-            # 让用户能提前写好配置，也让后续实现可以直接文本搜索替换。
-            print(f"[hook subagent] not yet implemented, skipped: {action.subagent.agent_name}", file=sys.stderr)
-            return ExecutionResult()
+            return ExecutionResult(error=f"subagent Hook 尚未实现，未执行审查：{action.subagent.agent_name}")
         return ExecutionResult(error=f"unsupported action type {action.type!r}")
 
     async def _run_shell(self, command: str, timeout: float, payload: Payload, blocking: bool, reject: bool) -> ExecutionResult:

@@ -303,7 +303,7 @@ def test_font_only_save_preserves_a_newer_theme_and_all_unchanged_preferences(se
 
 def test_selective_runtime_save_preserves_other_runtime_and_appearance_values(settings, tmp_path):
     committed = replace(Preferences(), theme="dark", provider_index=1,
-                        capability_mode="thorough", enabled_tools=("read_file",),
+                        capability_mode="thorough", enabled_tools=("read",),
                         glass_opacity=26, show_usage=False)
     panels.save_window_preferences(tmp_path, committed, settings=settings)
     settings.writes.clear()

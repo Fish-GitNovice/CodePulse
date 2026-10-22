@@ -150,12 +150,14 @@ def draw_paper(
     """一块纸面：实色填充 + 1px 发丝边，不叠渐变、不叠高光。"""
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    area = QRectF(rect).adjusted(.5, .5, -.5, -.5)
+    inset = border_width / (2 * painter.device().devicePixelRatioF())
+    area = QRectF(rect).adjusted(inset, inset, -inset, -inset)
     path = paper_path(area, radius)
     if fill is not None:
         painter.fillPath(path, QColor(fill) if isinstance(fill, str) else fill)
     if border is not None:
         pen = QPen(QColor(border) if isinstance(border, str) else border, border_width)
+        pen.setCosmetic(True)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -166,6 +168,7 @@ def draw_paper(
 
 def draw_hairline(painter: QPainter, x1: float, y: float, x2: float, *, color: str | None = None) -> None:
     pen = QPen(QColor(color or theme.token("hairline")), 1)
+    pen.setCosmetic(True)
     pen.setCapStyle(Qt.PenCapStyle.FlatCap)
     painter.save()
     painter.setPen(pen)

@@ -10,10 +10,10 @@ r"""规则加载：扫描两层 YAML、逐条校验、编译匹配器、合并�
     if:
       all_of:
         - field: tool_name
-          match: {type: exact, value: write_file}
+          match: {type: exact, value: write}
 
     # 简洁串写法
-    if: 'tool == "WriteFile" && args.path =~ /\.py$/'
+    if: 'tool == "write" && args.path =~ /\.py$/'
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from yaml.events import CollectionEndEvent, CollectionStartEvent
 
 from ..permission.matcher import ExactMatcher, GlobMatcher, Matcher, NotMatcher, RegexMatcher
 from .engine import Engine
@@ -118,8 +119,23 @@ def _warn(message: str) -> None:
 
 def _load_file(path: Path, seen: set[str]) -> list[Rule]:
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, yaml.YAMLError, RecursionError) as exc:
+        with path.open("rb") as source:
+            raw = source.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            raise ValueError("Hook 配置超过 1 MiB 上限")
+        text = raw.decode("utf-8")
+        # The event parser uses an explicit stack. Bound nesting before the
+        # recursive composer can exhaust Python's stack (including finalizers).
+        depth = 0
+        for count, event in enumerate(yaml.parse(text), 1):
+            if isinstance(event, CollectionStartEvent):
+                depth += 1
+            elif isinstance(event, CollectionEndEvent):
+                depth -= 1
+            if depth > 64 or count > 100000:
+                raise ValueError("Hook YAML 嵌套或节点数量超过安全上限")
+        data = yaml.safe_load(text)
+    except (OSError, UnicodeError, yaml.YAMLError, RecursionError, ValueError) as exc:
         _warn(f"{path}: 无法解析，已跳过：{exc}")
         return []
     if data is None:

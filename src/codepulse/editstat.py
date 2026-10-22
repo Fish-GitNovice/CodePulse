@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 # 会改动文件的工具；只有它们才有行数增减可谈。
-EDIT_TOOLS = {"write_file", "edit_file"}
+EDIT_TOOLS = {"write", "edit"}
 
 
 def edit_stats(name: str, arguments) -> tuple[int, int]:
@@ -21,7 +21,7 @@ def edit_stats(name: str, arguments) -> tuple[int, int]:
     """
     if name not in EDIT_TOOLS or not isinstance(arguments, dict):
         return 0, 0
-    if name == "edit_file":
+    if name == "edit":
         old = str(arguments.get("old_string") or "")
         new = str(arguments.get("new_string") or "")
     else:

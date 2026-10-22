@@ -139,13 +139,35 @@ class TurnRunner:
     def _submit_worker(self, coro):
         """Run one coroutine on the shared worker loop and wait for it."""
         loop = self.worker_loop()
-        future = asyncio.run_coroutine_threadsafe(coro, loop)
+        finished = concurrent.futures.Future()
         self.loop = loop
-        self.task = future
+        self.task = None
+
+        def done(task):
+            try:
+                finished.set_result(task.result())
+            except BaseException as exc:
+                finished.set_exception(exc)
+
+        def start():
+            try:
+                task = loop.create_task(coro)
+                self.task = task
+                task.add_done_callback(done)
+                requested = getattr(self, "_cancel_requested", None)
+                if requested is not None and requested.is_set():
+                    task.cancel()
+            except BaseException as exc:
+                coro.close()
+                finished.set_exception(exc)
+
+        loop.call_soon_threadsafe(start)
         try:
-            return future.result()
+            # A run_coroutine_threadsafe Future becomes cancelled immediately,
+            # before its coroutine has finished unwinding. Observe the actual
+            # asyncio Task so Finished cannot overtake disk commits/cleanup.
+            return finished.result()
         except (asyncio.CancelledError, concurrent.futures.CancelledError):
-            # The UI cancelled the turn: the coroutine already reported it.
             return None
         finally:
             self.loop = None
@@ -174,6 +196,8 @@ class TurnRunner:
             startup_started = time.perf_counter()
             startup = {}
             try:
+                if controller is not None:
+                    await controller.flush_checkpoints()
                 cancel_requested = getattr(self, "_cancel_requested", None)
                 if cancel_requested is not None and cancel_requested.is_set():
                     raise asyncio.CancelledError

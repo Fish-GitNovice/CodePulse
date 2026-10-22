@@ -224,11 +224,11 @@ def test_agent_executes_search_then_reads_page_then_answers(monkeypatch, tmp_pat
 
 
 def test_legacy_defaults_migrate_once_and_explicit_disable_survives(tmp_path):
-    old = ["read_file", "read_image", "write_file", "edit_file", "bash", "glob", "grep"]
+    old = ["read", "read_image", "write", "edit", "run", "find", "search"]
     migrated = preferences_from_mapping({"enabled_tools": old}, 1)
     assert {"web_search", "web_fetch"} <= set(migrated.enabled_tools)
-    restricted = preferences_from_mapping({"enabled_tools": ["read_file"]}, 1)
-    assert restricted.enabled_tools == ("read_file",)
+    restricted = preferences_from_mapping({"enabled_tools": ["read"]}, 1)
+    assert restricted.enabled_tools == ("read",)
     from dataclasses import replace
     disabled = replace(migrated, enabled_tools=tuple(old))
     target = tmp_path / "settings.yaml"
@@ -280,7 +280,7 @@ def test_desktop_application_preferences_migrate_once_without_reenabling_disable
     from PySide6.QtCore import QSettings
     from codepulse.desktop_panels import _apply_stored_preferences
     settings = QSettings(str(tmp_path / "migration.ini"), QSettings.Format.IniFormat)
-    legacy = ["read_file", "read_image", "write_file", "edit_file", "bash", "glob", "grep"]
+    legacy = ["read", "read_image", "write", "edit", "run", "find", "search"]
     settings.setValue("preferences/enabled_tools", legacy)
     migrated = _apply_stored_preferences(Preferences(), settings, 1)
     assert {"web_search", "web_fetch"} <= set(migrated.enabled_tools)

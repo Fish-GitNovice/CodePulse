@@ -85,7 +85,13 @@ class BaseTool:
             for name, value in args.items():
                 if name not in properties:
                     raise ValueError(f"未知参数：{name}")
-                if not isinstance(value, str):
+                kind = properties[name].get("type", "string")
+                if kind == "integer":
+                    if isinstance(value, bool) or not isinstance(value, int):
+                        raise ValueError(f"{name} 必须是整数")
+                    if value < properties[name].get("minimum", value) or value > properties[name].get("maximum", value):
+                        raise ValueError(f"{name} 超出允许范围")
+                elif not isinstance(value, str):
                     raise ValueError(f"{name} 必须是字符串")
             for name in ("path", "command", "pattern"):
                 if name in args and not args[name].strip():

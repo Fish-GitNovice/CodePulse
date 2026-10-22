@@ -58,10 +58,10 @@ def test_edit_preserves_unexposed_and_per_model_options(qapp, tmp_path):
     assert page.active_index() == 1
     assert first.display_name == '网关'  # Editing did not mutate the original runtime objects.
     page._edit(0)
-    page._editor._timeout.setValue(60)
+    page._editor._context_window.setValue(320000)
     page._editor._accept()
-    assert page.providers()[0].timeout == page.providers()[1].timeout == 60
-    assert page.providers()[1].context_window == 256000
+    assert page.providers()[0].timeout == page.providers()[1].timeout is None
+    assert page.providers()[1].context_window == 320000
     assert page.providers()[1].temperature == .2
 
 
