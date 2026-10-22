@@ -1,0 +1,77 @@
+"""Create one verified local asset through the separately configured image API."""
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import tempfile
+
+from ..config import ConfigError
+from ..image_generation import (ImageGenerationError, encode_image, generate_image,
+                                image_config_path, load_image_config)
+from .base import BaseTool, Result, schema
+
+
+class GenerateImage(BaseTool):
+    name = "generate_image"
+    requires_permission = True
+    timeout = 620
+    description = (
+        "按描述生成一张图片并保存为项目内 PNG/JPEG/WebP 文件，返回实际路径和尺寸。"
+        "可为前端生成封面、配图或插画，随后在代码中引用返回的本地素材路径。"
+        "使用独立配置的生图服务，不要求聊天模型具备生图或视觉能力。"
+        "不会覆盖已有文件；未配置时按错误提示说明，不能假称已生成。"
+    )
+    parameters = schema(["prompt", "path"], prompt="完整的画面描述，包含主体、风格、构图、用途和需要的文字",
+                        path="新图片保存路径，如 public/images/hero.png，必须带 .png/.jpg/.jpeg/.webp 扩展名",
+                        size="可选：服务支持的宽x高，如 1536x1024，或 auto；省略时使用生图设置")
+
+    def __init__(self, cwd, sandbox=None, *, config_path=None):
+        super().__init__(cwd, sandbox)
+        self.config_path = config_path
+        self.user_config = None
+        self.fallback_config = None
+
+    async def _execute(self, args):
+        if not args["prompt"].strip() or len(args["prompt"]) > 32000:
+            return Result("图片描述需要为 1–32000 字符。", True, "invalid_arguments")
+        path = self.path(args["path"])
+        if path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
+            return Result("图片路径需要以 .png、.jpg、.jpeg 或 .webp 结尾。", True, "invalid_arguments")
+        if path.exists():
+            return Result("目标文件已存在，请使用新的图片文件名。", True, "file_exists")
+        try:
+            config = load_image_config(self.config_path or image_config_path(
+                self.cwd, user_config=self.user_config, fallback=self.fallback_config))
+            if not config.configured:
+                return Result("图片生成工具已可用，但尚未接入图片服务。请在设置 → 模型 → 图片服务接入中填写 API 地址、密钥和生图模型，接入后按需自动调用，无需开启功能开关。", True, "image_generation_not_configured")
+            data = await generate_image(config, args["prompt"], size=args.get("size") or None)
+            encoded, width, height = await asyncio.to_thread(encode_image, data, path.suffix.lower())
+            # Recheck the sandbox after the network wait and publish a complete
+            # file exclusively, so another writer's new asset is never replaced.
+            path = self.path(args["path"])
+            await asyncio.to_thread(self._publish, path, encoded)
+        except ConfigError as exc:
+            return Result(str(exc), True, "image_generation_config_error")
+        except ImageGenerationError as exc:
+            return Result(str(exc), True, "image_generation_error")
+        except FileExistsError:
+            return Result("目标文件已存在，请使用新的图片文件名。", True, "file_exists")
+        return Result(json.dumps({"status": "ok", "path": str(path), "width": width, "height": height,
+                                  "bytes": len(encoded), "model": config.model,
+                                  "message": "图片已保存。请在前端代码中引用此素材，按项目目录结构确定浏览器路径。"}, ensure_ascii=False))
+
+    @staticmethod
+    def _publish(path: Path, data: bytes):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=".codepulse-image-", dir=path.parent)
+        import os
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            # An atomic hard link fails if the destination appeared in flight.
+            os.link(temporary, path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)

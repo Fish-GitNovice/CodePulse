@@ -17,6 +17,9 @@ PTL_DROP_RATIO = 0.2
 # 停掉整个会话的自动压缩。
 SUMMARY_MAX_RETRIES = 2
 SUMMARY_RETRY_MAX_DELAY = 8.0
+# One deadline covers streaming, transient retries and input reductions together.
+SUMMARY_TIMEOUT = 60.0
+SUMMARY_MAX_REDUCTIONS = 6
 # 摘要输出预算的下限：小窗口模型按窗口 1/4 收窄后仍不低于这个值。
 SUMMARY_MIN_OUTPUT = 1024
 CHARS_PER_TOKEN = 3.5

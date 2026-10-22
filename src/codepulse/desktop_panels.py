@@ -42,7 +42,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .compact.const import AUTO_SAFETY_MARGIN, SUMMARY_OUTPUT_RESERVE
+from .compact.budget import compaction_threshold
 from .config import effective_config_path
 from .desktop_tools import BUILTIN_TOOLS, tool_label
 from . import desktop_theme as theme
@@ -102,8 +102,6 @@ def row_label(text: str, *, muted: bool = False, wrap: bool = False, size: int =
 
 
 def mini_button(text: str, callback, *, width: int | None = None):
-    from PySide6.QtWidgets import QPushButton
-
     button = QPushButton(text)
     button.setCursor(Qt.CursorShape.PointingHandCursor)
     button.setFixedHeight(26)
@@ -119,12 +117,6 @@ def mini_button(text: str, callback, *, width: int | None = None):
     )
     button.clicked.connect(callback)
     return button
-
-
-def compaction_threshold(window_tokens: int) -> int:
-    """Where auto compaction kicks in, same formula the agent uses."""
-    window_tokens = max(1, int(window_tokens))
-    return max(window_tokens // 2, window_tokens - SUMMARY_OUTPUT_RESERVE - AUTO_SAFETY_MARGIN)
 
 
 class ContextPopup(QWidget):
@@ -448,6 +440,9 @@ class SettingsPage(QDialog):
         self.done(QDialog.DialogCode.Accepted)
 
     def done(self, result):
+        flush = getattr(self, "flush_pending_edits", None)
+        if flush is not None and flush() is False:
+            return
         if result == QDialog.DialogCode.Accepted:
             commit = getattr(self, "commit_preferences", None)
             if commit is not None and not commit():
@@ -768,6 +763,8 @@ def _preference_key(name: str) -> str:
 
 
 THEME_COMMIT_KEY = "preferences/theme_committed"
+# 轮次上限默认值的迁移记账本（与 network_tools_version 同一套"只迁一次"思路）。
+ITERATIONS_DEFAULT_KEY = "preferences/iterations_default"
 
 
 def committed_theme(settings):
@@ -910,6 +907,22 @@ def _stored_value_matches(raw, value) -> bool:
     return raw == value
 
 
+def _migrate_default_iterations(settings, value: int) -> int:
+    """把「从没改过」的旧默认轮次上限抬到新默认值。
+
+    旧默认 25 轮写不完一个项目：模型会在任务半路被截断。老用户的配置里存着
+    25，光改代码里的默认值救不到他们——必须把已存的那份也抬上去。标记位保证
+    只迁一次：之后用户自己把上限调回 25 照样生效，不会被反复覆盖。
+    """
+    from .preferences import LEGACY_DEFAULT_ITERATIONS
+
+    if value != LEGACY_DEFAULT_ITERATIONS:
+        return value
+    if _normalise_stored(settings.value(ITERATIONS_DEFAULT_KEY, 0), 0) >= 1:
+        return value
+    return Preferences().max_iterations
+
+
 def _apply_stored_preferences(preferences: Preferences, settings, provider_count: int,
                               *, persist: bool = True, seed: bool = True) -> Preferences:
     """偏好跟着应用走，不跟着项目 / 会话走。
@@ -963,6 +976,7 @@ def _apply_stored_preferences(preferences: Preferences, settings, provider_count
                 settings.value(_preference_key("network_tools_version"), 0),
              name: normalised}, provider_count, fallback=base)
         values[name] = getattr(candidate, name)
+    values["max_iterations"] = _migrate_default_iterations(settings, values["max_iterations"])
     applied = replace(preferences, **values)
     migration_fields = tuple(
         name for name in PREFERENCE_FIELDS if
@@ -983,4 +997,12 @@ def _apply_stored_preferences(preferences: Preferences, settings, provider_count
 
             logging.getLogger(__name__).warning(
                 "应用设置只读，保留已读取的主题与偏好，未能保存规范化配置", exc_info=True)
+    if persist and not settings.contains(ITERATIONS_DEFAULT_KEY):
+        # 记下"默认轮次已经迁移过"。写不进去不算错误：下次启动再写一遍即可，
+        # 迁移本身是幂等的（值已经不是旧默认值时不会再动）。
+        try:
+            settings.setValue(ITERATIONS_DEFAULT_KEY, 1)
+            _sync_settings(settings)
+        except OSError:
+            pass
     return applied

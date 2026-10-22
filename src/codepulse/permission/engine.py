@@ -12,7 +12,7 @@ from .rule import RuleSet, normalize_tool
 from .sandbox import PathSandbox
 
 READ_TOOLS = {"read_file", "read_image", "glob", "grep", "load_skill"}
-WRITE_TOOLS = {"write_file", "edit_file"}
+WRITE_TOOLS = {"write_file", "edit_file", "generate_image"}
 COMMAND_TOOLS = {"bash"}
 NETWORK_TOOLS = {"web_search", "web_fetch", "get_weather"}
 SKILL_TOOLS = {"load_skill", "install_skill"}
@@ -151,11 +151,11 @@ class PermissionEngine:
             if dynamic:
                 return PermissionDecision("ask", "Skill 专属工具可能产生副作用，需要确认", "skill_confirmation")
             return PermissionDecision("ask", "委派子 Agent / 操作后台任务会启动独立上下文，需要确认", "agent_confirmation")
-        required = {"bash": ("command",), "read_file": ("path",), "read_image": ("path",), "write_file": ("path", "content"), "edit_file": ("path", "old_string", "new_string"), "glob": ("pattern",), "grep": ("pattern",), "load_skill": ("name",), "install_skill": ("source",)}[tool]
+        required = {"bash": ("command",), "read_file": ("path",), "read_image": ("path",), "generate_image": ("prompt", "path"), "write_file": ("path", "content"), "edit_file": ("path", "old_string", "new_string"), "glob": ("pattern",), "grep": ("pattern",), "load_skill": ("name",), "install_skill": ("source",)}[tool]
         for key in required:
             if not isinstance(args.get(key), str) or (key not in {"content", "new_string"} and not args[key].strip()):
                 return PermissionDecision("deny", f"参数 {key} 必须为有效字符串", "invalid_arguments")
-        optional = {"path", "glob"} if tool == "grep" else {"path"} if tool == "glob" else set()
+        optional = {"path", "glob"} if tool == "grep" else {"path"} if tool == "glob" else {"size"} if tool == "generate_image" else set()
         for key, item in args.items():
             if key not in set(required) | optional or not isinstance(item, str):
                 return PermissionDecision("deny", f"无效或未知参数：{key}", "invalid_arguments")
@@ -177,13 +177,13 @@ class PermissionEngine:
             if effect == "deny":
                 return PermissionDecision(effect, reason, "rule")
 
-        if tool in WRITE_TOOLS and self.mode == "plan" and self._plan_file(str(args.get("path", ""))):
+        if tool in {"write_file", "edit_file"} and self.mode == "plan" and self._plan_file(str(args.get("path", ""))):
             return PermissionDecision("allow", "规划文件例外", "plan_file")
         if self.mode == "plan" and tool not in READ_TOOLS:
             return PermissionDecision("deny", "规划模式只允许读取项目和写入 .codepulse/plans 规划文件", "plan_mode_blocked")
         # glob/grep 的规则和会话放行只约束模式，不约束搜索路径；项目外路径要单独确认。
         # read/write/edit 的规则按具体路径授权，可以放行项目外目标。
-        path_scoped = tool in {"read_file", "read_image", "write_file", "edit_file"} and (rule is not None or (tool, value) in self._session_allows)
+        path_scoped = tool in {"read_file", "read_image", *WRITE_TOOLS} and (rule is not None or (tool, value) in self._session_allows)
         if outside and self.mode != "bypassPermissions" and not path_scoped:
             return PermissionDecision(
                 "ask",

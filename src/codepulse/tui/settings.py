@@ -135,7 +135,7 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
         provider_index: int,
         show_usage: bool,
         theme: str = "system",
-        max_iterations: int = 25,
+        max_iterations: int = 200,
         show_elapsed: bool = True,
         enabled_tools: tuple[str, ...] = (),
         permission_mode: str = "default",
@@ -153,6 +153,13 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
         self._permission_mode = permission_mode
         self._show_thinking = show_thinking
         self._stream_animation = stream_animation
+
+    def _round_choices(self) -> tuple[int, ...]:
+        """轮次上限的候选档位；当前值不在档位里时也要能显示（否则 Select 报错）。"""
+        choices = (10, 25, 50, 100, 200, 500, 1000)
+        if self._max_iterations in choices:
+            return choices
+        return tuple(sorted({*choices, max(1, self._max_iterations)}))
 
     def compose(self) -> ComposeResult:
         with Vertical(id="settings-shell"):
@@ -198,7 +205,7 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
                                     yield Static("Agent 循环上限", classes="setting-label")
                                     yield Static("限制工具调用循环，不限制普通回复长度。", classes="setting-note")
                                 yield Select(
-                                    [(f"{value} 轮", value) for value in (10, 25, 50, 75, 100)],
+                                    [(f"{value} 轮", value) for value in self._round_choices()],
                                     value=self._max_iterations,
                                     allow_blank=False,
                                     id="max-iterations",

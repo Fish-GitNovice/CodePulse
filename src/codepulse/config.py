@@ -52,7 +52,7 @@ class ProviderConfig:
     api_key: str                                # 认证密钥
     model: str                                  # 模型名，状态栏右侧显示
     base_url: str | None = None                 # 自定义端点（中转站）；None 用 SDK 默认
-    thinking: bool = False                      # 扩展思考：anthropic 走思考预算，openai 请求推理摘要
+    thinking: bool | None = None                # None 使用模型默认；True 开启；False 明确关闭
     max_output_tokens: int = 4096               # 单轮生成预算
     context_window: int | None = None           # 显式上下文窗口；None 走 validator 探测
 
@@ -61,8 +61,8 @@ class ProviderConfig:
     provider: str = ""
     # 已解析的能力集合（显式 > 目录预设 > 协议默认），见 provider_catalog。
     capabilities: frozenset[str] = field(default_factory=frozenset)
-    temperature: float | None = None            # 采样温度；None 用服务端默认
-    top_p: float | None = None                  # 核采样；None 用服务端默认
+    temperature: float | None = None            # 采样温度；None 用模型接口默认
+    top_p: float | None = None                  # 核采样；None 用模型接口默认
     timeout: float | None = None                # 单次请求超时（秒）；None 用 SDK 默认
     max_retries: int | None = None              # SDK 层重试次数；None 用 SDK 默认
     headers: dict[str, str] = field(default_factory=dict)   # 附加请求头（支持 ${ENV}）
@@ -72,6 +72,8 @@ class ProviderConfig:
     # Optional UI grouping; each model still has an independent runtime config.
     connection_id: str = ""
     display_name: str = ""
+    # Explicit opt-in for endpoints supporting constrained function arguments.
+    strict_tools: bool = False
 
     def supports(self, capability: str) -> bool:
         """该 provider 是否声明了某项能力（vision / tool_use / thinking …）。"""
@@ -127,13 +129,16 @@ _PROTOCOLS = ("anthropic", "openai", "openai-compat")
 _ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
-def _expand_api_key(value: object, index: int) -> str:
+def _expand_api_key(value: object, index: int, *, warn_plaintext: bool = True) -> str:
     """解析 api_key 中的 ${ENV_VAR}，并拒绝未解析的变量。
 
     三个细节：
     - fullmatch：整串必须恰好是一个 ${VAR}，防止 "sk-abc${X}" 这类混写漏检；
     - 解析不到就报错而不是静默用空 key——401 报错比"莫名其妙没权限"好查得多；
     - 非 ${VAR} 形式退回 expandvars，兼容写死 key 或 $VAR 风格的配置。
+
+    ``warn_plaintext=False`` 给不校验 key 的本地/自托管端点用：那里填的是
+    ``"local"`` 占位串，不是密钥，按明文密钥告警只会每启动一次吓人一次。
     """
     raw = str(value).strip()
     match = _ENV_VAR_PATTERN.fullmatch(raw)
@@ -145,7 +150,7 @@ def _expand_api_key(value: object, index: int) -> str:
                 f"providers[{index}].api_key 引用的环境变量 {env_name} 未设置"
             )
         return resolved
-    if "$" not in raw:
+    if warn_plaintext and "$" not in raw:
         # 明文 key 落盘即风险：配置文件会被备份/同步，同机其他账户也可能可读。
         # 保持兼容（不报错），但明确提示迁移到环境变量引用。
         print(
@@ -175,7 +180,7 @@ def _expand_env_refs(value: str, where: str) -> str:
 def _optional_number(
     item: dict, key: str, index: int, *, low: float, high: float, low_exclusive: bool = False
 ) -> float | None:
-    """解析可选浮点字段并做区间校验；未写返回 None（表示"用服务端默认"）。
+    """解析可选浮点字段并做区间校验；未写返回 None（表示"用模型接口默认"）。
 
     ``low_exclusive=True`` 用于 timeout 这类"必须大于 0"的字段：0 秒超时没有意义，
     但写成 ``low=0`` 的闭区间会把它放过去。
@@ -365,7 +370,7 @@ def provider_mapping(cfg: ProviderConfig) -> dict[str, Any]:
 
     三个取舍，目标都是让写出来的配置**和手写的一样干净**：
     - 等于默认值的字段不落盘，否则每个 provider 都会被灌满
-      ``thinking: false`` / ``max_output_tokens: 4096`` 这类噪音；
+      未设置的 thinking / ``max_output_tokens: 4096`` 这类噪音；
     - 用 ``use:`` 引入的 provider，协议 / 端点 / 名字若与目录预设一致就不重复写，
       保持"两行接入"的样子；改过（例如指向中转站）才显式落盘；
     - ``context_window`` / ``max_output_tokens`` 与目录预设推断出的值相同时也不写——
@@ -388,8 +393,8 @@ def provider_mapping(cfg: ProviderConfig) -> dict[str, Any]:
         data["connection_id"] = cfg.connection_id
     if cfg.display_name:
         data["display_name"] = cfg.display_name
-    if cfg.thinking:
-        data["thinking"] = True
+    if cfg.thinking is not None:
+        data["thinking"] = cfg.thinking
     derived_output = model_preset.max_output_tokens if model_preset is not None else None
     if cfg.max_output_tokens != 4096 and cfg.max_output_tokens != derived_output:
         data["max_output_tokens"] = cfg.max_output_tokens
@@ -410,6 +415,8 @@ def provider_mapping(cfg: ProviderConfig) -> dict[str, Any]:
         data["headers"] = dict(cfg.headers)
     if cfg.params:
         data["params"] = dict(cfg.params)
+    if cfg.strict_tools:
+        data["strict_tools"] = True
     return data
 
 
@@ -548,6 +555,7 @@ def _config_from_mapping(data) -> Config:
         # ⑤ api_key：显式 → 预设声明的环境变量 → 本地端点占位串。
         raw_key = item.get("api_key")
         key_from_preset = False
+        key_is_placeholder = False
         if raw_key is None or not str(raw_key).strip():
             if preset is None:
                 raise ConfigError(f"providers[{i}].api_key 不能为空")
@@ -556,8 +564,9 @@ def _config_from_mapping(data) -> Config:
                 key_from_preset = True
             else:
                 raw_key = "local"  # Ollama 一类不校验 key，但 SDK 要求非空
+                key_is_placeholder = True
         try:
-            api_key = _expand_api_key(raw_key, i)
+            api_key = _expand_api_key(raw_key, i, warn_plaintext=not key_is_placeholder)
         except ConfigError as exc:
             if key_from_preset:
                 raise ConfigError(
@@ -622,15 +631,20 @@ def _config_from_mapping(data) -> Config:
             raise ConfigError(f"providers[{i}].{exc}") from exc
 
         # ⑨ thinking：协议不支持时降级并告警，而不是把无效参数发给 API 等它报错。
-        thinking = bool(item.get("thinking", False))
+        thinking = item.get("thinking")
+        if thinking is not None and not isinstance(thinking, bool):
+            raise ConfigError(f"providers[{i}].thinking 必须是 true、false 或 null")
         if thinking and CAP_THINKING not in capabilities:
             print(
                 f"[config] warning: providers[{i}].thinking 已忽略——"
                 f"协议 {protocol} 的能力声明里没有 thinking",
                 file=sys.stderr,
             )
-            thinking = False
+            thinking = None
 
+        strict_tools = item.get("strict_tools", False)
+        if not isinstance(strict_tools, bool):
+            raise ConfigError(f"providers[{i}].strict_tools 必须是 true 或 false")
         providers.append(
             ProviderConfig(
                 name=str(raw_name),
@@ -652,6 +666,7 @@ def _config_from_mapping(data) -> Config:
                 capabilities_explicit=raw_capabilities is not None,
                 connection_id=str(item.get("connection_id", "") or "").strip(),
                 display_name=str(item.get("display_name", "") or "").strip(),
+                strict_tools=strict_tools,
             )
         )
     background = data.get("enableSubAgentBackground")

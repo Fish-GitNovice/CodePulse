@@ -16,6 +16,7 @@ import asyncio
 from dataclasses import replace
 
 from ..config import ProviderConfig
+from ..reasoning import can_disable_thinking, reasoning_options
 from . import Message, Request, StreamEnd, System, new_provider
 from .errors import (
     AuthenticationError,
@@ -53,7 +54,9 @@ def probe_provider(
     阻塞式接口：界面把它放进工作线程里调，避免卡住事件循环。
     所有失败都转成一句人话，绝不把 SDK 异常抛给界面。
     """
-    probe_cfg = replace(cfg, thinking=False, max_output_tokens=_PROBE_OUTPUT_TOKENS)
+    known_switch = bool(reasoning_options(cfg)) or cfg.protocol == 'anthropic'
+    probe_cfg = replace(cfg, thinking=False if known_switch and can_disable_thinking(cfg) else None,
+                        max_output_tokens=_PROBE_OUTPUT_TOKENS)
     try:
         asyncio.run(_probe_async(probe_cfg, timeout))
     except AuthenticationError as exc:

@@ -33,7 +33,7 @@ providers:
     first, second = cfg.providers
     assert first.protocol == "openai"
     assert first.base_url == "https://example.com/v1"
-    assert first.thinking is False
+    assert first.thinking is None
     assert second.protocol == "anthropic"
     assert second.thinking is True
 
@@ -213,7 +213,7 @@ def test_load_effective_error_names_both_candidate_paths(tmp_path):
 def test_use_shorthand_fills_protocol_base_url_and_key(tmp_path, monkeypatch):
     """`use: deepseek` 一行补齐协议 / 端点 / 环境变量名——这是"接入成本"的核心。"""
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-from-env")
-    f = _write(tmp_path, "providers:\n  - use: deepseek\n    model: deepseek-chat\n")
+    f = _write(tmp_path, "providers:\n  - use: deepseek\n    model: deepseek-flash\n")
 
     p = load(f).providers[0]
 
@@ -237,7 +237,7 @@ def test_use_unknown_lists_available_providers(tmp_path):
 
 def test_use_missing_env_names_the_variable_and_hints(tmp_path, monkeypatch):
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
-    f = _write(tmp_path, "providers:\n  - use: deepseek\n    model: deepseek-chat\n")
+    f = _write(tmp_path, "providers:\n  - use: deepseek\n    model: deepseek-flash\n")
 
     with pytest.raises(ConfigError) as excinfo:
         load(f)
@@ -251,7 +251,7 @@ def test_explicit_fields_override_preset(tmp_path, monkeypatch):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-from-env")
     f = _write(
         tmp_path,
-        "providers:\n  - use: deepseek\n    model: deepseek-chat\n"
+        "providers:\n  - use: deepseek\n    model: deepseek-flash\n"
         "    name: 我的中转\n    base_url: https://relay.example.com/v1\n"
         "    context_window: 32000\n",
     )
@@ -260,14 +260,14 @@ def test_explicit_fields_override_preset(tmp_path, monkeypatch):
 
     assert p.name == "我的中转"
     assert p.base_url == "https://relay.example.com/v1"
-    assert p.context_window == 32_000  # 显式覆盖了预设的 64000
+    assert p.context_window == 32_000  # 显式覆盖了预设的 1000000
 
 
 def test_model_preset_supplies_context_window(tmp_path, monkeypatch):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "k")
-    f = _write(tmp_path, "providers:\n  - use: deepseek\n    model: deepseek-reasoner\n")
+    f = _write(tmp_path, "providers:\n  - use: deepseek\n    model: deepseek-v4-pro\n")
 
-    assert load(f).providers[0].context_window == 64_000
+    assert load(f).providers[0].context_window == 1_000_000
 
 
 def test_capabilities_resolved_from_protocol_and_model(tmp_path):
@@ -321,7 +321,7 @@ def test_thinking_dropped_with_warning_when_protocol_lacks_it(tmp_path, capsys):
 
     p = load(f).providers[0]
 
-    assert p.thinking is False
+    assert p.thinking is None
     assert "thinking 已忽略" in capsys.readouterr().err
 
 
@@ -428,13 +428,14 @@ def test_legacy_config_without_new_fields_still_loads(tmp_path):
 def test_for_model_recomputes_inferred_capabilities(tmp_path, monkeypatch):
     """换到目录里另一个模型，能力要跟着重算——否则上层会以为还能收图。"""
     monkeypatch.setenv("DEEPSEEK_API_KEY", "k")
-    f = _write(tmp_path, "providers:\n  - use: deepseek\n    model: deepseek-reasoner\n")
+    f = _write(tmp_path, "providers:\n  - use: deepseek\n    model: deepseek-v4-pro\n")
     p = load(f).providers[0]
 
-    switched = p.for_model("deepseek-chat")
+    switched = p.for_model("deepseek-flash")
 
-    assert switched.model == "deepseek-chat"
-    assert "json_mode" in switched.capabilities  # deepseek-chat 的模型预设带 json_mode
+    assert switched.model == "deepseek-flash"
+    assert "json_mode" in switched.capabilities  # deepseek-flash 的模型预设带 json_mode
+    assert "vision" in switched.capabilities     # v4-pro 不收图，flash 收
     assert p.capabilities != switched.capabilities
 
 

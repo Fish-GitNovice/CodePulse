@@ -11,14 +11,16 @@ class AskUser:
     description = ('仅当缺失信息阻止下一步且无法从用户原文、上下文或可用只读查询中确定时使用。'
                    '需要说明缺失项及原因；不要因同音、相近拼写或名称相似而制造歧义。'
                    '选项 value 使用对象的准确原名，label 可补充行政区/路径等信息；'
-                   '真正同名对象允许相同 value。调用后本轮暂停等待用户回复；不能用于绕过操作审批。')
+                   '真正同名对象允许相同 value。优先提供3个清晰选项（不足3个真实候选时不要凑数），界面另提供自由说明。'
+                   '用户已给出的语言、项目形式和偏好不再重复询问；常规可逆实现自行决定并继续。'
+                   '调用后等待用户提交选择，再继续原任务；不能用于绕过操作审批。')
     parameters = {
         'type': 'object', 'additionalProperties': False,
         'properties': {
             'question': {'type': 'string', 'description': '给用户的简短问题'},
             'missing_information': {'type': 'string', 'description': '具体缺少哪个必要信息'},
             'reason': {'type': 'string', 'description': '为何会影响下一步，已有上下文/查询为何无法确定'},
-            'options': {'type': 'array', 'maxItems': 8, 'description': '省略或提供2–8个可区分的真实候选，不能重复相同选项', 'items': {
+            'options': {'type': 'array', 'maxItems': 3, 'description': '优先提供3个清晰、可区分的选项；仅有2个真实候选时提供2个，无合理选项时省略。自由说明由界面提供，不占选项。', 'items': {
                 'type': 'object', 'additionalProperties': False,
                 'properties': {'label': {'type': 'string'}, 'value': {'type': 'string'}},
                 'required': ['label', 'value']}},

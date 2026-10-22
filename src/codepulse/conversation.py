@@ -59,6 +59,7 @@ class Conversation:
     #   已删除：留着只会让人以为估算用到了它们。）
     _anchor_input_tokens: int | None = field(default=None, repr=False)
     _anchor_chars: int = field(default=0, repr=False)
+    _anchor_overhead_tokens: int = field(default=0, repr=False)
 
     @classmethod
     def from_messages(cls, messages: list[Message], on_append=None, on_replace=None) -> "Conversation":
@@ -126,6 +127,7 @@ class Conversation:
         *,
         input_includes_cache: bool = False,
         messages: list[Message] | None = None,
+        request_overhead_tokens: int = 0,
     ) -> None:
         """保存上一轮完整 usage，作为下一轮估算锚点。
 
@@ -134,14 +136,20 @@ class Conversation:
         """
         self._anchor_input_tokens = input_tokens + output_tokens + (0 if input_includes_cache else cache_read + cache_creation)
         self._anchor_chars = sum(_message_chars(m) for m in (self.history if messages is None else messages))
+        self._anchor_overhead_tokens = request_overhead_tokens
 
-    def estimate_tokens(self, messages: list[Message] | None = None) -> int:
+    def estimate_tokens(self, messages: list[Message] | None = None, *, overhead_tokens: int | None = None) -> int:
         """按真实 usage 锚点和字符变化估算当前请求的上下文量。"""
         chars = sum(_message_chars(m) for m in (self.history if messages is None else messages))
         if self._anchor_input_tokens is None:
-            return int(chars / 3.5)
-        delta = chars - self._anchor_chars
-        return max(0, self._anchor_input_tokens + int(delta / 3.5))
+            estimate = int(chars / 3.5)
+            previous_overhead = 0
+        else:
+            estimate = self._anchor_input_tokens + int((chars - self._anchor_chars) / 3.5)
+            previous_overhead = self._anchor_overhead_tokens
+        if overhead_tokens is not None:
+            estimate += overhead_tokens - previous_overhead
+        return max(0, estimate)
 
     def _total_chars(self) -> int:
         return sum(_message_chars(m) for m in self.history)
@@ -156,3 +164,4 @@ class Conversation:
         self.history = deepcopy(messages)
         self._anchor_input_tokens = None
         self._anchor_chars = 0
+        self._anchor_overhead_tokens = 0

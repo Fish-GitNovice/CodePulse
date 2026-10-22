@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
+
+from jsonschema import validators
+from jsonschema.exceptions import SchemaError
+from referencing import Registry as SchemaRegistry
 
 from ..permission.sandbox import PathSandbox
 from .base import BaseTool, DEFAULT_BASH_TIMEOUT, DEFAULT_TIMEOUT, MAX_BASH_TIMEOUT, Result, Tool
@@ -12,6 +17,7 @@ from .bash import Bash
 from .ctx import cwd_from_ctx, resolve_path, with_cwd
 from .files import EditFile, ReadFile, WriteFile
 from .images import ReadImage
+from .generate_image import GenerateImage
 from .install_skill import InstallSkillTool
 from .load_skill import LoadSkillTool
 from .search import Glob, Grep
@@ -29,6 +35,7 @@ class Registry:
         self.sandbox = sandbox if sandbox is not None else PathSandbox(self.cwd)
         self._tools: dict[str, Tool] = {}
         self._disabled: set[str] = set()
+        self._validators = {}
 
     def register(self, tool: Tool) -> None:
         if tool.name in self._tools:
@@ -100,15 +107,50 @@ class Registry:
         tool = self._tools.get(name)
         return bool(tool is not None and getattr(tool, "is_system", False))
 
+    def validate_arguments(self, name: str, args: dict[str, Any]) -> Result | None:
+        if not isinstance(args, dict):
+            return Result('工具参数必须是 JSON 对象。', True, 'invalid_arguments')
+        tool = self.get(name)
+        if tool is None:
+            return Result(f"工具未注册或已禁用：{name}", True, "unknown_tool")
+        schema = tool.parameters
+        try:
+            encoded = json.dumps(schema, sort_keys=True)
+            cached = self._validators.get(name)
+            if cached is None or cached[0] != encoded:
+                validator_type = validators.validator_for(schema)
+                validator_type.check_schema(schema)
+                cached = (encoded, validator_type(schema, registry=SchemaRegistry()))
+                self._validators[name] = cached
+            error = next(cached[1].iter_errors(args), None)
+            if error is not None:
+                path = '.'.join(str(part) for part in error.absolute_path) or '<arguments>'
+                return Result(f"参数 {path} 不符合工具 schema（{error.validator}）：{error.message}",
+                              True, 'invalid_arguments')
+        except SchemaError:
+            return Result('工具声明的参数 schema 无效。', True, 'invalid_tool_schema')
+        except Exception:
+            # No remote schema retrieval: unresolved external references are a
+            # tool declaration error, never a reason to fetch arbitrary URLs.
+            return Result('无法验证工具参数 schema 或其引用。', True, 'invalid_tool_schema')
+        return None
+
     async def execute(self, name: str, args: str | dict[str, Any], timeout: float | None = None) -> Result:
         tool = self.get(name)
         if tool is None:
             return Result(f"工具未注册或已禁用：{name}", True, "unknown_tool")
+        try:
+            parsed = json.loads(args or '{}') if isinstance(args, str) else args
+        except (ValueError, TypeError):
+            return Result('工具参数不是有效的 JSON。', True, 'invalid_arguments')
+        error = self.validate_arguments(name, parsed)
+        if error is not None:
+            return error
         # 每个工具可以声明自己的超时：Agent 工具要等子 Agent 跑完（上限 120 秒
         # 才切后台），bash 要跑构建 / 测试这类长命令，30 秒的默认值会把它们误杀。
         limit = timeout if timeout is not None else float(getattr(tool, "timeout", DEFAULT_TIMEOUT))
         try:
-            return await asyncio.wait_for(tool.execute(args), limit)
+            return await asyncio.wait_for(tool.execute(parsed), limit)
         except TimeoutError:
             return Result(f"工具 {name} 执行超过 {limit:g} 秒，已超时", True, "timeout")
         except Exception as exc:
@@ -125,6 +167,7 @@ def new_default_registry(cwd: Path | str | None = None, sandbox: PathSandbox | N
     registry = Registry(root, sandbox)
     for cls in (ReadFile, ReadImage, WriteFile, EditFile):
         registry.register(cls(root, sandbox=registry.sandbox))
+    registry.register(GenerateImage(root, sandbox=registry.sandbox))
     registry.register(Bash(root, sandbox=registry.sandbox, timeout=bash_timeout))
     for cls in (Glob, Grep):
         registry.register(cls(root, sandbox=registry.sandbox))

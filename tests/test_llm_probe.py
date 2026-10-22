@@ -82,14 +82,21 @@ def test_success_even_when_body_is_empty(install):
 def test_probe_narrows_thinking_and_output_budget(install):
     """探测请求必须关掉思考、把输出预算压到 32——不能沿用用户配置。"""
     install["provider"] = FakeProvider(events=[StreamEnd()])
-    probe_provider(make_config(thinking=True, max_output_tokens=4096))
+    probe_provider(make_config(model='deepseek-flash', thinking=True, max_output_tokens=4096))
     cfg = install["cfg"]
     assert cfg.thinking is False
     assert cfg.max_output_tokens == 32
     # 其余字段原样带过去，否则验的就不是用户填的东西了。
-    assert cfg.model == "test-model"
+    assert cfg.model == "deepseek-flash"
     assert cfg.api_key == "sk-test"
     assert cfg.base_url == "https://example.test/v1"
+
+
+def test_probe_does_not_request_unsupported_none_for_mandatory_reasoning_models(install):
+    install['provider'] = FakeProvider(events=[StreamEnd()])
+    ok, _ = probe_provider(make_config(protocol='openai', model='gpt-6.1-sol'))
+    assert ok
+    assert install['cfg'].thinking is None
 
 
 def test_probe_prompt_asks_for_a_two_letter_reply(install):

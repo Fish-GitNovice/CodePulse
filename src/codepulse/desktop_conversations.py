@@ -366,6 +366,8 @@ class DesktopConversationView:
 
     def _activate_page(self, conversation, key, cached=None):
         w = self.window
+        from .desktop_clarification import close_question
+        close_question(w)
         if conversation is self._view_conversation and cached is None:
             return
         self._cancel_earlier_restore()
@@ -606,9 +608,17 @@ class DesktopConversationView:
                 ring = getattr(w, "context_ring", None)
                 if ring is not None:
                     ring.refresh()
-                w.input.setFocus()
+                # A reply can finish while the user edits settings. Preserve
+                # that editor's focus instead of moving it to hidden chat input.
+                if w._settings_dialog is None:
+                    w.input.setFocus()
+                if w._turn_outcome == 'needs_input' and not w._last_error and not w._stopped:
+                    from .desktop_clarification import show_question
+                    w._set_status('等待你补充信息，提交后继续执行')
+                    show_question(w)
                 # 本轮结束后才处理攒下的队员消息：运行中开新轮会把正在跑的回合截断。
-                w._flush_team_messages()
+                if w._turn_outcome != 'needs_input':
+                    w._flush_team_messages()
             if w.busy and not w._last_error:
                 activity = w.transcript.activity()
                 if activity is not None:
@@ -619,7 +629,7 @@ class DesktopConversationView:
         self._sync_reply_timestamp()
         activity = w.transcript.activity()
         if activity is not None:
-            activity.finish(w._last_error, w._stopped)
+            activity.finish(w._last_error, w._stopped, needs_input=w._turn_outcome == 'needs_input')
         if w.transcript.current is not None:
             w.transcript.current.set_generating(False)
             # Once execution is complete, expose the whole answer before the
@@ -1265,6 +1275,8 @@ class DesktopConversationView:
             w._set_chat_title(navigation.title(metadata) if navigation is not None else metadata.title)
             if announce:
                 w._set_status(f"已恢复会话 {session_id}")
+            from .desktop_clarification import show_question
+            show_question(w)
             return True
         # 「最近」是跨项目的：点了一条别的项目的会话，先切到那个项目再打开。
         # `_set_project` 内部会 new_chat()，所以这里不带任何当前状态过去。
@@ -1315,6 +1327,8 @@ class DesktopConversationView:
                 self._restore_cached_scroll(cached)
         finally:
             w.stage.setUpdatesEnabled(updates_enabled)
+        from .desktop_clarification import show_question
+        show_question(w)
         return True
 
     def _history_window_start(self, end, *, record_limit=HISTORY_PAGE_RECORDS):
@@ -1453,6 +1467,7 @@ class DesktopConversationView:
         assistant_visible_chars = 0
         turn_started = None
         turn_ended = None
+        needs_input = False
         earlier_calls = None
 
         def finish_turn():
@@ -1462,13 +1477,14 @@ class DesktopConversationView:
                     if assistant_visible_chars < len(full_body):
                         assistant_row.set_body_preview(full_body)
                 elapsed = max(0, turn_ended-turn_started) if turn_started is not None and turn_ended is not None else 0
-                assistant_row.activity.finish(elapsed_seconds=elapsed)
+                assistant_row.activity.finish(elapsed_seconds=elapsed, needs_input=needs_input)
 
         history = conversation.history
         for index in range(start_index, len(history) if end_index is None else end_index):
             message = history[index]
             if message.role == "user" and (message.content or message.images) and not message.tool_results:
                 finish_turn()
+                needs_input = False
                 assistant_row = None
                 assistant_body_parts = []
                 assistant_visible_chars = 0
@@ -1481,6 +1497,7 @@ class DesktopConversationView:
                     row.set_body_preview(message.content)
                 row.set_images(message.images)
             elif message.role == "assistant":
+                needs_input = message.turn_status == 'needs_input'
                 turn_ended = message.created_at or turn_ended
                 if assistant_row is None:
                     assistant_row = transcript.start_message("assistant", "", created_at=message.created_at,

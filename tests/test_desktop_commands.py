@@ -352,6 +352,36 @@ def test_tasks_command_reports_no_tasks_yet(window):
     assert transcript(window).strip()
 
 
+def test_turns_reuse_http_connection_without_sharing_generation_state(window, monkeypatch):
+    from codepulse import desktop_loop
+    from codepulse.config import ProviderConfig
+    from codepulse.llm import StreamEnd, TextDelta
+    from codepulse.llm.openai_compat_provider import OpenAICompatProvider
+    created = []
+    seen = []
+    def provider_factory(cfg):
+        provider = OpenAICompatProvider(cfg)
+        created.append(provider)
+        async def stream(request):
+            seen.append((provider._client._client, provider._max_output_tokens))
+            yield TextDelta('offline reply')
+            yield StreamEnd()
+        provider.stream = stream
+        return provider
+    monkeypatch.setattr(desktop_loop, 'new_provider', provider_factory)
+    window.providers = [ProviderConfig('offline', 'openai-compat', 'offline-key', 'offline-model')]
+    window.provider_index = 0
+    window.capability_mode = 'fast'
+    window.conversation.add_user('first')
+    window._run_turn()
+    window.capability_mode = 'balanced'
+    window.conversation.add_user('second')
+    window._run_turn()
+    assert len(seen) == 2 and seen[0][0] is seen[1][0]
+    assert created[0] is not created[1]
+    assert seen[0][1] == 1024 and seen[1][1] == 4096
+
+
 def test_subagent_host_needs_a_running_turn(window):
     assert window._subagent_host() is None
     window.live_provider = object()
@@ -387,17 +417,45 @@ def test_preferences_restore_model_and_permission(window):
 
 def test_settings_loader_clamps_bad_values(tmp_path):
     from codepulse import desktop_panels
+    from codepulse.preferences import MAX_ITERATIONS_CEILING
 
     (tmp_path / ".codepulse").mkdir()
     (tmp_path / ".codepulse" / "settings.yaml").write_text(
-        "version: 2\nprovider_index: 99\npermission_mode: nonsense\nmax_iterations: 999\nenabled_tools: [bogus]\n",
+        "version: 2\nprovider_index: 99\npermission_mode: nonsense\nmax_iterations: 99999\nenabled_tools: [bogus]\n",
         encoding="utf-8",
     )
     preferences = desktop_panels.load_window_preferences(tmp_path, 2)
     assert preferences.provider_index == 0
     assert preferences.permission_mode == "default"
-    assert preferences.max_iterations == 100
+    assert preferences.max_iterations == MAX_ITERATIONS_CEILING
     assert preferences.enabled_tools == ()
+
+
+def test_legacy_default_iterations_are_raised_once(tmp_path):
+    """旧配置里存着的 25（旧默认）要抬到新默认值，而且只迁一次。"""
+    from PySide6.QtCore import QSettings
+
+    from codepulse import desktop_panels
+    from codepulse.preferences import LEGACY_DEFAULT_ITERATIONS, Preferences
+
+    settings = QSettings(str(tmp_path / "migrate.ini"), QSettings.Format.IniFormat)
+    settings.setValue("preferences/max_iterations", LEGACY_DEFAULT_ITERATIONS)
+    settings.setValue("preferences/theme", "dark")
+    settings.sync()
+
+    preferences = desktop_panels.load_window_preferences(tmp_path, 1, settings=settings)
+    assert preferences.max_iterations == Preferences().max_iterations
+    # 其它偏好原样保留，迁移只动轮次上限。
+    assert preferences.theme == "dark"
+    # 迁移结果写回存储，并打上"已迁移"标记。
+    assert int(settings.value("preferences/max_iterations")) == Preferences().max_iterations
+    assert settings.contains(desktop_panels.ITERATIONS_DEFAULT_KEY)
+
+    # 用户之后自己把上限调回 25：标记位保证不会再被覆盖。
+    settings.setValue("preferences/max_iterations", LEGACY_DEFAULT_ITERATIONS)
+    settings.sync()
+    again = desktop_panels.load_window_preferences(tmp_path, 1, settings=settings)
+    assert again.max_iterations == LEGACY_DEFAULT_ITERATIONS
 
 
 def test_worker_loop_is_shared_and_survives_a_turn(window):

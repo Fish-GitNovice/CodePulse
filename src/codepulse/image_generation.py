@@ -1,0 +1,209 @@
+"""Independent image service configuration and bounded image generation."""
+from __future__ import annotations
+
+import asyncio
+import base64
+from dataclasses import asdict, dataclass
+from io import BytesIO
+from pathlib import Path
+import re
+from urllib.parse import urljoin, urlsplit
+
+import httpx
+from PIL import Image, UnidentifiedImageError
+import yaml
+
+from .config import (ConfigChangedError, ConfigError, _atomic_write_text,
+                     _expand_env_refs, config_version, effective_config_path,
+                     project_config_path, user_config_path)
+
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class ImageGenerationConfig:
+    base_url: str = "https://api.openai.com/v1"
+    api_key: str = ""
+    model: str = ""
+    size: str = "1024x1024"
+    quality: str = ""
+    timeout: int = 180
+
+    @property
+    def configured(self):
+        return bool(self.model.strip() and self.api_key.strip())
+
+    def validate(self, *, require_key=False):
+        try:
+            url = urlsplit(self.base_url)
+            valid_url = (url.scheme in {"http", "https"} and url.hostname and not url.username
+                         and not url.password and not url.query and not url.fragment
+                         and (url.port is None or 1 <= url.port <= 65535)
+                         and not any(char.isspace() or ord(char) < 32 for char in self.base_url))
+        except ValueError:
+            valid_url = False
+        if not valid_url:
+            raise ConfigError("生图 API 地址需要为有效的 http(s) 地址，不能包含凭据、查询参数或片段。")
+        if not 10 <= self.timeout <= 600:
+            raise ConfigError("生图超时需在 10–600 秒之间。")
+        validate_size(self.size)
+        if require_key and not self.model.strip():
+            raise ConfigError("请填写生图模型 ID。")
+        if require_key and not _expand_env_refs(self.api_key, "image_generation.api_key").strip():
+            raise ConfigError("请填写生图 API 密钥或 ${环境变量名}。")
+
+
+def validate_size(size):
+    if size != "auto" and not re.fullmatch(r"[1-9]\d{1,3}x[1-9]\d{1,3}", size):
+        raise ConfigError("图片尺寸请填写 宽x高（如 1536x1024），或 auto；需符合服务支持的尺寸。")
+
+
+def read_mapping(path):
+    try:
+        data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) if Path(path).exists() else {}
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        raise ConfigError("无法读取图片生成配置，请检查配置文件格式和权限。") from exc
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise ConfigError("配置文件顶层需要为键值映射。")
+    return data
+
+
+def image_config_path(root, *, user_config=None, fallback=None):
+    # Image credentials can be inherited even when chat providers are project-local.
+    candidates = [project_config_path(root), user_config_path(user_config)]
+    if fallback is not None:
+        candidates.append(Path(fallback))
+    for path in candidates:
+        if path.exists() and "image_generation" in read_mapping(path):
+            return path
+    if fallback is not None and not any(path.exists() for path in candidates[:2]):
+        return Path(fallback)
+    return effective_config_path(root, user_config=user_config)
+
+
+def load_image_config(path):
+    raw = read_mapping(path).get("image_generation", {})
+    if not isinstance(raw, dict):
+        raise ConfigError("image_generation 需要为键值映射。")
+    fields = ImageGenerationConfig.__dataclass_fields__
+    values = {key: value for key, value in raw.items() if key in fields}
+    if "timeout" in values and (type(values["timeout"]) is not int):
+        raise ConfigError("image_generation.timeout 需要为整数。")
+    if any(not isinstance(value, str) for key, value in values.items() if key != "timeout"):
+        raise ConfigError("图片生成的地址、密钥、模型和尺寸需要为字符串。")
+    config = ImageGenerationConfig(**values)
+    config.validate()
+    return config
+
+
+def save_image_config(path, config, *, expected=None):
+    # Connection fields save independently; a partial connection is not usable
+    # until both its model and key are present. Old `enabled` flags are ignored.
+    config.validate()
+    data = read_mapping(path)
+    if expected is not None and data.get("image_generation", {}) != expected:
+        raise ConfigChangedError("生图配置已被其他窗口修改，请重新打开设置。")
+    before = config_version(path)
+    data["image_generation"] = asdict(config)
+    _atomic_write_text(Path(path), yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+    return before
+
+
+class ImageGenerationError(Exception):
+    pass
+
+
+async def _bounded_image(response, maximum=MAX_IMAGE_BYTES):
+    result = bytearray()
+    async for chunk in response.aiter_bytes():
+        result.extend(chunk)
+        if len(result) > maximum:
+            raise ImageGenerationError("图片或接口响应超过大小上限。")
+    return bytes(result)
+
+
+async def download_image(url):
+    # Generated URLs are untrusted. Pin each public destination and never forward
+    # the service's Authorization header to image storage or a redirect target.
+    from .tool.web import _PinnedTransport, _public_target
+    for _ in range(5):
+        host, address = await _public_target(url)
+        async with httpx.AsyncClient(transport=_PinnedTransport(host, address), trust_env=False,
+                                     timeout=30, follow_redirects=False) as client:
+            async with client.stream("GET", url) as response:
+                if response.is_redirect and response.headers.get("location"):
+                    url = urljoin(url, response.headers["location"])
+                    continue
+                if not response.is_success:
+                    raise ImageGenerationError(f"下载生成图片失败（HTTP {response.status_code}）。")
+                return await _bounded_image(response)
+    raise ImageGenerationError("下载图片的重定向次数过多。")
+
+
+def encode_image(data, suffix):
+    """Verify actual pixels and encode to the requested file extension."""
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ImageGenerationError("生成图片超过 20 MiB 上限。")
+    try:
+        with Image.open(BytesIO(data)) as image:
+            if image.width * image.height > 40_000_000:
+                raise ImageGenerationError("生成图片的像素数过大。")
+            image.load()
+            result = BytesIO()
+            if suffix in {".jpg", ".jpeg"}:
+                if "A" in image.getbands():
+                    background = Image.new("RGB", image.size, "white")
+                    background.paste(image.convert("RGBA"), mask=image.convert("RGBA").getchannel("A"))
+                    image = background
+                else:
+                    image = image.convert("RGB")
+            image.save(result, format={".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}[suffix])
+            encoded = result.getvalue()
+            if len(encoded) > MAX_IMAGE_BYTES:
+                raise ImageGenerationError("保存后的图片超过 20 MiB 上限。")
+            return encoded, image.width, image.height
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        raise ImageGenerationError("服务返回的内容不是有效图片。") from exc
+
+
+async def generate_image(config, prompt, *, size=None):
+    config.validate(require_key=True)
+    key = _expand_env_refs(config.api_key, "image_generation.api_key").strip()
+    payload = {"model": config.model, "prompt": prompt, "n": 1, "size": size or config.size}
+    validate_size(payload["size"])
+    if config.quality:
+        payload["quality"] = config.quality
+    endpoint = config.base_url.rstrip("/") + "/images/generations"
+    try:
+        # No automatic retry: a completed generation may already have been billed.
+        async with asyncio.timeout(config.timeout):
+            async with httpx.AsyncClient(timeout=config.timeout, follow_redirects=False) as client:
+                async with client.stream("POST", endpoint, headers={"Authorization": f"Bearer {key}"}, json=payload) as response:
+                    if not response.is_success:
+                        # Do not echo response bodies: gateways may include secrets.
+                        hint = {401: "请检查生图 API 密钥。", 403: "请检查模型权限。", 404: "请检查生图接口地址和模型 ID。",
+                                429: "请求受限或余额不足，请检查服务额度。"}.get(response.status_code, "请检查图片服务状态。")
+                        raise ImageGenerationError(f"图片生成失败（HTTP {response.status_code}），{hint}")
+                    raw = await _bounded_image(response, MAX_IMAGE_BYTES * 4 // 3 + 65536)
+            import json
+            try:
+                payload = json.loads(raw)
+                items = payload.get("data")
+                if not isinstance(items, list) or not items or not isinstance(items[0], dict):
+                    raise ValueError()
+                item = items[0]
+                if item.get("b64_json"):
+                    data = base64.b64decode(item["b64_json"], validate=True)
+                elif isinstance(item.get("url"), str):
+                    data = await download_image(item["url"])
+                else:
+                    raise ValueError()
+            except (ValueError, TypeError, AttributeError) as exc:
+                raise ImageGenerationError("生图接口未返回有效的图片数据或下载地址。") from exc
+            return data
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        raise ImageGenerationError("图片生成超时；请先检查服务记录，避免重复生成产生额外费用。") from exc
+    except httpx.HTTPError as exc:
+        raise ImageGenerationError("图片服务连接中断；请检查网络和服务记录后再试。") from exc

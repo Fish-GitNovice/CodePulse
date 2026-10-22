@@ -22,6 +22,7 @@ import openai as _openai
 from openai import AsyncOpenAI
 
 from ..config import ProviderConfig
+from ..reasoning import output_budget
 from . import (
     Request,
     StreamEnd,
@@ -35,6 +36,7 @@ from . import (
     client_options,
     generation_options,
     normalize_request,
+    request_context,
 )
 from .errors import (
     AuthenticationError,
@@ -63,12 +65,13 @@ class OpenAIProvider:
         )
         self._model = cfg.model
         self._name = cfg.name
-        self._max_output_tokens = cfg.max_output_tokens
-        self._thinking = cfg.thinking
+        self._max_output_tokens = output_budget(cfg)
+        self._thinking = cfg.thinking is True and not cfg.model.lower().split('/')[-1].startswith('deepseek')
         self._context_window = resolve_context_window(cfg.context_window, cfg.model, cfg.protocol)
         self._capabilities = cfg.capabilities
+        self.strict_tools = cfg.strict_tools
         # 推理轮次不能同时带 temperature/top_p（Responses 会拒绝），构造期就定好。
-        self._gen_options = generation_options(cfg, allow_sampling=not cfg.thinking)
+        self._gen_options = generation_options(cfg)
 
     @property
     def name(self) -> str:
@@ -96,8 +99,11 @@ class OpenAIProvider:
         # 1. 内部消息 → Responses 扁平 item；system 插队为第一条
         #    （Responses 没有 Anthropic 那样的顶层 system 参数）
         input_items = build_openai_input(req.messages)
-        if req.reminder:
-            input_items.append({"role": "user", "content": req.reminder})
+        context = request_context(req)
+        if context:
+            # Some compatible endpoints map developer to user. System preserves
+            # the instruction role across Responses implementations as well.
+            input_items.append({"role": "system", "content": context})
 
         # 注意：Responses 的预算参数叫 max_output_tokens（Chat Completions 叫 max_tokens）
         # 请求级覆盖优先（压缩摘要需要比 provider 默认更长的输出预算）。
@@ -109,11 +115,11 @@ class OpenAIProvider:
         }
         # 采样参数先铺底、结构字段后覆盖：用户 params 能调 temperature，但不能顶掉 input。
         kwargs = {**self._gen_options, **kwargs}
-        instructions = "\n\n".join(part for part in (req.system.stable, req.system.environment) if part)
+        instructions = req.system.stable
         if instructions:
             kwargs["instructions"] = instructions
         if req.tools:
-            kwargs["tools"] = build_tool_definitions(req.tools, "openai")
+            kwargs["tools"] = build_tool_definitions(req.tools, "openai", strict=self.strict_tools)
         if self._thinking:
             # 开启扩展思考：让 gpt-5 一类推理模型回传可读的推理摘要
             # （reasoning_summary_text.delta → ThinkingDelta → 界面"思考过程"区）。
@@ -126,6 +132,7 @@ class OpenAIProvider:
 
         usage_in = usage_out = 0
         cache_read = cache_write = 0
+        usage_available = cache_read_available = False
         stop_reason = "end_turn"
         completed = False
         has_calls = False
@@ -161,10 +168,12 @@ class OpenAIProvider:
                         response_id = getattr(event.response, 'id', '') or ''
                         response_model = getattr(event.response, 'model', '') or ''
                         usage = event.response.usage
+                        usage_available = usage is not None
                         usage_in = usage.input_tokens if usage else 0
                         usage_out = usage.output_tokens if usage else 0
                         details = getattr(usage, "input_tokens_details", None) if usage else None
                         cache_read = getattr(details, "cached_tokens", 0) or 0
+                        cache_read_available = getattr(details, "cached_tokens", None) is not None
                         cache_write = getattr(details, "cache_write_tokens", 0) or 0
                         if event.response.output:
                             output_items = [item.model_dump(mode="json", exclude_none=True) for item in event.response.output]
@@ -189,6 +198,8 @@ class OpenAIProvider:
                 cache_write=cache_write,
                 response_items=output_items,
                 input_includes_cache=True,
+                usage_available=usage_available,
+                cache_read_available=cache_read_available,
                 response_id=response_id,
                 response_model=response_model,
             )

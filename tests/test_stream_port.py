@@ -55,6 +55,62 @@ def settle(app):
         app.processEvents()
 
 
+def test_stream_frame_commits_height_and_scroll_before_paint(rows, app):
+    from codepulse.agent import Phase, ToolEvent
+    row = rows(scroll=True)
+    view = row._scroll_view
+    view.start_activity(time.monotonic())
+    settle(app)
+
+    def geometry():
+        bar = view.verticalScrollBar()
+        return (row.height(), view.content.height(), bar.value(), bar.maximum())
+
+    for text in ['正文不断增加，需要及时换行。'*180, '\n\n后续内容。'*25]:
+        row.append(text)
+        row.stream.flush()
+        immediate = geometry()
+        assert row.height() == row.sizeHint().height()
+        assert immediate[-2] == immediate[-1] > 0
+        settle(app)
+        assert geometry() == immediate
+
+    row.stream.tool(ToolEvent('frame-tool', 'read_file', {'path': 'a'}, Phase.START))
+    row.stream.flush()
+    immediate = geometry()
+    assert row.activity.sealed_text()
+    assert row.body.isHidden()
+    settle(app)
+    assert geometry() == immediate
+
+
+def test_reading_previous_message_does_not_jump_when_reply_grows(rows, app):
+    from codepulse.agent import Phase, ToolEvent
+    row = rows(scroll=True)
+    view = row._scroll_view
+    view.start_activity(time.monotonic())
+    row.append('已有正文。'*300)
+    row.stream.flush()
+    settle(app)
+    bar = view.verticalScrollBar()
+    bar.setValue(bar.maximum()//3)
+    view.follow_bottom = False
+    before = bar.value()
+    row.append('\n\n新增内容。'*100)
+    row.stream.flush()
+    settle(app)
+    assert not view.follow_bottom
+    assert abs(bar.value()-before) <= 1
+    anchor = view._reading_anchor()
+    row.stream.tool(ToolEvent('reading-tool', 'read_file', {'path': 'a'}, Phase.START))
+    row.stream.flush()
+    settle(app)
+    remapped = view._reading_anchor()
+    assert remapped[0] is row.activity._runs[0]['browser']
+    assert remapped[1:] == anchor[1:]
+    assert abs(bar.value()-before) <= 1
+
+
 def test_01_utf8_random_one_to_eight_byte_chunks_and_final_flush():
     text = ('中文、emoji 🧑🏽‍💻、é 与代码 ```python\nprint(42)\n```。') * 20
     source = text.encode('utf8')

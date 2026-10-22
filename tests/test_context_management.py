@@ -202,8 +202,14 @@ def test_agent_emergency_retries_only_once(tmp_path, second_failure):
     assert bool(events[-1].err) == second_failure
 
 
-def test_emergency_summary_precheck_preserves_oversized_single_turn(tmp_path):
+def test_emergency_summary_precheck_preserves_oversized_single_turn(tmp_path, monkeypatch):
     provider = ScriptProvider([[PromptTooLongError("too long")], SUMMARY])
+    # Simulate an underestimated initial request to exercise server-side recovery;
+    # known oversized requests are now rejected before transport.
+    from codepulse import agent as agent_module
+    estimate = agent_module.estimate_request
+    monkeypatch.setattr(agent_module, 'estimate_request',
+                        lambda request, conversation: estimate(request, conversation) if provider.requests else 0)
     conv = Conversation([Message("user", "x" * int(97_000 * 3.5))])
     # Suppress automatic trigger to test the emergency post-compression guard.
     runtime = new_session_runtime(tmp_path)
@@ -215,8 +221,12 @@ def test_emergency_summary_precheck_preserves_oversized_single_turn(tmp_path):
     assert isinstance(events[-1].err, ContextCompactionError)
 
 
-def test_emergency_guard_checks_size_after_successful_summary(tmp_path):
+def test_emergency_guard_checks_size_after_successful_summary(tmp_path, monkeypatch):
     provider = ScriptProvider([[PromptTooLongError("too long")], SUMMARY])
+    from codepulse import agent as agent_module
+    estimate = agent_module.estimate_request
+    monkeypatch.setattr(agent_module, 'estimate_request',
+                        lambda request, conversation: estimate(request, conversation) if provider.requests else 0)
     conv = Conversation()
     for i in range(5):
         conv.add_user(f"turn {i}:" + "x" * 70_000)
@@ -411,3 +421,23 @@ def test_auto_path_counts_a_refused_compaction_toward_the_fuse(tmp_path):
     asyncio.run(run())
     assert len(provider.requests) == 3
     assert runtime.auto_compact.tripped()
+
+
+def test_fixed_overhead_alone_never_triggers_proactive_compaction(tmp_path):
+    """窗口小到「系统提示 + 工具 schema」就超过 input_limit 时，不要压缩。
+
+    这时历史只有一句话，keep_start() == 0，摘要结果必然是「原历史 + 摘要」，
+    压缩只增不减。旧逻辑仍然会先发一次摘要请求（全应用最贵的请求），失败后计入
+    熔断；小窗口模型上每轮重试，最后把整个会话的自动压缩停掉。
+    """
+    provider = ScriptProvider([[TextDelta("hi"), StreamEnd()]])
+    provider.context_window = 10_000
+    conv = Conversation([Message("user", "hello")])
+
+    async def run():
+        return [event async for event in Agent(provider, new_default_registry(tmp_path)).run(conv)]
+
+    events = asyncio.run(run())
+    assert len(provider.requests) == 1
+    assert not any(event.compact for event in events)
+    assert events[-1].done and not events[-1].err

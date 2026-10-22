@@ -1,0 +1,19 @@
+"""Shared context limits for request preparation and the usage meter."""
+
+from .const import AUTO_SAFETY_MARGIN, MANUAL_SAFETY_MARGIN, SUMMARY_OUTPUT_RESERVE
+
+
+def safety_margin(window_tokens: int) -> int:
+    return min(MANUAL_SAFETY_MARGIN, max(128, int(window_tokens) // 20))
+
+
+def compaction_threshold(window_tokens: int) -> int:
+    window = max(1, int(window_tokens))
+    return max(window // 2, window - SUMMARY_OUTPUT_RESERVE - AUTO_SAFETY_MARGIN)
+
+
+def input_limit(window_tokens: int, output_tokens: int = 0) -> int:
+    """Reserve both generation space and safety before accepting more input."""
+    window = max(1, int(window_tokens))
+    return max(0, min(compaction_threshold(window),
+                      window - max(0, int(output_tokens)) - safety_margin(window)))

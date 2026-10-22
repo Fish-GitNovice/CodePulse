@@ -3,7 +3,7 @@
 这一层是用户唯一直接接触的模型接入入口，所以钉住三件事：
 - 目录预设要**预填**到"只差一个 Key"（协议 / 端点 / 模型候选 / 能力都带好）；
 - 校验失败要在表单内提示，而不是把半成品写进配置；
-- 编辑全程落在**草稿**里，`providers_changed()` 按"将要落盘的内容"判断有无改动。
+- 完成的操作自动发布；不完整的输入保留在表单里。
 """
 
 from __future__ import annotations
@@ -173,20 +173,28 @@ def test_add_appends_and_selects_the_new_provider(qapp, tmp_path):
     page._add()
     assert page._editor.panel.window() is page.host
     editor = fill_custom_editor(page)
-    assert page.providers_changed() is False  # Nothing is published while typing.
-    editor._accept()
     assert [item.name for item in page.providers()] == ["local", "added"]
     assert page.active_index() == 1
     assert page.providers_changed() is True
-    assert page._editor is None
+    assert page._editor is editor
 
 
-def test_add_cancelled_changes_nothing(qapp, tmp_path):
+def test_return_from_editor_keeps_automatically_saved_changes(qapp, tmp_path):
     page = build_page(tmp_path, [provider()])
     page._add()
     editor = fill_custom_editor(page)
     editor._on_cancel()
-    assert page.providers_changed() is False
+    assert [item.name for item in page.providers()] == ["local", "added"]
+    assert page._editor is None
+
+
+def test_return_from_incomplete_new_connection_changes_nothing(qapp, tmp_path):
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = page._editor
+    editor._api_key.setText('draft-key')
+    editor._on_cancel()
+    assert not page.providers_changed()
     assert page._editor is None
 
 
@@ -202,19 +210,6 @@ def test_edit_replaces_the_entry_in_place(qapp, tmp_path):
     assert page.providers()[0].model == "test-model"
 
 
-def test_test_button_reports_probe_result(qapp, tmp_path, monkeypatch):
-    page = build_page(tmp_path, [provider()])
-    monkeypatch.setattr(desktop_models, "probe_provider", lambda cfg: (True, "连接正常"))
-    page._test(0)
-    from PySide6.QtTest import QTest
-    for _ in range(100):
-        qapp.processEvents()
-        if page._probe_status.text().startswith("✓"):
-            break
-        QTest.qWait(10)
-    assert page._probe_status.text().startswith("✓")
-
-
 def test_as_provider_config_normalises_a_duck_typed_stub(qapp):
     """测试里的轻量替身字段不全，也不能让设置页整窗打不开。"""
     stub = SimpleNamespace(name="stub", protocol="anthropic", api_key="k", model="m",
@@ -228,3 +223,33 @@ def test_as_provider_config_normalises_a_duck_typed_stub(qapp):
 def test_as_provider_config_rejects_an_unknown_protocol(qapp):
     stub = SimpleNamespace(name="stub", protocol="made-up", api_key="k", model="m")
     assert desktop_models._as_provider_config(stub).protocol == "openai-compat"
+
+
+# ── 卡片只做摘要：测试入口统一在编辑表单里 ──────────────────
+#
+# 卡片按连接聚合（一个百炼连接带多个模型）。连通性测试只在编辑表单做——
+# 每个模型行都有自己的「测试」按钮；卡片这一层不再放测试入口。
+
+def two_models():
+    return [provider(connection_id="dashscope", model="qwen3.6-flash"),
+            provider("dashscope-2", "qwen3.7-flash", connection_id="dashscope")]
+
+
+def card_menu(page):
+    from PySide6.QtWidgets import QMenu
+    card = page._list_layout.itemAt(0).widget()
+    return card, card.findChildren(QMenu)[0]
+
+
+def test_card_menu_keeps_only_delete(qapp, tmp_path):
+    """测试搬到编辑表单后，卡片菜单里不该再冒出测试入口。"""
+    page = build_page(tmp_path, two_models())
+    _, menu = card_menu(page)
+    assert [action.text() for action in menu.actions()] == ["删除提供商"]
+
+
+def test_card_lists_every_model_of_the_connection(qapp, tmp_path):
+    page = build_page(tmp_path, two_models())
+    card, _ = card_menu(page)
+    texts = [label.text() for label in card.findChildren(QLabel)]
+    assert any("qwen3.6-flash、qwen3.7-flash" in text for text in texts)

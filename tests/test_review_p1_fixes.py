@@ -216,9 +216,9 @@ def test_switching_project_reloads_providers_but_keeps_app_level_preferences(qap
 
     用户报过：切到 lab-agent 后"整个界面变成之前的"——模型、权限、工具开关、
     主题跟着那个项目的 `.codepulse/settings.yaml` 一起被换掉。所以这里 beta 的
-    settings.yaml 写着 max_iterations=40，切过去之后仍然是 25。
+    settings.yaml 写着 max_iterations=40，切过去之后仍然是 alpha 的 60。
     """
-    alpha = _make_project(tmp_path / "alpha", model="model-a", context_window=120_000, iterations=25)
+    alpha = _make_project(tmp_path / "alpha", model="model-a", context_window=120_000, iterations=60)
     beta = _make_project(tmp_path / "beta", model="model-b", context_window=300_000, iterations=40)
 
     catalogs = {
@@ -237,7 +237,7 @@ def test_switching_project_reloads_providers_but_keeps_app_level_preferences(qap
     qapp.processEvents()
     try:
         assert window.providers[0].model == "model-a"
-        assert window.max_iterations == 25
+        assert window.max_iterations == 60
         assert window.context_window == 120_000
         assert window.provider_menu.count() == 1
 
@@ -251,7 +251,7 @@ def test_switching_project_reloads_providers_but_keeps_app_level_preferences(qap
         assert window.preferences_path == beta.resolve() / ".codepulse" / "settings.yaml"
         assert window.skill_executor.config.model == "model-b"
         # 偏好不跟着项目走（beta 文件里的 40 不该生效）。
-        assert window.max_iterations == 25
+        assert window.max_iterations == 60
         assert window.show_usage is True
     finally:
         window.close()

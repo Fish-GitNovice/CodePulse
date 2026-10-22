@@ -36,7 +36,12 @@ def effective_generation(kwargs):
 def record_transport(request, kwargs, protocol):
     recorder = getattr(request, 'audit', None)
     if recorder is not None:
-        recorder('transport', protocol=protocol, generation=effective_generation(kwargs))
+        # Fingerprint the effective payload; never persist prompt or tool contents.
+        inputs = kwargs.get('input', kwargs.get('messages', []))
+        recorder('transport', protocol=protocol, generation=effective_generation(kwargs),
+                 prefix_hash=digest({'system': kwargs.get('system', kwargs.get('instructions', '')),
+                                     'tools': kwargs.get('tools', [])}),
+                 input_hashes=[digest(item) for item in inputs])
 
 
 class TurnTrace:
@@ -45,6 +50,7 @@ class TurnTrace:
         self.turn_id = turn_id or uuid4().hex
         self.provider, self.model, self.origin = provider, model, origin
         self.context = context or {}
+        self._previous_transport = None
 
     def write(self, event, **values):
         record = {'version': 1, 'time': time.time(), 'turn_id': self.turn_id,
@@ -60,17 +66,36 @@ class TurnTrace:
 
     def begin(self, request, iteration):
         request_id = uuid4().hex
+        started = time.perf_counter()
         self.write('request', request_id=request_id, iteration=iteration,
                    instructions_hash=digest(request.system.stable),
                    environment_hash=digest(request.system.environment), reminder_hash=digest(request.reminder),
                    message_count=len(request.messages),
-                   tools=[{'name': t['name'], 'schema_hash': digest(t.get('input_schema', {}))} for t in request.tools],
+                   tools=[{'name': t['name'], 'schema_hash': digest(t.get('input_schema', {})),
+                           'definition_hash': digest(t)} for t in request.tools],
                    tool_policy=self.context.get('tool_policy', {}),
                    mcp_connections={name: state for name, state in self.context.get('mcp_connections', {}).items()
                                     if state in ('connected', 'failed', 'unavailable')},
                    generation={'max_output_tokens': request.max_output_tokens} if request.max_output_tokens else {})
 
         def record(event, **fields):
+            fields.setdefault('elapsed_ms', round((time.perf_counter() - started) * 1000, 3))
+            if event == 'transport':
+                prefix = fields.get('prefix_hash')
+                hashes = fields.pop('input_hashes', [])
+                fields['input_hash'] = digest(hashes)
+                fields['input_items'] = len(hashes)
+                previous = self._previous_transport
+                fields['shared_input_items'] = None
+                if previous is not None:
+                    shared = 0
+                    if previous[0] == prefix:
+                        for old, new in zip(previous[1], hashes):
+                            if old != new:
+                                break
+                            shared += 1
+                    fields['shared_input_items'] = shared
+                self._previous_transport = (prefix, hashes)
             self.write(event, request_id=request_id, iteration=iteration, **fields)
         request.audit = record
         return record

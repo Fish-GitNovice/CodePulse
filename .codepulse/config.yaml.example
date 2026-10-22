@@ -39,9 +39,9 @@ providers:
   #   model: gpt-5.5
   #
   #   # ── 以下全部可选 ──
-  #   thinking: false              # 扩展思考；协议不支持时会自动忽略并告警
+  #   thinking: null               # 使用模型默认；true 开启，false 明确关闭（按模型支持情况）
   #   max_output_tokens: 4096      # 单轮生成预算（默认 4096）
-  #   context_window: 128000       # 按实际模型/中转站限制填写；用于上下文压缩阈值
+  #   context_window: 200000       # 本地总窗口 200K（输入 + 输出）；需在模型/中转站限制内
   #   temperature: 0.7             # 采样温度（0 ~ 2）
   #   top_p: 0.9                   # 核采样（0 ~ 1）
   #   timeout: 60                  # 单次请求超时（秒）
@@ -56,6 +56,17 @@ providers:
   #   （vision 也接受 Continue 风格的别名 image_input）
   #
   #   自动压缩在窗口减去 33000 tokens 时触发；小窗口提前到窗口的一半。
+
+# 图片生成独立于聊天模型，桌面「设置 → 模型 → 图片服务接入」也可自动保存此配置。
+# 需要支持 POST /images/generations 的 Images API；聊天兼容地址不一定支持生图。
+# 填写服务文档中的生图模型 ID 与独立密钥后自动可用；一次生成一张，可能产生费用。
+image_generation:
+  base_url: https://api.openai.com/v1
+  api_key: "${IMAGE_API_KEY}"
+  model: ""                         # 填写你有权限使用的生图模型 ID
+  size: 1024x1024                    # 按服务支持填写，亦可 auto
+  quality: ""                        # 留空使用服务默认值
+  timeout: 180                       # 10–600 秒，失败不会自动重试
 
 # 跨会话上下文：项目根/CODEPULSE.md、项目 .codepulse/CODEPULSE.md、用户 ~/.codepulse/CODEPULSE.md
 # 按项目到用户的优先级加载；.codepulse/sessions/ 保存 JSONL 会话，memory/ 保存自动笔记索引。

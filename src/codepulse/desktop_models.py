@@ -14,7 +14,7 @@ from PySide6.QtCore import QPoint, Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
 
 from . import desktop_theme as theme
-from .config import ConfigError, ProviderConfig, config_version, project_config_path, provider_mapping
+from .config import ProviderConfig, config_version, project_config_path, provider_mapping
 from .desktop_ui import AnimatedComboBox
 from .llm.probe import probe_provider
 from .provider_catalog import resolve_provider
@@ -131,7 +131,6 @@ class ModelsPage:
         self._list_container: QWidget | None = None
         self._list_layout: QVBoxLayout | None = None
         self._editor = None
-        self._connection_status = {}
         self._generation = 0
 
     # ── 组装 ──────────────────────────────────────────────
@@ -187,6 +186,8 @@ class ModelsPage:
         self._editor_holder.hide()
 
         from .desktop_provider_editor import FeedbackLabel
+        # 页面级反馈行（如"配置文件尚未创建"）。连通性测试不在这里做——
+        # 每个模型的「测试」在编辑表单的模型行上，结果也显示在那里。
         self._probe_status = FeedbackLabel()
         self._probe_status.setObjectName("modelConnectionStatus")
         overview.addWidget(self._probe_status)
@@ -220,6 +221,7 @@ class ModelsPage:
     def _provider_row(self, index: int, provider: ProviderConfig, indices=None) -> QWidget:
         from .desktop_provider_editor import action, note, ProviderMoreButton
         indices = indices or [index]
+        active = self.active_index()
         row = QFrame()
         row.setObjectName("providerCard")
         outer = QVBoxLayout(row)
@@ -229,12 +231,6 @@ class ModelsPage:
         preset = resolve_provider(provider.provider)
         title = provider.display_name or (preset.label if preset else provider.name)
         header.addWidget(_styles().row_label(title, size=14, wrap=True))
-        status = self._connection_status.get(provider.connection_id or provider.name)
-        status_label = note("● 连接正常" if status is True else "● 连接失败" if status is False else "● 未测试")
-        if status is not None:
-            theme.style_widget(status_label, 'color:@positive;' if status else 'color:@danger;')
-        status_label.setVisible(status is not None)
-        header.addWidget(status_label)
         header.addStretch()
         header.addWidget(action("编辑", lambda: self._edit(index)))
         from PySide6.QtWidgets import QMenu
@@ -249,21 +245,27 @@ class ModelsPage:
                            'QMenu::item { padding:7px 16px; border-radius:6px; }'
                            'QMenu::item:selected { background:@hover; }'
                            'QMenu::item:disabled { color:@faint; }')
-        menu.addAction('测试连接', lambda: self._test(index))
+        # 连通性测试只在编辑表单里做（每个模型行都有自己的「测试」按钮）：
+        # 卡片这一层不再放测试入口，菜单只留删除。
         delete = menu.addAction('删除提供商', lambda: self._delete(index))
         delete.setEnabled(len(self._draft) > len(indices))
         header.addWidget(more)
         outer.addLayout(header)
-        active = self.active_index()
-        model = self._draft[active].model if active in indices else provider.model
-        description = (model if model != title else '') + (f' · 共 {len(indices)} 个模型' if len(indices) > 1 else '')
-        description += (' · ' if description else '') + '当前使用' if active in indices else ''
-        detail = note(description)
+        detail = note(self._model_summary(indices, active))
         detail.setToolTip(provider.base_url or '官方默认端点')
         outer.addWidget(detail)
         from .desktop_settings_style import finish_surface
         finish_surface(row)
         return row
+
+    def _model_summary(self, indices, active: int) -> str:
+        """卡片副标题：把这条连接下的模型都写出来，而不是只写当前那个。
+
+        只写"共 N 个模型"时，用户根本看不到另一个模型叫什么。
+        """
+        models = [self._draft[i].model for i in indices]
+        shown = '、'.join(models[:3]) + (f' 等 {len(models)} 个模型' if len(models) > 3 else '')
+        return shown + (' · 当前使用' if active in indices else '')
 
     # ── 交互 ──────────────────────────────────────────────
 
@@ -301,7 +303,8 @@ class ModelsPage:
 
     def _open_editor(self, indices):
         from .desktop_provider_editor import ProviderEditor
-        self._close_editor()
+        if self._close_editor() is False:
+            return
         entries = [self._draft[i] for i in indices]
         credential = None
         if entries and self._config_path.exists():
@@ -340,11 +343,18 @@ class ModelsPage:
 
     def _close_editor(self):
         if self._editor is not None:
+            if self._editor.flush_pending() is False:
+                return False
+            self._editor._autosave.stop()
             self._editor.panel.hide()
             self._editor.panel.deleteLater()
             self._editor = None
         self._editor_holder.hide()
         self._overview.show()
+        return True
+
+    def flush_pending(self):
+        return self._editor.flush_pending() if self._editor is not None else True
 
     def _save_editor(self, indices, entries):
         previous = list(self._draft)
@@ -353,21 +363,27 @@ class ModelsPage:
         start = min(indices) if indices else len(self._draft)
         self._draft = [cfg for i, cfg in enumerate(self._draft) if i not in indices]
         self._draft[start:start] = entries
+        if not self._draft:
+            self._draft = previous
+            self._editor._status.setText("至少要保留一个模型。")
+            return False
         if indices and selected_name in {previous[i].name for i in indices}:
             if selected_name not in {cfg.name for cfg in entries}:
-                selected_name = entries[0].name
-        self._refresh_active_combo(entries[0].name if not indices else selected_name)
+                selected_name = entries[0].name if entries else None
+        self._refresh_active_combo(entries[0].name if entries and not indices else selected_name)
         if self._notify() is False:
             if self._generation != generation:
-                return  # Another writer changed the file; callback loaded its new list.
+                return False  # Another writer changed the file; callback loaded its new list.
             self._draft = previous
             self._refresh_active_combo(original_selection)
             self._editor._status.setText("保存失败，请检查配置文件后重试；表单内容已保留。")
-            return
-        for cfg in entries:
-            self._connection_status.pop(cfg.connection_id or cfg.name, None)
-        self._close_editor()
+            return False
+        # Keep editing the same connection after every save, including additions
+        # and removals that change its span in the model list.
+        indices[:] = range(start, start + len(entries))
+        self._editor.existing = self._draft
         self._render_list()
+        return True
 
     def _open_config(self):
         if not self._config_path.exists():
@@ -389,7 +405,8 @@ class ModelsPage:
         if len(self._draft) == len(indices):
             self._status_hint("至少要保留一个模型")
             return
-        self._close_editor()
+        if self._close_editor() is False:
+            return
         previous = list(self._draft)
         generation = self._generation
         selected_name = self.active_combo.currentData()
@@ -415,38 +432,6 @@ class ModelsPage:
         row.addWidget(ui.button("知道了", dialog.accept))
         layout.addLayout(row)
         dialog.exec()
-
-    def _test(self, index: int) -> None:
-        if getattr(self, "_probe", None) is not None and self._probe.isRunning():
-            return
-        provider = self._draft[index]
-        from .desktop_provider_editor import ProviderEditor
-        try:
-            request_config = ProviderEditor._request_config(provider)
-        except (ConfigError, ValueError):
-            self._probe_status.setText("请检查密钥与环境变量引用后再测试连接。")
-            return
-        self._probe_status.setText(f"正在测试 {provider.model}…")
-        from PySide6.QtWidgets import QApplication
-        from shiboken6 import isValid
-        job = ProbeThread(request_config, QApplication.instance())
-        self._probe = job
-        # The request may finish after this settings page has closed.
-        def done(ok, message):
-            if isValid(self._probe_status):
-                self._probe_status.setText(("✓ 连接成功 · " if ok else "× 连接失败 · ")
-                                          + provider.model + ' · ' + ProviderEditor._probe_message(request_config, message))
-                if provider in self._draft:
-                    self._connection_status[provider.connection_id or provider.name] = ok
-                    self._render_list()
-        job.finished_with.connect(done)
-        QApplication.instance().aboutToQuit.connect(job.wait)
-        def cleanup():
-            if self._probe is job:
-                self._probe = None
-        job.finished.connect(cleanup)
-        job.finished.connect(job.deleteLater)
-        job.start()
 
     # ── 结果 ──────────────────────────────────────────────
 
@@ -475,6 +460,9 @@ class ModelsPage:
     def replace_from_disk(self, providers: list[ProviderConfig], index: int, path: Path) -> None:
         """Discard a stale settings draft after another writer changed the file."""
         self._generation += 1
+        if self._editor is not None:
+            self._editor._autosave.stop()
+            self._editor._pending_save = False
         self._close_editor()
         self._config_path = path
         self._source_version = config_version(path)

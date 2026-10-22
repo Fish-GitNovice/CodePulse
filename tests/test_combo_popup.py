@@ -228,3 +228,141 @@ def test_settings_permission_combo_closes_on_second_click_through_the_window(win
     app.processEvents()
     assert choice._choice_popup is not None
     choice.hidePopup()
+
+
+# ── 可编辑下拉：搜索式定位 ─────────────────────────────────
+#
+# 模型 ID 列表动辄上百条（百炼 `/v1/models` 就有 178 个），用户记不住完整名字。
+# 原生 `QCompleter` 是前缀匹配，等于"必须从头输入"——所以弹层改成子串过滤。
+
+MODELS = ['MiniMax/MiniMax-M3', 'qwen3.6-flash', 'qwen3.7-flash', 'qwen3.7-max']
+
+
+@pytest.fixture
+def searchable(app):
+    root = QWidget()
+    layout = QVBoxLayout(root)
+    choice = AnimatedComboBox()
+    choice.setEditable(True)
+    choice.setCompleter(None)   # 与编辑器一致：搜索交给弹层
+    choice.addItems(MODELS)
+    layout.addWidget(choice)
+    root.show()
+    app.processEvents()
+    yield choice
+    choice.hidePopup()
+    root.close()
+    root.deleteLater()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def listed(popup):
+    """弹层当前显示的行文本（过滤后的顺序）。"""
+    model, root = popup.view.model(), popup.view.rootIndex()
+    return [model.index(row, 0, root).data() for row in range(model.rowCount(root))]
+
+
+def open_search(combo, app):
+    combo.showPopup()
+    app.processEvents()
+    return combo._choice_popup
+
+
+def test_typing_filters_by_any_substring_not_just_the_prefix(searchable, app):
+    """输入 `3.7` 也要命中 `qwen3.7-flash`——前缀匹配做不到这件事。"""
+    searchable.setCurrentIndex(1)
+    popup = open_search(searchable, app)
+    QTest.keyClicks(searchable.lineEdit(), '3.7')
+    app.processEvents()
+    assert listed(popup) == ['qwen3.7-flash', 'qwen3.7-max']
+    QTest.keyClick(searchable.lineEdit(), Qt.Key.Key_Escape)
+
+
+def test_typing_a_middle_fragment_narrows_the_list(searchable, app):
+    popup = open_search(searchable, app)
+    QTest.keyClicks(searchable.lineEdit(), 'flash')
+    app.processEvents()
+    assert listed(popup) == ['qwen3.6-flash', 'qwen3.7-flash']
+    QTest.keyClick(searchable.lineEdit(), Qt.Key.Key_Escape)
+
+
+def test_space_separated_words_must_all_match(searchable, app):
+    popup = open_search(searchable, app)
+    QTest.keyClicks(searchable.lineEdit(), 'qwen max')
+    app.processEvents()
+    assert listed(popup) == ['qwen3.7-max']
+    QTest.keyClick(searchable.lineEdit(), Qt.Key.Key_Escape)
+
+
+def test_enter_commits_the_highlighted_match(searchable, app):
+    searchable.setCurrentIndex(1)
+    open_search(searchable, app)
+    QTest.keyClicks(searchable.lineEdit(), '3.7')
+    app.processEvents()
+    QTest.keyClick(searchable.lineEdit(), Qt.Key.Key_Return)
+    assert searchable.currentText() == 'qwen3.7-flash'
+    assert searchable.currentIndex() == 2
+    assert searchable._choice_popup is None
+
+
+def test_clicking_a_filtered_row_selects_the_source_model(searchable, app):
+    """过滤后行号变了，落定必须映射回源模型，否则会选到隔壁那个。"""
+    popup = open_search(searchable, app)
+    # 注意别用 `max`：它是 `MiniMax` 的子串，会同时命中两条。
+    QTest.keyClicks(searchable.lineEdit(), 'qwen3.7-m')
+    app.processEvents()
+    assert listed(popup) == ['qwen3.7-max']
+    target = popup.view.visualRect(popup.view.model().index(0, 0)).center()
+    QTest.mouseClick(popup.view.viewport(), Qt.MouseButton.LeftButton, pos=target)
+    assert searchable.currentText() == 'qwen3.7-max'
+    assert searchable.currentIndex() == 3
+
+
+def test_escape_restores_the_previous_model(searchable, app):
+    """半截搜索词不能被当成模型 ID 留下来。"""
+    searchable.setCurrentIndex(2)
+    open_search(searchable, app)
+    QTest.keyClicks(searchable.lineEdit(), 'max')
+    app.processEvents()
+    QTest.keyClick(searchable.lineEdit(), Qt.Key.Key_Escape)
+    assert searchable.currentText() == 'qwen3.7-flash'
+    assert searchable.currentIndex() == 2
+
+
+def test_arrow_keys_walk_the_filtered_rows(searchable, app):
+    popup = open_search(searchable, app)
+    QTest.keyClicks(searchable.lineEdit(), 'qwen')
+    app.processEvents()
+    assert popup.view.currentIndex().row() == 0
+    QTest.keyClick(searchable.lineEdit(), Qt.Key.Key_Down)
+    assert popup.view.currentIndex().row() == 1
+    QTest.keyClick(searchable.lineEdit(), Qt.Key.Key_Up)
+    assert popup.view.currentIndex().row() == 0
+    QTest.keyClick(searchable.lineEdit(), Qt.Key.Key_Escape)
+
+
+def test_a_pending_query_narrows_the_list_as_soon_as_it_opens(searchable, app):
+    """用户实际的操作顺序：先在框里打 `qwen`，再点开列表。"""
+    searchable.setCurrentIndex(0)
+    searchable.setEditText('qwen')
+    popup = open_search(searchable, app)
+    assert listed(popup) == ['qwen3.6-flash', 'qwen3.7-flash', 'qwen3.7-max']
+    QTest.keyClick(searchable.lineEdit(), Qt.Key.Key_Escape)
+
+
+def test_a_committed_model_name_still_shows_every_choice(searchable, app):
+    """字段里就是当前模型名时不能过滤，否则"换个模型"没得选。"""
+    searchable.setCurrentIndex(1)
+    popup = open_search(searchable, app)
+    assert listed(popup) == MODELS
+    QTest.keyClick(searchable.lineEdit(), Qt.Key.Key_Escape)
+
+
+def test_no_match_shows_a_hint_instead_of_an_empty_card(searchable, app):
+    popup = open_search(searchable, app)
+    QTest.keyClicks(searchable.lineEdit(), 'zzz')
+    app.processEvents()
+    assert listed(popup) == []
+    assert popup._empty.isVisible()
+    assert popup.view.isHidden()
+    QTest.keyClick(searchable.lineEdit(), Qt.Key.Key_Escape)

@@ -15,18 +15,20 @@ from ..conversation import Conversation
 from ..llm import Message, Provider, Request, StreamEnd, System, TextDelta, ToolCallStart, ToolCallComplete, stream_request
 from ..llm.errors import NetworkError, PromptTooLongError, RateLimitError, ResponseIncompleteError
 from .const import (
-    AUTO_SAFETY_MARGIN,
     MANUAL_SAFETY_MARGIN,
     RECENT_MESSAGE_MINIMUM,
     RECENT_TOKEN_MINIMUM,
     SUMMARY_MAX_RETRIES,
+    SUMMARY_MAX_REDUCTIONS,
     SUMMARY_MIN_OUTPUT,
     SUMMARY_OUTPUT_RESERVE,
     SUMMARY_PTL_DIRECT_RETRIES,
     SUMMARY_RETRY_MAX_DELAY,
+    SUMMARY_TIMEOUT,
     PTL_DROP_RATIO,
 )
 from .layer1 import offload_and_snip
+from .budget import compaction_threshold, input_limit
 from .recovery import build_recovery_attachment
 from .state import SessionRuntime
 from .summary_prompt import SUMMARY_SYSTEM_PROMPT
@@ -100,8 +102,10 @@ class ContextManager:
 
     @property
     def auto_threshold(self) -> int:
-        # Small-window models cannot reserve 33k; start at half their window.
-        return max(self.context_window // 2, self.context_window - SUMMARY_OUTPUT_RESERVE - AUTO_SAFETY_MARGIN)
+        return compaction_threshold(self.context_window)
+
+    def input_limit(self, output_tokens: int = 0) -> int:
+        return input_limit(self.context_window, output_tokens)
 
     @property
     def summary_output_budget(self) -> int:
@@ -118,6 +122,12 @@ class ContextManager:
     def prepare_messages(self, conv: Conversation) -> tuple[list[Message], int]:
         return offload_and_snip(conv.messages(), self.runtime)
 
+    async def aprepare_messages(self, conv: Conversation) -> tuple[list[Message], int]:
+        # Spilling large tool results must not block cancellation or other
+        # conversations sharing the worker loop.
+        messages = conv.messages()
+        return await asyncio.to_thread(offload_and_snip, messages, self.runtime)
+
     def should_auto_compact(self, conv: Conversation, messages: list[Message]) -> bool:
         return bool(messages) and not self.runtime.auto_compact.tripped() and conv.estimate_tokens(messages) >= self.auto_threshold
 
@@ -125,18 +135,19 @@ class ContextManager:
         events = stream_request(self.provider, request, tools=[])
         output: list[str] = []
         complete = False
-        async for event in events:
-            if isinstance(event, TextDelta):
-                output.append(event.text)
-            elif isinstance(event, (ToolCallStart, ToolCallComplete)):
-                raise ContextCompactionError("摘要请求不能调用工具")
-            elif isinstance(event, StreamEnd):
-                # 截断（max_tokens / length / content_filter）已由协议层抛成
-                # ResponseIncompleteError，所以能走到这里就是完整响应。不再按
-                # stop_reason 白名单卡，否则中转站回一个不常见但正常的收尾原因
-                # （function_call 之类）会被误判成"摘要未完整结束"。
-                complete = True
-                break
+        try:
+            async for event in events:
+                if isinstance(event, TextDelta):
+                    output.append(event.text)
+                elif isinstance(event, (ToolCallStart, ToolCallComplete)):
+                    raise ContextCompactionError("摘要请求不能调用工具")
+                elif isinstance(event, StreamEnd):
+                    complete = True
+                    break
+        finally:
+            close = getattr(events, "aclose", None)
+            if close is not None:
+                await close()
         if not complete:
             raise ContextCompactionError("摘要响应未完整结束")
         text = "".join(output).strip()
@@ -149,7 +160,7 @@ class ContextManager:
             raise ContextCompactionError("模型没有返回摘要")
         return text
 
-    async def _summary_once(self, messages: list[Message]) -> str:
+    async def _summary_once(self, text: str) -> str:
         """跑一次摘要请求；限流 / 网络 / 上游 5xx 在内部退避重试。
 
         摘要是全应用最大的一次请求，也是中转站最容易 429 的一次。没有这层重试，
@@ -158,7 +169,7 @@ class ContextManager:
         只会再截断一次，交给 request_summary 缩小输入。
         """
         request = Request(
-            messages=[Message(role="user", content=_summary_text(messages))],
+            messages=[Message(role="user", content=text)],
             tools=[],
             system=System(stable=SUMMARY_SYSTEM_PROMPT),
             max_output_tokens=self.summary_output_budget,
@@ -171,21 +182,39 @@ class ContextManager:
                 attempt += 1
                 if attempt > SUMMARY_MAX_RETRIES:
                     raise
-                delay = exc.retry_after if isinstance(exc, RateLimitError) and exc.retry_after else min(2.0 ** attempt, SUMMARY_RETRY_MAX_DELAY)
+                if isinstance(exc, RateLimitError) and (exc.retry_after or 0) > SUMMARY_RETRY_MAX_DELAY:
+                    # Respect Retry-After without holding the current turn for
+                    # minutes or retrying earlier than the upstream permits.
+                    raise ContextCompactionError(
+                        f"摘要接口限流，需要等待 {exc.retry_after:g} 秒；本轮已停止重试，原对话已保留"
+                    ) from exc
+                delay = (exc.retry_after if isinstance(exc, RateLimitError) and exc.retry_after
+                         else 2.0 ** attempt)
+                delay = min(SUMMARY_RETRY_MAX_DELAY, max(0, delay))
                 await asyncio.sleep(delay)
 
     async def request_summary(self, messages: list[Message]) -> str:
+        try:
+            async with asyncio.timeout(SUMMARY_TIMEOUT):
+                return await self._request_summary(messages)
+        except TimeoutError as exc:
+            raise ContextCompactionError(
+                f"摘要请求超时（总等待上限 {SUMMARY_TIMEOUT:g} 秒）；原对话已保留，可稍后用 /compact 重试"
+            ) from exc
+
+    async def _request_summary(self, messages: list[Message]) -> str:
         groups = group_by_user_turn(messages)
         reductions = 0
         truncated = False
         budget = max(self.context_window // 2, self.context_window - SUMMARY_OUTPUT_RESERVE - MANUAL_SAFETY_MARGIN)
-        while groups:
+        while groups and reductions <= SUMMARY_MAX_REDUCTIONS:
             candidate = [item for group in groups for item in group]
-            size = int((len(_summary_text(candidate)) + len(SUMMARY_SYSTEM_PROMPT)) / 3.5)
+            text = await asyncio.to_thread(_summary_text, candidate)
+            size = int((len(text) + len(SUMMARY_SYSTEM_PROMPT)) / 3.5)
             try:
                 if size > budget:
                     raise PromptTooLongError("摘要输入超过预留预算")
-                return await self._summary_once(candidate)
+                return await self._summary_once(text)
             except (PromptTooLongError, ResponseIncompleteError) as exc:
                 # 输入放不下 → 丢最旧轮次；输出写不完（被截断）→ 也丢最旧轮次。
                 # 截断唯一能自救的方向就是把输入变短，否则重试只会再截断一次。
@@ -195,6 +224,10 @@ class ContextManager:
                 drop = 1 if reductions < SUMMARY_PTL_DIRECT_RETRIES else max(1, math.ceil(len(groups) * PTL_DROP_RATIO))
                 groups = groups[drop:]
                 reductions += 1
+        if groups:
+            raise ContextCompactionError(
+                "摘要连续超出输入或输出预算，已达到缩减重试上限；原对话已保留，请减少附件或换更大窗口的模型"
+            )
         if truncated:
             raise ContextCompactionError(
                 f"摘要连续被输出上限截断（本次预算 {self.summary_output_budget:,} tokens），"
@@ -211,7 +244,9 @@ class ContextManager:
                 return False
             start = keep_start(source)
             try:
-                summary = await self.request_summary(source)
+                # The recent tail is already retained verbatim. Summarizing it
+                # again increases latency and can duplicate it in every summary.
+                summary = await self.request_summary(source[:start] if start else source)
                 attachment = build_recovery_attachment(self.runtime.recovery, tool_defs)
                 kept = source[start:]
                 after_chars = len(summary) + len(attachment) + sum(message_chars(m) for m in kept)
@@ -234,8 +269,9 @@ class ContextManager:
                     return False
                 # Keep an exact local archive before replacing the raw history.
                 # Failure to preserve it must leave the conversation unchanged.
-                archive_data = json.dumps([asdict(m) for m in conv.messages()], ensure_ascii=False, indent=2)
+                raw_history = conv.messages()
                 def archive() -> str:
+                    archive_data = json.dumps([asdict(m) for m in raw_history], ensure_ascii=False, indent=2)
                     directory = self.runtime.session_dir / "compactions"
                     directory.mkdir(parents=True, exist_ok=True)
                     path = directory / f"{time.time_ns()}-{secrets.token_hex(3)}.json"
@@ -257,7 +293,7 @@ class ContextManager:
         if mode == "manual" and not force:
             changed = await self.acompact(conv, tool_defs, reason="manual")
             return conv.messages(), 0, changed
-        prepared, spilled = self.prepare_messages(conv)
+        prepared, spilled = await self.aprepare_messages(conv)
         if not force and not self.should_auto_compact(conv, prepared):
             return prepared, spilled, False
         try:

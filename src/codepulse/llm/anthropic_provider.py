@@ -40,6 +40,7 @@ from . import (
     client_options,
     generation_options,
     normalize_request,
+    request_context,
 )
 from .errors import (
     AuthenticationError,
@@ -54,6 +55,7 @@ from .errors import (
 from .serialization import build_anthropic_messages
 from .tools import build_tool_definitions, complete_tool_call
 from .validator import resolve_context_window
+from ..reasoning import output_budget
 from ..request_trace import record_transport
 
 if TYPE_CHECKING:
@@ -112,12 +114,12 @@ class AnthropicProvider:
         )
         self._model = cfg.model
         self._name = cfg.name
-        self._thinking = cfg.thinking
-        self._max_output_tokens = cfg.max_output_tokens
+        self._thinking = cfg.thinking is True and not cfg.model.lower().split('/')[-1].startswith('deepseek')
+        self._max_output_tokens = output_budget(cfg)
         self._context_window = resolve_context_window(cfg.context_window, cfg.model, cfg.protocol)
         self._capabilities = cfg.capabilities
         # 思考打开时不能同时带 temperature/top_p（Anthropic 会拒绝），在构造期就定好。
-        self._gen_options = generation_options(cfg, allow_sampling=not cfg.thinking)
+        self._gen_options = generation_options(cfg)
 
     @property
     def name(self) -> str:
@@ -147,9 +149,9 @@ class AnthropicProvider:
                                             self._model.lower().split("/")[-1].startswith("deepseek"))
         # 2. 最后一条 user 尾部打缓存断点（下一轮前缀不变，可命中缓存）
         _mark_last_user_tail_for_cache(messages)
-        # 临时提醒追加在缓存断点之后，避免把每轮变化的提醒写入缓存。
-        if req.reminder:
-            _append_reminder(messages, req.reminder)
+        # Runtime instructions belong in the top-level system blocks, not in a
+        # synthetic user message after each tool result.
+        context = request_context(req)
 
         # 请求级覆盖优先（压缩摘要需要比 provider 默认更长的输出预算）。thinking 预算
         # 必须小于 max_tokens，所以下面统一按这个生效值推导，免得覆盖后越界被 API 拒。
@@ -169,8 +171,8 @@ class AnthropicProvider:
                 "text": req.system.stable,
                 "cache_control": {"type": "ephemeral"},
             })
-        if req.system.environment:
-            system_blocks.append({"type": "text", "text": req.system.environment})
+        if context:
+            system_blocks.append({"type": "text", "text": context})
         if system_blocks:
             kwargs["system"] = system_blocks
         # 4. thinking：新模型使用 adaptive，老模型给固定预算。
@@ -192,6 +194,7 @@ class AnthropicProvider:
 
         # ── 流式状态机：跨事件需要记住的"当前 block 在干嘛" ──
         usage_in = usage_out = cache_read = cache_creation = 0
+        usage_available = cache_read_available = False
         stop_reason = "end_turn"
         in_thinking = False                # 当前 block 是否为 thinking
         thinking_acc: list[str] = []       # 思考全文累积（边 yield 边攒）
@@ -210,6 +213,8 @@ class AnthropicProvider:
                     if etype == "message_start":
                         # 整条消息的计量起点；缓存字段可能为 None，兜 0
                         usage = event.message.usage
+                        usage_available = usage is not None
+                        cache_read_available = getattr(usage, "cache_read_input_tokens", None) is not None
                         usage_in = usage.input_tokens
                         cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
                         cache_creation = getattr(usage, "cache_creation_input_tokens", 0) or 0
@@ -269,6 +274,8 @@ class AnthropicProvider:
                 cache_read=cache_read,
                 cache_creation=cache_creation,
                 cache_write=cache_creation,
+                usage_available=usage_available,
+                cache_read_available=cache_read_available,
             )
         except asyncio.CancelledError:
             # 取消语义：必须放行——吞掉会破坏 asyncio 的任务取消协议。
@@ -297,18 +304,3 @@ class AnthropicProvider:
                 # 「会自动重试」由 Agent 在决定重试时补，provider 只说清故障本身。
                 raise UpstreamError(f"Anthropic 上游返回 {status}：服务暂时不可用。") from e
             raise LLMError(f"Anthropic API 错误：{e}") from e
-
-
-def _append_reminder(messages: list[dict[str, Any]], reminder: str) -> None:
-    """Append a transient reminder without mutating the persisted conversation."""
-    if messages and messages[-1]["role"] == "user":
-        content = messages[-1]["content"]
-        if isinstance(content, str):
-            messages[-1]["content"] = [
-                {"type": "text", "text": content},
-                {"type": "text", "text": reminder},
-            ]
-        else:
-            content.append({"type": "text", "text": reminder})
-    else:
-        messages.append({"role": "user", "content": reminder})

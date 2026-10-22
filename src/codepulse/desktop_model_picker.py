@@ -29,8 +29,10 @@ class ModelReasoningSelector(GlassSelector):
 
     def level_text(self):
         selector = self.reasoning_selector
-        if selector is None or not selector.isEnabled():
+        if selector is None:
             return ""
+        if not selector.isEnabled():
+            return '已关闭' if selector.text() == '已关闭' else ''
         return selector.text() or "默认"
 
     def refresh_summary(self, *_args):

@@ -2543,6 +2543,50 @@ def test_unselected_project_and_both_chat_histories_survive_reopen(window):
         reopened.deleteLater()
 
 
+@pytest.mark.parametrize("general", [False, True])
+def test_startup_home_preserves_history_until_explicitly_opened(window, general):
+    original = window.project
+    if general:
+        window.clear_project_selection()
+    window.new_button.click()
+    saved_project = window.project
+    saved_id = window.session_id
+    window.conversation.add_user("启动时不自动打开的历史会话")
+    window.close()
+    key = window._project_session_key(saved_project)
+    assert window._settings.value(key) == saved_id
+
+    # Closing an untouched home must not erase the last-session pointer either.
+    for attempt in range(2):
+        reopened = desktop_glass.SilverDesktopApp(original, start_on_home=True)
+        try:
+            reopened.show()
+            QTest.qWait(100)
+            assert reopened.project == saved_project
+            assert reopened.session_id is None
+            assert not reopened.conversation.history
+            assert not reopened.showing_chat
+            assert not reopened._session_hooks_started
+            assert not reopened.sessions_box.selectedItems()
+            assert reopened._settings.value(key) == saved_id
+            assert load_session(str(saved_project), saved_id)[1].history[0].content == "启动时不自动打开的历史会话"
+            if attempt:
+                item = next(reopened.sessions_box.item(i)
+                            for i in range(reopened.sessions_box.count())
+                            if reopened.sessions_box.item(i).data(Qt.ItemDataRole.UserRole) == saved_id)
+                reopened._open_selected_session(item)
+                QTest.qWait(100)
+                assert reopened.session_id == saved_id
+                assert reopened.showing_chat
+                assert reopened.conversation.history[0].content == "启动时不自动打开的历史会话"
+        finally:
+            reopened.close()
+            reopened.deleteLater()
+            QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            QApplication.processEvents()
+        assert window._settings.value(key) == saved_id
+
+
 def test_clear_selection_during_reply_is_ignored(window):
     original = window.project
     window.busy = True
@@ -2965,7 +3009,7 @@ def test_prompt_gate_passes_and_the_turn_keeps_its_normal_shape(window, monkeypa
 
     class Provider:
         name = model = "gate-check"
-        context_window = 10_000
+        context_window = 128_000
 
         async def stream(self, request):
             seen.append(request)
@@ -2992,7 +3036,7 @@ def test_session_start_fires_once_and_its_prompt_reaches_the_first_request(windo
 
     class Provider:
         name = model = "gate-check"
-        context_window = 10_000
+        context_window = 128_000
 
         async def stream(self, request):
             seen.append(request)

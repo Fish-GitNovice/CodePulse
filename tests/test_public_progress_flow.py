@@ -16,7 +16,7 @@ def test_model_progress_precedes_tools_and_final_answer_stays_independent(window
     final = '两个文件均已检查，检查结果如下。'
 
     class Provider:
-        name, model, context_window = 'offline', 'test-model', 10000
+        name, model, context_window = 'offline', 'test-model', 128_000
         requests = []
 
         async def stream(self, request):

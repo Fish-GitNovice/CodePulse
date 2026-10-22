@@ -7,7 +7,7 @@ import pytest
 import yaml
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QPushButton
 
 from codepulse import desktop_provider_editor as editor_module
 from codepulse.config import ConfigError, load, project_config_path, save_providers
@@ -78,11 +78,11 @@ def test_failed_save_keeps_editor_contents_and_previous_model_list(qapp, tmp_pat
     assert page.active_index() == 0 and not page.providers_changed()
 
 
-def test_switching_modes_preserves_unsaved_connection_drafts(qapp, tmp_path):
+def test_switching_modes_preserves_connection_fields_and_saves_complete_changes(qapp, tmp_path):
     page = build_page(tmp_path, [provider()])
     page._add()
     editor = fill_custom_editor(page)
-    editor._display_name.setText('尚未保存的网关')
+    editor._display_name.setText('我的网关')
     editor._mode.button(0).click()
     editor._preset.setCurrentIndex(editor._preset.findData('deepseek'))
     editor._api_key.setText('offline-deepseek-key')
@@ -90,13 +90,15 @@ def test_switching_modes_preserves_unsaved_connection_drafts(qapp, tmp_path):
     editor._add_model()
     editor._mode.button(1).click()
     assert editor._id.text() == 'added'
-    assert editor._display_name.text() == '尚未保存的网关'
+    assert editor._display_name.text() == '我的网关'
     assert editor._api_key.text() == 'offline-key'
     assert editor._selected_models == ['added-model']
     editor._mode.button(0).click()
     assert editor._api_key.text() == 'offline-deepseek-key'
     assert editor._selected_models == ['deepseek-v4-pro']
-    assert not page.providers_changed()
+    QTest.qWait(20)
+    assert len(page.providers()) == 2
+    assert page.providers()[1].model == 'deepseek-v4-pro'
 
 
 def test_missing_environment_key_cannot_be_saved(qapp, tmp_path, monkeypatch):
@@ -104,10 +106,11 @@ def test_missing_environment_key_cannot_be_saved(qapp, tmp_path, monkeypatch):
     page = build_page(tmp_path, [provider()])
     page._add()
     editor = fill_custom_editor(page)
+    before = page.providers()
     editor._api_key.setText('${CODEPULSE_MISSING_EDITOR_KEY}')
     editor._accept()
     assert page._editor is editor
-    assert not page.providers_changed()
+    assert page.providers() == before
     assert '未设置' in editor._status.text()
 
 
@@ -128,6 +131,35 @@ def test_environment_reference_is_not_replaced_by_plaintext_during_edit(qapp, tm
     save_providers(tmp_path, page.providers())
     raw = yaml.safe_load(path.read_text(encoding='utf-8'))
     assert raw['providers'][0]['api_key'] == '${CODEPULSE_EDITOR_KEY}'
+
+
+def test_key_visibility_toggle_preserves_the_draft_and_cursor(qapp, tmp_path):
+    from PySide6.QtWidgets import QLineEdit
+
+    key = 'sk-offline-' + 'x' * 64
+    page = build_page(tmp_path, [provider(api_key=key)])
+    page._edit(0)
+    editor = page._editor
+    field, button = editor._api_key, editor._reveal_key
+    field.setCursorPosition(12)
+    assert field.echoMode() == QLineEdit.EchoMode.Password
+    assert field.displayText() != key
+
+    button.click()
+    assert field.echoMode() == QLineEdit.EchoMode.Normal
+    assert field.displayText() == key and field.text() == key
+    assert field.cursorPosition() == 12
+    assert button.text() == '隐藏' and button.accessibleName() == '隐藏 API 密钥'
+    assert '明文显示' in field.toolTip()
+
+    button.click()
+    assert field.echoMode() == QLineEdit.EchoMode.Password
+    assert field.text() == key and field.displayText() != key
+    assert field.cursorPosition() == 12
+    assert button.text() == '显示' and button.accessibleName() == '显示 API 密钥'
+    assert '已隐藏' in field.toolTip()
+    editor._accept()
+    assert page.providers()[0].api_key == key
 
 
 def test_invalid_replacement_never_overwrites_a_working_config(tmp_path, monkeypatch):
@@ -155,10 +187,101 @@ def test_custom_validation_rejects_invalid_id_or_endpoint(qapp, tmp_path, identi
     page = build_page(tmp_path, [provider()])
     page._add()
     editor = fill_custom_editor(page, name=identity)
+    before = page.providers()
     editor._base_url.setText(endpoint)
     with pytest.raises(ConfigError):
         editor.collect_all()
-    assert not page.providers_changed()
+    assert page.providers() == before
+
+
+def test_unknown_model_is_rejected_for_a_catalogued_provider(qapp, tmp_path):
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = page._editor
+    editor._api_key.setText('offline-deepseek-key')
+    editor._model.setCurrentText('deepseek-made-up')
+    editor._add_model()
+    assert editor._selected_models == []
+    assert '不在可用列表' in editor._status.text()
+    assert editor._model.findText('deepseek-made-up') == -1
+
+
+def test_enter_does_not_add_typed_text_to_the_candidate_list(qapp, tmp_path):
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = page._editor
+    editor._api_key.setText('offline-deepseek-key')
+    editor._model.setEditText('deepseek-made-up')
+    QTest.keyClick(editor._model.lineEdit(), Qt.Key.Key_Return)
+    assert editor._selected_models == []
+    assert editor._model.findText('deepseek-made-up') == -1
+    assert '不在可用列表' in editor._status.text()
+
+
+def test_saved_model_can_be_restored_after_removal(qapp, tmp_path):
+    page = build_page(tmp_path, [provider(provider='deepseek', model='deepseek-chat',
+                                          base_url='https://api.deepseek.com'), provider('other')])
+    page._edit(0)
+    editor = page._editor
+    editor._remove_model('deepseek-chat')
+    assert editor._selected_models == []
+    editor._model.setCurrentText('deepseek-chat')
+    editor._add_model()
+    assert editor._selected_models == ['deepseek-chat']
+
+
+def test_preset_pointed_at_a_proxy_still_allows_manual_model_ids(qapp, tmp_path):
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = page._editor
+    editor._base_url.setText('https://gateway.example/v1')
+    editor._api_key.setText('offline-gateway-key')
+    editor._model.setCurrentText('proxy-model')
+    editor._add_model()
+    assert editor._selected_models == ['proxy-model']
+
+
+def test_failed_catalog_fetch_keeps_manual_entry_available(qapp, tmp_path, monkeypatch):
+    from codepulse.llm import catalog
+
+    def fail(cfg):
+        raise RuntimeError('offline')
+
+    monkeypatch.setattr(catalog, 'list_provider_models', fail)
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = page._editor
+    editor._api_key.setText('offline-deepseek-key')
+    editor._fetch_models()
+    for _ in range(100):
+        QTest.qWait(10)
+        if editor._fetch_job is None:
+            break
+    assert editor._catalog_unavailable
+    editor._model.setCurrentText('some-other-model')
+    editor._add_model()
+    assert editor._selected_models == ['some-other-model']
+
+
+def test_live_catalog_authorises_its_models_even_on_a_custom_endpoint(qapp, tmp_path, monkeypatch):
+    from codepulse.llm import catalog
+    monkeypatch.setattr(catalog, 'list_provider_models', lambda cfg: ['remote-model'])
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = fill_custom_editor(page)
+    editor._fetch_models()
+    for _ in range(100):
+        QTest.qWait(10)
+        if editor._fetch_job is None:
+            break
+    assert editor._catalog_models == {'remote-model'}
+    editor._model.setCurrentText('remote-model')
+    editor._add_model()
+    assert editor._selected_models == ['added-model', 'remote-model']
+    editor._model.setCurrentText('remote-made-up')
+    editor._add_model()
+    assert editor._selected_models == ['added-model', 'remote-model']
+    assert '不在可用列表' in editor._status.text()
 
 
 def test_empty_model_directory_and_duplicate_ids_are_rejected(qapp, tmp_path):
@@ -169,7 +292,7 @@ def test_empty_model_directory_and_duplicate_ids_are_rejected(qapp, tmp_path):
         editor.collect_all()
     editor._id.setText('other')
     editor._remove_model('added-model')
-    assert not editor._save.isEnabled()
+    assert editor._models.isHidden()
     with pytest.raises(ConfigError, match='至少'):
         editor.collect_all()
 
@@ -265,7 +388,7 @@ def test_probe_uses_saved_headers_and_masks_secrets_in_feedback(qapp, tmp_path, 
     page = build_page(tmp_path, [original])
     page._edit(0)
     editor = page._editor
-    editor._run_probe()
+    editor._probe_model(original.model)
     for _ in range(100):
         QTest.qWait(10)
         if editor._probe is None:
@@ -274,7 +397,7 @@ def test_probe_uses_saved_headers_and_masks_secrets_in_feedback(qapp, tmp_path, 
     assert seen[0].params == original.params
     assert '认证失败' in editor._status.text()
     assert original.api_key not in editor._status.text()
-    assert editor._test.isEnabled()
+    assert editor._models.findChild(QPushButton, 'providerModelTest').isEnabled()
     assert not page.providers_changed()
 
 
@@ -290,7 +413,8 @@ def test_inline_editor_does_not_clip_controls_in_narrow_settings(qapp, tmp_path,
     page.host.setFixedWidth(400)
     page.host.show()
     QApplication.processEvents()
-    for field in (editor._id, editor._base_url, editor._protocol, editor._api_key, editor._save):
+    test_button = editor._models.findChild(QPushButton, 'providerModelTest')
+    for field in (editor._id, editor._base_url, editor._protocol, editor._api_key, test_button):
         origin = field.mapTo(editor.panel, field.rect().topLeft())
         assert origin.x() >= 0
         assert origin.x()+field.width() <= editor.panel.width()
@@ -305,8 +429,7 @@ def test_inline_save_reloads_runtime_models_and_preserves_other_sections(qapp, w
     editor = page._editor
     editor._model.setCurrentText('deepseek-v4-pro')
     editor._add_model()
-    editor._accept()
-    assert page._editor is None
+    assert page._editor is editor
     assert [cfg.model for cfg in window.providers] == ['deepseek-chat', 'deepseek-v4-pro']
     assert window.provider_menu.count() == 2
     assert page._list_layout.count() == 1
@@ -317,6 +440,19 @@ def test_inline_save_reloads_runtime_models_and_preserves_other_sections(qapp, w
     raw = yaml.safe_load(project_config_path(window.project).read_text(encoding='utf-8'))
     assert raw['mcp_servers'] == {'echo': {'command': 'echo-server'}}
     assert len(load(project_config_path(window.project)).providers) == 2
+
+
+def test_rejected_model_never_reaches_the_composer_picker(qapp, window):
+    window._open_settings_now()
+    page = window._settings_builder._models_page
+    page._edit(0)
+    editor = page._editor
+    editor._model.setCurrentText('deepseek-made-up')
+    editor._add_model()
+    assert editor._selected_models == ['deepseek-chat']
+    editor._accept()
+    assert window.provider_menu.count() == 1
+    assert window.provider_menu.text() == 'deepseek-chat'
 
 
 def test_actual_disk_failure_keeps_runtime_and_form_intact(qapp, window, monkeypatch):
@@ -338,3 +474,38 @@ def test_actual_disk_failure_keeps_runtime_and_form_intact(qapp, window, monkeyp
     assert [cfg.model for cfg in window.providers] == ['deepseek-chat']
     assert page.providers_changed() is False
     assert path.read_bytes() == before
+
+
+# ── 每个模型都能单独验一次 ──────────────────────────────────
+
+def test_model_rows_offer_their_own_test_action(qapp, tmp_path, monkeypatch):
+    """每个模型保留独立测试入口，不再显示底部的重复按钮。"""
+    from PySide6.QtWidgets import QPushButton
+    from codepulse import desktop_models
+
+    seen = []
+
+    def probe(config):
+        seen.append(config.model)
+        return True, "连接正常"
+
+    monkeypatch.setattr(desktop_models, 'probe_provider', probe)
+    page = build_page(tmp_path, [provider()])
+    page._edit(0)
+    editor = page._editor
+    assert not any(button.text() == '测试连接' for button in editor.panel.findChildren(QPushButton))
+    editor._model.setCurrentText('second-model')
+    editor._add_model()
+    # 重渲染是"先藏旧行、再 deleteLater"，不冲一遍队列会数到上一批的按钮。
+    from PySide6.QtCore import QEvent
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    buttons = editor._models.findChildren(QPushButton, 'providerModelTest')
+    assert len(buttons) == 2
+    buttons[1].click()
+    for _ in range(100):
+        QTest.qWait(10)
+        if editor._probe is None:
+            break
+    assert seen == ['second-model']
+    assert 'second-model' in editor._status.text()
+    assert '连接成功' in editor._status.text()

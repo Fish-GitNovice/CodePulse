@@ -96,7 +96,7 @@ def test_main_creates_splash_after_single_instance_guard():
     source = inspect.getsource(desktop_glass.main)
     guard = source.find("instance.acquire()")
     splash = source.find("SplashScreen()")
-    window = source.find("SilverDesktopApp(Path(__file__).resolve().parents[2])")
+    window = source.find("SilverDesktopApp(Path(__file__).resolve().parents[2], start_on_home=True)")
 
     assert guard != -1, "main() 里应保留单实例守卫"
     assert splash != -1, "main() 里应创建 splash"

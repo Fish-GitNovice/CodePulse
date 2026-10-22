@@ -31,7 +31,7 @@ CUSTOM_AGENT_DISALLOWED_TOOLS: list[str] = []
 
 # 后台子 Agent 的白名单：只有基础读写、搜索、命令与 Skill 工具。
 ASYNC_AGENT_ALLOWED_TOOLS: list[str] = [
-    "read_file", "read_image", "write_file", "edit_file",
+    "read_file", "read_image", "write_file", "edit_file", "generate_image",
     "glob", "grep",
     "web_search", "web_fetch", "get_weather",
     "bash",

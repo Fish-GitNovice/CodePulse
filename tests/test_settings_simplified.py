@@ -1,7 +1,7 @@
 """Three-category settings retain working defaults without exposing advanced UI."""
 from dataclasses import replace
 
-from PySide6.QtWidgets import QListWidget, QLineEdit, QStackedWidget, QWidget
+from PySide6.QtWidgets import QListWidget, QLineEdit, QSpinBox, QStackedWidget, QWidget
 
 from codepulse.desktop_settings_widgets import FontSizeChoice, SettingRow
 from test_desktop_redesign import app, window, settle
@@ -14,13 +14,32 @@ def test_only_common_settings_are_shown_and_hidden_values_survive_edits(window):
     nav = page.findChild(QListWidget, 'settingsCategories')
     assert [nav.item(i).text() for i in range(nav.count())] == ['通用设置', '模型', '工具']
     assert page.findChild(QStackedWidget, 'settingsContents').count() == 4
-    for name in ('settingsMaxIterations', 'appearance_scrollbar_width', 'appearance_glass_opacity',
+    # 轮次上限是例外：它会直接决定"任务能不能做完"，必须让用户改得到；
+    # 其余外观/排版细项仍然不暴露。
+    for name in ('appearance_scrollbar_width', 'appearance_glass_opacity',
                  'appearance_chat_font_family', 'typographySpecimen', 'wallpaperFit'):
         assert page.findChild(QWidget, name) is None
     page.findChild(FontSizeChoice, 'appearance_chat_font_size').setValue(18)
     assert window.preferences.max_iterations == 17
     assert window.preferences.scrollbar_width == 22
     assert window.preferences.glass_opacity == 47
+
+
+def test_max_iterations_control_edits_the_limit(window):
+    """设置里的「自动执行轮次上限」要能改、能落盘、能回读。"""
+    window._open_settings_now()
+    page = window._settings_dialog
+    rounds = page.findChild(QSpinBox, 'settingsMaxIterations')
+    assert rounds is not None
+    assert rounds.value() == window.preferences.max_iterations
+    # 默认上限必须够写一个项目：25 轮那种量级会让长任务半路停下。
+    assert rounds.value() >= 100
+    rounds.setValue(600)
+    settle(window)
+    assert window.preferences.max_iterations == 600
+    page.reject()
+    window._open_settings_now()
+    assert window._settings_dialog.findChild(QSpinBox, 'settingsMaxIterations').value() == 600
 
 
 def test_size_dropdown_follows_into_input_and_persists(window):

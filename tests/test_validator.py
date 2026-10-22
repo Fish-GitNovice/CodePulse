@@ -1,10 +1,26 @@
 """validator 单测：上下文窗口解析的回退链。"""
 
+import pytest
+
 from codepulse.llm.validator import resolve_context_window
 
 
 def test_explicit_config_wins():
     assert resolve_context_window(500_000, "claude-sonnet-4-6") == 500_000
+
+
+@pytest.mark.parametrize('model', [
+    'qwen3.6-flash', 'qwen3.6-flash-2026-04-16',
+    ' QWEN3.6-FLASH ', 'alibaba/qwen3.6-flash', 'qwen3.6-flash-us',
+])
+def test_qwen_flash_window_is_recognized_through_compatible_endpoints(model):
+    assert resolve_context_window(None, model, 'openai-compat') == 1_000_000
+    assert resolve_context_window(200_000, model, 'openai-compat') == 200_000
+
+
+@pytest.mark.parametrize('model', ['qwen3.6-flash-custom', 'qwen3.6-flash-lite', 'my-qwen3.6-flash'])
+def test_qwen_custom_variants_keep_the_conservative_fallback(model):
+    assert resolve_context_window(None, model, 'openai-compat') == 128_000
 
 
 def test_substring_map_hits():

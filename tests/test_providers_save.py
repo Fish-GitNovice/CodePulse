@@ -61,30 +61,30 @@ def test_effective_path_defaults_to_new_project_file(tmp_path):
 def test_mapping_keeps_use_shorthand_to_three_lines():
     """目录收录的服务商应写回 `use:` 三行，而不是把协议/端点重复一遍。"""
     cfg = ProviderConfig(name="deepseek", protocol="openai-compat", api_key="${DEEPSEEK_API_KEY}",
-                         model="deepseek-chat", provider="deepseek")
+                         model="deepseek-flash", provider="deepseek")
     mapping = provider_mapping(cfg)
-    assert mapping == {"use": "deepseek", "api_key": "${DEEPSEEK_API_KEY}", "model": "deepseek-chat"}
+    assert mapping == {"use": "deepseek", "api_key": "${DEEPSEEK_API_KEY}", "model": "deepseek-flash"}
 
 
 def test_mapping_omits_preset_derived_window():
     """上下文窗口若只是从目录预设推出来的，就不该写进文件把它锁死。"""
     cfg = ProviderConfig(name="deepseek", protocol="openai-compat", api_key="k",
-                         model="deepseek-chat", provider="deepseek",
-                         context_window=64_000)
+                         model="deepseek-flash", provider="deepseek",
+                         context_window=1_000_000)
     assert "context_window" not in provider_mapping(cfg)
 
 
 def test_mapping_omits_default_output_budget():
     """4096 是"没设过"的表示，不该落盘。"""
     cfg = ProviderConfig(name="deepseek", protocol="openai-compat", api_key="k",
-                         model="deepseek-chat", provider="deepseek",
+                         model="deepseek-flash", provider="deepseek",
                          max_output_tokens=4096)
     assert "max_output_tokens" not in provider_mapping(cfg)
 
 
 def test_mapping_keeps_non_default_output_budget():
     cfg = ProviderConfig(name="deepseek", protocol="openai-compat", api_key="k",
-                         model="deepseek-chat", provider="deepseek",
+                         model="deepseek-flash", provider="deepseek",
                          max_output_tokens=8_192)
     assert provider_mapping(cfg)["max_output_tokens"] == 8_192
 
@@ -92,12 +92,12 @@ def test_mapping_keeps_non_default_output_budget():
 def test_mapping_keeps_user_pinned_window():
     """用户手填的窗口与预设不同时必须落盘，否则重载就被改回去了。"""
     cfg = ProviderConfig(name="deepseek", protocol="openai-compat", api_key="k",
-                         model="deepseek-chat", provider="deepseek", context_window=32_000)
+                         model="deepseek-flash", provider="deepseek", context_window=32_000)
     assert provider_mapping(cfg)["context_window"] == 32_000
 
 
 def test_mapping_omits_default_noise():
-    """thinking=False / max_output=4096 是默认值，不写。"""
+    """thinking=None / max_output=4096 是默认值，不写。"""
     cfg = ProviderConfig(name="custom", protocol="openai-compat", api_key="k",
                          model="m", base_url="https://x/v1")
     mapping = provider_mapping(cfg)
@@ -110,12 +110,12 @@ def test_mapping_omits_default_noise():
 def test_mapping_writes_capabilities_only_when_explicit():
     """自动推断的能力不该写盘（否则模型升级后推断结果就永远不生效了）。"""
     inferred = ProviderConfig(name="deepseek", protocol="openai-compat", api_key="k",
-                              model="deepseek-chat", provider="deepseek",
+                              model="deepseek-flash", provider="deepseek",
                               capabilities=frozenset({"tool_use", "streaming"}))
     assert "capabilities" not in provider_mapping(inferred)
 
     pinned = ProviderConfig(name="deepseek", protocol="openai-compat", api_key="k",
-                            model="deepseek-chat", provider="deepseek",
+                            model="deepseek-flash", provider="deepseek",
                             capabilities=frozenset({"tool_use", "vision"}),
                             capabilities_explicit=True)
     assert provider_mapping(pinned)["capabilities"] == ["tool_use", "vision"]
@@ -138,7 +138,7 @@ def test_mapping_keeps_sampling_and_client_knobs():
 def test_mapping_keeps_custom_base_url_for_preset():
     """把内置服务商指到中转站：端点与预设不同，必须显式落盘。"""
     cfg = ProviderConfig(name="deepseek", protocol="openai-compat", api_key="k",
-                         model="deepseek-chat", provider="deepseek",
+                         model="deepseek-flash", provider="deepseek",
                          base_url="https://proxy.example.com/v1")
     assert provider_mapping(cfg)["base_url"] == "https://proxy.example.com/v1"
 
@@ -150,15 +150,15 @@ def test_save_then_load_round_trips(tmp_path, monkeypatch):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
     project = tmp_path / "proj"
     cfg = ProviderConfig(name="deepseek", protocol="openai-compat",
-                         api_key="${DEEPSEEK_API_KEY}", model="deepseek-chat", provider="deepseek")
+                         api_key="${DEEPSEEK_API_KEY}", model="deepseek-flash", provider="deepseek")
     path = save_providers(project, [cfg])
     assert path == project_config_path(project)
 
     reloaded = load(path).providers[0]
     assert reloaded.name == "deepseek"
-    assert reloaded.model == "deepseek-chat"
+    assert reloaded.model == "deepseek-flash"
     assert reloaded.protocol == "openai-compat"
-    assert reloaded.context_window == 64_000  # 目录预设补回
+    assert reloaded.context_window == 1_000_000  # 目录预设补回
     assert "tool_use" in reloaded.capabilities
 
 
@@ -172,7 +172,7 @@ def test_save_preserves_other_top_level_keys(tmp_path):
         "features": {"tools": True},
     })
     save_providers(project, [ProviderConfig(name="deepseek", protocol="openai-compat",
-                                            api_key="k", model="deepseek-chat", provider="deepseek")])
+                                            api_key="k", model="deepseek-flash", provider="deepseek")])
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     assert data["mcp_servers"] == {"echo": {"command": "echo-server"}}
     assert data["features"] == {"tools": True}
@@ -215,7 +215,7 @@ def test_save_writes_global_file_when_that_is_what_loads(tmp_path):
     global_cfg = tmp_path / "global.yaml"
     write_yaml(global_cfg, {"providers": [{"use": "openai", "api_key": "${OPENAI_API_KEY}", "model": "gpt-4o"}]})
     path = save_providers(project, [ProviderConfig(name="deepseek", protocol="openai-compat",
-                                                   api_key="k", model="deepseek-chat", provider="deepseek")],
+                                                   api_key="k", model="deepseek-flash", provider="deepseek")],
                           user_config=global_cfg)
     assert path == global_cfg
     assert not project_config_path(project).exists()

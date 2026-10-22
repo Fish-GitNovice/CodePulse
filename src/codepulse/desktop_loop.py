@@ -31,9 +31,10 @@ from . import desktop_events as events
 import asyncio
 import concurrent.futures
 import threading
+import time
 
 from . import __version__
-from .agent import Agent, Event
+from .agent import MAX_ITERATIONS, Agent, Event
 # 能力模式（性能挡位）的档位定义、提示词约束与 token 预算收敛在 codepulse.capability，
 # 终端版与桌面端共用同一份，避免两端漂移。这里保留同名导出，历史导入路径继续可用。
 from .capability import CAPABILITY_DIRECTIVES, CAPABILITY_TOKEN_BUDGET, apply_output_budget
@@ -46,6 +47,7 @@ from .llm import new_provider
 from .permission import PermissionEngine
 from .sessions import save_session
 from .tool import new_default_registry, with_cwd
+from .request_trace import digest
 
 
 def _dispatch_work(worker, coro) -> None:
@@ -151,6 +153,8 @@ class TurnRunner:
 
     def _run_turn(self) -> None:
         controller = getattr(self, "session_controller", None)
+        backend = getattr(self, "project_backend", None)
+        pool = getattr(backend, 'connections', None)
         messages = events.bind_events(self.messages, controller.identity if controller is not None else None)
         provider_cfg = self.providers[self.provider_index]
         effective_config = getattr(self, "_effective_provider_config", None)
@@ -164,11 +168,23 @@ class TurnRunner:
         async def work():
             provider = None
             mcp = None
+            leases = []
+            spare_client = None
+            pooled_provider = pooled_mcp = False
+            startup_started = time.perf_counter()
+            startup = {}
             try:
                 cancel_requested = getattr(self, "_cancel_requested", None)
                 if cancel_requested is not None and cancel_requested.is_set():
                     raise asyncio.CancelledError
                 registry = new_default_registry(self.project)
+                image_tool = registry.get("generate_image")
+                if image_tool is not None:
+                    # Resolve lazily: an invalid optional image configuration
+                    # must not prevent ordinary chat from starting.
+                    image_tool.user_config = getattr(self, "user_config_path", None)
+                    config_path = getattr(self, "_model_config_path", None)
+                    image_tool.fallback_config = config_path() if callable(config_path) else None
                 add_extra_tools = getattr(self, "register_extra_tools", None)
                 if callable(add_extra_tools):
                     try:
@@ -191,7 +207,26 @@ class TurnRunner:
                                  trust_path=getattr(self, "mcp_trust_path", None))
                 if mcp.manager.servers:
                     messages.put(events.Stage("正在连接工具服务"))
-                await mcp.connect()
+                connect_started = time.perf_counter()
+                if pool is not None:
+                    candidate = mcp
+                    async def connect_mcp():
+                        try:
+                            await candidate.connect()
+                            return candidate
+                        except BaseException:
+                            await candidate.close()
+                            raise
+                    lease = await pool.acquire('mcp', mcp.connection_key(), connect_mcp, reusable=mcp.can_reuse)
+                    leases.append(lease)
+                    pooled_mcp = True
+                    startup['mcp_reused'] = lease.resource is not mcp
+                    if lease.resource is not mcp:
+                        mcp.reuse(lease.resource)
+                else:
+                    await mcp.connect()
+                    startup['mcp_reused'] = False
+                startup['mcp_connect_ms'] = round((time.perf_counter() - connect_started) * 1000, 3)
                 self.tool_count = registry.count()
                 summary = [
                     (name, f"已连接 · {len(mcp.manager.tools_of(name))} 个工具")
@@ -201,8 +236,30 @@ class TurnRunner:
                     (name, f"连接失败 · {error}") for name, error in mcp.manager.errors.items()
                 ]
                 self.mcp_summary = summary
-                provider = DesktopProvider(new_provider(provider_cfg), provider_cfg,
+                provider_started = time.perf_counter()
+                raw_provider = new_provider(provider_cfg)
+                client = getattr(raw_provider, '_client', None)
+                spare_client = client
+                if pool is not None and client is not None:
+                    key = digest({name: getattr(provider_cfg, name, None) for name in
+                                  ('protocol', 'api_key', 'base_url', 'headers', 'timeout', 'max_retries')})
+                    async def new_client():
+                        return client
+                    lease = await pool.acquire('llm', key, new_client,
+                                               reusable=lambda resource: not resource.is_closed())
+                    leases.append(lease)
+                    pooled_provider = True
+                    raw_provider._client = lease.resource
+                    if lease.resource is client:
+                        spare_client = None  # Ownership transferred to the pool.
+                    startup['http_reused'] = lease.resource is not client
+                    if lease.resource is not client:
+                        await client.close()
+                        spare_client = None
+                provider = DesktopProvider(raw_provider, provider_cfg,
                                            attachment_context=getattr(self, "_turn_attachment_context", ""))
+                spare_client = None
+                startup['provider_prepare_ms'] = round((time.perf_counter() - provider_started) * 1000, 3)
                 # 能力模式的底层生效：按档位改写单轮 token 预算（硬约束）。快速档压到
                 # 1024，极致档放大到 8192；均匀档不覆盖、沿用 config 原值。三个 provider
                 # 都读 self._max_output_tokens，直接改底层 provider 实例即可。
@@ -214,7 +271,6 @@ class TurnRunner:
                 self.live_registry = registry
                 self.live_permission = permission
                 permission_prompt = lambda request: self._permission_through(messages, request)
-                backend = getattr(self, "project_backend", None)
                 if backend is not None:
                     backend.host = self._subagent_host()
                     child_sink = self.messages.bind(events.EventScope(self.project))
@@ -237,14 +293,15 @@ class TurnRunner:
                                    cwd=active_cwd or str(self.project),
                                    version=__version__, permission_engine=permission,
                                    permission_prompt=permission_prompt if hasattr(self, "_permission_through") else self._ask_permission,
-                                   max_iterations=getattr(self, "max_iterations", 25),
+                                   max_iterations=getattr(self, "max_iterations", MAX_ITERATIONS),
                                    active_skills=getattr(self, "active_skills", None),
                                    hook_engine=getattr(self, "hook_engine", None),
                                    tool_filter=getattr(self, "team_tool_filter", None), **options)
                 self.agent.turn_id = getattr(controller, 'turn_id', '')
                 self.agent.trace_context = {'mcp_connections': {
                     **{name: 'connected' for name in mcp.manager.clients},
-                    **{name: 'failed' for name in mcp.manager.errors}}}
+                    **{name: 'failed' for name in mcp.manager.errors}}, 'startup': {
+                        **startup, 'duration_ms': round((time.perf_counter() - startup_started) * 1000, 3)}}
                 with with_cwd(active_cwd):
                     stream = controller.run(self.agent) if controller is not None else self.agent.run(self.conversation)
                     async for event in stream:
@@ -260,10 +317,21 @@ class TurnRunner:
                     self.conversation.add_assistant(ERROR_NOTICE)
                 messages.put(events.Failure(f"{type(exc).__name__}: {exc}"))
             finally:
-                backend = getattr(self, "project_backend", None)
+                # 每一步独立兜底：任何一步抛异常都不能跳过后面的资源释放。
+                try:
+                    if spare_client is not None:
+                        await spare_client.close()
+                except Exception:
+                    pass
+                try:
+                    if pool is not None:
+                        await pool.release(leases, background_active=backend.background_active())
+                except Exception:
+                    pass
                 try:
                     if backend is not None:
-                        await backend.release_resources(provider, mcp)
+                        await backend.release_resources(None if pooled_provider else provider,
+                                                        None if pooled_mcp else mcp)
                     else:
                         if mcp is not None:
                             await mcp.close()
