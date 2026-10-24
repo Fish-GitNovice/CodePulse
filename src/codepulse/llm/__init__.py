@@ -290,7 +290,8 @@ def stream_client(client, request: Request, configured_retries: int | None):
     SDK calls still use their defaults; only Agent/summary loops opt into this.
     """
     options = getattr(client, 'with_options', None)
-    if request.managed_retries and configured_retries is None and callable(options):
+    if (request.managed_retries and configured_retries is None
+            and getattr(client, 'max_retries', None) != 0 and callable(options)):
         return options(max_retries=0)
     return client
 
