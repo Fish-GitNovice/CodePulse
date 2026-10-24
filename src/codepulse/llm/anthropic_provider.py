@@ -41,6 +41,7 @@ from . import (
     generation_options,
     normalize_request,
     request_context,
+    stream_client,
 )
 from .errors import (
     AuthenticationError,
@@ -113,6 +114,7 @@ class AnthropicProvider:
             api_key=cfg.api_key, base_url=cfg.base_url or None, **client_options(cfg)
         )
         self._model = cfg.model
+        self._configured_retries = cfg.max_retries
         self._name = cfg.name
         self._thinking = cfg.thinking is True and not cfg.model.lower().split('/')[-1].startswith('deepseek')
         self._max_output_tokens = output_budget(cfg)
@@ -144,6 +146,7 @@ class AnthropicProvider:
         tools: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         req = normalize_request(request, system, tools)
+        client = stream_client(self._client, req, self._configured_retries)
         # 1. 内部消息 → Anthropic 块结构（合并连续 user、保签名）
         messages = build_anthropic_messages(req.messages, include_unsigned_thinking=
                                             self._model.lower().split("/")[-1].startswith("deepseek"))
@@ -207,7 +210,7 @@ class AnthropicProvider:
 
         try:
             # async with：流结束 / 异常 / 取消时连接都由 SDK 自动释放
-            async with self._client.messages.stream(**kwargs) as stream:
+            async with client.messages.stream(**kwargs) as stream:
                 async for event in stream:
                     etype = event.type
                     if etype == "message_start":

@@ -1,7 +1,7 @@
 [project]
 name = "codepulse"
 version = "0.1.0"
-description = "CodePulse —— 从零构建的 Claude Code 风格终端与桌面 AI Agent"
+description = "CodePulse —— 面向研究、创作、文档、数据、本机任务与软件开发的通用 AI Agent"
 requires-python = ">=3.12"
 dependencies = [
     "PySide6-Essentials>=6.8,<7",
@@ -11,6 +11,10 @@ dependencies = [
     "pyte>=0.8.2,<0.9",
     "ptyprocess>=0.7,<1; sys_platform != 'win32'",
     "pillow>=11,<13",
+    "pypdf[crypto]>=6,<7",
+    "python-docx>=1.2,<2",
+    "openpyxl>=3.1.5,<4",
+    "xlrd>=2,<3",
     "textual>=1.0",
     "rich>=13",
     "anthropic>=0.50",
@@ -20,10 +24,16 @@ dependencies = [
     "mcp>=1.30,<2",
     "mcp-server-fetch>=2026.8.18",
     "jsonschema>=4.20,<5",
+    "playwright>=1.58,<2",
+    "APScheduler>=3.11,<4",
+    "SQLAlchemy>=2,<3",
+    "filelock>=3.20,<4",
+    "tzdata>=2025.1",
 ]
 
 [project.scripts]
 codepulse = "codepulse.cli:main"
+codepulse-automation = "codepulse.automation.__main__:main"
 
 [project.optional-dependencies]
 test = ["pytest>=8", "pytest-asyncio>=0.24", "jsonschema>=4.20,<5"]
@@ -37,3 +47,13 @@ packages = ["src/codepulse"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+extend-exclude = [".venv", "build", "dist", ".codepulse"]
+
+[tool.ruff.lint]
+# 只开「一定是错误」的规则：语法错误、未定义名、无效的比较/断言写法。
+# 未使用导入（F401）与测试里对 fixture 的重复导入（F811）在现有代码里既有待
+# 清理项也有刻意保留项，暂不作为门禁，避免一次改上百处带来回归风险。
+select = ["E9", "F63", "F7", "F82"]

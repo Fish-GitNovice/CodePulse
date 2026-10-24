@@ -64,8 +64,8 @@ def test_explicit_theme_save_survives_a_fresh_settings_reader(settings, tmp_path
 def test_first_project_migrates_once_and_next_project_cannot_replace_it(settings, tmp_path):
     first = tmp_path / "first"
     second = tmp_path / "second"
-    expected = write_project(first, theme="dark", glass_opacity=25, max_iterations=40)
-    write_project(second, theme="light", glass_opacity=70, max_iterations=5)
+    expected = write_project(first, theme="dark", glass_opacity=25)
+    write_project(second, theme="light", glass_opacity=70)
 
     assert panels.load_window_preferences(first, 2, settings=settings) == expected
     settings.writes.clear()
@@ -261,7 +261,9 @@ def test_project_yaml_failure_does_not_modify_application_profile(settings, tmp_
 
 def test_repairing_unrelated_settings_does_not_overwrite_a_newer_theme(settings, tmp_path, monkeypatch):
     panels.save_window_preferences(tmp_path, Preferences(theme="dark"), settings=settings)
-    settings.setValue("preferences/max_iterations", "broken")
+    # max_iterations 已收归程序管理（不在 PREFERENCE_FIELDS 里，不会被修复），
+    # 换一个仍然由用户偏好负责的字段当损坏样本。
+    settings.setValue("preferences/glass_opacity", "broken")
     settings.sync()
     original = panels._store_preferences
 
@@ -274,7 +276,7 @@ def test_repairing_unrelated_settings_does_not_overwrite_a_newer_theme(settings,
     monkeypatch.setattr(panels, "_store_preferences", another_instance_changes_theme)
     panels.load_window_preferences(tmp_path, 1, settings=settings)
     assert reopen(settings).value("preferences/theme") == "light"
-    assert int(reopen(settings).value("preferences/max_iterations")) == Preferences().max_iterations
+    assert int(reopen(settings).value("preferences/glass_opacity")) == Preferences().glass_opacity
 
 
 def test_standalone_yaml_save_keeps_the_existing_api(settings, tmp_path):

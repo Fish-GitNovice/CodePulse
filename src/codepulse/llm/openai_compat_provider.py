@@ -31,6 +31,7 @@ from . import (
     generation_options,
     normalize_request,
     request_context,
+    stream_client,
 )
 from .errors import (
     AuthenticationError,
@@ -57,6 +58,7 @@ class OpenAICompatProvider:
             api_key=cfg.api_key, base_url=cfg.base_url or None, **client_options(cfg)
         )
         self._model = cfg.model
+        self._configured_retries = cfg.max_retries
         self._name = cfg.name
         self._max_output_tokens = output_budget(cfg)
         self._context_window = resolve_context_window(cfg.context_window, cfg.model, cfg.protocol)
@@ -90,6 +92,7 @@ class OpenAICompatProvider:
         tools: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         req = normalize_request(request, system, tools)
+        client = stream_client(self._client, req, self._configured_retries)
         # 1. 内部消息 → Chat Completions 结构，system 插队为首条消息
         #    （该协议没有独立 system 参数，和 Responses 不同）
         messages = build_chat_completion_messages(
@@ -123,12 +126,14 @@ class OpenAICompatProvider:
         stop_reason = None
         usage_in = usage_out = cache_read = cache_write = 0
         usage_available = cache_read_available = False
+        reasoning_tokens = 0
+        reasoning_tokens_available = False
         calls: dict[int, dict[str, Any]] = {}
         thinking_parts: list[str] = []
 
         try:
             try:
-                stream = await self._client.chat.completions.create(**kwargs)
+                stream = await client.chat.completions.create(**kwargs)
             except _openai.BadRequestError as exc:
                 detail = str(exc).lower()
                 # Retry only a rejected optional usage parameter, before any
@@ -142,7 +147,7 @@ class OpenAICompatProvider:
                 if req.audit is not None:
                     req.audit('usage_fallback')
                 record_transport(req, kwargs, 'openai-compat')
-                stream = await self._client.chat.completions.create(**kwargs)
+                stream = await client.chat.completions.create(**kwargs)
             async with stream:
                 async for chunk in stream:
                     usage = getattr(chunk, "usage", None)
@@ -150,6 +155,10 @@ class OpenAICompatProvider:
                         usage_available = True
                         usage_in = getattr(usage, "prompt_tokens", 0) or 0
                         usage_out = getattr(usage, "completion_tokens", 0) or 0
+                        output_details = getattr(usage, 'completion_tokens_details', None)
+                        reasoning = getattr(output_details, 'reasoning_tokens', None)
+                        reasoning_tokens_available = reasoning is not None
+                        reasoning_tokens = reasoning or 0
                         details = getattr(usage, "prompt_tokens_details", None)
                         cached = getattr(details, "cached_tokens", None)
                         if cached is None:
@@ -203,6 +212,8 @@ class OpenAICompatProvider:
                 input_includes_cache=True,
                 usage_available=usage_available,
                 cache_read_available=cache_read_available,
+                reasoning_tokens=reasoning_tokens,
+                reasoning_tokens_available=reasoning_tokens_available,
             )
             # Missing usage retains zero counters, with availability reported separately.
         except asyncio.CancelledError:

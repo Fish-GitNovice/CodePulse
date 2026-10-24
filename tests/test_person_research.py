@@ -65,6 +65,9 @@ def test_failed_supplement_keeps_first_evidence_without_endless_retries(monkeypa
 
 
 def test_general_queries_do_not_pay_for_profile_research(monkeypatch, tmp_path):
+    async def fetch(url):
+        return url, '<p>少羽公开的游戏作品介绍</p>', 'text/html'
+    monkeypatch.setattr(web, 'fetch_public_page', fetch)
     calls = []
     async def provider(*args):
         calls.append(args)

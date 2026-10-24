@@ -51,7 +51,8 @@ def test_local_queries_review_persistence_and_clear_recovery(monkeypatch, tmp_pa
         app, provider = make_app(monkeypatch, tmp_path)
         app.memory_manager.project_dir.mkdir(parents=True)
         (app.memory_manager.project_dir / "note.md").write_text("private body", encoding="utf-8")
-        async with app.run_test(size=(120, 38)) as pilot:
+        # 帮助面板是整块 Static、不滚动：高度要够放下全部命令（含 8 个 Skill）。
+        async with app.run_test(size=(120, 46)) as pilot:
             for command in ("/Help", "/status", "/memory", "/permission", "/session", "/unknown", "/session extra"):
                 await submit(app, pilot, command)
             assert not provider.requests and not app.conversation.history
@@ -113,8 +114,8 @@ def test_completion_keyboard_navigation_esc_tab_unknown_and_multiline(monkeypatc
             assert app.query_one("#completion", Static).size.height <= 8
             input_area.load_text("/s")
             await pilot.pause()
-            assert [cmd.name for cmd in app.completion.items] == ["session", "settings", "skill", "status"]
-            await pilot.press("down", "down", "down")
+            assert [cmd.name for cmd in app.completion.items] == ["schedules", "session", "settings", "skill", "spreadsheets", "status"]
+            await pilot.press("down", "down", "down", "down", "down")
             assert app.completion.selected().name == "status"
             assert input_area.text == "/s", "菜单方向键不能切换输入历史"
             await pilot.press("tab")

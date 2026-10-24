@@ -6,7 +6,7 @@ from pathlib import Path
 from PySide6.QtCore import QByteArray, QEvent, QObject, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from . import desktop_theme as theme
 from .desktop_tooltip import anchored_position
@@ -120,6 +120,68 @@ def popup_open(popup) -> bool:
         return False
 
 
+def settle_popup_trigger(trigger, *, mouse_dismissed: bool = True) -> None:
+    """弹层收起后，把触发器从 `:hover` / `:focus` 的灰底里拉回**静止态**。
+
+    这是本项目的统一设计约定：**任何"点击开合的弹层触发器"，在弹层关闭后的
+    下一轮事件循环里必须回到静止外观**——不残留悬停灰底，也不残留焦点灰底。
+    写新的弹层触发器时不需要（也不应该）自己实现这套清理：
+
+    * 弹层是 `WhitePopup` 子类 → 构造时登记 `trigger` 属性即可，收起路径在
+      基类 `hideEvent` 里统一走本函数；
+    * 用原生 `QMenu` 的 → 调 `attach_popup_trigger_reset(menu, trigger)`。
+
+    ── 为什么要专门做这件事 ─────────────────────────────────────────────
+
+    这个问题历史上反复出现（artifact ⋯、侧栏 ⋯、模型行 ⋯ 各修过一轮），
+    根因是 Qt 的两套状态在弹层场景下都会"卡住"：
+
+    1. **悬停状态**。`Qt::Popup` 打开期间持有鼠标抓取，触发器的 Enter /
+       Leave 事件流被冻结；收起时 Qt 是否补发合成 Enter、之后指针离开是否
+       有 Leave，**取决于平台的输入路由**（同一套代码在不同环境能观测到
+       相反结果）。QSS 的 `:hover` 等的就是那一次 Leave——等不到，灰底就
+       一直亮着，`underMouse()` 这个属性本身也已经是错的。
+    2. **焦点状态**。收起弹层时 Qt 会把焦点还给触发器，而按钮样式普遍是
+       `:hover, :focus` 共用一层灰底（artifactMore / providerAction 都这
+       样）——焦点不清，鼠标移开灰底同样不走。
+
+    所以不能指望 Qt 的悬停事件流自己恢复，必须在收起后**主动**：抹掉
+    `WA_UnderMouse`、补发一次 `Leave`（让 QSS 样式把 hover 态卸掉）、并
+    把鼠标流程带回来的焦点清掉。`singleShot(0)` 延后一轮执行：排在 Qt 收
+    起弹层时补发的合成 Enter 之后，否则会被它重新点亮。
+
+    收起后指针若仍停在触发器上：外观保持静止，等指针真正离开再进入才重新
+    悬停——与自绘控件的 `HoverSuppressionMixin`（desktop_ui.py）是同一条
+    产品语义，两套实现表现一致。
+
+    `mouse_dismissed=False` 表示键盘 / 程序收起（Esc、点了动作项）：悬停
+    照常归位，但**不清焦点**——键盘用户 Esc 关掉菜单后焦点要留在触发器上，
+    这条语义与 `PopupToggle` 收起分支里的注释一致。
+    """
+    if trigger is None:
+        return
+    try:
+        # underMouse() 本身就是坏掉的那个属性，不能拿它做判断；这里无条件归位。
+        trigger.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, False)
+        QApplication.sendEvent(trigger, QEvent(QEvent.Type.Leave))
+        if mouse_dismissed and QApplication.focusWidget() is trigger:
+            trigger.clearFocus()
+        trigger.update()
+    except RuntimeError:          # 触发器已被销毁
+        return
+
+
+def attach_popup_trigger_reset(menu, trigger) -> None:
+    """给原生 `QMenu` 的触发器挂上同一套收起归位（设计说明见 `settle_popup_trigger`）。
+
+    QMenu 收起没有 hideEvent 钩子可子类化，走 `aboutToHide`；鼠标与 Esc 收起
+    无法区分，焦点按鼠标流程处理——QMenu 场景的触发器通常是 TabFocus 策略的
+    按钮，键盘流程根本不会把焦点落在它身上，不受影响。
+    """
+    menu.aboutToHide.connect(
+        lambda: QTimer.singleShot(0, trigger, lambda: settle_popup_trigger(trigger)))
+
+
 class PopupToggle(QObject):
     """让"再点一次触发器"稳定地收起弹层，而不是关掉又立刻打开。
 
@@ -224,6 +286,7 @@ class WhitePopup(QWidget):
         super().__init__(owner, flags)
         self._font_refresh_pending = False
         self._typography_ready = False
+        self._dismissed_by_mouse = False
         self.trigger = owner
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -247,8 +310,29 @@ class WhitePopup(QWidget):
         # 重放开关是**一次性**的：每次弹出都从"允许重放"起算。同一个弹层对象被
         # 复用（不重建）时，上一次点触发器留下的开关不能带到下一次。
         self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay, False)
+        self._dismissed_by_mouse = False
         super().showEvent(event)
         self._refresh_fonts()
+
+    def hideEvent(self, event):
+        """收起时把触发器拉回静止态（设计说明见 `settle_popup_trigger`）。
+
+        这里是所有玻璃弹层的唯一收起咽喉：不管弹层是"自己吃掉外面的按下"关的
+        （WA_NoMouseReplay 生效时触发器那一次点击什么都收不到）、被 `PopupToggle`
+        关的、Esc 关的、还是点了菜单动作项关的，都会走到这里。`_dismissed_by_mouse`
+        只在"有鼠标按下进过这个弹层"时为真——用它区分 Esc 的键盘收起，键盘流程
+        不清焦点。
+        """
+        super().hideEvent(event)
+        trigger = self.trigger
+        if not isinstance(trigger, QWidget):
+            return
+        # trigger 未登记成具体按钮时默认是 owner——那可能是整个窗口。对窗口归位
+        # 也无害：窗口自身没有 :hover 规则，子控件的悬停状态是各自的属性，不受
+        # 父级的 Leave 影响。
+        mouse_dismissed = self._dismissed_by_mouse
+        # 绑定 receiver=trigger：触发器若在定时器触发前被销毁，这一下自动作废。
+        QTimer.singleShot(0, trigger, lambda: settle_popup_trigger(trigger, mouse_dismissed=mouse_dismissed))
 
     def mousePressEvent(self, event):
         """点在**触发器**上时，别让 Qt 把这次按下重放回触发器。
@@ -269,6 +353,9 @@ class WhitePopup(QWidget):
         **只处理左键**：右键上下文菜单的重放是期望行为——在别处再右键 = 把菜单
         挪过去；拦掉的话用户得右键两次才看得到菜单。
         """
+        if event.button() == Qt.MouseButton.LeftButton:
+            # 鼠标按下进过弹层 = 这次收起（无论落在触发器还是别处）是鼠标流程。
+            self._dismissed_by_mouse = True
         if event.button() == Qt.MouseButton.LeftButton and self._press_on_trigger(event):
             self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay)
             arm_trigger_replay_guard(self.trigger)

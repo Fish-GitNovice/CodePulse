@@ -23,6 +23,7 @@ import json
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
+from ..prompt import build_system_prompt, compose_role_prompt
 from typing import Any, Callable
 
 from ..conversation import Conversation
@@ -351,10 +352,15 @@ class AgentTool:
         history = host.file_history or (caller[0].file_history if caller is not None else None)
         if history is not None and Path(cwd or host.cwd or host.registry.cwd).resolve() != Path(history.root).resolve():
             history = None  # Isolated worktrees are reviewed/merged separately.
+        base_prompt = host.system_prompt
+        if not base_prompt:
+            from ..memory.instructions import load_instructions
+            base_prompt = build_system_prompt(instructions=load_instructions(cwd or host.cwd or host.registry.cwd))
         return Agent(
             self._provider_for(host, definition, args),
             host.registry,
-            system_prompt=definition.system_prompt or host.system_prompt or None,
+            system_prompt=compose_role_prompt(base_prompt, definition.system_prompt,
+                                              source=definition.file_path),
             version=host.version,
             cwd=cwd or host.cwd or None,
             max_turns=min(definition.max_turns or host.max_iterations, host.max_iterations),

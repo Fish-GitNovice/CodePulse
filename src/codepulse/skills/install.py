@@ -12,9 +12,11 @@ import tempfile
 from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path, PurePosixPath
-from urllib import request as url_request
 from urllib.parse import urljoin, urlsplit
 
+import httpx
+
+from ..public_http import PinnedTransport, http_url, public_target
 from .catalog import Catalog
 from .types import NAME_PATTERN
 
@@ -66,14 +68,38 @@ async def install_from_url(
 
 
 def _download(source: str, timeout: float) -> bytes:
-    scheme = urlsplit(source).scheme.lower()
-    if scheme not in {"http", "https"}:
+    if urlsplit(source.strip()).scheme.lower() not in {"http", "https"}:
         raise ValueError("Skill source 必须是 http(s) URL")
-    with url_request.urlopen(source, timeout=timeout) as response:  # noqa: S310 - source 来自用户显式指令
-        payload = response.read(MAX_DOWNLOAD_BYTES + 1)
-    if len(payload) > MAX_DOWNLOAD_BYTES:
-        raise ValueError(f"zip 超过 {MAX_DOWNLOAD_BYTES // (1024 * 1024)}MB 下载上限：{source}")
-    return payload
+    url = http_url(source)
+    for _ in range(5):
+        host, address = public_target(url)
+        with httpx.Client(transport=PinnedTransport(host, address), trust_env=False,
+                          timeout=timeout, follow_redirects=False) as client:
+            with client.stream("GET", url) as response:
+                if response.is_redirect:
+                    location = response.headers.get("location")
+                    if not location:
+                        raise ValueError("Skill 下载返回了无目标的重定向")
+                    url = http_url(urljoin(url, location))
+                    continue
+                if not response.is_success:
+                    raise ValueError(f"Skill 下载返回 HTTP {response.status_code}：{source}")
+                return _bounded_read(response)
+    raise ValueError("Skill 下载重定向次数过多")
+
+
+def _bounded_read(response: httpx.Response) -> bytes:
+    declared = response.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > MAX_DOWNLOAD_BYTES:
+        raise ValueError(f"zip 超过 {MAX_DOWNLOAD_BYTES // (1024 * 1024)}MB 下载上限")
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in response.iter_bytes(EXTRACT_CHUNK_BYTES):
+        total += len(chunk)
+        if total > MAX_DOWNLOAD_BYTES:
+            raise ValueError(f"zip 超过 {MAX_DOWNLOAD_BYTES // (1024 * 1024)}MB 下载上限")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 class _ZipLinkParser(HTMLParser):

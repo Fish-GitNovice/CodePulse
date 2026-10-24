@@ -23,7 +23,12 @@ MAX_PATH_LIST_BYTES = 4 * 1024 * 1024
 
 
 def matches(path: str, pattern: str) -> bool:
-    """按路径段匹配，* 不跨目录，** 可匹配零个或多个目录。"""
+    """按路径段匹配，* 不跨目录，** 可匹配零个或多个目录。
+
+    与 permission/matcher.match_path 是两套**有意的**相近实现：这里允许
+    `a/**` 命中 `a` 本身、并容忍 `./` 前缀；权限匹配不带这些宽容。语义改动
+    必须两边一起评估，避免搜索口径与权限口径漂移。
+    """
     parts = path.replace("\\", "/").split("/")
     patterns = pattern.replace("\\", "/").removeprefix("./").split("/")
     def match(i: int, j: int) -> bool:

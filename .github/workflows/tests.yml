@@ -13,6 +13,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  lint:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with:
+          version: "0.12.10"
+          python-version: "3.12"
+          enable-cache: true
+      # 独立安装而不是写进 test extra：uv lock 的校验范围不应因一个检查工具而变。
+      - name: Lint for errors ruff can prove
+        run: uvx ruff@0.17.2 check src tests scripts
+
   regression:
     runs-on: windows-latest
     timeout-minutes: 40

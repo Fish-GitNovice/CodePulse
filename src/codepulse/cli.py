@@ -67,6 +67,10 @@ def main() -> None:
     # 会话存储按客户端分域：终端与桌面端各自独立的记录。必须在读任何会话路径之前
     # 定下来（TUI 构造 `SessionController` 时就会用到，teammate 进程也会写会话）。
     argv = _claim_client_scope(sys.argv[1:])
+    if argv and argv[0] == 'automation':
+        from .automation.__main__ import main as automation_main
+        automation_main(argv[1:])
+        return
     if "--teammate" in argv:
         from .team.member_cli import main as member_main
         member_main(argv)

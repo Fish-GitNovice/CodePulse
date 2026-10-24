@@ -34,8 +34,9 @@ def test_model_editor_keeps_connection_metadata_without_runtime_knobs(qapp, wind
     dialog, page = open_models_page(window)
     page._edit(0)
     editor = page._editor
-    for name in ('modelMaxOutput', 'modelTimeout', 'modelThinkingMode'):
+    # 运行参数（输出预算 / 超时 / 思考）由程序管理；上下文窗口与能力改为自动
+    # 识别（README「无需逐项选择」）。编辑器只保留连接信息表单。
+    for name in ('modelMaxOutput', 'modelTimeout', 'modelThinkingMode', 'modelContextWindow'):
         assert editor.panel.findChild(QWidget, name) is None
-    assert editor.panel.findChild(QWidget, 'modelContextWindow') is not None
     assert editor._api_key is not None and editor._base_url is not None
     dialog.reject()

@@ -1,0 +1,74 @@
+"""Generate and publish one video through a configured remote ComfyUI workflow."""
+import json
+
+from ..comfyui_video import (VIDEO_SUFFIXES, generate_video, load_video_config, requested_duration,
+                             video_config_path, video_duration)
+from ..config import ConfigError
+from ..image_generation import ImageGenerationError
+from ..mutations import BackupError, backup, run_mutation
+from .base import BaseTool, Result, schema
+
+
+class GenerateVideo(BaseTool):
+    name = "generate_video"
+    requires_permission = True
+    timeout = 3620
+    description = (
+        "按描述使用设置中的远程 ComfyUI 视频工作流生成并保存一段真实视频。"
+        "与生图共用 ComfyUI 服务，聊天模型无需自身支持视频生成。"
+        "用户指定秒数时必须传 duration_seconds（如5秒传5），不能只写在提示词里或省略。"
+        "工具按工作流帧率调整生成帧数、裁剪模型补齐帧并核验实际时长；未指定才沿用工作流。"
+        "分辨率和参考图默认沿用视频工作流。"
+        "支持 MP4/WebM/MKV；最终扩展名跟随远程实际容器，返回真实本地路径。"
+        "不覆盖已有文件；未配置时说明需要配置视频工作流，超时不得盲目重试。"
+    )
+    parameters = schema(["prompt", "path"], prompt="完整视频描述，包括主体动作、镜头运动、场景和风格",
+                        path="新视频路径，如 public/videos/intro.mp4；扩展名自动匹配实际输出容器",
+                        size="可选：已映射的宽x高，或 auto 沿用工作流；不改变帧数或时长")
+    parameters["properties"]["duration_seconds"] = {
+        "type": "integer", "minimum": 1, "maximum": 60,
+        "description": "用户指定的视频时长，单位秒；例如用户说5秒必须传5。未指定时省略，沿用工作流。"}
+
+    def __init__(self, cwd, sandbox=None, *, config_path=None):
+        super().__init__(cwd, sandbox)
+        self.config_path = config_path
+        self.user_config = None
+        self.fallback_config = None
+
+    async def _execute(self, args):
+        if not args["prompt"].strip() or len(args["prompt"]) > 32000:
+            return Result("视频描述需要为 1–32000 字符。", True, "invalid_arguments")
+        path = self.path(args["path"])
+        if path.suffix.lower() not in VIDEO_SUFFIXES:
+            return Result("视频路径需要以 .mp4、.webm 或 .mkv 结尾。", True, "invalid_arguments")
+        # Avoid a costly remote job if any of its possible container paths exists.
+        if any(path.with_suffix(suffix).exists() for suffix in VIDEO_SUFFIXES):
+            return Result("目标视频文件名已存在，请使用新的文件名。", True, "file_exists")
+        try:
+            settings = load_video_config(self.config_path or video_config_path(
+                self.cwd, user_config=self.user_config, fallback=self.fallback_config))
+            if not settings.get("workflow"):
+                return Result("尚未配置视频工作流。请到设置 → 模型 → 视频生成，沿用 ComfyUI 地址并自动读取最近成功的视频工作流，或导入 API 工作流 JSON。", True, "video_generation_not_configured")
+            duration = requested_duration(args["prompt"], args.get("duration_seconds"))
+            data, suffix = await generate_video(settings, args["prompt"], size=args.get("size") or None,
+                                                 duration_seconds=duration)
+            # Re-resolve after the network wait, including the actual container suffix.
+            path = self.path(str(path.with_suffix(suffix)))
+            def publish(operation, history):
+                if path.exists():
+                    raise FileExistsError(path)
+                backup(history, path)
+                operation.publish(path, data, None, exclusive=True)
+            await run_mutation(self.cwd, path, publish)
+        except ConfigError as exc:
+            return Result(str(exc), True, "video_generation_config_error")
+        except ImageGenerationError as exc:
+            return Result(str(exc), True, "video_generation_error")
+        except FileExistsError:
+            return Result("目标文件已存在，请使用新的视频文件名。", True, "file_exists")
+        except BackupError as exc:
+            return Result(str(exc), True, "backup_error")
+        return Result(json.dumps({"status": "ok", "path": str(path), "bytes": len(data),
+                                  "duration_seconds": video_duration(data, suffix),
+                                  "format": suffix.lstrip("."), "backend": "comfyui",
+                                  "message": "视频已保存，可从产物卡片打开预览或所在文件夹。"}, ensure_ascii=False))

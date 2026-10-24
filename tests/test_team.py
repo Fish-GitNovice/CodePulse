@@ -55,6 +55,26 @@ def runtime(root, provider=None, worktree=None):
     return manager, TeamRuntime(manager, agent_tool), provider
 
 
+@pytest.mark.parametrize('explicit_base', [True, False])
+def test_teammate_keeps_common_project_and_role_rules(tmp_path, explicit_base):
+    manager, rt, _ = runtime(tmp_path)
+    from codepulse.prompt import build_system_prompt
+    host = rt.agent_tool.host()
+    if explicit_base:
+        host.system_prompt = build_system_prompt(instructions='TEAM_PROJECT_POLICY_SENTINEL')
+    else:
+        (tmp_path / 'AGENTS.md').write_text('TEAM_PROJECT_POLICY_SENTINEL')
+    group = manager.create('policy-test')
+    member = Member('alice', agent_type='general-purpose')
+    group.members[member.name] = member
+    agent = rt._make_agent(group, member)
+    assert agent.system.startswith(host.system_prompt or build_system_prompt())
+    assert agent.system.count('【身份与能力】') == 1
+    assert 'TEAM_PROJECT_POLICY_SENTINEL' in agent.system
+    assert '【当前角色职责】' in agent.system
+    assert 'Your team is policy-test' in agent.system
+
+
 async def settled(rt):
     await rt.tasks.wait_all()
     while rt.watchers:
@@ -427,6 +447,11 @@ def test_teams_ui_and_auto_resume_preserve_draft(tmp_path, monkeypatch):
             await asyncio.sleep(0.8)
             await pilot.pause()
             assert area.text == "draft must survive"
+            # 自动恢复走 0.5s 轮询 + 一次完整请求装配，固定 sleep 容易卡在边界上。
+            for _ in range(40):
+                if provider.requests:
+                    break
+                await asyncio.sleep(0.1)
             assert len(provider.requests) == 1
             assert "Finished" in str(provider.requests[0].messages)
             assert "team-notification" in str(app.conversation.messages())

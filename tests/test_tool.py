@@ -18,7 +18,7 @@ def run(registry, name, args, timeout=30):
 
 def test_registry_definitions_and_enable_disable(tmp_path):
     registry = new_default_registry(tmp_path)
-    assert [d['name'] for d in registry.definitions()] == ['read', 'read_image', 'write', 'edit', 'generate_image', 'run', 'find', 'search', 'ask_user', 'web_search', 'web_fetch', 'get_weather']
+    assert [d['name'] for d in registry.definitions()] == ['read', 'read_image', 'write', 'edit', 'generate_image', 'generate_video', 'run', 'find', 'search', 'ask_user', 'web_search', 'web_fetch', 'get_weather', 'browser', 'browser_snapshot', 'schedule', 'schedule_list']
     definitions = registry.definitions()
     definitions[0]['input_schema']['properties'].clear()
     assert registry.definitions()[0]['input_schema']['properties']
@@ -26,9 +26,9 @@ def test_registry_definitions_and_enable_disable(tmp_path):
         registry.register(registry.get('read'))
     registry.disable('read')
     assert run(registry, 'read', {'path': 'a'}).code == 'unknown_tool'
-    assert len(registry.definitions()) == 11
+    assert len(registry.definitions()) == 16
     registry.enable('read')
-    assert len(registry.definitions()) == 12
+    assert len(registry.definitions()) == 17
     assert registry.get('write').requires_permission
 
 

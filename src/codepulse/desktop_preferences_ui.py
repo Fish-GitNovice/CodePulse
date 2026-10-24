@@ -173,22 +173,30 @@ def build_settings(builder):
 
     from .config import ConfigError
     from .image_generation import image_config_path
+    from .comfyui_video import video_config_path
     try:
         image_path = image_config_path(w.project, user_config=getattr(w, "user_config_path", None),
                                       fallback=w._model_config_path())
     except ConfigError:
         image_path = w._model_config_path()
+    try:
+        video_path = video_config_path(w.project, user_config=getattr(w, "user_config_path", None),
+                                       fallback=w._model_config_path())
+    except ConfigError:
+        video_path = w._model_config_path()
 
     def models_saved():
         result = commit()
         if result is True and (model_page.image_provider() is not None
                                or model_page.image_defaults.get("backend") == "comfyui"):
             tool_boxes["generate_image"].setChecked(True)
+        if result is True and model_page.video_defaults.get("workflow"):
+            tool_boxes["generate_video"].setChecked(True)
         return result
 
     model_page = ModelsPage(layout=models, card=section, setting_row=option,
                             providers=list(w.providers), project=w.project,
-                            notify=models_saved, image_path=image_path,
+                            notify=models_saved, image_path=image_path, video_path=video_path,
                             config_path=w._model_config_path())
     provider = model_page.build()
     provider.setCurrentIndex(min(current.provider_index, provider.count()-1))
@@ -209,19 +217,25 @@ def build_settings(builder):
 
     tool_boxes = {}
     tool_descriptions = {
-        'read': '读取文件中的文本内容', 'read_image': '查看图片内容',
+        'read': '读取文本及 PDF、Word、Excel 中的文字和表格', 'read_image': '使用支持视觉的模型查看图片内容',
         'generate_image': '使用图片生成模型或 ComfyUI 服务保存图片素材',
+        'generate_video': '使用同一 ComfyUI 连接和独立视频工作流生成视频',
         'find': '按文件名查找文件', 'search': '在文件中搜索文字',
         'write': '创建或写入文件', 'edit': '修改现有文件内容',
-        'run': '执行终端命令', 'web_search': '搜索互联网信息',
+        'run': '执行命令、数据处理、文档制作与自动化脚本', 'web_search': '搜索互联网信息',
         'web_fetch': '读取网页内容', 'get_weather': '查询天气与预报',
+        'browser': '使用 Playwright 打开网页、点击、填写、截图和下载',
+        'browser_snapshot': '读取浏览器页面和标签状态',
+        'schedule': '创建、修改和管理关闭主窗口后仍可运行的定时任务',
+        'schedule_list': '查看定时任务和执行结果',
     }
     summary = note("")
     tools.addWidget(summary)
     for title, entries in (
         ("阅读与定位", ("read", "read_image", "find", "search")),
-        ("修改与运行", ("write", "edit", "generate_image", "run")),
+        ("修改与运行", ("write", "edit", "generate_image", "generate_video", "run")),
         ("联网信息", ("web_search", "web_fetch", "get_weather")),
+        ("浏览器与调度", ("browser", "browser_snapshot", "schedule", "schedule_list")),
     ):
         group = section(tools, title)
         for name in entries:
@@ -264,7 +278,7 @@ def build_settings(builder):
                              or any(row.isVisibleTo(frame) for row in frame.findChildren(SettingRow)))
         if query and query in "通用设置外观appearance":
             found.add(0)
-        if not query or query in "模型连接服务商密钥apikey接口添加编辑测试图片生成生图image图片服务接入comfyui局域网moss工作流":
+        if not query or query in "模型连接服务商密钥apikey接口添加编辑测试图片生成生图image图片视频生成video服务接入comfyui局域网moss工作流":
             found.add(1)
         if found:
             selected = (min(matching_categories) if matching_categories else

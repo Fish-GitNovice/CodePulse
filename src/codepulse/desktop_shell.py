@@ -1,5 +1,5 @@
 """Window commands and independent workspace headers."""
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QMenuBar,
     QListWidget, QMessageBox,
@@ -29,6 +29,7 @@ class WindowCommandBar(QFrame):
         self.menus = QMenuBar()
         self.menus.setNativeMenuBar(False)
         self.menus.setFont(ui_font(13, 400))
+        self.menus.installEventFilter(self)
         row.addWidget(self.menus)
         row.addStretch()
         row.addWidget(window.window_controls)
@@ -41,6 +42,8 @@ class WindowCommandBar(QFrame):
         self.file_menu.addAction('打开文件…', window.file_workspace.choose_files)
         self.file_menu.addSeparator()
         self.file_menu.addAction('导出当前会话…', lambda: window._export_current_session('markdown'))
+        from .desktop_automation import open_automation
+        self.file_menu.addAction('定时任务…', lambda: open_automation(window))
         self.file_menu.addAction('设置\tCtrl+,', window.open_settings)
         self.file_menu.addSeparator()
         self.file_menu.addAction('关闭窗口', window.close)
@@ -54,9 +57,7 @@ class WindowCommandBar(QFrame):
             self.edit_actions.append((action, method))
         self.edit_menu.aboutToShow.connect(self.prepare_edit)
         self.navigation_action = self.view_menu.addAction('项目与会话栏\tCtrl+\\', window._toggle_sidebar)
-        self.navigation_action.setCheckable(True)
         self.files_action = self.view_menu.addAction('右侧栏\tCtrl+B', window._toggle_file_workspace)
-        self.files_action.setCheckable(True)
         self.view_menu.aboutToShow.connect(self.prepare_view)
         self.help_menu.addAction('快捷键与偏好', self.shortcuts)
         for menu in (self.file_menu, self.edit_menu, self.view_menu, self.help_menu):
@@ -98,9 +99,7 @@ class WindowCommandBar(QFrame):
             callback()
 
     def prepare_view(self):
-        self.navigation_action.setChecked(not self.w.navigation_sidebar.isHidden())
-        self.files_action.setChecked(self.w.file_workspace.requested_open)
-        self.files_action.setEnabled(self.w._settings_dialog is None)
+        self.files_action.setEnabled(self.w._settings_dialog is None and not getattr(self.w, '_automation_active', False))
 
     def shortcuts(self):
         box = QMessageBox(self.w)
@@ -125,6 +124,21 @@ class WindowCommandBar(QFrame):
                 'QMenu::item:selected { background:@hover; }'
                 'QMenu::item:disabled { color:@faint; }'
                 'QMenu::separator { height:1px; background:@border; margin:4px 6px; }')
+
+    def eventFilter(self, watched, event):
+        # QMenuBar consumes clicks even between its actions. Treat only those
+        # blank spots as title-bar space, leaving menu actions interactive.
+        if (watched is self.menus
+                and event.type() in {QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick}
+                and event.button() == Qt.MouseButton.LeftButton
+                and self.menus.actionAt(event.position().toPoint()) is None):
+            if event.type() == QEvent.Type.MouseButtonDblClick:
+                self.mouseDoubleClickEvent(event)
+            else:
+                self.mousePressEvent(event)
+            event.accept()
+            return True
+        return super().eventFilter(watched, event)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self.window().windowHandle():

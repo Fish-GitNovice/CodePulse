@@ -130,3 +130,47 @@ def test_automatic_thought_expansion_keeps_following_live_output(view, app):
     assert view.follow_bottom
     assert view.verticalScrollBar().value() == view.verticalScrollBar().maximum()
 
+
+
+def test_expand_commits_geometry_before_paint_without_later_scroll(view, app):
+    """展开方向与收起同契约：一帧定稿，不画中间态。
+
+    工具详情卡片是首次展开才构建的：新增子件 → 行高 → 滚动条范围要分几轮
+    事件循环才稳。不进 relayout_batch 时，中间几帧会被画出来——用户看到的
+    就是"对话闪一下"。用户此时通常正跟着底部直播（follow_bottom），展开
+    还必须保持跟随，不能把视线钉死在旧行上。
+    """
+    record = view.current.activity.records["image"]
+    bar = view.verticalScrollBar()
+    bar.setValue(bar.maximum())
+    view.follow_bottom = True
+
+    def snapshot():
+        return (view.content.height(), bar.maximum(), bar.value(),
+                record.toggle.mapTo(view.viewport(), QPoint()).y(), record.details.isHidden())
+
+    frames = []
+
+    class Probe(QObject):
+        def eventFilter(self, watched, event):
+            if event.type() == QEvent.Type.Paint and record.toggle.isChecked():
+                frames.append(snapshot())
+            return False
+
+    probe = Probe(view)
+    record.toggle.installEventFilter(probe)
+    try:
+        record.toggle.click()
+        immediate = snapshot()
+        for _ in range(8):
+            app.processEvents()
+            record.toggle.repaint()
+            QTest.qWait(5)
+        settled = snapshot()
+        assert immediate == settled, "expand must settle before another event-loop/layout pass"
+        assert frames and all(frame == settled for frame in frames), "no intermediate geometry may paint"
+        assert not record.details.isHidden()
+        assert view.follow_bottom, "在底部展开工具详情不得中断底部跟随"
+        assert bar.value() == bar.maximum()
+    finally:
+        record.toggle.removeEventFilter(probe)

@@ -60,6 +60,12 @@ _WRAPPERS = frozenset({"sudo", "doas", "env", "nohup", "time", "nice", "setsid",
 
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _QUOTED = re.compile(r"""('[^']*'|"[^"]*")""")
+# sh、bash 与 PowerShell 都会执行双引号内的命令替换；单引号才是纯文本。
+_SUBSTITUTION = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
+
+
+def _is_literal_text(quoted: str) -> bool:
+    return not (quoted.startswith('"') and _SUBSTITUTION.search(quoted))
 
 
 def _split_unquoted(command: str) -> list[str]:
@@ -110,21 +116,39 @@ def _segment_head(segment: str) -> str:
 
 
 def _mask_text_sink_arguments(command: str) -> str:
-    """把"纯文本命令"段里的引号实参整体抹掉，其余段原样保留。"""
-    return "".join(
-        _QUOTED.sub('""', part) if _segment_head(part) in _TEXT_SINKS else part
-        for part in _split_unquoted(command)
-    )
+    """把"纯文本命令"段里的引号实参整体抹掉，其余段原样保留。
+
+    双引号内含 $() / 反引号时不抹：那段内容会被 shell 真实执行，不是纯文本。
+    """
+    def mask(part: str) -> str:
+        if _segment_head(part) not in _TEXT_SINKS:
+            return part
+        return _QUOTED.sub(
+            lambda m: '""' if _is_literal_text(m.group(0)) else m.group(0), part)
+    return "".join(mask(part) for part in _split_unquoted(command))
+
+
+def _reveal_substitutions(command: str) -> str:
+    """剥开命令替换，替换体是独立执行的一段命令，两侧补空格保持词边界。"""
+    for _ in range(3):
+        revealed = _SUBSTITUTION.sub(
+            lambda m: f" {m.group(1) if m.group(1) is not None else m.group(2)} ", command)
+        if revealed == command:
+            break
+        command = revealed
+    return command
 
 
 def dangerous_command_reason(command: str) -> str | None:
     # 两步：
     # 1. 抹掉"纯文本命令"段的引号实参——`echo "rm -rf /"` 只是在输出这串文字，
     #    不该被硬拒；但 `bash -c "rm -rf /"` 的头是 bash，不在名单里，照旧判定。
+    #    双引号内的命令替换（`echo "a$(rm -rf ~)b"`）会被真实执行，不抹。
     # 2. 余下部分统一去引号——为的是认出 `rm -rf "/"`、`rm -rf '$HOME'` 这种
-    #    "引号包着受保护目标"的写法。
+    #    "引号包着受保护目标"的写法——再剥开命令替换，让替换体内的破坏性命令
+    #    也进入模式匹配。
     candidate = _mask_text_sink_arguments(command).replace("\"", "").replace("'", "")
     for pattern, reason in _PATTERNS:
-        if pattern.search(candidate):
+        if pattern.search(_reveal_substitutions(candidate)):
             return reason
     return None

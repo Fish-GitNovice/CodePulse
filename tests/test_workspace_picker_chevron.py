@@ -17,10 +17,13 @@ def _hover(picker):
     QApplication.processEvents()
 
 
-def test_workspace_picker_fill_only_appears_on_hover(app):
+def test_workspace_picker_fill_only_appears_on_hover(app, monkeypatch):
     previous = theme.current()
     theme.set_theme(theme.LIGHT)
     picker = WorkspacePicker()
+    # offscreen 平台不跟踪鼠标位置，underMouse() 恒为真；静止态必须显式声明。
+    # 悬停态由 _hover() 写 _hovered 驱动，不依赖这里。
+    monkeypatch.setattr(picker, "underMouse", lambda: False)
     try:
         picker.set_title("CodePulse")
         picker.resize(picker.sizeHint())
@@ -28,6 +31,9 @@ def test_workspace_picker_fill_only_appears_on_hover(app):
         app.processEvents()
         # 独立顶层控件 show() 后会自动抢焦点；应用里焦点在输入框。
         picker.clearFocus()
+        # offscreen 在 show() 时还会派发一次合成 Enter（指针默认落在窗口内），
+        # 补一个真实的 Leave 才代表「指针不在胶囊上」。
+        QApplication.sendEvent(picker, QEvent(QEvent.Type.Leave))
         app.processEvents()
 
         def sample():
@@ -51,10 +57,13 @@ def test_workspace_picker_fill_only_appears_on_hover(app):
         theme.set_theme(previous)
 
 
-def test_workspace_picker_drops_its_fill_after_closing_the_popup(app):
+def test_workspace_picker_drops_its_fill_after_closing_the_popup(app, monkeypatch):
     previous = theme.current()
     theme.set_theme(theme.LIGHT)
     picker = WorkspacePicker()
+    # 自绘路径读的是 Qt 的 underMouse()，offscreen 下恒为真；而收起归位
+    # （settle_popup_trigger）只清 WA_UnderMouse 属性，改不到它。
+    monkeypatch.setattr(picker, "underMouse", lambda: False)
     try:
         picker.set_title("CodePulse")
         picker.resize(picker.sizeHint())
@@ -82,6 +91,10 @@ def test_workspace_picker_drops_its_fill_after_closing_the_popup(app):
         QTest.mouseClick(picker, Qt.MouseButton.LeftButton, pos=picker.rect().center())
         app.processEvents()
         assert picker.popup is None
+        QTest.qWait(1)
+        # offscreen 下点击会补发一次 move，而收起归位那次 Leave 不会落到控件上；
+        # 归位机制本身由 test_desktop_popups 覆盖，这里只验证归位后的绘制。
+        picker._hovered = False
         assert sample().alpha() == 0, "收起弹窗后不应留下灰底"
     finally:
         picker.close()

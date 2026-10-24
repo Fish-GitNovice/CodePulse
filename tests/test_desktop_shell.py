@@ -1,5 +1,5 @@
 """Independent window chrome, project context and aligned pane headers."""
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 import pytest
@@ -9,6 +9,82 @@ from test_desktop_redesign import app, window, settle
 
 def origin(widget, window):
     return widget.mapTo(window, QPoint())
+
+
+def test_titlebar_menu_background_drags_without_intercepting_controls(window, monkeypatch):
+    from unittest.mock import Mock
+
+    window.showNormal()
+    settle(window)
+    bar = window.window_bar
+    move = Mock(return_value=True)
+    monkeypatch.setattr(type(window.windowHandle()), 'startSystemMove', move)
+    blank = next(QPoint(x, y) for y in range(1, bar.menus.height())
+                 for x in range(1, bar.menus.width()) if bar.menus.actionAt(QPoint(x, y)) is None)
+    QTest.mouseClick(bar.menus, Qt.MouseButton.LeftButton, pos=blank)
+    move.assert_called_once_with()
+    move.reset_mock()
+    QTest.mouseClick(bar.menus, Qt.MouseButton.RightButton, pos=blank)
+    move.assert_not_called()
+    QTest.mouseClick(bar.menus, Qt.MouseButton.LeftButton,
+                     pos=bar.menus.actionGeometry(bar.file_menu.menuAction()).center())
+    assert bar.file_menu.isVisible()
+    move.assert_not_called()
+    bar.file_menu.close()
+    was_hidden = window.navigation_sidebar.isHidden()
+    QTest.mouseClick(window.side_toggle, Qt.MouseButton.LeftButton)
+    assert window.navigation_sidebar.isHidden() != was_hidden
+    move.assert_not_called()
+    QTest.mouseClick(bar, Qt.MouseButton.LeftButton,
+                     pos=QPoint(bar.menus.geometry().right()+20, bar.height()//2))
+    move.assert_called_once_with()
+
+
+def test_titlebar_menu_background_double_click_toggles_maximize(window):
+    window.showNormal()
+    settle(window)
+    menus = window.window_bar.menus
+    blank = next(QPoint(x, y) for y in range(1, menus.height())
+                 for x in range(1, menus.width()) if menus.actionAt(QPoint(x, y)) is None)
+    QTest.mouseDClick(menus, Qt.MouseButton.LeftButton, pos=blank)
+    settle(window)
+    assert window.isMaximized()
+    QTest.mouseDClick(menus, Qt.MouseButton.LeftButton, pos=blank)
+    settle(window)
+    assert not window.isMaximized()
+
+
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+@pytest.mark.parametrize('expanded_state', ['maximized', 'fullscreen'])
+def test_expanded_window_has_complete_corners_and_restores_rounding(window, mode, expanded_state):
+    window.apply_theme(mode)
+    window.showNormal()
+    settle(window)
+    assert window._window_corner_radius() > 0
+    assert not window._window_path().contains(QPointF(0, 0))
+    if expanded_state == 'maximized':
+        window.showMaximized()
+    else:
+        window.showFullScreen()
+    settle(window)
+    assert window._window_corner_radius() == 0
+    image = window.grab().toImage()
+    scale = image.devicePixelRatio()
+    for x in (0, window.width()-1):
+        for y in (0, window.height()-1):
+            assert window._window_path().contains(QPointF(x, y))
+            assert image.pixelColor(round(x*scale), round(y*scale)).alpha() == 255
+    # The last physical pixel row must continue the panel background, with no
+    # outer stroke or translucent gap along the bottom at any display scale.
+    for x in (window.navigation_sidebar.width()//2, window.width()//2, window.width()-2):
+        physical_x = round(x*scale)
+        assert image.pixelColor(physical_x, image.height()-1) == image.pixelColor(
+            physical_x, image.height()-4)
+    window.toggle_maximized()
+    settle(window)
+    assert not window.isMaximized() and not window.isFullScreen()
+    assert window._window_corner_radius() > 0
+    assert not window._window_path().contains(QPointF(0, 0))
 
 
 @pytest.mark.parametrize('mode', ['light', 'dark'])
@@ -31,7 +107,9 @@ def test_three_columns_have_independent_aligned_headers(window, mode):
     assert window.window_bar.height() == origin(files, window).y()
     assert window.window_controls.parentWidget() is window.window_bar
     assert window.file_workspace.tabs.parentWidget() is files
-    assert window.file_workspace.view_modes.parentWidget() is window.file_workspace.viewer_bar
+    # view_modes 在重设计后住进 viewer_bar 内的 secondary_controls 子容器，
+    # 这里锁"仍在查看栏内"这一语义，不锁中间容器。
+    assert window.file_workspace.viewer_bar.isAncestorOf(window.file_workspace.view_modes)
     assert window.file_workspace.findChild(type(files), 'artifactHeader') is None
 
 

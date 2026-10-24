@@ -23,6 +23,25 @@ def analyze(records):
     inputs = sum(item.get('input_tokens', 0) + (0 if item.get('input_includes_cache') else
                  item.get('cache_read', 0) + item.get('cache_write', 0)) for item in cache)
     hits = sum(item.get('cache_read', 0) for item in cache)
+    measured = [item for item in responses if item.get('usage_available')]
+    reasoning = [item for item in measured if item.get('reasoning_tokens_available')]
+    token_totals = {
+        'measured_requests': len(measured),
+        'input_tokens': sum(item.get('input_tokens', 0) + (0 if item.get('input_includes_cache') else
+                            item.get('cache_read', 0) + item.get('cache_write', 0)) for item in measured),
+        'output_tokens': sum(item.get('output_tokens', 0) for item in measured),
+        # Only known cache measurements can support the fresh/cached split.
+        'cache_measured_requests': len(cache),
+        'cache_read_tokens': hits,
+        'cache_write_tokens': sum(item.get('cache_write', 0) for item in cache),
+        'fresh_input_tokens': sum(max(0, item.get('input_tokens', 0) - (
+            item.get('cache_read', 0) + item.get('cache_write', 0)
+            if item.get('input_includes_cache') else 0)) for item in cache),
+        'reasoning_measured_requests': len(reasoning),
+        'reasoning_tokens': sum(item.get('reasoning_tokens', 0) for item in reasoning),
+        'non_reasoning_output_tokens': sum(max(0, item.get('output_tokens', 0) -
+                                              item.get('reasoning_tokens', 0)) for item in reasoning),
+    }
     def timings(event, field, **filters):
         return distribution([item[field] for item in records if item.get('event') == event and
                              all(item.get(key) == value for key, value in filters.items()) and
@@ -34,6 +53,7 @@ def analyze(records):
         'usage_unavailable': sum(not item.get('usage_available') for item in responses),
         'cache_measured_requests': len(cache),
         'cache_hit_fraction': round(hits / inputs, 4) if inputs else None,
+        'tokens': token_totals,
         'timings_ms': {
             'mcp_connect': timings('startup', 'mcp_connect_ms'),
             'prepare': timings('prepare', 'duration_ms'),

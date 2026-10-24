@@ -6,6 +6,7 @@ from typing import Any
 
 from .base import BaseTool, MAX_CONTENT, MAX_EDIT_BYTES, Result, schema
 from ..mutations import BackupError, FileConflict, backup, run_mutation
+from ..document_text import DOCUMENT_SUFFIXES, read_document
 
 
 DEFAULT_READ_LINES = 200
@@ -16,8 +17,8 @@ MAX_READ_OUTPUT_CHARS = 32_000
 class ReadFile(BaseTool):
     name = "read"
     read_only = True
-    description = "按范围读取文本文件并返回行号，默认 200 行，limit 最多 2000 行。先 search 定位再用 offset/limit 读取相关片段；独立文件可在同一轮并行读取。每次读取最多 256 KiB、返回最多 32000 字符，超长行仅展示前 2000 字符。按截断提示继续，不要为浏览项目逐页通读大文件。"
-    parameters = schema(["path"], path="要读取的文件路径")
+    description = "读取文本或提取 PDF、Word(.docx)、Excel(.xlsx/.xlsm/.xls)文字与表格，文档源文件最多32 MB、提取最多96 KB。offset/limit 按文本或提取文字的行号分页，默认200行、最多2000行，返回最多32000字符；文档行号不是页码。文档仅提取内容，Excel公式不计算，扫描PDF不做OCR。文本先search定位；独立文件可并行读取。按截断提示继续，不要反复通读大文件。"
+    parameters = schema(["path"], path="文本、PDF、Word 或 Excel 文件路径")
     parameters["properties"].update({
         "offset": {"type": "integer", "minimum": 1, "maximum": 10000000, "description": "起始行号，默认 1"},
         "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "返回行数，默认 200；仅在确有需要时扩大范围"},
@@ -27,6 +28,8 @@ class ReadFile(BaseTool):
         def read() -> Result:
             path = self.path(args["path"])
             offset, limit = args.get("offset", 1), args.get("limit", DEFAULT_READ_LINES)
+            if path.suffix.lower() in DOCUMENT_SUFFIXES:
+                return self._read_document(path, offset, limit)
             with path.open("rb") as handle:
                 for _ in range(offset - 1):
                     part = handle.readline(MAX_CONTENT + 1)
@@ -70,6 +73,38 @@ class ReadFile(BaseTool):
             snapshot = (str(path), text) if offset == 1 and not truncated and not clipped_line else None
             return Result(content or "（空文件或已到文件末尾）", file_snapshot=snapshot)
         return await asyncio.to_thread(read)
+
+    @staticmethod
+    def _read_document(path, offset: int, limit: int) -> Result:
+        try:
+            document = read_document(path)
+        except ValueError as exc:
+            return Result(str(exc), True, "document_read_error")
+        lines = document.text.splitlines()
+        heading = (f"文档文字提取：{path.name}\n"
+                   "以下行号是提取文字行号，不是原始页码或单元格地址；不保留完整排版。\n")
+        if path.suffix.lower() in {'.xlsx', '.xlsm', '.xls'}:
+            heading += "表格保留工作表/行标签，公式仅为原文，未计算或验证结果。\n"
+        shown, size = [], len(heading)
+        clipped = False
+        for index, line in enumerate(lines[offset - 1:offset - 1 + limit], offset):
+            clipped = clipped or len(line) > MAX_READ_LINE_CHARS
+            display = line[:MAX_READ_LINE_CHARS] + (" … [长行已截断]" if len(line) > MAX_READ_LINE_CHARS else "")
+            numbered = f"{index:6d}\t{display}"
+            if size + len(numbered) + 1 > MAX_READ_OUTPUT_CHARS - 512:
+                break
+            shown.append(numbered)
+            size += len(numbered) + 1
+        content = heading + ('\n'.join(shown) or '（已到提取文字末尾）')
+        next_offset = offset + len(shown)
+        if next_offset <= len(lines):
+            content += f"\n[truncated] 提取文字下一页：offset={next_offset}，limit={limit}"
+        if clipped:
+            content += "\n[truncated] 部分长行仅展示前2000字符；需要完整内容时使用合适的文档脚本定向处理。"
+        if document.truncated:
+            content += "\n[truncated] 源文档超过提取上限，仅包含部分内容；分页不能读取被省略的原文，请拆分文档或定向提取。"
+        # Extracted text must never become a binary document's edit/rewind snapshot.
+        return Result(content)
 
 
 class WriteFile(BaseTool):

@@ -458,8 +458,10 @@ def test_turn_diff_uses_workspace_file_list_and_filter(window, qapp):
     viewer.change_list.setCurrentRow(1)
     qapp.processEvents()
     assert '+import os' in viewer.diff.toPlainText()
-    viewer.toggle_explorer()
-    viewer.search.setText('note')
+    # 变更页有自己的筛选框（右键菜单「筛选文件…」显示）；工作区标签页化之后
+    # toggle_explorer 打开的是「文件」标签，不再承担变更列表的筛选入口。
+    viewer.change_filter.show()
+    viewer.change_filter.setText('note')
     qapp.processEvents()
     assert viewer.change_list.item(1).isHidden()
     assert not viewer.change_list.item(0).isHidden()

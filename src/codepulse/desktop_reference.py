@@ -26,14 +26,17 @@ class ReferenceChrome:
     def sync(self):
         w = self.w
         settings = w._settings_dialog is not None
+        automation = getattr(w, '_automation_active', False)
         w.side_toggle.setChecked(w.navigation_sidebar.isHidden())
         navigation = getattr(w, "sidebar_navigation", None)
         if navigation:
             navigation.settings_destination.setChecked(settings)
-        w.conversation_header.setVisible(not settings)
-        w.destination_title.setVisible(settings)
-        w.destination_title.setText("设置")
+        w.conversation_header.setVisible(not (settings or automation))
+        w.destination_title.setVisible(settings or automation)
+        w.destination_title.setText("设置" if settings else "定时任务")
+        if hasattr(w, 'schedules_button'):
+            w.schedules_button.setChecked(automation)
         w.file_workspace.toggle_button.setText('')
         count = len(w.file_workspace.paths)
         w.file_workspace.toggle_button.setAccessibleDescription(f'右侧栏，已打开 {count} 个文件')
-        w.file_workspace.toggle_button.setEnabled(not settings)
+        w.file_workspace.toggle_button.setEnabled(not (settings or automation))

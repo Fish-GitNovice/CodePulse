@@ -71,7 +71,7 @@ class TeamRuntime:
         base = self.agent_tool._build_child(child_host, definition, args, list(definition.tools), list(definition.disallowed_tools), False, False, member.name, cwd=cwd)
         if host.permission_engine is not None and definition.permission_mode == "default":
             base.permission_engine.set_mode(host.permission_engine.mode)
-        system = (definition.system_prompt or "") + TEAM_PROMPT
+        system = base.system + TEAM_PROMPT
         system += f"\nYour team is {team.name}; your name is {member.name}; teammates: {', '.join(team.members)}."
         if member.plan_mode_required:
             base.permission_engine.set_mode("plan")

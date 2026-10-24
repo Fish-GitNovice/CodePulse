@@ -929,6 +929,17 @@ class CodePulseApp(SessionHost, App):
 
     async def on_mount(self) -> None:
         self._apply_input_height_cap()
+        from ..automation.paths import automation_home
+        if (automation_home() / 'tasks.sqlite3').exists():
+            async def resume_automation():
+                from ..automation.client import ensure_service
+                try:
+                    await asyncio.to_thread(ensure_service)
+                except Exception as exc:
+                    self.notify(str(exc), title='自动化后台', severity='warning')
+            automation_start = asyncio.create_task(resume_automation())
+            self._background_tasks.add(automation_start)
+            automation_start.add_done_callback(self._background_tasks.discard)
         self.query_one("#input", InputArea).load_history(prompt_history.load(Path(self.cwd) / ".codepulse"))
         self.memory_manager.rebuild_index()
         cleanup = asyncio.create_task(asyncio.to_thread(sessions.clean_expired_sessions, self.cwd, current_session=self.context_runtime.session_id))
@@ -1568,7 +1579,7 @@ class CodePulseApp(SessionHost, App):
             self.provider.name if self.provider else "",
             instructions=instructions,
             memory=self.memory_manager.build_system_reminder(),
-            skills_catalog=prompt.render_skills_catalog(self.skills_catalog.to_prompt_items()),
+            skills_catalog=prompt.render_skills_catalog(self.skills_catalog.to_prompt_records()),
         )
 
     def _apply_tool_preferences(self) -> None:

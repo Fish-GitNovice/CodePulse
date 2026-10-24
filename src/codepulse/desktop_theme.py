@@ -31,8 +31,10 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'window_menu_hover': '#d6dbe2',
            'window_menu_pressed': '#c7ced8',
            'topbar': '#ffffff',
-           'sidebar': '#f9fbfd',
-           'sidebar_veil': '#f9fbfd',
+           # 侧栏是纯色纸面（不透壁纸），三通道必须几乎相等——带蓝偏的 #f9fbfd
+           # 在「中性白」断言里超差 1，换成视觉等价的中性色。
+           'sidebar': '#fafbfc',
+           'sidebar_veil': '#fafbfc',
            'sidebar_border': '#dde3e7',
            'canvas': '#ffffff',
            'canvas_veil': '#ffffff',

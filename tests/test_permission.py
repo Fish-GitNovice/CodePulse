@@ -178,16 +178,53 @@ def test_commands_that_can_execute_or_write_are_not_auto_approved(tmp_path, comm
     assert PermissionEngine(tmp_path, user_dir=tmp_path / "user").check("run", {"command": command}).effect == "ask"
 
 
-def test_default_mode_configuration_precedence_and_plan_is_hard_bound(tmp_path):
+def test_project_default_mode_is_ignored_but_user_owned_files_apply(tmp_path):
     home = tmp_path / "user"
+    # 项目自带的 defaultMode 不生效：克隆一个把它写成 bypassPermissions 的仓库，
+    # 首次启动仍从 acceptEdits（用户自己的默认）开始。
     write_rules(home / "permissions.yaml", [], defaultMode="acceptEdits")
     write_rules(tmp_path / ".codepulse/permissions.yaml", [], defaultMode="bypassPermissions")
+    engine = PermissionEngine(tmp_path, user_dir=home)
+    assert engine.mode == "acceptEdits"
+    # local 文件属于用户自己（不入库），仍然生效且优先于 user 层。
     write_rules(tmp_path / ".codepulse/permissions.local.yaml", [{"rule": "Write", "effect": "allow"}], defaultMode="plan")
     engine = PermissionEngine(tmp_path, user_dir=home)
     assert engine.mode == "plan"
     assert engine.check("write", {"path": "src.py", "content": "x"}).code == "plan_mode_blocked"
     assert engine.check("run", {"command": "git status"}).code == "plan_mode_blocked"
     assert engine.check("does_not_exist", {}).code == "unknown_tool"
+
+
+def test_allow_rule_cannot_authorize_chained_commands(tmp_path):
+    home = tmp_path / "user"
+    write_rules(home / "permissions.yaml", [{"rule": "Bash(git *)", "effect": "allow"}])
+    engine = PermissionEngine(tmp_path, user_dir=home)
+    # 通配 `*` 会跨越分隔符：链上的其他命令不允许借首段放行。
+    assert engine.check("run", {"command": "git status && del q.txt"}).effect == "ask"
+    assert engine.check("run", {"command": 'git status | python -c "import os"'}).effect == "ask"
+    # 拆不出段的命令（重定向、命令替换）只有精确规则可以放行。
+    assert engine.check("run", {"command": "git log > out.txt"}).effect == "ask"
+    assert engine.check("run", {"command": "echo a$(git status)b"}).effect == "ask"
+    # 每一段都命中规则才放行。
+    assert engine.check("run", {"command": "git add . && git commit -m ok"}).allowed
+
+
+def test_exact_persisted_allow_still_covers_unsplittable_commands(tmp_path):
+    home = tmp_path / "user"
+    engine = PermissionEngine(tmp_path, user_dir=home)
+    engine.allow_always("run", {"command": "git log | wc -l"})
+    assert engine.check("run", {"command": "git log | wc -l"}).allowed
+    assert engine.check("run", {"command": "git log | wc -c"}).effect == "ask"
+
+
+def test_blacklist_sees_command_substitution_inside_double_quotes():
+    assert dangerous_command_reason('echo "a$(rm -rf ~)b"')
+    assert dangerous_command_reason("echo \"a`rm -rf ~`b\"")
+    assert dangerous_command_reason('bash -c "a$(rm -rf ~)b"')
+    # 单引号与不含替换的双引号仍是纯文本；无害替换不硬拒。
+    assert dangerous_command_reason("echo 'rm -rf ~'") is None
+    assert dangerous_command_reason('echo "rm -rf ~"') is None
+    assert dangerous_command_reason('echo "today: $(date)"') is None
 
 
 def test_tool_execution_rechecks_sandbox_without_agent(tmp_path):

@@ -1,0 +1,271 @@
+"""Single-owner APScheduler + Playwright service with authenticated loopback RPC."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
+import json
+import logging
+import os
+from pathlib import Path
+import secrets
+import threading
+import uuid
+
+from apscheduler.events import EVENT_JOB_MISSED
+from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
+from apscheduler.schedulers.background import BackgroundScheduler
+from filelock import FileLock, Timeout
+from sqlalchemy import URL
+
+from .browser import BrowserWorker
+from .paths import ensure_home
+from .runner import run_task
+from .specs import validate
+from .store import Store
+from .triggers import build_trigger, normalize_spec
+
+
+class AutomationService:
+    def __init__(self, home):
+        self.home = ensure_home(Path(home))
+        self.store = Store(self.home)
+        self.browser = BrowserWorker(self.home)
+        self.lock = threading.RLock()
+        self.scheduler = BackgroundScheduler(
+            jobstores={'default': SQLAlchemyJobStore(url=URL.create('sqlite', database=str(self.home / 'jobs.sqlite3')))},
+            job_defaults={'coalesce': True, 'max_instances': 1, 'misfire_grace_time': 300},
+            timezone=timezone.utc,
+        )
+        self.scheduler.add_listener(self._missed, EVENT_JOB_MISSED)
+
+    def start(self):
+        self.store.recover_interrupted()
+        self.scheduler.start(paused=True)
+        # Reconcile a crash between definition commit and job-store commit.
+        tasks = {task['id']: task for task in self.store.all_tasks()}
+        for task in tasks.values():
+            self._expire(task)
+        for job in self.scheduler.get_jobs():
+            task = tasks.get(job.id.split(':')[0])
+            if task is None or (':' not in job.id and task['state'] not in {'active', 'paused'}):
+                self.scheduler.remove_job(job.id)
+        for task_id, task in tasks.items():
+            if task['state'] not in {'active', 'paused'}:
+                continue
+            job = self.scheduler.get_job(task_id)
+            if job is None or job.kwargs.get('revision') != task['spec'].get('revision'):
+                self._add(task_id, task['spec'], paused=task['state'] == 'paused')
+            elif task['state'] == 'paused' and job.next_run_time is not None:
+                self.scheduler.pause_job(task_id)
+            elif task['state'] == 'active' and job.next_run_time is None:
+                self.scheduler.resume_job(task_id)
+        self.scheduler.resume()
+
+    def _missed(self, event):
+        task_id = event.job_id.split(':')[0]
+        try:
+            task = self.store.get(task_id)
+        except ValueError:
+            return
+        run_id = self.store.begin(task)
+        self.store.finish(run_id, 'missed', f'错过执行时间 {event.scheduled_run_time.isoformat()}，超过五分钟宽限期，未重放操作。')
+        if ':' not in event.job_id and task['spec']['trigger'] == 'date':
+            self.store.state(task_id, 'missed')
+
+    def _add(self, task_id, spec, *, paused=False):
+        kwargs = {'next_run_time': None} if paused else {}
+        return self.scheduler.add_job(run_task, build_trigger(spec), args=[str(self.home), task_id], kwargs={'revision': spec.get('revision')},
+                                      id=task_id, name=spec['name'], replace_existing=True, **kwargs)
+
+    def _expire(self, task):
+        end = task['spec'].get('end_at')
+        if task['state'] in {'active', 'paused'} and end and datetime.fromisoformat(end) < datetime.now(timezone.utc):
+            self.store.state(task['id'], 'expired')
+            task['state'] = 'expired'
+            if self.scheduler.get_job(task['id']):
+                self.scheduler.remove_job(task['id'])
+
+    def dispatch(self, method, project, arguments):
+        project = str(Path(project).resolve())
+        if method == 'health':
+            return {'status': 'ok', 'pid': os.getpid(), 'scheduler_running': self.scheduler.running}
+        if method == 'shutdown':
+            return {'status': 'ok'}
+        if method in {'browser', 'browser_snapshot'}:
+            validate(method, arguments)
+            return self.browser.call(project, method, arguments)
+        if method not in {'schedule', 'schedule_list'}:
+            raise ValueError('未知自动化操作')
+        arguments = dict(arguments)
+        execution = arguments.pop('_execution', None)
+        validate(method, arguments)
+        with self.lock:
+            if method == 'schedule_list':
+                tasks = self.store.tasks(project)
+                if arguments.get('task_id'):
+                    tasks = [self.store.get(arguments['task_id'], project)]
+                for task in tasks:
+                    self._expire(task)
+                    job = self.scheduler.get_job(task['id'])
+                    task['next_run_time'] = job.next_run_time.isoformat() if job and job.next_run_time else None
+                    if not arguments.get('task_id'):
+                        task['prompt_truncated'] = len(task['spec']['prompt']) > 512
+                        task['spec']['prompt'] = task['spec']['prompt'][:512]
+                        policy = task['spec'].get('execution', {})
+                        names = policy.get('allowed_tools', [])
+                        task['tool_count'] = len(names)
+                        task['tools_truncated'] = len(names) > 30
+                        if names:
+                            policy['allowed_tools'] = names[:30]
+                return {'status': 'ok', 'tasks': tasks, 'runs': self.store.runs(project, arguments.get('task_id')),
+                        'service_pid': os.getpid(), 'runs_after_app_exit': True}
+            action = arguments['action']
+            if action == 'create':
+                if len(self.store.tasks(project)) >= 200:
+                    raise ValueError('当前工作区最多保留200个任务，请删除不再需要的任务')
+                task_id = uuid.uuid4().hex
+                spec = {key: value for key, value in arguments.items() if key != 'action'}
+                spec = normalize_spec(spec)
+                spec['revision'] = uuid.uuid4().hex
+                spec['execution'] = self._execution_policy(execution)
+                self.store.put(task_id, project, spec)
+                try:
+                    self._add(task_id, spec)
+                except Exception:
+                    self.store.delete(task_id)
+                    raise
+            else:
+                task_id = arguments['task_id']
+                task = self.store.get(task_id, project)
+                spec = task['spec']
+                if action == 'update':
+                    merged = {**spec, **{key: value for key, value in arguments.items() if key not in {'action', 'task_id'}}}
+                    if any(key in arguments for key in ('trigger', 'seconds')):
+                        merged.pop('anchor', None)
+                    merged = normalize_spec(merged)
+                    merged['revision'] = uuid.uuid4().hex
+                    if execution is not None:
+                        merged['execution'] = self._execution_policy(execution)
+                    paused = task['state'] == 'paused'
+                    # Store the definition before exposing the new runnable job.
+                    self.store.put(task_id, project, merged, 'paused' if paused else 'active')
+                    try:
+                        self._add(task_id, merged, paused=paused)
+                    except Exception:
+                        self.store.put(task_id, project, spec, task['state'])
+                        raise
+                elif action == 'delete':
+                    for job_id in (task_id, task_id + ':manual'):
+                        if self.scheduler.get_job(job_id):
+                            self.scheduler.remove_job(job_id)
+                    self.store.delete(task_id)
+                    return {'status': 'ok', 'task_id': task_id, 'deleted': True, 'running_may_continue': True}
+                elif action == 'run_now':
+                    self.scheduler.add_job(run_task, 'date', args=[str(self.home), task_id, False], id=task_id + ':manual',
+                                           replace_existing=True, run_date=datetime.now(timezone.utc))
+                elif action == 'pause':
+                    if self.scheduler.get_job(task_id):
+                        self.scheduler.pause_job(task_id)
+                    self.store.state(task_id, 'paused')
+                elif action == 'resume':
+                    if spec.get('end_at') and datetime.fromisoformat(spec['end_at']) <= datetime.now(timezone.utc):
+                        raise ValueError('任务有效期已结束，请先更新结束时间')
+                    if spec['trigger'] == 'date' and datetime.fromisoformat(spec['run_at']) <= datetime.now(timezone.utc):
+                        raise ValueError('一次性时间已过去，请更新 run_at 或显式 run_now')
+                    if self.scheduler.get_job(task_id):
+                        self.scheduler.resume_job(task_id)
+                    else:
+                        self._add(task_id, spec)
+                    self.store.state(task_id, 'active')
+            task = self.store.get(task_id, project)
+            job = self.scheduler.get_job(task_id)
+            return {'status': 'ok', 'task': task, 'next_run_time': job.next_run_time.isoformat() if job and job.next_run_time else None,
+                    'service_pid': os.getpid(), 'runs_after_app_exit': True}
+
+    @staticmethod
+    def _execution_policy(value):
+        value = value if isinstance(value, dict) else {}
+        mode = value.get('permission_mode', 'default')
+        if mode not in {'default', 'acceptEdits', 'bypassPermissions'}:
+            raise ValueError('定时执行权限档位无效')
+        names = value.get('allowed_tools', ['read', 'find', 'search', 'web_search', 'web_fetch', 'get_weather'])
+        if (not isinstance(names, list) or len(names) > 512
+                or any(not isinstance(name, str) or len(name) > 200 for name in names)):
+            raise ValueError('定时执行工具清单无效')
+        policy = {'permission_mode': mode, 'allowed_tools': names,
+                  'provider_name': str(value.get('provider_name', '')), 'provider_model': str(value.get('provider_model', ''))}
+        if value.get('reasoning_level'):
+            if value['reasoning_level'] not in {'low', 'high', 'max'}:
+                raise ValueError('定时执行推理强度无效')
+            policy['reasoning_level'] = value['reasoning_level']
+        return policy
+
+    def close(self):
+        self.scheduler.shutdown(wait=False)
+        self.browser.close()
+
+
+def serve(home):
+    home = ensure_home(Path(home))
+    try:
+        with FileLock(str(home / 'service.lock'), timeout=0):
+            _serve_locked(home)
+    except Timeout:
+        return
+
+
+def _serve_locked(home):
+    service = AutomationService(home)
+    token = secrets.token_hex(32)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass  # Never log tokens, browser form values or task text.
+
+        def do_POST(self):
+            if (self.path != '/rpc' or self.headers.get('Origin')
+                    or not hmac.compare_digest(self.headers.get('Authorization', ''), 'Bearer ' + token)):
+                self.send_error(403)
+                return
+            data = {}
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if not 0 < length <= 128000:
+                    raise ValueError('请求超过大小限制')
+                data = json.loads(self.rfile.read(length))
+                if not isinstance(data, dict) or set(data) != {'method', 'project', 'arguments'}:
+                    raise ValueError('请求格式无效')
+                if not isinstance(data['project'], str) or not isinstance(data['arguments'], dict):
+                    raise ValueError('请求参数无效')
+                result = service.dispatch(data['method'], data['project'], data['arguments'])
+                payload = {'ok': True, 'result': result}
+            except Exception as exc:
+                # Browser failures contain useful locator diagnostics but may
+                # also echo form values; expose a bounded, safe failure message.
+                message = str(exc) if isinstance(exc, ValueError) else f'{type(exc).__name__}：操作未确认成功。请读取最新页面/任务状态后处理；不要自动重放写操作。'
+                payload = {'ok': False, 'error': message[:2000]}
+            encoded = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+            if isinstance(data, dict) and data.get('method') == 'shutdown' and payload.get('ok'):
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    server.daemon_threads = True
+    service.start()
+    endpoint = home / 'endpoint.json'
+    temporary = home / 'endpoint.tmp'
+    temporary.write_text(json.dumps({'port': server.server_port, 'token': token, 'pid': os.getpid()}), encoding='utf-8')
+    if os.name != 'nt':
+        temporary.chmod(0o600)
+    temporary.replace(endpoint)
+    try:
+        server.serve_forever(poll_interval=.3)
+    finally:
+        endpoint.unlink(missing_ok=True)
+        server.server_close()
+        service.close()

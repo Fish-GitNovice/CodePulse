@@ -23,10 +23,9 @@ from ..desktop_ui import (
 )
 from .surface import ASSETS_DIR, label, paint_lens, paint_panel_surface, permission_icon
 
-# composer 发送键的淡蓝底：参考图里是一个浅蓝圆 + 白色箭头，和全局品牌蓝分开。
-# The active send button retains its soft blue accent in either theme.
-SEND_FILL = QColor("#a8c7fa")
-SEND_FILL_HOVER = QColor("#8ab4f8")
+# 有可发送内容时加深蓝底；空输入等未就绪状态仍使用下方的浅色禁用样式。
+SEND_FILL = QColor("#4f86e8")
+SEND_FILL_HOVER = QColor("#3b73d4")
 
 # composer 工具条上的裸选择器统一用同一套内边距。文字/图标作为一组在胶囊里
 # 居中，避免「均匀」「完全访问」这类短标签贴着左边、看上去歪歪扭扭。
@@ -46,6 +45,12 @@ class LiquidPanel(QFrame):
     def paintEvent(self, event):
         with QPainter(self) as painter:
             name = self.objectName()
+            if name == "fileAttachmentChip":
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(theme.token_color("field") if theme.is_dark() else QColor("#f2f2f2"))
+                painter.drawRoundedRect(QRectF(self.rect()), self.radius, self.radius)
+                return
             if paint_panel_surface(self, painter, name):
                 return
             if name == "composer":
@@ -368,7 +373,6 @@ class GlassChoiceRow(QPushButton):
             highlight = selected and self.popup.selector.itemData(self.index) == "bypassPermissions"
             accent = theme.token_color("warning" if highlight else "ink")
             title_color = accent
-            body_color = accent
             left = 10
             if self.icon:
                 painter.drawPixmap(left + 1, 7 if self.description else (self.height()-18)//2,
@@ -571,30 +575,99 @@ class GlassAddPopup(GlassPopup):
         super().keyPressEvent(event)
 
 
+class MenuRow(QPushButton):
+    """菜单行：勾选态在右侧自绘对勾。
+
+    `QPushButton` 只有一个左图标，勾不能走 `setIcon`（会顶掉左边那个类型图标），
+    所以背景和文字交给 QSS 画，勾在这一层补。
+    """
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self.isChecked():
+            return
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            pen = QPen(theme.token_color('accent'), 1.7)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            right, middle = self.width()-13, self.height()/2
+            path = QPainterPath()
+            path.moveTo(right-9.5, middle+.4)
+            path.lineTo(right-6.4, middle+3.5)
+            path.lineTo(right-1.2, middle-3.2)
+            painter.drawPath(path)
+
+
 class GlassSessionPopup(GlassAddPopup):
-    def __init__(self, owner, actions):
+    # 灰底（行的悬停/焦点底色）要"比白卡小一圈"才好看：34 高 + 6px 内缩时灰块几乎
+    # 糊满整张白卡，用户连提两次「灰底可以小点」。行高 28、四周留白 10px——灰块
+    # 明显缩进白卡内沿，白边读起来像画框，文字上下仍各有 7px 余量不至于挤。
+    ROW_HEIGHT = 28
+    INSET = 10
+
+    def __init__(self, owner, actions, width=236):
+        """`actions` 每项三种写法：
+
+        * `(标题, 回调)`——最常用，`(None, None)` 是分隔线；
+        * 字典——`title` + 可选 `callback` / `icon` / `enabled` / `checked` / `info`，
+          文件预览那种"带图标、有禁用项、有勾选态、还有一行只读信息"的菜单用；
+        * 两种可以混着写。
+        """
         GlassPopup.__init__(self, owner, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
-        self.setFixedWidth(236)
+        self.setFixedWidth(width)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(POPUP_MARGIN+6, POPUP_MARGIN+6, POPUP_MARGIN+6, POPUP_MARGIN+6)
+        inset = POPUP_MARGIN + self.INSET
+        layout.setContentsMargins(inset, inset, inset, inset)
         layout.setSpacing(3)
         self.rows = []
-        for title, callback in actions:
-            if title is None:
-                rule = QFrame(self)
-                rule.setFixedHeight(1)
-                theme.style_widget(rule, "background:@hairline; border:none;")
-                layout.addWidget(rule)
+        for entry in actions:
+            if isinstance(entry, dict):
+                self._add_entry(layout, entry)
                 continue
-            row = QPushButton(title, self)
-            row.setFixedHeight(34)
-            row.setFont(text_font(14))
-            row.setCursor(Qt.CursorShape.PointingHandCursor)
-            theme.style_widget(row, MENU_ROW_STYLE)
-            row.clicked.connect(lambda _checked=False, fn=callback: self.choose(fn))
-            layout.addWidget(row)
-            self.rows.append(row)
+            title, callback = entry
+            if title is None:
+                self._add_rule(layout)
+                continue
+            self._add_row(layout, title, callback)
         self.adjustSize()
+
+    def _add_rule(self, layout):
+        rule = QFrame(self)
+        rule.setFixedHeight(1)
+        theme.style_widget(rule, "background:@hairline; border:none;")
+        layout.addWidget(rule)
+
+    def _add_entry(self, layout, entry):
+        if entry.get('info'):
+            info = label(entry['title'], 'muted')
+            info.setFixedHeight(24)
+            info.setContentsMargins(12, 0, 12, 0)
+            theme.style_widget(info, "color:@muted; font-size:13px;")
+            layout.addWidget(info)
+            return
+        self._add_row(layout, entry['title'], entry.get('callback'), icon=entry.get('icon'),
+                      enabled=entry.get('enabled', True), checked=entry.get('checked'))
+
+    def _add_row(self, layout, title, callback, icon=None, enabled=True, checked=None):
+        row = MenuRow(title, self)
+        row.setFixedHeight(self.ROW_HEIGHT)
+        row.setFont(text_font(14))
+        row.setCursor(Qt.CursorShape.PointingHandCursor)
+        theme.style_widget(row, MENU_ROW_STYLE)
+        if icon is not None:
+            row.setIcon(icon)
+            row.setIconSize(QSize(16, 16))
+        if checked is not None:
+            row.setCheckable(True)
+            row.setChecked(bool(checked))
+        row.setEnabled(bool(enabled))
+        if callback is not None:
+            row.clicked.connect(lambda _checked=False, fn=callback: self.choose(fn))
+        layout.addWidget(row)
+        self.rows.append(row)
+        return row
 
     def closeEvent(self, event):
         # 顶栏菜单的锚点状态记在窗口上（`_topbar_menu` 每次重新登记），收起时

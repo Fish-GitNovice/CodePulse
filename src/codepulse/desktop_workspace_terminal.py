@@ -118,6 +118,11 @@ class PtyWorker(QObject):
         self.stopped.set()
         self._kill()
         self.thread.join(timeout=1)
+        if self.thread.is_alive():
+            # read 可能仍阻塞在 PtyProcess.read：再强制关一次句柄把它唤醒。
+            # 仍不退出也只能等句柄释放——线程是 daemon，不会拖住进程退出。
+            self._kill()
+            self.thread.join(timeout=1)
 
 
 class TerminalView(QPlainTextEdit):

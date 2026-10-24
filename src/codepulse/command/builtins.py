@@ -5,6 +5,7 @@ from .builtin_agent import handle_agents, handle_task, handle_tasks
 from .builtin_hook import handle_hooks
 from .builtin_skill import handle_skill
 from .builtin_worktree import handle_worktree
+from .builtin_schedule import handle_schedules
 from .command import Command, Kind
 from .registry import Registry
 from .ui import UI
@@ -92,6 +93,7 @@ def register_builtins(reg: Registry) -> None:
         Command("memory", "查看记忆文件；rebuild / clear 管理记忆", Kind.LOCAL, memory, accepts_arguments=True, argument_kind=Kind.UI),
         Command("permission", "查看权限模式；mode <名称> 切换模式", Kind.LOCAL, permission, accepts_arguments=True, argument_kind=Kind.UI),
         Command("session", "查看当前会话标识与存档路径", Kind.LOCAL, session),
+        Command("schedules", "查看定时任务与结果；pause/resume/delete/run_now <id>", Kind.LOCAL, handle_schedules, accepts_arguments=True, argument_kind=Kind.UI),
         # /review 不是内置命令：由内置 review Skill（fork 模式）接管。
         Command("skill", "列出已加载的 Skill", Kind.LOCAL, handle_skill),
         # Hook 规则列表，按事件分组显示，末尾标加载来源；`allow <名称>` 确认

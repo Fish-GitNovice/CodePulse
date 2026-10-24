@@ -68,6 +68,10 @@ def test_tavily_auto_selection_and_credentials_not_in_result(monkeypatch, tmp_pa
         assert kwargs["headers"]["Authorization"] == "Bearer fixture-never-log-this"
         assert kwargs["json"]["query"] == "agent"
         return json.dumps({"results": [{"title": "Source", "url": "https://example.com", "content": "agent summary", "raw_content": "article"}]}).encode()
+    async def evidence(selected, focus, **kwargs):
+        # This transport test supplies readable-source metadata without IO.
+        return [{'url': selected[0]['url'], 'excerpt': 'article'}]
+    monkeypatch.setattr(web, '_evidence', evidence)
     monkeypatch.setattr(web, "_provider_request", request)
     result = asyncio.run(web.WebSearch(tmp_path).execute({"query": "agent"}))
     assert not result.is_error

@@ -16,6 +16,7 @@ BUILTIN_TOOLS: tuple[str, ...] = (
     "read",
     "read_image",
     "generate_image",
+    "generate_video",
     "write",
     "edit",
     "run",
@@ -24,6 +25,7 @@ BUILTIN_TOOLS: tuple[str, ...] = (
     "web_search",
     "web_fetch",
     "get_weather",
+    "browser", "browser_snapshot", "schedule", "schedule_list",
 )
 
 # 工具名 -> (展示名, 分类标签)。分类标签用于工具行右侧的小字。
@@ -34,6 +36,7 @@ TOOL_VOCABULARY: dict[str, tuple[str, str]] = {
     "read": ("read", "文件"),
     "read_image": ("读取图片", "图片"),
     "generate_image": ("生成图片", "图片"),
+    "generate_video": ("生成视频", "视频"),
     "write": ("write", "文件"),
     "edit": ("edit", "编辑"),
     "run": ("run", "Shell"),
@@ -42,6 +45,10 @@ TOOL_VOCABULARY: dict[str, tuple[str, str]] = {
     "web_search": ("网页搜索", "联网"),
     "web_fetch": ("读取网页", "网页"),
     "get_weather": ("查询天气", "天气"),
+    "browser": ("控制浏览器", "浏览器"),
+    "browser_snapshot": ("读取浏览器", "浏览器"),
+    "schedule": ("管理定时任务", "调度"),
+    "schedule_list": ("查看定时任务", "调度"),
     "TeamCreate": ("创建团队", "协作"),
     "TeamDelete": ("结束团队", "协作"),
     "ListTeams": ("查看团队", "协作"),

@@ -37,6 +37,7 @@ from . import (
     generation_options,
     normalize_request,
     request_context,
+    stream_client,
 )
 from .errors import (
     AuthenticationError,
@@ -64,6 +65,7 @@ class OpenAIProvider:
             api_key=cfg.api_key, base_url=cfg.base_url or None, **client_options(cfg)
         )
         self._model = cfg.model
+        self._configured_retries = cfg.max_retries
         self._name = cfg.name
         self._max_output_tokens = output_budget(cfg)
         self._thinking = cfg.thinking is True and not cfg.model.lower().split('/')[-1].startswith('deepseek')
@@ -96,6 +98,7 @@ class OpenAIProvider:
         tools: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         req = normalize_request(request, system, tools)
+        client = stream_client(self._client, req, self._configured_retries)
         # 1. 内部消息 → Responses 扁平 item；system 插队为第一条
         #    （Responses 没有 Anthropic 那样的顶层 system 参数）
         input_items = build_openai_input(req.messages)
@@ -133,6 +136,8 @@ class OpenAIProvider:
         usage_in = usage_out = 0
         cache_read = cache_write = 0
         usage_available = cache_read_available = False
+        reasoning_tokens = 0
+        reasoning_tokens_available = False
         stop_reason = "end_turn"
         completed = False
         has_calls = False
@@ -142,7 +147,7 @@ class OpenAIProvider:
 
         try:
             # create(stream=True) 返回 AsyncStream，逐个吐"带语义类型名"的事件
-            stream = await self._client.responses.create(**kwargs)
+            stream = await client.responses.create(**kwargs)
             async with stream:
                 async for event in stream:
                     etype = event.type
@@ -171,6 +176,10 @@ class OpenAIProvider:
                         usage_available = usage is not None
                         usage_in = usage.input_tokens if usage else 0
                         usage_out = usage.output_tokens if usage else 0
+                        output_details = getattr(usage, 'output_tokens_details', None)
+                        reasoning = getattr(output_details, 'reasoning_tokens', None)
+                        reasoning_tokens_available = reasoning is not None
+                        reasoning_tokens = reasoning or 0
                         details = getattr(usage, "input_tokens_details", None) if usage else None
                         cache_read = getattr(details, "cached_tokens", 0) or 0
                         cache_read_available = getattr(details, "cached_tokens", None) is not None
@@ -200,6 +209,8 @@ class OpenAIProvider:
                 input_includes_cache=True,
                 usage_available=usage_available,
                 cache_read_available=cache_read_available,
+                reasoning_tokens=reasoning_tokens,
+                reasoning_tokens_available=reasoning_tokens_available,
                 response_id=response_id,
                 response_model=response_model,
             )

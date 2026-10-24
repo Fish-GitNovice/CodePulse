@@ -1,0 +1,383 @@
+"""Video settings, artifacts and local playback in the actual desktop widgets."""
+from copy import deepcopy
+from dataclasses import replace
+import json
+from pathlib import Path
+import threading
+import time
+
+from PySide6.QtCore import QUrl
+from PySide6.QtMultimedia import QMediaPlayer
+from PySide6.QtTest import QTest
+import yaml
+
+from codepulse import desktop_comfyui
+from codepulse.comfyui_video import load_video_config
+from codepulse.desktop_artifacts import artifact_path, history_artifacts
+from codepulse.desktop_workspace_data import read_preview
+from codepulse.image_generation import read_mapping
+from codepulse.llm import Message, ToolUseBlock, ToolResultBlock
+from codepulse.tool.base import Result
+from test_comfyui_video import video_settings, mp4  # noqa: F401
+from test_desktop_model_settings import qapp, window, open_models_page  # noqa: F401
+
+
+def wait_for(predicate, timeout=5):
+    end = time.monotonic() + timeout
+    while not predicate() and time.monotonic() < end:
+        QTest.qWait(15)
+    assert predicate()
+
+
+def import_video(page, tmp_path, video_settings):
+    card = page.video_settings
+    card.server.setText(video_settings["base_url"])
+    source = tmp_path / "video-api.json"
+    source.write_text(json.dumps(video_settings["workflow"]), encoding="utf-8")
+    assert card.import_workflow(source)
+    card.bindings["prompt"].setCurrentIndex(card.bindings["prompt"].findData("6.text"))
+    return card
+
+
+def test_video_settings_save_enable_tool_reopen_without_changing_image(window, tmp_path, video_settings):
+    window._apply_settings(replace(window.preferences, enabled_tools=("read", "write")))
+    dialog, page = open_models_page(window)
+    before = read_mapping(page.config_path())
+    card = import_video(page, tmp_path, video_settings)
+    assert card.timeout.maximum() == 3600 and card.backend.isHidden()
+    assert card.save(), card.status.text()
+    saved = load_video_config(page.config_path())
+    assert saved["workflow"] == video_settings["workflow"]
+    assert saved["bindings"]["prompt"] == "6.text"
+    assert "generate_video" in window.preferences.enabled_tools
+    after = read_mapping(page.config_path())
+    assert after["providers"] == before["providers"] and after["mcp_servers"] == before["mcp_servers"]
+    assert after.get("image_generation") == before.get("image_generation")
+    # Saving another model later retains the independently saved video settings.
+    page._draft[0] = replace(page._draft[0], model="deepseek-reasoner")
+    assert page._notify()
+    assert load_video_config(page.config_path()) == saved
+    dialog.reject()
+    reopened, new = open_models_page(window)
+    assert new.video_settings.workflow == saved["workflow"]
+    assert new.video_settings.output.currentData() == "9"
+    reopened.reject()
+
+
+def test_video_inherits_image_address_until_saved(window):
+    _, page = open_models_page(window)
+    page.comfyui_settings.server.setText("http://192.168.1.50:8188")
+    assert page.video_settings.server.text() == "http://192.168.1.50:8188"
+    assert page.video_settings.workflow == {} and not page.providers_changed()
+
+
+def test_auto_video_discovery_runs_off_gui_thread_and_saves(window, monkeypatch, video_settings):
+    called = []
+    gui_thread = threading.get_ident()
+    async def discover(address, *, media="image"):
+        called.append((media, threading.get_ident()))
+        return deepcopy(video_settings)
+    monkeypatch.setattr(desktop_comfyui, "discover_settings", discover)
+    _, page = open_models_page(window)
+    card = page.video_settings
+    card.server.setText(video_settings["base_url"])
+    card.auto_configure()
+    wait_for(lambda: card._discovery is None)
+    assert called[0][0] == "video" and called[0][1] != gui_thread
+    assert load_video_config(page.config_path())["workflow"] == video_settings["workflow"]
+    assert "生成视频" in card.status.text()
+
+
+def test_concurrent_settings_change_is_not_overwritten(window, tmp_path, video_settings):
+    _, page = open_models_page(window)
+    card = import_video(page, tmp_path, video_settings)
+    path = page.config_path()
+    data = read_mapping(path)
+    data["external_change"] = "keep"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    assert card.save() is False
+    assert read_mapping(path) == data
+    assert "其他窗口修改" in card.status.text()
+
+
+def test_video_artifacts_use_actual_saved_path_and_restore_history(tmp_path):
+    content = json.dumps({"status": "ok", "path": str(tmp_path / "movie.mp4")})
+    assert artifact_path("generate_video", {"path": "requested.webm"}, content, False, tmp_path) == tmp_path / "movie.mp4"
+    assert artifact_path("generate_video", {}, "failed", True, tmp_path) is None
+    history = [Message("assistant", "", tool_uses=[ToolUseBlock("video", "generate_video", {"path": "requested.webm"})]),
+               Message("user", "", tool_results=[ToolResultBlock("video", Result(content).to_content())])]
+    assert history_artifacts(history, tmp_path) == [tmp_path / "movie.mp4"]
+
+
+def test_preview_metadata_does_not_read_video_as_text(tmp_path, mp4, monkeypatch):
+    path = tmp_path / "movie.mp4"
+    path.write_bytes(mp4)
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Video preview must not load whole file into Python")
+    monkeypatch.setattr(Path, "open", forbidden)
+    assert read_preview(path, threading.Event()) == {"kind": "video", "path": path, "size": len(mp4)}
+
+
+def test_real_mp4_opens_plays_and_pauses_when_leaving_preview(window, mp4, qapp):
+    path = window.project / "movie.mp4"
+    path.write_bytes(mp4)
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_for(lambda: workspace._preview_kind == "video")
+    player = workspace.video_preview.player
+    assert player.source().toLocalFile() == str(path).replace("\\", "/")
+    wait_for(lambda: player.hasVideo() or player.error() != QMediaPlayer.Error.NoError)
+    assert player.error() == QMediaPlayer.Error.NoError, player.errorString()
+    assert player.hasVideo() and player.duration() > 0
+    assert workspace.pages.currentWidget() is workspace.video_preview
+    assert not workspace.attach_button.isVisible()
+    workspace.video_preview.play_button.click()
+    wait_for(lambda: player.position() > 0)
+    workspace.video_preview.play_button.click()
+    assert player.playbackState() == QMediaPlayer.PlaybackState.PausedState
+    workspace.video_preview.play_button.click()
+    workspace.pages.setCurrentWidget(workspace.empty)
+    assert player.playbackState() != QMediaPlayer.PlaybackState.PlayingState
+    player.setSource(QUrl())  # Release the local file before teardown.
+
+
+def test_inline_player_has_poster_and_keeps_picture_at_end(window, mp4):
+    from PySide6.QtMultimedia import QVideoFrame
+    from PySide6.QtCore import QPoint
+
+    path = window.project / 'poster.mp4'
+    path.write_bytes(mp4)
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_for(lambda: workspace._preview_kind == 'video')
+    preview = workspace.video_preview
+    wait_for(lambda: not preview.video.image.isNull() and not preview._priming)
+    assert preview.player.playbackState() == QMediaPlayer.PlaybackState.PausedState
+    assert preview.player.position() < 100
+    assert preview.controls.parentWidget() is preview.video
+    assert preview.video.rect().contains(preview.position.mapTo(preview.video, QPoint()))
+    assert workspace.folder_button.isVisible()
+    assert not workspace.save_button.isVisible()
+    assert not workspace.metadata.isVisible()
+    menu = workspace.build_file_menu()
+    assert [row.text() for row in menu.rows] == ['打开文件夹', '另存为…']
+    assert all(not row.icon().isNull() for row in menu.rows)
+    menu.deleteLater()
+    preview.mute_button.click()
+    assert preview.audio.isMuted()
+    preview.volume.setValue(35)
+    assert not preview.audio.isMuted() and abs(preview.audio.volume()-.35) < .001
+    preview.play_button.click()
+    wait_for(lambda: preview.player.mediaStatus() == QMediaPlayer.MediaStatus.EndOfMedia)
+    assert not preview.video.image.isNull()
+    before = preview.video.image.cacheKey()
+    preview.video._frame(QVideoFrame())
+    assert preview.video.image.cacheKey() == before
+    preview.play_button.click()
+    wait_for(lambda: preview.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState)
+    for width in (300, 520, 900):
+        preview.resize(width, 700)
+        QTest.qWait(10)
+        assert preview.controls.width() == preview.video.width()
+        assert preview.video.rect().contains(preview.controls.geometry())
+    preview.player.stop()
+    preview.player.setSource(QUrl())
+
+
+def test_video_save_as_and_folder_actions_use_real_file(window, mp4, monkeypatch, tmp_path):
+    from PySide6.QtWidgets import QFileDialog
+    from codepulse import desktop_artifacts
+
+    path = window.project / 'export.mp4'
+    path.write_bytes(mp4)
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_for(lambda: workspace._preview_kind == 'video')
+    target = tmp_path / 'exported.mp4'
+    monkeypatch.setattr(QFileDialog, 'getSaveFileName', lambda *a, **kw: (str(target), ''))
+    opened = []
+    monkeypatch.setattr(desktop_artifacts, 'open_artifact_folder', lambda owner, file: opened.append(file))
+    # 每点一次弹层就收起并销毁，所以两个动作各建一次菜单。
+    workspace.build_file_menu().rows[0].click()
+    workspace.build_file_menu().rows[1].click()
+    assert opened == [path]
+    assert target.read_bytes() == mp4
+    assert path.read_bytes() == mp4
+    workspace.video_preview.player.setSource(QUrl())
+
+
+def test_video_surface_paints_rounded_corners(qapp):
+    """画面四角是圆角：角上露出预览面板底色，底部控制条不得把底角盖成方的。"""
+    from PySide6.QtGui import QColor, QImage
+
+    from codepulse.desktop_video import VideoPreview
+
+    preview = VideoPreview()
+    preview.resize(400, 300)
+    poster = QImage(320, 180, QImage.Format.Format_RGB32)
+    poster.fill(QColor(255, 0, 0))
+    preview.video.image = poster
+    preview._layout_video()
+    preview.show()
+    qapp.processEvents()
+    try:
+        image = preview.grab().toImage()
+        scale = image.devicePixelRatio()
+
+        def pixel(x, y):
+            # 角落采样落在 geo 边界外半个像素上，四舍五入会踩到 width/height 上；
+            # 钳回最后一个有效像素才是想看的那个圆角点。
+            ix = min(max(round(x * scale), 0), image.width() - 1)
+            iy = min(max(round(y * scale), 0), image.height() - 1)
+            return image.pixelColor(ix, iy)
+
+        def matches(color, reference):
+            return (abs(color.red() - reference.red()) <= 40
+                    and abs(color.green() - reference.green()) <= 40
+                    and abs(color.blue() - reference.blue()) <= 40)
+
+        geo = preview.video.geometry()
+        canvas = pixel(2, 2)          # 预览面板自己的底色
+        assert pixel(geo.x() + geo.width() / 2, geo.y() + geo.height() / 2).name() == '#ff0000'
+        corners = ((geo.x() + .5, geo.y() + .5),
+                   (geo.x() + geo.width() - .5, geo.y() + .5),
+                   (geo.x() + .5, geo.y() + geo.height() - .5),
+                   (geo.x() + geo.width() - .5, geo.y() + geo.height() - .5))
+        for x, y in corners:
+            assert matches(pixel(x, y), canvas), ((x, y), pixel(x, y).name())
+    finally:
+        preview.close()
+        preview.deleteLater()
+
+
+def _open_preview(window, mp4, name):
+    path = window.project / name
+    path.write_bytes(mp4)
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_for(lambda: workspace._preview_kind == "video")
+    preview = workspace.video_preview
+    wait_for(lambda: not preview._priming and preview.player.duration() > 0)
+    wait_for(lambda: preview.position.isEnabled() and preview.position.maximum() > 0)
+    return preview
+
+
+def test_timeline_click_jumps_and_drag_scrubs(window, mp4):
+    """点轨道中点直接跳到该时刻；按住拖动是连续刮擦，松手后播放器停在落点。"""
+    from PySide6.QtCore import QPoint, Qt
+
+    preview = _open_preview(window, mp4, "scrub.mp4")
+    try:
+        slider = preview.position
+        duration = preview.player.duration()
+        y = slider.height() // 2
+        QTest.mouseClick(slider, Qt.MouseButton.LeftButton, pos=QPoint(slider.width() // 2, y))
+        assert abs(slider.value() - duration * .5) <= duration * .1
+        wait_for(lambda: abs(preview.player.position() - duration * .5) <= max(200, duration * .2))
+        QTest.mousePress(slider, Qt.MouseButton.LeftButton, pos=QPoint(round(slider.width() * .2), y))
+        assert slider.isSliderDown()
+        QTest.mouseMove(slider, QPoint(round(slider.width() * .8), y))
+        QTest.qWait(30)
+        QTest.mouseRelease(slider, Qt.MouseButton.LeftButton, pos=QPoint(round(slider.width() * .8), y))
+        assert not slider.isSliderDown()
+        assert abs(slider.value() - duration * .8) <= duration * .1
+        wait_for(lambda: abs(preview.player.position() - duration * .8) <= max(200, duration * .2))
+    finally:
+        preview.player.stop()
+        preview.player.setSource(QUrl())
+
+
+def test_timeline_hover_bubble_and_keyboard_steps(window, mp4):
+    """悬停时间气泡跟随取值；方向键按 5 秒步进并驱动播放器定位。"""
+    from PySide6.QtCore import Qt
+
+    from codepulse.desktop_video import _time
+
+    preview = _open_preview(window, mp4, "keys.mp4")
+    try:
+        slider = preview.position
+        slider._set_hover(True)
+        slider._update_bubble(slider.width() // 2)
+        assert slider._bubble.isVisible()
+        assert slider._bubble.text() == _time(slider.value())
+        slider._set_hover(False)
+        QTest.keyClick(slider, Qt.Key.Key_Right)
+        assert slider.value() == min(5000, slider.maximum())
+        wait_for(lambda: abs(preview.player.position() - slider.value()) <= 150)
+    finally:
+        preview.player.stop()
+        preview.player.setSource(QUrl())
+
+
+def test_volume_slider_jumps_to_click(window, mp4):
+    from PySide6.QtCore import QPoint, Qt
+
+    preview = _open_preview(window, mp4, "volume.mp4")
+    try:
+        volume = preview.volume
+        QTest.mouseClick(volume, Qt.MouseButton.LeftButton, pos=QPoint(round(volume.width() * .85), 10))
+        assert abs(preview.audio.volume() - .9) < .1
+    finally:
+        preview.player.stop()
+        preview.player.setSource(QUrl())
+
+
+def test_controls_autohide_while_playing_and_stay_when_paused(window, mp4):
+    """播放中鼠标静止才隐藏控制条，一动就恢复；暂停时永远可见。"""
+    preview = _open_preview(window, mp4, "autohide.mp4")
+    try:
+        assert preview.controls.isVisible()
+        preview.play_button.click()
+        wait_for(lambda: preview._playing())
+        preview.idle_timer.start(1)   # 模拟 2.5 秒鼠标无操作到期
+        wait_for(lambda: not preview.controls.isVisible())
+        preview._wake_controls()
+        assert preview.controls.isVisible()
+        preview.play_button.click()
+        wait_for(lambda: preview.player.playbackState() == QMediaPlayer.PlaybackState.PausedState)
+        preview.idle_timer.start(1)
+        QTest.qWait(350)
+        assert preview.controls.isVisible()
+    finally:
+        preview.player.stop()
+        preview.player.setSource(QUrl())
+
+
+def test_controls_never_fade_mid_scrub(window, mp4):
+    """拖动进度条时按住不动，空闲到期也绝不能淡出——隐藏会吞掉释放事件。"""
+    from PySide6.QtCore import QPoint, Qt
+
+    preview = _open_preview(window, mp4, "hold.mp4")
+    try:
+        preview.play_button.click()
+        wait_for(lambda: preview._playing())
+        slider = preview.position
+        QTest.mousePress(slider, Qt.MouseButton.LeftButton, pos=QPoint(slider.width() // 2, slider.height() // 2))
+        preview.idle_timer.start(1)   # 拖住不动，模拟空闲到期
+        QTest.qWait(350)
+        assert preview.controls.isVisible()
+        assert preview.controls.graphicsEffect() is None
+        QTest.mouseRelease(slider, Qt.MouseButton.LeftButton, pos=QPoint(slider.width() // 2, slider.height() // 2))
+        assert not slider.isSliderDown()
+    finally:
+        preview.player.stop()
+        preview.player.setSource(QUrl())
+
+
+def test_scrub_state_recovers_from_lost_release(window, mp4, monkeypatch):
+    """释放事件被吞后 sliderDown 卡死会让圆点永远不动；靠全局按键状态自愈。"""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QGuiApplication
+
+    preview = _open_preview(window, mp4, "lost.mp4")
+    try:
+        slider = preview.position
+        QTest.mousePress(slider, Qt.MouseButton.LeftButton, pos=QPoint(slider.width() // 2, slider.height() // 2))
+        assert slider.isSliderDown()
+        monkeypatch.setattr(QGuiApplication, "mouseButtons", lambda *a, **k: Qt.MouseButtons())
+        preview._position(int(slider.maximum() * .5))
+        assert not slider.isSliderDown()
+        assert slider.value() == int(slider.maximum() * .5)
+    finally:
+        preview.player.stop()
+        preview.player.setSource(QUrl())

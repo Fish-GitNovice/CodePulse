@@ -243,6 +243,37 @@ def draw_chevron(
     painter.restore()
 
 
+class SectionHeading(QPushButton):
+    """侧栏/工作台分区标题（最近/空间/产物）：可点按折叠，文字右侧一枚细箭头。
+
+    箭头由 paintEvent 现画（与全局下拉同款 chevron），不拼进文本字符；
+    展开朝下、收起朝右，位置始终紧跟标题文字。
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        from .desktop_navigation_animation import HeightDisclosure
+        self.chevron = ChevronAnimator(self, duration=HeightDisclosure.DURATION)
+        self.chevron.changed.connect(self.update)
+        self.toggled.connect(lambda checked: self.chevron.set_open(checked, animate=self.isVisible()))
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            x = self.fontMetrics().horizontalAdvance(self.text()) + 8
+            # 不同标题文字宽度在缩放后可能落在半像素上，统一对齐物理像素，
+            # 让空间与最近的箭头保持相同的线宽和轮廓。
+            dpr = self.devicePixelRatioF()
+            center = QPointF(round((x + 3) * dpr) / dpr,
+                             round(self.height() / 2 * dpr) / dpr)
+            draw_chevron(painter, center,
+                         size=3.2, direction="down",
+                         angle=self.chevron.angle / 2 - 90.0)
+
+
 class ChevronAnimator(QObject):
     """A 0↔180° chevron rotation shared by pickers and combo boxes.
 
@@ -275,8 +306,18 @@ class ChevronAnimator(QObject):
             self.angle = target
             return
         if abs(self._angle - target) < 0.01:
+            self._animation.stop()
+            self.angle = target
             return
+        if self._animation.state() == QPropertyAnimation.State.Running:
+            if target == self._animation.startValue():
+                self._animation.setDirection(QPropertyAnimation.Direction.Backward)
+                return
+            if target == self._animation.endValue():
+                self._animation.setDirection(QPropertyAnimation.Direction.Forward)
+                return
         self._animation.stop()
+        self._animation.setDirection(QPropertyAnimation.Direction.Forward)
         self._animation.setStartValue(self._angle)
         self._animation.setEndValue(target)
         self._animation.start()

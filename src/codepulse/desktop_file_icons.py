@@ -40,6 +40,14 @@ FILE_ICONS = {
         '<path d="m5 16.75 3.75-4 3.25 3 3.25-5 3.75 6"'
         ' stroke="white" stroke-width="1.65"/>'
     ),
+    # 视频和图片一样是"看一眼就知道是什么"的产物，必须有自己的颜色：
+    # 以前 .mp4 落到 file_color（问号纸页），用户看到的就是一个不明文件。
+    'video_color': (
+        '<g stroke="none"><path fill="#8b5cf6" d="M6 2h9l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4'
+        'a2 2 0 0 1 2-2Z"/><path fill="#d8ccff" d="M15 2v5h5Z"/></g>'
+        '<path fill="white" stroke="white" stroke-width="1.2" stroke-linejoin="round"'
+        ' d="M10.9 11.9 15.1 14.4 10.9 16.9Z"/>'
+    ),
     'markdown': '<rect stroke="#ad967d" x="2" y="6" width="20" height="13"/><path stroke="#ad967d" stroke-width="2" d="M5 16V9l3 4 3-4v7m5-7v6m-2-2 2 2 2-2"/>',
     'folder': _outline(FOLDER_BODY),
     'folder_closed': _outline(FOLDER_BODY),

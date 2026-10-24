@@ -56,6 +56,44 @@ def open_chat(window, name, project=None):
     assert window.session_id == name
 
 
+def test_short_sidebar_session_paints_after_parent_stage_resumes(window, qapp):
+    from PySide6.QtCore import QObject
+
+    conversation = Conversation()
+    for question, answer in [("你现在可以生成视频吗", "可以通过已配置的工作流生成视频。"),
+                             ("你好", "你好！")]:
+        conversation.add_user(question)
+        conversation.add_assistant(answer)
+    save_session(str(window.project), "short", conversation, title="short")
+    painted = []
+
+    class PaintProbe(QObject):
+        def eventFilter(self, watched, event):
+            if event.type() == QEvent.Type.Paint and window.session_id == "short":
+                if any(watched is row.body.viewport() for row in window.transcript.messages):
+                    painted.append(watched)
+            return False
+
+    probe = PaintProbe(window)
+    qapp.installEventFilter(probe)
+    try:
+        open_chat(window, "short")
+        page = window.transcript
+        assert window.stage.updatesEnabled()
+        assert page.updatesEnabled()
+        assert page.viewport().updatesEnabled()
+        assert len(page.messages) == 4
+        assert wait_for(lambda: painted)
+        open_chat(window, "alpha")
+        painted.clear()
+        open_chat(window, "short")
+        assert window.transcript is page
+        assert page.updatesEnabled()
+        assert wait_for(lambda: painted)
+    finally:
+        qapp.removeEventFilter(probe)
+
+
 def test_warm_switch_does_no_archive_read_probe_or_widget_replay(window, monkeypatch):
     open_chat(window, "alpha")
     first_page, first_model = window.transcript, window.conversation

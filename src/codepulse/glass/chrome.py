@@ -77,6 +77,13 @@ class PromptEdit(ChatPlainTextEdit):
         self._history_index = None
         self._history_draft = ""
         self._height = self.BASE_HEIGHT
+        # `setFixedHeight` 在 min/max 两次赋值之间会触发 Qt 的同步重排，重入的
+        # resizeEvent 再调 `sync_height` 时，外层调用的 maximumHeight 尚未写到
+        # 新值；递归展开后最终留下 max < min 的矛盾约束（实测 min=263/max=123），
+        # 布局会据此把输入框排进工具栏里、文字盖住模型按钮。重入只记账，等
+        # 本拍算完再补一轮。
+        self._height_syncing = False
+        self._height_sync_dirty = False
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.setFixedHeight(self._height)
@@ -112,12 +119,23 @@ class PromptEdit(ChatPlainTextEdit):
         return max(self.BASE_HEIGHT, min(wanted, self._max_height()))
 
     def sync_height(self, *_):
-        wanted = self.target_height()
-        if wanted == self._height:
+        if self._height_syncing:
+            self._height_sync_dirty = True
             return
-        self._height = wanted
-        self.setFixedHeight(wanted)
-        self.heightChanged.emit()
+        self._height_syncing = True
+        try:
+            wanted = self.target_height()
+            if wanted == self._height:
+                return
+            self._height = wanted
+            self.setFixedHeight(wanted)
+            self.heightChanged.emit()
+        finally:
+            self._height_syncing = False
+        if self._height_sync_dirty:
+            self._height_sync_dirty = False
+            # 补算延到事件循环下一拍：那时同步重排已结束，折行数也稳定。
+            QTimer.singleShot(0, self, self.sync_height)
 
     def resizeEvent(self, event):
         # 宽度变了，自动换行的折行数就变了，高度要跟着重算。

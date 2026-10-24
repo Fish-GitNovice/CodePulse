@@ -5,7 +5,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QThreadPool
+from PySide6.QtCore import QEvent, QPersistentModelIndex, QPoint, QRect, QSize, Qt, QThreadPool
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -13,6 +13,42 @@ from PySide6.QtWidgets import QApplication
 from codepulse import desktop_glass
 from codepulse import desktop_theme as theme
 from codepulse.desktop_workspace_data import read_preview, search_files, session_changes
+
+
+@pytest.mark.parametrize('suffix', ['.docx', '.xlsx'])
+def test_office_files_preview_extracted_text_and_save_original_bytes(window, monkeypatch, suffix):
+    path = window.project / ('report' + suffix)
+    if suffix == '.docx':
+        from docx import Document
+        document = Document()
+        document.add_paragraph('销售汇总')
+        document.save(path)
+    else:
+        from openpyxl import Workbook
+        document = Workbook()
+        document.active.append(['销售汇总', 120])
+        document.save(path)
+        document.close()
+    original = path.read_bytes()
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_until(lambda: workspace._preview_kind == 'text' and '销售汇总' in workspace.text.toPlainText())
+    assert '文档文字提取' in workspace.metadata.text()
+    assert '不含完整排版' in workspace.metadata.text()
+    assert workspace.view_modes.tabText(1) == '文字'
+    workspace.copy_content()
+    assert '销售汇总' in QApplication.clipboard().text()
+    target = window.project / ('saved' + suffix)
+    monkeypatch.setattr('codepulse.desktop_workspace.QFileDialog.getSaveFileName',
+                        lambda *_args: (str(target), ''))
+    workspace.save_image()
+    assert target.read_bytes() == original == path.read_bytes()
+    ordinary = window.project / 'plain.txt'
+    ordinary.write_text('普通文本', encoding='utf-8')
+    workspace.open_file(ordinary)
+    wait_until(lambda: workspace.text.toPlainText() == '普通文本')
+    assert '文档文字提取' not in workspace.metadata.text()
+    assert workspace.view_modes.tabText(1) == '代码'
 
 
 @pytest.fixture(scope="module")
@@ -652,6 +688,70 @@ def test_directory_icon_follows_expansion_without_changing_open_file(window):
     workspace.tree.collapse(index)
     assert workspace.file_model.data(index, Qt.ItemDataRole.DecorationRole).cacheKey() == closed
     assert workspace.active_path == path
+
+
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+def test_tree_branch_keeps_selection_color_and_visible_expansion_arrow(window, mode):
+    folder = window.project / 'videos'
+    folder.mkdir()
+    path = folder / 'clip.txt'
+    path.write_text('preview', encoding='utf-8')
+    window.apply_theme(mode)
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.reveal_workspace()
+    page = workspace.workspace_page
+    tree = page.tree
+    wait_until(lambda: page.file_model.index(str(path)).isValid())
+    wait_until(lambda: not tree.visualRect(page.file_model.index(str(folder))).isEmpty())
+    index = QPersistentModelIndex(page.file_model.index(str(folder)))
+    tree.setCurrentIndex(index)
+    tree.collapse(index)
+    QApplication.processEvents()
+    row = tree.visualRect(index)
+    branch = QPoint(row.left()-tree.indentation()//2, row.center().y())
+    QTest.mouseMove(tree.viewport(), branch)
+    QApplication.processEvents()
+
+    def check_row(index, expected):
+        row = tree.visualRect(index)
+        image = window.grab(QRect(tree.viewport().mapTo(window, QPoint()), tree.viewport().size())).toImage()
+        ratio = image.devicePixelRatio()
+        for x in (2, row.left()-tree.indentation()+2, row.left()+2):
+            assert image.pixelColor(round(x*ratio), round((row.top()+3)*ratio)) == expected
+        return image, ratio
+
+    selected = theme.token_color('selected')
+    image, ratio = check_row(index, selected)
+
+    def arrow_pixels(image, ratio, background=selected):
+        return [(x, y) for x in range(-6, 7) for y in range(-6, 7)
+                if image.pixelColor(round((branch.x()+x)*ratio), round((branch.y()+y)*ratio)) != background]
+
+    closed = arrow_pixels(image, ratio)
+    assert closed, 'Selected folders must retain their expand arrow'
+    QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=branch)
+    QApplication.processEvents()
+    assert tree.isExpanded(index)
+    image, ratio = check_row(index, selected)
+    opened = arrow_pixels(image, ratio)
+    assert opened and opened != closed
+    leaf = page.file_model.index(str(path))
+    tree.setCurrentIndex(leaf)
+    row = tree.visualRect(leaf)
+    QTest.mouseMove(tree.viewport(), QPoint(row.left()-tree.indentation()//2, row.center().y()))
+    QApplication.processEvents()
+    check_row(leaf, selected)
+    tree.clearSelection()
+    QTest.mouseMove(tree.viewport(), branch)
+    QApplication.processEvents()
+    # Hovering only the arrow must not create a separate rectangular swatch.
+    image, ratio = check_row(index, theme.token_color('canvas'))
+    assert arrow_pixels(image, ratio, theme.token_color('canvas'))
+    QTest.mouseMove(tree.viewport(), QPoint(tree.viewport().width()-10, tree.viewport().height()-10))
+    QApplication.processEvents()
+    image, ratio = check_row(index, theme.token_color('canvas'))
+    assert arrow_pixels(image, ratio, theme.token_color('canvas'))
 
 
 def test_workspace_has_one_collapse_entry_without_directory_toggle(window):

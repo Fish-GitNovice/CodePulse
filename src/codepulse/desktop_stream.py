@@ -112,7 +112,7 @@ class StreamAdapter:
 
 
 def native_tool_kind(name):
-    return {'read': 'read', 'read_image': 'read', 'generate_image': 'edit', 'write': 'edit', 'edit': 'edit',
+    return {'read': 'read', 'read_image': 'read', 'generate_image': 'edit', 'generate_video': 'edit', 'write': 'edit', 'edit': 'edit',
             'find': 'search', 'search': 'search', 'web_search': 'search',
             'web_fetch': 'read', 'get_weather': 'search', 'run': 'execute'}.get(name, 'other')
 

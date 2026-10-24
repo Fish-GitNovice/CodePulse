@@ -1,9 +1,10 @@
-"""已激活 Skill 列表：跨轮持有 SOP 正文，每轮重建环境上下文时重新装配。"""
+"""已激活 Skill 列表：跨轮持有正文，每次请求作为有来源的临时参考装配。"""
 from __future__ import annotations
 
 import threading
 
 from .types import ActiveEntry
+from ..prompt.budget import ACTIVE_SKILL_BYTES, ACTIVE_SKILLS_BYTES, data_json
 
 
 class ActiveSkills:
@@ -13,20 +14,39 @@ class ActiveSkills:
         self._lock = threading.Lock()
         self._entries: list[ActiveEntry] = []
         self._index: dict[str, int] = {}
+        self._sources: dict[str, tuple[str, str]] = {}
 
-    def activate(self, name: str, body: str) -> None:
+    def _validate(self, name, body, source, path):
+        def size(n, b, s, p):
+            return len(data_json({'name': n, 'body': b, 'source': s, 'path': p}).encode('utf-8'))
+        amount = size(name, body, source, path)
+        if amount > ACTIVE_SKILL_BYTES:
+            raise ValueError(f'Skill {name} 正文超过 {ACTIVE_SKILL_BYTES} 字节注入预算，请拆分正文并将详情移入参考文件。')
+        total = 2 + 2 * len(self._entries) + amount + sum(size(entry.name, entry.body, *self._sources[entry.name])
+                             for entry in self._entries if entry.name != name)
+        if total > ACTIVE_SKILLS_BYTES or (name not in self._index and len(self._entries) >= 16):
+            raise ValueError('已激活 Skill 总量超过预算，请开始新会话或减少同时激活的 Skill。')
+
+    def validate(self, name: str, body: str, *, source: str = 'unspecified', path: str = '') -> None:
         with self._lock:
+            self._validate(name, body, source, path)
+
+    def activate(self, name: str, body: str, *, source: str = 'unspecified', path: str = '') -> None:
+        with self._lock:
+            self._validate(name, body, source, path)
             position = self._index.get(name)
             if position is not None:
                 self._entries[position] = ActiveEntry(name, body)
             else:
                 self._index[name] = len(self._entries)
                 self._entries.append(ActiveEntry(name, body))
+            self._sources[name] = (source, path)
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
             self._index.clear()
+            self._sources.clear()
 
     def snapshot(self) -> list[ActiveEntry]:
         with self._lock:
@@ -35,3 +55,9 @@ class ActiveSkills:
     def names(self) -> list[str]:
         with self._lock:
             return [entry.name for entry in self._entries]
+
+    def prompt_entries(self) -> list[dict[str, str]]:
+        with self._lock:
+            return [{'name': entry.name, 'body': entry.body,
+                     'source': self._sources[entry.name][0], 'path': self._sources[entry.name][1]}
+                    for entry in self._entries]

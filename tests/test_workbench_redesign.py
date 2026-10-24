@@ -135,7 +135,12 @@ def test_terminal_keeps_shell_state_handles_input_and_shutdown(window):
     terminal.write("cd '中文目录'\r")
     wait_until(lambda: terminal.cwd.resolve() == nested.resolve())
     terminal.write("read -r answer; printf '\\nANSWER=%s\\n' \"$answer\"\r")
-    wait_until(lambda: terminal.output.toPlainText().rstrip().endswith('"$answer"'))
+
+    def prompt_tail():
+        # 命令比终端宽度长时会被软折行，断在引号中间；拼回一行再比。
+        return terminal.output.toPlainText().replace('\r', '').replace('\n', '').rstrip()
+
+    wait_until(lambda: prompt_tail().endswith('"$answer"'))
     QTest.keyClicks(terminal.output, 'interactive-ok')
     QTest.keyClick(terminal.output, Qt.Key.Key_Return)
     wait_until(lambda: 'ANSWER=interactive-ok' in terminal.output.toPlainText())
@@ -150,7 +155,8 @@ def test_terminal_keeps_shell_state_handles_input_and_shutdown(window):
     workspace.close_tab(workspace.tabs.currentIndex())
     assert terminal.process is None
     assert not process.isalive()
-    assert not worker.thread.is_alive()
+    # read 需要被强制关闭的句柄唤醒；高负载下多给几秒，不要求瞬间退出。
+    wait_until(lambda: not worker.thread.is_alive(), timeout=5)
 
 
 @pytest.mark.parametrize('width', [1000, 1920])

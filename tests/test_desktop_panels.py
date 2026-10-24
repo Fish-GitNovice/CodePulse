@@ -4,7 +4,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -666,31 +666,21 @@ def test_settings_page_has_no_back_to_chat_button(window):
 
 
 def _sidebar_settings_button(window):
-    layout = window.navigation_sidebar.layout()
-    for index in range(layout.count()):
-        item = layout.itemAt(index)
-        # 设置按钮直接挂在侧栏的纵向布局上；老结构里它被包在一层子布局里，
-        # 这里两种都要认，否则空间树改版后整组设置页用例都会找不到按钮。
-        widget = item.widget()
-        if widget is not None and getattr(widget, "text", lambda: "")() == "设置":
-            return widget
-        if item.layout() is None:
-            continue
-        for position in range(item.layout().count()):
-            child = item.layout().itemAt(position).widget()
-            if child is not None and getattr(child, "text", lambda: "")() == "设置":
-                return child
-    raise AssertionError("侧栏找不到设置按钮")
+    return window.sidebar_navigation.settings_destination
 
 
 def test_settings_button_sits_at_the_bottom_left(window):
-    """设置是侧栏最后一项：空间树占据中间可伸缩区域，设置沉在底部。"""
+    """设置内嵌为侧栏底部整行，列表不能占用这一行。"""
     button = _sidebar_settings_button(window)
     layout = window.navigation_sidebar.layout()
     widgets = [layout.itemAt(index).widget() for index in range(layout.count())]
     widgets = [widget for widget in widgets if widget is not None]
-    assert button in widgets
-    assert widgets[-1] is button
+    assert widgets[-1] is button.parentWidget()
+    QApplication.processEvents()
+    margins = button.parentWidget().layout().contentsMargins()
+    assert button.mapTo(window.navigation_sidebar, QPoint()).x() == margins.left()
+    assert button.width() == window.navigation_sidebar.width() - margins.left() - margins.right()
+    assert button.mapTo(window.navigation_sidebar, button.rect().bottomLeft()).y() == window.navigation_sidebar.height() - layout.contentsMargins().bottom() - 1
 
 
 def test_turn_registry_honours_enabled_tools(tmp_path, monkeypatch):

@@ -16,11 +16,18 @@ def test_builtin_tools_match_the_tool_registry():
         assert registry.get(name) is not None, name
 
 
-def test_every_builtin_tool_has_a_chinese_label():
+ENGLISH_DISPLAY_TOOLS = {"read", "write", "edit", "run", "find", "search"}
+
+
+def test_builtin_labels_follow_the_naming_policy():
+    """六个基础工具显示短英文名本身（与终端同口径）；其余工具给中文动作名。"""
     for name in desktop_tools.BUILTIN_TOOLS:
         label, kind = desktop_tools.tool_display(name)
-        assert label and label != name, name          # 有中文名，不是回落到原名
-        assert kind
+        assert label and kind, name
+        if name in ENGLISH_DISPLAY_TOOLS:
+            assert label == name, name          # 显示的就是英文工具名
+        else:
+            assert label != name, name          # 有中文名，不是回落到原名
 
 
 def test_unknown_tools_fall_back_to_their_own_name():

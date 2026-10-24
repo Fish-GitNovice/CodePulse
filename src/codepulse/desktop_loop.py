@@ -79,7 +79,7 @@ class TurnRunner:
         if catalog is not None:
             from .prompt import render_skills_catalog
 
-            skills_catalog = render_skills_catalog(catalog.to_prompt_items())
+            skills_catalog = render_skills_catalog(catalog.to_prompt_records())
         instructions = getattr(self, "instruction_text", "")
         capability_mode = getattr(self, "capability_mode", None)
         directive = CAPABILITY_DIRECTIVES.get(capability_mode or "", "")
@@ -202,13 +202,13 @@ class TurnRunner:
                 if cancel_requested is not None and cancel_requested.is_set():
                     raise asyncio.CancelledError
                 registry = new_default_registry(self.project)
-                image_tool = registry.get("generate_image")
-                if image_tool is not None:
-                    # Resolve lazily: an invalid optional image configuration
-                    # must not prevent ordinary chat from starting.
-                    image_tool.user_config = getattr(self, "user_config_path", None)
-                    config_path = getattr(self, "_model_config_path", None)
-                    image_tool.fallback_config = config_path() if callable(config_path) else None
+                for media_tool_name in ("generate_image", "generate_video"):
+                    media_tool = registry.get(media_tool_name)
+                    if media_tool is not None:
+                        # Resolve optional media configuration only when called.
+                        media_tool.user_config = getattr(self, "user_config_path", None)
+                        config_path = getattr(self, "_model_config_path", None)
+                        media_tool.fallback_config = config_path() if callable(config_path) else None
                 add_extra_tools = getattr(self, "register_extra_tools", None)
                 if callable(add_extra_tools):
                     try:
