@@ -1,12 +1,12 @@
 """Cost/latency regressions, using real SDK transports without paid requests."""
 import asyncio
+import importlib
 from copy import deepcopy
 import json
 from pathlib import Path
 import runpy
 from types import SimpleNamespace
 
-import httpx
 import pytest
 
 from codepulse.agent import Agent
@@ -16,6 +16,13 @@ from codepulse.config import ProviderConfig
 from codepulse.conversation import Conversation
 from codepulse.llm import ImageBlock, Message, Request, StreamEnd, TextDelta, ToolCallComplete, ToolResultBlock, ToolUseBlock, new_provider
 from codepulse.tool import new_default_registry
+
+
+def sdk_http_module(sdk):
+    # Recent SDK releases may use httpx2; older supported versions use httpx.
+    bases = sdk.DefaultAsyncHttpxClient.__mro__
+    return importlib.import_module(next(cls.__module__.split('.')[0] for cls in bases
+                                       if cls.__module__.split('.')[0] in {'httpx', 'httpx2'}))
 
 
 def read_pair(call_id, content, *, tool='read', args=None, error=False, image=None):
@@ -114,13 +121,12 @@ def test_agent_only_projects_duplicate_reads_in_sent_requests(tmp_path):
 def test_agent_retry_budget_matches_real_http_attempts(tmp_path, monkeypatch, protocol, configured_retries, expected):
     import openai
     import anthropic
-    import httpx2
     import codepulse.llm.openai_provider as responses
     import codepulse.llm.openai_compat_provider as compat
     import codepulse.llm.anthropic_provider as messages
 
     requests = []
-    http = httpx2 if protocol == 'anthropic' else httpx
+    http = sdk_http_module(anthropic if protocol == 'anthropic' else openai)
     def reject(request):
         requests.append(request)
         body = json.loads(request.content)
@@ -158,14 +164,13 @@ def test_agent_retry_budget_matches_real_http_attempts(tmp_path, monkeypatch, pr
 def test_direct_sdk_streams_retain_default_retry_policy(monkeypatch, protocol):
     import openai
     import anthropic
-    import httpx2
     import codepulse.llm.openai_provider as responses
     import codepulse.llm.openai_compat_provider as compat
     import codepulse.llm.anthropic_provider as messages
     from codepulse.llm.errors import NetworkError
 
     attempts = []
-    http = httpx2 if protocol == 'anthropic' else httpx
+    http = sdk_http_module(anthropic if protocol == 'anthropic' else openai)
     def reject(request):
         attempts.append(request)
         return http.Response(503, json={'error': {'type': 'api_error', 'message': 'temporary'}})
@@ -306,3 +311,18 @@ def test_compaction_keeps_duplicate_evidence_after_its_original_is_summarized(tm
     archive = next((runtime.session_dir/'compactions').glob('*.json'))
     saved = json.loads(archive.read_text(encoding='utf-8'))
     assert [m['tool_results'][0]['content'] for m in saved if m['tool_results']] == [payload, payload]
+
+
+@pytest.mark.parametrize('timeout,retries', [(42., None), (None, 5), (42., 5), (42., 0)])
+def test_desktop_preserves_explicit_transport_settings(timeout, retries):
+    from codepulse.desktop_runtime import DesktopProvider
+    cfg = ProviderConfig('test', 'openai', 'test-key', 'test-model', timeout=timeout, max_retries=retries)
+    provider = new_provider(cfg)
+    original_transport = provider._client._client
+    wrapped = DesktopProvider(provider, cfg)
+    try:
+        assert provider._client.max_retries == (retries if retries is not None else 0)
+        assert provider._client.timeout == (timeout if timeout is not None else 90.)
+        assert provider._client._client is original_transport
+    finally:
+        asyncio.run(wrapped.close())

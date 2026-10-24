@@ -19,7 +19,13 @@ class DesktopProvider:
         if getattr(config, "protocol", "") in {"openai", "openai-compat"} and client is not None:
             # The agent owns visible retries; SDK retries would silently hold
             # the desktop at "thinking" for several minutes after a relay 502.
-            provider._client = client.with_options(timeout=90.0, max_retries=0)
+            defaults = {}
+            if getattr(config, 'timeout', None) is None:
+                defaults['timeout'] = 90.0
+            if getattr(config, 'max_retries', None) is None:
+                defaults['max_retries'] = 0
+            if defaults:
+                provider._client = client.with_options(**defaults)
 
     def __getattr__(self, name):
         return getattr(self.provider, name)
