@@ -28,9 +28,9 @@ from ..compact.manager import CompactEvent, keep_start
 from ..compact.budget import safety_margin
 from ..compact.token import estimate_request, request_overhead
 from ..hook import DispatchResult, Engine as HookEngine, Event as HookEvent, is_blocking
-from ..llm import Provider, Request, StreamEnd, System, TextComplete, TextDelta, ThinkingBlock, ThinkingComplete, ThinkingDelta, ToolCallComplete, ToolCallStart, ToolResultBlock, ToolUseBlock, stream_request
+from ..llm import Provider, Request, StreamEnd, System, TextComplete, TextDelta, ThinkingBlock, ThinkingComplete, ThinkingDelta, ToolCallComplete, ToolCallDelta, ToolCallStart, ToolResultBlock, ToolUseBlock, stream_request
 from ..llm.errors import LLMError, NetworkError, PromptTooLongError, RateLimitError, UpstreamError
-from ..llm.tools import strict_schema, strip_optional_nulls
+from ..llm.tools import TOOL_ARGUMENT_PREVIEW_BYTES, preview_tool_arguments, strict_schema, strip_optional_nulls
 from ..permission.models import PermissionMode, PermissionRequest
 from ..prompt import build_system_prompt, gather_environment, plan_reminder, render_active_skills_block, system_reminder
 from ..tool import Registry, Result
@@ -302,6 +302,12 @@ class Agent:
     async def _stream_once(self, conv: Conversation, response: _Response, request: Request) -> AsyncIterator[Event]:
         record = self._trace.begin(request, self._trace_iteration)
         first = set()
+        # Tool args arrive as JSON fragments. Keep the latest preview per call so
+        # the UI can show path/query/command while the model is still streaming,
+        # instead of waiting for the whole response and the execution phase.
+        raw_arguments: dict[str, str] = {}
+        names: dict[str, str] = {}
+        previews: dict[str, dict] = {}
         try:
             async for event in stream_request(self.provider, request):
                 kind = ('text' if isinstance(event, TextDelta) and event.text else
@@ -323,7 +329,25 @@ class Agent:
                 elif isinstance(event, ThinkingComplete):
                     response.thinking.append(ThinkingBlock(event.thinking, event.signature))
                 elif isinstance(event, ToolCallStart):
+                    names[event.tool_id] = event.tool_name
                     yield Event(tool=ToolEvent(event.tool_id, event.tool_name, {}, Phase.REQUESTED))
+                elif isinstance(event, ToolCallDelta):
+                    tool_id = event.tool_id
+                    if not tool_id:
+                        # 个别中转端点只在分片里省略 ID；仅当当前只有一个调用时
+                        # 才能安全归因，多个调用并存时宁可等完整参数。
+                        tool_id = next(iter(names), "") if len(names) == 1 else ""
+                    if not tool_id or not event.text:
+                        continue
+                    name = names.get(tool_id, "")
+                    if not name:
+                        continue
+                    raw = (raw_arguments.get(tool_id, "")+event.text)[:TOOL_ARGUMENT_PREVIEW_BYTES]
+                    raw_arguments[tool_id] = raw
+                    arguments = preview_tool_arguments(raw)
+                    if arguments and arguments != previews.get(tool_id):
+                        previews[tool_id] = arguments
+                        yield Event(tool=ToolEvent(tool_id, name, arguments, Phase.REQUESTED))
                 elif isinstance(event, ToolCallComplete):
                     response.calls.append(event)
                 elif isinstance(event, StreamEnd):

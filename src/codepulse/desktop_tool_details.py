@@ -15,6 +15,7 @@ LABELS = {
     'status': '状态', 'stdout': '标准输出', 'stderr': '错误输出', 'exit_code': '退出码',
     'title': '标题', 'results': '结果', 'sources': '来源', 'provider': '服务',
     'description': '说明', 'name': '名称', 'timeout': '超时时间', 'limit': '数量上限',
+    'shell': 'Shell', 'cwd': '工作目录', 'timed_out': '执行超时', 'timeout_seconds': '超时秒数',
 }
 
 
@@ -59,6 +60,34 @@ def fields(layout, values, *, arguments=False):
     layout.addLayout(grid)
 
 
+def failure_explanation(output):
+    """Keep command stderr and test summaries instead of hiding them as JSON."""
+    try:
+        data, _ = json.JSONDecoder().raw_decode(output.strip())
+    except (ValueError, TypeError):
+        data = None
+    if isinstance(data, dict):
+        if 'exit_code' in data:
+            status = (f"命令超过 {data.get('timeout_seconds', '?')} 秒，已终止。"
+                      if data.get('timed_out') else f"命令退出码：{data['exit_code']}")
+            parts = [status]
+            for key, title in (('shell', 'Shell'), ('cwd', '工作目录'), ('stderr', '错误输出'), ('stdout', '标准输出')):
+                if data.get(key):
+                    parts.append(f"{title}：\n{str(data[key])[:2500]}")
+            return '\n\n'.join(parts)
+        message = data.get('message') or data.get('error') or data.get('detail')
+        if isinstance(message, dict):
+            message = message.get('message') or message.get('detail')
+        return value_text(message) if message else '工具返回错误，未能完成本次操作。'
+    if isinstance(data, list):
+        return '工具返回错误，未能完成本次操作。'
+    if '[hook' in output:
+        return '运行前检查未通过，本次工具未执行。'
+    if 'Traceback' in output or 'AttributeError:' in output:
+        return '工具执行时发生内部错误，本次操作未完成。'
+    return output.strip()[:500] or '本次操作未完成。'
+
+
 def readable_tool_card(arguments, output, *, failed, state, parent=None):
     card = QFrame(parent)
     card.setObjectName('readableToolDetail')
@@ -69,24 +98,7 @@ def readable_tool_card(arguments, output, *, failed, state, parent=None):
     if arguments:
         fields(layout, arguments, arguments=True)
     if failed:
-        if '[hook' in output:
-            explanation = '运行前检查未通过，本次工具未执行。'
-        elif 'Traceback' in output or 'AttributeError:' in output:
-            explanation = '工具执行时发生内部错误，本次操作未完成。'
-        else:
-            explanation = output.strip()[:500] or '本次操作未完成。'
-            try:
-                data = json.loads(output)
-                if isinstance(data, dict):
-                    message = data.get('message') or data.get('error') or data.get('detail')
-                    if isinstance(message, dict):
-                        message = message.get('message') or message.get('detail')
-                    explanation = value_text(message) if message else '工具返回错误，未能完成本次操作。'
-                elif isinstance(data, list):
-                    explanation = '工具返回错误，未能完成本次操作。'
-            except (ValueError, TypeError):
-                pass
-        error = label(explanation)
+        error = label(failure_explanation(output))
         error.setObjectName('toolFailureExplanation')
         layout.addWidget(error)
     elif not output or output == '等待执行结果…':

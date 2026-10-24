@@ -91,7 +91,7 @@ flowchart TB
 
 | 字段 | 消费点 | 界面输出 |
 | --- | --- | --- |
-| `thinking` | `transcript.reasoning()` | 过程区顶部"思考过程"（弱化色斜体，流式） |
+| `thinking` | `transcript.reasoning()` | 过程区里就地展开的「思考过程」块（弱化色，随到随长） |
 | `text` | `_append()` | 回复正文（最终位置，边流边渲染） |
 | `tool` | `transcript.tool_event()` | `ActivityPanel` 内的一条工具记录 |
 | `reset_text` | `reset_body()` + `reset_reasoning()` | 流式重试：清掉重放前已渲染的正文与思考 |
@@ -122,14 +122,15 @@ ChatTranscript (QScrollArea)
 └── ChatMessage (一次发言)
     ├── body            正文（Markdown 微样式）
     ├── ActivityPanel   过程区
-    │   ├── reasoning_label + reasoning   思考过程（本文新增）
+    │   ├── ActivityThought × N           思考块（按发生顺序就地插入，流式中自动展开）
     │   ├── commentary                    模型叙述（工具调用前的正文迁入此处）
     │   ├── phase_label                   当前阶段
     │   └── ToolRecord × N                工具记录（可展开详情 + ±行数）
     └── TurnSummaryCard  回合后变更卡（撤销 / 查看变更）
 ```
 
-- **过程区折叠语义**：`finish()` 里 `process_content.hide()` + `summary_toggle` 显示 `用时 X ›`；`_toggle_history()` 由用户手动展开回看。思考过程就挂在这套折叠里，天然"处理中可见、结束后收起"。
+- **过程区折叠语义**：`finish()` 里 `process_content.hide()` + `summary_toggle` 显示 `用时 X ›`；`_toggle_history()` 由用户手动展开回看。
+- **思考块的位置**：每个 thinking 块各占一个 `ActivityThought`，插进 `tools` 布局的当前位置，与工具行、封存叙述按发生顺序交错——**没有顶部聚合总块**。流式期间新块自动展开（`LIVE_HEIGHT=240` 限高、块内滚动、跟随底部），本轮结束后 `set_streaming(False)` 放开限高，整段一次读完。历史恢复时思考块默认折叠（`add_reasoning` 的 `running` 为 False，不自动展开）。
 - **正文迁移**：`transcript.tool_event()` 在工具请求/启动时，把已渲染的正文迁进 `commentary` 并清空 body，让过程与最终答案分离（对应图一 vs 图二）。
 - **变更卡**：`_show_turn_changes` → `_turn_change_rows(activity)`（来自 `activity.edited_files()` + checkpoint 快照）→ `TurnSummaryCard`；撤销走 `_undo_turn_changes`，diff 走 `_show_turn_diff`。
 

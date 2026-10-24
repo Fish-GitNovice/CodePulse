@@ -10,34 +10,6 @@ from . import desktop_theme as theme
 from .desktop_thinking import ThinkingLabel
 
 
-class ThoughtBlock(QToolButton):
-    """Native <details> summary; content remains selectable when reopened."""
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setCheckable(True)
-        self.completed = False
-        self.setChecked(False)
-        self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.setText('思考过程')
-        self.toggled.connect(self._arrow)
-        self._arrow(False)
-
-    def _arrow(self, opened):
-        self.setArrowType(Qt.ArrowType.NoArrow if self.completed else
-                          Qt.ArrowType.DownArrow if opened else Qt.ArrowType.RightArrow)
-
-    def set_completed(self):
-        self.completed = True
-        self.setText('深度思考')
-        self.setEnabled(False)
-        self._arrow(self.isChecked())
-
-    def set_count(self, count, *, live):
-        self.setText('深度思考' if self.completed else '思考过程')
-        self.setToolTip(f'{count} 字'+(' · 生成中' if live else ''))
-        self.setAccessibleDescription(self.toolTip())
-
-
 class PlanCard(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)

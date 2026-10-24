@@ -24,8 +24,8 @@ MODE_SHORT_LABELS = {
 }
 
 MODE_DESCRIPTIONS = {
-    "default": "写入文件、执行命令和联网查询前需要确认",
-    "acceptEdits": "写入和只读联网查询自动允许，命令仍需确认",
+    "default": "常规只读检查自动执行；写入、其他命令和联网查询需要确认",
+    "acceptEdits": "自动写入、联网查询及项目测试/构建/检查（会执行项目代码）；其他命令需要确认",
     "plan": "只允许规划文件写入",
     "bypassPermissions": "不受限制地访问互联网和电脑上的任何文件",
 }

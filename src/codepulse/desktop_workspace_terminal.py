@@ -1,0 +1,445 @@
+"""Persistent PTY shell with a native, ANSI-aware terminal surface."""
+from copy import deepcopy
+from pathlib import Path
+import os
+import re
+import shutil
+import subprocess
+import threading
+
+import pyte
+from PySide6.QtCore import QObject, QTimer, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QFont, QKeySequence, QTextCharFormat, QTextCursor
+from PySide6.QtWidgets import QApplication, QMenu, QPlainTextEdit, QTextEdit, QVBoxLayout, QWidget
+
+from . import desktop_theme as theme
+from .desktop_typography import text_font
+
+
+def shell_command():
+    if os.name == 'nt':
+        git = shutil.which('git')
+        if git:
+            for relative in ('../bin/bash.exe', '../../bin/bash.exe'):
+                bash = (Path(git).parent / relative).resolve()
+                if bash.is_file():
+                    return [str(bash), '--login', '-i']
+        return [os.environ.get('COMSPEC', 'cmd.exe'), '/d']
+    return [os.environ.get('SHELL', '/bin/bash'), '-i']
+
+
+class TerminalScreen(pyte.HistoryScreen):
+    """Keep the primary screen when a full-screen application uses DEC 1049."""
+    def __init__(self, columns, lines, write):
+        self._write = write
+        self._primary = None
+        super().__init__(columns, lines, history=2000)
+
+    def write_process_input(self, data):
+        self._write(data)
+
+    def set_mode(self, *modes, **kwargs):
+        if kwargs.get('private') and any(mode in (47, 1047, 1049) for mode in modes) and self._primary is None:
+            self._primary = deepcopy((self.buffer, self.cursor, self.history))
+            self.buffer.clear()
+            self.history.top.clear()
+            self.history.bottom.clear()
+            self.cursor_position()
+        super().set_mode(*modes, **kwargs)
+
+    def reset_mode(self, *modes, **kwargs):
+        if kwargs.get('private') and any(mode in (47, 1047, 1049) for mode in modes) and self._primary is not None:
+            self.buffer, self.cursor, self.history = self._primary
+            self._primary = None
+            self.dirty.update(range(self.lines))
+        super().reset_mode(*modes, **kwargs)
+
+
+class PtyWorker(QObject):
+    data = Signal(str)
+    ready = Signal(object)
+    finished = Signal(str)
+
+    def __init__(self, command, root, size, parent):
+        super().__init__(parent)
+        self.command, self.root, self.size = command, root, size
+        self.process = None
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self.run, name='codepulse-pty', daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def run(self):
+        error = ''
+        try:
+            env = {**os.environ, 'TERM': 'xterm-256color', 'COLORTERM': 'truecolor',
+                   'CHERE_INVOKING': '1', 'PYTHONIOENCODING': 'utf-8'}
+            if 'bash' in Path(self.command[0]).name:
+                env['PROMPT_COMMAND'] = ('printf "\\033]7;file://localhost/%s\\007" "$(cygpath -m "$PWD")"'
+                                         if os.name == 'nt' else 'printf "\\033]7;file://localhost%s\\007" "$PWD"')
+            if os.name == 'nt':
+                from winpty import PtyProcess
+                process = PtyProcess.spawn(self.command, cwd=str(self.root), env=env, dimensions=self.size)
+            else:
+                from ptyprocess import PtyProcessUnicode
+                process = PtyProcessUnicode.spawn(self.command, cwd=str(self.root), env=env, dimensions=self.size)
+            self.process = process
+            if self.stopped.is_set():
+                self._kill()
+                return
+            self.ready.emit(process)
+            while not self.stopped.is_set():
+                data = process.read(16384)
+                if data and not self.stopped.is_set():
+                    self.data.emit(data)
+        except EOFError:
+            pass
+        except Exception as exc:
+            error = str(exc)
+        finally:
+            if not self.stopped.is_set():
+                self.finished.emit(error)
+
+    def _kill(self):
+        process = self.process
+        if process is None:
+            return
+        try:
+            if os.name == 'nt' and process.isalive():
+                subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'],
+                               capture_output=True, timeout=2,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            process.close(force=True)
+        except (OSError, EOFError, subprocess.SubprocessError):
+            pass
+
+    def stop(self):
+        self.stopped.set()
+        self._kill()
+        self.thread.join(timeout=1)
+
+
+class TerminalView(QPlainTextEdit):
+    def __init__(self, terminal):
+        super().__init__()
+        self.terminal = terminal
+        self.setObjectName('workspaceTerminalOutput')
+        self.setReadOnly(True)
+        self.setFont(text_font(14, mono=True))
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.setFrameShape(QPlainTextEdit.Shape.NoFrame)
+        self.document().setDocumentMargin(0)
+        self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, True)
+        self.setAccessibleName('交互终端')
+
+    def keyPressEvent(self, event):
+        ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        key = event.key()
+        if event.matches(QKeySequence.StandardKey.Copy) and self.textCursor().hasSelection():
+            self.copy()
+            return
+        if (ctrl and shift and key == Qt.Key.Key_V) or event.matches(QKeySequence.StandardKey.Paste):
+            self.terminal.paste()
+            return
+        if ctrl and shift and key == Qt.Key.Key_C:
+            self.copy()
+            return
+        if ctrl and key == Qt.Key.Key_L:
+            self.terminal.clear()
+            self.terminal.write('\x0c')
+            return
+        if shift and key in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
+            return super().keyPressEvent(event)
+        sequence = {
+            Qt.Key.Key_Return: '\r', Qt.Key.Key_Enter: '\r', Qt.Key.Key_Backspace: '\x7f',
+            Qt.Key.Key_Tab: '\t', Qt.Key.Key_Backtab: '\x1b[Z', Qt.Key.Key_Escape: '\x1b',
+            Qt.Key.Key_Up: '\x1b[A', Qt.Key.Key_Down: '\x1b[B',
+            Qt.Key.Key_Right: '\x1b[C', Qt.Key.Key_Left: '\x1b[D',
+            Qt.Key.Key_Home: '\x1b[H', Qt.Key.Key_End: '\x1b[F',
+            Qt.Key.Key_Delete: '\x1b[3~', Qt.Key.Key_Insert: '\x1b[2~',
+            Qt.Key.Key_PageUp: '\x1b[5~', Qt.Key.Key_PageDown: '\x1b[6~',
+            Qt.Key.Key_F1: '\x1bOP', Qt.Key.Key_F2: '\x1bOQ', Qt.Key.Key_F3: '\x1bOR',
+            Qt.Key.Key_F4: '\x1bOS', Qt.Key.Key_F5: '\x1b[15~', Qt.Key.Key_F6: '\x1b[17~',
+            Qt.Key.Key_F7: '\x1b[18~', Qt.Key.Key_F8: '\x1b[19~', Qt.Key.Key_F9: '\x1b[20~',
+            Qt.Key.Key_F10: '\x1b[21~', Qt.Key.Key_F11: '\x1b[23~', Qt.Key.Key_F12: '\x1b[24~',
+        }.get(key)
+        if ctrl and Qt.Key.Key_A <= key <= Qt.Key.Key_Z:
+            sequence = chr(key - Qt.Key.Key_A + 1)
+        elif ctrl and key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            sequence = '\x1b[1;5' + ('D' if key == Qt.Key.Key_Left else 'C')
+        if sequence is None:
+            sequence = event.text()
+            if event.modifiers() & Qt.KeyboardModifier.AltModifier:
+                sequence = '\x1b' + sequence
+        if sequence:
+            self.terminal.write(sequence)
+        event.accept()
+
+    def inputMethodEvent(self, event):
+        if event.commitString():
+            self.terminal.write(event.commitString())
+        event.accept()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.terminal.schedule_resize()
+
+    def contextMenuEvent(self, event):
+        menu = QMenu(self)
+        copy = menu.addAction('复制', self.copy)
+        copy.setEnabled(self.textCursor().hasSelection())
+        menu.addAction('粘贴', self.terminal.paste)
+        menu.addSeparator()
+        menu.addAction('清屏', self.terminal.clear)
+        menu.addAction('中断 (Ctrl+C)', lambda: self.terminal.write('\x03'))
+        menu.addAction('重启终端', self.terminal.restart)
+        menu.exec(event.globalPos())
+
+
+class WorkspaceTerminal(QWidget):
+    def __init__(self, owner):
+        super().__init__()
+        self.owner = owner
+        self.setObjectName('workspaceTerminal')
+        self.root = self.cwd = Path(owner.host.project).resolve()
+        self.process = None
+        self.worker = None
+        self._pty_size = None
+        self._bash = False
+        self._pending = []
+        self._metadata = ''
+        self.screen = TerminalScreen(80, 24, self.write)
+        self.stream = pyte.Stream(self.screen)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 32, 14, 12)
+        self.output = TerminalView(self)
+        layout.addWidget(self.output)
+        self.render_timer = QTimer(self)
+        self.render_timer.setSingleShot(True)
+        self.render_timer.setInterval(30)
+        self.render_timer.timeout.connect(self._flush)
+        self.resize_timer = QTimer(self)
+        self.resize_timer.setSingleShot(True)
+        self.resize_timer.setInterval(60)
+        self.resize_timer.timeout.connect(self._resize_pty)
+        self.start_timer = QTimer(self)
+        self.start_timer.setSingleShot(True)
+        self.start_timer.timeout.connect(self.start)
+
+    def reset(self, root):
+        self.shutdown()
+        self.root = self.cwd = Path(root).resolve()
+        self._pending.clear()
+        self._metadata = ''
+        self.screen = TerminalScreen(80, 24, self.write)
+        self.stream = pyte.Stream(self.screen)
+        self.output.clear()
+        self.output.setExtraSelections([])
+
+    def start(self):
+        if self.worker is not None or not self.isVisible():
+            return
+        # Let the tab/explorer layouts settle before choosing the initial PTY size.
+        self.layout().activate()
+        self.resize_timer.stop()
+        self._resize_pty()
+        command = shell_command()
+        self._bash = 'bash' in Path(command[0]).name
+        worker = PtyWorker(command, self.cwd, (self.screen.lines, self.screen.columns), self)
+        self.worker = worker
+        worker.data.connect(lambda data: self._receive(data) if worker is self.worker else None)
+        worker.ready.connect(lambda process: self._ready(worker, process))
+        worker.finished.connect(lambda error: self._finished(worker, error))
+        worker.start()
+
+    def _ready(self, worker, process):
+        if worker is self.worker:
+            self.process = process
+            self._pty_size = worker.size
+            self._resize_pty()
+
+    def _finished(self, worker, error):
+        if worker is not self.worker:
+            return
+        self._flush()
+        self.process = None
+        self._receive('\r\n' + ('终端启动失败：' + error if error else '[会话已结束，右键可重启终端]'))
+
+    def focus_input(self):
+        if self.worker is None:
+            self.start_timer.start(0)
+        self.output.setFocus()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if hasattr(self, 'start_timer') and self.worker is None:
+            self.start_timer.start(0)
+
+    def write(self, text):
+        if self.process is not None:
+            try:
+                if self._bash:
+                    text = text.replace('\r\n', '\n').replace('\r', '\n')
+                self.process.write(text)
+            except (OSError, EOFError):
+                pass
+
+    def paste(self):
+        text = QApplication.clipboard().text().replace('\r\n', '\n').replace('\n', '\r')
+        if (2004 << 5) in self.screen.mode:
+            text = '\x1b[200~' + text + '\x1b[201~'
+        self.write(text)
+
+    def _receive(self, data):
+        self._pending.append(data)
+        if not self.render_timer.isActive():
+            self.render_timer.start()
+
+    def _flush(self):
+        if self._pending:
+            data = ''.join(self._pending)
+            self._pending.clear()
+            self._metadata = (self._metadata + data)[-65536:]
+            matches = list(re.finditer(r'\x1b\]7;(.*?)(?:\x07|\x1b\\)', self._metadata))
+            if matches:
+                path = QUrl(matches[-1][1]).path()
+                if os.name == 'nt' and re.match(r'^/[a-zA-Z]/', path):
+                    path = path[1] + ':' + path[2:]
+                elif os.name == 'nt' and re.match(r'^/[a-zA-Z]:/', path):
+                    path = path[1:]
+                if path:
+                    self.cwd = Path(path)
+                self._metadata = self._metadata[matches[-1].end():]
+            self.stream.feed(data)
+        self._render()
+
+    def _render(self):
+        scroll = self.output.verticalScrollBar()
+        at_bottom, value = scroll.value() >= scroll.maximum() - 2, scroll.value()
+        old_cursor = self.output.textCursor()
+        selection = (old_cursor.anchor(), old_cursor.position()) if old_cursor.hasSelection() else None
+        cursor = QTextCursor(self.output.document())
+        cursor.beginEditBlock()
+        cursor.select(QTextCursor.SelectionType.Document)
+        cursor.removeSelectedText()
+        rows = list(self.screen.history.top) + [self.screen.buffer[y] for y in range(self.screen.lines)]
+        last = max(self.screen.cursor.y + len(self.screen.history.top),
+                   max((i for i, row in enumerate(rows) if any(c.data.strip() for c in row.values())), default=0))
+        formats = {}
+        for y, row in enumerate(rows[:last + 1]):
+            end = max((x for x, char in row.items() if char.data != ' ' or char.bg != 'default'), default=-1) + 1
+            if y == len(self.screen.history.top) + self.screen.cursor.y:
+                end = max(end, self.screen.cursor.x + 1)
+            run, previous = '', None
+            for x in range(end):
+                char = row[x]
+                style = (char.fg, char.bg, char.bold, char.italics, char.underscore, char.reverse)
+                if previous is not None and style != previous:
+                    cursor.insertText(run, formats[previous])
+                    run = ''
+                if style not in formats:
+                    formats[style] = self._format(style)
+                run += char.data
+                previous = style
+            if run:
+                cursor.insertText(run, formats[previous])
+            if y < last:
+                cursor.insertText('\n')
+        cursor.endEditBlock()
+        if selection:
+            limit = self.output.document().characterCount() - 1
+            old_cursor.setPosition(min(selection[0], limit))
+            old_cursor.setPosition(min(selection[1], limit), QTextCursor.MoveMode.KeepAnchor)
+            self.output.setTextCursor(old_cursor)
+        if at_bottom:
+            scroll.setValue(scroll.maximum())
+        else:
+            scroll.setValue(value)
+        self._paint_cursor()
+
+    def _format(self, style):
+        fg, bg, bold, italic, underline, reverse = style
+        palette = {'black': '#202020', 'red': '#c13737', 'green': '#25a000', 'brown': '#b09000',
+                   'blue': '#426dcc', 'magenta': '#8850a2', 'cyan': '#009fae', 'white': '#c9c9c9',
+                   'brightblack': '#7c7c7c', 'brightred': '#f14c4c', 'brightgreen': '#23c540',
+                   'brightbrown': '#d7ba22', 'brightblue': '#619cff', 'brightmagenta': '#c586c0',
+                   'brightcyan': '#29b8db', 'brightwhite': '#ffffff'}
+        def color(value, default):
+            return theme.token_color(default) if value == 'default' else QColor(palette.get(value, '#' + value))
+        foreground, background = color(fg, 'ink'), color(bg, 'canvas')
+        if reverse:
+            foreground, background = background, foreground
+        fmt = QTextCharFormat()
+        fmt.setForeground(foreground)
+        fmt.setBackground(background)
+        fmt.setFontWeight(QFont.Weight.Bold if bold else QFont.Weight.Normal)
+        fmt.setFontItalic(italic)
+        fmt.setFontUnderline(underline)
+        return fmt
+
+    def _paint_cursor(self):
+        selections = []
+        if not self.screen.cursor.hidden and self.process is not None:
+            block = self.output.document().findBlockByNumber(len(self.screen.history.top) + self.screen.cursor.y)
+            if block.isValid():
+                selection = QTextEdit.ExtraSelection()
+                selection.cursor = QTextCursor(block)
+                # QTextCursor counts UTF-16 units; terminal columns count display cells.
+                row = self.screen.buffer[self.screen.cursor.y]
+                prefix = ''.join(row[x].data for x in range(self.screen.cursor.x))
+                offset = len(prefix.encode('utf-16-le')) // 2
+                selection.cursor.setPosition(min(block.position() + offset, block.position() + block.length() - 1))
+                selection.cursor.movePosition(QTextCursor.MoveOperation.NextCharacter, QTextCursor.MoveMode.KeepAnchor)
+                selection.format.setBackground(theme.token_color('muted'))
+                selection.format.setForeground(theme.token_color('canvas'))
+                selections.append(selection)
+        self.output.setExtraSelections(selections)
+
+    def schedule_resize(self):
+        if hasattr(self, 'resize_timer'):
+            self.resize_timer.start()
+            if self.start_timer.isActive():
+                self.start_timer.start(0)
+
+    def _resize_pty(self):
+        metrics = self.output.fontMetrics()
+        columns = max(20, self.output.viewport().width() // max(1, metrics.horizontalAdvance('M')))
+        lines = max(4, self.output.viewport().height() // max(1, metrics.height()))
+        size = (lines, columns)
+        changed = size != (self.screen.lines, self.screen.columns)
+        if changed:
+            self.screen.resize(lines=lines, columns=columns)
+        # ConPTY/Readline redraw the prompt even on a same-size notification.
+        if self.process is not None and size != self._pty_size:
+            try:
+                self.process.setwinsize(lines, columns)
+                self._pty_size = size
+            except (OSError, EOFError):
+                pass
+        if changed:
+            self._render()
+
+    def clear(self):
+        self.screen.history.top.clear()
+        self.screen.history.bottom.clear()
+        self.screen.erase_in_display(2)
+        self.screen.cursor_position()
+        self._render()
+
+    def restart(self):
+        self.reset(self.cwd)
+        self.focus_input()
+
+    def shutdown(self):
+        if self.worker is not None:
+            worker, self.worker = self.worker, None
+            worker.stop()
+            worker.deleteLater()
+        self.process = None
+        self._pty_size = None
+        if hasattr(self, 'render_timer'):
+            self.render_timer.stop()
+            self.resize_timer.stop()
+            self.start_timer.stop()

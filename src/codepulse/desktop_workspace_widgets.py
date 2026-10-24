@@ -1,10 +1,13 @@
 """Project workbench primitives shared by file and change views."""
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 
-from PySide6.QtCore import QRect, QSize, Qt
-from PySide6.QtGui import QKeySequence, QShortcut, QTextCursor
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QStyledItemDelegate, QStyle, QVBoxLayout, QWidget
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QKeySequence, QPainter, QPalette, QPen, QShortcut, QTextCursor
+from PySide6.QtWidgets import (
+    QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit, QPushButton,
+    QSizePolicy, QStyledItemDelegate, QStyle, QTreeView, QVBoxLayout, QWidget,
+)
 
 from .desktop_file_preview import NumberedCode
 from .desktop_diff import ADDED_COLOR, REMOVED_COLOR
@@ -78,97 +81,252 @@ class WorkspaceCode(NumberedCode):
         self.gutter.update()
 
 
+def drop_item_focus_ring(view):
+    """去掉文件树 / 搜索结果选中行外面的焦点框。
+
+    那一圈是样式用调色板的 Highlight 色画的；圆角选中底画在上面，四条直边被
+    盖住，只剩四个角的蓝色小括号，看着像凭空多了个小方框。Highlight 置成透明
+    就整圈消失——选中态本来就由 QSS 的 selected 底色表达。
+    """
+    palette = view.palette()
+    if not palette.color(QPalette.ColorRole.Highlight).alpha():
+        return
+    palette.setColor(QPalette.ColorRole.Highlight, QColor(0, 0, 0, 0))
+    view.setPalette(palette)
+
+
+class _NoFocusRing:
+    """QSS 抛光、换主题都会把调色板刷回默认值，所以这些时机之后要再补一刀。"""
+
+    _PALETTE_EVENTS = (QEvent.Type.Polish, QEvent.Type.StyleChange, QEvent.Type.PaletteChange)
+
+    def event(self, event):
+        handled = super().event(event)
+        if event.type() in self._PALETTE_EVENTS:
+            drop_item_focus_ring(self)
+        return handled
+
+
+class WorkspaceTree(_NoFocusRing, QTreeView):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setDragEnabled(True)
+        self.setDragDropMode(QTreeView.DragDropMode.DragOnly)
+        self.setDefaultDropAction(Qt.DropAction.CopyAction)
+
+
+class WorkspaceResults(_NoFocusRing, QListWidget):
+    pass
+
+
 class WorkbenchChangeDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index):
-        return QSize(0, 44)
+        return QSize(0, 42)
 
     def paint(self, painter, option, index):
+        from .desktop_workspace import icon
         painter.save()
-        rect = option.rect.adjusted(2, 2, -2, -2)
-        if option.state & QStyle.StateFlag.State_Selected:
+        rect = option.rect.adjusted(4, 2, -4, -2)
+        if option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver):
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(theme.token_color('selected'))
-            painter.drawRoundedRect(rect, 6, 6)
+            painter.setBrush(theme.token_color('selected' if option.state & QStyle.StateFlag.State_Selected else 'hover'))
+            painter.drawRoundedRect(rect, 7, 7)
         path = PurePosixPath(str(index.data() or '').replace('\\', '/'))
-        state, added, removed = index.data(Qt.ItemDataRole.UserRole) or ('M', 0, 0)
-        painter.setFont(text_font(12))
-        painter.setPen(theme.token_color('muted'))
-        painter.drawText(QRect(rect.x() + 6, rect.y() + 2, 18, 20), Qt.AlignmentFlag.AlignVCenter, state)
-        stats = ((f'+{added}', ADDED_COLOR), (f' −{removed}', REMOVED_COLOR))
+        _, added, removed = index.data(Qt.ItemDataRole.UserRole) or ('M', 0, 0)
+        kind = 'python' if path.suffix == '.py' else 'markdown' if path.suffix == '.md' else 'code_color'
+        icon(kind, theme.token('muted'), painter.device().devicePixelRatioF(), 18).paint(
+            painter, QRect(rect.x() + 8, rect.center().y() - 9, 18, 18))
+        painter.setFont(text_font(10, mono=True))
+        stats = [(f'+{added}', ADDED_COLOR)] if added else []
+        if removed:
+            stats.append((f' -{removed}', REMOVED_COLOR))
         width = sum(painter.fontMetrics().horizontalAdvance(text) for text, _ in stats)
-        x = rect.right() - width - 6
+        x = rect.right() - width - 8
         for text, color in stats:
             span = painter.fontMetrics().horizontalAdvance(text)
             painter.setPen(theme.color(color))
-            painter.drawText(QRect(x, rect.y() + 2, span, 20), Qt.AlignmentFlag.AlignVCenter, text)
+            painter.drawText(QRect(x, rect.y(), span, rect.height()), Qt.AlignmentFlag.AlignVCenter, text)
             x += span
-        painter.setFont(text_font(13))
+        painter.setFont(text_font(13, mono=True))
         painter.setPen(theme.token_color('ink'))
-        available = max(16, rect.width() - width - 37)
-        title = painter.fontMetrics().elidedText(path.name, Qt.TextElideMode.ElideMiddle, available)
-        painter.drawText(QRect(rect.x() + 24, rect.y() + 2, available, 20), Qt.AlignmentFlag.AlignVCenter, title)
-        painter.setFont(text_font(11))
-        painter.setPen(theme.token_color('muted'))
-        folder = path.parent.as_posix() if path.parent.as_posix() != '.' else '项目根目录'
-        folder = painter.fontMetrics().elidedText(folder, Qt.TextElideMode.ElideMiddle, max(16, rect.width() - 30))
-        painter.drawText(QRect(rect.x() + 24, rect.y() + 22, rect.width() - 30, 16), Qt.AlignmentFlag.AlignVCenter, folder)
+        available = max(12, rect.width() - width - 54)
+        title = painter.fontMetrics().elidedText(path.name, Qt.TextElideMode.ElideRight, available)
+        painter.drawText(QRect(rect.x() + 36, rect.y(), available, rect.height()), Qt.AlignmentFlag.AlignVCenter, title)
         painter.restore()
 
 
+class WorkbenchAction(QPushButton):
+    """空面板里的一行动作：图标在左、文字在右，整行可点。
+
+    自绘而不是让按钮原生排图标：原生图标与文字固定 4px 间距，QSS 调不动，
+    参考稿是 11px。分隔线也画在行底，整列因此只有一条 1px 的接缝。
+    """
+
+    HEIGHT = 46
+    PAD = 14
+    GAP = 11
+    GLYPH = 17
+
+    def __init__(self, label, kind, pixmap_factory, parent=None):
+        super().__init__(label, parent)
+        self.setObjectName('workbenchAction')
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(self.HEIGHT)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName(label)
+        self.kind = kind
+        self._factory = pixmap_factory
+        self._glyph = None
+        self.sync_theme()
+
+    def sync_theme(self):
+        self._glyph = self._factory(self.kind)
+        self.update()
+
+    # 自绘的行不经过原生样式，悬停/焦点要自己触发重绘。
+    def enterEvent(self, event):
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.update()
+        super().leaveEvent(event)
+
+    def focusInEvent(self, event):
+        self.update()
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event):
+        self.update()
+        super().focusOutEvent(event)
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            if self.underMouse() or self.hasFocus():
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(theme.token_color('selected' if self.isDown() else 'hover'))
+                painter.drawRoundedRect(QRectF(self.rect()).adjusted(0, 1, 0, -1), 7, 7)
+            painter.setPen(QPen(theme.token_color('hairline'), 1))
+            edge = self.height() - 0.5
+            painter.drawLine(QPointF(0, edge), QPointF(self.width(), edge))
+            if self._glyph is not None:
+                painter.drawPixmap(QPointF(self.PAD, (self.height() - self.GLYPH) / 2), self._glyph)
+            painter.setFont(text_font(14))
+            painter.setPen(theme.token_color('ink'))
+            left = self.PAD + self.GLYPH + self.GAP
+            painter.drawText(QRectF(left, 0, max(0, self.width() - left - 8), self.height()),
+                             int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), self.text())
+
+
+class WorkbenchBlock(QFrame):
+    """动作列：顶边补一条 1px 线，其余分隔线由每行自己画在行底。"""
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        with QPainter(self) as painter:
+            painter.setPen(QPen(theme.token_color('hairline'), 1))
+            painter.drawLine(QPointF(0, 0.5), QPointF(self.width(), 0.5))
+
+
 class WorkbenchHome(QFrame):
-    def __init__(self, owner):
+    """空面板：项目动作居中一列，上下留白对称，不再有标题和文件入口。"""
+
+    ACTIONS = (
+        ('browser', '打开浏览器', 'open_in_browser'),
+        ('folder', '查看工作空间', 'reveal_workspace'),
+        ('history', '查看变更', 'show_changes'),
+        ('terminal', '打开终端', 'open_terminal'),
+    )
+    WIDTH = 320
+
+    def __init__(self, owner, pixmap_factory):
         super().__init__()
         self.setObjectName('workbenchHome')
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(16, 18, 16, 18)
-        card = QFrame()
-        card.setObjectName('workbenchCard')
-        outer.addWidget(card)
-        outer.addStretch(1)
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(24, 28, 24, 24)
-        layout.setSpacing(16)
-        eyebrow = QLabel('项目工作台')
-        eyebrow.setObjectName('workbenchEyebrow')
-        layout.addWidget(eyebrow)
-        self.project = QLabel()
-        self.project.setWordWrap(True)
-        self.project.setObjectName('workbenchProjectTitle')
-        layout.addWidget(self.project)
-        self.caption = QLabel('查看项目文件、检查本次改动，或把相关代码加入当前对话。')
-        self.caption.setWordWrap(True)
-        self.caption.setObjectName('workspaceMuted')
-        layout.addWidget(self.caption)
-        self.open_file = QPushButton('打开文件')
-        self.open_file.clicked.connect(owner.choose_files)
-        self.open_file.setObjectName('workbenchPrimary')
-        self.changes = QPushButton('查看本会话变更')
-        self.changes.clicked.connect(owner.show_changes)
-        for button in (self.open_file, self.changes):
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.setMinimumHeight(36)
-            layout.addWidget(button)
-        heading = QLabel('项目入口')
-        heading.setObjectName('workspaceMuted')
-        layout.addWidget(heading)
-        self.entries = QVBoxLayout()
-        self.entries.setSpacing(4)
-        layout.addLayout(self.entries)
         self.owner = owner
+        outer = QVBoxLayout(self)
+        self.outer = outer
+        outer.setContentsMargins(24, 28, 24, 28)
+        outer.setSpacing(0)
+        outer.addStretch(1)
+        self.block = WorkbenchBlock()
+        self.block.setObjectName('workbenchActions')
+        column = QVBoxLayout(self.block)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        self.actions = []
+        for kind, label, method in self.ACTIONS:
+            row = WorkbenchAction(label, kind, pixmap_factory)
+            row.clicked.connect(getattr(owner, method))
+            column.addWidget(row)
+            self.actions.append(row)
+        outer.addWidget(self.block, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.artifact_section = QWidget()
+        artifacts = QVBoxLayout(self.artifact_section)
+        artifacts.setContentsMargins(0, 20, 0, 0)
+        artifacts.setSpacing(8)
+        self.artifact_heading = QPushButton()
+        self.artifact_heading.setObjectName('workbenchArtifactHeading')
+        self.artifact_heading.setCheckable(True)
+        self.artifact_heading.setChecked(True)
+        self.artifact_heading.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.artifact_heading.toggled.connect(self._toggle_artifacts)
+        artifacts.addWidget(self.artifact_heading, 0, Qt.AlignmentFlag.AlignLeft)
+        self.artifact_list = WorkspaceResults()
+        self.artifact_list.setObjectName('workbenchArtifacts')
+        self.artifact_list.setFrameShape(QFrame.Shape.NoFrame)
+        self.artifact_list.setIconSize(QSize(20, 20))
+        self.artifact_list.setSpacing(5)
+        self.artifact_list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.artifact_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.artifact_list.itemClicked.connect(self._open_artifact)
+        artifacts.addWidget(self.artifact_list)
+        outer.addWidget(self.artifact_section, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.artifact_section.hide()
+        self.artifact_paths = []
+        outer.addStretch(1)
 
-    def sync_project(self, root):
-        self.project.setText(root.name)
-        while self.entries.count():
-            child = self.entries.takeAt(0).widget()
-            child.deleteLater()
-        for name in ('README.md', 'AGENTS.md', 'pyproject.toml', 'package.json', 'pom.xml'):
-            path = root / name
-            if path.is_file():
-                button = QPushButton(name)
-                button.setObjectName('workbenchEntry')
-                button.setCursor(Qt.CursorShape.PointingHandCursor)
-                button.clicked.connect(lambda checked=False, path=path: self.owner.open_file(path))
-                self.entries.addWidget(button)
+    def _open_artifact(self, item):
+        from .desktop_artifacts import open_artifact
+        open_artifact(self, item.data(Qt.ItemDataRole.UserRole))
+
+    def _toggle_artifacts(self, expanded):
+        self.artifact_list.setVisible(expanded)
+        self.artifact_heading.setText(f'产物 ({len(self.artifact_paths)})  {"⌄" if expanded else "›"}')
+
+    def set_artifacts(self, paths):
+        paths = list(dict.fromkeys(paths))
+        if paths == self.artifact_paths:
+            return
+        from .desktop_artifacts import artifact_icon, file_size
+        from .desktop_workspace import icon
+        self.artifact_paths = paths
+        self.artifact_list.clear()
+        for path in paths:
+            item = QListWidgetItem(icon(artifact_icon(path), theme.token('muted'), self.devicePixelRatioF(), 20), path.name)
+            item.setSizeHint(QSize(0, 32))
+            item.setData(Qt.ItemDataRole.UserRole, path)
+            item.setToolTip(f'{path}\n{file_size(path)}')
+            self.artifact_list.addItem(item)
+        self.artifact_list.setFixedHeight(min(230, max(40, len(paths) * 42)))
+        self.artifact_section.setVisible(bool(paths))
+        self._toggle_artifacts(self.artifact_heading.isChecked())
+        self._size_columns()
+
+    def _size_columns(self):
+        width = max(120, min(520 if self.artifact_paths else self.WIDTH, self.width() - 48))
+        self.block.setFixedWidth(width)
+        self.artifact_section.setFixedWidth(width)
+
+    def sync_theme(self):
+        for row in self.actions:
+            row.sync_theme()
+        self.artifact_list.viewport().update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # 固定列宽而不是靠 sizeHint：行只有文字那么宽，居中会缩成一小团。
+        self._size_columns()
 
 
 class CodeFind(QWidget):
@@ -204,13 +362,21 @@ class CodeFind(QWidget):
 
     def close_find(self):
         self.hide()
-        self.owner.active_editor().setFocus()
+        editor = self.owner.active_editor()
+        if editor is not None:
+            editor.setFocus()
 
     def find_next(self):
         text = self.query.text()
         editor = self.owner.active_editor()
+        if editor is None:
+            return
         if text and not editor.find(text):
             cursor = editor.textCursor()
             cursor.movePosition(QTextCursor.MoveOperation.Start)
             editor.setTextCursor(cursor)
             editor.find(text)
+
+
+from .desktop_workspace_browser import WorkspaceBrowser
+from .desktop_workspace_terminal import WorkspaceTerminal

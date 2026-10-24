@@ -296,16 +296,17 @@ def test_completed_process_is_hidden_and_late_tools_do_not_reopen_it(view):
     row.stream.thinking('思考的内容')
     row.stream.feed([{'t': 'plan.set', 'steps': [{'title': '检查结果', 'status': 'completed'}]}])
     row.stream.flush()
-    assert row.activity.reasoning_label.isChecked()
+    thought = next(iter(row.activity._thought_rows.values()))
+    # 流式中的思考块就地展开，完成后仍留在原位。
+    assert thought.toggle.isChecked()
     assert row.activity.process_content.isVisible()
     assert row.plan_card.isVisible()
     row.activity.finish()
-    assert not row.activity.reasoning_label.isChecked()
-    assert row.activity.reasoning.isHidden()
+    assert thought.toggle.isChecked()
     assert row.activity.process_content.isHidden()
     assert row.activity.summary_toggle.isVisible()
     assert not row.activity.activities_toggle.isVisible()
-    assert '5 字' in row.activity.reasoning_label.toolTip()
+    assert '5 字' in thought.toggle.toolTip()
     # A buffered tool commit after completion must not reopen the process.
     row.stream.feed([
         {'t': 'tool.start', 'id': 'late', 'title': 'TaskGet', 'kind': 'other', 'status': 'in_progress'},

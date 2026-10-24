@@ -1,4 +1,4 @@
-"""Create one verified local asset through the separately configured image API."""
+"""Create one verified local asset through a model API or ComfyUI."""
 from __future__ import annotations
 
 import asyncio
@@ -19,7 +19,7 @@ class GenerateImage(BaseTool):
     description = (
         "按描述生成一张图片并保存为项目内 PNG/JPEG/WebP 文件，返回实际路径和尺寸。"
         "可为前端生成封面、配图或插画，随后在代码中引用返回的本地素材路径。"
-        "使用模型设置中的图片生成模型，不要求当前聊天模型具备生图或视觉能力。"
+        "使用模型设置中的图片生成模型或 ComfyUI 局域网服务，不要求当前聊天模型具备生图或视觉能力。"
         "不会覆盖已有文件；未配置时按错误提示说明，不能假称已生成。"
     )
     parameters = schema(["prompt", "path"], prompt="完整的画面描述，包含主体、风格、构图、用途和需要的文字",
@@ -44,7 +44,7 @@ class GenerateImage(BaseTool):
             config = load_image_config(self.config_path or image_config_path(
                 self.cwd, user_config=self.user_config, fallback=self.fallback_config))
             if not config.configured:
-                return Result("尚未配置图片生成模型。请在设置 → 模型中添加模型，将用途设为「图片生成」；同一提供商可复用地址和密钥，配置后会按需调用。", True, "image_generation_not_configured")
+                return Result("尚未配置模型服务。请在设置 → 模型中添加模型，或在「图片生成方式」中填写 ComfyUI 地址并自动配置；也可以手动导入 API 工作流。", True, "image_generation_not_configured")
             data = await generate_image(config, args["prompt"], size=args.get("size") or None)
             encoded, width, height = await asyncio.to_thread(encode_image, data, path.suffix.lower())
             # Recheck the sandbox after the network wait and publish a complete
@@ -65,7 +65,8 @@ class GenerateImage(BaseTool):
         except BackupError as exc:
             return Result(str(exc), True, "backup_error")
         return Result(json.dumps({"status": "ok", "path": str(path), "width": width, "height": height,
-                                  "bytes": len(encoded), "model": config.model,
+                                  "bytes": len(encoded), "model": config.model if config.backend == "openai" else "ComfyUI workflow",
+                                  "backend": config.backend,
                                   "message": "图片已保存。请在前端代码中引用此素材，按项目目录结构确定浏览器路径。"}, ensure_ascii=False))
 
     @staticmethod

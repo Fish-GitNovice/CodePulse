@@ -184,7 +184,7 @@ TEAM_POLL_SECONDS = 0.5
 # 停止队员是一次取消操作，不该让界面等太久。
 TEAM_STOP_TIMEOUT = 15.0
 # Share a centered reading lane, with breathing room in windowed layouts.
-COMPOSER_WIDTH = 768
+COMPOSER_WIDTH = 850
 COMPOSER_STAGE_RATIO = .94
 COMPOSER_MIN_WIDTH = 420
 # 空会话的输入卡不再贴底：卡面中心放在舞台高度的这个比例处，
@@ -211,7 +211,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def selected_project(self):
         return None if self.project == self._general_project else self.project
 
-    def __init__(self, project: Path, *, start_on_home: bool = False):
+    def __init__(self, project: Path, *, start_on_home: bool = True):
         super().__init__()
         load_user_fonts()
         configure_tooltips()
@@ -335,7 +335,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._build()
         self.status_toast = ui.StatusToast(self)
         # 启动即可输入：焦点落在输入框，而不是侧栏的「新任务」按钮。
-        QTimer.singleShot(0, self.input.setFocus)
+        QTimer.singleShot(0, self.input, self.input.setFocus)
         self.reference_chrome = ReferenceChrome(self)
         self.sidebar_navigation = SidebarNavigation(self)
         from .desktop_shell import install_window_commands
@@ -379,7 +379,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         shell.setContentsMargins(0, 0, 0, 0)
         shell.setSpacing(0)
         outer.addLayout(shell, 1)
-        from .desktop_shell import WORKSPACE_HEADER_HEIGHT
+        from .desktop_shell import WINDOW_BAR_HEIGHT, WORKSPACE_HEADER_HEIGHT
         from .desktop_aether import NavigationSidebar
 
         self.navigation_sidebar = NavigationSidebar()
@@ -410,12 +410,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.window_controls = QWidget()
         controls = QHBoxLayout(self.window_controls)
         controls.setContentsMargins(0, 0, 0, 0)
-        controls.setSpacing(2)
+        controls.setSpacing(0)
         self.min_button = flat_button("−", self.showMinimized, "windowButton")
         self.max_button = flat_button("□", self.toggle_maximized, "windowButton")
         self.close_button = flat_button("×", self.close, "closeButton")
         for item, description in ((self.min_button, "最小化"), (self.max_button, "最大化 / 还原"), (self.close_button, "关闭")):
-            item.setFixedSize(30, 30)
+            item.setFixedSize(46, WINDOW_BAR_HEIGHT)
             item.setToolTip(description)
             item.setAccessibleName(description)
             controls.addWidget(item)
@@ -530,6 +530,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.attachment_layout.addStretch()
         self.composer = LiquidPanel(radius=24, strength=.8)
         self.composer.setObjectName("composer")
+        self.stage.composer = self.composer
         self.compose_layout.addWidget(self.composer)
         compose = QVBoxLayout(self.composer)
         compose.setContentsMargins(18, 14, 16, 11)
@@ -563,7 +564,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.input.submitted.connect(self.send)
         self.input.filesAttached.connect(self._add_files)
         self.input.imageAttached.connect(self._paste_image)
-        self.input.setToolTip("Enter 发送 · Shift+Enter 换行")
+        self.input.attachments_enabled = lambda: not self.busy and not self._input_locked
+        self.input.set_attachment_drop_surface(self.composer)
+        self.input.setToolTip("Enter 发送 · Shift+Enter 换行 · 拖入文件或图片添加附件")
         self.input.textChanged.connect(self._input_changed)
         self.input.completion_provider = self._command_completions
         self.prompt_history = prompt_history.load(self.project / ".codepulse")
@@ -644,14 +647,6 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.send_controls.addWidget(self.stop_button)
         toolbar.addWidget(self.send_controls)
         compose.addLayout(toolbar)
-        self.compact_models = QWidget()
-        compact_row = QHBoxLayout(self.compact_models)
-        compact_row.setContentsMargins(0, 0, 0, 0)
-        compact_row.setSpacing(4)
-        compact_row.addStretch()
-        compose.insertWidget(compose.indexOf(self.composer_rule), self.compact_models)
-        self.compact_models.hide()
-        self._compact_composer = False
         self.status = label("", "muted")
         self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         theme.style_widget(self.status, "font-size:12px; color: @muted;")
@@ -951,35 +946,27 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self.navigation_sidebar.show()
         # 拿导航对象供本方法末尾的 fit_projects() 使用。
         navigation = getattr(self, "sidebar_navigation", None)
-        # 输入框随聊天区域缩放，通常占约三分之二，两侧保留相等留白。
-        # 宽屏封顶 920px；窄屏先保证工具栏空间，再按实际可用宽度收窄。
+        # 输入框随聊天区域缩放，两侧保留相等留白。
+        # 宽屏封顶 850px；窄屏先保证工具栏空间，再按实际可用宽度收窄。
         scrollbar_width = self.transcript.verticalScrollBar().sizeHint().width()
         scroll_space = scrollbar_width+self.transcript.SCROLL_GAP
         # 两侧留出相同空隙，右侧空隙还需容纳对话滚动条。
         max_width = max(1, self.stage.width()-2*(8+scroll_space))
         width = min(COMPOSER_WIDTH, max_width,
                     max(COMPOSER_MIN_WIDTH, round(self.stage.width()*COMPOSER_STAGE_RATIO)))
-        compact = width < 620
-        if compact != self._compact_composer:
-            self._compact_composer = compact
-            for control in (self.context_ring, self.provider_menu):
-                self.toolbar.removeWidget(control)
-                self.compact_models.layout().removeWidget(control)
-                if compact:
-                    self.compact_models.layout().insertWidget(self.compact_models.layout().count()-1, control)
-                else:
-                    self.toolbar.insertWidget(self.toolbar.indexOf(self.send_controls), control)
-            self.compact_models.setVisible(compact)
-            self.composer.layout().invalidate()
-            self.compose_layout.invalidate()
         self.plan_badge.setVisible(self.plan_mode)
         visible_controls = [self.toolbar.itemAt(index).widget() for index in range(self.toolbar.count())]
         visible_controls = [widget for widget in visible_controls if widget is not None and not widget.isHidden()]
-        reserved = 30 + len(visible_controls)*self.toolbar.spacing()
-        for widget in visible_controls:
-            if widget is not self.provider_menu:
-                reserved += min(widget.maximumWidth(), max(widget.minimumWidth(), widget.sizeHint().width()))
-        self.provider_menu.setMaximumWidth(max(85, min(320, width-180 if compact else width-reserved)))
+        # Keep the model beside Send at every pane width. Shrink the labels
+        # instead of moving the model/ring into a different row when split.
+        margins = self.composer.layout().contentsMargins()
+        reserved = margins.left() + margins.right() + 6 + (len(visible_controls)-1)*self.toolbar.spacing()
+        reserved += sum(min(widget.maximumWidth(), max(widget.minimumWidth(), widget.sizeHint().width()))
+                        for widget in visible_controls if widget not in (self.provider_menu, self.permission_menu))
+        available = max(0, width-reserved)
+        permission_width = max(36, min(self.permission_menu.sizeHint().width(), available-85))
+        self.permission_menu.setMaximumWidth(permission_width)
+        self.provider_menu.setMaximumWidth(max(52, min(320, available-permission_width)))
         height = self.compose_layout.sizeHint().height()
         # 输入卡片**严格水平居中**：左右两侧空白宽度必须相等。
         # 曾经的写法是按主区域宽度的固定比例取 x（`round(width*.16)`），那是照着
@@ -1022,7 +1009,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         reading_left = x
         transcript_width = max(1, self.stage.width())
         previous = self.transcript.geometry()
-        self.transcript.setGeometry(0, 0, transcript_width, max(1, y-12))
+        # Finish the fade at the input area's upper edge, without an empty gap.
+        self.transcript.setGeometry(0, 0, transcript_width, max(1, y))
         self.transcript.set_reading_inset(
             reading_left, transcript_width - reading_left - reading_width - scrollbar_width)
         if self.transcript.geometry() != previous:
@@ -1104,6 +1092,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         """
         value = bool(value)
         self._busy = value
+        if value:
+            reveal = getattr(self, '_theme_reveal', None)
+            if reveal is not None:
+                reveal.finish()
         topbar = getattr(self, "topbar", None)
         if topbar is not None:
             topbar.set_busy(value)
@@ -1512,18 +1504,19 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         for selected in paths:
             path = Path(selected).resolve()
             key = str(path)
-            if key in self._attached_files:
+            if key in self._attached_files or key in self._attached_images:
                 continue
             try:
+                if path.is_dir():
+                    raise ValueError("暂不支持文件夹，请选择文件")
                 if path.suffix.lower() in IMAGE_SUFFIXES:
                     if len(self._attached_images) >= MAX_IMAGES:
                         raise ValueError("最多添加 4 张图片")
-                    if key not in self._attached_images:
-                        self._attached_images[key] = read_image(path)
+                    self._attached_images[key] = read_image(path)
                     continue
                 if len(self._attached_files) >= 4:
                     errors.append("最多添加 4 个文本文件")
-                    break
+                    continue
                 if path.stat().st_size > 96_000:
                     raise ValueError("文件超过 96 KB")
                 content = path.read_text(encoding="utf-8-sig")
@@ -2669,16 +2662,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         else:
             self._command_output("用法：/memory [list | rebuild | clear project | clear user | clear all]", True)
 
-    # ── 本轮变更：汇总卡 / 差异 / 撤销 ────────────────────────
-    def _project_relative(self, value) -> str:
-        path = Path(str(value))
-        if not path.is_absolute():
-            path = self.project / path
-        try:
-            return str(path.resolve().relative_to(self.project))
-        except (OSError, ValueError):
-            return str(path)
-
+    # ── 本轮变更：差异 / 撤销 ────────────────────────────────
     def _backup_text(self, history, backup_name) -> str:
         if not backup_name or history is None:
             return ""
@@ -2686,38 +2670,6 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             return (history.directory / backup_name).read_text(encoding="utf-8", errors="replace")
         except OSError:
             return ""
-
-    def _turn_change_rows(self, activity):
-        """[(name, added, removed)] measured against this turn's checkpoint."""
-        if activity is None:
-            return []
-        history = getattr(self, "file_history", None)
-        snapshots = list(getattr(history, "snapshots", [])) if history is not None else []
-        backups = (snapshots[-1].backups or {}) if snapshots else {}
-        rows = []
-        for path, _added, _removed in activity.edited_files():
-            name = self._project_relative(path)
-            before = self._backup_text(history, backups.get(name))
-            target = Path(str(path))
-            if not target.is_absolute():
-                target = self.project / target
-            after = ""
-            if target.is_file():
-                try:
-                    after = target.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    after = ""
-            added, removed = _diff_counts(before, after)
-            rows.append((name, added, removed))
-        return rows
-
-    def _show_turn_changes(self, activity):
-        """After a turn: collapse the process and add the change card."""
-        rows = self._turn_change_rows(activity)
-        row = self.transcript.current
-        if not rows or row is None:
-            return
-        row.add_change_summary(rows)
 
     def _undo_turn_changes(self):
         snapshots = list(getattr(getattr(self, "file_history", None), "snapshots", []))
@@ -3496,7 +3448,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.file_workspace.sync_visibility()
         self.side_toggle.setChecked(False)
         QTimer.singleShot(0, self, self._layout_stage)
-        QTimer.singleShot(0, self.input.setFocus)
+        QTimer.singleShot(0, self.input, self.input.setFocus)
 
     def _toggle_file_workspace(self):
         workspace = getattr(self, "file_workspace", None)

@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import locale
+import math
 import os
 import signal
 import subprocess
@@ -32,6 +33,7 @@ from .base import (
 )
 from .ctx import cwd_from_ctx
 from ..hook.executor import _spawn_protected
+from ..shell_runtime import SHELL_NAMES, native_shell, shell_argv
 
 OUTPUT_LIMIT = 30000
 # 外层护栏相对内层上限的余量（秒）。
@@ -63,7 +65,9 @@ def _decode(buffer: bytearray) -> str:
 class Bash(BaseTool):
     name = "run"
     description = (
-        "在当前工作目录执行系统 shell 命令。Windows 使用 cmd.exe，非 Windows 使用 /bin/sh。"
+        "由 Agent 在当前工作目录直接执行命令，无需用户复制到终端。"
+        "默认 Windows 使用 cmd，其他系统使用 sh；可用 shell 参数选择 powershell、pwsh、cmd、sh 或 bash（须已安装）。"
+        "PowerShell 脚本直接填写 command 并设置 shell=powershell，无需再嵌套 powershell -Command 或手动转义外层引号。"
         f"默认最长 {int(DEFAULT_BASH_TIMEOUT)} 秒，可用 timeout 参数申请更长时间（上限 {int(MAX_BASH_TIMEOUT)} 秒）；"
         "返回 stdout、stderr、exit_code。构建 / 测试 / 安装这类长命令请一次写完并显式给出 timeout，"
         "不要为了绕开超时把同一条命令拆成多次执行。"
@@ -72,10 +76,12 @@ class Bash(BaseTool):
     parameters = schema(
         ["command"],
         command="完整 shell 命令，支持管道与重定向",
+        shell="可选，命令使用的解释器：cmd、powershell、pwsh、sh 或 bash；不填时使用系统默认",
         timeout=f"可选，本命令最长执行秒数（1-{int(MAX_BASH_TIMEOUT)}），默认 {int(DEFAULT_BASH_TIMEOUT)}；长命令显式给出",
     )
     # The executor accepts numeric seconds as well as the legacy string form.
     parameters['properties']['timeout']['type'] = ['string', 'number']
+    parameters['properties']['shell']['enum'] = list(SHELL_NAMES)
     requires_permission = True
 
     # 单条命令的默认预算与硬上限（秒）；实例可用构造参数或环境变量覆盖。
@@ -93,6 +99,11 @@ class Bash(BaseTool):
     async def execute(self, args: str | dict[str, Any]) -> Result:
         # 模型经常把数值参数写成 JSON number；BaseTool 的统一校验只收字符串，
         # 这里先把 timeout 归一化，免得一个类型问题白白浪费一轮往返。
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                return await super().execute(args)
         if isinstance(args, dict):
             value = args.get("timeout")
             if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -107,8 +118,8 @@ class Bash(BaseTool):
             value = float(str(raw).strip())
         except ValueError:
             raise ValueError("timeout 必须是秒数") from None
-        if value <= 0:
-            raise ValueError("timeout 必须大于 0")
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("timeout 必须为正的有限秒数")
         return min(value, self.max_timeout)
 
     async def _execute(self, args: dict[str, Any]) -> Result:
@@ -116,14 +127,23 @@ class Bash(BaseTool):
         options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
         # ctx cwd（Worktree 副本）优先：命令在哪个目录里跑是显式声明的，不依赖进程 cwd。
         work_dir = cwd_from_ctx() or str(self.cwd)
+        shell = args.get("shell") or native_shell()
+        try:
+            shell, argv = shell_argv(args["command"], shell)
+        except FileNotFoundError as exc:
+            return Result(json.dumps({"error": str(exc), "shell": shell, "cwd": work_dir}, ensure_ascii=False), True, "shell_unavailable")
         # _spawn_protected：超时/取消落在进程创建窗口内时同样回收进程树，
         # 否则下方针对 proc 的清理逻辑根本拿不到句柄。
-        proc = await _spawn_protected(
-            asyncio.create_subprocess_shell(
-                args["command"], cwd=work_dir, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, **options,
-            )
-        )
+        process_options = dict(cwd=work_dir, stdin=asyncio.subprocess.DEVNULL,
+                               stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **options)
+        # cmd needs CPython's shell command-line construction. Passing /c source
+        # as an argv element applies CRT escaping and corrupts nested quotes.
+        spawn = (asyncio.create_subprocess_shell(args["command"], executable=argv[0], **process_options)
+                 if shell == "cmd" else asyncio.create_subprocess_exec(*argv, **process_options))
+        try:
+            proc = await _spawn_protected(spawn)
+        except OSError as exc:
+            return Result(json.dumps({"error": f"无法启动命令进程：{exc}", "shell": shell, "cwd": work_dir}, ensure_ascii=False), True, "shell_start_error")
 
         # 缓冲区与截断标记放在协程外：超时会取消 capture，已读到的部分尽量留下，
         # 让"测试跑到一半超时"也能带回失败输出（Windows 管道下为尽力而为）。
@@ -159,7 +179,7 @@ class Bash(BaseTool):
         stdout = truncate(_decode(out_buffer) + ("\n[truncated]" if clipped["out"] else ""), OUTPUT_LIMIT // 2)
         stderr = truncate(_decode(err_buffer) + ("\n[truncated]" if clipped["err"] else ""), OUTPUT_LIMIT // 2)
         if timed_out:
-            payload = {"stdout": stdout, "stderr": stderr, "exit_code": exit_code,
+            payload = {"stdout": stdout, "stderr": stderr, "exit_code": exit_code, "shell": shell, "cwd": work_dir,
                        "timed_out": True, "timeout_seconds": limit}
             return Result(
                 json.dumps(payload, ensure_ascii=False)
@@ -167,7 +187,8 @@ class Bash(BaseTool):
                 True,
                 "timeout",
             )
-        return Result(json.dumps({"stdout": stdout, "stderr": stderr, "exit_code": exit_code}, ensure_ascii=False), exit_code != 0, "ok" if exit_code == 0 else "nonzero_exit")
+        payload = {"stdout": stdout, "stderr": stderr, "exit_code": exit_code, "shell": shell, "cwd": work_dir}
+        return Result(json.dumps(payload, ensure_ascii=False), exit_code != 0, "ok" if exit_code == 0 else "nonzero_exit")
 
     async def _terminate(self, proc, stdout_task: asyncio.Task, stderr_task: asyncio.Task) -> None:
         """终止 shell 及其子进程，而非只停止等待。"""

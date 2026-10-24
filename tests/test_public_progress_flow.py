@@ -63,6 +63,9 @@ def test_model_progress_precedes_tools_and_final_answer_stays_independent(window
     window._render_conversation()
     restored = window.transcript.current
     assert restored.body.toPlainText() == final
+    assert not restored.activity._runs
+    restored.activity.summary_toggle.click()
+    restored.activity.activities_toggle.click()
     assert [run['text'] for run in restored.activity._runs] == introductions
 
 

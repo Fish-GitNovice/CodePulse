@@ -11,14 +11,18 @@ from . import desktop_typography as typography
 from .desktop_typography import text_font
 
 
+MAX_HIGHLIGHT_CHARS = 4000
+_NEXT_NONSPACE = re.compile(r'\S')
+
+
 def snapshot_lines(output, arguments):
     lines = str(output).splitlines()
-    truncated = bool(lines and lines[-1] == '[truncated]')
+    truncated = bool(lines and lines[-1].startswith('[truncated]'))
     if truncated:
         lines.pop()
-    if lines == ['（空文件）']:
+    if lines in (['（空文件）'], ['（空文件或已到文件末尾）']):
         return [], truncated
-    start = arguments.get('start_line', 1)
+    start = arguments.get('offset', arguments.get('start_line', 1))
     start = start if isinstance(start, int) and start > 0 else 1
     rows = []
     for index, line in enumerate(lines):
@@ -34,21 +38,36 @@ class CodeHighlighter(QSyntaxHighlighter):
         if text.startswith('… 其余 '):
             self.setFormat(0, len(text), theme.token_color('muted'))
             return
-        for match in CODE_TOKEN_RE.finditer(text):
-            kind, rest = match.lastgroup, text[match.end():].lstrip()
-            if kind == 'string':
-                kind = 'key' if rest.startswith(':') else 'string'
-            elif kind == 'word':
-                word = match.group()
-                kind = ('keyword' if word in CODE_KEYWORDS or text[:match.start()].endswith('@') else 'method' if rest.startswith('(')
-                        else 'type' if word[0].isupper() else None)
-            if kind:
+        # Old tool history can contain minified lines far larger than current
+        # read pages. Keep the full text, but bound the work spent coloring it.
+        text = text[:MAX_HIGHLIGHT_CHARS]
+        mode = theme.current()
+        if getattr(self, '_format_theme', None) != mode:
+            self._format_theme = mode
+            self._formats = {}
+            for kind in ('comment', 'string', 'key', 'number', 'keyword', 'method', 'type'):
                 style = QTextCharFormat()
                 style.setForeground(theme.token_color('code_' + kind))
+                self._formats[kind] = style
+        previous, utf16_position = 0, 0
+        for match in CODE_TOKEN_RE.finditer(text):
+            kind = match.lastgroup
+            following = _NEXT_NONSPACE.search(text, match.end()) if kind in {'string', 'word'} else None
+            next_char = text[following.start()] if following is not None else ''
+            if kind == 'string':
+                kind = 'key' if next_char == ':' else 'string'
+            elif kind == 'word':
+                word = match.group()
+                kind = ('keyword' if word in CODE_KEYWORDS or text[max(0, match.start()-1):match.start()] == '@' else 'method' if next_char == '('
+                        else 'type' if word[0].isupper() else None)
+            if kind:
                 # QTextDocument counts UTF-16 units, including supplementary characters.
-                start = len(text[:match.start()].encode('utf-16-le')) // 2
+                # Advance once through the line instead of encoding every prefix.
+                utf16_position += len(text[previous:match.start()].encode('utf-16-le')) // 2
                 length = len(match.group().encode('utf-16-le')) // 2
-                self.setFormat(start, length, style)
+                self.setFormat(utf16_position, length, self._formats[kind])
+                utf16_position += length
+                previous = match.end()
 
 
 class LineNumbers(QWidget):

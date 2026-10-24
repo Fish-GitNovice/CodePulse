@@ -50,8 +50,29 @@ def main():
             app.processEvents()
             QTest.qWait(12)
         window.grab().save(str(output / (name + '.png')))
+        workspace.grab().save(str(output / (name + '-panel.png')))
 
     capture('home-light')
+    from PySide6.QtCore import QPoint, QRect
+    corner = window.topbar.mapTo(window, QPoint())
+    window.grab(QRect(corner.x(), corner.y(), window.width() - corner.x(), 82)).save(str(output / 'header-alignment.png'))
+    workspace.reveal_workspace()
+    capture('workspace-light')
+    workspace.open_in_browser()
+    capture('browser-light')
+    workspace.open_terminal()
+    deadline = monotonic() + 5
+    while workspace.terminal_page.process is None and monotonic() < deadline:
+        app.processEvents()
+        QTest.qWait(10)
+    workspace.terminal_page.write('echo workbench-ok\r')
+    deadline = monotonic() + 5
+    while (workspace.terminal_page.process is not None
+           and '\nworkbench-ok' not in workspace.terminal_page.output.toPlainText()
+           and monotonic() < deadline):
+        app.processEvents()
+        QTest.qWait(10)
+    capture('terminal-light')
     workspace.open_file(source)
     deadline = monotonic() + 5
     while workspace._preview_kind != 'text' and monotonic() < deadline:
@@ -59,11 +80,14 @@ def main():
         QTest.qWait(10)
     capture('code-light')
     workspace.show_changes()
+    workspace.change_source.setCurrentIndex(0)
     deadline = monotonic() + 5
     while not workspace.change_rows and monotonic() < deadline:
         app.processEvents()
         QTest.qWait(10)
     capture('review-light')
+    workspace.change_list.setCurrentRow(0)
+    capture('review-detail-light')
     workspace.open_file(source)
     deadline = monotonic() + 5
     while workspace._preview_kind != 'text' and monotonic() < deadline:

@@ -7,11 +7,13 @@ import pytest
 import yaml
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QCheckBox, QPushButton, QWidget
 
 from codepulse import desktop_provider_editor as editor_module
 from codepulse.config import ConfigError, load, project_config_path, save_providers
 from codepulse.llm.catalog import list_provider_models
+from codepulse.llm.validator import resolve_context_window
+from codepulse.provider_catalog import resolve_capabilities
 from test_desktop_models import qapp, build_page, fill_custom_editor, provider  # noqa: F401
 from test_desktop_model_settings import window  # noqa: F401
 
@@ -57,12 +59,62 @@ def test_edit_preserves_unexposed_and_per_model_options(qapp, tmp_path):
     assert updated[1].context_window == 256000 and updated[1].temperature == .2
     assert page.active_index() == 1
     assert first.display_name == '网关'  # Editing did not mutate the original runtime objects.
-    page._edit(0)
-    page._editor._context_window.setValue(320000)
-    page._editor._accept()
     assert page.providers()[0].timeout == page.providers()[1].timeout is None
-    assert page.providers()[1].context_window == 320000
     assert page.providers()[1].temperature == .2
+
+
+@pytest.mark.parametrize('preset', ['', 'deepseek'])
+def test_editor_uses_automatic_metadata_without_manual_controls(qapp, tmp_path, preset):
+    page = build_page(tmp_path, [provider(provider=preset)])
+    page._edit(0)
+    editor = page._editor
+    assert editor.panel.findChild(QWidget, 'modelContextWindow') is None
+    assert not editor.panel.findChildren(QCheckBox)
+    assert editor.panel.findChild(QPushButton, 'providerDisclosure') is None
+    assert not editor._base_group.isHidden()
+
+
+def test_new_models_resolve_metadata_individually_and_survive_reload(qapp, tmp_path):
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = page._editor
+    editor._preset.setCurrentIndex(editor._preset.findData('deepseek'))
+    editor._api_key.setText('offline-key')
+    for model in ('deepseek-flash', 'deepseek-v4-pro'):
+        editor._model.setCurrentText(model)
+        editor._add_model()
+    configs = page.providers()[1:]
+    assert [cfg.model for cfg in configs] == ['deepseek-flash', 'deepseek-v4-pro']
+    for cfg in configs:
+        assert not cfg.capabilities_explicit
+        assert cfg.context_window == 1_000_000
+        assert cfg.capabilities == resolve_capabilities(cfg.protocol, provider=cfg.provider, model=cfg.model)
+        assert resolve_context_window(cfg.context_window, cfg.model, cfg.protocol) == 1_000_000
+    assert 'vision' in configs[0].capabilities
+    assert 'vision' not in configs[1].capabilities
+    path = save_providers(tmp_path, page.providers())
+    raw = yaml.safe_load(path.read_text(encoding='utf-8'))['providers'][1:]
+    assert all('context_window' not in item and 'capabilities' not in item for item in raw)
+    loaded = load(path).providers[1:]
+    assert [cfg.capabilities for cfg in loaded] == [cfg.capabilities for cfg in configs]
+    assert all(not cfg.capabilities_explicit and cfg.context_window == 1_000_000 for cfg in loaded)
+
+
+def test_added_model_does_not_inherit_existing_metadata_overrides(qapp, tmp_path):
+    original = provider('gateway', 'old-model', connection_id='gateway',
+                        context_window=32000, capabilities_explicit=True,
+                        capabilities=frozenset({'vision'}))
+    page = build_page(tmp_path, [original])
+    page._edit(0)
+    editor = page._editor
+    editor._model.setCurrentText('gpt-4.1-mini')
+    editor._add_model()
+    old, new = page.providers()
+    assert old.context_window == 32000 and old.capabilities_explicit
+    assert new.model == 'gpt-4.1-mini' and new.context_window is None
+    assert not new.capabilities_explicit
+    assert new.capabilities == resolve_capabilities(new.protocol, model=new.model)
+    assert resolve_context_window(None, new.model, new.protocol) == 1_000_000
 
 
 def test_failed_save_keeps_editor_contents_and_previous_model_list(qapp, tmp_path):
@@ -204,6 +256,31 @@ def test_unknown_model_is_rejected_for_a_catalogued_provider(qapp, tmp_path):
     assert editor._selected_models == []
     assert '不在可用列表' in editor._status.text()
     assert editor._model.findText('deepseek-made-up') == -1
+
+
+def test_model_search_opens_while_typing_and_keeps_complete_query(qapp, tmp_path):
+    page = build_page(tmp_path, [provider()])
+    page._edit(0)
+    editor = page._editor
+    editor._model.clear()
+    editor._model.addItems(['qwen3.8-flash', 'qwen3.10-flash', 'other'])
+    editor._model.setCurrentIndex(-1)
+    page.host.resize(850, 850)
+    page.host.show()
+    qapp.processEvents()
+    editor._model.lineEdit().setFocus()
+    QTest.keyClicks(editor._model.lineEdit(), 'qwen')
+    popup = editor._model._choice_popup
+    assert popup is not None and popup.isVisible()
+    assert editor._model.currentText() == 'qwen'
+    assert not editor._model.lineEdit().hasSelectedText()
+    assert popup._proxy.query() == 'qwen'
+    assert popup.view.model().rowCount() == 2
+    assert popup.view.currentIndex().data() == 'qwen3.10-flash'
+    QTest.keyClick(editor._model.lineEdit(), Qt.Key.Key_Escape)
+    assert editor._model._choice_popup is None
+    assert editor._model.currentText() == ''
+    page.host.close()
 
 
 def test_enter_does_not_add_typed_text_to_the_candidate_list(qapp, tmp_path):

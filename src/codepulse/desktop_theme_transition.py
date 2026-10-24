@@ -141,7 +141,14 @@ def toggle_theme(window):
         return False
     target = theme.LIGHT if theme.is_dark() else theme.DARK
     window._dismiss_topbar_menu()
-    snapshot = window.grab() if window.isVisible() else None
+    # A cached-frame reveal freezes every visible progress indicator and stream
+    # for its entire duration, even though their timers keep running underneath.
+    # Active turns must keep painting the live widget tree instead.
+    transcript = getattr(window, 'transcript', None)
+    activity = transcript.activity() if transcript is not None else None
+    running = (getattr(window, 'busy', False) or getattr(transcript, 'busy', False)
+               or activity is not None and activity.running)
+    snapshot = window.grab() if window.isVisible() and not running else None
     reveal = None
     if snapshot is not None and not snapshot.isNull():
         origin = window.rect().topRight()

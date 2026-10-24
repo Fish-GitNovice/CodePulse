@@ -1,9 +1,9 @@
-"""Independent image service configuration and bounded image generation."""
+"""Unified model catalogue routing and bounded image generation."""
 from __future__ import annotations
 
 import asyncio
 import base64
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from io import BytesIO
 from pathlib import Path
 import re
@@ -28,12 +28,28 @@ class ImageGenerationConfig:
     size: str = "1024x1024"
     quality: str = ""
     timeout: int = 180
+    backend: str = "openai"
+    comfyui: dict = field(default_factory=dict)
 
     @property
     def configured(self):
+        if self.backend == "comfyui":
+            return bool(self.comfyui.get("base_url") and self.comfyui.get("workflow")
+                        and self.comfyui.get("bindings", {}).get("prompt"))
         return bool(self.model.strip() and self.api_key.strip())
 
     def validate(self, *, require_key=False):
+        if self.backend not in {"openai", "comfyui"}:
+            raise ConfigError("图片生成方式需要为 openai 或 comfyui。")
+        if type(self.timeout) is not int or not 10 <= self.timeout <= 600:
+            raise ConfigError("生图超时需在 10–600 秒之间。")
+        validate_size(self.size)
+        if not isinstance(self.comfyui, dict):
+            raise ConfigError("ComfyUI 配置需要为键值映射。")
+        if self.backend == "comfyui":
+            from .comfyui_image import validate_settings
+            validate_settings(self.comfyui, require_ready=require_key)
+            return
         try:
             url = urlsplit(self.base_url)
             valid_url = (url.scheme in {"http", "https"} and url.hostname and not url.username
@@ -44,9 +60,6 @@ class ImageGenerationConfig:
             valid_url = False
         if not valid_url:
             raise ConfigError("生图 API 地址需要为有效的 http(s) 地址，不能包含凭据、查询参数或片段。")
-        if not 10 <= self.timeout <= 600:
-            raise ConfigError("生图超时需在 10–600 秒之间。")
-        validate_size(self.size)
         if require_key and not self.model.strip():
             raise ConfigError("请填写生图模型 ID。")
         if require_key and not _expand_env_refs(self.api_key, "image_generation.api_key").strip():
@@ -94,20 +107,26 @@ def load_image_config(path):
     if not isinstance(raw, dict):
         raise ConfigError("image_generation 需要为键值映射。")
     rows = data.get("providers", [])
-    images = [item for item in rows if isinstance(item, dict) and item.get("purpose") == "image"] if isinstance(rows, list) else []
-    if "provider" in raw or images:
-        selected = raw.get("provider", (images[0].get("name") or images[0].get("use")) if images else None)
+    models = [item for item in rows if isinstance(item, dict)] if isinstance(rows, list) else []
+    # Legacy standalone connections remain usable until explicitly edited.
+    # Otherwise every model is eligible without a separate capability switch.
+    if raw.get("backend", "openai") != "comfyui" and ("provider" in raw or (models and not raw.get("model"))):
+        default = next((item for item in models if item.get("purpose") == "image"), models[0] if models else {})
+        selected = raw.get("provider")
+        if selected is None:
+            selected = default.get("name") or default.get("use")
         if selected is None:
             return ImageGenerationConfig()
         if not isinstance(selected, str):
             raise ConfigError("image_generation.provider 需要为模型标识。")
-        item = next((item for item in images if (item.get("name") or item.get("use")) == selected), None)
+        item = next((item for item in models if (item.get("name") or item.get("use")) == selected), None)
         if item is None:
             raise ConfigError("所选图片生成模型已被删除，请在设置 → 模型中重新选择。")
-        provider = _config_from_mapping({"providers": [item]}).image_providers[0]
+        provider = _config_from_mapping({"providers": [item]}).providers[0]
         if provider.protocol == "anthropic":
             raise ConfigError("图片生成模型需要使用兼容图片生成的接口地址。")
-        raw = {key: value for key, value in raw.items() if key in {"size", "quality", "timeout"}}
+        raw = {key: value for key, value in raw.items()
+               if key in {"size", "quality", "timeout", "backend", "comfyui"}}
         raw.update(base_url=provider.base_url or "https://api.openai.com/v1",
                    api_key=provider.api_key, model=provider.model)
         if provider.timeout is not None and "timeout" not in raw:
@@ -116,7 +135,7 @@ def load_image_config(path):
     values = {key: value for key, value in raw.items() if key in fields}
     if "timeout" in values and (type(values["timeout"]) is not int):
         raise ConfigError("image_generation.timeout 需要为整数。")
-    if any(not isinstance(value, str) for key, value in values.items() if key != "timeout"):
+    if any(not isinstance(value, str) for key, value in values.items() if key not in {"timeout", "comfyui"}):
         raise ConfigError("图片生成的地址、密钥、模型和尺寸需要为字符串。")
     config = ImageGenerationConfig(**values)
     config.validate()
@@ -128,10 +147,18 @@ def save_image_config(path, config, *, expected=None):
     # until both its model and key are present. Old `enabled` flags are ignored.
     config.validate()
     data = read_mapping(path)
-    if expected is not None and data.get("image_generation", {}) != expected:
+    def comparable(values):
+        if isinstance(values, dict) and values.get("backend", "openai") == "openai" and not values.get("comfyui"):
+            return {key: value for key, value in values.items() if key not in {"backend", "comfyui"}}
+        return values
+    if expected is not None and comparable(data.get("image_generation", {})) != comparable(expected):
         raise ConfigChangedError("生图配置已被其他窗口修改，请重新打开设置。")
     before = config_version(path)
-    data["image_generation"] = asdict(config)
+    values = asdict(config)
+    if config.backend == "openai" and not config.comfyui:
+        values.pop("backend")
+        values.pop("comfyui")
+    data["image_generation"] = values
     _atomic_write_text(Path(path), yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
     return before
 
@@ -195,6 +222,9 @@ def encode_image(data, suffix):
 
 async def generate_image(config, prompt, *, size=None):
     config.validate(require_key=True)
+    if config.backend == "comfyui":
+        from .comfyui_image import generate
+        return await generate(config, prompt, size=size)
     key = _expand_env_refs(config.api_key, "image_generation.api_key").strip()
     payload = {"model": config.model, "prompt": prompt, "n": 1, "size": size or config.size}
     validate_size(payload["size"])

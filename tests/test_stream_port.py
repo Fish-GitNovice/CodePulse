@@ -84,6 +84,21 @@ def test_stream_frame_commits_height_and_scroll_before_paint(rows, app):
     assert geometry() == immediate
 
 
+def test_requested_tool_row_updates_when_argument_fragments_arrive(rows, app):
+    from codepulse.agent import Phase, ToolEvent
+    row = rows()
+    row.stream.tool(ToolEvent('stream-read', 'read', {}, Phase.REQUESTED))
+    row.stream.flush()
+    record = row.activity.records['stream-read']
+    assert record.summary() == ''
+    assert 'read' in record.toggle.text()
+
+    row.stream.tool(ToolEvent('stream-read', 'read', {'path': 'src/app.py'}, Phase.REQUESTED))
+    row.stream.flush()
+    assert record.summary() == 'src/app.py'
+    assert 'src/app.py' in record.toggle.text()
+
+
 def test_reading_previous_message_does_not_jump_when_reply_grows(rows, app):
     from codepulse.agent import Phase, ToolEvent
     row = rows(scroll=True)
@@ -280,12 +295,13 @@ def test_frame_coalescing_and_thinking_channel_are_independent(rows, app):
         app.processEvents()
     assert row.stream.flushes == 1
     assert row.body.toPlainText() and len(row.body.toPlainText()) < 40
-    assert row.activity.reasoning.toPlainText() and len(row.activity.reasoning.toPlainText()) < 40
+    thought = next(iter(row.activity._thought_rows.values()))
+    assert thought.shown and len(thought.shown) < 40
     deadline = time.monotonic()+2
     while row.stream.pending() and time.monotonic() < deadline:
         QTest.qWait(5)
     assert row.body.toPlainText() == '文'*40
-    assert row.activity.reasoning.toPlainText() == '思'*40
+    assert thought.shown == '思'*40
 
 
 def test_partial_json_is_parsed_only_when_closed_and_error_is_distinct(rows):

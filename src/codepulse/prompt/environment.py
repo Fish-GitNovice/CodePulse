@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 import platform as platform_module
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from ..shell_runtime import SHELL_NAMES, native_shell
 
 
 @dataclass(frozen=True)
@@ -19,11 +21,19 @@ class Environment:
     git_status: str
     version: str
     model: str
+    shell: str = ""
+    available_shells: str = ""
+    python_executable: str = ""
+    project_python: str = ""
 
     def render(self) -> str:
         values = (
             ("工作目录", self.working_dir),
             ("操作系统", self.platform),
+            ("run 默认 Shell", self.shell),
+            ("可用 Shell", self.available_shells),
+            ("应用 Python", self.python_executable),
+            ("项目 Python", self.project_python),
             ("日期", self.date),
             ("Git 状态", self.git_status),
             ("CodePulse 版本", self.version),
@@ -61,6 +71,12 @@ def gather_environment(version: str, model: str, cwd: str | Path | None = None) 
         system = platform_module.system() or sys.platform
     except Exception:
         system = sys.platform
+    project_python = ""
+    for relative in (".venv/Scripts/python.exe", ".venv/bin/python", "venv/Scripts/python.exe", "venv/bin/python"):
+        candidate = Path(working_dir) / relative
+        if candidate.is_file():
+            project_python = str(candidate)
+            break
     return Environment(
         working_dir=working_dir,
         platform=system,
@@ -68,4 +84,8 @@ def gather_environment(version: str, model: str, cwd: str | Path | None = None) 
         git_status=git_status,
         version=version,
         model=model,
+        shell=native_shell(),
+        available_shells=", ".join(name for name in SHELL_NAMES if shutil.which(name)),
+        python_executable=sys.executable,
+        project_python=project_python,
     )

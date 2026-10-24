@@ -76,6 +76,7 @@ def test_weather_defaults_to_group_summary_and_only_opens_raw_data_on_own_click(
 
 
 def test_thought_deltas_stay_with_their_own_block_between_tools(row, app):
+    row.add_activity(time.monotonic())  # 本轮正在进行：思考块随到随展开
     row.stream.feed([{'t': 'thought.delta', 'itemId': 'first', 'text': '先检查。'}])
     row.stream.flush()
     row.stream.feed([{'t': 'thought.delta', 'itemId': 'first', 'text': '补充。'}])
@@ -93,11 +94,17 @@ def test_thought_deltas_stay_with_their_own_block_between_tools(row, app):
     first, second = activity._thought_rows.values()
     assert widgets == [first, activity.records['read'], second, activity.records['edit']]
     assert first.text == '先检查。补充。' and second.text == '**再核对**。'
-    assert first.browser is None and second.browser is None
-    assert activity.reasoning_label.isHidden() and activity.reasoning.isHidden()
+    # 流式期间每块思考就地展开，完成后仍留在原位——不再有顶部聚合总块。
+    assert first.browser is not None and second.browser is not None
+    assert first.browser.toPlainText() == '先检查。补充。'
+    assert second.browser.toPlainText() == '再核对。'
+    assert first.isVisible() and second.isVisible()
+    assert first.browser.isVisible() and second.browser.isVisible()
     second.toggle.click()
-    assert second.browser.isVisible() and second.browser.toPlainText() == '再核对。'
-    assert first.browser is None
+    assert second.browser.isHidden()
+    second.toggle.click()
+    assert second.browser.isVisible()
+    assert first.browser.isVisible()
 
 
 @pytest.mark.parametrize('ending', [{}, {'error': 'offline'}, {'stopped': True}])

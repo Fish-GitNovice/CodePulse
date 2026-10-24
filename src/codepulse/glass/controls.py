@@ -49,16 +49,42 @@ class LiquidPanel(QFrame):
             if paint_panel_surface(self, painter, name):
                 return
             if name == "composer":
-                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-                outer = QRectF(self.rect()).adjusted(.8, .8, -.8, -.8)
-                painter.setBrush(theme.token_color("sheet"))
-                painter.setPen(theme.border_pen())
-                painter.drawRoundedRect(outer, self.radius, self.radius)
+                self._paint_composer(painter)
                 return
             # 附件芯片 / 文件夹芯片是画在白色卡上的玻璃，取色也得按浅色档来。
             lens = theme.light_surface() if self.property("lightIsland") else nullcontext()
             with lens:
                 paint_lens(painter, self.rect(), self.radius, strength=self.strength, hover=self.underMouse())
+
+    def _paint_composer(self, painter):
+        """A uniform paper surface with a fine, neutral outline."""
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        outer = QRectF(self.rect()).adjusted(.8, .8, -.8, -.8)
+        surface = QPainterPath()
+        surface.addRoundedRect(outer, self.radius, self.radius)
+        painter.fillPath(surface, theme.token_color("sheet"))
+        if self.property("attachmentDropActive"):
+            painter.fillPath(surface, theme.token_color("accent_soft"))
+            painter.setPen(theme.border_pen("accent"))
+        else:
+            painter.setPen(theme.border_pen() if theme.is_dark() else QPen(QColor("#e2e2e2"), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(surface)
+
+    def paint_composer_glow(self, painter, bounds):
+        """Paint outside the card on its stage, keeping text sharp and layout intact."""
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        shadow = theme.token_color("shadow")
+        shadow.setAlpha(3 if theme.is_dark() else 1)
+        painter.setBrush(shadow)
+        card = QRectF(bounds).adjusted(.8, .8, -.8, -.8).translated(0, 2)
+        for step in range(14, 0, -1):
+            spread = step * .75
+            painter.drawRoundedRect(card.adjusted(-spread, -spread, spread, spread),
+                                    self.radius + spread, self.radius + spread)
+        painter.restore()
 
 
 class LiquidButton(QPushButton):

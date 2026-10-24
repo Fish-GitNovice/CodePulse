@@ -14,10 +14,9 @@ def test_connection_editor_omits_runtime_tuning(qapp, tmp_path):
     page = build_page(tmp_path, [deepseek()])
     page._edit(0)
     editor = page._editor
-    for name in ('modelMaxOutput', 'modelTimeout', 'modelThinkingMode'):
+    for name in ('modelMaxOutput', 'modelTimeout', 'modelThinkingMode', 'modelContextWindow'):
         assert editor.panel.findChild(QWidget, name) is None
     assert not hasattr(editor, '_temperature')
-    assert editor.panel.findChild(QWidget, 'modelContextWindow') is not None
 
 
 def test_renaming_keeps_existing_model_generation_parameters(qapp, tmp_path):
@@ -45,12 +44,13 @@ def test_group_edit_preserves_each_models_generation_policy(qapp, tmp_path):
         (None, .7, 60, 4096), (False, .3, 120, 8192)]
 
 
-def test_model_metadata_edit_keeps_explicit_generation_overrides(qapp, tmp_path):
+def test_connection_edit_keeps_explicit_generation_overrides(qapp, tmp_path):
     cfg = provider('custom', 'gpt-5.1', temperature=.7, params={'reasoning_effort': 'high'})
     page = build_page(tmp_path, [cfg])
     page._edit(0)
-    page._editor._context_window.setValue(256000)
+    page._editor._base_url.setText('https://new.example/v1')
     assert page.flush_pending()
     updated = page.providers()[0]
-    assert updated.context_window == 256000
+    assert updated.base_url == 'https://new.example/v1'
+    assert updated.context_window is None
     assert updated.temperature == .7 and updated.params == cfg.params

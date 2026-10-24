@@ -99,6 +99,23 @@ def test_the_card_shadow_and_conversation_fade_survive(window):
     assert window.transcript.viewport().graphicsEffect() is window.transcript.edge_fade
 
 
+def test_heading_and_bold_text_keep_the_body_rendering_settings(window):
+    message = window._start_message('assistant',
+        '建议的修复优先级\n\n**建议的修复优先级**\n\n## 建议的修复优先级')
+    for mode in ('light', 'dark', 'light'):
+        window.apply_theme(mode)
+        fragments = list(text_fragments(message.body))
+        regular = next(fmt for text, fmt in fragments if fmt.fontWeight() == 400)
+        bold = [fmt for text, fmt in fragments if fmt.fontWeight() >= 600]
+        assert len(bold) >= 2
+        for fmt in bold:
+            assert fmt.fontFamilies() == regular.fontFamilies()
+            assert fmt.fontHintingPreference() == regular.fontHintingPreference()
+            assert fmt.fontStyleStrategy() == regular.fontStyleStrategy()
+            assert fmt.fontLetterSpacingType() == regular.fontLetterSpacingType()
+            assert fmt.fontLetterSpacing() == regular.fontLetterSpacing()
+
+
 def test_tool_output_keeps_regular_monospace_under_rounded_parent_qss(window):
     record = ToolRecord(ToolEvent("font-check", "run", {"command": "echo test"}, Phase.START), window)
     record.content.ensurePolished()

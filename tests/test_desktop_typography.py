@@ -41,6 +41,21 @@ def test_default_reading_face_uses_clear_native_sans(qapp):
         assert QFontInfo(typography.emphasis_font(14)).styleName() == "Bold"
 
 
+@pytest.mark.parametrize('family', [FONT_FAMILY, BUNDLED_FAMILY, 'Segoe UI'])
+def test_emphasis_keeps_body_family_spacing_and_raster_settings(qapp, family):
+    normal = typography.text_font(18, family=family)
+    bold = typography.emphasis_font(18, family=family)
+    assert normal.families() == bold.families()
+    assert QFontInfo(normal).family() == QFontInfo(bold).family()
+    assert normal.pixelSize() == bold.pixelSize()
+    assert normal.hintingPreference() == bold.hintingPreference()
+    assert normal.styleStrategy() == bold.styleStrategy()
+    assert normal.letterSpacingType() == bold.letterSpacingType()
+    assert normal.letterSpacing() == bold.letterSpacing()
+    assert normal.kerning() == bold.kerning()
+    assert QFontInfo(bold).weight() > QFontInfo(normal).weight()
+
+
 @pytest.mark.parametrize('ratio', [1., 1.25, 1.5])
 def test_selected_weight_actually_paints_more_ink_instead_of_thin(qapp, ratio):
     from codepulse.desktop_ui import ui_font

@@ -19,7 +19,6 @@ def test_opening_and_browsing_editor_does_not_write_config(qapp, window):
     buttons = {button.text() for button in editor.panel.findChildren(QPushButton)}
     assert not buttons.intersection({'保存', '取消', '创建提供商'})
     editor._reveal_key.click()
-    editor._toggle_advanced()
     editor._model.setCurrentText('deepseek-reasoner')
     QTest.qWait(650)
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
@@ -72,7 +71,7 @@ def test_add_remove_and_readd_persist_without_duplicates(qapp, window):
     assert window.provider_menu.count() == 2
 
 
-def test_advanced_changes_preserve_per_model_values_and_environment_key(qapp, tmp_path, monkeypatch):
+def test_connection_changes_preserve_per_model_values_and_environment_key(qapp, tmp_path, monkeypatch):
     monkeypatch.setenv('CODEPULSE_AUTO_KEY', 'offline-secret')
     first = provider('gateway', 'deepseek-flash', connection_id='gateway',
                      provider='deepseek', base_url='https://api.deepseek.com',
@@ -90,14 +89,15 @@ def test_advanced_changes_preserve_per_model_values_and_environment_key(qapp, tm
     page._notify = persist
     page._edit(0)
     editor = page._editor
-    editor._auto_capabilities.setChecked(False)
-    editor._capability_boxes['vision'].setChecked(True)
-    QTest.qWait(20)
+    editor._base_url.setText('https://proxy.example/v1')
+    editor._base_url.editingFinished.emit()
     configs = load(path).providers
     assert [cfg.context_window for cfg in configs] == [128000, 256000]
     assert [cfg.params for cfg in configs] == [first.params, second.params]
     assert all(cfg.timeout is None and cfg.thinking is None for cfg in configs)
-    assert all(cfg.capabilities_explicit and 'vision' in cfg.capabilities for cfg in configs)
+    assert all(not cfg.capabilities_explicit for cfg in configs)
+    assert 'vision' in configs[0].capabilities and 'vision' not in configs[1].capabilities
+    assert all(cfg.base_url == 'https://proxy.example/v1' for cfg in configs)
     assert all(raw['api_key'] == '${CODEPULSE_AUTO_KEY}'
                for raw in yaml.safe_load(path.read_text(encoding='utf-8'))['providers'])
     assert len(writes) == 1 and not page.providers_changed()

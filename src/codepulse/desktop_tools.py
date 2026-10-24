@@ -58,6 +58,20 @@ TOOL_VOCABULARY: dict[str, tuple[str, str]] = {
 
 UNKNOWN_TOOL = "工具"
 
+# 工具行标题里显示哪个参数。顺序就是优先级：命令/路径/检索词/城市等
+# 只挑一个，避免一行塞进整份 JSON。
+SUMMARY_KEYS: tuple[str, ...] = (
+    "query", "command", "path", "file_path", "pattern", "city", "url", "name", "description",
+)
+
+
+def tool_summary(arguments: dict) -> str:
+    """返回工具行里显示的参数摘要；复杂结构不展开成 JSON。"""
+    value = next((arguments.get(key) for key in SUMMARY_KEYS if arguments.get(key)), "")
+    if isinstance(value, (dict, list, tuple)):
+        return "复杂参数"
+    return " ".join(str(value)[:500].split())
+
 
 def tool_display(name: str) -> tuple[str, str]:
     """返回 (展示名, 分类标签)；未登记的工具回落成原名。"""

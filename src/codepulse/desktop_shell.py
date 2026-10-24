@@ -10,7 +10,7 @@ from .desktop_ui import ui_font
 from shiboken6 import isValid
 
 WINDOW_BAR_HEIGHT = 36
-WORKSPACE_HEADER_HEIGHT = 48
+WORKSPACE_HEADER_HEIGHT = 56
 
 
 class WindowCommandBar(QFrame):
@@ -22,7 +22,7 @@ class WindowCommandBar(QFrame):
         self.setObjectName('windowCommandBar')
         self.setFixedHeight(WINDOW_BAR_HEIGHT)
         row = QHBoxLayout(self)
-        row.setContentsMargins(8, 0, 4, 0)
+        row.setContentsMargins(8, 0, 0, 0)
         row.setSpacing(10)
         window.side_toggle.setParent(self)
         row.addWidget(window.side_toggle)
@@ -59,6 +59,9 @@ class WindowCommandBar(QFrame):
         self.files_action.setCheckable(True)
         self.view_menu.aboutToShow.connect(self.prepare_view)
         self.help_menu.addAction('快捷键与偏好', self.shortcuts)
+        for menu in (self.file_menu, self.edit_menu, self.view_menu, self.help_menu):
+            menu.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
+            menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.apply_palette()
 
     def prepare_edit(self):
@@ -109,14 +112,15 @@ class WindowCommandBar(QFrame):
         box.open()
 
     def apply_palette(self):
-        theme.style_widget(self, 'QFrame#windowCommandBar { background:@page; border:0; }')
+        theme.style_widget(self, 'QFrame#windowCommandBar { background:@window_bar; border:0; }')
         theme.style_widget(self.menus,
             'QMenuBar { background:transparent; color:@muted; border:0; font-size:13px; }'
-            'QMenuBar::item { background:transparent; padding:5px 10px; border-radius:4px; }'
-            'QMenuBar::item:selected { background:@hover; color:@ink; }')
+            'QMenuBar::item { background:transparent; padding:5px 10px; border-radius:8px; }'
+            'QMenuBar::item:selected { background:@window_menu_hover; color:@ink; }'
+            'QMenuBar::item:pressed { background:@window_menu_pressed; color:@ink; }')
         for menu in (self.file_menu, self.edit_menu, self.view_menu, self.help_menu):
             theme.style_widget(menu,
-                'QMenu { background:@sheet; color:@ink; border:1px solid @border; padding:5px; font-size:13px; }'
+                'QMenu { background:@sheet; color:@ink; border:1px solid @border; border-radius:10px; padding:6px; font-size:13px; }'
                 'QMenu::item { padding:7px 24px 7px 12px; border-radius:4px; }'
                 'QMenu::item:selected { background:@hover; }'
                 'QMenu::item:disabled { color:@faint; }'
