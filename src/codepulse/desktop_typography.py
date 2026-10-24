@@ -146,20 +146,12 @@ def text_font(size=BODY_SIZE, *, mono=False, family=None):
     # Render vector outlines directly at the target DPR, without a blurred copy.
     font.setStyleStrategy(TEXT_STRATEGY)
     font.setKerning(True)
+    font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, CHAT_LETTER_SPACING)
     font.setFixedPitch(mono)
     return font
 
 
 def emphasis_font(size=BODY_SIZE, *, family=None):
-    """Use a real bold face and preserve CJK counters at fractional scaling."""
+    """Use the same family and raster settings as body text, with a native bold face."""
     font = text_font(size, family=family)
-    font.setWeight(QFont.Weight.Bold)
-    available = QFontDatabase.styles(family or FONT_FAMILY)
-    native = next((style for style in available if style.casefold() in {'bold', '粗体'}), '')
-    if native:
-        font.setStyleName(native)
-    # Full horizontal grid fitting can squeeze adjacent bold CJK stems at
-    # 125/150%. Vertical fitting keeps baselines crisp and outlines balanced.
-    font.setHintingPreference(QFont.HintingPreference.PreferVerticalHinting)
-    font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 102.)
-    return font
+    return apply_font_weight(font, QFont.Weight.Bold)

@@ -5,6 +5,11 @@ description = "CodePulse —— 从零构建的 Claude Code 风格终端与桌�
 requires-python = ">=3.12"
 dependencies = [
     "PySide6-Essentials>=6.8,<7",
+    "PySide6-Addons>=6.8,<7",
+    "PySide6-WebEngine>=6.12,<7; sys_platform == 'win32'",
+    "pywinpty>=3,<4; sys_platform == 'win32'",
+    "pyte>=0.8.2,<0.9",
+    "ptyprocess>=0.7,<1; sys_platform != 'win32'",
     "pillow>=11,<13",
     "textual>=1.0",
     "rich>=13",

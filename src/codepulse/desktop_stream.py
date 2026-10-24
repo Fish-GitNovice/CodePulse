@@ -16,7 +16,7 @@ from .stream.adapt import adapt
 from .render.batcher import FrameBatcher
 from .render.typewriter import advance
 from .desktop_typography import BODY_SIZE, chat_line_height
-from .desktop_tools import tool_display
+from .desktop_tools import tool_display, tool_summary
 
 
 class StreamAdapter:
@@ -26,6 +26,7 @@ class StreamAdapter:
         self.turnId = turnId or uuid4().hex
         self.channels = {}
         self.tools = {}
+        self.titles = {}
         self.results = set()
         self.completed_results = set()
         self.started = False
@@ -66,8 +67,18 @@ class StreamAdapter:
         key = event.tool_id
         if key not in self.tools:
             self.tools[key] = event.name
+            self.titles[key] = event.name
             events.append({'t': 'tool.start', 'id': key, 'title': event.name,
                            'kind': native_tool_kind(event.name), 'status': 'pending'})
+        elif event.phase == Phase.REQUESTED and event.arguments:
+            # The canonical block only changes when the title changes; the UI
+            # reads the latest native arguments from native_tools. This makes
+            # a streaming path/query appear before the tool starts executing.
+            summary = tool_summary(event.arguments)
+            title = f'{event.name} {summary}'.strip()
+            if title != self.titles.get(key):
+                self.titles[key] = title
+                events.append({'t': 'tool.update', 'id': key, 'title': title})
         if event.phase != Phase.REQUESTED:
             self.results.add(key)
             events.append({'t': 'tool.update', 'id': key, 'status': 'in_progress'})
@@ -340,6 +351,8 @@ class StreamRenderer(QObject):
         self.animated = False
         self.finishing = False
         self.settling = False
+        self.replaying_history = False
+        self.defer_history_details = False
         self.finish_timer = QTimer(self)
         self.finish_timer.setSingleShot(True)
         self.finish_timer.setInterval(250)
@@ -362,6 +375,8 @@ class StreamRenderer(QObject):
         state = reduce(self.state, event)
         if state is not self.state:
             self.state = state
+            if self.replaying_history:
+                return
             if event['t'] == 'phase' and event['phase'] == 'preparing':
                 self.requesting.start()
             elif event['t'] in {'text.delta', 'thought.delta', 'tool.start', 'tool.update', 'turn.end'}:
@@ -378,6 +393,10 @@ class StreamRenderer(QObject):
     def live(self):
         return self.row._generating or bool(self.row.activity and self.row.activity.running)
 
+    def begin_history(self):
+        """Accumulate one archived turn before projecting its visible answer."""
+        self.replaying_history = self.defer_history_details = True
+
     def text(self, text):
         self.animated = self.animated or self.live()
         self.feed(self.adapter.delta('text', text), immediate=not self.live())
@@ -391,6 +410,7 @@ class StreamRenderer(QObject):
 
     def tool(self, event, *, immediate=False):
         self.native_tools[event.tool_id] = event
+        self.row.observe_artifact(event)
         self.feed(self.adapter.tool(event), immediate=immediate)
 
     def notification(self, notification):
@@ -468,10 +488,45 @@ class StreamRenderer(QObject):
         self.requesting.stop()
         self.finish_timer.stop()
         self.animated = self.finishing = self.settling = False
+        self.replaying_history = self.defer_history_details = False
+        if self.row.activity is not None:
+            self.row.activity._deferred_stream = None
+
+    def materialize_history(self):
+        """Replay hidden process widgets only when their disclosure is opened."""
+        if not self.defer_history_details:
+            return
+        row = self.row
+        activity = row.activity
+        self.defer_history_details = False
+        activity._deferred_stream = None
+        full_text = row._full_body_text
+        outcome, elapsed = activity._outcome, activity.elapsed
+        self.rendered.clear()
+        self.active_text = None
+        self.presented = None
+        row.reset_body(keep_stream=True)
+        self.flush()
+        activity.finish(error='请求失败' if outcome == '请求失败' else '',
+                        stopped=outcome == '已停止', needs_input=outcome == '等待你回答',
+                        elapsed_seconds=elapsed)
+        if full_text is not None:
+            row.set_body_preview(full_text)
 
     def flush(self, *, animate=False):
+        if self.replaying_history:
+            return
         self.timer.stop()
         row = self.row
+        hidden = set()
+        if self.defer_history_details:
+            last_tool = max((i for i, block in enumerate(self.state.blocks)
+                             if block.kind in {'tool', 'tool_use'}), default=-1)
+            hidden = {block.id for i, block in enumerate(self.state.blocks)
+                      if block.kind in {'thinking', 'tool', 'tool_use', 'tool_result'}
+                      or (block.kind == 'text' and i < last_tool)}
+            if hidden:
+                row.add_activity()._deferred_stream = self
         dirty = [(b, self.rendered.get(b.id)) for b in self.state.blocks
                  if self.rendered.get(b.id) != b]
         presentation = self.state.agent_phase, self.state.plan, self.state.usage, self.state.title, self.state.error
@@ -480,6 +535,9 @@ class StreamRenderer(QObject):
         self.flushes += 1
         with row._stream_frame(), row._defer_document_work():
             for block, previous in dirty:
+                if block.id in hidden:
+                    self.rendered[block.id] = block
+                    continue
                 if animate and block.kind == 'tool':
                     preceding = self.state.blocks[:self.state.blocks.index(block)]
                     if any(b.kind in {'text', 'thinking'} and len(self.rendered[b.id].buf if b.id in self.rendered else '') < len(b.buf) for b in preceding):

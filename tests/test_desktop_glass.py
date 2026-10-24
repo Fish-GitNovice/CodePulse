@@ -266,6 +266,9 @@ def test_adding_projects_retains_each_history_and_draft_and_survives_reopen(wind
     reopened = desktop_glass.SilverDesktopApp(first)
     try:
         assert first in reopened.project_buttons and second in reopened.project_buttons
+        assert reopened.session_id is None
+        assert not reopened.transcript.toPlainText()
+        reopened._open_selected_session(item_for(first, owner=reopened))
         assert reopened.session_id == "same-id"
         assert "CodePulse 的对话" in reopened.transcript.toPlainText()
         reopened.project_buttons[second].click()
@@ -492,6 +495,151 @@ def test_binary_attachment_is_rejected(window, tmp_path):
     window._add_files([str(image)])
     assert not window._attached_files
     assert "暂不支持" in window.status.text()
+
+
+@pytest.mark.parametrize("area", ["editor", "edge", "toolbar"])
+def test_file_drag_attaches_mixed_files_across_the_composer(window, tmp_path, area):
+    from PySide6.QtCore import QMimeData, QUrl
+    from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent, QImage
+
+    note = tmp_path / "需求 说明.txt"
+    note.write_text("检查需求内容", encoding="utf-8")
+    picture = tmp_path / "diagram.png"
+    image = QImage(32, 24, QImage.Format.Format_RGB32)
+    image.fill(QColor("#427da5"))
+    assert image.save(str(picture))
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(path)) for path in (note, picture, note)])
+    window.input.setPlainText("保留正在编辑的草稿")
+    if area == "editor":
+        target = window.input.viewport()
+        point = target.rect().center()
+    else:
+        target = window.composer
+        point = QPoint(4, target.height()//2) if area == "edge" else QPoint(28, target.height()-12)
+    actions = Qt.DropAction.CopyAction | Qt.DropAction.MoveAction
+    for _ in range(2):
+        enter = QDragEnterEvent(QPointF(point), actions, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(target, enter)
+        assert enter.isAccepted() and enter.dropAction() == Qt.DropAction.CopyAction
+        assert window.composer.property("attachmentDropActive")
+        move = QDragMoveEvent(QPointF(point), actions, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(target, move)
+        assert move.isAccepted() and move.dropAction() == Qt.DropAction.CopyAction
+        drop = QDropEvent(QPointF(point), actions, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(target, drop)
+        assert drop.isAccepted() and drop.dropAction() == Qt.DropAction.CopyAction
+        assert not window.composer.property("attachmentDropActive")
+    assert window._attached_files == {str(note.resolve()): "检查需求内容"}
+    assert list(window._attached_images) == [str(picture.resolve())]
+    assert window.input.toPlainText() == "保留正在编辑的草稿"
+    assert len(window.file_chip_buttons) == 2
+    assert window.attachment_strip.isVisible() and window.send_button.isEnabled()
+    assert note.exists() and picture.exists()
+
+
+@pytest.mark.parametrize("area", ["editor", "composer"])
+@pytest.mark.parametrize("gate", ["busy", "locked", "read_only"])
+def test_attachment_drag_respects_input_lock_even_after_enter(window, tmp_path, area, gate):
+    from PySide6.QtCore import QMimeData, QUrl
+    from PySide6.QtGui import QDragEnterEvent, QDropEvent
+
+    path = tmp_path / "note.txt"
+    path.write_text("内容", encoding="utf-8")
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(path))])
+    target = window.input.viewport() if area == "editor" else window.composer
+    point = target.rect().center()
+    window.input.setPlainText("未发送的草稿")
+
+    def set_locked(value):
+        if gate == "read_only":
+            window.input.setReadOnly(value)
+        else:
+            setattr(window, "busy" if gate == "busy" else "_input_locked", value)
+
+    set_locked(True)
+    enter = QDragEnterEvent(QPointF(point), Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(target, enter)
+    assert not enter.isAccepted()
+    set_locked(False)
+    enter = QDragEnterEvent(QPointF(point), Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(target, enter)
+    assert enter.isAccepted()
+    set_locked(True)
+    drop = QDropEvent(QPointF(point), Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(target, drop)
+    assert not drop.isAccepted()
+    assert not window.composer.property("attachmentDropActive")
+    assert not window._attached_files and not window._attached_images
+    assert window.input.toPlainText() == "未发送的草稿"
+    set_locked(False)
+
+
+@pytest.mark.parametrize("area", ["editor", "composer"])
+def test_leaving_attachment_drop_clears_composer_highlight(window, tmp_path, area):
+    from PySide6.QtCore import QMimeData, QUrl
+    from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent
+
+    path = tmp_path / "note.txt"
+    path.write_text("内容", encoding="utf-8")
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(path))])
+    target = window.input.viewport() if area == "editor" else window.composer
+    enter = QDragEnterEvent(QPointF(target.rect().center()), Qt.DropAction.CopyAction, mime,
+                            Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(target, enter)
+    assert enter.isAccepted() and window.composer.property("attachmentDropActive")
+    QApplication.sendEvent(target, QDragLeaveEvent())
+    assert not window.composer.property("attachmentDropActive")
+    assert not window._attached_files and not window._attached_images
+
+
+def test_directory_in_file_drop_does_not_prevent_valid_attachments(window, tmp_path):
+    from PySide6.QtCore import QMimeData, QUrl
+    from PySide6.QtGui import QDragEnterEvent, QDropEvent
+
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    note = tmp_path / "note.txt"
+    note.write_text("有效文件", encoding="utf-8")
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(path)) for path in (folder, note)])
+    point = window.composer.rect().center()
+    enter = QDragEnterEvent(QPointF(point), Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(window.composer, enter)
+    drop = QDropEvent(QPointF(point), Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(window.composer, drop)
+    assert drop.isAccepted()
+    assert window._attached_files == {str(note.resolve()): "有效文件"}
+    assert "暂不支持文件夹" in window.status.text()
+
+
+def test_workspace_tree_file_drag_attaches_to_composer(window, tmp_path):
+    from PySide6.QtGui import QDragEnterEvent, QDropEvent
+    from PySide6.QtWidgets import QAbstractItemView
+
+    path = tmp_path / "source.py"
+    path.write_text("print('hello')\n", encoding="utf-8")
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.reveal_workspace()
+    page = workspace.workspace_page
+    for tree in (page.tree, workspace.tree):
+        assert tree.dragEnabled()
+        assert tree.dragDropMode() == QAbstractItemView.DragDropMode.DragOnly
+    index = page.file_model.index(str(path))
+    assert index.isValid()
+    mime = page.file_model.mimeData([index])
+    point = QPointF(window.composer.rect().center())
+    enter = QDragEnterEvent(point, Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(window.composer, enter)
+    assert enter.isAccepted()
+    drop = QDropEvent(point, Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(window.composer, drop)
+    assert drop.isAccepted()
+    assert window._attached_files == {str(path.resolve()): "print('hello')\n"}
+    assert path.read_text(encoding="utf-8") == "print('hello')\n"
 
 
 def test_clipboard_image_and_file_drop_are_real_persisted_attachments(window, tmp_path, monkeypatch):
@@ -1638,7 +1786,9 @@ def test_edit_resend_creates_branch_and_preserves_original_history(window, monke
     window.send()
     deadline = time.monotonic()+5
     while window.busy and time.monotonic() < deadline:
-        QTest.qWait(10)
+        # Let the Python worker run while continuing to deliver GUI events.
+        time.sleep(.01)
+        QApplication.processEvents()
     assert not window.busy and not window._last_error
     assert captured[0] == ["修改后的问题"]
     assert window.session_id != "original"
@@ -2305,14 +2455,22 @@ def test_long_reply_grows_inside_chat_scroll_without_clipping(window):
     assert window.transcript.verticalScrollBar().value() == window.transcript.verticalScrollBar().maximum()
 
 
-def test_chat_clip_reaches_header_and_composer_edges(window):
+@pytest.mark.parametrize('size', [(940, 700), (1280, 820)])
+@pytest.mark.parametrize('lines', [1, 5])
+def test_chat_clip_reaches_header_and_composer_edges(window, size, lines):
     window._set_chat_mode(True)
+    window.resize(*size)
+    window.input.setPlainText('\n'.join(['输入内容'] * lines))
     QApplication.processEvents()
+    window._layout_stage()
     origin = window.transcript.viewport().mapTo(window, QPoint(0, 0))
     # 「⌁ 已回复」状态条已删除，对话区现在直接从顶栏下缘开始。
     header_end = window.topbar.mapTo(window, QPoint(0, window.topbar.height())).y()
     assert origin.y() == header_end
-    assert window.transcript.geometry().bottom()+1 == window.compose_group.geometry().top()-12
+    assert window.transcript.geometry().bottom()+1 == window.compose_group.geometry().top()
+    fade_end = window.transcript.viewport().mapTo(window.stage,
+        QPoint(0, window.transcript.viewport().height())).y()
+    assert fade_end == window.composer.mapTo(window.stage, QPoint()).y()
 
 
 def test_project_tree_keeps_all_histories_and_pin_reorders(window, tmp_path):
@@ -2468,17 +2626,19 @@ def test_project_chat_menu_survives_refresh_and_targets_its_own_project(window, 
     assert window.sidebar_navigation.project_lists[peer].item(0).text() == "只改另一个项目"
 
 
-def test_empty_project_chat_reopens_with_its_identity_and_welcome_layout(window):
+def test_empty_project_chat_stays_in_history_without_opening_on_launch(window):
     window.sidebar_navigation.new_chat()
     identity = window.session_id
     window.close()
     reopened = desktop_glass.SilverDesktopApp(window.project)
     try:
-        assert reopened.session_id == identity
+        assert reopened.session_id is None
         assert not reopened.conversation.history
         assert not reopened.showing_chat
-        assert reopened.chat_title.toolTip() == "新任务"
         assert reopened.sidebar_navigation.project_lists[reopened.project].item(0).data(Qt.ItemDataRole.UserRole) == identity
+        reopened._open_session_by_id(identity)
+        assert reopened.session_id == identity
+        assert reopened.chat_title.toolTip() == "新任务"
     finally:
         reopened.close()
         reopened.deleteLater()
@@ -2532,6 +2692,10 @@ def test_unselected_project_and_both_chat_histories_survive_reopen(window):
     reopened = desktop_glass.SilverDesktopApp(original)
     try:
         assert reopened.selected_project is None
+        assert reopened.session_id is None
+        assert not reopened.conversation.history
+        assert not reopened.showing_chat
+        reopened._open_session_by_id(general_id)
         assert reopened.session_id == general_id
         assert reopened.conversation.history[0].content == "重启之前的普通聊天"
         assert reopened._general_project not in reopened.project_paths
@@ -2552,13 +2716,18 @@ def test_startup_home_preserves_history_until_explicitly_opened(window, general)
     saved_project = window.project
     saved_id = window.session_id
     window.conversation.add_user("启动时不自动打开的历史会话")
+    window.file_workspace.set_open(True)
+    window.file_workspace.toggle_expanded()
     window.close()
     key = window._project_session_key(saved_project)
     assert window._settings.value(key) == saved_id
 
     # Closing an untouched home must not erase the last-session pointer either.
     for attempt in range(2):
-        reopened = desktop_glass.SilverDesktopApp(original, start_on_home=True)
+        # Old versions persisted this flag; migrating users also start clean.
+        window._settings.setValue("workspace/open", True)
+        window._settings.sync()
+        reopened = desktop_glass.SilverDesktopApp(original)
         try:
             reopened.show()
             QTest.qWait(100)
@@ -2568,6 +2737,11 @@ def test_startup_home_preserves_history_until_explicitly_opened(window, general)
             assert not reopened.showing_chat
             assert not reopened._session_hooks_started
             assert not reopened.sessions_box.selectedItems()
+            assert reopened.file_workspace.isHidden()
+            assert not reopened.file_workspace.requested_open
+            assert not reopened.file_workspace.expanded
+            assert not reopened.file_workspace.toggle_button.isChecked()
+            assert reopened.workspace_column.isVisible()
             assert reopened._settings.value(key) == saved_id
             assert load_session(str(saved_project), saved_id)[1].history[0].content == "启动时不自动打开的历史会话"
             if attempt:

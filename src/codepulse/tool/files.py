@@ -8,20 +8,25 @@ from .base import BaseTool, MAX_CONTENT, MAX_EDIT_BYTES, Result, schema
 from ..mutations import BackupError, FileConflict, backup, run_mutation
 
 
+DEFAULT_READ_LINES = 200
+MAX_READ_LINE_CHARS = 2000
+MAX_READ_OUTPUT_CHARS = 32_000
+
+
 class ReadFile(BaseTool):
     name = "read"
     read_only = True
-    description = "分页读取文本文件，返回带行号内容。offset 是起始行号（从 1 开始），limit 最多 2000 行；每次最多 256 KiB。截断后可按提示继续读取。"
+    description = "按范围读取文本文件并返回行号，默认 200 行，limit 最多 2000 行。先 search 定位再用 offset/limit 读取相关片段；独立文件可在同一轮并行读取。每次读取最多 256 KiB、返回最多 32000 字符，超长行仅展示前 2000 字符。按截断提示继续，不要为浏览项目逐页通读大文件。"
     parameters = schema(["path"], path="要读取的文件路径")
     parameters["properties"].update({
         "offset": {"type": "integer", "minimum": 1, "maximum": 10000000, "description": "起始行号，默认 1"},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "返回行数，默认 2000"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "返回行数，默认 200；仅在确有需要时扩大范围"},
     })
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         def read() -> Result:
             path = self.path(args["path"])
-            offset, limit = args.get("offset", 1), args.get("limit", 2000)
+            offset, limit = args.get("offset", 1), args.get("limit", DEFAULT_READ_LINES)
             with path.open("rb") as handle:
                 for _ in range(offset - 1):
                     part = handle.readline(MAX_CONTENT + 1)
@@ -30,7 +35,8 @@ class ReadFile(BaseTool):
                     if not part:
                         break
                 data = handle.read(MAX_CONTENT + 1)
-            truncated = len(data) > MAX_CONTENT
+            byte_truncated = len(data) > MAX_CONTENT
+            truncated = byte_truncated
             data = data[:MAX_CONTENT]
             if b"\x00" in data:
                 return Result("不是支持的文本文件（检测到二进制内容）", True, "binary_file")
@@ -38,16 +44,30 @@ class ReadFile(BaseTool):
             text = data.decode("utf-8-sig", errors="ignore" if truncated else "strict")
             lines = text.splitlines()
             truncated = truncated or len(lines) > limit
-            shown = lines[:limit]
+            shown, output_size, clipped_line = [], 0, False
+            for index, line in enumerate(lines[:limit], offset):
+                clipped = len(line) > MAX_READ_LINE_CHARS
+                display = line[:MAX_READ_LINE_CHARS] + (" … [长行已截断]" if clipped else "")
+                numbered = f"{index:6d}\t{display}"
+                # Reserve room for the continuation hint, including large offsets.
+                if output_size + len(numbered) + 1 > MAX_READ_OUTPUT_CHARS - 512:
+                    truncated = True
+                    break
+                shown.append(numbered)
+                output_size += len(numbered) + 1
+                clipped_line = clipped_line or clipped
             # A byte limit can cut a line. Re-read that line on the next page.
-            partial = len(data) == MAX_CONTENT and not data.endswith(b"\n") and len(lines) <= limit
+            partial = (byte_truncated and not data.endswith(b"\n")
+                       and len(shown) == len(lines) and len(lines[-1]) <= MAX_READ_LINE_CHARS)
             next_offset = offset + len(shown) - int(partial)
-            content = "\n".join(f"{index:6d}\t{line}" for index, line in enumerate(shown, offset))
+            content = "\n".join(shown)
             if truncated:
                 content += f"\n[truncated] 下一页：offset={next_offset}，limit={limit}"
                 if next_offset == offset:
                     content += "（单行超过字节上限，请用命令工具处理）"
-            snapshot = (str(path), text) if offset == 1 and not truncated else None
+            if clipped_line:
+                content += ("；" if truncated else "\n[truncated] ") + "部分长行仅展示前 2000 字符；需要完整长行时使用 search 定位或 run 定向处理，不要重复读取同一范围。"
+            snapshot = (str(path), text) if offset == 1 and not truncated and not clipped_line else None
             return Result(content or "（空文件或已到文件末尾）", file_snapshot=snapshot)
         return await asyncio.to_thread(read)
 

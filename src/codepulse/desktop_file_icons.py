@@ -29,6 +29,18 @@ def _outline(body):
 
 
 FILE_ICONS = {
+    'markdown_color': '<g stroke="none"><path fill="#14b1bf" d="M6 2h9l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Z"/><path fill="#9ce1e6" d="M15 2v5h5Z"/></g><path stroke="white" stroke-width="1.8" d="M8 18v-7l4 5 4-5v7"/>',
+    'python': '<g stroke="none"><path fill="#3776ab" d="M12 2c-6 0-5.5 2.6-5.5 5.5H12v1H4C0 8.5 1 16 5 16h2v-3c0-2 1.5-3.5 3.5-3.5H16V5c0-2-1.5-3-4-3Z"/><path fill="#ffd343" d="M12 22c6 0 5.5-2.6 5.5-5.5H12v-1h8c4 0 3-7.5-1-7.5h-2v3c0 2-1.5 3.5-3.5 3.5H8V19c0 2 1.5 3 4 3Z"/><circle fill="white" cx="9" cy="5" r="1"/><circle fill="white" cx="15" cy="19" r="1"/></g>',
+    'code_color': '<g stroke="none"><path fill="#7995ff" d="M6 2h9l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Z"/><path fill="#b4c3ff" d="M15 2v5h5Z"/></g><path stroke="white" stroke-width="1.6" d="m10 11-3 3 3 3m3 0h4"/>',
+    'file_color': '<g stroke="none"><path fill="#7995ff" d="M6 2h9l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Z"/><path fill="#b4c3ff" d="M15 2v5h5Z"/></g><path stroke="white" d="M10 11a2 2 0 1 1 3 2c-1 0-1 1-1 2m0 3h.01"/>',
+    'image_color': (
+        '<rect x="2.75" y="3.75" width="18.5" height="16.5" rx="3.25"'
+        ' fill="#2ba9e6" stroke="none"/>'
+        '<circle cx="8" cy="8.75" r="1.5" fill="white" stroke="none"/>'
+        '<path d="m5 16.75 3.75-4 3.25 3 3.25-5 3.75 6"'
+        ' stroke="white" stroke-width="1.65"/>'
+    ),
+    'markdown': '<rect stroke="#ad967d" x="2" y="6" width="20" height="13"/><path stroke="#ad967d" stroke-width="2" d="M5 16V9l3 4 3-4v7m5-7v6m-2-2 2 2 2-2"/>',
     'folder': _outline(FOLDER_BODY),
     'folder_closed': _outline(FOLDER_BODY),
     'folder_menu': _outline(FOLDER_BODY),

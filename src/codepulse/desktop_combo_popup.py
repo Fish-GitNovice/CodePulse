@@ -1,7 +1,9 @@
 """Rounded, checked choice menus shared by settings dropdowns."""
+import re
+
 from PySide6.QtCore import (QEvent, QPoint, QPointF, QRect, QRectF, QSize,
                             QSortFilterProxyModel, Qt, Signal)
-from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen
+from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen, QTextCharFormat, QTextLayout
 from PySide6.QtWidgets import (QAbstractItemView, QLabel, QListView, QStyle,
                                QStyledItemDelegate, QVBoxLayout)
 from shiboken6 import isValid
@@ -21,13 +23,23 @@ class ContainsFilterProxy(QSortFilterProxyModel):
     多个空格分隔的词还要同时命中（`qwen flash` → `qwen3.7-flash`）。
     """
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, rank_models=False):
         super().__init__(parent)
         self._tokens: tuple[str, ...] = ()
+        self._rank_models = rank_models
+        self._sort_keys = {}
+        if rank_models:
+            self.sort(0)
 
     def set_query(self, text: str) -> None:
         tokens = tuple(part for part in str(text).casefold().split() if part)
         if tokens == self._tokens:
+            return
+        if self._rank_models:
+            self._tokens = tokens
+            self._sort_keys.clear()
+            # Matching and relevance order must change in one layout update.
+            self.invalidate()
             return
         # Qt 6.9+ 的写法：先声明要改过滤条件，改完再让它失效重算。
         self.beginFilterChange()
@@ -46,16 +58,38 @@ class ContainsFilterProxy(QSortFilterProxyModel):
         value = str(source.data(source.index(row, self.filterKeyColumn(), parent)) or "").casefold()
         return all(token in value for token in self._tokens)
 
+    def _sort_key(self, text):
+        if text in self._sort_keys:
+            return self._sort_keys[text]
+        value = text.casefold()
+        query = self.query()
+        relevance = (0 if value == query else 1 if query and value.startswith(query)
+                     else 2 if self._tokens and value.startswith(self._tokens[0]) else 3)
+        # Numeric segments descend, so 3.10 precedes 3.8 and 72b precedes 7b.
+        # Text segments retain their normal order; no catalogue order is mutated.
+        natural = tuple((1, tuple(-int(n) for n in (part.split('.') + ['0'] * 8)[:8]))
+                        if re.fullmatch(r'\d+(?:\.\d+)*', part) else (0, part)
+                        for part in re.split(r'(\d+(?:\.\d+)*)', value))
+        result = (relevance, natural, value)
+        self._sort_keys[text] = result
+        return result
+
+    def lessThan(self, left, right):  # noqa: N802 (Qt API)
+        if not self._rank_models:
+            return super().lessThan(left, right)
+        return self._sort_key(str(left.data() or '')) < self._sort_key(str(right.data() or ''))
+
 
 class ChoiceDelegate(QStyledItemDelegate):
     HEIGHT = 34
 
-    def __init__(self, combo, parent, source_row=None):
+    def __init__(self, combo, parent, source_row=None, query=None):
         super().__init__(parent)
         self.combo = combo
         # 过滤后的行号不是 combo 里的下标：勾选标记要按**源模型**的行号判断，
         # 否则搜索时"当前使用"的勾会跳到别的行上。
         self.source_row = source_row or (lambda index: index.row())
+        self.query = query or (lambda: '')
         self.fonts = {False: ui_font(14, 400), True: ui_font(14, 500)}
         self.metrics = {chosen: QFontMetrics(font) for chosen, font in self.fonts.items()}
         self.text_width = max((self.metrics[row == combo.currentIndex()].horizontalAdvance(combo.itemText(row))
@@ -76,6 +110,10 @@ class ChoiceDelegate(QStyledItemDelegate):
             painter.restore()
             return
         chosen = self.source_row(index) == self.combo.currentIndex()
+        if self.combo.property('modelCatalogue'):
+            # QComboBox retains index 0 even while its edit contains a search
+            # fragment or is empty. That is not a committed model selection.
+            chosen = chosen and self.combo.currentText() == self.combo.itemText(self.combo.currentIndex())
         active = bool(option.state & (QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_Selected))
         enabled = bool(index.flags() & Qt.ItemFlag.ItemIsEnabled)
         painter.setPen(Qt.PenStyle.NoPen)
@@ -86,7 +124,29 @@ class ChoiceDelegate(QStyledItemDelegate):
         painter.setPen(theme.token_color('ink' if enabled else 'faint'))
         text = self.metrics[chosen].elidedText(str(index.data() or ''), Qt.TextElideMode.ElideRight,
                                               max(0, int(rect.width())-46))
-        painter.drawText(rect.adjusted(10, 0, -34, 0), Qt.AlignmentFlag.AlignVCenter, text)
+        area = rect.adjusted(10, 0, -34, 0)
+        query = self.query()
+        if query and self.combo.property('modelCatalogue'):
+            layout = QTextLayout(text, self.fonts[chosen])
+            formats = []
+            pattern = '|'.join(re.escape(token) for token in query.split())
+            for match in re.finditer(pattern, text, re.IGNORECASE):
+                span = QTextLayout.FormatRange()
+                # QTextLayout offsets are UTF-16, whereas regex offsets are
+                # Python codepoints (model IDs may include non-BMP characters).
+                span.start = len(text[:match.start()].encode('utf-16-le')) // 2
+                span.length = len(match.group().encode('utf-16-le')) // 2
+                span.format = QTextCharFormat()
+                span.format.setForeground(theme.token_color('accent'))
+                formats.append(span)
+            layout.setFormats(formats)
+            layout.beginLayout()
+            line = layout.createLine()
+            line.setLineWidth(area.width())
+            layout.endLayout()
+            layout.draw(painter, QPointF(area.left(), area.center().y()-line.height()/2))
+        else:
+            painter.drawText(area, Qt.AlignmentFlag.AlignVCenter, text)
         if chosen:
             pen = QPen(QColor('#00bfa5'), 1.5)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -114,6 +174,7 @@ class ComboPopup(WhitePopup):
     def __init__(self, combo):
         super().__init__(combo)
         self.combo = combo
+        self._catalogue = bool(combo.property('modelCatalogue'))
         self._committed = False
         self._line = combo.lineEdit() if combo.isEditable() else None
         # 打开那一刻的模型名：Esc 要能退回去，否则半截搜索词会被当成模型存下去。
@@ -122,6 +183,14 @@ class ComboPopup(WhitePopup):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(*([POPUP_MARGIN+6]*4))
         layout.setSpacing(0)
+        self._summary = QLabel(self)
+        self._summary.setObjectName('modelSearchSummary')
+        self._summary.setFont(ui_font(12, 400))
+        self._summary.setFixedHeight(28)
+        self._summary.setContentsMargins(10, 0, 10, 0)
+        theme.style_widget(self._summary, 'color:@muted; background:transparent; font-size:12px;')
+        self._summary.setVisible(self._catalogue)
+        layout.addWidget(self._summary)
         self.view = QListView(self)
         self.view.setObjectName('roundedComboChoices')
         self.view.setFrameShape(QListView.Shape.NoFrame)
@@ -129,11 +198,13 @@ class ComboPopup(WhitePopup):
         self.view.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.view.setUniformItemSizes(self._catalogue)
         self._proxy = self._build_proxy()
         self.view.setModel(self._proxy if self._proxy is not None else combo.model())
         self.view.setModelColumn(combo.modelColumn())
         self.view.setRootIndex(self._map_root())
-        self._delegate = ChoiceDelegate(combo, self.view, self._source_row)
+        self._delegate = ChoiceDelegate(combo, self.view, self._source_row,
+                                        self._proxy.query if self._proxy is not None else None)
         self.view.setItemDelegate(self._delegate)
         self.view.setSpacing(0)
         self.view.setStyleSheet('QListView { background:transparent; border:0; padding:0; outline:none; }')
@@ -149,7 +220,15 @@ class ComboPopup(WhitePopup):
         theme.style_widget(self._empty, 'color:@muted; background:transparent;')
         self._empty.hide()
         layout.addWidget(self._empty)
-        self._fit()
+        self._keys = QLabel('↑ ↓ 选择    Enter 确认    Esc 取消', self)
+        self._keys.setObjectName('modelSearchKeys')
+        self._keys.setFont(ui_font(11, 400))
+        self._keys.setFixedHeight(28)
+        self._keys.setContentsMargins(10, 0, 10, 0)
+        theme.style_widget(self._keys, 'color:@muted; background:transparent; font-size:12px;')
+        self._keys.setVisible(self._catalogue)
+        layout.addWidget(self._keys)
+        self._sync_rows()
         self.view.setCurrentIndex(self._current_index())
         if self._line is not None:
             self._line.installEventFilter(self)
@@ -160,7 +239,7 @@ class ComboPopup(WhitePopup):
     def _build_proxy(self):
         if self._line is None:
             return None
-        proxy = ContainsFilterProxy(self)
+        proxy = ContainsFilterProxy(self, rank_models=self._catalogue)
         proxy.setSourceModel(self.combo.model())
         proxy.setFilterKeyColumn(self.combo.modelColumn())
         proxy.set_query(self._pending_query())
@@ -194,6 +273,8 @@ class ComboPopup(WhitePopup):
         """当前模型在（可能被过滤的）列表里的位置；被过滤掉就退到第一行。"""
         combo = self.combo
         column = combo.modelColumn()
+        if self._catalogue and self._proxy is not None and self._proxy.query():
+            return self.view.model().index(0, column, self.view.rootIndex())
         source = combo.model().index(combo.currentIndex(), column, combo.rootModelIndex())
         index = self._proxy.mapFromSource(source) if self._proxy is not None else source
         if index.isValid():
@@ -213,6 +294,8 @@ class ComboPopup(WhitePopup):
 
     def _sync_rows(self):
         rows = self._row_count()
+        self._summary.setText(f'找到 {rows} 个模型' if self._proxy is not None and self._proxy.query()
+                              else f'共 {rows} 个模型')
         self.view.setVisible(rows > 0)
         self._empty.setVisible(rows == 0)
         self._fit(rows)
@@ -223,6 +306,8 @@ class ComboPopup(WhitePopup):
         rows = self._row_count() if rows is None else rows
         # 过滤到空时留一行的高度给"没有匹配"的提示，弹层不会缩成一条缝。
         height = min(max(rows, 1), 8)*ChoiceDelegate.HEIGHT+2*(POPUP_MARGIN+6)
+        if self._catalogue:
+            height += self._summary.height() + self._keys.height()
         width = max(146, self.combo.width()+2*POPUP_MARGIN, min(480, self._delegate.text_width+74))
         screen = self.combo.screen()
         if screen is not None:
@@ -248,7 +333,8 @@ class ComboPopup(WhitePopup):
         if self._line is not None:
             # 焦点留在输入框：继续打字就是搜索，不是让列表按首字母跳行。
             self._line.setFocus(Qt.FocusReason.PopupFocusReason)
-            self._line.selectAll()
+            if not self._catalogue or not self._pending_query():
+                self._line.selectAll()
         else:
             self.view.setFocus(Qt.FocusReason.PopupFocusReason)
 
@@ -268,17 +354,19 @@ class ComboPopup(WhitePopup):
             combo.activated.emit(row)
             combo.textActivated.emit(combo.currentText())
 
-    def _step(self, forward: bool):
+    def _step(self, forward: bool, count=1):
         model = self.view.model()
         rows = model.rowCount(self.view.rootIndex())
         row = self.view.currentIndex().row()
         row = (0 if forward else rows-1) if row < 0 else row + (1 if forward else -1)
         while 0 <= row < rows:
             index = model.index(row, self.combo.modelColumn())
-            if index.flags() & Qt.ItemFlag.ItemIsEnabled:
+            if index.flags() & Qt.ItemFlag.ItemIsEnabled and index.flags() & Qt.ItemFlag.ItemIsSelectable:
                 self.view.setCurrentIndex(index)
                 self.view.scrollTo(index)
-                return
+                count -= 1
+                if count <= 0:
+                    return
             row += 1 if forward else -1
 
     def _restore(self):
@@ -301,7 +389,13 @@ class ComboPopup(WhitePopup):
             if key in (Qt.Key.Key_Down, Qt.Key.Key_Up):
                 self._step(key == Qt.Key.Key_Down)
                 return True
+            if self._catalogue and key in (Qt.Key.Key_PageDown, Qt.Key.Key_PageUp):
+                self._step(key == Qt.Key.Key_PageDown, max(1, self.view.viewport().height() // ChoiceDelegate.HEIGHT - 1))
+                return True
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if self._catalogue and not self.view.currentIndex().isValid():
+                    self.close()
+                    return False  # Keep manual model-ID submission available.
                 self.choose(self.view.currentIndex())
                 return True
             if key == Qt.Key.Key_Escape:

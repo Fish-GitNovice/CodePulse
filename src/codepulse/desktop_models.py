@@ -1,13 +1,14 @@
 """Provider cards and inline model settings, backed by validated ProviderConfig.
 
 ProviderEditor presents preset/custom connections within the centered settings
-page. Its editor owns connection validation and advanced model controls.
+page. Its editor owns connection validation and automatic model metadata.
 Persistence belongs to config.save_providers; generation probes to llm.probe.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from copy import deepcopy
 from dataclasses import replace
 from typing import Callable
 
@@ -144,7 +145,8 @@ class ModelsPage:
             raw = {}
             self._image_provider = None
         self.image_defaults = {key: value for key, value in raw.items()
-                               if key in {"size", "quality", "timeout"}} if isinstance(raw, dict) else {}
+                               if key in {"size", "quality", "timeout", "backend", "comfyui"}} if isinstance(raw, dict) else {}
+        self._original_image_defaults = deepcopy(self.image_defaults)
         self._original_image_provider = self._image_provider
         self._list_container: QWidget | None = None
         self._list_layout: QVBoxLayout | None = None
@@ -156,13 +158,25 @@ class ModelsPage:
         from .config import _config_from_mapping
         from .image_generation import load_image_config, read_mapping
         images = []
+        local_names = {cfg.name for cfg in self._draft}
         for path in dict.fromkeys((self._config_path, self._image_path)):
             try:
                 data = read_mapping(path)
-                rows = [row for row in data.get("providers", [])
-                        if isinstance(row, dict) and row.get("purpose") == "image"]
+                raw_image = data.get("image_generation", {})
+                selected = raw_image.get("provider") if isinstance(raw_image, dict) else None
+                rows = []
+                for row in data.get("providers", []):
+                    if not isinstance(row, dict):
+                        continue
+                    name = row.get("name") or row.get("use")
+                    if path == self._config_path:
+                        if name in local_names:
+                            continue
+                    elif row.get("purpose") != "image" and (selected is None or name != selected):
+                        continue
+                    rows.append(row)
                 if rows:
-                    images = _config_from_mapping({"providers": rows}).image_providers
+                    images = _config_from_mapping({"providers": rows}).providers
                     images = [replace(cfg, api_key=row.get("api_key") or cfg.api_key,
                                       headers=row.get("headers", cfg.headers)) for cfg, row in zip(images, rows)]
                     break
@@ -171,8 +185,11 @@ class ModelsPage:
                 continue
         if not images:
             try:
-                config = load_image_config(self._image_path)
-                if config.configured:
+                # Only migrate an actual legacy connection. A normal chat
+                # catalogue is already usable for images and needs no duplicate.
+                raw = read_mapping(self._image_path).get("image_generation", {})
+                config = load_image_config(self._image_path) if isinstance(raw, dict) and raw.get("model") else None
+                if config is not None and config.backend == "openai" and config.configured:
                     name = "image-service"
                     taken = {cfg.name for cfg in self._draft}
                     while name in taken:
@@ -187,7 +204,7 @@ class ModelsPage:
         imported_groups = {}
         result = []
         for cfg in images:
-            if any(item.name == cfg.name and item.purpose == "image" for item in self._draft):
+            if path == self._config_path and any(item.name == cfg.name for item in self._draft):
                 continue
             name = cfg.name
             while name in existing:
@@ -260,6 +277,9 @@ class ModelsPage:
         self.image_combo.currentIndexChanged.connect(self._select_image)
         overview.addWidget(self.image_combo)
         self._refresh_image_combo()
+        from .desktop_comfyui import ComfyUISettings
+        self.comfyui_settings = ComfyUISettings(self.image_defaults, self._save_image_backend, self._overview)
+        overview.addWidget(self.comfyui_settings)
         self._editor_holder = QWidget()
         self._editor_layout = QVBoxLayout(self._editor_holder)
         self._editor_layout.setContentsMargins(0, 0, 0, 0)
@@ -332,7 +352,7 @@ class ModelsPage:
         # 连通性测试只在编辑表单里做（每个模型行都有自己的「测试」按钮）：
         # 卡片这一层不再放测试入口，菜单只留删除。
         delete = menu.addAction('删除提供商', lambda: self._delete(index))
-        delete.setEnabled(any(cfg.purpose == "chat" for i, cfg in enumerate(self._draft) if i not in indices))
+        delete.setEnabled(len(indices) < len(self._draft))
         header.addWidget(more)
         outer.addLayout(header)
         detail = note(self._model_summary(indices, active))
@@ -347,7 +367,7 @@ class ModelsPage:
 
         只写"共 N 个模型"时，用户根本看不到另一个模型叫什么。
         """
-        models = [self._draft[i].model + ("（图片生成）" if self._draft[i].purpose == "image" else "") for i in indices]
+        models = [self._draft[i].model for i in indices]
         shown = '、'.join(models[:3]) + (f' 等 {len(models)} 个模型' if len(models) > 3 else '')
         return shown + (' · 当前使用' if active in indices else '')
 
@@ -362,8 +382,7 @@ class ModelsPage:
         try:
             combo.clear()
             for provider in self._draft:
-                if provider.purpose == "chat":
-                    combo.addItem(provider.model, provider.name)
+                combo.addItem(provider.model, provider.name)
             if combo.count():
                 found = combo.findData(selected_name) if selected_name else -1
                 combo.setCurrentIndex(found if found >= 0 else min(max(previous, 0), combo.count() - 1))
@@ -378,11 +397,11 @@ class ModelsPage:
         try:
             self.image_combo.clear()
             for cfg in self._draft:
-                if cfg.purpose == "image":
-                    self.image_combo.addItem("图片生成使用：" + cfg.model, cfg.name)
-            selected = self.image_combo.findData(self._image_provider)
+                self.image_combo.addItem("图片生成使用：" + cfg.model, cfg.name)
+            selected = self.image_combo.findData(self.image_provider())
             self.image_combo.setCurrentIndex(max(0, selected))
-            self.image_combo.setVisible(self.image_combo.count() > 1)
+            self.image_combo.setVisible(self.image_combo.count() > 1
+                                        and self.image_defaults.get("backend") != "comfyui")
         finally:
             self.image_combo.blockSignals(False)
 
@@ -397,8 +416,23 @@ class ModelsPage:
             self._refresh_image_combo()
 
     def image_provider(self):
-        images = [cfg.name for cfg in self._draft if cfg.purpose == "image"]
-        return self._image_provider if self._image_provider in images else next(iter(images), None)
+        names = {cfg.name for cfg in self._draft}
+        if self._image_provider in names:
+            return self._image_provider
+        # Preserve an old image default until the first explicit model edit.
+        legacy = next((cfg.name for cfg in self._draft if cfg.purpose == "image"), None)
+        return legacy or (self._draft[0].name if self._draft else None)
+
+    def _save_image_backend(self, values):
+        previous = deepcopy(self.image_defaults)
+        generation = self._generation
+        self.image_defaults.update(deepcopy(values))
+        if self._notify() is False:
+            if self._generation == generation:
+                self.image_defaults = previous
+            return False
+        self._refresh_image_combo()
+        return True
 
     def _use(self, index: int) -> None:
         if index == self.active_combo.currentIndex():
@@ -480,9 +514,9 @@ class ModelsPage:
         start = min(indices) if indices else len(self._draft)
         self._draft = [cfg for i, cfg in enumerate(self._draft) if i not in indices]
         self._draft[start:start] = entries
-        if not any(cfg.purpose == "chat" for cfg in self._draft):
+        if not self._draft:
             self._draft = previous
-            self._editor._status.setText("至少要保留一个聊天模型。")
+            self._editor._status.setText("至少要保留一个模型。")
             return False
         if indices and selected_name in {previous[i].name for i in indices}:
             if selected_name not in {cfg.name for cfg in entries}:
@@ -522,8 +556,8 @@ class ModelsPage:
         provider = self._draft[index]
         group = provider.connection_id or provider.name
         indices = [i for i, cfg in enumerate(self._draft) if (cfg.connection_id or cfg.name) == group]
-        if not any(cfg.purpose == "chat" for i, cfg in enumerate(self._draft) if i not in indices):
-            self._status_hint("至少要保留一个聊天模型")
+        if len(indices) == len(self._draft):
+            self._status_hint("至少要保留一个模型")
             return
         if self._close_editor() is False:
             return
@@ -568,7 +602,7 @@ class ModelsPage:
 
     def providers_changed(self) -> bool:
         """按"将要落盘的内容"比较，而不是按对象身份——避免顺序相同却判成改动。"""
-        return self._image_provider != self._original_image_provider or [provider_mapping(item) for item in self._original] != [
+        return self.image_defaults != self._original_image_defaults or self._image_provider != self._original_image_provider or [provider_mapping(item) for item in self._original] != [
             provider_mapping(item) for item in self._draft
         ]
 
@@ -577,6 +611,7 @@ class ModelsPage:
         self._original = [_as_provider_config(item) for item in self._draft]
         self._source_version = config_version(self._config_path)
         self._original_image_provider = self._image_provider
+        self._original_image_defaults = deepcopy(self.image_defaults)
 
     def replace_from_disk(self, providers: list[ProviderConfig], index: int, path: Path) -> None:
         """Discard a stale settings draft after another writer changed the file."""
@@ -596,6 +631,10 @@ class ModelsPage:
         raw = read_mapping(path).get("image_generation", {})
         self._image_provider = raw.get("provider") if isinstance(raw, dict) else None
         self._image_provider = self._renamed_images.get(self._image_provider, self._image_provider)
+        self.image_defaults = {key: value for key, value in raw.items()
+                               if key in {"size", "quality", "timeout", "backend", "comfyui"}} if isinstance(raw, dict) else {}
+        self._original_image_defaults = deepcopy(self.image_defaults)
+        self.comfyui_settings.set_configuration(self.image_defaults)
         self._original_image_provider = self._image_provider
         self._original = list(self._draft)
         self._open_config_button.setText(self._config_action_text())

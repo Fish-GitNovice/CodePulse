@@ -1,4 +1,4 @@
-"""Provider cards' inline editor, sharing validation and advanced model options."""
+"""Provider cards' inline editor with automatic model metadata resolution."""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -9,18 +9,18 @@ from urllib.parse import urlsplit
 from PySide6.QtCore import QPointF, QThread, Qt, QTimer, Signal
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
-    QApplication, QBoxLayout, QButtonGroup, QCheckBox, QComboBox,
-    QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-    QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
+    QApplication, QBoxLayout, QButtonGroup, QComboBox,
+    QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+    QSizePolicy, QVBoxLayout, QWidget,
 )
 from shiboken6 import isValid
 
 from . import desktop_theme as theme
 from .config import ConfigError, ProviderConfig, _expand_api_key, _expand_env_refs
-from .desktop_models import CAPABILITY_LABELS, ProbeThread, PROTOCOL_CHOICES
+from .desktop_models import ProbeThread, PROTOCOL_CHOICES
 from .desktop_ui import AnimatedComboBox, ui_font
 from .font_catalog import font_css
-from .provider_catalog import PROVIDERS, ordered_provider_keys, resolve_capabilities, resolve_provider, suggested_models
+from .provider_catalog import PROVIDERS, ordered_provider_keys, resolve_capabilities, resolve_model, resolve_provider, suggested_models
 from .reasoning import can_disable_thinking
 
 
@@ -117,8 +117,6 @@ class CatalogThread(QThread):
 class ProviderEditor:
     """Inline connection editor; completed edits publish without leaving the page."""
 
-    ADVANCED_FIELDS = ("context_window", "capabilities_explicit", "capabilities")
-
     def __init__(self, parent, *, existing, editing=(), credential=None, on_save, on_cancel):
         self.existing = existing
         self.entries = list(editing)
@@ -126,10 +124,8 @@ class ProviderEditor:
         self._preset_key = self.editing.provider if self.editing else ordered_provider_keys()[0]
         self._probe = None
         self._fetch_job = None
-        self._capability_boxes = {}
         self._on_save, self._on_cancel = on_save, on_cancel
         self._selected_models = [cfg.model for cfg in self.entries]
-        self._model_purposes = {cfg.model: cfg.purpose for cfg in self.entries}
         self._connection_drafts = {}
         # Live catalogue fetched for the current connection. Built-in suggestions
         # still come from provider_catalog; this only records what /models returned.
@@ -152,7 +148,6 @@ class ProviderEditor:
         if credential is not None:
             self._api_key.setText(credential)
         self._ready = True
-        self._baseline_advanced = self._advanced_values()
         self._remember_connection()
         self._update_save()
 
@@ -249,6 +244,7 @@ class ProviderEditor:
         add = QHBoxLayout()
         self._model = AnimatedComboBox()
         self._model.setObjectName("modelId")
+        self._model.setProperty("modelCatalogue", True)
         self._model.setEditable(True)
         # 行内补全（QCompleter，前缀匹配）会和弹层里的实时过滤打架：输一个 `q`
         # 它就把整串模型名补上并选中后半截，过滤词立刻变成完整模型名。
@@ -258,24 +254,14 @@ class ProviderEditor:
         self._model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self._model.setMinimumWidth(0)
         self._model.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self._model.lineEdit().setPlaceholderText("选择或输入模型 ID")
+        self._model.lineEdit().setPlaceholderText("搜索模型名称，或输入模型 ID")
+        self._model.lineEdit().setClearButtonEnabled(True)
+        self._model.lineEdit().textEdited.connect(self._open_model_search)
         self._model.lineEdit().returnPressed.connect(self._add_model)
         add.addWidget(self._model, 1)
-        self._model_purpose = AnimatedComboBox()
-        self._model_purpose.setObjectName("modelPurpose")
-        self._model_purpose.addItem("聊天", "chat")
-        self._model_purpose.addItem("图片生成", "image")
-        self._model_purpose.setToolTip("选择模型用途；图片输入能力可在更多设置中调整")
-        add.addWidget(self._model_purpose)
         add.addWidget(action("＋ 添加模型", self._add_model))
         layout.addLayout(add)
 
-        self._advanced_toggle = action("更多设置", self._toggle_advanced)
-        self._advanced_toggle.setObjectName('providerDisclosure')
-        layout.addWidget(self._advanced_toggle, alignment=Qt.AlignmentFlag.AlignLeft)
-        self._advanced = self._build_advanced()
-        self._advanced.hide()
-        layout.addWidget(self._advanced)
         self._status = FeedbackLabel()
         self._status.setObjectName("providerEditorStatus")
         layout.addWidget(self._status)
@@ -287,18 +273,7 @@ class ProviderEditor:
             field.textChanged.connect(self._invalidate_catalog)
         self._protocol.currentIndexChanged.connect(self._invalidate_catalog)
         self._api_key.textChanged.connect(self._credential_hint)
-        self._model.currentTextChanged.connect(self._sync_capability_boxes)
-        self._protocol.currentIndexChanged.connect(self._sync_capability_boxes)
         self._protocol.currentIndexChanged.connect(lambda *_: self._queue_save())
-        for control in (self._context_window,):
-            control.setKeyboardTracking(False)
-            control.valueChanged.connect(lambda *_: self._queue_save())
-            control.editingFinished.connect(self.flush_pending)
-        for box in (self._auto_capabilities, *self._capability_boxes.values()):
-            if box in self._capability_boxes.values():
-                box.toggled.connect(lambda *_: self._queue_save() if not self._auto_capabilities.isChecked() else None)
-            else:
-                box.toggled.connect(lambda *_: self._queue_save())
 
     def _field(self, layout, title, control, hint=""):
         group = QWidget()
@@ -314,49 +289,12 @@ class ProviderEditor:
         layout.addWidget(group)
         return group
 
-    def _build_advanced(self):
-        container = QWidget()
-        layout = QVBoxLayout(container)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(14)
-        layout.addWidget(self._base_group)
-        form = QFormLayout()
-        form.setContentsMargins(0, 0, 0, 0)
-        form.setVerticalSpacing(12)
-        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
-        layout.addLayout(form)
-        self._context_window = QSpinBox()
-        self._context_window.setRange(0, 10_000_000)
-        self._context_window.setSingleStep(1000)
-        self._context_window.setSpecialValueText('自动识别')
-        self._context_window.setObjectName('modelContextWindow')
-        self._context_window.setToolTip('自定义模型未能自动识别时，填写服务商公布的上下文窗口大小。')
-        form.addRow('上下文窗口', self._context_window)
-        self._auto_capabilities = QCheckBox('自动判断模型能力')
-        self._auto_capabilities.setChecked(True)
-        self._auto_capabilities.toggled.connect(self._sync_capability_boxes)
-        layout.addWidget(self._auto_capabilities)
-        capabilities = QWidget()
-        grid = QGridLayout(capabilities)
-        grid.setContentsMargins(0, 0, 0, 0)
-        for index, (name, title) in enumerate(CAPABILITY_LABELS):
-            box = QCheckBox(title)
-            box.setEnabled(False)
-            self._capability_boxes[name] = box
-            grid.addWidget(box, index // 3, index % 3)
-        layout.addWidget(capabilities)
-        return container
-
     def _load(self):
         editing = self.editing
         if editing:
             self._id.setText(editing.connection_id or editing.name)
             self._display_name.setText(editing.display_name)
             self._api_key.setText(editing.api_key)
-            self._context_window.setValue(editing.context_window or 0)
-            self._auto_capabilities.setChecked(not editing.capabilities_explicit)
-            for name, box in self._capability_boxes.items():
-                box.setChecked(name in editing.capabilities)
         self._mode.button(0 if self._preset_key else 1).setChecked(True)
         self._preset.blockSignals(True)
         self._preset.setCurrentIndex(max(0, self._preset.findData(self._preset_key)))
@@ -397,7 +335,6 @@ class ProviderEditor:
             identity=self._id.text(), display=self._display_name.text(), key=self._api_key.text(),
             url=self._base_url.text(), protocol=self._protocol.currentData(),
             models=list(self._selected_models), pending=self._model.currentText(),
-            purposes=dict(self._model_purposes),
             choices=[self._model.itemText(i) for i in range(self._model.count())],
             catalog=sorted(self._catalog_models), catalog_unavailable=self._catalog_unavailable)
 
@@ -410,14 +347,12 @@ class ProviderEditor:
             self._base_url.setText(draft['url'])
             self._protocol.setCurrentIndex(max(0, self._protocol.findData(draft['protocol'])))
             self._selected_models = list(draft['models'])
-            self._model_purposes = dict(draft.get('purposes', {}))
             self._catalog_models = set(draft.get('catalog', ()))
             self._catalog_unavailable = bool(draft.get('catalog_unavailable', False))
             self._model.clear()
             self._model.addItems(draft['choices'])
             self._model.setCurrentText(draft['pending'])
             self._render_models()
-            self._sync_capability_boxes()
         self._status.clear()
         self._credential_hint()
         self._update_save()
@@ -429,15 +364,9 @@ class ProviderEditor:
         self._id_group.setVisible(custom)
         self._name_group.setVisible(custom)
         self._protocol_group.setVisible(custom)
-        # Keep custom API address near ID/name, presets place it in the fold.
-        if custom:
-            self.panel.layout().insertWidget(self.panel.layout().indexOf(self._name_group)+1, self._base_group)
-        else:
-            self._advanced.layout().insertWidget(0, self._base_group)
         self._base_group.show()
         if reset:
             self._selected_models = []
-            self._model_purposes = {}
             self._api_key.clear()
             self._id.clear()
             self._display_name.setText(preset.label if preset else '')
@@ -454,13 +383,7 @@ class ProviderEditor:
             f"留空使用环境变量 {preset.api_key_env}" if preset and preset.api_key_required else
             "本地服务可留空" if preset else "输入 API 密钥或 ${环境变量名}")
         self._credential_hint()
-        self._sync_capability_boxes()
         self._update_save()
-
-    def _toggle_advanced(self):
-        shown = self._advanced.isHidden()
-        self._advanced.setVisible(shown)
-        self._advanced_toggle.setText("收起更多设置" if shown else "更多设置")
 
     def _read_api_key(self):
         typed = self._api_key.text().strip()
@@ -526,6 +449,10 @@ class ProviderEditor:
         known.update(self._saved_models)
         return known
 
+    def _open_model_search(self, text):
+        if text.strip() and self._model.count() and self._model._choice_popup is None:
+            self._model.showPopup()
+
     def _add_model(self):
         model = self._model.currentText().strip()
         if not model:
@@ -535,12 +462,11 @@ class ProviderEditor:
             self._status.setText("该模型已在目录中。")
             return
         known = self._known_models()
-        if known and model not in known and self._model_purpose.currentData() != "image":
+        if known and model not in known:
             self._status.setText(
                 f"模型“{model}”不在可用列表中，请从候选中选择，或点「获取可用模型」刷新目录。")
             return
         self._selected_models.append(model)
-        self._model_purposes[model] = self._model_purpose.currentData()
         self._empty_removal = False
         self._status.clear()
         self._model.setCurrentIndex(-1)
@@ -554,7 +480,6 @@ class ProviderEditor:
             self._status.setText("至少要保留一个模型。")
             return
         self._selected_models.remove(model)
-        self._model_purposes.pop(model, None)
         self._empty_removal = not self._selected_models
         self._render_models()
         if self._selected_models or self._last_saved:
@@ -576,28 +501,14 @@ class ProviderEditor:
             box = QHBoxLayout(row)
             box.setContentsMargins(10, 4, 8, 4)
             box.addWidget(note(model, muted=False), 1)
-            purpose = AnimatedComboBox()
-            purpose.setObjectName("providerModelPurpose")
-            purpose.addItem("聊天", "chat")
-            purpose.addItem("图片生成", "image")
-            purpose.setCurrentIndex(1 if self._model_purposes.get(model) == "image" else 0)
-            purpose.currentIndexChanged.connect(
-                lambda index, value=model: self._change_model_purpose(value, "image" if index == 1 else "chat"))
-            box.addWidget(purpose)
             # Test each model with its own configuration.
             test = action("测试", lambda _checked=False, value=model: self._probe_model(value))
             test.setObjectName("providerModelTest")
-            test.setVisible(self._model_purposes.get(model, "chat") == "chat")
             box.addWidget(test)
             remove = action("移除", lambda _checked=False, value=model: self._remove_model(value))
             box.addWidget(remove)
             self._models_layout.addWidget(row)
         self._update_save()
-
-    def _change_model_purpose(self, model, purpose):
-        self._model_purposes[model] = purpose
-        self._render_models()
-        self._accept()
 
     def _update_save(self, *_):
         if not self._ready:
@@ -619,10 +530,6 @@ class ProviderEditor:
         if self._pending_save:
             return self._accept()
         return True
-
-    def _advanced_values(self):
-        return (self._context_window.value(), self._auto_capabilities.isChecked(),
-                tuple(box.isChecked() for box in self._capability_boxes.values()))
 
     def _validate_endpoint(self):
         url = self._base_url.text().strip()
@@ -649,20 +556,6 @@ class ProviderEditor:
             index += 1
         return f"{base}-{index}"
 
-    def _sync_capability_boxes(self) -> None:
-        auto = self._auto_capabilities.isChecked()
-        for box in self._capability_boxes.values():
-            box.setEnabled(not auto)
-        if auto:
-            # 自动模式下把推断结果**显示**出来，用户能看到"系统认为这个模型支持什么"。
-            inferred = resolve_capabilities(
-                self._current_protocol(),
-                provider=self._preset_key,
-                model=self._model.currentText().strip() or next(iter(self._selected_models), ''),
-            )
-            for name, box in self._capability_boxes.items():
-                box.setChecked(name in inferred)
-
     def _collect_model(self) -> ProviderConfig:
         """把表单读成一个 :class:`ProviderConfig`（尚未落盘）。
 
@@ -688,14 +581,9 @@ class ProviderEditor:
             name = self.editing.name
         else:
             name = self._unique_name(preset.key if preset is not None else model)
-        context_window = self._context_window.value() or None
         previous = self.editing
-        explicit_caps = not self._auto_capabilities.isChecked()
-        capabilities = (
-            frozenset(name for name, box in self._capability_boxes.items() if box.isChecked())
-            if explicit_caps
-            else resolve_capabilities(protocol, provider=self._preset_key, model=model)
-        )
+        model_preset = resolve_model(self._preset_key, model)
+        capabilities = resolve_capabilities(protocol, provider=self._preset_key, model=model)
         return ProviderConfig(
             name=name,
             protocol=protocol,  # type: ignore[arg-type]
@@ -704,12 +592,11 @@ class ProviderEditor:
             base_url=base_url,
             thinking=previous.thinking if previous else None,
             max_output_tokens=previous.max_output_tokens if previous else 4096,
-            context_window=context_window,
+            context_window=model_preset.context_window if model_preset else None,
             provider=self._preset_key,
             capabilities=capabilities,
             temperature=previous.temperature if previous else None,
             timeout=previous.timeout if previous else None,
-            capabilities_explicit=explicit_caps,
         )
 
     def collect(self):
@@ -743,12 +630,6 @@ class ProviderEditor:
         taken = {item.name for item in others}
         originals = {item.model: item for item in self.entries}
         label = self._display_name.text().strip() or (preset.label if preset else connection_id)
-        now, before = self._advanced_values(), self._baseline_advanced
-        advanced_changes = set()
-        if now[0] != before[0]:
-            advanced_changes.add('context_window')
-        if now[1:] != before[1:]:
-            advanced_changes.update(('capabilities_explicit', 'capabilities'))
         result = []
         for index, model in enumerate(self._selected_models):
             original = originals.get(model)
@@ -762,14 +643,15 @@ class ProviderEditor:
             taken.add(name)
             changes = dict(name=name, model=model, protocol=config.protocol, api_key=config.api_key,
                            base_url=config.base_url, provider=config.provider,
-                           connection_id=connection_id, display_name=label,
-                           purpose=self._model_purposes.get(model, "chat"))
-            if changes['purpose'] == "image" and config.protocol == "anthropic":
-                raise ConfigError("图片生成模型需要添加到兼容图片生成接口的提供商。")
-            if original is None or advanced_changes:
+                           connection_id=connection_id, display_name=label)
+            if original is None:
+                # New models resolve their own metadata instead of inheriting
+                # the first model's explicit YAML overrides.
                 adjusted = config.for_model(model)
-                fields = self.ADVANCED_FIELDS if original is None else advanced_changes
-                changes.update({field: getattr(adjusted, field) for field in fields})
+                model_preset = resolve_model(config.provider, model)
+                changes.update(context_window=model_preset.context_window if model_preset else None,
+                               capabilities_explicit=False,
+                               capabilities=adjusted.capabilities)
             elif original.protocol != config.protocol or original.provider != config.provider:
                 changes['capabilities'] = config.for_model(model).capabilities
             updated = replace(cfg, **changes)
@@ -897,6 +779,5 @@ class ProviderEditor:
         if result:
             self.entries = list(result)
             self.editing = result[0]
-        self._baseline_advanced = self._advanced_values()
         self._status.clear()
         return True

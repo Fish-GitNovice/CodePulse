@@ -3,7 +3,7 @@ import subprocess
 import threading
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QTextCursor
+from PySide6.QtGui import QPalette, QTextCursor
 from PySide6.QtTest import QTest
 
 from codepulse.desktop_workspace_git import working_tree_changes
@@ -85,7 +85,7 @@ def test_workbench_reads_git_changes_and_attaches_diff_without_sending(window):
     path.write_text('value = 20\n', encoding='utf-8')
     workspace = window.file_workspace
     workspace.set_open(True)
-    workspace._tab_changed(0)
+    workspace.show_changes()
     workspace.change_source.setCurrentIndex(1)
     wait_until(lambda: any(row[0] == 'main.py' for row in workspace.change_rows))
     assert 'Git 工作区' in workspace.changes_caption.text()
@@ -93,6 +93,7 @@ def test_workbench_reads_git_changes_and_attaches_diff_without_sending(window):
     assert any('+value = 20' in content for content in window._attached_files.values())
     assert not window.busy
     assert not window.conversation.history
+    workspace.change_list.setCurrentRow(0)
     workspace.open_changed.click()
     wait_until(lambda: workspace._preview_kind == 'text')
     assert workspace.active_path == path
@@ -104,7 +105,7 @@ def test_change_view_saves_patch_and_double_click_opens_the_file(window, monkeyp
     path.write_text('value = 24\n', encoding='utf-8')
     workspace = window.file_workspace
     workspace.set_open(True)
-    workspace._tab_changed(0)
+    workspace.show_changes()
     workspace.change_source.setCurrentIndex(1)
     wait_until(lambda: any(row[0] == 'main.py' for row in workspace.change_rows))
     target = window.project / 'changes.patch'
@@ -137,45 +138,73 @@ def test_markdown_preview_find_and_selection_join_the_conversation(window):
     assert 'notes.md' in key
 
 
-def test_home_entries_open_existing_project_files(window):
+def test_home_actions_are_centered_rows_with_real_targets(window, qapp):
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    qapp.processEvents()
+    assert workspace.pages.currentWidget() is workspace.home
+    home = workspace.home
+    assert [row.text() for row in home.actions] == ['打开浏览器', '查看工作空间', '查看变更', '打开终端']
+    # 一列固定宽度、水平居中，行高 46，上下留白对称。
+    assert home.block.width() == home.WIDTH
+    assert abs(home.block.x() + home.block.width() / 2 - home.width() / 2) <= 1
+    assert all(row.height() == 46 for row in home.actions)
+    home.actions[2].click()
+    assert workspace.pages.currentWidget() is workspace.changes_page
+
+
+def test_file_tree_drops_the_accent_focus_ring(window, qapp):
+    """选中行外面的焦点框会被圆角选中底盖掉直边，只剩四个角的蓝括号。"""
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    qapp.processEvents()
+    for view in (workspace.tree, workspace.results):
+        assert view.palette().color(QPalette.ColorRole.Highlight).alpha() == 0
+
+
+def test_new_tab_and_file_preview_have_no_directory_sidebar(window, qapp):
     path = window.project / 'README.md'
     path.write_text('# 项目说明\n', encoding='utf-8')
+    window.resize(1560, 900)
     workspace = window.file_workspace
+    workspace.explorer_enabled = True
     workspace.set_open(True)
+    qapp.processEvents()
     assert workspace.pages.currentWidget() is workspace.home
-    button = workspace.home.entries.itemAt(0).widget()
-    assert button.text() == 'README.md'
-    button.click()
+    assert not workspace.explorer.isVisible()
+    workspace.open_file(path)
     wait_until(lambda: workspace._preview_kind == 'text')
-    assert workspace.active_path == path
+    assert workspace.explorer.isHidden()
+    assert workspace.tabs.currentIndex() == 1
+    workspace.tabs.setCurrentIndex(0)
+    qapp.processEvents()
+    assert not workspace.explorer.isVisible()
 
 
-def test_review_list_moves_to_sidebar_and_returns_in_compact_panel(window, qapp):
+def test_review_sidebar_filters_files_and_keeps_details_when_resized(window, qapp):
     path = init_repo(window.project)
     path.write_text('value = 42\n', encoding='utf-8')
     workspace = window.file_workspace
     window.resize(1920, 900)
-    workspace.explorer_enabled = True
     workspace.set_open(True)
     workspace.show_changes()
-    workspace.change_source.setCurrentIndex(1)
-    qapp.processEvents()
     wait_until(lambda: workspace.change_rows)
-    assert workspace.file_views.currentWidget() is workspace.change_list
-    workspace.search.setText('missing-file')
+    assert workspace.change_list.parentWidget() is workspace.change_sidebar
+    assert workspace.change_splitter.orientation() == Qt.Orientation.Horizontal
+    workspace.change_filter.setText('missing-file')
     assert workspace.change_list.item(0).isHidden()
-    workspace.search.clear()
+    workspace.change_filter.clear()
     assert not workspace.change_list.item(0).isHidden()
-    # Resize the owning window: QSplitter controls the child's geometry and
-    # may immediately undo a direct resize of the workspace widget.
+    workspace.change_list.setCurrentRow(0)
+    original = workspace.diff.toPlainText()
     window.resize(1000, 900)
     qapp.processEvents()
-    assert workspace.width() < 520
-    assert workspace.file_views.indexOf(workspace.change_list) < 0
-    assert workspace._change_layout.indexOf(workspace.change_list) >= 0
+    assert workspace.change_splitter.orientation() == Qt.Orientation.Vertical
+    assert workspace.diff.toPlainText() == original
+    assert workspace.change_list.isVisible() and workspace.diff.isVisible()
 
 
-def test_collapsing_directory_keeps_change_review_and_can_restore_it(window, qapp):
+def test_change_selection_survives_refresh_and_directory_preference(window, qapp):
     path = init_repo(window.project)
     path.write_text('value = 42\n', encoding='utf-8')
     window.resize(1920, 900)
@@ -183,19 +212,15 @@ def test_collapsing_directory_keeps_change_review_and_can_restore_it(window, qap
     workspace.explorer_enabled = True
     workspace.set_open(True)
     workspace.show_changes()
-    workspace.change_source.setCurrentIndex(1)
     wait_until(lambda: workspace.change_rows)
-    original_diff = workspace.diff.toPlainText()
-    QTest.mouseClick(workspace.project_mark, Qt.MouseButton.LeftButton)
-    qapp.processEvents()
-    assert workspace.explorer.isHidden() and workspace.pages.currentWidget() is workspace.changes_page
-    assert workspace._change_layout.indexOf(workspace.change_list) >= 0
-    assert workspace.diff.toPlainText() == original_diff
-    QTest.mouseClick(workspace.explorer_button, Qt.MouseButton.LeftButton)
-    qapp.processEvents()
-    assert workspace.file_views.currentWidget() is workspace.change_list
-    assert workspace.change_source.currentIndex() == 1
-    assert workspace.diff.toPlainText() == original_diff
+    workspace.change_list.setCurrentRow(0)
+    (window.project / 'a-before.py').write_text('new = True\n', encoding='utf-8')
+    workspace.refresh()
+    wait_until(lambda: any(row[0] == 'a-before.py' for row in workspace.change_rows))
+    assert workspace.change_list.currentItem().text() == 'main.py'
+    assert '+value = 42' in workspace.diff.toPlainText()
+    assert workspace.explorer.isHidden()
+    assert workspace.change_list.isVisible()
 
 
 def test_compact_change_row_click_shows_diff_and_keeps_selected_source(window, qapp):
@@ -205,17 +230,12 @@ def test_compact_change_row_click_shows_diff_and_keeps_selected_source(window, q
     workspace = window.file_workspace
     workspace.set_open(True)
     workspace.show_changes()
-    workspace.change_source.setCurrentIndex(1)
     wait_until(lambda: workspace.change_rows)
-    QTest.mouseClick(workspace.explorer_button, Qt.MouseButton.LeftButton)
-    qapp.processEvents()
-    assert workspace.file_views.currentWidget() is workspace.change_list
-    assert workspace.explorer.isVisible() and workspace.viewer.isHidden()
+    assert workspace.change_detail.currentWidget() is workspace.change_prompt
     item = workspace.change_list.item(0)
     QTest.mouseClick(workspace.change_list.viewport(), Qt.MouseButton.LeftButton,
                      pos=workspace.change_list.visualItemRect(item).center())
     qapp.processEvents()
-    assert workspace.explorer.isHidden() and workspace.viewer.isVisible()
     assert workspace.pages.currentWidget() is workspace.changes_page
     assert '+value = 42' in workspace.diff.toPlainText()
     assert workspace.change_source.currentIndex() == 1

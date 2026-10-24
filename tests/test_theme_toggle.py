@@ -1,6 +1,7 @@
 """One persistent theme action and a reveal of the actual updated window."""
 from dataclasses import replace
 import math
+import time
 from time import perf_counter
 
 import pytest
@@ -12,6 +13,7 @@ from codepulse import desktop_panels, desktop_theme as theme
 from codepulse.desktop_settings_widgets import FontSizeChoice
 from codepulse.desktop_theme_transition import ThemeReveal, ThemeToggleButton, toggle_theme
 from codepulse.desktop_chat import ChatMessage
+from codepulse.agent import Phase, ToolEvent
 from test_desktop_redesign import app, window, settle
 
 
@@ -109,6 +111,100 @@ def test_animation_reuses_cached_frames_without_recapturing_window(window, app, 
         reveal.animation.setCurrentTime(index * reveal.animation.duration() // 8)
         app.processEvents()
     reveal.finish()
+
+
+@pytest.mark.parametrize('initial', ['light', 'dark'])
+@pytest.mark.parametrize('phase', ['requesting', 'reasoning', 'tool'])
+def test_running_turn_switches_without_covering_live_animation(window, app, monkeypatch, initial, phase):
+    window._apply_settings(replace(window.preferences, theme=initial), changed_fields={'theme'})
+    window._set_chat_mode(True)
+    page = window.transcript
+    row = page.start_message('assistant')
+    window.busy = True
+    page.set_busy(True)
+    page.start_activity(time.monotonic())
+    activity = row.activity
+    if phase == 'reasoning':
+        row.stream.thinking('Keep checking the source. ' * 20)
+        row.stream.flush()
+        window._turn_stage = '正在思考'
+    elif phase == 'tool':
+        row.stream.tool(ToolEvent('image', 'generate_image', {'path': 'test.png'}, Phase.START), immediate=True)
+        window._turn_stage = '正在执行工具'
+    else:
+        activity.begin_waiting(1)
+        window._turn_stage = '等待模型响应'
+    settle(window)
+    label = activity.phase_label
+    assert activity.running and label._shimmer and label._timer.isActive()
+    clock = label._started
+    ticks = []
+    label._timer.timeout.connect(lambda: ticks.append(time.monotonic()))
+
+    def unexpected_capture(*args):
+        pytest.fail('An active turn must never be covered by a static window snapshot.')
+
+    monkeypatch.setattr(window, 'grab', unexpected_capture)
+    window.theme_toggle.click()
+    assert getattr(window, '_theme_reveal', None) is None
+    assert not any(item.isVisible() for item in window.findChildren(ThemeReveal))
+    assert theme.current() == ('dark' if initial == 'light' else 'light')
+    assert window.preferences.theme == window._settings.value('preferences/theme') == theme.current()
+    assert activity.running and label._shimmer and label._timer.isActive()
+    assert label._started == clock, 'Changing colors must not restart the animation clock.'
+    phase_before = window.topbar._busy_phase
+    QTest.qWait(120)
+    assert len(ticks) >= 3
+    assert window.topbar._timer.isActive() and window.topbar._busy_phase != phase_before
+    row.stream.thinking('A thought arriving after the theme change.')
+    row.stream.flush()
+    assert 'A thought arriving after the theme change.' in activity._reasoning
+    assert window.busy and page.busy
+
+
+@pytest.mark.parametrize('initial', ['light', 'dark'])
+def test_text_reveal_keeps_advancing_across_theme_switch(window, app, monkeypatch, initial):
+    window._apply_settings(replace(window.preferences, theme=initial), changed_fields={'theme'})
+    window._set_chat_mode(True)
+    row = window.transcript.start_message('assistant')
+    window.busy = True
+    window.transcript.set_busy(True)
+    window.transcript.start_activity(time.monotonic())
+    window._turn_stage = '正在回复'
+    text = 'A reply continues while the theme changes. ' * 80
+    row.stream.text(text)
+    row.stream.flush(animate=True)
+    before = row.body.toPlainText()
+    assert row.stream.pending() and 0 < len(before) < len(text)
+    monkeypatch.setattr(window, 'grab', lambda: pytest.fail('Streaming text must remain live.'))
+    window.theme_toggle.click()
+    assert getattr(window, '_theme_reveal', None) is None
+    assert row.stream.pending() and row.stream.timer.isActive()
+    QTest.qWait(120)
+    after = row.body.toPlainText()
+    assert len(after) > len(before) and text.startswith(after)
+    assert not row.stream.adapter.stopped and window.busy
+
+
+def test_starting_a_turn_during_idle_reveal_exposes_live_ui_immediately(window, app):
+    window.theme_toggle.click()
+    reveal = window._theme_reveal
+    assert reveal is not None
+    reveal.animation.pause()
+    window.busy = True
+    assert window._theme_reveal is None
+    assert not reveal.isVisible()
+    assert reveal.snapshot.isNull() and reveal.target_snapshot.isNull()
+
+
+def test_transcript_activity_also_prevents_static_reveal(window, app, monkeypatch):
+    window._set_chat_mode(True)
+    window.transcript.start_message('assistant')
+    window.transcript.start_activity(time.monotonic())
+    assert not window.busy and window.transcript.activity().running
+    monkeypatch.setattr(window, 'grab', lambda: pytest.fail('A running activity must stay live.'))
+    assert toggle_theme(window)
+    assert getattr(window, '_theme_reveal', None) is None
 
 
 def test_failed_save_and_resize_remove_overlay_without_stranding_input(window, app, monkeypatch):

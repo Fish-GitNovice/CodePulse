@@ -229,7 +229,6 @@ def test_process_precedes_answer_without_owning_its_content(make_message, qapp, 
     activity.activities_toggle.click()
     settle_layout(qapp)
     assert next(iter(activity._thought_rows.values())).isVisible()
-    assert activity.reasoning_label.isHidden()
     assert bounds(activity, message).bottom() < bounds(message.body, message).top()
     assert bounds(message.body, message).bottom() < bounds(message.footer_slot, message).top()
 
@@ -308,7 +307,9 @@ def test_completion_disclosure_reports_actual_outcome(make_message, qapp, ending
     thought = next(iter(activity._thought_rows.values()))
     assert thought.isVisible() and activity.summary_toggle.expanded
     assert thought.toggle.text() == '深度思考'
-    assert thought.browser is None
+    # 流式期间就地展开，完成后保持展开——不再有顶部聚合的「思考过程」总块。
+    assert thought.browser is not None and thought.browser.isVisible()
+    assert '已有的思考记录。' in thought.browser.toPlainText()
     assert '保留已生成的正文' in message.body.toPlainText()
 
 
@@ -330,7 +331,8 @@ def test_long_completed_process_opens_at_header_without_bottom_jump(qapp):
         QTest.mouseClick(activity.activities_toggle, Qt.MouseButton.LeftButton,
                          pos=activity.activities_toggle.interactive_rect().center())
         thought = next(iter(activity._thought_rows.values()))
-        thought.toggle.click()
+        # 流式期间就已展开，完成后不再折叠：长思考整段摊开在它发生的位置。
+        assert thought.toggle.isChecked()
         settle_layout(qapp)
         assert not view.follow_bottom and activity.process_content.isVisible()
         assert abs(activity.header.mapTo(view.viewport(), QPoint()).y()-before) <= 1

@@ -67,6 +67,40 @@ def test_in_place_effort_menu_selects_max_and_updates_the_combined_entry(client,
     assert client.providers[0].params == {}
 
 
+@pytest.mark.parametrize('width', [85, 320])
+def test_narrow_picker_keeps_the_model_name_visible(app, monkeypatch, width):
+    from codepulse import desktop_model_picker as picker
+    from codepulse.glass.controls import GlassSelector
+    selector = picker.ModelReasoningSelector()
+    selector.addItem('qwen3.8-max-0902', 'qwen')
+    effort = GlassSelector('effort')
+    effort.addItem('Extra High', 'xhigh')
+    selector.bind_reasoning(effort)
+    selector.setFixedSize(width, 32)
+    selector.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    drawn = []
+
+    class RecordingPainter(QPainter):
+        def drawText(self, *args):
+            if len(args) == 3:
+                drawn.append(args[2])
+            return super().drawText(*args)
+
+    monkeypatch.setattr(picker, 'QPainter', RecordingPainter)
+    try:
+        selector.show()
+        selector.grab()
+        assert any(text.startswith('qw') for text in drawn)
+        assert ('Extra High' in drawn) == (width == 320)
+        assert selector.level_text() == 'Extra High'
+        assert 'Extra High' in selector.accessibleName()
+    finally:
+        selector.close()
+        selector.deleteLater()
+        effort.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
 def test_model_choice_page_switches_model_and_uses_its_supported_effort_levels(client):
     client.reasoning_menu.setCurrentIndex(2)
     client.provider_menu.showPopup()

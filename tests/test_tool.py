@@ -1,11 +1,13 @@
 """工具的真实磁盘、子进程、超时和参数边界验证。"""
 import asyncio
 import json
+import re
 import subprocess
 import sys
 
 import pytest
 
+from codepulse.llm.tools import preview_tool_arguments
 from codepulse.tool import BaseTool, Registry, Result, new_default_registry
 from codepulse.tool.search import matches
 
@@ -66,6 +68,59 @@ def test_read_limits_binary_missing_and_directory(tmp_path):
     assert run(registry, 'read', {'path': '.'}).is_error
 
 
+def test_read_defaults_to_a_small_page_but_allows_explicit_larger_ranges(tmp_path):
+    path = tmp_path / 'source.py'
+    path.write_text(''.join(f'line_{i}\n' for i in range(1, 2101)), encoding='utf-8')
+    registry = new_default_registry(tmp_path)
+    result = run(registry, 'read', {'path': path.name})
+    assert '   200\tline_200' in result.content and '\tline_201\n' not in result.content
+    assert 'offset=201，limit=200' in result.content
+    assert result.file_snapshot is None
+    result = run(registry, 'read', {'path': path.name, 'offset': 601, 'limit': 1500})
+    assert '   601\tline_601' in result.content and '  2100\tline_2100' in result.content
+    assert '[truncated]' not in result.content
+
+
+def test_read_output_budget_paginates_without_losing_or_repeating_lines(tmp_path):
+    from codepulse.tool.files import MAX_READ_OUTPUT_CHARS
+    source = [f'row_{i}: ' + '中文😀' * 180 for i in range(80)]
+    (tmp_path / 'source.txt').write_text('\n'.join(source), encoding='utf-8')
+    registry = new_default_registry(tmp_path)
+    offset, captured = 1, []
+    while True:
+        result = run(registry, 'read', {'path': 'source.txt', 'offset': offset, 'limit': 2000})
+        assert not result.is_error and len(result.content) <= MAX_READ_OUTPUT_CHARS
+        lines = [line for line in result.content.splitlines() if not line.startswith('[truncated]')]
+        captured.extend(line.split('\t', 1)[1] for line in lines)
+        match = re.search(r'下一页：offset=(\d+)', result.content)
+        if match is None:
+            break
+        next_offset = int(match[1])
+        assert next_offset == offset + len(lines)
+        offset = next_offset
+    assert captured == source
+
+
+def test_read_oversized_line_has_a_bounded_result_and_advancing_next_page(tmp_path):
+    from codepulse.tool.files import MAX_READ_OUTPUT_CHARS
+    (tmp_path / 'packed.js').write_text('first\n' + '😀' * 80000 + '\nlast\n', encoding='utf-8')
+    registry = new_default_registry(tmp_path)
+    result = run(registry, 'read', {'path': 'packed.js'})
+    assert not result.is_error and len(result.content) <= MAX_READ_OUTPUT_CHARS
+    assert '长行已截断' in result.content and 'offset=3' in result.content
+    assert result.file_snapshot is None
+    following = run(registry, 'read', {'path': 'packed.js', 'offset': 3})
+    assert following.content == '     3\tlast'
+
+
+def test_clipped_single_line_never_becomes_a_full_file_recovery_snapshot(tmp_path):
+    (tmp_path / 'packed.txt').write_text('x' * 12000, encoding='utf-8')
+    result = run(new_default_registry(tmp_path), 'read', {'path': 'packed.txt'})
+    assert not result.is_error and '[truncated]' in result.content
+    assert '长行已截断' in result.content and '下一页' not in result.content
+    assert result.file_snapshot is None
+
+
 def test_search_root_nested_filter_and_empty(tmp_path):
     (tmp_path / 'a.py').write_text('needle\nother\n', encoding='utf-8')
     (tmp_path / 'sub').mkdir()
@@ -82,6 +137,16 @@ def test_search_root_nested_filter_and_empty(tmp_path):
     assert not run(registry, 'search', {'pattern': 'absent'}).is_error
     assert run(registry, 'search', {'pattern': '['}).code == 'invalid_regex'
     assert run(registry, 'find', {'pattern': '*', 'path': 'missing'}).is_error
+
+
+def test_tool_argument_preview_tolerates_incomplete_json():
+    assert preview_tool_arguments('') == {}
+    assert preview_tool_arguments('{"path": "C:\\\\Users\\\\ad') == {'path': 'C:\\Users\\ad'}
+    assert preview_tool_arguments('{"path": "C:\\\\Users\\\\admin\\\\a.txt"}') == {'path': 'C:\\Users\\admin\\a.txt'}
+    assert preview_tool_arguments('{"query": "玉林 明日天气"') == {'query': '玉林 明日天气'}
+    assert preview_tool_arguments('{"command": "pytest -q"') == {'command': 'pytest -q'}
+    # 不在摘要字段里的长参数不进入每次界面更新。
+    assert preview_tool_arguments('{"content": "' + 'x' * 10000 + '", "path": "late.txt"') == {}
 
 
 def test_path_glob_segments():

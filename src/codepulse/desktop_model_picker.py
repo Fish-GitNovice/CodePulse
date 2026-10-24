@@ -63,6 +63,10 @@ class ModelReasoningSelector(GlassSelector):
             # 模型名和推理等级是一组内容：左右留白一致，箭头单独占右侧。
             # 旧版把模型名钉在 x=6、右侧留 32，短名字看起来整体偏左。
             text_width = max(1, self.width() - FLAT_SELECTOR_PAD * 2 - FLAT_SELECTOR_ARROW)
+            # Preserve an identifiable model name when the pane is narrow.
+            # The selected effort remains available in the popup and accessibility label.
+            if suffix and text_width-suffix_width-6 < min(64, metrics.horizontalAdvance(self.text())):
+                suffix, suffix_width = '', 0
             model_width = max(1, text_width - suffix_width - (6 if suffix else 0))
             model = elide(self.text(), font, model_width)
             left = FLAT_SELECTOR_PAD

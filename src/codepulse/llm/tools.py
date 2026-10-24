@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from copy import deepcopy
 from typing import Any
 
@@ -9,6 +10,85 @@ from jsonschema import validators
 from referencing import Registry as SchemaRegistry
 
 from . import ToolCallComplete
+
+# 与 desktop_tools.SUMMARY_KEYS 保持同一优先级；这里单独列一份是为了让
+# llm/ 不依赖界面模块。工具行只需要一个能代表调用的参数。
+_PREVIEW_KEYS = ("query", "command", "path", "file_path", "pattern", "city", "url", "name", "description")
+_PREVIEW_PATTERNS = tuple(
+    (key, re.compile(r'(?<!\\)"' + re.escape(key) + r'"\s*:\s*"'))
+    for key in _PREVIEW_KEYS
+)
+# Only a bounded prefix is inspected/retained while arguments stream. This keeps
+# large `content` arguments from turning every delta into a multi-megabyte copy.
+TOOL_ARGUMENT_PREVIEW_BYTES = 8 * 1024
+_PREVIEW_WINDOW = TOOL_ARGUMENT_PREVIEW_BYTES
+_ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+
+
+def _read_json_string(text: str, index: int) -> str:
+    """Decode a JSON string body, accepting a tail cut off mid-escape/mid-unicode."""
+    chars: list[str] = []
+    while index < len(text):
+        char = text[index]
+        if char == '"':
+            break
+        if char != "\\":
+            chars.append(char)
+            index += 1
+            continue
+        index += 1
+        if index >= len(text):
+            break
+        escape = text[index]
+        if escape == "u":
+            digits = text[index+1:index+5]
+            if len(digits) != 4 or any(item not in "0123456789abcdefABCDEF" for item in digits):
+                break
+            code = int(digits, 16)
+            index += 5
+            if 0xD800 <= code <= 0xDBFF and text[index:index+2] == "\\u":
+                low = text[index+2:index+6]
+                if len(low) == 4 and all(item in "0123456789abcdefABCDEF" for item in low):
+                    low_code = int(low, 16)
+                    if 0xDC00 <= low_code <= 0xDFFF:
+                        code = 0x10000 + ((code - 0xD800) << 10) + (low_code - 0xDC00)
+                        index += 6
+            chars.append(chr(code))
+            continue
+        chars.append(_ESCAPES.get(escape, escape))
+        index += 1
+    return "".join(chars)
+
+
+def preview_tool_arguments(raw: str) -> dict[str, Any]:
+    """Best-effort summary from a tool-arguments JSON object that may still stream.
+
+    Tool rows are created as soon as the model names a tool, before the argument
+    JSON is complete. Returning only the display field keeps large `content`
+    arguments out of each UI update; the full dict still arrives at execution.
+    """
+    raw = raw or ""
+    parsed = None
+    if raw[-64:].rstrip().endswith("}"):
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError):
+            parsed = None
+    if isinstance(parsed, dict):
+        for key in _PREVIEW_KEYS:
+            value = parsed.get(key)
+            if value not in (None, ""):
+                return {key: value}
+        return {}
+    window = raw[:_PREVIEW_WINDOW]
+    for key, pattern in _PREVIEW_PATTERNS:
+        match = pattern.search(window)
+        if match is None:
+            continue
+        value = _read_json_string(window, match.end())
+        if value:
+            return {key: value}
+    return {}
 
 
 def strict_schema(schema: dict[str, Any]) -> dict[str, Any]:

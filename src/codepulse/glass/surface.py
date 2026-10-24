@@ -104,8 +104,8 @@ QPushButton#attachmentRemove { background: transparent; border: none; padding: 0
 QPushButton#send { background: @accent; border: 1px solid @accent; color: #ffffff; border-radius: 17px; font-size: 23px; padding: 0; }
 QPushButton#send:hover { background: @accent_strong; }
 QPushButton#send:disabled { background: @border; border-color: @border; color: rgba(255,255,255,220); }
-QPushButton#windowButton { border: none; border-radius: 6px; padding: 0; color: @muted; font-size: 17px; }
-QPushButton#closeButton { border: none; border-radius: 6px; padding: 0; color: @muted; font-size:20px; }
+QPushButton#windowButton { border: none; border-radius: 0; padding: 0; color: @muted; font-size: 17px; }
+QPushButton#closeButton { border: none; border-radius: 0; padding: 0; color: @muted; font-size:20px; }
 QPushButton#closeButton:hover { color: white; background: @danger; }
 QPushButton#topBarTool { background: transparent; border: none; border-radius: 6px; padding: 0; color: @muted; }
 QPushButton#topBarTool:hover { background: @hover; color: @ink; }
@@ -113,7 +113,7 @@ QPushButton#topBarPill { background: transparent; border: 1px solid @border_stro
 QPushButton#topBarPill:hover { background: @hover; }
 QPushButton#topBarCircle { background: transparent; border: 1px solid @border_strong; border-radius: 14px; padding: 0; }
 QPushButton#topBarCircle:hover { background: @hover; }
-QPushButton#windowButton:hover { background: @hover; color: @ink; }
+QPushButton#windowButton:hover { background: @window_hover; color: @ink; }
 QPushButton#sparkBadge { background: @accent_soft; border: none; border-radius: 14px; padding: 0 13px; color: @accent; font-size:13px; font-weight: 700; }
 QLabel#crumbProject { color: @ink; font-size:15px; font-weight: 700; }
 QLabel#crumbTitle { color: @ink; font-size:16px; font-weight:500; }

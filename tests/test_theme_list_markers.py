@@ -53,6 +53,46 @@ def assert_marker_ink(browser, color):
     assert all(block.charFormat().foreground().color() == QColor(color) for block in blocks)
 
 
+def test_inline_code_emphasis_is_sparse_and_survives_theme_changes(window, qapp):
+    window._set_chat_mode(True)
+    row = window._start_message('assistant',
+        '普通 `Book`、`id`、`reader`、`value`。\n\n'
+        '关键 **`saveBook()`**，以及 `findById()`。\n\n'
+        '文件 `Book.java` 与 `config.yaml`。\n\n'
+        '再次 `Book.java` 和 `id`。')
+    document = row.body.document()
+    for mode in (theme.LIGHT, theme.DARK, theme.LIGHT):
+        choose(window, qapp, mode)
+        for text in ('Book', 'id', 'reader', 'value', 'findById()', 'config.yaml'):
+            assert document.find(text).charFormat().foreground().color() == theme.token_color('inline_code'), text
+        for text in ('saveBook()', 'Book.java'):
+            assert document.find(text).charFormat().foreground().color() == theme.token_color('inline_code_accent'), text
+        first = document.find('Book.java')
+        repeated = document.find('Book.java', first.selectionEnd())
+        assert repeated.charFormat().foreground().color() == theme.token_color('inline_code')
+
+
+@pytest.mark.parametrize('source', [
+    '`BorrowService` **缺** `@Transactional`，存在**半滚写入风险**。',
+    '### `BorrowService` 缺 `@Transactional`，存在半滚写入风险',
+])
+def test_single_connector_does_not_become_an_isolated_bold_glyph(window, qapp, source):
+    row = window._start_message('assistant', source)
+    for mode in (theme.LIGHT, theme.DARK):
+        choose(window, qapp, mode)
+        document = row.body.document()
+        assert document.find('缺').charFormat().fontWeight() == 400
+        assert document.find('半滚写入风险').charFormat().fontWeight() >= 600
+        assert document.find('@Transactional').charFormat().fontFixedPitch()
+
+
+def test_explicit_code_emphasis_has_priority_over_file_names(window):
+    row = window._start_message('assistant', '`Book.java` **`saveBook()`**、`id`、`value`。')
+    document = row.body.document()
+    assert document.find('saveBook()').charFormat().foreground().color() == theme.token_color('inline_code_accent')
+    assert document.find('Book.java').charFormat().foreground().color() == theme.token_color('inline_code')
+
+
 def choose(window, qapp, mode):
     assert window._apply_settings(replace(window.preferences, theme=mode), changed_fields={"theme"})
     settle(qapp)
@@ -178,12 +218,14 @@ def test_live_and_expanded_historical_reasoning_lists_follow_theme(window, qapp)
     activity = row.add_activity(monotonic())
     activity.add_reasoning("1. **检查目录**\n2. 核实配置\n\n- 需要保留原有配置\n\n正在检查入口。\n")
     row.stream.flush()
+    # 流式中的思考块就地展开，着色直接看这一块的浏览器。
+    thought = next(iter(activity._thought_rows.values()))
     for mode in [theme.DARK, theme.LIGHT]:
         choose(window, qapp, mode)
-        assert_marker_ink(activity.reasoning, typography.MUTED)
+        assert_marker_ink(thought.browser, typography.MUTED)
     activity.add_reasoning("- 继续检查\n")
     row.stream.flush()
-    assert_marker_ink(activity.reasoning, typography.MUTED)
+    assert_marker_ink(thought.browser, typography.MUTED)
     row.append("检查完成。")
     activity.finish()
     thought = next(iter(activity._thought_rows.values()))
@@ -229,7 +271,7 @@ def test_rich_text_styles_and_semantic_code_colors_survive_theme_changes(window,
         assert document.find("补充说明").charFormat().fontItalic()
         assert document.find("查看文档").charFormat().anchorHref() == "https://example.com"
         for text, color in [("验证结果", typography.INK), ("查询", typography.INK),
-                            ("backend/run.py", theme.token("inline_code")),
+                            ("backend/run.py", theme.token("inline_code_accent")),
                             ('"confirmation_id"', theme.token("code_key")),
                             ('"abc"', theme.token("code_string")),
                             ("1", theme.token("code_number"))]:

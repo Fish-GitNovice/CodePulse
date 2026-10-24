@@ -74,6 +74,8 @@ class ProviderConfig:
     display_name: str = ""
     # Explicit opt-in for endpoints supporting constrained function arguments.
     strict_tools: bool = False
+    # Legacy metadata, retained only to migrate the previous image default.
+    # All configured models now belong to one catalogue, with no usage opt-in.
     purpose: Literal["chat", "image"] = "chat"
 
     def supports(self, capability: str) -> bool:
@@ -107,11 +109,12 @@ class Config:
     # 关闭后 run_in_background / 超时切后台 / Fork 全部失效，子 Agent 强制前台。
     enable_subagent_background: bool | None = None
     coordinator_mode: bool = False
+    # Compatibility view of the unified catalogue for image consumers.
     image_providers: list[ProviderConfig] = field(default_factory=list)
 
     @property
     def all_providers(self) -> list[ProviderConfig]:
-        return [*self.providers, *self.image_providers]
+        return list({cfg.name: cfg for cfg in [*self.providers, *self.image_providers]}.values())
 
     def effective_enable_subagent_background(self) -> bool:
         return True if self.enable_subagent_background is None else self.enable_subagent_background
@@ -395,6 +398,8 @@ def provider_mapping(cfg: ProviderConfig) -> dict[str, Any]:
         data["base_url"] = cfg.base_url
     data["api_key"] = cfg.api_key
     data["model"] = cfg.model
+    # Keep old metadata on existing entries for inherited defaults. It no longer
+    # restricts routing; newly added models never need a purpose field.
     if cfg.purpose != "chat":
         data["purpose"] = cfg.purpose
     if cfg.connection_id:
@@ -480,9 +485,15 @@ def save_providers(
                 row.setdefault('headers', {})[key] = value
         rows.append(row)
     data["providers"] = rows
+    if image_provider is _UNSET_VERSION:
+        # Migrate the old role flag into a default-model reference, rather than
+        # retaining a role that hides the model from one of the two callers.
+        legacy_image = next((cfg.name for cfg in providers if cfg.purpose == "image"), None)
+        previous = data.get("image_generation", {})
+        if legacy_image and isinstance(previous, dict) and not ("provider" in previous or previous.get("model")):
+            image_provider = legacy_image
     if image_provider is not _UNSET_VERSION:
-        images = [cfg for cfg in providers if cfg.purpose == "image"]
-        if image_provider is not None and image_provider not in {cfg.name for cfg in images}:
+        if image_provider is not None and image_provider not in {cfg.name for cfg in providers}:
             raise ConfigError("所选图片生成模型不存在，请重新选择。")
         # A reference replaces legacy connection fields only after an explicit
         # models edit. Keep rendering defaults, never retain a second API key.
@@ -490,11 +501,14 @@ def save_providers(
         if not isinstance(previous, dict):
             raise ConfigError("image_generation 需要为键值映射。")
         data["image_generation"] = {key: value for key, value in previous.items()
-                                    if key in {"size", "quality", "timeout"}}
+                                    if key in {"size", "quality", "timeout", "backend", "comfyui"}}
+        if image_defaults:
+            data["image_generation"].update({key: value for key, value in image_defaults.items()
+                                              if key in {"size", "quality", "timeout", "backend", "comfyui"}})
         data["image_generation"]["provider"] = image_provider
     # Validate the complete replacement before touching a working config file.
     if not _config_from_mapping(data).providers:
-        raise ConfigError("至少要保留一个聊天模型。")
+        raise ConfigError("至少要保留一个模型。")
     _atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
     return path
 
@@ -702,8 +716,7 @@ def _config_from_mapping(data) -> Config:
     features = data.get("features", {})
     if not isinstance(features, dict) or not isinstance(features.get("coordinatorMode", False), bool):
         raise ConfigError("features.coordinatorMode 必须是 true 或 false")
-    return Config(providers=[cfg for cfg in providers if cfg.purpose == "chat"],
-                  image_providers=[cfg for cfg in providers if cfg.purpose == "image"],
+    return Config(providers=providers, image_providers=list(providers),
                   enable_subagent_background=background, coordinator_mode=features.get("coordinatorMode", False))
 
 

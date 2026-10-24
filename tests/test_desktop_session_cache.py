@@ -385,16 +385,8 @@ def test_evicted_tool_details_are_restored_through_real_sidebar_navigation(windo
     assert thought.toggle.isChecked() and thought.browser.toPlainText() == '检查完成。'
 
 
-def test_incremental_render_yields_to_input_and_publishes_the_newest_rows_first(window, monkeypatch):
-    """首屏分两步：先上屏最新几条，整页随后在切片里补齐并原地换页。
-
-    以前这条用例断言"整页建完才发布"（切会话期间 `session_id` 一直是 alpha）。
-    那正是"第一次点开大会话要对着旧会话等一秒"的来源：一页 60 K 字符在真实
-    档案上要 0.6–1.2 s。现在第一步只画最新几条就提交，第二步把完整那页建好再
-    整页换上去——所以这里改成断言：过程中**两种** session 都能被观察到（说明
-    先发布、后补齐），行数一路增长（说明仍在切片里让出事件循环），最终页面
-    与整页行数一致（说明换页没丢内容）。
-    """
+def test_incremental_render_yields_to_input_and_publishes_one_complete_page(window, monkeypatch):
+    """Build the bounded first page in hidden slices; publish no partial transcript."""
     from time import sleep
     open_chat(window, "alpha")
     view = window.conversation_view
@@ -413,22 +405,271 @@ def test_incremental_render_yields_to_input_and_publishes_the_newest_rows_first(
     def sample():
         job = view._staged_restore
         if job is not None:
-            samples.append((window.session_id, len(job["page"].messages)))
+            samples.append((window.session_id, len(job["page"].messages), job['page'].isVisible()))
 
     timer.timeout.connect(sample)
     timer.start()
     try:
         window.sessions_box.itemClicked.emit(session_item(window, "beta"))
         assert wait_for(lambda: window.session_id == "beta")
-        assert wait_for(lambda: len(window.transcript.messages) == 48)
+        assert len(window.transcript.messages) == 48
+        assert view._staged_restore is None
         assert len(samples) >= 4
-        assert any(session_id == "alpha" for session_id, _rows in samples)
-        assert any(session_id == "beta" for session_id, _rows in samples)
-        assert len({rows for _session_id, rows in samples}) >= 3
+        assert all(session_id == "alpha" and not visible for session_id, _rows, visible in samples)
+        assert len({rows for _session_id, rows, _visible in samples}) >= 3
         assert len(window.conversation.history) == 128
         assert len(window.transcript.messages) == 48
     finally:
         timer.stop()
+
+
+def _save_process_history(window, *, answer='**最终答复。**'):
+    from codepulse.llm import ThinkingBlock, ToolUseBlock
+    conversation = Conversation()
+    conversation.add_user('检查项目')
+    conversation.add_assistant('先读取项目文件。', thinking_blocks=[ThinkingBlock('先检查目录。')],
+                               tool_uses=[ToolUseBlock('cold-read', 'read', {'path': 'note.txt'})])
+    conversation.add_tool_result('cold-read', '1\t完整文件内容')
+    conversation.add_assistant('再搜索调用。', thinking_blocks=[ThinkingBlock('核对依赖。')],
+                               tool_uses=[ToolUseBlock('cold-search', 'search', {'pattern': 'sample'})])
+    conversation.add_tool_result('cold-search', '命中 note.txt:1', is_error=True)
+    conversation.add_assistant(answer)
+    for index, message in enumerate(conversation.history):
+        message.created_at = 1_700_000_000 + index * 5
+    save_session(str(window.project), 'cold-process', conversation, title='cold-process')
+    window.show_thinking = True
+    window._refresh_sessions()
+    return conversation
+
+
+def test_cold_open_leaves_process_unmounted_through_theme_changes_and_cache_switches(window):
+    conversation = _save_process_history(window)
+    window.sessions_box.itemClicked.emit(session_item(window, 'cold-process'))
+    assert wait_for(lambda: window.session_id == 'cold-process')
+    row = window.transcript.messages[-1]
+    activity = row.activity
+    assert row.body.toPlainText() == '最终答复。'
+    assert row.copy_button.isEnabled() and activity.summary_toggle.isEnabled()
+    assert activity.elapsed == (conversation.history[-1].created_at - conversation.history[0].created_at)
+    assert activity.has_reasoning() and activity.has_details()
+    assert '读取文件' in activity.activities_toggle.text()
+    assert '搜索' in activity.activities_toggle.text()
+    assert not activity._records and not activity._thought_rows and not activity._runs
+    for mode in (theme.DARK, theme.LIGHT):
+        window.apply_theme(mode)
+        QApplication.processEvents()
+        assert activity._deferred_stream is row.stream
+        assert not activity._records and not activity._thought_rows and not activity._runs
+    open_chat(window, 'beta')
+    open_chat(window, 'cold-process')
+    assert window.transcript.messages[-1] is row
+    assert activity._deferred_stream is row.stream and not activity._records
+    assert len(window.conversation.history) == len(conversation.history)
+
+
+@pytest.mark.parametrize('mode', [theme.LIGHT, theme.DARK])
+def test_opening_historical_process_materializes_exact_order_and_preserves_answer(window, mode):
+    from codepulse.desktop_chat import ActivityThought, ToolRecord
+    _save_process_history(window)
+    open_chat(window, 'cold-process')
+    row = window.transcript.messages[-1]
+    window.apply_theme(mode)
+    before = row.body.toPlainText(), row.clock, row.activity.elapsed
+    activity = row.activity
+    activity.summary_toggle.click()
+    assert not activity._records, 'Opening the summary alone must keep inner details deferred'
+    activity.activities_toggle.click()
+    QApplication.processEvents()
+    assert activity._deferred_stream is None
+    assert not activity.process_content.isHidden()
+    assert (row.body.toPlainText(), row.clock, activity.elapsed) == before
+    widgets = [activity.tools.itemAt(i).widget() for i in range(activity.tools.count())]
+    first, second = activity._thought_rows.values()
+    assert isinstance(first, ActivityThought) and isinstance(second, ActivityThought)
+    assert isinstance(widgets[2], ToolRecord) and isinstance(widgets[5], ToolRecord)
+    assert widgets == [first, activity._runs[0]['browser'], activity.records['cold-read'],
+                       second, activity._runs[1]['browser'], activity.records['cold-search']]
+    record = activity.records['cold-read']
+    record.toggle.setChecked(True)
+    assert '完整文件内容' in record.content.toPlainText()
+    assert activity.records['cold-search'].failed
+    first.toggle.setChecked(True)
+    assert first.browser.toPlainText() == '先检查目录。'
+    materialized = tuple(widgets)
+    activity.activities_toggle.click()
+    activity.activities_toggle.click()
+    assert tuple(activity.tools.itemAt(i).widget() for i in range(activity.tools.count())) == materialized
+
+
+def test_copying_and_expanding_long_answer_keeps_deferred_process_available(window):
+    from codepulse.desktop_chat import ChatMessage
+    _save_process_history(window, answer='完整答复。' * 3500)
+    open_chat(window, 'cold-process')
+    row = window.transcript.messages[-1]
+    assert isinstance(row, ChatMessage) and row._full_body_text is not None
+    assert row.copy_text() == '完整答复。' * 3500
+    assert not row.activity._records
+    row.expand_body()
+    assert row.body.toPlainText() == '完整答复。' * 3500
+    assert row.activity.records['cold-read'].output == '1\t完整文件内容'
+    assert '先读取项目文件。' in row.activity.sealed_text()
+
+
+@pytest.mark.parametrize('with_tools', [False, True])
+def test_first_sidebar_open_after_relaunch_paints_a_complete_stable_page(window, qapp, monkeypatch, with_tools):
+    from PySide6.QtCore import QObject
+    window.close()
+    expected_rows, expected_start = 48, 80
+    if with_tools:
+        from codepulse.llm import ToolUseBlock
+        conversation = Conversation()
+        for index in range(10):
+            conversation.add_user(f'earlier question {index}')
+            conversation.add_assistant(f'earlier answer {index}\n' + '正文。' * 60)
+        conversation.add_user('你好')
+        for index in range(8):
+            conversation.add_assistant('', tool_uses=[ToolUseBlock(f'read-{index}', 'read', {'path': 'note.txt'})])
+            conversation.add_tool_result(f'read-{index}', 'file contents')
+        conversation.add_assistant('你好！先检查当前缺失的文件。')
+        for index, message in enumerate(conversation.history):
+            message.created_at = 1_700_000_000 + index * 5
+        save_session(str(window.project), 'alpha', conversation, title='alpha')
+        expected_rows, expected_start = 22, 0
+    reopened = desktop_glass.SilverDesktopApp(window.project)
+    reopened.user_config_path = window.user_config_path
+    reopened.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    frames, commits = [], []
+
+    class PaintProbe(QObject):
+        def eventFilter(self, watched, event):
+            page = reopened.transcript
+            if (event.type() == QEvent.Type.Paint and watched is page.viewport()
+                    and reopened.session_id == 'alpha'):
+                bar = page.verticalScrollBar()
+                frames.append((page, len(page.messages), bar.value(), bar.maximum(),
+                               reopened.conversation_view._history_start))
+            return False
+
+    probe = PaintProbe(reopened)
+    qapp.installEventFilter(probe)
+    view = reopened.conversation_view
+    commit = view._commit_loaded_session
+    def record_commit(*args, **kwargs):
+        result = commit(*args, **kwargs)
+        if result:
+            commits.append((reopened.transcript, len(reopened.transcript.messages)))
+        return result
+    monkeypatch.setattr(view, '_commit_loaded_session', record_commit)
+    try:
+        reopened.show()
+        qapp.processEvents()
+        assert reopened.session_id is None and not reopened.showing_chat
+        reopened.sessions_box.itemClicked.emit(session_item(reopened, 'alpha'))
+        assert wait_for(lambda: reopened.session_id == 'alpha')
+        page = reopened.transcript
+        page.viewport().repaint()
+        assert commits == [(page, expected_rows)]
+        assert wait_for(lambda: frames)
+        QTest.qWait(200)
+        assert view._staged_restore is None
+        assert reopened.transcript is page
+        assert all(frame_page is page and rows == expected_rows and scroll == maximum and maximum > 0
+                   and start == expected_start for frame_page, rows, scroll, maximum, start in frames)
+        if with_tools:
+            from codepulse.desktop_chat import message_clock
+            row = page.messages[-1]
+            assert row.clock == message_clock(conversation.history[21].created_at, historical=True)
+            assert row.activity.elapsed == 85
+            assert '你好！先检查当前缺失的文件。' in row.body.toPlainText()
+        else:
+            assert 'alpha answer 63' in page.toPlainText()
+    finally:
+        qapp.removeEventFilter(probe)
+        reopened.close()
+        reopened.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qapp.processEvents()
+
+
+@pytest.mark.parametrize('opening', ['sidebar', 'resume', 'background'])
+def test_cold_open_fills_viewport_before_publishing_a_tool_heavy_tail(window, qapp, monkeypatch, opening):
+    """48 archive records can collapse into one short, incomplete assistant row."""
+    from PySide6.QtCore import QObject
+    from codepulse.desktop_chat import message_clock
+    from codepulse.llm import ToolUseBlock
+
+    window.close()
+    conversation = Conversation()
+    for index in range(6):
+        conversation.add_user(f'earlier question {index}')
+        answer = (f'earlier answer {index}\n\n' + '正文。' * 60 + '\n\n') * 4
+        if index == 0:
+            answer = '## 项目文件\n\n'
+            for section in range(7):
+                answer += f'### 模块 {section}\n\n| 路径 | 说明 |\n|---|---|\n'
+                answer += ''.join(f'| `src/main/module{section}/component{item}.py` | 配置和运行结果 |\n'
+                                  for item in range(3)) + '\n'
+            answer += '---\n\n**所有文件已准备好。**\n\n```bash\npython main.py\n```\n'
+        conversation.add_assistant(answer)
+    conversation.add_user('你好')
+    first_reply = len(conversation.history)
+    for index in range(30):
+        conversation.add_assistant('', tool_uses=[ToolUseBlock(f'read-{index}', 'read', {'path': 'note.txt'})])
+        conversation.add_tool_result(f'read-{index}', 'file contents')
+    conversation.add_assistant('你好！先检查当前缺失的文件。')
+    for index, message in enumerate(conversation.history):
+        message.created_at = 1_700_000_000 + index * 5
+    save_session(str(window.project), 'alpha', conversation, title='alpha')
+    reopened = desktop_glass.SilverDesktopApp(window.project)
+    reopened.user_config_path = window.user_config_path
+    reopened.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    reopened.resize(1560, 1000)
+    frames = []
+
+    class PaintProbe(QObject):
+        def eventFilter(self, watched, event):
+            page = reopened.transcript
+            if event.type() == QEvent.Type.Paint and watched is page.viewport() and reopened.session_id == 'alpha':
+                bar = page.verticalScrollBar()
+                frames.append((len(page.messages), bar.value(), bar.maximum(),
+                               page.messages[-1].clock, page.messages[-1].activity.elapsed,
+                               reopened.conversation_view._history_start,
+                               tuple((row.y(), row.height(), row.row_layout.minimumSize().height())
+                                     for row in page.messages)))
+            return False
+
+    probe = PaintProbe(reopened)
+    qapp.installEventFilter(probe)
+    try:
+        reopened.show()
+        qapp.processEvents()
+        if opening == 'sidebar':
+            reopened.sessions_box.itemClicked.emit(session_item(reopened, 'alpha'))
+        else:
+            monkeypatch.setattr(reopened.conversation_view, '_requires_background_load',
+                                lambda *_: opening == 'background')
+            reopened.conversation_view._request_session_open(
+                reopened.project, 'alpha', title='alpha', from_sidebar=False)
+        assert wait_for(lambda: reopened.session_id == 'alpha')
+        page = reopened.transcript
+        page.viewport().repaint()
+        assert wait_for(lambda: frames)
+        QTest.qWait(500)
+        assert frames[0][0] == 14, 'first painted page must already include the older visible turns'
+        assert all(frame == frames[0] for frame in frames), 'history must not jump after its first paint'
+        rows, scroll, maximum, clock, elapsed, start, geometry = frames[0]
+        assert scroll == maximum and maximum > 0 and start == 0
+        assert all(height >= minimum for _y, height, minimum in geometry)
+        assert clock == message_clock(conversation.history[first_reply].created_at, historical=True)
+        assert elapsed == conversation.history[-1].created_at - conversation.history[first_reply-1].created_at
+        assert reopened.conversation_view._earlier_restore is None
+        assert '你好！先检查当前缺失的文件。' in page.messages[-1].body.toPlainText()
+    finally:
+        qapp.removeEventFilter(probe)
+        reopened.close()
+        reopened.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qapp.processEvents()
 
 
 def test_cached_context_keeps_loaded_checkpoints_without_reparsing(window, monkeypatch):

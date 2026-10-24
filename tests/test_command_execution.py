@@ -1,0 +1,105 @@
+"""Real shell execution, including Windows quoting and native exit codes."""
+import asyncio
+import json
+import os
+import shutil
+import sys
+
+import pytest
+
+from codepulse.tool import new_default_registry
+from codepulse.tool.bash import Bash
+
+
+def execute(tmp_path, arguments):
+    return asyncio.run(new_default_registry(tmp_path).execute('run', arguments))
+
+
+@pytest.mark.parametrize('shell', ['powershell', 'pwsh'])
+def test_powershell_preserves_quotes_unicode_and_working_directory(tmp_path, shell):
+    if not shutil.which(shell):
+        pytest.skip(f'{shell} unavailable')
+    folder = tmp_path / 'project with spaces'
+    folder.mkdir()
+    result = execute(folder, {'shell': shell, 'command': "Write-Output '你好，CodePulse'; Write-Output (Get-Location).Path"})
+    payload = json.loads(result.content)
+    assert not result.is_error, result.content
+    assert '你好，CodePulse' in payload['stdout']
+    assert str(folder) in payload['stdout']
+    assert payload['shell'] == shell and payload['cwd'] == str(folder)
+
+
+@pytest.mark.parametrize('shell', ['powershell', 'pwsh'])
+def test_powershell_propagates_native_program_failure(tmp_path, shell):
+    if not shutil.which(shell):
+        pytest.skip(f'{shell} unavailable')
+    executable = sys.executable.replace("'", "''")
+    result = execute(tmp_path, {'shell': shell, 'command': f"& '{executable}' -c 'import sys; sys.exit(7)'"})
+    assert result.code == 'nonzero_exit'
+    assert json.loads(result.content)['exit_code'] == 7
+    error = execute(tmp_path, {'shell': shell, 'command': "Write-Error 'specific error'"})
+    assert error.is_error and 'specific error' in json.loads(error.content)['stderr']
+
+
+def test_missing_shell_reports_environment_problem(tmp_path, monkeypatch):
+    monkeypatch.setattr('codepulse.shell_runtime.shutil.which', lambda _name: None)
+    result = execute(tmp_path, {'shell': 'bash', 'command': 'pwd'})
+    assert result.code == 'shell_unavailable'
+    assert 'bash' in json.loads(result.content)['error']
+
+
+def test_json_string_numeric_timeout_and_finite_validation(tmp_path):
+    tool = Bash(tmp_path)
+    result = asyncio.run(tool.execute(json.dumps({'command': 'echo ok', 'timeout': 5})))
+    assert not result.is_error
+    for value in ('nan', 'inf', '-inf'):
+        result = execute(tmp_path, {'command': 'echo unused', 'timeout': value})
+        assert result.code == 'invalid_arguments'
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows cmd')
+def test_cmd_reports_missing_program_and_does_not_wait_for_stdin(tmp_path):
+    result = execute(tmp_path, {'command': 'codepulse_nonexistent_command_1234'})
+    assert result.code == 'nonzero_exit'
+    payload = json.loads(result.content)
+    assert payload['exit_code'] != 0
+    assert 'codepulse_nonexistent_command_1234' in payload['stderr']
+    result = execute(tmp_path, {'command': 'set /p INPUT=prompt', 'timeout': 2})
+    assert result.code != 'timeout'
+
+
+@pytest.mark.parametrize('shell', ['powershell', 'pwsh'])
+def test_powershell_timeout_reaps_native_child(tmp_path, shell):
+    if not shutil.which(shell):
+        pytest.skip(f'{shell} unavailable')
+    executable = sys.executable.replace("'", "''")
+    command = (f"& '{executable}' -c 'import time,pathlib; time.sleep(2); "
+               'pathlib.Path("late.txt").write_text("survived")' + "'")
+
+    async def exercise():
+        result = await new_default_registry(tmp_path).execute('run', {
+            'shell': shell, 'command': command, 'timeout': 0.8,
+        })
+        assert result.code == 'timeout', result.content
+        await asyncio.sleep(2.2)
+        assert not (tmp_path / 'late.txt').exists()
+
+    asyncio.run(exercise())
+
+
+def test_desktop_worker_loop_can_execute_commands(tmp_path):
+    from codepulse.desktop_loop import TurnRunner
+
+    worker = TurnRunner()
+    try:
+        result = worker._submit_worker(new_default_registry(tmp_path).execute('run', {
+            'command': 'python --version', 'timeout': 5,
+        }))
+        assert not result.is_error, result.content
+        assert 'Python' in json.loads(result.content)['stdout']
+    finally:
+        loop = worker._worker_loop
+        loop.call_soon_threadsafe(loop.stop)
+        worker._worker_thread.join(timeout=5)
+        assert not worker._worker_thread.is_alive()
+        loop.close()

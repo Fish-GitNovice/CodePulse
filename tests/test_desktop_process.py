@@ -1,4 +1,4 @@
-"""Process rows with line stats, and the post-turn change summary card."""
+"""Process rows with line stats, completion, and workspace change actions."""
 from __future__ import annotations
 
 import asyncio
@@ -367,7 +367,7 @@ def test_activity_panel_edited_files(window, monkeypatch):
     assert files[0][1:] == (2, 1)
 
 
-# ── 完成后：收起过程 + 变更汇总卡 ─────────────────────────────
+# ── 完成后：收起过程，不再显示文件编辑汇总栏 ──────────────────
 
 def _prepare_change(window, tmp_path, *, before="旧内容\n"):
     target = tmp_path / "note.txt"
@@ -377,7 +377,7 @@ def _prepare_change(window, tmp_path, *, before="旧内容\n"):
     return target
 
 
-def test_turn_finish_collapses_process_and_adds_change_card(window, monkeypatch, tmp_path):
+def test_turn_finish_collapses_process_without_change_card(window, monkeypatch, tmp_path):
     target = _prepare_change(window, tmp_path)
     start_turn(window, monkeypatch)
     target.write_text('旧内容\n新内容\n', encoding='utf-8')
@@ -391,14 +391,12 @@ def test_turn_finish_collapses_process_and_adds_change_card(window, monkeypatch,
     assert activity.summary_toggle.text().startswith('已完成')
     assert '1次操作' in activity.summary_toggle.toolTip()
     assert '0s' not in activity.summary_toggle.text()
-    card = window.transcript.current.summary_card
-    assert card is not None
-    assert "已编辑 1 个文件" in card.heading.text()
-    assert "+1" in card.stats.text()
+    assert window.transcript.current.summary_card is None
+    assert not window.transcript.findChildren(desktop_chat.TurnSummaryCard)
     QApplication.processEvents()
-    assert card.isVisible()
     activity.summary_toggle.click()
-    assert card.isVisible() and card.diff_button.isVisible() and card.undo_button.isVisible()
+    assert not window.transcript.findChildren(desktop_chat.TurnSummaryCard)
+    assert target.read_text(encoding="utf-8") == '旧内容\n新内容\n'
 
 
 def test_no_card_when_nothing_was_edited(window, monkeypatch):
@@ -409,7 +407,7 @@ def test_no_card_when_nothing_was_edited(window, monkeypatch):
     assert window.transcript.current.summary_card is None
 
 
-def test_card_undo_rewinds_to_the_turn_checkpoint(window, monkeypatch, tmp_path):
+def test_undo_rewinds_to_the_turn_checkpoint(window, monkeypatch, tmp_path):
     target = _prepare_change(window, tmp_path)
     start_turn(window, monkeypatch)
     target.write_text('旧内容\n新内容\n', encoding='utf-8')
@@ -419,11 +417,11 @@ def test_card_undo_rewinds_to_the_turn_checkpoint(window, monkeypatch, tmp_path)
     window._drain()
     calls = []
     monkeypatch.setattr(window, "_rewind_command", lambda arguments: calls.append(arguments))
-    window.transcript.current.summary_card.undo_button.click()
+    window._undo_turn_changes()
     assert calls and calls[0] == str(len(window.file_history.snapshots) - 1)
 
 
-def test_card_view_diff_shows_the_change(window, monkeypatch, tmp_path):
+def test_view_diff_shows_the_change_in_workspace(window, monkeypatch, tmp_path):
     target = _prepare_change(window, tmp_path)
     start_turn(window, monkeypatch)
     target.write_text('旧内容\n新内容\n', encoding='utf-8')
@@ -432,7 +430,7 @@ def test_card_view_diff_shows_the_change(window, monkeypatch, tmp_path):
     window.messages.put(("finished",))
     window._drain()
     viewers_before = len(window._viewers)
-    window.transcript.current.summary_card.diff_button.click()
+    window._show_turn_diff([('note.txt', 1, 0)])
     QApplication.processEvents()
     assert len(window._viewers) == viewers_before
     workspace = window.file_workspace
@@ -454,7 +452,7 @@ def test_turn_diff_uses_workspace_file_list_and_filter(window, qapp):
         "note.txt", "src/new_module.py"]
     assert viewer.change_list.item(1).data(Qt.ItemDataRole.UserRole)[0] == 'A'
     assert viewer.change_rows[0][1:3] == (1, 1)
-    assert '+2' in viewer.change_totals.text() and '−1' in viewer.change_totals.text()
+    assert '+2' in viewer.change_totals.text() and '-1' in viewer.change_totals.text()
     text = viewer.diff.toPlainText()
     assert "-二" in text and "+二改" in text
     viewer.change_list.setCurrentRow(1)
@@ -484,12 +482,14 @@ def test_thinking_streams_into_activity_then_collapses(window, monkeypatch):
 
     activity = window.transcript.activity()
     assert activity.has_reasoning()
-    assert "先看目录结构，再读关键文件" in activity.reasoning.toPlainText()
-    assert activity.reasoning.isVisible()
+    thought = next(iter(activity._thought_rows.values()))
+    # 思考就地展开：内容长在发生的位置，流式期间就能读到。
+    assert thought.browser is not None and thought.browser.toPlainText() == "先看目录结构，再读关键文件"
+    assert thought.browser.isVisible()
     assert activity.process_content.isVisible()
     window.messages.put(ModelEvent(Event(text='正文开始。')))
     drain(window)
-    assert activity.reasoning.isHidden()  # Answer arrival folds only the thought.
+    assert thought.browser.isVisible()  # 正文到达不折叠思考块
     assert window.transcript.current.body.isVisible()
 
     window.messages.put(("finished",))
@@ -512,7 +512,7 @@ def test_open_activity_without_reasoning_stays_quiet(window, monkeypatch):
     start_turn(window, monkeypatch)
     feed(window, ToolEvent("r1", "read", {"path": "note.txt"}, Phase.END, Result("x", False)))
     activity = window.transcript.activity()
-    assert not activity.has_reasoning() and activity.reasoning.isHidden()
+    assert not activity.has_reasoning() and not activity._thought_rows
 
 
 def test_reasoning_is_reset_on_stream_retry(window, monkeypatch):
@@ -529,7 +529,7 @@ def test_reasoning_is_reset_on_stream_retry(window, monkeypatch):
 
     window.messages.put(("event", Event(thinking="第二遍思考")))
     drain(window)
-    text = activity.reasoning.toPlainText()
+    text = activity._reasoning
     assert "第一遍思考" not in text and "第二遍思考" in text
 
 
@@ -546,12 +546,6 @@ def _process_order(panel):
         widget = layout.itemAt(index).widget()
         if widget is None:
             names.append("tools")
-        elif widget is panel.reasoning_label:
-            names.append("reasoning_label")
-        elif widget is panel._reasoning_browser:
-            names.append("reasoning")
-        elif widget is panel._reasoning_expand_button:
-            names.append("reasoning_button")
         elif widget is panel.phase_label:
             names.append("phase_label")
         else:
@@ -574,12 +568,12 @@ def _flow(panel):
 
 def test_a_quiet_panel_does_not_build_its_heavy_children(qapp):
     panel = desktop_chat.ActivityPanel()
-    assert panel._reasoning_browser is None and panel._runs == []
-    assert _process_order(panel) == ["reasoning_label", "tools"]
+    assert panel._thought_rows == {} and panel._runs == []
+    assert _process_order(panel) == ["tools"]
 
     panel.tool_event(ToolEvent("t1", "read", {"path": "a"}, Phase.END, Result("ok", False)))
-    assert panel._reasoning_browser is None and panel._runs == [], \
-        "只有工具记录时也不该把思考浏览器或叙述段落造出来"
+    assert panel._thought_rows == {} and panel._runs == [], \
+        "只有工具记录时不该把思考块或叙述段落造出来"
 
 
 def test_sealed_runs_interleave_with_tool_chips_in_reading_order(qapp):
@@ -592,11 +586,11 @@ def test_sealed_runs_interleave_with_tool_chips_in_reading_order(qapp):
     assert [run["text"] for run in panel._runs] == ["先说明", "再说明"]
     # 过程流里的阅读顺序就是发生顺序：叙述、胶囊、叙述、胶囊。
     assert _flow(panel) == ["run", "record", "run", "record"]
-    assert _process_order(panel) == ["reasoning_label", "tools"]
-    # 思考区始终位于记录下方，即使它比叙述来得晚。
+    assert _process_order(panel) == ["tools"]
+    # 思考块也只落在它发生的位置（这里是末尾），不再被抬到过程区顶部。
     panel.add_reasoning("后补的思考")
-    assert _process_order(panel) == [
-        "reasoning_label", "reasoning", "reasoning_button", "tools"]
+    assert _process_order(panel) == ["tools"]
+    assert panel.tools.itemAt(panel.tools.count()-1).widget() is next(iter(panel._thought_rows.values()))
 
 
 def test_live_turn_keeps_narration_in_process_and_final_answer_outside(window, monkeypatch):

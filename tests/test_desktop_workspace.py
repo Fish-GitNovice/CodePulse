@@ -88,6 +88,38 @@ def test_workspace_is_embedded_and_chat_remains_usable(window, width):
     assert window.workspace_column.width() == window.workspace_splitter.width()
 
 
+@pytest.mark.parametrize('width', [940, 1280, 1920])
+@pytest.mark.parametrize('plan', [False, True])
+def test_model_picker_stays_on_the_bottom_right_when_workspace_opens(window, qapp, width, plan):
+    window.resize(width, 820)
+    window.provider_menu.setText('qwen3.8-max-0902-with-a-long-model-name')
+    window.plan_mode = plan
+    window._layout_stage()
+    qapp.processEvents()
+    height = window.composer.height()
+    for opened in (True, False, True):
+        window.file_workspace.set_open(opened)
+        qapp.processEvents()
+        window._layout_stage()
+        assert window.provider_menu.parentWidget() is window.composer
+        assert window.toolbar.indexOf(window.provider_menu) > window.toolbar.indexOf(window.permission_menu)
+        assert abs(window.provider_menu.geometry().center().y() - window.send_controls.geometry().center().y()) <= 1
+        assert window.composer.height() == height
+        controls = [window.add_button, window.permission_menu]
+        if plan:
+            controls.append(window.plan_badge)
+        controls += [window.context_ring, window.provider_menu, window.send_controls]
+        previous_right = 0
+        for control in controls:
+            bounds = control.geometry()
+            assert control.isVisible()
+            assert 0 <= bounds.left() and bounds.right() < window.composer.width()
+            assert bounds.left() > previous_right
+            previous_right = bounds.right()
+        gap = window.send_controls.x() - (window.provider_menu.x() + window.provider_menu.width())
+        assert 0 <= gap <= 16
+
+
 def test_closing_the_workspace_collapses_the_column_in_the_same_call(window):
     """收起面板必须当场收拢，不能留下"面板已隐藏、会话列还没铺开"的中间帧。
 
@@ -150,13 +182,13 @@ def test_nested_search_tabs_read_only_and_file_refresh(window):
     assert first.read_text(encoding="utf-8") == "updated from disk\n"
 
 
-def test_images_zoom_navigation_and_save_without_attaching(window, monkeypatch):
+def test_images_zoom_and_save_without_attaching(window, monkeypatch):
     first, second = window.project / "a.png", window.project / "b.png"
     picture(first)
     picture(second, "red")
     workspace = window.file_workspace
     workspace.open_file(first)
-    wait_until(lambda: workspace._preview_kind == "image" and len(workspace.neighbors) == 2)
+    wait_until(lambda: workspace._preview_kind == "image")
     assert workspace.pages.currentWidget() is workspace.image_scroll
     initial = workspace.canvas.target.width()
     workspace.zoom_in.click()
@@ -164,7 +196,7 @@ def test_images_zoom_navigation_and_save_without_attaching(window, monkeypatch):
     workspace.fit_button.click()
     assert not workspace.fit and workspace.zoom == 100
     assert workspace.canvas.target.width() == 640
-    workspace.next.click()
+    workspace.open_file(second)
     wait_until(lambda: workspace._preview_kind == "image" and workspace.active_path == second)
     target = window.project / "copy.png"
     monkeypatch.setattr(desktop_glass.QFileDialog, "getSaveFileName", lambda *a, **kw: (str(target), ""))
@@ -182,9 +214,11 @@ def test_real_session_changes_refresh_after_edit_and_rewind(window):
     path.write_text("base\nadded\n", encoding="utf-8")
     workspace = window.file_workspace
     workspace.toggle_button.click()
-    workspace.tabs.tabBarClicked.emit(0)
+    workspace.show_changes()
+    workspace.change_source.setCurrentIndex(0)
     wait_until(lambda: len(workspace.change_rows) == 1)
     assert workspace.change_rows[0][:3] == ("demo.txt", 1, 0)
+    workspace.change_list.setCurrentRow(0)
     assert "+added" in workspace.diff.toPlainText()
     history.rewind(0)
     workspace.refresh()
@@ -215,6 +249,8 @@ def test_turn_card_opens_exact_checkpoint_in_right_panel(window):
     assert workspace.diff.toPlainText() == patch
     assert workspace._patch_text().startswith('本轮文件变更')
     workspace.change_source.setCurrentIndex(0)
+    wait_until(lambda: workspace.change_rows)
+    workspace.change_list.setCurrentRow(0)
     wait_until(lambda: '+current' in workspace.diff.toPlainText())
     assert '-previous' not in workspace.diff.toPlainText()
 
@@ -238,22 +274,22 @@ def test_changes_empty_state_hides_editor_and_actions_and_restores_them(window):
     workspace.set_open(True)
     workspace.show_changes()
     wait_until(lambda: not workspace._pending('changes'))
-    assert workspace.change_content.currentWidget() is workspace.change_empty
+    assert workspace.change_detail.currentWidget() is workspace.change_prompt
     assert not workspace.diff.isVisible()
     assert not workspace.open_changed.isVisible()
-    assert not workspace.change_totals.isVisible()
+    assert workspace.change_menu.isVisible()
     assert not workspace.changes_caption.isVisible()
     assert not workspace.change_source.isTabVisible(2)
     workspace.show_turn_changes([('demo.py', 1, 0, '@@ -0,0 +1 @@\n+hello\n')], title='本轮代码变更')
     QApplication.processEvents()
-    assert workspace.change_content.currentWidget() is workspace.change_data
+    assert workspace.change_data.isVisible()
     assert workspace.diff.isVisible() and workspace.open_changed.isVisible()
-    assert workspace.change_list.height() <= 76
+    assert workspace.change_list.isVisible()
     assert '+hello' in workspace.diff.toPlainText()
     assert workspace.change_source.isTabVisible(2)
     workspace.show_turn_changes([], title='本轮代码变更')
     QApplication.processEvents()
-    assert workspace.change_content.currentWidget() is workspace.change_empty
+    assert workspace.change_detail.currentWidget() is workspace.change_prompt
     assert not workspace.diff.isVisible() and not workspace.open_changed.isVisible()
 
 
@@ -287,7 +323,7 @@ def test_project_switch_discards_slow_preview(window, monkeypatch):
     assert "old project" not in workspace.text.toPlainText()
 
 
-def test_workspace_width_and_open_preferences_restore(window):
+def test_workspace_width_is_remembered_but_panel_starts_closed(window):
     workspace = window.file_workspace
     workspace.set_open(True)
     window.resize(1920, 900)
@@ -301,14 +337,16 @@ def test_workspace_width_and_open_preferences_restore(window):
     try:
         reopened.show()
         QApplication.processEvents()
-        assert reopened.file_workspace.isVisible()
+        assert reopened.file_workspace.isHidden()
+        assert not reopened.file_workspace.requested_open
+        assert not reopened.file_workspace.toggle_button.isChecked()
         assert reopened.file_workspace.dark == theme.is_dark()
         assert reopened.workspace_splitter.preferred_width == preferred
         reopened.resize(940, 820)
         QApplication.processEvents()
         assert reopened.workspace_splitter.preferred_width == preferred
         reopened.file_workspace.toggle_button.click()
-        assert reopened.file_workspace.isHidden()
+        assert reopened.file_workspace.isVisible()
     finally:
         reopened.close()
         reopened.deleteLater()
@@ -467,6 +505,8 @@ def test_switching_sessions_clears_the_previous_sessions_changes(window):
     path.write_text("after\n", encoding="utf-8")
     workspace = window.file_workspace
     workspace.set_open(True)
+    workspace.show_changes()
+    workspace.change_source.setCurrentIndex(0)
     wait_until(lambda: len(workspace.change_rows) == 1)
     window.new_chat()
     assert not workspace.change_rows and workspace.diff.toPlainText() == ""
@@ -486,14 +526,98 @@ def test_workspace_has_a_visible_separator_from_the_conversation(window):
     assert workspace.divider.geometry().left() == 0
 
 
-def test_new_workspace_starts_in_file_preview_and_changes_remain_accessible(window):
+def test_new_workspace_starts_with_a_new_tab_and_changes_stay_reachable(window):
     workspace = window.file_workspace
     workspace.set_open(True)
+    # 打开面板就是一张「新标签页」：带图标、可关闭，没有查看栏。
+    assert workspace.tabs.count() == 1
+    assert workspace.tabs.tabText(0) == "新标签页"
+    assert workspace._tab_kind(0) == workspace.TAB_HOME
+    assert not workspace.tabs.tabIcon(0).isNull()
     assert workspace.pages.currentWidget() is workspace.home
-    assert workspace.viewer_name.text() == "文件预览"
-    workspace.tabs.tabBarClicked.emit(0)
+    assert workspace.viewer_bar.isHidden()
+    workspace.show_changes()
+    assert workspace.tabs.count() == 2
+    assert workspace.tabs.tabText(1) == "变更"
+    assert workspace._tab_kind(1) == workspace.TAB_CHANGES
     assert workspace.pages.currentWidget() is workspace.changes_page
     assert workspace.viewer_name.text() == "工作区变更"
+    assert workspace.viewer_bar.isHidden()
+    workspace.close_tab(1)
+    assert workspace.tabs.count() == 1
+    assert workspace.pages.currentWidget() is workspace.home
+
+
+def test_plus_adds_a_tab_and_file_tabs_keep_their_own_icon(window, qapp):
+    path = window.project / "main.py"
+    path.write_text("value = 1\n", encoding="utf-8")
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.open_button.click()
+    assert workspace.tabs.count() == 2
+    assert workspace._tab_kind(1) == workspace.TAB_HOME
+    assert workspace.pages.currentWidget() is workspace.home
+    workspace.open_file(path)
+    assert workspace.tabs.count() == 3
+    assert workspace._tab_kind(2) == workspace.TAB_FILE
+    assert workspace.tabs.currentIndex() == 2
+    # 图标按标签页种类取：文件标签是文件字形，新标签页是加号方块。
+    assert workspace.tabs.tabIcon(2).cacheKey() != workspace.tabs.tabIcon(1).cacheKey()
+    workspace.close_tab(2)
+    assert workspace.tabs.count() == 2
+    assert workspace.pages.currentWidget() is workspace.home
+
+
+def test_workspace_action_opens_a_dedicated_tab(window, qapp):
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.reveal_workspace()
+    index = workspace.tabs.currentIndex()
+    assert workspace._tab_kind(index) == workspace.TAB_WORKSPACE
+    assert workspace.tabs.tabText(index) == "文件"
+    assert not workspace.tabs.tabIcon(index).isNull()
+    assert workspace.pages.currentWidget() is workspace.workspace_page
+    assert workspace.viewer_bar.isHidden()
+    assert workspace.workspace_page.tree.isVisible()
+    workspace.reveal_workspace()
+    assert sum(1 for kind, _ in workspace._tab_kinds if kind == workspace.TAB_WORKSPACE) == 1
+
+
+def test_browser_tab_opens_local_pages_inside_the_panel(window):
+    page = window.project / 'index.html'
+    page.write_text('<title>Embedded page</title><h1>ok</h1>', encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.open_in_browser()
+    index = workspace.tabs.currentIndex()
+    assert workspace._tab_kind(index) == workspace.TAB_BROWSER
+    assert workspace.tabs.tabText(index) == "新标签页"
+    assert workspace.pages.currentWidget() is workspace.browser_page
+    assert workspace.viewer_bar.isHidden()
+    workspace.browser_page.open_path(page)
+    wait_until(lambda: workspace.browser_page.view.title() == 'Embedded page', timeout=12)
+    assert workspace.browser_page.pages.currentWidget() is workspace.browser_page.view
+
+
+def test_terminal_tab_runs_commands_in_a_persistent_shell(window):
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.open_terminal()
+    index = workspace.tabs.currentIndex()
+    assert workspace._tab_kind(index) == workspace.TAB_TERMINAL
+    assert workspace.tabs.tabText(index) == 'xterm-256color'
+    terminal = workspace.terminal_page
+    wait_until(lambda: terminal.process is not None and '$' in terminal.output.toPlainText(), timeout=12)
+    terminal.write("printf '\\nWORKBENCH_OK\\n'\r")
+    wait_until(lambda: '\nWORKBENCH_OK' in terminal.output.toPlainText())
+    nested = window.project / 'nested'
+    nested.mkdir()
+    terminal.write('cd nested\r')
+    wait_until(lambda: terminal.cwd.resolve() == nested.resolve())
+    workspace.close_tab(index)
+    assert terminal.process is None
+    workspace.open_terminal()
+    assert workspace.pages.currentWidget() is terminal
 
 
 @pytest.mark.parametrize("dpr", [1.0, 1.25, 1.5, 2.0])
@@ -530,52 +654,39 @@ def test_directory_icon_follows_expansion_without_changing_open_file(window):
     assert workspace.active_path == path
 
 
-def test_workspace_has_one_collapse_entry_and_a_separate_directory_toggle(window):
+def test_workspace_has_one_collapse_entry_without_directory_toggle(window):
     workspace = window.file_workspace
     workspace.set_open(True)
     assert workspace.toggle_button.parentWidget() is window.topbar
-    assert not [button for button in workspace.findChildren(desktop_glass.QPushButton)
-                if button.property("workspaceIcon") == "workspace"]
-    assert workspace.explorer_button.accessibleName() == "展开文件目录"
+    assert [button for button in workspace.findChildren(desktop_glass.QPushButton)
+            if button.property("workspaceIcon") == "workspace"] == [workspace.close_panel]
+    assert workspace.findChild(desktop_glass.QPushButton, 'workspaceExplorerToggle') is None
     workspace.toggle_button.click()
     assert workspace.isHidden()
 
 
-def test_project_mark_collapses_directory_and_header_restores_state(window, qapp):
+def test_saved_directory_preference_does_not_add_a_preview_sidebar(window, qapp):
     window.resize(1920, 900)
     path = window.project / "main.py"
     path.write_text("value = 1\n", encoding="utf-8")
     workspace = window.file_workspace
+    window._settings.setValue('workspace/explorer', True)
     workspace.explorer_enabled = True
     workspace.open_file(path)
     wait_until(lambda: workspace._preview_kind == "text")
     workspace.text.selectAll()
-    workspace.search.setText("main")
-    wait_until(lambda: workspace.results.count() == 1)
-    workspace.body.moveSplitter(265, 1)
     qapp.processEvents()
-    remembered_width = workspace.body.sizes()[0]
     original_tab = workspace.tabs.currentIndex()
-    QTest.mouseClick(workspace.project_mark, Qt.MouseButton.LeftButton)
-    qapp.processEvents()
     assert workspace.explorer.isHidden() and workspace.viewer.isVisible()
-    assert not workspace.explorer_button.isChecked()
-    assert workspace.explorer_button.toolTip() == "展开文件目录"
-    assert not window._settings.value("workspace/explorer", type=bool)
     assert workspace.text.textCursor().selectedText() == "value = 1\u2029"
-    QTest.mouseClick(workspace.explorer_button, Qt.MouseButton.LeftButton)
-    qapp.processEvents()
-    assert workspace.explorer.isVisible() and workspace.viewer.isVisible()
-    assert workspace.explorer_button.isChecked()
-    assert workspace.explorer_button.accessibleName() == "收起文件目录"
+    workspace.resize(600, 800)
+    workspace._sync_explorer()
     assert workspace.tabs.currentIndex() == original_tab
     assert workspace.active_path == path
-    assert workspace.search.text() == "main" and workspace.results.count() == 1
-    assert abs(workspace.body.sizes()[0] - remembered_width) <= 2
-    assert window._settings.value("workspace/explorer_width", type=int) == remembered_width
+    assert workspace.explorer.isHidden() and workspace.viewer.isVisible()
 
 
-def test_narrow_directory_can_be_opened_and_file_click_returns_to_preview(window, qapp):
+def test_narrow_workspace_tab_opens_file_without_a_preview_sidebar(window, qapp):
     path = window.project / "main.py"
     path.write_text("value = 2\n", encoding="utf-8")
     window.resize(1000, 820)
@@ -584,24 +695,19 @@ def test_narrow_directory_can_be_opened_and_file_click_returns_to_preview(window
     workspace.set_open(True)
     qapp.processEvents()
     assert workspace.width() < 520 and workspace.explorer.isHidden()
-    QTest.mouseClick(workspace.explorer_button, Qt.MouseButton.LeftButton)
+    workspace.reveal_workspace()
     qapp.processEvents()
-    assert workspace.explorer.isVisible() and workspace.viewer.isHidden()
-    assert workspace.explorer.width() >= workspace.width() - 3
-    wait_until(lambda: workspace.file_model.index(str(path)).isValid())
-    index = workspace.file_model.index(str(path))
-    workspace.tree.scrollTo(index)
+    page = workspace.workspace_page
+    assert page.isVisible() and workspace.explorer.isHidden()
+    wait_until(lambda: page.file_model.index(str(path)).isValid())
+    index = page.file_model.index(str(path))
+    page.tree.scrollTo(index)
     qapp.processEvents()
-    QTest.mouseClick(workspace.tree.viewport(), Qt.MouseButton.LeftButton,
-                     pos=workspace.tree.visualRect(index).center())
+    page.tree.clicked.emit(index)
     wait_until(lambda: workspace._preview_kind == "text")
     assert workspace.active_path == path
     assert workspace.explorer.isHidden() and workspace.viewer.isVisible()
-    assert not workspace.explorer_button.isChecked()
-    QTest.mouseClick(workspace.explorer_button, Qt.MouseButton.LeftButton)
-    QTest.mouseClick(workspace.project_mark, Qt.MouseButton.LeftButton)
-    assert workspace.explorer.isHidden() and workspace.viewer.isVisible()
-    assert workspace.active_path == path
+    assert workspace.pages.currentWidget() is workspace.text
 
 
 def test_escape_closes_find_before_closing_workspace(window, qapp):
@@ -622,20 +728,16 @@ def test_escape_closes_find_before_closing_workspace(window, qapp):
     assert workspace.isHidden()
 
 
-def test_escape_clears_filter_then_leaves_compact_directory(window, qapp):
+def test_escape_closes_workspace_tab_without_opening_a_preview_sidebar(window, qapp):
     window.resize(1000, 820)
     workspace = window.file_workspace
     workspace.set_open(True)
-    QTest.mouseClick(workspace.explorer_button, Qt.MouseButton.LeftButton)
+    workspace.reveal_workspace()
     window.activateWindow()
-    workspace.search.setFocus()
-    workspace.search.setText("missing")
+    workspace.workspace_page.tree.setFocus()
     qapp.processEvents()
-    QTest.keyClick(workspace.search, Qt.Key.Key_Escape)
-    assert workspace.search.text() == "" and workspace.explorer.isVisible()
-    QTest.keyClick(workspace.search, Qt.Key.Key_Escape)
-    assert workspace.explorer.isHidden() and workspace.viewer.isVisible()
-    assert workspace.isVisible()
+    QTest.keyClick(workspace.workspace_page.tree, Qt.Key.Key_Escape)
+    assert workspace.isHidden()
 
 
 def test_find_shortcut_does_not_open_a_hidden_editor_on_workbench_home(window, qapp):
@@ -646,7 +748,7 @@ def test_find_shortcut_does_not_open_a_hidden_editor_on_workbench_home(window, q
     assert workspace.code_find.isHidden()
 
 
-def test_remembered_image_reopens_with_selected_tree_path(window):
+def test_relaunch_starts_with_empty_workbench_instead_of_previous_image(window):
     folder = window.project / "images" / "screenshots"
     folder.mkdir(parents=True)
     path = folder / "preview.png"
@@ -662,6 +764,14 @@ def test_remembered_image_reopens_with_selected_tree_path(window):
     try:
         reopened.show()
         current = reopened.file_workspace
+        assert current.isHidden()
+        current.set_open(True)
+        QApplication.processEvents()
+        assert current.active_path is None
+        assert current.tabs.count() == 1
+        assert current.pages.currentWidget() is current.home
+        # The image is still available when explicitly opened.
+        current.open_file(path)
         wait_until(lambda: current._preview_kind == "image")
         assert current.active_path == path
         assert current.tabs.currentIndex() == 1

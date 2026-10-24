@@ -366,3 +366,83 @@ def test_no_match_shows_a_hint_instead_of_an_empty_card(searchable, app):
     assert popup._empty.isVisible()
     assert popup.view.isHidden()
     QTest.keyClick(searchable.lineEdit(), Qt.Key.Key_Escape)
+
+
+CATALOGUE = [
+    'cmaas-qwen3.8-flash', 'deepseek-r1-distill-qwen-1.5b', 'qwen-1.8b-chat',
+    'qwen-14b-chat', 'qwen-72b-chat', 'qwen-7b-chat', 'qwen3.8-flash', 'qwen3.10-flash',
+    'other-model',
+]
+
+
+@pytest.fixture
+def catalogue(searchable):
+    searchable.setProperty('modelCatalogue', True)
+    searchable.clear()
+    searchable.addItems(CATALOGUE)
+    searchable.setEditText('qwen')
+    return searchable
+
+
+def test_model_catalogue_ranks_direct_matches_and_versions_without_mutating_source(catalogue, app):
+    popup = open_search(catalogue, app)
+    assert listed(popup) == [
+        'qwen3.10-flash', 'qwen3.8-flash', 'qwen-72b-chat', 'qwen-14b-chat',
+        'qwen-7b-chat', 'qwen-1.8b-chat', 'cmaas-qwen3.8-flash', 'deepseek-r1-distill-qwen-1.5b',
+    ]
+    assert [catalogue.itemText(i) for i in range(catalogue.count())] == CATALOGUE
+    assert popup.view.currentIndex().row() == 0
+    assert popup._summary.text() == '找到 8 个模型'
+    assert popup._summary.isVisible() and popup._keys.isVisible()
+    assert not catalogue.lineEdit().hasSelectedText()
+
+
+def test_model_catalogue_enter_commits_the_ranked_source_and_fires_once(catalogue, app):
+    activated = []
+    catalogue.activated.connect(activated.append)
+    open_search(catalogue, app)
+    QTest.keyClick(catalogue.lineEdit(), Qt.Key.Key_Return)
+    assert catalogue.currentText() == 'qwen3.10-flash'
+    assert catalogue.currentIndex() == 7
+    assert activated == [7]
+    assert catalogue._choice_popup is None
+
+
+def test_model_catalogue_query_changes_relevance_without_losing_caret(catalogue, app):
+    popup = open_search(catalogue, app)
+    QTest.keyClicks(catalogue.lineEdit(), ' flash')
+    app.processEvents()
+    assert catalogue.currentText() == 'qwen flash'
+    assert listed(popup) == ['qwen3.10-flash', 'qwen3.8-flash', 'cmaas-qwen3.8-flash']
+    assert popup._summary.text() == '找到 3 个模型'
+    catalogue.lineEdit().selectAll()
+    QTest.keyClicks(catalogue.lineEdit(), 'cmaas')
+    assert listed(popup) == ['cmaas-qwen3.8-flash']
+    QTest.keyClick(catalogue.lineEdit(), Qt.Key.Key_Return)
+    assert catalogue.currentIndex() == 0
+    assert catalogue.currentText() == CATALOGUE[0]
+
+
+def test_model_catalogue_initial_empty_filter_shows_empty_state(catalogue, app):
+    catalogue.setEditText('missing-model')
+    popup = open_search(catalogue, app)
+    assert listed(popup) == []
+    assert popup._empty.isVisible() and popup.view.isHidden()
+    assert popup._summary.text() == '找到 0 个模型'
+    assert catalogue.screen().availableGeometry().contains(popup.geometry())
+
+
+def test_model_catalogue_keyboard_pages_through_large_list(catalogue, app):
+    catalogue.clear()
+    catalogue.addItems([f'qwen3.{i}-flash' for i in range(1500)])
+    catalogue.setEditText('qwen')
+    popup = open_search(catalogue, app)
+    assert popup.view.model().rowCount() == 1500
+    assert popup.view.uniformItemSizes()
+    assert popup.view.currentIndex().row() == 0
+    QTest.keyClick(catalogue.lineEdit(), Qt.Key.Key_PageDown)
+    assert popup.view.currentIndex().row() >= 5
+    assert popup.view.viewport().rect().contains(popup.view.visualRect(popup.view.currentIndex()))
+    QTest.keyClick(catalogue.lineEdit(), Qt.Key.Key_PageUp)
+    assert popup.view.currentIndex().row() == 0
+    assert catalogue.screen().availableGeometry().contains(popup.geometry())

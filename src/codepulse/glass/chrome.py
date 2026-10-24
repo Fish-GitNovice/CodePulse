@@ -67,6 +67,10 @@ class PromptEdit(ChatPlainTextEdit):
         super().__init__(parent)
         self._idle_placeholder = ""
         self._is_composing = False
+        self._attachment_drop_surface = None
+        self.attachments_enabled = None
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
         # Slash-command completion and prompt recall, wired by the window.
         self.completion_provider = None
         self.history: list[str] = []
@@ -120,10 +124,60 @@ class PromptEdit(ChatPlainTextEdit):
         super().resizeEvent(event)
         self.sync_height()
 
+    def set_attachment_drop_surface(self, surface):
+        """Let the entire composer, including its margins and toolbar, receive files."""
+        if self._attachment_drop_surface is not None:
+            self._set_attachment_drop_active(False)
+            self._attachment_drop_surface.removeEventFilter(self)
+        self._attachment_drop_surface = surface
+        surface.setAcceptDrops(True)
+        surface.installEventFilter(self)
+
+    @staticmethod
+    def _has_attachment(source):
+        return source.hasImage() or any(url.isLocalFile() for url in source.urls())
+
+    def _can_attach(self):
+        return (self.isEnabled() and not self.isReadOnly()
+                and (self.attachments_enabled is None or self.attachments_enabled()))
+
+    def _set_attachment_drop_active(self, active):
+        surface = self._attachment_drop_surface
+        if surface is not None and bool(surface.property("attachmentDropActive")) != active:
+            surface.setProperty("attachmentDropActive", active)
+            surface.update()
+
+    def _handle_attachment_drag(self, event):
+        if event.type() == QEvent.Type.DragLeave:
+            self._set_attachment_drop_active(False)
+            event.accept()
+            return True
+        if not self._has_attachment(event.mimeData()):
+            self._set_attachment_drop_active(False)
+            return False
+        # Attachment imports always copy; never let a source remove the file.
+        if not self._can_attach() or not (event.possibleActions() & Qt.DropAction.CopyAction):
+            self._set_attachment_drop_active(False)
+            event.ignore()
+            return True
+        if event.type() == QEvent.Type.Drop:
+            self._set_attachment_drop_active(False)
+            self.insertFromMimeData(event.mimeData())
+            self.setFocus(Qt.FocusReason.OtherFocusReason)
+        else:
+            self._set_attachment_drop_active(True)
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
+        return True
+
     def canInsertFromMimeData(self, source):
-        return source.hasImage() or source.hasUrls() or super().canInsertFromMimeData(source)
+        if self._has_attachment(source):
+            return self._can_attach()
+        return super().canInsertFromMimeData(source)
 
     def insertFromMimeData(self, source):
+        if self._has_attachment(source) and not self._can_attach():
+            return
         if source.hasUrls():
             paths = [url.toLocalFile() for url in source.urls() if url.isLocalFile()]
             if paths:
@@ -135,22 +189,19 @@ class PromptEdit(ChatPlainTextEdit):
         super().insertFromMimeData(source)
 
     def dragEnterEvent(self, event):
-        if self.canInsertFromMimeData(event.mimeData()):
-            event.acceptProposedAction()
-        else:
+        if not self._handle_attachment_drag(event):
             super().dragEnterEvent(event)
 
     def dragMoveEvent(self, event):
-        if event.mimeData().hasImage() or event.mimeData().hasUrls():
-            event.acceptProposedAction()
-        else:
+        if not self._handle_attachment_drag(event):
             super().dragMoveEvent(event)
 
+    def dragLeaveEvent(self, event):
+        self._set_attachment_drop_active(False)
+        super().dragLeaveEvent(event)
+
     def dropEvent(self, event):
-        if event.mimeData().hasImage() or event.mimeData().hasUrls():
-            self.insertFromMimeData(event.mimeData())
-            event.acceptProposedAction()
-        else:
+        if not self._handle_attachment_drag(event):
             super().dropEvent(event)
 
     def _restore_placeholder_palette(self):
@@ -174,6 +225,11 @@ class PromptEdit(ChatPlainTextEdit):
         self._sync_placeholder()
 
     def eventFilter(self, watched, event):
+        if (watched is self._attachment_drop_surface and event.type() in {
+                QEvent.Type.DragEnter, QEvent.Type.DragMove,
+                QEvent.Type.DragLeave, QEvent.Type.Drop}):
+            if self._handle_attachment_drag(event):
+                return True
         # Blank glass surfaces and labels do not normally take keyboard focus.
         # Clicking them must still stop the editor's blinking caret.
         if (event.type() == QEvent.Type.MouseButtonPress and self.hasFocus()

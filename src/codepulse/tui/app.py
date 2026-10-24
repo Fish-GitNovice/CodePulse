@@ -1255,12 +1255,15 @@ class CodePulseApp(SessionHost, App):
 
     def show_tool(self, tool: ToolEvent) -> None:
         if tool.phase == Phase.REQUESTED:
-            # 模型刚请求工具、参数还在流式解析：先占一行 pending，START 时原地
-            # 换成 running——请求 / 执行 / 结束三个阶段共用同一行。
-            if tool.tool_id not in self._tool_widgets:
+            # 模型刚请求工具、参数还在流式解析：先占一行 pending，参数分片到达
+            # 时原地补上路径/命令，START 时再换成 running——三个阶段共用同一行。
+            widget = self._tool_widgets.get(tool.tool_id)
+            if widget is None:
                 self._tool_widgets[tool.tool_id] = self.query_one("#log", Transcript).write(
                     tool_line(tool.name, tool.arguments, status="pending", width=self.size.width)
                 )
+            elif tool.arguments:
+                widget.update(tool_line(tool.name, tool.arguments, status="pending", width=self.size.width))
         elif tool.phase == Phase.START:
             self.commit_thinking()
             self.current_tools[tool.tool_id] = tool

@@ -63,16 +63,6 @@ SESSION_PROJECT_ROLE = Qt.ItemDataRole.UserRole + 1
 SYNC_LOAD_BYTES = 4 * 1024 * 1024
 SYNC_RENDER_BUDGET = HISTORY_PAGE_CHARS
 
-# 首次打开的分两步首屏：先画这么多条就上屏，整页随后补齐。
-#
-# 一页 60 K 字符的完整首屏在真实档案上要 0.6–1.2 s（每行 25–75 ms：一行消息
-# 是十几个控件 + 一个 QTextBrowser 的富文本排版），期间用户对着旧会话什么都
-# 看不到——这就是"第一次点开会话很卡"。先用很小的窗口把最新一轮对话画出来
-# 并提交（~150 ms），完整那页在 6 ms 一片的切片里建好再整页换上去；因为两页
-# 都贴着底部，换页时用户看到的那几行一个字都不动。
-FIRST_PAINT_RECORDS = 6
-FIRST_PAINT_CHARS = 8_000
-
 
 class _SessionLoadBridge(QObject):
     """Carry one background archive read back onto the GUI thread.
@@ -128,7 +118,6 @@ class DesktopConversationView:
         self._navigation_timer.setInterval(40)
         self._navigation_timer.timeout.connect(self._open_queued_selection)
         self._pending_selection = None
-        self._interactive_generation = None
         self._staged_restore = None
         self._closed = False
         self._render_timer = QTimer(self._session_load_bridge)
@@ -180,7 +169,7 @@ class DesktopConversationView:
             if activity is not None and activity._finished:
                 thoughts = tuple(i for i, thought in enumerate(activity._thought_rows.values()) if thought.toggle.isChecked())
                 activity_disclosures.append((index, activity._history_expanded, thoughts))
-            tools = tuple(key for key, record in activity.records.items() if record.toggle.isChecked()) if activity else ()
+            tools = tuple(key for key, record in activity._records.items() if record.toggle.isChecked()) if activity else ()
             process = activity is not None and not activity.process_content.isHidden()
             full = row.body_expand_button is not None and row.body_expand_button.isHidden()
             if tools or process or full:
@@ -594,9 +583,6 @@ class DesktopConversationView:
                         {'code': 'request_error', 'message': item.text} if isinstance(item, events.Failure) else None)
             elif isinstance(item, events.Finished):
                 self._finish_reply()
-                activity = w.transcript.activity()
-                if activity is not None:
-                    w._show_turn_changes(activity)
                 w.busy = False
                 w.transcript.set_busy(False)
                 w.provider_menu.setEnabled(True)
@@ -1007,7 +993,6 @@ class DesktopConversationView:
         self._cancel_staged_restore()
         self._loader.cancel_pending()
         request = self._session_load_generation
-        self._interactive_generation = request if interactive else None
         if from_sidebar and session_id == w.session_id and project == w.project:
             w.project_registry.visit_session(project, session_id)
             w._set_status("")
@@ -1082,15 +1067,7 @@ class DesktopConversationView:
         if error is not None:
             self._report_open_failure(error, on_failure)
             return
-        if request == self._interactive_generation:
-            self._start_staged_restore(payload)
-            return
-        committed = self._commit_loaded_session(project, session_id, title, from_sidebar,
-                                                metadata, conv, announce=announce)
-        if committed and on_opened is not None:
-            on_opened()
-        if committed and from_sidebar:
-            w._set_status("")
+        self._start_staged_restore(payload)
 
     def _cancel_staged_restore(self):
         self._render_timer.stop()
@@ -1100,38 +1077,36 @@ class DesktopConversationView:
             job["page"]._restore_depth = 0
             job["page"].deleteLater()
 
-    def _start_staged_restore(self, payload, *, start=None, phase=1, follow_up=None):
+    def _start_staged_restore(self, payload):
+        """Prepare one bounded page offscreen, yielding between records.
+
+        Publishing a smaller tail first exposes incomplete turns and a different
+        scroll position, especially when that tail does not fill the viewport.
+        Keep the current view until the entire first page is ready to commit.
+        """
         w = self.window
         request, origin, project, session_id, *_ = payload
         metadata, conversation, _error = payload[-3:]
         state = self.session_states.get(session_key(project, session_id))
-        if start is None:
-            if state is not None:
-                start = min(state.history_start, max(0, len(conversation.history)-1))
-            else:
-                total = len(conversation.history)
-                start = history_window_start(conversation.history, total,
-                                             record_limit=INITIAL_HISTORY_RECORDS)
-                # 首次打开的大会话分两步画：先用很小的窗口把最新几条上屏，
-                # 完整首屏随后在后台补齐再整页换进来（见 `_swap_restored_page`）。
-                quick = history_window_start(conversation.history, total,
-                                             record_limit=FIRST_PAINT_RECORDS,
-                                             char_limit=FIRST_PAINT_CHARS)
-                if quick > start:
-                    start, follow_up = quick, start
+        if state is not None:
+            start = min(state.history_start, max(0, len(conversation.history)-1))
+        else:
+            start = history_window_start(conversation.history, len(conversation.history),
+                                         record_limit=INITIAL_HISTORY_RECORDS)
         page = type(w.transcript)(w.stage)
+        page.artifact_root = Path(project).resolve()
         page.hide()
-        page.setGeometry(w.transcript.geometry())
         page.apply_appearance(w._appearance_preferences)
+        self._size_initial_page(page)
         page.setUpdatesEnabled(False)
         page._restore_depth = 1
         self._staged_restore = {
             "payload": payload, "page": page, "state": state, "start": start,
-            "theme": theme.current(), "phase": phase, "follow_up": follow_up,
-            "iterator": self._iter_build_conversation(start, transcript=page, conversation=conversation),
+            "theme": theme.current(),
+            "iterator": self._iter_prepare_history(start, transcript=page, conversation=conversation,
+                                                   fill_viewport=state is None),
         }
-        # 第二步要等第一步那一页真的画出来再开工，否则用户仍然盯着旧会话。
-        self._render_timer.start(16 if phase > 1 else 0)
+        self._render_timer.start(0)
 
     def _advance_staged_restore(self):
         job = self._staged_restore
@@ -1141,19 +1116,11 @@ class DesktopConversationView:
         (request, origin, project, session_id, title, from_sidebar, announce, on_opened, on_failure,
          metadata, conversation, _error) = payload
         w = self.window
-        if job["phase"] > 1:
-            # 第二步跑在会话已经提交之后：`origin` 里的旧会话早被换掉了，
-            # 这时要校验的是"用户还停在同一个会话上"。
-            valid = (request == self._session_load_generation and not w.busy
-                     and w.project == project and w.session_id == session_id
-                     and w.conversation is conversation
-                     and self._view_conversation is conversation)
-        else:
-            valid = not (request != self._session_load_generation or w.busy
-                         or w.project != origin[0] or w.session_id != origin[1]
-                         or w.conversation is not origin[2]
-                         or w.conversation.history is not origin[3]
-                         or len(w.conversation.history) != origin[4])
+        valid = not (request != self._session_load_generation or w.busy
+                     or w.project != origin[0] or w.session_id != origin[1]
+                     or w.conversation is not origin[2]
+                     or w.conversation.history is not origin[3]
+                     or len(w.conversation.history) != origin[4])
         if not valid:
             self._cancel_staged_restore()
             return
@@ -1161,7 +1128,8 @@ class DesktopConversationView:
         try:
             while time.perf_counter() < deadline:
                 next(job["iterator"])
-        except StopIteration:
+        except StopIteration as finished:
+            job["start"] = finished.value
             page = job["page"]
             page._restore_depth = 0
             with page.restore_batch():
@@ -1178,10 +1146,6 @@ class DesktopConversationView:
                 state.draft if state else "", dict(state.files) if state else {},
                 dict(state.images) if state else {}, state.usage if state else (0, 0, 0, 0))
             self._staged_restore = None
-            if job["phase"] > 1:
-                if not self._swap_restored_page(prepared, conversation, session_id):
-                    SessionPageCache.dispose(page)
-                return
             committed = self._commit_loaded_session(
                 project, session_id, title, from_sidebar, metadata, conversation,
                 announce=announce, cached=prepared)
@@ -1190,8 +1154,6 @@ class DesktopConversationView:
                     on_opened()
                 if from_sidebar:
                     w._set_status("")
-                if job["follow_up"] is not None:
-                    self._start_staged_restore(payload, start=job["follow_up"], phase=2)
             else:
                 page.deleteLater()
             return
@@ -1200,51 +1162,6 @@ class DesktopConversationView:
             self._report_open_failure(error, on_failure)
             return
         self._render_timer.start(0)
-
-    def _swap_restored_page(self, prepared, conversation, session_id):
-        """把后台补全的整页换到用户正在看的位置，不重跑一次会话提交。
-
-        首屏为了"点开就有"只画了最新几条；完整那页建好后在这里换上去。刻意不
-        走 `_commit_loaded_session`：会话早已提交，再跑一遍会重发 SessionResume
-        Hook、重建侧栏、重放草稿——用户等的是内容，不是又一轮副作用。
-        """
-        w = self.window
-        page = prepared.transcript
-        previous = w.transcript
-        if page is previous:
-            return False
-        if self._view_conversation is not conversation or w.conversation is not conversation:
-            return False
-        # 用户在后台补页期间往上读了：整页换上去会顶掉阅读位置。
-        # 保留当前页，接近顶部时自动增补更早的消息。
-        if not previous.follow_bottom or self._history_start < prepared.history_start:
-            return False
-        page._restore_depth = 0
-        page._needs_state_replay = False
-        page.setUpdatesEnabled(True)
-        page.setGeometry(previous.geometry())
-        w.transcript = page
-        w.stage.transcript = page
-        self._connected_transcript = page
-        if not page.property('sessionHistoryConnected'):
-            page.loadEarlierRequested.connect(self._load_earlier_messages)
-            page.setProperty('sessionHistoryConnected', True)
-        self._connect_session_actions(page)
-        self._history_conversation = conversation
-        self._history_start = prepared.history_start
-        self._view_history_version = prepared.history_version
-        self._view_archive_version = prepared.archive_version
-        page.follow_bottom = previous.follow_bottom
-        page.show()
-        previous.hide()
-        previous.deleteLater()
-        w._layout_stage()
-        bar = page.verticalScrollBar()
-        with QSignalBlocker(bar):
-            bar.setValue(bar.maximum())
-        page._update_edge_fade()
-        return True
-
 
     def _commit_loaded_session(self, project, session_id, title, from_sidebar, metadata, conv, *, announce=True, cached=None):
         w = self.window
@@ -1441,8 +1358,11 @@ class DesktopConversationView:
         self._history_conversation = w.conversation
         self._history_start = start_index
         with w.transcript.restore_batch(preserve_scroll=preserve_scroll):
-            self._build_conversation(start_index)
+            self._history_start = self._build_conversation(
+                start_index, fill_viewport=not preserve_scroll and restored_state is None
+                and session_key(w.project, w.session_id) not in self.session_states)
             self.window._layout_stage()
+            w.transcript.set_earlier_count(self._history_start)
         if restored_state is not None:
             self._restore_session_state(restored_state, rebuilt=True)
         self._view_history_version = history_version(w.conversation)
@@ -1452,9 +1372,55 @@ class DesktopConversationView:
             except (OSError, ValueError):
                 self._view_archive_version = None
 
-    def _build_conversation(self, start_index=0):
-        for _ in self._iter_build_conversation(start_index):
-            pass
+    def _size_initial_page(self, page):
+        """Measure hidden history in the final chat lane, not the welcome layout."""
+        w = self.window
+        width = max(1, w.stage.width())
+        height = max(1, w.stage.height() - w.compose_layout.sizeHint().height() - 12)
+        page.setGeometry(0, 0, width, height)
+        lane = w.compose_group.geometry()
+        scrollbar = page.verticalScrollBar().sizeHint().width()
+        page.set_reading_inset(lane.left(), width - lane.left() - lane.width() - scrollbar)
+
+    @staticmethod
+    def _turn_start(history, start):
+        # Tool requests/results are archive records, not independent chat rows.
+        # Never publish half a turn with a different clock or elapsed time.
+        while start > 0 and not (history[start].role == 'user' and not history[start].tool_results):
+            start -= 1
+        return start
+
+    def _iter_prepare_history(self, start, *, transcript, conversation, fill_viewport):
+        """Prepare complete turns and enough visible rows before the first paint.
+
+        A record/character budget alone can yield a single collapsed tool group.
+        Extend that page while hidden until it fills the actual reading viewport
+        or reaches the archive beginning. Older, offscreen history stays paged.
+        """
+        history = conversation.history
+        if fill_viewport and start < len(history):
+            start = self._turn_start(history, start)
+        while True:
+            yield from self._iter_build_conversation(start, transcript=transcript, conversation=conversation)
+            if not fill_viewport or start == 0:
+                return start
+            self._size_initial_page(transcript)
+            for message in transcript.messages:
+                message.show()
+            transcript._relayout_rows(force=True)
+            if transcript.rows.minimumSize().height() > transcript.viewport().height():
+                return start
+            start = self._turn_start(history, history_window_start(history, start))
+
+    def _build_conversation(self, start_index=0, *, fill_viewport=False):
+        iterator = self._iter_prepare_history(start_index, transcript=self.window.transcript,
+                                             conversation=self.window.conversation,
+                                             fill_viewport=fill_viewport)
+        while True:
+            try:
+                next(iterator)
+            except StopIteration as finished:
+                return finished.value
 
     def _iter_build_conversation(self, start_index=0, *, transcript=None, conversation=None, end_index=None):
         w = self.window
@@ -1472,6 +1438,7 @@ class DesktopConversationView:
 
         def finish_turn():
             if assistant_row is not None and assistant_row.activity is not None:
+                assistant_row.stream.replaying_history = False
                 if assistant_body_parts:
                     full_body = "".join(assistant_body_parts)
                     if assistant_visible_chars < len(full_body):
@@ -1503,6 +1470,7 @@ class DesktopConversationView:
                     assistant_row = transcript.start_message("assistant", "", created_at=message.created_at,
                                                         historical=True)
                     assistant_row.add_activity()
+                    assistant_row.stream.begin_history()
                     assistant_body_parts = []
                     assistant_visible_chars = 0
                 if message.thinking_blocks and w.show_thinking:
@@ -1524,14 +1492,14 @@ class DesktopConversationView:
             for call in message.tool_uses:
                 arguments = call.input if isinstance(call.input, dict) else {}
                 transcript.tool_event(ToolEvent(call.tool_use_id, call.name, arguments, Phase.REQUESTED))
-                records[call.tool_use_id] = transcript.activity()
+                records[call.tool_use_id] = (transcript.activity(), call)
                 yield index
             if message.tool_uses:
                 assistant_body_parts = []
                 assistant_visible_chars = 0
             for result in message.tool_results:
-                activity = records.get(result.tool_use_id)
-                if activity is None:
+                pending = records.get(result.tool_use_id)
+                if pending is None:
                     # A bounded first page can begin between a tool request and
                     # its result. Recreate just that record from the earlier
                     # source so the visible result remains inspectable.
@@ -1546,8 +1514,8 @@ class DesktopConversationView:
                     arguments = call.input if isinstance(call.input, dict) else {}
                     transcript.tool_event(ToolEvent(call.tool_use_id, call.name, arguments, Phase.REQUESTED))
                     assistant_row = transcript.current
-                    activity = records[result.tool_use_id] = transcript.activity()
-                record = activity.records[result.tool_use_id]
+                    pending = records[result.tool_use_id] = (transcript.activity(), call)
+                activity, call = pending
                 content = result.content
                 if len(content) <= 30_000:
                     try:
@@ -1556,7 +1524,8 @@ class DesktopConversationView:
                             content = str(decoded["content"])
                     except (ValueError, TypeError):
                         pass
-                activity.tool_event(ToolEvent(result.tool_use_id, record.name, record.arguments, Phase.END, Result(content, result.is_error)))
+                arguments = call.input if isinstance(call.input, dict) else {}
+                activity.tool_event(ToolEvent(result.tool_use_id, call.name, arguments, Phase.END, Result(content, result.is_error)))
                 activity.phase_label.hide()
                 yield index
             yield index

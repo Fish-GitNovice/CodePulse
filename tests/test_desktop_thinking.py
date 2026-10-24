@@ -52,7 +52,9 @@ def test_first_output_shows_streaming_phase_without_delaying_content(transcript,
         assert transcript.current.body.toPlainText() == "第一段响应"
     else:
         transcript.reasoning("推理已到达")
-        assert activity.reasoning.toPlainText() == "推理已到达"
+        thought = next(iter(activity._thought_rows.values()))
+        assert thought.text == "推理已到达"
+        assert thought.browser is not None and thought.browser.toPlainText() == "推理已到达"
     assert label.phase == 'model_streaming' and label._fade_started is None
     transcript.append_text("第二段响应")
     activity.set_phase("正在回复")
@@ -193,24 +195,24 @@ def test_live_processing_time_survives_response_and_retry_then_freezes(transcrip
     assert activity.summary_toggle.text() == frozen
 
 
-def test_actual_reasoning_collapses_for_answer_and_reopens_as_markdown(transcript, qapp):
+def test_actual_reasoning_stays_in_place_and_reopens_as_markdown(transcript, qapp):
     message = transcript.current
     activity = transcript.activity()
     transcript.reasoning('**检查目录**，再核对入口。')
-    assert activity.reasoning.isVisible()
+    thought = next(iter(activity._thought_rows.values()))
+    # 流式中的思考就地展开：内容长在它发生的位置，不再汇总到顶部一个总块。
+    assert thought.browser is not None and thought.browser.isVisible()
     assert activity.phase_label.text() == '思考中'
     transcript.append_text('### 结果\n\n正文保持可见。')
     qapp.processEvents()
-    assert not activity.reasoning_label.isChecked() and activity.reasoning.isHidden()
+    # 正文到达不折叠思考块，读者仍然能在原位看到「想过什么」。
+    assert thought.browser.isVisible()
     assert activity.phase_label.text() == '' and activity.phase_label.isHidden()
     activity.finish()
     answer = message.body.toPlainText()
     activity.summary_toggle.click()
     activity.activities_toggle.click()
-    thought = next(iter(activity._thought_rows.values()))
-    assert thought.browser is None and thought.isVisible()
-    thought.toggle.click()
-    assert thought.browser.isVisible()
+    assert thought.isVisible() and thought.browser.isVisible()
     assert '**' not in thought.browser.toPlainText()
     assert message.body.isVisible() and message.body.toPlainText() == answer
     cursor = QTextCursor(thought.browser.document())
@@ -259,7 +261,7 @@ def test_waiting_has_live_elapsed_without_branding_or_invented_reasoning(transcr
     assert message.heading.isHidden()
     assert activity.summary_toggle.isHidden()
     assert activity.phase_label.isVisible()
-    assert activity._reasoning_browser is None
+    assert activity._thought_rows == {}
     assert not activity.has_reasoning()
     activity.started = time.monotonic()-21
     changes = []
@@ -283,17 +285,18 @@ def test_reasoning_uses_scrollable_upright_text_and_preserves_reading_position(t
         transcript.reasoning(text)
         for _ in range(5):
             qapp.processEvents()
-        browser = activity.reasoning
+        thought = next(iter(activity._thought_rows.values()))
+        browser = thought.browser
         assert activity.process_content.isVisible()
         for _ in range(5):
             qapp.processEvents()
-        assert activity.reasoning_label.text() == '思考过程'
-        assert str(len(text)) in activity.reasoning_label.toolTip()
+        assert thought.toggle.text() == '思考过程'
+        assert str(len(text)) in thought.toggle.toolTip()
         assert browser.toPlainText() == text
-        assert browser.height() <= 200 and browser.verticalScrollBar().maximum() > 0
-        # 思考区现在是"2px 左侧竖线 + 内缩"的引用条样式（desktop_chat._apply_reasoning_style），
-        # 与正文拉开层级——旧契约"无边框"已随该设计废弃。
-        assert "border-left:2px solid" in browser.styleSheet()
+        # 流式期间单块限高滚动：长思考不把过程区顶成一整屏。
+        assert browser.height() <= thought.LIVE_HEIGHT and browser.verticalScrollBar().maximum() > 0
+        # 思考区是"左侧竖线 + 内缩"的引用条样式，与正文拉开层级。
+        assert "border-left:1px solid" in browser.styleSheet()
         cursor = QTextCursor(browser.document())
         cursor.movePosition(QTextCursor.MoveOperation.Start)
         assert not cursor.charFormat().fontItalic()
@@ -308,6 +311,8 @@ def test_reasoning_uses_scrollable_upright_text_and_preserves_reading_position(t
         assert not activity.phase_label.show_elapsed
         assert activity.summary_toggle.isHidden()  # Live process already visible.
         activity.finish()
+        # 结束后放开块内高度上限：整段思考一次读完，不再内部滚动。
+        assert browser.height() > thought.LIVE_HEIGHT or browser.verticalScrollBar().maximum() == 0
         assert activity.summary_toggle.isVisible()
         activity.summary_toggle.click()
         assert activity.activities_toggle.isVisible() and activity.activities_toggle.text() == '进行了思考'
@@ -335,7 +340,7 @@ def test_busy_state_hides_new_reply_without_hiding_completed_history(transcript,
 
 @pytest.mark.parametrize("chosen", [theme.LIGHT, theme.DARK])
 @pytest.mark.parametrize("reasoning_first", [False, True])
-def test_thinking_precedes_tool_rounds_and_footer_follows_answer(transcript, qapp, chosen, reasoning_first):
+def test_thinking_sits_where_it_happened_and_footer_follows_answer(transcript, qapp, chosen, reasoning_first):
     original = theme.current()
     try:
         theme.set_theme(chosen)
@@ -356,13 +361,21 @@ def test_thinking_precedes_tool_rounds_and_footer_follows_answer(transcript, qap
             for _ in range(5):
                 qapp.processEvents()
             assert activity.phase_label.isVisible()
-            reasoning_top = activity.reasoning_label.mapTo(activity, QPoint()).y()
-            for record in activity.records.values():
-                assert reasoning_top + activity.reasoning_label.height() <= record.mapTo(activity, QPoint()).y()
             message = transcript.current
             if message.body.isVisible():
                 assert (activity.mapTo(message, QPoint()).y()+activity.height()
                         <= message.body.mapTo(message, QPoint()).y())
+        # 每段思考落在它发生的位置上，而不是全部堆到过程区顶部。
+        thoughts = list(activity._thought_rows.values())
+        first_tool = activity.tools.indexOf(activity.records["read-1"])
+        if reasoning_first:
+            assert len(thoughts) == 1
+            assert activity.tools.indexOf(thoughts[0]) < first_tool
+        else:
+            assert len(thoughts) == 2
+            second_tool = activity.tools.indexOf(activity.records["read-2"])
+            assert first_tool < activity.tools.indexOf(thoughts[0]) < second_tool
+            assert activity.tools.indexOf(thoughts[1]) > second_tool
         transcript.append_text("工具完成后的最终回答。")
         transcript.current.stream.flush()
         for _ in range(5):

@@ -5,7 +5,7 @@ import time
 
 from PIL import Image
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLineEdit, QListWidget, QWidget
+from PySide6.QtWidgets import QApplication, QComboBox, QLineEdit, QListWidget, QPushButton, QWidget
 import yaml
 
 from codepulse.agent import Phase, ToolEvent
@@ -18,9 +18,10 @@ from test_desktop_model_settings import qapp, window, open_models_page  # noqa: 
 def add_image(page, model="offline-image-model"):
     page._edit(0)
     editor = page._editor
-    editor._model_purpose.setCurrentIndex(1)
+    editor._base_url.setText("https://gateway.example/v1")
     editor._model.setCurrentText(model)
     editor._add_model()
+    page.image_combo.setCurrentIndex(page.image_combo.findText("图片生成使用：" + model))
     return editor
 
 
@@ -38,7 +39,7 @@ def test_browsing_unified_models_does_not_write_or_show_separate_image_form(qapp
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
 
 
-def test_image_model_reuses_connection_and_stays_out_of_chat_picker(qapp, window):
+def test_added_model_reuses_connection_and_is_available_to_chat_and_images(qapp, window):
     window._apply_settings(replace(window.preferences, enabled_tools=("read", "write")))
     dialog, page = open_models_page(window)
     before = read_mapping(page.config_path())
@@ -48,9 +49,9 @@ def test_image_model_reuses_connection_and_stays_out_of_chat_picker(qapp, window
     assert actual.api_key == window.providers[0].api_key == "sk-test"
     assert actual.base_url == window.providers[0].base_url
     assert "generate_image" in window.preferences.enabled_tools
-    assert window.provider_menu.count() == page.active_combo.count() == 1
+    assert window.provider_menu.count() == page.active_combo.count() == 2
     assert window.providers[0].model == "deepseek-chat"
-    assert len(load(page.config_path()).image_providers) == 1
+    assert len(load(page.config_path()).image_providers) == 2
     data = read_mapping(page.config_path())
     assert data["mcp_servers"] == before["mcp_servers"]
     assert set(data["image_generation"]) == {"provider"}
@@ -112,14 +113,14 @@ def test_multiple_image_models_default_switch_survives_reopening(qapp, window):
     editor = add_image(page, "image-one")
     editor._model.setCurrentText("image-two")
     editor._add_model()
-    assert page.image_combo.count() == 2
-    page.image_combo.setCurrentIndex(1)
+    assert page.image_combo.count() == 3
+    page.image_combo.setCurrentIndex(2)
     assert load_image_config(page.config_path()).model == "image-two"
     assert window.provider_index == 0
     dialog.reject()
     _, reopened = open_models_page(window)
     assert reopened.image_combo.currentText().endswith("image-two")
-    assert reopened.active_combo.count() == 1
+    assert reopened.active_combo.count() == 3
 
 
 def test_inherited_legacy_defaults_are_copied_without_changing_global_file(qapp, window):
@@ -175,23 +176,26 @@ def test_inherited_name_collision_keeps_selected_model_and_connections_separate(
     assert load_image_config(page.config_path()).model == "selected-image"
 
 
-def test_removing_last_image_model_does_not_fall_back_to_legacy(qapp, window):
+def test_removing_image_default_keeps_remaining_model_usable_for_both(qapp, window):
     _, page = open_models_page(window)
     editor = add_image(page)
     editor._remove_model("offline-image-model")
-    assert not load_image_config(page.config_path()).configured
-    assert read_mapping(page.config_path())["image_generation"]["provider"] is None
-    assert len(window.providers) == 1 and page.image_combo.count() == 0
+    assert load_image_config(page.config_path()).model == "deepseek-chat"
+    assert read_mapping(page.config_path())["image_generation"]["provider"] == "deepseek"
+    assert len(window.providers) == 1 and page.image_combo.count() == 1
 
 
-def test_last_chat_model_cannot_be_converted_to_image(qapp, window):
+def test_editor_has_no_role_controls_and_existing_model_is_ready_for_both(qapp, window):
     _, page = open_models_page(window)
-    editor = add_image(page)
+    page._edit(0)
+    editor = page._editor
     before = page.config_path().read_bytes()
-    editor._change_model_purpose("deepseek-chat", "image")
-    assert "聊天模型" in editor._status.text()
+    assert editor.panel.findChild(QComboBox, "modelPurpose") is None
+    assert editor.panel.findChild(QComboBox, "providerModelPurpose") is None
+    assert not editor.panel.findChild(QPushButton, "providerModelTest").isHidden()
+    assert load_image_config(page.config_path()).model == window.providers[0].model
+    assert page.active_combo.count() == page.image_combo.count() == 1
     assert page.config_path().read_bytes() == before
-    editor._change_model_purpose("deepseek-chat", "chat")
 
 
 def test_external_changes_are_kept_when_image_editor_is_stale(qapp, window):

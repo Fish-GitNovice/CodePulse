@@ -181,7 +181,8 @@ def build_settings(builder):
 
     def models_saved():
         result = commit()
-        if result is True and model_page.image_provider() is not None:
+        if result is True and (model_page.image_provider() is not None
+                               or model_page.image_defaults.get("backend") == "comfyui"):
             tool_boxes["generate_image"].setChecked(True)
         return result
 
@@ -209,7 +210,7 @@ def build_settings(builder):
     tool_boxes = {}
     tool_descriptions = {
         'read': '读取文件中的文本内容', 'read_image': '查看图片内容',
-        'generate_image': '使用已配置的图片生成模型保存图片素材',
+        'generate_image': '使用图片生成模型或 ComfyUI 服务保存图片素材',
         'find': '按文件名查找文件', 'search': '在文件中搜索文字',
         'write': '创建或写入文件', 'edit': '修改现有文件内容',
         'run': '执行终端命令', 'web_search': '搜索互联网信息',
@@ -263,7 +264,7 @@ def build_settings(builder):
                              or any(row.isVisibleTo(frame) for row in frame.findChildren(SettingRow)))
         if query and query in "通用设置外观appearance":
             found.add(0)
-        if not query or query in "模型连接服务商密钥apikey接口添加编辑测试图片生成生图image图片服务接入":
+        if not query or query in "模型连接服务商密钥apikey接口添加编辑测试图片生成生图image图片服务接入comfyui局域网moss工作流":
             found.add(1)
         if found:
             selected = (min(matching_categories) if matching_categories else

@@ -72,3 +72,19 @@ def test_search_success_retains_source_cards(record_factory):
     assert record._card.objectName() == 'toolResultCard'
     assert any(label.text() == '天气预报' for label in record._card.findChildren(QLabel))
     assert not record.content.isVisible()
+
+
+@pytest.mark.parametrize('payload', [
+    {'stdout': '', 'stderr': 'fatal: not a git repository', 'exit_code': 128, 'shell': 'cmd', 'cwd': 'C:/project'},
+    {'stdout': '3 failed, 12 passed', 'stderr': '', 'exit_code': 1},
+    {'stdout': 'partial test output', 'stderr': '', 'exit_code': -1, 'timed_out': True, 'timeout_seconds': 5},
+])
+def test_command_failure_exposes_actual_reason_and_partial_output(record_factory, payload):
+    output = json.dumps(payload)
+    if payload.get('timed_out'):
+        output += '\n命令超时，已终止。'
+    record = record_factory('run', {'command': 'check project'}, output, failed=True)
+    visible = '\n'.join(label.text() for label in record._card.findChildren(QLabel))
+    assert str(payload['exit_code']) in visible or '5 秒' in visible
+    assert (payload['stderr'] or payload['stdout']) in visible
+    assert '工具返回错误，未能完成本次操作' not in visible

@@ -1,12 +1,13 @@
 """Decision engine implementing the five permission defense layers."""
 from __future__ import annotations
 
-import re
 import math
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from .blacklist import dangerous_command_reason
+from .commands import command_kind, command_parts
+from ..shell_runtime import SHELL_NAMES, command_identity
 from .models import PermissionDecision, PermissionMode, PermissionRequest
 from .persist import persist_local_allow, persist_local_directory
 from .rule import RuleSet, normalize_tool
@@ -18,7 +19,6 @@ COMMAND_TOOLS = {"run"}
 NETWORK_TOOLS = {"web_search", "web_fetch", "get_weather"}
 SKILL_TOOLS = {"load_skill", "install_skill"}
 FILE_TOOLS = READ_TOOLS | WRITE_TOOLS
-_SAFE_COMMANDS = re.compile(r"^(?:pwd|git\s+status(?:\s+(?:--short|--branch|--porcelain(?:=v[12])?|-sb|-s|-b))*|git\s+log(?:\s+(?:--oneline|--stat|--no-decorate|--decorate|--all|-[0-9]+))*|git\s+diff(?:\s+(?:--stat|--name-only|--name-status|--cached|--staged|--check|--no-ext-diff|--no-textconv))*|git\s+branch(?:\s+(?:--list|--all|-a|-r))*|ls(?:\s+-(?:l|a|h|la|al|lah))*|dir(?:\s+/(?:b|a|s))*)$", re.I)
 
 
 def _content(tool: str, args: dict[str, Any]) -> str:
@@ -27,7 +27,7 @@ def _content(tool: str, args: dict[str, Any]) -> str:
             return " ".join(str(args.get(key, "")) for key in ("province", "city", "location_id")).strip()
         return str(args.get("query" if tool == "web_search" else "url", ""))
     if tool == "run":
-        return str(args.get("command", ""))
+        return command_identity(str(args.get("command", "")), args.get("shell"))
     if tool in WRITE_TOOLS or tool in {"read", "read_image"}:
         return str(args.get("path", ""))
     if tool == "load_skill":
@@ -156,7 +156,7 @@ class PermissionEngine:
         for key in required:
             if not isinstance(args.get(key), str) or (key not in {"content", "new_string"} and not args[key].strip()):
                 return PermissionDecision("deny", f"参数 {key} 必须为有效字符串", "invalid_arguments")
-        optional = {"path", "glob"} if tool == "search" else {"path"} if tool == "find" else {"size"} if tool == "generate_image" else {"timeout"} if tool == "run" else {"offset", "limit"} if tool == "read" else set()
+        optional = {"path", "glob"} if tool == "search" else {"path"} if tool == "find" else {"size"} if tool == "generate_image" else {"timeout", "shell"} if tool == "run" else {"offset", "limit"} if tool == "read" else set()
         for key, item in args.items():
             if tool == "read" and key in {"offset", "limit"}:
                 if isinstance(item, bool) or not isinstance(item, int) or not 1 <= item <= (2000 if key == "limit" else 10000000):
@@ -176,11 +176,19 @@ class PermissionEngine:
             return PermissionDecision("deny", "文件路径无效", "invalid_arguments")
         if tool == "run" and "\0" in args["command"]:
             return PermissionDecision("deny", "命令包含空字符", "invalid_arguments")
+        if tool == "run" and "shell" in args and args["shell"] not in SHELL_NAMES:
+            return PermissionDecision("deny", "shell 必须是 cmd、powershell、pwsh、sh 或 bash", "invalid_arguments")
         value = _content(tool, args)
         if tool == "run":
-            reason = dangerous_command_reason(value)
+            reason = dangerous_command_reason(args["command"])
             if reason:
                 return PermissionDecision("deny", reason, "dangerous_command")
+            # A denied command cannot hide behind a different shell or a safe
+            # first segment. All denies still precede mode and reusable grants.
+            for part in [args["command"], *command_parts(args["command"])]:
+                part_rule = self.rules.evaluate(tool, part)
+                if part_rule and part_rule[0] == "deny":
+                    return PermissionDecision("deny", part_rule[1], "rule")
 
         outside = tool in FILE_TOOLS and not self.sandbox.contains(str(args.get("path", ".")))
 
@@ -210,13 +218,12 @@ class PermissionEngine:
         if (tool, value) in self._session_allows:
             return PermissionDecision("allow", "本次会话已允许", "session_allow")
 
-        if tool == "run" and not re.search(r"[\r\n]", value) and _SAFE_COMMANDS.fullmatch(value.strip()):
-            safe = True
-            if re.match(r"^git\s+diff\b", value.strip(), re.I):
-                flags = set(value.strip().split()[2:])
-                safe = {"--no-ext-diff", "--no-textconv"} <= flags
-            if safe:
+        if tool == "run":
+            kind = command_kind(args["command"], self.sandbox)
+            if kind == "read_only":
                 return PermissionDecision("allow", "安全只读命令", "safe_command")
+            if kind == "project_task" and self.mode == "acceptEdits":
+                return PermissionDecision("allow", "帮我批准模式：自动执行项目测试、构建或检查", "project_command")
 
         if tool in READ_TOOLS:
             return PermissionDecision("allow", "只读工具", "read_only")

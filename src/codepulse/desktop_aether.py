@@ -560,7 +560,7 @@ def side_tool(symbol, tooltip, callback, *, checkable=False):
 def build_navigation(n):
     w = n.w
     side = QVBoxLayout(w.navigation_sidebar)
-    side.setContentsMargins(12, 0, 12, 12)
+    side.setContentsMargins(12, 0, 12, 8)
     side.setSpacing(8)
     from .desktop_shell import WORKSPACE_HEADER_HEIGHT
     n.sidebar_header = QWidget()
@@ -620,9 +620,10 @@ def build_navigation(n):
     settings.setCheckable(True)
     settings.setProperty('navigationGlyph', 'settings')
     settings.setToolTip('设置 · Ctrl+,')
+    settings.setFixedWidth(132)
     settings.clicked.connect(w.open_settings)
     n.settings_destination = settings
-    side.addWidget(settings)
+    side.addWidget(settings, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom)
     n.scope = QTabBar(w)
     n.scope.addTab("全部会话")
     n.scope.addTab("当前项目")
@@ -639,6 +640,7 @@ def build_navigation(n):
     theme.style_widget(n.more, 'QPushButton { background:transparent; border:1px solid transparent; border-radius:5px; padding:0; } QPushButton:hover, QPushButton:focus { background:@hover; }')
     n.more.clicked.connect(n.open_menu)
     w.conversation_header.layout().addWidget(n.more)
+    n.more.hide()
 
     QShortcut(QKeySequence("Ctrl+\\"), w, activated=w._toggle_sidebar)
     if w._settings.value("navigation/collapsed", False, type=bool):

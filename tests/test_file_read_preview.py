@@ -15,6 +15,26 @@ def test_numbered_snapshot_preserves_indent_and_original_numbers():
     assert snapshot_lines('first\nsecond', {'start_line': 40})[0] == [(40, 'first'), (41, 'second')]
 
 
+def test_read_pagination_hint_is_not_treated_as_source_code():
+    output = '   200\treturn value\n[truncated] 下一页：offset=201，limit=200'
+    assert snapshot_lines(output, {'offset': 200}) == ([(200, 'return value')], True)
+    assert snapshot_lines('value\nother', {'offset': 40}) == ([(40, 'value'), (41, 'other')], False)
+    assert snapshot_lines('（空文件或已到文件末尾）', {}) == ([], False)
+
+
+def test_long_line_preview_keeps_full_copy_without_coloring_the_whole_line(record_factory):
+    from codepulse.desktop_file_preview import MAX_HIGHLIGHT_CHARS
+    source = 'const value=123; ' * 6000
+    record = record_factory('read', {'path': 'packed.js'}, '1\t' + source)
+    card = record._card
+    assert card.code.toPlainText() == source
+    QApplication.processEvents()
+    ranges = card.code.document().firstBlock().layout().formats()
+    assert ranges and max(item.start + item.length for item in ranges) <= MAX_HIGHLIGHT_CHARS
+    card.copy_button.click()
+    assert QApplication.clipboard().text() == source
+
+
 def test_long_file_folds_middle_but_copy_keeps_every_captured_line(record_factory, tmp_path):
     path = tmp_path / 'snapshot.py'
     path.write_text('different current content', encoding='utf-8')

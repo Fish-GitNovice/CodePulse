@@ -18,7 +18,7 @@ QWidget { font-family:__QUESTION_FONT__; }
 QFrame#clarificationCard { background:@sheet; border:1px solid @border; border-radius:16px; }
 QLabel { background:transparent; border:none; color:@ink; font-size:14px; }
 QLabel#clarificationHeading, QLabel#clarificationHint { color:@muted; font-size:12px; }
-QLabel#clarificationQuestion { font-size:15px; font-weight:600; }
+QLabel#clarificationQuestion { font-size:15px; font-weight:500; }
 QPushButton[questionOption="true"] { text-align:left; color:@ink; background:transparent;
     border:1px solid @border; border-radius:8px; padding:7px 10px; font-size:14px; }
 QPushButton[questionOption="true"]:hover { background:@hover; }
