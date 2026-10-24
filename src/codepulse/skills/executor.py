@@ -73,8 +73,12 @@ class Executor:
             ui.error("模型尚未就绪，请稍后重试。")
             return
         # 热加载：每次执行重读磁盘上的 SKILL.md，改完立即生效（失败回退缓存）。
-        skill.prompt_body = fresh_body(skill)
-        rendered = render_body(skill, args)
+        try:
+            skill.prompt_body = fresh_body(skill)
+            rendered = render_body(skill, args)
+        except ValueError as exc:
+            ui.error(str(exc))
+            return
         if not skill.meta.is_fork():
             ui.inject_and_send(f"/{name}", rendered)
             return

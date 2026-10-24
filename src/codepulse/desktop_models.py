@@ -17,6 +17,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QVBoxLay
 
 from . import desktop_theme as theme
 from .config import ConfigError, ProviderConfig, config_version, project_config_path, provider_mapping
+from .desktop_popup import attach_popup_trigger_reset
 from .desktop_ui import AnimatedComboBox
 from .llm.probe import probe_provider
 from .provider_catalog import resolve_provider
@@ -120,6 +121,7 @@ class ModelsPage:
         project: Path,
         notify: Callable[[], None] | None = None,
         image_path: Path | None = None,
+        video_path: Path | None = None,
     ) -> None:
         self._layout = layout
         self._card = card
@@ -132,6 +134,7 @@ class ModelsPage:
         self._source_version = config_version(config_path)
         self._project = project
         self._image_path = image_path or config_path
+        self._video_path_hint = video_path
         self._image_error = None
         self._renamed_images = {}
         self._draft.extend(self._image_entries())
@@ -228,7 +231,6 @@ class ModelsPage:
     # ── 组装 ──────────────────────────────────────────────
 
     def build(self) -> AnimatedComboBox:
-        ui = _ui()
         layout = self._layout
 
         self._overview = QWidget()
@@ -280,6 +282,20 @@ class ModelsPage:
         from .desktop_comfyui import ComfyUISettings
         self.comfyui_settings = ComfyUISettings(self.image_defaults, self._save_image_backend, self._overview)
         overview.addWidget(self.comfyui_settings)
+        from .comfyui_video import video_config_path
+        from .image_generation import read_mapping
+        self._video_path = self._video_path_hint or video_config_path(self._project, fallback=self._image_path)
+        if "video_generation" not in read_mapping(self._video_path):
+            self._video_path = self._config_path
+        self._video_original = deepcopy(read_mapping(self._video_path).get("video_generation", {}))
+        video = deepcopy(self._video_original) if isinstance(self._video_original, dict) else {}
+        if not video.get("base_url"):
+            video["base_url"] = self.comfyui_settings.server.text()
+        self.video_defaults = video
+        self.video_settings = ComfyUISettings({"backend": "comfyui", "comfyui": video},
+                                               self._save_video_backend, self._overview, media="video")
+        overview.addWidget(self.video_settings)
+        self.comfyui_settings.server.textChanged.connect(self._share_comfy_address)
         self._editor_holder = QWidget()
         self._editor_layout = QVBoxLayout(self._editor_holder)
         self._editor_layout.setContentsMargins(0, 0, 0, 0)
@@ -353,6 +369,7 @@ class ModelsPage:
         # 卡片这一层不再放测试入口，菜单只留删除。
         delete = menu.addAction('删除提供商', lambda: self._delete(index))
         delete.setEnabled(len(indices) < len(self._draft))
+        attach_popup_trigger_reset(menu, more)
         header.addWidget(more)
         outer.addLayout(header)
         detail = note(self._model_summary(indices, active))
@@ -432,6 +449,30 @@ class ModelsPage:
                 self.image_defaults = previous
             return False
         self._refresh_image_combo()
+        return True
+
+    def _share_comfy_address(self, address):
+        # Until a separate video connection is explicitly saved, inherit the
+        # image server rather than making users enter the same address twice.
+        if not isinstance(self._video_original, dict) or not self._video_original.get("base_url"):
+            self.video_settings.server.setText(address)
+
+    def _save_video_backend(self, values):
+        from .comfyui_video import save_video_config
+        previous_version = config_version(self._config_path)
+        if self._video_path == self._config_path and previous_version != self._source_version:
+            self.video_settings.status.setText("配置已被其他窗口修改，请重新打开设置后保存视频工作流。")
+            return False
+        try:
+            save_video_config(self._video_path, values["comfyui"], expected=self._video_original)
+        except (ConfigError, OSError) as exc:
+            self.video_settings.status.setText(str(exc))
+            return False
+        self.video_defaults = deepcopy(values["comfyui"])
+        self._video_original = deepcopy(self.video_defaults)
+        if self._video_path == self._config_path and previous_version == self._source_version:
+            self._source_version = config_version(self._config_path)
+        self._notify()
         return True
 
     def _use(self, index: int) -> None:

@@ -18,8 +18,9 @@
 # 界面预览截图（preview_* / glass_probe 脚本生成，非源码）
 .codepulse/ui-preview/
 
-# 图像生成工具的输出目录（运行产物，非源码）
+# 图像 / 视频生成工具的输出目录（运行产物，非源码）
 generated-images/
+generated-videos/
 
 # 一次性排查探针与对照截图（下划线开头，用后即删，非源码）。
 # 例外：scripts/_desktop_qa.py 是 preview_* / check_* 共用的 QA 基础设施，必须保留。

@@ -44,6 +44,8 @@ from .sessions import delete_session, export_session, get_session_file_path, lis
 from .tool import Result
 
 SESSION_PROJECT_ROLE = Qt.ItemDataRole.UserRole + 1
+# 侧栏「最近」区最多平铺的会话数：再多就得滚动，空间树给正题让位。
+RECENT_LIMIT = 15
 # What one synchronous open may cost the GUI thread, in two measured terms.
 #
 # Opening a chat does two jobs: `load_session` parses the whole archive, and the
@@ -789,6 +791,36 @@ class DesktopConversationView:
         # 标题上的计数（「空间 (6)」）由 `navigation.refresh` 一起更新——它数的是
         # 空间数量，不是这里的会话数。
         navigation.refresh(entries)
+        # 「最近」区：同一份排序的头部若干条，跨空间平铺。行组件与展开
+        # 空间后的会话子列表同款，签名没变就不动列表（避免每次刷新都重建）。
+        recent = getattr(w, "recent_box", None)
+        if recent is not None:
+            visible_recent = entries[:RECENT_LIMIT]
+            signature = tuple((session.session_id, str(project), navigation.title(session),
+                               navigation.is_pinned(session.session_id, project))
+                              for session, project in visible_recent)
+            if signature != getattr(recent, "recent_signature", None):
+                recent.recent_signature = signature
+                with QSignalBlocker(recent):
+                    recent.clear()
+                    for session, project in visible_recent:
+                        recent.addItem(navigation.item(session, project))
+                from .desktop_navigation import ConversationDelegate
+                # Keep every recent row at full height; the shared sidebar
+                # viewport scrolls both sections together.
+                recent.reveal_extent = len(visible_recent) * ConversationDelegate.COMPACT_ROW_HEIGHT + 2
+            # 标题计数在签名门外即时刷新（箭头由 SectionHeading 自己画，不进文本）。
+            w.recent_heading.setText(f"最近 ({len(visible_recent)})")
+            w.recent_heading.setToolTip(
+                f"共 {len(entries)} 个会话" if len(entries) > len(visible_recent) else "")
+            has_recent = bool(visible_recent)
+            w.recent_heading.setVisible(has_recent)
+            w.recent_reveal.set_expanded(has_recent and w.recent_heading.isChecked(), recent.reveal_extent)
+            target = next((recent.item(row) for row in range(recent.count())
+                           if str(w._session_project(recent.item(row))) == str(w.project)
+                           and recent.item(row).data(Qt.ItemDataRole.UserRole) == w.session_id), None)
+            if target is not recent.currentItem():
+                recent.setCurrentItem(target)
 
     def _session_project(self, item) -> Path:
         """这条会话属于哪个项目；旧条目没记项目时回落到当前项目。"""
@@ -923,7 +955,7 @@ class DesktopConversationView:
 
     def _open_selected_session(self, item):
         w = self.window
-        w._close_settings_page()
+        w._show_chat()
         # 先把要用的值取成本地变量：跨项目时 `_set_project` 会刷新「最近」列表，
         # `sessions_box.clear()` 会把 item 的 C++ 对象销毁，之后再读就是
         # "Internal C++ object already deleted"。
@@ -947,7 +979,7 @@ class DesktopConversationView:
         if selection is None or self.window.busy:
             return
         project, session_id, title = selection
-        self.window._close_settings_page()
+        self.window._show_chat()
         self._request_session_open(project, session_id, title=title, from_sidebar=True, interactive=True)
 
     @staticmethod
@@ -1234,7 +1266,8 @@ class DesktopConversationView:
             w.input.setFocus()
             w.project_registry.visit_session(project, session_id)
             navigation = getattr(w, "sidebar_navigation", None)
-            if navigation is not None and w.selected_project is not None:
+            if (navigation is not None and w.selected_project is not None
+                    and project not in navigation.collapsed_projects):
                 navigation.expanded.add(project)
             w._refresh_sessions()
             w._layout_stage()

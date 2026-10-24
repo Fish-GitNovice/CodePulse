@@ -9,9 +9,18 @@ from typing import Any
 import yaml
 
 from .types import NAME_PATTERN, Skill, SkillMeta, SkillSource, ToolSpec, VALID_FORK_CONTEXTS, VALID_MODES
+from ..prompt.budget import SKILL_FILE_BYTES
 
 FRONTMATTER_DELIMITER = "---"
 TOOL_JSON = "tool.json"
+
+
+def read_skill_text(path: Path) -> str:
+    with path.open('rb') as handle:
+        data = handle.read(SKILL_FILE_BYTES + 1)
+    if len(data) > SKILL_FILE_BYTES:
+        raise ValueError(f'Skill 文件超过 {SKILL_FILE_BYTES} 字节上限：{path}')
+    return data.decode('utf-8-sig')
 
 
 def warn(message: str) -> None:
@@ -24,11 +33,11 @@ def parse_skill_dir(dir_path: str | Path, source: SkillSource) -> Skill:
     skill_md = directory / "SKILL.md"
     if not skill_md.is_file():
         raise FileNotFoundError(f"no SKILL.md in {directory}")
-    meta, body = parse_frontmatter_and_body(skill_md.read_text(encoding="utf-8"))
+    meta, body = parse_frontmatter_and_body(read_skill_text(skill_md))
     tool_specs: list[ToolSpec] = []
     tool_json = directory / TOOL_JSON
     if tool_json.is_file():
-        tool_specs = parse_tool_json(tool_json.read_text(encoding="utf-8"), base_dir=directory)
+        tool_specs = parse_tool_json(read_skill_text(tool_json), base_dir=directory)
     return Skill(meta=meta, prompt_body=body, source_dir=str(directory), source=source, tool_specs=tool_specs)
 
 
@@ -52,7 +61,7 @@ def parse_frontmatter_and_body(data: str) -> tuple[SkillMeta, str]:
         raise ValueError("allowed_tools 必须是列表")
     meta = SkillMeta(
         name=str(raw.get("name", "")).strip(),
-        description=str(raw.get("description", "")).strip(),
+        description=' '.join(str(raw.get("description", "")).split())[:256],
         allowed_tools=[str(item) for item in allowed],
         mode=str(raw.get("mode", "") or "").strip().lower() or "inline",
         fork_context=str(raw.get("fork_context", raw.get("context", "")) or "").strip().lower() or "none",
@@ -108,7 +117,7 @@ def parse_tool_json(data: str | bytes, *, base_dir: str | Path) -> list[ToolSpec
 def fresh_body(skill: Skill) -> str:
     """执行/激活时重读磁盘上的 SKILL.md（热加载）；失败回退缓存版本。"""
     try:
-        _, body = parse_frontmatter_and_body((Path(skill.source_dir) / "SKILL.md").read_text(encoding="utf-8"))
+        _, body = parse_frontmatter_and_body(read_skill_text(Path(skill.source_dir) / "SKILL.md"))
         return body
     except (OSError, ValueError) as exc:
         warn(f"skill {skill.meta.name}: 重读 SKILL.md 失败，使用缓存版本（{exc}）")

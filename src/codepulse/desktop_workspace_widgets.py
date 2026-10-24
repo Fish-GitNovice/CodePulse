@@ -3,7 +3,7 @@ from pathlib import Path, PurePosixPath
 import re
 
 from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QKeySequence, QPainter, QPalette, QPen, QShortcut, QTextCursor
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit, QPushButton,
     QSizePolicy, QStyledItemDelegate, QStyle, QTreeView, QVBoxLayout, QWidget,
@@ -11,7 +11,9 @@ from PySide6.QtWidgets import (
 
 from .desktop_file_preview import NumberedCode
 from .desktop_diff import ADDED_COLOR, REMOVED_COLOR
+from .desktop_ui import SectionHeading
 from .desktop_typography import text_font
+from .desktop_workspace_data import VIDEO_SUFFIXES
 from . import desktop_theme as theme
 
 
@@ -114,9 +116,67 @@ class WorkspaceTree(_NoFocusRing, QTreeView):
         self.setDragDropMode(QTreeView.DragDropMode.DragOnly)
         self.setDefaultDropAction(Qt.DropAction.CopyAction)
 
+    def drawBranches(self, painter, rect, index):
+        super().drawBranches(painter, rect, index)
+        # A QSS branch background suppresses Qt's native disclosure indicator.
+        # Draw it separately so hover and selection cannot replace the arrow.
+        if rect.isEmpty() or not self.model().hasChildren(index):
+            return
+        rtl = self.layoutDirection() == Qt.LayoutDirection.RightToLeft
+        x = rect.left()+self.indentation()/2 if rtl else rect.right()+1-self.indentation()/2
+        y = rect.center().y()+.5
+        if self.isExpanded(index):
+            points = ((x-4, y-2), (x+4, y-2), (x, y+2))
+        else:
+            direction = -1 if rtl else 1
+            points = ((x-2*direction, y-4), (x+2*direction, y), (x-2*direction, y+4))
+        arrow = QPainterPath()
+        arrow.moveTo(*points[0])
+        for point in points[1:]:
+            arrow.lineTo(*point)
+        arrow.closeSubpath()
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillPath(arrow, theme.token_color('muted'))
+        painter.restore()
+
 
 class WorkspaceResults(_NoFocusRing, QListWidget):
     pass
+
+
+class ArtifactChipDelegate(QStyledItemDelegate):
+    """产物行画成常驻灰底的圆角胶囊：宽度贴合图标和文件名，不再撑满整列。
+
+    灰底原来只在悬停时出现、长度还跟着动作列的列宽走；胶囊化后灰底常驻，
+    宽度只包住内容，超长文件名在列宽内中段省略。
+    """
+
+    def sizeHint(self, option, index):
+        return QSize(0, 32)
+
+    def paint(self, painter, option, index):
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        row = option.rect.adjusted(0, 1, 0, -1)
+        font = text_font(14)
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        available = max(24, row.width() - 48)
+        text = metrics.elidedText(index.data() or '', Qt.TextElideMode.ElideMiddle, available)
+        width = min(row.width(), 36 + metrics.horizontalAdvance(text) + 12)
+        chip = row.adjusted(0, 0, -round(row.width() - width), 0)
+        painter.setPen(Qt.PenStyle.NoPen)
+        active = option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver)
+        painter.setBrush(theme.token_color('selected' if active else 'hover'))
+        painter.drawRoundedRect(chip, 8, 8)
+        decoration = index.data(Qt.ItemDataRole.DecorationRole)
+        if isinstance(decoration, QIcon):
+            decoration.paint(painter, QRect(chip.x() + 8, row.center().y() - 10, 20, 20))
+        painter.setPen(theme.token_color('ink'))
+        painter.drawText(chip.adjusted(36, 0, -12, 0),
+                         int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), text)
+        painter.restore()
 
 
 class WorkbenchChangeDelegate(QStyledItemDelegate):
@@ -133,7 +193,8 @@ class WorkbenchChangeDelegate(QStyledItemDelegate):
             painter.drawRoundedRect(rect, 7, 7)
         path = PurePosixPath(str(index.data() or '').replace('\\', '/'))
         _, added, removed = index.data(Qt.ItemDataRole.UserRole) or ('M', 0, 0)
-        kind = 'python' if path.suffix == '.py' else 'markdown' if path.suffix == '.md' else 'code_color'
+        kind = ('python' if path.suffix == '.py' else 'markdown' if path.suffix == '.md'
+                else 'video_color' if path.suffix.lower() in VIDEO_SUFFIXES else 'code_color')
         icon(kind, theme.token('muted'), painter.device().devicePixelRatioF(), 18).paint(
             painter, QRect(rect.x() + 8, rect.center().y() - 9, 18, 18))
         painter.setFont(text_font(10, mono=True))
@@ -265,16 +326,15 @@ class WorkbenchHome(QFrame):
         artifacts = QVBoxLayout(self.artifact_section)
         artifacts.setContentsMargins(0, 20, 0, 0)
         artifacts.setSpacing(8)
-        self.artifact_heading = QPushButton()
+        self.artifact_heading = SectionHeading()
         self.artifact_heading.setObjectName('workbenchArtifactHeading')
-        self.artifact_heading.setCheckable(True)
         self.artifact_heading.setChecked(True)
-        self.artifact_heading.setCursor(Qt.CursorShape.PointingHandCursor)
         self.artifact_heading.toggled.connect(self._toggle_artifacts)
         artifacts.addWidget(self.artifact_heading, 0, Qt.AlignmentFlag.AlignLeft)
         self.artifact_list = WorkspaceResults()
         self.artifact_list.setObjectName('workbenchArtifacts')
         self.artifact_list.setFrameShape(QFrame.Shape.NoFrame)
+        self.artifact_list.setItemDelegate(ArtifactChipDelegate(self.artifact_list))
         self.artifact_list.setIconSize(QSize(20, 20))
         self.artifact_list.setSpacing(5)
         self.artifact_list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
@@ -292,10 +352,11 @@ class WorkbenchHome(QFrame):
 
     def _toggle_artifacts(self, expanded):
         self.artifact_list.setVisible(expanded)
-        self.artifact_heading.setText(f'产物 ({len(self.artifact_paths)})  {"⌄" if expanded else "›"}')
+        self.artifact_heading.setText(f'产物 ({len(self.artifact_paths)})')
 
     def set_artifacts(self, paths):
-        paths = list(dict.fromkeys(paths))
+        # 本地已删除的文件不再列出：产物列表反映“现在还能打开的东西”。
+        paths = [p for p in dict.fromkeys(paths) if p.is_file()]
         if paths == self.artifact_paths:
             return
         from .desktop_artifacts import artifact_icon, file_size

@@ -4,9 +4,11 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from ..prompt.budget import INSTRUCTION_BYTES, bounded_text
 
 MAX_INCLUDE_DEPTH = 5
-MAX_INSTRUCTION_BYTES = 1_000_000
+MAX_INSTRUCTION_BYTES = INSTRUCTION_BYTES
+MAX_SOURCE_BYTES = 8_000
 
 
 @dataclass(frozen=True)
@@ -16,17 +18,36 @@ class InstructionSource:
     scope: str
 
 
-def discover_instructions(work_dir: str | Path, *, user_dir: str | Path | None = None) -> list[InstructionSource]:
+def discover_instructions(work_dir: str | Path, *, user_dir: str | Path | None = None,
+                          target_path: str | Path | None = None, scoped_only: bool = False) -> list[InstructionSource]:
     root = Path(work_dir).resolve()
     user = Path(user_dir or Path.home() / ".codepulse").resolve()
-    sources = [InstructionSource(root / "CODEPULSE.md", root, "project"),
+    sources = [] if scoped_only else [InstructionSource(root / "CODEPULSE.md", root, "project"),
+               InstructionSource(root / "AGENTS.md", root, "project"),
                InstructionSource(root / ".codepulse" / "CODEPULSE.md", root, "project-local"),
-               InstructionSource(user / "CODEPULSE.md", user, "user")]
+               InstructionSource(root / ".codepulse" / "AGENTS.md", root, "project-local"),
+               InstructionSource(user / "CODEPULSE.md", user, "user"),
+               InstructionSource(user / "AGENTS.md", user, "user")]
+    if target_path is not None:
+        target = Path(target_path)
+        target = (target if target.is_absolute() else root / target).resolve()
+        directory = target if target.is_dir() else target.parent
+        if directory.is_relative_to(root):
+            directories = []
+            while directory != root:
+                directories.append(directory)
+                directory = directory.parent
+            for directory in reversed(directories):
+                sources.extend(InstructionSource(directory / name, root, 'directory:' + str(directory))
+                               for name in ('CODEPULSE.md', 'AGENTS.md'))
     return [source for source in sources if source.path.is_file()]
 
 
-def load_instructions(work_dir: str | Path, *, user_dir: str | Path | None = None, max_depth: int = MAX_INCLUDE_DEPTH) -> str:
-    remaining = MAX_INSTRUCTION_BYTES
+def load_instructions(work_dir: str | Path, *, user_dir: str | Path | None = None,
+                      max_depth: int = MAX_INCLUDE_DEPTH, target_path: str | Path | None = None,
+                      scoped_only: bool = False, budget_bytes: int = MAX_INSTRUCTION_BYTES,
+                      strict: bool = False) -> str:
+    remaining = budget_bytes
 
     def expand(path: Path, boundary: Path, depth: int, visited: set[Path]) -> str:
         nonlocal remaining
@@ -38,15 +59,20 @@ def load_instructions(work_dir: str | Path, *, user_dir: str | Path | None = Non
                 return f"<!-- @include 检测到环路，已跳过: {path} -->"
             if remaining <= 0:
                 return f"<!-- 指令内容超过大小上限，已跳过: {path} -->"
+            limit = min(remaining, MAX_SOURCE_BYTES)
             with path.open("rb") as handle:
-                data = handle.read(remaining + 1)
-            if len(data) > remaining:
-                return f"<!-- 指令内容超过大小上限，已跳过: {path} -->"
+                data = handle.read(limit + 1)
+            truncated = len(data) > limit
+            data = data[:limit]
             remaining -= len(data)
             if b"\x00" in data[:512]:
                 return f"<!-- @include 二进制文件，已跳过: {path} -->"
-            content = data.decode("utf-8-sig")
+            content = data.decode("utf-8-sig", errors='ignore' if truncated else 'strict')
+            if truncated:
+                content += f'\n[指令截断：{path} 超过注入预算，修改前必须分段读取完整适用规范。]'
         except (OSError, UnicodeError, ValueError, RuntimeError):
+            if strict:
+                raise
             return ""
         visited = visited | {path}
         result: list[str] = []
@@ -74,8 +100,8 @@ def load_instructions(work_dir: str | Path, *, user_dir: str | Path | None = Non
         return "\n".join(result)
 
     parts = []
-    for source in discover_instructions(work_dir, user_dir=user_dir):
+    for source in discover_instructions(work_dir, user_dir=user_dir, target_path=target_path, scoped_only=scoped_only):
         content = expand(source.path, source.boundary, 1, set())
         if content.strip():
             parts.append(f"<!-- instruction source: {source.path} ({source.scope}) -->\n{content}")
-    return "\n\n---\n\n".join(parts)
+    return bounded_text("\n\n---\n\n".join(parts), budget_bytes, '项目指令')

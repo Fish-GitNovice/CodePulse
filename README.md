@@ -1,6 +1,12 @@
 # CodePulse
 
-Claude Code 风格的 AI 编程 Agent：连续工具调用循环、多模型接入、权限引擎与可扩展机制，同一套运行时同时驱动终端 TUI 与桌面客户端。
+面向日常与专业任务的通用 AI Agent：支持问答学习、资料研究、写作翻译、文档表格、数据分析、创意生成、本机任务和软件开发。通过连续工具调用、多模型接入、权限引擎与可扩展机制推进到实际成果，同一套运行时同时驱动终端 TUI 与桌面客户端。
+
+- **通用任务**：按用户目标选择直接回答、检索、创作或执行；普通聊天与写作不要求代码仓库，也不默认扫描项目。
+- **文档与数据**：桌面可添加文档附件；双端的 `read` 都可按路径提取 PDF、DOCX、XLSX/XLSM/XLS，保留分页和截断提示；通过命令脚本与已有依赖制作文件或处理数据。
+- **任务工作流**：内置 `research`、`writing`、`documents`、`spreadsheets`，保留 `commit`、`review`、`test`；按需加载，也可用同名斜杠命令调用。
+- **能力如实呈现**：每次模型请求按实际过滤后的工具清单提供能力说明；工具存在不代表远端服务已配置。图片识别依赖视觉模型，图片/视频生成依赖独立服务；外部应用通过已连接 MCP 扩展。
+- **浏览器与定时任务**：内置 Playwright 浏览器控制，以及 APScheduler + SQLite 持久化调度；支持一次性、间隔、cron、提醒与自动执行。独立后台在关闭主窗口后继续运行，点击桌面左侧“新任务”下方的“定时任务”或输入 `/schedules` 查看结果。首次安装 Chromium：`python -m playwright install chromium`。详见 [浏览器与定时调度](docs/automation.md)。
 
 - **双端运行**：终端 TUI + 黑白双主题的原生桌面工作台，共享配置、权限与工具运行时；**会话记录按客户端各自独立**（终端聊过的记录不会出现在桌面端，反之亦然）
 - **连续 Agent Loop**：请求工具 → 执行 → 带结果续答；同轮只读工具并发，内部执行护栏为 200 轮，支持中断与继续
@@ -23,6 +29,8 @@ uv pip install -e . --python .venv/Scripts/python.exe
 
 也可以先激活虚拟环境再运行：`source .venv/Scripts/activate && codepulse`。
 Windows 桌面版：双击 `start_codepulse_desktop.bat`，或点桌面上的 **CodePulse 客户端** 快捷方式。
+
+可直接提出任务，例如“把这份 PDF 整理成摘要”“分析销售表并生成汇总文件”“检索资料比较两种方案”“润色这段通知”，或“修复这个项目的问题”。一般任务使用默认工作区即可，项目目录用于组织相关文件，不要求存在 Git 仓库。能力范围与验收说明见 [通用 Agent](docs/general-agent.md)。
 
 ## 终端界面
 
@@ -56,11 +64,11 @@ Windows 桌面版：双击 `start_codepulse_desktop.bat`，或点桌面上的 **
 - **上下文圆环**：模型名左侧显示当前上下文占窗口比例（超过自动压缩阈值的 80% 变琥珀色、达到阈值变红），悬停显示单行气泡，例如 `44.0% · 132.1K / 300.0K 上下文已使用`，小三角对准圆环，移开自动关闭。
 - **会话**：新建 / 恢复 / 停止生成 / 更换工作目录；左侧「最近」可搜索，右键重命名、导出 Markdown 或 JSON、删除；与终端共用 `SessionController` 与 JSONL 格式，但**会话存储按客户端分域**——终端写 `<项目>/.codepulse/sessions/<id>/`，桌面端写 `<项目>/.codepulse/sessions/desktop/<id>/`，两端的对话记录互不出现；旧 JSON 历史在续聊时迁移且保留原文件。
 - **项目**：左侧「项目」进入项目工作区，通过「添加项目」追加文件夹（重复路径不会重复添加），点击项目卡片开始任务；右键项目卡片可置顶、编辑显示名称、创建 / 切换分区、在资源管理器中打开、归档聊天和移除项目。置顶、名称、分区与归档状态重启后保留；归档聊天可从同一菜单恢复，移除项目只从侧栏移除，文件和聊天历史保留，重新添加文件夹即可找回。最近会话与未发送草稿按项目分别恢复，重开客户端后保留，历史存放在各项目自己的 `.codepulse/sessions/desktop`；切换前无法保存时会留在原项目并显示原因。
-- **附件**：**＋** 菜单含文件、目标、计划与反馈；文本单文件 ≤ 96 KB、最多 4 个、总量 ≤ 192 KB；图片 ≤ 4 张、源文件 ≤ 20 MB 与 4000 万像素、最长边自动缩至 2048 像素、转换后 ≤ 5 MB（动画取第一帧）；支持拖入与 **Ctrl+V** 粘贴截图，随会话保存，恢复 / 编辑 / 重试仍可用，并以真实视觉输入发送（模型需支持图片）。目标按工作文件夹保存在本机；计划模式限制为只读调查与制定方案；反馈作为当前会话消息发送给模型。
+- **附件**：**＋** 菜单含文件、目标、计划与反馈；可直接拖入 PDF、Word（`.docx`）、Excel（`.xlsx` / `.xlsm` / `.xls`）、文本和图片。文档在后台读取正文与表格，读取时显示附件进度并暂缓发送；移除附件或切换会话后不会把旧结果加入新会话。文档源文件 ≤ 32 MB，提取文字 ≤ 96 KB；文本单文件 ≤ 96 KB；文档与文本合计最多 4 个、总文字量 ≤ 192 KB，超长文档会明确提示截取。旧版 `.doc` 需另存为 `.docx`；加密 PDF 需先解密，扫描 PDF 需先 OCR 或以图片添加。图片 ≤ 4 张、源文件 ≤ 20 MB 与 4000 万像素、最长边自动缩至 2048 像素、转换后 ≤ 5 MB（动画取第一帧）；支持拖入与 **Ctrl+V** 粘贴截图，随会话保存，恢复 / 编辑 / 重试仍可用，并以真实视觉输入发送（模型需支持图片）。目标按工作文件夹保存在本机；计划模式限制为只读调查与制定方案；反馈作为当前会话消息发送给模型。
 - **过程与变更**：工具记录含计时、状态、命令输出与退出码、编辑行数增减（`+3 -1`），回复结束自动折叠；改过文件的回合补一张变更汇总卡（`已编辑 N 个文件 +A -D`，以本轮开始前的检查点为基准），支持查看统一 diff 与一键撤销（同 `/rewind`，先确认）。
 - **内嵌右侧工作区**：顶部「右侧栏」或 **Ctrl+B** 展开 / 收起，与聊天并排并可拖动分界线调整宽度。成功创建或修改文件时自动展开，普通问答不会触发。面板可复制内容、另存文件、查看图片和代码；项目目录可按需显示，支持展开、按相对路径搜索和多标签只读预览；默认打开文件预览区，点击图片后居中显示，并按项目记住上次预览文件、恢复目录展开与选中位置；**＋** 可打开本地文件，预览不会自动添加为聊天附件。图片支持适应 / 原始尺寸、按钮或 **Ctrl+滚轮** 缩放、同目录上一张 / 下一张与另存为；**变更**页显示当前会话相对最早保留检查点的真实文本差异。工作区跟随应用主题自动切换明暗，记住宽度、开关与目录显示偏好；窄窗自动收起目录，设置页打开时暂时隐藏工作区。文本预览最多显示前 2 MB，搜索跳过依赖与缓存目录并限制为 500 个结果。
 - **设置中心**：左下角「设置」、`Ctrl+,` 或 `/settings` 打开偏好工作区，使用纵向分类：工作方式 / Agent 与模型 / 外观与主题 / 工具能力 / 字体与排版 / 快捷键与偏好。所有设置项**即改即存**：外观与背景即时预览并写入本机配置，模型接入、权限与工具开关改动后立刻生效；没有「保存 / 放弃」这一步。保存失败时页面保持原样，并在页脚显示原因。模型连接测试在后台运行，结果在页面内显示。
-- **共享运行时**：CODEPULSE.md 指令、记忆索引、Hook、文件检查点、Skill、子 Agent、MCP 全部可用；每轮消息前创建检查点，`/rewind` 可回滚项目代码；团队与 Worktree 仅终端版。
+- **共享运行时**：CODEPULSE.md 指令、记忆索引、Hook、文件检查点、Skill、子 Agent、MCP、团队与 Worktree 全部可用；每轮消息前创建检查点，`/rewind` 可回滚项目代码。
 - **性能**：打开历史会话首屏只渲染最近一批消息（约 48 条 / 60000 字符），更早的用对话顶部的**加载更早消息**（终端 `Ctrl+O` / 点击顶部提示行）分页；单条超长正文、思考与工具输出先给预览，展开再看全文；档案 ≥ 4 MiB 或首屏工作量超预算时转到工作线程，界面不卡。职责划分与存储规则见 [会话与项目运行时](docs/session-architecture.md)。
 
 ## 模型配置
@@ -109,14 +117,14 @@ providers:
 - **粘贴图片**：**Ctrl+V** 由终端处理、只送文本；剪贴板里是截图（只有位图）时按 **Ctrl+P** 或 **/paste**——图片存成 `.codepulse/attachments/pasted-*.png`，输入框里只插一行路径，模型用 `read_image` 工具按需读取（剪贴板里复制的是图片文件则直接用原路径，不复制第二份）。粘贴进来的图片文件路径会自动收敛成相对路径。**Ctrl+A** 全选输入框，方便长文本整体替换或重来。
 - **Ctrl+K** 或 **/help** 打开命令与快捷键总览；**/status** 模式、用量、工具、记忆、模型与目录；**/session** 会话 ID 与存档路径。
 - **/clear** 开新会话（保留旧存档）；**/resume [id]** 恢复历史会话（别名 **/r**、**/history**、**/sessions**），列表支持搜索。
-- **/review** 用隔离的审查 Skill 执行代码审查并回流结果；**/skill** 列出可用 Skill（内置 `commit`、`review`、`test` 自动注册为命令）。
+- **/review** 用隔离的审查 Skill 执行代码审查并回流结果；**/skill** 列出可用 Skill（内置 `research`、`writing`、`documents`、`spreadsheets`、`commit`、`review`、`test` 自动注册为命令）。
 - **/hooks** 按事件分组列出已加载的 Hook 与来源；**/agents** 列出子 Agent 角色；**/tasks** 列出后台任务，**/task info|cancel <id>** 查看或取消。
 - **/mcp** 查看已连接的 MCP Server 与工具数量；**/memory** 列出记忆文件，**/memory list|rebuild** 查看或重建索引。
 - **/compact** 手动生成上下文摘要（**Esc** 可取消）；**/rewind** 选择检查点，恢复代码、对话或两者。
 - **性能挡位**：**Ctrl+G** 在输入框内打开纯键盘选择器（**↑/↓** 选择、数字 **1/2/3** 直选、**Enter** 确认、**Esc** 取消），当前档位显示在状态栏右侧的 **⚡ 徽标**（`⚡ 均匀`）上，不再单独占一行；**/capability [fast|balanced|thorough|next|prev]** 同样可查看或切换。三档与桌面端共用一份口径：快速档把单轮输出压到 1024 token 并注入精简指令，均匀档沿用配置原值，极致档放大到 8192 并注入详尽指令。
 - **/plan** 进入规划；**/do** 恢复默认权限并开始实施；**Shift+Tab** 循环切换权限模式（请求批准 → 帮我批准 → 规划 → 完全访问，切完输入框下方会亮出四档位置几秒钟，不接管按键、无确认步骤）；**/permission** 列出四档说明；**/permission [mode …| reload]** 直接切换或重载规则。
 - 权限确认使用 **↑/↓、Enter** 或数字 **1/2/3**；**Esc** 拒绝当前操作，**Ctrl+C** 取消本轮。
-- **/teams**（别名 **/team**）或 **Ctrl+T** 打开团队窗口（状态、工具调用、用量、Worktree 与退出）；**/worktree** 仅在终端版可用。
+- **/teams**（别名 **/team**）或 **Ctrl+T** 打开团队窗口（状态、工具调用、用量、Worktree 与退出）；**/worktree** 管理隔离副本。
 - **/settings** 或空输入框按 **←** 打开设置中心；偏好保存到 `.codepulse/settings.yaml`，只含 provider、界面与工具偏好，API key 仍只从 `config.yaml` 或环境变量读取。
 - **/model** 在输入框上方打开模型选择面板：**↑/↓** 选择、直接打字按模型名 / provider 过滤（**Backspace** 删字、**Ctrl+U** 清空）、**Enter** 切换、**Esc** 取消；当前模型带 **✓ 当前使用** 标识，切换后状态栏与偏好同步更新。有对话历史时会先确认（切换会开启新会话），**/model <序号|名称>** 可直接切换。
 - **流式详情（排错向）**：状态行在工具循环里补 **第 N 轮**（token 用量已经在状态栏常驻，不再重复）；工具行右侧定格 **状态与耗时**（`⠋ 1.1s` → `✓ 2.3s`）；**失败的工具**才补结果行，带 **退出码与 `+A -D`** 行数增减（run 输出自动拆开 stdout / stderr，长输出显示首尾，JSON 结构不再糊在界面上，与桌面端工具记录同口径）；回复结束的耗时行带 **首字延迟、轮次数与本轮用量**；出错时错误行带异常类名（如 `[NetworkError]`）与「模型 · 第几轮 · 已运行」诊断行；自动重试以琥珀色 **⟳** 提示，与普通 `[上下文]` 提示区分。
@@ -124,7 +132,7 @@ providers:
 
 ## 工具与权限
 
-默认提供 11 个可开关工具：`read`、`read_image`、`generate_image`、`write`、`edit`、`run`、`find`、`search`、`web_search`、`web_fetch`、`get_weather`，另有结构化澄清工具 `ask_user`。模型按「请求工具 → 执行 → 带结果续答」循环，同轮只读工具并发、写入和命令按序，直到模型结束、用户取消或达到工具轮上限（由内部策略统一管理，达到护栏后可继续任务）。工具结果统一带 `is_error` / `code` / `content`，文件与搜索有大小和数量上限，命令有超时和退出码。`read_image` 支持 PNG / JPEG / WebP / GIF，单张 ≤ 5 MiB。
+默认提供 12 个可开关工具：`read`、`read_image`、`generate_image`、`generate_video`、`write`、`edit`、`run`、`find`、`search`、`web_search`、`web_fetch`、`get_weather`，另有结构化澄清工具 `ask_user`。模型按「请求工具 → 执行 → 带结果续答」循环，同轮只读工具并发、写入和命令按序，直到模型结束、用户取消或达到工具轮上限（由内部策略统一管理，达到护栏后可继续任务）。工具结果统一带 `is_error` / `code` / `content`，文件与搜索有大小和数量上限，命令有超时和退出码。`read_image` 支持 PNG / JPEG / WebP / GIF，单张 ≤ 5 MiB。
 
 工具名全用短英文（`read` / `write` / `edit` / `run` / `find` / `search`），终端与桌面端显示的就是这些名字本身。改名前的旧名（`read_file`、`write_file`、`edit_file`、`bash`、`glob`、`grep`）仍然被识别——旧配置里的工具开关、角色定义的 `tools` 白名单、自己写的权限规则都不用改。
 
@@ -153,7 +161,8 @@ providers:
 
 以上决策受危险命令黑名单、项目路径边界与 deny 规则约束。
 
-- **规则文件**：`~/.codepulse/permissions.yaml`、`.codepulse/permissions.yaml`、`.codepulse/permissions.local.yaml`；默认模式按用户 → 项目 → 本地覆盖，`settings.yaml` 的 `permission_mode` 偏好优先；任意层 deny 优先于 allow。规则改动后 `/permission reload` 或重启生效。
+- **规则文件**：`~/.codepulse/permissions.yaml`、`.codepulse/permissions.yaml`、`.codepulse/permissions.local.yaml`；默认模式只认用户自己的文件（用户级与本地级），项目自带的 `defaultMode` 不生效（防止克隆的仓库自带全自动模式），`settings.yaml` 的 `permission_mode` 偏好优先；任意层 deny 优先于 allow。规则改动后 `/permission reload` 或重启生效。
+- **命令链放行**：`Bash(git *)` 这类通配规则对 `&&` 串联的命令按段生效——**每一段**都必须命中 allow 规则才放行，`git status && 其他命令` 不会因为首段是 git 而整串通过；含管道、命令替换或重定向的命令拆不出段，只有确认面板保存的精确授权（`match: exact`）可以放行，其余照常询问。
 - **匹配语法**：`Tool` 或 `Tool(pattern)`——Read/Write/Edit 匹配路径（`*` 不跨目录、`**` 可跨目录），Bash 匹配命令字符串，Glob/Grep 匹配搜索模式；还可写 `Bash(=git status)` 整串精确、`Bash(~^npm (install|test)$)` 正则、`Bash(!~^rm)` 反向（前缀写错只跳过该条并告警）。Read 的 deny 不会自动覆盖 Grep / Bash，需分别配置。手工规则支持通配符，确认面板生成的规则带 `match: exact`。
 - **确认面板**：**本次允许**不留下授权；**始终允许**只保存精确命令或文件路径，不自动扩大成通配符。请求批准 / 帮我批准模式下，参数受限的只读命令（如 `git status`）可直接放行，运行测试、删除分支、重定向等仍需确认；`git diff` 只有带 `--no-ext-diff --no-textconv` 才自动允许。
 - 路径检查覆盖符号链接、Windows 目录联接和新文件的父目录，搜索会跳过越界链接。这是应用内的文件边界与命令检查：**没有实现操作系统级进程沙箱**，获准运行的脚本与子进程仍具有当前用户的系统权限。
@@ -213,7 +222,7 @@ Skill 是含 YAML frontmatter 与 Markdown SOP 正文的 `SKILL.md` 目录，按
 
 示例角色见 [.codepulse/agents/security-reviewer.md.example](.codepulse/agents/security-reviewer.md.example)（复制成 `.md` 即生效）。
 
-### Agent Teams（终端版）
+### Agent Teams
 
 团队支持长期队员、共享任务依赖、点对点邮箱与广播、计划审批、空闲续派与会话恢复。Windows 通常使用 `in-process` 后端，终端环境还支持 `tmux` 与 `iterm2` 独立窗格后端；并行代码修改可通过 `isolation: worktree` 接入 Worktree 隔离，Lead 负责审阅和合并分支。
 
@@ -244,39 +253,16 @@ mcp_servers:
 
 `smoke_tui.py` 手动调用第一个配置的 provider，验证认证、流式响应与模型工具调用，会消耗真实 token；它在临时目录运行，测试会话、输入历史和笔记不会写入项目或用户的记忆目录。
 
-**桌面 UI（Qt）测试请单独跑一个进程**：同一 pytest 进程里多次建窗 / 销毁会出现 PySide6 / Windows 平台的内存损坏（`Windows fatal exception: access violation` 或 `0xc0000374`，崩点随机），不是用例失败。
+**桌面 UI（Qt）测试必须与其余测试分开跑**：同一 pytest 进程里多次建窗 / 销毁会出现 PySide6 / Windows 平台的内存损坏（`Windows fatal exception: access violation` 或 `0xc0000374`，崩点随机），不是用例失败。
 
-<details>
-<summary>展开：桌面组与其余全部测试的完整命令</summary>
+分组由 `scripts/run_regressions.py` **按测试模块是否 `import PySide6` 自动判定**（import 了 Qt 测试模块的也算），每个模块单独一个进程。不要改回文件名前缀或手写清单——清单会随新增测试过期，漏进 core 组的 Qt 用例会重新产生上面那些假失败：
 
 ```bash
-# 1) 桌面界面（Qt）测试
-.venv/Scripts/python -m pytest tests/test_desktop_glass.py tests/test_desktop_panels.py \
-    tests/test_desktop_process.py tests/test_desktop_commands.py tests/test_desktop_mcp.py \
-    tests/test_desktop_tools.py tests/test_desktop_theme.py tests/test_desktop_wallpaper.py \
-    tests/test_desktop_runtime.py tests/test_desktop_popups.py tests/test_desktop_typography.py \
-    tests/test_desktop_tooltip.py tests/test_sidebar_refresh.py \
-    tests/test_font_styles.py tests/test_theme_lifecycle.py tests/test_theme_storage.py \
-    tests/test_review_p1_fixes.py tests/test_ui_audit_fixes.py tests/test_ui_completeness.py \
-    tests/test_session_switch_flicker.py tests/test_settings_are_app_level.py \
-    tests/test_desktop_readability.py
-# 2) 其余全部测试
-.venv/Scripts/python -m pytest --ignore=tests/test_desktop_glass.py --ignore=tests/test_desktop_panels.py \
-    --ignore=tests/test_desktop_process.py --ignore=tests/test_desktop_commands.py \
-    --ignore=tests/test_desktop_mcp.py --ignore=tests/test_desktop_tools.py \
-    --ignore=tests/test_desktop_theme.py --ignore=tests/test_desktop_wallpaper.py \
-    --ignore=tests/test_desktop_runtime.py --ignore=tests/test_desktop_popups.py \
-    --ignore=tests/test_desktop_typography.py --ignore=tests/test_desktop_tooltip.py \
-    --ignore=tests/test_sidebar_refresh.py \
-    --ignore=tests/test_font_styles.py \
-    --ignore=tests/test_theme_lifecycle.py --ignore=tests/test_theme_storage.py \
-    --ignore=tests/test_review_p1_fixes.py \
-    --ignore=tests/test_ui_audit_fixes.py --ignore=tests/test_ui_completeness.py \
-    --ignore=tests/test_session_switch_flicker.py --ignore=tests/test_settings_are_app_level.py \
-    --ignore=tests/test_desktop_readability.py
+.venv/Scripts/python scripts/run_regressions.py --group core      # 纯逻辑测试
+.venv/Scripts/python scripts/run_regressions.py --group desktop   # Qt 测试
 ```
 
-</details>
+`.github/workflows/tests.yml` 跑的就是这两条，另有 `lint` 作业执行 `uvx ruff@0.17.2 check src tests scripts`；本地装了 ruff 时可用同一条命令自查（规则集只覆盖语法错误、未定义名等确定性错误，不含风格规则）。
 
 > 注意：非桌面那一组跑完时，pytest 会批量清理 `%TEMP%\pytest-of-*` 下的临时目录；如果环境里装了拦截批量删除的钩子，可能在**打印汇总行之前**被打断（退出码 1，但用例已跑完）。想拿到失败清单可加 `-v --tb=line`，或先用 `--basetemp` 指定一个干净目录。
 
@@ -289,6 +275,8 @@ mcp_servers:
 命令框架 `codepulse.command` 不依赖 Textual，提供命令元数据、注册表、解析器与 UI 协议；本地查询、界面动作、提示词三类命令共用注册中心，命名冲突在注册时检测，帮助与补全取自同一注册表。名字匹配大小写不敏感，未知命令与非法参数只报错、不会作为提问发给模型；模型忙碌时仍可运行无参的 `/help`、`/status`、`/memory`、`/permission`、`/session`。`/config`、`/?` 继续可用。
 
 ## 文档
+
+- [连接另一台电脑生成视频](docs/comfyui-video-generation.md)：沿用 ComfyUI 地址，独立配置视频工作流，下载真实视频并在右侧播放预览。
 
 - [连接另一台电脑生成图片](docs/comfyui-image-generation.md)：填写 ComfyUI 地址，自动读取最近成功的生图工作流，将图片保存到当前项目；保留手动导入入口。
 - [终端界面与核心功能的接口边界](docs/ui-core-boundary.md)：调用链、可复用接口与桌面界面的拆分顺序。

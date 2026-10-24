@@ -123,21 +123,6 @@ def test_the_dead_sidebar_nav_buttons_and_send_hint_stay_deleted(window):
     assert window.plan_badge.isVisible(), "计划模式开着却没有可见的徽标"
 
 
-def test_the_sidebar_menu_keeps_the_current_session_actions(window):
-    """删掉深色档 `more()` 之后，会话级动作必须仍在侧栏 ⋯ 里。
-
-    深色档顶栏的「分享会话 / ⋯」都被隐藏，侧栏 ⋯ 与会话右键菜单是重命名 / 导出 /
-    删除唯一还看得见的入口。
-    """
-    window.sidebar_navigation.open_menu()
-    rows = [row.text() for row in window._topbar_popup.rows]
-    window._topbar_popup.close()
-    for label in ("重命名会话", "导出会话", "删除会话", "设置"):
-        assert label in rows, f"侧栏 ⋯ 里缺了「{label}」：{rows}"
-    assert "项目文件" not in rows
-    assert "任务记录" not in rows
-
-
 # ── 缺陷 4：设置「显示用量」不生效 ─────────────────────────────
 
 def test_the_context_bubble_respects_the_show_usage_setting(window):

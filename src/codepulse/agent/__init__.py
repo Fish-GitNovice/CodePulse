@@ -7,7 +7,7 @@
   结束，返回最后一条 assistant 文本。它内部复用 ``run``，所以 Hook、权限判定、
   上下文压缩在子 Agent 里同样生效，不存在两套循环逻辑。
 
-子 Agent 的差异集中在构造参数：独立系统提示（角色定义正文）、更小的模型、
+子 Agent 的差异集中在构造参数：公共规则后的角色职责、更小的模型、
 自己的权限模式与 ``dont_ask`` 兜底、被过滤过的工具集（``allowed_tools`` /
 ``denied_tools``），以及 ``origin`` 标记——它决定嵌套调用能否被拦下。
 """
@@ -25,14 +25,16 @@ from typing import AsyncIterator, Awaitable, Callable
 from ..conversation import Conversation
 from ..compact import ContextCompactionError, ContextManager, SessionRuntime, new_session_runtime
 from ..compact.manager import CompactEvent, keep_start
+from ..compact.layer1 import deduplicate_results
 from ..compact.budget import safety_margin
 from ..compact.token import estimate_request, request_overhead
 from ..hook import DispatchResult, Engine as HookEngine, Event as HookEvent, is_blocking
-from ..llm import Provider, Request, StreamEnd, System, TextComplete, TextDelta, ThinkingBlock, ThinkingComplete, ThinkingDelta, ToolCallComplete, ToolCallDelta, ToolCallStart, ToolResultBlock, ToolUseBlock, stream_request
+from ..llm import Message, Provider, Request, StreamEnd, System, TextComplete, TextDelta, ThinkingBlock, ThinkingComplete, ThinkingDelta, ToolCallComplete, ToolCallDelta, ToolCallStart, ToolResultBlock, ToolUseBlock, stream_request
 from ..llm.errors import LLMError, NetworkError, PromptTooLongError, RateLimitError, UpstreamError
 from ..llm.tools import TOOL_ARGUMENT_PREVIEW_BYTES, preview_tool_arguments, strict_schema, strip_optional_nulls
 from ..permission.models import PermissionMode, PermissionRequest
-from ..prompt import build_system_prompt, gather_environment, plan_reminder, render_active_skills_block, system_reminder
+from ..prompt import build_system_prompt, gather_environment, plan_reminder, render_active_skills_block, render_capabilities, system_reminder
+from ..prompt.scoped import ScopedInstructions
 from ..tool import Registry, Result
 from ..toolnames import canonical_tool_name
 from ..permission import FILE_TOOLS, PermissionEngine, PermissionPrompt
@@ -63,8 +65,9 @@ NO_PROGRESS_NOTICE = "检测到工具调用反复返回相同结果，已停止�
 # 这些是系统自带工具，不走「Skill 专属工具」的自动注册——否则 Agent 与任务
 # 管理元工具的审批理由会被说成「Skill 专属工具」。
 BUILTIN_TOOL_NAMES = frozenset({
-    "read", "read_image", "generate_image", "write", "edit", "run", "find", "search", "load_skill", "install_skill",
+    "read", "read_image", "generate_image", "generate_video", "write", "edit", "run", "find", "search", "load_skill", "install_skill",
     "web_search", "web_fetch", "get_weather",
+    "browser", "browser_snapshot", "schedule", "schedule_list",
     "Agent", "TaskList", "TaskGet", "TaskStop", "SendMessage", "TeamCreate", "TeamDelete", "SpawnTeammate", "ListTeams", "TaskCreate", "TaskUpdate", "ask_user",
 })
 # 元工具：注册进 registry 后要自动被权限引擎认识，否则会掉进「未知工具」被硬拒。
@@ -188,9 +191,14 @@ class Agent:
         self.provider = provider
         self.registry = registry
         # system_prompt 与既有的 system 同义，供 SubAgent 按角色定义注入系统提示。
-        self.system = system_prompt or system or build_system_prompt()
+        if system_prompt or system:
+            self.system = system_prompt or system
+        else:
+            from ..memory.instructions import load_instructions
+            self.system = build_system_prompt(instructions=load_instructions(cwd or registry.cwd))
         self.version = version
         self.cwd = cwd or str(registry.cwd)
+        self._project_rules = ScopedInstructions(self.cwd)
         # max_turns 与 max_iterations 同义：子 Agent 用角色定义里的轮数上限。
         self.max_iterations = max(1, max_turns if max_turns > 0 else max_iterations)
         self.max_unknown_tool_rounds = max(1, max_unknown_tool_rounds)
@@ -368,7 +376,9 @@ class Agent:
                    cache_write=response.end.cache_write or response.end.cache_creation,
                    input_includes_cache=response.end.input_includes_cache,
                    usage_available=response.end.usage_available or bool(response.end.input_tokens or response.end.output_tokens),
-                   cache_read_available=response.end.cache_read_available or bool(response.end.cache_read))
+                   cache_read_available=response.end.cache_read_available or bool(response.end.cache_read),
+                   reasoning_tokens=response.end.reasoning_tokens,
+                   reasoning_tokens_available=response.end.reasoning_tokens_available)
             yield Event(
                 input_tokens=response.end.input_tokens,
                 output_tokens=response.end.output_tokens,
@@ -405,7 +415,7 @@ class Agent:
     def _outside_grants(self, tool_name: str, arguments: dict) -> frozenset[str]:
         """引擎批准的项目外路径，作为一次性授权下发给工具层沙箱。"""
         engine = self.permission_engine
-        if engine is None or tool_name not in FILE_TOOLS:
+        if engine is None or tool_name not in FILE_TOOLS | {'browser'}:
             return frozenset()
         target = arguments.get("path")
         if not isinstance(target, str) or not target.strip() or engine.sandbox.contains(target):
@@ -493,9 +503,22 @@ class Agent:
                 else:
                     return Result(f"用户拒绝了权限请求：{decision.reason}", True, "permission_denied")
             with call_grants(self._outside_grants(call.tool_name, call.arguments)), mutation_history(self.file_history):
-                return await self.registry.execute(call.tool_name, call.arguments)
+                return await self._execute_with_project_rules(call)
         with mutation_history(self.file_history):
-            return await self.registry.execute(call.tool_name, call.arguments)
+            return await self._execute_with_project_rules(call)
+
+    async def _execute_with_project_rules(self, call: ToolCallComplete) -> Result:
+        path = call.arguments.get('path')
+        if call.tool_name in FILE_TOOLS and isinstance(path, str) and path.strip():
+            try:
+                entry = await asyncio.to_thread(self._project_rules.load, path)
+            except (OSError, ValueError, RuntimeError, UnicodeError) as exc:
+                return Result(f'无法检查适用项目规范，操作未执行：{exc}', True, 'project_instructions_unavailable')
+            unseen = self._project_rules.observe(entry)
+            if unseen and not self.registry.is_read_only(call.tool_name):
+                return Result('已加载目标目录的项目规范，本次修改尚未执行。请先核对下一次请求中的适用目录规范，再提交修改。',
+                              True, 'project_instructions_required')
+        return await self.registry.execute(call.tool_name, call.arguments)
 
     async def _resolve_ask(self, call: ToolCallComplete, decision, approval_lock: asyncio.Lock | None = None) -> str:
         """把 Ask 决策变成具体答复。
@@ -681,8 +704,8 @@ class Agent:
                 pending_calls = []
                 completed_results = []
                 final_round = stalled or iteration > self.max_iterations
-                # 环境上下文每轮重建：已激活 Skill 的 SOP 拼在最显眼的位置，
-                # 不会被对话历史往上推走（第二阶段加载的注入点）。
+                # 环境每轮重建；Skill 正文单独作为临时参考消息发送，
+                # 不进入系统规则、持久历史或压缩摘要。
                 # gather_environment 内部要跑 `git status`（子进程、最长 2s），是同步
                 # 阻塞的；它跑在共享 worker 事件循环上（桌面端整轮的 provider/MCP/
                 # 工具都在这条循环里），直接调用会把循环连同「停止这一轮」的调度一起
@@ -693,10 +716,14 @@ class Agent:
                         gather_environment, self.version, self.provider.model, self.cwd
                     )
                 env_text = environment.render()
+                scoped_rules = self._project_rules.render()
+                if scoped_rules:
+                    env_text += '\n\n' + scoped_rules
+                active_block = ''
                 if self.active_skills is not None:
-                    active_block = render_active_skills_block(self.active_skills.snapshot())
-                    if active_block:
-                        env_text += "\n\n" + active_block
+                    entries = (self.active_skills.prompt_entries() if hasattr(self.active_skills, 'prompt_entries')
+                               else self.active_skills.snapshot())
+                    active_block = render_active_skills_block(entries)
                 # One real user message per turn; tool continuations must not
                 # rerun user-message hooks or re-inject their opening context.
                 if iteration == 1:
@@ -729,6 +756,12 @@ class Agent:
                     tool_defs = [d for d in tool_defs if d['name'] != 'ask_user']
                 tool_defs.sort(key=lambda definition: definition['name'])
                 exposed = {d['name'] for d in tool_defs}
+                # Capability descriptions must match the filtered request, including
+                # plan/subagent restrictions and the tool-free closing request.
+                env_text += '\n\n' + render_capabilities(
+                    () if final_round else exposed,
+                    model_capabilities=getattr(self.provider, 'capabilities', None),
+                )
                 self._trace.context['tool_policy'] = {
                     'mode': self.permission_engine.mode,
                     'excluded_tools': [{'name': d['name'], 'reason':
@@ -741,7 +774,7 @@ class Agent:
                     messages, spilled = await manager.aprepare_messages(conv)
                     if spilled:
                         yield Event(notice=f"已将 {spilled} 个大型工具结果保存到会话目录。", notice_kind="spill")
-                    budget_request = Request(messages=messages, tools=[] if final_round else tool_defs,
+                    budget_request = Request(messages=deduplicate_results([Message('user', active_block)] + messages if active_block else messages), tools=[] if final_round else tool_defs,
                                              system=System(stable=self.system, environment=env_text), reminder=reminder)
                     full_input = estimate_request(budget_request, conv)
                     output_budget = int(getattr(self.provider, '_max_output_tokens', 0) or 0)
@@ -767,6 +800,7 @@ class Agent:
                         try:
                             if await manager.acompact(conv, tool_defs, reason="auto", messages=messages):
                                 messages = conv.messages()
+                                self._project_rules.reset_exposure()
                                 after = conv.estimate_tokens()
                                 yield Event(compact=CompactEvent("auto", "after", before, after))
                             else:
@@ -792,10 +826,11 @@ class Agent:
                     # 完整工具表生成恢复附件，不能用空表。
                     tool_defs = []
                 request = Request(
-                    messages=messages,
+                    messages=deduplicate_results([Message('user', active_block)] + messages if active_block else messages),
                     tools=tool_defs,
                     system=System(stable=self.system, environment=env_text),
                     reminder=reminder,
+                    managed_retries=True,
                 )
                 full_input = estimate_request(request, conv)
                 # Reserve the effective output budget too. Test/third-party
@@ -857,8 +892,12 @@ class Agent:
                                           duration_ms=round((time.perf_counter() - compact_started) * 1000, 3))
                     if not compacted:
                         raise
+                    self._project_rules.reset_exposure()
                     after = conv.estimate_tokens(request.messages)
                     yield Event(compact=CompactEvent("emergency", "after", before, after))
+                    if active_block:
+                        request.messages = [Message('user', active_block)] + request.messages
+                    request.messages = deduplicate_results(request.messages)
                     if estimate_request(request, conv) + output_budget + safety >= self.context_manager.context_window:
                         raise ContextCompactionError("压缩后仍超过上下文安全预算，未继续重试；请开始新会话或选择更大窗口的模型")
                     async for event in self._stream_once(conv, active_response, request):

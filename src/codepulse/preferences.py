@@ -29,10 +29,12 @@ class Preferences:
     stream_animation: bool = True
     auto_expand_artifacts: bool = AUTO_EXPAND_ARTIFACTS
     enabled_tools: tuple[str, ...] = (
-        "read", "read_image", "generate_image", "write", "edit", "run", "find", "search",
+        "read", "read_image", "generate_image", "generate_video", "write", "edit", "run", "find", "search",
         "web_search", "web_fetch", "get_weather",
+        "browser", "browser_snapshot", "schedule", "schedule_list",
     )
     network_tools_version: int = 2
+    automation_tools_version: int = 1
     permission_mode: str = "default"
     capability_mode: str = "balanced"
     # Empty preserves the model's configured/default effort until explicitly chosen.
@@ -66,7 +68,7 @@ PREFERENCE_FIELDS = (
     "provider_index", "provider_key", "provider_source", "show_usage", "theme", "show_elapsed",
     "show_thinking", "stream_animation", "enabled_tools", "permission_mode",
     "capability_mode", "reasoning_level", "glass_opacity", "bubble_opacity", "chat_font_size",
-    "chat_font_family", "scrollbar_width", "network_tools_version",
+    "chat_font_family", "scrollbar_width", "network_tools_version", "automation_tools_version",
 )
 
 _VALID_THEMES = {"system", "dark", "light"}
@@ -152,6 +154,10 @@ def preferences_from_mapping(
                 and integer(data.get("network_tools_version"), 0) < 2):
             enabled_tools += ("get_weather",)
         permission_mode = str(value("permission_mode"))
+        old_default = set(Preferences.enabled_tools) - {'browser', 'browser_snapshot', 'schedule', 'schedule_list'}
+        if (isinstance(raw_tools, list) and set(enabled_tools) == old_default
+                and integer(data.get('automation_tools_version'), 0) < 1):
+            enabled_tools += ('browser', 'browser_snapshot', 'schedule', 'schedule_list')
         capability_mode = str(value("capability_mode"))
         reasoning_level = str(value("reasoning_level"))
         appearance = {}
@@ -222,6 +228,7 @@ def save_preferences(path: str | Path, preferences: Preferences) -> None:
                 "stream_animation": preferences.stream_animation,
                 "enabled_tools": list(preferences.enabled_tools),
                 "network_tools_version": preferences.network_tools_version,
+                "automation_tools_version": preferences.automation_tools_version,
                 "permission_mode": preferences.permission_mode,
                 "capability_mode": preferences.capability_mode,
                 "reasoning_level": preferences.reasoning_level,

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import math
+import json
+import hashlib
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -14,14 +16,19 @@ from .rule import RuleSet, normalize_tool
 from .sandbox import PathSandbox
 
 READ_TOOLS = {"read", "read_image", "find", "search", "load_skill"}
-WRITE_TOOLS = {"write", "edit", "generate_image"}
+WRITE_TOOLS = {"write", "edit", "generate_image", "generate_video"}
 COMMAND_TOOLS = {"run"}
 NETWORK_TOOLS = {"web_search", "web_fetch", "get_weather"}
+AUTOMATION_TOOLS = {"browser", "browser_snapshot", "schedule", "schedule_list"}
 SKILL_TOOLS = {"load_skill", "install_skill"}
 FILE_TOOLS = READ_TOOLS | WRITE_TOOLS
 
 
 def _content(tool: str, args: dict[str, Any]) -> str:
+    if tool in AUTOMATION_TOOLS:
+        encoded = json.dumps(args, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+        # Reusable grants remain exact without persisting form values or task text.
+        return 'sha256:' + hashlib.sha256(encoded.encode('utf-8')).hexdigest()
     if tool in NETWORK_TOOLS:
         if tool == "get_weather":
             return " ".join(str(args.get(key, "")) for key in ("province", "city", "location_id")).strip()
@@ -100,10 +107,33 @@ class PermissionEngine:
         external = tool in self.external_tools
         dynamic = tool in self.skill_tools
         managed = tool in self.agent_tools
-        if tool not in FILE_TOOLS | COMMAND_TOOLS | SKILL_TOOLS | NETWORK_TOOLS and not external and not dynamic and not managed:
+        if tool not in FILE_TOOLS | COMMAND_TOOLS | SKILL_TOOLS | NETWORK_TOOLS | AUTOMATION_TOOLS and not external and not dynamic and not managed:
             return PermissionDecision("deny", f"未知工具：{tool_name}", "unknown_tool")
         if not isinstance(args, dict):
             return PermissionDecision("deny", "工具参数必须是对象", "invalid_arguments")
+        if tool in AUTOMATION_TOOLS:
+            from ..automation.specs import validate
+            try:
+                validate(tool, args)
+            except ValueError as exc:
+                return PermissionDecision('deny', str(exc), 'invalid_arguments')
+            value = _content(tool, args)
+            rule = self.rules.evaluate(tool, value)
+            if rule and rule[0] == 'deny':
+                return PermissionDecision('deny', rule[1], 'rule')
+            if tool in {'browser_snapshot', 'schedule_list'}:
+                return PermissionDecision('allow', '只读自动化状态', 'read_only')
+            if self.mode == 'plan':
+                return PermissionDecision('deny', '规划模式不能控制浏览器或修改定时任务', 'plan_mode_blocked')
+            if rule:
+                return PermissionDecision(rule[0], rule[1], 'rule')
+            if (tool, value) in self._session_allows:
+                return PermissionDecision('allow', '本次会话已允许此操作', 'session_allow')
+            if self.mode == 'bypassPermissions':
+                return PermissionDecision('allow', 'bypassPermissions 模式', 'mode_allow')
+            reason = ('浏览器操作可能提交表单、访问账号或保存文件，需要确认具体操作' if tool == 'browser'
+                      else '将修改持久化任务，关闭应用后仍可执行；后台沿用当前权限，待确认操作会停止')
+            return PermissionDecision('ask', reason, 'automation_confirmation')
         if tool in NETWORK_TOOLS:
             key = {"web_search": "query", "web_fetch": "url", "get_weather": "city"}[tool]
             optional = {"province", "location_id"} if tool == "get_weather" else {"focus", "intent"} if tool == "web_search" else set()
@@ -152,12 +182,16 @@ class PermissionEngine:
             if dynamic:
                 return PermissionDecision("ask", "Skill 专属工具可能产生副作用，需要确认", "skill_confirmation")
             return PermissionDecision("ask", "委派子 Agent / 操作后台任务会启动独立上下文，需要确认", "agent_confirmation")
-        required = {"run": ("command",), "read": ("path",), "read_image": ("path",), "generate_image": ("prompt", "path"), "write": ("path", "content"), "edit": ("path", "old_string", "new_string"), "find": ("pattern",), "search": ("pattern",), "load_skill": ("name",), "install_skill": ("source",)}[tool]
+        required = {"run": ("command",), "read": ("path",), "read_image": ("path",), "generate_image": ("prompt", "path"), "generate_video": ("prompt", "path"), "write": ("path", "content"), "edit": ("path", "old_string", "new_string"), "find": ("pattern",), "search": ("pattern",), "load_skill": ("name",), "install_skill": ("source",)}[tool]
         for key in required:
             if not isinstance(args.get(key), str) or (key not in {"content", "new_string"} and not args[key].strip()):
                 return PermissionDecision("deny", f"参数 {key} 必须为有效字符串", "invalid_arguments")
-        optional = {"path", "glob"} if tool == "search" else {"path"} if tool == "find" else {"size"} if tool == "generate_image" else {"timeout", "shell"} if tool == "run" else {"offset", "limit"} if tool == "read" else set()
+        optional = {"path", "glob"} if tool == "search" else {"path"} if tool == "find" else {"size", "duration_seconds"} if tool == "generate_video" else {"size"} if tool == "generate_image" else {"timeout", "shell"} if tool == "run" else {"offset", "limit"} if tool == "read" else set()
         for key, item in args.items():
+            if tool == "generate_video" and key == "duration_seconds":
+                if isinstance(item, bool) or not isinstance(item, int) or not 1 <= item <= 60:
+                    return PermissionDecision("deny", "duration_seconds 必须是 1–60 的整数秒数", "invalid_arguments")
+                continue
             if tool == "read" and key in {"offset", "limit"}:
                 if isinstance(item, bool) or not isinstance(item, int) or not 1 <= item <= (2000 if key == "limit" else 10000000):
                     return PermissionDecision("deny", f"{key} 超出允许的整数范围", "invalid_arguments")
@@ -179,20 +213,32 @@ class PermissionEngine:
         if tool == "run" and "shell" in args and args["shell"] not in SHELL_NAMES:
             return PermissionDecision("deny", "shell 必须是 cmd、powershell、pwsh、sh 或 bash", "invalid_arguments")
         value = _content(tool, args)
+        parts = command_parts(args["command"]) if tool == "run" else []
         if tool == "run":
             reason = dangerous_command_reason(args["command"])
             if reason:
                 return PermissionDecision("deny", reason, "dangerous_command")
             # A denied command cannot hide behind a different shell or a safe
             # first segment. All denies still precede mode and reusable grants.
-            for part in [args["command"], *command_parts(args["command"])]:
+            for part in [args["command"], *parts]:
                 part_rule = self.rules.evaluate(tool, part)
                 if part_rule and part_rule[0] == "deny":
                     return PermissionDecision("deny", part_rule[1], "rule")
 
         outside = tool in FILE_TOOLS and not self.sandbox.contains(str(args.get("path", ".")))
 
-        rule = self.rules.evaluate(tool, value)
+        if tool == "run":
+            # Allow 规则必须逐段命中：通配 `*` 会跨越 && 等分隔符，整串放行等于把
+            # 链上的每条命令一起授权（`run(git *)` 放行 `git status && 任意命令`）。
+            # 拆不出段的命令（含管道、命令替换、重定向等）只有精确规则——历史
+            # 「永久允许」与 = 前缀——可以放行，其余照旧落到会话授权 / 模式 / 询问。
+            if parts:
+                segment_rules = [self.rules.evaluate(tool, part) for part in parts]
+                rule = segment_rules[0] if all(item and item[0] == "allow" for item in segment_rules) else None
+            else:
+                rule = self.rules.evaluate(tool, value, exact_only=True)
+        else:
+            rule = self.rules.evaluate(tool, value)
         if rule:
             effect, reason = rule
             if effect == "deny":

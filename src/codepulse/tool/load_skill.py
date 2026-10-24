@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 from ..skills import ActiveSkills, Catalog, fresh_body
@@ -17,7 +18,7 @@ from .skill_tool import SkillTool
 class LoadSkillTool:
     name = "load_skill"
     description = (
-        "按名称激活一个 Skill：把它的完整 SOP 钉到环境上下文（每轮可见），"
+        "按名称激活一个 Skill：把有来源的 SOP 作为临时参考随每次请求发送，"
         "并注册它声明的专属工具。执行与某个 Skill 匹配的任务前调用。"
     )
     parameters = schema(["name"], name="要激活的 Skill 名称，见 Available Skills 清单")
@@ -44,12 +45,23 @@ class LoadSkillTool:
             return Result(f"unknown skill: {name}", True, "unknown_skill")
         # 热加载语义：激活时重读磁盘最新正文，改完 SKILL.md 立即生效。
         try:
+            body = fresh_body(skill)
+            provenance = {'source': str(skill.source), 'path': str(Path(skill.source_dir) / 'SKILL.md')}
+            self.active.validate(skill.meta.name, body, **provenance)
+        except ValueError as exc:
+            return Result(str(exc), True, 'skill_budget_exceeded')
+        try:
+            for spec in skill.tool_specs:
+                existing = self.registry.get(spec.name)
+                if existing is not None and (not isinstance(existing, SkillTool)
+                        or Path(existing.spec.base_dir).resolve() != Path(spec.base_dir).resolve()):
+                    raise ValueError(f'工具名称已被其他工具占用：{spec.name}')
             for spec in skill.tool_specs:
                 self.registry.register_skill_tool(SkillTool(spec))
+            self.active.activate(skill.meta.name, body, **provenance)
         except ValueError as exc:
             return Result(str(exc), True, "tool_name_conflict")
-        self.active.activate(skill.meta.name, fresh_body(skill))
         return Result(
-            f"Skill {skill.meta.name} activated. SOP pinned to env context. "
+            f"Skill {skill.meta.name} activated as source-labelled reference context. "
             f"{len(skill.tool_specs)} specialized tools registered."
         )

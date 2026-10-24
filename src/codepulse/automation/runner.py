@@ -1,0 +1,167 @@
+"""Importable APScheduler entrypoint; every Agent run uses a bounded subprocess."""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+import os
+import signal
+from pathlib import Path
+import subprocess
+import sys
+
+from filelock import FileLock, Timeout
+
+from .store import Store
+from .notifications import notify
+
+
+def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | None = None):
+    store = Store(Path(home))
+    try:
+        task = store.get(task_id)
+    except ValueError:
+        return
+    if revision is not None and task['spec'].get('revision') != revision:
+        return  # A stale trigger cannot execute a newly edited task early.
+    lock_path = store.home / 'running' / f'{task_id}.lock'
+    lock_path.parent.mkdir(exist_ok=True)
+    try:
+        with FileLock(str(lock_path), timeout=0):
+            task = store.get(task_id)
+            if revision is not None and task['spec'].get('revision') != revision:
+                return
+            spec = task['spec']
+            if scheduled and spec.get('end_at') and datetime.fromisoformat(spec['end_at']) < datetime.now(timezone.utc):
+                return
+            run_id = store.begin(task)
+            if spec['kind'] == 'reminder':
+                store.finish(run_id, 'completed', spec['prompt'])
+            else:
+                folder = store.home / 'results'
+                folder.mkdir(exist_ok=True)
+                logfile = folder / f'{run_id}.log'
+                try:
+                    with logfile.open('wb') as output:
+                        process = subprocess.Popen(
+                            [sys.executable, '-m', 'codepulse.automation', 'execute', '--home', str(store.home),
+                             '--task-id', task_id, '--run-id', run_id],
+                            cwd=task['project'], stdin=subprocess.DEVNULL, stdout=output, stderr=output,
+                            **({'creationflags': subprocess.CREATE_NO_WINDOW} if sys.platform == 'win32' else {'start_new_session': True}),
+                        )
+                        try:
+                            process.wait(timeout=spec.get('timeout_seconds', 300))
+                        except subprocess.TimeoutExpired:
+                            if os.name == 'nt':
+                                subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'], capture_output=True,
+                                               creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
+                            else:
+                                os.killpg(process.pid, signal.SIGKILL)
+                            process.kill()
+                            process.wait(timeout=10)
+                            raise
+                    if process.returncode:
+                        store.finish(run_id, 'failed', f'后台任务进程退出码 {process.returncode}；诊断：{logfile}')
+                    elif store.runs(task['project'], task_id)[0]['status'] == 'running':
+                        store.finish(run_id, 'failed', '后台进程未保存执行报告，请检查日志：' + str(logfile))
+                except subprocess.TimeoutExpired:
+                    store.finish(run_id, 'timeout', f'任务超过 {spec.get("timeout_seconds", 300)} 秒，已停止 Agent 进程。已提交的外部操作可能仍在执行，请核对后再重试。')
+                except Exception as exc:
+                    store.finish(run_id, 'failed', f'{type(exc).__name__}：无法启动任务；请检查工作目录和运行环境。')
+            try:
+                current = store.get(task_id)
+                if scheduled and current['spec'].get('revision') == spec.get('revision') and spec['trigger'] == 'date':
+                    store.state(task_id, 'completed')
+            except ValueError:
+                pass
+            notification = spec.get('notifications', 'all')
+            with store.connect() as db:
+                status = db.execute('SELECT status FROM runs WHERE id=?', (run_id,)).fetchone()['status']
+            if notification == 'all' or (notification == 'important' and status != 'completed'):
+                notify(store.home, run_id)
+    except Timeout:
+        run_id = store.begin(task)
+        store.finish(run_id, 'skipped', '此任务仍在执行，本次触发已跳过，避免重复副作用。')
+
+
+async def execute_agent(home: Path, task_id: str, run_id: str):
+    from ..agent import Agent
+    from ..config import load_effective
+    from ..conversation import Conversation
+    from ..llm import new_provider
+    from ..permission import PermissionEngine
+    from ..memory.instructions import load_instructions
+    from ..prompt import build_system_prompt, render_skills_catalog
+    from ..skills import ActiveSkills, Catalog
+    from ..tool import new_default_registry
+    from ..tool.load_skill import LoadSkillTool
+
+    store = Store(home)
+    # Snapshot at the start of this run; editing a task must not change an
+    # already launched run's instructions or elevate its permission mode.
+    spec = store.run_spec(run_id)
+    with store.connect() as db:
+        run = db.execute('SELECT task_id,project FROM runs WHERE id=?', (run_id,)).fetchone()
+    if run is None or run['task_id'] != task_id:
+        raise ValueError('执行记录与任务不匹配')
+    project = run['project']
+    provider = None
+    try:
+        config = load_effective(project)
+        policy = spec.get('execution', {})
+        selected = [item for item in config.providers if
+                    item.name == policy.get('provider_name') and item.model == policy.get('provider_model')]
+        if policy.get('provider_name') and not selected:
+            raise ValueError('创建任务时的模型连接已改变，请更新任务以重新授权当前模型')
+        from ..reasoning import with_reasoning_level
+        provider_config = selected[0] if selected else config.providers[0]
+        provider = new_provider(with_reasoning_level(provider_config, policy.get('reasoning_level', '')))
+        registry = new_default_registry(project)
+        active = ActiveSkills()
+        catalog = Catalog.load(project)
+        registry.register(LoadSkillTool(catalog, active, registry))
+        engine = PermissionEngine(project, mode=policy.get('permission_mode', 'default'), sandbox=registry.sandbox)
+        blocked = []
+
+        async def no_interactive_approval(request):
+            blocked.append(request.tool_name)
+            return 'deny'
+
+        allowed = policy.get('allowed_tools', ['read', 'find', 'search', 'web_search', 'web_fetch', 'get_weather'])
+        allowed = [name for name in allowed if name not in {'schedule', 'schedule_list', 'ask_user'}]
+        system = build_system_prompt(instructions=load_instructions(project),
+                                     skills_catalog=render_skills_catalog(catalog.to_prompt_records()))
+        agent = Agent(provider, registry, system, cwd=project, active_skills=active,
+                      permission_engine=engine, permission_prompt=no_interactive_approval,
+                      allowed_tools=allowed, denied_tools=['schedule', 'schedule_list', 'ask_user'],
+                      max_iterations=30)
+        conversation = Conversation()
+        conversation.add_user('这是用户授权的定时任务。只完成下述目标；无人值守，需要人工确认时说明阻碍，不能扩大授权或创建新的定时任务。\n\n' + spec['prompt'])
+        error = None
+        outcome = 'failed'
+        async for event in agent.run(conversation):
+            if event.err:
+                error = event.err
+            if event.outcome:
+                outcome = event.outcome
+            if (event.tool and event.tool.result and event.tool.result.is_error
+                    and event.tool.result.code in {'permission_denied', 'rule', 'tool_filtered', 'path_outside_project'}):
+                blocked.append(event.tool.name)
+        answers = [message.content for message in conversation.history if message.role == 'assistant' and message.content]
+        text = answers[-1] if answers else '任务未产生可交付的文本结果。'
+        status = 'failed' if error else 'needs_attention' if blocked or outcome != 'answered' else 'completed'
+        if blocked:
+            text += '\n\n需要人工批准的工具：' + '、'.join(sorted(set(blocked)))
+        if error:
+            text += '\n\n模型或执行流程失败，请检查模型配置和后台日志。'
+        store.finish(run_id, status, text)
+    except Exception as exc:
+        # Provider exceptions may include request URLs or credentials. Keep the
+        # persisted report useful without copying arbitrary exception payloads.
+        store.finish(run_id, 'failed', f'{type(exc).__name__}：任务无法完成，请检查模型连接、依赖、任务授权和工作目录。')
+    finally:
+        client = getattr(provider, '_client', None)
+        if client is not None:
+            try:
+                await client.close()
+            except Exception:
+                pass

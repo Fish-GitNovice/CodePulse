@@ -29,6 +29,8 @@ def execute(tmp_path, query='网络主播 少羽 主播 少羽', **extra):
 
 
 def test_primary_360_preserves_original_source_and_filters_related_navigation(monkeypatch,tmp_path):
+    async def fetch(url):return url,'<p>少羽公开的游戏直播资料</p>','text/html'
+    monkeypatch.setattr(web,'fetch_public_page',fetch)
     html='''<ul class="result"><li class="res-list"><h3 class="res-title"><a href="https://www.so.com/link?m=opaque" data-mdurl="https://www.huya.com/123">少羽的直播间</a></h3><div><span data-result-summary>游戏主播少羽</span></div></li><li><h3>其他人还搜了</h3><a href="/s?q=other">相关推荐</a></li></ul>'''
     async def request(method,url,**kwargs):
         assert url=='https://www.so.com/s' and kwargs['params']['q']=='网络主播 少羽 主播 少羽'
@@ -41,6 +43,8 @@ def test_primary_360_preserves_original_source_and_filters_related_navigation(mo
 
 
 def test_irrelevant_primary_switches_provider_instead_of_returning_network_tutorials(monkeypatch,tmp_path):
+    async def fetch(url):return url,'<p>少羽公开的游戏直播资料</p>','text/html'
+    monkeypatch.setattr(web,'fetch_public_page',fetch)
     calls=[]
     async def search(provider,query,key):
         calls.append(provider)
@@ -68,6 +72,8 @@ def test_no_match_rewrites_and_returns_structured_insufficient_evidence(monkeypa
 
 
 def test_rewrite_can_recover_without_unbounded_model_retries(monkeypatch,tmp_path):
+    async def fetch(url):return url,'<p>少羽公开的游戏直播资料</p>','text/html'
+    monkeypatch.setattr(web,'fetch_public_page',fetch)
     async def search(provider,query,key):
         return [item('少羽直播主页')] if query.startswith('"少羽"') else [item('无关页面')]
     monkeypatch.setattr(web,'_search_provider',search)

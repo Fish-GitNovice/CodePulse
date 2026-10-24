@@ -1,0 +1,86 @@
+"""Authenticated loopback RPC; one detached service shared by desktop and TUI."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from urllib.error import URLError
+from urllib.request import Request, build_opener, ProxyHandler
+
+from .paths import automation_home, ensure_home
+from .spawn import detach
+
+# service.log 以追加模式诊断自动化后台；超过这个大小就轮转一代（.log.1），
+# 常驻服务不重定向的话它会无限增长。
+MAX_LOG_BYTES = 2 * 1024 * 1024
+
+
+class AutomationUnavailable(RuntimeError):
+    pass
+
+
+def _endpoint(home):
+    try:
+        data = json.loads((Path(home) / 'endpoint.json').read_text(encoding='utf-8'))
+        if (not isinstance(data['port'], int) or not 1 <= data['port'] <= 65535
+                or not isinstance(data['token'], str) or len(data['token']) != 64):
+            raise ValueError
+        return data
+    except (OSError, ValueError, KeyError, TypeError):
+        raise AutomationUnavailable('自动化后台尚未启动') from None
+
+
+def request(method, project, arguments=None, *, home=None, timeout=60):
+    home = Path(home or automation_home())
+    endpoint = _endpoint(home)
+    payload = json.dumps({'method': method, 'project': str(Path(project).resolve()), 'arguments': arguments or {}}).encode('utf-8')
+    message = Request(f'http://127.0.0.1:{endpoint["port"]}/rpc', data=payload,
+                      headers={'Authorization': 'Bearer ' + endpoint['token'], 'Content-Type': 'application/json'})
+    try:
+        # Loopback requests must not be sent through system/company HTTP proxies.
+        with build_opener(ProxyHandler({})).open(message, timeout=timeout) as response:
+            body = response.read(8 * 1024 * 1024)
+        result = json.loads(body)
+    except (OSError, URLError, ValueError) as exc:
+        raise AutomationUnavailable('无法连接自动化后台；请检查后台服务状态') from exc
+    if not result.get('ok'):
+        raise ValueError(result.get('error', '自动化操作失败'))
+    return result['result']
+
+
+def ensure_service(*, home=None):
+    home = ensure_home(Path(home or automation_home()))
+    try:
+        return request('health', home, home=home, timeout=1)
+    except AutomationUnavailable:
+        pass
+    executable = Path(sys.executable)
+    if os.name == 'nt' and (executable.parent / 'pythonw.exe').exists():
+        executable = executable.parent / 'pythonw.exe'
+    kwargs = ({'creationflags': subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS}
+              if os.name == 'nt' else {'start_new_session': True})
+    log = home / 'service.log'
+    try:
+        if log.exists() and log.stat().st_size > MAX_LOG_BYTES:
+            log.replace(home / 'service.log.1')
+    except OSError:
+        pass
+    with log.open('ab') as output:
+        detach([str(executable), '-m', 'codepulse.automation', 'serve', '--home', str(home)],
+               stdout=output, stderr=output, cwd=str(home), **kwargs)
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        try:
+            return request('health', home, home=home, timeout=.5)
+        except AutomationUnavailable:
+            time.sleep(.1)
+    raise AutomationUnavailable(f'自动化后台启动失败；诊断日志：{home / "service.log"}')
+
+
+def call(method, project, arguments=None, *, home=None):
+    ensure_service(home=home)
+    # A timed-out mutation must never be retried automatically.
+    return request(method, project, arguments, home=home)

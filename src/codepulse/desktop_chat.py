@@ -464,7 +464,19 @@ class ContentHitButton(QPushButton):
         while transcript is not None and not isinstance(transcript, ChatTranscript):
             transcript = transcript.parentWidget()
         if self.isCheckable() and transcript is not None and self.isVisible():
-            anchor = self, None, self.mapTo(transcript.viewport(), QPoint()).y()
+            # 锚点按**方向**区分（nextCheckState 在状态翻转前调用，isChecked()
+            # 还是旧值：未选中 = 这次点击是展开）：收起（或本来就在静止阅读）把
+            # 披露行钉在指针下，免得底跟计时器把用户正在看的位置拖走；**展开且
+            # 正在跟底则必须保持跟随**——展开时详情卡往下长，若钉在旧行上，用户
+            # 正盯着的直播状态（正在执行工具…的计时、随后落地的结果）会被顶出
+            # 视野且不再自动滚动，等他手动滚下去才看到，感知上就是"对话闪了
+            # 一下"。锚点一旦显式传入，relayout_batch 会把 follow_bottom 一并
+            # 关掉，所以这里必须传 None 让 batch 走 following 分支。
+            expanding_while_following = not self.isChecked() and transcript.follow_bottom
+            if expanding_while_following:
+                anchor = None
+            else:
+                anchor = self, None, self.mapTo(transcript.viewport(), QPoint()).y()
             with transcript.relayout_batch(anchor=anchor):
                 super().nextCheckState()
                 # Hiding a grandchild leaves cached layout hints on each
@@ -959,15 +971,13 @@ class ToolRecord(QFrame):
     def _render_title(self):
         verb = tool_display(self.name)[0]
         prefix = {"requested": "准备", "start": "正在", "end": "已", "waiting": "等待授权 · ", "stopped": "已停止 · ", "failed": "执行失败 · "}[self.state]
-        dot_color = {"requested": "#438de0", "start": "#438de0", "waiting": "#438de0",
-                     "end": "#2f9c68", "failed": typography.ERROR}.get(self.state, typography.MUTED)
         from .desktop_workspace import ICONS, icon
         ICONS.setdefault("tool_edit", '<path d="m15 4 5 5M4 16 16 4l4 4L8 20H4z"/>')
         ICONS.setdefault("tool_terminal", '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/>')
         ICONS.setdefault("tool_weather", '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>')
         symbol = ("tool_edit" if self.name in EDIT_TOOLS else "tool_terminal" if self.name == "run"
                   else "tool_weather" if self.name == "get_weather"
-                  else "image" if self.name in {"read_image", "generate_image"} else "search" if self.name in {"search", "find", "web_search"} else "file")
+                  else "image" if self.name in {"read_image", "generate_image", "generate_video"} else "search" if self.name in {"search", "find", "web_search"} else "file")
         self.dot.setStyleSheet("background:transparent; border:0;")
         self.dot.setPixmap(icon(symbol, theme.token("danger" if self.failed else "muted"), self.devicePixelRatioF()).pixmap(QSize(18, 18)))
         # 执行中让图标自己呼吸，替代原来"一行蓝点 + 静态图标"的双重状态提示。
@@ -980,7 +990,7 @@ class ToolRecord(QFrame):
             title = prefix+verb
         summary = self.summary()
         if self.state == "end":
-            title = {"read_image": "查看图像", "generate_image": "生成图片", "web_search": "网页搜索",
+            title = {"read_image": "查看图像", "generate_image": "生成图片", "generate_video": "生成视频", "web_search": "网页搜索",
                      "web_fetch": "读取网页", "get_weather": "查询天气"}.get(self.name, title)
         # Keep each operation identifiable in the timeline without opening its
         # arguments: paths, queries, commands, and locations stay in the row.
@@ -1034,6 +1044,17 @@ class ToolRecord(QFrame):
         self.changed.emit()
 
     def _set_content(self, arguments, output):
+        if self.name == "generate_video":
+            try:
+                data = json.loads(output)
+                if isinstance(data, dict) and data.get("status") == "ok":
+                    duration = data.get('duration_seconds')
+                    timing = f" · {duration:g} 秒" if type(duration) in (int, float) else ""
+                    output = (f"视频已保存：{data.get('path', '')}\n"
+                              f"格式：{str(data.get('format', '')).upper()} · {data.get('bytes', 0) / 1_000_000:.1f} MB{timing}\n"
+                              "可点击视频产物卡片预览，或打开所在文件夹。")
+            except (ValueError, TypeError):
+                pass
         if self.name == "generate_image":
             try:
                 data = json.loads(output)
@@ -1580,7 +1601,7 @@ class ActivityPanel(QWidget):
     def _refresh_activities(self):
         labels = {
             'run': '执行了命令', 'edit': '修改了文件', 'write': '创建了文件',
-            'read': '已读取文件', 'read_image': '查看了图像', 'generate_image': '生成了图片', 'search': '搜索了文件内容',
+            'read': '已读取文件', 'read_image': '查看了图像', 'generate_image': '生成了图片', 'generate_video': '生成了视频', 'search': '搜索了文件内容',
             'find': '查找了文件', 'web_search': '搜索了网页', 'web_fetch': '读取了网页',
             'get_weather': '查询了天气',
         }
@@ -2268,7 +2289,6 @@ class ChatMessage(QWidget):
         self.stream = StreamRenderer(self)
 
     def _apply_layout(self):
-        dark = theme.is_dark()
         margins = (0, 0, 0, 0)
         self.column_layout.setContentsMargins(*margins)
         self.column_layout.setSpacing(6)
@@ -4185,7 +4205,11 @@ class ChatTranscript(QScrollArea):
         old_value, old_maximum = bar.value(), bar.maximum()
         if outermost:
             self._scroll_timer.stop()
-            self.setUpdatesEnabled(False)
+            # A page switch may already have suspended the parent stage.
+            # Do not turn that inherited state into an explicit disable on
+            # this page: enabling the stage would then leave it blank.
+            if updates_enabled:
+                self.setUpdatesEnabled(False)
         self._restore_depth += 1
         try:
             yield
@@ -4215,7 +4239,8 @@ class ChatTranscript(QScrollArea):
                     try:
                         self._update_edge_fade()
                     finally:
-                        self.setUpdatesEnabled(updates_enabled)
+                        if updates_enabled:
+                            self.setUpdatesEnabled(True)
                     self.navigationChanged.emit()
 
     def start_message(self, role, text="", heading=None, **metadata):
@@ -4466,13 +4491,18 @@ class ChatTranscript(QScrollArea):
 # reading aid, not a second scrollbar: only user prompts appear, and the strip
 # stays out of the centered reading lane.
 
-NAV_RAIL_WIDTH = 38
-# Trim the remaining right-hand whitespace while leaving the scrollbar clear.
-NAV_RAIL_EDGE_GAP = 0
+# 2026-10-24 用户要求：导航条整体缩小并再往右靠，打开右侧面板时不能压到
+# 消息正文。滚动槽的可抓取宽度可能很宽（外观设置最大 32px），但可见把手
+# 固定只占最右 5px + 2px 缝隙，所以按**把手**而不是整条滚槽来定位，
+# 让导航条真正贴近右缘，同时与把手留出 4px 空隙。
+NAV_RAIL_WIDTH = 24
+NAV_RAIL_EDGE_GAP = 4
 NAV_DASH_RIGHT_INSET = 0
-NAV_ITEM_GAP = 28
-NAV_DASH_W = 18
+NAV_ITEM_GAP = 24
+NAV_DASH_W = 12
 NAV_DASH_H = 2
+NAV_DASH_HOVER_W = 15
+NAV_DASH_ACTIVE_W = 18
 NAV_CARD_WIDTH = 300
 NAV_ROW_HEIGHT = 28
 NAV_CARD_PAD = 10
@@ -4539,11 +4569,10 @@ class MessageHistoryCard(QWidget):
         row.setFixedHeight(max(NAV_ROW_HEIGHT, metrics.height()))
         self.set_active(active)
         row.update()
-        width = metrics.horizontalAdvance(text) + 16 + 2 * (POPUP_MARGIN + NAV_CARD_PAD)
         parent = self.parentWidget()
-        max_width = min(NAV_CARD_WIDTH, max(1, parent.width() - NAV_RAIL_WIDTH - 24)) if parent else NAV_CARD_WIDTH
-        self.setFixedSize(min(max_width, max(112, width)),
-                          row.height() + 2 * (POPUP_MARGIN + NAV_CARD_PAD))
+        width = min(NAV_CARD_WIDTH, max(1, parent.width() - NAV_RAIL_WIDTH - 24)) if parent else NAV_CARD_WIDTH
+        # 所有悬停卡统一宽度：从一条短提示移到长提示时卡片不再忽宽忽窄。
+        self.setFixedSize(width, row.height() + 2 * (POPUP_MARGIN + NAV_CARD_PAD))
 
     def set_active(self, active: int) -> None:
         self._active = active
@@ -4644,8 +4673,9 @@ class MessageNavigator(QWidget):
         if parent is not None and transcript.isVisible():
             if not self.isVisible():
                 self.show()
-            self.place(transcript.height(),
-                       parent.width() - transcript.verticalScrollBar().width() - NAV_RAIL_EDGE_GAP)
+            rail_right = (parent.width() - ChatTranscript.HANDLE_RIGHT_GAP
+                          - ChatTranscript.HANDLE_WIDTH - NAV_RAIL_EDGE_GAP)
+            self.place(transcript.height(), rail_right)
             self.raise_()
         else:
             self.hide()
@@ -4794,10 +4824,10 @@ class MessageNavigator(QWidget):
                 if index == self._active:
                     painter.setBrush(theme.token_color("ink") if theme.is_dark()
                                      else QColor(Qt.GlobalColor.black))
-                    width = NAV_DASH_W + 12
+                    width = NAV_DASH_ACTIVE_W
                 elif self._rail_hovered and index == self._hovered:
                     painter.setBrush(theme.token_color("muted"))
-                    width = NAV_DASH_W + 10
+                    width = NAV_DASH_HOVER_W
                 else:
                     painter.setBrush(theme.token_color("border_strong"))
                     width = NAV_DASH_W

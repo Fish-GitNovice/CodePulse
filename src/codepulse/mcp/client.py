@@ -215,6 +215,8 @@ class MCPClient:
         self._request_lock = asyncio.Lock()
         self.tools: tuple[MCPToolInfo, ...] = ()
         self._warned_non_text = False
+        # 健康状态必须显式初始化：读取方直接访问本属性，不能靠 getattr 兜底。
+        self.healthy = True
 
     async def connect(self) -> tuple[MCPToolInfo, ...]:
         self.transport = _StdioTransport(self.config, self.cwd) if self.config.type == "stdio" else _HTTPTransport(self.config)

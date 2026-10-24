@@ -7,7 +7,7 @@ import math
 import pytest
 from PySide6.QtCore import QEvent, QObject, QPoint
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QWidget
 
 from codepulse.desktop_chat import ChatTranscript
 from codepulse.preferences import Preferences
@@ -102,6 +102,37 @@ def test_exception_restores_previous_update_state(transcript, enabled):
     assert chat.updatesEnabled() is enabled
     assert chat._restore_depth == 0
     assert not chat._scroll_timer.isActive()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_parent_suspended_restore_does_not_permanently_disable_page(qapp, fail):
+    parent = QWidget()
+    chat = ChatTranscript(parent)
+    parent.resize(680, 420)
+    chat.resize(680, 420)
+    parent.show()
+    qapp.processEvents()
+    try:
+        parent.setUpdatesEnabled(False)
+        assert not chat.updatesEnabled()
+        try:
+            with chat.restore_batch():
+                chat.start_message("user", "短会话")
+                chat.start_message("assistant", "这条回复应该正常显示。")
+                if fail:
+                    raise ValueError("history failed")
+        except ValueError:
+            assert fail
+        assert not chat.updatesEnabled()
+        parent.setUpdatesEnabled(True)
+        assert chat.updatesEnabled()
+        assert chat.viewport().updatesEnabled()
+        assert all(row.updatesEnabled() for row in chat.messages)
+    finally:
+        parent.close()
+        parent.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qapp.processEvents()
 
 
 def test_streaming_still_follows_bottom_but_preserves_reader_position(transcript):

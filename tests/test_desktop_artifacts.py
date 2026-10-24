@@ -12,7 +12,8 @@ from codepulse.agent import Phase, ToolEvent
 from codepulse.conversation import Conversation
 from codepulse.desktop_chat import ChatTranscript
 from codepulse import desktop_artifacts
-from codepulse.desktop_artifacts import ArtifactCard, ArtifactPanel, event_artifact, history_artifacts
+from codepulse.desktop_artifacts import (ArtifactCard, ArtifactPanel, artifact_icon, event_artifact,
+                                        history_artifacts)
 from codepulse.desktop_popup import popup_open
 from codepulse.llm import Message, ToolResultBlock, ToolUseBlock
 from codepulse.tool.base import Result
@@ -21,6 +22,27 @@ from test_desktop_workspace import picture, qapp, wait_until, window
 
 def output(path, *, name='write_file', failed=False, phase=Phase.END, content='ok'):
     return ToolEvent(str(path), name, {'path': str(path)}, phase, Result(content, failed))
+
+
+@pytest.mark.parametrize('name', ['write', 'edit', 'write_file', 'edit_file'])
+def test_current_and_legacy_file_tools_deliver_artifacts(tmp_path, name):
+    path = tmp_path / 'report.md'
+    path.write_text('report', encoding='utf-8')
+    assert event_artifact(output(path, name=name), tmp_path) == path
+    history = [
+        Message('assistant', '', tool_uses=[ToolUseBlock('report', name, {'path': str(path)})]),
+        Message('user', '', tool_results=[ToolResultBlock('report', Result('saved').to_content())]),
+    ]
+    assert history_artifacts(history, tmp_path) == [path]
+
+
+def file_menu_action(workspace, title):
+    """文件预览的 ⋯ 菜单是玻璃弹层（不是 QMenu）：动作就是 `rows` 里的按钮。
+
+    点一下等于"收起弹层 + 执行回调"，弹层会被销毁，所以每个动作都重新建一次菜单。
+    """
+    menu = workspace.build_file_menu()
+    return next(row for row in menu.rows if row.text() == title)
 
 
 def test_collect_only_successful_outputs_and_actual_image_path(tmp_path):
@@ -32,6 +54,30 @@ def test_collect_only_successful_outputs_and_actual_image_path(tmp_path):
     event = output('requested.png', name='generate_image', content=json.dumps({'status': 'ok', 'path': str(path)}))
     assert event_artifact(event, tmp_path) == path
     assert event_artifact(output('relative.md'), tmp_path) == tmp_path / 'relative.md'
+
+
+@pytest.mark.parametrize('action', ['screenshot', 'download'])
+def test_browser_files_use_confirmed_service_result_path(tmp_path, action):
+    path = tmp_path / 'actual.png'
+    event = ToolEvent('b', 'browser', {'action': action, 'path': 'requested.png'}, Phase.END,
+                      Result(json.dumps({'status': 'ok', 'path': str(path)})))
+    assert event_artifact(event, tmp_path) == path
+    event.arguments['action'] = 'open'
+    assert event_artifact(event, tmp_path) is None
+
+
+def test_video_artifacts_get_their_own_play_glyph():
+    """`.mp4` 以前落到 file_color（问号纸页），用户看到的就是一个不明文件。"""
+    from codepulse.desktop_file_icons import FILE_ICONS
+
+    assert artifact_icon(Path('beach_wave.mp4')) == 'video_color'
+    assert artifact_icon(Path('clip.webm')) == 'video_color'
+    assert artifact_icon(Path('capture.MOV')) == 'video_color'
+    assert artifact_icon(Path('still.png')) == 'image_color'
+    assert artifact_icon(Path('notes.md')) == 'markdown_color'
+    assert artifact_icon(Path('archive.bin')) == 'file_color'
+    assert FILE_ICONS['video_color'] != FILE_ICONS['file_color']
+    assert 'M10.9 11.9' in FILE_ICONS['video_color']      # 播放三角，不是问号
 
 
 def test_history_deduplicates_and_rejects_enveloped_errors(tmp_path):
@@ -73,6 +119,51 @@ def test_reply_cards_open_files_and_show_all_without_auto_expansion(window, qapp
     assert workspace.home.artifact_paths == paths
     workspace.home.artifact_list.itemClicked.emit(workspace.home.artifact_list.item(4))
     wait_until(lambda: workspace.active_path == paths[4] and workspace._preview_kind == 'text')
+
+
+def test_workbench_artifacts_drop_locally_deleted_files(window, qapp):
+    """本地删除的文件不再出现在产物列表里，数量标题同步更新。"""
+    from codepulse.desktop_workspace_widgets import ArtifactChipDelegate
+
+    workspace = window.file_workspace
+    row = window.transcript.start_message('assistant', '文件已生成。')
+    kept = window.project / 'kept.md'
+    kept.write_text('# kept', encoding='utf-8')
+    gone = window.project / 'gone.md'
+    gone.write_text('# gone', encoding='utf-8')
+    row.stream.tool(output(kept), immediate=True)
+    row.stream.tool(output(gone), immediate=True)
+    assert row.artifacts.paths == [kept, gone]
+    workspace.show_artifacts([kept, gone])
+    assert workspace.pages.currentWidget() is workspace.home
+    assert workspace.home.artifact_paths == [kept, gone]
+    assert isinstance(workspace.home.artifact_list.itemDelegate(), ArtifactChipDelegate)
+    gone.unlink()
+    workspace.show_artifacts([kept, gone])   # 「查看所有产物」与定期刷新都重过存在性
+    assert workspace.home.artifact_paths == [kept]
+    assert workspace.home.artifact_list.count() == 1
+    assert '产物 (1)' in workspace.home.artifact_heading.text()
+
+
+def test_artifact_chip_hugs_content_instead_of_column(window, qapp):
+    """灰底胶囊宽度只包住图标和文件名，不再拉满动作列的列宽。"""
+    workspace = window.file_workspace
+    path = window.project / 'short.md'
+    path.write_text('x', encoding='utf-8')
+    workspace.show_artifacts([path])
+    workspace.show()
+    lst = workspace.home.artifact_list
+    for _ in range(6):
+        QApplication.processEvents()
+    assert lst.isVisible()
+    image = lst.viewport().grab().toImage()
+    background = image.pixelColor(image.width() - 2, 8)
+    right = max(x for x in range(image.width()) for y in (8, 16, 24)
+                if image.pixelColor(x, y) != background)
+    assert 0 < right < image.width() * .8
+    # 常驻灰底：胶囊本体不是页面底色（悬停与否都一样）。
+    assert image.pixelColor(20, 16) != background
+    workspace.show_artifacts([])
 
 
 def test_history_reply_restores_artifacts_without_expanding_tool_details(window):
@@ -224,14 +315,15 @@ def test_preview_has_clean_header_and_no_directory_toggle(window, qapp, width):
     assert workspace.more_button.isVisible() and workspace.save_button.isVisible()
     assert workspace.more_button.geometry().right() < workspace.viewer.width()
     menu = workspace.build_file_menu()
-    actions = {action.text(): action for action in menu.actions()}
+    actions = {row.text(): row for row in menu.rows}
     assert '上一张' not in actions and '下一张' not in actions
     assert '打开文件夹' in actions
-    actions['放大 · Ctrl+滚轮'].trigger()
+    menu.deleteLater()
+    file_menu_action(workspace, '放大 · Ctrl+滚轮').click()
     assert workspace.zoom == 125
-    actions['复制文件路径'].trigger()
+    file_menu_action(workspace, '复制文件路径').click()
     assert QApplication.clipboard().text() == str(path)
-    actions['加入对话'].trigger()
+    file_menu_action(workspace, '加入对话').click()
     assert str(path) in window._attached_images
     workspace.reveal_workspace()
     assert workspace.pages.currentWidget() is workspace.workspace_page
@@ -245,9 +337,26 @@ def test_document_preview_source_toggle_is_available_in_menu(window):
     workspace.open_file(path)
     wait_until(lambda: workspace._preview_kind == 'text')
     assert workspace.pages.currentWidget() is workspace.document_preview
-    actions = {action.text(): action for action in workspace.build_file_menu().actions()}
-    actions['代码'].trigger()
+    file_menu_action(workspace, '代码').click()
     assert workspace.pages.currentWidget() is workspace.text
+
+
+def test_file_menu_is_a_glass_popup_that_closes_from_its_own_trigger(window):
+    """⋯ 菜单不能用原生 QMenu：黑底直角，而且再点一次收不起来。"""
+    from codepulse import desktop_glass
+
+    path = window.project / 'notes.md'
+    path.write_text('# Heading\nSome content', encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_until(lambda: workspace._preview_kind == 'text')
+    QTest.mouseClick(workspace.more_button, Qt.MouseButton.LeftButton)
+    menu = QApplication.activePopupWidget()
+    assert isinstance(menu, desktop_glass.GlassSessionPopup)
+    assert menu.corner_radius >= 12          # 圆角卡片，不是原生直角菜单
+    assert menu.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+    QTest.mouseClick(workspace.more_button, Qt.MouseButton.LeftButton)
+    assert QApplication.activePopupWidget() is None
 
 
 def test_preview_folder_action_opens_active_files_parent(window, monkeypatch):
@@ -258,7 +367,6 @@ def test_preview_folder_action_opens_active_files_parent(window, monkeypatch):
     wait_until(lambda: workspace._preview_kind == 'text')
     opened = []
     monkeypatch.setattr(desktop_artifacts.QDesktopServices, 'openUrl', lambda url: opened.append(url) or True)
-    actions = {action.text(): action for action in workspace.build_file_menu().actions()}
-    actions['打开文件夹'].trigger()
+    file_menu_action(workspace, '打开文件夹').click()
     assert len(opened) == 1
     assert Path(opened[0].toLocalFile()) == path.parent.resolve()

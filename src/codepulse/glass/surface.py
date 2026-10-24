@@ -172,7 +172,8 @@ def apply_acrylic(widget: QWidget) -> bool:
         dwm = ctypes.windll.dwmapi
         dwm.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
         dwm.DwmExtendFrameIntoClientArea.argtypes = [wintypes.HWND, ctypes.POINTER(Margins)]
-        for attribute, value in ((20, 0), (33, 2), (38, 1), (34, 0xFFFFFFFE)):
+        corner = 1 if widget.isMaximized() or widget.isFullScreen() else 2
+        for attribute, value in ((20, 0), (33, corner), (38, 1), (34, 0xFFFFFFFE)):
             setting = ctypes.c_uint(value)
             dwm.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(setting), 4)
         dwm.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(Margins(-1, -1, -1, -1)))
@@ -188,7 +189,7 @@ def apply_acrylic(widget: QWidget) -> bool:
 
 
 def clip_native_glass(widget, radius):
-    """Clip acrylic to a rounded physical-pixel region at the screen's DPI."""
+    """Use rounded normal windows and rectangular maximized/fullscreen windows."""
     if sys.platform != "win32":
         widget.clearMask()
         return
@@ -203,13 +204,23 @@ def clip_native_glass(widget, radius):
     if not native.GetWindowRect(hwnd, ctypes.byref(bounds)):
         return
     width, height = bounds.right-bounds.left, bounds.bottom-bounds.top
-    diameter = round(radius*widget.devicePixelRatio()*2)
-    shape = (hwnd, width, height, diameter, widget.isMaximized())
+    rounded = radius > 0 and not (widget.isMaximized() or widget.isFullScreen())
+    diameter = round(radius*widget.devicePixelRatio()*2) if rounded else 0
+    shape = (hwnd, width, height, diameter, rounded)
     if getattr(widget, "_native_shape", None) == shape:
         return
     widget._native_shape = shape
-    region = None if widget.isMaximized() else gdi.CreateRoundRectRgn(0, 0, width+1, height+1, diameter, diameter)
-    if not region and not widget.isMaximized():
+    try:
+        # Removing a GDI region alone can leave Windows 11's DWM rounding active.
+        # DWMWA_WINDOW_CORNER_PREFERENCE: DONOTROUND=1, ROUND=2.
+        dwm = ctypes.windll.dwmapi
+        dwm.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        corner = ctypes.c_uint(2 if rounded else 1)
+        dwm.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(corner), ctypes.sizeof(corner))
+    except (AttributeError, OSError):
+        pass  # Older Windows still receives the correct GDI window region.
+    region = gdi.CreateRoundRectRgn(0, 0, width+1, height+1, diameter, diameter) if rounded else None
+    if not region and rounded:
         widget._native_shape = None
         return
     if not native.SetWindowRgn(hwnd, region, True):
@@ -345,7 +356,10 @@ def paint_panel_surface(widget, painter, name):
     bounds = QPainterPath()
     bounds.addRect(QRectF(widget.rect()))
     surface = clip.intersected(bounds)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    # Match the window's solid screen edges; antialiasing a fractional physical
+    # bottom edge would blend this panel with the desktop underneath it.
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing,
+                          not (window.isMaximized() or window.isFullScreen()))
 
     has_wallpaper = False
     try:

@@ -173,6 +173,7 @@ class ContextManager:
             tools=[],
             system=System(stable=SUMMARY_SYSTEM_PROMPT),
             max_output_tokens=self.summary_output_budget,
+            managed_retries=True,
         )
         attempt = 0
         while True:

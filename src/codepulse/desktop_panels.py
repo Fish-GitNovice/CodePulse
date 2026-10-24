@@ -305,7 +305,6 @@ class ContextRing(QWidget):
     def _paint_ring(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            compact = bool(self.property("composerCompact"))
             rect, stroke = self._ring_geometry()
             pen = QPen(theme.token_color("border"), stroke)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -956,6 +955,7 @@ def _apply_stored_preferences(preferences: Preferences, settings, provider_count
         candidate = preferences_from_mapping(
             {"version": 3, "network_tools_version":
                 settings.value(_preference_key("network_tools_version"), 0),
+             "automation_tools_version": settings.value(_preference_key("automation_tools_version"), 0),
              name: normalised}, provider_count, fallback=base)
         values[name] = getattr(candidate, name)
     from .runtime_policy import AUTO_EXPAND_ARTIFACTS, MAX_AGENT_ITERATIONS

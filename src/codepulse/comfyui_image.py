@@ -70,11 +70,16 @@ def binding_choices(workflow, kind):
     keys = {"prompt": {"text", "prompt", "positive_prompt", "caption", "description"},
             "width": {"width"}, "height": {"height"}, "seed": {"seed", "noise_seed"}}[kind]
     choices = []
+    seed_sources = {value[0] for node in workflow.values() for key, value in node["inputs"].items()
+                    if key in {"seed", "noise_seed"} and isinstance(value, list) and len(value) == 2
+                    and isinstance(value[0], str) and type(value[1]) is int and value[1] == 0}
     for node_id, node in workflow.items():
         meta = node.get("_meta")
         title = str((meta.get("title") if isinstance(meta, dict) else None) or node["class_type"])
         for key, value in node["inputs"].items():
-            if key in keys and ((kind == "prompt" and isinstance(value, str))
+            seed_value = (kind == "seed" and node_id in seed_sources
+                          and node["class_type"] == "PrimitiveInt" and key == "value")
+            if (key in keys or seed_value) and ((kind == "prompt" and isinstance(value, str))
                                 or (kind != "prompt" and type(value) is int)):
                 choices.append((f"{node_id}.{key}", f"{title} · {node_id}.{key}"))
     return choices
@@ -94,12 +99,12 @@ def _input(workflow, binding, kind):
     return inputs, key
 
 
-def validate_settings(settings, *, require_ready=False):
+def validate_settings(settings, *, require_ready=False, output_classes=None, max_timeout=600):
     if not isinstance(settings, dict):
         raise ConfigError("ComfyUI 配置需要为键值映射。")
     timeout = settings.get("timeout", 600)
-    if type(timeout) is not int or not 10 <= timeout <= 600:
-        raise ConfigError("ComfyUI 等待时间需在 10–600 秒之间。")
+    if type(timeout) is not int or not 10 <= timeout <= max_timeout:
+        raise ConfigError(f"ComfyUI 等待时间需在 10–{max_timeout} 秒之间。")
     address = settings.get("base_url", "")
     if address or require_ready:
         validate_address(address)
@@ -122,12 +127,13 @@ def validate_settings(settings, *, require_ready=False):
         raise ConfigError("不同参数不能绑定到同一个工作流输入。")
     output = settings.get("output_node", "")
     if output or require_ready:
-        if not isinstance(output, str) or workflow.get(output, {}).get("class_type") not in OUTPUT_CLASSES:
-            raise ConfigError("请选择一个 SaveImage 或 PreviewImage 图片输出节点。")
+        classes = OUTPUT_CLASSES if output_classes is None else output_classes
+        if not isinstance(output, str) or workflow.get(output, {}).get("class_type") not in classes:
+            raise ConfigError("请选择一个有效的输出节点：" + "、".join(sorted(classes)) + "。")
 
 
-def prepare_workflow(settings, prompt, size):
-    validate_settings(settings, require_ready=True)
+def prepare_workflow(settings, prompt, size, **validation):
+    validate_settings(settings, require_ready=True, **validation)
     from .image_generation import validate_size
     validate_size(size)
     workflow = deepcopy(settings["workflow"])
@@ -192,13 +198,27 @@ def _dependencies(workflow, roots):
     return found
 
 
-def settings_from_history(address, history):
+def settings_from_history(address, history, *, media="image"):
     """Reuse the latest successful image graph, without copying queue metadata.
 
     Refuse ambiguous graphs rather than changing the wrong conditioning input
     or silently falling back to an older, unrelated model/workflow.
     """
     from .image_generation import ImageGenerationError
+    if media == "video":
+        from .comfyui_video import OUTPUT_CLASSES as classes, video_reference as reference, validate_settings as validate
+        label, timeout = "视频", 3600
+        def has_output(node):
+            return any(isinstance(node.get(key), list) and any(
+                isinstance(ref, dict) and Path(str(ref.get("filename", ""))).suffix.lower() in {".mp4", ".webm", ".mkv"}
+                for ref in node[key]) for key in ("images", "gifs", "videos"))
+    else:
+        classes, reference, validate = OUTPUT_CLASSES, _image_reference, validate_settings
+        label, timeout = "图片", 600
+        def has_output(node):
+            return isinstance(node.get("images"), list) and any(
+                not isinstance(ref, dict) or Path(str(ref.get("filename", ""))).suffix.lower() not in {".mp4", ".webm", ".mkv"}
+                for ref in node["images"])
     record = None
     for candidate in reversed(list(history.values())):
         if not isinstance(candidate, dict):
@@ -206,21 +226,20 @@ def settings_from_history(address, history):
         status, outputs = candidate.get("status"), candidate.get("outputs")
         if (isinstance(status, dict) and status.get("completed") is True
                 and status.get("status_str") == "success" and isinstance(outputs, dict)
-                and any(isinstance(node, dict) and isinstance(node.get("images"), list)
-                        and node["images"] for node in outputs.values())):
+                and any(isinstance(node, dict) and has_output(node) for node in outputs.values())):
             record = candidate
             break
     if record is None:
-        raise ImageGenerationError("未找到最近成功出图的记录。请先在 ComfyUI 生成一张图片，再连接并自动配置；也可以手动导入 API 工作流。")
+        raise ImageGenerationError(f"未找到最近成功生成{label}的记录。请先在 ComfyUI 生成{label}，再连接并自动配置；也可以手动导入 API 工作流。")
     prompt = record.get("prompt")
     if not isinstance(prompt, list) or len(prompt) < 3:
-        raise ImageGenerationError("最近出图记录没有保留完整工作流，请手动导入 API 工作流。")
+        raise ImageGenerationError("最近生成记录没有保留完整工作流，请手动导入 API 工作流。")
     workflow = prompt[2]
     validate_workflow(workflow)
     outputs = [node_id for node_id, node in workflow.items()
-               if node["class_type"] in OUTPUT_CLASSES
+               if node["class_type"] in classes
                and isinstance(record["outputs"].get(node_id), dict)
-               and record["outputs"][node_id].get("images")]
+               and has_output(record["outputs"][node_id])]
     if len(outputs) > 1:
         # A SaveImage + PreviewImage pair is unambiguous only when both read
         # exactly the same image socket.
@@ -229,12 +248,12 @@ def settings_from_history(address, history):
         if len(saved) == 1 and sockets[0] is not None and all(s == sockets[0] for s in sockets):
             outputs = saved
     if len(outputs) != 1:
-        raise ImageGenerationError("最近工作流的图片输出无法唯一确定，请手动导入并选择图片输出。")
+        raise ImageGenerationError(f"最近工作流的{label}输出无法唯一确定，请手动导入并选择{label}输出。")
     output = outputs[0]
-    _image_reference(record, output)
+    reference(record, output)
     included = _dependencies(workflow, [output])
     workflow = {key: deepcopy(node) for key, node in workflow.items() if key in included}
-    if any(node["class_type"] in {"LoadImage", "LoadImageMask", "LoadImageOutput"}
+    if media == "image" and any(node["class_type"] in {"LoadImage", "LoadImageMask", "LoadImageOutput"}
            for node in workflow.values()):
         raise ImageGenerationError("最近工作流依赖参考图片，请手动导入并确认输入；自动配置用于文生图流程。")
     positive, negative = set(), set()
@@ -263,12 +282,12 @@ def settings_from_history(address, history):
         bindings.pop("width", None)
         bindings.pop("height", None)
     settings = {"base_url": address.rstrip("/"), "workflow": workflow,
-                "bindings": bindings, "output_node": output, "timeout": 600}
-    validate_settings(settings, require_ready=True)
+                "bindings": bindings, "output_node": output, "timeout": timeout}
+    validate(settings, require_ready=True)
     return settings
 
 
-async def discover_settings(address):
+async def discover_settings(address, *, media="image"):
     """Read-only address-only setup; never enqueues or downloads an image."""
     validate_address(address)
     from .image_generation import ImageGenerationError
@@ -279,8 +298,8 @@ async def discover_settings(address):
                 stats = await _json(client, "GET", "system_stats")
                 if not isinstance(stats.get("system"), dict) or not isinstance(stats.get("devices"), list):
                     raise ImageGenerationError("该地址没有返回 ComfyUI 系统信息，请确认端口。")
-                history = await _json(client, "GET", "history", params={"max_items": 5})
-                return settings_from_history(address, history)
+                history = await _json(client, "GET", "history", params={"max_items": 20 if media == "video" else 5})
+                return settings_from_history(address, history, media=media)
     except (TimeoutError, httpx.HTTPError) as exc:
         raise ImageGenerationError("无法自动配置 ComfyUI，请检查生图电脑的服务地址、监听状态及防火墙。") from exc
 
@@ -292,7 +311,12 @@ def _image_reference(record, output):
     images = node.get("images", []) if isinstance(node, dict) else []
     if not isinstance(images, list) or not images or not isinstance(images[0], dict):
         raise ImageGenerationError("任务已完成，但所选输出节点没有返回图片，请检查工作流。")
-    ref = images[0]
+    return file_reference(images[0])
+
+
+def file_reference(ref):
+    """Accept only server-relative output references; never trust fullpath/URLs."""
+    from .image_generation import ImageGenerationError
     filename, folder, kind = ref.get("filename"), ref.get("subfolder", ""), ref.get("type", "output")
     if (not isinstance(filename, str) or not filename or any(c in filename for c in "/\\")
             or filename in {".", ".."} or not isinstance(folder, str)
@@ -300,14 +324,20 @@ def _image_reference(record, output):
             or ".." in folder.replace("\\", "/").split("/")
             or not isinstance(kind, str) or kind not in {"output", "temp"}
             or any(ord(c) < 32 for c in filename + folder)):
-        raise ImageGenerationError("ComfyUI 返回了无效的图片文件引用。")
+        raise ImageGenerationError("ComfyUI 返回了无效的文件引用。")
     return {"filename": filename, "subfolder": folder, "type": kind}
 
 
 async def generate(config, prompt, *, size=None):
-    from .image_generation import ImageGenerationError, MAX_IMAGE_BYTES, _bounded_image
+    from .image_generation import MAX_IMAGE_BYTES
     settings = config.comfyui
     workflow = prepare_workflow(settings, prompt, size or "auto")
+    data, _ = await submit_workflow(settings, workflow, _image_reference, MAX_IMAGE_BYTES)
+    return data
+
+
+async def submit_workflow(settings, workflow, output_reference, maximum, *, media="图片"):
+    from .image_generation import ImageGenerationError
     prompt_id = ""
     try:
         timeout = settings.get("timeout", 600)
@@ -330,19 +360,24 @@ async def generate(config, prompt, *, size=None):
                             raise ImageGenerationError("ComfyUI 任务记录格式不正确。")
                         status = record["status"]
                         if status.get("status_str") == "error":
-                            raise ImageGenerationError("ComfyUI 生图任务执行失败，请检查生图电脑的节点、模型和显存。")
+                            raise ImageGenerationError(f"ComfyUI {media}任务执行失败，请检查远程电脑的节点、模型和显存。")
                         if status.get("completed") is True:
-                            reference = _image_reference(record, settings["output_node"])
+                            reference = output_reference(record, settings["output_node"])
                             async with client.stream("GET", "view", params=reference) as response:
                                 if not response.is_success:
-                                    raise ImageGenerationError(f"取回 ComfyUI 图片失败（HTTP {response.status_code}）。")
-                                return await _bounded_image(response, MAX_IMAGE_BYTES)
+                                    raise ImageGenerationError(f"取回 ComfyUI {media}失败（HTTP {response.status_code}）。")
+                                data = bytearray()
+                                async for chunk in response.aiter_bytes():
+                                    if len(data) + len(chunk) > maximum:
+                                        raise ImageGenerationError(f"生成的{media}超过 {maximum // (1024 * 1024)} MiB 下载上限。")
+                                    data.extend(chunk)
+                                return bytes(data), reference
                     await asyncio.sleep(POLL_INTERVAL)
     except (TimeoutError, httpx.TimeoutException) as exc:
         task = f"（任务 {prompt_id}）" if prompt_id else ""
-        raise ImageGenerationError(f"等待 ComfyUI 超时{task}；生图电脑可能仍在执行，请先检查服务记录，避免重复提交。") from exc
+        raise ImageGenerationError(f"等待 ComfyUI 超时{task}；远程电脑可能仍在执行，请先检查服务记录，避免重复提交。") from exc
     except httpx.HTTPError as exc:
         task = f"（任务 {prompt_id}）" if prompt_id else ""
-        raise ImageGenerationError(f"ComfyUI 连接中断{task}，请检查生图电脑；任务可能已提交，请先检查记录再试。") from exc
+        raise ImageGenerationError(f"ComfyUI 连接中断{task}，请检查远程电脑；任务可能已提交，请先检查记录再试。") from exc
     # Cancellation propagates immediately. Do not call the shared /interrupt
     # endpoint: it could stop somebody else's job on the same server.

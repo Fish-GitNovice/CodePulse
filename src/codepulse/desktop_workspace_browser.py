@@ -11,6 +11,48 @@ from PySide6.QtWidgets import (
 
 from . import desktop_theme as theme
 
+# 启动期预热的隐藏视图（含 profile）。首次创建 QWebEngineView/Profile 会同步
+# 加载 QtWebEngine 资源并拉起浏览器与渲染子进程——主窗口已经显示后再做这件事，
+# 毛玻璃窗口会被 DWM 重合成，用户看到整窗闪一下。把初始化挪到启动画面期间，
+# 首次打开网址就只剩常规加载。全局引用防止视图被垃圾回收。
+_prewarmed = None
+
+
+def prewarm_web_engine():
+    """主窗口可见之前把 Chromium 拉起来（桌面端 main() 在启动画面期间调用）。
+
+    建一个隐藏视图加载 about:blank 即可触发子进程创建；信号连接留给
+    `_ensure_view` 收养时再做，预热阶段不依赖任何工作区状态。组件未安装时
+    静默跳过。
+    """
+    global _prewarmed
+    if _prewarmed is not None:
+        return
+    try:
+        from PySide6.QtWebEngineWidgets import QWebEngineView
+        from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
+    except ImportError:
+        return
+    view = QWebEngineView()
+    profile = QWebEngineProfile(view)
+    view.setPage(QWebEnginePage(profile, view))
+    view.load(QUrl('about:blank'))
+    _prewarmed = view
+
+
+def take_prewarmed_view():
+    global _prewarmed
+    view, _prewarmed = _prewarmed, None
+    return view
+
+
+def discard_prewarmed_view():
+    """浏览器从未用过就关窗时，把预热视图删掉，让 Chromium 进程随之退出。"""
+    global _prewarmed
+    if _prewarmed is not None:
+        view, _prewarmed = _prewarmed, None
+        view.deleteLater()
+
 
 def browser_url(raw, root):
     """Resolve local paths before URL schemes (including Windows drive letters)."""
@@ -106,16 +148,24 @@ class WorkspaceBrowser(QWidget):
     def _ensure_view(self):
         if self.view is not None:
             return True
-        try:
-            from PySide6.QtWebEngineWidgets import QWebEngineView
-            from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
-        except ImportError:
-            self.hint.setText('浏览器组件未安装，请安装项目依赖后重启。')
-            return False
-        self.view = QWebEngineView(self)
-        # A private profile isolates conversation browsing from system cookies.
-        self.profile = QWebEngineProfile(self)
-        self.view.setPage(QWebEnginePage(self.profile, self.view))
+        view = take_prewarmed_view()
+        if view is not None:
+            # 启动期预热过的视图：收养过来直接用，Chromium 已经活着。
+            self.profile = view.page().profile()
+            view.setParent(self)
+        else:
+            try:
+                from PySide6.QtWebEngineWidgets import QWebEngineView
+                from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
+            except ImportError:
+                self.hint.setText('浏览器组件未安装，请安装项目依赖后重启。')
+                return False
+            self.view = QWebEngineView(self)
+            # A private profile isolates conversation browsing from system cookies.
+            self.profile = QWebEngineProfile(self)
+            self.view.setPage(QWebEnginePage(self.profile, self.view))
+            view = self.view
+        self.view = view
         self.view.page().newWindowRequested.connect(lambda request: request.openIn(self.view.page()))
         self.profile.downloadRequested.connect(self._download)
         self.view.urlChanged.connect(self._url_changed)
@@ -254,3 +304,4 @@ class WorkspaceBrowser(QWidget):
     def shutdown(self):
         if self.view is not None:
             self.view.stop()
+        discard_prewarmed_view()

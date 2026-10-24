@@ -184,10 +184,12 @@ def test_unsupported_model_does_not_offer_or_send_fake_effort_controls(client):
     assert client._effective_provider_config(client.providers[2]) is client.providers[2]
 
 
-def test_clicking_the_model_chip_closed_drops_the_hover_fill(app):
+def test_clicking_the_model_chip_closed_drops_the_hover_fill(app, monkeypatch):
     from codepulse.desktop_model_picker import ModelReasoningSelector
 
     chip = ModelReasoningSelector()
+    # offscreen 平台不跟踪鼠标位置，underMouse() 恒为真；收起后的静止态只能显式声明。
+    monkeypatch.setattr(chip, "underMouse", lambda: False)
     try:
         chip.addItem("qwen3.6-flash", "qwen")
         chip.resize(chip.sizeHint())

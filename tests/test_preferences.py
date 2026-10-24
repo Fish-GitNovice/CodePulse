@@ -1,6 +1,14 @@
 from codepulse.preferences import Preferences, load_preferences, save_preferences
 
 
+def test_automation_default_upgrade_preserves_subsequent_opt_out_and_custom_lists():
+    from codepulse.preferences import preferences_from_mapping
+    old = [name for name in Preferences.enabled_tools if name not in {'browser', 'browser_snapshot', 'schedule', 'schedule_list'}]
+    assert 'browser' in preferences_from_mapping({'enabled_tools': old}, 1).enabled_tools
+    assert 'browser' not in preferences_from_mapping({'enabled_tools': old, 'automation_tools_version': 1}, 1).enabled_tools
+    assert preferences_from_mapping({'enabled_tools': ['read']}, 1).enabled_tools == ('read',)
+
+
 def test_legacy_runtime_values_are_ignored_and_not_written_back(tmp_path):
     import yaml
     from codepulse.runtime_policy import MAX_AGENT_ITERATIONS

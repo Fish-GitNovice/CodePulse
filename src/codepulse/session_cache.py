@@ -9,9 +9,9 @@
 不是事实来源，删掉只损失一次解析。
 
 存储位置在**用户目录**（默认 `~/.codepulse/cache`，`CODEPULSE_CACHE_DIR`
-可覆盖，置空表示禁用），不写进项目目录。项目内容可能来自不可信仓库，而反序列化
-（pickle）只能在应用自己写出的文件上做：缓存文件由已校验的 JSON 数据生成，
-读取前还要先确认档案位置没变。
+可覆盖，置空表示禁用），不写进项目目录。缓存文件一律是 JSON：缓存目录即便
+被指向了不可信位置、文件被整体替换，反序列化也不会执行任何代码；伪造的载荷
+最坏造成一次错误命中，还会被档案位置与摘要校验拦下。
 
 命中口径（位置校验在 `read` 里）：
 
@@ -27,7 +27,6 @@ import dataclasses
 import hashlib
 import json
 import os
-import pickle
 import shutil
 import sys
 import threading
@@ -35,7 +34,7 @@ import time
 from functools import lru_cache
 from pathlib import Path
 
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 # 偏移前用于校验「前缀没被原地改写」的字节数。档案是追加式的，读这点尾巴
 # 就能拦住截断和一般的原地改写；再靠数量级更小的成本兜住大档案的缓存校验。
 GUARD_BYTES = 64 * 1024
@@ -75,7 +74,7 @@ def entry_dir(project, session_id: str) -> Path | None:
 
 
 def _entry_file(directory: Path, name: str) -> Path:
-    return directory / ("state.pkl" if name == STATE else "meta.json")
+    return directory / ("state.json" if name == STATE else "meta.json")
 
 
 @lru_cache(maxsize=1)
@@ -142,15 +141,12 @@ def read(project, session_id: str, name: str, archive: Path) -> Hit | None:
     directory = entry_dir(project, session_id)
     if directory is None:
         return None
-    payload: object = None
     try:
-        if name == STATE:
-            payload = pickle.loads(_entry_file(directory, name).read_bytes())
-        else:
-            payload = json.loads(_entry_file(directory, name).read_text(encoding="utf-8"))
+        payload = json.loads(_entry_file(directory, name).read_text(encoding="utf-8"))
     except Exception:
-        # 损坏、截断、类结构漂移导致的反序列化失败都只意味着退回完整解析。
-        return None
+        payload = None
+    if name == STATE:
+        _drop_legacy_pickle(directory)
     if not isinstance(payload, dict):
         return None
     if payload.get("format") != FORMAT_VERSION:
@@ -178,6 +174,14 @@ def read(project, session_id: str, name: str, archive: Path) -> Hit | None:
     return Hit(payload, offset, False)
 
 
+def _drop_legacy_pickle(directory: Path) -> None:
+    """FORMAT_VERSION 3 起缓存一律 JSON：旧版 state.pkl 只作废清理，绝不再反序列化。"""
+    try:
+        (directory / "state.pkl").unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def write(project, session_id: str, name: str, payload: dict, position_entry: dict) -> None:
     """原子写入；任何失败都静默放弃（下次照常完整解析）。"""
     directory = entry_dir(project, session_id)
@@ -190,11 +194,10 @@ def write(project, session_id: str, name: str, payload: dict, position_entry: di
     temp = path.with_name(f".{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        if name == STATE:
-            temp.write_bytes(pickle.dumps(blob, protocol=pickle.HIGHEST_PROTOCOL))
-        else:
-            temp.write_text(json.dumps(blob, ensure_ascii=False), encoding="utf-8")
+        temp.write_text(json.dumps(blob, ensure_ascii=False), encoding="utf-8")
         os.replace(temp, path)
+        if name == STATE:
+            _drop_legacy_pickle(directory)
     except Exception:
         try:
             temp.unlink(missing_ok=True)

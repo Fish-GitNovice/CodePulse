@@ -8,11 +8,14 @@ import threading
 
 from PySide6.QtCore import QObject, QRunnable, Signal
 from PySide6.QtGui import QImageReader
+from .document_text import DOCUMENT_SUFFIXES, read_document
 
 TEXT_LIMIT = 2_000_000
 SEARCH_LIMIT = 500
 IMAGE_LIMIT = 40_000_000
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico"}
+# 视频产物（生成视频 / ComfyUI 输出）要跟图片一样有自己的图标，别落回"问号纸页"。
+VIDEO_SUFFIXES = {".mp4", ".webm", ".mkv", ".mov", ".m4v"}
 SEARCH_SKIP = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache"}
 
 
@@ -48,6 +51,8 @@ def read_preview(path, cancelled):
     size = path.stat().st_size
     if not path.is_file():
         raise ValueError("请选择普通文件")
+    if path.suffix.lower() in {".mp4", ".webm", ".mkv"}:
+        return {"kind": "video", "path": path, "size": size}
     if path.suffix.lower() in IMAGE_SUFFIXES:
         if size > 40_000_000:
             raise ValueError("图片超过 40 MB，无法预览")
@@ -60,6 +65,10 @@ def read_preview(path, cancelled):
         if image.isNull():
             raise ValueError("无法读取图片：" + reader.errorString())
         return {"kind": "image", "image": image, "size": size, "path": path}
+    if path.suffix.lower() in DOCUMENT_SUFFIXES:
+        document = read_document(path, cancelled)
+        return {"kind": "text", "text": document.text, "size": size, "path": path,
+                "truncated": document.truncated, "extracted_document": True}
     with path.open("rb") as stream:
         raw = stream.read(TEXT_LIMIT + 1)
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):

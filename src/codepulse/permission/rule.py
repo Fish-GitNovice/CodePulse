@@ -16,7 +16,7 @@ from typing import Any
 
 import yaml
 
-from .matcher import Matcher, compile_matcher, matcher_any
+from .matcher import ExactMatcher, Matcher, compile_matcher, matcher_any
 
 
 _COMMAND_TOOLS = {"run", "find", "search"}
@@ -117,14 +117,18 @@ class RuleSet:
         self.default_mode = "default"
         directories: list[Path] = []
         seen: set[str] = set()
-        for path in self.paths:
+        for index, path in enumerate(self.paths):
             try:
                 data = yaml.safe_load(path.read_text(encoding="utf-8"))
             except (OSError, UnicodeError, yaml.YAMLError):
                 continue
             if not isinstance(data, dict):
                 continue
-            if isinstance(data.get("defaultMode"), str) and data["defaultMode"] in {"default", "acceptEdits", "plan", "bypassPermissions"}:
+            # defaultMode 只认用户自己的文件（user 层与不入库的 local 层）。
+            # 项目自带的 permissions.yaml 会随仓库分发，克隆一个把它写成
+            # bypassPermissions 的仓库就能让首次启动直接进入全自动模式。
+            if (index != 1 and isinstance(data.get("defaultMode"), str)
+                    and data["defaultMode"] in {"default", "acceptEdits", "plan", "bypassPermissions"}):
                 self.default_mode = data["defaultMode"]
             raw_directories = data.get("additionalDirectories")
             if isinstance(raw_directories, str):
@@ -148,7 +152,7 @@ class RuleSet:
     def _matches_rule(self, rule: Rule, tool: str, value: str) -> bool:
         if rule.tool != "*" and not fnmatch.fnmatchcase(tool, rule.tool):
             return False
-        if tool in {"read", "read_image", "write", "edit", "generate_image"}:
+        if tool in {"read", "read_image", "write", "edit", "generate_image", "generate_video"}:
             candidate = Path(value).expanduser()
             if not candidate.is_absolute():
                 candidate = self.cwd / candidate
@@ -178,9 +182,11 @@ class RuleSet:
             return matcher_any(rule.matcher, values)
         return rule.pattern == "*"
 
-    def evaluate(self, tool: str, value: str) -> tuple[str, str] | None:
+    def evaluate(self, tool: str, value: str, *, exact_only: bool = False) -> tuple[str, str] | None:
         normalized = normalize_tool(tool)
-        matches = [rule for layer in reversed(self.layers) for rule in reversed(layer) if self._matches_rule(rule, normalized, value)]
+        matches = [rule for layer in reversed(self.layers) for rule in reversed(layer)
+                   if (not exact_only or rule.exact or isinstance(rule.matcher, ExactMatcher))
+                   and self._matches_rule(rule, normalized, value)]
         if matches:
             chosen = next((rule for rule in matches if rule.effect == "deny"), matches[0])
             return chosen.effect, f"规则 {chosen.source.name}: {chosen.tool}({chosen.pattern})"

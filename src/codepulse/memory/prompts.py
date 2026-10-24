@@ -1,3 +1,0 @@
-from .extractor import MEMORY_UPDATE_SYSTEM_PROMPT
-
-__all__ = ["MEMORY_UPDATE_SYSTEM_PROMPT"]

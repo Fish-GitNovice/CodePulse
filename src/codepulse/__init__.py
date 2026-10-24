@@ -1,3 +1,3 @@
-"""CodePulse —— 从零构建的终端 AI Agent。"""
+"""CodePulse —— 面向日常与专业任务的终端与桌面通用 AI Agent。"""
 
 __version__ = "0.1.0"

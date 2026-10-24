@@ -3,13 +3,69 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from collections import Counter
 from pathlib import Path
 import hashlib
+import json
 import re
 
 from ..llm import Message
 from .const import MESSAGE_RESULT_LIMIT, PREVIEW_BYTE_LIMIT, PREVIEW_LINE_LIMIT, SINGLE_RESULT_LIMIT
 from .state import SessionRuntime
+
+
+REPEAT_MIN_BYTES = 8_192
+REPEAT_READ_TOOLS = frozenset({'read', 'search', 'find', 'web_fetch', 'browser_snapshot'})
+
+
+def _repeat_references(messages: list[Message]) -> dict[str, str]:
+    """Reference identical successful reads, retaining the first full evidence.
+
+    Recompute from the current history so compaction cannot leave a dangling
+    reference. New messages never change decisions for the earlier prefix.
+    Writes, errors, images and ambiguous call IDs retain their original data.
+    """
+    calls = [call for message in messages for call in message.tool_uses]
+    call_counts = Counter(call.tool_use_id for call in calls)
+    result_counts = Counter(block.tool_use_id for message in messages for block in message.tool_results)
+    by_id = {call.tool_use_id: call for call in calls}
+    seen, references = {}, {}
+    for message in messages:
+        for block in message.tool_results:
+            call = by_id.get(block.tool_use_id)
+            if (call is None or call.name not in REPEAT_READ_TOOLS or block.is_error or block.image is not None
+                    or call_counts[block.tool_use_id] != 1 or result_counts[block.tool_use_id] != 1
+                    or len(block.content.encode('utf-8')) < REPEAT_MIN_BYTES):
+                continue
+            identity = json.dumps([call.name, call.input, block.content], ensure_ascii=False,
+                                  sort_keys=True, separators=(',', ':'))
+            fingerprint = hashlib.sha256(identity.encode('utf-8')).digest()
+            previous = seen.setdefault(fingerprint, block.tool_use_id)
+            if previous != block.tool_use_id:
+                references[block.tool_use_id] = (
+                    '[重复工具结果] 本次调用成功，内容与前面的工具调用 '
+                    + json.dumps(previous, ensure_ascii=False)
+                    + ' 完全相同。请参考前面的结果；若该结果已落盘，可读取其中的完整内容路径。'
+                )
+    return references
+
+
+def deduplicate_results(messages: list[Message]) -> list[Message]:
+    """Request-only projection; never persist references or summarize them.
+
+    The first occurrence remains in the same payload. Compaction and recovery
+    continue using the full offloaded history, so keeping a recent duplicate
+    cannot lose its evidence when an earlier occurrence is summarized away.
+    """
+    references = _repeat_references(messages)
+    if not references:
+        return messages
+    result = deepcopy(messages)
+    for message in result:
+        for block in message.tool_results:
+            if block.tool_use_id in references:
+                block.content = references[block.tool_use_id]
+    return result
 
 
 def _preview_head(content: str) -> str:

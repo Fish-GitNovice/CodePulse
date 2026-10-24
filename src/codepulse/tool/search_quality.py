@@ -21,6 +21,10 @@ _WORD = re.compile(r'[a-z0-9][a-z0-9_+.-]*|[\u3400-\u9fff]+')
 # 把它算进覆盖度会把当天正确的天气页判成不相关。
 _DATE = re.compile(r'\d{4}[-/.]\d{1,2}([-/.]\d{1,2})?|\d{1,2}月\d{1,2}日|\d{1,2}日')
 _CJK_GENERIC = tuple(sorted((word for word in GENERIC if not word.isascii()), key=len, reverse=True))
+# Model display names often separate family/version with spaces while API IDs
+# use hyphens. Keep the decimal version literal; never apply this to identities
+# or to arbitrary punctuation in person names.
+_VERSIONED_NAME = re.compile(r'[a-z][a-z0-9]*(?:[-_\s]+[a-z][a-z0-9]*)*[-_\s]+[a-z]?\d+(?:\.\d+)+(?:[-_\s]+[a-z][a-z0-9]*)*')
 
 
 def normalize(text: str) -> str:
@@ -72,6 +76,9 @@ def rewrite_queries(query: str, focus: str = '') -> list[str]:
             # 名称之外只剩通用词时，保留一个能区分同名对象的上下文词（如“主播”）。
             rest = [word for word in re.split(r'\s+', query)
                     if word and normalize(word) in GENERIC and normalize(word) != normalize(focus)][:1]
+        if _VERSIONED_NAME.fullmatch(normalize(focus)):
+            spaced = re.sub(r'[-_\s]+', ' ', focus)
+            variants.append(' '.join([spaced, *rest[:2]]))
         quoted = f'"{focus}"'
         variants.append(' '.join([quoted, *rest[:2]]))
         variants.append(quoted)
@@ -88,8 +95,21 @@ def rewrite_queries(query: str, focus: str = '') -> list[str]:
     return ordered
 
 
+def _versioned_name_pattern(focus: str) -> str | None:
+    if not _VERSIONED_NAME.fullmatch(focus):
+        return None
+    name = r'[-_\s]+'.join(re.escape(part) for part in re.split(r'[-_\s]+', focus))
+    return r'(?<![a-z0-9_.+/-])' + name + r'(?![a-z0-9_.+/-])'
+
+
 def focus_mention(text: str, focus: str) -> bool:
-    return bool(focus) and mentions(normalize(text), normalize(focus))
+    text, focus = normalize(text), normalize(focus)
+    if not focus:
+        return False
+    if mentions(text, focus):
+        return True
+    pattern = _versioned_name_pattern(focus)
+    return bool(pattern and re.search(pattern, text))
 
 
 def excerpt_around(text: str, focus: str, width: int) -> str:
@@ -97,6 +117,9 @@ def excerpt_around(text: str, focus: str, width: int) -> str:
     flat = ' '.join(text.split())
     if focus:
         match = re.search(re.escape(normalize(focus)), normalize(flat))
+        if match is None:
+            pattern = _versioned_name_pattern(normalize(focus))
+            match = re.search(pattern, normalize(flat)) if pattern else None
         if match:
             start = max(0, match.start() - width // 3)
             return flat[start:start + width]
@@ -112,13 +135,13 @@ def select_relevant(results: list[dict], query: str, focus: str = '') -> tuple[l
     ranked = []
     for position, item in enumerate(results):
         text = normalize(' '.join(str(item.get(k) or '') for k in ('title', 'snippet', 'content')))
-        if focus and not mentions(text, normalize(focus)):
+        if focus and not focus_mention(text, focus):
             continue
-        matches = sum(mentions(text, word) for word in keywords)
+        matches = sum(focus_mention(text, word) for word in keywords)
         if not focus and keywords and matches < needed:
             continue
         title = normalize(str(item.get('title') or ''))
-        score = (4 if focus and mentions(title, normalize(focus)) else 0) + matches
+        score = (4 if focus and focus_mention(title, focus) else 0) + matches
         ranked.append((score, position, item))
     ranked.sort(key=lambda row: (-row[0], row[1]))
     return [item for _, _, item in ranked], len(results) - len(ranked)

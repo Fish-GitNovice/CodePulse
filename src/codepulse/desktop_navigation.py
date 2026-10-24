@@ -5,7 +5,7 @@ from collections import defaultdict
 from pathlib import Path
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QCursor, QColor, QFontMetrics, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidgetItem, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget, QTabBar, QFrame
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidgetItem, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget, QTabBar, QFrame, QLayout
 
 from . import desktop_theme as theme, desktop_typography as typography
 from .desktop_popup import HoverCard
@@ -110,12 +110,17 @@ class SidebarNavigation:
         self.w = w = window
         self.project_actions = ProjectActions(self)
         self.expanded = {w.project}
+        self.collapsed_projects = set()
         self._active_project = w.project
         self.show_all = set()
         self.entries = []
         self.project_lists = {}
         self.project_groups = {}
         self._project_snapshot = None
+        self._project_refresh_timer = QTimer(w)
+        self._project_refresh_timer.setSingleShot(True)
+        self._project_refresh_timer.setInterval(32)
+        self._project_refresh_timer.timeout.connect(self._flush_project_refresh)
         self._visible_sessions = 0
         self._hover_key = None
         self._hover_target = None
@@ -183,6 +188,9 @@ class SidebarNavigation:
         `w.sessions_box` 和每个项目展开出来的子列表是同一个 `SessionList` 类，但是
         不同实例；两处都要绑，否则展开项目之后悬停就没有卡片了。
         """
+        scroll = getattr(self.w, "navigation_scroll", None)
+        if scroll is not None:
+            scroll.forward_wheel_from(listing.viewport())
         listing.rowHovered.connect(self._show_session_card)
         listing.hoverCleared.connect(self._request_hide_session_card)
         # 滚动时行会挪位置，而卡片是"钉"在锚点上的——直接收起来，而不是跟着飘。
@@ -274,7 +282,7 @@ class SidebarNavigation:
     def refresh_projects(self):
         w = self.w
         if w.project != self._active_project:
-            if w.selected_project is not None:
+            if w.selected_project is not None and w.project not in self.collapsed_projects:
                 self.expanded.add(w.project)
             self._active_project = w.project
         grouped = defaultdict(list)
@@ -282,8 +290,15 @@ class SidebarNavigation:
             grouped[project].append(session)
         snapshot = self._projects_state(grouped)
         if snapshot != self._project_snapshot:
+            if self._project_transitions_running():
+                # Keep the widgets being animated alive. Coalesce incoming
+                # metadata changes and apply the newest entries once idle.
+                self._project_refresh_timer.start()
+                self._sync_project_selection()
+                return
+            self._project_refresh_timer.stop()
             tree = w.project_tree_scroll
-            bar = tree.verticalScrollBar()
+            bar = w.navigation_scroll.verticalScrollBar()
             position = bar.value()
             updates_enabled = tree.updatesEnabled()
             if updates_enabled:
@@ -297,8 +312,29 @@ class SidebarNavigation:
                 if updates_enabled:
                     tree.setUpdatesEnabled(True)
         self._sync_project_selection()
+        # 标题记的是**空间（项目）数量**，不是会话数（会话数在每行末尾）。默认
+        # 工作区是内置空间，不计入——它只是会话的兜底去处。折叠箭头由
+        # SectionHeading 自己画，不进文本；计数在这里即时刷新。
+        spaces = len([project for project in w.project_buttons
+                      if project != w.project_registry.general_project])
+        w.projects_heading.setText(f"空间 ({spaces})" if spaces else "空间")
+        w.projects_heading.setToolTip(
+            f"{spaces} 个空间" + (f" · 当前列出 {self._visible_sessions} 个会话"
+                                  if self._visible_sessions else ""))
         w.project_label = w.project_buttons.get(w.selected_project)
         w.project_registry.persist()
+
+    def _project_transitions_running(self):
+        reveals = [self.w.spaces_reveal, self.w.recent_reveal]
+        for group in self.project_groups.values():
+            reveals.extend((group.reveal, group.session_body.reveal))
+        return any(reveal.animation.state() == reveal.animation.State.Running for reveal in reveals)
+
+    def _flush_project_refresh(self):
+        if self._project_transitions_running():
+            self._project_refresh_timer.start()
+        else:
+            self.refresh_projects()
 
     def _projects_state(self, grouped):
         """Include the default workspace in the same invalidation as projects."""
@@ -364,14 +400,6 @@ class SidebarNavigation:
             for project in projects:
                 self._project_row(project, grouped[project])
         w.project_tree_layout.addStretch(1)
-        # 标题记的是**空间（项目）数量**，不是会话数：「空间 (6)」。会话数每行
-        # 末尾已经有了，标题再报一遍总数只会误导。默认工作区是内置空间，
-        # 不计入这个数——它只是会话的兜底去处。
-        spaces = len([project for project in w.project_buttons if project != general])
-        w.projects_heading.setText(f"空间 ({spaces})" if spaces else "空间")
-        w.projects_heading.setToolTip(
-            f"{spaces} 个空间" + (f" · 当前列出 {self._visible_sessions} 个会话"
-                                 if self._visible_sessions else ""))
         # 刚建出来的控件带 WA_WState_Hidden：不 show() 的话布局把它们当空项跳过，
         # 树的高度会算成 0，滚动区永远不出滚动条。老版本也是靠这一手。
         for index in range(w.project_tree_layout.count()):
@@ -381,10 +409,7 @@ class SidebarNavigation:
         # 树的真实高度要当场定下来：`widgetResizable` 的滚动区只在自身尺寸变化时
         # 重算内容高度，而刷新项目时滚动区并没变——不把最小高度写上，内容再高
         # 也会被压进视口，滚动条永远是 0，恢复滚动位置也就无从谈起。
-        w.project_tree_layout.activate()
-        content = w.project_tree_scroll.widget()
-        if content is not None:
-            content.setMinimumHeight(w.project_tree_layout.sizeHint().height())
+        self._sync_project_tree_height(immediate=True)
 
     @staticmethod
     def _clear_layout(layout):
@@ -430,6 +455,8 @@ class SidebarNavigation:
         # 会话列表被挤到中间去（第一版就是这个样子）。
         container.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         layout = QVBoxLayout(container)
+        layout.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         # The delegate supplies the text indent; the list itself shares the
         # project's full width so selection and hover backgrounds stay whole.
         layout.setContentsMargins(0, 0, 0, 4)
@@ -448,7 +475,18 @@ class SidebarNavigation:
         for session in visible:
             children.addItem(self.item(session, project))
         children.setFixedHeight(len(visible) * ConversationDelegate.COMPACT_ROW_HEIGHT + 2)
-        layout.addWidget(children)
+        # Clip only the conversation rows while “展开全部” changes their height;
+        # the action below them stays visible and follows the moving edge.
+        body = QWidget()
+        body.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
+        body_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        body_layout.addWidget(children)
+        layout.addWidget(body)
+        container.session_body = body
+        container.more_button = None
         if len(sessions) > 5:
             more = self.utility("收起" if project in self.show_all else "展开全部",
                                 lambda _=False, p=project: self.toggle_all(p),
@@ -459,10 +497,32 @@ class SidebarNavigation:
                 " padding:0 0 0 8px; font-size:12px; }"
                 "QPushButton:hover { color:@accent; }")
             layout.addWidget(more)
+            container.more_button = more
         self.project_lists[project] = children
         self.project_groups[project] = container
         container.session_signature = self._session_signature(project, sessions)
+        from .desktop_navigation_animation import HeightDisclosure
+        container.reveal = HeightDisclosure(container)
+        container.reveal.set_expanded(True, layout.sizeHint().height())
+        container.reveal.changed.connect(self._sync_project_tree_height)
+        body.reveal = HeightDisclosure(body)
+        body.reveal.set_expanded(True, children.height())
+        body.reveal.changed.connect(lambda: self._fit_session_group(project, container))
+        body.reveal.animation.finished.connect(lambda: self._finish_session_reveal(project, container))
         return container
+
+    def _fit_session_group(self, project, group):
+        if self.project_groups.get(project) is not group:
+            return
+        group.reveal.set_expanded(project in self.expanded, group.layout().sizeHint().height())
+
+    def _finish_session_reveal(self, project, group):
+        if self.project_groups.get(project) is group and project not in self.show_all:
+            children = self.project_lists[project]
+            while children.count() > 5:
+                children.takeItem(children.count() - 1)
+            children.setFixedHeight(children.count() * ConversationDelegate.COMPACT_ROW_HEIGHT + 2)
+            self._fit_session_group(project, group)
 
     def _session_signature(self, project, sessions):
         visible = sessions if project in self.show_all else sessions[:5]
@@ -475,6 +535,10 @@ class SidebarNavigation:
         self._hide_session_card()
         self.expanded.symmetric_difference_update({project})
         expanded = project in self.expanded
+        if expanded:
+            self.collapsed_projects.discard(project)
+        else:
+            self.collapsed_projects.add(project)
         row = w.project_buttons[project]
         row.setProperty('expanded', expanded)
         row.update()
@@ -490,22 +554,33 @@ class SidebarNavigation:
                 group.hide()
                 group.deleteLater()
             group = self._session_group(project, sessions)
+            group.reveal.set_expanded(False, group.layout().sizeHint().height())
             w.project_tree_layout.insertWidget(w.project_tree_layout.indexOf(row)+1, group)
         if group is not None:
-            group.setVisible(expanded and bool(sessions))
+            group.reveal.set_expanded(expanded and bool(sessions), group.layout().sizeHint().height(), animate=True)
         self._project_snapshot = snapshot
-        bar = w.project_tree_scroll.verticalScrollBar()
+        bar = w.navigation_scroll.verticalScrollBar()
         position = bar.value()
-        w.project_tree_layout.invalidate()
-        w.project_tree_layout.activate()
-        w.project_tree_scroll.widget().setMinimumHeight(w.project_tree_layout.sizeHint().height())
+        self._sync_project_tree_height()
         bar.setValue(min(position, bar.maximum()))
         self._sync_project_selection()
 
-    def fit_projects(self):
+    def _sync_project_tree_height(self, *, immediate=False):
+        w = self.w
+        content = w.project_tree_scroll.widget()
+        height = w.project_tree_layout.sizeHint().height()
+        if content.minimumHeight() != height:
+            content.setMinimumHeight(height)
+        if immediate:
+            w.project_tree_layout.activate()
+        self.fit_projects()
+
+    def fit_projects(self, *, animate=False):
         w = self.w
         has_projects = bool(w.project_buttons)
-        w.project_tree_scroll.setVisible(has_projects)
+        # 尊重「空间」标题的折叠态：收起时布局重排不得把树重新亮出来。
+        w.spaces_reveal.set_expanded(has_projects and w.projects_heading.isChecked(),
+                                     w.project_tree_scroll.widget().minimumHeight(), animate=animate)
         self.empty.setVisible(not has_projects)
         self.empty.setText("还没有空间\n点右上角 ＋ 添加一个目录。")
 
@@ -517,6 +592,7 @@ class SidebarNavigation:
             return
         if w.busy:
             return
+        self.collapsed_projects.discard(project)
         self.expanded.add(project)
         switched = project != w.project
         if switched:
@@ -541,8 +617,32 @@ class SidebarNavigation:
         self.refresh_projects()
 
     def toggle_all(self, project):
+        self._hide_session_card()
         self.show_all.symmetric_difference_update({project})
-        self.refresh_projects()
+        grouped = defaultdict(list)
+        for session, owner in self.entries:
+            grouped[owner].append(session)
+        snapshot = self._projects_state(grouped)
+        group = self.project_groups.get(project)
+        if group is None:
+            self.refresh_projects()
+            return
+        self._project_snapshot = snapshot
+        children = self.project_lists[project]
+        sessions = grouped[project]
+        if project in self.show_all:
+            for session in sessions[children.count():]:
+                children.addItem(self.item(session, project))
+            children.setFixedHeight(len(sessions) * ConversationDelegate.COMPACT_ROW_HEIGHT + 2)
+        count = len(sessions) if project in self.show_all else min(5, len(sessions))
+        if group.more_button is not None:
+            group.more_button.setText('收起' if project in self.show_all else '展开全部')
+        group.session_signature = self._session_signature(project, sessions)
+        group.session_body.reveal.set_expanded(
+            True, count * ConversationDelegate.COMPACT_ROW_HEIGHT + 2, animate=True)
+        if group.session_body.reveal.animation.state() != group.session_body.reveal.animation.State.Running:
+            self._finish_session_reveal(project, group)
+        self._sync_project_selection()
 
     def new_chat(self):
         w = self.w
@@ -591,22 +691,6 @@ class SidebarNavigation:
         w._refresh_sessions()
         w._layout_stage()
         w.input.setFocus()
-
-    def open_menu(self):
-        w = self.w
-        # 会话级动作放在最前：顶栏那三枚按钮（分享 / Spark / ⋯）已整组删除，这里
-        # （以及会话右键菜单）是重命名 / 导出 / 删除 / 复制全文唯一还看得见的入口。
-        w._topbar_menu(self.more, [
-            ("重命名会话", w._rename_current_session),
-            ("导出会话", lambda: w._export_current_session("markdown")),
-            ("复制全文", w._copy_conversation),
-            ("删除会话", w._delete_current_session),
-            (None, None),
-            ("任务目标", w._edit_goal),
-            ("计划模式", w._toggle_plan_mode),
-            ("反馈", w._send_feedback),
-            ("设置", w.open_settings),
-        ])
 
     def select_project_menu(self):
         w = self.w

@@ -18,6 +18,7 @@ from codepulse import desktop_typography as typography
 from codepulse.desktop_chat import ChatLineEdit, TextContextPopup, show_text_context_popup
 from codepulse.desktop_glass import CAPABILITY_PULSE_MS
 from codepulse.desktop_popup import REPLAY_GUARD_MS
+from codepulse.desktop_navigation_animation import HeightDisclosure
 from codepulse.conversation import Conversation
 from codepulse.hook import DispatchResult, Event as HookEvent
 from codepulse.sessions import load_session, save_session
@@ -279,6 +280,56 @@ def test_adding_projects_retains_each_history_and_draft_and_survives_reopen(wind
         reopened.close()
         reopened.deleteLater()
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def test_recent_section_collapses_and_persists(window):
+    """侧栏「最近」标题可折叠：箭头随状态切换，折叠态下刷新不得弹开列表。"""
+    conversation = Conversation()
+    conversation.add_user("你好")
+    conversation.add_assistant("在的")
+    save_session(str(window.project), "recent-fold", conversation, title="可折叠的最近")
+    window._refresh_sessions()
+    assert window.recent_heading.isVisible()
+    assert "最近 (1)" in window.recent_heading.text()
+    assert window.recent_box.isVisible() and window.recent_box.count() == 1
+    window.recent_heading.setChecked(False)
+    deadline = time.monotonic() + 1
+    while window.recent_box.isVisible() and time.monotonic() < deadline:
+        QTest.qWait(20)
+    assert not window.recent_box.isVisible()
+    assert window.recent_heading.isChecked() is False
+    assert window._settings.value("navigation/recentExpanded", True, type=bool) is False
+    window._refresh_sessions()
+    assert not window.recent_box.isVisible()
+    window.recent_heading.setChecked(True)
+    assert window.recent_box.isVisible()
+    assert window._settings.value("navigation/recentExpanded", True, type=bool) is True
+
+
+def test_spaces_section_collapses_and_reveals_add_on_hover(window):
+    """「空间」标题同款折叠：收起整棵树、状态持久；＋只在悬停标题行时显示。"""
+    assert window.project_tree_scroll.isVisible()
+    assert window.projects_heading.isChecked()
+    window.projects_heading.setChecked(False)
+    QTest.qWait(HeightDisclosure.DURATION + 40)
+    assert not window.project_tree_scroll.isVisible()
+    assert window.projects_heading.isChecked() is False
+    assert window._settings.value("navigation/spacesExpanded", True, type=bool) is False
+    window.projects_heading.setChecked(True)
+    assert window.project_tree_scroll.isVisible()
+    row = window.spaces_heading_row
+    add = window.sidebar_navigation.add_project
+    assert not add.isVisible()              # 静止时＋隐藏
+    row.reveal(True)
+    assert add.isVisible()
+    row.reveal(False)
+    assert not add.isVisible()
+    # 「最近」标题行的＋（新建会话）同一套悬停规则。
+    assert not window.recent_add.isVisible()
+    window.recent_row.reveal(True)
+    assert window.recent_add.isVisible()
+    window.recent_row.reveal(False)
+    assert not window.recent_add.isVisible()
 
 
 def test_project_registry_uses_full_paths_and_unavailable_project_keeps_history(window, tmp_path):
@@ -787,6 +838,107 @@ def test_appearance_controls_apply_and_persist_immediately(window):
     assert streamed.body.document().begin().blockFormat().lineHeight() == chat_line_height(18)
 
 
+def test_schedules_entry_below_new_task_opens_manager(window, monkeypatch):
+    from codepulse import desktop_automation
+
+    opened = []
+    monkeypatch.setattr(desktop_automation, "open_automation", opened.append)
+    sidebar = window.new_button.parentWidget().layout()
+    button = window.schedules_button
+    assert sidebar.indexOf(button) == sidebar.indexOf(window.new_button) + 1
+    assert button.text() == "定时任务"
+    assert button.width() == window.new_button.width()
+    assert button.geometry().top() > window.new_button.geometry().bottom()
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    assert opened == [window]
+
+
+@pytest.mark.parametrize('width', [940, 1600])
+def test_schedules_workspace_preserves_navigation_and_chat(window, monkeypatch, width):
+    from codepulse import desktop_automation
+    from PySide6.QtCore import QThreadPool
+
+    monkeypatch.setattr(desktop_automation, 'call', lambda *_args: {'tasks': [], 'runs': []})
+    window.resize(width, 820)
+    window.input.setPlainText('保留当前对话草稿')
+    QApplication.processEvents()
+    navigation = window.navigation_sidebar
+    project_tree = window.project_tree_scroll
+    sidebar_geometry = navigation.geometry()
+    QTest.mouseClick(window.schedules_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    page = window._automation_page
+    try:
+        assert window.main_stack.currentWidget() is page
+        assert not page.isWindow()
+        assert navigation.isVisible()
+        assert navigation.geometry() == sidebar_geometry
+        assert window.project_tree_scroll is project_tree
+        assert window.schedules_button.isChecked()
+        assert page.sidebar.isVisible() and page.gallery.isVisible()
+        assert page.sidebar.geometry().right() < page.content.geometry().left()
+        assert page.content.width() > 0
+        assert page.gallery.width() <= page.gallery_scroll.viewport().width()
+        assert page.gallery.columns == (2 if width == 1600 else 1)
+        assert window.destination_title.text() == '定时任务'
+        window.window_bar.prepare_view()
+        assert not window.window_bar.files_action.isEnabled()
+        assert window.input.toPlainText() == '保留当前对话草稿'
+        # A background chat update cannot replace the visible task workspace.
+        window._set_chat_mode(True)
+        assert window.main_stack.currentWidget() is page
+        page.new_task()
+        page.form.name.setText('切换后保留的任务草稿')
+        QTest.mouseClick(window.schedules_button, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert window.main_stack.currentWidget() is window.chat_panel
+        assert not window.schedules_button.isChecked()
+        assert not page.timer.isActive()
+        assert window.input.toPlainText() == '保留当前对话草稿'
+        QTest.mouseClick(window.schedules_button, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert window.main_stack.currentWidget() is page
+        assert window._automation_page is page
+        assert window.schedules_button.isChecked()
+        assert page.timer.isActive()
+        assert page.form.name.text() == '切换后保留的任务草稿'
+        assert page.content.currentWidget() is page.form_scroll
+    finally:
+        QThreadPool.globalInstance().waitForDone(5000)
+
+
+def test_schedules_workspace_returns_to_saved_session_and_settings(window, monkeypatch):
+    from codepulse import desktop_automation
+    from PySide6.QtCore import QThreadPool
+
+    monkeypatch.setattr(desktop_automation, 'call', lambda *_args: {'tasks': [], 'runs': []})
+    window.conversation.add_user('现有会话')
+    window.session_controller.save()
+    window._refresh_sessions()
+    session_id = window.session_id
+    window._open_automation()
+    QApplication.processEvents()
+    page = window._automation_page
+    item = next(window.sessions_box.item(i) for i in range(window.sessions_box.count())
+                if window.sessions_box.item(i).data(Qt.ItemDataRole.UserRole) == session_id)
+    window.conversation_view._open_selected_session(item)
+    QApplication.processEvents()
+    assert window.main_stack.currentWidget() is window.chat_panel
+    assert not window._automation_active
+    window._open_automation()
+    window._open_settings_now()
+    QApplication.processEvents()
+    try:
+        assert window._settings_dialog is not None
+        assert not window._automation_active
+        assert not page.timer.isActive()
+        assert window.navigation_sidebar.isVisible()
+    finally:
+        if window._settings_dialog is not None:
+            window._settings_dialog.reject()
+        QThreadPool.globalInstance().waitForDone(5000)
+
+
 def test_add_menu_and_send_include_selected_file(window, tmp_path, monkeypatch):
     # 菜单在构造时捕获绑定方法，桩必须打在开菜单之前。
     called = []
@@ -1032,6 +1184,29 @@ def test_prompt_input_counts_soft_wrapped_lines(window):
     assert box.height() > box.BASE_HEIGHT
 
 
+PROMPT_LIKE_TEXT = "她站在风雪呼啸的雪原中，浑身覆盖着未化的积雪站住。\n" * 6 \
+    + "背景是一片一望无际的冰封荒原，远处的山峦在风雪中只剩下朦胧的轮廓。"
+
+
+def test_prompt_input_growth_keeps_min_max_consistent(window):
+    """长 prompt 连续长高时 min/max 约束不能写岔。
+
+    `setFixedHeight` 在 min/max 两次赋值之间会触发同步重排，重入的 resizeEvent
+    曾把约束留在 min=263/max=123 的矛盾状态，布局随即把输入框排进工具栏，
+    文字盖住模型按钮、末行被面板裁掉。
+    """
+    box = window.input
+    box.setPlainText(PROMPT_LIKE_TEXT)
+    QTest.qWait(60)
+    assert box.minimumHeight() == box.maximumHeight() == box.height()
+
+    toolbar = window.toolbar.geometry()
+    assert not box.geometry().intersects(toolbar)
+    assert box.geometry().bottom() < toolbar.top()
+    group = window.compose_group.geometry()
+    assert group.height() >= window.compose_layout.sizeHint().height()
+
+
 def test_prompt_input_growth_pushes_the_composer_up(window):
     box = window.input
     window._set_chat_mode(True)
@@ -1215,15 +1390,6 @@ def test_topbar_drops_the_dead_share_spark_more_buttons(window):
     assert window.window_controls.parent() is window.window_bar
 
 
-def test_sidebar_menu_keeps_the_session_actions(window):
-    """删除顶栏那三枚按钮后，会话动作仍要能点到。"""
-    window.sidebar_navigation.open_menu()
-    rows = [row.text() for row in window._topbar_popup.rows]
-    window._topbar_popup.close()
-    for label in ("重命名会话", "导出会话", "复制全文", "删除会话"):
-        assert label in rows, f"侧栏 ⋯ 里缺了「{label}」：{rows}"
-
-
 def test_wallpaper_panels_touch_and_navigation_is_whiter(window):
     from codepulse import desktop_theme as theme
 
@@ -1365,7 +1531,7 @@ def test_reference_inline_code_wraps_and_never_paints_chips_over_fences(window):
     row.deleteLater()
 
 
-def test_inline_code_is_blue_text_without_a_box_in_both_themes(window):
+def test_inline_code_uses_accent_emphasis_without_a_box_in_both_themes(window):
     from dataclasses import replace
     from codepulse import desktop_theme as theme
     from codepulse.desktop_chat import ChatMessage
@@ -1381,14 +1547,22 @@ def test_inline_code_is_blue_text_without_a_box_in_both_themes(window):
         QApplication.processEvents()
         document = row.body.document()
         assert len(row.body._inline_codes) == 2
+        accents = 0
         for begin, end in row.body._inline_codes:
             cursor = QTextCursor(document)
             cursor.setPosition(begin)
             cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
             fmt = cursor.charFormat()
-            assert fmt.foreground().color() == theme.token_color("inline_code")
+            color = fmt.foreground().color()
+            # 少数参考点（路径 / 入口）用 accent 蓝强调，其余保持中性灰正文色。
+            assert color in (theme.token_color("inline_code"),
+                             theme.token_color("inline_code_accent"))
+            accents += color == theme.token_color("inline_code_accent")
             assert fmt.background().style() == Qt.BrushStyle.NoBrush
             assert not fmt.fontUnderline() and not fmt.isAnchor()
+        # budget = max(1, 2//4)：`desktop_aether.py` 命中路径规则拿唯一的强调名额，
+        # `lab-agent` 不命中任何规则，保持正文色。
+        assert accents == 1
         image = row.body.viewport().grab().toImage()
         scale = image.devicePixelRatio()
         background = image.pixelColor(1, 1)
@@ -1439,12 +1613,9 @@ def test_markdown_text_fonts_stay_uniform_after_code_and_stream_deltas(window):
             assert fmt.fontFamilies()[0] == "Consolas"
         else:
             assert fmt.fontFamilies() == [message.font_family, *FONT_STACK]
-            # 粗体走 emphasis_font：垂直 hinting 防止 125/150% 缩放下
-            # 粗体 CJK 笔画互相挤压；普通正文仍是整档 FullHinting。
-            bold = fmt.fontWeight() >= 600
-            wanted = (QFont.HintingPreference.PreferVerticalHinting if bold
-                      else QFont.HintingPreference.PreferFullHinting)
-            assert fmt.fontHintingPreference() == wanted
+            # 粗体与正文共用同一套 raster 设置（emphasis_font 只钉原生生字面与字重，
+            # hinting / 字距跟正文一致，见 test_emphasis_keeps_body_family_spacing_and_raster_settings）。
+            assert fmt.fontHintingPreference() == QFont.HintingPreference.PreferFullHinting
     assert any("加粗中文" in text and fmt.fontWeight() == 700 for text, fmt in fragments)
     assert any("inline code" in text and fmt.fontFixedPitch() for text, fmt in fragments)
 
@@ -1566,11 +1737,12 @@ def test_permission_dialog_returns_original_decisions(window, approve, expected)
         request = SimpleNamespace(tool_name="write", content="修改 example.py", arguments={}, reason="此操作需要授权")
         window._show_permission(request, future, loop)
         QApplication.processEvents()
-        assert window.permission_dialog.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        dialog = next(iter(window._permission_dialogs))
+        assert dialog.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         if approve:
-            window.permission_dialog.accept()
+            dialog.accept()
         else:
-            window.permission_dialog.reject()
+            dialog.reject()
         loop.run_until_complete(asyncio.sleep(0))
         assert future.result() == expected
     finally:
@@ -1928,24 +2100,23 @@ def test_composer_menu_trigger_click_toggles_popup(window, button_name, route):
 
 
 @pytest.mark.parametrize("route", ["window", "widget"])
-def test_sidebar_more_button_click_toggles_its_menu(window, route):
-    """侧栏「⋯」这类"点开一个菜单"的按钮，点第二下必须收起。
+def test_topbar_menu_closes_when_anchor_is_clicked_again(window, route):
+    """顶栏玻璃菜单开着时再点锚点，必须由触发器闸门收起而不是重复打开。
 
-    （`add_project` 那枚 ＋ 接的是选文件夹对话框，不是菜单，所以不在这条里。）
+    （顶栏「⋯」会话操作按钮已删除；现存的顶栏菜单只剩空间选择菜单，
+    锚在「添加空间」的 ＋ 上，由 Ctrl+Alt+Shift+O / 项目入口调起。
+    菜单开着时点 ＋ 会被闸门吞掉，不会再弹出选目录对话框。）
     """
-    control = window.sidebar_navigation.more
-    point = control.mapTo(window, control.rect().center())
-
-    def click_trigger():
-        if route == "window":
-            QTest.mouseClick(window.windowHandle(), Qt.MouseButton.LeftButton, pos=point)
-        else:
-            QTest.mouseClick(control, Qt.MouseButton.LeftButton)
-    click_trigger()
+    control = window.sidebar_navigation.add_project
+    window.sidebar_navigation.select_project_menu()
     QApplication.processEvents()
     assert window._topbar_popup is not None and window._topbar_popup.isVisible()
     QTest.qWait(30)                       # 用户两次点击之间必然过一轮事件循环
-    click_trigger()
+    point = control.mapTo(window, control.rect().center())
+    if route == "window":
+        QTest.mouseClick(window.windowHandle(), Qt.MouseButton.LeftButton, pos=point)
+    else:
+        QTest.mouseClick(control, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
     assert window._topbar_popup is None
 
@@ -2094,8 +2265,8 @@ def test_glass_dialog_region_matches_final_size(window):
     空白、还点不动"。断言落在**实际下发的区域**上，而不是 Qt 的 `size()`：后者在裁剪
     那一刻就已经是最终值，察觉不到这个 bug。
     """
-    if sys.platform != "win32":
-        pytest.skip("窗口区域裁剪是 Win32 专有路径")
+    if sys.platform != "win32" or QApplication.platformName() != 'windows':
+        pytest.skip("窗口区域裁剪需要原生 Win32 平台窗口，offscreen 不创建 HWND")
     dialog = desktop_glass.GlassDialog(window)
     dialog.setFixedWidth(420)
     layout = QVBoxLayout(dialog)
@@ -3014,14 +3185,14 @@ def test_activity_waits_for_real_permission_then_shows_denial(window, monkeypatc
     window.input.setPlainText("权限界面验证")
     window.send()
     deadline = time.monotonic()+5
-    while window.permission_dialog is None and time.monotonic() < deadline:
+    while not window._permission_dialogs and time.monotonic() < deadline:
         time.sleep(.01)
         QApplication.processEvents()
-    assert window.permission_dialog is not None
+    assert window._permission_dialogs
     activity = window.transcript.activity()
     assert activity.records["edit"].state == "waiting"
     assert "等待工具授权" in activity.phase_label.text()
-    window.permission_dialog.reject()
+    next(iter(window._permission_dialogs)).reject()
     while window.busy and time.monotonic() < deadline:
         time.sleep(.01)
         QApplication.processEvents()

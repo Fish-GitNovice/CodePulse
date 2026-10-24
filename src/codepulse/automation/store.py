@@ -1,0 +1,119 @@
+"""Bounded task definitions and run reports; no credentials or callable pickles."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sqlite3
+import uuid
+
+from .paths import ensure_home
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+class Store:
+    def __init__(self, home: Path):
+        self.home = ensure_home(Path(home))
+        self.path = self.home / 'tasks.sqlite3'
+        with self.connect() as db:
+            db.executescript('''
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS tasks (
+                    id TEXT PRIMARY KEY, project TEXT NOT NULL, spec TEXT NOT NULL,
+                    state TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS runs (
+                    id TEXT PRIMARY KEY, task_id TEXT NOT NULL, project TEXT NOT NULL,
+                    name TEXT NOT NULL, started TEXT NOT NULL, finished TEXT,
+                    status TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', seen INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS run_specs (
+                    run_id TEXT PRIMARY KEY, spec TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS runs_task_time ON runs(task_id, started);
+                CREATE INDEX IF NOT EXISTS runs_project ON runs(project, seen);
+            ''')
+
+    @contextmanager
+    def connect(self):
+        db = sqlite3.connect(self.path, timeout=10)
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def put(self, task_id, project, spec, state='active'):
+        with self.connect() as db:
+            db.execute('''INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET spec=excluded.spec, state=excluded.state, updated=excluded.updated''',
+                       (task_id, str(project), json.dumps(spec, ensure_ascii=False), state, utc_now(), utc_now()))
+
+    def get(self, task_id, project=None):
+        with self.connect() as db:
+            row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
+        if row is None or (project is not None and row['project'] != str(project)):
+            raise ValueError('当前工作区没有这个定时任务')
+        return {**dict(row), 'spec': json.loads(row['spec'])}
+
+    def tasks(self, project):
+        with self.connect() as db:
+            rows = db.execute('SELECT * FROM tasks WHERE project=? ORDER BY created DESC LIMIT 200', (str(project),)).fetchall()
+        return [{**dict(row), 'spec': json.loads(row['spec'])} for row in rows]
+
+    def all_tasks(self):
+        with self.connect() as db:
+            rows = db.execute('SELECT * FROM tasks').fetchall()
+        return [{**dict(row), 'spec': json.loads(row['spec'])} for row in rows]
+
+    def state(self, task_id, state):
+        with self.connect() as db:
+            db.execute('UPDATE tasks SET state=?, updated=? WHERE id=?', (state, utc_now(), task_id))
+
+    def delete(self, task_id):
+        with self.connect() as db:
+            db.execute('DELETE FROM tasks WHERE id=?', (task_id,))
+
+    def begin(self, task):
+        run_id = uuid.uuid4().hex
+        with self.connect() as db:
+            db.execute('INSERT INTO runs(id,task_id,project,name,started,status) VALUES (?,?,?,?,?,?)',
+                       (run_id, task['id'], task['project'], task['spec']['name'], utc_now(), 'running'))
+            db.execute('INSERT INTO run_specs VALUES (?,?)', (run_id, json.dumps(task['spec'], ensure_ascii=False)))
+        return run_id
+
+    def run_spec(self, run_id):
+        with self.connect() as db:
+            row = db.execute('SELECT spec FROM run_specs WHERE run_id=?', (run_id,)).fetchone()
+        if row is None:
+            raise ValueError('执行快照不存在')
+        return json.loads(row['spec'])
+
+    def finish(self, run_id, status, result):
+        with self.connect() as db:
+            db.execute('UPDATE runs SET finished=?,status=?,result=? WHERE id=?',
+                       (utc_now(), status, str(result)[:32000], run_id))
+            # Retain recent reports, even after the originating schedule is deleted.
+            db.execute('DELETE FROM runs WHERE finished IS NOT NULL AND id NOT IN (SELECT id FROM runs ORDER BY started DESC LIMIT 1000)')
+            db.execute('DELETE FROM run_specs WHERE run_id NOT IN (SELECT id FROM runs)')
+
+    def runs(self, project, task_id=None):
+        with self.connect() as db:
+            rows = db.execute('SELECT * FROM runs WHERE project=?' + (' AND task_id=?' if task_id else '') + ' ORDER BY started DESC LIMIT 30',
+                              (str(project), task_id) if task_id else (str(project),)).fetchall()
+        return [dict(row) for row in rows]
+
+    def unseen(self, project):
+        with self.connect() as db:
+            rows = db.execute("SELECT * FROM runs WHERE project=? AND seen=0 AND status!='running' ORDER BY started LIMIT 20", (str(project),)).fetchall()
+            db.executemany('UPDATE runs SET seen=1 WHERE id=?', [(row['id'],) for row in rows])
+        return [dict(row) for row in rows]
+
+    def recover_interrupted(self):
+        with self.connect() as db:
+            db.execute("UPDATE runs SET status='interrupted', finished=?, result='后台服务已重启；上次执行结果无法确认，未自动重试。' WHERE status='running'", (utc_now(),))

@@ -8,14 +8,14 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QFontMetrics, QKeySequence, QPainter, QPainterPath, QPen, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea,
+    QApplication, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit, QPushButton, QScrollArea,
     QSizePolicy, QTabBar, QVBoxLayout, QWidget,
 )
 
 from . import desktop_theme as theme
 from .desktop_popup import POPUP_MARGIN, PopupToggle, WhitePopup, popup_open
 from .desktop_ui import (
-    ChevronAnimator, HoverSuppressionMixin, KeyboardFocusMixin, draw_chevron, ui_font, elide,
+    ChevronAnimator, HoverSuppressionMixin, KeyboardFocusMixin, SectionHeading, draw_chevron, ui_font, elide,
 )
 from .desktop_typography import text_font
 from .glass.surface import permission_icon
@@ -83,9 +83,10 @@ class StarterButton(QPushButton):
 class NavigationButton(QPushButton):
     """Icon, label and trailing metadata without whitespace-based alignment."""
 
-    def __init__(self, title, symbol, *, elevated=False):
+    def __init__(self, title, symbol, *, elevated=False, inline=False):
         super().__init__(title)
         self.symbol, self.elevated = symbol, elevated
+        self.inline = inline
         self.setFixedHeight(42)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -96,7 +97,10 @@ class NavigationButton(QPushButton):
             fill = "accent_soft" if self.isChecked() else "hover" if self.underMouse() or self.hasFocus() else "sheet" if self.elevated else "sidebar"
             p.setBrush(theme.token_color(fill))
             p.setPen(theme.border_pen() if self.elevated else Qt.PenStyle.NoPen)
-            p.drawRoundedRect(area, 10, 10)
+            if self.inline:
+                p.drawRect(area)
+            else:
+                p.drawRoundedRect(area, 10, 10)
             ink = "accent" if self.isChecked() else "ink_soft"
             glyph(self.symbol, theme.token(ink), self.devicePixelRatioF(), size=20).paint(p, 12, 11, 20, 20)
             p.setPen(theme.token_color(ink))
@@ -132,6 +136,9 @@ class ProjectRow(QPushButton):
         self.count = count
         self.symbol = symbol
         self.setFixedHeight(self.HEIGHT)
+        # The painter elides long names; a native button's text minimum must
+        # not widen this row beyond the shared scrolling viewport.
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setObjectName("projectTreeRow")
         self.setAccessibleName(f"{title}，{count} 条会话")
@@ -557,11 +564,71 @@ def side_tool(symbol, tooltip, callback, *, checkable=False):
     return button
 
 
+class NavigationScroll(QScrollArea):
+    """Route wheel input over embedded lists to the one sidebar scrollbar."""
+
+    def forward_wheel_from(self, viewport):
+        viewport.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if watched != self.viewport() and event.type() == QEvent.Type.Wheel:
+            # Dispatch directly to the scrollbar: QApplication wheel routing
+            # can hit the embedded viewport again and recursively forward it.
+            self.verticalScrollBar().event(event)
+            return True
+        return super().eventFilter(watched, event)
+
+
+class ProjectTreeScroll(QScrollArea):
+    """Size the space section to its rows inside the shared sidebar viewport."""
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        content = self.widget()
+        if content is not None:
+            hint.setHeight(content.minimumHeight())
+        return hint
+
+
+class HeadingRow(QWidget):
+    """侧栏分区标题行：标了 `hoverReveal` 的动作按钮只在鼠标悬停本行时显示。
+
+    行高固定，按钮显隐不会引起布局抖动；鼠标从行内挪到按钮上不算离开
+    （Qt 对父子切换不发 Leave），所以按钮亮着时能稳稳点到。
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        self.setFixedHeight(26)
+
+    def reveal(self, shown):
+        for index in range(self.layout().count()):
+            widget = self.layout().itemAt(index).widget()
+            if widget is not None and widget.property("hoverReveal"):
+                widget.setVisible(shown)
+
+    def enterEvent(self, event):
+        self.reveal(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.reveal(False)
+        super().leaveEvent(event)
+
+
 def build_navigation(n):
     w = n.w
     side = QVBoxLayout(w.navigation_sidebar)
-    side.setContentsMargins(12, 0, 12, 8)
+    side.setContentsMargins(0, 0, 0, 8)
     side.setSpacing(8)
+    header = QWidget()
+    header_layout = QVBoxLayout(header)
+    header_layout.setContentsMargins(12, 0, 12, 0)
+    header_layout.setSpacing(8)
     from .desktop_shell import WORKSPACE_HEADER_HEIGHT
     n.sidebar_header = QWidget()
     n.sidebar_header.setObjectName('sidebarHeader')
@@ -571,59 +638,150 @@ def build_navigation(n):
     brand.setSpacing(8)
     brand.addWidget(QLabel("CodePulse", objectName="brand"))
     brand.addStretch()
-    side.addWidget(n.sidebar_header)
+    header_layout.addWidget(n.sidebar_header)
     w.new_button.deleteLater()
     w.new_button = NavigationButton("新任务", "plus", elevated=True)
     w.new_button.clicked.connect(n.new_chat)
     w.new_button.setObjectName("aetherNewChat")
     w.new_button.setFixedHeight(42)
     w.new_button.setProperty("navigationGlyph", "plus")
-    side.addWidget(w.new_button)
+    header_layout.addWidget(w.new_button)
+    w.schedules_button = NavigationButton("定时任务", "clock")
+    w.schedules_button.setObjectName("aetherSchedules")
+    w.schedules_button.setCheckable(True)
+    w.schedules_button.setProperty("navigationGlyph", "clock")
+    w.schedules_button.setAccessibleName("定时任务")
+    w.schedules_button.setToolTip("查看、暂停、恢复定时任务与执行结果")
+    w.schedules_button.clicked.connect(w._open_automation)
+    header_layout.addWidget(w.schedules_button)
+    side.addWidget(header)
+    # Only this outer viewport scrolls: spaces, their chats and recent chats
+    # move together. Header actions and settings remain outside it.
+    w.navigation_scroll = NavigationScroll()
+    w.navigation_scroll.setObjectName("navigationScroll")
+    w.navigation_scroll.setFrameShape(QFrame.Shape.NoFrame)
+    w.navigation_scroll.setWidgetResizable(True)
+    w.navigation_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    # Reserve the narrow scrollbar gutter even when every row fits, so the
+    # section widths stay at their shorter size as content expands/collapses.
+    w.navigation_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+    navigation_bar = w.navigation_scroll.verticalScrollBar()
+    navigation_bar.rangeChanged.connect(lambda low, high: navigation_bar.setEnabled(high > low))
+    navigation_bar.setEnabled(False)
+    navigation_bar.valueChanged.connect(n._hide_session_card)
+    navigation_content = QWidget()
+    navigation_content.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+    sections = QVBoxLayout(navigation_content)
+    sections.setContentsMargins(12, 0, 8, 0)
+    sections.setSpacing(8)
+    sections.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+    w.navigation_scroll.setWidget(navigation_content)
+    side.addWidget(w.navigation_scroll, 1)
     # ── 空间树 ────────────────────────────────────────────────
-    # 侧栏不再平铺一列"最近会话"：空间在前，点开一个空间，它下面的会话直接
-    # 列在空间行下方（参考界面就是这个结构）。平铺的「最近」清单仍然保留在
-    # `w.sessions_box` 里，但不上屏——Ctrl+R 恢复、按 id 打开会话还依赖它。
-    side.addSpacing(10)
-    heading = QHBoxLayout()
-    heading.setSpacing(4)
-    # 计数并进标题本身：「空间 (6)」。原来右侧挂一枚胶囊显示**会话**数，
-    # 既和标题离得远，数的也不是用户以为的东西——这里要的是空间（项目）数量。
-    # 实际文本由 `SidebarNavigation._rebuild_projects` 在重建后写入。
-    w.projects_heading.setText("空间")
-    heading.addWidget(w.projects_heading)
-    heading.addStretch()
+    # 空间在前，点开一个空间，它下面的会话直接列在空间行下方（参考界面就是这个
+    # 结构）。跨空间的「最近」区在下面单独成区；`w.sessions_box` 仍不上屏——
+    # Ctrl+R 恢复、按 id 打开会话还依赖它。
+    # 「空间」标题与「最近」同款：可点按折叠整棵空间树（⌄/›），＋悬停本行才显示。
+    theme.style_widget(w.projects_heading,
+        'QPushButton { text-align:left; color:@muted; background:transparent; border:0; padding:0;'
+        ' font-size:12px; font-weight:500; letter-spacing:.3px; }'
+        'QPushButton:hover { color:@ink; }')
+    spaces_row = HeadingRow()
+    w.projects_heading.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+    w.projects_heading.toggled.connect(w._toggle_spaces_section)
+    spaces_row.layout().addWidget(w.projects_heading, 1)
+    w.project_buttons = {}
     n.add_project = side_tool("plus", "添加空间", w.change_project)
-    heading.addWidget(n.add_project)
-    side.addLayout(heading)
-    w.project_tree_scroll = QScrollArea()
+    n.add_project.setProperty("hoverReveal", True)
+    n.add_project.hide()
+    spaces_row.layout().addWidget(n.add_project)
+    sections.addWidget(spaces_row)
+    w.project_tree_scroll = ProjectTreeScroll()
+    w.project_tree_scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+    w.project_tree_scroll.setVisible(w.projects_heading.isChecked())
     w.project_tree_scroll.setObjectName("projectTree")
+    w.spaces_heading_row = spaces_row
     w.project_tree_scroll.setFrameShape(QFrame.Shape.NoFrame)
     w.project_tree_scroll.setWidgetResizable(True)
     w.project_tree_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    w.project_tree_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    w.navigation_scroll.forward_wheel_from(w.project_tree_scroll.viewport())
     tree_content = QWidget()
     # 纵向 Minimum（只长不缩）：滚动区按 qSmartMinSize 决定要不要出滚动条，
     # 而 Preferred 带 ShrinkFlag，最小高度会被算成 0——内容再高也会被压进视口，
     # 树就永远滚不动。
     tree_content.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
     w.project_tree_layout = QVBoxLayout(tree_content)
-    w.project_tree_layout.setContentsMargins(0, 2, 0, 8)
+    w.project_tree_layout.setContentsMargins(0, 2, 0, 0)
     w.project_tree_layout.setSpacing(0)
     w.project_tree_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
     w.project_tree_scroll.setWidget(tree_content)
-    side.addWidget(w.project_tree_scroll, 1)
+    sections.addWidget(w.project_tree_scroll)
+    from .desktop_navigation_animation import HeightDisclosure
+    w.spaces_reveal = HeightDisclosure(w.project_tree_scroll, fit_height=True)
     n.empty = QLabel("还没有空间\n点右上角 ＋ 添加一个目录。", objectName="navigationEmpty")
     n.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
     n.empty.setWordWrap(True)
-    side.addWidget(n.empty, 1)
-    settings = NavigationButton('设置', 'settings')
+    sections.addWidget(n.empty)
+    # ── 最近 ──────────────────────────────────────────────────
+    # 跨空间的「最近会话」单独成区，排在空间树下方（参考界面同款
+    # 带计数的标题）。行组件与展开空间后的会话子列表完全同款：点谁开谁、右键
+    # 还是那套会话菜单、悬停有信息卡；填充与计数由 `_refresh_sessions` 负责。
+    # 标题可点按折叠/展开（⌄/›），状态记进设置，重开应用保持。
+    w.recent_heading = SectionHeading()
+    w.recent_heading.setObjectName("recentHeading")
+    w.recent_heading.setChecked(w._settings.value("navigation/recentExpanded", True, type=bool))
+    w.recent_heading.setAccessibleName("最近会话")
+    w.recent_heading.setToolTip("展开或收起最近会话")
+    theme.style_widget(w.recent_heading,
+        'QPushButton { text-align:left; color:@muted; background:transparent; border:0; padding:0;'
+        ' font-size:12px; font-weight:500; letter-spacing:.3px; }'
+        'QPushButton:hover { color:@ink; }')
+    w.recent_heading.toggled.connect(w._toggle_recent_section)
+    w.recent_heading.hide()
+    w.recent_add = side_tool("plus", "新任务", w.new_chat)
+    w.recent_add.setProperty("hoverReveal", True)
+    w.recent_add.setToolTip("新建会话")
+    w.recent_add.hide()
+    recent_row = HeadingRow()
+    w.recent_heading.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+    recent_row.layout().addWidget(w.recent_heading, 1)
+    recent_row.layout().addWidget(w.recent_add)
+    w.recent_row = recent_row
+    sections.addWidget(recent_row)
+    from .desktop_navigation import ConversationDelegate
+    from .glass.chrome import SessionList
+    w.recent_box = SessionList()
+    w.recent_box.setObjectName("sessionList")
+    w.recent_box.setProperty("compactConversation", True)
+    w.recent_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+    w.recent_box.setItemDelegate(ConversationDelegate(w.recent_box))
+    w.recent_box.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    w.recent_box.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    theme.style_widget(w.recent_box,
+        "QListWidget { background:transparent; border:none; padding:0; }"
+        "QListWidget::item { border:none; padding:0; margin:0; }")
+    w.recent_box.hide()
+    w.recent_box.itemClicked.connect(w._queue_selected_session)
+    w.recent_box.menuRequested.connect(
+        lambda pos, source=w.recent_box: w.conversation_view._show_session_menu(pos, source=source))
+    n.bind_hover_card(w.recent_box)
+    sections.addWidget(w.recent_box)
+    w.recent_reveal = HeightDisclosure(w.recent_box, fit_height=True)
+    sections.addStretch()
+    settings = NavigationButton('设置', 'settings', inline=True)
     settings.setObjectName('aetherNav')
     settings.setCheckable(True)
     settings.setProperty('navigationGlyph', 'settings')
     settings.setToolTip('设置 · Ctrl+,')
-    settings.setFixedWidth(132)
+    settings.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
     settings.clicked.connect(w.open_settings)
     n.settings_destination = settings
-    side.addWidget(settings, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom)
+    footer = QWidget()
+    footer_layout = QVBoxLayout(footer)
+    footer_layout.setContentsMargins(12, 0, 12, 0)
+    footer_layout.addWidget(settings)
+    side.addWidget(footer)
     n.scope = QTabBar(w)
     n.scope.addTab("全部会话")
     n.scope.addTab("当前项目")
@@ -631,16 +789,10 @@ def build_navigation(n):
     n.scope.hide()
     from .desktop_theme_transition import ThemeToggleButton
     w.theme_toggle = ThemeToggleButton(w)
-    w.conversation_header.layout().addWidget(w.theme_toggle)
-    n.more = QPushButton()
-    n.more.setObjectName('conversationMenu')
-    n.more.setFixedSize(30, 30)
-    n.more.setToolTip("会话操作")
-    n.more.setAccessibleName('会话操作')
-    theme.style_widget(n.more, 'QPushButton { background:transparent; border:1px solid transparent; border-radius:5px; padding:0; } QPushButton:hover, QPushButton:focus { background:@hover; }')
-    n.more.clicked.connect(n.open_menu)
-    w.conversation_header.layout().addWidget(n.more)
-    n.more.hide()
+    # 主题切换属于整个窗口：聊天、定时任务、设置页的顶栏都要有（会话头部在
+    # 任务/设置页会被整体藏掉，挂那里月亮就跟着消失了）。
+    topbar = w.topbar.layout()
+    topbar.insertWidget(topbar.indexOf(w.destination_title) + 1, w.theme_toggle)
 
     QShortcut(QKeySequence("Ctrl+\\"), w, activated=w._toggle_sidebar)
     if w._settings.value("navigation/collapsed", False, type=bool):
@@ -664,7 +816,12 @@ def refresh_navigation(n):
         "QPushButton#sideTool:focus { background:@hover; }"
         "QPushButton#sideTool:checked { background:@accent_soft; }"
         "QScrollArea#projectTree { background:transparent; border:0; }"
-        "QScrollArea#projectTree > QWidget > QWidget { background:transparent; }")
+        "QScrollArea#projectTree > QWidget > QWidget { background:transparent; }"
+        "QScrollArea#navigationScroll { background:transparent; border:0; }"
+        "QScrollArea#navigationScroll > QWidget > QWidget { background:transparent; }"
+        "QScrollArea#navigationScroll QScrollBar:vertical { width:6px; margin:0; background:transparent; }"
+        "QScrollArea#navigationScroll QScrollBar::handle:vertical { margin:0 1px; border-radius:2px; }"
+        "QScrollArea#navigationScroll QScrollBar::handle:vertical:disabled { background:transparent; }")
     for button in w.navigation_sidebar.findChildren(QPushButton):
         name = button.property("navigationGlyph")
         if name:
@@ -673,8 +830,6 @@ def refresh_navigation(n):
             button.setIconSize(QSize(14, 14) if tool else QSize(16, 16))
     w.side_toggle.setIcon(glyph("tree", theme.token("muted"), w.devicePixelRatioF()))
     w.side_toggle.setIconSize(QSize(18, 18))
-    n.more.setIcon(glyph('more', theme.token('muted'), w.devicePixelRatioF()))
-    n.more.setIconSize(QSize(18, 18))
 
 
 class ThemePreview(QPushButton):

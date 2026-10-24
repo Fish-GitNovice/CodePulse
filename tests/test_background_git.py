@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -16,7 +17,8 @@ from codepulse.worktree import git
 def test_per_turn_environment_keeps_git_hidden(monkeypatch, tmp_path, platform):
     calls = []
     no_window = 0x08000000
-    monkeypatch.setattr(environment, "sys", SimpleNamespace(platform=platform))
+    # environment 还会读 sys.executable（应用 Python 字段）与 sys.platform（隐藏探针窗口）。
+    monkeypatch.setattr(environment, "sys", SimpleNamespace(platform=platform, executable=sys.executable))
     monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", no_window, raising=False)
 
     def run(argv, **kwargs):

@@ -1,7 +1,7 @@
 """Detached menus remain readable white cards in either window theme."""
 import pytest
 
-from PySide6.QtCore import QEvent, QRect, QRectF, Qt
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, Qt
 from PySide6.QtGui import QFontDatabase, QFontMetricsF, QMouseEvent, QPalette, QTextLayout
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QWidget
@@ -352,3 +352,83 @@ def test_hover_card_wraps_a_long_project_path_instead_of_stretching(qapp, popup_
     assert card.width() > narrow_width
     card.close()
 
+
+
+def _restless_trigger(qapp):
+    """一枚带 :hover/:focus 灰底样式的触发器（复刻 artifactMore 的样式契约）。"""
+    from PySide6.QtWidgets import QPushButton
+
+    trigger = QPushButton('⋯')
+    trigger.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    theme.style_widget(trigger, 'QPushButton:hover, QPushButton:focus { background:@selected; }')
+    trigger.show()
+    return trigger
+
+
+def _mark_stale(trigger):
+    """把真实场景里"弹层收起后卡住"的两套状态手动摆出来：悬停 + 焦点。"""
+    trigger.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, True)
+    trigger.setFocus()
+
+
+def test_mouse_dismissed_popup_returns_trigger_to_rest(qapp):
+    """弹层收起后触发器必须回到静止态：悬停属性清掉、焦点也清掉。
+
+    这是项目级设计约定（见 desktop_popup.settle_popup_trigger 的说明）：
+    收起路径不能依赖 Qt 自己补发的 Leave——它是否到达取决于平台输入路由。
+    """
+    trigger = _restless_trigger(qapp)
+    menu = GlassSessionPopup(trigger, [('打开文件夹', lambda: None)])
+    menu.trigger = trigger
+    menu.show()
+    # 鼠标按下进过弹层（点击触发器收起的真实路径）：这条按下让收起按鼠标语义处理。
+    QTest.mousePress(menu, Qt.MouseButton.LeftButton, pos=QPoint(5, 5))
+    QTest.mouseRelease(menu, Qt.MouseButton.LeftButton, pos=QPoint(5, 5))
+    _mark_stale(trigger)
+    menu.close()
+    QTest.qWait(1)
+    qapp.processEvents()
+    assert not trigger.underMouse()
+    assert not trigger.hasFocus()
+    trigger.deleteLater()
+
+
+def test_keyboard_dismissal_settle_keeps_focus_while_mouse_dismissal_clears_it(qapp):
+    """settle 的焦点决策表：Esc / 程序收起（mouse_dismissed=False）不清焦点，
+    焦点留给键盘用户（可按 Enter 重开或 Tab 走）；鼠标收起清掉灰底焦点。
+    悬停归位两种收起都要做（由 test_mouse_dismissed_popup_returns_trigger_to_rest
+    通过真实 hideEvent 路径锁住）。"""
+    from codepulse.desktop_popup import settle_popup_trigger
+
+    trigger = _restless_trigger(qapp)
+    QApplication.setActiveWindow(trigger)   # 离屏窗口默认不激活，焦点落不下去
+    trigger.setFocus()
+    qapp.processEvents()
+    assert trigger.hasFocus()
+    settle_popup_trigger(trigger, mouse_dismissed=False)
+    assert trigger.hasFocus()
+    settle_popup_trigger(trigger, mouse_dismissed=True)
+    assert not trigger.hasFocus()
+    trigger.deleteLater()
+
+
+def test_qmenu_trigger_reset_helper(qapp):
+    """原生 QMenu 的触发器走 attach_popup_trigger_reset 得到同样的归位保证。"""
+    from PySide6.QtWidgets import QMenu, QPushButton
+
+    trigger = QPushButton('⋯')
+    trigger.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    trigger.show()
+    menu = QMenu()
+    menu.addAction('占位项', lambda: None)   # 空 QMenu 不会显示，aboutToHide 也就不会触发
+    from codepulse.desktop_popup import attach_popup_trigger_reset
+    attach_popup_trigger_reset(menu, trigger)
+    menu.popup(QPoint(40, 40))
+    qapp.processEvents()
+    _mark_stale(trigger)
+    menu.close()
+    QTest.qWait(1)
+    qapp.processEvents()
+    assert not trigger.underMouse()
+    menu.deleteLater()
+    trigger.deleteLater()

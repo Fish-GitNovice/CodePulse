@@ -35,7 +35,11 @@ def match_command(pattern: str, value: str) -> bool:
 
 
 def match_path(pattern: str, value: str) -> bool:
-    """段感知 glob：`*` 不跨 `/`，`**/` 匹配任意层级目录。"""
+    """段感知 glob：`*` 不跨 `/`，`**/` 匹配任意层级目录。
+
+    与 tool/search.matches 是两套**有意的**相近实现（搜索侧多宽容 `a/**`
+    匹配 `a` 本身）。权限侧的语义改动只影响放行口径，不能顺手"对齐"搜索侧。
+    """
     pattern = pattern.replace("\\", "/")
     value = value.replace("\\", "/")
     expression = ""

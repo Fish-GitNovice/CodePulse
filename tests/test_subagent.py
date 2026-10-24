@@ -428,7 +428,9 @@ def test_agent_tool_definition_path_returns_final_text(tmp_path):
     result = asyncio.run(tool.execute({"prompt": "找 py 文件", "description": "探索", "subagent_type": "Explore"}))
     assert result.is_error is False and result.content == "探索完成：3 个文件"
     request = provider.requests[0]
-    assert request.system.stable.startswith("你是一个文件搜索专家")   # 角色系统提示生效
+    assert request.system.stable.startswith('【身份与能力】')
+    assert '父 Agent 的系统提示' in request.system.stable
+    assert '你是 CodePulse 的资料与文件调查专家' in request.system.stable
     names = [item["name"] for item in request.tools]
     assert "write" not in names and "edit" not in names and "Agent" not in names
 

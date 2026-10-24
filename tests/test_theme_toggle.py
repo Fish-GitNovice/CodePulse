@@ -24,15 +24,25 @@ def complete(window, app):
     assert window._theme_reveal is None
 
 
-def test_theme_action_is_single_and_immediately_before_conversation_menu(window, app):
+def test_theme_action_is_single_and_shared_by_every_topbar_page(window, app):
     toggle, = window.findChildren(ThemeToggleButton)
-    menu = window.findChild(QPushButton, 'conversationMenu')
-    header = window.conversation_header.layout()
-    assert header.indexOf(toggle) + 1 == header.indexOf(menu)
+    topbar = window.topbar.layout()
+    assert topbar.indexOf(toggle) == topbar.indexOf(window.destination_title) + 1
+    assert window.findChild(QPushButton, 'conversationMenu') is None
     assert toggle.isVisible()
+    # 定时任务页藏掉会话头部后，主题切换必须仍然在顶栏上（图二缺月亮的回归）。
+    window._open_automation()
+    for _ in range(4):
+        app.processEvents()
+    assert window.destination_title.isVisible()
+    assert window.theme_toggle.isVisible()
+    window._open_automation()   # 已激活时再点是返回会话页
+    for _ in range(4):
+        app.processEvents()
     window._open_settings_now()
     page = window._settings_dialog
     assert page.findChild(QWidget, 'settingsTheme') is None
+    assert window.theme_toggle.isVisible()
     assert len(window.findChildren(ThemeToggleButton)) == 1
 
 

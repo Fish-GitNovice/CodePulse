@@ -564,9 +564,9 @@ def test_six_core_tools_follow_ctx_cwd(repo):
     assert all("worktrees" in line for line in results["find"].content.splitlines())
     assert "edited" in results["search"].content and "worktrees" in results["search"].content
     assert "worktrees" in results["run"].content
-    # 工具 schema 不变：ctx 注入不暴露新参数（run 的 timeout 是显式参数，非 ctx 注入）
+    # 工具 schema 不变：ctx 注入不暴露新参数（run 的 timeout / shell 都是显式参数，非 ctx 注入）
     assert registry.get("read").parameters["properties"].keys() == {"path", "offset", "limit"}
-    assert registry.get("run").parameters["properties"].keys() == {"command", "timeout"}
+    assert registry.get("run").parameters["properties"].keys() == {"command", "shell", "timeout"}
 
 
 # ── subagent isolation ────────────────────────────────────────

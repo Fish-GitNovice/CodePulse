@@ -2,7 +2,8 @@
 
 校验原则：任何问题都抛带位置的 ConfigError（如 "providers[1].api_key 不能为空"），
 绝不带出崩溃堆栈——启动期配置错误要让人一眼看懂怎么改。
-密钥支持 ${ENV_VAR} 引用（见 _expand_api_key），明文 key 零落盘。
+密钥支持 ${ENV_VAR} 引用（见 _expand_api_key）；设置界面保存时用户直填的明文
+key 会按原样写回本机 config.yaml（该文件默认不入库），推荐改用 ${ENV_VAR} 引用。
 """
 
 from __future__ import annotations

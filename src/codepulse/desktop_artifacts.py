@@ -1,9 +1,10 @@
 """Files produced by successful tools, shared by replies and the workbench."""
 from pathlib import Path
 import json
+from .toolnames import canonical_tool_name
 
 from PySide6.QtCore import QEvent, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QPainter, QPen
+from PySide6.QtGui import QDesktopServices, QPainter
 from PySide6.QtWidgets import QApplication, QGridLayout, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from . import desktop_theme as theme
@@ -13,11 +14,14 @@ from .desktop_typography import text_font
 
 
 def artifact_path(name, arguments, content, is_error, root):
-    if is_error or name not in {'write_file', 'edit_file', 'generate_image'}:
+    name = canonical_tool_name(name)
+    if is_error or name not in {'write', 'edit', 'generate_image', 'generate_video', 'browser'}:
         return None
     arguments = arguments if isinstance(arguments, dict) else {}
     raw = arguments.get('path')
-    if name == 'generate_image':
+    if name == 'browser' and arguments.get('action') not in {'screenshot', 'download'}:
+        return None
+    if name in {'generate_image', 'generate_video', 'browser'}:
         try:
             data = json.loads(content)
         except (TypeError, ValueError):
@@ -48,7 +52,7 @@ def history_artifacts(history, root):
             calls[call.tool_use_id] = call
         for result in message.tool_results:
             call = calls.get(result.tool_use_id)
-            if call is None or call.name not in {'write_file', 'edit_file', 'generate_image'}:
+            if call is None or canonical_tool_name(call.name) not in {'write', 'edit', 'generate_image', 'generate_video', 'browser'}:
                 continue
             content, failed = result.content, result.is_error
             try:
@@ -65,10 +69,12 @@ def history_artifacts(history, root):
 
 
 def artifact_icon(path):
-    from .desktop_workspace_data import IMAGE_SUFFIXES
-    return ('image_color' if path.suffix.lower() in IMAGE_SUFFIXES else
-            'markdown_color' if path.suffix.lower() in {'.md', '.markdown'} else
-            'code_color' if path.suffix.lower() in {'.py', '.js', '.ts', '.tsx', '.jsx', '.json',
+    from .desktop_workspace_data import IMAGE_SUFFIXES, VIDEO_SUFFIXES
+    suffix = path.suffix.lower()
+    return ('image_color' if suffix in IMAGE_SUFFIXES else
+            'video_color' if suffix in VIDEO_SUFFIXES else
+            'markdown_color' if suffix in {'.md', '.markdown'} else
+            'code_color' if suffix in {'.py', '.js', '.ts', '.tsx', '.jsx', '.json',
                 '.html', '.css', '.sql', '.sh', '.ps1', '.yaml', '.yml', '.toml', '.rs', '.go',
                 '.c', '.h', '.cpp', '.java', '.vue', '.svelte'} else 'file_color')
 
@@ -177,6 +183,7 @@ class ArtifactCard(QPushButton):
     def build_menu(self):
         from .desktop_workspace import icon
         from .glass.controls import GlassSessionPopup
+        from .desktop_popup import MENU_ROW_STYLE
         menu = GlassSessionPopup(self, [('打开文件夹', lambda: open_artifact_folder(self, self.path))])
         menu.setObjectName('artifactMenu')
         menu.setFixedWidth(200)
@@ -184,6 +191,10 @@ class ArtifactCard(QPushButton):
         row = menu.rows[0]
         row.setObjectName('artifactOpenFolder')
         row.setAccessibleName('打开文件夹')
+        # Opening the menu focuses its first action; only pointer hover should
+        # paint this action's background, while keyboard activation still works.
+        theme.style_widget(row, MENU_ROW_STYLE.replace('QPushButton:hover, QPushButton:focus',
+                                                       'QPushButton:hover'))
         row.setIcon(icon('folder_open', theme.token('ink'), self.devicePixelRatioF(), 18))
         row.setIconSize(QSize(18, 18))
         return menu
@@ -215,7 +226,7 @@ class ArtifactCard(QPushButton):
         from .desktop_workspace import icon
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(QPen(theme.token_color('accent'), 1) if self.hasFocus() else Qt.PenStyle.NoPen)
+            painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(theme.token_color('selected' if self.isDown() else 'hover'))
             painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 14, 14)
             icon(artifact_icon(self.path), theme.token('muted'), self.devicePixelRatioF(), 30).paint(

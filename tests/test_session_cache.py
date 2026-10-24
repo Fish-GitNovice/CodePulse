@@ -6,7 +6,6 @@
 
 import json
 import os
-import pickle
 import time
 import threading
 
@@ -173,8 +172,8 @@ def test_listing_and_loading_expose_the_last_assistant_preview(tmp_path):
 def test_a_corrupt_cache_falls_back_to_a_full_parse(tmp_path, monkeypatch):
     save_session(str(tmp_path), "chat", _conversation())
     entry = _cache_entry(tmp_path, "chat")
-    assert (entry / "state.pkl").is_file() and (entry / "meta.json").is_file()
-    (entry / "state.pkl").write_bytes(b"not a pickle at all")
+    assert (entry / "state.json").is_file() and (entry / "meta.json").is_file()
+    (entry / "state.json").write_text("不是 JSON 的内容", encoding="utf-8")
     (entry / "meta.json").write_text("{ 坏掉的 JSON", encoding="utf-8")
 
     feeds = _feed_spy(monkeypatch)
@@ -193,6 +192,19 @@ def test_a_corrupt_cache_falls_back_to_a_full_parse(tmp_path, monkeypatch):
     assert feeds == []
 
 
+def test_legacy_pickle_cache_is_dropped_without_deserialization(tmp_path):
+    save_session(str(tmp_path), "chat", _conversation())
+    entry = _cache_entry(tmp_path, "chat")
+    # 旧版 state.pkl 即使被植入恶意载荷也绝不反序列化：只会被清理并整档重解析。
+    (entry / "state.pkl").write_bytes(b"\x80\x04\x95not-a-real-pickle")
+
+    archive = get_session_file_path(tmp_path, "chat")
+    meta, _loaded = load_session(str(tmp_path), "chat")
+
+    assert meta.message_count == 4
+    assert not (entry / "state.pkl").exists()
+
+
 def test_stale_format_or_schema_versions_invalidate_the_cache(tmp_path, monkeypatch):
     save_session(str(tmp_path), "chat", _conversation())
     entry = _cache_entry(tmp_path, "chat")
@@ -205,10 +217,10 @@ def test_stale_format_or_schema_versions_invalidate_the_cache(tmp_path, monkeypa
     listed = list_sessions(str(tmp_path))[0]
     assert feeds == [(0, get_session_file_path(tmp_path, "chat").stat().st_size)]
 
-    state_file = entry / "state.pkl"
-    stale = pickle.loads(state_file.read_bytes())
+    state_file = entry / "state.json"
+    stale = json.loads(state_file.read_text(encoding="utf-8"))
     stale["format"] = session_cache_module.FORMAT_VERSION + 1
-    state_file.write_bytes(pickle.dumps(stale))
+    state_file.write_text(json.dumps(stale), encoding="utf-8")
 
     meta, _loaded = load_session(str(tmp_path), "chat")
     archive = get_session_file_path(tmp_path, "chat")
@@ -335,7 +347,7 @@ def test_delete_and_cleanup_drop_cache_entries(tmp_path):
 
     fresh_entry = _cache_entry(tmp_path, "fresh")
     old_entry = _cache_entry(tmp_path, old_id)
-    assert (fresh_entry / "state.pkl").is_file() and (old_entry / "state.pkl").is_file()
+    assert (fresh_entry / "state.json").is_file() and (old_entry / "state.json").is_file()
 
     old_archive = get_session_file_path(tmp_path, old_id)
     stale = time.time() - 40 * 86400

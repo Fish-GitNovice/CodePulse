@@ -67,6 +67,11 @@ class Catalog:
         """第一阶段注入用：只有名字和一句话描述，正文按需加载。"""
         return [(skill.meta.name, skill.meta.description) for skill in self.list()]
 
+    def to_prompt_records(self) -> list[dict[str, str]]:
+        return [{'name': skill.meta.name, 'description': skill.meta.description,
+                 'source': str(skill.source), 'path': str(Path(skill.source_dir) / 'SKILL.md')}
+                for skill in self.list()]
+
     def replace_all(self, skills: list[Skill]) -> None:
         """Reload 的原子替换：构造好新集合后一次性换掉内部状态。"""
         with self._lock:

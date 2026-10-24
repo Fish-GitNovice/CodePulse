@@ -438,6 +438,8 @@ def test_fixed_overhead_alone_never_triggers_proactive_compaction(tmp_path):
         return [event async for event in Agent(provider, new_default_registry(tmp_path)).run(conv)]
 
     events = asyncio.run(run())
-    assert len(provider.requests) == 1
+    # 固定开销本身已超预算：请求注定失败，预算守卫在发出任何请求（包括主请求）
+    # 之前就报错，让用户换更大窗口的模型，而不是烧一次注定 400 的 API 调用。
+    assert len(provider.requests) == 0
     assert not any(event.compact for event in events)
-    assert events[-1].done and not events[-1].err
+    assert events[-1].outcome == "failed" and "安全预算" in str(events[-1].err)

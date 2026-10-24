@@ -8,7 +8,7 @@ from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QMenu
 
-from .desktop_popup import white_palette
+from .desktop_popup import attach_popup_trigger_reset, white_palette
 from . import desktop_theme as theme
 from .desktop_typography import FONT_STACK_CSS, text_font
 from .desktop_file_icons import FILE_ICONS
@@ -95,6 +95,10 @@ class ProjectActions:
         menu.addSeparator()
         add("移除项目", "remove", self.remove, enabled=not (self.w.busy and project == self.w.project))
         self.w._project_menu = menu
+        # 项目卡片也是"点击开合"的弹层触发器：收起后同样要把悬停灰底归位。
+        trigger = getattr(self.w, "project_buttons", {}).get(project)
+        if trigger is not None:
+            attach_popup_trigger_reset(menu, trigger)
         menu.popup(position)
 
     def toggle_pin(self, project):
@@ -152,6 +156,13 @@ class ProjectActions:
         if project not in self.registry.paths or (self.w.busy and project == self.w.project):
             return
         if project == self.w.project:
+            try:
+                # 与 archive 同一守卫：当前对话落不了盘就不能移除，否则切换项目
+                # 的过程会把它丢掉。首页"无会话且无历史不写盘"的优化在 save() 内部。
+                self.w.session_controller.save()
+            except OSError as exc:
+                self.w._set_status(f"无法移除项目：{exc}")
+                return
             self.w.clear_project_selection()
             if self.w.project == project:
                 return

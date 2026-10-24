@@ -568,16 +568,20 @@ class _ArchiveReplay:
             "preview": self.preview,
         }
         if with_messages:
-            payload["messages"] = self.messages
-            payload["result_tail"] = self.result_tail
+            # 磁盘缓存一律 JSON（见 session_cache）：Message 用档案记录的同一对
+            # 序列化函数往返，与 snapshot 记录的保真口径完全一致。
+            payload["messages"] = [_message_to_dict(m) for m in self.messages]
+            payload["result_tail"] = [_message_to_dict(m) for m in self.result_tail]
         return payload
 
     @classmethod
     def from_cache(cls, payload: dict, *, keep_messages: bool = True) -> "_ArchiveReplay":
         replay = cls(keep_messages=keep_messages)
         if keep_messages:
-            replay.messages = list(payload["messages"])
-            replay.result_tail = list(payload["result_tail"])
+            # 命中路径不做逐条校验（写入前就是合法 Message，读取侧已过
+            # format/schema/前缀摘要三道校验），只做纯反序列化。
+            replay.messages = [_message_from_dict(item) for item in payload["messages"]]
+            replay.result_tail = [_message_from_dict(item) for item in payload["result_tail"]]
         replay.count = int(payload["count"])
         replay.last_valid = int(payload["last_valid"])
         replay.pending = set(payload["pending"])

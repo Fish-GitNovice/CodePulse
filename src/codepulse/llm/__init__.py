@@ -179,6 +179,9 @@ class StreamEnd:
     # An absent usage block is different from a measured zero-token response.
     usage_available: bool = False
     cache_read_available: bool = False
+    # Reasoning is a subset of output_tokens, never an additional charge count.
+    reasoning_tokens: int = 0
+    reasoning_tokens_available: bool = False
 
 
 # Union 别名：消费端 isinstance(event, Xxx) 分派，配合类型窄化直接访问字段
@@ -216,6 +219,8 @@ class Request:
     max_output_tokens: int | None = None
     # Local-only diagnostics callback; serializers never send it to a provider.
     audit: Any = field(default=None, repr=False, compare=False)
+    # Local transport policy: the caller already owns transient retry/backoff.
+    managed_retries: bool = False
 
 
 def request_context(request: Request) -> str:
@@ -253,7 +258,10 @@ def stream_request(
     if next(iter(inspect.signature(stream).parameters), "") == "conversation":
         from ..conversation import Conversation  # 局部导入：llm ↔ conversation 互相引用
 
-        return stream(Conversation(request.messages), system=request.system.stable,
+        # Legacy providers only accept one system string. Preserve transient
+        # application context there, without adding synthetic history turns.
+        system = '\n\n'.join(part for part in (request.system.stable, request_context(request)) if part)
+        return stream(Conversation(request.messages), system=system,
                       tools=request.tools if tools is None else tools)
     return stream(request)
 
@@ -273,6 +281,18 @@ def client_options(cfg: ProviderConfig) -> dict[str, Any]:
     if cfg.headers:
         options["default_headers"] = dict(cfg.headers)
     return options
+
+
+def stream_client(client, request: Request, configured_retries: int | None):
+    """Use one retry layer, retaining explicit user settings and the HTTP pool.
+
+    SDK with_options clones configuration while sharing the transport. Direct
+    SDK calls still use their defaults; only Agent/summary loops opt into this.
+    """
+    options = getattr(client, 'with_options', None)
+    if request.managed_retries and configured_retries is None and callable(options):
+        return options(max_retries=0)
+    return client
 
 
 def generation_options(cfg: ProviderConfig, *, allow_sampling: bool | None = None) -> dict[str, Any]:

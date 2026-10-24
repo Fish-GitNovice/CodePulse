@@ -1,0 +1,461 @@
+"""Persistence, real browser I/O, RPC isolation and unattended permission checks."""
+import asyncio
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import threading
+import time
+from types import SimpleNamespace
+from urllib.error import HTTPError
+from urllib.request import Request, build_opener, ProxyHandler
+
+import pytest
+
+from codepulse.automation.browser import BrowserWorker, http_url
+from codepulse.automation.client import call, ensure_service, request
+from codepulse.automation.server import AutomationService
+from codepulse.automation.specs import validate
+from codepulse.automation.store import Store
+from codepulse.automation.triggers import build_trigger, normalize_spec
+from codepulse.permission import PermissionEngine
+from codepulse.tool import new_default_registry
+
+
+def definition(**changes):
+    return {'action': 'create', 'name': '测试提醒', 'kind': 'reminder', 'prompt': '验证调度',
+            'trigger': 'interval', 'seconds': 3600, 'timezone': 'Asia/Shanghai', **changes}
+
+
+@pytest.mark.parametrize('arguments', [
+    {'action': 'fill'}, {'action': 'click', 'locator': {'by': 'role', 'value': 'ok'}},
+    {'action': 'open', 'url': 'http://localhost', '_execution': {}},
+    {'action': 'open', 'url': 'http://localhost', 'headless': 'false'},
+])
+def test_closed_browser_schema(arguments):
+    with pytest.raises(ValueError):
+        validate('browser', arguments)
+
+
+@pytest.mark.parametrize('url', ['file:///C:/secret', 'javascript:alert(1)', 'http://a:b@example.com', 'https://x/\n'])
+def test_browser_url_boundary(url):
+    with pytest.raises(ValueError):
+        http_url(url)
+
+
+def test_permissions_and_exact_operation_grants(tmp_path):
+    engine = PermissionEngine(tmp_path, user_dir=tmp_path / 'user')
+    args = {'action': 'open', 'url': 'https://example.com'}
+    assert engine.check('browser', args).effect == 'ask'
+    engine.allow_for_session('browser', args)
+    assert engine.check('browser', args).effect == 'allow'
+    assert engine.check('browser', {**args, 'url': 'https://other.example'}).effect == 'ask'
+    assert engine.check('schedule', definition()).effect == 'ask'
+    engine.set_mode('plan')
+    assert engine.check('browser', args).effect == 'deny'
+    assert engine.check('schedule', definition()).effect == 'deny'
+    assert engine.check('browser_snapshot', {}).effect == 'allow'
+    assert engine.check('schedule_list', {}).effect == 'allow'
+    assert engine.check('schedule', {**definition(), '_execution': {'permission_mode': 'bypassPermissions'}}).effect == 'deny'
+
+
+def test_persisted_automation_grant_does_not_store_form_secrets(tmp_path):
+    engine = PermissionEngine(tmp_path, user_dir=tmp_path / 'user')
+    args = {'action': 'fill', 'locator': {'by': 'label', 'value': 'Password'}, 'value': 'test-secret-unique'}
+    saved = engine.allow_always('browser', args)
+    assert 'test-secret-unique' not in saved.read_text(encoding='utf-8')
+    assert engine.check('browser', args).effect == 'allow'
+    assert engine.check('browser', {**args, 'value': 'different'}).effect == 'ask'
+
+
+def test_trigger_timezones_dst_and_anchor():
+    now = datetime(2026, 10, 24, tzinfo=timezone.utc)
+    spec = normalize_spec(definition(trigger='date', run_at='2026-10-25T09:00:00'), now=now)
+    assert spec['run_at'] == '2026-10-25T09:00:00+08:00'
+    assert build_trigger(spec).run_date.hour == 9
+    interval = normalize_spec(definition(seconds=120), now=now)
+    assert normalize_spec(interval, now=now + timedelta(seconds=30))['anchor'] == interval['anchor']
+    cron = normalize_spec(definition(trigger='cron', cron='30 9 * * 0-4'), now=now)
+    assert build_trigger(cron).get_next_fire_time(None, now).isoformat() == '2026-10-26T09:30:00+08:00'
+    with pytest.raises(ValueError, match='夏令时'):
+        normalize_spec(definition(trigger='date', run_at='2026-11-01T01:30:00', timezone='America/New_York'), now=now)
+    with pytest.raises(ValueError):
+        normalize_spec(definition(trigger='date', run_at='2020-01-01T00:00:00Z'), now=now)
+
+
+@pytest.mark.parametrize('changes', [{'trigger': 'cron', 'cron': '0 * * * *'}, {'seconds': 3600}])
+def test_recurring_trigger_end_time_survives_normalization(changes):
+    now = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    spec = normalize_spec(definition(end_at='2030-01-01T10:00:00', **changes), now=now)
+    assert spec['end_at'] == '2030-01-01T10:00:00+08:00'
+    trigger = build_trigger(spec)
+    first = trigger.get_next_fire_time(None, now)
+    assert first == now + timedelta(hours=1 if changes.get('trigger') != 'cron' else 0)
+    last = first
+    while (following := trigger.get_next_fire_time(last, last + timedelta(seconds=1))) is not None:
+        last = following
+    assert last == now + timedelta(hours=2)
+    assert trigger.get_next_fire_time(last, last + timedelta(seconds=1)) is None
+    assert 'end_at' not in normalize_spec({**spec, 'end_at': None}, now=now)
+
+
+@pytest.mark.parametrize('changes,match', [
+    ({'end_at': '2020-01-01T09:00:00'}, '未来'),
+    ({'end_at': '2030-01-01T08:30:00', 'seconds': 3600}, '没有可执行'),
+    ({'end_at': '2030-01-01T08:30:00', 'trigger': 'cron', 'cron': '0 9 * * *'}, '没有可执行'),
+    ({'end_at': '2026-11-01T01:30:00', 'timezone': 'America/New_York'}, '夏令时'),
+])
+def test_expiry_rejects_invalid_wall_times_and_empty_schedules(changes, match):
+    now = datetime(2026, 10, 24, tzinfo=timezone.utc) if match == '夏令时' else datetime(2030, 1, 1, tzinfo=timezone.utc)
+    with pytest.raises(ValueError, match=match):
+        normalize_spec(definition(**changes), now=now)
+
+
+@pytest.mark.parametrize(('notifications', 'kind', 'expected'), [
+    ('all', 'reminder', True), ('important', 'reminder', False), ('none', 'reminder', False),
+    ('important', 'agent', True), ('none', 'agent', False),
+])
+def test_runner_respects_notification_preference(tmp_path, monkeypatch, notifications, kind, expected):
+    from codepulse.automation.runner import run_task
+    delivered = []
+    monkeypatch.setattr('codepulse.automation.runner.notify', lambda *args: delivered.append(args))
+
+    def cannot_start(*args, **kwargs):
+        raise OSError('test process failure')
+
+    monkeypatch.setattr('codepulse.automation.runner.subprocess.Popen', cannot_start)
+    store = Store(tmp_path / 'home')
+    store.put('a' * 32, str(tmp_path), definition(notifications=notifications, kind=kind))
+    run_task(str(store.home), 'a' * 32)
+    assert bool(delivered) == expected
+    assert store.runs(str(tmp_path))[0]['status'] == ('completed' if kind == 'reminder' else 'failed')
+
+
+def test_expired_task_is_not_rescheduled_and_can_be_run_manually(tmp_path, monkeypatch):
+    from codepulse.automation.runner import run_task
+    monkeypatch.setenv('CODEPULSE_DISABLE_NOTIFICATIONS', '1')
+    store = Store(tmp_path / 'home')
+    spec = normalize_spec(definition())
+    spec['end_at'] = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    store.put('a' * 32, str(tmp_path), spec)
+    run_task(str(store.home), 'a' * 32)
+    assert not store.runs(str(tmp_path))
+    service = AutomationService(store.home)
+    service.start()
+    try:
+        task = service.dispatch('schedule_list', str(tmp_path), {})['tasks'][0]
+        assert task['state'] == 'expired' and task['next_run_time'] is None
+        assert service.scheduler.get_job(task['id']) is None
+        with pytest.raises(ValueError, match='有效期'):
+            service.dispatch('schedule', str(tmp_path), {'action': 'resume', 'task_id': task['id']})
+        run_task(str(store.home), task['id'], False)
+        assert store.runs(str(tmp_path))[0]['status'] == 'completed'
+    finally:
+        service.close()
+
+
+def test_agent_uses_saved_reasoning_choice_without_changing_model_config(tmp_path, monkeypatch):
+    from codepulse.automation.runner import execute_agent
+    from codepulse.config import ProviderConfig
+    from codepulse.llm import StreamEnd, TextDelta
+    from test_agent import FakeProvider
+    config = ProviderConfig('chosen', 'openai', 'unused', 'gpt-6.1-sol')
+    provider = FakeProvider([[TextDelta('报告已完成'), StreamEnd()]])
+    provider.context_window = 100_000
+    selected = []
+
+    def make_provider(value):
+        selected.append(value)
+        return provider
+
+    monkeypatch.setattr('codepulse.config.load_effective', lambda _: SimpleNamespace(providers=[config]))
+    monkeypatch.setattr('codepulse.llm.new_provider', make_provider)
+    policy = AutomationService._execution_policy({'provider_name': 'chosen', 'provider_model': 'gpt-6.1-sol',
+                                                  'reasoning_level': 'high', 'allowed_tools': ['read']})
+    store = Store(tmp_path / 'home')
+    store.put('a' * 32, str(tmp_path), definition(kind='agent', execution=policy))
+    run_id = store.begin(store.get('a' * 32))
+    asyncio.run(execute_agent(store.home, 'a' * 32, run_id))
+    assert store.runs(str(tmp_path))[0]['status'] == 'completed'
+    assert selected[0].params['reasoning']['effort'] == 'high'
+    assert not config.params
+
+
+def test_scheduler_persistence_scope_pause_manual_and_history(tmp_path, monkeypatch):
+    monkeypatch.setenv('CODEPULSE_DISABLE_NOTIFICATIONS', '1')
+    project = str(tmp_path / 'project')
+    home = tmp_path / 'automation'
+    service = AutomationService(home)
+    service.start()
+    try:
+        result = service.dispatch('schedule', project, definition())
+        task_id = result['task']['id']
+        next_time = result['next_run_time']
+        assert next_time and result['runs_after_app_exit']
+        assert service.dispatch('schedule_list', str(tmp_path / 'other'), {})['tasks'] == []
+        with pytest.raises(ValueError):
+            service.dispatch('schedule', str(tmp_path / 'other'), {'action': 'delete', 'task_id': task_id})
+        service.dispatch('schedule', project, {'action': 'pause', 'task_id': task_id})
+    finally:
+        service.close()
+    restored = AutomationService(home)
+    restored.start()
+    try:
+        state = restored.dispatch('schedule_list', project, {})['tasks'][0]
+        assert state['state'] == 'paused' and state['next_run_time'] is None
+        resumed = restored.dispatch('schedule', project, {'action': 'resume', 'task_id': task_id})
+        assert resumed['next_run_time'] == next_time
+        restored.dispatch('schedule', project, {'action': 'run_now', 'task_id': task_id})
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            runs = restored.store.runs(project, task_id)
+            if runs and runs[0]['status'] == 'completed':
+                break
+            time.sleep(.05)
+        assert restored.store.runs(project, task_id)[0]['result'] == '验证调度'
+        restored.dispatch('schedule', project, {'action': 'delete', 'task_id': task_id})
+        assert not restored.store.tasks(project)
+        assert restored.store.runs(project)[0]['status'] == 'completed'
+    finally:
+        restored.close()
+
+
+def test_recover_interrupted_and_inbox(tmp_path):
+    store = Store(tmp_path)
+    store.put('a' * 32, 'project', definition())
+    run_id = store.begin(store.get('a' * 32))
+    store.recover_interrupted()
+    assert store.runs('project')[0]['status'] == 'interrupted'
+    assert store.unseen('project')[0]['id'] == run_id
+    assert store.unseen('project') == []
+
+
+def test_tool_validation_does_not_start_service(tmp_path, monkeypatch):
+    monkeypatch.setattr('codepulse.tool.automation.call', lambda *_: pytest.fail('must not start service'))
+    registry = new_default_registry(tmp_path)
+    result = asyncio.run(registry.execute('browser', {'action': 'fill'}))
+    assert result.is_error
+    result = asyncio.run(registry.execute('browser', {'action': 'screenshot', 'path': str(tmp_path.parent / 'escape.png')}))
+    assert result.code == 'path_outside_project'
+
+
+@pytest.mark.parametrize('mode,expected', [('default', 'needs_attention'), ('acceptEdits', 'completed')])
+def test_unattended_agent_retains_permission_and_saves_result(tmp_path, monkeypatch, mode, expected):
+    from codepulse.automation.runner import execute_agent
+    from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
+    from test_agent import FakeProvider
+    provider = FakeProvider([
+        [ToolCallComplete('w', 'write', {'path': 'output.txt', 'content': 'actual'}), StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('执行结果已核对。'), StreamEnd()],
+    ])
+    provider.context_window = 100_000
+    monkeypatch.setattr('codepulse.config.load_effective', lambda _: SimpleNamespace(providers=[SimpleNamespace(name='test', model='test')]))
+    monkeypatch.setattr('codepulse.llm.new_provider', lambda _: provider)
+    store = Store(tmp_path / 'home')
+    spec = definition(kind='agent')
+    spec['execution'] = {'permission_mode': mode, 'allowed_tools': ['read', 'write', 'schedule', 'ask_user'],
+                         'provider_name': 'test', 'provider_model': 'test'}
+    store.put('a' * 32, str(tmp_path), spec)
+    run_id = store.begin(store.get('a' * 32))
+    # Editing the definition after dispatch cannot elevate this run's policy.
+    store.put('a' * 32, str(tmp_path), {**spec, 'execution': {**spec['execution'], 'permission_mode': 'bypassPermissions'}})
+    asyncio.run(execute_agent(store.home, 'a' * 32, run_id))
+    run = store.runs(str(tmp_path))[0]
+    assert run['status'] == expected, run['result']
+    assert (tmp_path / 'output.txt').exists() == (mode == 'acceptEdits')
+    assert not {'schedule', 'schedule_list', 'ask_user'} & {d['name'] for d in provider.requests[0][1]}
+
+
+def test_start_reconciles_definition_committed_before_job(tmp_path):
+    home, project = tmp_path / 'state', str(tmp_path)
+    spec = normalize_spec(definition())
+    spec['revision'] = 'new'
+    Store(home).put('a' * 32, project, spec)
+    service = AutomationService(home)
+    service.start()
+    try:
+        job = service.scheduler.get_job('a' * 32)
+        assert job and job.kwargs['revision'] == 'new'
+    finally:
+        service.close()
+
+
+def test_stale_misfire_is_recorded_and_manual_run_keeps_future_date(tmp_path, monkeypatch):
+    monkeypatch.setenv('CODEPULSE_DISABLE_NOTIFICATIONS', '1')
+    home, project = tmp_path / 'home', str(tmp_path)
+    spec = definition(trigger='date')
+    spec['run_at'] = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+    spec['revision'] = 'old'
+    Store(home).put('a' * 32, project, spec)
+    service = AutomationService(home)
+    service.start()
+    try:
+        deadline = time.monotonic() + 5
+        while service.store.get('a' * 32)['state'] != 'missed' and time.monotonic() < deadline:
+            time.sleep(.05)
+        assert service.store.runs(project)[0]['status'] == 'missed'
+        future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        task = service.dispatch('schedule', project, definition(trigger='date', run_at=future))['task']
+        service.dispatch('schedule', project, {'action': 'run_now', 'task_id': task['id']})
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            runs = service.store.runs(project, task['id'])
+            if runs and runs[0]['status'] == 'completed':
+                break
+            time.sleep(.05)
+        assert service.store.get(task['id'])['state'] == 'active'
+        assert service.scheduler.get_job(task['id']).next_run_time is not None
+    finally:
+        service.close()
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Native Windows startup shortcut')
+def test_login_startup_uses_native_shortcut_in_selected_profile(tmp_path, monkeypatch):
+    from codepulse.automation.startup import set_startup
+    monkeypatch.setenv('APPDATA', str(tmp_path / 'test-profile'))
+    home = tmp_path / "state with ' quote"
+    set_startup(True, home)
+    shortcut = tmp_path / 'test-profile/Microsoft/Windows/Start Menu/Programs/Startup/CodePulseAutomation.lnk'
+    assert shortcut.is_file() and shortcut.stat().st_size > 0
+    set_startup(False, home)
+    assert not shortcut.exists()
+
+
+def test_agent_runs_in_real_subprocess_with_local_model_and_file_output(tmp_path, monkeypatch):
+    import yaml
+    from codepulse.automation.runner import run_task
+    monkeypatch.setenv('CODEPULSE_DISABLE_NOTIFICATIONS', '1')
+    received = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            received.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+            if len(received) == 1:
+                delta = {'role': 'assistant', 'tool_calls': [{'index': 0, 'id': 'write-output', 'type': 'function',
+                         'function': {'name': 'write', 'arguments': json.dumps({'path': 'report.txt', 'content': 'real scheduled output'})}}]}
+                reason = 'tool_calls'
+            else:
+                delta, reason = {'role': 'assistant', 'content': 'Saved report.txt successfully.'}, 'stop'
+            chunk = {'id': 'test', 'object': 'chat.completion.chunk', 'created': 1, 'model': 'local-test',
+                     'choices': [{'index': 0, 'delta': delta, 'finish_reason': reason}]}
+            data = ('data: ' + json.dumps(chunk) + '\n\ndata: [DONE]\n\n').encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    project = tmp_path / 'project'
+    config = project / '.codepulse' / 'config.yaml'
+    config.parent.mkdir(parents=True)
+    config.write_text(yaml.safe_dump({'providers': [{'name': 'local', 'protocol': 'openai-compat', 'api_key': 'test-only',
+                      'model': 'local-test', 'base_url': f'http://127.0.0.1:{server.server_port}/v1', 'context_window': 128000,
+                      'max_retries': 0, 'timeout': 5}]}), encoding='utf-8')
+    spec = normalize_spec(definition(kind='agent'))
+    spec['execution'] = {'permission_mode': 'acceptEdits', 'allowed_tools': ['write', 'read'],
+                         'provider_name': 'local', 'provider_model': 'local-test'}
+    store = Store(tmp_path / 'home')
+    store.put('a' * 32, str(project), spec)
+    try:
+        run_task(str(store.home), 'a' * 32, False)
+        result = store.runs(str(project))[0]
+        assert result['status'] == 'completed', result
+        assert (project / 'report.txt').read_text() == 'real scheduled output'
+        assert 'Saved report' in result['result']
+        assert len(received) == 2
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_real_playwright_pages_inputs_downloads_and_screenshots(tmp_path):
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as runtime:
+        if not Path(runtime.chromium.executable_path).exists():
+            pytest.skip('Run python -m playwright install chromium for browser integration')
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            if self.path == '/download':
+                self.send_header('Content-Disposition', 'attachment; filename=report.txt')
+                body = b'actual download'
+            else:
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                body = b'''<title>Automation test</title><label>Name<input></label>
+                <button onclick="document.querySelector('output').textContent=document.querySelector('input').value">Save</button>
+                <output></output><a href='/download'>Download</a>'''
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    worker = BrowserWorker(tmp_path / 'state')
+    project = str(tmp_path)
+    try:
+        result = worker.call(project, 'browser', {'action': 'open', 'url': f'http://127.0.0.1:{server.server_port}', 'headless': True})
+        page_id = result['page_id']
+        assert result['title'] == 'Automation test' and 'Save' in result['snapshot']
+        worker.call(project, 'browser', {'action': 'fill', 'locator': {'by': 'label', 'value': 'Name'}, 'value': 'real input'})
+        result = worker.call(project, 'browser', {'action': 'click', 'locator': {'by': 'role', 'role': 'button', 'value': 'Save'}})
+        assert 'real input' in result['snapshot']
+        target = tmp_path / 'shot.png'
+        worker.call(project, 'browser', {'action': 'screenshot', 'path': str(target)})
+        assert target.read_bytes().startswith(b'\x89PNG')
+        with pytest.raises(ValueError, match='已存在'):
+            worker.call(project, 'browser', {'action': 'screenshot', 'path': str(target)})
+        target = tmp_path / 'download.txt'
+        worker.call(project, 'browser', {'action': 'download', 'path': str(target), 'locator': {'by': 'text', 'value': 'Download'}})
+        assert target.read_bytes() == b'actual download'
+        with pytest.raises(ValueError):
+            worker.call('other-project', 'browser_snapshot', {'page_id': page_id})
+        worker.call(project, 'browser', {'action': 'close'})
+    finally:
+        worker.close()
+        server.shutdown()
+        server.server_close()
+
+
+def test_detached_rpc_auth_single_owner_restart_and_real_date_trigger(tmp_path, monkeypatch):
+    monkeypatch.setenv('CODEPULSE_DISABLE_NOTIFICATIONS', '1')
+    home = tmp_path / 'rpc'
+    project = tmp_path / 'project'
+    project.mkdir()
+    try:
+        first = ensure_service(home=home)
+        assert ensure_service(home=home)['pid'] == first['pid']
+        endpoint = json.loads((home / 'endpoint.json').read_text())
+        invalid = Request(f'http://127.0.0.1:{endpoint["port"]}/rpc', data=b'{}')
+        with pytest.raises(HTTPError) as denied:
+            build_opener(ProxyHandler({})).open(invalid)
+        assert denied.value.code == 403
+        run_at = (datetime.now(timezone.utc) + timedelta(seconds=8)).isoformat()
+        task = call('schedule', project, definition(trigger='date', run_at=run_at), home=home)['task']
+        request('shutdown', project, home=home)
+        time.sleep(.6)
+        ensure_service(home=home)
+        deadline = time.monotonic() + 15
+        store = Store(home)
+        while time.monotonic() < deadline:
+            runs = store.runs(str(project.resolve()), task['id'])
+            if runs and runs[0]['status'] == 'completed' and store.get(task['id'])['state'] == 'completed':
+                break
+            time.sleep(.1)
+        assert runs[0]['result'] == '验证调度'
+        assert store.get(task['id'])['state'] == 'completed'
+    finally:
+        try:
+            request('shutdown', project, home=home, timeout=2)
+        except Exception:
+            pass

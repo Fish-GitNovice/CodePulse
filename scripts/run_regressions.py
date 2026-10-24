@@ -5,9 +5,46 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
+
+
+QT_IMPORT = re.compile(r"^\s*(?:from|import)\s+PySide6\b", re.MULTILINE)
+SIBLING_IMPORT = re.compile(r"^\s*(?:from|import)\s+(test_\w+)", re.MULTILINE)
+
+
+def _source(module: Path) -> str:
+    try:
+        return module.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def qt_modules(modules: list[Path]) -> set[Path]:
+    """Modules that build Qt objects, judged by imports rather than by file name.
+
+    The desktop group used to be "name starts with test_desktop_". Most Qt tests
+    are not named that way, so they ran inside the core process and churned
+    windows in a single pytest run -- the `Internal C++ object already deleted`
+    failures that look like broken code but are only polluted lifetimes.
+    """
+    by_name = {module.stem: module for module in modules}
+    sources = {module: _source(module) for module in modules}
+    selected = {module for module, source in sources.items() if QT_IMPORT.search(source)}
+    # A module importing a Qt test module inherits its fixtures and windows.
+    changed = True
+    while changed:
+        changed = False
+        for module, source in sources.items():
+            if module in selected:
+                continue
+            imported = (by_name[name] for name in SIBLING_IMPORT.findall(source) if name in by_name)
+            if any(item in selected for item in imported):
+                selected.add(module)
+                changed = True
+    return selected
 
 
 def main():
@@ -20,7 +57,8 @@ def main():
     root = Path(__file__).resolve().parents[1]
     modules = sorted((root / "tests").glob("test_*.py"))
     if args.group != "all":
-        modules = [p for p in modules if p.name.startswith("test_desktop_") == (args.group == "desktop")]
+        qt = qt_modules(modules)
+        modules = [p for p in modules if (p in qt) == (args.group == "desktop")]
     if args.files:
         requested = {Path(name).name for name in args.files}
         modules = [p for p in modules if p.name in requested]
