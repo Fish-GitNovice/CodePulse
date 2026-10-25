@@ -96,9 +96,10 @@ class _UnreachableProvider:
 
 
 def test_compact_skips_when_retention_window_covers_everything(tmp_path, monkeypatch):
-    """全部消息都落在保留窗口内时 kept 就是全部历史：替换恒等于「原历史 + 摘要」。
+    """全部消息都落在保留窗口内时没有可总结的历史：花钱之前直接放弃。
 
-    摘要仍然要生成（错误路径与熔断计数依赖它被调用），但结果必须被拒绝。
+    「摘要 + 完整历史」恒大于完整历史，压缩不可能腾出空间；新语义在发起
+    摘要请求（全应用最贵的一次）之前就早退，并把原因如实写进 last_error。
     """
     provider = _UnreachableProvider()
     runtime = new_session_runtime(tmp_path)
@@ -106,17 +107,21 @@ def test_compact_skips_when_retention_window_covers_everything(tmp_path, monkeyp
     conv = Conversation([Message("user", "hi"), Message("assistant", "ok")])
     before = list(conv.history)
 
-    async def short_summary(messages):
+    summary_calls = []
+
+    async def spy_summary(messages):
+        summary_calls.append(len(messages))
         return "任务目标、约束与待办。"
 
-    monkeypatch.setattr(manager, "request_summary", short_summary)
+    monkeypatch.setattr(manager, "request_summary", spy_summary)
 
     changed = asyncio.run(manager.acompact(conv, []))
 
     assert changed is False
+    assert summary_calls == []
     assert provider.requests == 0
     assert conv.history == before
-    assert "不小于原上下文" in manager.last_error
+    assert "需要完整保留" in manager.last_error
     assert runtime.auto_compact.consecutive_failures == 0
     archives = runtime.root / ".codepulse" / "sessions" / runtime.session_id / "compactions"
     assert not archives.exists()
@@ -148,20 +153,53 @@ def test_compact_aborts_when_summary_is_larger_than_what_it_replaces(tmp_path, m
 
 
 def test_compact_guard_is_bypassed_on_the_emergency_path(tmp_path, monkeypatch):
-    """紧急压缩时请求本来就放不下：不缩小也比直接失败好，且 Agent 会复核预算。"""
+    """紧急压缩时请求本来就放不下：不缩小也比直接失败好，且 Agent 会复核预算。
+
+    收缩守卫（after >= before）只对 manual / auto 生效；样本带可总结的旧
+    前缀（start > 0），摘要即使虚胖，emergency 也必须照样替换。
+    """
     runtime = new_session_runtime(tmp_path)
     manager = ContextManager(_UnreachableProvider(), runtime)
-    conv = Conversation([Message("user", "hi")])
+    conv = Conversation([Message("user", f"旧输入 {i}：" + "u" * 14000) if i % 2 == 0
+                         else Message("assistant", "a" * 14000)
+                         for i in range(6)] + [Message("user", "latest request")])
+    before = list(conv.history)
 
-    async def short_summary(messages):
-        return "任务目标、约束与待办。"
+    async def bloated_summary(messages):
+        return "S" * (sum(len(m.content) for m in before) + 5_000)
 
-    monkeypatch.setattr(manager, "request_summary", short_summary)
+    monkeypatch.setattr(manager, "request_summary", bloated_summary)
 
     changed = asyncio.run(manager.acompact(conv, [], reason="emergency"))
 
     assert changed is True
     assert conv.history[0].content.startswith("<context-summary>")
+    assert conv.history[-1].content == "latest request"
+
+
+def test_compact_bails_before_summarizing_when_only_the_active_turn_exists(tmp_path, monkeypatch):
+    """整个历史就是当前活跃轮（start == 0）：连紧急压缩也不发摘要请求。
+
+    「摘要 + 完整历史」恒大于完整历史，替换不可能腾出空间；此时如实早退
+    比假装压缩过更诚实，也省下全应用最贵的一次请求。Agent 复核预算时会把
+    last_error 原样带给用户，提示该做的是缩减输入而不是重试压缩。
+    """
+    provider = _UnreachableProvider()
+    runtime = new_session_runtime(tmp_path)
+    manager = ContextManager(provider, runtime)
+    conv = Conversation([Message("user", "hi")])
+
+    async def spy_summary(messages):
+        raise AssertionError("早退分支不应请求摘要")
+
+    monkeypatch.setattr(manager, "request_summary", spy_summary)
+
+    changed = asyncio.run(manager.acompact(conv, [], reason="emergency"))
+
+    assert changed is False
+    assert conv.history[0].content == "hi"
+    assert "需要完整保留" in manager.last_error
+    assert runtime.auto_compact.consecutive_failures == 0
 
 
 def test_compact_still_replaces_when_it_really_shrinks(tmp_path):

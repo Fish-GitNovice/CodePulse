@@ -113,6 +113,16 @@ def test_deepseek_declares_thinking_and_vision():
     assert CAP_VISION not in pro  # v4-pro 官方不支持视觉
 
 
+def test_dashscope_vision_is_per_model():
+    """同一兼容端点上，只给已验证识图的模型声明 vision。"""
+    qwen = resolve_capabilities("openai-compat", provider="dashscope", model="qwen3.6-flash")
+    deepseek = resolve_capabilities("openai-compat", provider="dashscope", model="deepseek-v4-flash-0731")
+    assert CAP_VISION in qwen
+    assert CAP_VISION not in deepseek
+    assert CAP_VISION in resolve_capabilities(
+        "openai-compat", provider="moonshot", model="kimi-k2.7-code")
+
+
 def test_resolve_model_unknown_is_none():
     assert resolve_model("deepseek", "gpt-4o") is None
     assert resolve_model("nope", "x") is None

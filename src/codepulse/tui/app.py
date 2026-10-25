@@ -78,7 +78,7 @@ from ..hook.loader import load_with_pending as load_hooks_with_pending
 from ..hook.trust import remember_trust as remember_hook_trust, rule_fingerprint as hook_rule_fingerprint
 from ..history_window import INITIAL_HISTORY_RECORDS, HISTORY_PAGE_RECORDS, history_window_start
 from ..preferences import Preferences, load_preferences, save_preferences
-from ..llm import Provider, StreamEnd, ThinkingBlock, new_provider
+from ..llm import Provider, StreamEnd, ThinkingBlock, new_provider, summary_provider_for
 from ..skills import ActiveSkills, load_catalog
 from ..skills.executor import Executor
 from ..subagent import Catalog as SubAgentCatalog
@@ -1049,7 +1049,9 @@ class CodePulseApp(SessionHost, App):
             return
         self.current_provider_index = index
         cfg = self.providers[index]
+        self.provider_config = cfg
         self.provider = new_provider(cfg)
+        self.summary_provider = summary_provider_for(cfg)
         self.memory_extractor = MemoryExtractor(self.provider, self.memory_manager)
         if self.writer is not None:
             self.writer.model, self.writer.provider = self.provider.model, self.provider.name
@@ -1086,7 +1088,7 @@ class CodePulseApp(SessionHost, App):
         shown = display_path(stored, self.cwd)
         # 尾随一个空格：接着打字时路径和后面的正文不会粘在一起（提交前会 strip）。
         input_area.insert_path(shown + " ")
-        log.write(hint_block(f"图片已存为 {shown}，模型可用 read_image 读取"))
+        log.write(hint_block(f"图片已存为 {shown}；当前模型声明视觉能力时可用 read_image 读取"))
         return True
 
     # ── 提交与流式 ────────────────────────────────────────────

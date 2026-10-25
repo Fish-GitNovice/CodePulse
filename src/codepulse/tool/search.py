@@ -3,17 +3,15 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
-import json
 import os
 import re
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 
 from .base import BaseTool, MAX_CONTENT, MAX_RESULTS, Result, schema
-from ..hook.executor import _spawn_protected
+from .search_cache import file_lists
 from ..permission.sandbox import PathSandbox
 
 IGNORED_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".codepulse",
@@ -46,6 +44,15 @@ def iter_files(root: Path):
         return
     if not root.is_dir():
         raise FileNotFoundError(f"搜索路径不存在：{root}")
+    sandbox = PathSandbox(root)
+    for candidate in file_lists.files(root, _iter_files_uncached, ignored=IGNORED_DIRS, limit=MAX_SCAN_FILES):
+        # A cached name is never authority to access a path: links, deletions
+        # and file contents can change even while the listing remains valid.
+        if sandbox.contains(candidate) and candidate.is_file():
+            yield candidate
+
+
+def _iter_files_uncached(root: Path):
     sandbox = PathSandbox(root)
     # Git applies nested ignore files, negations and .git/info/exclude itself.
     # Spooling bounds Python memory and keeps directory traversal out of the UI.
@@ -115,29 +122,18 @@ class Grep(BaseTool):
     parameters = schema(["pattern"], pattern="Python 正则表达式", path="可选文件或目录，默认工作目录", glob="可选文件名过滤，如 **/*.py")
 
     async def _execute(self, args: dict[str, Any]) -> Result:
-        # 正则在独立进程执行，灾难性回溯也能被 Registry 的超时终止。
-        # 走 _spawn_protected：超时取消落在"进程已建、await 未返回"的窗口内时
-        # 同样能回收 worker（bash / skill_tool 已是同样处理）。
-        options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
-        proc = await _spawn_protected(asyncio.create_subprocess_exec(
-            sys.executable, "-m", "codepulse.tool._grep_worker",
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, **options,
-        ))
-        payload = {**args, "path": str(self.path(args.get("path", ".")))}
+        from .search_worker import search_pool
+
+        root = self.path(args.get("path", "."))
         try:
-            stdout, stderr = await proc.communicate(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-        except asyncio.CancelledError:
-            if proc.returncode is None:
-                proc.kill()
-            await proc.wait()
-            raise
-        if proc.returncode:
-            return Result(f"搜索进程失败：{stderr.decode('utf-8', errors='replace')[:1000]}", True, "search_error")
-        return Result(**json.loads(stdout.decode("utf-8")))
+            files = await asyncio.to_thread(lambda: [str(path) for path in iter_files(root)])
+        except Exception as exc:
+            return Result(f"{type(exc).__name__}: {exc}", True, "search_error")
+        payload = {**args, "path": str(self.path(str(root)))}
+        return await search_pool().execute(payload, files)
 
 
-def grep_sync(args: dict[str, Any]) -> Result:
+def grep_sync(args: dict[str, Any], files=None) -> Result:
     """仅由有超时保护的独立进程调用。"""
     try:
         try:
@@ -149,7 +145,14 @@ def grep_sync(args: dict[str, Any]) -> Result:
         root = Path(args["path"])
         results = []
         clipped = False
-        for count, file in enumerate(iter_files(root), 1):
+        if files is None:
+            candidates = iter_files(root)
+        else:
+            sandbox = PathSandbox(root if root.is_dir() else root.parent)
+            candidates = (Path(path) for path in files
+                          if sandbox.contains(path) and Path(path).is_file()
+                          and (root.is_dir() or Path(path) == root))
+        for count, file in enumerate(candidates, 1):
             relative = file.relative_to(root).as_posix() if root.is_dir() else file.name
             if matches(relative, args.get("glob", "**/*")):
                 def read():

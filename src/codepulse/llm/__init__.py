@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import inspect
 import json
+from dataclasses import replace
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, AsyncIterator, Literal, Protocol, Union
 
@@ -64,7 +65,7 @@ class ImageBlock:
 
     media_type: str
     data: str
-    name: str = field(default="图片", compare=False)
+    name: str = "图片"
 
 
 @dataclass
@@ -98,7 +99,8 @@ class Message:
     # Local display metadata, excluded from provider payloads and equality.
     created_at: float | None = field(default=None, compare=False)
     images: list[ImageBlock] = field(default_factory=list)
-    attachment_context: str = field(default="", compare=False)
+    # Attachment text is model input and must participate in history identity.
+    attachment_context: str = ""
     turn_status: str = field(default="", compare=False)
 
 
@@ -304,7 +306,21 @@ def generation_options(cfg: ProviderConfig, *, allow_sampling: bool | None = Non
     params 保留扩展参数；已知无效的采样字段和冲突的思考开关统一规范化。
     """
     from ..reasoning import generation_parameters
-    return generation_parameters(cfg, allow_sampling=allow_sampling)
+    options = generation_parameters(cfg, allow_sampling=allow_sampling)
+    # SDKs merge extra_body after their typed arguments. A stale messages/input
+    # override there could silently replace the image-bearing request even
+    # though the adapter and its integrity check see the correct history.
+    owned = {'model', 'messages', 'input', 'system', 'instructions', 'tools',
+             'stream', 'max_tokens', 'max_output_tokens'}
+    for field_name in owned:
+        options.pop(field_name, None)
+    extra = options.get('extra_body')
+    if isinstance(extra, dict):
+        for field_name in owned:
+            extra.pop(field_name, None)
+        if not extra:
+            options.pop('extra_body')
+    return options
 
 
 class Provider(Protocol):
@@ -349,3 +365,17 @@ def new_provider(cfg: ProviderConfig) -> Provider:
 
         return OpenAICompatProvider(cfg)
     raise ValueError(f"未知协议: {cfg.protocol!r}")
+
+
+def summary_provider_for(cfg: ProviderConfig) -> "Provider | None":
+    """摘要专用 provider：同一连接上换更便宜的模型做压缩摘要。
+
+    压缩摘要是全应用最大的一次单请求（输入可达窗口一半），主模型昂贵时把
+    摘要路由到同端点的廉价模型收益明显。未配置 ``summary_model`` 或与主模型
+    同名时返回 None——调用方沿用主 provider，不额外建连接。除 model 外的
+    配置（端点、密钥、采样、超时）原样继承。
+    """
+    name = str(getattr(cfg, "summary_model", "") or "").strip()
+    if not name or name == cfg.model:
+        return None
+    return new_provider(replace(cfg, model=name))

@@ -143,7 +143,7 @@ class DesktopConversationView:
 
     @staticmethod
     def _context_signature(conversation):
-        return (*history_version(conversation), conversation._anchor_input_tokens, conversation._anchor_chars)
+        return (*history_version(conversation), conversation._anchor_input_tokens, conversation._anchor_units)
 
     def remember_current_state(self, version=None):
         if self._closed:
@@ -197,7 +197,7 @@ class DesktopConversationView:
                 "active_skills", "skills_catalog", "skills_registry", "skill_tools", "skill_executor") if hasattr(w, name)},
             tuple(expanded), signature,
             ring.used if ring is not None and getattr(ring, "conversation_signature", None) == signature else None,
-            (conversation._anchor_input_tokens, conversation._anchor_chars),
+            (conversation._anchor_input_tokens, conversation._anchor_units),
             (w.input.textCursor().position(), w.input.textCursor().anchor()), checkpoint,
             activity_disclosures=tuple(activity_disclosures))
 
@@ -213,7 +213,7 @@ class DesktopConversationView:
                 pass
         if valid:
             w.session_controller.restore_runtime(state.runtime)
-            w.conversation._anchor_input_tokens, w.conversation._anchor_chars = state.token_anchor
+            w.conversation._anchor_input_tokens, w.conversation._anchor_units = state.token_anchor
             if state.checkpoint is not None:
                 history = state.checkpoint[0]()
                 if history is not None:

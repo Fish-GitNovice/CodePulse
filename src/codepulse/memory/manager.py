@@ -68,6 +68,11 @@ class MemoryManager:
     def __init__(self, work_dir: str | Path, user_dir: str | Path | None = None) -> None:
         self.project_dir = Path(work_dir).resolve() / ".codepulse" / "memory"
         self.user_dir = Path(user_dir or Path.home() / ".codepulse" / "memory").resolve()
+        # 索引快照缓存：MEMORY.md 是 system prompt 的组成部分，桌面端每轮都会
+        # 重建 system prompt。文本没变就复用上一份字符串，保证内容不变时
+        # 逐字节一致——prompt cache 的前缀匹配才不会因为重新拼装而打断。
+        self._reminder_cache_key: tuple | None = None
+        self._reminder_cache_text: str = ""
 
     def _scan(self) -> list[MemoryFile]:
         memories = []
@@ -128,8 +133,20 @@ class MemoryManager:
 
     def build_system_reminder(self) -> str:
         with _LOCK:
-            parts = []
+            # 按 mtime 判断 MEMORY.md 是否变化：没变就复用缓存文本。
+            # 索引落在 system prompt 的稳定前缀里，只有内容真变了才值得
+            # 换新文本（那会打断 prompt cache 前缀，代价是整段历史重付）。
+            stats = []
             for scope, directory in (("project", self.project_dir), ("user", self.user_dir)):
+                try:
+                    stats.append((scope, directory, (directory / "MEMORY.md").stat().st_mtime_ns))
+                except OSError:
+                    stats.append((scope, directory, None))
+            key = tuple(stats)
+            if key == self._reminder_cache_key:
+                return self._reminder_cache_text
+            parts = []
+            for scope, directory, _mtime in stats:
                 try:
                     text = (directory / "MEMORY.md").read_text(encoding="utf-8").strip()
                 except (OSError, UnicodeError):
@@ -137,7 +154,9 @@ class MemoryManager:
                 if not text:
                     continue
                 parts.append(f"{scope} memory directory: {directory}\n{text}")
-            return bounded_index("\n\n".join(parts))
+            self._reminder_cache_key = key
+            self._reminder_cache_text = bounded_index("\n\n".join(parts))
+            return self._reminder_cache_text
 
     load_index = build_system_reminder
     buildSystemReminder = build_system_reminder

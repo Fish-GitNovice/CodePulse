@@ -170,6 +170,10 @@ PROVIDERS: dict[str, ProviderPreset] = {
         protocol="openai-compat",
         base_url="https://api.moonshot.cn/v1",
         api_key_env="MOONSHOT_API_KEY",
+        models={
+            # 2026-10-25 实测可正确读取本地截图；未列入的模型不再假设识图能力。
+            "kimi-k2.7-code": ModelPreset(capabilities=frozenset({CAP_VISION})),
+        },
     ),
     "dashscope": ProviderPreset(
         key="dashscope",
@@ -177,6 +181,13 @@ PROVIDERS: dict[str, ProviderPreset] = {
         protocol="openai-compat",
         base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
         api_key_env="DASHSCOPE_API_KEY",
+        models={
+            # 同一端点上的模型识图能力不一致：qwen3.6-flash 实测可用，而
+            # deepseek-v4-flash-0731 会忽略图片并让请求长时间无输出。只给
+            # 已验证的模型声明 vision，其余模型按「未声明」处理，不暴露
+            # read_image。
+            "qwen3.6-flash": ModelPreset(capabilities=frozenset({CAP_VISION})),
+        },
     ),
     "zhipu": ProviderPreset(
         key="zhipu",

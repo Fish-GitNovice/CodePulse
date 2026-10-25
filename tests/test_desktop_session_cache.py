@@ -120,6 +120,8 @@ def test_warm_switch_does_no_archive_read_probe_or_widget_replay(window, monkeyp
 
 
 def test_cached_page_preserves_reader_position_draft_and_attachments(window):
+    from PySide6.QtGui import QColor, QImage
+    from codepulse.desktop_attachments import encode_image
     open_chat(window, "alpha")
     page = window.transcript
     bar = page.verticalScrollBar()
@@ -128,9 +130,14 @@ def test_cached_page_preserves_reader_position_draft_and_attachments(window):
     assert not page.follow_bottom
     window.input.setPlainText("alpha unsent draft")
     window._attached_files["notes.txt"] = "not submitted"
+    image = QImage(32, 24, QImage.Format.Format_RGB32)
+    image.fill(QColor('#417bab'))
+    window._attached_images['draft-image'] = encode_image(image, 'alpha.png')
+    original_image = window._attached_images['draft-image'].data
     open_chat(window, "beta")
     assert window.input.toPlainText() == ""
     assert window._attached_files == {}
+    assert window._attached_images == {}
     window.input.setPlainText("beta unsent draft")
     open_chat(window, "alpha")
     assert window.transcript is page
@@ -138,8 +145,11 @@ def test_cached_page_preserves_reader_position_draft_and_attachments(window):
     assert not page.follow_bottom
     assert window.input.toPlainText() == "alpha unsent draft"
     assert window._attached_files == {"notes.txt": "not submitted"}
+    assert window._attached_images['draft-image'].data == original_image
+    assert window._attached_images['draft-image'].name == 'alpha.png'
     open_chat(window, "beta")
     assert window.input.toPlainText() == "beta unsent draft"
+    assert window._attached_images == {}
 
 
 @pytest.mark.parametrize("modify_active", [False, True])

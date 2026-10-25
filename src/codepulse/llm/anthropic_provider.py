@@ -1,7 +1,9 @@
 """Anthropic 协议适配器：Messages API + 流式 + thinking + 工具事件 + 错误分类。
 
 要点：
-- system 是顶层独立参数，并打上 cache_control（Anthropic prompt cache）；
+- system 是顶层独立参数，只放会话级稳定内容并打上 cache_control（Anthropic prompt
+  cache）；每轮变化的环境上下文追加在最后一条 user 消息尾部、缓存断点之后，
+  它的变化不会打断已缓存的历史前缀；
 - thinking 开启时按模型版本走自适应预算或固定预算；
 - 流里两层分发：外层事件类型 × 内层 block 类型，thinking 累积带签名，
   tool_use 的 JSON 参数分片累积、block 结束时解析；
@@ -83,6 +85,10 @@ def _mark_last_user_tail_for_cache(messages: list[dict]) -> None:
     prompt cache 的断点语义：标记处之前的内容若与前缀完全一致则命中缓存。
     历史只增不改，所以"最后一条 user 消息的尾部"是下一轮仍稳定的前缀。
     字符串 content 需要先转成 block 列表才能挂 cache_control。
+
+    断点必须先打、动态上下文后追加（见 _append_context_tail）：上下文一旦
+    进入断点之前的位置，它每轮的变化就会打断整条"工具 → system → 历史"
+    缓存前缀，让全部历史按缓存写价（1.25x）重付。
     """
     for m in reversed(messages):
         if m.get("role") == "user":
@@ -97,6 +103,38 @@ def _mark_last_user_tail_for_cache(messages: list[dict]) -> None:
                 # tool_result 型 user 消息：只在最后一个 block 上标记
                 content[-1] = {**content[-1], "cache_control": {"type": "ephemeral"}}
             return
+
+
+def _append_context_tail(messages: list[dict], context: str) -> None:
+    """把每轮都会变的运行时上下文（环境快照、模式提醒）追加到最后一条 user 消息尾部。
+
+    这些内容不能放进 system：Anthropic 的缓存前缀顺序是 tools → system →
+    messages，system 里任何变化都会让其后整段消息历史的缓存失效。放进断点
+    之后的 user 消息尾部，上下文变化只影响它自己这几百 token（走全价），
+    已缓存的历史继续按 0.1x 命中。逐轮变化的内容也不落库——改的是序列化
+    产物，不是会话历史。
+    """
+    block = {"type": "text", "text": context}
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            content = m["content"]
+            if isinstance(content, str):
+                m["content"] = [content, block] if content else [block]
+            else:
+                m["content"] = list(content) + [block]
+            return
+    # 历史里没有 user 消息（极端情况）：补一条，保证上下文仍能送达模型。
+    messages.append({"role": "user", "content": [block]})
+
+
+def _fixed_thinking_budget(output_budget: int) -> int:
+    """固定思考预算：给正文留一半，防止思考吃满 max_tokens 后正文被截断。
+
+    此前的预算是 max_tokens - 1：长思考会把输出额度耗光，stop_reason 落在
+    max_tokens 上，协议层按"响应不完整"报错，已生成的部分全部作废。预算是
+    上限而不是目标，模型想少想可以提前收，留出一半正文空间没有质量损失。
+    """
+    return min(max(1024, output_budget // 2), output_budget - 1)
 
 
 def _mark_last_tool_for_cache(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -150,11 +188,13 @@ class AnthropicProvider:
         # 1. 内部消息 → Anthropic 块结构（合并连续 user、保签名）
         messages = build_anthropic_messages(req.messages, include_unsigned_thinking=
                                             self._model.lower().split("/")[-1].startswith("deepseek"))
-        # 2. 最后一条 user 尾部打缓存断点（下一轮前缀不变，可命中缓存）
+        # 2. 先在"最后一条 user 尾部"打缓存断点（下一轮前缀不变，可命中缓存）
         _mark_last_user_tail_for_cache(messages)
-        # Runtime instructions belong in the top-level system blocks, not in a
-        # synthetic user message after each tool result.
+        # Runtime context rides after the cache breakpoint, inside the last
+        # user message — changes to it must not invalidate the cached history.
         context = request_context(req)
+        if context:
+            _append_context_tail(messages, context)
 
         # 请求级覆盖优先（压缩摘要需要比 provider 默认更长的输出预算）。thinking 预算
         # 必须小于 max_tokens，所以下面统一按这个生效值推导，免得覆盖后越界被 API 拒。
@@ -166,7 +206,8 @@ class AnthropicProvider:
         }
         # 采样参数先铺底、结构字段后覆盖：用户 params 能调 temperature，但不能顶掉 messages。
         kwargs = {**self._gen_options, **kwargs}
-        # 3. system：顶层独立参数（与 OpenAI 系"塞 messages 首条"不同）+ 缓存断点
+        # 3. system：顶层独立参数（与 OpenAI 系"塞 messages 首条"不同）+ 缓存断点。
+        #    只放会话级稳定内容；每轮变化的上下文已在消息尾部（见 _append_context_tail）。
         system_blocks = []
         if req.system.stable:
             system_blocks.append({
@@ -174,12 +215,9 @@ class AnthropicProvider:
                 "text": req.system.stable,
                 "cache_control": {"type": "ephemeral"},
             })
-        if context:
-            system_blocks.append({"type": "text", "text": context})
         if system_blocks:
             kwargs["system"] = system_blocks
-        # 4. thinking：新模型使用 adaptive，老模型给固定预算。
-        #    （预算必须 < max_tokens，所以取生效预算 - 1 保底 1024）
+        # 4. thinking：新模型使用 adaptive，老模型给固定预算（正文留一半）。
         if self._thinking:
             if _supports_adaptive_thinking(self._model):
                 kwargs["thinking"] = {"type": "adaptive"}
@@ -188,7 +226,7 @@ class AnthropicProvider:
                     raise LLMError("thinking 需要 max_output_tokens 大于 1024")
                 kwargs["thinking"] = {
                     "type": "enabled",
-                    "budget_tokens": max(output_budget - 1, 1024),
+                    "budget_tokens": _fixed_thinking_budget(output_budget),
                 }
         # 5. 工具 schema：浅拷贝打缓存断点（工具轮次才会用到）
         if req.tools:

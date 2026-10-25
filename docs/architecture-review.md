@@ -135,7 +135,7 @@ fan-in 26，是全仓被依赖最多的模块。这一层可以直接拿去复�
 
 ### D. 抽象泄漏：用私有属性改写代替构造参数
 
-- `desktop_runtime.py:22`：`provider._client = client.with_options(timeout=90.0, max_retries=0)`
+- `desktop_runtime.py`（`DesktopProvider.__init__`）：`provider._client = client.with_options(timeout=600.0, max_retries=0)`
 - `desktop_loop.py:226`：`underlying._max_output_tokens = token_budget`
 - `desktop_runtime.py:28`：`DesktopProvider.__getattr__` 把一切未知属性透传给内层 provider
 

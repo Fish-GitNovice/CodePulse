@@ -215,6 +215,11 @@ def test_unmount_cancels_active_stream_without_writing_removed_widgets(monkeypat
         provider.release.clear()
         async with app.run_test(size=(100, 30)) as pilot:
             if compacting:
+                # keep_start 保护最近窗口：无可压缩旧前缀时 /compact 秒拒、没有
+                # 可取消的任务。补足旧历史让摘要请求真正挂起。
+                for prefix, answer in (("历", "史"), ("记", "录"), ("前", "缀")):
+                    app.conversation.add_user(f"旧话题 " + prefix * 8000)
+                    app.conversation.add_assistant(f"旧回答 " + answer * 8000)
                 app.conversation.add_user("summarize this")
                 await submit(app, pilot, "/compact")
             else:

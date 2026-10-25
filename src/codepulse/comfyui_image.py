@@ -112,6 +112,8 @@ def validate_settings(settings, *, require_ready=False, output_classes=None, max
     if not workflow and not require_ready:
         return
     validate_workflow(workflow)
+    from .comfyui_presets import validate_profile
+    validate_profile(settings, "video" if output_classes is not None else "image")
     bindings = settings.get("bindings", {})
     if not isinstance(bindings, dict) or set(bindings) - {"prompt", "width", "height", "seed"}:
         raise ConfigError("ComfyUI 输入映射只支持提示词、宽度、高度和随机种子。")
@@ -230,10 +232,10 @@ def settings_from_history(address, history, *, media="image"):
             record = candidate
             break
     if record is None:
-        raise ImageGenerationError(f"未找到最近成功生成{label}的记录。请先在 ComfyUI 生成{label}，再连接并自动配置；也可以手动导入 API 工作流。")
+        raise ImageGenerationError(f"未找到最近成功生成{label}的记录。请先在 ComfyUI 生成{label}，再点击连接并保存。")
     prompt = record.get("prompt")
     if not isinstance(prompt, list) or len(prompt) < 3:
-        raise ImageGenerationError("最近生成记录没有保留完整工作流，请手动导入 API 工作流。")
+        raise ImageGenerationError("最近生成记录没有保留完整工作流，请先在 ComfyUI 重新生成，再连接。")
     workflow = prompt[2]
     validate_workflow(workflow)
     outputs = [node_id for node_id, node in workflow.items()
@@ -248,14 +250,14 @@ def settings_from_history(address, history, *, media="image"):
         if len(saved) == 1 and sockets[0] is not None and all(s == sockets[0] for s in sockets):
             outputs = saved
     if len(outputs) != 1:
-        raise ImageGenerationError(f"最近工作流的{label}输出无法唯一确定，请手动导入并选择{label}输出。")
+        raise ImageGenerationError(f"最近工作流的{label}输出无法唯一确定，请在 ComfyUI 保留一个{label}输出并生成后重新连接。")
     output = outputs[0]
     reference(record, output)
     included = _dependencies(workflow, [output])
     workflow = {key: deepcopy(node) for key, node in workflow.items() if key in included}
     if media == "image" and any(node["class_type"] in {"LoadImage", "LoadImageMask", "LoadImageOutput"}
            for node in workflow.values()):
-        raise ImageGenerationError("最近工作流依赖参考图片，请手动导入并确认输入；自动配置用于文生图流程。")
+        raise ImageGenerationError("最近工作流依赖参考图片，自动配置需要文生图流程；请先在 ComfyUI 文生图后重新连接。")
     positive, negative = set(), set()
     for node in workflow.values():
         for key, value in node["inputs"].items():
@@ -272,7 +274,7 @@ def settings_from_history(address, history, *, media="image"):
     if positive or positive_choices:
         choices = positive_choices
     if len(choices) != 1:
-        raise ImageGenerationError("最近工作流的正向提示词无法唯一确定，请手动导入并选择提示词输入。")
+        raise ImageGenerationError("最近工作流的正向提示词无法唯一确定，请在 ComfyUI 使用一个正向提示词输入并生成后重新连接。")
     bindings = {"prompt": choices[0]}
     for kind in ("width", "height", "seed"):
         candidates = binding_choices(workflow, kind)
@@ -328,9 +330,12 @@ def file_reference(ref):
     return {"filename": filename, "subfolder": folder, "type": kind}
 
 
-async def generate(config, prompt, *, size=None):
+async def generate(config, prompt, *, size=None, preset=None, steps=None):
     from .image_generation import MAX_IMAGE_BYTES
-    settings = config.comfyui
+    from .comfyui_presets import apply_preset, generation_parameters
+    settings = apply_preset(config.comfyui, "image", preset=preset, steps=steps)
+    if settings.get("profile"):
+        size = generation_parameters(settings, "image", size=size).get("size", "auto")
     workflow = prepare_workflow(settings, prompt, size or "auto")
     data, _ = await submit_workflow(settings, workflow, _image_reference, MAX_IMAGE_BYTES)
     return data
@@ -345,6 +350,8 @@ async def submit_workflow(settings, workflow, output_reference, maximum, *, medi
             async with httpx.AsyncClient(base_url=settings["base_url"].rstrip("/") + "/",
                                          timeout=min(30, timeout), trust_env=False,
                                          follow_redirects=False) as client:
+                from .comfyui_presets import prepare_memory
+                await prepare_memory(client, settings, media=media)
                 # Never retry submission: the remote GPU may already be working.
                 submitted = await _json(client, "POST", "prompt", json={
                     "prompt": workflow, "client_id": str(uuid.uuid4())})

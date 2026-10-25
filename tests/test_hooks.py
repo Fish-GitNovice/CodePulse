@@ -1261,10 +1261,14 @@ def test_tui_manual_compact_failure_still_pairs_pre_and_post(monkeypatch, tmp_pa
             shell_rule("post", Event.POST_COMPACT, "x"),
         ], executor=executor)
         # 空摘要 → 压缩失败；PreCompact 已经发生，PostCompact 必须照样收尾。
+        # start == 0（无可压缩前缀）时新语义在摘要请求之前就早退，到不了失败
+        # 路径，所以给一段可总结的旧历史让压缩真的走到摘要。
         app = make_app(monkeypatch, tmp_path, TuiProvider(reply=""), engine)
         async with app.run_test(size=(110, 32)) as pilot:
+            for index in range(6):
+                app.conversation.add_user(f"旧输入 {index}：" + "u" * 14000)
+                app.conversation.add_assistant("a" * 14000)
             app.conversation.add_user("继续实现")
-            app.conversation.add_assistant("已经读取文件")
             app.context_runtime.auto_compact.consecutive_failures = 3
             await submit(app, pilot, "/compact")
             await pilot.pause(0.3)

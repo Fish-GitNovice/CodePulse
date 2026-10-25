@@ -113,7 +113,10 @@ def test_recent_tail_keeps_both_minima_and_call_owner():
 def test_bad_summary_preserves_history_and_manual_does_not_trip_fuse(tmp_path, events):
     provider = ScriptProvider([events])
     runtime = new_session_runtime(tmp_path)
-    conv = Conversation([Message("user", "task")])
+    # start == 0（无可压缩前缀）时新语义直接放弃、不发摘要请求；坏摘要要在
+    # 有可压缩前缀的样本上才会发生，所以补一段旧历史。
+    conv = Conversation([Message("user", "task")]
+                        + [Message("user", f"旧输入 {i}：" + "u" * 14000) for i in range(6)])
     before = deepcopy(conv.messages())
     with pytest.raises(ContextCompactionError):
         asyncio.run(ContextManager(provider, runtime).acompact(conv, []))
@@ -160,11 +163,15 @@ def test_summary_ptl_drops_whole_turns_then_twenty_percent(tmp_path):
 def test_ptl_exhaustion_counts_as_one_auto_failure(tmp_path):
     provider = ScriptProvider([[PromptTooLongError("too long")]] * 3)
     runtime = new_session_runtime(tmp_path)
-    conv = Conversation([Message("user", "one"), Message("assistant", "ok"), Message("user", "two")])
+    # 新语义下 keep_start() 会保护最近窗口、start == 0 时直接放弃（不再白跑摘要），
+    # 所以样本必须有可被摘要的前缀：5 个旧轮 + 最近用户轮，start 落在第 6 条。
+    conv = Conversation([Message("user", f"旧输入 {i}：" + "u" * 14000) if i % 2 == 0
+                         else Message("assistant", "a" * 14000)
+                         for i in range(10)] + [Message("user", "two")])
     before = deepcopy(conv.history)
     with pytest.raises(ContextCompactionError):
         asyncio.run(ContextManager(provider, runtime).acompact(conv, [], reason="auto"))
-    assert len(provider.requests) == 2
+    assert len(provider.requests) == 3
     assert conv.history == before
     assert runtime.auto_compact.consecutive_failures == 1
 
@@ -190,7 +197,11 @@ def test_real_reduction_retains_latest_request_and_archives_raw_history(tmp_path
 def test_agent_emergency_retries_only_once(tmp_path, second_failure):
     provider = ScriptProvider([[TextDelta("partial"), PromptTooLongError("too long")], SUMMARY,
                                [PromptTooLongError("again")] if second_failure else [TextDelta("finished"), StreamEnd()]])
-    conv = Conversation([Message("user", "latest request")])
+    # 新语义保护最近用户轮：单条消息的 start == 0 会直接放弃压缩。给一段旧
+    # 历史让 start > 0，摘要只替换旧前缀，最近轮原样保留参与重试。
+    conv = Conversation([Message("user", f"旧输入 {i}：" + "o" * 14000) if i % 2 == 0
+                         else Message("assistant", "a" * 14000)
+                         for i in range(6)] + [Message("user", "latest request")])
     async def run():
         return [event async for event in Agent(provider, new_default_registry(tmp_path)).run(conv)]
     events = asyncio.run(run())
@@ -227,9 +238,10 @@ def test_emergency_guard_checks_size_after_successful_summary(tmp_path, monkeypa
     estimate = agent_module.estimate_request
     monkeypatch.setattr(agent_module, 'estimate_request',
                         lambda request, conversation: estimate(request, conversation) if provider.requests else 0)
-    conv = Conversation()
-    for i in range(5):
-        conv.add_user(f"turn {i}:" + "x" * 70_000)
+    # 新语义下最近用户轮永不被摘要，样本要有可压缩的旧前缀（能装进摘要输入
+    # 预算）+ 巨大的最近窗口（替换后仍然撞安全预算，守卫路径才触发）。
+    conv = Conversation([Message("user", "old " + "o" * 50_000)]
+                        + [Message("user", f"turn {i}:" + "x" * 70_000) for i in range(5)])
     runtime = new_session_runtime(tmp_path)
     runtime.auto_compact.consecutive_failures = 3
     async def run():
@@ -329,7 +341,7 @@ def test_agent_usage_anchor_saved_after_reply(tmp_path):
 
 def test_protocol_defaults_and_command_registry():
     assert resolve_context_window(None, "unknown", "anthropic") == 200_000
-    assert resolve_context_window(None, "unknown", "openai") == 128_000
+    assert resolve_context_window(None, "unknown", "openai") == 200_000
     assert resolve_context_window(100_000, "unknown", "openai") == 100_000
     # 断言真实 registry 索引：别名归一化与"是否接受参数"由它决定，
     # normalize_command 包装层无生产调用者，已删除。
@@ -378,7 +390,10 @@ def test_transient_errors_are_retried_before_counting_a_failure(tmp_path, monkey
 def test_transient_exhaustion_counts_as_exactly_one_failure(tmp_path):
     provider = ScriptProvider([[RateLimitError("429", 0.01)]] * (SUMMARY_MAX_RETRIES + 1))
     runtime = new_session_runtime(tmp_path)
-    conv = Conversation([Message("user", "task")])
+    # start == 0 不再发起摘要请求，限流重试要在有可压缩前缀的样本上验证。
+    conv = Conversation([Message("user", f"旧输入 {i}：" + "u" * 14000) if i % 2 == 0
+                         else Message("assistant", "a" * 14000)
+                         for i in range(10)] + [Message("user", "task")])
     with pytest.raises(ContextCompactionError):
         asyncio.run(ContextManager(provider, runtime).acompact(conv, [], reason="auto"))
     assert len(provider.requests) == SUMMARY_MAX_RETRIES + 1
@@ -401,10 +416,11 @@ def test_truncated_summary_reports_the_real_cause(tmp_path):
 
 
 def test_auto_path_counts_a_refused_compaction_toward_the_fuse(tmp_path):
-    """「压了反而更大」是确定性失败。
+    """无可压缩前缀是确定性失败。
 
-    同样的输入下一轮还会得到同样的结论，不计数就会每轮白跑一次摘要——那是全应用
-    最贵的一次请求——而且永不停止。手动路径仍不计数（由调用方直接看到原因）。
+    同样的输入下一轮还会得到同样的结论。早退已经省掉了白跑的摘要请求（那是
+    全应用最贵的一次请求），但确定性失败仍要计入熔断，否则每个 turn 都会重复
+    一次压缩失败事件且永不停止。手动路径不计数（由调用方直接看到原因）。
     """
     provider = ScriptProvider([SUMMARY] * 4)
     runtime = new_session_runtime(tmp_path)
@@ -416,10 +432,10 @@ def test_auto_path_counts_a_refused_compaction_toward_the_fuse(tmp_path):
         for _ in range(3):
             _, _, changed = await manager.aprepare(conv, [])
             assert not changed
-            assert "不小于原上下文" in manager.last_error
+            assert "没有可压缩" in manager.last_error
 
     asyncio.run(run())
-    assert len(provider.requests) == 3
+    assert len(provider.requests) == 0  # 早退路径连摘要请求都不发。
     assert runtime.auto_compact.tripped()
 
 

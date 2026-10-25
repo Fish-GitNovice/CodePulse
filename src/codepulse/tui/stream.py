@@ -55,6 +55,7 @@ async def consume_stream(app) -> None:
             active_skills=app.active_skills,
             hook_engine=app.hook_engine,
             tool_filter=app.team_tool_filter,
+            summary_provider=getattr(app, "summary_provider", None),
             agent_factory=Agent,
         )
         # 进入 Worktree 后，本轮所有工具调用都以副本目录为工作目录（explicit cwd，

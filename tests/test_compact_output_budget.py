@@ -114,4 +114,6 @@ def test_anthropic_thinking_budget_unchanged_without_an_override():
     captured: dict = {}
     _capture(_anthropic(captured, thinking=True), Request(messages=[Message("user", "hi")]))
     assert captured["max_tokens"] == 4096
-    assert captured["thinking"]["budget_tokens"] == 4095
+    # 固定思考预算给正文留一半：此前 max_tokens - 1 会让长思考吃光输出额度，
+    # 正文被截断、整轮按"响应不完整"作废（见 _fixed_thinking_budget）。
+    assert captured["thinking"]["budget_tokens"] == 2048

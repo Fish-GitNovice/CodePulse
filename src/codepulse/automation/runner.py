@@ -87,7 +87,7 @@ async def execute_agent(home: Path, task_id: str, run_id: str):
     from ..agent import Agent
     from ..config import load_effective
     from ..conversation import Conversation
-    from ..llm import new_provider
+    from ..llm import new_provider, summary_provider_for
     from ..permission import PermissionEngine
     from ..memory.instructions import load_instructions
     from ..prompt import build_system_prompt, render_skills_catalog
@@ -115,6 +115,8 @@ async def execute_agent(home: Path, task_id: str, run_id: str):
         from ..reasoning import with_reasoning_level
         provider_config = selected[0] if selected else config.providers[0]
         provider = new_provider(with_reasoning_level(provider_config, policy.get('reasoning_level', '')))
+        # 摘要路由到同连接的廉价模型（可选）；无人值守长任务里压缩摘要的占比更高。
+        summary_provider = summary_provider_for(provider_config)
         registry = new_default_registry(project)
         active = ActiveSkills()
         catalog = Catalog.load(project)
@@ -133,7 +135,7 @@ async def execute_agent(home: Path, task_id: str, run_id: str):
         agent = Agent(provider, registry, system, cwd=project, active_skills=active,
                       permission_engine=engine, permission_prompt=no_interactive_approval,
                       allowed_tools=allowed, denied_tools=['schedule', 'schedule_list', 'ask_user'],
-                      max_iterations=30)
+                      max_iterations=30, summary_provider=summary_provider)
         conversation = Conversation()
         conversation.add_user('这是用户授权的定时任务。只完成下述目标；无人值守，需要人工确认时说明阻碍，不能扩大授权或创建新的定时任务。\n\n' + spec['prompt'])
         error = None
@@ -144,7 +146,7 @@ async def execute_agent(home: Path, task_id: str, run_id: str):
             if event.outcome:
                 outcome = event.outcome
             if (event.tool and event.tool.result and event.tool.result.is_error
-                    and event.tool.result.code in {'permission_denied', 'rule', 'tool_filtered', 'path_outside_project'}):
+                    and event.tool.result.code in {'permission_denied', 'rule', 'tool_filtered', 'vision_unavailable', 'path_outside_project'}):
                 blocked.append(event.tool.name)
         answers = [message.content for message in conversation.history if message.role == 'assistant' and message.content]
         text = answers[-1] if answers else '任务未产生可交付的文本结果。'

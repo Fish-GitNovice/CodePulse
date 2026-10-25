@@ -40,7 +40,7 @@ flowchart TB
 | 模块 | 角色 | 关键符号 |
 | --- | --- | --- |
 | `desktop_loop.py` | **事件生产者**（运行时组合根，与 GUI 无关） | `TurnRunner._run_turn`、`_run_compact`、`_submit_worker`、`worker_loop`、`_ask_permission`、`_agent_system_prompt` |
-| `desktop_runtime.py` | Provider 包装：空闲超时、附件注入、关闭 | `DesktopProvider`（`MODEL_IDLE_TIMEOUT=75s`） |
+| `desktop_runtime.py` | Provider 包装：首事件/空闲超时、附件注入、关闭 | `DesktopProvider`（`MODEL_FIRST_EVENT_TIMEOUT=300s` / `MODEL_IDLE_TIMEOUT=120s`） |
 | `desktop_glass.py` | **事件消费者**（窗口与渲染编排） | `SilverDesktopApp._drain`、`_render_conversation`、`_start_message`、`_append`、`_show_turn_changes`、`_notice`、`_set_status`、`apply_theme` |
 | `desktop_chat.py` | **组件层**（纯渲染，无业务） | `ChatTranscript`、`ChatMessage`、`ActivityPanel`、`ToolRecord`、`TurnSummaryCard`、`MessageSurface`、`MessageAction` |
 | `desktop_commands.py` | 斜杠命令适配器（复用 `command` 框架） | `new_desktop_registry`、`DesktopCommandUI`、`run_command` |

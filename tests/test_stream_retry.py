@@ -136,8 +136,8 @@ def test_post_tool_stall_recovers_without_re_running_the_tool(tmp_path):
     图像生成这类长任务的结果已经在对话里：重试只是重放模型请求，绝不能
     判死整轮，更不能让工具重跑一遍。"""
     stall = UpstreamError(
-        "模型接口连续 75 秒没有返回数据。本轮已完成的工具结果仍保留在对话中，"
-        "发送新消息即可接着进行；也可以检查中转站状态、稍后再试或切换可用模型。")
+        "模型接口连续 120 秒没有收到可显示事件。本轮已完成的工具结果仍保留在对话中，"
+        "发送新消息即可接着进行；也可以稍后重试或切换可用模型。")
     events, provider = run(tmp_path, [TOOL_ROUND, [stall],
                                       [TextDelta("图片已生成并保存。"), StreamEnd()]])
 

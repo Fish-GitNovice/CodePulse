@@ -34,7 +34,8 @@ import time
 from functools import lru_cache
 from pathlib import Path
 
-FORMAT_VERSION = 3
+# Version 4 replays attachment-only messages using the updated validity rules.
+FORMAT_VERSION = 4
 # 偏移前用于校验「前缀没被原地改写」的字节数。档案是追加式的，读这点尾巴
 # 就能拦住截断和一般的原地改写；再靠数量级更小的成本兜住大档案的缓存校验。
 GUARD_BYTES = 64 * 1024
