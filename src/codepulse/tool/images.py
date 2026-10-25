@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from io import BytesIO
 from typing import Any
+
+from PIL import Image, ImageFile
 
 from ..llm import ImageBlock
 from .base import BaseTool, Result, schema
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_IMAGE_PIXELS = 40_000_000
 
 
 def _media_type(data: bytes) -> str | None:
@@ -29,7 +33,7 @@ class ReadImage(BaseTool):
     read_only = True
     description = (
         "读取本地 PNG、JPEG、WebP 或 GIF 图片并交给视觉模型识别画面、文字、图表。"
-        "相对路径基于当前工作目录；最多 5 MiB。需要所选模型支持图像输入。"
+        "相对路径基于当前工作目录；最多 5 MiB。仅当所选模型声明图像输入（vision）能力时可用。"
     )
     parameters = schema(["path"], path="要读取的图片文件路径")
 
@@ -43,7 +47,40 @@ class ReadImage(BaseTool):
             media_type = _media_type(data)
             if media_type is None:
                 return Result("图片格式不受支持：请使用 PNG、JPEG、WebP 或 GIF", True, "unsupported_image")
-            payload = ImageBlock(media_type, base64.b64encode(data).decode("ascii"))
-            return Result(f"已读取图片 {path.name}（{media_type}，{len(data)} 字节）", image=payload)
+            # A valid magic header does not prove the pixels can be decoded.
+            # Check dimensions before allocating, then decode the first frame.
+            # PIL 严格模式对一部分结构完整、可正常显示的图也会报 broken data
+            # stream（标准最小 PNG 即可复现），所以严格解码失败时用宽松模式复核：
+            # 宽松也解不出像素才是真损坏；能解出就照常发送并注明画面可能不完整，
+            # 由模型决定这张图还能不能用。DecompressionBomb 防护两条路径都生效。
+            truncated = False
+            try:
+                self._decode(data)
+            except Image.DecompressionBombError:
+                return Result("图片尺寸过大（最多 4000 万像素）", True, "size_limit")
+            except (OSError, ValueError):
+                previous = ImageFile.LOAD_TRUNCATED_IMAGES
+                ImageFile.LOAD_TRUNCATED_IMAGES = True
+                try:
+                    try:
+                        self._decode(data)
+                        truncated = True
+                    except Image.DecompressionBombError:
+                        return Result("图片尺寸过大（最多 4000 万像素）", True, "size_limit")
+                    except (OSError, ValueError):
+                        return Result("图片损坏或数据不完整，无法解码画面", True, "invalid_image")
+                finally:
+                    ImageFile.LOAD_TRUNCATED_IMAGES = previous
+            payload = ImageBlock(media_type, base64.b64encode(data).decode("ascii"), path.name)
+            note = "；画面可能不完整（数据流存在缺损，已按宽松模式解码）" if truncated else ""
+            return Result(f"已读取图片 {path.name}（{media_type}，{len(data)} 字节）{note}", image=payload)
 
         return await asyncio.to_thread(read)
+
+    @staticmethod
+    def _decode(data: bytes) -> None:
+        """Decode to verify the pixels are readable; raises on unusable data."""
+        with Image.open(BytesIO(data), formats=['PNG', 'JPEG', 'WEBP', 'GIF']) as image:
+            if image.width * image.height > MAX_IMAGE_PIXELS:
+                raise Image.DecompressionBombError("over custom pixel budget")
+            image.load()

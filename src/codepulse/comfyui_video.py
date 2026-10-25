@@ -293,9 +293,27 @@ def verify_video(data, suffix):
         raise ImageGenerationError("服务返回的视频容器无效或下载不完整，未保存文件。请检查远程输出是否可播放。")
 
 
-async def generate_video(settings, prompt, *, size=None, duration_seconds=None):
+async def generate_video(settings, prompt, *, size=None, duration_seconds=None, preset=None, audio=None, steps=None):
+    from .comfyui_presets import PROFILE, VIDEO_PRESETS, apply_preset, generation_parameters
+    settings = apply_preset(settings, "video", preset=preset, audio=audio, steps=steps)
     validate_settings(settings, require_ready=True)
     duration_seconds = requested_duration(prompt, duration_seconds)
+    bundled = settings.get("profile") == PROFILE
+    if bundled:
+        parameters = generation_parameters(settings, "video", size=size, duration_seconds=duration_seconds)
+        size = parameters.get("size", "auto")
+        duration_seconds = parameters.get("duration_seconds", VIDEO_PRESETS[settings["preset"]][1])
+    if bundled and size and size != "auto":
+        # ResolutionSelector sockets are connected inputs; replace only on this
+        # explicitly selected profile, never guess at custom workflow wiring.
+        from .image_generation import validate_size
+        validate_size(size)
+        width, height = map(int, size.split("x"))
+        if width % 32 or height % 32:
+            raise ConfigError("MiniMax 视频宽高需要为 32 的倍数。")
+        settings = deepcopy(settings)
+        settings["workflow"]["104"]["inputs"].update(width=width, height=height)
+        size = "auto"
     workflow = comfy.prepare_workflow(settings, prompt, size or "auto",
                                       output_classes=OUTPUT_CLASSES, max_timeout=MAX_TIMEOUT)
     fps = apply_duration(workflow, settings["output_node"], duration_seconds) if duration_seconds is not None else None

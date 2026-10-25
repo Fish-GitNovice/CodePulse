@@ -90,7 +90,7 @@ def test_discovery_supports_native_and_vhs_outputs(video_settings, kind, output)
 
 
 def test_video_discovery_without_records_is_actionable():
-    with pytest.raises(ImageGenerationError, match="视频.*API 工作流"):
+    with pytest.raises(ImageGenerationError, match="视频.*连接并保存"):
         comfy.settings_from_history("http://localhost:8188", {}, media="video")
 
 

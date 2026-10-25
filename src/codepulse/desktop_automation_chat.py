@@ -4,19 +4,20 @@ from __future__ import annotations
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QPalette
+from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtGui import QAction, QPalette
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QMenu, QSizePolicy,
+    QFrame, QHBoxLayout, QSizePolicy,
     QVBoxLayout, QWidget,
 )
 
 from .desktop_automation_ui import TaskIcon, button
 from .desktop_chat import ChatTranscript
 from .desktop_model_picker import ModelReasoningSelector
+from .desktop_popup import PopupToggle, popup_open
 from .desktop_typography import text_font
 from .glass import LiquidPanel, PromptEdit, button as chat_button, label
-from .glass.controls import GlassSelector
+from .glass.controls import GlassSelector, GlassSessionPopup
 from .preferences import Preferences
 from . import desktop_theme as theme
 
@@ -73,14 +74,20 @@ class TaskConversation(QWidget):
         self.title.setMinimumWidth(0)
         self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         header.addWidget(self.title, 1)
-        menu = QMenu(self)
+        self._action_popup = None
         self.action_controls = {}
-        menu.addAction('任务设置', edit)
-        menu.addSeparator()
+        settings_action = QAction('任务设置', self)
+        settings_action.triggered.connect(edit)
+        self._menu_actions = [settings_action, None]
         for title, action in [('暂停', 'pause'), ('恢复', 'resume'), ('立即执行', 'run_now'), ('删除', 'delete')]:
-            self.action_controls[action] = menu.addAction(title, lambda key=action: mutate(key))
-        self.more = button('⋯', lambda: menu.popup(self.more.mapToGlobal(self.more.rect().bottomLeft())), 'taskFlat')
+            control = QAction(title, self)
+            control.triggered.connect(lambda _checked=False, key=action: mutate(key))
+            self.action_controls[action] = control
+            self._menu_actions.append(control)
+        self.more = button('⋯', self._show_actions, 'taskFlat')
         self.more.setAccessibleName('任务操作')
+        self.more.popup_toggle = PopupToggle.attach(
+            self.more, lambda: popup_open(self._action_popup), self._dismiss_actions)
         header.addWidget(self.more)
         root.addLayout(header)
         lane = QWidget()
@@ -173,6 +180,32 @@ class TaskConversation(QWidget):
         self.apply_appearance(getattr(host, '_appearance_preferences', None)
                               or getattr(host, 'preferences', None) or Preferences())
         self.sync_ready()
+
+    def _dismiss_actions(self):
+        if popup_open(self._action_popup):
+            self._action_popup.close()
+
+    def _show_actions(self):
+        if popup_open(self._action_popup):
+            self._dismiss_actions()
+            return
+        entries = [({'title': action.text(), 'callback': action.trigger,
+                     'enabled': action.isEnabled()} if action is not None else (None, None))
+                   for action in self._menu_actions]
+        menu = GlassSessionPopup(self, entries, width=210)
+        menu.trigger = self.more
+        self._action_popup = menu
+        for action, row in zip((action for action in self._menu_actions if action is not None), menu.rows):
+            action.enabledChanged.connect(row.setEnabled)
+        corner = self.more.mapToGlobal(QPoint(self.more.width(), self.more.height()))
+        bounds = self.more.screen().availableGeometry()
+        menu.move(max(bounds.left(), min(corner.x()-menu.width(), bounds.right()-menu.width()+1)),
+                  max(bounds.top(), min(corner.y()+5, bounds.bottom()-menu.height()+1)))
+        menu.show()
+
+    def hideEvent(self, event):
+        self._dismiss_actions()
+        super().hideEvent(event)
 
     def apply_appearance(self, preferences, fields=None, *, live=False):
         from . import desktop_typography as typography

@@ -322,7 +322,7 @@ def test_desktop_preserves_explicit_transport_settings(timeout, retries):
     wrapped = DesktopProvider(provider, cfg)
     try:
         assert provider._client.max_retries == (retries if retries is not None else 0)
-        assert provider._client.timeout == (timeout if timeout is not None else 90.)
+        assert provider._client.timeout == (timeout if timeout is not None else 600.)
         assert provider._client._client is original_transport
     finally:
         asyncio.run(wrapped.close())

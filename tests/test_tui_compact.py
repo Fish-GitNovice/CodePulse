@@ -88,7 +88,14 @@ def test_cancel_manual_compact_preserves_history_and_runtime_can_reset(monkeypat
         provider = SummaryProvider(held=True)
         app = make_app(monkeypatch, provider, tmp_path)
         async with app.run_test(size=(110, 32)) as pilot:
-            app.conversation.add_user("原始任务")
+            # keep_start 保护最近窗口：没有可压缩旧前缀时 /compact 秒拒，
+            # 不再产生可取消的压缩任务。补一段足够大的旧历史（CJK 口径下
+            # 每条约 4000+ 单位）让 start > 0，held 摘要挂起后才有压缩中状态。
+            for prefix, answer in (("历", "史"), ("记", "录"), ("前", "缀")):
+                app.conversation.add_user(f"旧话题 " + prefix * 8000)
+                app.conversation.add_assistant(f"旧回答 " + answer * 8000)
+            app.conversation.add_user("当前任务")
+            original = [item.content for item in app.conversation.history]
             app.query_one("#input", InputArea).load_text("/compact")
             await pilot.press("enter")
             await pilot.pause()
@@ -97,7 +104,7 @@ def test_cancel_manual_compact_preserves_history_and_runtime_can_reset(monkeypat
             await pilot.press("escape")
             await pilot.pause()
             assert app.stream_task is None and not app.compacting
-            assert [item.content for item in app.conversation.history] == ["原始任务"]
+            assert [item.content for item in app.conversation.history] == original
             assert "已取消压缩" in app.export_screenshot()
             old = app.context_runtime
             old.recovery.record_file("old", "content")

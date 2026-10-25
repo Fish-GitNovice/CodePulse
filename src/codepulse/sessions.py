@@ -316,7 +316,7 @@ def _valid_message(record: dict) -> Message:
     message = _message_from_dict(record)
     if message.role not in {"user", "assistant"} or not isinstance(message.content, str):
         raise ValueError("invalid message")
-    if not (message.content.strip() or message.images or message.tool_uses or message.tool_results or message.thinking_blocks or message.response_items):
+    if not (message.content.strip() or message.attachment_context or message.images or message.tool_uses or message.tool_results or message.thinking_blocks or message.response_items):
         raise ValueError("empty message")
     return message
 
@@ -654,7 +654,7 @@ def _message_to_dict(m: Message) -> dict:
                 "tool_use_id": tr.tool_use_id,
                 "content": tr.content,
                 "is_error": tr.is_error,
-                **({"image": {"media_type": tr.image.media_type, "data": tr.image.data}} if tr.image else {}),
+                **({"image": {"media_type": tr.image.media_type, "data": tr.image.data, "name": tr.image.name}} if tr.image else {}),
             }
             for tr in m.tool_results
         ],

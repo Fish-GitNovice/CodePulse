@@ -8,6 +8,9 @@ from pathlib import Path
 import time
 from uuid import uuid4
 
+from .llm.errors import LLMError
+from .llm.serialization import image_payload_counts
+
 
 def digest(value):
     encoded = value if isinstance(value, str) else json.dumps(value, sort_keys=True, ensure_ascii=False)
@@ -34,14 +37,23 @@ def effective_generation(kwargs):
 
 
 def record_transport(request, kwargs, protocol):
+    # Match the SDK's final body merge, including any late extra_body override.
+    extra = kwargs.get('extra_body')
+    effective = {**kwargs, **extra} if isinstance(extra, dict) else kwargs
+    inputs = effective.get('input', effective.get('messages', []))
+    images = image_payload_counts(request.messages, inputs)
     recorder = getattr(request, 'audit', None)
     if recorder is not None:
         # Fingerprint the effective payload; never persist prompt or tool contents.
-        inputs = kwargs.get('input', kwargs.get('messages', []))
-        recorder('transport', protocol=protocol, generation=effective_generation(kwargs),
-                 prefix_hash=digest({'system': kwargs.get('system', kwargs.get('instructions', '')),
-                                     'tools': kwargs.get('tools', [])}),
+        recorder('transport', protocol=protocol, generation=effective_generation(effective),
+                 images=images,
+                 prefix_hash=digest({'system': effective.get('system', effective.get('instructions', '')),
+                                     'tools': effective.get('tools', [])}),
                  input_hashes=[digest(item) for item in inputs])
+    # All three adapters call this before issuing their HTTP request. A lost
+    # image must be an explicit local error, not an ordinary text-only answer.
+    if images['missing']:
+        raise LLMError(f"图片未完整传入模型请求（缺少 {images['missing']} 张），本轮已停止发送。")
 
 
 class TurnTrace:
@@ -71,6 +83,8 @@ class TurnTrace:
                    instructions_hash=digest(request.system.stable),
                    environment_hash=digest(request.system.environment), reminder_hash=digest(request.reminder),
                    message_count=len(request.messages),
+                   images={'attached': sum(len(m.images) for m in request.messages if m.role == 'user'),
+                           'tool_results': sum(r.image is not None for m in request.messages for r in m.tool_results)},
                    tools=[{'name': t['name'], 'schema_hash': digest(t.get('input_schema', {})),
                            'definition_hash': digest(t)} for t in request.tools],
                    tool_policy=self.context.get('tool_policy', {}),

@@ -20,11 +20,19 @@ class GenerateImage(BaseTool):
         "按描述生成一张图片并保存为项目内 PNG/JPEG/WebP 文件，返回实际路径和尺寸。"
         "可为前端生成封面、配图或插画，随后在代码中引用返回的本地素材路径。"
         "使用模型设置中的图片生成模型或 ComfyUI 局域网服务，不要求当前聊天模型具备生图或视觉能力。"
+        "启用 MOSS 预设后可传 preset：draft/fast/best/ultra/wide/portrait，默认使用设置中的预设。"
+        "预设仅是默认档位；用户指定尺寸或采样步数时传 size、steps，按用户要求覆盖默认值，不必选最接近的档位。"
         "不会覆盖已有文件；未配置时按错误提示说明，不能假称已生成。"
     )
     parameters = schema(["prompt", "path"], prompt="完整的画面描述，包含主体、风格、构图、用途和需要的文字",
                         path="新图片保存路径，如 public/images/hero.png，必须带 .png/.jpg/.jpeg/.webp 扩展名",
                         size="可选：服务支持的宽x高，如 1536x1024，或 auto；省略时使用生图设置")
+    parameters["properties"]["preset"] = {
+        "type": "string", "enum": ["draft", "fast", "best", "ultra", "wide", "portrait"],
+        "description": "可选的 MOSS 图片预设；仅在设置中启用 MOSS 预设后使用，省略时沿用设置。"}
+    parameters["properties"]["steps"] = {
+        "type": "integer", "minimum": 1, "maximum": 10000,
+        "description": "可选的 MOSS 采样步数，覆盖设置和默认档位；步数越多通常越慢，按用户要求传。"}
 
     def __init__(self, cwd, sandbox=None, *, config_path=None):
         super().__init__(cwd, sandbox)
@@ -45,7 +53,8 @@ class GenerateImage(BaseTool):
                 self.cwd, user_config=self.user_config, fallback=self.fallback_config))
             if not config.configured:
                 return Result("尚未配置模型服务。请在设置 → 模型中添加模型，或在「图片生成方式」中填写 ComfyUI 地址并自动配置；也可以手动导入 API 工作流。", True, "image_generation_not_configured")
-            data = await generate_image(config, args["prompt"], size=args.get("size") or None)
+            options = {key: args[key] for key in ("preset", "steps") if key in args}
+            data = await generate_image(config, args["prompt"], size=args.get("size") or None, **options)
             encoded, width, height = await asyncio.to_thread(encode_image, data, path.suffix.lower())
             # Recheck the sandbox after the network wait and publish a complete
             # file exclusively, so another writer's new asset is never replaced.

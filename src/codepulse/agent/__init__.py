@@ -47,7 +47,9 @@ from ..runtime_policy import MAX_AGENT_ITERATIONS as MAX_ITERATIONS
 
 # 自动执行使用内部轮次护栏；停滞检测和用户中断可提前结束当前任务。
 MAX_UNKNOWN_TOOL_ROUNDS = 3
-MAX_PARALLEL_TOOLS = 4
+# 只读批次并发上限：find/search/read 这类调用互相独立，提高并发直接缩短
+# 搜索密集任务的墙钟时间；写入和命令仍串行，不受此值影响。
+MAX_PARALLEL_TOOLS = 6
 # 限流/网络中断的自动重试：只在"尚未向 TUI 吐出任何事件"时进行，
 # 否则半截文本已经显示给用户，重放会造成内容重复。
 # 次数是**整轮对话**共用的，不是每次请求各 3 次——否则「第 3/3 次」后面
@@ -74,6 +76,9 @@ BUILTIN_TOOL_NAMES = frozenset({
 META_TOOL_NAMES = ("Agent", "TaskList", "TaskGet", "TaskStop", "SendMessage", "TeamCreate", "TeamDelete", "SpawnTeammate", "ListTeams", "TaskCreate", "TaskUpdate", "ask_user")
 # 这些是循环自己写进历史的提示语，取子 Agent 最终文本时要跳过它们。
 _SYNTHETIC_TEXTS = frozenset({MAX_ITERATIONS_NOTICE, UNKNOWN_TOOL_NOTICE, CANCELLED_NOTICE, ERROR_NOTICE, NO_PROGRESS_NOTICE})
+# 工具依赖的模型能力。未声明对应能力时不暴露、也拒绝执行：把本地图片塞进
+# 请求再等上游「看不见」，只会制造几分钟的静默超时和一张昂贵的无效请求。
+_CAPABILITY_TOOLS = {"read_image": "vision"}
 
 
 def max_iterations_notice(limit: int) -> str:
@@ -187,7 +192,7 @@ class _Response:
 class Agent:
     """执行有界 ReAct 循环，并把每个可观察状态转成事件。"""
 
-    def __init__(self, provider: Provider, registry: Registry, system: str | None = None, *, version: str = "", cwd: str | None = None, max_iterations: int = MAX_ITERATIONS, max_unknown_tool_rounds: int = MAX_UNKNOWN_TOOL_ROUNDS, permission_engine: PermissionEngine | None = None, permission_prompt: PermissionPrompt | None = None, context_runtime: SessionRuntime | None = None, on_loop_complete=None, file_history=None, active_skills=None, allowed_tools: list[str] | None = None, hook_engine: HookEngine | None = None, system_prompt: str | None = None, max_turns: int = 0, permission_mode: PermissionMode | None = None, dont_ask: bool = False, approval_upgrader: ApprovalUpgrader | None = None, denied_tools: list[str] | None = None, origin: Origin = "main", notification_fn=None, tool_filter=None, max_parallel_tools: int = MAX_PARALLEL_TOOLS) -> None:
+    def __init__(self, provider: Provider, registry: Registry, system: str | None = None, *, version: str = "", cwd: str | None = None, max_iterations: int = MAX_ITERATIONS, max_unknown_tool_rounds: int = MAX_UNKNOWN_TOOL_ROUNDS, permission_engine: PermissionEngine | None = None, permission_prompt: PermissionPrompt | None = None, context_runtime: SessionRuntime | None = None, on_loop_complete=None, file_history=None, active_skills=None, allowed_tools: list[str] | None = None, hook_engine: HookEngine | None = None, system_prompt: str | None = None, max_turns: int = 0, permission_mode: PermissionMode | None = None, dont_ask: bool = False, approval_upgrader: ApprovalUpgrader | None = None, denied_tools: list[str] | None = None, origin: Origin = "main", notification_fn=None, tool_filter=None, max_parallel_tools: int = MAX_PARALLEL_TOOLS, summary_provider: Provider | None = None) -> None:
         self.provider = provider
         self.registry = registry
         # system_prompt 与既有的 system 同义，供 SubAgent 按角色定义注入系统提示。
@@ -242,12 +247,20 @@ class Agent:
         self.allowed_tools = None if allowed_tools is None else [canonical_tool_name(name) for name in allowed_tools if name]
         # 显式剔除名单：系统工具会绕过白名单，后台子 Agent 靠它拿掉任务元工具。
         self.denied_tools = frozenset(canonical_tool_name(name) for name in (denied_tools or []) if name)
+        # 能力门槛：openai-compat 等端点缺省不声明 vision，此时 read_image 即使
+        # 注册在案也不暴露、不执行。capabilities 缺失（老式第三方 provider）
+        # 视为未知而不是「确定不支持」，保持原有兼容性。
+        capabilities = getattr(provider, "capabilities", None)
+        self.capability_denied_tools = frozenset(
+            name for name, capability in _CAPABILITY_TOOLS.items()
+            if capabilities is not None and capability not in capabilities
+        )
         # Hook 引擎：为 None 时所有 dispatchHook 调用都是空操作，Agent 行为与
         # 未安装 Hook 系统时完全一致（测试与 fork 子 Agent 都走这条路径）。
         self.hook_engine = hook_engine
         runtime = context_runtime or new_session_runtime(self.cwd)
         runtime.hook_engine = hook_engine
-        self.context_manager = ContextManager(provider, runtime)
+        self.context_manager = ContextManager(provider, runtime, summary_provider=summary_provider)
 
     @property
     def is_subagent(self) -> bool:
@@ -435,6 +448,12 @@ class Agent:
         allowed/denied 名单挡住的调用根本进不了 Hook 语义（也不经过权限引擎），
         两个事件都不派发。
         """
+        if call.tool_name in self.capability_denied_tools:
+            return Result(
+                "当前模型未声明图像输入能力，read_image 未执行；请改用支持视觉的模型后重试。",
+                True,
+                "vision_unavailable",
+            )
         if not self._tool_allowed(call.tool_name):
             return Result("该工具不在当前 Agent 的允许工具范围内", True, "tool_filtered")
         tool = self.registry.get(call.tool_name)
@@ -720,6 +739,8 @@ class Agent:
                 if scoped_rules:
                     env_text += '\n\n' + scoped_rules
                 active_block = ''
+                budget_request = None
+                reuse_budget = False
                 if self.active_skills is not None:
                     entries = (self.active_skills.prompt_entries() if hasattr(self.active_skills, 'prompt_entries')
                                else self.active_skills.snapshot())
@@ -765,6 +786,7 @@ class Agent:
                 self._trace.context['tool_policy'] = {
                     'mode': self.permission_engine.mode,
                     'excluded_tools': [{'name': d['name'], 'reason':
+                                        'vision_unavailable' if d['name'] in self.capability_denied_tools else
                                         'denied' if d['name'] in self.denied_tools else
                                         'plan_read_only' if mode is PlanMode.PLAN and not self.registry.is_read_only(d['name']) else
                                         'subagent' if self.is_subagent and d['name'] == 'ask_user' else 'tool_filter'}
@@ -777,6 +799,7 @@ class Agent:
                     budget_request = Request(messages=deduplicate_results([Message('user', active_block)] + messages if active_block else messages), tools=[] if final_round else tool_defs,
                                              system=System(stable=self.system, environment=env_text), reminder=reminder)
                     full_input = estimate_request(budget_request, conv)
+                    reuse_budget = True
                     output_budget = int(getattr(self.provider, '_max_output_tokens', 0) or 0)
                     safety = safety_margin(manager.context_window)
                     input_limit = manager.input_limit(output_budget)
@@ -793,6 +816,9 @@ class Agent:
                                  and full_input >= input_limit)
                     if not auto_compaction_failed and (manager.should_auto_compact(conv, messages) or
                             (proactive and keep_start(messages) > 0)):
+                        # Compaction hooks and history replacement can change
+                        # the projection. Rebuild even if the attempt fails.
+                        reuse_budget = False
                         before = conv.estimate_tokens(messages)
                         compact_started = time.perf_counter()
                         yield Event(compact=CompactEvent("auto", "before", before))
@@ -825,14 +851,18 @@ class Agent:
                     # 收尾轮刻意不带工具。放在组装 Request 之前、压缩之后：压缩要用
                     # 完整工具表生成恢复附件，不能用空表。
                     tool_defs = []
-                request = Request(
-                    messages=deduplicate_results([Message('user', active_block)] + messages if active_block else messages),
-                    tools=tool_defs,
-                    system=System(stable=self.system, environment=env_text),
-                    reminder=reminder,
-                    managed_retries=True,
-                )
-                full_input = estimate_request(request, conv)
+                if reuse_budget:
+                    request = budget_request
+                    request.managed_retries = True
+                else:
+                    request = Request(
+                        messages=deduplicate_results([Message('user', active_block)] + messages if active_block else messages),
+                        tools=tool_defs,
+                        system=System(stable=self.system, environment=env_text),
+                        reminder=reminder,
+                        managed_retries=True,
+                    )
+                    full_input = estimate_request(request, conv)
                 # Reserve the effective output budget too. Test/third-party
                 # providers without a declared budget retain the safety margin.
                 output_budget = int(request.max_output_tokens or getattr(self.provider, '_max_output_tokens', 0) or 0)
@@ -867,7 +897,7 @@ class Agent:
                             active_response = _Response()
                             yield Event(notice=f"{_retry_reason(exc)}，{delay:.0f} 秒后自动重试（第 {retried}/{STREAM_MAX_RETRIES} 次）…", notice_kind="retry")
                             await asyncio.sleep(delay)
-                except PromptTooLongError:
+                except PromptTooLongError as exc:
                     if self.context_manager is None:
                         raise
                     if auto_compaction_failed:
@@ -891,7 +921,13 @@ class Agent:
                         self._trace.write('compaction', reason='emergency', before_tokens=before,
                                           duration_ms=round((time.perf_counter() - compact_started) * 1000, 3))
                     if not compacted:
-                        raise
+                        # 压缩无法腾出空间（如当前用户轮必须完整保留）时，把原始的
+                        # PromptTooLongError 包装成压缩错误：用户看到的应是"为什么
+                        # 救不了、还能做什么"，而不是裸的协议报错。
+                        raise ContextCompactionError(
+                            f"本轮无法通过压缩腾出空间：{self.context_manager.last_error or str(exc)}"
+                            "；原对话已保留，可开始新会话、减少附件或换更大窗口的模型"
+                        ) from exc
                     self._project_rules.reset_exposure()
                     after = conv.estimate_tokens(request.messages)
                     yield Event(compact=CompactEvent("emergency", "after", before, after))
@@ -1043,14 +1079,15 @@ class Agent:
     # ── SubAgent 支持───────────────────────────────────
 
     def _tool_allowed(self, name: str) -> bool:
-        if name in self.denied_tools:
+        if name in self.denied_tools or name in self.capability_denied_tools:
             return False
         return self.allowed_tools is None or name in self.allowed_tools or self.registry.is_system_tool(name)
 
     def _apply_denied(self, tool_defs: list[dict]) -> list[dict]:
-        if not self.denied_tools:
+        denied = self.denied_tools | self.capability_denied_tools
+        if not denied:
             return tool_defs
-        return [item for item in tool_defs if str(item.get("name")) not in self.denied_tools]
+        return [item for item in tool_defs if str(item.get("name")) not in denied]
 
     @staticmethod
     def _is_synthetic(text: str) -> bool:

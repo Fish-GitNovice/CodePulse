@@ -29,13 +29,9 @@ def wait_for(predicate, timeout=5):
     assert predicate()
 
 
-def import_video(page, tmp_path, video_settings):
+def prepare_video(page, video_settings):
     card = page.video_settings
-    card.server.setText(video_settings["base_url"])
-    source = tmp_path / "video-api.json"
-    source.write_text(json.dumps(video_settings["workflow"]), encoding="utf-8")
-    assert card.import_workflow(source)
-    card.bindings["prompt"].setCurrentIndex(card.bindings["prompt"].findData("6.text"))
+    card.set_configuration({"backend": "comfyui", "comfyui": video_settings})
     return card
 
 
@@ -43,8 +39,8 @@ def test_video_settings_save_enable_tool_reopen_without_changing_image(window, t
     window._apply_settings(replace(window.preferences, enabled_tools=("read", "write")))
     dialog, page = open_models_page(window)
     before = read_mapping(page.config_path())
-    card = import_video(page, tmp_path, video_settings)
-    assert card.timeout.maximum() == 3600 and card.backend.isHidden()
+    card = prepare_video(page, video_settings)
+    assert card.configuration()["comfyui"]["timeout"] == 3600 and card.backend.isHidden()
     assert card.save(), card.status.text()
     saved = load_video_config(page.config_path())
     assert saved["workflow"] == video_settings["workflow"]
@@ -60,7 +56,7 @@ def test_video_settings_save_enable_tool_reopen_without_changing_image(window, t
     dialog.reject()
     reopened, new = open_models_page(window)
     assert new.video_settings.workflow == saved["workflow"]
-    assert new.video_settings.output.currentData() == "9"
+    assert new.video_settings.configuration()["comfyui"]["output_node"] == "9"
     reopened.reject()
 
 
@@ -90,7 +86,7 @@ def test_auto_video_discovery_runs_off_gui_thread_and_saves(window, monkeypatch,
 
 def test_concurrent_settings_change_is_not_overwritten(window, tmp_path, video_settings):
     _, page = open_models_page(window)
-    card = import_video(page, tmp_path, video_settings)
+    card = prepare_video(page, video_settings)
     path = page.config_path()
     data = read_mapping(path)
     data["external_change"] = "keep"

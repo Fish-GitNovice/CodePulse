@@ -1217,7 +1217,9 @@ def test_prompt_input_growth_pushes_the_composer_up(window):
     transcript_before = window.transcript.height()
 
     box.setPlainText("\n".join(f"第 {index} 行" for index in range(6)))
-    QApplication.processEvents()
+    # The editor measures once after Qt finishes wrapping; the composer then
+    # consumes that height in its own queued layout pass.
+    QTest.qWait(30)
 
     assert window.compose_group.height() > composer_before
     assert window.transcript.height() < transcript_before

@@ -19,6 +19,8 @@ class GenerateVideo(BaseTool):
         "用户指定秒数时必须传 duration_seconds（如5秒传5），不能只写在提示词里或省略。"
         "工具按工作流帧率调整生成帧数、裁剪模型补齐帧并核验实际时长；未指定才沿用工作流。"
         "分辨率和参考图默认沿用视频工作流。"
+        "启用 MiniMax 预设后可传 preset=draft/fast/best/cinema，audio=auto/on/off；best 默认5秒无音频。"
+        "预设只是默认档位，用户指定尺寸、步数、时长、声音时用 size、steps、duration_seconds、audio 覆盖，不必套用固定档位。"
         "支持 MP4/WebM/MKV；最终扩展名跟随远程实际容器，返回真实本地路径。"
         "不覆盖已有文件；未配置时说明需要配置视频工作流，超时不得盲目重试。"
     )
@@ -28,6 +30,15 @@ class GenerateVideo(BaseTool):
     parameters["properties"]["duration_seconds"] = {
         "type": "integer", "minimum": 1, "maximum": 60,
         "description": "用户指定的视频时长，单位秒；例如用户说5秒必须传5。未指定时省略，沿用工作流。"}
+    parameters["properties"]["preset"] = {
+        "type": "string", "enum": ["draft", "fast", "best", "cinema"],
+        "description": "可选的 MiniMax 视频预设，仅在设置中启用 MiniMax 预设后使用。"}
+    parameters["properties"]["audio"] = {
+        "type": "string", "enum": ["auto", "on", "off"],
+        "description": "MiniMax 预设的音频：auto 跟随预设，on 生成声音，off 不生成声音。"}
+    parameters["properties"]["steps"] = {
+        "type": "integer", "minimum": 1, "maximum": 10000,
+        "description": "可选的 MiniMax 采样步数，覆盖设置和默认档位，按用户要求传；步数越多通常越慢。"}
 
     def __init__(self, cwd, sandbox=None, *, config_path=None):
         super().__init__(cwd, sandbox)
@@ -50,8 +61,9 @@ class GenerateVideo(BaseTool):
             if not settings.get("workflow"):
                 return Result("尚未配置视频工作流。请到设置 → 模型 → 视频生成，沿用 ComfyUI 地址并自动读取最近成功的视频工作流，或导入 API 工作流 JSON。", True, "video_generation_not_configured")
             duration = requested_duration(args["prompt"], args.get("duration_seconds"))
+            options = {key: args[key] for key in ("preset", "audio", "steps") if key in args}
             data, suffix = await generate_video(settings, args["prompt"], size=args.get("size") or None,
-                                                 duration_seconds=duration)
+                                                 duration_seconds=duration, **options)
             # Re-resolve after the network wait, including the actual container suffix.
             path = self.path(str(path.with_suffix(suffix)))
             def publish(operation, history):

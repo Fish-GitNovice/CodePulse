@@ -10,6 +10,7 @@ def render_capabilities(tool_names: Iterable[str], *, model_capabilities: Iterab
         "【本轮能力与工具边界】",
         "以下仅为本轮内部可用性说明，用于判断能做什么、不能做什么，不是给用户的介绍词。用户明确询问能力时才用自然语言概括，且不列举工具名或参数；其他情况下不要主动转述本节内容。",
         "问答、写作、翻译、总结与规划可直接完成；需要事实、文件或外部操作时使用本轮工具。",
+        "用户直接附带的图片通过消息中的图像内容提供，不依赖读图工具。用户询问截图、图中文字或图表时，先依据消息中实际可见的图片回答，不用当前模型名称等运行环境信息替代图中内容。若看不到图片或看不清，应明确说明具体限制，不猜测画面；不要假装读取了本地图片。",
     ]
     groups = (
         ({"read"}, "read 可读取文本及 PDF、Word、Excel 的文字/表格；文档提取有大小与截断限制。"),
@@ -31,11 +32,11 @@ def render_capabilities(tool_names: Iterable[str], *, model_capabilities: Iterab
         lines.append('schedule_list 可查看现有定时任务、下次运行时间和执行结果。')
     if "read_image" in names:
         if model_capabilities is None:
-            lines.append("read_image 已提供；模型是否支持图像输入尚未声明，不能保证可进行视觉识别。")
+            lines.append("read_image 已提供，可读取本地图片；模型是否支持图像输入尚未声明，以实际收到的图像内容或接口错误为准。")
         elif "vision" in model_capabilities:
             lines.append("read_image 已提供，当前模型声明支持图像输入，可读取图片并分析视觉内容。")
         else:
-            lines.append("read_image 已提供，但当前模型未声明图像输入能力；不要声称能识别图片。")
+            lines.append("read_image 已提供，但当前模型未声明图像输入能力；调用可能无法得到视觉结果，不应据此猜测画面或声称已看懂图片。")
     external = sum(name.startswith("mcp__") for name in names)
     if external:
         lines.append(f"本轮提供 {external} 个 MCP 工具，具体能力以对应 schema 和执行结果为准，不从名称猜测账户权限。")

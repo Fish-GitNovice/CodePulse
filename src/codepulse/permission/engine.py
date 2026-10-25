@@ -186,8 +186,12 @@ class PermissionEngine:
         for key in required:
             if not isinstance(args.get(key), str) or (key not in {"content", "new_string"} and not args[key].strip()):
                 return PermissionDecision("deny", f"参数 {key} 必须为有效字符串", "invalid_arguments")
-        optional = {"path", "glob"} if tool == "search" else {"path"} if tool == "find" else {"size", "duration_seconds"} if tool == "generate_video" else {"size"} if tool == "generate_image" else {"timeout", "shell"} if tool == "run" else {"offset", "limit"} if tool == "read" else set()
+        optional = {"path", "glob"} if tool == "search" else {"path"} if tool == "find" else {"size", "duration_seconds", "preset", "audio", "steps"} if tool == "generate_video" else {"size", "preset", "steps"} if tool == "generate_image" else {"timeout", "shell"} if tool == "run" else {"offset", "limit"} if tool == "read" else set()
         for key, item in args.items():
+            if tool in {"generate_image", "generate_video"} and key == "steps":
+                if type(item) is not int or not 1 <= item <= 10000:
+                    return PermissionDecision("deny", "steps 必须是 1–10000 的整数步数", "invalid_arguments")
+                continue
             if tool == "generate_video" and key == "duration_seconds":
                 if isinstance(item, bool) or not isinstance(item, int) or not 1 <= item <= 60:
                     return PermissionDecision("deny", "duration_seconds 必须是 1–60 的整数秒数", "invalid_arguments")

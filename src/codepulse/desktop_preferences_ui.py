@@ -217,7 +217,7 @@ def build_settings(builder):
 
     tool_boxes = {}
     tool_descriptions = {
-        'read': '读取文本及 PDF、Word、Excel 中的文字和表格', 'read_image': '使用支持视觉的模型查看图片内容',
+        'read': '读取文本及 PDF、Word、Excel 中的文字和表格', 'read_image': '仅在模型声明视觉能力时读取本地图片内容',
         'generate_image': '使用图片生成模型或 ComfyUI 服务保存图片素材',
         'generate_video': '使用同一 ComfyUI 连接和独立视频工作流生成视频',
         'find': '按文件名查找文件', 'search': '在文件中搜索文字',

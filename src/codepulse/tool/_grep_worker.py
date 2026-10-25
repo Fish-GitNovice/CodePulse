@@ -5,8 +5,23 @@ from dataclasses import asdict
 
 from .base import truncate
 from .search import grep_sync
+from .search_worker import MAX_PACKET_BYTES
+
+
+def serve():
+    while raw := sys.stdin.buffer.readline(MAX_PACKET_BYTES + 1):
+        if len(raw) > MAX_PACKET_BYTES or not raw.endswith(b'\n'):
+            return
+        payload = json.loads(raw)
+        result = grep_sync(payload['args'], files=payload['files'])
+        result.content = truncate(result.content)
+        sys.stdout.buffer.write(json.dumps(asdict(result), ensure_ascii=False).encode('utf-8') + b'\n')
+        sys.stdout.buffer.flush()
 
 if __name__ == "__main__":
-    result = grep_sync(json.loads(sys.stdin.buffer.read().decode("utf-8")))
-    result.content = truncate(result.content)
-    sys.stdout.buffer.write(json.dumps(asdict(result), ensure_ascii=False).encode("utf-8"))
+    if '--serve' in sys.argv:
+        serve()
+    else:
+        result = grep_sync(json.loads(sys.stdin.buffer.read().decode("utf-8")))
+        result.content = truncate(result.content)
+        sys.stdout.buffer.write(json.dumps(asdict(result), ensure_ascii=False).encode("utf-8"))

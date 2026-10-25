@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import json
+import hashlib
+from collections import Counter
 
 from . import ImageBlock, Message
 
@@ -17,10 +19,62 @@ def _data_url(image: ImageBlock) -> str:
     return f"data:{image.media_type};base64,{image.data}"
 
 
+def image_payload_counts(messages: list[Message], payload: object) -> dict[str, int]:
+    """Compare image occurrences in history and wire content without logging pixels.
+
+    Hashes are transient and compare actual data, so replacing one image with a
+    duplicate of another cannot pass a count-only integrity check. Only content
+    and function-output blocks are inspected, never tool arguments or schemas.
+    """
+    attached = [image for message in messages if message.role == 'user' for image in message.images]
+    tools = [block.image for message in messages for block in message.tool_results if block.image is not None]
+    counts = {'attached': len(attached), 'tool_results': len(tools), 'serialized': 0, 'missing': 0}
+    if not attached and not tools:
+        return counts
+
+    def fingerprint(url: str) -> bytes:
+        return hashlib.sha256(url.encode('utf-8')).digest()
+
+    expected = Counter(fingerprint(_data_url(image)) for image in [*attached, *tools])
+    actual: Counter[bytes] = Counter()
+
+    def visit(value: object) -> None:
+        if isinstance(value, list):
+            for item in value:
+                visit(item)
+        elif isinstance(value, dict):
+            kind = value.get('type')
+            url = None
+            if kind == 'image_url' and isinstance(value.get('image_url'), dict):
+                url = value['image_url'].get('url')
+            elif kind == 'input_image':
+                url = value.get('image_url')
+            elif kind == 'image' and isinstance(value.get('source'), dict):
+                source = value['source']
+                if source.get('type') == 'base64':
+                    url = f"data:{source.get('media_type', '')};base64,{source.get('data', '')}"
+            if isinstance(url, str) and url:
+                actual[fingerprint(url)] += 1
+            visit(value.get('content'))
+            visit(value.get('output'))
+
+    visit(payload)
+    counts['serialized'] = sum(actual.values())
+    counts['missing'] = sum((expected - actual).values())
+    return counts
+
+
 def _user_text(message: Message) -> str:
+    text = message.content
     if message.attachment_context:
-        return message.content + "\n\n用户提供的附加上下文：\n" + message.attachment_context
-    return message.content
+        text += "\n\n用户提供的附加上下文：\n" + message.attachment_context
+    if message.images:
+        # Bind names and order to this user message, rather than making the
+        # model infer the attachment from unrelated files in its workspace.
+        labels = [f"[Image #{index}] " + json.dumps(image.name, ensure_ascii=False)
+                  for index, image in enumerate(message.images, 1)]
+        text += "\n\n本条用户消息附带的图片（按图像块顺序；文件名只用于区分附件，不代表画面内容）：\n" + "\n".join(labels)
+    return text
 
 
 def build_anthropic_messages(messages: list[Message], *, include_unsigned_thinking: bool = False) -> list[dict]:
@@ -77,7 +131,11 @@ def build_anthropic_messages(messages: list[Message], *, include_unsigned_thinki
                     ]
                 content.append({"type": "tool_result", "tool_use_id": tr.tool_use_id, "content": payload, "is_error": tr.is_error})
             if text:
-                content = [{"type": "text", "text": text}] + content
+                content.append({"type": "text", "text": text})
+            content.extend(
+                {"type": "image", "source": {"type": "base64", "media_type": image.media_type, "data": image.data}}
+                for image in m.images
+            )
             result.append({"role": "user", "content": content})
         elif m.images:
             content = ([{"type": "text", "text": text}] if text else []) + [
@@ -191,7 +249,12 @@ def build_chat_completion_messages(messages: list[Message], *, include_reasoning
                             {"type": "image_url", "image_url": {"url": _data_url(tr.image)}},
                         ],
                     })
-            if text:
+            if m.images:
+                content = ([{"type": "text", "text": text}] if text else []) + [
+                    {"type": "image_url", "image_url": {"url": _data_url(image)}} for image in m.images
+                ]
+                result.append({"role": "user", "content": content})
+            elif text:
                 result.append({"role": "user", "content": text})
         else:
             content = text

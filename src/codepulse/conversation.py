@@ -4,8 +4,9 @@ LLM API 是无状态的，"记住上下文"全靠客户端每轮把完整历史�
 所以这个列表是 Agent 的核心状态。序列化到各家协议格式由 llm.serialization
 负责，这里只管追加、读取和 token 估算。
 
-估算用上一轮完整输入、缓存与输出 usage 作锚点，
-之后按新增字符数 ÷ 3.5 估算增量；OpenAI 输入已包含缓存时不重复计入。
+估算用上一轮完整输入、缓存与输出 usage 作锚点，之后按增量内容的
+token 估算单位外推（CJK 字符按每字 1 token、其余按 3.5 字符 1 token，
+见 text_units）；OpenAI 输入已包含缓存时不重复计入。
 锚点对应实际发送的消息副本和已保存的回复，历史替换后重置锚点。
 """
 
@@ -13,12 +14,49 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Callable
 
 from .llm import ImageBlock, Message, ThinkingBlock, ToolResultBlock, ToolUseBlock
+
+# CJK 统一表意文字、扩展 A、日文假名、韩文谚文、CJK 标点与全角符号。
+_CJK_RE = re.compile(r"[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]")
+
+
+def text_units(text: str) -> int:
+    """文本的 token 估算单位：CJK 字符按每字 1 token，其余按 3.5 字符 1 token。
+
+    单一 3.5 字符/token 的口径按英文校准；中文在 qwen / claude 分词下约
+    1~1.5 字/token，统一除以 3.5 会把中文内容低估 2~3 倍——主动压缩因此
+    触发偏晚，更容易走"请求被拒 → 紧急压缩"这条最贵的路径。预算检查的
+    方向性是"高估只提前压缩，低估才撞上下文上限"，所以取偏高的口径。
+    """
+    if not text:
+        return 0
+    cjk = len(_CJK_RE.findall(text))
+    return cjk + (len(text) - cjk) * 2 // 7
+
+
+def _block_units(m: Message) -> int:
+    """按 anthropic / chat-completions 的口径计量：正文 + 工具参数 + 工具结果 + thinking。"""
+    total = text_units(m.content)
+    total += text_units(m.attachment_context)
+    # 视觉模型按图片分辨率计费；沿用每图约 1500 token 的预留（旧口径 5250 字符 ÷ 3.5）。
+    total += len(m.images) * 1_500
+    for tu in m.tool_uses:
+        total += text_units(json.dumps(tu.input, ensure_ascii=False))
+    total += sum(text_units(result.content) + (1_500 if result.image else 0) for result in m.tool_results)
+    total += sum(text_units(block.thinking) + text_units(block.signature) for block in m.thinking_blocks)
+    return total
+
+
+def _message_units(m: Message) -> int:
+    """单条消息的 token 估算单位，取两种协议口径里更大的那个（口径同 _message_chars）。"""
+    items = sum(text_units(json.dumps(item, ensure_ascii=False)) for item in m.response_items)
+    return max(items, _block_units(m))
 
 
 def _block_chars(m: Message) -> int:
@@ -53,12 +91,12 @@ class Conversation:
     history: list[Message] = field(default_factory=list)
     on_append: Callable[[Message], None] | None = field(default=None, repr=False)
     on_replace: Callable[[list[Message]], None] | None = field(default=None, repr=False)
-    # 估算锚点：上一轮 provider 报的 usage 总量 + 当时的字符量。
-    # 只需这两个值：estimate_tokens() 用「锚点 token + 字符增量/3.5」外推。
+    # 估算锚点：上一轮 provider 报的 usage 总量 + 当时的估算单位量。
+    # 只需这两个值：estimate_tokens() 用「锚点 token + 单位增量」外推。
     # （原先还存了 output / cache_read / cache_creation 三个分量，但全仓无读取方，
     #   已删除：留着只会让人以为估算用到了它们。）
     _anchor_input_tokens: int | None = field(default=None, repr=False)
-    _anchor_chars: int = field(default=0, repr=False)
+    _anchor_units: int = field(default=0, repr=False)
     _anchor_overhead_tokens: int = field(default=0, repr=False)
 
     @classmethod
@@ -135,17 +173,17 @@ class Conversation:
         OpenAI 的 prompt_tokens 已含 cached_tokens，两者相加的口径必须对齐。
         """
         self._anchor_input_tokens = input_tokens + output_tokens + (0 if input_includes_cache else cache_read + cache_creation)
-        self._anchor_chars = sum(_message_chars(m) for m in (self.history if messages is None else messages))
+        self._anchor_units = sum(_message_units(m) for m in (self.history if messages is None else messages))
         self._anchor_overhead_tokens = request_overhead_tokens
 
     def estimate_tokens(self, messages: list[Message] | None = None, *, overhead_tokens: int | None = None) -> int:
-        """按真实 usage 锚点和字符变化估算当前请求的上下文量。"""
-        chars = sum(_message_chars(m) for m in (self.history if messages is None else messages))
+        """按真实 usage 锚点和估算单位变化推算当前请求的上下文量。"""
+        units = sum(_message_units(m) for m in (self.history if messages is None else messages))
         if self._anchor_input_tokens is None:
-            estimate = int(chars / 3.5)
+            estimate = units
             previous_overhead = 0
         else:
-            estimate = self._anchor_input_tokens + int((chars - self._anchor_chars) / 3.5)
+            estimate = self._anchor_input_tokens + (units - self._anchor_units)
             previous_overhead = self._anchor_overhead_tokens
         if overhead_tokens is not None:
             estimate += overhead_tokens - previous_overhead
@@ -163,5 +201,5 @@ class Conversation:
         self._notify(self.on_replace, messages)
         self.history = deepcopy(messages)
         self._anchor_input_tokens = None
-        self._anchor_chars = 0
+        self._anchor_units = 0
         self._anchor_overhead_tokens = 0

@@ -25,3 +25,6 @@ SUMMARY_MIN_OUTPUT = 1024
 CHARS_PER_TOKEN = 3.5
 PREVIEW_BYTE_LIMIT = 2_048
 PREVIEW_LINE_LIMIT = 20
+# 摘要输入里单条工具数据（tool_use 参数 / tool_result）的字符截断线。
+# 摘要要的是"做过什么、得到什么"，不是每个字节；完整原文在压缩归档里。
+SUMMARY_TOOL_SNIPPET_CHARS = 2_000

@@ -119,11 +119,11 @@ def wait_discovery(card):
 def test_settings_need_only_address_and_automatically_save(qapp, window, workflow, monkeypatch):
     dialog, page = open_models_page(window)
     card = page.comfyui_settings
-    assert card.advanced.isHidden()
     async def discover(address):
         return comfy.settings_from_history(address, history(workflow))
     monkeypatch.setattr(desktop_comfyui, "discover_settings", discover)
     card.backend.setCurrentIndex(card.backend.findData("comfyui"))
+    assert card.save_button.isHidden()
     card.server.setText("http://192.168.1.50:8188")
     card.auto_configure()
     wait_discovery(card)
@@ -132,13 +132,13 @@ def test_settings_need_only_address_and_automatically_save(qapp, window, workflo
     saved = load_image_config(page.config_path())
     assert saved.backend == "comfyui" and saved.configured
     assert saved.comfyui["bindings"]["prompt"] == "6.text"
-    assert card.advanced.isHidden() and not page.providers_changed()
+    assert card.save_button.isHidden() and not page.providers_changed()
     dialog.reject()
     _, reopened = open_models_page(window)
     assert reopened.comfyui_settings.workflow == saved.comfyui["workflow"]
 
 
-def test_failed_discovery_preserves_working_config_and_draft(qapp, window, workflow, monkeypatch):
+def test_failed_reconnect_preserves_working_config_and_draft(qapp, window, workflow, monkeypatch):
     _, page = open_models_page(window)
     card = page.comfyui_settings
     settings = comfy.settings_from_history("http://localhost:8188", history(workflow))
@@ -147,11 +147,40 @@ def test_failed_discovery_preserves_working_config_and_draft(qapp, window, workf
     before = page.config_path().read_bytes(), deepcopy(card.workflow)
     async def discover(address):
         raise ImageGenerationError("未找到最近成功出图的记录")
-    monkeypatch.setattr(desktop_comfyui, "discover_settings", discover)
+    monkeypatch.setattr(desktop_comfyui, "probe", discover)
     card.auto_configure()
     wait_discovery(card)
     assert "未找到" in card.status.text()
     assert (page.config_path().read_bytes(), card.workflow) == before
+
+
+@pytest.mark.parametrize("media", ["image", "video"])
+def test_reconnect_preserves_profile_defaults_without_reading_history(qapp, window, monkeypatch, media):
+    from codepulse.comfyui_presets import profile_settings
+    from codepulse.comfyui_video import load_video_config
+    from PySide6.QtCore import Qt
+    _, page = open_models_page(window)
+    card = page.video_settings if media == "video" else page.comfyui_settings
+    settings = profile_settings(media)
+    settings["parameters"] = {"size": "1280x768", "steps": 23}
+    if media == "video":
+        settings["parameters"].update(duration_seconds=8, audio="on")
+    card.set_configuration({"backend": "comfyui", "comfyui": settings})
+    calls = []
+    async def check(address):
+        calls.append(address)
+        return "已连接 ComfyUI"
+    async def no_discovery(*args, **kwargs):
+        pytest.fail("A reconnect must retain the saved workflow instead of reading shared history")
+    monkeypatch.setattr(desktop_comfyui, "probe", check)
+    monkeypatch.setattr(desktop_comfyui, "discover_settings", no_discovery)
+    QTest.keyClick(card.server, Qt.Key.Key_Return)
+    card.auto_configure()  # Duplicate clicks must not start another request.
+    wait_discovery(card)
+    assert calls == [settings["base_url"]]
+    saved = load_video_config(page._video_path) if media == "video" else load_image_config(page.config_path()).comfyui
+    assert saved == settings
+    assert "自动保存" in card.status.text()
 
 
 def test_editing_address_during_discovery_discards_stale_result(qapp, window, workflow, monkeypatch):

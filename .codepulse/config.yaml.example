@@ -63,6 +63,8 @@ providers:
   #
   #   能力名：tool_use / vision / thinking / prompt_cache / json_mode / streaming
   #   （vision 也接受 Continue 风格的别名 image_input）
+  #   未声明 vision 时不提供 read_image（本地图片读取），避免把图片发给
+  #   上游后长时间无输出；已确认支持识图的模型可在目录预设或这里显式声明。
   #
   #   自动压缩在窗口减去 33000 tokens 时触发；小窗口提前到窗口的一半。
 

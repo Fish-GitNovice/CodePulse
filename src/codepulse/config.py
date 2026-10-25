@@ -56,6 +56,10 @@ class ProviderConfig:
     thinking: bool | None = None                # None 使用模型默认；True 开启；False 明确关闭
     max_output_tokens: int = 4096               # 单轮生成预算
     context_window: int | None = None           # 显式上下文窗口；None 走 validator 探测
+    # 压缩摘要专用模型（同连接上的廉价模型名）；空串沿用主模型。
+    # 摘要是全应用最大的一次单请求（输入可达窗口一半），主模型昂贵时路由到
+    # 同端点的廉价模型收益明显。除 model 外的配置（端点、密钥、采样）原样继承。
+    summary_model: str = ""
 
     # ── 模型配置 v2：以下字段全部可选，旧配置逐字不改也照常工作 ──
     # 目录预设 key（YAML 里写 `use: deepseek`）；空串表示"完全自定义"，不查目录。
@@ -407,6 +411,8 @@ def provider_mapping(cfg: ProviderConfig) -> dict[str, Any]:
         data["connection_id"] = cfg.connection_id
     if cfg.display_name:
         data["display_name"] = cfg.display_name
+    if cfg.summary_model:
+        data["summary_model"] = cfg.summary_model
     if cfg.thinking is not None:
         data["thinking"] = cfg.thinking
     derived_output = model_preset.max_output_tokens if model_preset is not None else None
@@ -707,6 +713,7 @@ def _config_from_mapping(data) -> Config:
                 capabilities_explicit=raw_capabilities is not None,
                 connection_id=str(item.get("connection_id", "") or "").strip(),
                 display_name=str(item.get("display_name", "") or "").strip(),
+                summary_model=str(item.get("summary_model", "") or "").strip(),
                 strict_tools=strict_tools,
                 purpose=purpose,
             )

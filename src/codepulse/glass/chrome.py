@@ -77,13 +77,13 @@ class PromptEdit(ChatPlainTextEdit):
         self._history_index = None
         self._history_draft = ""
         self._height = self.BASE_HEIGHT
-        # `setFixedHeight` 在 min/max 两次赋值之间会触发 Qt 的同步重排，重入的
-        # resizeEvent 再调 `sync_height` 时，外层调用的 maximumHeight 尚未写到
-        # 新值；递归展开后最终留下 max < min 的矛盾约束（实测 min=263/max=123），
-        # 布局会据此把输入框排进工具栏里、文字盖住模型按钮。重入只记账，等
-        # 本拍算完再补一轮。
-        self._height_syncing = False
-        self._height_sync_dirty = False
+        # Text changes and IME preedit can invalidate block layouts several
+        # times in one input event. Measure once after Qt has settled them;
+        # changing geometry inside those notifications makes the composer jump.
+        self._height_timer = QTimer(self)
+        self._height_timer.setSingleShot(True)
+        self._height_timer.setInterval(0)
+        self._height_timer.timeout.connect(self._update_height)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.setFixedHeight(self._height)
@@ -94,14 +94,21 @@ class PromptEdit(ChatPlainTextEdit):
         QApplication.instance().installEventFilter(self)
 
     # ── 随内容长高 ────────────────────────────────────────────
-    def _visual_line_count(self):
+    def _visual_line_count(self, limit=None):
         """视觉行数——自动换行折出来的行也算，光数逻辑行会漏。"""
         count = 0
-        block = self.document().firstBlock()
+        document = self.document()
+        document_layout = document.documentLayout()
+        block = document.firstBlock()
         while block.isValid():
+            # QPlainTextDocumentLayout lays out blocks lazily. An invalidated
+            # wrapped paragraph reports zero lines until laid out again; using
+            # that as one line temporarily shrinks the editor while typing.
+            document_layout.ensureBlockLayout(block)
             layout = block.layout()
-            # 文档还没排过版时 layout 为 None，先按一行算，随后会再算一次。
             count += (layout.lineCount() if layout is not None else 0) or 1
+            if limit is not None and count >= limit:
+                break
             block = block.next()
         return max(1, count)
 
@@ -114,33 +121,30 @@ class PromptEdit(ChatPlainTextEdit):
         return grown if room <= 0 else max(self.BASE_HEIGHT, min(grown, room))
 
     def target_height(self):
-        pitch = self.fontMetrics().height()
-        wanted = self.BASE_HEIGHT + max(0, self._visual_line_count() - 1) * pitch
-        return max(self.BASE_HEIGHT, min(wanted, self._max_height()))
+        pitch = max(1, self.fontMetrics().height())
+        maximum = self._max_height()
+        limit = 1 + math.ceil((maximum - self.BASE_HEIGHT) / pitch)
+        wanted = self.BASE_HEIGHT + max(0, self._visual_line_count(limit) - 1) * pitch
+        return max(self.BASE_HEIGHT, min(wanted, maximum))
 
     def sync_height(self, *_):
-        if self._height_syncing:
-            self._height_sync_dirty = True
-            return
-        self._height_syncing = True
-        try:
-            wanted = self.target_height()
-            if wanted == self._height:
-                return
+        if not self._height_timer.isActive():
+            self._height_timer.start()
+
+    def _update_height(self):
+        wanted = self.target_height()
+        if wanted != self._height:
             self._height = wanted
             self.setFixedHeight(wanted)
             self.heightChanged.emit()
-        finally:
-            self._height_syncing = False
-        if self._height_sync_dirty:
-            self._height_sync_dirty = False
-            # 补算延到事件循环下一拍：那时同步重排已结束，折行数也稳定。
-            QTimer.singleShot(0, self, self.sync_height)
 
     def resizeEvent(self, event):
         # 宽度变了，自动换行的折行数就变了，高度要跟着重算。
         super().resizeEvent(event)
-        self.sync_height()
+        if event.size().width() != event.oldSize().width():
+            self.sync_height()
+        if event.size().height() != event.oldSize().height() and self.hasFocus():
+            self.ensureCursorVisible()
 
     def set_attachment_drop_surface(self, surface):
         """Let the entire composer, including its margins and toolbar, receive files."""
@@ -243,6 +247,9 @@ class PromptEdit(ChatPlainTextEdit):
         self._sync_placeholder()
 
     def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Resize and watched is self.window():
+            # The window-height cap can change without a change in text width.
+            self.sync_height()
         if (watched is self._attachment_drop_surface and event.type() in {
                 QEvent.Type.DragEnter, QEvent.Type.DragMove,
                 QEvent.Type.DragLeave, QEvent.Type.Drop}):

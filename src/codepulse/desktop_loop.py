@@ -43,7 +43,7 @@ from .compact.manager import CompactEvent
 from .desktop_mcp import DesktopMCP
 from .desktop_runtime import DesktopProvider
 from .desktop_tools import BUILTIN_TOOLS
-from .llm import new_provider
+from .llm import new_provider, summary_provider_for
 from .permission import PermissionEngine
 from .sessions import save_session
 from .tool import new_default_registry, with_cwd
@@ -189,6 +189,7 @@ class TurnRunner:
 
         async def work():
             provider = None
+            summary_provider = None
             mcp = None
             leases = []
             spare_client = None
@@ -282,6 +283,12 @@ class TurnRunner:
                         spare_client = None
                 provider = DesktopProvider(raw_provider, provider_cfg,
                                            attachment_context=getattr(self, "_turn_attachment_context", ""))
+                # 摘要专用模型（可选）：压缩摘要是最大的单请求，路由到同连接的
+                # 廉价模型。对象本回合构造、本回合关闭，不参与连接池——摘要
+                # 一轮至多一次，常驻池化收益抵不过生命周期复杂度。
+                summary_raw = summary_provider_for(provider_cfg)
+                if summary_raw is not None:
+                    summary_provider = DesktopProvider(summary_raw, provider_cfg)
                 spare_client = None
                 startup['provider_prepare_ms'] = round((time.perf_counter() - provider_started) * 1000, 3)
                 # 能力模式的底层生效：按档位改写单轮 token 预算（硬约束）。快速档压到
@@ -320,7 +327,8 @@ class TurnRunner:
                                    max_iterations=getattr(self, "max_iterations", MAX_ITERATIONS),
                                    active_skills=getattr(self, "active_skills", None),
                                    hook_engine=getattr(self, "hook_engine", None),
-                                   tool_filter=getattr(self, "team_tool_filter", None), **options)
+                                   tool_filter=getattr(self, "team_tool_filter", None),
+                                   summary_provider=summary_provider, **options)
                 self.agent.turn_id = getattr(controller, 'turn_id', '')
                 self.agent.trace_context = {'mcp_connections': {
                     **{name: 'connected' for name in mcp.manager.clients},
@@ -364,6 +372,11 @@ class TurnRunner:
                 except Exception:
                     pass
                 try:
+                    if summary_provider is not None:
+                        await summary_provider.close()
+                except Exception:
+                    pass
+                try:
                     if controller is not None:
                         controller.save(model=provider_cfg.model, provider=provider_cfg.name)
                     else:
@@ -385,6 +398,7 @@ class TurnRunner:
         messages = events.bind_events(self.messages, controller.identity if controller is not None else None)
         async def work():
             provider = None
+            summary_provider = None
             try:
                 runtime = getattr(self, "context_runtime", None)
                 if runtime is None:
@@ -395,7 +409,10 @@ class TurnRunner:
                     return
                 registry = new_default_registry(self.project)
                 provider = DesktopProvider(new_provider(provider_cfg), provider_cfg)
-                manager = ContextManager(provider, runtime)
+                summary_raw = summary_provider_for(provider_cfg)
+                if summary_raw is not None:
+                    summary_provider = DesktopProvider(summary_raw, provider_cfg)
+                manager = ContextManager(provider, runtime, summary_provider=summary_provider)
                 before = self.conversation.estimate_tokens()
                 messages.put(events.ModelEvent(Event(compact=CompactEvent("manual", "before", before))))
                 replaced = await manager.acompact(self.conversation, registry.definitions(), reason="manual")
@@ -413,6 +430,11 @@ class TurnRunner:
                 if provider is not None:
                     try:
                         await provider.close()
+                    except Exception:
+                        pass
+                if summary_provider is not None:
+                    try:
+                        await summary_provider.close()
                     except Exception:
                         pass
                 if self.session_id is not None:

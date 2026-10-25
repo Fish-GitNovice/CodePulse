@@ -5,24 +5,28 @@ from __future__ import annotations
 import json
 import math
 
-from ..conversation import _message_chars
+from ..conversation import _message_chars, _message_units, text_units
 from ..llm import Message, Request, request_context
-from .const import CHARS_PER_TOKEN
 
 
 def message_chars(message: Message) -> int:
     return _message_chars(message)
 
 
+def message_units(message: Message) -> int:
+    """单条消息的 token 估算单位（CJK 感知口径，见 conversation.text_units）。"""
+    return _message_units(message)
+
+
 def estimate_messages(messages: list[Message]) -> int:
-    return int(sum(message_chars(item) for item in messages) / CHARS_PER_TOKEN)
+    return sum(message_units(item) for item in messages)
 
 
 def request_overhead(request: Request) -> int:
     """Conservative extra input estimate; provider usage remains the anchor.
 
     UTF-8 bytes / 3 deliberately reserves more room for non-ASCII instructions
-    than the history's character heuristic. This is not an exact tokenizer.
+    than the history's unit heuristic. This is not an exact tokenizer.
     """
     parts = [request.system.stable, request_context(request)]
     if request.tools:

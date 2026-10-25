@@ -71,7 +71,7 @@
 | 文件 | 职责 |
 | --- | --- |
 | `desktop_loop.py` `TurnRunner` | worker 线程 + 共享事件循环（`worker_loop()`）。`_run_turn()` 构造 provider / 权限 / MCP / Agent，然后 `async for event in controller.run(agent): messages.put(ModelEvent(event))`；`Finished` 收尾并保存会话 |
-| `desktop_runtime.py` `DesktopProvider` | 包一层 provider：**75 秒静默超时**（`MODEL_IDLE_TIMEOUT = 75.0`，连续 75s 无事件即报错收尾）；OpenAI 系客户端改写为 `timeout=90, max_retries=0`（重试统一交给 Agent 层，避免 SDK 静默重试让界面卡在"思考"）；附件上下文注入 |
+| `desktop_runtime.py` `DesktopProvider` | 包一层 provider：**首事件 300 秒 / 后续空闲 120 秒看门狗**（`MODEL_FIRST_EVENT_TIMEOUT = 300.0`、`MODEL_IDLE_TIMEOUT = 120.0`；首包覆盖建连、图片上传与排队，之后连续无事件即报错收尾）；OpenAI 系客户端默认改写为 `timeout=600, max_retries=0`（HTTP 只做兜底，重试统一交给 Agent 层，避免 SDK 静默重试让界面卡在"思考"）；附件上下文注入 |
 | `desktop_events.py` | 跨线程事件的唯一通道。`EventQueue` / `EventScope`（project + session + generation + turn 四元组，过期事件直接丢）；消息类型：`ModelEvent` / `Stage` / `PermissionNeeded` / `Finished` / `Failure` / `Cancelled` / `CommandOutput` / `Usage` … |
 | `session/controller.py` | 两端共用：`SessionController.run()` 产流（同时驱动落盘）、`prepare_turn()` 生成 `turn_id`、取消与保存 |
 | `desktop_conversations.py` `_drain()` | GUI 线程的**事件泵**：每 40ms 把队列抽干（`while get_nowait`），按类型分发到 `w._append` / `transcript.reasoning` / `transcript.tool_event` / `stream.finish` 等；整段 drain 期间 `transcript._stream_batch = True`（抑制逐条 flush，交给帧合并） |
@@ -169,8 +169,9 @@
 | 打字机步长 | `backlog/8`，至少 1 字 | `render/typewriter.py` | 无固定每字延迟 |
 | 回复收尾 settle | 250ms | `desktop_stream.py`（`finish_timer`） | 积压播完后的静置，再进 idle |
 | 合成"等待模型响应" | 600ms | `desktop_stream.py`（`requesting`） | 只有 preparing 且无任何 delta 时补一档 phase |
-| SDK 静默超时 | 75s | `desktop_runtime.py`（`MODEL_IDLE_TIMEOUT`） | 连续 75s 无事件 → 报错收尾 |
-| OpenAI 系 HTTP 超时 | 90s / 重试 0 | `desktop_runtime.py` | 重试统一走 Agent 层 |
+| 首事件看门狗 | 300s | `desktop_runtime.py`（`MODEL_FIRST_EVENT_TIMEOUT`） | 含建连、图片上传与排队；超过即报错收尾 |
+| 后续空闲看门狗 | 120s | `desktop_runtime.py`（`MODEL_IDLE_TIMEOUT`） | 已收到可显示事件后，连续 120s 无事件 → 报错收尾 |
+| OpenAI 系 HTTP 超时 | 600s / 重试 0 | `desktop_runtime.py` | HTTP 只做兜底；重试统一走 Agent 层 |
 | Agent 自动重试 | 3 次，退避 2^n ≤30s | `agent/__init__.py` | 只在未吐事件前重试 |
 | 工具轮上限 | 25（+1 收尾轮） | `agent/__init__.py` | 可在设置调整 |
 | ThinkingLabel 重绘 | 16ms / 1.8s 循环 | `desktop_thinking.py` | paint-only |
@@ -191,8 +192,8 @@
 3. **代码块延迟高亮**：围栏期间等宽纯文本 + 「输入中」，闭合后才着色。成熟 agent 常边流边高亮。
 4. **节拍叠加**：40ms 泵 + 10ms 合并 + 60Hz 帧，正常但不是"每个 token 立即画"；
    首字路径固定有 ≥40ms 的相位差。可考虑 drain 缩到 16ms 或让流式事件直推渲染器。
-5. **75s 静默直接报错**：慢模型（长思考、首 token 慢、中转站排队）会被判超时结束等待，
-   成熟 agent 通常一直等或只提示不结束。
+5. **长静默直接报错**：首事件 300s、后续空闲 120s 仍会结束等待（成熟 agent 通常一直等或只提示不结束）；
+   首包已覆盖图片上传与排队，真正长时间无输出的流仍按失败收尾并交给 Agent 重试。
 6. **工具/状态是离散跳变**：pending → in_progress → completed 各一次 flush，无过渡动画。
 7. **无流式光标/尾部指示**（此前按需求移除过）：缺少"仍在生成"的持续视觉线索。
 8. **工具块会让帧**：`flush()` 里当工具块前有未播完的正文时，本帧跳过工具渲染（`break`）——

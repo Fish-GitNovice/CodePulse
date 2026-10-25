@@ -224,13 +224,22 @@ async def test_dynamic_context_is_instruction_and_preserves_real_history(protoco
     assert history == before
     inputs = "input" if protocol == "openai" else "messages"
     if protocol == "anthropic":
-        assert payloads[0]['system'][0] == payloads[1]['system'][0]
-        assert payloads[0][inputs] == payloads[1][inputs]
-        assert "git changed" in payloads[1]['system'][-1]['text']
-        assert "plan" in payloads[1]['system'][-1]['text']
+        # 动态上下文（env + reminder）在缓存断点之后的 user 消息尾部：
+        # system 只含稳定规则且跨请求逐字节一致，除最后一条 user 的动态尾部块外
+        # 消息载荷也逐字节一致——env 变化不再打断"tools → system → 历史"缓存前缀。
+        assert payloads[0]['system'] == payloads[1]['system']
+        assert "git changed" not in str(payloads[1]['system'])
+        assert "plan" not in str(payloads[1]['system'])
         assert len(payloads[1][inputs]) == len(history)
+        for first, second in zip(payloads[0][inputs], payloads[1][inputs]):
+            if first is payloads[0][inputs][-1]:
+                continue
+            assert first == second
+        blocks = payloads[1][inputs][-1]['content']
+        assert blocks[-1] == {'type': 'text', 'text': 'git changed\n\nplan'}
+        assert blocks[-2].get('cache_control') == {'type': 'ephemeral'}  # 断点在动态块之前
         if after_tool:
-            assert payloads[1][inputs][-1]['content'][0]['type'] == 'tool_result'
+            assert blocks[0]['type'] == 'tool_result'
         return
     if protocol == "openai":
         assert payloads[0]['instructions'] == payloads[1]['instructions']

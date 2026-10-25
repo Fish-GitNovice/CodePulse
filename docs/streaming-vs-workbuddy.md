@@ -16,7 +16,7 @@
 | 2 | Markdown 尾段 | 冻结已完成段落，尾段**纯文本**（`**`、`-` 原样可见） | 每个块**全量 parse**，永远带样式 | 各有代价，你有更优解 |
 | 3 | "仍在生成"的线索 | 阶段条扫光（在过程区） | 阶段条扫光 + 页脚转圈，正文不表态 | 基本持平 |
 
-其余差距（40ms 泵、工具 JSON 直出、75s 超时）是**参数和细节**，不是设计问题。
+其余差距（40ms 泵、工具 JSON 直出、超时预算）是**参数和细节**，不是设计问题。
 
 ---
 
@@ -134,7 +134,7 @@ WorkBuddy 的做法：工具卡永远只有一行——图标 + 名称 + **参�
 | P1 | 文本事件直推渲染器，绕过 40ms 泵 | `desktop_conversations._drain` | 首字固定少 ≥40ms |
 | P2 | 工具卡状态加过渡（pending→running→done） | `desktop_chat.ToolRecord` | 减少"跳变"感 |
 | P2 | 正文尾部加"仍在生成"线索（页脚转圈 / 轻扫光） | `ActivityPanel` + footer | 与它对齐 |
-| P3 | 75s 静默超时改为"只提示不结束" | `desktop_runtime.MODEL_IDLE_TIMEOUT` | 慢模型不再被判死 |
+| P3 | 首事件 300s / 后续空闲 120s，超时仍直接结束 | `desktop_runtime.MODEL_FIRST_EVENT_TIMEOUT` / `MODEL_IDLE_TIMEOUT` | 慢模型首包不再被判死；长静默仍收尾并重试 |
 
 ---
 

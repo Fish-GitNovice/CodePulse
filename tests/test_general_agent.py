@@ -9,7 +9,8 @@ import pytest
 from codepulse.agent import Agent, PlanMode
 from codepulse.conversation import Conversation
 from codepulse.document_text import DocumentText
-from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
+from codepulse.llm import ImageBlock, StreamEnd, TextDelta, ToolCallComplete
+from codepulse.llm.serialization import build_chat_completion_messages
 from codepulse.permission import PermissionEngine
 from codepulse.prompt import build_system_prompt, render_capabilities
 from codepulse.skills import ActiveSkills, Catalog
@@ -112,6 +113,66 @@ def test_capability_snapshot_refreshes_during_continuation_and_closing_has_no_to
 def test_vision_requires_provider_declaration(capabilities, expected):
     assert expected in render_capabilities(['read_image'], model_capabilities=capabilities)
     assert 'read_image' not in render_capabilities([], model_capabilities=capabilities)
+
+
+@pytest.mark.parametrize('capabilities', [None, frozenset(), frozenset({'vision'})])
+def test_attached_images_do_not_require_read_image_or_positive_capability_metadata(capabilities):
+    block = render_capabilities([], model_capabilities=capabilities)
+    assert '用户直接附带的图片' in block
+    assert '不依赖读图工具' in block
+    assert '不猜测画面' in block
+    assert '不要假装读取了本地图片' in block
+    assert '运行环境信息替代图中内容' in block
+
+
+def test_missing_vision_hides_read_image_and_blocks_a_direct_call(tmp_path):
+    provider = Provider([
+        [ToolCallComplete('image-1', 'read_image', {'path': 'screen.png'}), StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('当前模型不能读图。'), StreamEnd()],
+    ])
+    provider.capabilities = frozenset({'tool_use', 'streaming'})
+    conv = Conversation()
+    conv.add_user('看看 screen.png')
+    events = collect(Agent(provider, new_default_registry(tmp_path)), conv)
+    assert events[-1].done and not any(event.err for event in events)
+    first = provider.requests[0]
+    assert 'read_image' not in {tool['name'] for tool in first.tools}
+    capability_block = first.system.environment.split('【本轮能力与工具边界】')[1]
+    assert 'read_image 已提供' not in capability_block
+    result = provider.requests[1].messages[-1].tool_results[0]
+    payload = json.loads(result.content)
+    assert payload['code'] == 'vision_unavailable'
+    assert '未声明图像输入能力' in payload['content']
+
+
+def test_declared_vision_keeps_read_image_available(tmp_path):
+    provider = Provider([[TextDelta('可以读图。'), StreamEnd()]])
+    conv = Conversation()
+    conv.add_user('你能看本地图片吗')
+    collect(Agent(provider, new_default_registry(tmp_path)), conv)
+    assert 'read_image' in {tool['name'] for tool in provider.requests[0].tools}
+
+
+def test_missing_vision_still_keeps_user_image_in_real_agent_request(tmp_path):
+    provider = Provider([[TextDelta('截图中的模型列表。'), StreamEnd()]])
+    # read_image is gated, but a directly attached image is still the user's message.
+    provider.capabilities = frozenset({'tool_use', 'streaming'})
+    registry = new_default_registry(tmp_path)
+    image = ImageBlock('image/png', 'YWJj', 'models.png')
+    conversation = Conversation()
+    conversation.add_user('这里都有哪些模型', images=[image])
+    events = collect(Agent(provider, registry), conversation)
+    assert events[-1].done and not any(event.err for event in events)
+    request = provider.requests[0]
+    assert 'read_image' not in {tool['name'] for tool in request.tools}
+    assert request.messages[-1].images == [image]
+    assert build_chat_completion_messages(request.messages)[-1]['content'][-1] == {
+        'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,YWJj'}}
+    assert '用户直接附带的图片' in request.system.environment
+    assert '不要声称能识别图片' not in request.system.environment
+    assert '用户未提供且未通过工具获得的内容' in request.system.stable
+    assert '不需要先调用工具' in request.system.stable
+    assert conversation.history[0].images == [image]
 
 
 def test_external_capabilities_are_counted_without_claiming_app_or_account_access():

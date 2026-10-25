@@ -326,6 +326,11 @@ def test_agent_runs_in_real_subprocess_with_local_model_and_file_output(tmp_path
     import yaml
     from codepulse.automation.runner import run_task
     monkeypatch.setenv('CODEPULSE_DISABLE_NOTIFICATIONS', '1')
+    # httpx 通过注册表拿到 Windows 系统代理，但不读注册表里的 127.* 绕过列表
+    # （只认 NO_PROXY 环境变量）；开着系统代理的机器上，发往本地测试服务器的
+    # 请求会被代理以 502 拒掉。子进程继承本环境，两代进程都绕过代理。
+    monkeypatch.setenv('NO_PROXY', '127.0.0.1,localhost')
+    monkeypatch.setenv('no_proxy', '127.0.0.1,localhost')
     received = []
 
     class Handler(BaseHTTPRequestHandler):

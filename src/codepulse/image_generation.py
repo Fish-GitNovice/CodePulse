@@ -220,11 +220,13 @@ def encode_image(data, suffix):
         raise ImageGenerationError("服务返回的内容不是有效图片。") from exc
 
 
-async def generate_image(config, prompt, *, size=None):
+async def generate_image(config, prompt, *, size=None, preset=None, steps=None):
     config.validate(require_key=True)
     if config.backend == "comfyui":
         from .comfyui_image import generate
-        return await generate(config, prompt, size=size)
+        return await generate(config, prompt, size=size, preset=preset, steps=steps)
+    if preset is not None or steps is not None:
+        raise ConfigError("preset / steps 参数需要使用 ComfyUI 的 MOSS 图片工作流。")
     key = _expand_env_refs(config.api_key, "image_generation.api_key").strip()
     payload = {"model": config.model, "prompt": prompt, "n": 1, "size": size or config.size}
     validate_size(payload["size"])

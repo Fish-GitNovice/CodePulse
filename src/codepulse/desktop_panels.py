@@ -261,7 +261,7 @@ class ContextRing(QWidget):
         history = getattr(conversation, "history", None)
         self.conversation_signature = (
             id(history), len(history), id(history[-1]) if history else None,
-            getattr(conversation, "_anchor_input_tokens", None), getattr(conversation, "_anchor_chars", 0)
+            getattr(conversation, "_anchor_input_tokens", None), getattr(conversation, "_anchor_units", 0)
         ) if history is not None else None
         self.setToolTip("")  # Only the custom tooltip should appear on hover.
         self.setAccessibleName("上下文用量")
