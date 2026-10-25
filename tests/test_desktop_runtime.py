@@ -5,7 +5,7 @@ import pytest
 
 from codepulse import desktop_runtime
 from codepulse.llm import Message, Request, TextDelta
-from codepulse.llm.errors import LLMError
+from codepulse.llm.errors import NetworkError, UpstreamError
 
 
 def test_silent_model_stream_times_out_and_is_closed(monkeypatch):
@@ -20,9 +20,13 @@ def test_silent_model_stream_times_out_and_is_closed(monkeypatch):
                 closed.append(True)
     async def run():
         provider = desktop_runtime.DesktopProvider(Provider(), SimpleNamespace())
-        with pytest.raises(LLMError, match="没有返回数据"):
+        # 必须是 UpstreamError（NetworkError 家族）：Agent 循环的自动重试只认
+        # 这一组。归成基类 LLMError 会绕过重试、直接判死整轮。
+        with pytest.raises(UpstreamError, match="没有返回数据") as caught:
             async for _ in provider.stream(object()):
                 pass
+        assert isinstance(caught.value, NetworkError)
+        assert "仍保留在对话中" in str(caught.value)
     asyncio.run(run())
     assert closed
 
@@ -38,6 +42,18 @@ def test_deadline_resets_for_each_visible_stream_event(monkeypatch):
         provider = desktop_runtime.DesktopProvider(Provider(), SimpleNamespace())
         return [event.text async for event in provider.stream(object())]
     assert asyncio.run(run()) == ["字"]*4
+
+
+def test_idle_budget_follows_explicitly_configured_timeout():
+    # 未配置 timeout：默认 75 秒；显式配置表达「愿意等多久」，预算随之放大，
+    # 且略小于 SDK 读超时（0.9 倍），让看门狗先一步给出可读错误并触发重试。
+    assert desktop_runtime.idle_timeout(SimpleNamespace()) == desktop_runtime.MODEL_IDLE_TIMEOUT
+    assert desktop_runtime.idle_timeout(SimpleNamespace(timeout=None)) == desktop_runtime.MODEL_IDLE_TIMEOUT
+    assert desktop_runtime.idle_timeout(SimpleNamespace(timeout=300)) == 270.0
+    # 配置得比默认还短时由 SDK 读超时兜底，看门狗不缩水、保持原有灵敏度。
+    assert desktop_runtime.idle_timeout(SimpleNamespace(timeout=30)) == desktop_runtime.MODEL_IDLE_TIMEOUT
+    provider = desktop_runtime.DesktopProvider(SimpleNamespace(), SimpleNamespace(timeout=300))
+    assert provider._idle_timeout == 270.0
 
 
 def test_sdk_hidden_retries_disabled_and_http_client_closed():
