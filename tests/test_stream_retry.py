@@ -128,3 +128,20 @@ def test_a_failed_stream_that_already_emitted_is_not_replayed(tmp_path):
 def test_retry_after_header_wins_over_backoff(tmp_path):
     events, _ = run(tmp_path, [[RateLimitError("限流", retry_after=12.0)]])
     assert "12 秒后自动重试" in notices(events)[0]
+
+
+def test_post_tool_stall_recovers_without_re_running_the_tool(tmp_path):
+    """工具成功后的跟流断掉（桌面空闲看门狗的场景）必须自动重试接上。
+
+    图像生成这类长任务的结果已经在对话里：重试只是重放模型请求，绝不能
+    判死整轮，更不能让工具重跑一遍。"""
+    stall = UpstreamError(
+        "模型接口连续 75 秒没有返回数据。本轮已完成的工具结果仍保留在对话中，"
+        "发送新消息即可接着进行；也可以检查中转站状态、稍后再试或切换可用模型。")
+    events, provider = run(tmp_path, [TOOL_ROUND, [stall],
+                                      [TextDelta("图片已生成并保存。"), StreamEnd()]])
+
+    assert provider.calls == 3                     # 工具轮 + 断掉的跟流 + 重试成功
+    assert f"上游服务暂时不可用，2 秒后自动重试（第 1/{STREAM_MAX_RETRIES} 次）…" in notices(events)
+    assert error_of(events) is None
+    assert any(event.text == "图片已生成并保存。" for event in events)
