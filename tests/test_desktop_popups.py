@@ -10,7 +10,7 @@ from codepulse import desktop_theme as theme
 from codepulse.desktop_chat import TextContextPopup
 from codepulse.desktop_glass import GlassAddPopup, GlassChoicePopup, GlassSelector, GlassSessionPopup
 from codepulse.desktop_popup import (
-    CARD_GAP, CARD_MAX_TITLE_W, CARD_META_GAP, CARD_PAD_X, HoverCard, POPUP_INK,
+    CARD_GAP, CARD_MAX_TITLE_W, CARD_PAD_X, HoverCard, POPUP_INK,
     POPUP_MARGIN, REPLAY_GUARD_MS, style_combo_popup,
 )
 
@@ -344,12 +344,16 @@ def test_hover_card_wraps_a_long_project_path_instead_of_stretching(qapp, popup_
 
     card.show_for("C:" + "\\very-long-folder-name" * 6, "刚刚", "CodePulse", row)
     qapp.processEvents()
-    ceiling = (POPUP_MARGIN * 2 + CARD_PAD_X * 2 + CARD_MAX_TITLE_W
-               + CARD_META_GAP + card.meta.sizeHint().width())
+    ceiling = POPUP_MARGIN * 2 + CARD_PAD_X * 2 + CARD_MAX_TITLE_W
     assert card.width() == ceiling            # 标题被截到上限，宽度不再跟着内容涨
-    assert card.width() < 520                 # 拿整条路径铺开要 400+，这里必须收住
+    assert card.width() <= 320                # 时间和工作区共用底行，不再横向撑宽
     assert card.height() > narrow_height      # 多出来的字换行，而不是撑宽
+    assert card.title.height() <= card.title.fontMetrics().lineSpacing() * 2 + 2
+    assert card.title.text().endswith("…")
     assert card.width() > narrow_width
+    card.show_for("你好", "刚刚", "CodePulse", row)
+    qapp.processEvents()
+    assert (card.width(), card.height()) == (narrow_width, narrow_height)
     card.close()
 
 

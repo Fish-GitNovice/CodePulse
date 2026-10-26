@@ -185,7 +185,7 @@ def test_external_capabilities_are_counted_without_claiming_app_or_account_acces
 def test_general_workflows_are_discoverable_and_load_through_the_real_skill_tool(tmp_path):
     catalog = Catalog.load(tmp_path, user_dir=tmp_path / 'empty-user')
     registry = new_default_registry(tmp_path)
-    for name in ('research', 'writing', 'documents', 'spreadsheets'):
+    for name in ('research', 'writing', 'documents', 'spreadsheets', 'homework'):
         skill = catalog.get(name)
         assert skill is not None and skill.meta.mode == 'inline'
         active = ActiveSkills()
@@ -270,8 +270,8 @@ def test_agent_receives_document_results_in_its_real_tool_loop(tmp_path):
     assert events[-1].done and not any(event.err for event in events)
     results = [result for message in provider.requests[1].messages for result in message.tool_results]
     assert len(results) == 1
-    payload = json.loads(results[0].content)
-    assert not payload['is_error'] and '周五下午三点' in payload['content']
+    # 成功结果不再带 JSON 包装，直接是 read 的正文
+    assert not results[0].is_error and '周五下午三点' in results[0].content
 
 
 def test_document_output_budget_and_extraction_truncation_are_distinct(monkeypatch, tmp_path):

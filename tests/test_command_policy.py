@@ -80,6 +80,19 @@ def test_command_grants_are_scoped_to_interpreter(tmp_path):
     assert fresh.check('run', args).effect == 'ask'
 
 
+def test_exact_grant_covers_the_whole_chained_command(tmp_path):
+    """确认面板的「始终允许」存的是整串精确规则，链式命令下次必须直接放行。"""
+    engine = PermissionEngine(tmp_path, user_dir=tmp_path / 'user')
+    args = {'command': 'python -m pytest -q && echo done'}
+    assert engine.check('run', args).effect == 'ask'
+    engine.allow_always('run', args)
+    fresh = PermissionEngine(tmp_path, user_dir=tmp_path / 'user')
+    assert fresh.check('run', args).allowed
+    # 整串授权不能外溢：同一前缀接别的命令仍要询问。
+    assert fresh.check('run', {'command': 'python -m pytest -q && echo other'}).effect == 'ask'
+    assert fresh.check('run', {'command': 'python -m pytest -q'}).effect == 'ask'
+
+
 def test_plan_and_hard_denials_still_win(tmp_path):
     engine = PermissionEngine(tmp_path, 'plan', user_dir=tmp_path / 'user')
     assert engine.check('run', {'command': 'python --version'}).code == 'plan_mode_blocked'

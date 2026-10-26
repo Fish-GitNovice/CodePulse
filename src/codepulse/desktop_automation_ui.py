@@ -372,15 +372,15 @@ class TaskForm(QWidget):
             self.effort.setCurrentIndex(self.effort.findData(requested))
 
     def sync_model(self):
-        from .reasoning import reasoning_options
+        from .reasoning import reasoning_options, reasoning_title
         selected = self.effort.currentData()
         self.effort.clear()
-        self.effort.addItem('模型默认', '')
+        self.effort.addItem('Default', '')
         index = self.model.currentData()
         provider = self.providers[index] if index is not None and index < len(self.providers) else None
         options = reasoning_options(provider) if provider is not None and getattr(provider, 'thinking', None) is not False else ()
         for level, _api in options:
-            self.effort.addItem({'low': '低', 'high': '高', 'max': '最高'}[level], level)
+            self.effort.addItem(reasoning_title(provider, level), level)
         self.effort.setCurrentIndex(max(0, self.effort.findData(selected)))
         self.sync_kind()
 
@@ -399,8 +399,9 @@ class TaskForm(QWidget):
                                     and bool(self.prompt.toPlainText().strip()))
 
     def execution_policy(self, host):
-        policy = {'permission_mode': self.permission.currentData(),
-                  'allowed_tools': sorted(getattr(host, 'enabled_tools', []))}
+        from .runtime_services import desktop_execution_policy
+        policy = desktop_execution_policy(host)
+        policy['permission_mode'] = self.permission.currentData()
         index = self.model.currentData()
         if index is not None and index < len(self.providers):
             provider = self.providers[index]
@@ -517,8 +518,8 @@ class TaskForm(QWidget):
 
 def style_workspace(page):
     theme.style_widget(page,
-        'QWidget#automationPage, QWidget#taskContent { background:@sheet; color:@ink; }'
-        'QWidget#taskSidebar { background:@sheet; border-right:1px solid @border; }'
+        'QWidget#automationPage, QWidget#taskContent { background:transparent; color:@ink; }'
+        'QWidget#taskSidebar { background:transparent; border-right:1px solid @border; }'
         'QLabel { color:@ink; background:transparent; border:0; }'
         'QLabel#taskMuted { color:@muted; } QLabel#taskError { color:@danger; }'
         'QPushButton { background:transparent; color:@ink_soft; border:1px solid @border;'
@@ -550,7 +551,9 @@ def style_workspace(page):
         ' QFrame#taskSettingCard QSpinBox, QFrame#taskSettingCard QLineEdit,'
         ' QFrame#taskSettingRow QComboBox, QFrame#taskSettingRow QSpinBox, QFrame#taskSettingRow QLineEdit {'
         ' border:0; background:transparent; padding:6px 24px 6px 2px; }'
-        'QScrollArea { background:@sheet; border:0; }'
+        # 滚动区只负责滚动：底色交给 automationPage 沿窗口外形画。这里的矩形
+        # 底色会把窗口右下圆角盖成直角（用户报过「四个角不一致」）。
+        'QScrollArea { background:transparent; border:0; }'
         'QScrollArea#taskFormScroll QScrollBar:vertical { background:transparent; width:10px; margin:0; }'
         'QScrollArea#taskFormScroll QScrollBar::handle:vertical {'
         ' background:@border_strong; border-radius:5px; min-height:24px; }'
@@ -559,5 +562,5 @@ def style_workspace(page):
         ' QScrollArea#taskFormScroll QScrollBar::sub-line:vertical { height:0; }'
         'QScrollArea#taskFormScroll QScrollBar::add-page:vertical,'
         ' QScrollArea#taskFormScroll QScrollBar::sub-page:vertical { background:transparent; }'
-        'QScrollArea > QWidget > QWidget { background:@sheet; }'
+        'QScrollArea > QWidget > QWidget { background:transparent; }'
         'QTextBrowser { background:transparent; color:@ink; border:0; padding:0; }')

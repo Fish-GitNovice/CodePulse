@@ -3,6 +3,10 @@
 SINGLE_RESULT_LIMIT = 50_000
 MESSAGE_RESULT_LIMIT = 200_000
 SUMMARY_OUTPUT_RESERVE = 20_000
+# 175K is the user's input trigger for the 200K meter; smaller windows retain
+# their conservative reserves, and large output budgets can trigger earlier.
+AUTO_COMPACT_TOKEN_LIMIT = 175_000
+AUTO_COMPACT_MIN_WINDOW = 200_000
 AUTO_SAFETY_MARGIN = 13_000
 MANUAL_SAFETY_MARGIN = 3_000
 RECENT_TOKEN_MINIMUM = 10_000

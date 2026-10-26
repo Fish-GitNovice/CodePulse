@@ -262,6 +262,7 @@ def test_tool_selection_cannot_silently_enable_a_disabled_tool_on_save(window):
     window._open_settings_now()
     page = window._settings_dialog
     assert page is not None
+    page.findChild(QListWidget, 'settingsCategories').setCurrentRow(2)
     switches = [box for box in page.findChildren(SettingsSwitch)
                 if box.objectName().startswith("settingsTool_")]
     for box in switches[1:]:
@@ -284,9 +285,12 @@ def test_menu_keyboard_selection_and_theme_readability(window, mode):
     assert popup is not None
     sample = popup.grab().toImage().pixelColor(popup.width()//2, 14)
     assert abs(sample.lightness() - QColor(theme.token("sheet")).lightness()) < 12
-    QTest.keyClick(popup, Qt.Key.Key_End)
     focused = QApplication.focusWidget()
-    QTest.keyClick(focused or popup, Qt.Key.Key_Return)
+    QTest.keyClick(focused or popup, Qt.Key.Key_Space)
+    confirmation = selector.confirmation_dialog
+    assert confirmation is not None
+    confirmation.acknowledgement.setChecked(True)
+    confirmation.allow_button.click()
     settle(window)
     assert selector.currentData() == "bypassPermissions"
 
@@ -482,9 +486,10 @@ def test_legacy_system_theme_follows_system_without_a_settings_selector(window, 
 
 
 @pytest.mark.parametrize("kind,failed,enabled,opens", [
-    ("write", False, True, True), ("edit", False, True, True),
-    ("read", False, True, False), ("write", True, True, False),
-    ("write", False, False, False),
+    ("deliver", False, True, True),
+    ("read", False, True, False), ("write", False, True, False),
+    ("deliver", True, True, False),
+    ("deliver", False, False, False),
 ])
 def test_artifact_panel_uses_real_successful_outputs(window, kind, failed, enabled, opens):
     from codepulse.agent import Phase, ToolEvent

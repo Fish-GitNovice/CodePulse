@@ -17,8 +17,13 @@ from test_provider_tools import FakeResponses, FakeStream
     ("openai-compat", "deepseek-v4-pro", "reasoning_effort", "max"),
     ("openai", "deepseek-v4-pro", "reasoning", {"effort": "max"}),
     ("openai", "gpt-5.6-sol", "reasoning", {"effort": "xhigh"}),
+    ("openai", "gpt-6-astra", "reasoning", {"effort": "max"}),
+    ("openai", "gpt-6.1-sol", "reasoning", {"effort": "max"}),
     ("openai-compat", "gpt-5.1", "reasoning_effort", "high"),
     ("anthropic", "claude-opus-4-6", "output_config", {"effort": "max"}),
+    ("anthropic", "anthropic/claude-opus-4.6", "output_config", {"effort": "max"}),
+    ("anthropic", "claude-opus-4-7", "output_config", {"effort": "xhigh"}),
+    ("anthropic", "claude-sonnet-4-8", "output_config", {"effort": "max"}),
 ])
 def test_selected_effort_is_sent_in_the_actual_sdk_request(protocol, model, key, expected):
     config = ProviderConfig("offline", protocol, "offline-key", model, temperature=.7)
@@ -52,6 +57,8 @@ def test_selected_effort_is_sent_in_the_actual_sdk_request(protocol, model, key,
         assert all(actual[item] == value for item, value in expected.items())
     else:
         assert actual == expected
+    if protocol == 'anthropic':
+        assert client.kwargs['thinking'] == {'type': 'adaptive'}
     assert "temperature" not in client.kwargs
     assert config.params == {} and not config.thinking
 

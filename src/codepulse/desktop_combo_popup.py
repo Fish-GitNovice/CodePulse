@@ -9,7 +9,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QLabel, QListView, QStyle,
 from shiboken6 import isValid
 
 from . import desktop_theme as theme
-from .desktop_popup import POPUP_MARGIN, WhitePopup
+from .desktop_typography import set_ui_height, ui_px
+from .desktop_popup import POPUP_MARGIN, POPUP_ROW_HEIGHT, WhitePopup
 from .desktop_tooltip import anchored_position
 from .desktop_ui import ui_font
 
@@ -81,7 +82,7 @@ class ContainsFilterProxy(QSortFilterProxyModel):
 
 
 class ChoiceDelegate(QStyledItemDelegate):
-    HEIGHT = 34
+    HEIGHT = POPUP_ROW_HEIGHT
 
     def __init__(self, combo, parent, source_row=None, query=None):
         super().__init__(parent)
@@ -98,7 +99,7 @@ class ChoiceDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index):
         if index.data(Qt.ItemDataRole.AccessibleDescriptionRole) == 'separator':
             return QSize(100, 10)
-        return QSize(100, self.HEIGHT)
+        return QSize(100, ui_px(self.HEIGHT))
 
     def paint(self, painter, option, index):
         painter.save()
@@ -186,7 +187,7 @@ class ComboPopup(WhitePopup):
         self._summary = QLabel(self)
         self._summary.setObjectName('modelSearchSummary')
         self._summary.setFont(ui_font(12, 400))
-        self._summary.setFixedHeight(28)
+        set_ui_height(self._summary, 24)
         self._summary.setContentsMargins(10, 0, 10, 0)
         theme.style_widget(self._summary, 'color:@muted; background:transparent; font-size:12px;')
         self._summary.setVisible(self._catalogue)
@@ -217,13 +218,13 @@ class ComboPopup(WhitePopup):
         self._empty.setObjectName('roundedComboEmpty')
         self._empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._empty.setFont(ui_font(13, 400))
-        theme.style_widget(self._empty, 'color:@muted; background:transparent;')
+        theme.style_widget(self._empty, 'color:@muted; background:transparent; font-size:13px;')
         self._empty.hide()
         layout.addWidget(self._empty)
         self._keys = QLabel('↑ ↓ 选择    Enter 确认    Esc 取消', self)
         self._keys.setObjectName('modelSearchKeys')
         self._keys.setFont(ui_font(11, 400))
-        self._keys.setFixedHeight(28)
+        set_ui_height(self._keys, 24)
         self._keys.setContentsMargins(10, 0, 10, 0)
         theme.style_widget(self._keys, 'color:@muted; background:transparent; font-size:12px;')
         self._keys.setVisible(self._catalogue)
@@ -305,10 +306,10 @@ class ComboPopup(WhitePopup):
     def _fit(self, rows=None):
         rows = self._row_count() if rows is None else rows
         # 过滤到空时留一行的高度给"没有匹配"的提示，弹层不会缩成一条缝。
-        height = min(max(rows, 1), 8)*ChoiceDelegate.HEIGHT+2*(POPUP_MARGIN+6)
+        height = min(max(rows, 1), 8)*ui_px(ChoiceDelegate.HEIGHT)+2*(POPUP_MARGIN+6)
         if self._catalogue:
             height += self._summary.height() + self._keys.height()
-        width = max(146, self.combo.width()+2*POPUP_MARGIN, min(480, self._delegate.text_width+74))
+        width = min(ui_px(360), max(ui_px(146), self.combo.width()+2*POPUP_MARGIN, self._delegate.text_width+74))
         screen = self.combo.screen()
         if screen is not None:
             height = min(height, screen.availableGeometry().height()-24)
@@ -390,7 +391,7 @@ class ComboPopup(WhitePopup):
                 self._step(key == Qt.Key.Key_Down)
                 return True
             if self._catalogue and key in (Qt.Key.Key_PageDown, Qt.Key.Key_PageUp):
-                self._step(key == Qt.Key.Key_PageDown, max(1, self.view.viewport().height() // ChoiceDelegate.HEIGHT - 1))
+                self._step(key == Qt.Key.Key_PageDown, max(1, self.view.viewport().height() // ui_px(ChoiceDelegate.HEIGHT) - 1))
                 return True
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
                 if self._catalogue and not self.view.currentIndex().isValid():

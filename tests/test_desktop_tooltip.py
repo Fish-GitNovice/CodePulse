@@ -46,7 +46,7 @@ from codepulse.desktop_tooltip import (
     preferred_side,
 )
 
-TIP_PADDING = 10  # TOOLTIP_STYLE 的 `padding: 5px 10px` 里的左右值
+TIP_PADDING = 8  # TOOLTIP_STYLE 的 `padding: 4px 8px` 里的左右值
 
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000

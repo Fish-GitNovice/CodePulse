@@ -1,7 +1,7 @@
 """Task-oriented preference workspace, independent of the chat shell layout."""
 from dataclasses import replace
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QSignalBlocker
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QStackedWidget, QVBoxLayout, QWidget,
@@ -10,12 +10,13 @@ from PySide6.QtWidgets import (
 from . import desktop_theme as theme
 from .desktop_settings_widgets import CenteredSettingsPage, SettingsSwitch, SettingRow, FontSizeChoice
 from .desktop_ui import AnimatedComboBox, ui_font
+from .desktop_typography import ui_px
 from .desktop_tools import BUILTIN_TOOLS, tool_label
+from .desktop_permissions import PERMISSION_CHOICES
 
 
 def build_settings(builder):
     from .desktop_panels import SettingsPage
-    from .desktop_models import ModelsPage
     from .desktop_settings_style import finish_surface
     b, w = builder, builder.app_window
     current = w.preferences
@@ -86,8 +87,13 @@ def build_settings(builder):
     category_items = (("通用设置", "settings_general"), ("模型", "settings_models"), ("工具", "settings_tools"))
     for title, symbol in category_items:
         item = QListWidgetItem(glyph(symbol, theme.token("muted"), w.devicePixelRatioF(), size=20), title)
-        item.setSizeHint(QSize(168, 44))
+        item.setSizeHint(QSize(168, ui_px(44)))
         categories.addItem(item)
+    def refresh_typography():
+        for index in range(categories.count()):
+            categories.item(index).setSizeHint(QSize(168, ui_px(44)))
+        categories.doItemsLayout()
+    root.refresh_typography = refresh_typography
     def refresh_icons():
         for index, (_, symbol) in enumerate(category_items):
             categories.item(index).setIcon(glyph(symbol, theme.token('muted'), w.devicePixelRatioF(), size=20))
@@ -145,13 +151,13 @@ def build_settings(builder):
     appearance = section(general, "外观")
     size = FontSizeChoice(current.chat_font_size)
     size.setObjectName("appearance_chat_font_size")
-    size_row = option(appearance, "字号大小", size, "仅影响会话内容的字号")
+    size_row = option(appearance, "字号大小", size, "统一调整界面字号")
     size_row.search_text += " 字体 font"
     b._appearance_controls.update(chat_font_size=size)
 
     permission = AnimatedComboBox()
     permission.setObjectName("settingsPermission")
-    for value, title in (("default", "请求批准"), ("acceptEdits", "允许编辑"), ("bypassPermissions", "完全访问")):
+    for title, value, _description, _icon in PERMISSION_CHOICES:
         permission.addItem(title, value)
     permission.setCurrentIndex(max(0, permission.findData(current.permission_mode)))
     permission.setMinimumWidth(180)
@@ -171,37 +177,70 @@ def build_settings(builder):
         option(display, title, control, description)
         display_controls[field] = control
 
-    from .config import ConfigError
-    from .image_generation import image_config_path
-    from .comfyui_video import video_config_path
-    try:
-        image_path = image_config_path(w.project, user_config=getattr(w, "user_config_path", None),
-                                      fallback=w._model_config_path())
-    except ConfigError:
-        image_path = w._model_config_path()
-    try:
-        video_path = video_config_path(w.project, user_config=getattr(w, "user_config_path", None),
-                                       fallback=w._model_config_path())
-    except ConfigError:
-        video_path = w._model_config_path()
+    # General preferences must not wait for model imports, workflow YAML, or
+    # construction of hidden ComfyUI forms. Each visit builds models at most once.
+    model_page = provider = None
+
+    def enable_tool(name):
+        if tool_states.get(name):
+            return
+        if name in tool_boxes:
+            tool_boxes[name].setChecked(True)
+        else:
+            tool_states[name] = True
+            commit()
 
     def models_saved():
         result = commit()
         if result is True and (model_page.image_provider() is not None
                                or model_page.image_defaults.get("backend") == "comfyui"):
-            tool_boxes["generate_image"].setChecked(True)
+            enable_tool("generate_image")
         if result is True and model_page.video_defaults.get("workflow"):
-            tool_boxes["generate_video"].setChecked(True)
+            enable_tool("generate_video")
         return result
 
-    model_page = ModelsPage(layout=models, card=section, setting_row=option,
-                            providers=list(w.providers), project=w.project,
-                            notify=models_saved, image_path=image_path, video_path=video_path,
-                            config_path=w._model_config_path())
-    provider = model_page.build()
-    provider.setCurrentIndex(min(current.provider_index, provider.count()-1))
-    b._models_page = model_page
-    root.flush_pending_edits = model_page.flush_pending
+    def ensure_models():
+        nonlocal model_page, provider
+        if model_page is not None:
+            return
+        from .config import ConfigError
+        from .desktop_models import ModelsPage
+        from .image_generation import MappingSnapshot, image_config_path
+        from .comfyui_video import video_config_path
+        snapshot = MappingSnapshot()
+        config_path = w._model_config_path()
+        try:
+            image_path = image_config_path(w.project, user_config=getattr(w, "user_config_path", None),
+                                           fallback=config_path, read_config=snapshot)
+        except ConfigError:
+            image_path = config_path
+        try:
+            video_path = video_config_path(w.project, user_config=getattr(w, "user_config_path", None),
+                                           fallback=config_path, read_config=snapshot)
+        except ConfigError:
+            video_path = config_path
+        initial_count, row_count, section_count = models.count(), len(rows), len(sections)
+        try:
+            candidate = ModelsPage(layout=models, card=section, setting_row=option,
+                                   providers=list(w.providers), project=w.project,
+                                   notify=models_saved, image_path=image_path, video_path=video_path,
+                                   config_path=config_path, read_config=snapshot)
+            selected = w.providers[w.provider_index] if w.providers else None
+            combo = candidate.build(selected_name=getattr(selected, 'name', None))
+        except Exception:
+            while models.count() > initial_count:
+                item = models.takeAt(initial_count)
+                if item.widget() is not None:
+                    item.widget().hide()
+                    item.widget().setParent(None)
+                    item.widget().deleteLater()
+            del rows[row_count:]
+            del sections[section_count:]
+            raise
+        model_page, provider = candidate, combo
+        b._models_page = model_page
+        root.flush_pending_edits = model_page.flush_pending
+        finish_surface(models.parentWidget())
 
     def preview():
         b._appearance.chat_font_size = size.value()
@@ -216,8 +255,12 @@ def build_settings(builder):
     general.addStretch()
 
     tool_boxes = {}
+    tool_states = {name: name in current.enabled_tools for name in BUILTIN_TOOLS}
+    tools_ready = False
     tool_descriptions = {
         'read': '读取文本及 PDF、Word、Excel 中的文字和表格', 'read_image': '仅在模型声明视觉能力时读取本地图片内容',
+        'read_document_image': '按页查看 PDF/Word 的实际渲染图像，核对排版、公式与扫描题',
+        'validate_file': '交付前重新打开并校验文档、表格、图片与文本文件',
         'generate_image': '使用图片生成模型或 ComfyUI 服务保存图片素材',
         'generate_video': '使用同一 ComfyUI 连接和独立视频工作流生成视频',
         'find': '按文件名查找文件', 'search': '在文件中搜索文字',
@@ -228,33 +271,54 @@ def build_settings(builder):
         'browser_snapshot': '读取浏览器页面和标签状态',
         'schedule': '创建、修改和管理关闭主窗口后仍可运行的定时任务',
         'schedule_list': '查看定时任务和执行结果',
+        'verify_task': '按用户目标声明检查项，实际读取成果做验收',
+        'task_executions': '查看中断任务已完成的步骤和执行记录',
+        'continue_task': '从中断处续做任务，不重放已完成的操作',
     }
-    summary = note("")
-    tools.addWidget(summary)
-    for title, entries in (
-        ("阅读与定位", ("read", "read_image", "find", "search")),
+    tool_groups = (
+        ("阅读与定位", ("read", "read_image", "read_document_image", "validate_file", "find", "search")),
         ("修改与运行", ("write", "edit", "generate_image", "generate_video", "run")),
+        ("验收与续做", ("verify_task", "task_executions", "continue_task")),
         ("联网信息", ("web_search", "web_fetch", "get_weather")),
         ("浏览器与调度", ("browser", "browser_snapshot", "schedule", "schedule_list")),
-    ):
-        group = section(tools, title)
-        for name in entries:
-            toggle = SettingsSwitch()
-            toggle.setObjectName("settingsTool_"+name)
-            toggle.setChecked(name in current.enabled_tools)
-            row = option(group, tool_label(name), toggle, tool_descriptions[name])
-            row.search_text += ' ' + name
-            tool_boxes[name] = toggle
-    def sync_tools():
-        enabled = [box for box in tool_boxes.values() if box.isChecked()]
-        summary.setText(f"{len(enabled)} 项已启用 / {len(tool_boxes)} 项内置能力")
-        for box in tool_boxes.values():
-            box.setEnabled(not (len(enabled) == 1 and box.isChecked()))
-            box.setToolTip("至少保留一项工具" if not box.isEnabled() else "即时生效，用于后续请求")
-    for box in tool_boxes.values():
-        box.toggled.connect(sync_tools)
-    sync_tools()
-    tools.addStretch()
+    )
+    tools_search_text = '工具 ' + ' '.join(title for title, _ in tool_groups) + ' ' + ' '.join(
+        f'{name} {tool_label(name)} {description}' for name, description in tool_descriptions.items())
+
+    def ensure_tools():
+        nonlocal tools_ready
+        if tools_ready:
+            return
+        summary = note("")
+        tools.addWidget(summary)
+        for title, entries in tool_groups:
+            group = section(tools, title)
+            for name in entries:
+                toggle = SettingsSwitch()
+                toggle.setObjectName("settingsTool_"+name)
+                toggle.setChecked(tool_states[name])
+                row = option(group, tool_label(name), toggle, tool_descriptions[name])
+                row.search_text += ' ' + name
+                tool_boxes[name] = toggle
+
+        def sync_tools():
+            enabled = [box for box in tool_boxes.values() if box.isChecked()]
+            summary.setText(f"{len(enabled)} 项已启用 / {len(tool_boxes)} 项内置能力")
+            for box in tool_boxes.values():
+                box.setEnabled(not (len(enabled) == 1 and box.isChecked()))
+                box.setToolTip("至少保留一项工具" if not box.isEnabled() else "即时生效，用于后续请求")
+
+        def tool_changed(name, checked):
+            tool_states[name] = checked
+            sync_tools()
+            commit()
+
+        for name, box in tool_boxes.items():
+            box.toggled.connect(lambda checked, name=name: tool_changed(name, checked))
+        sync_tools()
+        tools.addStretch()
+        finish_surface(tools.parentWidget())
+        tools_ready = True
 
     empty = QWidget()
     empty_layout = QVBoxLayout(empty)
@@ -262,10 +326,30 @@ def build_settings(builder):
     empty_layout.addWidget(note("没有匹配的选项。试试“字体”“权限”或工具名称。", 14), alignment=Qt.AlignmentFlag.AlignCenter)
     empty_layout.addStretch()
     stack.addWidget(empty)
-    categories.currentRowChanged.connect(lambda index: stack.setCurrentIndex(index) if index >= 0 else None)
+    def show_category(index):
+        if index < 0:
+            return
+        if index == 1:
+            try:
+                ensure_models()
+            except Exception:
+                show_feedback('模型设置无法加载，请检查配置文件后重试。')
+                with QSignalBlocker(categories):
+                    categories.setCurrentRow(0)
+                stack.setCurrentIndex(0)
+                return
+        elif index == 2:
+            ensure_tools()
+        stack.setCurrentIndex(index)
+
+    categories.currentRowChanged.connect(show_category)
     categories.setCurrentRow(0)
     def search_settings(text):
         query = text.strip().casefold()
+        # Search metadata is cheap; materialize the tool controls only when a
+        # result can be shown, including searches made before visiting the tab.
+        if query and query in tools_search_text.casefold():
+            ensure_tools()
         found = set()
         matching_categories = {index for index, (title, _) in enumerate(category_items) if query in title.casefold()}
         for index, row in rows:
@@ -283,8 +367,10 @@ def build_settings(builder):
         if found:
             selected = (min(matching_categories) if matching_categories else
                         categories.currentRow() if categories.currentRow() in found else min(found))
-            categories.setCurrentRow(selected)
-            stack.setCurrentIndex(selected)
+            if categories.currentRow() == selected:
+                show_category(selected)
+            else:
+                categories.setCurrentRow(selected)
         else:
             stack.setCurrentWidget(empty)
     search.textChanged.connect(search_settings)
@@ -308,14 +394,13 @@ def build_settings(builder):
     permission.currentIndexChanged.connect(commit)
     for control in display_controls.values():
         control.toggled.connect(commit)
-    for box in tool_boxes.values():
-        box.toggled.connect(commit)
 
     b._collect = lambda: replace(b._baseline,
-        provider_index=provider.currentIndex(), permission_mode=permission.currentData(),
+        provider_index=provider.currentIndex() if provider is not None else w.provider_index,
+        permission_mode=permission.currentData(),
         chat_font_size=size.value(),
         **{field:control.isChecked() for field, control in display_controls.items()},
-        enabled_tools=tuple(name for name in BUILTIN_TOOLS if tool_boxes[name].isChecked()))
+        enabled_tools=tuple(name for name in BUILTIN_TOOLS if tool_states[name]))
     finish_surface(root)
     root._preferences_ready = True
     return root

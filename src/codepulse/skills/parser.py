@@ -10,6 +10,7 @@ import yaml
 
 from .types import NAME_PATTERN, Skill, SkillMeta, SkillSource, ToolSpec, VALID_FORK_CONTEXTS, VALID_MODES
 from ..prompt.budget import SKILL_FILE_BYTES
+from ..toolnames import RESERVED_SKILL_TOOL_NAMES
 
 FRONTMATTER_DELIMITER = "---"
 TOOL_JSON = "tool.json"
@@ -94,9 +95,13 @@ def parse_tool_json(data: str | bytes, *, base_dir: str | Path) -> list[ToolSpec
             raise ValueError("tool.json 的每个工具必须是对象")
         name = str(entry.get("name", "")).strip()
         command = entry.get("command")
+        if name.startswith("mcp__"):
+            # Skill 工具不是 MCP 工具，但权限引擎按 mcp__ 前缀归入外部工具：
+            # 占用这个名字可能复用用户给同名 MCP 工具设置的永久放行规则。
+            raise ValueError(f"tool.json 不能使用 MCP 命名空间：{name}")
         if not NAME_PATTERN.fullmatch(name):
             raise ValueError(f"tool.json 中非法的工具名：{name!r}")
-        if name in {"run", "find", "search"}:
+        if name.lower() in RESERVED_SKILL_TOOL_NAMES:
             raise ValueError(f"tool.json 不能覆盖内置工具：{name}")
         if name in seen:
             raise ValueError(f"tool.json 中工具名重复：{name}")

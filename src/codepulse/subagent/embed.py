@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+from functools import lru_cache
 from importlib.resources import files
 
 from .definition import Definition, FORK_NAME, Source
@@ -14,14 +16,21 @@ from .parser import parse_definition
 BUILTIN_PACKAGE = "codepulse.subagent.builtin"
 
 
-def builtin_definitions() -> list[Definition]:
+@lru_cache(maxsize=1)
+def _builtin_definitions() -> tuple[Definition, ...]:
     package = files(BUILTIN_PACKAGE)
     definitions: list[Definition] = []
     for entry in sorted(package.iterdir(), key=lambda item: item.name):
         if not entry.name.endswith(".md"):
             continue
         definitions.append(parse_definition(entry.read_bytes(), f"builtin:{entry.name}", Source.BUILTIN))
-    return definitions
+    return tuple(definitions)
+
+
+def builtin_definitions() -> list[Definition]:
+    # Packaged definitions cannot change during a run. User/project roles are
+    # still read afresh by load_catalog; each catalogue owns mutable copies.
+    return deepcopy(list(_builtin_definitions()))
 
 
 def fork_definition() -> Definition:

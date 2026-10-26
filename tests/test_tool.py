@@ -18,7 +18,7 @@ def run(registry, name, args, timeout=30):
 
 def test_registry_definitions_and_enable_disable(tmp_path):
     registry = new_default_registry(tmp_path)
-    assert [d['name'] for d in registry.definitions()] == ['read', 'read_image', 'write', 'edit', 'generate_image', 'generate_video', 'run', 'find', 'search', 'ask_user', 'web_search', 'web_fetch', 'get_weather', 'browser', 'browser_snapshot', 'schedule', 'schedule_list']
+    assert [d['name'] for d in registry.definitions()] == ['read', 'read_image', 'read_document_image', 'validate_file', 'write', 'edit', 'deliver', 'verify_task', 'task_executions', 'continue_task', 'generate_image', 'generate_video', 'run', 'find', 'search', 'ask_user', 'web_search', 'web_fetch', 'get_weather', 'browser', 'browser_snapshot', 'schedule', 'schedule_list']
     definitions = registry.definitions()
     definitions[0]['input_schema']['properties'].clear()
     assert registry.definitions()[0]['input_schema']['properties']
@@ -26,10 +26,28 @@ def test_registry_definitions_and_enable_disable(tmp_path):
         registry.register(registry.get('read'))
     registry.disable('read')
     assert run(registry, 'read', {'path': 'a'}).code == 'unknown_tool'
-    assert len(registry.definitions()) == 16
+    assert len(registry.definitions()) == 22
     registry.enable('read')
-    assert len(registry.definitions()) == 17
+    assert len(registry.definitions()) == 23
     assert registry.get('write').requires_permission
+
+
+def test_deliver_registers_real_files_inside_and_outside_the_project(tmp_path):
+    registry = new_default_registry(tmp_path)
+    homework = tmp_path / '作业.txt'
+    homework.write_text('实际作业内容', encoding='utf-8')
+    result = run(registry, 'deliver', {'path': '作业.txt'})
+    assert not result.is_error and json.loads(result.content)['path'] == str(homework)
+    assert result.verification['status'] == 'passed'
+    # 成品常在项目外（如桌面）：登记不受沙箱限制，也不需要授权。
+    desktop = tmp_path.parent / (tmp_path.name + '-desktop') / '报告.pdf'
+    desktop.parent.mkdir()
+    desktop.write_bytes(b'%PDF')
+    assert not run(registry, 'deliver', {'path': str(desktop)}).is_error
+    missing = run(registry, 'deliver', {'path': 'no-such-file.md'})
+    assert missing.is_error and missing.code == 'file_not_found'
+    directory = run(registry, 'deliver', {'path': str(desktop.parent)})
+    assert directory.is_error and directory.code == 'not_a_file'
 
 
 def test_write_read_edit_and_crlf_preservation(tmp_path):

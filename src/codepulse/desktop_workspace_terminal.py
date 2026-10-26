@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 
 import pyte
 from PySide6.QtCore import QObject, QTimer, Qt, QUrl, Signal
@@ -65,6 +66,9 @@ class PtyWorker(QObject):
         self.command, self.root, self.size = command, root, size
         self.process = None
         self.stopped = threading.Event()
+        self.cleanup_thread = None
+        self.cleanup_done = threading.Event()
+        self._kill_lock = threading.Lock()
         self.thread = threading.Thread(target=self.run, name='codepulse-pty', daemon=True)
 
     def start(self):
@@ -102,6 +106,10 @@ class PtyWorker(QObject):
                 self.finished.emit(error)
 
     def _kill(self):
+        with self._kill_lock:
+            self._kill_process()
+
+    def _kill_process(self):
         process = self.process
         if process is None:
             return
@@ -123,6 +131,32 @@ class PtyWorker(QObject):
             # 仍不退出也只能等句柄释放——线程是 daemon，不会拖住进程退出。
             self._kill()
             self.thread.join(timeout=1)
+
+    def stop_async(self):
+        """Detach output immediately; reap the PTY without blocking a tab click."""
+        if self.cleanup_thread is not None:
+            return
+        self.stopped.set()
+        for signal in (self.data, self.ready, self.finished):
+            signal.disconnect()
+        # The terminal can be reset/deleted while cleanup is still using this
+        # QObject. Only release it once the reader can no longer emit signals.
+        self.setParent(None)
+
+        def cleanup():
+            try:
+                self.stop()
+                if self.thread.ident is not None:
+                    self.thread.join()
+            finally:
+                self.cleanup_done.set()
+                try:
+                    self.deleteLater()
+                except RuntimeError:
+                    pass  # QApplication may already have torn down QObjects.
+
+        self.cleanup_thread = threading.Thread(target=cleanup, name='codepulse-pty-close', daemon=True)
+        self.cleanup_thread.start()
 
 
 class TerminalView(QPlainTextEdit):
@@ -211,6 +245,7 @@ class WorkspaceTerminal(QWidget):
         self.root = self.cwd = Path(owner.host.project).resolve()
         self.process = None
         self.worker = None
+        self._retired_workers = []
         self._pty_size = None
         self._bash = False
         self._pending = []
@@ -437,11 +472,20 @@ class WorkspaceTerminal(QWidget):
         self.reset(self.cwd)
         self.focus_input()
 
-    def shutdown(self):
+    def shutdown(self, *, wait=False):
         if self.worker is not None:
             worker, self.worker = self.worker, None
-            worker.stop()
-            worker.deleteLater()
+            worker.stop_async()
+            self._retired_workers.append(worker)
+        self._retired_workers = [worker for worker in self._retired_workers if not worker.cleanup_done.is_set()]
+        if wait:
+            # Allow normal cleanup at application exit, but a broken PTY must
+            # not prevent exit indefinitely. Reapers/readers are daemon threads
+            # and retain detached workers until no reader can emit anymore.
+            deadline = time.monotonic() + 3
+            for worker in self._retired_workers:
+                worker.cleanup_thread.join(timeout=max(0, deadline-time.monotonic()))
+            self._retired_workers = [worker for worker in self._retired_workers if not worker.cleanup_done.is_set()]
         self.process = None
         self._pty_size = None
         if hasattr(self, 'render_timer'):

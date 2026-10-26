@@ -81,6 +81,9 @@ class SessionController:
             self.project = Path(project).resolve()
             self.session_id = session_id
             self.generation = uuid.uuid4().hex
+            # Never serialize approvals or carry them into a reopened chat.
+            self.permission_grants = set()
+            self.mcp_session_grants = set()
             self.turn_id = ""
             self._turn_prepared = False
             self._pending_checkpoints = []
@@ -227,9 +230,14 @@ class SessionController:
 
     def create_agent(self, provider, registry, system, *, agent_factory=None, **options):
         from ..agent import Agent
+        permission = options.get('permission_engine')
+        if permission is not None:
+            permission.bind_session_grants(self.permission_grants)
         agent = (agent_factory or Agent)(provider, registry, system,
                                         context_runtime=self.runtime, file_history=self.file_history, **options)
         agent.turn_id = self.turn_id
+        from ..execution import ExecutionJournal
+        agent.execution_journal = ExecutionJournal(getattr(agent, 'cwd', registry.cwd))
         return agent
 
     def close(self):

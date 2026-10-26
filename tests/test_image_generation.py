@@ -77,6 +77,10 @@ def test_tool_publishes_verified_asset_and_text_metadata(tmp_path, monkeypatch, 
     assert result.image is None  # Text-only chat models receive a usable path.
     assert not list(tmp_path.rglob(".codepulse-image-*"))
     assert not registry.is_read_only("generate_image")
+    # 产物自带证据：完成度判定靠它，否则每轮生图都会被判「部分完成」。
+    assert result.verification["status"] == "passed"
+    assert result.verification["checks"][0]["evidence"]["path"] == info["path"]
+    assert result.verification["checks"][0]["evidence"]["width"] == 32
 
 
 @pytest.mark.parametrize("args,code", [
@@ -288,7 +292,8 @@ def test_agent_uses_real_generated_path_in_frontend_and_can_rewind(tmp_path, mon
                 yield StreamEnd(stop_reason="tool_calls")
             elif len(self.requests) == 2:
                 result = request.messages[-1].tool_results[0]
-                saved = json.loads(json.loads(result.content)["content"])
+                # 成功结果直接是 generate_image 自己的负载（原先要解两层包装）
+                saved = json.loads(result.content)
                 assert Image.open(saved["path"]).size == (32, 24)
                 assert result.image is None
                 yield ToolCallComplete("page", "write", {"path": "index.html", "content": '<img src="/images/hero.png" alt="Coffee shop">'})

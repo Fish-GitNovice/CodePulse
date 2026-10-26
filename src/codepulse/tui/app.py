@@ -63,6 +63,7 @@ from ..permission import PermissionEngine, PermissionRequest
 from ..config import ProviderConfig
 from ..config import MCPServerConfig, load_mcp_servers, project_mcp_server_names, remove_mcp_server, upsert_mcp_server
 from ..mcp.trust import DEFAULT_TRUST_PATH as MCP_TRUST_PATH
+from ..mcp.trust import describe_config as describe_mcp_config
 from ..mcp.trust import is_trusted as mcp_is_trusted
 from ..mcp.trust import load_trust as load_mcp_trust
 from ..mcp.trust import remember_trust as remember_mcp_trust
@@ -956,6 +957,10 @@ class CodePulseApp(SessionHost, App):
         self._apply_stream_animation()
         self.query_one("#topbar", Static).update(topbar_view(__version__))
         self.query_one("#log", Transcript).write(startup_block(self.cwd))
+        from ..permission.review import pending_notice
+        notice = pending_notice(self.permission_engine.rules)
+        if notice:
+            self.command_ui.println(notice)
         self._render_capability()
         self._refresh_statusbar()
         if self.mcp_manager is not None:
@@ -1017,11 +1022,12 @@ class CodePulseApp(SessionHost, App):
                 fingerprint = mcp_server_fingerprint(config)
                 if mcp_is_trusted(trust, self.cwd, config.name, fingerprint):
                     continue
-                source = config.command if config.type == "stdio" else config.url
+                details = describe_mcp_config(config)
+                lead = "启动时将在本机执行：" if config.type == "stdio" else "启动时将连接到："
                 message = (
-                    f"项目的 .codepulse.yaml 定义了 MCP 服务器「{config.name}」，启动时将在本机执行：\n"
-                    f"{source}\n\n"
-                    "来源不明的项目配置可能包含恶意命令。允许并记住该配置吗？"
+                    f"项目的 .codepulse.yaml 定义了 MCP 服务器「{config.name}」，{lead}\n"
+                    f"{details}\n\n"
+                    "来源不明的项目配置可能执行命令或把数据发往该地址。允许并记住该配置吗？"
                 )
                 if await self._confirm_modal(message):
                     remember_mcp_trust(MCP_TRUST_PATH, self.cwd, config.name, fingerprint)

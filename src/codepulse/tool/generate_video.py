@@ -80,7 +80,14 @@ class GenerateVideo(BaseTool):
             return Result("目标文件已存在，请使用新的视频文件名。", True, "file_exists")
         except BackupError as exc:
             return Result(str(exc), True, "backup_error")
+        duration_seconds = video_duration(data, suffix)
+        # 同上：文件已保存、容器能读出时长，就是这一轮的成果证据。
+        verification = {'status': 'passed', 'path': str(path), 'scope': 'generated_asset',
+                        'checks': [{'kind': 'file', 'passed': True,
+                                    'evidence': {'path': str(path), 'bytes': len(data),
+                                                 'duration_seconds': duration_seconds}}]}
         return Result(json.dumps({"status": "ok", "path": str(path), "bytes": len(data),
-                                  "duration_seconds": video_duration(data, suffix),
+                                  "duration_seconds": duration_seconds,
                                   "format": suffix.lstrip("."), "backend": "comfyui",
-                                  "message": "视频已保存，可从产物卡片打开预览或所在文件夹。"}, ensure_ascii=False))
+                                  "message": "视频已保存，可从产物卡片打开预览或所在文件夹。"}, ensure_ascii=False),
+                      verification=verification)

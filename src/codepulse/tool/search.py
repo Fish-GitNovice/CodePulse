@@ -38,6 +38,22 @@ def matches(path: str, pattern: str) -> bool:
     return match(0, 0)
 
 
+def display_path(file: Path, base: Path | None) -> str:
+    """结果路径尽量给成相对当前工作目录的形式。
+
+    绝对路径前缀在 100 条结果里要重复上百次（每次 30~60 字符），且模型
+    拿到后往往要再去掉前缀才能比对；相对路径更省 token，也能直接回传给
+    read/edit 等按项目根解析的工具。目录外的命中（additionalDirectories）
+    保持绝对路径，保证仍然可用。
+    """
+    if base is not None:
+        try:
+            return file.relative_to(base).as_posix()
+        except ValueError:
+            pass
+    return str(file)
+
+
 def iter_files(root: Path):
     if root.is_file():
         yield root
@@ -91,7 +107,7 @@ def _iter_files_uncached(root: Path):
 class Glob(BaseTool):
     name = "find"
     read_only = True
-    description = "按 glob 模式查找文件（如 **/*.py），最多返回 100 项。Git 项目遵循忽略规则；跳过依赖、缓存和 CodePulse 运行目录。"
+    description = "按 glob 模式查找文件（如 **/*.py），最多返回 100 项，路径相对当前工作目录。Git 项目遵循忽略规则；跳过依赖、缓存和 CodePulse 运行目录。"
     parameters = schema(["pattern"], pattern="相对于搜索根目录的 glob 模式", path="可选搜索目录，默认为当前工作目录")
 
     async def _execute(self, args: dict[str, Any]) -> Result:
@@ -107,7 +123,7 @@ class Glob(BaseTool):
                 if len(results) == MAX_RESULTS:
                     clipped = True
                     break
-                results.append(str(file))
+                results.append(display_path(file, self.cwd))
             if count >= MAX_SCAN_FILES:
                 clipped = True
                 break
@@ -118,7 +134,7 @@ class Glob(BaseTool):
 class Grep(BaseTool):
     name = "search"
     read_only = True
-    description = "用 Python 正则搜索文本，返回 文件:行号:内容。可选 path、glob 过滤。最多 100 条，每文件扫描前 256 KiB；Git 项目遵循忽略规则，跳过二进制、依赖和运行目录。"
+    description = "用 Python 正则搜索文本，返回 相对路径:行号:内容。可选 path、glob 过滤。最多 100 条，每文件扫描前 256 KiB；Git 项目遵循忽略规则，跳过二进制、依赖和运行目录。"
     parameters = schema(["pattern"], pattern="Python 正则表达式", path="可选文件或目录，默认工作目录", glob="可选文件名过滤，如 **/*.py")
 
     async def _execute(self, args: dict[str, Any]) -> Result:
@@ -129,7 +145,7 @@ class Grep(BaseTool):
             files = await asyncio.to_thread(lambda: [str(path) for path in iter_files(root)])
         except Exception as exc:
             return Result(f"{type(exc).__name__}: {exc}", True, "search_error")
-        payload = {**args, "path": str(self.path(str(root)))}
+        payload = {**args, "path": str(self.path(str(root))), "base": str(self.cwd)}
         return await search_pool().execute(payload, files)
 
 
@@ -143,6 +159,9 @@ def grep_sync(args: dict[str, Any], files=None) -> Result:
         if len(args["pattern"]) > 1000:
             return Result("正则表达式超过 1000 字符上限", True, "size_limit")
         root = Path(args["path"])
+        # 结果路径的展示基准（当前工作目录）；直接调用 grep_sync 的测试与
+        # 旧调用方不带该键，回退绝对路径。
+        base = Path(args["base"]) if args.get("base") else None
         results = []
         clipped = False
         if files is None:
@@ -170,7 +189,7 @@ def grep_sync(args: dict[str, Any], files=None) -> Result:
                                 if len(results) == MAX_RESULTS:
                                     clipped = True
                                     break
-                                results.append(f"{file}:{line_number}:{line[:2000]}")
+                                results.append(f"{display_path(file, base)}:{line_number}:{line[:2000]}")
                         if len(results) == MAX_RESULTS:
                             clipped = True
                             break

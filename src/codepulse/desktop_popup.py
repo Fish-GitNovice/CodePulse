@@ -2,18 +2,21 @@
 from __future__ import annotations
 
 from pathlib import Path
+from math import ceil
 
 from PySide6.QtCore import QByteArray, QEvent, QObject, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPalette, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPalette, QPen, QPixmap, QTextLayout, QTextOption
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from . import desktop_theme as theme
 from .desktop_tooltip import anchored_position
-from .desktop_typography import FONT_STACK_CSS, apply_font_weight, text_font
+from .desktop_typography import FONT_STACK_CSS, apply_font_weight, text_font, ui_px, ui_scale, remember_font
 
 
 POPUP_MARGIN = 8
+POPUP_ROW_HEIGHT = 30
+POPUP_MAX_WIDTH = 320
 # 弹层被"点触发器"那一下收起后，触发器上那道一次性闸门的存活时间（毫秒）。
 # 只用来兜住 Qt 的重放（实测比收起晚不止一轮事件循环），远短于用户再点一次
 # 的正常间隔，不会让人"点了没反应"。
@@ -71,9 +74,9 @@ def _bold(size: int) -> QFont:
     return font
 
 
-def popup_font(size: int, weight: int = 400) -> QFont:
+def popup_font(size: int, weight: int = 400, *, scaled=True) -> QFont:
     """Use the reading face for menu text, including custom-painted rows."""
-    font = text_font(size)
+    font = text_font(size, scaled=scaled)
     apply_font_weight(font, weight)
     return font
 
@@ -86,11 +89,12 @@ def refresh_popup_fonts(root):
     for widget in (root, *root.findChildren(QWidget)):
         current = widget.font()
         font = popup_font(current.pixelSize() if current.pixelSize() > 0 else 14,
-                          int(current.weight()))
+                          int(current.weight()), scaled=False)
         font.setItalic(current.italic())
         if current.fixedPitch() or any(name in MONO_STACK for name in current.families()):
             continue
         if current != font:
+            remember_font(font, font.pixelSize() / ui_scale())
             widget.setFont(font)
 
 
@@ -414,18 +418,17 @@ def style_combo_popup(combo):
 # * 尺寸是**算出来的**（宽度有上限、标题最多两行），不是让内容撑开——用户明确要求
 #   "不要这么长"：把整条项目路径铺开会把卡片撑到四百多像素。
 
-CARD_MAX_TITLE_W = 300
-CARD_PAD_X = 14
-CARD_PAD_Y = 12
-CARD_META_GAP = 10
-CARD_ROW_GAP = 8
-CARD_TITLE_MIN_W = 96
+CARD_MAX_TITLE_W = 280
+CARD_PAD_X = 12
+CARD_PAD_Y = 10
+CARD_ROW_GAP = 6
+CARD_TITLE_MIN_W = 160
 # 卡片与锚点（会话行）之间的缝。跟原生提示的 `TIP_GAP` 同源：两处都是"贴着锚点
 # 留一口气"，数值一致才不会看起来是两套东西。
 CARD_GAP = 10
 
 HOVER_CARD_STYLE = f"""
-QWidget {{ background: transparent; color: {POPUP_INK}; font-family: {FONT_STACK_CSS}; font-size:15px; }}
+QWidget {{ background: transparent; color: {POPUP_INK}; font-family: {FONT_STACK_CSS}; }}
 QLabel {{ border: none; background: transparent; }}
 """
 
@@ -474,33 +477,31 @@ class HoverCard(QWidget):
                                   POPUP_MARGIN + CARD_PAD_X, POPUP_MARGIN + CARD_PAD_Y)
         layout.setSpacing(CARD_ROW_GAP)
 
-        head = QHBoxLayout()
-        head.setSpacing(CARD_META_GAP)
         self.title = QLabel("")
         self.title.setWordWrap(True)
+        self.title.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.title.setTextFormat(Qt.TextFormat.PlainText)
         self.title.setFont(_bold(14))
-        theme.style_widget(self.title, "color:@ink;")
-        head.addWidget(self.title)
-        head.addStretch(1)
+        # Local size declarations survive the window's QWidget font rule.
+        # setFont() alone is overridden when Qt repolishes a cached card.
+        theme.style_widget(self.title, "color:@ink; font-size:14px; font-weight:700;")
+        layout.addWidget(self.title)
         self.meta = QWidget()
         meta = QHBoxLayout(self.meta)
-        meta.setContentsMargins(0, 2, 0, 0)
+        meta.setContentsMargins(0, 0, 0, 0)
         meta.setSpacing(5)
         self.device = QLabel()
         meta.addWidget(self.device)
         self.time = QLabel("")
         self.time.setFont(text_font(12))
-        theme.style_widget(self.time, "color:@muted;")
+        theme.style_widget(self.time, "color:@muted; font-size:12px;")
         meta.addWidget(self.time)
-        head.addWidget(self.meta, 0, Qt.AlignmentFlag.AlignTop)
-        layout.addLayout(head)
 
         self.preview = QLabel("")
         self.preview.setWordWrap(True)
         self.preview.setTextFormat(Qt.TextFormat.PlainText)
         self.preview.setFont(text_font(13))
-        theme.style_widget(self.preview, "color:@muted;")
+        theme.style_widget(self.preview, "color:@muted; font-size:13px;")
         self.preview.setVisible(False)
         layout.addWidget(self.preview)
 
@@ -511,9 +512,10 @@ class HoverCard(QWidget):
         self.project = QLabel("")
         self.project.setTextFormat(Qt.TextFormat.PlainText)
         self.project.setFont(text_font(13))
-        theme.style_widget(self.project, "color:@ink;")
+        theme.style_widget(self.project, "color:@ink; font-size:13px;")
         row.addWidget(self.project)
         row.addStretch(1)
+        row.addWidget(self.meta)
         layout.addLayout(row)
 
         # The card itself owns the click; labels must not swallow it.
@@ -526,17 +528,22 @@ class HoverCard(QWidget):
         """填内容、按锚点摆好再显示。`anchor` 是锚点在**父控件坐标**里的矩形。"""
         dpr = self.devicePixelRatioF()
         self.title.setText(title)
+        self.title.setAccessibleName(title)
         self.time.setText(meta)
         self.project.setText(project)
+        self.project.setAccessibleName(project)
         self.device.setPixmap(glyph_pixmap("card-monitor", theme.token("muted"), 14, dpr))
         self.folder.setPixmap(glyph_pixmap("card-folder", theme.token("muted"), 15, dpr))
         self.preview.setText(preview or "")
+        self.preview.setAccessibleName(preview or "")
         self.preview.setVisible(bool(preview))
+        # Polish fonts before measuring: stylesheet/inherited fonts can otherwise
+        # reserve several lines that disappear after the card is shown.
+        refresh_popup_fonts(self)
         self._fit(title, preview)
         self._place(anchor)
         self.raise_()
         self.show()
-        refresh_popup_fonts(self)
 
     def enterEvent(self, event):
         super().enterEvent(event)
@@ -564,53 +571,63 @@ class HoverCard(QWidget):
         super().mouseReleaseEvent(event)
 
     def _fit(self, title: str, preview: str | None = None) -> None:
-        """尺寸**算出来**，不靠布局的 sizeHint。
-
-        两条都不能省：
-
-        * 宽度要封顶——用户明确要求"不要这么长"：把整条项目路径铺开会把卡片撑到
-          四百多像素。长标题折行，而不是把卡片拉长；
-        * 不能依赖 `adjustSize()`——卡片第一次显示前布局还没激活，`sizeHint()` 拿到
-          的是激活前的旧值，卡片会定格在一个过窄的框里（实测 197 的意图、80 的实际）。
-          所以这里把四项宽度直接加起来 `setFixedSize()`，跟布局什么时候激活无关。
-        """
+        """Bound the card width and measure just the visible lines, without stretch."""
         natural = QFontMetrics(self.title.font()).horizontalAdvance(title)
-        title_width = max(CARD_TITLE_MIN_W, min(natural, CARD_MAX_TITLE_W))
-        self.title.setFixedWidth(title_width)
-        title_height = self.title.heightForWidth(title_width)
-        if title_height <= 0:
-            title_height = self.title.sizeHint().height()
-        self.title.setFixedHeight(title_height)
+        content_width = max(ui_px(CARD_TITLE_MIN_W), min(natural, ui_px(CARD_MAX_TITLE_W)))
+        title_height = self._fit_text(self.title, title, content_width)
 
         meta_width = self.meta.sizeHint().width()
-        content_width = title_width + CARD_META_GAP + meta_width
+        project_width = max(1, content_width - self.folder.sizeHint().width() - 14 - meta_width)
+        project = self.project.text()
+        self.project.setText(self.project.fontMetrics().elidedText(project, Qt.TextElideMode.ElideRight, project_width))
+        self.project.setMaximumWidth(project_width)
         if preview is None:
             preview = self.preview.text()
         preview_block = 0
         if preview:
-            metrics = QFontMetrics(self.preview.font())
-            # Two lines at this width; keep a real ellipsis instead of letting
-            # QLabel clip a half-visible third line.
-            sample = "中" if any(ord(char) > 127 for char in preview) else "M"
-            per_line = max(8, content_width // max(1, metrics.horizontalAdvance(sample)))
-            limit = max(16, per_line * 2)
-            if len(preview) > limit:
-                preview = preview[:max(1, limit - 1)].rstrip() + "…"
-            self.preview.setText(preview)
-            self.preview.setFixedWidth(content_width)
-            preview_height = self.preview.heightForWidth(content_width)
-            if preview_height <= 0:
-                preview_height = metrics.height()
-            preview_height = min(preview_height, metrics.lineSpacing() * 2 + 2)
-            self.preview.setFixedHeight(preview_height)
+            preview_height = self._fit_text(self.preview, preview, content_width)
             preview_block = CARD_ROW_GAP + preview_height
 
         row_height = max(self.folder.sizeHint().height(),
                          self.project.sizeHint().height(),
-                         self.project.fontMetrics().height())
+                         self.project.fontMetrics().height(), self.meta.sizeHint().height())
         self.setFixedSize(POPUP_MARGIN * 2 + CARD_PAD_X * 2 + content_width,
                           POPUP_MARGIN * 2 + CARD_PAD_Y * 2 + title_height
                           + preview_block + CARD_ROW_GAP + row_height)
+
+    @staticmethod
+    def _fit_text(label: QLabel, text: str, width: int) -> int:
+        text = " ".join(text.split())
+        shaped = QTextLayout(text, label.font())
+        option = QTextOption()
+        option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        shaped.setTextOption(option)
+        shaped.beginLayout()
+        lines = []
+        for _ in range(3):
+            line = shaped.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(width)
+            lines.append(line)
+        shaped.endLayout()
+        if len(lines) > 2:
+            last = lines[1]
+            start, end = last.textStart(), last.textStart() + last.textLength()
+            # Qt positions count UTF-16 units, including two units for emoji.
+            encoded = text.encode("utf-16-le")
+            prefix = encoded[:start*2].decode("utf-16-le")
+            tail = encoded[start*2:end*2].decode("utf-16-le")
+            tail = label.fontMetrics().elidedText(tail.rstrip() + "…", Qt.TextElideMode.ElideRight, width)
+            text = prefix.rstrip() + "\n" + tail
+        label.setText(text)
+        label.setFixedWidth(width)
+        # QLabel's heightForWidth can retain the previous fixed height when
+        # reusing a card. Measure shaped lines so a short preview shrinks again.
+        height = max(label.fontMetrics().height(), ceil(sum(line.height() for line in lines[:2])))
+        height = min(height, label.fontMetrics().lineSpacing() * 2 + 2)
+        label.setFixedHeight(height)
+        return height
 
     def _place(self, anchor: QRect) -> None:
         # 顶对齐锚点行：卡片和它标注的那一行从同一条上边线开始，视线不用来回找。

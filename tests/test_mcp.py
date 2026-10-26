@@ -3,6 +3,8 @@ import json
 import sys
 import textwrap
 
+import yaml
+
 from codepulse.config import load_mcp_servers
 from codepulse.mcp import MCPManager
 from codepulse.mcp.client import MCPError, _HTTPTransport, _StdioTransport
@@ -21,6 +23,36 @@ def test_mcp_config_merges_and_expands_only_secret_values(monkeypatch, tmp_path)
     assert servers[0].url == "https://project.invalid"
     assert servers[1].command == "literal-${MCP_TOKEN}"
     assert servers[1].args == ("${MCP_TOKEN}",)
+
+
+def test_http_mcp_url_rejects_non_http_schemes_and_credentials(tmp_path, capsys):
+    payload = {
+        "mcp_servers": {
+            "file": {"type": "http", "url": "file:///C:/Windows/win.ini"},
+            "data": {"type": "http", "url": "data:text/plain,hello"},
+            "credentials": {"type": "http", "url": "https://user:pass@example.invalid"},
+            "missing_host": {"type": "http", "url": "https:///path"},
+            "ok": {"type": "http", "url": "http://127.0.0.1:3921/mcp"},
+        }
+    }
+    (tmp_path / ".codepulse.yaml").write_text(yaml.safe_dump(payload), encoding="utf-8")
+    servers = load_mcp_servers(tmp_path, user_config=tmp_path / "absent.yaml")
+    assert [(item.name, item.url) for item in servers] == [("ok", "http://127.0.0.1:3921/mcp")]
+    warnings = capsys.readouterr().err
+    for name in ("file", "data", "credentials", "missing_host"):
+        assert name in warnings
+
+
+def test_client_rechecks_http_url_before_urlopen(tmp_path):
+    from codepulse.config import MCPServerConfig
+
+    async def check():
+        manager = MCPManager([MCPServerConfig("bad", "http", url="file:///C:/Windows/win.ini")])
+        assert await manager.connect_all() == []
+        assert "bad" in manager.errors and "http(s)" in manager.errors["bad"]
+        await manager.close()
+
+    asyncio.run(check())
 
 
 def _server_script() -> str:

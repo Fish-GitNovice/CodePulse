@@ -1,10 +1,12 @@
 """One composer entry for model selection and real reasoning effort."""
-from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, QStringListModel, Qt, Signal
 from PySide6.QtGui import QFontMetrics, QPainter, QPen
-from PySide6.QtWidgets import QPushButton, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QAbstractItemView, QListView, QPushButton, QScrollArea,
+                               QStyledItemDelegate, QStyle, QVBoxLayout, QWidget)
 
 from . import desktop_theme as theme
-from .desktop_popup import POPUP_MARGIN
+from .desktop_typography import ui_px, set_ui_height
+from .desktop_popup import POPUP_MARGIN, POPUP_ROW_HEIGHT
 from .desktop_ui import draw_chevron, elide, ui_font
 from .glass.controls import (
     FLAT_SELECTOR_ARROW, FLAT_SELECTOR_PAD, FLAT_SELECTOR_SLACK,
@@ -32,11 +34,11 @@ class ModelReasoningSelector(GlassSelector):
         if selector is None:
             return ""
         if not selector.isEnabled():
-            return '已关闭' if selector.text() == '已关闭' else ''
-        return selector.text() or "默认"
+            return 'Off' if selector.text() == 'Off' else ''
+        return selector.text() or "Default"
 
     def refresh_summary(self, *_args):
-        self.setAccessibleName(f"模型：{self.text()}，推理等级：{self.level_text() or '不支持'}")
+        self.setAccessibleName(f"模型：{self.text()}，推理等级：{self.level_text() or 'Not supported'}")
         self.updateGeometry()
         self.update()
 
@@ -106,10 +108,12 @@ class ModelReasoningSelector(GlassSelector):
 
 
 class ModelSettingsRow(QPushButton):
+    HEIGHT = 32
+
     def __init__(self, popup, title, value, selector):
         super().__init__(title, popup)
         self.popup, self.value, self.selector = popup, value, selector
-        self.setFixedHeight(38)
+        set_ui_height(self, self.HEIGHT)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(f"{title}：{value}")
         self.setAttribute(Qt.WidgetAttribute.WA_Hover)
@@ -125,10 +129,10 @@ class ModelSettingsRow(QPushButton):
             font = ui_font(14, 400)
             painter.setFont(font)
             painter.setPen(theme.token_color("ink" if self.isEnabled() else "faint"))
-            painter.drawText(QRectF(12, 0, 83, self.height()), Qt.AlignmentFlag.AlignVCenter, self.text())
+            painter.drawText(QRectF(12, 0, ui_px(83), self.height()), Qt.AlignmentFlag.AlignVCenter, self.text())
             painter.setPen(theme.token_color("muted" if self.isEnabled() else "faint"))
-            value_width = max(1, self.width()-122)
-            painter.drawText(QRectF(96, 0, value_width, self.height()),
+            value_width = max(1, self.width()-ui_px(122))
+            painter.drawText(QRectF(ui_px(96), 0, value_width, self.height()),
                              Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
                              elide(self.value, font, value_width))
             draw_chevron(painter, QPointF(self.width()-13, self.height()/2), size=3,
@@ -139,7 +143,7 @@ class ModelSettingsRow(QPushButton):
 
 
 class ModelSettingsPopup(GlassPopup):
-    corner_radius = 18
+    corner_radius = 12
 
     def __init__(self, selector):
         super().__init__(selector)
@@ -147,7 +151,7 @@ class ModelSettingsPopup(GlassPopup):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.choice_page = None
         self.active_row = None
-        self.setFixedWidth(300)
+        self.setFixedWidth(ui_px(280))
         layout = QVBoxLayout(self)
         layout.setContentsMargins(POPUP_MARGIN+5, POPUP_MARGIN+5, POPUP_MARGIN+5, POPUP_MARGIN+5)
         layout.setSpacing(0)
@@ -158,11 +162,11 @@ class ModelSettingsPopup(GlassPopup):
         layout.addWidget(self.main_page)
         effort = selector.reasoning_selector
         self.rows = [ModelSettingsRow(self, "模型", selector.text(), selector),
-                     ModelSettingsRow(self, "推理等级", selector.level_text() or "不支持", effort)]
+                     ModelSettingsRow(self, "推理等级", selector.level_text() or "Not supported", effort)]
         self.rows[1].setEnabled(effort is not None and effort.isEnabled() and effort.count() > 0)
         for row in self.rows:
             main_layout.addWidget(row)
-        self.setFixedHeight(2*(POPUP_MARGIN+5) + 38*len(self.rows))
+        self.setFixedHeight(2*(POPUP_MARGIN+5) + ui_px(ModelSettingsRow.HEIGHT)*len(self.rows))
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -191,7 +195,7 @@ class ModelSettingsPopup(GlassPopup):
         page.hide()
         page.deleteLater()
         self.main_page.show()
-        self.setFixedHeight(2*(POPUP_MARGIN+5) + 38*len(self.rows))
+        self.setFixedHeight(2*(POPUP_MARGIN+5) + ui_px(ModelSettingsRow.HEIGHT)*len(self.rows))
         self.layout().activate()
         self.selector.position_popup()
         self.active_row.setFocus(Qt.FocusReason.PopupFocusReason)
@@ -228,7 +232,7 @@ class CompactModelChoiceRow(QPushButton):
         super().__init__(title, popup)
         self.popup, self.index, self.checked = popup, index, checked
         self.label_font = ui_font(14, 500 if checked else 400, tracking=0)
-        self.setFixedHeight(34)
+        set_ui_height(self, POPUP_ROW_HEIGHT)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(title)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover)
@@ -262,6 +266,46 @@ class CompactModelChoiceRow(QPushButton):
             self.popup.keyPressEvent(event)
 
 
+class _ModelChoiceDelegate(QStyledItemDelegate):
+    def __init__(self, choices, parent):
+        super().__init__(parent)
+        self.choices = choices
+        self.fonts = [ui_font(14, 400), ui_font(14, 500)]
+
+    def sizeHint(self, option, index):
+        return QSize(100, ui_px(POPUP_ROW_HEIGHT))
+
+    def paint(self, painter, option, index):
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(option.rect).adjusted(1, 1, -1, -1)
+        if option.state & (QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_Selected):
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(theme.token_color('hover'))
+            painter.drawRoundedRect(rect, 15, 15)
+        checked = index.row() == self.choices.selector.currentIndex()
+        font = self.fonts[checked]
+        painter.setFont(font)
+        painter.setPen(theme.token_color('ink'))
+        painter.drawText(rect.adjusted(10, 0, -32, 0), Qt.AlignmentFlag.AlignVCenter,
+                         elide(str(index.data() or ''), font, max(1, int(rect.width())-42)))
+        if checked:
+            pen = QPen(theme.token_color('ink_soft'), 1.4)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            x, y = rect.right()-19, rect.center().y()
+            painter.drawLine(QPointF(x-4, y), QPointF(x-1, y+3))
+            painter.drawLine(QPointF(x-1, y+3), QPointF(x+5, y-4))
+        painter.restore()
+
+
+class _ModelChoiceList(QListView):
+    def keyPressEvent(self, event):
+        self.parentWidget().keyPressEvent(event)
+        if not event.isAccepted():
+            super().keyPressEvent(event)
+
+
 class CompactModelChoices(QWidget):
     """Embedded choice page; the owning popup remains the only window."""
 
@@ -270,6 +314,28 @@ class CompactModelChoices(QWidget):
         self.root, self.selector = root, selector
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        self.rows = []
+        self.view = None
+        if len(selector.items) > 80:
+            # A model/view list paints visible rows rather than constructing a
+            # button, font and layout item for every configured model.
+            self.view = view = _ModelChoiceList(self)
+            self.model = QStringListModel([item[0] for item in selector.items], view)
+            view.setModel(self.model)
+            view.setItemDelegate(_ModelChoiceDelegate(self, view))
+            view.setFrameShape(QListView.Shape.NoFrame)
+            view.setUniformItemSizes(True)
+            view.setMouseTracking(True)
+            view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+            view.setStyleSheet('QListView { background:transparent; border:0; padding:0; outline:none; }')
+            view.viewport().setAutoFillBackground(False)
+            view.clicked.connect(lambda index: self.choose(index.row()))
+            view.activated.connect(lambda index: self.choose(index.row()))
+            self.scroll = view
+            view.setFixedHeight(min(ui_px(270), len(selector.items)*ui_px(POPUP_ROW_HEIGHT)))
+            layout.addWidget(view)
+            return
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -277,17 +343,22 @@ class CompactModelChoices(QWidget):
         choices = QVBoxLayout(content)
         choices.setContentsMargins(0, 0, 0, 0)
         choices.setSpacing(0)
-        self.rows = []
         for index, item in enumerate(selector.items):
             row = CompactModelChoiceRow(self, index, item[0], index == selector.currentIndex())
             choices.addWidget(row)
             self.rows.append(row)
         self.scroll = scroll
         scroll.setWidget(content)
-        scroll.setFixedHeight(min(306, len(self.rows)*34))
+        scroll.setFixedHeight(min(ui_px(270), len(self.rows)*ui_px(POPUP_ROW_HEIGHT)))
         layout.addWidget(scroll)
 
     def focus_current(self):
+        if self.view is not None:
+            index = self.model.index(max(0, self.selector.currentIndex()), 0)
+            self.view.setCurrentIndex(index)
+            self.view.scrollTo(index)
+            self.view.setFocus(Qt.FocusReason.PopupFocusReason)
+            return
         if self.rows:
             self.rows[max(0, self.selector.currentIndex())].setFocus(Qt.FocusReason.PopupFocusReason)
 
@@ -307,12 +378,24 @@ class CompactModelChoices(QWidget):
         key = event.key()
         if key in {Qt.Key.Key_Escape, Qt.Key.Key_Left}:
             self.root.show_main_page()
+        elif self.view is not None and key in {Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space}:
+            self.choose(self.view.currentIndex().row())
         elif key in {Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Home, Qt.Key.Key_End}:
-            current = next((i for i, row in enumerate(self.rows) if row.hasFocus()), 0)
-            target = (0 if key == Qt.Key.Key_Home else len(self.rows)-1 if key == Qt.Key.Key_End
-                      else (current+(1 if key == Qt.Key.Key_Down else -1)) % len(self.rows))
-            self.rows[target].setFocus()
-            self.scroll.ensureWidgetVisible(self.rows[target])
+            count = self.model.rowCount() if self.view is not None else len(self.rows)
+            if not count:
+                event.accept()
+                return
+            current = (self.view.currentIndex().row() if self.view is not None else
+                       next((i for i, row in enumerate(self.rows) if row.hasFocus()), 0))
+            target = (0 if key == Qt.Key.Key_Home else count-1 if key == Qt.Key.Key_End
+                      else (current+(1 if key == Qt.Key.Key_Down else -1)) % count)
+            if self.view is not None:
+                index = self.model.index(target, 0)
+                self.view.setCurrentIndex(index)
+                self.view.scrollTo(index)
+            else:
+                self.rows[target].setFocus()
+                self.scroll.ensureWidgetVisible(self.rows[target])
         else:
             event.ignore()
             return

@@ -166,7 +166,7 @@ def test_the_activity_summary_respects_the_show_elapsed_setting(window):
     activity.elapsed = 5
     activity.tick()
     QApplication.processEvents()
-    assert "用时 5秒" in activity.summary_toggle.text(), activity.summary_toggle.text()
+    assert "用时 5s" in activity.summary_toggle.text(), activity.summary_toggle.text()
 
     window.preferences = replace(window.preferences, show_elapsed=False)
     window._restore_preferences()

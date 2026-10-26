@@ -4,11 +4,12 @@ from time import monotonic
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
-from PySide6.QtGui import QMouseEvent, QWheelEvent
+from PySide6.QtGui import QEnterEvent, QImage, QMouseEvent, QPainter, QWheelEvent
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QListWidget, QListWidgetItem, QStyle, QStyleOptionSlider, QStyleOptionViewItem
 
 from codepulse import desktop_glass
+from codepulse import desktop_theme as theme
 from codepulse import desktop_navigation as navigation
 from codepulse import sessions as session_store
 from codepulse.conversation import Conversation
@@ -23,6 +24,45 @@ def qapp():
     app.setStyle("Fusion")
     app.setQuitOnLastWindowClosed(False)
     yield app
+
+
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+@pytest.mark.parametrize('compact', [True, False])
+@pytest.mark.parametrize('pinned,running', [(False, True), (True, False), (True, True)])
+def test_session_status_dots_do_not_erase_title(qapp, mode, compact, pinned, running):
+    before = theme.current()
+    theme.set_theme(mode)
+    listing = QListWidget()
+    listing.setProperty('compactConversation', compact)
+    item = QListWidgetItem('会话标题应该始终显示', listing)
+    delegate = navigation.ConversationDelegate(listing)
+    option = QStyleOptionViewItem()
+    option.widget = listing
+    option.rect = QRect(0, 0, 300, 30 if compact else 52)
+    option.state = QStyle.StateFlag.State_Enabled | QStyle.StateFlag.State_Selected
+
+    def render(is_pinned, is_running):
+        item.setData(navigation.PINNED_ROLE, is_pinned)
+        item.setData(navigation.RUNNING_ROLE, is_running)
+        image = QImage(option.rect.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        try:
+            delegate.paint(painter, option, listing.model().index(0, 0))
+        finally:
+            painter.end()
+        # Exclude the status dot and the menu; compare the actual title pixels.
+        return image.copy(QRect(40, 1, 180, 28))
+
+    try:
+        reference = render(False, False)
+        assert len({reference.pixel(x, y) for x in range(reference.width())
+                    for y in range(reference.height())}) > 3
+        assert render(pinned, running) == reference
+        assert render(False, False) == reference
+    finally:
+        listing.close()
+        theme.set_theme(before)
 
 
 @pytest.fixture
@@ -51,6 +91,97 @@ def client(qapp, monkeypatch, tmp_path):
     qapp.processEvents()
 
 
+def _seed_project_sessions(client):
+    """侧栏两个列表都能点：空间树下展开着的会话 + 「最近」区。"""
+    client.resize(1200, 900)
+    client.projects_heading.setChecked(True)
+    client.recent_heading.setChecked(True)
+    QTest.qWait(HeightDisclosure.DURATION + 40)
+    qapp = QApplication.instance()
+    qapp.processEvents()
+    navigation = client.sidebar_navigation
+    tree = navigation.project_lists[client.project]
+    recent = client.recent_box
+    assert tree.count() > 1 and recent.count() > 1
+    return tree, recent
+
+
+def _click_row(client, listing, index):
+    """真点一下某一行，并等它真的被打开（打开走的是排队定时器）。"""
+    item = listing.item(index)
+    session_id = item.data(Qt.ItemDataRole.UserRole)
+    QTest.mouseClick(listing.viewport(), Qt.MouseButton.LeftButton,
+                     pos=listing.visualItemRect(item).center())
+    deadline = monotonic() + 3
+    while client.session_id != session_id and monotonic() < deadline:
+        QTest.qWait(5)
+    assert client.session_id == session_id
+    return session_id
+
+
+def _row_of(listing, session_id):
+    return next(index for index in range(listing.count())
+                if listing.item(index).data(Qt.ItemDataRole.UserRole) == session_id)
+
+
+def test_clicking_recent_row_moves_the_highlight_off_the_space_tree(client, qapp):
+    """点「最近」里的会话：只有那一行有底色，空间树不再跟着点亮。"""
+    tree, recent = _seed_project_sessions(client)
+    navigation = client.sidebar_navigation
+
+    # 先选一条走空间树：它应该只有树里那一行亮。
+    tree_id = tree.item(1).data(Qt.ItemDataRole.UserRole)
+    client._open_selected_session(tree.item(1))
+    qapp.processEvents()
+    _click_row(client, tree, _row_of(navigation.project_lists[client.project], tree_id))
+    qapp.processEvents()
+    assert navigation.project_lists[client.project].currentItem() is not None
+
+    # 再从「最近」里点开另一条：树里的旧高亮要收掉，只剩「最近」这一行。
+    recent_id = next(recent.item(index).data(Qt.ItemDataRole.UserRole)
+                     for index in range(recent.count())
+                     if recent.item(index).data(Qt.ItemDataRole.UserRole) != tree_id)
+    client._open_selected_session(recent.item(_row_of(recent, recent_id)))
+    qapp.processEvents()
+    _click_row(client, recent, _row_of(recent, recent_id))
+    qapp.processEvents()
+
+    current = recent.currentItem()
+    assert current is not None and current.isSelected()
+    assert current.data(Qt.ItemDataRole.UserRole) == recent_id
+    tree = navigation.project_lists[client.project]
+    assert tree.currentItem() is None and not tree.selectedItems()
+    assert not client.project_buttons[client.project].property("projectActive")
+
+
+def test_clicking_space_tree_row_moves_the_highlight_off_recent(client, qapp):
+    """点空间树里的会话：只有那一行有底色，「最近」不再跟着点亮。"""
+    tree, recent = _seed_project_sessions(client)
+    navigation = client.sidebar_navigation
+
+    recent_id = recent.item(1).data(Qt.ItemDataRole.UserRole)
+    client._open_selected_session(recent.item(_row_of(recent, recent_id)))
+    qapp.processEvents()
+    _click_row(client, recent, _row_of(recent, recent_id))
+    qapp.processEvents()
+    assert recent.currentItem() is not None
+
+    tree = navigation.project_lists[client.project]
+    tree_id = next(tree.item(index).data(Qt.ItemDataRole.UserRole)
+                   for index in range(tree.count())
+                   if tree.item(index).data(Qt.ItemDataRole.UserRole) != recent_id)
+    client._open_selected_session(tree.item(_row_of(tree, tree_id)))
+    qapp.processEvents()
+    _click_row(client, tree, _row_of(tree, tree_id))
+    qapp.processEvents()
+
+    tree = navigation.project_lists[client.project]
+    current = tree.currentItem()
+    assert current is not None and current.isSelected()
+    assert current.data(Qt.ItemDataRole.UserRole) == tree_id
+    assert client.recent_box.currentItem() is None and not client.recent_box.selectedItems()
+
+
 def test_opening_project_conversation_keeps_its_list_and_buttons(client, qapp):
     navigation = client.sidebar_navigation
     listing = navigation.project_lists[client.project]
@@ -63,8 +194,8 @@ def test_opening_project_conversation_keeps_its_list_and_buttons(client, qapp):
 
     assert navigation.project_lists[client.project] is listing
     assert client.project_buttons[client.project] is button
-    assert listing.currentItem() is target
-    assert target.isSelected()
+    # 打开会话只是换页面，不替用户点亮任何一行：高亮只跟点击走。
+    assert listing.currentItem() is None and not listing.selectedItems()
     assert client.session_id == identity
     assert identity in {listing.item(i).data(Qt.ItemDataRole.UserRole) for i in range(listing.count())}
 
@@ -186,7 +317,6 @@ def test_switching_selection_does_not_reset_project_scroll(client, qapp):
 
     assert navigation.project_lists[client.project] is listing
     assert bar.value() == 80
-    assert listing.currentItem() is target
 
 
 def test_spaces_and_recent_share_edge_scrollbar_and_fixed_footer(client, qapp):
@@ -227,6 +357,55 @@ def test_spaces_and_recent_share_edge_scrollbar_and_fixed_footer(client, qapp):
         qapp.sendEvent(viewport, event)
         qapp.processEvents()
         assert bar.value() > 0
+
+
+@pytest.mark.parametrize('appearance', ['light', 'dark'])
+def test_sidebar_scrollbar_only_paints_while_hovered_without_shifting_content(client, qapp, appearance):
+    client.apply_theme(appearance)
+    client.resize(1200, 720)
+    client.projects_heading.setChecked(True)
+    client.recent_heading.setChecked(True)
+    QTest.qWait(HeightDisclosure.DURATION + 40)
+    sidebar = client.navigation_sidebar
+    scroll = client.navigation_scroll
+    bar = scroll.verticalScrollBar()
+    bar.setValue(0)
+    assert bar.maximum() > 0
+    viewport = scroll.viewport().geometry()
+
+    def enter(widget):
+        point = widget.rect().center()
+        qapp.sendEvent(widget, QEnterEvent(QPointF(point), QPointF(point), QPointF(widget.mapToGlobal(point))))
+        qapp.processEvents()
+
+    def thumb_color():
+        option = QStyleOptionSlider()
+        bar.initStyleOption(option)
+        thumb = bar.style().subControlRect(QStyle.ComplexControl.CC_ScrollBar, option,
+                                          QStyle.SubControl.SC_ScrollBarSlider, bar)
+        image = bar.grab().toImage()
+        point = thumb.center()
+        ratio = image.devicePixelRatio()
+        return image.pixelColor(round(point.x()*ratio), round(point.y()*ratio))
+
+    qapp.sendEvent(sidebar, QEvent(QEvent.Type.Leave))
+    hidden = thumb_color()
+    assert not bar.property('sidebarHovered')
+    enter(sidebar)
+    assert bar.property('sidebarHovered')
+    shown = thumb_color()
+    assert shown == theme.token_color('faint') and shown != hidden
+    # Header, nested lists and the settings footer all belong to the sidebar.
+    for child in [client.new_button, client.recent_box.viewport(), client.sidebar_navigation.settings_destination]:
+        enter(child)
+        qapp.sendEvent(child, QEvent(QEvent.Type.Leave))
+        assert bar.property('sidebarHovered') and thumb_color() == shown
+    bar.setValue(80)
+    qapp.sendEvent(sidebar, QEvent(QEvent.Type.Leave))
+    assert not bar.property('sidebarHovered')
+    assert thumb_color() == hidden
+    assert bar.value() == 80 and scroll.viewport().geometry() == viewport
+    assert bar.isVisible()  # The reserved gutter prevents list reflow.
 
 
 def test_recent_heading_follows_space_contents_when_groups_toggle(client, qapp):
@@ -554,23 +733,23 @@ def test_opening_recent_chat_moves_existing_row_instead_of_replacing_it(client, 
     qapp.processEvents()
     assert listing.item(0) is target
     assert client.session_id == identity
-    assert listing.currentItem() is target
     assert all(listing.item(index) is rows[listing.item(index).data(Qt.ItemDataRole.UserRole)]
                for index in range(listing.count()))
 
 
-def test_clicking_current_chat_keeps_history_rows_and_selection(client, qapp):
+def test_clicking_current_chat_keeps_history_rows_and_its_list(client, qapp):
     listing = client.sessions_box
-    client._open_selected_session(listing.item(2))
+    target = listing.item(2)
+    identity = target.data(Qt.ItemDataRole.UserRole)
+    client._open_selected_session(target)
     qapp.processEvents()
-    current = listing.currentItem()
     history = list(client.transcript.messages)
     projects = dict(client.sidebar_navigation.project_lists)
     for _ in range(4):
-        client._open_selected_session(current)
+        client._open_selected_session(target)
         qapp.processEvents()
-        assert listing.currentItem() is current
-        assert current.isSelected()
+        assert listing.item(0) is target
+        assert client.session_id == identity
         assert client.transcript.messages == history
         assert client.sidebar_navigation.project_lists == projects
 
@@ -606,7 +785,8 @@ def test_hovering_a_session_row_puts_the_card_on_the_right(client, qapp):
     assert card.geometry().left() > anchor.right()
     # 内容来自这一行，且是**短名**而不是完整项目路径
     assert card.title.text() == item.text()
-    assert card.project.text() == client.project.name
+    assert card.project.accessibleName() == client.project.name
+    assert client.project.name.startswith(card.project.text().removesuffix("…"))
     assert "\\" not in card.project.text() and "/" not in card.project.text()
     assert card.preview.isVisible()
     assert card.preview.text().startswith("回答 ")
@@ -798,8 +978,9 @@ def test_other_workspace_rows_only_disclose_sessions_and_keep_current_chat(clien
                 assert tuple(client.transcript.messages) == original_rows
                 assert client.transcript.toPlainText() == original_text
                 assert client.input.toPlainText() == '当前会话尚未发送的草稿'
-                assert client.project_buttons[original_project].property('projectActive')
-                assert not row.property('projectActive')
+                # 空间行不再标"当前空间"：点别的空间行只会开合，不涂任何底色。
+                assert all(not button.property('projectActive')
+                           for button in client.project_buttons.values())
     finally:
         client.busy = False
 
@@ -852,7 +1033,7 @@ def test_sidebar_has_no_session_search_field(client, qapp):
 
 
 def test_the_space_heading_counts_spaces_not_conversations(client, qapp):
-    """标题写「空间 (N)」：N 是空间数量，会话数只出现在每行末尾。
+    """标题写「空间 (N)」：N 是空间数量，不是会话数。
 
     这里夹具里只有一个空间、24 条会话——标题必须写 (1) 而不是 (24)。
     """
@@ -871,3 +1052,133 @@ def test_a_space_row_shows_an_open_or_closed_folder_instead_of_a_chevron(client,
     row.click()
     qapp.processEvents()
     assert client.project_buttons[client.project]._icon_name() == "folder_closed"
+
+
+def test_the_plus_on_a_space_row_starts_an_empty_task_without_toggling(client, qapp):
+    """行尾不再是会话数：那一小块是「+」，点它落一张空白会话页。"""
+    navigation = client.sidebar_navigation
+    client._open_selected_session(navigation.project_lists[client.project].item(2))
+    qapp.processEvents()
+    assert client.conversation.history, "先打开一条有内容的会话作为起点"
+    project, expanded = client.project, client.project_buttons[client.project].property('expanded')
+
+    row = client.project_buttons[client.project]
+    QTest.mouseClick(row, Qt.MouseButton.LeftButton, pos=row._plus_rect().center().toPoint())
+    QTest.qWait(60)
+    qapp.processEvents()
+
+    assert client.project == project, "点「+」不该换空间"
+    assert client.project_buttons[project].property('expanded') is expanded, "点「+」不该开合空间"
+    assert not client.conversation.history, "「+」要的是没有对话的界面"
+
+
+def test_the_plus_on_another_space_row_switches_project_and_lands_on_an_empty_page(client, qapp):
+    """「+」落在别的空间上：切过去，但停空白页，不是那个空间上次的会话。"""
+    other = client._general_project
+    history = Conversation()
+    history.add_user('默认工作区的旧会话')
+    history.add_assistant('旧回答')
+    save_session(str(other), 'general-chat', history, title='旧会话')
+    client._refresh_sessions()
+    qapp.processEvents()
+
+    row = client.project_buttons[other]
+    QTest.mouseClick(row, Qt.MouseButton.LeftButton, pos=row._plus_rect().center().toPoint())
+    deadline = monotonic() + 3
+    while client.project != other and monotonic() < deadline:
+        QTest.qWait(5)
+    qapp.processEvents()
+
+    assert client.project == other
+    assert client.selected_project is None
+    assert not client.conversation.history, "切空间后要停在空白页，而不是恢复旧会话"
+
+
+def _blank_archive(client, qapp):
+    """在夹具空间里落一条没开始对话的「新任务」，返回 (session_id, 档案路径)。"""
+    client.sidebar_navigation.new_chat()
+    qapp.processEvents()
+    session_id = client.session_id
+    assert session_id and not client.conversation.history
+    archive = session_store.get_session_file_path(str(client.project), session_id)
+    assert archive.exists(), "「新任务」先落盘，侧栏才看得见、才改得了名"
+    return session_id, archive
+
+
+def _peer_space(client, name='另一个空间'):
+    other = client.project / name
+    other.mkdir()
+    client.project_registry.add(other)
+    return other
+
+
+def test_a_blank_new_task_leaves_no_archive_when_switching_spaces(client, qapp):
+    """一句话没说就换空间：这条空会话不该跟着进历史。"""
+    _, archive = _blank_archive(client, qapp)
+    other = _peer_space(client)
+
+    client._set_project(other, opened=True)
+    qapp.processEvents()
+
+    assert client.project == other
+    assert not archive.exists(), "没开始对话的新任务切走后不该留档案"
+
+
+def test_a_blank_new_task_leaves_no_archive_when_closing(client, qapp):
+    """一句话没说就退出：下次启动不该恢复出一条空会话。"""
+    _, archive = _blank_archive(client, qapp)
+
+    client.close()
+    qapp.processEvents()
+
+    assert not archive.exists(), "没开始对话的新任务退出后不该留档案"
+
+
+def test_a_blank_new_task_is_dropped_when_opening_another_conversation(client, qapp):
+    """同一个空间里从空会话跳到别的会话，空的那条也不该留下。"""
+    blank, archive = _blank_archive(client, qapp)
+    listing = client.sidebar_navigation.project_lists[client.project]
+    # 列表按时间倒序，第 0 条就是刚建的空任务；要挑一条真有内容的。
+    item = next(listing.item(index) for index in range(listing.count())
+                if listing.item(index).data(Qt.ItemDataRole.UserRole) != blank)
+
+    client._open_selected_session(item)
+    deadline = monotonic() + 3
+    while not client.conversation.history and monotonic() < deadline:
+        QTest.qWait(5)
+    qapp.processEvents()
+
+    assert client.conversation.history
+    assert not archive.exists(), "跳到别的会话后，之前那条空档案不该留下"
+
+
+def test_a_started_conversation_survives_a_space_switch(client, qapp):
+    """有内容的会话当然要留着——只清没开始对话的那种。"""
+    listing = client.sidebar_navigation.project_lists[client.project]
+    client._open_selected_session(listing.item(0))
+    deadline = monotonic() + 3
+    while not client.conversation.history and monotonic() < deadline:
+        QTest.qWait(5)
+    qapp.processEvents()
+    archive = session_store.get_session_file_path(str(client.project), client.session_id)
+    assert client.conversation.history and archive.exists()
+    other = _peer_space(client)
+
+    client._set_project(other, opened=True)
+    qapp.processEvents()
+
+    assert client.project == other
+    assert archive.exists(), "有对话的会话不能被当成空任务删掉"
+
+
+def test_a_renamed_blank_task_is_kept(client, qapp):
+    """用户改过名的空会话是他有意留下的草稿，不删。"""
+    _, archive = _blank_archive(client, qapp)
+    client._set_chat_title('我的草稿')
+    other = _peer_space(client)
+
+    client._set_project(other, opened=True)
+    qapp.processEvents()
+
+    assert client.project == other
+    assert archive.exists(), "改过名的空会话是有意保留的草稿"

@@ -1,0 +1,295 @@
+"""Durable tool boundaries and evidence, shared by interactive and scheduled runs.
+
+An intent is committed before invoking a tool. An interrupted mutation is never
+replayed just because its response is missing. This is deliberately at-most-once
+recovery, not a claim that arbitrary external services support exactly-once.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+from uuid import uuid4
+
+
+def encoded(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def stamp():
+    return datetime.now(timezone.utc).isoformat()
+
+
+class RecoveryBlocked(ValueError):
+    pass
+
+
+def mutation_uncertain(result, read_only=False):
+    # Only errors known to precede execution are safely retryable. A shell
+    # nonzero exit, MCP error, or media error may follow a successful commit.
+    safe = {'invalid_arguments', 'invalid_tool_schema', 'unknown_tool', 'permission_denied', 'rule',
+            'tool_filtered', 'path_outside_project', 'plan_mode_blocked', 'file_not_found', 'not_a_file',
+            'file_exists', 'shell_unavailable', 'shell_start_error', 'video_generation_not_configured',
+            'video_generation_config_error', 'image_generation_not_configured', 'project_instructions_required'}
+    return result.is_error and not read_only and result.code not in safe
+
+
+class ExecutionJournal:
+    def __init__(self, project, directory=None):
+        self.project = str(Path(project).resolve())
+        self.path = Path(directory or Path(project) / '.codepulse') / 'executions.sqlite3'
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        from .checkpoint_store import MessageStore
+        self.messages = MessageStore(self.path.parent / 'execution-history')
+        self._prefixes = {}
+        with self.connect() as db:
+            db.executescript('''
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS executions (
+                    id TEXT PRIMARY KEY, project TEXT NOT NULL, status TEXT NOT NULL,
+                    messages TEXT NOT NULL, policy TEXT NOT NULL, report TEXT NOT NULL,
+                    updated TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS steps (
+                    run_id TEXT NOT NULL, tool_id TEXT NOT NULL, name TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL, read_only INTEGER NOT NULL,
+                    status TEXT NOT NULL, result TEXT, updated TEXT NOT NULL,
+                    PRIMARY KEY(run_id, tool_id)
+                );
+                CREATE INDEX IF NOT EXISTS execution_step_run ON steps(run_id);
+            ''')
+            db.execute('BEGIN IMMEDIATE')
+            if 'arguments' not in {column['name'] for column in db.execute('PRAGMA table_info(steps)')}:
+                db.execute("ALTER TABLE steps ADD COLUMN arguments TEXT NOT NULL DEFAULT '{}'")
+
+    @contextmanager
+    def connect(self):
+        db = sqlite3.connect(self.path, timeout=10)
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def begin(self, messages, policy, run_id=None):
+        run_id = run_id or uuid4().hex
+        with self.connect() as db:
+            db.execute('INSERT INTO executions VALUES (?,?,?,?,?,?,?)',
+                       (run_id, self.project, 'running', self._messages(run_id, messages), encoded(policy), '{}', stamp()))
+            if policy.get('resumed_from'):
+                db.execute("UPDATE executions SET status='continued',report=?,updated=? WHERE id=? AND project=?",
+                           (encoded({'resumed_by': run_id}), stamp(), policy['resumed_from'], self.project))
+        return run_id
+
+    def _messages(self, run_id, messages):
+        from .sessions import _message_to_dict
+        previous, tails = self._prefixes.get(run_id, ([], []))
+        common = 0
+        # Conversation messages are immutable after append; recheck the final
+        # shared entry in case a caller amended the most recent message.
+        while common < min(len(previous), len(messages)) - 1 and previous[common] is messages[common]:
+            common += 1
+        tails = tails[:common]
+        parent = tails[-1] if tails else None
+        for message in messages[common:]:
+            parent = self.messages._put({'parent': parent, 'message': self.messages._put(_message_to_dict(message))})
+            tails.append(parent)
+        self._prefixes[run_id] = (list(messages), tails)
+        return encoded({'tail': parent})
+
+    def checkpoint(self, run_id, messages, *, status='running', report=None):
+        with self.connect() as db:
+            db.execute('UPDATE executions SET messages=?,status=?,report=?,updated=? WHERE id=? AND project=?',
+                       (self._messages(run_id, messages), status, encoded(report or {}), stamp(), run_id, self.project))
+        if status != 'running':
+            self._prefixes.pop(run_id, None)
+
+    @contextmanager
+    def claim(self, run_id):
+        from filelock import FileLock, Timeout
+        # Hash IDs so user-supplied IDs can never become paths.
+        key = hashlib.sha256(run_id.encode()).hexdigest()[:32]
+        lock = FileLock(str(self.path.parent / (key + '.execution.lock')), thread_local=False)
+        try:
+            lock.acquire(timeout=0)
+        except Timeout:
+            raise RecoveryBlocked('任务仍在运行或正在续做，请先停止或等待结束') from None
+        try:
+            yield
+        finally:
+            lock.release()
+
+    def intent(self, run_id, call, read_only):
+        fingerprint = hashlib.sha256(encoded([call.tool_name, call.arguments]).encode()).hexdigest()
+        with self.connect() as db:
+            db.execute('INSERT INTO steps (run_id,tool_id,name,fingerprint,read_only,status,result,updated,arguments) '
+                       'VALUES (?,?,?,?,?,?,?,?,?)',
+                       (run_id, call.tool_id, call.tool_name, fingerprint, bool(read_only), 'running', None, stamp(),
+                        encoded(call.arguments)))
+
+    def complete(self, run_id, call, result):
+        # A timeout or arbitrary execution failure may follow a remote commit.
+        value = {'content': result.content, 'is_error': result.is_error, 'code': result.code,
+                 'verification': result.verification}
+        with self.connect() as db:
+            step = db.execute('SELECT read_only FROM steps WHERE run_id=? AND tool_id=?',
+                              (run_id, call.tool_id)).fetchone()
+            uncertain = mutation_uncertain(result, bool(step['read_only']) if step else False)
+            db.execute('UPDATE steps SET status=?,result=?,updated=? WHERE run_id=? AND tool_id=?',
+                       ('uncertain' if uncertain else 'failed' if result.is_error else 'completed',
+                        encoded(value), stamp(), run_id, call.tool_id))
+
+    def get(self, run_id):
+        with self.connect() as db:
+            row = db.execute('SELECT * FROM executions WHERE id=? AND project=?', (run_id, self.project)).fetchone()
+            if row is None:
+                raise ValueError('当前工作区没有这个执行记录')
+            steps = db.execute('SELECT * FROM steps WHERE run_id=? ORDER BY rowid', (run_id,)).fetchall()
+        saved = json.loads(row['messages'])
+        messages = self.messages.load(saved['tail']) if isinstance(saved, dict) else saved
+        return {**dict(row), 'messages': messages, 'policy': json.loads(row['policy']),
+                'report': json.loads(row['report']), 'steps': [dict(step) for step in steps]}
+
+    def list(self):
+        with self.connect() as db:
+            rows = db.execute('SELECT id,status,updated,report FROM executions WHERE project=? '
+                              'ORDER BY updated DESC LIMIT 50', (self.project,)).fetchall()
+        return [{**dict(row), 'report': json.loads(row['report'])} for row in rows]
+
+    def resolve(self, run_id, tool_id, disposition):
+        """Explicit human command, never exposed as a model tool."""
+        if disposition not in {'completed', 'not_applied'}:
+            raise ValueError('核对结果只能是 completed 或 not_applied')
+        with self.claim(run_id):
+            self.get(run_id)
+            with self.connect() as db:
+                value = encoded({'content': '用户已核对此外部操作完成，续做时不得重复执行。',
+                                 'is_error': False, 'code': 'ok',
+                                 'verification': {'status': 'passed', 'scope': 'human_confirmation'}}) if disposition == 'completed' else None
+                changed = db.execute("UPDATE steps SET status=?,result=?,updated=? WHERE run_id=? AND tool_id=? "
+                                     "AND status IN ('running','uncertain') AND read_only=0",
+                                     (disposition, value, stamp(), run_id, tool_id)).rowcount
+                db.execute("UPDATE executions SET status='interrupted',updated=? WHERE id=? AND status='running'",
+                           (stamp(), run_id))
+        if not changed:
+            raise ValueError('此步骤无需人工核对，或步骤 ID 不存在')
+
+    def restore(self, run_id, *, claimed=False):
+        if not claimed:
+            with self.claim(run_id):
+                return self.restore(run_id, claimed=True)
+        from .conversation import Conversation
+        from .llm import ToolResultBlock
+        from .sessions import _message_from_dict
+        run = self.get(run_id)
+        if run['status'] == 'continued':
+            raise RecoveryBlocked('此记录已续做，请查看新执行：' + run['report'].get('resumed_by', ''))
+        uncertain = [step for step in run['steps'] if not step['read_only']
+                     and step['status'] in {'running', 'uncertain'}]
+        if uncertain:
+            ids = ', '.join(f"{step['tool_id']} ({step['name']})" for step in uncertain)
+            raise RecoveryBlocked('外部操作结果待核对，未重放：' + ids
+                                  + '。核实实际状态后使用 /continue resolve <执行ID> <步骤ID> completed|not_applied。')
+        if run['status'] in {'completed', 'answered'}:
+            raise ValueError('此任务已完成；重复执行请创建新任务')
+        messages = [_message_from_dict(message) for message in run['messages']]
+        # Recover the exact returned results, even if a process died between
+        # the tool commit and the normal conversation checkpoint.
+        steps = {step['tool_id']: step for step in run['steps']}
+        from dataclasses import replace
+        from .tool.base import Result
+        for index, message in enumerate(messages):
+            results = []
+            for result in message.tool_results:
+                step = steps.get(result.tool_use_id)
+                if step and step['result']:
+                    durable = Result(**json.loads(step['result']))
+                    result = ToolResultBlock(result.tool_use_id, durable.to_content(), durable.is_error, result.image)
+                elif step and step['status'] == 'not_applied':
+                    result = ToolResultBlock(result.tool_use_id, '用户已核对该操作没有生效，可以按当前授权重试。', True)
+                results.append(result)
+            if results:
+                messages[index] = replace(message, tool_results=results)
+        known = {result.tool_use_id for message in messages for result in message.tool_results}
+        rebuilt = []
+        from .llm import Message
+        for message in messages:
+            rebuilt.append(message)
+            missing = []
+            for call in message.tool_uses:
+                if call.tool_use_id in known:
+                    continue
+                step = steps.get(call.tool_use_id)
+                value = json.loads(step['result']) if step and step['result'] else None
+                if step and step['status'] == 'not_applied':
+                    value = None
+                if value:
+                    result = Result(**value)
+                    missing.append(ToolResultBlock(call.tool_use_id, result.to_content(), result.is_error))
+                else:
+                    text = ('此操作已由用户核对为完成，不得重复执行。' if step and step['status'] == 'completed'
+                            else '上次执行在此中断；没有确认成功结果，可根据当前状态继续。')
+                    missing.append(ToolResultBlock(call.tool_use_id, text, not (step and step['status'] == 'completed')))
+            if missing:
+                rebuilt.append(Message('user', '', tool_results=missing))
+        return Conversation.from_messages(rebuilt), run
+
+    def completed_mutations(self, run_id):
+        cached, visited = {}, set()
+        while run_id and run_id not in visited:
+            visited.add(run_id)
+            run = self.get(run_id)
+            for step in run['steps']:
+                if not step['read_only'] and step['status'] == 'completed':
+                    value = json.loads(step['result']) if step['result'] else {
+                        'content': '用户已核对完成，续做时未重复执行。', 'is_error': False, 'code': 'ok'}
+                    if not value['is_error']:
+                        cached.setdefault(step['fingerprint'], value)
+            run_id = run['policy'].get('resumed_from')
+        return cached
+
+    def restore_completion(self, run_id):
+        """Keep unchecked effects pending across process and continuation boundaries."""
+        from .llm import ToolCallComplete
+        from .tool.base import Result
+        from .verification import CompletionTracker
+        tracker = CompletionTracker(self.project)
+        chain, visited = [], set()
+        while run_id and run_id not in visited:
+            visited.add(run_id)
+            run = self.get(run_id)
+            chain.append(run)
+            run_id = run['policy'].get('resumed_from')
+        for run in reversed(chain):
+            calls = {call['tool_use_id']: call for message in run['messages'] for call in message.get('tool_uses', [])}
+            recorded = {step['tool_id'] for step in run['steps']}
+            for step in run['steps']:
+                if not step['result'] or step['status'] == 'not_applied':
+                    continue
+                arguments = json.loads(step['arguments']) or calls.get(step['tool_id'], {}).get('input', {})
+                tracker.observe(ToolCallComplete(step['tool_id'], step['name'], arguments),
+                                Result(**json.loads(step['result'])), read_only=bool(step['read_only']))
+            # Denied calls never start a tool intent, but remain unresolved
+            # until a later successful attempt replaces the same operation.
+            for operation in run['report'].get('failed_operations', []):
+                if operation['tool_id'] not in recorded:
+                    tracker.position += 1
+                    tracker.operations[(operation['tool'], operation['target'])] = {
+                        **operation, 'position': tracker.position}
+        return tracker
+
+
+def policy_for(agent, *, include_runtime=False):
+    from .runtime_services import snapshot_mcp
+    names = [d['name'] for d in agent.registry.definitions() if agent._tool_allowed(d['name'])
+             and (agent.tool_filter is None or agent.tool_filter(d['name']))]
+    policy = {'permission_mode': agent.permission_engine.mode, 'allowed_tools': names,
+              'provider_name': getattr(agent.provider, 'name', ''), 'provider_model': agent.provider.model,
+              'mcp_servers': snapshot_mcp(agent.cwd, registry=agent.registry)}
+    if include_runtime:
+        policy.update(system_prompt=agent.system, origin=agent.origin, max_iterations=agent.max_iterations)
+    return policy

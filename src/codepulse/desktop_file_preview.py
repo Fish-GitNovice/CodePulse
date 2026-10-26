@@ -32,7 +32,15 @@ def snapshot_lines(output, arguments):
 
 
 class CodeHighlighter(QSyntaxHighlighter):
+    # Read-only workbench editors restrict tokenization to their viewport.
+    # Inline tool snapshots retain the default whole-snippet behavior.
+    visible_blocks = None
+
     def highlightBlock(self, text):
+        if self.visible_blocks is not None:
+            first, last = self.visible_blocks
+            if not first <= self.currentBlock().blockNumber() <= last:
+                return
         self.setCurrentBlockState(int(theme.is_dark()))
         from .desktop_chat import CODE_KEYWORDS, CODE_TOKEN_RE
         if text.startswith('… 其余 '):

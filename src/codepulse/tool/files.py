@@ -17,7 +17,8 @@ MAX_READ_OUTPUT_CHARS = 32_000
 class ReadFile(BaseTool):
     name = "read"
     read_only = True
-    description = "读取文本或提取 PDF、Word(.docx)、Excel(.xlsx/.xlsm/.xls)文字与表格，文档源文件最多32 MB、提取最多96 KB。offset/limit 按文本或提取文字的行号分页，默认200行、最多2000行，返回最多32000字符；文档行号不是页码。文档仅提取内容，Excel公式不计算，扫描PDF不做OCR。文本先search定位；独立文件可并行读取。按截断提示继续，不要反复通读大文件。"
+    timeout = 120
+    description = "读取文本或提取 PDF、Word(.docx)、Excel(.xlsx/.xlsm/.xls)文字与表格，文档最多32 MB、提取最多96 KB。扫描PDF自动本地OCR（最多20页/60秒，可能有识别误差）；Word提取常见公式，Excel附公式缓存与图表数据区域。原页图像请用read_document_image；校验或核算表格用validate_file。offset/limit 按提取文字行号分页，默认200行、最多2000行、32000字符。文本先search定位；独立文件可并行读取。"
     parameters = schema(["path"], path="文本、PDF、Word 或 Excel 文件路径")
     parameters["properties"].update({
         "offset": {"type": "integer", "minimum": 1, "maximum": 10000000, "description": "起始行号，默认 1"},
@@ -65,7 +66,10 @@ class ReadFile(BaseTool):
             next_offset = offset + len(shown) - int(partial)
             content = "\n".join(shown)
             if truncated:
-                content += f"\n[truncated] 下一页：offset={next_offset}，limit={limit}"
+                # 总行数只在非字节截断时可知（lines 即全文）。标注它让模型能判断
+                # "再翻一两页就读完" 还是 "该换 search 定位"，少走盲翻页的往返。
+                total_hint = f"共 {len(lines)} 行，" if not byte_truncated else ""
+                content += f"\n[truncated] {total_hint}下一页：offset={next_offset}，limit={limit}"
                 if next_offset == offset:
                     content += "（单行超过字节上限，请用命令工具处理）"
             if clipped_line:
@@ -98,7 +102,7 @@ class ReadFile(BaseTool):
         content = heading + ('\n'.join(shown) or '（已到提取文字末尾）')
         next_offset = offset + len(shown)
         if next_offset <= len(lines):
-            content += f"\n[truncated] 提取文字下一页：offset={next_offset}，limit={limit}"
+            content += f"\n[truncated] 提取文字共 {len(lines)} 行，下一页：offset={next_offset}，limit={limit}"
         if clipped:
             content += "\n[truncated] 部分长行仅展示前2000字符；需要完整内容时使用合适的文档脚本定向处理。"
         if document.truncated:

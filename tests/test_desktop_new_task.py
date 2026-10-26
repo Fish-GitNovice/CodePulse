@@ -92,7 +92,8 @@ def test_new_task_returns_to_existing_empty_task_and_restores_its_draft(window):
     assert len(list_sessions(str(window.project))) == 2
 
 
-def test_empty_task_reuse_stays_in_its_own_space(window, tmp_path):
+def test_switching_spaces_does_not_leave_blank_tasks_behind(window, tmp_path):
+    """换空间时没开始对话的「新任务」不留档案，切回来也不会被"接上"。"""
     original = window.project
     window.new_button.click()
     original_id = window.session_id
@@ -100,20 +101,16 @@ def test_empty_task_reuse_stays_in_its_own_space(window, tmp_path):
     peer.mkdir()
     window.sidebar_navigation.select_project(peer)
     peer_id = window.session_id
-    window.new_button.click()
-    assert peer_id == window.session_id != original_id
+    assert peer_id and peer_id != original_id
 
     window.sidebar_navigation.select_project(original)
     window.new_button.click()
 
-    assert window.session_id == original_id
-    assert len(list_sessions(str(original))) == len(list_sessions(str(peer))) == 1
-
-    # 再切回 peer：应该接上它原来那条空任务，而不是又落一条。
-    window.sidebar_navigation.select_project(peer)
-    window.new_button.click()
-    assert window.session_id == peer_id
-    assert len(list_sessions(str(peer))) == 1
+    assert window.session_id != original_id, "上次那条空任务已经随切空间清掉了"
+    assert not get_session_file_path(original, original_id).exists()
+    assert not get_session_file_path(peer, peer_id).exists()
+    assert list_sessions(str(peer)) == []
+    assert len(list_sessions(str(original))) == 1
 
 
 def test_legacy_empty_tasks_share_one_sidebar_entry_without_deleting_archives(window):
@@ -169,8 +166,8 @@ def test_an_existing_message_named_new_task_is_not_an_empty_task(window):
     assert sum(is_empty_task(session) for session in entries) == 1
 
 
-def test_restart_reuses_the_empty_task_left_by_the_previous_run(window, monkeypatch, tmp_path):
-    """重启后再点「新任务」应该接上一条，而不是又落一条空任务。"""
+def test_restart_starts_clean_without_the_blank_task(window, monkeypatch, tmp_path):
+    """空任务退出即清：重启后不该有一条空会话等着被"接上"。"""
     from types import SimpleNamespace
 
     from codepulse import desktop_glass
@@ -180,6 +177,9 @@ def test_restart_reuses_the_empty_task_left_by_the_previous_run(window, monkeypa
     window.close()
     QTest.qWait(30)
 
+    assert not get_session_file_path(tmp_path, first).exists()
+    assert list_sessions(str(tmp_path)) == []
+
     monkeypatch.setattr(desktop_glass, "load", lambda _: SimpleNamespace(providers=[
         SimpleNamespace(name="local", model="a-model")]))
     reopened = desktop_glass.SilverDesktopApp(tmp_path)
@@ -187,8 +187,7 @@ def test_restart_reuses_the_empty_task_left_by_the_previous_run(window, monkeypa
     QTest.qWait(50)
     try:
         reopened.new_button.click()
-        reopened.new_button.click()
-        assert reopened.session_id == first
+        assert reopened.session_id and reopened.session_id != first
         assert len(list_sessions(str(tmp_path))) == 1
     finally:
         reopened.close()

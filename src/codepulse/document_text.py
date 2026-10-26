@@ -5,6 +5,7 @@ from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from pathlib import Path
 from zipfile import ZipFile
+from time import monotonic
 
 
 DOCUMENT_SUFFIXES = {'.pdf', '.docx', '.doc', '.xlsx', '.xlsm', '.xls'}
@@ -15,6 +16,8 @@ MAX_ROWS = 5000
 MAX_COLUMNS = 128
 MAX_CELLS = 50_000
 MAX_PAGES = 500
+MAX_OCR_PAGES = 20
+OCR_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -65,7 +68,10 @@ def _check_package(path):
 
 def _pdf(path, text, cancelled):
     from pypdf import PdfReader
+    from .document_images import recognize_image, render_pdf_page
 
+    ocr_pages = 0
+    deadline = monotonic() + OCR_SECONDS
     with path.open('rb') as stream:
         reader = PdfReader(stream)
         if reader.is_encrypted and not reader.decrypt(''):
@@ -76,10 +82,26 @@ def _pdf(path, text, cancelled):
                 text.truncated = True
                 break
             content = page.extract_text() or ''
+            resources = page.get('/Resources', {})
+            resources = resources.get_object() if hasattr(resources, 'get_object') else resources
+            objects = resources.get('/XObject', {})
+            objects = objects.get_object() if hasattr(objects, 'get_object') else objects
+            has_image = any(obj.get_object().get('/Subtype') == '/Image' for obj in objects.values())
+            if not content.strip() or (len(content.strip()) < 80 and has_image):
+                if ocr_pages >= MAX_OCR_PAGES or monotonic() >= deadline:
+                    text.add(f'[OCR 已达识别预算，从第 {index} 页起尚未读取；可用 read_document_image 按页查看。]')
+                    text.truncated = True
+                    break
+                ocr_pages += 1
+                recognized = recognize_image(render_pdf_page(path, index, cancelled), cancelled)
+                if recognized:
+                    content = content + '\n[本页由本地 OCR 补充识别，公式、手写和图表需核对原页]\n' + recognized
+                elif not content.strip():
+                    text.add(f'[第 {index} 页未识别到文字，可能为空白页或图像；未解读画面。]')
             if content.strip() and not text.add(f'## 第 {index} 页\n{content}'):
                 break
-    if not text.parts:
-        raise ValueError('PDF 中没有可读取的文字；扫描件请先进行 OCR，或以图片添加')
+    if not text.parts or all(part.startswith('[第 ') for part in text.parts):
+        raise ValueError('PDF 经 OCR 后仍未识别到文字；请用 read_document_image 查看原页或添加清晰图片')
 
 
 def _word(path, text, cancelled):
@@ -88,16 +110,20 @@ def _word(path, text, cancelled):
 
     _check_package(path)
     document = Document(str(path))
+    from .document_structure import paragraph_text, office_figures
     for block in document.iter_inner_content():
         _check_cancel(cancelled)
         if isinstance(block, Table):
             for row in block.rows:
                 _check_cancel(cancelled)
-                values = [''] * row.grid_cols_before + [cell.text for cell in row.cells]
+                values = [''] * row.grid_cols_before + ['\n'.join(paragraph_text(p._p) for p in cell.paragraphs) for cell in row.cells]
                 if not text.add('\t'.join(values)):
                     return
-        elif not text.add(block.text):
+        elif not text.add(paragraph_text(block._p)):
             return
+    if document.element.xpath('.//m:oMath'):
+        text.add('[Word 公式按结构提取，复杂公式结构会标记需核对；提取结果不是完整排版。]')
+    office_figures(path, text, cancelled)
 
 
 def _excel(path, text, cancelled):
@@ -105,6 +131,8 @@ def _excel(path, text, cancelled):
 
     _check_package(path)
     workbook = load_workbook(path, read_only=True, data_only=False, keep_links=False)
+    cache = None
+    formula_details = []
     visited = 0
     try:
         for sheet in workbook.worksheets:
@@ -112,8 +140,9 @@ def _excel(path, text, cancelled):
             heading = False
             rows = min(sheet.max_row or MAX_ROWS, MAX_ROWS)
             columns = min(sheet.max_column or MAX_COLUMNS, MAX_COLUMNS)
-            for index, values in enumerate(sheet.iter_rows(max_row=rows, max_col=columns, values_only=True), 1):
+            for index, cells in enumerate(sheet.iter_rows(max_row=rows, max_col=columns), 1):
                 _check_cancel(cancelled)
+                values = [cell.value for cell in cells]
                 visited += len(values)
                 if visited > MAX_CELLS:
                     text.truncated = True
@@ -127,10 +156,38 @@ def _excel(path, text, cancelled):
                 line = '\t'.join('' if value is None else str(value) for value in values).rstrip('\t')
                 if not text.add(f'第 {index} 行\t{line}'):
                     return
+                for cell in cells:
+                    if cell.data_type == 'f' and len(formula_details) < 100:
+                        # Cache sheets are streamed separately below to avoid one XML scan per formula.
+                        formula_details.append((sheet.title, cell.coordinate, str(cell.value)))
             if (sheet.max_row or 0) > MAX_ROWS or (sheet.max_column or 0) > MAX_COLUMNS:
                 text.truncated = True
     finally:
         workbook.close()
+    try:
+        if formula_details:
+            cache = load_workbook(path, read_only=True, data_only=True, keep_links=False)
+            needed = {(sheet, coordinate) for sheet, coordinate, _ in formula_details}
+            cached = {}
+            for sheet in cache.worksheets:
+                if not any(name == sheet.title for name, _ in needed):
+                    continue
+                for row in sheet.iter_rows(max_row=min(sheet.max_row or MAX_ROWS, MAX_ROWS), max_col=min(sheet.max_column or MAX_COLUMNS, MAX_COLUMNS)):
+                    _check_cancel(cancelled)
+                    for cell in row:
+                        if (sheet.title, getattr(cell, 'coordinate', None)) in needed:
+                            cached[sheet.title, cell.coordinate] = cell.value
+            text.add('## 公式与缓存值（最多列出 100 项；缓存不代表已重算或已验证）')
+            for sheet, coordinate, formula in formula_details:
+                value = cached.get((sheet, coordinate))
+                status = '缺少缓存，尚未重算' if value is None else f'已有缓存：{value}，可能过时'
+                if not text.add(f'{sheet}!{coordinate}\t{formula}\t{status}'):
+                    break
+    finally:
+        if cache is not None:
+            cache.close()
+    from .document_structure import office_figures
+    office_figures(path, text, cancelled)
 
 
 def _legacy_excel(path, text, cancelled):

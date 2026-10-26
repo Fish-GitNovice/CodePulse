@@ -187,3 +187,5 @@ class ComfyUISettings(QFrame):
         elif self._revision == revision:
             # A save conflict may already have reloaded a newer configuration.
             self._settings = previous
+        else:
+            self.status.setText("设置已变更，未应用自动配置结果。请重新连接。")

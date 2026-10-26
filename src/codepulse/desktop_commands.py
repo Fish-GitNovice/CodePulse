@@ -95,6 +95,9 @@ class DesktopCommandUI:
     def cwd(self) -> str:
         return str(self.window.project)
 
+    def execution_cwd(self) -> str:
+        return str(getattr(self.window, 'active_cwd', '') or self.window.project)
+
     def tool_count(self) -> int:
         return getattr(self.window, "tool_count", 7)
 

@@ -94,60 +94,25 @@ def _geocode(city: str, province: str, location_id: str = '') -> dict | list[dic
 
 
 @mcp.tool(annotations={"readOnlyHint": True})
-def get_weather(city: str, province: str = "", location_id: str = '') -> str:
-    """按用户原文的中文城市名查询中国城市当前天气和七天预报。可附省份；仅工具返回 needs_confirmation 时结合上下文选候选，仍无法确定才询问；同省重名可用返回的 location_id 重查。"""
+async def get_weather(city: str, province: str = "", location_id: str = '') -> str:
+    """多来源综合查询中国城市天气，返回具体日期、来源链接与分歧。仅 needs_confirmation 时核对同名候选；缺失字段不编造，US AQI 不套中国等级。"""
+    import asyncio
+    from pathlib import Path
+    from codepulse.tool.weather import GetWeather
+
+    tool = GetWeather(Path.cwd())
     try:
-        resolved = _geocode(city, province, location_id) if location_id else _geocode(city, province)
-    except ValueError as exc:
-        return json.dumps({'status': 'not_found', 'query': {'city': city, 'province': province},
-                           'message': str(exc)}, ensure_ascii=False)
-    if isinstance(resolved, list):
-        return json.dumps({'status': 'needs_confirmation', 'query': {'city': city, 'province': province},
-                           'missing_information': '地点所属行政区或地点标识',
-                           'options': [{'label': ''.join(str(item.get(k, '')) for k in ('admin1', 'admin2', 'admin3', 'name')),
-                                        'value': str(item['name']), 'province': item.get('admin1', ''),
-                                        'location_id': item.get('location_id', f"{item['latitude']},{item['longitude']}"),
-                                        'latitude': item['latitude'], 'longitude': item['longitude']}
-                                       for item in resolved]}, ensure_ascii=False)
-    latitude, longitude = resolved["latitude"], resolved["longitude"]
-    place = f"{resolved['admin1']}{resolved['name']}"
-    data = _get_json(
-        FORECAST_API,
-        {
-            "latitude": latitude,
-            "longitude": longitude,
-            "current": "temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code",
-            "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
-            "timezone": "auto",
-            "forecast_days": 7,
-        },
-    )
-    current = data["current"]
-    daily = data["daily"]
-    forecast = {
-        'status': 'ok',
-        "地点": place,
-        "坐标": f"{latitude},{longitude}",
-        "当前天气": _wmo_text(current["weather_code"]),
-        "气温": f'{current["temperature_2m"]}°C（体感 {current["apparent_temperature"]}°C）',
-        "湿度": f'{current["relative_humidity_2m"]}%',
-        "风速": f'{current["wind_speed_10m"]} km/h',
-    }
-    keys = ("time", "weather_code", "temperature_2m_min", "temperature_2m_max", "precipitation_probability_max")
-    day_count = min((len(daily.get(key, [])) for key in keys), default=0)
-    if day_count:
-        forecast["未来7天"] = [
-            {
-                "日期": daily["time"][i],
-                "天气": _wmo_text(daily["weather_code"][i]),
-                "气温范围": f'{daily["temperature_2m_min"][i]}~{daily["temperature_2m_max"][i]}°C',
-                "最高降水概率": f'{daily["precipitation_probability_max"][i]}%',
-            }
-            for i in range(day_count)
-        ]
-    else:
-        forecast["未来7天"] = "天气服务暂未返回完整的每日预报数据"
-    return json.dumps(forecast, ensure_ascii=False, indent=1)
+        result = await asyncio.wait_for(tool.execute({'city': city, 'province': province, 'location_id': location_id}), tool.timeout)
+    except TimeoutError:
+        return json.dumps({'status': 'unavailable', 'code': 'network_timeout', 'message': '天气查询超时，未生成天气结论。'}, ensure_ascii=False)
+    # Preserve structured location ambiguity/errors as well as success payloads.
+    try:
+        payload = json.loads(result.content)
+    except (ValueError, TypeError):
+        payload = {'status': 'unavailable' if result.is_error else 'ok', 'message': result.content}
+    if result.is_error:
+        payload.update(is_error=True, code=result.code)
+    return json.dumps(payload, ensure_ascii=False)
 
 
 if __name__ == "__main__":

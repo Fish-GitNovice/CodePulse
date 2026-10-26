@@ -163,7 +163,10 @@ def test_agent_stop_preserves_committed_result_and_skips_remaining_writes(tmp_pa
     assert provider.calls == 1 and not (tmp_path / "second.txt").exists()
     assert (tmp_path / "first.txt").read_text(encoding="utf-8") == "committed"
     results = [r for message in conv.history for r in message.tool_results]
-    assert [json.loads(r.content)["code"] for r in results] == ["ok", "cancelled"]
+    # 成功结果直接是正文；取消结果保留 JSON 包装携带 code
+    assert [r.is_error for r in results] == [False, True]
+    assert results[0].content.startswith("已写入")
+    assert json.loads(results[1].content)["code"] == "cancelled"
 
 
 def test_external_editor_change_is_not_overwritten(tmp_path, monkeypatch):
@@ -238,9 +241,10 @@ def test_child_inherits_parent_checkpoint_and_iteration_budget(tmp_path):
     history = FileHistory(tmp_path, "audit-child")
     history.make_snapshot([], "before child")
     host = SubAgentHost(WriterProvider(), new_default_registry(tmp_path), cwd=str(tmp_path),
+                        permission_engine=PermissionEngine(tmp_path, mode="acceptEdits"),
                         file_history=history, max_iterations=3)
     tool = AgentTool(Catalog(), Manager(), lambda: host)
-    child = tool._build_child(host, Definition("writer", "write", max_turns=100, dont_ask=True),
+    child = tool._build_child(host, Definition("writer", "write", max_turns=100, permission_mode="acceptEdits"),
                               AgentArgs(), ["write"], [], False, False, "writer")
     assert child.max_iterations == 3
     assert child.file_history is history

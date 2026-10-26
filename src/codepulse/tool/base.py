@@ -33,9 +33,18 @@ class Result:
     # Successful read snapshot captured atomically by ReadFile, never serialized.
     file_snapshot: tuple[str, str] | None = field(default=None, repr=False)
     image: ImageBlock | None = field(default=None, repr=False)
+    verification: dict | None = field(default=None, repr=False)
 
     def to_content(self) -> str:
-        """发给模型的统一结果；失败标记在三个协议下均不会丢失。"""
+        """发给模型的统一结果；失败标记在三个协议下均不会丢失。
+
+        成功结果直接给正文：JSON 包装会把换行、引号转义成 ``\\n``、``\\"`` 这类
+        两字符序列，代码与多行文本既费 token 也更难读。失败结果保留 JSON 包装——
+        chat-completions 没有 is_error 字段，code（如 unknown_tool、timeout）
+        要靠它跨协议辨认。
+        """
+        if not self.is_error and self.code == "ok":
+            return self.content
         return json.dumps(
             {"is_error": self.is_error, "code": self.code, "content": self.content},
             ensure_ascii=False,
@@ -91,6 +100,12 @@ class BaseTool:
                         raise ValueError(f"{name} 必须是整数")
                     if value < properties[name].get("minimum", value) or value > properties[name].get("maximum", value):
                         raise ValueError(f"{name} 超出允许范围")
+                elif kind == 'array':
+                    if not isinstance(value, list):
+                        raise ValueError(f'{name} 必须是数组')
+                elif kind == 'object':
+                    if not isinstance(value, dict):
+                        raise ValueError(f'{name} 必须是对象')
                 elif not isinstance(value, str):
                     raise ValueError(f"{name} 必须是字符串")
             for name in ("path", "command", "pattern"):

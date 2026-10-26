@@ -24,14 +24,18 @@ VALID_CAPABILITIES = frozenset(CAPABILITY_ORDER)
 # 能力模式 → 注入系统提示词的行为约束。键与 Preferences.capability_mode 一致，
 # 也与会话界面（desktop_glass.CAPABILITY_MODES）的 data 值对齐。
 CAPABILITY_DIRECTIVES = {
-    "fast": "【输出详略 · 快速】表达精炼，省略重复铺垫和无关示例。此档只控制篇幅，不减少必要的检索、身份核对、验证或来源引用；人物介绍仍需交代主要身份、代表内容和有依据的知名原因。用户明确要求详细时按该要求展开。",
-    "balanced": "【输出详略 · 均匀】按问题复杂度匹配篇幅：简单问题直接回答，介绍和解释提供主要信息及必要例子，实施请求给完整实现与验证。人物介绍交代身份、内容方向、代表信息与来源，不只列账号或追问。",
-    "thorough": "【输出详略 · 极致】用户期望充分、具体、有依据的回答，不是两句概括。先直接回答核心问题，再按主题组织细节。人物或资料介绍通常展开身份背景、主要内容/特点、代表作品或事例、知名原因与影响、当前情况及来源时效；有充分资料时用多个有实质内容的小节讲清楚，不以一句‘知道’加几个标签或房间号结束。解释问题要说明原理、原因、具体例子、适用条件和必要的取舍；比较问题交代比较依据及各自差异。实施请求覆盖完整实现、关键边界、验证结果与必要说明。信息不够时在允许的工具和预算内继续调查；无法核实的部分明确说明，不能编造或把不同人物资料拼接，也不要靠重复、套话、罗列无关内容凑长。最大输出额度只是上限，不是自动扩写保证；必须按本题所需的信息完成回答。问候、单个事实或用户明确要求简短时照常简洁，不强套长篇模板；不要用‘你想了解哪方面’代替已经可以回答的内容。",
+    "fast": "【输出详略 · 快速】表达精炼，省略重复铺垫和无关示例。此档只控制篇幅，不减少必要的检索、身份核对与验证；来源由界面卡片展示，正文不罗列来源清单。人物介绍仍需交代主要身份、代表内容和有依据的知名原因。用户明确要求详细时按该要求展开。",
+    "balanced": "【输出详略 · 均匀】按问题复杂度匹配篇幅：简单问题直接回答，介绍和解释提供主要信息及必要例子，实施请求给完整实现与验证。事实性小问题（天气、汇率、比分、单位换算等）只给结论和必要建议，不附加核对过程、口径说明或来源对比。人物介绍交代身份、内容方向、代表信息与来源，不只列账号或追问。",
+    "thorough": "【输出详略 · 极致】用户期望充分、具体、有依据的回答，不是两句概括。先直接回答核心问题，再按主题组织细节。人物或资料介绍通常展开身份背景、主要内容/特点、代表作品或事例、知名原因与影响、当前情况及来源时效；有充分资料时用多个有实质内容的小节讲清楚，不以一句‘知道’加几个标签或房间号结束。解释问题要说明原理、原因、具体例子、适用条件和必要的取舍；比较问题交代比较依据及各自差异。实施请求覆盖完整实现、关键边界、验证结果与必要说明。信息不够时在允许的工具和预算内继续调查；无法核实的部分明确说明，不能编造或把不同人物资料拼接，也不要靠重复、套话、罗列无关内容凑长。最大输出额度只是上限，不是自动扩写保证；必须按本题所需的信息完成回答。事实性小问题（天气、汇率、比分、单位换算等）在任何档位都只给结论，不因为档位高就展开核对过程、来源对比或口径说明。问候、单个事实或用户明确要求简短时照常简洁，不强套长篇模板；不要用‘你想了解哪方面’代替已经可以回答的内容。",
 }
 
 # 能力模式 → 单轮生成 token 预算。这是 API 层的硬约束，不是提示词软约束：
-# 快速档直接把 max_output_tokens 压到 1024，模型即便想长篇也写不出；极致档放大
-# 到 8192，给足产出空间。均匀档沿用 config 里配置的原值（默认 4096），不覆盖。
+# 快速档直接压低 max_output_tokens，模型即便想长篇也写不出；极致档放大到 8192，
+# 给足产出空间。均匀档沿用 config 里配置的原值，不覆盖。
+#
+# 快速档是**下限式**的：思考 token 与正文共用这份额度，推理模型的 provider 会在
+# `_reasoning_floor` 里给出"思考 + 最少正文"的下限，低于它的档位不再生效——
+# 否则一次长思考就能把正文挤掉，用户看到的是截断而不是简洁。
 CAPABILITY_TOKEN_BUDGET = {
     "fast": 1024,
     "thorough": 8192,
@@ -78,9 +82,11 @@ def apply_output_budget(provider, mode: str | None, *, base_budget=None) -> None
     Keep the original budget so switching back to balanced restores it. Never
     mutate thinking, reasoning effort, sampling or user params here.
 
-    ``thorough`` 是**下限**而不是固定值：思考类模型的基预算（见
-    ``reasoning.output_budget``，DeepSeek 思考档是 65536）本来就高于 8192，
-    按固定值写会把"极致"调成比"均匀"还小。
+    ``thorough`` 与 ``fast`` 都是**相对下限**而不是固定值：
+    - thorough 的基预算（DeepSeek 思考档 65536、用户钉的值）本来就高，
+      按固定 8192 写会把"极致"调成比"均匀"还小；
+    - fast 的 1024 装不下推理 token。provider 构造时按模型算出
+      ``_reasoning_floor``（思考额度 + 最少正文），低于它的档位不生效。
     """
     underlying = getattr(provider, 'provider', provider)
     if underlying is None or not hasattr(underlying, '_max_output_tokens'):
@@ -89,13 +95,14 @@ def apply_output_budget(provider, mode: str | None, *, base_budget=None) -> None
         if not hasattr(underlying, '_codepulse_base_output_budget'):
             underlying._codepulse_base_output_budget = underlying._max_output_tokens
         base_budget = underlying._codepulse_base_output_budget
+    floor = int(getattr(underlying, '_reasoning_floor', 0) or 0)
     budget = token_budget(mode)
     if budget is None:
         underlying._max_output_tokens = base_budget
     elif normalize_capability(mode) == "thorough":
-        underlying._max_output_tokens = max(budget, base_budget)
+        underlying._max_output_tokens = max(budget, base_budget, floor)
     else:
-        underlying._max_output_tokens = budget
+        underlying._max_output_tokens = max(budget, floor)
 
 
 def directive(mode: str | None) -> str:

@@ -60,9 +60,15 @@ def test_explicit_budget_wins():
     assert output_budget(cfg(max_output_tokens=40_000)) == 40_000
 
 
-def test_4096_is_the_unset_sentinel():
-    """4096 与 provider_mapping 的判定口径一致：写了等于没写。"""
-    assert output_budget(cfg(max_output_tokens=4096)) == 65_536
+def test_unset_budget_derives_from_the_model():
+    """None 才是"没配过"：交给模型官方档位推导。"""
+    assert output_budget(cfg(max_output_tokens=None)) == 65_536
+    assert output_budget(cfg(model="gpt-test")) == 4096
+
+
+def test_explicit_4096_is_honored():
+    """4096 不再当哨兵：用户写了 4096，发出去的就是 4096。"""
+    assert output_budget(cfg(max_output_tokens=4096)) == 4096
 
 
 def test_budget_never_exceeds_half_the_window():

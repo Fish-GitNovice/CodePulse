@@ -4,7 +4,6 @@ from __future__ import annotations
 from pathlib import Path
 from contextlib import nullcontext
 from functools import lru_cache
-import json
 import shutil
 
 from PySide6.QtCore import QByteArray, QDir, QEvent, QRect, QRectF, QSize, Qt, QThreadPool, QTimer, Slot
@@ -24,15 +23,16 @@ from .desktop_popup import PopupToggle, popup_open
 from .desktop_tooltip import anchored_position
 from .desktop_diff import ADDED_COLOR, REMOVED_COLOR, DiffStatsLabel
 from .desktop_wallpaper import bounded_number
-from .desktop_file_icons import FILE_ICONS
+from .desktop_file_icons import FILE_ICONS, file_icon_kind
 from .desktop_workspace_widgets import (
     CodeFind, WorkbenchChangeDelegate, WorkbenchHome, WorkspaceBrowser, WorkspaceCode,
     WorkspaceResults, WorkspaceTerminal, WorkspaceTree,
     drop_item_focus_ring,
 )
 from .desktop_workspace_git import working_tree_changes
+from .glass.surface import window_corner_radius, window_surface_path
 from .desktop_workspace_data import (
-    IMAGE_SUFFIXES, VIDEO_SUFFIXES, WorkspaceJob, file_stamp, read_preview, search_files, session_changes,
+    WorkspaceJob, file_stamp, read_preview, search_files, session_changes,
 )
 
 WORKSPACE_MIN_WIDTH = 300
@@ -57,6 +57,8 @@ ICONS = {
     "history": '<path d="M3.6 12a8.4 8.4 0 1 0 2.5-6"/><path d="M3.5 4.6V10H9"/>'
                '<path d="M12 7.8v4.6l3.2 1.9"/>',
     "clock": '<circle cx="12" cy="12" r="8.4"/><path d="M12 7.8v4.6l3.2 1.9"/>',
+    "activity": '<path d="M20.2 3.8a5.1 5.1 0 0 1 0 7.2L9 22l-7 1 1-7L13 3.8a5.1 5.1 0 0 1 7.2 0Z"/>'
+                '<path d="m2 23 11-11"/>',
     "terminal": '<rect x="3" y="4.2" width="18" height="15.6" rx="3"/>'
                 '<path d="m7.2 9.6 2.6 2.6-2.6 2.6M12.8 15h4"/>',
     "tab": '<rect x="3.6" y="3.6" width="16.8" height="16.8" rx="4.4"/><path d="M8.6 12h6.8M12 8.6v6.8"/>',
@@ -154,17 +156,13 @@ class WorkspaceFileModel(QFileSystemModel):
         self.icons = {}
 
     def path_icon(self, path, directory=False, *, expanded=False):
-        suffix = Path(path).suffix.lower()
-        if directory and self.parent().objectName() == 'workspaceFiles':
-            return QIcon()
-        kind = ("folder_open" if expanded else "folder_closed") if directory else "image" if suffix in IMAGE_SUFFIXES else "code" if suffix in {
-            ".py", ".js", ".ts", ".tsx", ".jsx", ".json", ".yaml", ".toml", ".html", ".css", ".ini"
-        } else "file"
-        if not directory:
-            kind = ('python' if suffix in {'.py', '.pyw'} else 'markdown' if suffix in {'.md', '.markdown'}
-                    else 'image_color' if suffix in IMAGE_SUFFIXES
-                    else 'video_color' if suffix in VIDEO_SUFFIXES
-                    else 'code_color' if kind == 'code' else 'file_color')
+        if directory:
+            if self.parent().objectName() == 'workspaceFiles':
+                return QIcon()
+            kind = "folder_open" if expanded else "folder_closed"
+        else:
+            # 后缀 → 图标种类由 desktop_file_icons 统一判定，产物卡片用的是同一份。
+            kind = file_icon_kind(path)
         color = theme.token("ink_soft")
         key = (kind, color, self.parent().devicePixelRatioF())
         if key not in self.icons:
@@ -273,7 +271,8 @@ class WorkspaceFiles(QWidget):
 class WorkbenchTabs(QTabBar):
     def tabSizeHint(self, index):
         size = super().tabSizeHint(index)
-        return QSize(max(110, min(280, max(size.width(), 240 if self.count() == 1 else 150))), 36)
+        from .desktop_typography import ui_px
+        return QSize(max(110, min(ui_px(280), max(size.width(), 240 if self.count() == 1 else 150))), ui_px(36))
 
     def paintEvent(self, event):
         # Native labels center short titles across a wide tab and paint a torn
@@ -405,6 +404,9 @@ class FileWorkspace(QWidget):
         self.setMinimumWidth(WORKSPACE_MIN_WIDTH)
         self.setMaximumWidth(WORKSPACE_MAX_WIDTH)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        # 主题切换的延迟边界：面板藏在屏幕外时（聊天模式的常态），refresh_widgets
+        # 不要再下钻这棵 174+ 控件的子树逐个重抛光；showEvent 里一次性补齐。
+        self.setProperty('_codepulseDeferredTheme', True)
         self.dark = theme.is_dark()
         self.explorer_enabled = False
         self._compact_explorer = False
@@ -458,8 +460,11 @@ class FileWorkspace(QWidget):
         host._settings.remove("workspace/open")
 
     def paintEvent(self, event):
+        # 文件面板贴着窗口右缘，底边一直到窗口右下角；按矩形填充会把那个
+        # 圆角盖成直角（四个角不一致的第二个来源）。
         with QPainter(self) as painter:
-            painter.fillRect(self.rect(), theme.token_color("canvas"))
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(self)))
+            painter.fillPath(window_surface_path(self), theme.token_color("canvas"))
 
     def _tool(self, kind, description, callback, parent_layout):
         item = QPushButton()
@@ -796,6 +801,11 @@ class FileWorkspace(QWidget):
         self.document_preview.setFont(text_font(15))
         self.document_preview.setContentsMargins(16, 12, 16, 12)
         self.pages.addWidget(self.document_preview)
+        self.document_text = QPlainTextEdit()
+        self.document_text.setObjectName('workspaceDocumentText')
+        self.document_text.setReadOnly(True)
+        self.document_text.setFont(text_font(15))
+        self.pages.addWidget(self.document_text)
         self.home = WorkbenchHome(self, self._action_icon)
         self.pages.addWidget(self.home)
         self.workspace_page = WorkspaceFiles(self)
@@ -808,6 +818,7 @@ class FileWorkspace(QWidget):
         self.metadata.setAlignment(Qt.AlignmentFlag.AlignRight)
         self.metadata.setContentsMargins(12, 4, 12, 6)
         view.addWidget(self.metadata)
+        self.metadata.hide()
         self.body.addWidget(self.viewer)
         self.body.setStretchFactor(1, 1)
         self.body.setSizes([200, 520])
@@ -831,10 +842,11 @@ class FileWorkspace(QWidget):
                                                ("field", "ink", "muted", "border", "hover"))
         selection = theme.token("selected")
         self.setStyleSheet(f"""
-            QWidget#fileWorkspace {{ background:{theme.token("canvas")}; color:{ink}; border-left:1px solid {border}; }}
+            QWidget#fileWorkspace {{ background:transparent; color:{ink}; border-left:1px solid {border}; }}
             #fileWorkspace QWidget {{ color:{ink}; background:transparent; font-size:14px; font-weight:400; border:0; }}
             #fileWorkspace QPlainTextEdit {{ font-family:'Consolas','Cascadia Mono'; font-size:14px; }}
-            #fileWorkspace QTextBrowser {{ background:{theme.token('sheet')}; color:{ink}; padding:16px; font-size:15px; }}
+            #fileWorkspace QTextBrowser {{ background:{theme.token('sheet')}; color:{ink}; selection-background-color:{selection}; selection-color:{ink}; padding:16px; font-size:15px; }}
+            #fileWorkspace QPlainTextEdit#workspaceDocumentText {{ font-family:{typography.font_css()}; font-size:15px; }}
             #fileWorkspace QTabBar#artifactViewModes::tab {{ border:0; padding:5px 10px; min-width:24px; color:{muted}; background:transparent; }}
             #fileWorkspace QTabBar#artifactViewModes::tab:selected {{ background:{elevated}; color:{ink}; border-radius:6px; }}
             #fileWorkspace QTabBar#artifactViewModes::tab:disabled {{ color:{theme.token('faint')}; }}
@@ -880,7 +892,7 @@ class FileWorkspace(QWidget):
             #fileWorkspace QTreeView::branch {{ image:none; }}
             #fileWorkspace QTreeView::branch:selected {{ background:{selection}; border-radius:0; }}
             #fileWorkspace QTreeView::item:selected {{ border-top-left-radius:0; border-bottom-left-radius:0; }}
-            #fileWorkspace QPlainTextEdit {{ background:transparent; color:{ink}; selection-background-color:{selection}; padding:12px; }}
+            #fileWorkspace QPlainTextEdit {{ background:transparent; color:{ink}; selection-background-color:{selection}; selection-color:{ink}; padding:12px; }}
             #fileWorkspace QTabBar {{ border:0; background:transparent; }}
             #fileWorkspace QTabBar::tab {{ background:transparent; color:{muted}; padding:6px 9px; border-radius:6px; max-width:180px; }}
             #fileWorkspace QTabBar::tab:selected {{ background:{selection}; color:{ink}; }}
@@ -905,7 +917,8 @@ class FileWorkspace(QWidget):
             #fileWorkspace #workspaceDiff {{ border:1px solid {border}; border-radius:7px; padding:8px; }}
             #fileWorkspace QScrollBar:vertical {{ background:transparent; width:7px; }}
             #fileWorkspace QScrollBar:horizontal {{ background:transparent; height:7px; }}
-            #fileWorkspace QScrollBar::handle {{ background:{border}; border-radius:3px; min-height:22px; min-width:22px; }}
+            #fileWorkspace QScrollBar::handle {{ background:{theme.token('faint')}; border-radius:3px; min-height:22px; min-width:22px; }}
+            #fileWorkspace QScrollBar::handle:hover {{ background:{muted}; }}
             #fileWorkspace QScrollBar::add-line, #fileWorkspace QScrollBar::sub-line {{ width:0; height:0; }}
             #fileWorkspace QScrollBar::add-page, #fileWorkspace QScrollBar::sub-page {{ background:transparent; }}
             #fileWorkspace QTabBar#workbenchTabs::tab {{ padding:0 10px; border-radius:9px; color:{ink}; }}
@@ -949,6 +962,9 @@ class FileWorkspace(QWidget):
         drop_item_focus_ring(self.results)
         self.home.sync_theme()
         self.browser_page.sync_theme()
+        if hasattr(self, "paginated_preview"):
+            # 分页预览在延迟边界的子树里，样式模板得在这里补一次。
+            self.paginated_preview.sync_theme()
         self.workspace_page.tree.viewport().update()
         self.terminal_page._render()
 
@@ -967,8 +983,14 @@ class FileWorkspace(QWidget):
             "QPushButton:focus { background:@hover; }")
 
     def sync_theme(self):
-        if self.dark != theme.is_dark():
-            self.apply_palette()
+        if self.dark == theme.is_dark():
+            return
+        # 面板不可见时整份重贴纯属白烧：apply_palette 是一次全子树样式重抛光
+        # （实测 ~75ms），聊天模式下面板本来就藏在屏幕外，用户一步都看不到。
+        # 留着过期的 self.dark 当"待办"标记，showEvent 里再补贴。
+        if not self.isVisible():
+            return
+        self.apply_palette()
 
     def toggle_explorer(self):
         self.reveal_workspace()
@@ -1212,7 +1234,7 @@ class FileWorkspace(QWidget):
                 self.results.addItem(item)
         elif kind == "preview":
             self.attach_button.setEnabled(not error)
-            self.metadata.setVisible(not error)
+            self.metadata.hide()
             self.attach_button.setVisible(not error)
             self.view_modes.show()
             self.find_button.setVisible(not error and result['kind'] == 'text')
@@ -1226,11 +1248,30 @@ class FileWorkspace(QWidget):
                 self.pages.setCurrentWidget(self.empty)
                 return
             self._preview_kind = result["kind"]
+            self._textual_document = bool(result.get('extracted_document'))
             self.view_modes.setTabText(1, '文字' if result.get('extracted_document') else '代码')
             self._image_controls(self._preview_kind == "image")
             self.folder_button.setVisible(self._preview_kind == "video")
             self.save_button.setVisible(self.active_path is not None and self._preview_kind != "video")
-            if result["kind"] == "video":
+            if result["kind"] == "pdf":
+                self.metadata.setText(f'{result["size"]:,} 字节')
+                self.document_text.setPlainText(result['text'])
+                self.view_modes.setTabEnabled(0, True)
+                self.view_modes.setTabEnabled(1, bool(result['text']))
+                try:
+                    if not hasattr(self, 'paginated_preview'):
+                        from .desktop_document_preview import PaginatedPreview
+                        self.paginated_preview = PaginatedPreview(self.pages)
+                        self.paginated_preview.failed.connect(self._pagination_failed)
+                        self.pages.addWidget(self.paginated_preview)
+                    self.paginated_preview.load(result['pdf'])
+                    # 版面页是位图，页面上选不中字：复制时退回到整份提取文本。
+                    self.paginated_preview.fallback_text = result['text']
+                    self.view_modes.setCurrentIndex(0)
+                    self._change_view_mode(0)
+                except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                    self._pagination_failed(str(exc))
+            elif result["kind"] == "video":
                 self.view_modes.setTabEnabled(0, True)
                 self.view_modes.setTabEnabled(1, False)
                 self.view_modes.setCurrentIndex(0)
@@ -1257,8 +1298,9 @@ class FileWorkspace(QWidget):
                 self.viewer_name.setToolTip(f'{self.active_path.name} · {self._image.width()} × {self._image.height()} · {result["size"]:,} 字节')
                 self._size_image()
             else:
-                self.text.setPlainText(result["text"])
-                self.pages.setCurrentWidget(self.text)
+                editor = self.document_text if self._textual_document else self.text
+                editor.setPlainText(result["text"])
+                self.pages.setCurrentWidget(editor)
                 suffix = self.active_path.suffix.lower()
                 rendered = suffix in {".md", ".markdown", ".html", ".htm"}
                 self.view_modes.setTabEnabled(0, rendered)
@@ -1270,6 +1312,8 @@ class FileWorkspace(QWidget):
                 if result.get('extracted_document'):
                     self.metadata.setText(f'{result["size"]:,} 字节 · 文档文字提取（不含完整排版）'
                                           + (' · 内容已截取' if result['truncated'] else ''))
+                    if result.get('layout_error'):
+                        self.host._set_status('排版预览不可用，已显示文字：' + result['layout_error'])
                 else:
                     self.metadata.setText(f'{result["size"]:,} 字节' + (" · 仅显示前 2 MB" if result["truncated"] else ""))
         elif kind == "changes":
@@ -1324,7 +1368,24 @@ class FileWorkspace(QWidget):
         elif self._preview_kind == "video" and hasattr(self, "video_preview"):
             self.pages.setCurrentWidget(self.video_preview)
         elif self._preview_kind == "text":
-            self.pages.setCurrentWidget(self.document_preview if index == 0 else self.text)
+            self.pages.setCurrentWidget(self.document_text if getattr(self, '_textual_document', False) else
+                                        self.document_preview if index == 0 else self.text)
+        elif self._preview_kind == 'pdf' and hasattr(self, 'paginated_preview'):
+            self.pages.setCurrentWidget(self.paginated_preview if index == 0 else self.document_text)
+            self.find_button.setVisible(index == 1)
+
+    def _pagination_failed(self, error):
+        if self._preview_kind != 'pdf':
+            return
+        self.view_modes.setTabEnabled(0, False)
+        if self.document_text.toPlainText():
+            self.view_modes.setCurrentIndex(1)
+            self.pages.setCurrentWidget(self.document_text)
+            self.find_button.show()
+        else:
+            self.empty.setText('无法显示文档排版\n' + error)
+            self.pages.setCurrentWidget(self.empty)
+        self.host._set_status('排版预览不可用：' + error)
 
     def _render_document(self):
         if self.active_path is None:
@@ -1332,14 +1393,21 @@ class FileWorkspace(QWidget):
         suffix = self.active_path.suffix.lower()
         if suffix not in {".md", ".markdown", ".html", ".htm"}:
             return
+        # QTextDocument.revision also changes when a theme updates formatting.
+        # Compare the source itself so style-only changes cannot trigger parsing.
         source = self.text.toPlainText()
+        signature = (self.active_path, source)
+        if signature == getattr(self, '_document_render_signature', None):
+            return
+        # Theme colors come from the browser's palette. Baking them into the
+        # document forced a full Markdown/HTML parse on every theme change.
         self.document_preview.document().setDefaultStyleSheet(
-            f"body {{ color:{theme.token('ink')}; font-size:15px; }} "
-            f"pre, code {{ font-family:Consolas; color:{theme.token('code_ink')}; }}")
+            "body { font-size:15px; } pre, code { font-family:Consolas; }")
         if suffix in {".md", ".markdown"}:
             self.document_preview.setMarkdown(source)
         else:
             self.document_preview.setHtml(source)
+        self._document_render_signature = signature
 
     def _search_changed(self, text):
         if self._showing_changes:
@@ -1411,26 +1479,22 @@ class FileWorkspace(QWidget):
         self._display_file(path)
 
     def present_tool_output(self, event):
-        """Open actual successful file output, never infer it from prompt words."""
+        """Open declared deliverables, never infer them from prompt words.
+
+        write/edit 是过程修改，不再触发自动展开——否则写一个中间脚本就把
+        右侧面板顶开。只有交付声明（deliver）和媒体生成这类“天生是成品”的
+        输出才值得打断用户。
+        """
         from .agent import Phase
+        from .desktop_artifacts import artifact_path
+        # 判定与路径解析只有 artifact_path 一份：这里以前又写了一遍 expanduser /
+        # 项目相对路径，和产物卡片各算各的。失败的结果不打断用户，所以仍然早退。
         if (not self.host.preferences.auto_expand_artifacts or event.phase != Phase.END
-                or event.name not in {"write", "edit", "generate_image", "generate_video"} or event.result is None
-                or event.result.is_error):
+                or event.result is None or event.result.is_error):
             return
-        raw = event.arguments.get("path")
-        if event.name in {"generate_image", "generate_video"}:
-            try:
-                generated = json.loads(event.result.content)
-                if isinstance(generated, dict) and generated.get("status") == "ok":
-                    raw = generated.get("path", raw)
-            except (ValueError, TypeError):
-                pass
-        if not isinstance(raw, str) or not raw:
-            return
-        path = Path(raw).expanduser()
-        if not path.is_absolute():
-            path = self.host.project / path
-        if path.is_file():
+        path = artifact_path(event.name, event.arguments, event.result.content,
+                             event.result.is_error, self.host.project)
+        if path is not None and path.is_file():
             self.open_file(path)
 
     def active_editor(self):
@@ -1442,9 +1506,15 @@ class FileWorkspace(QWidget):
             return self.document_preview
         if page is self.text:
             return self.text
+        if page is self.document_text:
+            return self.document_text
         return None
 
     def copy_content(self):
+        if (self._preview_kind == 'pdf' and hasattr(self, 'paginated_preview')
+                and self.pages.currentWidget() is self.paginated_preview):
+            self.paginated_preview.copy_selection()
+            return
         if self.pages.currentWidget() is self.image_scroll and self._image is not None:
             from PySide6.QtWidgets import QApplication
             QApplication.clipboard().setImage(self._image)
@@ -1838,9 +1908,16 @@ class FileWorkspace(QWidget):
         host._set_status('已加入当前对话，输入需求后发送', timeout_ms=2200)
 
     def attach_context(self):
-        if self.active_path is None or self._preview_kind not in {"text", "image"}:
+        if self.active_path is None or self._preview_kind not in {"text", "image", "pdf"}:
             return
         page = self.pages.currentWidget()
+        editor = self.active_editor()
+        selected = (self.paginated_preview.selected_text() if self._preview_kind == 'pdf' and
+                    hasattr(self, 'paginated_preview') and page is self.paginated_preview else
+                    editor.textCursor().selectedText().replace('\u2029', '\n') if editor is self.document_text else '')
+        if selected:
+            self._attach_text(str(self.active_path) + ' (文档选区)', f'文件：{self.active_path}\n\n{selected}')
+            return
         if page is self.document_preview:
             cursor = self.document_preview.textCursor()
             if cursor.hasSelection():
@@ -1949,6 +2026,15 @@ class FileWorkspace(QWidget):
                     {'title': '缩小 · Ctrl+滚轮', 'callback': lambda: self.alter_zoom(-25)},
                     {'title': '适应窗口 / 原始尺寸', 'callback': self.toggle_fit},
                 ]
+            elif self._preview_kind == 'pdf':
+                current = self.view_modes.currentIndex()
+                entries += [(None, None)]
+                entries += [{'title': name, 'checked': current == index,
+                             'enabled': self.view_modes.isTabEnabled(index),
+                             'callback': lambda i=index: self.view_modes.setCurrentIndex(i)}
+                            for index, name in enumerate(('原文排版', '文字'))]
+                if current == 1:
+                    entries.append({'title': '查找 · Ctrl+F', 'callback': self.code_find.open})
             elif self._preview_kind == 'text':
                 entries += [(None, None),
                             {'title': '查找 · Ctrl+F', 'callback': self.code_find.open}]
@@ -2043,6 +2129,12 @@ class FileWorkspace(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        # 隐藏期间错过了主题切换（见 sync_theme / _codepulseDeferredTheme）：
+        # 上屏前把登记过的样式模板和调色板一次性补齐，否则面板会以旧档位
+        # 配色闪一帧。refresh_widgets 以 self 为根时不会跳过自己。
+        if self.dark != theme.is_dark():
+            theme.refresh_widgets(self)
+            self.apply_palette()
         self._fit_divider()
 
     def _fit_divider(self):
@@ -2059,11 +2151,13 @@ class FileWorkspace(QWidget):
 
     def shutdown(self):
         self._closed = True
+        if hasattr(self, 'paginated_preview'):
+            self.paginated_preview.shutdown()
         if hasattr(self, "video_preview"):
             from PySide6.QtCore import QUrl
             self.video_preview.player.stop()
             self.video_preview.player.setSource(QUrl())
-        self.terminal_page.shutdown()
+        self.terminal_page.shutdown(wait=True)
         self.browser_page.shutdown()
         self.poll_timer.stop()
         self.search_timer.stop()

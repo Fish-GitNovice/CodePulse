@@ -1,6 +1,7 @@
 """普通聊天无需配置 MCP 也能查天气，并沿用精确地点、日期与权限边界。"""
 import asyncio
 import json
+from datetime import date
 
 import httpx
 import pytest
@@ -9,6 +10,11 @@ from codepulse.tool import new_default_registry
 from codepulse.tool import weather
 from codepulse.permission import PermissionEngine
 from codepulse.preferences import preferences_from_mapping
+
+
+@pytest.fixture(autouse=True)
+def weather_clock(monkeypatch):
+    monkeypatch.setattr(weather, '_today', lambda: date(2026, 10, 18))
 
 
 def location(name='玉林', province='广西壮族自治区', identifier=1):
@@ -38,6 +44,7 @@ def test_exact_city_dates_and_sources_are_returned(monkeypatch, tmp_path):
     assert data['未来7天'][1]['最低气温°C']==20 and data['未来7天'][1]['天气']=='小雨'
     assert calls[0][1]['name']=='玉林' and calls[1][1]['forecast_days']==7
     assert data['sources'][0]['url'].startswith(weather.FORECAST_API+'?')
+    assert data['天气来源数量'] == 1 and data['Open-Meteo内部模式'] == ['best_match']
 
 
 def test_not_found_does_not_substitute_similar_city(monkeypatch,tmp_path):
@@ -60,7 +67,7 @@ def test_real_ambiguity_returns_candidate_ids(monkeypatch,tmp_path):
     assert [p['location_id'] for p in data['options']]==['1','2']
 
 
-@pytest.mark.parametrize('mode,effect',[('default','ask'),('plan','ask'),('acceptEdits','allow'),('bypassPermissions','allow')])
+@pytest.mark.parametrize('mode,effect',[('default','allow'),('plan','allow'),('acceptEdits','allow'),('bypassPermissions','allow')])
 def test_weather_respects_network_mode_and_parameters(tmp_path,mode,effect):
     engine=PermissionEngine(tmp_path,mode=mode,user_dir=tmp_path/'home')
     args={'city':'玉林','province':'广西'}

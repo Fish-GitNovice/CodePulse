@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import sys
 from typing import Literal, Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -54,7 +55,7 @@ class ProviderConfig:
     model: str                                  # 模型名，状态栏右侧显示
     base_url: str | None = None                 # 自定义端点（中转站）；None 用 SDK 默认
     thinking: bool | None = None                # None 使用模型默认；True 开启；False 明确关闭
-    max_output_tokens: int = 4096               # 单轮生成预算
+    max_output_tokens: int | None = None            # 单轮生成预算；None 按模型官方档位推导
     context_window: int | None = None           # 显式上下文窗口；None 走 validator 探测
     # 压缩摘要专用模型（同连接上的廉价模型名）；空串沿用主模型。
     # 摘要是全应用最大的一次单请求（输入可达窗口一半），主模型昂贵时路由到
@@ -288,8 +289,8 @@ def upsert_mcp_server(root: str | Path, name: str, definition: dict[str, Any]) -
         raise ValueError("type 必须是 stdio 或 http")
     if kind == "stdio" and not str(definition.get("command", "")).strip():
         raise ValueError("stdio 类型必须提供 command")
-    if kind == "http" and not str(definition.get("url", "")).strip():
-        raise ValueError("http 类型必须提供 url")
+    if kind == "http" and not valid_mcp_url(str(definition.get("url", ""))):
+        raise ValueError("http 类型的 url 必须是不含账号密码的 http(s) 地址")
     path = Path(root) / ".codepulse.yaml"
     data: dict[str, Any] = {}
     if path.exists():
@@ -383,8 +384,8 @@ def provider_mapping(cfg: ProviderConfig) -> dict[str, Any]:
     """:class:`ProviderConfig` → 可写回 YAML 的映射。
 
     三个取舍，目标都是让写出来的配置**和手写的一样干净**：
-    - 等于默认值的字段不落盘，否则每个 provider 都会被灌满
-      未设置的 thinking / ``max_output_tokens: 4096`` 这类噪音；
+    - 没配过的字段不落盘，否则每个 provider 都会被灌满
+      未设置的 thinking / 推导出来的 max_output_tokens 这类噪音；
     - 用 ``use:`` 引入的 provider，协议 / 端点 / 名字若与目录预设一致就不重复写，
       保持"两行接入"的样子；改过（例如指向中转站）才显式落盘；
     - ``context_window`` / ``max_output_tokens`` 与目录预设推断出的值相同时也不写——
@@ -416,7 +417,7 @@ def provider_mapping(cfg: ProviderConfig) -> dict[str, Any]:
     if cfg.thinking is not None:
         data["thinking"] = cfg.thinking
     derived_output = model_preset.max_output_tokens if model_preset is not None else None
-    if cfg.max_output_tokens != 4096 and cfg.max_output_tokens != derived_output:
+    if cfg.max_output_tokens is not None and cfg.max_output_tokens != derived_output:
         data["max_output_tokens"] = cfg.max_output_tokens
     derived_window = model_preset.context_window if model_preset is not None else None
     if cfg.context_window is not None and cfg.context_window != derived_window:
@@ -640,7 +641,8 @@ def _config_from_mapping(data) -> Config:
         elif model_preset is not None and model_preset.max_output_tokens is not None:
             max_output_tokens = model_preset.max_output_tokens
         else:
-            max_output_tokens = 4096
+            # None = "没配过"，交给 reasoning.output_budget 按模型官方档位推导。
+            max_output_tokens = None
 
         raw_context = item.get("context_window")
         if raw_context is not None:
@@ -731,6 +733,28 @@ def _config_from_mapping(data) -> Config:
 _MCP_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
+def valid_mcp_url(value: str) -> bool:
+    """MCP HTTP 端点只能是干净的 http(s) URL。
+
+    拒绝 file/data 等 scheme，避免把标准库 urlopen 的执行面交给项目配置；
+    也拒绝内嵌账号密码和换行（会把凭据/额外请求头带进网络层）。
+    """
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = urlsplit(value.strip())
+        return (
+            parsed.scheme in {"http", "https"}
+            and bool(parsed.hostname)
+            and parsed.username is None
+            and parsed.password is None
+            and (parsed.port is None or 1 <= parsed.port <= 65535)
+            and not any(char in value for char in "\r\n\x00")
+        )
+    except (TypeError, ValueError):
+        return False
+
+
 def _expand_mcp_value(value: str, server: str, field: str) -> str:
     def replace(match: re.Match[str]) -> str:
         name = match.group(1)
@@ -803,8 +827,8 @@ def load_mcp_servers(root: str | Path, *, user_config: str | Path | None = None)
         else:
             url = raw.get("url")
             headers = raw.get("headers", {})
-            if not isinstance(url, str) or not url.strip():
-                print(f"[mcp] warning: skip server {name}: http url is required", file=sys.stderr)
+            if not valid_mcp_url(url):
+                print(f"[mcp] warning: skip server {name}: http url must be a plain http(s) address", file=sys.stderr)
                 continue
             if not isinstance(headers, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in headers.items()):
                 print(f"[mcp] warning: skip server {name}: headers must be a string map", file=sys.stderr)

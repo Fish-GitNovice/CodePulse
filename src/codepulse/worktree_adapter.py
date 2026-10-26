@@ -10,6 +10,8 @@ worktree 包的内部类型。这一层还负责一件事：进入或退出 Work
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from typing import Callable
 
 from .command import WorktreeSummary
@@ -64,6 +66,15 @@ class WorktreeAdapter:
 
 def open_manager(project) -> Manager | None:
     """非 git 仓库根目录时返回 None——调用方据此判断 Worktree 是否可用。"""
+    # Manager only accepts repository roots, so a plain folder (including a
+    # subdirectory inside a repository) needs no synchronous Git subprocess.
+    # Keep Git's own resolution for explicitly configured external work trees.
+    if not (os.environ.get('GIT_DIR') or os.environ.get('GIT_WORK_TREE')):
+        try:
+            if not (Path(project)/'.git').exists():
+                return None
+        except OSError:
+            return None
     try:
         return Manager(project)
     except (ValueError, OSError):

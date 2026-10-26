@@ -58,7 +58,7 @@ from .errors import (
 from .serialization import build_anthropic_messages
 from .tools import build_tool_definitions, complete_tool_call
 from .validator import resolve_context_window
-from ..reasoning import output_budget
+from ..reasoning import output_budget, reasoning_active, reasoning_floor, reasoning_reserve
 from ..request_trace import record_transport
 
 if TYPE_CHECKING:
@@ -71,6 +71,7 @@ def _supports_adaptive_thinking(model: str) -> bool:
     用前缀匹配而非精确匹配：模型 ID 的日期戳后缀会随版本更新变化，
     family 名 + 主版本号对上就够了。自适应模式由模型自己分配思考预算。
     """
+    model = model.lower().split('/')[-1].replace('.', '-')
     for family in ("claude-opus-4-", "claude-sonnet-4-"):
         if model.startswith(family):
             rest = model[len(family):]
@@ -154,8 +155,12 @@ class AnthropicProvider:
         self._model = cfg.model
         self._configured_retries = cfg.max_retries
         self._name = cfg.name
-        self._thinking = cfg.thinking is True and not cfg.model.lower().split('/')[-1].startswith('deepseek')
+        self._thinking = reasoning_active(cfg) and not cfg.model.lower().split('/')[-1].startswith('deepseek')
         self._max_output_tokens = output_budget(cfg)
+        # 思考与正文共用 max_tokens：能力档位与压缩摘要靠这两个数把额度抬回来。
+        self._reasoning_active = reasoning_active(cfg)
+        self._reasoning_reserve = reasoning_reserve(cfg)
+        self._reasoning_floor = reasoning_floor(cfg)
         self._context_window = resolve_context_window(cfg.context_window, cfg.model, cfg.protocol)
         self._capabilities = cfg.capabilities
         # 思考打开时不能同时带 temperature/top_p（Anthropic 会拒绝），在构造期就定好。
@@ -223,7 +228,10 @@ class AnthropicProvider:
                 kwargs["thinking"] = {"type": "adaptive"}
             else:
                 if output_budget <= 1024:
-                    raise LLMError("thinking 需要 max_output_tokens 大于 1024")
+                    raise LLMError(
+                        "思考需要 max_output_tokens 大于 1024（本次 "
+                        f"{output_budget}）：请在模型设置里调大输出预算，或关闭思考。"
+                    )
                 kwargs["thinking"] = {
                     "type": "enabled",
                     "budget_tokens": _fixed_thinking_budget(output_budget),

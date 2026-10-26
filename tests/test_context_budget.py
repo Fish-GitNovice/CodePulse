@@ -20,8 +20,8 @@ def test_200k_configuration_reaches_provider_and_compaction(tmp_path, protocol):
     try:
         manager = ContextManager(provider, new_session_runtime(tmp_path))
         assert restored.context_window == provider.context_window == manager.context_window == 200_000
-        assert manager.auto_threshold == compaction_threshold(200_000) == 167_000
-        assert manager.input_limit(4096) == 167_000
+        assert manager.auto_threshold == compaction_threshold(200_000) == 175_000
+        assert manager.input_limit(4096) == 175_000
         # Large generation budgets must reduce input space even with 200K capacity.
         assert manager.input_limit(65_536) == 131_464
     finally:
@@ -29,7 +29,8 @@ def test_200k_configuration_reaches_provider_and_compaction(tmp_path, protocol):
 
 
 @pytest.mark.parametrize('window,output,expected', [
-    (200_000, 4096, 167_000), (128_000, 4096, 95_000),
+    (200_000, 4096, 175_000), (128_000, 4096, 95_000),
+    (1_000_000, 4096, 175_000),
     (200_000, 65_536, 131_464), (10_000, 4096, 5000),
     (10_000, 10_000, 0),
 ])

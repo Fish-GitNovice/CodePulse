@@ -23,19 +23,23 @@ class AutomationTool(BaseTool):
                 caller = current_caller()
                 if caller:
                     agent, _ = caller
-                    names = [d['name'] for d in agent.registry.definitions() if agent._tool_allowed(d['name'])
-                             and (agent.tool_filter is None or agent.tool_filter(d['name']))]
-                    args['_execution'] = {
-                        'permission_mode': agent.permission_engine.mode if agent.permission_engine else 'default',
-                        'allowed_tools': names,
-                        'provider_name': agent.provider.name, 'provider_model': agent.provider.model,
-                    }
-            result = await asyncio.to_thread(call, self.name, self.cwd, args)
-            return Result(truncate(json.dumps(result, ensure_ascii=False)))
+                    from ..execution import policy_for
+                    args['_execution'] = policy_for(agent)
         except PermissionError as exc:
             return Result(str(exc), True, 'path_outside_project')
         except (ValueError, TypeError) as exc:
             return Result(str(exc), True, 'invalid_arguments')
+        # Past this boundary a mutation may already have committed remotely.
+        # RPC errors must not be mislabeled as pre-execution argument failures.
+        try:
+            from .ctx import cwd_from_ctx
+            from ..agent.context import current_caller
+            caller = current_caller()
+            project = caller[0].cwd if caller is not None else cwd_from_ctx() or self.cwd
+            result = await asyncio.to_thread(call, self.name, project, args)
+            return Result(truncate(json.dumps(result, ensure_ascii=False)))
+        except (ValueError, TypeError) as exc:
+            return Result(str(exc), True, 'automation_error')
         except AutomationUnavailable as exc:
             return Result(str(exc), True, 'automation_unavailable')
 
@@ -58,7 +62,8 @@ class BrowserSnapshot(AutomationTool):
 
 class Schedule(AutomationTool):
     name = 'schedule'
-    description = ('管理持久化定时任务：create/update/pause/resume/delete/run_now；支持一次性 date、间隔 interval、五段 cron。'
+    description = ('管理持久化定时任务：create/update/pause/resume/delete/run_now/continue_run；支持一次性 date、间隔 interval、五段 cron。'
+                   'continue_run 续做上次中断执行并沿用原定义；run_now 是重新执行完整任务，不能代替续做。'
                    '必须返回已保存任务 ID、时区和下次运行时间，不能仅口头承诺。reminder 发送系统通知并保存提醒；'
                    'agent 用独立上下文执行完整 prompt，保存结果并通知。沿用创建时权限和工具范围，待确认操作会停止并记录。'
                    '关闭应用仍运行；关机期间不运行；超五分钟的错过触发不补执行。暂停/删除不会撤销已开始的操作。')

@@ -74,12 +74,20 @@ def test_mapping_omits_preset_derived_window():
     assert "context_window" not in provider_mapping(cfg)
 
 
-def test_mapping_omits_default_output_budget():
-    """4096 是"没设过"的表示，不该落盘。"""
+def test_mapping_omits_derived_output_budget():
+    """没配过（None）就交给模型档位推导，不落盘。"""
+    cfg = ProviderConfig(name="deepseek", protocol="openai-compat", api_key="k",
+                         model="deepseek-flash", provider="deepseek",
+                         max_output_tokens=None)
+    assert "max_output_tokens" not in provider_mapping(cfg)
+
+
+def test_mapping_keeps_explicit_4096():
+    """显式的 4096 是用户的选择，必须写回去，否则重启后又会换成推导值。"""
     cfg = ProviderConfig(name="deepseek", protocol="openai-compat", api_key="k",
                          model="deepseek-flash", provider="deepseek",
                          max_output_tokens=4096)
-    assert "max_output_tokens" not in provider_mapping(cfg)
+    assert provider_mapping(cfg)["max_output_tokens"] == 4096
 
 
 def test_mapping_keeps_non_default_output_budget():

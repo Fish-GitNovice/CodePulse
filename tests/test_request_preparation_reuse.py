@@ -48,7 +48,8 @@ def test_one_projection_and_request_estimate_per_iteration(tmp_path, monkeypatch
     assert not any(event.err for event in events)
     assert project.call_count == estimate.call_count == len(provider.requests) == 2
     assert all(request.managed_retries for request in provider.requests)
-    assert any(json.loads(result.content)['content'] == '     1\toriginal evidence'
+    # 成功结果直接是 read 的正文（无 JSON 包装）
+    assert any(result.content == '     1\toriginal evidence'
                for message in provider.requests[1].messages for result in message.tool_results)
 
 

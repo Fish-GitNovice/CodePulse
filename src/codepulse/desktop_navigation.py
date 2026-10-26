@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from pathlib import Path
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, QTimer
 from PySide6.QtGui import QCursor, QColor, QFontMetrics, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidgetItem, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget, QTabBar, QFrame, QLayout
 
@@ -22,6 +22,9 @@ PINNED_ROLE = int(Qt.ItemDataRole.UserRole)+2
 # 悬停信息卡的载荷：`(标题, 更新时间戳, 项目名)`。挂在条目上而不是让卡片回头去查，
 # 是因为列表会被 `_refresh_sessions` 原地复用条目——载荷跟着条目走就不会错位。
 TIP_ROLE = int(Qt.ItemDataRole.UserRole)+3
+# 该会话有正在执行的轮次（后台运行也标）。`_refresh_sessions` 每次原地刷写，
+# 行画不画点只看这个角色，不回头查运行注册表。
+RUNNING_ROLE = int(Qt.ItemDataRole.UserRole)+4
 
 
 def is_empty_task(session):
@@ -47,7 +50,7 @@ class ConversationDelegate(QStyledItemDelegate):
         return bool(widget is not None and widget.property("compactConversation"))
 
     def sizeHint(self, option, index):
-        return QSize(150, self.COMPACT_ROW_HEIGHT if self._compact(option) else self.ROW_HEIGHT)
+        return QSize(150, typography.ui_px(self.COMPACT_ROW_HEIGHT if self._compact(option) else self.ROW_HEIGHT))
 
     def paint(self, painter, option, index):
         painter.save()
@@ -58,6 +61,7 @@ class ConversationDelegate(QStyledItemDelegate):
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
         pinned = bool(index.data(PINNED_ROLE))
+        running = bool(index.data(RUNNING_ROLE))
         if selected:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(theme.token_color("selected"))
@@ -78,13 +82,21 @@ class ConversationDelegate(QStyledItemDelegate):
         left = area.left() + (32 if compact else 12)
         show_menu = hovered or selected
         reserve = 36 if compact or show_menu else 12
-        if pinned:
+        if running:
+            # 运行中的会话行左侧一枚琥珀点（与顶栏状态线同语义的暖色）。
+            # 置顶点也是蓝点，运行时让位——先知道它在跑，比知道它被置顶要紧。
+            painter.setBrush(theme.token_color("warning"))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(QPointF(area.left() + 5.5, area.center().y()), 2.5, 2.5)
+        elif pinned:
             painter.setBrush(theme.token_color("accent"))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawEllipse(QPointF(area.left() + 5.5, area.center().y()), 2.0, 2.0)
+        # Status dots disable the outline; restore the text pen before the title.
+        painter.setPen(ink)
         title = elide(index.data() or "", title_font, max(1, area.width() - (left - area.left()) - reserve))
-        top = area.top() + (1 if compact else 4)
-        painter.drawText(QRectF(left, top, area.width() - (left - area.left()) - reserve, area.height() if compact else 23),
+        top = area.top() + (1 if compact else typography.ui_px(4))
+        painter.drawText(QRectF(left, top, area.width() - (left - area.left()) - reserve, area.height() if compact else typography.ui_px(23)),
                          Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, title)
         payload = index.data(TIP_ROLE)
         if payload and not compact:
@@ -93,7 +105,7 @@ class ConversationDelegate(QStyledItemDelegate):
             painter.setFont(detail_font)
             painter.setPen(theme.token_color("muted"))
             detail = elide(f"{project}  ·  {time_ago(updated) if updated else '刚刚'}", detail_font, area.width() - 25)
-            painter.drawText(QRectF(left, area.top()+28, area.width()-25, 19), Qt.AlignmentFlag.AlignVCenter, detail)
+            painter.drawText(QRectF(left, area.top()+typography.ui_px(28), area.width()-25, typography.ui_px(19)), Qt.AlignmentFlag.AlignVCenter, detail)
         if show_menu:
             # Paint real dots at the display's DPR. The font's ellipsis glyph
             # can be almost invisible at the sidebar's compact text size.
@@ -131,7 +143,7 @@ class SidebarNavigation:
         self.hover_card.activated.connect(self._activate_hovered_session)
         self.hover_card.entered.connect(self._hover_hide_timer.stop)
         self.hover_card.left.connect(self._hide_session_card)
-        self.bind_hover_card(w.sessions_box)
+        self.bind_listing(w.sessions_box)
         w.sessions_box.setItemDelegate(ConversationDelegate(w.sessions_box))
         w.new_button.clicked.disconnect()
         w.new_button.clicked.connect(self.new_chat)
@@ -162,6 +174,28 @@ class SidebarNavigation:
         from .desktop_aether import refresh_navigation
         refresh_navigation(self)
 
+    def refresh_typography(self):
+        """Reflow existing rows without reloading sessions or losing selection."""
+        from .desktop_aether import HeadingRow
+        for heading in self.w.navigation_sidebar.findChildren(HeadingRow):
+            heading.setFixedHeight(typography.ui_px(26))
+        listings = [self.w.sessions_box, self.w.recent_box, *self.project_lists.values()]
+        for listing in listings:
+            listing.doItemsLayout()
+            if listing is not self.w.sessions_box:
+                listing.setFixedHeight(listing.count() * typography.ui_px(ConversationDelegate.COMPACT_ROW_HEIGHT) + 2)
+            listing.updateGeometry()
+            listing.viewport().update()
+        recent = self.w.recent_box
+        recent.reveal_extent = recent.count() * typography.ui_px(ConversationDelegate.COMPACT_ROW_HEIGHT) + 2
+        self.w.recent_reveal.set_expanded(bool(recent.count()) and self.w.recent_heading.isChecked(), recent.reveal_extent)
+        for project, group in self.project_groups.items():
+            body = getattr(group, "session_body", None)
+            if body is not None and hasattr(body, "reveal"):
+                body.reveal.set_expanded(True, self.project_lists[project].height())
+            self._fit_session_group(project, group)
+        self._sync_project_tree_height()
+
     @staticmethod
     def title(session):
         return "新任务" if not session.message_count and session.title == "未命名会话" else " ".join(session.title.split()) or "未命名会话"
@@ -173,6 +207,9 @@ class SidebarNavigation:
         item.setData(PROJECT_ROLE, str(project))
         pinned = self.is_pinned(session.session_id, project)
         item.setData(PINNED_ROLE, pinned)
+        runs = getattr(self.w, "session_runs", None)
+        run = runs.find(project, session.session_id) if runs is not None else None
+        item.setData(RUNNING_ROLE, bool(run is not None and run.running))
         # 悬停信息交给 `HoverCard`：固定显示在行的**右侧**。
         # 原来这里挂的是原生提示，它按光标摆放、空间不够还自己翻转，落在行的右下方
         # 把下面的会话记录整条盖住（用户给的图六）。而且它铺的是完整项目路径，很长。
@@ -181,12 +218,13 @@ class SidebarNavigation:
                                 str(getattr(session, "preview", "") or "")))
         return item
 
-    # ── 悬停信息卡 ────────────────────────────────────────────
-    def bind_hover_card(self, listing) -> None:
-        """让一个会话列表的悬停驱动信息卡。
+    # ── 会话列表 ──────────────────────────────────────────────
+    def bind_listing(self, listing) -> None:
+        """把一个会话列表接到侧栏上：共享滚轮、悬停卡，以及"点哪亮哪"的选中。
 
-        `w.sessions_box` 和每个项目展开出来的子列表是同一个 `SessionList` 类，但是
-        不同实例；两处都要绑，否则展开项目之后悬停就没有卡片了。
+        `w.sessions_box`、「最近」区和每个项目展开出来的子列表是同一个
+        `SessionList` 类，但是不同实例；三处都要绑，否则展开项目之后悬停就没有
+        卡片，点进来的那一行也不会通知别处让出高亮。
         """
         scroll = getattr(self.w, "navigation_scroll", None)
         if scroll is not None:
@@ -196,6 +234,27 @@ class SidebarNavigation:
         # 滚动时行会挪位置，而卡片是"钉"在锚点上的——直接收起来，而不是跟着飘。
         # 用户的要求原话就是"不要随内容滚动或布局变化而移动"。
         listing.verticalScrollBar().valueChanged.connect(self._hide_session_card)
+        # 选中只跟用户的点击走：点了这一行，别处列表里的旧高亮就收掉。
+        listing.itemClicked.connect(
+            lambda _item, source=listing: self.clear_session_selections(keep=source))
+
+    def session_listings(self):
+        """侧栏里所有会话列表：遗留列表、「最近」区、每个展开空间的子列表。"""
+        w = self.w
+        return [w.sessions_box, getattr(w, "recent_box", None), *self.project_lists.values()]
+
+    def clear_session_selections(self, keep=None) -> None:
+        """只留 `keep` 那一行的底色，其余会话列表的旧选中一并收掉。
+
+        此前「最近」和空间树会互相点亮同一条会话——点上面下面跟着亮、点下面
+        上面跟着亮，两处同时出现底色。现在选中只属于被点的那一行。
+        """
+        for listing in self.session_listings():
+            if listing is None or listing is keep:
+                continue
+            with QSignalBlocker(listing):
+                listing.clearSelection()
+                listing.setCurrentRow(-1)
 
     def _show_session_card(self, item, row_rect) -> None:
         payload = item.data(TIP_ROLE)
@@ -294,7 +353,6 @@ class SidebarNavigation:
                 # Keep the widgets being animated alive. Coalesce incoming
                 # metadata changes and apply the newest entries once idle.
                 self._project_refresh_timer.start()
-                self._sync_project_selection()
                 return
             self._project_refresh_timer.stop()
             tree = w.project_tree_scroll
@@ -311,7 +369,6 @@ class SidebarNavigation:
             finally:
                 if updates_enabled:
                     tree.setUpdatesEnabled(True)
-        self._sync_project_selection()
         # 标题记的是**空间（项目）数量**，不是会话数（会话数在每行末尾）。默认
         # 工作区是内置空间，不计入——它只是会话的兜底去处。折叠箭头由
         # SectionHeading 自己画，不进文本；计数在这里即时刷新。
@@ -354,24 +411,6 @@ class SidebarNavigation:
                              len(sessions), tuple((s.session_id, self.title(s), self.is_pinned(s.session_id, project))
                                                   for s in visible if project in self.expanded)))
         return theme.current(), tuple(snapshot)
-
-    def _sync_project_selection(self):
-        """A conversation change only changes selection, not project widgets."""
-        w = self.w
-        for project, button in w.project_buttons.items():
-            active = project == w.project
-            if bool(button.property("projectActive")) != active:
-                button.setProperty("projectActive", active)
-                button.update()
-        for project, children in self.project_lists.items():
-            target = next((children.item(index) for index in range(children.count())
-                           if project == w.project and
-                           children.item(index).data(Qt.ItemDataRole.UserRole) == w.session_id), None)
-            if children.currentItem() is not target or (target is not None and not target.isSelected()):
-                position = children.verticalScrollBar().value()
-                children.clearSelection()
-                children.setCurrentItem(target)
-                children.verticalScrollBar().setValue(position)
 
     def _rebuild_projects(self, grouped):
         """重建侧栏空间树。
@@ -434,10 +473,10 @@ class SidebarNavigation:
         w = self.w
         row = ProjectRow(title or w.project_registry.display_name(project), len(sessions),
                          expanded=project in self.expanded, symbol=symbol)
-        row.setProperty("projectActive", project == w.project)
         row.setProperty("projectPinned", w.project_registry.is_pinned(project))
         row.setToolTip(str(project))
         row.clicked.connect(lambda _=False, p=project: self.select_project(p, toggle=True))
+        row.newSessionRequested.connect(lambda p=project: self.new_chat_in_project(p))
         if project in w.project_registry.paths:
             row.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             row.customContextMenuRequested.connect(
@@ -467,14 +506,14 @@ class SidebarNavigation:
         children.setItemDelegate(ConversationDelegate(children))
         children.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         children.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.bind_hover_card(children)
+        self.bind_listing(children)
         children.itemClicked.connect(w._queue_selected_session)
         children.menuRequested.connect(
             lambda pos, source=children: w.conversation_view._show_session_menu(pos, source=source))
         visible = sessions if project in self.show_all else sessions[:5]
         for session in visible:
             children.addItem(self.item(session, project))
-        children.setFixedHeight(len(visible) * ConversationDelegate.COMPACT_ROW_HEIGHT + 2)
+        children.setFixedHeight(len(visible) * typography.ui_px(ConversationDelegate.COMPACT_ROW_HEIGHT) + 2)
         # Clip only the conversation rows while “展开全部” changes their height;
         # the action below them stays visible and follows the moving edge.
         body = QWidget()
@@ -521,7 +560,7 @@ class SidebarNavigation:
             children = self.project_lists[project]
             while children.count() > 5:
                 children.takeItem(children.count() - 1)
-            children.setFixedHeight(children.count() * ConversationDelegate.COMPACT_ROW_HEIGHT + 2)
+            children.setFixedHeight(children.count() * typography.ui_px(ConversationDelegate.COMPACT_ROW_HEIGHT) + 2)
             self._fit_session_group(project, group)
 
     def _session_signature(self, project, sessions):
@@ -563,7 +602,6 @@ class SidebarNavigation:
         position = bar.value()
         self._sync_project_tree_height()
         bar.setValue(min(position, bar.maximum()))
-        self._sync_project_selection()
 
     def _sync_project_tree_height(self, *, immediate=False):
         w = self.w
@@ -589,8 +627,6 @@ class SidebarNavigation:
         w = self.w
         if toggle:
             self._toggle_project(project)
-            return
-        if w.busy:
             return
         self.collapsed_projects.discard(project)
         self.expanded.add(project)
@@ -633,21 +669,44 @@ class SidebarNavigation:
         if project in self.show_all:
             for session in sessions[children.count():]:
                 children.addItem(self.item(session, project))
-            children.setFixedHeight(len(sessions) * ConversationDelegate.COMPACT_ROW_HEIGHT + 2)
+            children.setFixedHeight(len(sessions) * typography.ui_px(ConversationDelegate.COMPACT_ROW_HEIGHT) + 2)
         count = len(sessions) if project in self.show_all else min(5, len(sessions))
         if group.more_button is not None:
             group.more_button.setText('收起' if project in self.show_all else '展开全部')
         group.session_signature = self._session_signature(project, sessions)
         group.session_body.reveal.set_expanded(
-            True, count * ConversationDelegate.COMPACT_ROW_HEIGHT + 2, animate=True)
+            True, count * typography.ui_px(ConversationDelegate.COMPACT_ROW_HEIGHT) + 2, animate=True)
         if group.session_body.reveal.animation.state() != group.session_body.reveal.animation.State.Running:
             self._finish_session_reveal(project, group)
-        self._sync_project_selection()
+
+    def new_chat_in_project(self, project):
+        """空间行尾的「+」：切到这个空间，停在一条空白会话上。
+
+        与 ``select_project`` 的差别只有一处：后者会把这个空间上次的会话恢复
+        回来，而「+」要的是没有对话的那一页。切空间本身仍走 ``_set_project``，
+        模型配置、技能、文件面板都跟着换过去。
+        """
+        w = self.w
+        self._hide_session_card()
+        self.collapsed_projects.discard(project)
+        self.expanded.add(project)
+        if project != w.project:
+            if project == w._general_project:
+                w.clear_project_selection()
+            else:
+                w._set_project(project, opened=True)
+            if w.project != project:
+                return
+        # 空间刚恢复出来的会话（大档案还在后台分片加载）要先放弃，
+        # 否则空白页会被晚一步的还原顶掉。
+        w.conversation_view.cancel_pending_navigation()
+        self.new_chat()
+        self.refresh_projects()
 
     def new_chat(self):
         w = self.w
-        if w.busy:
-            return
+        # 空白页没有"当前会话"可指了，先把各列表里上一次点击的高亮收掉。
+        self.clear_session_selections()
         try:
             w.session_controller.save()
         except OSError as exc:
@@ -694,8 +753,6 @@ class SidebarNavigation:
 
     def select_project_menu(self):
         w = self.w
-        if w.busy:
-            return
         actions = [(w.project_registry.display_name(p), lambda _=False, p=p: w._set_project(p, opened=True))
                    for p in w.project_registry.ordered_projects()]
         if w.selected_project is not None:

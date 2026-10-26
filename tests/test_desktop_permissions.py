@@ -1,0 +1,293 @@
+"""The full-access switch commits one of the two actual worker policies."""
+from dataclasses import replace
+import ctypes
+from ctypes import wintypes
+from types import SimpleNamespace
+import sys
+
+import pytest
+import yaml
+from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtTest import QTest
+
+from codepulse import desktop_glass, desktop_panels, desktop_theme as theme
+from codepulse.desktop_settings_widgets import SettingsSwitch
+from test_desktop_redesign import app, window
+
+
+@pytest.mark.parametrize("appearance", [theme.LIGHT, theme.DARK])
+def test_full_access_dialog_has_clean_corners_without_a_second_outline(window, app, appearance):
+    window.apply_theme(appearance)
+    selector = window.permission_menu
+    selector.showPopup()
+    app.processEvents()
+    selector.popup.switch.click()
+    QTest.qWait(80)
+    dialog = selector.confirmation_dialog
+    try:
+        pixels = dialog.grab().toImage()
+        ratio = dialog.devicePixelRatioF()
+        for x, y in ((4, 4), (dialog.width()-5, 4),
+                     (4, dialog.height()-5), (dialog.width()-5, dialog.height()-5)):
+            assert pixels.pixelColor(round(x*ratio), round(y*ratio)).alpha() == 0
+        # The sheet reaches the straight edges, with no drawn grey stroke.
+        sheet = theme.token_color("sheet")
+        for x, y in ((dialog.width()//2, 0), (0, dialog.height()//2),
+                     (dialog.width()-1, dialog.height()//2), (dialog.width()//2, dialog.height()-1)):
+            assert pixels.pixelColor(round(x*ratio), round(y*ratio)) == sheet
+        if sys.platform == "win32" and app.platformName() == "windows":
+            user, gdi = ctypes.windll.user32, ctypes.windll.gdi32
+            gdi.CreateRectRgn.argtypes = [ctypes.c_int]*4
+            gdi.CreateRectRgn.restype = wintypes.HRGN
+            user.GetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN]
+            gdi.PtInRegion.argtypes = [wintypes.HRGN, ctypes.c_int, ctypes.c_int]
+            gdi.DeleteObject.argtypes = [wintypes.HANDLE]
+            region = gdi.CreateRectRgn(0, 0, 0, 0)
+            try:
+                assert user.GetWindowRgn(int(dialog.winId()), region)
+                assert not gdi.PtInRegion(region, round(4*ratio), round(4*ratio))
+                assert gdi.PtInRegion(region, round(12*ratio), round(12*ratio))
+            finally:
+                gdi.DeleteObject(region)
+            dwm = ctypes.windll.dwmapi
+            dwm.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+            color = wintypes.DWORD()
+            result = dwm.DwmGetWindowAttribute(int(dialog.winId()), 34, ctypes.byref(color), ctypes.sizeof(color))
+            if result == 0:  # DWMWA_BORDER_COLOR is available on Windows 11.
+                assert color.value == 0xfffffffe
+    finally:
+        dialog.reject()
+
+
+@pytest.mark.parametrize("appearance", [theme.LIGHT, theme.DARK])
+def test_full_access_switch_saves_reopens_and_returns_to_default(window, app, appearance):
+    window.apply_theme(appearance)
+    selector = window.permission_menu
+    assert [selector.itemData(index) for index in range(selector.count())] == ["default", "bypassPermissions"]
+    assert selector.text() == "默认权限"
+    selector.showPopup()
+    app.processEvents()
+    popup = selector.popup
+    assert len(popup.findChildren(SettingsSwitch)) == 1
+    assert not popup.switch.isChecked()
+    assert "当前为默认权限" in popup.description.text()
+    assert "项目内读取和网页查询自动执行" in popup.description.text()
+    assert "命令以当前系统账号执行，不是系统级隔离" in popup.description.text()
+    QTest.mouseClick(popup.switch, Qt.MouseButton.LeftButton)
+    app.processEvents()
+    dialog = selector.confirmation_dialog
+    assert dialog is not None and dialog.isVisible()
+    assert selector.currentData() == window.permission_mode == "default"
+    assert not dialog.allow_button.isEnabled()
+    dialog.accept()
+    assert selector.currentData() == "default" and dialog.isVisible()
+    QTest.mouseClick(dialog.acknowledgement, Qt.MouseButton.LeftButton)
+    assert dialog.allow_button.isEnabled()
+    QTest.mouseClick(dialog.allow_button, Qt.MouseButton.LeftButton)
+    assert window.permission_mode == window.preferences.permission_mode == selector.currentData() == "bypassPermissions"
+    assert desktop_panels.load_window_preferences(window.project, 1, settings=window._settings).permission_mode == "bypassPermissions"
+    assert selector.confirmation_dialog is None
+    selector.showPopup()
+    app.processEvents()
+    assert selector.popup.switch.isChecked()
+    assert "完全访问：" in selector.popup.description.text()
+    QTest.mouseClick(selector.popup.switch, Qt.MouseButton.LeftButton)
+    assert window.permission_mode == window.preferences.permission_mode == selector.currentData() == "default"
+    assert "当前为默认权限" in selector.popup.description.text()
+    assert desktop_panels.load_window_preferences(window.project, 1, settings=window._settings).permission_mode == "default"
+
+
+def test_permission_hint_stays_three_lines_with_a_full_tail(window, app):
+    """弹层文案区 228px：两档说明各三行、末行 ≥ 六成宽。
+
+    五行带短尾的旧文案用户已经打回过一次；改文案后这条会拦住超行和短尾。
+    """
+    from PySide6.QtGui import QTextLayout
+    from codepulse.desktop_permissions import PERMISSION_HINTS
+    selector = window.permission_menu
+    selector.showPopup()
+    app.processEvents()
+    width = selector.popup.description.width()
+    assert width > 150
+    for mode, text in PERMISSION_HINTS.items():
+        layout = QTextLayout(text, selector.popup.description.font())
+        layout.beginLayout()
+        widths = []
+        while True:
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(width)
+            widths.append(line.naturalTextWidth())
+        layout.endLayout()
+        assert len(widths) == 3, (mode, len(widths), widths)
+        assert widths[-1] >= width * 0.6, (mode, widths)
+
+
+def test_restoring_a_legacy_edit_mode_uses_default_permissions(window, app):
+    window.preferences = replace(window.preferences, permission_mode="acceptEdits")
+    window._restore_preferences()
+    assert window.preferences.permission_mode == window.permission_mode == "default"
+    assert window.permission_menu.currentData() == "default"
+    window.permission_menu.showPopup()
+    assert not window.permission_menu.popup.switch.isChecked()
+
+
+@pytest.mark.parametrize('mode', ['default', 'bypassPermissions'])
+def test_desktop_weather_turn_never_opens_an_operation_approval(app, tmp_path, monkeypatch, mode):
+    import time
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QApplication
+    from codepulse import desktop_loop
+    from codepulse.config import ProviderConfig
+    from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
+    from codepulse.memory.manager import MemoryManager
+    from codepulse.tool import Result
+    from test_permission_modes import Provider
+    config = ProviderConfig('offline', 'openai', 'unused', 'offline', context_window=200_000)
+    monkeypatch.setattr(desktop_glass, 'load', lambda _: SimpleNamespace(providers=[config]))
+    monkeypatch.setattr('codepulse.desktop_mcp.load_mcp_servers', lambda _: [])
+    provider = Provider([[ToolCallComplete('weather', 'get_weather', {'province': '广西', 'city': '玉林'}),
+                          StreamEnd(stop_reason='tool_calls')], [TextDelta('玉林多云'), StreamEnd()]])
+    monkeypatch.setattr(desktop_loop, 'new_provider', lambda _: provider)
+    requests, invoked = [], []
+    async def weather(self, args):
+        invoked.append(args)
+        return Result('玉林多云')
+    monkeypatch.setattr('codepulse.tool.weather.GetWeather._execute', weather)
+    window = desktop_glass.SilverDesktopApp(tmp_path)
+    window.user_config_path = tmp_path / 'missing-config.yaml'
+    window.memory_manager = MemoryManager(tmp_path, user_dir=tmp_path / 'memory-user')
+    async def unexpected_approval(*args):
+        requests.append(args)
+        return 'deny'
+    monkeypatch.setattr(window, '_permission_through', unexpected_approval)
+    try:
+        window.permission_menu.setCurrentIndex(0 if mode == 'default' else 1)
+        assert window.permission_mode == mode
+        window.input.setPlainText('今天玉林的天气怎么样')
+        window.send()
+        deadline = time.monotonic() + 8
+        while window.busy and time.monotonic() < deadline:
+            app.processEvents()
+            window._drain()
+            time.sleep(.01)
+        assert not window.busy and not window._last_error
+        assert not requests and len(invoked) == 1 and len(provider.requests) == 2
+        assert window.conversation.history[-1].content == '玉林多云'
+    finally:
+        window.close()
+        window.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
+def test_permission_switch_keyboard_cancel_and_external_updates(window, app):
+    selector = window.permission_menu
+    selector.showPopup()
+    app.processEvents()
+    QTest.keyClick(selector.popup.switch, Qt.Key.Key_Space)
+    assert selector.currentData() == "default"
+    dialog = selector.confirmation_dialog
+    dialog.acknowledgement.setChecked(True)
+    dialog.allow_button.click()
+    assert window.permission_mode == "bypassPermissions"
+    app.processEvents()
+    selector.showPopup()
+    app.processEvents()
+    with QSignalBlocker(selector):
+        selector.setCurrentIndex(0)
+    assert not selector.popup.switch.isChecked()
+    selector.setCurrentIndex(1)
+    QTest.keyClick(selector.popup.switch, Qt.Key.Key_Escape)
+    assert selector.popup is None
+    assert window.permission_mode == "bypassPermissions"
+    selector.showPopup()
+    app.processEvents()
+    QTest.keyClick(selector.popup, Qt.Key.Key_Return)
+    assert window.permission_mode == "default"
+    selector.setEnabled(False)
+    assert selector.popup is None
+
+
+@pytest.mark.parametrize("dismiss", ["cancel", "close", "escape", "disable"])
+def test_cancelling_full_access_never_commits_permissions(window, app, dismiss):
+    selector = window.permission_menu
+    selector.showPopup()
+    app.processEvents()
+    selector.popup.switch.click()
+    app.processEvents()
+    dialog = selector.confirmation_dialog
+    assert dialog is not None and dialog.isVisible()
+    assert selector.popup is None
+    assert window.permission_mode == selector.currentData() == "default"
+    assert desktop_panels.load_window_preferences(window.project, 1, settings=window._settings).permission_mode == "default"
+    assert dialog._shade.isVisible()
+    dialog.acknowledgement.setChecked(True)
+    if dismiss == "cancel":
+        dialog.cancel_button.click()
+    elif dismiss == "close":
+        dialog.close_button.click()
+    elif dismiss == "escape":
+        QTest.keyClick(dialog, Qt.Key.Key_Escape)
+    else:
+        selector.setEnabled(False)
+    assert selector.confirmation_dialog is None
+    assert window.permission_mode == window.preferences.permission_mode == selector.currentData() == "default"
+    assert not dialog._shade.isVisible()
+    selector.setEnabled(True)
+    selector.showPopup()
+    app.processEvents()
+    assert not selector.popup.switch.isChecked()
+    selector.popup.switch.click()
+    assert not selector.confirmation_dialog.acknowledgement.isChecked()
+    selector.confirmation_dialog.reject()
+
+
+def test_pending_project_rules_are_surfaced_and_trusted(window, app):
+    path = window.project / ".codepulse" / "permissions.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump({"rules": [
+        {"rule": "run", "effect": "allow"},
+        {"rule": "write", "effect": "allow"},
+    ]}), encoding="utf-8")
+    selector = window.permission_menu
+    popup = selector._create_popup()
+    try:
+        assert not popup.policy_button.isHidden()
+        assert "待确认" in popup.policy_button.text()
+    finally:
+        popup.close()
+
+    selector._auto_reviewed.clear()
+    selector.review_pending(automatic=True)
+    app.processEvents()
+    dialog = selector.policy_dialog
+    assert dialog is not None and dialog.isVisible()
+    assert dialog.trust_button.isEnabled()
+    dialog.trust_button.click()
+    app.processEvents()
+    assert selector.policy_dialog is None
+    from codepulse.permission.rule import RuleSet
+    policies = RuleSet(window.project).policies
+    assert policies and policies[0].trusted and not policies[0].pending
+
+
+def test_opening_a_project_with_pending_policy_opens_the_review(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(desktop_glass, "load", lambda _: SimpleNamespace(providers=[
+        SimpleNamespace(name="local", model="policy-review-model")]))
+    path = tmp_path / ".codepulse" / "permissions.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump({"rules": [
+        {"rule": "run", "effect": "allow"}]}), encoding="utf-8")
+    w = desktop_glass.SilverDesktopApp(tmp_path)
+    w.show()
+    try:
+        QTest.qWait(100)
+        dialog = w.permission_menu.policy_dialog
+        assert dialog is not None and dialog.isVisible()
+        assert dialog.trust_button.isEnabled()
+    finally:
+        w.close()
+        w.deleteLater()
+        app.processEvents()

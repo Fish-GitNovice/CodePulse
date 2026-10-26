@@ -186,7 +186,9 @@ PROVIDERS: dict[str, ProviderPreset] = {
             # deepseek-v4-flash-0731 会忽略图片并让请求长时间无输出。只给
             # 已验证的模型声明 vision，其余模型按「未声明」处理，不暴露
             # read_image。
-            "qwen3.6-flash": ModelPreset(capabilities=frozenset({CAP_VISION})),
+            # qwen3.6 是混合思考模型，思考默认开启（enable_thinking），所以这里
+            # 声明 thinking：否则用户在设置里勾"开启思考"会被当成无效配置忽略。
+            "qwen3.6-flash": ModelPreset(capabilities=frozenset({CAP_VISION, CAP_THINKING})),
         },
     ),
     "zhipu": ProviderPreset(

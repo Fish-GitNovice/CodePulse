@@ -18,13 +18,18 @@ class GenerateImage(BaseTool):
     timeout = 620
     description = (
         "按描述生成一张图片并保存为项目内 PNG/JPEG/WebP 文件，返回实际路径和尺寸。"
-        "可为前端生成封面、配图或插画，随后在代码中引用返回的本地素材路径。"
+        "适合照片、封面、插画等画面性素材，随后在代码中引用返回的本地素材路径。"
+        "不适合需要准确文字或精确布局的内容：整页文档、报告、作业页面、多段正文、带数据刻度的图表"
+        "都不要用它生成——生图模型画不准中文正文和图表刻度；这类内容用文档工具排版、"
+        "用代码按真实数据绘图（matplotlib/SVG）。"
         "使用模型设置中的图片生成模型或 ComfyUI 局域网服务，不要求当前聊天模型具备生图或视觉能力。"
         "启用 MOSS 预设后可传 preset：draft/fast/best/ultra/wide/portrait，默认使用设置中的预设。"
         "预设仅是默认档位；用户指定尺寸或采样步数时传 size、steps，按用户要求覆盖默认值，不必选最接近的档位。"
         "不会覆盖已有文件；未配置时按错误提示说明，不能假称已生成。"
     )
-    parameters = schema(["prompt", "path"], prompt="完整的画面描述，包含主体、风格、构图、用途和需要的文字",
+    parameters = schema(["prompt", "path"],
+                        prompt="完整的画面描述，包含主体、风格、构图和用途；画面文字只适合少量装饰性字样（标题、招牌），"
+                               "多段正文画不准，不要放进画面",
                         path="新图片保存路径，如 public/images/hero.png，必须带 .png/.jpg/.jpeg/.webp 扩展名",
                         size="可选：服务支持的宽x高，如 1536x1024，或 auto；省略时使用生图设置")
     parameters["properties"]["preset"] = {
@@ -73,10 +78,17 @@ class GenerateImage(BaseTool):
             return Result("目标文件已存在，请使用新的图片文件名。", True, "file_exists")
         except BackupError as exc:
             return Result(str(exc), True, "backup_error")
+        # 生成结果本身就是产物：把「文件已落盘且能按目标格式重新编码」写成证据，
+        # 完成度判定才不会把每轮生图都当成「没有核验的操作」。
+        verification = {'status': 'passed', 'path': str(path), 'scope': 'generated_asset',
+                        'checks': [{'kind': 'file', 'passed': True,
+                                    'evidence': {'path': str(path), 'bytes': len(encoded),
+                                                 'width': width, 'height': height}}]}
         return Result(json.dumps({"status": "ok", "path": str(path), "width": width, "height": height,
                                   "bytes": len(encoded), "model": config.model if config.backend == "openai" else "ComfyUI workflow",
                                   "backend": config.backend,
-                                  "message": "图片已保存。请在前端代码中引用此素材，按项目目录结构确定浏览器路径。"}, ensure_ascii=False))
+                                  "message": "图片已保存。请在前端代码中引用此素材，按项目目录结构确定浏览器路径。"}, ensure_ascii=False),
+                      verification=verification)
 
     @staticmethod
     def _publish(path: Path, data: bytes):

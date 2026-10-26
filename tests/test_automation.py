@@ -267,6 +267,64 @@ def test_unattended_agent_retains_permission_and_saves_result(tmp_path, monkeypa
     assert not {'schedule', 'schedule_list', 'ask_user'} & {d['name'] for d in provider.requests[0][1]}
 
 
+def test_unattended_run_can_declare_its_deliverable(tmp_path, monkeypatch):
+    """提示词每轮都要求登记成品，定时任务的工具清单不能把它裁掉。
+
+    老任务存的 `allowed_tools` 里没有 deliver（它是常开的产物声明工具，不进
+    设置页），这里确认运行时会补上，且真的能登记。
+    """
+    from codepulse.automation.runner import execute_agent
+    from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
+    from test_agent import FakeProvider
+    (tmp_path / '报告.md').write_text('# 报告\n', encoding='utf-8')
+    provider = FakeProvider([
+        [ToolCallComplete('d', 'deliver', {'path': '报告.md'}), StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('已交付。'), StreamEnd()],
+    ])
+    provider.context_window = 100_000
+    monkeypatch.setattr('codepulse.config.load_effective',
+                        lambda _: SimpleNamespace(providers=[SimpleNamespace(name='test', model='test')]))
+    monkeypatch.setattr('codepulse.llm.new_provider', lambda _: provider)
+    store = Store(tmp_path / 'home')
+    spec = definition(kind='agent')
+    spec['execution'] = {'permission_mode': 'acceptEdits', 'allowed_tools': ['read', 'write'],
+                         'provider_name': 'test', 'provider_model': 'test'}
+    store.put('b' * 32, str(tmp_path), spec)
+    run_id = store.begin(store.get('b' * 32))
+    asyncio.run(execute_agent(store.home, 'b' * 32, run_id))
+    offered = {tool['name'] for tool in provider.requests[0][1]}
+    assert 'deliver' in offered
+    run = store.runs(str(tmp_path))[0]
+    assert run['status'] == 'completed', run['result']
+    # 成品路径跟着执行记录一起存：任务详情页没有实时事件流，卡片只能靠这份存档重建。
+    # （标注取决于 validate_file 是否获准，属权限策略，这里不断言它。）
+    assert [item['path'] for item in run['artifacts']] == [str((tmp_path / '报告.md').resolve())]
+
+
+def test_runs_artifacts_survive_old_databases_and_garbage(tmp_path):
+    """老库没有 artifacts 列（CREATE TABLE IF NOT EXISTS 不会补列），打开时要显式补上；
+    存坏的 JSON 当没有产物，不能让一条脏记录废掉整页执行记录。"""
+    import sqlite3
+    home = tmp_path / 'home'
+    home.mkdir()
+    db = sqlite3.connect(home / 'tasks.sqlite3')
+    db.executescript('''CREATE TABLE runs (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, project TEXT NOT NULL,
+        name TEXT NOT NULL, started TEXT NOT NULL, finished TEXT, status TEXT NOT NULL,
+        result TEXT NOT NULL DEFAULT '', seen INTEGER NOT NULL DEFAULT 0)''')
+    db.execute("INSERT INTO runs VALUES ('r','t',?, '旧任务','2026-10-25T09:00:00',NULL,'failed','旧记录',0)",
+               (str(tmp_path),))
+    db.commit()
+    db.close()
+    store = Store(home)
+    assert store.runs(str(tmp_path))[0]['artifacts'] == []
+    store.finish('r', 'completed', '好了', [{'path': str(tmp_path / '报告.md'), 'note': '内容未校验'}])
+    run = store.runs(str(tmp_path))[0]
+    assert run['artifacts'] == [{'path': str(tmp_path / '报告.md'), 'note': '内容未校验'}]
+    with store.connect() as db:
+        db.execute("UPDATE runs SET artifacts='不是JSON' WHERE id='r'")
+    assert store.runs(str(tmp_path))[0]['artifacts'] == []
+
+
 def test_start_reconciles_definition_committed_before_job(tmp_path):
     home, project = tmp_path / 'state', str(tmp_path)
     spec = normalize_spec(definition())

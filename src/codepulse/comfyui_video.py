@@ -214,16 +214,16 @@ def validate_settings(settings, *, require_ready=False):
             raise ConfigError("VHS_VideoCombine 的 format 请选择视频格式（如 video/h264-mp4），不能使用 GIF 或 WebP。")
 
 
-def video_config_path(root, *, user_config=None, fallback=None):
+def video_config_path(root, *, user_config=None, fallback=None, read_config=None):
     candidates = [project_config_path(root), user_config_path(user_config)]
     if fallback is not None:
         candidates.append(Path(fallback))
     for path in dict.fromkeys(candidates):
-        if path.exists() and "video_generation" in read_mapping(path):
+        if path.exists() and "video_generation" in (read_config or read_mapping)(path):
             return path
     # Start beside the existing ComfyUI image connection when no video settings exist.
     from .image_generation import image_config_path
-    return image_config_path(root, user_config=user_config, fallback=fallback)
+    return image_config_path(root, user_config=user_config, fallback=fallback, read_config=read_config)
 
 
 def load_video_config(path):

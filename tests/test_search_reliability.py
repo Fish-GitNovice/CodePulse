@@ -29,6 +29,7 @@ def execute(tmp_path, query='网络主播 少羽 主播 少羽', **extra):
 
 
 def test_primary_360_preserves_original_source_and_filters_related_navigation(monkeypatch,tmp_path):
+    monkeypatch.setenv('CODEPULSE_SEARCH_PROVIDER', '360')
     async def fetch(url):return url,'<p>少羽公开的游戏直播资料</p>','text/html'
     monkeypatch.setattr(web,'fetch_public_page',fetch)
     html='''<ul class="result"><li class="res-list"><h3 class="res-title"><a href="https://www.so.com/link?m=opaque" data-mdurl="https://www.huya.com/123">少羽的直播间</a></h3><div><span data-result-summary>游戏主播少羽</span></div></li><li><h3>其他人还搜了</h3><a href="/s?q=other">相关推荐</a></li></ul>'''
@@ -40,6 +41,64 @@ def test_primary_360_preserves_original_source_and_filters_related_navigation(mo
     assert not result.is_error and data['provider']=='360 Search'
     assert data['results']==[item('少羽的直播间','游戏主播少羽','https://www.huya.com/123')]
     assert len(data['attempts'])==1
+
+
+def test_name_lookup_checks_another_index_and_retains_both_candidates(monkeypatch, tmp_path):
+    calls, fetched = [], []
+
+    async def search(provider, query, key):
+        calls.append((provider, query))
+        if provider == '360':
+            return [item('Muse Android assistant', url='https://local.example/muse')]
+        return [item('Muse personal AI agent', url='https://agent.example/muse')]
+
+    async def fetch(url):
+        fetched.append(url)
+        return url, '<p>Muse product documentation</p>', 'text/html'
+
+    monkeypatch.setattr(web, '_search_provider', search)
+    monkeypatch.setattr(web, 'fetch_public_page', fetch)
+    data = json.loads(execute(tmp_path, query='Muse AI助手 是什么', focus='Muse').content)
+    assert [name for name, _ in calls] == ['360', 'bing']
+    assert all(query == 'Muse AI助手 是什么' for _, query in calls)
+    assert {s['url'] for s in data['sources']} == set(fetched) == {
+        'https://local.example/muse', 'https://agent.example/muse'}
+    assert len(data['results']) == 2
+    assert '不能把这些结果说成所有同名' in data['next_action']
+
+
+@pytest.mark.parametrize('failure', ['error', 'empty', 'unreadable', 'duplicate', 'timeout'])
+def test_coverage_failure_preserves_first_evidence_without_repeated_fetches(monkeypatch, tmp_path, failure):
+    calls, fetched = [], []
+    first = 'https://local.example/muse'
+
+    async def search(provider, query, key):
+        calls.append(provider)
+        if provider == '360':
+            return [item('Muse assistant', url=first)]
+        if failure == 'error':
+            raise web.WebError('search unavailable')
+        if failure == 'timeout':
+            await asyncio.Event().wait()
+        if failure == 'empty':
+            return []
+        return [item('Muse assistant', url=first if failure == 'duplicate' else 'https://other.example/muse')]
+
+    async def fetch(url):
+        fetched.append(url)
+        if url != first:
+            raise web.WebError('page unavailable')
+        return url, '<p>Muse assistant documentation</p>', 'text/html'
+
+    monkeypatch.setattr(web, '_search_provider', search)
+    monkeypatch.setattr(web, 'fetch_public_page', fetch)
+    if failure == 'timeout':
+        monkeypatch.setattr(web, 'SEARCH_BUDGET_SECONDS', .1)
+    result = execute(tmp_path, query='Muse AI助手 是什么', focus='Muse')
+    data = json.loads(result.content)
+    assert not result.is_error and calls == ['360', 'bing']
+    assert [s['url'] for s in data['sources']] == [first]
+    assert fetched.count(first) == 1
 
 
 def test_irrelevant_primary_switches_provider_instead_of_returning_network_tutorials(monkeypatch,tmp_path):
@@ -145,12 +204,15 @@ def test_rank_before_limiting_prevents_hiding_relevant_late_result(monkeypatch,t
 
 
 def test_focus_parameter_preserves_network_permission_scope(tmp_path):
+    home=tmp_path/'home'
+    home.mkdir()
+    (home/'permissions.yaml').write_text('rules:\n  - rule: web_search(少羽*)\n    effect: deny\n',encoding='utf-8')
     engine=PermissionEngine(tmp_path,mode='default',user_dir=tmp_path/'home')
     args={'query':'少羽 主播','focus':'少羽'}
-    assert engine.check('web_search',args).effect=='ask'
+    assert engine.check('web_search',args).effect=='deny'
     engine.allow_for_session('web_search',args)
-    assert engine.check('web_search',args).allowed
-    assert engine.check('web_search',{'query':'另一个人','focus':'另一个人'}).effect=='ask'
+    assert engine.check('web_search',args).effect=='deny'
+    assert engine.check('web_search',{'query':'另一个人','focus':'另一个人'}).allowed
 
 
 def test_profile_public_description_is_retained_without_executing_scripts(monkeypatch,tmp_path):

@@ -30,7 +30,8 @@ BROWSER_READ_SCHEMA = obj({
     'page_id': string('页面 ID；不传时返回当前页及全部标签', maxLength=64),
 }, [])
 SCHEDULE_SCHEMA = obj({
-    'action': string(enum=['create', 'update', 'pause', 'resume', 'delete', 'run_now']),
+    'action': string(enum=['create', 'update', 'pause', 'resume', 'delete', 'run_now', 'continue_run']),
+    'run_id': string('continue_run 需要续做的执行 ID；不传则选择最近执行', pattern='^[a-f0-9]{32}$'),
     'task_id': string('由调度工具返回的任务 ID', pattern='^[a-f0-9]{32}$'),
     'name': string('任务名称', minLength=1, maxLength=120),
     'kind': string('reminder 产生提醒记录；agent 自动执行任务并保存结果', enum=['reminder', 'agent']),

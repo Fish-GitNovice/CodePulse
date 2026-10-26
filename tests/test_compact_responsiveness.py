@@ -186,7 +186,7 @@ def test_full_200k_context_compacts_before_main_request_and_continues(tmp_path):
     assert [event.compact.phase for event in events if event.compact] == ["before", "after"]
     assert events[-1].done and conversation.history[-1].content == "continued"
     assert provider.requests[-1].messages[-1].content == latest
-    assert conversation.estimate_tokens() < 167_000
+    assert conversation.estimate_tokens() < 175_000
     assert len(list((runtime.session_dir / "compactions").glob("*.json"))) == 1
 
 

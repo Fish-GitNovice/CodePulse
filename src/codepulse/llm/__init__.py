@@ -372,10 +372,13 @@ def summary_provider_for(cfg: ProviderConfig) -> "Provider | None":
 
     压缩摘要是全应用最大的一次单请求（输入可达窗口一半），主模型昂贵时把
     摘要路由到同端点的廉价模型收益明显。未配置 ``summary_model`` 或与主模型
-    同名时返回 None——调用方沿用主 provider，不额外建连接。除 model 外的
-    配置（端点、密钥、采样、超时）原样继承。
+    同名时返回 None——调用方沿用主 provider，不额外建连接。端点、密钥、采样、
+    超时原样继承，但**思考参数不继承**：主模型选的是 high effort，摘要模型未必
+    支持，而摘要的输出额度很小，思考会把额度吃光。统一走 ``background_config``。
     """
     name = str(getattr(cfg, "summary_model", "") or "").strip()
     if not name or name == cfg.model:
         return None
-    return new_provider(replace(cfg, model=name))
+    from ..reasoning import background_config
+
+    return new_provider(background_config(cfg.for_model(name), reset_reasoning=True))

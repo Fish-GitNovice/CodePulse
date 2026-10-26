@@ -193,7 +193,9 @@ def test_text_done_waits_for_confirmation_without_restart_from_typewriter(window
     window.messages.put(ModelEvent(Event(text_done=True)))
     drain(window)
     assert row.activity.running and window.busy
-    assert row.activity.phase_label.isHidden() and row.activity.elapsed_label.isVisible()
+    assert row.activity.phase_label.isHidden()
+    # 顶部总耗时在运行中照走（计时口径只剩这一份）。
+    assert not row.activity.elapsed_label.isHidden()
     assert not row.activity.phase_label._shimmer
     assert not row.activity.phase_label._timer.isActive()
     assert not row.stream.adapter.stopped  # 文字块结束不等于整个 Agent 结束。

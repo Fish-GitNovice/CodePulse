@@ -22,10 +22,16 @@ class WorkspaceCode(NumberedCode):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName('workspaceCode')
+        self.highlighter.visible_blocks = (0, 0)
         self.setFont(text_font(14, mono=True))
         self.blockCountChanged.connect(self._sync_lines)
         self.verticalScrollBar().valueChanged.connect(self.refresh_colors)
         self._sync_lines()
+
+    def setPlainText(self, text):
+        self.highlighter.visible_blocks = (0, 0)
+        super().setPlainText(text)
+        self.refresh_colors()
 
     def refresh_colors(self, *_):
         if self.highlighter.document() is None or getattr(self, '_refreshing_colors', False):
@@ -33,6 +39,10 @@ class WorkspaceCode(NumberedCode):
         self._refreshing_colors = True
         try:
             block = self.firstVisibleBlock()
+            # Allow a little overscan; actual colors are refreshed on scroll.
+            first = block.blockNumber()
+            count = max(1, self.viewport().height() // max(1, self.fontMetrics().lineSpacing())) + 4
+            self.highlighter.visible_blocks = (first, first + count)
             while block.isValid():
                 area = self.blockBoundingGeometry(block).translated(self.contentOffset())
                 if area.top() > self.viewport().height():

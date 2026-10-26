@@ -16,9 +16,15 @@ from codepulse.desktop_workspace_data import read_preview, search_files, session
 
 
 @pytest.mark.parametrize('suffix', ['.docx', '.xlsx'])
-def test_office_files_preview_extracted_text_and_save_original_bytes(window, monkeypatch, suffix):
+def test_office_text_fallback_and_save_original_bytes(window, monkeypatch, suffix):
     path = window.project / ('report' + suffix)
     if suffix == '.docx':
+        from codepulse.document_layout import RendererUnavailable
+
+        def unavailable():
+            raise RendererUnavailable('Test text fallback without renderer')
+
+        monkeypatch.setattr('codepulse.document_layout.renderer_executable', unavailable)
         from docx import Document
         document = Document()
         document.add_paragraph('销售汇总')
@@ -32,9 +38,10 @@ def test_office_files_preview_extracted_text_and_save_original_bytes(window, mon
     original = path.read_bytes()
     workspace = window.file_workspace
     workspace.open_file(path)
-    wait_until(lambda: workspace._preview_kind == 'text' and '销售汇总' in workspace.text.toPlainText())
+    wait_until(lambda: workspace._preview_kind == 'text' and '销售汇总' in workspace.document_text.toPlainText())
     assert '文档文字提取' in workspace.metadata.text()
     assert '不含完整排版' in workspace.metadata.text()
+    assert workspace.metadata.isHidden()
     assert workspace.view_modes.tabText(1) == '文字'
     workspace.copy_content()
     assert '销售汇总' in QApplication.clipboard().text()
@@ -745,9 +752,11 @@ def test_tree_branch_keeps_selection_color_and_visible_expansion_arrow(window, m
     tree.clearSelection()
     QTest.mouseMove(tree.viewport(), branch)
     QApplication.processEvents()
-    # Hovering only the arrow must not create a separate rectangular swatch.
-    image, ratio = check_row(index, theme.token_color('canvas'))
-    assert arrow_pixels(image, ratio, theme.token_color('canvas'))
+    # Hovering only the arrow highlights the whole row evenly: no separate
+    # rectangular swatch around the branch, and nothing left behind on leave.
+    hover = theme.token_color('hover')
+    image, ratio = check_row(index, hover)
+    assert arrow_pixels(image, ratio, hover)
     QTest.mouseMove(tree.viewport(), QPoint(tree.viewport().width()-10, tree.viewport().height()-10))
     QApplication.processEvents()
     image, ratio = check_row(index, theme.token_color('canvas'))

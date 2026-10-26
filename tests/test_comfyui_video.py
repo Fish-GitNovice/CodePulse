@@ -290,7 +290,8 @@ def test_agent_generates_video_and_rewind_removes_it(tmp_path, monkeypatch, vide
                 yield ToolCallComplete("movie", "generate_video", {"prompt": "Moving sky", "path": "videos/sky.mp4"})
                 yield StreamEnd(stop_reason="tool_calls")
             else:
-                saved = json.loads(json.loads(request.messages[-1].tool_results[0].content)["content"])
+                # 成功结果直接是 generate_video 自己的负载（原先要解两层包装）
+                saved = json.loads(request.messages[-1].tool_results[0].content)
                 assert Path(saved["path"]).read_bytes() == mp4
                 yield TextDelta("Video saved")
                 yield StreamEnd()

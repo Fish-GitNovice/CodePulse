@@ -21,6 +21,12 @@ ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
 # 权限图标位图缓存，键为 (图标名, 颜色, 尺寸, dpr)。
 _ICON_CACHE: dict[tuple[str, str, int], QPixmap] = {}
 
+# 原生区域的圆角只取绘制半径的六成。区域是 1 位掩码，按像素中心取舍，比画出来
+# 的曲线「更圆」时就会把抗锯齿那圈渐隐边整列切掉，放大看是台阶（用户截图报过）。
+# 取六成它就永远落在曲线外面：外形由窗口自己画，区域只负责让圆角外的点击漏出去、
+# 让 DWM 阴影跟着形状走。详见 `clip_native_glass`。
+REGION_CORNER_SCALE = 0.6
+
 
 def permission_icon(name: str, color: str, size: int = 18, dpr: float = 1.0) -> QPixmap:
     """把 assets 下的权限图标按指定颜色渲染成位图。
@@ -156,8 +162,15 @@ def acrylic_tint() -> int:
     return ((tint.alpha() << 24) | (tint.blue() << 16) | (tint.green() << 8) | tint.red()) & 0xFFFFFFFF
 
 
-def apply_acrylic(widget: QWidget) -> bool:
-    """Apply blur to the native window; alpha is confined to background painting."""
+def apply_acrylic(widget: QWidget, *, blur: bool = True) -> bool:
+    """Apply blur to the native window; alpha is confined to background painting.
+
+    `blur=False` 只做窗口层的设置（暗色模式、去掉系统描边、把边框延伸进客户区），
+    不申请亚克力背景。**主窗口必须用它**：亚克力是整块矩形铺上去的模糊，
+    不认逐像素 alpha，圆角外面那一小块透明区会被它糊上一片桌面残影——四个角
+    看起来就是"脏了一块"。而主窗口的纸面本来就是不透明的，模糊从来只在这条
+    缝里露头，一点好处没有。
+    """
     if sys.platform != "win32":
         return False
     class Accent(ctypes.Structure):
@@ -172,60 +185,92 @@ def apply_acrylic(widget: QWidget) -> bool:
         dwm = ctypes.windll.dwmapi
         dwm.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
         dwm.DwmExtendFrameIntoClientArea.argtypes = [wintypes.HWND, ctypes.POINTER(Margins)]
-        corner = 1 if widget.isMaximized() or widget.isFullScreen() else 2
-        for attribute, value in ((20, 0), (33, corner), (38, 1), (34, 0xFFFFFFFE)):
+        # 圆角偏好**不在这里**决定：那是 `clip_native_glass` 的事。以前这里写过
+        # ROUND，主题一换（`apply_theme` 会重调本函数）就把 16px 的角按系统的
+        # 8px 重切一遍，四个角立刻变小变硬——正是「圆角没做到位」的一半来源。
+        for attribute, value in ((20, 0), (38, 1), (34, 0xFFFFFFFE)):
             setting = ctypes.c_uint(value)
             dwm.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(setting), 4)
         dwm.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(Margins(-1, -1, -1, -1)))
-        # A very light acrylic tint keeps the wallpaper visible on Windows 11.
-        accent = Accent(4, 0, acrylic_tint(), 0)
+        # ACCENT_ENABLE_ACRYLICBLURBEHIND=4，ACCENT_DISABLED=0。
+        accent = Accent(4 if blur else 0, 0, acrylic_tint(), 0)
         data = Composition(19, ctypes.cast(ctypes.byref(accent), ctypes.c_void_p), ctypes.sizeof(accent))
         native = ctypes.windll.user32.SetWindowCompositionAttribute
         native.argtypes = [wintypes.HWND, ctypes.POINTER(Composition)]
         native.restype = wintypes.BOOL
-        return bool(native(hwnd, ctypes.byref(data)))
+        return bool(native(hwnd, ctypes.byref(data))) and blur
     except (AttributeError, OSError):
         return False
 
 
-def clip_native_glass(widget, radius):
-    """Use rounded normal windows and rectangular maximized/fullscreen windows."""
+def clip_native_glass(widget, radius, *, native_border=True, region=True):
+    """Give a window rounded corners; square them off when maximized/fullscreen.
+
+    圆角只有一种画法：窗口自己用 `QPainterPath` 画（抗锯齿），系统那边一律
+    设 `DWMWA_WINDOW_CORNER_PREFERENCE = DONOTROUND`。让 Windows 自己圆角是
+    错的——它按自己的 8px 半径切，比这里的 16px 小一圈，四个角看着就是「没
+    圆到位」；而用 GDI 区域切（1 位掩码、按像素中心取舍）会把抗锯齿边整列
+    切掉，放大看是楼梯。
+
+    `region` 只决定要不要顺手设一个**比画出来的曲线更钝**的点击区域（半径取
+    `REGION_CORNER_SCALE`）：它永远落在曲线外侧，不参与外形，只让圆角外的
+    点击漏出去、让 DWM 阴影跟着形状走。主窗口不要（区域会让 DWM 阴影按区域
+    算，反而不跟曲线），对话框要（顺带拿到按形状命中的点击区）。
+
+    圆角半径按 Qt 的几何 × devicePixelRatio 换算成物理像素，不用
+    `GetWindowRect`：后者在缩放时常常还是上一帧的尺寸，圆角会落在可见区域
+    之外，四个角看起来就成了直角。
+    """
     if sys.platform != "win32":
         widget.clearMask()
         return
     native, gdi = ctypes.windll.user32, ctypes.windll.gdi32
     native.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    native.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
     native.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
     gdi.CreateRoundRectRgn.argtypes = [ctypes.c_int]*6
     gdi.CreateRoundRectRgn.restype = wintypes.HRGN
     gdi.DeleteObject.argtypes = [wintypes.HANDLE]
     hwnd = int(widget.winId())
+    ratio = widget.devicePixelRatio()
+    width = max(1, round(widget.width()*ratio))
+    height = max(1, round(widget.height()*ratio))
+    # 客户区在窗口坐标里的原点：无边框窗口是 (0,0)，万一将来加回原生边框，
+    # 圆角也不会被推到可见区域外面去。
     bounds = wintypes.RECT()
-    if not native.GetWindowRect(hwnd, ctypes.byref(bounds)):
-        return
-    width, height = bounds.right-bounds.left, bounds.bottom-bounds.top
+    origin = wintypes.POINT(0, 0)
+    left = top = 0
+    if native.GetWindowRect(hwnd, ctypes.byref(bounds)) and native.ClientToScreen(hwnd, ctypes.byref(origin)):
+        left, top = origin.x-bounds.left, origin.y-bounds.top
     rounded = radius > 0 and not (widget.isMaximized() or widget.isFullScreen())
-    diameter = round(radius*widget.devicePixelRatio()*2) if rounded else 0
-    shape = (hwnd, width, height, diameter, rounded)
+    # 区域的角比画出来的钝，见上面的说明。
+    diameter = round(radius*ratio*2*REGION_CORNER_SCALE) if rounded else 0
+    shape = (hwnd, width, height, left, top, diameter, rounded, native_border, region)
     if getattr(widget, "_native_shape", None) == shape:
         return
     widget._native_shape = shape
     try:
-        # Removing a GDI region alone can leave Windows 11's DWM rounding active.
-        # DWMWA_WINDOW_CORNER_PREFERENCE: DONOTROUND=1, ROUND=2.
         dwm = ctypes.windll.dwmapi
         dwm.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
-        corner = ctypes.c_uint(2 if rounded else 1)
+        # 自己画圆角，就不要系统再切一刀：ROUND 会按系统半径（8px）重切，
+        # 比这里的 16px 小一圈，四个角立刻变小变硬。
+        corner = ctypes.c_uint(1)
         dwm.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(corner), ctypes.sizeof(corner))
+        if not native_border:
+            # DWMWA_BORDER_COLOR / DWMWA_COLOR_NONE: custom-painted dialogs
+            # must not acquire a second, smaller Windows outline.
+            color = ctypes.c_uint(0xfffffffe)
+            dwm.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(color), ctypes.sizeof(color))
     except (AttributeError, OSError):
-        pass  # Older Windows still receives the correct GDI window region.
-    region = gdi.CreateRoundRectRgn(0, 0, width+1, height+1, diameter, diameter) if rounded else None
-    if not region and rounded:
-        widget._native_shape = None
+        pass  # 老系统没有这些 DWM 属性：外形仍由窗口自绘，只是少了系统那层处理。
+    native_region = (gdi.CreateRoundRectRgn(left, top, left+width+1, top+height+1, diameter, diameter)
+                     if rounded and region else None)
+    if not native_region:
+        # 清掉以前设过的区域（否则旧的圆角会一直粘在窗口上）。
+        native.SetWindowRgn(hwnd, None, True)
         return
-    if not native.SetWindowRgn(hwnd, region, True):
-        if region:
-            gdi.DeleteObject(region)
+    if not native.SetWindowRgn(hwnd, native_region, True):
+        gdi.DeleteObject(native_region)
         widget._native_shape = None
 
 
@@ -340,6 +385,35 @@ def paint_lens(painter, rect, radius, *, strength=1.0, hover=False):
     painter.drawPath(path)
 
 
+def window_corner_radius(widget) -> int:
+    """The window's current corner radius in logical pixels (0 when squared off).
+
+    面板按它决定要不要开抗锯齿：最大化/全屏时窗口是直角，这时沿边缘抗锯齿
+    会把面板和屏幕外的像素混在一起，反而画出一圈半透明接缝。
+    """
+    window = widget.window()
+    radius = getattr(window, "_window_corner_radius", None)
+    return int(radius() or 0) if callable(radius) else 0
+
+
+def window_surface_path(widget) -> QPainterPath:
+    """The part of the window silhouette that covers `widget`.
+
+    贴到窗口边缘的面板（侧栏、顶栏、菜单条、阅读区）必须用这个形状去
+    `fillPath`，不能用矩形填充、也不能 `setClipPath` 之后再 `fillRect`：
+    前者把窗口的圆角盖成直角，后者的边缘是栅格裁剪出来的阶梯。用户报过
+    「缩小后四个角不够圆润」「四个角不一致」，都是这两条踩出来的。
+    """
+    window = widget.window()
+    surface = QPainterPath()
+    surface.addRect(QRectF(widget.rect()))
+    outline = getattr(window, "_window_path", None)
+    if not callable(outline):
+        return surface
+    origin = widget.mapTo(window, QPoint(0, 0))
+    return outline().translated(-origin.x(), -origin.y()).intersected(surface)
+
+
 def paint_panel_surface(widget, painter, name):
     """Paint navigation and canvas as two sheets of the same paper system.
 
@@ -352,14 +426,10 @@ def paint_panel_surface(widget, painter, name):
         return False
     window = widget.window()
     origin = widget.mapTo(window, QPoint(0, 0))
-    clip = window._window_path().translated(-origin.x(), -origin.y())
-    bounds = QPainterPath()
-    bounds.addRect(QRectF(widget.rect()))
-    surface = clip.intersected(bounds)
+    surface = window_surface_path(widget)
     # Match the window's solid screen edges; antialiasing a fractional physical
     # bottom edge would blend this panel with the desktop underneath it.
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing,
-                          not (window.isMaximized() or window.isFullScreen()))
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(widget)))
 
     has_wallpaper = False
     try:
@@ -388,9 +458,9 @@ def paint_panel_surface(widget, painter, name):
             246 if name == "sidebar" else 208)
         fill = QColor(theme.token("sidebar_veil" if name == "sidebar" else "canvas_veil"))
         fill.setAlpha(min(255, round(base_alpha * density)))
-    painter.setClipPath(surface)
-    painter.fillRect(widget.rect(), fill)
-    painter.setClipping(False)
+    # Fill the curve itself so the raster paint engine antialiases the edge;
+    # filling a rectangle through a raster clip produces a stepped silhouette.
+    painter.fillPath(surface, fill)
     if name == "sidebar":
         # 发丝分隔线取代原来的玻璃高光边界。
         pen = theme.border_pen()

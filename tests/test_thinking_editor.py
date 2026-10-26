@@ -41,7 +41,7 @@ def test_group_edit_preserves_each_models_generation_policy(qapp, tmp_path):
     page._editor._display_name.setText('renamed')
     assert page.flush_pending()
     assert [(cfg.thinking, cfg.temperature, cfg.timeout, cfg.max_output_tokens) for cfg in page.providers()] == [
-        (None, .7, 60, 4096), (False, .3, 120, 8192)]
+        (None, .7, 60, None), (False, .3, 120, 8192)]
 
 
 def test_connection_edit_keeps_explicit_generation_overrides(qapp, tmp_path):

@@ -10,22 +10,22 @@
 PERMISSION_MODES = ("default", "acceptEdits", "plan", "bypassPermissions")
 
 MODE_LABELS = {
-    "default": "请求批准",
+    "default": "默认权限",
     "acceptEdits": "帮我批准",
     "plan": "规划",
     "bypassPermissions": "完全访问权限",
 }
 
 MODE_SHORT_LABELS = {
-    "default": "请求批准",
+    "default": "默认权限",
     "acceptEdits": "帮我批准",
     "plan": "规划",
     "bypassPermissions": "完全访问",
 }
 
 MODE_DESCRIPTIONS = {
-    "default": "常规只读检查自动执行；写入、其他命令和联网查询需要确认",
+    "default": "项目内读取、常规只读检查及天气、网页查询自动执行；文件修改、其他命令和外部操作按规则请求批准",
     "acceptEdits": "自动写入、联网查询及项目测试/构建/检查（会执行项目代码）；其他命令需要确认",
-    "plan": "只允许规划文件写入",
-    "bypassPermissions": "不受限制地访问互联网和电脑上的任何文件",
+    "plan": "允许只读检查、天气和网页查询；只允许写入规划文件",
+    "bypassPermissions": "减少审批即可访问互联网和电脑文件；拒绝规则与危险命令拦截仍有效，命令以当前系统账号执行",
 }

@@ -10,6 +10,22 @@ from . import desktop_theme as theme
 from .desktop_thinking import ThinkingLabel
 
 
+def span_text(seconds, *, precise=False):
+    """耗时统一使用英文单位：``12s`` / ``1m 5s`` / ``1h 2m 5s``。
+
+    ``precise`` 用于单段耗时（思考块、工具调用）：10 秒内保留一位小数，
+    否则「刚想了 0 秒」和「想了 1 秒」读起来没差别。整轮总耗时不用它。
+    """
+    seconds = max(0.0, float(seconds))
+    if precise and seconds < 10:
+        return f"{seconds:.1f}s"
+    minutes, secs = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h {minutes}m {secs}s"
+    return f"{minutes}m {secs}s" if minutes else f"{secs}s"
+
+
 class PlanCard(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -41,7 +57,7 @@ class PlanCard(QFrame):
 class PhaseBar(ThinkingLabel):
     """A footer spinner and text sweep, without touching the text document."""
     SWEEP_SECONDS = 2.2
-    LABELS = {'preparing': '正在准备', 'model_requesting': '等待模型响应',
+    LABELS = {'preparing': '正在准备', 'model_requesting': '思考中…',
               'model_streaming': '生成回复中', 'model_done': '生成完成', 'idle': ''}
     LIVE = frozenset({'preparing', 'model_requesting', 'model_streaming'})
 
@@ -54,10 +70,9 @@ class PhaseBar(ThinkingLabel):
 
     def elapsed_text(self):
         origin = self.elapsed_origin if self.elapsed_origin is not None else self._phase_started
-        seconds = max(0, int(time.monotonic()-origin))
-        minutes, seconds = divmod(seconds, 60)
-        hours, minutes = divmod(minutes, 60)
-        return f'{hours}h{minutes:02d}m{seconds:02d}s' if hours else f'{minutes}m{seconds:02d}s' if minutes else f'{seconds}s'
+        # 这里量的是**当前这一段**（等待响应 / 思考 / 执行工具）走了多久，
+        # 不是整轮总耗时；整轮的总数在上面那行「已处理 X分Y秒」里。
+        return span_text(time.monotonic()-origin)
 
     def set_phase(self, phase):
         # 计时只在「进入一轮」时归零。原来只认 idle→preparing 这一条路径，

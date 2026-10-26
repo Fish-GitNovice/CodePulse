@@ -20,18 +20,30 @@ from codepulse.tool.base import Result
 from test_desktop_workspace import picture, qapp, wait_until, window
 
 
-def output(path, *, name='write_file', failed=False, phase=Phase.END, content='ok'):
+def output(path, *, name='deliver', failed=False, phase=Phase.END, content='ok'):
     return ToolEvent(str(path), name, {'path': str(path)}, phase, Result(content, failed))
 
 
 @pytest.mark.parametrize('name', ['write', 'edit', 'write_file', 'edit_file'])
-def test_current_and_legacy_file_tools_deliver_artifacts(tmp_path, name):
+def test_process_file_tools_are_not_artifacts(tmp_path, name):
+    """write/edit 是过程修改，不自动成为产物——「模型写过什么就放什么」正是要修掉的口径。"""
     path = tmp_path / 'report.md'
     path.write_text('report', encoding='utf-8')
-    assert event_artifact(output(path, name=name), tmp_path) == path
+    assert event_artifact(output(path, name=name), tmp_path) is None
     history = [
         Message('assistant', '', tool_uses=[ToolUseBlock('report', name, {'path': str(path)})]),
         Message('user', '', tool_results=[ToolResultBlock('report', Result('saved').to_content())]),
+    ]
+    assert history_artifacts(history, tmp_path) == []
+
+
+def test_deliver_declares_the_users_deliverable(tmp_path):
+    path = tmp_path / '作业.docx'
+    path.write_bytes(b'pk')
+    assert event_artifact(output(path), tmp_path) == path
+    history = [
+        Message('assistant', '', tool_uses=[ToolUseBlock('d1', 'deliver', {'path': str(path)})]),
+        Message('user', '', tool_results=[ToolResultBlock('d1', Result('已登记').to_content())]),
     ]
     assert history_artifacts(history, tmp_path) == [path]
 
@@ -57,12 +69,11 @@ def test_collect_only_successful_outputs_and_actual_image_path(tmp_path):
 
 
 @pytest.mark.parametrize('action', ['screenshot', 'download'])
-def test_browser_files_use_confirmed_service_result_path(tmp_path, action):
+def test_browser_outputs_are_not_artifacts(tmp_path, action):
+    """截图/下载是过程材料：用户要它时由 deliver 显式声明，不再自动上榜。"""
     path = tmp_path / 'actual.png'
     event = ToolEvent('b', 'browser', {'action': action, 'path': 'requested.png'}, Phase.END,
                       Result(json.dumps({'status': 'ok', 'path': str(path)})))
-    assert event_artifact(event, tmp_path) == path
-    event.arguments['action'] = 'open'
     assert event_artifact(event, tmp_path) is None
 
 
@@ -80,12 +91,150 @@ def test_video_artifacts_get_their_own_play_glyph():
     assert 'M10.9 11.9' in FILE_ICONS['video_color']      # 播放三角，不是问号
 
 
+def test_office_deliverables_keep_their_own_glyph(qapp):
+    """作业是 .docx、成绩是 .xlsx：产物卡片上要能一眼看出是文档还是表格。"""
+    from codepulse.desktop_file_icons import FILE_ICONS, file_icon_kind
+
+    assert artifact_icon(Path('软件工程作业.docx')) == 'document_color'
+    assert artifact_icon(Path('说明.pdf')) == 'document_color'
+    assert artifact_icon(Path('成绩单.xlsx')) == 'sheet_color'
+    assert artifact_icon(Path('导出.csv')) == 'sheet_color'
+    # 判定只有一份：卡片与文件树拿到的是同一个种类。
+    for name in ('作业.docx', '成绩.xlsx', 'notes.md', 'main.py', 'data.json', '.env', 'a.bin'):
+        assert artifact_icon(Path(name)) == file_icon_kind(Path(name))
+    assert FILE_ICONS['document_color'] != FILE_ICONS['file_color']
+    assert FILE_ICONS['sheet_color'] != FILE_ICONS['document_color']
+    # 新图标必须真的画得出来：SVG 写错时 pixmap 会整块透明。
+    from PySide6.QtCore import QSize
+    from codepulse.desktop_workspace import icon
+    for kind in ('document_color', 'sheet_color'):
+        image = icon(kind, '#2b579a', 1.5).pixmap(QSize(30, 30), 1.5).toImage()
+        assert not image.isNull()
+        assert any(image.pixelColor(x, y).alpha() > 32
+                   for x in range(image.width()) for y in range(image.height()))
+
+
+def test_delivery_verification_note_comes_from_the_declaration():
+    """范围外的成品只能登记、读不到内容：这条标注写在卡片上，不改整轮结论。"""
+    from codepulse.desktop_artifacts import artifact_note
+
+    def note(status):
+        content = json.dumps({'path': '作业.docx', 'verification': {'status': status}}, ensure_ascii=False)
+        return artifact_note(output('作业.docx', content=content))
+
+    assert note('unverified') == '内容未校验'
+    assert note('unsupported') == '格式未校验'
+    assert note('failed') == '校验未通过'
+    assert note('passed') == ''
+    assert artifact_note(output('作业.docx', content='不是 JSON')) == ''
+
+
+def test_failed_validation_keeps_the_card_instead_of_hiding_the_file(window):
+    """成品生成了但结构没通过：文件还是用户要的那个，入口不能连文件名一起消失。
+
+    以前 is_error 一刀切不出卡片，用户只看到一句「部分完成」，不知道是哪个文件、
+    也没法打开看看坏在哪。
+    """
+    path = window.project / '作业.docx'
+    path.write_bytes(b'pk')
+    content = json.dumps({'path': str(path), 'verification': {'status': 'failed'}},
+                         ensure_ascii=False)
+    row = window.transcript.start_message('assistant', '成品结构有问题。')
+    row.stream.tool(ToolEvent(str(path), 'deliver', {'path': str(path)}, Phase.END,
+                              Result(content, True, 'verification_failed')), immediate=True)
+    assert row.artifacts.paths == [path]
+    assert row.artifacts.cards[0].note == '校验未通过'
+    # 重开会话时也一样：失败结果的 to_content 带 envelope，解包后仍要认出这是产物。
+    history = [
+        Message('assistant', '', tool_uses=[ToolUseBlock('d', 'deliver', {'path': str(path)})]),
+        Message('user', '', tool_results=[ToolResultBlock(
+            'd', Result(content, True, 'verification_failed').to_content(), True)]),
+    ]
+    assert history_artifacts(history, window.project) == [path]
+
+
+def test_missing_file_delivery_still_shows_no_card(window):
+    """文件根本没生成（file_not_found）时没有可交付的东西，不该凭空出现卡片。"""
+    row = window.transcript.start_message('assistant', '没能生成。')
+    row.stream.tool(ToolEvent('作业.docx', 'deliver', {'path': '作业.docx'}, Phase.END,
+                              Result('文件不存在，无法交付：作业.docx', True, 'file_not_found')), immediate=True)
+    assert row.artifacts is None      # 产物区是惰性建的：没有产物就连容器都不建
+
+
+def test_unverified_delivery_is_noted_on_the_card(window):
+    path = window.project / '作业.docx'
+    path.write_bytes(b'pk')
+    content = json.dumps({'path': str(path), 'verification': {'status': 'unverified'}}, ensure_ascii=False)
+    row = window.transcript.start_message('assistant', '已交付。')
+    row.stream.tool(ToolEvent(str(path), 'deliver', {'path': str(path)}, Phase.END, Result(content)), immediate=True)
+    assert row.artifacts.paths == [path]
+    card = row.artifacts.cards[0]
+    assert card.note == '内容未校验'
+    assert '内容未校验' in card.accessibleName()
+    assert '内容未校验' in card.toolTip()
+
+
+def test_restored_delivery_keeps_the_unverified_note(window):
+    """重开会话时标注还在：历史重放走的是同一条产物路径。"""
+    path = window.project / '报告.docx'
+    path.write_bytes(b'pk')
+    content = json.dumps({'path': str(path), 'verification': {'status': 'unverified'}}, ensure_ascii=False)
+    window.conversation.history = [
+        Message('user', '交付报告'),
+        Message('assistant', '', tool_uses=[ToolUseBlock('d', 'deliver', {'path': path.name})]),
+        Message('user', '', tool_results=[ToolResultBlock('d', Result(content).to_content())]),
+    ]
+    window.conversation_view._build_conversation()
+    row = next(row for row in window.transcript.messages if row.role == 'assistant')
+    assert row.artifacts.paths == [path]
+    assert row.artifacts.cards[0].note == '内容未校验'
+
+
+def test_stored_artifacts_rebuild_as_cards_without_a_live_stream(window):
+    """定时任务的历史执行没有实时事件流：路径和标注是存下来的，卡片必须是同一个组件。"""
+    path = window.project / '作业.docx'
+    path.write_bytes(b'pk')
+    note = '10月26日 09:00 · 内容未校验'
+    row = window.transcript.start_message('assistant', '结果。')
+    row.set_artifacts([(str(path), note)])
+    assert row.artifacts.cards[0].note == note
+    # 任务详情页每次刷新都整批重算：不能叠出重复卡片，也不能留下已被删除的文件。
+    row.set_artifacts([(str(path), note), (str(window.project / '没了.docx'), '')])
+    assert len(row.artifacts.cards) == 1
+    row.set_artifacts([])
+    assert not row.artifacts.isVisible()
+
+
+def test_history_entries_keep_the_verification_note(tmp_path):
+    """工作台只要路径，定时任务要连标注一起存：一条判定，两种取法。"""
+    from codepulse.desktop_artifacts import history_artifact_entries
+    path = tmp_path / '作业.docx'
+    path.write_bytes(b'pk')
+    content = json.dumps({'path': str(path), 'verification': {'status': 'unverified'}}, ensure_ascii=False)
+    history = [
+        Message('assistant', '', tool_uses=[ToolUseBlock('d', 'deliver', {'path': path.name})]),
+        Message('user', '', tool_results=[ToolResultBlock('d', Result(content).to_content())]),
+    ]
+    assert history_artifact_entries(history, tmp_path) == [(path, '内容未校验')]
+
+
+def test_file_tree_uses_the_shared_glyph_kind(window):
+    """文件树不再自己维护一份后缀表：同一个文件在树里和卡片上必须是同一个图标。"""
+    model = window.file_workspace.file_model
+    for name in ('作业.docx', '成绩.xlsx', 'main.py'):
+        path = window.project / name
+        path.write_text('x', encoding='utf-8')
+        model.path_icon(str(path))
+    kinds = {key[0] for key in model.icons}
+    assert {'document_color', 'sheet_color', 'python'} <= kinds
+
+
 def test_history_deduplicates_and_rejects_enveloped_errors(tmp_path):
     history = [
-        Message('assistant', '', tool_uses=[ToolUseBlock('a', 'write_file', {'path': 'notes.md'})]),
+        Message('assistant', '', tool_uses=[ToolUseBlock('a', 'deliver', {'path': 'notes.md'})]),
         Message('user', '', tool_results=[ToolResultBlock('a', Result('ok').to_content())]),
-        Message('assistant', '', tool_uses=[ToolUseBlock('b', 'edit_file', {'path': 'notes.md'}),
-                                          ToolUseBlock('c', 'write_file', {'path': 'failed.md'})]),
+        Message('assistant', '', tool_uses=[ToolUseBlock('b', 'deliver', {'path': 'notes.md'}),
+                                          ToolUseBlock('c', 'deliver', {'path': 'failed.md'})]),
         Message('user', '', tool_results=[ToolResultBlock('b', 'ok'),
                                          ToolResultBlock('c', Result('denied', True).to_content())]),
     ]
@@ -103,13 +252,15 @@ def test_reply_cards_open_files_and_show_all_without_auto_expansion(window, qapp
         paths.append(path)
         row.stream.tool(output(path), immediate=True)
     paths[0].write_bytes(b'x' * 2000)
-    row.stream.tool(output(paths[0], name='edit_file'), immediate=True)
+    row.stream.tool(output(paths[0]), immediate=True)
     panel = row.artifacts
     assert panel.cards[0].size_text == '2.0 KB'
     assert panel.paths == paths
     assert len(panel.cards) == 4
     assert panel.all_button.text() == '查看所有产物 (5)  ›'
     assert workspace.isHidden()
+    # 产物排在回复正文之后、页脚之前（用户要求：放在对话的最后）。
+    assert row.column_layout.indexOf(row.body) < row.column_layout.indexOf(panel)
     assert row.column_layout.indexOf(panel) < row.column_layout.indexOf(row.footer_slot)
     panel.cards[0].click()
     wait_until(lambda: workspace._preview_kind == 'text')
@@ -119,6 +270,19 @@ def test_reply_cards_open_files_and_show_all_without_auto_expansion(window, qapp
     assert workspace.home.artifact_paths == paths
     workspace.home.artifact_list.itemClicked.emit(workspace.home.artifact_list.item(4))
     wait_until(lambda: workspace.active_path == paths[4] and workspace._preview_kind == 'text')
+
+
+def test_artifacts_sit_at_the_end_after_the_change_summary(window, qapp):
+    """产物卡片是这条回复的落点：正文 → 变更卡片 → 产物 → 页脚。"""
+    row = window.transcript.start_message('assistant', '文件已生成。')
+    path = window.project / 'tail.md'
+    path.write_text('# tail', encoding='utf-8')
+    row.stream.tool(output(path), immediate=True)
+    row.add_change_summary([(str(path), 1, 0)])
+    panel, card = row.artifacts, row.summary_card
+    assert row.column_layout.indexOf(row.body) < row.column_layout.indexOf(card)
+    assert row.column_layout.indexOf(card) < row.column_layout.indexOf(panel)
+    assert row.column_layout.indexOf(panel) < row.column_layout.indexOf(row.footer_slot)
 
 
 def test_workbench_artifacts_drop_locally_deleted_files(window, qapp):
@@ -171,7 +335,7 @@ def test_history_reply_restores_artifacts_without_expanding_tool_details(window)
     path.write_text('# History', encoding='utf-8')
     window.conversation.history = [
         Message('user', '写个文件'),
-        Message('assistant', '', tool_uses=[ToolUseBlock('saved', 'write_file', {'path': path.name})]),
+        Message('assistant', '', tool_uses=[ToolUseBlock('saved', 'deliver', {'path': path.name})]),
         Message('user', '', tool_results=[ToolResultBlock('saved', Result('ok').to_content())]),
         Message('assistant', '已完成'),
     ]
@@ -195,7 +359,7 @@ def test_staged_history_uses_its_target_project_and_live_rows_follow_current_pro
     path.write_text('# Report', encoding='utf-8')
     conversation = Conversation.from_messages([
         Message('user', '生成报告'),
-        Message('assistant', '', tool_uses=[ToolUseBlock('report', 'write_file', {'path': path.name})]),
+        Message('assistant', '', tool_uses=[ToolUseBlock('report', 'deliver', {'path': path.name})]),
         Message('user', '', tool_results=[ToolResultBlock('report', Result('ok').to_content())]),
     ])
     page = ChatTranscript(window.stage)

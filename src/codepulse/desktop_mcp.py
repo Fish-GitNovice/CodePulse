@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .config import load_mcp_servers, project_mcp_server_names
 from .mcp import MCPManager
-from .mcp.trust import is_trusted, load_trust, remember_trust, server_fingerprint
+from .mcp.trust import describe_config, is_trusted, load_trust, remember_trust, server_fingerprint
 from .permission.models import PermissionRequest
 from .request_trace import digest
 
@@ -31,12 +31,13 @@ def is_bundled_server(project: Path, config) -> bool:
 
 
 class DesktopMCP:
-    def __init__(self, project, registry, ask_permission, notify, *, trust_path=None):
+    def __init__(self, project, registry, ask_permission, notify, *, trust_path=None, session_grants=None):
         self.project = Path(project).resolve()
         self.registry = registry
         self.ask_permission = ask_permission
         self.notify = notify
         self.trust_path = trust_path
+        self.session_grants = session_grants if session_grants is not None else set()
         self.manager = MCPManager(load_mcp_servers(self.project), cwd=self.project)
 
     def connection_key(self):
@@ -50,6 +51,7 @@ class DesktopMCP:
         trust = load_trust(self.trust_path)
         for config in self.manager.servers:
             if (config.name in project_names and not is_bundled_server(self.project, config) and
+                    (str(self.project), config.name, server_fingerprint(config)) not in self.session_grants and
                     not is_trusted(trust, str(self.project), config.name, server_fingerprint(config))):
                 return False
             client = existing.manager.clients.get(config.name)
@@ -74,21 +76,25 @@ class DesktopMCP:
             fingerprint = server_fingerprint(config)
             if (config.name in project_names
                     and not is_bundled_server(self.project, config)
+                    and (str(self.project), config.name, fingerprint) not in self.session_grants
                     and not is_trusted(trust, str(self.project), config.name, fingerprint)):
                 target = (subprocess.list2cmdline([config.command, *config.args])
                           if config.type == "stdio" else config.url)
                 request = PermissionRequest(
                     tool_name=config.name,
                     arguments={"type": config.type, "target": target},
-                    content=f"项目：{self.project}\n服务：{config.name}\n类型：{config.type}\n{target}",
-                    reason="首次连接项目配置中的工具服务。允许后记住此配置；启动命令或连接地址变化时会重新确认。工具调用仍遵循所选权限模式。",
+                    content=f"项目：{self.project}\n服务：{config.name}\n类型：{config.type}\n{describe_config(config)}",
+                    reason="连接项目配置中的工具服务。允许本次仅用于本次连接；允许本会话会在当前会话内记住完整配置，配置变化时重新确认。工具调用仍遵循所选权限模式。",
                     category="mcp_server",
                 )
                 decision = await self.ask_permission(request)
-                if decision not in {"allow_once", "allow_always"}:
+                if decision not in {"allow_once", "allow_session", "allow_always"}:
                     self.notify(f"未允许连接 {config.name}，本轮无法使用该服务的工具。")
                     continue
-                remember_trust(self.trust_path, str(self.project), config.name, fingerprint)
+                if decision == "allow_always":
+                    remember_trust(self.trust_path, str(self.project), config.name, fingerprint)
+                elif decision == "allow_session":
+                    self.session_grants.add((str(self.project), config.name, fingerprint))
             allowed.append(config)
         self.manager.servers = allowed
         tools = await self.manager.connect_all()

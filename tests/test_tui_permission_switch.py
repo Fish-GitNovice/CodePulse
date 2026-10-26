@@ -68,7 +68,7 @@ def test_shift_tab_cycles_mode_and_flashes_the_strip(tmp_path, monkeypatch):
             # 回显条亮着：四个档位都在，当前档位是唯一实心点。
             assert app.query_one("#permission-strip", Static).display
             strip = _strip_text(app)
-            for label in ("请求批准", "帮我批准", "规划", "完全访问"):
+            for label in ("默认权限", "帮我批准", "规划", "完全访问"):
                 assert label in strip
             assert strip.count("●") == 1 and strip.count("○") == 3
             assert "帮我批准" in strip
@@ -140,7 +140,7 @@ def test_permission_command_lists_modes_with_the_current_one(tmp_path, monkeypat
             await pilot.pause()
             text = _last_log_text(app)
             assert "当前权限模式" in text
-            for label in ("请求批准", "帮我批准", "规划", "完全访问权限"):
+            for label in ("默认权限", "帮我批准", "规划", "完全访问权限"):
                 assert label in text
             assert text.count("●") == 1 and text.count("○") == 3
             assert "Shift+Tab" in text and "/permission mode" in text
@@ -190,7 +190,9 @@ def test_chrome_hints_follow_the_width():
 
 
 def test_strip_degrades_on_narrow_width():
+    # 窄屏只报当前档位 + 键位，不铺开四个档位。
     narrow = _text(permission_strip("acceptEdits", width=80))
-    assert "帮我批准" in narrow and "请求批准" not in narrow
+    assert "帮我批准" in narrow and "Shift+Tab 切换" in narrow
+    assert "规划" not in narrow
     full = _text(permission_strip("default"))
-    assert "请求批准" in full and "规划" in full
+    assert "默认权限" in full and "规划" in full and "继续切换" in full

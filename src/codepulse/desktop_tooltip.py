@@ -57,7 +57,7 @@ QToolTip, QLabel {{
     color: #f5f6f7;
     border: none;
     border-radius: 9px;
-    padding: 5px 10px;
+    padding: 4px 8px;
     font-family: {FONT_STACK_CSS};
     font-size:13px;
     font-weight: 500;
@@ -123,12 +123,16 @@ def ensure_tip_style(tip: QWidget) -> bool:
     每一个相关事件上而不会递归：`setStyleSheet()` 自己会发 `StyleChange`，但那次
     进来时样式已经等于模板，直接原路返回。
     """
-    if tip.styleSheet() == TOOLTIP_STYLE:
+    from .desktop_scaling import scaled_stylesheet
+    if tip.styleSheet() == scaled_stylesheet(TOOLTIP_STYLE):
         return False
     # 主题刷新或白色菜单祖先的样式都可能顺手改到这个气泡，所以模板由我们自己持有。
     tip.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+    # QTipLabel is a reused native singleton and may be styled before Polish.
+    # Give it the final size here, and exclude it from a second global scaling.
+    tip.setProperty("codepulseAbsoluteTypography", True)
     tip.setFont(text_font(13))
-    theme.style_widget(tip, TOOLTIP_STYLE, light=True)
+    theme.style_widget(tip, scaled_stylesheet(TOOLTIP_STYLE), light=True)
     return True
 
 

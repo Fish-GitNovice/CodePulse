@@ -37,8 +37,16 @@ _permission_preview/
 # 布局 / 主题 / 提示气泡的 QA 探针目录（截图与 probe 脚本，一次性的，非源码）
 .qa-*/
 
-# pytest 自定义 basetemp 残留目录
+# pytest 自定义 basetemp 残留目录（下划线与连字符两种命名都覆盖）
 .pytest_tmp*/
+.pytest-tmp*/
+.pytest-dbg/
+.pytest-flake*/
+.pytest-verify*/
+.pytest-noop/
+
+# 根目录排查用的截图裁剪产物
+_scroll_crop.png
 
 # 手工排查用的草稿目录（探针截图 / bench 脚本 / 日志 / 配置备份，非源码）
 .test-tmp/

@@ -341,10 +341,15 @@ class AgentTool:
         label: str,
         cwd: str | None = None,
     ) -> Agent:
-        # 子 Agent 的权限账本独立：模式取角色定义，同时继承父会话已批准的授权，
-        # 免得同一个操作在主 Agent 批过一次、子 Agent 还要再问一遍。
-        engine = PermissionEngine(host.cwd or host.registry.cwd, sandbox=getattr(host.registry, "sandbox", None))
-        engine.set_mode(definition.permission_mode)
+        # Roles inherit the caller's ceiling, including explicit deny rules.
+        parent = host.permission_engine
+        requested = (parent.mode if parent is not None and definition.permission_mode == "default"
+                     else definition.permission_mode)
+        engine = PermissionEngine(host.cwd or host.registry.cwd, mode=requested,
+                                  user_dir=parent.rules.user_dir if parent is not None else None,
+                                  sandbox=getattr(host.registry, "sandbox", None), parent=parent)
+        if parent is None:
+            engine.set_mode("plan" if requested == "plan" else "default")
         if host.permission_engine is not None:
             engine.adopt_session_grants(host.permission_engine)
         upgrader = None if background else self._upgrader(host, label)
@@ -366,8 +371,7 @@ class AgentTool:
             max_turns=min(definition.max_turns or host.max_iterations, host.max_iterations),
             file_history=history,
             permission_engine=engine,
-            # 后台子 Agent 没有人等着回答审批，只能靠 dontAsk / bypassPermissions
-            # 或者只读工具集把活干完（spec 的默认取值就是这么设计的）。
+            # Background work without an approval channel fails closed on ask.
             approval_upgrader=upgrader,
             hook_engine=host.hook_engine,
             allowed_tools=allowed,
