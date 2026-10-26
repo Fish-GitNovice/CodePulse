@@ -65,6 +65,9 @@ def read_preview(path, cancelled):
         if image.isNull():
             raise ValueError("无法读取图片：" + reader.errorString())
         return {"kind": "image", "image": image, "size": size, "path": path}
+    if path.suffix.lower() in {'.docx', '.pdf'}:
+        from .desktop_document_preview import read_paginated_preview
+        return read_paginated_preview(path, cancelled)
     if path.suffix.lower() in DOCUMENT_SUFFIXES:
         document = read_document(path, cancelled)
         return {"kind": "text", "text": document.text, "size": size, "path": path,

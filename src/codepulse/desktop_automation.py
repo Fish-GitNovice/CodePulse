@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 
 from PySide6.QtCore import QSize, Qt, QThreadPool, QTimer, Slot
+from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
     QHBoxLayout, QListWidget, QListWidgetItem,
     QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
@@ -15,15 +16,24 @@ from .desktop_typography import text_font
 from .desktop_workspace_data import WorkspaceJob
 from .desktop_automation_ui import TaskForm, TaskGallery, TaskListDelegate, WEEKEND_PROMPT, button, scroll_page, style_workspace
 from .desktop_automation_chat import TaskConversation, next_time
+from . import desktop_theme as theme
 from .glass import label
+from .glass.surface import window_corner_radius, window_surface_path
 
 
 STATES = {'active': '已启用', 'paused': '已暂停', 'completed': '已完成', 'missed': '已错过', 'expired': '已到期'}
-RUN_STATES = {'running': '执行中', 'completed': '已完成', 'failed': '失败', 'needs_attention': '需要处理',
+RUN_STATES = {'running': '执行中', 'completed': '已完成', 'partial': '部分完成', 'failed': '失败', 'needs_attention': '需要处理',
               'missed': '已错过', 'interrupted': '已中断', 'skipped': '已跳过', 'timeout': '超时'}
 
 
 class AutomationPage(QWidget):
+    def paintEvent(self, event):
+        # 定时任务页铺满阅读区，底边就是窗口底边：底色沿窗口外形填充，
+        # 否则下方两个圆角会被这层直角底色盖住。
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(self)))
+            painter.fillPath(window_surface_path(self), theme.token_color("topbar"))
+
     def __init__(self, window):
         super().__init__(window)
         self.host = window
@@ -261,6 +271,10 @@ class AutomationPage(QWidget):
             allowed = bool(task) and not self.jobs
             if task and action in {'pause', 'resume'}:
                 allowed = allowed and task['state'] == ('active' if action == 'pause' else 'paused')
+            if task and action == 'continue_run':
+                runs = self.detail_runs.get(task['id'],
+                                            [run for run in self.data.get('runs', []) if run['task_id'] == task['id']])
+                allowed = allowed and bool(runs) and runs[0]['status'] in {'interrupted', 'timeout', 'partial', 'needs_attention', 'failed'}
             control.setEnabled(allowed)
         self.form.set_busy(bool(self.jobs))
         self.detail.busy = bool(self.jobs) or self.selected_id() not in self.details

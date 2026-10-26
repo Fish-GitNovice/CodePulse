@@ -15,6 +15,9 @@ from __future__ import annotations
 BUILTIN_TOOLS: tuple[str, ...] = (
     "read",
     "read_image",
+    "read_document_image",
+    "validate_file",
+    "verify_task", "task_executions", "continue_task",
     "generate_image",
     "generate_video",
     "write",
@@ -33,12 +36,18 @@ BUILTIN_TOOLS: tuple[str, ...] = (
 # 其余工具（图片、联网、天气等）仍给中文动作名。未登记的回落到原名 + "工具"分类。
 TOOL_VOCABULARY: dict[str, tuple[str, str]] = {
     'ask_user': ('补充必要信息', '对话'),
+    'verify_task': ('验收任务成果', '验收'),
+    'task_executions': ('查看执行记录', '任务'),
+    'continue_task': ('续做中断任务', '任务'),
     "read": ("read", "文件"),
     "read_image": ("读取图片", "图片"),
+    "read_document_image": ("查看文档图像", "文档"),
+    "validate_file": ("校验文件", "文件"),
     "generate_image": ("生成图片", "图片"),
     "generate_video": ("生成视频", "视频"),
     "write": ("write", "文件"),
     "edit": ("edit", "编辑"),
+    "deliver": ("交付产物", "交付"),
     "run": ("run", "Shell"),
     "find": ("find", "搜索"),
     "search": ("search", "搜索"),

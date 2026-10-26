@@ -168,7 +168,8 @@ def test_committing_in_one_window_updates_every_window(windows):
     for index, window in enumerate((first, second)):
         assert_appearance(window, theme.DARK, 19)
         assert window.preferences.glass_opacity == 30
-        assert window.styleSheet() == light_sheets[index]
+        from codepulse.desktop_scaling import scaled_stylesheet
+        assert window.styleSheet() == scaled_stylesheet(light_sheets[index])
         assert window.status.styleSheet() != light_status[index]
     assert theme.current() == theme.DARK
 

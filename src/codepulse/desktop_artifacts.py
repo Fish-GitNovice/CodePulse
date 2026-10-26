@@ -1,41 +1,24 @@
-"""Files produced by successful tools, shared by replies and the workbench."""
+"""产物卡片与面板：把用户要的成品展示出来、点开、定位。
+
+「谁是产物」的判定在 :mod:`artifacts`（不依赖 Qt，后台定时任务也要用）；
+这里只管界面——卡片、网格、图标、打开文件。
+"""
 from pathlib import Path
-import json
-from .toolnames import canonical_tool_name
 
 from PySide6.QtCore import QEvent, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QPainter
 from PySide6.QtWidgets import QApplication, QGridLayout, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from . import desktop_theme as theme
+from .artifacts import (ARTIFACT_TOOLS, IMPLICIT_ARTIFACT_TOOLS, artifact_path, history_artifact_entries,
+                        history_artifacts, verification_note)
 from .desktop_popup import PopupToggle, popup_open
 from .desktop_tooltip import anchored_position
 from .desktop_typography import text_font
 
-
-def artifact_path(name, arguments, content, is_error, root):
-    name = canonical_tool_name(name)
-    if is_error or name not in {'write', 'edit', 'generate_image', 'generate_video', 'browser'}:
-        return None
-    arguments = arguments if isinstance(arguments, dict) else {}
-    raw = arguments.get('path')
-    if name == 'browser' and arguments.get('action') not in {'screenshot', 'download'}:
-        return None
-    if name in {'generate_image', 'generate_video', 'browser'}:
-        try:
-            data = json.loads(content)
-        except (TypeError, ValueError):
-            return None
-        if not isinstance(data, dict) or data.get('status') != 'ok':
-            return None
-        raw = data.get('path')
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    try:
-        path = Path(raw).expanduser()
-        return (path if path.is_absolute() else Path(root) / path).resolve()
-    except (OSError, ValueError):
-        return None
+__all__ = ['ARTIFACT_TOOLS', 'IMPLICIT_ARTIFACT_TOOLS', 'ArtifactCard', 'ArtifactPanel', 'artifact_icon',
+           'artifact_note', 'artifact_path', 'event_artifact', 'file_size', 'history_artifact_entries',
+           'history_artifacts', 'open_artifact', 'open_artifact_folder', 'workspace_for']
 
 
 def event_artifact(event, root):
@@ -45,38 +28,17 @@ def event_artifact(event, root):
     return artifact_path(event.name, event.arguments, event.result.content, event.result.is_error, root)
 
 
-def history_artifacts(history, root):
-    calls, paths = {}, {}
-    for message in history:
-        for call in message.tool_uses:
-            calls[call.tool_use_id] = call
-        for result in message.tool_results:
-            call = calls.get(result.tool_use_id)
-            if call is None or canonical_tool_name(call.name) not in {'write', 'edit', 'generate_image', 'generate_video', 'browser'}:
-                continue
-            content, failed = result.content, result.is_error
-            try:
-                envelope = json.loads(content)
-                if isinstance(envelope, dict) and 'content' in envelope:
-                    content = envelope['content']
-                    failed = failed or envelope.get('is_error', False)
-            except (TypeError, ValueError):
-                pass
-            path = artifact_path(call.name, call.input, content, failed, root)
-            if path is not None:
-                paths[path] = None
-    return list(paths)
+def artifact_note(event):
+    """交付声明的补充说明；标注落在卡片上，不参与整轮完成度结论。"""
+    if event.result is None:
+        return ''
+    return verification_note(event.result.content)
 
 
 def artifact_icon(path):
-    from .desktop_workspace_data import IMAGE_SUFFIXES, VIDEO_SUFFIXES
-    suffix = path.suffix.lower()
-    return ('image_color' if suffix in IMAGE_SUFFIXES else
-            'video_color' if suffix in VIDEO_SUFFIXES else
-            'markdown_color' if suffix in {'.md', '.markdown'} else
-            'code_color' if suffix in {'.py', '.js', '.ts', '.tsx', '.jsx', '.json',
-                '.html', '.css', '.sql', '.sh', '.ps1', '.yaml', '.yml', '.toml', '.rs', '.go',
-                '.c', '.h', '.cpp', '.java', '.vue', '.svelte'} else 'file_color')
+    # 和文件树共用一份判定：同一个 .docx 在侧栏和产物卡片上必须是同一个图标。
+    from .desktop_file_icons import file_icon_kind
+    return file_icon_kind(path)
 
 
 def file_size(path):
@@ -119,16 +81,18 @@ def open_artifact_folder(widget, path):
 
 
 class ArtifactCard(QPushButton):
-    def __init__(self, path, parent=None):
+    def __init__(self, path, parent=None, note=''):
         super().__init__(parent)
         self.path = path
         self.size_text = file_size(path)
+        self.note = note
         self.setObjectName('artifactCard')
-        self.setFixedHeight(76)
+        from .desktop_typography import set_ui_height
+        set_ui_height(self, 76)
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.setToolTip(str(path))
-        self.setAccessibleName(f'{path.name}，{self.size_text}')
+        self.setToolTip(str(path) + (f'\n{note}' if note else ''))
+        self.setAccessibleName(f'{path.name}，{self.size_text}' + (f'，{note}' if note else ''))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.clicked.connect(lambda: open_artifact(self, self.path))
         self._menu = None
@@ -186,7 +150,8 @@ class ArtifactCard(QPushButton):
         from .desktop_popup import MENU_ROW_STYLE
         menu = GlassSessionPopup(self, [('打开文件夹', lambda: open_artifact_folder(self, self.path))])
         menu.setObjectName('artifactMenu')
-        menu.setFixedWidth(200)
+        from .desktop_typography import ui_px
+        menu.setFixedWidth(ui_px(200))
         menu.trigger = self.more_button
         row = menu.rows[0]
         row.setObjectName('artifactOpenFolder')
@@ -224,24 +189,35 @@ class ArtifactCard(QPushButton):
 
     def paintEvent(self, event):
         from .desktop_workspace import icon
+        from .desktop_typography import ui_px
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(theme.token_color('selected' if self.isDown() else 'hover'))
             painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 14, 14)
             icon(artifact_icon(self.path), theme.token('muted'), self.devicePixelRatioF(), 30).paint(
-                painter, QRect(14, 23, 30, 30))
+                painter, QRect(14, (self.height()-30)//2, 30, 30))
             font = text_font(14)
             font.setBold(True)
             painter.setFont(font)
             painter.setPen(theme.token_color('ink'))
             label = painter.fontMetrics().elidedText(self.path.name, Qt.TextElideMode.ElideMiddle,
                                                      max(0, self.width() - 104))
-            painter.drawText(QRect(56, 14, max(0, self.width() - 104), 25), Qt.AlignmentFlag.AlignVCenter, label)
+            painter.drawText(QRect(56, ui_px(14), max(0, self.width() - 104), ui_px(25)), Qt.AlignmentFlag.AlignVCenter, label)
             painter.setFont(text_font(12))
             painter.setPen(theme.token_color('muted'))
-            painter.drawText(QRect(56, 41, max(0, self.width() - 104), 22), Qt.AlignmentFlag.AlignVCenter,
-                             self.size_text)
+            detail = f'{self.size_text} · {self.note}' if self.note else self.size_text
+            detail = painter.fontMetrics().elidedText(detail, Qt.TextElideMode.ElideRight,
+                                                      max(0, self.width() - 104))
+            painter.drawText(QRect(56, ui_px(41), max(0, self.width() - 104), ui_px(22)), Qt.AlignmentFlag.AlignVCenter, detail)
+
+    def set_note(self, note):
+        if note == self.note:
+            return
+        self.note = note
+        self.setToolTip(str(self.path) + (f'\n{note}' if note else ''))
+        self.setAccessibleName(f'{self.path.name}，{self.size_text}' + (f'，{note}' if note else ''))
+        self.update()
 
 
 class ArtifactPanel(QWidget):
@@ -268,20 +244,31 @@ class ArtifactPanel(QWidget):
             'QPushButton#artifactShowAll { background:transparent; border:0; color:@muted; padding:4px 0; text-align:left; }'
             'QPushButton#artifactShowAll:hover { color:@ink; }')
 
-    def add_path(self, path):
+    def add_path(self, path, note=''):
+        path = Path(path)
         if path in self.paths:
             for card in self.cards:
                 if card.path == path:
                     card.size_text = file_size(path)
-                    card.setAccessibleName(f'{path.name}，{card.size_text}')
-                    card.update()
+                    card.setAccessibleName(f'{path.name}，{card.size_text}' + (f'，{note}' if note else ''))
+                    card.set_note(note or card.note)
             return
         self.paths.append(path)
         if len(self.cards) < 4:
-            self.cards.append(ArtifactCard(path, self))
+            self.cards.append(ArtifactCard(path, self, note))
         self.all_button.setText(f'查看所有产物 ({len(self.paths)})  ›')
         self.all_button.setVisible(len(self.paths) > 4)
         self.reflow(force=True)
+        self.changed.emit()
+
+    def reset(self):
+        """整批换掉（定时任务的执行记录每次刷新都重算）：卡片是重建的，别留旧路径。"""
+        for card in self.cards:
+            self.grid.removeWidget(card)
+            card.setParent(None)
+            card.deleteLater()
+        self.cards, self.paths = [], []
+        self.all_button.hide()
         self.changed.emit()
 
     def reflow(self, *, force=False):

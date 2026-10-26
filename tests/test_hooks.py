@@ -213,7 +213,11 @@ def test_permission_rules_support_prefix_syntax(tmp_path):
     def engine_for(name: str, rule: str):
         root = tmp_path / name
         write_rules(root, [{"rule": rule, "effect": "deny" if "npm" not in rule else "allow"}])
-        return PermissionEngine(root, user_dir=tmp_path / "no-user")
+        engine = PermissionEngine(root, user_dir=tmp_path / "no-user")
+        # 项目级 allow 规则默认不生效；本测试只验证匹配语法，显式确认这份配置。
+        project = next(item for item in engine.rules.policies if item.scope == "project")
+        engine.rules.trust_config("project", project.fingerprint)
+        return engine
 
     # 精确：整串相等，`git status -s` 不命中。
     exact = engine_for("exact", "Bash(=git status)")
@@ -975,7 +979,8 @@ def test_end_to_end_shell_hook_blocks_and_releases_a_real_write(tmp_path):
 
     _, provider, _, _ = run_agent(tmp_path, scripts, engine=Engine([release]))
     assert (tmp_path / "hello.txt").read_text(encoding="utf-8") == "hi"
-    assert json.loads(tool_result_of(provider).content)["is_error"] is False
+    # 成功结果不再带 JSON 包装，直接是 write 的正文
+    assert tool_result_of(provider).content.startswith("已写入")
 
 
 # ── TUI 接入 ──────────────────────────────────────────────────

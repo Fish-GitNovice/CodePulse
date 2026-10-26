@@ -21,6 +21,7 @@ from codepulse.agent.agent_worktree import build_worktree_notice, run_in_worktre
 from codepulse.conversation import Conversation
 from codepulse.config import ProviderConfig
 from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
+from codepulse.permission import PermissionEngine
 from codepulse.subagent import load_catalog, parse_definition, Source
 from codepulse.task import Manager as TaskManager
 from codepulse.tool import cwd_from_ctx, new_default_registry, resolve_path, with_cwd
@@ -110,8 +111,11 @@ class ScriptedProvider:
             yield event
 
 
-def make_host(provider, root: Path) -> SubAgentHost:
-    return SubAgentHost(provider=provider, registry=new_default_registry(root), cwd=str(root), system_prompt="父提示")
+def make_host(provider, root: Path, *, permission_mode=None) -> SubAgentHost:
+    host = SubAgentHost(provider=provider, registry=new_default_registry(root), cwd=str(root), system_prompt="父提示")
+    if permission_mode is not None:
+        host.permission_engine = PermissionEngine(root, mode=permission_mode)
+    return host
 
 
 # ── slug 校验 ─────────────────────────────────────────────────
@@ -645,7 +649,7 @@ def test_run_in_worktree_reports_kept_path_on_failure(repo):
 
 def test_agent_tool_isolated_run_keeps_main_dir_clean(repo):
     write_agent(repo, "wt-writer", "你是测试 Agent。", description="在 worktree 里写文件",
-                permissionMode="dontAsk", maxTurns="5", isolation="worktree")
+                permissionMode="acceptEdits", maxTurns="5", isolation="worktree")
     (repo / "scratch.txt").write_text("MAIN", encoding="utf-8")
     catalog = load_catalog(repo, user_dir=repo / "nouser")
     provider = ScriptedProvider([
@@ -653,7 +657,7 @@ def test_agent_tool_isolated_run_keeps_main_dir_clean(repo):
         [TextDelta("已覆盖 scratch.txt"), StreamEnd()],
     ])
     manager = Manager(repo)
-    host = make_host(provider, repo)
+    host = make_host(provider, repo, permission_mode="acceptEdits")
     tool = AgentTool(catalog, TaskManager(), lambda: host, worktree_mgr=manager)
 
     result = asyncio.run(tool.execute({"prompt": "把 scratch.txt 覆盖为 SUBAGENT", "description": "测试", "subagent_type": "wt-writer"}))
@@ -703,14 +707,15 @@ def test_agent_tool_isolation_forces_inline(repo):
 
 
 def test_agent_tool_isolation_failure_mentions_worktree(repo):
-    # dontAsk 让写操作真的落盘；否则写入被拒 → 副本无变更 → 被自动清理，就测不到「保留」路径
-    write_agent(repo, "wt-writer", "body", description="写", isolation="worktree", permissionMode="dontAsk")
+    # acceptEdits 让写操作真的落盘；否则写入被拒 → 副本无变更 → 被自动清理，就测不到「保留」路径
+    write_agent(repo, "wt-writer", "body", description="写", isolation="worktree", permissionMode="acceptEdits")
     catalog = load_catalog(repo, user_dir=repo / "nouser")
     provider = ScriptedProvider([
         [ToolCallComplete("a", "write", {"path": "half.txt", "content": "half"}), StreamEnd(stop_reason="tool_calls")],
         [RuntimeError("模型炸了")],
     ])
-    tool = AgentTool(catalog, TaskManager(), lambda: make_host(provider, repo), worktree_mgr=Manager(repo))
+    tool = AgentTool(catalog, TaskManager(), lambda: make_host(provider, repo, permission_mode="acceptEdits"),
+                     worktree_mgr=Manager(repo))
     result = asyncio.run(tool.execute({"prompt": "p", "description": "d", "subagent_type": "wt-writer"}))
     assert result.is_error and "模型炸了" in result.content and "Worktree 已保留" in result.content
     kept = list((repo / ".codepulse" / "worktrees").iterdir())

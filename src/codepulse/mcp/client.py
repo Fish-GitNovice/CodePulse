@@ -13,7 +13,7 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request as URLRequest, urlopen
 
-from ..config import MCPServerConfig
+from ..config import MCPServerConfig, valid_mcp_url
 from ..tool.base import Result, truncate
 
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -219,9 +219,15 @@ class MCPClient:
         self.healthy = True
 
     async def connect(self) -> tuple[MCPToolInfo, ...]:
-        self.transport = _StdioTransport(self.config, self.cwd) if self.config.type == "stdio" else _HTTPTransport(self.config)
-        if isinstance(self.transport, _StdioTransport):
+        if self.config.type == "stdio":
+            self.transport = _StdioTransport(self.config, self.cwd)
             await self.transport.start()
+        else:
+            # load_mcp_servers 已经校验过；这里再挡一次直接构造配置的调用方，
+            # 避免 file:// 等 scheme 进入 urlopen。
+            if not valid_mcp_url(self.config.url):
+                raise MCPError("HTTP MCP server URL must be a plain http(s) address")
+            self.transport = _HTTPTransport(self.config)
         await self._request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "codepulse", "version": "0.1.0"}})
         await self._notify("notifications/initialized", {})
         raw_tools, cursors, params = [], set(), {}

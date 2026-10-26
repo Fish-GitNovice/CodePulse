@@ -15,6 +15,17 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def run_artifacts(raw):
+    """产物列表存在 TEXT 里：读坏了当没有，不让一条脏记录废掉整页执行记录。"""
+    try:
+        items = json.loads(raw or '[]')
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(items, list):
+        return []
+    return [item for item in items if isinstance(item, dict) and isinstance(item.get('path'), str) and item['path']]
+
+
 class Store:
     def __init__(self, home: Path):
         self.home = ensure_home(Path(home))
@@ -29,7 +40,8 @@ class Store:
                 CREATE TABLE IF NOT EXISTS runs (
                     id TEXT PRIMARY KEY, task_id TEXT NOT NULL, project TEXT NOT NULL,
                     name TEXT NOT NULL, started TEXT NOT NULL, finished TEXT,
-                    status TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', seen INTEGER NOT NULL DEFAULT 0
+                    status TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', seen INTEGER NOT NULL DEFAULT 0,
+                    artifacts TEXT NOT NULL DEFAULT '[]'
                 );
                 CREATE TABLE IF NOT EXISTS run_specs (
                     run_id TEXT PRIMARY KEY, spec TEXT NOT NULL
@@ -37,6 +49,9 @@ class Store:
                 CREATE INDEX IF NOT EXISTS runs_task_time ON runs(task_id, started);
                 CREATE INDEX IF NOT EXISTS runs_project ON runs(project, seen);
             ''')
+            # 老库没有 artifacts 列：CREATE TABLE IF NOT EXISTS 不会补列，得显式加。
+            if 'artifacts' not in {row['name'] for row in db.execute('PRAGMA table_info(runs)')}:
+                db.execute("ALTER TABLE runs ADD COLUMN artifacts TEXT NOT NULL DEFAULT '[]'")
 
     @contextmanager
     def connect(self):
@@ -94,10 +109,12 @@ class Store:
             raise ValueError('执行快照不存在')
         return json.loads(row['spec'])
 
-    def finish(self, run_id, status, result):
+    def finish(self, run_id, status, result, artifacts=()):
+        payload = json.dumps([{'path': str(item['path']), 'note': str(item.get('note') or '')}
+                              for item in artifacts], ensure_ascii=False)
         with self.connect() as db:
-            db.execute('UPDATE runs SET finished=?,status=?,result=? WHERE id=?',
-                       (utc_now(), status, str(result)[:32000], run_id))
+            db.execute('UPDATE runs SET finished=?,status=?,result=?,artifacts=? WHERE id=?',
+                       (utc_now(), status, str(result)[:32000], payload, run_id))
             # Retain recent reports, even after the originating schedule is deleted.
             db.execute('DELETE FROM runs WHERE finished IS NOT NULL AND id NOT IN (SELECT id FROM runs ORDER BY started DESC LIMIT 1000)')
             db.execute('DELETE FROM run_specs WHERE run_id NOT IN (SELECT id FROM runs)')
@@ -106,13 +123,13 @@ class Store:
         with self.connect() as db:
             rows = db.execute('SELECT * FROM runs WHERE project=?' + (' AND task_id=?' if task_id else '') + ' ORDER BY started DESC LIMIT 30',
                               (str(project), task_id) if task_id else (str(project),)).fetchall()
-        return [dict(row) for row in rows]
+        return [{**dict(row), 'artifacts': run_artifacts(row['artifacts'])} for row in rows]
 
     def unseen(self, project):
         with self.connect() as db:
             rows = db.execute("SELECT * FROM runs WHERE project=? AND seen=0 AND status!='running' ORDER BY started LIMIT 20", (str(project),)).fetchall()
             db.executemany('UPDATE runs SET seen=1 WHERE id=?', [(row['id'],) for row in rows])
-        return [dict(row) for row in rows]
+        return [{**dict(row), 'artifacts': run_artifacts(row['artifacts'])} for row in rows]
 
     def recover_interrupted(self):
         with self.connect() as db:

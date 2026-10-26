@@ -109,6 +109,9 @@ class GlassDialog(QDialog):
     这里把重裁丢到下一轮事件循环，等平台窗口真的改完尺寸再算。
     """
 
+    corner_radius = 12
+    native_border = True
+
     def __init__(self, parent=None, *, acrylic=False):
         super().__init__(parent)
         self._acrylic = acrylic
@@ -123,7 +126,7 @@ class GlassDialog(QDialog):
         fit_dialog_to_screen(self)
         if self._acrylic:
             apply_acrylic(self)
-        clip_native_glass(self, 12)
+        clip_native_glass(self, self.corner_radius, native_border=self.native_border)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -135,7 +138,8 @@ class GlassDialog(QDialog):
             self._reclip_timer = QTimer(self)
             self._reclip_timer.setSingleShot(True)
             self._reclip_timer.setInterval(0)
-            self._reclip_timer.timeout.connect(lambda: clip_native_glass(self, 12))
+            self._reclip_timer.timeout.connect(
+                lambda: clip_native_glass(self, self.corner_radius, native_border=self.native_border))
         self._reclip_timer.start()
 
     def paintEvent(self, event):
@@ -146,7 +150,8 @@ class GlassDialog(QDialog):
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                 painter.setBrush(QColor(colors["shell"]))
                 painter.setPen(theme.outline_pen(colors["border"]))
-                painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 12, 12)
+                painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5),
+                                        self.corner_radius, self.corner_radius)
             return
         # Other explicitly light dialog surfaces retain their own contract.
         lens = theme.light_surface() if self.property("lightIsland") else nullcontext()
@@ -156,7 +161,8 @@ class GlassDialog(QDialog):
             fill.setAlpha(255)
             painter.setBrush(fill)
             painter.setPen(theme.border_pen())
-            painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 12, 12)
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5),
+                                    self.corner_radius, self.corner_radius)
 
 
 def belongs_to(window: QWidget, watched) -> bool:

@@ -591,7 +591,7 @@ class ProviderEditor:
             model=model,
             base_url=base_url,
             thinking=previous.thinking if previous else None,
-            max_output_tokens=previous.max_output_tokens if previous else 4096,
+            max_output_tokens=previous.max_output_tokens if previous else None,
             context_window=model_preset.context_window if model_preset else None,
             provider=self._preset_key,
             capabilities=capabilities,

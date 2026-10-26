@@ -1,5 +1,6 @@
 """Window commands and independent workspace headers."""
 from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QMenuBar,
     QListWidget, QMessageBox,
@@ -7,6 +8,8 @@ from PySide6.QtWidgets import (
 
 from . import desktop_theme as theme
 from .desktop_ui import ui_font
+from .desktop_typography import set_ui_height, ui_px
+from .glass.surface import window_corner_radius, window_surface_path
 from shiboken6 import isValid
 
 WINDOW_BAR_HEIGHT = 36
@@ -16,11 +19,18 @@ WORKSPACE_HEADER_HEIGHT = 56
 class WindowCommandBar(QFrame):
     """A draggable window strip; menu actions operate the actual app state."""
 
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(self)))
+            # 菜单条横跨整个窗口上缘，必须沿窗口外形填充，否则左上/右上
+            # 圆角会被这条直角横带盖掉。
+            painter.fillPath(window_surface_path(self), theme.token_color('window_bar'))
+
     def __init__(self, window):
         super().__init__()
         self.w = window
         self.setObjectName('windowCommandBar')
-        self.setFixedHeight(WINDOW_BAR_HEIGHT)
+        set_ui_height(self, WINDOW_BAR_HEIGHT)
         row = QHBoxLayout(self)
         row.setContentsMargins(8, 0, 0, 0)
         row.setSpacing(10)
@@ -33,6 +43,7 @@ class WindowCommandBar(QFrame):
         row.addWidget(self.menus)
         row.addStretch()
         row.addWidget(window.window_controls)
+        self.refresh_typography()
         self.file_menu = self.menus.addMenu('文件(&F)')
         self.edit_menu = self.menus.addMenu('编辑(&E)')
         self.view_menu = self.menus.addMenu('视图(&V)')
@@ -64,6 +75,11 @@ class WindowCommandBar(QFrame):
             menu.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
             menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.apply_palette()
+
+    def refresh_typography(self):
+        # Preserve edge-to-edge caption button hit areas at every font size.
+        for button in (self.w.min_button, self.w.max_button, self.w.close_button):
+            button.setFixedSize(46, ui_px(WINDOW_BAR_HEIGHT))
 
     def prepare_edit(self):
         self.remember_editor(None, self.w.focusWidget())
@@ -111,7 +127,7 @@ class WindowCommandBar(QFrame):
         box.open()
 
     def apply_palette(self):
-        theme.style_widget(self, 'QFrame#windowCommandBar { background:@window_bar; border:0; }')
+        theme.style_widget(self, 'QFrame#windowCommandBar { background:transparent; border:0; }')
         theme.style_widget(self.menus,
             'QMenuBar { background:transparent; color:@muted; border:0; font-size:13px; }'
             'QMenuBar::item { background:transparent; padding:5px 10px; border-radius:8px; }'

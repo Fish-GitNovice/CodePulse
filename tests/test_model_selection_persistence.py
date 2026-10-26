@@ -179,8 +179,8 @@ def test_default_workspace_restart_retains_borrowed_model_catalogue(clients, tmp
     assert reopened.selected_project is None and selected(reopened) == 'model-c'
     assert reopened._model_config_path() == project_config_path(project)
     startup_contents = project_config_path(startup).read_bytes()
-    reopened._open_settings_now()
-    page = reopened._settings_builder._models_page
+    from test_desktop_model_settings import open_models_page
+    _, page = open_models_page(reopened)
     assert page.config_path() == project_config_path(project)
     page._draft[1] = replace(page._draft[1], model='edited-model-c')
     assert reopened._settings_dialog.commit_preferences()

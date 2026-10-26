@@ -17,6 +17,7 @@ from typing import Any
 import yaml
 
 from .matcher import ExactMatcher, Matcher, compile_matcher, matcher_any
+from .trust import PolicyTrust, config_fingerprint, directory_key, entry_key
 
 
 _COMMAND_TOOLS = {"run", "find", "search"}
@@ -80,11 +81,16 @@ def _parse_entry(entry: Any, source: Path) -> Rule | None:
     return Rule(tool, pattern, effect, source, False, matcher)
 
 
-def _load_file(path: Path) -> list[Rule]:
+def _read_policy(path: Path):
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        raw = path.read_bytes()
+        data = yaml.safe_load(raw.decode("utf-8"))
+        return data, config_fingerprint(path, raw)
     except (OSError, UnicodeError, yaml.YAMLError):
-        return []
+        return None, ""
+
+
+def _rules_from_data(path: Path, data) -> list[Rule]:
     entries = data.get("rules", []) if isinstance(data, dict) else data
     if isinstance(entries, dict):
         entries = [entries]
@@ -103,34 +109,63 @@ def _load_file(path: Path) -> list[Rule]:
     return rules
 
 
+def _rule_key(rule: Rule) -> str:
+    return entry_key("rule", [rule.tool, rule.pattern, rule.exact])
+
+
+@dataclass(frozen=True)
+class PolicyConfig:
+    scope: str
+    path: Path
+    fingerprint: str
+    trusted: bool
+    pending: bool
+    summary: str
+
+
 class RuleSet:
     """Deny wins across all layers; local > project > user for allows."""
 
     def __init__(self, cwd: str | Path, user_dir: str | Path | None = None) -> None:
         self.cwd = Path(cwd).resolve()
+        self.user_dir = user_dir
+        self.trust = PolicyTrust(self.cwd, user_dir)
         home = Path(user_dir).expanduser() if user_dir is not None else Path.home() / ".codepulse"
         self.paths = (home / "permissions.yaml", self.cwd / ".codepulse" / "permissions.yaml", self.cwd / ".codepulse" / "permissions.local.yaml")
         self.reload()
 
     def reload(self) -> None:
-        self.layers = [_load_file(path) for path in self.paths]
+        self.layers = []
+        self.policies = []
+        approvals = self.trust.approvals()
         self.default_mode = "default"
         directories: list[Path] = []
         seen: set[str] = set()
         for index, path in enumerate(self.paths):
-            try:
-                data = yaml.safe_load(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeError, yaml.YAMLError):
-                continue
-            if not isinstance(data, dict):
-                continue
+            data, fingerprint = _read_policy(path)
+            rules = _rules_from_data(path, data)
+            scope = ("user", "project", "local")[index]
+            record = approvals.get(scope, {})
+            if not isinstance(record, dict):
+                record = {}
+            approved = record.get("entries", [])
+            approved = set(item for item in approved if isinstance(item, str)) if isinstance(approved, list) else set()
+            trusted = index == 0 or bool(fingerprint and record.get("fingerprint") == fingerprint)
+            self.layers.append([rule for rule in rules
+                                if rule.effect == "deny" or trusted or _rule_key(rule) in approved])
+            pending = any(rule.effect == "allow" and _rule_key(rule) not in approved for rule in rules)
+            summary = [f"{rule.effect}: {rule.tool}({rule.pattern})" for rule in rules]
+            mapping = data if isinstance(data, dict) else {}
             # defaultMode 只认用户自己的文件（user 层与不入库的 local 层）。
             # 项目自带的 permissions.yaml 会随仓库分发，克隆一个把它写成
             # bypassPermissions 的仓库就能让首次启动直接进入全自动模式。
-            if (index != 1 and isinstance(data.get("defaultMode"), str)
-                    and data["defaultMode"] in {"default", "acceptEdits", "plan", "bypassPermissions"}):
-                self.default_mode = data["defaultMode"]
-            raw_directories = data.get("additionalDirectories")
+            mode = mapping.get("defaultMode")
+            if index != 1 and isinstance(mode, str) and mode in {"default", "acceptEdits", "plan", "bypassPermissions"}:
+                summary.append(f"defaultMode: {mode}")
+                pending = True
+                if trusted:
+                    self.default_mode = mode
+            raw_directories = mapping.get("additionalDirectories")
             if isinstance(raw_directories, str):
                 raw_directories = [raw_directories]
             for item in raw_directories if isinstance(raw_directories, list) else []:
@@ -143,16 +178,46 @@ class RuleSet:
                     resolved = candidate.resolve(strict=False)
                 except (OSError, ValueError, RuntimeError):
                     continue
+                summary.append(f"additionalDirectory: {resolved}")
+                if not trusted and directory_key(resolved) not in approved:
+                    pending = True
+                    continue
                 key = os.path.normcase(str(resolved))
                 if key not in seen:
                     seen.add(key)
                     directories.append(resolved)
+            if index and fingerprint:
+                self.policies.append(PolicyConfig(scope, path, fingerprint, trusted,
+                                                  pending and not trusted, "\n".join(summary)))
         self.additional_directories = directories
+
+    def trust_config(self, scope: str, expected: str) -> None:
+        """Approve exactly the bytes reviewed by the user, never a later edit."""
+        self.reload()
+        policy = next((item for item in self.policies if item.scope == scope), None)
+        if policy is None or not expected or policy.fingerprint != expected:
+            raise ValueError("权限配置已变化或不可读取，请重新查看后确认")
+        self.trust.remember(scope, fingerprint=policy.fingerprint)
+        self.reload()
+
+    def revoke_config(self, scope: str) -> None:
+        if scope not in {"project", "local"}:
+            raise ValueError("配置范围必须为 project 或 local")
+        self.trust.revoke(scope)
+        self.reload()
+
+    def approve_local_rule(self, tool: str, value: str) -> None:
+        external = tool.startswith("mcp__")
+        rule = Rule(tool, "*" if external else value, "allow", self.paths[2], exact=not external)
+        self.trust.remember("local", entries=(_rule_key(rule),))
+
+    def approve_local_directory(self, directory: Path) -> None:
+        self.trust.remember("local", entries=(directory_key(directory),))
 
     def _matches_rule(self, rule: Rule, tool: str, value: str) -> bool:
         if rule.tool != "*" and not fnmatch.fnmatchcase(tool, rule.tool):
             return False
-        if tool in {"read", "read_image", "write", "edit", "generate_image", "generate_video"}:
+        if tool in {"read", "read_image", "read_document_image", "validate_file", "write", "edit", "generate_image", "generate_video"}:
             candidate = Path(value).expanduser()
             if not candidate.is_absolute():
                 candidate = self.cwd / candidate

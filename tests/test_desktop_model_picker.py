@@ -125,7 +125,7 @@ def test_explicit_off_disables_effort_picker_without_erasing_saved_preference(cl
     client.providers[0] = replace(client.providers[0], thinking=False)
     client._sync_reasoning_picker()
     assert not client.reasoning_menu.isEnabled()
-    assert client.provider_menu.level_text() == '已关闭'
+    assert client.provider_menu.level_text() == 'Off'
     cfg = client._effective_provider_config(client.providers[0])
     assert cfg.thinking is False
     client.provider_menu.showPopup()
@@ -230,3 +230,36 @@ def test_reasoning_choice_survives_reopening_without_changing_verbosity(client):
         restored.close()
         restored.deleteLater()
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def test_switching_effort_while_busy_is_saved_for_the_next_turn(client):
+    """运行中改档位不能被丢掉：偏好要落盘，界面与实际发送保持一致。"""
+    client.busy = True
+    client.reasoning_menu.setCurrentIndex(2)
+    settle(client)
+    assert client.preferences.reasoning_level == "max"
+    assert client.provider_menu.level_text() == "Max"
+    assert client._provider_sync_pending is True
+
+
+def test_unsupported_level_is_reported_instead_of_silently_downgraded(client):
+    """gpt-5.1 只有低/高：偏好里的“最高”被降档时必须解释清楚。"""
+    client.reasoning_menu.setCurrentIndex(2)
+    client.provider_menu.setCurrentIndex(1)
+    settle(client)
+    assert client.provider_menu.level_text() == "High"
+    assert "不支持" in client.reasoning_menu.toolTip()
+
+
+def test_model_specific_english_tiers_follow_the_selected_model_and_actual_request(client):
+    client.providers.append(ProviderConfig('qwen', 'openai-compat', 'offline',
+                                           'qwen3.8-max-0902', provider='dashscope'))
+    client.provider_menu.addItem('qwen3.8-max-0902', 'qwen')
+    client.provider_menu.setCurrentIndex(3)
+    client.reasoning_menu.setCurrentIndex(1)
+    assert client.provider_menu.level_text() == 'Medium'
+    assert [item[0] for item in client.reasoning_menu.items] == ['Low', 'Medium', 'Extra High']
+    assert client._effective_provider_config(client.providers[3]).params['reasoning_effort'] == 'medium'
+    client.provider_menu.setCurrentIndex(0)
+    assert client.provider_menu.level_text() == 'High'
+    assert client._effective_provider_config(client.providers[0]).params['reasoning_effort'] == 'high'

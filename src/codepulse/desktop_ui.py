@@ -35,7 +35,8 @@ MONO_TRACKING = 0.5
 def _font(stack, size, weight, *, tracking=0.0, italic=False) -> QFont:
     font = QFont(stack[0])
     font.setFamilies(list(stack))
-    font.setPixelSize(max(1, round(size)))
+    from .desktop_typography import ui_px, remember_font
+    font.setPixelSize(ui_px(size))
     font.setKerning(True)
     font.setItalic(italic)
     font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
@@ -45,7 +46,7 @@ def _font(stack, size, weight, *, tracking=0.0, italic=False) -> QFont:
     font.setStyleStrategy(TEXT_STRATEGY)
     if tracking:
         font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, float(tracking))
-    return font
+    return remember_font(font, size)
 
 
 class KeyboardFocusMixin:

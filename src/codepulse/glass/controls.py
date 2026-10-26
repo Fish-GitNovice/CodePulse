@@ -13,8 +13,10 @@ from PySide6.QtWidgets import QFrame, QPushButton, QScrollArea, QVBoxLayout, QWi
 
 from .. import desktop_theme as theme
 from .. import desktop_typography as typography
+from ..desktop_typography import ui_px, set_ui_height
 from ..desktop_popup import (
-    MENU_ROW_STYLE, POPUP_MARGIN, POPUP_MUTED, POPUP_RULE, PopupToggle, WhitePopup, popup_font, popup_open,
+    MENU_ROW_STYLE, POPUP_MARGIN, POPUP_MAX_WIDTH, POPUP_MUTED, POPUP_ROW_HEIGHT, POPUP_RULE,
+    PopupToggle, WhitePopup, popup_font, popup_open,
 )
 from ..desktop_tooltip import TIP_SIDE_PROPERTY
 from ..desktop_typography import text_font
@@ -347,12 +349,12 @@ class GlassChoiceRow(QPushButton):
         self.icon = icon
         self.title_font = popup_font(14, 500)
         self.selected_title_font = popup_font(14, 700)
-        self.detail_font = popup_font(14)
+        self.detail_font = popup_font(13)
         self.setFont(self.title_font)
         width = popup.choice_width - 2*(POPUP_MARGIN+6) - 20
         bounds = QFontMetricsF(self.detail_font).boundingRect(
             QRectF(0, 0, width, 1000), int(Qt.TextFlag.TextWordWrap), description)
-        self.setFixedHeight(max(52, 38 + round(bounds.height())) if description else 36)
+        self.setFixedHeight(max(ui_px(48), ui_px(32) + round(bounds.height())) if description else ui_px(POPUP_ROW_HEIGHT))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(title)
         self.setToolTip(title + ("\n" + description if description else ""))
@@ -375,24 +377,24 @@ class GlassChoiceRow(QPushButton):
             title_color = accent
             left = 10
             if self.icon:
-                painter.drawPixmap(left + 1, 7 if self.description else (self.height()-18)//2,
+                painter.drawPixmap(left + 1, ui_px(4) + (ui_px(24)-18)//2 if self.description else (self.height()-18)//2,
                                    permission_icon(self.icon,
                                                    theme.accent() if highlight else typography.INK,
                                                    dpr=self.devicePixelRatioF()))
                 left += 24
             painter.setFont(self.selected_title_font if selected else self.title_font)
             painter.setPen(title_color)
-            painter.drawText(QRectF(left, 4 if self.description else 0, self.width()-left-33, 24 if self.description else self.height()), Qt.AlignmentFlag.AlignVCenter, self.title)
+            painter.drawText(QRectF(left, ui_px(4) if self.description else 0, self.width()-left-33, ui_px(24) if self.description else self.height()), Qt.AlignmentFlag.AlignVCenter, self.title)
             if self.description:
                 painter.setFont(self.detail_font)
                 painter.setPen(theme.token_color("muted"))
                 # 说明与图标左缘对齐，不缩进到标题那一列（参考图就是这个排布），
                 # 顺带把整行宽度都让给长句，避免「可不受限制地访问…」被截断。
-                painter.drawText(QRectF(10, 28, self.width()-20, self.height()-30),
+                painter.drawText(QRectF(10, ui_px(28), self.width()-20, self.height()-ui_px(30)),
                                  int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop) | int(Qt.TextFlag.TextWordWrap),
                                  self.description)
             if selected:
-                x, y = self.width()-22, 18 if self.description else self.height()/2
+                x, y = self.width()-22, ui_px(18) if self.description else self.height()/2
                 painter.setPen(QPen(accent, 1.5))
                 painter.drawLine(QPointF(x-4, y), QPointF(x-1, y+3))
                 painter.drawLine(QPointF(x-1, y+3), QPointF(x+5, y-4))
@@ -416,15 +418,15 @@ class GlassPopup(WhitePopup):
 
 
 class GlassChoicePopup(GlassPopup):
-    corner_radius = 18
+    corner_radius = 12
 
     def __init__(self, selector):
         super().__init__(selector, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
         self.selector = selector
-        detail_metrics = QFontMetricsF(popup_font(14))
+        detail_metrics = QFontMetricsF(popup_font(13))
         content_width = max((detail_metrics.horizontalAdvance(item[2]) for item in selector.items), default=0)
-        minimum = 300 if selector.heading == "工具权限" else 260
-        self.choice_width = min(360, max(minimum, round(content_width)+2*(POPUP_MARGIN+6)+22))
+        minimum = 260 if selector.heading == "工具权限" else 240
+        self.choice_width = min(ui_px(POPUP_MAX_WIDTH), max(ui_px(minimum), round(content_width)+2*(POPUP_MARGIN+6)+22))
         self.setFont(text_font(15))
         layout = QVBoxLayout(self)
         layout.setContentsMargins(POPUP_MARGIN+6, POPUP_MARGIN+7, POPUP_MARGIN+6, POPUP_MARGIN+6)
@@ -490,11 +492,11 @@ class GlassAddRow(QPushButton):
     def __init__(self, icon, title, english, detail, callback, parent):
         super().__init__(parent)
         self.title, self.english, self.detail = title, english, detail
-        self.title_font = popup_font(15, 500)
-        self.detail_font = popup_font(14)
+        self.title_font = popup_font(14, 500)
+        self.detail_font = popup_font(13)
         self.setFont(self.title_font)
         self.setIcon(QIcon(str(ASSETS_DIR / f"add-{icon}.svg")))
-        self.setFixedHeight(49)
+        set_ui_height(self, 36)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(title)
         self.setToolTip(detail)
@@ -520,7 +522,7 @@ class GlassAddRow(QPushButton):
             if self.detail:
                 painter.setFont(self.detail_font)
                 detail_width = painter.fontMetrics().horizontalAdvance(self.detail)
-                left = max(42 + title_width + 24, self.width()-detail_width-15)
+                left = max(42 + title_width + 12, self.width()-detail_width-15)
                 width = max(0, self.width()-left-15)
                 detail = painter.fontMetrics().elidedText(self.detail, Qt.TextElideMode.ElideRight, width)
                 painter.drawText(QRectF(left, 0, width, self.height()),
@@ -528,25 +530,25 @@ class GlassAddRow(QPushButton):
 
 
 class GlassAddPopup(GlassPopup):
-    corner_radius = 18
+    corner_radius = 12
 
     def __init__(self, owner, actions, width, heading="添加"):
         super().__init__(owner, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
-        self.setFixedWidth(width)
+        self.setFixedWidth(min(ui_px(POPUP_MAX_WIDTH), width))
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(POPUP_MARGIN+7, POPUP_MARGIN+8, POPUP_MARGIN+7, POPUP_MARGIN+8)
+        layout.setContentsMargins(*([POPUP_MARGIN+6]*4))
         layout.setSpacing(2)
         heading_label = label(heading, "muted")
         heading_label.setContentsMargins(12, 0, 0, 0)
         theme.style_widget(heading_label, "color:@muted; font-size:14px;")
-        heading_label.setFixedHeight(29)
+        set_ui_height(heading_label, 24)
         layout.addWidget(heading_label)
         self.rows = []
         for icon, title, english, detail, callback in actions:
             row = GlassAddRow(icon, title, english, detail, callback, self)
             layout.addWidget(row)
             self.rows.append(row)
-        self.setFixedHeight(2*POPUP_MARGIN + 16 + 29 + len(self.rows)*49 + max(0, len(self.rows)-1)*2)
+        self.setFixedHeight(2*(POPUP_MARGIN+6) + ui_px(24) + len(self.rows)*ui_px(36) + len(self.rows)*2)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -607,7 +609,7 @@ class GlassSessionPopup(GlassAddPopup):
     ROW_HEIGHT = 28
     INSET = 10
 
-    def __init__(self, owner, actions, width=236):
+    def __init__(self, owner, actions, width=216):
         """`actions` 每项三种写法：
 
         * `(标题, 回调)`——最常用，`(None, None)` 是分隔线；
@@ -616,7 +618,7 @@ class GlassSessionPopup(GlassAddPopup):
         * 两种可以混着写。
         """
         GlassPopup.__init__(self, owner, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
-        self.setFixedWidth(width)
+        self.setFixedWidth(ui_px(width))
         layout = QVBoxLayout(self)
         inset = POPUP_MARGIN + self.INSET
         layout.setContentsMargins(inset, inset, inset, inset)
@@ -652,7 +654,7 @@ class GlassSessionPopup(GlassAddPopup):
 
     def _add_row(self, layout, title, callback, icon=None, enabled=True, checked=None):
         row = MenuRow(title, self)
-        row.setFixedHeight(self.ROW_HEIGHT)
+        set_ui_height(row, self.ROW_HEIGHT)
         row.setFont(text_font(14))
         row.setCursor(Qt.CursorShape.PointingHandCursor)
         theme.style_widget(row, MENU_ROW_STYLE)
@@ -820,7 +822,7 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
             metrics = QFontMetricsF(label_font)
             if accent:
                 ink = theme.color(theme.accent())
-            elif suffix:
+            elif suffix or self.property("mutedLabel"):
                 ink = theme.token_color("ink_soft" if active else "muted")
             else:
                 ink = theme.token_color("ink" if self.isEnabled() else "muted")
@@ -848,7 +850,8 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
                     text_left = icon_left + icon_space
                     text_width = self.width() - text_left
                 else:
-                    icon_left = text_left = FLAT_SELECTOR_PAD
+                    icon_left = FLAT_SELECTOR_PAD
+                    text_left = icon_left + icon_space
                     text_width = self.width() - text_left - FLAT_SELECTOR_PAD - arrow_space
             else:
                 left = 4 if suffix else 6
@@ -876,13 +879,16 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
                          color=theme.token_color("faint"), direction="down",
                          angle=self._chevron.angle)
 
+    def _create_popup(self):
+        return GlassChoicePopup(self)
+
     def showPopup(self):
         if not self.isEnabled() or not self.items:
             return
         if self.popup is not None:
             self.popup.close()
             return
-        self.popup = GlassChoicePopup(self)
+        self.popup = self._create_popup()
         anchor = self.mapToGlobal(QPoint(0, 0))
         available = self.screen().availableGeometry()
         x = anchor.x() if self.heading == "工具权限" else anchor.x()+self.width()-self.popup.width()

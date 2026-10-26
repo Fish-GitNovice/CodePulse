@@ -94,7 +94,9 @@ def _summary_snippet(text: str) -> str:
     """
     if len(text) <= SUMMARY_TOOL_SNIPPET_CHARS:
         return text
-    return text[:SUMMARY_TOOL_SNIPPET_CHARS] + f"\n[…已截断，原文共 {len(text):,} 字符，完整内容见压缩归档]"
+    half = SUMMARY_TOOL_SNIPPET_CHARS // 2
+    return (text[:half] + f"\n[…中间内容已截断，原文共 {len(text):,} 字符，完整内容见压缩归档]\n"
+            + text[-(SUMMARY_TOOL_SNIPPET_CHARS - half):])
 
 
 def _summary_text(messages: list[Message]) -> str:
@@ -140,8 +142,15 @@ class ContextManager:
         而 openai-compat 遇到 length 是直接抛异常，不是降级——于是每次压缩都失败、
         连续三次把整个会话的自动压缩停掉。这里把它真正下发下去，并按窗口收窄，
         避免小窗口模型收到超过窗口的 max_tokens。
+
+        思考类模型的推理 token 也算在这份额度里：不给它留位，摘要会被思考吃光后
+        截断。provider 构造时已经算好 ``_reasoning_reserve``（思考约占多少）。
         """
-        return max(SUMMARY_MIN_OUTPUT, min(SUMMARY_OUTPUT_RESERVE, self.context_window // 4))
+        budget = max(SUMMARY_MIN_OUTPUT, min(SUMMARY_OUTPUT_RESERVE, self.context_window // 4))
+        reserve = int(getattr(self.summary_provider, '_reasoning_reserve', 0) or 0)
+        if reserve:
+            budget = min(budget + reserve, max(SUMMARY_MIN_OUTPUT, self.context_window // 2))
+        return budget
 
     def prepare_messages(self, conv: Conversation) -> tuple[list[Message], int]:
         return offload_and_snip(conv.messages(), self.runtime)

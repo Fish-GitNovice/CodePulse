@@ -19,6 +19,7 @@ def main(argv=None):
     parser.add_argument('--project', type=Path, default=Path.cwd())
     parser.add_argument('--task-id')
     parser.add_argument('--run-id')
+    parser.add_argument('--resume-from')
     args = parser.parse_args(argv)
     if args.command == 'serve':
         from .server import serve
@@ -28,7 +29,7 @@ def main(argv=None):
         from .runner import execute_agent
         if not args.task_id or not args.run_id:
             parser.error('execute 需要 --task-id 和 --run-id')
-        asyncio.run(execute_agent(args.home, args.task_id, args.run_id))
+        asyncio.run(execute_agent(args.home, args.task_id, args.run_id, resume_from=args.resume_from))
         return
     if args.command == 'notify':
         from .notifications import show_notification

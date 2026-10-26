@@ -54,6 +54,29 @@ def test_titlebar_menu_background_double_click_toggles_maximize(window):
     assert not window.isMaximized()
 
 
+def test_workspace_header_blank_area_does_not_drag_the_window(window, monkeypatch):
+    """标题栏只有最上面那条 window_bar；内容区表头（标题行）不拖动窗口。
+
+    曾经 TopBar 也挂了 `startSystemMove`，于是点标题行空白处会把最大化的
+    窗口拽下来，看起来像"窗口莫名缩小"。
+    """
+    from unittest.mock import Mock
+
+    window.showNormal()
+    settle(window)
+    bar = window.topbar
+    move = Mock(return_value=True)
+    monkeypatch.setattr(type(window.windowHandle()), 'startSystemMove', move)
+    QTest.mouseClick(bar, Qt.MouseButton.LeftButton,
+                     pos=QPoint(bar.width()//2, bar.height()//2))
+    move.assert_not_called()
+    QTest.mouseDClick(bar, Qt.MouseButton.LeftButton,
+                      pos=QPoint(bar.width()//2, bar.height()//2))
+    settle(window)
+    move.assert_not_called()
+    assert not window.isMaximized()
+
+
 @pytest.mark.parametrize('mode', ['light', 'dark'])
 @pytest.mark.parametrize('expanded_state', ['maximized', 'fullscreen'])
 def test_expanded_window_has_complete_corners_and_restores_rounding(window, mode, expanded_state):

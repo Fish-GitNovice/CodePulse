@@ -344,7 +344,7 @@ class WebSearch(BaseTool):
         "sources 中有正文节选时据此核对后直接回答，节选不足再用 web_fetch 读取具体链接，最终用 Markdown 链接引用来源。"
         "查询人物、品牌、产品或精确名称时必须传focus，默认使用用户原文中的核心名称；"
         "上下文和可靠来源已确认笔误时可使用纠正后的名称，不要猜换不同版本或人物。"
-        "focus仅检查文本命中，不代表确认身份。工具会自动过滤无关结果、有限改写关键词并切换搜索服务。"
+        "focus仅检查文本命中，不代表确认身份，也不保证穷尽同名对象。自动模式会对核心名称补查另一搜索服务，合并正文证据。"
         "人物或主播介绍（包括你知道某某吗）传intent=person，会额外检索简介、代表内容和人气线索，并读取最多四条不同来源。"
     )
     parameters = schema(["query"], query="完整、具体的网页搜索关键词，不超过1000字",
@@ -381,6 +381,7 @@ class WebSearch(BaseTool):
             async with asyncio.timeout(SEARCH_BUDGET_SECONDS):
                 while queue and len(attempts) < ATTEMPT_LIMIT:
                     supplement = matched is not None
+                    had_evidence = bool(sources)
                     name, request_query = queue.pop(0)
                     if (name, request_query) in seen:
                         continue
@@ -430,9 +431,18 @@ class WebSearch(BaseTool):
                                         candidate_urls.add(item['url'])
                                         candidates.append(item)
                                 read_urls.update(item['url'] for item in candidates[:AUTOREAD_SOURCES])
-                                sources = await _evidence(candidates, focus)
-                                attempt['readable_count'] = len(sources)
+                                added_sources = await _evidence(candidates, focus)
+                                sources.extend(added_sources)
+                                attempt['readable_count'] = len(added_sources)
                                 if sources:
+                                    # A readable page proves a candidate exists,
+                                    # not that the first index found the intended
+                                    # identity. Check one other engine, retaining
+                                    # all evidence if that supplement fails.
+                                    checked = {engine for engine, _ in seen}
+                                    if focus and not had_evidence and any(
+                                            engine not in checked for engine, _ in queue):
+                                        continue
                                     break
                                 # A title match is not usable evidence. Keep the
                                 # results, but try another engine/query within
@@ -451,6 +461,8 @@ class WebSearch(BaseTool):
                     except (WebError, httpx.HTTPError, json.JSONDecodeError, TypeError, AttributeError) as error:
                         failed.add(name)
                         attempt.update(status='error', error=str(error) if isinstance(error, WebError) else type(error).__name__)
+                    if not person and had_evidence:
+                        break  # One bounded coverage check; don't spend the rest on rewrites.
                     if person and supplement:
                         break  # 人物补查最多一次，失败时保留首轮证据，不无限扩搜。
         except TimeoutError:
@@ -478,6 +490,13 @@ class WebSearch(BaseTool):
                     '按有来源的身份、内容方向、代表内容或知名原因组织回答，同名情况末尾简述。'
                     '搜索顺序和来源条数不是人气；粉丝、播放量、直播热度不可混排。'
                     '不同账号的数据和经历不能合并；没有可比数据时不声称谁最出名。'
+                )
+            elif focus:
+                next_action += (
+                    ' 名称命中只说明找到候选，不能把这些结果说成所有同名产品或人物。'
+                    '结合用户所说的产品类别、平台、厂商和时间核对主要候选；'
+                    '候选跨领域或资料过旧时，继续用更具体的关键词、英文名称或官方站点补查，'
+                    '不要仅把首轮候选列出来就让用户重新选择，也不要仅凭标题或热度认定身份。'
                 )
             return Result(json.dumps({
                 'status': 'ok', 'query': query, 'focus': focus, 'provider': PROVIDER_LABELS[name],

@@ -130,13 +130,15 @@ def test_late_result_does_not_open_a_closed_group_or_its_details(row, ending):
 
 
 def test_summary_uses_actual_operations_deduplicates_and_keeps_unknown_tools(row):
+    row.stream.thinking('检查完成后执行操作。')
+    row.stream.flush()
     tool(row, 'a', 'run', {'command': 'pwd'})
     tool(row, 'b', 'edit')
     tool(row, 'c')
     tool(row, 'd')
     tool(row, 'e', 'custom_tool')
     row.activity.finish(elapsed_seconds=4)
-    assert row.activity.activities_toggle.text() == '执行了命令，修改了文件，已读取文件等'
+    assert row.activity.activities_toggle.text() == '运行了命令，编辑了文件，已读取文件等'
     assert row.activity.records['e'].name == 'custom_tool'
 
 

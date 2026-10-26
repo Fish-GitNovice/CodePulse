@@ -5,19 +5,33 @@ from PySide6.QtWidgets import QCheckBox, QPushButton, QFrame, QLabel, QBoxLayout
 from .desktop_settings_style import palette
 from .desktop_ui import mono_font, ui_font
 from .desktop_ui import AnimatedComboBox, draw_chevron
+from .desktop_typography import ui_px, set_ui_height
 from . import desktop_theme as theme
 
 
 class FontSizeChoice(AnimatedComboBox):
-    """Conversation font size: a quiet value field, px unit and disclosure."""
+    """Application font size, keeping the existing saved preference compatible."""
 
     def __init__(self, value=14, parent=None):
         super().__init__(parent)
         for size in range(12, 25):
             self.addItem(str(size), size)
         self.setValue(value)
-        self.setFixedSize(126, 36)
+        self.refresh_typography()
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def refresh_typography(self):
+        # Scale both axes and the painted contents from the same design sizes.
+        # A growing height with a fixed width distorts the field and clips “px”.
+        self.setFixedWidth(ui_px(126))
+        set_ui_height(self, 36)
+        height = ui_px(36)
+        # Qt reapplies stylesheet geometry after parent styles change. Declare
+        # the same bounds here so native combo padding cannot shrink this field.
+        theme.style_widget(self, "QComboBox { background:transparent; border:0; padding:0;"
+                           f" min-height:{height}px; max-height:{height}px; }}")
+        self.updateGeometry()
+        self.update()
 
     def value(self):
         return self.currentData()
@@ -30,18 +44,18 @@ class FontSizeChoice(AnimatedComboBox):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(theme.token_color('hover'))
-            field = QRectF(0, 0, 72, self.height())
-            painter.drawRoundedRect(field, 10, 10)
+            field = QRectF(0, 0, ui_px(72), self.height())
+            painter.drawRoundedRect(field, ui_px(10), ui_px(10))
             painter.setFont(ui_font(14))
             painter.setPen(theme.token_color('ink'))
             painter.drawText(field, Qt.AlignmentFlag.AlignCenter, self.currentText())
             painter.setPen(theme.token_color('muted'))
-            painter.drawText(QRectF(80, 0, 24, self.height()), Qt.AlignmentFlag.AlignVCenter, 'px')
-            draw_chevron(painter, QPointF(118, self.height()/2), size=3, angle=self.chevron.angle)
+            painter.drawText(QRectF(ui_px(80), 0, ui_px(24), self.height()), Qt.AlignmentFlag.AlignVCenter, 'px')
+            draw_chevron(painter, QPointF(ui_px(118), self.height()/2), size=3, angle=self.chevron.angle)
             if self.hasFocus():
                 painter.setPen(QPen(theme.token_color('focus'), 1))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawRoundedRect(field.adjusted(.5, .5, -.5, -.5), 10, 10)
+                painter.drawRoundedRect(field.adjusted(.5, .5, -.5, -.5), ui_px(10), ui_px(10))
 
 
 class CenteredSettingsPage(QScrollArea):

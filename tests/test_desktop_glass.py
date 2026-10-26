@@ -324,12 +324,11 @@ def test_spaces_section_collapses_and_reveals_add_on_hover(window):
     assert add.isVisible()
     row.reveal(False)
     assert not add.isVisible()
-    # 「最近」标题行的＋（新建会话）同一套悬停规则。
-    assert not window.recent_add.isVisible()
+    # 「最近」标题行只保留折叠标题，悬停也不出现新建会话按钮。
     window.recent_row.reveal(True)
-    assert window.recent_add.isVisible()
+    assert window.recent_row.layout().count() == 1
+    assert window.recent_row.layout().itemAt(0).widget() is window.recent_heading
     window.recent_row.reveal(False)
-    assert not window.recent_add.isVisible()
 
 
 def test_project_registry_uses_full_paths_and_unavailable_project_keeps_history(window, tmp_path):
@@ -546,6 +545,40 @@ def test_binary_attachment_is_rejected(window, tmp_path):
     window._add_files([str(image)])
     assert not window._attached_files
     assert "暂不支持" in window.status.text()
+
+
+def test_removing_last_attachment_and_clearing_text_restore_composer_height(window, tmp_path):
+    """移除附件/清空文本后输入卡必须缩回原样。
+
+    曾经只 invalidate 外层 compose_layout，composer 控件自己的 sizeHint 缓存
+    不失效，`_layout_stage` 同步读到旧高度后把旧几何钉死——移除附件后输入卡
+    永远停在加附件时的高度，用户报过"变不回来"。
+    """
+    note = tmp_path / "brief.txt"
+    note.write_text("内容", encoding="utf-8")
+    path = str(note.resolve())
+    window._layout_stage()
+    QApplication.processEvents()
+    baseline = window.compose_group.geometry().height()
+
+    window._add_files([path])
+    QApplication.processEvents()
+    grown = window.compose_group.geometry().height()
+    assert grown > baseline
+
+    window._remove_file(path)
+    QApplication.processEvents()
+    assert window.attachment_strip.isHidden()
+    assert window.compose_group.geometry().height() == baseline
+
+    # 长文本把输入框撑高再清空，输入卡同样要缩回去（这条走延后一拍的重排）。
+    window.input.setPlainText("\n".join(f"第{index}行" for index in range(1, 7)))
+    QTest.qWait(30)
+    tall = window.compose_group.geometry().height()
+    assert tall > grown
+    window.input.clear()
+    QTest.qWait(30)
+    assert window.compose_group.geometry().height() == baseline
 
 
 @pytest.mark.parametrize("area", ["editor", "edge", "toolbar"])
@@ -783,6 +816,27 @@ def test_cancel_edit_restores_draft_images_and_resend_keeps_old_context(window, 
     assert "旧文件中的需求" in window.conversation.history[0].attachment_context
 
 
+def test_cancel_edit_restores_composer_height(window):
+    """取消编辑后输入卡要缩回原高度。
+
+    回归：`edit_notice.hide()` 的布局失效是投递出去、等事件派发才生效的，
+    同步 `_layout_stage()` 读到编辑态的旧 sizeHint，之后又无人重排，输入卡
+    会永远停在编辑时的高度（用户取消编辑后发现输入框变高就是它）。
+    """
+    window.conversation.add_user("现在呢")
+    window.conversation.add_assistant("回答")
+    window._render_conversation()
+    QApplication.processEvents()
+    before = window.compose_group.height()
+    window._edit_message(window.transcript.messages[0])
+    QApplication.processEvents()
+    assert window.edit_notice.isVisible()
+    assert window.compose_group.height() > before
+    window._cancel_message_edit()
+    QTest.qWait(80)
+    assert window.compose_group.height() == before
+
+
 def test_appearance_controls_apply_and_persist_immediately(window):
     """外观改动即时生效并落盘——设置页已经没有「保存」这一步。
 
@@ -954,7 +1008,7 @@ def test_add_menu_and_send_include_selected_file(window, tmp_path, monkeypatch):
     note.write_text("具体任务", encoding="utf-8")
     window._add_files([str(note)])
     class IdleThread:
-        def __init__(self, *, target, daemon):
+        def __init__(self, *, target, daemon, **kwargs):
             self.target = target
         def start(self):
             pass
@@ -981,7 +1035,7 @@ def test_goal_plan_and_feedback_menu_actions(window, monkeypatch):
     window.conversation.add_assistant("你好")
     window.input.setPlainText("保留的草稿")
     class IdleThread:
-        def __init__(self, *, target, daemon):
+        def __init__(self, **kwargs):
             pass
         def start(self):
             pass
@@ -1118,11 +1172,11 @@ def test_starting_a_chat_only_moves_the_composer_down(window, size):
 
 @pytest.mark.parametrize("appearance", ["light", "dark"])
 def test_composer_narrows_with_window_and_caps_on_wide_screens(window, appearance):
-    """窗口缩小时输入框跟着收窄；宽屏到达上限后保持稳定长度。"""
+    """各尺寸比调整前缩短 10%，全屏仍适度加长并保留两侧留白。"""
     from dataclasses import replace
     assert window._apply_settings(replace(window.preferences, theme=appearance), changed_fields={"theme"})
     widths = []
-    for size in [(940, 820), (1280, 820), (1920, 1080), (2560, 1440)]:
+    for size in [(940, 820), (1280, 820), (1706, 1020), (1920, 1080), (2560, 1440)]:
         window.resize(*size)
         QApplication.processEvents()
         window._layout_stage()
@@ -1131,10 +1185,11 @@ def test_composer_narrows_with_window_and_caps_on_wide_screens(window, appearanc
         assert window.composer.width() <= desktop_glass.COMPOSER_WIDTH
         # 卡片不超出聊天区（左右各留 8px + 滚动条槽位）。
         assert window.composer.width() < window.stage.width()
-    # 窄窗明显更窄，之后随窗口变宽单调不减，到上限后封顶。
-    assert widths[0] < widths[1]
-    assert widths[1] <= widths[2] <= widths[3]
-    assert widths[2:] == [desktop_glass.COMPOSER_WIDTH] * 2
+        previous_width = min(1000, round(window.stage.width()*.80))
+        assert abs(window.composer.width()-round(previous_width*.90)) <= 1
+    assert widths[0] < widths[1] < widths[2]
+    assert widths[1]*1.15 < widths[2] < widths[1]*1.30
+    assert widths[2:] == [desktop_glass.COMPOSER_WIDTH]*3
 
 
 def test_prompt_input_grows_with_its_content(window):
@@ -1298,9 +1353,9 @@ def test_window_backdrop_and_text_opacity(window):
     assert image.pixelColor(round((origin.x() + 40)*ratio), top_y).alpha() == 255
     assert image.pixelColor(round((origin.x() + window.topbar.width() - 40)*ratio), top_y).alpha() == 255
     if sys.platform == "win32" and has_real_windowing():
-        # 离屏平台下 DwmSetWindowAttribute 拿不到真实 HWND，这里必然为 False，
-        # 那是环境事实而不是功能回归。
-        assert window.acrylic_enabled
+        # 主窗口不要亚克力：模糊是整块矩形铺的、不认逐像素 alpha，会在圆角外侧
+        # 的透明区留下一片桌面残影。纸面不透明，模糊本来也没有露头的地方。
+        assert window.acrylic_enabled is False
     assert window.input.viewport().autoFillBackground() is False
     assert "rgba" in window.styleSheet()
 
@@ -1663,18 +1718,135 @@ def test_wallpaper_fill_can_preserve_top_or_bottom(qapp):
         assert result.toImage().pixelColor(90, 45) == QColor(color)
 
 
-def test_window_corners_have_filled_background(window):
+@pytest.mark.parametrize('size', [(940, 640), (1280, 820)])
+@pytest.mark.parametrize('wallpaper', [False, True])
+def test_window_corners_have_filled_background(window, size, wallpaper):
+    window.resize(*size)
     background = QPixmap(8, 8)
     background.fill(QColor(25, 88, 155))
-    window._background_pixmap = background
+    window._background_pixmap = background if wallpaper else QPixmap()
     window._background_cache_key = None
     window.update()
     QTest.qWait(40)
     image = window.grab().toImage()
     ratio = image.devicePixelRatio()
-    for x in (4, window.width()-5):
-        for y in (4, window.height()-5):
+    # Sample safely inside the larger curve, rather than its alpha-blended edge.
+    inset = desktop_glass.WINDOW_RADIUS // 2
+    for x in (inset, window.width()-inset-1):
+        for y in (inset, window.height()-inset-1):
             assert image.pixelColor(round(x*ratio), round(y*ratio)).alpha() == 255
+    for x in (0, image.width()-1):
+        for y in (0, image.height()-1):
+            assert image.pixelColor(x, y).alpha() == 0
+
+
+def _corner_inset(image):
+    """每个角沿对角线走到第一个实心像素的距离（物理像素）。
+
+    直角窗口是 0；圆角窗口约等于 radius*(1-1/√2)*dpr。四个角必须一致——
+    用户报过「界面缩小后四个角不一致」，根因是侧栏用样式表的矩形底色把左下
+    角盖成了直角。
+    """
+    width, height = image.width(), image.height()
+    insets = {}
+    for name, dx, dy in (('tl', 1, 1), ('tr', -1, 1), ('bl', 1, -1), ('br', -1, -1)):
+        start_x, start_y = (0 if dx > 0 else width-1), (0 if dy > 0 else height-1)
+        for step in range(min(width, height)//2):
+            if image.pixelColor(start_x+dx*step, start_y+dy*step).alpha() >= 250:
+                insets[name] = step
+                break
+        else:
+            insets[name] = min(width, height)//2
+    return insets
+
+
+@pytest.mark.parametrize('size', [(940, 640), (1280, 820)])
+@pytest.mark.parametrize('state', ['sidebar', 'no-sidebar', 'files', 'settings'])
+def test_all_four_corners_share_one_curve(window, size, state):
+    window.resize(*size)
+    QTest.qWait(40)
+    if state == 'no-sidebar':
+        window.side_toggle.click()
+    elif state == 'files':
+        window.file_workspace.set_open(True)
+    elif state == 'settings':
+        window.open_settings()
+    QTest.qWait(200 if state != 'settings' else 600)
+    image = window.grab().toImage()
+    ratio = image.devicePixelRatio()
+    insets = _corner_inset(image)
+    expected = desktop_glass.WINDOW_RADIUS*(1-1/2**.5)*ratio
+    for name, inset in insets.items():
+        assert abs(inset-expected) <= 2*ratio, f'{name} 圆角不圆润：{insets}（期望 {expected:.1f}）'
+    assert max(insets.values())-min(insets.values()) <= 1, f'四个角不一致：{insets}'
+
+
+def test_maximized_window_has_square_corners(window):
+    window.showMaximized()
+    QTest.qWait(120)
+    image = window.grab().toImage()
+    assert set(_corner_inset(image).values()) == {0}
+    window.showNormal()
+    QTest.qWait(120)
+    assert min(_corner_inset(window.grab().toImage()).values()) > 0
+
+
+def _corner_edge_runs(image):
+    """从角点沿两条边走到第一个实心像素的距离（物理像素）。
+
+    对角内缩量一样，圆弧也可能被画成不同的形状；两条边一起量，才真的证明
+    四个角是同一条曲线。
+    """
+    width, height = image.width(), image.height()
+    runs = {}
+    for name, dx, dy in (('tl', 1, 1), ('tr', -1, 1), ('bl', 1, -1), ('br', -1, -1)):
+        start_x, start_y = (0 if dx > 0 else width-1), (0 if dy > 0 else height-1)
+        horizontal = next((step for step in range(min(width, height)//2)
+                           if image.pixelColor(start_x+dx*step, start_y).alpha() >= 250), -1)
+        vertical = next((step for step in range(min(width, height)//2)
+                         if image.pixelColor(start_x, start_y+dy*step).alpha() >= 250), -1)
+        runs[name] = (horizontal, vertical)
+    return runs
+
+
+def test_all_four_corners_have_the_same_arc(window):
+    """四个角必须是同一条曲线：对角内缩一致，沿两条边的入弧点也一致。
+
+    用户两次截图报「四个角没做到位」，第一次是贴边面板的矩形底色把角盖成
+    直角，第二次是 GDI 区域把抗锯齿边切成了台阶。这个用例同时盯住两件事。
+    """
+    window.resize(940, 640)
+    QTest.qWait(120)
+    image = window.grab().toImage()
+    runs = _corner_edge_runs(image)
+    for name, (horizontal, vertical) in runs.items():
+        assert horizontal > 0 and vertical > 0, f'{name} 没有圆弧：{runs}'
+        assert horizontal == vertical, f'{name} 横竖两条边的入弧点不一致：{runs}'
+    widths = {horizontal for horizontal, _ in runs.values()}
+    assert max(widths)-min(widths) <= 1, f'四个角弧度不一致：{runs}'
+
+
+def test_corner_arcs_are_antialiased_not_staircases(window):
+    """圆弧边缘要有一圈半透明过渡，不能只有 0/255 两档。
+
+    `SetWindowRgn` 是 1 位掩码，按像素中心取舍，会把抗锯齿边整列切掉——放大
+    看就是楼梯，用户截图报的就是这个。主窗口因此不再设区域，外形只由
+    `_window_path()` 画；这条用例守住那个决定。
+    """
+    window.resize(940, 640)
+    QTest.qWait(120)
+    image = window.grab().toImage()
+    ratio = image.devicePixelRatio()
+    span = round(desktop_glass.WINDOW_RADIUS*ratio) + 2
+    width, height = image.width(), image.height()
+    blended = {}
+    for name, (left, top) in {'tl': (0, 0), 'tr': (width-span, 0),
+                              'bl': (0, height-span), 'br': (width-span, height-span)}.items():
+        blended[name] = sum(1 for y in range(top, top+span) for x in range(left, left+span)
+                            if 0 < image.pixelColor(x, y).alpha() < 255)
+    for name, count in blended.items():
+        assert count >= desktop_glass.WINDOW_RADIUS*.75*ratio, f'{name} 圆角没有抗锯齿过渡（只有硬边）：{blended}'
+    assert max(blended.values())-min(blended.values()) <= 2, f'四个角的过渡宽度不一致：{blended}'
 
 
 def test_small_window_keeps_composer_visible_when_sidebar_is_toggled(window):
@@ -1740,11 +1912,15 @@ def test_permission_dialog_returns_original_decisions(window, approve, expected)
         window._show_permission(request, future, loop)
         QApplication.processEvents()
         dialog = next(iter(window._permission_dialogs))
-        assert dialog.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        assert dialog.parentWidget() is window.stage
+        assert not dialog.isWindow()
+        QTest.qWait(330)
         if approve:
             dialog.accept()
         else:
             dialog.reject()
+        assert not future.done()
+        QTest.qWait(330)
         loop.run_until_complete(asyncio.sleep(0))
         assert future.result() == expected
     finally:
@@ -1767,7 +1943,8 @@ def test_enter_streams_and_saves_without_network(window, monkeypatch):
     assert window.send_button.isEnabled()
     QTest.keyClick(window.input, Qt.Key.Key_Return)
     assert window.busy
-    assert not window.provider_menu.isEnabled()
+    # 运行中仍然可以换模型：选择只对下一轮生效，不会打断这一轮。
+    assert window.provider_menu.isEnabled()
     deadline = time.monotonic()+5
     while (window.busy or window.loop is not None) and time.monotonic() < deadline:
         QTest.qWait(20)
@@ -1786,6 +1963,31 @@ def test_shift_enter_adds_newline(window):
     QTest.keyClick(window.input, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
     assert "\n" in window.input.toPlainText()
     assert not window.busy
+
+
+def test_switching_model_mid_turn_waits_for_the_next_turn(window, monkeypatch):
+    """运行中换模型只改下一轮：这一轮继续用开轮时冻结的那份配置。"""
+    monkeypatch.setattr(window, "_run_turn", lambda: None)
+    window._begin_turn("先跑一轮")
+    assert window.busy
+    frozen = window._turn_provider_config
+    running_executor = window.skill_executor.config
+    assert frozen is not None and window.provider_menu.isEnabled()
+
+    window.provider_menu.setCurrentIndex(1)
+
+    assert window.provider_index == 1
+    assert window._turn_provider_config is frozen
+    # 正在跑的回合（以及它 fork 出去的子 Agent）不会被切到新模型上。
+    assert window.skill_executor.config is running_executor
+    assert window._provider_sync_pending
+
+    window.messages.put(desktop_events.Finished())
+    window._drain()
+    assert not window.busy
+    assert not window._provider_sync_pending
+    assert window._turn_provider_config is None
+    assert window.skill_executor.config is window.providers[1]
 
 
 def test_messages_are_right_and_left_with_regular_sans_font(window):
@@ -2437,8 +2639,7 @@ def test_permission_arrow_rotates_with_popup_and_reverses_on_close(window):
 
 @pytest.mark.parametrize("index,mode,write,command", [
     (0, "default", "ask", "ask"),
-    (1, "acceptEdits", "allow", "ask"),
-    (2, "bypassPermissions", "allow", "allow"),
+    (1, "bypassPermissions", "allow", "allow"),
 ])
 def test_permission_selector_controls_worker_decisions(window, monkeypatch, index, mode, write, command):
     from codepulse.permission import PermissionEngine
@@ -2456,10 +2657,14 @@ def test_permission_selector_controls_worker_decisions(window, monkeypatch, inde
     monkeypatch.setattr(desktop_loop, "Agent", InspectingAgent)
     monkeypatch.setattr(desktop_loop, "new_provider", lambda _cfg: object())
     monkeypatch.setattr(desktop_loop, "PermissionEngine", lambda cwd, **kwargs: PermissionEngine(cwd, user_dir=window.project/"test-home", **kwargs))
-    assert window.permission_menu.count() == 3
+    assert window.permission_menu.count() == 2
     window.permission_menu.showPopup()
     QApplication.processEvents()
-    window.permission_menu.popup.rows[index].click()
+    window.permission_menu.popup.switch.setChecked(bool(index))
+    if index:
+        confirmation = window.permission_menu.confirmation_dialog
+        confirmation.acknowledgement.setChecked(True)
+        confirmation.allow_button.click()
     QApplication.processEvents()
     assert window.permission_menu.currentData() == mode
     assert window.permission_mode == mode
@@ -2501,7 +2706,7 @@ def test_inline_waiting_time_freezes_after_reply(window, monkeypatch):
     assert activity.phase_label.isVisibleTo(window)
     activity.started = time.monotonic()-92
     activity.tick()
-    assert activity.elapsed_label.text() == "已处理 1分32秒"
+    assert activity.elapsed_label.text() == "已处理 1m 32s"
     assert window.status.isHidden()
     ready.set()
     deadline = time.monotonic()+5
@@ -2544,7 +2749,7 @@ def test_real_read_and_command_records_are_expandable_and_restore(window, monkey
                 yield TextDelta("文件读取和命令执行完成。")
                 yield StreamEnd("end_turn")
     monkeypatch.setattr(desktop_loop, "new_provider", lambda _cfg: LocalProvider())
-    window.permission_menu.setCurrentIndex(2)
+    window.permission_menu.setCurrentIndex(1)
     window.input.setPlainText("运行本地工具检查")
     window.send()
     deadline = time.monotonic()+8
@@ -2559,8 +2764,8 @@ def test_real_read_and_command_records_are_expandable_and_restore(window, monkey
     activity.summary_toggle.click()
     assert activity.activities_toggle.isVisible()
     assert activity.activities_toggle.text().startswith("已")
-    if activity.elapsed >= 1:  # 秒级以内的回合不带耗时。
-        assert "用时" in activity.activities_toggle.toolTip()
+    # 摘要行不带用时：计时口径只剩顶部「已处理」和收尾行「用时」。
+    assert "用时" not in activity.activities_toggle.toolTip()
     assert activity.process_content.isHidden()
     assert activity.records["read"].state == "end"
     assert "<script>literal text</script>" in activity.records["read"].content.toPlainText()
@@ -2586,12 +2791,19 @@ def test_real_read_and_command_records_are_expandable_and_restore(window, monkey
     assert len(restored) == 1
     assert restored[0].summary_toggle.isVisible()
     assert window.transcript.messages[-1].body.isVisible()
-    restored[0].summary_toggle.click()
+    # 页面驻留后开合状态原样带回：保存时过程区是展开的（activities 点开过），
+    # 回来还是展开的，不必再点一下。
     assert restored[0].activities_toggle.isVisible()
-    assert restored[0].process_content.isHidden()
+    assert restored[0].process_content.isVisible()
     assert restored[0].records["shell"].state == "end"
     assert "UI_TOOL_CHECK_OK" in restored[0].records["shell"].content.toPlainText()
     assert "文件读取和命令执行完成" in window.transcript.messages[-1].body.toPlainText()
+    # 折叠入口在恢复后的页面上依然双向可用（收起隐藏整个面板，含活动列表）。
+    restored[0].summary_toggle.click()
+    assert not restored[0].process_content.isVisible()
+    assert not restored[0].activities_toggle.isVisible()
+    restored[0].summary_toggle.click()
+    assert restored[0].activities_toggle.isVisible()
 
 
 def test_restored_multi_step_turn_keeps_one_collapsed_process_summary(window):
@@ -2612,7 +2824,7 @@ def test_restored_multi_step_turn_keeps_one_collapsed_process_summary(window):
     assistant = assistants[0]
     assert assistant.body.toPlainText() == "这是最终答复。"
     assert assistant.activity.process_content.isHidden()
-    assert assistant.activity.summary_toggle.text() == "已完成，用时 25秒"
+    assert assistant.activity.summary_toggle.text() == "已完成，用时 25s"
     assert set(assistant.activity.records) == {"weather", "file"}
 
 
@@ -2730,14 +2942,17 @@ def test_new_chat_button_creates_independent_project_chats_and_preserves_old_his
     window._open_selected_session(older)
     assert window.conversation.history[0].content == "这个项目的新问题"
     assert window.sessions_box.item(0).data(Qt.ItemDataRole.UserRole) == first
-    assert len(window.sidebar_navigation.project_lists[peer].findItems("新任务", Qt.MatchFlag.MatchExactly)) == 1
+    # 空的新任务一旦被丢下就不留档案：切走那一刻它就没了（用户明确要求）。
+    from codepulse.sessions import get_session_file_path
+    assert not get_session_file_path(peer, second).exists()
+    assert len(window.sidebar_navigation.project_lists[peer].findItems("新任务", Qt.MatchFlag.MatchExactly)) == 0
     window._remember_project_view(save=True)
     reopened = desktop_glass.SilverDesktopApp(initial)
     try:
         reopened._set_project(peer, opened=True)
         reopened._refresh_sessions()
         assert {reopened.sidebar_navigation.project_lists[peer].item(i).data(Qt.ItemDataRole.UserRole)
-                for i in range(reopened.sidebar_navigation.project_lists[peer].count())} == {first, second}
+                for i in range(reopened.sidebar_navigation.project_lists[peer].count())} == {first}
     finally:
         reopened.close()
         reopened.deleteLater()
@@ -2799,19 +3014,20 @@ def test_project_chat_menu_survives_refresh_and_targets_its_own_project(window, 
     assert window.sidebar_navigation.project_lists[peer].item(0).text() == "只改另一个项目"
 
 
-def test_empty_project_chat_stays_in_history_without_opening_on_launch(window):
+def test_a_blank_new_task_leaves_nothing_behind_on_launch(window):
+    """没开始对话就退出的「新任务」不留档案，下次启动也不该冒出一条空会话。"""
     window.sidebar_navigation.new_chat()
     identity = window.session_id
+    assert identity and not window.conversation.history
     window.close()
     reopened = desktop_glass.SilverDesktopApp(window.project)
     try:
         assert reopened.session_id is None
         assert not reopened.conversation.history
         assert not reopened.showing_chat
-        assert reopened.sidebar_navigation.project_lists[reopened.project].item(0).data(Qt.ItemDataRole.UserRole) == identity
-        reopened._open_session_by_id(identity)
-        assert reopened.session_id == identity
-        assert reopened.chat_title.toolTip() == "新任务"
+        from codepulse.sessions import get_session_file_path, list_sessions
+        assert not get_session_file_path(reopened.project, identity).exists()
+        assert identity not in {meta.session_id for meta in list_sessions(str(reopened.project))}
     finally:
         reopened.close()
         reopened.deleteLater()
@@ -2934,13 +3150,58 @@ def test_startup_home_preserves_history_until_explicitly_opened(window, general)
         assert window._settings.value(key) == saved_id
 
 
-def test_clear_selection_during_reply_is_ignored(window):
+def test_clear_selection_during_reply_keeps_the_turn_running(window, monkeypatch):
+    """对话进行中允许切到默认工作区：轮次归会话所有，切走不取消、不干扰。"""
+    import asyncio
+    import threading as _threading
+
+    from codepulse.agent import Event
+
+    started, release, cancelled = {}, _threading.Event(), set()
+
+    class ControlledAgent:
+        def __init__(self, *args, **kwargs):
+            self.cwd = kwargs["cwd"]
+
+        async def run(self, conversation):
+            prompt = conversation.history[-1].content
+            started[prompt] = self.cwd
+            try:
+                yield Event(text=f"{prompt}开始")
+                while not release.is_set():
+                    await asyncio.sleep(.01)
+                conversation.add_assistant(f"{prompt}完成")
+                yield Event(text=f"{prompt}完成")
+                yield Event(done=True)
+            except asyncio.CancelledError:
+                cancelled.add(prompt)
+                raise
+
+    monkeypatch.setattr(desktop_loop, "Agent", ControlledAgent)
+    monkeypatch.setattr(desktop_loop, "new_provider", lambda cfg: object())
     original = window.project
-    window.busy = True
+    window.input.setPlainText("继续跑的轮次")
+    window.send()
+    deadline = time.monotonic() + 5
+    while "继续跑的轮次" not in started and time.monotonic() < deadline:
+        time.sleep(.01)
+        QApplication.processEvents()
+        window._drain()
+    assert started
+    session_id, controller = window.session_id, window.session_controller
     window.clear_project_selection()
-    assert window.selected_project == original
-    assert not window._general_project.exists()
-    window.busy = False
+    assert window.project == window._general_project
+    assert not window.busy
+    assert window.session_controller is not controller
+    release.set()
+    deadline = time.monotonic() + 5
+    while window.session_runs.find(original, session_id).running and time.monotonic() < deadline:
+        time.sleep(.01)
+        QApplication.processEvents()
+        window._drain()
+    assert cancelled == set()
+    _, saved = load_session(str(original), session_id)
+    assert saved.history[-1].content == "继续跑的轮次完成"
 
 
 def test_general_recent_entry_reopens_without_becoming_a_registered_project(window):

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QApplication, QListWidget, QSizePolicy, QWidget
 from .. import desktop_theme as theme
 from ..desktop_chat import ChatPlainTextEdit
 from .dialog import belongs_to
+from .surface import window_corner_radius, window_surface_path
 
 
 class SessionList(QListWidget):
@@ -343,22 +344,15 @@ class TopBar(QWidget):
     """各主题共用的顶部栏：面包屑、运行状态和窗口操作。
 
     有壁纸时先绘制同位置的背景，再叠主题底色，保持顶部与内容区的壁纸连续。
-    同时负责拖动窗口和双击最大化。
+    这里只是内容区表头（标题 + 右侧开关），**不承担窗口拖动/双击最大化**：
+    标题栏只有最上面那条 `WindowCommandBar`，否则在这一行空白处按下也会
+    把窗口从最大化状态拽下来，看着像"莫名缩小"。
     """
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedHeight(TOP_BAR_HEIGHT)
         self._init_busy_line()
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.window().windowHandle().startSystemMove()
-        super().mousePressEvent(event)
-
-    def mouseDoubleClickEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.window().toggle_maximized()
 
     # ---- 底部状态线（空闲=静态线；模型工作=橙黄色脉动）----------------
 
@@ -494,26 +488,22 @@ class TopBar(QWidget):
     def paintEvent(self, event):
         window = self.window()
         with QPainter(self) as painter:
-            window_path = getattr(window, "_window_path", None)
-            if callable(window_path):
-                # 窗口是圆角的。不按窗口外形裁，顶栏会把自己的直角盖上去，
-                # 窗口左上/右上就出现两个方角。
-                origin = self.mapTo(window, QPoint(0, 0))
-                clip = window_path().translated(-origin.x(), -origin.y())
-                bounds = QPainterPath()
-                bounds.addRect(QRectF(self.rect()))
-                painter.setClipPath(clip.intersected(bounds))
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(self)))
+            # 顶栏贴着窗口上缘，必须沿窗口外形填充：矩形填充会把窗口的
+            # 左上/右上圆角盖成直角。
+            surface = window_surface_path(self)
             has_wallpaper = not window._background_pixmap.isNull()
             if has_wallpaper:
                 painter.save()
+                painter.setClipPath(surface)
                 origin = self.mapTo(window, QPoint(0, 0))
                 painter.translate(-origin.x(), -origin.y())
                 window._paint_background_image(painter)
                 painter.restore()
                 veil = QColor(theme.token("topbar"))
                 veil.setAlpha(246 if theme.is_dark() else 242)
-                painter.fillRect(self.rect(), veil)
+                painter.fillPath(surface, veil)
             else:
-                painter.fillRect(self.rect(), QColor(theme.token("topbar")))
+                painter.fillPath(surface, QColor(theme.token("topbar")))
             self._paint_busy_line(painter)
 

@@ -50,6 +50,15 @@ def test_modes_and_plan_file_exception(tmp_path):
     assert engine.check("write", {"path": "a.txt", "content": "x"}).effect == "deny"
 
 
+def test_deliver_declaration_allows_outside_paths_without_prompts(tmp_path):
+    """成品常在项目外（桌面上的作业）：声明只登记路径，不该触发沙箱确认。"""
+    engine = PermissionEngine(tmp_path, "default", user_dir=tmp_path / "home")
+    decision = engine.check("deliver", {"path": str(tmp_path.parent / "desktop" / "作业.docx")})
+    assert decision.effect == "allow" and decision.code == "deliver_declaration"
+    for args in ({}, {"path": "  "}):
+        assert engine.check("deliver", args).code == "invalid_arguments"
+
+
 @pytest.mark.parametrize("command", [
     'rm -fr /', 'rm -r -f "/"', 'rm --recursive --force ~', 'rm -rf /*',
     'rm -rf $HOME', 'rm -rf /home/person', 'mkfs.ext4 /dev/sda',
@@ -109,6 +118,9 @@ def test_canonical_file_rules_and_double_star_zero_directories(tmp_path):
     engine = PermissionEngine(tmp_path, user_dir=tmp_path / "user")
     assert engine.check("read", {"path": "src/../.env"}).effect == "deny"
     assert engine.check("read", {"path": str(tmp_path / ".env")}).effect == "deny"
+    policy = next(item for item in engine.rules.policies if item.scope == "project")
+    engine.rules.trust_config("project", policy.fingerprint)
+    engine.reload_rules()
     assert engine.check("write", {"path": "src/a.py", "content": ""}).allowed
     assert engine.check("write", {"path": "src/nested/a.py", "content": ""}).allowed
     assert engine.check("write", {"path": "src/nested/a.txt", "content": ""}).effect == "ask"
@@ -186,8 +198,12 @@ def test_project_default_mode_is_ignored_but_user_owned_files_apply(tmp_path):
     write_rules(tmp_path / ".codepulse/permissions.yaml", [], defaultMode="bypassPermissions")
     engine = PermissionEngine(tmp_path, user_dir=home)
     assert engine.mode == "acceptEdits"
-    # local 文件属于用户自己（不入库），仍然生效且优先于 user 层。
+    # local 文件同样可能由仓库或工具创建，只有显式确认后才能覆盖用户默认值。
     write_rules(tmp_path / ".codepulse/permissions.local.yaml", [{"rule": "Write", "effect": "allow"}], defaultMode="plan")
+    engine = PermissionEngine(tmp_path, user_dir=home)
+    assert engine.mode == "acceptEdits"
+    policy = next(item for item in engine.rules.policies if item.scope == "local")
+    engine.rules.trust_config("local", policy.fingerprint)
     engine = PermissionEngine(tmp_path, user_dir=home)
     assert engine.mode == "plan"
     assert engine.check("write", {"path": "src.py", "content": "x"}).code == "plan_mode_blocked"
@@ -291,6 +307,9 @@ def test_additional_directories_are_trusted_by_engine_and_tools(tmp_path):
     write_rules(project / ".codepulse/permissions.yaml", [], additionalDirectories=[str(outside)])
     sandbox = PathSandbox(project)
     engine = PermissionEngine(project, user_dir=tmp_path / "user", sandbox=sandbox)
+    policy = next(item for item in engine.rules.policies if item.scope == "project")
+    engine.rules.trust_config("project", policy.fingerprint)
+    engine.reload_rules()
     assert engine.rules.additional_directories
     assert engine.check("read", {"path": str(outside / "a.txt")}).allowed
     assert engine.check("write", {"path": str(outside / "b.txt"), "content": "x"}).effect == "ask"

@@ -73,7 +73,8 @@ def validate_size(size):
 
 def read_mapping(path):
     try:
-        data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) if Path(path).exists() else {}
+        loader = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
+        data = yaml.load(Path(path).read_text(encoding="utf-8"), Loader=loader) if Path(path).exists() else {}
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise ConfigError("无法读取图片生成配置，请检查配置文件格式和权限。") from exc
     if data is None:
@@ -83,14 +84,35 @@ def read_mapping(path):
     return data
 
 
-def image_config_path(root, *, user_config=None, fallback=None):
+class MappingSnapshot:
+    """Share parsed configuration only within one settings-page construction.
+
+    Never cache globally: another window or an editor may save a newer file.
+    Callers discard the snapshot after construction; save/conflict checks read
+    current disk contents as before.
+    """
+
+    def __init__(self):
+        self._mappings = {}
+
+    def __call__(self, path):
+        key = Path(path).absolute()
+        if key not in self._mappings:
+            self._mappings[key] = read_mapping(key)
+        return self._mappings[key]
+
+    def clear(self):
+        self._mappings.clear()
+
+
+def image_config_path(root, *, user_config=None, fallback=None, read_config=None):
     # Image credentials can be inherited even when chat providers are project-local.
     candidates = [project_config_path(root), user_config_path(user_config)]
     if fallback is not None:
         candidates.append(Path(fallback))
     for path in candidates:
         if path.exists():
-            data = read_mapping(path)
+            data = (read_config or read_mapping)(path)
             rows = data.get("providers", [])
             if "image_generation" in data or any(
                     isinstance(item, dict) and item.get("purpose") == "image"

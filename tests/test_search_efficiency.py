@@ -138,7 +138,8 @@ def test_worker_reused_across_asyncio_loops_and_results_match_python_regex(tmp_p
     path = tmp_path / '中文.txt'
     path.write_text('hello\n你好123\nhello again', encoding='utf-8')
     args = {'path': str(path), 'pattern': r'(?<=你好)\d+'}
-    expected = search.grep_sync(args)
+    # 与 Grep 工具一致地带上 base，结果路径口径（相对 cwd）才能对齐比较
+    expected = search.grep_sync({**args, 'base': str(tmp_path)})
     first = asyncio.run(search.Grep(tmp_path).execute(args))
     process = pool.workers[0].process
     second = asyncio.run(search.Grep(tmp_path).execute(args))

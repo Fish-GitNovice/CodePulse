@@ -32,7 +32,10 @@ def test_native_rounding_tracks_maximize_fullscreen_and_restore(monkeypatch, dwm
     monkeypatch.setattr(surface, 'ctypes', fake_ctypes)
     monkeypatch.setattr(surface, 'sys', SimpleNamespace(platform='win32'))
     state = {'maximized': False, 'fullscreen': False}
+    # 尺寸取自 Qt 的几何（不用 GetWindowRect：缩放时它慢一帧，圆角会落到可见区
+    # 之外）。800×500 逻辑 × dpr 2 = 1600×1000 物理，与窗口矩形一致。
     widget = SimpleNamespace(winId=lambda: 123, devicePixelRatio=lambda: 2,
+                             width=lambda: 800, height=lambda: 500,
                              isMaximized=lambda: state['maximized'], isFullScreen=lambda: state['fullscreen'])
     for maximized, fullscreen in ((False, False), (True, False), (False, False), (False, True), (False, False)):
         state.update(maximized=maximized, fullscreen=fullscreen)
@@ -41,7 +44,11 @@ def test_native_rounding_tracks_maximize_fullscreen_and_restore(monkeypatch, dwm
         surface.clip_native_glass(widget, 8)
         assert user.SetWindowRgn.call_count == calls
     assert regions == [42, None, 42, None, 42]
-    assert preferences == ([2, 1, 2, 1, 2] if dwm_available else [])
+    # 圆角一律由窗口自己画，系统那边永远 DONOTROUND——让 Windows 自己圆角会按它的
+    # 8px 半径重切，比我们画的半径小一圈。
+    assert preferences == ([1, 1, 1, 1, 1] if dwm_available else [])
     assert gdi.CreateRoundRectRgn.call_count == 3
-    gdi.CreateRoundRectRgn.assert_called_with(0, 0, 1601, 1001, 32, 32)
+    # 区域半径只取绘制半径的六成，永远落在画出来的曲线外面，不碰抗锯齿边。
+    expected_diameter = round(8*2*2*surface.REGION_CORNER_SCALE)
+    gdi.CreateRoundRectRgn.assert_called_with(0, 0, 1601, 1001, expected_diameter, expected_diameter)
     gdi.DeleteObject.assert_not_called()

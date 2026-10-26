@@ -68,9 +68,19 @@ def deduplicate_results(messages: list[Message]) -> list[Message]:
     return result
 
 
-def _preview_head(content: str) -> str:
-    lines = "\n".join(content.splitlines()[:PREVIEW_LINE_LIMIT])
-    return lines.encode("utf-8")[:PREVIEW_BYTE_LIMIT].decode("utf-8", errors="ignore")
+def _preview_head_tail(content: str) -> str:
+    """Bound both ends of logs: the final status often follows the noisy body."""
+    lines = content.splitlines()
+    if len(content.encode('utf-8')) <= PREVIEW_BYTE_LIMIT and len(lines) <= PREVIEW_LINE_LIMIT:
+        return content
+    separator = '\n[…中间内容已省略，完整原文见归档…]\n'
+    budget = PREVIEW_BYTE_LIMIT - len(separator.encode('utf-8'))
+    head_budget = budget // 2
+    head_lines = PREVIEW_LINE_LIMIT // 2
+    tail_lines = PREVIEW_LINE_LIMIT - head_lines - 1  # Reserve the omission line.
+    head = '\n'.join(lines[:head_lines]).encode('utf-8')[:head_budget]
+    tail = '\n'.join(lines[-tail_lines:]).encode('utf-8')[-(budget - head_budget):]
+    return head.decode('utf-8', errors='ignore') + separator + tail.decode('utf-8', errors='ignore')
 
 
 def _result_path(directory: Path, tool_use_id: str) -> Path:
@@ -89,10 +99,10 @@ def _spill(content: str, tool_use_id: str, runtime: SessionRuntime) -> str | Non
             # A resumed process must not point a new preview at different bytes.
             if path.read_bytes() != content.encode("utf-8"):
                 return None
-        preview = _preview_head(content)
+        preview = _preview_head_tail(content)
         return (
             f"<persisted-output>\n原始内容：{len(content.encode('utf-8'))} 字节。\n"
-            f"完整内容已保存到：{path}\n\n预览（最多前 {PREVIEW_LINE_LIMIT} 行 / {PREVIEW_BYTE_LIMIT} 字节）：\n"
+            f"完整内容已保存到：{path}\n\n首尾预览（正文最多 {PREVIEW_LINE_LIMIT} 行 / {PREVIEW_BYTE_LIMIT} 字节）：\n"
             f"{preview}\n\n如需完整内容，请使用 read 读取该路径。\n</persisted-output>"
         )
     except OSError:

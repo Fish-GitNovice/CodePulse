@@ -51,8 +51,9 @@ def test_completion_click_only_toggles_process_and_keeps_reply_visible(row, app)
     activity = row.activity
     assert activity.summary_toggle.isVisible()
     assert row.body.isVisible() and row.footer_slot.isVisible()
-    assert activity.summary_toggle.text() == '已完成，用时 8秒'
-    assert '用时 8秒' in activity.activities_toggle.toolTip()
+    assert activity.summary_toggle.text() == '已完成，用时 8s'
+    # 摘要行 tooltip 只有一句活动摘要；用时只出现在收尾行上。
+    assert activity.activities_toggle.toolTip() == activity.activities_toggle.text()
     assert activity.process_content.isHidden()
     activity.summary_toggle.click()
     assert [run['browser'].toPlainText() for run in activity._runs] == ['先检查 项目文件。', '然后运行检查。']

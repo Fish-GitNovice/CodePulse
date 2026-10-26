@@ -11,7 +11,9 @@ from codepulse.tool import new_default_registry
 class FakeProvider:
     name = 'test'
     model = 'test'
-    context_window = 10000
+    # Leave room for the full built-in tool schemas plus an image result.
+    # Context-budget behavior has dedicated small-window tests.
+    context_window = 20000
 
     def __init__(self, scripts):
         self.scripts = scripts
@@ -68,7 +70,10 @@ def test_real_tool_round_with_multiple_calls_and_thinking(tmp_path):
         [TextDelta('The file contains actual'), StreamEnd()],
     ])
     assert (tmp_path / 'a.txt').read_text(encoding='utf-8') == 'actual'
-    assert len(provider.requests) == 2 and len(provider.requests[0][1]) == 17
+    assert len(provider.requests) == 2
+    tool_names = [tool['name'] for tool in provider.requests[0][1]]
+    assert {'read', 'write', 'verify_task', 'task_executions', 'continue_task'} <= set(tool_names)
+    assert len(tool_names) == len(set(tool_names))
     messages = provider.requests[1][0]
     assert messages[1].thinking_blocks[0].signature == 'sig'
     assert [r.tool_use_id for r in messages[2].tool_results] == ['a', 'b']

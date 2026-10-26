@@ -39,12 +39,14 @@ def stylesheet(p):
     sheet = """
     QWidget { background: transparent; color: @text;
         font-family: __FONT_STACK_CSS__; font-size:14px; font-weight:400; }
-    QWidget#settingsPage, QWidget#settingsScrollCanvas { background:@shell; }
+    QWidget#settingsPage, QWidget#settingsScrollCanvas { background: transparent; }
     QWidget[settingsTypography="true"] {
         font-family: __FONT_STACK_CSS__;
         font-size: 14px; font-weight: 400;
     }
-    QFrame#settingsShell { background: @shell; border: none; border-radius: 0; }
+    /* 底色由 SettingsPage.paintEvent 沿窗口外形填充：设置页铺满阅读区，
+       底边就是窗口底边，样式表的矩形底色会把下方两个圆角盖成直角。 */
+    QFrame#settingsShell { background: transparent; border: none; border-radius: 0; }
     QWidget#settingsNavigation {
         background: @nav; border-right: 1px solid @border;
         border-top-left-radius: 10px; border-bottom-left-radius: 10px;
@@ -116,7 +118,7 @@ def stylesheet(p):
         border-radius: 6px; padding: 7px 10px; font-size:12px;
     }
     QLineEdit#settingsSearch:focus { background: @panel; }
-    QWidget#settingsTabStrip { background: @shell; border-right: 1px solid @soft; }
+    QWidget#settingsTabStrip { background: transparent; border-right: 1px solid @soft; }
     QListWidget#settingsCategories { border: none; background: transparent; outline: none; padding: 0; }
     QListWidget#settingsCategories::item {
         padding: 7px 12px; margin: 2px 0; border: 1px solid transparent;

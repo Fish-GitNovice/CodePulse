@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 from pathlib import Path
 from ..sessions import current_client
 
@@ -18,7 +19,9 @@ class ProjectBackend:
         self.catalog = load_catalog(project)
         self.tasks = Manager(storage_dir=Path(project) / '.codepulse' / 'tasks' / current_client())
         self.teams = TeamManager(project)
-        self.host = None
+        # Concurrent conversations in one project share tools/connections, but
+        # children inherit only the parent turn's provider and permissions.
+        self._host = ContextVar(f"subagent_host_{id(self)}", default=None)
         self._resources = []
         self.connections = ConnectionPool()
         self.agent_tool = AgentTool(self.catalog, self.tasks, lambda: self.host,
@@ -32,6 +35,14 @@ class ProjectBackend:
         self.team_tools = [cls(self.teams) for cls in (
             tools.TeamCreateTool, tools.TeamDeleteTool, tools.SpawnTeammateTool,
             tools.ListTeamsTool, tools.TaskCreateTool, tools.TaskUpdateTool)]
+
+    @property
+    def host(self):
+        return self._host.get()
+
+    @host.setter
+    def host(self, value):
+        self._host.set(value)
 
     async def close(self):
         self.tasks.cancel_all()

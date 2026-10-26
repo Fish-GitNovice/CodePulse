@@ -48,6 +48,7 @@ from .desktop_typography import FONT_FAMILY, FONT_STACK, load_user_fonts, text_f
 from .desktop_wallpaper import bounded_number, compose_background
 from .desktop_tooltip import configure_tooltips
 from .desktop_popup import PopupToggle, popup_open
+from .desktop_permissions import PERMISSION_CHOICES, PermissionSelector, desktop_permission_mode
 from .desktop_navigation import SidebarNavigation
 from .desktop_reference import ReferenceChrome
 from .desktop_workspace import FileWorkspace, WorkspaceSplitter
@@ -129,21 +130,6 @@ _ACTIVITY_EVENTS = frozenset({
     QEvent.Type.Resize,
 })
 CHAT_FONT = FONT_FAMILY
-# 权限档位的高亮色由 desktop_theme.accent() 提供：弹层里当前项的标题/说明/勾选，
-# 以及折叠态胶囊都用它。取色函数是为了让主题切换能生效——不能在导入期冻成常量。
-#
-# Permission keys are shared with the runtime and persisted preferences.
-PERMISSION_CHOICES = (
-    ("请求批准", "default", "写入文件、运行命令及受限工具按规则询问", "permission-request"),
-    ("帮我批准", "acceptEdits", "允许文件编辑；命令与受限工具仍按规则询问", "permission-approve"),
-    ("完全访问权限", "bypassPermissions", "可不受限制地访问互联网和你电脑上的任何文件", "permission-full"),
-)
-# 折叠态胶囊上的短名：图一中该档位显示的是「完全访问」而不是全称。
-PERMISSION_SHORT_TITLES = {
-    "default": "请求批准",
-    "acceptEdits": "帮我批准",
-    "bypassPermissions": "完全访问",
-}
 
 # 能力模式三档：控制各类任务的处理深度与篇幅。
 # data 值作为持久化键；description 是下拉展开时每档的说明；prompt 是注入系统提示词、
@@ -186,8 +172,8 @@ TEAM_POLL_SECONDS = 0.5
 # 停止队员是一次取消操作，不该让界面等太久。
 TEAM_STOP_TIMEOUT = 15.0
 # Share a centered reading lane, with breathing room in windowed layouts.
-COMPOSER_WIDTH = 850
-COMPOSER_STAGE_RATIO = .94
+COMPOSER_WIDTH = 900
+COMPOSER_STAGE_RATIO = .72
 COMPOSER_MIN_WIDTH = 420
 # 空会话的输入卡不再贴底：卡面中心放在舞台高度的这个比例处，
 # 与参考界面里"问候语 + 输入框"位于窗口中部的构图一致。
@@ -297,6 +283,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._busy = False
         self._cancel_requested = threading.Event()
         self.loop = self.task = self.agent = None
+        from .desktop_runs import DesktopRuns
+        self.session_runs = DesktopRuns(self)
         self.messages = events.EventQueue(lambda: self.session_controller.identity)
         self.conversation_view = DesktopConversationView(self, dialog_factory=GlassDialog,
             session_popup_factory=GlassSessionPopup, button_factory=button, label_factory=label)
@@ -327,6 +315,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._turn_outcome = ''
         self._last_error = ""
         self._stopped = False
+        # 运行中允许换模型，但只对下一轮生效：这里记下"运行时对象还没对齐"。
+        self._provider_sync_pending = False
+        self._turn_provider_config = None
         self._editing_message = None
         self._edit_draft = ""
         self._edit_attachments = None
@@ -348,6 +339,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._refresh_sessions()
         self._appearance_controller.attach(self)
         self._restore_preferences()
+        # 项目自带的权限配置若含放行规则/额外目录，必须让用户看到确认入口；
+        # 引擎本身已经默认停用这些规则（只保留 deny）。
+        QTimer.singleShot(0, lambda: self.permission_menu.review_pending(automatic=True))
         self._drain_timer = QTimer(self)
         self._drain_timer.timeout.connect(self._drain)
         self._drain_timer.start(40)
@@ -377,6 +371,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             if (self._settings.value("chat/project_unselected", False, type=bool)
                     or self.project_registry.is_removed(self.project)):
                 self.clear_project_selection()
+
+        from .desktop_config_watch import ModelConfigWatch
+        self._model_config_watch = ModelConfigWatch(self)
 
     def _build(self):
         outer = QVBoxLayout(self)
@@ -602,12 +599,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.add_button.setFixedHeight(34)
         self.add_button.setToolTip("添加附件")
         toolbar.addWidget(self.add_button)
-        self.permission_menu = GlassSelector("工具权限")
+        self.permission_menu = PermissionSelector()
         self.permission_menu.setProperty("composerFlat", True)
-        self.permission_menu.setProperty("hideArrow", True)
         self.permission_menu.setFont(text_font(15))
-        for title, mode, description, icon in PERMISSION_CHOICES:
-            self.permission_menu.addItem(title, mode, description, icon, PERMISSION_SHORT_TITLES[mode])
         self.permission_menu.currentIndexChanged.connect(self._permission_changed)
         toolbar.addWidget(self.permission_menu)
         self.plan_badge = label("计划模式", "badge")
@@ -689,7 +683,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self.acrylic_enabled = apply_acrylic(self)
+        # 不申请亚克力模糊：它是整块矩形铺的，不认逐像素 alpha，会把圆角外侧
+        # 那一小块透明区糊成桌面残影（四个角各脏一块）。纸面本来就不透明，
+        # 模糊没有露头的地方，只剩副作用。
+        self.acrylic_enabled = apply_acrylic(self, blur=False)
         self._sync_window_shape()
         self._refresh_topbar_icons()
         self._layout_stage()
@@ -750,20 +747,31 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             ring.hide_popup()
         super().resizeEvent(event)
         self._sync_window_shape()
+        # 原生窗口的尺寸可能比 Qt 的 resize 事件晚一拍才生效，区域再贴一次兜底。
+        QTimer.singleShot(0, self, self._sync_window_shape)
         if hasattr(self, "stage"):
             QTimer.singleShot(0, self, self._layout_stage)
 
     def changeEvent(self, event):
         super().changeEvent(event)
-        if event.type() == QEvent.Type.WindowStateChange:
+        kind = event.type()
+        if kind == QEvent.Type.WindowStateChange:
             self._sync_window_shape()
             self.update()
-        elif event.type() == QEvent.Type.WindowActivate and hasattr(self, "greeting"):
+        elif kind in (QEvent.Type.ScreenChangeInternal, QEvent.Type.DevicePixelRatioChange):
+            # 拖到缩放比不同的屏幕上：圆角的物理像素直径变了，原生区域要重贴，
+            # 否则新屏上四个角会比窗口自己画的曲线更尖或更方。
+            self._sync_window_shape()
+            self.update()
+        elif kind == QEvent.Type.WindowActivate and hasattr(self, "greeting"):
             # 窗口在后台放了几小时再切回来时，问候语也要跟着当前时间走。
             self._sync_greeting()
 
     def _window_corner_radius(self):
-        return 0 if self.isMaximized() or self.isFullScreen() else WINDOW_RADIUS
+        if self.isMaximized() or self.isFullScreen():
+            return 0
+        # 圆角不能超过短边的一半，否则窗口被压到极小时曲线会自我交叉。
+        return min(WINDOW_RADIUS, self.width()//2, self.height()//2)
 
     def _window_path(self):
         path = QPainterPath()
@@ -774,7 +782,26 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         return path
 
     def _sync_window_shape(self, radius=WINDOW_RADIUS):
-        clip_native_glass(self, radius if self._window_corner_radius() else 0)
+        # 不设 GDI 区域：区域是 1 位掩码，会把窗口自己画的抗锯齿圆角整列切成
+        # 阶梯（用户放大截图报的就是这个）。窗口有逐像素 alpha，外形交给
+        # `_window_path()` 画，四个角才是真正光滑的圆弧。
+        clip_native_glass(self, radius if self._window_corner_radius() else 0,
+                          native_border=False, region=False)
+
+    def _invalidate_compose_chain(self):
+        """把 composer 的三层 sizeHint 缓存全部作废。
+
+        只 invalidate 外层 `compose_layout` 不够：它缓存的是 `composer.sizeHint()`，
+        而 QWidget 的 sizeHint 又缓存自内层布局——附件条显隐、输入框增矮之后
+        内层与控件两级缓存都不自动失效，同步读 `compose_layout.sizeHint()` 就会
+        拿到旧高度，`_layout_stage` 把旧几何钉死、再也没人补排（实测移除附件后
+        输入卡停在 142 不回 110）。三层一起失效后，同步读到的就是新值。
+        """
+        layout = self.composer.layout()
+        if layout is not None:
+            layout.invalidate()
+        self.composer.updateGeometry()
+        self.compose_layout.invalidate()
 
     def _schedule_compose_relayout(self):
         """输入框长高/缩矮后重排 composer，让 dialog 区跟着让位。
@@ -788,9 +815,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             return
         navigation = getattr(self, "sidebar_navigation", None)
         if navigation is not None:
-            self.composer.layout().invalidate()
-            self.composer.updateGeometry()
-            self.compose_layout.invalidate()
+            self._invalidate_compose_chain()
         self._compose_relayout.start()
 
     def _refresh_topbar_icons(self):
@@ -964,13 +989,21 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 拿导航对象供本方法末尾的 fit_projects() 使用。
         navigation = getattr(self, "sidebar_navigation", None)
         # 输入框随聊天区域缩放，两侧保留相等留白。
-        # 宽屏封顶 850px；窄屏先保证工具栏空间，再按实际可用宽度收窄。
+        # 在原有 80% 比例与 1000px 上限上统一缩短 10%，
+        # 保留两侧相等的留白，避免最大化时输入框横跨整个页面。
+        # 窄列仍优先保证工具栏。
         scrollbar_width = self.transcript.verticalScrollBar().sizeHint().width()
         scroll_space = scrollbar_width+self.transcript.SCROLL_GAP
         # 两侧留出相同空隙，右侧空隙还需容纳对话滚动条。
         max_width = max(1, self.stage.width()-2*(8+scroll_space))
         width = min(COMPOSER_WIDTH, max_width,
                     max(COMPOSER_MIN_WIDTH, round(self.stage.width()*COMPOSER_STAGE_RATIO)))
+        reading_width = width
+        reading_left = max(0, round((self.stage.width()-reading_width)/2))
+        if (self.navigation_sidebar.isVisible()
+                and workspace is not None and workspace.isVisible()):
+            # 三栏打开时，输入框向两侧各扩出原留白的一半，消息列保持原宽。
+            width = min(max(1, self.stage.width()-16), round((self.stage.width()+width)/2))
         self.plan_badge.setVisible(self.plan_mode)
         visible_controls = [self.toolbar.itemAt(index).widget() for index in range(self.toolbar.count())]
         visible_controls = [widget for widget in visible_controls if widget is not None and not widget.isHidden()]
@@ -984,15 +1017,17 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         permission_width = max(36, min(self.permission_menu.sizeHint().width(), available-85))
         self.permission_menu.setMaximumWidth(permission_width)
         self.provider_menu.setMaximumWidth(max(52, min(320, available-permission_width)))
+        # 读 sizeHint 前先作废三层缓存：附件条显隐/输入框增矮发生在任何路径上
+        # （含定时器回调）都可能带着陈旧缓存进来，不失效就会把旧几何钉死。
+        self._invalidate_compose_chain()
         height = self.compose_layout.sizeHint().height()
         # 输入卡片**严格水平居中**：左右两侧空白宽度必须相等。
         # 曾经的写法是按主区域宽度的固定比例取 x（`round(width*.16)`），那是照着
         # 745px 宽的参考窗口调的——宽度一变，左右间隙就不再相等（1440 偏左 14px、
         # 1100 偏右 28px），用户直接截图报过。这里改成用剩余空间除以二，
         # 与窗口宽度、窄屏回退、内容动态变化都无关。
-        # 右侧那一栏对滚动条的预留（`scroll_space`）已经通过 `max_width` 收进
-        # 卡片宽度里，所以横向只需对"stage 宽度减去卡片宽度"二分即可，
-        # 不能再额外扣，否则又会偏左。
+        # 横向只需对最终卡片宽度之外的剩余空间二分，不能额外扣滚动条槽位，
+        # 否则会偏左。
         x = max(0, round((self.stage.width()-width)/2))
         bottom_margin = 12
         empty = not self.showing_chat
@@ -1018,12 +1053,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 picker.setGeometry(x + 12,
                                    max(0, y - picker.height() - 4),
                                    picker_width, picker.height())
-        # Keep the reading column aligned with the centered composer at every DPI.
+        # Keep the reading column centered at every DPI. In three-pane mode
+        # only the composer extends into half of the original side margins.
         # The scroll area reaches the stage's right edge so its scrollbar sits
         # against the window edge like the reference; viewport margins keep the
         # messages themselves inside the centered reading column.
-        reading_width = width
-        reading_left = x
         transcript_width = max(1, self.stage.width())
         previous = self.transcript.geometry()
         # Finish the fade at the input area's upper edge, without an empty gap.
@@ -1052,6 +1086,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             reference.sync()
         if navigation:
             navigation.fit_projects()
+        approvals = getattr(self, '_approvals', None)
+        if approvals is not None:
+            approvals.relayout()
 
     def _set_chat_mode(self, active):
         # A prompt gate or background continuation can start while settings is
@@ -1104,6 +1141,23 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def busy(self) -> bool:
         """模型是否正在工作。"""
         return self._busy
+
+    def _execution_value(self, name):
+        runs = getattr(self, "session_runs", None)
+        run = runs.current() if runs is not None else None
+        return getattr(run.runner, name) if run is not None else getattr(self, "_idle_" + name, None)
+
+    def _set_execution_value(self, name, value):
+        runs = getattr(self, "session_runs", None)
+        run = runs.current() if runs is not None else None
+        setattr(run.runner, name, value) if run is not None else setattr(self, "_idle_" + name, value)
+
+    agent = property(lambda self: self._execution_value("agent"),
+                     lambda self, value: self._set_execution_value("agent", value))
+    task = property(lambda self: self._execution_value("task"),
+                    lambda self, value: self._set_execution_value("task", value))
+    loop = property(lambda self: self._execution_value("loop"),
+                    lambda self, value: self._set_execution_value("loop", value))
 
     @busy.setter
     def busy(self, value: bool) -> None:
@@ -1159,12 +1213,13 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             # fractional display scales, without an antialiased translucent seam.
             radius = self._window_corner_radius()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(radius))
-            painter.setClipPath(self._window_path())
+            shape = self._window_path()
             area = QRectF(self.rect())
             if not self._background_pixmap.isNull():
+                painter.setClipPath(shape)
                 self._paint_background_image(painter)
                 return
-            painter.fillRect(area, QColor(theme.token("page")))
+            painter.fillPath(shape, QColor(theme.token("page")))
             if radius:
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.setPen(theme.border_pen("border_strong"))
@@ -1603,14 +1658,22 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         return desktop_panels.resolve_window_tokens(providers[min(max(position, 0), len(providers) - 1)])
 
     def _provider_changed(self, index):
-        if not self.busy and 0 <= index < len(self.providers):
-            self.provider_index = index
-            self._sync_provider_runtime()
-            self._persist_preferences(provider_index=index)
+        if not 0 <= index < len(self.providers):
+            return
+        self.provider_index = index
+        self._persist_preferences(provider_index=index)
+        if self.busy:
+            # 本轮已经取走自己的模型配置快照（见 `_launch_turn`），所以运行中换
+            # 模型只对下一轮生效。弹层里的「推理等级」跟着新模型走是纯界面行为；
+            # skill 执行器和上下文窗口这些运行时对象留到本轮结束再对齐。
+            self._sync_reasoning_picker()
+            self._provider_sync_pending = True
+            self._set_status(f"已切换到 {getattr(self.providers[index], 'model', '')}，下一轮对话生效",
+                             timeout_ms=3200)
+            return
+        self._sync_provider_runtime()
 
     def _provider_activated(self, index):
-        if self.busy:
-            return
         self._settings.sync()
         if (0 <= index < len(self.providers)
                 and self._settings.value("preferences/provider_key", "") != model_key(self.providers[index])):
@@ -1620,41 +1683,64 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         from .reasoning import with_reasoning_level
         return with_reasoning_level(config, getattr(self.preferences, "reasoning_level", ""))
 
-    def _sync_reasoning_picker(self):
-        from .reasoning import REASONING_TITLES, effective_reasoning_level, reasoning_options
+    def _sync_reasoning_picker(self, close_popup=True):
+        from .reasoning import REASONING_TITLES, effective_reasoning_level, reasoning_options, reasoning_title
         selector = getattr(self, "reasoning_menu", None)
         if selector is None or not self.providers:
             return
-        if self.provider_menu.popup is not None:
+        if close_popup and self.provider_menu.popup is not None:
             self.provider_menu.popup.close()
         config = self.providers[min(max(self.provider_index, 0), len(self.providers)-1)]
         options = reasoning_options(config)
         requested = getattr(self.preferences, "reasoning_level", "")
         level = effective_reasoning_level(config, requested)
         disabled = getattr(config, 'thinking', None) is False
+        # 偏好里记的档位在当前模型上不存在（比如换到只支持 low/high 的 gpt-5.1
+        # 而偏好还是 max）：实际发送的会被静默降一档，必须在提示里讲清楚。
+        downgraded = bool(requested) and bool(options) and requested not in dict(options)
         with QSignalBlocker(selector):
             selector.clear()
             for key, _api_value in options:
-                selector.addItem(REASONING_TITLES[key], key)
+                selector.addItem(reasoning_title(config, key), key)
             if level:
                 selector.setCurrentIndex(next(i for i, item in enumerate(options) if item[0] == level))
             else:
                 selector._current = -1
-                selector.setText("已关闭" if disabled else "默认" if options else "不支持")
+                selector.setText("Off" if disabled else "Default" if options else "Not supported")
             selector.setEnabled(bool(options) and not disabled)
-            selector.setToolTip('思考已关闭，可在模型设置中重新开启。' if disabled else '选择推理等级')
+            if disabled:
+                tooltip = '思考已关闭，可在模型设置中重新开启。'
+            elif downgraded:
+                tooltip = (f"当前模型不支持「{REASONING_TITLES[requested]}」档，"
+                           f"实际按「{reasoning_title(config, level) or 'Default'}」发送。")
+            elif not options:
+                tooltip = '当前模型接口没有可用的推理等级控制。'
+            else:
+                tooltip = '选择推理等级'
+            selector.setToolTip(tooltip)
         self.provider_menu.refresh_summary()
 
     def _reasoning_changed(self, index):
-        if self.busy or index < 0:
+        if index < 0:
             return
         if getattr(self.providers[self.provider_index], 'thinking', None) is False:
             self._sync_reasoning_picker()
             return
-        self._persist_preferences(reasoning_level=self.reasoning_menu.itemData(index))
+        from .reasoning import reasoning_title
+        level = self.reasoning_menu.itemData(index)
+        # 偏好先落盘：本轮已经冻住自己的模型配置（见 `_launch_turn`），所以新档位
+        # 对正在跑的这轮无影响，但下一轮必须用上。之前 busy 时直接 return，
+        # 界面显示新档位、实际发送旧档位，用户以为改了其实没改。
+        self._persist_preferences(reasoning_level=level)
+        if self.busy:
+            self._provider_sync_pending = True
+            title = reasoning_title(self.providers[self.provider_index], level)
+            self._set_status(f"推理等级已切换为「{title}」，下一轮对话生效",
+                             timeout_ms=3200)
+            return
         self._sync_provider_runtime()
 
-    def _sync_provider_runtime(self) -> None:
+    def _sync_provider_runtime(self, close_popup=True) -> None:
         """把依赖"当前 provider"的运行时对象重新对齐。
 
         模型配置变了（换模型、或在设置里改了接入列表）之后，skill 执行器、
@@ -1666,11 +1752,13 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         executor = getattr(self, "skill_executor", None)
         if executor is not None:
             executor.config = self._effective_provider_config(self.providers[index])
-        self._sync_reasoning_picker()
+        self._sync_reasoning_picker(close_popup=close_popup)
         self.context_window = self._provider_window(index)
         ring = getattr(self, "context_ring", None)
         if ring is not None:
             ring.refresh()
+            if ring.popup.isVisible():
+                ring.show_popup()
 
     def _persist_provider_changes(self, builder) -> Path | None:
         """把设置窗「模型」页的草稿写回 config.yaml，并把新配置装回运行时。
@@ -1723,6 +1811,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._rebuild_provider_menu()
         self._sync_provider_runtime()
         page.mark_saved()
+        monitor = getattr(self, '_model_config_watch', None)
+        if monitor is not None:
+            monitor.reset()
         return path
 
     def _capability_changed(self, index):
@@ -1769,6 +1860,44 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _model_config_path(self):
         return (getattr(self, "_model_source_override", None)
                 or effective_config_path(self.project, user_config=self.user_config_path))
+
+    def _reload_model_config(self):
+        """Publish a valid external edit without replacing the conversation or drafts."""
+        from .config import config_version
+        path = self._model_config_path()
+        try:
+            loaded = load(path)
+        except (OSError, ConfigError, UnicodeError):
+            # YAML parser errors can contain source lines (including API keys).
+            self._set_status("模型配置更新失败，继续使用上次有效配置。请检查配置文件格式与字段。")
+            return
+        previous = self.providers[self.provider_index] if self.providers else None
+        preferred = self.preferences.provider_key
+        self.config = (replace(self.config, providers=loaded.providers, image_providers=loaded.image_providers)
+                       if getattr(self, "_model_source_override", None) else loaded)
+        self.providers = self.config.providers
+        self.provider_index = model_index(self.providers, self.preferences)
+        same_connection = False
+        if previous is not None and not any(model_key(item) == preferred for item in self.providers):
+            for index, item in enumerate(self.providers):
+                if item.name == previous.name:
+                    self.provider_index = index
+                    same_connection = preferred == model_key(previous)
+                    break
+        self.preferences.provider_index = self.provider_index
+        self._rebuild_provider_menu()
+        with QSignalBlocker(self.provider_menu):
+            self.provider_menu.setCurrentIndex(self.provider_index)
+        self._sync_provider_runtime()
+        if same_connection:
+            self._persist_preferences(provider_index=self.provider_index)
+        builder = getattr(self, '_settings_builder', None)
+        page = getattr(builder, '_models_page', None)
+        if page is not None and page._editor is None and not page.providers_changed():
+            # A save-conflict recovery may already have installed this exact
+            # revision. Avoid rebuilding its forms and clearing their feedback.
+            if page.config_path() != path or page.source_version() != config_version(path):
+                page.replace_from_disk(self.providers, self.provider_index, path)
 
     def _load_project_context(self, config=None):
         """（重新）加载与当前工作区绑定的配置与偏好。
@@ -1822,6 +1951,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.show_thinking = self.preferences.show_thinking
         self.capability_mode = self.preferences.capability_mode
         self._apply_pulse_speed()
+        monitor = getattr(self, '_model_config_watch', None)
+        if monitor is not None:
+            monitor.reset()
 
     def _rebuild_provider_menu(self):
         """按新的 provider 列表重建模型下拉框（切换工作区时调用）。"""
@@ -1848,6 +1980,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             controller.refresh()
             self.preferences = merge_appearance(self.preferences, controller.committed)
         preferences = self.preferences
+        preferences.permission_mode = desktop_permission_mode(preferences.permission_mode)
         preferences.provider_index = model_index(self.providers, preferences)
         # Restoring selectors must not trigger autosave with a partly restored
         # snapshot, especially while a theme is being previewed.
@@ -2061,6 +2194,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 这里；把空集当完整路径，等于每次关设置页都把所有消息重排一遍。
         full = fields is None or "theme" in fields
         fonts = full or bool(fields & {"chat_font_size", "chat_font_family"})
+        if fonts:
+            from .desktop_scaling import apply_font_size
+            apply_font_size(self, preferences.chat_font_size)
         # 容器部分（滚动条、边距）永远当场生效；逐条重排消息由 `live` 决定。
         self.transcript.apply_appearance(
             self._appearance_preferences, None if full else fields, live=live)
@@ -2071,7 +2207,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 拖动中的中间态若输入框不可见（设置页嵌在 main_stack 里就是这种情况），
         # 就不必为它重贴一次样式表——setStyleSheet 会触发整棵子树的样式重抛光。
         if fonts and not (live and not self.input.isVisible()):
-            font = text_font(preferences.chat_font_size, family=preferences.chat_font_family)
+            self.input.setProperty("codepulseAbsoluteTypography", True)
+            font = text_font(preferences.chat_font_size, family=preferences.chat_font_family, scaled=False)
             self.input.setFont(font)
             # 字号和白卡墨色必须同一条 setStyleSheet 路径（见 _apply_input_surface_style）。
             self._apply_input_surface_style(preferences.chat_font_size)
@@ -2244,6 +2381,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         return completion_candidates(self.command_registry, text)
 
     def _apply_permission_mode(self, mode):
+        mode = desktop_permission_mode(mode)
         if mode == "plan":
             if not self.plan_mode:
                 self._toggle_plan_mode()
@@ -2269,11 +2407,15 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.memory_manager = MemoryManager(self.project)
         self.instruction_text = load_instructions(self.project)
         self.hook_engine, self.pending_hook_rules = self._load_session_hooks()
-        if self.pending_hook_rules:
+        if self.pending_hook_rules and hasattr(self, "_status_timer"):
             names = "、".join(f"{rule.name}({rule.action.type})" for rule in self.pending_hook_rules)
             self._set_status(
                 f"项目带 {len(self.pending_hook_rules)} 条未确认的 hooks，已停用：{names}；"
                 "输入 /hooks 查看详情，/hooks allow <名称> 确认", timeout_ms=10000)
+        menu = getattr(self, "permission_menu", None)
+        if menu is not None:
+            # 换项目后重新检查，但不打断用户；每个项目只自动弹一次。
+            QTimer.singleShot(0, menu, lambda: menu.review_pending(automatic=True))
         self.session_controller.bind(self.project, self.conversation, hook_engine=self.hook_engine)
         # 新会话重新武装 SessionEnd：关闭窗口时它最多派发一次。
         self._session_ended = False
@@ -2522,6 +2664,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 pass
             setattr(self, attribute, None)
         await self._end_session_hooks()
+        await asyncio.gather(*(service.close() for service in getattr(self, '_automatic_memory_services', [])),
+                             return_exceptions=True)
         await asyncio.gather(*(backend.close() for backend in self._project_backends.values()), return_exceptions=True)
         asyncio.get_running_loop().stop()
 
@@ -2675,14 +2819,26 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._memory_command(arguments)
         elif name == "permission":
             requested = arguments.removeprefix("mode ").strip()
-            if requested in {"default", "acceptEdits", "plan", "bypassPermissions"}:
+            if requested in {"trust project", "trust local"}:
+                self.permission_menu.request_policy_review(requested.split()[1])
+            elif requested == "policies" or requested.startswith(("trust ", "revoke ")):
+                from .permission.review import policy_command
+                from .permission.rule import RuleSet
+                try:
+                    self._command_output(policy_command(RuleSet(self.project), requested))
+                    live = getattr(self, "live_permission", None)
+                    if live is not None:
+                        live.reload_rules()
+                except (OSError, ValueError) as exc:
+                    self._command_output(str(exc), True)
+            elif requested in {"default", "acceptEdits", "plan", "bypassPermissions"}:
                 self._apply_permission_mode(requested)
                 self._command_output(f"权限模式已切换为 {requested}。")
             elif requested == "reload":
                 self._command_output("已重新读取权限规则（每轮请求都会重新加载规则文件）。")
             else:
                 self._command_output(
-                    "用法：/permission [mode default|acceptEdits|plan|bypassPermissions | reload]", True
+                    "用法：/permission [mode default|acceptEdits|plan|bypassPermissions | reload | policies | trust project|local | revoke project|local]", True
                 )
         elif name == "resume":
             self._resume_from_command(arguments)
@@ -2807,6 +2963,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if not self.conversation.history:
             self._command_output("当前没有可压缩的对话。")
             return
+        monitor = getattr(self, '_model_config_watch', None)
+        if monitor is not None:
+            monitor.check_now()
         self.session_controller.prepare_turn()
         self._cancel_requested.clear()
         provider_cfg = self._effective_provider_config(self.providers[self.provider_index])
@@ -2816,11 +2975,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._stopped = False
         self._set_status("正在压缩上下文…")
         self.send_button.setEnabled(False)
-        self.provider_menu.setEnabled(False)
         self.permission_menu.setEnabled(False)
         self.send_controls.setCurrentWidget(self.stop_button)
-        self._turn_thread = threading.Thread(target=self._run_compact, args=(provider_cfg,), daemon=True)
-        self._turn_thread.start()
+        self.session_runs.start("_run_compact", (provider_cfg,))
 
     def _mcp_command(self, arguments=""):
         """查看 / 增删 MCP 工具服务；子命令语义与终端版保持一致。
@@ -3057,7 +3214,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 self._refresh_attachments()
         self._edit_draft = ""
         self._edit_attachments = None
-        self._layout_stage()
+        # edit_notice.hide() 只是把布局失效投递出去，此刻同步读
+        # compose_layout.sizeHint() 拿到的仍是编辑态高度，输入卡会永远
+        # 停在编辑时的尺寸。延后一拍再排，与输入框长高的处理一致。
+        self._schedule_compose_relayout()
 
     def send(self):
         prompt = self.input.toPlainText().strip()
@@ -3090,6 +3250,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         """
         if self.busy or not prompt:
             return
+        monitor = getattr(self, '_model_config_watch', None)
+        if monitor is not None:
+            monitor.check_now()
         from .desktop_clarification import close_question
         close_question(self)
         events = self._prompt_gate_events()
@@ -3129,9 +3292,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if HookEvent.SESSION_START in events:
             # 同步置位：判定在跑的时候用户可能再次提交，不能让 SessionStart 发两遍。
             self._session_hooks_started = True
-        future = asyncio.run_coroutine_threadsafe(self._run_prompt_gate(prompt, events), self.worker_loop())
-        sink = self.messages.bind()
-        future.add_done_callback(lambda done: self._prompt_gate_done(done, sink))
+        self.session_runs.start_gate(prompt, events, draft)
 
     def _prompt_gate_done(self, future, sink=None) -> None:
         """在 worker 循环线程上回调，结果经队列回到 GUI 线程。"""
@@ -3154,6 +3315,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _finish_prompt_gate(self, blocked) -> None:
         """判定回收：放行则开轮，被拦则退回输入框并如实说明。"""
         pending = self._pending_prompt
+        self.session_runs.finished()
         self._pending_prompt = None
         self.busy = False
         self.send_button.setEnabled(True)
@@ -3219,6 +3381,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _launch_turn(self):
         """Start a worker without re-appending an already submitted user message."""
         self.session_controller.prepare_turn()
+        # 本轮用哪份模型配置在这里冻结：运行中允许换模型，但那只对下一轮生效。
+        self._turn_provider_config = self._effective_provider_config(self.providers[self.provider_index])
         self.busy = True
         self._keep_animating()
         self.transcript.set_busy(True)
@@ -3230,12 +3394,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._stopped = False
         self.transcript.start_activity(self._turn_started)
         self.send_button.setEnabled(False)
-        self.provider_menu.setEnabled(False)
         self.permission_menu.setEnabled(False)
         self.send_controls.setCurrentWidget(self.stop_button)
         self._set_status("")
-        self._turn_thread = threading.Thread(target=self._run_turn, daemon=True)
-        self._turn_thread.start()
+        self.session_runs.start()
 
     # ── 团队窗口与队员消息（ch15）──────────────────────────────
     def _queue_team_message(self, text):
@@ -3397,52 +3559,23 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         return self.conversation_view._drain()
 
     def _show_permission(self, request, future, loop):
-        dialog = GlassDialog(self)
-        self._permission_dialogs.add(dialog)
-        dialog.setWindowTitle("CodePulse · 工具授权")
-        dialog.setModal(True)
-        dialog.setMinimumWidth(520)
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.setSpacing(15)
-        connecting = getattr(request, "category", "") == "mcp_server"
-        layout.addWidget(label(f"允许{'连接工具服务' if connecting else '执行'} {request.tool_name}？", font_size=20))
-        content = ChatPlainTextEdit(request.content or str(request.arguments))
-        content.setReadOnly(True)
-        if connecting:
-            content.setFixedHeight(min(128, max(74, len(content.toPlainText().splitlines())*24)))
-        else:
-            content.setMaximumHeight(200)
-        layout.addWidget(content)
-        reason = label(request.reason, "muted")
-        reason.setWordWrap(True)
-        layout.addWidget(reason)
-        row = QHBoxLayout()
-        row.addStretch()
-        row.addWidget(button("拒绝", dialog.reject))
-        row.addWidget(button("允许并记住" if connecting else "允许本次", dialog.accept, "newChat"))
-        layout.addLayout(row)
-        def answered(result):
-            value = "allow_once" if result == QDialog.DialogCode.Accepted else "deny"
-            def resolve():
-                if not future.done():
-                    future.set_result(value)
-            if not loop.is_closed():
-                loop.call_soon_threadsafe(resolve)
-            self._permission_dialogs.discard(dialog)
-            self._turn_stage = "正在继续处理"
-            dialog.deleteLater()
-        dialog.finished.connect(answered)
-        dialog.show()
+        from .desktop_approval import ApprovalQueue
+        if getattr(self, '_approvals', None) is None:
+            self._approvals = ApprovalQueue(self)
+        self._approvals.add(request, future, loop)
 
     def stop(self):
         self._cancel_requested.set()
         self._stopped = True
         self._turn_stage = "正在停止"
-        if self.loop and self.task and not self.loop.is_closed():
+        run = self.session_runs.current()
+        if run is not None:
+            run.runner.cancel()
+        elif self.loop and self.task and not self.loop.is_closed():
             self.loop.call_soon_threadsafe(self.task.cancel)
-        for dialog in list(self._permission_dialogs):
-            dialog.reject()
+        approvals = getattr(self, '_approvals', None)
+        if approvals is not None:
+            approvals.cancel_all()
 
     def _end_session_hooks_for_switch(self) -> None:
         """切换 / 清空会话前把 SessionEnd 抓好再异步派发。
@@ -3450,7 +3583,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         payload 必须在换掉 session_id 之前抓——否则后台任务晚一步跑，看到的已经
         是新会话的标识。真没开始过的会话不派发，免得凭空造一个 SessionEnd。
         """
-        if not self._session_hooks_started:
+        if self.session_runs.current() is not None or not self._session_hooks_started:
             return
         self._spawn_hook_chain((HookEvent.SESSION_END, self._hook_payload(HookEvent.SESSION_END)))
 
@@ -3538,8 +3671,6 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             settings.reject()
 
     def change_project(self):
-        if self.busy:
-            return
         selected = QFileDialog.getExistingDirectory(self, "选择工作目录", str(self.selected_project or Path.home()))
         if selected:
             self._set_project(Path(selected).resolve(), opened=True)
@@ -3563,15 +3694,13 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         return entries
 
     def _choose_workspace(self):
-        if self.busy:
-            return
         self.workspace_picker.open_menu(
             self._workspace_entries(), self.selected_project,
             self._select_workspace, self._add_workspace)
 
     def _clear_workspace(self):
         """胶囊左侧的叉号：回到默认工作区（普通聊天）。"""
-        if self.busy or self.selected_project is None:
+        if self.selected_project is None:
             return
         self._select_workspace(None)
 
@@ -3584,8 +3713,6 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.input.setFocus()
 
     def _select_workspace(self, project):
-        if self.busy:
-            return
         if project == self.selected_project:
             return
         if project is None:
@@ -3596,8 +3723,6 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._prepare_new_workspace_session()
 
     def _add_workspace(self):
-        if self.busy:
-            return
         selected = QFileDialog.getExistingDirectory(
             self, "选择空间目录", str(self.selected_project or Path.home()))
         if not selected:
@@ -3620,6 +3745,47 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _project_session_key(project):
         return ProjectRegistry.session_key(project)
 
+    # 「新任务」落盘时的默认标题：一句话没说就走的空会话只有这些名字。
+    BLANK_SESSION_TITLES = frozenset({"新任务", "新会话", "未命名会话"})
+
+    def _discard_blank_session(self):
+        """丢掉「一句话没说就离开」的空会话档案。
+
+        桌面端点「新任务」会立刻落一条空会话（侧栏要看得见、能改名），可用户
+        如果没开始对话就切空间 / 切会话 / 退出，这条档案留着没有任何价值——
+        下次进来还会被当成"上次的会话"恢复出来。这里在离开前把它删掉，
+        连同记住的会话标识一起忘掉，免得下次又去加载一个不存在的档案。
+
+        改过名的空会话不动：那是用户有意留下的草稿。
+        """
+        session_id = self.session_id
+        if not session_id or self.conversation.history:
+            return False
+        title = getattr(self, "chat_title", None)
+        title = (title.toolTip() if title is not None else "") or ""
+        if title.strip() not in self.BLANK_SESSION_TITLES:
+            return False
+        # 输入框里有字、或者挂着附件，也算"有东西要留"：那不是空壳。
+        composer = getattr(self, "input", None)
+        if ((composer is not None and composer.toPlainText().strip())
+                or getattr(self, "_attached_files", None) or getattr(self, "_attached_images", None)):
+            return False
+        project = self.project
+        # 先松手：writer 还握着会话目录里的文件句柄时，Windows 删不掉目录。
+        self.session_controller.close()
+        self.session_id = None
+        try:
+            delete_session(str(project), session_id)
+        except (OSError, ValueError):
+            # 删不掉也不影响切走：只是留了一条空档案，不该打断导航。
+            pass
+        self._settings.remove(self._project_session_key(project))
+        self._settings.remove("recent/" + self.project_registry.session_key(project) + "/" + session_id)
+        view = self.project_registry.views.get(project)
+        if view is not None and view.session_id == session_id:
+            view.session_id = None
+        return True
+
     def _remember_project_view(self, *, save=False):
         if (self.session_id is None
                 and self.conversation is getattr(self, "_startup_home_conversation", None)):
@@ -3636,6 +3802,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _restore_project_view(self):
         self._project_restore_done = False
         view = self.project_registry.views.get(self.project)
+        run = self.session_runs.find(self.project, view.session_id) if view is not None else None
+        if run is not None and run.page is not None:
+            self.session_runs.restore(run, view.title)
+            self._finish_project_restore()
+            return
         if view is not None:
             self.conversation = view.conversation
             if view.session_id:
@@ -3695,8 +3866,6 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # `opened` 原本决定要不要在输入框里显示「当前工作文件夹」胶囊。那个胶囊已经删掉
         # （它把系统已知的项目回显进输入框，而输入框的内容是要发给 agent 的），所以这个
         # 参数现在不再影响界面；保留签名是因为调用点很多（侧栏 / 顶部菜单 / 测试）。
-        if self.busy:
-            return
         project = project.resolve()
         if not project.is_dir():
             self._set_status(f"项目目录不可用：{project}")
@@ -3714,6 +3883,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 return
             try:
                 self._cancel_message_edit()
+                # 换空间前把没开始对话的「新任务」清掉：它不该跟着进历史。
+                self._discard_blank_session()
                 self._remember_project_view(save=True)
             except OSError as exc:
                 # 当前项目的对话落不了盘就不能切——切过去历史就丢了。
@@ -3724,6 +3895,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             from .desktop_automation import close_automation
             close_automation(self)
             self._end_session_hooks_for_switch()
+            self.session_runs.park()
             self._session_hooks_started = False
         self.project = project
         workspace = getattr(self, "file_workspace", None)
@@ -3760,7 +3932,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def clear_project_selection(self, *, silent=False):
         """Leave project chats intact and switch to the separate general workspace."""
-        if self.busy or self.selected_project is None:
+        if self.selected_project is None:
             return
         try:
             self._general_project.mkdir(parents=True, exist_ok=True)
@@ -3774,6 +3946,13 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._set_project(self._general_project, opened=False, silent=silent)
 
     def closeEvent(self, event):
+        self.session_runs.cancel_all()
+        approvals = getattr(self, '_approvals', None)
+        if approvals is not None:
+            approvals.cancel_all()
+        monitor = getattr(self, '_model_config_watch', None)
+        if monitor is not None:
+            monitor.close()
         from .desktop_clarification import close_question
         close_question(self)
         self._document_imports.cancel_all()
@@ -3786,6 +3965,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             # The worker saves the session in its finally block; wait briefly so
             # closing the window cannot drop the turn that is still running.
             join(timeout=3.0)
+        for run in self.session_runs.runs.values():
+            if run.thread is not None and run.thread is not thread and run.thread.is_alive():
+                run.thread.join(timeout=3.0)
+        # 退出前把没开始对话的「新任务」清掉——下次启动不该恢复出一条空会话。
+        self._discard_blank_session()
         self._remember_project_view()
         if self._remember_geometry and not self._profile_stale():
             self._settings.setValue("geometry", self.saveGeometry())
@@ -3820,6 +4004,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         for viewer in list(self._viewers):
             viewer.close()
         self.session_controller.close()
+        self.session_runs.close()
         controller = getattr(self, "_appearance_controller", None)
         if controller is not None:
             controller.detach(self)

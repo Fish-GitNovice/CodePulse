@@ -1,0 +1,77 @@
+"""Headless capability snapshots; credentials stay in the live configuration."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from .config import load_mcp_servers, project_mcp_server_names
+from .mcp import MCPManager
+from .mcp.trust import is_trusted, load_trust, server_fingerprint
+
+
+def trusted(project, config, project_names, trust):
+    from .desktop_mcp import is_bundled_server
+    return (config.name not in project_names or is_bundled_server(Path(project), config)
+            or is_trusted(trust, str(project), config.name, server_fingerprint(config)))
+
+
+def snapshot_mcp(project, *, registry=None, trust_path=None):
+    if registry is not None:
+        configs = {tool.client.config.name: tool.client.config
+                   for definition in registry.definitions()
+                   if (tool := registry.get(definition['name'])) is not None
+                   and definition['name'].startswith('mcp__') and getattr(tool, 'client', None) is not None}
+        return {name: server_fingerprint(config) for name, config in configs.items()}
+    root = str(Path(project).resolve())
+    project_names, trust = project_mcp_server_names(root), load_trust(trust_path)
+    return {config.name: server_fingerprint(config) for config in load_mcp_servers(root)
+            if trusted(root, config, project_names, trust)}
+
+
+def desktop_execution_policy(host):
+    project = Path(host.project).resolve()
+    registry = getattr(host, 'live_registry', None)
+    if registry is not None and Path(registry.cwd).resolve() != project:
+        registry = None
+    # deliver 不在「启用工具」清单里（它是产物机制的一部分，常开），但提示词
+    # 每轮都会要求登记成品；定时任务若照 enabled_tools 裁剪，模型会被要求调用
+    # 一个不存在的工具。所以这里显式带上。
+    allowed = sorted(set(getattr(host, 'enabled_tools', [])) | {'deliver'})
+    return {'allowed_tools': allowed,
+            'mcp_servers': snapshot_mcp(project, registry=registry, trust_path=getattr(host, 'mcp_trust_path', None)),
+            'mcp_tool_scope': 'servers'}
+
+
+async def connect_background_mcp(project, policy, registry, *, trust_path=None):
+    root = str(Path(project).resolve())
+    approved = policy.get('mcp_servers', {})
+    configs = {config.name: config for config in load_mcp_servers(root)}
+    project_names, trust = project_mcp_server_names(root), load_trust(trust_path)
+    selected, problems = [], []
+    for name, fingerprint in approved.items():
+        config = configs.get(name)
+        if config is None or server_fingerprint(config) != fingerprint:
+            problems.append(f'{name} 配置已改变或移除，需要重新授权任务')
+        elif not trusted(root, config, project_names, trust):
+            problems.append(f'{name} 的项目信任已失效，需要重新确认')
+        else:
+            selected.append(config)
+    manager = MCPManager(selected, cwd=root)
+    try:
+        tools = await manager.connect_all()
+        for tool in tools:
+            registry.register(tool)
+        problems.extend(f'{name} 连接失败' for name in manager.errors)
+        return manager, problems
+    except BaseException:
+        await manager.close()
+        raise
+
+
+async def close_provider(provider):
+    if provider is None:
+        return
+    close = getattr(provider, 'close', None)
+    if close is not None:
+        await close()
+    elif (client := getattr(provider, '_client', None)) is not None:
+        await client.close()

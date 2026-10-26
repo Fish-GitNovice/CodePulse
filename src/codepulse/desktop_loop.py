@@ -178,15 +178,20 @@ class TurnRunner:
         backend = getattr(self, "project_backend", None)
         pool = getattr(backend, 'connections', None)
         messages = events.bind_events(self.messages, controller.identity if controller is not None else None)
-        provider_cfg = self.providers[self.provider_index]
-        effective_config = getattr(self, "_effective_provider_config", None)
-        if callable(effective_config):
-            provider_cfg = effective_config(provider_cfg)
+        # 本轮用哪份模型配置由 `_launch_turn` 冻结：运行中换模型只影响下一轮，
+        # 不能把正在跑的这轮切到新模型上。
+        provider_cfg = getattr(self, "_turn_provider_config", None)
+        if provider_cfg is None:
+            provider_cfg = self.providers[self.provider_index]
+            effective_config = getattr(self, "_effective_provider_config", None)
+            if callable(effective_config):
+                provider_cfg = effective_config(provider_cfg)
         cancel_requested = getattr(self, "_cancel_requested", None)
         if cancel_requested is not None and cancel_requested.is_set():
             messages.put(events.Finished())
             return
 
+        memory_manager = getattr(self, 'memory_manager', None)
         async def work():
             provider = None
             summary_provider = None
@@ -227,9 +232,14 @@ class TurnRunner:
                             registry.disable(name)
                 permission = PermissionEngine(self.project, mode="plan" if getattr(self, "plan_mode", False)
                                               else getattr(self, "permission_mode", None), sandbox=registry.sandbox)
-                mcp = DesktopMCP(self.project, registry, self._ask_permission,
+                if controller is not None:
+                    permission.bind_session_grants(controller.permission_grants)
+                mcp = DesktopMCP(self.project, registry,
+                                 lambda request: self._permission_through(messages, request)
+                                 if hasattr(self, '_permission_through') else self._ask_permission(request),
                                  lambda text: messages.put(events.ModelEvent(Event(notice=text))),
-                                 trust_path=getattr(self, "mcp_trust_path", None))
+                                 trust_path=getattr(self, "mcp_trust_path", None),
+                                 session_grants=controller.mcp_session_grants if controller is not None else None)
                 if mcp.manager.servers:
                     messages.put(events.Stage("正在连接工具服务"))
                 connect_started = time.perf_counter()
@@ -304,7 +314,9 @@ class TurnRunner:
                 permission_prompt = lambda request: self._permission_through(messages, request)
                 if backend is not None:
                     backend.host = self._subagent_host()
-                    child_sink = self.messages.bind(events.EventScope(self.project))
+                    child_sink = self.messages.bind(events.EventScope(
+                        self.project, controller.identity.session_id, controller.identity.generation)
+                        if controller is not None else events.EventScope(self.project))
                     backend.host.permission_prompt = lambda request: self._permission_through(child_sink, request)
                 live_window = int(getattr(provider, "context_window", 0) or 0)
                 if live_window:
@@ -330,6 +342,19 @@ class TurnRunner:
                                    tool_filter=getattr(self, "team_tool_filter", None),
                                    summary_provider=summary_provider, **options)
                 self.agent.turn_id = getattr(controller, 'turn_id', '')
+                if memory_manager is not None:
+                    from .memory.automatic import AutomaticMemory
+                    services = getattr(self, '_automatic_memory_services', None)
+                    if services is None:
+                        services = self._automatic_memory_services = []
+                    services[:] = [item for item in services if item.manager is memory_manager
+                                   or (item.task is not None and not item.task.done())]
+                    service = next((item for item in services if item.manager is memory_manager
+                                    and item.config == provider_cfg), None)
+                    if service is None:
+                        service = AutomaticMemory(memory_manager, provider_cfg)
+                        services.append(service)
+                    self.agent.on_loop_complete = service.submit
                 self.agent.trace_context = {'mcp_connections': {
                     **{name: 'connected' for name in mcp.manager.clients},
                     **{name: 'failed' for name in mcp.manager.errors}}, 'startup': {

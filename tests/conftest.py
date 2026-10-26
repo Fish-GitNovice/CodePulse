@@ -7,6 +7,36 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def _isolate_application_typography():
+    """Font scale is process-wide, just like Qt's palette and application font."""
+    from PySide6.QtWidgets import QApplication
+    from codepulse import desktop_typography as typography
+    app_before = QApplication.instance()
+    font_before = app_before.font() if app_before is not None else None
+
+    def reset():
+        app = QApplication.instance()
+        controller = getattr(app, "_codepulse_typography", None)
+        if controller is not None:
+            controller.apply(typography.BODY_SIZE)
+        else:
+            typography.set_ui_font_size(typography.BODY_SIZE)
+
+    reset()
+    yield
+    reset()
+    app = QApplication.instance()
+    if app is not None and font_before is not None:
+        app.setFont(font_before)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_permission_trust(monkeypatch, tmp_path):
+    from codepulse.permission import trust
+    monkeypatch.setattr(trust, "DEFAULT_TRUST_PATH", tmp_path / "permission-trust.yaml")
+
+
+@pytest.fixture(autouse=True)
 def _isolate_qsettings(tmp_path):
     """把桌面端设置重定向到临时目录，切断跨进程残留。
 

@@ -121,7 +121,8 @@ def test_builtins_and_handlers_using_only_ui_protocol():
     async def check():
         reg = Registry()
         register_builtins(reg)
-        assert len(reg.visible()) == 19
+        assert len(reg.visible()) == 20
+        assert reg.lookup('continue') is not None
         assert {cmd.kind for cmd in reg.visible()} == set(Kind)
         ui = RecordingUI()
         await reg.lookup("help").handler(ui, "")
@@ -196,8 +197,8 @@ def test_completion_scrolling_filtering_and_boundaries():
     reg = new_command_registry()
     menu = CompletionMenu()
     menu.update("/", reg)
-    # 终端版命令 = 19 个内置 + settings / model / mcp / rewind / capability / paste。
-    assert menu.active and len(menu.items) == 25
+    # 终端版命令 = 20 个内置（含 continue）+ 六个终端入口。
+    assert menu.active and len(menu.items) == 26
     for _ in range(12): menu.move(1)
     assert menu.offset > 0
     assert len(menu.render(60).plain.splitlines()) <= MAX_ROWS

@@ -79,7 +79,7 @@ class TaskConversation(QWidget):
         settings_action = QAction('任务设置', self)
         settings_action.triggered.connect(edit)
         self._menu_actions = [settings_action, None]
-        for title, action in [('暂停', 'pause'), ('恢复', 'resume'), ('立即执行', 'run_now'), ('删除', 'delete')]:
+        for title, action in [('暂停', 'pause'), ('恢复', 'resume'), ('续做上次任务', 'continue_run'), ('立即执行', 'run_now'), ('删除', 'delete')]:
             control = QAction(title, self)
             control.triggered.connect(lambda _checked=False, key=action: mutate(key))
             self.action_controls[action] = control
@@ -154,7 +154,7 @@ class TaskConversation(QWidget):
         toolbar = QHBoxLayout()
         # 权限档与模型选择都用普通聊天输入栏的同款组件：同字体、同扁平画法、
         # 「完全访问」同强调色——任务详情和会话页看上去必须是同一根输入栏。
-        from .desktop_glass import PERMISSION_CHOICES, PERMISSION_SHORT_TITLES
+        from .desktop_permissions import PERMISSION_CHOICES, PERMISSION_SHORT_TITLES
         self.permission = GlassSelector("工具权限")
         self.permission.setProperty("composerFlat", True)
         self.permission.setProperty("hideArrow", True)
@@ -212,7 +212,8 @@ class TaskConversation(QWidget):
         self.transcript.apply_appearance(preferences, fields, live=live)
         if fields is None or fields & {'theme', 'chat_font_size', 'chat_font_family'}:
             size, family = preferences.chat_font_size, preferences.chat_font_family
-            self.input.setFont(text_font(size, family=family))
+            self.input.setProperty("codepulseAbsoluteTypography", True)
+            self.input.setFont(text_font(size, family=family, scaled=False))
             theme.style_widget(self.input,
                 'QPlainTextEdit { background:transparent; color:@ink; border:0; padding:0;'
                 ' selection-background-color:@accent_soft; selection-color:@ink;'
@@ -290,6 +291,15 @@ class TaskConversation(QWidget):
             for run in reversed(runs):
                 lines.extend([run_states.get(run['status'], run['status']) + ' · ' + run.get('started', ''),
                               run.get('result', '') or '执行中，结果完成后保存在此处。', ''])
+            # 无人值守没人看过程区：执行记录里存下的成品路径在这里摆成卡片，标注带上
+            # 执行时间——多次执行产出的同名文件才分得清是哪一次的。卡片取最新的在前，
+            # 面板只展示四张，翻旧任务时最先看到的应该是最近一次的成果。
+            entries = []
+            for run in runs:
+                when = (run.get('started') or '')[:16].replace('T', ' ')
+                for item in run.get('artifacts') or []:
+                    note = ' · '.join(part for part in (when, item.get('note') or '') if part)
+                    entries.append((item['path'], note))
             with self.transcript.restore_batch(preserve_scroll=not changed):
                 self.user_message.reset_body()
                 self.user_message.append(spec['prompt'])
@@ -298,6 +308,7 @@ class TaskConversation(QWidget):
                 self.confirmation_message.add_activity().finish()
                 self.results_message.reset_body()
                 self.results_message.append('\n'.join(lines))
+                self.results_message.set_artifacts(entries)
                 for message, field in ((self.user_message, 'created'),
                                        (self.confirmation_message, 'updated')):
                     value = task.get(field)

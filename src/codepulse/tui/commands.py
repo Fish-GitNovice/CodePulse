@@ -89,6 +89,9 @@ class CommandUI:
     def cwd(self) -> str:
         return self.app.cwd
 
+    def execution_cwd(self) -> str:
+        return str(getattr(self.app, 'active_cwd', '') or self.app.cwd)
+
     def tool_count(self) -> int:
         return self.app.registry.count()
 
@@ -135,14 +138,21 @@ class CommandUI:
             self.app._memory_command(arguments)
         elif name == "permission":
             requested = arguments.removeprefix("mode ").strip()
-            if requested in {"default", "acceptEdits", "plan", "bypassPermissions"}:
+            if requested == "policies" or requested.startswith(("trust ", "revoke ")):
+                from ..permission.review import policy_command
+                try:
+                    self.println(policy_command(self.app.permission_engine.rules, requested))
+                    self.app.permission_engine.reload_rules()
+                except (OSError, ValueError) as exc:
+                    self.error(str(exc))
+            elif requested in {"default", "acceptEdits", "plan", "bypassPermissions"}:
                 self.set_mode(requested)
                 self.println(f"权限模式已切换为 {requested}。")
             elif requested == "reload":
                 self.app.permission_engine.reload_rules()
                 self.println("已重新读取权限规则。")
             else:
-                self.error("用法：/permission [mode default|acceptEdits|plan|bypassPermissions | reload]")
+                self.error("用法：/permission [mode default|acceptEdits|plan|bypassPermissions | reload | policies | trust project|local <指纹> | revoke project|local]")
         elif name == "rewind":
             from .rewind import RewindScreen
             if not self.app.file_history.snapshots:

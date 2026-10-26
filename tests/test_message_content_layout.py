@@ -83,6 +83,33 @@ def test_short_user_and_model_messages_shrink_to_their_content(window, qapp):
     assert_body_fits(model)
 
 
+@pytest.mark.parametrize("window_width", [940, 1280, 1920])
+@pytest.mark.parametrize("font_size", [14, 24])
+def test_long_user_bubble_uses_at_most_sixty_percent_of_the_conversation(
+    window, qapp, window_width, font_size
+):
+    window.resize(window_width, 900)
+    window.navigation_sidebar.setFixedWidth(round(window.width() * .4))
+    assert window._apply_settings(replace(window.preferences, chat_font_size=font_size),
+                                  changed_fields={"chat_font_size"})
+    user = window._start_message("user", "帮我生成一只活泼的小狗在黄昏的海滩上奔跑，镜头低角度跟随拍摄。" * 12)
+    model = window._start_message("assistant", "正在处理。")
+    settle(qapp)
+
+    available = window.transcript.viewport().width()
+    assert user.user_bubble.width() == max(1, int(available * .6))
+    assert abs(right_edge(user.user_bubble, window) - right_edge(window.composer, window)) <= 2
+    assert visual_lines(user.body) > 1
+    assert model.column.width() == available
+    assert_body_fits(user)
+
+    window.resize(1100 if window_width > 1100 else 1600, 900)
+    settle(qapp)
+    assert user.user_bubble.width() == max(1, int(window.transcript.viewport().width() * .6))
+    assert abs(right_edge(user.user_bubble, window) - right_edge(window.composer, window)) <= 2
+    assert_body_fits(user)
+
+
 @pytest.mark.parametrize('text', ['你能做些什么', '这个东西适合进公开仓吗？', '可以了吗？', 'Hello!', '你好'])
 def test_short_user_bubble_has_equal_visible_padding(window, qapp, text):
     assert window._apply_settings(
@@ -176,21 +203,27 @@ def test_rich_text_and_unbroken_tokens_remain_inside_the_message(window, qapp, s
     assert_body_fits(model)
 
 
-def test_image_thumbnail_is_included_in_a_compact_user_bubble(window, qapp):
+@pytest.mark.parametrize("text", ["图", ""])
+def test_image_thumbnail_sits_above_the_compact_user_bubble(window, qapp, text):
     image = QImage(300, 180, QImage.Format.Format_RGB32)
     image.fill(QColor("#427da5"))
-    user = window._start_message("user", "图")
+    user = window._start_message("user", text)
     user.set_images([encode_image(image, "layout.png")])
     settle(qapp)
 
     assert user.user_bubble.width() < window.transcript.viewport().width() * .5
     thumbnails = user.image_strip.findChildren(QPushButton)
     assert len(thumbnails) == 1
-    point = thumbnails[0].mapTo(user.user_bubble, QPoint(0, 0))
+    assert user.image_strip.parentWidget() is user.column
+    point = thumbnails[0].mapTo(user.column, QPoint(0, 0))
     assert point.x() >= 0
-    assert point.x() + thumbnails[0].width() <= user.user_bubble.width()
-    assert abs(right_edge(user.user_bubble, window) - right_edge(window.composer, window)) <= 2
-    assert_body_fits(user)
+    assert abs(right_edge(thumbnails[0], window) - right_edge(window.composer, window)) <= 2
+    if text:
+        assert point.y() + thumbnails[0].height() < user.user_bubble.y()
+        assert abs(right_edge(user.user_bubble, window) - right_edge(window.composer, window)) <= 2
+        assert_body_fits(user)
+    else:
+        assert user.user_bubble.isHidden()
 
 
 @pytest.mark.parametrize("appearance", ["light", "dark"])
@@ -239,10 +272,10 @@ def test_multiple_thumbnails_wrap_when_the_window_narrows(window, qapp):
     assert len(thumbnails) == 12
     assert len({thumbnail.y() for thumbnail in thumbnails}) > 1
     for thumbnail in thumbnails:
-        point = thumbnail.mapTo(user.user_bubble, QPoint(0, 0))
+        point = thumbnail.mapTo(user.column, QPoint(0, 0))
         assert point.x() >= 0
-        assert point.x()+thumbnail.width() <= user.user_bubble.width()
-        assert point.y()+thumbnail.height() <= user.user_bubble.height()
+        assert point.x()+thumbnail.width() <= user.column.width()
+        assert point.y()+thumbnail.height() < user.user_bubble.y()
     assert user.column.width() < window.composer.width()
     assert abs(right_edge(user.user_bubble, window)-right_edge(window.composer, window)) <= 2
     assert_body_fits(user)

@@ -64,15 +64,33 @@ def test_unadvertised_tools_cannot_execute(tmp_path, restrictions):
     asyncio.run(check())
 
 
-@pytest.mark.parametrize("name", ["run", "find", "search"])
+@pytest.mark.parametrize(
+    "name",
+    ["run", "find", "search", "read", "write", "edit", "browser", "schedule",
+     "bash", "glob", "grep", "shell", "command"],
+)
 def test_skill_cannot_shadow_builtin(name, tmp_path):
     with pytest.raises(ValueError, match="内置"):
         parse_tool_json(json.dumps({"tools": [{"name": name, "command": [sys.executable]}]}), base_dir=tmp_path)
+
+
+@pytest.mark.parametrize("name", ["run", "find", "search"])
+def test_registry_also_rejects_an_already_registered_builtin(name, tmp_path):
     registry = new_default_registry(tmp_path)
     original = registry.get(name)
     with pytest.raises(ValueError, match="占用"):
         registry.register_skill_tool(SkillTool(ToolSpec(name, [sys.executable], base_dir=tmp_path)))
     assert registry.get(name) is original
+
+
+def test_skill_cannot_claim_mcp_namespace(tmp_path):
+    from codepulse.skills.parser import parse_tool_json as parse
+
+    # 当前 NAME_PATTERN 不允许下划线，正常输入到不了前缀检查；这里直接验证
+    # 解析器对「权限层按 mcp__ 归类」的命名空间仍保持拒绝语义。
+    with pytest.raises(ValueError, match="MCP"):
+        parse(json.dumps({"tools": [{"name": "mcp__docs__search", "command": [sys.executable]}]}),
+              base_dir=tmp_path)
 
 
 def test_skill_reload_retains_disable_and_ownership(tmp_path):

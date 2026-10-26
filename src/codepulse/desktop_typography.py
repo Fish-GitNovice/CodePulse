@@ -26,6 +26,38 @@ TEXT_STRATEGY = (QFont.StyleStrategy.PreferOutline | QFont.StyleStrategy.PreferA
 CHAT_LETTER_SPACING = 100.
 CHAT_LINE_HEIGHT_RATIO = 1.65
 CHAT_PARAGRAPH_GAP = 10
+_ui_font_size = BODY_SIZE
+_font_bases = {}
+
+
+def ui_scale():
+    return _ui_font_size / BODY_SIZE
+
+
+def ui_px(value):
+    """Scale a design-space font or control measurement, exactly once."""
+    return max(1, round(value * ui_scale())) if value else 0
+
+
+def set_ui_height(widget, height):
+    """Keep a control's design height for live changes and new popups alike."""
+    widget.setProperty("_typographyControlHeight", height)
+    widget.setFixedHeight(ui_px(height))
+
+
+def set_ui_font_size(size):
+    global _ui_font_size
+    _ui_font_size = max(12, min(24, int(size)))
+    _font_bases.clear()
+
+
+def remember_font(font, size):
+    _font_bases[font.key()] = size
+    return font
+
+
+def font_base(font, fallback=None):
+    return _font_bases.get(font.key(), fallback)
 
 
 def chat_line_height(size):
@@ -72,6 +104,7 @@ def _native_weight_style(family, weight, italic):
 
 def apply_font_weight(font: QFont, weight: int) -> QFont:
     """Pin a real face: Windows variable fonts can paint an inferred 600 as Thin."""
+    base = font_base(font)
     font.setStyleName('')
     font.setWeight(QFont.Weight(weight))
     if QGuiApplication.instance() is not None and font.families():
@@ -80,7 +113,7 @@ def apply_font_weight(font: QFont, weight: int) -> QFont:
             actual, name = native
             font.setWeight(QFont.Weight(actual))
             font.setStyleName(name)
-    return font
+    return remember_font(font, base) if base is not None else font
 
 
 def configure_high_dpi():
@@ -132,12 +165,12 @@ def load_user_fonts(user_dir: str | Path | None = None) -> list[str]:
     return list(dict.fromkeys([*bundled, *families]))
 
 
-def text_font(size=BODY_SIZE, *, mono=False, family=None):
+def text_font(size=BODY_SIZE, *, mono=False, family=None, scaled=True):
     # Controls constructed outside main() must resolve the same bundled face.
     load_bundled_fonts()
     font = QFont("Consolas" if mono else family or FONT_FAMILY)
     font.setFamilies(font_families(family, mono=mono))
-    font.setPixelSize(size)
+    font.setPixelSize(ui_px(size) if scaled else round(size))
     font.setWeight(QFont.Weight(font_weight(family, mono=mono)))
     # Request fitted glyph outlines at the actual screen DPI. Keep normal
     # antialiasing: disabling it makes small Chinese characters jagged.
@@ -148,10 +181,10 @@ def text_font(size=BODY_SIZE, *, mono=False, family=None):
     font.setKerning(True)
     font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, CHAT_LETTER_SPACING)
     font.setFixedPitch(mono)
-    return font
+    return remember_font(font, size) if scaled else font
 
 
-def emphasis_font(size=BODY_SIZE, *, family=None):
+def emphasis_font(size=BODY_SIZE, *, family=None, scaled=True):
     """Use the same family and raster settings as body text, with a native bold face."""
-    font = text_font(size, family=family)
+    font = text_font(size, family=family, scaled=scaled)
     return apply_font_weight(font, QFont.Weight.Bold)

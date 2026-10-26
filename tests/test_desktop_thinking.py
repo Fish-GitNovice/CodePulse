@@ -63,7 +63,8 @@ def test_first_output_shows_streaming_phase_without_delaying_content(transcript,
     QTest.qWait(240)
     activity.set_phase("正在回复")
     assert label.isHidden() and not label._timer.isActive()
-    assert activity.elapsed_label.isVisible()
+    # 顶部总耗时在流式期间一直走（只此一份计时）。
+    assert activity.elapsed_label.isVisible() and activity.elapsed_label.text().startswith('已处理')
 
 
 def test_hidden_parent_pauses_and_resumes_only_live_waiting(transcript, qapp):
@@ -140,6 +141,7 @@ def test_animation_frames_do_not_emit_layout_changes_or_edit_document(transcript
 def test_response_hides_generation_spinner_and_keeps_elapsed_time_above_reply(transcript, qapp):
     message = transcript.current
     activity = transcript.activity()
+    transcript.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, Phase.START))
     transcript.append_text('正文逐步显示。')
     qapp.processEvents()
     bar = activity.phase_label
@@ -166,22 +168,23 @@ def test_live_processing_time_survives_response_and_retry_then_freezes(transcrip
     message = transcript.current
     activity = transcript.activity()
     activity.started = clock[0]
+    transcript.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, Phase.START))
     activity.tick()
-    assert activity.elapsed_label.isVisible() and activity.elapsed_label.text() == '已处理 0分0秒'
+    assert activity.elapsed_label.isVisible() and activity.elapsed_label.text() == '已处理 0s'
     assert activity.header.parentWidget() is message.column
     clock[0] += 65
     activity.tick()
-    assert activity.elapsed_label.text() == '已处理 1分5秒'
+    assert activity.elapsed_label.text() == '已处理 1m 5s'
     transcript.append_text('模型回复保持显示。')
     message.stream.flush()
     revision = message.body.document().revision()
     clock[0] += 12
     activity.tick()
-    assert activity.elapsed_label.text() == '已处理 1分17秒'
+    assert activity.elapsed_label.text() == '已处理 1m 17s'
     assert message.body.isVisible() and message.body.document().revision() == revision
     activity.begin_waiting(2)
     activity.tick()
-    assert activity.elapsed_label.text() == '已处理 1分17秒'
+    assert activity.elapsed_label.text() == '已处理 1m 17s'
     activity.set_show_elapsed(False)
     assert activity.elapsed_label.isHidden() and activity.header.isHidden()
     activity.set_show_elapsed(True)
@@ -202,7 +205,7 @@ def test_actual_reasoning_stays_in_place_and_reopens_as_markdown(transcript, qap
     thought = next(iter(activity._thought_rows.values()))
     # 流式中的思考就地展开：内容长在它发生的位置，不再汇总到顶部一个总块。
     assert thought.browser is not None and thought.browser.isVisible()
-    assert activity.phase_label.text() == '思考中'
+    assert activity.phase_label.text() == '思考中…'
     transcript.append_text('### 结果\n\n正文保持可见。')
     qapp.processEvents()
     # 正文到达不折叠思考块，读者仍然能在原位看到「想过什么」。
@@ -255,6 +258,79 @@ def test_streaming_process_has_no_full_width_horizontal_rule(transcript, qapp, c
         theme.set_theme(original)
 
 
+def test_top_timer_counts_the_whole_turn(transcript, monkeypatch):
+    """计时只剩顶部一份：整轮总耗时，中途换段不归零。"""
+    from codepulse import desktop_chat
+    clock = [1000.0]
+    monkeypatch.setattr(desktop_chat.time, 'monotonic', lambda: clock[0])
+    activity = transcript.activity()
+    activity.started = clock[0]
+    clock[0] += 60
+    activity.tick()
+    assert activity.elapsed_label.text() == '已处理 1m 0s'
+    activity.begin_waiting(2)
+    clock[0] += 7
+    activity.tick()
+    assert activity.elapsed_label.text() == '已处理 1m 7s'
+
+
+def test_waiting_for_the_model_reads_as_thinking(transcript, monkeypatch):
+    """「等待模型响应」是内部阶段，不该每请求一次模型就翻一次牌念给用户。"""
+    from codepulse import desktop_chat
+    clock = [1000.0]
+    monkeypatch.setattr(desktop_chat.time, 'monotonic', lambda: clock[0])
+    activity = transcript.activity()
+    activity.started = clock[0]
+    activity.begin_waiting(1)
+    assert activity.phase_label.text() == '思考中…'
+    # 等首字和随后的推理是同一段：推理到了不重新计时。
+    transcript.reasoning('先想一下。')
+    clock[0] += 3
+    activity.tick()
+    assert activity.phase_label.text() == '思考中…'
+    # 窗口每帧都会把内部阶段名推回来，别名不能把它翻回「等待模型响应」。
+    activity.set_phase('等待模型响应')
+    assert activity.phase_label.text() == '思考中…'
+
+
+def test_thought_and_tool_rows_never_show_durations(transcript, qapp, monkeypatch):
+    """计时只剩顶部一份：思考块和工具行不再各自挂秒数。"""
+    from codepulse import desktop_chat
+    clock = [1000.0]
+    monkeypatch.setattr(desktop_chat.time, 'monotonic', lambda: clock[0])
+    activity = transcript.activity()
+    activity.started = clock[0]
+    transcript.reasoning('先看一眼目录。')
+    qapp.processEvents()
+    thought = next(iter(activity._thought_rows.values()))
+    clock[0] += 4.5
+    activity.tick()
+    assert thought.toggle.text() == '思考过程', "耗时不拼进正文，读屏拿到的还是这句"
+    assert thought.toggle.trailing == ''
+    transcript.tool_event(ToolEvent('t1', 'run', {'command': 'dir'}, Phase.START, None))
+    transcript.tool_event(ToolEvent('t1', 'run', {'command': 'dir'}, Phase.END, Result('ok', False)))
+    qapp.processEvents()
+    clock[0] += 30
+    activity.tick()
+    record = activity.records['t1']
+    assert not hasattr(record, 'duration')
+    assert not hasattr(thought, 'elapsed')
+    activity.finish()
+    assert all(row.toggle.trailing == '' for row in activity._thought_rows.values())
+
+
+def test_restored_history_does_not_invent_durations(qapp):
+    """会话里只存正文，没有逐块/逐次调用的时间戳，恢复后也不报秒数。"""
+    from codepulse import desktop_chat
+    panel = desktop_chat.ActivityPanel()
+    panel.add_reasoning('历史里的一段思考。')
+    panel.tool_event(ToolEvent('h1', 'read', {'path': 'a'}, Phase.END, Result('ok', False)))
+    thought = next(iter(panel._thought_rows.values()))
+    assert thought.toggle.trailing == ''
+    assert not hasattr(panel.records['h1'], 'duration')
+    panel.deleteLater()
+
+
 def test_waiting_has_live_elapsed_without_branding_or_invented_reasoning(transcript):
     message = transcript.current
     activity = transcript.activity()
@@ -267,11 +343,107 @@ def test_waiting_has_live_elapsed_without_branding_or_invented_reasoning(transcr
     changes = []
     activity.elapsedChanged.connect(changes.append)
     activity.tick()
-    assert activity.phase_label.elapsed_text() == '21s'
+    assert not activity.phase_label.show_elapsed
+    assert activity.elapsed_label.text() == '已处理 21s'
     activity.tick()
     assert len(changes) == 1
     assert message.footer.isHidden()
     assert message.column_layout.itemAt(0).widget() is activity.header
+
+
+@pytest.mark.parametrize('chosen', [theme.LIGHT, theme.DARK])
+@pytest.mark.parametrize('reasoning', [False, True])
+@pytest.mark.parametrize('ending', [{}, {'stopped': True}, {'error': 'offline'}])
+def test_chat_without_tools_keeps_the_top_timer_and_reports_total(transcript, qapp, chosen, reasoning, ending):
+    """普通聊天也走顶部总耗时；过程区内部不出现任何秒数。"""
+    original = theme.current()
+    activity = transcript.activity()
+    try:
+        transcript.apply_appearance(Preferences(theme=chosen))
+        activity.started = time.monotonic()-90
+        activity.begin_waiting(1)
+        if reasoning:
+            transcript.reasoning('这是普通聊天中的思考。')
+        activity.tick()
+        assert activity.elapsed_label.isVisible() and not activity.header.isHidden()
+        assert not activity.phase_label.show_elapsed
+        assert activity.phase_label._shimmer  # 底部不数秒，等待动画仍继续。
+        assert all(thought.toggle.trailing == '' for thought in activity._thought_rows.values())
+        transcript.append_text('普通聊天的回答。')
+        transcript.current.stream.flush()
+        activity.begin_waiting(2)
+        for enabled in (False, True):
+            activity.set_show_elapsed(enabled)
+            activity.tick()
+            assert activity.elapsed_label.isVisible() == enabled
+            assert not activity.phase_label.show_elapsed
+        # 主题切换不会改变「显示耗时」开关下的可见性。
+        transcript.apply_appearance(Preferences(theme=theme.DARK if chosen == theme.LIGHT else theme.LIGHT))
+        assert activity.elapsed_label.isVisible() == activity.show_elapsed
+        activity.finish(elapsed_seconds=90, **ending)
+        qapp.processEvents()
+        # 收尾行报整轮总耗时；摘要行 tooltip 只有一句活动摘要。
+        assert '用时 1m 30s' in activity.summary_toggle.text()
+        assert '用时' not in activity.activities_toggle.toolTip()
+        assert '已处理' not in activity.toPlainText()
+        assert all(thought.toggle.trailing == '' for thought in activity._thought_rows.values())
+        assert transcript.current.body.toPlainText().startswith('普通聊天的回答。')
+    finally:
+        theme.set_theme(original)
+
+
+def test_top_timer_runs_through_tool_rounds_and_followup_thinking(transcript, monkeypatch):
+    from codepulse import desktop_chat
+    clock = [1000.0]
+    monkeypatch.setattr(desktop_chat.time, 'monotonic', lambda: clock[0])
+    activity = transcript.activity()
+    activity.started = clock[0]
+    transcript.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, Phase.REQUESTED))
+    record = activity.records['execute']
+    clock[0] += 30
+    activity.tick()
+    assert activity.elapsed_label.text() == '已处理 30s'
+    assert not hasattr(record, 'duration')
+    transcript.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, Phase.START))
+    clock[0] += 2
+    activity.tick()
+    assert activity.elapsed_label.text() == '已处理 32s'
+    transcript.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, Phase.END, Result('ok', False)))
+    activity.begin_waiting(2)
+    transcript.reasoning('根据读取结果整理答案。')
+    activity.tick()
+    assert activity.elapsed_label.isVisible()
+    for enabled in (False, True):
+        activity.set_show_elapsed(enabled)
+        assert activity.elapsed_label.isVisible() == enabled
+    activity.finish(elapsed_seconds=35)
+    assert '用时 35s' in activity.summary_toggle.text()
+    # 下一轮照常从零开始计时（新面板先收着，标签本身不再被显式隐藏）。
+    transcript.start_message('assistant')
+    transcript.start_activity(clock[0])
+    assert not transcript.activity().elapsed_label.isHidden()
+
+
+@pytest.mark.parametrize('with_tool', [False, True])
+def test_lazy_history_reports_total_elapsed_for_every_turn(transcript, with_tool):
+    """历史恢复：整轮总耗时每轮都报，逐条调用时长依旧不编数字。"""
+    message = transcript.start_message('assistant')
+    stream = message.stream
+    stream.begin_history()
+    stream.thinking('已存储的思考记录。')
+    if with_tool:
+        stream.tool(ToolEvent('history', 'read', {'path': 'a'}, Phase.END, Result('ok', False)))
+    stream.text('历史回答。')
+    stream.replaying_history = False
+    stream.flush()
+    activity = message.activity
+    activity.finish(elapsed_seconds=60)
+    assert activity._deferred_stream is stream and not activity._records
+    assert '用时 1m' in activity.summary_toggle.text()
+    activity.ensure_history_details()
+    assert '用时 1m' in activity.summary_toggle.text()
+    assert all(thought.toggle.trailing == '' for thought in activity._thought_rows.values())
+    assert all(not hasattr(record, 'duration') for record in activity._records.values())
 
 
 @pytest.mark.parametrize("chosen", [theme.LIGHT, theme.DARK])
@@ -416,7 +588,8 @@ def test_event_queue_retries_and_tool_rounds(qapp, monkeypatch, tmp_path):
 
     try:
         feed(Event(iteration=1))
-        assert "思考" not in label.text()
+        # 阶段提示由下一帧刷新，此刻可能仍显示准备状态；底部不数秒。
+        assert not label.show_elapsed and activity.elapsed_label.isVisible()
         feed(Event(text="第一段"))
         assert label.phase == 'model_streaming'
         feed(Event(reset_text=True))

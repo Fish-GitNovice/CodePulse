@@ -60,8 +60,8 @@ def test_click_applies_permission_and_reopens_on_saved_choice(window, app):
     target = popup.view.visualRect(popup.view.model().index(1, 0)).center()
     QTest.mouseClick(popup.view.viewport(), Qt.MouseButton.LeftButton, pos=target)
     assert choice._choice_popup is None
-    assert choice.currentData() == 'acceptEdits'
-    assert window.preferences.permission_mode == 'acceptEdits'
+    assert choice.currentData() == 'bypassPermissions'
+    assert window.preferences.permission_mode == 'bypassPermissions'
     assert activated == [1]
     choice.showPopup()
     app.processEvents()

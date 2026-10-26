@@ -43,6 +43,36 @@ def test_preferences_round_trip(tmp_path):
     assert load_preferences(path, provider_count=3) == expected
 
 
+def test_document_tools_upgrade_old_default_once_and_keep_custom_optouts(tmp_path):
+    from codepulse.preferences import preferences_from_mapping
+    added = {'read_document_image', 'validate_file'}
+    old = [name for name in Preferences.enabled_tools if name not in added]
+    upgraded = preferences_from_mapping({'enabled_tools': old}, 1)
+    assert added <= set(upgraded.enabled_tools)
+    assert preferences_from_mapping({'enabled_tools': ['read', 'search']}, 1).enabled_tools == ('read', 'search')
+    opted_out = preferences_from_mapping({'enabled_tools': old, 'document_tools_version': 1}, 1)
+    assert not added & set(opted_out.enabled_tools)
+    path = tmp_path / 'settings.yaml'
+    save_preferences(path, opted_out)
+    assert not added & set(load_preferences(path, 1).enabled_tools)
+
+
+def test_desktop_document_tools_migration_persists_and_respects_later_optout(tmp_path):
+    from PySide6.QtCore import QSettings
+    from codepulse import desktop_panels
+    settings = QSettings(str(tmp_path / 'app.ini'), QSettings.Format.IniFormat)
+    added = {'read_document_image', 'validate_file'}
+    old = [name for name in Preferences.enabled_tools if name not in added]
+    key = desktop_panels._preference_key
+    settings.setValue(key('enabled_tools'), old)
+    migrated = desktop_panels._apply_stored_preferences(Preferences(), settings, 1)
+    assert added <= set(migrated.enabled_tools)
+    assert int(settings.value(key('document_tools_version'))) == 1
+    settings.setValue(key('enabled_tools'), old)
+    loaded = desktop_panels._apply_stored_preferences(Preferences(), settings, 1)
+    assert not added & set(loaded.enabled_tools)
+
+
 def test_preferences_fall_back_for_invalid_provider_index(tmp_path):
     path = tmp_path / "settings.yaml"
     path.write_text("provider_index: 8\nshow_usage: false\n", encoding="utf-8")

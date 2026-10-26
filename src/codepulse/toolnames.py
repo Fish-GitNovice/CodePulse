@@ -23,10 +23,37 @@ LEGACY_TOOL_NAMES: dict[str, str] = {
     "grep": "search",
 }
 
+# 系统自带工具与元工具的注册名。集中在这里，Skill 工具名校验与 Agent 的
+# 权限注册共用同一份名单，避免两处各写一份后悄悄漂移。
+BUILTIN_TOOL_NAMES = frozenset({
+    "read_document_image", "validate_file",
+    "read", "read_image", "generate_image", "generate_video", "write", "edit", "run", "find", "search", "load_skill", "install_skill",
+    "deliver",
+    "verify_task", "task_executions", "continue_task",
+    "web_search", "web_fetch", "get_weather",
+    "browser", "browser_snapshot", "schedule", "schedule_list",
+    "Agent", "TaskList", "TaskGet", "TaskStop", "SendMessage", "TeamCreate", "TeamDelete", "SpawnTeammate", "ListTeams", "TaskCreate", "TaskUpdate", "ask_user",
+})
+
+# Skill 不得占用的名字：内置/元工具、旧注册名，以及权限层的命令与文件别名。
+# 注册表本身会拒绝同名覆盖，但桌面端先在不含内置工具的临时注册表里登记
+# Skill 工具，顺序差异会让 `Agent` 这类名字挤掉真正的元工具、并复用它的
+# 授权规则；在解析阶段拒绝最稳妥。大小写不敏感：权限层会归一化工具名。
+RESERVED_SKILL_TOOL_NAMES = frozenset(
+    {name.lower() for name in BUILTIN_TOOL_NAMES}
+    | {name.lower() for name in LEGACY_TOOL_NAMES}
+    | {"shell", "command", "readfile"}
+)
+
 
 def canonical_tool_name(name: str) -> str:
     """把旧名映射成现名；已经是现名或非内置工具的原样返回。"""
     return LEGACY_TOOL_NAMES.get(name, name)
 
 
-__all__ = ["LEGACY_TOOL_NAMES", "canonical_tool_name"]
+__all__ = [
+    "BUILTIN_TOOL_NAMES",
+    "LEGACY_TOOL_NAMES",
+    "RESERVED_SKILL_TOOL_NAMES",
+    "canonical_tool_name",
+]

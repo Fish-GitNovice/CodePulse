@@ -1,6 +1,9 @@
 """Shared context limits for request preparation and the usage meter."""
 
-from .const import AUTO_SAFETY_MARGIN, MANUAL_SAFETY_MARGIN, SUMMARY_OUTPUT_RESERVE
+from .const import (
+    AUTO_COMPACT_MIN_WINDOW, AUTO_COMPACT_TOKEN_LIMIT,
+    AUTO_SAFETY_MARGIN, MANUAL_SAFETY_MARGIN, SUMMARY_OUTPUT_RESERVE,
+)
 
 
 def safety_margin(window_tokens: int) -> int:
@@ -9,6 +12,8 @@ def safety_margin(window_tokens: int) -> int:
 
 def compaction_threshold(window_tokens: int) -> int:
     window = max(1, int(window_tokens))
+    if window >= AUTO_COMPACT_MIN_WINDOW:
+        return AUTO_COMPACT_TOKEN_LIMIT
     return max(window // 2, window - SUMMARY_OUTPUT_RESERVE - AUTO_SAFETY_MARGIN)
 
 

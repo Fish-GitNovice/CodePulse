@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 from codepulse import desktop_glass, desktop_theme as theme
 from codepulse import sessions as session_store
+from codepulse.agent import Phase, ToolEvent
 from codepulse.conversation import Conversation
 from codepulse.desktop_chat import ChatMessage, ChatTranscript
 from codepulse.llm import Message, ThinkingBlock
@@ -190,14 +191,16 @@ def test_clock_stays_separate_from_live_and_finished_elapsed_time(make_message):
     stamp = datetime(2025, 7, 16, 9, 5).timestamp()
     message = make_message(created_at=stamp)
     activity = message.add_activity(time.monotonic() - 90)
+    activity.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, Phase.START))
+    message.stream.flush()
     activity.tick()
-    assert activity.elapsed_label.text() == "已处理 1分30秒"
+    assert activity.elapsed_label.text() == "已处理 1m 30s"
     assert message.time_label.text() == "7月16日 09:05"
     activity.finish(elapsed_seconds=90)
     message._refresh_footer()
     assert activity.summary_toggle.isVisible() and activity.elapsed >= 90
-    assert activity.summary_toggle.text() == "已完成，用时 1分30秒"
-    assert not activity.summary_toggle.isEnabled()  # No empty disclosure.
+    assert activity.summary_toggle.text() == "已完成，用时 1m 30s"
+    assert activity.summary_toggle.isEnabled()  # 工具任务可以展开执行记录。
     assert message.time_label.text() == "7月16日 09:05"
     assert message.time_label.isVisible()
 
@@ -234,9 +237,11 @@ def test_process_precedes_answer_without_owning_its_content(make_message, qapp, 
 
 
 def test_elapsed_header_stays_above_reply_through_theme_changes_and_collapse(make_message, qapp):
-    message = make_message(text="回答正文。")
+    message = make_message(text="")
     activity = message.add_activity(time.monotonic())
+    activity.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, Phase.START))
     activity.add_reasoning("思考过程。")
+    message.append("回答正文。")
     assert activity.summary_toggle.isHidden()
     activity.finish(elapsed_seconds=15)
     activity.summary_toggle.click()
@@ -248,13 +253,13 @@ def test_elapsed_header_stays_above_reply_through_theme_changes_and_collapse(mak
             settle_layout(qapp)
             assert activity.activities_toggle.isVisible()
             assert activity.elapsed >= 15
-            assert '用时 15秒' in activity.activities_toggle.toolTip()
             if activity.isVisible():
                 assert bounds(activity, message).bottom() < bounds(message.body, message).top()
             assert message.body.isVisible() and '回答正文' in message.body.toPlainText()
     activity.set_show_elapsed(False)
     settle_layout(qapp)
     assert activity.activities_toggle.isVisible() and '用时' not in activity.activities_toggle.toolTip()
+    # 收尾行在开关关闭时只留结果词；摘要行 tooltip 同样不带用时。
     assert activity.process_content.isHidden()
     assert bounds(activity, message).bottom() < bounds(message.body, message).top()
 
@@ -290,17 +295,19 @@ def test_completion_arrow_never_hides_answer_or_its_actions(make_message, qapp, 
 @pytest.mark.parametrize('ending, title', [({}, '已完成'), ({'error': 'offline'}, '请求失败'),
                                         ({'stopped': True}, '已停止')])
 def test_completion_disclosure_reports_actual_outcome(make_message, qapp, ending, title):
-    message = make_message(text='保留已生成的正文。')
+    message = make_message(text='')
     activity = message.add_activity(time.monotonic())
+    activity.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, Phase.START))
     activity.add_reasoning('已有的思考记录。')
+    message.append('保留已生成的正文。')
     activity.finish(elapsed_seconds=2709, **ending)
     settle_layout(qapp)
     assert activity.summary_toggle.isVisible()
-    assert activity.summary_toggle.text() == title + '，用时 45分9秒'
+    assert activity.summary_toggle.text() == title + '，用时 45m 9s'
     assert message.body.isVisible()
     QTest.keyClick(activity.summary_toggle, Qt.Key.Key_Space)
     assert activity.activities_toggle.isVisible()
-    assert '用时 45分9秒' in activity.activities_toggle.toolTip()
+    assert '用时' not in activity.activities_toggle.toolTip()
     assert activity.process_content.isHidden()
     QTest.keyClick(activity.activities_toggle, Qt.Key.Key_Space)
     settle_layout(qapp)

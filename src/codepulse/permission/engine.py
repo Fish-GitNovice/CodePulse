@@ -15,7 +15,8 @@ from .persist import persist_local_allow, persist_local_directory
 from .rule import RuleSet, normalize_tool
 from .sandbox import PathSandbox
 
-READ_TOOLS = {"read", "read_image", "find", "search", "load_skill"}
+PATH_READ_TOOLS = {"read", "read_image", "read_document_image", "validate_file"}
+READ_TOOLS = PATH_READ_TOOLS | {"find", "search", "load_skill"}
 WRITE_TOOLS = {"write", "edit", "generate_image", "generate_video"}
 COMMAND_TOOLS = {"run"}
 NETWORK_TOOLS = {"web_search", "web_fetch", "get_weather"}
@@ -35,7 +36,7 @@ def _content(tool: str, args: dict[str, Any]) -> str:
         return str(args.get("query" if tool == "web_search" else "url", ""))
     if tool == "run":
         return command_identity(str(args.get("command", "")), args.get("shell"))
-    if tool in WRITE_TOOLS or tool in {"read", "read_image"}:
+    if tool in WRITE_TOOLS | PATH_READ_TOOLS:
         return str(args.get("path", ""))
     if tool == "load_skill":
         return str(args.get("name", ""))
@@ -45,8 +46,9 @@ def _content(tool: str, args: dict[str, Any]) -> str:
 
 
 class PermissionEngine:
-    def __init__(self, cwd: str | Path, mode: PermissionMode | None = None, *, user_dir: str | Path | None = None, sandbox: PathSandbox | None = None) -> None:
+    def __init__(self, cwd: str | Path, mode: PermissionMode | None = None, *, user_dir: str | Path | None = None, sandbox: PathSandbox | None = None, parent: PermissionEngine | None = None) -> None:
         self.cwd = Path(cwd).resolve()
+        self.parent = parent
         # 与工具层共享同一沙箱实例，additionalDirectories 的变更对两层同时生效。
         self.sandbox = sandbox if sandbox is not None else PathSandbox(self.cwd)
         self.rules = RuleSet(self.cwd, user_dir)
@@ -62,6 +64,9 @@ class PermissionEngine:
     def set_mode(self, mode: PermissionMode) -> None:
         if mode not in {"default", "acceptEdits", "plan", "bypassPermissions"}:
             raise ValueError(f"未知权限模式：{mode}")
+        if self.parent is not None:
+            levels = ("plan", "default", "acceptEdits", "bypassPermissions")
+            mode = levels[min(levels.index(mode), levels.index(self.parent.mode))]
         self.mode: PermissionMode = mode
 
     def cycle_mode(self) -> PermissionMode:
@@ -103,10 +108,22 @@ class PermissionEngine:
         return _content(tool, args)
 
     def check(self, tool_name: str, args: dict[str, Any]) -> PermissionDecision:
+        if self.parent is not None:
+            # Roles may reduce permissions, never exceed a parent or its denies.
+            self.set_mode(self.mode)
+            decision = self.parent.check(tool_name, args)
+            if decision.effect == "deny" and decision.code != "unknown_tool":
+                return decision
         tool = normalize_tool(tool_name)
         external = tool in self.external_tools
         dynamic = tool in self.skill_tools
         managed = tool in self.agent_tools
+        if tool == "deliver":
+            # 交付声明只登记「用户要的成品」路径，不读写文件；成品常在项目外
+            #（桌面上的作业），不能进 FILE_TOOLS——那会触发沙箱外路径确认。
+            if not isinstance(args.get("path"), str) or not args["path"].strip():
+                return PermissionDecision("deny", "参数 path 必须为有效字符串", "invalid_arguments")
+            return PermissionDecision("allow", "产物交付声明", "deliver_declaration")
         if tool not in FILE_TOOLS | COMMAND_TOOLS | SKILL_TOOLS | NETWORK_TOOLS | AUTOMATION_TOOLS and not external and not dynamic and not managed:
             return PermissionDecision("deny", f"未知工具：{tool_name}", "unknown_tool")
         if not isinstance(args, dict):
@@ -147,9 +164,11 @@ class PermissionEngine:
                 return PermissionDecision(rule[0], rule[1], "rule")
             if (tool, value) in self._session_allows:
                 return PermissionDecision("allow", "本次会话已允许", "session_allow")
-            if self.mode in {"acceptEdits", "bypassPermissions"}:
-                return PermissionDecision("allow", "只读联网查询", "mode_allow")
-            return PermissionDecision("ask", "将向互联网发送搜索词或读取指定网页，需要确认", "network_confirmation")
+            # Built-in research tools only query weather/search providers or
+            # read public pages. They neither control an authenticated browser
+            # nor run arbitrary MCP actions, and are available in default/plan
+            # mode too. Explicit rules above still take precedence.
+            return PermissionDecision("allow", "只读联网查询", "read_only")
         if external:
             rule = self.rules.evaluate(tool, tool)
             if rule and rule[0] == "deny":
@@ -182,12 +201,20 @@ class PermissionEngine:
             if dynamic:
                 return PermissionDecision("ask", "Skill 专属工具可能产生副作用，需要确认", "skill_confirmation")
             return PermissionDecision("ask", "委派子 Agent / 操作后台任务会启动独立上下文，需要确认", "agent_confirmation")
-        required = {"run": ("command",), "read": ("path",), "read_image": ("path",), "generate_image": ("prompt", "path"), "generate_video": ("prompt", "path"), "write": ("path", "content"), "edit": ("path", "old_string", "new_string"), "find": ("pattern",), "search": ("pattern",), "load_skill": ("name",), "install_skill": ("source",)}[tool]
+        required = {"run": ("command",), "read": ("path",), "read_image": ("path",), "read_document_image": ("path",), "validate_file": ("path",), "generate_image": ("prompt", "path"), "generate_video": ("prompt", "path"), "write": ("path", "content"), "edit": ("path", "old_string", "new_string"), "find": ("pattern",), "search": ("pattern",), "load_skill": ("name",), "install_skill": ("source",)}[tool]
         for key in required:
             if not isinstance(args.get(key), str) or (key not in {"content", "new_string"} and not args[key].strip()):
                 return PermissionDecision("deny", f"参数 {key} 必须为有效字符串", "invalid_arguments")
-        optional = {"path", "glob"} if tool == "search" else {"path"} if tool == "find" else {"size", "duration_seconds", "preset", "audio", "steps"} if tool == "generate_video" else {"size", "preset", "steps"} if tool == "generate_image" else {"timeout", "shell"} if tool == "run" else {"offset", "limit"} if tool == "read" else set()
+        optional = {"path", "glob"} if tool == "search" else {"path"} if tool == "find" else {"size", "duration_seconds", "preset", "audio", "steps"} if tool == "generate_video" else {"size", "preset", "steps"} if tool == "generate_image" else {"timeout", "shell"} if tool == "run" else {"offset", "limit"} if tool == "read" else {"index", "mode"} if tool == "read_document_image" else set()
         for key, item in args.items():
+            if tool == 'read_document_image' and key == 'mode':
+                if not isinstance(item, str) or item not in {'page', 'embedded'}:
+                    return PermissionDecision('deny', 'mode 必须是 page 或 embedded', 'invalid_arguments')
+                continue
+            if tool == 'read_document_image' and key == 'index':
+                if type(item) is not int or not 1 <= item <= 10000:
+                    return PermissionDecision('deny', 'index 必须是 1–10000 的整数', 'invalid_arguments')
+                continue
             if tool in {"generate_image", "generate_video"} and key == "steps":
                 if type(item) is not int or not 1 <= item <= 10000:
                     return PermissionDecision("deny", "steps 必须是 1–10000 的整数步数", "invalid_arguments")
@@ -236,11 +263,17 @@ class PermissionEngine:
             # 链上的每条命令一起授权（`run(git *)` 放行 `git status && 任意命令`）。
             # 拆不出段的命令（含管道、命令替换、重定向等）只有精确规则——历史
             # 「永久允许」与 = 前缀——可以放行，其余照旧落到会话授权 / 模式 / 询问。
-            if parts:
+            # 整串精确规则要先于逐段判定生效：它锁的是整条命令原文（含 && 与
+            # `[shell]` 前缀），比逐段放行更窄；不先看它，确认面板「始终允许」
+            # 存下的授权对链式命令和指定 shell 的命令永远轮不到，下次照样弹窗。
+            exact = self.rules.evaluate(tool, value, exact_only=True)
+            if exact and exact[0] == "allow":
+                rule = exact
+            elif parts:
                 segment_rules = [self.rules.evaluate(tool, part) for part in parts]
                 rule = segment_rules[0] if all(item and item[0] == "allow" for item in segment_rules) else None
             else:
-                rule = self.rules.evaluate(tool, value, exact_only=True)
+                rule = exact
         else:
             rule = self.rules.evaluate(tool, value)
         if rule:
@@ -254,7 +287,7 @@ class PermissionEngine:
             return PermissionDecision("deny", "规划模式只允许读取项目和写入 .codepulse/plans 规划文件", "plan_mode_blocked")
         # find/search 的规则和会话放行只约束模式，不约束搜索路径；项目外路径要单独确认。
         # read/write/edit 的规则按具体路径授权，可以放行项目外目标。
-        path_scoped = tool in {"read", "read_image", *WRITE_TOOLS} and (rule is not None or (tool, value) in self._session_allows)
+        path_scoped = tool in PATH_READ_TOOLS | WRITE_TOOLS and (rule is not None or (tool, value) in self._session_allows)
         if outside and self.mode != "bypassPermissions" and not path_scoped:
             return PermissionDecision(
                 "ask",
@@ -299,6 +332,10 @@ class PermissionEngine:
         """本会话已批准的 (工具, 内容) 授权集合。"""
         return frozenset(self._session_allows)
 
+    def bind_session_grants(self, grants: set[tuple[str, str]]) -> None:
+        """Share volatile grants across turns owned by the same session binding."""
+        self._session_allows = grants
+
     def adopt_session_grants(self, other: "PermissionEngine") -> None:
         """继承另一个引擎的会话授权。
 
@@ -310,7 +347,7 @@ class PermissionEngine:
     def allow_always(self, tool_name: str, args: dict[str, Any]) -> Path:
         tool = normalize_tool(tool_name)
         value = self._grant_value(tool, args)
-        if tool in WRITE_TOOLS or tool in {"read", "read_image"}:
+        if tool in WRITE_TOOLS | PATH_READ_TOOLS:
             value = str(self.sandbox.resolve(value))
         elif tool in {"find", "search"}:
             # find / search 是只读工具，本来就会走 READ_TOOLS 自动放行；唯一会弹窗的
@@ -324,9 +361,11 @@ class PermissionEngine:
                 if directory.is_file():
                     directory = directory.parent
                 path = persist_local_directory(self.cwd, directory)
+                self.rules.approve_local_directory(directory)
                 self.reload_rules()
                 return path
         path = persist_local_allow(self.cwd, tool, value)
+        self.rules.approve_local_rule(tool, value)
         self.reload_rules()
         return path
 

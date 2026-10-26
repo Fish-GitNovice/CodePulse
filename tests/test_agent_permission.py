@@ -80,7 +80,7 @@ def test_plan_mode_hides_writes_and_rejects_model_bypassing_definitions(tmp_path
         [ToolCallComplete("write", "write", {"path": "file", "content": "x"}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("plan only"), StreamEnd()],
     ], engine=PermissionEngine(tmp_path, "plan", user_dir=tmp_path / "user"))
-    assert {tool["name"] for tool in provider.requests[0].tools} == {"read", "read_image", "find", "search", "ask_user", "web_search", "web_fetch", "get_weather", "browser_snapshot", "schedule_list"}
+    assert {tool["name"] for tool in provider.requests[0].tools} == {"read", "read_image", "read_document_image", "validate_file", "find", "search", "ask_user", "web_search", "web_fetch", "get_weather", "browser_snapshot", "schedule_list", "verify_task", "task_executions"}
     assert provider.requests[0].reminder
     assert not (tmp_path / "file").exists()
     assert next(event.tool.result for event in events if event.tool and event.tool.result).code == "plan_mode_blocked"

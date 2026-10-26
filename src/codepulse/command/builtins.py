@@ -6,6 +6,7 @@ from .builtin_hook import handle_hooks
 from .builtin_skill import handle_skill
 from .builtin_worktree import handle_worktree
 from .builtin_schedule import handle_schedules
+from .builtin_continue import handle_continue
 from .command import Command, Kind
 from .registry import Registry
 from .ui import UI
@@ -37,6 +38,7 @@ async def permission(ui: UI, arguments: str = "") -> None:
         marker = "●" if mode == current else "○"
         lines.append(f"  {marker} {MODE_LABELS[mode]}（{mode}）：{MODE_DESCRIPTIONS[mode]}")
     lines.append("切换：Shift+Tab 循环切换；/permission mode <名称> 直接切换；/permission reload 重新读取规则。")
+    lines.append("项目规则：/permission policies 查看待确认配置和授权方式。")
     ui.println("\n".join(lines))
 
 
@@ -93,7 +95,9 @@ def register_builtins(reg: Registry) -> None:
         Command("memory", "查看记忆文件；rebuild / clear 管理记忆", Kind.LOCAL, memory, accepts_arguments=True, argument_kind=Kind.UI),
         Command("permission", "查看权限模式；mode <名称> 切换模式", Kind.LOCAL, permission, accepts_arguments=True, argument_kind=Kind.UI),
         Command("session", "查看当前会话标识与存档路径", Kind.LOCAL, session),
-        Command("schedules", "查看定时任务与结果；pause/resume/delete/run_now <id>", Kind.LOCAL, handle_schedules, accepts_arguments=True, argument_kind=Kind.UI),
+        Command("schedules", "查看定时任务与结果；pause/resume/delete/run_now/continue_run <id>", Kind.LOCAL, handle_schedules, accepts_arguments=True, argument_kind=Kind.UI),
+        Command('continue', '查看或续做中断执行 [执行ID]；resolve 核对外部操作', Kind.LOCAL, handle_continue,
+                accepts_arguments=True, argument_kind=Kind.PROMPT),
         # /review 不是内置命令：由内置 review Skill（fork 模式）接管。
         Command("skill", "列出已加载的 Skill", Kind.LOCAL, handle_skill),
         # Hook 规则列表，按事件分组显示，末尾标加载来源；`allow <名称>` 确认

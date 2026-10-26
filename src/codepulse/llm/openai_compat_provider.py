@@ -17,7 +17,7 @@ import openai as _openai
 from openai import AsyncOpenAI
 
 from ..config import ProviderConfig
-from ..reasoning import output_budget
+from ..reasoning import output_budget, reasoning_active, reasoning_floor, reasoning_reserve
 from . import (
     Request,
     StreamEnd,
@@ -61,6 +61,10 @@ class OpenAICompatProvider:
         self._configured_retries = cfg.max_retries
         self._name = cfg.name
         self._max_output_tokens = output_budget(cfg)
+        # 思考与正文共用 max_tokens：能力档位与压缩摘要靠这两个数把额度抬回来。
+        self._reasoning_active = reasoning_active(cfg)
+        self._reasoning_reserve = reasoning_reserve(cfg)
+        self._reasoning_floor = reasoning_floor(cfg)
         self._context_window = resolve_context_window(cfg.context_window, cfg.model, cfg.protocol)
         self._capabilities = cfg.capabilities
         self.strict_tools = cfg.strict_tools

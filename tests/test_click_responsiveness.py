@@ -1,0 +1,136 @@
+"""Bound expensive click work without dropping preview or model data."""
+from threading import Event
+from time import perf_counter
+from unittest.mock import Mock
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QPalette
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QPushButton
+
+from codepulse import desktop_theme as theme
+from codepulse.desktop_model_picker import ModelReasoningSelector
+from codepulse.desktop_workspace_terminal import PtyWorker
+from test_desktop_workspace import qapp, window, wait_until  # noqa: F401
+
+
+def test_large_model_picker_uses_visible_rows_and_keeps_keyboard_selection(window):
+    selector = ModelReasoningSelector()
+    selector.setParent(window)
+    selector.show()
+    for i in range(1000):
+        selector.addItem(f'model-{i}', i)
+    selector.setCurrentIndex(900)
+    selector.showPopup()
+    root = selector.popup
+    root.open_choices(root.rows[0])
+    page = root.choice_page
+    assert page.view is not None and page.model.rowCount() == 1000
+    assert len(page.findChildren(QPushButton)) == 0
+    assert page.view.currentIndex().row() == 900
+    QTest.keyClick(page.view, Qt.Key.Key_End)
+    assert page.view.currentIndex().row() == 999
+    QTest.keyClick(page.view, Qt.Key.Key_Down)
+    assert page.view.currentIndex().row() == 0
+    QTest.keyClick(page.view, Qt.Key.Key_Escape)
+    assert root.choice_page is None and root.isVisible()
+    root.open_choices(root.rows[0])
+    page = root.choice_page
+    QTest.keyClick(page.view, Qt.Key.Key_End)
+    QTest.keyClick(page.view, Qt.Key.Key_Return)
+    assert selector.currentIndex() == 999 and selector.popup is None
+    QTest.qWait(40)
+    selector.showPopup()
+    selector.popup.open_choices(selector.popup.rows[0])
+    page = selector.popup.choice_page
+    QApplication.processEvents()
+    first = page.model.index(0, 0)
+    page.view.scrollTo(first)
+    QApplication.processEvents()
+    QTest.mouseClick(page.view.viewport(), Qt.MouseButton.LeftButton,
+                     pos=page.view.visualRect(first).center())
+    assert selector.currentIndex() == 0 and selector.popup is None
+
+
+def test_large_preview_highlights_visible_blocks_and_recolors_after_scrolling(window):
+    workspace = window.file_workspace
+    path = window.project/'large.py'
+    source = 'value = "hello" # comment\n'*12000
+    path.write_text(source, encoding='utf-8')
+    workspace.open_file(path)
+    wait_until(lambda: not workspace._pending('preview'))
+    code = workspace.text
+    assert code.toPlainText() == source
+    doc = code.document()
+    assert doc.firstBlock().userState() == int(theme.is_dark())
+    assert doc.findBlockByNumber(10000).userState() == -1
+    code.verticalScrollBar().setValue(code.verticalScrollBar().maximum())
+    QApplication.processEvents()
+    visible = code.firstVisibleBlock()
+    assert visible.blockNumber() > 10000
+    assert visible.userState() == int(theme.is_dark())
+    window.apply_theme('dark' if not theme.is_dark() else 'light')
+    assert code.firstVisibleBlock().userState() == int(theme.is_dark())
+
+
+def test_theme_switch_preserves_parsed_markdown_selection_and_scroll(window, monkeypatch):
+    workspace = window.file_workspace
+    path = window.project/'article.md'
+    path.write_text('# Heading\n\nSome **text** and `code`.\n\n'*1000, encoding='utf-8')
+    workspace.open_file(path)
+    wait_until(lambda: not workspace._pending('preview'))
+    preview = workspace.document_preview
+    cursor = preview.textCursor()
+    cursor.setPosition(10)
+    cursor.setPosition(30, cursor.MoveMode.KeepAnchor)
+    preview.setTextCursor(cursor)
+    preview.verticalScrollBar().setValue(100)
+    before = preview.textCursor().selectedText(), preview.verticalScrollBar().value()
+    parse = Mock(wraps=preview.setMarkdown)
+    monkeypatch.setattr(preview, 'setMarkdown', parse)
+    for mode in ('dark', 'light'):
+        window.apply_theme(mode)
+        QApplication.processEvents()
+        assert preview.palette().color(QPalette.ColorRole.Text) == theme.token_color('ink')
+        assert preview.textCursor().selectedText() == before[0]
+        assert preview.verticalScrollBar().value() == before[1]
+    parse.assert_not_called()
+    path.write_text('# New content', encoding='utf-8')
+    workspace.refresh()
+    wait_until(lambda: not workspace._pending('preview'))
+    assert 'New content' in preview.toPlainText()
+    assert parse.call_count == 1
+
+
+def test_terminal_close_returns_before_slow_cleanup_and_ignores_retired_output(window, monkeypatch):
+    terminal = window.file_workspace.terminal_page
+    release = Event()
+    entered = Event()
+
+    def reader(_worker):
+        entered.set()
+        release.wait(3)
+
+    monkeypatch.setattr(PtyWorker, 'run', reader)
+    worker = PtyWorker([], window.project, (24, 80), terminal)
+    monkeypatch.setattr(worker, '_kill', lambda: release.wait(3))
+    received = []
+    worker.data.connect(received.append)
+    worker.ready.connect(lambda _: None)
+    worker.finished.connect(lambda _: None)
+    terminal.worker = worker
+    worker.start()
+    assert entered.wait(1)
+    try:
+        started = perf_counter()
+        terminal.shutdown()
+        assert perf_counter()-started < .15
+        assert terminal.worker is None and worker.stopped.is_set()
+        assert not worker.cleanup_done.is_set()
+        worker.data.emit('stale output')
+        QApplication.processEvents()
+        assert received == []
+    finally:
+        release.set()
+        terminal.shutdown(wait=True)
+    assert worker.cleanup_done.is_set() and not worker.thread.is_alive()

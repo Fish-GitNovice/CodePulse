@@ -15,8 +15,10 @@ from ..permission.sandbox import PathSandbox
 from .base import BaseTool, DEFAULT_BASH_TIMEOUT, DEFAULT_TIMEOUT, MAX_BASH_TIMEOUT, Result, Tool
 from .bash import Bash
 from .ctx import cwd_from_ctx, resolve_path, with_cwd
+from .deliver import Deliver
 from .files import EditFile, ReadFile, WriteFile
 from .images import ReadImage
+from .documents import ReadDocumentImage, ValidateFile
 from .generate_image import GenerateImage
 from .generate_video import GenerateVideo
 from .install_skill import InstallSkillTool
@@ -27,8 +29,10 @@ from .ask_user import AskUser
 from .web import WebFetch, WebSearch
 from .weather import GetWeather
 from .automation import Browser, BrowserSnapshot, Schedule, ScheduleList
+from .verification import VerifyTask
+from .continuation import TaskExecutions, ContinueTask
 
-__all__ = ["BaseTool", "DEFAULT_BASH_TIMEOUT", "DEFAULT_TIMEOUT", "MAX_BASH_TIMEOUT", "InstallSkillTool", "LoadSkillTool", "Result", "SkillTool", "Tool", "Registry", "cwd_from_ctx", "new_default_registry", "resolve_path", "with_cwd"]
+__all__ = ["BaseTool", "DEFAULT_BASH_TIMEOUT", "DEFAULT_TIMEOUT", "MAX_BASH_TIMEOUT", "Deliver", "InstallSkillTool", "LoadSkillTool", "Result", "SkillTool", "Tool", "Registry", "cwd_from_ctx", "new_default_registry", "resolve_path", "with_cwd"]
 
 
 class Registry:
@@ -167,7 +171,10 @@ def new_default_registry(cwd: Path | str | None = None, sandbox: PathSandbox | N
     """
     root = Path(cwd or Path.cwd()).resolve()
     registry = Registry(root, sandbox)
-    for cls in (ReadFile, ReadImage, WriteFile, EditFile):
+    for cls in (ReadFile, ReadImage, ReadDocumentImage, ValidateFile, WriteFile, EditFile):
+        registry.register(cls(root, sandbox=registry.sandbox))
+    registry.register(Deliver(root, sandbox=registry.sandbox))
+    for cls in (VerifyTask, TaskExecutions, ContinueTask):
         registry.register(cls(root, sandbox=registry.sandbox))
     registry.register(GenerateImage(root, sandbox=registry.sandbox))
     registry.register(GenerateVideo(root, sandbox=registry.sandbox))

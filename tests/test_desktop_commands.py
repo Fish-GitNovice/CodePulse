@@ -24,7 +24,7 @@ from codepulse.tool import new_default_registry
 class IdleThread:
     """Same stub the existing desktop tests use: never runs the worker."""
 
-    def __init__(self, *, target, daemon):
+    def __init__(self, *, target, daemon, **kwargs):
         self.target = target
 
     def start(self):
@@ -409,8 +409,8 @@ def test_preferences_restore_model_and_permission(window):
     )
     window._restore_preferences()
     assert window.provider_index == 1
-    assert window.permission_mode == "acceptEdits"
-    assert window.permission_menu.currentData() == "acceptEdits"
+    assert window.permission_mode == "default"
+    assert window.permission_menu.currentData() == "default"
     assert window.max_iterations == 200
     assert window.enabled_tools == {"read", "run"}
     assert window.show_usage is False

@@ -122,6 +122,7 @@ class ModelsPage:
         notify: Callable[[], None] | None = None,
         image_path: Path | None = None,
         video_path: Path | None = None,
+        read_config: Callable | None = None,
     ) -> None:
         self._layout = layout
         self._card = card
@@ -135,13 +136,14 @@ class ModelsPage:
         self._project = project
         self._image_path = image_path or config_path
         self._video_path_hint = video_path
+        from .image_generation import MappingSnapshot
+        self._read_config = read_config or MappingSnapshot()
         self._image_error = None
         self._renamed_images = {}
         self._draft.extend(self._image_entries())
         self._original = list(self._draft)
-        from .image_generation import read_mapping
         try:
-            raw = read_mapping(self._image_path).get("image_generation", {})
+            raw = self._read_config(self._image_path).get("image_generation", {})
             self._image_provider = raw.get("provider") if isinstance(raw, dict) else None
             self._image_provider = self._renamed_images.get(self._image_provider, self._image_provider)
         except (ConfigError, OSError):
@@ -159,12 +161,12 @@ class ModelsPage:
     def _image_entries(self):
         """Read unified and legacy image models without writing on navigation."""
         from .config import _config_from_mapping
-        from .image_generation import load_image_config, read_mapping
+        from .image_generation import load_image_config
         images = []
         local_names = {cfg.name for cfg in self._draft}
         for path in dict.fromkeys((self._config_path, self._image_path)):
             try:
-                data = read_mapping(path)
+                data = self._read_config(path)
                 raw_image = data.get("image_generation", {})
                 selected = raw_image.get("provider") if isinstance(raw_image, dict) else None
                 rows = []
@@ -190,7 +192,7 @@ class ModelsPage:
             try:
                 # Only migrate an actual legacy connection. A normal chat
                 # catalogue is already usable for images and needs no duplicate.
-                raw = read_mapping(self._image_path).get("image_generation", {})
+                raw = self._read_config(self._image_path).get("image_generation", {})
                 config = load_image_config(self._image_path) if isinstance(raw, dict) and raw.get("model") else None
                 if config is not None and config.backend == "openai" and config.configured:
                     name = "image-service"
@@ -230,7 +232,7 @@ class ModelsPage:
 
     # ── 组装 ──────────────────────────────────────────────
 
-    def build(self) -> AnimatedComboBox:
+    def build(self, *, selected_name=None) -> AnimatedComboBox:
         layout = self._layout
 
         self._overview = QWidget()
@@ -247,7 +249,7 @@ class ModelsPage:
         self.active_combo.hide()
         self.active_combo.currentIndexChanged.connect(lambda _index: self._render_list())
         self.active_combo.currentIndexChanged.connect(lambda _index: self._notify())
-        self._refresh_active_combo()
+        self._refresh_active_combo(selected_name)
 
         section = _row_label("模型", size=14)
         section.setObjectName("settingsSectionTitle")
@@ -283,11 +285,11 @@ class ModelsPage:
         self.comfyui_settings = ComfyUISettings(self.image_defaults, self._save_image_backend, self._overview)
         overview.addWidget(self.comfyui_settings)
         from .comfyui_video import video_config_path
-        from .image_generation import read_mapping
-        self._video_path = self._video_path_hint or video_config_path(self._project, fallback=self._image_path)
-        if "video_generation" not in read_mapping(self._video_path):
+        self._video_path = self._video_path_hint or video_config_path(
+            self._project, fallback=self._image_path, read_config=self._read_config)
+        if "video_generation" not in self._read_config(self._video_path):
             self._video_path = self._config_path
-        self._video_original = deepcopy(read_mapping(self._video_path).get("video_generation", {}))
+        self._video_original = deepcopy(self._read_config(self._video_path).get("video_generation", {}))
         video = deepcopy(self._video_original) if isinstance(self._video_original, dict) else {}
         if not video.get("base_url"):
             video["base_url"] = self.comfyui_settings.server.text()
@@ -313,6 +315,13 @@ class ModelsPage:
         layout.addStretch()
 
         self._render_list()
+        clear_snapshot = getattr(self._read_config, 'clear', None)
+        if clear_snapshot is not None:
+            clear_snapshot()
+        # Subsequent disk reloads must observe every external edit. The shared
+        # snapshot is only for initial construction, never for live updates.
+        from .image_generation import read_mapping
+        self._read_config = read_mapping
         return self.active_combo
 
     # ── 列表渲染 ──────────────────────────────────────────
@@ -499,15 +508,15 @@ class ModelsPage:
         if entries and self._config_path.exists():
             # Keep the raw environment reference when editing loaded configs.
             import os
-            import yaml
+            from .image_generation import read_mapping
             try:
-                data = yaml.safe_load(self._config_path.read_text(encoding='utf-8')) or {}
+                data = read_mapping(self._config_path)
                 for raw in data.get('providers', []):
                     if (raw.get('name') or raw.get('use')) == entries[0].name:
                         value = raw.get('api_key', '')
                         if isinstance(value, str) and '$' in value and os.path.expandvars(value) == entries[0].api_key:
                             credential = value
-            except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError):
+            except (OSError, ValueError, TypeError, AttributeError, ConfigError):
                 pass  # Saving still reports malformed/unwritable config files.
         self._editor = ProviderEditor(self._editor_holder, existing=self._draft,
             editing=entries, credential=credential,

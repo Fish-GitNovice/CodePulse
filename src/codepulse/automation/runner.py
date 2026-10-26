@@ -15,7 +15,7 @@ from .store import Store
 from .notifications import notify
 
 
-def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | None = None):
+def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | None = None, resume_from: str | None = None):
     store = Store(Path(home))
     try:
         task = store.get(task_id)
@@ -31,6 +31,13 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
             if revision is not None and task['spec'].get('revision') != revision:
                 return
             spec = task['spec']
+            if resume_from:
+                with store.connect() as db:
+                    previous = db.execute('SELECT task_id,project FROM runs WHERE id=?', (resume_from,)).fetchone()
+                if not previous or previous['task_id'] != task_id or previous['project'] != task['project']:
+                    raise ValueError('续做记录与任务不匹配')
+                spec = store.run_spec(resume_from)
+                task = {**task, 'spec': spec}
             if scheduled and spec.get('end_at') and datetime.fromisoformat(spec['end_at']) < datetime.now(timezone.utc):
                 return
             run_id = store.begin(task)
@@ -44,7 +51,7 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                     with logfile.open('wb') as output:
                         process = subprocess.Popen(
                             [sys.executable, '-m', 'codepulse.automation', 'execute', '--home', str(store.home),
-                             '--task-id', task_id, '--run-id', run_id],
+                             '--task-id', task_id, '--run-id', run_id] + (['--resume-from', resume_from] if resume_from else []),
                             cwd=task['project'], stdin=subprocess.DEVNULL, stdout=output, stderr=output,
                             **({'creationflags': subprocess.CREATE_NO_WINDOW} if sys.platform == 'win32' else {'start_new_session': True}),
                         )
@@ -61,8 +68,11 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                             raise
                     if process.returncode:
                         store.finish(run_id, 'failed', f'后台任务进程退出码 {process.returncode}；诊断：{logfile}')
-                    elif store.runs(task['project'], task_id)[0]['status'] == 'running':
-                        store.finish(run_id, 'failed', '后台进程未保存执行报告，请检查日志：' + str(logfile))
+                    else:
+                        with store.connect() as db:
+                            own_run = db.execute('SELECT status FROM runs WHERE id=?', (run_id,)).fetchone()
+                        if own_run is not None and own_run['status'] == 'running':
+                            store.finish(run_id, 'failed', '后台进程未保存执行报告，请检查日志：' + str(logfile))
                 except subprocess.TimeoutExpired:
                     store.finish(run_id, 'timeout', f'任务超过 {spec.get("timeout_seconds", 300)} 秒，已停止 Agent 进程。已提交的外部操作可能仍在执行，请核对后再重试。')
                 except Exception as exc:
@@ -83,7 +93,7 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
         store.finish(run_id, 'skipped', '此任务仍在执行，本次触发已跳过，避免重复副作用。')
 
 
-async def execute_agent(home: Path, task_id: str, run_id: str):
+async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: str | None = None):
     from ..agent import Agent
     from ..config import load_effective
     from ..conversation import Conversation
@@ -94,6 +104,9 @@ async def execute_agent(home: Path, task_id: str, run_id: str):
     from ..skills import ActiveSkills, Catalog
     from ..tool import new_default_registry
     from ..tool.load_skill import LoadSkillTool
+    from ..execution import ExecutionJournal, RecoveryBlocked
+    from ..memory.manager import MemoryManager
+    from ..runtime_services import connect_background_mcp, close_provider
 
     store = Store(home)
     # Snapshot at the start of this run; editing a task must not change an
@@ -105,9 +118,32 @@ async def execute_agent(home: Path, task_id: str, run_id: str):
         raise ValueError('执行记录与任务不匹配')
     project = run['project']
     provider = None
+    summary_provider = mcp = recovery_lease = None
     try:
+        journal = ExecutionJournal(project)
+        if resume_from:
+            with store.connect() as db:
+                previous = db.execute('SELECT task_id,project FROM runs WHERE id=?', (resume_from,)).fetchone()
+            if not previous or previous['task_id'] != task_id or previous['project'] != project:
+                raise RecoveryBlocked('续做记录与当前任务不匹配')
+            recovery_lease = journal.claim(resume_from)
+            recovery_lease.__enter__()
+            conversation, previous_execution = journal.restore(resume_from, claimed=True)
+            original = store.run_spec(resume_from)
+            if spec.get('execution') != original.get('execution') or spec.get('prompt') != original.get('prompt'):
+                raise RecoveryBlocked('续做必须沿用原执行定义和权限快照')
         config = load_effective(project)
         policy = spec.get('execution', {})
+        if resume_from:
+            current_policy = store.get(task_id, project)['spec'].get('execution', {})
+            levels = ['default', 'acceptEdits', 'bypassPermissions']
+            policy = dict(policy)
+            policy['permission_mode'] = levels[min(levels.index(policy.get('permission_mode', 'default')),
+                                                   levels.index(current_policy.get('permission_mode', 'default')))]
+            original_servers = policy.get('mcp_servers', {})
+            current_servers = current_policy.get('mcp_servers', {})
+            if any(current_servers.get(name) != fingerprint for name, fingerprint in original_servers.items()):
+                raise RecoveryBlocked('当前任务的 MCP 授权已改变，不能沿用原执行自动续做')
         selected = [item for item in config.providers if
                     item.name == policy.get('provider_name') and item.model == policy.get('provider_model')]
         if policy.get('provider_name') and not selected:
@@ -118,26 +154,46 @@ async def execute_agent(home: Path, task_id: str, run_id: str):
         # 摘要路由到同连接的廉价模型（可选）；无人值守长任务里压缩摘要的占比更高。
         summary_provider = summary_provider_for(provider_config)
         registry = new_default_registry(project)
+        mcp, mcp_problems = await connect_background_mcp(project, policy, registry)
         active = ActiveSkills()
         catalog = Catalog.load(project)
         registry.register(LoadSkillTool(catalog, active, registry))
         engine = PermissionEngine(project, mode=policy.get('permission_mode', 'default'), sandbox=registry.sandbox)
-        blocked = []
+        blocked = list(mcp_problems)
 
         async def no_interactive_approval(request):
             blocked.append(request.tool_name)
             return 'deny'
 
-        allowed = policy.get('allowed_tools', ['read', 'find', 'search', 'web_search', 'web_fetch', 'get_weather'])
-        allowed = [name for name in allowed if name not in {'schedule', 'schedule_list', 'ask_user'}]
+        allowed = policy.get('allowed_tools', ['read', 'find', 'search', 'web_search', 'web_fetch', 'get_weather', 'deliver'])
+        if policy.get('mcp_tool_scope') == 'servers':
+            allowed = list(set(allowed) | set(registry.external_permission_tools()))
+        if resume_from:
+            current_allowed = set(current_policy.get('allowed_tools', ['read', 'find', 'search', 'web_search', 'web_fetch', 'get_weather', 'deliver']))
+            if current_policy.get('mcp_tool_scope') == 'servers':
+                current_allowed.update(registry.external_permission_tools())
+            allowed = [name for name in allowed if name in current_allowed]
+        denied = ['schedule', 'schedule_list', 'ask_user', 'continue_task']
+        allowed = [name for name in allowed if name not in denied]
+        # deliver 只是把成品登记成产物，不写文件；它跟主应用一样常开。
+        # 老任务存的工具清单里没有它，这里补上，免得提示词要求登记却调用不到。
+        if 'deliver' not in allowed:
+            allowed.append('deliver')
         system = build_system_prompt(instructions=load_instructions(project),
+                                     memory=MemoryManager(project).build_system_reminder(),
                                      skills_catalog=render_skills_catalog(catalog.to_prompt_records()))
         agent = Agent(provider, registry, system, cwd=project, active_skills=active,
                       permission_engine=engine, permission_prompt=no_interactive_approval,
-                      allowed_tools=allowed, denied_tools=['schedule', 'schedule_list', 'ask_user'],
+                      allowed_tools=allowed, denied_tools=denied,
+                      tool_filter=lambda name: name in allowed,
                       max_iterations=30, summary_provider=summary_provider)
-        conversation = Conversation()
-        conversation.add_user('这是用户授权的定时任务。只完成下述目标；无人值守，需要人工确认时说明阻碍，不能扩大授权或创建新的定时任务。\n\n' + spec['prompt'])
+        agent.execution_journal, agent.requested_execution_id = journal, run_id
+        if resume_from:
+            agent.resume_execution_id = resume_from
+            conversation.add_user('用户要求续做原定时任务，保留已完成步骤，先核对实际状态，不得重复已完成或结果未知的外部操作。完成后验收原目标。')
+        else:
+            conversation = Conversation()
+            conversation.add_user('这是用户授权的定时任务。只完成下述目标；无人值守，需要人工确认时说明阻碍，不能扩大授权或创建新的定时任务。\n\n' + spec['prompt'])
         error = None
         outcome = 'failed'
         async for event in agent.run(conversation):
@@ -150,20 +206,36 @@ async def execute_agent(home: Path, task_id: str, run_id: str):
                 blocked.append(event.tool.name)
         answers = [message.content for message in conversation.history if message.role == 'assistant' and message.content]
         text = answers[-1] if answers else '任务未产生可交付的文本结果。'
-        status = 'failed' if error else 'needs_attention' if blocked or outcome != 'answered' else 'completed'
+        report = agent.completion_report
+        status = ('failed' if error else 'needs_attention' if blocked or outcome != 'answered'
+                  else 'completed' if report.get('status') == 'answered' else report.get('status', 'partial'))
+        text += '\n\n执行记录：' + run_id + '\n验收状态：' + status
+        if report.get('unverified_operations'):
+            text += '\n仍有步骤未经成果验收。'
         if blocked:
             text += '\n\n需要人工批准的工具：' + '、'.join(sorted(set(blocked)))
         if error:
             text += '\n\n模型或执行流程失败，请检查模型配置和后台日志。'
-        store.finish(run_id, status, text)
+        # 无人值守没人看过程区：成品路径得连同这次执行一起存下来，
+        # 任务详情页才能像聊天一样把卡片摆出来。
+        from ..artifacts import history_artifact_entries
+        store.finish(run_id, status, text,
+                     [{'path': str(path), 'note': note}
+                      for path, note in history_artifact_entries(conversation.history, project)])
+    except RecoveryBlocked as exc:
+        store.finish(run_id, 'needs_attention', str(exc))
     except Exception as exc:
         # Provider exceptions may include request URLs or credentials. Keep the
         # persisted report useful without copying arbitrary exception payloads.
         store.finish(run_id, 'failed', f'{type(exc).__name__}：任务无法完成，请检查模型连接、依赖、任务授权和工作目录。')
     finally:
-        client = getattr(provider, '_client', None)
-        if client is not None:
+        if recovery_lease is not None:
+            recovery_lease.__exit__(None, None, None)
+        for resource in (mcp, summary_provider, provider):
             try:
-                await client.close()
+                if resource is mcp and resource is not None:
+                    await resource.close()
+                else:
+                    await close_provider(resource)
             except Exception:
                 pass

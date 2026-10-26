@@ -49,6 +49,7 @@ from . import desktop_theme as theme
 from . import desktop_typography as typography
 from .desktop_typography import text_font
 from .desktop_popup import style_combo_popup
+from .glass.surface import window_corner_radius, window_surface_path
 from .desktop_wallpaper import WallpaperCanvas, compose_background
 from .llm.validator import resolve_context_window
 from .preferences import (
@@ -62,9 +63,8 @@ from .preferences import (
 )
 
 PERMISSION_TITLES = (
-    ("default", "请求批准"),
-    ("acceptEdits", "帮我批准"),
-    ("bypassPermissions", "完全访问权限"),
+    ("default", "默认"),
+    ("bypassPermissions", "完全访问"),
 )
 
 
@@ -130,7 +130,7 @@ class ContextPopup(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(7, 4, 7, 8)
         self.usage = _card_label(12, "#ffffff")
-        self.usage.setFont(text_font(13))
+        self.usage.setFont(text_font(12))
         self.usage.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.usage)
 
@@ -432,8 +432,11 @@ class SettingsPage(QDialog):
 
     def paintEvent(self, event):
         from .desktop_settings_style import palette
+        # 设置页铺满阅读区，底边就是窗口底边：按矩形填充会把窗口下方两个
+        # 圆角盖成直角（和侧栏、文件面板同一类问题）。
         with QPainter(self) as painter:
-            painter.fillRect(self.rect(), QColor(palette()["shell"]))
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(self)))
+            painter.fillPath(window_surface_path(self), QColor(palette()["shell"]))
 
     def accept(self):
         self.done(QDialog.DialogCode.Accepted)
@@ -956,6 +959,8 @@ def _apply_stored_preferences(preferences: Preferences, settings, provider_count
             {"version": 3, "network_tools_version":
                 settings.value(_preference_key("network_tools_version"), 0),
              "automation_tools_version": settings.value(_preference_key("automation_tools_version"), 0),
+             "document_tools_version": settings.value(_preference_key("document_tools_version"), 0),
+             "reliability_tools_version": settings.value(_preference_key("reliability_tools_version"), 0),
              name: normalised}, provider_count, fallback=base)
         values[name] = getattr(candidate, name)
     from .runtime_policy import AUTO_EXPAND_ARTIFACTS, MAX_AGENT_ITERATIONS

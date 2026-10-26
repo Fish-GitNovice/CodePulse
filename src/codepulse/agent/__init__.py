@@ -36,7 +36,7 @@ from ..permission.models import PermissionMode, PermissionRequest
 from ..prompt import build_system_prompt, gather_environment, plan_reminder, render_active_skills_block, render_capabilities, system_reminder
 from ..prompt.scoped import ScopedInstructions
 from ..tool import Registry, Result
-from ..toolnames import canonical_tool_name
+from ..toolnames import BUILTIN_TOOL_NAMES, canonical_tool_name
 from ..permission import FILE_TOOLS, PermissionEngine, PermissionPrompt
 from ..permission.sandbox import call_grants
 from .context import active_agent
@@ -65,20 +65,15 @@ CANCELLED_NOTICE = "本轮已取消，已保留当前对话历史。"
 ERROR_NOTICE = "本轮执行失败，已保留当前对话历史。"
 NO_PROGRESS_NOTICE = "检测到工具调用反复返回相同结果，已停止重复执行；当前对话和已完成的修改均已保留。"
 # 这些是系统自带工具，不走「Skill 专属工具」的自动注册——否则 Agent 与任务
-# 管理元工具的审批理由会被说成「Skill 专属工具」。
-BUILTIN_TOOL_NAMES = frozenset({
-    "read", "read_image", "generate_image", "generate_video", "write", "edit", "run", "find", "search", "load_skill", "install_skill",
-    "web_search", "web_fetch", "get_weather",
-    "browser", "browser_snapshot", "schedule", "schedule_list",
-    "Agent", "TaskList", "TaskGet", "TaskStop", "SendMessage", "TeamCreate", "TeamDelete", "SpawnTeammate", "ListTeams", "TaskCreate", "TaskUpdate", "ask_user",
-})
+# 管理元工具的审批理由会被说成「Skill 专属工具」。名单定义在 toolnames，
+# Skill 解析器共用同一份（见 RESERVED_SKILL_TOOL_NAMES）。
 # 元工具：注册进 registry 后要自动被权限引擎认识，否则会掉进「未知工具」被硬拒。
-META_TOOL_NAMES = ("Agent", "TaskList", "TaskGet", "TaskStop", "SendMessage", "TeamCreate", "TeamDelete", "SpawnTeammate", "ListTeams", "TaskCreate", "TaskUpdate", "ask_user")
+META_TOOL_NAMES = ("Agent", "TaskList", "TaskGet", "TaskStop", "SendMessage", "TeamCreate", "TeamDelete", "SpawnTeammate", "ListTeams", "TaskCreate", "TaskUpdate", "ask_user", "verify_task", "task_executions", "continue_task")
 # 这些是循环自己写进历史的提示语，取子 Agent 最终文本时要跳过它们。
 _SYNTHETIC_TEXTS = frozenset({MAX_ITERATIONS_NOTICE, UNKNOWN_TOOL_NOTICE, CANCELLED_NOTICE, ERROR_NOTICE, NO_PROGRESS_NOTICE})
 # 工具依赖的模型能力。未声明对应能力时不暴露、也拒绝执行：把本地图片塞进
 # 请求再等上游「看不见」，只会制造几分钟的静默超时和一张昂贵的无效请求。
-_CAPABILITY_TOOLS = {"read_image": "vision"}
+_CAPABILITY_TOOLS = {"read_image": "vision", "read_document_image": "vision"}
 
 
 def max_iterations_notice(limit: int) -> str:
@@ -122,7 +117,7 @@ def _retries_exhausted(exc: Exception, retries: int) -> Exception:
 Origin = str  # "main" | "definition" | "fork" | "skill"
 
 # 子 Agent 把审批请求升级到父界面：返回 (答复, 是否已处理)。
-# 答复取值与 permission_prompt 一致：allow_once / allow_always / deny。
+# 答复取值与 permission_prompt 一致：allow_once / allow_session / allow_always / deny。
 ApprovalUpgrader = Callable[[PermissionRequest], Awaitable[tuple[str, bool]]]
 
 
@@ -217,7 +212,7 @@ class Agent:
         if permission_mode is not None:
             self.permission_engine.set_mode(permission_mode)
         self.permission_mode = permission_mode
-        # 子 Agent 的 dontAsk 兜底：规则与沙箱都判过之后，Ask 直接当 Allow。
+        # 子 Agent 的 dontAsk：规则与沙箱都判过之后，Ask 一律拒绝——不询问不等于默认授权。
         self.dont_ask = dont_ask
         self.approval_upgrader = approval_upgrader
         self.origin = origin
@@ -238,6 +233,18 @@ class Agent:
         self.pending_clarification = None
         self.trace_context = {}
         self.turn_id = ''
+        self.execution_journal = None
+        from .context import current_caller
+        caller = current_caller()
+        if caller is not None and getattr(caller[0], 'execution_journal', None) is not None:
+            from ..execution import ExecutionJournal
+            self.execution_journal = (caller[0].execution_journal if self.cwd == caller[0].cwd
+                                      else ExecutionJournal(self.cwd))
+        self.execution_id = ''
+        self.resume_execution_id = ''
+        self.completion_report = {}
+        self._recovered_results = {}
+        self._uncertain_calls = set()
         self.file_history = file_history
         # 激活的 Skill（duck 类型：实现 activate/clear/snapshot 即可，见 skills.active）。
         self.active_skills = active_skills
@@ -450,7 +457,7 @@ class Agent:
         """
         if call.tool_name in self.capability_denied_tools:
             return Result(
-                "当前模型未声明图像输入能力，read_image 未执行；请改用支持视觉的模型后重试。",
+                f"当前模型未声明图像输入能力，{call.tool_name} 未执行；请改用支持视觉的模型后重试。",
                 True,
                 "vision_unavailable",
             )
@@ -507,9 +514,8 @@ class Agent:
             if decision.effect == "deny":
                 return Result(f"权限拒绝：{decision.reason}", True, decision.code)
             if decision.effect == "ask":
-                # 子 Agent 的 dontAsk 兜底：走到这里说明沙箱、黑名单和规则都没拦，
-                # 角色定义明确要求自动放行（能力边界由 disallowedTools 锁死）。
-                answer = "allow_once" if self.dont_ask else await self._resolve_ask(call, decision, approval_lock)
+                # Suppressing questions cannot turn missing consent into a grant.
+                answer = "deny" if self.dont_ask else await self._resolve_ask(call, decision, approval_lock)
                 if answer == "unavailable":
                     return Result(f"权限需要确认，但当前界面无法询问：{decision.reason}", True, "permission_denied")
                 if answer == "allow_always":
@@ -517,6 +523,8 @@ class Agent:
                         self.permission_engine.allow_always(call.tool_name, call.arguments)
                     except (OSError, ValueError) as exc:
                         return Result(f"无法保存永久授权，本次操作未执行；可改选本次允许。{exc}", True, "permission_persist_error")
+                elif answer == "allow_session":
+                    self.permission_engine.allow_for_session(call.tool_name, call.arguments)
                 elif answer == "allow_once":
                     self.permission_engine.allow_once(call.tool_name, call.arguments)
                 else:
@@ -537,7 +545,39 @@ class Agent:
             if unseen and not self.registry.is_read_only(call.tool_name):
                 return Result('已加载目标目录的项目规范，本次修改尚未执行。请先核对下一次请求中的适用目录规范，再提交修改。',
                               True, 'project_instructions_required')
-        return await self.registry.execute(call.tool_name, call.arguments)
+        from ..execution import encoded, mutation_uncertain
+        import hashlib
+        journal = self.execution_journal
+        fingerprint = hashlib.sha256(encoded([call.tool_name, call.arguments]).encode()).hexdigest()
+        if fingerprint in self._uncertain_calls:
+            return Result('此前相同操作的结果尚未确认，未再次提交；请先核对实际状态。', True, 'recovery_required')
+        if journal is not None and self.execution_id:
+            await asyncio.to_thread(journal.intent, self.execution_id, call,
+                                    self.registry.is_read_only(call.tool_name) and not call.tool_name.startswith('mcp__'))
+        cached = self._recovered_results.get(fingerprint)
+        if cached is not None:
+            result = Result(**cached)
+        else:
+            result = await self.registry.execute(call.tool_name, call.arguments)
+        if not result.is_error and call.tool_name in {'write', 'edit'}:
+            def check_write():
+                path = self.registry.get(call.tool_name).path(call.arguments['path'])
+                content = path.read_bytes()
+                passed = (content == call.arguments['content'].encode('utf-8') if call.tool_name == 'write'
+                          else call.arguments['new_string'] in content.decode('utf-8'))
+                return {'status': 'passed' if passed else 'failed', 'path': str(path),
+                        'sha256': hashlib.sha256(content).hexdigest(), 'scope': 'written_content'}
+            try:
+                result.verification = await asyncio.to_thread(check_write)
+                if result.verification['status'] == 'failed':
+                    result.is_error, result.code = True, 'verification_failed'
+            except (OSError, ValueError, UnicodeError) as exc:
+                result = Result(f'写入后的文件核验失败：{exc}', True, 'verification_failed')
+        if journal is not None and self.execution_id:
+            await asyncio.to_thread(journal.complete, self.execution_id, call, result)
+        if mutation_uncertain(result, self.registry.is_read_only(call.tool_name) and not call.tool_name.startswith('mcp__')):
+            self._uncertain_calls.add(fingerprint)
+        return result
 
     async def _resolve_ask(self, call: ToolCallComplete, decision, approval_lock: asyncio.Lock | None = None) -> str:
         """把 Ask 决策变成具体答复。
@@ -549,10 +589,14 @@ class Agent:
         if approval_lock is None:
             return await self._ask(request, call.tool_name)
         async with approval_lock:
+            # A preceding approval in this batch may have granted the session.
+            current = self.permission_engine.check(call.tool_name, call.arguments)
+            if current.effect != "ask":
+                return "allow_once" if current.effect == "allow" else "deny"
             return await self._ask(request, call.tool_name)
 
     async def _ask(self, request: PermissionRequest, tool_name: str) -> str:
-        """走升级回调或本 Agent 的审批通道；返回 allow_once / allow_always / deny。
+        """走升级回调或本 Agent 的审批通道；返回 allow_once / allow_session / allow_always / deny。
 
         子 Agent 的升级回调优先——它把请求转给父界面，并可以标注「来自哪个子
         Agent」；没有回调（或回调不处理）时退回本 Agent 自己的审批通道。
@@ -710,7 +754,27 @@ class Agent:
         # 的一步（Windows 上一次 0.6s 起步、冷启动可到 2s），而它只是"会话开始时的
         # 快照"，轮与轮之间重新跑一遍没有新信息。首轮仍照常刷新。
         environment = None
+        from ..verification import CompletionTracker
+        completion = CompletionTracker(self.cwd)
+        self.completion_report = {}
+        lease = None
+        journal_started = False
         try:
+            if self.execution_journal is not None:
+                from ..execution import policy_for
+                from uuid import uuid4
+                self.execution_id = getattr(self, 'requested_execution_id', '') or uuid4().hex
+                lease = self.execution_journal.claim(self.execution_id)
+                lease.__enter__()
+                policy = policy_for(self, include_runtime=True)
+                if self.resume_execution_id:
+                    completion = await asyncio.to_thread(
+                        self.execution_journal.restore_completion, self.resume_execution_id)
+                    self._recovered_results = await asyncio.to_thread(
+                        self.execution_journal.completed_mutations, self.resume_execution_id)
+                    policy['resumed_from'] = self.resume_execution_id
+                await asyncio.to_thread(self.execution_journal.begin, conv.messages(), policy, self.execution_id)
+                journal_started = True
             # 循环范围比轮次上限多一轮：最后那一轮是「收尾轮」，不再下发工具，
             # 只让模型把上一轮的工具结果读进去并给出结论（见下面的 final_round
             # 分支）。max_iterations 限制的是「能调工具的轮数」，不是总请求数。
@@ -974,15 +1038,24 @@ class Agent:
                     # Stop 只在自然停止前触发：取消与出错路径不触发。
                     await self._dispatch_hook(HookEvent.STOP, iter=iteration)
                     outcome = 'answered'
+                    self.completion_report = completion.assessment()
+                    if self.completion_report['status'] in {'partial', 'needs_attention'}:
+                        yield Event(notice='任务还有未完成或未经核验的步骤，已记录为'
+                                    + ('“需要核对”。' if self.completion_report['status'] == 'needs_attention' else '“部分完成”。'),
+                                    notice_kind='verification')
                     yield Event(done=True, outcome=outcome, stop_reason=active_response.end.stop_reason if active_response.end else "end_turn")
                     return
                 self._save(conv, active_response)
                 self._usage(conv, active_response, request)
                 response_saved = True
                 pending_calls = list(active_response.calls)
+                if journal_started:
+                    await asyncio.to_thread(self.execution_journal.checkpoint, self.execution_id, conv.messages())
                 yield Event(commit=True)
                 results = completed_results
                 def accept_result(call, result):
+                    completion.observe(call, result, read_only=self.registry.is_read_only(call.tool_name)
+                                       and not call.tool_name.startswith('mcp__'))
                     results.append(ToolResultBlock(call.tool_id, result.to_content(), result.is_error, result.image))
                     request.audit('tool_result', tool_name=call.tool_name, tool_id=call.tool_id,
                                   code=result.code, is_error=result.is_error)
@@ -1000,6 +1073,8 @@ class Agent:
                 order = {call.tool_id: index for index, call in enumerate(active_response.calls)}
                 results.sort(key=lambda result: order[result.tool_use_id])
                 conv.add_tool_results(results)
+                if journal_started:
+                    await asyncio.to_thread(self.execution_journal.checkpoint, self.execution_id, conv.messages())
                 pending_calls = []
                 if any(self._result_code(item.content) == 'redundant_clarification' for item in results):
                     rejected_clarifications += 1
@@ -1066,6 +1141,15 @@ class Agent:
             await self._dispatch_hook(HookEvent.NOTIFICATION, kind="stream_error", detail=f"{type(exc).__name__}: {exc}")
             yield Event(err=exc, outcome='failed')
         finally:
+            try:
+                self.completion_report = completion.assessment()
+                if journal_started:
+                    status = self.completion_report['status'] if outcome == 'answered' else outcome
+                    await asyncio.to_thread(self.execution_journal.checkpoint, self.execution_id, conv.messages(),
+                                            status=status, report=self.completion_report)
+            finally:
+                if lease is not None:
+                    lease.__exit__(None, None, None)
             self._trace.write('outcome', outcome=outcome,
                               duration_ms=round((time.perf_counter() - turn_started) * 1000, 3))
 

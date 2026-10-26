@@ -17,8 +17,8 @@ from .desktop_popup import POPUP_MARGIN, PopupToggle, WhitePopup, popup_open
 from .desktop_ui import (
     ChevronAnimator, HoverSuppressionMixin, KeyboardFocusMixin, SectionHeading, draw_chevron, ui_font, elide,
 )
-from .desktop_typography import text_font
-from .glass.surface import permission_icon
+from .desktop_typography import text_font, ui_px, set_ui_height
+from .glass.surface import permission_icon, window_corner_radius, window_surface_path
 
 
 SETTINGS_GEAR = (Path(__file__).parent / "assets" / "settings-general.svg").read_text(encoding="utf-8").split("\n")[1]
@@ -41,13 +41,41 @@ def glyph(name, color, dpr=1, size=18):
 
 
 class NavigationSidebar(QFrame):
+    def _set_scrollbar_hover(self, hovered):
+        scroll = self.findChild(QScrollArea, 'navigationScroll')
+        if scroll is None:
+            return
+        bar = scroll.verticalScrollBar()
+        if bar.property('sidebarHovered') == hovered:
+            return
+        bar.setProperty('sidebarHovered', hovered)
+        bar.style().unpolish(bar)
+        bar.style().polish(bar)
+        bar.update()
+
+    def enterEvent(self, event):
+        self._set_scrollbar_hover(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._set_scrollbar_hover(False)
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self._set_scrollbar_hover(False)
+        super().hideEvent(event)
+
     def paintEvent(self, event):
-        super().paintEvent(event)
-        # Keep the divider one physical pixel wide at Windows display scales.
-        ratio = self.devicePixelRatioF()
-        pixel = 1.0 / ratio
-        right = int(self.width() * ratio + 0.5) / ratio
+        # 侧栏顶到窗口左下角，底色不能交给样式表的矩形背景——那样窗口的
+        # 左下圆角会被它盖成直角（用户报过「四个角不一致」）。这里沿窗口
+        # 外形填充，和顶栏、阅读区走同一个形状。
         with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(self)))
+            painter.fillPath(window_surface_path(self), theme.token_color("sidebar"))
+            # Keep the divider one physical pixel wide at Windows display scales.
+            ratio = self.devicePixelRatioF()
+            pixel = 1.0 / ratio
+            right = int(self.width() * ratio + 0.5) / ratio
             painter.fillRect(
                 QRectF(right - pixel, 0, pixel, self.height()),
                 theme.token_color("sidebar_border"),
@@ -83,11 +111,11 @@ class StarterButton(QPushButton):
 class NavigationButton(QPushButton):
     """Icon, label and trailing metadata without whitespace-based alignment."""
 
-    def __init__(self, title, symbol, *, elevated=False, inline=False):
+    def __init__(self, title, symbol, *, elevated=False, compact=False):
         super().__init__(title)
         self.symbol, self.elevated = symbol, elevated
-        self.inline = inline
-        self.setFixedHeight(42)
+        self.compact = compact
+        self.setFixedHeight(34 if compact else 42)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def paintEvent(self, event):
@@ -97,15 +125,18 @@ class NavigationButton(QPushButton):
             fill = "accent_soft" if self.isChecked() else "hover" if self.underMouse() or self.hasFocus() else "sheet" if self.elevated else "sidebar"
             p.setBrush(theme.token_color(fill))
             p.setPen(theme.border_pen() if self.elevated else Qt.PenStyle.NoPen)
-            if self.inline:
-                p.drawRect(area)
-            else:
-                p.drawRoundedRect(area, 10, 10)
+            # 悬停/选中底一律圆角：侧栏底部的「设置」以前画直角矩形，比上面
+            # 每一项都硬一截，用户报过「就它是方角」。
+            radius = 8 if self.compact else 10
+            p.drawRoundedRect(area, radius, radius)
             ink = "accent" if self.isChecked() else "ink_soft"
-            glyph(self.symbol, theme.token(ink), self.devicePixelRatioF(), size=20).paint(p, 12, 11, 20, 20)
+            icon_size = 16 if self.compact else 20
+            glyph(self.symbol, theme.token(ink), self.devicePixelRatioF(), size=icon_size).paint(
+                p, 12, (self.height()-icon_size)//2, icon_size, icon_size)
             p.setPen(theme.token_color(ink))
-            p.setFont(ui_font(15, 500))
-            p.drawText(QRectF(38, 0, self.width()-90, self.height()), Qt.AlignmentFlag.AlignVCenter, self.text())
+            p.setFont(ui_font(13 if self.compact else 15, 500))
+            p.drawText(QRectF(34 if self.compact else 38, 0, self.width()-90, self.height()),
+                       Qt.AlignmentFlag.AlignVCenter, self.text())
             trailing = self.property("trailing") or ""
             p.setPen(theme.token_color("muted"))
             p.setFont(ui_font(12))
@@ -113,7 +144,7 @@ class NavigationButton(QPushButton):
 
 
 class ProjectRow(QPushButton):
-    """侧栏空间行：文件夹（合着/打开）+ 名称 + 会话数。
+    """侧栏空间行：文件夹（合着/打开）+ 名称 +（悬停时）行尾「+」。
 
     空间导航只有这一处：一行一个空间，点开一个空间，它下面的会话直接列在下面
     （参考界面就是这个结构）。原「空间工作区」总览页（一屏大卡片）已删除——
@@ -122,30 +153,43 @@ class ProjectRow(QPushButton):
     展开状态由**文件夹本身**表达：收起是合着的文件夹，展开是掀开盖子的文件夹。
     原来左侧还画一枚折叠箭头，箭头 + 文件夹两个符号挤在一行，视觉噪音太大，
     按用户要求整枚去掉。
+
+    行尾原来是会话数，现在改成悬停才出现的「+」：整行点击仍是开合，
+    只有「+」这一小块新建会话（``newSessionRequested``）。会话数只剩无障碍名里
+    那一份——眼睛看的是入口，数量对日常操作没意义。
     """
 
+    newSessionRequested = Signal()
+
     HEIGHT = 32
-    # 文件夹、文字、计数的横向锚点，写成一处方便对齐会话列表的缩进
+    # 文件夹、文字、行尾动作的横向锚点，写成一处方便对齐会话列表的缩进
     FOLDER_LEFT = 9
     TEXT_LEFT = 31
     ICON_SIZE = 16
     COUNT_RESERVE = 30
+    # 「+」的命中区：比字形宽，方便点中；右边缘留 8px 呼吸位
+    ACTION_SIZE = 20
+    ACTION_RIGHT = 8
 
     def __init__(self, title, count, *, expanded=False, symbol="folder"):
         super().__init__(title)
         self.count = count
         self.symbol = symbol
-        self.setFixedHeight(self.HEIGHT)
+        self._plus_hover = False
+        self._plus_armed = False
+        set_ui_height(self, self.HEIGHT)
         # The painter elides long names; a native button's text minimum must
         # not widen this row beyond the shared scrolling viewport.
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setObjectName("projectTreeRow")
-        self.setAccessibleName(f"{title}，{count} 条会话")
+        self.setAccessibleName(f"{title}，{count} 条会话，行尾加号新建会话")
         self.setProperty("expanded", expanded)
         # 悬停态自己画，必须开 WA_Hover：否则 QPushButton 的 enter/leave 不会
         # 触发重绘，鼠标划过去整行毫无反应。
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        # 「+」要单独判悬停（变色），得靠 mouseMove 而不是整行的 enter。
+        self.setMouseTracking(True)
 
     def _icon_name(self):
         """默认工作区使用工作区图标，目录行跟着开合换文件夹。"""
@@ -153,35 +197,80 @@ class ProjectRow(QPushButton):
             return self.symbol
         return "folder_open" if self.property("expanded") else "folder_closed"
 
+    def _plus_rect(self):
+        return QRectF(self.width() - self.ACTION_RIGHT - self.ACTION_SIZE,
+                      (self.height() - self.ACTION_SIZE) / 2,
+                      self.ACTION_SIZE, self.ACTION_SIZE)
+
+    def _shows_plus(self):
+        return self.underMouse() or self.hasFocus()
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self.update()
+
+    def leaveEvent(self, event):
+        self._plus_hover = self._plus_armed = False
+        super().leaveEvent(event)
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        hover = self._plus_rect().contains(event.position())
+        if hover != self._plus_hover:
+            self._plus_hover = hover
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event):
+        # 「+」的命中判定不看悬停：合成点击（和辅助输入）落在这一小块时
+        # 也应该新建会话，而不是把空间开合一次。
+        if event.button() == Qt.MouseButton.LeftButton and self._plus_rect().contains(event.position()):
+            self._plus_armed = True
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._plus_armed:
+            self._plus_armed = False
+            inside = self._plus_rect().contains(event.position())
+            event.accept()
+            if inside:
+                self.newSessionRequested.emit()
+            return
+        super().mouseReleaseEvent(event)
+
     def paintEvent(self, event):
         with QPainter(self) as p:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             area = QRectF(self.rect()).adjusted(1, 1, -1, -1)
-            active = bool(self.property("projectActive"))
-            if active:
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(theme.token_color("accent_soft"))
-                p.drawRoundedRect(area, 7, 7)
-            elif self.underMouse() or self.hasFocus():
+            # 空间行不跟随"当前会话"涂底色：高亮只属于被点的那一行会话，
+            # 这里只剩悬停/聚焦一层反馈。
+            if self.underMouse() or self.hasFocus():
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(theme.token_color("hover"))
                 p.drawRoundedRect(area, 7, 7)
             middle = area.center().y()
-            folder = glyph(self._icon_name(), theme.token("accent" if active else "muted"),
+            folder = glyph(self._icon_name(), theme.token("muted"),
                            self.devicePixelRatioF(), self.ICON_SIZE)
             folder.paint(p, self.FOLDER_LEFT, round(middle - self.ICON_SIZE / 2),
                          self.ICON_SIZE, self.ICON_SIZE)
             name_font = ui_font(14, 500)
             p.setFont(name_font)
-            p.setPen(theme.token_color("accent" if active else "ink_soft"))
+            p.setPen(theme.token_color("ink_soft"))
             width = max(1, self.width() - self.TEXT_LEFT - self.COUNT_RESERVE)
             p.drawText(QRectF(self.TEXT_LEFT, area.top(), width, area.height()),
                        Qt.AlignmentFlag.AlignVCenter, elide(self.text(), name_font, width))
-            if self.count:
-                p.setFont(ui_font(12))
-                p.setPen(theme.token_color("muted"))
-                p.drawText(area.adjusted(0, 0, -9, 0),
-                           Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, str(self.count))
+            if self._shows_plus():
+                # 用两笔线画「+」而不是字体字形：小字号下加号容易被抗锯齿吃细。
+                pen = QPen(theme.token_color("accent" if self._plus_hover else "muted"),
+                           1.5 if self._plus_hover else 1.3)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                p.setPen(pen)
+                center = self._plus_rect().center()
+                arm = 4.5
+                p.drawLine(QPointF(center.x()-arm, center.y()), QPointF(center.x()+arm, center.y()))
+                p.drawLine(QPointF(center.x(), center.y()-arm), QPointF(center.x(), center.y()+arm))
 
 
 class WorkspacePicker(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
@@ -209,7 +298,7 @@ class WorkspacePicker(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
         self.popup = None
         self.chevron = ChevronAnimator(self)
         self.chevron.changed.connect(self.update)
-        self.setFixedHeight(self.HEIGHT)
+        set_ui_height(self, self.HEIGHT)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setObjectName("workspacePicker")
         self.setAccessibleName("选择空间")
@@ -365,7 +454,7 @@ class WorkspaceRow(QPushButton):
         self.popup = popup
         self.checked = checked
         self.add = add
-        self.setFixedHeight(self.HEIGHT)
+        set_ui_height(self, self.HEIGHT)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(title)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
@@ -416,7 +505,7 @@ class WorkspaceRow(QPushButton):
 class WorkspacePopup(WhitePopup):
     """带即时搜索的项目菜单，当前项目只用右侧勾选表示。"""
 
-    corner_radius = 18
+    corner_radius = 12
     MAX_VISIBLE_ROWS = 8
 
     def __init__(self, picker, entries, current, on_choose, on_add):
@@ -431,7 +520,7 @@ class WorkspacePopup(WhitePopup):
         self.search.setObjectName("workspaceSearch")
         self.search.setPlaceholderText("搜索项目")
         self.search.setAccessibleName("搜索项目")
-        self.search.setFixedHeight(36)
+        set_ui_height(self.search, 30)
         self.search.addAction(glyph("search", theme.token("muted"), self.devicePixelRatioF(), 16),
                               QLineEdit.ActionPosition.LeadingPosition)
         theme.style_widget(self.search, """
@@ -463,7 +552,7 @@ class WorkspacePopup(WhitePopup):
             self.project_rows.append(row)
         self.empty = QLabel("未找到项目", self.list_widget)
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.empty.setFixedHeight(40)
+        set_ui_height(self.empty, 40)
         theme.style_widget(self.empty, "color:@muted; background:transparent;")
         self.list_layout.addWidget(self.empty)
         layout.addSpacing(4)
@@ -473,7 +562,7 @@ class WorkspacePopup(WhitePopup):
         add.clicked.connect(self.add_space)
         layout.addWidget(add)
         self.rows.append(add)
-        self.setFixedWidth(276)
+        self.setFixedWidth(ui_px(260))
         self.search.textChanged.connect(self.filter_projects)
         self.filter_projects("")
 
@@ -494,7 +583,7 @@ class WorkspacePopup(WhitePopup):
             row.setVisible(matches)
             visible += matches
         self.empty.setVisible(visible == 0)
-        self.scroll.setFixedHeight(min(visible, self.MAX_VISIBLE_ROWS) * WorkspaceRow.HEIGHT if visible else 40)
+        self.scroll.setFixedHeight(min(visible, self.MAX_VISIBLE_ROWS) * ui_px(WorkspaceRow.HEIGHT) if visible else ui_px(40))
         self.list_layout.invalidate()
         self.layout().invalidate()
         self.adjustSize()
@@ -603,7 +692,7 @@ class HeadingRow(QWidget):
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(4)
-        self.setFixedHeight(26)
+        set_ui_height(self, 26)
 
     def reveal(self, shown):
         for index in range(self.layout().count()):
@@ -666,6 +755,7 @@ def build_navigation(n):
     # section widths stay at their shorter size as content expands/collapses.
     w.navigation_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
     navigation_bar = w.navigation_scroll.verticalScrollBar()
+    navigation_bar.setProperty('sidebarHovered', False)
     navigation_bar.rangeChanged.connect(lambda low, high: navigation_bar.setEnabled(high > low))
     navigation_bar.setEnabled(False)
     navigation_bar.valueChanged.connect(n._hide_session_card)
@@ -681,7 +771,7 @@ def build_navigation(n):
     # 空间在前，点开一个空间，它下面的会话直接列在空间行下方（参考界面就是这个
     # 结构）。跨空间的「最近」区在下面单独成区；`w.sessions_box` 仍不上屏——
     # Ctrl+R 恢复、按 id 打开会话还依赖它。
-    # 「空间」标题与「最近」同款：可点按折叠整棵空间树（⌄/›），＋悬停本行才显示。
+    # 「空间」标题可点按折叠整棵空间树（⌄/›），添加空间的＋悬停本行才显示。
     theme.style_widget(w.projects_heading,
         'QPushButton { text-align:left; color:@muted; background:transparent; border:0; padding:0;'
         ' font-size:12px; font-weight:500; letter-spacing:.3px; }'
@@ -739,14 +829,9 @@ def build_navigation(n):
         'QPushButton:hover { color:@ink; }')
     w.recent_heading.toggled.connect(w._toggle_recent_section)
     w.recent_heading.hide()
-    w.recent_add = side_tool("plus", "新任务", w.new_chat)
-    w.recent_add.setProperty("hoverReveal", True)
-    w.recent_add.setToolTip("新建会话")
-    w.recent_add.hide()
     recent_row = HeadingRow()
     w.recent_heading.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
     recent_row.layout().addWidget(w.recent_heading, 1)
-    recent_row.layout().addWidget(w.recent_add)
     w.recent_row = recent_row
     sections.addWidget(recent_row)
     from .desktop_navigation import ConversationDelegate
@@ -765,11 +850,11 @@ def build_navigation(n):
     w.recent_box.itemClicked.connect(w._queue_selected_session)
     w.recent_box.menuRequested.connect(
         lambda pos, source=w.recent_box: w.conversation_view._show_session_menu(pos, source=source))
-    n.bind_hover_card(w.recent_box)
+    n.bind_listing(w.recent_box)
     sections.addWidget(w.recent_box)
     w.recent_reveal = HeightDisclosure(w.recent_box, fit_height=True)
     sections.addStretch()
-    settings = NavigationButton('设置', 'settings', inline=True)
+    settings = NavigationButton('设置', 'settings', compact=True)
     settings.setObjectName('aetherNav')
     settings.setCheckable(True)
     settings.setProperty('navigationGlyph', 'settings')
@@ -805,7 +890,7 @@ def build_navigation(n):
 def refresh_navigation(n):
     w = n.w
     theme.style_widget(w.navigation_sidebar,
-        "QFrame#aetherSidebar { background:@sidebar; border:0; }"
+        "QFrame#aetherSidebar { background:transparent; border:0; }"
         "QPushButton#aetherNav { text-align:left; padding:8px 12px; border-radius:10px; color:@ink_soft; }"
         "QPushButton#aetherNav:checked { background:@accent_soft; color:@accent; }"
         "QPushButton#aetherNewChat { background:@sheet; border:1px solid @border; border-radius:11px; padding:8px 10px; font-size:14px; text-align:left; }"
@@ -820,7 +905,9 @@ def refresh_navigation(n):
         "QScrollArea#navigationScroll { background:transparent; border:0; }"
         "QScrollArea#navigationScroll > QWidget > QWidget { background:transparent; }"
         "QScrollArea#navigationScroll QScrollBar:vertical { width:6px; margin:0; background:transparent; }"
-        "QScrollArea#navigationScroll QScrollBar::handle:vertical { margin:0 1px; border-radius:2px; }"
+        "QScrollArea#navigationScroll QScrollBar::handle:vertical { background:transparent; margin:0 1px; border-radius:2px; }"
+        "QScrollArea#navigationScroll QScrollBar[sidebarHovered=\"true\"]::handle:vertical:enabled { background:@faint; }"
+        "QScrollArea#navigationScroll QScrollBar[sidebarHovered=\"true\"]::handle:vertical:enabled:hover { background:@muted; }"
         "QScrollArea#navigationScroll QScrollBar::handle:vertical:disabled { background:transparent; }")
     for button in w.navigation_sidebar.findChildren(QPushButton):
         name = button.property("navigationGlyph")

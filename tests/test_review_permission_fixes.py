@@ -47,6 +47,10 @@ def test_additional_directories_are_visible_to_both_layers(tmp_path):
     registry = new_default_registry(project)
     engine = PermissionEngine(project, sandbox=registry.sandbox)
 
+    assert not registry.sandbox.contains(trusted / "note.txt")
+    policy = next(item for item in engine.rules.policies if item.scope == "project")
+    engine.rules.trust_config("project", policy.fingerprint)
+    engine.reload_rules()
     assert registry.sandbox.contains(trusted / "note.txt")
     assert engine.sandbox is registry.sandbox
     assert engine.check("read", {"path": str(trusted / "note.txt")}).allowed

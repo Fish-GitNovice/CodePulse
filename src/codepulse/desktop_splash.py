@@ -33,13 +33,12 @@ from PySide6.QtCore import (
     QByteArray, QEasingCurve, QPropertyAnimation, QRectF, Qt, QTimer,
 )
 from PySide6.QtGui import (
-    QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen,
+    QColor, QLinearGradient, QPainter, QPainterPath, QPen,
 )
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QWidget
 
 from . import desktop_typography as typography
-from .font_catalog import FONT_FAMILY, FONT_STACK
 
 
 ASSETS = Path(__file__).parent / "assets"
@@ -231,13 +230,9 @@ class SplashScreen(QWidget):
         p.fillPath(fill, grad)
 
         # 状态文字放在进度条下方，居中、极小
-        mf = QFont(FONT_FAMILY)
-        mf.setFamilies(list(FONT_STACK))
-        mf.setPixelSize(13)
-        mf.setWeight(QFont.Medium)
-        p.setFont(mf)
+        p.setFont(typography.text_font(13))
         p.setPen(DARK_SLOGAN if self._is_dark() else SLOGAN_GREY)
-        p.drawText(QRectF(0, bar_y + 14, w, 20),
+        p.drawText(QRectF(0, bar_y + 14, w, typography.ui_px(20)),
                    Qt.AlignHCenter | Qt.AlignVCenter, self._message)
 
     # ---- 动画 --------------------------------------------------------

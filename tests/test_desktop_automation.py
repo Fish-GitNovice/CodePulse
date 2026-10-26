@@ -85,7 +85,7 @@ def test_template_saves_task_and_selects_returned_id(task_workspace):
     created = next(args for method, _project, args in calls if method == 'schedule')
     assert created['trigger'] == 'cron' and created['cron'] == '0 8 * * 5'
     assert sum(method == 'schedule' for method, _project, _args in calls) == 1
-    assert created['_execution'] == {'permission_mode': 'default', 'allowed_tools': ['read', 'web_search'],
+    assert created['_execution'] == {'permission_mode': 'default', 'allowed_tools': ['deliver', 'read', 'web_search'], 'mcp_servers': {}, 'mcp_tool_scope': 'servers',
                                       'provider_name': 'local', 'provider_model': 'test-model'}
     assert page.selected_id() == 'b' * 32
     assert page.tasks_heading.text() == '已安排'
@@ -126,7 +126,7 @@ def test_task_chat_permission_selector_persists_full_policy(task_workspace):
     # 切权限不得重置已保存的模型与工具清单。
     assert update['_execution']['provider_model'] == 'test-model'
     assert update['_execution']['provider_name'] == 'local'
-    assert update['_execution']['allowed_tools'] == ['read', 'web_search']
+    assert update['_execution']['allowed_tools'] == ['deliver', 'read', 'web_search']
     wait_for(app, lambda: detail.permission.currentData() == 'bypassPermissions')
 
 
@@ -208,7 +208,7 @@ def test_open_card_edits_existing_task_after_refresh(task_workspace):
     assert '每周六 08:30' in page.detail.confirmation.toPlainText()
     args = [args for method, _project, args in calls if method == 'schedule'][-1]
     assert args['action'] == 'update' and args['task_id'] == 'b' * 32
-    assert args['_execution']['allowed_tools'] == ['read', 'web_search']
+    assert args['_execution']['allowed_tools'] == ['deliver', 'read', 'web_search']
     assert page.task_list.count() == 1
 
 
@@ -228,7 +228,7 @@ def test_followup_saves_to_task_and_keeps_draft_on_failure(task_workspace, monke
     args = [args for method, _project, args in calls if method == 'schedule'][-1]
     assert args['action'] == 'update' and args['task_id'] == page.selected_id()
     assert args['prompt'].endswith('补充要求：\n优先推荐科学类文章')
-    assert args['_execution']['allowed_tools'] == ['read', 'web_search']
+    assert args['_execution']['allowed_tools'] == ['deliver', 'read', 'web_search']
     assert '科学类文章' in page.detail.prompt.toPlainText()
     assert not page.detail.input.toPlainText()
     assert not page.detail.send_button.isEnabled()
@@ -383,7 +383,7 @@ def test_form_advanced_options_are_saved_with_selected_model(task_workspace):
     from codepulse.automation.triggers import normalize_spec
     spec = normalize_spec(args)
     assert spec.get('notifications', 'all') == 'all' and spec['timeout_seconds'] == 300
-    assert args['_execution'] == {'permission_mode': 'acceptEdits', 'allowed_tools': ['read', 'web_search'],
+    assert args['_execution'] == {'permission_mode': 'acceptEdits', 'allowed_tools': ['deliver', 'read', 'web_search'], 'mcp_servers': {}, 'mcp_tool_scope': 'servers',
                                   'provider_name': 'second', 'provider_model': 'gpt-6.1-sol', 'reasoning_level': 'high'}
 
 
@@ -519,12 +519,16 @@ def test_task_panel_displays_results_and_controls_real_ids(tmp_path, monkeypatch
     owner.show()
     calls = []
     task_id = 'a' * 32
+    report = tmp_path / '报告.md'
+    report.write_text('# 报告\n', encoding='utf-8')
 
     def fake_call(method, project, args=None):
         calls.append((method, project, args))
         return {'tasks': [{'id': task_id, 'spec': {'name': 'Daily', 'kind': 'agent', 'prompt': 'Summarize'},
                           'state': 'active', 'next_run_time': '2026-10-25T09:00:00+08:00'}],
-                'runs': [{'task_id': task_id, 'result': 'Actual result', 'status': 'completed'}]}
+                'runs': [{'task_id': task_id, 'result': 'Actual result', 'status': 'completed',
+                          'started': '2026-10-26T09:00:00+08:00',
+                          'artifacts': [{'path': str(report), 'note': ''}]}]}
 
     monkeypatch.setattr(desktop_automation, 'call', fake_call)
     dialog = desktop_automation.AutomationPage(owner)
@@ -536,6 +540,10 @@ def test_task_panel_displays_results_and_controls_real_ids(tmp_path, monkeypatch
         dialog.task_list.setCurrentRow(0)
         wait_for(app, lambda: not dialog.jobs)
         assert 'Actual result' in dialog.results.toPlainText()
+        # 无人值守的成品也要有展示处：卡片和聊天里是同一个组件，标注带执行时间。
+        panel = dialog.detail.results_message.artifacts
+        assert panel is not None and panel.paths == [report.resolve()]
+        assert panel.cards[0].note == '2026-10-26 09:00'
         dialog.mutate('pause')
         wait_for(app, lambda: not dialog.jobs)
         assert ('schedule', tmp_path, {'action': 'pause', 'task_id': task_id}) in calls

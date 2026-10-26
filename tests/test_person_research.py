@@ -94,12 +94,15 @@ def test_person_reads_diverse_sources_up_to_four(monkeypatch, tmp_path):
 
 
 def test_person_intent_cannot_bypass_network_permission(tmp_path):
+    home = tmp_path / 'home'
+    home.mkdir()
+    (home / 'permissions.yaml').write_text('rules:\n  - rule: web_search(少羽*)\n    effect: deny\n', encoding='utf-8')
     engine = PermissionEngine(tmp_path, mode='default', user_dir=tmp_path/'home')
     args = {'query': '少羽 虎牙 主播', 'focus': '少羽', 'intent': 'person'}
-    assert engine.check('web_search', args).effect == 'ask'
+    assert engine.check('web_search', args).effect == 'deny'
     engine.allow_for_session('web_search', args)
-    assert engine.check('web_search', args).allowed
-    assert engine.check('web_search', {**args, 'query': '其他人物'}).effect == 'ask'
+    assert engine.check('web_search', args).effect == 'deny'
+    assert engine.check('web_search', {**args, 'query': '其他人物'}).allowed
 
 
 @pytest.mark.parametrize('kwargs', [{'intent': 'popular'}, {'focus': ''}])

@@ -3,7 +3,7 @@ import time
 
 from PySide6.QtGui import QShortcut
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QComboBox, QLineEdit, QSpinBox
+from PySide6.QtWidgets import QApplication, QComboBox, QLineEdit, QListWidget, QSpinBox
 import pytest
 
 from codepulse.agent import Agent, Event
@@ -48,7 +48,8 @@ def test_every_settings_entry_works_without_stopping_the_turn(window, monkeypatc
     assert dialog is not None and window.main_stack.currentWidget() is dialog
     assert window.busy and window.transcript.current is reply
     assert not window._cancel_requested.is_set()
-    assert not window.provider_menu.isEnabled()
+    # 运行中可以换模型（只对下一轮生效），所以选择器保持可点。
+    assert window.provider_menu.isEnabled()
     window.open_settings()
     QApplication.processEvents()
     assert window._settings_dialog is None and window.busy
@@ -124,6 +125,7 @@ def test_runtime_preferences_save_for_later_turn_without_replacing_active_agent(
     window.open_settings()
     QApplication.processEvents()
     dialog = window._settings_dialog
+    dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(1)
     page = window._settings_builder._models_page
     page._edit(0)
     page._editor._api_key.setText("next-turn-key")
@@ -131,6 +133,7 @@ def test_runtime_preferences_save_for_later_turn_without_replacing_active_agent(
     mode = dialog.findChild(QComboBox, "settingsPermission")
     mode.setCurrentIndex(mode.findData("bypassPermissions"))
     assert dialog.findChild(QSpinBox, "settingsMaxIterations") is None
+    dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(2)
     dialog.findChild(SettingsSwitch, "settingsTool_run").setChecked(True)
     assert load(project_config_path(window.project)).providers[0].api_key == "next-turn-key"
     assert window.providers[0].api_key == "next-turn-key"
@@ -140,5 +143,5 @@ def test_runtime_preferences_save_for_later_turn_without_replacing_active_agent(
     assert provider.api_key == selected.api_key and agent.max_iterations == 10
     assert permission.mode == "default" and registry.get("run") is None
     assert window.busy and not window._cancel_requested.is_set()
-    assert not window.provider_menu.isEnabled()
+    assert window.provider_menu.isEnabled()
     dialog.reject()

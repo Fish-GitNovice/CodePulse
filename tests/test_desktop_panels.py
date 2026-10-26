@@ -116,8 +116,8 @@ def test_context_ring_reports_percent_and_totals(window):
     window.cache_read_tokens = 1000
     window.context_window = 200_000
     window.context_ring.refresh()
-    assert desktop_panels.compaction_threshold(200_000) == max(200_000 // 2, 200_000 - 33_000)
-    assert window.context_ring.threshold == max(200_000 // 2, 200_000 - 33_000)
+    assert desktop_panels.compaction_threshold(200_000) == 175_000
+    assert window.context_ring.threshold == 175_000
     assert 0 < window.context_ring.ratio() < 1
     assert not window.context_ring.toolTip()
     assert "上下文" in window.context_ring.accessibleDescription()
@@ -200,12 +200,26 @@ def test_qwen_200k_config_is_used_by_the_meter_and_agent_threshold(window, tmp_p
     ring.show_popup()
     assert '18.2% · 36.4K / 200.0K' in ring.popup.usage.text()
     manager = ContextManager(NS(context_window=window.context_window), new_session_runtime(tmp_path))
-    assert ring.threshold == manager.auto_threshold == 167_000
+    assert ring.threshold == manager.auto_threshold == 175_000
     ring.hide_popup()
 
 
 def test_sidebar_no_longer_holds_the_meter(window):
     assert not hasattr(window, "meter")
+
+
+def test_context_popup_marks_the_175k_boundary(window):
+    window.context_window = 200_000
+    window.show_usage = True
+    window.conversation.update_usage(174_999)
+    window.context_ring.show_popup()
+    assert '已达压缩阈值' not in window.context_ring.popup.usage.text()
+    window.context_ring.hide_popup()
+    window.conversation.update_usage(175_000)
+    window.context_ring.show_popup()
+    assert '175.0K / 200.0K' in window.context_ring.popup.usage.text()
+    assert '已达压缩阈值' in window.context_ring.popup.usage.text()
+    window.context_ring.hide_popup()
 
 
 # ── 设置面板 ──────────────────────────────────────────────────

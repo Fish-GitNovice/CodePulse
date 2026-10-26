@@ -164,6 +164,16 @@ class AutomationService:
                 elif action == 'run_now':
                     self.scheduler.add_job(run_task, 'date', args=[str(self.home), task_id, False], id=task_id + ':manual',
                                            replace_existing=True, run_date=datetime.now(timezone.utc))
+                elif action == 'continue_run':
+                    runs = self.store.runs(project, task_id)
+                    previous = next((run for run in runs if run['id'] == arguments.get('run_id')), None) if arguments.get('run_id') else (runs[0] if runs else None)
+                    if not previous or previous['status'] not in {'interrupted', 'timeout', 'partial', 'needs_attention', 'failed'}:
+                        raise ValueError('没有可以续做的中断执行记录')
+                    from ..execution import ExecutionJournal
+                    ExecutionJournal(project).restore(previous['id'])
+                    self.scheduler.add_job(run_task, 'date', args=[str(self.home), task_id, False],
+                                           kwargs={'resume_from': previous['id']}, id=task_id + ':manual',
+                                           replace_existing=True, run_date=datetime.now(timezone.utc))
                 elif action == 'pause':
                     if self.scheduler.get_job(task_id):
                         self.scheduler.pause_job(task_id)
@@ -189,12 +199,23 @@ class AutomationService:
         mode = value.get('permission_mode', 'default')
         if mode not in {'default', 'acceptEdits', 'bypassPermissions'}:
             raise ValueError('定时执行权限档位无效')
-        names = value.get('allowed_tools', ['read', 'find', 'search', 'web_search', 'web_fetch', 'get_weather'])
+        names = value.get('allowed_tools', ['read', 'find', 'search', 'web_search', 'web_fetch', 'get_weather', 'deliver'])
         if (not isinstance(names, list) or len(names) > 512
                 or any(not isinstance(name, str) or len(name) > 200 for name in names)):
             raise ValueError('定时执行工具清单无效')
         policy = {'permission_mode': mode, 'allowed_tools': names,
                   'provider_name': str(value.get('provider_name', '')), 'provider_model': str(value.get('provider_model', ''))}
+        servers = value.get('mcp_servers', {})
+        import re
+        if (not isinstance(servers, dict) or len(servers) > 100 or any(
+                not isinstance(name, str) or len(name) > 200 or not isinstance(fingerprint, str)
+                or not re.fullmatch('[a-f0-9]{64}', fingerprint) for name, fingerprint in servers.items())):
+            raise ValueError('MCP 服务授权快照无效')
+        policy['mcp_servers'] = dict(servers)
+        scope = value.get('mcp_tool_scope', 'tools')
+        if scope not in {'servers', 'tools'}:
+            raise ValueError('MCP 工具授权范围无效')
+        policy['mcp_tool_scope'] = scope
         if value.get('reasoning_level'):
             if value['reasoning_level'] not in {'low', 'high', 'max'}:
                 raise ValueError('定时执行推理强度无效')

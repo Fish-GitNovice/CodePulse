@@ -500,8 +500,8 @@ def test_inline_editor_does_not_clip_controls_in_narrow_settings(qapp, tmp_path,
 
 
 def test_inline_save_reloads_runtime_models_and_preserves_other_sections(qapp, window):
-    window._open_settings_now()
-    page = window._settings_builder._models_page
+    from test_desktop_model_settings import open_models_page
+    _, page = open_models_page(window)
     page._edit(0)
     editor = page._editor
     editor._model.setCurrentText('deepseek-v4-pro')
@@ -520,8 +520,8 @@ def test_inline_save_reloads_runtime_models_and_preserves_other_sections(qapp, w
 
 
 def test_rejected_model_never_reaches_the_composer_picker(qapp, window):
-    window._open_settings_now()
-    page = window._settings_builder._models_page
+    from test_desktop_model_settings import open_models_page
+    _, page = open_models_page(window)
     page._edit(0)
     editor = page._editor
     editor._model.setCurrentText('deepseek-made-up')
@@ -539,8 +539,8 @@ def test_actual_disk_failure_keeps_runtime_and_form_intact(qapp, window, monkeyp
     def fail(*args, **kwargs):
         raise PermissionError('文件不可写')
     monkeypatch.setattr(desktop_glass, 'save_providers', fail)
-    window._open_settings_now()
-    page = window._settings_builder._models_page
+    from test_desktop_model_settings import open_models_page
+    _, page = open_models_page(window)
     page._edit(0)
     editor = page._editor
     editor._model.setCurrentText('deepseek-v4-pro')

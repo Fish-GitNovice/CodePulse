@@ -99,7 +99,7 @@ def test_configuration_failure_is_explicit(monkeypatch, tmp_path):
     assert result.code == "search_configuration" and "TAVILY_API_KEY" in result.content
 
 
-@pytest.mark.parametrize("mode,effect", [("default", "ask"), ("plan", "ask"), ("acceptEdits", "allow"), ("bypassPermissions", "allow")])
+@pytest.mark.parametrize("mode,effect", [("default", "allow"), ("plan", "allow"), ("acceptEdits", "allow"), ("bypassPermissions", "allow")])
 def test_network_tools_obey_existing_permission_modes(tmp_path, mode, effect):
     engine = PermissionEngine(tmp_path, mode=mode, user_dir=tmp_path / "home")
     for name, args in [("web_search", {"query": "玉林天气"}), ("web_fetch", {"url": "https://example.com"})]:
@@ -118,8 +118,8 @@ def test_explicit_deny_wins_and_session_allow_is_scoped(tmp_path):
     assert engine.check("web_search", {"query": "test"}).effect == "deny"
     engine.set_mode("default")
     engine.allow_for_session("web_fetch", {"url": "https://example.com/a"})
-    assert engine.check("web_fetch", {"url": "https://example.com/a"}).allowed
-    assert engine.check("web_fetch", {"url": "https://example.com/b"}).effect == "ask"
+    assert engine.check("web_fetch", {"url": "https://example.com/a"}).code == "session_allow"
+    assert engine.check("web_fetch", {"url": "https://example.com/b"}).code == "read_only"
 
 
 @pytest.mark.parametrize("address", ["127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "::1", "fc00::1", "::ffff:127.0.0.1", "2002:7f00:1::"])
@@ -204,14 +204,15 @@ def test_agent_executes_search_then_reads_page_then_answers(monkeypatch, tmp_pat
                 yield ToolCallComplete("search", "web_search", {"query": "玉林 2026-10-19 天气"})
                 yield StreamEnd("tool_calls")
             elif len(self.requests) == 2:
-                result = json.loads(request.messages[-1].tool_results[0].content)
-                payload = json.loads(result["content"])
+                # 成功结果直接是 web_search 自己的负载（无 JSON 包装）
+                payload = json.loads(request.messages[-1].tool_results[0].content)
                 assert payload["results"][0]["url"] == "https://example.com/weather"
                 yield ToolCallComplete("read", "web_fetch", {"url": payload["results"][0]["url"]})
                 yield StreamEnd("tool_calls")
             else:
-                result = json.loads(request.messages[-1].tool_results[0].content)
-                assert "2026-10-19" in json.loads(result["content"])["content"]
+                # web_fetch 成功结果直接是自己的负载 JSON（无外层包装）
+                payload = json.loads(request.messages[-1].tool_results[0].content)
+                assert "2026-10-19" in payload["content"]
                 yield TextDelta("已核对 [天气来源](https://example.com/weather)。")
                 yield StreamEnd()
     provider = Provider()

@@ -22,7 +22,7 @@ import openai as _openai
 from openai import AsyncOpenAI
 
 from ..config import ProviderConfig
-from ..reasoning import output_budget
+from ..reasoning import output_budget, reasoning_active, reasoning_floor, reasoning_reserve
 from . import (
     Request,
     StreamEnd,
@@ -68,7 +68,14 @@ class OpenAIProvider:
         self._configured_retries = cfg.max_retries
         self._name = cfg.name
         self._max_output_tokens = output_budget(cfg)
-        self._thinking = cfg.thinking is True and not cfg.model.lower().split('/')[-1].startswith('deepseek')
+        # 选了档位（或参数里有 effort）就是在推理，跟“显式打开思考”同等对待：
+        # 之前只看 thinking=True，gpt-5.1 这类默认不思考的型号选了档位反而不请求
+        # 推理摘要，界面上的“思考过程”永远是空的。
+        self._thinking = reasoning_active(cfg) and not cfg.model.lower().split('/')[-1].startswith('deepseek')
+        # 思考与正文共用 max_output_tokens：能力档位与压缩摘要靠这两个数把额度抬回来。
+        self._reasoning_active = reasoning_active(cfg)
+        self._reasoning_reserve = reasoning_reserve(cfg)
+        self._reasoning_floor = reasoning_floor(cfg)
         self._context_window = resolve_context_window(cfg.context_window, cfg.model, cfg.protocol)
         self._capabilities = cfg.capabilities
         self.strict_tools = cfg.strict_tools
@@ -124,11 +131,12 @@ class OpenAIProvider:
         if req.tools:
             kwargs["tools"] = build_tool_definitions(req.tools, "openai", strict=self.strict_tools)
         if self._thinking:
-            # 开启扩展思考：让 gpt-5 一类推理模型回传可读的推理摘要
+            # 只要本轮真的会推理（思考开关或 effort 档位），就请求可读的推理摘要
             # （reasoning_summary_text.delta → ThinkingDelta → 界面"思考过程"区）。
             # 部分中转站不认识该参数，可在 config.yaml 里把 thinking 关掉。
             reasoning = dict(kwargs.get('reasoning') or {})
-            reasoning.setdefault('summary', 'auto')
+            if reasoning.get('effort') != 'none':
+                reasoning.setdefault('summary', 'auto')
             kwargs['reasoning'] = reasoning
 
         record_transport(req, kwargs, 'openai')

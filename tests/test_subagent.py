@@ -359,7 +359,7 @@ def test_run_to_completion_maps_cancellation_and_errors(tmp_path):
 # ── 权限：dont_ask 与升级回调 ─────────────────────────────────
 
 
-def test_dont_ask_short_circuits_ask_decisions(tmp_path):
+def test_dont_ask_denies_operations_without_consent(tmp_path):
     provider = FakeProvider([
         [ToolCallComplete("a", "run", {"command": "echo hi"}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("done"), StreamEnd()],
@@ -367,8 +367,9 @@ def test_dont_ask_short_circuits_ask_decisions(tmp_path):
     agent = Agent(provider, new_default_registry(tmp_path), "system", cwd=str(tmp_path), dont_ask=True, origin="definition")
     conv = Conversation()
     assert asyncio.run(agent.run_to_completion(conv, "跑命令")) == "done"
-    result = json.loads(provider.requests[1].messages[-1].tool_results[0].content)
-    assert result["is_error"] is False and "hi" in result["content"]
+    # 不询问不能等于自动批准；需要授权的命令没有执行。
+    payload = json.loads(provider.requests[1].messages[-1].tool_results[0].content)
+    assert payload["is_error"] and payload["code"] == "permission_denied"
 
 
 def test_approval_upgrader_receives_labelled_request(tmp_path):
@@ -744,8 +745,8 @@ def test_main_agent_calls_agent_tool_through_registry(tmp_path):
 
     events = asyncio.run(collect())
     assert events[-1].done
-    tool_result = json.loads(main_provider.requests[1].messages[-1].tool_results[0].content)
-    assert tool_result["is_error"] is False and tool_result["content"] == "子 Agent 的结论"
+    # 成功结果直接是正文，无 JSON 包装
+    assert main_provider.requests[1].messages[-1].tool_results[0].content == "子 Agent 的结论"
     # 子 Agent 的工具列表里没有 Agent（全局禁止列表生效）
     assert "Agent" not in [item["name"] for item in child_provider.requests[0].tools]
 

@@ -216,6 +216,7 @@ def test_config_conflict_during_auto_setup_preserves_external_change(qapp, windo
     card.server.setText("http://localhost:8188")
     card.auto_configure()
     wait_discovery(card)
-    assert "保存失败" in card.status.text()
+    # 发现期间配置被别人改过：不写回，也不把旧结果说成“保存失败”。
+    assert "设置已变更" in card.status.text()
     assert read_mapping(page.config_path())["external"] is True
     assert card.workflow == {} and not page.providers_changed()

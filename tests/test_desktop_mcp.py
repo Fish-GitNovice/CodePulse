@@ -26,7 +26,7 @@ def test_project_mcp_reuses_process_and_rechecks_revoked_trust(configured_projec
     approvals = []
     async def approve(request):
         approvals.append(request)
-        return 'allow_once'
+        return 'allow_always'
     async def check():
         pool = ConnectionPool()
         def candidate():
@@ -107,8 +107,8 @@ def test_desktop_worker_exposes_mcp_calls_with_permissions_and_saves(configured_
             else:
                 result = request.messages[-1].tool_results[0]
                 assert not result.is_error
-                envelope = json.loads(result.content)
-                payload = json.loads(envelope["content"])
+                # 成功结果直接是 MCP 工具自己的负载（无 JSON 包装）
+                payload = json.loads(result.content)
                 assert payload["city"] == "玉林"
                 assert Path(payload["cwd"]) == root
                 yield TextDelta("天气工具已返回数据")
@@ -129,7 +129,7 @@ def test_desktop_worker_exposes_mcp_calls_with_permissions_and_saves(configured_
     assert approvals[1].tool_name == "mcp__weather__get_weather"
     assert worker.conversation.history[-1].content == "天气工具已返回数据"
     assert events[-1] == ("finished",) and worker.loop is None
-    assert load_trust()[str(root)].get("weather")
+    assert not load_trust()  # A one-time connection must not persist trust.
 
 
 def test_server_denial_does_not_launch_or_remember(configured_project):
@@ -145,6 +145,44 @@ def test_server_denial_does_not_launch_or_remember(configured_project):
         assert not load_trust()
         assert notices and "未允许连接 weather" in notices[0]
         await bridge.close()
+    asyncio.run(check())
+
+
+def test_session_connection_trust_is_volatile_and_requires_exact_config(configured_project):
+    async def check():
+        grants, requests = set(), []
+        async def approve(request):
+            requests.append(request)
+            return 'allow_session'
+        def candidate(session_grants):
+            return DesktopMCP(configured_project, new_default_registry(configured_project), approve,
+                              lambda _: None, session_grants=session_grants)
+        first = candidate(grants)
+        try:
+            assert await first.connect()
+            assert grants and not load_trust()
+            assert candidate(grants).can_reuse(first)
+            assert not candidate(set()).can_reuse(first)
+            second = candidate(grants)
+            try:
+                assert await second.connect()
+                assert len(requests) == 1
+            finally:
+                await second.close()
+            path = configured_project / '.codepulse.yaml'
+            config = yaml.safe_load(path.read_text())
+            config['mcp_servers']['weather']['args'] = ['-u', 'server.py']
+            path.write_text(yaml.safe_dump(config))
+            changed = candidate(grants)
+            assert not changed.can_reuse(first)
+            try:
+                assert await changed.connect()
+                assert len(requests) == 2
+                assert not load_trust()
+            finally:
+                await changed.close()
+        finally:
+            await first.close()
     asyncio.run(check())
 
 
@@ -189,7 +227,7 @@ def test_trust_reused_but_changed_command_requires_new_confirmation(configured_p
         decisions = []
         async def approve(request):
             decisions.append(request)
-            return "allow_once"
+            return "allow_always"
         for _ in range(2):
             bridge = DesktopMCP(configured_project, new_default_registry(configured_project), approve, lambda _: None)
             try:

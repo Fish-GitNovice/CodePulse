@@ -62,6 +62,8 @@ def open_models_page(window):
     """打开设置窗，返回 (dialog, models_page)。"""
     window._open_settings_now()
     assert window._settings_dialog is not None
+    from PySide6.QtWidgets import QListWidget
+    window._settings_dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(1)
     builder = window._settings_builder
     page = builder._models_page
     assert page is not None, "设置窗应当有一页「模型」"

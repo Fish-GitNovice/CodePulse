@@ -124,9 +124,13 @@ def test_tool_only_publishes_matching_duration(tmp_path, monkeypatch, video_sett
         assert not result.is_error, result.content
         assert json.loads(result.content)['duration_seconds'] == 5.
         assert (tmp_path/'wave.mp4').exists()
+        # 与生图一致：成片本身就是产物，证据里要能对上它报出的时长。
+        assert result.verification['status'] == 'passed'
+        assert result.verification['checks'][0]['evidence']['duration_seconds'] == 5.
     else:
         assert result.is_error and '2.334' in result.content and '5' in result.content
         assert not (tmp_path/'wave.mp4').exists()
+        assert result.verification is None
 
 
 @pytest.mark.parametrize('mode,effect', [
@@ -199,9 +203,9 @@ def test_agent_passes_explicit_duration_through_permission_and_generation(tmp_pa
                 })
                 yield StreamEnd(stop_reason='tool_calls')
             else:
-                result = json.loads(request.messages[-1].tool_results[0].content)
-                assert not result['is_error'], result
-                assert json.loads(result['content'])['duration_seconds'] == 5.
+                # 成功结果直接是 generate_video 自己的负载（无 JSON 包装）
+                payload = json.loads(request.messages[-1].tool_results[0].content)
+                assert payload['duration_seconds'] == 5.
                 yield TextDelta('Video saved')
                 yield StreamEnd()
 

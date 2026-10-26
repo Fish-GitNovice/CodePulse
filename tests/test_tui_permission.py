@@ -2,6 +2,7 @@ import asyncio
 import json
 
 import pytest
+import yaml
 from textual.widgets import Select
 
 from codepulse.config import ProviderConfig
@@ -169,4 +170,19 @@ def test_outside_path_prompt_marks_and_denies_without_trace(monkeypatch, tmp_pat
             assert await settle(pilot, lambda: app.stream_task is None), "拒绝后这一轮没有收尾"
             assert not app.query(InlinePermission)
             assert app.query_one("#log", Transcript).query(".transcript-block")
+    asyncio.run(check())
+
+
+def test_pending_project_policy_is_announced_at_startup(monkeypatch, tmp_path):
+    path = tmp_path / ".codepulse" / "permissions.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump({"rules": [
+        {"rule": "run", "effect": "allow"}]}), encoding="utf-8")
+
+    async def check():
+        app = app_for(monkeypatch, tmp_path)
+        async with app.run_test(size=(100, 28)) as pilot:
+            await settle(pilot, lambda: "权限配置尚未确认" in app.export_screenshot())
+            screen = app.export_screenshot()
+            assert "权限配置尚未确认" in screen
     asyncio.run(check())
