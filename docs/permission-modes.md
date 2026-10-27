@@ -29,3 +29,39 @@
 定时任务在创建时保存权限和工具范围；默认权限可以无人值守完成天气、搜索等只读查询。遇到仍需批准的操作，后台记录阻碍并停止该操作，不会自动扩大权限。切换桌面模式用于后续回合，正在执行的 Agent 保持原权限快照；已有弹出的确认不会被自动当成已批准。
 
 回归覆盖 `tests/test_permission_modes.py`、天气/联网工具测试及 `tests/test_desktop_permissions.py` 中的真实桌面发送链路；模型和远端数据使用测试替身，不消耗真实模型额度。
+
+## 规则文件
+
+三层：`~/.codepulse/permissions.yaml`、`.codepulse/permissions.yaml`、`.codepulse/permissions.local.yaml`。用户级文件直接生效；项目级和本地级文件里的放行规则、`additionalDirectories` 在用户确认前不生效（拒绝规则始终生效），本地文件的 `defaultMode` 也需确认。确认绑定文件内容指纹，文件改动后需重新确认；项目自带 `permissions.yaml` 的 `defaultMode` 即使确认也不生效，避免克隆一个仓库就直接进入全自动模式。`settings.yaml` 的 `permission_mode` 偏好优先；任意层 deny 优先于 allow。用 `/permission policies` 查看待确认配置与确认命令，`/permission trust <project|local> <指纹>` 确认，`/permission revoke <scope>` 撤销；规则改动后 `/permission reload` 或重启生效。
+
+示例（`.codepulse/permissions.yaml`）：
+
+```yaml
+defaultMode: default
+rules:
+  - rule: Read(**/.env)
+    effect: deny
+  - rule: Write(src/**/*.py)
+    effect: allow
+  - rule: Bash(npm run build)
+    effect: allow
+```
+
+## 匹配语法
+
+`Tool` 或 `Tool(pattern)`——Read/Write/Edit 匹配路径（`*` 不跨目录、`**` 可跨目录），Bash 匹配命令字符串，Glob/Grep 匹配搜索模式；还可写 `Bash(=git status)` 整串精确、`Bash(~^npm (install|test)$)` 正则、`Bash(!~^rm)` 反向（前缀写错只跳过该条并告警）。Read 的 deny 不会自动覆盖 Grep / Bash，需分别配置。手工规则支持通配符，确认面板生成的规则带 `match: exact`。
+
+**命令链放行**：`Bash(git *)` 这类通配规则对 `&&` 串联的命令按段生效——**每一段**都必须命中 allow 规则才放行，`git status && 其他命令` 不会因为首段是 git 而整串通过；含管道、命令替换或重定向的命令拆不出段，其余照常询问。确认面板保存的精确授权（`match: exact`）按整串原文匹配，链式命令、指定 `shell` 的命令（存成 `[shell] 命令`）同样按整串生效，不会外溢到同前缀的其他命令。
+
+**确认面板**：**本次允许**不留下授权；**始终允许**只保存精确命令或文件路径，不自动扩大成通配符。请求批准 / 帮我批准模式下，参数受限的只读命令（如 `git status`）可直接放行，运行测试、删除分支、重定向等仍需确认；`git diff` 只有带 `--no-ext-diff --no-textconv` 才自动允许。
+
+**边界说明**：路径检查覆盖符号链接、Windows 目录联接和新文件的父目录，搜索会跳过越界链接。这是应用内的文件边界与命令检查，**没有实现操作系统级进程沙箱**，获准运行的脚本与子进程仍具有当前用户的系统权限。
+
+## 命令超时
+
+单条 run 命令默认最长 **120 秒**。构建、测试、安装这类长命令经常超 30 秒，被打断后模型只能拆成多条重跑，每次重跑都多一整轮模型往返。可以：
+
+- 让模型在单条命令上显式给 `timeout` 参数（秒，1–1800），例如 `{"command": "npm run build", "timeout": "600"}`；
+- 用环境变量 `CODEPULSE_BASH_TIMEOUT` 调整默认值（如 `CODEPULSE_BASH_TIMEOUT=300`）；
+- 超时会**终止整个进程树**并带回已捕获的 stdout / stderr，命令不会变成孤儿。
+
