@@ -58,6 +58,61 @@ def test_repeated_changes_do_not_accumulate_and_new_popups_match(window):
         popup.close()
 
 
+def test_cached_popups_resize_and_refresh_painted_fonts_with_settings(window, qapp, tmp_path):
+    from codepulse.desktop_artifacts import ArtifactCard
+    from codepulse.desktop_combo_popup import ComboPopup
+    from codepulse.desktop_model_picker import CompactModelChoices, ModelReasoningSelector, ModelSettingsPopup
+    from codepulse.desktop_ui import AnimatedComboBox
+
+    card = ArtifactCard(tmp_path / '项目说明.md', window)
+    menu = card.build_menu()
+    combo = AnimatedComboBox(window)
+    combo.addItems(['选项甲', '选项乙'])
+    choices = ComboPopup(combo)
+    selector = ModelReasoningSelector()
+    selector.setParent(window)
+    for index in range(100):
+        selector.addItem(f'model-{index}', index)
+    model_popup = ModelSettingsPopup(selector)
+    model_choices = CompactModelChoices(model_popup, selector)
+    menu.ensurePolished()
+    choices.ensurePolished()
+    try:
+        for size in (24, 12, 18, 14):
+            change_size(window, size)
+            assert menu.width() == typography.ui_px(200)
+            assert menu.rows[0].font().pixelSize() == typography.ui_px(15)
+            assert menu.rows[0].height() >= menu.rows[0].fontMetrics().height()
+            assert all(font.pixelSize() == size for font in choices._delegate.fonts.values())
+            assert choices._delegate.metrics[False].height() == choices._delegate.metrics[True].height()
+            assert model_popup.width() == typography.ui_px(280)
+            assert all(font.pixelSize() == size for font in model_choices.view.itemDelegate().fonts)
+    finally:
+        menu.close()
+        choices.close()
+        model_popup.close()
+        selector.deleteLater()
+        combo.deleteLater()
+        card.deleteLater()
+
+
+def test_open_menu_keeps_following_size_changes_without_closing(window, qapp):
+    menu = GlassSessionPopup(window, [('打开文件夹', lambda: None)])
+    menu.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    menu.show()
+    try:
+        for size in (24, 12, 18, 14):
+            change_size(window, size)
+            assert menu.isVisible()
+            assert menu.width() == typography.ui_px(216)
+            row = menu.rows[0]
+            assert row.font().pixelSize() == typography.ui_px(15)
+            assert row.height() >= row.fontMetrics().height()
+            assert menu.height() >= menu.layout().minimumSize().height()
+    finally:
+        menu.close()
+
+
 def test_tooltip_style_is_idempotent_at_a_large_font_size(window):
     from codepulse.desktop_tooltip import ensure_tip_style, TOOLTIP_STYLE
     from codepulse.desktop_scaling import scaled_stylesheet

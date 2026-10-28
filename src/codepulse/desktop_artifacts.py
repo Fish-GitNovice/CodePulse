@@ -29,7 +29,7 @@ def event_artifact(event, root):
 
 
 def artifact_note(event):
-    """交付声明的补充说明；标注落在卡片上，不参与整轮完成度结论。"""
+    """Keep verification metadata for internal state and history restoration."""
     if event.result is None:
         return ''
     return verification_note(event.result.content)
@@ -91,8 +91,8 @@ class ArtifactCard(QPushButton):
         set_ui_height(self, 76)
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.setToolTip(str(path) + (f'\n{note}' if note else ''))
-        self.setAccessibleName(f'{path.name}，{self.size_text}' + (f'，{note}' if note else ''))
+        self.setToolTip(str(path))
+        self.setAccessibleName(f'{path.name}，{self.size_text}')
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.clicked.connect(lambda: open_artifact(self, self.path))
@@ -196,9 +196,10 @@ class ArtifactCard(QPushButton):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
-            if self.underMouse() or self.isDown() or self._keyboard_focus:
-                painter.setBrush(theme.token_color('selected' if self.isDown() else 'hover'))
-                painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 14, 14)
+            token = ('artifact_pressed' if self.isDown() else 'artifact_hover'
+                     if self.underMouse() or self._keyboard_focus else 'artifact_bg')
+            painter.setBrush(theme.token_color(token))
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 14, 14)
             icon(artifact_icon(self.path), theme.token('muted'), self.devicePixelRatioF(), 30).paint(
                 painter, QRect(14, (self.height()-30)//2, 30, 30))
             font = text_font(14)
@@ -210,8 +211,7 @@ class ArtifactCard(QPushButton):
             painter.drawText(QRect(56, ui_px(14), max(0, self.width() - 104), ui_px(25)), Qt.AlignmentFlag.AlignVCenter, label)
             painter.setFont(text_font(12))
             painter.setPen(theme.token_color('muted'))
-            detail = f'{self.size_text} · {self.note}' if self.note else self.size_text
-            detail = painter.fontMetrics().elidedText(detail, Qt.TextElideMode.ElideRight,
+            detail = painter.fontMetrics().elidedText(self.size_text, Qt.TextElideMode.ElideRight,
                                                       max(0, self.width() - 104))
             painter.drawText(QRect(56, ui_px(41), max(0, self.width() - 104), ui_px(22)), Qt.AlignmentFlag.AlignVCenter, detail)
 
@@ -219,8 +219,6 @@ class ArtifactCard(QPushButton):
         if note == self.note:
             return
         self.note = note
-        self.setToolTip(str(self.path) + (f'\n{note}' if note else ''))
-        self.setAccessibleName(f'{self.path.name}，{self.size_text}' + (f'，{note}' if note else ''))
         self.update()
 
 
@@ -254,7 +252,7 @@ class ArtifactPanel(QWidget):
             for card in self.cards:
                 if card.path == path:
                     card.size_text = file_size(path)
-                    card.setAccessibleName(f'{path.name}，{card.size_text}' + (f'，{note}' if note else ''))
+                    card.setAccessibleName(f'{path.name}，{card.size_text}')
                     card.set_note(note or card.note)
             return
         self.paths.append(path)

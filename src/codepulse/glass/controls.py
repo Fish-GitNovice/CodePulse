@@ -324,8 +324,8 @@ def button(text, callback, name="", width=None):
     return item
 
 
-def flat_button(text, callback, name, *, size=None):
-    """顶栏用的扁平按钮（普通 QPushButton）。
+def flat_button(text, callback, name, *, size=None, focus_policy=Qt.FocusPolicy.NoFocus):
+    """顶栏和面板工具栏共用的扁平按钮（普通 QPushButton）。
 
     顶栏是不透明实体条：``LiquidButton`` 那套 paint_lens 玻璃透镜压上去会显脏，
     所以这里交给样式表画（描边胶囊 / 悬停块），主题切换由 ``style_widget`` 负责。
@@ -333,7 +333,15 @@ def flat_button(text, callback, name, *, size=None):
     item = QPushButton(text)
     item.setObjectName(name)
     item.setCursor(Qt.CursorShape.PointingHandCursor)
-    item.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    item.setFocusPolicy(focus_policy)
+    if name not in {"windowButton", "closeButton"}:
+        # Toolbars share the ordinary button states. A checked action keeps
+        # its behavior without leaving a selected tile behind the icon.
+        theme.style_widget(item,
+            'QPushButton { background:transparent; border:0; border-radius:6px; padding:0; color:@muted; }'
+            'QPushButton:hover, QPushButton:focus { background:@hover; color:@ink; }'
+            'QPushButton:pressed { background:@selected; }'
+            'QPushButton:disabled { background:transparent; color:@faint; }')
     if size is not None:
         item.setFixedSize(size, size)
     if callback is not None:

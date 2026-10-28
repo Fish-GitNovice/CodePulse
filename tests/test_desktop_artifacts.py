@@ -138,7 +138,7 @@ def test_checked_delivery_shows_evidence_backed_label_live_and_after_restore(win
     row = window.transcript.start_message('assistant', '交付文件。')
     row.stream.tool(ToolEvent('d', 'deliver', {'path': str(path)}, Phase.END, result), immediate=True)
     assert row.artifacts.cards[0].note == '文件检查通过'
-    assert '文件检查通过' in row.artifacts.cards[0].accessibleName()
+    assert '文件检查通过' not in row.artifacts.cards[0].accessibleName()
     history = [
         Message('assistant', '', tool_uses=[ToolUseBlock('d', 'deliver', {'path': str(path)})]),
         Message('user', '', tool_results=[ToolResultBlock('d', result.to_content())]),
@@ -232,7 +232,7 @@ def test_missing_file_delivery_still_shows_no_card(window):
     assert row.artifacts is None      # 产物区是惰性建的：没有产物就连容器都不建
 
 
-def test_unverified_delivery_is_noted_on_the_card(window):
+def test_unverified_delivery_keeps_internal_note_out_of_card_labels(window):
     path = window.project / '作业.docx'
     path.write_bytes(b'pk')
     content = json.dumps({'path': str(path), 'verification': {'status': 'unverified'}}, ensure_ascii=False)
@@ -241,8 +241,8 @@ def test_unverified_delivery_is_noted_on_the_card(window):
     assert row.artifacts.paths == [path]
     card = row.artifacts.cards[0]
     assert card.note == '内容未校验'
-    assert '内容未校验' in card.accessibleName()
-    assert '内容未校验' in card.toolTip()
+    assert card.accessibleName() == f'{path.name}，{card.size_text}'
+    assert card.toolTip() == str(path)
 
 
 def test_restored_delivery_keeps_the_unverified_note(window):
