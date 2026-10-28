@@ -233,6 +233,52 @@ def test_workspace_header_clicks_do_not_leave_a_focus_background(window):
     assert expand.pixelColor(3, 13) == close.pixelColor(3, 13)
 
 
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+def test_workspace_toggle_uses_toolbar_feedback_without_a_latched_background(window, mode):
+    from dataclasses import replace
+    from PySide6.QtGui import QImage, QPainter
+    from PySide6.QtWidgets import QStyle, QStyleOptionButton
+    from codepulse import desktop_theme as theme
+
+    window._apply_settings(replace(window.preferences, theme=mode), changed_fields={'theme'})
+    window.raise_()
+    window.activateWindow()
+    assert QTest.qWaitForWindowActive(window)
+    workspace = window.file_workspace
+    action = workspace.toggle_button
+    workspace.set_open(False)
+    settle(window)
+
+    def background(state):
+        # Render the real button stylesheet with explicit native states so
+        # unrelated divider tests cannot affect this through the OS pointer.
+        option = QStyleOptionButton()
+        action.initStyleOption(option)
+        option.state = QStyle.StateFlag.State_Enabled | state
+        if action.isChecked():
+            option.state |= QStyle.StateFlag.State_On
+        pixels = QImage(action.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        pixels.fill(theme.token_color('topbar'))
+        with QPainter(pixels) as painter:
+            action.style().drawControl(QStyle.ControlElement.CE_PushButton, option, painter, action)
+        return pixels.pixelColor(3, action.height() // 2)
+
+    for opened in (True, False, True):
+        assert background(QStyle.StateFlag.State_MouseOver) == theme.token_color('hover')
+        assert background(QStyle.StateFlag.State_Sunken) == theme.token_color('selected')
+        QTest.mouseClick(action, Qt.MouseButton.LeftButton)
+        QTest.mouseMove(window.destination_title, QPoint(2, 2))
+        settle(window)
+        assert workspace.requested_open == action.isChecked() == opened
+        assert not action.hasFocus()
+        assert background(QStyle.StateFlag.State_None) == theme.token_color('topbar')
+
+    action.setFocus(Qt.FocusReason.TabFocusReason)
+    settle(window)
+    assert action.hasFocus()
+    assert background(QStyle.StateFlag.State_HasFocus) == theme.token_color('hover')
+
+
 def test_loading_indicator_does_not_resize_the_browser_viewport(window):
     workspace = window.file_workspace
     workspace.set_open(True)

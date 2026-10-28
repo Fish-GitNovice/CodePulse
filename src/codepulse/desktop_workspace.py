@@ -35,6 +35,7 @@ from .desktop_workspace_widgets import (
 )
 from .desktop_workspace_git import working_tree_changes
 from .glass.surface import window_corner_radius, window_surface_path
+from .glass.controls import flat_button
 from .desktop_workspace_data import (
     WorkspaceJob, file_stamp, read_preview, search_files, session_changes,
 )
@@ -666,9 +667,8 @@ class FileWorkspace(QWidget):
         self.search_timer.setSingleShot(True)
         self.search_timer.setInterval(180)
         self.search_timer.timeout.connect(self._search)
-        self.toggle_button = QPushButton()
-        self.toggle_button.setObjectName("workspaceToggle")
-        self.toggle_button.setFixedSize(30, 30)
+        self.toggle_button = flat_button('', None, 'workspaceToggle', size=30,
+                                        focus_policy=Qt.FocusPolicy.TabFocus)
         self.toggle_button.setCheckable(True)
         self.toggle_button.toggled.connect(self.set_open)
         self.toggle_button.setToolTip("打开右侧栏 (Ctrl+B)")
@@ -690,16 +690,13 @@ class FileWorkspace(QWidget):
             painter.fillPath(window_surface_path(self), theme.token_color("canvas"))
 
     def _tool(self, kind, description, callback, parent_layout):
-        item = QPushButton()
-        item.setFixedSize(26, 26)
+        item = flat_button('', callback, 'workspaceTool', size=26,
+                           focus_policy=Qt.FocusPolicy.TabFocus)
         item.setToolTip(description)
         item.setAccessibleName(description)
         item.setProperty("workspaceIcon", kind)
-        item.setCursor(Qt.CursorShape.PointingHandCursor)
         # Clicks should not leave the keyboard-focus grey fill behind. These
         # toolbar actions remain reachable by Tab, like the adjacent controls.
-        item.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        item.clicked.connect(callback)
         parent_layout.addWidget(item)
         return item
 
@@ -1213,13 +1210,6 @@ class FileWorkspace(QWidget):
 
     def refresh_toggle_icon(self):
         self.toggle_button.setIcon(icon("workspace", theme.token("ink"), self.host.devicePixelRatioF()))
-        theme.style_widget(
-            self.toggle_button,
-            "QPushButton { background:transparent; border:1px solid transparent; color:@ink_soft;"
-            " border-radius:5px; padding:0; } "
-            "QPushButton:hover { background:@hover; } "
-            "QPushButton:checked { background:@selected; border-color:@border; }"
-            "QPushButton:focus { background:@hover; }")
 
     def sync_theme(self):
         if self.dark == theme.is_dark():

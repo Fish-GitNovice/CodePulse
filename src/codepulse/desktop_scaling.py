@@ -10,7 +10,7 @@ import re
 from PySide6.QtCore import QEvent, QObject, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
-    QApplication, QAbstractButton, QComboBox, QLabel, QLineEdit, QAbstractSpinBox,
+    QApplication, QAbstractButton, QAbstractItemView, QComboBox, QLabel, QLineEdit, QAbstractSpinBox,
     QWidget, QToolTip,
 )
 from shiboken6 import isValid
@@ -121,6 +121,8 @@ class TypographyController(QObject):
             self._fit_control(widget)
 
     def apply(self, size):
+        from .desktop_popup import WhitePopup
+
         old_scale = typography.ui_scale()
         if typography.ui_px(typography.BODY_SIZE) == size:
             return False
@@ -128,6 +130,9 @@ class TypographyController(QObject):
         cached_fonts = []
         self.busy = True
         try:
+            for widget in widgets:
+                if isinstance(widget, WhitePopup):
+                    widget.prepare_typography(old_scale)
             for widget in widgets:
                 if not widget.property(ABSOLUTE_TEXT):
                     for name, font in vars(widget).copy().items():
@@ -147,6 +152,14 @@ class TypographyController(QObject):
                     continue
                 self._font(widget, old_scale)
                 self._style(widget)
+            # Custom delegates paint with their own fonts and metrics, rather
+            # than QWidget.font(). Refresh them before sizing popup lists.
+            for widget in widgets:
+                if isValid(widget) and isinstance(widget, QAbstractItemView):
+                    refresh = getattr(widget.itemDelegate(), 'refresh_typography', None)
+                    if callable(refresh):
+                        refresh()
+                        widget.doItemsLayout()
             # Parent stylesheet changes can repolish child fonts. Finish all
             # font updates before using their metrics to size any control.
             for widget in widgets:
@@ -177,12 +190,9 @@ def apply_font_size(root, size):
         app._codepulse_typography = controller
     changed = controller.apply(size)
     if changed:
-        # Cached menu rows/fonts must be rebuilt at the new scale on next open.
-        from .desktop_popup import HoverCard, WhitePopup
+        from .desktop_popup import HoverCard
         for widget in list(app.allWidgets()):
-            if isinstance(widget, WhitePopup) and widget.isVisible():
-                widget.close()
-            elif isinstance(widget, HoverCard):
+            if isinstance(widget, HoverCard):
                 widget.hide()
     navigation = getattr(root, "sidebar_navigation", None)
     if navigation is not None:

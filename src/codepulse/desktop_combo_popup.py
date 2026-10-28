@@ -91,6 +91,10 @@ class ChoiceDelegate(QStyledItemDelegate):
         # 否则搜索时"当前使用"的勾会跳到别的行上。
         self.source_row = source_row or (lambda index: index.row())
         self.query = query or (lambda: '')
+        self.refresh_typography()
+
+    def refresh_typography(self):
+        combo = self.combo
         self.fonts = {False: ui_font(14, 400), True: ui_font(14, 500)}
         self.metrics = {chosen: QFontMetrics(font) for chosen, font in self.fonts.items()}
         self.text_width = max((self.metrics[row == combo.currentIndex()].horizontalAdvance(combo.itemText(row))
@@ -236,6 +240,11 @@ class ComboPopup(WhitePopup):
             self._line.textEdited.connect(self._on_edit)
 
     # ── 过滤 ──────────────────────────────────────────────
+
+    def refresh_typography(self):
+        super().refresh_typography()
+        if hasattr(self, '_delegate'):
+            self._sync_rows()
 
     def _build_proxy(self):
         if self._line is None:

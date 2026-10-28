@@ -290,6 +290,8 @@ class WhitePopup(QWidget):
         super().__init__(owner, flags)
         self._font_refresh_pending = False
         self._typography_ready = False
+        self._typography_scale = ui_scale()
+        self._typography_prepared = False
         self._dismissed_by_mouse = False
         self.trigger = owner
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -308,7 +310,54 @@ class WhitePopup(QWidget):
 
     def _refresh_fonts(self):
         self._font_refresh_pending = False
+        self.refresh_typography()
+
+    def prepare_typography(self, scale=None):
+        """Remember design dimensions before the application changes its scale."""
+        self._typography_prepared = True
+        scale = scale or self._typography_scale
+        for widget in (self, *self.findChildren(QWidget)):
+            for axis in ('Width', 'Height'):
+                if widget is self and axis == 'Height':
+                    continue  # The popup's final height comes from its layout.
+                minimum = getattr(widget, 'minimum' + axis)()
+                maximum = getattr(widget, 'maximum' + axis)()
+                if minimum != maximum or minimum <= 0:
+                    continue
+                key = '_popupTypography' + axis
+                rendered = widget.property(key + 'Rendered')
+                if rendered != minimum:
+                    widget.setProperty(key, minimum / scale)
+                    widget.setProperty(key + 'Rendered', minimum)
+
+    def refresh_typography(self):
+        if not self._typography_prepared:
+            self.prepare_typography()
         refresh_popup_fonts(self)
+        for widget in (self, *self.findChildren(QWidget)):
+            for axis in ('Width', 'Height'):
+                key = '_popupTypography' + axis
+                base = widget.property(key)
+                if base is None or getattr(widget, 'minimum' + axis)() != getattr(widget, 'maximum' + axis)():
+                    continue
+                target = ui_px(base)
+                widget.setProperty(key + 'Rendered', target)
+                getattr(widget, 'setFixed' + axis)(target)
+        self._typography_scale = ui_scale()
+        self._typography_prepared = False
+        layout = self.layout()
+        if layout is not None:
+            layout.invalidate()
+            layout.activate()
+            if self.minimumHeight() == self.maximumHeight():
+                height = layout.totalHeightForWidth(self.width())
+                self.setFixedHeight(height if height >= 0 else layout.totalSizeHint().height())
+            else:
+                self.adjustSize()
+        if self.isVisible() and self.screen() is not None:
+            bounds = self.screen().availableGeometry()
+            self.move(max(bounds.left(), min(self.x(), bounds.right() + 1 - self.width())),
+                      max(bounds.top(), min(self.y(), bounds.bottom() + 1 - self.height())))
 
     def showEvent(self, event):
         # 重放开关是**一次性**的：每次弹出都从"允许重放"起算。同一个弹层对象被

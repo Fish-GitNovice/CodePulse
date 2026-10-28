@@ -270,6 +270,9 @@ class _ModelChoiceDelegate(QStyledItemDelegate):
     def __init__(self, choices, parent):
         super().__init__(parent)
         self.choices = choices
+        self.refresh_typography()
+
+    def refresh_typography(self):
         self.fonts = [ui_font(14, 400), ui_font(14, 500)]
 
     def sizeHint(self, option, index):
