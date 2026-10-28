@@ -44,7 +44,7 @@ Qt 默认把提示摆在**光标**附近，并且在"这一侧没地方了"时�
 "其他组件也采用同样的固定定位方式"。
 """
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt
-from PySide6.QtGui import QColor, QGuiApplication, QPalette
+from PySide6.QtGui import QColor, QFontMetrics, QGuiApplication, QPalette, QTextLayout, QTextOption
 from PySide6.QtWidgets import QApplication, QLabel, QToolTip, QWidget
 
 from . import desktop_theme as theme
@@ -97,6 +97,46 @@ TIP_EVENTS = TIP_STYLE_EVENTS | TIP_PLACE_EVENTS
 TIP_SIDE_PROPERTY = "codepulseTipSide"
 TIP_SIDES = ("above", "below", "right", "left")
 TIP_GAP = 8
+TIP_MAX_WIDTH = 420
+
+
+def wrap_tip_text(text, font, width, *, max_lines=None):
+    """Wrap paths and commands as well as prose, without interpreting markup."""
+    lines = []
+    truncated = False
+    for paragraph in text.splitlines() or [""]:
+        if max_lines is not None and len(lines) >= max_lines:
+            truncated = True
+            break
+        if not paragraph:
+            lines.append("")
+            continue
+        layout = QTextLayout(paragraph, font)
+        option = QTextOption()
+        option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        layout.setTextOption(option)
+        encoded = paragraph.encode("utf-16-le")
+        layout.beginLayout()
+        while True:
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(max(1, width))
+            if max_lines is not None and len(lines) >= max_lines:
+                truncated = True
+                break
+            start, end = line.textStart(), line.textStart() + line.textLength()
+            lines.append(encoded[start * 2:end * 2].decode("utf-16-le").rstrip())
+        layout.endLayout()
+        if truncated:
+            break
+    if truncated and lines:
+        metrics = QFontMetrics(font)
+        last = lines[-1].rstrip()
+        while last and metrics.horizontalAdvance(last + "…") > width:
+            last = last[:-1]
+        lines[-1] = last + "…"
+    return "\n".join(lines)
 
 
 def make_tip_bubble(tip: QWidget) -> None:
@@ -240,6 +280,7 @@ class _TooltipStyle(QObject):
         # 最近一次请求提示的控件。Qt 不对外暴露 `QTipLabel` 的锚点，只能自己记：
         # 应用级事件过滤器早于接收者自己的 `event()`，所以提示窗弹出时这里已经记好了。
         self._anchor = None
+        self._fitting = False
 
     def eventFilter(self, watched, event):
         kind = event.type()
@@ -254,23 +295,53 @@ class _TooltipStyle(QObject):
             return False
         if watched.windowType() != Qt.WindowType.ToolTip:
             return False
+        if self._fitting:
+            return False
 
         make_tip_bubble(watched)
         if kind in TIP_STYLE_EVENTS:
-            restored = ensure_tip_style(watched)
+            ensure_tip_style(watched)
             if isinstance(watched, QLabel):
                 # 原生提示的 label margin/indent 会和 QSS padding 叠加，把文字挤进一条
                 # 很窄的内容矩形；CSS 的 padding 已经提供留白了，原生那份必须清零。
                 # 两个 setter 自带相等短路，重复调用不产生额外重排。
                 watched.setMargin(0)
                 watched.setIndent(0)
-                if kind == QEvent.Type.Show or restored:
-                    # 尺寸必须按**已经套上样式**的字身重量一次：复用路径里 Qt 是在写完
-                    # `/* */` 之后才 `resize(sizeHint())` 的，不补这一次就定格在方角小框上。
-                    watched.adjustSize()
+        if isinstance(watched, QLabel):
+            self._fit_text(watched)
         if kind in TIP_PLACE_EVENTS:
             self._place(watched)
         return False
+
+    def _fit_text(self, tip):
+        """Bound the native singleton on both first display and Qt's reuse path."""
+        from .desktop_typography import ui_px
+        self._fitting = True
+        try:
+            source = tip.property("_codepulseTipSource")
+            if source is None or tip.text() != tip.property("_codepulseTipDisplay"):
+                source = tip.text()
+                tip.setProperty("_codepulseTipSource", source)
+            limit = ui_px(TIP_MAX_WIDTH)
+            try:
+                bounds = window_bounds(self._anchor) if self._anchor is not None else None
+            except RuntimeError:
+                bounds = None
+            if bounds is not None:
+                limit = min(limit, max(32, bounds.width() - 2 * TIP_GAP))
+            margins = tip.contentsMargins()
+            inner_width = max(1, limit - margins.left() - margins.right() - 4)
+            display = wrap_tip_text(source, tip.font(), inner_width, max_lines=6)
+            tip.setProperty("_codepulseTipDisplay", display)
+            # Commands can contain <, > and &, which are literal tooltip text.
+            tip.setTextFormat(Qt.TextFormat.PlainText)
+            tip.setWordWrap(False)
+            tip.setMaximumWidth(limit)
+            if tip.text() != display:
+                tip.setText(display)
+            tip.adjustSize()
+        finally:
+            self._fitting = False
 
     def _place(self, tip: QWidget) -> None:
         """按锚点把提示摆到固定的一侧。锚点已销毁/不可见时什么都不做。"""

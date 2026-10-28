@@ -1,7 +1,8 @@
-"""`/hooks` 命令：列出 Hook 规则与加载来源；确认项目级 shell / http 动作。
+"""`/hooks` 命令：列出 Hook 规则与加载来源；确认项目级执行动作。
 
-项目自带的 hooks.yaml 是"随仓库分发的外部执行"：shell / http 动作在用户确认
-（`/hooks allow <名称>`，见 hook/trust.py）之前不进引擎，只在「未确认」区展示。
+项目自带的 hooks.yaml 是"随仓库分发的外部执行"：shell / http / prompt /
+subagent 动作在用户确认（`/hooks allow <名称>`，见 hook/trust.py）之前不进
+引擎，只在「未确认」区展示完整内容。
 """
 from __future__ import annotations
 
@@ -12,11 +13,18 @@ TYPE_WIDTH = 9
 
 
 def _describe(rule) -> str:
-    """给用户看的执行内容回显；待确认的动作只有 shell / http 两种。"""
-    if getattr(rule.action, "shell", None) is not None:
-        return f"将执行命令：{rule.action.shell.command}"
-    http = rule.action.http
-    return f"将请求 {http.method} {http.url}"
+    """给用户看的执行内容回显；待确认的规则来自项目配置。"""
+    action = rule.action
+    if getattr(action, "shell", None) is not None:
+        return f"将执行命令：{action.shell.command}"
+    if getattr(action, "http", None) is not None:
+        return f"将请求 {action.http.method} {action.http.url}"
+    if getattr(action, "prompt", None) is not None:
+        return f"将注入提示：{action.prompt.text}"
+    subagent = getattr(action, "subagent", None)
+    if subagent is not None:
+        return f"将启动子 Agent「{subagent.agent_name}」：{subagent.prompt}"
+    return f"动作类型：{action.type}"
 
 
 async def handle_hooks(ui: UI, arguments: str = "") -> None:

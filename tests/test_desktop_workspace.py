@@ -5,10 +5,10 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QEvent, QPersistentModelIndex, QPoint, QRect, QSize, Qt, QThreadPool
-from PySide6.QtGui import QColor, QImage
+from PySide6.QtCore import QEvent, QPersistentModelIndex, QPoint, QPointF, QRect, QSize, Qt, QThreadPool
+from PySide6.QtGui import QColor, QEnterEvent, QHoverEvent, QImage, QPainter
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionSlider
 
 from codepulse import desktop_glass
 from codepulse import desktop_theme as theme
@@ -92,6 +92,23 @@ def wait_until(predicate, timeout=4):
     assert predicate(), "background workspace operation did not finish"
 
 
+TERMINAL_MARKER = 'CP_TERM_READY'
+
+
+def terminal_ready(terminal, timeout=15):
+    """等 PTY 起来并跑完一次往返，再认为终端可用。
+
+    不能用「输出里有 `$`」判断就绪：bash 的 PS1 带完整路径时，提示符会在窄
+    终端里软折行，`$` 正好落在被折掉的那一列上（MINGW64 的 `user@host MINGW64
+    /path $ ` 在 80 列里实测会丢），断言就成了假失败。这里改成发一条标记命令
+    等它回来——能回来就说明 shell 真的在跑。
+    """
+    wait_until(lambda: terminal.process is not None, timeout=timeout)
+    wait_until(lambda: terminal.output.toPlainText().strip() != '', timeout=timeout)
+    terminal.write(f"printf '\\n{TERMINAL_MARKER}\\n'\r")
+    wait_until(lambda: TERMINAL_MARKER in terminal.output.toPlainText(), timeout=timeout)
+
+
 def picture(path, color="blue"):
     image = QImage(640, 360, QImage.Format.Format_ARGB32)
     image.fill(QColor(color))
@@ -119,8 +136,10 @@ def test_workspace_is_embedded_and_chat_remains_usable(window, width):
     assert workspace.width() <= window.workspace_column.width()
     window.workspace_splitter.moveSplitter(-100000, 1)
     QApplication.processEvents()
-    assert workspace.width() <= 720
-    assert workspace.width() <= window.workspace_column.width()
+    # Dragging can make the workbench wider than the conversation; the chat
+    # keeps its usable minimum rather than imposing a permanent 50% cap.
+    assert workspace.width() <= window.workspace_splitter.width() - 450
+    assert window.workspace_column.width() >= 450
     assert window.stage.width() >= 380
     assert window.input.isVisible() and window.send_button.isVisible()
     assert window.composer.mapTo(window.stage, QPoint()).x() >= 0
@@ -496,6 +515,481 @@ def test_quick_close_reopen_and_keyboard_toggle(window):
     assert workspace.isVisible()
 
 
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+def test_document_scrollbars_match_transcript_geometry_hover_and_fade(window, qapp, mode):
+    from dataclasses import replace
+    from codepulse.desktop_chat import RevealScrollBar
+
+    window._apply_settings(replace(window.preferences, theme=mode), changed_fields={'theme'})
+    workspace = window.file_workspace
+    path = window.project / 'wide-preview.html'
+    path.write_text('<table width="3000">' + ('<tr><td>RiskGuard</td><td>Directory</td></tr>' * 100)
+                    + '</table>', encoding='utf-8')
+    workspace.open_file(path)
+    wait_until(lambda: workspace.pages.currentWidget() is workspace.document_preview)
+    preview = workspace.document_preview
+    vertical, horizontal = preview.verticalScrollBar(), preview.horizontalScrollBar()
+    wait_until(lambda: vertical.maximum() > 0 and horizontal.maximum() > 0)
+    for bar, orientation in ((vertical, Qt.Orientation.Vertical), (horizontal, Qt.Orientation.Horizontal)):
+        assert isinstance(bar, RevealScrollBar)
+        handle = bar.handle_rect()
+        thickness = handle.width() if orientation == Qt.Orientation.Vertical else handle.height()
+        assert thickness == 5
+        assert (bar.width() if orientation == Qt.Orientation.Vertical else bar.height()) == (
+            window.transcript.verticalScrollBar().width() if orientation == Qt.Orientation.Vertical
+            else RevealScrollBar.HORIZONTAL_HEIGHT)
+        assert (bar.width() - handle.right() - 1 if orientation == Qt.Orientation.Vertical else
+                bar.height() - handle.bottom() - 1) == RevealScrollBar.HANDLE_RIGHT_GAP
+        assert bar.FADE_MS == window.transcript.verticalScrollBar().FADE_MS
+        colors = {QColor(theme.token(name)).rgb() for name in ('faint', 'muted')}
+
+        def visible_pixels():
+            image = bar.grab().toImage()
+            ratio = image.devicePixelRatio()
+            if orientation == Qt.Orientation.Vertical:
+                pixels = [image.pixelColor(x, round(handle.center().y() * ratio)).rgb()
+                          for x in range(image.width())]
+            else:
+                pixels = [image.pixelColor(round(handle.center().x() * ratio), y).rgb()
+                          for y in range(image.height())]
+            return sum(color in colors for color in pixels), ratio
+
+        QTest.mouseMove(preview.viewport(), preview.viewport().rect().center())
+        QApplication.sendEvent(bar, QEvent(QEvent.Type.Leave))
+        QTest.qWait(bar.FADE_MS + 40)
+        assert visible_pixels()[0] == 0
+        QTest.mouseMove(bar, handle.center())
+        QApplication.sendEvent(bar, QEnterEvent(QPointF(handle.center()), QPointF(handle.center()),
+                                              QPointF(bar.mapToGlobal(handle.center()))))
+        QTest.qWait(bar.FADE_MS + 40)
+        assert bar.ink_token() == 'muted'
+        ink, ratio = visible_pixels()
+        assert ink >= round(4 * ratio)
+        bar.sync_handle_hover(QPoint(0, handle.center().y()) if orientation == Qt.Orientation.Vertical
+                              else QPoint(handle.center().x(), 0))
+        assert bar.ink_token() == 'faint'
+        bar.setSliderDown(True)
+        QTest.mouseMove(preview.viewport(), preview.viewport().rect().center())
+        QApplication.sendEvent(bar, QEvent(QEvent.Type.Leave))
+        assert bar.reveal_target() == 1.0
+        bar.setSliderDown(False)
+        bar.sync_reveal()
+        QTest.qWait(bar.FADE_MS + 40)
+        assert visible_pixels()[0] == 0
+    assert vertical.mapTo(preview, QPoint(vertical.width(), 0)).x() == preview.width()
+    assert horizontal.mapTo(preview, QPoint(0, horizontal.height())).y() == preview.height()
+    assert preview.mapTo(workspace.pages, QPoint()).y() + preview.height() == workspace.pages.height()
+    # Content padding belongs to the document, leaving no outer strip under the scrollbar.
+    assert preview.contentsMargins().bottom() == 0
+    assert preview.document().documentMargin() >= 12
+    horizontal.setValue(horizontal.maximum())
+    vertical.setValue(vertical.maximum())
+    qapp.processEvents()
+    assert horizontal.value() == horizontal.maximum() and vertical.value() == vertical.maximum()
+
+
+def test_workspace_scrollbar_grab_width_follows_transcript_setting(window):
+    from dataclasses import replace
+    from codepulse.desktop_scrollbars import RevealScrollBar
+    from codepulse.desktop_document_preview import PaginatedPreview
+
+    workspace = window.file_workspace
+    workspace.paginated_preview = PaginatedPreview(workspace.pages)
+    workspace.pages.addWidget(workspace.paginated_preview)
+    for width in (28, 10):
+        window._apply_settings(replace(window.preferences, scrollbar_width=width),
+                               changed_fields={'scrollbar_width'})
+        for area in (workspace.document_preview, workspace.text, workspace.document_text,
+                     workspace.change_list, workspace.results, workspace.tree,
+                     workspace.workspace_page.tree, workspace.home.artifact_list,
+                     workspace.terminal_page.output, workspace.image_scroll,
+                     workspace.paginated_preview.scroll):
+            for bar in (area.verticalScrollBar(), area.horizontalScrollBar()):
+                assert isinstance(bar, RevealScrollBar)
+                assert (f'width:{width}px' if bar.orientation() == Qt.Orientation.Vertical else
+                        f'height:{RevealScrollBar.HORIZONTAL_HEIGHT}px') in bar.styleSheet()
+                assert 'background:transparent' in bar.styleSheet()
+
+
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+def test_document_scrollbars_overlay_content_without_edge_strips(window, qapp, mode):
+    from dataclasses import replace
+
+    window._apply_settings(replace(window.preferences, theme=mode, scrollbar_width=28),
+                           changed_fields={'theme', 'scrollbar_width'})
+    workspace = window.file_workspace
+    path = window.project / 'edge-to-edge.html'
+    fill = '#e0e7ed' if mode == 'light' else '#303842'
+    path.write_text(f'<table width="3000" bgcolor="{fill}" cellspacing="0" cellpadding="0">'
+                    + '<tr><td height="32">Content under the scrollbar</td></tr>' * 100
+                    + '</table>', encoding='utf-8')
+    workspace.open_file(path)
+    preview = workspace.document_preview
+    wait_until(lambda: workspace.pages.currentWidget() is preview
+               and preview.horizontalScrollBar().maximum() > 0)
+    qapp.processEvents()
+    viewport = preview.viewport().geometry()
+    # Both edges belong to the actual content viewport, even with a wide grab
+    # target. Transparent CSS alone leaves a reserved white strip here.
+    assert viewport.right() == preview.contentsRect().right()
+    assert viewport.bottom() == preview.contentsRect().bottom()
+    image = preview.grab().toImage()
+    ratio = image.devicePixelRatio()
+    for point in (QPoint(viewport.right() - 1, viewport.center().y()),
+                  QPoint(viewport.center().x(), viewport.bottom() - 1)):
+        assert image.pixelColor(round(point.x() * ratio), round(point.y() * ratio)) == QColor(fill)
+
+    for bar in (preview.verticalScrollBar(), preview.horizontalScrollBar()):
+        start = bar.handle_rect().center()
+        end = start + (QPoint(0, 60) if bar.orientation() == Qt.Orientation.Vertical else QPoint(60, 0))
+        QTest.mouseMove(bar, start)
+        QTest.mousePress(bar, Qt.MouseButton.LeftButton, pos=start)
+        QTest.mouseMove(bar, end, delay=20)
+        QTest.mouseRelease(bar, Qt.MouseButton.LeftButton, pos=end)
+        assert bar.value() > 0
+    preview.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    wait_until(preview.horizontalScrollBar().isHidden)
+    preview.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    wait_until(preview.horizontalScrollBar().isVisible)
+    preview.resize(preview.width() - 60, preview.height() - 40)
+    qapp.processEvents()
+    assert preview.viewport().geometry().right() == preview.contentsRect().right()
+    assert preview.viewport().geometry().bottom() == preview.contentsRect().bottom()
+    preview.setPlainText('short')
+    wait_until(lambda: preview.verticalScrollBar().isHidden() and preview.horizontalScrollBar().isHidden())
+
+
+@pytest.mark.parametrize('suffix', ['.md', '.html'])
+def test_document_preview_background_matches_workspace_canvas(window, qapp, suffix):
+    path = window.project / ('preview-background' + suffix)
+    path.write_text('# 文档标题\n\n正文。' if suffix == '.md' else '<h1>文档标题</h1><p>正文。</p>',
+                    encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_until(lambda: workspace.pages.currentWidget() is workspace.document_preview)
+
+    def preview_background():
+        viewport = workspace.document_preview.viewport()
+        point = viewport.mapTo(window, QPoint(viewport.width() // 2, viewport.height() - 20))
+        pixels = window.grab().toImage()
+        scale = pixels.devicePixelRatio()
+        return pixels.pixelColor(round(point.x() * scale), round(point.y() * scale))
+
+    for appearance in ('dark', 'light', 'dark'):
+        window.apply_theme(appearance)
+        qapp.processEvents()
+        # Sample empty document space, away from text, borders and scrollbars.
+        assert preview_background() == theme.token_color('canvas')
+
+    workspace.set_open(False)
+    window.apply_theme('light')
+    workspace.set_open(True)
+    qapp.processEvents()
+    assert preview_background() == theme.token_color('canvas')
+
+
+def test_markdown_preview_preserves_structure_code_spacing_and_original_source(window, qapp):
+    from PySide6.QtGui import QTextTable
+
+    source = ('# AI 助手接入说明\n\n> 项目路径：`C:\\project\\lab-agent`\n\n'
+              '正文 **重点** 和 `inline_code`。\n\n## 调用链路\n\n'
+              '```text\nBrowser  frontend/AiAssistant.vue\n'
+              '    | fetch("/api/chat/stream")\n    v\nFastAPI  chat_stream\n```\n\n'
+              '| 路径 | 状态 |\n| --- | --- |\n| /books | 200 |\n\n'
+              '- 模型负责理解意图\n- 后端负责执行业务\n')
+    path = window.project / 'markdown-layout.md'
+    path.write_text(source, encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_until(lambda: workspace.pages.currentWidget() is workspace.document_preview)
+    preview = workspace.document_preview
+    document = preview.document()
+    plain = preview.toPlainText()
+    assert '    | fetch("/api/chat/stream")\n    v\nFastAPI' in plain
+    assert '```' not in plain and '**重点**' not in plain
+    table = next(frame for frame in document.rootFrame().childFrames() if isinstance(frame, QTextTable))
+    assert (table.rows(), table.columns()) == (2, 2)
+    heading = document.firstBlock().begin().fragment().charFormat().font()
+    code = document.find('Browser').charFormat().font()
+    inline = document.find('inline_code').charFormat().font()
+    assert heading.pixelSize() <= 2 * document.defaultFont().pixelSize()
+    assert code.families()[0] == inline.families()[0] == 'Consolas'
+    assert code.pixelSize() <= document.defaultFont().pixelSize()
+    assert any(selection.format.background().color() == theme.token_color('field')
+               for selection in preview.extraSelections())
+    workspace.view_modes.setCurrentIndex(1)
+    assert workspace.text.toPlainText() == source
+    workspace.view_modes.setCurrentIndex(0)
+    assert path.read_text(encoding='utf-8') == source
+
+
+def test_markdown_grid_stays_visible_on_all_edges_when_switching_themes(window, qapp):
+    from dataclasses import replace
+    from PySide6.QtGui import QTextTable
+
+    source = ('| 事件 | 数据 |\n| --- | --- |\n'
+              '| `status` | 正在思考 |\n| `done` | 完成 |\n\n' + '后续正文。\n\n' * 60)
+    path = window.project / 'theme-grid.md'
+    path.write_text(source, encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_until(lambda: workspace.pages.currentWidget() is workspace.document_preview)
+    preview = workspace.document_preview
+    document = preview.document()
+    table = next(frame for frame in document.rootFrame().childFrames() if isinstance(frame, QTextTable))
+    preview.setTextCursor(document.find('status'))
+
+    def visible_lines(colors):
+        # Count continuous strokes, including both outer edges. A beveled
+        # native grid loses its top/left strokes against a light canvas.
+        matches = [max(abs(color.red() - border.red()), abs(color.green() - border.green()),
+                       abs(color.blue() - border.blue())) < 8 for color in colors]
+        return sum(match and (index == 0 or not matches[index - 1])
+                   for index, match in enumerate(matches))
+
+    for mode in ('light', 'dark', 'light'):
+        window._apply_settings(replace(window.preferences, theme=mode), changed_fields={'theme'})
+        qapp.processEvents()
+        border = theme.token_color('border_strong')
+        layout = document.documentLayout()
+        cell = layout.blockBoundingRect(table.cellAt(0, 0).firstCursorPosition().block())
+        frame = layout.frameBoundingRect(table)
+        padding = table.format().cellPadding()
+        origin = preview.viewport().mapTo(window, QPoint(0, 0))
+        pixels = window.grab().toImage()
+        scale = pixels.devicePixelRatio()
+
+        def pixel(x, y):
+            return pixels.pixelColor(round((origin.x() + x - preview.horizontalScrollBar().value()) * scale),
+                                     round((origin.y() + y - preview.verticalScrollBar().value()) * scale))
+
+        horizontal = [pixel(x / scale, cell.top() - 4)
+                      for x in range(round((cell.left() - padding - 4) * scale), round(frame.right() * scale))]
+        vertical = [pixel(cell.left() - 4, y / scale)
+                    for y in range(round((cell.top() - padding - 4) * scale), round(frame.bottom() * scale))]
+        assert visible_lines(horizontal) == table.columns() + 1
+        assert visible_lines(vertical) == table.rows() + 1
+        assert preview.document() is document
+        assert preview.textCursor().selectedText() == 'status'
+        assert path.read_text(encoding='utf-8') == source
+
+
+def test_markdown_panel_fonts_keep_clear_native_rendering_and_emphasis(window, qapp):
+    from codepulse import desktop_typography as typography
+
+    path = window.project / 'reading-fonts.md'
+    path.write_text('# 标题\n\n正文 **加粗** *斜体* `inline_code`\n\n'
+                    '| 表头 | 值 |\n| --- | --- |\n| 内容 | `status` |\n\n'
+                    '```text\n确认预约 / ASCII glyphs 0123\n```\n', encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_until(lambda: workspace.pages.currentWidget() is workspace.document_preview)
+    document = workspace.document_preview.document()
+    assert workspace.text.font().pixelSize() == typography.ui_px(15)
+    assert workspace.text.font().styleStrategy() == typography.TEXT_STRATEGY
+    for appearance in ('light', 'dark'):
+        window.apply_theme(appearance)
+        qapp.processEvents()
+        for text, mono in [('正文', False), ('加粗', False), ('斜体', False),
+                           ('inline_code', True), ('status', True), ('确认预约', True)]:
+            style = document.find(text).charFormat()
+            expected = typography.text_font(15 if mono else 16, mono=mono)
+            assert style.fontStyleStrategy() == expected.styleStrategy()
+            assert style.fontHintingPreference() == expected.hintingPreference()
+            assert style.fontStyleHint() == expected.styleHint()
+            assert style.font().pixelSize() == expected.pixelSize()
+            assert style.fontFixedPitch() == mono
+        assert document.find('加粗').charFormat().fontWeight() == 700
+        assert document.find('表头').charFormat().fontWeight() == 700
+        assert document.find('斜体').charFormat().fontItalic()
+
+
+def test_markdown_panel_font_size_updates_without_rebuilding_frames(window, qapp):
+    from dataclasses import replace
+    from codepulse import desktop_typography as typography
+    from codepulse.desktop_markdown import markdown_code_frames
+
+    source = '# 标题\n\n正文 `inline_code`\n\n```text\n代码内容\n```\n\n---\n\n结尾\n'
+    path = window.project / 'reading-scale.md'
+    path.write_text(source, encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_until(lambda: workspace.pages.currentWidget() is workspace.document_preview)
+    preview = workspace.document_preview
+    document = preview.document()
+    frames = tuple(markdown_code_frames(document.rootFrame()))
+    cursor = document.find('代码内容')
+    preview.setTextCursor(cursor)
+    preferences = window.preferences
+    try:
+        for size in (18, 12, 24, 14):
+            window._apply_appearance(replace(preferences, chat_font_size=size), fields={'chat_font_size'})
+            qapp.processEvents()
+            assert document.find('正文').charFormat().font().pixelSize() == typography.ui_px(16)
+            assert document.find('inline_code').charFormat().font().pixelSize() == typography.ui_px(15)
+            assert document.find('代码内容').charFormat().font().pixelSize() == typography.ui_px(15)
+            assert tuple(markdown_code_frames(document.rootFrame())) == frames
+            from codepulse.desktop_markdown import RULE_BLOCK
+            rule = document.firstBlock()
+            while rule.isValid() and not rule.blockFormat().boolProperty(RULE_BLOCK):
+                rule = rule.next()
+            assert rule.isValid() and rule.blockFormat().topMargin() == 12
+            assert preview.textCursor().selectedText() == '代码内容'
+            assert path.read_text(encoding='utf-8') == source
+    finally:
+        window._apply_appearance(preferences, fields={'chat_font_size'})
+
+
+def test_markdown_inline_code_colors_follow_theme_together(window, qapp):
+    from PySide6.QtGui import QTextCursor
+    from codepulse.desktop_markdown import CODE_FRAME
+
+    source = ('正文 `inline code`。\n\n| 事件 | 数据 |\n| --- | --- |\n'
+              '| `tool start` | `{"type": "status"}` |\n\n```text\ncode block\n```\n')
+    path = window.project / 'inline-background.md'
+    path.write_text(source, encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_until(lambda: workspace.pages.currentWidget() is workspace.document_preview)
+    preview = workspace.document_preview
+    document = preview.document()
+    for appearance in ('light', 'dark', 'light'):
+        window.apply_theme(appearance)
+        qapp.processEvents()
+        assert preview.document() is document
+        for text in ('inline code', 'tool start', '{"type": "status"}'):
+            match = document.find(text)
+            assert match.hasSelection()
+            assert match.charFormat().font().families()[0] == 'Consolas'
+            overlay = next(selection for selection in preview.extraSelections()
+                           if selection.cursor.selectionStart() <= match.selectionStart()
+                           and selection.cursor.selectionEnd() >= match.selectionEnd())
+            assert overlay.format.foreground().color() == theme.token_color('inline_code')
+            assert overlay.format.background().color() == theme.token_color('field')
+            # Check the rendered highlight too, rather than only the palette.
+            cursor = QTextCursor(document)
+            cursor.setPosition(match.selectionStart() + text.index(' '))
+            left = preview.cursorRect(cursor)
+            cursor.movePosition(QTextCursor.MoveOperation.NextCharacter)
+            right = preview.cursorRect(cursor)
+            point = preview.viewport().mapTo(window, QPoint((left.x() + right.x()) // 2, left.center().y()))
+            pixels = window.grab().toImage()
+            scale = pixels.devicePixelRatio()
+            assert pixels.pixelColor(round(point.x() * scale), round(point.y() * scale)) == theme.token_color('field')
+        frame = next(frame for frame in document.rootFrame().childFrames()
+                     if frame.frameFormat().boolProperty(CODE_FRAME))
+        assert frame.frameFormat().background().style() == Qt.BrushStyle.NoBrush
+    workspace.copy_content()
+    assert QApplication.clipboard().text() == preview.toPlainText()
+    assert path.read_text(encoding='utf-8') == source
+
+
+def test_markdown_reading_page_centers_on_expand_and_reflows_after_restore(window, qapp):
+    from codepulse.desktop_markdown import CODE_FRAME, READING_WIDTH
+
+    source = ('# Reading page\n\n> Project: `lab-agent`\n> Updated: 2026-10-28\n\n'
+              'A paragraph with **emphasis**.\n\n## Call flow\n\n'
+              '```text\nBrowser\n    | fetch()\n    v\nFastAPI\n```\n\n---\n\nAfter code.\n')
+    path = window.project / 'centered-reading.md'
+    path.write_text(source, encoding='utf-8')
+    panel = window.file_workspace
+    panel.open_file(path)
+    wait_until(lambda: panel.pages.currentWidget() is panel.document_preview)
+    preview = panel.document_preview
+    assert 'Project: lab-agent\nUpdated: 2026-10-28' in preview.toPlainText()
+    cursor = preview.document().find('fetch()')
+    preview.setTextCursor(cursor)
+    selected = cursor.selectedText()
+    panel.toggle_expanded()
+    for width in (1800, 1000, 1800):
+        window.resize(width, 960)
+        qapp.processEvents()
+        root = preview.document().rootFrame()
+        style = root.frameFormat()
+        side = max(20, (preview.viewport().width() - READING_WIDTH) / 2)
+        assert style.leftMargin() == style.rightMargin() == side
+        assert abs(preview.document().documentLayout().blockBoundingRect(preview.document().firstBlock()).width()
+                   - min(READING_WIDTH, preview.viewport().width() - 40)) <= 1
+        assert preview.textCursor().selectedText() == selected
+    frame = next(frame for frame in preview.document().rootFrame().childFrames()
+                 if frame.frameFormat().boolProperty(CODE_FRAME))
+    bounds = preview.document().documentLayout().frameBoundingRect(frame)
+    block = preview.document().find('Browser').block()
+    text_bounds = preview.document().documentLayout().blockBoundingRect(block)
+    assert text_bounds.left() - bounds.left() >= 12
+    assert text_bounds.top() - bounds.top() >= 12
+    assert frame.frameFormat().background().style() == Qt.BrushStyle.NoBrush
+    assert 'Browser\n    | fetch()\n    v\nFastAPI' in preview.toPlainText()
+    assert preview.document().find('After code.').hasSelection()
+    panel.toggle_expanded()
+    qapp.processEvents()
+    assert preview.textCursor().selectedText() == selected
+    panel.view_modes.setCurrentIndex(1)
+    assert panel.text.toPlainText() == source
+    panel.view_modes.setCurrentIndex(0)
+    html = window.project / 'after-markdown.html'
+    html.write_text('<p>HTML preview</p>', encoding='utf-8')
+    panel.open_file(html)
+    wait_until(lambda: preview.toPlainText() == 'HTML preview')
+    assert preview.document().rootFrame().frameFormat().leftMargin() == 16
+
+
+@pytest.mark.parametrize('content', [
+    '确认预约 / 确认预订 / 确定预约 / 就这样预约 / 确认提交',
+    'ASCII glyphs gyjpq\n\n    indented line',
+])
+def test_markdown_code_card_has_balanced_padding_and_subtle_corners(window, qapp, content):
+    from codepulse.desktop_markdown import CODE_FRAME
+
+    path = window.project / 'code-card.md'
+    source = f'```text\n{content}\n```\n'
+    path.write_text(source, encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_until(lambda: workspace.pages.currentWidget() is workspace.document_preview)
+    preview = workspace.document_preview
+    document = preview.document()
+    for appearance in ('dark', 'light'):
+        window.apply_theme(appearance)
+        qapp.processEvents()
+        frame = next(frame for frame in document.rootFrame().childFrames()
+                     if frame.frameFormat().boolProperty(CODE_FRAME))
+        style = frame.frameFormat()
+        area = document.documentLayout().frameBoundingRect(frame).adjusted(
+            0, style.topMargin(), 0, -style.bottomMargin())
+        area.translate(-preview.horizontalScrollBar().value(), -preview.verticalScrollBar().value())
+        # Capture the window so the transparent rounded corners include the
+        # canvas painted by the ancestor, as they do on screen.
+        origin = preview.viewport().mapTo(window, QPoint())
+        area.translate(origin.x(), origin.y())
+        image = window.grab().toImage()
+        ratio = image.devicePixelRatio()
+
+        def color_at(x, y):
+            return image.pixelColor(round(x * ratio), round(y * ratio))
+
+        assert color_at(area.left(), area.top()) == theme.token_color('canvas')
+        assert color_at(area.left() + 6, area.top() + 6) == theme.token_color('field')
+        ink = theme.token_color('ink')
+        left, right = round((area.left() + 3) * ratio), round((area.right() - 3) * ratio)
+        top, bottom = round((area.top() + 1) * ratio), round((area.bottom() - 1) * ratio)
+        rows = []
+        for y in range(top, bottom):
+            for x in range(left, right):
+                color = image.pixelColor(x, y)
+                if sum(abs(a - b) for a, b in zip(color.getRgb()[:3], ink.getRgb()[:3])) < 100:
+                    rows.append(y)
+                    break
+        assert rows, 'code text must remain visible'
+        assert abs((rows[0] - top) - (bottom - 1 - rows[-1])) <= 2 * ratio
+    assert content in preview.toPlainText()
+    cursor = document.find(content.splitlines()[0])
+    preview.setTextCursor(cursor)
+    preview.copy()
+    assert QApplication.clipboard().text() == content.splitlines()[0]
+    assert path.read_text(encoding='utf-8') == source
+
+
 def test_unchanged_diff_is_reused_and_disk_edits_invalidate_it(window, monkeypatch):
     import codepulse.desktop_workspace_data as module
     path = window.project / "counts.txt"
@@ -558,15 +1052,23 @@ def test_switching_sessions_clears_the_previous_sessions_changes(window):
 
 
 def test_workspace_has_a_visible_separator_from_the_conversation(window):
+    from codepulse.desktop_workspace import WORKSPACE_RESIZE_GRIP
+
     workspace = window.file_workspace
     workspace.set_open(True)
     QApplication.processEvents()
     assert workspace.isVisible()
     assert workspace.divider.parentWidget() is workspace
     assert workspace.divider.isVisible()
-    assert workspace.divider.width() == 1
+    assert workspace.divider.width() == WORKSPACE_RESIZE_GRIP
     assert workspace.divider.geometry().height() == workspace.height()
     assert workspace.divider.geometry().left() == 0
+    # The mouse target is wider, while the visible separator stays one physical
+    # pixel instead of painting a wide strip between the two surfaces.
+    rendered = workspace.divider.grab().toImage()
+    middle = rendered.height() // 2
+    assert rendered.pixelColor(0, middle) == theme.token_color('border')
+    assert rendered.pixelColor(1, middle) != theme.token_color('border')
 
 
 def test_new_workspace_starts_with_a_new_tab_and_changes_stay_reachable(window):
@@ -580,13 +1082,13 @@ def test_new_workspace_starts_with_a_new_tab_and_changes_stay_reachable(window):
     assert workspace.pages.currentWidget() is workspace.home
     assert workspace.viewer_bar.isHidden()
     workspace.show_changes()
-    assert workspace.tabs.count() == 2
-    assert workspace.tabs.tabText(1) == "变更"
-    assert workspace._tab_kind(1) == workspace.TAB_CHANGES
+    assert workspace.tabs.count() == 1
+    assert workspace.tabs.tabText(0) == "变更"
+    assert workspace._tab_kind(0) == workspace.TAB_CHANGES
     assert workspace.pages.currentWidget() is workspace.changes_page
     assert workspace.viewer_name.text() == "工作区变更"
     assert workspace.viewer_bar.isHidden()
-    workspace.close_tab(1)
+    workspace.close_tab(0)
     assert workspace.tabs.count() == 1
     assert workspace.pages.currentWidget() is workspace.home
 
@@ -642,6 +1144,85 @@ def test_browser_tab_opens_local_pages_inside_the_panel(window):
     assert workspace.browser_page.pages.currentWidget() is workspace.browser_page.view
 
 
+@pytest.mark.parametrize('action,kind', [(0, 'browser'), (1, 'workspace'), (2, 'changes'), (3, 'terminal')])
+def test_home_action_replaces_current_tab_and_close_button_still_works(window, monkeypatch, action, kind):
+    from PySide6.QtWidgets import QTabBar
+    from codepulse.desktop_workspace_terminal import WorkspaceTerminal
+    monkeypatch.setattr(WorkspaceTerminal, 'focus_input', lambda self: None)
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    index = workspace.new_tab()
+    count = workspace.tabs.count()
+    close = workspace.tabs.tabButton(index, QTabBar.ButtonPosition.RightSide)
+    workspace.home.actions[action].click()
+    assert workspace.tabs.count() == count
+    assert workspace.tabs.currentIndex() == index
+    assert workspace._tab_kind(index) == kind
+    close.click()
+    assert workspace.tabs.count() == count - 1
+    assert workspace._tab_kind(workspace.tabs.currentIndex()) == workspace.TAB_HOME
+
+
+def test_multiple_browser_tabs_keep_pages_titles_and_navigation_separate(window):
+    from PySide6.QtWidgets import QTabBar
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    first_index = workspace.open_in_browser()
+    first = workspace.browser_page
+    first_file = window.project / 'first.html'
+    second_file = window.project / 'second.html'
+    first_file.write_text('<title>First browser</title><p>first page</p>', encoding='utf-8')
+    second_file.write_text('<title>Second browser</title><p>second page</p>', encoding='utf-8')
+    first.open_path(first_file)
+    wait_until(lambda: first.view.title() == 'First browser', timeout=12)
+    second_index = workspace.new_tab()
+    count = workspace.tabs.count()
+    workspace.home.actions[0].click()
+    second = workspace.browser_page
+    assert workspace.tabs.count() == count
+    assert workspace.tabs.currentIndex() == second_index
+    assert second is not first and second.view is None
+    second.open_path(second_file)
+    wait_until(lambda: second.view.title() == 'Second browser'
+               and workspace.tabs.tabText(second_index) == 'Second browser', timeout=12)
+    assert second.view is not first.view
+    assert workspace.tabs.tabText(first_index) == 'First browser'
+    assert workspace.tabs.tabText(second_index) == 'Second browser'
+    workspace.tabs.setCurrentIndex(first_index)
+    assert workspace.pages.currentWidget() is first
+    assert workspace.browser_page is first
+    assert Path(first.view.url().toLocalFile()) == first_file
+    # A background title update must only rename its own tab.
+    second._title_changed('Updated second browser')
+    assert workspace.tabs.tabText(first_index) == 'First browser'
+    assert workspace.tabs.tabText(second_index) == 'Updated second browser'
+    workspace.tabs.tabButton(second_index, QTabBar.ButtonPosition.RightSide).click()
+    assert workspace.pages.currentWidget() is first
+    assert first.view.title() == 'First browser'
+    assert Path(first.view.url().toLocalFile()) == first_file
+    assert workspace.open_in_browser() != first_index
+    assert workspace.browser_page is not first
+
+
+def test_new_terminal_tab_has_independent_state(window, monkeypatch):
+    from codepulse.desktop_workspace_terminal import WorkspaceTerminal
+    monkeypatch.setattr(WorkspaceTerminal, 'focus_input', lambda self: None)
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    first_index = workspace.open_terminal()
+    first = workspace.terminal_page
+    first.output.setPlainText('first terminal')
+    workspace.new_tab()
+    second_index = workspace.open_terminal()
+    second = workspace.terminal_page
+    assert second is not first
+    assert second.output.toPlainText() == ''
+    workspace.close_tab(second_index)
+    workspace.tabs.setCurrentIndex(first_index)
+    assert workspace.terminal_page is first
+    assert first.output.toPlainText() == 'first terminal'
+
+
 def test_terminal_tab_runs_commands_in_a_persistent_shell(window):
     workspace = window.file_workspace
     workspace.set_open(True)
@@ -650,7 +1231,7 @@ def test_terminal_tab_runs_commands_in_a_persistent_shell(window):
     assert workspace._tab_kind(index) == workspace.TAB_TERMINAL
     assert workspace.tabs.tabText(index) == 'xterm-256color'
     terminal = workspace.terminal_page
-    wait_until(lambda: terminal.process is not None and '$' in terminal.output.toPlainText(), timeout=12)
+    terminal_ready(terminal)
     terminal.write("printf '\\nWORKBENCH_OK\\n'\r")
     wait_until(lambda: '\nWORKBENCH_OK' in terminal.output.toPlainText())
     nested = window.project / 'nested'
@@ -717,13 +1298,38 @@ def test_tree_branch_keeps_selection_color_and_visible_expansion_arrow(window, m
     QApplication.processEvents()
     row = tree.visualRect(index)
     branch = QPoint(row.left()-tree.indentation()//2, row.center().y())
-    QTest.mouseMove(tree.viewport(), branch)
-    QApplication.processEvents()
+    corner = QPoint(tree.viewport().width()-10, tree.viewport().height()-10)
+
+    def hover_at(pos):
+        """把光标「放到」pos：直接投递给 viewport 一个 HoverMove。
+
+        不用 `QTest.mouseMove`：hover 状态要等平台层把「光标位置变了」翻译成
+        HoverMove 才生效，抓图稍早就会拍到上一帧（实测要连发两三次才对），
+        在无焦点 / 半透明窗口下还会整个丢掉。这里投的就是 Qt 之后会投给
+        viewport 的那个事件，结果确定。
+        """
+        viewport = tree.viewport()
+        QApplication.sendEvent(viewport, QHoverEvent(
+            QEvent.Type.HoverMove, QPointF(pos), QPointF(viewport.mapToGlobal(pos)), QPointF(corner)))
+        QApplication.processEvents()
+
+    hover_at(branch)
 
     def check_row(index, expected):
         row = tree.visualRect(index)
-        image = window.grab(QRect(tree.viewport().mapTo(window, QPoint()), tree.viewport().size())).toImage()
-        ratio = image.devicePixelRatio()
+        # 抓 viewport，不抓 window：这个窗口是半透明的顶层窗口，`window.grab()`
+        # 会在绘制**之前**把子控件的 WA_UnderMouse 清掉，`::item:hover` 就永远
+        # 拍不出来，hover 断言必然假失败。抓 leaf 子控件没有这个副作用。
+        shot = tree.viewport().grab().toImage().convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+        # 行没上色时 viewport 这一格是透明的（底色其实由面板画），补一层 canvas，
+        # 才是屏幕上看到的样子。
+        image = QImage(shot.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        image.setDevicePixelRatio(shot.devicePixelRatio())
+        image.fill(theme.token_color('canvas'))
+        painter = QPainter(image)
+        painter.drawImage(0, 0, shot)
+        painter.end()
+        ratio = shot.devicePixelRatio()
         for x in (2, row.left()-tree.indentation()+2, row.left()+2):
             assert image.pixelColor(round(x*ratio), round((row.top()+3)*ratio)) == expected
         return image, ratio
@@ -746,19 +1352,16 @@ def test_tree_branch_keeps_selection_color_and_visible_expansion_arrow(window, m
     leaf = page.file_model.index(str(path))
     tree.setCurrentIndex(leaf)
     row = tree.visualRect(leaf)
-    QTest.mouseMove(tree.viewport(), QPoint(row.left()-tree.indentation()//2, row.center().y()))
-    QApplication.processEvents()
+    hover_at(QPoint(row.left()-tree.indentation()//2, row.center().y()))
     check_row(leaf, selected)
     tree.clearSelection()
-    QTest.mouseMove(tree.viewport(), branch)
-    QApplication.processEvents()
+    hover_at(branch)
     # Hovering only the arrow highlights the whole row evenly: no separate
     # rectangular swatch around the branch, and nothing left behind on leave.
     hover = theme.token_color('hover')
     image, ratio = check_row(index, hover)
     assert arrow_pixels(image, ratio, hover)
-    QTest.mouseMove(tree.viewport(), QPoint(tree.viewport().width()-10, tree.viewport().height()-10))
-    QApplication.processEvents()
+    hover_at(corner)
     image, ratio = check_row(index, theme.token_color('canvas'))
     assert arrow_pixels(image, ratio, theme.token_color('canvas'))
 

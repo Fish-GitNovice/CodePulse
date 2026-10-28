@@ -290,6 +290,8 @@ def policy_for(agent, *, include_runtime=False):
     policy = {'permission_mode': agent.permission_engine.mode, 'allowed_tools': names,
               'provider_name': getattr(agent.provider, 'name', ''), 'provider_model': agent.provider.model,
               'mcp_servers': snapshot_mcp(agent.cwd, registry=agent.registry)}
+    from .model_scope import validate_execution_source
+    policy.update(validate_execution_source(getattr(agent, 'model_source', {})))
     if include_runtime:
         policy.update(system_prompt=agent.system, origin=agent.origin, max_iterations=agent.max_iterations)
     return policy

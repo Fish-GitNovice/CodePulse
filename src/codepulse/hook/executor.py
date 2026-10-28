@@ -8,7 +8,7 @@ stdout）就是拒绝原因。其余一切失败——非零退出、超时、HT
 判定结果时会被 engine.dispatch 按拦截处理（见该处注释）。执行器本身不区分这点，
 它只负责如实报告 blocked / error。
 
-shell 的进程管理沿用工具层 `tool/bash.py` 的写法：有界捕获输出、超时/取消时
+shell 与工具层共用 `process_runtime.py`：有界捕获输出、超时/取消时
 终止整个进程组并回收，避免孤儿进程和无限增长的输出缓冲。
 
 HTTP 用标准库 urllib 放到线程里跑：Hook 是辅助机制，不值得为它引入一个
@@ -31,6 +31,8 @@ from typing import Coroutine, Any
 
 from .matcher import lookup_path
 from .rule import ACTION_HTTP, ACTION_PROMPT, ACTION_SHELL, ACTION_SUBAGENT, HttpAction, Payload, Rule
+from ..process_runtime import run_process
+from ..http_redirects import open_authenticated
 
 DEFAULT_TIMEOUT = 30.0
 MAX_RESPONSE_BYTES = 64 * 1024
@@ -72,35 +74,6 @@ def render_template(template: str, payload: Payload) -> str:
 def _tail(text: str) -> str:
     text = text.strip()
     return text if len(text) <= MAX_REASON_CHARS else text[:MAX_REASON_CHARS] + "…"
-
-
-async def _capture(stream: asyncio.StreamReader) -> str:
-    """有界读取子进程输出；超出上限就丢掉余量并标记，避免内存被撑爆。"""
-    buffer = bytearray()
-    clipped = False
-    while data := await stream.read(8192):
-        available = max(0, MAX_OUTPUT_BYTES - len(buffer))
-        buffer.extend(data[:available])
-        clipped = clipped or len(data) > available
-    return buffer.decode("utf-8", "replace") + ("\n[truncated]" if clipped else "")
-
-
-async def _feed(stream: asyncio.StreamWriter, data: bytes) -> None:
-    """把 payload 写进子进程 stdin，写完关闭表示 EOF。
-
-    子进程不读 stdin（例如 `echo hi`）时写会拿到 EPIPE，这不算 Hook 失败：
-    payload 只是给脚本的输入，没人读就没必要传完。
-    """
-    try:
-        stream.write(data)
-        await stream.drain()
-    except (BrokenPipeError, ConnectionResetError, OSError):
-        pass
-    finally:
-        try:
-            stream.close()
-        except OSError:
-            pass
 
 
 async def _terminate(process: asyncio.subprocess.Process) -> None:
@@ -170,44 +143,20 @@ class Executor:
     async def _run_shell(self, command: str, timeout: float, payload: Payload, blocking: bool, reject: bool) -> ExecutionResult:
         # 序列化放在启动子进程之前：payload 万一不可序列化，也不会留下没人回收的进程。
         data = marshal_payload(payload).encode("utf-8")
-        options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
         try:
-            # 走 _spawn_protected：hook 脚本同样是"创建窗口内被取消就泄漏进程树"的
-            # 高危点（cancel_pending / 轮次取消都会取消到 blocking 的 PreToolUse）。
-            process = await _spawn_protected(asyncio.create_subprocess_shell(
-                command,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                **options,
-            ))
+            captured = await run_process(command=command, stdin=data, timeout=timeout, output_limit=MAX_OUTPUT_BYTES)
         except OSError as exc:
             return ExecutionResult(error=f"cannot start shell: {exc}")
-        out_task = asyncio.create_task(_capture(process.stdout))
-        err_task = asyncio.create_task(_capture(process.stderr))
-        feed_task = asyncio.create_task(_feed(process.stdin, data))
-        try:
-            # shield 保护读取任务：wait_for 超时会取消它等待的对象，直接取消会让
-            # 管道读挂起、传输不关闭。这里让读取自己跑到 EOF，终止进程后再收结果。
-            stdout, stderr = await asyncio.wait_for(asyncio.shield(asyncio.gather(out_task, err_task)), timeout)
-        except asyncio.TimeoutError:
-            await _terminate(process)
-            feed_task.cancel()
-            await asyncio.gather(out_task, err_task, feed_task, return_exceptions=True)
+        if captured.timed_out:
             return ExecutionResult(error=f"timed out after {timeout:g}s")
-        except asyncio.CancelledError:
-            await _terminate(process)
-            feed_task.cancel()
-            await asyncio.gather(out_task, err_task, feed_task, return_exceptions=True)
-            raise
-        code = await process.wait()
-        # 进程已退出，stdin 不可能再有人读；取消写入任务，避免被后台子进程
-        # 继承的管道句柄拖住（payload 写入本来就是尽力而为）。
-        feed_task.cancel()
-        await asyncio.gather(feed_task, return_exceptions=True)
-        out, err = stdout, stderr
+        code = captured.exit_code
+        out, err = captured.stdout.decode('utf-8', 'replace'), captured.stderr.decode('utf-8', 'replace')
         # 拦截信号：`exit 2`（stderr 作为原因）或 `reject: true`（动作输出作为原因）。
-        if blocking and (code == 2 or (reject and code == 0)):
+        if blocking and code == 2:
+            return ExecutionResult(blocked=True, reason=_tail(err or out) or 'blocked by hook exit 2')
+        if blocking and reject and code == 0:
+            if not captured.output_complete or captured.stdout_truncated or captured.stderr_truncated:
+                return ExecutionResult(error='hook decision output incomplete; redirect background process output')
             return ExecutionResult(blocked=True, reason=_tail(err or out))
         if code == 0:
             return ExecutionResult()
@@ -223,7 +172,7 @@ class Executor:
 
         def send() -> tuple[int, str]:
             request = urllib.request.Request(action.url, data=body.encode("utf-8"), method=action.method, headers=headers)
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with open_authenticated(request, timeout=timeout) as response:
                 # file:// 之类的非 HTTP 响应没有 status，按 0 处理并在此后判为失败。
                 status = getattr(response, "status", None)
                 return (status if isinstance(status, int) else 0), response.read(MAX_RESPONSE_BYTES).decode("utf-8", "replace")

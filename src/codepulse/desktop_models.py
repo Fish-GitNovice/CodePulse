@@ -123,6 +123,7 @@ class ModelsPage:
         image_path: Path | None = None,
         video_path: Path | None = None,
         read_config: Callable | None = None,
+        scope: str | None = None,
     ) -> None:
         self._layout = layout
         self._card = card
@@ -134,6 +135,8 @@ class ModelsPage:
         self._config_path = config_path
         self._source_version = config_version(config_path)
         self._project = project
+        # 模型清单范围（见 model_scope）：决定图片/视频配置跟着工作区还是跟着全局。
+        self._scope = scope
         self._image_path = image_path or config_path
         self._video_path_hint = video_path
         from .image_generation import MappingSnapshot
@@ -160,13 +163,14 @@ class ModelsPage:
 
     def _image_entries(self):
         """Read unified and legacy image models without writing on navigation."""
-        from .config import _config_from_mapping
+        from .config import _config_from_mapping, apply_config_trust
         from .image_generation import load_image_config
         images = []
         local_names = {cfg.name for cfg in self._draft}
         for path in dict.fromkeys((self._config_path, self._image_path)):
             try:
-                data = self._read_config(path)
+                data = apply_config_trust(self._read_config(path), path=path,
+                                          project_root=self._project)
                 raw_image = data.get("image_generation", {})
                 selected = raw_image.get("provider") if isinstance(raw_image, dict) else None
                 rows = []
@@ -193,7 +197,8 @@ class ModelsPage:
                 # Only migrate an actual legacy connection. A normal chat
                 # catalogue is already usable for images and needs no duplicate.
                 raw = self._read_config(self._image_path).get("image_generation", {})
-                config = load_image_config(self._image_path) if isinstance(raw, dict) and raw.get("model") else None
+                config = (load_image_config(self._image_path, project_root=self._project)
+                          if isinstance(raw, dict) and raw.get("model") else None)
                 if config is not None and config.backend == "openai" and config.configured:
                     name = "image-service"
                     taken = {cfg.name for cfg in self._draft}
@@ -286,7 +291,8 @@ class ModelsPage:
         overview.addWidget(self.comfyui_settings)
         from .comfyui_video import video_config_path
         self._video_path = self._video_path_hint or video_config_path(
-            self._project, fallback=self._image_path, read_config=self._read_config)
+            self._project, fallback=self._image_path, read_config=self._read_config,
+            scope=self._scope)
         if "video_generation" not in self._read_config(self._video_path):
             self._video_path = self._config_path
         self._video_original = deepcopy(self._read_config(self._video_path).get("video_generation", {}))
@@ -453,7 +459,12 @@ class ModelsPage:
         previous = deepcopy(self.image_defaults)
         generation = self._generation
         self.image_defaults.update(deepcopy(values))
-        if self._notify() is False:
+        self._saving_image_backend = True
+        try:
+            saved = self._notify()
+        finally:
+            self._saving_image_backend = False
+        if saved is False:
             if self._generation == generation:
                 self.image_defaults = previous
             return False
@@ -596,8 +607,10 @@ class ModelsPage:
             self._probe_status.setText(f"无法打开配置文件：{self._config_path}")
 
     def _config_action_text(self) -> str:
-        return ("打开工作区配置" if self._config_path == project_config_path(self._project)
-                else "打开模型配置")
+        from .model_scope import is_user_level
+        if is_user_level(self._config_path):
+            return "打开全局配置"
+        return "打开工作区配置" if self._config_path == project_config_path(self._project) else "打开模型配置"
 
     def _delete(self, index: int) -> None:
         if self._image_error:
@@ -655,6 +668,15 @@ class ModelsPage:
         return self.image_defaults != self._original_image_defaults or self._image_provider != self._original_image_provider or [provider_mapping(item) for item in self._original] != [
             provider_mapping(item) for item in self._draft
         ]
+
+    def trusted_sections(self) -> tuple[str, ...]:
+        """按本次操作划分授权，普通模型保存不确认原样保留的 ComfyUI 地址。"""
+        sections = []
+        if [provider_mapping(item) for item in self._original] != [provider_mapping(item) for item in self._draft]:
+            sections.append("providers")
+        if getattr(self, "_saving_image_backend", False):
+            sections.append("image_generation")
+        return tuple(sections)
 
     def mark_saved(self) -> None:
         """成功落盘后，草稿成为新的比较基线。"""

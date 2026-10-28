@@ -63,6 +63,7 @@ class TaskConversation(QWidget):
         self.task_id = None
         self.drafts = {}
         self.model_choices = {}
+        self.host = host
         self.rendered = None
         self.busy = False
         root = QVBoxLayout(self)
@@ -251,17 +252,21 @@ class TaskConversation(QWidget):
             self.input.setPlainText(self.drafts.get(task_id, ''))
             self.scroll.verticalScrollBar().setValue(0)
         policy = spec.get('execution', spec.get('_execution', {}))
-        signature = repr((policy, [(provider.name, provider.model) for provider in providers]))
+        from .model_scope import execution_source
+        source = execution_source(self.host)
+        signature = repr((policy, source, [(provider.name, provider.model) for provider in providers]))
         if changed or signature != getattr(self, 'policy_signature', None):
             self.policy_signature = signature
             self.model.blockSignals(True)
             self.model.clear()
             for provider in providers:
-                self.model.addItem(provider.model, (provider.name, provider.model))
-            preferred = self.model_choices.get(task_id, (policy.get('provider_name'), policy.get('provider_model')))
+                self.model.addItem(provider.model, (provider.name, provider.model,
+                                                   source['model_scope'], source['model_config_path']))
+            preferred = self.model_choices.get(task_id, (policy.get('provider_name'), policy.get('provider_model'),
+                                                         policy.get('model_scope', ''), policy.get('model_config_path', '')))
             index = next((index for index in range(self.model.count())
                           if tuple(self.model.itemData(index)) == tuple(preferred)), -1)
-            if index < 0 and all(preferred):
+            if index < 0 and all(preferred[:2]):
                 self.model.addItem(preferred[1] + '（未连接）', preferred)
                 index = self.model.count() - 1
             self.model.setCurrentIndex(index)

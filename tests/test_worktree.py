@@ -307,22 +307,39 @@ def test_create_cleans_up_when_git_fails(repo):
 # ── 创建后设置 A/B/C/D ────────────────────────────────────────
 
 
-def test_setup_copies_local_config(repo):
+def test_setup_copies_local_config_and_ignores_it(repo):
     (repo / ".codepulse").mkdir(parents=True, exist_ok=True)
     (repo / ".codepulse" / "settings.local.yaml").write_text("secret: 1", encoding="utf-8")
     manager = Manager(repo)
     worktree = asyncio.run(manager.create("cfg", "HEAD", manual=True))
     copied = Path(worktree.path) / ".codepulse" / "settings.local.yaml"
     assert copied.read_text(encoding="utf-8") == "secret: 1"
+    # 复制过去的明文配置必须在 Worktree 里也是被 Git 忽略的。
+    ignored = git(["check-ignore", "-q", ".codepulse/settings.local.yaml"],
+                  Path(worktree.path), check=False)
+    assert ignored.returncode == 0
 
 
-def test_setup_configures_git_hooks(repo):
+def test_setup_does_not_enable_husky_hooks(repo):
+    # 目录存在不等于用户同意执行仓库里的 hooks。
     (repo / ".husky").mkdir()
     (repo / ".husky" / "pre-commit").write_text("#!/bin/sh\n", encoding="utf-8")
     manager = Manager(repo)
     worktree = asyncio.run(manager.create("hooks", "HEAD", manual=True))
-    configured = git(["config", "--get", "core.hooksPath"], Path(worktree.path), check=False).stdout.strip()
-    assert configured.replace("\\", "/").endswith(".husky")
+    configured = git(["config", "--get", "core.hooksPath"], Path(worktree.path),
+                     check=False).stdout.strip()
+    assert configured == ""
+
+
+def test_setup_inherits_explicit_core_hooks_path(repo):
+    hooks = repo / "tools" / "hooks"
+    hooks.mkdir(parents=True)
+    git(["config", "core.hooksPath", "tools/hooks"], repo)
+    manager = Manager(repo)
+    worktree = asyncio.run(manager.create("hooks", "HEAD", manual=True))
+    configured = git(["config", "--get", "core.hooksPath"], Path(worktree.path),
+                     check=False).stdout.strip()
+    assert Path(configured).resolve() == hooks.resolve()
 
 
 def test_setup_symlinks_large_dirs(repo, capsys, tmp_path):
@@ -568,9 +585,9 @@ def test_six_core_tools_follow_ctx_cwd(repo):
     assert all("worktrees" in line for line in results["find"].content.splitlines())
     assert "edited" in results["search"].content and "worktrees" in results["search"].content
     assert "worktrees" in results["run"].content
-    # 工具 schema 不变：ctx 注入不暴露新参数（run 的 timeout / shell 都是显式参数，非 ctx 注入）
+    # ctx 注入不暴露工作目录参数；环境与退出码策略是显式执行参数。
     assert registry.get("read").parameters["properties"].keys() == {"path", "offset", "limit"}
-    assert registry.get("run").parameters["properties"].keys() == {"command", "shell", "timeout"}
+    assert registry.get("run").parameters["properties"].keys() == {"command", "shell", "timeout", "env", "expected_exit_codes"}
 
 
 # ── subagent isolation ────────────────────────────────────────

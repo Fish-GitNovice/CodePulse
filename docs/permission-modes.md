@@ -32,7 +32,9 @@
 
 ## 规则文件
 
-三层：`~/.codepulse/permissions.yaml`、`.codepulse/permissions.yaml`、`.codepulse/permissions.local.yaml`。用户级文件直接生效；项目级和本地级文件里的放行规则、`additionalDirectories` 在用户确认前不生效（拒绝规则始终生效），本地文件的 `defaultMode` 也需确认。确认绑定文件内容指纹，文件改动后需重新确认；项目自带 `permissions.yaml` 的 `defaultMode` 即使确认也不生效，避免克隆一个仓库就直接进入全自动模式。`settings.yaml` 的 `permission_mode` 偏好优先；任意层 deny 优先于 allow。用 `/permission policies` 查看待确认配置与确认命令，`/permission trust <project|local> <指纹>` 确认，`/permission revoke <scope>` 撤销；规则改动后 `/permission reload` 或重启生效。
+三层：`~/.codepulse/permissions.yaml`、`.codepulse/permissions.yaml`、`.codepulse/permissions.local.yaml`。用户级文件直接生效；项目级和本地级文件里的放行规则、`additionalDirectories` 在用户确认前不生效（拒绝规则始终生效），本地文件的 `defaultMode` 也需确认。确认绑定文件内容指纹，文件改动后需重新确认；项目自带 `permissions.yaml` 的 `defaultMode` 即使确认也不生效，避免克隆一个仓库就直接进入全自动模式。
+
+权限模式的默认值只来自用户层：终端切换后写入 `~/.codepulse/permissions.yaml` 的 `defaultMode`，桌面端保存在应用级设置中；项目 `.codepulse/settings.yaml` 里的 `permission_mode` 在桌面端与终端都**不参与加载**，项目文件无法替用户选择权限模式。任意层 deny 优先于 allow。用 `/permission policies` 查看待确认配置与确认命令，`/permission trust <project|local> <指纹>` 确认，`/permission revoke <scope>` 撤销；规则改动后 `/permission reload` 或重启生效。
 
 示例（`.codepulse/permissions.yaml`）：
 

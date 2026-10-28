@@ -129,6 +129,77 @@ def test_delivery_verification_note_comes_from_the_declaration():
     assert artifact_note(output('作业.docx', content='不是 JSON')) == ''
 
 
+def test_checked_delivery_shows_evidence_backed_label_live_and_after_restore(window):
+    import asyncio
+    from codepulse.tool import new_default_registry
+    path = window.project / 'checked.md'
+    path.write_text('# 检查报告\n正文', encoding='utf-8')
+    result = asyncio.run(new_default_registry(window.project).execute('deliver', {'path': str(path)}))
+    row = window.transcript.start_message('assistant', '交付文件。')
+    row.stream.tool(ToolEvent('d', 'deliver', {'path': str(path)}, Phase.END, result), immediate=True)
+    assert row.artifacts.cards[0].note == '文件检查通过'
+    assert '文件检查通过' in row.artifacts.cards[0].accessibleName()
+    history = [
+        Message('assistant', '', tool_uses=[ToolUseBlock('d', 'deliver', {'path': str(path)})]),
+        Message('user', '', tool_results=[ToolResultBlock('d', result.to_content())]),
+    ]
+    from codepulse.artifacts import history_artifact_entries
+    assert history_artifact_entries(history, window.project) == [(path, '文件检查通过')]
+
+
+@pytest.mark.parametrize('checks', [None, 'passed', [{'kind': 'file', 'passed': True}],
+                                    [{'kind': 'file', 'passed': False, 'evidence': {'status': 'structure_valid'}}]])
+def test_passed_label_requires_actual_file_validation_evidence(checks):
+    from codepulse.artifacts import verification_note
+    assert verification_note(json.dumps({'verification': {'status': 'passed', 'checks': checks}})) == ''
+
+
+@pytest.mark.parametrize('tool', ['validate_file', 'verify_task'])
+def test_explicit_validation_in_a_later_turn_updates_the_existing_card(window, tool):
+    path = window.project / 'report.md'
+    path.write_text('# Report', encoding='utf-8')
+    declaration = json.dumps({'path': str(path), 'verification': {'status': 'unverified'}})
+    row = window.transcript.start_message('assistant', '交付文件。')
+    row.stream.tool(output(path, content=declaration), immediate=True)
+    card = row.artifacts.cards[0]
+    later = window.transcript.start_message('assistant', '补做检查。')
+    def checked(status):
+        evidence = {'path': str(path), 'status': status, 'checks': ['text decoded']}
+        if tool == 'validate_file':
+            return json.dumps(evidence), {'path': str(path)}
+        passed = status == 'structure_valid'
+        return json.dumps({'status': 'passed' if passed else 'failed', 'checks': [
+            {'kind': 'file', 'passed': passed, 'evidence': evidence}]}), {'checks': [
+                {'kind': 'file', 'path': str(path)}]}
+    report, arguments = checked('structure_valid')
+    later.stream.tool(ToolEvent('check', tool, arguments, Phase.END, Result(report)), immediate=True)
+    assert card.note == '文件检查通过'
+    assert later.artifacts is None
+    report, arguments = checked('invalid')
+    later.stream.tool(ToolEvent('failed-check', tool, arguments, Phase.END,
+                                Result(report, True)), immediate=True)
+    assert card.note == '校验未通过'
+
+
+def test_later_validation_card_update_survives_history_replay(window):
+    path = window.project / 'report.md'
+    path.write_text('# Report', encoding='utf-8')
+    declaration = json.dumps({'path': str(path), 'verification': {'status': 'unverified'}})
+    report = json.dumps({'path': str(path), 'status': 'structure_valid', 'checks': ['text decoded']})
+    window.conversation.history = [
+        Message('user', '生成报告'),
+        Message('assistant', '', tool_uses=[ToolUseBlock('d', 'deliver', {'path': str(path)})]),
+        Message('user', '', tool_results=[ToolResultBlock('d', declaration)]),
+        Message('user', '校验文件'),
+        Message('assistant', '', tool_uses=[ToolUseBlock('v', 'validate_file', {'path': str(path)})]),
+        Message('user', '', tool_results=[ToolResultBlock('v', report)]),
+    ]
+    window.conversation_view._build_conversation()
+    cards = [card for row in window.transcript.messages if row.artifacts for card in row.artifacts.cards]
+    assert len(cards) == 1
+    assert cards[0].note == '文件检查通过'
+
+
 def test_failed_validation_keeps_the_card_instead_of_hiding_the_file(window):
     """成品生成了但结构没通过：文件还是用户要的那个，入口不能连文件名一起消失。
 
@@ -309,8 +380,16 @@ def test_workbench_artifacts_drop_locally_deleted_files(window, qapp):
     assert '产物 (1)' in workspace.home.artifact_heading.text()
 
 
-def test_artifact_chip_hugs_content_instead_of_column(window, qapp):
-    """灰底胶囊宽度只包住图标和文件名，不再拉满动作列的列宽。"""
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+def test_artifact_chip_hugs_content_instead_of_column(window, qapp, mode, request):
+    """空闲透明、悬停浅灰、选中稍深，所有状态都不把灰底拉满整列。"""
+    from PySide6.QtGui import QImage, QPainter
+    from PySide6.QtWidgets import QStyle, QStyleOptionViewItem
+    from codepulse import desktop_theme as theme
+
+    previous = theme.current()
+    request.addfinalizer(lambda: theme.set_theme(previous))
+    theme.set_theme(mode)
     workspace = window.file_workspace
     path = window.project / 'short.md'
     path.write_text('x', encoding='utf-8')
@@ -320,13 +399,24 @@ def test_artifact_chip_hugs_content_instead_of_column(window, qapp):
     for _ in range(6):
         QApplication.processEvents()
     assert lst.isVisible()
-    image = lst.viewport().grab().toImage()
-    background = image.pixelColor(image.width() - 2, 8)
-    right = max(x for x in range(image.width()) for y in (8, 16, 24)
-                if image.pixelColor(x, y) != background)
-    assert 0 < right < image.width() * .8
-    # 常驻灰底：胶囊本体不是页面底色（悬停与否都一样）。
-    assert image.pixelColor(20, 16) != background
+    option = QStyleOptionViewItem()
+    option.initFrom(lst)
+    option.rect = lst.visualItemRect(lst.item(0))
+    for state, token in ((QStyle.StateFlag.State_None, 'canvas'),
+                         (QStyle.StateFlag.State_MouseOver, 'hover'),
+                         (QStyle.StateFlag.State_Selected, 'selected')):
+        option.state = QStyle.StateFlag.State_Enabled | state
+        image = QImage(lst.viewport().size(), QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(theme.token_color('canvas'))
+        painter = QPainter(image)
+        lst.itemDelegate().paint(painter, option, lst.model().index(0, 0))
+        painter.end()
+        background = theme.token_color('canvas')
+        # Above the icon and below the rounded top edge, inside the chip.
+        assert image.pixelColor(option.rect.x() + 30, option.rect.y() + 5) == theme.token_color(token)
+        right = max(x for x in range(image.width()) for y in (8, 16, 24)
+                    if image.pixelColor(x, y) != background)
+        assert 0 < right < image.width() * .8
     workspace.show_artifacts([])
 
 

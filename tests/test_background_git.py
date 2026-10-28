@@ -15,6 +15,7 @@ from codepulse.worktree import git
 
 @pytest.mark.parametrize("platform", ["win32", "linux"])
 def test_per_turn_environment_keeps_git_hidden(monkeypatch, tmp_path, platform):
+    (tmp_path / '.git').mkdir()
     calls = []
     no_window = 0x08000000
     # environment 还会读 sys.executable（应用 Python 字段）与 sys.platform（隐藏探针窗口）。

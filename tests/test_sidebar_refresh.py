@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from time import monotonic
 
 import pytest
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QEnterEvent, QImage, QMouseEvent, QPainter, QWheelEvent
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QListWidget, QListWidgetItem, QStyle, QStyleOptionSlider, QStyleOptionViewItem
@@ -56,8 +56,12 @@ def test_session_status_dots_do_not_erase_title(qapp, mode, compact, pinned, run
 
     try:
         reference = render(False, False)
-        assert len({reference.pixel(x, y) for x in range(reference.width())
-                    for y in range(reference.height())}) > 3
+        # Offscreen outline fonts may be aliased; detect actual glyphs instead
+        # of requiring an arbitrary count of antialias colours.
+        item.setText('')
+        blank = render(False, False)
+        item.setText('会话标题应该始终显示')
+        assert reference != blank
         assert render(pinned, running) == reference
         assert render(False, False) == reference
     finally:
@@ -89,6 +93,40 @@ def client(qapp, monkeypatch, tmp_path):
     window.deleteLater()
     QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     qapp.processEvents()
+
+
+@pytest.mark.parametrize('compact', [True, False])
+def test_reused_conversation_delegate_follows_live_font_size(qapp, compact):
+    from codepulse import desktop_typography as typography
+    listing = QListWidget()
+    listing.setProperty('compactConversation', compact)
+    item = QListWidgetItem('会话字体随设置实时变化', listing)
+    delegate = navigation.ConversationDelegate(listing)
+    option = QStyleOptionViewItem()
+    option.widget = listing
+    option.rect = QRect(0, 0, 360, 70)
+    option.state = QStyle.StateFlag.State_Enabled
+
+    def render():
+        image = QImage(option.rect.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        try:
+            delegate.paint(painter, option, listing.model().index(0, 0))
+        finally:
+            painter.end()
+        return image
+
+    try:
+        typography.set_ui_font_size(14)
+        original = render()
+        assert render() == original
+        typography.set_ui_font_size(24)
+        assert render() != original
+        typography.set_ui_font_size(14)
+        assert render() == original
+    finally:
+        listing.close()
 
 
 def _seed_project_sessions(client):
@@ -319,6 +357,45 @@ def test_switching_selection_does_not_reset_project_scroll(client, qapp):
     assert bar.value() == 80
 
 
+def test_recent_keeps_all_sessions_and_can_open_older_than_a_hundred(client, qapp):
+    for index in range(106):
+        conversation = Conversation()
+        conversation.add_user(f'历史问题 {index}')
+        conversation.add_assistant(f'历史回答 {index}')
+        save_session(str(client.project), f'older-{index:03}', conversation, title=f'历史对话 {index}')
+    entries = client._iter_recent_sessions()
+    assert len(entries) > 100
+    oldest, project = entries[-1]
+    client._refresh_sessions()
+    client.recent_heading.setChecked(True)
+    QTest.qWait(HeightDisclosure.DURATION + 40)
+    qapp.processEvents()
+    recent = client.recent_box
+    assert recent.count() == len(entries)
+    assert client.recent_heading.text() == f'最近 ({len(entries)})'
+    assert {(client._session_project(recent.item(row)), recent.item(row).data(Qt.ItemDataRole.UserRole))
+            for row in range(recent.count())} == {(project, session.session_id) for session, project in entries}
+
+    # The shared sidebar can reach the last full-height row.
+    bar = client.navigation_scroll.verticalScrollBar()
+    bar.setValue(bar.maximum())
+    qapp.processEvents()
+    item = recent.item(recent.count() - 1)
+    position = recent.viewport().mapTo(client.navigation_scroll.viewport(), recent.visualItemRect(item).center())
+    assert client.navigation_scroll.viewport().rect().contains(position)
+    _click_row(client, recent, recent.count() - 1)
+    qapp.processEvents()
+    assert client.project == project and client.session_id == oldest.session_id
+    assert recent.currentItem().data(Qt.ItemDataRole.UserRole) == oldest.session_id
+    assert oldest.session_id in {recent.item(row).data(Qt.ItemDataRole.UserRole) for row in range(recent.count())}
+    assert recent.count() == len(entries)
+
+    # Pinning a formerly truncated record must put it at the front.
+    client.sidebar_navigation.toggle_pin(oldest.session_id, project)
+    assert recent.item(0).data(Qt.ItemDataRole.UserRole) == oldest.session_id
+    assert recent.item(0).data(navigation.PINNED_ROLE)
+
+
 def test_spaces_and_recent_share_edge_scrollbar_and_fixed_footer(client, qapp):
     client.resize(1200, 720)
     client.projects_heading.setChecked(True)
@@ -460,7 +537,7 @@ def test_expanding_recent_keeps_project_tree_and_heading_in_place(client, qapp, 
         assert client.recent_row.y() == heading_y
         assert bar.value() == position
         recent = client.recent_box
-        assert recent.isVisible() and recent.count() == 15
+        assert recent.isVisible() and recent.count() == len(client._iter_recent_sessions())
         assert settings.geometry() == settings_geometry
         margins = settings.parentWidget().layout().contentsMargins()
         assert settings.width() == client.navigation_sidebar.width() - margins.left() - margins.right()
@@ -497,7 +574,12 @@ def test_sidebar_disclosures_animate_reverse_and_keep_rows_separate(client, qapp
     settings = nav.settings_destination.geometry()
     tree_geometry = client.project_tree_scroll.geometry()
     toggle.click()
-    QTest.qWait(75)
+    # Drive the animation clock directly: loaded CI hosts can miss all timer
+    # frames during a wall-clock wait, which does not mean easing is absent.
+    reveal.animation.setCurrentTime(100)
+    if section in {'spaces', 'recent'}:
+        toggle.chevron._animation.setCurrentTime(75)
+    qapp.processEvents()
     assert reveal.animation.state() == reveal.animation.State.Running
     assert 0 < body.height() < full_height
     assert body.isVisible()
@@ -637,6 +719,91 @@ def test_recent_disclosure_does_not_refresh_sessions_or_layout_the_chat(client, 
     monkeypatch.setattr(client._settings, 'sync', forbidden)
     client.recent_heading.click()
     client.recent_heading.click()
+
+
+def test_first_space_expansion_uses_prepared_conversation_rows(client, qapp, monkeypatch):
+    project = client.project / 'cold-space'
+    project.mkdir()
+    history = Conversation()
+    history.add_user('另一个空间')
+    save_session(str(project), 'cold-chat', history, title='首次展开的会话')
+    client.project_registry.add(project)
+    client._refresh_sessions()
+    group = client.sidebar_navigation.project_groups[project]
+    listing = client.sidebar_navigation.project_lists[project]
+    item = listing.item(0)
+    assert group.isHidden()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('首次展开应使用预先准备的会话行，不能在点击时构造列表')
+
+    monkeypatch.setattr(client.sidebar_navigation, '_session_group', forbidden)
+    client.project_buttons[project].click()
+    QTest.qWait(HeightDisclosure.DURATION + 40)
+    assert group.isVisible() and listing.item(0) is item
+    client.project_buttons[project].click()
+    QTest.qWait(HeightDisclosure.DURATION + 40)
+    assert group.isHidden()
+
+
+@pytest.mark.parametrize('appearance', ['light', 'dark'])
+@pytest.mark.parametrize('section', ['spaces', 'recent', 'project'])
+def test_navigation_animation_does_not_repaint_the_window_background(client, qapp, appearance, section):
+    client.apply_theme(appearance)
+    client.projects_heading.setChecked(True)
+    client.recent_heading.setChecked(True)
+    QTest.qWait(HeightDisclosure.DURATION + 40)
+    qapp.processEvents()
+    scroll = client.navigation_scroll
+    target = QRect(scroll.mapTo(client, QPoint()), scroll.size())
+
+    class BackgroundPaints(QObject):
+        def __init__(self):
+            super().__init__()
+            self.regions = []
+
+        def eventFilter(self, watched, event):
+            if event.type() == QEvent.Type.Paint and event.region().intersects(target):
+                self.regions.append(event.rect())
+            return False
+
+    trace = BackgroundPaints()
+    client.installEventFilter(trace)
+    if section == 'spaces':
+        toggle, reveal = client.projects_heading, client.spaces_reveal
+    elif section == 'recent':
+        toggle, reveal = client.recent_heading, client.recent_reveal
+    else:
+        toggle = client.project_buttons[client.project]
+        reveal = client.sidebar_navigation.project_groups[client.project].reveal
+    try:
+        toggle.click()
+        reveal.animation.pause()
+        for clock in range(0, HeightDisclosure.DURATION + 1, 20):
+            reveal.animation.setCurrentTime(clock)
+            qapp.processEvents()
+        assert not trace.regions, f'局部开合不应重绘窗口底层：{trace.regions}'
+        assert not client._light_timer.isActive()
+    finally:
+        client.removeEventFilter(trace)
+
+
+def test_idle_navigation_does_not_restart_the_task_progress_timer(client, monkeypatch):
+    updates = []
+    monkeypatch.setattr(client.transcript, 'activity', lambda: SimpleNamespace(
+        set_phase=lambda phase: updates.append(('phase', phase)), tick=lambda: updates.append(('tick',))))
+    client.busy = True
+    assert client._light_timer.isActive()
+    client._refresh_light()
+    assert updates == [('phase', client._turn_stage), ('tick',)]
+    client.busy = False
+    assert not client._light_timer.isActive()
+    client._refresh_light()
+    assert len(updates) == 2
+    client._keep_animating()
+    client.projects_heading.click()
+    client.recent_heading.click()
+    assert not client._light_timer.isActive()
 
 
 def test_metadata_refresh_waits_for_the_disclosure_then_applies_latest_entries(client, qapp):

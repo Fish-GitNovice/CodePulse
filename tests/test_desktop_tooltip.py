@@ -39,11 +39,13 @@ from codepulse.desktop_tooltip import (
     TIP_PLACE_EVENTS,
     TIP_SIDE_PROPERTY,
     TIP_STYLE_EVENTS,
+    TIP_MAX_WIDTH,
     TOOLTIP_STYLE,
     anchored_position,
     configure_tooltips,
     make_tip_bubble,
     preferred_side,
+    wrap_tip_text,
 )
 
 TIP_PADDING = 8  # TOOLTIP_STYLE 的 `padding: 4px 8px` 里的左右值
@@ -139,6 +141,51 @@ def _the_tip():
     tips = [w for w in QApplication.topLevelWidgets()
             if w.windowType() == Qt.WindowType.ToolTip and type(w).__name__ == "QLabel"]
     return tips[0] if tips else None
+
+
+@pytest.mark.parametrize('text', [
+    'echo JAVA_HOME=%JAVA_HOME% & dir /b "C:\\Program Files\\Java" ' * 12,
+    'C:\\Users\\admin\\' + '很长的项目目录RiskGuard🙂/' * 20,
+    'one\ntwo\nthree\nfour',
+    'one\n\n\n\nthree',
+])
+def test_preview_wraps_even_unbroken_paths_and_limits_lines(qapp, text):
+    font = QToolTip.font()
+    width = 280
+    wrapped = wrap_tip_text(text, font, width, max_lines=2)
+    assert len(wrapped.splitlines()) == 2
+    assert wrapped.endswith('…')
+    assert all(QFontMetrics(font).horizontalAdvance(line) <= width + 1
+               for line in wrapped.splitlines())
+    assert '\ufffd' not in wrapped
+
+
+@pytest.mark.skipif(not has_real_windowing(), reason="离屏平台没有窗口合成")
+def test_long_native_tip_wraps_and_reuse_returns_to_a_small_bubble(qapp, host):
+    from codepulse.desktop_typography import ui_px
+    configure_tooltips()
+    anchor = QWidget(host)
+    anchor.setGeometry(100, 150, 80, 30)
+    anchor.show()
+    raw = 'C:\\Users\\admin\\' + '目录RiskGuard🙂/' * 30
+    anchor.setToolTip(raw)
+    local = QPoint(10, 10)
+    QApplication.sendEvent(anchor, QHelpEvent(QEvent.Type.ToolTip, local, anchor.mapToGlobal(local)))
+    QTest.qWait(150)
+    tip = _the_tip()
+    assert tip is not None
+    assert tip.width() <= min(ui_px(TIP_MAX_WIDTH), host.width() - 16)
+    assert 2 <= len(tip.text().splitlines()) <= 6
+    assert anchor.toolTip() == raw
+    assert all(QFontMetrics(tip.font()).horizontalAdvance(line) <= tip.contentsRect().width()
+               for line in tip.text().splitlines())
+    before = tip.width()
+    anchor.setToolTip('复制')
+    QApplication.sendEvent(anchor, QHelpEvent(QEvent.Type.ToolTip, local, anchor.mapToGlobal(local)))
+    QTest.qWait(150)
+    tip = _the_tip()
+    assert tip is not None and tip.text() == '复制'
+    assert tip.width() < before / 2
 
 
 @pytest.mark.skipif(not has_real_windowing(), reason="离屏平台没有窗口合成")

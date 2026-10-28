@@ -50,6 +50,94 @@ def window(qapp, monkeypatch, tmp_path):
     qapp.processEvents()
 
 
+@pytest.mark.parametrize('partial', [False, True])
+def test_quota_failure_keeps_output_and_process_after_reopening(window, qapp, tmp_path, partial):
+    from codepulse.agent import Agent
+    from codepulse.llm import TextDelta, ToolCallComplete, StreamEnd
+    from codepulse.llm.errors import LLMError
+    from codepulse.tool import new_default_registry
+
+    class QuotaProvider:
+        name, model, context_window = 'local', 'offline', 200_000
+        calls = 0
+
+        async def stream(self, request):
+            self.calls += 1
+            if self.calls == 1:
+                yield TextDelta('已检查项目，准备读取启动配置。')
+                yield ToolCallComplete('read-config', 'read', {'path': 'startup.txt'})
+                yield StreamEnd(stop_reason='tool_calls')
+            else:
+                if partial:
+                    yield TextDelta('启动命令是 **python main.py**。')
+                raise LLMError('Error code: 403 - Free quota exhausted. AllocationQuota.FreeTierOnly')
+
+    (window.project/'startup.txt').write_text('python main.py', encoding='utf-8')
+    controller = window.session_controller
+    controller.conversation.add_user('帮我启动项目')
+    window._render_conversation()
+    window._set_chat_mode(True)
+    row = window.transcript.start_message('assistant')
+    window.transcript.start_activity(time.monotonic())
+    provider = QuotaProvider()
+    agent = Agent(provider, new_default_registry(window.project), 'system')
+
+    async def run():
+        async for event in controller.run(agent):
+            window.messages.put(desktop_events.ModelEvent(event))
+
+    asyncio.run(run())
+    session_id = window.session_id
+    window.busy = True
+    window.messages.put(desktop_events.Finished())
+    while not window.messages.empty():
+        window._drain()
+    qapp.processEvents()
+    assert not window.busy and row.failure_card.isVisible()
+    assert row.activity._outcome == '请求失败'
+    assert '额度不足' in row.failure_card.details.text()
+    assert row.failure_card.details.isVisible()
+    row.activity.summary_toggle.click()
+    row.activity.activities_toggle.click()
+    assert row.activity.isVisible() and row.activity.process_content.isVisible()
+    assert '已检查项目' in row.activity.sealed_text()
+    assert row.activity.records['read-config'].state == 'end'
+    assert 'python main.py' in row.activity.records['read-config'].output
+    assert 'Free quota' not in row.copy_text()
+    if partial:
+        assert 'python main.py' in row.body.toPlainText()
+    _, saved = load_session(str(window.project), session_id)
+    assert saved.history[-1].turn_error and saved.history[-1].turn_status == 'failed'
+
+    reopened = desktop_glass.SilverDesktopApp(window.project)
+    reopened.user_config_path = tmp_path/'reopened-user-config.yaml'
+    try:
+        reopened.show()
+        qapp.processEvents()
+        reopened.conversation_view._request_session_open(
+            window.project, session_id, title='quota failure', from_sidebar=False)
+        qapp.processEvents()
+        restored = reopened.transcript.messages[-1]
+        assert restored.activity._outcome == '请求失败'
+        assert restored.failure_card.isVisible()
+        assert '额度不足' in restored.failure_card.details.text()
+        assert restored.failure_card.details.isVisible()
+        assert 'Free quota' not in restored.copy_text()
+        restored.activity.summary_toggle.click()
+        restored.activity.activities_toggle.click()
+        qapp.processEvents()
+        assert restored.activity.isVisible() and restored.activity.process_content.isVisible()
+        assert '已检查项目' in restored.activity.sealed_text()
+        assert restored.activity.records['read-config'].state == 'end'
+        if partial:
+            assert 'python main.py' in restored.body.toPlainText()
+    finally:
+        reopened.close()
+        reopened.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qapp.processEvents()
+
+
 def assert_composer_visible(window):
     QApplication.processEvents()
     assert window.composer.isVisible()
@@ -410,7 +498,7 @@ def test_a_broken_config_still_blocks_the_switch(window, tmp_path, monkeypatch):
     draft = "还没发送的草稿"
     window.input.setPlainText(draft)
 
-    def fake_load(path):
+    def fake_load(path, **_kwargs):
         if "broken-project" in str(path):
             raise ConfigError("yaml 解析失败")
         return SimpleNamespace(providers=[SimpleNamespace(name="local", model="test-model")])
@@ -2180,8 +2268,14 @@ def test_exception_object_is_visible_and_does_not_break_queue(window):
     window.busy = True
     window.messages.put(("event", SimpleNamespace(text=None, tool=None, notice=None, err=RuntimeError("中转站返回 502"))))
     window.messages.put(("finished",))
-    window._drain()
-    assert "中转站返回 502" in window.transcript.toPlainText()
+    deadline = time.monotonic() + 3
+    while window.busy and time.monotonic() < deadline:
+        window._drain()
+        QTest.qWait(10)
+    # 接口诊断归纳成简短提示，不混进模型回答正文。
+    row = window.transcript.current
+    assert row is not None and not row.failure_card.isHidden()
+    assert row.failure_card.details.text() == '模型服务暂时不可用，请稍后重试。'
     assert "请求失败" in window.status.text()
     assert not window.busy
     assert window.provider_menu.isEnabled()

@@ -358,6 +358,8 @@ class TaskForm(QWidget):
         self.advanced_button.update()
 
     def configure(self, host):
+        from .model_scope import execution_source
+        self.model_source = execution_source(host)
         self.permission.setCurrentIndex(max(0, self.permission.findData(getattr(host, 'permission_mode', 'default'))))
         self.providers = list(getattr(host, 'providers', []))
         self.model.clear()
@@ -401,6 +403,7 @@ class TaskForm(QWidget):
     def execution_policy(self, host):
         from .runtime_services import desktop_execution_policy
         policy = desktop_execution_policy(host)
+        policy.update(self.model_source)
         policy['permission_mode'] = self.permission.currentData()
         index = self.model.currentData()
         if index is not None and index < len(self.providers):
@@ -473,9 +476,12 @@ class TaskForm(QWidget):
             self.end_at.setDateTime(self.wall_time(spec['end_at'], spec['timezone']))
         policy = spec.get('execution', spec.get('_execution', {}))
         self.permission.setCurrentIndex(max(0, self.permission.findData(policy.get('permission_mode', 'default'))))
+        from .model_scope import validate_execution_source
+        source = validate_execution_source(policy)
         matched = False
         for index, provider in enumerate(self.providers):
-            if (provider.name, provider.model) == (policy.get('provider_name'), policy.get('provider_model')):
+            if ((not source or source == self.model_source)
+                    and (provider.name, provider.model) == (policy.get('provider_name'), policy.get('provider_model'))):
                 self.model.setCurrentIndex(index)
                 matched = True
                 break

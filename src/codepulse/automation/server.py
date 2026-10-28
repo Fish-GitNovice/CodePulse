@@ -203,8 +203,10 @@ class AutomationService:
         if (not isinstance(names, list) or len(names) > 512
                 or any(not isinstance(name, str) or len(name) > 200 for name in names)):
             raise ValueError('定时执行工具清单无效')
+        from ..model_scope import validate_execution_source
         policy = {'permission_mode': mode, 'allowed_tools': names,
-                  'provider_name': str(value.get('provider_name', '')), 'provider_model': str(value.get('provider_model', ''))}
+                  'provider_name': str(value.get('provider_name', '')), 'provider_model': str(value.get('provider_model', '')),
+                  **validate_execution_source(value)}
         servers = value.get('mcp_servers', {})
         import re
         if (not isinstance(servers, dict) or len(servers) > 100 or any(

@@ -1,10 +1,11 @@
 """Task acceptance checks read actual files/pages/tool evidence."""
 from __future__ import annotations
 
-import asyncio
 import json
 
 from .base import BaseTool, Result
+from .documents import _background
+from ..automation.specs import BROWSER_READ_SCHEMA
 
 
 class VerifyTask(BaseTool):
@@ -23,6 +24,8 @@ class VerifyTask(BaseTool):
                 'key': {'type': 'string', 'description': 'JSON 对象中用点分隔的字段路径'},
                 'expected': {'description': 'JSON 字段必须等于的值'},
                 'page_id': {'type': 'string'}, 'url': {'type': 'string'},
+                **{name: BROWSER_READ_SCHEMA['properties'][name]
+                   for name in ('locator', 'offset', 'limit', 'snapshot_id')},
                 'tool_id': {'type': 'string', 'description': '可选：将文件或页面条件关联到实际产生该成果的已成功工具步骤 ID；tool_result 必填'},
             }}}}}
 
@@ -42,9 +45,10 @@ class VerifyTask(BaseTool):
                     if record is None or record.is_error:
                         raise ValueError('关联的工具步骤不存在或未成功，不能作为成果来源')
                 if kind in {'file', 'file_contains', 'json_value'}:
-                    path = self.path(check.get('path', ''))
                     if not check.get('path'):
                         raise ValueError('缺少文件路径')
+                    from .ctx import resolve_path
+                    path = self.sandbox.resolve(resolve_path(check['path']))
                     if caller is not None:
                         agent = caller[0]
                         name = 'validate_file' if kind == 'file' else 'read'
@@ -52,18 +56,21 @@ class VerifyTask(BaseTool):
                                 or (agent.tool_filter and not agent.tool_filter(name))
                                 or agent.permission_engine.check(name, {'path': str(path)}).effect != 'allow'):
                             raise PermissionError('当前工具或权限范围不允许读取这个文件')
-                    def inspect_file():
+                    else:
+                        path = self.path(check['path'])
+                    def inspect_file(cancelled):
                         from ..document_validation import validate_file
                         if kind == 'file':
-                            report = validate_file(path)
-                            return report['status'] == 'structure_valid', report
+                            from ..verification import file_verification
+                            report = validate_file(path, cancelled)
+                            return file_verification(report)['status'] == 'passed', report
                         if not path.is_file() or path.stat().st_size > 32_000_000:
                             raise ValueError('文件不存在或超过 32 MB 验收上限')
                         if kind == 'file_contains':
                             if not check.get('contains'):
                                 raise ValueError('需要非空的预期文字')
                             from ..document_text import DOCUMENT_SUFFIXES, read_document
-                            text = (read_document(path).text if path.suffix.lower() in DOCUMENT_SUFFIXES
+                            text = (read_document(path, cancelled).text if path.suffix.lower() in DOCUMENT_SUFFIXES
                                     else path.read_text(encoding='utf-8-sig'))
                             return check['contains'] in text, {'path': str(path), 'contains': check['contains']}
                         if 'expected' not in check or not check.get('key'):
@@ -73,7 +80,7 @@ class VerifyTask(BaseTool):
                             value = value[int(part)] if isinstance(value, list) else value[part]
                         passed = json.dumps(value, sort_keys=True) == json.dumps(check['expected'], sort_keys=True)
                         return passed, {'path': str(path), 'key': check['key'], 'actual': value}
-                    passed, evidence = await asyncio.to_thread(inspect_file)
+                    passed, evidence = await _background(inspect_file)
                 elif kind == 'browser':
                     if caller is None or not caller[0]._tool_allowed('browser_snapshot'):
                         raise ValueError('当前执行环境不能读取浏览器状态')
@@ -83,6 +90,8 @@ class VerifyTask(BaseTool):
                     if agent.tool_filter is not None and not agent.tool_filter('browser_snapshot'):
                         raise ValueError('当前角色不能读取浏览器状态')
                     arguments = {'page_id': check['page_id']} if check.get('page_id') else {}
+                    arguments.update({name: check[name] for name in ('locator', 'offset', 'limit', 'snapshot_id')
+                                      if name in check})
                     if agent.permission_engine.check('browser_snapshot', arguments).effect != 'allow':
                         raise PermissionError('当前权限不允许读取浏览器状态')
                     result = await agent.registry.execute('browser_snapshot', arguments)
@@ -91,7 +100,8 @@ class VerifyTask(BaseTool):
                     page = json.loads(result.content)
                     passed = ((not check.get('url') or page.get('url') == check['url'])
                               and (not check.get('contains') or check['contains'] in page.get('snapshot', '')))
-                    evidence = {key: page.get(key) for key in ('page_id', 'url', 'title', 'truncated')}
+                    evidence = {key: page.get(key) for key in ('page_id', 'url', 'title', 'truncated',
+                                                               'snapshot_id', 'offset', 'next_offset')}
                     evidence.update(expected_url=check.get('url'), expected_text=check.get('contains'))
                 else:
                     if caller is None or not check.get('tool_id') or not check.get('contains'):

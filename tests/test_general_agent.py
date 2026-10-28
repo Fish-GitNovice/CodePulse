@@ -103,7 +103,12 @@ def test_capability_snapshot_refreshes_during_continuation_and_closing_has_no_to
     assert closing.tools == []
     assert '本次请求没有可调用工具' in closing.system.environment
     assert 'run 可执行' not in closing.system.environment
-    assert all(request.system.stable == build_system_prompt() for request in provider.requests)
+    for request in provider.requests:
+        assert '【权限与操作边界】' in request.system.stable
+        assert '【指令来源与内容可信度】' in request.system.stable
+        assert '【验证与失败处理】' in request.system.stable
+    assert 'run 用于' in first.system.stable
+    assert 'run 用于' not in closing.system.stable
 
 
 @pytest.mark.parametrize('capabilities,expected', [
@@ -113,6 +118,29 @@ def test_capability_snapshot_refreshes_during_continuation_and_closing_has_no_to
 def test_vision_requires_provider_declaration(capabilities, expected):
     assert expected in render_capabilities(['read_image'], model_capabilities=capabilities)
     assert 'read_image' not in render_capabilities([], model_capabilities=capabilities)
+
+
+@pytest.mark.parametrize('names, navigation', [
+    (['web_search', 'browser'], True),
+    (['web_fetch', 'browser'], True),
+    (['web_search'], False),
+    (['web_fetch', 'browser_snapshot'], False),
+])
+def test_research_fallback_uses_only_available_browser_capabilities(names, navigation):
+    block = render_capabilities(names)
+    assert '读到正文节选不代表已核实全部结论' in block
+    assert '工具实际返回的 Markdown 来源链接' in block
+    assert ('打开已找到的公开链接' in block) is navigation
+    if navigation:
+        assert '登录、验证码、付费或权限限制' in block
+    if 'browser_snapshot' in names:
+        assert '不能据此声称可导航新网页' in block
+
+
+def test_local_only_capabilities_do_not_promise_research_fallback():
+    block = render_capabilities(['read', 'write'])
+    assert '打开已找到的公开链接' not in block
+    assert '检索回答逐项核对证据' not in block
 
 
 @pytest.mark.parametrize('capabilities', [None, frozenset(), frozenset({'vision'})])

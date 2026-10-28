@@ -54,9 +54,21 @@ class MCPManager:
         self.tools = [tool for tool in self.tools if tool.client.config.name != name]
         if client is None:
             return
+        # Removing a server is itself a background task. App shutdown cancels
+        # those tasks after the client has left this map, so retain ownership
+        # of cleanup and join it before propagating cancellation.
+        closing = asyncio.create_task(client.close())
         try:
-            await asyncio.wait_for(client.close(), 5)
+            await asyncio.wait_for(asyncio.shield(closing), 5)
+        except asyncio.CancelledError:
+            try:
+                await asyncio.wait_for(closing, 5)
+            except asyncio.TimeoutError:
+                print(f"[mcp] warning: timed out while closing server {name}", file=sys.stderr)
+            raise
         except asyncio.TimeoutError:
+            closing.cancel()
+            await asyncio.gather(closing, return_exceptions=True)
             print(f"[mcp] warning: timed out while closing server {name}", file=sys.stderr)
 
     async def close(self) -> None:

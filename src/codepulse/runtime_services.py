@@ -36,7 +36,8 @@ def desktop_execution_policy(host):
     # 每轮都会要求登记成品；定时任务若照 enabled_tools 裁剪，模型会被要求调用
     # 一个不存在的工具。所以这里显式带上。
     allowed = sorted(set(getattr(host, 'enabled_tools', [])) | {'deliver'})
-    return {'allowed_tools': allowed,
+    from .model_scope import execution_source
+    return {**execution_source(host), 'allowed_tools': allowed,
             'mcp_servers': snapshot_mcp(project, registry=registry, trust_path=getattr(host, 'mcp_trust_path', None)),
             'mcp_tool_scope': 'servers'}
 

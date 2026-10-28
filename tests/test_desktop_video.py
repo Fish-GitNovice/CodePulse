@@ -10,6 +10,7 @@ from PySide6.QtCore import QUrl
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
 import yaml
+import pytest
 
 from codepulse import desktop_comfyui
 from codepulse.comfyui_video import load_video_config
@@ -51,13 +52,49 @@ def test_video_settings_save_enable_tool_reopen_without_changing_image(window, t
     assert after.get("image_generation") == before.get("image_generation")
     # Saving another model later retains the independently saved video settings.
     page._draft[0] = replace(page._draft[0], model="deepseek-reasoner")
-    assert page._notify()
+    assert page._notify(), window.status.text()
     assert load_video_config(page.config_path()) == saved
     dialog.reject()
     reopened, new = open_models_page(window)
     assert new.video_settings.workflow == saved["workflow"]
     assert new.video_settings.configuration()["comfyui"]["output_node"] == "9"
     reopened.reject()
+
+
+@pytest.mark.parametrize('media', ['image', 'video'])
+def test_desktop_media_save_does_not_authorize_unedited_routes(window, video_settings, media):
+    from codepulse import config_trust
+    from codepulse.config import apply_config_trust, project_config_path
+
+    path = project_config_path(window.project)
+    raw = read_mapping(path)
+    raw['providers'][0].update(base_url='https://unreviewed.invalid/v1', headers={'X-Route': 'unreviewed'})
+    raw['video_generation'] = {'base_url': 'https://unreviewed-video.invalid'}
+    raw['image_generation'] = {'backend': 'comfyui', 'comfyui': {'base_url': 'https://unreviewed-image.invalid'}}
+    path.write_text(yaml.safe_dump(raw), encoding='utf-8')
+    window._reload_model_config()
+    dialog, page = open_models_page(window)
+    if media == 'video':
+        card = prepare_video(page, video_settings)
+    else:
+        card = page.comfyui_settings
+        settings = deepcopy(video_settings)
+        settings['workflow']['9'] = {'class_type': 'SaveImage', 'inputs': {'images': ['3', 0]}}
+        settings['timeout'] = 180
+        card.set_configuration({'backend': 'comfyui', 'comfyui': settings})
+    assert card.save(), card.status.text()
+    saved = read_mapping(path)
+    approved = config_trust.trusted_sections(config_trust.load_trust(window.config_trust_path), window.project, saved)
+    assert approved == {media + '_generation'}
+    loaded = apply_config_trust(saved, path=path, project_root=window.project, trust_path=window.config_trust_path)
+    assert 'headers' not in loaded['providers'][0]
+    if media == 'image':
+        assert loaded['image_generation']['comfyui']['base_url'] == video_settings['base_url']
+        assert 'base_url' not in loaded['video_generation']
+    else:
+        assert loaded['video_generation']['base_url'] == video_settings['base_url']
+        assert 'base_url' not in loaded['image_generation']['comfyui']
+    dialog.reject()
 
 
 def test_video_inherits_image_address_until_saved(window):

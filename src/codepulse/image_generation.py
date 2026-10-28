@@ -13,8 +13,10 @@ import httpx
 from PIL import Image, UnidentifiedImageError
 import yaml
 
+from . import config_trust
 from .config import (ConfigChangedError, ConfigError, _atomic_write_text,
-                     _config_from_mapping, _expand_env_refs, config_version, effective_config_path,
+                     _config_from_mapping, _expand_env_refs, _guard_secret_write,
+                     apply_config_trust, config_version, effective_config_path,
                      project_config_path, user_config_path)
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
@@ -105,9 +107,15 @@ class MappingSnapshot:
         self._mappings.clear()
 
 
-def image_config_path(root, *, user_config=None, fallback=None, read_config=None):
+def image_config_path(root, *, user_config=None, fallback=None, read_config=None, scope=None):
     # Image credentials can be inherited even when chat providers are project-local.
-    candidates = [project_config_path(root), user_config_path(user_config)]
+    # 「所有工作区统一」档下聊天清单只看全局文件，图片/视频配置也得跟着走，
+    # 否则设置页会出现"聊天模型是全局的、图片模型却是某个项目的"。
+    from .model_scope import GLOBAL, normalize
+    if normalize(scope) == GLOBAL:
+        candidates = [user_config_path(user_config)]
+    else:
+        candidates = [project_config_path(root), user_config_path(user_config)]
     if fallback is not None:
         candidates.append(Path(fallback))
     for path in candidates:
@@ -120,11 +128,14 @@ def image_config_path(root, *, user_config=None, fallback=None, read_config=None
                 return path
     if fallback is not None and not any(path.exists() for path in candidates[:2]):
         return Path(fallback)
+    if normalize(scope) == GLOBAL:
+        return user_config_path(user_config)
     return effective_config_path(root, user_config=user_config)
 
 
-def load_image_config(path):
+def load_image_config(path, *, project_root=None, trust_path=None):
     data = read_mapping(path)
+    data = apply_config_trust(data, path=path, project_root=project_root, trust_path=trust_path)
     raw = data.get("image_generation", {})
     if not isinstance(raw, dict):
         raise ConfigError("image_generation 需要为键值映射。")
@@ -164,7 +175,7 @@ def load_image_config(path):
     return config
 
 
-def save_image_config(path, config, *, expected=None):
+def save_image_config(path, config, *, expected=None, trust_path=None):
     # Connection fields save independently; a partial connection is not usable
     # until both its model and key are present. Old `enabled` flags are ignored.
     config.validate()
@@ -180,9 +191,28 @@ def save_image_config(path, config, *, expected=None):
     if config.backend == "openai" and not config.comfyui:
         values.pop("backend")
         values.pop("comfyui")
+    original = {**data}
     data["image_generation"] = values
-    _atomic_write_text(Path(path), yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+    target = Path(path)
+    _guard_secret_write(target, data)
+    if (target.parent.name == ".codepulse" and target.name == "config.yaml"
+            and not _same_file(target, user_config_path())):
+        try:
+            config_trust.remember_sections(trust_path, target.parent.parent,
+                                           original, data, {"image_generation"})
+        except OSError as exc:
+            raise ConfigError(f"无法记录项目配置信任：{exc}") from exc
+    _atomic_write_text(target, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
     return before
+
+
+def _same_file(left, right) -> bool:
+    import os
+    try:
+        return os.path.normcase(str(Path(left).resolve(strict=False))) == os.path.normcase(
+            str(Path(right).resolve(strict=False)))
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 class ImageGenerationError(Exception):

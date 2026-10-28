@@ -391,6 +391,34 @@ def effective_reasoning_level(config, requested=""):
     return ""
 
 
+def continuation_config(config):
+    """Use low effort for routine receipts without enabling or raising thinking.
+
+    The caller retains the original config for new evidence and diagnostics.
+    Unknown dialects and explicitly smaller custom budgets pass through intact.
+    """
+    options = dict(reasoning_options(config))
+    if not reasoning_active(config) or 'low' not in options:
+        return config
+    _, effort = _controls(config)
+    ranks = {'none': 0, 'minimal': 1, 'low': 2, 'medium': 3, 'high': 4, 'xhigh': 5, 'max': 6}
+    if not budget_dialect(config) and effort is not None:
+        if not isinstance(effort, str) or effort not in ranks or ranks[effort] <= ranks.get(options['low'], 0):
+            return config
+    reduced = with_reasoning_level(config, 'low')
+    original_budget, reduced_budget = thinking_budget(config), thinking_budget(reduced)
+    if reduced_budget is not None:
+        # A regular Low selection can still allow thousands of tokens. A
+        # confirmed execution receipt only needs the minimum thinking budget.
+        reduced_budget = min(reduced_budget, MIN_THINKING_BUDGET)
+        params = deepcopy(reduced.params)
+        params['extra_body']['thinking_budget'] = reduced_budget
+        reduced = replace(reduced, params=params)
+    if original_budget is not None and reduced_budget is not None and original_budget <= reduced_budget:
+        return config
+    return reduced
+
+
 def _level_for_budget(config) -> str:
     """``thinking_budget`` 反推最接近的档位；没配（用模型默认）时返回空串。"""
     budget = thinking_budget(config)

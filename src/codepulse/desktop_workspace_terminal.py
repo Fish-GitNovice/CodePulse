@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QPlainTextEdit, QTextEdit, QV
 
 from . import desktop_theme as theme
 from .desktop_typography import text_font
+from .desktop_scrollbars import RevealScrollAreaMixin
 
 
 def shell_command():
@@ -159,7 +160,7 @@ class PtyWorker(QObject):
         self.cleanup_thread.start()
 
 
-class TerminalView(QPlainTextEdit):
+class TerminalView(RevealScrollAreaMixin, QPlainTextEdit):
     def __init__(self, terminal):
         super().__init__()
         self.terminal = terminal
@@ -253,7 +254,7 @@ class WorkspaceTerminal(QWidget):
         self.screen = TerminalScreen(80, 24, self.write)
         self.stream = pyte.Stream(self.screen)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 32, 14, 12)
+        layout.setContentsMargins(20, 20, 14, 12)
         self.output = TerminalView(self)
         layout.addWidget(self.output)
         self.render_timer = QTimer(self)
@@ -365,12 +366,20 @@ class WorkspaceTerminal(QWidget):
         cursor.select(QTextCursor.SelectionType.Document)
         cursor.removeSelectedText()
         rows = list(self.screen.history.top) + [self.screen.buffer[y] for y in range(self.screen.lines)]
-        last = max(self.screen.cursor.y + len(self.screen.history.top),
+        cursor_row = len(self.screen.history.top) + self.screen.cursor.y
+        last = max(cursor_row,
                    max((i for i, row in enumerate(rows) if any(c.data.strip() for c in row.values())), default=0))
+        # Git Bash 的 PS1 以换行开头，首条提示符会空出最上面一行。跳过开头的
+        # 空行（游标行始终保留），让首条提示符贴住上边距，与左侧留白一致。
+        first = 0
+        while (first < last and first < cursor_row
+               and not any(c.data != ' ' or c.bg != 'default' for c in rows[first].values())):
+            first += 1
         formats = {}
-        for y, row in enumerate(rows[:last + 1]):
+        for y in range(first, last + 1):
+            row = rows[y]
             end = max((x for x, char in row.items() if char.data != ' ' or char.bg != 'default'), default=-1) + 1
-            if y == len(self.screen.history.top) + self.screen.cursor.y:
+            if y == cursor_row:
                 end = max(end, self.screen.cursor.x + 1)
             run, previous = '', None
             for x in range(end):
@@ -397,7 +406,7 @@ class WorkspaceTerminal(QWidget):
             scroll.setValue(scroll.maximum())
         else:
             scroll.setValue(value)
-        self._paint_cursor()
+        self._paint_cursor(first)
 
     def _format(self, style):
         fg, bg, bold, italic, underline, reverse = style
@@ -419,10 +428,11 @@ class WorkspaceTerminal(QWidget):
         fmt.setFontUnderline(underline)
         return fmt
 
-    def _paint_cursor(self):
+    def _paint_cursor(self, first=0):
         selections = []
         if not self.screen.cursor.hidden and self.process is not None:
-            block = self.output.document().findBlockByNumber(len(self.screen.history.top) + self.screen.cursor.y)
+            row_number = len(self.screen.history.top) + self.screen.cursor.y - first
+            block = self.output.document().findBlockByNumber(row_number)
             if block.isValid():
                 selection = QTextEdit.ExtraSelection()
                 selection.cursor = QTextCursor(block)

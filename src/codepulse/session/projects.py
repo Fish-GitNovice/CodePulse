@@ -6,8 +6,9 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..config import load, resolve_config_path, user_config_path
+from ..config import load, user_config_path
 from ..conversation import Conversation
+from ..model_scope import catalogue_path, same_path
 
 
 @dataclass
@@ -167,13 +168,18 @@ class ProjectRegistry:
             return 0.
 
     @staticmethod
-    def prepare(project, current_config, user_config=None, *, loader=load):
-        """Validate everything before the UI changes the active project."""
+    def prepare(project, current_config, user_config=None, *, loader=load, scope=None):
+        """Validate everything before the UI changes the active project.
+
+        ``scope`` 是模型清单范围（见 :mod:`codepulse.model_scope`）：``global``
+        档下所有工作区共用用户级配置，项目自己的 ``.codepulse/config.yaml``
+        不再参与解析，这里也就不能顺手把它加载进来。
+        """
         project = Path(project).resolve()
         if not project.is_dir():
             raise FileNotFoundError(f"项目目录不可用：{project}")
-        source = resolve_config_path(project, user_config=user_config)
+        source = catalogue_path(project, scope, user_config=user_config)
         if source is None:
             return project, current_config, "current"
-        origin = "global" if Path(source) == user_config_path(user_config) else "project"
+        origin = "global" if same_path(source, user_config_path(user_config)) else "project"
         return project, loader(source), origin

@@ -5,8 +5,8 @@
 让创建失败——Worktree 本身是可用的，缺个软链不该让子 Agent 起不来。
 
 * A 复制本地配置（`config.yaml` / `settings.local.yaml`）：不入库的密钥与环境变量
-* B 配置 git hooks：`core.hooksPath` 不会自动继承，不设的话 worktree 里的 commit
-  不会触发 pre-commit 检查
+* B 继承主仓库**显式配置**的 `core.hooksPath`：Git 不会自动把它带进 Worktree。
+  仅看到 `.husky/` 目录不代表启用 hooks——仓库内容不能自行触发执行
 * C 软链大目录（`node_modules` / `.venv` / `vendor`）：每个 Worktree 复制一份会迅速
   吃光磁盘
 * D 按 `.worktreeinclude` 复制被忽略但运行需要的文件（典型是 `.env`）
@@ -20,6 +20,7 @@ import shutil
 import sys
 from pathlib import Path
 
+from .. import git_exclude
 from .git import run_git
 
 LOCAL_CONFIG_FILES = (
@@ -64,7 +65,12 @@ async def perform_post_creation_setup(
 
 
 async def _copy_local_configs(repo_root: Path, wt_path: Path, _dirs: tuple[str, ...]) -> None:
-    """A：复制不入库的本地配置。"""
+    """A：复制不入库的本地配置。
+
+    复制前先把 `.codepulse/` 写进目标 Worktree 的 Git 本地排除规则。新
+    Worktree 未必继承主仓库的 `.gitignore` 覆盖；一旦明文密钥出现在
+    `git status` 里，用户很容易在提交时顺手带上。目标已被跟踪时不复制。
+    """
     for relative in LOCAL_CONFIG_FILES:
         source = repo_root / relative
         if not source.is_file():
@@ -73,33 +79,29 @@ async def _copy_local_configs(repo_root: Path, wt_path: Path, _dirs: tuple[str, 
         if destination.exists():
             continue
         destination.parent.mkdir(parents=True, exist_ok=True)
+        if not git_exclude.ensure_ignored(destination):
+            warn(f"copy {relative}: 目标文件会被 Git 跟踪，已跳过明文配置")
+            continue
         shutil.copy2(source, destination)
 
 
 async def _setup_git_hooks(repo_root: Path, wt_path: Path, _dirs: tuple[str, ...]) -> None:
-    """B：把主仓库的 hooks 路径显式设到 Worktree 上。"""
-    husky = repo_root / ".husky"
-    if husky.is_dir():
-        hooks_path = str(husky)
-    else:
-        try:
-            configured = (await run_git(repo_root, "config", "--get", "core.hooksPath")).strip()
-        except RuntimeError:
-            configured = ""
-        if not configured:
-            # Git's default hook directory is not reported by `git config`, but
-            # linked worktrees still need an explicit path for their per-worktree
-            # config.  Set it only when the directory exists in the source repo.
-            default_hooks = repo_root / ".git" / "hooks"
-            if not default_hooks.is_dir():
-                return
-            hooks_path = str(default_hooks)
-        else:
-            candidate = Path(configured).expanduser()
-            if not candidate.is_absolute():
-                candidate = repo_root / candidate
-            hooks_path = str(candidate)
-    await run_git(wt_path, "config", "core.hooksPath", hooks_path)
+    """B：只继承主仓库显式配置的 ``core.hooksPath``。
+
+    目录存在不等于启用：`.husky/pre-commit`、`.git/hooks/pre-commit` 都可能
+    随仓库一起进来。自动把它们设成 Worktree 的 hooks 路径，等于让仓库内容
+    在用户机器上执行。用户自己在主仓库 config 里写下的路径才算明确同意。
+    """
+    try:
+        configured = (await run_git(repo_root, "config", "--get", "core.hooksPath")).strip()
+    except RuntimeError:
+        return
+    if not configured:
+        return
+    candidate = Path(configured).expanduser()
+    if not candidate.is_absolute():
+        candidate = repo_root / candidate
+    await run_git(wt_path, "config", "core.hooksPath", str(candidate))
 
 
 async def _symlink_large_dirs(repo_root: Path, wt_path: Path, dirs: tuple[str, ...]) -> None:

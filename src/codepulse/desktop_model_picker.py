@@ -333,7 +333,7 @@ class CompactModelChoices(QWidget):
             view.clicked.connect(lambda index: self.choose(index.row()))
             view.activated.connect(lambda index: self.choose(index.row()))
             self.scroll = view
-            view.setFixedHeight(min(ui_px(270), len(selector.items)*ui_px(POPUP_ROW_HEIGHT)))
+            view.setFixedHeight(self._list_height(len(selector.items)))
             layout.addWidget(view)
             return
         scroll = QScrollArea()
@@ -349,8 +349,12 @@ class CompactModelChoices(QWidget):
             self.rows.append(row)
         self.scroll = scroll
         scroll.setWidget(content)
-        scroll.setFixedHeight(min(ui_px(270), len(self.rows)*ui_px(POPUP_ROW_HEIGHT)))
+        scroll.setFixedHeight(self._list_height(len(self.rows)))
         layout.addWidget(scroll)
+
+    def _list_height(self, count):
+        """列表最多占 270px，弹层不会忽高忽低。"""
+        return min(ui_px(270), count * ui_px(POPUP_ROW_HEIGHT))
 
     def focus_current(self):
         if self.view is not None:

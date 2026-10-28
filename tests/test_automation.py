@@ -155,6 +155,134 @@ def test_expired_task_is_not_rescheduled_and_can_be_run_manually(tmp_path, monke
         service.close()
 
 
+@pytest.mark.parametrize('source', [
+    {'model_scope': 'invalid'}, {'model_scope': None},
+    {'model_config_path': '/missing/config.yaml'},
+    {'model_scope': 'global', 'model_config_path': '../config.yaml'},
+    {'model_scope': 'workspace', 'model_config_path': 7},
+])
+def test_execution_policy_rejects_invalid_model_sources(source):
+    with pytest.raises(ValueError, match='模型'):
+        AutomationService._execution_policy(source)
+
+
+def _save_offline_model(project, path, endpoint):
+    from codepulse.config import ProviderConfig, save_providers
+    save_providers(project, [ProviderConfig('same', 'openai', 'local', 'same-model', base_url=endpoint)],
+                   config_path=path)
+
+
+@pytest.mark.parametrize('scope,origin', [('global', 'global'), ('workspace', 'project'),
+                                        ('workspace', 'inherited'), ('workspace', 'borrowed')])
+def test_background_uses_persisted_source_even_with_same_model_names(tmp_path, monkeypatch, scope, origin):
+    from codepulse.automation.runner import execute_agent
+    from codepulse.config import project_config_path, user_config_path
+    from codepulse.llm import StreamEnd, TextDelta
+    from codepulse.model_scope import execution_source
+    from test_agent import FakeProvider
+
+    project = tmp_path / 'project'
+    project.mkdir()
+    global_path = user_config_path()
+    _save_offline_model(project, global_path, 'https://global.invalid/v1')
+    if origin != 'inherited':
+        _save_offline_model(project, project_config_path(project), 'https://project.invalid/v1')
+    host = SimpleNamespace(project=project, model_scope=scope)
+    if origin == 'borrowed':
+        other = tmp_path / 'other'
+        _save_offline_model(other, project_config_path(other), 'https://borrowed.invalid/v1')
+        host._model_config_path = lambda: project_config_path(other)
+    source = execution_source(host)
+    if origin == 'inherited':
+        _save_offline_model(project, project_config_path(project), 'https://later.invalid/v1')
+    policy = AutomationService._execution_policy({**source, 'provider_name': 'same',
+                                                   'provider_model': 'same-model', 'allowed_tools': ['read']})
+    store = Store(tmp_path / 'automation')
+    spec = definition(kind='agent', execution=policy)
+    store.put('a' * 32, str(project), spec)
+    task = Store(store.home).get('a' * 32)
+    assert all(task['spec']['execution'][key] == value for key, value in source.items())
+    assert 'api_key' not in task['spec']['execution']
+    run_id = store.begin(task)
+    store.put('a' * 32, str(project), {**spec, 'execution': {**policy, 'model_config_path': str(tmp_path / 'changed.yaml')}})
+    selected = []
+    provider = FakeProvider([[TextDelta('离线结果'), StreamEnd()]])
+    provider.context_window = 100_000
+
+    def factory(value):
+        selected.append(value)
+        return provider
+
+    monkeypatch.setattr('codepulse.llm.new_provider', factory)
+    asyncio.run(execute_agent(store.home, 'a' * 32, run_id))
+    result = store.runs(str(project))[0]
+    assert result['status'] == 'completed', result['result']
+    expected = 'global' if origin == 'inherited' else origin
+    assert selected[0].base_url == f'https://{expected}.invalid/v1'
+
+
+@pytest.mark.parametrize('failure', ['missing', 'wrong-model', 'invalid'])
+def test_unavailable_selected_source_never_falls_back(tmp_path, monkeypatch, failure):
+    from codepulse.automation.runner import execute_agent
+    from codepulse.config import project_config_path, user_config_path
+
+    project = tmp_path / 'project'
+    project.mkdir()
+    _save_offline_model(project, project_config_path(project), 'https://project.invalid/v1')
+    _save_offline_model(project, user_config_path(), 'https://global.invalid/v1')
+    source_path = tmp_path / 'missing.yaml' if failure == 'missing' else user_config_path()
+    policy = {'model_scope': 'invalid' if failure == 'invalid' else 'global',
+              'model_config_path': str(source_path), 'provider_name': 'same',
+              'provider_model': 'removed' if failure == 'wrong-model' else 'same-model'}
+    store = Store(tmp_path / 'automation')
+    store.put('a' * 32, str(project), definition(kind='agent', execution=policy))
+    run_id = store.begin(store.get('a' * 32))
+    monkeypatch.setattr('codepulse.llm.new_provider', lambda _: pytest.fail('不得建立其他模型连接'))
+    asyncio.run(execute_agent(store.home, 'a' * 32, run_id))
+    result = store.runs(str(project))[0]
+    assert result['status'] == 'needs_attention'
+    assert '模型' in result['result']
+
+
+def test_empty_model_config_reports_missing_connection(tmp_path, monkeypatch):
+    from codepulse.automation.runner import execute_agent
+    from codepulse.config import project_config_path
+
+    project = tmp_path / 'project'
+    project.mkdir()
+    path = project_config_path(project)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('providers: []\n', encoding='utf-8')
+    store = Store(tmp_path / 'automation')
+    store.put('a' * 32, str(project), definition(kind='agent'))
+    run_id = store.begin(store.get('a' * 32))
+    monkeypatch.setattr('codepulse.llm.new_provider', lambda _: pytest.fail('不得凭空建立模型连接'))
+    asyncio.run(execute_agent(store.home, 'a' * 32, run_id))
+    result = store.runs(str(project))[0]
+    assert result['status'] == 'needs_attention'
+    assert '模型' in result['result']
+
+
+def test_schedule_service_preserves_source_on_create_and_update(tmp_path):
+    service = AutomationService(tmp_path / 'service')
+    service.start()
+    source = {'model_scope': 'global', 'model_config_path': str(tmp_path / 'global.yaml')}
+    try:
+        created = service.dispatch('schedule', str(tmp_path), definition(kind='agent', _execution={
+            **source, 'provider_name': 'same', 'provider_model': 'same-model'}))['task']
+        assert created['spec']['execution']['model_config_path'] == source['model_config_path']
+        updated = service.dispatch('schedule', str(tmp_path), {
+            'action': 'update', 'task_id': created['id'], 'prompt': '新要求'})['task']
+        assert updated['spec']['execution'] == created['spec']['execution']
+        source = {**source, 'model_scope': 'workspace', 'model_config_path': str(tmp_path / 'project.yaml')}
+        changed = service.dispatch('schedule', str(tmp_path), {
+            'action': 'update', 'task_id': created['id'], '_execution': {
+                **updated['spec']['execution'], **source}})['task']
+        assert all(changed['spec']['execution'][key] == value for key, value in source.items())
+    finally:
+        service.close()
+
+
 def test_agent_uses_saved_reasoning_choice_without_changing_model_config(tmp_path, monkeypatch):
     from codepulse.automation.runner import execute_agent
     from codepulse.config import ProviderConfig
@@ -380,8 +508,12 @@ def test_login_startup_uses_native_shortcut_in_selected_profile(tmp_path, monkey
     assert not shortcut.exists()
 
 
-def test_agent_runs_in_real_subprocess_with_local_model_and_file_output(tmp_path, monkeypatch):
+@pytest.mark.parametrize('scope', ['global', 'workspace'])
+def test_agent_runs_in_real_subprocess_with_local_model_and_file_output(tmp_path, monkeypatch, scope):
     import yaml
+    from codepulse import config_trust
+    from codepulse.config import user_config_path
+    from codepulse.model_scope import execution_source
     from codepulse.automation.runner import run_task
     monkeypatch.setenv('CODEPULSE_DISABLE_NOTIFICATIONS', '1')
     # httpx 通过注册表拿到 Windows 系统代理，但不读注册表里的 127.* 绕过列表
@@ -418,12 +550,18 @@ def test_agent_runs_in_real_subprocess_with_local_model_and_file_output(tmp_path
     project = tmp_path / 'project'
     config = project / '.codepulse' / 'config.yaml'
     config.parent.mkdir(parents=True)
-    config.write_text(yaml.safe_dump({'providers': [{'name': 'local', 'protocol': 'openai-compat', 'api_key': 'test-only',
-                      'model': 'local-test', 'base_url': f'http://127.0.0.1:{server.server_port}/v1', 'context_window': 128000,
-                      'max_retries': 0, 'timeout': 5}]}), encoding='utf-8')
+    raw = {'providers': [{'name': 'local', 'protocol': 'openai-compat', 'api_key': 'test-only',
+            'model': 'local-test', 'base_url': f'http://127.0.0.1:{server.server_port}/v1', 'context_window': 128000,
+            'max_retries': 0, 'timeout': 5}]}
+    if scope == 'global':
+        user_config_path().write_text(yaml.safe_dump(raw), encoding='utf-8')
+        raw = {'providers': [{**raw['providers'][0], 'base_url': 'http://127.0.0.1:1/v1'}]}
+    config.write_text(yaml.safe_dump(raw), encoding='utf-8')
+    config_trust.remember_sections(None, project, raw, raw, {'providers'})
     spec = normalize_spec(definition(kind='agent'))
     spec['execution'] = {'permission_mode': 'acceptEdits', 'allowed_tools': ['write', 'read'],
-                         'provider_name': 'local', 'provider_model': 'local-test'}
+                         'provider_name': 'local', 'provider_model': 'local-test',
+                         **execution_source(SimpleNamespace(project=project, model_scope=scope))}
     store = Store(tmp_path / 'home')
     store.put('a' * 32, str(project), spec)
     try:
@@ -473,6 +611,18 @@ def test_real_playwright_pages_inputs_downloads_and_screenshots(tmp_path):
         worker.call(project, 'browser', {'action': 'fill', 'locator': {'by': 'label', 'value': 'Name'}, 'value': 'real input'})
         result = worker.call(project, 'browser', {'action': 'click', 'locator': {'by': 'role', 'role': 'button', 'value': 'Save'}})
         assert 'real input' in result['snapshot']
+        scoped = worker.call(project, 'browser_snapshot', {
+            'locator': {'by': 'role', 'role': 'button', 'value': 'Save'}, 'limit': 128})
+        assert 'Save' in scoped['snapshot'] and 'Download' not in scoped['snapshot']
+        first = worker.call(project, 'browser_snapshot', {'limit': 128})
+        if first['next_offset'] is not None:
+            rest = worker.call(project, 'browser_snapshot', {
+                'offset': first['next_offset'], 'snapshot_id': first['snapshot_id']})
+            assert first['snapshot'] + rest['snapshot'] == result['snapshot']
+        for options in ({'full_page': True}, {'locator': {'by': 'role', 'role': 'button', 'value': 'Save'}}):
+            shot = tmp_path / ('full.png' if 'full_page' in options else 'button.png')
+            worker.call(project, 'browser', {'action': 'screenshot', 'path': str(shot), **options})
+            assert shot.read_bytes().startswith(b'\x89PNG')
         target = tmp_path / 'shot.png'
         worker.call(project, 'browser', {'action': 'screenshot', 'path': str(target)})
         assert target.read_bytes().startswith(b'\x89PNG')

@@ -268,7 +268,7 @@ def test_switching_project_reloads_providers_but_keeps_app_level_preferences(qap
                                         model="model-b", context_window=300_000)],
     }
 
-    def fake_load(path):
+    def fake_load(path, **_kwargs):
         return SimpleNamespace(providers=catalogs[Path(path).parent.parent.resolve()])
 
     monkeypatch.setattr(desktop_glass, "load", fake_load)
@@ -305,7 +305,8 @@ def test_reselecting_the_same_project_keeps_the_current_session(qapp, monkeypatc
     catalogs = {alpha.resolve(): [ProviderConfig(name="alpha", protocol="openai", api_key="k",
                                                  model="model-a", context_window=120_000)]}
     monkeypatch.setattr(desktop_glass, "load",
-                        lambda path: SimpleNamespace(providers=catalogs[Path(path).parent.parent.resolve()]))
+                        lambda path, **_kwargs: SimpleNamespace(
+                            providers=catalogs[Path(path).parent.parent.resolve()]))
 
     window = desktop_glass.SilverDesktopApp(alpha)
     try:

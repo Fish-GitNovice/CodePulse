@@ -6,7 +6,7 @@ session, project and configuration controllers.
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QFontMetrics, QKeySequence, QPainter, QPainterPath, QPen, QShortcut
+from PySide6.QtGui import QFontMetrics, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit, QPushButton, QScrollArea,
     QSizePolicy, QTabBar, QVBoxLayout, QWidget,
@@ -653,8 +653,34 @@ def side_tool(symbol, tooltip, callback, *, checkable=False):
     return button
 
 
+class NavigationViewport(QWidget):
+    """Opaque interior: sidebar animations do not invalidate the window behind it."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # This rectangle stays above the footer, inside the sidebar's rounded
+        # window edge. Every exposed pixel is filled, including after scrolling.
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+
+    def event(self, event):
+        result = super().event(event)
+        if event.type() in (QEvent.Type.Polish, QEvent.Type.StyleChange):
+            # Ancestor styles declare transparent scroll contents. Qt clears
+            # this flag during polishing, although our paintEvent fills them.
+            self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        return result
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.fillRect(event.rect(), theme.token_color('sidebar'))
+
+
 class NavigationScroll(QScrollArea):
     """Route wheel input over embedded lists to the one sidebar scrollbar."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setViewport(NavigationViewport(self))
 
     def forward_wheel_from(self, viewport):
         viewport.installEventFilter(self)
@@ -759,7 +785,7 @@ def build_navigation(n):
     navigation_bar.rangeChanged.connect(lambda low, high: navigation_bar.setEnabled(high > low))
     navigation_bar.setEnabled(False)
     navigation_bar.valueChanged.connect(n._hide_session_card)
-    navigation_content = QWidget()
+    navigation_content = NavigationViewport()
     navigation_content.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
     sections = QVBoxLayout(navigation_content)
     sections.setContentsMargins(12, 0, 8, 0)
@@ -909,6 +935,13 @@ def refresh_navigation(n):
         "QScrollArea#navigationScroll QScrollBar[sidebarHovered=\"true\"]::handle:vertical:enabled { background:@faint; }"
         "QScrollArea#navigationScroll QScrollBar[sidebarHovered=\"true\"]::handle:vertical:enabled:hover { background:@muted; }"
         "QScrollArea#navigationScroll QScrollBar::handle:vertical:disabled { background:transparent; }")
+    # The scrollbar's transparent gutter is outside the viewport. Fill its
+    # container too, or every range change still repaints the window behind it.
+    gutter = w.navigation_scroll.verticalScrollBar().parentWidget()
+    palette = gutter.palette()
+    palette.setColor(QPalette.ColorRole.Window, theme.token_color('sidebar'))
+    gutter.setPalette(palette)
+    gutter.setAutoFillBackground(True)
     for button in w.navigation_sidebar.findChildren(QPushButton):
         name = button.property("navigationGlyph")
         if name:

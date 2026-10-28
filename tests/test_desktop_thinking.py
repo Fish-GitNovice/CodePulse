@@ -55,6 +55,7 @@ def test_first_output_shows_streaming_phase_without_delaying_content(transcript,
         thought = next(iter(activity._thought_rows.values()))
         assert thought.text == "推理已到达"
         assert thought.browser is not None and thought.browser.toPlainText() == "推理已到达"
+        assert thought.toggle.isChecked()
     assert label.phase == 'model_streaming' and label._fade_started is None
     transcript.append_text("第二段响应")
     activity.set_phase("正在回复")
@@ -203,18 +204,20 @@ def test_actual_reasoning_stays_in_place_and_reopens_as_markdown(transcript, qap
     activity = transcript.activity()
     transcript.reasoning('**检查目录**，再核对入口。')
     thought = next(iter(activity._thought_rows.values()))
-    # 流式中的思考就地展开：内容长在它发生的位置，不再汇总到顶部一个总块。
+    # Live reasoning is visible; answer arrival closes only that finished block.
     assert thought.browser is not None and thought.browser.isVisible()
     assert activity.phase_label.text() == '思考中…'
     transcript.append_text('### 结果\n\n正文保持可见。')
     qapp.processEvents()
-    # 正文到达不折叠思考块，读者仍然能在原位看到「想过什么」。
-    assert thought.browser.isVisible()
+    assert thought.completed and not thought.toggle.isChecked()
+    assert thought.browser.isHidden()
     assert activity.phase_label.text() == '' and activity.phase_label.isHidden()
     activity.finish()
     answer = message.body.toPlainText()
     activity.summary_toggle.click()
     activity.activities_toggle.click()
+    assert thought.browser.isHidden()
+    thought.toggle.click()
     assert thought.isVisible() and thought.browser.isVisible()
     assert '**' not in thought.browser.toPlainText()
     assert message.body.isVisible() and message.body.toPlainText() == answer
@@ -463,7 +466,8 @@ def test_reasoning_uses_scrollable_upright_text_and_preserves_reading_position(t
         for _ in range(5):
             qapp.processEvents()
         assert thought.toggle.text() == '思考过程'
-        assert str(len(text)) in thought.toggle.toolTip()
+        assert not thought.toggle.toolTip()
+        assert str(len(text)) in thought.toggle.accessibleDescription()
         assert browser.toPlainText() == text
         # 流式期间单块限高滚动：长思考不把过程区顶成一整屏。
         assert browser.height() <= thought.LIVE_HEIGHT and browser.verticalScrollBar().maximum() > 0

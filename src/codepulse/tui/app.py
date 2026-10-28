@@ -60,6 +60,7 @@ from ..capability import (
 from ..editstat import EDIT_TOOLS, edit_stats
 from ..agent.agent_tool import AgentTool, SubAgentHost
 from ..permission import PermissionEngine, PermissionRequest
+from ..permission.persist import persist_default_mode
 from ..config import ProviderConfig
 from ..config import MCPServerConfig, load_mcp_servers, project_mcp_server_names, remove_mcp_server, upsert_mcp_server
 from ..mcp.trust import DEFAULT_TRUST_PATH as MCP_TRUST_PATH
@@ -521,7 +522,7 @@ class CodePulseApp(SessionHost, App):
     }
     """
 
-    def __init__(self, providers: list[ProviderConfig], registry: Registry | None = None, preferences_path: str | None = None, mcp_servers: list[MCPServerConfig] | None = None, hook_engine: HookEngine | None = None, pending_hook_rules: list | None = None, task_mgr: TaskManager | None = None, subagent_catalog: SubAgentCatalog | None = None, subagent_background: bool = True, worktree_mgr: WorktreeManager | None = None, team_mgr: TeamManager | None = None, coordinator_mode: bool = False) -> None:
+    def __init__(self, providers: list[ProviderConfig], registry: Registry | None = None, preferences_path: str | None = None, mcp_servers: list[MCPServerConfig] | None = None, hook_engine: HookEngine | None = None, pending_hook_rules: list | None = None, task_mgr: TaskManager | None = None, subagent_catalog: SubAgentCatalog | None = None, subagent_background: bool = True, worktree_mgr: WorktreeManager | None = None, team_mgr: TeamManager | None = None, coordinator_mode: bool = False, user_dir: str | None = None) -> None:
         super().__init__()
         self.cwd = os.getcwd()
         self.version = __version__
@@ -544,8 +545,16 @@ class CodePulseApp(SessionHost, App):
         self._tool_widgets: dict[str, Static] = {}
         self.providers = providers
         self.preferences_path = preferences_path or os.path.join(self.cwd, ".codepulse", "settings.yaml")
-        self.permission_engine = PermissionEngine(self.cwd, sandbox=getattr(self.registry, "sandbox", None))
-        self.preferences = load_preferences(self.preferences_path, len(providers), default_permission_mode=self.permission_engine.mode)
+        self.permission_engine = PermissionEngine(self.cwd, user_dir=user_dir,
+                                                  sandbox=getattr(self.registry, "sandbox", None))
+        # 权限模式是用户级意图：项目 settings.yaml 随仓库分发，绝不能决定
+        # 首次启动是否直接进入全自动模式。默认值只来自用户自己的
+        # permissions.yaml（RuleSet 的 user 层），项目层写入一律忽略。
+        self.preferences = load_preferences(
+            self.preferences_path, len(providers),
+            default_permission_mode=self.permission_engine.mode,
+            allow_permission_mode=False,
+        )
         self.permission_engine.set_mode(self.preferences.permission_mode)
         # 钳制到当前 providers 范围：preferences 里可能残留被删掉的 provider 序号
         # （config 从 3 条减到 1 条后旧 index=2 会在启动时 IndexError）。
@@ -1401,7 +1410,7 @@ class CodePulseApp(SessionHost, App):
             if not self.conversation.history:
                 self.query_one("#log", Transcript).write(assistant_block("当前没有可压缩的对话。"))
                 return
-            manager = ContextManager(self.provider, self.context_runtime)
+            manager = ContextManager(self.provider, self.context_runtime, summary_provider=getattr(self, 'summary_provider', None))
             before = self.conversation.estimate_tokens()
             self.query_one("#log", Transcript).write(assistant_block(f"正在压缩上下文（约 {before:,} tokens）… Esc 可取消。"))
             await self._dispatch_hook(HookEvent.PRE_COMPACT, trigger=trigger)
@@ -1503,8 +1512,9 @@ class CodePulseApp(SessionHost, App):
             show_thinking=values.show_thinking,
             stream_animation=values.stream_animation,
         )
-        save_preferences(self.preferences_path, self.preferences)
+        save_preferences(self.preferences_path, self.preferences, include_permission_mode=False)
         self.permission_engine.set_mode(values.permission_mode)
+        self._persist_permission_default(values.permission_mode)
         self.plan_mode = values.permission_mode == "plan"
         self._apply_tool_preferences()
         self._apply_stream_animation()
@@ -1739,7 +1749,7 @@ class CodePulseApp(SessionHost, App):
         log.write(assistant_block(f"已恢复会话「{meta.title}」，可继续对话。"))
         log.set_earlier_count(start)
         if self.provider is not None:
-            manager = ContextManager(self.provider, self.context_runtime)
+            manager = ContextManager(self.provider, self.context_runtime, summary_provider=getattr(self, 'summary_provider', None))
             if conversation.estimate_tokens() >= manager.auto_threshold:
                 self.compacting = True
                 self.stream_task = asyncio.create_task(self._compact_now("auto"))
@@ -2125,9 +2135,17 @@ class CodePulseApp(SessionHost, App):
         # 用 replace 只改权限字段：手工重建 Preferences 时漏掉能力模式，会把用户
         # 选的性能挡位悄悄打回默认档（终端版早期的坑，桌面端同样要避免）。
         self.preferences = replace(self.preferences, permission_mode=mode)
-        save_preferences(self.preferences_path, self.preferences)
+        save_preferences(self.preferences_path, self.preferences, include_permission_mode=False)
+        self._persist_permission_default(mode)
         self._refresh_statusbar()
         self._flash_permission_strip()
+
+    def _persist_permission_default(self, mode: str) -> None:
+        """把默认权限写进用户级 permissions.yaml（项目文件不携带该意图）。"""
+        try:
+            persist_default_mode(self.permission_engine.rules.user_dir, mode)
+        except (OSError, ValueError) as exc:
+            print(f"[permission] warning: 无法保存默认权限模式：{exc}", file=sys.stderr)
 
     # ── 权限切换的回显条 ─────────────────────────────────────
 
@@ -2233,7 +2251,7 @@ class CodePulseApp(SessionHost, App):
         """切换性能挡位：写偏好 + 落盘 + 同步提示词与 token 预算 + 刷新可视化。"""
         self.capability_mode = normalize_capability(mode)
         self.preferences = replace(self.preferences, capability_mode=self.capability_mode)
-        save_preferences(self.preferences_path, self.preferences)
+        save_preferences(self.preferences_path, self.preferences, include_permission_mode=False)
         self._apply_capability_budget()
         self._render_capability()
         self._refresh_statusbar()
@@ -2402,7 +2420,7 @@ class CodePulseApp(SessionHost, App):
         if clear_history:
             self._clear_and_new_session()
         self.preferences = replace(self.preferences, provider_index=index)
-        save_preferences(self.preferences_path, self.preferences)
+        save_preferences(self.preferences_path, self.preferences, include_permission_mode=False)
         self._setup_provider(index)
         config = self.providers[index]
         self.query_one("#log", Transcript).write(
@@ -2465,7 +2483,7 @@ class CodePulseApp(SessionHost, App):
         self._context_window = window
         self._context_tokens = self.conversation.estimate_tokens() if window else 0
         if window:
-            manager = ContextManager(provider, self.context_runtime)
+            manager = ContextManager(provider, self.context_runtime, summary_provider=getattr(self, 'summary_provider', None))
             self._context_threshold = int(getattr(manager, "auto_threshold", 0) or 0)
         else:
             self._context_threshold = 0

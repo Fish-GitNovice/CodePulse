@@ -315,7 +315,7 @@ def test_loader_merges_project_and_user_layers(tmp_path, capsys):
     write_hooks(project, "hooks:\n  - name: project-hook\n    event: SessionStart\n    action: {type: prompt, text: 项目级}\n")
     user.mkdir(parents=True)
     (user / "hooks.yaml").write_text("hooks:\n  - name: user-hook\n    event: Stop\n    action: {type: shell, command: echo hi}\n", encoding="utf-8")
-    engine = load(project, user_dir=user)
+    engine = trusted_load(project, user_dir=user)
     assert [rule.name for rule in engine.rules] == ["project-hook", "user-hook"]
     assert len(engine.sources) == 2 and engine.sources[0].endswith("hooks.yaml")
     assert engine.rules[0].source.startswith(str(project))
@@ -330,7 +330,7 @@ def test_loader_skips_duplicate_name_in_later_layer(tmp_path, capsys):
     write_hooks(project, body)
     user.mkdir(parents=True)
     (user / "hooks.yaml").write_text(body, encoding="utf-8")
-    engine = load(project, user_dir=user)
+    engine = trusted_load(project, user_dir=user)
     assert [rule.name for rule in engine.rules] == ["same"]
     assert engine.rules[0].source.startswith(str(project))
     assert "duplicate name" in capsys.readouterr().err
@@ -729,7 +729,7 @@ def test_http_action_blocking_template_and_failures(tmp_path, monkeypatch):
             raise urllib.error.URLError(ConnectionRefusedError(10061, "connection refused"))
 
         offline = Rule("offline", Event.PRE_TOOL_USE, Action("http", http=HttpAction("http://127.0.0.1:1/nope")))
-        monkeypatch.setattr(urllib.request, "urlopen", unreachable)
+        monkeypatch.setattr('codepulse.hook.executor.open_authenticated', unreachable)
         outcome = asyncio.run(executor.run(offline, {}, blocking=True))
         assert not outcome.blocked and "http request failed" in outcome.error
         monkeypatch.undo()

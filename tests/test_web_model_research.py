@@ -72,11 +72,28 @@ def test_official_display_name_survives_parser_filter_and_autoread(monkeypatch, 
     monkeypatch.setattr(web, 'fetch_public_page', fetch)
     result = execute(tmp_path)
     data = json.loads(result.content)
-    assert not result.is_error and len(calls) == 1
+    assert not result.is_error and len(calls) == 2  # Cross-check entity identity with another engine.
     assert data['results'][0]['title'] == 'Kimi K3.1 Pro'
     assert data['sources'][0]['focus_mentioned'] is True
     assert 'official model documentation' in data['sources'][0]['excerpt']
     assert data['evidence_status'] == 'available'
+
+
+def test_readable_retelling_keeps_citable_url_without_claiming_original_verification(monkeypatch, tmp_path):
+    url = 'https://notes.example/model-retelling'
+    async def search(*args):
+        return [entry('Kimi K3.1 third-party notes', url)]
+    async def fetch(address):
+        return address, '<p>Third-party notes about Kimi K3.1, without the original announcement.</p>', 'text/html'
+    monkeypatch.setattr(web, '_search_provider', search)
+    monkeypatch.setattr(web, 'fetch_public_page', fetch)
+    data = json.loads(execute(tmp_path).content)
+    # Available means a readable excerpt, not independent claim verification.
+    assert data['evidence_status'] == 'available'
+    assert data['sources'][0]['url'] == url
+    assert '不代表身份、原话、完整观点或热度已经核实' in data['next_action']
+    assert '转述不得冒充原文' in data['next_action']
+    assert '返回 URL 的 Markdown 来源链接' in data['next_action']
 
 
 @pytest.mark.parametrize('failure', ['connection', 'empty', 'challenge'])

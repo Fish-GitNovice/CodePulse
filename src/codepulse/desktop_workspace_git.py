@@ -4,11 +4,13 @@ import difflib
 import subprocess
 
 from .desktop_workspace_data import TEXT_LIMIT, file_stamp
+from .git_safety import inspection_environment
 
 
 def _git(root, *arguments):
     process = subprocess.run(
         ['git', '-C', str(root), *arguments], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env=inspection_environment(),
         timeout=8, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
     )
     return process.returncode, process.stdout

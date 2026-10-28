@@ -19,8 +19,12 @@ def digest(value):
 
 def effective_generation(kwargs):
     """Only these effective generation controls may enter an audit record."""
-    values = {key: kwargs[key] for key in ('max_tokens', 'max_output_tokens', 'temperature', 'top_p')
+    values = {key: kwargs[key] for key in ('max_tokens', 'max_output_tokens', 'temperature', 'top_p', 'thinking_budget')
               if isinstance(kwargs.get(key), (int, float)) and not isinstance(kwargs.get(key), bool)}
+    if kwargs.get('reasoning_effort') in ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'):
+        values['reasoning_effort'] = kwargs['reasoning_effort']
+    if isinstance(kwargs.get('enable_thinking'), bool):
+        values['enable_thinking'] = kwargs['enable_thinking']
     for container, keys in (('reasoning', ('effort', 'summary')), ('thinking', ('type', 'budget_tokens'))):
         raw = kwargs.get(container)
         if isinstance(raw, dict):
@@ -90,7 +94,8 @@ class TurnTrace:
                    tool_policy=self.context.get('tool_policy', {}),
                    mcp_connections={name: state for name, state in self.context.get('mcp_connections', {}).items()
                                     if state in ('connected', 'failed', 'unavailable')},
-                   generation={'max_output_tokens': request.max_output_tokens} if request.max_output_tokens else {})
+                   generation={**({'max_output_tokens': request.max_output_tokens} if request.max_output_tokens else {}),
+                               'routine_continuation': request.routine_continuation})
 
         def record(event, **fields):
             fields.setdefault('elapsed_ms', round((time.perf_counter() - started) * 1000, 3))

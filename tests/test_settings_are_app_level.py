@@ -247,7 +247,8 @@ def test_a_settings_less_project_cannot_hijack_the_first_migration(tmp_path):
     loaded = panels.load_window_preferences(real, 2, settings=settings)
 
     assert loaded.theme == "dark", "深色主题被空项目的默认值顶掉了"
-    assert loaded.permission_mode == "bypassPermissions"
+    # 权限模式是用户级意图：项目 settings.yaml 里的值不再参与迁移。
+    assert loaded.permission_mode == "default"
     assert loaded.enabled_tools == ("read", "edit")
     assert loaded.glass_opacity == 30
     assert settings.value("preferences/theme") == "dark"

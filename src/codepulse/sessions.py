@@ -43,6 +43,10 @@ from .llm import ImageBlock, Message, ThinkingBlock, ToolResultBlock, ToolUseBlo
 TITLE_MAX_CHARS = 80
 PREVIEW_MAX_CHARS = 320
 
+# 还没被第一条用户消息命名过的标题。空壳会话（「新任务」按钮刚建出来的那份）在
+# 档案里就是这几个字，界面上分别显示成「新任务」「新会话」「未命名会话」。
+PLACEHOLDER_TITLES = frozenset({"未命名会话", "新任务", "新会话"})
+
 # ── 客户端作用域 ──────────────────────────────────────────────────────────
 #
 # 一个进程就是一个客户端，作用域在入口处设定一次（终端 `cli.main` / TUI 的
@@ -665,6 +669,7 @@ def _message_to_dict(m: Message) -> dict:
         "response_items": m.response_items,
         **({"attachment_context": m.attachment_context} if m.attachment_context else {}),
         **({"turn_status": m.turn_status} if m.turn_status else {}),
+        **({"turn_error": m.turn_error} if m.turn_error else {}),
         **({"images": [{"media_type": image.media_type, "data": image.data, "name": image.name} for image in m.images]} if m.images else {}),
         **({"created_at": m.created_at} if m.created_at is not None else {}),
     }
@@ -702,6 +707,7 @@ def _message_from_dict(d: dict) -> Message:
         images=[ImageBlock(**image) for image in d.get("images", [])],
         attachment_context=d.get("attachment_context", ""),
         turn_status=d.get("turn_status", ""),
+        turn_error=d.get("turn_error", ""),
         created_at=stamp,
     )
 
@@ -1046,9 +1052,10 @@ def _listed_legacy_meta(path: Path, fingerprint: tuple[int, int, int]) -> Sessio
 # measured 9.6 ms for 0.6 MiB, 93 ms for 29 MiB, 178 ms for 58.6 MiB.
 #
 # Only ``message_count`` and ``updated_at`` are refreshed from the live
-# conversation (the only two fields an appended message can change); title,
-# model, provider, size and ``explicitly_created`` keep the value the last real
-# scan produced, so the sidebar reads exactly as it did before.
+# conversation (the only two fields an appended message can change); model,
+# provider, size and ``explicitly_created`` keep the value the last real scan
+# produced, so the sidebar reads exactly as it did before. The title is the one
+# exception — see ``_live_title``.
 _LAST_META: dict[tuple[str, str], SessionMeta] = {}
 _LAST_META_LIMIT = 4096
 
@@ -1058,6 +1065,24 @@ def _remember_meta(cwd: str, session_id: str, meta: SessionMeta) -> SessionMeta:
         _LAST_META.clear()
     _LAST_META[(str(cwd), session_id)] = meta
     return meta
+
+
+def _live_title(cwd: str, session_id: str, messages, cached: str) -> str:
+    """开着的会话，标题也必须跟着走。
+
+    `_LAST_META` 只信任「上一次完整扫描」的标题，可空壳会话第一次被列出时档案里
+    还没有任何消息，扫出来的就是「未命名会话」；此后它一直走 `live=` 分支，标题
+    再也没有机会重算——用户发出第一条消息后，侧栏那一行就停在「未命名会话」，
+    而顶栏早就显示成第一句话了。改名同理：override 写在 metadata.json 里，指纹
+    缓存根本没机会去看它。
+    """
+    override = _read_title_override(_title_metadata_path(cwd, session_id))
+    if override:
+        return override
+    if cached not in PLACEHOLDER_TITLES:
+        return cached
+    candidate = title_from_messages(messages)
+    return candidate if candidate not in PLACEHOLDER_TITLES else cached
 
 
 def _live_meta(cwd: str, session_id: str, messages) -> SessionMeta:
@@ -1070,7 +1095,8 @@ def _live_meta(cwd: str, session_id: str, messages) -> SessionMeta:
     updated = max((float(m.created_at) for m in messages if m.created_at), default=0.0)
     preview = _last_assistant_preview(messages) or meta.preview
     return _remember_meta(cwd, session_id, replace(
-        meta, message_count=len(messages), updated_at=updated or meta.updated_at,
+        meta, title=_live_title(cwd, session_id, messages, meta.title),
+        message_count=len(messages), updated_at=updated or meta.updated_at,
         preview=preview))
 
 

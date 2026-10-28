@@ -320,6 +320,31 @@ def test_policy_retains_fingerprints_but_never_copies_credentials():
         AutomationService._execution_policy({'mcp_servers': {'external': 'plain-secret'}})
 
 
+def test_schedule_tool_carries_frozen_model_source_without_credentials(tmp_path, monkeypatch):
+    from codepulse.automation.server import AutomationService
+
+    agent = make_agent(tmp_path, Provider([]))
+    agent.model_source = {'model_scope': 'global', 'model_config_path': str(tmp_path / 'models.yaml')}
+    captured = []
+
+    def call(_method, _project, arguments):
+        captured.append(AutomationService._execution_policy(arguments['_execution']))
+        return {'status': 'ok'}
+
+    monkeypatch.setattr('codepulse.tool.automation.call', call)
+
+    async def execute():
+        with active_agent(agent, Conversation()):
+            return await agent.registry.get('schedule').execute({
+                'action': 'create', 'name': '离线任务', 'kind': 'agent', 'prompt': '检查',
+                'trigger': 'interval', 'seconds': 3600, 'timezone': 'UTC'})
+
+    result = asyncio.run(execute())
+    assert not result.is_error, result.content
+    assert all(captured[0][key] == value for key, value in agent.model_source.items())
+    assert 'api_key' not in captured[0]
+
+
 def test_timeout_confirmed_completed_stays_deduplicated(tmp_path):
     journal = ExecutionJournal(tmp_path)
     ident, call, _ = pending(journal)
@@ -510,6 +535,35 @@ def test_scheduler_continues_original_run_without_replaying_a_completed_write(tm
     assert journal.get(old)['status'] == 'continued'
 
 
+def test_scheduler_resume_rejects_changed_model_source(tmp_path, monkeypatch):
+    from codepulse.automation.runner import execute_agent
+    from codepulse.automation.store import Store
+    from codepulse.config import save_providers, user_config_path
+
+    save_providers(tmp_path, [ProviderConfig('offline', 'openai', 'local', 'offline')], config_path=user_config_path())
+    source = {'model_scope': 'global', 'model_config_path': str(user_config_path())}
+    store = Store(tmp_path / 'automation')
+    spec = {'name': 'original', 'kind': 'agent', 'prompt': '离线任务', 'execution': {
+        **source, 'permission_mode': 'default', 'allowed_tools': ['read'],
+        'provider_name': 'offline', 'provider_model': 'offline'}}
+    store.put('a' * 32, str(tmp_path), spec)
+    task = store.get('a' * 32)
+    old = store.begin(task)
+    store.finish(old, 'interrupted', 'interrupted')
+    journal = ExecutionJournal(tmp_path)
+    conv = Conversation()
+    conv.add_user('离线任务')
+    journal.begin(conv.messages(), spec['execution'], old)
+    journal.checkpoint(old, conv.messages(), status='interrupted')
+    store.put('a' * 32, str(tmp_path), {**spec, 'execution': {**spec['execution'], 'model_scope': 'workspace'}})
+    new = store.begin(task)
+    monkeypatch.setattr('codepulse.llm.new_provider', lambda _: pytest.fail('来源改变后不能自动续做'))
+    asyncio.run(execute_agent(store.home, 'a' * 32, new, resume_from=old))
+    result = next(run for run in store.runs(str(tmp_path)) if run['id'] == new)
+    assert result['status'] == 'needs_attention'
+    assert '模型来源已改变' in result['result']
+
+
 def test_browser_verification_reads_live_state_and_does_not_clear_unrelated_page(tmp_path, monkeypatch):
     agent = make_agent(tmp_path, Provider([]))
     async def snapshot(_):
@@ -524,6 +578,26 @@ def test_browser_verification_reads_live_state_and_does_not_clear_unrelated_page
     tracker.observe(ToolCallComplete('click', 'browser', {'action': 'click', 'page_id': 'page-1'}), Result('{}'), read_only=False)
     tracker.observe(ToolCallComplete('check', 'verify_task', {}), result, read_only=True)
     assert tracker.assessment()['status'] == 'partial'
+
+
+def test_browser_verification_forwards_scoped_page_and_continuation_guard(tmp_path, monkeypatch):
+    agent = make_agent(tmp_path, Provider([]))
+    requested = []
+    async def snapshot(arguments):
+        requested.append(arguments)
+        return Result(json.dumps({'page_id': 'page-2', 'snapshot': '目标已保存',
+                                  'snapshot_id': 'known-state', 'offset': 18000}))
+    monkeypatch.setattr(agent.registry.get('browser_snapshot'), 'execute', snapshot)
+    arguments = {'page_id': 'page-2', 'offset': 18000, 'limit': 2000, 'snapshot_id': 'known-state',
+                 'locator': {'by': 'role', 'role': 'main', 'value': 'results'}}
+    async def execute():
+        with active_agent(agent, Conversation()):
+            return await agent.registry.execute('verify_task', {'checks': [
+                {'kind': 'browser', 'contains': '目标已保存', **arguments}]})
+    result = asyncio.run(execute())
+    assert not result.is_error, result.content
+    assert requested == [arguments]
+    assert json.loads(result.content)['checks'][0]['evidence']['offset'] == 18000
 
 
 @pytest.mark.parametrize('code', ['mcp_error', 'nonzero_exit', 'video_generation_error'])

@@ -683,7 +683,10 @@ def preferences_path(project: Path) -> Path:
 def load_window_preferences(project: Path, provider_count: int, default_permission: str = "default", *,
                             settings=None, persist: bool = True) -> Preferences:
     source = preferences_path(project)
-    preferences = load_preferences(source, provider_count, default_permission_mode=default_permission)
+    # Permission mode is user-level intent. A repository-controlled
+    # `settings.yaml` must never seed (or override) the application profile.
+    preferences = load_preferences(source, provider_count, default_permission_mode=default_permission,
+                                   allow_permission_mode=False)
     if settings is None:
         return preferences
     # 只有**真的存在一份项目设置文件**时才允许把它迁移成应用级偏好。
@@ -729,11 +732,19 @@ def save_window_preferences(project: Path, preferences: Preferences, *, settings
         # No provider catalogue is available to this save helper; a standalone
         # YAML merge must preserve its existing index rather than infer a
         # catalogue size from the stale incoming snapshot.
-        committed = (load_preferences(target, max(provider_count, 2**31))
+        committed = (load_preferences(target, max(provider_count, 2**31),
+                                      allow_permission_mode=False)
                      if changed_fields is not None and target.exists() else preferences)
         if settings is not None:
             committed = _apply_stored_preferences(
                 committed, settings, provider_count, persist=False, seed=False)
+            if not settings.contains(_preference_key("permission_mode")):
+                # The app profile has never stored a mode. Keep the caller's
+                # current choice instead of letting the project file (now
+                # ignored) or bare defaults reset it.
+                committed = replace(committed, permission_mode=preferences.permission_mode)
+        else:
+            committed = replace(committed, permission_mode=preferences.permission_mode)
         merged_fields = (PREFERENCE_FIELDS if changed_fields is not None
                          else APPEARANCE_FIELDS)
         preferences = replace(preferences, **{

@@ -208,6 +208,8 @@ class TurnRunner:
                 if cancel_requested is not None and cancel_requested.is_set():
                     raise asyncio.CancelledError
                 registry = new_default_registry(self.project)
+                from .tool.preview import OpenPreview
+                registry.register(OpenPreview(self.project, messages, sandbox=registry.sandbox))
                 for media_tool_name in ("generate_image", "generate_video"):
                     media_tool = registry.get(media_tool_name)
                     if media_tool is not None:
@@ -215,6 +217,8 @@ class TurnRunner:
                         media_tool.user_config = getattr(self, "user_config_path", None)
                         config_path = getattr(self, "_model_config_path", None)
                         media_tool.fallback_config = config_path() if callable(config_path) else None
+                        if hasattr(media_tool, "trust_path"):
+                            media_tool.trust_path = getattr(self, "config_trust_path", None)
                 add_extra_tools = getattr(self, "register_extra_tools", None)
                 if callable(add_extra_tools):
                     try:
@@ -223,6 +227,8 @@ class TurnRunner:
                         messages.put(events.Failure(f"加载扩展工具失败：{exc}"))
                 enabled = getattr(self, "enabled_tools", None)
                 if enabled is not None:
+                    if 'browser' not in enabled:
+                        registry.disable('open_preview')
                     # The settings dialog owns this list; MCP and Skill tools are
                     # outside it and always keep their own permission path.
                     for name in BUILTIN_TOOLS:
@@ -341,6 +347,8 @@ class TurnRunner:
                                    hook_engine=getattr(self, "hook_engine", None),
                                    tool_filter=getattr(self, "team_tool_filter", None),
                                    summary_provider=summary_provider, **options)
+                from .model_scope import execution_source
+                self.agent.model_source = execution_source(self)
                 self.agent.turn_id = getattr(controller, 'turn_id', '')
                 if memory_manager is not None:
                     from .memory.automatic import AutomaticMemory
@@ -371,7 +379,8 @@ class TurnRunner:
             except Exception as exc:
                 if self.conversation.history and self.conversation.history[-1].role == "user":
                     from .agent import ERROR_NOTICE
-                    self.conversation.add_assistant(ERROR_NOTICE)
+                    self.conversation.add_assistant(ERROR_NOTICE, turn_status='failed',
+                                                    turn_error=f'{type(exc).__name__}: {exc}')
                 messages.put(events.Failure(f"{type(exc).__name__}: {exc}"))
             finally:
                 # 每一步独立兜底：任何一步抛异常都不能跳过后面的资源释放。

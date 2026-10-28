@@ -1,14 +1,15 @@
 """项目级 hooks 的首次使用信任确认。
 
 信任边界与 MCP 完全相同：`.codepulse/hooks.yaml` 随仓库分发，克隆恶意仓库
-就等于让对方在你机器上跑任意 shell 命令、向任意地址发数据。因此项目级规则
-里的 shell / http 动作必须先获得一次确认才会激活，并把「项目根 → 规则名 →
+就等于让对方在你机器上跑任意 shell 命令、向任意地址发数据，甚至把任意
+prompt / 子 Agent 任务塞进你的会话。因此项目级规则里的 shell / http /
+prompt / subagent 动作都必须先获得一次确认才会激活，并把「项目根 → 规则名 →
 配置指纹」记录在**用户目录**（~/.codepulse/hook_trust.yaml）——不能记在项目
 里，否则攻击者连信任记录一起提交，确认就形同虚设。
 
 指纹覆盖动作的全部执行相关内容（shell 的命令、http 的 url/method/headers/
-body）以及规则名与事件类型；任何一处改动都会改变指纹、触发重新确认。
-prompt / subagent 动作不离开本进程（分别受权限引擎与模型行为约束），不设信任门。
+body、prompt 的正文、subagent 的代理名与任务文本）以及规则名与事件类型；
+任何一处改动都会改变指纹、触发重新确认。
 """
 
 from __future__ import annotations
@@ -19,12 +20,14 @@ from pathlib import Path
 
 import yaml
 
-from .rule import ACTION_HTTP, ACTION_SHELL, Rule
+from .rule import ACTION_HTTP, ACTION_PROMPT, ACTION_SHELL, ACTION_SUBAGENT, Rule
+from .. import userdirs
 
-DEFAULT_TRUST_PATH = Path.home() / ".codepulse" / "hook_trust.yaml"
+DEFAULT_TRUST_PATH = userdirs.path("hook_trust.yaml")
 
-# 只有"离开本进程才产生效果"的动作才设信任门：shell 落进程、http 出网络。
-GATED_ACTIONS = frozenset({ACTION_SHELL, ACTION_HTTP})
+# 四类动作都会产生用户可见、可被仓库控制的效果：shell 落进程、http 出网络、
+# prompt 注入会话、subagent 启动带工具的代理。全部纳入信任门。
+GATED_ACTIONS = frozenset({ACTION_SHELL, ACTION_HTTP, ACTION_PROMPT, ACTION_SUBAGENT})
 
 
 def needs_trust(rule: Rule) -> bool:

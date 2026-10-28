@@ -55,7 +55,8 @@ class GenerateImage(BaseTool):
             return Result("目标文件已存在，请使用新的图片文件名。", True, "file_exists")
         try:
             config = load_image_config(self.config_path or image_config_path(
-                self.cwd, user_config=self.user_config, fallback=self.fallback_config))
+                self.cwd, user_config=self.user_config, fallback=self.fallback_config),
+                project_root=self.cwd)
             if not config.configured:
                 return Result("尚未配置模型服务。请在设置 → 模型中添加模型，或在「图片生成方式」中填写 ComfyUI 地址并自动配置；也可以手动导入 API 工作流。", True, "image_generation_not_configured")
             options = {key: args[key] for key in ("preset", "steps") if key in args}

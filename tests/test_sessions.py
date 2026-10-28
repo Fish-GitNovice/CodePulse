@@ -367,6 +367,41 @@ def test_a_live_session_keeps_a_renamed_title(tmp_path):
     assert next(m for m in listed if m.session_id == "chat").title == "改过的标题"
 
 
+def test_a_renamed_live_session_updates_without_a_cold_listing(tmp_path):
+    """开着的会话改名，侧栏这一行要立刻变——不能等下一次冷列表把它扫回来。"""
+    conversation = _make_conversation()
+    save_session(str(tmp_path), "chat", conversation, title="原始标题")
+    live = {"chat": conversation.messages()}
+    assert next(m for m in list_sessions(str(tmp_path), live=live) if m.session_id == "chat").title == "原始标题"
+
+    rename_session(tmp_path, "chat", "改过的标题")
+
+    assert next(m for m in list_sessions(str(tmp_path), live=live) if m.session_id == "chat").title == "改过的标题"
+
+
+def test_a_live_session_is_renamed_by_its_first_message(tmp_path):
+    """空壳会话发出第一条消息后，侧栏标题要跟着换掉「未命名会话」。
+
+    空壳会话第一次被列出时档案里还没有消息，摘要缓存记下的是「未命名会话」；
+    之后它一直走 `live=` 分支，标题再没有机会重算——用户看到的就是顶栏写着第一
+    句话、左栏还挂着「未命名会话」。
+    """
+    with sessions_module.Writer(str(tmp_path), "chat") as writer:
+        writer.mark_created()
+    assert next(m for m in list_sessions(str(tmp_path)) if m.session_id == "chat").title == "未命名会话"
+
+    conversation = Conversation()
+    conversation.add_user("你好呀")
+    with sessions_module.Writer(str(tmp_path), "chat") as writer:
+        writer.append(conversation.messages()[0])
+    live = {"chat": conversation.messages()}
+
+    listed = list_sessions(str(tmp_path), live=live)
+    assert next(m for m in listed if m.session_id == "chat").title == "你好呀"
+    # 冷列表与热列表口径一致，重启后也不会变回去
+    assert next(m for m in list_sessions(str(tmp_path)) if m.session_id == "chat").title == "你好呀"
+
+
 def test_first_screen_probe_reads_only_the_tail(tmp_path, monkeypatch):
     """首屏探针只读文件尾部：一次窗口就够，绝不把整档解析一遍。
 

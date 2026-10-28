@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
+from dataclasses import replace
 from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 import hashlib
 import json
@@ -16,6 +17,14 @@ from .state import SessionRuntime
 
 REPEAT_MIN_BYTES = 8_192
 REPEAT_READ_TOOLS = frozenset({'read', 'search', 'find', 'web_fetch', 'browser_snapshot'})
+
+
+def _result_digest(name: str, arguments: str, content: str) -> bytes:
+    identity = json.dumps([name, arguments, content], ensure_ascii=False, separators=(',', ':'))
+    return hashlib.sha256(identity.encode('utf-8')).digest()
+
+
+_cached_digest = lru_cache(maxsize=64)(_result_digest)
 
 
 def _repeat_references(messages: list[Message]) -> dict[str, str]:
@@ -37,9 +46,11 @@ def _repeat_references(messages: list[Message]) -> dict[str, str]:
                     or call_counts[block.tool_use_id] != 1 or result_counts[block.tool_use_id] != 1
                     or len(block.content.encode('utf-8')) < REPEAT_MIN_BYTES):
                 continue
-            identity = json.dumps([call.name, call.input, block.content], ensure_ascii=False,
-                                  sort_keys=True, separators=(',', ':'))
-            fingerprint = hashlib.sha256(identity.encode('utf-8')).digest()
+            arguments = json.dumps(call.input, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+            # Cache immutable values, never mutable message identities or IDs.
+            # Bound both entry count and retained text; oversized reads bypass it.
+            digest = _cached_digest if len(block.content) + len(arguments) <= 50_000 else _result_digest
+            fingerprint = digest(call.name, arguments, block.content)
             previous = seen.setdefault(fingerprint, block.tool_use_id)
             if previous != block.tool_use_id:
                 references[block.tool_use_id] = (
@@ -60,12 +71,11 @@ def deduplicate_results(messages: list[Message]) -> list[Message]:
     references = _repeat_references(messages)
     if not references:
         return messages
-    result = deepcopy(messages)
-    for message in result:
-        for block in message.tool_results:
-            if block.tool_use_id in references:
-                block.content = references[block.tool_use_id]
-    return result
+    return [replace(message, tool_results=[
+                replace(block, content=references[block.tool_use_id])
+                if block.tool_use_id in references else block for block in message.tool_results])
+            if any(block.tool_use_id in references for block in message.tool_results) else message
+            for message in messages]
 
 
 def _preview_head_tail(content: str) -> str:
@@ -110,35 +120,43 @@ def _spill(content: str, tool_use_id: str, runtime: SessionRuntime) -> str | Non
 
 
 def offload_and_snip(messages: list[Message], runtime: SessionRuntime) -> tuple[list[Message], int]:
-    result = deepcopy(messages)
+    """Read-only projection: clone only messages/blocks whose content changes.
+
+    Unchanged protocol items, signatures and images are shared, never mutated.
+    A consumer that edits other fields must first copy them, as with messages().
+    """
+    result = list(messages)
     ledger = runtime.replacements
     spilled = 0
     with ledger.lock:
-        for message in result:
+        for message_index, message in enumerate(messages):
             if not message.tool_results:
                 continue
-            candidates: list[tuple[int, object]] = []
+            blocks = list(message.tool_results)
+            candidates: list[tuple[int, int, object]] = []
             total = 0
-            for block in message.tool_results:
+            for block_index, block in enumerate(message.tool_results):
                 if block.tool_use_id in ledger.seen_ids:
                     cached = ledger.replacements.get(block.tool_use_id)
-                    if cached is not None:
-                        block.content = cached
+                    if cached is not None and cached != block.content:
+                        blocks[block_index] = replace(block, content=cached)
                     continue
                 size = len(block.content.encode("utf-8"))
                 total += size
-                candidates.append((size, block))
+                candidates.append((size, block_index, block))
             candidates.sort(key=lambda item: item[0], reverse=True)
-            for size, block in candidates:
+            for size, block_index, block in candidates:
                 if size <= SINGLE_RESULT_LIMIT and total <= MESSAGE_RESULT_LIMIT:
                     ledger.seen_ids.add(block.tool_use_id)
                     continue
                 replacement = _spill(block.content, block.tool_use_id, runtime)
                 if replacement is None:
                     continue
-                block.content = replacement
+                blocks[block_index] = replace(block, content=replacement)
                 ledger.replacements[block.tool_use_id] = replacement
                 ledger.seen_ids.add(block.tool_use_id)
                 total -= size
                 spilled += 1
+            if any(old is not new for old, new in zip(message.tool_results, blocks)):
+                result[message_index] = replace(message, tool_results=blocks)
     return result, spilled

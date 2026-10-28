@@ -79,6 +79,41 @@ def test_json_file_is_source_code_and_failed_reads_are_plain_errors(record_facto
     assert not failed.content.isVisible()
 
 
+def test_expanded_file_fonts_follow_tool_title_and_live_settings(record_factory):
+    from PySide6.QtGui import QFontInfo, QFontMetricsF
+    from PySide6.QtWidgets import QLabel
+    from codepulse.desktop_scaling import apply_font_size
+    from codepulse import desktop_typography as typography
+
+    output = '\n'.join(f'{1000 + i}\t    RiskGuard_{i} = {i}' for i in range(30)) + '\n[truncated]'
+    record = record_factory('read', {'path': 'C:/项目/RiskGuard.md'}, output)
+    card = record._card
+    card.expand_button.click()
+    source = card.code.toPlainText()
+    numbers = list(card.code.line_numbers)
+    try:
+        for size in (12, 15, 24, 14):
+            apply_font_size(record, size)
+            card.apply_theme()
+            QApplication.processEvents()
+            title_font = record.toggle.argument_font
+            fonts = [widget.font() for widget in card.findChildren(QLabel) if widget.text()]
+            fonts.extend((card.code.font(), card.code.document().defaultFont(), card.expand_button.font()))
+            for font in fonts:
+                assert font.pixelSize() == title_font.pixelSize() == size
+                assert QFontInfo(font).family() == QFontInfo(card.code.font()).family()
+                assert QFontMetricsF(font).tightBoundingRect('RiskGuard') == QFontMetricsF(card.code.font()).tightBoundingRect('RiskGuard')
+            assert card.expand_button.font().pixelSize() == size
+            assert card.code.tabStopDistance() == card.code.fontMetrics().horizontalAdvance(' ') * 4
+            assert card.code.gutter_width >= card.code.fontMetrics().horizontalAdvance('9') * 4 + 22
+            assert card.expanded and card.code.toPlainText() == source
+            assert card.code.line_numbers == numbers
+        fresh = record_factory('read', {'path': 'RiskGuard.md'}, output)._card
+        assert fresh.path_label.font().pixelSize() == fresh.code.font().pixelSize() == 14
+    finally:
+        apply_font_size(record, typography.BODY_SIZE)
+
+
 def test_open_file_preview_follows_the_real_window_theme_and_narrow_layout(window, app):
     from codepulse.agent import Phase, ToolEvent
     from codepulse.tool import Result

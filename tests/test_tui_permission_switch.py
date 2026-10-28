@@ -9,11 +9,11 @@
 import asyncio
 import io
 
+import yaml
 from rich.console import Console
 from textual.widgets import Static
 
 from codepulse.config import ProviderConfig
-from codepulse.preferences import load_preferences
 from codepulse.tool import new_default_registry
 from codepulse.tui.app import CodePulseApp, InputArea
 from codepulse.tui.view import permission_strip, status_bar, topbar_view
@@ -63,7 +63,10 @@ def test_shift_tab_cycles_mode_and_flashes_the_strip(tmp_path, monkeypatch):
             await pilot.press("shift+tab")
             await pilot.pause()
             assert app.permission_engine.mode == "acceptEdits"
-            assert load_preferences(app.preferences_path, provider_count=1).permission_mode == "acceptEdits"
+            user_defaults = yaml.safe_load(
+                (app.permission_engine.rules.user_dir / "permissions.yaml").read_text(encoding="utf-8")
+            )
+            assert user_defaults["defaultMode"] == "acceptEdits"
 
             # 回显条亮着：四个档位都在，当前档位是唯一实心点。
             assert app.query_one("#permission-strip", Static).display

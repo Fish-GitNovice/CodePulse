@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, AsyncIterator, Literal, Protocol, Union
 
 from ..config import ProviderConfig
+from .output import OutputContract
 
 if TYPE_CHECKING:
     from ..conversation import Conversation
@@ -102,6 +103,8 @@ class Message:
     # Attachment text is model input and must participate in history identity.
     attachment_context: str = ""
     turn_status: str = field(default="", compare=False)
+    # Local failure details; never part of the assistant's generated prose.
+    turn_error: str = field(default="", compare=False)
 
 
 # ───────── 流式事件族 ─────────
@@ -223,6 +226,10 @@ class Request:
     audit: Any = field(default=None, repr=False, compare=False)
     # Local transport policy: the caller already owns transient retry/backoff.
     managed_retries: bool = False
+    # Local contract; never forwarded as an unverified vendor API parameter.
+    output_contract: OutputContract | None = field(default=None, repr=False, compare=False)
+    # Local execution policy, never sent as a vendor-specific request field.
+    routine_continuation: bool = False
 
 
 def request_context(request: Request) -> str:
@@ -298,14 +305,16 @@ def stream_client(client, request: Request, configured_retries: int | None):
     return client
 
 
-def generation_options(cfg: ProviderConfig, *, allow_sampling: bool | None = None) -> dict[str, Any]:
+def generation_options(cfg: ProviderConfig, *, allow_sampling: bool | None = None, routine: bool = False) -> dict[str, Any]:
     """ProviderConfig 里与 **单次请求体**相关的采样参数 → 一份 kwargs。
 
     默认由共享的思考/采样策略分别决定 temperature 和 top_p 是否发送。
     allow_sampling=False 保留给旧调用者，显式禁止两项采样参数。
     params 保留扩展参数；已知无效的采样字段和冲突的思考开关统一规范化。
     """
-    from ..reasoning import generation_parameters
+    from ..reasoning import continuation_config, generation_parameters
+    if routine:
+        cfg = continuation_config(cfg)
     options = generation_parameters(cfg, allow_sampling=allow_sampling)
     # SDKs merge extra_body after their typed arguments. A stale messages/input
     # override there could silently replace the image-bearing request even
@@ -372,13 +381,16 @@ def summary_provider_for(cfg: ProviderConfig) -> "Provider | None":
 
     压缩摘要是全应用最大的一次单请求（输入可达窗口一半），主模型昂贵时把
     摘要路由到同端点的廉价模型收益明显。未配置 ``summary_model`` 或与主模型
-    同名时返回 None——调用方沿用主 provider，不额外建连接。端点、密钥、采样、
+    同名时，非推理模型返回 None 复用主连接；推理模型创建关闭思考的摘要连接。
+    端点、密钥、采样、
     超时原样继承，但**思考参数不继承**：主模型选的是 high effort，摘要模型未必
     支持，而摘要的输出额度很小，思考会把额度吃光。统一走 ``background_config``。
     """
     name = str(getattr(cfg, "summary_model", "") or "").strip()
-    if not name or name == cfg.model:
-        return None
-    from ..reasoning import background_config
+    from ..reasoning import background_config, reasoning_active
 
-    return new_provider(background_config(cfg.for_model(name), reset_reasoning=True))
+    if not name or name == cfg.model:
+        # Main-chat effort must not accidentally become the summary effort.
+        # Non-reasoning providers can still share the existing connection.
+        return new_provider(background_config(cfg)) if reasoning_active(cfg) else None
+    return new_provider(background_config(cfg.for_background_model(name), reset_reasoning=True))

@@ -1,13 +1,91 @@
 """Native presentation components for the WorkBuddy display contract."""
+import re
 import time
 
 from PySide6.QtCore import Qt, QRectF, Signal
 from PySide6.QtGui import QBrush, QLinearGradient, QPainter, QPen
-from PySide6.QtWidgets import QFrame, QLabel, QToolButton, QVBoxLayout
+from PySide6.QtWidgets import QFrame, QLabel, QVBoxLayout
 
 from . import desktop_typography as typography
 from . import desktop_theme as theme
 from .desktop_thinking import ThinkingLabel
+
+
+def failure_text(error):
+    """Summarize provider diagnostics for display without changing saved errors."""
+    message = str(error.get('message') or '').strip()
+    code = str(error.get('code') or '').lower()
+    normalized = f'{code} {message.lower()}'
+    status = str(error.get('status_code') or error.get('status') or '')
+    match = re.search(
+        r'(?:error code|status(?:[ _]code)?|http|返回|状态码)[\s\"\x27:：=]*(\d{3})\b', normalized)
+    if not status:
+        status = code if code.isdigit() else match.group(1) if match else ''
+
+    def contains(*terms):
+        return any(term in normalized for term in terms)
+
+    # Quota failures can also arrive as 403/429; prefer the specific cause.
+    if code == 'quota' or contains('quota exhausted', 'insufficient_quota', 'insufficient balance',
+                                  'insufficient funds', 'allocationquota', 'credit balance',
+                                  '余额不足', '额度不足', '额度耗尽', '余额耗尽'):
+        return '模型额度不足，请充值或切换模型。'
+    if status == '401' or contains('authentication', 'invalid_api_key', 'invalid api key',
+                                   'incorrect api key', '密钥无效', '认证失败'):
+        return '模型认证失败，请检查 API 密钥。'
+    if contains('prompttoolong', 'context_length_exceeded', 'maximum context length',
+                'context window', 'too many tokens', '对话内容过长', '上下文超限'):
+        return '对话内容过长，请压缩对话或新建任务。'
+    if contains('model_not_found', 'model not found', '模型不存在'):
+        return '模型不可用，请检查模型设置或切换模型。'
+    if status == '429' or contains('ratelimit', 'rate_limit', 'rate limit', '限流', '请求过于频繁'):
+        return '请求过于频繁，请稍后重试。'
+    if contains('content_filter', 'content policy', 'content_policy', '内容审核'):
+        return '请求未通过服务审核，请调整内容后重试。'
+    if status == '403' or contains('permissiondenied', 'permission_denied'):
+        return '暂无模型访问权限，请检查账号或切换模型。'
+    if status.startswith('5') or contains('upstreamerror', 'service unavailable', 'overloaded'):
+        return '模型服务暂时不可用，请稍后重试。'
+    if contains('timeout', 'timed out', '超时'):
+        return '请求超时，请稍后重试。'
+    if code in {'network', 'transport'} or contains('networkerror', 'connectionerror',
+                                                  'connection error', 'connection reset',
+                                                  '连接失败', '连接中断', '网络异常'):
+        return '网络连接失败，请检查网络后重试。'
+    if contains('responseincomplete', '响应不完整', '输出被截断'):
+        return '回复未完整生成，请重试或继续。'
+    # Keep useful local notices (e.g. a session save failure), but never echo
+    # provider payloads, traceback lines or identifiers into the conversation.
+    if (len(message) <= 60 and re.search(r'[\u4e00-\u9fff]', message)
+            and not re.search(r'[{}\[\]<>\r\n]|request[_ -]?id|traceback|error code', message, re.I)):
+        return message
+    return '请求失败，请稍后重试。'
+
+
+class TurnFailureCard(QFrame):
+    """Plain selectable error text, separate from the model's answer."""
+    changed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName('turnFailure')
+        rows = QVBoxLayout(self)
+        rows.setContentsMargins(0, 0, 0, 0)
+        rows.setSpacing(0)
+        self.details = QLabel(self)
+        self.details.setTextFormat(Qt.TextFormat.PlainText)
+        self.details.setWordWrap(True)
+        self.details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        rows.addWidget(self.details)
+        theme.style_widget(self,
+            'QFrame#turnFailure { background:transparent; border:0; }'
+            'QLabel { color:@ink; background:transparent; border:0; }')
+
+    def set_error(self, error):
+        self.details.setText(failure_text(error))
+        self.setAccessibleName(self.details.text())
+        self.show()
+        self.changed.emit()
 
 
 def span_text(seconds, *, precise=False):

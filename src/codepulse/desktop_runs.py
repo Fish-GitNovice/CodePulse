@@ -47,7 +47,7 @@ class SessionTurn(SessionHost, TurnRunner):
         for name in (*SESSION_FIELDS, "providers", "provider_index", "project_backend",
                      "agent_tools", "team_tools", "team_manager", "active_cwd",
                      "permission_mode", "plan_mode", "capability_mode", "max_iterations",
-                     "enabled_tools", "user_config_path", "mcp_trust_path"):
+                     "enabled_tools", "user_config_path", "mcp_trust_path", "model_scope"):
             if hasattr(window, name):
                 value = getattr(window, name)
                 setattr(self, name, value.copy() if isinstance(value, (list, dict, set)) else value)
@@ -282,6 +282,9 @@ class DesktopRuns:
         run = self.find(scope.project, scope.session_id) if scope is not None else None
         if run is None or not scope.accepts(run.controller.identity):
             return False
+        if isinstance(item, events.PreviewRequested):
+            item.reject('preview_session_inactive', '发起操作的会话当前未显示，请切回该会话后打开右侧预览。')
+            return True
         if isinstance(item, events.PromptGateDone) and run.gate is not None:
             if item.decision is None:
                 self._accept_background_prompt(run)
@@ -356,7 +359,7 @@ class DesktopRuns:
         for run in self.runs.values():
             run.runner.cancel()
             for item in run.pending:
-                if isinstance(item, events.PermissionNeeded):
+                if isinstance(item, (events.PermissionNeeded, events.PreviewRequested)):
                     item.reject()
 
     def close(self):

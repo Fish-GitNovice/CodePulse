@@ -1,0 +1,303 @@
+"""Mouse and first-frame regressions for the embedded workbench."""
+import pytest
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QWidget
+
+from test_desktop_redesign import app, window, settle
+from codepulse.desktop_workspace import WORKSPACE_SNAP_DISTANCE
+
+
+def drag_handle(splitter, distance):
+    handle = splitter.handle(1)
+    center = handle.rect().center()
+    QTest.mousePress(handle, Qt.MouseButton.LeftButton, pos=center)
+    QTest.mouseMove(handle, center + QPoint(distance, 0), delay=20)
+    QTest.mouseRelease(handle, Qt.MouseButton.LeftButton, pos=center + QPoint(distance, 0))
+
+
+def move_pointer(widget, global_point):
+    QTest.mouseMove(widget, widget.mapFromGlobal(global_point), delay=20)
+
+
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+@pytest.mark.parametrize('catch_up_in_one_move', [False, True])
+def test_drag_past_split_limit_snaps_full_and_reverse_restores_limit(window, mode, catch_up_in_one_move):
+    window.apply_theme(mode)
+    window.resize(1600, 960)
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    settle(window)
+    splitter, edge = window.workspace_splitter, workspace.divider
+    maximum = splitter.maximum_workspace_width()
+    start = edge.rect().center()
+    origin = edge.mapToGlobal(start)
+    limit_delta = splitter.getRange(1)[0] - splitter.sizes()[0]
+    QTest.mousePress(edge, Qt.MouseButton.LeftButton, pos=start)
+    # Ordinary movement first reaches the usable split limit without snapping.
+    near = origin + QPoint(limit_delta - WORKSPACE_SNAP_DISTANCE + 5, 0)
+    move_pointer(edge, near)
+    settle(window)
+    assert not workspace.expanded
+    assert splitter.sizes()[1] == maximum
+    snapped = origin + QPoint(limit_delta - WORKSPACE_SNAP_DISTANCE - 5, 0)
+    move_pointer(edge, snapped)
+    settle(window)
+    assert workspace.expanded
+    assert splitter.sizes() == [0, splitter.width()]
+    assert window.workspace_column.isHidden()
+    assert splitter.preferred_width == maximum
+    assert QWidget.mouseGrabber() is edge
+    # Small reverse movements must not cause oscillation at the snap boundary.
+    move_pointer(edge, snapped + QPoint(WORKSPACE_SNAP_DISTANCE - 5, 0))
+    settle(window)
+    assert workspace.expanded
+    # After continuing farther left in full mode, a short reverse drag still
+    # restores the split; it need not retrace the entire overshoot.
+    snapped -= QPoint(120, 0)
+    move_pointer(edge, snapped)
+    settle(window)
+    assert workspace.expanded
+    restored = snapped + QPoint(WORKSPACE_SNAP_DISTANCE + 5, 0)
+    move_pointer(edge, restored)
+    settle(window)
+    assert not workspace.expanded
+    assert window.workspace_column.isVisible()
+    assert splitter.sizes()[1] == maximum
+    # Keep holding: the edge waits at the split limit while the pointer is
+    # still to its left, including a brief reversal inside that gap.
+    boundary = edge.mapToGlobal(start)
+    assert restored.x() + 90 < boundary.x()
+    catch_up_points = (() if catch_up_in_one_move else
+                       (restored + QPoint(90, 0), restored + QPoint(40, 0),
+                        boundary - QPoint(1, 0), boundary))
+    for point in catch_up_points:
+        move_pointer(edge, point)
+        settle(window)
+        assert not workspace.expanded
+        assert splitter.sizes()[1] == maximum
+        assert QWidget.mouseGrabber() is edge
+        assert splitter.preferred_width == maximum
+    # After catching up, movement resumes at the actual edge, without an
+    # offset between the pointer and its original place in the drag grip.
+    released = boundary + QPoint(90, 0)
+    move_pointer(edge, released)
+    settle(window)
+    assert splitter.sizes()[1] == maximum - 90
+    assert edge.mapToGlobal(start).x() == released.x()
+    # The same held drag can still cross back into full mode normally.
+    move_pointer(edge, boundary - QPoint(WORKSPACE_SNAP_DISTANCE + 5, 0))
+    settle(window)
+    assert workspace.expanded
+    QTest.mouseRelease(edge, Qt.MouseButton.LeftButton, pos=edge.mapFromGlobal(released))
+    assert QWidget.mouseGrabber() is not edge
+
+
+def test_native_handle_hands_drag_to_fullscreen_edge_then_new_drag_restores(window):
+    window.resize(1600, 960)
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    settle(window)
+    splitter, edge = window.workspace_splitter, workspace.divider
+    maximum = splitter.maximum_workspace_width()
+    handle = splitter.handle(1)
+    point = handle.rect().center()
+    origin = handle.mapToGlobal(point)
+    distance = splitter.getRange(1)[0] - splitter.sizes()[0] - WORKSPACE_SNAP_DISTANCE - 5
+    QTest.mousePress(handle, Qt.MouseButton.LeftButton, pos=point)
+    move_pointer(edge, origin + QPoint(distance, 0))
+    settle(window)
+    assert workspace.expanded
+    assert not handle.isVisible()
+    assert edge.isVisible()
+    assert QWidget.mouseGrabber() is edge
+    QTest.mouseRelease(edge, Qt.MouseButton.LeftButton,
+                       pos=edge.mapFromGlobal(origin + QPoint(distance, 0)))
+    assert QWidget.mouseGrabber() is not edge
+    assert window._settings.value('workspace/width', type=int) == maximum
+    # The full-width surface still has a working mouse target after release.
+    point = edge.rect().center()
+    origin = edge.mapToGlobal(point)
+    QTest.mousePress(edge, Qt.MouseButton.LeftButton, pos=point)
+    restored = origin + QPoint(WORKSPACE_SNAP_DISTANCE + 5, 0)
+    move_pointer(edge, restored)
+    QTest.mouseRelease(edge, Qt.MouseButton.LeftButton, pos=edge.mapFromGlobal(restored))
+    settle(window)
+    assert not workspace.expanded
+    assert splitter.sizes()[1] == maximum
+    # Releasing before the pointer has caught up must not constrain a new
+    # drag that starts on the restored edge.
+    point = edge.rect().center()
+    origin = edge.mapToGlobal(point)
+    QTest.mousePress(edge, Qt.MouseButton.LeftButton, pos=point)
+    move_pointer(edge, origin + QPoint(80, 0))
+    QTest.mouseRelease(edge, Qt.MouseButton.LeftButton, pos=edge.mapFromGlobal(origin + QPoint(80, 0)))
+    settle(window)
+    assert splitter.sizes()[1] == maximum - 80
+    workspace.set_open(False)
+    workspace.set_open(True)
+    settle(window)
+    assert splitter.sizes()[1] == maximum - 80
+
+
+@pytest.mark.parametrize('waiting_for_edge', [False, True])
+def test_closing_panel_during_a_drag_releases_the_mouse(window, waiting_for_edge):
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    settle(window)
+    edge = workspace.divider
+    if waiting_for_edge:
+        workspace.toggle_expanded()
+        settle(window)
+    point = edge.rect().center()
+    origin = edge.mapToGlobal(point)
+    QTest.mousePress(edge, Qt.MouseButton.LeftButton, pos=point)
+    if waiting_for_edge:
+        move_pointer(edge, origin + QPoint(WORKSPACE_SNAP_DISTANCE + 5, 0))
+        settle(window)
+        assert not workspace.expanded
+        assert edge._awaiting_rejoin
+    assert QWidget.mouseGrabber() is edge
+    workspace.set_open(False)
+    settle(window)
+    assert QWidget.mouseGrabber() is not edge
+    assert edge._drag_x is None
+    assert not edge._awaiting_rejoin
+    # Balance the synthetic button press after the hidden widget lost its grab.
+    QTest.mouseRelease(window, Qt.MouseButton.LeftButton)
+
+
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+def test_splitter_drag_can_enlarge_and_shrink_the_workbench(window, mode):
+    window.apply_theme(mode)
+    window.resize(1600, 960)
+    window.file_workspace.set_open(True)
+    settle(window)
+    splitter = window.workspace_splitter
+    initial = splitter.sizes()[1]
+    drag_handle(splitter, -120)
+    settle(window)
+    assert splitter.sizes()[1] >= initial + 100
+    larger = splitter.sizes()[1]
+    drag_handle(splitter, 180)
+    settle(window)
+    assert splitter.sizes()[1] <= larger - 150
+    preferred = splitter.sizes()[1]
+    assert splitter.preferred_width == preferred
+    assert window._settings.value('workspace/width', type=int) == preferred
+    workspace = window.file_workspace
+    for opened in (False, True):
+        workspace.set_open(opened)
+        settle(window)
+    workspace.expand_button.click()
+    settle(window)
+    assert workspace.expanded
+    assert splitter.sizes()[0] == 0
+    workspace.expand_button.click()
+    settle(window)
+    assert not workspace.expanded
+    assert splitter.sizes()[1] == preferred
+
+
+def test_temporary_window_clamp_keeps_the_dragged_width(window):
+    window.resize(1920, 960)
+    window.file_workspace.set_open(True)
+    settle(window)
+    splitter = window.workspace_splitter
+    drag_handle(splitter, -220)
+    settle(window)
+    preferred = splitter.sizes()[1]
+    assert preferred > 720
+    window.resize(940, 960)
+    settle(window)
+    assert splitter.sizes()[0] >= 450
+    assert splitter.preferred_width == preferred
+    window.resize(1920, 960)
+    settle(window)
+    assert splitter.sizes()[1] == preferred
+
+
+def test_workspace_header_clicks_do_not_leave_a_focus_background(window):
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    settle(window)
+    for action in (workspace.expand_button, workspace.close_panel):
+        assert action.focusPolicy() == Qt.FocusPolicy.TabFocus
+    QTest.mouseClick(workspace.expand_button, Qt.MouseButton.LeftButton)
+    QTest.mouseMove(workspace.header, QPoint(2, 2))
+    settle(window)
+    assert not workspace.expand_button.hasFocus()
+    # Both controls paint the same neutral background when the pointer leaves.
+    expand = workspace.expand_button.grab().toImage()
+    close = workspace.close_panel.grab().toImage()
+    assert expand.pixelColor(3, 13) == close.pixelColor(3, 13)
+
+
+def test_loading_indicator_does_not_resize_the_browser_viewport(window):
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.open_in_browser()
+    browser = workspace.browser_page
+    # A widget placeholder tests Qt layout changes without relying on network.
+    viewport = QWidget()
+    browser.pages.addWidget(viewport)
+    browser.pages.setCurrentWidget(viewport)
+    settle(window)
+    geometry = viewport.geometry()
+    for loading in (True, False, True, False):
+        if loading:
+            browser._load_started()
+        else:
+            browser.progress.hide()
+        settle(window)
+        assert viewport.geometry() == geometry
+        assert browser.progress.width() == browser.pages.width()
+
+
+@pytest.fixture
+def prewarmed(app):
+    from codepulse.desktop_workspace_browser import discard_prewarmed_view, prewarm_web_engine
+    prewarm_web_engine()
+    yield
+    discard_prewarmed_view()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def test_startup_browser_is_parented_before_the_first_panel_open(prewarmed, window):
+    from codepulse import desktop_workspace_browser
+    browser = window.file_workspace.browser_page
+    assert browser.view is not None
+    assert desktop_workspace_browser._prewarmed is None
+    view = browser.view
+    assert view.window() is window
+    assert browser.pages.currentWidget() is browser.empty
+    assert window.file_workspace.isHidden()
+    class SurfaceTrace(QObject):
+        def __init__(self):
+            super().__init__(window)
+            self.recreations = []
+
+        def eventFilter(self, watched, event):
+            if event.type() in (QEvent.Type.WinIdChange, QEvent.Type.Hide):
+                self.recreations.append(event.type())
+            return False
+
+    trace = SurfaceTrace()
+    window.installEventFilter(trace)
+    original_id = window.internalWinId()
+    window.file_workspace.set_open(True)
+    window.file_workspace.open_in_browser()
+    settle(window)
+    assert browser.view is view
+    assert browser.pages.currentWidget() is browser.empty
+    page = window.project / 'first-navigation.html'
+    page.write_text('<title>First navigation</title><h1>Ready</h1>', encoding='utf-8')
+    browser.open_path(page)
+    for _ in range(240):
+        QTest.qWait(50)
+        if view.title() == 'First navigation' and not browser._loading:
+            break
+    assert view.title() == 'First navigation'
+    assert not browser._loading
+    assert not trace.recreations
+    assert window.internalWinId() == original_id

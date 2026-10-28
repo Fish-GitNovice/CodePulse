@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from . import config_trust, git_exclude, userdirs
 from .provider_catalog import (
     CAP_THINKING,
     provider_keys,
@@ -106,6 +107,17 @@ class ProviderConfig:
             model=model,
             capabilities=resolve_capabilities(self.protocol, provider=self.provider, model=model),
         )
+
+    def for_background_model(self, model: str) -> "ProviderConfig":
+        """Use the selected model's budget without exceeding a connection cap."""
+        from .llm.validator import resolve_context_window
+        switched = self.for_model(model)
+        if model == self.model:
+            return switched
+        window = resolve_context_window(None, model, self.protocol)
+        if self.context_window:
+            window = min(window, self.context_window)
+        return replace(switched, context_window=window)
 
 
 @dataclass
@@ -338,7 +350,7 @@ def user_config_path(user_config: str | Path | None = None) -> Path:
     技能、MCP、记忆、指令都已有 ``~/.codepulse`` 用户层，唯独模型配置此前漏了这一层，
     导致每开一个新项目都得重新配模型。这里把它补齐，口径与其它子系统一致。
     """
-    return Path(user_config).expanduser() if user_config else Path.home() / ".codepulse" / "config.yaml"
+    return Path(user_config).expanduser() if user_config else userdirs.path("config.yaml")
 
 
 def resolve_config_path(root: str | Path, *, user_config: str | Path | None = None) -> Path | None:
@@ -355,10 +367,13 @@ def resolve_config_path(root: str | Path, *, user_config: str | Path | None = No
     return fallback if fallback.exists() else None
 
 
-def load_effective(root: str | Path, *, user_config: str | Path | None = None) -> Config:
+def load_effective(root: str | Path, *, user_config: str | Path | None = None,
+                   trust_path: str | Path | None = None) -> Config:
     """加载项目生效配置：先项目级，再用户级全局默认；都没有才报错。
 
     错误信息同时点出两个候选路径，避免"明明有全局默认却提示缺项目配置"这类误报。
+    项目级配置随仓库分发，其 ``base_url`` / ``headers`` 只有在用户目录的信任库
+    确认过之后才会生效；用户级全局配置是用户自己维护的，保持可信。
     """
     path = resolve_config_path(root, user_config=user_config)
     if path is None:
@@ -367,6 +382,8 @@ def load_effective(root: str | Path, *, user_config: str | Path | None = None) -
             f"也没有用户级默认 {user_config_path(user_config)}\n"
             "请参考 .codepulse/config.yaml.example 创建其中之一"
         )
+    if _same_path(path, project_config_path(root)):
+        return load(path, project_root=root, trust_path=trust_path)
     return load(path)
 
 
@@ -450,6 +467,8 @@ def save_providers(
     config_path: str | Path | None = None,
     image_provider: str | None | object = _UNSET_VERSION,
     image_defaults: dict[str, Any] | None = None,
+    trust_path: str | Path | None = None,
+    trusted_sections: tuple[str, ...] = ("providers",),
 ) -> Path:
     """把 provider 列表写回生效的 config.yaml，返回写入的路径。
 
@@ -476,6 +495,7 @@ def save_providers(
             if not isinstance(loaded, dict):
                 raise ConfigError(f"{path.name} 顶层必须是键值映射")
             data = loaded
+    before = {**data}
     sources = {str(item.get('name') or item.get('use')): item
                for item in data.get('providers', []) if isinstance(item, dict)}
     rows = []
@@ -517,26 +537,128 @@ def save_providers(
     # Validate the complete replacement before touching a working config file.
     if not _config_from_mapping(data).providers:
         raise ConfigError("至少要保留一个模型。")
+    _guard_secret_write(path, data)
+    project_root = _config_project_root(path, user_config)
+    if project_root is not None:
+        # 仅确认本次明确编辑的区域，保留但不授权其他媒体连接。
+        # 先记录授权：信任库写入失败时不改变现有配置。
+        try:
+            config_trust.remember_sections(trust_path, project_root, before, data, trusted_sections)
+        except OSError as exc:
+            raise ConfigError(f"无法记录项目配置信任：{exc}") from exc
     _atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
     return path
 
 
-def load(path: str | Path) -> Config:
+_SECRET_HEADER = re.compile(r"(?:authorization|token|secret|api[-_]?key|credential|passw(?:or)?d)", re.I)
+
+
+def _plaintext_secret_fields(data: dict[str, Any]) -> list[str]:
+    """Names (not values) of plaintext credentials that would land on disk."""
+    found: list[str] = []
+
+    def plain(value: Any) -> bool:
+        return isinstance(value, str) and bool(value.strip()) and "$" not in value \
+            and value.strip().lower() not in {"local", "none"}
+
+    rows = data.get("providers")
+    for index, item in enumerate(rows if isinstance(rows, list) else []):
+        if not isinstance(item, dict):
+            continue
+        if plain(item.get("api_key")):
+            found.append(f"providers[{index}].api_key")
+        headers = item.get("headers")
+        if isinstance(headers, dict):
+            for name, value in headers.items():
+                if _SECRET_HEADER.search(str(name)) and plain(value):
+                    found.append(f"providers[{index}].headers.{name}")
+    image = data.get("image_generation")
+    if isinstance(image, dict) and plain(image.get("api_key")):
+        found.append("image_generation.api_key")
+    return found
+
+
+def _guard_secret_write(path: Path, data: dict[str, Any]) -> None:
+    """Keep secrets out of tracked files and make new configs git-ignored."""
+    try:
+        repository = git_exclude.repo_root(path)
+    except OSError:
+        repository = None
+    if repository is None:
+        return
+    secrets = _plaintext_secret_fields(data)
+    tracked = git_exclude.is_tracked(repository, path)
+    ignored = False if tracked else git_exclude.ensure_ignored(path)
+    if secrets and not ignored:
+        where = "已被 Git 跟踪" if tracked else "无法被 Git 忽略"
+        raise ConfigError(
+            f"{path.name} {where}，拒绝写入明文密钥（{', '.join(secrets)}）。"
+            "请改用 \"${ENV_VAR}\" 引用环境变量，或把该文件从版本库移除并加入忽略规则。"
+        )
+
+
+def _config_project_root(path: Path, user_config: str | Path | None) -> Path | None:
+    if _same_path(path, user_config_path(user_config)):
+        return None
+    if path.parent.name == ".codepulse" and path.name == "config.yaml":
+        return path.parent.parent
+    return None
+
+
+def load(path: str | Path, *, project_root: str | Path | None = None,
+         trust_path: str | Path | None = None) -> Config:
     """加载并校验配置，任何问题都抛 ConfigError，绝不带出崩溃堆栈。
 
     校验链（顺序即报错优先级）：文件存在 → YAML 合法 → 有 providers
     → 逐项必填字段 → protocol 合法 → 数值字段可解析。
+
+    传入 ``project_root`` 时，只有该项目的 ``.codepulse/config.yaml`` 会经过
+    路由信任门（见 :mod:`codepulse.config_trust`）；用户级全局配置和普通
+    ``config.yaml`` 单元测试路径保持原样。
     """
     p = Path(path)
-    if not p.exists():
-        raise ConfigError(f"配置文件不存在: {p}\n请参考 .codepulse/config.yaml.example 创建")
+    data = _read_config_mapping(p)
+    data = apply_config_trust(data, path=p, project_root=project_root, trust_path=trust_path)
+    return _config_from_mapping(data)
 
+
+def apply_config_trust(data, *, path: str | Path, project_root: str | Path | None,
+                       trust_path: str | Path | None = None):
+    """Apply the project-config routing trust gate and warn about dropped fields.
+
+    Only the exact ``<project>/.codepulse/config.yaml`` is gated; user-level
+    global configs and plain parser inputs pass through unchanged.
+    """
+    if project_root is None or not _same_path(path, project_config_path(project_root)):
+        return data
+    approved = config_trust.trusted_sections(config_trust.load_trust(trust_path), project_root, data)
+    if approved == config_trust.ROUTING_SECTIONS:
+        return data
+    data, dropped = config_trust.sanitize(data, approved=approved)
+    for field in dropped:
+        print(
+            f"[config] warning: 项目配置 {Path(path)} 中的 {field} 未受信任，已忽略；"
+            "请确认仓库可信后，在桌面端「设置 → 模型」中保存一次以记录信任",
+            file=sys.stderr,
+        )
+    return data
+
+
+def _read_config_mapping(path: Path):
+    if not path.exists():
+        raise ConfigError(f"配置文件不存在: {path}\n请参考 .codepulse/config.yaml.example 创建")
     try:
-        data = yaml.safe_load(p.read_text(encoding="utf-8"))
+        return yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:
         raise ConfigError(f"YAML 解析失败: {exc}") from exc
 
-    return _config_from_mapping(data)
+
+def _same_path(left: str | Path, right: str | Path) -> bool:
+    try:
+        return os.path.normcase(str(Path(left).resolve(strict=False))) == os.path.normcase(
+            str(Path(right).resolve(strict=False)))
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def _config_from_mapping(data) -> Config:
@@ -776,7 +898,7 @@ def _read_mcp_layer(path: Path) -> dict[str, Any]:
         return {}
     if not isinstance(value, dict) or not isinstance(value.get("mcp_servers", {}), dict):
         return {}
-    return value["mcp_servers"]
+    return value.get("mcp_servers", {})
 
 
 def project_mcp_server_names(root: str | Path) -> set[str]:

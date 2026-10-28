@@ -164,6 +164,47 @@ def test_user_message_right_edge_tracks_input_card_at_responsive_sizes(
     assert_body_fits(model)
 
 
+@pytest.mark.parametrize("window_width", [940, 1280, 1920])
+@pytest.mark.parametrize("scrollbar_width", [10, 32])
+def test_messages_track_input_edges_through_workspace_toggles_and_resizes(
+    window, qapp, window_width, scrollbar_width
+):
+    window.resize(window_width, 900)
+    assert window._apply_settings(
+        replace(window.preferences, scrollbar_width=scrollbar_width),
+        changed_fields={"scrollbar_width"},
+    )
+    user = window._start_message("user", "请检查右侧面板开关后的对齐。")
+    model = window._start_message("assistant", "对话与输入框需要保持同一条边界。\n\n" * 30)
+
+    def assert_aligned():
+        settle(qapp)
+        card_left = window.composer.mapTo(window, QPoint()).x()
+        card_right = right_edge(window.composer, window)
+        assert abs(model.column.mapTo(window, QPoint()).x() - card_left) <= 2
+        assert abs(right_edge(model.column, window) - card_right) <= 2
+        assert abs(right_edge(user.user_bubble, window) - card_right) <= 2
+        bar_left = window.transcript.verticalScrollBar().mapTo(window, QPoint()).x()
+        assert bar_left - card_right >= window.transcript.SCROLL_GAP
+        assert_body_fits(model)
+
+    assert_aligned()
+    for _ in range(2):
+        window.file_workspace.set_open(True)
+        assert_aligned()
+        splitter = window.workspace_splitter
+        for fraction in (.42, .62):
+            splitter.moveSplitter(round(splitter.width() * fraction), 1)
+            assert_aligned()
+        window.file_workspace.set_open(False)
+        assert_aligned()
+
+    window.file_workspace.set_open(True)
+    for width in (940, 1920, window_width):
+        window.resize(width, 900)
+        assert_aligned()
+
+
 @pytest.mark.parametrize("role", ["user", "assistant"])
 def test_streamed_content_grows_then_wraps_without_exceeding_chat_width(window, qapp, role):
     message = window._start_message(role, "你好")
@@ -378,7 +419,7 @@ def test_heading_spacing_scales_with_font_and_keeps_code_header(window, qapp, ap
             assert block.blockFormat().lineHeight() > font.pixelSize()
             assert block.blockFormat().bottomMargin() > 0
         if block.text() == "x = 1":
-            assert block.blockFormat().topMargin() >= 30
+            assert block.blockFormat().topMargin() == 12
         block = block.next()
     assert heading_sizes[0] > heading_sizes[1] > 24
     assert_body_fits(row)

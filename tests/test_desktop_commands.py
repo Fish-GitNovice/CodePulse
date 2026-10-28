@@ -59,7 +59,7 @@ def window(qapp, monkeypatch, tmp_path):
 def run(window, text):
     """Run one command on this thread and apply its queued intents."""
     desktop_commands.run_command(text, window.command_registry, window.command_ui)
-    window._drain()
+    assert wait_until(window, lambda: window.messages.empty())
 
 
 def transcript(window):
@@ -774,8 +774,9 @@ def test_turn_records_mcp_status_and_tool_count(tmp_path, monkeypatch):
     assert status["weather"].startswith("已连接")
     assert "连接失败" in status["fetch"]
     # The fake connector does not register tools; the real DesktopMCP does
-    # (covered by tests/test_desktop_mcp.py), so the count is the builtin set.
-    assert worker.tool_count == len(new_default_registry(tmp_path).definitions())
+    # (covered by tests/test_desktop_mcp.py), so the count is the builtin set
+    # plus the OpenPreview tool that TurnRunner registers for the desktop.
+    assert worker.tool_count == len(new_default_registry(tmp_path).definitions()) + 1
 
 
 # ── Markdown 渲染 ─────────────────────────────────────────────

@@ -19,18 +19,13 @@ import sys
 from pathlib import Path
 
 from ..hook.executor import _spawn_protected
+from ..git_safety import inspection_environment
 
 GIT_TIMEOUT = 60.0
 
 
 def _git_env() -> dict[str, str]:
-    env = dict(os.environ)
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    env["GIT_ASKPASS"] = ""
-    # 让输出稳定可解析：禁用分页与颜色。
-    env["GIT_PAGER"] = "cat"
-    env["GIT_CONFIG_PARAMETERS"] = env.get("GIT_CONFIG_PARAMETERS", "")
-    return env
+    return inspection_environment()
 
 
 async def run_git(work_dir: str | Path, *args: str) -> str:

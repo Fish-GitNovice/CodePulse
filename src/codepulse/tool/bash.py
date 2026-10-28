@@ -14,13 +14,12 @@
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import locale
 import math
 import os
-import signal
-import subprocess
+import re
+import xml.etree.ElementTree as ET
 from typing import Any
 
 from .base import (
@@ -32,8 +31,11 @@ from .base import (
     truncate,
 )
 from .ctx import cwd_from_ctx
-from ..hook.executor import _spawn_protected
-from ..shell_runtime import SHELL_NAMES, native_shell, shell_argv
+from ..process_runtime import run_process
+from ..shell_runtime import SHELL_NAMES, native_shell, shell_argv, validate_run_options
+from ..git_safety import inspection_environment
+from ..permission.commands import command_kind
+from ..permission.sandbox import PathSandbox
 
 OUTPUT_LIMIT = 30000
 # 外层护栏相对内层上限的余量（秒）。
@@ -53,7 +55,7 @@ def _env_timeout() -> float | None:
     return value if value > 0 else None
 
 
-def _decode(buffer: bytearray) -> str:
+def _decode(buffer: bytes) -> str:
     # Python subprocess 常见为 UTF-8，cmd 内置命令可能使用 OEM 编码。
     raw = bytes(buffer)
     try:
@@ -62,12 +64,36 @@ def _decode(buffer: bytearray) -> str:
         return raw.decode("oem" if os.name == "nt" else locale.getpreferredencoding(False), errors="replace")
 
 
+def _shell_output(raw: bytes, shell: str) -> str:
+    text = _decode(raw)
+    # Windows PowerShell sends encoded-command errors as CLIXML despite text
+    # output mode. Preserve diagnostics but omit progress serialization noise.
+    marker = '#< CLIXML'
+    if shell not in {'powershell', 'pwsh'} or marker not in text:
+        return text
+    prefix, xml = text.split(marker, 1)
+    if '<!DOCTYPE' in xml.upper() or '<!ENTITY' in xml.upper():
+        return text
+    try:
+        root = ET.fromstring(xml.strip())
+    except ET.ParseError:
+        return text  # Truncated or mixed output must remain inspectable.
+    lines = []
+    for node in root:
+        if node.tag.rsplit('}', 1)[-1] == 'S' and node.attrib.get('S', '').lower() != 'progress':
+            lines.append(re.sub(r'_x([0-9A-Fa-f]{4})_', lambda match: chr(int(match[1], 16)), node.text or ''))
+    return prefix + ''.join(lines) if lines else text
+
+
 class Bash(BaseTool):
     name = "run"
     description = (
         "由 Agent 在当前工作目录直接执行命令，无需用户复制到终端。"
         "默认 Windows 使用 cmd，其他系统使用 sh；可用 shell 参数选择 powershell、pwsh、cmd、sh 或 bash（须已安装）。"
         "PowerShell 脚本直接填写 command 并设置 shell=powershell，无需再嵌套 powershell -Command 或手动转义外层引号。"
+        "每次调用是独立进程；用 env 对象传入临时环境变量，避免 set/export 的引号与跨调用问题。"
+        "默认仅退出码 0 成功；查询工具以 1 表示无匹配时，可显式设置 expected_exit_codes=[0,1]，真实退出码仍返回。"
+        "后台服务需重定向输出到日志，并另行检查进程、端口或健康接口；启动命令退出不等于服务已就绪。"
         f"默认最长 {int(DEFAULT_BASH_TIMEOUT)} 秒，可用 timeout 参数申请更长时间（上限 {int(MAX_BASH_TIMEOUT)} 秒）；"
         "返回 stdout、stderr、exit_code。构建 / 测试 / 安装这类长命令请一次写完并显式给出 timeout，"
         "不要为了绕开超时把同一条命令拆成多次执行。"
@@ -82,6 +108,15 @@ class Bash(BaseTool):
     # The executor accepts numeric seconds as well as the legacy string form.
     parameters['properties']['timeout']['type'] = ['string', 'number']
     parameters['properties']['shell']['enum'] = list(SHELL_NAMES)
+    parameters['properties']['env'] = {
+        'type': 'object', 'additionalProperties': {'type': 'string'},
+        'description': '仅本次命令使用的环境变量，覆盖继承值；不会修改应用或系统环境',
+    }
+    parameters['properties']['expected_exit_codes'] = {
+        'type': 'array', 'items': {'type': 'integer', 'minimum': -2147483648, 'maximum': 4294967295},
+        'minItems': 1, 'maxItems': 32,
+        'description': '明确可接受的退出码，默认 [0]；仅在已知查询命令的退出约定时调整',
+    }
     requires_permission = True
 
     # 单条命令的默认预算与硬上限（秒）；实例可用构造参数或环境变量覆盖。
@@ -123,8 +158,8 @@ class Bash(BaseTool):
         return min(value, self.max_timeout)
 
     async def _execute(self, args: dict[str, Any]) -> Result:
+        validate_run_options(args)
         limit = self._limit(args.get("timeout"))
-        options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
         # ctx cwd（Worktree 副本）优先：命令在哪个目录里跑是显式声明的，不依赖进程 cwd。
         work_dir = cwd_from_ctx() or str(self.cwd)
         shell = args.get("shell") or native_shell()
@@ -132,82 +167,41 @@ class Bash(BaseTool):
             shell, argv = shell_argv(args["command"], shell)
         except FileNotFoundError as exc:
             return Result(json.dumps({"error": str(exc), "shell": shell, "cwd": work_dir}, ensure_ascii=False), True, "shell_unavailable")
-        # _spawn_protected：超时/取消落在进程创建窗口内时同样回收进程树，
-        # 否则下方针对 proc 的清理逻辑根本拿不到句柄。
-        process_options = dict(cwd=work_dir, stdin=asyncio.subprocess.DEVNULL,
-                               stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **options)
-        # cmd needs CPython's shell command-line construction. Passing /c source
-        # as an argv element applies CRT escaping and corrupts nested quotes.
-        spawn = (asyncio.create_subprocess_shell(args["command"], executable=argv[0], **process_options)
-                 if shell == "cmd" else asyncio.create_subprocess_exec(*argv, **process_options))
+        child_env = None
+        if not args.get('env') and command_kind(args['command'], PathSandbox(work_dir)) == 'read_only':
+            child_env = inspection_environment()
+        if args.get('env'):
+            child_env = os.environ.copy()
+            if os.name == 'nt':
+                overridden = {key.upper() for key in args['env']}
+                child_env = {key: value for key, value in child_env.items() if key.upper() not in overridden}
+            child_env.update(args['env'])
         try:
-            proc = await _spawn_protected(spawn)
+            captured = await run_process(
+                command=args['command'] if shell == 'cmd' else None,
+                argv=argv if shell != 'cmd' else None, executable=argv[0] if shell == 'cmd' else None,
+                cwd=work_dir, env=child_env, timeout=limit, output_limit=OUTPUT_LIMIT,
+            )
         except OSError as exc:
             return Result(json.dumps({"error": f"无法启动命令进程：{exc}", "shell": shell, "cwd": work_dir}, ensure_ascii=False), True, "shell_start_error")
-
-        # 缓冲区与截断标记放在协程外：超时会取消 capture，已读到的部分尽量留下，
-        # 让"测试跑到一半超时"也能带回失败输出（Windows 管道下为尽力而为）。
-        out_buffer, err_buffer = bytearray(), bytearray()
-        clipped = {"out": False, "err": False}
-
-        async def capture(stream, sink: bytearray, key: str) -> None:
-            while data := await stream.read(8192):
-                available = max(0, OUTPUT_LIMIT - len(sink))
-                sink.extend(data[:available])
-                clipped[key] = clipped[key] or len(data) > available
-
-        stdout_task = asyncio.create_task(capture(proc.stdout, out_buffer, "out"))
-        stderr_task = asyncio.create_task(capture(proc.stderr, err_buffer, "err"))
-
-        async def finish() -> int:
-            await asyncio.gather(stdout_task, stderr_task)
-            return await proc.wait()
-
-        timed_out = False
-        try:
-            exit_code = await asyncio.wait_for(finish(), limit)
-        except TimeoutError:
-            timed_out = True
-            await self._terminate(proc, stdout_task, stderr_task)
-            exit_code = proc.returncode if proc.returncode is not None else -1
-        except asyncio.CancelledError:
-            # 上层取消（用户中断 / Registry 兜底超时）同样必须终止 shell 及其子进程。
-            await self._terminate(proc, stdout_task, stderr_task)
-            raise
-
+        exit_code = captured.exit_code if captured.exit_code is not None else -1
         # 总输出上限分配给两个流，字段仍是完整的 JSON 结构。
-        stdout = truncate(_decode(out_buffer) + ("\n[truncated]" if clipped["out"] else ""), OUTPUT_LIMIT // 2)
-        stderr = truncate(_decode(err_buffer) + ("\n[truncated]" if clipped["err"] else ""), OUTPUT_LIMIT // 2)
-        if timed_out:
+        out_text, err_text = _shell_output(captured.stdout, shell), _shell_output(captured.stderr, shell)
+        stdout = truncate(out_text + ("\n[truncated]" if captured.stdout_truncated else ""), OUTPUT_LIMIT // 2)
+        stderr = truncate(err_text + ("\n[truncated]" if captured.stderr_truncated else ""), OUTPUT_LIMIT // 2)
+        metadata = {'output_complete': captured.output_complete,
+                    'output_truncated': captured.stdout_truncated or captured.stderr_truncated
+                    or len(out_text) > OUTPUT_LIMIT // 2 or len(err_text) > OUTPUT_LIMIT // 2}
+        if not captured.output_complete:
+            metadata['output_note'] = '命令进程已结束或已停止等待，输出管道未完整关闭。后台任务请重定向日志并单独验证就绪状态；不要仅因此重跑启动命令。'
+        if captured.timed_out:
             payload = {"stdout": stdout, "stderr": stderr, "exit_code": exit_code, "shell": shell, "cwd": work_dir,
-                       "timed_out": True, "timeout_seconds": limit}
-            return Result(
-                json.dumps(payload, ensure_ascii=False)
-                + f"\n命令超过 {limit:g} 秒未结束，已终止；需要更长时间请用 timeout 参数申请（上限 {int(self.max_timeout)} 秒）。",
-                True,
-                "timeout",
-            )
-        payload = {"stdout": stdout, "stderr": stderr, "exit_code": exit_code, "shell": shell, "cwd": work_dir}
-        return Result(json.dumps(payload, ensure_ascii=False), exit_code != 0, "ok" if exit_code == 0 else "nonzero_exit")
-
-    async def _terminate(self, proc, stdout_task: asyncio.Task, stderr_task: asyncio.Task) -> None:
-        """终止 shell 及其子进程，而非只停止等待。"""
-        if os.name == "nt":
-            killer = await asyncio.create_subprocess_exec(
-                "taskkill", "/PID", str(proc.pid), "/T", "/F",
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            await killer.wait()
-        else:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        if proc.returncode is None:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-        await proc.wait()
-        await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+                       **metadata, "timed_out": True, "timeout_seconds": limit,
+                       'cleanup_complete': captured.cleanup_complete}
+            cleanup = '已终止' if captured.cleanup_complete else '清理尚未确认完成，请核对进程状态'
+            payload['error'] = f"命令超过 {limit:g} 秒未结束，{cleanup}；需要更长时间请用 timeout 参数申请（上限 {int(self.max_timeout)} 秒）。"
+            return Result(json.dumps(payload, ensure_ascii=False), True, 'timeout')
+        accepted = exit_code in args.get('expected_exit_codes', [0])
+        payload = {"stdout": stdout, "stderr": stderr, "exit_code": exit_code, "shell": shell, "cwd": work_dir,
+                   **metadata, 'exit_code_accepted': accepted}
+        return Result(json.dumps(payload, ensure_ascii=False), not accepted, "ok" if accepted else "nonzero_exit")

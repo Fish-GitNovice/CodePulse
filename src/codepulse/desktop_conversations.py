@@ -44,8 +44,6 @@ from .sessions import delete_session, export_session, get_session_file_path, lis
 from .tool import Result
 
 SESSION_PROJECT_ROLE = Qt.ItemDataRole.UserRole + 1
-# 侧栏「最近」区最多平铺的会话数：再多就得滚动，空间树给正题让位。
-RECENT_LIMIT = 15
 # What one synchronous open may cost the GUI thread, in two measured terms.
 #
 # Opening a chat does two jobs: `load_session` parses the whole archive, and the
@@ -247,7 +245,7 @@ class DesktopConversationView:
                 from .agent import CANCELLED_NOTICE, ERROR_NOTICE
                 last = w.conversation.history[-1]
                 if last.turn_status == "failed" or last.content == ERROR_NOTICE:
-                    w._last_error = last.content or "请求失败"
+                    w._last_error = last.turn_error or "请求失败"
                 if last.turn_status == "cancelled" or last.content == CANCELLED_NOTICE:
                     w._stopped = True
             # Skill tools close over ActiveSkills; create a separate binding for
@@ -456,22 +454,42 @@ class DesktopConversationView:
         self._request_session_open(w.project, session_id, title=None, from_sidebar=False)
 
     def _drain(self):
+        # Yield to input/paint/cancellation even if the producer continuously
+        # fills the queue. The existing periodic timer resumes in-order work.
         w = self.window
-        w.transcript._stream_batch = True
-        while True:
+        transcript = w.transcript
+        transcript._stream_batch = True
+        try:
+            self._drain_batch(time.monotonic() + .008)
+        finally:
+            transcript._stream_batch = False
+            w.transcript._stream_batch = False
+
+    def _drain_batch(self, deadline):
+        w = self.window
+        for _ in range(256):
+            if time.monotonic() >= deadline:
+                return
             try:
                 runs = getattr(w, "session_runs", None)
                 item = runs.replay.popleft() if runs is not None and runs.replay else w.messages.get_nowait()
             except queue.Empty:
-                w.transcript._stream_batch = False
                 return
             if item.scope is not None and not item.scope.accepts(w.session_controller.identity):
                 if runs is not None and runs.route(item):
                     continue
                 if isinstance(item, events.PermissionNeeded):
                     item.reject()
+                elif isinstance(item, events.PreviewRequested):
+                    item.reject('preview_scope_changed')
                 continue
-            if isinstance(item, events.CommandOutput):
+            if isinstance(item, events.PreviewRequested):
+                if not item.future.done():
+                    try:
+                        w.file_workspace.open_preview(item)
+                    except Exception as exc:
+                        item.reject('preview_unavailable', f'无法打开右侧预览：{exc}')
+            elif isinstance(item, events.CommandOutput):
                 w._command_output(item.text, item.is_error)
             elif isinstance(item, events.CommandIntent) and item.action is events.Action.MODE:
                 w._apply_permission_mode(item.value)
@@ -763,8 +781,7 @@ class DesktopConversationView:
             # 末尾会调一次 `_refresh_sessions`）。那一刻窗口还没构造完，列表由紧随其后的
             # 那次调用填；这里不建"第二份列表"。
             return
-        all_entries = w._iter_recent_sessions()
-        entries = all_entries[:100]
+        entries = w._iter_recent_sessions()
         # 置顶压过"最近打开"：`_iter_recent_sessions` 是按访问时间排的，置顶要排在最前，
         # 否则「置顶」这个动作在界面上看不出任何变化。
         entries.sort(key=lambda pair: not navigation.is_pinned(pair[0].session_id, pair[1]))
@@ -813,11 +830,11 @@ class DesktopConversationView:
         # 标题上的计数（「空间 (6)」）由 `navigation.refresh` 一起更新——它数的是
         # 空间数量，不是这里的会话数。
         navigation.refresh(entries)
-        # 「最近」区：同一份排序的头部若干条，跨空间平铺。行组件与展开
-        # 空间后的会话子列表同款，签名没变就不动列表（避免每次刷新都重建）。
+        # 「最近」区：完整会话清单，跨空间平铺，由共享侧栏滚动查看。
+        # 行组件与空间子列表同款，签名没变就不动列表（避免每次刷新都重建）。
         recent = getattr(w, "recent_box", None)
         if recent is not None:
-            visible_recent = entries[:RECENT_LIMIT]
+            visible_recent = entries
             signature = tuple((session.session_id, str(project), navigation.title(session),
                                navigation.is_pinned(session.session_id, project))
                               for session, project in visible_recent)
@@ -848,8 +865,7 @@ class DesktopConversationView:
                 recent.reveal_extent = len(visible_recent) * ui_px(ConversationDelegate.COMPACT_ROW_HEIGHT) + 2
             # 标题计数在签名门外即时刷新（箭头由 SectionHeading 自己画，不进文本）。
             w.recent_heading.setText(f"最近 ({len(visible_recent)})")
-            w.recent_heading.setToolTip(
-                f"共 {len(entries)} 个会话" if len(entries) > len(visible_recent) else "")
+            w.recent_heading.setToolTip("展开或收起最近会话")
             has_recent = bool(visible_recent)
             w.recent_heading.setVisible(has_recent)
             w.recent_reveal.set_expanded(has_recent and w.recent_heading.isChecked(), recent.reveal_extent)
@@ -1533,6 +1549,8 @@ class DesktopConversationView:
         turn_started = None
         turn_ended = None
         needs_input = False
+        turn_error = ''
+        failed = stopped = False
         earlier_calls = None
 
         def finish_turn():
@@ -1543,7 +1561,8 @@ class DesktopConversationView:
                     if assistant_visible_chars < len(full_body):
                         assistant_row.set_body_preview(full_body)
                 elapsed = max(0, turn_ended-turn_started) if turn_started is not None and turn_ended is not None else 0
-                assistant_row.activity.finish(elapsed_seconds=elapsed, needs_input=needs_input)
+                assistant_row.activity.finish(error=turn_error or ('请求失败' if failed else ''),
+                                              stopped=stopped, elapsed_seconds=elapsed, needs_input=needs_input)
 
         history = conversation.history
         for index in range(start_index, len(history) if end_index is None else end_index):
@@ -1551,6 +1570,8 @@ class DesktopConversationView:
             if message.role == "user" and (message.content or message.images) and not message.tool_results:
                 finish_turn()
                 needs_input = False
+                turn_error = ''
+                failed = stopped = False
                 assistant_row = None
                 assistant_body_parts = []
                 assistant_visible_chars = 0
@@ -1563,7 +1584,11 @@ class DesktopConversationView:
                     row.set_body_preview(message.content)
                 row.set_images(message.images)
             elif message.role == "assistant":
+                from .agent import ERROR_NOTICE
                 needs_input = message.turn_status == 'needs_input'
+                failed = failed or message.turn_status == 'failed' or message.content == ERROR_NOTICE
+                stopped = stopped or message.turn_status == 'cancelled'
+                turn_error = message.turn_error or turn_error
                 turn_ended = message.created_at or turn_ended
                 if assistant_row is None:
                     assistant_row = transcript.start_message("assistant", "", created_at=message.created_at,
@@ -1577,7 +1602,7 @@ class DesktopConversationView:
                         assistant_row.activity.add_reasoning(block.thinking, preview_limit=ASSISTANT_PREVIEW_CHARS)
                 # Tool boundaries seal public progress into the timeline;
                 # the final response remains in the independent answer body.
-                if message.content:
+                if message.content and message.content != ERROR_NOTICE:
                     chunk = ("\n\n" if assistant_body_parts else "") + message.content
                     assistant_body_parts.append(chunk)
                     # 切点先吸到围栏边界再截：直接按字符数切会把代码块切一半，

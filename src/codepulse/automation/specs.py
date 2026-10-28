@@ -25,9 +25,14 @@ BROWSER_SCHEMA = obj({
     'value': string('输入文本、按键（如 Enter）或选项的 value', maxLength=16000),
     'path': string('截图或下载的保存位置；已有文件不会被覆盖', maxLength=4096),
     'headless': {'type': 'boolean', 'description': '仅 open 使用；默认显示独立浏览器窗口'},
+    'full_page': {'type': 'boolean', 'description': 'screenshot 可截取整页，默认仅当前视口；不能与 locator 同用'},
 }, ['action'])
 BROWSER_READ_SCHEMA = obj({
     'page_id': string('页面 ID；不传时返回当前页及全部标签', maxLength=64),
+    'locator': LOCATOR,
+    'offset': {'type': 'integer', 'minimum': 0, 'maximum': 10000000, 'description': '快照字符起点，按 next_offset 继续读取'},
+    'limit': {'type': 'integer', 'minimum': 128, 'maximum': 24000, 'description': '单次最多字符数，默认 18000'},
+    'snapshot_id': string('翻页时回传上一页 ID；页面变化时拒绝继续，需从头重新观察', maxLength=64),
 }, [])
 SCHEDULE_SCHEMA = obj({
     'action': string(enum=['create', 'update', 'pause', 'resume', 'delete', 'run_now', 'continue_run']),
@@ -69,6 +74,10 @@ def validate(tool: str, arguments):
             raise ValueError(f'{action} 缺少参数：{", ".join(required)}')
         if arguments.get('locator', {}).get('by') == 'role' and not arguments['locator'].get('role'):
             raise ValueError('角色定位需要 role')
+        if arguments.get('full_page') and arguments.get('locator'):
+            raise ValueError('整页截图与局部定位不能同时使用')
+    if tool == 'browser_snapshot' and arguments.get('locator', {}).get('by') == 'role' and not arguments['locator'].get('role'):
+        raise ValueError('角色定位需要 role')
     if tool == 'schedule':
         if arguments['action'] != 'create' and not arguments.get('task_id'):
             raise ValueError('管理已有任务必须提供 task_id')

@@ -6,17 +6,14 @@ function calling schema，参数结构由 Skill 作者声明、由脚本自己�
 """
 from __future__ import annotations
 
-import asyncio
 import json
-import os
-import subprocess
 from pathlib import Path
 from typing import Any
 
 from ..skills.types import ToolSpec
 from .base import Result, truncate
 from .ctx import cwd_from_ctx
-from ..hook.executor import _capture, _feed, _spawn_protected, _terminate
+from ..process_runtime import run_process
 
 SKILL_TIMEOUT = 30.0
 
@@ -52,44 +49,20 @@ class SkillTool:
         except (json.JSONDecodeError, TypeError, ValueError) as exc:
             return Result(str(exc), True, "invalid_arguments")
         try:
-            options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
-            # _spawn_protected：取消落在创建窗口内时也回收进程树，而不是泄漏。
-            process = await _spawn_protected(
-                asyncio.create_subprocess_exec(
-                    *self._argv(),
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    # ctx cwd（Worktree 副本）优先：worktree 隔离会话里专属工具
-                    # 的相对路径读写应落在隔离副本，而不是原始项目目录。
-                    cwd=cwd_from_ctx() or self.spec.base_dir,
-                    **options,
-                )
+            captured = await run_process(
+                argv=self._argv(), stdin=payload, cwd=cwd_from_ctx() or self.spec.base_dir,
+                timeout=SKILL_TIMEOUT, output_limit=8192,
             )
-            out_task = asyncio.create_task(_capture(process.stdout))
-            err_task = asyncio.create_task(_capture(process.stderr))
-            feed_task = asyncio.create_task(_feed(process.stdin, payload))
-            wait_task = asyncio.create_task(process.wait())
-            tasks = (out_task, err_task, feed_task, wait_task)
-            completion = asyncio.gather(*tasks)
-            try:
-                stdout, stderr, _, _ = await asyncio.wait_for(asyncio.shield(completion), timeout=SKILL_TIMEOUT)
-            except asyncio.TimeoutError:
-                await _terminate(process)
-                feed_task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                await asyncio.gather(completion, return_exceptions=True)
-                return Result("专属工具执行超过 30 秒，已终止", True, "timeout")
-            except BaseException:
-                await _terminate(process)
-                feed_task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                await asyncio.gather(completion, return_exceptions=True)
-                raise
         except OSError as exc:
             return Result(f"无法执行专属工具脚本：{exc}", True, "skill_tool_error")
+        if captured.timed_out:
+            return Result("专属工具执行超过 30 秒，进程清理" + ("已完成" if captured.cleanup_complete else "尚待核对"), True, "timeout")
+        if not captured.output_complete:
+            return Result('专属工具已退出，输出未完整关闭；请将后台任务输出重定向到日志后核对结果', True, 'skill_tool_error')
+        stdout = captured.stdout.decode('utf-8', 'replace') + ('\n[truncated]' if captured.stdout_truncated else '')
+        stderr = captured.stderr.decode('utf-8', 'replace') + ('\n[truncated]' if captured.stderr_truncated else '')
         output = truncate(stdout.strip())
-        if process.returncode != 0:
+        if captured.exit_code != 0:
             error = truncate(stderr.strip())
-            return Result(f"exit {process.returncode}: {error or output or '(无输出)'}", True, "skill_tool_error")
+            return Result(f"exit {captured.exit_code}: {error or output or '(无输出)'}", True, "skill_tool_error")
         return Result(output or "(无输出)")

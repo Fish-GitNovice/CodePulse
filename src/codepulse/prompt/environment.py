@@ -10,6 +10,7 @@ import sys
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from ..git_safety import inspection_environment
 from ..shell_runtime import SHELL_NAMES, native_shell
 
 
@@ -42,17 +43,30 @@ class Environment:
         return "运行环境：\n" + "\n".join(f"{key}: {value}" for key, value in values if value)
 
 
-def gather_environment(version: str, model: str, cwd: str | Path | None = None) -> Environment:
+def _has_git_worktree(working_dir: str) -> bool:
+    # Git also accepts an explicit environment-selected repository. Worktrees
+    # use a .git file, and a project may be nested below the repository root.
+    if os.environ.get('GIT_DIR') or os.environ.get('GIT_WORK_TREE'):
+        return True
+    path = Path(working_dir)
+    try:
+        return any((parent / '.git').exists() for parent in (path, *path.parents))
+    except OSError:
+        return True  # Let Git resolve unusual filesystem layouts itself.
+
+
+def gather_environment(version: str, model: str, cwd: str | Path | None = None, *, include_git: bool = True) -> Environment:
     try:
         working_dir = str(Path(cwd or os.getcwd()).resolve())
     except OSError:
         working_dir = str(cwd or "")
 
     git_status = ""
-    if working_dir:
+    if working_dir and include_git and _has_git_worktree(working_dir):
         try:
             result = subprocess.run(
                 ["git", "status", "--porcelain"],
+                env=inspection_environment(),
                 cwd=working_dir,
                 capture_output=True,
                 text=True,

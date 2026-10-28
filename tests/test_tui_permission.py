@@ -1,5 +1,6 @@
 import asyncio
 import json
+from pathlib import Path
 
 import pytest
 import yaml
@@ -7,7 +8,6 @@ from textual.widgets import Select
 
 from codepulse.config import ProviderConfig
 from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
-from codepulse.preferences import load_preferences
 from codepulse.tool import new_default_registry
 from codepulse.tui.app import InputArea, CodePulseApp
 from codepulse.tui.settings import InlinePermission, SettingsScreen
@@ -104,6 +104,14 @@ def test_ctrl_c_closes_pending_prompt_and_keeps_app_running(monkeypatch, tmp_pat
     asyncio.run(check())
 
 
+def saved_default_mode(app) -> str:
+    """The user-level default, not the project ``settings.yaml``."""
+    data = yaml.safe_load(
+        (app.permission_engine.rules.user_dir / "permissions.yaml").read_text(encoding="utf-8")
+    )
+    return data["defaultMode"]
+
+
 def test_mode_shortcuts_settings_and_plan_commands_stay_in_sync(monkeypatch, tmp_path):
     async def check():
         app = app_for(monkeypatch, tmp_path)
@@ -128,7 +136,11 @@ def test_mode_shortcuts_settings_and_plan_commands_stay_in_sync(monkeypatch, tmp
             await pilot.press("escape")
             assert await settle(pilot, lambda: app.stream_task is None), "拒绝后这一轮没有收尾"
             assert not app.query(InlinePermission)
-            assert load_preferences(app.preferences_path, 1).permission_mode == "default"
+            assert saved_default_mode(app) == "default"
+            # 项目 settings.yaml 随仓库分发，不能携带权限模式。
+            project_settings = yaml.safe_load(Path(app.preferences_path).read_text(encoding="utf-8")) \
+                if Path(app.preferences_path).exists() else {}
+            assert "permission_mode" not in (project_settings or {})
             await pilot.press("left")
             assert isinstance(app.screen, SettingsScreen)
             app.screen.query_one("#permission-mode", Select).value = "plan"
@@ -136,7 +148,7 @@ def test_mode_shortcuts_settings_and_plan_commands_stay_in_sync(monkeypatch, tmp
             await pilot.pause()
             assert len(app.screen_stack) == 1
             assert app.plan_mode and app.permission_engine.mode == "plan"
-            assert load_preferences(app.preferences_path, 1).permission_mode == "plan"
+            assert saved_default_mode(app) == "plan"
     asyncio.run(check())
 
 

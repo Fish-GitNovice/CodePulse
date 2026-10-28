@@ -13,6 +13,7 @@ from typing import Any
 from .base import BaseTool, MAX_CONTENT, MAX_RESULTS, Result, schema
 from .search_cache import file_lists
 from ..permission.sandbox import PathSandbox
+from ..git_safety import inspection_environment
 
 IGNORED_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".codepulse",
                 ".pytest_cache", ".ruff_cache", ".mypy_cache", ".tox", ".next"}
@@ -76,7 +77,8 @@ def _iter_files_uncached(root: Path):
         with tempfile.TemporaryFile() as output:
             options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
             result = subprocess.run(["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."],
-                                    stdout=output, stderr=subprocess.DEVNULL, timeout=5, **options)
+                                    stdout=output, stderr=subprocess.DEVNULL, timeout=5,
+                                    env=inspection_environment(), **options)
             if result.returncode == 0:
                 output.seek(0)
                 raw = output.read(MAX_PATH_LIST_BYTES + 1)

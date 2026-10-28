@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, replace
 from typing import Literal, TypedDict
 
 from .stream.canonical import CanonicalEvent
+from .stream.identity import Deliveries
 
 BlockKind = Literal['text', 'thinking', 'tool', 'tool_use', 'tool_result']
 
@@ -41,8 +42,7 @@ class State:
     # identical deltas (e.g. 哈 + 哈) must both survive. Retain references so
     # Python cannot recycle their identities during a turn. No protocol keys
     # are added to CanonicalEvent. Each replay must reuse its delivery object.
-    seen: frozenset[int] = field(default=frozenset(), repr=False, compare=False)
-    deliveries: tuple[object, ...] = field(default=(), repr=False, compare=False)
+    deliveries: Deliveries = field(default_factory=Deliveries, repr=False, compare=False)
 
 
 initialState = State()
@@ -80,12 +80,12 @@ def reduce(s: State, e: CanonicalEvent) -> State:
     Identity deduplication never deduplicates by text/content. The receiver
     owns delivery identity; JSON-RPC deltas have no replay/sequence identifier.
     """
-    if id(e) in s.seen:
+    if id(e) in s.deliveries:
         return s
     result = _reduce(s, e)
     if result is s:
         return s
-    return replace(result, seen=s.seen | {id(e)}, deliveries=s.deliveries+(e,))
+    return replace(result, deliveries=s.deliveries.add(e))
 
 
 def _reduce(s, e):

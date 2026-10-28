@@ -22,6 +22,9 @@ class SessionList(QListWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        # Conversation delegates use one row height per list. Avoid measuring
+        # every archive again whenever a disclosure changes the viewport.
+        self.setUniformItemSizes(True)
         # 不按下鼠标也要收 MouseMove，否则悬停卡只在拖拽时才更新。
         self.viewport().setMouseTracking(True)
 
@@ -114,7 +117,7 @@ class PromptEdit(ChatPlainTextEdit):
         return max(1, count)
 
     def _max_height(self):
-        pitch = self.fontMetrics().height()
+        pitch = max(self.fontMetrics().height(), self.fontMetrics().lineSpacing())
         grown = self.BASE_HEIGHT + max(0, self.MAX_VISIBLE_LINES - 1) * pitch
         window = self.window()
         # 小窗口里不能让输入框把对话区挤没：最多占窗口高度的 45%。
@@ -122,7 +125,9 @@ class PromptEdit(ChatPlainTextEdit):
         return grown if room <= 0 else max(self.BASE_HEIGHT, min(grown, room))
 
     def target_height(self):
-        pitch = max(1, self.fontMetrics().height())
+        # Wrapped lines advance by lineSpacing, which can exceed glyph height.
+        # Using glyph height underallocates and repeatedly toggles scrolling.
+        pitch = max(1, self.fontMetrics().height(), self.fontMetrics().lineSpacing())
         maximum = self._max_height()
         limit = 1 + math.ceil((maximum - self.BASE_HEIGHT) / pitch)
         wanted = self.BASE_HEIGHT + max(0, self._visual_line_count(limit) - 1) * pitch
