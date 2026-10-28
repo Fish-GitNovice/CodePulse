@@ -145,23 +145,25 @@ def test_auto_failure_fuse_manual_bypass_and_reset(tmp_path):
     assert "不要保留分析" not in conv.history[0].content
 
 
-def test_summary_ptl_drops_whole_turns_then_twenty_percent(tmp_path):
-    provider = ScriptProvider([[PromptTooLongError("too long")]] * 4 + [SUMMARY])
+def test_summary_ptl_partitions_complete_turns_without_discarding_oldest(tmp_path):
+    provider = ScriptProvider([[PromptTooLongError("too long")], SUMMARY, SUMMARY])
     messages = []
     for i in range(10):
         messages.extend([Message("user", f"turn-{i}"), Message("assistant", "", tool_uses=[ToolUseBlock(f"call-{i}", "read")]),
                          Message("user", "", tool_results=[ToolResultBlock(f"call-{i}", "ok")])])
     manager = ContextManager(provider, new_session_runtime(tmp_path))
     asyncio.run(manager.request_summary(messages))
-    # Initial 10 turns, then 9, 8, 7, then ceil(7*.2)=2 dropped -> 5.
-    assert [request.messages[0].content.count("tool_use ") for request in provider.requests] == [10, 9, 8, 7, 5]
+    assert [request.messages[0].content.count("tool_use ") for request in provider.requests] == [10, 5, 5]
+    covered = ''.join(request.messages[0].content for request in provider.requests[1:])
+    assert all(f'turn-{index}' in covered for index in range(10))
     assert all(not request.tools for request in provider.requests)
     for request in provider.requests:
         assert request.messages[0].content.count("tool_use ") == request.messages[0].content.count("tool_result ")
 
 
 def test_ptl_exhaustion_counts_as_one_auto_failure(tmp_path):
-    provider = ScriptProvider([[PromptTooLongError("too long")]] * 3)
+    from codepulse.compact.const import SUMMARY_MAX_REDUCTIONS
+    provider = ScriptProvider([[PromptTooLongError("too long")]] * (SUMMARY_MAX_REDUCTIONS + 1))
     runtime = new_session_runtime(tmp_path)
     # 新语义下 keep_start() 会保护最近窗口、start == 0 时直接放弃（不再白跑摘要），
     # 所以样本必须有可被摘要的前缀：5 个旧轮 + 最近用户轮，start 落在第 6 条。
@@ -171,7 +173,7 @@ def test_ptl_exhaustion_counts_as_one_auto_failure(tmp_path):
     before = deepcopy(conv.history)
     with pytest.raises(ContextCompactionError):
         asyncio.run(ContextManager(provider, runtime).acompact(conv, [], reason="auto"))
-    assert len(provider.requests) == 3
+    assert len(provider.requests) == SUMMARY_MAX_REDUCTIONS + 1
     assert conv.history == before
     assert runtime.auto_compact.consecutive_failures == 1
 
@@ -268,8 +270,8 @@ def test_agent_automatic_status_is_separate_from_saved_reply_and_tool_defs_match
     assert conv.history[-1].content == "final reply"
     attachment = provider.requests[-1].messages[0].content
     for definition in provider.requests[-1].tools:
-        assert json.dumps(definition["input_schema"], ensure_ascii=False, indent=2).splitlines()[0] in attachment
-        assert f'"name": "{definition["name"]}"' in attachment
+        assert definition['name'] in attachment
+    assert 'input_schema' not in attachment
     assert conv.estimate_tokens(provider.requests[-1].messages + [conv.history[-1]]) == 8030
 
 
@@ -325,7 +327,8 @@ def test_read_snapshots_are_exact_successful_bounded_and_restored_with_schema(tm
     assert [item.path for item in records] == ["6", "5", "4", "3", "2"]
     assert all(item.content.endswith("(content truncated)") and len(item.content) < 17_550 for item in records)
     attachment = build_recovery_attachment(runtime.recovery, registry.definitions(read_only_only=True))
-    assert '"input_schema"' in attachment and '"run"' not in attachment
+    assert 'input_schema' not in attachment
+    assert '工具名称：' in attachment and '、run、' not in attachment
 
 
 def test_agent_usage_anchor_saved_after_reply(tmp_path):
@@ -402,10 +405,11 @@ def test_transient_exhaustion_counts_as_exactly_one_failure(tmp_path):
 
 def test_truncated_summary_shrinks_the_input_instead_of_failing(tmp_path):
     """输出被截断时缩小输入重试：同样的输入再试只会再截断一次。"""
-    provider = ScriptProvider([[ResponseIncompleteError("length")], SUMMARY])
+    provider = ScriptProvider([[ResponseIncompleteError("length")], SUMMARY, SUMMARY])
     messages = [Message("user", f"turn-{i}") for i in range(6)]
     asyncio.run(ContextManager(provider, new_session_runtime(tmp_path)).request_summary(messages))
-    assert [request.messages[0].content.count("turn-") for request in provider.requests] == [6, 5]
+    assert [request.messages[0].content.count("turn-") for request in provider.requests] == [6, 3, 3]
+    assert all(f'turn-{i}' in ''.join(request.messages[0].content for request in provider.requests[1:]) for i in range(6))
 
 
 def test_truncated_summary_reports_the_real_cause(tmp_path):

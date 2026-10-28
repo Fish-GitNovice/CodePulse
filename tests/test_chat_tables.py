@@ -27,15 +27,112 @@ SOURCE = '''## 📁 技术栈
 ```
 '''
 
+ISSUES = '''| # | 问题 | 修复方式 |
+| --- | --- | --- |
+| 1 | **借书表单模板缺失** `borrowings/new.html` 不存在 → 点击“办理借书”直接 500 | 新建完整借书表单，含图书/读者下拉选择 |
+| 2 | **编辑图书重置库存** 编辑后 `availableCopies` 被打回等于 `totalCopies` | `BookService.updateBook` 先查现有实体，只更新表单字段，根据总册数变化联动可借数 |
+| 3 | **借书/还书无事务** “减库存+写记录”两步非原子操作 | `@Transactional` 包裹 `borrowBook` 和 `returnBook` |
+| 4 | **删除有借阅的书/读者报 500** 外键约束异常直接暴露给前端 | `deleteBook/deleteReader` 先 `existsByXxxId` 校验，无法删除时友好提示 |
+| 5 | **搜索漏结果** 书名查不到才按作者查，两者命中的都会被吞掉 | 改为 OR 查询 `findByTitleContainingOrAuthorContaining(title, author)` |
+| 6 | **首页计数低效** `findByReturnedFalse().size()` 整表加载 | 改为派生查询 `countByReturnedFalse()` |
+'''
+
 
 @pytest.fixture(scope='module')
 def app():
     return QApplication.instance() or QApplication([])
 
 
+@pytest.fixture
+def palette(request):
+    before = theme.current()
+    theme.set_theme(request.param)
+    yield request.param
+    theme.set_theme(before)
+
+
 def settle(app):
     for _ in range(5):
         app.processEvents()
+
+
+@pytest.mark.parametrize('streamed', [False, True])
+@pytest.mark.parametrize('palette', ['light', 'dark'], indirect=True)
+def test_numbered_prose_reserves_a_compact_gutter_across_resize_and_font_changes(app, streamed, palette):
+    row = ChatMessage('assistant', '')
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    row.set_width(1400)
+    row.show()
+    if streamed:
+        row.set_generating(True)
+        for index in range(0, len(ISSUES), 19):
+            row.append(ISSUES[index:index + 19])
+            row.stream.flush()
+    else:
+        row.append(ISSUES)
+    row.stream.finish()
+    row.set_generating(False)
+    gutters = []
+    active_size = None
+    for width, size in [(1400, 20), (640, 20), (400, 24), (1400, 20)]:
+        row.set_width(width)
+        if active_size != size:
+            row.apply_appearance(replace(Preferences(), theme=palette, chat_font_size=size))
+            active_size = size
+        settle(app)
+        document = row.body.document()
+        table, = tables(document)
+        assert table_kind(table) == 'numbered'
+        rect, columns, _ = table_geometry(document, table)
+        gutter = columns[0] - rect.left()
+        gutters.append(gutter)
+        # A single digit must never use a large fraction of a wide viewport.
+        assert 25 <= gutter <= 80
+        assert columns[1] - columns[0] > rect.width() * .38
+        assert rect.right() <= row.body.viewport().width() + 1
+        assert row.body.horizontalScrollBar().maximum() == 0
+        for index in range(table.rows()):
+            assert table.cellAt(index, 0).firstCursorPosition().blockFormat().alignment() & Qt.AlignmentFlag.AlignHCenter
+        assert 'findByTitleContainingOrAuthorContaining(title, author)' in row.copy_text()
+    assert abs(gutters[0] - gutters[1]) <= 2
+    assert abs(gutters[-1] - gutters[0]) <= 1
+    row.close()
+    row.deleteLater()
+
+
+@pytest.mark.parametrize('header', ['序号', '编号', 'No.'])
+def test_index_width_accounts_for_header_and_multi_digit_rows(app, header):
+    row = ChatMessage('assistant', '')
+    row.set_width(1000)
+    row.append(f'| {header} | 问题 | 修复方式 |\n|---|---|---|\n| 10 | 问题说明 | 修复说明 |\n| 123 | 问题说明 | 修复说明 |')
+    row.stream.finish()
+    settle(app)
+    document = row.body.document()
+    table, = tables(document)
+    for index in range(table.rows()):
+        block = table.cellAt(index, 0).firstCursorPosition().block()
+        assert block.layout().lineCount() == 1
+    rect, columns, _ = table_geometry(document, table)
+    assert columns[0] - rect.left() < rect.width() * .12
+    row.close()
+    row.deleteLater()
+
+
+def test_numbered_numeric_report_keeps_data_alignment(app):
+    row = ChatMessage('assistant', '')
+    row.set_width(1000)
+    row.append('| # | 项目 | 耗时 | 成功率 |\n|---|---|---|---|\n| 1 | 基线 | 1240 ms | 92% |\n| 2 | 优化后 | 860 ms | 99% |')
+    row.stream.finish()
+    settle(app)
+    table, = tables(row.body.document())
+    assert table_kind(table) == 'data'
+    rect, columns, _ = table_geometry(row.body.document(), table)
+    assert columns[0] - rect.left() < 80
+    for index in range(table.rows()):
+        for column in (2, 3):
+            assert table.cellAt(index, column).firstCursorPosition().blockFormat().alignment() & Qt.AlignmentFlag.AlignRight
+    row.close()
+    row.deleteLater()
 
 
 @pytest.mark.parametrize('streamed', [False, True])
@@ -188,7 +285,7 @@ def test_weather_table_right_border_is_painted_inside_viewport(app, width):
     pixels = capture.toImage()
     scale = capture.devicePixelRatio()
     y = round((rows[0] + rows[1]) / 2 * scale)
-    border = theme.token_color('border')
+    border = theme.token_color('border_strong')
     for edge in (range(2), range(pixels.width() - 2, pixels.width())):
         assert any(max(abs(pixels.pixelColor(x, y).red() - border.red()),
                        abs(pixels.pixelColor(x, y).green() - border.green()),

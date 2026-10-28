@@ -5,6 +5,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFrame, QGridLayout, QLabel, QPlainTextEdit, QVBoxLayout
 
 from . import desktop_theme as theme
+from . import desktop_typography as typography
 from .desktop_typography import text_font
 
 
@@ -16,6 +17,9 @@ LABELS = {
     'title': '标题', 'results': '结果', 'sources': '来源', 'provider': '服务',
     'description': '说明', 'name': '名称', 'timeout': '超时时间', 'limit': '数量上限',
     'shell': 'Shell', 'cwd': '工作目录', 'timed_out': '执行超时', 'timeout_seconds': '超时秒数',
+    'env': '本次环境变量', 'expected_exit_codes': '可接受的退出码', 'exit_code_accepted': '退出码符合预期',
+    'output_complete': '输出已完整结束', 'output_truncated': '输出已截断', 'output_note': '输出说明',
+    'cleanup_complete': '进程清理已完成',
 }
 
 
@@ -24,9 +28,10 @@ def label(text, *, muted=False):
     widget.setTextFormat(Qt.TextFormat.PlainText)
     widget.setWordWrap(True)
     widget.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-    widget.setFont(text_font(14))
+    widget.setFont(text_font(typography.BODY_SIZE, mono=True))
     theme.style_widget(widget, 'QLabel { background:transparent; border:0; color:'
-                       + ('@muted' if muted else '@ink_soft') + '; font-size:14px; }')
+                       + ('@muted' if muted else '@ink_soft') + '; '
+                       f'font-family:{typography.font_css(mono=True)}; font-size:{typography.BODY_SIZE}px; font-weight:400; }}')
     return widget
 
 
@@ -68,9 +73,12 @@ def failure_explanation(output):
         data = None
     if isinstance(data, dict):
         if 'exit_code' in data:
-            status = (f"命令超过 {data.get('timeout_seconds', '?')} 秒，已终止。"
+            status = (f"命令超过 {data.get('timeout_seconds', '?')} 秒，"
+                      + ('进程清理尚未确认完成。' if data.get('cleanup_complete') is False else '已终止。')
                       if data.get('timed_out') else f"命令退出码：{data['exit_code']}")
             parts = [status]
+            if data.get('output_note'):
+                parts.append(str(data['output_note']))
             for key, title in (('shell', 'Shell'), ('cwd', '工作目录'), ('stderr', '错误输出'), ('stdout', '标准输出')):
                 if data.get(key):
                     parts.append(f"{title}：\n{str(data[key])[:2500]}")
@@ -122,10 +130,11 @@ def readable_tool_card(arguments, output, *, failed, state, parent=None):
             text.setObjectName('readableToolOutput')
             text.setReadOnly(True)
             text.setFrameShape(QFrame.Shape.NoFrame)
-            text.setFont(text_font(14))
+            text.setFont(text_font(typography.BODY_SIZE, mono=True))
             text.viewport().setAutoFillBackground(False)
             text.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            theme.style_widget(text, 'QPlainTextEdit { background:transparent; border:0; color:@ink_soft; font-size:14px; }')
+            theme.style_widget(text, 'QPlainTextEdit { background:transparent; border:0; color:@ink_soft; '
+                               f'font-family:{typography.font_css(mono=True)}; font-size:{typography.BODY_SIZE}px; font-weight:400; }}')
             text.setPlainText(str(output)[:12000])
             text.setFixedHeight(min(200, max(36, (str(output).count('\n') + 1) * 22 + 8)))
             layout.addWidget(text)

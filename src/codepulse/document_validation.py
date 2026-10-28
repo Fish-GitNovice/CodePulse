@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import csv
+from collections import OrderedDict
+from copy import deepcopy
+import hashlib
 from concurrent.futures import CancelledError
 from datetime import date, datetime, time, timedelta
 import json
@@ -9,6 +12,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
+from time import monotonic
 from zipfile import ZipFile
 
 from .document_text import DOCUMENT_SIZE_LIMIT, _check_package
@@ -120,7 +125,81 @@ def _spreadsheet(path, report):
             cache.close()
 
 
+_VALIDATION_VERSION = 2
+_VALIDATION_CACHE = OrderedDict()
+_CACHE_LOCK = threading.RLock()
+_VALIDATION_LOCKS = [threading.RLock() for _ in range(32)]
+
+
+def _fingerprint(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for part in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(part)
+    return digest.digest()
+
+
 def validate_file(path, cancelled=None):
+    """Reuse verified identical bytes briefly; authorization stays with callers.
+
+    Hash on every access, even when size/mtime match. A bounded process-local
+    cache never upgrades an unsupported, partial, or transiently failed check.
+    """
+    from .document_images import _acquire, _cancel
+    path = Path(path).resolve()
+    _cancel(cancelled)
+    try:
+        eligible = path.is_file() and 0 < path.stat().st_size <= DOCUMENT_SIZE_LIMIT
+    except OSError:
+        eligible = False
+    if not eligible:
+        return _validate_file(path, cancelled)
+    lock = _VALIDATION_LOCKS[hash(str(path)) % len(_VALIDATION_LOCKS)]
+    _acquire(lock, cancelled)
+    try:
+        digest = _fingerprint(path)
+        engine = None
+        if path.suffix.lower() == '.docx':
+            try:
+                from .document_layout import renderer_executable
+                executable = renderer_executable()
+                stamp = executable.stat()
+                engine = str(executable), stamp.st_size, stamp.st_mtime_ns
+            except (OSError, ValueError):
+                pass  # Unavailable rendering is validated normally, never cached as complete.
+        key = (str(path), digest, _VALIDATION_VERSION, os.environ.get('CODEPULSE_SOFFICE'),
+               engine, CALC_CELLS, CALC_FORMULAS)
+        with _CACHE_LOCK:
+            entry = _VALIDATION_CACHE.get(key)
+            if entry is not None and monotonic() - entry[0] < 300:
+                _cancel(cancelled)
+                _VALIDATION_CACHE.move_to_end(key)
+                return deepcopy(entry[1])
+        report = _validate_file(path, cancelled)
+        _cancel(cancelled)
+        if not path.is_file() or digest != _fingerprint(path):
+            report['status'] = 'invalid'
+            report['warnings'].append('校验期间文件内容发生变化，必须重新校验')
+            return report
+        complete = (report['status'] == 'structure_valid'
+                    and report.get('layout', {}).get('status', 'rendered') == 'rendered'
+                    and report.get('calculation', {}).get('status') in (None, 'not_needed', 'checked'))
+        if complete:
+            with _CACHE_LOCK:
+                _VALIDATION_CACHE[key] = monotonic(), deepcopy(report)
+                _VALIDATION_CACHE.move_to_end(key)
+                while len(_VALIDATION_CACHE) > 32:
+                    _VALIDATION_CACHE.popitem(last=False)
+        return report
+    except OSError:
+        # File replacement/removal can race the hash or the validation pass.
+        # Let the existing validator return its structured error report.
+        return _validate_file(path, cancelled)
+    finally:
+        lock.release()
+
+
+def _validate_file(path, cancelled=None):
     path = Path(path)
     report = {'path': str(path), 'status': 'structure_valid', 'checks': [], 'warnings': [],
               'not_checked': ['题目答案正确性、来源真实性、完整排版与视觉布局']}
@@ -177,6 +256,8 @@ def validate_file(path, cancelled=None):
             report['checks'].append('图片像素实际解码')
         elif suffix in {'.json', '.csv', '.tsv', '.txt', '.md', '.py', '.html', '.css', '.js', '.java'}:
             raw = path.read_text(encoding='utf-8-sig')
+            if not raw.strip():
+                raise ValueError('文本内容为空或仅包含空白')
             if '\0' in raw:
                 raise ValueError('不是有效文本文件')
             if suffix == '.json':

@@ -208,6 +208,7 @@ class MarkdownStream:
                     # Native code metrics are identical while pending and done.
                     cursor.setCharFormat(row._plain_stream_format(code=True))
                     block = QTextBlockFormat()
+                    block.setProperty(QTextFormat.Property.BlockCodeLanguage, fence[0])
                     block.setLineHeight(row.font_size+10, QTextBlockFormat.LineHeightTypes.FixedHeight.value)
                     block.setLeftMargin(14)
                     block.setRightMargin(14)
@@ -570,6 +571,10 @@ class StreamRenderer(QObject):
                         activity._render_reasoning(block.buf[len(before):],
                                                    preview_limit=getattr(activity, '_stream_preview_limit', None),
                                                    block_id=block.id)
+                    if block.done and row.activity is not None:
+                        thought = row.activity._thought_rows.get(block.id)
+                        if thought is not None:
+                            thought.set_completed()
                 elif block.kind == 'tool':
                     if previous is None:
                         row.seal_before_tool()
@@ -588,8 +593,9 @@ class StreamRenderer(QObject):
                     row._append_plain('\n已中断 · 内容保留\n', 'meta')
                 else:
                     error = self.state.error or {'code': 'stream_error', 'message': '请求失败'}
-                    row._append_plain(f"\n错误 [{error['code']}]：{error['message']}\n", 'error')
-                row.body.show()
+                    row.show_failure(error)
+                if row.body.toPlainText().strip():
+                    row.body.show()
                 if row.activity:
                     row.activity._waiting_for_response = False
                     row.activity._streaming_response = True
@@ -628,7 +634,6 @@ class StreamRenderer(QObject):
         if not native:
             record.canonical_title = block.title
             record._render_title()
-            record.toggle.setToolTip(block.title)
         if content and not block.done:
             record.output = content
             record._set_content(record._format_arguments(), content)

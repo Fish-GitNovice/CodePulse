@@ -79,7 +79,8 @@ _VALID_PERMISSIONS = {"default", "acceptEdits", "plan", "bypassPermissions"}
 _VALID_CAPABILITIES = {"fast", "balanced", "thorough"}
 
 
-def load_preferences(path: str | Path, provider_count: int, *, default_permission_mode: str = "default") -> Preferences:
+def load_preferences(path: str | Path, provider_count: int, *, default_permission_mode: str = "default",
+                     allow_permission_mode: bool = True) -> Preferences:
     target = Path(path)
     if not target.exists():
         return Preferences(permission_mode=default_permission_mode)
@@ -91,7 +92,9 @@ def load_preferences(path: str | Path, provider_count: int, *, default_permissio
         # 版本化之前的老文件没有 `version` 字段，按最早的版本 1 处理，
         # 让历史迁移规则对它们照旧生效。应用级存储（QSettings）不走这条路。
         data.setdefault("version", 1)
-    return preferences_from_mapping(data, provider_count, default_permission_mode=default_permission_mode)
+    return preferences_from_mapping(data, provider_count,
+                                    default_permission_mode=default_permission_mode,
+                                    allow_permission_mode=allow_permission_mode)
 
 
 def preferences_from_mapping(
@@ -100,6 +103,7 @@ def preferences_from_mapping(
     *,
     default_permission_mode: str = "default",
     fallback: Preferences | None = None,
+    allow_permission_mode: bool = True,
 ) -> Preferences:
     """一份字段映射 → 校验后的 :class:`Preferences`。
 
@@ -156,7 +160,8 @@ def preferences_from_mapping(
                 and "get_weather" not in enabled_tools
                 and integer(data.get("network_tools_version"), 0) < 2):
             enabled_tools += ("get_weather",)
-        permission_mode = str(value("permission_mode"))
+        permission_mode = (str(value("permission_mode")) if allow_permission_mode
+                           else base.permission_mode)
         document_tools = {'read_document_image', 'validate_file'}
         reliability_tools = {'verify_task', 'task_executions', 'continue_task'}
         previous_default = set(Preferences.enabled_tools) - reliability_tools
@@ -225,38 +230,38 @@ def preferences_from_mapping(
     )
 
 
-def save_preferences(path: str | Path, preferences: Preferences) -> None:
+def save_preferences(path: str | Path, preferences: Preferences, *,
+                     include_permission_mode: bool = True) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_suffix(target.suffix + ".tmp")
+    payload = {
+        "version": 3,
+        "provider_index": preferences.provider_index,
+        "provider_key": preferences.provider_key,
+        "provider_source": preferences.provider_source,
+        "show_usage": preferences.show_usage,
+        "theme": preferences.theme,
+        "show_elapsed": preferences.show_elapsed,
+        "show_thinking": preferences.show_thinking,
+        "stream_animation": preferences.stream_animation,
+        "enabled_tools": list(preferences.enabled_tools),
+        "network_tools_version": preferences.network_tools_version,
+        "automation_tools_version": preferences.automation_tools_version,
+        "document_tools_version": preferences.document_tools_version,
+        "reliability_tools_version": preferences.reliability_tools_version,
+        "capability_mode": preferences.capability_mode,
+        "reasoning_level": preferences.reasoning_level,
+        "glass_opacity": preferences.glass_opacity,
+        "bubble_opacity": preferences.bubble_opacity,
+        "chat_font_size": preferences.chat_font_size,
+        "chat_font_family": preferences.chat_font_family,
+        "scrollbar_width": preferences.scrollbar_width,
+    }
+    if include_permission_mode:
+        payload["permission_mode"] = preferences.permission_mode
     temporary.write_text(
-        yaml.safe_dump(
-            {
-                "version": 3,
-                "provider_index": preferences.provider_index,
-                "provider_key": preferences.provider_key,
-                "provider_source": preferences.provider_source,
-                "show_usage": preferences.show_usage,
-                "theme": preferences.theme,
-                "show_elapsed": preferences.show_elapsed,
-                "show_thinking": preferences.show_thinking,
-                "stream_animation": preferences.stream_animation,
-                "enabled_tools": list(preferences.enabled_tools),
-                "network_tools_version": preferences.network_tools_version,
-                "automation_tools_version": preferences.automation_tools_version,
-                "document_tools_version": preferences.document_tools_version,
-                "reliability_tools_version": preferences.reliability_tools_version,
-                "permission_mode": preferences.permission_mode,
-                "capability_mode": preferences.capability_mode,
-                "reasoning_level": preferences.reasoning_level,
-                "glass_opacity": preferences.glass_opacity,
-                "bubble_opacity": preferences.bubble_opacity,
-                "chat_font_size": preferences.chat_font_size,
-                "chat_font_family": preferences.chat_font_family,
-                "scrollbar_width": preferences.scrollbar_width,
-            },
-            sort_keys=False,
-        ),
+        yaml.safe_dump(payload, sort_keys=False),
         encoding="utf-8",
     )
     temporary.replace(target)

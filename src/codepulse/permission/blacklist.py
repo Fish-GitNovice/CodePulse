@@ -6,7 +6,6 @@ rule can never turn one of these commands into an executable request.
 from __future__ import annotations
 
 import re
-from pathlib import Path
 
 
 _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -21,10 +20,9 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:>|>>|1>|2>)\s*/dev/(?:sd|nvme|vd|xvd|mmcblk)", re.I), "拒绝重定向到块设备"),
     (re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?push\b[^\n]*\s(?:-[\w]*f[\w]*|--force(?:-with-lease)?(?:=\S*)?|\+\S+)(?:\s|$)", re.I), "拒绝强制推送 Git 分支"),
     (re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?reset\b[^\n]*--hard\b", re.I), "拒绝丢弃工作区修改"),
-    (re.compile(r"\b(?:format(?:\.com)?|diskpart(?:\.exe)?)\b", re.I), "拒绝破坏性磁盘操作"),
-    (re.compile(r"\b(?:rd|rmdir|del|erase)\b[^\n]*(?:[a-z]:[/\\](?:\*|\*\.\*)?|%USERPROFILE%[/\\]?)(?:\s|$)", re.I), "拒绝删除 Windows 根目录或主目录"),
+    (re.compile(r"\b(?:rd|rmdir|del|erase)\b[^\n;&|]*(?:[a-z]:[/\\](?:\*|\*\.\*)?|%USERPROFILE%[/\\]?)(?:\s|$|[;&|])", re.I), "拒绝删除 Windows 根目录或主目录"),
     (re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?clean\b[^\n]*\s(?:-[\w]*f[\w]*|--force)(?:\s|$)", re.I), "拒绝强制删除未跟踪文件"),
-    (re.compile(r"\bRemove-Item\b(?=[^\n]*-(?:Recurse|Force)\b)[^\n]*\s(?:[A-Za-z]:[/\\](?:\*|\*\.\*)?|\$env:USERPROFILE[/\\]?)(?:\s|$)", re.I), "拒绝 PowerShell 删除根目录或主目录"),
+    (re.compile(r"\bRemove-Item\b(?=[^\n;&|]*-(?:Recurse|Force)\b)[^\n;&|]*\s(?:[A-Za-z]:[/\\](?:\*|\*\.\*)?|\$env:USERPROFILE[/\\]?)(?:\s|$|[;&|])", re.I), "拒绝 PowerShell 删除根目录或主目录"),
     (re.compile(r"\b(?:Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b[^\n|]*\|\s*(?:Invoke-Expression|iex)\b", re.I), "拒绝下载后直接执行 PowerShell 脚本"),
     # --- 补充覆盖：系统目录递归删除 / 当前目录删除 / 解码执行变形 ---
     # 递归删除 Unix 系统目录（/etc、/usr 等）：原有规则只护根目录与家目录。
@@ -35,8 +33,8 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\brm\b(?=[^;&|\n]*(?:-[\w]*r|--recursive))[^;&|\n]*\s\.{1,2}(?:/+(?:\s|$)|\s|$)", re.I), "拒绝递归删除当前目录或上级目录"),
     # 递归删除 Windows 系统目录（C:\Windows、C:\Program Files、C:\Users 等）。
     (re.compile(r"\brm\b(?=[^;&|\n]*(?:-[\w]*r|--recursive))[^;&|\n]*\s[a-z]:[/\\](?:windows|program files(?: \(x86\))?|programdata|users)(?:[/\\][^\s]*)?(?:\s|$)", re.I), "拒绝递归删除 Windows 系统目录"),
-    (re.compile(r"\b(?:rd|rmdir|del|erase)\b[^\n]*[a-z]:[/\\](?:windows|program files(?: \(x86\))?|programdata|users)(?:[/\\][^\s]*)?(?:\s|$)", re.I), "拒绝删除 Windows 系统目录"),
-    (re.compile(r"\bRemove-Item\b(?=[^\n]*-(?:Recurse|Force)\b)[^\n]*\s[A-Za-z]:[/\\](?:windows|program files(?: \(x86\))?|programdata|users)(?:[/\\][^\s]*)?(?:\s|$)", re.I), "拒绝 PowerShell 删除 Windows 系统目录"),
+    (re.compile(r"\b(?:rd|rmdir|del|erase)\b[^\n;&|]*[a-z]:[/\\](?:windows|program files(?: \(x86\))?|programdata|users)(?:[/\\][^\s;&|]*)?(?:\s|$|[;&|])", re.I), "拒绝删除 Windows 系统目录"),
+    (re.compile(r"\bRemove-Item\b(?=[^\n;&|]*-(?:Recurse|Force)\b)[^\n;&|]*\s[A-Za-z]:[/\\](?:windows|program files(?: \(x86\))?|programdata|users)(?:[/\\][^\s;&|]*)?(?:\s|$|[;&|])", re.I), "拒绝 PowerShell 删除 Windows 系统目录"),
     # base64 解码结果直接管道给 shell/解释器。
     (re.compile(r"\bbase64\b[^\n|]*(?:-[a-z]*d|-[a-z]*-decode|--decode)[^\n|]*\|\s*(?:sh|bash|zsh|fish|pwsh|powershell|python[0-9]?)\b", re.I), "拒绝解码后直接执行脚本"),
     # curl/wget 之后用 && 或 ; 接 shell 执行（无管道的下载执行变形）。
@@ -56,7 +54,8 @@ _TEXT_SINKS = frozenset({
 })
 
 # 只是"包装器"、真正执行的是它后面那个程序的前缀词。
-_WRAPPERS = frozenset({"sudo", "doas", "env", "nohup", "time", "nice", "setsid", "command", "exec", "xargs"})
+_WRAPPERS = frozenset({"sudo", "doas", "env", "nohup", "time", "nice", "setsid", "command", "exec", "xargs", "call"})
+_EXECUTION_CONTEXTS = _WRAPPERS | {'start', 'start-process', 'saps', 'wsl', 'wsl.exe', 'busybox', 'iex', 'invoke-expression', 'if', 'for'}
 
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _QUOTED = re.compile(r"""('[^']*'|"[^"]*")""")
@@ -106,12 +105,13 @@ def _split_unquoted(command: str) -> list[str]:
 
 def _segment_head(segment: str) -> str:
     """取该段的程序名（去目录、去包装器前缀、跳过 VAR= 赋值）。"""
-    for token in segment.lstrip(";&|\n \t").split():
+    for token in re.findall(r'''"[^"]*"|'[^']*'|[^\s]+''', segment.lstrip(";&|\n \t")):
+        token = token.strip('"\'')
         if _ASSIGNMENT.match(token):
             continue
         if token.lower() in _WRAPPERS:
             continue
-        return Path(token).name.lower()
+        return token.replace('\\', '/').rsplit('/', 1)[-1].lower()
     return ""
 
 
@@ -139,6 +139,34 @@ def _reveal_substitutions(command: str) -> str:
     return command
 
 
+def _disk_invocation(command: str, depth: int = 0) -> bool:
+    """Recognize executable positions, not Format-Table/-Format or dotnet format.
+
+    This is a conservative deny check, not a full shell parser or sandbox.
+    Explicit interpreter sources and substitutions are checked independently.
+    """
+    if depth > 8:
+        return False
+    for match in _SUBSTITUTION.finditer(command):
+        if _disk_invocation(match[1] if match[1] is not None else match[2], depth + 1):
+            return True
+    for part in _split_unquoted(command):
+        head = _segment_head(part)
+        if head in {'format', 'format.com', 'diskpart', 'diskpart.exe'}:
+            return True
+        # Option-bearing execution wrappers can put arguments before the real
+        # executable. Keep the previous conservative deny for those contexts.
+        first = part.lstrip(';&|\n \t').split(maxsplit=1)
+        if first and first[0].lower() in _EXECUTION_CONTEXTS and re.search(
+                r'(?<![\w.-])(?:format(?:\.com)?|diskpart(?:\.exe)?)(?=\s|$)', part, re.I):
+            return True
+        if head in {'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe', 'sh', 'bash'}:
+            source = re.search(r'(?:^|\s)(?:/[ck]|-(?:c|command))\s+(.+)', part, re.I | re.S)
+            if source and _disk_invocation(source[1].strip().strip('"\''), depth + 1):
+                return True
+    return False
+
+
 def dangerous_command_reason(command: str) -> str | None:
     # 两步：
     # 1. 抹掉"纯文本命令"段的引号实参——`echo "rm -rf /"` 只是在输出这串文字，
@@ -147,7 +175,10 @@ def dangerous_command_reason(command: str) -> str | None:
     # 2. 余下部分统一去引号——为的是认出 `rm -rf "/"`、`rm -rf '$HOME'` 这种
     #    "引号包着受保护目标"的写法——再剥开命令替换，让替换体内的破坏性命令
     #    也进入模式匹配。
-    candidate = _mask_text_sink_arguments(command).replace("\"", "").replace("'", "")
+    masked = _mask_text_sink_arguments(command)
+    candidate = masked.replace("\"", "").replace("'", "")
+    if _disk_invocation(masked) or _disk_invocation(candidate):
+        return '拒绝破坏性磁盘操作'
     for pattern, reason in _PATTERNS:
         if pattern.search(_reveal_substitutions(candidate)):
             return reason

@@ -55,6 +55,26 @@ class PermissionNeeded(UiEvent):
 
 
 @dataclass(frozen=True)
+class PreviewRequested(UiEvent):
+    url: str
+    future: object
+    loop: object
+
+    def respond(self, payload):
+        def complete():
+            if not self.future.done():
+                self.future.set_result(payload)
+        try:
+            self.loop.call_soon_threadsafe(complete)
+        except RuntimeError:
+            pass  # The owning turn/worker has already closed.
+
+    def reject(self, code='preview_unavailable', message='右侧预览当前不可用，请回到发起操作的会话后重试。'):
+        self.respond({'status': 'error', 'target': 'panel', 'requested_url': self.url,
+                      'code': code, 'message': message})
+
+
+@dataclass(frozen=True)
 class PromptGateDone(UiEvent):
     decision: object
 
@@ -128,6 +148,7 @@ def from_legacy(item):
     """Compatibility for old embedders; production producers use dataclasses."""
     kind, *payload = item
     constructors = {"event": ModelEvent, "status": Stage, "permission": PermissionNeeded,
+                    "open_preview": PreviewRequested,
                     "prompt_gate": PromptGateDone, "finished": Finished, "error": Failure,
                     "cancelled": Cancelled, "command": CommandOutput, "command_usage": Usage,
                     "command_lock": InputLock, "command_assistant": AssistantMessage,
@@ -173,6 +194,7 @@ def bind_events(channel, identity=None):
     class LegacySink:
         def put(self, event):
             names = {ModelEvent: "event", Stage: "status", PermissionNeeded: "permission",
+                     PreviewRequested: "open_preview",
                      PromptGateDone: "prompt_gate", Finished: "finished", Failure: "error",
                      Cancelled: "cancelled", CommandOutput: "command", Usage: "command_usage",
                      InputLock: "command_lock", AssistantMessage: "command_assistant",

@@ -165,6 +165,7 @@ class AnthropicProvider:
         self._capabilities = cfg.capabilities
         # 思考打开时不能同时带 temperature/top_p（Anthropic 会拒绝），在构造期就定好。
         self._gen_options = generation_options(cfg)
+        self._routine_gen_options = generation_options(cfg, routine=True)
 
     @property
     def name(self) -> str:
@@ -210,7 +211,8 @@ class AnthropicProvider:
             "messages": messages,
         }
         # 采样参数先铺底、结构字段后覆盖：用户 params 能调 temperature，但不能顶掉 messages。
-        kwargs = {**self._gen_options, **kwargs}
+        options = self._routine_gen_options if req.routine_continuation else self._gen_options
+        kwargs = {**options, **kwargs}
         # 3. system：顶层独立参数（与 OpenAI 系"塞 messages 首条"不同）+ 缓存断点。
         #    只放会话级稳定内容；每轮变化的上下文已在消息尾部（见 _append_context_tail）。
         system_blocks = []

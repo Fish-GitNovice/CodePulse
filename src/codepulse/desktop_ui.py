@@ -9,7 +9,7 @@ from PySide6.QtCore import (
     QEasingCurve, QEvent, QObject, QPointF, Property, QPropertyAnimation, QRectF, Qt, QTimer, Signal,
 )
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QComboBox, QPushButton, QWidget
+from PySide6.QtWidgets import QComboBox, QPushButton, QStyle, QStyleOptionButton, QWidget
 
 from . import desktop_theme as theme
 from .font_catalog import FONT_STACK
@@ -254,24 +254,46 @@ class SectionHeading(QPushButton):
     def __init__(self):
         super().__init__()
         self.setCheckable(True)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         from .desktop_navigation_animation import HeightDisclosure
         self.chevron = ChevronAnimator(self, duration=HeightDisclosure.DURATION)
         self.chevron.changed.connect(self.update)
         self.toggled.connect(lambda checked: self.chevron.set_open(checked, animate=self.isVisible()))
 
+    def sizeHint(self):
+        return super().sizeHint() + self._arrow_space()
+
+    def _arrow_space(self):
+        from PySide6.QtCore import QSize
+        from .desktop_typography import ui_px
+        return QSize(ui_px(22), 0)
+
+    def _heading_geometry(self):
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        content = self.style().subElementRect(QStyle.SubElement.SE_PushButtonContents, option, self)
+        room = self._arrow_space().width()
+        text_rect = QRectF(content).adjusted(0, 0, -room, 0)
+        text = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, max(0, round(text_rect.width())))
+        x = text_rect.left() + self.fontMetrics().horizontalAdvance(text) + room / 2
+        dpr = self.devicePixelRatioF()
+        center = QPointF(round(x * dpr) / dpr, round(text_rect.center().y() * dpr) / dpr)
+        return option, text_rect, text, center
+
     def paintEvent(self, event):
-        super().paintEvent(event)
+        option, text_rect, text, center = self._heading_geometry()
         with QPainter(self) as painter:
+            # Use one content rectangle for label, count and arrow. Native text
+            # painting includes QSS padding; the old arrow calculation did not.
+            option.text = ''
+            self.style().drawControl(QStyle.ControlElement.CE_PushButton, option, painter, self)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            x = self.fontMetrics().horizontalAdvance(self.text()) + 8
-            # 不同标题文字宽度在缩放后可能落在半像素上，统一对齐物理像素，
-            # 让空间与最近的箭头保持相同的线宽和轮廓。
-            dpr = self.devicePixelRatioF()
-            center = QPointF(round((x + 3) * dpr) / dpr,
-                             round(self.height() / 2 * dpr) / dpr)
+            painter.setFont(self.font())
+            painter.setPen(option.palette.buttonText().color())
+            painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
             draw_chevron(painter, center,
-                         size=3.2, direction="down",
+                         size=3.2, direction="down", color=option.palette.buttonText().color(),
                          angle=self.chevron.angle / 2 - 90.0)
 
 

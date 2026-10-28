@@ -322,8 +322,90 @@ def test_partial_json_is_parsed_only_when_closed_and_error_is_distinct(rows):
     row.stream.apply({'t': 'turn.stop', 'turnId': 't', 'reason': 'error',
                       'error': {'code': 'network', 'message': '连接中断'}})
     row.stream.flush()
-    assert '错误 [network]' in row.body.toPlainText()
+    assert row.failure_card.details.text() == '网络连接失败，请检查网络后重试。'
+    assert row.failure_card.details.isVisible()
     assert row.body.cursorWidth() == 0
+
+
+def test_quota_failure_preserves_unflushed_answer_and_keeps_error_separate(rows, app):
+    row = rows()
+    row.append('已经生成的 **正文**。\n\n```python\nprint(42)')
+    row.stream.finish('error', {'code': 'LLMError', 'message': 'Free quota exhausted. AllocationQuota.FreeTierOnly'})
+    assert '已经生成的' in row.body.toPlainText() and 'print(42)' in row.body.toPlainText()
+    assert 'Free quota' not in row.copy_text()
+    assert '额度不足' in row.failure_card.details.text()
+    assert row.failure_card.isVisible() and row.failure_card.details.isVisible()
+    row.stream.flush()
+    row.stream.flush()
+    assert row.column_layout.indexOf(row.failure_card) >= 0
+    assert row.body.toPlainText().count('print(42)') == 1
+    assert row.failure_card.details.isVisible()
+    assert row.failure_card.details.text() == '模型额度不足，请充值或切换模型。'
+    assert row.stream.state.error['message'] == 'Free quota exhausted. AllocationQuota.FreeTierOnly'
+
+
+@pytest.mark.parametrize('code,message,expected', [
+    ('request_error', "OpenAI API 错误：Error code: 403 - {'error': {'message': 'Free quota exhausted. "
+     "To continue accessing the model on a paid basis, please add funds.', "
+     "'type': 'AllocationQuota.FreeTierOnly'}, 'request_id': 'private-request-123'}",
+     '模型额度不足，请充值或切换模型。'),
+    ('request_error', 'Error code: 429 - insufficient_quota', '模型额度不足，请充值或切换模型。'),
+    ('AuthenticationError', 'unauthorized', '模型认证失败，请检查 API 密钥。'),
+    ('request_error', 'Error code: 401 - unauthorized', '模型认证失败，请检查 API 密钥。'),
+    ('request_error', 'Error code: 403 - forbidden', '暂无模型访问权限，请检查账号或切换模型。'),
+    ('RateLimitError', 'too many requests', '请求过于频繁，请稍后重试。'),
+    ('request_error', 'HTTP 429', '请求过于频繁，请稍后重试。'),
+    ('PromptTooLongError', 'maximum context length exceeded', '对话内容过长，请压缩对话或新建任务。'),
+    ('request_error', 'model_not_found', '模型不可用，请检查模型设置或切换模型。'),
+    ('request_error', 'content_filter', '请求未通过服务审核，请调整内容后重试。'),
+    ('NetworkError', 'Error code: 503 - connection error', '模型服务暂时不可用，请稍后重试。'),
+    ('request_error', "{'status_code': 502, 'request_id': 'private-request-123'}", '模型服务暂时不可用，请稍后重试。'),
+    ('APITimeoutError', 'Request timed out', '请求超时，请稍后重试。'),
+    ('network', '连接中断', '网络连接失败，请检查网络后重试。'),
+    ('ResponseIncompleteError', 'truncated', '回复未完整生成，请重试或继续。'),
+    ('request_error', '保存会话失败：磁盘不可写', '保存会话失败：磁盘不可写'),
+    ('request_error', "未知接口错误：{'error': 'unknown', 'request_id': 'private-request-123'}", '请求失败，请稍后重试。'),
+    ('request_error', '未知异常\n' + '诊断信息' * 100, '请求失败，请稍后重试。'),
+    ('request_error', '', '请求失败，请稍后重试。'),
+])
+def test_failure_messages_are_concise_without_exposing_provider_payload(code, message, expected):
+    from codepulse.stream_widgets import failure_text
+
+    error = {'code': code, 'message': message}
+    assert failure_text(error) == expected
+    assert error == {'code': code, 'message': message}
+
+
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+def test_failure_is_plain_visible_text_without_card_or_explanations(rows, app, mode):
+    from PySide6.QtWidgets import QAbstractButton
+    from PySide6.QtGui import QPalette
+    from codepulse import desktop_theme as theme
+
+    previous = theme.current()
+    try:
+        theme.set_theme(mode)
+        row = rows(False)
+        row.append('已生成的正文。')
+        row.show_failure({'code': 'network', 'message': '连接失败 <server> & timeout'})
+        theme.refresh_widgets(row)
+        settle(app)
+        notice = row.failure_card
+        assert notice.details.isVisible()
+        assert notice.details.text() == '请求超时，请稍后重试。'
+        assert notice.details.textFormat() == Qt.TextFormat.PlainText
+        assert notice.details.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByMouse
+        assert notice.details.palette().color(QPalette.ColorRole.WindowText) == theme.token_color('ink')
+        assert notice.layout().count() == 1 and not notice.findChildren(QAbstractButton)
+        assert notice.layout().contentsMargins().isNull()
+        assert 'background:transparent; border:0;' in notice.styleSheet()
+        assert '已保留' not in notice.accessibleName()
+        assert row.copy_text() == '已生成的正文。'
+        row.show_failure({'code': 'quota', 'message': 'insufficient_quota'})
+        assert row.failure_card is notice
+        assert notice.details.text() == '模型额度不足，请充值或切换模型。'
+    finally:
+        theme.set_theme(previous)
 
 
 def test_raw_html_and_executable_links_are_inert(rows):

@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from pathlib import Path
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, QTimer
-from PySide6.QtGui import QCursor, QColor, QFontMetrics, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
+from PySide6.QtGui import QCursor, QColor, QFontMetrics, QFontMetricsF, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidgetItem, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget, QTabBar, QFrame, QLayout
 
 from . import desktop_theme as theme, desktop_typography as typography
@@ -12,7 +12,7 @@ from .desktop_popup import HoverCard
 from .desktop_project_menu import ProjectActions
 from .desktop_session_cache import session_key
 from .desktop_typography import text_font
-from .desktop_ui import elide, ui_font
+from .desktop_ui import ui_font
 from .glass.chrome import SessionList
 from .session.projects import ProjectRegistry
 from .sessions import time_ago
@@ -44,6 +44,19 @@ class ConversationDelegate(QStyledItemDelegate):
     ROW_HEIGHT = 52
     COMPACT_ROW_HEIGHT = 30
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._font_key = None
+
+    def _prepare_fonts(self, compact):
+        key = (compact, typography.ui_scale(), typography.FONT_STACK)
+        if key != self._font_key:
+            self._title_font = ui_font(13 if compact else 14, 500, tracking=0)
+            self._detail_font = ui_font(12)
+            self._title_metrics = QFontMetricsF(self._title_font)
+            self._detail_metrics = QFontMetricsF(self._detail_font)
+            self._font_key = key
+
     @staticmethod
     def _compact(option) -> bool:
         widget = getattr(option, "widget", None)
@@ -56,6 +69,7 @@ class ConversationDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         compact = self._compact(option)
+        self._prepare_fonts(compact)
         area = (QRectF(option.rect).adjusted(1, 1, -1, -1) if compact
                 else QRectF(option.rect).adjusted(1, 3, -2, -3))
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
@@ -74,8 +88,7 @@ class ConversationDelegate(QStyledItemDelegate):
         ink = theme.token_color("ink" if selected else "ink_soft")
         if selected:
             ink = theme.token_color("ink")
-        title_font = ui_font(13 if compact else 14, 500, tracking=0)
-        painter.setFont(title_font)
+        painter.setFont(self._title_font)
         painter.setPen(ink)
         # Indent the title, while keeping the task's rounded surface as wide as
         # its project row. Indenting the whole list cuts off its left side.
@@ -94,17 +107,19 @@ class ConversationDelegate(QStyledItemDelegate):
             painter.drawEllipse(QPointF(area.left() + 5.5, area.center().y()), 2.0, 2.0)
         # Status dots disable the outline; restore the text pen before the title.
         painter.setPen(ink)
-        title = elide(index.data() or "", title_font, max(1, area.width() - (left - area.left()) - reserve))
+        title = self._title_metrics.elidedText(index.data() or "", Qt.TextElideMode.ElideRight,
+                                               max(1, round(area.width() - (left - area.left()) - reserve)))
         top = area.top() + (1 if compact else typography.ui_px(4))
         painter.drawText(QRectF(left, top, area.width() - (left - area.left()) - reserve, area.height() if compact else typography.ui_px(23)),
                          Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, title)
         payload = index.data(TIP_ROLE)
         if payload and not compact:
             _, updated, project = payload
-            detail_font = ui_font(12)
-            painter.setFont(detail_font)
+            painter.setFont(self._detail_font)
             painter.setPen(theme.token_color("muted"))
-            detail = elide(f"{project}  ·  {time_ago(updated) if updated else '刚刚'}", detail_font, area.width() - 25)
+            detail = self._detail_metrics.elidedText(
+                f"{project}  ·  {time_ago(updated) if updated else '刚刚'}", Qt.TextElideMode.ElideRight,
+                max(1, round(area.width() - 25)))
             painter.drawText(QRectF(left, area.top()+typography.ui_px(28), area.width()-25, typography.ui_px(19)), Qt.AlignmentFlag.AlignVCenter, detail)
         if show_menu:
             # Paint real dots at the display's DPR. The font's ellipsis glyph
@@ -444,7 +459,8 @@ class SidebarNavigation:
         for index in range(w.project_tree_layout.count()):
             widget = w.project_tree_layout.itemAt(index).widget()
             if widget is not None:
-                widget.show()
+                if not hasattr(widget, 'reveal') or widget.reveal.expanded:
+                    widget.show()
         # 树的真实高度要当场定下来：`widgetResizable` 的滚动区只在自身尺寸变化时
         # 重算内容高度，而刷新项目时滚动区并没变——不把最小高度写上，内容再高
         # 也会被压进视口，滚动条永远是 0，恢复滚动位置也就无从谈起。
@@ -483,8 +499,12 @@ class SidebarNavigation:
                 lambda pos, p=project, source=row: self.project_actions.show(p, source.mapToGlobal(pos)))
         w.project_tree_layout.addWidget(row)
         w.project_buttons[project] = row
-        if project in self.expanded and sessions:
-            w.project_tree_layout.addWidget(self._session_group(project, sessions))
+        if sessions:
+            # Prepare the small preview during metadata refresh, before a click
+            # starts the animation. Closed spaces retain their five cached rows.
+            group = self._session_group(project, sessions)
+            group.reveal.set_expanded(project in self.expanded, group.layout().sizeHint().height())
+            w.project_tree_layout.addWidget(group)
 
     def _session_group(self, project, sessions):
         """展开项目下的会话：背景铺满行，只将标题缩进一个层级。"""

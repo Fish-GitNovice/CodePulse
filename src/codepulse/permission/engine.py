@@ -9,7 +9,7 @@ from typing import Any, Awaitable, Callable
 
 from .blacklist import dangerous_command_reason
 from .commands import command_kind, command_parts
-from ..shell_runtime import SHELL_NAMES, command_identity
+from ..shell_runtime import SHELL_NAMES, command_identity, validate_run_options
 from .models import PermissionDecision, PermissionMode, PermissionRequest
 from .persist import persist_local_allow, persist_local_directory
 from .rule import RuleSet, normalize_tool
@@ -20,7 +20,7 @@ READ_TOOLS = PATH_READ_TOOLS | {"find", "search", "load_skill"}
 WRITE_TOOLS = {"write", "edit", "generate_image", "generate_video"}
 COMMAND_TOOLS = {"run"}
 NETWORK_TOOLS = {"web_search", "web_fetch", "get_weather"}
-AUTOMATION_TOOLS = {"browser", "browser_snapshot", "schedule", "schedule_list"}
+AUTOMATION_TOOLS = {"browser", "browser_snapshot", "open_preview", "schedule", "schedule_list"}
 SKILL_TOOLS = {"load_skill", "install_skill"}
 FILE_TOOLS = READ_TOOLS | WRITE_TOOLS
 
@@ -35,7 +35,8 @@ def _content(tool: str, args: dict[str, Any]) -> str:
             return " ".join(str(args.get(key, "")) for key in ("province", "city", "location_id")).strip()
         return str(args.get("query" if tool == "web_search" else "url", ""))
     if tool == "run":
-        return command_identity(str(args.get("command", "")), args.get("shell"))
+        return command_identity(str(args.get("command", "")), args.get("shell"),
+                                env=args.get('env'), expected_exit_codes=args.get('expected_exit_codes'))
     if tool in WRITE_TOOLS | PATH_READ_TOOLS:
         return str(args.get("path", ""))
     if tool == "load_skill":
@@ -131,7 +132,11 @@ class PermissionEngine:
         if tool in AUTOMATION_TOOLS:
             from ..automation.specs import validate
             try:
-                validate(tool, args)
+                if tool == 'open_preview':
+                    from ..tool.preview import preview_url
+                    preview_url(args)
+                else:
+                    validate(tool, args)
             except ValueError as exc:
                 return PermissionDecision('deny', str(exc), 'invalid_arguments')
             value = _content(tool, args)
@@ -148,7 +153,8 @@ class PermissionEngine:
                 return PermissionDecision('allow', '本次会话已允许此操作', 'session_allow')
             if self.mode == 'bypassPermissions':
                 return PermissionDecision('allow', 'bypassPermissions 模式', 'mode_allow')
-            reason = ('浏览器操作可能提交表单、访问账号或保存文件，需要确认具体操作' if tool == 'browser'
+            reason = ('将在右侧浏览器加载指定网址，需要确认访问地址' if tool == 'open_preview'
+                      else '浏览器操作可能提交表单、访问账号或保存文件，需要确认具体操作' if tool == 'browser'
                       else '将修改持久化任务，关闭应用后仍可执行；后台沿用当前权限，待确认操作会停止')
             return PermissionDecision('ask', reason, 'automation_confirmation')
         if tool in NETWORK_TOOLS:
@@ -205,8 +211,15 @@ class PermissionEngine:
         for key in required:
             if not isinstance(args.get(key), str) or (key not in {"content", "new_string"} and not args[key].strip()):
                 return PermissionDecision("deny", f"参数 {key} 必须为有效字符串", "invalid_arguments")
-        optional = {"path", "glob"} if tool == "search" else {"path"} if tool == "find" else {"size", "duration_seconds", "preset", "audio", "steps"} if tool == "generate_video" else {"size", "preset", "steps"} if tool == "generate_image" else {"timeout", "shell"} if tool == "run" else {"offset", "limit"} if tool == "read" else {"index", "mode"} if tool == "read_document_image" else set()
+        optional = {"path", "glob"} if tool == "search" else {"path"} if tool == "find" else {"size", "duration_seconds", "preset", "audio", "steps"} if tool == "generate_video" else {"size", "preset", "steps"} if tool == "generate_image" else {"timeout", "shell", "env", "expected_exit_codes"} if tool == "run" else {"offset", "limit"} if tool == "read" else {"index", "mode"} if tool == "read_document_image" else set()
+        if tool == 'run':
+            try:
+                validate_run_options(args)
+            except ValueError as exc:
+                return PermissionDecision('deny', str(exc), 'invalid_arguments')
         for key, item in args.items():
+            if tool == 'run' and key in {'env', 'expected_exit_codes'}:
+                continue  # Validated together at both execution boundaries.
             if tool == 'read_document_image' and key == 'mode':
                 if not isinstance(item, str) or item not in {'page', 'embedded'}:
                     return PermissionDecision('deny', 'mode 必须是 page 或 embedded', 'invalid_arguments')
@@ -269,7 +282,7 @@ class PermissionEngine:
             exact = self.rules.evaluate(tool, value, exact_only=True)
             if exact and exact[0] == "allow":
                 rule = exact
-            elif parts:
+            elif parts and not args.get('env') and args.get('expected_exit_codes', [0]) == [0]:
                 segment_rules = [self.rules.evaluate(tool, part) for part in parts]
                 rule = segment_rules[0] if all(item and item[0] == "allow" for item in segment_rules) else None
             else:
@@ -301,7 +314,7 @@ class PermissionEngine:
         if (tool, value) in self._session_allows:
             return PermissionDecision("allow", "本次会话已允许", "session_allow")
 
-        if tool == "run":
+        if tool == "run" and not args.get('env'):
             kind = command_kind(args["command"], self.sandbox)
             if kind == "read_only":
                 return PermissionDecision("allow", "安全只读命令", "safe_command")

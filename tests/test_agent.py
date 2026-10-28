@@ -168,6 +168,53 @@ def test_failed_stream_cannot_execute_buffered_call(tmp_path):
     assert conv.history[-2].tool_results[0].is_error
 
 
+def test_failed_stream_persists_generated_text_separately_from_failure(tmp_path):
+    from codepulse.llm.errors import LLMError
+    from codepulse.sessions import load_session, save_session
+    error = 'Error code: 403 - Free quota exhausted. AllocationQuota.FreeTierOnly'
+    conv, provider, events = execute(tmp_path, [[
+        TextDelta('已经生成的内容。\n\n```python\n'), TextDelta('print(42)\n'), LLMError(error),
+    ]])
+    assert events[-1].err and len(provider.requests) == 1
+    assert conv.history[-1].content == '已经生成的内容。\n\n```python\nprint(42)\n'
+    assert conv.history[-1].turn_status == 'failed'
+    assert conv.history[-1].turn_error == error
+    save_session(str(tmp_path), 'failed-partial', conv)
+    _, restored = load_session(str(tmp_path), 'failed-partial')
+    assert restored.history[-1].content == conv.history[-1].content
+    assert restored.history[-1].turn_error == error
+
+
+def test_failed_followup_preserves_completed_tools_and_partial_answer(tmp_path):
+    from codepulse.llm.errors import LLMError
+    conv, provider, events = execute(tmp_path, [
+        [TextDelta('先创建文件。'),
+         ToolCallComplete('saved-write', 'write', {'path': 'preserved.txt', 'content': 'actual artifact'}),
+         StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('文件已经创建，下一步启动服务。'), LLMError('Free quota exhausted')],
+    ])
+    assert (tmp_path/'preserved.txt').read_text(encoding='utf-8') == 'actual artifact'
+    assert len(provider.requests) == 2 and events[-1].err
+    assert conv.history[1].content == '先创建文件。'
+    assert conv.history[2].tool_results[0].tool_use_id == 'saved-write'
+    assert not conv.history[2].tool_results[0].is_error
+    assert conv.history[-1].content == '文件已经创建，下一步启动服务。'
+    assert conv.history[-1].turn_status == 'failed'
+
+
+def test_failed_followup_without_new_text_keeps_earlier_generated_content(tmp_path):
+    from codepulse.llm.errors import LLMError
+    conv, _, events = execute(tmp_path, [
+        [TextDelta('已经检查了目录。'), ToolCallComplete('listing', 'find', {'pattern': '*'}),
+         StreamEnd(stop_reason='tool_calls')],
+        [LLMError('Free quota exhausted')],
+    ])
+    assert events[-1].err
+    assert conv.history[1].content == '已经检查了目录。'
+    assert conv.history[-1].turn_status == 'failed'
+    assert conv.history[-1].turn_error == 'Free quota exhausted'
+
+
 def test_duplicate_call_id_rejected_before_effects(tmp_path):
     call = ToolCallComplete('a', 'write', {'path': 'bad', 'content': 'bad'})
     conv, provider, events = execute(tmp_path, [[call, call, StreamEnd(stop_reason='tool_calls')]])

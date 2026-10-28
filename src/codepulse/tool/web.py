@@ -477,8 +477,10 @@ class WebSearch(BaseTool):
                 source_urls = {entry['url'] for entry in sources}
                 selected = sorted(selected, key=lambda item: item['url'] not in source_urls)[:6]
             next_action = (
-                'sources 已附带来源正文节选。据此核对并直接回答，在结论旁给出 Markdown 来源链接；'
-                '节选不足以支撑结论时再用 web_fetch 读取具体链接或换关键词继续搜索。'
+                'sources 已附带来源正文节选，仅表示正文可读，不代表身份、原话、完整观点或热度已经核实。'
+                '逐项核对后只回答有依据的部分，在结论旁给出返回 URL 的 Markdown 来源链接；'
+                '转述不得冒充原文，节选不足以支撑结论时用 web_fetch 读取具体链接或换关键词继续搜索，'
+                '页面依赖脚本且本轮有浏览器控制工具时可尝试公开页面，不绕过登录、验证码或付费限制。'
                 if sources else
                 '未能读取任何来源正文。回答具体事实前必须用 web_fetch 读取其他来源，或换关键词继续搜索；'
                 '不要重复读取已经失败的链接，不要只凭标题或摘要下结论，也不要反问用户已提供的信息。'

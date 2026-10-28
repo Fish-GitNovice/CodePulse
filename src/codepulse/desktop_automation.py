@@ -220,9 +220,13 @@ class AutomationPage(QWidget):
         policy = dict(spec.get('execution', {}))
         if spec['kind'] == 'agent' and (choice := self.detail.model.currentData()):
             choice = tuple(choice)
+            previous = (policy.get('provider_name'), policy.get('provider_model'),
+                        policy.get('model_scope', ''), policy.get('model_config_path', ''))
             policy.update(provider_name=choice[0], provider_model=choice[1])
+            if len(choice) == 4 and choice[2]:
+                policy.update(model_scope=choice[2], model_config_path=choice[3])
             # A model change must not carry unsupported reasoning parameters.
-            if choice != (spec.get('execution', {}).get('provider_name'), spec.get('execution', {}).get('provider_model')):
+            if choice != previous:
                 policy.pop('reasoning_level', None)
             arguments['_execution'] = policy
         self.followup_pending = (task['id'], self.detail.input.toPlainText())
@@ -254,8 +258,11 @@ class AutomationPage(QWidget):
                 saved_policy = original.get('execution', {})
                 policy['allowed_tools'] = saved_policy.get('allowed_tools', [])
                 if self.form.model.currentData() is None:
+                    for key in ('model_scope', 'model_config_path'):
+                        policy.pop(key, None)
                     policy.update({key: value for key, value in saved_policy.items()
-                                   if key in {'provider_name', 'provider_model', 'reasoning_level'}})
+                                   if key in {'provider_name', 'provider_model', 'reasoning_level',
+                                              'model_scope', 'model_config_path'}})
             # Retain the existing interval anchor and exact seconds when only
             # editing the task text/model; the form displays whole minutes.
             if (arguments['trigger'] == original.get('trigger') == 'interval'

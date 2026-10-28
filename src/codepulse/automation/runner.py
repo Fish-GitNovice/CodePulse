@@ -95,7 +95,8 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
 
 async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: str | None = None):
     from ..agent import Agent
-    from ..config import load_effective
+    from ..config import ConfigError
+    from ..model_scope import load_execution_config, validate_execution_source
     from ..conversation import Conversation
     from ..llm import new_provider, summary_provider_for
     from ..permission import PermissionEngine
@@ -132,10 +133,15 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
             original = store.run_spec(resume_from)
             if spec.get('execution') != original.get('execution') or spec.get('prompt') != original.get('prompt'):
                 raise RecoveryBlocked('续做必须沿用原执行定义和权限快照')
-        config = load_effective(project)
         policy = spec.get('execution', {})
+        try:
+            config = load_execution_config(project, policy)
+        except (ConfigError, ValueError, OSError) as exc:
+            raise RecoveryBlocked('模型配置来源不可用，请更新任务并重新选择模型；未回退到其他配置。') from exc
         if resume_from:
             current_policy = store.get(task_id, project)['spec'].get('execution', {})
+            if validate_execution_source(policy) != validate_execution_source(current_policy):
+                raise RecoveryBlocked('当前任务的模型来源已改变，请重新授权，不能沿用原执行自动续做')
             levels = ['default', 'acceptEdits', 'bypassPermissions']
             policy = dict(policy)
             policy['permission_mode'] = levels[min(levels.index(policy.get('permission_mode', 'default')),
@@ -146,8 +152,10 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
                 raise RecoveryBlocked('当前任务的 MCP 授权已改变，不能沿用原执行自动续做')
         selected = [item for item in config.providers if
                     item.name == policy.get('provider_name') and item.model == policy.get('provider_model')]
-        if policy.get('provider_name') and not selected:
-            raise ValueError('创建任务时的模型连接已改变，请更新任务以重新授权当前模型')
+        if (policy.get('provider_name') or validate_execution_source(policy)) and not selected:
+            raise RecoveryBlocked('创建任务时的模型连接已改变，请更新任务以重新授权当前模型')
+        if not config.providers:
+            raise RecoveryBlocked('当前模型配置没有可用连接，请先添加模型后再运行任务')
         from ..reasoning import with_reasoning_level
         provider_config = selected[0] if selected else config.providers[0]
         provider = new_provider(with_reasoning_level(provider_config, policy.get('reasoning_level', '')))

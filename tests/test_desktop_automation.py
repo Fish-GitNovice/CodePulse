@@ -86,7 +86,8 @@ def test_template_saves_task_and_selects_returned_id(task_workspace):
     assert created['trigger'] == 'cron' and created['cron'] == '0 8 * * 5'
     assert sum(method == 'schedule' for method, _project, _args in calls) == 1
     assert created['_execution'] == {'permission_mode': 'default', 'allowed_tools': ['deliver', 'read', 'web_search'], 'mcp_servers': {}, 'mcp_tool_scope': 'servers',
-                                      'provider_name': 'local', 'provider_model': 'test-model'}
+                                      'provider_name': 'local', 'provider_model': 'test-model',
+                                      'model_scope': 'workspace', 'model_config_path': str(page.host.project / '.codepulse' / 'config.yaml')}
     assert page.selected_id() == 'b' * 32
     assert page.tasks_heading.text() == '已安排'
     assert page.task_list.item(0).text() == '周末好文推荐\n10月31日 · 星期六 08:00'
@@ -106,6 +107,53 @@ def test_template_saves_task_and_selects_returned_id(task_workspace):
     assert isinstance(page.detail.transcript, ChatTranscript)
     assert isinstance(page.detail.input, PromptEdit)
     assert not page.detail.input.toolTip()
+
+
+def test_task_form_freezes_global_model_source(task_workspace):
+    app, page, calls = task_workspace
+    page.host.model_scope = 'global'
+    page.host.user_config_path = page.host.project / 'global.yaml'
+    page.new_task()
+    source = dict(page.form.model_source)
+    page.host.model_scope = 'workspace'
+    page.form.name.setText('来源快照')
+    page.form.prompt.setPlainText('离线检查')
+    page.form.save_button.click()
+    wait_for(app, lambda: not page.jobs)
+    created = next(args for method, _, args in calls if method == 'schedule')
+    assert source['model_scope'] == 'global'
+    assert all(created['_execution'][key] == value for key, value in source.items())
+
+
+def test_edit_and_followup_preserve_source_until_model_is_reselected(task_workspace):
+    app, page, calls = task_workspace
+    page.host.model_scope = 'global'
+    page.host.user_config_path = page.host.project / 'global.yaml'
+    page.gallery.cards[0].click()
+    wait_for(app, lambda: not page.jobs)
+    original = next(args['_execution'] for method, _, args in calls if method == 'schedule')
+    page.host.model_scope = 'workspace'
+    page.edit_task()
+    assert page.form.model.currentData() is None
+    page.form.prompt.setPlainText('只改任务内容')
+    page.form.save_button.click()
+    wait_for(app, lambda: not page.jobs)
+    edited = [args for method, _, args in calls if method == 'schedule'][-1]
+    assert edited['_execution']['model_config_path'] == original['model_config_path']
+    assert edited['_execution']['model_scope'] == 'global'
+    page.detail.input.setPlainText('继续保留来源')
+    page.save_followup()
+    wait_for(app, lambda: not page.jobs)
+    followup = [args for method, _, args in calls if method == 'schedule'][-1]
+    assert followup['_execution']['model_scope'] == 'global'
+    page.detail.model.setCurrentIndex(0)
+    page.detail.input.setPlainText('明确换用当前工作区模型')
+    page.save_followup()
+    wait_for(app, lambda: not page.jobs)
+    changed = [args for method, _, args in calls if method == 'schedule'][-1]
+    assert changed['_execution']['provider_name'] == original['provider_name']
+    assert changed['_execution']['model_scope'] == 'workspace'
+    assert changed['_execution']['model_config_path'] != original['model_config_path']
 
 
 def test_task_chat_permission_selector_persists_full_policy(task_workspace):
@@ -384,7 +432,8 @@ def test_form_advanced_options_are_saved_with_selected_model(task_workspace):
     spec = normalize_spec(args)
     assert spec.get('notifications', 'all') == 'all' and spec['timeout_seconds'] == 300
     assert args['_execution'] == {'permission_mode': 'acceptEdits', 'allowed_tools': ['deliver', 'read', 'web_search'], 'mcp_servers': {}, 'mcp_tool_scope': 'servers',
-                                  'provider_name': 'second', 'provider_model': 'gpt-6.1-sol', 'reasoning_level': 'high'}
+                                  'provider_name': 'second', 'provider_model': 'gpt-6.1-sol', 'reasoning_level': 'high',
+                                  'model_scope': 'workspace', 'model_config_path': str(page.host.project / '.codepulse' / 'config.yaml')}
 
 
 def test_form_reminder_and_one_off_ignore_agent_and_expiry_controls(task_workspace):

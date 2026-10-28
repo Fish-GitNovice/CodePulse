@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from contextlib import aclosing
 
 from ..llm import Message, Request, StreamEnd, System, TextDelta, ToolCallComplete, ToolCallStart, stream_request
 from .manager import MemoryManager
@@ -26,7 +27,7 @@ class MemoryExtractor:
         self.in_progress = False
         self.pending_context: str | None = None
 
-    async def extract(self, context: str) -> list[str]:
+    async def extract(self, context: str, *, raise_errors: bool = False) -> list[str]:
         if self.in_progress:
             # Latest snapshot includes the recent previous turns; retain only one pending job.
             self.pending_context = context
@@ -38,6 +39,8 @@ class MemoryExtractor:
                 try:
                     saved.extend(await self._extract_once(context))
                 except Exception:
+                    if raise_errors:
+                        raise
                     logging.getLogger(__name__).debug("自动记忆提取失败", exc_info=True)
                 context = self.pending_context
                 self.pending_context = None
@@ -53,17 +56,20 @@ class MemoryExtractor:
         request = Request(messages=[Message("user", payload)], tools=[], system=System(stable=MEMORY_UPDATE_SYSTEM_PROMPT))
         events = stream_request(self.provider, request, tools=[])
         output: list[str] = []
+        output_length = 0
         complete = False
-        async for event in events:
-            if isinstance(event, TextDelta):
-                output.append(event.text)
-                if sum(map(len, output)) > 200_000:
-                    raise ValueError("memory response too large")
-            elif isinstance(event, (ToolCallStart, ToolCallComplete)):
-                raise ValueError("记忆提取不能调用工具")
-            elif isinstance(event, StreamEnd):
-                complete = event.stop_reason in {"end_turn", "stop"}
-                break
+        async with aclosing(events):
+            async for event in events:
+                if isinstance(event, TextDelta):
+                    output.append(event.text)
+                    output_length += len(event.text)
+                    if output_length > 200_000:
+                        raise ValueError("memory response too large")
+                elif isinstance(event, (ToolCallStart, ToolCallComplete)):
+                    raise ValueError("记忆提取不能调用工具")
+                elif isinstance(event, StreamEnd):
+                    complete = event.stop_reason in {"end_turn", "stop"}
+                    break
         if not complete:
             return []
         text = "".join(output).strip()

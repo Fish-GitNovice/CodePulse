@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import shlex
 import sys
@@ -27,6 +28,7 @@ from PySide6.QtWidgets import (
 
 from . import __version__
 from . import desktop_panels
+from . import model_scope
 from .agent import MAX_ITERATIONS
 from .desktop_attachments import IMAGE_SUFFIXES, MAX_IMAGES, encode_image, image_pixmap, preview_image, read_image
 from .desktop_document_attachments import DocumentAttachments
@@ -62,7 +64,7 @@ from .skills.active import ActiveSkills
 from .skills.catalog import load_catalog
 from .skills.executor import Executor
 from .tool import InstallSkillTool, LoadSkillTool, SkillTool, new_default_registry
-from .config import ConfigChangedError, ConfigError, effective_config_path, load, load_mcp_servers, remove_mcp_server, resolve_config_path, save_providers, upsert_mcp_server, user_config_path
+from .config import ConfigChangedError, ConfigError, load, load_mcp_servers, remove_mcp_server, save_providers, upsert_mcp_server, user_config_path
 from .conversation import Conversation
 from .mcp import MCPManager
 from .mcp.trust import remember_trust as remember_mcp_trust, server_fingerprint
@@ -115,11 +117,9 @@ from .glass import (
 )
 
 WINDOW_RADIUS = 8
-# 背景流光/星点的刷新周期，以及"多久没有用户操作就停掉它"。
+# 任务执行期间刷新用时与阶段；空间开合使用自己的动画时钟。
 LIGHT_INTERVAL_MS = 160
-IDLE_ANIMATION_SECONDS = 6.0
-# 这些事件代表"用户还在操作"：动画续期。Paint / Timer 之类的内部事件不算，
-# 否则一切换到空闲就又被自己的重绘续上了。
+# 用户输入和尺寸变化可以唤醒运行中任务的用时刷新；绘制和定时器事件不能续期。
 _ACTIVITY_EVENTS = frozenset({
     QEvent.Type.MouseMove,
     QEvent.Type.MouseButtonPress,
@@ -247,12 +247,19 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.mcp_trust_path = None
         # 项目 hooks 的信任库：同上，None 表示默认的 ~/.codepulse/hook_trust.yaml。
         self.hook_trust_path = None
+        # 项目模型配置的路由信任库：None 表示默认的 ~/.codepulse/config_trust.yaml。
+        # 项目里的 base_url / headers 只有在用户显式保存过模型后才生效。
+        self.config_trust_path = None
         # 被信任门挡下的项目级规则（见 hook/trust.py）；绑定项目时重算。
         self.pending_hook_rules: list = []
         # 用户级（全局）模型配置的位置：None 表示用默认的 ~/.codepulse/config.yaml。
         # 项目没有自己的 .codepulse/config.yaml 时就继承它。可覆盖，同样是为了测试
         # 不去读用户真实的全局配置。
         self.user_config_path = None
+        # 模型清单范围：跟随工作区（默认）还是所有工作区统一读全局配置。
+        # 存应用级设置而不是 per-project 偏好——它描述的正是"跨工作区怎么取配置"。
+        self.model_scope = model_scope.normalize(
+            self._settings.value("preferences/model_scope", model_scope.DEFAULT))
         self._reset_session_resources()
         self.plan_mode = False
         self._initial_project = self.project
@@ -347,12 +354,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._drain_timer.start(40)
         from .desktop_automation import resume_service_if_configured
         resume_service_if_configured(self)
-        # 装饰性背景动画（流光 + 星点）只在该动的时候跑：空闲 6 秒后停掉定时器，
-        # 否则静态界面永远以 ~6fps 全窗口重绘（背景图 + 渐变 + 150 个星点）。
+        # No ambient window repaint timer: task progress starts it when needed.
         self._light_timer = QTimer(self)
         self._light_timer.timeout.connect(self._refresh_light)
-        self._light_deadline = time.monotonic() + IDLE_ANIMATION_SECONDS
-        self._light_timer.start(LIGHT_INTERVAL_MS)
         QShortcut(QKeySequence("Ctrl+,"), self, activated=self.open_settings)
         QApplication.instance().installEventFilter(self)
         if start_on_home:
@@ -690,7 +694,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._sync_window_shape()
         self._refresh_topbar_icons()
         self._layout_stage()
-        # 从最小化/隐藏恢复：背景动画重新跑起来。
+        # 从最小化/隐藏恢复：运行中的任务继续刷新用时与阶段。
         self._keep_animating()
 
     def event(self, event):
@@ -998,12 +1002,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         max_width = max(1, self.stage.width()-2*(8+scroll_space))
         width = min(COMPOSER_WIDTH, max_width,
                     max(COMPOSER_MIN_WIDTH, round(self.stage.width()*COMPOSER_STAGE_RATIO)))
-        reading_width = width
-        reading_left = max(0, round((self.stage.width()-reading_width)/2))
         if (self.navigation_sidebar.isVisible()
                 and workspace is not None and workspace.isVisible()):
-            # 三栏打开时，输入框向两侧各扩出原留白的一半，消息列保持原宽。
-            width = min(max(1, self.stage.width()-16), round((self.stage.width()+width)/2))
+            # 三栏时放宽聊天列，同时保留滚动条需要的留白。
+            width = min(max_width, round((self.stage.width()+width)/2))
         self.plan_badge.setVisible(self.plan_mode)
         visible_controls = [self.toolbar.itemAt(index).widget() for index in range(self.toolbar.count())]
         visible_controls = [widget for widget in visible_controls if widget is not None and not widget.isHidden()]
@@ -1053,8 +1055,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 picker.setGeometry(x + 12,
                                    max(0, y - picker.height() - 4),
                                    picker_width, picker.height())
-        # Keep the reading column centered at every DPI. In three-pane mode
-        # only the composer extends into half of the original side margins.
+        # Use the final composer bounds for the reading column, including
+        # when the workspace opens or its divider changes the stage width.
         # The scroll area reaches the stage's right edge so its scrollbar sits
         # against the window edge like the reference; viewport margins keep the
         # messages themselves inside the centered reading column.
@@ -1063,7 +1065,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # Finish the fade at the input area's upper edge, without an empty gap.
         self.transcript.setGeometry(0, 0, transcript_width, max(1, y))
         self.transcript.set_reading_inset(
-            reading_left, transcript_width - reading_left - reading_width - scrollbar_width)
+            x, transcript_width - x - width - scrollbar_width)
         if self.transcript.geometry() != previous:
             # 阅读栏薄纱由舞台画，尺寸一变就得跟着重画一次。
             self.stage.update()
@@ -1113,11 +1115,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._layout_stage()
 
     def _refresh_light(self):
-        if self.busy:
-            # 跑任务时这盏灯还有实际作用：它驱动用时计时与阶段文案。
-            self._light_deadline = time.monotonic() + IDLE_ANIMATION_SECONDS
-        elif time.monotonic() >= self._light_deadline:
-            # 空闲：界面是静止的，没有东西需要重绘，把定时器停掉省 CPU。
+        if not self.busy:
             self._light_timer.stop()
             return
         if not self.isVisible() or self.isMinimized():
@@ -1130,8 +1128,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 activity.tick()
 
     def _keep_animating(self):
-        """有用户操作就把背景动画续期（必要时重新启动定时器）。"""
-        self._light_deadline = time.monotonic() + IDLE_ANIMATION_SECONDS
+        """Only task progress needs periodic refresh; navigation paints locally."""
+        if not self.busy:
+            self._light_timer.stop()
+            return
         if not self._light_timer.isActive():
             self._light_timer.start(LIGHT_INTERVAL_MS)
 
@@ -1175,6 +1175,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         topbar = getattr(self, "topbar", None)
         if topbar is not None:
             topbar.set_busy(value)
+        if hasattr(self, '_light_timer'):
+            self._keep_animating()
 
     def _set_status(self, text, *, timeout_ms=0):
         # A newer message replaces the previous notification and its timeout.
@@ -1779,15 +1781,16 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 raise ConfigChangedError("模型配置来源已改变，请重新打开设置后再保存。")
             path = save_providers(self.project, providers, user_config=self.user_config_path,
                                   expected_version=page.source_version(), config_path=path,
-                                  image_provider=page.image_provider(), image_defaults=page.image_defaults)
-            loaded = load(path)
+                                  image_provider=page.image_provider(), image_defaults=page.image_defaults,
+                                  trust_path=self.config_trust_path, trusted_sections=page.trusted_sections())
+            loaded = self._load_model_config_file(path)
             self.config = (replace(self.config, providers=loaded.providers, image_providers=loaded.image_providers)
                            if getattr(self, "_model_source_override", None) else loaded)
         except ConfigChangedError as exc:
             latest = self._model_config_path()
             try:
                 selected = self.providers[min(max(self.provider_index, 0), len(self.providers) - 1)].name
-                loaded = load(latest)
+                loaded = self._load_model_config_file(latest)
                 self.config = (replace(self.config, providers=loaded.providers, image_providers=loaded.image_providers)
                                if getattr(self, "_model_source_override", None) else loaded)
                 self.providers = self.config.providers
@@ -1857,16 +1860,42 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         except OSError as exc:
             self._set_status(f"保存设置失败：{exc}")
 
+    def _load_model_config_file(self, path):
+        """Load a model config, gating project-controlled routing fields.
+
+        ``~/.codepulse/config.yaml`` is maintained by the user, so it stays
+        trusted.  A ``<project>/.codepulse/config.yaml`` travels with the
+        repository: its ``base_url`` / ``headers`` may only route requests
+        after the user explicitly saved the model configuration once.
+        """
+        target = Path(path)
+        global_config = user_config_path(self.user_config_path)
+        try:
+            if os.path.normcase(str(target.resolve(strict=False))) == os.path.normcase(
+                    str(global_config.resolve(strict=False))):
+                return load(target)
+        except (OSError, ValueError, RuntimeError):
+            pass
+        project = (target.parent.parent
+                   if target.parent.name == ".codepulse" and target.name == "config.yaml"
+                   else None)
+        # A missing file has no routing fields to gate; keep the historical
+        # single-argument call so callers still get the "配置文件不存在" error.
+        if project is None or not target.is_file():
+            return load(target)
+        return load(target, project_root=project, trust_path=self.config_trust_path)
+
     def _model_config_path(self):
         return (getattr(self, "_model_source_override", None)
-                or effective_config_path(self.project, user_config=self.user_config_path))
+                or model_scope.save_path(self.project, self.model_scope,
+                                         user_config=self.user_config_path))
 
     def _reload_model_config(self):
         """Publish a valid external edit without replacing the conversation or drafts."""
         from .config import config_version
         path = self._model_config_path()
         try:
-            loaded = load(path)
+            loaded = self._load_model_config_file(path)
         except (OSError, ConfigError, UnicodeError):
             # YAML parser errors can contain source lines (including API keys).
             self._set_status("模型配置更新失败，继续使用上次有效配置。请检查配置文件格式与字段。")
@@ -1910,12 +1939,20 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         ``.codepulse/config.yaml`` 时继承 ``~/.codepulse/config.yaml``。两者都没有时
         仍按老路径报错（提示语与改造前一致）；``_set_project`` 不会走到这个分支——
         它会把内存里的当前配置直接传进来沿用，空项目也能进去。
+
+        ``model_scope == 'global'`` 时不看项目配置，所有工作区都读用户级那一份；
+        文件缺失的报错也指向全局路径，用户一眼能看出该修哪份。
         """
         if config is not None:
             self.config = config
         else:
-            path = resolve_config_path(self.project, user_config=self.user_config_path)
-            self.config = load(path if path is not None else self.project / ".codepulse" / "config.yaml")
+            path = model_scope.catalogue_path(self.project, self.model_scope,
+                                              user_config=self.user_config_path)
+            if path is None and self.model_scope == model_scope.GLOBAL:
+                # 统一档下别回落到项目配置：那会让"统一"变成"看运气"。
+                path = model_scope.user_path(self.user_config_path)
+            self.config = self._load_model_config_file(
+                path if path is not None else self.project / ".codepulse" / "config.yaml")
             # main() starts from the installation directory, while the default
             # workspace can have borrowed another project's model catalogue.
             # Recover that catalogue, keeping this project's other runtime flags.
@@ -1923,10 +1960,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._settings.sync()
             key = self._settings.value("preferences/provider_key", "")
             source = self._settings.value("preferences/provider_source", "")
-            if (key and isinstance(source, str) and source
+            if (self.model_scope == model_scope.WORKSPACE
+                    and key and isinstance(source, str) and source
+                    # 全局文件不是"借来的清单"：用户明确选了跟随工作区时，
+                    # 工作区自己的配置必须赢过上一轮用过的全局模型。
+                    and not model_scope.is_user_level(source, self.user_config_path)
                     and not any(model_key(item) == key for item in self.config.providers)):
                 try:
-                    remembered = load(Path(source))
+                    remembered = self._load_model_config_file(Path(source))
                     if any(model_key(item) == key for item in remembered.providers):
                         self.config = replace(self.config, providers=remembered.providers)
                         self._model_source_override = Path(source)
@@ -1967,6 +2008,68 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 menu.addItem(provider.model, provider.name)
         finally:
             menu.blockSignals(False)
+
+    def set_model_scope(self, scope, *, silent=False):
+        """切换模型清单范围：跟随工作区 ↔ 所有工作区统一。
+
+        切到「统一」而全局配置文件还不存在时，先把当前工作区的清单写进去——
+        否则用户会看到列表凭空变空，还会以为模型丢了。写失败就整体回退，
+        不留下"设置改了但界面没变"的半截状态。
+        """
+        target_scope = model_scope.normalize(scope)
+        if target_scope == self.model_scope:
+            return True
+        previous = self.model_scope
+        if target_scope == model_scope.GLOBAL:
+            target = model_scope.user_path(self.user_config_path)
+            if not target.is_file():
+                if not self.providers:
+                    self._set_status("当前没有可复制的模型配置，请先在设置里添加模型。")
+                    return False
+                try:
+                    save_providers(self.project, list(self.providers),
+                                   user_config=self.user_config_path, config_path=target,
+                                   trust_path=self.config_trust_path)
+                except (OSError, ConfigError) as exc:
+                    self._set_status(f"无法创建全局模型配置：{exc}")
+                    return False
+        self.model_scope = target_scope
+        self._settings.setValue("preferences/model_scope", target_scope)
+        self._settings.sync()
+        self._model_source_override = None
+        try:
+            self._load_project_context()
+        except (OSError, ConfigError) as exc:
+            self.model_scope = previous
+            self._settings.setValue("preferences/model_scope", previous)
+            self._settings.sync()
+            self._set_status(f"切换模型清单失败：{exc}")
+            return False
+        self._rebuild_provider_menu()
+        self._restore_preferences()
+        if not any(model_key(item) == self.preferences.provider_key for item in self.providers):
+            # 记着的那条模型不在新清单里：把解析结果写回，别让偏好一直指向
+            # 一份已经不参与解析的文件。
+            self._persist_preferences(provider_index=self.provider_index)
+        self._refresh_models_page()
+        if not silent:
+            title, detail = model_scope.describe(self._model_config_path(), self.project,
+                                                 user_config=self.user_config_path)
+            self._set_status(f"模型清单：{title} · {detail}（{len(self.providers)} 个模型）")
+        return True
+
+    def _refresh_models_page(self):
+        """设置页开着时，让它跟着换到新清单（配置路径和模型卡片一起换）。"""
+        builder = getattr(self, "_settings_builder", None)
+        page = getattr(builder, "_models_page", None) if builder is not None else None
+        if page is None:
+            return
+        try:
+            if page._editor is not None:
+                return
+            page.replace_from_disk(self.providers, self.provider_index, self._model_config_path())
+        except (OSError, ConfigError):
+            pass
 
     def _restore_preferences(self, changed_fields=None):
         """Apply runtime choices and the latest shared appearance to this window.
@@ -2200,6 +2303,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 容器部分（滚动条、边距）永远当场生效；逐条重排消息由 `live` 决定。
         self.transcript.apply_appearance(
             self._appearance_preferences, None if full else fields, live=live)
+        if full or 'scrollbar_width' in fields:
+            self.file_workspace.sync_scrollbars(preferences.scrollbar_width)
         automation = getattr(self, '_automation_page', None)
         if automation is not None:
             automation.detail.apply_appearance(
@@ -2242,6 +2347,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             return
         self._settings_dialog = dialog
         self._settings_builder = builder
+        pending = getattr(self, "_pending_settings_category", None)
+        self._pending_settings_category = None
+        if pending is not None:
+            show = getattr(builder, "show_category", None)
+            if callable(show):
+                show(pending)
         self.sidebar_navigation.settings_destination.setChecked(True)
         embedded = not dialog.isWindow()
         if embedded:
@@ -3877,7 +3988,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if changed:
             try:
                 project, config, origin = self.project_registry.prepare(
-                    project, self.config, self.user_config_path, loader=load)
+                    project, self.config, self.user_config_path,
+                    loader=self._load_model_config_file, scope=self.model_scope)
             except (OSError, ValueError, ConfigError) as exc:
                 self._set_status(f"无法切换项目：{exc}")
                 return
@@ -3914,7 +4026,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             # rebuilds the skill executor from self.providers[self.provider_index].
             # 沿用当前配置时这里显式传 self.config（此刻它还是旧项目的），
             # 不能传 None——那会去加载新项目的 config.yaml，又撞回"不存在"。
-            self._model_source_override = previous_model_source if origin == "current" else None
+            # 「所有工作区统一」档下不许借用上一个工作区的清单，否则统一就成了看运气。
+            self._model_source_override = (previous_model_source
+                                           if origin == "current"
+                                           and self.model_scope == model_scope.WORKSPACE
+                                           else None)
             self._load_project_context(config if config is not None else self.config)
             self._rebuild_provider_menu()
             self._restore_preferences()
@@ -3925,6 +4041,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 self._restore_project_view()
             if self.selected_project is None:
                 self._set_status("")
+            elif self.model_scope == model_scope.GLOBAL:
+                self._set_status(f"所有工作区统一使用全局模型配置（{len(self.providers)} 个模型）")
             elif origin == "global":
                 self._set_status(f"{project.name} 没有自己的配置，已沿用全局默认配置")
             elif origin == "current":

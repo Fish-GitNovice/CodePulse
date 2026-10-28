@@ -31,10 +31,12 @@ from ..compact.token import estimate_request, request_overhead
 from ..hook import DispatchResult, Engine as HookEngine, Event as HookEvent, is_blocking
 from ..llm import Message, Provider, Request, StreamEnd, System, TextComplete, TextDelta, ThinkingBlock, ThinkingComplete, ThinkingDelta, ToolCallComplete, ToolCallDelta, ToolCallStart, ToolResultBlock, ToolUseBlock, stream_request
 from ..llm.errors import LLMError, NetworkError, PromptTooLongError, RateLimitError, UpstreamError
+from ..llm.output import OutputContract, OutputFormatError, infer_output_contract
 from ..llm.tools import TOOL_ARGUMENT_PREVIEW_BYTES, preview_tool_arguments, strict_schema, strip_optional_nulls
 from ..permission.models import PermissionMode, PermissionRequest
 from ..prompt import build_system_prompt, gather_environment, plan_reminder, render_active_skills_block, render_capabilities, system_reminder
 from ..prompt.scoped import ScopedInstructions
+from ..prompt.projection import project_system_prompt
 from ..tool import Registry, Result
 from ..toolnames import BUILTIN_TOOL_NAMES, canonical_tool_name
 from ..permission import FILE_TOOLS, PermissionEngine, PermissionPrompt
@@ -187,8 +189,9 @@ class _Response:
 class Agent:
     """执行有界 ReAct 循环，并把每个可观察状态转成事件。"""
 
-    def __init__(self, provider: Provider, registry: Registry, system: str | None = None, *, version: str = "", cwd: str | None = None, max_iterations: int = MAX_ITERATIONS, max_unknown_tool_rounds: int = MAX_UNKNOWN_TOOL_ROUNDS, permission_engine: PermissionEngine | None = None, permission_prompt: PermissionPrompt | None = None, context_runtime: SessionRuntime | None = None, on_loop_complete=None, file_history=None, active_skills=None, allowed_tools: list[str] | None = None, hook_engine: HookEngine | None = None, system_prompt: str | None = None, max_turns: int = 0, permission_mode: PermissionMode | None = None, dont_ask: bool = False, approval_upgrader: ApprovalUpgrader | None = None, denied_tools: list[str] | None = None, origin: Origin = "main", notification_fn=None, tool_filter=None, max_parallel_tools: int = MAX_PARALLEL_TOOLS, summary_provider: Provider | None = None) -> None:
+    def __init__(self, provider: Provider, registry: Registry, system: str | None = None, *, version: str = "", cwd: str | None = None, max_iterations: int = MAX_ITERATIONS, max_unknown_tool_rounds: int = MAX_UNKNOWN_TOOL_ROUNDS, permission_engine: PermissionEngine | None = None, permission_prompt: PermissionPrompt | None = None, context_runtime: SessionRuntime | None = None, on_loop_complete=None, file_history=None, active_skills=None, allowed_tools: list[str] | None = None, hook_engine: HookEngine | None = None, system_prompt: str | None = None, max_turns: int = 0, permission_mode: PermissionMode | None = None, dont_ask: bool = False, approval_upgrader: ApprovalUpgrader | None = None, denied_tools: list[str] | None = None, origin: Origin = "main", notification_fn=None, tool_filter=None, max_parallel_tools: int = MAX_PARALLEL_TOOLS, summary_provider: Provider | None = None, output_contract: OutputContract | None = None) -> None:
         self.provider = provider
+        self.output_contract = output_contract
         self.registry = registry
         # system_prompt 与既有的 system 同义，供 SubAgent 按角色定义注入系统提示。
         if system_prompt or system:
@@ -327,7 +330,7 @@ class Agent:
         return next((m.content for m in reversed(conv.history)
                      if m.role == "user" and not m.tool_results and m.content), "")
 
-    async def _stream_once(self, conv: Conversation, response: _Response, request: Request) -> AsyncIterator[Event]:
+    async def _stream_once(self, conv: Conversation, response: _Response, request: Request, *, format_retry: bool = True) -> AsyncIterator[Event]:
         record = self._trace.begin(request, self._trace_iteration)
         first = set()
         # Tool args arrive as JSON fragments. Keep the latest preview per call so
@@ -346,9 +349,11 @@ class Agent:
                     record('first_output', kind=kind)
                 if isinstance(event, TextDelta):
                     response.text += event.text
-                    yield Event(text=event.text)
+                    if request.output_contract is None:
+                        yield Event(text=event.text)
                 elif isinstance(event, TextComplete):
-                    yield Event(text_done=True)
+                    if request.output_contract is None:
+                        yield Event(text_done=True)
                 elif isinstance(event, ThinkingDelta):
                     # 思考增量只用于实时展示：界面的"思考过程"区边收边渲染。
                     # 完整且带签名的思考块由 ThinkingComplete 收尾（见下），随回复
@@ -383,6 +388,15 @@ class Agent:
                     break
             if response.end is None:
                 raise LLMError("模型响应异常结束，工具未执行")
+            if request.output_contract is not None and not request.tools and response.calls:
+                # 无工具的 JSON 收尾轮不能把未校验、也未显示的文本写入历史。
+                response.calls.clear()
+                response.end = replace(response.end, response_items=[
+                    item for item in response.end.response_items
+                    if item.get('type') not in {'function_call', 'message'}])
+                raise OutputFormatError('JSON 收尾轮不能调用工具，未执行任何新操作')
+            if not format_retry and response.calls:
+                raise OutputFormatError('格式修正轮不能调用工具，未执行任何新操作')
             ids = [call.tool_id for call in response.calls]
             if any(not call_id for call_id in ids) or len(ids) != len(set(ids)):
                 raise LLMError("工具调用缺少 ID 或 ID 重复，无法可靠回传结果")
@@ -406,6 +420,40 @@ class Agent:
                 cache_read=response.end.cache_read,
                 cache_write=response.end.cache_write or response.end.cache_creation,
             )
+            if request.output_contract is not None and not response.calls:
+                if response.end.stop_reason not in {'end_turn', 'stop', 'stop_sequence'}:
+                    raise OutputFormatError('回复未完整结束，未作为有效 JSON 交付')
+                try:
+                    validated = request.output_contract.validate(response.text)
+                except OutputFormatError:
+                    if not format_retry:
+                        raise
+                    # One final-answer retry only; completed file writes and
+                    # other external actions stay in history and cannot replay.
+                    request.tools = []
+                    request.reminder += '\n格式校验失败。依据已有材料重新给出最终 JSON，不调用工具，不添加解释。'
+                    budget = int(request.max_output_tokens or getattr(self.provider, '_max_output_tokens', 0) or 0)
+                    if estimate_request(request, conv) + budget + safety_margin(self.context_manager.context_window) >= self.context_manager.context_window:
+                        raise OutputFormatError('格式校验失败，剩余上下文不足以安全修正') from None
+                    record('output_format', action='retry')
+                    response.text = ''
+                    response.calls.clear()
+                    response.thinking.clear()
+                    response.end = None
+                    yield Event(notice='回复格式未通过校验，正在进行一次格式修正。', notice_kind='output_format')
+                    async for event in self._stream_once(conv, response, request, format_retry=False):
+                        yield event
+                    return
+                if validated != response.text:
+                    record('output_format', action='remove_valid_json_fence_or_outer_whitespace')
+                    if response.end.response_items:
+                        response.end = replace(response.end, response_items=[
+                            item for item in response.end.response_items if item.get('type') != 'message'] + [{
+                                'type': 'message', 'role': 'assistant',
+                                'content': [{'type': 'output_text', 'text': validated, 'annotations': []}]}])
+                response.text = validated
+                yield Event(text=validated)
+                yield Event(text_done=True)
         except asyncio.CancelledError:
             if response.end is None:
                 record('request_error', error_type='CancelledError')
@@ -419,8 +467,8 @@ class Agent:
             raise
 
     @staticmethod
-    def _save(conv: Conversation, response: _Response, *, turn_status='') -> None:
-        conv.add_assistant(response.text, tool_uses=[ToolUseBlock(call.tool_id, call.tool_name, call.arguments, call.raw_arguments) for call in response.calls], thinking_blocks=response.thinking, response_items=response.end.response_items if response.end else [], turn_status=turn_status)
+    def _save(conv: Conversation, response: _Response, *, turn_status='', turn_error='') -> None:
+        conv.add_assistant(response.text, tool_uses=[ToolUseBlock(call.tool_id, call.tool_name, call.arguments, call.raw_arguments) for call in response.calls], thinking_blocks=response.thinking, response_items=response.end.response_items if response.end else [], turn_status=turn_status, turn_error=turn_error)
 
     @staticmethod
     def _usage(conv: Conversation, response: _Response, request: Request) -> None:
@@ -571,6 +619,10 @@ class Agent:
                 result.verification = await asyncio.to_thread(check_write)
                 if result.verification['status'] == 'failed':
                     result.is_error, result.code = True, 'verification_failed'
+                else:
+                    detail = ('落盘全文与提交内容一致' if call.tool_name == 'write'
+                              else '落盘内容包含目标替换文本')
+                    result.content += f'\n程序已读回核验：{detail}。这不代表内容正确性、排版或功能测试已通过。'
             except (OSError, ValueError, UnicodeError) as exc:
                 result = Result(f'写入后的文件核验失败：{exc}', True, 'verification_failed')
         if journal is not None and self.execution_id:
@@ -732,6 +784,7 @@ class Agent:
         progress = ToolProgress()
         stalled = False
         self.pending_clarification = None
+        turn_contract = self.output_contract or infer_output_contract(self._last_user_text(conv))
         self._trace = TurnTrace(self.context_manager.runtime.session_dir,
                                 turn_id=self.turn_id, provider=getattr(self.provider, 'name', ''), model=self.provider.model,
                                 origin=self.origin, context=self.trace_context)
@@ -750,9 +803,7 @@ class Agent:
         response_saved = False
         pending_calls: list[ToolCallComplete] = []
         completed_results: list[ToolResultBlock] = []
-        # 环境上下文整轮只采集一次：gather_environment 里的 `git status` 是本机最贵
-        # 的一步（Windows 上一次 0.6s 起步、冷启动可到 2s），而它只是"会话开始时的
-        # 快照"，轮与轮之间重新跑一遍没有新信息。首轮仍照常刷新。
+        # 环境上下文整轮采集一次；先按实际可用工具判断是否需要 Git 探针。
         environment = None
         from ..verification import CompletionTracker
         completion = CompletionTracker(self.cwd)
@@ -787,21 +838,8 @@ class Agent:
                 pending_calls = []
                 completed_results = []
                 final_round = stalled or iteration > self.max_iterations
-                # 环境每轮重建；Skill 正文单独作为临时参考消息发送，
+                # Skill 正文单独作为临时参考消息发送，
                 # 不进入系统规则、持久历史或压缩摘要。
-                # gather_environment 内部要跑 `git status`（子进程、最长 2s），是同步
-                # 阻塞的；它跑在共享 worker 事件循环上（桌面端整轮的 provider/MCP/
-                # 工具都在这条循环里），直接调用会把循环连同「停止这一轮」的调度一起
-                # 卡住。丢到线程里，循环保持可响应；采集结果整轮复用（见上方
-                # environment 缓存），多轮工具循环不再为每轮重复付这笔钱。
-                if environment is None:
-                    environment = await asyncio.to_thread(
-                        gather_environment, self.version, self.provider.model, self.cwd
-                    )
-                env_text = environment.render()
-                scoped_rules = self._project_rules.render()
-                if scoped_rules:
-                    env_text += '\n\n' + scoped_rules
                 active_block = ''
                 budget_request = None
                 reuse_budget = False
@@ -822,10 +860,13 @@ class Agent:
                     else:
                         self.context_manager.runtime.append_reminders(notifications)
                 reminder = self._build_reminder(mode, iteration)
+                if turn_contract is not None:
+                    reminder += '\n' + turn_contract.reminder
                 if iteration > 1:
                     reminder += "\n\n" + system_reminder(
                         "这是同一用户请求的工具续接，不是新的用户消息。根据刚收到的工具结果推进，"
                         "不要重新问好或重复开场；以最近的真实用户意图为准，不擅自恢复历史任务。")
+                    reminder += '\n' + system_reminder(progress.continuation_reminder())
                 if stalled:
                     reminder += "\n\n" + system_reminder(
                         "反复调用工具没有获得新结果，本次停止提供工具。请依据已有证据回应用户，"
@@ -841,6 +882,19 @@ class Agent:
                     tool_defs = [d for d in tool_defs if d['name'] != 'ask_user']
                 tool_defs.sort(key=lambda definition: definition['name'])
                 exposed = {d['name'] for d in tool_defs}
+                if environment is None:
+                    project_tools = bool(exposed & {'read', 'find', 'search', 'write', 'edit', 'run'})
+                    project_tools = project_tools or any(name.startswith('mcp__') for name in exposed)
+                    # Git can take seconds; keep probing off the shared loop.
+                    environment = await asyncio.to_thread(
+                        gather_environment, self.version, self.provider.model, self.cwd,
+                        include_git=project_tools,
+                    )
+                env_text = environment.render()
+                scoped_rules = self._project_rules.render()
+                if scoped_rules:
+                    env_text += '\n\n' + scoped_rules
+                stable_system = project_system_prompt(self.system, () if final_round else exposed)
                 # Capability descriptions must match the filtered request, including
                 # plan/subagent restrictions and the tool-free closing request.
                 env_text += '\n\n' + render_capabilities(
@@ -861,7 +915,8 @@ class Agent:
                     if spilled:
                         yield Event(notice=f"已将 {spilled} 个大型工具结果保存到会话目录。", notice_kind="spill")
                     budget_request = Request(messages=deduplicate_results([Message('user', active_block)] + messages if active_block else messages), tools=[] if final_round else tool_defs,
-                                             system=System(stable=self.system, environment=env_text), reminder=reminder)
+                                             system=System(stable=stable_system, environment=env_text), reminder=reminder,
+                                             output_contract=turn_contract)
                     full_input = estimate_request(budget_request, conv)
                     reuse_budget = True
                     output_budget = int(getattr(self.provider, '_max_output_tokens', 0) or 0)
@@ -922,11 +977,15 @@ class Agent:
                     request = Request(
                         messages=deduplicate_results([Message('user', active_block)] + messages if active_block else messages),
                         tools=tool_defs,
-                        system=System(stable=self.system, environment=env_text),
+                        system=System(stable=stable_system, environment=env_text),
                         reminder=reminder,
                         managed_retries=True,
+                        output_contract=turn_contract,
                     )
                     full_input = estimate_request(request, conv)
+                request.routine_continuation = (iteration > 1 and progress.routine_success
+                                                and not final_round and mode is PlanMode.NORMAL
+                                                and turn_contract is None)
                 # Reserve the effective output budget too. Test/third-party
                 # providers without a declared budget retain the safety margin.
                 output_budget = int(request.max_output_tokens or getattr(self.provider, '_max_output_tokens', 0) or 0)
@@ -1011,16 +1070,13 @@ class Agent:
                         active_response.end = replace(active_response.end, response_items=[
                             item for item in active_response.end.response_items if item.get('type') != 'function_call'])
                     notice = NO_PROGRESS_NOTICE if stalled else max_iterations_notice(self.max_iterations)
-                    if active_response.text:
-                        self._save(conv, active_response, turn_status='blocked')
-                        self._usage(conv, active_response, request)
-                        response_saved = True
-                    else:
-                        conv.add_assistant(notice, turn_status='blocked')
+                    self._save(conv, active_response, turn_status='blocked')
+                    self._usage(conv, active_response, request)
+                    response_saved = True
                     await self._dispatch_hook(HookEvent.STOP, iter=iteration)
                     # 轮次上限照旧报给界面：给出结论不代表这轮没被截断。
                     outcome = 'blocked'
-                    yield Event(text=('\n\n' if active_response.text else '')+notice, done=True, outcome=outcome,
+                    yield Event(notice=notice, notice_kind='execution_limit', done=True, outcome=outcome,
                                 stop_reason="no_progress" if stalled else "max_iterations")
                     return
                 if not active_response.calls:
@@ -1101,15 +1157,16 @@ class Agent:
                     outcome = 'blocked'
                     yield Event(text=UNKNOWN_TOOL_NOTICE, done=True, outcome=outcome, stop_reason="unknown_tool_limit")
                     return
-                stale_rounds = progress.observe(active_response.calls, results)
-                if stale_rounds == 3:
-                    self.context_manager.runtime.append_reminders([
-                        "连续多轮工具调用只返回已有的相同结果，任务没有推进。不要再重复相同目录/文件检查，"
-                        "利用已有结果实施下一步；如确实无法推进，说明具体阻碍。不要再次问好或重复承诺。"])
-                    yield Event(notice="检测到重复检查，正在要求模型调整执行步骤。")
-                elif stale_rounds >= 5:
+                progress.observe(active_response.calls, results)
+                if progress.stalled:
                     stalled = True
                     yield Event(notice=NO_PROGRESS_NOTICE)
+                elif progress.warning_due:
+                    self.context_manager.runtime.append_reminders([
+                        "连续多轮工具调用返回相同结果或相同报错，任务没有推进。不要只改命令写法重试同一错误；"
+                        "读取具体错误，核实 shell、环境变量作用域与启动方式后再修正。不要再重复相同目录/文件检查，"
+                        "利用已有结果实施下一步；如确实无法推进，说明具体阻碍。不要再次问好或重复承诺。"])
+                    yield Event(notice="检测到重复检查，正在要求模型调整执行步骤。")
                 # 轮次上限不再在这里截断：上面最后那一轮工具的结果刚写进历史，还没
                 # 有任何请求读过它们。让循环再跑一圈（final_round 收尾轮）把它们
                 # 交给模型，产出才算落地；直接返回等于把这一轮的输出静默丢掉。
@@ -1123,12 +1180,19 @@ class Agent:
             raise
         except Exception as exc:
             self._trace.write('error', error_type=type(exc).__name__)
-            if active_response is not None and not response_saved and active_response.calls:
-                self._save(conv, active_response)
-                conv.add_tool_results([
-                    ToolResultBlock(call.tool_id, Result(str(exc), True, "agent_error").to_content(), True)
-                    for call in active_response.calls
-                ])
+            failed_response = active_response
+            if failed_response is not None and turn_contract is not None and not failed_response.calls:
+                # Contract output is withheld from the UI until validation;
+                # never promote rejected JSON into an assistant answer.
+                failed_response = replace(failed_response, text='')
+            if failed_response is not None and not response_saved and (
+                    failed_response.text or failed_response.calls or failed_response.thinking):
+                self._save(conv, failed_response, turn_status='failed', turn_error=str(exc))
+                if failed_response.calls:
+                    conv.add_tool_results([
+                        ToolResultBlock(call.tool_id, Result(str(exc), True, "agent_error").to_content(), True)
+                        for call in failed_response.calls
+                    ])
             elif pending_calls:
                 done_ids = {result.tool_use_id for result in completed_results}
                 available = {result.tool_use_id: result for result in completed_results + [
@@ -1137,7 +1201,11 @@ class Agent:
                 ]}
                 conv.add_tool_results([available[call.tool_id] for call in pending_calls])
             if not conv.history or conv.history[-1].role == "user":
-                conv.add_assistant(ERROR_NOTICE)
+                conv.add_assistant(ERROR_NOTICE, turn_status='failed', turn_error=str(exc))
+            elif conv.history[-1].turn_status != 'failed' or conv.history[-1].turn_error != str(exc):
+                history = conv.messages()
+                history[-1] = replace(history[-1], turn_status='failed', turn_error=str(exc))
+                conv.replace_messages(history)
             await self._dispatch_hook(HookEvent.NOTIFICATION, kind="stream_error", detail=f"{type(exc).__name__}: {exc}")
             yield Event(err=exc, outcome='failed')
         finally:

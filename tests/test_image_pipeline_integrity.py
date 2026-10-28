@@ -205,16 +205,17 @@ def test_failed_image_archival_never_replaces_original_conversation(tmp_path, mo
 
 
 @pytest.mark.parametrize('reason', ['auto', 'manual', 'emergency'])
-def test_compaction_does_not_summarize_an_unshrinkable_active_image_turn(tmp_path, reason):
+def test_compaction_can_shrink_active_tools_while_retaining_the_original_image(tmp_path, reason):
     conversation = long_image_turn()
     conversation.history = conversation.history[20:]
     before = deepcopy(conversation.history)
     provider = SummaryProvider()
     manager = ContextManager(provider, new_session_runtime(tmp_path))
-    assert not asyncio.run(manager.acompact(conversation, [], reason=reason))
-    assert provider.requests == []
-    assert conversation.history == before
-    assert '原始图片和附件已保留' in manager.last_error
+    assert asyncio.run(manager.acompact(conversation, [], reason=reason))
+    assert provider.requests
+    assert conversation.history[1] == before[0]
+    assert len(conversation.history) < len(before)
+    assert conversation.history[-1] == before[-1]
 
 
 def long_image_turn():
@@ -230,11 +231,12 @@ def long_image_turn():
     return conversation
 
 
-def test_recent_budgets_cannot_cut_away_the_user_input_of_a_long_tool_continuation():
+def test_recent_budgets_can_split_long_tool_continuations_at_complete_pairs():
     conversation = long_image_turn()
     start = keep_start(conversation.messages())
-    assert start == 20  # Original user image and attachment own the entire active turn.
-    assert conversation.messages()[start].images[0].data == 'SCREENSHOT'
+    assert start > 20  # Compaction pins the original user separately.
+    assert conversation.messages()[start].tool_uses
+    assert conversation.messages()[20].images[0].data == 'SCREENSHOT'
 
 
 @pytest.mark.parametrize('protocol,serialize', BUILDERS)

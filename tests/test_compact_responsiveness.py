@@ -92,7 +92,7 @@ def test_input_reductions_have_a_limit_even_with_many_turns(tmp_path, monkeypatc
     monkeypatch.setattr(compact_module, "SUMMARY_MAX_REDUCTIONS", 2)
     provider = ScriptProvider([[PromptTooLongError("too large")]] * 10)
     async def run():
-        with pytest.raises(ContextCompactionError, match="重试上限"):
+        with pytest.raises(ContextCompactionError, match="无法完整覆盖"):
             await ContextManager(provider, new_session_runtime(tmp_path)).request_summary(
                 [Message("user", f"turn-{index}") for index in range(100)])
     asyncio.run(run())

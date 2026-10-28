@@ -127,6 +127,7 @@ class Conversation:
         thinking_blocks: list[ThinkingBlock] | None = None,
         response_items: list[dict] | None = None,
         turn_status: str = "",
+        turn_error: str = "",
     ) -> None:
         """追加 assistant 回复。thinking_blocks 带签名随历史保存，
         下一轮请求原样回传（anthropic 协议的篡改校验需要它）。"""
@@ -138,6 +139,7 @@ class Conversation:
                 thinking_blocks=thinking_blocks or [],
                 response_items=response_items or [],
                 turn_status=turn_status,
+                turn_error=turn_error,
             )
         )
 

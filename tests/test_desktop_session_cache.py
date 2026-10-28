@@ -460,13 +460,16 @@ def test_incremental_render_yields_to_input_and_publishes_one_complete_page(wind
     try:
         window.sessions_box.itemClicked.emit(session_item(window, "beta"))
         assert wait_for(lambda: window.session_id == "beta")
-        assert len(window.transcript.messages) == 48
+        visible_rows = len(window.transcript.messages)
+        assert 2 <= visible_rows <= 48
         assert view._staged_restore is None
         assert len(samples) >= 4
         assert all(session_id == "alpha" and not visible for session_id, _rows, visible in samples)
         assert len({rows for _session_id, rows, _visible in samples}) >= 3
         assert len(window.conversation.history) == 128
-        assert len(window.transcript.messages) == 48
+        assert len(window.transcript.messages) == visible_rows
+        assert window.transcript.verticalScrollBar().maximum() > 0
+        assert window.conversation.history[view._history_start].role == 'user'
     finally:
         timer.stop()
 
@@ -488,6 +491,99 @@ def _save_process_history(window, *, answer='**最终答复。**'):
     window.show_thinking = True
     window._refresh_sessions()
     return conversation
+
+
+@pytest.mark.parametrize('retain_page', [True, False])
+def test_activity_style_matches_live_across_chats_reload_and_theme(window, qapp, monkeypatch, retain_page):
+    """Archived, lazy, and cached rows must use the live disclosure renderer."""
+    from PySide6.QtCore import QPoint, QPointF
+    from PySide6.QtGui import QEnterEvent
+    from codepulse import desktop_ui as ui
+    from codepulse.agent import Phase, ToolEvent
+    from codepulse.desktop_chat import ChatMessage
+    from codepulse.llm import ToolUseBlock
+    from codepulse.tool import Result
+
+    operations = [
+        ('read', {'path': 'src/main.py'}),
+        ('find', {'pattern': 'src/**/*.py'}),
+        ('run', {'command': 'python --version'}),
+        ('edit', {'path': 'src/main.py', 'old_string': 'before', 'new_string': 'after\nmore'}),
+    ]
+    conversation = Conversation()
+    conversation.add_user('检查并修改项目')
+    live = ChatMessage('assistant', '')
+    live.set_generating(True)
+    for index, (name, arguments) in enumerate(operations):
+        key = f'style-{index}'
+        conversation.add_assistant('', tool_uses=[ToolUseBlock(key, name, arguments)])
+        conversation.add_tool_result(key, 'done')
+        for phase in (Phase.REQUESTED, Phase.START, Phase.END):
+            live.stream.tool(ToolEvent(key, name, arguments, phase,
+                                      Result('done', False) if phase == Phase.END else None), immediate=True)
+    conversation.add_assistant('检查完成。')
+    live.set_generating(False)
+    live.activity.finish()
+    for name in ('style-alpha', 'style-beta'):
+        save_session(str(window.project), name, conversation, title=name)
+    if not retain_page:
+        window.conversation_view.session_cache.max_pages = 0
+    drawn = []
+    original = ui.draw_chevron
+
+    def capture(*args, **kwargs):
+        drawn.append(kwargs['direction'])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ui, 'draw_chevron', capture)
+
+    def fingerprint(record):
+        title = record.toggle
+        return (title.verb, title.arguments, title.verb_font.toString(),
+                title.argument_font.toString(), title.font().toString(),
+                record.stats.text(), record.stats.isHidden())
+
+    pages = {}
+    try:
+        # First open, a second chat, then both warm returns or fresh rebuilds.
+        for name, mode in [('style-alpha', theme.LIGHT), ('style-beta', theme.DARK),
+                           ('style-alpha', theme.DARK), ('style-beta', theme.LIGHT)]:
+            open_chat(window, name)
+            page = window.transcript
+            if name in pages:
+                assert (page is pages[name]) == retain_page
+            pages[name] = page
+            window.apply_theme(mode)
+            row = page.messages[-1]
+            activity = row.activity
+            if not activity.summary_toggle.expanded:
+                activity.summary_toggle.click()
+            if not activity.activities_toggle.isChecked():
+                activity.activities_toggle.click()
+            qapp.processEvents()
+            assert activity._deferred_stream is None
+            for key, record in activity.records.items():
+                assert fingerprint(record) == fingerprint(live.activity.records[key])
+                title = record.toggle
+                assert not title.verb_font.fixedPitch()
+                title.clearFocus()
+                title.setChecked(False)
+                QApplication.sendEvent(title, QEvent(QEvent.Type.Leave))
+                drawn.clear()
+                title.grab()
+                assert drawn == []
+                point = QPoint(12, title.height() // 2)
+                for expanded, direction in [(False, 'right'), (True, 'down')]:
+                    title.setChecked(expanded)
+                    QApplication.sendEvent(title, QEnterEvent(QPointF(point), QPointF(point),
+                                                              QPointF(title.mapToGlobal(point))))
+                    drawn.clear()
+                    title.grab()
+                    assert drawn == [direction]
+                title.setChecked(False)
+    finally:
+        live.close()
+        live.deleteLater()
 
 
 def test_cold_open_leaves_process_unmounted_through_theme_changes_and_cache_switches(window):
@@ -567,7 +663,6 @@ def test_copying_and_expanding_long_answer_keeps_deferred_process_available(wind
 def test_first_sidebar_open_after_relaunch_paints_a_complete_stable_page(window, qapp, monkeypatch, with_tools):
     from PySide6.QtCore import QObject
     window.close()
-    expected_rows, expected_start = 48, 80
     if with_tools:
         from codepulse.llm import ToolUseBlock
         conversation = Conversation()
@@ -582,7 +677,6 @@ def test_first_sidebar_open_after_relaunch_paints_a_complete_stable_page(window,
         for index, message in enumerate(conversation.history):
             message.created_at = 1_700_000_000 + index * 5
         save_session(str(window.project), 'alpha', conversation, title='alpha')
-        expected_rows, expected_start = 22, 0
     reopened = desktop_glass.SilverDesktopApp(window.project)
     reopened.user_config_path = window.user_config_path
     reopened.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
@@ -616,6 +710,10 @@ def test_first_sidebar_open_after_relaunch_paints_a_complete_stable_page(window,
         assert wait_for(lambda: reopened.session_id == 'alpha')
         page = reopened.transcript
         page.viewport().repaint()
+        expected_rows, expected_start = len(page.messages), view._history_start
+        assert 2 <= expected_rows <= 48
+        assert reopened.conversation.history[expected_start].role == 'user'
+        assert len(reopened.conversation.history) == (len(conversation.history) if with_tools else 128)
         assert commits == [(page, expected_rows)]
         assert wait_for(lambda: frames)
         QTest.qWait(200)

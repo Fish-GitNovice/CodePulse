@@ -64,5 +64,8 @@ class ValidateFile(BaseTool):
         from ..document_validation import validate_file
         path = self.path(args['path'])
         report = await _background(lambda cancelled: validate_file(path, cancelled))
-        return Result(json.dumps(report, ensure_ascii=False), report['status'] == 'invalid',
-                      'file_invalid' if report['status'] == 'invalid' else 'ok')
+        from ..verification import file_verification
+        verification = file_verification(report)
+        failed = verification['status'] == 'failed'
+        return Result(json.dumps(report, ensure_ascii=False), failed,
+                      'file_invalid' if failed else 'ok', verification=verification)

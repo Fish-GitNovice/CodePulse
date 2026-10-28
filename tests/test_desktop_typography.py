@@ -132,3 +132,91 @@ def test_code_keeps_regular_monospace_and_same_rendering_strategy(qapp):
     assert font.families()[0] == "Consolas"
     assert font.fixedPitch() and font.weight() == QFont.Weight.Normal
     assert font.styleStrategy() == typography.TEXT_STRATEGY
+
+
+def test_tool_titles_match_selected_size_for_live_and_new_rows(qapp):
+    from codepulse.desktop_chat import RowTitle
+    from codepulse.desktop_scaling import apply_font_size
+
+    title = RowTitle()
+    title.set_row('read', 'C:/项目/说明.md')
+    try:
+        for size in (12, 14, 18, 24, 14):
+            apply_font_size(title, size)
+            new_title = RowTitle()
+            try:
+                for row in (title, new_title):
+                    row.ensurePolished()
+                    qapp.processEvents()
+                    assert row.verb_font.pixelSize() == size
+                    assert row.argument_font.pixelSize() == size
+                    assert row.font().pixelSize() == size
+                    assert row.verb_font.weight() == QFont.Weight.Normal
+                    assert row.argument_font.weight() == QFont.Weight.Normal
+                    assert row.height() >= row.fontMetrics().height() + 2
+            finally:
+                new_title.deleteLater()
+    finally:
+        apply_font_size(title, typography.BODY_SIZE)
+        title.deleteLater()
+
+
+@pytest.mark.parametrize('size', [12, 15, 24])
+def test_tool_latin_glyphs_use_compact_ui_text(qapp, size):
+    from PySide6.QtGui import QFontMetricsF
+    from codepulse.desktop_chat import ChatMessage, RowTitle
+    from codepulse.desktop_scaling import apply_font_size
+    from codepulse.preferences import Preferences
+
+    message = ChatMessage('assistant', '')
+    apply_font_size(message, size)
+    message.apply_appearance(Preferences(chat_font_size=size))
+    message.append('- `RiskGuard-面试学习指南.md`')
+    title = RowTitle()
+    title.set_row('read', 'C:/项目/RiskGuard-面试学习指南.md')
+    try:
+        fragment = message.body.document().find('RiskGuard').charFormat()
+        assert fragment.fontFixedPitch()
+        body_font = fragment.font()
+        for tool_font in (title.verb_font, title.argument_font):
+            assert not tool_font.fixedPitch()
+            assert QFontInfo(tool_font).family() == QFontInfo(typography.text_font(size, scaled=False)).family()
+            assert tool_font.pixelSize() == body_font.pixelSize()
+            assert tool_font.styleStrategy() == body_font.styleStrategy()
+            tool_metrics = QFontMetricsF(tool_font)
+            assert tool_font.letterSpacing() == 100
+            assert tool_metrics.horizontalAdvance('iiii') < tool_metrics.horizontalAdvance('WWWW')
+    finally:
+        apply_font_size(message, typography.BODY_SIZE)
+        title.deleteLater()
+        message.deleteLater()
+
+
+@pytest.mark.parametrize('family', [FONT_FAMILY, BUNDLED_FAMILY, 'Segoe UI'])
+def test_activity_titles_follow_their_message_body_font(qapp, family):
+    from PySide6.QtGui import QFontMetricsF
+    from codepulse.agent import Phase, ToolEvent
+    from codepulse.desktop_chat import ChatMessage
+    from codepulse.preferences import Preferences
+    from codepulse.tool import Result
+
+    message = ChatMessage('assistant', '')
+    try:
+        # The application UI scale deliberately differs from this message.
+        message.apply_appearance(Preferences(chat_font_size=18, chat_font_family=family))
+        event = ToolEvent('font', 'read', {'path': 'ai_service.py'}, Phase.END, Result('ok', False))
+        message.stream.tool(event, immediate=True)
+        message.append('function calling LangGraph Agent')
+        record = message.activity.records['font']
+        for size, chosen in [(18, family), (12, FONT_FAMILY), (24, family)]:
+            message.apply_appearance(Preferences(chat_font_size=size, chat_font_family=chosen))
+            qapp.processEvents()
+            body_font = message.body.document().find('function').charFormat().font()
+            for title_font in (record.toggle.verb_font, record.toggle.argument_font):
+                assert title_font.families() == body_font.families()
+                assert title_font.pixelSize() == body_font.pixelSize() == size
+                assert title_font.weight() == body_font.weight()
+                assert QFontMetricsF(title_font).horizontalAdvance('function calling LangGraph Agent') == pytest.approx(
+                    QFontMetricsF(body_font).horizontalAdvance('function calling LangGraph Agent'))
+    finally:
+        message.deleteLater()

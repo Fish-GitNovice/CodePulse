@@ -81,6 +81,7 @@ class OpenAIProvider:
         self.strict_tools = cfg.strict_tools
         # 推理轮次不能同时带 temperature/top_p（Responses 会拒绝），构造期就定好。
         self._gen_options = generation_options(cfg)
+        self._routine_gen_options = generation_options(cfg, routine=True)
 
     @property
     def name(self) -> str:
@@ -124,7 +125,8 @@ class OpenAIProvider:
             "stream": True,
         }
         # 采样参数先铺底、结构字段后覆盖：用户 params 能调 temperature，但不能顶掉 input。
-        kwargs = {**self._gen_options, **kwargs}
+        options = self._routine_gen_options if req.routine_continuation else self._gen_options
+        kwargs = {**options, **kwargs}
         instructions = req.system.stable
         if instructions:
             kwargs["instructions"] = instructions

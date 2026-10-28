@@ -1,9 +1,9 @@
 """Window commands and independent workspace headers."""
 from PySide6.QtCore import QEvent, Qt
-from PySide6.QtGui import QPainter
+from PySide6.QtGui import QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QMenuBar,
-    QListWidget, QMessageBox,
+    QListWidget,
 )
 
 from . import desktop_theme as theme
@@ -55,7 +55,7 @@ class WindowCommandBar(QFrame):
         self.file_menu.addAction('导出当前会话…', lambda: window._export_current_session('markdown'))
         from .desktop_automation import open_automation
         self.file_menu.addAction('定时任务…', lambda: open_automation(window))
-        self.file_menu.addAction('设置\tCtrl+,', window.open_settings)
+        self.file_menu.addAction('设置', window.open_settings)
         self.file_menu.addSeparator()
         self.file_menu.addAction('关闭窗口', window.close)
         self.editor = None
@@ -70,7 +70,7 @@ class WindowCommandBar(QFrame):
         self.navigation_action = self.view_menu.addAction('项目与会话栏\tCtrl+\\', window._toggle_sidebar)
         self.files_action = self.view_menu.addAction('右侧栏\tCtrl+B', window._toggle_file_workspace)
         self.view_menu.aboutToShow.connect(self.prepare_view)
-        self.help_menu.addAction('快捷键与偏好', self.shortcuts)
+        self.help_menu.addAction('键盘快捷键\tCtrl+/', self.shortcuts)
         for menu in (self.file_menu, self.edit_menu, self.view_menu, self.help_menu):
             menu.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
             menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -118,13 +118,16 @@ class WindowCommandBar(QFrame):
         self.files_action.setEnabled(self.w._settings_dialog is None and not getattr(self.w, '_automation_active', False))
 
     def shortcuts(self):
-        box = QMessageBox(self.w)
-        box.setWindowTitle('快捷键')
-        box.setText('发送消息：Enter\n插入换行：Shift + Enter\n打开设置：Ctrl + ,\n'
-                    '显示 / 收起右侧栏：Ctrl + B\n显示 / 收起左栏：Ctrl + \\\n查看命令：/')
-        box.setStandardButtons(QMessageBox.StandardButton.Close)
-        self._shortcuts_box = box
-        box.open()
+        # 模态窗挡住主窗，重复触发（菜单 / Ctrl+/）只把已开的窗提到前面。
+        dialog = getattr(self, '_shortcuts_dialog', None)
+        if dialog is not None and isValid(dialog) and dialog.isVisible():
+            dialog.raise_()
+            dialog.activateWindow()
+            return
+        from .desktop_shortcuts import ShortcutsDialog
+        dialog = ShortcutsDialog(self.w)
+        self._shortcuts_dialog = dialog
+        dialog.open()
 
     def apply_palette(self):
         theme.style_widget(self, 'QFrame#windowCommandBar { background:transparent; border:0; }')
@@ -171,3 +174,6 @@ def install_window_commands(window):
     """Runs once after the sidebar and real file workspace have been constructed."""
     window.window_bar = WindowCommandBar(window)
     window.layout().insertWidget(0, window.window_bar)
+    # 和帮助菜单同一入口；"/" 本身留给输入框里的斜杠命令，所以用 Ctrl+/。
+    window.shortcut_help = QShortcut(QKeySequence("Ctrl+/"), window,
+                                     activated=window.window_bar.shortcuts)

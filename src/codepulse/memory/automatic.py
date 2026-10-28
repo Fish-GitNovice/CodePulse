@@ -4,16 +4,37 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from dataclasses import replace
+import re
 
 from .extractor import MemoryExtractor
 
 SIGNALS = ('记住', '记忆', '别忘', '以后', '偏好', 'remember', 'memo', 'prefer', '不要再', '下次')
 
 
+def _bounded_content(text, *, user):
+    if len(text) <= 6000:
+        return text
+    ranges = [(0, 1200), (len(text) - 1200, len(text))]
+    if user:
+        pattern = '|'.join(re.escape(word) for word in SIGNALS)
+        # Preserve explicit preference/correction windows in their source order.
+        for match in re.finditer(pattern, text, re.IGNORECASE):
+            ranges.append((max(0, match.start() - 160), min(len(text), match.end() + 440)))
+            if len(ranges) >= 7:
+                break
+    merged = []
+    for begin, end in sorted(ranges):
+        if merged and begin <= merged[-1][1]:
+            merged[-1] = merged[-1][0], max(end, merged[-1][1])
+        else:
+            merged.append((begin, end))
+    return '\n[…省略资料…]\n'.join(text[begin:end] for begin, end in merged)
+
+
 def snapshot(conversation):
     messages = [m for m in conversation.messages() if m.content and m.role in {'user', 'assistant'}]
-    records = [{'role': m.role, 'content': m.content[-6000:]} for m in messages[-12:]]
+    records = [{'role': m.role, 'content': _bounded_content(m.content, user=m.role == 'user')}
+               for m in messages[-12:]]
     text = json.dumps(records, ensure_ascii=False)
     while len(text) > 60000:
         records.pop(0)
@@ -29,6 +50,7 @@ class AutomaticMemory:
         self.pending = None
         self.task = None
         self.closed = False
+        self.last_error = ''
 
     def submit(self, conversation):
         if self.closed:
@@ -48,31 +70,47 @@ class AutomaticMemory:
         from ..llm import new_provider
         from ..reasoning import background_config
         from ..runtime_services import close_provider
-        provider = None
-        try:
-            # 记忆提取是后台小请求：额度小、也不该把前台的推理档位带进来——
-            # 思考模型会把 2048 全花在推理上，正文一个字都写不出来。
-            config = background_config(
-                replace(self.config, model=getattr(self.config, 'summary_model', '') or self.config.model),
-                max_output_tokens=2048,
-            )
-            provider = (self.provider_factory or new_provider)(config)
-            extractor = MemoryExtractor(provider, self.manager)
-            async with asyncio.timeout(45):
-                while self.pending is not None:
-                    context, self.pending = self.pending, None
-                    await extractor.extract(context)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logging.getLogger(__name__).debug('自动记忆更新未完成', exc_info=True)
-        finally:
+        # One owned task drains coalesced snapshots, including submissions made
+        # while its connection is closing. Failures never respawn in finally.
+        failures = 0
+        while self.pending is not None and not self.closed:
+            provider = None
+            context, self.pending = self.pending, None
             try:
-                await close_provider(provider)
-            except Exception:
-                logging.getLogger(__name__).debug('记忆模型连接关闭失败', exc_info=True)
-            if self.pending is not None and not self.closed:
-                self.task = asyncio.create_task(self._run())
+                # Re-resolve model capabilities and discard foreground reasoning.
+                config = background_config(
+                    self.config.for_background_model(getattr(self.config, 'summary_model', '') or self.config.model),
+                    max_output_tokens=2048, reset_reasoning=True,
+                )
+                provider = (self.provider_factory or new_provider)(config)
+                extractor = MemoryExtractor(provider, self.manager)
+                async with asyncio.timeout(45):
+                    await extractor.extract(context, raise_errors=True)
+                    while self.pending is not None and not self.closed:
+                        context, self.pending = self.pending, None
+                        await extractor.extract(context, raise_errors=True)
+                self.last_error = ''
+                failures = 0
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                from ..llm.errors import NetworkError, RateLimitError
+                self.last_error = f'{type(exc).__name__}: {exc}'
+                logging.getLogger(__name__).warning('自动记忆更新未完成：%s', type(exc).__name__)
+                failures += 1
+                # Only retry transient failures, with a finite total budget.
+                if isinstance(exc, (NetworkError, RateLimitError, TimeoutError)) and failures < 3:
+                    self.pending = self.pending or context
+                    delay = max(2 ** failures, float(getattr(exc, 'retry_after', 0) or 0))
+                    if delay <= 8:
+                        await asyncio.sleep(delay)
+                        continue
+                return
+            finally:
+                try:
+                    await close_provider(provider)
+                except Exception:
+                    logging.getLogger(__name__).debug('记忆模型连接关闭失败', exc_info=True)
 
     async def close(self):
         self.closed = True

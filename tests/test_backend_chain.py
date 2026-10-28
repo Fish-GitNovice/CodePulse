@@ -107,6 +107,82 @@ def test_delivery_internal_validation_obeys_current_read_access(tmp_path, monkey
     assert result.verification['status'] == 'unverified'
 
 
+@pytest.mark.parametrize('access', ['full', 'default', 'rule', 'session', 'denied', 'disabled'])
+def test_delivery_validates_outside_file_only_with_existing_read_authorization(tmp_path, access):
+    root = tmp_path / 'project'
+    root.mkdir()
+    path = tmp_path / '说明.md'
+    path.write_text('# 接入说明\n\n这是交付文件。', encoding='utf-8')
+    agent = agent_for(root, denied_tools=['validate_file'] if access == 'disabled' else [])
+    engine = agent.permission_engine
+    if access in {'default', 'rule', 'session'}:
+        engine.set_mode('default')
+    if access in {'rule', 'denied'}:
+        # Use actual permission rules, including deny precedence in full access.
+        directory = root / 'rules'
+        directory.mkdir()
+        (directory / 'permissions.yaml').write_text(
+            json.dumps({'rules': [{'rule': f'validate_file({path.as_posix()})',
+                                   'effect': 'deny' if access == 'denied' else 'allow'}]}),
+            encoding='utf-8')
+        engine.rules.reload()
+    if access == 'session':
+        engine.allow_for_session('validate_file', {'path': str(path)})
+
+    async def declare():
+        with active_agent(agent, Conversation()):
+            return await agent.registry.execute('deliver', {'path': str(path)})
+
+    result = asyncio.run(declare())
+    expected = 'passed' if access in {'full', 'rule', 'session'} else 'unverified'
+    assert not result.is_error
+    assert result.verification['status'] == expected
+    if expected == 'passed':
+        assert '答案正确性' in ''.join(result.verification['not_checked'])
+    # Validation cannot expand persistent filesystem trust as a side effect.
+    assert not agent.registry.sandbox.contains(path)
+
+
+@pytest.mark.parametrize('content,expected', [('   \n\t', 'failed'), ('\x00binary', 'failed'),
+                                             ('# 说明\n完整文本', 'passed')])
+def test_delivery_checks_real_markdown_content(tmp_path, content, expected):
+    path = tmp_path / '说明.md'
+    path.write_text(content, encoding='utf-8')
+    result = asyncio.run(new_default_registry(tmp_path).execute('deliver', {'path': str(path)}))
+    assert result.verification['status'] == expected
+    assert result.is_error == (expected == 'failed')
+    evidence = result.verification['checks'][0]['evidence']
+    assert evidence['path'] == str(path)
+    assert evidence['status'] == ('structure_valid' if expected == 'passed' else 'invalid')
+
+
+def test_delivery_unsupported_format_is_not_reported_as_permission_failure(tmp_path):
+    (tmp_path / 'data.unknown').write_bytes(b'abc')
+    result = asyncio.run(new_default_registry(tmp_path).execute('deliver', {'path': 'data.unknown'}))
+    assert result.verification['status'] == 'unsupported'
+    assert not result.is_error
+
+
+def test_delivery_cancellation_signals_the_validation_worker(tmp_path, monkeypatch):
+    import threading
+    started, stopped = threading.Event(), threading.Event()
+    (tmp_path / 'report.md').write_text('# Report', encoding='utf-8')
+    def validate(path, cancelled):
+        started.set()
+        if cancelled.wait(5):
+            stopped.set()
+        return {'path': str(path), 'status': 'structure_valid'}
+    monkeypatch.setattr('codepulse.document_validation.validate_file', validate)
+    async def cancel():
+        task = asyncio.create_task(new_default_registry(tmp_path).execute('deliver', {'path': 'report.md'}))
+        assert await asyncio.to_thread(started.wait, 3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await asyncio.to_thread(stopped.wait, 3)
+    asyncio.run(cancel())
+
+
 @pytest.mark.parametrize('kind,tool', [('file', 'validate_file'), ('file_contains', 'read')])
 def test_verification_internal_read_obeys_registry_switch(tmp_path, monkeypatch, kind, tool):
     (tmp_path / 'secret.txt').write_text('secret', encoding='utf-8')

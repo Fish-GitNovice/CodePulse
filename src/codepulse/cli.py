@@ -86,8 +86,8 @@ def main() -> None:
     root = "."
     # Hook 规则、子 Agent 角色、Worktree 管理器都在启动期一次性准备好：加载错误
     # 只打 stderr，不阻断启动。过期 Worktree 的清理由界面在挂载后异步跑一次。
-    # 项目级 shell / http hooks 需要用户确认才激活（hook/trust.py）：待确认规则
-    # 传给界面，由 /hooks allow 提供确认入口。
+    # 项目级 shell / http / prompt / subagent hooks 需要用户确认才激活（hook/trust.py）：
+    # 待确认规则传给界面，由 /hooks allow 提供确认入口。
     hook_engine, pending_hook_rules = load_hooks_with_pending(root)
     warn_pending_hooks(pending_hook_rules)
     CodePulseApp(

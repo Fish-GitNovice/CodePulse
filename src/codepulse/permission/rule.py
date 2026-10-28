@@ -18,6 +18,7 @@ import yaml
 
 from .matcher import ExactMatcher, Matcher, compile_matcher, matcher_any
 from .trust import PolicyTrust, config_fingerprint, directory_key, entry_key
+from .. import userdirs
 
 
 _COMMAND_TOOLS = {"run", "find", "search"}
@@ -130,7 +131,8 @@ class RuleSet:
         self.cwd = Path(cwd).resolve()
         self.user_dir = user_dir
         self.trust = PolicyTrust(self.cwd, user_dir)
-        home = Path(user_dir).expanduser() if user_dir is not None else Path.home() / ".codepulse"
+        home = Path(user_dir).expanduser() if user_dir is not None else userdirs.home()
+        self.user_dir = home
         self.paths = (home / "permissions.yaml", self.cwd / ".codepulse" / "permissions.yaml", self.cwd / ".codepulse" / "permissions.local.yaml")
         self.reload()
 

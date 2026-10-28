@@ -1,5 +1,6 @@
 """Real ask_user turns reach a selectable UI and resume the same task."""
 import asyncio
+import time
 
 import pytest
 from PySide6.QtTest import QTest
@@ -48,7 +49,10 @@ def suspend(window, monkeypatch):
         window.messages.put(ModelEvent(event))
     window.messages.put(Finished())
     window._drain()
-    QTest.qWait(30)
+    deadline = time.monotonic() + 3
+    while window.busy and time.monotonic() < deadline:
+        QTest.qWait(10)
+    assert not window.busy
     return window._clarification_card
 
 

@@ -2,7 +2,7 @@
 from pathlib import Path
 import re
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import QEvent, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMenu,
@@ -36,6 +36,7 @@ def prewarm_web_engine():
     view = QWebEngineView()
     profile = QWebEngineProfile(view)
     view.setPage(QWebEnginePage(profile, view))
+    view.page().setBackgroundColor(theme.token_color('canvas'))
     view.load(QUrl('about:blank'))
     _prewarmed = view
 
@@ -80,6 +81,12 @@ class WorkspaceBrowser(QWidget):
         self.root = Path(owner.host.project)
         self.view = None
         self._loading = False
+        self._preview_request = None
+        self._preview_started = False
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.timeout.connect(lambda: self._cancel_preview(
+            'preview_timeout', '右侧页面加载超时，请核实前端服务是否已启动。'))
         self.setObjectName('workspaceBrowser')
         self.setAcceptDrops(True)
         layout = QVBoxLayout(self)
@@ -105,14 +112,17 @@ class WorkspaceBrowser(QWidget):
         self.reload_button = owner._tool('refresh', '刷新 (Ctrl+R)', self.reload, head)
         self.menu_button = owner._tool('more', '浏览器菜单', self.show_menu, head)
         layout.addWidget(bar)
-        self.progress = QProgressBar()
+        self.pages = QStackedWidget()
+        layout.addWidget(self.pages, 1)
+        # Overlay loading progress instead of inserting/removing layout height:
+        # resizing a live Chromium viewport twice causes a visible first-load jump.
+        self.progress = QProgressBar(self.pages)
         self.progress.setObjectName('workspaceBrowserProgress')
         self.progress.setFixedHeight(2)
         self.progress.setTextVisible(False)
+        self.progress.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.progress.hide()
-        layout.addWidget(self.progress)
-        self.pages = QStackedWidget()
-        layout.addWidget(self.pages, 1)
+        self.pages.installEventFilter(self)
         self.empty = QWidget()
         column = QVBoxLayout(self.empty)
         column.setContentsMargins(24, 24, 24, 24)
@@ -138,6 +148,16 @@ class WorkspaceBrowser(QWidget):
             shortcut = QShortcut(QKeySequence(sequence), self, activated=callback)
             shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.sync_theme()
+        # Adopt the startup view while its final top-level window is still
+        # hidden. Reparenting it on the first click can rebuild its compositor
+        # surface after the desktop is visible, defeating startup prewarming.
+        if _prewarmed is not None:
+            self._ensure_view()
+
+    def eventFilter(self, watched, event):
+        if watched is self.pages and event.type() == QEvent.Type.Resize:
+            self.progress.setGeometry(0, 0, self.pages.width(), 2)
+        return super().eventFilter(watched, event)
 
     def sync_theme(self):
         from .desktop_workspace import icon_pixmap
@@ -173,11 +193,13 @@ class WorkspaceBrowser(QWidget):
         self.view.loadStarted.connect(self._load_started)
         self.view.loadProgress.connect(self.progress.setValue)
         self.view.loadFinished.connect(self._load_finished)
+        self.view.page().loadingChanged.connect(self._preview_loading_changed)
         self.pages.addWidget(self.view)
         self.sync_theme()
         return True
 
     def sync_project(self, root):
+        self._cancel_preview('preview_scope_changed', '工作区已切换，原预览请求已结束。')
         self.root = Path(root)
         if self.view is not None:
             self.view.stop()
@@ -200,6 +222,7 @@ class WorkspaceBrowser(QWidget):
         self.open_location()
 
     def open_location(self):
+        self._cancel_preview('preview_navigation_changed', '浏览器地址已被手动切换，请核对当前页面。')
         try:
             target = browser_url(self.url.text(), self.root)
         except ValueError as exc:
@@ -210,13 +233,78 @@ class WorkspaceBrowser(QWidget):
         self.pages.setCurrentWidget(self.view)
         self.view.load(target)
 
+    def open_preview(self, request):
+        from .tool.preview import preview_url
+        if request.future.done():
+            return
+        try:
+            target = QUrl(preview_url({'url': request.url}))
+        except ValueError as exc:
+            request.reject('invalid_arguments', str(exc))
+            return
+        self._cancel_preview('preview_superseded', '预览已被新的打开请求替代。')
+        if not self._ensure_view():
+            request.reject('preview_unavailable', '内嵌浏览器组件不可用，未打开独立浏览器。')
+            return
+        self.view.stop()
+        self._preview_request = request
+        self._preview_started = False
+        self.set_location(target.toDisplayString())
+        self.pages.setCurrentWidget(self.view)
+        self._preview_timer.start(45000)
+        self.view.load(target)
+
+    def _cancel_preview(self, code, message):
+        request, self._preview_request = self._preview_request, None
+        self._preview_timer.stop()
+        self._preview_started = False
+        if request is not None:
+            request.reject(code, message)
+
+    def _preview_loading_changed(self, info):
+        from PySide6.QtWebEngineCore import QWebEngineLoadingInfo
+        request = self._preview_request
+        if request is None:
+            return
+        if request.future.done():
+            self._cancel_preview('preview_cancelled', '预览请求已取消。')
+            return
+        status = info.status()
+        states = QWebEngineLoadingInfo.LoadStatus
+        if status == states.LoadStartedStatus:
+            if info.url() == QUrl(request.url):
+                self._preview_started = True
+            return
+        if not self._preview_started:
+            return
+        # Ignore cancellation/completion of the page that preceded this request.
+        if info.url() not in (QUrl(request.url), self.view.url()):
+            return
+        controller = getattr(self.owner.host, 'session_controller', None)
+        if request.scope is not None and (controller is None or not request.scope.accepts(controller.identity)):
+            self._cancel_preview('preview_scope_changed', '会话已切换，不能确认原会话的预览结果。')
+            return
+        if status != states.LoadSucceededStatus:
+            self._cancel_preview('preview_load_failed', info.errorString() or '页面加载失败或已停止，请检查前端服务。')
+            return
+        if not self.isVisible():
+            self._cancel_preview('preview_not_visible', '页面已加载，但右侧浏览器已被收起或切换，请回到浏览器标签查看。')
+            return
+        self._preview_request = None
+        self._preview_timer.stop()
+        self._preview_started = False
+        request.respond({'status': 'loaded', 'target': 'panel', 'code': 'ok',
+                         'requested_url': request.url, 'url': self.view.url().toString(),
+                         'title': self.view.title(),
+                         'message': '页面已在右侧面板加载；尚未验证交互功能。'})
+
     def _url_changed(self, url):
         if url.toString() != 'about:blank':
             self.url.setText(url.toDisplayString())
         self._sync_navigation()
 
     def _title_changed(self, title):
-        index = self.owner._find_tab(self.owner.TAB_BROWSER)
+        index = self.owner._find_tab(self.owner.TAB_BROWSER, self)
         if index >= 0:
             self.owner.tabs.setTabText(index, title if title and title != 'about:blank' else '新标签页')
             self.owner.tabs.setTabToolTip(index, self.url.text() or '浏览器')
@@ -230,6 +318,7 @@ class WorkspaceBrowser(QWidget):
         self._loading = True
         self.progress.setValue(0)
         self.progress.show()
+        self.progress.raise_()
 
     def _load_finished(self, ok):
         self._loading = False
@@ -245,6 +334,7 @@ class WorkspaceBrowser(QWidget):
             self.pages.setCurrentWidget(self.empty)
 
     def back(self):
+        self._cancel_preview('preview_navigation_changed', '已手动后退，原预览请求已结束。')
         if self.view is not None:
             self.pages.setCurrentWidget(self.view)
             history = self.view.history()
@@ -252,6 +342,7 @@ class WorkspaceBrowser(QWidget):
                 history.goToItem(history.itemAt(history.currentItemIndex() - 1))
 
     def forward(self):
+        self._cancel_preview('preview_navigation_changed', '已手动前进，原预览请求已结束。')
         if self.view is not None:
             self.pages.setCurrentWidget(self.view)
             history = self.view.history()
@@ -259,6 +350,7 @@ class WorkspaceBrowser(QWidget):
                 history.goToItem(history.itemAt(history.currentItemIndex() + 1))
 
     def reload(self):
+        self._cancel_preview('preview_navigation_changed', '已手动刷新，原预览请求已结束。')
         if self.view is not None:
             self.pages.setCurrentWidget(self.view)
             self.view.reload()
@@ -302,6 +394,7 @@ class WorkspaceBrowser(QWidget):
         event.acceptProposedAction()
 
     def shutdown(self):
+        self._cancel_preview('preview_closed', '应用已关闭，预览请求已结束。')
         if self.view is not None:
             self.view.stop()
         discard_prewarmed_view()

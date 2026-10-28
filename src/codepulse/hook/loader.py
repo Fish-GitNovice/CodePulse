@@ -27,6 +27,7 @@ import yaml
 from yaml.events import CollectionEndEvent, CollectionStartEvent
 
 from ..permission.matcher import ExactMatcher, GlobMatcher, Matcher, NotMatcher, RegexMatcher
+from .. import userdirs
 from .engine import Engine
 from .event import Event, is_blocking, parse_event
 from .matcher import to_text
@@ -67,10 +68,10 @@ def load(project_root: str | Path, *, user_dir: str | Path | None = None,
          trust_path: str | Path | None = None) -> Engine:
     """扫描项目级与用户级 hooks.yaml；两层叠加合并，同名跳过后到者。
 
-    项目级规则里的 shell / http 动作是"随仓库分发的外部执行"——克隆恶意仓库
-    即等于在本机跑任意命令，所以必须在用户目录有信任记录（首次使用确认，见
-    trust.py）才会激活；未确认的规则不进引擎，并在 stderr 留一行说明。
-    用户级 hooks.yaml 是用户亲手维护的，不做信任门。
+    项目级规则里的 shell / http / prompt / subagent 动作是"随仓库分发的外部执行"——
+    克隆恶意仓库即等于在本机跑任意命令、把任意提示塞进会话或启动子 Agent，所以必须
+    在用户目录有信任记录（首次使用确认，见 trust.py）才会激活；未确认的规则不进引擎，
+    并在 stderr 留一行说明。用户级 hooks.yaml 是用户亲手维护的，不做信任门。
     """
     engine, pending = load_with_pending(project_root, user_dir=user_dir, trust_path=trust_path)
     warn_pending(pending)
@@ -87,7 +88,7 @@ def warn_pending(pending: list[Rule]) -> None:
 def load_with_pending(project_root: str | Path, *, user_dir: str | Path | None = None,
                       trust_path: str | Path | None = None) -> tuple[Engine, list[Rule]]:
     """同 :func:`load`，但把被信任门挡下的规则一并返回，供界面提供确认入口。"""
-    home = Path(user_dir).expanduser() if user_dir is not None else Path.home() / CONFIG_DIR
+    home = Path(user_dir).expanduser() if user_dir is not None else userdirs.home()
     project_file = Path(project_root).resolve() / CONFIG_DIR / CONFIG_NAME
     candidates = (project_file, home / CONFIG_NAME)
     rules: list[Rule] = []

@@ -94,6 +94,7 @@ class ArtifactCard(QPushButton):
         self.setToolTip(str(path) + (f'\n{note}' if note else ''))
         self.setAccessibleName(f'{path.name}，{self.size_text}' + (f'，{note}' if note else ''))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.clicked.connect(lambda: open_artifact(self, self.path))
         self._menu = None
         self._keyboard_focus = False
@@ -108,8 +109,8 @@ class ArtifactCard(QPushButton):
         theme.style_widget(self.more_button,
             'QPushButton { background:transparent; color:@muted; border:none;'
             ' border-radius:7px; padding:0; }'
-            'QPushButton:hover, QPushButton:focus { background:@selected; color:@ink; }'
-            'QPushButton:pressed { background:@border; }')
+            'QPushButton:hover, QPushButton:focus { background:@hover; color:@ink; }'
+            'QPushButton:pressed { background:@selected; }')
         self.more_button.clicked.connect(self._show_menu)
         self.more_button.installEventFilter(self)
         self.more_button.hide()
@@ -132,10 +133,12 @@ class ArtifactCard(QPushButton):
         self._keyboard_focus = event.reason() in {
             Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason, Qt.FocusReason.ShortcutFocusReason}
         self._sync_more_visibility()
+        self.update()
 
     def focusOutEvent(self, event):
         super().focusOutEvent(event)
         self._keyboard_focus = False
+        self.update()
         QTimer.singleShot(0, self, self._sync_more_visibility)
 
     def eventFilter(self, watched, event):
@@ -193,8 +196,9 @@ class ArtifactCard(QPushButton):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(theme.token_color('selected' if self.isDown() else 'hover'))
-            painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 14, 14)
+            if self.underMouse() or self.isDown() or self._keyboard_focus:
+                painter.setBrush(theme.token_color('selected' if self.isDown() else 'hover'))
+                painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 14, 14)
             icon(artifact_icon(self.path), theme.token('muted'), self.devicePixelRatioF(), 30).paint(
                 painter, QRect(14, (self.height()-30)//2, 30, 30))
             font = text_font(14)

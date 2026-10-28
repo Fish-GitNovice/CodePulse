@@ -8,6 +8,8 @@
 
 范围仅限桌面端（PySide6）界面输出路径；模型协议、Agent 循环、工具与权限判定属于核心层，见 [`ui-core-boundary.md`](./ui-core-boundary.md)。
 
+失败回合的内容保留规则：模型请求因余额、网络或服务错误中断时，已经收到的正文、已完成的工具结果与执行记录继续保留。Agent 将未完成正文写入历史，并以本地 `turn_status` / `turn_error` 元数据记录失败；这些元数据不发送给模型。桌面端用独立的 `TurnFailureCard` 展示提示，原始错误默认折叠，过程区提供查看入口；保存并重新打开会话后保留相同语义。格式契约尚未校验通过、且未对用户展示的正文不作为有效答案保存。
+
 ---
 
 ## 1. 分层
@@ -91,7 +93,7 @@ flowchart TB
 
 | 字段 | 消费点 | 界面输出 |
 | --- | --- | --- |
-| `thinking` | `transcript.reasoning()` | 过程区里就地展开的「思考过程」块（弱化色，随到随长） |
+| `thinking` | `transcript.reasoning()` | 当前推理展开显示，结束后就地收成「深度思考」一行 |
 | `text` | `_append()` | 回复正文（最终位置，边流边渲染） |
 | `tool` | `transcript.tool_event()` | `ActivityPanel` 内的一条工具记录 |
 | `reset_text` | `reset_body()` + `reset_reasoning()` | 流式重试：清掉重放前已渲染的正文与思考 |
@@ -122,7 +124,7 @@ ChatTranscript (QScrollArea)
 └── ChatMessage (一次发言)
     ├── body            正文（Markdown 微样式）
     ├── ActivityPanel   过程区
-    │   ├── ActivityThought × N           思考块（按发生顺序就地插入，流式中自动展开）
+    │   ├── ActivityThought × N           思考块（当前展开、结束收起，按顺序保留）
     │   ├── commentary                    模型叙述（工具调用前的正文迁入此处）
     │   ├── phase_label                   当前阶段
     │   └── ToolRecord × N                工具记录（可展开详情 + ±行数）
@@ -130,7 +132,7 @@ ChatTranscript (QScrollArea)
 ```
 
 - **过程区折叠语义**：`finish()` 里 `process_content.hide()` + `summary_toggle` 显示 `用时 X ›`；`_toggle_history()` 由用户手动展开回看。
-- **思考块的位置**：每个 thinking 块各占一个 `ActivityThought`，插进 `tools` 布局的当前位置，与工具行、封存叙述按发生顺序交错——**没有顶部聚合总块**。流式期间新块自动展开（`LIVE_HEIGHT=240` 限高、块内滚动、跟随底部），本轮结束后 `set_streaming(False)` 放开限高，整段一次读完。历史恢复时思考块默认折叠（`add_reasoning` 的 `running` 为 False，不自动展开）。
+- **思考块的位置与生命周期**：每个 thinking 块各占一个 `ActivityThought`，插进 `tools` 布局的当前位置，与工具行、封存叙述按发生顺序交错。当前推理自动展开（`LIVE_HEIGHT=240` 限高、块内滚动、跟随底部）；收到块结束、开始下一块、进入工具或正文，以及本轮结束/失败/中断时，已结束的推理自动收起为「深度思考」。全文保留，用户仍可点击展开；重复结束事件不会覆盖用户重新展开的选择。历史恢复默认折叠，正在推理时手动收起也不会被后续增量反复打开。
 - **正文迁移**：`transcript.tool_event()` 在工具请求/启动时，把已渲染的正文迁进 `commentary` 并清空 body，让过程与最终答案分离（对应图一 vs 图二）。
 - **变更卡**：`_show_turn_changes` → `_turn_change_rows(activity)`（来自 `activity.edited_files()` + checkpoint 快照）→ `TurnSummaryCard`；撤销走 `_undo_turn_changes`，diff 走 `_show_turn_diff`。
 

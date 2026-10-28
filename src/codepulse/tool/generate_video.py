@@ -45,6 +45,7 @@ class GenerateVideo(BaseTool):
         self.config_path = config_path
         self.user_config = None
         self.fallback_config = None
+        self.trust_path = None
 
     async def _execute(self, args):
         if not args["prompt"].strip() or len(args["prompt"]) > 32000:
@@ -57,7 +58,8 @@ class GenerateVideo(BaseTool):
             return Result("目标视频文件名已存在，请使用新的文件名。", True, "file_exists")
         try:
             settings = load_video_config(self.config_path or video_config_path(
-                self.cwd, user_config=self.user_config, fallback=self.fallback_config))
+                self.cwd, user_config=self.user_config, fallback=self.fallback_config),
+                project_root=self.cwd, trust_path=self.trust_path)
             if not settings.get("workflow"):
                 return Result("尚未配置视频工作流。请到设置 → 模型 → 视频生成，沿用 ComfyUI 地址并自动读取最近成功的视频工作流，或导入 API 工作流 JSON。", True, "video_generation_not_configured")
             duration = requested_duration(args["prompt"], args.get("duration_seconds"))

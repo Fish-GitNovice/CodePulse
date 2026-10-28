@@ -15,6 +15,17 @@ def test_anthropic_plain_user_text():
     assert out == [{"role": "user", "content": "hi"}]
 
 
+@pytest.mark.parametrize('serialize', [build_anthropic_messages, build_chat_completion_messages, build_openai_input])
+def test_failure_details_are_local_metadata_and_do_not_replace_generated_text(serialize):
+    import json
+    messages = [Message('user', 'continue'), Message('assistant', 'preserved output',
+                turn_status='failed', turn_error='Free quota exhausted; local failure details')]
+    payload = json.dumps(serialize(messages), ensure_ascii=False)
+    assert 'preserved output' in payload
+    assert 'Free quota exhausted' not in payload
+    assert 'turn_error' not in payload and 'turn_status' not in payload
+
+
 def test_anthropic_merges_consecutive_user_text():
     out = build_anthropic_messages([Message("user", "a"), Message("user", "b")])
     assert out == [{"role": "user", "content": "a\nb"}]

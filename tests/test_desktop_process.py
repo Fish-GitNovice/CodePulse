@@ -233,10 +233,15 @@ def test_cleanup_failure_after_reply_done_remains_visible(window, monkeypatch):
     drain(window)
     window.messages.put(Failure('保存会话失败：磁盘不可写'))
     window.messages.put(Finished())
-    drain(window)
+    deadline = time.monotonic() + 2
+    while window.busy and time.monotonic() < deadline:
+        drain(window)
+        QTest.qWait(5)
     assert not window.busy
-    assert '你好' in row.body.toPlainText()
-    assert '保存会话失败' in row.body.toPlainText()
+    assert row.body.toPlainText() == '你好！'
+    assert row.failure_card.isVisible()
+    assert '保存会话失败' in row.failure_card.details.text()
+    assert row.failure_card.details.isVisible()
     assert window._last_error and not row.activity.running
 
 
@@ -255,7 +260,7 @@ def test_search_process_preserves_query_and_source_count_through_canonical_strea
     feed(window, ToolEvent('web-test', 'web_search', args, Phase.END, Result(payload)))
     assert record.kind.text() == '1 个来源'
     assert '网页搜索' in record.toggle.text()
-    assert '玉林' in record.toggle.toolTip()
+    assert '玉林' in record.toggle.accessibleName()
     record.toggle.click()
     assert record.details.isVisible()
     assert 'https://example.com/weather' in record.content.toPlainText()
@@ -391,7 +396,7 @@ def test_turn_finish_collapses_process_without_change_card(window, monkeypatch, 
     activity = window.transcript.activity()
     assert activity.process_content.isHidden()            # 过程收起来了
     assert activity.summary_toggle.text().startswith('已完成')
-    assert '1次操作' in activity.summary_toggle.toolTip()
+    assert '1次操作' in activity.summary_toggle.accessibleDescription()
     assert '0s' not in activity.summary_toggle.text()
     assert window.transcript.current.summary_card is None
     assert not window.transcript.findChildren(desktop_chat.TurnSummaryCard)
@@ -487,13 +492,14 @@ def test_thinking_streams_into_activity_then_collapses(window, monkeypatch):
     activity = window.transcript.activity()
     assert activity.has_reasoning()
     thought = next(iter(activity._thought_rows.values()))
-    # 思考就地展开：内容长在发生的位置，流式期间就能读到。
+    assert thought.text == "先看目录结构，再读关键文件"
+    assert thought.toggle.isChecked()
     assert thought.browser is not None and thought.browser.toPlainText() == "先看目录结构，再读关键文件"
     assert thought.browser.isVisible()
     assert activity.process_content.isVisible()
     window.messages.put(ModelEvent(Event(text='正文开始。')))
     drain(window)
-    assert thought.browser.isVisible()  # 正文到达不折叠思考块
+    assert thought.completed and thought.browser.isHidden()
     assert window.transcript.current.body.isVisible()
 
     window.messages.put(("finished",))

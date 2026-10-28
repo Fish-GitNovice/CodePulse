@@ -200,6 +200,32 @@ def test_menu_commands_edit_the_actual_input_and_reach_shortcuts(window):
     assert window.input.toPlainText() == '第一行\n第二行'
     bar.shortcuts()
     settle(window)
-    assert window.window_bar._shortcuts_box.isVisible()
-    assert 'Ctrl + B' in window.window_bar._shortcuts_box.text()
-    window.window_bar._shortcuts_box.close()
+    dialog = bar._shortcuts_dialog
+    assert dialog.isVisible()
+    caps = {cap.text() for section in dialog.sections for row in section.rows for cap in row.caps}
+    assert 'Ctrl+B' in caps and 'Ctrl+\\' in caps
+    dialog.search.setText('设置')
+    shown = [row.title.text() for section in dialog.sections if section.isVisible()
+             for row in section.rows if row.isVisible()]
+    assert shown == ['打开设置']
+    dialog.search.setText('ctrl b')
+    assert any(row.title.text() == '显示 / 收起右侧栏' for section in dialog.sections
+               for row in section.rows if row.isVisible())
+    dialog.search.setText('不存在的快捷键')
+    assert dialog.empty.isVisible()
+    assert not any(section.isVisible() for section in dialog.sections)
+    dialog.search.clear()
+    assert not dialog.empty.isVisible()
+    dialog.close()
+
+
+def test_help_shortcut_opens_the_shortcut_window(window):
+    window.showNormal()
+    window.activateWindow()
+    window.input.setFocus()
+    settle(window)
+    QTest.keyClick(window.input, Qt.Key.Key_Slash, Qt.KeyboardModifier.ControlModifier)
+    settle(window)
+    dialog = getattr(window.window_bar, '_shortcuts_dialog', None)
+    assert dialog is not None and dialog.isVisible()
+    dialog.close()

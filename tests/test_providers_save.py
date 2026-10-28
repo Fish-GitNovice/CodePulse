@@ -231,5 +231,8 @@ def test_save_writes_global_file_when_that_is_what_loads(tmp_path):
 
 
 def test_user_config_path_default_is_home(monkeypatch, tmp_path):
+    # 全局测试夹具用 CODEPULSE_HOME 隔离用户目录；本用例专门验证默认回退到
+    # Path.home()，所以要先清掉这个覆盖值。
+    monkeypatch.delenv("CODEPULSE_HOME", raising=False)
     monkeypatch.setattr("pathlib.Path.home", staticmethod(lambda: tmp_path))
     assert user_config_path() == tmp_path / ".codepulse" / "config.yaml"

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import json
 
 from .const import CHARS_PER_TOKEN, FILE_SNAPSHOT_TOKEN_LIMIT, RECENT_FILE_LIMIT
 from .state import RecoveryState
@@ -24,7 +23,8 @@ def build_recovery_attachment(state: RecoveryState, tool_defs: list[dict]) -> st
         sections.append("\n".join(rendered))
     if tool_defs:
         rendered = ["## 当前可用工具"]
-        rendered.append(json.dumps(tool_defs, ensure_ascii=False, indent=2))
+        rendered.append('工具名称：' + '、'.join(str(tool['name']) for tool in tool_defs))
+        rendered.append('参数与权限以本次请求的工具定义为准；此清单仅记录压缩时的能力，不授予访问权限。')
         sections.append("\n".join(rendered))
     from .summary_prompt import BOUNDARY_NOTICE
 

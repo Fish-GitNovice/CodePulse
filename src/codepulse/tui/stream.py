@@ -30,6 +30,7 @@ def tick(app) -> None:
 
 async def consume_stream(app) -> None:
     """消费单轮 Agent 事件；历史归 Agent 管理，UI 不再重复写入回复。"""
+    terminal = None
     try:
         await app.session_controller.flush_checkpoints()
         system = app.agent_system_prompt()
@@ -58,6 +59,8 @@ async def consume_stream(app) -> None:
             summary_provider=getattr(app, "summary_provider", None),
             agent_factory=Agent,
         )
+        from ..model_scope import execution_source
+        agent.model_source = execution_source(app)
         # 进入 Worktree 后，本轮所有工具调用都以副本目录为工作目录（explicit cwd，
         # 不改进程 cwd）；没进 Worktree 时 with_cwd("") 是空操作。
         with with_cwd(app.active_cwd):
@@ -113,13 +116,21 @@ async def consume_stream(app) -> None:
                         else:
                             app.show_tool(event.tool)
                     if event.err:
-                        app.finish_with_error(event.err)
-                        return
+                        terminal = event
+                        break
                     if event.done:
-                        app.finish_with_success(animate=event.stop_reason != "cancelled")
-                        if getattr(event, 'outcome', '') == 'needs_input':
-                            app.show_notice('等待补充信息，请直接输入答复继续。')
-                        return
+                        terminal = event
+                        break
+        # Closing the stream persists the execution journal and releases its
+        # lease. Keep the UI busy until that asynchronous cleanup finishes;
+        # otherwise a new submission or shutdown can race the previous turn.
+        if terminal is not None and not app._session_closing:
+            if terminal.err:
+                app.finish_with_error(terminal.err)
+            else:
+                app.finish_with_success(animate=terminal.stop_reason != "cancelled")
+                if getattr(terminal, 'outcome', '') == 'needs_input':
+                    app.show_notice('等待补充信息，请直接输入答复继续。')
     except asyncio.CancelledError:
         # Agent.run normally converts cancellation into a balanced terminal event.
         # This branch covers cancellation between two event deliveries.

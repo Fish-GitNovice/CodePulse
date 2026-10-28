@@ -203,6 +203,7 @@ def build_settings(builder):
         nonlocal model_page, provider
         if model_page is not None:
             return
+        from . import model_scope
         from .config import ConfigError
         from .desktop_models import ModelsPage
         from .image_generation import MappingSnapshot, image_config_path
@@ -211,20 +212,43 @@ def build_settings(builder):
         config_path = w._model_config_path()
         try:
             image_path = image_config_path(w.project, user_config=getattr(w, "user_config_path", None),
-                                           fallback=config_path, read_config=snapshot)
+                                           fallback=config_path, read_config=snapshot,
+                                           scope=w.model_scope)
         except ConfigError:
             image_path = config_path
         try:
             video_path = video_config_path(w.project, user_config=getattr(w, "user_config_path", None),
-                                           fallback=config_path, read_config=snapshot)
+                                           fallback=config_path, read_config=snapshot,
+                                           scope=w.model_scope)
         except ConfigError:
             video_path = config_path
+        # 「模型清单」放在模型卡片之前：先回答"这些模型是从哪份配置来的"，
+        # 再看具体有哪些。切换范围会立刻重载配置并刷新下面的卡片。
+        scope_combo = AnimatedComboBox()
+        scope_combo.setObjectName("settingsModelScope")
+        for value, title, description in model_scope.CHOICES:
+            scope_combo.addItem(title, value)
+            scope_combo.setItemData(scope_combo.count()-1, description, Qt.ItemDataRole.ToolTipRole)
+        scope_combo.setCurrentIndex(max(0, scope_combo.findData(w.model_scope)))
+        scope_combo.setMinimumWidth(180)
+        scope_row = option(models, "模型清单", scope_combo,
+                           "跟随工作区：每个空间用自己的配置；统一：全部空间共用一份")
+        scope_row.search_text += " 模型 清单 全局 workspace global 统一"
+
+        def scope_changed(_index):
+            if w.set_model_scope(scope_combo.currentData()):
+                return
+            with QSignalBlocker(scope_combo):
+                scope_combo.setCurrentIndex(max(0, scope_combo.findData(w.model_scope)))
+        scope_combo.currentIndexChanged.connect(scope_changed)
+        b._scope_combo = scope_combo
         initial_count, row_count, section_count = models.count(), len(rows), len(sections)
         try:
             candidate = ModelsPage(layout=models, card=section, setting_row=option,
                                    providers=list(w.providers), project=w.project,
                                    notify=models_saved, image_path=image_path, video_path=video_path,
-                                   config_path=config_path, read_config=snapshot)
+                                   config_path=config_path, read_config=snapshot,
+                                   scope=w.model_scope)
             selected = w.providers[w.provider_index] if w.providers else None
             combo = candidate.build(selected_name=getattr(selected, 'name', None))
         except Exception:
@@ -344,6 +368,8 @@ def build_settings(builder):
 
     categories.currentRowChanged.connect(show_category)
     categories.setCurrentRow(0)
+    # 模型弹层里的「管理」直接落到这一页。
+    b.show_category = show_category
     def search_settings(text):
         query = text.strip().casefold()
         # Search metadata is cheap; materialize the tool controls only when a

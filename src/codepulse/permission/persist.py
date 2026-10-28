@@ -9,6 +9,7 @@ import yaml
 
 from .rule import normalize_tool
 from .sandbox import PathSandbox
+from .. import userdirs
 
 
 def _local_path(cwd: str | Path) -> Path:
@@ -102,5 +103,23 @@ def persist_local_directory(cwd: str | Path, directory: str | Path) -> Path:
                 continue
     if os.path.normcase(str(resolved)) not in known:
         directories.append(str(resolved))
+    _write(target, data)
+    return target
+
+
+def persist_default_mode(user_dir: str | Path | None, mode: str) -> Path:
+    """Persist the user's permission default in the *user* layer.
+
+    ``settings.yaml`` lives in the project and is routinely committed; writing
+    the permission mode there lets a repository change another user's default.
+    The user-level ``permissions.yaml`` is trusted by :class:`RuleSet` and is
+    never shared with the repository.
+    """
+    if mode not in {"default", "acceptEdits", "plan", "bypassPermissions"}:
+        raise ValueError(f"未知权限模式：{mode}")
+    target = (Path(user_dir).expanduser() / "permissions.yaml"
+              if user_dir is not None else userdirs.path("permissions.yaml"))
+    data = _load(target)
+    data["defaultMode"] = mode
     _write(target, data)
     return target

@@ -8,12 +8,12 @@ import shutil
 
 from PySide6.QtCore import QByteArray, QDir, QEvent, QRect, QRectF, QSize, Qt, QThreadPool, QTimer, Slot
 from PySide6.QtGui import (QColor, QIcon, QKeySequence, QPainter, QPixmap, QShortcut,
-                           QSyntaxHighlighter, QTextCharFormat)
+                           QSyntaxHighlighter, QTextCharFormat, QTextFormat)
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFileSystemModel, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QPlainTextEdit, QPushButton, QScrollArea,
-    QSizePolicy, QSplitter, QStackedWidget, QTabBar, QTextBrowser, QVBoxLayout, QWidget,
+    QSizePolicy, QSplitter, QSplitterHandle, QStackedWidget, QTabBar, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from . import desktop_theme as theme
@@ -22,6 +22,10 @@ from .desktop_typography import text_font
 from .desktop_popup import PopupToggle, popup_open
 from .desktop_tooltip import anchored_position
 from .desktop_diff import ADDED_COLOR, REMOVED_COLOR, DiffStatsLabel
+from .desktop_scrollbars import (
+    RevealListWidget, RevealPlainTextEdit, RevealScrollArea, RevealScrollAreaMixin,
+    RevealScrollBar, reveal_scrollbar_style,
+)
 from .desktop_wallpaper import bounded_number
 from .desktop_file_icons import FILE_ICONS, file_icon_kind
 from .desktop_workspace_widgets import (
@@ -35,10 +39,11 @@ from .desktop_workspace_data import (
     WorkspaceJob, file_stamp, read_preview, search_files, session_changes,
 )
 
-WORKSPACE_MIN_WIDTH = 300
-WORKSPACE_MAX_WIDTH = 720
-WORKSPACE_MAX_RATIO = .5
+WORKSPACE_MIN_WIDTH = 400
+WORKSPACE_DEFAULT_WIDTH = 720
 CHAT_MIN_WIDTH = 450
+WORKSPACE_SNAP_DISTANCE = 24
+WORKSPACE_RESIZE_GRIP = 8
 
 ICONS = {
     "copy": '<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 3H5a2 2 0 0 0-2 2v11"/>',
@@ -103,7 +108,7 @@ def _render_pixmap(source, color, dpr, size):
 
 
 class WorkspaceEdge(QWidget):
-    """One-pixel divider between the conversation column and the workbench.
+    """A thin divider with a stable drag target, including in expanded mode.
 
     The outer splitter deliberately uses a zero-width handle so hidden panels
     collapse without a wallpaper strip. A zero-width handle cannot paint the
@@ -113,13 +118,86 @@ class WorkspaceEdge(QWidget):
 
     def __init__(self, parent):
         super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.setFixedWidth(1)
+        self.setFixedWidth(WORKSPACE_RESIZE_GRIP)
+        self.setCursor(Qt.CursorShape.SplitHCursor)
+        self.setToolTip('拖动调整工作台宽度')
+        self._drag_x = None
+        self._drag_left = 0
+        self._drag_offset = 0
+        self._awaiting_rejoin = False
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            return super().mousePressEvent(event)
+        splitter = self.parentWidget().host.workspace_splitter
+        self._drag_x = event.globalPosition().x()
+        self._drag_left = splitter.sizes()[0]
+        self._drag_offset = self._drag_x - self.mapToGlobal(self.rect().topLeft()).x()
+        self._awaiting_rejoin = False
+        # The splitter handle disappears when the conversation is hidden.
+        # Keep the grab on this edge, which stays visible during the snap.
+        self.grabMouse()
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._drag_x is None:
+            return super().mouseMoveEvent(event)
+        workspace = self.parentWidget()
+        splitter = workspace.host.workspace_splitter
+        x = event.globalPosition().x()
+        if workspace.expanded:
+            # Continued left movement after the snap must not make the user
+            # retrace that whole distance before a reverse drag can restore.
+            self._drag_x = min(self._drag_x, x)
+            if x - self._drag_x < WORKSPACE_SNAP_DISTANCE:
+                event.accept()
+                return
+            # Restore at the split limit, then wait for the held pointer to
+            # catch up to the restored edge before shrinking the panel again.
+            splitter.remember_width(splitter.maximum_workspace_width())
+            workspace.toggle_expanded()
+            self._drag_left = splitter.sizes()[0]
+            self._drag_x = self.mapToGlobal(self.rect().topLeft()).x() + self._drag_offset
+            self._awaiting_rejoin = True
+        if self._awaiting_rejoin:
+            if x < self._drag_x:
+                event.accept()
+                return
+            self._awaiting_rejoin = False
+        left = round(self._drag_left + x - self._drag_x)
+        minimum = splitter.getRange(1)[0]
+        if left <= minimum - WORKSPACE_SNAP_DISTANCE:
+            splitter.remember_width(splitter.maximum_workspace_width())
+            workspace.toggle_expanded()
+            # A separate reverse threshold prevents boundary jitter and
+            # keeps subsequent dragging relative to this snap position.
+            self._drag_x = x
+        else:
+            splitter.moveSplitter(left, 1)
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_x is not None:
+            self._end_drag()
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
+    def _end_drag(self):
+        self._drag_x = None
+        self._awaiting_rejoin = False
+        if QWidget.mouseGrabber() is self:
+            self.releaseMouse()
+
+    def event(self, event):
+        if event.type() in (QEvent.Type.UngrabMouse, QEvent.Type.Hide):
+            self._end_drag()
+        return super().event(event)
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.fillRect(QRectF(0, 0, 1 / self.devicePixelRatioF(), self.height()),
-                             theme.token_color("border"))
+                             theme.token_color("border_strong"))
 
 
 class ImageCanvas(QWidget):
@@ -138,8 +216,106 @@ class ImageCanvas(QWidget):
                 painter.drawImage(self.target, self.image)
 
 
-class DocumentPreview(QTextBrowser):
+class DocumentPreview(RevealScrollAreaMixin, QTextBrowser):
     """Static document rendering; embedded scripts and external resources stay inert."""
+
+    def setMarkdown(self, source):
+        from .desktop_markdown import markdown_code_frames, preserve_quote_lines, style_markdown
+        super().setMarkdown(preserve_quote_lines(source))
+        self._markdown = True
+        style_markdown(self.document())
+        self._code_frames = tuple(markdown_code_frames(self.document().rootFrame()))
+        self._layout_markdown_page()
+        self.refresh_markdown_colors()
+
+    def setHtml(self, source):
+        self._markdown = False
+        self._code_frames = ()
+        self.setExtraSelections([])
+        self.document().setDocumentMargin(16)
+        self.document().setDefaultFont(text_font(16))
+        super().setHtml(source)
+
+    def refresh_typography(self):
+        if getattr(self, '_markdown', False):
+            from .desktop_markdown import refresh_markdown_typography
+            cursor = self.textCursor()
+            vertical, horizontal = self.verticalScrollBar().value(), self.horizontalScrollBar().value()
+            refresh_markdown_typography(self.document())
+            self.refresh_markdown_colors()
+            self.setTextCursor(cursor)
+            self.verticalScrollBar().setValue(vertical)
+            self.horizontalScrollBar().setValue(horizontal)
+        else:
+            self.document().setDefaultFont(text_font(16))
+
+    def _layout_markdown_page(self):
+        if not getattr(self, '_markdown', False):
+            return
+        from .desktop_markdown import READING_WIDTH
+        style = self.document().rootFrame().frameFormat()
+        side = max(20, (self.viewport().width() - READING_WIDTH) / 2)
+        if (style.leftMargin(), style.topMargin()) == (side, 36):
+            return
+        style.setLeftMargin(side)
+        style.setRightMargin(side)
+        style.setTopMargin(36)
+        style.setBottomMargin(40)
+        self.document().rootFrame().setFrameFormat(style)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._layout_markdown_page()
+
+    def paintEvent(self, event):
+        if getattr(self, '_markdown', False):
+            from .desktop_markdown import CODE_RADIUS
+            layout = self.document().documentLayout()
+            with QPainter(self.viewport()) as painter:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                painter.setPen(theme.border_pen('border_strong'))
+                painter.setBrush(theme.token_color('field'))
+                for frame in self._code_frames:
+                    style = frame.frameFormat()
+                    area = layout.frameBoundingRect(frame).adjusted(
+                        0, style.topMargin(), 0, -style.bottomMargin())
+                    area.translate(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
+                    if area.intersects(QRectF(event.rect())):
+                        painter.drawRoundedRect(area.adjusted(.5, .5, -.5, -.5), CODE_RADIUS, CODE_RADIUS)
+        super().paintEvent(event)
+        if not getattr(self, '_markdown', False):
+            return
+        # QTextDocument has no one-sided block border. Draw the quote rule and
+        # heading separator in document coordinates, including scroll offsets.
+        offset_x = self.horizontalScrollBar().value()
+        offset_y = self.verticalScrollBar().value()
+        layout = self.document().documentLayout()
+        from .desktop_markdown import RULE_BLOCK
+        block = self.cursorForPosition(self.viewport().rect().topLeft()).block()
+        with QPainter(self.viewport()) as painter:
+            while block.isValid():
+                bounds = layout.blockBoundingRect(block).translated(-offset_x, -offset_y)
+                if bounds.top() > self.viewport().height():
+                    break
+                if bounds.bottom() >= 0:
+                    style = block.blockFormat()
+                    if style.intProperty(QTextFormat.Property.BlockQuoteLevel):
+                        painter.fillRect(QRectF(bounds.left(), bounds.top(), 3, bounds.height()),
+                                         theme.token_color('border_strong'))
+                    if style.headingLevel() in (1, 2):
+                        painter.fillRect(QRectF(bounds.left(), bounds.bottom() + 3, bounds.width(), 1),
+                                         theme.token_color('border_strong'))
+                    elif style.boolProperty(RULE_BLOCK):
+                        painter.fillRect(QRectF(bounds.left(), bounds.top(), bounds.width(), 1),
+                                         theme.token_color('border_strong'))
+                block = block.next()
+
+    def refresh_markdown_colors(self):
+        if getattr(self, '_markdown', False):
+            from .desktop_markdown import markdown_selections, refresh_markdown_frames
+            self.setExtraSelections(markdown_selections(self.document()))
+            refresh_markdown_frames(self.document().rootFrame())
+            self.viewport().update()
 
     def loadResource(self, resource_type, url):
         # The source itself is already read by the bounded workspace reader.
@@ -269,10 +445,38 @@ class WorkspaceFiles(QWidget):
 
 
 class WorkbenchTabs(QTabBar):
-    def tabSizeHint(self, index):
-        size = super().tabSizeHint(index)
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._hovered_tab = -1
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+
+    def event(self, event):
+        if event.type() in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove,
+                            QEvent.Type.HoverLeave, QEvent.Type.Hide):
+            hovered = (self.tabAt(event.position().toPoint())
+                       if event.type() in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove) else -1)
+            if hovered != getattr(self, '_hovered_tab', -1):
+                previous, self._hovered_tab = self._hovered_tab, hovered
+                self.sync_close_buttons()
+                for index in (previous, hovered):
+                    if 0 <= index < self.count():
+                        self.update(self.tabRect(index))
+        return super().event(event)
+
+    def sync_close_buttons(self):
+        for index in range(self.count()):
+            close = self.tabButton(index, QTabBar.ButtonPosition.RightSide)
+            if close is not None:
+                close.setVisible(index in (self.currentIndex(), self._hovered_tab))
+
+    def minimumTabSizeHint(self, index):
         from .desktop_typography import ui_px
-        return QSize(max(110, min(ui_px(280), max(size.width(), 240 if self.count() == 1 else 150))), ui_px(36))
+        return QSize(ui_px(72 if index == self.currentIndex() else 48), ui_px(32))
+
+    def tabSizeHint(self, index):
+        from .desktop_typography import ui_px
+        text_width = self.fontMetrics().horizontalAdvance(self.tabText(index))
+        return QSize(max(ui_px(80), min(ui_px(144), text_width + ui_px(60))), ui_px(32))
 
     def paintEvent(self, event):
         # Native labels center short titles across a wide tab and paint a torn
@@ -283,14 +487,16 @@ class WorkbenchTabs(QTabBar):
             for index in range(self.count()):
                 rect = self.tabRect(index).adjusted(0, 0, -2, 0)
                 selected = index == self.currentIndex()
-                if selected:
+                hovered = index == self._hovered_tab
+                if selected or hovered:
                     painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(QColor('#29292e' if theme.is_dark() else '#f2f2f2'))
+                    painter.setBrush(QColor('#29292e' if theme.is_dark() else '#f2f2f2')
+                                     if selected else theme.token_color('hover'))
                     painter.drawRoundedRect(rect, 9, 9)
                 self.tabIcon(index).paint(painter, QRectF(rect.left() + 10, rect.center().y() - 8, 17, 17).toRect())
                 painter.setFont(text_font(14))
                 painter.setPen(theme.token_color('ink' if selected else 'ink_soft'))
-                text_rect = QRectF(rect.left() + 34, rect.top(), max(0, rect.width() - 74), rect.height())
+                text_rect = QRectF(rect.left() + 34, rect.top(), max(0, rect.width() - (60 if selected or hovered else 44)), rect.height())
                 title = painter.fontMetrics().elidedText(self.tabText(index), Qt.TextElideMode.ElideRight, int(text_rect.width()))
                 painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title)
 
@@ -309,24 +515,38 @@ class DiffHighlighter(QSyntaxHighlighter):
             self.setFormat(0, len(text), fmt)
 
 
+class WorkspaceHandle(QSplitterHandle):
+    """Forward native handle drags to the edge that survives expanded mode."""
+
+    def mousePressEvent(self, event):
+        self.splitter().widget(1).divider.mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        self.splitter().widget(1).divider.mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self.splitter().widget(1).divider.mouseReleaseEvent(event)
+
+
 class WorkspaceSplitter(QSplitter):
     """Right-hand width is remembered separately from temporary small-window clamps."""
 
     def __init__(self, host):
         super().__init__(Qt.Orientation.Horizontal)
         self.host = host
-        self.preferred_width = bounded_number(host._settings.value("workspace/width", 0), 0, 0, 1600)
+        self.preferred_width = bounded_number(host._settings.value("workspace/width", 0), 0, 0, 16_777_215)
         self._adjusting = False
         self.setChildrenCollapsible(False)
-        # Qt keeps an overlapping drag hit area for a zero-width handle, so
-        # both surfaces can meet without exposing a strip of wallpaper.
+        # Qt extends the grab area across the adjoining panes for thin handles.
+        # Keep the surfaces flush; WorkspaceEdge paints the separator itself.
         self.setHandleWidth(0)
         self.setOpaqueResize(True)
         self.splitterMoved.connect(self._moved)
 
     def createHandle(self):
-        from PySide6.QtWidgets import QSplitterHandle
-        handle = QSplitterHandle(self.orientation(), self)
+        handle = WorkspaceHandle(self.orientation(), self)
+        handle.setCursor(Qt.CursorShape.SplitHCursor)
+        handle.setToolTip('拖动调整工作台宽度')
         # Style only the handle. A stylesheet on the splitter repolishes the
         # entire conversation and every cached page when just this line changes.
         theme.style_widget(handle, 'QSplitterHandle { background:@border; } QSplitterHandle:hover { background:@focus; }')
@@ -356,12 +576,9 @@ class WorkspaceSplitter(QSplitter):
                 return
             # A real widget constraint also applies while dragging the handle.
             # Temporary clamps must not overwrite the user's remembered width.
-            maximum = max(WORKSPACE_MIN_WIDTH, min(
-                WORKSPACE_MAX_WIDTH, int(available * WORKSPACE_MAX_RATIO),
-                available - CHAT_MIN_WIDTH,
-            ))
+            maximum = self.maximum_workspace_width()
             self.widget(1).setMaximumWidth(maximum)
-            preferred = self.preferred_width or round(self.host.width() * .51)
+            preferred = self.preferred_width or min(WORKSPACE_DEFAULT_WIDTH, round(available * .5))
             width = max(WORKSPACE_MIN_WIDTH, min(int(preferred), maximum))
             self.setSizes([max(1, available - width), width])
         finally:
@@ -380,9 +597,15 @@ class WorkspaceSplitter(QSplitter):
 
     def _moved(self, position, index):
         if not self._adjusting and not self.widget(1).isHidden():
-            self.preferred_width = self.sizes()[1]
-            self.host._settings.setValue("workspace/width", self.preferred_width)
+            self.remember_width(self.sizes()[1])
         self.host._layout_stage()
+
+    def maximum_workspace_width(self):
+        return max(WORKSPACE_MIN_WIDTH, self.width() - self.handleWidth() - CHAT_MIN_WIDTH)
+
+    def remember_width(self, width):
+        self.preferred_width = int(width)
+        self.host._settings.setValue("workspace/width", self.preferred_width)
 
 
 class FileWorkspace(QWidget):
@@ -402,7 +625,7 @@ class FileWorkspace(QWidget):
         self.setObjectName("fileWorkspace")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setMinimumWidth(WORKSPACE_MIN_WIDTH)
-        self.setMaximumWidth(WORKSPACE_MAX_WIDTH)
+        self.setMaximumWidth(16_777_215)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         # 主题切换的延迟边界：面板藏在屏幕外时（聊天模式的常态），refresh_widgets
         # 不要再下钻这棵 174+ 控件的子树逐个重抛光；showEvent 里一次性补齐。
@@ -473,6 +696,9 @@ class FileWorkspace(QWidget):
         item.setAccessibleName(description)
         item.setProperty("workspaceIcon", kind)
         item.setCursor(Qt.CursorShape.PointingHandCursor)
+        # Clicks should not leave the keyboard-focus grey fill behind. These
+        # toolbar actions remain reachable by Tab, like the adjacent controls.
+        item.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         item.clicked.connect(callback)
         parent_layout.addWidget(item)
         return item
@@ -486,8 +712,8 @@ class FileWorkspace(QWidget):
         self.header.setObjectName("workspaceHeader")
         self.header.setFixedHeight(WORKSPACE_HEADER_HEIGHT)
         row = QHBoxLayout(self.header)
-        row.setContentsMargins(16, 8, 16, 8)
-        row.setSpacing(10)
+        row.setContentsMargins(16, 8, 8, 8)
+        row.setSpacing(8)
         self.workbench_title = QLabel('项目工作台')
         self.workbench_title.setObjectName('workspaceTitle')
         row.addWidget(self.workbench_title)
@@ -504,7 +730,7 @@ class FileWorkspace(QWidget):
         self.tabs = WorkbenchTabs()
         self.tabs.setObjectName('workbenchTabs')
         self.tabs.setExpanding(False)
-        self.tabs.setUsesScrollButtons(True)
+        self.tabs.setUsesScrollButtons(False)
         self.tabs.setElideMode(Qt.TextElideMode.ElideMiddle)
         self.tabs.setTabsClosable(False)
         self.tabs.setDrawBase(False)
@@ -674,7 +900,7 @@ class FileWorkspace(QWidget):
         self.text.setFont(text_font(13, mono=True))
         self.text.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.pages.addWidget(self.text)
-        self.image_scroll = QScrollArea()
+        self.image_scroll = RevealScrollArea()
         self.image_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.image_scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.canvas = ImageCanvas()
@@ -750,7 +976,7 @@ class FileWorkspace(QWidget):
         self._change_layout.setContentsMargins(0, 0, 0, 0)
         self._change_layout.setSpacing(0)
         change_layout.addWidget(self.change_data, 1)
-        self.change_list = QListWidget()
+        self.change_list = RevealListWidget()
         self.change_list.setObjectName('workspaceChangedFiles')
         self.change_list.setMinimumWidth(0)
         self.change_list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
@@ -798,21 +1024,24 @@ class FileWorkspace(QWidget):
         self.document_preview.setOpenLinks(False)
         self.document_preview.setOpenExternalLinks(False)
         self.document_preview.anchorClicked.connect(lambda url: self.open_url(url.toString()))
-        self.document_preview.setFont(text_font(15))
-        self.document_preview.setContentsMargins(16, 12, 16, 12)
+        self.document_preview.setFont(text_font(16))
+        self.document_preview.setContentsMargins(0, 0, 0, 0)
+        self.document_preview.document().setDocumentMargin(16)
         self.pages.addWidget(self.document_preview)
-        self.document_text = QPlainTextEdit()
+        self.document_text = RevealPlainTextEdit()
         self.document_text.setObjectName('workspaceDocumentText')
         self.document_text.setReadOnly(True)
-        self.document_text.setFont(text_font(15))
+        self.document_text.setFont(text_font(16))
         self.pages.addWidget(self.document_text)
         self.home = WorkbenchHome(self, self._action_icon)
         self.pages.addWidget(self.home)
         self.workspace_page = WorkspaceFiles(self)
         self.pages.addWidget(self.workspace_page)
         self.browser_page = WorkspaceBrowser(self)
+        self._browser_pages = [self.browser_page]
         self.pages.addWidget(self.browser_page)
         self.terminal_page = WorkspaceTerminal(self)
+        self._terminal_pages = [self.terminal_page]
         self.pages.addWidget(self.terminal_page)
         toolbar.removeWidget(self.metadata)
         self.metadata.setAlignment(Qt.AlignmentFlag.AlignRight)
@@ -844,9 +1073,9 @@ class FileWorkspace(QWidget):
         self.setStyleSheet(f"""
             QWidget#fileWorkspace {{ background:transparent; color:{ink}; border-left:1px solid {border}; }}
             #fileWorkspace QWidget {{ color:{ink}; background:transparent; font-size:14px; font-weight:400; border:0; }}
-            #fileWorkspace QPlainTextEdit {{ font-family:'Consolas','Cascadia Mono'; font-size:14px; }}
-            #fileWorkspace QTextBrowser {{ background:{theme.token('sheet')}; color:{ink}; selection-background-color:{selection}; selection-color:{ink}; padding:16px; font-size:15px; }}
-            #fileWorkspace QPlainTextEdit#workspaceDocumentText {{ font-family:{typography.font_css()}; font-size:15px; }}
+            #fileWorkspace QPlainTextEdit {{ font-family:{typography.font_css(mono=True)}; font-size:15px; }}
+            #fileWorkspace QTextBrowser {{ background:transparent; color:{ink}; selection-background-color:{selection}; selection-color:{ink}; padding:0; font-size:16px; }}
+            #fileWorkspace QPlainTextEdit#workspaceDocumentText {{ font-family:{typography.font_css()}; font-size:16px; }}
             #fileWorkspace QTabBar#artifactViewModes::tab {{ border:0; padding:5px 10px; min-width:24px; color:{muted}; background:transparent; }}
             #fileWorkspace QTabBar#artifactViewModes::tab:selected {{ background:{elevated}; color:{ink}; border-radius:6px; }}
             #fileWorkspace QTabBar#artifactViewModes::tab:disabled {{ color:{theme.token('faint')}; }}
@@ -883,6 +1112,7 @@ class FileWorkspace(QWidget):
             #fileWorkspace QPushButton:hover {{ background:{hover}; color:{ink}; }}
             #fileWorkspace QPushButton:disabled {{ color:{theme.token("faint")}; }}
             #fileWorkspace QPushButton:focus {{ background:{hover}; color:{ink}; }}
+            #fileWorkspace QPushButton:pressed {{ background:{selection}; }}
             #fileWorkspace QLineEdit {{ background:{elevated}; border:1px solid {border}; border-radius:5px; padding:6px; }}
             #fileWorkspace QLineEdit:focus {{ background:{hover}; }}
             #fileWorkspace QTreeView, #fileWorkspace QListWidget {{ background:transparent; outline:0; }}
@@ -915,12 +1145,7 @@ class FileWorkspace(QWidget):
             #fileWorkspace #workspaceChangedFiles::item {{ padding:0 8px; margin:0; border-radius:4px; }}
             #fileWorkspace QPushButton#workspaceChangeAction {{ background:transparent; font-size:12px; padding:5px 8px; border-radius:6px; }}
             #fileWorkspace #workspaceDiff {{ border:1px solid {border}; border-radius:7px; padding:8px; }}
-            #fileWorkspace QScrollBar:vertical {{ background:transparent; width:7px; }}
-            #fileWorkspace QScrollBar:horizontal {{ background:transparent; height:7px; }}
-            #fileWorkspace QScrollBar::handle {{ background:{theme.token('faint')}; border-radius:3px; min-height:22px; min-width:22px; }}
-            #fileWorkspace QScrollBar::handle:hover {{ background:{muted}; }}
-            #fileWorkspace QScrollBar::add-line, #fileWorkspace QScrollBar::sub-line {{ width:0; height:0; }}
-            #fileWorkspace QScrollBar::add-page, #fileWorkspace QScrollBar::sub-page {{ background:transparent; }}
+            #fileWorkspace QAbstractScrollArea::corner {{ background:transparent; border:0; }}
             #fileWorkspace QTabBar#workbenchTabs::tab {{ padding:0 10px; border-radius:9px; color:{ink}; }}
             #fileWorkspace QTabBar#workbenchTabs::tab:selected {{ background:{'#29292e' if self.dark else '#f2f2f2'}; font-weight:700; }}
             #fileWorkspace #workspaceBrowserBar {{ border:0; }}
@@ -935,8 +1160,9 @@ class FileWorkspace(QWidget):
             #fileWorkspace #workspaceChangePrompt {{ color:{theme.token('faint')}; font-size:13px; padding:14px; }}
             #fileWorkspace #workspaceChangeToolbar {{ padding:8px; border-bottom:1px solid {border}; }}
             #fileWorkspace #workspaceDiff {{ border:0; border-radius:0; padding:8px; }}
-            #fileWorkspace #workspaceTerminalOutput {{ padding:0; font-size:14px; background:transparent; }}
+            #fileWorkspace #workspaceTerminalOutput {{ padding:0; font-size:15px; background:transparent; }}
         """)
+        self.sync_scrollbars()
         self.canvas.dark = self.dark
         self.canvas.update()
         self.divider.update()
@@ -945,6 +1171,7 @@ class FileWorkspace(QWidget):
         self.text.refresh_colors()
         if self._preview_kind == "text":
             self._render_document()
+            self.document_preview.refresh_markdown_colors()
         self.file_model.dark = self.dark
         self.project_mark.setIcon(icon("directory", muted, self.devicePixelRatioF(), size=16))
         self.project_mark.setIconSize(QSize(16, 16))
@@ -961,12 +1188,24 @@ class FileWorkspace(QWidget):
         drop_item_focus_ring(self.tree)
         drop_item_focus_ring(self.results)
         self.home.sync_theme()
-        self.browser_page.sync_theme()
+        for browser in self._browser_pages:
+            browser.sync_theme()
         if hasattr(self, "paginated_preview"):
             # 分页预览在延迟边界的子树里，样式模板得在这里补一次。
             self.paginated_preview.sync_theme()
         self.workspace_page.tree.viewport().update()
-        self.terminal_page._render()
+        for terminal in self._terminal_pages:
+            terminal._render()
+
+    def sync_scrollbars(self, width=None):
+        if width is None:
+            preferences = (getattr(self.host, '_appearance_preferences', None)
+                           or getattr(self.host, 'preferences', None))
+            width = getattr(preferences, 'scrollbar_width', 10)
+        for bar in self.findChildren(RevealScrollBar):
+            style = reveal_scrollbar_style(width, bar.orientation())
+            if bar.styleSheet() != style:
+                theme.style_widget(bar, style)
 
     def _action_icon(self, kind):
         """工作台动作行的字形：自绘，所以直接给 pixmap 而不是 QIcon。"""
@@ -1037,11 +1276,13 @@ class FileWorkspace(QWidget):
             self.set_open(False)
 
     def toggle_expanded(self):
-        self.expanded = not self.expanded
-        self.host.workspace_column.setVisible(not self.expanded)
-        self.expand_button.setToolTip('还原工作台' if self.expanded else '展开工作台')
-        self.host.workspace_splitter.reflow()
-        self._sync_explorer()
+        with self.host.transcript.relayout_batch():
+            self.expanded = not self.expanded
+            self.host.workspace_column.setVisible(not self.expanded)
+            self.expand_button.setToolTip('还原工作台' if self.expanded else '展开工作台')
+            self.host.workspace_splitter.reflow()
+            self._sync_explorer()
+            self._settle_panes()
 
     def set_open(self, opened):
         if not opened and self.expanded:
@@ -1139,8 +1380,10 @@ class FileWorkspace(QWidget):
                 control.hide()
             # 三个工具页跟着换项目：概览/入口重算，终端回到新项目根目录。
             self.workspace_page.sync_project(root)
-            self.browser_page.sync_project(root)
-            self.terminal_page.reset(root)
+            for browser in self._browser_pages:
+                browser.sync_project(root)
+            for terminal in self._terminal_pages:
+                terminal.reset(root)
             self._add_tab(self.TAB_HOME, None, "新标签页",
                           "新标签页：打开浏览器、查看工作空间、查看变更或终端")
             self.tabs.setCurrentIndex(0)
@@ -1264,6 +1507,7 @@ class FileWorkspace(QWidget):
                         self.paginated_preview = PaginatedPreview(self.pages)
                         self.paginated_preview.failed.connect(self._pagination_failed)
                         self.pages.addWidget(self.paginated_preview)
+                        self.sync_scrollbars()
                     self.paginated_preview.load(result['pdf'])
                     # 版面页是位图，页面上选不中字：复制时退回到整份提取文本。
                     self.paginated_preview.fallback_text = result['text']
@@ -1402,7 +1646,7 @@ class FileWorkspace(QWidget):
         # Theme colors come from the browser's palette. Baking them into the
         # document forced a full Markdown/HTML parse on every theme change.
         self.document_preview.document().setDefaultStyleSheet(
-            "body { font-size:15px; } pre, code { font-family:Consolas; }")
+            "body { font-size:16px; } pre, code { font-family:Consolas; }")
         if suffix in {".md", ".markdown"}:
             self.document_preview.setMarkdown(source)
         else:
@@ -1438,9 +1682,31 @@ class FileWorkspace(QWidget):
 
     # ── 空面板上的四个动作 ───────────────────────────────────────
     #
-    # 四个动作各对应一张单例标签页：已开着就切过去，没开就加一张。
-    # 页面本身在 `_build` 里建好，动作只负责"把对应的标签页亮出来"。
+    # 首页选择在当前标签内打开；浏览器和终端各自持有独立页面。
+    def _open_action_tab(self, kind, payload, title, tooltip):
+        index = self.tabs.currentIndex()
+        if self._tab_kind(index) == self.TAB_HOME:
+            self._tab_kinds[index] = (kind, payload)
+            self.tabs.setTabText(index, title)
+            self.tabs.setTabToolTip(index, tooltip)
+            self.tabs.setTabIcon(index, self._tab_icon(kind, payload))
+            close = self.tabs.tabButton(index, QTabBar.ButtonPosition.RightSide)
+            close.setToolTip('关闭 ' + title)
+            close.setAccessibleName('关闭标签页 ' + title)
+        else:
+            index = self._add_tab(kind, payload, title, tooltip)
+        if self.tabs.currentIndex() != index:
+            self.tabs.setCurrentIndex(index)
+        else:
+            self._tab_changed(index)
+        return index
+
     def _ensure_tab(self, kind, title, tooltip="", on_create=None):
+        if kind != self.TAB_HOME and self._tab_kind(self.tabs.currentIndex()) == self.TAB_HOME:
+            index = self._open_action_tab(kind, None, title, tooltip or title)
+            if on_create is not None:
+                on_create()
+            return index
         index = self._find_tab(kind)
         if index < 0:
             index = self._add_tab(kind, None, title, tooltip or title)
@@ -1454,14 +1720,31 @@ class FileWorkspace(QWidget):
 
     def open_url(self, url):
         self.set_open(True)
-        self.open_in_browser()
+        if self._tab_kind(self.tabs.currentIndex()) != self.TAB_BROWSER:
+            self.open_in_browser()
         self.browser_page.open_path(url)
 
+    def open_preview(self, request):
+        """A worker can request navigation, but only the GUI owns this surface."""
+        if request.future.done():
+            return
+        self.set_open(True)
+        if self._tab_kind(self.tabs.currentIndex()) != self.TAB_BROWSER:
+            self.open_in_browser()
+        self.browser_page.open_preview(request)
+
     def open_in_browser(self):
-        """打开内嵌浏览器并聚焦地址栏。"""
-        return self._ensure_tab(self.TAB_BROWSER, '新标签页',
-                                '浏览网页、搜索或打开本地 HTML',
-                                on_create=self.browser_page.setFocus_url)
+        """将首页变成独立浏览器，或新增一个独立浏览器标签。"""
+        browser = next((page for page in self._browser_pages
+                        if self._find_tab(self.TAB_BROWSER, page) < 0), None)
+        if browser is None:
+            browser = WorkspaceBrowser(self)
+            self._browser_pages.append(browser)
+            self.pages.addWidget(browser)
+        index = self._open_action_tab(self.TAB_BROWSER, browser, '新标签页',
+                                      '浏览网页、搜索或打开本地 HTML')
+        browser.setFocus_url()
+        return index
 
     def reveal_workspace(self):
         """打开完整项目文件树。"""
@@ -1470,8 +1753,20 @@ class FileWorkspace(QWidget):
 
     def open_terminal(self):
         """终端标签页：在项目目录里执行命令的控制台。"""
-        return self._ensure_tab(self.TAB_TERMINAL, 'xterm-256color',
-                                '在项目目录执行命令；cd 切换目录后命令跟着新目录跑')
+        if self._tab_kind(self.tabs.currentIndex()) != self.TAB_HOME:
+            index = self._find_tab(self.TAB_TERMINAL)
+            if index >= 0:
+                self.tabs.setCurrentIndex(index)
+                return index
+        terminal = next((page for page in self._terminal_pages
+                         if self._find_tab(self.TAB_TERMINAL, page) < 0), None)
+        if terminal is None:
+            terminal = WorkspaceTerminal(self)
+            self._terminal_pages.append(terminal)
+            self.pages.addWidget(terminal)
+            self.sync_scrollbars()
+        return self._open_action_tab(self.TAB_TERMINAL, terminal, 'xterm-256color',
+                                     '在项目目录执行命令；cd 切换目录后命令跟着新目录跑')
 
     def open_file(self, path):
         path = Path(path).resolve()
@@ -1538,7 +1833,7 @@ class FileWorkspace(QWidget):
     #
     # 右侧栏是浏览器式标签栏：种类决定图标与页面，`_tab_kinds` 与 QTabBar 的
     # 下标严格一一对应。文件标签可以同时开多张，变更页与「新标签页」也是标签，
-    # 只是各自单例（再次打开就切过去）。
+    # 浏览器与终端载荷为各自页面，独立保存导航与进程状态。
     def _tab_kind(self, index):
         return self._tab_kinds[index][0] if 0 <= index < len(self._tab_kinds) else None
 
@@ -1554,7 +1849,9 @@ class FileWorkspace(QWidget):
     def _tab_icon(self, kind, payload=None):
         dpr, muted = self.devicePixelRatioF(), theme.token("muted")
         if kind == self.TAB_FILE and payload is not None:
-            return self.file_model.path_icon(payload)
+            # Match artifact cards' glyph and palette; render at the tab's
+            # actual size instead of enlarging the file tree's 16px icon.
+            return icon(file_icon_kind(payload), muted, dpr, size=17)
         return icon({self.TAB_CHANGES: "tab", self.TAB_HOME: "tab",
                      self.TAB_WORKSPACE: "folder", self.TAB_BROWSER: "browser",
                      self.TAB_TERMINAL: "terminal"}.get(kind, "workspace"),
@@ -1569,17 +1866,17 @@ class FileWorkspace(QWidget):
         self.tabs.setTabIcon(index, self._tab_icon(kind, payload))
         self.tabs.setTabToolTip(index, tooltip or title)
         close = QPushButton()
-        # Keep the hit area anchored at the right while moving its icon 6 px left.
-        close.setFixedSize(31, 19)
+        close.setFixedSize(22, 22)
         close.setProperty("workspaceIcon", "close")
         close.setProperty('workspaceTabClose', True)
         self._refresh_tab_close_icon(close, hovered=False)
         close.installEventFilter(self)
         close.setToolTip("关闭 " + title)
         close.setAccessibleName("关闭标签页 " + title)
-        # 下标会随关标签页挪动，所以按（种类, 载荷）回头找，而不是记下标。
-        close.clicked.connect(lambda _checked=False, ref=(kind, payload): self._close_tab_ref(ref))
+        # 首页可变为其他种类；按关闭按钮身份寻找当前标签，避免捕获过期种类。
+        close.clicked.connect(lambda _checked=False, button=close: self._close_tab_button(button))
         self.tabs.setTabButton(index, QTabBar.ButtonPosition.RightSide, close)
+        self.tabs.sync_close_buttons()
         return index
 
     def _refresh_tab_close_icon(self, button, hovered=None):
@@ -1594,6 +1891,12 @@ class FileWorkspace(QWidget):
         if index >= 0:
             self.close_tab(index)
 
+    def _close_tab_button(self, button):
+        for index in range(self.tabs.count()):
+            if self.tabs.tabButton(index, QTabBar.ButtonPosition.RightSide) is button:
+                self.close_tab(index)
+                return
+
     def new_tab(self):
         """「+」：加一张新标签页，内容是空面板上的四个动作。"""
         self._artifact_override = None
@@ -1601,7 +1904,10 @@ class FileWorkspace(QWidget):
             self.set_open(True)
         index = self._add_tab(self.TAB_HOME, None, "新标签页",
                               "新标签页：打开浏览器、查看工作空间、查看变更或终端")
-        self.tabs.setCurrentIndex(index)
+        if self.tabs.currentIndex() != index:
+            self.tabs.setCurrentIndex(index)
+        else:
+            self._tab_changed(index)
         return index
 
     def show_artifacts(self, paths):
@@ -1644,6 +1950,7 @@ class FileWorkspace(QWidget):
         kind = self._tab_kind(index)
         if kind is None:
             return
+        self.tabs.sync_close_buttons()
         self._invalidate("preview")
         self._image_controls(False)
         self.metadata.clear()
@@ -1673,6 +1980,10 @@ class FileWorkspace(QWidget):
             self._load_preview(self._tab_payload(index))
         else:
             # 新标签页 / 工作空间 / 浏览器 / 终端：各自的页面，没有查看栏要维护。
+            if kind == self.TAB_BROWSER:
+                self.browser_page = self._tab_payload(index)
+            elif kind == self.TAB_TERMINAL:
+                self.terminal_page = self._tab_payload(index)
             page = {self.TAB_HOME: self.home,
                     self.TAB_WORKSPACE: self.workspace_page,
                     self.TAB_BROWSER: self.browser_page,
@@ -1706,9 +2017,9 @@ class FileWorkspace(QWidget):
                 self._project_previews.pop(self._root, None)
         elif kind == self.TAB_TERMINAL:
             # 关终端标签页就得停掉还在跑的命令，不能让它挂着孤儿进程。
-            self.terminal_page.reset(self._root or self.host.project)
+            payload.reset(self._root or self.host.project)
         elif kind == self.TAB_BROWSER:
-            self.browser_page.sync_project(self._root or self.host.project)
+            payload.sync_project(self._root or self.host.project)
         self._tab_kinds.pop(index)
         # 先静音再删：removeTab 会顺手把 currentChanged 发出来，那时下标已经对不上。
         self.tabs.blockSignals(True)
@@ -1793,11 +2104,10 @@ class FileWorkspace(QWidget):
 
     def _set_change_title(self, count):
         """在标签提示中保留文件数量。"""
-        index = self._find_tab(self.TAB_CHANGES)
-        if index < 0:
-            return
-        self.tabs.setTabText(index, '变更')
-        self.tabs.setTabToolTip(index, f'{count} 个文件已更改' if count else '暂无文件更改')
+        for index, (kind, _) in enumerate(self._tab_kinds):
+            if kind == self.TAB_CHANGES:
+                self.tabs.setTabText(index, '变更')
+                self.tabs.setTabToolTip(index, f'{count} 个文件已更改' if count else '暂无文件更改')
 
     def show_changes(self):
         return self._ensure_tab(self.TAB_CHANGES, '变更', '本会话与 Git 工作区的文件变更',
@@ -2138,7 +2448,7 @@ class FileWorkspace(QWidget):
         self._fit_divider()
 
     def _fit_divider(self):
-        self.divider.setGeometry(0, 0, 1, self.height())
+        self.divider.setGeometry(0, 0, WORKSPACE_RESIZE_GRIP, self.height())
         self.divider.raise_()
 
     def resizeEvent(self, event):
@@ -2157,8 +2467,10 @@ class FileWorkspace(QWidget):
             from PySide6.QtCore import QUrl
             self.video_preview.player.stop()
             self.video_preview.player.setSource(QUrl())
-        self.terminal_page.shutdown(wait=True)
-        self.browser_page.shutdown()
+        for terminal in self._terminal_pages:
+            terminal.shutdown(wait=True)
+        for browser in self._browser_pages:
+            browser.shutdown()
         self.poll_timer.stop()
         self.search_timer.stop()
         for kind in self._tickets:

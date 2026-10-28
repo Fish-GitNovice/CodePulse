@@ -25,6 +25,10 @@ LONG_CODE = (
     "print(count)\n"
     "return result"
 )
+CHECK_RESULTS = ('查重拦截(相同ISBN)  → OK\n'
+                 '归还借书(ID=33)    → OK\n'
+                 '删除有借阅的图书   → OK (返回"存在借阅记录，无法删除")\n'
+                 '编辑图书不重置库存 → OK (可借2册保持2册)')
 
 
 @pytest.fixture(scope="module")
@@ -88,6 +92,86 @@ def assert_text_fits(message):
 
 def right_edge(widget, ancestor):
     return widget.mapTo(ancestor, QPoint(0, 0)).x() + widget.width()
+
+
+@pytest.mark.parametrize('language', ['', 'text', 'console'])
+@pytest.mark.parametrize('palette', ['light', 'dark'])
+@pytest.mark.parametrize('streamed', [False, True])
+@pytest.mark.parametrize('prefix', ['', '检查结果如下。\n\n'])
+def test_result_card_has_balanced_vertical_padding(qapp, language, palette, streamed, prefix):
+    from codepulse import desktop_theme as theme
+    from codepulse.desktop_chat import ChatMessage
+    from PySide6.QtGui import QTextCursor
+
+    before = theme.current()
+    theme.set_theme(palette)
+    message = ChatMessage('assistant', '')
+    message.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    message.set_width(1360)
+    message.apply_appearance(replace(Preferences(), chat_font_size=20))
+    message.show()
+    try:
+        source = prefix + fenced(CHECK_RESULTS, language)
+        if streamed:
+            message.set_generating(True)
+            # Exercise native pending text and the subsequent fence closure.
+            message.append(source[:-3])
+            message.stream.flush()
+            settle(qapp)
+            pending, = message.body._code_cards
+            pending_geometry = pending.getRect()
+            message.append(source[-3:])
+        else:
+            message.append(source)
+        message.stream.finish()
+        message.stream.flush()
+        message.set_generating(False)
+        settle(qapp)
+        cards, buttons = cards_and_buttons(message)
+        card, = cards
+        button, = buttons
+        assert abs(card.width() - (message.body.viewport().width() - 4)) <= 2
+        assert card.bottom() < message.body.viewport().height()
+        assert message.body.document().rootFrame().frameFormat().topMargin() == (0 if prefix else 12)
+        assert not button.revealed
+        if streamed:
+            assert all(abs(a - b) <= 2 for a, b in zip(pending_geometry, card.getRect()))
+        document = message.body.document()
+        begin, finish, _ = message._framed_code_blocks()[0]
+        first = QTextCursor(document)
+        first.setPosition(begin)
+        tail = QTextCursor(document)
+        tail.setPosition(finish - 1)
+        first_line = message.body.cursorRect(first)
+        last_line = message.body.cursorRect(tail)
+        top_gap = first_line.top() - card.top()
+        bottom_gap = card.bottom() - (last_line.top() + last_line.height())
+        assert abs(top_gap - bottom_gap) <= 1
+        assert 10 <= top_gap <= 12
+        block = document.findBlock(begin)
+        colours = set()
+        while block.isValid() and block.position() < finish:
+            iterator = block.begin()
+            while not iterator.atEnd():
+                colours.add(iterator.fragment().charFormat().foreground().color().name())
+                iterator += 1
+            block = block.next()
+        assert len(colours) >= 3
+        message._set_hovered_code(0)
+        assert button.revealed
+        message._copy_code_block(button)
+        assert qapp.clipboard().text().strip() == CHECK_RESULTS
+        wide_width = card.width()
+        message.set_width(400)
+        settle(qapp)
+        narrow, = cards_and_buttons(message)[0]
+        assert narrow.width() < wide_width
+        assert narrow.height() > card.height()
+        assert_text_fits(message)
+    finally:
+        message.close()
+        message.deleteLater()
+        theme.set_theme(before)
 
 
 def test_short_code_card_fills_the_message_column(window, qapp):
@@ -435,6 +519,24 @@ def test_transcript_scrollbar_reveals_only_while_hovered(window, qapp):
     bar.sync_reveal()
     QTest.qWait(bar.FADE_MS + 80)
     assert bar._reveal < 0.01
+
+
+def test_transcript_scrollbar_darkens_when_the_handle_is_hovered(window, qapp):
+    """色档与左侧栏一致：显形是 faint，压到把手上再深一档 muted。"""
+    from codepulse.desktop_chat import RevealScrollBar
+
+    bar = window.transcript.verticalScrollBar()
+    assert isinstance(bar, RevealScrollBar)
+    bar.setRange(0, 100)
+    settle(qapp)
+    assert bar.ink_token() == "faint"
+    bar.sync_handle_hover(bar.handle_rect().center())
+    assert bar._handle_hovered
+    assert bar.ink_token() == "muted"
+    # 只在槽里、没压到把手：回到常规档。
+    bar.sync_handle_hover(QPoint(0, bar.handle_rect().center().y()))
+    assert not bar._handle_hovered
+    assert bar.ink_token() == "faint"
 
 
 @pytest.mark.parametrize("window_width", [940, 1280, 1920])

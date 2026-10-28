@@ -9,8 +9,9 @@ import tempfile
 
 import yaml
 
+from .. import userdirs
 
-DEFAULT_TRUST_PATH = Path.home() / ".codepulse" / "permission_trust.yaml"
+DEFAULT_TRUST_PATH = userdirs.path("permission_trust.yaml")
 
 
 def config_fingerprint(path: Path, raw: bytes) -> str:

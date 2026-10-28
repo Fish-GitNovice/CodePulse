@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+from uuid import uuid4
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
 import openai as _openai
@@ -72,6 +73,7 @@ class OpenAICompatProvider:
         self._stream_usage_supported = True
         # Reasoning models can reject sampling overrides while thinking.
         self._gen_options = generation_options(cfg)
+        self._routine_gen_options = generation_options(cfg, routine=True)
 
     @property
     def name(self) -> str:
@@ -119,7 +121,8 @@ class OpenAICompatProvider:
             "stream": True,
         }
         # 采样参数先铺底、结构字段后覆盖：用户 params 能调 temperature，但不能顶掉 messages。
-        kwargs = {**self._gen_options, **kwargs}
+        options = self._routine_gen_options if req.routine_continuation else self._gen_options
+        kwargs = {**options, **kwargs}
         # Compatible relays may opt out with params.stream_options: null.
         if self._auto_stream_usage and self._stream_usage_supported:
             kwargs["stream_options"] = {"include_usage": True}
@@ -133,6 +136,7 @@ class OpenAICompatProvider:
         reasoning_tokens = 0
         reasoning_tokens_available = False
         calls: dict[int, dict[str, Any]] = {}
+        call_namespace = uuid4().hex
         thinking_parts: list[str] = []
 
         try:
@@ -189,9 +193,12 @@ class OpenAICompatProvider:
                             if state["id"] and state["name"] and not state["started"]:
                                 state["started"] = True
                                 yield ToolCallStart(state["id"], state["name"])
+                                if state['args']:
+                                    yield ToolCallDelta(state['args'], state['id'])
                             if delta.function.arguments:
                                 state["args"] += delta.function.arguments
-                                yield ToolCallDelta(delta.function.arguments, state["id"])
+                                if state['started']:
+                                    yield ToolCallDelta(delta.function.arguments, state["id"])
                     if choice.finish_reason:
                         stop_reason = choice.finish_reason
             if stop_reason is None:
@@ -203,8 +210,12 @@ class OpenAICompatProvider:
             for index in sorted(calls):
                 call = calls[index]
                 # 部分中转端点不发 tool_call id；置空会让 agent 层的 ID 校验
-                # 拒掉整轮。用流内序号合成稳定 ID，tool_result 依此回传即可配对。
-                call_id = call["id"] or f"call_{index}"
+                # 拒掉整轮。用响应命名空间与流内序号生成 ID，跨响应不冲突。
+                call_id = call["id"] or f"call_{call_namespace}_{index}"
+                if not call['started']:
+                    yield ToolCallStart(call_id, call['name'])
+                    if call['args']:
+                        yield ToolCallDelta(call['args'], call_id)
                 yield complete_tool_call(call_id, call["name"], call["args"])
             yield StreamEnd(
                 stop_reason=stop_reason,

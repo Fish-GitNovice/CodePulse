@@ -23,8 +23,9 @@ from pathlib import Path
 import yaml
 
 from ..config import MCPServerConfig
+from .. import userdirs
 
-DEFAULT_TRUST_PATH = Path.home() / ".codepulse" / "mcp_trust.yaml"
+DEFAULT_TRUST_PATH = userdirs.path("mcp_trust.yaml")
 
 # 确认框里对明显的凭据值做遮蔽；NODE_OPTIONS 这类能改变执行的变量照原样展示。
 _SECRET_NAME = re.compile(r"(?:TOKEN|SECRET|PASS(?:WORD|WD)?|CREDENTIAL|AUTH|API[_-]?KEY)", re.I)

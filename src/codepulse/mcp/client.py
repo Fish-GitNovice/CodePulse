@@ -11,9 +11,10 @@ from pathlib import Path
 from dataclasses import dataclass
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.request import Request as URLRequest, urlopen
+from urllib.request import Request as URLRequest
 
 from ..config import MCPServerConfig, valid_mcp_url
+from ..http_redirects import open_authenticated as urlopen
 from ..tool.base import Result, truncate
 
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024

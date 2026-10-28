@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 import re
 import secrets
 import time
@@ -22,15 +21,13 @@ from .const import (
     SUMMARY_MAX_REDUCTIONS,
     SUMMARY_MIN_OUTPUT,
     SUMMARY_OUTPUT_RESERVE,
-    SUMMARY_PTL_DIRECT_RETRIES,
     SUMMARY_RETRY_MAX_DELAY,
     SUMMARY_TIMEOUT,
     SUMMARY_TOOL_SNIPPET_CHARS,
-    PTL_DROP_RATIO,
 )
 from .layer1 import offload_and_snip
 from .images import archive_images
-from .budget import compaction_threshold, input_limit
+from .budget import compaction_threshold, input_limit, safety_margin
 from .recovery import build_recovery_attachment
 from .state import SessionRuntime
 from .summary_prompt import SUMMARY_SYSTEM_PROMPT
@@ -51,19 +48,12 @@ class CompactEvent:
 
 
 def keep_start(messages: list[Message]) -> int:
-    """Keep the active user turn and minimum budgets, with tool pairs whole."""
+    """Keep recent evidence with complete tool pairs; pin the user separately."""
     start = len(messages)
     units = 0
     while start > 0 and (units < RECENT_TOKEN_MINIMUM or len(messages) - start < RECENT_MESSAGE_MINIMUM):
         start -= 1
         units += message_units(messages[start])
-    # A long tool continuation can fill both recent budgets on its own.
-    # Never summarize away the user input that owns this ongoing turn: its
-    # images and document attachments cannot be recovered from a text summary.
-    latest_user = next((index for index in range(len(messages) - 1, -1, -1)
-                        if messages[index].role == 'user' and not messages[index].tool_results), None)
-    if latest_user is not None:
-        start = min(start, latest_user)
     # Tool results may span several messages; include the owning assistant.
     while start > 0:
         result_ids = {r.tool_use_id for m in messages[start:] for r in m.tool_results}
@@ -124,6 +114,8 @@ class ContextManager:
         self.summary_provider = summary_provider or provider
         self.runtime = runtime
         self.context_window = int(context_window or getattr(provider, "context_window", 200_000))
+        self.summary_window = (int(getattr(summary_provider, 'context_window', self.context_window))
+                               if summary_provider is not None else self.context_window)
         self.last_error = ""
 
     @property
@@ -146,11 +138,12 @@ class ContextManager:
         思考类模型的推理 token 也算在这份额度里：不给它留位，摘要会被思考吃光后
         截断。provider 构造时已经算好 ``_reasoning_reserve``（思考约占多少）。
         """
-        budget = max(SUMMARY_MIN_OUTPUT, min(SUMMARY_OUTPUT_RESERVE, self.context_window // 4))
+        window = self.summary_window
+        budget = max(SUMMARY_MIN_OUTPUT, min(SUMMARY_OUTPUT_RESERVE, window // 4))
         reserve = int(getattr(self.summary_provider, '_reasoning_reserve', 0) or 0)
         if reserve:
-            budget = min(budget + reserve, max(SUMMARY_MIN_OUTPUT, self.context_window // 2))
-        return budget
+            budget = min(budget + reserve, max(SUMMARY_MIN_OUTPUT, window // 2))
+        return min(budget, max(1, window // 2))
 
     def prepare_messages(self, conv: Conversation) -> tuple[list[Message], int]:
         return offload_and_snip(conv.messages(), self.runtime)
@@ -175,7 +168,9 @@ class ContextManager:
                 elif isinstance(event, (ToolCallStart, ToolCallComplete)):
                     raise ContextCompactionError("摘要请求不能调用工具")
                 elif isinstance(event, StreamEnd):
-                    complete = True
+                    if event.stop_reason in {'length', 'max_tokens'}:
+                        raise ResponseIncompleteError('摘要输出达到长度上限，必须分块重新生成')
+                    complete = event.stop_reason in {'end_turn', 'stop', 'stop_sequence'}
                     break
         finally:
             close = getattr(events, "aclose", None)
@@ -237,37 +232,52 @@ class ContextManager:
             ) from exc
 
     async def _request_summary(self, messages: list[Message]) -> str:
-        groups = group_by_user_turn(messages)
-        reductions = 0
-        truncated = False
-        budget = max(self.context_window // 2, self.context_window - SUMMARY_OUTPUT_RESERVE - MANUAL_SAFETY_MARGIN)
-        while groups and reductions <= SUMMARY_MAX_REDUCTIONS:
-            candidate = [item for group in groups for item in group]
-            text = await asyncio.to_thread(_summary_text, candidate)
-            size = text_units(text) + text_units(SUMMARY_SYSTEM_PROMPT)
-            try:
-                if size > budget:
-                    raise PromptTooLongError("摘要输入超过预留预算")
-                return await self._summary_once(text)
-            except (PromptTooLongError, ResponseIncompleteError) as exc:
-                # 输入放不下 → 丢最旧轮次；输出写不完（被截断）→ 也丢最旧轮次。
-                # 截断唯一能自救的方向就是把输入变短，否则重试只会再截断一次。
-                # 丢的都是最旧的轮次，最近窗口由 keep_start 原样保留。
-                truncated = isinstance(exc, ResponseIncompleteError)
-                # Drop complete oldest turns, never orphan tool results.
-                drop = 1 if reductions < SUMMARY_PTL_DIRECT_RETRIES else max(1, math.ceil(len(groups) * PTL_DROP_RATIO))
-                groups = groups[drop:]
-                reductions += 1
-        if groups:
-            raise ContextCompactionError(
-                "摘要连续超出输入或输出预算，已达到缩减重试上限；原对话已保留，请减少附件或换更大窗口的模型"
-            )
-        if truncated:
-            raise ContextCompactionError(
-                f"摘要连续被输出上限截断（本次预算 {self.summary_output_budget:,} tokens），"
-                "输入已缩到只剩一个轮次；原对话已保留。可调大 provider 的 max_output_tokens 或换更大窗口的模型"
-            )
-        raise ContextCompactionError("摘要输入仍然过长，无法保留一个完整轮次；原对话已保留")
+        # Partition instead of dropping oldest turns. Every source range must
+        # succeed before any history is replaced; partial coverage is failure.
+        budget = (self.summary_window - self.summary_output_budget
+                  - safety_margin(self.summary_window) - text_units(SUMMARY_SYSTEM_PROMPT) - 128)
+        if budget <= 0:
+            raise ContextCompactionError('摘要模型窗口不足以容纳输入和输出；原对话已保留')
+        parts = await asyncio.to_thread(lambda: [_summary_text(group) for group in group_by_user_turn(messages)])
+        calls = 0
+
+        async def summarize(chunks: list[str], depth: int = 0) -> str:
+            nonlocal calls
+            text = '\n\n'.join(chunks)
+            error = None
+            if text_units(text) <= budget:
+                calls += 1
+                if calls > 32:
+                    raise ContextCompactionError('摘要分块达到请求上限；原对话已保留')
+                try:
+                    return await self._summary_once(text)
+                except (PromptTooLongError, ResponseIncompleteError) as exc:
+                    error = exc
+            if depth >= SUMMARY_MAX_REDUCTIONS or len(text) < 2:
+                cause = '输出截断' if isinstance(error, ResponseIncompleteError) else '输入超限'
+                raise ContextCompactionError(f'摘要{cause}，分块后仍无法完整覆盖历史；原对话已保留') from error
+            if len(chunks) > 1:
+                middle = len(chunks) // 2
+                left, right = chunks[:middle], chunks[middle:]
+            else:
+                # One active turn may itself exceed the summarizer's window.
+                # Rendered transcript fragments are data, not protocol messages.
+                middle = len(text) // 2
+                left, right = [text[:middle]], [text[middle:]]
+            a = await summarize(left, depth + 1)
+            b = await summarize(right, depth + 1)
+            combined = '## 历史前半段摘要\n' + a + '\n\n## 历史后半段摘要\n' + b
+            if text_units(combined) <= self.summary_output_budget:
+                return combined
+            # Hierarchical merge sees both halves; never silently omit either.
+            if text_units(combined) > budget:
+                raise ContextCompactionError('分块摘要仍超过合并预算；原对话已保留')
+            calls += 1
+            if calls > 32:
+                raise ContextCompactionError('摘要合并达到请求上限；原对话已保留')
+            return await self._summary_once('合并以下全部分块摘要，保留每段约束、证据和待办：\n' + combined)
+
+        return await summarize(parts)
 
     async def acompact(self, conv: Conversation, tool_defs: list[dict[str, Any]], *, reason: str = "manual", messages: list[Message] | None = None) -> bool:
         async with self.runtime.compact_lock:
@@ -288,16 +298,20 @@ class ContextManager:
                 self.last_error = '当前输入及工具结果需要完整保留，没有可压缩的更早历史；原始图片和附件已保留'
                 return False
             try:
+                active = next((i for i in range(len(source) - 1, -1, -1)
+                               if source[i].role == 'user' and not source[i].tool_results), None)
+                anchors = [source[active]] if active is not None and active < start else []
+                prefix = [m for i, m in enumerate(source[:start]) if not anchors or i != active]
                 # The recent tail is already retained verbatim. Summarizing it
                 # again increases latency and can duplicate it in every summary.
-                summary = await self.request_summary(source[:start])
+                summary = await self.request_summary(prefix)
                 attachment = build_recovery_attachment(self.runtime.recovery, tool_defs)
-                kept = source[start:]
+                kept = anchors + source[start:]
                 after_chars = len(summary) + len(attachment) + sum(message_chars(m) for m in kept)
                 before_chars = sum(message_chars(m) for m in conv.messages())
                 # Reject a summary that does not shrink the retained prefix.
                 # Emergency retries are checked against the final input budget
-                # by Agent; the active turn remains whole on every path.
+                # by Agent; the original user anchor remains whole on every path.
                 if reason != "emergency" and after_chars >= before_chars:
                     if reason == "auto":
                         # 确定性失败：同样的输入下一轮还会得到同样的结论。不计入熔断
@@ -318,10 +332,13 @@ class ContextManager:
                     path = directory / f"{time.time_ns()}-{secrets.token_hex(3)}.json"
                     with path.open("x", encoding="utf-8") as handle:
                         handle.write(archive_data)
-                    return str(path), archive_images(source[:start], self.runtime, path)
+                    return str(path), archive_images(prefix, self.runtime, path)
                 archive_path, image_recovery = await asyncio.to_thread(archive)
                 attachment += image_recovery
-                after_chars += len(image_recovery)
+                replacement = Message(role='user', content=(
+                    f'<context-summary>\n{summary}\n</context-summary>\n\n{attachment}'
+                    f'\n\n压缩前的完整历史归档：{archive_path}'))
+                after_chars = message_chars(replacement) + sum(message_chars(m) for m in kept)
                 if reason != 'emergency' and after_chars >= before_chars:
                     if reason == 'auto':
                         self.runtime.auto_compact.failed()
@@ -332,7 +349,7 @@ class ContextManager:
                     self.runtime.auto_compact.failed()
                 self.last_error = str(exc)
                 raise ContextCompactionError(f"上下文压缩失败：{exc}") from exc
-            conv.replace_messages([Message(role="user", content=f"<context-summary>\n{summary}\n</context-summary>\n\n{attachment}\n\n压缩前的完整历史归档：{archive_path}")] + source[start:])
+            conv.replace_messages([replacement] + kept)
             self.runtime.auto_compact.succeeded()
             self.last_error = ""
             return True

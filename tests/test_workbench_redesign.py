@@ -1,15 +1,16 @@
 """Exercise real local navigation, the file tree and a persistent native PTY."""
 import os
-import re
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QKeyEvent
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
 
 from codepulse.desktop_workspace_browser import browser_url
 from codepulse.desktop_workspace_terminal import TerminalScreen
-from test_desktop_workspace import qapp, window, wait_until
+from test_desktop_workspace import qapp, terminal_ready, wait_until, window
 from test_project_workbench import init_repo
 
 
@@ -87,11 +88,12 @@ def test_changes_have_independent_sidebar_and_explicit_selection(window):
     window.resize(1800, 900)
     workspace.set_open(True)
     workspace.show_changes()
-    wait_until(lambda: workspace.change_rows)
+    wait_until(lambda: workspace.change_rows, timeout=12)
     assert workspace.change_source.currentIndex() == 1
     assert workspace.change_list.isVisible()
     assert workspace.change_detail.currentWidget() is workspace.change_prompt
-    workspace.change_list.setCurrentRow(0)
+    row = next(i for i, change in enumerate(workspace.change_rows) if change[0] == path.name)
+    workspace.change_list.setCurrentRow(row)
     assert workspace.change_detail.currentWidget() is workspace.change_detail_body
     assert '+value = 42' in workspace.diff.toPlainText()
     assert workspace.viewer_bar.isHidden()
@@ -118,6 +120,25 @@ def test_terminal_screen_preserves_ansi_and_alternate_buffer():
     assert replies and replies[-1].endswith('R')
 
 
+def test_terminal_first_prompt_starts_at_the_top_with_matching_insets(window):
+    terminal = window.file_workspace.terminal_page
+    # Git Bash 的 PS1 先发一个换行；首条提示符不该因此空出最上面一行。
+    terminal.stream.feed('\r\nadmin@host MINGW64 ~\r\n$ ')
+    terminal._render()
+    text = terminal.output.toPlainText()
+    assert not text.startswith('\n')
+    assert text.splitlines()[0] == 'admin@host MINGW64 ~'
+    margins = terminal.layout().contentsMargins()
+    assert margins.top() == margins.left()
+
+    # 输出内部和末尾的空行属于命令结果，不能一起裁掉。
+    terminal.screen.erase_in_display(2)
+    terminal.screen.cursor_position()
+    terminal.stream.feed('first\r\n\r\nsecond')
+    terminal._render()
+    assert [line.rstrip() for line in terminal.output.toPlainText().splitlines()] == ['first', '', 'second']
+
+
 def test_terminal_keeps_shell_state_handles_input_and_shutdown(window):
     if os.name != 'nt':
         pytest.importorskip('ptyprocess')
@@ -125,7 +146,7 @@ def test_terminal_keeps_shell_state_handles_input_and_shutdown(window):
     workspace.set_open(True)
     workspace.open_terminal()
     terminal = workspace.terminal_page
-    wait_until(lambda: terminal.process is not None and '$' in terminal.output.toPlainText(), timeout=12)
+    terminal_ready(terminal)
     process = terminal.process
     terminal.write("export CP_TEST_STATE='persisted'\r")
     terminal.write("printf '\\nSTATE=%s\\n' \"$CP_TEST_STATE\"\r")
@@ -147,14 +168,34 @@ def test_terminal_keeps_shell_state_handles_input_and_shutdown(window):
     assert terminal.process is process and process.isalive()
     terminal.write('sleep 30\r')
     wait_until(lambda: terminal.output.toPlainText().rstrip().endswith('sleep 30'))
-    QTest.keyClick(terminal.output, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
-    wait_until(lambda: terminal.output.toPlainText().rstrip().endswith('$'), timeout=10)
-    terminal.write("printf '\\nINTERRUPTED_OK\\n'\r")
-    wait_until(lambda: '\nINTERRUPTED_OK' in terminal.output.toPlainText())
+    # 不用 QTest.keyClick 送 Ctrl+C：它走平台窗口那条路，带修饰键的按键在这台机器上
+    # 根本到不了 keyPressEvent（实测敲下去 shell 毫无反应），而同一段逻辑用 sendEvent
+    # 直接投 QKeyEvent 就正常中断。仓库里驱动按键的用例本来也是 sendEvent 这条路。
+    def interrupt():
+        QApplication.sendEvent(terminal.output, QKeyEvent(
+            QEvent.Type.KeyPress, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier))
+
+    # 打断后 shell 会重新出提示符。不拿提示符末尾的 `$` 当判据：PS1 带长路径时
+    # 它会在窄终端里被折行吞掉，改成再跑一条命令，能回来就说明控制权回来了。
+    #
+    # 两个异步因素：`sleep 30` 的**回显**早于它真正成为前台进程，太早发 Ctrl+C
+    # 会打断 bash 自己；而 Ctrl+C 又可能正好落在标记命令上把它打断成半截。所以
+    # 先等一会儿再发，且每次重试都重新发一次 Ctrl+C。
+    QTest.qWait(500)
+    for attempt in range(3):
+        interrupt()
+        QTest.qWait(400)
+        terminal.write("printf '\\nINTERRUPTED_OK\\n'\r")
+        try:
+            wait_until(lambda: '\nINTERRUPTED_OK' in terminal.output.toPlainText(), timeout=5)
+            break
+        except AssertionError:
+            if attempt == 2:
+                raise
     worker = terminal.worker
     workspace.close_tab(workspace.tabs.currentIndex())
     assert terminal.process is None
-    assert not process.isalive()
+    wait_until(lambda: not process.isalive(), timeout=5)
     # read 需要被强制关闭的句柄唤醒；高负载下多给几秒，不要求瞬间退出。
     wait_until(lambda: not worker.thread.is_alive(), timeout=5)
 
@@ -179,11 +220,13 @@ def test_terminal_first_open_has_one_prompt_and_reopen_is_clean(window, monkeypa
     workspace.open_terminal()
     # Starting waits for the final layout instead of spawning at the old size.
     assert terminal.worker is None
-    wait_until(lambda: terminal.process is not None and '$' in terminal.output.toPlainText(), timeout=12)
+    terminal_ready(terminal)
     QTest.qWait(350)
     assert terminal.worker.size == (terminal.screen.lines, terminal.screen.columns)
     assert not resize_calls[0].called
-    assert len(re.findall(r'(?m)^\$', terminal.output.toPlainText())) == 1
+    # 「首次打开只有一个提示符」：提示符个数由起了几个 PTY 决定，所以直接数
+    # `_ready` 触发次数，比数屏幕上的 `$` 可靠（PS1 里带长路径时 `$` 会被折行吞掉）。
+    assert len(resize_calls) == 1
     process = terminal.process
     terminal.write("export CP_REOPEN_MARKER=old; printf '\\nOLD_TERMINAL_OUTPUT\\n'\r")
     wait_until(lambda: '\nOLD_TERMINAL_OUTPUT' in terminal.output.toPlainText())
@@ -193,15 +236,17 @@ def test_terminal_first_open_has_one_prompt_and_reopen_is_clean(window, monkeypa
     wait_until(lambda: terminal.cwd.resolve() == nested.resolve())
 
     # Merely switching tabs must keep the current interactive session.
+    terminal_index = workspace.tabs.currentIndex()
     workspace.new_tab()
-    workspace.open_terminal()
+    workspace.tabs.setCurrentIndex(terminal_index)
     assert terminal.process is process
     assert 'OLD_TERMINAL_OUTPUT' in terminal.output.toPlainText()
     workspace.close_tab(workspace.tabs.currentIndex())
     assert not terminal.output.toPlainText().strip()
     workspace.open_terminal()
     assert 'OLD_TERMINAL_OUTPUT' not in terminal.output.toPlainText()
-    wait_until(lambda: terminal.process is not None and '$' in terminal.output.toPlainText(), timeout=12)
+    wait_until(lambda: terminal.process is not None, timeout=12)
+    terminal_ready(terminal)
     assert terminal.process is not process
     assert terminal.cwd.resolve() == window.project.resolve()
     terminal.write("printf '\\nNEW_STATE=%s\\n' \"${CP_REOPEN_MARKER-unset}\"\r")

@@ -10,7 +10,9 @@ import struct
 import yaml
 
 from . import comfyui_image as comfy
-from .config import ConfigChangedError, ConfigError, _atomic_write_text, project_config_path, user_config_path
+from . import config_trust
+from .config import (ConfigChangedError, ConfigError, _atomic_write_text, _config_project_root,
+                     _guard_secret_write, apply_config_trust, project_config_path, user_config_path)
 from .image_generation import ImageGenerationError, read_mapping
 
 OUTPUT_CLASSES = {"SaveVideo", "SaveWEBM", "VHS_VideoCombine"}
@@ -214,8 +216,12 @@ def validate_settings(settings, *, require_ready=False):
             raise ConfigError("VHS_VideoCombine 的 format 请选择视频格式（如 video/h264-mp4），不能使用 GIF 或 WebP。")
 
 
-def video_config_path(root, *, user_config=None, fallback=None, read_config=None):
-    candidates = [project_config_path(root), user_config_path(user_config)]
+def video_config_path(root, *, user_config=None, fallback=None, read_config=None, scope=None):
+    from .model_scope import GLOBAL, normalize
+    if normalize(scope) == GLOBAL:
+        candidates = [user_config_path(user_config)]
+    else:
+        candidates = [project_config_path(root), user_config_path(user_config)]
     if fallback is not None:
         candidates.append(Path(fallback))
     for path in dict.fromkeys(candidates):
@@ -223,11 +229,13 @@ def video_config_path(root, *, user_config=None, fallback=None, read_config=None
             return path
     # Start beside the existing ComfyUI image connection when no video settings exist.
     from .image_generation import image_config_path
-    return image_config_path(root, user_config=user_config, fallback=fallback, read_config=read_config)
+    return image_config_path(root, user_config=user_config, fallback=fallback, read_config=read_config,
+                             scope=scope)
 
 
-def load_video_config(path):
+def load_video_config(path, *, project_root=None, trust_path=None):
     data = read_mapping(path)
+    data = apply_config_trust(data, path=path, project_root=project_root, trust_path=trust_path)
     raw = data.get("video_generation", {})
     if not isinstance(raw, dict):
         raise ConfigError("video_generation 需要为键值映射。")
@@ -242,13 +250,22 @@ def load_video_config(path):
     return settings
 
 
-def save_video_config(path, settings, *, expected=None):
+def save_video_config(path, settings, *, expected=None, trust_path=None):
     validate_settings(settings, require_ready=True)
     data = read_mapping(path)
     if expected is not None and data.get("video_generation", {}) != expected:
         raise ConfigChangedError("视频配置已被其他窗口修改，请重新打开设置。")
+    before = deepcopy(data)
     data["video_generation"] = deepcopy(settings)
-    _atomic_write_text(Path(path), yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+    target = Path(path)
+    _guard_secret_write(target, data)
+    project_root = _config_project_root(target, None)
+    if project_root is not None:
+        try:
+            config_trust.remember_sections(trust_path, project_root, before, data, {"video_generation"})
+        except OSError as exc:
+            raise ConfigError(f"无法记录项目配置信任：{exc}") from exc
+    _atomic_write_text(target, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
 
 
 def video_reference(record, output):

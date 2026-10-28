@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 import os
 import shutil
 
@@ -12,10 +14,39 @@ def native_shell() -> str:
     return "cmd" if os.name == "nt" else "sh"
 
 
-def command_identity(command: str, shell: str | None = None) -> str:
+def validate_run_options(args: dict) -> None:
+    """Shared validation at both permission and direct execution boundaries."""
+    if '\0' in args.get('command', ''):
+        raise ValueError('命令包含空字符')
+    if 'shell' in args and args['shell'] not in SHELL_NAMES:
+        raise ValueError('shell 必须是 cmd、powershell、pwsh、sh 或 bash')
+    if 'env' in args:
+        env = args['env']
+        if not isinstance(env, dict) or any(
+            not isinstance(key, str) or not key or '=' in key or '\0' in key
+            or not isinstance(value, str) or '\0' in value for key, value in env.items()
+        ):
+            raise ValueError('env 必须是环境变量名到字符串值的对象，名称不得为空或包含 =、空字符')
+        if os.name == 'nt' and len({key.upper() for key in env}) != len(env):
+            raise ValueError('Windows 环境变量名不能仅大小写不同')
+    if 'expected_exit_codes' in args:
+        codes = args['expected_exit_codes']
+        if (not isinstance(codes, list) or not codes or len(codes) > 32
+                or any(type(code) is not int or not -2147483648 <= code <= 4294967295 for code in codes)):
+            raise ValueError('expected_exit_codes 必须是 1–32 项整数退出码数组')
+
+
+def command_identity(command: str, shell: str | None = None, *, env: dict | None = None,
+                     expected_exit_codes: list | None = None) -> str:
     name = shell or native_shell()
     # Existing exact grants remain valid for the original interpreter only.
-    return command if name == native_shell() else f"[{name}] {command}"
+    identity = command if name == native_shell() else f"[{name}] {command}"
+    if env or (expected_exit_codes is not None and set(expected_exit_codes) != {0}):
+        options = json.dumps({'env': env or {}, 'expected_exit_codes': sorted(set(expected_exit_codes or [0]))},
+                             sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+        # Bind approvals to the execution context without persisting env secrets.
+        identity = '[context:' + hashlib.sha256(options.encode('utf-8')).hexdigest() + '] ' + identity
+    return identity
 
 
 def shell_argv(command: str, shell: str | None = None) -> tuple[str, list[str]]:
@@ -32,6 +63,7 @@ def shell_argv(command: str, shell: str | None = None) -> tuple[str, list[str]]:
         # Transport the approved source verbatim, without another cmd quoting layer.
         script = (
             "$ErrorActionPreference = 'Stop'\n"
+            "$ProgressPreference = 'SilentlyContinue'\n"
             "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
             "$OutputEncoding = [Console]::OutputEncoding\n"
             + command

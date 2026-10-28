@@ -64,8 +64,71 @@ def verification_note(content):
     verification = data.get('verification') if isinstance(data, dict) else None
     if not isinstance(verification, dict):
         return ''
-    return {'unverified': '内容未校验', 'unsupported': '格式未校验', 'failed': '校验未通过'}.get(
+    # Only show a positive file-check label when it has real validator evidence;
+    # a model's bare "passed" declaration does not establish that a file was read.
+    checks = verification.get('checks')
+    if verification.get('status') == 'passed' and isinstance(checks, list):
+        for check in checks:
+            if (isinstance(check, dict) and check.get('kind') == 'file' and check.get('passed')
+                    and isinstance(check.get('evidence'), dict)
+                    and check['evidence'].get('status') == 'structure_valid'):
+                from .verification import file_verification
+                if file_verification(check['evidence'])['status'] == 'partial':
+                    return '部分检查完成'
+                return '文件检查通过'
+    return {'unverified': '内容未校验', 'unsupported': '格式未校验', 'failed': '校验未通过',
+            'partial': '部分检查完成'}.get(
         verification.get('status'), '')
+
+
+def validation_update(name, arguments, content, root):
+    """An explicit later check may update an existing artifact, never create one."""
+    if canonical_tool_name(name) != 'validate_file':
+        return None
+    try:
+        report = json.loads(content)
+        if not isinstance(report, dict) or 'status' not in report:
+            return None
+        raw = arguments.get('path')
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        path = (Path(root) / Path(raw).expanduser()).resolve()
+        if report.get('path') and (Path(root) / report['path']).resolve() != path:
+            return None
+        from .verification import file_verification
+        note = verification_note(json.dumps({'verification': file_verification(report)}))
+        return path, note
+    except (TypeError, ValueError, OSError):
+        return None
+
+
+def validation_updates(name, arguments, content, root):
+    """File acceptance and standalone validation update the same saved cards."""
+    if canonical_tool_name(name) != 'verify_task':
+        update = validation_update(name, arguments, content, root)
+        return [update] if update is not None else []
+    try:
+        report = json.loads(content)
+        requested = {(Path(root) / Path(check['path']).expanduser()).resolve()
+                     for check in arguments.get('checks', [])
+                     if check.get('kind') == 'file' and check.get('path')}
+        updates = []
+        for check in report.get('checks', []):
+            evidence = check.get('evidence', {})
+            if check.get('kind') != 'file' or not evidence.get('path'):
+                continue
+            path = (Path(root) / evidence['path']).resolve()
+            if path in requested:
+                update = validation_update('validate_file', {'path': str(path)}, json.dumps(evidence), root)
+                if update is not None:
+                    if not check.get('passed') and update[1] == '文件检查通过':
+                        # Bounded tool output may omit layout/calculation detail.
+                        # The acceptance check's failure must still be retained.
+                        update = path, '部分检查完成'
+                    updates.append(update)
+        return updates
+    except (TypeError, ValueError, OSError, AttributeError):
+        return []
 
 
 def history_artifact_entries(history, root):
@@ -80,7 +143,7 @@ def history_artifact_entries(history, root):
             calls[call.tool_use_id] = call
         for result in message.tool_results:
             call = calls.get(result.tool_use_id)
-            if call is None or canonical_tool_name(call.name) not in ARTIFACT_TOOLS:
+            if call is None or canonical_tool_name(call.name) not in ARTIFACT_TOOLS | {'validate_file', 'verify_task'}:
                 continue
             content, failed = result.content, result.is_error
             try:
@@ -90,6 +153,12 @@ def history_artifact_entries(history, root):
                     failed = failed or envelope.get('is_error', False)
             except (TypeError, ValueError):
                 pass
+            updates = validation_updates(call.name, call.input, content, root)
+            for path, note in updates:
+                if path in entries:
+                    entries[path] = note
+            if updates:
+                continue
             path = artifact_path(call.name, call.input, content, failed, root)
             if path is not None:
                 entries[path] = verification_note(content)

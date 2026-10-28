@@ -1,0 +1,133 @@
+"""Preparation must avoid unnecessary work without changing model evidence."""
+import asyncio
+from copy import deepcopy
+import subprocess
+from unittest.mock import Mock
+
+import pytest
+
+from codepulse import agent as agent_module
+from codepulse.agent import Agent
+from codepulse.compact import new_session_runtime
+from codepulse.compact.layer1 import deduplicate_results, offload_and_snip
+from codepulse.conversation import Conversation
+from codepulse.llm import ImageBlock, Message, StreamEnd, TextDelta, ThinkingBlock, ToolResultBlock, ToolUseBlock
+from codepulse.llm.serialization import build_anthropic_messages, build_chat_completion_messages, build_openai_input
+from codepulse.prompt import environment
+from codepulse.tool import new_default_registry
+
+
+def no_git_environment(monkeypatch):
+    for name in ('GIT_DIR', 'GIT_WORK_TREE'):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_non_repository_does_not_spawn_git_or_claim_clean(tmp_path, monkeypatch):
+    no_git_environment(monkeypatch)
+    # Do not depend on whether an ancestor of the test directory is a repo.
+    monkeypatch.setattr(environment, '_has_git_worktree', lambda _: False)
+    probe = Mock(side_effect=AssertionError('unnecessary Git subprocess'))
+    monkeypatch.setattr(environment.subprocess, 'run', probe)
+    context = environment.gather_environment('v5', 'test', tmp_path)
+    assert context.working_dir == str(tmp_path.resolve())
+    assert context.git_status == '' and '工作区干净' not in context.render()
+    probe.assert_not_called()
+
+
+@pytest.mark.parametrize('git_marker', ['file', 'directory'])
+def test_nested_repo_and_worktree_refresh_every_turn(tmp_path, monkeypatch, git_marker):
+    no_git_environment(monkeypatch)
+    marker = tmp_path / '.git'
+    if git_marker == 'file':
+        marker.write_text('gitdir: other-worktree', encoding='utf-8')
+    else:
+        marker.mkdir()
+    child = tmp_path / 'project' / 'src'
+    child.mkdir(parents=True)
+    probe = Mock(side_effect=[subprocess.CompletedProcess([], 0, '', ''),
+                              subprocess.CompletedProcess([], 0, '?? new.txt\n', '')])
+    monkeypatch.setattr(environment.subprocess, 'run', probe)
+    assert environment.gather_environment('v5', 'test', child).git_status == '工作区干净'
+    assert environment.gather_environment('v5', 'test', child).git_status == '1 个文件有改动'
+    assert probe.call_count == 2
+
+
+def test_explicit_git_environment_is_not_mistaken_for_non_repository(tmp_path, monkeypatch):
+    no_git_environment(monkeypatch)
+    monkeypatch.setenv('GIT_DIR', str(tmp_path / 'external-metadata'))
+    assert environment._has_git_worktree(str(tmp_path))
+
+
+def test_git_disabled_does_not_even_scan_repository_markers(tmp_path, monkeypatch):
+    monkeypatch.setattr(environment, '_has_git_worktree', Mock(side_effect=AssertionError('not needed')))
+    assert environment.gather_environment('v5', 'test', tmp_path, include_git=False).git_status == ''
+
+
+@pytest.mark.parametrize('allowed,denied,expected', [([], [], False), (['read'], [], True),
+                                                   (['read'], ['read'], False)])
+def test_agent_uses_filtered_tools_for_environment_probe(tmp_path, monkeypatch, allowed, denied, expected):
+    requests = []
+    class Provider:
+        name = model = 'offline'
+        context_window = 200000
+
+        async def stream(self, request):
+            requests.append(request)
+            yield TextDelta('已核对。')
+            yield StreamEnd()
+
+    probe = Mock(wraps=environment.gather_environment)
+    monkeypatch.setattr(agent_module, 'gather_environment', probe)
+    agent = Agent(Provider(), new_default_registry(tmp_path), cwd=tmp_path,
+                  allowed_tools=allowed, denied_tools=denied)
+    async def run():
+        return [event async for event in agent.run(Conversation([Message('user', '核对要求')]))]
+    events = asyncio.run(run())
+    assert events[-1].done and events[-1].outcome == 'answered'
+    assert probe.call_count == 1 and probe.call_args.kwargs['include_git'] is expected
+    assert len(requests) == 1
+
+
+def read_pair(ident, payload):
+    return [Message('assistant', '', tool_uses=[ToolUseBlock(ident, 'read', {'path': 'evidence.txt'})]),
+            Message('user', '', tool_results=[ToolResultBlock(ident, payload)])]
+
+
+@pytest.mark.parametrize('serialize', [build_anthropic_messages, build_chat_completion_messages, build_openai_input])
+def test_spilling_preserves_source_protocol_state_and_images(tmp_path, serialize):
+    image = ImageBlock('image/png', 'synthetic-image')
+    signed = Message('assistant', '先查看证据', thinking_blocks=[ThinkingBlock('reason', 'signature')],
+                     response_items=[{'type': 'reasoning', 'id': 'r1', 'encrypted_content': 'opaque'}])
+    huge = 'begin\n' + '中间证据\n' * 24000 + 'final status: success'
+    history = [signed, Message('user', '', images=[image]),
+               Message('assistant', '', tool_uses=[ToolUseBlock('large', 'read', {'path': 'large.txt'})]),
+               Message('user', '', tool_results=[ToolResultBlock('large', huge, image=image)])]
+    original = deepcopy(history)
+    runtime = new_session_runtime(tmp_path)
+    projected, count = offload_and_snip(history, runtime)
+    assert count == 1 and history == original
+    assert projected[0] == signed and projected[1].images == [image]
+    assert projected[-1].tool_results[0].image == image
+    assert 'final status: success' in projected[-1].tool_results[0].content
+    # Each wire protocol sees the same evidence without editing shared blocks.
+    assert serialize(projected) == serialize(deepcopy(projected))
+    assert history == original
+    projected[-1].tool_results[0].content = 'only edit the projected replacement'
+    assert history == original
+    repeated, count = offload_and_snip(history, runtime)
+    assert count == 0 and 'final status: success' in repeated[-1].tool_results[0].content
+    assert len(list(runtime.tool_results_dir.iterdir())) == 1
+
+
+def test_deduplication_does_not_mutate_or_leave_missing_evidence():
+    text = 'authoritative evidence\n' * 600
+    history = read_pair('first', text) + read_pair('second', text)
+    original = deepcopy(history)
+    projected = deduplicate_results(history)
+    assert history == original
+    assert projected[1].tool_results[0].content == text
+    assert 'first' in projected[3].tool_results[0].content
+    projected[3].tool_results[0].content = 'local edit'
+    assert history == original
+    # Once the first pair leaves history, the second must be full evidence.
+    assert deduplicate_results(history[2:])[1].tool_results[0].content == text

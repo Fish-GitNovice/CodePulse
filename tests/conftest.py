@@ -3,7 +3,22 @@
 只放"必须对整套测试生效"的东西；单文件内的夹具仍留在各自文件里。
 """
 
+import os
+
 import pytest
+
+# QtWebEngine 在拿不到 GPU 的会话里（offscreen、CI、沙箱终端）建不出 GLES3 共享
+# 上下文，页面加载直接以 `loadFinished(False)` 收场，浏览器用例全红。Chromium 的
+# 原始报错是：
+#   ContextResult::kFatalFailure: Failed to create shared context for virtualization
+# 关掉 GPU 交给 SwiftShader 软件光栅化就能正常渲染（慢一点，不影响任何断言）。
+#
+# 三个约束：
+#   1. 必须在任何 `PySide6.QtWebEngine*` 导入之前生效——Chromium 只读一次启动参数。
+#      conftest 一定先于测试模块导入，而 pytest 自身不碰 QtWebEngine，所以放这里够早。
+#   2. 只放测试侧，不动应用：真实桌面上 GPU 可用，强行禁用只会拖慢页面渲染。
+#   3. 用 setdefault，外部已显式配置时尊重外部（例如想跑 GPU 对照）。
+os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu --no-sandbox")
 
 
 @pytest.fixture(autouse=True)
@@ -28,6 +43,32 @@ def _isolate_application_typography():
     app = QApplication.instance()
     if app is not None and font_before is not None:
         app.setFont(font_before)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_codepulse_home(monkeypatch, tmp_path_factory):
+    """Keep every user-level state file out of the real ``~/.codepulse``.
+
+    Permission defaults, hook/config trust stores and the global model config
+    all live in the user directory.  A test that forgets to pass ``user_dir``
+    must not read or overwrite the developer's real files.
+    """
+    root = tmp_path_factory.mktemp("codepulse-home")
+    monkeypatch.setenv("CODEPULSE_HOME", str(root))
+    # Trust stores are resolved at import time.  Point the module constants at
+    # the isolated tree as well, so a test that omits ``trust_path`` cannot
+    # read or write the developer's real files.
+    from codepulse.hook import trust as hook_trust
+    from codepulse.mcp import trust as mcp_trust
+    monkeypatch.setattr(hook_trust, "DEFAULT_TRUST_PATH", root / "hook_trust.yaml")
+    monkeypatch.setattr(mcp_trust, "DEFAULT_TRUST_PATH", root / "mcp_trust.yaml")
+    # tui.app snapshots the MCP trust path at import time; only patch it when
+    # that module was actually imported, so this fixture stays cheap.
+    import sys
+    tui_app = sys.modules.get("codepulse.tui.app")
+    if tui_app is not None:
+        monkeypatch.setattr(tui_app, "MCP_TRUST_PATH", root / "mcp_trust.yaml")
+    return root
 
 
 @pytest.fixture(autouse=True)

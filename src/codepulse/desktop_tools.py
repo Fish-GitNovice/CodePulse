@@ -56,6 +56,7 @@ TOOL_VOCABULARY: dict[str, tuple[str, str]] = {
     "get_weather": ("查询天气", "天气"),
     "browser": ("控制浏览器", "浏览器"),
     "browser_snapshot": ("读取浏览器", "浏览器"),
+    "open_preview": ("打开右侧预览", "浏览器"),
     "schedule": ("管理定时任务", "调度"),
     "schedule_list": ("查看定时任务", "调度"),
     "TeamCreate": ("创建团队", "协作"),

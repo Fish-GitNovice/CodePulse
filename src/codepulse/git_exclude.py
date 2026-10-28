@@ -1,0 +1,123 @@
+"""Git-side protection for machine-local CodePulse files.
+
+``.codepulse/config.yaml`` can contain API keys.  A project's own
+``.gitignore`` is repository-controlled and may be missing (or deliberately
+negated), so before writing secrets we add ``.codepulse/`` to the *local*
+``.git/info/exclude`` and verify Git actually ignores the file.  Tracked files
+cannot be protected by any ignore rule: callers must refuse to write plaintext
+secrets into them instead of pretending the write is safe.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from .git_safety import inspection_environment
+
+PATTERN = ".codepulse/"
+GIT_TIMEOUT = 15.0
+
+
+def _run(root: str | Path, *args: str) -> subprocess.CompletedProcess[str] | None:
+    env = inspection_environment()
+    try:
+        return subprocess.run(
+            ["git", "-C", str(root), *args],
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            **({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def repo_root(path: str | Path) -> Path | None:
+    candidate = Path(path)
+    if candidate.is_file():
+        candidate = candidate.parent
+    while not candidate.exists() and candidate.parent != candidate:
+        candidate = candidate.parent
+    result = _run(candidate, "rev-parse", "--show-toplevel")
+    if result is None or result.returncode != 0 or not result.stdout.strip():
+        return None
+    try:
+        return Path(result.stdout.strip()).resolve()
+    except OSError:
+        return None
+
+
+def relative_path(root: str | Path, path: str | Path) -> str | None:
+    try:
+        return Path(path).resolve().relative_to(Path(root).resolve()).as_posix()
+    except (OSError, ValueError):
+        return None
+
+
+def is_tracked(root: str | Path, path: str | Path) -> bool:
+    relative = relative_path(root, path)
+    if not relative:
+        return False
+    result = _run(root, "ls-files", "--error-unmatch", "--", relative)
+    return result is not None and result.returncode == 0
+
+
+def _exclude_path(root: Path) -> Path | None:
+    result = _run(root, "rev-parse", "--git-path", "info/exclude")
+    if result is None or result.returncode != 0 or not result.stdout.strip():
+        return None
+    target = Path(result.stdout.strip())
+    if not target.is_absolute():
+        target = root / target
+    return target
+
+
+def _has_pattern(text: str) -> bool:
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and stripped.rstrip("/") == ".codepulse":
+            return True
+    return False
+
+
+def ensure_ignored(path: str | Path, pattern: str = PATTERN) -> bool:
+    """Ensure ``path`` is ignored by Git; return False when that is impossible.
+
+    Outside a Git repository there is nothing to protect, so the call reports
+    success.  Inside one, a tracked target is never considered protected even
+    after writing the exclude rule.
+    """
+    target = Path(path)
+    root = repo_root(target.parent if target.suffix else target)
+    if root is None:
+        return True
+    if is_tracked(root, target):
+        return False
+    exclude = _exclude_path(root)
+    if exclude is None:
+        return False
+    try:
+        text = exclude.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        text = ""
+    except (OSError, UnicodeError):
+        return False
+    if not _has_pattern(text):
+        try:
+            exclude.parent.mkdir(parents=True, exist_ok=True)
+            with exclude.open("a", encoding="utf-8", newline="\n") as stream:
+                if text and not text.endswith("\n"):
+                    stream.write("\n")
+                stream.write(pattern.rstrip("/") + "/\n")
+        except OSError:
+            return False
+    relative = relative_path(root, target)
+    if relative is None:
+        return True
+    result = _run(root, "check-ignore", "-q", "--", relative)
+    return result is not None and result.returncode == 0

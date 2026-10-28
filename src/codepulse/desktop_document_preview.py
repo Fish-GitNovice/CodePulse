@@ -15,7 +15,7 @@ from . import desktop_theme as theme
 # 和内置滚动条（带上下箭头）都写在插件自己的 UI 里，样式表够不着——在右侧面板里
 # 就是一圈黑边加一条原生滚动条，跟整窗观感对不上。这里改用项目已有的 PDFium 把
 # 每页渲染成位图，装进普通的滚动区：白底、无阴影，滚动条直接吃
-# `#fileWorkspace QScrollBar` 那套细条样式。
+# 正文共用的 RevealScrollBar 细条样式。
 PAGE_GAP = 14            # 页间距
 MAX_PAGES = 200          # 超过这个页数只提示，不再建占位
 MAX_PAGE_WIDTH = 2000    # 单页渲染上限，防止超宽页面吃掉一大块位图
@@ -133,7 +133,8 @@ class PaginatedPreview(QWidget):
         self._resize_timer.setInterval(160)
         self._resize_timer.timeout.connect(self._relayout)
 
-        self.scroll = QScrollArea(self)
+        from .desktop_scrollbars import RevealScrollArea
+        self.scroll = RevealScrollArea(self)
         self.scroll.setObjectName('paginatedScroll')
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)

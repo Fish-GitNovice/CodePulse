@@ -11,19 +11,20 @@ from PySide6.QtWidgets import (
 
 from .desktop_file_preview import NumberedCode
 from .desktop_diff import ADDED_COLOR, REMOVED_COLOR
-from .desktop_ui import SectionHeading
+from .desktop_ui import KeyboardFocusMixin, SectionHeading
+from .desktop_scrollbars import RevealScrollAreaMixin
 from .desktop_typography import text_font
 from .desktop_workspace_data import VIDEO_SUFFIXES
 from . import desktop_theme as theme
 
 
-class WorkspaceCode(NumberedCode):
+class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
     """Scrollable code with a native gutter; no fixed snippet height."""
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName('workspaceCode')
         self.highlighter.visible_blocks = (0, 0)
-        self.setFont(text_font(14, mono=True))
+        self.setFont(text_font(15, mono=True))
         self.blockCountChanged.connect(self._sync_lines)
         self.verticalScrollBar().valueChanged.connect(self.refresh_colors)
         self._sync_lines()
@@ -119,7 +120,7 @@ class _NoFocusRing:
         return handled
 
 
-class WorkspaceTree(_NoFocusRing, QTreeView):
+class WorkspaceTree(_NoFocusRing, RevealScrollAreaMixin, QTreeView):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setDragEnabled(True)
@@ -151,16 +152,12 @@ class WorkspaceTree(_NoFocusRing, QTreeView):
         painter.restore()
 
 
-class WorkspaceResults(_NoFocusRing, QListWidget):
+class WorkspaceResults(_NoFocusRing, RevealScrollAreaMixin, QListWidget):
     pass
 
 
 class ArtifactChipDelegate(QStyledItemDelegate):
-    """产物行画成常驻灰底的圆角胶囊：宽度贴合图标和文件名，不再撑满整列。
-
-    灰底原来只在悬停时出现、长度还跟着动作列的列宽走；胶囊化后灰底常驻，
-    宽度只包住内容，超长文件名在列宽内中段省略。
-    """
+    """产物的悬停/选中底贴合文件名，空闲时保持透明。"""
 
     def sizeHint(self, option, index):
         return QSize(0, 32)
@@ -177,9 +174,10 @@ class ArtifactChipDelegate(QStyledItemDelegate):
         width = min(row.width(), 36 + metrics.horizontalAdvance(text) + 12)
         chip = row.adjusted(0, 0, -round(row.width() - width), 0)
         painter.setPen(Qt.PenStyle.NoPen)
-        active = option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver)
-        painter.setBrush(theme.token_color('selected' if active else 'hover'))
-        painter.drawRoundedRect(chip, 8, 8)
+        if option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver):
+            painter.setBrush(theme.token_color(
+                'selected' if option.state & QStyle.StateFlag.State_Selected else 'hover'))
+            painter.drawRoundedRect(chip, 8, 8)
         decoration = index.data(Qt.ItemDataRole.DecorationRole)
         if isinstance(decoration, QIcon):
             decoration.paint(painter, QRect(chip.x() + 8, row.center().y() - 10, 20, 20))
@@ -226,7 +224,7 @@ class WorkbenchChangeDelegate(QStyledItemDelegate):
         painter.restore()
 
 
-class WorkbenchAction(QPushButton):
+class WorkbenchAction(KeyboardFocusMixin, QPushButton):
     """空面板里的一行动作：图标在左、文字在右，整行可点。
 
     自绘而不是让按钮原生排图标：原生图标与文字固定 4px 间距，QSS 调不动，
@@ -274,7 +272,7 @@ class WorkbenchAction(QPushButton):
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            if self.underMouse() or self.hasFocus():
+            if self.underMouse() or self.isDown() or self.paints_keyboard_focus():
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color('selected' if self.isDown() else 'hover'))
                 painter.drawRoundedRect(QRectF(self.rect()).adjusted(0, 1, 0, -1), 7, 7)
