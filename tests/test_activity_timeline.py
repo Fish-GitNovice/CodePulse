@@ -3,7 +3,7 @@ import time
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, Qt
-from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QPlainTextEdit, QVBoxLayout, QWidget
 
 from codepulse import desktop_theme as theme
 from codepulse.agent import Phase, ToolEvent
@@ -42,6 +42,52 @@ def row(app, request):
 def tool(row, key, name='read', arguments=None, failed=False):
     row.stream.tool(ToolEvent(key, name, arguments or {'path': key+'.py'}, Phase.END,
                               Result('output '+key, failed)), immediate=True)
+
+
+def test_intermediate_failure_stays_collapsed_and_can_be_inspected_after_recovery(row, app):
+    import json
+    command = {'command': 'python visual_check.py'}
+    row.stream.tool(ToolEvent('first', 'run', command, Phase.START), immediate=True)
+    failed_output = json.dumps({'stdout': 'game started', 'stderr': 'UnicodeEncodeError: gbk', 'exit_code': 1})
+    row.stream.tool(ToolEvent('first', 'run', command, Phase.END, Result(failed_output, True)), immediate=True)
+    failed = row.activity.records['first']
+    assert failed.failed and not failed.toggle.isChecked() and failed.details.isHidden()
+    assert '退出码 1：UnicodeEncodeError: gbk' in failed.toggle.text()
+    tool(row, 'retry', 'run', command)
+    row.append('验证通过。')
+    row.stream.flush(animate=False)
+    row.activity.finish(elapsed_seconds=3)
+    assert not failed.toggle.isChecked() and failed.details.isHidden()
+    assert '退出码 1：UnicodeEncodeError: gbk' in failed.toggle.text()
+    assert row.activity._outcome == '已完成'
+    row.activity.summary_toggle.click()
+    row.activity.activities_toggle.click()
+    failed.toggle.click()
+    app.processEvents()
+    assert failed.toggle.isChecked() and not failed.details.isHidden()
+    assert 'UnicodeEncodeError' in failed.output
+    assert 'game started' in failed._card.findChild(QPlainTextEdit, 'shellToolOutput').toPlainText()
+
+
+def test_failure_reason_survives_lazy_history_replay_and_refolding(row, app):
+    reason = '浏览器只接受不含账号密码的 HTTP/HTTPS 网址'
+    row.stream.begin_history()
+    row.stream.tool(ToolEvent('saved-error', 'browser', {'url': 'file:///C:/x.html'}, Phase.END,
+                              Result(Result(reason, True, 'automation_error').to_content(), True)))
+    row.stream.text('已改用本地 HTTP 地址完成验证。')
+    row.stream.replaying_history = False
+    row.stream.flush()
+    row.activity.finish(elapsed_seconds=8)
+    assert row.activity._deferred_stream is row.stream and not row.activity._records
+    row.activity.summary_toggle.click()
+    row.activity.activities_toggle.click()
+    app.processEvents()
+    record = row.activity.records['saved-error']
+    assert record.isVisible() and reason in record.toggle.text()
+    assert not record.toggle.isChecked() and record._card is None
+    row.activity.summary_toggle.click()
+    row.activity.summary_toggle.click()
+    assert reason in record.toggle.text() and record.output.startswith('{')
 
 
 def test_visible_activity_labels_do_not_repeat_as_hover_tips(row, app):
@@ -101,7 +147,7 @@ def test_weather_defaults_to_group_summary_and_only_opens_raw_data_on_own_click(
     record = activity.records['weather']
     assert record.isVisible() and not record.details.isVisible()
     # 动作与参数分两段画（不再用「·」拼成一句），但两者都留在这一行上。
-    assert record.toggle.verb == '查询天气' and record.toggle.arguments == '玉林'
+    assert record.toggle.verb == '已查询天气' and record.toggle.arguments == '玉林'
     record.toggle.click()
     assert record.details.isVisible() and '"province": "广西"' in record.content.toPlainText()
     activity.activities_toggle.click()
@@ -149,6 +195,120 @@ def test_thought_deltas_stay_with_their_own_block_between_tools(row, app):
     second.toggle.click()
     assert second.browser.isVisible()
     assert first.browser.isVisible()
+
+
+def test_collapsed_thoughts_keep_tool_rows_close_together(row, app):
+    row.add_activity(time.monotonic())
+    row.stream.feed([{'t': 'thought.delta', 'itemId': 'compact', 'text': '检查入口。'}])
+    row.stream.flush()
+    tool(row, 'compact-read')
+    activity = row.activity
+    thought = activity._thought_rows['compact']
+    thought.set_completed()
+    app.processEvents()
+    margins = thought.layout().contentsMargins()
+    assert margins.top() == margins.bottom() == 4
+    assert thought.sizeHint().height() <= thought.toggle.sizeHint().height() + 8
+
+
+@pytest.mark.parametrize('replay', [False, True])
+def test_only_the_recovered_failure_is_hidden_live_and_in_lazy_history(row, app, replay):
+    if replay:
+        row.stream.begin_history()
+    else:
+        row.add_activity(time.monotonic())
+        row.stream.tool(ToolEvent('quiet', 'read', {'path': 'a.txt'}, Phase.START), immediate=True)
+        assert not row.activity.records['quiet'].isHidden()
+    result = Result('missing file diagnostics', True, 'file_not_found')
+    row.stream.tool(ToolEvent('quiet', 'read', {'path': 'a.txt'}, Phase.END,
+                             result, 'failed'), immediate=not replay)
+    row.stream.tool(ToolEvent('other', 'read', {'path': 'b.txt'}, Phase.END,
+                             Result('other file'), 'completed'), immediate=not replay)
+    if not replay:
+        assert not row.activity.records['quiet'].isHidden()
+        assert row.activity.records['quiet'].toggle.verb.startswith('未完成')
+    row.stream.tool(ToolEvent('retry', 'read', {'path': 'a.txt'}, Phase.END,
+                             Result('recovered file'), 'completed'), immediate=not replay)
+    if replay:
+        row.stream.replaying_history = False
+        row.stream.flush()
+    activity = row.activity
+    assert activity._history_tool_names() == ['read', 'read']
+    assert activity.has_details()
+    activity.ensure_history_details()
+    record = activity.records['quiet']
+    assert record.isHidden() and record.failed
+    activity.finish(elapsed_seconds=3)
+    activity.summary_toggle.click()
+    activity.apply_layout()
+    app.processEvents()
+    assert record.isHidden()
+    assert not activity.records['retry'].isHidden()
+    assert row.stream.native_tools['quiet'].result is result
+
+
+def test_browser_cleanup_does_not_create_a_visible_activity_summary(row, app):
+    row.add_activity(time.monotonic())
+    row.stream.tool(ToolEvent('cleanup', 'browser', {'action': 'close'}, Phase.END,
+                             Result('{"status":"ok","closed":true}', False)), immediate=True)
+    activity = row.activity
+    assert activity.records['cleanup'].isHidden()
+    assert not activity.has_details() and activity._history_tool_names() == []
+    activity.finish(elapsed_seconds=3)
+    app.processEvents()
+    assert not activity.summary_toggle.has_details
+    assert activity.activities_toggle.isHidden()
+    assert '控制浏览器' not in activity.activities_toggle.text()
+    assert row.stream.native_tools['cleanup'].result.content == '{"status":"ok","closed":true}'
+
+
+def test_process_paragraphs_separate_tool_groups_without_bold(row, app):
+    row.append('先检查 **页面文件**，再核对运行结果。')
+    tool(row, 'first', 'search', {'pattern': 'style', 'path': 'page.html'})
+    tool(row, 'second', 'run', {'command': 'check page'})
+    row.append('文件结构完整，接下来检查 **预览方式**。')
+    tool(row, 'third', 'read', {'path': 'page.html'})
+    row.append('**最终结果**已确认。')
+    row.stream.finish()
+    activity = row.activity
+    activity.finish(elapsed_seconds=5)
+    activity.summary_toggle.click()
+    activity.activities_toggle.click()
+    app.processEvents()
+    first, second = (run['browser'] for run in activity._runs)
+    top = lambda widget: widget.mapTo(activity.process_content, QPoint()).y()
+    record1, record2 = activity.records['first'], activity.records['second']
+    assert top(record2) - (top(record1) + record1.height()) <= 8
+    assert top(second) + second.viewport().geometry().top() - (top(record2) + record2.height()) >= 10
+    for run in activity._runs:
+        document = run['browser'].document()
+        block = document.firstBlock()
+        while block.isValid():
+            iterator = block.begin()
+            while not iterator.atEnd():
+                fragment = iterator.fragment()
+                if fragment.isValid():
+                    assert fragment.charFormat().fontWeight() == 400
+                iterator += 1
+            block = block.next()
+    assert row.body.document().find('最终结果').charFormat().fontWeight() >= 600
+
+
+def test_streamed_thought_markdown_keeps_regular_weight_after_reopening(row, app):
+    row.add_activity(time.monotonic())
+    for text in ('**核对结果**\n\n', '## 后续检查\n\n', '- **保留内容**与 `code`\n'):
+        row.stream.thinking(text)
+        row.stream.flush(animate=False)
+    thought = next(iter(row.activity._thought_rows.values()))
+    thought.set_completed()
+    thought.toggle.click()
+    for size in (18, 14):
+        row.apply_appearance(Preferences(theme=theme.current(), chat_font_size=size))
+        app.processEvents()
+        document = thought.browser.document()
+        for word in ('核对结果', '后续检查', '保留内容'):
+            assert document.find(word).charFormat().fontWeight() == 400
+    assert 'code' in thought.browser.toPlainText()
 
 
 @pytest.mark.parametrize('ending', [{}, {'error': 'offline'}, {'stopped': True}])
@@ -204,7 +364,26 @@ def test_empty_turn_has_no_activity_summary(row):
     assert not activity.summary_toggle.has_details and activity.isHidden()
 
 
-def test_completed_long_thought_expands_in_transcript_without_internal_scroll(row, app):
+def test_assistant_tool_disclosure_does_not_measure_full_documents(row, app, monkeypatch):
+    from codepulse import desktop_chat
+
+    row.append('检查结果。')
+    tool(row, 'wide-output', 'run', {'command': 'check'})
+    record = row.activity.records['wide-output']
+
+    def unexpected_measure(*_):
+        pytest.fail('Full-width assistant rows must not clone documents to measure tool output')
+
+    monkeypatch.setattr(desktop_chat, 'natural_text_width', unexpected_measure)
+    record.toggle.click()
+    app.processEvents()
+    assert not record.details.isHidden()
+    assert row.column.width() == row._available_width
+    record.toggle.click()
+    assert record.details.isHidden()
+
+
+def test_completed_long_thought_stays_bounded_with_internal_scroll(row, app):
     row.stream.thinking('**完整推理**\n\n' * 80)
     row.stream.flush()
     activity = row.activity
@@ -217,8 +396,11 @@ def test_completed_long_thought_expands_in_transcript_without_internal_scroll(ro
     for _ in range(5):
         app.processEvents()
     assert thought.browser.height() > 200
-    assert thought.browser.height() >= thought.browser.document().size().height()
-    assert thought.browser.verticalScrollBar().maximum() == 0
+    assert thought.browser.height() <= thought.LIVE_HEIGHT
+    assert thought.browser.document().size().height() > thought.browser.height()
+    assert thought.browser.verticalScrollBar().maximum() > 0
+    assert thought.browser.verticalScrollBar().value() == 0
+    assert thought.browser.toPlainText().count('完整推理') == 80
 
 
 def test_only_current_reasoning_opens_automatically(row, app):

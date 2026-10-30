@@ -32,6 +32,7 @@ from .base import (
 )
 from .ctx import cwd_from_ctx
 from ..process_runtime import run_process
+from ..process_guard import ProcessProtectionError
 from ..shell_runtime import SHELL_NAMES, native_shell, shell_argv, validate_run_options
 from ..git_safety import inspection_environment
 from ..permission.commands import command_kind
@@ -94,6 +95,10 @@ class Bash(BaseTool):
         "每次调用是独立进程；用 env 对象传入临时环境变量，避免 set/export 的引号与跨调用问题。"
         "默认仅退出码 0 成功；查询工具以 1 表示无匹配时，可显式设置 expected_exit_codes=[0,1]，真实退出码仍返回。"
         "后台服务需重定向输出到日志，并另行检查进程、端口或健康接口；启动命令退出不等于服务已就绪。"
+        "Windows 后台 Python 服务使用 python.exe（不要用 pythonw.exe 运行 http.server），"
+        "通过 Start-Process -WindowStyle Hidden -PassThru 启动并分别重定向 stdout/stderr 到日志，保存返回的 PID。"
+        "终止服务前先核实 PID、命令行和端口，再以明确 PID 结束；禁止按 python/pythonw 等进程名批量结束，"
+        "CodePulse 本身也是 Python 进程，这样会导致应用退出。不要使用 PowerShell 只读变量 $PID 作为循环变量。"
         f"默认最长 {int(DEFAULT_BASH_TIMEOUT)} 秒，可用 timeout 参数申请更长时间（上限 {int(MAX_BASH_TIMEOUT)} 秒）；"
         "返回 stdout、stderr、exit_code。构建 / 测试 / 安装这类长命令请一次写完并显式给出 timeout，"
         "不要为了绕开超时把同一条命令拆成多次执行。"
@@ -167,11 +172,17 @@ class Bash(BaseTool):
             shell, argv = shell_argv(args["command"], shell)
         except FileNotFoundError as exc:
             return Result(json.dumps({"error": str(exc), "shell": shell, "cwd": work_dir}, ensure_ascii=False), True, "shell_unavailable")
-        child_env = None
+        child_env = os.environ.copy()
         if not args.get('env') and command_kind(args['command'], PathSandbox(work_dir)) == 'read_only':
             child_env = inspection_environment()
+        # Pipes on Chinese Windows otherwise make Python use GBK. A diagnostic
+        # print containing an emoji must not abort the check it is reporting.
+        # Scope this to the child; explicit per-command settings still win.
+        if os.name == 'nt':
+            python_keys = {'PYTHONUTF8', 'PYTHONIOENCODING'}
+            child_env = {key: value for key, value in child_env.items() if key.upper() not in python_keys}
+        child_env.update({'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8'})
         if args.get('env'):
-            child_env = os.environ.copy()
             if os.name == 'nt':
                 overridden = {key.upper() for key in args['env']}
                 child_env = {key: value for key, value in child_env.items() if key.upper() not in overridden}
@@ -182,6 +193,8 @@ class Bash(BaseTool):
                 argv=argv if shell != 'cmd' else None, executable=argv[0] if shell == 'cmd' else None,
                 cwd=work_dir, env=child_env, timeout=limit, output_limit=OUTPUT_LIMIT,
             )
+        except ProcessProtectionError as exc:
+            return Result(str(exc), True, 'process_protected')
         except OSError as exc:
             return Result(json.dumps({"error": f"无法启动命令进程：{exc}", "shell": shell, "cwd": work_dir}, ensure_ascii=False), True, "shell_start_error")
         exit_code = captured.exit_code if captured.exit_code is not None else -1

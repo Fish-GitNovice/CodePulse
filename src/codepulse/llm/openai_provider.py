@@ -29,6 +29,7 @@ from . import (
     StreamEvent,
     TextDelta,
     TextComplete,
+    ThinkingComplete,
     ThinkingDelta,
     ToolCallComplete,
     ToolCallDelta,
@@ -48,6 +49,7 @@ from .errors import (
     ResponseIncompleteError,
     TRANSIENT_STATUS,
     UpstreamError,
+    looks_like_prompt_too_long,
 )
 from .serialization import build_openai_input
 from .tools import build_tool_definitions, complete_tool_call
@@ -148,6 +150,7 @@ class OpenAIProvider:
         usage_available = cache_read_available = False
         reasoning_tokens = 0
         reasoning_tokens_available = False
+        thinking_parts: list[str] = []
         stop_reason = "end_turn"
         completed = False
         has_calls = False
@@ -166,6 +169,7 @@ class OpenAIProvider:
                     elif etype == "response.output_text.done":
                         yield TextComplete()
                     elif etype == "response.reasoning_summary_text.delta":
+                        thinking_parts.append(event.delta)
                         yield ThinkingDelta(text=event.delta)
                     elif etype == "response.output_item.added":
                         if getattr(event.item, "type", None) == "function_call":
@@ -202,12 +206,17 @@ class OpenAIProvider:
                         detail = getattr(getattr(event, "response", None), "error", None)
                         detail = detail or getattr(getattr(event, "response", None), "incomplete_details", None)
                         text = str(detail or getattr(event, "message", ""))
-                        if any(term in text.lower().replace("_", " ") for term in ("context length", "maximum context", "prompt is too long", "too many tokens")):
+                        if looks_like_prompt_too_long(text):
                             raise PromptTooLongError(f"OpenAI 请求超过上下文窗口：{text}")
                         raise ResponseIncompleteError(f"OpenAI 响应未成功完成：{etype}；{text}")
             if not completed:
                 raise LLMError("OpenAI 响应异常断流，未收到 response.completed")
             stop_reason = "tool_calls" if has_calls else "end_turn"
+            # 思考块收尾：Responses 的推理摘要没有签名（也不参与回传），但上层
+            # 靠 ThinkingComplete 才把这一轮的思考整块入库/折叠展示——只发
+            # delta 会让"思考过程"区一直停在流式状态（兼容接口早有这一条）。
+            if thinking_parts:
+                yield ThinkingComplete(thinking="".join(thinking_parts))
             yield StreamEnd(
                 stop_reason=stop_reason,
                 input_tokens=usage_in,
@@ -239,8 +248,7 @@ class OpenAIProvider:
             # 本机代理死亡、DNS 失败等都归这里
             raise NetworkError(f"OpenAI 连接失败：{e}") from e
         except _openai.APIStatusError as e:
-            detail = str(e).lower().replace("_", " ")
-            if any(term in detail for term in ("context length", "maximum context", "prompt is too long", "too many tokens")):
+            if looks_like_prompt_too_long(e):
                 raise PromptTooLongError(f"OpenAI 请求超过上下文窗口：{e}") from e
             status = getattr(e, "status_code", None)
             if status in TRANSIENT_STATUS:

@@ -289,21 +289,7 @@ class ModelsPage:
         from .desktop_comfyui import ComfyUISettings
         self.comfyui_settings = ComfyUISettings(self.image_defaults, self._save_image_backend, self._overview)
         overview.addWidget(self.comfyui_settings)
-        from .comfyui_video import video_config_path
-        self._video_path = self._video_path_hint or video_config_path(
-            self._project, fallback=self._image_path, read_config=self._read_config,
-            scope=self._scope)
-        if "video_generation" not in self._read_config(self._video_path):
-            self._video_path = self._config_path
-        self._video_original = deepcopy(self._read_config(self._video_path).get("video_generation", {}))
-        video = deepcopy(self._video_original) if isinstance(self._video_original, dict) else {}
-        if not video.get("base_url"):
-            video["base_url"] = self.comfyui_settings.server.text()
-        self.video_defaults = video
-        self.video_settings = ComfyUISettings({"backend": "comfyui", "comfyui": video},
-                                               self._save_video_backend, self._overview, media="video")
-        overview.addWidget(self.video_settings)
-        self.comfyui_settings.server.textChanged.connect(self._share_comfy_address)
+        self._load_video_settings(overview)
         self._editor_holder = QWidget()
         self._editor_layout = QVBoxLayout(self._editor_holder)
         self._editor_layout.setContentsMargins(0, 0, 0, 0)
@@ -470,6 +456,45 @@ class ModelsPage:
             return False
         self._refresh_image_combo()
         return True
+
+    def _load_video_settings(self, overview):
+        """读取视频工作流配置并挂上设置区；`replace_from_disk` 复用同一段。
+
+        以前只有构造时读一次视频段：文件被别的写入者改过、页面整页重载之后，
+        图片段跟着新内容走了、视频段还停在旧地址与旧工作流上——用户看到的是
+        "配置改了但面板没变"，保存时还会把旧值写回去。
+        """
+        from .comfyui_video import video_config_path
+        from .desktop_comfyui import ComfyUISettings
+        self._video_path = self._video_path_hint or video_config_path(
+            self._project, fallback=self._image_path, read_config=self._read_config,
+            scope=self._scope)
+        if "video_generation" not in self._read_config(self._video_path):
+            self._video_path = self._config_path
+        self._video_original = deepcopy(self._read_config(self._video_path).get("video_generation", {}))
+        video = deepcopy(self._video_original) if isinstance(self._video_original, dict) else {}
+        if not video.get("base_url"):
+            video["base_url"] = self.comfyui_settings.server.text()
+        self.video_defaults = video
+        self.video_settings = ComfyUISettings({"backend": "comfyui", "comfyui": video},
+                                              self._save_video_backend, self._overview, media="video")
+        overview.addWidget(self.video_settings)
+        self.comfyui_settings.server.textChanged.connect(self._share_comfy_address)
+
+    def _reload_video_settings(self):
+        """整页重载时只刷新视频区，不重建控件（重建会丢掉正在输入的草稿）。"""
+        from .comfyui_video import video_config_path
+        self._video_path = self._video_path_hint or video_config_path(
+            self._project, fallback=self._image_path, read_config=self._read_config,
+            scope=self._scope)
+        if "video_generation" not in self._read_config(self._video_path):
+            self._video_path = self._config_path
+        self._video_original = deepcopy(self._read_config(self._video_path).get("video_generation", {}))
+        video = deepcopy(self._video_original) if isinstance(self._video_original, dict) else {}
+        if not video.get("base_url"):
+            video["base_url"] = self.comfyui_settings.server.text()
+        self.video_defaults = video
+        self.video_settings.set_configuration({"backend": "comfyui", "comfyui": video})
 
     def _share_comfy_address(self, address):
         # Until a separate video connection is explicitly saved, inherit the
@@ -707,6 +732,7 @@ class ModelsPage:
                                if key in {"size", "quality", "timeout", "backend", "comfyui"}} if isinstance(raw, dict) else {}
         self._original_image_defaults = deepcopy(self.image_defaults)
         self.comfyui_settings.set_configuration(self.image_defaults)
+        self._reload_video_settings()
         self._original_image_provider = self._image_provider
         self._original = list(self._draft)
         self._open_config_button.setText(self._config_action_text())

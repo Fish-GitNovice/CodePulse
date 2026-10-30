@@ -1,5 +1,6 @@
 """Project rows stay stable while opening and refreshing conversations."""
 from types import SimpleNamespace
+import time
 from time import monotonic
 
 import pytest
@@ -64,6 +65,127 @@ def test_session_status_dots_do_not_erase_title(qapp, mode, compact, pinned, run
         assert reference != blank
         assert render(pinned, running) == reference
         assert render(False, False) == reference
+    finally:
+        listing.close()
+        theme.set_theme(before)
+
+
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+def test_compact_row_fades_title_clear_of_timestamp(qapp, mode):
+    """长标题在小号时间左侧渐隐，墨迹不能压进时间文字里。"""
+    before = theme.current()
+    theme.set_theme(mode)
+    listing = QListWidget()
+    listing.setProperty('compactConversation', True)
+    title = '帮我写一个游戏，你是一名资深游戏策划，先出完整方案再动工，越详细越好'
+    item = QListWidgetItem(title, listing)
+    item.setData(navigation.TIP_ROLE, ('', time.time() - 7200, '空间', ''))
+    state = QStyle.StateFlag.State_None
+
+    def changed_pixels(before, after):
+        return {(x, y) for x in range(before.width()) for y in range(before.height())
+                if before.pixelColor(x, y) != after.pixelColor(x, y)}
+
+    try:
+        full, _ = _paint_row(listing, item, state, QRect(0, 0, 383, 30))
+        item.setText('')
+        stamp_only, _ = _paint_row(listing, item, state, QRect(0, 0, 383, 30))
+        item.setData(navigation.TIP_ROLE, ('', 0, '空间', ''))
+        blank, _ = _paint_row(listing, item, state, QRect(0, 0, 383, 30))
+
+        stamp_pixels = changed_pixels(blank, stamp_only)
+        assert stamp_pixels, '行尾应该画出了相对时间'
+        title_pixels = changed_pixels(stamp_only, full)
+        assert title_pixels, '行内应该画出了标题'
+        title_alpha = [full.pixelColor(x, y).alpha() for x, y in title_pixels]
+        assert any(0 < alpha < 100 for alpha in title_alpha), '渐隐尾部应该包含低透明度文字'
+        stamp_left = min(x for x, _ in stamp_pixels)
+        title_right = max(x for x, _ in title_pixels)
+        assert title_right < stamp_left, '标题墨迹压进了相对时间'
+        # 标题得真的长到触发渐隐、延伸到时间附近，用例才算覆盖到这条路径。
+        assert title_right >= stamp_left - 40
+    finally:
+        listing.close()
+        theme.set_theme(before)
+
+
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+def test_compact_hover_replaces_time_with_menu_without_shifting_title(qapp, mode):
+    before = theme.current()
+    theme.set_theme(mode)
+    listing = QListWidget()
+    listing.setProperty('compactConversation', True)
+    item = QListWidgetItem('', listing)
+    payload = ('', time.time() - 15 * 3600, '空间', '')
+    item.setData(navigation.TIP_ROLE, payload)
+    selected = QStyle.StateFlag.State_Selected
+    hovered = selected | QStyle.StateFlag.State_MouseOver
+    try:
+        time_only, _ = _paint_row(listing, item, selected)
+        menu_only, _ = _paint_row(listing, item, hovered)
+        item.setData(navigation.TIP_ROLE, ('', 0, '空间', ''))
+        without_time, _ = _paint_row(listing, item, hovered)
+        assert menu_only == without_time, '悬停时不应继续绘制时间'
+        assert menu_only != time_only, '悬停时应将时间替换为菜单'
+        assert _dark_pixels(menu_only, QRect(292, 8, 20, 14), 700) > 0
+
+        item.setData(navigation.TIP_ROLE, payload)
+        item.setText('长标题在悬停时应该保留原来的渐隐位置以及可见内容')
+        plain, _ = _paint_row(listing, item, selected)
+        hover, _ = _paint_row(listing, item, hovered)
+        assert plain.copy(QRect(0, 0, 250, 30)) == hover.copy(QRect(0, 0, 250, 30))
+    finally:
+        listing.close()
+        theme.set_theme(before)
+
+
+def _paint_row(listing, item, state, size=QRect(0, 0, 320, 30)):
+    delegate = navigation.ConversationDelegate(listing)
+    option = QStyleOptionViewItem()
+    option.widget = listing
+    option.rect = size
+    option.state = QStyle.StateFlag.State_Enabled | state
+    image = QImage(size.size(), QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    try:
+        delegate.paint(painter, option, listing.model().index(listing.row(item), 0))
+    finally:
+        painter.end()
+    return image, delegate
+
+
+def _dark_pixels(image, rect, threshold=520):
+    count = 0
+    for y in range(rect.top(), rect.bottom()):
+        for x in range(rect.left(), rect.right()):
+            color = image.pixelColor(x, y)
+            # 透明像素的 RGB 是 0,0,0，不能当成"深色文字"算进去。
+            if color.alpha() > 0 and sum(color.getRgb()[:3]) < threshold:
+                count += 1
+    return count
+
+
+def test_selected_row_uses_soft_grey_surface_bold_title_and_time(qapp):
+    """参考图：当前会话是中性浅灰圆角条 + 更粗的标题 + 行尾相对时间。"""
+    before = theme.current()
+    theme.set_theme('light')
+    listing = QListWidget()
+    listing.setProperty('compactConversation', True)
+    item = QListWidgetItem('协助实现待定需求', listing)
+    item.setData(navigation.TIP_ROLE, ('协助实现待定需求', time.time() - 420, '空间', ''))
+    try:
+        selected, delegate = _paint_row(listing, item, QStyle.StateFlag.State_Selected)
+        plain, _ = _paint_row(listing, item, QStyle.StateFlag.State_None)
+        # 行内缩进区没有文字，采到的就是底色；未选中行不铺底色。
+        assert selected.pixelColor(8, 15) == theme.token_color('session_selected')
+        assert plain.pixelColor(8, 15).alpha() == 0
+        # 行尾时间（"7分钟前"）落在右侧那一段。
+        assert _dark_pixels(selected, QRect(236, 6, 80, 18), 700) > 0
+        # 选中标题更重：offscreen 下字重会被解析成同一档，直接看字体对象。
+        assert delegate._title_strong_font.weight() > delegate._title_font.weight()
+        assert delegate._detail_font.pixelSize() < delegate._title_font.pixelSize()
+        assert delegate._detail_font.weight() <= delegate._title_font.weight()
     finally:
         listing.close()
         theme.set_theme(before)
@@ -232,10 +354,53 @@ def test_opening_project_conversation_keeps_its_list_and_buttons(client, qapp):
 
     assert navigation.project_lists[client.project] is listing
     assert client.project_buttons[client.project] is button
-    # 打开会话只是换页面，不替用户点亮任何一行：高亮只跟点击走。
-    assert listing.currentItem() is None and not listing.selectedItems()
     assert client.session_id == identity
+    # 打开会话也要让侧栏看得出"正在看哪条"——哪怕这次打开不是点击来的。
+    # 仍然只亮一处，且不能亮在不上屏的 `sessions_box` 上。
+    highlighted = [item for item in navigation.session_listings()
+                   if item is not None and item.currentItem() is not None]
+    assert len(highlighted) == 1 and highlighted[0] is not client.sessions_box
+    current = highlighted[0].currentItem()
+    assert current.isSelected() and current.data(Qt.ItemDataRole.UserRole) == identity
     assert identity in {listing.item(i).data(Qt.ItemDataRole.UserRole) for i in range(listing.count())}
+
+
+def test_opening_a_session_outside_the_sidebar_marks_its_row(client, qapp):
+    """`/resume`、启动恢复这类不经过点击的打开，侧栏也要亮出那条会话。"""
+    tree, recent = _seed_project_sessions(client)
+    navigation = client.sidebar_navigation
+    target = recent.item(3)
+    identity = target.data(Qt.ItemDataRole.UserRole)
+    project = client._session_project(target)
+
+    client.conversation_view._request_session_open(
+        project, identity, title=target.text(), from_sidebar=False, announce=False)
+    qapp.processEvents()
+
+    assert client.session_id == identity
+    highlighted = [listing for listing in navigation.session_listings()
+                   if listing is not None and listing.currentItem() is not None]
+    assert len(highlighted) == 1 and highlighted[0] is not client.sessions_box
+    assert highlighted[0].currentItem().data(Qt.ItemDataRole.UserRole) == identity
+    # 顺序可能因为这次访问而变，高亮要跟着行走。
+    listing = highlighted[0]
+    assert listing.currentItem() is listing.item(_row_of(listing, identity))
+
+
+def test_click_keeps_the_highlight_on_the_list_that_was_clicked(client, qapp):
+    """刷新（行会重排）之后，高亮仍留在用户点的那个列表里，不会跳去别处。"""
+    tree, recent = _seed_project_sessions(client)
+    navigation = client.sidebar_navigation
+    identity = _click_row(client, recent, 2)
+    qapp.processEvents()
+    for _ in range(2):
+        client._refresh_sessions()
+        qapp.processEvents()
+
+    assert recent.currentItem() is not None
+    assert recent.currentItem().data(Qt.ItemDataRole.UserRole) == identity
+    tree = navigation.project_lists[client.project]
+    assert tree.currentItem() is None and not tree.selectedItems()
 
 
 def test_repeated_refresh_keeps_rows_and_does_not_duplicate_click_signals(client, qapp):
@@ -485,6 +650,32 @@ def test_sidebar_scrollbar_only_paints_while_hovered_without_shifting_content(cl
     assert bar.isVisible()  # The reserved gutter prevents list reflow.
 
 
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+def test_sidebar_divider_remains_visible_beside_opaque_scroll_gutter(client, qapp, mode):
+    original = theme.current()
+    try:
+        client.apply_theme(mode)
+        client.resize(1200, 800)
+        qapp.processEvents()
+        sidebar = client.navigation_sidebar
+        scroll = client.navigation_scroll
+        bar = scroll.verticalScrollBar()
+        # Sample every physical pixel along the edge, including the opaque
+        # viewport and gutter, both before and after scrolling and hovering.
+        for position, hovered in ((0, False), (bar.maximum(), True), (0, False)):
+            bar.setValue(position)
+            sidebar._set_scrollbar_hover(hovered)
+            qapp.processEvents()
+            image = sidebar.grab().toImage()
+            edge = image.width() - 1
+            expected = theme.token_color('sidebar_border')
+            missing = [y for y in range(1, image.height() - 1)
+                       if image.pixelColor(edge, y) != expected]
+            assert not missing, f'{mode}: divider covered at physical rows {missing[:8]}'
+    finally:
+        client.apply_theme(original)
+
+
 def test_recent_heading_follows_space_contents_when_groups_toggle(client, qapp):
     client.resize(1200, 1100)
     client.projects_heading.setChecked(True)
@@ -499,8 +690,9 @@ def test_recent_heading_follows_space_contents_when_groups_toggle(client, qapp):
         qapp.processEvents()
         qapp.processEvents()
         tree = client.project_tree_scroll
+        clip = client.spaces_clip
         assert tree.height() == tree.widget().minimumHeight()
-        assert 0 <= client.recent_row.y() - (tree.y() + tree.height()) <= 8
+        assert 0 <= client.recent_row.y() - (clip.y() + clip.height()) <= 8
         return client.recent_row.y()
 
     collapsed_y = check_gap()
@@ -540,7 +732,8 @@ def test_expanding_recent_keeps_project_tree_and_heading_in_place(client, qapp, 
         assert recent.isVisible() and recent.count() == len(client._iter_recent_sessions())
         assert settings.geometry() == settings_geometry
         margins = settings.parentWidget().layout().contentsMargins()
-        assert settings.width() == client.navigation_sidebar.width() - margins.left() - margins.right()
+        # The footer fills its own container, inside the reserved divider.
+        assert settings.width() == settings.parentWidget().width() - margins.left() - margins.right()
         assert recent.height() == recent.maximumHeight()
         assert recent.verticalScrollBar().maximum() == 0
         client.navigation_scroll.ensureWidgetVisible(recent)
@@ -563,7 +756,7 @@ def test_sidebar_disclosures_animate_reverse_and_keep_rows_separate(client, qapp
     QTest.qWait(HeightDisclosure.DURATION + 40)
     nav = client.sidebar_navigation
     if section == 'spaces':
-        toggle, body, reveal = client.projects_heading, client.project_tree_scroll, client.spaces_reveal
+        toggle, body, reveal = client.projects_heading, client.spaces_clip, client.spaces_reveal
     elif section == 'recent':
         toggle, body, reveal = client.recent_heading, client.recent_box, client.recent_reveal
     else:
@@ -620,6 +813,36 @@ def test_sidebar_disclosures_animate_reverse_and_keep_rows_separate(client, qapp
     assert body.isHidden()
     if section in {'spaces', 'recent'}:
         assert toggle.chevron.angle == 0
+
+
+def test_spaces_disclosure_clips_without_resizing_the_project_tree(client, qapp):
+    """The section animates its clipping box, not the nested project scroll area.
+
+    Resizing ``ProjectTreeScroll`` on every tick made it recalculate its
+    viewport and the whole tree layout, which is what made「空间」feel heavier
+    than the flat「最近」list.
+    """
+    client.resize(1200, 900)
+    client.projects_heading.setChecked(True)
+    QTest.qWait(HeightDisclosure.DURATION + 40)
+    clip = client.spaces_clip
+    tree = client.project_tree_scroll
+    full = clip.extent
+    assert full > 0
+    assert clip.height() == full == tree.height()
+
+    client.projects_heading.setChecked(False)
+    client.spaces_reveal.animation.setCurrentTime(100)
+    qapp.processEvents()
+    assert client.spaces_reveal.animation.state() == client.spaces_reveal.animation.State.Running
+    assert 0 < clip.height() < full
+    # Only the clip moves; the nested scroll area keeps its full layout and the
+    # tree content is not re-measured per animation tick.
+    assert tree.height() == full
+    assert tree.widget().minimumHeight() == full
+
+    QTest.qWait(HeightDisclosure.DURATION + 40)
+    assert clip.isHidden()
 
 
 @pytest.mark.parametrize('default_workspace', [False, True])
@@ -735,15 +958,21 @@ def test_first_space_expansion_uses_prepared_conversation_rows(client, qapp, mon
     assert group.isHidden()
 
     def forbidden(*args, **kwargs):
-        pytest.fail('首次展开应使用预先准备的会话行，不能在点击时构造列表')
+        pytest.fail('开合应复用准备好的列表，不能重建、整理全部会话或解析项目路径')
 
     monkeypatch.setattr(client.sidebar_navigation, '_session_group', forbidden)
-    client.project_buttons[project].click()
-    QTest.qWait(HeightDisclosure.DURATION + 40)
-    assert group.isVisible() and listing.item(0) is item
-    client.project_buttons[project].click()
-    QTest.qWait(HeightDisclosure.DURATION + 40)
-    assert group.isHidden()
+    with monkeypatch.context() as click_patch:
+        click_patch.setattr(client.sidebar_navigation, '_projects_state', forbidden)
+        click_patch.setattr(client.project_registry, 'ordered_projects', forbidden)
+        client.project_buttons[project].click()
+        QTest.qWait(HeightDisclosure.DURATION + 40)
+        assert group.isVisible() and listing.item(0) is item
+        client.project_buttons[project].click()
+        QTest.qWait(HeightDisclosure.DURATION + 40)
+        assert group.isHidden()
+    # A routine refresh after disclosure must not invalidate the cached rows.
+    client.sidebar_navigation.refresh_projects()
+    assert client.sidebar_navigation.project_groups[project] is group
 
 
 @pytest.mark.parametrize('appearance', ['light', 'dark'])

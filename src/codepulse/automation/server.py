@@ -19,6 +19,7 @@ from filelock import FileLock, Timeout
 from sqlalchemy import URL
 
 from .browser import BrowserWorker
+from .errors import AutomationError
 from .paths import ensure_home
 from .runner import run_task
 from .specs import validate
@@ -268,6 +269,8 @@ def _serve_locked(home):
                 # also echo form values; expose a bounded, safe failure message.
                 message = str(exc) if isinstance(exc, ValueError) else f'{type(exc).__name__}：操作未确认成功。请读取最新页面/任务状态后处理；不要自动重放写操作。'
                 payload = {'ok': False, 'error': message[:2000]}
+                if isinstance(exc, AutomationError):
+                    payload['code'] = exc.code
             encoded = json.dumps(payload, ensure_ascii=False).encode('utf-8')
             self.send_response(200)
             self.send_header('Content-Type', 'application/json; charset=utf-8')

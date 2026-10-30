@@ -51,6 +51,36 @@ def test_unrelated_validation_does_not_clear_a_command():
     assert tracker.assessment()['status'] == 'partial'
 
 
+def test_corrected_command_retry_can_complete_after_relevant_verification(tmp_path):
+    tracker = CompletionTracker(tmp_path)
+    command = {'command': 'python visual_check.py'}
+    tracker.observe(ToolCallComplete('first', 'run', command),
+                    Result('UnicodeEncodeError: gbk cannot encode heart', True, 'nonzero_exit'), read_only=False)
+    assert tracker.assessment()['failed_operations'][0]['tool_id'] == 'first'
+    tracker.observe(ToolCallComplete('retry', 'run', {**command, 'env': {'PYTHONIOENCODING': 'utf-8'}}),
+                    Result('game checks passed'), read_only=False)
+    tracker.observe(ToolCallComplete('verify', 'verify_task', {}), Result(json.dumps({
+        'status': 'passed', 'checks': [{'kind': 'tool_result', 'passed': True, 'evidence': {'tool_id': 'retry'}}],
+    })), read_only=True)
+    report = tracker.assessment()
+    assert report['status'] == 'completed'
+    assert not report['failed_operations'] and not report['unverified_operations']
+
+
+def test_unrelated_success_never_hides_an_unresolved_command_failure(tmp_path):
+    tracker = CompletionTracker(tmp_path)
+    tracker.observe(ToolCallComplete('broken', 'run', {'command': 'python required_check.py'}),
+                    Result('AssertionError: required behavior failed', True, 'nonzero_exit'), read_only=False)
+    tracker.observe(ToolCallComplete('other', 'run', {'command': 'python unrelated_check.py'}),
+                    Result('passed'), read_only=True)
+    tracker.observe(ToolCallComplete('verify', 'verify_task', {}), Result(json.dumps({
+        'status': 'passed', 'checks': [{'kind': 'tool_result', 'passed': True, 'evidence': {'tool_id': 'other'}}],
+    })), read_only=True)
+    report = tracker.assessment()
+    assert report['status'] == 'partial'
+    assert [operation['tool_id'] for operation in report['failed_operations']] == ['broken']
+
+
 def test_unverified_delivery_does_not_clear_prior_mutations():
     tracker = CompletionTracker()
     tracker.observe(ToolCallComplete('cmd', 'run', {'command': 'generate report'}), Result('exit=0'), read_only=False)

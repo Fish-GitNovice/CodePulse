@@ -426,6 +426,7 @@ def test_evicted_tool_details_are_restored_through_real_sidebar_navigation(windo
     assert wait_for(lambda: window.session_id == "delta")
     activity = window.transcript.messages[-1].activity
     assert not activity.process_content.isHidden()
+    assert activity.activities_toggle.isChecked()
     assert activity.records["read-delta"].toggle.isChecked()
     assert "saved tool output" in activity.records["read-delta"].content.toPlainText()
     assert activity._history_expanded == (not fold_group)
@@ -493,6 +494,80 @@ def _save_process_history(window, *, answer='**最终答复。**'):
     return conversation
 
 
+def test_failure_visibility_and_uncertain_status_survive_cold_session_reload(window):
+    import json
+    from codepulse.llm import ToolUseBlock, ToolResultBlock
+    from codepulse.tool import Result
+    cases = [
+        ('run', {'command': 'pytest'}, 'nonzero_exit', 'uncertain', 'uncertain', '结果不确定'),
+        ('read', {'path': 'missing'}, 'file_not_found', '', 'notice', '未完成'),
+        ('browser', {'action': 'click'}, 'automation_error', 'uncertain', 'uncertain', '结果不确定'),
+        ('browser', {'action': 'close'}, 'automation_error', '', 'uncertain', '结果不确定'),
+        ('run', {'command': 'blocked'}, 'permission_denied', 'failed', 'failed', '执行失败'),
+        ('run', {'command': 'large output'}, 'nonzero_exit', '', 'uncertain', '结果不确定'),
+    ]
+    conversation = Conversation()
+    conversation.add_user('检查工具结果')
+    conversation.add_assistant('', tool_uses=[ToolUseBlock(str(i), name, args)
+                                              for i, (name, args, *_) in enumerate(cases)])
+    blocks = []
+    for i, (_, _, code, status, *_) in enumerate(cases):
+        content = json.dumps({'stdout': 'x' * (40_000 if i == 5 else 10), 'stderr': 'diagnostic', 'exit_code': 3})
+        blocks.append(ToolResultBlock(str(i), Result(content, True, code).to_content(), True,
+                                       execution_status=status))
+    conversation.add_tool_results(blocks)
+    conversation.add_assistant('检查完毕。')
+    save_session(str(window.project), 'failure-visibility', conversation)
+    window.conversation_view.session_cache.max_pages = 0
+    for _ in range(2):
+        open_chat(window, 'failure-visibility')
+        row = window.transcript.messages[-1]
+        assert row.activity._history_tool_names() == ['run', 'read', 'browser', 'browser', 'run', 'run']
+        row.activity.ensure_history_details()
+        for i, (_, _, code, _, state, title) in enumerate(cases):
+            record = row.activity.records[str(i)]
+            assert record.failed and record.state == state
+            assert record.quiet_failure == (state == 'notice')
+            assert not record.isHidden()
+            assert record.toggle.verb.startswith(title)
+            assert record.output == json.loads(blocks[i].content)['content']
+        assert row.activity.records['3'].execution_status == 'uncertain'
+        assert row.activity._history_tool_names() == ['run', 'read', 'browser', 'browser', 'run', 'run']
+        open_chat(window, 'beta')
+
+
+def test_recovered_failures_stay_hidden_after_restart_without_hiding_later_unresolved_turns(window):
+    from codepulse.llm import ToolUseBlock, ToolResultBlock
+    from codepulse.tool import Result
+    conversation = Conversation()
+    conversation.add_user('read file')
+    def failure(key):
+        conversation.add_assistant('', tool_uses=[ToolUseBlock(key, 'read', {'path': 'a.txt'})])
+        conversation.add_tool_results([ToolResultBlock(key, Result('missing', True, 'file_not_found').to_content(),
+                                                       True, execution_status='failed')])
+    failure('first-failure')
+    conversation.add_assistant('', tool_uses=[ToolUseBlock('retry', 'read', {'path': 'a.txt'})])
+    conversation.add_tool_result('retry', 'content')
+    conversation.add_assistant('read succeeded')
+    conversation.add_user('read file again')
+    failure('later-failure')
+    conversation.add_assistant('file unavailable')
+    save_session(str(window.project), 'recovered-failures', conversation)
+    window.conversation_view.session_cache.max_pages = 0
+    for _ in range(2):
+        open_chat(window, 'recovered-failures')
+        rows = [row for row in window.transcript.messages if row.role == 'assistant']
+        assert len(rows) == 2
+        assert rows[0].activity._history_tool_names() == ['read']
+        assert rows[1].activity._history_tool_names() == ['read']
+        for row in rows:
+            row.activity.ensure_history_details()
+        assert rows[0].activity.records['first-failure'].isHidden()
+        assert not rows[0].activity.records['retry'].isHidden()
+        assert not rows[1].activity.records['later-failure'].isHidden()
+        open_chat(window, 'beta')
+
+
 @pytest.mark.parametrize('retain_page', [True, False])
 def test_activity_style_matches_live_across_chats_reload_and_theme(window, qapp, monkeypatch, retain_page):
     """Archived, lazy, and cached rows must use the live disclosure renderer."""
@@ -509,6 +584,7 @@ def test_activity_style_matches_live_across_chats_reload_and_theme(window, qapp,
         ('find', {'pattern': 'src/**/*.py'}),
         ('run', {'command': 'python --version'}),
         ('edit', {'path': 'src/main.py', 'old_string': 'before', 'new_string': 'after\nmore'}),
+        ('write', {'path': 'src/__harness.js', 'content': 'first\nsecond'}),
     ]
     conversation = Conversation()
     conversation.add_user('检查并修改项目')
@@ -541,7 +617,7 @@ def test_activity_style_matches_live_across_chats_reload_and_theme(window, qapp,
         title = record.toggle
         return (title.verb, title.arguments, title.verb_font.toString(),
                 title.argument_font.toString(), title.font().toString(),
-                record.stats.text(), record.stats.isHidden())
+                record.stats.text(), record.stats.isHidden(), title.file_path)
 
     pages = {}
     try:
@@ -571,7 +647,7 @@ def test_activity_style_matches_live_across_chats_reload_and_theme(window, qapp,
                 QApplication.sendEvent(title, QEvent(QEvent.Type.Leave))
                 drawn.clear()
                 title.grab()
-                assert drawn == []
+                assert drawn == (['right'] if title.property('persistentDisclosure') else [])
                 point = QPoint(12, title.height() // 2)
                 for expanded, direction in [(False, 'right'), (True, 'down')]:
                     title.setChecked(expanded)
@@ -637,12 +713,119 @@ def test_opening_historical_process_materializes_exact_order_and_preserves_answe
     record.toggle.setChecked(True)
     assert '完整文件内容' in record.content.toPlainText()
     assert activity.records['cold-search'].failed
+    assert '执行失败 · 搜索 · 命中 note.txt:1' in activity.records['cold-search'].toggle.text()
     first.toggle.setChecked(True)
     assert first.browser.toPlainText() == '先检查目录。'
     materialized = tuple(widgets)
     activity.activities_toggle.click()
     activity.activities_toggle.click()
     assert tuple(activity.tools.itemAt(i).widget() for i in range(activity.tools.count())) == materialized
+    # Eviction rebuilds the page from saved conversation results, as on reopening.
+    window.conversation_view.session_cache.max_pages = 0
+    open_chat(window, 'beta')
+    open_chat(window, 'cold-process')
+    restored = window.transcript.messages[-1].activity
+    restored.ensure_history_details()
+    assert '命中 note.txt:1' in restored.records['cold-search'].toggle.text()
+    assert not restored.records['cold-search'].toggle.isChecked()
+
+
+@pytest.mark.parametrize('failed', [False, True])
+@pytest.mark.parametrize('with_reasoning', [False, True])
+def test_first_mouse_click_after_restart_opens_historical_activities(window, qapp, failed, with_reasoning):
+    from PySide6.QtCore import QPoint
+    from codepulse.llm import ToolUseBlock
+    conversation = _save_process_history(window)
+    final = conversation.history.pop()
+    for index in range(30):
+        conversation.add_assistant('', tool_uses=[ToolUseBlock(f'extra-{index}', 'read', {'path': 'note.txt'})])
+        conversation.add_tool_result(f'extra-{index}', 'file contents')
+    conversation.history.append(final)
+    if not with_reasoning:
+        for message in conversation.history[1:-1]:
+            if message.role == 'assistant':
+                message.content = ''
+                message.thinking_blocks = []
+    if failed:
+        from codepulse.agent import ERROR_NOTICE
+        conversation.history[-1].turn_status = 'failed'
+        conversation.history[-1].turn_error = '网络连接失败'
+        conversation.history[-1].content = ERROR_NOTICE
+    save_session(str(window.project), 'cold-process', conversation, title='cold-process')
+    reopened = desktop_glass.SilverDesktopApp(window.project)
+    reopened.user_config_path = window.user_config_path
+    reopened.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    reopened.resize(1200, 900)
+    reopened.show()
+    qapp.processEvents()
+    try:
+        open_chat(reopened, 'cold-process')
+        row = reopened.transcript.messages[-1]
+        activity = row.activity
+        assert activity._deferred_stream is row.stream
+        QTest.mouseClick(activity.summary_toggle, Qt.MouseButton.LeftButton, pos=QPoint(20, 12))
+        qapp.processEvents()
+        assert activity.isVisible() and activity.activities_toggle.isVisible()
+        reopened.transcript.follow_bottom = True
+        before_y = activity.activities_toggle.mapTo(reopened.transcript.viewport(), QPoint()).y()
+        QTest.mouseClick(activity.activities_toggle, Qt.MouseButton.LeftButton, pos=QPoint(20, 14))
+        assert activity.activities_toggle.isChecked() and activity.process_content.isVisible()
+        assert activity.process_content.height() >= activity.process_content.minimumSizeHint().height() > 0
+        qapp.processEvents()
+        assert activity.activities_toggle.isChecked()
+        assert activity.isVisible() and activity.process_content.isVisible()
+        assert activity._deferred_stream is None
+        assert activity._records['cold-read'].isVisible()
+        assert activity.process_content.height() >= activity.process_content.minimumSizeHint().height() > 0
+        first_record = activity._records['cold-read']
+        assert activity.process_content.rect().contains(first_record.mapTo(activity.process_content, QPoint(0, 0)))
+        assert abs(activity.activities_toggle.mapTo(reopened.transcript.viewport(), QPoint()).y() - before_y) <= 1
+        assert not reopened.transcript.follow_bottom
+        read = activity._records['cold-read']
+        reopened.transcript.follow_bottom = True
+        before_y = read.toggle.mapTo(reopened.transcript.viewport(), QPoint()).y()
+        QTest.mouseClick(read.toggle, Qt.MouseButton.LeftButton, pos=QPoint(20, 12))
+        qapp.processEvents()
+        assert read.details.isVisible()
+        assert abs(read.toggle.mapTo(reopened.transcript.viewport(), QPoint()).y() - before_y) <= 1
+        assert not reopened.transcript.follow_bottom
+        QTest.mouseClick(activity.activities_toggle, Qt.MouseButton.LeftButton, pos=QPoint(20, 14))
+        qapp.processEvents()
+        assert not activity.activities_toggle.isChecked() and activity.process_content.isHidden()
+    finally:
+        reopened.close()
+        reopened.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qapp.processEvents()
+
+
+def test_first_history_expansion_keeps_details_during_reentrant_layout_queries(window, monkeypatch):
+    _save_process_history(window)
+    open_chat(window, 'cold-process')
+    row = window.transcript.messages[-1]
+    activity = row.activity
+    activity.summary_toggle.click()
+    before = row.body.toPlainText(), activity.elapsed
+    original = row.stream.flush
+    calls = []
+
+    def replay():
+        calls.append(True)
+        # Widget/document changes synchronously query summaries and copyability
+        # before the first deferred tool/reasoning widget has been constructed.
+        assert activity.has_details()
+        activity._refresh_summary()
+        assert not activity.isHidden()
+        assert activity._history_tool_names() == ['read', 'search']
+        assert activity.records == {}  # A query must not recursively replay.
+        original()
+
+    monkeypatch.setattr(row.stream, 'flush', replay)
+    activity.activities_toggle.setChecked(True)
+    assert len(calls) == 1
+    assert activity.activities_toggle.isChecked() and activity.process_content.isVisible()
+    assert activity.process_content.height() >= activity.process_content.minimumSizeHint().height() > 0
+    assert (row.body.toPlainText(), activity.elapsed) == before
 
 
 def test_copying_and_expanding_long_answer_keeps_deferred_process_available(window):
@@ -852,3 +1035,38 @@ def test_old_cached_hook_tuple_is_reloaded_as_an_engine(window, monkeypatch):
     assert window.hook_engine is repaired and window.context_runtime.hook_engine is repaired
     result = asyncio.run(window.hook_engine.dispatch(Event.PRE_TOOL_USE, {'tool_name': 'get_weather'}))
     assert not result.blocked
+
+
+@pytest.mark.parametrize('failed', [False, True])
+@pytest.mark.parametrize('name,arguments', [
+    ('browser', {'action': 'close'}),
+    ('open_preview', {'url': 'http://localhost:8765/plane-war.html'}),
+    ('deliver', {'path': 'plane-war.html'}),
+])
+def test_browser_cleanup_visibility_survives_lazy_history_and_theme(window, failed, name, arguments):
+    from codepulse.llm import ToolUseBlock
+
+    conversation = Conversation()
+    conversation.add_user('检查完成后关闭浏览器')
+    conversation.add_assistant('', tool_uses=[ToolUseBlock('cleanup', name, arguments)])
+    conversation.add_tool_result('cleanup', '浏览器关闭失败' if failed else '{"status":"ok","closed":true}',
+                                 is_error=failed)
+    conversation.add_assistant('检查结束。')
+    save_session(str(window.project), 'cleanup-history', conversation, title='cleanup-history')
+    open_chat(window, 'cleanup-history')
+    row = window.transcript.messages[-1]
+    activity = row.activity
+    assert activity._deferred_stream is row.stream
+    assert activity.has_details() == failed
+    assert (name in activity._history_tool_names()) == failed
+    activity.ensure_history_details()
+    record = activity.records['cleanup']
+    assert record.isHidden() == (not failed)
+    for mode in (theme.DARK, theme.LIGHT):
+        window.apply_theme(mode)
+        QApplication.processEvents()
+        assert record.isHidden() == (not failed)
+        assert activity.has_details() == failed
+    open_chat(window, 'beta')
+    open_chat(window, 'cleanup-history')
+    assert activity.records['cleanup'].isHidden() == (not failed)

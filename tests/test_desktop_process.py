@@ -259,7 +259,7 @@ def test_search_process_preserves_query_and_source_count_through_canonical_strea
                      {'provider': 'Bing Web', 'query': args['query'], 'status': 'matched'}]}, ensure_ascii=False)
     feed(window, ToolEvent('web-test', 'web_search', args, Phase.END, Result(payload)))
     assert record.kind.text() == '1 个来源'
-    assert '网页搜索' in record.toggle.text()
+    assert '已搜索网页' in record.toggle.text()
     assert '玉林' in record.toggle.accessibleName()
     record.toggle.click()
     assert record.details.isVisible()
@@ -345,7 +345,7 @@ def test_edit_row_shows_added_and_removed_lines(window):
     assert (record.added, record.removed) == (2, 1)
     record.toggle.click()
     assert "+2" in record.stats.text() and "-1" in record.stats.text()
-    assert "edit" in record.toggle.text()
+    assert "已编辑" in record.toggle.text()
 
 
 def test_write_row_counts_added_lines(window):

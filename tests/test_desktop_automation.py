@@ -418,6 +418,7 @@ def test_form_advanced_options_are_saved_with_selected_model(task_workspace):
     form.name.setText('每日报告')
     form.prompt.setPlainText('生成报告并保存')
     form.model.setCurrentIndex(1)
+    assert [form.effort.itemText(index) for index in range(form.effort.count())] == ['Default', 'Low', 'High', 'Max']
     form.permission.setCurrentIndex(form.permission.findData('acceptEdits'))
     form.effort.setCurrentIndex(form.effort.findData('high'))
     form.expiry.setCurrentIndex(form.expiry.findData('until'))

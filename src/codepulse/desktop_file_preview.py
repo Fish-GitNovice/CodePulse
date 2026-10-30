@@ -4,7 +4,7 @@ from pathlib import PurePosixPath
 
 from PySide6.QtCore import QRect, Qt, Signal
 from PySide6.QtGui import QPainter, QSyntaxHighlighter, QTextCharFormat
-from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QVBoxLayout, QWidget
 
 from . import desktop_theme as theme
 from . import desktop_typography as typography
@@ -102,8 +102,9 @@ class LineNumbers(QWidget):
 
 
 class NumberedCode(QPlainTextEdit):
-    def __init__(self, parent):
+    def __init__(self, parent, *, max_height=420):
         super().__init__(parent)
+        self.max_height = max_height
         self.line_numbers = []
         self.gutter = LineNumbers(self)
         self.setObjectName('fileSnapshotCode')
@@ -129,7 +130,7 @@ class NumberedCode(QPlainTextEdit):
         self.gutter_width = max(48, self.fontMetrics().horizontalAdvance('9') * digits + 22)
         self.setViewportMargins(self.gutter_width, 0, 0, 0)
         self.setTabStopDistance(self.fontMetrics().horizontalAdvance(' ') * 4)
-        height = min(420, max(self.fontMetrics().lineSpacing() + 12, len(self.line_numbers) * self.fontMetrics().lineSpacing() + 12))
+        height = min(self.max_height, max(self.fontMetrics().lineSpacing() + 12, len(self.line_numbers) * self.fontMetrics().lineSpacing() + 12))
         self.setFixedHeight(height + self.horizontalScrollBar().sizeHint().height())
         self.gutter.setGeometry(0, 0, self.gutter_width, self.viewport().height())
         self.gutter.update()
@@ -142,18 +143,16 @@ class NumberedCode(QPlainTextEdit):
 
 class FileReadPreview(QFrame):
     changed = Signal()
-    EDGE_LINES = 4
 
     def __init__(self, arguments, output, parent=None):
         super().__init__(parent)
         from .desktop_chat import MessageAction
         self.setObjectName('fileReadPreview')
         self.rows, self.truncated = snapshot_lines(output, arguments)
-        self.expanded = False
         self.path = str(arguments.get('path') or arguments.get('file_path') or '文件')
         suffix = PurePosixPath(self.path.replace('\\', '/')).suffix.lstrip('.').lower() or 'text'
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setContentsMargins(8, 6, 4, 8)
         layout.setSpacing(10)
         header = QHBoxLayout()
         header.setSpacing(14)
@@ -175,17 +174,13 @@ class FileReadPreview(QFrame):
         self.copy_button.clicked.connect(self.copy_source)
         header.addWidget(self.copy_button)
         layout.addLayout(header)
-        self.code = NumberedCode(self)
+        # Match the other inline file/text previews, with the workbench's
+        # shared overlay bars instead of native arrows and a reserved bottom row.
+        from .desktop_scrollbars import install_reveal_scrollbars
+        self.code = NumberedCode(self, max_height=280)
+        install_reveal_scrollbars(self.code)
         self.code.setFont(text_font(typography.BODY_SIZE, mono=True))
         layout.addWidget(self.code)
-        self.expand_button = QPushButton(self)
-        self.expand_button.setFont(text_font(typography.BODY_SIZE, mono=True))
-        self.expand_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        theme.style_widget(self.expand_button, 'QPushButton { background:transparent; border:0; color:@muted; text-align:left; padding:2px 0; '
-                           f'font-family:{typography.font_css(mono=True)}; font-size:{typography.BODY_SIZE}px; font-weight:400; }} '
-                           'QPushButton:hover { color:@ink; }')
-        self.expand_button.clicked.connect(self.toggle_expanded)
-        layout.addWidget(self.expand_button)
         if self.truncated:
             note = QLabel('工具只返回了部分文件内容。')
             note.setFont(text_font(typography.BODY_SIZE, mono=True))
@@ -193,22 +188,7 @@ class FileReadPreview(QFrame):
                                f'font-family:{typography.font_css(mono=True)}; font-size:{typography.BODY_SIZE}px; font-weight:400;')
             layout.addWidget(note)
         self.apply_theme()
-        self.render_rows()
-
-    def render_rows(self):
-        rows = self.rows
-        folded = len(rows) > self.EDGE_LINES * 2 + 2
-        if folded and not self.expanded:
-            count = len(rows) - self.EDGE_LINES * 2
-            rows = rows[:self.EDGE_LINES] + [(None, f'… 其余 {count} 行')] + rows[-self.EDGE_LINES:]
-        self.code.set_rows(rows or [(None, '（空文件）')])
-        self.expand_button.setVisible(folded)
-        self.expand_button.setText('收起中间行' if self.expanded else f'展开全部 {len(self.rows)} 行')
-
-    def toggle_expanded(self):
-        self.expanded = not self.expanded
-        self.render_rows()
-        self.changed.emit()
+        self.code.set_rows(self.rows or [(None, '（空文件）')])
 
     def copy_source(self):
         QApplication.clipboard().setText('\n'.join(text for _, text in self.rows))
@@ -219,8 +199,10 @@ class FileReadPreview(QFrame):
         self.changed.emit()
 
     def apply_theme(self):
-        theme.style_widget(self, 'QFrame#fileReadPreview { background:@sheet_alt; border:0; border-radius:12px; }')
+        theme.style_widget(self, 'QFrame#fileReadPreview { background:@shell_bg; border:0; border-radius:12px; }')
         theme.style_widget(self.code, 'QPlainTextEdit { background:transparent; border:0; color:@code_ink; '
                            f'font-family:{typography.font_css(mono=True)}; font-size:{typography.BODY_SIZE}px; font-weight:400; }}')
         self.code.highlighter.rehighlight()
         self.code.gutter.update()
+        from .desktop_tool_style import apply_tool_detail_style
+        apply_tool_detail_style(self)

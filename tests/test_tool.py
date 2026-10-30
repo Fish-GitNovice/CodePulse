@@ -18,7 +18,7 @@ def run(registry, name, args, timeout=30):
 
 def test_registry_definitions_and_enable_disable(tmp_path):
     registry = new_default_registry(tmp_path)
-    assert [d['name'] for d in registry.definitions()] == ['read', 'read_image', 'read_document_image', 'validate_file', 'write', 'edit', 'deliver', 'verify_task', 'task_executions', 'continue_task', 'generate_image', 'generate_video', 'run', 'find', 'search', 'ask_user', 'web_search', 'web_fetch', 'get_weather', 'browser', 'browser_snapshot', 'schedule', 'schedule_list']
+    assert [d['name'] for d in registry.definitions()] == ['read', 'read_image', 'read_document_image', 'validate_file', 'write', 'edit', 'deliver', 'start_preview', 'verify_task', 'task_executions', 'continue_task', 'generate_image', 'generate_video', 'run', 'find', 'search', 'ask_user', 'web_search', 'web_fetch', 'get_weather', 'browser', 'browser_snapshot', 'schedule', 'schedule_list']
     definitions = registry.definitions()
     definitions[0]['input_schema']['properties'].clear()
     assert registry.definitions()[0]['input_schema']['properties']
@@ -26,9 +26,9 @@ def test_registry_definitions_and_enable_disable(tmp_path):
         registry.register(registry.get('read'))
     registry.disable('read')
     assert run(registry, 'read', {'path': 'a'}).code == 'unknown_tool'
-    assert len(registry.definitions()) == 22
-    registry.enable('read')
     assert len(registry.definitions()) == 23
+    registry.enable('read')
+    assert len(registry.definitions()) == 24
     assert registry.get('write').requires_permission
 
 
@@ -86,13 +86,14 @@ def test_read_limits_binary_missing_and_directory(tmp_path):
     assert run(registry, 'read', {'path': '.'}).is_error
 
 
-def test_read_defaults_to_a_small_page_but_allows_explicit_larger_ranges(tmp_path):
+def test_read_defaults_to_one_full_page_but_allows_explicit_larger_ranges(tmp_path):
+    """默认一页 800 行：多数文件一次读完，不必为同一文件连发三次读取。"""
     path = tmp_path / 'source.py'
     path.write_text(''.join(f'line_{i}\n' for i in range(1, 2101)), encoding='utf-8')
     registry = new_default_registry(tmp_path)
     result = run(registry, 'read', {'path': path.name})
-    assert '   200\tline_200' in result.content and '\tline_201\n' not in result.content
-    assert 'offset=201，limit=200' in result.content
+    assert '   800\tline_800' in result.content and '\tline_801\n' not in result.content
+    assert 'offset=801，limit=800' in result.content
     assert result.file_snapshot is None
     result = run(registry, 'read', {'path': path.name, 'offset': 601, 'limit': 1500})
     assert '   601\tline_601' in result.content and '  2100\tline_2100' in result.content

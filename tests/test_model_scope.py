@@ -5,6 +5,7 @@
 模型列表里只放模型本身，不再展示这份清单来自哪个文件。
 """
 import pytest
+import yaml
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
@@ -151,6 +152,43 @@ def test_workspace_scope_lists_only_this_workspace_models(client):
     assert [client.provider_menu.items[index][0] for index in range(2)] == ["local-model-a", "local-model-b"]
 
 
+def test_a_workspace_with_its_own_catalogue_never_borrows_another(app, tmp_path):
+    """别处选过的模型不能把本工作区的清单顶掉——用户报的"模型老是换套"。"""
+    project = tmp_path / "proj"
+    (project / ".codepulse").mkdir(parents=True)
+    project_config_path(project).write_text(WORKSPACE_CONFIG, encoding="utf-8")
+    other = tmp_path / "other"
+    (other / ".codepulse").mkdir(parents=True)
+    project_config_path(other).write_text(GLOBAL_CONFIG, encoding="utf-8")
+
+    def open_window(path):
+        window = desktop_glass.SilverDesktopApp(path)
+        window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        window.show()
+        settle(window)
+        return window
+
+    first = open_window(other)
+    try:
+        first.provider_menu.setCurrentIndex(2)  # 记下 other 的模型与来源
+        assert first.preferences.provider_source == str(project_config_path(other))
+    finally:
+        first.close()
+        first.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+    second = open_window(project)
+    try:
+        assert [item.model for item in second.providers] == ["local-model-a", "local-model-b"]
+        assert second._model_config_path() == project_config_path(project)
+    finally:
+        second.close()
+        second.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
 def test_switching_to_global_reads_the_shared_file(client, tmp_path):
     shared = tmp_path / "global.yaml"
     shared.write_text(GLOBAL_CONFIG, encoding="utf-8")
@@ -175,6 +213,42 @@ def test_switching_to_global_seeds_the_shared_file_when_missing(client, tmp_path
     assert shared.is_file()
     assert [item.model for item in load(shared).providers] == ["local-model-a", "local-model-b"]
     assert client.provider_menu.count() == 2
+
+
+def test_switching_to_global_merges_every_workspace_catalogue(client, tmp_path):
+    """「统一」不是复制手上这一份：别的工作区用过的模型也得在里面。
+
+    用户的口径是"模型是对整体来说的"——切过去只看到当前工作区那一两个，
+    别处的模型就等于被藏了。
+    """
+    other = tmp_path / "other"
+    (other / ".codepulse").mkdir(parents=True)
+    project_config_path(other).write_text(GLOBAL_CONFIG, encoding="utf-8")
+    client.project_registry.add(other)
+    shared = tmp_path / "global.yaml"
+    client.user_config_path = shared
+
+    assert client.set_model_scope(model_scope.GLOBAL) is True
+
+    assert [item.model for item in load(shared).providers] == [
+        "local-model-a", "local-model-b", "global-one", "global-two", "global-three"]
+    assert client.provider_menu.count() == 5
+
+
+def test_switching_to_global_keeps_image_generation_settings(client, tmp_path):
+    """图片/视频生成不在 providers 段：整份复制过去，别被播种抹掉。"""
+    path = project_config_path(tmp_path)
+    path.write_text(WORKSPACE_CONFIG + "image_generation:\n  backend: comfyui\n  profile: comfy_best\n",
+                    encoding="utf-8")
+    client._load_project_context()
+    shared = tmp_path / "global.yaml"
+    client.user_config_path = shared
+
+    assert client.set_model_scope(model_scope.GLOBAL) is True
+
+    written = yaml.safe_load(shared.read_text(encoding="utf-8"))
+    assert written["image_generation"]["profile"] == "comfy_best"
+    assert [item["model"] for item in written["providers"]] == ["local-model-a", "local-model-b"]
 
 
 def test_switching_back_restores_the_workspace_catalogue(client, tmp_path):

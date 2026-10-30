@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from pathlib import Path
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, QTimer
-from PySide6.QtGui import QCursor, QColor, QFontMetrics, QFontMetricsF, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
+from PySide6.QtGui import QBrush, QCursor, QColor, QFontMetrics, QFontMetricsF, QIcon, QKeySequence, QLinearGradient, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidgetItem, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget, QTabBar, QFrame, QLayout
 
 from . import desktop_theme as theme, desktop_typography as typography
@@ -51,9 +51,12 @@ class ConversationDelegate(QStyledItemDelegate):
     def _prepare_fonts(self, compact):
         key = (compact, typography.ui_scale(), typography.FONT_STACK)
         if key != self._font_key:
-            self._title_font = ui_font(13 if compact else 14, 500, tracking=0)
-            self._detail_font = ui_font(12)
+            self._title_font = ui_font(13 if compact else 14, 400 if compact else 500, tracking=0)
+            # 当前这条用更重的字重：参考图里选中的标题明显比其余行粗。
+            self._title_strong_font = ui_font(13 if compact else 14, 700, tracking=0)
+            self._detail_font = ui_font(10 if compact else 12, 400 if compact else 500, tracking=0)
             self._title_metrics = QFontMetricsF(self._title_font)
+            self._title_strong_metrics = QFontMetricsF(self._title_strong_font)
             self._detail_metrics = QFontMetricsF(self._detail_font)
             self._font_key = key
 
@@ -78,23 +81,37 @@ class ConversationDelegate(QStyledItemDelegate):
         running = bool(index.data(RUNNING_ROLE))
         if selected:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(theme.token_color("selected"))
+            painter.setBrush(theme.token_color("session_selected"))
             painter.drawRoundedRect(area, 12, 12)
         elif hovered:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(theme.token_color("hover"))
+            painter.setBrush(theme.token_color("session_selected" if compact else "hover"))
             painter.drawRoundedRect(area, 12, 12)
 
-        ink = theme.token_color("ink" if selected else "ink_soft")
+        ink = theme.token_color("ink" if compact or selected else "ink_soft")
         if selected:
             ink = theme.token_color("ink")
-        painter.setFont(self._title_font)
+        title_font = self._title_strong_font if selected else self._title_font
+        title_metrics = self._title_strong_metrics if selected else self._title_metrics
+        painter.setFont(title_font)
         painter.setPen(ink)
         # Indent the title, while keeping the task's rounded surface as wide as
         # its project row. Indenting the whole list cuts off its left side.
         left = area.left() + (32 if compact else 12)
-        show_menu = hovered or selected
-        reserve = 36 if compact or show_menu else 12
+        # 三点操作入口只跟悬停走：参考图里选中的行右侧只有时间，没有菜单点。
+        show_menu = hovered
+        # 右侧相对时间：参考图把"7分钟前"贴在行尾，标题再长也只在它左边省略。
+        payload = index.data(TIP_ROLE)
+        updated = payload[1] if payload else 0
+        stamp = time_ago(updated).replace(" ", "") if updated else ""
+        if compact and stamp:
+            stamp_width = self._detail_metrics.horizontalAdvance(stamp)
+            # 时间和菜单共用右侧区域，切换时保持标题宽度不变。
+            stamp_right = area.right() - 6
+            # 小号时间完整显示；标题在它左侧渐隐，保留一段呼吸空间。
+            reserve = round(area.right() - stamp_right + stamp_width) + typography.ui_px(8)
+        else:
+            reserve = 36 if compact or show_menu else 12
         if running:
             # 运行中的会话行左侧一枚琥珀点（与顶栏状态线同语义的暖色）。
             # 置顶点也是蓝点，运行时让位——先知道它在跑，比知道它被置顶要紧。
@@ -107,25 +124,45 @@ class ConversationDelegate(QStyledItemDelegate):
             painter.drawEllipse(QPointF(area.left() + 5.5, area.center().y()), 2.0, 2.0)
         # Status dots disable the outline; restore the text pen before the title.
         painter.setPen(ink)
-        title = self._title_metrics.elidedText(index.data() or "", Qt.TextElideMode.ElideRight,
-                                               max(1, round(area.width() - (left - area.left()) - reserve)))
+        title_width = max(0, area.width() - (left - area.left()) - reserve)
+        title = index.data() or ""
         top = area.top() + (1 if compact else typography.ui_px(4))
-        painter.drawText(QRectF(left, top, area.width() - (left - area.left()) - reserve, area.height() if compact else typography.ui_px(23)),
-                         Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, title)
-        payload = index.data(TIP_ROLE)
+        title_rect = QRectF(left, top, title_width, area.height() if compact else typography.ui_px(23))
+        painter.save()
+        painter.setClipRect(title_rect, Qt.ClipOperation.IntersectClip)
+        if compact and title_metrics.horizontalAdvance(title) > title_width:
+            # Fade the glyphs themselves, so selected rows and wallpaper keep
+            # their actual background rather than receiving an opaque overlay.
+            fade = QLinearGradient(max(left, title_rect.right() - typography.ui_px(24)), 0,
+                                   title_rect.right(), 0)
+            fade.setColorAt(0, ink)
+            transparent = QColor(ink)
+            transparent.setAlpha(0)
+            fade.setColorAt(1, transparent)
+            painter.setPen(QPen(QBrush(fade), 1))
+        elif not compact:
+            title = title_metrics.elidedText(title, Qt.TextElideMode.ElideRight, round(title_width))
+        painter.drawText(title_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
+                         | Qt.TextFlag.TextSingleLine, title)
+        painter.restore()
+        if compact and stamp and not show_menu:
+            painter.setFont(self._detail_font)
+            painter.setPen(theme.token_color("session_meta"))
+            painter.drawText(QRectF(stamp_right - stamp_width, area.top(), stamp_width, area.height()),
+                             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, stamp)
         if payload and not compact:
-            _, updated, project = payload
+            updated_at, project = payload[1], payload[2]
             painter.setFont(self._detail_font)
             painter.setPen(theme.token_color("muted"))
             detail = self._detail_metrics.elidedText(
-                f"{project}  ·  {time_ago(updated) if updated else '刚刚'}", Qt.TextElideMode.ElideRight,
+                f"{project}  ·  {time_ago(updated_at) if updated_at else '刚刚'}", Qt.TextElideMode.ElideRight,
                 max(1, round(area.width() - 25)))
             painter.drawText(QRectF(left, area.top()+typography.ui_px(28), area.width()-25, typography.ui_px(19)), Qt.AlignmentFlag.AlignVCenter, detail)
         if show_menu:
             # Paint real dots at the display's DPR. The font's ellipsis glyph
             # can be almost invisible at the sidebar's compact text size.
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(theme.token_color("ink_soft"))
+            painter.setBrush(theme.token_color("session_meta" if compact else "ink_soft"))
             center = QPointF(area.right()-17, area.center().y())
             for offset in (-4.5, 0, 4.5):
                 painter.drawEllipse(center + QPointF(offset, 0), 1.25, 1.25)
@@ -149,6 +186,8 @@ class SidebarNavigation:
         self._project_refresh_timer.setInterval(32)
         self._project_refresh_timer.timeout.connect(self._flush_project_refresh)
         self._visible_sessions = 0
+        # 用户最后点过的那个列表：高亮只留在一处，程序性打开会话时也先回到它。
+        self._selection_owner = None
         self._hover_key = None
         self._hover_target = None
         self._hover_hide_timer = QTimer(w)
@@ -167,6 +206,7 @@ class SidebarNavigation:
         self.project_shortcut = QShortcut(QKeySequence("Ctrl+Alt+Shift+O"), w, activated=self.select_project_menu)
         self.apply()
         self.refresh(w._iter_recent_sessions())
+        self.mark_active_session()
 
     @staticmethod
     def utility(text, callback, tooltip, height=30):
@@ -251,7 +291,12 @@ class SidebarNavigation:
         listing.verticalScrollBar().valueChanged.connect(self._hide_session_card)
         # 选中只跟用户的点击走：点了这一行，别处列表里的旧高亮就收掉。
         listing.itemClicked.connect(
-            lambda _item, source=listing: self.clear_session_selections(keep=source))
+            lambda _item, source=listing: self._activate_listing(source))
+
+    def _activate_listing(self, source) -> None:
+        """记下用户点的是哪个列表，并把别处的旧高亮收掉。"""
+        self._selection_owner = source
+        self.clear_session_selections(keep=source)
 
     def session_listings(self):
         """侧栏里所有会话列表：遗留列表、「最近」区、每个展开空间的子列表。"""
@@ -270,6 +315,91 @@ class SidebarNavigation:
             with QSignalBlocker(listing):
                 listing.clearSelection()
                 listing.setCurrentRow(-1)
+
+    @staticmethod
+    def _session_row(listing, project, session_id):
+        """列表里（空间, 会话）对应的那一行；没有就返回 None。"""
+        if listing is None or not session_id:
+            return None
+        for row in range(listing.count()):
+            item = listing.item(row)
+            if item.data(Qt.ItemDataRole.UserRole) != session_id:
+                continue
+            stored = item.data(PROJECT_ROLE)
+            if stored is None or Path(str(stored)) == Path(project):
+                return item
+        return None
+
+    def _highlight_order(self):
+        """没有点击记录时，先试哪个列表。
+
+        `w.sessions_box` 不上屏（侧栏改成空间树 + 「最近」之后它只是数据源），
+        把高亮点在那里等于没点——用户看到的还是"没选中"。所以按"界面上真能
+        看见"的顺序来：最近区 → 当前空间的会话列表 → 其余。
+        """
+        w = self.w
+        ordered = []
+        for listing in (getattr(w, "recent_box", None), self.project_lists.get(w.project),
+                        w.sessions_box, *self.project_lists.values()):
+            if listing is not None and all(listing is not seen for seen in ordered):
+                ordered.append(listing)
+        visible = [listing for listing in ordered if listing.isVisible()]
+        return visible + [listing for listing in ordered
+                          if not any(listing is seen for seen in visible)]
+
+    def mark_active_session(self) -> None:
+        """把侧栏高亮对到「现在正在看的那条会话」上。
+
+        高亮原来只来自点击，于是程序性打开之后一条亮的都没有：`/resume`、
+        启动时恢复上次会话、切空间恢复会话、以及列表刷新把点击留下的选中连同
+        被移动/重建的行一起丢掉——用户看不出自己正在看哪条（反馈原话：
+        「我打开了会话，但是左面板却没有显示」）。
+
+        仍然只亮一处：优先用户最后点过的那个列表（`_selection_owner`），
+        那里没有这一行（例如被「只看前 5 条」截断）才依次往别处找。
+        """
+        w = self.w
+        project = w.project
+        session_id = getattr(w, "session_id", None)
+        listings = [listing for listing in self.session_listings() if listing is not None]
+        chosen = None
+        if session_id:
+            # 身份比较：项目树重建后 `_selection_owner` 可能指向已销毁的旧列表，
+            # 拿它做 `==` 会碰到 C++ 对象已删除。
+            owner = self._selection_owner
+            keep_owner = owner if any(owner is listing for listing in listings) else None
+            ordered = ([keep_owner] if keep_owner is not None else []) + [
+                listing for listing in self._highlight_order() if listing is not keep_owner]
+            for listing in ordered:
+                item = self._session_row(listing, project, session_id)
+                if item is not None:
+                    chosen = (listing, item)
+                    break
+        for listing in listings:
+            if chosen is not None and listing is chosen[0]:
+                continue
+            if listing.currentItem() is None and not listing.selectedItems():
+                continue
+            self._set_current_row(listing, None)
+        if chosen is None:
+            self._selection_owner = None
+            return
+        listing, item = chosen
+        self._selection_owner = listing
+        self._set_current_row(listing, item)
+
+    @staticmethod
+    def _set_current_row(listing, item) -> None:
+        """改选中但不让它把列表滚走——刷新之后位置必须原样。"""
+        bar = listing.verticalScrollBar()
+        position = bar.value()
+        with QSignalBlocker(listing):
+            if item is None:
+                listing.clearSelection()
+                listing.setCurrentRow(-1)
+            else:
+                listing.setCurrentItem(item)
+        bar.setValue(position)
 
     def _show_session_card(self, item, row_rect) -> None:
         payload = item.data(TIP_ROLE)
@@ -424,7 +554,7 @@ class SidebarNavigation:
             snapshot.append((project, title, w.project_registry.is_pinned(project),
                              w.project_registry.section(project), project in self.expanded, project in self.show_all,
                              len(sessions), tuple((s.session_id, self.title(s), self.is_pinned(s.session_id, project))
-                                                  for s in visible if project in self.expanded)))
+                                                  for s in visible)))
         return theme.current(), tuple(snapshot)
 
     def _rebuild_projects(self, grouped):
@@ -601,23 +731,19 @@ class SidebarNavigation:
         row = w.project_buttons[project]
         row.setProperty('expanded', expanded)
         row.update()
-        grouped = defaultdict(list)
-        for session, owner in self.entries:
-            grouped[owner].append(session)
-        snapshot = self._projects_state(grouped)
-        sessions = grouped[project]
+        # Metadata refresh already prepares the conversation rows, including
+        # closed spaces. A disclosure click only changes their visibility: do
+        # not sort every session or resolve project paths before its first frame.
         group = self.project_groups.get(project)
-        if expanded and sessions and (group is None or group.session_signature != self._session_signature(project, sessions)):
-            if group is not None:
-                w.project_tree_layout.removeWidget(group)
-                group.hide()
-                group.deleteLater()
-            group = self._session_group(project, sessions)
-            group.reveal.set_expanded(False, group.layout().sizeHint().height())
-            w.project_tree_layout.insertWidget(w.project_tree_layout.indexOf(row)+1, group)
         if group is not None:
-            group.reveal.set_expanded(expanded and bool(sessions), group.layout().sizeHint().height(), animate=True)
-        self._project_snapshot = snapshot
+            group.reveal.set_expanded(expanded, group.layout().sizeHint().height(), animate=True)
+        if self._project_snapshot is not None:
+            # Preserve the last rendered metadata, so an update queued during
+            # the animation still invalidates it when the animation finishes.
+            appearance, projects = self._project_snapshot
+            self._project_snapshot = appearance, tuple(
+                state[:4] + (expanded,) + state[5:] if state[0] == project else state
+                for state in projects)
         bar = w.navigation_scroll.verticalScrollBar()
         position = bar.value()
         self._sync_project_tree_height()
@@ -631,14 +757,20 @@ class SidebarNavigation:
             content.setMinimumHeight(height)
         if immediate:
             w.project_tree_layout.activate()
+        clip = getattr(w, "spaces_clip", None)
+        if clip is not None:
+            clip.set_extent(height)
         self.fit_projects()
 
     def fit_projects(self, *, animate=False):
         w = self.w
         has_projects = bool(w.project_buttons)
+        clip = getattr(w, "spaces_clip", None)
+        extent = (clip.extent if clip is not None
+                  else w.project_tree_scroll.widget().minimumHeight())
         # 尊重「空间」标题的折叠态：收起时布局重排不得把树重新亮出来。
         w.spaces_reveal.set_expanded(has_projects and w.projects_heading.isChecked(),
-                                     w.project_tree_scroll.widget().minimumHeight(), animate=animate)
+                                     extent, animate=animate)
         self.empty.setVisible(not has_projects)
         self.empty.setText("还没有空间\n点右上角 ＋ 添加一个目录。")
 

@@ -12,7 +12,6 @@ import re
 
 REASONING_LEVELS = ("low", "high", "max")
 REASONING_TITLES = {"low": "Low", "high": "High", "max": "Max"}
-_EFFORT_TITLES = {**REASONING_TITLES, "medium": "Medium", "xhigh": "Extra High"}
 
 # 档位在"思考预算"方言里的份额：推理 token 与正文共用 max_tokens，越高给思考越多，
 # 但始终给正文留四分之一——否则一次长思考就能把正文挤成空回复。
@@ -361,9 +360,8 @@ def reasoning_options(config):
 
 
 def reasoning_title(config, level):
-    """Show the model's real API tier, retaining stable persisted preference keys."""
-    effort = dict(reasoning_options(config)).get(level, level)
-    return _EFFORT_TITLES.get(effort, REASONING_TITLES.get(level, level))
+    """Use stable UI labels; model-specific API values belong in request mapping."""
+    return REASONING_TITLES.get(level, level)
 
 
 def effective_reasoning_level(config, requested=""):

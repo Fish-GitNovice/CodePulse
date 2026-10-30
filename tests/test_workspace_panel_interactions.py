@@ -5,7 +5,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
 from test_desktop_redesign import app, window, settle
-from codepulse.desktop_workspace import WORKSPACE_SNAP_DISTANCE
+from codepulse.desktop_workspace import CHAT_MIN_WIDTH, WORKSPACE_MIN_WIDTH, WORKSPACE_SNAP_DISTANCE
 
 
 def drag_handle(splitter, distance):
@@ -210,7 +210,12 @@ def test_temporary_window_clamp_keeps_the_dragged_width(window):
     assert preferred > 720
     window.resize(940, 960)
     settle(window)
-    assert splitter.sizes()[0] >= 450
+    # The navigation stays open at its chosen width in a narrow window. The
+    # remaining column may be too small for both panes' preferred minimums.
+    assert window.navigation_sidebar.isVisible()
+    assert window.navigation_sidebar.width() == 268
+    available = splitter.width() - splitter.handleWidth()
+    assert splitter.sizes()[0] >= min(CHAT_MIN_WIDTH, available - WORKSPACE_MIN_WIDTH)
     assert splitter.preferred_width == preferred
     window.resize(1920, 960)
     settle(window)
@@ -347,3 +352,26 @@ def test_startup_browser_is_parented_before_the_first_panel_open(prewarmed, wind
     assert not browser._loading
     assert not trace.recreations
     assert window.internalWinId() == original_id
+
+
+def test_workbench_tabs_keep_one_shared_width(window):
+    """短标题的标签不能被挤窄，改标题也不能让整排标签重排。"""
+    window.resize(1600, 960)
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    settle(window)
+    tabs = workspace.tabs
+    added = [tabs.addTab(title) for title in ('文件', '新标签页')]
+    settle(window)
+    widths = [tabs.tabRect(index).width() for index in range(tabs.count())]
+    # 点「打开终端」会把首页标题换成终端名；等宽必须是常量，否则整排标签
+    # 一起变宽，用户看到的就是面板闪一下。
+    tabs.setTabText(added[1], 'xterm-256color')
+    settle(window)
+    resized = [tabs.tabRect(index).width() for index in range(tabs.count())]
+    for index in reversed(added):
+        tabs.removeTab(index)
+    settle(window)
+    # 溢出时 Qt 会等比压缩，像素取整允许 1px 误差。
+    assert max(widths) - min(widths) <= 1, widths
+    assert all(abs(before - after) <= 1 for before, after in zip(widths, resized)), (widths, resized)

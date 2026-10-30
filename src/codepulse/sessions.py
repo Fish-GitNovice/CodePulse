@@ -658,6 +658,7 @@ def _message_to_dict(m: Message) -> dict:
                 "tool_use_id": tr.tool_use_id,
                 "content": tr.content,
                 "is_error": tr.is_error,
+                **({"execution_status": tr.execution_status} if tr.execution_status else {}),
                 **({"image": {"media_type": tr.image.media_type, "data": tr.image.data, "name": tr.image.name}} if tr.image else {}),
             }
             for tr in m.tool_results
@@ -696,6 +697,7 @@ def _message_from_dict(d: dict) -> Message:
                 content=tr.get("content", ""),
                 is_error=tr.get("is_error", False),
                 image=ImageBlock(**tr["image"]) if isinstance(tr.get("image"), dict) else None,
+                execution_status=tr.get("execution_status", ""),
             )
             for tr in d.get("tool_results", [])
         ],
@@ -769,6 +771,70 @@ def rename_session(cwd: str | Path, session_id: str, title: str) -> str:
         payload["custom_title"] = True
         _write_json_atomic(json_path, payload)
     return title
+
+
+def record_session_model(cwd: str | Path, session_id: str, *, model: str, provider: str = "") -> bool:
+    """把"这个会话用哪个模型"追加到档案里，不动消息体。
+
+    模型选择是会话级的：切换下拉时立刻记下来，下次打开这个会话就能选回去，
+    不必等到下一轮对话落盘。档案不存在时什么都不做——不能在磁盘上凭空造出
+    一条空会话。返回是否真的写了。
+
+    这里**不走 Writer**：它初始化时会把整份档案解析一遍（给 `_timestamp_floor`
+    和 `_recorded_model` 用），而换模型是个点击动作，长会话上会被这份解析拖住。
+    只读尾部一小段拿时间戳与当前模型就够，写入的内容和 Writer 的 metadata
+    记录完全一致。
+    """
+    if not session_id:
+        return False
+    try:
+        path = get_session_file_path(cwd, session_id)
+    except ValueError:
+        return False
+    if not path.is_file():
+        return False
+    provider = provider or ""
+    try:
+        size = path.stat().st_size
+        if not size:
+            return False  # 空档案：等第一轮对话自己写，别留下没有消息的元数据。
+        with path.open("rb") as handle:
+            back = min(size, _MODEL_TAIL_BYTES)
+            handle.seek(size - back)
+            tail = handle.read().decode("utf-8", "replace")
+    except OSError:
+        return False
+    lines = [line for line in tail.splitlines() if line.strip()]
+    last = {}
+    if lines:
+        try:
+            parsed = json.loads(lines[-1])
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            last = parsed
+    if last.get("model") == model and (last.get("provider") or "") == provider:
+        return False  # 档案里最后一条记的就是它，不必重复写。
+    try:
+        stamp = max(time.time(), float(last.get("ts") or 0) + .000001)
+    except (TypeError, ValueError):
+        stamp = time.time()
+    record = {"model": model, "provider": provider, "type": "metadata", "ts": stamp}
+    try:
+        with path.open("ab") as handle:
+            # 崩溃留下的半行先补个换行，否则新记录会和它粘成一条坏行。
+            if tail and not tail.endswith("\n"):
+                handle.write(b"\n")
+            handle.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError:
+        return False
+    return True
+
+
+# 只读档案尾部这么多字节找最后一条记录：一条 metadata / 消息记录远小于它。
+_MODEL_TAIL_BYTES = 64 * 1024
 
 
 def export_session(cwd: str | Path, session_id: str, destination: str | Path, *, format: str = "markdown") -> Path:
@@ -1163,7 +1229,7 @@ def delete_session(cwd: str, session_id: str) -> bool:
 
 
 def time_ago(timestamp: float) -> str:
-    """相对时间文案：刚刚 / N 秒前 / N 分钟前 / N 小时前 / N 天前。"""
+    """相对时间文案：刚刚 / N 秒前 / N 分钟前 / N 小时前 / 昨天 / N 天前。"""
     delta = max(0, int(time.time() - timestamp))
     if delta < 10:
         return "刚刚"
@@ -1173,4 +1239,6 @@ def time_ago(timestamp: float) -> str:
         return f"{delta // 60} 分钟前"
     if delta < 86400:
         return f"{delta // 3600} 小时前"
+    if delta < 172800:
+        return "昨天"
     return f"{delta // 86400} 天前"

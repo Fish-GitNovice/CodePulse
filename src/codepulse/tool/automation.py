@@ -5,6 +5,7 @@ import asyncio
 import json
 
 from ..automation.client import AutomationUnavailable, call
+from ..automation.errors import AutomationError
 from ..automation.specs import TOOL_SCHEMAS, validate
 from .base import BaseTool, Result, truncate
 
@@ -37,7 +38,12 @@ class AutomationTool(BaseTool):
             caller = current_caller()
             project = caller[0].cwd if caller is not None else cwd_from_ctx() or self.cwd
             result = await asyncio.to_thread(call, self.name, project, args)
-            return Result(truncate(json.dumps(result, ensure_ascii=False)))
+            verification = ({'status': 'passed', 'scope': 'browser_closed'}
+                            if self.name == 'browser' and args.get('action') == 'close'
+                            and not args.get('page_id') and result.get('closed') is True else None)
+            return Result(truncate(json.dumps(result, ensure_ascii=False)), verification=verification)
+        except AutomationError as exc:
+            return Result(str(exc), True, exc.code)
         except (ValueError, TypeError) as exc:
             return Result(str(exc), True, 'automation_error')
         except AutomationUnavailable as exc:

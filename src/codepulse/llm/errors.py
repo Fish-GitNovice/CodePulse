@@ -48,7 +48,38 @@ class ResponseIncompleteError(LLMError):
     """
 
 
-# 瞬时上游故障的状态码：网关/上游 5xx、以及 Anthropic 的 529 overloading。
+# 上下文超限的识别词：三家协议、各家 SDK、以及中转站的措辞都不一样，判定
+# 只此一处（三个 provider + 桌面端的失败提示共用），避免某一家改了关键词
+# 另一家还停在旧写法上。匹配前统一小写并把下划线换成空格，所以
+# `context_length_exceeded` 这类代码式写法也能命中 `context length`。
+PROMPT_TOO_LONG_TERMS: tuple[str, ...] = (
+    "prompttoolong",
+    "prompt is too long",
+    "context length",
+    "maximum context",
+    "context window",
+    "too many tokens",
+    "conversation is too long",
+)
+
+
+def looks_like_prompt_too_long(detail: object) -> bool:
+    """错误文本是否在说"输入超过上下文窗口"。
+
+    宽松兜底与 Anthropic 适配器一致：同时出现 ``context`` 与
+    ``length``/``window``/``token`` 也算（``context window exceeded`` 之类）。
+    """
+    text = str(detail or "").lower().replace("_", " ")
+    if not text:
+        return False
+    if any(term in text for term in PROMPT_TOO_LONG_TERMS):
+        return True
+    return "context" in text and any(term in text for term in ("length", "window", "token"))
+
+
+# 瞬时上游故障的状态码：网关/上游 5xx、Anthropic 的 529 overloading，以及
+# 408（请求超时）/ 409（并发冲突）——后两个是 OpenAI 与 Anthropic 官方 SDK
+# 都视为可重试的，漏掉就会出现"中转站超时一次整轮就失败"。
 # 这些统一归入 NetworkError 家族，交给 Agent 的重试循环自动重试；
 # 归成基类 LLMError 会被当作终态失败直接抛给用户（中转站抖一下就失败）。
-TRANSIENT_STATUS: frozenset[int] = frozenset({500, 502, 503, 504, 529})
+TRANSIENT_STATUS: frozenset[int] = frozenset({408, 409, 500, 502, 503, 504, 529})

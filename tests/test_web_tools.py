@@ -252,7 +252,7 @@ def test_desktop_search_row_shows_keywords_sources_and_human_readable_output(tmp
     record.resize(850, 100)
     record._render_title()
     assert record.summary() == "玉林 明天天气"
-    assert "网页搜索" in record.toggle.text() and "玉林" in record.toggle.text()
+    assert "已搜索网页" in record.toggle.text() and "玉林" in record.toggle.text()
     assert record.kind.text() == "1 个来源"
     assert "天气预报" in record.content.toPlainText()
     assert "https://example.com" in record.content.toPlainText()

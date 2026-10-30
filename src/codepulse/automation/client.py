@@ -12,6 +12,7 @@ from urllib.request import Request, build_opener, ProxyHandler
 
 from .paths import automation_home, ensure_home
 from .spawn import detach
+from .errors import AutomationError
 
 # service.log 以追加模式诊断自动化后台；超过这个大小就轮转一代（.log.1），
 # 常驻服务不重定向的话它会无限增长。
@@ -47,7 +48,7 @@ def request(method, project, arguments=None, *, home=None, timeout=60):
     except (OSError, URLError, ValueError) as exc:
         raise AutomationUnavailable('无法连接自动化后台；请检查后台服务状态') from exc
     if not result.get('ok'):
-        raise ValueError(result.get('error', '自动化操作失败'))
+        raise AutomationError(result.get('error', '自动化操作失败'), result.get('code', 'automation_error'))
     return result['result']
 
 

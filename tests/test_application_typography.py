@@ -330,7 +330,7 @@ def test_existing_file_cards_grow_with_their_two_text_lines(window, tmp_path):
     card.ensurePolished()
     for size in (24, 18, 14):
         change_size(window, size)
-        assert card.height() == typography.ui_px(76)
+        assert card.height() == typography.ui_px(80)
 
 
 def test_committed_size_restores_full_interface_on_reopen(window, qapp):

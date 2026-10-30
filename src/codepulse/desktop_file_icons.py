@@ -1,7 +1,7 @@
-"""Shared file glyphs, optically balanced for compact 16–20px UI rows.
+"""Shared file glyphs: solid folded pages with distinct colors and symbols.
 
-Original paths with compact editor-style proportions: quiet tonal fill,
-consistent rounded strokes and clearly different open/closed folder fronts.
+File cards and compact explorer rows use the same optically balanced artwork.
+Navigation and folder controls retain their lighter outline treatment.
 """
 
 from pathlib import Path
@@ -66,46 +66,44 @@ def _outline(body):
     return '<g stroke-width="1.75">' + body + '</g>'
 
 
-def _tonal_page(color, symbol):
-    return (f'<g color="{color}" stroke="currentColor" stroke-width="1.65">'
-            '<g fill="currentColor" fill-opacity=".10">' + PAGE_BODY + '</g>'
-            + symbol + '</g>')
+def _filled_page(color, fold, symbol):
+    """One silhouette and fold for every file, independent of the UI palette."""
+    return (f'<g stroke="none"><path fill="{color}" d="M6 2h9l5 5v13'
+            'a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Z"/>'
+            f'<path fill="{fold}" d="M15 2v5h5Z"/></g>'
+            '<g fill="none" stroke="white" stroke-width="1.65"'
+            ' stroke-linecap="round" stroke-linejoin="round">' + symbol + '</g>')
 
 
 FILE_ICONS = {
-    'markdown_color': '<g stroke="none"><path fill="#14b1bf" d="M6 2h9l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Z"/><path fill="#9ce1e6" d="M15 2v5h5Z"/></g><path stroke="white" stroke-width="1.8" d="M8 18v-7l4 5 4-5v7"/>',
-    'python': '<g stroke="none"><path fill="#3776ab" d="M12 2c-6 0-5.5 2.6-5.5 5.5H12v1H4C0 8.5 1 16 5 16h2v-3c0-2 1.5-3.5 3.5-3.5H16V5c0-2-1.5-3-4-3Z"/><path fill="#ffd343" d="M12 22c6 0 5.5-2.6 5.5-5.5H12v-1h8c4 0 3-7.5-1-7.5h-2v3c0 2-1.5 3.5-3.5 3.5H8V19c0 2 1.5 3 4 3Z"/><circle fill="white" cx="9" cy="5" r="1"/><circle fill="white" cx="15" cy="19" r="1"/></g>',
-    'html_color': _tonal_page('#d77b3b',
-        '<path d="m9.25 12-2 2.25 2 2.25m5.5-4.5 2 2.25-2 2.25m-2-5-1.5 5.5"/>'),
-    'config_color': _tonal_page('#269e96',
+    'markdown_color': _filled_page('#14b1bf', '#9ce1e6',
+        '<path stroke-width="1.8" d="M8 18v-7l4 5 4-5v7"/>'),
+    'python': _filled_page('#3776ab', '#ffd343',
+        '<path stroke-width="1.4" d="M7 18v-7h2.5a2 2 0 0 1 0 4H7'
+        'M13.5 12v2.5a1.75 1.75 0 0 0 3.5 0V12m0 0v5a2 2 0 0 1-2 2"/>'),
+    'html_color': _filled_page('#d77b3b', '#f2bd96',
+        '<path d="M9 11.5 6.75 14.5 9 17.5M15 11.5 17.25 14.5 15 17.5M13 10.5 11 18.5"/>'),
+    'config_color': _filled_page('#268d82', '#a4ddd4',
         '<path d="M8 12h8M8 17h8"/>'
-        '<circle cx="10.5" cy="12" r="1.5" fill="currentColor" stroke="none"/>'
-        '<circle cx="13.5" cy="17" r="1.5" fill="currentColor" stroke="none"/>'),
-    'code_color': _tonal_page('#7e85df',
-        '<path d="m9.5 11.75-2.25 2.5 2.25 2.5m5-5 2.25 2.5-2.25 2.5"/>'),
-    # 交付物里最常见的两类：作业/报告（Word 蓝）和表格（Excel 绿）。
-    # 之前它们和普通文本共用灰色纸页，产物卡片上看不出是文档还是脚本。
-    'document_color': _tonal_page('#2b579a',
-        '<path d="M8.5 11.5h7" stroke-width="2.2"/>'
-        '<path d="M8.5 15h7M8.5 18.25h4.5"/>'),
-    'sheet_color': _tonal_page('#1d7044',
-        '<path d="M8 12.5h8M8 15.5h8M8 18.5h8M11.25 12.5v6M14.5 12.5v6"/>'),
-    'file_color': _tonal_page('#8895a7', '<path d="M8.5 12h7M8.5 15h7M8.5 18h4"/>'),
-    'image_color': (
-        '<rect x="2.75" y="3.75" width="18.5" height="16.5" rx="3.25"'
-        ' fill="#2ba9e6" stroke="none"/>'
-        '<circle cx="8" cy="8.75" r="1.5" fill="white" stroke="none"/>'
-        '<path d="m5 16.75 3.75-4 3.25 3 3.25-5 3.75 6"'
-        ' stroke="white" stroke-width="1.65"/>'
-    ),
-    # 视频和图片一样是"看一眼就知道是什么"的产物，必须有自己的颜色：
-    # 以前 .mp4 落到 file_color（问号纸页），用户看到的就是一个不明文件。
-    'video_color': (
-        '<g stroke="none"><path fill="#8b5cf6" d="M6 2h9l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4'
-        'a2 2 0 0 1 2-2Z"/><path fill="#d8ccff" d="M15 2v5h5Z"/></g>'
+        '<circle cx="10.5" cy="12" r="1.5" fill="#268d82"/>'
+        '<circle cx="13.5" cy="17" r="1.5" fill="#268d82"/>'),
+    'code_color': _filled_page('#7767ce', '#cfc5f2',
+        '<path d="M9.5 11.5 7 14.5 9.5 17.5M14.5 11.5 17 14.5 14.5 17.5"/>'),
+    'document_color': _filled_page('#3976c8', '#a9cbf5',
+        '<path d="M8 11.5h8" stroke-width="2"/>'
+        '<path d="M8 15h8M8 18.25h5"/>'),
+    'sheet_color': _filled_page('#25835b', '#a1d5bb',
+        '<g stroke-width="1.2"><rect x="7.5" y="10.5" width="9" height="8" rx=".5"/>'
+        '<path d="M7.5 13.2h9M7.5 15.8h9M10.5 10.5v8M13.5 10.5v8"/></g>'),
+    'file_color': _filled_page('#7b8798', '#c9d0db',
+        '<path d="M8 12h8M8 15h8M8 18h5"/>'),
+    'image_color': _filled_page('#279ac2', '#abe1ed',
+        '<circle cx="9" cy="11" r="1.2" fill="white" stroke="none"/>'
+        '<path d="M7.2 18 10.3 14.2 12.7 16.1 15.2 12.8 17 18Z"'
+        ' fill="white" stroke="none"/>'),
+    'video_color': _filled_page('#8b5cf6', '#d8ccff',
         '<path fill="white" stroke="white" stroke-width="1.2" stroke-linejoin="round"'
-        ' d="M10.9 11.9 15.1 14.4 10.9 16.9Z"/>'
-    ),
+        ' d="M10.9 11.9 15.1 14.4 10.9 16.9Z"/>'),
     'markdown': '<rect stroke="#ad967d" x="2" y="6" width="20" height="13"/><path stroke="#ad967d" stroke-width="2" d="M5 16V9l3 4 3-4v7m5-7v6m-2-2 2 2 2-2"/>',
     'folder': _outline(FOLDER_BODY),
     'folder_closed': _outline(FOLDER_BODY),

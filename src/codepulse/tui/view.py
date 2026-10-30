@@ -18,6 +18,7 @@ Rich 自行剥离颜色后信息仍然完整。
 from __future__ import annotations
 
 import json
+from ..failure_visibility import is_visible_failure
 from datetime import datetime
 
 from pygments.style import Style as PygmentsStyle
@@ -38,6 +39,7 @@ from rich.theme import Theme
 from ..capability import CAPABILITY_MODES, CAPABILITY_TITLES
 from ..permission.settings import MODE_SHORT_LABELS, PERMISSION_MODES
 from ..tool import Result
+from ..toolnames import canonical_tool_name
 from .model_menu import MAX_ROWS as MODEL_MENU_ROWS
 
 # ── 调色板 ────────────────────────────────────────────────
@@ -159,6 +161,9 @@ TOOL_ICONS = {
     "web_search": "◎",
     "web_fetch": "↗",
     "get_weather": "☀",
+    "ask_user": "？",
+    "load_skill": "✦",
+    "deliver": "⤓",
 }
 
 
@@ -586,7 +591,12 @@ def turn_change_block(files) -> Text:
 
 
 def tool_summary(name: str, arguments: dict) -> str:
-    """工具行的参数摘要：run 取命令、搜索取模式、其余取路径。"""
+    """工具行的参数摘要：run 取命令、搜索取模式、其余取路径。
+
+    工具名先归一化：历史会话里存着 `read_file` / `bash` / `grep` 这些旧注册名，
+    不归一的话图标、摘要分支全部落到兜底路径上，老会话回放会丢掉命令与模式。
+    """
+    name = canonical_tool_name(name)
     if name == "run":
         value = arguments.get("command", "")
     elif name == "web_search":
@@ -595,6 +605,9 @@ def tool_summary(name: str, arguments: dict) -> str:
         value = arguments.get("url", "")
     elif name == "get_weather":
         value = " ".join(str(arguments.get(key, "")) for key in ("province", "city")).strip()
+    elif name == "ask_user":
+        # 追问行的摘要是"问的是什么"，不是路径：这是用户唯一能看懂的信息。
+        value = arguments.get("question") or arguments.get("missing_information", "")
     elif name in {"find", "search"}:
         value = arguments.get("pattern", "")
     else:
@@ -646,6 +659,7 @@ def tool_line(name: str, arguments: dict, *, status: str = "", frame: str = "⠋
     """
     line = Text("  ")
     line.append("│  ", style=LINE)
+    name = canonical_tool_name(name)
     line.append(f"{TOOL_ICONS.get(name, '◆')} ", style=ACCENT)
     # 工具行直接显示工具名（read / run / find…），超宽按显示宽度截断。
     label = name if cell_len(name) < _TOOL_NAME_W else _clip_to(name, _TOOL_NAME_W)
@@ -666,6 +680,10 @@ def tool_line(name: str, arguments: dict, *, status: str = "", frame: str = "⠋
         line.append("✓", style=GREEN)
     elif status == "error":
         line.append("✗", style=RED)
+    elif status == "uncertain":
+        line.append("?", style=AMBER)
+    elif status == "notice":
+        line.append("未完成", style=TEXT)
     elif status == "cancelled":
         line.append("⊘", style=AMBER)
     if status and duration is not None:
@@ -674,6 +692,14 @@ def tool_line(name: str, arguments: dict, *, status: str = "", frame: str = "⠋
     if status == "running":
         line.append("  ....", style=FAINT)
     return line
+
+
+def tool_failure_notice(result: Result, state: str) -> Text:
+    """One plain, bounded explanation; full diagnostics remain in the result."""
+    from ..desktop_tools import failure_reason
+    label = {'notice': '未完成', 'uncertain': '结果不确定'}.get(state, '执行失败')
+    reason = failure_reason(result.content)
+    return Text('  ' + label + (' · ' + reason if reason else ''), style=TEXT)
 
 
 def diff_stat_text(added: int, removed: int) -> Text:
@@ -710,12 +736,12 @@ def tool_result_summary(result: Result, duration: float | None = None,
     if meta is not None:
         body += "\n    "
         return _assemble_body(body, meta, result)
-    return Text(body, style=RED if result.is_error else FAINT)
+    return Text(body, style=RED if result.is_error and is_visible_failure(result.code) else FAINT)
 
 
 def _assemble_body(body: str, meta: Text, result: Result) -> Text:
     """内容行用统一颜色，末尾的元信息行（含彩色 +A -D）单独拼。"""
-    text = Text(body, style=RED if result.is_error else FAINT)
+    text = Text(body, style=RED if result.is_error and is_visible_failure(result.code) else FAINT)
     text.append_text(meta)
     return text
 
@@ -764,7 +790,7 @@ def _result_meta(result: Result, duration: float | None, exit_code: int | None,
         parts.append(f"⏱ {duration:.1f}s" if duration < 10 else f"⏱ {duration:.0f}s")
     if exit_code:
         parts.append(f"exit {exit_code}")
-    if result.is_error and result.code not in {"ok", "nonzero_exit"}:
+    if result.is_error and result.code != 'ok' and is_visible_failure(result.code):
         parts.append(result.code)
     if parts:
         meta.append(" · ".join(parts), style=FAINT)

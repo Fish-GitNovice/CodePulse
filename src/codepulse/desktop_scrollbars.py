@@ -1,9 +1,93 @@
 """Shared fading scrollbars for the conversation and native workspace views."""
-from PySide6.QtCore import Qt, QEvent, QObject, QRect, QRectF, QTimer, QVariantAnimation
-from PySide6.QtGui import QColor, QCursor, QPainter
+from PySide6.QtCore import Qt, QEvent, QObject, QPointF, QRect, QRectF, QTimer, QVariantAnimation
+from PySide6.QtGui import QColor, QCursor, QPainter, QPolygonF
 from PySide6.QtWidgets import QListWidget, QPlainTextEdit, QScrollArea, QScrollBar, QStyle, QStyleOptionSlider
 
 from . import desktop_theme as theme
+
+
+class ReasoningScrollBar(QScrollBar):
+    """Quiet, always visible reasoning controls with native scrolling behavior."""
+
+    def __init__(self, parent=None):
+        super().__init__(Qt.Orientation.Vertical, parent)
+        self._hover_control = QStyle.SubControl.SC_None
+        self.setMouseTracking(True)
+        # QSS owns the native hit regions; painting below is independent of the
+        # platform's arrow glyphs. Keep the full slot available for dragging.
+        self.setStyleSheet(
+            'QScrollBar:vertical { background:transparent; width:16px; margin:14px 0;'
+            ' padding:0; border:0; }'
+            'QScrollBar::handle:vertical { background:transparent; min-height:12px; border:0; }'
+            'QScrollBar::sub-line:vertical { background:transparent; height:14px;'
+            ' subcontrol-origin:margin; subcontrol-position:top; border:0; }'
+            'QScrollBar::add-line:vertical { background:transparent; height:14px;'
+            ' subcontrol-origin:margin; subcontrol-position:bottom; border:0; }'
+            'QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }'
+            'QScrollBar::up-arrow:vertical, QScrollBar::down-arrow:vertical { image:none; }')
+        self.valueChanged.connect(self._sync_hover)
+        self.rangeChanged.connect(self._sync_hover)
+        self.sliderPressed.connect(self.update)
+        self.sliderReleased.connect(self.update)
+
+    def control_rect(self, control):
+        option = QStyleOptionSlider()
+        self.initStyleOption(option)
+        return self.style().subControlRect(QStyle.ComplexControl.CC_ScrollBar, option, control, self)
+
+    def handle_rect(self):
+        rect = self.control_rect(QStyle.SubControl.SC_ScrollBarSlider)
+        return QRectF((self.width() - 6) / 2, rect.y(), 6, rect.height())
+
+    def _set_hover(self, pos):
+        option = QStyleOptionSlider()
+        self.initStyleOption(option)
+        control = self.style().hitTestComplexControl(QStyle.ComplexControl.CC_ScrollBar, option, pos, self)
+        if control != self._hover_control:
+            self._hover_control = control
+            self.update()
+
+    def _sync_hover(self, *_):
+        if self.underMouse():
+            self._set_hover(self.mapFromGlobal(QCursor.pos()))
+
+    def enterEvent(self, event):
+        self._set_hover(event.position().toPoint())
+        super().enterEvent(event)
+
+    def mouseMoveEvent(self, event):
+        super().mouseMoveEvent(event)
+        self._set_hover(event.position().toPoint())
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        self._set_hover(event.position().toPoint())
+        self.update()
+
+    def leaveEvent(self, event):
+        self._hover_control = QStyle.SubControl.SC_None
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        if self.maximum() <= self.minimum():
+            return
+        rest = QColor('#858b95' if theme.is_dark() else '#cecece')
+        hover = QColor('#626975' if theme.is_dark() else '#969696')
+        slider = QStyle.SubControl.SC_ScrollBarSlider
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(hover if self._hover_control == slider or self.isSliderDown() else rest)
+            painter.drawRoundedRect(self.handle_rect(), 3, 3)
+            for control, direction in ((QStyle.SubControl.SC_ScrollBarSubLine, -1),
+                                       (QStyle.SubControl.SC_ScrollBarAddLine, 1)):
+                center = QRectF(self.control_rect(control)).center()
+                x, y = center.x(), center.y()
+                painter.setBrush(hover if self._hover_control == control else rest)
+                painter.drawPolygon(QPolygonF([QPointF(x - 3, y - direction * 1.5),
+                                               QPointF(x + 3, y - direction * 1.5),
+                                               QPointF(x, y + direction * 2.5)]))
 
 
 class RevealScrollBar(QScrollBar):
@@ -164,16 +248,17 @@ class RevealScrollBar(QScrollBar):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(ink)
-            painter.drawRoundedRect(QRectF(rect), 2, 2)
+            radius = max(2, self.HANDLE_WIDTH // 2)
+            painter.drawRoundedRect(QRectF(rect), radius, radius)
 
 
-def reveal_scrollbar_style(width: int, orientation=Qt.Orientation.Vertical) -> str:
-    """Keep a 5px thumb 2px from the edge, inside a wider transparent grab area."""
+def reveal_scrollbar_style(width: int, orientation=Qt.Orientation.Vertical, *, handle_width=None) -> str:
+    """Keep the thumb near the edge, inside a wider transparent grab area."""
     vertical = orientation == Qt.Orientation.Vertical
     # A wide vertical grab area must not become a blank row below the document.
     if not vertical:
         width = RevealScrollBar.HORIZONTAL_HEIGHT
-    handle = RevealScrollBar.HANDLE_WIDTH
+    handle = RevealScrollBar.HANDLE_WIDTH if handle_width is None else handle_width
     right = RevealScrollBar.HANDLE_RIGHT_GAP
     left = max(0, width - handle - right)
     if left == 0:
@@ -264,7 +349,7 @@ class ScrollBarOverlay(QObject):
             self._syncing = False
 
 
-def install_reveal_scrollbars(area, width=10):
+def install_reveal_scrollbars(area, width=10, *, handle_width=None):
     """Install before connecting application signals to an area's scrollbars."""
     for orientation, getter, setter in (
             (Qt.Orientation.Vertical, area.verticalScrollBar, area.setVerticalScrollBar),
@@ -273,7 +358,8 @@ def install_reveal_scrollbars(area, width=10):
         if not isinstance(bar, RevealScrollBar):
             bar = RevealScrollBar(area, orientation=orientation)
             setter(bar)
-        style = reveal_scrollbar_style(width, orientation)
+        bar.HANDLE_WIDTH = RevealScrollBar.HANDLE_WIDTH if handle_width is None else handle_width
+        style = reveal_scrollbar_style(width, orientation, handle_width=handle_width)
         if bar.styleSheet() != style:
             theme.style_widget(bar, style)
     if not hasattr(area, '_scrollbar_overlay'):

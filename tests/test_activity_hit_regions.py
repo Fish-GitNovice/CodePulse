@@ -12,6 +12,27 @@ from codepulse.agent import Phase, ToolEvent
 from codepulse.tool import Result
 
 
+def test_completed_activity_disclosure_stays_in_sync_after_finish(qapp):
+    from codepulse.desktop_chat import ActivityPanel
+    panel = ActivityPanel()
+    panel._render_tool_event(ToolEvent('read', 'read', {'path': 'note.txt'}, Phase.END, Result('contents')))
+    panel.activities_toggle.setChecked(True)
+    assert not panel.process_content.isHidden()
+    panel.finish(elapsed_seconds=2)
+    assert panel.process_content.isHidden()
+    assert not panel.activities_toggle.isChecked()
+    panel.summary_toggle.click()
+    panel.activities_toggle.click()
+    assert panel.activities_toggle.isChecked()
+    assert not panel.process_content.isHidden()
+    panel.finish(elapsed_seconds=2)
+    assert panel.activities_toggle.isChecked() and not panel.process_content.isHidden()
+    panel.close()
+    panel.deleteLater()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    qapp.processEvents()
+
+
 @pytest.fixture(scope='module')
 def qapp():
     app = QApplication.instance() or QApplication([])
@@ -87,14 +108,19 @@ def test_real_tool_rows_retain_noninteractive_trailing_space(qapp, name, argumen
     record.close()
 
 
-@pytest.mark.parametrize('kind', ['tool', 'thought', 'summary'])
+@pytest.mark.parametrize('kind', ['tool', 'edit', 'read', 'thought', 'summary'])
 def test_disclosure_arrows_follow_hover_and_open_state(qapp, monkeypatch, kind):
     from codepulse import desktop_ui as ui
     from codepulse.desktop_chat import ProcessSummary
 
     record = None
-    if kind == 'tool':
-        record = ToolRecord(ToolEvent('arrow', 'run', {'command': 'python --version'}, Phase.END, Result('done', False)))
+    if kind in {'tool', 'edit', 'read'}:
+        name, arguments = {
+            'tool': ('run', {'command': 'python --version'}),
+            'edit': ('edit', {'path': 'example.py', 'old_string': 'old', 'new_string': 'new'}),
+            'read': ('read', {'path': 'example.py'}),
+        }[kind]
+        record = ToolRecord(ToolEvent('arrow', name, arguments, Phase.END, Result('done', False)))
         row = record.toggle
         record.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
         record.resize(700, 80)
@@ -156,7 +182,7 @@ def test_disclosure_arrows_follow_hover_and_open_state(qapp, monkeypatch, kind):
         if kind == 'thought':
             assert centers[0].toPoint() == point
         QApplication.sendEvent(row, QEvent(QEvent.Type.Leave))
-        assert paint() == []  # Mouse focus must not leave a permanent arrow.
+        assert paint() == []
         if record is not None:
             assert not record.details.isHidden()
     finally:
@@ -189,14 +215,78 @@ def test_edit_counts_follow_filename_instead_of_window_edge(qapp, width):
         assert not stats.isHidden()
         tail = title.mapTo(record, QPoint(round(title._text_layout()[-1]), 0)).x()
         stats_left = stats.mapTo(record, QPoint()).x()
-        assert 8 <= stats_left - tail <= title.CHEVRON_ROOM + 10
+        assert stats_left - tail == 6
         assert stats_left + stats.width() < width - 30
         assert not title.isChecked()
-        # Long paths still give the count room and elide inside the title.
-        record.update_event(ToolEvent('inline-count', 'write', dict(arguments, path='C:/project/' * 30 + 'notes.md'),
+        # Long filenames still give the count room and elide inside the title.
+        record.update_event(ToolEvent('inline-count', 'write', dict(arguments, path='C:/project/' + 'notes' * 80 + '.md'),
                                       Phase.END, Result('done', False)))
         qapp.processEvents()
         assert title._text_layout()[3].endswith('…')
         assert stats.geometry().right() < width
+    finally:
+        record.close()
+
+
+def test_edited_filename_opens_in_workspace_and_arrow_follows_counts(qapp, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from PySide6.QtWidgets import QWidget
+    from codepulse import desktop_ui as ui
+
+    path = tmp_path / 'src' / 'example.py'
+    path.parent.mkdir()
+    path.write_text('after\nmore', encoding='utf-8')
+    opened = []
+    host = QWidget()
+    host.file_workspace = SimpleNamespace(host=SimpleNamespace(project=tmp_path), open_file=opened.append)
+    args = {'path': 'src/example.py', 'old_string': 'before', 'new_string': 'after\nmore'}
+    record = ToolRecord(ToolEvent('link', 'edit', args, Phase.END, Result('done', False)), host)
+    host.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    host.resize(800, 160)
+    record.resize(760, 80)
+    host.show()
+    qapp.processEvents()
+    title = record.toggle
+    arrows = []
+    original = ui.draw_chevron
+
+    def capture(painter, center, **kwargs):
+        arrows.append((center, kwargs['direction']))
+        return original(painter, center, **kwargs)
+
+    monkeypatch.setattr(ui, 'draw_chevron', capture)
+    try:
+        assert title.verb == '已编辑' and title.arguments == 'example.py'
+        assert title.file_path == 'src/example.py'
+        assert title.toolTip() == 'src/example.py'
+        QTest.mouseClick(title, Qt.MouseButton.LeftButton, pos=title.file_rect().center())
+        assert opened == [path]
+        assert not title.isChecked() and record.details.isHidden()
+        title._content_hover = True
+        title.grab()
+        center, direction = arrows[-1]
+        assert direction == 'right'
+        assert record.stats.geometry().right() < center.x() < record.stats.geometry().right() + 16
+        QTest.mouseClick(title, Qt.MouseButton.LeftButton, pos=center.toPoint())
+        assert title.isChecked() and not record.details.isHidden()
+        title._content_hover = True
+        title.grab()
+        assert arrows[-1][1] == 'down'
+        assert opened == [path]
+        # The expanded card owns the counts; its disclosure still collapses it.
+        assert record.stats.isHidden()
+        QTest.mouseClick(title, Qt.MouseButton.LeftButton, pos=arrows[-1][0].toPoint())
+        assert not title.isChecked()
+    finally:
+        host.close()
+
+
+def test_large_restored_edit_keeps_counts_before_expanding(qapp):
+    args = {'path': 'large.py', 'content': 'line\n' * 8000}
+    record = ToolRecord(ToolEvent('large-edit', 'write', args, Phase.END, Result('done', False)))
+    try:
+        assert record.toggle.verb == '已编辑'
+        assert record.stats.text() == '+8000' and not record.stats.isHidden()
+        assert record.details.isHidden() and record._deferred_content is not None
     finally:
         record.close()

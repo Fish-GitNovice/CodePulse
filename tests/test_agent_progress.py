@@ -31,6 +31,19 @@ def test_task_status_polling_is_not_a_stalled_task():
         assert observation(tracker, name='TaskGet') == 0
 
 
+def test_preview_retries_cannot_be_reset_by_unrelated_successes():
+    tracker = ToolProgress()
+    for index in range(6):
+        call = ToolCallComplete(str(index), 'open_preview', {'url': f'http://localhost:{8000+index}/game.html'})
+        tracker.observe([call], [ToolResultBlock(str(index), f'changed failure {index}', True)])
+        observation(tracker, name='read', value=f'log {index}')
+        if index == 2:
+            assert '不要继续只换端口' in tracker.continuation_reminder()
+    assert tracker.stalled
+    observation(tracker, name='start_preview', value='ready')
+    assert not tracker.stalled and tracker.preview_failures == 0
+
+
 class RepeatingProvider:
     name = model = 'offline'
     context_window = 128000
@@ -69,8 +82,11 @@ def run_agent(tmp_path, recover=False):
 
 def test_no_progress_gets_recovery_then_tool_free_conclusion(tmp_path):
     conv, provider, events = run_agent(tmp_path)
-    assert len(provider.requests) == 7
-    assert '任务没有推进' in provider.requests[4].reminder
+    # 7 个工具轮 + 1 个收尾轮：第 2 次读取拿到的是 read 缓存的 already_read
+    # 回执（与首次内容不同，算一条新证据），从第 3 轮起才算停顿，累计 5 轮后停。
+    assert len(provider.requests) == 8
+    reminded = [index for index, request in enumerate(provider.requests) if '任务没有推进' in (request.reminder or '')]
+    assert len(reminded) == 1 and reminded[0] < len(provider.requests) - 1
     assert provider.requests[-1].tools == []
     assert events[-1].done and events[-1].stop_reason == 'no_progress'
     assert not any(event.err for event in events)

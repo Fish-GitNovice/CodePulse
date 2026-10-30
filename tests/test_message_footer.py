@@ -314,7 +314,9 @@ def test_completion_disclosure_reports_actual_outcome(make_message, qapp, ending
     thought = next(iter(activity._thought_rows.values()))
     assert thought.isVisible() and activity.summary_toggle.expanded
     assert thought.toggle.text() == '深度思考'
-    # 流式期间就地展开，完成后保持展开——不再有顶部聚合的「思考过程」总块。
+    # Completed reasoning stays collapsed until the user explicitly opens it.
+    assert not thought.toggle.isChecked() and thought.browser.isHidden()
+    QTest.keyClick(thought.toggle, Qt.Key.Key_Space)
     assert thought.browser is not None and thought.browser.isVisible()
     assert '已有的思考记录。' in thought.browser.toPlainText()
     assert '保留已生成的正文' in message.body.toPlainText()
@@ -338,14 +340,20 @@ def test_long_completed_process_opens_at_header_without_bottom_jump(qapp):
         QTest.mouseClick(activity.activities_toggle, Qt.MouseButton.LeftButton,
                          pos=activity.activities_toggle.interactive_rect().center())
         thought = next(iter(activity._thought_rows.values()))
-        # 流式期间就已展开，完成后不再折叠：长思考整段摊开在它发生的位置。
+        # Opening the completed process exposes its rows; expanding the long
+        # thought is a separate user action and must keep the header anchored.
+        assert not thought.toggle.isChecked()
+        QTest.mouseClick(thought.toggle, Qt.MouseButton.LeftButton,
+                         pos=thought.toggle.interactive_rect().center())
         assert thought.toggle.isChecked()
         settle_layout(qapp)
         assert not view.follow_bottom and activity.process_content.isVisible()
         assert abs(activity.header.mapTo(view.viewport(), QPoint()).y()-before) <= 1
         assert thought.browser.height() > 200
-        assert thought.browser.height() >= thought.browser.document().size().height()
-        assert thought.browser.verticalScrollBar().maximum() == 0
+        # 已完成的长推理也留在同一块有界视口里（ActivityThought.LIVE_HEIGHT），
+        # 超出部分在块内滚动，而不是把整段时间线撑长。
+        assert thought.browser.height() <= thought.LIVE_HEIGHT
+        assert thought.browser.verticalScrollBar().maximum() > 0
         assert view.verticalScrollBar().maximum() > 0
         assert message.body.isVisible()
         activity.activities_toggle.click()

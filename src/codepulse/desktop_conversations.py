@@ -281,9 +281,7 @@ class DesktopConversationView:
                     if row.activity is not None:
                         if process and row.activity.process_content.isHidden():
                             row.activity._history_expanded = True
-                            row.activity.ensure_history_details()
-                            row.activity.setVisible(True)
-                            row.activity.process_content.setVisible(True)
+                            row.activity.set_activities_expanded(True)
                         for key in tools:
                             if key in row.activity.records:
                                 row.activity.records[key].toggle.setChecked(True)
@@ -365,6 +363,7 @@ class DesktopConversationView:
         transcript.editRequested.connect(w._edit_message)
         transcript.undoRequested.connect(w._undo_turn_changes)
         transcript.diffRequested.connect(w._show_turn_diff)
+        transcript.retryRequested.connect(w._retry_failed_reply)
         transcript.setProperty("sessionActionsConnected", True)
 
     def _activate_page(self, conversation, key, cached=None):
@@ -584,9 +583,13 @@ class DesktopConversationView:
                     w.transcript.tool_event(event.tool)
                     w.file_workspace.present_tool_output(event.tool)
                     w._turn_stage = "正在准备工具调用" if event.tool.phase == Phase.REQUESTED else "正在执行工具" if event.tool.phase == Phase.START else "正在处理工具结果"
-                if event.notice:
+                if event.notice and getattr(event, 'retry', None) is None:
                     w._append("\n"+event.notice+"\n", "meta")
                     w._turn_stage = event.notice
+                if getattr(event, 'retry', None) is not None:
+                    activity = w.transcript.activity()
+                    if activity is not None:
+                        activity.phase_label.set_retry(event.retry)
                 if event.err:
                     w._last_error = str(event.err)
                     if w.transcript.current is None:
@@ -819,8 +822,8 @@ class DesktopConversationView:
                         item.setText(prototype.text())
                         item.setData(TIP_ROLE, prototype.data(TIP_ROLE))
                         item.setData(PINNED_ROLE, prototype.data(PINNED_ROLE))
-                # 不替用户选行：会话高亮只来自点击（见
-                # `SidebarNavigation.clear_session_selections`）。
+                # 这里不选行：行会被原地搬动，选中由刷新末尾的
+                # `SidebarNavigation.mark_active_session` 统一对到当前会话上。
                 listing.doItemsLayout()
                 listing.verticalScrollBar().setValue(scroll)
         finally:
@@ -870,6 +873,10 @@ class DesktopConversationView:
             w.recent_heading.setVisible(has_recent)
             w.recent_reveal.set_expanded(has_recent and w.recent_heading.isChecked(), recent.reveal_extent)
         self._sync_running_rows()
+        # 三处列表都可能刚被重排或重建，点击留下的选中会随行一起丢；把高亮重新
+        # 对到「现在正在看的那条会话」上——程序性打开（`/resume`、恢复上次会话、
+        # 切空间）同样要亮，否则用户看不出自己在看哪条。
+        navigation.mark_active_session()
 
     def _sync_running_rows(self):
         """把「哪些会话还在跑」刷到侧栏每一行上。
@@ -1291,6 +1298,8 @@ class DesktopConversationView:
             w._turn_outcome = next((m.turn_status for m in reversed(conv.history) if m.role == 'assistant'), '')
             w._adopt_session(session_id)
             self._view_metadata = metadata
+            # 模型是会话级的：这个会话上次用什么，打开就选回什么。
+            w._select_session_model(metadata)
             if cached is None:
                 if state is not None:
                     self._history_conversation = conv
@@ -1331,6 +1340,8 @@ class DesktopConversationView:
             w.conversation = conv
             w._adopt_session(session_id)
             self._view_metadata = metadata
+            # 模型是会话级的：这个会话上次用什么，打开就选回什么。
+            w._select_session_model(metadata)
             w._turn_outcome = next((m.turn_status for m in reversed(conv.history) if m.role == 'assistant'), '')
             if cached is None:
                 if state is not None:
@@ -1641,15 +1652,26 @@ class DesktopConversationView:
                     pending = records[result.tool_use_id] = (transcript.activity(), call)
                 activity, call = pending
                 content = result.content
-                if len(content) <= 30_000:
+                code = 'ok'
+                if result.is_error or len(content) <= 30_000:
                     try:
                         decoded = json.loads(content)
                         if isinstance(decoded, dict) and "content" in decoded:
                             content = str(decoded["content"])
+                            code = str(decoded.get('code') or 'ok')
                     except (ValueError, TypeError):
                         pass
                 arguments = call.input if isinstance(call.input, dict) else {}
-                activity.tool_event(ToolEvent(result.tool_use_id, call.name, arguments, Phase.END, Result(content, result.is_error)))
+                restored = Result(content, result.is_error, code)
+                status = result.execution_status
+                if not status and code != 'ok':
+                    # Older sessions lack local status metadata. Reuse the
+                    # journal's rule, with this workspace's actual tool registry.
+                    from .execution import result_status
+                    status = result_status(restored, w.skills_registry.is_read_only(call.name)
+                                           and not call.name.startswith('mcp__'))
+                activity.tool_event(ToolEvent(result.tool_use_id, call.name, arguments,
+                                              Phase.END, restored, status))
                 activity.phase_label.hide()
                 yield index
             yield index

@@ -541,8 +541,8 @@ def test_settings_page_fills_remaining_area_at_different_sizes(window, size):
     # 设置页嵌在 main_stack 里，必须正好铺满内容区。
     assert dialog.geometry() == window.main_stack.contentsRect()
     assert not window.chat_panel.isVisible()
-    # 窄窗下侧栏自动收起给内容让位；宽窗下保持可见（用户改设置时仍看得到会话）。
-    assert window.navigation_sidebar.isVisible() == (window.width() >= 1160)
+    # 导航栏不再随窗口宽度自动收起（显隐只归工具栏开关），窄窗下同样可见。
+    assert window.navigation_sidebar.isVisible()
     # 设置页没有「保存 / 取消 / 返回对话」：控件一变就落盘，离开用 Esc 或再次点击设置入口。
     texts = {button.text() for button in dialog.findChildren(QPushButton)}
     assert "返回对话" not in texts
@@ -693,7 +693,8 @@ def test_settings_button_sits_at_the_bottom_left(window):
     QApplication.processEvents()
     margins = button.parentWidget().layout().contentsMargins()
     assert button.mapTo(window.navigation_sidebar, QPoint()).x() == margins.left()
-    assert button.width() == window.navigation_sidebar.width() - margins.left() - margins.right()
+    # 按钮铺满自己的 footer 行（footer 与侧栏本体差 1px 物理像素留白，不比侧栏总宽）。
+    assert button.width() == button.parentWidget().width() - margins.left() - margins.right()
     assert button.mapTo(window.navigation_sidebar, button.rect().bottomLeft()).y() == window.navigation_sidebar.height() - layout.contentsMargins().bottom() - 1
 
 

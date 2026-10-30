@@ -74,7 +74,7 @@ def test_narrow_picker_keeps_the_model_name_visible(app, monkeypatch, width):
     selector = picker.ModelReasoningSelector()
     selector.addItem('qwen3.8-max-0902', 'qwen')
     effort = GlassSelector('effort')
-    effort.addItem('Extra High', 'xhigh')
+    effort.addItem('Max', 'max')
     selector.bind_reasoning(effort)
     selector.setFixedSize(width, 32)
     selector.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
@@ -91,9 +91,9 @@ def test_narrow_picker_keeps_the_model_name_visible(app, monkeypatch, width):
         selector.show()
         selector.grab()
         assert any(text.startswith('qw') for text in drawn)
-        assert ('Extra High' in drawn) == (width == 320)
-        assert selector.level_text() == 'Extra High'
-        assert 'Extra High' in selector.accessibleName()
+        assert ('Max' in drawn) == (width == 320)
+        assert selector.level_text() == 'Max'
+        assert 'Max' in selector.accessibleName()
     finally:
         selector.close()
         selector.deleteLater()
@@ -251,15 +251,28 @@ def test_unsupported_level_is_reported_instead_of_silently_downgraded(client):
     assert "不支持" in client.reasoning_menu.toolTip()
 
 
-def test_model_specific_english_tiers_follow_the_selected_model_and_actual_request(client):
+@pytest.mark.parametrize('mode', [theme.LIGHT, theme.DARK])
+@pytest.mark.parametrize('model', ['qwen3.8-max-0902', 'qwen3.8-omni-flash'])
+def test_reasoning_labels_stay_consistent_across_models_with_distinct_api_values(client, mode, model):
+    client.apply_theme(mode)
     client.providers.append(ProviderConfig('qwen', 'openai-compat', 'offline',
-                                           'qwen3.8-max-0902', provider='dashscope'))
-    client.provider_menu.addItem('qwen3.8-max-0902', 'qwen')
+                                           model, provider='dashscope'))
+    client.provider_menu.addItem(model, 'qwen')
     client.provider_menu.setCurrentIndex(3)
-    client.reasoning_menu.setCurrentIndex(1)
-    assert client.provider_menu.level_text() == 'Medium'
-    assert [item[0] for item in client.reasoning_menu.items] == ['Low', 'Medium', 'Extra High']
-    assert client._effective_provider_config(client.providers[3]).params['reasoning_effort'] == 'medium'
-    client.provider_menu.setCurrentIndex(0)
-    assert client.provider_menu.level_text() == 'High'
-    assert client._effective_provider_config(client.providers[0]).params['reasoning_effort'] == 'high'
+    root, choices = open_effort(client)
+    assert [row.text() for row in choices.rows] == ['Low', 'High', 'Max']
+    root.close()
+    for index, (title, key, api_value) in enumerate([
+        ('Low', 'low', 'low'), ('High', 'high', 'medium'), ('Max', 'max', 'xhigh'),
+    ]):
+        client.reasoning_menu.setCurrentIndex(index)
+        assert client.provider_menu.level_text() == title
+        assert client.preferences.reasoning_level == key
+        assert client._effective_provider_config(client.providers[3]).params['reasoning_effort'] == api_value
+        client.provider_menu.setCurrentIndex(0)
+        assert client.provider_menu.level_text() == title
+        assert [item[0] for item in client.reasoning_menu.items] == ['Low', 'High', 'Max']
+        assert client._effective_provider_config(client.providers[0]).params['reasoning_effort'] == key
+        client.provider_menu.setCurrentIndex(3)
+        assert client.provider_menu.level_text() == title
+    assert client.providers[0].params == client.providers[3].params == {}

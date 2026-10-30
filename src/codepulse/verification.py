@@ -27,12 +27,15 @@ def file_verification(report):
 class CompletionTracker:
     def __init__(self, project=None):
         self.project = Path(project or '.').resolve()
+        from .ui_quality import UIQuality
+        self.ui = UIQuality(self.project)
         self.operations = {}
         self.checks = []
         self.unverified_artifacts = {}
         self.position = 0
 
     def observe(self, call, result, *, read_only):
+        self.ui.observe(call, result)
         self.position += 1
         target = next((call.arguments[key] for key in ('path', 'url', 'command', 'page_id', 'action')
                        if call.arguments.get(key)), '')
@@ -130,8 +133,12 @@ class CompletionTracker:
                                 for item in self.unverified_artifacts.values()))
         status = ('needs_attention' if blocked else 'partial' if failures or failed_checks or unchecked
                   else 'completed' if operations or self.checks else 'answered')
+        ui = self.ui.assessment()
+        if ui['status'] == 'partial' and status not in {'needs_attention', 'partial'}:
+            status = 'partial'
         return {'status': status, 'checks': self.checks[-20:], 'failed_operations': failures,
+                'ui_quality': ui,
                 'unverified_operations': unchecked,
                 'unverified_artifacts': list(self.unverified_artifacts.values()),
                 'scope': 'explicit_checks' if explicit else 'observed_tool_results',
-                'not_checked': ['未声明的业务要求和内容正确性不会因模型结束回复而自动通过']}
+                'not_checked': ['未声明的业务要求和内容正确性不会因模型结束回复而自动通过', *ui['missing']]}

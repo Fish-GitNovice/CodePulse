@@ -106,6 +106,11 @@ class BaseTool:
                 elif kind == 'object':
                     if not isinstance(value, dict):
                         raise ValueError(f'{name} 必须是对象')
+                elif kind == 'boolean':
+                    # 注意 bool 是 int 的子类：这里必须判 bool 类型本身，
+                    # 不能用排除 int 的写法，否则 True/False 会被误拒。
+                    if not isinstance(value, bool):
+                        raise ValueError(f'{name} 必须是布尔值')
                 elif not isinstance(value, str):
                     raise ValueError(f"{name} 必须是字符串")
             for name in ("path", "command", "pattern"):

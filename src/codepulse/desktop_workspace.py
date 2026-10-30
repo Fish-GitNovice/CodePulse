@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from functools import lru_cache
 import shutil
 
-from PySide6.QtCore import QByteArray, QDir, QEvent, QRect, QRectF, QSize, Qt, QThreadPool, QTimer, Slot
+from PySide6.QtCore import QByteArray, QDir, QEvent, QPointF, QRect, QRectF, QSize, Qt, QThreadPool, QTimer, Slot
 from PySide6.QtGui import (QColor, QIcon, QKeySequence, QPainter, QPixmap, QShortcut,
                            QSyntaxHighlighter, QTextCharFormat, QTextFormat)
 from PySide6.QtSvg import QSvgRenderer
@@ -47,6 +47,16 @@ WORKSPACE_SNAP_DISTANCE = 24
 WORKSPACE_RESIZE_GRIP = 8
 
 ICONS = {
+    "tool_edit": '<path d="m15.5 4.5 4 4M4 20l4.5-1L20 7.5a2.8 2.8 0 0 0-4-4L4.5 15Z"/>'
+                 '<path d="m4.5 15 4.5 4"/>',
+    "tool_check": '<path d="M9 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4M9 12l4 4L22 5"/>',
+    "tool_video": '<rect x="3" y="5" width="18" height="14" rx="3"/><path d="m10 9 5 3-5 3Z"/>',
+    "tool_message": '<path d="M21 15a3 3 0 0 1-3 3H7l-4 3V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3Z"/>'
+                    '<path d="M7 9h9M7 13h6"/>',
+    "tool_skill": '<path d="m12 3 2.7 5.5L21 12l-6.3 3.5L12 21l-2.7-5.5L3 12l6.3-3.5Z"/>',
+    "tool_team": '<circle cx="9" cy="7" r="3"/><path d="M3 21v-3a6 6 0 0 1 12 0v3M17 4a3 3 0 0 1 0 6m2 4a5 5 0 0 1 2 4v3"/>',
+    "tool_plugin": '<path d="M8 3v5m8-5v5M5 8h14v4a7 7 0 0 1-14 0Zm7 11v3"/>',
+    "tool_weather": '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>',
     "copy": '<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 3H5a2 2 0 0 0-2 2v11"/>',
     "workspace": '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/>',
     "tree": '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/>',
@@ -90,6 +100,17 @@ def icon(kind, color, dpr=1.0, size=18):
 def icon_pixmap(kind, color, dpr=1.0, size=18):
     """同一套字形直接给 QPixmap，自绘控件（工作台动作行）画图标时不用再过 QIcon。"""
     return _render_pixmap(ICONS[kind], color, float(dpr), size)
+
+
+def paint_icon(painter, kind, color, rect):
+    """Paint the shared SVG raster once, aligned to physical screen pixels."""
+    ratio = painter.device().devicePixelRatioF()
+    size = min(rect.width(), rect.height())
+    pixmap = icon_pixmap(kind, color, ratio, size)
+    width, height = pixmap.width() / ratio, pixmap.height() / ratio
+    origin = QPointF(round((rect.x() + (rect.width() - width) / 2) * ratio) / ratio,
+                     round((rect.y() + (rect.height() - height) / 2) * ratio) / ratio)
+    painter.drawPixmap(origin, pixmap)
 
 
 @lru_cache(maxsize=512)
@@ -198,7 +219,7 @@ class WorkspaceEdge(QWidget):
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.fillRect(QRectF(0, 0, 1 / self.devicePixelRatioF(), self.height()),
-                             theme.token_color("border_strong"))
+                             theme.token_color("sidebar_border"))
 
 
 class ImageCanvas(QWidget):
@@ -476,8 +497,10 @@ class WorkbenchTabs(QTabBar):
 
     def tabSizeHint(self, index):
         from .desktop_typography import ui_px
-        text_width = self.fontMetrics().horizontalAdvance(self.tabText(index))
-        return QSize(max(ui_px(80), min(ui_px(144), text_width + ui_px(60))), ui_px(32))
+        # 宽度必须是常量：按「当前最长标题」算等宽会让整排标签在改标题时一起
+        # 重排——点「打开终端」把「新标签页」换成「xterm-256color」的那一帧，
+        # 所有标签同时变宽，用户看到的就是面板闪一下。
+        return QSize(ui_px(144), ui_px(32))
 
     def paintEvent(self, event):
         # Native labels center short titles across a wide tab and paint a torn
@@ -1058,6 +1081,7 @@ class FileWorkspace(QWidget):
         self._add_tab(self.TAB_HOME, None, "新标签页", "新标签页：打开浏览器、查看工作空间、查看变更或终端")
         self.tabs.setCurrentIndex(0)
         self._tab_changed(0)
+        self._terminal_warmed = False
         self.divider = WorkspaceEdge(self)
         self.divider.setObjectName('workspaceDivider')
         self.divider.raise_()
@@ -1067,8 +1091,9 @@ class FileWorkspace(QWidget):
         elevated, ink, muted, border, hover = (theme.token(key) for key in
                                                ("field", "ink", "muted", "border", "hover"))
         selection = theme.token("selected")
+        divider = theme.token("sidebar_border")
         self.setStyleSheet(f"""
-            QWidget#fileWorkspace {{ background:transparent; color:{ink}; border-left:1px solid {border}; }}
+            QWidget#fileWorkspace {{ background:transparent; color:{ink}; border:0; }}
             #fileWorkspace QWidget {{ color:{ink}; background:transparent; font-size:14px; font-weight:400; border:0; }}
             #fileWorkspace QPlainTextEdit {{ font-family:{typography.font_css(mono=True)}; font-size:15px; }}
             #fileWorkspace QTextBrowser {{ background:transparent; color:{ink}; selection-background-color:{selection}; selection-color:{ink}; padding:0; font-size:16px; }}
@@ -1076,8 +1101,8 @@ class FileWorkspace(QWidget):
             #fileWorkspace QTabBar#artifactViewModes::tab {{ border:0; padding:5px 10px; min-width:24px; color:{muted}; background:transparent; }}
             #fileWorkspace QTabBar#artifactViewModes::tab:selected {{ background:{elevated}; color:{ink}; border-radius:6px; }}
             #fileWorkspace QTabBar#artifactViewModes::tab:disabled {{ color:{theme.token('faint')}; }}
-            #fileWorkspace #workspaceHeader, #fileWorkspace #workspaceViewerBar {{ border-bottom:1px solid {border}; }}
-            #fileWorkspace #workspaceExplorer {{ background:transparent; border-right:1px solid {theme.token('border_strong')}; }}
+            #fileWorkspace #workspaceHeader, #fileWorkspace #workspaceViewerBar {{ border-bottom:1px solid {divider}; }}
+            #fileWorkspace #workspaceExplorer {{ background:transparent; border-right:1px solid {divider}; }}
             #fileWorkspace #workspaceMuted {{ color:{muted}; font-size:12px; }}
             #fileWorkspace #workspaceEmpty {{ color:{muted}; padding:24px; font-size:14px; }}
             #fileWorkspace #workspaceProjectMark {{ background:{elevated}; border-radius:7px; color:{muted}; font-size:19px; }}
@@ -1087,18 +1112,18 @@ class FileWorkspace(QWidget):
             #fileWorkspace #workspaceFileTitle {{ font-weight:700; color:{ink}; }}
             #fileWorkspace #workbenchActions {{ background:transparent; }}
             #fileWorkspace QPushButton#workbenchAction {{ background:transparent; border:0; padding:0; }}
-            #fileWorkspace #workspaceBrowserBar, #fileWorkspace #workspaceTerminalBar {{ border-bottom:1px solid {border}; }}
+            #fileWorkspace #workspaceBrowserBar, #fileWorkspace #workspaceTerminalBar {{ border-bottom:1px solid {divider}; }}
             #fileWorkspace #workspaceBrowserUrl {{ background:{elevated}; border:1px solid {border}; border-radius:7px; padding:6px 10px; }}
             #fileWorkspace #workspaceBrowserBody {{ background:transparent; }}
             #fileWorkspace #workspaceTerminalOutput {{ background:transparent; padding:10px 12px; }}
             #fileWorkspace #workspaceTerminalWhere {{ color:{muted}; font-size:12px; }}
             #fileWorkspace #workspaceTerminalMark {{ color:{muted}; }}
-            #fileWorkspace #workspaceTerminalPrompt {{ background:transparent; border-top:1px solid {border}; }}
+            #fileWorkspace #workspaceTerminalPrompt {{ background:transparent; border-top:1px solid {divider}; }}
             #fileWorkspace #workspaceTerminalInput {{ background:transparent; border:0; border-radius:0; padding:2px 0; }}
             #fileWorkspace QPushButton#workspaceBrowserAction, #fileWorkspace QPushButton#workspaceTerminalAction {{ color:{muted}; padding:4px 9px; border:1px solid {border}; border-radius:6px; }}
             #fileWorkspace QPushButton#workspaceBrowserAction:hover, #fileWorkspace QPushButton#workspaceTerminalAction:hover {{ background:{hover}; color:{ink}; }}
             #fileWorkspace QPushButton#workbenchEntry {{ text-align:left; color:{ink}; padding:7px 10px; border-bottom:1px solid {theme.token('hairline')}; border-radius:0; }}
-            #fileWorkspace #workspaceBreadcrumb {{ color:{muted}; padding:8px 14px; font-size:12px; border-bottom:1px solid {border}; }}
+            #fileWorkspace #workspaceBreadcrumb {{ color:{muted}; padding:8px 14px; font-size:12px; border-bottom:1px solid {divider}; }}
             #fileWorkspace #workspaceAttach {{ color:{ink}; padding:3px; border:0; border-radius:6px; }}
             #fileWorkspace #workbenchArtifactHeading {{ text-align:left; color:{muted}; padding:0 8px; }}
             #fileWorkspace QPushButton#workspaceChangeAction {{ color:{ink}; background:{elevated}; border:1px solid {border}; border-radius:7px; padding:5px 11px; }}
@@ -1124,7 +1149,7 @@ class FileWorkspace(QWidget):
             #fileWorkspace QTabBar::tab {{ background:transparent; color:{muted}; padding:6px 9px; border-radius:6px; max-width:180px; }}
             #fileWorkspace QTabBar::tab:selected {{ background:{selection}; color:{ink}; }}
             #fileWorkspace QTabBar::tab:hover {{ background:{hover}; }}
-            #fileWorkspace QTabBar#workspaceChangeSource {{ border-bottom:1px solid {border}; }}
+            #fileWorkspace QTabBar#workspaceChangeSource {{ border-bottom:1px solid {divider}; }}
             #fileWorkspace QTabBar#workspaceChangeSource::tab {{
                 padding:10px 12px; margin-right:4px; min-width:40px; max-width:120px;
                 border:0; border-bottom:2px solid transparent; border-radius:0;
@@ -1151,11 +1176,11 @@ class FileWorkspace(QWidget):
             #fileWorkspace #workspaceBrowserProgress {{ border:0; background:transparent; }}
             #fileWorkspace #workspaceBrowserProgress::chunk {{ background:{muted}; }}
             #fileWorkspace #workspaceFullTree::item {{ height:42px; font-size:15px; padding-left:5px; }}
-            #fileWorkspace #workspaceChangeSidebar {{ border-right:1px solid {border}; }}
+            #fileWorkspace #workspaceChangeSidebar {{ border-right:1px solid {divider}; }}
             #fileWorkspace #workspaceChangeTotals {{ color:{muted}; font-size:12px; padding:0; }}
             #fileWorkspace #workspaceChangedFiles {{ border:0; background:transparent; padding:0; }}
             #fileWorkspace #workspaceChangePrompt {{ color:{theme.token('faint')}; font-size:13px; padding:14px; }}
-            #fileWorkspace #workspaceChangeToolbar {{ padding:8px; border-bottom:1px solid {border}; }}
+            #fileWorkspace #workspaceChangeToolbar {{ padding:8px; border-bottom:1px solid {divider}; }}
             #fileWorkspace #workspaceDiff {{ border:0; border-radius:0; padding:8px; }}
             #fileWorkspace #workspaceTerminalOutput {{ padding:0; font-size:15px; background:transparent; }}
         """)
@@ -1193,6 +1218,30 @@ class FileWorkspace(QWidget):
         self.workspace_page.tree.viewport().update()
         for terminal in self._terminal_pages:
             terminal._render()
+
+    def warm_terminal(self):
+        """启动画面期间先把终端页的视口和样式初始化一次。
+
+        终端页第一次真正上屏时，QPlainTextEdit 要建视口、滚动条和字体度量，
+        会多发一次窗口级 LayoutRequest；主窗口是逐像素透明窗，那一下被 DWM
+        重新合成，用户点「打开终端」时看到对话区闪一下（重启后第一次必现）。
+        只在面板还没上屏时预热，避免提前把 PTY 拉起来。
+        """
+        if self._terminal_warmed or self._closed or not self.isHidden():
+            return
+        self._terminal_warmed = True
+        page = self.terminal_page
+        current = self.pages.currentWidget()
+        self.pages.setCurrentWidget(page)
+        page.ensurePolished()
+        page.output.ensurePolished()
+        layout = page.layout()
+        if layout is not None:
+            layout.activate()
+        # 强制渲染一帧：视口、字体度量、backing store 在这里全部就位，
+        # 用户第一次切到终端页时不再有任何首次初始化。
+        page.output.grab()
+        self.pages.setCurrentWidget(current)
 
     def sync_scrollbars(self, width=None):
         if width is None:
@@ -1755,8 +1804,18 @@ class FileWorkspace(QWidget):
             self._terminal_pages.append(terminal)
             self.pages.addWidget(terminal)
             self.sync_scrollbars()
-        return self._open_action_tab(self.TAB_TERMINAL, terminal, 'xterm-256color',
-                                     '在项目目录执行命令；cd 切换目录后命令跟着新目录跑')
+        # 切页、焦点转移和终端首帧渲染合并成一次上屏：中间任何一帧单独
+        # 露出来，透明主窗都会被 DWM 重新合成，用户看到的就是闪一下。
+        host = self.host
+        updates = host.updatesEnabled()
+        if updates:
+            host.setUpdatesEnabled(False)
+        try:
+            return self._open_action_tab(self.TAB_TERMINAL, terminal, 'xterm-256color',
+                                         '在项目目录执行命令；cd 切换目录后命令跟着新目录跑')
+        finally:
+            if updates:
+                host.setUpdatesEnabled(True)
 
     def open_file(self, path):
         path = Path(path).resolve()

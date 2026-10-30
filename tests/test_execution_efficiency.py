@@ -251,7 +251,9 @@ def test_reading_new_code_uses_full_reasoning_after_successful_edit(tmp_path):
     events = asyncio.run(collect())
     assert not any(event.err for event in events)
     assert (tmp_path / 'example.txt').read_text(encoding='utf-8') == 'after'
-    assert [r.routine_continuation for r in provider.requests] == [False, False, True, False]
+    # An edit introduces new implementation evidence; keep selected effort for
+    # reading/reviewing it rather than treating a saved file as completed work.
+    assert [r.routine_continuation for r in provider.requests] == [False, False, False, False]
 
 
 @pytest.mark.parametrize('protocol,model,provider_name,key', [

@@ -145,3 +145,25 @@ def test_new_snapshot_observes_external_file_changes_and_mapping_reads_are_safe(
     monkeypatch.delattr(yaml, 'CSafeLoader', raising=False)
     with pytest.raises(ConfigError):
         images.read_mapping(path)
+
+
+def test_model_reload_refreshes_video_settings_too(window):
+    """整页重载必须连视频段一起刷新。
+
+    以前 `replace_from_disk` 只重载图片段：文件被别的写入者改过之后，视频面板
+    还停在旧地址与旧工作流上，用户看到"配置改了但面板没变"，保存时再把旧值
+    写回去。
+    """
+    window._open_settings_now()
+    window._settings_dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(1)
+    page = window._settings_builder._models_page
+    path = project_config_path(window.project)
+    original = yaml.safe_load(path.read_text(encoding='utf-8'))
+    for text, address in (('first', 'http://video-a.invalid'), ('second', 'http://video-b.invalid')):
+        workflow = {'1': {'class_type': 'ExampleNode', 'inputs': {'text': text}}}
+        raw = dict(original)
+        raw['video_generation'] = {'workflow': workflow, 'base_url': address}
+        path.write_text(yaml.safe_dump(raw), encoding='utf-8')
+        page.replace_from_disk(window.providers, window.provider_index, path)
+        assert page.video_defaults['workflow'] == workflow
+        assert page.video_settings.server.text() == address

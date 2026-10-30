@@ -61,6 +61,22 @@ def notices(events) -> list[str]:
     return [event.notice for event in events if event.notice]
 
 
+@pytest.fixture(autouse=True)
+def backoff_delays(monkeypatch):
+    """退避只验证"等了多少秒"，不真的等。
+
+    5 次退避合计 60 秒，真睡会把整个套件拖成分钟级；需要断言实际等待的用例
+    自己再 monkeypatch 一次 `asyncio.sleep`，后设的覆盖这里。
+    """
+    waited: list[float] = []
+
+    async def record(delay):
+        waited.append(delay)
+
+    monkeypatch.setattr(asyncio, 'sleep', record)
+    return waited
+
+
 def error_of(events):
     for event in events:
         if event.err:
@@ -75,23 +91,23 @@ TOOL_ROUND = [TextDelta("准备读取"),
 
 
 def test_retry_budget_is_shared_by_the_whole_turn(tmp_path):
-    """一轮里的第二个请求不能把计数清零、从 1/3 重来。"""
+    """一轮里的第二个请求不能把计数清零、从 1/5 重来。"""
     upstream = UpstreamError("上游返回 503：服务暂时不可用。")
-    scripts = [[upstream], [upstream], [upstream], TOOL_ROUND, [upstream], [upstream]]
+    scripts = [[upstream] for _ in range(STREAM_MAX_RETRIES)] + [TOOL_ROUND, [upstream]]
     events, provider = run(tmp_path, scripts)
 
+    delays = [min(2 ** n, 30) for n in range(1, STREAM_MAX_RETRIES + 1)]
     assert notices(events) == [
-        f"上游服务暂时不可用，2 秒后自动重试（第 1/{STREAM_MAX_RETRIES} 次）…",
-        f"上游服务暂时不可用，4 秒后自动重试（第 2/{STREAM_MAX_RETRIES} 次）…",
-        f"上游服务暂时不可用，8 秒后自动重试（第 3/{STREAM_MAX_RETRIES} 次）…",
+        f"上游服务暂时不可用，{delay} 秒后自动重试（第 {index}/{STREAM_MAX_RETRIES} 次）…"
+        for index, delay in enumerate(delays, start=1)
     ]
-    # 3 次失败 + 1 次成功的工具轮 + 第 2 轮的 1 次失败 = 5 次请求。
-    # 第 5 次失败时预算已用光，直接收场，不再冒出「第 4/3 次」或重置回「第 1/3 次」。
-    assert provider.calls == 5
+    # 5 次失败 + 1 次成功的工具轮 + 第 2 轮的 1 次失败 = 7 次请求。
+    # 第 7 次失败时预算已用光，直接收场，不再冒出「第 6/5 次」或重置回「第 1/5 次」。
+    assert provider.calls == STREAM_MAX_RETRIES + 2
     err = error_of(events)
     assert err is not None
     assert "不再重试" in str(err)
-    assert "已自动重试 3 次" in str(err)
+    assert f"已自动重试 {STREAM_MAX_RETRIES} 次" in str(err)
 
 
 def test_reason_line_separates_upstream_from_local_network(tmp_path):
@@ -109,12 +125,12 @@ def test_exhausted_retries_stop_promising_a_retry(tmp_path):
     upstream = UpstreamError("上游返回 503：服务暂时不可用。")
     events, provider = run(tmp_path, [[upstream] for _ in range(8)])
 
-    assert provider.calls == STREAM_MAX_RETRIES + 1     # 首发 + 3 次重试
+    assert provider.calls == STREAM_MAX_RETRIES + 1     # 首发 + 5 次重试
     assert len(notices(events)) == STREAM_MAX_RETRIES
     err = error_of(events)
     assert isinstance(err, UpstreamError)               # 类型保留，措辞不保留
     assert "不再重试" in str(err)
-    assert "已自动重试 3 次" in str(err)
+    assert f"已自动重试 {STREAM_MAX_RETRIES} 次" in str(err)
 
 
 def test_a_failed_stream_that_already_emitted_is_not_replayed(tmp_path):
@@ -128,6 +144,50 @@ def test_a_failed_stream_that_already_emitted_is_not_replayed(tmp_path):
 def test_retry_after_header_wins_over_backoff(tmp_path):
     events, _ = run(tmp_path, [[RateLimitError("限流", retry_after=12.0)]])
     assert "12 秒后自动重试" in notices(events)[0]
+
+
+def test_retry_events_distinguish_backoff_from_reconnecting(tmp_path, monkeypatch):
+    async def no_wait(delay):
+        assert delay == 2
+
+    monkeypatch.setattr(asyncio, 'sleep', no_wait)
+    events, provider = run(tmp_path, [[NetworkError('offline')], [TextDelta('恢复'), StreamEnd()]])
+    waiting, connecting = [event.retry for event in events if event.retry is not None]
+    assert provider.calls == 2
+    assert waiting.reason == '网络连接失败'
+    assert waiting.attempt == connecting.attempt == 1
+    assert waiting.limit == connecting.limit == STREAM_MAX_RETRIES
+    assert waiting.retry_at is not None and connecting.retry_at is None
+    assert error_of(events) is None
+
+
+def test_stopping_during_backoff_never_starts_another_request(tmp_path, monkeypatch):
+    async def check():
+        entered = asyncio.Event()
+        blocker = asyncio.Event()
+
+        async def wait_for_cancel(delay):
+            entered.set()
+            await blocker.wait()
+
+        monkeypatch.setattr(asyncio, 'sleep', wait_for_cancel)
+        provider = ScriptedProvider([[NetworkError('offline')], [TextDelta('不得发送'), StreamEnd()]])
+        conversation = Conversation()
+        conversation.add_user('task')
+        agent = Agent(provider, new_default_registry(tmp_path), 'system', cwd=str(tmp_path))
+
+        async def collect():
+            return [event async for event in agent.run(conversation)]
+
+        task = asyncio.create_task(collect())
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        task.cancel()
+        events = await task
+        assert provider.calls == 1
+        assert any(event.stop_reason == 'cancelled' for event in events)
+        assert all(event.retry.retry_at is not None for event in events if event.retry)
+
+    asyncio.run(check())
 
 
 def test_post_tool_stall_recovers_without_re_running_the_tool(tmp_path):
@@ -145,3 +205,25 @@ def test_post_tool_stall_recovers_without_re_running_the_tool(tmp_path):
     assert f"上游服务暂时不可用，2 秒后自动重试（第 1/{STREAM_MAX_RETRIES} 次）…" in notices(events)
     assert error_of(events) is None
     assert any(event.text == "图片已生成并保存。" for event in events)
+
+
+def test_long_retry_after_fails_fast_instead_of_waiting_minutes(tmp_path, monkeypatch):
+    """429 要求等 10 分钟时不照单全收：超过退避上限就收场，把决定权交回用户。
+
+    照单全收会让倒计时走十分钟、这一轮一直被占着；提前重试又只会再吃一个 429。
+    """
+    waited = []
+
+    async def record(delay):
+        waited.append(delay)
+
+    monkeypatch.setattr(asyncio, 'sleep', record)
+    events, provider = run(tmp_path, [[RateLimitError("限流", retry_after=600.0)],
+                                      [TextDelta("不该发送")]])
+
+    assert provider.calls == 1
+    assert waited == []                                 # 一次都没等
+    assert notices(events) == []
+    err = error_of(events)
+    assert isinstance(err, RateLimitError)
+    assert "600 秒" in str(err) and "已停止本轮自动重试" in str(err)

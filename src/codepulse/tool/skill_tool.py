@@ -14,6 +14,7 @@ from ..skills.types import ToolSpec
 from .base import Result, truncate
 from .ctx import cwd_from_ctx
 from ..process_runtime import run_process
+from ..process_guard import ProcessProtectionError
 
 SKILL_TIMEOUT = 30.0
 
@@ -53,6 +54,8 @@ class SkillTool:
                 argv=self._argv(), stdin=payload, cwd=cwd_from_ctx() or self.spec.base_dir,
                 timeout=SKILL_TIMEOUT, output_limit=8192,
             )
+        except ProcessProtectionError as exc:
+            return Result(str(exc), True, 'process_protected')
         except OSError as exc:
             return Result(f"无法执行专属工具脚本：{exc}", True, "skill_tool_error")
         if captured.timed_out:

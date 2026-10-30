@@ -1067,8 +1067,8 @@ def test_workspace_has_a_visible_separator_from_the_conversation(window):
     # pixel instead of painting a wide strip between the two surfaces.
     rendered = workspace.divider.grab().toImage()
     middle = rendered.height() // 2
-    assert rendered.pixelColor(0, middle) == theme.token_color('border')
-    assert rendered.pixelColor(1, middle) != theme.token_color('border')
+    assert rendered.pixelColor(0, middle) == theme.token_color('sidebar_border')
+    assert rendered.pixelColor(1, middle) != theme.token_color('sidebar_border')
 
 
 def test_new_workspace_starts_with_a_new_tab_and_changes_stay_reachable(window):
@@ -1246,7 +1246,9 @@ def test_terminal_tab_runs_commands_in_a_persistent_shell(window):
 
 @pytest.mark.parametrize("dpr", [1.0, 1.25, 1.5, 2.0])
 @pytest.mark.parametrize("kind", ["folder", "folder_open", "file", "code", "directory", "project",
-                                   "workspace", "refresh", "search", "image"])
+                                   "workspace", "refresh", "search", "image", "html_color",
+                                   "code_color", "document_color", "sheet_color", "file_color",
+                                   "markdown_color", "python", "config_color", "image_color", "video_color"])
 def test_workspace_icons_keep_all_edges_at_high_dpi(qapp, kind, dpr):
     from codepulse.desktop_workspace import icon
 

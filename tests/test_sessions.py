@@ -215,6 +215,7 @@ def test_time_ago_buckets():
     assert time_ago(now - 30) == "30 秒前"
     assert time_ago(now - 120) == "2 分钟前"
     assert time_ago(now - 7200) == "2 小时前"
+    assert time_ago(now - 90000) == "昨天"
     assert time_ago(now - 172800) == "2 天前"
 
 
@@ -471,3 +472,71 @@ def test_first_screen_probe_keeps_the_newest_snapshot_reset(tmp_path, monkeypatc
     monkeypatch.setattr(sessions_module, "_PROBE_WINDOW_BYTES", 256)
     work = sessions_module.first_screen_work(str(tmp_path), "compacted", records=48)
     assert work == sum(record_display_chars(m) for m in compacted.messages())
+
+
+def test_record_session_model_appends_without_touching_messages(tmp_path):
+    """换模型只追加一条 metadata：历史原样，下次打开就是这个模型。"""
+    conversation = _make_conversation()
+    save_session(str(tmp_path), "picked", conversation, title="会话")
+
+    assert sessions_module.record_session_model(str(tmp_path), "picked", model="model-b", provider="beta")
+
+    meta, loaded = load_session(str(tmp_path), "picked")
+    assert (meta.model, meta.provider) == ("model-b", "beta")
+    assert [m.content for m in loaded.history] == [m.content for m in conversation.history]
+    # 再记一遍同样的模型不重复写（避免每次点都长一行）。
+    assert not sessions_module.record_session_model(str(tmp_path), "picked", model="model-b", provider="beta")
+
+
+def test_record_session_model_ignores_missing_sessions(tmp_path):
+    """不能因为点了一下模型就在磁盘上凭空造出空会话。"""
+    assert not sessions_module.record_session_model(str(tmp_path), "never-created", model="model-a")
+    assert not sessions_module.get_session_file_path(str(tmp_path), "never-created").parent.exists()
+
+
+def test_record_session_model_survives_a_crashed_tail(tmp_path):
+    """崩溃留下的半行先补换行，新记录不能和它粘成一条坏行。"""
+    save_session(str(tmp_path), "crashy", _make_conversation(), title="会话")
+    archive = sessions_module.get_session_file_path(str(tmp_path), "crashy")
+    with archive.open("a", encoding="utf-8") as handle:
+        handle.write('{"role": "assistant", "content": "半截')
+
+    assert sessions_module.record_session_model(str(tmp_path), "crashy", model="model-c", provider="gamma")
+
+    meta, loaded = load_session(str(tmp_path), "crashy")
+    assert meta.model == "model-c"
+    assert loaded.history[0].content == "帮我看看这个仓库"
+
+
+def test_record_session_model_appends_without_touching_messages(tmp_path):
+    """换模型只追加一条 metadata：历史原样，下次打开就是这个模型。"""
+    conversation = _make_conversation()
+    save_session(str(tmp_path), "picked", conversation, title="会话")
+
+    assert sessions_module.record_session_model(str(tmp_path), "picked", model="model-b", provider="beta")
+
+    meta, loaded = load_session(str(tmp_path), "picked")
+    assert (meta.model, meta.provider) == ("model-b", "beta")
+    assert [m.content for m in loaded.history] == [m.content for m in conversation.history]
+    # 再记一遍同样的模型不重复写（避免每次点都长一行）。
+    assert not sessions_module.record_session_model(str(tmp_path), "picked", model="model-b", provider="beta")
+
+
+def test_record_session_model_ignores_missing_sessions(tmp_path):
+    """不能因为点了一下模型就在磁盘上凭空造出空会话。"""
+    assert not sessions_module.record_session_model(str(tmp_path), "never-created", model="model-a")
+    assert not sessions_module.get_session_file_path(str(tmp_path), "never-created").parent.exists()
+
+
+def test_record_session_model_survives_a_crashed_tail(tmp_path):
+    """崩溃留下的半行先补换行，新记录不能和它粘成一条坏行。"""
+    save_session(str(tmp_path), "crashy", _make_conversation(), title="会话")
+    archive = sessions_module.get_session_file_path(str(tmp_path), "crashy")
+    with archive.open("a", encoding="utf-8") as handle:
+        handle.write('{"role": "assistant", "content": "半截')
+
+    assert sessions_module.record_session_model(str(tmp_path), "crashy", model="model-c", provider="gamma")
+
+    meta, loaded = load_session(str(tmp_path), "crashy")
+    assert meta.model == "model-c"
+    assert loaded.history[0].content == "帮我看看这个仓库"

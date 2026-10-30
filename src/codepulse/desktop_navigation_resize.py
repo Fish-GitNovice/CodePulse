@@ -1,0 +1,175 @@
+"""Resize the navigation edge, with deliberate half-width collapse gestures."""
+from dataclasses import dataclass
+
+from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
+from PySide6.QtWidgets import QApplication, QWidget
+
+
+@dataclass
+class _EdgeDrag:
+    initial_closed: bool
+    initial_width: int
+    closed: bool
+    width: int
+    anchor_x: float
+    resize_x: float
+    resize_width: int
+    grab_offset: float
+    awaiting_rejoin: bool = False
+
+
+class NavigationResizeHandle(QWidget):
+    DEFAULT_WIDTH = 268
+    MAX_WIDTH = 400
+    HIT_WIDTH = 8
+    CLOSED_INSET = 4
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.window = window
+        self.sidebar = window.navigation_sidebar
+        self.expanded_width = self.sidebar.width()
+        self._drag = None
+        self.setObjectName('navigationResizeHandle')
+        self.setProperty('preserveEditorSelection', True)
+        self.setStyleSheet('QWidget#navigationResizeHandle { background:transparent; border:0; }')
+        self.setCursor(Qt.CursorShape.SplitHCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName('调整左侧面板宽度')
+        self.setAccessibleDescription('拖动调整宽度；缩到默认宽度后再向左拖过一半收起；向右拖过一半展开；Esc 取消')
+        window.installEventFilter(self)
+        self.sidebar.installEventFilter(self)
+        self.sync_geometry()
+
+    @property
+    def dragging(self):
+        return self._drag is not None
+
+    @property
+    def crowded_width(self):
+        return 1160 + max(0, self.expanded_width - self.DEFAULT_WIDTH)
+
+    def sync_geometry(self):
+        bar = getattr(self.window, 'window_bar', None)
+        top = bar.geometry().bottom() + 1 if bar is not None else self.sidebar.y()
+        edge = (self.CLOSED_INSET if self.sidebar.isHidden() else
+                self.sidebar.mapTo(self.window, QPoint(self.sidebar.width(), 0)).x() - 1)
+        # Leave the outer window corners free for native window resizing.
+        self.setGeometry(edge, top, self.HIT_WIDTH, max(0, self.window.height() - top - 8))
+        self.setToolTip('向右拖过侧栏宽度的一半以展开' if self.sidebar.isHidden() else
+                        '拖动调整宽度，缩到默认宽度后再向左拖过一半以收起')
+        self.raise_()
+        self.show()
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if watched is self.window and kind == QEvent.Type.WindowDeactivate:
+            self.cancel_drag()
+        if kind in (QEvent.Type.Resize, QEvent.Type.Move, QEvent.Type.Show,
+                    QEvent.Type.Hide, QEvent.Type.LayoutRequest):
+            self.sync_geometry()
+        return False
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            return super().mousePressEvent(event)
+        closed = self.sidebar.isHidden()
+        width = self.expanded_width if closed else self.sidebar.width()
+        x = event.globalPosition().x()
+        offset = (self.HIT_WIDTH / 2 - 1 if closed else
+                  x - self.sidebar.mapToGlobal(QPoint(width, 0)).x())
+        self._drag = _EdgeDrag(closed, width, closed, width, x, x, width, offset)
+        self.setFocus(Qt.FocusReason.MouseFocusReason)
+        self.grabMouse()
+        event.accept()
+
+    def _track(self, event):
+        drag = self._drag
+        x = event.globalPosition().x()
+        previous = (drag.closed, drag.width)
+        # Resize freely down to the default width. Like WorkspaceEdge, only
+        # movement beyond that limit counts towards snapping the panel closed.
+        if drag.closed:
+            drag.anchor_x = min(drag.anchor_x, x)
+            if x - drag.anchor_x > drag.width / 2:
+                drag.closed = False
+                drag.anchor_x = x
+                # The restored edge can be ahead of the pointer. Wait for it
+                # to catch up before allowing ordinary widening to resume.
+                drag.resize_x = self.sidebar.mapToGlobal(QPoint(drag.width, 0)).x() + drag.grab_offset
+                drag.resize_width = drag.width
+                drag.awaiting_rejoin = True
+        elif drag.awaiting_rejoin and x < drag.resize_x:
+            # After a snap, a short reversal must not instantly close again.
+            # Only the minimum-width panel supports a close pull in this gap.
+            if drag.width == self.DEFAULT_WIDTH and drag.anchor_x - x > drag.width / 2:
+                drag.closed = True
+                drag.anchor_x = x
+            else:
+                drag.anchor_x = max(drag.anchor_x, x)
+        else:
+            drag.awaiting_rejoin = False
+            extra = x - drag.resize_x
+            requested = drag.resize_width + extra
+            if abs(extra) >= QApplication.startDragDistance() or drag.width != drag.resize_width:
+                drag.width = max(self.DEFAULT_WIDTH, min(self.MAX_WIDTH, round(requested)))
+            if requested < self.DEFAULT_WIDTH / 2:
+                drag.closed = True
+                drag.anchor_x = x
+        if previous != (drag.closed, drag.width):
+            self._present(drag.closed, drag.width)
+
+    def mouseMoveEvent(self, event):
+        if not self.dragging:
+            return super().mouseMoveEvent(event)
+        self._track(event)
+        event.accept()
+
+    def _present(self, closed, width):
+        self.sidebar.setFixedWidth(width)
+        self.sidebar.setVisible(not closed)
+        self.window.layout().activate()
+        self.sync_geometry()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton or not self.dragging:
+            return super().mouseReleaseEvent(event)
+        self._track(event)
+        drag = self._drag
+        opening = not drag.closed
+        self.expanded_width = drag.width
+        self._end_drag()
+        self.sidebar.setFixedWidth(self.expanded_width)
+        if drag.closed != drag.initial_closed:
+            self.window._set_sidebar_visible(opening)
+        else:
+            # Failed gestures preserve both visibility and the saved preference.
+            self.sidebar.setVisible(opening)
+            QTimer.singleShot(0, self.window, self.window._layout_stage)
+        self.window.layout().activate()
+        self.sync_geometry()
+        event.accept()
+
+    def _end_drag(self):
+        self._drag = None
+        if QWidget.mouseGrabber() is self:
+            self.releaseMouse()
+
+    def cancel_drag(self):
+        if not self.dragging:
+            return
+        drag = self._drag
+        self._end_drag()
+        self._present(drag.initial_closed, drag.initial_width)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape and self.dragging:
+            self.cancel_drag()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+    def event(self, event):
+        if event.type() == QEvent.Type.UngrabMouse:
+            self.cancel_drag()
+        return super().event(event)

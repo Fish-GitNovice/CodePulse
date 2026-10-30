@@ -168,12 +168,13 @@ def draw_paper(
 
 
 def draw_hairline(painter: QPainter, x1: float, y: float, x2: float, *, color: str | None = None) -> None:
-    pen = QPen(QColor(color or theme.token("hairline")), 1)
-    pen.setCosmetic(True)
-    pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+    # Match the sidebar: a solid, aligned physical pixel at every display scale.
+    ratio = painter.device().devicePixelRatioF()
+    edge = round(y * ratio) / ratio
     painter.save()
-    painter.setPen(pen)
-    painter.drawLine(QPointF(x1, y), QPointF(x2, y))
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+    painter.fillRect(QRectF(x1, edge, x2 - x1, 1 / ratio),
+                     QColor(color or theme.token("sidebar_border")))
     painter.restore()
 
 
@@ -257,7 +258,8 @@ class SectionHeading(QPushButton):
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         from .desktop_navigation_animation import HeightDisclosure
-        self.chevron = ChevronAnimator(self, duration=HeightDisclosure.DURATION)
+        self.chevron = ChevronAnimator(self, duration=HeightDisclosure.DURATION,
+                                       easing=HeightDisclosure.EASING)
         self.chevron.changed.connect(self.update)
         self.toggled.connect(lambda checked: self.chevron.set_open(checked, animate=self.isVisible()))
 
@@ -306,12 +308,13 @@ class ChevronAnimator(QObject):
 
     changed = Signal()
 
-    def __init__(self, parent=None, *, duration: int = 180):
+    def __init__(self, parent=None, *, duration: int = 180,
+                 easing=QEasingCurve.Type.InOutCubic):
         super().__init__(parent)
         self._angle = 0.0
         self._animation = QPropertyAnimation(self, b"angle", self)
         self._animation.setDuration(duration)
-        self._animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self._animation.setEasingCurve(easing)
 
     @Property(float)
     def angle(self):

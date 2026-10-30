@@ -16,6 +16,10 @@ PERMISSION_CHOICES = (
 )
 PERMISSION_SHORT_TITLES = {"default": "默认权限", "bypassPermissions": "完全访问"}
 
+# 旧版本存在过、现在已经没有入口的档位。保留解析是为了不因为一个旧字段报错，
+# 但一律降到「默认」——绝不因为读到 acceptEdits 就放开写文件。
+LEGACY_PERMISSION_MODES = frozenset({"acceptEdits"})
+
 # 弹层文案区约 228px（每行约 17 字）：两档说明都收在三行内、末行接近写满。
 # 折成五行带短尾的旧文案用户已经打回过一次；加字前先跑
 # test_permission_hint_stays_three_lines_with_a_full_tail。
@@ -30,7 +34,20 @@ PERMISSION_HINTS = {
 def desktop_permission_mode(mode):
     # Older desktop profiles used a third, edit-only mode. Fall back to the
     # default approval policy rather than silently granting full access.
-    return "default" if mode == "acceptEdits" else mode
+    return "default" if mode in LEGACY_PERMISSION_MODES else mode
+
+
+def legacy_permission_notice(mode) -> str:
+    """旧档位被降级时给用户的一句实话；不是旧档位就返回空串。
+
+    以前这里只是悄悄换成「默认」：下拉框自己变回去、`/permission mode
+    acceptEdits` 还会回一句"已切换为 acceptEdits"，用户看到的是"设置没生效"。
+    安全上必须继续降级（不能因为一个旧字段就放开写文件），但得说清楚为什么。
+    """
+    if mode not in LEGACY_PERMISSION_MODES:
+        return ""
+    return ("旧版本的「允许编辑」权限已不可用，当前按「默认」权限运行（改动仍会先确认）；"
+            "需要直接改文件请在权限菜单选择「完全访问」。")
 
 
 class PermissionPopup(WhitePopup):

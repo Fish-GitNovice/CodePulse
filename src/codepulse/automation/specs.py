@@ -72,6 +72,9 @@ def validate(tool: str, arguments):
                     ('locator',) if action == 'click' else ('path',) if action == 'screenshot' else ())
         if any(not arguments.get(key) for key in required if key != 'value') or any(key not in arguments for key in required):
             raise ValueError(f'{action} 缺少参数：{", ".join(required)}')
+        if action in {'open', 'navigate'}:
+            from .browser import http_url
+            http_url(arguments['url'])
         if arguments.get('locator', {}).get('by') == 'role' and not arguments['locator'].get('role'):
             raise ValueError('角色定位需要 role')
         if arguments.get('full_page') and arguments.get('locator'):

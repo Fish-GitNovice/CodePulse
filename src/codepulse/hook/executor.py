@@ -32,6 +32,7 @@ from typing import Coroutine, Any
 from .matcher import lookup_path
 from .rule import ACTION_HTTP, ACTION_PROMPT, ACTION_SHELL, ACTION_SUBAGENT, HttpAction, Payload, Rule
 from ..process_runtime import run_process
+from ..process_guard import ProcessProtectionError
 from ..http_redirects import open_authenticated
 
 DEFAULT_TIMEOUT = 30.0
@@ -145,7 +146,7 @@ class Executor:
         data = marshal_payload(payload).encode("utf-8")
         try:
             captured = await run_process(command=command, stdin=data, timeout=timeout, output_limit=MAX_OUTPUT_BYTES)
-        except OSError as exc:
+        except (OSError, ProcessProtectionError) as exc:
             return ExecutionResult(error=f"cannot start shell: {exc}")
         if captured.timed_out:
             return ExecutionResult(error=f"timed out after {timeout:g}s")

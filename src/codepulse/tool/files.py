@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import time
+from pathlib import Path
 from typing import Any
 
 from .base import BaseTool, MAX_CONTENT, MAX_EDIT_BYTES, Result, schema
@@ -9,28 +11,55 @@ from ..mutations import BackupError, FileConflict, backup, run_mutation
 from ..document_text import DOCUMENT_SUFFIXES, read_document
 
 
-DEFAULT_READ_LINES = 200
+# 一次读 800 行：多数源文件一页读完。默认只给 200 行时，六七百行的文件要
+# 连翻三四页，模型每页都发一次完整工具调用——这就是"同一个文件连续读取
+# 三次"的主要来源。
+DEFAULT_READ_LINES = 800
 MAX_READ_LINE_CHARS = 2000
-MAX_READ_OUTPUT_CHARS = 32_000
+MAX_READ_OUTPUT_CHARS = 48_000
+MAX_READ_CACHE_ENTRIES = 256
 
 
 class ReadFile(BaseTool):
     name = "read"
     read_only = True
     timeout = 120
-    description = "读取文本或提取 PDF、Word(.docx)、Excel(.xlsx/.xlsm/.xls)文字与表格，文档最多32 MB、提取最多96 KB。扫描PDF自动本地OCR（最多20页/60秒，可能有识别误差）；Word提取常见公式，Excel附公式缓存与图表数据区域。原页图像请用read_document_image；校验或核算表格用validate_file。offset/limit 按提取文字行号分页，默认200行、最多2000行、32000字符。文本先search定位；独立文件可并行读取。"
+    description = "读取文本或提取 PDF、Word(.docx)、Excel(.xlsx/.xlsm/.xls)文字与表格，文档最多32 MB、提取最多96 KB。扫描PDF自动本地OCR（最多20页/60秒，可能有识别误差）；Word提取常见公式，Excel附公式缓存与图表数据区域。原页图像请用read_document_image；校验或核算表格用validate_file。offset/limit 按行分页，默认 800 行、48K 字符，能一次读完就不必分页。同一文件在内容未变化时的重复读取只返回提示（force=true 强制重读）。文本先search定位；独立文件可并行读取。"
     parameters = schema(["path"], path="文本、PDF、Word 或 Excel 文件路径")
     parameters["properties"].update({
         "offset": {"type": "integer", "minimum": 1, "maximum": 10000000, "description": "起始行号，默认 1"},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "返回行数，默认 200；仅在确有需要时扩大范围"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "返回行数，默认 800；仅在确有需要时扩大范围"},
+        "force": {"type": "boolean", "description": "重复读取同一文件时强制返回内容，默认 False"},
     })
+
+    def __init__(self, cwd: Path | str, sandbox=None) -> None:
+        super().__init__(cwd, sandbox)
+        # 会话级读取记录：路径 -> (文件戳, 起始行, 结束行, 是否完整, 时间)。
+        # 模型忘了自己读过、或探索阶段来回翻同一个文件时，直接提示而不是
+        # 把同一份内容再灌一遍上下文。
+        self._reads: dict[str, dict[str, Any]] = {}
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         def read() -> Result:
             path = self.path(args["path"])
             offset, limit = args.get("offset", 1), args.get("limit", DEFAULT_READ_LINES)
+            force = bool(args.get("force"))
             if path.suffix.lower() in DOCUMENT_SUFFIXES:
                 return self._read_document(path, offset, limit)
+            stat = path.stat()
+            stamp = (stat.st_mtime_ns, stat.st_size)
+            key = str(path)
+            cached = self._reads.get(key)
+            if (not force and cached is not None and cached["stamp"] == stamp
+                    and cached["complete"] and cached["offset"] <= offset):
+                # complete=True 表示整份文件都已进入上下文：这次请求不管要多少
+                # 行，内容都在缓存那一页里（limit 大于文件长度是常态——默认 800
+                # 行遇到 60 行的文件就会把条件撑破），所以只要求起点已读过。
+                return Result(
+                    f"该文件本次会话已读取（第 {cached['offset']}–{cached['end']} 行，内容未变化），"
+                    "上下文中已有这段内容，无需重复读取；确需重新加载时加 force=true。",
+                    code="already_read",
+                )
             with path.open("rb") as handle:
                 for _ in range(offset - 1):
                     part = handle.readline(MAX_CONTENT + 1)
@@ -75,6 +104,14 @@ class ReadFile(BaseTool):
             if clipped_line:
                 content += ("；" if truncated else "\n[truncated] ") + "部分长行仅展示前 2000 字符；需要完整长行时使用 search 定位或 run 定向处理，不要重复读取同一范围。"
             snapshot = (str(path), text) if offset == 1 and not truncated and not clipped_line else None
+            end = offset + len(shown) - 1
+            if len(self._reads) >= MAX_READ_CACHE_ENTRIES:
+                oldest = min(self._reads, key=lambda key_: self._reads[key_]["at"])
+                self._reads.pop(oldest)
+            self._reads[key] = {
+                "stamp": stamp, "offset": offset, "end": end,
+                "at": time.monotonic(), "complete": snapshot is not None,
+            }
             return Result(content or "（空文件或已到文件末尾）", file_snapshot=snapshot)
         return await asyncio.to_thread(read)
 

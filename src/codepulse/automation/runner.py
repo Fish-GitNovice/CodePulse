@@ -102,7 +102,7 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
     from ..permission import PermissionEngine
     from ..memory.instructions import load_instructions
     from ..prompt import build_system_prompt, render_skills_catalog
-    from ..skills import ActiveSkills, Catalog
+    from ..skills import ActiveSkills, Catalog, load_catalog_with_pending
     from ..tool import new_default_registry
     from ..tool.load_skill import LoadSkillTool
     from ..execution import ExecutionJournal, RecoveryBlocked
@@ -164,7 +164,9 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
         registry = new_default_registry(project)
         mcp, mcp_problems = await connect_background_mcp(project, policy, registry)
         active = ActiveSkills()
-        catalog = Catalog.load(project)
+        # 无人值守跑不了确认流程：未通过信任门的项目级 Skill 直接排除，
+        # 与交互两端「确认后才进目录」保持同一边界（见 skills/trust.py）。
+        catalog, _untrusted_skills = load_catalog_with_pending(project)
         registry.register(LoadSkillTool(catalog, active, registry))
         engine = PermissionEngine(project, mode=policy.get('permission_mode', 'default'), sandbox=registry.sandbox)
         blocked = list(mcp_problems)

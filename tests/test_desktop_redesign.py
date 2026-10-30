@@ -359,15 +359,21 @@ def test_workspace_narrow_window_keeps_library_independent(window, tmp_path):
     window.resize(940, 640)
     window.file_workspace.set_open(True)
     settle(window)
-    assert not window.navigation_sidebar.isVisible()
+    # 导航栏的显隐与宽度只跟用户手势、工具栏开关走（见 desktop_navigation_resize）：
+    # 窄窗口打开文件工作区不再自动折叠，聊天列被压窄是可以接受的代价。
+    sidebar = window.navigation_sidebar
+    assert sidebar.isVisible()
+    assert sidebar.width() == 268
     assert window.file_workspace.isVisible()
-    assert window.stage.width() >= 380
+    assert window.stage.width() > 0
     window.file_workspace.open_file(path)
     QTest.qWait(150)
     assert window.file_workspace.active_path == path
+    narrow_stage = window.stage.width()
     window.file_workspace.set_open(False)
     settle(window)
-    assert window.navigation_sidebar.isVisible()
+    assert sidebar.isVisible() and sidebar.width() == 268
+    assert window.stage.width() > narrow_stage
 
 
 def test_failed_settings_save_keeps_the_draft_open(window, monkeypatch):

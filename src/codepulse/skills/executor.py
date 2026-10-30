@@ -42,6 +42,7 @@ class Executor:
         *,
         permission_engine=None,
         permission_prompt=None,
+        hook_engine=None,
         version: str = "",
         max_iterations: int = MAX_ITERATIONS,
         provider_factory: Callable[[ProviderConfig], Provider] = new_provider,
@@ -56,12 +57,19 @@ class Executor:
         self.system_builder = system_builder
         self.permission_engine = permission_engine
         self.permission_prompt = permission_prompt
+        self.hook_engine = hook_engine
         self.version = version
         self.max_iterations = max_iterations
         self._provider_factory = provider_factory
         self._ready = ready or (lambda: True)
         self._file_history = file_history
         self._make_checkpoint = make_checkpoint
+
+    @staticmethod
+    def _resolve(value):
+        """宿主建好 Executor 之后才可能拥有引擎（桌面端权限/Hook 引擎按项目
+        绑定与回合重建），所以允许传零参 callable，fork 启动时再解析。"""
+        return value() if callable(value) else value
 
     async def execute(self, ui: "UI", name: str, args: str = "") -> None:
         """Slash 命令入口；LoadSkill 意图触发不走这里（它只激活，不执行）。"""
@@ -114,8 +122,11 @@ class Executor:
                         allowed_tools=skill.meta.allowed_tools or None,
                         system_prompt=self.system_builder(),
                         version=self.version,
-                        permission_engine=self.permission_engine,
+                        permission_engine=self._resolve(self.permission_engine),
                         permission_prompt=self.permission_prompt,
+                        # 与 Agent 工具子代理、团队队员同构：fork 也必须吃
+                        # PreToolUse/PostToolUse 拦截，不能成为 Hook 生命周期外的一支。
+                        hook_engine=self._resolve(self.hook_engine),
                         max_iterations=self.max_iterations,
                         cwd=ui.cwd(),
                         events=events,

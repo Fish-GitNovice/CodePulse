@@ -10,7 +10,7 @@ import time
 
 import pyte
 from PySide6.QtCore import QObject, QTimer, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QFont, QKeySequence, QTextCharFormat, QTextCursor
+from PySide6.QtGui import QColor, QFont, QKeySequence, QPalette, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import QApplication, QMenu, QPlainTextEdit, QTextEdit, QVBoxLayout, QWidget
 
 from . import desktop_theme as theme
@@ -172,6 +172,15 @@ class TerminalView(RevealScrollAreaMixin, QPlainTextEdit):
         self.document().setDocumentMargin(0)
         self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, True)
         self.setAccessibleName('交互终端')
+        # 第一帧就必须是透明的：QPlainTextEdit 在样式表生效前会用 palette 的
+        # Base 色铺满视口，那一帧是纯白——用户点「打开终端」时看到的"白色闪
+        # 一下"就是它。把 Base 直接设成透明，配合不自动填充背景，第一帧就
+        # 和面板底色一致。
+        palette = self.palette()
+        palette.setColor(QPalette.ColorRole.Base, QColor(0, 0, 0, 0))
+        self.setPalette(palette)
+        self.setAutoFillBackground(False)
+        self.viewport().setAutoFillBackground(False)
 
     def keyPressEvent(self, event):
         ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)

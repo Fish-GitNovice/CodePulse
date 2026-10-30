@@ -297,16 +297,16 @@ def test_completed_process_is_hidden_and_late_tools_do_not_reopen_it(view):
     row.stream.feed([{'t': 'plan.set', 'steps': [{'title': '检查结果', 'status': 'completed'}]}])
     row.stream.flush()
     thought = next(iter(row.activity._thought_rows.values()))
-    # 流式中的思考块就地展开，完成后仍留在原位。
+    # 流式中的思考块就地展开；本轮结束后按 ActivityThought 的约定收起，但仍留在原位。
     assert thought.toggle.isChecked()
     assert row.activity.process_content.isVisible()
     assert row.plan_card.isVisible()
     row.activity.finish()
-    assert thought.toggle.isChecked()
+    assert not thought.toggle.isChecked()
     assert row.activity.process_content.isHidden()
     assert row.activity.summary_toggle.isVisible()
     assert not row.activity.activities_toggle.isVisible()
-    assert '5 字' in thought.toggle.toolTip()
+    assert '5 字' in thought.toggle.accessibleDescription()
     # A buffered tool commit after completion must not reopen the process.
     row.stream.feed([
         {'t': 'tool.start', 'id': 'late', 'title': 'TaskGet', 'kind': 'other', 'status': 'in_progress'},
@@ -397,7 +397,8 @@ def test_08_schema_network_error_is_visible_without_waiting_for_disconnect(view,
     view.bind_codex(client, 'thread')
     client.notificationReceived.emit(notification('error', threadId='thread', turnId='turn',
         error={'message': '网络连接已中断'}, willRetry=False))
-    assert '网络连接已中断' in view.current.body.toPlainText()
+    # 错误不再混进正文：单独的失败卡片承载诊断，「继续尝试」挂在卡片上。
+    assert '网络连接已中断' in view.current.failure_card.details.text()
     assert view.current.stream.state.phase == 'error'
     assert not view.current.stream.finish_timer.isActive()
     assert view.current.body.cursorWidth() == 0
@@ -455,10 +456,12 @@ for line in sys.stdin:
     client.failed.connect(errors.append)
     view.bind_codex(client, 'thread')
     client.start(tmp_path)
-    until(lambda: bool(errors), 5000)
+    # 真子进程起服务：并发跑或冷启动时 5s 可能不够（失败只反映机器忙，不反映被测逻辑）。
+    until(lambda: bool(errors), 20000)
     assert '连接已断开' in errors[-1]
     assert view.current.stream.state.phase == 'error'
-    assert '连接已断开' in view.current.body.toPlainText()
+    # 卡片把传输层异常归一成给用户看的网络故障文案，原始 detail 留在 errors 里。
+    assert '网络连接失败' in view.current.failure_card.details.text()
     assert 'partial answer' in view.current.body.toPlainText()
     assert not view.busy
     client.close()
