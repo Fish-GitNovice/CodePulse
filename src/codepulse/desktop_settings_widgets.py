@@ -1,7 +1,7 @@
 """Native controls for the settings workspace."""
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QCheckBox, QPushButton, QFrame, QLabel, QBoxLayout, QGridLayout, QVBoxLayout, QScrollArea, QSizePolicy, QWidget
+from PySide6.QtWidgets import QCheckBox, QPushButton, QFrame, QLabel, QBoxLayout, QVBoxLayout, QScrollArea, QSizePolicy, QWidget
 from .desktop_settings_style import palette
 from .desktop_ui import mono_font, ui_font
 from .desktop_ui import AnimatedComboBox, draw_chevron
@@ -101,36 +101,6 @@ class CenteredSettingsPage(QScrollArea):
         if event.type() == QEvent.Type.Resize and hasattr(self, "content"):
             self._sync_width()
         return result
-
-
-class ThemeChoiceGroup(QWidget):
-    """Equal theme cards, stacked only when the content column is narrow."""
-
-    def __init__(self, choices, parent=None):
-        super().__init__(parent)
-        self.choices = choices
-        self.grid = QGridLayout(self)
-        self.grid.setContentsMargins(0, 0, 0, 0)
-        self.grid.setSpacing(14)
-        self._columns = 0
-        self._reflow(3)
-
-    def _reflow(self, columns):
-        if columns == self._columns:
-            return
-        while self.grid.count():
-            self.grid.takeAt(0)
-        for column in range(3):
-            self.grid.setColumnStretch(column, 0)
-        for index, choice in enumerate(self.choices):
-            self.grid.addWidget(choice, index // columns, index % columns)
-        for column in range(columns):
-            self.grid.setColumnStretch(column, 1)
-        self._columns = columns
-
-    def resizeEvent(self, event):
-        self._reflow(1 if self.width() < 360 else 3)
-        super().resizeEvent(event)
 
 
 class SettingRow(QFrame):

@@ -109,10 +109,6 @@ def fence_blocks(source: str, *, include_open=False):
     return blocks
 
 
-def fence_regions(source: str, *, include_open=False):
-    return [lines for _language, lines in fence_blocks(source, include_open=include_open)]
-
-
 class UTF8Stream:
     def __init__(self):
         self._decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')

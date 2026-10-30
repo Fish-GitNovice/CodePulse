@@ -78,18 +78,6 @@ def _linear(value: int) -> float:
     return channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
 
 
-def image_luminance(image: QImage, rect: QRect | None = None) -> float:
-    """一幅图（或它的一个区域）的平均相对亮度；空图返回 0（当作全黑）。"""
-    if image is None or image.isNull():
-        return 0.0
-    sample = image if rect is None else image.copy(rect)
-    if sample.isNull() or sample.width() < 1 or sample.height() < 1:
-        return 0.0
-    sample = sample.scaled(1, 1, Qt.AspectRatioMode.IgnoreAspectRatio,
-                           Qt.TransformationMode.SmoothTransformation)
-    return relative_luminance(sample.pixel(0, 0))
-
-
 def row_luminances(image: QImage, rect: QRect, *, rows=LANE_ROWS, columns=LANE_COLUMNS) -> list[float]:
     """逐行的壁纸亮度：每行取该行**最亮**的一格。
 

@@ -121,10 +121,6 @@ def font_css(stack=UI_STACK) -> str:
     return ", ".join(f"'{name}'" for name in stack)
 
 
-def make_font(widget, font: QFont) -> None:
-    widget.setFont(font)
-
-
 def text_width(text: str, font: QFont) -> int:
     return round(QFontMetricsF(font).horizontalAdvance(text))
 
