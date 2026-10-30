@@ -170,8 +170,11 @@ def test_mandatory_reasoning_summary_budget_stays_within_the_window(tmp_path):
 @pytest.mark.parametrize('model,level,expected_extra,expected_effort,title', [
     ('qwen3.6-flash', 'low', {'thinking_budget': 8_192}, None, 'Low'),
     ('qwen3.8-max-0902', 'low', {}, 'low', 'Low'),
-    ('qwen3.8-max-0902', 'high', {}, 'medium', 'Medium'),
-    ('qwen3.8-max-0902', 'max', {}, 'xhigh', 'Extra High'),
+    ('qwen3.8-max-0902', 'high', {}, 'medium', 'High'),
+    ('qwen3.8-max-0902', 'max', {}, 'xhigh', 'Max'),
+    ('qwen3.8-omni-flash', 'low', {}, 'low', 'Low'),
+    ('qwen3.8-omni-flash', 'high', {}, 'medium', 'High'),
+    ('qwen3.8-omni-flash', 'max', {}, 'xhigh', 'Max'),
 ])
 def test_qwen_request_carries_distinct_supported_levels(model, level, expected_extra, expected_effort, title):
     from test_provider_tools import FakeResponses, FakeStream

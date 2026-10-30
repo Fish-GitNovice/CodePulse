@@ -85,15 +85,28 @@ def test_reversing_a_transition_preserves_time_and_height(reveal):
 
 
 def test_chevron_reverses_at_the_same_time_as_its_disclosure(reveal):
-    chevron = ChevronAnimator(reveal.widget, duration=reveal.DURATION)
+    chevron = ChevronAnimator(reveal.widget, duration=reveal.DURATION, easing=reveal.EASING)
     chevron.set_open(True, animate=False)
     reveal.set_expanded(False, 300, animate=True)
     chevron.set_open(False)
     reveal.animation.setCurrentTime(160)
     chevron._animation.setCurrentTime(160)
+    assert chevron.angle / 180 == pytest.approx(reveal.widget.maximumHeight() / 300, abs=.01)
     angle = chevron.angle
     reveal.set_expanded(True, 300, animate=True)
     chevron.set_open(True)
     assert chevron._animation.currentTime() == reveal.animation.currentTime() == 160
     assert chevron.angle == angle
     assert chevron._animation.direction() == reveal.animation.direction()
+
+
+@pytest.mark.parametrize('expanded', [False, True])
+def test_disclosure_visibly_responds_on_the_first_frame(reveal, expanded):
+    reveal.set_expanded(not expanded, 300)
+    start = reveal.widget.maximumHeight()
+    reveal.set_expanded(expanded, 300, animate=True)
+    reveal.animation.setCurrentTime(16)
+    # A short list must move visibly on the first frame, instead of sitting
+    # almost still during a long ease-in that feels like a delayed click.
+    assert abs(reveal.widget.maximumHeight() - start) >= 300 * .15
+    assert reveal.DURATION <= 200

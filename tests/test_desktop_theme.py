@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QEvent, QSize, Qt
-from PySide6.QtGui import QColor, QPainter, QPalette, QPixmap
+from PySide6.QtGui import QColor, QImage, QPainter, QPalette, QPixmap
 from PySide6.QtWidgets import QApplication
 
 from codepulse import desktop_glass, desktop_theme as theme, desktop_typography as typography
@@ -24,6 +24,23 @@ def _restore_light_theme():
 
 
 # ── 调色板本身 ────────────────────────────────────────────────
+
+@pytest.mark.parametrize('mode', [theme.LIGHT, theme.DARK])
+@pytest.mark.parametrize('ratio', [1., 1.25, 1.5, 2.])
+def test_separators_match_sidebar_color_and_single_physical_pixel(mode, ratio):
+    from codepulse.desktop_ui import draw_hairline
+
+    theme.set_theme(mode)
+    image = QImage(round(40 * ratio), round(16 * ratio), QImage.Format.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(ratio)
+    image.fill(Qt.GlobalColor.transparent)
+    with QPainter(image) as painter:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        draw_hairline(painter, 0, 5, 40)
+    painted = [image.pixelColor(10, y) for y in range(image.height())
+               if image.pixelColor(10, y).alpha()]
+    assert painted == [theme.token_color('sidebar_border')]
+
 
 def test_light_mode_returns_literals_untouched():
     theme.set_theme(theme.LIGHT)

@@ -27,6 +27,10 @@ FONT_STACK_CSS = ", ".join(f"'{name}'" for name in FONT_STACK)
 BODY_SIZE = 14
 UI_SIZE = 14
 
+# Terminal transcripts use a quieter face than the file/code editor.
+TERMINAL_FONT_STACK = ('Cascadia Mono', 'Cascadia Code', 'Consolas', *FONT_STACK)
+TERMINAL_FONT_STACK_CSS = ', '.join(f"'{name}'" for name in TERMINAL_FONT_STACK)
+
 
 def font_weight(family=None, *, mono=False):
     """Regular system text; the optional rounded face has a native Medium face."""

@@ -11,7 +11,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QBrush, QColor, QCursor, QFont, QFontMetrics, QFontMetricsF, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextListFormat
 from PySide6.QtWidgets import (
     QApplication, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QLayout, QLineEdit, QPlainTextEdit, QPushButton,
@@ -23,13 +23,15 @@ from .agent import Phase
 # 行数增减估算与终端版共用（终端也要在工具行 / 回合汇总里显示 +A -D）；
 # 放在独立模块避免终端为了一个纯函数把 PySide6 拖进来。
 from .editstat import EDIT_TOOLS, edit_stats
-from .desktop_tools import tool_display, tool_summary
+from .failure_visibility import failure_state, recovered_tool_failures
+from .desktop_tools import failure_reason, quiet_tool_activity, tool_activity_title, tool_display, tool_icon, tool_summary
+from .toolnames import canonical_tool_name
 from .desktop_diff import DiffStatsLabel
 from .desktop_scaling import ABSOLUTE_TEXT
 from .desktop_tables import paint_tables, reflow_tables, style_tables, table_clipboard
 from .desktop_thinking import ThinkingLabel
-from .desktop_stream import MarkdownStream, ReasoningMarkdown, StreamRenderer
-from .desktop_scrollbars import RevealScrollBar, reveal_scrollbar_style
+from .desktop_stream import MarkdownStream, ReasoningMarkdown, StreamRenderer, regular_process_text
+from .desktop_scrollbars import ReasoningScrollBar, RevealScrollBar, reveal_scrollbar_style
 from .stream_widgets import PlanCard, PhaseBar, TurnFailureCard, span_text
 from .stream_markdown import fence_blocks, plain_response_labels
 from . import desktop_theme as theme
@@ -43,7 +45,7 @@ from .desktop_popup import POPUP_INK, POPUP_MARGIN, POPUP_MUTED, POPUP_RULE, Whi
 # 会真正改变**每条消息**长相的外观字段。其余字段（玻璃层不透明度、滚动条宽度）
 # 只影响对话区这个容器，改动它们时不必遍历消息树逐条重排富文本。
 MESSAGE_APPEARANCE_FIELDS = frozenset(
-    {"theme", "chat_font_size", "chat_font_family"}
+    {"theme", "chat_font_size", "chat_font_family", "stream_animation"}
 )
 
 
@@ -243,7 +245,8 @@ def show_text_context_popup(editor, event, *, link=""):
     if link:
         actions.append(("复制链接地址", "", lambda: QApplication.clipboard().setText(link), True))
     if writable:
-        actions.append(("粘贴", "Ctrl+V", editor.paste, bool(QApplication.clipboard().text())))
+        can_paste = bool(QApplication.clipboard().text()) if line_edit else editor.canPaste()
+        actions.append(("粘贴", "Ctrl+V", editor.paste, can_paste))
     actions.append(("全选", "Ctrl+A", editor.selectAll, bool(text)))
     for title, callback, enabled in getattr(editor, "message_actions", lambda: [])():
         actions.append((title, "", callback, enabled))
@@ -332,6 +335,38 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         super().resizeEvent(event)
         reflow_tables(self.document(), self.viewport().width(), self.font())
         self.resized.emit()
+
+    def createMimeDataFromSelection(self):
+        mime = super().createMimeDataFromSelection()
+        cursor = self.textCursor()
+        start, end = cursor.selectionStart(), cursor.selectionEnd()
+        previous = self.document().findBlock(start)
+        following = previous.next()
+        # Selecting a list row from its left margin can include the preceding
+        # paragraph terminator, although that terminator has no selected ink.
+        # Drop only this boundary, never strip user whitespace or code lines.
+        if (start < end and previous.text() and following.isValid()
+                and following.textList() is not None
+                and start == following.position() - 1 and end > following.position()):
+            cursor.setPosition(end)
+            cursor.setPosition(following.position(), QTextCursor.MoveMode.KeepAnchor)
+        first = self.document().findBlock(cursor.selectionStart())
+        if cursor.hasSelection() and first.textList() is not None:
+            if (mime.text().startswith('\n')
+                    and not cursor.selectedText().startswith(('\n', '\u2029', '\u2028'))):
+                # Qt's fragment export can itself prepend an empty paragraph
+                # to a list item, even when the cursor starts at its first glyph.
+                rich = QTextDocument()
+                target = QTextCursor(rich)
+                target.insertFragment(cursor.selection())
+                if not rich.firstBlock().text() and rich.firstBlock().next().textList() is not None:
+                    target.setPosition(0)
+                    target.deleteChar()
+                # Export the normalized document, not selectedText(): the
+                # latter exposes internal frame markers inside table selections.
+                mime.setText(rich.toPlainText())
+                mime.setHtml(rich.toHtml())
+        return mime
 
     def paintEvent(self, event):
         painter = QPainter(self.viewport())
@@ -456,19 +491,26 @@ class ContentHitButton(ui.KeyboardFocusMixin, QPushButton):
         # otherwise hiding details paints once before bottom-follow catches up.
         # setChecked() from streamed updates bypasses this hook, so automatic
         # thought expansion keeps its normal following behavior.
+        completed_activities = False
         transcript = self.parentWidget()
         while transcript is not None and not isinstance(transcript, ChatTranscript):
+            if isinstance(transcript, ActivityPanel) and transcript._finished:
+                completed_activities = True
             transcript = transcript.parentWidget()
         if self.isCheckable() and transcript is not None and self.isVisible():
             # 锚点按**方向**区分（nextCheckState 在状态翻转前调用，isChecked()
             # 还是旧值：未选中 = 这次点击是展开）：收起（或本来就在静止阅读）把
-            # 披露行钉在指针下，免得底跟计时器把用户正在看的位置拖走；**展开且
-            # 正在跟底则必须保持跟随**——展开时详情卡往下长，若钉在旧行上，用户
+            # 披露行钉在指针下，免得底跟计时器把用户正在看的位置拖走；**执行中展开且
+            # 正在跟底则保持跟随**——展开时详情卡往下长，若钉在旧行上，用户
             # 正盯着的直播状态（正在执行工具…的计时、随后落地的结果）会被顶出
             # 视野且不再自动滚动，等他手动滚下去才看到，感知上就是"对话闪了
             # 一下"。锚点一旦显式传入，relayout_batch 会把 follow_bottom 一并
             # 关掉，所以这里必须传 None 让 batch 走 following 分支。
-            expanding_while_following = not self.isChecked() and transcript.follow_bottom
+            # Archived lists and their children are reading interactions even
+            # when the restored page still follows its bottom. First expansion
+            # materializes many rows; following would scroll the clicked entry
+            # out of view and override _toggle_activities' nested anchor.
+            expanding_while_following = not self.isChecked() and transcript.follow_bottom and not completed_activities
             if expanding_while_following:
                 anchor = None
             else:
@@ -527,15 +569,15 @@ class ContentHitButton(ui.KeyboardFocusMixin, QPushButton):
 
 
 class RowTitle(ContentHitButton):
-    """工具行标题：动作写深、参数写浅，箭头紧跟文字。
+    """工具行标题：统一中性灰，文件链接和统计紧跟动作。
 
-    QPushButton 只有一种文字颜色，而这一行需要两段不同灰度（动作 / 参数），
-    所以整行自绘；`setText()` 仍然写完整文案，供读屏、工具提示与测试使用。
+    整行自绘；`setText()` 仍然写完整文案，供读屏、工具提示与测试使用。
     箭头画在文字尾部而不是行尾：行宽可能上千像素，箭头飘到最右边就和这一行
     脱开了。
     """
 
     CHEVRON_ROOM = 16
+    fileActivated = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -543,6 +585,9 @@ class RowTitle(ContentHitButton):
         self.arguments = ""
         self.opened = False
         self._inline_suffix = False
+        self.file_path = ""
+        self._file_pressed = False
+        self.suffix = None
         # Set font metrics and compact row height together after global scaling.
         self.setProperty(ABSOLUTE_TEXT, True)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
@@ -586,18 +631,46 @@ class RowTitle(ContentHitButton):
         self._inline_suffix = enabled
         self._fit_inline_suffix()
 
+    def set_file_path(self, path):
+        self.file_path = path
+        self._fit_inline_suffix()
+        self._sync_tooltip()
+        self.update()
+
+    def set_suffix(self, label):
+        self.suffix = label
+        label.setParent(self)
+        label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    def _suffix_room(self):
+        return self.suffix.sizeHint().width() + 6 if self.suffix is not None and not self.suffix.isHidden() else 0
+
+    def _argument_gap(self):
+        return 4 if self.file_path else 8
+
     def _fit_inline_suffix(self):
         width = 16777215
         if self._inline_suffix:
-            width = QFontMetrics(self.verb_font).horizontalAdvance(self.verb) + self.CHEVRON_ROOM
+            width = QFontMetrics(self.verb_font).horizontalAdvance(self.verb) + self.CHEVRON_ROOM + self._suffix_room()
             if self.arguments:
-                width += 8 + QFontMetrics(self.argument_font).horizontalAdvance(self.arguments)
+                width += self._argument_gap() + QFontMetrics(self.argument_font).horizontalAdvance(self.arguments)
         self.setMaximumWidth(width)
+        self._position_suffix()
+
+    def _position_suffix(self):
+        if self._suffix_room():
+            self.suffix.setGeometry(self._text_layout()[-1] + 6, 0,
+                                    self.suffix.sizeHint().width(), self.height())
+
+    def _shown_verb(self):
+        return QFontMetrics(self.verb_font).elidedText(
+            self.verb, Qt.TextElideMode.ElideRight,
+            max(0, self.width() - self.CHEVRON_ROOM - self._suffix_room()))
 
     def _text_layout(self):
-        verb_width = QFontMetrics(self.verb_font).horizontalAdvance(self.verb)
-        left, tail, shown = verb_width+8, verb_width, ''
-        room = max(0, self.width()-left-self.CHEVRON_ROOM)
+        verb_width = QFontMetrics(self.verb_font).horizontalAdvance(self._shown_verb())
+        left, tail, shown = verb_width+self._argument_gap(), verb_width, ''
+        room = max(0, self.width()-left-self.CHEVRON_ROOM-self._suffix_room())
         if self.arguments and room > 12:
             metrics = QFontMetrics(self.argument_font)
             shown = metrics.elidedText(self.arguments, Qt.TextElideMode.ElideRight, room)
@@ -605,23 +678,48 @@ class RowTitle(ContentHitButton):
         return verb_width, left, room, shown, tail
 
     def interactive_rect(self):
-        tail = self._text_layout()[-1]
+        tail = self._text_layout()[-1] + self._suffix_room()
         return QRect(0, 0, min(self.width(), tail+self.CHEVRON_ROOM), self.height())
+
+    def file_rect(self):
+        _, left, _, shown, tail = self._text_layout()
+        return QRect(left, 0, max(0, tail-left) if shown and self.file_path else 0, self.height())
+
+    def mousePressEvent(self, event):
+        self._file_pressed = (event.button() == Qt.MouseButton.LeftButton
+                              and self.file_rect().contains(event.position().toPoint()))
+        if self._file_pressed:
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._file_pressed:
+            self._file_pressed = False
+            if event.button() == Qt.MouseButton.LeftButton and self.file_rect().contains(event.position().toPoint()):
+                self.fileActivated.emit(self.file_path)
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
 
     def _sync_tooltip(self):
         # Fully visible labels already explain themselves. Only elided content
         # needs a preview; the full command stays in the click-to-open details.
         from .desktop_tooltip import TIP_MAX_WIDTH, wrap_tip_text
         shown = self._text_layout()[3]
-        clipped = (shown != self.arguments if self.arguments else
-                   QFontMetrics(self.verb_font).horizontalAdvance(self.verb) > self.width())
+        verb_clipped = self._shown_verb() != self.verb
+        clipped = verb_clipped or shown != self.arguments
         text = ""
-        if clipped and not self.opened:
+        if self.file_path:
+            text = self.file_path
+        elif clipped and not self.opened:
             width = max(1, min(typography.ui_px(TIP_MAX_WIDTH) - 24, self.width()))
-            text = wrap_tip_text(self.arguments or self.verb, ui.ui_font(13), width, max_lines=2)
+            text = wrap_tip_text(self.verb if verb_clipped else self.arguments, ui.ui_font(13), width, max_lines=2)
         self.setToolTip(text)
 
     def resizeEvent(self, event):
+        self._position_suffix()
         self._sync_tooltip()
         super().resizeEvent(event)
 
@@ -632,17 +730,18 @@ class RowTitle(ContentHitButton):
         verb_width, left, room, shown, tail = self._text_layout()
         painter.setFont(self.verb_font)
         hover = self._content_hover
-        painter.setPen(theme.token_color("ink" if hover else "ink_soft"))
+        ink = theme.token_color('activity_hover' if hover else 'activity_ink')
+        painter.setPen(ink)
         painter.drawText(QRect(0, 0, verb_width + 2, self.height()),
-                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.verb)
+                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._shown_verb())
         if shown:
             painter.setFont(self.argument_font)
-            painter.setPen(theme.token_color("ink" if hover else "ink_soft"))
+            painter.setPen(ink)
             painter.drawText(QRect(left, 0, room, self.height()),
                              Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, shown)
-        if self._content_hover or self.paints_keyboard_focus():
-            ui.draw_chevron(painter, QPointF(min(tail + 10, self.width()-6), self.height()/2), size=3.2,
-                            color=theme.token_color("muted"),
+        if self.property('persistentDisclosure') or self._content_hover or self.paints_keyboard_focus():
+            ui.draw_chevron(painter, QPointF(min(tail + self._suffix_room() + 10, self.width()-6), self.height()/2), size=3.2,
+                            color=ink,
                             direction="down" if self.opened else "right")
 
 
@@ -656,7 +755,7 @@ def card_label(text, *, color="@muted", size=13, weight=400):
 
 
 class ToolResultCard(QFrame):
-    """工具结果的结构化视图：只负责排版，底色由外层详情面提供。
+    """工具结果的结构化视图，使用工具详情共用的底色和字体。
 
     和"把原始文本塞进等宽代码框"的区别在于：这里按工具语义排版（天气成表、
     检索成列表），界面不提供参数 JSON 或技术日志入口。
@@ -887,11 +986,27 @@ class ToolGlyph(QLabel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedSize(18, 18)
+        self._symbol = None
+        self._icon_role = 'activity_ink'
+        self._icon_key = None
         self._pulsing = False
         self._origin = 0.0
         self._timer = QTimer(self)
         self._timer.setInterval(40)
         self._timer.timeout.connect(self.update)
+
+    def set_symbol(self, symbol, role):
+        self._symbol, self._icon_role = symbol, role
+        self._refresh_pixmap()
+
+    def _refresh_pixmap(self):
+        if self._symbol is None:
+            return
+        key = self._symbol, theme.token(self._icon_role), self.devicePixelRatioF()
+        if key != self._icon_key:
+            from .desktop_workspace import icon
+            self.setPixmap(icon(*key).pixmap(QSize(18, 18)))
+            self._icon_key = key
 
     def set_pulsing(self, on):
         on = bool(on)
@@ -906,6 +1021,7 @@ class ToolGlyph(QLabel):
         self.update()
 
     def paintEvent(self, event):
+        self._refresh_pixmap()
         pixmap = self.pixmap()
         if not self._pulsing or pixmap is None or pixmap.isNull():
             super().paintEvent(event)
@@ -921,18 +1037,25 @@ class ToolRecord(QFrame):
 
     def __init__(self, event, parent=None):
         super().__init__(parent)
-        self.tool_id, self.name = event.tool_id, event.name
+        self.tool_id, self.name = event.tool_id, canonical_tool_name(event.name)
         self.arguments = {}
         self.output = ""
         self.source_count = None
         self._deferred_content = None
         self.state = "requested"
         self.failed = False
+        self.quiet_failure = False
+        self._recovered_failure = False
+        self.result = None
+        self.execution_status = ''
+        self._failure_reason_output = None
+        self._failure_reason = ''
         self.user_toggled = False
         self.added = 0
         self.removed = 0
         self._stats_deferred = False
         self._card = None
+        self._card_dirty = True
         self._card_output = ""
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -952,17 +1075,18 @@ class ToolRecord(QFrame):
         self.toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.toggle.toggled.connect(self._toggle)
         self.toggle.clicked.connect(self._user_toggle)
+        self.toggle.fileActivated.connect(self._open_edited_file)
         header.addWidget(self.toggle, 1)
         self.stats = DiffStatsLabel()
         self.stats.setTextFormat(Qt.TextFormat.PlainText)
         theme.style_widget(self.stats, "background:transparent; border:none; color:@muted; font-size:13px;")
         self.stats.hide()
-        header.addWidget(self.stats, 0)
+        self.toggle.set_suffix(self.stats)
         layout.addLayout(header)
         self.details = QFrame()
         self.details.setObjectName("streamToolDetail")
         theme.style_widget(self.details,
-            "QFrame#streamToolDetail { background:transparent; border:0; border-left:1px solid @border; }")
+            "QFrame#streamToolDetail { background:transparent; border:0; }")
         detail = self._detail_layout = QVBoxLayout(self.details)
         detail.setContentsMargins(14, 10, 14, 10)
         detail.setSpacing(6)
@@ -1003,8 +1127,27 @@ class ToolRecord(QFrame):
     def _user_toggle(self):
         self.user_toggled = True
 
+    def _open_edited_file(self, name):
+        from .desktop_artifacts import open_artifact, workspace_for
+        workspace = workspace_for(self)
+        if workspace is None:
+            return
+        path = Path(name).expanduser()
+        if not path.is_absolute():
+            path = Path(workspace.host.project) / path
+        open_artifact(self, path)
+
     def summary(self):
         return tool_summary(self.arguments)
+
+    def failure_reason(self):
+        if not self.failed or self.state not in {'failed', 'notice', 'uncertain'}:
+            return ''
+        # Resize, hover and folding redraw the title; decode each result once.
+        if self._failure_reason_output is not self.output:
+            self._failure_reason_output = self.output
+            self._failure_reason = failure_reason(self.output)
+        return self._failure_reason
 
     @staticmethod
     def _arguments_are_large(arguments):
@@ -1034,42 +1177,44 @@ class ToolRecord(QFrame):
         return "$ "+str(command) if command is not None else json.dumps(self.arguments, ensure_ascii=False, indent=2) if self.arguments else "等待工具参数…"
 
     def _render_title(self):
-        verb = tool_display(self.name)[0]
-        prefix = {"requested": "准备", "start": "正在", "end": "已", "waiting": "等待授权 · ", "stopped": "已停止 · ", "failed": "执行失败 · "}[self.state]
-        from .desktop_workspace import ICONS, icon
-        ICONS.setdefault("tool_edit", '<path d="m15 4 5 5M4 16 16 4l4 4L8 20H4z"/>')
-        ICONS.setdefault("tool_terminal", '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/>')
-        ICONS.setdefault("tool_weather", '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>')
-        symbol = ("tool_edit" if self.name in EDIT_TOOLS else "tool_terminal" if self.name == "run"
-                  else "tool_weather" if self.name == "get_weather"
-                  else "image" if self.name in {"read_image", "generate_image", "generate_video"} else "search" if self.name in {"search", "find", "web_search"} else "file")
+        symbol = tool_icon(self.name)
         self.dot.setStyleSheet("background:transparent; border:0;")
-        self.dot.setPixmap(icon(symbol, theme.token("danger" if self.failed else "muted"), self.devicePixelRatioF()).pixmap(QSize(18, 18)))
+        self.dot.set_symbol(symbol, 'danger' if self.failed and not self.quiet_failure else 'activity_ink')
         # 执行中让图标自己呼吸，替代原来"一行蓝点 + 静态图标"的双重状态提示。
         self.dot.set_pulsing(self.state in {"requested", "start", "waiting"})
         self.kind.hide()
-        # 基础工具用英文工具名当标题（read / run / find…），不再拼中文前缀；
-        # 需要说清的状态（等待授权、已停止、失败）仍保留前缀。
-        title = verb if verb == self.name else prefix+verb
-        if verb == self.name and self.state in {"waiting", "stopped", "failed"}:
-            title = prefix+verb
+        reason = self.failure_reason()
+        title = tool_activity_title(self.name, self.state, reason)
         summary = self.summary()
-        if self.state == "end":
-            title = {"read_image": "查看图像", "generate_image": "生成图片", "generate_video": "生成视频", "web_search": "网页搜索",
-                     "web_fetch": "读取网页", "get_weather": "查询天气"}.get(self.name, title)
+        file_path = str(self.arguments.get('path') or '') if self.name in EDIT_TOOLS else ''
+        if file_path:
+            summary = file_path.replace('\\', '/').rsplit('/', 1)[-1]
+        if self.name in EDIT_TOOLS and self.state == 'end' and self.toggle.isChecked():
+            title, summary, file_path = '已编辑的文件', '', ''
         # Keep each operation identifiable in the timeline without opening its
         # arguments: paths, queries, commands, and locations stay in the row.
         # 动作与参数分成两段画（中间不插「·」），参数由 RowTitle 自己省略。
-        if hasattr(self, 'canonical_title'):
+        if hasattr(self, 'canonical_title') and tool_display(self.name)[1] == '工具':
             title, summary = self.canonical_title, ""
+            file_path = ''
+            if self.state in {'failed', 'notice', 'uncertain'}:
+                title = {'failed': '执行失败', 'notice': '未完成', 'uncertain': '结果不确定'}[self.state] + ' · ' + title
+            if reason:
+                title += f' · {reason}'
+        self.toggle.set_file_path(file_path)
         self.toggle.set_row(title, summary, self.toggle.isChecked())
         self.toggle.setAccessibleName(title+(" · "+summary if summary else ""))
         self.toggle.setAccessibleDescription("展开操作详情" if not self.toggle.isChecked() else "收起操作详情")
         self._render_stats()
+        quiet = self._recovered_failure or quiet_tool_activity(self.name, self.arguments, self.state, failed=self.failed)
+        if quiet or getattr(self, '_quiet_activity', False):
+            self.setVisible(not quiet)
+        self._quiet_activity = quiet
 
     def _render_stats(self):
         """Keep the line delta immediately after the edited filename."""
-        if self.state != 'end' or self.failed or (not self.added and not self.removed):
+        if (self.state != 'end' or self.failed or (not self.added and not self.removed)
+                or (self.name in EDIT_TOOLS and self.toggle.isChecked())):
             self.stats.hide()
             self.toggle.set_inline_suffix(False)
             return
@@ -1084,18 +1229,24 @@ class ToolRecord(QFrame):
         self.toggle.set_inline_suffix(True)
 
     def update_event(self, event):
+        self._card_dirty = True
         if event.arguments:
             self.arguments = event.arguments
         self.state = event.phase.value
         result = event.result
+        self.result = result
+        self.execution_status = event.execution_status
+        self.failed = result is not None and result.is_error
+        self.quiet_failure = False
         if result is not None:
             self.output = result.content
-            self.failed = result.is_error
-            if self.failed:
-                self.state = "failed"
-            self._stats_deferred = not self.toggle.isChecked() and self._arguments_are_large(self.arguments)
-            if not self._stats_deferred:
-                self.added, self.removed = edit_stats(self.name, self.arguments)
+            state = failure_state(result.is_error, result.code, self.execution_status)
+            self.quiet_failure = state == 'notice'
+            self.state = state
+            # Counting line breaks is cheap even for large files. Keep collapsed
+            # historical rows identical to the live row; defer only the details.
+            self._stats_deferred = False
+            self.added, self.removed = edit_stats(self.name, self.arguments)
         output = self.output if result is not None else "等待执行结果…"
         if not self.toggle.isChecked() and (len(output) > 30_000 or self._arguments_are_large(self.arguments)):
             # Restored tool details are collapsed. Avoid parsing and laying out
@@ -1110,6 +1261,7 @@ class ToolRecord(QFrame):
         self.changed.emit()
 
     def _set_content(self, arguments, output):
+        self._card_dirty = True
         if self.name == "generate_video":
             try:
                 data = json.loads(output)
@@ -1190,6 +1342,20 @@ class ToolRecord(QFrame):
 
     def _build_card(self, output):
         """Every operation exposes only its readable result view."""
+        if self.name in {'browser', 'browser_snapshot', 'open_preview', 'start_preview'}:
+            from .desktop_browser_detail import BrowserToolDetail
+            card = BrowserToolDetail(self.name, self.arguments, output,
+                                     failed=self.failed and not self.quiet_failure,
+                                     quiet_failure=self.quiet_failure, state=self.state, parent=self.details)
+            card.changed.connect(self.changed)
+            return card
+        if self.name in EDIT_TOOLS and not self.failed and self.state == 'end':
+            from .desktop_edit_preview import FileEditPreview
+            return FileEditPreview(self.name, self.arguments, self.details)
+        if self.name == 'run':
+            from .desktop_tool_details import shell_tool_card
+            return shell_tool_card(self.arguments, output, failed=self.failed and not self.quiet_failure,
+                                   state=self.state, parent=self.details)
         if self.name == 'read' and not self.failed and self.state == 'end':
             from .desktop_file_preview import FileReadPreview
             card = FileReadPreview(self.arguments, output, self.details)
@@ -1209,12 +1375,18 @@ class ToolRecord(QFrame):
                 if card is not None:
                     return card
         from .desktop_tool_details import readable_tool_card
-        return readable_tool_card(self.arguments, output, failed=self.failed,
-                                  state=self.state, parent=self.details)
+        return readable_tool_card(self.arguments, output, failed=self.failed and not self.quiet_failure,
+                                  state=self.state, parent=self.details,
+                                  compact_result=self.name in {'search', 'find'})
 
     def _sync_card(self):
-        """卡片只在展开时构建：恢复一页历史时，几十条记录都不必先排版。"""
-        card = self._build_card(self._card_output) if self.toggle.isChecked() else None
+        """Build on first opening or changed data; folding keeps the reading state."""
+        if not self.toggle.isChecked() or (self._card is not None and not self._card_dirty):
+            return
+        card = self._build_card(self._card_output)
+        if card is not None:
+            from .desktop_tool_style import apply_tool_detail_style
+            apply_tool_detail_style(card)
         if self._card is not None:
             self._card.hide()
             self._card.setParent(None)
@@ -1224,11 +1396,15 @@ class ToolRecord(QFrame):
             self._detail_layout.insertWidget(0, card)
             self._card = card
             card.show()
-        file_preview = card is not None and card.objectName() == 'fileReadPreview'
-        margin = 0 if file_preview else 14
-        self._detail_layout.setContentsMargins(margin, 0 if file_preview else 10, margin, 0 if file_preview else 10)
-        theme.style_widget(self.details, 'QFrame#streamToolDetail { background:transparent; border:0;'
-                           + ('' if file_preview else 'border-left:1px solid @border;') + ' }')
+        self._card_dirty = False
+        has_card = card is not None
+        self.layout().setAlignment(Qt.AlignmentFlag.AlignTop)
+        self._detail_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        margin = 0 if has_card else 14
+        self._detail_layout.setContentsMargins(margin, 0 if has_card else 10, margin, 0 if has_card else 10)
+        theme.style_widget(self.details, 'QFrame#streamToolDetail { border:0; '
+                           + ('background:transparent;' if has_card else
+                              'background:@shell_bg; border-radius:10px;') + ' }')
         self.content.hide()
 
     def resizeEvent(self, event):
@@ -1319,12 +1495,12 @@ class ActivityDisclosure(ContentHitButton):
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            ink = theme.token_color("ink" if self._content_hover else "muted")
+            ink = theme.token_color('activity_hover' if self._content_hover else 'activity_ink')
             if self.leading_symbol:
                 from .desktop_workspace import ICONS, icon
                 ICONS.setdefault('thought', '<ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(45 12 12)"/><ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(-45 12 12)"/><circle cx="12" cy="12" r="1"/>')
                 icon(self.leading_symbol, ink.name(), self.devicePixelRatioF()).paint(painter, 0, (self.height()-18)//2, 18, 18)
-            if self._content_hover or self.paints_keyboard_focus():
+            if self.property('persistentDisclosure') or self._content_hover or self.paints_keyboard_focus():
                 ui.draw_chevron(painter, QPointF(min(self._content_end()+10, self.width()-6), self.height()/2), size=3,
                                 color=ink, direction="down" if self.isChecked() else "right")
             painter.setPen(ink)
@@ -1335,7 +1511,7 @@ class ActivityDisclosure(ContentHitButton):
                 trailing = self._trailing_rect()
                 painter.save()
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(theme.token_color('ink_soft'))
+                painter.setBrush(ink)
                 painter.drawEllipse(QPointF(trailing.left()-10, self.height()/2), 1.9, 1.9)
                 painter.restore()
                 painter.drawText(trailing,
@@ -1347,8 +1523,7 @@ class ActivityDisclosure(ContentHitButton):
 class ActivityThought(QFrame):
     """Show the active thought, then collapse it at its timeline position."""
     changed = Signal()
-    # 流式期间单块的高度上限：思考再长也不把过程区顶成一整屏，超出部分在
-    # 块内滚动并跟随底部；本轮结束后放开上限，整段一次读完。
+    # Both live and completed reasoning stay inside the same bounded viewport.
     LIVE_HEIGHT = 240
 
     def __init__(self, parent=None, *, font=chat_font):
@@ -1362,9 +1537,10 @@ class ActivityThought(QFrame):
         self.markdown = None
         self._more_button = None
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(0, 4, 0, 4)
         layout.setSpacing(4)
         self.toggle = ActivityDisclosure(self)
+        self.toggle.setProperty('persistentDisclosure', True)
         self.toggle.label_font = ui.ui_font(14, 400, tracking=0)
         self.toggle.setFont(self.toggle.label_font)
         # 不再叠一枚「思考」图标：它画出来是个方框叉，和矢量图标混排时最像
@@ -1388,19 +1564,19 @@ class ActivityThought(QFrame):
         self.set_streaming(False)
         if self.markdown is not None:
             self.markdown.append(done=True, live=False)
+            self.browser.moveCursor(QTextCursor.MoveOperation.Start)
+            self.browser.verticalScrollBar().setValue(0)
         self._sync_label()
         self.changed.emit()
 
     def set_streaming(self, streaming):
-        """流式中限高滚动；结束后放开高度，整段思考一次读完。"""
+        """Only live reasoning follows new output; every state stays scrollable."""
         streaming = bool(streaming)
         if streaming == self.streaming:
             return
         self.streaming = streaming
         if self.browser is not None:
-            self.browser.setVerticalScrollBarPolicy(
-                Qt.ScrollBarPolicy.ScrollBarAsNeeded if streaming
-                else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self._fit()
 
     def append(self, text, *, live=False, allow=None):
@@ -1464,9 +1640,8 @@ class ActivityThought(QFrame):
             browser.setOpenLinks(False)
             browser.setOpenExternalLinks(False)
             browser.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            browser.setVerticalScrollBarPolicy(
-                Qt.ScrollBarPolicy.ScrollBarAsNeeded if self.streaming
-                else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            browser.setVerticalScrollBar(ReasoningScrollBar(browser))
             browser.viewport().setAutoFillBackground(False)
             browser.document().setDocumentMargin(0)
             browser.document().documentLayout().documentSizeChanged.connect(self._fit)
@@ -1479,7 +1654,11 @@ class ActivityThought(QFrame):
             self.markdown = ReasoningMarkdown(browser, self._font(), theme.color(typography.MUTED))
             self.markdown.append(self.shown, done=not self.streaming, live=self.streaming)
             self.apply_layout()
-            self._scroll_to_bottom()
+            if self.streaming:
+                self._scroll_to_bottom()
+            else:
+                browser.moveCursor(QTextCursor.MoveOperation.Start)
+                browser.verticalScrollBar().setValue(0)
         if self.browser is not None:
             self.browser.setVisible(checked)
             self._fit()
@@ -1492,18 +1671,12 @@ class ActivityThought(QFrame):
         if self.browser is not None:
             font = self._font()
             self.markdown.set_font(font)
-            # 引用条：2px 竖线 + 内缩，和正文拉开层级，不用边框也不用底色。
-            handle = "#828b9b" if theme.is_dark() else "#c4c7cc"
+            # The quote edge and capped viewport keep long reasoning contained.
             theme.style_widget(self.browser,
-                "QTextBrowser { background:transparent; border:0; border-left:1px solid @border_strong;"
-                " padding:4px 0 6px 20px; color:@muted;"
+                "QTextBrowser { background:transparent; border:0; border-left:3px solid @border;"
+                " padding:4px 8px 6px 12px; color:@muted;"
                 f" font-family:{typography.font_css(font.families()[0])};"
-                f" font-size:{font.pixelSize()}px; font-weight:400; font-style:normal; }}"
-                # 流式期间块内滚动，滚动条要跟上主题（否则深色下是一根白条）。
-                "QScrollBar:vertical { background:transparent; width:8px; margin:4px 0; }"
-                f"QScrollBar::handle:vertical {{ background:{handle}; border-radius:2px; min-height:28px; margin:0 2px; }}"
-                "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }"
-                "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }")
+                f" font-size:{font.pixelSize()}px; font-weight:400; font-style:normal; }}")
             self.markdown.set_ink(theme.color(typography.MUTED))
             self._fit()
 
@@ -1511,8 +1684,7 @@ class ActivityThought(QFrame):
         if self.browser is not None:
             # +12：引用条的上下内边距（4 + 6）不进 document 高度。
             height = max(24, math.ceil(self.browser.document().size().height())+12)
-            if self.streaming:
-                height = min(self.LIVE_HEIGHT, height)
+            height = min(self.LIVE_HEIGHT, height)
             if height != self.browser.height():
                 self.browser.setFixedHeight(height)
 
@@ -1549,7 +1721,7 @@ class ActivityPanel(QWidget):
         self.notices = {}
         self._notices_label = None
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(0, 0, 0, 14)
         layout.setSpacing(7)
         self.elapsed_label = QLabel(self)
         self.elapsed_label.setObjectName('liveProcessingTime')
@@ -1618,8 +1790,14 @@ class ActivityPanel(QWidget):
 
     def _history_tool_names(self):
         if self._deferred_stream is not None:
-            return [event.name for event in self._deferred_stream.native_tools.values()]
-        return [record.name for record in self._records.values()]
+            recovered = recovered_tool_failures(self._deferred_stream.native_tools.values())
+            return [event.name for event in self._deferred_stream.native_tools.values()
+                    if event.tool_id not in recovered
+                    and not quiet_tool_activity(event.name, event.arguments, event.phase.value,
+                                               failed=bool(event.result and event.result.is_error))]
+        return [record.name for record in self._records.values()
+                if not record._recovered_failure
+                and not quiet_tool_activity(record.name, record.arguments, record.state, failed=record.failed)]
 
     def _reasoning_font(self):
         owner = getattr(self, '_stream_owner', None)
@@ -1641,10 +1819,25 @@ class ActivityPanel(QWidget):
         self._change_disclosure(self.header, lambda: self.setVisible(expanded))
 
     def _toggle_activities(self, checked):
+        self.set_activities_expanded(checked)
+
+    def _sync_activities_expansion(self, expanded):
+        # Completion and cache restoration must update the same pair of states
+        # as a user click. Hiding only the content leaves a checked/down arrow.
+        with QSignalBlocker(self.activities_toggle):
+            self.activities_toggle.setChecked(expanded)
+        self.process_content.setVisible(expanded)
+
+    def set_activities_expanded(self, expanded):
+        expanded = bool(expanded)
         def change():
-            if checked:
-                self.ensure_history_details()
-            self.process_content.setVisible(checked)
+            try:
+                if expanded:
+                    self.ensure_history_details()
+            except Exception:
+                self._sync_activities_expansion(not self.process_content.isHidden())
+                raise
+            self._sync_activities_expansion(expanded)
         self._change_disclosure(self.activities_toggle, change)
 
     def _change_disclosure(self, control, change):
@@ -1658,6 +1851,21 @@ class ActivityPanel(QWidget):
         with transcript.relayout_batch(anchor=anchor) if transcript is not None else nullcontext():
             change()
             self._refresh_summary()
+            # Lazy history creates nested layouts for the first time. Commit
+            # their height before the outer transcript measures this row, also
+            # for programmatic/cache opens that bypass nextCheckState().
+            self.tools.invalidate()
+            self.tools.activate()
+            self._process_layout.invalidate()
+            self._process_layout.activate()
+            widget = self
+            while widget is not None and (transcript is None or widget is not transcript.content):
+                layout = widget.layout()
+                if layout is not None:
+                    layout.invalidate()
+                    layout.activate()
+                widget.updateGeometry()
+                widget = widget.parentWidget()
             self.changed.emit()
 
     def _style_summary_toggle(self):
@@ -1745,7 +1953,19 @@ class ActivityPanel(QWidget):
         self.activities_toggle.setVisible(self._finished and self.has_details())
 
     def has_details(self):
-        return bool(self._deferred_stream or self._records or self._reasoning or self._runs or self.notices)
+        names = self._history_tool_names()
+        deferred = self._deferred_stream
+        deferred_details = bool(deferred)
+        if deferred is not None and deferred.native_tools and not names:
+            # A cold history containing only routine operations must not expose an
+            # empty disclosure, but keep any preceding commentary or reasoning.
+            blocks = deferred.state.blocks
+            last_tool = max((i for i, block in enumerate(blocks)
+                             if block.kind in {'tool', 'tool_use'}), default=-1)
+            deferred_details = any(block.kind == 'thinking' and block.buf
+                                   or block.kind == 'text' and i < last_tool and block.buf
+                                   for i, block in enumerate(blocks))
+        return bool(deferred_details or names or self._reasoning or self._runs or self.notices)
 
     def add_notice(self, text, *, key=None):
         """Keep operational notices inspectable without creating answer rows."""
@@ -1757,7 +1977,7 @@ class ActivityPanel(QWidget):
             self._notices_label.setTextFormat(Qt.TextFormat.PlainText)
             self._notices_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             self._notices_label.setWordWrap(True)
-            self._notices_label.setStyleSheet(f'color:{typography.MUTED}; font-size:14px; background:transparent;')
+            theme.style_widget(self._notices_label, 'color:@activity_ink; font-size:14px; background:transparent;')
             self._process_layout.insertWidget(0, self._notices_label)
         self._notices_label.setText('\n'.join(self.notices.values()))
         self._notices_label.setVisible(not self.running)
@@ -1776,7 +1996,8 @@ class ActivityPanel(QWidget):
         browser.setFrameShape(QFrame.Shape.NoFrame)
         font = self._reasoning_font()
         browser.setFont(font)
-        browser.setStyleSheet(f"font-size:{font.pixelSize()}px; color:{typography.INK};")
+        browser.setProperty('processTopGap', 12 if self.tools.count() else 0)
+        self._style_run(browser)
         browser.setOpenExternalLinks(False)
         browser.setOpenLinks(False)
         browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -1811,6 +2032,7 @@ class ActivityPanel(QWidget):
                 browser.setDocument(document)
             else:
                 cursor.insertText(visible, style)
+            regular_process_text(browser.document())
             browser.show()
             self._wrap_runs()
             self._fit_run(run)
@@ -1842,9 +2064,19 @@ class ActivityPanel(QWidget):
 
     def _fit_run(self, run):
         browser = run["browser"]
-        height = max(22, math.ceil(browser.document().size().height())+4)
+        # Paragraphs breathe above/below each compact group of tool rows.
+        height = max(22, math.ceil(browser.document().size().height())
+                     + int(browser.property('processTopGap') or 0) + 16)
         if height != browser.height():
             browser.setFixedHeight(height)
+
+    def _style_run(self, browser):
+        font = self._reasoning_font()
+        top = int(browser.property('processTopGap') or 0)
+        browser.setStyleSheet(
+            f'font-family:{typography.font_css(font.families()[0])}; '
+            f'font-size:{font.pixelSize()}px; font-weight:400; '
+            f'color:{typography.INK}; background:transparent; border:0; padding:{top}px 0 14px 0;')
 
     def add_reasoning(self, text, *, preview_limit=None):
         owner = getattr(self, '_stream_owner', None)
@@ -1973,6 +2205,8 @@ class ActivityPanel(QWidget):
             self.changed.emit()
 
     def set_phase(self, phase):
+        if self.phase_label.retry is not None:
+            return
         if self._response_kind == 'text' and not self._waiting_for_response:
             return
         # 「等待模型响应」是内部阶段：每多打一次模型就翻一次这块牌，用户看到的
@@ -2003,7 +2237,7 @@ class ActivityPanel(QWidget):
             self.phase_label.start("正在执行工具…")
         if event.phase == Phase.START:
             for previous in self._records.values():
-                if previous.tool_id != event.tool_id and previous.state in {"end", "failed"} and not previous.user_toggled:
+                if previous.tool_id != event.tool_id and previous.state in {"end", "failed", "notice", "uncertain"} and not previous.user_toggled:
                     previous.toggle.setChecked(False)
         record = self._records.get(event.tool_id)
         if record is None:
@@ -2014,6 +2248,12 @@ class ActivityPanel(QWidget):
             record.changed.connect(self.changed)
         else:
             record.update_event(event)
+        recovered = recovered_tool_failures(self._records.values())
+        for previous in self._records.values():
+            hidden = previous.tool_id in recovered
+            if previous._recovered_failure != hidden:
+                previous._recovered_failure = hidden
+                previous._render_title()
         if self.running:
             self.process_content.show()
             self.show()
@@ -2048,11 +2288,12 @@ class ActivityPanel(QWidget):
         for record in self._records.values():
             if record.state in {"requested", "start", "waiting"}:
                 record.state = "stopped" if stopped else "failed"
+                record._card_dirty = True
                 record.content.setPlainText(record.content.toPlainText().replace("等待执行结果…", "已停止，未收到执行结果" if stopped else "本轮结束，未收到执行结果"))
                 record._render_title()
         if not was_finished:
             self._history_expanded = False
-            self.process_content.hide()
+            self._sync_activities_expansion(False)
         self.setVisible(self._history_expanded)
         self._refresh_summary()
         if self._notices_label is not None:
@@ -2285,6 +2526,11 @@ class ChatMessage(QWidget):
     editRequested = Signal(object)
     undoRequested = Signal()
     diffRequested = Signal(object)
+    retryRequested = Signal(object)
+
+    # 流式动效开关（设置里的「流式显示动效」）：默认开，窗口 `_restore_preferences`
+    # 之后由 `apply_appearance` 覆盖。放在类属性上，构造完还没落外观的行也安全。
+    stream_animation = True
 
     def __init__(self, role, heading, parent=None, *, created_at=None, history_index=None, historical=False, literal=False):
         super().__init__(parent)
@@ -2579,10 +2825,14 @@ class ChatMessage(QWidget):
         """
         previous_signature = getattr(self, '_appearance_signature', None)
         signature = (theme.current(), preferences.chat_font_size,
-                     preferences.chat_font_family, preferences.show_elapsed)
+                     preferences.chat_font_family, preferences.show_elapsed,
+                     getattr(preferences, 'stream_animation', True))
         if getattr(self, '_appearance_signature', None) == signature:
             return
         self._appearance_signature = signature
+        # 「流式显示动效」不属于外观排版，但它必须在下面那些 early-return 之前
+        # 落到消息上：StreamRenderer 每帧都读它决定要不要逐字揭示。
+        self.stream_animation = getattr(preferences, 'stream_animation', True)
         full = fields is None or "theme" in fields or previous_signature is None or previous_signature[0] != signature[0]
         fonts = fields is None or bool(fields & {"chat_font_size", "chat_font_family"})
         if full:
@@ -2633,10 +2883,11 @@ class ChatMessage(QWidget):
                 for run in self.activity._runs:
                     browser = run["browser"]
                     browser.setFont(self._body_font())
-                    browser.setStyleSheet(self._body_stylesheet())
+                    self.activity._style_run(browser)
                     document = browser.document()
                     self._normalize_text_fonts(0, document.characterCount()-1, document=document)
                     self._format_markdown_blocks(document, 0, document.characterCount()-1)
+                    regular_process_text(document)
                     self.activity._fit_run(run)
         if self._available_width:
             self.set_width(self._available_width)
@@ -2749,7 +3000,11 @@ class ChatMessage(QWidget):
             self.failure_card = TurnFailureCard(self.column)
             self.column_layout.insertWidget(self.column_layout.indexOf(self.footer_slot), self.failure_card)
             self.failure_card.changed.connect(self._refresh_content_width)
+            self.failure_card.retryRequested.connect(lambda: self.retryRequested.emit(self))
         self.failure_card.set_error(error)
+        transcript = getattr(self, 'artifact_transcript', None)
+        if transcript is not None:
+            self.failure_card.retry_button.setEnabled(not transcript.busy and transcript.messages[-1] is self)
 
     def set_width(self, available):
         self._available_width = available
@@ -2769,9 +3024,11 @@ class ChatMessage(QWidget):
             padding += bubble_margins.left()+bubble_margins.right()
         # Keep the text's full advance width so punctuation never wraps merely
         # because its ink is narrower. Balance its visible margins below.
-        width = (limit if self._generating else
+        # Assistant columns already occupy the full reading lane. Measuring
+        # their documents clones and lays out tool output for no width change.
+        width = (limit if self._generating or self.role == 'assistant' else
                  max(40, natural_text_width(self.body)+padding+(0 if self.role == "user" else 4)))
-        if self.activity is not None:
+        if self.activity is not None and self.role != 'assistant':
             width = max(width, self._activity_width()+column_margins.left()+column_margins.right())
             if self.activity.has_reasoning():
                 width = limit
@@ -3904,6 +4161,7 @@ class ChatTranscript(QScrollArea):
     editRequested = Signal(object)
     undoRequested = Signal()
     diffRequested = Signal(object)
+    retryRequested = Signal(object)
     loadEarlierRequested = Signal()
     # The right-edge message navigator follows user prompts only. This fires
     # when that set changes, not for every streamed assistant token.
@@ -4356,6 +4614,9 @@ class ChatTranscript(QScrollArea):
         message.editRequested.connect(self.editRequested)
         message.undoRequested.connect(self.undoRequested)
         message.diffRequested.connect(self.diffRequested)
+        message.retryRequested.connect(self.retryRequested)
+        if self.messages and hasattr(self.messages[-1], 'failure_card'):
+            self.messages[-1].failure_card.retry_button.setEnabled(False)
         if message.edit_button:
             message.edit_button.setEnabled(not self.busy and message.history_index is not None)
         self.messages.append(message)
@@ -4424,6 +4685,8 @@ class ChatTranscript(QScrollArea):
                 message.set_generating(True)
             if message.edit_button:
                 message.edit_button.setEnabled(not busy and message.history_index is not None)
+            if hasattr(message, 'failure_card'):
+                message.failure_card.retry_button.setEnabled(not busy and message is self.messages[-1])
 
     def append_text(self, text, tag="assistant"):
         if self.current is None or (tag == 'assistant' and self.current.literal):
@@ -4492,6 +4755,7 @@ class ChatTranscript(QScrollArea):
                     (message.editRequested, prefix.editRequested, self.editRequested),
                     (message.undoRequested, prefix.undoRequested, self.undoRequested),
                     (message.diffRequested, prefix.diffRequested, self.diffRequested),
+                    (message.retryRequested, prefix.retryRequested, self.retryRequested),
                     (message.changed, prefix._schedule_scroll, self._schedule_scroll),
                 ):
                     signal.disconnect(old)
@@ -4500,6 +4764,9 @@ class ChatTranscript(QScrollArea):
                 self.rows.insertWidget(index, message)
                 message.show()
             self.messages[:0] = incoming
+            for message in incoming:
+                if hasattr(message, 'failure_card'):
+                    message.failure_card.retry_button.setEnabled(not self.busy and message is self.messages[-1])
             if self.current not in self.messages:
                 self.current = self.messages[-1] if self.messages else None
             prefix.messages.clear()

@@ -22,7 +22,7 @@ def test_model_progress_precedes_tools_and_final_answer_stays_independent(window
         async def stream(self, request):
             index = len(self.requests)
             self.requests.append(request)
-            assert '执行前说明 → 过程进展 → 最终回复' in request.system.stable
+            assert '执行前说明、过程进展与最终回复' in request.system.stable
             if index < 2:
                 yield TextDelta(introductions[index])
                 await asyncio.sleep(.03)

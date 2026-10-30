@@ -151,9 +151,14 @@ class DesktopRuns:
         view._view_key = session_key(w.project, w.session_id)
         view._view_history_version = history_version(w.conversation)
         view._view_archive_version = None
+        pending = w._pending_prompt
+        include_attachments = pending[2] if pending and len(pending) > 2 else True
         run = SessionRun(runner, w._current_session_title(), gate={
-            "prompt": prompt, "draft": draft, "files": dict(w._attached_files),
-            "images": list(w._attached_images.values()), "goal": w.goal_text,
+            "prompt": prompt, "draft": draft,
+            "include_attachments": include_attachments,
+            "files": dict(w._attached_files) if include_attachments else {},
+            "images": list(w._attached_images.values()) if include_attachments else [],
+            "goal": w.goal_text,
             "edit": w._editing_message.history_index if w._editing_message is not None else None,
         })
         self.runs[session_key(w.project, w.session_id)] = run
@@ -184,7 +189,7 @@ class DesktopRuns:
 
     def _accept_background_prompt(self, run):
         """Commit an accepted prompt and start its agent without showing its page."""
-        from . import prompt_history
+        from . import history as prompt_history
         from .conversation import Conversation
 
         gate, runner, page = run.gate, run.runner, run.page
@@ -231,8 +236,9 @@ class DesktopRuns:
         run.fields.update(_pending_prompt=None, _turn_attachment_context=context,
                           _turn_started=started, _turn_stage="正在连接模型", _turn_outcome="",
                           _last_error="", _stopped=False)
-        run.state.files.clear()
-        run.state.images.clear()
+        if gate.get("include_attachments", True):
+            run.state.files.clear()
+            run.state.images.clear()
         run.gate = None
         run.thread = threading.Thread(target=runner._run_turn, daemon=True)
         run.thread.start()

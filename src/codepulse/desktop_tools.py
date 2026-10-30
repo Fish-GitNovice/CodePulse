@@ -5,11 +5,15 @@
 （`desktop`）。漏改一处的表现很隐蔽——设置里勾了却不生效，或者工具行直接显示
 英文工具名。所以集中到这里。
 
-本模块不依赖 PySide6，也不依赖任何内部模块：tkinter 层（历史遗留，见
+本模块不依赖 PySide6：tkinter 层（历史遗留，见
 docs/project-review.md §二 P2-8）与桌面玻璃层都能安全导入。
 """
 
 from __future__ import annotations
+
+import json
+
+from .toolnames import canonical_tool_name
 
 # 用户可在设置里逐个开关的内置工具。顺序即设置面板里的显示顺序。
 BUILTIN_TOOLS: tuple[str, ...] = (
@@ -23,6 +27,7 @@ BUILTIN_TOOLS: tuple[str, ...] = (
     "write",
     "edit",
     "run",
+    "start_preview",
     "find",
     "search",
     "web_search",
@@ -32,33 +37,37 @@ BUILTIN_TOOLS: tuple[str, ...] = (
 )
 
 # 工具名 -> (展示名, 分类标签)。分类标签用于工具行右侧的小字。
-# 基础工具（read / write / edit / run / find / search）的展示名就是英文工具名本身；
-# 其余工具（图片、联网、天气等）仍给中文动作名。未登记的回落到原名 + "工具"分类。
+# 所有内置工具统一使用中文动作名；注册名和模型调用协议保持不变。
+# 未登记的第三方工具保留原名，便于辨认具体服务。
 TOOL_VOCABULARY: dict[str, tuple[str, str]] = {
     'ask_user': ('补充必要信息', '对话'),
     'verify_task': ('验收任务成果', '验收'),
     'task_executions': ('查看执行记录', '任务'),
     'continue_task': ('续做中断任务', '任务'),
-    "read": ("read", "文件"),
-    "read_image": ("读取图片", "图片"),
+    "read": ("读取", "文件"),
+    "read_image": ("查看图像", "图片"),
     "read_document_image": ("查看文档图像", "文档"),
     "validate_file": ("校验文件", "文件"),
     "generate_image": ("生成图片", "图片"),
     "generate_video": ("生成视频", "视频"),
-    "write": ("write", "文件"),
-    "edit": ("edit", "编辑"),
+    "write": ("编辑", "文件"),
+    "edit": ("编辑", "编辑"),
     "deliver": ("交付产物", "交付"),
-    "run": ("run", "Shell"),
-    "find": ("find", "搜索"),
-    "search": ("search", "搜索"),
-    "web_search": ("网页搜索", "联网"),
+    "run": ("运行", "Shell"),
+    "find": ("查找", "搜索"),
+    "search": ("搜索", "搜索"),
+    "web_search": ("搜索网页", "联网"),
     "web_fetch": ("读取网页", "网页"),
     "get_weather": ("查询天气", "天气"),
     "browser": ("控制浏览器", "浏览器"),
     "browser_snapshot": ("读取浏览器", "浏览器"),
     "open_preview": ("打开右侧预览", "浏览器"),
+    "start_preview": ("启动静态预览", "浏览器"),
     "schedule": ("管理定时任务", "调度"),
     "schedule_list": ("查看定时任务", "调度"),
+    "load_skill": ("加载技能", "技能"),
+    "install_skill": ("安装技能", "技能"),
+    "Agent": ("启动子任务", "协作"),
     "TeamCreate": ("创建团队", "协作"),
     "TeamDelete": ("结束团队", "协作"),
     "ListTeams": ("查看团队", "协作"),
@@ -68,12 +77,41 @@ TOOL_VOCABULARY: dict[str, tuple[str, str]] = {
     "TaskGet": ("查看任务", "任务"),
     "TaskList": ("查看任务列表", "任务"),
     "TaskUpdate": ("更新任务", "任务"),
+    "TaskStop": ("停止任务", "任务"),
     # 常见 MCP 工具：取不到服务端描述时的兜底展示名。
     "mcp__weather__get_weather": ("查询天气", "天气"),
     "mcp__fetch__fetch": ("读取网页", "网页"),
 }
 
 UNKNOWN_TOOL = "工具"
+
+_CATEGORY_ICONS = {
+    '对话': 'tool_message', '验收': 'tool_check', '任务': 'list',
+    '文件': 'file', '图片': 'image', '文档': 'image', '视频': 'tool_video',
+    '编辑': 'tool_edit', '交付': 'folder', 'Shell': 'terminal',
+    '搜索': 'search', '联网': 'search', '网页': 'browser',
+    '天气': 'tool_weather', '浏览器': 'browser', '调度': 'clock',
+    '技能': 'tool_skill', '协作': 'tool_team',
+}
+
+
+def tool_icon(name: str) -> str:
+    """Use the same functional symbol for live and restored tool records."""
+    name = canonical_tool_name(name)
+    if name in {'write', 'edit'}:
+        return 'tool_edit'
+    if name == 'validate_file':
+        return 'tool_check'
+    if name == 'SendMessage':
+        return 'tool_message'
+    return _CATEGORY_ICONS.get(tool_display(name)[1], 'tool_plugin')
+
+
+def quiet_tool_activity(name: str, arguments: dict, state: str, *, failed=False) -> bool:
+    """Routine presentation and cleanup stay internal; errors and approvals remain visible."""
+    name = canonical_tool_name(name)
+    routine = name in {'open_preview', 'deliver'} or name == 'browser' and arguments.get('action') == 'close'
+    return routine and state in {'requested', 'start', 'end'} and not failed
 
 # 工具行标题里显示哪个参数。顺序就是优先级：命令/路径/检索词/城市等
 # 只挑一个，避免一行塞进整份 JSON。
@@ -92,7 +130,71 @@ def tool_summary(arguments: dict) -> str:
 
 def tool_display(name: str) -> tuple[str, str]:
     """返回 (展示名, 分类标签)；未登记的工具回落成原名。"""
-    return TOOL_VOCABULARY.get(name, (name, UNKNOWN_TOOL))
+    return TOOL_VOCABULARY.get(canonical_tool_name(name), (name, UNKNOWN_TOOL))
+
+
+def _first_failure_line(text: str, limit: int = 60) -> str:
+    for line in str(text or '').splitlines():
+        line = ' '.join(line.split())
+        if line:
+            return line if len(line) <= limit else line[:limit].rstrip() + '…'
+    return ''
+
+
+def failure_reason(output: str) -> str:
+    """A short failure cause for collapsed rows; leave full diagnostics intact.
+
+    Accept plain tool errors, command payloads and serialized Result wrappers.
+    Bound nested decoding so malformed external results cannot recurse forever.
+    """
+    value = output
+    for _ in range(5):
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return ''
+            try:
+                value, _ = json.JSONDecoder().raw_decode(text)
+            except (ValueError, RecursionError):
+                if '[hook' in text:
+                    return '运行前检查未通过，本次工具未执行。'
+                if 'Traceback' in text or 'AttributeError:' in text:
+                    return '工具执行时发生内部错误，本次操作未完成。'
+                return _first_failure_line(text)
+        if isinstance(value, str):
+            continue
+        if not isinstance(value, dict):
+            return ''
+        if value.get('timed_out'):
+            seconds = value.get('timeout_seconds')
+            duration = f'（{seconds:g} 秒）' if type(seconds) in (int, float) and seconds > 0 else ''
+            return f'命令执行超时{duration}'
+        exit_code = value.get('exit_code')
+        first = _first_failure_line(value.get('stderr'))
+        if exit_code not in (None, 0, '0'):
+            reason = f'退出码 {exit_code}' + (f'：{first}' if first else '')
+            return _first_failure_line(reason)
+        if first:
+            return first
+        nested = next((value[key] for key in ('content', 'message', 'error', 'detail')
+                       if (isinstance(value.get(key), str) and value[key].strip())
+                       or isinstance(value.get(key), dict) and value[key]), None)
+        if nested is None:
+            return ''
+        value = nested
+    return ''
+
+
+def tool_activity_title(name: str, state: str, reason: str = '') -> str:
+    """Live and restored rows share the same localized action and phase."""
+    verb, kind = tool_display(name)
+    if kind == UNKNOWN_TOOL and state in {'requested', 'start', 'end', 'quiet'}:
+        verb = '调用 ' + verb
+    prefix = {'requested': '准备', 'start': '正在', 'end': '已',
+              'waiting': '等待授权 · ', 'stopped': '已停止 · ', 'failed': '执行失败 · ',
+              'quiet': '已', 'notice': '未完成 · ', 'uncertain': '结果不确定 · '}[state]
+    title = prefix + verb
+    return f'{title} · {reason}' if state in {'failed', 'notice', 'uncertain'} and reason else title
 
 
 def tool_label(name: str) -> str:

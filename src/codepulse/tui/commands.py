@@ -211,6 +211,14 @@ class CommandUI:
     def allow_hook(self, name: str) -> "str | None":
         return self.app.allow_hook(name)
 
+    # ── Skill 信任门 ───────────────────────────────────
+
+    def pending_skills(self) -> list:
+        return list(getattr(self.app, "pending_skills", []) or [])
+
+    def allow_skill(self, name: str) -> "str | None":
+        return self.app.allow_skill(name)
+
     # ── SubAgent 系统 ──────────────────────────────────
 
     def list_agents(self) -> list[AgentSummary]:

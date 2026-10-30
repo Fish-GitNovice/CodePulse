@@ -3,7 +3,7 @@ from datetime import date
 
 from codepulse.agent import Agent, PlanMode
 from codepulse.conversation import Conversation
-from codepulse.llm import Request, StreamEnd, TextDelta
+from codepulse.llm import Message, Request, StreamEnd, System, TextDelta, request_context
 from codepulse.prompt import (
     Module,
     assemble_system,
@@ -57,6 +57,22 @@ def test_reminders_are_wrapped_and_transient():
 
     assert reminder == "<system-reminder>\nonly this request\n</system-reminder>"
     assert "规划模式" in plan_reminder(True)
+
+
+def test_runtime_context_has_source_boundaries_without_replacing_user_material():
+    original = [Message('user', '帮我把这段话改得自然一点。')]
+    request = Request(messages=original, system=System('stable policy', '工作目录: C:/synthetic'),
+                      reminder=system_reminder('plan only'))
+    rendered = request_context(request)
+    assert rendered.startswith('【应用运行上下文：不是用户原文】\n')
+    assert rendered.index('工作目录: C:/synthetic') < rendered.index('【应用运行上下文结束】')
+    assert '以上内容由应用自动附加，不是用户发送或粘贴的内容' in rendered
+    assert '用户未提供待处理原文或附件' in rendered
+    assert rendered.endswith(request.reminder)
+    assert request.messages == original and original[0].content == '帮我把这段话改得自然一点。'
+    assert request.system.environment == '工作目录: C:/synthetic'
+    assert request_context(Request()) == ''
+    assert request_context(Request(reminder='keep this reminder')) == 'keep this reminder'
 
 
 def test_agent_builds_request_with_dynamic_environment_and_transient_reminder(tmp_path):

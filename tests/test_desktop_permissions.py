@@ -131,6 +131,17 @@ def test_restoring_a_legacy_edit_mode_uses_default_permissions(window, app):
     assert window.permission_menu.currentData() == "default"
     window.permission_menu.showPopup()
     assert not window.permission_menu.popup.switch.isChecked()
+    # 降级必须说清楚：以前是悄悄变回「默认」，用户只看到"设置没生效"。
+    assert "允许编辑" in window.status.text()
+
+
+def test_legacy_edit_mode_is_reported_instead_of_claiming_a_switch(window, app):
+    """`/permission mode acceptEdits` 不能一边回落默认、一边回"已切换"。"""
+    assert window._apply_permission_mode("acceptEdits") is False
+    assert window.permission_mode == "default"
+    assert "允许编辑" in window.transcript.current.body.toPlainText()
+    # 真实档位仍然照常生效。
+    assert window._apply_permission_mode("default") is True
 
 
 @pytest.mark.parametrize('mode', ['default', 'bypassPermissions'])

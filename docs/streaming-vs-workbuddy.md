@@ -65,11 +65,11 @@ def advance(shown, total):
 这不是"错"，打字机是**平滑器**：网络抖动时它让字匀速出来，不会一顿一顿。但它有两个副作用：
 
 1. 模型已经吐完，屏幕上还有一截在追——"生成中"和"已生成"的边界变模糊；
-2. 它没有开关（`stream_animation` 只作用于 TUI），用户无法选择"即时"。
+2. 它默认没有开关（现已接到两端：`stream_animation` 关掉即"即时渲染"）。
 
 > WorkBuddy 把"正在生成"这件事完全交给**过程区的扫光文案 + 页脚转圈**，正文该多快就多快。
 
-**建议**：桌面默认 `animate=False`，把 `stream_animation` 真正接到 `StreamRenderer`；保留能力但变成 opt-in。若想两者兼得，改成"**前 120ms 追赶、之后直达**"——首字有出场感，长回复不拖尾。
+**建议**：把 `stream_animation` 接到 `StreamRenderer`（已完成）；是否默认关掉留给偏好。若想两者兼得，改成"**前 120ms 追赶、之后直达**"——首字有出场感，长回复不拖尾。
 
 ### 2.2 Markdown：冻结+纯文本 vs 全量 parse
 
@@ -129,7 +129,7 @@ WorkBuddy 的做法：工具卡永远只有一行——图标 + 名称 + **参�
 | 优先级 | 改动 | 位置 | 预期 |
 | --- | --- | --- | --- |
 | P0 | 工具参数流式期间不铺原始 JSON | `desktop_stream.py:540` | 直接消掉截图里最大的噪音 |
-| P0 | 桌面打字机默认关，接 `stream_animation` | `desktop_stream.py` `animated` + `desktop_panels.py` | 首字到显示少 100~300ms，边界清晰 |
+| P0 | 桌面打字机接 `stream_animation`（已完成） | `desktop_stream.py` `animation` + `desktop_chat.py` `apply_appearance` | 关掉后首字立即全量显示，边界清晰 |
 | P1 | 尾段行内解析（句子级冻结） | `stream_markdown.stable_cut` + `MarkdownStream.render` | 消除 `**` 原样暴露，观感接近它 |
 | P1 | 文本事件直推渲染器，绕过 40ms 泵 | `desktop_conversations._drain` | 首字固定少 ≥40ms |
 | P2 | 工具卡状态加过渡（pending→running→done） | `desktop_chat.ToolRecord` | 减少"跳变"感 |

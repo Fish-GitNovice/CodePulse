@@ -162,8 +162,11 @@ def test_narrow_sidebar_toggle_keeps_open_files(window):
     window.file_workspace.open_file(path)
     window.resize(940, 640)
     settle(window)
+    # 导航栏不再随窗口宽度自动收起；显隐只归工具栏开关。
+    assert window.navigation_sidebar.isVisible()
+    QTest.mouseClick(window.side_toggle, Qt.MouseButton.LeftButton)
+    settle(window)
     assert window.navigation_sidebar.isHidden()
-    assert window.file_workspace.isVisible()
     QTest.mouseClick(window.side_toggle, Qt.MouseButton.LeftButton)
     settle(window)
     assert window.navigation_sidebar.isVisible()

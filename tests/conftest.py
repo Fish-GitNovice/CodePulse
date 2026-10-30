@@ -60,8 +60,12 @@ def _isolate_codepulse_home(monkeypatch, tmp_path_factory):
     # read or write the developer's real files.
     from codepulse.hook import trust as hook_trust
     from codepulse.mcp import trust as mcp_trust
+    from codepulse.skills import trust as skill_trust
     monkeypatch.setattr(hook_trust, "DEFAULT_TRUST_PATH", root / "hook_trust.yaml")
     monkeypatch.setattr(mcp_trust, "DEFAULT_TRUST_PATH", root / "mcp_trust.yaml")
+    # 项目级 Skill 的信任库同样落在用户目录（见 skills/trust.py）：不指走的话
+    # 某个用例确认过的 Skill 会写进开发者的真实 ~/.codepulse/skill_trust.yaml。
+    monkeypatch.setattr(skill_trust, "DEFAULT_TRUST_PATH", root / "skill_trust.yaml")
     # tui.app snapshots the MCP trust path at import time; only patch it when
     # that module was actually imported, so this fixture stays cheap.
     import sys

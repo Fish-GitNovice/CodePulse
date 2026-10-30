@@ -12,6 +12,8 @@ import os
 import signal
 import subprocess
 
+from .process_guard import check_process_command
+
 OUTPUT_DRAIN_SECONDS = 0.25
 CLEANUP_SECONDS = 5.0
 _pending_cleanup: set[asyncio.Task] = set()
@@ -158,6 +160,9 @@ async def run_process(*, command: str | None = None, argv: list[str] | None = No
     """
     if (command is None) == (argv is None):
         raise ValueError('Provide exactly one of command or argv')
+    # This invariant applies to run, skill tools and hooks, including full-access
+    # permission mode. Do it before any OS process is created.
+    check_process_command(command if command is not None else ' '.join(argv))
     loop = asyncio.get_running_loop()
     protocol = _Capture(output_limit, stdin)
     options = dict(cwd=cwd, env=env, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,

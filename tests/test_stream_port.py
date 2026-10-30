@@ -55,6 +55,29 @@ def settle(app):
         app.processEvents()
 
 
+@pytest.mark.parametrize('code,status,title', [
+    ('nonzero_exit', 'uncertain', '结果不确定 · 运行'),
+    ('file_not_found', 'failed', '未完成 · 运行'),
+    ('automation_error', 'uncertain', '结果不确定 · 运行'),
+    ('permission_denied', 'failed', '执行失败 · 运行'),
+])
+def test_native_stream_preserves_error_code_and_execution_status(rows, app, code, status, title):
+    from codepulse.agent import Phase, ToolEvent
+    from codepulse.tool import Result
+    row = rows()
+    result = Result('diagnostic output', True, code)
+    event = ToolEvent('native-error', 'run', {'command': 'check'}, Phase.END, result, status)
+    row.stream.tool(event)
+    row.stream.flush()
+    settle(app)
+    record = row.activity.records['native-error']
+    assert record.failed and record.execution_status == status
+    assert record.toggle.verb.startswith(title)
+    assert record.quiet_failure == (code == 'file_not_found')
+    assert not record.isHidden()
+    assert record.output == result.content and result.is_error
+
+
 def test_stream_frame_commits_height_and_scroll_before_paint(rows, app):
     from codepulse.agent import Phase, ToolEvent
     row = rows(scroll=True)
@@ -91,7 +114,7 @@ def test_requested_tool_row_updates_when_argument_fragments_arrive(rows, app):
     row.stream.flush()
     record = row.activity.records['stream-read']
     assert record.summary() == ''
-    assert 'read' in record.toggle.text()
+    assert record.toggle.verb == '准备读取'
 
     row.stream.tool(ToolEvent('stream-read', 'read', {'path': 'src/app.py'}, Phase.REQUESTED))
     row.stream.flush()
@@ -396,7 +419,8 @@ def test_failure_is_plain_visible_text_without_card_or_explanations(rows, app, m
         assert notice.details.textFormat() == Qt.TextFormat.PlainText
         assert notice.details.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByMouse
         assert notice.details.palette().color(QPalette.ColorRole.WindowText) == theme.token_color('ink')
-        assert notice.layout().count() == 1 and not notice.findChildren(QAbstractButton)
+        assert notice.findChildren(QAbstractButton) == [notice.retry_button]
+        assert notice.retry_button.isVisible()
         assert notice.layout().contentsMargins().isNull()
         assert 'background:transparent; border:0;' in notice.styleSheet()
         assert '已保留' not in notice.accessibleName()

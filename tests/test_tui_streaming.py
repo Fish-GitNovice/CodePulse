@@ -7,6 +7,7 @@ from rich.console import Console
 from rich.text import Text
 from textual.widgets import Static
 
+from codepulse.agent import STREAM_MAX_RETRIES
 from codepulse.config import ProviderConfig
 from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
 from codepulse.llm.errors import NetworkError
@@ -217,8 +218,8 @@ def test_tool_results_precede_pending_followup_in_same_flow(monkeypatch, tmp_pat
             assert provider.requests == 2
             log = app.query_one("#log", Transcript)
             active = app.query_one("#streaming", Static)
-            # 启动提示、问题、工具行——成功的工具不再补结果行。
-            assert len(list(log.query(".transcript-block"))) == 3
+            # 启动提示、问题、工具行、结果摘要——成功的工具补一行 ⎿ 摘要。
+            assert len(list(log.query(".transcript-block"))) == 4
             assert await settle(
                 pilot, lambda: active.region.y == log.query(".transcript-block").last().region.bottom
             ), "工具结果与流式区没有对齐"
@@ -305,6 +306,60 @@ def test_retry_notice_is_amber_context_notices_keep_their_style():
     assert "上下文" in context and "大型工具结果保存到会话目录" in context
 
 
+@pytest.mark.parametrize('code,status,retry,same_turn,hidden', [
+    ('file_not_found', 'failed', False, True, False),
+    ('file_not_found', 'failed', True, True, True),
+    ('file_not_found', 'failed', True, False, False),
+    ('file_not_found', 'uncertain', True, True, False),
+    ('permission_denied', 'failed', True, True, False),
+])
+def test_only_recovered_terminal_failures_are_hidden(monkeypatch, tmp_path, code, status, retry, same_turn, hidden):
+    from codepulse.agent import Phase, ToolEvent
+    from codepulse.llm import ToolUseBlock, ToolResultBlock
+
+    async def check():
+        app = make_app(monkeypatch, ControlledProvider(), tmp_path)
+        async with app.run_test(size=(90, 30)) as pilot:
+            args = {'path': 'check_project_file'}
+            result = Result('diagnostic retained', True, code)
+            app.show_tool(ToolEvent('failure', 'read', args, Phase.START))
+            widget = app._tool_widgets['failure']
+            await pilot.pause()
+            assert widget.display
+            log = app.query_one('#log', Transcript)
+            count = len(log.query('.transcript-block'))
+            app.finish_tool(ToolEvent('failure', 'read', args, Phase.END, result, status))
+            await pilot.pause()
+            assert widget.display
+            assert len(log.query('.transcript-block')) == count + 1
+            detail = app._finished_tool_widgets['failure'][1]
+            # 结果行是逐字揭示的 TypingText，取它包着的完整 Text 判文案与颜色。
+            notice = detail.content.content if hasattr(detail.content, 'content') else detail.content
+            assert detail.display and 'diagnostic retained' in notice.plain
+            from codepulse.tui.view import TEXT
+            assert notice.style == TEXT
+            assert 'failure' not in app.current_tools
+            app.conversation.add_user('read the file')
+            app.conversation.add_assistant('', tool_uses=[ToolUseBlock('failure', 'read', args)])
+            app.conversation.add_tool_results([ToolResultBlock('failure', result.to_content(), True,
+                                                              execution_status=status)])
+            if retry:
+                if not same_turn:
+                    app._end_turn()
+                    app.conversation.add_user('read again')
+                app.show_tool(ToolEvent('retry', 'read', args, Phase.START))
+                app.finish_tool(ToolEvent('retry', 'read', args, Phase.END, Result('success'), 'completed'))
+                app.conversation.add_assistant('', tool_uses=[ToolUseBlock('retry', 'read', args)])
+                app.conversation.add_tool_results([ToolResultBlock('retry', 'success')])
+            await pilot.pause()
+            assert widget.display == (not hidden) and detail.display == (not hidden)
+            restored = '\n'.join(_plain(block) for block in app._history_blocks(0))
+            assert ('diagnostic retained' not in restored) == hidden
+            original = app.conversation.history[2].tool_results[0]
+            assert original.is_error and 'diagnostic retained' in original.content
+    asyncio.run(check())
+
+
 def test_tool_result_summary_parses_bash_json_and_reports_exit_and_duration():
     content = json.dumps({"stdout": "line one\nline two", "stderr": "boom", "exit_code": 1}, ensure_ascii=False)
     text = _plain(tool_result_summary(Result(content, True, "nonzero_exit"), duration=1.23))
@@ -365,7 +420,7 @@ def test_retry_notices_and_final_error_carry_details(monkeypatch, tmp_path):
             assert await settle(
                 pilot,
                 lambda: "⟳ 网络连接失败" in _transcript_plain(app)
-                and "自动重试（第 1/3 次）" in _transcript_plain(app),
+                and f"自动重试（第 1/{STREAM_MAX_RETRIES} 次）" in _transcript_plain(app),
             ), "重试提示没有以琥珀色警告行出现"
             assert await settle(
                 pilot,

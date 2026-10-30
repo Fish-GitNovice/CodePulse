@@ -52,8 +52,8 @@ def test_completion_click_only_toggles_process_and_keeps_reply_visible(row, app)
     assert activity.summary_toggle.isVisible()
     assert row.body.isVisible() and row.footer_slot.isVisible()
     assert activity.summary_toggle.text() == '已完成，用时 8s'
-    # 摘要行 tooltip 只有一句活动摘要；用时只出现在收尾行上。
-    assert activity.activities_toggle.toolTip() == activity.activities_toggle.text()
+    # Visible activity labels already describe the group without a duplicate tip.
+    assert not activity.activities_toggle.toolTip()
     assert activity.process_content.isHidden()
     activity.summary_toggle.click()
     assert [run['browser'].toPlainText() for run in activity._runs] == ['先检查 项目文件。', '然后运行检查。']
@@ -61,8 +61,8 @@ def test_completion_click_only_toggles_process_and_keeps_reply_visible(row, app)
     edit, run = activity.records.values()
     assert activity.tools.indexOf(first['browser']) < activity.tools.indexOf(edit)
     assert activity.tools.indexOf(edit) < activity.tools.indexOf(second['browser']) < activity.tools.indexOf(run)
-    assert edit.toggle.text().startswith('edit') and edit.summary() == 'app.py'
-    assert run.toggle.text().startswith('run') and run.summary() == 'python -m pytest'
+    assert edit.toggle.verb == '已编辑' and edit.summary() == 'app.py'
+    assert run.toggle.verb == '已运行' and run.summary() == 'python -m pytest'
     for expanded in (True, False):
         activity.activities_toggle.click()
         app.processEvents()
@@ -85,7 +85,7 @@ def test_completion_click_only_toggles_process_and_keeps_reply_visible(row, app)
     assert run.details.isVisible() and row.body.isVisible()
 
 
-def test_font_and_theme_changes_reach_commentary_without_losing_emphasis(row, app):
+def test_font_and_theme_changes_keep_process_commentary_at_regular_weight(row, app):
     row.append('常规正文与 **强调文字**。')
     row.stream.tool(ToolEvent('read', 'read_image', {'path': 'ref.png'}, Phase.END,
                               Result('ok', False)), immediate=True)
@@ -106,7 +106,7 @@ def test_font_and_theme_changes_reach_commentary_without_losing_emphasis(row, ap
                     fragments.append((fragment.text(), fragment.charFormat()))
                 iterator += 1
             block = block.next()
-        assert any('强调文字' in text and fmt.fontWeight() == 700 for text, fmt in fragments)
+        assert any('强调文字' in text and fmt.fontWeight() == 400 for text, fmt in fragments)
         assert any('常规正文' in text and fmt.fontWeight() == 400 for text, fmt in fragments)
         assert all(fmt.foreground().color() == theme.color(typography.INK) for _, fmt in fragments)
         assert all(fmt.font().pixelSize() == size for _, fmt in fragments)

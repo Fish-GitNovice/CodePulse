@@ -88,7 +88,7 @@ class ArtifactCard(QPushButton):
         self.note = note
         self.setObjectName('artifactCard')
         from .desktop_typography import set_ui_height
-        set_ui_height(self, 76)
+        set_ui_height(self, 80)
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setToolTip(str(path))
@@ -184,14 +184,16 @@ class ArtifactCard(QPushButton):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.more_button.move(max(0, self.width() - 38), (self.height() - self.more_button.height()) // 2)
+        from .desktop_typography import ui_px
+        self.more_button.move(max(0, self.width() - ui_px(14) - self.more_button.width()),
+                              (self.height() - self.more_button.height()) // 2)
 
     def hideEvent(self, event):
         self._close_menu()
         super().hideEvent(event)
 
     def paintEvent(self, event):
-        from .desktop_workspace import icon
+        from .desktop_workspace import paint_icon
         from .desktop_typography import ui_px
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -199,21 +201,23 @@ class ArtifactCard(QPushButton):
             token = ('artifact_pressed' if self.isDown() else 'artifact_hover'
                      if self.underMouse() or self._keyboard_focus else 'artifact_bg')
             painter.setBrush(theme.token_color(token))
-            painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 14, 14)
-            icon(artifact_icon(self.path), theme.token('muted'), self.devicePixelRatioF(), 30).paint(
-                painter, QRect(14, (self.height()-30)//2, 30, 30))
-            font = text_font(14)
+            radius = ui_px(16)
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), radius, radius)
+            icon_size = ui_px(34)
+            paint_icon(painter, artifact_icon(self.path), theme.token('muted'),
+                       QRect(ui_px(14), (self.height()-icon_size)//2, icon_size, icon_size))
+            text_left = ui_px(56)
+            text_width = max(0, self.width() - text_left - self.more_button.width() - ui_px(28))
+            font = text_font(15)
             font.setBold(True)
             painter.setFont(font)
             painter.setPen(theme.token_color('ink'))
-            label = painter.fontMetrics().elidedText(self.path.name, Qt.TextElideMode.ElideMiddle,
-                                                     max(0, self.width() - 104))
-            painter.drawText(QRect(56, ui_px(14), max(0, self.width() - 104), ui_px(25)), Qt.AlignmentFlag.AlignVCenter, label)
-            painter.setFont(text_font(12))
+            label = painter.fontMetrics().elidedText(self.path.name, Qt.TextElideMode.ElideMiddle, text_width)
+            painter.drawText(QRect(text_left, ui_px(15), text_width, ui_px(26)), Qt.AlignmentFlag.AlignVCenter, label)
+            painter.setFont(text_font(13))
             painter.setPen(theme.token_color('muted'))
-            detail = painter.fontMetrics().elidedText(self.size_text, Qt.TextElideMode.ElideRight,
-                                                      max(0, self.width() - 104))
-            painter.drawText(QRect(56, ui_px(41), max(0, self.width() - 104), ui_px(22)), Qt.AlignmentFlag.AlignVCenter, detail)
+            detail = painter.fontMetrics().elidedText(self.size_text, Qt.TextElideMode.ElideRight, text_width)
+            painter.drawText(QRect(text_left, ui_px(43), text_width, ui_px(22)), Qt.AlignmentFlag.AlignVCenter, detail)
 
     def set_note(self, note):
         if note == self.note:
@@ -274,7 +278,9 @@ class ArtifactPanel(QWidget):
         self.changed.emit()
 
     def reflow(self, *, force=False):
-        columns = 2 if self.width() >= 440 else 1
+        # One or two deliverables use the full reading lane. Only larger
+        # collections split into columns when the available width allows it.
+        columns = 2 if len(self.paths) > 2 and self.width() >= 440 else 1
         if columns == self.columns and not force:
             return
         self.columns = columns

@@ -216,14 +216,19 @@ def test_tool_handoff_keeps_reply_animating_before_tool_output(monkeypatch, tmp_
             await pilot.press("enter")
             assert await settle(pilot, lambda: provider.requests == 2)
             log = app.query_one("#log", Transcript)
+            # 结果行是异步挂进 DOM 的：等它真正落地再数块，否则会读早一个消息周期。
+            assert await settle(pilot, lambda: len(list(log.query(".transcript-block"))) == 5)
             assert log.typing_reply is not None and log.typing_reply.pending
             blocks = list(log.query(".transcript-block"))
             assert blocks[2].content.text == "先检查目录。" * 20
             assert not blocks[2].content.finished
             # 工具行显示英文工具名（图标 + 名称 + 摘要 + 状态）。
             assert "find" in plain(blocks[3].content)
-            # 成功的工具不再补结果行：转录里只有 启动提示 / 问题 / 正文 / 工具行。
-            assert len(blocks) == 4, "成功的工具不该再写结果块"
+            # 成功的工具补一行 ⎿ 摘要：启动提示 / 问题 / 正文 / 工具行 / 结果行。
+            assert len(blocks) == 5, "成功的工具该补一行结果摘要"
+            from codepulse.tui.typewriter import TypingText
+            assert isinstance(blocks[4].content, TypingText), "结果行也要走打字机"
+            assert "⎿" in blocks[4].content.content.plain
             provider.finish.set()
             assert await settle(pilot, lambda: app.stream_task is None)
             assert await settle(pilot, lambda: not log._animations, timeout=10)
@@ -452,6 +457,8 @@ def test_burst_reasoning_tool_and_reply_keep_typing_across_handoffs(monkeypatch,
             await pilot.press("enter")
             assert await settle(pilot, lambda: app.stream_task is None)
             log = app.query_one("#log", Transcript)
+            # 整轮是一次性灌进来的，块要逐个挂载：等齐了再按位置取。
+            assert await settle(pilot, lambda: len(list(log.query(".transcript-block"))) >= 6)
             blocks = list(log.query(".transcript-block"))
             reasoning, body, tool = blocks[2].content, blocks[3].content, blocks[5].content
             assert isinstance(reasoning, TypingText) and reasoning.thinking

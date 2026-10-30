@@ -46,7 +46,9 @@ def _failure_key(call, result):
 def _routine_success(call, result):
     if result.is_error or result.image is not None:
         return False
-    if call.tool_name in {'write', 'edit', 'validate_file', 'verify_task', 'deliver'}:
+    # A successful write or check introduces work/evidence to review. Only
+    # administrative delivery receipts are inherently mechanical follow-ups.
+    if call.tool_name == 'deliver':
         return True
     if call.tool_name == 'run':
         payload = _payload(result.content)
@@ -77,6 +79,7 @@ class ToolProgress:
         self.completed = 0
         self.latest = deque(maxlen=4)
         self.routine_success = False
+        self.preview_failures = 0
         self._warning_due = False
 
     @property
@@ -85,13 +88,17 @@ class ToolProgress:
 
     @property
     def stalled(self):
-        return self.stale_rounds >= 5 or self.failure_rounds >= 4
+        return self.stale_rounds >= 5 or self.failure_rounds >= 4 or self.preview_failures >= 6
 
     def continuation_reminder(self):
+        preview = ('\n本机预览启动/访问已失败至少三次；先读取日志、确认入口和实际监听状态，'
+                   '不要继续只换端口或命令写法。静态 HTML 使用 start_preview；'
+                   '不能把启动进程退出码 0 当作服务探活成功。' if self.preview_failures >= 3 else '')
         return (f'同一请求已收到 {self.completed} 次工具回执；最近回执（仅状态，不代表业务验收）：'
                 + json.dumps(list(self.latest), ensure_ascii=False, separators=(',', ':'))
                 + '\n直接依据工具结果执行下一步或交付结论；保留已有进度，不重新复述用户需求和完整计划。'
-                  '常规成功回执无需重新论证；新证据或错误才需要展开诊断。')
+                  '写入成功只代表文件已保存；检查与交互验收仍需根据用户目标继续，'
+                  '不能将工具成功当作成品质量通过。' + preview)
 
     def observe(self, calls: list[ToolCallComplete], results: list[ToolResultBlock]) -> int:
         previous_failures = self.failure_rounds
@@ -105,6 +112,19 @@ class ToolProgress:
             result = by_id.get(call.tool_id)
             if result is None:
                 continue
+            local_preview = (call.tool_name == 'start_preview' or
+                             (call.tool_name in {'open_preview', 'browser'} and re.search(
+                                 r'https?://(?:localhost|127\.0\.0\.1|\[::1\])(?=[:/]|$)',
+                                 str(call.arguments.get('url', '')), re.I)) or
+                             (call.tool_name == 'run' and re.search(
+                                 r'\bhttp\.server\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|start)\b'
+                                 r'|\b(?:curl|Invoke-WebRequest|Invoke-RestMethod)\b[^\n]*https?://(?:localhost|127\.0\.0\.1)',
+                                 str(call.arguments.get('command', '')), re.I)))
+            if local_preview:
+                if result.is_error:
+                    self.preview_failures += 1
+                elif call.tool_name in {'start_preview', 'open_preview', 'browser'}:
+                    self.preview_failures = 0
             payload = json.dumps([call.tool_name, call.arguments, result.content,
                                   result.is_error, vars(result.image) if result.image else None],
                                  sort_keys=True, ensure_ascii=False)

@@ -122,7 +122,7 @@ class NavigationButton(QPushButton):
         with QPainter(self) as p:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             area = QRectF(self.rect()).adjusted(.7, .7, -.7, -.7)
-            fill = "accent_soft" if self.isChecked() else "hover" if self.underMouse() or self.hasFocus() else "sheet" if self.elevated else "sidebar"
+            fill = "accent_soft" if self.isChecked() else "sidebar_hover" if self.underMouse() or self.hasFocus() else "sheet" if self.elevated else "sidebar"
             p.setBrush(theme.token_color(fill))
             p.setPen(theme.border_pen() if self.elevated else Qt.PenStyle.NoPen)
             # 悬停/选中底一律圆角：侧栏底部的「设置」以前画直角矩形，比上面
@@ -705,6 +705,50 @@ class ProjectTreeScroll(QScrollArea):
         return hint
 
 
+class DisclosureClip(QWidget):
+    """Clip a fixed-height child while the disclosure animates this box.
+
+    Resizing a nested :class:`QScrollArea` every animation tick makes it
+    recalculate its viewport, scrollbars and the whole tree layout on each
+    frame. The tree is already sized to its rows (the sidebar itself scrolls),
+    so keep the child at its full height and only animate this clipping box.
+    """
+
+    def __init__(self, child):
+        super().__init__()
+        self.child = child
+        self.extent = 0
+        child.setParent(self)
+        child.show()
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def set_extent(self, height):
+        height = max(0, int(height))
+        if height == self.extent:
+            return
+        self.extent = height
+        self.child.setFixedHeight(height)
+        self.child.setGeometry(0, 0, self.width(), height)
+        self.updateGeometry()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.child.setGeometry(0, 0, self.width(), self.extent)
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        hint.setHeight(self.extent)
+        return hint
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.child.show()
+
+    def hideEvent(self, event):
+        self.child.hide()
+        super().hideEvent(event)
+
+
 class HeadingRow(QWidget):
     """侧栏分区标题行：标了 `hoverReveal` 的动作按钮只在鼠标悬停本行时显示。
 
@@ -738,7 +782,9 @@ class HeadingRow(QWidget):
 def build_navigation(n):
     w = n.w
     side = QVBoxLayout(w.navigation_sidebar)
-    side.setContentsMargins(0, 0, 0, 8)
+    # Keep opaque scroll contents and their gutter inside the painted divider.
+    # One logical pixel reserves its single physical pixel at all display scales.
+    side.setContentsMargins(0, 0, 1, 8)
     side.setSpacing(8)
     header = QWidget()
     header_layout = QVBoxLayout(header)
@@ -814,7 +860,6 @@ def build_navigation(n):
     sections.addWidget(spaces_row)
     w.project_tree_scroll = ProjectTreeScroll()
     w.project_tree_scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-    w.project_tree_scroll.setVisible(w.projects_heading.isChecked())
     w.project_tree_scroll.setObjectName("projectTree")
     w.spaces_heading_row = spaces_row
     w.project_tree_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -832,9 +877,11 @@ def build_navigation(n):
     w.project_tree_layout.setSpacing(0)
     w.project_tree_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
     w.project_tree_scroll.setWidget(tree_content)
-    sections.addWidget(w.project_tree_scroll)
+    w.spaces_clip = DisclosureClip(w.project_tree_scroll)
+    sections.addWidget(w.spaces_clip)
+    w.spaces_clip.setVisible(w.projects_heading.isChecked())
     from .desktop_navigation_animation import HeightDisclosure
-    w.spaces_reveal = HeightDisclosure(w.project_tree_scroll, fit_height=True)
+    w.spaces_reveal = HeightDisclosure(w.spaces_clip, fit_height=True)
     n.empty = QLabel("还没有空间\n点右上角 ＋ 添加一个目录。", objectName="navigationEmpty")
     n.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
     n.empty.setWordWrap(True)

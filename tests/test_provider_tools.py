@@ -7,7 +7,8 @@ import pytest
 
 from codepulse.config import ProviderConfig
 from codepulse.conversation import Conversation
-from codepulse.llm import StreamEnd, TextComplete, TextDelta, ThinkingDelta, ToolCallComplete, ToolCallStart
+from codepulse.llm import (StreamEnd, TextComplete, TextDelta, ThinkingComplete, ThinkingDelta,
+                           ToolCallComplete, ToolCallStart)
 from codepulse.llm.errors import LLMError
 from codepulse.llm.openai_provider import OpenAIProvider
 
@@ -110,6 +111,41 @@ def test_reasoning_summary_requested_and_mapped_when_thinking_on():
         events = [item async for item in provider.stream(Conversation())]
         assert responses.kwargs["reasoning"] == {"summary": "auto"}
         assert any(isinstance(item, ThinkingDelta) and item.text == "先想一下" for item in events)
+
+    asyncio.run(check())
+
+
+def test_reasoning_summary_is_closed_with_a_thinking_block():
+    """只发 delta 会让"思考过程"区永远停在流式态：收尾必须补 ThinkingComplete。"""
+    async def check():
+        response = SimpleNamespace(usage=None, output=[])
+        cfg = ProviderConfig("test", "openai", "test-key", "gpt-test", thinking=True)
+        provider = OpenAIProvider(cfg)
+        provider._client = SimpleNamespace(responses=FakeResponses(FakeStream([
+            event("response.reasoning_summary_text.delta", delta="先想"),
+            event("response.reasoning_summary_text.delta", delta="一下"),
+            event("response.output_text.delta", delta="答"),
+            event("response.completed", response=response),
+        ])))
+        events = [item async for item in provider.stream(Conversation())]
+        kinds = [type(item) for item in events]
+        assert ThinkingComplete in kinds
+        block = next(item for item in events if isinstance(item, ThinkingComplete))
+        assert block.thinking == "先想一下"
+        assert kinds.index(ThinkingComplete) < kinds.index(StreamEnd)
+
+    asyncio.run(check())
+
+
+def test_no_thinking_block_without_a_reasoning_summary():
+    async def check():
+        response = SimpleNamespace(usage=None, output=[])
+        provider, _ = provider_with([
+            event("response.output_text.delta", delta="答"),
+            event("response.completed", response=response),
+        ])
+        events = [item async for item in provider.stream(Conversation())]
+        assert not any(isinstance(item, ThinkingComplete) for item in events)
 
     asyncio.run(check())
 

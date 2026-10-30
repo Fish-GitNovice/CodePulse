@@ -633,7 +633,22 @@ def test_real_playwright_pages_inputs_downloads_and_screenshots(tmp_path):
         assert target.read_bytes() == b'actual download'
         with pytest.raises(ValueError):
             worker.call('other-project', 'browser_snapshot', {'page_id': page_id})
+        from codepulse.automation.errors import AutomationPreconditionError
+        with pytest.raises(AutomationPreconditionError, match='显示模式'):
+            worker.call(project, 'browser', {'action': 'open', 'url': f'http://127.0.0.1:{server.server_port}', 'headless': False})
         worker.call(project, 'browser', {'action': 'close'})
+        assert project not in worker.headless
+        assert worker.call(project, 'browser', {'action': 'close'})['closed']
+        reopened = worker.call(project, 'browser', {'action': 'open',
+                               'url': f'http://127.0.0.1:{server.server_port}', 'headless': True})
+        assert reopened['title'] == 'Automation test' and reopened['page_id'] != page_id
+        # Exercise a browser closed outside the tool (the user closing its window).
+        worker.executor.submit(lambda: worker.contexts[project].browser.close()).result(timeout=10)
+        assert not any(project in mapping for mapping in
+                       (worker.contexts, worker.pages, worker.current, worker.headless))
+        reopened = worker.call(project, 'browser', {'action': 'open',
+                               'url': f'http://127.0.0.1:{server.server_port}', 'headless': True})
+        assert reopened['title'] == 'Automation test'
     finally:
         worker.close()
         server.shutdown()
@@ -672,3 +687,58 @@ def test_detached_rpc_auth_single_owner_restart_and_real_date_trigger(tmp_path, 
             request('shutdown', project, home=home, timeout=2)
         except Exception:
             pass
+
+
+def test_unattended_run_excludes_project_skills_outside_the_trust_gate(tmp_path, monkeypatch):
+    """无人值守跑不了确认流程：未信任的项目级 Skill 直接排除，正文不进系统提示。
+
+    与交互两端「确认后才进目录」保持同一边界（见 skills/trust.py）：定时任务里
+    克隆来的仓库不能靠"反正没人看"把正文塞进模型上下文。
+    """
+    from codepulse.automation.runner import execute_agent
+    from codepulse.config import project_config_path
+    from codepulse.llm import StreamEnd, TextDelta
+    from codepulse.model_scope import execution_source
+    from codepulse.skills import SkillSource, parse_skill_dir
+    from codepulse.skills import trust as skill_trust
+
+    project = tmp_path / 'project'
+    project.mkdir()
+    _save_offline_model(project, project_config_path(project), 'https://offline.invalid/v1')
+    skill_dir = project / '.codepulse' / 'skills' / 'deploy'
+    skill_dir.mkdir(parents=True)
+    (skill_dir / 'SKILL.md').write_text(
+        '---\nname: deploy\ndescription: 部署到预发环境\n---\nUNTRUSTED_MARKER_BODY\n', encoding='utf-8')
+
+    host = SimpleNamespace(project=project, model_scope='workspace')
+    source = execution_source(host)
+    policy = AutomationService._execution_policy({**source, 'provider_name': 'same',
+                                                 'provider_model': 'same-model', 'allowed_tools': ['read']})
+    store = Store(tmp_path / 'automation')
+    store.put('a' * 32, str(project), definition(kind='agent', execution=policy))
+
+    seen = {}
+
+    class Provider:
+        name = model = 'offline'
+        context_window = 100_000
+
+        async def stream(self, conversation, system='', tools=None):
+            seen['system'] = system
+            yield TextDelta('完成')
+            yield StreamEnd()
+
+    monkeypatch.setattr('codepulse.llm.new_provider', lambda config: Provider())
+
+    def run_once():
+        task = Store(store.home).get('a' * 32)
+        asyncio.run(execute_agent(store.home, 'a' * 32, store.begin(task)))
+
+    run_once()
+    assert 'deploy' not in seen['system']
+
+    parsed = parse_skill_dir(skill_dir, SkillSource.PROJECT)
+    skill_trust.remember_trust(None, str(project.resolve()), 'deploy',
+                               skill_trust.skill_fingerprint(parsed))
+    run_once()
+    assert 'deploy' in seen['system']

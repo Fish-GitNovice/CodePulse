@@ -2,11 +2,18 @@
 import json
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QLinearGradient, QPainter
 from PySide6.QtWidgets import QFrame, QGridLayout, QLabel, QPlainTextEdit, QVBoxLayout
 
 from . import desktop_theme as theme
 from . import desktop_typography as typography
 from .desktop_typography import text_font
+from .desktop_chat import ChatPlainTextEdit
+from .font_catalog import TERMINAL_FONT_STACK, TERMINAL_FONT_STACK_CSS
+from .desktop_tool_style import DETAIL_FONT_SIZE
+
+
+SHELL_FONT_SIZE = DETAIL_FONT_SIZE
 
 
 LABELS = {
@@ -96,14 +103,143 @@ def failure_explanation(output):
     return output.strip()[:500] or '本次操作未完成。'
 
 
-def readable_tool_card(arguments, output, *, failed, state, parent=None):
+class ShellOutput(ChatPlainTextEdit):
+    """A selectable terminal transcript that grows up to a small viewport."""
+
+    MAX_HEIGHT = 160
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.sync_height()
+
+    def sync_height(self, *_):
+        height = 2
+        block = self.document().begin()
+        while block.isValid() and height < self.MAX_HEIGHT:
+            height += self.blockBoundingRect(block).height()
+            block = block.next()
+        horizontal = self.horizontalScrollBar()
+        if (self.horizontalScrollBarPolicy() != Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+                and horizontal.maximum() > horizontal.minimum()):
+            height += horizontal.sizeHint().height()
+        height = min(self.MAX_HEIGHT, max(self.fontMetrics().lineSpacing() + 2, round(height)))
+        if self.height() != height:
+            self.setFixedHeight(height)
+
+    def refresh_typography(self):
+        self.sync_height()
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        # The fade stays at the edge instead of scrolling with cached pixels.
+        self.viewport().update()
+
+    def edge_fades(self):
+        bar = self.verticalScrollBar()
+        return bar.value() > bar.minimum(), bar.value() < bar.maximum()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        top, bottom = self.edge_fades()
+        if not (top or bottom):
+            return
+        # Paint directly over the viewport so nested transcript opacity effects
+        # and text selection continue to work without another graphics layer.
+        height = self.viewport().height()
+        band = min(32, height // 3)
+        color = theme.token_color('shell_bg')
+        clear = theme.token_color('shell_bg')
+        clear.setAlpha(0)
+        with QPainter(self.viewport()) as painter:
+            if top:
+                gradient = QLinearGradient(0, 0, 0, band)
+                gradient.setColorAt(0, color)
+                gradient.setColorAt(1, clear)
+                painter.fillRect(0, 0, self.viewport().width(), band, gradient)
+            if bottom:
+                gradient = QLinearGradient(0, height - band, 0, height)
+                gradient.setColorAt(0, clear)
+                gradient.setColorAt(1, color)
+                painter.fillRect(0, height - band, self.viewport().width(), band, gradient)
+
+
+def shell_tool_card(arguments, output, *, failed, state, parent=None):
+    card = QFrame(parent)
+    card.setObjectName('shellToolDetail')
+    theme.style_widget(card, 'QFrame#shellToolDetail { background:@shell_bg; '
+                       'border:1px solid @shell_border; border-radius:10px; }')
+    layout = QVBoxLayout(card)
+    layout.setContentsMargins(8, 6, 4, 8)
+    layout.setSpacing(10)
+    title = label('Shell', muted=True)
+    title.setFont(text_font(SHELL_FONT_SIZE))
+    theme.style_widget(title, 'QLabel { background:transparent; border:0; color:@shell_ink; '
+                       f'font-family:{typography.font_css()}; font-size:{SHELL_FONT_SIZE}px; font-weight:400; }}')
+    layout.addWidget(title)
+
+    try:
+        data, end = json.JSONDecoder().raw_decode(output.strip())
+        trailing = output.strip()[end:].strip()
+    except (ValueError, TypeError):
+        data, trailing = None, ''
+    parts = ['$ ' + str(arguments.get('command') or '等待工具参数…')]
+    if isinstance(data, dict):
+        for key in ('stdout', 'stderr'):
+            if data.get(key):
+                parts.append(str(data[key]).rstrip('\r\n'))
+        if trailing:
+            parts.append(trailing)
+    elif output and output != '等待执行结果…':
+        parts.append(str(output))
+    else:
+        parts.append('已停止，未收到执行结果。' if state == 'stopped' else '等待执行结果…')
+
+    text = ShellOutput(card)
+    text.setObjectName('shellToolOutput')
+    text.setReadOnly(True)
+    text.setFrameShape(QFrame.Shape.NoFrame)
+    font = text_font(SHELL_FONT_SIZE, mono=True)
+    font.setFamilies(TERMINAL_FONT_STACK)
+    text.setFont(typography.remember_font(font, SHELL_FONT_SIZE))
+    text.viewport().setAutoFillBackground(False)
+    text.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+    text.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    text.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    text.document().setDocumentMargin(0)
+    text.setAccessibleName('Shell 命令和输出')
+    theme.style_widget(text, 'QPlainTextEdit { background:transparent; border:0; color:@shell_ink; '
+                       f'font-family:{TERMINAL_FONT_STACK_CSS}; font-size:{SHELL_FONT_SIZE}px; font-weight:400; }}'
+                       'QScrollBar:vertical { background:transparent; width:6px; margin:0; }'
+                       'QScrollBar::handle:vertical { background:@faint; border-radius:3px; min-height:18px; }'
+                       'QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }'
+                       'QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }'
+                       'QScrollBar:horizontal { background:transparent; height:6px; margin:0; }'
+                       'QScrollBar::handle:horizontal { background:@faint; border-radius:3px; min-width:18px; }'
+                       'QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width:0; }'
+                       'QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background:transparent; }'
+                       'QScrollBar::handle:hover { background:@muted; }'
+                       'QAbstractScrollArea::corner { background:transparent; }')
+    text.setPlainText('\n\n'.join(parts[:2]) + ('\n' + '\n'.join(parts[2:]) if len(parts) > 2 else ''))
+    text.document().documentLayout().documentSizeChanged.connect(text.sync_height)
+    text.horizontalScrollBar().rangeChanged.connect(text.sync_height)
+    text.sync_height()
+    layout.addWidget(text)
+
+    return card
+
+
+class ToolTextOutput(ShellOutput):
+    MAX_HEIGHT = 280
+
+
+def readable_tool_card(arguments, output, *, failed, state, parent=None, compact_result=False):
     card = QFrame(parent)
     card.setObjectName('readableToolDetail')
     theme.style_widget(card, 'QFrame#readableToolDetail { background:transparent; border:0; }')
     layout = QVBoxLayout(card)
     layout.setContentsMargins(0, 0, 0, 0)
     layout.setSpacing(12)
-    if arguments:
+    if arguments and not compact_result:
         fields(layout, arguments, arguments=True)
     if failed:
         error = label(failure_explanation(output))
@@ -113,7 +249,7 @@ def readable_tool_card(arguments, output, *, failed, state, parent=None):
         layout.addWidget(label('已停止，未收到执行结果。' if state == 'stopped' else '等待执行结果…', muted=True))
     else:
         try:
-            data = json.loads(output)
+            data = None if compact_result else json.loads(output)
         except (ValueError, TypeError):
             data = None
         if isinstance(data, dict):
@@ -126,16 +262,23 @@ def readable_tool_card(arguments, output, *, failed, state, parent=None):
                 else:
                     layout.addWidget(label(value_text(item)))
         else:
-            text = QPlainTextEdit(card)
+            text = ToolTextOutput(card)
             text.setObjectName('readableToolOutput')
             text.setReadOnly(True)
             text.setFrameShape(QFrame.Shape.NoFrame)
-            text.setFont(text_font(typography.BODY_SIZE, mono=True))
+            text.setFont(text_font(typography.BODY_SIZE, mono=not compact_result))
             text.viewport().setAutoFillBackground(False)
             text.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             theme.style_widget(text, 'QPlainTextEdit { background:transparent; border:0; color:@ink_soft; '
-                               f'font-family:{typography.font_css(mono=True)}; font-size:{typography.BODY_SIZE}px; font-weight:400; }}')
-            text.setPlainText(str(output)[:12000])
-            text.setFixedHeight(min(200, max(36, (str(output).count('\n') + 1) * 22 + 8)))
+                               f'font-family:{typography.font_css(mono=not compact_result)}; font-size:{typography.BODY_SIZE}px; font-weight:400; }}'
+                               'QScrollBar:vertical { background:transparent; width:9px; margin:2px 0; }'
+                               'QScrollBar::handle:vertical { background:@shell_scrollbar; border-radius:4px; min-height:36px; }'
+                               'QScrollBar::handle:vertical:hover { background:@faint; }'
+                               'QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }'
+                               'QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }')
+            text.document().setDocumentMargin(0)
+            text.setPlainText(str(output) if compact_result else str(output)[:12000])
+            text.document().documentLayout().documentSizeChanged.connect(text.sync_height)
+            text.sync_height()
             layout.addWidget(text)
     return card

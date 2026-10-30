@@ -482,6 +482,41 @@ def test_artifact_cards_reflow_without_losing_paths(qapp, tmp_path):
         panel.deleteLater()
 
 
+def test_artifact_cards_fill_width_until_a_third_file_arrives(qapp, tmp_path):
+    panel = ArtifactPanel()
+    panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    panel.resize(680, 400)
+    panel.show()
+    try:
+        for index in range(4):
+            panel.add_path(tmp_path / f'file-{index}.md')
+            qapp.processEvents()
+            cards = panel.cards
+            if len(cards) <= 2:
+                assert all(card.width() == panel.width() for card in cards)
+                assert all(card.x() == 0 for card in cards)
+                if len(cards) == 2:
+                    assert cards[1].y() > cards[0].geometry().bottom()
+            else:
+                assert cards[0].y() == cards[1].y()
+                assert cards[1].x() > cards[0].geometry().right()
+                assert abs(cards[0].width() - cards[1].width()) <= 1
+                assert cards[2].y() > cards[0].geometry().bottom()
+
+        panel.resize(330, 400)
+        qapp.processEvents()
+        assert all(card.width() == panel.width() for card in panel.cards)
+        panel.reset()
+        panel.resize(680, 200)
+        panel.add_path(tmp_path / 'single-again.md')
+        qapp.processEvents()
+        assert len(panel.cards) == 1
+        assert panel.cards[0].width() == panel.width()
+    finally:
+        panel.close()
+        panel.deleteLater()
+
+
 @pytest.mark.parametrize('suffix', ['.md', '.png'])
 def test_artifact_more_menu_opens_containing_folder_without_opening_file(qapp, tmp_path, monkeypatch, suffix):
     folder = tmp_path / '生成文件 (输出) & results'

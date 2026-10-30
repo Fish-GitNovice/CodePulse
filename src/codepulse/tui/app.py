@@ -71,6 +71,7 @@ from ..mcp.trust import remember_trust as remember_mcp_trust
 from ..mcp.trust import server_fingerprint as mcp_server_fingerprint
 from ..command import AgentSummary, HookSummary, SkillSummary, TaskSummary, register_skills_as_commands, remove_skill_commands
 from ..command.builtin_hook import _describe as describe_hook_rule
+from ..command.builtin_skill import _describe as describe_skill
 from ..conversation import Conversation
 from ..session.controller import SessionController, SessionHost
 from ..session.hooks import HookBinding
@@ -78,10 +79,11 @@ from ..compact import ContextCompactionError, ContextManager, SessionRuntime, ne
 from ..hook import DispatchResult, Engine as HookEngine, Event as HookEvent
 from ..hook.loader import load_with_pending as load_hooks_with_pending
 from ..hook.trust import remember_trust as remember_hook_trust, rule_fingerprint as hook_rule_fingerprint
+from ..skills.trust import remember_trust as remember_skill_trust, skill_fingerprint, warn_pending as warn_pending_skills
 from ..history_window import INITIAL_HISTORY_RECORDS, HISTORY_PAGE_RECORDS, history_window_start
 from ..preferences import Preferences, load_preferences, save_preferences
 from ..llm import Provider, StreamEnd, ThinkingBlock, new_provider, summary_provider_for
-from ..skills import ActiveSkills, load_catalog
+from ..skills import ActiveSkills, load_catalog_with_pending
 from ..skills.executor import Executor
 from ..subagent import Catalog as SubAgentCatalog
 from ..team import TeamManager
@@ -89,7 +91,8 @@ from ..team.runtime import TeamRuntime
 from ..team import tools as team_tools
 from ..team.coordinator import is_enabled as coordinator_enabled, COORDINATOR_TOOLS
 from ..task import Manager as TaskManager, SendMessageTool, TaskGetTool, TaskListTool, TaskStopTool, task_detail
-from ..tool import InstallSkillTool, LoadSkillTool, Registry, SkillTool, new_default_registry
+from ..tool import InstallSkillTool, LoadSkillTool, Registry, Result, SkillTool, new_default_registry
+from ..toolnames import canonical_tool_name
 from ..worktree import Manager as WorktreeManager, DEFAULT_STALE_HOURS
 from ..mcp import MCPManager
 from .. import history as prompt_history
@@ -134,6 +137,7 @@ from .view import (
     turn_change_block,
     user_block,
     tool_line,
+    tool_failure_notice,
     tool_result_summary,
 )
 
@@ -543,6 +547,8 @@ class CodePulseApp(SessionHost, App):
         self.current_tools: dict[str, ToolEvent] = {}
         # 工具行 widget：状态（⠋ → ✓/✗）在同一行里原地更新，避免重复打印。
         self._tool_widgets: dict[str, Static] = {}
+        self._tool_outcomes: dict[str, ToolEvent] = {}
+        self._finished_tool_widgets: dict[str, tuple[Static | None, Static | None]] = {}
         self.providers = providers
         self.preferences_path = preferences_path or os.path.join(self.cwd, ".codepulse", "settings.yaml")
         self.permission_engine = PermissionEngine(self.cwd, user_dir=user_dir,
@@ -590,6 +596,11 @@ class CodePulseApp(SessionHost, App):
             session = worktree_mgr.current_session()
             if session is not None:
                 self.active_cwd = session.worktree_path
+        # 信任库路径（hook / 项目级 Skill，见 hook/trust.py 与 skills/trust.py）：
+        # 与桌面端一样可被测试覆盖，避免污染用户目录里的真实信任记录。必须在
+        # `_setup_skills()` 之前就位——它要拿这个路径去读信任门。
+        self.hook_trust_path = None
+        self.skill_trust_path = None
         self._setup_subagent_tools()
         self._setup_skills()
         self._apply_tool_preferences()
@@ -599,9 +610,8 @@ class CodePulseApp(SessionHost, App):
         # 都是空操作（测试默认走这条路径，不受用户级 hooks.yaml 影响）。
         self.hook_engine = hook_engine
         # 被信任门挡下的项目级规则（见 hook/trust.py）；allow_hook 确认后随引擎
-        # 一起重算。hook_trust_path 与桌面端一样可被测试覆盖，避免污染真实信任库。
+        # 一起重算。
         self.pending_hook_rules = list(pending_hook_rules or [])
-        self.hook_trust_path = None
         self._session_ended = False
         self.context_runtime = new_session_runtime(self.cwd)
         self.context_runtime.active_skills = self.active_skills
@@ -909,6 +919,41 @@ class CodePulseApp(SessionHost, App):
             self.cwd, trust_path=self.hook_trust_path)
         self.context_runtime.hook_engine = self.hook_engine
         return describe_hook_rule(rule)
+
+    def _register_skill_tool_specs(self) -> None:
+        """注册各 Skill 的 tool.json 专属工具并做 allowed_tools 依赖校验。
+
+        先注册工具再做校验，否则 Skill 无法声明自己的专属工具；启动扫描与
+        /skill allow 确认后的重扫共用这段。
+        """
+        for skill in self.skills_catalog.list():
+            for spec in skill.tool_specs:
+                try:
+                    self.registry.register_skill_tool(SkillTool(spec))
+                except ValueError as exc:
+                    print(f"[skills] warning: {skill.meta.name}: {exc}", file=sys.stderr)
+        for issue in self.skills_catalog.validate_tools(self.registry):
+            print(f'[skills] error: skill {issue.skill_name}: allowed_tool "{issue.tool_name}" not registered, skipped', file=sys.stderr)
+            self.skills_catalog.remove(issue.skill_name)
+
+    def allow_skill(self, name: str) -> "str | None":
+        """确认一条待信任的项目 Skill；成功返回回显文案，名称无效返回 None。
+
+        终端是单线程事件循环，这里直接写信任库并重扫目录，不像桌面端那样
+        走意图队列。重扫只补注册专属工具与斜杠命令，不重建 Executor。
+        """
+        skill = next((item for item in getattr(self, "pending_skills", [])
+                      if item.meta.name == name), None)
+        if skill is None:
+            return None
+        # 信任键与 loader 口径一致：loader 内部对 project_root 做 resolve()。
+        remember_skill_trust(self.skill_trust_path, str(Path(self.cwd).resolve()),
+                             skill.meta.name, skill_fingerprint(skill))
+        self.skills_catalog, self.pending_skills = load_catalog_with_pending(
+            self.cwd, trust_path=self.skill_trust_path)
+        self._register_skill_tool_specs()
+        self._reload_skill_commands()
+        return describe_skill(skill)
 
     # ── 界面组装 ──────────────────────────────────────────────
 
@@ -1310,12 +1355,15 @@ class CodePulseApp(SessionHost, App):
         self.refresh_streaming_view()
 
     def finish_tool(self, tool: ToolEvent) -> None:
+        from ..failure_visibility import failure_state, recovered_tool_failures
         started = self._tool_started_at.pop(tool.tool_id, None)
         duration = time.monotonic() - started if started is not None else None
         # 行数增减只对真正落盘的编辑有意义：失败 / 出错的编辑不记账、不显示，
         # 否则「已编辑 N 个文件」会把没发生的改动也算进去（桌面端以检查点比对兜底，
         # 终端直接用即时数字，所以这里必须更保守）。
         failed = tool.result is not None and tool.result.is_error
+        state = (failure_state(failed, tool.result.code, tool.execution_status)
+                 if tool.result is not None else 'end')
         stats = edit_stats(tool.name, tool.arguments) if (tool.name in EDIT_TOOLS and not failed) else None
         if stats is not None:
             path = tool.arguments.get("path") or tool.arguments.get("file_path")
@@ -1326,14 +1374,29 @@ class CodePulseApp(SessionHost, App):
         widget = self._tool_widgets.pop(tool.tool_id, None)
         if widget is not None:
             widget.update(tool_line(tool.name, tool.arguments,
-                                    status="error" if failed else "ok",
+                                    status='error' if state == 'failed' else
+                                    'uncertain' if state == 'uncertain' else
+                                    'notice' if state == 'notice' else 'ok',
                                     duration=duration, width=self.size.width))
-        # 成功的工具不再往对话里铺结果：工具行本身就是"做了什么、花了多久"的
-        # 全部信息，输出是给模型看的。失败必须显示——静默失败比刷屏更糟。
-        if failed:
-            self.query_one("#log", Transcript).write_animated(
-                tool_result_summary(tool.result, stats=stats)
-            )
+        detail = None
+        if tool.result is not None:
+            log = self.query_one('#log', Transcript)
+            if failed:
+                detail = log.write_animated(tool_failure_notice(tool.result, state))
+            else:
+                # 成功的工具补一行结果摘要（⎿ 内容行 + 退出码/行数增减）：终端里
+                # 否则看不到工具到底返回了什么。耗时留在工具行上，这里不再重复。
+                # 与失败行一样走打字机：工具交接时正文还在逐字揭示，结果行突然
+                # 整块弹出会打断节奏。
+                detail = log.write_animated(
+                    tool_result_summary(tool.result, stats=stats))
+        self._tool_outcomes[tool.tool_id] = tool
+        self._finished_tool_widgets[tool.tool_id] = (widget, detail)
+        recovered = recovered_tool_failures(self._tool_outcomes.values())
+        for key, widgets in self._finished_tool_widgets.items():
+            for item in widgets:
+                if item is not None:
+                    item.display = key not in recovered
         self.current_tools.pop(tool.tool_id, None)
         # 工具结果会撑大上下文：重算占用，状态栏的 ctx 百分比跟着走。
         self._update_context_meter()
@@ -1392,6 +1455,8 @@ class CodePulseApp(SessionHost, App):
         self.current_tools.clear()
         self._tool_widgets.clear()
         self._tool_started_at.clear()
+        self._tool_outcomes.clear()
+        self._finished_tool_widgets.clear()
         # 本轮改过文件就补一张变更汇总（对齐桌面端「已编辑 N 个文件」变更卡）。
         if self._turn_edits:
             self.query_one("#log", Transcript).write(turn_change_block(self._turn_edits))
@@ -1532,19 +1597,13 @@ class CodePulseApp(SessionHost, App):
         全部打到 stderr，不阻断启动。
         """
         self.active_skills = ActiveSkills()
-        self.skills_catalog = load_catalog(self.cwd)
+        # 信任门与 hooks 同构：项目级 Skill 在 /skill allow 确认前不进目录。
+        self.skills_catalog, self.pending_skills = load_catalog_with_pending(
+            self.cwd, trust_path=self.skill_trust_path)
+        warn_pending_skills(self.pending_skills)
         self.registry.register_skill_tool(LoadSkillTool(self.skills_catalog, self.active_skills, self.registry))
         self.registry.register_skill_tool(InstallSkillTool(self.skills_catalog, self.cwd, self._reload_skill_commands))
-        # 先注册 tool.json 工具，再做 allowed_tools 依赖校验；否则 Skill 无法声明自己的专属工具。
-        for skill in self.skills_catalog.list():
-            for spec in skill.tool_specs:
-                try:
-                    self.registry.register_skill_tool(SkillTool(spec))
-                except ValueError as exc:
-                    print(f"[skills] warning: {skill.meta.name}: {exc}", file=sys.stderr)
-        for issue in self.skills_catalog.validate_tools(self.registry):
-            print(f'[skills] error: skill {issue.skill_name}: allowed_tool "{issue.tool_name}" not registered, skipped', file=sys.stderr)
-            self.skills_catalog.remove(issue.skill_name)
+        self._register_skill_tool_specs()
         self.skill_executor = Executor(
             self.skills_catalog,
             self.active_skills,
@@ -1555,6 +1614,9 @@ class CodePulseApp(SessionHost, App):
             self.agent_system_prompt,
             permission_engine=self.permission_engine,
             permission_prompt=self.permission_prompt,
+            # 与 Agent 工具子代理同构：fork 也走当前 Hook 引擎（/hooks allow
+            # 会整体重载引擎，用 lambda 取最新实例）。
+            hook_engine=lambda: self.hook_engine,
             version=self.version,
             max_iterations=self.preferences.max_iterations,
             # 运行期取模块级 new_provider：测试 monkeypatch 的是 codepulse.tui.app 的名字。
@@ -1771,8 +1833,37 @@ class CodePulseApp(SessionHost, App):
         品牌信息自 v0.1 起固定在顶栏，不再作为历史的第一块参与分页——因此
         向上翻页时不会有"头部被顶到中间"的错位。
         """
+        from ..failure_visibility import failure_state, recovered_tool_failures
+        from ..execution import result_status
         blocks = []
         history = self.conversation.history
+        results = {}
+        for message in history:
+            for result in message.tool_results:
+                content, code = result.content, 'ok'
+                try:
+                    payload = json.loads(content) if result.is_error else None
+                except (ValueError, TypeError):
+                    payload = None
+                if isinstance(payload, dict) and 'content' in payload:
+                    content, code = str(payload['content']), payload.get('code', 'ok')
+                results[result.tool_use_id] = (Result(content, result.is_error, code), result.execution_status)
+        hidden_tools, outcomes, turn = set(), {}, []
+        for message in history:
+            if message.role == 'user' and not message.tool_results:
+                hidden_tools.update(recovered_tool_failures(turn))
+                turn = []
+            for use in message.tool_uses:
+                result, status = results.get(use.tool_use_id, (None, ''))
+                if result is not None and not status and result.code != 'ok':
+                    # 旧会话里的 `read_file` / `bash` 要按现名判只读，否则老记录
+                    # 会把一次读文件的失败当成"结果不确定"。
+                    status = result_status(result, read_only=self.registry.is_read_only(
+                        canonical_tool_name(use.name)) and not use.name.startswith('mcp__'))
+                event = ToolEvent(use.tool_use_id, use.name, use.input, Phase.END, result, status)
+                outcomes[use.tool_use_id] = event
+                turn.append(event)
+        hidden_tools.update(recovered_tool_failures(turn))
         for m in history[max(0, start):end]:
             if m.role == "user" and m.content:
                 if m.content.startswith("<context-summary>"):
@@ -1784,7 +1875,18 @@ class CodePulseApp(SessionHost, App):
                 if m.content:
                     blocks.append(assistant_block(m.content))
                 for tool_use in m.tool_uses:
-                    blocks.append(tool_line(tool_use.name, tool_use.input, width=self.size.width))
+                    if tool_use.tool_use_id not in hidden_tools:
+                        outcome = outcomes[tool_use.tool_use_id]
+                        result = outcome.result
+                        state = failure_state(result.is_error, result.code, outcome.execution_status) if result else 'end'
+                        blocks.append(tool_line(tool_use.name, tool_use.input, width=self.size.width,
+                                                status={'end': 'ok', 'failed': 'error', 'notice': 'notice',
+                                                        'uncertain': 'uncertain'}[state] if result else ''))
+                        if result is not None:
+                            # 与实时路径一致：失败给一行原因，成功给结果摘要。历史里
+                            # 没存耗时与行数增减，只还原内容本身。
+                            blocks.append(tool_failure_notice(result, state) if result.is_error
+                                          else tool_result_summary(result))
         return blocks
 
     def action_scroll_page_up(self) -> None:

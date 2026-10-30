@@ -1,8 +1,8 @@
 # CodePulse
 
-一个跑在本机的通用 AI Agent。写代码只是其中一项——查资料、读文档、做表格、写东西、跑本机命令，都用同一个助手完成。终端 TUI 与桌面客户端共用同一套运行时、配置与权限规则。
+CodePulse 是运行在本机的 AI 助手，帮助你查找资料、撰写内容、处理文档与表格、分析数据、管理文件和开发软件。从提出目标到交付成果，在同一个工作区完成。
 
-内置十余家模型服务商，两行配置即可接入；能力可通过 Skill、Hook、子 Agent、Agent Teams 与 MCP 扩展；任务能定时、能后台跑。图片识别依赖视觉模型，图片与视频生成依赖独立服务。
+提供桌面工作台和终端客户端，共用运行时、配置与权限规则。支持多家模型服务商，可通过 Skill、Hook、子 Agent、Agent Teams 与 MCP 扩展工作流程，并支持定时与后台任务。
 
 ## 快速开始
 
@@ -22,6 +22,8 @@ uv pip install -e . --python .venv/Scripts/python.exe   # 安装依赖（已装�
 两端共用配置、权限与工具运行时，**会话记录按客户端分开保存**。界面细节、快捷键与命令清单见 [使用手册](docs/usage.md)。
 
 ## 模型配置
+
+图片识别需选择支持视觉输入的模型；图片与视频生成需连接对应的生成服务。具体能力与接入条件见 [能力说明](docs/general-agent.md)。
 
 内置 Anthropic、OpenAI、DeepSeek、Moonshot、通义千问、智谱、硅基流动、OpenRouter、Gemini、Ollama，以及通用的自托管 / OpenAI 兼容端点（vLLM、SGLang、LM Studio 等），协议、端点、密钥环境变量、上下文窗口与能力均已预置：
 

@@ -917,10 +917,10 @@ def test_agent_fires_stop_before_done_and_notification_on_failure(tmp_path):
     assert executor.calls[0][1]["iter"] == 1
 
     # 出错路径：Notification(stream_error) 触发，Stop 不触发。
-    # NetworkError 会自动重试（初始 + 3 次），重试耗尽后才走失败路径。
+    # NetworkError 会自动重试（初始 + 5 次），重试耗尽后才走失败路径。
     executor = RecordingExecutor()
     engine = Engine([shell_rule("stop", Event.STOP, "x"), shell_rule("notify", Event.NOTIFICATION, "x")], executor=executor)
-    _, _, events, _ = run_agent(tmp_path, [[NetworkError("boom")]] * 4, engine=engine)
+    _, _, events, _ = run_agent(tmp_path, [[NetworkError("boom")]] * 6, engine=engine)
     assert events[-1].err is not None
     assert executor.events() == ["notify"]
     assert executor.calls[0][1]["kind"] == "stream_error" and "NetworkError" in executor.calls[0][1]["detail"]

@@ -54,6 +54,7 @@ from .errors import (
     ResponseIncompleteError,
     TRANSIENT_STATUS,
     UpstreamError,
+    looks_like_prompt_too_long,
 )
 from .serialization import build_anthropic_messages
 from .tools import build_tool_definitions, complete_tool_call
@@ -346,8 +347,7 @@ class AnthropicProvider:
             # 代理挂掉、DNS 失败等都归到这里（真实踩过：127.0.0.1:7897 代理死亡）
             raise NetworkError(f"Anthropic 连接失败：{e}") from e
         except _anthropic.APIStatusError as e:
-            detail = str(e).lower()
-            if "prompt is too long" in detail or ("context" in detail and any(term in detail for term in ("length", "window", "token"))):
+            if looks_like_prompt_too_long(e):
                 raise PromptTooLongError(f"Anthropic 请求超过上下文窗口：{e}") from e
             status = getattr(e, "status_code", None)
             if status in TRANSIENT_STATUS:

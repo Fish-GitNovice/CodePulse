@@ -231,6 +231,20 @@ class MarkdownStream:
         row._md_end = row.body.document().characterCount()-1
 
 
+def regular_process_text(document):
+    """Remove emphasis faces from process text without losing links or code."""
+    cursor = QTextCursor(document)
+    cursor.select(QTextCursor.SelectionType.Document)
+    style = QTextCharFormat()
+    style.setFontWeight(400)
+    style.setFontStyleName('')
+    cursor.mergeCharFormat(style)
+    block = document.firstBlock()
+    while block.isValid():
+        QTextCursor(block).mergeBlockCharFormat(style)
+        block = block.next()
+
+
 class ReasoningMarkdown:
     """A small MarkdownStream host using the answer's reading font."""
     font_size = BODY_SIZE
@@ -301,6 +315,7 @@ class ReasoningMarkdown:
         style.setFontLetterSpacing(self.font.letterSpacing())
         style.setFontHintingPreference(self.font.hintingPreference())
         style.setFontStyleStrategy(self.font.styleStrategy())
+        style.setFontWeight(400)
         style.setForeground(self.ink)
         cursor.mergeCharFormat(style)
         block = document.firstBlock()
@@ -367,6 +382,15 @@ class StreamRenderer(QObject):
         self.settling = False
         self.finishing = False
         self.apply({'t': 'phase', 'phase': 'idle'})
+
+    @property
+    def animation(self):
+        """设置里的「流式显示动效」；关掉时正文一次性显示已收到的内容。
+
+        帧批处理（FrameBatcher）照旧保留——那是每帧最多提交一次的性能约束，
+        不是动效；被关掉的只是逐字揭示（`advance`）。
+        """
+        return getattr(self.row, 'stream_animation', True)
 
     def pending(self):
         return any(b.kind in {'text', 'thinking'} and len(self.rendered.get(b.id, b).buf if b.id in self.rendered else '') < len(b.buf)
@@ -457,7 +481,8 @@ class StreamRenderer(QObject):
         if self.adapter.stopped:
             return
         self._finish_decoders()
-        self.finishing = reason == 'end' and self.animated
+        # 动效关掉时没有"逐字追上"的过程，收尾就没什么可等的——直接落屏。
+        self.finishing = reason == 'end' and self.animated and self.animation
         self.requesting.stop()
         self.feed(self.adapter.stop(reason, error))
         if error:
@@ -499,20 +524,27 @@ class StreamRenderer(QObject):
             return
         row = self.row
         activity = row.activity
+        # Disable deferred replay first so callbacks through records/width/footer
+        # cannot re-enter hydration; keep its metadata pointer until completion.
         self.defer_history_details = False
-        activity._deferred_stream = None
         full_text = row._full_body_text
         outcome, elapsed = activity._outcome, activity.elapsed
-        self.rendered.clear()
-        self.active_text = None
-        self.presented = None
-        row.reset_body(keep_stream=True)
-        self.flush()
-        activity.finish(error='请求失败' if outcome == '请求失败' else '',
-                        stopped=outcome == '已停止', needs_input=outcome == '等待你回答',
-                        elapsed_seconds=elapsed)
-        if full_text is not None:
-            row.set_body_preview(full_text)
+        try:
+            # Keep archived metadata available during replay: synchronous row
+            # signals query has_details()/footer/records before all children
+            # exist. Clearing it early can hide the expanded parent midway.
+            self.rendered.clear()
+            self.active_text = None
+            self.presented = None
+            row.reset_body(keep_stream=True)
+            self.flush()
+            activity.finish(error='请求失败' if outcome == '请求失败' else '',
+                            stopped=outcome == '已停止', needs_input=outcome == '等待你回答',
+                            elapsed_seconds=elapsed)
+            if full_text is not None:
+                row.set_body_preview(full_text)
+        finally:
+            activity._deferred_stream = None
 
     def flush(self, *, animate=False):
         if self.replaying_history:
@@ -543,7 +575,7 @@ class StreamRenderer(QObject):
                     preceding = self.state.blocks[:self.state.blocks.index(block)]
                     if any(b.kind in {'text', 'thinking'} and len(self.rendered[b.id].buf if b.id in self.rendered else '') < len(b.buf) for b in preceding):
                         break
-                if animate and self.animated and block.kind in {'text', 'thinking'} and self.state.phase not in {'error', 'cancelled'}:
+                if animate and self.animation and self.animated and block.kind in {'text', 'thinking'} and self.state.phase not in {'error', 'cancelled'}:
                     shown = advance(len(previous.buf) if previous else 0, len(block.buf))
                     block = replace(block, buf=block.buf[:shown], done=block.done and shown == len(block.buf))
                 if block.kind == 'text':
@@ -621,8 +653,10 @@ class StreamRenderer(QObject):
         phase = {'pending': Phase.REQUESTED, 'in_progress': Phase.START,
                  'completed': Phase.END, 'failed': Phase.END}[block.status]
         content = block.buf+'\n'.join(path+'\n'+diff for path, diff in block.diff)
-        result = Result(content, block.status == 'failed') if block.done else None
-        activity._render_tool_event(ToolEvent(block.id, name, arguments, phase, result))
+        result = (native.result if native and native.result is not None else
+                  Result(content, block.status == 'failed')) if block.done else None
+        status = native.execution_status if native else ''
+        activity._render_tool_event(ToolEvent(block.id, name, arguments, phase, result, status))
         record = activity.records[block.id]
         kind = tool_display(name)[1] if native else {
             'read': '读取', 'edit': '编辑', 'search': '搜索',
@@ -668,4 +702,5 @@ class StreamRenderer(QObject):
             record = activity.records.get(key)
             args = record.arguments if record else {}
             activity._render_tool_event(ToolEvent(key, block.name or '', args, Phase.END,
-                                                Result(result['content'], result['is_error'])))
+                                                Result(result['content'], result['is_error'], result.get('code', 'ok')),
+                                                result.get('execution_status', '')))

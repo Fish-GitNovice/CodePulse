@@ -223,7 +223,7 @@ def test_actual_reasoning_stays_in_place_and_reopens_as_markdown(transcript, qap
     assert message.body.isVisible() and message.body.toPlainText() == answer
     cursor = QTextCursor(thought.browser.document())
     cursor.movePosition(QTextCursor.MoveOperation.NextCharacter)
-    assert cursor.charFormat().fontWeight() >= 600
+    assert cursor.charFormat().fontWeight() == 400
 
 
 def test_status_notices_do_not_count_as_model_output(transcript):
@@ -472,7 +472,7 @@ def test_reasoning_uses_scrollable_upright_text_and_preserves_reading_position(t
         # 流式期间单块限高滚动：长思考不把过程区顶成一整屏。
         assert browser.height() <= thought.LIVE_HEIGHT and browser.verticalScrollBar().maximum() > 0
         # 思考区是"左侧竖线 + 内缩"的引用条样式，与正文拉开层级。
-        assert "border-left:1px solid" in browser.styleSheet()
+        assert "border-left:3px solid" in browser.styleSheet()
         cursor = QTextCursor(browser.document())
         cursor.movePosition(QTextCursor.MoveOperation.Start)
         assert not cursor.charFormat().fontItalic()
@@ -487,13 +487,62 @@ def test_reasoning_uses_scrollable_upright_text_and_preserves_reading_position(t
         assert not activity.phase_label.show_elapsed
         assert activity.summary_toggle.isHidden()  # Live process already visible.
         activity.finish()
-        # 结束后放开块内高度上限：整段思考一次读完，不再内部滚动。
-        assert browser.height() > thought.LIVE_HEIGHT or browser.verticalScrollBar().maximum() == 0
+        # Completed reasoning remains inside the same scrollable viewport.
+        assert browser.height() <= thought.LIVE_HEIGHT
+        thought.toggle.click()
+        for _ in range(5):
+            qapp.processEvents()
+        assert browser.verticalScrollBar().maximum() > 0
+        browser.verticalScrollBar().setValue(browser.verticalScrollBar().maximum())
+        assert browser.verticalScrollBar().value() > 0
+        assert browser.toPlainText() == text + '新增的思考内容。'
         assert activity.summary_toggle.isVisible()
         activity.summary_toggle.click()
         assert activity.activities_toggle.isVisible() and activity.activities_toggle.text() == '进行了思考'
     finally:
         theme.set_theme(original)
+
+
+def test_completed_reasoning_opens_at_start_and_scrolls_without_expanding(qapp):
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QWheelEvent
+    from codepulse.desktop_chat import ActivityThought
+
+    thought = ActivityThought()
+    thought.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    text = '\n\n'.join(f'第 {i} 段：检查文件内容，保留完整的思考记录。' for i in range(100))
+    thought.append(text)
+    thought.set_completed()
+    thought.resize(720, 1)
+    thought.show()
+    thought.toggle.click()
+    for _ in range(5):
+        qapp.processEvents()
+    browser = thought.browser
+    bar = browser.verticalScrollBar()
+    try:
+        assert browser.height() <= thought.LIVE_HEIGHT
+        assert bar.maximum() > 0 and bar.value() == 0
+        assert thought.text == text
+        assert browser.toPlainText().splitlines() == text.split('\n\n')
+        bar.setValue(bar.maximum() // 2)
+        before = bar.value()
+        event = QWheelEvent(QPointF(30, 30), QPointF(30, 30), QPoint(), QPoint(0, 120),
+                            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                            Qt.ScrollPhase.NoScrollPhase, False)
+        QApplication.sendEvent(browser.viewport(), event)
+        assert bar.value() < before
+        position = bar.value()
+        thought.toggle.click()
+        thought.toggle.click()
+        assert bar.value() == position
+        bar.setValue(bar.maximum())
+        assert '第 99 段' in browser.toPlainText()
+        assert browser.height() <= thought.LIVE_HEIGHT
+        assert thought.toggle.property('persistentDisclosure')
+    finally:
+        thought.close()
+        thought.deleteLater()
 
 
 def test_busy_state_hides_new_reply_without_hiding_completed_history(transcript, qapp):

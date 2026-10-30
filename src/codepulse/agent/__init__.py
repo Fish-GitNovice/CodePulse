@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
@@ -54,9 +55,12 @@ MAX_UNKNOWN_TOOL_ROUNDS = 3
 MAX_PARALLEL_TOOLS = 6
 # 限流/网络中断的自动重试：只在"尚未向 TUI 吐出任何事件"时进行，
 # 否则半截文本已经显示给用户，重放会造成内容重复。
-# 次数是**整轮对话**共用的，不是每次请求各 3 次——否则「第 3/3 次」后面
-# 还能再出现「第 1/3 次」（一轮里跑了好几个工具轮），提示就成了假话。
-STREAM_MAX_RETRIES = 3
+# 次数是**整轮对话**共用的，不是每次请求各 5 次——否则「第 5/5 次」后面
+# 还能再出现「第 1/5 次」（一轮里跑了好几个工具轮），提示就成了假话。
+# 5 次对齐成熟客户端的流式重试预算（Codex 的 stream_max_retries 默认 5）：
+# 流式请求比普通 HTTP 更容易在建连后被上游掐断，多给两次能覆盖短时抖动。
+# 退避 2/4/8/16/30 秒，整轮最多等 60 秒；期间用户随时可以「停止等待」。
+STREAM_MAX_RETRIES = 5
 STREAM_RETRY_MAX_DELAY = 30.0
 PLAN_REMINDER_INTERVAL = 4
 MAX_ITERATIONS_NOTICE = "已达到自动执行轮次上限，已停止继续调用工具。"
@@ -99,6 +103,18 @@ def _retry_reason(exc: Exception) -> str:
     if isinstance(exc, UpstreamError):
         return "上游服务暂时不可用"
     return "网络连接失败"
+
+
+def _retry_too_long(exc: Exception, delay: float) -> Exception:
+    """上游要求的等待超过退避上限时的终态错误。
+
+    429 常带 ``Retry-After: 600`` 这种分钟级要求。照单全收会让用户盯着倒计时
+    发呆十分钟，还占着这一轮；成熟客户端的做法是「只等自己愿意等的那么久」，
+    超了就把决定权交回去——错误卡片上还有「继续尝试」。
+    """
+    message = (f"{exc}（接口要求等待 {delay:.0f} 秒，超过自动重试上限 "
+               f"{STREAM_RETRY_MAX_DELAY:.0f} 秒，已停止本轮自动重试，请稍后再试）")
+    return RateLimitError(message, retry_after=getattr(exc, "retry_after", None))
 
 
 def _retries_exhausted(exc: Exception, retries: int) -> Exception:
@@ -149,6 +165,15 @@ class ToolEvent:
     arguments: dict
     phase: Phase
     result: Result | None = None
+    execution_status: str = ''
+
+
+@dataclass(frozen=True)
+class RetryStatus:
+    reason: str
+    attempt: int
+    limit: int
+    retry_at: float | None = None
 
 
 @dataclass
@@ -173,6 +198,7 @@ class Event:
     # notice 的分类："" / "spill"（上下文落盘）走普通样式，"retry"（自动重试）
     # 在终端里走琥珀色警告行——文案不变，界面据此决定怎么显示。
     notice_kind: str = ""
+    retry: RetryStatus | None = None
     # Protocol stop_reason remains unchanged; this is the host-visible outcome.
     outcome: str = ""
     text_done: bool = False
@@ -248,6 +274,8 @@ class Agent:
         self.completion_report = {}
         self._recovered_results = {}
         self._uncertain_calls = set()
+        self._uncertain_browser_opens = set()
+        self._browser_was_closed = False
         self.file_history = file_history
         # 激活的 Skill（duck 类型：实现 activate/clear/snapshot 即可，见 skills.active）。
         self.active_skills = active_skills
@@ -597,12 +625,19 @@ class Agent:
         import hashlib
         journal = self.execution_journal
         fingerprint = hashlib.sha256(encoded([call.tool_name, call.arguments]).encode()).hexdigest()
-        if fingerprint in self._uncertain_calls:
+        browser_open = call.tool_name == 'browser' and call.arguments.get('action') == 'open'
+        browser_close = (call.tool_name == 'browser' and call.arguments.get('action') == 'close'
+                         and not call.arguments.get('page_id'))
+        idempotent = call.tool_name == 'start_preview' or browser_close
+        if fingerprint in self._uncertain_calls and not idempotent:
             return Result('此前相同操作的结果尚未确认，未再次提交；请先核对实际状态。', True, 'recovery_required')
         if journal is not None and self.execution_id:
             await asyncio.to_thread(journal.intent, self.execution_id, call,
                                     self.registry.is_read_only(call.tool_name) and not call.tool_name.startswith('mcp__'))
-        cached = self._recovered_results.get(fingerprint)
+        # Preview URLs belong to this process; after restart the old port may
+        # be gone. Starting this idempotent local service must probe again.
+        cached = (None if idempotent or (browser_open and self._browser_was_closed)
+                  else self._recovered_results.get(fingerprint))
         if cached is not None:
             result = Result(**cached)
         else:
@@ -629,6 +664,16 @@ class Agent:
             await asyncio.to_thread(journal.complete, self.execution_id, call, result)
         if mutation_uncertain(result, self.registry.is_read_only(call.tool_name) and not call.tool_name.startswith('mcp__')):
             self._uncertain_calls.add(fingerprint)
+            if browser_open:
+                self._uncertain_browser_opens.add(fingerprint)
+        if (browser_close and not result.is_error
+                and (result.verification or {}).get('scope') == 'browser_closed'):
+            # A confirmed full close reconciles opening pages, never a click,
+            # submission, download, or another external side effect.
+            self._uncertain_calls.difference_update(self._uncertain_browser_opens)
+            self._uncertain_browser_opens.clear()
+            self._uncertain_calls.discard(fingerprint)
+            self._browser_was_closed = True
         return result
 
     async def _resolve_ask(self, call: ToolCallComplete, decision, approval_lock: asyncio.Lock | None = None) -> str:
@@ -795,7 +840,7 @@ class Agent:
                               and isinstance(value, (int, float, bool))})
         outcome = 'failed'
         turn_started = time.perf_counter()
-        # 整轮共用的重试预算：中途某次请求重试成功也不回满，这样「第 N/3 次」
+        # 整轮共用的重试预算：中途某次请求重试成功也不回满，这样「第 N/5 次」
         # 对用户始终是同一次对话里的计数。
         retried = 0
         auto_compaction_failed = False
@@ -826,6 +871,16 @@ class Agent:
                     policy['resumed_from'] = self.resume_execution_id
                 await asyncio.to_thread(self.execution_journal.begin, conv.messages(), policy, self.execution_id)
                 journal_started = True
+            completion.ui.request(self._last_user_text(conv))
+            if re.fullmatch(r'\s*(?:接着(?:写|做)?|继续(?:写|做)?|你接着|你继续|continue|go on)[。.!！\s]*',
+                            self._last_user_text(conv), re.I):
+                for previous in reversed(conv.messages()[:-1]):
+                    if previous.role == 'user' and previous.content and not previous.tool_results:
+                        text = previous.content
+                        if re.fullmatch(r'\s*(?:接着(?:写|做)?|继续(?:写|做)?|你接着|你继续|continue|go on)[。.!！\s]*', text, re.I):
+                            continue
+                        completion.ui.request(text)
+                        break
             # 循环范围比轮次上限多一轮：最后那一轮是「收尾轮」，不再下发工具，
             # 只让模型把上一轮的工具结果读进去并给出结论（见下面的 final_round
             # 分支）。max_iterations 限制的是「能调工具的轮数」，不是总请求数。
@@ -862,6 +917,9 @@ class Agent:
                 reminder = self._build_reminder(mode, iteration)
                 if turn_contract is not None:
                     reminder += '\n' + turn_contract.reminder
+                ui_reminder = completion.ui.reminder()
+                if ui_reminder and mode is PlanMode.NORMAL:
+                    reminder += '\n' + system_reminder(ui_reminder)
                 if iteration > 1:
                     reminder += "\n\n" + system_reminder(
                         "这是同一用户请求的工具续接，不是新的用户消息。根据刚收到的工具结果推进，"
@@ -985,7 +1043,7 @@ class Agent:
                     full_input = estimate_request(request, conv)
                 request.routine_continuation = (iteration > 1 and progress.routine_success
                                                 and not final_round and mode is PlanMode.NORMAL
-                                                and turn_contract is None)
+                                                and turn_contract is None and not completion.ui.active)
                 # Reserve the effective output budget too. Test/third-party
                 # providers without a declared budget retain the safety margin.
                 output_budget = int(request.max_output_tokens or getattr(self.provider, '_max_output_tokens', 0) or 0)
@@ -1015,11 +1073,17 @@ class Agent:
                                 raise _retries_exhausted(exc, STREAM_MAX_RETRIES) from exc
                             default_delay = min(2.0 ** retried, STREAM_RETRY_MAX_DELAY)
                             delay = exc.retry_after if isinstance(exc, RateLimitError) and exc.retry_after else default_delay
+                            # 上游让我们等的时间超过自己愿意等的时间：不再傻等，
+                            # 也不提前去撞（提前重试只会再吃一个 429）。
+                            if delay > STREAM_RETRY_MAX_DELAY:
+                                raise _retry_too_long(exc, delay) from exc
                             # _stream_once 已向 response 累积部分状态（如 thinking），
                             # 重试必须从干净的 _Response 开始，避免内容重复。
                             active_response = _Response()
-                            yield Event(notice=f"{_retry_reason(exc)}，{delay:.0f} 秒后自动重试（第 {retried}/{STREAM_MAX_RETRIES} 次）…", notice_kind="retry")
+                            retry = RetryStatus(_retry_reason(exc), retried, STREAM_MAX_RETRIES, time.monotonic() + delay)
+                            yield Event(notice=f"{retry.reason}，{delay:.0f} 秒后自动重试（第 {retried}/{STREAM_MAX_RETRIES} 次）…", notice_kind="retry", retry=retry)
                             await asyncio.sleep(delay)
+                            yield Event(retry=replace(retry, retry_at=None))
                 except PromptTooLongError as exc:
                     if self.context_manager is None:
                         raise
@@ -1080,6 +1144,28 @@ class Agent:
                                 stop_reason="no_progress" if stalled else "max_iterations")
                     return
                 if not active_response.calls:
+                    missing_ui = completion.ui.assessment()['missing']
+                    if (missing_ui and not completion.ui.recovery_requested and turn_contract is None
+                            and mode is PlanMode.NORMAL and iteration < self.max_iterations):
+                        # One bounded repair opportunity, not an endless judge
+                        # loop. Drop the premature final text from UI/history.
+                        completion.ui.recovery_requested = True
+                        active_response.text = '正在补充交互成品验收：' + '；'.join(missing_ui) + '。'
+                        if active_response.end is not None:
+                            active_response.end = replace(active_response.end, response_items=[])
+                        yield Event(reset_text=True)
+                        yield Event(text=active_response.text)
+                        self._save(conv, active_response)
+                        self._usage(conv, active_response, request)
+                        response_saved = True
+                        yield Event(commit=True)
+                        continue
+                    if missing_ui and turn_contract is None:
+                        suffix = '\n\n尚未完成验收：' + '；'.join(missing_ui) + '。'
+                        active_response.text += suffix
+                        if active_response.end is not None:
+                            active_response.end = replace(active_response.end, response_items=[])
+                        yield Event(text=suffix)
                     if not active_response.text:
                         active_response.text = "模型没有返回可显示的文本。"
                         yield Event(text=active_response.text)
@@ -1109,10 +1195,16 @@ class Agent:
                     await asyncio.to_thread(self.execution_journal.checkpoint, self.execution_id, conv.messages())
                 yield Event(commit=True)
                 results = completed_results
+                def execution_status(call, result):
+                    from ..execution import result_status
+                    return result_status(result, self.registry.is_read_only(call.tool_name)
+                                         and not call.tool_name.startswith('mcp__'))
+
                 def accept_result(call, result):
                     completion.observe(call, result, read_only=self.registry.is_read_only(call.tool_name)
                                        and not call.tool_name.startswith('mcp__'))
-                    results.append(ToolResultBlock(call.tool_id, result.to_content(), result.is_error, result.image))
+                    results.append(ToolResultBlock(call.tool_id, result.to_content(), result.is_error,
+                                                   result.image, execution_status(call, result)))
                     request.audit('tool_result', tool_name=call.tool_name, tool_id=call.tool_id,
                                   code=result.code, is_error=result.is_error)
                     if call.tool_name == "read" and not result.is_error and result.file_snapshot is not None:
@@ -1124,7 +1216,8 @@ class Agent:
                         if result is None:
                             yield Event(tool=ToolEvent(call.tool_id, call.tool_name, call.arguments, Phase.START), iteration=iteration)
                             continue
-                        yield Event(tool=ToolEvent(call.tool_id, call.tool_name, call.arguments, Phase.END, result), iteration=iteration)
+                        yield Event(tool=ToolEvent(call.tool_id, call.tool_name, call.arguments, Phase.END,
+                                                   result, execution_status(call, result)), iteration=iteration)
                 # Delivery order is independent of the stable protocol/history order.
                 order = {call.tool_id: index for index, call in enumerate(active_response.calls)}
                 results.sort(key=lambda result: order[result.tool_use_id])

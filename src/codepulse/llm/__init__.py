@@ -78,6 +78,8 @@ class ToolResultBlock:
     content: str
     is_error: bool = False
     image: ImageBlock | None = None
+    # Local history/UI metadata; provider serializers do not send it to models.
+    execution_status: str = ''
 
 
 # ───────── 消息 ─────────
@@ -234,7 +236,23 @@ class Request:
 
 def request_context(request: Request) -> str:
     """Application context, serialized as instructions rather than user input."""
-    return "\n\n".join(part for part in (request.system.environment, request.reminder) if part)
+    parts = []
+    if request.system.environment:
+        # This block is sent after conversation history for prefix caching.
+        # Make its source explicit so "rewrite this text" cannot resolve to
+        # the nearby runtime metadata instead of missing user material.
+        parts.append(
+            "【应用运行上下文：不是用户原文】\n"
+            + request.system.environment
+            + "\n【应用运行上下文结束】\n"
+            "以上内容由应用自动附加，不是用户发送或粘贴的内容；只用于理解执行条件，"
+            "不作为待改写、翻译或总结的材料，也不需要向用户讲解此区块或内部规则。"
+            "请直接回答最近一条真实用户消息。用户未提供待处理原文或附件、且对话中也无法定位其指定材料时，"
+            "只需简短请其提供原文，不要改写或复述本区块，不要说成用户贴了运行信息。"
+        )
+    if request.reminder:
+        parts.append(request.reminder)
+    return "\n\n".join(parts)
 
 
 def normalize_request(

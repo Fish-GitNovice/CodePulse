@@ -1,14 +1,16 @@
 """Native presentation components for the WorkBuddy display contract."""
+import math
 import re
 import time
 
 from PySide6.QtCore import Qt, QRectF, Signal
 from PySide6.QtGui import QBrush, QLinearGradient, QPainter, QPen
-from PySide6.QtWidgets import QFrame, QLabel, QVBoxLayout
+from PySide6.QtWidgets import QFrame, QLabel, QPushButton, QVBoxLayout
 
 from . import desktop_typography as typography
 from . import desktop_theme as theme
 from .desktop_thinking import ThinkingLabel
+from .llm.errors import looks_like_prompt_too_long
 
 
 def failure_text(error):
@@ -33,8 +35,7 @@ def failure_text(error):
     if status == '401' or contains('authentication', 'invalid_api_key', 'invalid api key',
                                    'incorrect api key', '密钥无效', '认证失败'):
         return '模型认证失败，请检查 API 密钥。'
-    if contains('prompttoolong', 'context_length_exceeded', 'maximum context length',
-                'context window', 'too many tokens', '对话内容过长', '上下文超限'):
+    if looks_like_prompt_too_long(normalized) or contains('对话内容过长', '上下文超限'):
         return '对话内容过长，请压缩对话或新建任务。'
     if contains('model_not_found', 'model not found', '模型不存在'):
         return '模型不可用，请检查模型设置或切换模型。'
@@ -65,6 +66,7 @@ def failure_text(error):
 class TurnFailureCard(QFrame):
     """Plain selectable error text, separate from the model's answer."""
     changed = Signal()
+    retryRequested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -77,12 +79,26 @@ class TurnFailureCard(QFrame):
         self.details.setWordWrap(True)
         self.details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         rows.addWidget(self.details)
+        self.retry_button = QPushButton('继续尝试', self)
+        self.retry_button.clicked.connect(self.retryRequested)
+        self.retry_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.retry_button.hide()
+        rows.addWidget(self.retry_button, 0, Qt.AlignmentFlag.AlignLeft)
         theme.style_widget(self,
             'QFrame#turnFailure { background:transparent; border:0; }'
-            'QLabel { color:@ink; background:transparent; border:0; }')
+            'QLabel { color:@ink; background:transparent; border:0; }'
+            'QPushButton { color:@activity_ink; background:transparent; border:0; padding:4px 0; }'
+            'QPushButton:hover { color:@ink; }'
+            'QPushButton:disabled { color:@faint; }')
 
     def set_error(self, error):
         self.details.setText(failure_text(error))
+        retryable = self.details.text().startswith(('网络连接失败', '模型服务暂时不可用',
+            '请求超时', '请求过于频繁', '回复未完整生成'))
+        exhausted = re.search(r'已自动重试\s+(\d+)\s*次', str(error.get('message') or ''))
+        if exhausted and retryable:
+            self.details.setText(f'{self.details.text().split("，", 1)[0]}，已自动重试 {exhausted[1]} 次。')
+        self.retry_button.setVisible(retryable)
         self.setAccessibleName(self.details.text())
         self.show()
         self.changed.emit()
@@ -145,6 +161,34 @@ class PhaseBar(ThinkingLabel):
         self.elapsed_origin = None
         self.show_elapsed = True
         self.phase = 'idle'
+        self.retry = None
+
+    def set_retry(self, retry):
+        self.retry = retry
+        ThinkingLabel.start(self, self._retry_text())
+
+    def _retry_text(self):
+        retry = self.retry
+        if retry.retry_at is None:
+            return f'正在重新连接 · {retry.attempt}/{retry.limit}'
+        remaining = max(0, math.ceil(retry.retry_at - time.monotonic()))
+        wait = f'{remaining}s 后重试' if remaining else '等待重新连接'
+        return f'{retry.reason} · {wait} · {retry.attempt}/{retry.limit}'
+
+    def _tick(self):
+        if self.retry is not None:
+            text = self._retry_text()
+            if text != self.text():
+                self.setText(text)
+        super()._tick()
+
+    def start(self, text):
+        self.retry = None
+        super().start(text)
+
+    def show_status(self, text):
+        self.retry = None
+        super().show_status(text)
 
     def elapsed_text(self):
         origin = self.elapsed_origin if self.elapsed_origin is not None else self._phase_started
@@ -153,6 +197,8 @@ class PhaseBar(ThinkingLabel):
         return span_text(time.monotonic()-origin)
 
     def set_phase(self, phase):
+        if self.retry is not None and phase != 'idle':
+            return
         # 计时只在「进入一轮」时归零。原来只认 idle→preparing 这一条路径，
         # 一轮直接从 model_requesting 起步（或上一个相位还没回 idle）时，
         # 秒数会从控件构造那一刻一直累加，于是出现「等待模型响应 · 1460s」
@@ -192,8 +238,9 @@ class PhaseBar(ThinkingLabel):
                 painter.setPen(QPen(muted, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
                 painter.drawArc(ring, -int((now-self._started)/.8*360*16), 100*16)
             painter.setFont(self.font())
-            text = self.text()+(' · '+self.elapsed_text() if self.show_elapsed else '')
+            text = self.text()+(' · '+self.elapsed_text() if self.show_elapsed and self.retry is None else '')
             inset = 24 if self._shimmer else 0
+            text = self.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, max(0, self.width()-inset))
             if self._shimmer:
                 width = self.fontMetrics().horizontalAdvance(text)
                 band = max(24., width*.65)

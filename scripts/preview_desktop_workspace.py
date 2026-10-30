@@ -28,7 +28,7 @@ def main():
         if args.image.resolve() != preview.resolve():
             shutil.copyfile(args.image, preview)
     providers = [SimpleNamespace(name="local", model="界面验证", context_window=200_000)]
-    desktop_glass.load = lambda _path: SimpleNamespace(providers=providers)
+    desktop_glass.load = lambda _path, **_kwargs: SimpleNamespace(providers=providers)
     shadow = desktop_glass.SilverDesktopApp._make_settings()
     shadow.remove(desktop_glass.SilverDesktopApp._project_session_key(root))
     shadow.remove("chat/project_unselected")

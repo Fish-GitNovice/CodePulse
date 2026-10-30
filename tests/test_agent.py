@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import pytest
 
 from codepulse.agent import Agent, MAX_ITERATIONS_NOTICE, Phase
 from codepulse.conversation import Conversation
@@ -135,6 +136,38 @@ def test_tool_failure_is_returned_then_final_answer(tmp_path):
     result = provider.requests[1][0][2].tool_results[0]
     assert result.is_error and json.loads(result.content)['is_error']
     assert events[-1].done and conv.history[-1].content == 'File not found'
+
+
+@pytest.mark.parametrize('name,code,status', [
+    ('run', 'nonzero_exit', 'uncertain'),
+    ('read', 'file_not_found', 'failed'),
+    ('browser', 'automation_error', 'uncertain'),
+    ('browser', 'automation_precondition', 'failed'),
+])
+def test_tool_status_metadata_matches_recovery_without_changing_model_error(tmp_path, monkeypatch, name, code, status):
+    from codepulse.tool import Result
+    args = {'command': 'check'} if name == 'run' else {'path': 'missing'} if name == 'read' else {'action': 'close'}
+    registry = new_default_registry(tmp_path)
+    async def failed(*_args, **_kwargs):
+        return Result('diagnostic output', True, code)
+    monkeypatch.setattr(registry, 'execute', failed)
+    provider = FakeProvider([
+        [ToolCallComplete('call', name, args), StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('已检查结果'), StreamEnd()],
+    ])
+    conv = Conversation()
+    conv.add_user('check')
+    async def collect():
+        async def approve(_):
+            return 'allow_once'
+        agent = Agent(provider, registry, 'system', permission_prompt=approve)
+        return [event async for event in agent.run(conv)]
+    events = asyncio.run(collect())
+    ended = next(event.tool for event in events if event.tool and event.tool.phase == Phase.END)
+    block = conv.history[2].tool_results[0]
+    assert ended.execution_status == block.execution_status == status
+    assert ended.result.is_error and block.is_error
+    assert json.loads(block.content) == {'is_error': True, 'code': code, 'content': 'diagnostic output'}
 
 
 def test_invalid_json_not_executed_and_returned(tmp_path):

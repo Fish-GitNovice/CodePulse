@@ -13,12 +13,13 @@ class VerifyTask(BaseTool):
     read_only = True
     timeout = 150
     description = ('按用户目标执行验收检查，而非仅声明完成。支持 file 格式校验、file_contains 文件文字、'
-                   'json_value 指定字段值、browser 当前页面状态、tool_result 已执行工具的实际结果。'
+                   'json_value 指定字段值、browser 当前页面状态、tool_result 已执行工具的实际结果、'
+                   'ui 已成功 run 输出的 CODEPULSE_UI_TEST 浏览器测试回执（需 tool_id，桌面与窄屏断言和截图）。'
                    'checks 必须对应用户要求；不能用文件存在或无关成功代替内容/提交结果验收。')
     parameters = {'type': 'object', 'required': ['checks'], 'additionalProperties': False, 'properties': {
         'checks': {'type': 'array', 'minItems': 1, 'maxItems': 20, 'items': {
             'type': 'object', 'required': ['kind'], 'additionalProperties': False, 'properties': {
-                'kind': {'type': 'string', 'enum': ['file', 'file_contains', 'json_value', 'browser', 'tool_result']},
+                'kind': {'type': 'string', 'enum': ['file', 'file_contains', 'json_value', 'browser', 'tool_result', 'ui']},
                 'path': {'type': 'string', 'maxLength': 4096},
                 'contains': {'type': 'string', 'minLength': 1, 'maxLength': 8000},
                 'key': {'type': 'string', 'description': 'JSON 对象中用点分隔的字段路径'},
@@ -103,6 +104,24 @@ class VerifyTask(BaseTool):
                     evidence = {key: page.get(key) for key in ('page_id', 'url', 'title', 'truncated',
                                                                'snapshot_id', 'offset', 'next_offset')}
                     evidence.update(expected_url=check.get('url'), expected_text=check.get('contains'))
+                elif kind == 'ui':
+                    if caller is None or record is None:
+                        raise ValueError('UI 验收需要已执行的 run 步骤 tool_id')
+                    source = next((use for message in reversed(caller[1].messages()) for use in message.tool_uses
+                                   if use.tool_use_id == check['tool_id']), None)
+                    if source is None or source.name != 'run':
+                        raise ValueError('UI 证据必须来自实际 run 测试，不接受文件写入或结构检查')
+                    from ..ui_quality import ui_test_evidence
+                    from .ctx import resolve_path
+                    def resolve_screenshot(value):
+                        path = self.sandbox.resolve(resolve_path(value))
+                        agent = caller[0]
+                        if (not agent._tool_allowed('read') or (agent.tool_filter and not agent.tool_filter('read'))
+                                or agent.permission_engine.check('read', {'path': str(path)}).effect != 'allow'):
+                            raise PermissionError('当前权限不允许读取测试截图')
+                        return path
+                    evidence = await _background(lambda cancelled: ui_test_evidence(record, resolve_screenshot))
+                    passed = True
                 else:
                     if caller is None or not check.get('tool_id') or not check.get('contains'):
                         raise ValueError('需要已执行的 tool_id 和要核对的具体结果 contains')

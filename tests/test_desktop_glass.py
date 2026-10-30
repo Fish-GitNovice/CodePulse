@@ -1207,8 +1207,8 @@ def test_composer_keeps_responsive_width_and_message_edges(window, size, appeara
 def test_composer_stays_centered_after_sidebar_toggle(window, width, chat):
     """侧栏显示/隐藏改变主区域宽度后，输入框仍严格水平居中。
 
-    侧栏在改版里从「可拖动分隔条」改成固定宽度（268px），所以这里用开关
-    代替拖动；守的仍是同一件事：可用宽度变了，居中不能偏。消息列仍与
+    这里检查默认 268px 宽度下的开关；拖拽另有专门的交互用例。
+    可用宽度变了，居中不能偏。消息列仍与
     composer 对齐，而滚动区铺到舞台右缘，滚动条贴着窗口边。
     """
     window.resize(width, 960)
@@ -1552,9 +1552,8 @@ def test_wallpaper_panels_touch_and_navigation_is_whiter(window):
     side_edge = window.navigation_sidebar.x() + window.navigation_sidebar.width()
     colors = [image.pixelColor(round(x*ratio), y) for x in
               (side_edge-5, side_edge+5, window.width()-5)]
-    # 侧栏是中性纸面：壁纸不会渗进来，三通道必须几乎相等。
-    assert max(colors[0].red(), colors[0].green(), colors[0].blue()) - \
-        min(colors[0].red(), colors[0].green(), colors[0].blue()) <= 3, colors[0].name()
+    # The reference gray stays opaque over wallpaper, without a blue tint leaking through.
+    assert colors[0] == theme.token_color('sidebar'), colors[0].name()
     assert colors[0].red() > colors[1].red() + 20, "侧栏应当比内容区更白"
     # 内容区隔着薄纱仍然透出壁纸的色偏（这张是蓝色），这就是"贴在一起但不同层"。
     assert colors[1].blue() > colors[1].red() + 15, colors[1].name()
@@ -1562,13 +1561,8 @@ def test_wallpaper_panels_touch_and_navigation_is_whiter(window):
     assert background.toImage().pixelColor(0, 0).red() == 25
 
 
-def test_sidebar_keeps_fixed_width_and_auto_folds_when_crowded(window):
-    """侧栏改版后是固定 268px，没有可拖动的分隔条了。
-
-    原来这里测的是 NavigationSplitter 的比例上下限与记忆；分隔条已随侧栏
-    改版移除，现在守的是替代它的两条行为：宽度固定、窗口拥挤（右侧文件
-    工作区打开且窗口变窄）时自动收起，变宽后自动展开。
-    """
+def test_sidebar_keeps_default_width_and_visibility_when_window_changes(window):
+    """窗口变窄或变宽均不自动改变侧栏的尺寸和显隐。"""
     assert window.navigation_sidebar.width() == 268
     window.resize(1420, 900)
     QApplication.processEvents()
@@ -1585,12 +1579,16 @@ def test_sidebar_keeps_fixed_width_and_auto_folds_when_crowded(window):
     QApplication.processEvents()
     window._layout_stage()
     QApplication.processEvents()
-    assert window.navigation_sidebar.isHidden(), "窗口拥挤时侧栏应自动收起"
+    assert window.navigation_sidebar.isVisible()
+    assert window.navigation_sidebar.width() == 268
+    window._toggle_sidebar()
+    assert window.navigation_sidebar.isHidden()
     window.resize(1420, 900)
     QApplication.processEvents()
     window._layout_stage()
     QApplication.processEvents()
-    assert window.navigation_sidebar.isVisible(), "窗口变宽后侧栏应自动展开"
+    assert window.navigation_sidebar.isHidden()
+    assert window.navigation_sidebar.width() == 268
 
 
 def test_reference_message_footer_stays_visible_without_pin(window):
@@ -1611,7 +1609,9 @@ def test_reference_message_footer_stays_visible_without_pin(window):
     QApplication.processEvents()
     user, answer = window.transcript.messages
     activity = answer.activity
-    assert "1次操作" in activity.summary_toggle.toolTip()
+    # 操作条数走无障碍描述，不挂 tooltip：摘要行是点击开关，悬停气泡会盖住
+    # 正上方的对话正文。
+    assert "1次操作" in activity.summary_toggle.accessibleDescription()
     assert answer.footer_slot.isVisible() and answer.body.isVisible()
     activity.summary_toggle.click()
     assert user.user_bubble.height() <= 48   # 单行高度（含上下内边距）
@@ -1632,7 +1632,7 @@ def test_reference_message_footer_stays_visible_without_pin(window):
     assert not hasattr(answer, "pin_button")
     activity.activities_toggle.click()
     assert activity.process_content.isVisible()
-    assert "1次操作" in activity.summary_toggle.toolTip()
+    assert "1次操作" in activity.summary_toggle.accessibleDescription()
     window._render_conversation()
     restored = window.transcript.messages[-1]
     assert not hasattr(restored, "pin_button")
@@ -2867,7 +2867,8 @@ def test_real_read_and_command_records_are_expandable_and_restore(window, monkey
     assert shell.state == "end"
     assert "UI_TOOL_CHECK_OK" in shell.content.toPlainText()
     assert "退出码：0" in shell.content.toPlainText()
-    assert shell.toggle.text().startswith("run")
+    assert shell.toggle.text().startswith("已运行")
+    assert "echo UI_TOOL_CHECK_OK" in shell.toggle.text()
     assert "我会读取文件" in activity.sealed_text()
     assert "文件读取和命令执行完成" in window.transcript.current.body.toPlainText()
     activity.activities_toggle.click()

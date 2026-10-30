@@ -159,8 +159,9 @@ def test_the_activity_summary_respects_the_show_elapsed_setting(window):
     activity = window.transcript.messages[-1].activity
     assert activity is not None
     # 摘要 = 结果词 + 用时；用时只有跑满 1 秒才显示，刚渲染完只有结果词。
+    # 「N次操作」这类细节移到无障碍描述里，不再塞进 tooltip。
     assert activity.summary_toggle.text().startswith("已完成"), activity.summary_toggle.text()
-    assert "1次操作" in activity.summary_toggle.toolTip()
+    assert "1次操作" in activity.summary_toggle.accessibleDescription()
 
     # 给一个"跑了一会儿"的状态（tick 会用 elapsed 刷新摘要），确认开着开关时显示用时。
     activity.elapsed = 5

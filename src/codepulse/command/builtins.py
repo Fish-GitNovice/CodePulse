@@ -99,7 +99,8 @@ def register_builtins(reg: Registry) -> None:
         Command('continue', '查看或续做中断执行 [执行ID]；resolve 核对外部操作', Kind.LOCAL, handle_continue,
                 accepts_arguments=True, argument_kind=Kind.PROMPT),
         # /review 不是内置命令：由内置 review Skill（fork 模式）接管。
-        Command("skill", "列出已加载的 Skill", Kind.LOCAL, handle_skill),
+        # `allow <名称>` 确认项目级 Skill（skills/trust.py 的信任门）。
+        Command("skill", "列出已加载的 Skill；allow <名称> 确认项目级 Skill", Kind.LOCAL, handle_skill, accepts_arguments=True),
         # Hook 规则列表，按事件分组显示，末尾标加载来源；`allow <名称>` 确认
         # 项目级 shell / http 动作（hook/trust.py 的信任门）。
         Command("hooks", "列出已加载的生命周期 Hook；allow <名称> 确认项目级动作", Kind.LOCAL, handle_hooks, accepts_arguments=True),

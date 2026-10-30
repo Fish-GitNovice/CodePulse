@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from .blacklist import dangerous_command_reason
+from ..process_guard import ProcessProtectionError, check_process_command
 from .commands import command_kind, command_parts
 from ..shell_runtime import SHELL_NAMES, command_identity, validate_run_options
 from .models import PermissionDecision, PermissionMode, PermissionRequest
@@ -20,7 +21,7 @@ READ_TOOLS = PATH_READ_TOOLS | {"find", "search", "load_skill"}
 WRITE_TOOLS = {"write", "edit", "generate_image", "generate_video"}
 COMMAND_TOOLS = {"run"}
 NETWORK_TOOLS = {"web_search", "web_fetch", "get_weather"}
-AUTOMATION_TOOLS = {"browser", "browser_snapshot", "open_preview", "schedule", "schedule_list"}
+AUTOMATION_TOOLS = {"browser", "browser_snapshot", "open_preview", "start_preview", "schedule", "schedule_list"}
 SKILL_TOOLS = {"load_skill", "install_skill"}
 FILE_TOOLS = READ_TOOLS | WRITE_TOOLS
 
@@ -135,6 +136,11 @@ class PermissionEngine:
                 if tool == 'open_preview':
                     from ..tool.preview import preview_url
                     preview_url(args)
+                elif tool == 'start_preview':
+                    from ..tool.static_preview import validate_preview_path
+                    validate_preview_path(args)
+                    if not self.sandbox.contains(self.sandbox.resolve(args['path']).parent):
+                        return PermissionDecision('deny', '静态预览目录不在项目或受信任目录内', 'path_outside_project')
                 else:
                     validate(tool, args)
             except ValueError as exc:
@@ -149,6 +155,8 @@ class PermissionEngine:
                 return PermissionDecision('deny', '规划模式不能控制浏览器或修改定时任务', 'plan_mode_blocked')
             if rule:
                 return PermissionDecision(rule[0], rule[1], 'rule')
+            if tool == 'start_preview':
+                return PermissionDecision('allow', '仅在本机提供项目内静态页面预览', 'local_preview')
             if (tool, value) in self._session_allows:
                 return PermissionDecision('allow', '本次会话已允许此操作', 'session_allow')
             if self.mode == 'bypassPermissions':
@@ -259,6 +267,10 @@ class PermissionEngine:
         value = _content(tool, args)
         parts = command_parts(args["command"]) if tool == "run" else []
         if tool == "run":
+            try:
+                check_process_command(args['command'])
+            except ProcessProtectionError as exc:
+                return PermissionDecision('deny', str(exc), 'process_protected')
             reason = dangerous_command_reason(args["command"])
             if reason:
                 return PermissionDecision("deny", reason, "dangerous_command")
@@ -279,14 +291,16 @@ class PermissionEngine:
             # 整串精确规则要先于逐段判定生效：它锁的是整条命令原文（含 && 与
             # `[shell]` 前缀），比逐段放行更窄；不先看它，确认面板「始终允许」
             # 存下的授权对链式命令和指定 shell 的命令永远轮不到，下次照样弹窗。
+            # deny 同理——精确 deny（含 `[shell]` 归一化前缀的持久拒绝）一旦
+            # 落进逐段分支，就会被各段 allow 拼回放行，违反 deny 优先。
             exact = self.rules.evaluate(tool, value, exact_only=True)
-            if exact and exact[0] == "allow":
+            if exact:
                 rule = exact
             elif parts and not args.get('env') and args.get('expected_exit_codes', [0]) == [0]:
                 segment_rules = [self.rules.evaluate(tool, part) for part in parts]
                 rule = segment_rules[0] if all(item and item[0] == "allow" for item in segment_rules) else None
             else:
-                rule = exact
+                rule = None
         else:
             rule = self.rules.evaluate(tool, value)
         if rule:

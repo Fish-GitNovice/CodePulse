@@ -111,13 +111,17 @@ def test_agent_only_projects_duplicate_reads_in_sent_requests(tmp_path):
     assert not any(event.err for event in events)
     sent = [r.content for m in provider.requests[-1].messages for r in m.tool_results]
     saved = [r.content for m in conv.history for r in m.tool_results]
-    assert len(saved[0]) > 10000 and saved[0] == saved[1]
-    assert sent[0] == saved[0] and '[重复工具结果]' in sent[1]
+    # 第二次读取命中会话级缓存（ReadFile._reads）：历史里只留一条 already_read
+    # 回执，不再存第二份全文，请求里也不会重复带上万字符的同一段内容。
+    assert len(saved[0]) > 10000 and 'already_read' in saved[1]
+    assert sent[0] == saved[0] and sent[1] == saved[1]
     assert all(request.managed_retries for request in provider.requests)
 
 
 @pytest.mark.parametrize('protocol', ['openai', 'openai-compat', 'anthropic'])
-@pytest.mark.parametrize('configured_retries,expected', [(None, 4), (0, 4), (1, 8)])
+# 一次请求 + agent.STREAM_MAX_RETRIES（5）次自动重试 = 6 个 HTTP 尝试；
+# 配置 max_retries=1 时 SDK 自己再翻一倍。
+@pytest.mark.parametrize('configured_retries,expected', [(None, 6), (0, 6), (1, 12)])
 def test_agent_retry_budget_matches_real_http_attempts(tmp_path, monkeypatch, protocol, configured_retries, expected):
     import openai
     import anthropic

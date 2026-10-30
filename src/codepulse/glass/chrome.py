@@ -479,8 +479,8 @@ class TopBar(QWidget):
         """A fine divider with a short, monochrome running indicator."""
         painter.save()
         y = self.height() - 1
-        painter.setPen(theme.border_pen())
-        painter.drawLine(QPointF(0, y), QPointF(self.width(), y))
+        from ..desktop_ui import draw_hairline
+        draw_hairline(painter, 0, y, self.width())
         if self._busy_spread > .004:
             tone = theme.token_color("ink")
             tone.setAlpha(round(180 * self._busy_spread))

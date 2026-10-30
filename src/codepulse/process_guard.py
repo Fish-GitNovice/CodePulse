@@ -1,0 +1,166 @@
+"""Prevent accidental agent commands from terminating their own host.
+
+This is a command preflight, not an OS sandbox for arbitrary repository code.
+Process termination must name literal PIDs; broad names and computed/piped
+targets cannot establish that the desktop host will survive.
+"""
+from __future__ import annotations
+
+import base64
+import os
+from pathlib import Path
+import re
+
+
+class ProcessProtectionError(ValueError):
+    pass
+
+
+def _parents() -> dict[int, int]:
+    if os.name != 'nt':
+        result = {}
+        for path in Path('/proc').glob('[0-9]*/stat'):
+            try:
+                # comm may contain spaces or parentheses.
+                result[int(path.parent.name)] = int(path.read_text().rsplit(')', 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                continue
+        return result
+    import ctypes
+    from ctypes import wintypes
+
+    class Entry(ctypes.Structure):
+        _fields_ = [('size', wintypes.DWORD), ('usage', wintypes.DWORD),
+                    ('pid', wintypes.DWORD), ('heap', ctypes.c_size_t),
+                    ('module', wintypes.DWORD), ('threads', wintypes.DWORD),
+                    ('parent', wintypes.DWORD), ('priority', wintypes.LONG),
+                    ('flags', wintypes.DWORD), ('name', wintypes.WCHAR * 260)]
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    for name in ('Process32FirstW', 'Process32NextW'):
+        function = getattr(kernel, name)
+        function.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+        function.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    handle = kernel.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
+    if handle == ctypes.c_void_p(-1).value:
+        raise OSError(ctypes.get_last_error(), 'Cannot inspect process ancestry')
+    try:
+        entry = Entry()
+        entry.size = ctypes.sizeof(entry)
+        result = {}
+        if not kernel.Process32FirstW(handle, ctypes.byref(entry)):
+            raise OSError(ctypes.get_last_error(), 'Cannot inspect process ancestry')
+        while True:
+            result[entry.pid] = entry.parent
+            if not kernel.Process32NextW(handle, ctypes.byref(entry)):
+                break
+        return result
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def protected_process_ids() -> set[int]:
+    """Include launchers: killing an ancestor with /T kills the app as well."""
+    try:
+        parents = _parents()
+    except OSError as exc:
+        raise ProcessProtectionError('无法核实进程归属，已阻止终止操作；请改用空闲端口。') from exc
+    protected = {0, os.getpid(), os.getppid()}
+    current = os.getpid()
+    seen = set()
+    while current and current not in seen:
+        seen.add(current)
+        protected.add(current)
+        current = parents.get(current, 0)
+    return protected
+
+
+_TERMINATE = re.compile(
+    r'(?:^|[;&|{}(\r\n])\s*(?:&\s*)?["\']?(?:[A-Za-z]:[^\r\n;|"\']*?[\\/])?'
+    r'(taskkill(?:\.exe)?|stop-process|spps|kill|pkill|killall|tskill(?:\.exe)?)(?![\w-])', re.I)
+_MESSAGE = ('已拦截可能结束 CodePulse 的进程终止命令。禁止按进程名批量结束 Python/pythonw 等进程，'
+            '也禁止使用管道、变量或通配符终止进程。请先查询并核实项目服务的 PID、命令行和端口，'
+            '再用 taskkill /PID <明确PID> /F 或 Stop-Process -Id <明确PID> -Force 仅结束该服务；'
+            '不能结束 CodePulse 自身或其父进程。端口异常时也可以改用空闲端口。')
+
+
+def check_process_command(command: str) -> None:
+    if not re.search(r'taskkill|stop-process|spps|kill|tskill|-(?:encodedcommand|enc|ec)\b', command, re.I):
+        return
+    from .permission.blacklist import _mask_text_sink_arguments
+
+    command = _mask_text_sink_arguments(command)
+    # Inspect nested PowerShell encoded commands too (the normal run wrapper is
+    # checked before encoding). Bound both nesting and payload size.
+    sources = [command]
+    for match in re.finditer(r'\b(?:powershell|pwsh|cmd|sh|bash)(?:\.exe)?\s+[^\r\n]*?(?:-command\b|-c\b|/c\b)\s*["\']?', command, re.I):
+        sources.append(command[match.end():])
+    for _ in range(4):
+        extra = []
+        for source in sources:
+            for match in re.finditer(r'-(?:encodedcommand|enc|ec)\s+["\']?([A-Za-z0-9+/=]+)', source, re.I):
+                try:
+                    decoded = base64.b64decode(match[1], validate=True).decode('utf-16-le')
+                except (ValueError, UnicodeError):
+                    continue
+                if len(decoded) <= 100000 and decoded not in sources + extra:
+                    extra.append(decoded)
+        if not extra:
+            break
+        sources.extend(extra)
+    protected = None
+    for source in sources:
+        for match in _TERMINATE.finditer(source):
+            if match[0].lstrip().startswith('|'):
+                raise ProcessProtectionError(_MESSAGE)
+            name = match[1].lower().removesuffix('.exe')
+            # A deliberately small accepted grammar. Complex termination should
+            # be split into a read-only lookup followed by a literal PID action.
+            tail = re.split(r'[;&|\r\n}]', source[match.end():], maxsplit=1)[0]
+            words = re.findall(r'[^\s"\']+', tail)
+            pids = []
+            if name == 'taskkill':
+                index = 0
+                while index < len(words):
+                    word = words[index].lower()
+                    if word in {'/f', '/t'}:
+                        index += 1
+                    elif word == '/pid' and index + 1 < len(words) and words[index + 1].isdigit():
+                        pids.append(int(words[index + 1]))
+                        index += 2
+                    else:
+                        break
+                else:
+                    if pids:
+                        _check_targets(pids, protected := protected or protected_process_ids())
+                        continue
+            elif name in {'stop-process', 'spps', 'kill'}:
+                # "kill" is also a PowerShell alias. Accept the common explicit
+                # PID form and POSIX kill <PID>; reject computed targets.
+                index = 0
+                while index < len(words):
+                    word = words[index].lower()
+                    if word in {'-force', '-f', '-passthru', '-term', '-9', '-15'}:
+                        index += 1
+                    elif word == '-id' and index + 1 < len(words) and words[index + 1].isdigit():
+                        pids.append(int(words[index + 1]))
+                        index += 2
+                    elif words[index].isdigit():
+                        pids.append(int(words[index]))
+                        index += 1
+                    else:
+                        break
+                else:
+                    if pids:
+                        _check_targets(pids, protected := protected or protected_process_ids())
+                        continue
+            raise ProcessProtectionError(_MESSAGE)
+
+
+def _check_targets(pids: list[int], protected: set[int]) -> None:
+    if any(pid <= 0 or pid in protected for pid in pids):
+        raise ProcessProtectionError(_MESSAGE)

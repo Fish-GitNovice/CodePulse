@@ -57,6 +57,8 @@ class RecordingUI:
         self.messages, self.errors, self.injected, self.actions = [], [], [], []
         self.current_mode = "plan"
         self.is_idle = idle
+        # 信任门：项目级 Skill 在确认前只以「待确认」形态出现在 /skill 里。
+        self.pending = []
 
     def println(self, message): self.messages.append(message)
     def error(self, message): self.errors.append(message)
@@ -79,6 +81,15 @@ class RecordingUI:
     def extension(self, name, arguments): self.actions.append((name, arguments))
     def list_catalog_skills(self): return []
     def list_active_skills(self): return []
+    def pending_skills(self): return list(self.pending)
+
+    def allow_skill(self, name):
+        skill = next((item for item in self.pending if item.meta.name == name), None)
+        if skill is None:
+            return None
+        self.pending.remove(skill)
+        return "将把正文注入对话（激活后生效）"
+
     def hook_summaries(self): return []
     def hook_sources(self): return []
     # 信任门：项目级 shell / http hooks 在确认前不进引擎（hook/trust.py）。
@@ -90,6 +101,22 @@ class RecordingUI:
     def worktree_accessor(self): return self._worktree
 
     _worktree = None
+
+
+class PendingSkill:
+    """最小待确认 Skill 桩：/skill 只读 meta 与 tool_specs。"""
+
+    def __init__(self, name, description="来自项目配置", mode="inline", tool_specs=()):
+        self.meta = PendingSkillMeta(name, description, mode)
+        self.tool_specs = list(tool_specs)
+
+
+class PendingSkillMeta:
+    def __init__(self, name, description, mode):
+        self.name, self.description, self.mode = name, description, mode
+
+    def is_fork(self):
+        return self.mode == "fork"
 
 
 class StubWorktreeAccessor:
@@ -158,6 +185,35 @@ def test_builtins_and_handlers_using_only_ui_protocol():
         assert reg.lookup("team") is reg.lookup("teams")
         await reg.lookup("team").handler(ui, "")
         assert ui.actions[-1] == ("teams", "")
+    asyncio.run(check())
+
+
+def test_skill_trust_gate_lists_pending_then_confirms_by_name():
+    """项目级 Skill 在 `/skill allow` 之前只做展示，不混进可用目录。"""
+
+    async def check():
+        reg = Registry()
+        register_builtins(reg)
+        ui = RecordingUI()
+        ui.pending = [PendingSkill("deploy", "部署到预发环境")]
+        await reg.lookup("skill").handler(ui, "")
+        assert ui.messages[0] == "未确认（来自项目配置，已停用）："
+        assert ui.messages[1].startswith("  /deploy") and "部署到预发环境" in ui.messages[1]
+        assert "将把正文注入对话" in ui.messages[2]
+        assert ui.messages[-1] == "确认执行：/skill allow <名称>"
+
+        await reg.lookup("skill").handler(ui, "deploy")
+        assert ui.errors[-1] == "用法：/skill [allow <名称>]"
+
+        await reg.lookup("skill").handler(ui, "allow deploy")
+        assert ui.messages[-1] == "已确认并激活 Skill「deploy」。将把正文注入对话（激活后生效）"
+        assert ui.pending == []
+
+        await reg.lookup("skill").handler(ui, "allow deploy")
+        assert ui.errors[-1] == "没有待确认的 Skill「deploy」。"
+
+        await reg.lookup("skill").handler(ui, "")
+        assert ui.messages[-1] == "No skills loaded."
     asyncio.run(check())
 
 

@@ -43,6 +43,7 @@ from .errors import (
     ResponseIncompleteError,
     TRANSIENT_STATUS,
     UpstreamError,
+    looks_like_prompt_too_long,
 )
 from .serialization import build_chat_completion_messages
 from .tools import build_tool_definitions, complete_tool_call
@@ -245,8 +246,7 @@ class OpenAICompatProvider:
         except _openai.APIConnectionError as e:
             raise NetworkError(f"OpenAI 连接失败：{e}") from e
         except _openai.APIStatusError as e:
-            detail = str(e).lower().replace("_", " ")
-            if any(term in detail for term in ("context length", "maximum context", "prompt is too long", "too many tokens")):
+            if looks_like_prompt_too_long(e):
                 raise PromptTooLongError(f"兼容接口请求超过上下文窗口：{e}") from e
             status = getattr(e, "status_code", None)
             if status in TRANSIENT_STATUS:

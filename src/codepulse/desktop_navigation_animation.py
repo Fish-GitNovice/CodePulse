@@ -4,15 +4,11 @@ from PySide6.QtCore import QEasingCurve, QObject, QVariantAnimation, Signal
 
 class HeightDisclosure(QObject):
     changed = Signal()
-    DURATION = 320
-    # 半透明窗口上每帧重排+重绘整列实测会丢帧（真实屏幕探针：大列表折叠
-    # 每轮丢 2-4 帧，最大停顿 73ms）。缓动两端的位移小到看不清：位移小于
-    # 阈值的 tick 直接跳过应用，把重绘预算留给动作最快的中段；终态由
-    # _finish 无条件落位，时钟语义（反转保进度、改端点不停表）不受影响。
-    #
-    # 因此这里用 QVariantAnimation 而不是 QPropertyAnimation：后者每个 tick
-    # 都在改 maximumHeight 属性本身，重排重绘躲不掉；前者把「何时把数值
-    # 落到布局上」留给本类决定。
+    DURATION = 200
+    EASING = QEasingCurve.Type.OutCubic
+    # Start moving immediately, then settle quickly. Skip subpixel/small tail
+    # changes to avoid redundant column layouts; _finish always snaps to the
+    # exact endpoint. QVariantAnimation lets us skip those property writes.
     APPLY_MIN_DELTA = 3.0
 
     def __init__(self, widget, *, fit_height=False):
@@ -25,7 +21,7 @@ class HeightDisclosure(QObject):
         self._min_delta = self.APPLY_MIN_DELTA
         self.animation = QVariantAnimation(self)
         self.animation.setDuration(self.DURATION)
-        self.animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self.animation.setEasingCurve(self.EASING)
         self.animation.valueChanged.connect(self._tick)
         self.animation.finished.connect(self._finish)
 

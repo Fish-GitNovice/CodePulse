@@ -475,5 +475,6 @@ def test_non_transient_status_stays_terminal(protocol, status):
     assert not isinstance(caught.value, NetworkError)
 
 
-def test_transient_status_set_covers_gateway_and_overload():
-    assert TRANSIENT_STATUS == frozenset({500, 502, 503, 504, 529})
+def test_transient_status_set_covers_gateway_overload_and_timeouts():
+    """与两家官方 SDK 的可重试集合对齐：5xx/529 + 408 超时 + 409 并发冲突。"""
+    assert TRANSIENT_STATUS == frozenset({408, 409, 500, 502, 503, 504, 529})

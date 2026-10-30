@@ -6,7 +6,7 @@ LoadSkill 工具把完整正文激活到环境上下文。executor / install 涉
 """
 from .active import ActiveSkills
 from .adapter import PromptEntry, PromptItem, active_to_prompt_entries, catalog_to_prompt_items
-from .catalog import BUILTIN_DIR, SYSTEM_TOOL_NAMES, Catalog, ValidationIssue, load_catalog
+from .catalog import BUILTIN_DIR, SYSTEM_TOOL_NAMES, Catalog, ValidationIssue, load_catalog, load_catalog_with_pending
 from .parser import fresh_body, parse_frontmatter_and_body, parse_skill_dir, parse_tool_json, warn
 from .render import render_body
 from .types import ActiveEntry, Skill, SkillMeta, SkillSource, ToolSpec, tool_spec_to_definition
@@ -26,6 +26,7 @@ __all__ = [
     "ValidationIssue",
     "fresh_body",
     "load_catalog",
+    "load_catalog_with_pending",
     "parse_frontmatter_and_body",
     "parse_skill_dir",
     "parse_tool_json",

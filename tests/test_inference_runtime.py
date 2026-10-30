@@ -236,7 +236,12 @@ async def test_dynamic_context_is_instruction_and_preserves_real_history(protoco
                 continue
             assert first == second
         blocks = payloads[1][inputs][-1]['content']
-        assert blocks[-1] == {'type': 'text', 'text': 'git changed\n\nplan'}
+        # 动态尾部 = 【应用运行上下文】包装后的 env + reminder；只锁「位置和内容」，
+        # 不锁包装文案的逐字内容。
+        tail = blocks[-1]['text']
+        assert blocks[-1]['type'] == 'text'
+        assert tail.startswith('【应用运行上下文：不是用户原文】')
+        assert 'git changed' in tail and tail.endswith('plan')
         assert blocks[-2].get('cache_control') == {'type': 'ephemeral'}  # 断点在动态块之前
         if after_tool:
             assert blocks[0]['type'] == 'tool_result'

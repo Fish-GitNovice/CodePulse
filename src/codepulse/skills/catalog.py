@@ -129,3 +129,31 @@ def _load_dir_into(skills: list[Skill], seen: dict[str, int], base_dir: str | Pa
 
 def load_catalog(work_dir: str | Path, *, user_dir: Path | None = None) -> Catalog:
     return Catalog.load(work_dir, user_dir=user_dir)
+
+
+def load_catalog_with_pending(
+    work_dir: str | Path, *, user_dir: Path | None = None, trust_path: str | Path | None = None
+) -> tuple["Catalog", list[Skill]]:
+    """扫描并按项目信任库拆分：未确认的项目级 Skill 不进目录，与待确认清单一并返回。
+
+    与 hooks 信任门同构（见 hook/trust.py）：`.codepulse/skills` 随仓库分发，
+    正文会注入对话、tool.json 是外部可执行脚本，确认前一律停用；信任记录
+    只落在用户目录。内置与用户级 Skill 不经过信任门。
+    """
+    from . import trust as skill_trust
+
+    skills = scan_skills(work_dir, user_dir=user_dir)
+    trust = skill_trust.load_trust(trust_path)
+    root = str(Path(work_dir).resolve())
+    kept: list[Skill] = []
+    pending: list[Skill] = []
+    for skill in skills:
+        if skill.source is SkillSource.PROJECT and not skill_trust.is_trusted(
+            trust, root, skill.meta.name, skill_trust.skill_fingerprint(skill)
+        ):
+            pending.append(skill)
+        else:
+            kept.append(skill)
+    catalog = Catalog()
+    catalog.replace_all(kept)
+    return catalog, pending

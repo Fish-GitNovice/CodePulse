@@ -224,6 +224,25 @@ class DesktopCommandUI:
         self.extension("hooks_allow", name)
         return _describe(rule)
 
+    # ── Skill 信任门 ──────────────────────────────────────────
+    def pending_skills(self) -> list:
+        """被信任门挡下的项目级 Skill；启动扫描后由窗口持有。"""
+        return list(getattr(self.window, "pending_skills", []) or [])
+
+    def allow_skill(self, name: str) -> "str | None":
+        """确认一条待信任的项目 Skill；成功返回回显文案，名称无效返回 None。
+
+        与 allow_hook 同构：写信任库与重扫目录落在 GUI 线程，这里只投递
+        意图；回显文案由 /skill 命令统一输出。
+        """
+        from .command.builtin_skill import _describe
+
+        skill = next((item for item in self.pending_skills() if item.meta.name == name), None)
+        if skill is None:
+            return None
+        self.extension("skills_allow", name)
+        return _describe(skill)
+
     def list_agents(self):
         catalog = getattr(self.window, "subagent_catalog", None)
         if catalog is None:

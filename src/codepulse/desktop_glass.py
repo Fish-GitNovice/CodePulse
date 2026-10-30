@@ -11,6 +11,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import sys
 import threading
 import time
@@ -50,7 +51,8 @@ from .desktop_typography import FONT_FAMILY, FONT_STACK, load_user_fonts, text_f
 from .desktop_wallpaper import bounded_number, compose_background
 from .desktop_tooltip import configure_tooltips
 from .desktop_popup import PopupToggle, popup_open
-from .desktop_permissions import PERMISSION_CHOICES, PermissionSelector, desktop_permission_mode
+from .desktop_permissions import (PERMISSION_CHOICES, PermissionSelector, desktop_permission_mode,
+                                  legacy_permission_notice)
 from .desktop_navigation import SidebarNavigation
 from .desktop_reference import ReferenceChrome
 from .desktop_workspace import FileWorkspace, WorkspaceSplitter
@@ -61,17 +63,18 @@ from .memory.instructions import load_instructions
 from .memory.manager import MemoryManager
 from .permission import PermissionEngine
 from .skills.active import ActiveSkills
-from .skills.catalog import load_catalog
+from .skills.catalog import load_catalog_with_pending
 from .skills.executor import Executor
+from .skills.trust import remember_trust as remember_skill_trust, skill_fingerprint
 from .tool import InstallSkillTool, LoadSkillTool, SkillTool, new_default_registry
-from .config import ConfigChangedError, ConfigError, load, load_mcp_servers, remove_mcp_server, save_providers, upsert_mcp_server, user_config_path
+from .config import ConfigChangedError, ConfigError, load, load_mcp_servers, project_config_path, remove_mcp_server, save_providers, upsert_mcp_server, user_config_path
 from .conversation import Conversation
 from .mcp import MCPManager
 from .mcp.trust import remember_trust as remember_mcp_trust, server_fingerprint
 from .worktree_adapter import WorktreeAdapter, open_manager
 from .desktop_loop import TurnRunner
 from .desktop_model_selection import model_index, model_key
-from .sessions import delete_session, export_session, list_sessions, rename_session
+from .sessions import delete_session, export_session, list_sessions, record_session_model, rename_session
 from .session.controller import SessionController, SessionHost
 from .session.projects import ProjectRegistry, ProjectView
 from .session.hooks import HookBinding
@@ -247,11 +250,15 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.mcp_trust_path = None
         # 项目 hooks 的信任库：同上，None 表示默认的 ~/.codepulse/hook_trust.yaml。
         self.hook_trust_path = None
+        # 项目 Skill 的信任库：None 表示默认的 ~/.codepulse/skill_trust.yaml。
+        self.skill_trust_path = None
         # 项目模型配置的路由信任库：None 表示默认的 ~/.codepulse/config_trust.yaml。
         # 项目里的 base_url / headers 只有在用户显式保存过模型后才生效。
         self.config_trust_path = None
         # 被信任门挡下的项目级规则（见 hook/trust.py）；绑定项目时重算。
         self.pending_hook_rules: list = []
+        # 被信任门挡下的项目级 Skill（见 skills/trust.py）；_setup_skills 重算。
+        self.pending_skills: list = []
         # 用户级（全局）模型配置的位置：None 表示用默认的 ~/.codepulse/config.yaml。
         # 项目没有自己的 .codepulse/config.yaml 时就继承它。可覆盖，同样是为了测试
         # 不去读用户真实的全局配置。
@@ -343,6 +350,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.sidebar_navigation = SidebarNavigation(self)
         from .desktop_shell import install_window_commands
         install_window_commands(self)
+        from .desktop_navigation_resize import NavigationResizeHandle
+        self.navigation_resize = NavigationResizeHandle(self)
         self._refresh_sessions()
         self._appearance_controller.attach(self)
         self._restore_preferences()
@@ -506,6 +515,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.transcript.editRequested.connect(self._edit_message)
         self.transcript.undoRequested.connect(self._undo_turn_changes)
         self.transcript.diffRequested.connect(self._show_turn_diff)
+        self.transcript.retryRequested.connect(self._retry_failed_reply)
         # 会话页按这个标记去重：`_activate_page` 会给每张新建/复用的页接线。
         self.transcript.setProperty("sessionActionsConnected", True)
         self.transcript.hide()
@@ -982,14 +992,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def _layout_stage(self):
         workspace = getattr(self, "file_workspace", None)
-        crowded = self.width() < 1160 and (
-            workspace is not None and not workspace.isHidden() or self._settings_dialog is not None)
-        if crowded and self.navigation_sidebar.isVisible():
-            self._navigation_auto_folded = True
-            self.navigation_sidebar.hide()
-        elif not crowded and getattr(self, "_navigation_auto_folded", False):
-            self._navigation_auto_folded = False
-            self.navigation_sidebar.show()
+        resize = getattr(self, 'navigation_resize', None)
+        # Navigation width and visibility belong to explicit user gestures and
+        # the toolbar toggle. Responsive layout must never fold or resize it.
         # 拿导航对象供本方法末尾的 fit_projects() 使用。
         navigation = getattr(self, "sidebar_navigation", None)
         # 输入框随聊天区域缩放，两侧保留相等留白。
@@ -1088,6 +1093,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             reference.sync()
         if navigation:
             navigation.fit_projects()
+        if resize is not None:
+            resize.sync_geometry()
         approvals = getattr(self, '_approvals', None)
         if approvals is not None:
             approvals.relayout()
@@ -1402,6 +1409,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                           17 if (right and near_bottom) or (bottom and near_right) else
                           10 if left else 11 if right else 12 if top else 15 if bottom else None)
                 if result is not None:
+                    resize = getattr(self, 'navigation_resize', None)
+                    if (result == 10 and resize is not None and resize.isVisible()
+                            and resize.geometry().contains(point)):
+                        return True, 1  # The collapsed sidebar's pull-out target is client area.
                     return True, result
         return super().nativeEvent(event_type, message)
 
@@ -1664,6 +1675,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             return
         self.provider_index = index
         self._persist_preferences(provider_index=index)
+        self._remember_session_model()
         if self.busy:
             # 本轮已经取走自己的模型配置快照（见 `_launch_turn`），所以运行中换
             # 模型只对下一轮生效。弹层里的「推理等级」跟着新模型走是纯界面行为；
@@ -1674,6 +1686,62 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                              timeout_ms=3200)
             return
         self._sync_provider_runtime()
+
+    def _remember_session_model(self):
+        """把当前模型记到当前会话上：下次打开这个会话还用它。
+
+        模型选择是**会话级**的（见 `_select_session_model`）；应用级偏好只负责
+        "新会话默认用哪个"。这里只补写已经存在的档案，不新建会话、不触发快照，
+        所以随便点两下模型不会在磁盘上留下空会话。
+        """
+        if not self.providers or not self.session_id:
+            return
+        provider = self.providers[min(max(self.provider_index, 0), len(self.providers) - 1)]
+        writer = getattr(getattr(self, "session_controller", None), "writer", None)
+        if writer is not None:
+            # 正在进行的会话已有 writer：直接改内存里的字段，只追加一条 metadata。
+            if writer.model == provider.model and writer.provider == provider.name:
+                return
+            try:
+                writer.model, writer.provider = provider.model, provider.name
+                writer.save_metadata()
+            except (OSError, ValueError):
+                pass
+            return
+        record_session_model(self.project, self.session_id,
+                             model=provider.model, provider=provider.name)
+
+    def _select_session_model(self, metadata):
+        """打开会话时恢复它自己的模型。
+
+        会话档案里记着这一轮用的模型（`SessionMeta.model/provider`）。清单里
+        找不到那条（换过清单、删了连接）就保持当前选择——历史记录不该把下拉
+        弄空，也不该强行降级成第一个模型还告诉用户"已恢复"。
+        """
+        model = str(getattr(metadata, "model", "") or "")
+        provider = str(getattr(metadata, "provider", "") or "")
+        if not model or not self.providers:
+            return False
+        index = None
+        if provider:
+            index = next((i for i, item in enumerate(self.providers)
+                          if item.model == model and item.name == provider), None)
+        if index is None:
+            index = next((i for i, item in enumerate(self.providers) if item.model == model), None)
+        if index is None or index == self.provider_index:
+            return False
+        self.provider_index = index
+        with QSignalBlocker(self.provider_menu):
+            self.provider_menu.setCurrentIndex(index)
+        if self.busy:
+            # 正在跑的那一轮早就取走了自己的配置快照；运行时对象等收尾再对齐，
+            # 和用户手动换模型时是同一条规矩。
+            self._provider_sync_pending = True
+            self._sync_reasoning_picker()
+            return True
+        self._provider_sync_pending = False
+        self._sync_provider_runtime(close_popup=False)
+        return True
 
     def _provider_activated(self, index):
         self._settings.sync()
@@ -1928,6 +1996,40 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             if page.config_path() != path or page.source_version() != config_version(path):
                 page.replace_from_disk(self.providers, self.provider_index, path)
 
+    def _adopt_remembered_catalogue(self) -> bool:
+        """把"上次选中的模型所在的那份清单"整体接过来。
+
+        只给**自己没有 ``config.yaml``** 的工作区用（安装目录、空文件夹、通用
+        会话）：它们没有自己的清单可展示，沿用上次那份比让下拉变空好。工作区
+        自己有清单时绝不调用——否则换个空间就看到别处的模型，保存还会把改动
+        写进别人的文件（用户报过"模型老是换套"）。
+
+        ``preferences/provider_source`` 记着上次选中模型来自哪份文件；它和刚
+        离开的那个工作区常常不是同一份，所以这里读设置而不是用上一个路径。
+        """
+        if self.model_scope != model_scope.WORKSPACE:
+            return False
+        self._settings.sync()
+        key = self._settings.value("preferences/provider_key", "")
+        source = self._settings.value("preferences/provider_source", "")
+        if not (key and isinstance(source, str) and source):
+            return False
+        # 全局文件不是"借来的清单"：跟随工作区时，工作区自己的配置必须赢过它。
+        if model_scope.is_user_level(source, self.user_config_path):
+            return False
+        if any(model_key(item) == key for item in self.config.providers):
+            return False
+        try:
+            remembered = self._load_model_config_file(Path(source))
+        except (OSError, ConfigError):
+            return False  # Keep the current list if the remembered source is unavailable.
+        if not any(model_key(item) == key for item in remembered.providers):
+            return False
+        self.config = replace(self.config, providers=remembered.providers)
+        self.providers = self.config.providers
+        self._model_source_override = Path(source)
+        return True
+
     def _load_project_context(self, config=None):
         """（重新）加载与当前工作区绑定的配置与偏好。
 
@@ -1942,6 +2044,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
         ``model_scope == 'global'`` 时不看项目配置，所有工作区都读用户级那一份；
         文件缺失的报错也指向全局路径，用户一眼能看出该修哪份。
+
+        工作区**自己有** ``.codepulse/config.yaml`` 时，清单就是它自己那份：
+        即便上一轮在别的工作区选过别的模型，也不会把这份顶掉（见
+        :meth:`_adopt_remembered_catalogue`）。
         """
         if config is not None:
             self.config = config
@@ -1953,26 +2059,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 path = model_scope.user_path(self.user_config_path)
             self.config = self._load_model_config_file(
                 path if path is not None else self.project / ".codepulse" / "config.yaml")
-            # main() starts from the installation directory, while the default
-            # workspace can have borrowed another project's model catalogue.
-            # Recover that catalogue, keeping this project's other runtime flags.
+            # 这个工作区有没有自己的清单：有就必须用它，没有才轮到"沿用上次那份"。
+            own_catalogue = path is not None and not model_scope.is_user_level(
+                path, self.user_config_path)
             self._model_source_override = None
-            self._settings.sync()
-            key = self._settings.value("preferences/provider_key", "")
-            source = self._settings.value("preferences/provider_source", "")
-            if (self.model_scope == model_scope.WORKSPACE
-                    and key and isinstance(source, str) and source
-                    # 全局文件不是"借来的清单"：用户明确选了跟随工作区时，
-                    # 工作区自己的配置必须赢过上一轮用过的全局模型。
-                    and not model_scope.is_user_level(source, self.user_config_path)
-                    and not any(model_key(item) == key for item in self.config.providers)):
-                try:
-                    remembered = self._load_model_config_file(Path(source))
-                    if any(model_key(item) == key for item in remembered.providers):
-                        self.config = replace(self.config, providers=remembered.providers)
-                        self._model_source_override = Path(source)
-                except (OSError, ConfigError):
-                    pass  # Keep the remembered choice if its source is temporarily unavailable.
+            if not own_catalogue:
+                self._adopt_remembered_catalogue()
         self.providers = self.config.providers
         self.provider_index = 0
         self.context_window = (
@@ -2009,6 +2101,24 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         finally:
             menu.blockSignals(False)
 
+    def _merge_workspace_catalogues(self):
+        """当前工作区 + 所有已登记工作区的模型，按「模型 + 入口」去重。
+
+        「所有工作区统一」不是把手上这一份复制过去，而是把各处用过的模型并成
+        一份：用户说"模型是对整体来说的"，切过去只看到当前工作区那一两个，
+        别处的模型就等于被藏了。去重口径见 :func:`model_scope.merge_catalogues`。
+        """
+        candidates = [list(self.providers)]
+        for project in getattr(self.project_registry, "paths", []):
+            path = project_config_path(project)
+            if not path.is_file():
+                continue
+            try:
+                candidates.append(self._load_model_config_file(path).providers)
+            except (OSError, ConfigError):
+                continue  # 一份坏配置不该挡住统一；它自己的工作区仍会报错。
+        return model_scope.merge_catalogues(candidates)
+
     def set_model_scope(self, scope, *, silent=False):
         """切换模型清单范围：跟随工作区 ↔ 所有工作区统一。
 
@@ -2023,11 +2133,18 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if target_scope == model_scope.GLOBAL:
             target = model_scope.user_path(self.user_config_path)
             if not target.is_file():
-                if not self.providers:
+                providers = self._merge_workspace_catalogues()
+                if not providers:
                     self._set_status("当前没有可复制的模型配置，请先在设置里添加模型。")
                     return False
                 try:
-                    save_providers(self.project, list(self.providers),
+                    # 先把当前清单整份复制过去：图片/视频生成这些段落不在
+                    # `save_providers` 的写入范围内，只写 providers 会把它们丢掉。
+                    source = self._model_config_path()
+                    if Path(source).is_file():
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(source, target)
+                    save_providers(self.project, providers,
                                    user_config=self.user_config_path, config_path=target,
                                    trust_path=self.config_trust_path)
                 except (OSError, ConfigError) as exc:
@@ -2083,7 +2200,16 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             controller.refresh()
             self.preferences = merge_appearance(self.preferences, controller.committed)
         preferences = self.preferences
-        preferences.permission_mode = desktop_permission_mode(preferences.permission_mode)
+        # 旧档位（acceptEdits）安全降级到「默认」，但只说一次实话——每次设置
+        # 落账都重复一遍就成了噪音。
+        stored_mode = preferences.permission_mode
+        preferences.permission_mode = desktop_permission_mode(stored_mode)
+        notice = legacy_permission_notice(stored_mode)
+        if notice and not getattr(self, '_legacy_permission_notice_shown', False):
+            self._legacy_permission_notice_shown = True
+            # 启动期不往会话里塞消息（会把首页变成"已经开过一段对话"），
+            # 走浮动提示 + 状态文本；文案里的「不可用」让它算一条真通知。
+            self._set_status(notice, timeout_ms=8000)
         preferences.provider_index = model_index(self.providers, preferences)
         # Restoring selectors must not trigger autosave with a partly restored
         # snapshot, especially while a theme is being previewed.
@@ -2112,6 +2238,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.show_usage = preferences.show_usage
         self.show_elapsed = preferences.show_elapsed
         self.show_thinking = preferences.show_thinking
+        self.stream_animation = preferences.stream_animation
         appearance = controller.effective if controller is not None else preferences
         self.apply_theme(appearance.theme)
         self._apply_appearance(appearance, fields=changed_fields)
@@ -2290,7 +2417,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 任何一条消息上——这正是 `test_ui_audit_fixes` 里那条用例在断的东西。
         preferences = replace(preferences, show_elapsed=self.show_elapsed,
                               show_usage=self.show_usage,
-                              show_thinking=self.show_thinking)
+                              show_thinking=self.show_thinking,
+                              # `stream_animation` 同样不在 APPEARANCE_FIELDS 里：
+                              # 外观快照带的是控制器构造时的旧值，不盖回去的话
+                              # "关掉流式动效"永远落不到流式渲染上。
+                              stream_animation=getattr(self, 'stream_animation', True))
         self._appearance_preferences = replace(preferences)
         # 只有 `None` 才等于"整份外观重来"。空集是明确的"这次一个外观字段都没变"
         # ——`controller.preview_fields` 现在按上一次通知求差，落盘和关页都会走到
@@ -2492,14 +2623,19 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         return completion_candidates(self.command_registry, text)
 
     def _apply_permission_mode(self, mode):
+        notice = legacy_permission_notice(mode)
+        if notice:
+            # 用户明确点名过这一档：不能静默换成默认还回一句"已切换"。
+            self._notice(notice, error=True)
+            return False
         mode = desktop_permission_mode(mode)
         if mode == "plan":
             if not self.plan_mode:
                 self._toggle_plan_mode()
-            return
+            return True
         titles = {value: title for title, value, _description, _icon in PERMISSION_CHOICES}
         if mode not in titles:
-            return
+            return False
         if self.plan_mode:
             self._toggle_plan_mode()
         for index in range(self.permission_menu.count()):
@@ -2508,6 +2644,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 break
         self.permission_mode = mode
         self._set_status(f"权限模式：{titles[mode]}")
+        return True
 
     def _resume_from_command(self, arguments):
         return self.conversation_view._resume_from_command(arguments)
@@ -2561,17 +2698,51 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.hook_engine, self.pending_hook_rules = self._load_session_hooks()
         self.context_runtime.hook_engine = self.hook_engine
 
+    def _skills_allow_command(self, name):
+        """`/skill allow <名称>` 的 GUI 线程落地：写信任库并重扫 Skill 目录。
+
+        `/skill` 命令本体在 worker 线程跑（Kind.LOCAL），它经
+        `DesktopCommandUI.allow_skill` 投递意图到这里；这里只做状态变更，
+        回显文案由命令层负责。重扫走 `_setup_skills`：目录、专属工具、
+        fail-fast 校验与斜杠命令整套重建，与其余安装路径同一条管线。
+        """
+        skill = next((item for item in getattr(self, "pending_skills", [])
+                      if item.meta.name == name), None)
+        if skill is None:
+            # 意图排队期间清单可能已随项目切换消失：只提示不落地。
+            self._command_output(f"没有待确认的 Skill「{name}」。", True)
+            return
+        remember_skill_trust(self.skill_trust_path, str(Path(self.project).resolve()),
+                             skill.meta.name, skill_fingerprint(skill))
+        self._setup_skills()
+        remaining = getattr(self, "pending_skills", [])
+        if remaining:
+            names = "、".join(item.meta.name for item in remaining)
+            self._command_output(f"仍有 {len(remaining)} 个待确认的 Skill：{names}")
+
     def _adopt_session(self, session_id):
         """Point the runtime at an existing session so archives stay together."""
         self.session_controller.bind(self.project, self.conversation, session_id,
                                      active_skills=getattr(self, "active_skills", None), hook_engine=self.hook_engine)
         self.project_registry.visit_session(self.project, session_id)
+        # 会话指针换了，侧栏高亮要跟着走：`/resume`、启动恢复、切空间这些路径
+        # 不经过点击，也不会每次都刷新列表。
+        navigation = getattr(self, "sidebar_navigation", None)
+        if navigation is not None:
+            navigation.mark_active_session()
 
     # ── Skill：扫描 / 工具 / 斜杠命令 ─────────────────────────
     def _setup_skills(self):
         """Same three-layer scan and tool wiring the terminal client uses."""
         self.active_skills = ActiveSkills()
-        self.skills_catalog = load_catalog(self.project)
+        # 信任门与 hooks 同构：项目级 Skill 在 /skill allow 确认前不进目录。
+        self.skills_catalog, self.pending_skills = load_catalog_with_pending(
+            self.project, trust_path=self.skill_trust_path)
+        if self.pending_skills and hasattr(self, "_status_timer"):
+            names = "、".join(skill.meta.name for skill in self.pending_skills)
+            self._set_status(
+                f"项目带 {len(self.pending_skills)} 个未确认的 Skills，已停用：{names}；"
+                "输入 /skill 查看详情，/skill allow <名称> 确认", timeout_ms=10000)
         registry = new_default_registry(self.project)
         registry.register_skill_tool(LoadSkillTool(self.skills_catalog, self.active_skills, registry))
         registry.register_skill_tool(
@@ -2599,8 +2770,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             registry,
             self._effective_provider_config(self.providers[self.provider_index]),
             self._skill_system_prompt,
-            permission_engine=PermissionEngine(self.project, sandbox=registry.sandbox),
+            permission_engine=self._skill_fork_permission_engine,
             permission_prompt=self._ask_permission,
+            # 与 Agent 工具子代理同构：fork 也走当前项目的 Hook 引擎，
+            # PreToolUse 拦截对 Skill 子代理同样生效。用 lambda 取最新引擎，
+            # /hooks allow 之类的运行期重载不被启动期快照锁死。
+            hook_engine=lambda: self.hook_engine,
             version=__version__,
             # fork 出去的 Skill 也吃用户设的轮次上限：写项目时它同样会跑很久。
             max_iterations=getattr(self, "max_iterations", MAX_ITERATIONS),
@@ -2608,6 +2783,23 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             make_checkpoint=lambda label: self.session_controller.checkpoint(label),
         )
         self._reload_skill_commands()
+
+    def _skill_fork_permission_engine(self):
+        """Skill fork 子代理的权限引擎。
+
+        优先复用当前回合的 live 引擎——它带 UI 档位、会话授权和最新规则；
+        回合还没跑过时按当前 UI 档位现建。绝不能像旧实现那样裸建引擎：
+        mode=None 会回落到用户层 defaultMode，用户层写 bypassPermissions 而
+        会话选「默认」时，子代理就绕过了会话档位。
+        """
+        live = getattr(self, "live_permission", None)
+        if live is not None:
+            return live
+        return PermissionEngine(
+            self.project,
+            mode="plan" if getattr(self, "plan_mode", False) else getattr(self, "permission_mode", None),
+            sandbox=getattr(getattr(self, "skills_registry", None), "sandbox", None),
+        )
 
     def _skill_system_prompt(self):
         return self._agent_system_prompt(self.providers[self.provider_index])
@@ -2943,8 +3135,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 except (OSError, ValueError) as exc:
                     self._command_output(str(exc), True)
             elif requested in {"default", "acceptEdits", "plan", "bypassPermissions"}:
-                self._apply_permission_mode(requested)
-                self._command_output(f"权限模式已切换为 {requested}。")
+                # 只有真的应用成功才说"已切换"；旧档位会在这里如实说明原因。
+                if self._apply_permission_mode(requested):
+                    self._command_output(f"权限模式已切换为 {requested}。")
             elif requested == "reload":
                 self._command_output("已重新读取权限规则（每轮请求都会重新加载规则文件）。")
             else:
@@ -2959,6 +3152,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._mcp_command(arguments)
         elif name == "hooks_allow":
             self._hooks_allow_command(arguments)
+        elif name == "skills_allow":
+            self._skills_allow_command(arguments)
         elif name == "settings":
             self.open_settings()
         elif name == "teams":
@@ -3352,7 +3547,35 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._input_changed()
         self._submit(prompt, draft=draft)
 
-    def _submit(self, prompt: str, draft: str = ""):
+    def _retry_failed_reply(self, message):
+        if (self.busy or self._input_locked or self._editing_message is not None
+                or not self.transcript.messages or self.transcript.messages[-1] is not message
+                or not hasattr(message, 'failure_card')
+                or message.failure_card.retry_button.isHidden()):
+            return
+        self._resume_failed_turn()
+
+    def _resume_failed_turn(self):
+        """只补发最后一个请求：不新增用户消息，也不重跑已完成的工具。
+
+        以前这里是 `_submit('继续上次未完成的任务。')`——等于把「继续」当成一句
+        新的用户输入，模型看到的历史里凭空多出一条指令，工具轮次、首字延迟、
+        提示词 Hook 全部重来一遍。成熟的客户端只做一件事：把刚才那个请求再发一次。
+
+        失败那一轮会在历史末尾留下一条 assistant 占位（可能空、可能带半截正文
+        或工具调用）。它必须摘掉，否则模型会以为自己已经答过，接着往下编。工具
+        结果保留——断在工具之后时，重发的请求正好从工具结果接着走。
+        """
+        history = self.conversation.history
+        last = history[-1] if history else None
+        if last is not None and last.role == 'assistant' and (last.turn_status == 'failed' or last.turn_error):
+            self.conversation.replace_messages(history[:-1])
+        # 输入框草稿、未发送的附件都不碰：它们属于用户，不属于这次重发。
+        self._set_chat_mode(True)
+        self._start_message('assistant')
+        self._launch_turn()
+
+    def _submit(self, prompt: str, draft: str = "", *, include_attachments=True):
         """Run one user turn; the caller has already decided the text.
 
         有会话级 Hook 时先走一段 worker 上的判定（SessionStart + 拦截类
@@ -3368,9 +3591,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         close_question(self)
         events = self._prompt_gate_events()
         if events:
-            self._hold_prompt_for_gate(prompt, events, draft)
+            self._hold_prompt_for_gate(prompt, events, draft, include_attachments=include_attachments)
             return
-        self._begin_turn(prompt)
+        if include_attachments:
+            self._begin_turn(prompt)
+        else:
+            self._begin_turn(prompt, include_attachments=False)
 
     def _prompt_gate_events(self) -> tuple[HookEvent, ...]:
         """开轮之前必须同步拿到判定的事件；没有规则时返回空（完全跳过）。
@@ -3388,14 +3614,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             events.append(HookEvent.USER_PROMPT_SUBMIT)
         return tuple(events)
 
-    def _hold_prompt_for_gate(self, prompt: str, events: tuple[HookEvent, ...], draft: str) -> None:
+    def _hold_prompt_for_gate(self, prompt: str, events: tuple[HookEvent, ...], draft: str, *, include_attachments=True) -> None:
         """把提交挂起，交 worker 循环判定；结果由 _drain 收回继续。
 
         判定要跑用户脚本，不能在 GUI 线程上等。这里用 run_coroutine_threadsafe
         把判定排到共享 worker 循环上，回调在线程里把结果放进 messages 队列——
         与整轮请求走的是同一条通道，不需要额外线程。
         """
-        self._pending_prompt = (prompt, draft)
+        self._pending_prompt = (prompt, draft, include_attachments)
         self.busy = True
         self.send_button.setEnabled(False)
         if HookEvent.USER_PROMPT_SUBMIT in events:
@@ -3432,7 +3658,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.send_button.setEnabled(True)
         if pending is None:
             return
-        prompt, draft = pending
+        prompt, draft, include_attachments = pending
         if blocked is not None:
             self._set_status("")
             if draft:
@@ -3441,9 +3667,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 self._input_changed()
             self._notice(blocked.blocked_result(), error=True)
             return
-        self._begin_turn(prompt)
+        if include_attachments:
+            self._begin_turn(prompt)
+        else:
+            self._begin_turn(prompt, include_attachments=False)
 
-    def _begin_turn(self, prompt: str):
+    def _begin_turn(self, prompt: str, *, include_attachments=True):
         """实际开一轮：写历史、起后台任务。调用方已决定文本。"""
         prompt_history.append(self.project / ".codepulse", prompt)
         self.prompt_history = prompt_history.load(self.project / ".codepulse")
@@ -3451,7 +3680,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         file_context = json.dumps(
             [{"path": path, "content": content} for path, content in self._attached_files.items()],
             ensure_ascii=False,
-        ) if self._attached_files else ""
+        ) if include_attachments and self._attached_files else ""
         self._turn_attachment_context = (
             "用户设定的长期任务目标：\n" + self.goal_text + ("\n\n用户添加的文件：\n" + file_context if file_context else "")
             if self.goal_text else file_context
@@ -3475,7 +3704,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self.project_registry.visit_session(self.project, self.session_id)
         if not any(message.role == "user" for message in self.conversation.history):
             self._set_chat_title(prompt)
-        self.session_controller.submit_user(prompt, images=list(self._attached_images.values()),
+        self.session_controller.submit_user(prompt, images=list(self._attached_images.values()) if include_attachments else [],
                                             attachment_context=self._turn_attachment_context, defer_checkpoint=True)
         # Only an accepted user message starts the conversation. Draft edits
         # and a prompt still waiting at a hook gate keep the project row.
@@ -3483,9 +3712,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         sent = self.conversation.history[-1]
         row = self._start_message("user", prompt, created_at=sent.created_at, history_index=len(self.conversation.history)-1)
         row.set_images(sent.images)
-        self._attached_files.clear()
-        self._attached_images.clear()
-        self._refresh_attachments()
+        if include_attachments:
+            self._attached_files.clear()
+            self._attached_images.clear()
+            self._refresh_attachments()
         self._start_message("assistant")
         self._launch_turn()
 
@@ -3738,12 +3968,23 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         return self.conversation_view._render_conversation()
 
     def _toggle_sidebar(self):
-        opening = self.navigation_sidebar.isHidden()
-        if opening and self.width() < 1160 and self.file_workspace.requested_open:
+        resize = getattr(self, 'navigation_resize', None)
+        if resize is not None:
+            resize.cancel_drag()
+        self._set_sidebar_visible(self.navigation_sidebar.isHidden())
+
+    def _set_sidebar_visible(self, opening):
+        resize = getattr(self, 'navigation_resize', None)
+        if resize is not None:
+            resize.cancel_drag()
+            self.navigation_sidebar.setFixedWidth(resize.expanded_width)
+        crowded_width = resize.crowded_width if resize is not None else 1160
+        if opening and self.width() < crowded_width and self.file_workspace.requested_open:
             self.file_workspace.set_open(False)
-        self._navigation_auto_folded = False
         self.navigation_sidebar.setVisible(opening)
         self._settings.setValue("navigation/collapsed", self.navigation_sidebar.isHidden())
+        if resize is not None:
+            resize.sync_geometry()
         QTimer.singleShot(0, self, self._layout_stage)
 
     def _toggle_recent_section(self, expanded):
@@ -4032,6 +4273,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                                            and self.model_scope == model_scope.WORKSPACE
                                            else None)
             self._load_project_context(config if config is not None else self.config)
+            if origin == "current":
+                # 目标空间没有自己的清单：优先沿用"上次选的模型来自哪份文件"，
+                # 而不是刚离开的那个空间——两者常常不是同一份。
+                self._adopt_remembered_catalogue()
             self._rebuild_provider_menu()
             self._restore_preferences()
             self.new_chat(silent=silent)
@@ -4214,6 +4459,11 @@ def main():
         return
     splash.bump(0.75, "正在准备界面…")
     app.processEvents()
+    # 终端页第一次上屏要多发一次窗口级布局请求，透明主窗被 DWM 重新合成时
+    # 用户会看到对话区闪一下。趁启动画面还在（窗口尚未 show）先做掉。
+    workspace_panel = getattr(window, "file_workspace", None)
+    if workspace_panel is not None:
+        workspace_panel.warm_terminal()
 
     saved_geometry = window._settings.value("geometry")
     if saved_geometry is not None:

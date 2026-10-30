@@ -32,9 +32,16 @@ def mutation_uncertain(result, read_only=False):
     # nonzero exit, MCP error, or media error may follow a successful commit.
     safe = {'invalid_arguments', 'invalid_tool_schema', 'unknown_tool', 'permission_denied', 'rule',
             'tool_filtered', 'path_outside_project', 'plan_mode_blocked', 'file_not_found', 'not_a_file',
-            'file_exists', 'shell_unavailable', 'shell_start_error', 'video_generation_not_configured',
-            'video_generation_config_error', 'image_generation_not_configured', 'project_instructions_required'}
+            'file_exists', 'shell_unavailable', 'shell_start_error', 'process_protected', 'video_generation_not_configured',
+            'video_generation_config_error', 'image_generation_not_configured', 'project_instructions_required',
+            'automation_precondition'}
     return result.is_error and not read_only and result.code not in safe
+
+
+def result_status(result, read_only=False):
+    """The same factual execution state for the journal and UI metadata."""
+    return ('uncertain' if mutation_uncertain(result, read_only) else
+            'failed' if result.is_error else 'completed')
 
 
 class ExecutionJournal:
@@ -136,12 +143,23 @@ class ExecutionJournal:
         value = {'content': result.content, 'is_error': result.is_error, 'code': result.code,
                  'verification': result.verification}
         with self.connect() as db:
-            step = db.execute('SELECT read_only FROM steps WHERE run_id=? AND tool_id=?',
+            step = db.execute('SELECT read_only,name,arguments FROM steps WHERE run_id=? AND tool_id=?',
                               (run_id, call.tool_id)).fetchone()
-            uncertain = mutation_uncertain(result, bool(step['read_only']) if step else False)
             db.execute('UPDATE steps SET status=?,result=?,updated=? WHERE run_id=? AND tool_id=?',
-                       ('uncertain' if uncertain else 'failed' if result.is_error else 'completed',
+                       (result_status(result, bool(step['read_only']) if step else False),
                         encoded(value), stamp(), run_id, call.tool_id))
+            if (step and step['name'] == 'browser' and not result.is_error
+                    and (result.verification or {}).get('scope') == 'browser_closed'):
+                arguments = json.loads(step['arguments'])
+                if arguments.get('action') == 'close' and not arguments.get('page_id'):
+                    previous = db.execute("SELECT tool_id,arguments FROM steps WHERE run_id=? AND name='browser' "
+                                          "AND status IN ('running','uncertain') AND tool_id!=?",
+                                          (run_id, call.tool_id)).fetchall()
+                    for prior in previous:
+                        args = json.loads(prior['arguments'])
+                        if args.get('action') == 'open' or (args.get('action') == 'close' and not args.get('page_id')):
+                            db.execute("UPDATE steps SET status='superseded',updated=? WHERE run_id=? AND tool_id=?",
+                                       (stamp(), run_id, prior['tool_id']))
 
     def get(self, run_id):
         with self.connect() as db:
@@ -188,7 +206,10 @@ class ExecutionJournal:
         run = self.get(run_id)
         if run['status'] == 'continued':
             raise RecoveryBlocked('此记录已续做，请查看新执行：' + run['report'].get('resumed_by', ''))
-        uncertain = [step for step in run['steps'] if not step['read_only']
+        # Local static previews are idempotent and live only in this process.
+        # A restart must probe/start them again, rather than asking the user
+        # to reconcile an obsolete port like an external mutation.
+        uncertain = [step for step in run['steps'] if not step['read_only'] and step['name'] != 'start_preview'
                      and step['status'] in {'running', 'uncertain'}]
         if uncertain:
             ids = ', '.join(f"{step['tool_id']} ({step['name']})" for step in uncertain)
@@ -208,7 +229,8 @@ class ExecutionJournal:
                 step = steps.get(result.tool_use_id)
                 if step and step['result']:
                     durable = Result(**json.loads(step['result']))
-                    result = ToolResultBlock(result.tool_use_id, durable.to_content(), durable.is_error, result.image)
+                    result = ToolResultBlock(result.tool_use_id, durable.to_content(), durable.is_error,
+                                             result.image, step['status'])
                 elif step and step['status'] == 'not_applied':
                     result = ToolResultBlock(result.tool_use_id, '用户已核对该操作没有生效，可以按当前授权重试。', True)
                 results.append(result)
@@ -229,7 +251,8 @@ class ExecutionJournal:
                     value = None
                 if value:
                     result = Result(**value)
-                    missing.append(ToolResultBlock(call.tool_use_id, result.to_content(), result.is_error))
+                    missing.append(ToolResultBlock(call.tool_use_id, result.to_content(), result.is_error,
+                                                   execution_status=step['status']))
                 else:
                     text = ('此操作已由用户核对为完成，不得重复执行。' if step and step['status'] == 'completed'
                             else '上次执行在此中断；没有确认成功结果，可根据当前状态继续。')
@@ -240,11 +263,19 @@ class ExecutionJournal:
 
     def completed_mutations(self, run_id):
         cached, visited = {}, set()
+        browser_closed = False
         while run_id and run_id not in visited:
             visited.add(run_id)
             run = self.get(run_id)
-            for step in run['steps']:
+            for step in reversed(run['steps']):
                 if not step['read_only'] and step['status'] == 'completed':
+                    if step['name'] == 'browser':
+                        args = json.loads(step['arguments'])
+                        if args.get('action') == 'close' and not args.get('page_id'):
+                            browser_closed = True
+                            continue
+                        if args.get('action') == 'open' and browser_closed:
+                            continue
                     value = json.loads(step['result']) if step['result'] else {
                         'content': '用户已核对完成，续做时未重复执行。', 'is_error': False, 'code': 'ok'}
                     if not value['is_error']:
@@ -265,6 +296,9 @@ class ExecutionJournal:
             chain.append(run)
             run_id = run['policy'].get('resumed_from')
         for run in reversed(chain):
+            ui = run['report'].get('ui_quality', {})
+            tracker.ui.active |= bool(ui.get('active'))
+            tracker.ui.game |= bool(ui.get('game'))
             calls = {call['tool_use_id']: call for message in run['messages'] for call in message.get('tool_uses', [])}
             recorded = {step['tool_id'] for step in run['steps']}
             for step in run['steps']:

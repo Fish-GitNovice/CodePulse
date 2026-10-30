@@ -85,6 +85,30 @@ def test_environment_values_are_exact_and_do_not_leak_to_later_calls(tmp_path, s
     assert os.environ[key] == 'parent value'
 
 
+def test_python_diagnostics_can_print_unicode_without_changing_parent_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv('PYTHONUTF8', '0')
+    monkeypatch.setenv('PYTHONIOENCODING', 'gbk')
+    command = python_command('import sys; print(chr(0x2764) + chr(0x4e2d)); print(chr(0x1f680), file=sys.stderr)')
+    result = execute(tmp_path, {'command': command})
+    assert not result.is_error, result.content
+    payload = json.loads(result.content)
+    assert payload['stdout'].strip() == '❤中'
+    assert payload['stderr'].strip() == '🚀'
+    assert payload['exit_code'] == 0
+    assert os.environ['PYTHONUTF8'] == '0' and os.environ['PYTHONIOENCODING'] == 'gbk'
+
+
+def test_python_encoding_defaults_preserve_explicit_command_overrides(tmp_path):
+    command = python_command('import sys; print(sys.flags.utf8_mode); print(sys.stdout.encoding)')
+    keys = ('pythonutf8', 'pythonioencoding') if os.name == 'nt' else ('PYTHONUTF8', 'PYTHONIOENCODING')
+    result = execute(tmp_path, {'command': command, 'env': {keys[0]: '0', keys[1]: 'ascii'}})
+    assert not result.is_error, result.content
+    assert json.loads(result.content)['stdout'].splitlines() == ['0', 'ascii']
+    result = execute(tmp_path, {'command': command})
+    assert not result.is_error, result.content
+    assert json.loads(result.content)['stdout'].splitlines() == ['1', 'utf-8']
+
+
 def test_explicit_query_exit_code_stays_one_through_result_and_agent_progress(tmp_path):
     command = ('echo codepulse | findstr codepulse_never_matches_1234' if os.name == 'nt'
                else 'printf codepulse | grep codepulse_never_matches_1234')

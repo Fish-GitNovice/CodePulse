@@ -56,9 +56,10 @@
   （`text` / `thinking` / `tool` / `iteration` / `done` / `usage` / `notice` / `compact` /
   `reset_text` / `err`），由 `async for` 交给界面。
 - `Agent._stream_once()`：provider 事件 → `Event`；收尾校验 `stop_reason` 是否与工具调用一致。
-- **重试预算**：`STREAM_MAX_RETRIES = 3`，退避 `2^n` 秒、上限 `STREAM_RETRY_MAX_DELAY = 30`。
+- **重试预算**：`STREAM_MAX_RETRIES = 5`，退避 `2^n` 秒、上限 `STREAM_RETRY_MAX_DELAY = 30`。
   仅在「**尚未吐出任何事件**」时重试；一旦已显示半截文本就直接报错。重试前发 `notice(retry)`，
-  提示「第 N/3 次」。
+  提示「第 N/5 次」。5 次对齐成熟客户端的流式重试预算（Codex `stream_max_retries` 默认 5），
+  退避 2/4/8/16/30 秒，整轮最多等 60 秒，期间用户可「停止等待」。
 - 工具执行：`_execute()` 只读连续批次 `asyncio.gather` 并发、写/命令串行；审批请求串行化
   （`approval_lock`），避免同时弹多个授权框。
 - `run()` 的 `for iteration in range(1, max_iterations + 2)`：多出的最后一轮是**不带工具的收尾轮**
@@ -129,10 +130,13 @@
 | `tui/stream.py` `consume_stream` / `tick` | 直接在后台 asyncio task 里消费 `SessionController` 事件，无队列/线程桥 |
 | `tui/typewriter.py` `TypingReply` / `TypingText` | 打字机：**36 字符/秒**，追赶上限 **4 秒**（`BURST_SECONDS`），`▍` 光标 500ms 闪烁，组合字符/emoji/CRLF 边界保护；工具摘要 180 字符/秒、1 秒追赶 |
 | `tui/transcript.py` / `tui/view.py` | `Transcript` 30Hz 单定时器；Rich Markdown 在封口后一次性重建并缓存 |
-| `tui/app.py` `_apply_stream_animation` | 偏好 `stream_animation` 开关 → 只作用于终端（`instant = not stream_animation`） |
+| `tui/app.py` `_apply_stream_animation` | 偏好 `stream_animation` 开关 → 终端：`instant = not stream_animation` |
 
-> ⚠️ 已知口径差异：`stream_animation`（「设置 → 对话行为 → 流式动画」）**只作用于终端版**，
-> 桌面端没有关闭打字机效果的开关（`desktop_panels.py` 只是原样带回该字段）。
+> `stream_animation`（「设置 → 对话行为 → 流式显示动效」）**两端都生效**：
+> 终端改 `Transcript.instant`，桌面经 `ChatMessage.apply_appearance` 落到
+> `row.stream_animation`，`StreamRenderer.flush` 逐字揭示（`advance`）时才读它。
+> 帧批处理（`FrameBatcher`）不受影响——那是每帧最多提交一次的性能约束，不是动效。
+> 关掉动效时 `StreamRenderer.finish` 也不再等"追赶完"，直接落屏。
 
 ## 2. 一条 delta 的逐跳路径（桌面）
 
@@ -172,7 +176,7 @@
 | 首事件看门狗 | 300s | `desktop_runtime.py`（`MODEL_FIRST_EVENT_TIMEOUT`） | 含建连、图片上传与排队；超过即报错收尾 |
 | 后续空闲看门狗 | 120s | `desktop_runtime.py`（`MODEL_IDLE_TIMEOUT`） | 已收到可显示事件后，连续 120s 无事件 → 报错收尾 |
 | OpenAI 系 HTTP 超时 | 600s / 重试 0 | `desktop_runtime.py` | HTTP 只做兜底；重试统一走 Agent 层 |
-| Agent 自动重试 | 3 次，退避 2^n ≤30s | `agent/__init__.py` | 只在未吐事件前重试 |
+| Agent 自动重试 | 5 次，退避 2^n ≤30s | `agent/__init__.py` | 只在未吐事件前重试；整轮共用一份预算 |
 | 工具轮上限 | 25（+1 收尾轮） | `agent/__init__.py` | 可在设置调整 |
 | ThinkingLabel 重绘 | 16ms / 1.8s 循环 | `desktop_thinking.py` | paint-only |
 | PhaseBar 扫光 | 2.2s | `stream_widgets.py` | paint-only |
@@ -183,9 +187,9 @@
 
 按「用户最能感知」排序，均可独立调整：
 
-1. **打字机方向不同**：桌面是"追赶式"（每帧追 `backlog/8`），长回复稳定落后数百 ms 到 1s，
-   而且**没有关闭开关**（`stream_animation` 只对 TUI 生效）。成熟 agent 常见「即时渲染」
-   或「可配置速度」。如果不想要延时感，桌面可以默认关掉/接到偏好。
+1. **打字机方向不同**：桌面是"追赶式"（每帧追 `backlog/8`），长回复稳定落后数百 ms 到 1s。
+   想要"即时渲染"可以关掉「流式显示动效」（`stream_animation` 已接到两端）；
+   也可以考虑"前 120ms 追赶、之后直达"的混合节奏。
 2. **冻结式 Markdown 的两段式呈现**：最新段落先以**纯文本**显示（`**`、`-`、`#` 原样可见），
    段落闭合时才整段"升级"成样式。观感是"字先出来、样式后贴"。要"一开始就是排版好的"，
    就得改成增量解析（成本更高，这是当初冻结策略换来的性能）。
@@ -200,8 +204,10 @@
    正文优先是对的，但工具状态在小屏高负载时会更晚出现。
 9. **历史与实时的"完整度"口径不同**：历史正文超 12 000 字只给预览（对首屏性能必要，
    但与实时显示不是同一观感）。
-10. **错误/取消的收尾**：错误行 `错误 [code]：message`、取消行 `已中断 · 内容保留` 是终态，
-    但没有"重试当前轮"的入口（重试只有 Agent 内部自动重试）。
+10. **错误/取消的收尾**：错误行 `错误 [code]：message`、取消行 `已中断 · 内容保留` 是终态。
+    网络/限流类失败现在带「继续尝试」入口：`TurnFailureCard.retryRequested` → `_resume_failed_turn`
+    只补发最后一个请求（摘掉失败那轮留下的 assistant 占位，不新增用户消息、不跑提示词 Hook、
+    不重跑已完成的工具，草稿与未发送附件不动）；次数仍是代码里的固定预算，不做成用户设置。
 
 ## 5. 观测与回归工具索引
 

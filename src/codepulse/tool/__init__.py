@@ -31,6 +31,7 @@ from .weather import GetWeather
 from .automation import Browser, BrowserSnapshot, Schedule, ScheduleList
 from .verification import VerifyTask
 from .continuation import TaskExecutions, ContinueTask
+from .static_preview import StartPreview
 
 __all__ = ["BaseTool", "DEFAULT_BASH_TIMEOUT", "DEFAULT_TIMEOUT", "MAX_BASH_TIMEOUT", "Deliver", "InstallSkillTool", "LoadSkillTool", "Result", "SkillTool", "Tool", "Registry", "cwd_from_ctx", "new_default_registry", "resolve_path", "with_cwd"]
 
@@ -174,6 +175,7 @@ def new_default_registry(cwd: Path | str | None = None, sandbox: PathSandbox | N
     for cls in (ReadFile, ReadImage, ReadDocumentImage, ValidateFile, WriteFile, EditFile):
         registry.register(cls(root, sandbox=registry.sandbox))
     registry.register(Deliver(root, sandbox=registry.sandbox))
+    registry.register(StartPreview(root, sandbox=registry.sandbox))
     for cls in (VerifyTask, TaskExecutions, ContinueTask):
         registry.register(cls(root, sandbox=registry.sandbox))
     registry.register(GenerateImage(root, sandbox=registry.sandbox))

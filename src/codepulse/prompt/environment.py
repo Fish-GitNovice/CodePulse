@@ -26,6 +26,7 @@ class Environment:
     available_shells: str = ""
     python_executable: str = ""
     project_python: str = ""
+    command_python: str = ""
 
     def render(self) -> str:
         values = (
@@ -35,6 +36,7 @@ class Environment:
             ("可用 Shell", self.available_shells),
             ("应用 Python", self.python_executable),
             ("项目 Python", self.project_python),
+            ("命令行 Python（后台服务使用此程序）", self.command_python),
             ("日期", self.date),
             ("Git 状态", self.git_status),
             ("CodePulse 版本", self.version),
@@ -91,6 +93,10 @@ def gather_environment(version: str, model: str, cwd: str | Path | None = None, 
         if candidate.is_file():
             project_python = str(candidate)
             break
+    command_python = Path(sys.executable)
+    if command_python.name.lower() == 'pythonw.exe':
+        console_python = command_python.with_name('python.exe')
+        command_python = console_python if console_python.is_file() else command_python
     return Environment(
         working_dir=working_dir,
         platform=system,
@@ -102,4 +108,5 @@ def gather_environment(version: str, model: str, cwd: str | Path | None = None, 
         available_shells=", ".join(name for name in SHELL_NAMES if shutil.which(name)),
         python_executable=sys.executable,
         project_python=project_python,
+        command_python=str(command_python),
     )

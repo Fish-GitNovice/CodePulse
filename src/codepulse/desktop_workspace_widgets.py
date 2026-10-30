@@ -163,6 +163,8 @@ class ArtifactChipDelegate(QStyledItemDelegate):
         return QSize(0, 32)
 
     def paint(self, painter, option, index):
+        from .desktop_file_icons import file_icon_kind
+        from .desktop_workspace import paint_icon
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         row = option.rect.adjusted(0, 1, 0, -1)
@@ -179,7 +181,11 @@ class ArtifactChipDelegate(QStyledItemDelegate):
                 'selected' if option.state & QStyle.StateFlag.State_Selected else 'hover'))
             painter.drawRoundedRect(chip, 8, 8)
         decoration = index.data(Qt.ItemDataRole.DecorationRole)
-        if isinstance(decoration, QIcon):
+        path = index.data(Qt.ItemDataRole.UserRole)
+        if path is not None:
+            paint_icon(painter, file_icon_kind(path), theme.token('muted'),
+                       QRect(chip.x() + 8, row.center().y() - 10, 20, 20))
+        elif isinstance(decoration, QIcon):
             decoration.paint(painter, QRect(chip.x() + 8, row.center().y() - 10, 20, 20))
         painter.setPen(theme.token_color('ink'))
         painter.drawText(chip.adjusted(36, 0, -12, 0),
@@ -192,7 +198,7 @@ class WorkbenchChangeDelegate(QStyledItemDelegate):
         return QSize(0, 42)
 
     def paint(self, painter, option, index):
-        from .desktop_workspace import icon
+        from .desktop_workspace import paint_icon
         painter.save()
         rect = option.rect.adjusted(4, 2, -4, -2)
         if option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver):
@@ -203,8 +209,8 @@ class WorkbenchChangeDelegate(QStyledItemDelegate):
         _, added, removed = index.data(Qt.ItemDataRole.UserRole) or ('M', 0, 0)
         kind = ('python' if path.suffix == '.py' else 'markdown' if path.suffix == '.md'
                 else 'video_color' if path.suffix.lower() in VIDEO_SUFFIXES else 'code_color')
-        icon(kind, theme.token('muted'), painter.device().devicePixelRatioF(), 18).paint(
-            painter, QRect(rect.x() + 8, rect.center().y() - 9, 18, 18))
+        paint_icon(painter, kind, theme.token('muted'),
+                   QRect(rect.x() + 8, rect.center().y() - 9, 18, 18))
         painter.setFont(text_font(10, mono=True))
         stats = [(f'+{added}', ADDED_COLOR)] if added else []
         if removed:
@@ -276,9 +282,8 @@ class WorkbenchAction(KeyboardFocusMixin, QPushButton):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color('selected' if self.isDown() else 'hover'))
                 painter.drawRoundedRect(QRectF(self.rect()).adjusted(0, 1, 0, -1), 7, 7)
-            painter.setPen(QPen(theme.token_color('hairline'), 1))
-            edge = self.height() - 0.5
-            painter.drawLine(QPointF(0, edge), QPointF(self.width(), edge))
+            from .desktop_ui import draw_hairline
+            draw_hairline(painter, 0, self.height() - 1, self.width())
             if self._glyph is not None:
                 painter.drawPixmap(QPointF(self.PAD, (self.height() - self.GLYPH) / 2), self._glyph)
             painter.setFont(text_font(14))
@@ -294,8 +299,8 @@ class WorkbenchBlock(QFrame):
     def paintEvent(self, event):
         super().paintEvent(event)
         with QPainter(self) as painter:
-            painter.setPen(QPen(theme.token_color('hairline'), 1))
-            painter.drawLine(QPointF(0, 0.5), QPointF(self.width(), 0.5))
+            from .desktop_ui import draw_hairline
+            draw_hairline(painter, 0, 0, self.width())
 
 
 class WorkbenchHome(QFrame):

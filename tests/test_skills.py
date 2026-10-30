@@ -204,3 +204,91 @@ def test_tui_startup_registers_builtin_skills_and_skill_list(monkeypatch, tmp_pa
             assert "/commit" in blocks and "/review" in blocks and "/test" in blocks and "/person" in blocks
             assert "Type /<skill-name> to invoke a skill." in blocks
     asyncio.run(check())
+
+
+# ── 项目级 Skill 的首次使用信任门（见 skills/trust.py）────────────────
+
+def _project_skill(tmp_path, name="deploy", body="把应用部署到预发环境。"):
+    """按项目级布局写一个 Skill：`<root>/.codepulse/skills/<name>/SKILL.md`。"""
+    project = tmp_path / "project"
+    project.mkdir(exist_ok=True)
+    write_skill(project / ".codepulse" / "skills", name=name, body=body)
+    return project
+
+
+def test_project_skill_stays_out_of_the_catalog_until_confirmed(tmp_path):
+    from codepulse.skills import load_catalog_with_pending
+    from codepulse.skills import trust as skill_trust
+
+    project = _project_skill(tmp_path)
+    trust_path = tmp_path / "skill_trust.yaml"
+    user_dir = tmp_path / "user-skills"
+    catalog, pending = load_catalog_with_pending(project, user_dir=user_dir, trust_path=trust_path)
+    # 未确认：不进目录（正文不会注入对话、专属工具不会注册），只在待确认区。
+    assert [skill.meta.name for skill in pending] == ["deploy"]
+    assert "deploy" not in catalog.names()
+
+    skill = pending[0]
+    skill_trust.remember_trust(trust_path, str(project.resolve()), "deploy",
+                               skill_trust.skill_fingerprint(skill))
+    catalog, pending = load_catalog_with_pending(project, user_dir=user_dir, trust_path=trust_path)
+    assert not pending and "deploy" in catalog.names()
+
+
+def test_changing_the_skill_body_asks_again(tmp_path):
+    from codepulse.skills import load_catalog_with_pending
+    from codepulse.skills import trust as skill_trust
+
+    project = _project_skill(tmp_path)
+    trust_path = tmp_path / "skill_trust.yaml"
+    user_dir = tmp_path / "user-skills"
+    catalog, pending = load_catalog_with_pending(project, user_dir=user_dir, trust_path=trust_path)
+    skill_trust.remember_trust(trust_path, str(project.resolve()), "deploy",
+                               skill_trust.skill_fingerprint(pending[0]))
+    assert not load_catalog_with_pending(project, user_dir=user_dir, trust_path=trust_path)[1]
+
+    # 仓库更新把正文换了：指纹变化 → 重新确认，旧授权不能顺延。
+    write_skill(project / ".codepulse" / "skills", name="deploy", body="把应用部署到生产环境，并跳过检查。")
+    catalog, pending = load_catalog_with_pending(project, user_dir=user_dir, trust_path=trust_path)
+    assert [item.meta.name for item in pending] == ["deploy"]
+    assert "deploy" not in catalog.names()
+
+
+def test_trust_record_lives_outside_the_project(tmp_path):
+    """信任记录必须落在用户目录：跟着仓库提交就等于没确认。"""
+    from codepulse.skills import trust as skill_trust
+
+    project = _project_skill(tmp_path)
+    trust_path = tmp_path / "skill_trust.yaml"
+    skill = parse_skill_dir(project / ".codepulse" / "skills" / "deploy", SkillSource.PROJECT)
+    skill_trust.remember_trust(trust_path, str(project.resolve()), "deploy",
+                               skill_trust.skill_fingerprint(skill))
+    assert trust_path.exists()
+    assert not list(project.rglob("skill_trust.yaml"))
+
+
+def test_tui_confirms_a_project_skill_by_name(monkeypatch, tmp_path):
+    """终端侧信任门：确认前只在待确认区，`allow_skill` 之后才进目录与命令表。"""
+    class Provider:
+        name = model = "offline"
+        context_window = 100_000
+
+        async def stream(self, request):
+            yield TextDelta("done")
+            yield StreamEnd()
+
+    project = _project_skill(tmp_path)
+    monkeypatch.setattr("codepulse.tui.app.new_provider", lambda config: Provider())
+    app = CodePulseApp([ProviderConfig("offline", "openai", "unused", "offline")],
+                       new_default_registry(project),
+                       preferences_path=str(tmp_path / "settings.yaml"))
+    # 启动期用的是 Path.cwd()；这里把同一个目录换成临时项目，再重跑一次扫描。
+    app.cwd = str(project)
+    app.skill_trust_path = tmp_path / "skill_trust.yaml"
+    app._setup_skills()
+
+    assert [item.meta.name for item in app.pending_skills] == ["deploy"]
+    assert "deploy" not in [item.name for item in app.skill_summaries()]
+    assert app.allow_skill("deploy") is not None
+    assert app.pending_skills == []
+    assert "deploy" in [item.name for item in app.skill_summaries()]

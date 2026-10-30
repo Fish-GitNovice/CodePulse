@@ -237,7 +237,9 @@ def test_live_and_expanded_historical_reasoning_lists_follow_theme(window, qapp)
         assert list_structure(thought.browser) == before
         document = thought.browser.document()
         cursor = document.find("检查目录")
-        assert cursor.charFormat().fontWeight() >= 600
+        # 过程区文字统一走 regular_process_text：Markdown 的粗体/斜体不再生效，
+        # 只保留链接与代码（见 desktop_stream.regular_process_text）。
+        assert cursor.charFormat().fontWeight() == 400
 
 
 @pytest.mark.parametrize("initial", [theme.LIGHT, theme.DARK])
