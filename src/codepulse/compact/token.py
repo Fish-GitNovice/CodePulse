@@ -18,10 +18,6 @@ def message_units(message: Message) -> int:
     return _message_units(message)
 
 
-def estimate_messages(messages: list[Message]) -> int:
-    return sum(message_units(item) for item in messages)
-
-
 def request_overhead(request: Request) -> int:
     """Conservative extra input estimate; provider usage remains the anchor.
 

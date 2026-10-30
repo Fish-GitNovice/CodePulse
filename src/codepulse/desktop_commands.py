@@ -50,10 +50,6 @@ def completion_candidates(registry: Registry, text: str) -> list[Command]:
     return registry.prefix_match(stripped)
 
 
-def describe_command(command: Command) -> str:
-    return f"/{command.name}  ·  {command.description}"
-
-
 _command_events = ContextVar("desktop_command_events", default=None)
 
 class DesktopCommandUI:

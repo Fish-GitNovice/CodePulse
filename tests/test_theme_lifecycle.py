@@ -82,15 +82,7 @@ PREVIEW_LAYER_REMOVED = (
 )
 
 
-PREVIEW_LAYER_REMOVED = (
-    "设置页已改为「即改即存」：主题/字号的草稿-预览层（_appearance_preview、"
-    "reject 回滚、保存失败回滚）整体移除。这几条守护的是旧契约，需按新契约重写"
-    "（例如：即改即存后主题切换立即落盘、无回滚）"
-)
-
-
 @pytest.mark.parametrize("chosen", [theme.LIGHT, theme.DARK])
-@pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
 @pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
 def test_explicit_preview_survives_system_notification(window, monkeypatch, chosen):
     scheme = controlled_system(monkeypatch)
@@ -103,7 +95,6 @@ def test_explicit_preview_survives_system_notification(window, monkeypatch, chos
 
 
 @pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
-@pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
 def test_system_preview_tracks_system_when_committed_theme_is_explicit(window, monkeypatch):
     scheme = controlled_system(monkeypatch)
     page = choose_theme(window, theme.SYSTEM)
@@ -115,7 +106,6 @@ def test_system_preview_tracks_system_when_committed_theme_is_explicit(window, m
     assert theme.current() == theme.LIGHT
 
 
-@pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
 @pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
 def test_font_size_and_refresh_keep_the_draft_theme(window):
     page = choose_theme(window, theme.DARK)
@@ -147,7 +137,6 @@ def test_accept_never_temporarily_reapplies_the_old_theme(window, monkeypatch):
     assert theme.current() == theme.DARK
 
 
-@pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
 @pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
 def test_cancel_restores_current_committed_preferences_instead_of_open_snapshot(window):
     page = choose_theme(window, theme.DARK)
@@ -181,7 +170,6 @@ def test_restore_preferences_does_not_persist_selector_signals(window, monkeypat
 
 
 @pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
-@pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
 def test_project_switch_closes_old_draft_without_saving_it(window, tmp_path):
     other = tmp_path / "other-project"
     other.mkdir()
@@ -201,7 +189,6 @@ def test_project_switch_closes_old_draft_without_saving_it(window, tmp_path):
     assert path.read_bytes() == before, "A previous project's draft must not be saved into the new project."
 
 
-@pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
 @pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
 def test_save_failure_keeps_the_draft_and_cancel_restores_committed_theme(window, monkeypatch):
     from PySide6.QtWidgets import QLabel

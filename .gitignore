@@ -28,6 +28,9 @@ scripts/_*
 !scripts/_desktop_qa.py
 scripts/__pycache__/
 
+# 快捷方式生成的内容指纹图标副本（make_shortcut.py 生成，非源码）
+src/codepulse/assets/codepulse-*.ico
+
 # 根目录保真度预览图（手工截图产物）
 .fidelity-preview*.png
 

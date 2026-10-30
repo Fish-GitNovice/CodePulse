@@ -32,7 +32,6 @@ from PySide6.QtWidgets import (
     QListView,
     QListWidget,
     QListWidgetItem,
-    QPushButton,
     QScrollArea,
     QSlider,
     QSpinBox,
@@ -99,24 +98,6 @@ def row_label(text: str, *, muted: bool = False, wrap: bool = False, size: int =
         f" font-size: {size}px;" + (" font-weight: 700;" if bold else ""),
     )
     return label
-
-
-def mini_button(text: str, callback, *, width: int | None = None):
-    button = QPushButton(text)
-    button.setCursor(Qt.CursorShape.PointingHandCursor)
-    button.setFixedHeight(26)
-    if width:
-        button.setFixedWidth(width)
-    theme.style_widget(
-        button,
-        "QPushButton { border: 1px solid transparent; border-radius: 5px; padding: 0 8px;"
-        " font-size:13px; color: @muted; background: transparent; }"
-        "QPushButton:hover { color: @ink; background: @hover; }"
-        "QPushButton:focus { background: @hover; color: @ink; }"
-        "QPushButton:disabled { color: @faint; background: transparent; }"
-    )
-    button.clicked.connect(callback)
-    return button
 
 
 class ContextPopup(QWidget):

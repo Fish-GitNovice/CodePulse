@@ -86,12 +86,6 @@ def clean_pasted_text(text: str, cwd: str | os.PathLike[str]) -> str | None:
     return display_path(path, cwd)
 
 
-def clipboard_has_image() -> bool:
-    """剪贴板里有没有图片（只查格式，不解码位图）。"""
-    has_bitmap, files = _windows_clipboard()
-    return has_bitmap or any(_is_image_path(path) for path in files)
-
-
 def clipboard_text_available() -> bool | None:
     """剪贴板里有没有文本。Windows 上能确定，其它平台返回 None（不知道）。"""
     if sys.platform != "win32":
