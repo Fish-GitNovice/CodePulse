@@ -94,7 +94,9 @@ def test_settings_omits_the_duplicate_default_model_selector(qapp, window):
     assert dialog.findChild(QComboBox, "settingsProvider") is None
     assert page.active_combo.isHidden()
     assert window.provider_menu.count() == 1
-    assert any(button.text() == '打开工作区配置' for button in dialog.findChildren(QPushButton))
+    # 「打开工作区配置」已去掉：设置页不提供直接编辑 YAML 的入口。
+    assert not any('配置' in button.text() and '打开' in button.text()
+                   for button in dialog.findChildren(QPushButton))
     dialog.done(QDialog.DialogCode.Rejected)
 
 
@@ -187,7 +189,7 @@ def test_external_model_deletion_cannot_be_undone_by_stale_settings(qapp, window
                                    "model": "deepseek-reasoner"}])
 
     editor._display_name.setText('stale update')
-    editor._display_name.editingFinished.emit()
+    page._editor_dialog._save_button.click()  # 弹窗模式：「保存」才尝试落盘并撞上外部改动
     QApplication.processEvents()
 
     assert page._editor is None

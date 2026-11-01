@@ -13,7 +13,7 @@ from codepulse import desktop_provider_editor as editor_module
 from codepulse.config import ConfigError, load, project_config_path, save_providers
 from codepulse.llm.catalog import list_provider_models
 from codepulse.llm.validator import resolve_context_window
-from codepulse.provider_catalog import resolve_capabilities
+from codepulse.provider_catalog import CUSTOM_PROVIDER_KEY, PROVIDERS, resolve_capabilities, resolve_provider
 from test_desktop_models import qapp, build_page, fill_custom_editor, provider  # noqa: F401
 from test_desktop_model_settings import window  # noqa: F401
 
@@ -65,13 +65,44 @@ def test_edit_preserves_unexposed_and_per_model_options(qapp, tmp_path):
 
 @pytest.mark.parametrize('preset', ['', 'deepseek'])
 def test_editor_uses_automatic_metadata_without_manual_controls(qapp, tmp_path, preset):
+    """目录供应商不摆能力开关：能力由目录自动灌入，界面只保留目录推断。"""
     page = build_page(tmp_path, [provider(provider=preset)])
     page._edit(0)
     editor = page._editor
     assert editor.panel.findChild(QWidget, 'modelContextWindow') is None
-    assert not editor.panel.findChildren(QCheckBox)
     assert editor.panel.findChild(QPushButton, 'providerDisclosure') is None
-    assert not editor._base_group.isHidden()
+    # 能力开关、自定义协议只给自定义接入（show_capabilities_in_form）；
+    # 目录供应商把这几行折叠隐藏，但控件本身要存在（弹窗版式常驻高级区）。
+    for name in ('providerCapability', 'providerCustomProtocol'):
+        assert editor.panel.findChild(QWidget, name) is not None
+    if preset:
+        # 高级区里没有一项可配时整块不露脸（只剩标题的空段更让人困惑）。
+        assert editor._advanced_holder.isHidden()
+        assert editor._capability_row.isHidden()
+        assert editor._effort_row.isHidden()
+        assert editor._custom_protocol.isHidden()
+        assert not editor._base_group.isHidden()
+    else:
+        # provider 为空 = 手填端点的自定义接入，能力边界只能用户自己划。
+        assert not editor._advanced_holder.isHidden()
+        assert not editor._capability_row.isHidden()
+        assert not editor._custom_protocol.isHidden()
+        assert editor._effort_row.isHidden()  # 没勾思考模式，档位先不出场
+
+
+def test_custom_access_exposes_capability_switches(qapp, tmp_path):
+    """自定义接入没有任何目录可推：能力边界由用户自己划。"""
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = page._editor
+    editor._preset.setCurrentIndex(editor._preset.findData(CUSTOM_PROVIDER_KEY))
+    assert not editor._capability_row.isHidden()
+    assert not editor._custom_protocol.isHidden()
+    assert editor._effort_row.isHidden()  # 没勾思考模式，档位先不出场
+    editor._capability_boxes[2].setChecked(True)
+    assert not editor._effort_row.isHidden()
+    # 没动过的开关不算配置：能力仍按模型推断，不固化成显式声明。
+    assert editor._capability_overrides == {'thinking': True}
 
 
 def test_new_models_resolve_metadata_individually_and_survive_reload(qapp, tmp_path):
@@ -83,6 +114,7 @@ def test_new_models_resolve_metadata_individually_and_survive_reload(qapp, tmp_p
     for model in ('deepseek-flash', 'deepseek-v4-pro'):
         editor._model.setCurrentText(model)
         editor._add_model()
+    editor.save()
     configs = page.providers()[1:]
     assert [cfg.model for cfg in configs] == ['deepseek-flash', 'deepseek-v4-pro']
     for cfg in configs:
@@ -109,6 +141,7 @@ def test_added_model_does_not_inherit_existing_metadata_overrides(qapp, tmp_path
     editor = page._editor
     editor._model.setCurrentText('gpt-4.1-mini')
     editor._add_model()
+    editor.save()
     old, new = page.providers()
     assert old.context_window == 32000 and old.capabilities_explicit
     assert new.model == 'gpt-4.1-mini' and new.context_window is None
@@ -130,25 +163,27 @@ def test_failed_save_keeps_editor_contents_and_previous_model_list(qapp, tmp_pat
     assert page.active_index() == 0 and not page.providers_changed()
 
 
-def test_switching_modes_preserves_connection_fields_and_saves_complete_changes(qapp, tmp_path):
+def test_switching_presets_preserves_connection_fields_and_saves_complete_changes(qapp, tmp_path):
+    """换供应商不丢手填的连接信息；弹窗模式下「保存」才把改动落盘。"""
     page = build_page(tmp_path, [provider()])
     page._add()
     editor = fill_custom_editor(page)
     editor._display_name.setText('我的网关')
-    editor._mode.button(0).click()
     editor._preset.setCurrentIndex(editor._preset.findData('deepseek'))
     editor._api_key.setText('offline-deepseek-key')
     editor._model.setCurrentText('deepseek-v4-pro')
     editor._add_model()
-    editor._mode.button(1).click()
+    # 切回「自定义」：上一家填过的连接信息要原样回来（草稿按供应商各自记着）。
+    editor._preset.setCurrentIndex(editor._preset.findData(CUSTOM_PROVIDER_KEY))
     assert editor._id.text() == 'added'
     assert editor._display_name.text() == '我的网关'
     assert editor._api_key.text() == 'offline-key'
     assert editor._selected_models == ['added-model']
-    editor._mode.button(0).click()
+    editor._preset.setCurrentIndex(editor._preset.findData('deepseek'))
     assert editor._api_key.text() == 'offline-deepseek-key'
     assert editor._selected_models == ['deepseek-v4-pro']
     QTest.qWait(20)
+    editor.save()
     assert len(page.providers()) == 2
     assert page.providers()[1].model == 'deepseek-v4-pro'
 
@@ -318,6 +353,27 @@ def test_preset_pointed_at_a_proxy_still_allows_manual_model_ids(qapp, tmp_path)
     assert editor._selected_models == ['proxy-model']
 
 
+def _silence_picker(monkeypatch, chosen=()):
+    """勾选器是模态 exec()：离屏用例里没人点，必须换成直接返回。"""
+    from codepulse.desktop_model_catalog_picker import ModelPickerDialog
+
+    seen = []
+
+    def pick(cls, parent, candidates, *, selected=(), title=''):
+        seen.append((list(candidates), list(selected)))
+        return list(chosen)
+
+    monkeypatch.setattr(ModelPickerDialog, 'pick', classmethod(pick))
+    return seen
+
+
+def _wait_catalog(editor):
+    for _ in range(100):
+        QTest.qWait(10)
+        if editor._fetch_job is None:
+            break
+
+
 def test_failed_catalog_fetch_keeps_manual_entry_available(qapp, tmp_path, monkeypatch):
     from codepulse.llm import catalog
 
@@ -325,16 +381,15 @@ def test_failed_catalog_fetch_keeps_manual_entry_available(qapp, tmp_path, monke
         raise RuntimeError('offline')
 
     monkeypatch.setattr(catalog, 'list_provider_models', fail)
+    seen = _silence_picker(monkeypatch)
     page = build_page(tmp_path, [provider()])
     page._add()
     editor = page._editor
     editor._api_key.setText('offline-deepseek-key')
     editor._fetch_models()
-    for _ in range(100):
-        QTest.qWait(10)
-        if editor._fetch_job is None:
-            break
+    _wait_catalog(editor)
     assert editor._catalog_unavailable
+    assert seen == []  # 没取到东西就别弹一个空清单
     editor._model.setCurrentText('some-other-model')
     editor._add_model()
     assert editor._selected_models == ['some-other-model']
@@ -343,14 +398,12 @@ def test_failed_catalog_fetch_keeps_manual_entry_available(qapp, tmp_path, monke
 def test_live_catalog_authorises_its_models_even_on_a_custom_endpoint(qapp, tmp_path, monkeypatch):
     from codepulse.llm import catalog
     monkeypatch.setattr(catalog, 'list_provider_models', lambda cfg: ['remote-model'])
+    _silence_picker(monkeypatch)
     page = build_page(tmp_path, [provider()])
     page._add()
     editor = fill_custom_editor(page)
     editor._fetch_models()
-    for _ in range(100):
-        QTest.qWait(10)
-        if editor._fetch_job is None:
-            break
+    _wait_catalog(editor)
     assert editor._catalog_models == {'remote-model'}
     editor._model.setCurrentText('remote-model')
     editor._add_model()
@@ -359,6 +412,35 @@ def test_live_catalog_authorises_its_models_even_on_a_custom_endpoint(qapp, tmp_
     editor._add_model()
     assert editor._selected_models == ['added-model', 'remote-model']
     assert '不在可用列表' in editor._status.text()
+
+
+def test_fetching_the_catalog_opens_the_picker_and_adds_what_you_tick(qapp, tmp_path, monkeypatch):
+    """取完目录直接开勾选器（参考稿的行为），不再让用户多点一次。"""
+    from codepulse.llm import catalog
+    monkeypatch.setattr(catalog, 'list_provider_models',
+                        lambda cfg: ['remote-a', 'remote-b', 'added-model'])
+    seen = _silence_picker(monkeypatch, chosen=['remote-b'])
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = fill_custom_editor(page)
+    editor._fetch_models()
+    _wait_catalog(editor)
+    assert seen == [(['remote-a', 'remote-b', 'added-model'], ['added-model'])]
+    assert editor._selected_models == ['added-model', 'remote-b']
+    assert '已添加 1 个模型' in editor._status.text()
+
+
+def test_catalog_with_nothing_new_does_not_open_the_picker(qapp, tmp_path, monkeypatch):
+    """全都已在目录里就没有可挑的，别弹一个全是勾的窗口。"""
+    from codepulse.llm import catalog
+    monkeypatch.setattr(catalog, 'list_provider_models', lambda cfg: ['added-model'])
+    seen = _silence_picker(monkeypatch)
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = fill_custom_editor(page)
+    editor._fetch_models()
+    _wait_catalog(editor)
+    assert seen == []
 
 
 def test_empty_model_directory_and_duplicate_ids_are_rejected(qapp, tmp_path):
@@ -479,24 +561,31 @@ def test_probe_uses_saved_headers_and_masks_secrets_in_feedback(qapp, tmp_path, 
 
 
 @pytest.mark.parametrize('mode', ['light', 'dark'])
-def test_inline_editor_does_not_clip_controls_in_narrow_settings(qapp, tmp_path, mode):
+def test_inline_form_does_not_clip_controls(qapp, window, mode):
+    """内联面板按设置页的列宽排版时，控件不许越出表单。"""
+    from PySide6.QtWidgets import QScrollArea
     from codepulse import desktop_theme as theme
-    from codepulse.desktop_settings_style import finish_surface
+    from test_desktop_model_settings import open_models_page
+
     theme.set_theme(mode)
-    page = build_page(tmp_path, [provider()])
+    _dialog, page = open_models_page(window)
     page._add()
-    editor = fill_custom_editor(page)
-    finish_surface(page.host, sheet=True)
-    page.host.setFixedWidth(400)
-    page.host.show()
+    panel = page._editor_dialog
+    panel.set_mode('custom')
+    editor = page._editor
     QApplication.processEvents()
-    test_button = editor._models.findChild(QPushButton, 'providerModelTest')
-    for field in (editor._id, editor._base_url, editor._protocol, editor._api_key, test_button):
+    QTest.qWait(60)
+    for field in (editor._id, editor._base_url, editor._protocol, editor._api_key):
         origin = field.mapTo(editor.panel, field.rect().topLeft())
         assert origin.x() >= 0
         assert origin.x()+field.width() <= editor.panel.width()
-    assert editor._mode.button(1).geometry().top() >= editor._mode.button(0).geometry().bottom()
-    page.host.close()
+    assert editor._preset.geometry().right() <= editor.panel.width()
+    # 表单太宽会先撑出横向滚动条，那是另一种"看不全"。
+    scroll = editor.panel.parentWidget()
+    while scroll is not None and not isinstance(scroll, QScrollArea):
+        scroll = scroll.parentWidget()
+    assert scroll is not None
+    assert scroll.horizontalScrollBar().maximum() == 0
 
 
 def test_inline_save_reloads_runtime_models_and_preserves_other_sections(qapp, window):
@@ -506,6 +595,7 @@ def test_inline_save_reloads_runtime_models_and_preserves_other_sections(qapp, w
     editor = page._editor
     editor._model.setCurrentText('deepseek-v4-pro')
     editor._add_model()
+    editor.save()
     assert page._editor is editor
     assert [cfg.model for cfg in window.providers] == ['deepseek-chat', 'deepseek-v4-pro']
     assert window.provider_menu.count() == 2
@@ -570,7 +660,8 @@ def test_model_rows_offer_their_own_test_action(qapp, tmp_path, monkeypatch):
     page = build_page(tmp_path, [provider()])
     page._edit(0)
     editor = page._editor
-    assert not any(button.text() == '测试连接' for button in editor.panel.findChildren(QPushButton))
+    # 端点级测试在 API Key 行；每个模型行的独立测试入口仍然保留。
+    assert editor.panel.findChild(QPushButton, 'providerTestConnection') is not None
     editor._model.setCurrentText('second-model')
     editor._add_model()
     # 重渲染是"先藏旧行、再 deleteLater"，不冲一遍队列会数到上一批的按钮。
@@ -586,3 +677,219 @@ def test_model_rows_offer_their_own_test_action(qapp, tmp_path, monkeypatch):
     assert seen == ['second-model']
     assert 'second-model' in editor._status.text()
     assert '连接成功' in editor._status.text()
+
+
+# ── 分组下拉、开关驱动的字段与高级区 ──────────────────────────
+
+def test_preset_dropdown_is_grouped_and_headers_are_not_selectable(qapp, tmp_path):
+    """组标题只做分隔：能被选中就等于"选了组名当供应商"。"""
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = page._editor
+    headers = [i for i in range(editor._preset.count())
+               if editor._preset.itemData(i, Qt.ItemDataRole.AccessibleDescriptionRole) == 'group']
+    assert headers, "下拉里应该有分组标题"
+    for index in headers:
+        assert editor._preset.model().item(index).isEnabled() is False
+    providers = [editor._preset.itemData(i) for i in range(editor._preset.count())]
+    assert {value for value in providers if value} == set(PROVIDERS) | {CUSTOM_PROVIDER_KEY}
+    # 找不到 key 时不能落到组标题上（那会把组名显示成当前供应商）。
+    assert editor._preset.itemData(editor._preset_index('no-such-provider')) is not None
+
+
+def test_readonly_plan_endpoint_cannot_be_edited(qapp, tmp_path):
+    """套餐网关地址固定，改地址等于换产品。"""
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = page._editor
+    editor._preset.setCurrentIndex(editor._preset.findData('tencent-token-plan-pro'))
+    assert editor._preset_key == 'tencent-token-plan-pro'
+    assert editor._base_url.isReadOnly() is True
+    assert editor._base_url.text() == resolve_provider('tencent-token-plan-pro').base_url
+    editor._preset.setCurrentIndex(editor._preset.findData('deepseek'))
+    assert editor._base_url.isReadOnly() is False
+
+
+def test_keyless_endpoints_hide_the_api_key_field(qapp, tmp_path):
+    """不校验密钥的端点不该摆一个永远填不进去的密码框。"""
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = page._editor
+    editor._preset.setCurrentIndex(editor._preset.findData('selfhosted'))
+    assert editor._key_group.isHidden() is True
+    assert editor._no_key_group.isHidden() is False
+
+    editor._preset.setCurrentIndex(editor._preset.findData(CUSTOM_PROVIDER_KEY))
+    editor._base_url.setText('http://127.0.0.1:8000/v1')
+    assert editor._api_key_required() is False
+    editor._base_url.setText('https://gateway.example/v1')
+    assert editor._api_key_required() is True
+    assert editor._key_group.isHidden() is False
+
+
+def test_capacity_fields_are_per_model(qapp, tmp_path):
+    """窗口/上限跟着每个模型走：编辑第一个不会把第二个抹平。"""
+    first = provider('deepseek', 'deepseek-flash', provider='deepseek',
+                     base_url='https://api.deepseek.com', connection_id='deepseek',
+                     context_window=900_000)
+    second = replace(first, name='deepseek-2', model='deepseek-v4-pro', context_window=1_000_000)
+    page = build_page(tmp_path, [first, second])
+    page._edit(0)
+    editor = page._editor
+    editor._accept()
+    assert [cfg.context_window for cfg in page.providers()] == [900_000, 1_000_000]
+
+    editor._capacity_fields[('deepseek-flash', 'context_window')].setText('64000')
+    editor._accept()
+    assert [cfg.context_window for cfg in page.providers()] == [64000, 1_000_000]
+
+    # 清空 = 交回自动推断，不是"写 0"。
+    editor._capacity_fields[('deepseek-flash', 'context_window')].setText('')
+    editor._accept()
+    assert page.providers()[0].context_window is None
+
+
+def test_capacity_field_rejects_non_positive_values(qapp, tmp_path):
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = fill_custom_editor(page)
+    editor._capacity_fields[('added-model', 'max_output_tokens')].setText('0')
+    assert editor._accept() is False
+    assert '正整数' in editor._status.text()
+
+
+def test_capacity_preset_chip_fills_the_field(qapp, tmp_path):
+    """档位按钮只负责填数字，用户还能接着手改。"""
+    page = build_page(tmp_path, [provider()])
+    page._edit(0)
+    editor = page._editor
+    editor._pick_capacity('test-model', 'max_output_tokens', 16_384)
+    assert editor._capacity_fields[('test-model', 'max_output_tokens')].text() == '16384'
+
+
+def test_full_chat_url_is_normalized_on_save(qapp, tmp_path):
+    """文档给的是完整对话地址；SDK 会再拼一次 /chat/completions。"""
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = page._editor
+    editor._preset.setCurrentIndex(editor._preset.findData(CUSTOM_PROVIDER_KEY))
+    editor._id.setText('gateway')
+    editor._base_url.setText('https://gateway.example/v1/chat/completions')
+    editor._api_key.setText('offline-key')
+    editor._model.setCurrentText('proxy-model')
+    editor._add_model()
+    editor.save()
+    assert page.providers()[1].base_url == 'https://gateway.example/v1'
+
+    editor._custom_protocol.setChecked(True)
+    editor._accept()
+    assert page.providers()[1].base_url == 'https://gateway.example/v1/chat/completions'
+    assert page.providers()[1].use_custom_protocol is True
+
+
+def test_api_key_with_invisible_characters_is_rejected(qapp, tmp_path):
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = page._editor
+    editor._preset.setCurrentIndex(editor._preset.findData(CUSTOM_PROVIDER_KEY))
+    editor._id.setText('gateway')
+    editor._base_url.setText('https://gateway.example/v1')
+    editor._api_key.setText('sk-abc def')
+    editor._model.setCurrentText('proxy-model')
+    editor._add_model()
+    assert editor._accept() is False
+    assert 'ASCII' in editor._status.text()
+
+
+def test_declared_reasoning_efforts_survive_save_and_reload(qapp, tmp_path):
+    """自建网关的私有型号名推断不出档位，用户声明的必须落盘并生效。"""
+    from codepulse.reasoning import reasoning_options
+
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = fill_custom_editor(page)
+    editor._effort_boxes[0].setChecked(True)  # Low
+    editor._accept()
+    cfg = page.providers()[1]
+    assert cfg.reasoning_efforts == ('low',)
+    assert reasoning_options(cfg) == (('low', 'low'),)
+
+    path = save_providers(tmp_path, page.providers())
+    assert load(path).providers[1].reasoning_efforts == ('low',)
+
+
+# ── 模型目录行：模型 ID + 显示名称 + 展开箭头 + 移除 ──────────
+
+def test_model_row_pairs_the_id_with_a_display_name(qapp, tmp_path):
+    """每一行是两个输入框：左边真发出去的 ID，右边给人看的名字。"""
+    from PySide6.QtWidgets import QLineEdit
+
+    page = build_page(tmp_path, [provider(provider="dashscope", model="qwen3.6-flash")])
+    page._edit(0)
+    editor = page._editor
+    row = editor._models.findChild(QWidget, "providerModelRow")
+    ident = row.findChild(QLineEdit, "providerModelId")
+    label = row.findChild(QLineEdit, "providerModelLabel")
+    assert ident.text() == "qwen3.6-flash"
+    # 目录里声明了显示名就用它，不靠猜。
+    assert label.text() == "Qwen3.6 Flash"
+    assert row.findChild(QPushButton, "providerModelMore") is not None
+    assert row.findChild(QPushButton, "providerModelRemove") is not None
+
+
+def test_edited_display_name_is_published_with_its_model(qapp, tmp_path):
+    from PySide6.QtWidgets import QLineEdit
+
+    page = build_page(tmp_path, [provider()])
+    page._edit(0)
+    editor = page._editor
+    label = editor._models.findChild(QLineEdit, "providerModelLabel")
+    label.setText("主力模型")
+    editor._remember_model_label("test-model", "主力模型")
+    assert editor.save() is True
+    assert page.providers()[0].model_label == "主力模型"
+
+
+def test_clearing_the_display_name_falls_back_to_the_derived_title(qapp, tmp_path):
+    from PySide6.QtWidgets import QLineEdit
+
+    page = build_page(tmp_path, [provider(model="acme-think-v2")])
+    page._edit(0)
+    editor = page._editor
+    assert editor._models.findChild(QLineEdit, "providerModelLabel").text() == "Acme Think V2"
+    editor._remember_model_label("acme-think-v2", "")
+    assert editor.save() is True
+    assert page.providers()[0].model_label == ""
+
+
+def test_renaming_a_model_id_keeps_the_catalogue_consistent(qapp, tmp_path):
+    from PySide6.QtWidgets import QLineEdit
+
+    page = build_page(tmp_path, [provider()])
+    page._edit(0)
+    editor = page._editor
+    editor._model.setCurrentText("second-model")
+    editor._add_model()
+    first = editor._models.findChild(QLineEdit, "providerModelId")
+    first.setText("test-model-renamed")
+    first.editingFinished.emit()
+    assert editor._selected_models == ["test-model-renamed", "second-model"]
+    # 改成已存在的 ID 会被退回，目录里不会出现两条同名。
+    second = editor._models.findChildren(QLineEdit, "providerModelId")[1]
+    second.setText("test-model-renamed")
+    second.editingFinished.emit()
+    assert editor._selected_models == ["test-model-renamed", "second-model"]
+
+
+def test_empty_catalogue_shows_the_placeholder_copy(qapp, tmp_path):
+    """空目录不是"什么都没有"：一块虚线占位说明模型选择器此刻的行为。"""
+    from PySide6.QtWidgets import QLabel
+
+    page = build_page(tmp_path, [provider()])
+    page._edit(0)
+    editor = page._editor
+    editor._selected_models = []
+    editor._render_models()
+    placeholder = editor.panel.findChild(QLabel, "providerCatalogEmpty")
+    assert placeholder is not None and not placeholder.isHidden()
+    assert "目录外 ID 仍可直接发送" in placeholder.text()

@@ -16,6 +16,7 @@ def render_capabilities(tool_names: Iterable[str], *, model_capabilities: Iterab
         ({"start_preview"}, "start_preview 为项目内静态 HTML 启动并复用本机服务，返回已探活的实际 URL；无需拼接后台命令。已有框架开发服务仍按项目命令启动，不能用静态服务替代。"),
         ({"read"}, "read 可读取文本及 PDF、Word、Excel 的文字/表格；文档提取有大小与截断限制。"),
         ({"read_document_image"}, "read_document_image 可实际渲染查看 PDF/Word 指定页，核对公式、图表和分页；mode=embedded 才是 Office 内嵌图片，此时序号不是页码。"),
+        ({"review_ui"}, "review_ui 可将单张网页截图和页面目标发送给已配置的视觉模型，返回具体问题与修改建议；主模型无需支持读图。模型配置与调用仍须核实，没有视觉候选时明确未验收，不反复委派给同样不能看图的子 Agent。"),
         ({"validate_file"}, "validate_file 可检查文件结构、预算内的表格公式，并为 Word 执行整页渲染及基础排版风险检查；返回已检查与未验证范围，渲染完成不等于答案或排版通过。"),
         ({"find", "search"}, "可按已提供的 find/search 工具定位本机文件或文本内容。"),
         ({"write", "edit"}, "可按已提供的 write/edit 工具创建或修改文本；Office/PDF 等二进制成果需合适的脚本或专用工具。"),

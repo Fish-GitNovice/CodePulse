@@ -215,6 +215,9 @@ class ShortcutsDialog(GlassDialog):
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # 列表必须能被键盘滚动：打开时焦点在搜索框里，Tab 一下就该落到列表上，
+        # 然后 PageUp / PageDown / Home / End 走 QAbstractScrollArea 的原生按键。
+        self.scroll.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         theme.style_widget(self.scroll,
             "QScrollArea { background:transparent; border:none; }"
             "QWidget#shortcutContent { background:transparent; }")
@@ -267,6 +270,23 @@ class ShortcutsDialog(GlassDialog):
         hits = sum(section.apply_filter(query) for section in self.sections)
         self.empty.setVisible(hits == 0)
         self.scroll.verticalScrollBar().setValue(0)
+
+    def wheelEvent(self, event) -> None:
+        """窗口内任何位置的滚轮都滚动列表。
+
+        列表自己只收到"落在视口上"的滚轮；指针停在搜索框（打开时正好在它上面）、
+        卡片留白或行尾空白时，事件落在一个无可滚动内容的控件上，冒泡到这里就没了
+        ——表现就是"速查表滚不动，得把鼠标挪到行上才行"。这里兜住兜底的一层：
+        只要列表还有可滚区间，就按滚轮的格数推进。
+        """
+        bar = self.scroll.verticalScrollBar()
+        delta = event.angleDelta().y()
+        if delta and bar.maximum() > 0:
+            step = max(1, bar.singleStep()) * 3
+            bar.setValue(bar.value() - round(delta / 120 * step))
+            event.accept()
+            return
+        super().wheelEvent(event)
 
     def showEvent(self, event):
         super().showEvent(event)

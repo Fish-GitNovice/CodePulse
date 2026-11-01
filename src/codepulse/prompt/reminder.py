@@ -5,6 +5,25 @@ def system_reminder(body: str) -> str:
     return f"<system-reminder>\n{body.strip()}\n</system-reminder>"
 
 
+def reply_reminder() -> str:
+    """Keep the common communication policy salient in every Agent request.
+
+    This is application context, not user material or persisted history. It
+    applies equally to desktop, terminal, tool continuations and closing rounds.
+    """
+    return system_reminder(
+        "【当前回复要求】\n"
+        "紧扣最近一条真实用户消息，用尊重、平实、自然的语言回答，所问内容回答完就结束。"
+        "普通问候只回应问候。问身份或能力就回答对应信息，不在正文或结尾催用户布置任务、"
+        "邀请试用、继续提问或添加服务承诺，不用命令式、敷衍式口吻收尾。"
+        "只有完成当前请求确实缺少材料、必要选择或用户操作时，才说明具体缺项；"
+        "上下文已有材料不重复索取，已获授权的工作继续完成。"
+        "输出前检查每句话是否提供所需信息，删掉空泛开场、自我评价和尾话，不能换成另一句客套话。"
+        "用户明确要求的内容、引用、翻译、分析、创作和输出格式应保留，"
+        "不能把以上沟通要求用于删改用户指定的正文，也不向用户复述这些内部要求。"
+    )
+
+
 _PLAN_FULL = (
     "当前处于规划模式。只使用本次提供的只读工具调查相关材料，不修改文件、不运行命令，也不通过其他方式绕过模式限制。"
     "先核实目标、输入和现状，再说明发现、交付物、执行步骤和验证办法；软件任务补充需要修改的位置。"

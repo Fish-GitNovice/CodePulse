@@ -79,6 +79,8 @@ def test_browser_plan_runs_real_actions_and_both_viewports(frontend, tmp_path):
     report = run_plan(url, plan(), tmp_path/'shots')
     assert [v['width'] for v in report['viewports']] == [1280, 390]
     assert all(len(v['checks']) == 3 for v in report['viewports'])
+    assert all([s['kind'] for s in v['screenshots']] == ['initial', 'full_page']
+               for v in report['viewports'])
     from codepulse.ui_quality import ui_test_evidence
     from codepulse.tool.base import Result
     payload = {'exit_code': 0, 'stdout': 'CODEPULSE_UI_TEST=' + json.dumps(report)}
@@ -101,6 +103,32 @@ def test_false_interaction_expectation_fails_in_real_browser(frontend, tmp_path)
     wrong['steps'][-1] = {'action': 'expect', 'expression': 'false', 'name': 'wrong expectation'}
     with pytest.raises(TimeoutError):
         run_plan(url, wrong, tmp_path/'shots')
+
+
+def test_captures_initial_regions_and_named_interaction_state(frontend, tmp_path):
+    from PIL import Image
+    url, _ = frontend
+    entry = tmp_path / 'game.html'
+    entry.write_text(entry.read_text(encoding='utf-8').replace(
+        "document.querySelector('#state').textContent='playing'",
+        "{ document.querySelector('#state').textContent='playing'; document.body.style.background='red'; }"),
+        encoding='utf-8')
+    workflow = plan()
+    workflow['screenshot_selectors'] = ['#frame']
+    workflow['steps'].append({'action': 'screenshot', 'name': '开始后的画布', 'selector': '#frame'})
+    report = run_plan(url, workflow, tmp_path / 'shots')
+    for viewport in report['viewports']:
+        shots = viewport['screenshots']
+        assert [s['kind'] for s in shots] == ['initial', 'full_page', 'region', 'state']
+        assert shots[-1]['name'] == '开始后的画布'
+        with Image.open(shots[0]['path']) as initial, Image.open(viewport['screenshot']) as final:
+            assert initial.convert('RGB').getpixel((0, 0)) != final.convert('RGB').getpixel((0, 0))
+    from codepulse.ui_quality import ui_test_evidence
+    from codepulse.tool.base import Result
+    report['viewports'][0]['screenshots'][2]['path'] = str(tmp_path / 'missing.png')
+    payload = {'exit_code': 0, 'stdout': 'CODEPULSE_UI_TEST=' + json.dumps(report)}
+    with pytest.raises(ValueError, match='截图缺失'):
+        ui_test_evidence(Result(json.dumps(payload)), type(tmp_path))
 
 
 def test_agent_end_to_end_uses_live_test_receipt_and_image_inputs(frontend, tmp_path):
@@ -144,12 +172,14 @@ def test_agent_end_to_end_uses_live_test_receipt_and_image_inputs(frontend, tmp_
                 call = ToolCallComplete('verify', 'verify_task', {'checks': [
                     {'kind': 'ui', 'tool_id': 'runtime'},
                     {'kind': 'file_contains', 'path': 'game.html', 'contains': 'UI test fixture'}]})
-            elif index in {5, 6}:
+            elif 5 <= index <= 10:
                 assert not results['verify'].is_error, results['verify'].content
                 evidence = json.loads(results['verify'].content)['checks'][0]['evidence']
-                call = ToolCallComplete(f'image-{index}', 'read_image', {'path': evidence['viewports'][index-5]['screenshot']})
+                from codepulse.ui_quality import screenshot_paths
+                shots = [p for viewport in evidence['viewports'] for p in screenshot_paths(viewport)]
+                call = ToolCallComplete(f'image-{index}', 'read_image', {'path': shots[index-5]})
             else:
-                assert results['image-5'].image and results['image-6'].image
+                assert all(results[f'image-{i}'].image for i in range(5, 11))
                 yield TextDelta('桌面与窄屏交互检查完成。')
                 yield StreamEnd(stop_reason='stop')
                 return
@@ -166,7 +196,7 @@ def test_agent_end_to_end_uses_live_test_receipt_and_image_inputs(frontend, tmp_
 
     events = asyncio.run(collect())
     assert not any(event.err for event in events), [event.err for event in events if event.err]
-    assert len(provider.requests) == 7
+    assert len(provider.requests) == 11
     assert all(not request.routine_continuation for request in provider.requests)
     assert not any(event.reset_text for event in events)
     assert agent.completion_report['ui_quality']['status'] == 'checked'

@@ -35,7 +35,7 @@ from ..llm.errors import LLMError, NetworkError, PromptTooLongError, RateLimitEr
 from ..llm.output import OutputContract, OutputFormatError, infer_output_contract
 from ..llm.tools import TOOL_ARGUMENT_PREVIEW_BYTES, preview_tool_arguments, strict_schema, strip_optional_nulls
 from ..permission.models import PermissionMode, PermissionRequest
-from ..prompt import build_system_prompt, gather_environment, plan_reminder, render_active_skills_block, render_capabilities, system_reminder
+from ..prompt import build_system_prompt, gather_environment, plan_reminder, reply_reminder, render_active_skills_block, render_capabilities, system_reminder
 from ..prompt.scoped import ScopedInstructions
 from ..prompt.projection import project_system_prompt
 from ..tool import Registry, Result
@@ -44,6 +44,7 @@ from ..permission import FILE_TOOLS, PermissionEngine, PermissionPrompt
 from ..permission.sandbox import call_grants
 from .context import active_agent
 from .progress import ToolProgress
+from .reply_review import TAIL_CHARS, review_reply
 from ..request_trace import TurnTrace
 from ..mutations import mutation_history
 from ..runtime_policy import MAX_AGENT_ITERATIONS as MAX_ITERATIONS
@@ -210,13 +211,17 @@ class _Response:
     calls: list[ToolCallComplete] = field(default_factory=list)
     thinking: list[ThinkingBlock] = field(default_factory=list)
     end: StreamEnd | None = None
+    visible_chars: int = 0
 
 
 class Agent:
     """执行有界 ReAct 循环，并把每个可观察状态转成事件。"""
 
-    def __init__(self, provider: Provider, registry: Registry, system: str | None = None, *, version: str = "", cwd: str | None = None, max_iterations: int = MAX_ITERATIONS, max_unknown_tool_rounds: int = MAX_UNKNOWN_TOOL_ROUNDS, permission_engine: PermissionEngine | None = None, permission_prompt: PermissionPrompt | None = None, context_runtime: SessionRuntime | None = None, on_loop_complete=None, file_history=None, active_skills=None, allowed_tools: list[str] | None = None, hook_engine: HookEngine | None = None, system_prompt: str | None = None, max_turns: int = 0, permission_mode: PermissionMode | None = None, dont_ask: bool = False, approval_upgrader: ApprovalUpgrader | None = None, denied_tools: list[str] | None = None, origin: Origin = "main", notification_fn=None, tool_filter=None, max_parallel_tools: int = MAX_PARALLEL_TOOLS, summary_provider: Provider | None = None, output_contract: OutputContract | None = None) -> None:
+    def __init__(self, provider: Provider, registry: Registry, system: str | None = None, *, version: str = "", cwd: str | None = None, max_iterations: int = MAX_ITERATIONS, max_unknown_tool_rounds: int = MAX_UNKNOWN_TOOL_ROUNDS, permission_engine: PermissionEngine | None = None, permission_prompt: PermissionPrompt | None = None, context_runtime: SessionRuntime | None = None, on_loop_complete=None, file_history=None, active_skills=None, allowed_tools: list[str] | None = None, hook_engine: HookEngine | None = None, system_prompt: str | None = None, max_turns: int = 0, permission_mode: PermissionMode | None = None, dont_ask: bool = False, approval_upgrader: ApprovalUpgrader | None = None, denied_tools: list[str] | None = None, origin: Origin = "main", notification_fn=None, tool_filter=None, max_parallel_tools: int = MAX_PARALLEL_TOOLS, summary_provider: Provider | None = None, output_contract: OutputContract | None = None, reply_review_provider: Provider | None = None) -> None:
         self.provider = provider
+        self.reply_review_provider = reply_review_provider if origin == 'main' else None
+        self.reply_review_status = 'disabled'
+        self.reply_review_elapsed_ms = 0.0
         self.output_contract = output_contract
         self.registry = registry
         # system_prompt 与既有的 system 同义，供 SubAgent 按角色定义注入系统提示。
@@ -351,6 +356,10 @@ class Agent:
         # Hook 注入的提醒排在 plan reminder 之后，取走即清空——它只对紧接着的
         # 那次请求有效，不入持久对话历史。
         parts.extend(system_reminder(text) for text in self.context_manager.runtime.take_reminders())
+        # The full policy remains in the stable prefix; keep a concise output
+        # requirement next to the current request as well. Tool catalogues and
+        # long histories must not make it disappear from the active context.
+        parts.append(reply_reminder())
         return "\n\n".join(parts)
 
     @staticmethod
@@ -360,6 +369,7 @@ class Agent:
 
     async def _stream_once(self, conv: Conversation, response: _Response, request: Request, *, format_retry: bool = True) -> AsyncIterator[Event]:
         record = self._trace.begin(request, self._trace_iteration)
+        review_tail = self.reply_review_provider is not None and request.output_contract is None
         first = set()
         # Tool args arrive as JSON fragments. Keep the latest preview per call so
         # the UI can show path/query/command while the model is still streaming,
@@ -378,9 +388,15 @@ class Agent:
                 if isinstance(event, TextDelta):
                     response.text += event.text
                     if request.output_contract is None:
-                        yield Event(text=event.text)
+                        # Keep a bounded tail until review; the main body still
+                        # streams. Rejected suffixes never flash in the UI.
+                        visible = max(0, len(response.text)-TAIL_CHARS) if review_tail else len(response.text)
+                        if visible > response.visible_chars:
+                            chunk = response.text[response.visible_chars:visible]
+                            response.visible_chars = visible
+                            yield Event(text=chunk)
                 elif isinstance(event, TextComplete):
-                    if request.output_contract is None:
+                    if request.output_contract is None and not review_tail:
                         yield Event(text_done=True)
                 elif isinstance(event, ThinkingDelta):
                     # 思考增量只用于实时展示：界面的"思考过程"区边收边渲染。
@@ -416,6 +432,11 @@ class Agent:
                     break
             if response.end is None:
                 raise LLMError("模型响应异常结束，工具未执行")
+            if review_tail and response.calls:
+                chunk = response.text[response.visible_chars:]
+                response.visible_chars = len(response.text)
+                yield Event(text=chunk)
+                yield Event(text_done=True)
             if request.output_contract is not None and not request.tools and response.calls:
                 # 无工具的 JSON 收尾轮不能把未校验、也未显示的文本写入历史。
                 response.calls.clear()
@@ -513,13 +534,41 @@ class Agent:
         engine = self.permission_engine
         if engine is None or tool_name not in FILE_TOOLS | {'browser'}:
             return frozenset()
-        target = arguments.get("path")
-        if not isinstance(target, str) or not target.strip() or engine.sandbox.contains(target):
-            return frozenset()
-        try:
-            return frozenset({str(engine.sandbox.resolve(target))})
-        except (OSError, ValueError, RuntimeError):
-            return frozenset()
+        targets = [arguments.get('path')]
+        if tool_name == 'review_ui':
+            targets.append(arguments.get('reference_path'))
+        grants = set()
+        for target in targets:
+            if not isinstance(target, str) or not target.strip() or engine.sandbox.contains(target):
+                continue
+            try:
+                grants.add(str(engine.sandbox.resolve(target)))
+            except (OSError, ValueError, RuntimeError):
+                continue
+        return frozenset(grants)
+
+    def _active_skill_block(self, *, frontend=False, exposed=()) -> str:
+        entries = []
+        if self.active_skills is not None:
+            entries = (self.active_skills.prompt_entries() if hasattr(self.active_skills, 'prompt_entries')
+                       else self.active_skills.snapshot())
+        # Include the design guide from the very first website request. Keep
+        # it turn-local so a later unrelated question does not inherit it.
+        if frontend and 'load_skill' in exposed:
+            loader = self.registry.get('load_skill')
+            reference = getattr(loader, 'task_reference', None)
+            if (callable(reference) and self.permission_engine.check('load_skill', {'name': 'frontend'}).allowed
+                    and not any((entry.get('name') if isinstance(entry, dict) else entry[0]) == 'frontend'
+                                for entry in entries)):
+                candidate = reference('frontend')
+                if candidate is not None:
+                    try:
+                        return render_active_skills_block([*entries, candidate])
+                    except ValueError:
+                        # Explicitly active skills take priority over an
+                        # optional task guide when the injection budget is full.
+                        pass
+        return render_active_skills_block(entries)
 
     async def _execute_one(self, call: ToolCallComplete, mode: PlanMode, conv: Conversation, approval_lock: asyncio.Lock | None = None, *, on_complete=None) -> Result:
         """PreToolUse → 权限判定与执行 → PostToolUse，工具级的两个 Hook 点都在这里。
@@ -822,6 +871,8 @@ class Agent:
             conv.replace_messages(history)
 
     async def run(self, conv: Conversation, mode: PlanMode = PlanMode.NORMAL) -> AsyncIterator[Event]:
+        self.reply_review_status = 'disabled'
+        self.reply_review_elapsed_ms = 0.0
         if self.permission_engine.mode == "plan":
             mode = PlanMode.PLAN
         unknown_rounds = 0
@@ -898,10 +949,6 @@ class Agent:
                 active_block = ''
                 budget_request = None
                 reuse_budget = False
-                if self.active_skills is not None:
-                    entries = (self.active_skills.prompt_entries() if hasattr(self.active_skills, 'prompt_entries')
-                               else self.active_skills.snapshot())
-                    active_block = render_active_skills_block(entries)
                 # One real user message per turn; tool continuations must not
                 # rerun user-message hooks or re-inject their opening context.
                 if iteration == 1:
@@ -917,9 +964,6 @@ class Agent:
                 reminder = self._build_reminder(mode, iteration)
                 if turn_contract is not None:
                     reminder += '\n' + turn_contract.reminder
-                ui_reminder = completion.ui.reminder()
-                if ui_reminder and mode is PlanMode.NORMAL:
-                    reminder += '\n' + system_reminder(ui_reminder)
                 if iteration > 1:
                     reminder += "\n\n" + system_reminder(
                         "这是同一用户请求的工具续接，不是新的用户消息。根据刚收到的工具结果推进，"
@@ -940,13 +984,30 @@ class Agent:
                     tool_defs = [d for d in tool_defs if d['name'] != 'ask_user']
                 tool_defs.sort(key=lambda definition: definition['name'])
                 exposed = {d['name'] for d in tool_defs}
+                if not final_round:
+                    completion.ui.set_visual_tools(exposed)
+                ui_reminder = completion.ui.reminder()
+                if ui_reminder and mode is PlanMode.NORMAL:
+                    reminder += '\n' + system_reminder(ui_reminder)
+                active_block = self._active_skill_block(frontend=completion.ui.active, exposed=exposed)
+                visual = completion.ui.visual_status()
+                self._trace.context['ui_workflow'] = {
+                    'active': completion.ui.active, 'game': completion.ui.game,
+                    'visual_channel': visual['channel'], 'screenshots': visual['total'],
+                    'pending_screenshots': visual['pending_count']}
                 if environment is None:
                     project_tools = bool(exposed & {'read', 'find', 'search', 'write', 'edit', 'run'})
                     project_tools = project_tools or any(name.startswith('mcp__') for name in exposed)
+                    # 轮次事实（档位、窗口）跟着 provider 走：按档位烘焙过的配置在
+                    # provider 构造期就算好了，这里只取标签，不重新推导。
+                    reasoning_label = str(getattr(self.provider, 'reasoning_label', '') or '')
+                    context_window = getattr(self.provider, 'context_window', '')
                     # Git can take seconds; keep probing off the shared loop.
                     environment = await asyncio.to_thread(
                         gather_environment, self.version, self.provider.model, self.cwd,
                         include_git=project_tools,
+                        reasoning_label=reasoning_label,
+                        context_window=context_window,
                     )
                 env_text = environment.render()
                 scoped_rules = self._project_rules.render()
@@ -1145,7 +1206,7 @@ class Agent:
                     return
                 if not active_response.calls:
                     missing_ui = completion.ui.assessment()['missing']
-                    if (missing_ui and not completion.ui.recovery_requested and turn_contract is None
+                    if (completion.ui.can_recover() and not completion.ui.recovery_requested and turn_contract is None
                             and mode is PlanMode.NORMAL and iteration < self.max_iterations):
                         # One bounded repair opportunity, not an endless judge
                         # loop. Drop the premature final text from UI/history.
@@ -1160,6 +1221,31 @@ class Agent:
                         response_saved = True
                         yield Event(commit=True)
                         continue
+                    if self.reply_review_provider is not None and turn_contract is None:
+                        review = await review_reply(self.reply_review_provider, request.messages, active_response.text,
+                                                    trace=self._trace, iteration=iteration)
+                        self.reply_review_status = review.status
+                        self.reply_review_elapsed_ms = review.elapsed_ms
+                        # The reviewer cannot retract already streamed text.
+                        if review.text.startswith(active_response.text[:active_response.visible_chars]):
+                            if review.text != active_response.text:
+                                active_response.text = review.text
+                                if active_response.end is not None:
+                                    active_response.end = replace(active_response.end, response_items=[])
+                        else:
+                            self.reply_review_status = 'invalid'
+                        if review.end is not None:
+                            # Account for the extra call without changing the
+                            # main conversation's context estimation anchor.
+                            yield Event(input_tokens=review.end.input_tokens, output_tokens=review.end.output_tokens,
+                                        cache_read=review.end.cache_read,
+                                        cache_write=review.end.cache_write or review.end.cache_creation)
+                        if self.reply_review_status in {'unavailable', 'invalid'}:
+                            yield Event(notice='本次回复的语气检查未完成，已保留原文。', notice_kind='reply_review')
+                        chunk = active_response.text[active_response.visible_chars:]
+                        active_response.visible_chars = len(active_response.text)
+                        yield Event(text=chunk)
+                        yield Event(text_done=True)
                     if missing_ui and turn_contract is None:
                         suffix = '\n\n尚未完成验收：' + '；'.join(missing_ui) + '。'
                         active_response.text += suffix
@@ -1265,6 +1351,8 @@ class Agent:
                 # 交给模型，产出才算落地；直接返回等于把这一轮的输出静默丢掉。
         except asyncio.CancelledError:
             outcome = 'interrupted'
+            if active_response is not None and not response_saved and turn_contract is None:
+                yield Event(text=active_response.text[active_response.visible_chars:])
             self._repair_cancelled_history(conv, active_response, response_saved, pending_calls, completed_results)
             yield Event(text=CANCELLED_NOTICE, done=True, outcome=outcome, stop_reason="cancelled")
         except GeneratorExit:
@@ -1274,6 +1362,8 @@ class Agent:
         except Exception as exc:
             self._trace.write('error', error_type=type(exc).__name__)
             failed_response = active_response
+            if failed_response is not None and not response_saved and turn_contract is None:
+                yield Event(text=failed_response.text[failed_response.visible_chars:])
             if failed_response is not None and turn_contract is not None and not failed_response.calls:
                 # Contract output is withheld from the UI until validation;
                 # never promote rejected JSON into an assistant answer.

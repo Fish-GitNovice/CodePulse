@@ -110,4 +110,4 @@ class ThinkingLabel(QLabel):
                 progress = min(1., max(0., (now-self._fade_started)/self.FADE_SECONDS))
                 painter.setOpacity((1.-progress)**2)
             painter.setPen(pen)
-            painter.drawText(QRectF(self.rect()), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+            typography.draw_text_centred(painter, QRectF(self.rect()), text)

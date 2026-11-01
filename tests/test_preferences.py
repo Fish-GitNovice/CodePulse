@@ -9,6 +9,18 @@ def test_automation_default_upgrade_preserves_subsequent_opt_out_and_custom_list
     assert preferences_from_mapping({'enabled_tools': ['read']}, 1).enabled_tools == ('read',)
 
 
+def test_ui_review_migration_is_once_only_and_keeps_restricted_lists(tmp_path):
+    from codepulse.preferences import preferences_from_mapping
+    old = [name for name in Preferences.enabled_tools if name != 'review_ui']
+    upgraded = preferences_from_mapping({'enabled_tools': old}, 1)
+    assert 'review_ui' in upgraded.enabled_tools
+    assert 'review_ui' not in preferences_from_mapping({'enabled_tools': old, 'ui_tools_version': 1}, 1).enabled_tools
+    assert preferences_from_mapping({'enabled_tools': ['read', 'run']}, 1).enabled_tools == ('read', 'run')
+    path = tmp_path / 'preferences.yaml'
+    save_preferences(path, upgraded)
+    assert 'review_ui' in load_preferences(path, 1).enabled_tools
+
+
 def test_legacy_runtime_values_are_ignored_and_not_written_back(tmp_path):
     import yaml
     from codepulse.runtime_policy import MAX_AGENT_ITERATIONS
@@ -71,6 +83,21 @@ def test_desktop_document_tools_migration_persists_and_respects_later_optout(tmp
     settings.setValue(key('enabled_tools'), old)
     loaded = desktop_panels._apply_stored_preferences(Preferences(), settings, 1)
     assert not added & set(loaded.enabled_tools)
+
+
+def test_desktop_ui_review_migrates_existing_profile_and_preserves_later_optout(tmp_path):
+    from PySide6.QtCore import QSettings
+    from codepulse import desktop_panels
+    settings = QSettings(str(tmp_path / 'ui-review.ini'), QSettings.Format.IniFormat)
+    old = [name for name in Preferences.enabled_tools if name != 'review_ui']
+    key = desktop_panels._preference_key
+    settings.setValue(key('enabled_tools'), old)
+    migrated = desktop_panels._apply_stored_preferences(Preferences(), settings, 1)
+    assert 'review_ui' in migrated.enabled_tools
+    assert int(settings.value(key('ui_tools_version'))) == 1
+    settings.setValue(key('enabled_tools'), old)
+    loaded = desktop_panels._apply_stored_preferences(Preferences(), settings, 1)
+    assert 'review_ui' not in loaded.enabled_tools
 
 
 def test_preferences_fall_back_for_invalid_provider_index(tmp_path):

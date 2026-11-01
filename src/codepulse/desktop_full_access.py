@@ -86,7 +86,7 @@ class FullAccessDialog(GlassDialog):
         theme.style_widget(self.acknowledgement,
             "QCheckBox { color:@ink; font-size:14px; font-weight:400; spacing:8px; background:transparent; }"
             "QCheckBox::indicator { width:16px; height:16px; background:@sheet; border:1px solid @border_strong; border-radius:4px; }"
-            "QCheckBox::indicator:checked { background:@accent; border-color:@accent;"
+            "QCheckBox::indicator:checked { background:@checked; border-color:@checked;"
             f' image:url("{(ASSETS_DIR / "field-check.svg").as_posix()}"); }}')
         body.addWidget(self.acknowledgement)
         actions = QHBoxLayout()

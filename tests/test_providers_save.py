@@ -236,3 +236,22 @@ def test_user_config_path_default_is_home(monkeypatch, tmp_path):
     monkeypatch.delenv("CODEPULSE_HOME", raising=False)
     monkeypatch.setattr("pathlib.Path.home", staticmethod(lambda: tmp_path))
     assert user_config_path() == tmp_path / ".codepulse" / "config.yaml"
+
+
+# ── 模型显示名（model_label）────────────────────────────────
+
+def test_mapping_omits_an_unset_model_label():
+    """没改过显示名的模型不落盘：推断出来的名字不是用户的选择。"""
+    cfg = ProviderConfig(name="deepseek", protocol="openai-compat", api_key="k",
+                         model="deepseek-flash", provider="deepseek")
+    assert "model_label" not in provider_mapping(cfg)
+
+
+def test_model_label_survives_a_round_trip(tmp_path):
+    """用户改过的显示名要能原样读回来，否则下次打开又被推断值盖掉。"""
+    cfg = ProviderConfig(name="deepseek", protocol="openai-compat", api_key="k",
+                         model="deepseek-flash", provider="deepseek",
+                         model_label="主力快模型")
+    path = save_providers(tmp_path, [cfg])
+    reloaded = load(path).providers[0]
+    assert reloaded.model_label == "主力快模型"

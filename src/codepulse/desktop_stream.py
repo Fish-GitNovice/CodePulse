@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import base64
+import time
 from dataclasses import replace
 from uuid import uuid4
 
@@ -393,8 +394,7 @@ class StreamRenderer(QObject):
         return getattr(self.row, 'stream_animation', True)
 
     def pending(self):
-        return any(b.kind in {'text', 'thinking'} and len(self.rendered.get(b.id, b).buf if b.id in self.rendered else '') < len(b.buf)
-                   for b in self.state.blocks)
+        return any(self.rendered.get(b.id) != b for b in self.state.blocks)
 
     def apply(self, event):
         state = reduce(self.state, event)
@@ -566,8 +566,13 @@ class StreamRenderer(QObject):
         if not dirty and presentation == self.presented and (self.state.phase not in {'cancelled', 'error'} or self.marker):
             return
         self.flushes += 1
-        with row._stream_frame(), row._defer_document_work():
-            for block, previous in dirty:
+        deadline = time.monotonic() + .006 if animate else None
+        with row._stream_frame(), row._render_batch():
+            for index, (block, previous) in enumerate(dirty):
+                # One large tool batch must not hold up clicks until every row
+                # is built. Explicit final/history flushes still drain it all.
+                if index and deadline is not None and time.monotonic() >= deadline:
+                    break
                 if block.id in hidden:
                     self.rendered[block.id] = block
                     continue

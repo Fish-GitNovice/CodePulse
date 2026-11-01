@@ -237,6 +237,8 @@ class TerminalView(RevealScrollAreaMixin, QPlainTextEdit):
 
     def contextMenuEvent(self, event):
         menu = QMenu(self)
+        from .desktop_popup import MENU_FONT_STYLE
+        theme.style_widget(menu, MENU_FONT_STYLE)
         copy = menu.addAction('复制', self.copy)
         copy.setEnabled(self.textCursor().hasSelection())
         menu.addAction('粘贴', self.terminal.paste)

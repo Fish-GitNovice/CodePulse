@@ -64,7 +64,13 @@ def test_local_queries_review_persistence_and_clear_recovery(monkeypatch, tmp_pa
             # Both help surfaces read the active registry.
             app.push_screen(HelpScreen(app.cmd_registry))
             await pilot.pause()
-            assert "review" in app.export_screenshot()
+            # 这里断言的是"帮助屏列出了注册表里的命令"。两点要注意：
+            # 一是必须等到帮助内容真的排完版（单个 pause() 会在渲染前返回，
+            # 截到的还是上一屏），所以走 settle 的条件轮询；
+            # 二是要挑注册表里的命令——`review` 不注册（由内置 review Skill 以
+            # fork 模式接管，见 command/builtins.py 的同名注释），它在帮助文本里
+            # 出现是因为 Skill 那一段，属于另一件事。
+            assert await settle(pilot, lambda: "worktree" in app.export_screenshot())
             await pilot.press("escape")
             # /review 是 fork 型 Skill：子 Agent 在隔离上下文里收到 SOP，
             # 主对话只回流一条 assistant 结果消息。

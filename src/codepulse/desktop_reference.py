@@ -40,3 +40,5 @@ class ReferenceChrome:
         count = len(w.file_workspace.paths)
         w.file_workspace.toggle_button.setAccessibleDescription(f'右侧栏，已打开 {count} 个文件')
         w.file_workspace.toggle_button.setEnabled(not (settings or automation))
+        # 面板打开时顶栏那枚开关让位给面板自己的标题栏按钮。
+        w.file_workspace.sync_toggle_visibility()

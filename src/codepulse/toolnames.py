@@ -27,7 +27,7 @@ LEGACY_TOOL_NAMES: dict[str, str] = {
 # 权限注册共用同一份名单，避免两处各写一份后悄悄漂移。
 BUILTIN_TOOL_NAMES = frozenset({
     "start_preview",
-    "read_document_image", "validate_file",
+    "read_document_image", "validate_file", "review_ui",
     "read", "read_image", "generate_image", "generate_video", "write", "edit", "run", "find", "search", "load_skill", "install_skill",
     "deliver",
     "verify_task", "task_executions", "continue_task",

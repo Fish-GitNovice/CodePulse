@@ -62,3 +62,25 @@ extend-exclude = [".venv", "build", "dist", ".codepulse"]
 # 未使用导入（F401）与测试里对 fixture 的重复导入（F811）在现有代码里既有待
 # 清理项也有刻意保留项，暂不作为门禁，避免一次改上百处带来回归风险。
 select = ["E9", "F63", "F7", "F82"]
+
+[tool.mypy]
+python_version = "3.12"
+# 类型门禁只覆盖四个核心包：请求流水线（agent / tool / permission / compact）。
+# 桌面端不进来——Qt 的属性和信号在运行时拼装，strict 只会产出噪音；TUI / llm /
+# stream / session 尚未标注，等它们也纳入时再逐包加进来。
+files = [
+    "src/codepulse/agent",
+    "src/codepulse/tool",
+    "src/codepulse/permission",
+    "src/codepulse/compact",
+]
+strict = true
+show_error_codes = true
+# strict 会连带打开 disallow_untyped_calls。四个包之外的上游（llm / stream /
+# session / prompt）还没有标注，跨过这些边界调用未标注函数不是这四个包的问题：
+# 一条条 ignore 只会把真实错误埋掉，所以只关这一项，其余 strict 规则照旧。
+disallow_untyped_calls = false
+# 第三方库（mcp、PySide6 之外的一些包）没有随包 stubs；缺 stubs 不该让门禁红。
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true

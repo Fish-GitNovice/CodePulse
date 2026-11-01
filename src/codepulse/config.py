@@ -27,6 +27,7 @@ from .provider_catalog import (
     resolve_model,
     resolve_provider,
 )
+from .reasoning import REASONING_LEVELS
 
 
 class ConfigError(Exception):
@@ -79,8 +80,18 @@ class ProviderConfig:
     # Optional UI grouping; each model still has an independent runtime config.
     connection_id: str = ""
     display_name: str = ""
+    # 单个模型的显示名（模型目录里「模型 ID + 显示名称」的第二栏）。
+    # 空串表示按模型 ID 推断（见 provider_catalog.model_title），用户改过才落盘。
+    model_label: str = ""
     # Explicit opt-in for endpoints supporting constrained function arguments.
     strict_tools: bool = False
+    # 地址原样使用：不做 /chat/completions 归一化。
+    # 给"自建了非 OpenAI 路径"的端点用（例如自己在网关里挂了 /messages）。
+    # 归一化本身在保存表单时做，这个标记的唯一作用是**别动我填的地址**。
+    use_custom_protocol: bool = False
+    # 用户显式声明的推理档位（low / high / max）；空元组表示按模型自动识别。
+    # 自建网关上的私有型号名（`acme-think-v2`）无法从名字推断，这是唯一的声明口。
+    reasoning_efforts: tuple[str, ...] = ()
     # Legacy metadata, retained only to migrate the previous image default.
     # All configured models now belong to one catalogue, with no usage opt-in.
     purpose: Literal["chat", "image"] = "chat"
@@ -256,6 +267,29 @@ def _string_map(item: dict, key: str, index: int) -> dict[str, str]:
     return {k: _expand_env_refs(v, f"providers[{index}].{key}.{k}") for k, v in raw.items()}
 
 
+def _reasoning_efforts(raw: object, index: int) -> tuple[str, ...]:
+    """解析用户声明的推理档位；空列表/未写都表示"按模型自动识别"。
+
+    只收 `REASONING_LEVELS` 里的名字：写个 `medium` 上去，请求侧根本不知道
+    该把它翻成哪个 API 值，静默忽略只会让人以为声明生效了。
+    """
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)):
+        raise ConfigError(f"providers[{index}].reasoning_efforts 必须是档位名列表")
+    levels: list[str] = []
+    for value in raw:
+        name = str(value).strip().lower()
+        if name not in REASONING_LEVELS:
+            raise ConfigError(
+                f"providers[{index}].reasoning_efforts 含未知档位 {value!r}；"
+                f"可用：{', '.join(REASONING_LEVELS)}"
+            )
+        if name not in levels:
+            levels.append(name)
+    return tuple(level for level in REASONING_LEVELS if level in levels)
+
+
 def _params_map(item: dict, index: int) -> dict[str, Any]:
     """附加请求体参数：不做 ${ENV} 展开（它们是模型参数，不是密钥），原样透传。"""
     raw = item.get("params")
@@ -321,9 +355,21 @@ def upsert_mcp_server(root: str | Path, name: str, definition: dict[str, Any]) -
     _atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
 
 
-def remove_mcp_server(root: str | Path, name: str) -> bool:
-    """从项目级 .codepulse.yaml 移除一个 server；返回是否真的移除了。"""
-    path = Path(root) / ".codepulse.yaml"
+def remove_mcp_server(root: str | Path, name: str, *, user_config: str | Path | None = None,
+                      layer: str = "project") -> bool:
+    """从指定层的 MCP 配置移除一个 server；返回是否真的移除了。
+
+    layer="project"（默认）写项目级 ``<root>/.codepulse.yaml``，保持与
+    /mcp remove 一致的历史语义；layer="user" 写用户级 config.yaml，
+    供设置页移除全局服务器。两层同名时项目级覆盖用户级，设置页按
+    各自条目的来源决定调用哪一层。
+    """
+    if layer == "project":
+        path = Path(root) / ".codepulse.yaml"
+    elif layer == "user":
+        path = user_config_path(user_config)
+    else:
+        raise ValueError("layer 必须是 project 或 user")
     if not path.exists():
         return False
     try:
@@ -429,6 +475,8 @@ def provider_mapping(cfg: ProviderConfig) -> dict[str, Any]:
         data["connection_id"] = cfg.connection_id
     if cfg.display_name:
         data["display_name"] = cfg.display_name
+    if cfg.model_label:
+        data["model_label"] = cfg.model_label
     if cfg.summary_model:
         data["summary_model"] = cfg.summary_model
     if cfg.thinking is not None:
@@ -455,6 +503,10 @@ def provider_mapping(cfg: ProviderConfig) -> dict[str, Any]:
         data["params"] = dict(cfg.params)
     if cfg.strict_tools:
         data["strict_tools"] = True
+    if cfg.use_custom_protocol:
+        data["use_custom_protocol"] = True
+    if cfg.reasoning_efforts:
+        data["reasoning_efforts"] = list(cfg.reasoning_efforts)
     return data
 
 
@@ -677,7 +729,7 @@ def _config_from_mapping(data) -> Config:
         purpose = item.get("purpose", "chat")
         if not isinstance(purpose, str) or purpose not in {"chat", "image"}:
             raise ConfigError(f"providers[{i}].purpose 必须是 chat 或 image")
-        for field_name in ('connection_id', 'display_name'):
+        for field_name in ('connection_id', 'display_name', 'model_label'):
             if item.get(field_name) is not None and not isinstance(item[field_name], str):
                 raise ConfigError(f"providers[{i}].{field_name} 必须是文字")
 
@@ -816,6 +868,10 @@ def _config_from_mapping(data) -> Config:
         strict_tools = item.get("strict_tools", False)
         if not isinstance(strict_tools, bool):
             raise ConfigError(f"providers[{i}].strict_tools 必须是 true 或 false")
+        use_custom_protocol = item.get("use_custom_protocol", False)
+        if not isinstance(use_custom_protocol, bool):
+            raise ConfigError(f"providers[{i}].use_custom_protocol 必须是 true 或 false")
+        reasoning_efforts = _reasoning_efforts(item.get("reasoning_efforts"), i)
         providers.append(
             ProviderConfig(
                 name=str(raw_name),
@@ -837,8 +893,11 @@ def _config_from_mapping(data) -> Config:
                 capabilities_explicit=raw_capabilities is not None,
                 connection_id=str(item.get("connection_id", "") or "").strip(),
                 display_name=str(item.get("display_name", "") or "").strip(),
+                model_label=str(item.get("model_label", "") or "").strip(),
                 summary_model=str(item.get("summary_model", "") or "").strip(),
                 strict_tools=strict_tools,
+                use_custom_protocol=use_custom_protocol,
+                reasoning_efforts=reasoning_efforts,
                 purpose=purpose,
             )
         )
@@ -908,6 +967,20 @@ def project_mcp_server_names(root: str | Path) -> set[str]:
     区分自带配置（项目分发）与用户自己配置的服务器。
     """
     return set(_read_mcp_layer(Path(root).resolve() / ".codepulse.yaml"))
+
+
+def mcp_server_names(root: str | Path, *, user_config: str | Path | None = None) -> set[str]:
+    """合并前两层后的 MCP 服务器名集合（项目级覆盖用户级，不做条目校验）。
+
+    只读两份 YAML 的键名，比 load_mcp_servers 便宜得多：供设置页搜索
+    关键字这类"需要知道有哪些名字、但不需要展开配置"的轻量用途。
+    """
+    project_root = Path(root).resolve()
+    names: set[str] = set()
+    for layer in (_read_mcp_layer(user_config_path(user_config)),
+                  _read_mcp_layer(project_root / ".codepulse.yaml")):
+        names.update(str(name) for name in layer)
+    return names
 
 
 def load_mcp_servers(root: str | Path, *, user_config: str | Path | None = None) -> list[MCPServerConfig]:

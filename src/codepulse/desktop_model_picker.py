@@ -5,13 +5,15 @@ from PySide6.QtWidgets import (QAbstractItemView, QListView, QPushButton, QScrol
                                QStyledItemDelegate, QStyle, QVBoxLayout, QWidget)
 
 from . import desktop_theme as theme
+from .desktop_model_icons import model_icon_name
 from .desktop_typography import ui_px, set_ui_height
 from .desktop_popup import POPUP_MARGIN, POPUP_ROW_HEIGHT
-from .desktop_ui import draw_chevron, elide, ui_font
+from .desktop_ui import draw_chevron, draw_text_centred, elide, ui_font
 from .glass.controls import (
     FLAT_SELECTOR_ARROW, FLAT_SELECTOR_PAD, FLAT_SELECTOR_SLACK,
     GlassPopup, GlassSelector,
 )
+from .glass.surface import permission_icon
 
 
 class ModelReasoningSelector(GlassSelector):
@@ -39,10 +41,15 @@ class ModelReasoningSelector(GlassSelector):
 
     def refresh_summary(self, *_args):
         self.setAccessibleName(f"模型：{self.text()}，推理等级：{self.level_text() or 'Not supported'}")
+        self._update_selection_tip()
         self.updateGeometry()
         self.update()
 
-    def sizeHint(self):
+    def _selection_summary(self):
+        level = self.level_text()
+        return f"{self.text()} · {level}" if level else self.text()
+
+    def expanded_size_hint(self):
         metrics = QFontMetrics(ui_font(14, 500))
         suffix = metrics.horizontalAdvance(self.level_text()) + 6 if self.level_text() else 0
         return QSize(min(360, max(85, metrics.horizontalAdvance(self.text()) + suffix
@@ -57,6 +64,12 @@ class ModelReasoningSelector(GlassSelector):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("hover"))
                 painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 15, 15)
+            if self.compact:
+                painter.drawPixmap((self.width() - 18) // 2, (self.height() - 18) // 2,
+                                   permission_icon(model_icon_name(self.text()),
+                                                   theme.token("ink_soft" if self.isEnabled() else "faint"),
+                                                   18, dpr=self.devicePixelRatioF()))
+                return
             font = ui_font(14, 500)
             painter.setFont(font)
             metrics = QFontMetrics(font)
@@ -73,13 +86,11 @@ class ModelReasoningSelector(GlassSelector):
             model = elide(self.text(), font, model_width)
             left = FLAT_SELECTOR_PAD
             painter.setPen(theme.token_color("ink_soft" if self.isEnabled() else "faint"))
-            painter.drawText(QRectF(left, 0, model_width, self.height()),
-                             Qt.AlignmentFlag.AlignVCenter, model)
+            draw_text_centred(painter, QRectF(left, 0, model_width, self.height()), model)
             if suffix:
                 suffix_left = left + metrics.horizontalAdvance(model) + 6
                 painter.setPen(theme.token_color("faint"))
-                painter.drawText(QRectF(suffix_left, 0, suffix_width + 1, self.height()),
-                                 Qt.AlignmentFlag.AlignVCenter, suffix)
+                draw_text_centred(painter, QRectF(suffix_left, 0, suffix_width + 1, self.height()), suffix)
             draw_chevron(painter, QPointF(self.width() - FLAT_SELECTOR_PAD - 5, self.height()/2),
                          size=3.2, color=theme.token_color("faint"), direction="down",
                          angle=self.arrowAngle)
@@ -129,12 +140,12 @@ class ModelSettingsRow(QPushButton):
             font = ui_font(14, 400)
             painter.setFont(font)
             painter.setPen(theme.token_color("ink" if self.isEnabled() else "faint"))
-            painter.drawText(QRectF(12, 0, ui_px(83), self.height()), Qt.AlignmentFlag.AlignVCenter, self.text())
+            draw_text_centred(painter, QRectF(12, 0, ui_px(83), self.height()), self.text())
             painter.setPen(theme.token_color("muted" if self.isEnabled() else "faint"))
             value_width = max(1, self.width()-ui_px(122))
-            painter.drawText(QRectF(ui_px(96), 0, value_width, self.height()),
-                             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
-                             elide(self.value, font, value_width))
+            draw_text_centred(painter, QRectF(ui_px(96), 0, value_width, self.height()),
+                              elide(self.value, font, value_width),
+                              Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
             draw_chevron(painter, QPointF(self.width()-13, self.height()/2), size=3,
                          color=theme.token_color("muted"), direction="right")
 
@@ -248,9 +259,8 @@ class CompactModelChoiceRow(QPushButton):
             font = self.label_font
             painter.setFont(font)
             painter.setPen(theme.token_color("ink"))
-            painter.drawText(QRectF(10, 0, self.width()-42, self.height()),
-                             Qt.AlignmentFlag.AlignVCenter,
-                             elide(self.text(), font, self.width()-42))
+            draw_text_centred(painter, QRectF(10, 0, self.width()-42, self.height()),
+                              elide(self.text(), font, self.width()-42))
             if self.checked:
                 pen = QPen(theme.token_color("ink_soft"), 1.4)
                 pen.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -290,8 +300,8 @@ class _ModelChoiceDelegate(QStyledItemDelegate):
         font = self.fonts[checked]
         painter.setFont(font)
         painter.setPen(theme.token_color('ink'))
-        painter.drawText(rect.adjusted(10, 0, -32, 0), Qt.AlignmentFlag.AlignVCenter,
-                         elide(str(index.data() or ''), font, max(1, int(rect.width())-42)))
+        draw_text_centred(painter, rect.adjusted(10, 0, -32, 0),
+                          elide(str(index.data() or ''), font, max(1, int(rect.width())-42)))
         if checked:
             pen = QPen(theme.token_color('ink_soft'), 1.4)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)

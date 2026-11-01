@@ -31,6 +31,16 @@ class LoadSkillTool:
         self.active = active
         self.registry = registry
 
+    def task_reference(self, name: str) -> dict[str, str] | None:
+        """Read a catalog snapshot for this turn without activating tools/state."""
+        skill = self.catalog.get(name)
+        if skill is None or skill.meta.is_fork() or skill.tool_specs:
+            return None
+        # Use the snapshot admitted by the catalog's trust gate. Automatic
+        # context must not hot-read a project file changed since that decision.
+        return {'name': skill.meta.name, 'body': skill.prompt_body.replace('$ARGUMENTS', ''),
+                'source': str(skill.source), 'path': str(Path(skill.source_dir) / 'SKILL.md')}
+
     async def execute(self, args: str | dict[str, Any]) -> Result:
         try:
             if isinstance(args, str):

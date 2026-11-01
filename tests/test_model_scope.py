@@ -308,8 +308,12 @@ def test_global_scope_survives_a_context_reload(client, tmp_path):
     assert [item.model for item in client.providers] == ["global-one", "global-two", "global-three"]
 
 
-def test_settings_scope_switch_reloads_the_catalogue(client, tmp_path):
-    """设置页那行下拉是入口，切完必须立刻换清单和配置路径。"""
+def test_settings_do_not_offer_a_scope_switch(client, tmp_path):
+    """「模型清单」范围不再出现在设置里：那是"配置从哪来"的实现细节。
+
+    范围本身仍然生效（由 `set_model_scope` 与全局配置决定），但用户不该在
+    设置页把它当成一个偏好开关。
+    """
     from PySide6.QtWidgets import QComboBox, QListWidget
 
     shared = tmp_path / "global.yaml"
@@ -318,12 +322,11 @@ def test_settings_scope_switch_reloads_the_catalogue(client, tmp_path):
 
     client._open_settings_now()
     client._settings_dialog.findChild(QListWidget, "settingsCategories").setCurrentRow(1)
-    combo = client._settings_dialog.findChild(QComboBox, "settingsModelScope")
-    assert combo is not None and combo.currentData() == model_scope.WORKSPACE
+    assert client._settings_dialog.findChild(QComboBox, "settingsModelScope") is None
 
-    combo.setCurrentIndex(combo.findData(model_scope.GLOBAL))
+    # 范围切换仍然会换掉清单与配置路径（入口在设置之外）。
+    client.set_model_scope(model_scope.GLOBAL)
     settle(client)
-
     assert client.provider_menu.count() == 3
     page = client._settings_builder._models_page
     assert page.config_path() == shared

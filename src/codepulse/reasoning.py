@@ -327,6 +327,11 @@ def reasoning_options(config):
     protocol = getattr(config, "protocol", "")
     if protocol not in {"openai", "openai-compat", "anthropic"}:
         return ()
+    declared = tuple(getattr(config, "reasoning_efforts", ()) or ())
+    if declared:
+        # 用户显式声明优先：自建网关的私有型号名推断不出来，这是唯一的声明口。
+        # 档位名原样当 API 值发（三家协议都认 low/medium/high 这一套）。
+        return tuple((level, level) for level in REASONING_LEVELS if level in declared)
     if budget_dialect(config):
         # 预算方言：档位落成 thinking_budget，API 值只是 UI 档位的占位（见
         # with_reasoning_level），因此三档全开。
@@ -387,6 +392,19 @@ def effective_reasoning_level(config, requested=""):
     if _deepseek_toggle(config) and effective_thinking(config):
         return "high"  # DeepSeek V4's documented default.
     return ""
+
+
+def reasoning_label(config) -> str:
+    """环境块用的档位标签；思考关闭或档位未声明时返回空串。
+
+    只组合 ``effective_thinking`` 与 ``effective_reasoning_level``：档位与 API
+    effort 的映射已经在那两个函数里处理完，这里不引入新判断。空串的含义是
+    "这次请求没有可声明的档位"，调用侧据此整行省略，而不是让模型去猜。
+    """
+    if effective_thinking(config) is False:
+        return ""
+    level = effective_reasoning_level(config)
+    return reasoning_title(config, level) if level else ""
 
 
 def continuation_config(config):

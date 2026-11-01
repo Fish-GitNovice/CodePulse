@@ -177,10 +177,10 @@ def test_dropdown_permission_and_workspace_popups_use_current_fonts_and_space(wi
         popup = ComboPopup(combo)
         popup.show()
         qapp.processEvents()
-        for label in (popup._summary, popup._keys):
-            assert label.font().pixelSize() == typography.ui_px(12)
-            assert label.height() == typography.ui_px(24)
-            assert label.height() >= label.fontMetrics().height()
+        label = popup._summary
+        assert label.font().pixelSize() == typography.ui_px(12)
+        assert label.height() == typography.ui_px(24)
+        assert label.height() >= label.fontMetrics().height()
         popup.close()
         combo.deleteLater()
 

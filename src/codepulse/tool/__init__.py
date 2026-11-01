@@ -18,6 +18,7 @@ from .ctx import cwd_from_ctx, resolve_path, with_cwd
 from .deliver import Deliver
 from .files import EditFile, ReadFile, WriteFile
 from .images import ReadImage
+from .ui_review import ReviewUI
 from .documents import ReadDocumentImage, ValidateFile
 from .generate_image import GenerateImage
 from .generate_video import GenerateVideo
@@ -172,7 +173,7 @@ def new_default_registry(cwd: Path | str | None = None, sandbox: PathSandbox | N
     """
     root = Path(cwd or Path.cwd()).resolve()
     registry = Registry(root, sandbox)
-    for cls in (ReadFile, ReadImage, ReadDocumentImage, ValidateFile, WriteFile, EditFile):
+    for cls in (ReadFile, ReadImage, ReviewUI, ReadDocumentImage, ValidateFile, WriteFile, EditFile):
         registry.register(cls(root, sandbox=registry.sandbox))
     registry.register(Deliver(root, sandbox=registry.sandbox))
     registry.register(StartPreview(root, sandbox=registry.sandbox))

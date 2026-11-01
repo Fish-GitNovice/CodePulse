@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 
 from . import desktop_theme as theme
 from . import desktop_typography as typography
-from .desktop_typography import text_font
+from .desktop_typography import set_ui_height, text_font
 from .desktop_popup import PopupToggle, popup_open
 from .desktop_tooltip import anchored_position
 from .desktop_diff import ADDED_COLOR, REMOVED_COLOR, DiffStatsLabel
@@ -40,10 +40,15 @@ from .desktop_workspace_data import (
     WorkspaceJob, file_stamp, read_preview, search_files, session_changes,
 )
 
-WORKSPACE_MIN_WIDTH = 400
+WORKSPACE_MIN_WIDTH = 360
 WORKSPACE_DEFAULT_WIDTH = 720
-CHAT_MIN_WIDTH = 450
+CHAT_MIN_WIDTH = 390
 WORKSPACE_SNAP_DISTANCE = 24
+# 会话列缩到最窄之后，还要再向左拖这么远才允许收起（全屏展开工作台）。
+# 只按下限位置判断（"比下限窄就收"）时，窄窗口里的会话列本来就和下限只差
+# 十几像素——用户刚抓住分隔条、还没看到任何宽度变化，整列就没了（录屏反馈：
+# "界面稍微动一下就被关掉"）。收起必须是明确的多余拖动，而不是位置巧合。
+WORKSPACE_COLLAPSE_PULL = 120
 WORKSPACE_RESIZE_GRIP = 8
 
 ICONS = {
@@ -142,20 +147,24 @@ class WorkspaceEdge(QWidget):
         super().__init__(parent)
         self.setFixedWidth(WORKSPACE_RESIZE_GRIP)
         self.setCursor(Qt.CursorShape.SplitHCursor)
-        self.setToolTip('拖动调整工作台宽度')
+        self.setToolTip('拖动调整工作台宽度；会话列缩到最窄后再向左拖一段距离才收起')
         self._drag_x = None
         self._drag_left = 0
         self._drag_offset = 0
         self._awaiting_rejoin = False
+        # 会话列第一次被拖到下限时，指针的横坐标：收起距离从这里开始量。
+        self._collapse_origin = None
 
     def mousePressEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton:
             return super().mousePressEvent(event)
         splitter = self.parentWidget().host.workspace_splitter
+        splitter.cancel_resize()
         self._drag_x = event.globalPosition().x()
         self._drag_left = splitter.sizes()[0]
         self._drag_offset = self._drag_x - self.mapToGlobal(self.rect().topLeft()).x()
         self._awaiting_rejoin = False
+        self._collapse_origin = None
         # The splitter handle disappears when the conversation is hidden.
         # Keep the grab on this edge, which stays visible during the snap.
         self.grabMouse()
@@ -177,6 +186,7 @@ class WorkspaceEdge(QWidget):
             # Restore at the split limit, then wait for the held pointer to
             # catch up to the restored edge before shrinking the panel again.
             splitter.remember_width(splitter.maximum_workspace_width())
+            splitter.cancel_resize()
             workspace.toggle_expanded()
             self._drag_left = splitter.sizes()[0]
             self._drag_x = self.mapToGlobal(self.rect().topLeft()).x() + self._drag_offset
@@ -187,27 +197,62 @@ class WorkspaceEdge(QWidget):
                 return
             self._awaiting_rejoin = False
         left = round(self._drag_left + x - self._drag_x)
-        minimum = splitter.getRange(1)[0]
-        if left <= minimum - WORKSPACE_SNAP_DISTANCE:
-            splitter.remember_width(splitter.maximum_workspace_width())
-            workspace.toggle_expanded()
-            # A separate reverse threshold prevents boundary jitter and
-            # keeps subsequent dragging relative to this snap position.
-            self._drag_x = x
+        floor = self._column_floor(splitter)
+        # 先照常请求宽度：splitter 内部会把它夹到可用范围，会话列因此总能
+        # 缩到下限（这一步也是"拖动时有实时宽度反馈"的来源）。
+        splitter.request_resize(left)
+        if left > floor:
+            # 还在能正常调宽的区间：每次回到这里都作废之前累计的收起距离，
+            # 这样"拖过去又拖回来"不会攒出一次意外的收起。
+            self._collapse_origin = None
         else:
-            splitter.moveSplitter(left, 1)
+            # 会话列已经缩到下限，再往左只是指针在空转。收起判据是这个
+            # 空转的距离（WORKSPACE_COLLAPSE_PULL），不是当前位置离下限多近：
+            # 窄窗口里会话列一开始就在下限附近，用位置比较等于一碰就关。
+            if self._collapse_origin is None:
+                # 会话列触到下限时指针所在的位置。按几何位置算，而不是"第一次
+                # 越界事件里的坐标"：快速一甩常常只有一个移动事件，用事件坐标
+                # 会把已经拖过的那一段丢掉，让人以为要拖第二次才生效。
+                # 起点不早于按下的位置：会话列本来就在下限以下时（窄窗口），
+                # 收起距离必须从按下那一刻开始量。
+                reached_floor = self._drag_x + (floor - self._drag_left)
+                self._collapse_origin = min(reached_floor, self._drag_x)
+            if self._collapse_origin - x >= WORKSPACE_COLLAPSE_PULL:
+                splitter.cancel_resize()
+                splitter.remember_width(splitter.maximum_workspace_width())
+                workspace.toggle_expanded()
+                # A separate reverse threshold prevents boundary jitter and
+                # keeps subsequent dragging relative to this snap position.
+                self._drag_x = x
+                self._collapse_origin = None
         event.accept()
+
+    def _column_floor(self, splitter):
+        """会话列能缩到的最窄宽度：工作台吃满剩余宽度时的会话侧宽度。
+
+        取布局下限（`getRange`）与「工作台最大宽度」推出的可用宽度中较大的
+        一个——两种约束哪个先卡住，会话列就停在哪里。
+        """
+        available = max(1, splitter.width() - splitter.handleWidth())
+        return max(splitter.getRange(1)[0], available - splitter.maximum_workspace_width())
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self._drag_x is not None:
-            self._end_drag()
+            self._end_drag(commit=True)
             event.accept()
         else:
             super().mouseReleaseEvent(event)
 
-    def _end_drag(self):
+    def _end_drag(self, *, commit=False):
+        if self._drag_x is not None:
+            splitter = self.parentWidget().host.workspace_splitter
+            if commit:
+                splitter.flush_resize()
+            else:
+                splitter.cancel_resize()
         self._drag_x = None
         self._awaiting_rejoin = False
+        self._collapse_origin = None
         if QWidget.mouseGrabber() is self:
             self.releaseMouse()
 
@@ -522,7 +567,7 @@ class WorkbenchTabs(QTabBar):
                 painter.setPen(theme.token_color('ink' if selected else 'ink_soft'))
                 text_rect = QRectF(rect.left() + 34, rect.top(), max(0, rect.width() - (60 if selected or hovered else 44)), rect.height())
                 title = painter.fontMetrics().elidedText(self.tabText(index), Qt.TextElideMode.ElideRight, int(text_rect.width()))
-                painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title)
+                typography.draw_text_centred(painter, text_rect, title)
 
 
 class DiffHighlighter(QSyntaxHighlighter):
@@ -560,6 +605,11 @@ class WorkspaceSplitter(QSplitter):
         self.host = host
         self.preferred_width = bounded_number(host._settings.value("workspace/width", 0), 0, 0, 16_777_215)
         self._adjusting = False
+        self._pending_position = None
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.setInterval(16)
+        self._resize_timer.timeout.connect(self.flush_resize)
         self.setChildrenCollapsible(False)
         # Qt extends the grab area across the adjoining panes for thin handles.
         # Keep the surfaces flush; WorkspaceEdge paints the separator itself.
@@ -577,6 +627,7 @@ class WorkspaceSplitter(QSplitter):
         return handle
 
     def resizeEvent(self, event):
+        self.cancel_resize()
         super().resizeEvent(event)
         self.reflow()
 
@@ -584,6 +635,7 @@ class WorkspaceSplitter(QSplitter):
         if self.count() < 2 or self._adjusting:
             return
         if self.widget(1).isHidden():
+            self.cancel_resize()
             # 面板隐藏时也必须**同步**收拢。把收拢交给 QSplitter 的延迟重算，
             # 会留下一帧"面板已隐藏、会话列还没铺开"的中间态：那一帧里腾出来的
             # 竖条没人绘制，直接露出窗口背景（壁纸），看上去就是关闭面板时的闪烁。
@@ -622,7 +674,30 @@ class WorkspaceSplitter(QSplitter):
     def _moved(self, position, index):
         if not self._adjusting and not self.widget(1).isHidden():
             self.remember_width(self.sizes()[1])
-        self.host._layout_stage()
+        # The pane layouts and their viewport Resize events must settle first.
+        # Share the existing zero-delay request instead of reflowing once here
+        # at an intermediate width and a second time in the stage's Resize hook.
+        self.host._schedule_compose_relayout()
+
+    def request_resize(self, position):
+        """Keep only the latest pointer position for the next live resize frame."""
+        self._pending_position = int(position)
+        if not self._resize_timer.isActive():
+            self._resize_timer.start()
+
+    def flush_resize(self):
+        self._resize_timer.stop()
+        position, self._pending_position = self._pending_position, None
+        if (position is not None and self.count() > 1 and not self.widget(1).isHidden()
+                and not getattr(self.widget(1), 'expanded', False)):
+            minimum, maximum = self.getRange(1)
+            position = max(minimum, min(position, maximum))
+            if position != self.sizes()[0]:
+                self.moveSplitter(position, 1)
+
+    def cancel_resize(self):
+        self._resize_timer.stop()
+        self._pending_position = None
 
     def maximum_workspace_width(self):
         return max(WORKSPACE_MIN_WIDTH, self.width() - self.handleWidth() - CHAT_MIN_WIDTH)
@@ -704,6 +779,7 @@ class FileWorkspace(QWidget):
         # Panel visibility belongs to this window, not the next application launch.
         self.requested_open = False
         host._settings.remove("workspace/open")
+        host.installEventFilter(self)
 
     def paintEvent(self, event):
         # 文件面板贴着窗口右缘，底边一直到窗口右下角；按矩形填充会把那个
@@ -711,6 +787,14 @@ class FileWorkspace(QWidget):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(self)))
             painter.fillPath(window_surface_path(self), theme.token_color("canvas"))
+
+    def _sync_surface_opacity(self):
+        # Rectangular/maximized panes paint every pixel themselves; avoid Qt
+        # clearing their backing store to transparent while Chromium resizes.
+        # Rounded window corners still need the normal clipped paint path.
+        opaque = window_corner_radius(self) == 0
+        if self.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent) != opaque:
+            self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, opaque)
 
     def _tool(self, kind, description, callback, parent_layout):
         item = flat_button('', callback, 'workspaceTool', size=26,
@@ -730,7 +814,7 @@ class FileWorkspace(QWidget):
         from .desktop_shell import WORKSPACE_HEADER_HEIGHT
         self.header = QWidget()
         self.header.setObjectName("workspaceHeader")
-        self.header.setFixedHeight(WORKSPACE_HEADER_HEIGHT)
+        set_ui_height(self.header, WORKSPACE_HEADER_HEIGHT)
         row = QHBoxLayout(self.header)
         row.setContentsMargins(16, 8, 8, 8)
         row.setSpacing(8)
@@ -760,7 +844,9 @@ class FileWorkspace(QWidget):
         # 每张标签页的种类与载荷（文件标签带 Path），与 QTabBar 的下标一一对应。
         self._tab_kinds = []
         self._tab_serial = 0
-        row.addWidget(self.tabs)
+        # QTabBar lays its tabs against its top edge. Stretching the bar to the
+        # toolbar's available height leaves all spare pixels below the tabs.
+        row.addWidget(self.tabs, 0, Qt.AlignmentFlag.AlignVCenter)
         self.open_button = self._tool("plus", "新建标签页", self.new_tab, row)
         row.addStretch(1)
         self.expand_button = self._tool('expand', '展开工作台', self.toggle_expanded, row)
@@ -841,7 +927,7 @@ class FileWorkspace(QWidget):
         view.setSpacing(0)
         self.viewer_bar = QWidget()
         self.viewer_bar.setObjectName("workspaceViewerBar")
-        self.viewer_bar.setFixedHeight(52)
+        set_ui_height(self.viewer_bar, 52)
         toolbar = QHBoxLayout(self.viewer_bar)
         toolbar.setContentsMargins(18, 8, 12, 8)
         toolbar.setSpacing(8)
@@ -867,7 +953,7 @@ class FileWorkspace(QWidget):
         self.secondary_controls = QWidget(self.viewer_bar)
         self.secondary_controls.hide()
         secondary = QHBoxLayout(self.secondary_controls)
-        secondary.addWidget(self.view_modes)
+        secondary.addWidget(self.view_modes, 0, Qt.AlignmentFlag.AlignVCenter)
         self.attach_button = QPushButton()
         self.attach_button.setObjectName('workspaceAttach')
         self.attach_button.setProperty('preserveEditorSelection', True)
@@ -1171,7 +1257,8 @@ class FileWorkspace(QWidget):
             #fileWorkspace QTabBar#workbenchTabs::tab {{ padding:0 10px; border-radius:9px; color:{ink}; }}
             #fileWorkspace QTabBar#workbenchTabs::tab:selected {{ background:{'#29292e' if self.dark else '#f2f2f2'}; font-weight:700; }}
             #fileWorkspace #workspaceBrowserBar {{ border:0; }}
-            #fileWorkspace #workspaceBrowserUrl {{ background:transparent; border:1px solid {theme.token('ink_soft')}; border-radius:12px; padding:0 12px; }}
+            #fileWorkspace #workspaceBrowserUrl {{ background:transparent; border:1px solid {border}; border-radius:12px; padding:0 12px; }}
+            #fileWorkspace #workspaceBrowserUrl:focus {{ border-color:{theme.token('focus')}; }}
             #fileWorkspace #workspaceBrowserHint {{ font-size:15px; color:{ink}; }}
             #fileWorkspace #workspaceBrowserProgress {{ border:0; background:transparent; }}
             #fileWorkspace #workspaceBrowserProgress::chunk {{ background:{muted}; }}
@@ -1315,6 +1402,7 @@ class FileWorkspace(QWidget):
             self.set_open(False)
 
     def toggle_expanded(self):
+        self.host.workspace_splitter.cancel_resize()
         with self.host.transcript.relayout_batch():
             self.expanded = not self.expanded
             self.host.workspace_column.setVisible(not self.expanded)
@@ -1333,6 +1421,24 @@ class FileWorkspace(QWidget):
         self.toggle_button.setAccessibleName(description)
         self.toggle_button.setToolTip(description + " (Ctrl+B)")
         self.sync_visibility()
+
+    def sync_toggle_visibility(self, visible=None):
+        """顶栏那枚面板开关只在面板**收起**时留着。
+
+        面板打开后，收起入口已经在面板自己的标题栏里（`close_panel`）——太阳
+        旁边再挂一枚同样的开关就是重复件，还占掉对话标题的横向空间（截图反馈）。
+        收起时必须把它放回来：这是除 Ctrl+B / 视图菜单之外，鼠标唯一能点到的
+        重新打开入口。`visible` 由 `sync_visibility` 算好后传入，避免重复推导。
+        """
+        if visible is None:
+            visible = not self.isHidden()
+        button = getattr(self, "toggle_button", None)
+        if button is None:
+            return
+        # 已经一致就别动：`setVisible` 会触发一次布局，顶栏每 500ms 同步一次。
+        if button.isHidden() == bool(visible):
+            return
+        button.setVisible(not visible)
 
     def sync_visibility(self, *_):
         if self._closed:
@@ -1353,6 +1459,7 @@ class FileWorkspace(QWidget):
                 # Main-stack changes still need immediate header/sidebar state
                 # even when the file pane was already hidden (e.g. settings).
                 self.host._layout_stage()
+        self.sync_toggle_visibility(visible)
         if visible:
             self.poll_timer.start()
             self.sync_context()
@@ -2472,6 +2579,12 @@ class FileWorkspace(QWidget):
             self.host._set_status("文件已保存", timeout_ms=3000)
 
     def eventFilter(self, watched, event):
+        if watched is self.host:
+            if event.type() == QEvent.Type.WindowStateChange:
+                self._sync_surface_opacity()
+                self.update()
+            elif event.type() == QEvent.Type.WindowDeactivate:
+                self.divider._end_drag(commit=True)
         if watched.property('workspaceTabClose') and event.type() in (QEvent.Type.Enter, QEvent.Type.Leave):
             self._refresh_tab_close_icon(watched, hovered=event.type() == QEvent.Type.Enter)
         if watched is self.viewer_name:
@@ -2487,6 +2600,7 @@ class FileWorkspace(QWidget):
         return super().eventFilter(watched, event)
 
     def showEvent(self, event):
+        self._sync_surface_opacity()
         super().showEvent(event)
         # 隐藏期间错过了主题切换（见 sync_theme / _codepulseDeferredTheme）：
         # 上屏前把登记过的样式模板和调色板一次性补齐，否则面板会以旧档位
@@ -2501,6 +2615,7 @@ class FileWorkspace(QWidget):
         self.divider.raise_()
 
     def resizeEvent(self, event):
+        self._sync_surface_opacity()
         super().resizeEvent(event)
         self._fit_divider()
         self._sync_explorer()

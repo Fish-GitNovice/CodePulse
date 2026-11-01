@@ -8,9 +8,9 @@ from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QMenu
 
-from .desktop_popup import attach_popup_trigger_reset, white_palette
+from .desktop_popup import MENU_FONT_STYLE, attach_popup_trigger_reset, white_palette
 from . import desktop_theme as theme
-from .desktop_typography import FONT_STACK_CSS, text_font
+from .desktop_typography import text_font
 from .desktop_file_icons import FILE_ICONS
 
 
@@ -56,17 +56,17 @@ class ProjectActions:
             previous.deleteLater()
         menu = QMenu(self.w)
         menu.setObjectName("projectContextMenu")
-        menu.setFont(text_font(15))
+        menu.setFont(text_font())
         white_palette(menu)
         theme.style_widget(menu, f"""
             QMenu {{ background:@sheet; color:@ink; border:1px solid @border;
-                border-radius:10px; padding:7px 0; font-family:{FONT_STACK_CSS}; font-size:15px; }}
+                border-radius:10px; padding:7px 0; }}
             QMenu::item {{ padding:9px 30px 9px 36px; min-width:185px; background:transparent; }}
             QMenu::item:selected {{ background:@hover; }}
             QMenu::item:disabled {{ color:@faint; }}
             QMenu::separator {{ height:1px; background:@border; margin:6px 0; }}
             QMenu::icon {{ left:12px; }}
-        """)
+        """ + MENU_FONT_STYLE)
 
         def add(title, kind, callback, *, enabled=True):
             action = menu.addAction(action_icon(kind, self.w.devicePixelRatioF()), title)

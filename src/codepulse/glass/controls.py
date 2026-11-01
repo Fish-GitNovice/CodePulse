@@ -71,8 +71,8 @@ class LiquidPanel(QFrame):
         surface.addRoundedRect(outer, self.radius, self.radius)
         painter.fillPath(surface, theme.token_color("sheet"))
         if self.property("attachmentDropActive"):
-            painter.fillPath(surface, theme.token_color("accent_soft"))
-            painter.setPen(theme.border_pen("accent"))
+            painter.fillPath(surface, theme.token_color("selected"))
+            painter.setPen(theme.border_pen("focus"))
         else:
             painter.setPen(theme.border_pen() if theme.is_dark() else QPen(QColor("#e2e2e2"), 1.0))
         painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -198,8 +198,8 @@ class LiquidButton(QPushButton):
                     painter.setBrush(QColor(colors["selected"] if self.isDown() else colors["hover"] if hover else colors["field"]))
                     painter.drawRoundedRect(area, 6, 6)
                     painter.setPen(QColor(colors["sub"] if self.isEnabled() else colors["disabled"]))
-                painter.drawText(self.rect(), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
-                                 self.text())
+                typography.draw_text_centred(painter, self.rect(), self.text(),
+                                             Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
                 return
             if name in {"send", "stop"}:
                 area = QRectF(self.rect()).adjusted(2.5, 2.5, -2.5, -2.5)
@@ -264,8 +264,7 @@ class LiquidButton(QPushButton):
                     painter.setPen(ink)
                     text = painter.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight,
                                                            self.width()-40)
-                    painter.drawText(QRectF(29, 0, self.width()-37, self.height()),
-                                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+                    typography.draw_text_centred(painter, QRectF(29, 0, self.width()-37, self.height()), text)
                 elif name == "sidebarUtility":
                     if self.underMouse() or self.isDown():
                         painter.setPen(Qt.PenStyle.NoPen)
@@ -290,8 +289,7 @@ class LiquidButton(QPushButton):
                     painter.setFont(self.font())
                     text = painter.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight,
                                                            self.width()-35)
-                    painter.drawText(QRectF(35, 0, self.width()-39, self.height()),
-                                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+                    typography.draw_text_centred(painter, QRectF(35, 0, self.width()-39, self.height()), text)
                 return
             elif name == "newChat":
                 area = QRectF(self.rect()).adjusted(1, 1, -1, -1)
@@ -307,10 +305,11 @@ class LiquidButton(QPushButton):
             if name == "projectButton":
                 inset = 39 if self.property("sidebarProject") else 0
                 text = painter.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, self.width()-inset-12)
-                painter.drawText(QRectF(inset, 0, self.width()-inset-12, self.height()),
-                                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+                typography.draw_text_centred(painter, QRectF(inset, 0, self.width()-inset-12, self.height()),
+                                             text)
             else:
-                painter.drawText(self.rect(), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter, self.text())
+                typography.draw_text_centred(painter, self.rect(), self.text(),
+                                             Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
 
 
 def button(text, callback, name="", width=None):
@@ -392,7 +391,11 @@ class GlassChoiceRow(QPushButton):
                 left += 24
             painter.setFont(self.selected_title_font if selected else self.title_font)
             painter.setPen(title_color)
-            painter.drawText(QRectF(left, ui_px(4) if self.description else 0, self.width()-left-33, ui_px(24) if self.description else self.height()), Qt.AlignmentFlag.AlignVCenter, self.title)
+            typography.draw_text_centred(
+                painter,
+                QRectF(left, ui_px(4) if self.description else 0, self.width()-left-33,
+                       ui_px(24) if self.description else self.height()),
+                self.title)
             if self.description:
                 painter.setFont(self.detail_font)
                 painter.setPen(theme.token_color("muted"))
@@ -520,10 +523,11 @@ class GlassAddRow(QPushButton):
                 painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 5, 5)
             painter.setPen(theme.token_color("accent"))
             painter.setFont(typography.text_font(19))
-            painter.drawText(QRectF(12, 0, 22, self.height()), Qt.AlignmentFlag.AlignCenter, "+")
+            typography.draw_text_centred(painter, QRectF(12, 0, 22, self.height()), "+",
+                                         Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
             painter.setFont(self.title_font)
             painter.setPen(theme.color(typography.INK))
-            painter.drawText(QRectF(42, 0, self.width()-54, self.height()), Qt.AlignmentFlag.AlignVCenter, self.title)
+            typography.draw_text_centred(painter, QRectF(42, 0, self.width()-54, self.height()), self.title)
             title_width = painter.fontMetrics().horizontalAdvance(self.title)
             painter.setPen(theme.color(typography.MUTED))
             # Action names and their descriptions carry the meaning; no decorative bilingual labels.
@@ -533,8 +537,8 @@ class GlassAddRow(QPushButton):
                 left = max(42 + title_width + 12, self.width()-detail_width-15)
                 width = max(0, self.width()-left-15)
                 detail = painter.fontMetrics().elidedText(self.detail, Qt.TextElideMode.ElideRight, width)
-                painter.drawText(QRectF(left, 0, width, self.height()),
-                                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, detail)
+                typography.draw_text_centred(painter, QRectF(left, 0, width, self.height()), detail,
+                                             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
 
 class GlassAddPopup(GlassPopup):
@@ -598,7 +602,7 @@ class MenuRow(QPushButton):
             return
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            pen = QPen(theme.token_color('accent'), 1.7)
+            pen = QPen(theme.token_color('ink_soft'), 1.7)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
             painter.setPen(pen)
@@ -706,6 +710,7 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
         self.items = []
         self._current = -1
         self._icon = ""
+        self.compact = False
         self.popup = None
         self._chevron = ChevronAnimator(self)
         self._chevron.changed.connect(self.update)
@@ -756,6 +761,7 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
         self._icon = ""
         self.setText("")
         self.setToolTip("")
+        self.setAccessibleDescription("")
         self.updateGeometry()
         self.update()
 
@@ -766,12 +772,34 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
         title, _data, description, icon, short = self.items[index]
         self._icon = icon
         self.setText(short)
-        self.setToolTip(self.hover_tip)
+        self._update_selection_tip()
         self.updateGeometry()
         self.update()
         self.currentIndexChanged.emit(index)
 
+    def set_compact(self, compact):
+        """Change presentation without changing selection or popup behavior."""
+        compact = bool(compact)
+        if compact == self.compact:
+            return
+        self.compact = compact
+        self._update_selection_tip()
+        self.updateGeometry()
+        self.update()
+
+    def _selection_summary(self):
+        return self.text()
+
+    def _update_selection_tip(self):
+        summary = self._selection_summary()
+        self.setToolTip(f"{self.hover_tip}：{summary}" if self.compact and summary else self.hover_tip)
+        self.setAccessibleDescription(summary)
+
     def sizeHint(self):
+        return QSize(32, 32) if self.compact else self.expanded_size_hint()
+
+    def expanded_size_hint(self):
+        """Measure labels independently of the current responsive state."""
         if self.property("composerFlat"):
             # 宽度用实际绘制字体（14px）计算，和 paintEvent 保持一致；否则
             # sizeHint 多出来的几十像素会全部堆在文字右边，看起来像没对齐。
@@ -836,6 +864,14 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
                 ink = theme.token_color("ink" if self.isEnabled() else "muted")
             painter.setPen(ink)
 
+            if self.compact:
+                if self._icon:
+                    painter.drawPixmap((self.width() - FLAT_SELECTOR_ICON) // 2,
+                                       (self.height() - FLAT_SELECTOR_ICON) // 2,
+                                       permission_icon(self._icon, ink.name(), FLAT_SELECTOR_ICON,
+                                                       dpr=self.devicePixelRatioF()))
+                return
+
             icon_space = FLAT_SELECTOR_ICON + FLAT_SELECTOR_ICON_GAP if self._icon else 0
             arrow_space = 0 if (suffix or hide_arrow) else FLAT_SELECTOR_ARROW
             if flat:
@@ -875,8 +911,7 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
                                    permission_icon(self._icon,
                                                    theme.accent() if accent else theme.token("muted"),
                                                    FLAT_SELECTOR_ICON, dpr=self.devicePixelRatioF()))
-            painter.drawText(QRectF(text_left, 0, max(1, text_width), self.height()),
-                             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+            typography.draw_text_centred(painter, QRectF(text_left, 0, max(1, text_width), self.height()), text)
             if suffix or hide_arrow:
                 return
             x = self.width() - FLAT_SELECTOR_PAD - 5 if flat else self.width() - 13

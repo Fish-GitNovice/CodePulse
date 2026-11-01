@@ -4,7 +4,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from .config import load_mcp_servers, project_mcp_server_names
+from .config import load_mcp_servers, project_mcp_server_names, user_config_path
 from .mcp import MCPManager
 from .mcp.trust import describe_config, is_trusted, load_trust, remember_trust, server_fingerprint
 from .permission.models import PermissionRequest
@@ -15,6 +15,11 @@ _BUNDLED_SERVERS = {
     "weather": ("mcp_servers/weather_server.py",),
     "fetch": ("-m", "mcp_server_fetch"),
 }
+
+# 工具服务的三种来源（设置页分组用）：
+# bundled = 随应用分发的固定入口；project = 当前项目 .codepulse.yaml；
+# user = 用户级 config.yaml（跨项目共享，连接时无需确认）。
+MCP_ORIGIN_LABELS = {"bundled": "自带服务", "project": "项目级服务", "user": "用户级服务"}
 
 
 def is_bundled_server(project: Path, config) -> bool:
@@ -28,6 +33,76 @@ def is_bundled_server(project: Path, config) -> bool:
         and config.args == _BUNDLED_SERVERS[config.name]
         and not config.env
     )
+
+
+def mcp_server_origins(project, *, user_config=None) -> dict[str, str]:
+    """给合并后的每个 MCP 服务器标出来源，供设置页分组。
+
+    load_mcp_servers 合并两层后不保留"来自哪层"，这里补上：
+    bundled 按指纹精确匹配；项目层定义过的算 project；剩下的来自用户层。
+    """
+    project_root = Path(project).resolve()
+    project_names = project_mcp_server_names(project_root)
+    origins: dict[str, str] = {}
+    for config in load_mcp_servers(project_root, user_config=user_config):
+        if is_bundled_server(project_root, config):
+            origins[config.name] = "bundled"
+        elif config.name in project_names:
+            origins[config.name] = "project"
+        else:
+            origins[config.name] = "user"
+    return origins
+
+
+def mcp_storage_location(project, name: str, origin: str, *, user_config=None) -> Path:
+    """该服务器的配置落在哪个文件；键名恒为 mcp_servers[name]。"""
+    if origin == "user":
+        return user_config_path(user_config)
+    return Path(project).resolve() / ".codepulse.yaml"
+
+
+def mcp_server_rows(project, *, user_config=None, trust_path=None, live=None) -> list[dict]:
+    """设置页工具服务区的展示行（纯数据，不依赖 Qt）。
+
+    状态优先级：实时连接结果（live 摘要来自最近一轮请求的 mcp_summary）
+    覆盖静态推断；bundled/user 层不需要信任确认；项目层按 mcp_trust.yaml
+    的指纹判断是否待信任。
+    """
+    project_root = Path(project).resolve()
+    origins = mcp_server_origins(project_root, user_config=user_config)
+    trust = load_trust(trust_path)
+    live = dict(live or {})
+    rows = []
+    for config in load_mcp_servers(project_root, user_config=user_config):
+        origin = origins[config.name]
+        fingerprint = server_fingerprint(config)
+        trusted = is_bundled_server(project_root, config) or is_trusted(
+            trust, str(project_root), config.name, fingerprint)
+        state = live.get(config.name, "")
+        if state.startswith("连接失败"):
+            status, tone = state, "danger"
+        elif state.startswith("已连接"):
+            status, tone = state, "positive"
+        elif origin == "bundled":
+            status, tone = "随应用自带 · 无需确认", "muted"
+        elif origin == "user":
+            status, tone = "全局可用 · 无需确认", "muted"
+        elif trusted:
+            status, tone = "已信任", "positive"
+        else:
+            status, tone = "待信任 · 连接时会请求确认", "warning"
+        rows.append({
+            "name": config.name,
+            "origin": origin,
+            "origin_label": MCP_ORIGIN_LABELS[origin],
+            "config": config,
+            "fingerprint": fingerprint,
+            "trusted": trusted,
+            "status": status,
+            "tone": tone,
+            "storage": mcp_storage_location(project_root, config.name, origin, user_config=user_config),
+        })
+    return rows
 
 
 class DesktopMCP:

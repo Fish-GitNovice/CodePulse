@@ -27,6 +27,84 @@ def qapp():
     yield app
 
 
+def test_project_mouse_focus_does_not_leave_a_highlight_after_pointer_leaves(qapp):
+    from PySide6.QtWidgets import QWidget
+    from codepulse.desktop_aether import ProjectRow
+
+    host = QWidget()
+    host.resize(400, 160)
+    row = ProjectRow('空间', 3)
+    row.setParent(host)
+    row.setGeometry(10, 10, 300, row.height())
+    host.show()
+    host.activateWindow()
+    qapp.processEvents()
+    try:
+        QTest.mouseClick(row, Qt.MouseButton.LeftButton, pos=QPoint(70, 15))
+        QTest.mouseMove(host, QPoint(370, 130))
+        qapp.processEvents()
+        assert not row.paints_keyboard_focus()
+        assert not row._shows_plus()
+        row.clearFocus()
+        row.setFocus(Qt.FocusReason.TabFocusReason)
+        qapp.processEvents()
+        assert row.paints_keyboard_focus(), 'Keyboard navigation must keep its visible focus feedback'
+        QTest.mouseClick(row, Qt.MouseButton.LeftButton, pos=QPoint(70, 15))
+        QTest.mouseMove(host, QPoint(370, 130))
+        qapp.processEvents()
+        assert not row.paints_keyboard_focus()
+        assert not row._shows_plus()
+    finally:
+        host.close()
+        host.deleteLater()
+
+
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+@pytest.mark.parametrize('state', [QStyle.StateFlag.State_Selected, QStyle.StateFlag.State_MouseOver])
+def test_recent_and_space_row_highlights_match(qapp, mode, state):
+    """Compare painted fills and corners, including theme and interaction states."""
+    from PySide6.QtGui import QRegion
+    from PySide6.QtWidgets import QWidget
+    from codepulse.desktop_aether import ProjectRow
+
+    before = theme.current()
+    theme.set_theme(mode)
+    space = ProjectRow('', 0)
+    listing = QListWidget()
+    listing.setProperty('compactConversation', True)
+    item = QListWidgetItem('', listing)
+    delegate = navigation.ConversationDelegate(listing)
+    try:
+        space.resize(300, space.height())
+        space.underMouse = lambda: True
+        size = space.size()
+        images = []
+        for is_space in (True, False):
+            image = QImage(size, QImage.Format.Format_ARGB32_Premultiplied)
+            image.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(image)
+            try:
+                if is_space:
+                    space.render(painter, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+                else:
+                    option = QStyleOptionViewItem()
+                    option.widget = listing
+                    option.rect = QRect(QPoint(), size)
+                    option.state = QStyle.StateFlag.State_Enabled | state
+                    delegate.paint(painter, option, listing.indexFromItem(item))
+            finally:
+                painter.end()
+            assert image.pixelColor(size.width() // 2, size.height() // 2) == theme.token_color('session_selected')
+            images.append(image)
+        # Keep icons, titles and trailing actions outside the compared regions.
+        for corner in (QRect(0, 0, 8, 8), QRect(0, size.height() - 8, 8, 8)):
+            assert images[0].copy(corner) == images[1].copy(corner)
+    finally:
+        space.close()
+        listing.close()
+        theme.set_theme(before)
+
+
 @pytest.mark.parametrize('mode', ['light', 'dark'])
 @pytest.mark.parametrize('compact', [True, False])
 @pytest.mark.parametrize('pinned,running', [(False, True), (True, False), (True, True)])
@@ -139,8 +217,8 @@ def test_compact_hover_replaces_time_with_menu_without_shifting_title(qapp, mode
         theme.set_theme(before)
 
 
-def _paint_row(listing, item, state, size=QRect(0, 0, 320, 30)):
-    delegate = navigation.ConversationDelegate(listing)
+def _paint_row(listing, item, state, size=QRect(0, 0, 320, 30), delegate=None):
+    delegate = delegate or navigation.ConversationDelegate(listing)
     option = QStyleOptionViewItem()
     option.widget = listing
     option.rect = size
@@ -153,6 +231,112 @@ def _paint_row(listing, item, state, size=QRect(0, 0, 320, 30)):
     finally:
         painter.end()
     return image, delegate
+
+
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+@pytest.mark.parametrize('compact', [True, False])
+@pytest.mark.parametrize('recent', [True, False])
+@pytest.mark.parametrize('state', [QStyle.StateFlag.State_None,
+                                  QStyle.StateFlag.State_Selected,
+                                  QStyle.StateFlag.State_MouseOver])
+def test_running_dot_is_at_recent_row_end_and_absent_from_spaces(qapp, mode, compact, recent, state):
+    before = theme.current()
+    theme.set_theme(mode)
+    listing = QListWidget()
+    listing.setProperty('compactConversation', compact)
+    listing.setProperty('runningIndicator', recent)
+    item = QListWidgetItem('', listing)
+    # A running pinned conversation must show only its running marker.
+    item.setData(navigation.PINNED_ROLE, True)
+    item.setData(navigation.RUNNING_ROLE, True)
+    size = QRect(0, 0, 320, 30 if compact else 52)
+    try:
+        image, _ = _paint_row(listing, item, state, size)
+        red = theme.token_color('danger')
+        assert all(image.pixelColor(x, y) != red for y in range(image.height()) for x in range(30))
+        pixels = [(x + .5, y + .5) for y in range(image.height())
+                  for x in range(image.width()) if image.pixelColor(x, y) == red]
+        if not recent:
+            assert not pixels
+            return
+        assert pixels
+        center_x = sum(x for x, _ in pixels) / len(pixels)
+        center_y = sum(y for _, y in pixels) / len(pixels)
+        assert center_x == pytest.approx(302 if compact else 301, abs=.6)
+        # 紧凑行只有一行标题，标题的中线就是行中线（30px 的行，中心在 15）；
+        # 完整行是标题块（顶部 ui_px(4) 起、高 ui_px(23)）的中线。
+        title_center_y = 15 if compact else 7 + navigation.typography.ui_px(23) / 2
+        assert center_y == pytest.approx(title_center_y, abs=.6)
+        item.setData(navigation.RUNNING_ROLE, False)
+        stopped, _ = _paint_row(listing, item, state, size)
+        assert all(stopped.pixelColor(x, y) != red
+                   for y in range(stopped.height()) for x in range(stopped.width()))
+    finally:
+        listing.close()
+        theme.set_theme(before)
+
+
+def test_recent_running_dot_alternates_and_timer_stops_when_idle_or_hidden(qapp):
+    listing = QListWidget()
+    listing.setProperty('compactConversation', True)
+    listing.setProperty('runningIndicator', True)
+    item = QListWidgetItem('', listing)
+    delegate = navigation.ConversationDelegate(listing)
+    listing.setItemDelegate(delegate)
+    listing.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    listing.resize(320, 70)
+    try:
+        listing.show()
+        assert not delegate._pulse_timer.isActive()
+        item.setData(navigation.RUNNING_ROLE, True)
+        assert delegate._pulse_timer.isActive()
+        bright, _ = _paint_row(listing, item, QStyle.StateFlag.State_Selected, delegate=delegate)
+        spy = QSignalSpy(delegate._pulse_timer.timeout)
+        assert spy.wait(delegate.PULSE_INTERVAL + 200)
+        dim, _ = _paint_row(listing, item, QStyle.StateFlag.State_Selected, delegate=delegate)
+        assert bright != dim
+        # Only the trailing indicator changes, never the title or left gutter.
+        assert bright.copy(QRect(0, 0, 290, 30)) == dim.copy(QRect(0, 0, 290, 30))
+        listing.hide()
+        assert not delegate._pulse_timer.isActive()
+        listing.show()
+        assert delegate._pulse_timer.isActive() and delegate._pulse_bright
+        item.setData(navigation.RUNNING_ROLE, False)
+        assert not delegate._pulse_timer.isActive()
+        item.setData(navigation.RUNNING_ROLE, True)
+        assert delegate._pulse_timer.isActive()
+        listing.clear()
+        assert not delegate._pulse_timer.isActive()
+    finally:
+        listing.close()
+
+
+def test_recent_running_indicator_does_not_overlap_menu_hit_target(qapp):
+    from codepulse.glass.chrome import SessionList
+
+    listing = SessionList()
+    listing.setProperty('compactConversation', True)
+    listing.setProperty('runningIndicator', True)
+    item = QListWidgetItem('正在运行的会话', listing)
+    item.setData(navigation.RUNNING_ROLE, True)
+    delegate = navigation.ConversationDelegate(listing)
+    listing.setItemDelegate(delegate)
+    listing.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    listing.resize(320, 60)
+    try:
+        listing.show()
+        qapp.processEvents()
+        row = listing.visualItemRect(item)
+        target = delegate.menu_rect(row, listing.indexFromItem(item))
+        marker = QPoint(row.right() - 18, row.center().y())
+        assert not target.contains(marker)
+        spy = QSignalSpy(listing.menuRequested)
+        QTest.mouseClick(listing.viewport(), Qt.MouseButton.LeftButton, pos=marker)
+        assert spy.count() == 0
+        QTest.mouseClick(listing.viewport(), Qt.MouseButton.LeftButton, pos=target.center().toPoint())
+        assert spy.count() == 1
+    finally:
+        listing.close()
 
 
 def _dark_pixels(image, rect, threshold=520):
@@ -186,6 +370,28 @@ def test_selected_row_uses_soft_grey_surface_bold_title_and_time(qapp):
         assert delegate._title_strong_font.weight() > delegate._title_font.weight()
         assert delegate._detail_font.pixelSize() < delegate._title_font.pixelSize()
         assert delegate._detail_font.weight() <= delegate._title_font.weight()
+    finally:
+        listing.close()
+        theme.set_theme(before)
+
+
+def test_wide_row_hover_uses_the_same_neutral_grey_as_selection(qapp):
+    """宽档会话行（`w.sessions_box` 那种）悬停不再用带蓝的 `hover`。
+
+    紧凑档一直画 `session_selected`，宽档却用 `hover`(#f0f2f5)——同一个侧栏里
+    两套灰，悬停过去会看到"淡蓝"的一块。
+    """
+    before = theme.current()
+    theme.set_theme('light')
+    listing = QListWidget()
+    item = QListWidgetItem('协助实现待定需求', listing)
+    item.setData(navigation.TIP_ROLE, ('协助实现待定需求', time.time() - 420, '空间', ''))
+    try:
+        hovered, _ = _paint_row(listing, item, QStyle.StateFlag.State_MouseOver)
+        selected, _ = _paint_row(listing, item, QStyle.StateFlag.State_Selected)
+        neutral = theme.token_color('session_selected')
+        assert hovered.pixelColor(8, 15) == neutral
+        assert hovered.pixelColor(8, 15) == selected.pixelColor(8, 15)
     finally:
         listing.close()
         theme.set_theme(before)

@@ -75,6 +75,19 @@ providers:
 
 本机已知的环境相关失败（与代码无关）：`test_permission.py::test_path_sandbox_resolves_symlink_and_new_children`、`test_worktree.py::test_setup_symlinks_large_dirs`、`test_team.py::test_mailbox_concurrent_send_and_consume`。
 
+### 质量门禁
+
+除回归用例外，还有两道按"只许不变差"判定的门禁，CI 里由 `gates` 作业执行：
+
+```bash
+.venv/Scripts/python scripts/check_types.py       # mypy --strict，四个核心包
+.venv/Scripts/python scripts/check_coverage.py    # 覆盖率基线，只要求不下降
+```
+
+两者的基线文件（`scripts/type-baseline.json`、`scripts/coverage-baseline.json`）记录的是**当前存量**，门禁只在数字变差时失败，因此不会因为"历史欠账"在第一天就红。类型门禁只覆盖 `agent/`、`tool/`、`permission/`、`compact/` 四个包：桌面端 Qt 属性在运行时拼装，strict 只会产出噪音。存量确实变少时跑一次 `--update` 收紧基线；变多时先修问题，不要把基线放宽。
+
+覆盖率门禁按 `scripts/run_regressions.py` 的分组只取非 Qt 那一半，逐模块 `coverage run --parallel-mode` 后合并——套件依赖进程隔离，单进程跑不了。容差 0.05 个百分点。每个模块有 300 秒超时，超时会点名是哪个模块挂住。
+
 ## 项目结构
 
 运行代码在 `src/codepulse/`，离线测试在 `tests/`，设计与审计文档在 `docs/`。命令框架 `codepulse.command` 不依赖 Textual，本地查询、界面动作、提示词三类命令共用同一注册中心。
@@ -87,6 +100,7 @@ providers:
 - [浏览器与定时调度](docs/automation.md)：Playwright 控制、一次性 / 间隔 / cron 任务与后台运行。
 - [课程作业与文档校验](docs/homework-documents.md)：文档读取、整页渲染引擎安装与成果验收。
 - [通用 Agent](docs/general-agent.md)：能力范围与验收说明。
+- [网站设计与视觉验收](docs/frontend-quality.md)：前端 Skill、分区域截图与独立视觉模型审查。
 - [会话与项目运行时](docs/session-architecture.md)：会话与项目的职责划分、存储规则与切换路径。
 - [桌面主题与外观设置](docs/theme-settings.md)：偏好来源、预览 / 保存 / 恢复与失败回滚。
 - [终端界面改版](docs/terminal-ui-redesign.md) / [桌面端重设计](docs/desktop-redesign-2026-10.md)：两端设计动因与取舍。

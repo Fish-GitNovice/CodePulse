@@ -9,10 +9,13 @@ import tempfile
 from PySide6.QtCore import QSettings
 
 from .team.mailbox import file_lock
+from .userdirs import path as user_path
 
 
 def settings_path() -> Path:
-    return Path.home() / ".codepulse" / "desktop.ini"
+    # 走 userdirs 而不是直接拼 ~/.codepulse：测试与诊断脚本用 CODEPULSE_HOME
+    # 重定向整个用户目录时，桌面设置必须跟着走，否则会写进用户真实的 desktop.ini。
+    return user_path("desktop.ini")
 
 
 def _checked(settings):

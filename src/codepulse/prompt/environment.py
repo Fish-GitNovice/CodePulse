@@ -27,6 +27,8 @@ class Environment:
     python_executable: str = ""
     project_python: str = ""
     command_python: str = ""
+    reasoning: str = ""
+    context_window: str = ""
 
     def render(self) -> str:
         values = (
@@ -41,6 +43,8 @@ class Environment:
             ("Git 状态", self.git_status),
             ("CodePulse 版本", self.version),
             ("当前模型", self.model),
+            ("推理强度", self.reasoning),
+            ("上下文窗口", self.context_window),
         )
         return "运行环境：\n" + "\n".join(f"{key}: {value}" for key, value in values if value)
 
@@ -57,7 +61,18 @@ def _has_git_worktree(working_dir: str) -> bool:
         return True  # Let Git resolve unusual filesystem layouts itself.
 
 
-def gather_environment(version: str, model: str, cwd: str | Path | None = None, *, include_git: bool = True) -> Environment:
+def _context_window_text(value) -> str:
+    """上下文窗口归一成 "262144 tokens"；未知或非法一律空串（整行省略）。"""
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, int):
+        return f"{value} tokens" if value > 0 else ""
+    text = str(value or "").strip()
+    return text
+
+
+def gather_environment(version: str, model: str, cwd: str | Path | None = None, *, include_git: bool = True,
+                       reasoning_label: str = "", context_window: int | str = "") -> Environment:
     try:
         working_dir = str(Path(cwd or os.getcwd()).resolve())
     except OSError:
@@ -109,4 +124,6 @@ def gather_environment(version: str, model: str, cwd: str | Path | None = None, 
         python_executable=sys.executable,
         project_python=project_python,
         command_python=str(command_python),
+        reasoning=str(reasoning_label or "").strip(),
+        context_window=_context_window_text(context_window),
     )

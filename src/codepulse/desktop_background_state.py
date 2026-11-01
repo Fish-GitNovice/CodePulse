@@ -92,4 +92,7 @@ def apply_saved_background(window) -> bool:
         panel = getattr(window, name, None)
         if panel is not None:
             panel.update()
+    transcript = getattr(window, 'transcript', None)
+    if transcript is not None:
+        transcript._update_edge_fade()
     return True

@@ -195,6 +195,7 @@ class TurnRunner:
         async def work():
             provider = None
             summary_provider = None
+            reply_review_provider = None
             mcp = None
             leases = []
             spare_client = None
@@ -208,6 +209,11 @@ class TurnRunner:
                 if cancel_requested is not None and cancel_requested.is_set():
                     raise asyncio.CancelledError
                 registry = new_default_registry(self.project)
+                reviewer = registry.get('review_ui')
+                review_source = getattr(self, '_model_config_path', None)
+                reviewer.config_path = review_source() if callable(review_source) else None
+                reviewer.user_config = getattr(self, 'user_config_path', None)
+                reviewer.trust_path = getattr(self, 'config_trust_path', None)
                 from .tool.preview import OpenPreview
                 registry.register(OpenPreview(self.project, messages, sandbox=registry.sandbox))
                 for media_tool_name in ("generate_image", "generate_video"):
@@ -299,6 +305,11 @@ class TurnRunner:
                         spare_client = None
                 provider = DesktopProvider(raw_provider, provider_cfg,
                                            attachment_context=getattr(self, "_turn_attachment_context", ""))
+                from .config import ProviderConfig
+                if isinstance(provider_cfg, ProviderConfig):
+                    from .reasoning import background_config
+                    review_config = background_config(provider_cfg, max_output_tokens=1024)
+                    reply_review_provider = DesktopProvider(new_provider(review_config), review_config)
                 # 摘要专用模型（可选）：压缩摘要是最大的单请求，路由到同连接的
                 # 廉价模型。对象本回合构造、本回合关闭，不参与连接池——摘要
                 # 一轮至多一次，常驻池化收益抵不过生命周期复杂度。
@@ -346,7 +357,7 @@ class TurnRunner:
                                    active_skills=getattr(self, "active_skills", None),
                                    hook_engine=getattr(self, "hook_engine", None),
                                    tool_filter=getattr(self, "team_tool_filter", None),
-                                   summary_provider=summary_provider, **options)
+                                   summary_provider=summary_provider, reply_review_provider=reply_review_provider, **options)
                 from .model_scope import execution_source
                 self.agent.model_source = execution_source(self)
                 self.agent.turn_id = getattr(controller, 'turn_id', '')
@@ -408,6 +419,11 @@ class TurnRunner:
                 try:
                     if summary_provider is not None:
                         await summary_provider.close()
+                except Exception:
+                    pass
+                try:
+                    if reply_review_provider is not None:
+                        await reply_review_provider.close()
                 except Exception:
                     pass
                 try:

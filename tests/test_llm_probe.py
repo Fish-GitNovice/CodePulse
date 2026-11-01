@@ -162,3 +162,39 @@ def test_unexpected_exception_becomes_one_line(install):
 
 def test_default_timeout_is_generous_enough_for_a_real_round_trip():
     assert DEFAULT_PROBE_TIMEOUT >= 10.0
+
+
+# ── 延迟与状态码归类 ────────────────────────────────────────
+
+def test_success_reports_latency(install):
+    """同一条线路"能不能用"之外，最有用的信息就是快慢。"""
+    install["provider"] = FakeProvider(events=[TextDelta("OK"), StreamEnd()])
+    ok, message = probe_provider(make_config())
+    assert ok is True and "ms" in message
+
+
+def _status_error(status: int) -> BaseException:
+    """构造"适配器 LLMError + SDK 异常带状态码"的形状。
+
+    适配器把 SDK 异常包成自己的 `LLMError` 并 `raise ... from e`，状态码留在
+    `__cause__` 上——探测就是从这里取状态码的，所以测试也要照这个形状造。
+    """
+    cause = type("SDKError", (Exception,), {"status_code": status})("boom")
+    error = probe_module.LLMError(f"OpenAI API 错误：{cause}")
+    error.__cause__ = cause
+    return error
+
+
+@pytest.mark.parametrize("status,expected", [
+    (404, "404"),
+    (403, "403"),
+    (400, "400"),
+])
+def test_http_status_is_translated_into_an_actionable_hint(install, status, expected):
+    install["provider"] = FakeProvider(error=_status_error(status))
+    ok, message = probe_provider(make_config())
+    assert ok is False
+    assert expected in message
+    # 404 不该被说成密钥问题：那会把用户带去重填 Key。
+    if status == 404:
+        assert "API Key" not in message

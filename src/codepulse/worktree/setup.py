@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 from .. import git_exclude
-from .git import run_git
+from .git import run_git, run_git_config
 
 LOCAL_CONFIG_FILES = (
     ".codepulse/config.yaml",
@@ -93,7 +93,11 @@ async def _setup_git_hooks(repo_root: Path, wt_path: Path, _dirs: tuple[str, ...
     在用户机器上执行。用户自己在主仓库 config 里写下的路径才算明确同意。
     """
     try:
-        configured = (await run_git(repo_root, "config", "--get", "core.hooksPath")).strip()
+        # 必须是"读用户配置"的环境：探测环境会往命令级配置里塞
+        # `core.hooksPath=<devnull>` 来阻止仓库内容执行，那条注入本身会被
+        # `git config --get` 读回来（Windows 上就是 `nul`），用户真实配置
+        # 永远读不到，Worktree 于是继承一个不存在的 hooks 目录。
+        configured = (await run_git_config(repo_root, "config", "--get", "core.hooksPath")).strip()
     except RuntimeError:
         return
     if not configured:
@@ -101,7 +105,7 @@ async def _setup_git_hooks(repo_root: Path, wt_path: Path, _dirs: tuple[str, ...
     candidate = Path(configured).expanduser()
     if not candidate.is_absolute():
         candidate = repo_root / candidate
-    await run_git(wt_path, "config", "core.hooksPath", str(candidate))
+    await run_git_config(wt_path, "config", "core.hooksPath", str(candidate))
 
 
 async def _symlink_large_dirs(repo_root: Path, wt_path: Path, dirs: tuple[str, ...]) -> None:

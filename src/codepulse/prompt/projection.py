@@ -2,7 +2,7 @@
 from dataclasses import replace
 from functools import lru_cache
 
-from .modules import fixed_modules
+from .modules import fixed_modules, render_tool_notes
 
 
 @lru_cache(maxsize=1)
@@ -23,20 +23,11 @@ def _projected(names: frozenset[str]) -> str:
         if module.name == 'editing' and not names & {'edit', 'write', 'run'}:
             continue
         if module.name == 'tools':
-            if not names:
+            # 工具说明按结构条目过滤：每条自己声明属于哪些工具，不再靠行首猜。
+            content = render_tool_notes(names)
+            if not content:
                 continue
-            lines = []
-            for line in module.content.splitlines():
-                first = line.split(' ', 1)[0]
-                if first in {'read', 'read_image', 'read_document_image', 'validate_file',
-                             'generate_image', 'generate_video', 'edit', 'write', 'deliver', 'run'} and first not in names:
-                    continue
-                if line.startswith('读取项目时先用') and not names & {'read', 'find', 'search'}:
-                    continue
-                if line.startswith(('优先使用项目现有虚拟环境', '命令失败后')) and 'run' not in names:
-                    continue
-                lines.append(line)
-            module = replace(module, content='\n'.join(lines))
+            module = replace(module, content=content)
         if module.name == 'research' and not network:
             module = replace(module, content='【资料与事实核对】\n'
                 '以用户提供的材料和本轮实际取得的证据为准；时效事实不能凭旧知识断言。'

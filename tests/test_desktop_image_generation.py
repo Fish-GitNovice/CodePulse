@@ -21,7 +21,8 @@ def add_image(page, model="offline-image-model"):
     editor._base_url.setText("https://gateway.example/v1")
     editor._model.setCurrentText(model)
     editor._add_model()
-    page.image_combo.setCurrentIndex(page.image_combo.findText("图片生成使用：" + model))
+    editor.save()  # 弹窗模式下「保存」才落盘
+    page.image_combo.setCurrentIndex(page.image_combo.findText(model))
     return editor
 
 
@@ -63,7 +64,7 @@ def test_connection_changes_update_chat_and_image_together(qapp, window):
     _, page = open_models_page(window)
     editor = add_image(page)
     editor._api_key.setText("changed-shared-key")
-    editor._api_key.editingFinished.emit()
+    page._editor_dialog._save_button.click()  # 弹窗模式：点「保存」才落盘
     actual = load(page.config_path())
     assert actual.providers[0].api_key == actual.image_providers[0].api_key == "changed-shared-key"
     assert load_image_config(page.config_path()).api_key == "changed-shared-key"
@@ -113,6 +114,7 @@ def test_multiple_image_models_default_switch_survives_reopening(qapp, window):
     editor = add_image(page, "image-one")
     editor._model.setCurrentText("image-two")
     editor._add_model()
+    editor.save()  # 弹窗模式下「保存」才落盘
     assert page.image_combo.count() == 3
     page.image_combo.setCurrentIndex(2)
     assert load_image_config(page.config_path()).model == "image-two"
@@ -180,6 +182,7 @@ def test_removing_image_default_keeps_remaining_model_usable_for_both(qapp, wind
     _, page = open_models_page(window)
     editor = add_image(page)
     editor._remove_model("offline-image-model")
+    editor.save()  # 弹窗模式下移除模型也要按「保存」才落盘
     assert load_image_config(page.config_path()).model == "deepseek-chat"
     assert read_mapping(page.config_path())["image_generation"]["provider"] == "deepseek"
     assert len(window.providers) == 1 and page.image_combo.count() == 1

@@ -22,7 +22,7 @@ import openai as _openai
 from openai import AsyncOpenAI
 
 from ..config import ProviderConfig
-from ..reasoning import output_budget, reasoning_active, reasoning_floor, reasoning_reserve
+from ..reasoning import output_budget, reasoning_active, reasoning_floor, reasoning_label, reasoning_reserve
 from . import (
     Request,
     StreamEnd,
@@ -76,6 +76,8 @@ class OpenAIProvider:
         self._thinking = reasoning_active(cfg) and not cfg.model.lower().split('/')[-1].startswith('deepseek')
         # 思考与正文共用 max_output_tokens：能力档位与压缩摘要靠这两个数把额度抬回来。
         self._reasoning_active = reasoning_active(cfg)
+        # 档位在构造期已经烘进 cfg（with_reasoning_level），这里只留个标签给环境块。
+        self._reasoning_label = reasoning_label(cfg)
         self._reasoning_reserve = reasoning_reserve(cfg)
         self._reasoning_floor = reasoning_floor(cfg)
         self._context_window = resolve_context_window(cfg.context_window, cfg.model, cfg.protocol)
@@ -96,6 +98,10 @@ class OpenAIProvider:
     @property
     def context_window(self) -> int:
         return self._context_window
+
+    @property
+    def reasoning_label(self) -> str:
+        return self._reasoning_label
 
     @property
     def capabilities(self) -> frozenset[str]:

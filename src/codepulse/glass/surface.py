@@ -58,6 +58,9 @@ def permission_icon(name: str, color: str, size: int = 18, dpr: float = 1.0) -> 
 
 STYLE = """
 QWidget { background: transparent; color: @ink; font-family: __UI_FONT__; font-size:15px; font-weight: 500; }
+QLineEdit, QTextEdit, QPlainTextEdit, QAbstractItemView, QComboBox {
+    selection-background-color: @selected; selection-color: @ink;
+}
 QLabel { border: none; background: transparent; }
 QFrame#appRail { background: transparent; border-top: 1px solid @border; }
 QPushButton#railBrand {
@@ -131,8 +134,9 @@ QListWidget, QTextBrowser, QPlainTextEdit {
 }
 QListWidget#sessionList { font-size:15px; padding: 0; }
 QListWidget#sessionList::item { height: 30px; padding: 3px 5px; margin: 1px 0; border: none; border-radius: 6px; }
-QListWidget#sessionList::item:hover { background: @hover; }
-QListWidget#sessionList::item:selected { background: @selected; border: none; color: @ink; }
+/* 会话行：悬停/选中都是会话行那层中性灰（@selected 带蓝，用户会看成"淡蓝"）。 */
+QListWidget#sessionList::item:hover { background: @session_selected; }
+QListWidget#sessionList::item:selected { background: @session_selected; border: none; color: @ink; }
 QListWidget::item { padding: 5px 10px; margin: 2px 0; border: 1px solid transparent; border-radius: 6px; }
 QListWidget::item:hover { background: @hover; }
 QListWidget::item:selected { background: @selected; border: 1px solid transparent; color: @ink; }
@@ -344,9 +348,9 @@ class OutlineLabel(QLabel):
         stroke = self._stroke_width(font)
         # 描边向外扩，居中时要把它算进墨迹宽度，否则加粗后整体会偏左。
         ink = path.boundingRect().adjusted(-stroke / 2, 0, stroke / 2, 0)
-        metrics = QFontMetricsF(font)
-        # 横向按字形实际宽度对齐（含左 bearing），纵向按 ascent/descent 居中，
-        # 与 QLabel 自己排版时的视觉重心一致。
+        # 横向按字形实际宽度对齐（含左 bearing），纵向按**字形外接矩形**居中。
+        # 不能用 ascent/descent 行盒：CJK 字身比行盒矮一截（下伸部是空的），
+        # 按行盒居中会让大字标题整体偏下，上留白明显多于下留白。
         align = self.alignment()
         if align & Qt.AlignmentFlag.AlignRight:
             x = self.width() - ink.width() - ink.left()
@@ -354,7 +358,8 @@ class OutlineLabel(QLabel):
             x = (self.width() - ink.width()) / 2 - ink.left()
         else:
             x = -ink.left()
-        baseline = (self.height() - (metrics.ascent() + metrics.descent())) / 2 + metrics.ascent()
+        glyphs = path.boundingRect()
+        baseline = (self.height() - glyphs.height()) / 2 - glyphs.top()
         painter.translate(x, baseline)
         color = self.palette().color(self.foregroundRole())
         painter.fillPath(path, color)

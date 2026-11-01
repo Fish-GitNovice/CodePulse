@@ -1,4 +1,5 @@
-"""10 ms collection window followed by a coalesced native frame callback."""
+"""Coalesce stream updates while reserving UI time for input and painting."""
+import math
 import time
 
 from PySide6.QtCore import QObject, Qt, QTimer
@@ -9,6 +10,8 @@ class FrameBatcher(QObject):
         super().__init__(parent)
         self.commit = commit
         self.last_frame = 0.
+        self.last_finished = 0.
+        self.last_cost = 0.
         self.window = QTimer(self)
         self.frame = QTimer(self)
         for timer in (self.window, self.frame):
@@ -23,12 +26,21 @@ class FrameBatcher(QObject):
             self.window.start()
 
     def _request_frame(self):
-        remaining = max(0., 1/60-(time.monotonic()-self.last_frame))
-        self.frame.start(round(remaining*1000))
+        # Text does not need 60 layout passes a second. Expensive commits also
+        # need breathing room afterwards, otherwise ready timers monopolize
+        # the GUI thread even though the producer itself runs in a worker.
+        next_frame = max(self.last_frame + 1/30,
+                         self.last_finished + min(.100, self.last_cost * 2))
+        remaining = max(0., next_frame - time.monotonic())
+        self.frame.start(math.ceil(remaining*1000))
 
     def _commit(self):
         self.last_frame = time.monotonic()
-        self.commit(animate=True)
+        try:
+            self.commit(animate=True)
+        finally:
+            self.last_finished = time.monotonic()
+            self.last_cost = max(0., self.last_finished - self.last_frame)
 
     def stop(self):
         self.window.stop()

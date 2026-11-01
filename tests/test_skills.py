@@ -71,7 +71,7 @@ def test_catalog_builtin_and_project_user_precedence(tmp_path):
     write_skill(work / ".codepulse" / "skills", "commit", "project commit")
     write_skill(work / ".codepulse" / "skills", "custom", "custom skill")
     catalog = Catalog.load(work, user_dir=user)
-    assert catalog.names() == ["commit", "custom", "documents", "homework", "person", "research", "review", "spreadsheets", "test", "writing"]
+    assert catalog.names() == ["commit", "custom", "documents", "frontend", "homework", "person", "research", "review", "spreadsheets", "test", "writing"]
     assert catalog.get("commit").meta.description == "project commit"
     catalog.reload(work, user_dir=user)
     assert catalog.get("custom") is not None
@@ -192,7 +192,7 @@ def test_tui_startup_registers_builtin_skills_and_skill_list(monkeypatch, tmp_pa
 
     monkeypatch.setattr("codepulse.tui.app.new_provider", lambda config: Provider())
     app = CodePulseApp([ProviderConfig("offline", "openai", "unused", "offline")], new_default_registry(tmp_path), preferences_path=str(tmp_path / ".codepulse" / "settings.yaml"))
-    assert [skill.name for skill in app.skill_summaries()] == ["commit", "documents", "homework", "person", "research", "review", "spreadsheets", "test", "writing"]
+    assert [skill.name for skill in app.skill_summaries()] == ["commit", "documents", "frontend", "homework", "person", "research", "review", "spreadsheets", "test", "writing"]
     assert app.cmd_registry.lookup("commit") is not None
     async def check():
         async with app.run_test(size=(100, 32)) as pilot:
@@ -200,7 +200,7 @@ def test_tui_startup_registers_builtin_skills_and_skill_list(monkeypatch, tmp_pa
             await pilot.press("enter")
             await pilot.pause(0.2)
             blocks = "\n".join(str(widget.render()) for widget in app.query_one("#log", Transcript).query(".transcript-block"))
-            assert "Available skills (9):" in blocks
+            assert "Available skills (10):" in blocks
             assert "/commit" in blocks and "/review" in blocks and "/test" in blocks and "/person" in blocks
             assert "Type /<skill-name> to invoke a skill." in blocks
     asyncio.run(check())

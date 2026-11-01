@@ -7,7 +7,7 @@ from pathlib import Path
 from .environment import Environment, gather_environment
 from .capabilities import render_capabilities
 from .modules import Module, fixed_modules, optional_modules
-from .reminder import EXECUTE_DIRECTIVE, plan_reminder, system_reminder
+from .reminder import EXECUTE_DIRECTIVE, plan_reminder, reply_reminder, system_reminder
 from .skills_block import render_active_skills_block, render_skills_catalog
 from .budget import CATALOG_BYTES, INSTRUCTION_BYTES, MEMORY_BYTES, ROLE_BYTES, bounded_text, data_json
 
@@ -70,6 +70,7 @@ __all__ = [
     "gather_environment",
     "optional_modules",
     "plan_reminder",
+    "reply_reminder",
     "render_active_skills_block",
     "render_capabilities",
     "render_skills_catalog",

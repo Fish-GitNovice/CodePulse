@@ -52,6 +52,21 @@ def test_runtime_environment_contains_current_round_context(tmp_path):
     assert "当前模型: model-x" in environment.render()
 
 
+def test_runtime_environment_reports_reasoning_facts(tmp_path):
+    rendered = gather_environment('v5', 'qwen3.6-flash', tmp_path, reasoning_label='Max',
+                                  context_window=262144).render()
+
+    assert '推理强度: Max' in rendered
+    assert '上下文窗口: 262144 tokens' in rendered
+
+
+def test_runtime_environment_does_not_invent_reasoning_facts(tmp_path):
+    rendered = gather_environment('v5', 'model-x', tmp_path).render()
+
+    assert '推理强度' not in rendered
+    assert '上下文窗口' not in rendered
+
+
 def test_reminders_are_wrapped_and_transient():
     reminder = system_reminder("  only this request  ")
 
@@ -98,7 +113,7 @@ def test_agent_builds_request_with_dynamic_environment_and_transient_reminder(tm
     assert "当前模型: model-x" in request.system.environment
     assert request.reminder.startswith("<system-reminder>")
     assert all("<system-reminder>" not in message.content for message in conversation.history)
-    assert len(request.tools) == 14
+    assert len(request.tools) == 15
     assert 'validate_file' in {tool['name'] for tool in request.tools}
     assert 'ask_user' in {tool['name'] for tool in request.tools}
     assert events[-1].done

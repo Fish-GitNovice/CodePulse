@@ -13,8 +13,8 @@ QFont、偏好默认值、设置里的下拉）都从这里取，别就地再写
 from pathlib import Path
 from functools import lru_cache
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont, QFontDatabase, QGuiApplication
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QFont, QFontDatabase, QFontMetricsF, QGuiApplication, QPainter
 
 from .font_catalog import BODY_SIZE, FONT_FAMILY, FONT_STACK, FONT_STACK_CSS, UI_SIZE, font_css, font_families, font_weight
 
@@ -63,11 +63,55 @@ def font_base(font, fallback=None):
 def chat_line_height(size):
     return round(size * CHAT_LINE_HEIGHT_RATIO)
 
+
+# 视觉居中的位移缓存：字体 key → 需要上移的逻辑像素。
+_CENTRE_SHIFT: dict[str, float] = {}
+
+
+def visual_centre_shift(font: QFont) -> float:
+    """``AlignVCenter`` 居中后，文字还要上移多少才算视觉居中。
+
+    Qt 的垂直居中居的是 **ascent+descent 组成的行盒**，而 CJK 字形的墨迹
+    比行盒下沿高得多（下伸部那一截字身是空的）：行盒中心比字身中心低约
+    字号的 6%。直接 ``AlignVCenter`` 画出来，行内文字整体偏下——上面留白
+    比下面多，行越高越明显（侧栏会话行、胶囊按钮、卡片标题都是这样）。
+
+    这里用 cap height 近似字身中心（CJK 字身高度≈cap height，实测误差
+    0.1px），算出该上移多少。**只跟字体走、不跟文本内容走**：否则带下伸
+    部的行（g/p/y）和纯汉字的行会各自偏移，同一个列表里就高低不齐了。
+    """
+    key = font.key()
+    shift = _CENTRE_SHIFT.get(key)
+    if shift is None:
+        metrics = QFontMetricsF(font)
+        cap = metrics.capHeight()
+        if cap <= 0:  # 少数字体没有 cap height，按字号的常规比例兜底。
+            cap = metrics.ascent() * .72
+        shift = (metrics.ascent() - metrics.descent() - cap) / 2
+        _CENTRE_SHIFT[key] = shift
+    return shift
+
+
+def draw_text_centred(painter, rect, text, flags=Qt.AlignmentFlag.AlignLeft
+                      | Qt.AlignmentFlag.AlignVCenter, *, font=None):
+    """在 ``rect`` 里画一行**视觉居中**的文本（水平对齐由 ``flags`` 决定）。
+
+    单行文本一律走这里，别直接 ``painter.drawText(..., AlignVCenter, ...)``：
+    那样画出来会低一线。多行文本、行号、以及跟原生排版（QTextEdit）并排的
+    文字不要用——那里的基线必须由原生排版说了算。
+    """
+    if font is not None:
+        painter.setFont(font)
+    painter.save()
+    painter.translate(0.0, -visual_centre_shift(painter.font()))
+    painter.drawText(QRectF(rect), flags, text)
+    painter.restore()
+
 LIGHT_INK = "#202124"
-LIGHT_MUTED = "#626970"
+LIGHT_MUTED = "#767779"
 LIGHT_ERROR = "#b4233b"
 DARK_INK = "#e7e9ea"
-DARK_MUTED = "#a5acb4"
+DARK_MUTED = "#9b9c9f"
 DARK_ERROR = "#ff9a8c"
 
 INK = LIGHT_INK

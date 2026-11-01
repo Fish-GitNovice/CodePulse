@@ -71,3 +71,43 @@ def test_search_reaches_each_category_and_clears_removed_options(window):
     nav.setCurrentRow(0)
     settle(window)
     assert page.findChild(FontSizeChoice, 'appearance_chat_font_size').isVisible()
+
+
+def test_section_end_rows_do_not_repeat_the_divider(window):
+    """分节末尾的行不再画底线。
+
+    分节之间靠下一节的顶线分隔。末尾行如果也画底线，两条线之间只隔一段
+    内容列间距，看起来就是两条并排的连续线条——通用页每个分节都会出现。
+    """
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QColor
+
+    from codepulse import desktop_theme as theme
+
+    window._open_settings_now()
+    page = window._settings_dialog
+    page.findChild(QListWidget, 'settingsCategories').setCurrentRow(0)
+    settle(window)
+
+    rows = {row.title.text(): row for row in page.findChildren(SettingRow)}
+    assert rows['字号大小']._ends_section()
+    assert rows['流式显示动效']._ends_section()
+    assert not rows['用量']._ends_section()
+
+    image = page.grab().toImage()
+    dpr = page.devicePixelRatioF()
+    canvas = QColor(theme.token('canvas'))
+
+    def has_divider(row):
+        bottom = row.mapTo(page, QPoint(0, row.height() - 1))
+        x = int((bottom.x() + row.width() / 2) * dpr)
+        first = int((bottom.y() + 0.5) * dpr)
+        for y in range(first, min(first + 3, image.height())):
+            color = QColor(image.pixel(x, y))
+            if abs(color.red() - canvas.red()) + abs(color.green() - canvas.green()) \
+                    + abs(color.blue() - canvas.blue()) > 6:
+                return True
+        return False
+
+    assert has_divider(rows['用量'])
+    assert not has_divider(rows['字号大小'])

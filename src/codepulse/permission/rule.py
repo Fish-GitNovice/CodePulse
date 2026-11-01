@@ -219,7 +219,7 @@ class RuleSet:
     def _matches_rule(self, rule: Rule, tool: str, value: str) -> bool:
         if rule.tool != "*" and not fnmatch.fnmatchcase(tool, rule.tool):
             return False
-        if tool in {"read", "read_image", "read_document_image", "validate_file", "write", "edit", "generate_image", "generate_video"}:
+        if tool in {"read", "read_image", "review_ui", "read_document_image", "validate_file", "write", "edit", "generate_image", "generate_video"}:
             candidate = Path(value).expanduser()
             if not candidate.is_absolute():
                 candidate = self.cwd / candidate

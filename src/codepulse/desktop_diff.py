@@ -9,6 +9,7 @@ from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QLabel
 
 from . import desktop_theme as theme
+from .desktop_typography import draw_text_centred
 
 ADDED_COLOR = "#00ae54"
 REMOVED_COLOR = "#df2626"
@@ -31,8 +32,7 @@ class DiffStatsLabel(QLabel):
                 color = ADDED_COLOR if part.startswith("+") else REMOVED_COLOR if part.startswith(("−", "-")) else None
                 painter.setPen(theme.color(color) if color else self.palette().windowText().color())
                 width = painter.fontMetrics().horizontalAdvance(part)
-                painter.drawText(QRectF(x, area.y(), width, area.height()),
-                                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, part)
+                draw_text_centred(painter, QRectF(x, area.y(), width, area.height()), part)
                 x += width
 
 

@@ -42,6 +42,34 @@ def test_font_search_opens_the_compact_conversation_size_setting(window):
         assert rows[0].control.palette().color(rows[0].control.foregroundRole()).name() == theme.token("ink")
 
 
+def test_sidebar_click_surface_is_the_neutral_session_grey(window):
+    """侧栏里点中/悬停那一层必须是中性灰——参考图里侧栏没有一处偏蓝。
+
+    空间行原来用 `hover`(#f0f2f5)、导航按钮用 `sidebar_hover`(#e0e4e9)，两个都
+    带蓝偏；点完焦点留在按钮上，整块就一直是"淡蓝"的。
+    """
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QImage, QPainter, QRegion
+    from PySide6.QtWidgets import QWidget
+
+    def fill(widget):
+        # 悬停/聚焦是同一条绘制分支，直接顶掉 `underMouse()` 更稳定。
+        widget.underMouse = lambda: True
+        image = QImage(widget.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        try:
+            widget.render(painter, QPoint(0, 0), QRegion(), QWidget.RenderFlag.DrawChildren)
+        finally:
+            painter.end()
+        # 行右端既没有图标也没有文字，采到的就是底色。
+        return image.pixelColor(image.width() - 6, image.height() // 2)
+
+    neutral = theme.token_color("session_selected")
+    assert fill(window.project_buttons[window.project]) == neutral
+    assert fill(window.schedules_button) == neutral
+
+
 def test_project_row_discloses_history_and_only_session_selection_switches_directory(window):
     current_project, current_session = window.project, window.session_id
     second = window.project / "second"
