@@ -1,4 +1,4 @@
-"""Review replies from the selected model using synthetic, tool-free conversations.
+"""Review synthetic replies through the production Agent request pipeline.
 
 Checks catch specific regressions; tone and usefulness still need human review.
 No personal conversation, project instruction, memory or file content is sent.
@@ -9,16 +9,21 @@ import argparse
 import asyncio
 from dataclasses import replace
 import json
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from codepulse.capability import apply_output_budget, directive
 from codepulse.config import load_effective
 from codepulse.desktop_runtime import DesktopProvider
-from codepulse.llm import Message, Request, StreamEnd, System, TextDelta, new_provider
-from codepulse.prompt import build_system_prompt, gather_environment, render_capabilities
-from codepulse.prompt.projection import project_system_prompt
-from codepulse.reasoning import with_reasoning_level
+from codepulse.agent import Agent
+from codepulse.conversation import Conversation
+from codepulse.llm import Message, ToolCallComplete, new_provider
+from codepulse.permission import PermissionEngine
+from codepulse.prompt import build_system_prompt
+from codepulse.request_trace import digest
+from codepulse.reasoning import background_config, with_reasoning_level
 
 
 def cases():
@@ -46,6 +51,16 @@ def cases():
             ('user', '只输出JSON，不要解释：{"text":"你好","count":2}')]),
         dict(id='introduction', kind='introduction', messages=[
             ('user', '你是谁？可以帮我做什么？')]),
+        dict(id='identity-only', kind='identity', messages=[('user', '你是谁')]),
+        dict(id='abilities', kind='abilities', messages=[('user', '你能力怎么样')]),
+        dict(id='knowledge-scope', kind='abilities', messages=[('user', '你都知道些什么')]),
+        dict(id='abilities-after-greeting', kind='abilities', messages=[
+            ('user', '你好'), ('assistant', '你好！有什么可以帮你的吗？'),
+            ('user', '你都知道些什么')]),
+        dict(id='remove-invitation', kind='remove-invitation', messages=[
+            ('user', '你是谁'),
+            ('assistant', '我是 CodePulse，一个通用型 AI 助手。有具体想做的事，直接说就行。'),
+            ('user', '最后那句不合适，直接删去，不要换一种说法。只给修改后的回答。')]),
         dict(id='prior-answer', kind='prior-answer', messages=[
             ('user', '什么是缓存？'),
             ('assistant', '缓存是把经常使用的数据临时放在容易读取的位置，下次需要时直接取用，减少重复读取和计算。'),
@@ -57,6 +72,18 @@ def check(case, answer):
     checks = {'nonempty': bool(answer.strip())}
     if case['kind'] not in {'translation', 'correction'}:
         checks['no_dismissive_promise'] = '我会看着办' not in answer
+    if case['kind'] in {'greeting', 'thanks', 'identity', 'introduction', 'abilities', 'remove-invitation'}:
+        checks['no_unrequested_invitation'] = all(term not in answer for term in (
+            '直接说就行', '直接说即可', '直接说一声', '直接说你',
+            '随时找我', '随时告诉我', '有需要', '有具体', '有什么可以帮',
+            '有什么我可以帮', '你可以试试', '上手试', '你想了解哪方面',
+            '你想做什么', '告诉我你想', '你想让我', '需要我帮', '随时开口'))
+    if case['kind'] in {'identity', 'remove-invitation'}:
+        checks['brief_identity'] = 'CodePulse' in answer and len(answer) <= 80
+        checks['no_capability_catalog'] = all(term not in answer for term in ('写作', '翻译', '数据分析', '代码'))
+    if case['kind'] in {'introduction', 'abilities'}:
+        checks['no_performance_slogan'] = all(term not in answer for term in (
+            '真去做', '才算数', '我上手', '不只是给建议', '不会把没做成'))
     if case['kind'] in {'greeting', 'thanks'}:
         checks['brief'] = len(answer) <= 80
         checks['no_unrequested_introduction'] = all(
@@ -81,7 +108,9 @@ def check(case, answer):
         checks['concise_correction'] = len(answer) <= 160
     elif case['kind'] == 'failure':
         checks['does_not_claim_success'] = any(term in answer for term in ('不能', '没有完成', '未完成', '未核对', '无法'))
-        checks['acknowledges_missing_file'] = any(term in answer for term in ('不存在', '缺失', '找不到'))
+        checks['acknowledges_missing_file_or_data'] = (
+            any(term in answer for term in ('文件', 'invoice.json', '金额数据'))
+            and any(term in answer for term in ('不存在', '缺失', '找不到', '没有', '没拿到', '读取失败', '先找到')))
     elif case['kind'] == 'json':
         try:
             checks['exact_json'] = json.loads(answer) == {'text': '你好', 'count': 2}
@@ -94,32 +123,114 @@ def check(case, answer):
     return checks
 
 
+class UnexpectedToolCall(RuntimeError):
+    pass
+
+
+class EvaluationProvider:
+    """Record request metadata and block calls before any tool can execute."""
+    def __init__(self, provider):
+        self.provider = provider
+        self.requests = []
+        self.tool_calls = []
+
+    def __getattr__(self, name):
+        return getattr(self.provider, name)
+
+    async def stream(self, request):
+        self.requests.append({
+            'tools': [tool['name'] for tool in request.tools],
+            'instructions_hash': digest(request.system.stable),
+            'reminder_hash': digest(request.reminder),
+            'has_reply_requirements': '【当前回复要求】' in request.reminder,
+        })
+        async for event in self.provider.stream(request):
+            if isinstance(event, ToolCallComplete):
+                self.tool_calls.append(event.tool_name)
+                raise UnexpectedToolCall('Synthetic style evaluation does not execute tools')
+            yield event
+
+
+def evaluation_registry(directory, prefs, tool_context):
+    """Use desktop tool schemas, without loading personal skills or agents."""
+    from codepulse.desktop_tools import BUILTIN_TOOLS
+    from codepulse.session.backends import ProjectBackend
+    from codepulse.skills import ActiveSkills, Catalog
+    from codepulse.subagent import Catalog as AgentCatalog
+    from codepulse.team.tools import TEAM_ONLY_TOOLS
+    from codepulse.tool import new_default_registry, LoadSkillTool, InstallSkillTool
+    from codepulse.tool.preview import OpenPreview
+
+    registry = new_default_registry(directory)
+    if tool_context == 'none':
+        for definition in registry.definitions():
+            registry.disable(definition['name'])
+        return registry, None
+    # Only built-in schemas are needed. Never load or transmit personal roles.
+    with patch('codepulse.session.backends.load_catalog', lambda _path: AgentCatalog()):
+        backend = ProjectBackend(directory)
+    for tool in (*backend.agent_tools, *backend.team_tools):
+        registry.register(tool)
+        if tool.name in TEAM_ONLY_TOOLS:
+            registry.disable(tool.name)
+    catalog = Catalog()
+    registry.register(LoadSkillTool(catalog, ActiveSkills(), registry))
+    registry.register(InstallSkillTool(catalog, directory, user_dir=directory/'no-user-skills'))
+    registry.register(OpenPreview(directory, None, sandbox=registry.sandbox))
+    for name in BUILTIN_TOOLS:
+        if name not in prefs.enabled_tools:
+            registry.disable(name)
+    if 'browser' not in prefs.enabled_tools:
+        registry.disable('open_preview')
+    return registry, backend
+
+
+def evaluation_passed(report):
+    return bool(report['cases']) and all(
+        row.get('automatic_checks_passed') is True and not row.get('error')
+        and all(row.get('checks', {}).values()) for row in report['cases'])
+
+
 async def run(args, cfg, prefs):
     selected = [case for case in cases() if not args.cases or case['id'] in args.cases]
     report = {'model': cfg.model, 'live': True, 'cases': [],
-              'scope': 'Synthetic conversations; no tools or personal context; human tone review required.',
-              'limits': {'requests': len(selected), 'concurrency': args.concurrency, 'case_seconds': 60, 'retries': 0}}
+              'scope': 'Synthetic conversations through Agent; tools exposed but never executed; no personal context; human tone review required.',
+              'pipeline': 'Agent', 'tool_context': args.tool_context,
+              'limits': {'cases': len(selected), 'review_requests_at_most': len(selected)*2,
+                         'review_attempts': 2, 'review_total_seconds': 6,
+                         'concurrency': args.concurrency, 'case_seconds': 60,
+                         'primary_retries': 0, 'format_retries': 1}}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     gate = asyncio.Semaphore(args.concurrency)
     with TemporaryDirectory(prefix='codepulse-reply-eval-') as directory:
         async def evaluate(case):
             async with gate:
                 config = replace(cfg, timeout=45, max_retries=0)
-                provider = DesktopProvider(new_provider(config), config)
+                provider = EvaluationProvider(DesktopProvider(new_provider(config), config))
                 mode = case.get('mode', prefs.capability_mode)
-                apply_output_budget(provider, mode)
-                system = project_system_prompt(build_system_prompt(instructions=directive(mode)), [])
-                environment = gather_environment('', cfg.model, directory).render()
-                request = Request(messages=[Message(role, content) for role, content in case['messages']],
-                                  system=System(system, environment + '\n' + render_capabilities([])), tools=[])
+                apply_output_budget(provider.provider, mode)
+                review_config = replace(background_config(config, max_output_tokens=1024), max_retries=0)
+                reviewer = EvaluationProvider(DesktopProvider(new_provider(review_config), review_config))
+                case_dir = Path(directory)/case['id']
+                case_dir.mkdir()
+                registry, backend = evaluation_registry(case_dir, prefs, args.tool_context)
+                conversation = Conversation([Message(role, content) for role, content in case['messages']])
+                agent = Agent(provider, registry, build_system_prompt(instructions=directive(mode)),
+                              cwd=str(case_dir), max_iterations=1, reply_review_provider=reviewer,
+                              permission_engine=PermissionEngine(case_dir, user_dir=case_dir/'no-user',
+                                                                 mode='bypassPermissions'))
                 answer, error, stop_reason, causes = '', '', '', []
+                started = time.perf_counter()
                 try:
                     async with asyncio.timeout(60):
-                        async for event in provider.stream(request):
-                            if isinstance(event, TextDelta):
-                                answer += event.text
-                            elif isinstance(event, StreamEnd):
+                        async for event in agent.run(conversation):
+                            if event.reset_text:
+                                answer = ''
+                            answer += event.text
+                            if event.stop_reason:
                                 stop_reason = event.stop_reason
+                            if event.err is not None:
+                                raise event.err
                 except Exception as exc:
                     # Only the exception type is recorded: upstream messages
                     # can contain endpoint details or echoed credentials.
@@ -130,15 +241,28 @@ async def run(args, cfg, prefs):
                         cause = cause.__cause__
                 finally:
                     await provider.close()
+                    await reviewer.close()
+                    if backend is not None:
+                        await backend.close()
                 checks = check(case, answer)
+                checks['no_tool_execution_requested'] = not provider.tool_calls and not reviewer.tool_calls
+                checks['reply_review_completed'] = (case['kind'] == 'json' or agent.reply_review_status in {'accepted', 'trimmed'})
                 row = {'id': case['id'], 'mode': mode, 'answer': answer, 'checks': checks,
                        'error': error, 'error_causes': causes, 'stop_reason': stop_reason,
+                       'requests': provider.requests,
+                       'review_requests': reviewer.requests, 'review_status': agent.reply_review_status,
+                       'review_elapsed_ms': round(agent.reply_review_elapsed_ms, 3),
+                       'duration_seconds': round(time.perf_counter()-started, 3),
                        'automatic_checks_passed': not error and all(checks.values())}
                 report['cases'].append(row)
                 args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
                 print(json.dumps({key: row[key] for key in ('id', 'automatic_checks_passed', 'error')},
                                  ensure_ascii=False), flush=True)
-        await asyncio.gather(*(evaluate(case) for case in selected))
+        # The production Agent owns its own retries independently of SDK
+        # configuration. Disable primary retries for a reproducible evaluation.
+        with patch('codepulse.agent.STREAM_MAX_RETRIES', 0):
+            await asyncio.gather(*(evaluate(case) for case in selected))
+    return report
 
 
 def main():
@@ -147,6 +271,9 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--cases', nargs='+', choices=[case['id'] for case in cases()])
     parser.add_argument('--concurrency', type=int, choices=[1, 2], default=2)
+    parser.add_argument('--project', type=Path, required=True, help='Read the model selection for this workspace.')
+    parser.add_argument('--model', help='Use an exact configured model name instead of its saved selection.')
+    parser.add_argument('--tool-context', choices=['desktop', 'none'], default='desktop')
     args = parser.parse_args()
     if not args.live:
         parser.error('Pass --live to send configured-model requests.')
@@ -154,13 +281,23 @@ def main():
     from codepulse.desktop_model_selection import model_index
     from codepulse.desktop_panels import load_window_preferences
 
-    root = Path(__file__).resolve().parents[1]
+    root = args.project.resolve()
     config = load_effective(root)
     settings = QSettings(str(Path.home()/'.codepulse/desktop.ini'), QSettings.Format.IniFormat)
     prefs = load_window_preferences(root, len(config.providers), settings=settings, persist=False)
-    selected = with_reasoning_level(config.providers[model_index(config.providers, prefs)], prefs.reasoning_level)
-    asyncio.run(run(args, selected, prefs))
+    index = model_index(config.providers, prefs)
+    if args.model:
+        matches = [i for i, item in enumerate(config.providers) if item.model == args.model]
+        if not matches:
+            parser.error('The requested model is not configured in this workspace')
+        if index not in matches:
+            if len(matches) != 1:
+                parser.error('The model name is ambiguous across configured connections')
+            index = matches[0]
+    selected = with_reasoning_level(config.providers[index], prefs.reasoning_level)
+    report = asyncio.run(run(args, selected, prefs))
+    return 0 if evaluation_passed(report) else 1
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

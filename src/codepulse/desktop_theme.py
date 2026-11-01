@@ -9,7 +9,8 @@ from __future__ import annotations
 import re
 from contextlib import contextmanager
 
-from PySide6.QtGui import QColor, QPen
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QPalette, QPen
 
 from .desktop_typography import DARK_ERROR, DARK_INK, DARK_MUTED, LIGHT_ERROR, LIGHT_INK, LIGHT_MUTED
 
@@ -21,6 +22,10 @@ THEME_CHOICES = (
     ("深色", DARK),
 )
 DEFAULT_THEME = LIGHT
+# Navigation, lists and text selections share neutral surfaces. Checked
+# indicators have their own neutral fill so white ticks remain legible.
+_LIGHT_SELECTION = '#ebebeb'
+_DARK_SELECTION = '#2c303a'
 
 # Semantic colors are independently tuned for white and black surfaces.
 # User bubbles use a subdued surface; their text keeps the theme's normal ink.
@@ -34,11 +39,11 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            # Sampled from the user's latest sidebar reference (2026-10-29).
            'sidebar': '#f7f7f7',
            'sidebar_veil': '#f7f7f7',
-           'sidebar_hover': '#e0e4e9',
-           'sidebar_selected': '#d6dce4',
+           'sidebar_hover': '#f0f0f0',
+           'sidebar_selected': _LIGHT_SELECTION,
            # 侧栏会话行的"当前这条"底色：参考图给的是中性浅灰（不带蓝），
            # 压在 #f7f7f7 的侧栏上刚好一层。
-           'session_selected': '#ebebeb',
+           'session_selected': _LIGHT_SELECTION,
            'session_meta': '#757575',
            'sidebar_border': '#dde3e7',
            'canvas': '#ffffff',
@@ -53,16 +58,30 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'shell_scrollbar': '#d7d8d8',
            'artifact_hover': '#e7e7e7',
            'artifact_pressed': '#dddddd',
-           'hover': '#f0f2f5',
+           'hover': '#f0f0f0',
            'window_hover': '#e1e1e1',
-           'selected': '#e9ecf0',
+           'selected': _LIGHT_SELECTION,
+           'checked': '#666666',
+           'checked_ink': '#ffffff',
            'border': '#e3e8ed',
            'border_strong': '#cdd6df',
            'hairline': '#dde3e7',
+           # 中性灰边框：设置页的卡片/输入框用它。带蓝调的 border 在整片白底上
+           # 会泛出一层冷色，排一列卡片时尤其明显（参考稿是纯中性灰）。
+           'line': '#e4e4e7',
+           'line_strong': '#d6d6da',
+           # 状态点用的鲜绿：positive 是"文字用的深绿"，压在白底上偏暗。
+           'live': '#22c55e',
+           # 卡片里的「删除」：danger 是给确认弹窗用的深砖红，压在白卡片上发闷，
+           # 参考稿是一眼能认出的鲜红。
+           'danger_ink': '#ef4444',
+           # 内联面板的浅灰底：比 hover 更淡（#f5f5f7），白底页面上像一层薄雾，
+           # 不会把面板压成"另一块灰色控件"。
+           'wash': '#f5f5f7',
            'ink': '#111827',
            'ink_soft': '#4b5563',
-           'muted': '#6b7280',
-           'activity_ink': '#767779',
+           'muted': LIGHT_MUTED,
+           'activity_ink': LIGHT_MUTED,
            'activity_hover': '#111827',
            'faint': '#9ca3af',
            'accent': '#2563eb',
@@ -99,8 +118,8 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
           'sidebar': '#111317',
           'sidebar_veil': '#111317',
           'sidebar_hover': '#24272f',
-          'sidebar_selected': '#2c303a',
-          'session_selected': '#2c303a',
+          'sidebar_selected': _DARK_SELECTION,
+          'session_selected': _DARK_SELECTION,
           'session_meta': '#8b919c',
           'sidebar_border': '#2b3038',
           'canvas': '#16181d',
@@ -117,14 +136,21 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
           'artifact_pressed': '#383d48',
           'hover': '#24272f',
           'window_hover': '#343841',
-          'selected': '#2c303a',
+          'selected': _DARK_SELECTION,
+          'checked': '#777777',
+          'checked_ink': '#ffffff',
           'border': '#2b3038',
           'border_strong': '#3a424c',
           'hairline': '#2b3038',
+          'line': '#2f333a',
+          'line_strong': '#3d434c',
+          'live': '#3ddc84',
+          'danger_ink': '#f87171',
+          'wash': '#1f2229',
           'ink': '#f3f4f6',
           'ink_soft': '#b0b7c3',
-          'muted': '#949cab',
-          'activity_ink': '#9b9c9f',
+          'muted': DARK_MUTED,
+          'activity_ink': DARK_MUTED,
           'activity_hover': '#f3f4f6',
           'faint': '#717b8b',
           'accent': '#3b82f6',
@@ -168,6 +194,13 @@ def token(name: str, fallback: str = "") -> str:
 
 def token_color(name: str, fallback: str = "#000000") -> QColor:
     return QColor(token(name, fallback))
+
+
+def paint_sidebar_row_background(painter, rect):
+    """Keep space and conversation row highlights on the same surface."""
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(token_color("session_selected"))
+    painter.drawRoundedRect(rect, 7, 7)
 
 
 def border_pen(name: str = "border") -> QPen:
@@ -462,7 +495,23 @@ def set_theme(name: str, *, app=None) -> str:
     from . import desktop_typography
 
     desktop_typography.set_dark(_dark)
+    _refresh_selection_palette(app)
     return chosen
+
+
+def _refresh_selection_palette(app=None):
+    """Cover native controls and detached dialogs that have no local QSS."""
+    from PySide6.QtWidgets import QApplication
+
+    application = app if isinstance(app, QApplication) else QApplication.instance()
+    if not isinstance(application, QApplication):
+        return
+    palette = application.palette()
+    for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive, QPalette.ColorGroup.Disabled):
+        palette.setColor(group, QPalette.ColorRole.Highlight, token_color('selected'))
+        palette.setColor(group, QPalette.ColorRole.HighlightedText, token_color('ink'))
+    if palette != application.palette():
+        application.setPalette(palette)
 
 
 def system_scheme_changed(app=None):
@@ -741,6 +790,6 @@ def refresh_widgets(root=None) -> None:
 __all__ = [
     "DARK", "DEFAULT_THEME", "DESIGN_TOKENS", "LIGHT", "LIGHT_ISLAND_PROPERTY",
     "SYSTEM", "THEME_CHOICES", "accent", "color", "css", "current", "is_dark",
-    "make_light_island", "refresh_widgets", "resolve", "set_theme", "style_widget",
+    "make_light_island", "paint_sidebar_row_background", "refresh_widgets", "resolve", "set_theme", "style_widget",
     "system_scheme_changed", "token", "token_color", "tokens", "border_pen", "outline_pen",
 ]

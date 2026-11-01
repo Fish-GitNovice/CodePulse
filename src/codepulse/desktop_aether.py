@@ -17,7 +17,8 @@ from .desktop_popup import POPUP_MARGIN, PopupToggle, WhitePopup, popup_open
 from .desktop_ui import (
     ChevronAnimator, HoverSuppressionMixin, KeyboardFocusMixin, SectionHeading, draw_chevron, ui_font, elide,
 )
-from .desktop_typography import text_font, ui_px, set_ui_height
+from .desktop_typography import draw_text_centred, text_font, ui_px, set_ui_height
+from .desktop_scrollbars import RevealScrollBar
 from .glass.surface import permission_icon, window_corner_radius, window_surface_path
 
 
@@ -101,11 +102,11 @@ class StarterButton(QPushButton):
             glyph(self.symbol, theme.token("accent"), self.devicePixelRatioF()).paint(p, 12, 14, 18, 18)
             p.setPen(theme.token_color("ink_soft"))
             p.setFont(ui_font(15, 500))
-            p.drawText(QRectF(38, 8, self.width()-46, 28), Qt.AlignmentFlag.AlignVCenter, self.title)
+            draw_text_centred(p, QRectF(38, 8, self.width()-46, 28), self.title)
             p.setPen(theme.token_color("muted"))
             p.setFont(ui_font(13))
-            p.drawText(QRectF(12, 38, self.width()-24, 24), Qt.AlignmentFlag.AlignVCenter,
-                       elide(self.detail, ui_font(13), self.width()-24))
+            draw_text_centred(p, QRectF(12, 38, self.width()-24, 24),
+                              elide(self.detail, ui_font(13), self.width()-24))
 
 
 class NavigationButton(QPushButton):
@@ -122,28 +123,32 @@ class NavigationButton(QPushButton):
         with QPainter(self) as p:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             area = QRectF(self.rect()).adjusted(.7, .7, -.7, -.7)
-            fill = "accent_soft" if self.isChecked() else "sidebar_hover" if self.underMouse() or self.hasFocus() else "sheet" if self.elevated else "sidebar"
+            # 悬停/聚焦与会话行同一层中性灰：`sidebar_hover`(#e0e4e9) 带蓝，
+            # 点完按钮焦点留在上面，整块就一直是"淡蓝"的。
+            fill = ("session_selected" if self.isChecked() or self.underMouse() or self.hasFocus()
+                    else "sheet" if self.elevated else "sidebar")
             p.setBrush(theme.token_color(fill))
             p.setPen(theme.border_pen() if self.elevated else Qt.PenStyle.NoPen)
             # 悬停/选中底一律圆角：侧栏底部的「设置」以前画直角矩形，比上面
             # 每一项都硬一截，用户报过「就它是方角」。
             radius = 8 if self.compact else 10
             p.drawRoundedRect(area, radius, radius)
-            ink = "accent" if self.isChecked() else "ink_soft"
+            ink = "ink_soft"
             icon_size = 16 if self.compact else 20
             glyph(self.symbol, theme.token(ink), self.devicePixelRatioF(), size=icon_size).paint(
                 p, 12, (self.height()-icon_size)//2, icon_size, icon_size)
             p.setPen(theme.token_color(ink))
             p.setFont(ui_font(13 if self.compact else 15, 500))
-            p.drawText(QRectF(34 if self.compact else 38, 0, self.width()-90, self.height()),
-                       Qt.AlignmentFlag.AlignVCenter, self.text())
+            draw_text_centred(p, QRectF(34 if self.compact else 38, 0, self.width()-90, self.height()),
+                              self.text())
             trailing = self.property("trailing") or ""
             p.setPen(theme.token_color("muted"))
             p.setFont(ui_font(12))
-            p.drawText(area.adjusted(0, 0, -12, 0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, str(trailing))
+            draw_text_centred(p, area.adjusted(0, 0, -12, 0), str(trailing),
+                              Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
 
-class ProjectRow(QPushButton):
+class ProjectRow(KeyboardFocusMixin, QPushButton):
     """侧栏空间行：文件夹（合着/打开）+ 名称 +（悬停时）行尾「+」。
 
     空间导航只有这一处：一行一个空间，点开一个空间，它下面的会话直接列在下面
@@ -203,7 +208,7 @@ class ProjectRow(QPushButton):
                       self.ACTION_SIZE, self.ACTION_SIZE)
 
     def _shows_plus(self):
-        return self.underMouse() or self.hasFocus()
+        return self.underMouse() or self.paints_keyboard_focus()
 
     def enterEvent(self, event):
         super().enterEvent(event)
@@ -224,6 +229,9 @@ class ProjectRow(QPushButton):
     def mousePressEvent(self, event):
         # 「+」的命中判定不看悬停：合成点击（和辅助输入）落在这一小块时
         # 也应该新建会话，而不是把空间开合一次。
+        # Clicking an already keyboard-focused row does not emit focusInEvent.
+        self._keyboard_focus = False
+        self.update()
         if event.button() == Qt.MouseButton.LeftButton and self._plus_rect().contains(event.position()):
             self._plus_armed = True
             event.accept()
@@ -245,11 +253,10 @@ class ProjectRow(QPushButton):
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             area = QRectF(self.rect()).adjusted(1, 1, -1, -1)
             # 空间行不跟随"当前会话"涂底色：高亮只属于被点的那一行会话，
-            # 这里只剩悬停/聚焦一层反馈。
-            if self.underMouse() or self.hasFocus():
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(theme.token_color("hover"))
-                p.drawRoundedRect(area, 7, 7)
+            # 这里只剩悬停/聚焦一层反馈。这一层用会话行同款中性灰——原来的
+            # `hover`(#f0f2f5) 带蓝偏，压在 #f7f7f7 的侧栏上就是"淡蓝"的一块。
+            if self.underMouse() or self.paints_keyboard_focus():
+                theme.paint_sidebar_row_background(p, area)
             middle = area.center().y()
             folder = glyph(self._icon_name(), theme.token("muted"),
                            self.devicePixelRatioF(), self.ICON_SIZE)
@@ -259,11 +266,11 @@ class ProjectRow(QPushButton):
             p.setFont(name_font)
             p.setPen(theme.token_color("ink_soft"))
             width = max(1, self.width() - self.TEXT_LEFT - self.COUNT_RESERVE)
-            p.drawText(QRectF(self.TEXT_LEFT, area.top(), width, area.height()),
-                       Qt.AlignmentFlag.AlignVCenter, elide(self.text(), name_font, width))
+            draw_text_centred(p, QRectF(self.TEXT_LEFT, area.top(), width, area.height()),
+                              elide(self.text(), name_font, width))
             if self._shows_plus():
                 # 用两笔线画「+」而不是字体字形：小字号下加号容易被抗锯齿吃细。
-                pen = QPen(theme.token_color("accent" if self._plus_hover else "muted"),
+                pen = QPen(theme.token_color("ink_soft" if self._plus_hover else "muted"),
                            1.5 if self._plus_hover else 1.3)
                 pen.setCapStyle(Qt.PenCapStyle.RoundCap)
                 p.setPen(pen)
@@ -405,9 +412,8 @@ class WorkspacePicker(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
             painter.setFont(font)
             painter.setPen(theme.token_color("ink_soft"))
             width = self.width() - 34 - 24
-            painter.drawText(QRectF(32, 0, width, self.height()),
-                             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                             elide(self._title, font, max(1, width)))
+            draw_text_centred(painter, QRectF(32, 0, width, self.height()),
+                              elide(self._title, font, max(1, width)))
             draw_chevron(painter, QPointF(self.width()-14, self.height()/2), size=3.2,
                          color=theme.token_color("faint"), direction="down",
                          angle=self.chevron.angle)
@@ -472,8 +478,8 @@ class WorkspaceRow(QPushButton):
             if self.add:
                 painter.setPen(theme.token_color("muted"))
                 painter.setFont(ui_font(17, 500))
-                painter.drawText(QRectF(left, 0, 20, self.height()),
-                                 Qt.AlignmentFlag.AlignCenter, "+")
+                draw_text_centred(painter, QRectF(left, 0, 20, self.height()), "+",
+                                  Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
                 left += 24
             else:
                 glyph("folder_menu", theme.token("ink_soft"), self.devicePixelRatioF(), 18).paint(
@@ -482,9 +488,8 @@ class WorkspaceRow(QPushButton):
             font = ui_font(14, 400)
             painter.setFont(font)
             painter.setPen(theme.token_color("ink"))
-            painter.drawText(QRectF(left, 0, self.width()-left-30, self.height()),
-                             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                             elide(self.text(), font, max(1, self.width()-left-30)))
+            draw_text_centred(painter, QRectF(left, 0, self.width()-left-30, self.height()),
+                              elide(self.text(), font, max(1, self.width()-left-30)))
             if self.checked:
                 pen = QPen(theme.token_color("ink_soft"), 1.5)
                 pen.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -793,7 +798,7 @@ def build_navigation(n):
     from .desktop_shell import WORKSPACE_HEADER_HEIGHT
     n.sidebar_header = QWidget()
     n.sidebar_header.setObjectName('sidebarHeader')
-    n.sidebar_header.setFixedHeight(WORKSPACE_HEADER_HEIGHT)
+    set_ui_height(n.sidebar_header, WORKSPACE_HEADER_HEIGHT)
     brand = QHBoxLayout(n.sidebar_header)
     brand.setContentsMargins(2, 0, 0, 0)
     brand.setSpacing(8)
@@ -912,6 +917,7 @@ def build_navigation(n):
     w.recent_box = SessionList()
     w.recent_box.setObjectName("sessionList")
     w.recent_box.setProperty("compactConversation", True)
+    w.recent_box.setProperty("runningIndicator", True)
     w.recent_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
     w.recent_box.setItemDelegate(ConversationDelegate(w.recent_box))
     w.recent_box.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -953,8 +959,10 @@ def build_navigation(n):
     topbar.insertWidget(topbar.indexOf(w.destination_title) + 1, w.theme_toggle)
 
     QShortcut(QKeySequence("Ctrl+\\"), w, activated=w._toggle_sidebar)
-    if w._settings.value("navigation/collapsed", False, type=bool):
-        w.navigation_sidebar.hide()
+    # 上次的开合状态由窗口自己恢复：没有记录时默认展开，且顺手把工具栏
+    # 按钮的勾选态对齐（以前这里只 hide()，没记录时控件停在构造期的隐藏
+    # 态，按钮图标会和真实状态相反）。
+    w._restore_sidebar_state()
     w.side_toggle.setText("")
     w.side_toggle.setProperty("navigationGlyph", "tree")
     refresh_navigation(n)
@@ -965,19 +973,19 @@ def refresh_navigation(n):
     theme.style_widget(w.navigation_sidebar,
         "QFrame#aetherSidebar { background:transparent; border:0; }"
         "QPushButton#aetherNav { text-align:left; padding:8px 12px; border-radius:10px; color:@ink_soft; }"
-        "QPushButton#aetherNav:checked { background:@accent_soft; color:@accent; }"
+        "QPushButton#aetherNav:checked { background:@selected; color:@ink_soft; }"
         "QPushButton#aetherNewChat { background:@sheet; border:1px solid @border; border-radius:11px; padding:8px 10px; font-size:14px; text-align:left; }"
         "QPushButton#aetherNewChat:hover { border-color:@border_strong; }"
         "QLabel#brand { font-size:17px; font-weight:700; }"
         "QPushButton#sideTool { border:0; border-radius:6px; padding:0; background:transparent; }"
         "QPushButton#sideTool:hover { background:@hover; }"
         "QPushButton#sideTool:focus { background:@hover; }"
-        "QPushButton#sideTool:checked { background:@accent_soft; }"
+        "QPushButton#sideTool:checked { background:@selected; color:@ink_soft; }"
         "QScrollArea#projectTree { background:transparent; border:0; }"
         "QScrollArea#projectTree > QWidget > QWidget { background:transparent; }"
         "QScrollArea#navigationScroll { background:transparent; border:0; }"
         "QScrollArea#navigationScroll > QWidget > QWidget { background:transparent; }"
-        "QScrollArea#navigationScroll QScrollBar:vertical { width:6px; margin:0; background:transparent; }"
+        f"QScrollArea#navigationScroll QScrollBar:vertical {{ width:{RevealScrollBar.HANDLE_WIDTH + 2}px; margin:0; background:transparent; }}"
         "QScrollArea#navigationScroll QScrollBar::handle:vertical { background:transparent; margin:0 1px; border-radius:2px; }"
         "QScrollArea#navigationScroll QScrollBar[sidebarHovered=\"true\"]::handle:vertical:enabled { background:@faint; }"
         "QScrollArea#navigationScroll QScrollBar[sidebarHovered=\"true\"]::handle:vertical:enabled:hover { background:@muted; }"
@@ -1018,19 +1026,19 @@ class ThemePreview(QPushButton):
             area = QRectF(self.rect()).adjusted(3, 3, -3, -3)
             selected = self.isChecked()
             if selected:
-                glow = theme.token_color("accent")
+                glow = theme.token_color("focus")
                 glow.setAlpha(24)
                 p.setPen(QPen(glow, 5))
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawRoundedRect(area, 12, 12)
             p.setBrush(theme.token_color("selected" if selected else
                                         "hover" if self.underMouse() else "canvas"))
-            p.setPen(QPen(theme.token_color("accent" if selected else
+            p.setPen(QPen(theme.token_color("focus" if selected else
                                            "focus" if self.hasFocus() else "border_strong"),
                           1.2 if selected or self.hasFocus() else .8))
             p.drawRoundedRect(area, 12, 12)
 
-            ink = theme.token_color("accent" if selected else "muted")
+            ink = theme.token_color("ink" if selected else "muted")
             pen = QPen(ink, 1.6)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
@@ -1054,10 +1062,11 @@ class ThemePreview(QPushButton):
                 p.drawLine(QPointF(cx-6, cy+12), QPointF(cx+6, cy+12))
             p.setPen(theme.token_color("ink"))
             p.setFont(text_font(15))
-            p.drawText(QRectF(8, 72, self.width()-16, 28), Qt.AlignmentFlag.AlignCenter,
-                       elide(self.text(), p.font(), self.width()-16))
+            draw_text_centred(p, QRectF(8, 72, self.width()-16, 28),
+                              elide(self.text(), p.font(), self.width()-16),
+                              Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
             if selected:
-                p.setPen(QPen(theme.token_color("accent"), 1.6))
+                p.setPen(QPen(theme.token_color("ink_soft"), 1.6))
                 x, y = self.width()-21, 21
                 p.drawLine(QPointF(x-4, y), QPointF(x-1, y+3))
                 p.drawLine(QPointF(x-1, y+3), QPointF(x+5, y-4))

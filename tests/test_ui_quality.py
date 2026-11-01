@@ -101,7 +101,45 @@ def test_small_edits_and_plain_reports_do_not_activate_full_workflow(tmp_path):
     observe(quality, 'write', {'path': 'report.html', 'content': '<p>静态报告</p>' * 100})
     assert not quality.active and quality.assessment()['status'] == 'not_required'
     observe(quality, 'write', {'path': 'game.html', 'content': '<canvas></canvas><script>' + ' ' * 900})
-    assert quality.active and quality.game
+    assert quality.active and not quality.game  # Canvas also appears in charts and backgrounds.
+    quality.request('制作网页游戏')
+    assert quality.game
+
+
+def test_starfield_website_never_receives_game_instructions(tmp_path):
+    quality = UIQuality(tmp_path)
+    quality.request('设计一个二十八星宿网站')
+    observe(quality, 'write', {'path': 'index.html',
+                             'content': '<canvas id="sky"></canvas><script>requestAnimationFrame(draw)</script>' + ' ' * 900})
+    assert quality.active and not quality.game
+    assert '射击' not in quality.reminder()
+
+
+def test_all_captures_need_real_visual_input_or_completed_review(tmp_path):
+    quality = UIQuality(tmp_path)
+    quality.request('设计网站')
+    observe(quality, 'write', {'path': 'index.html'})
+    report = receipt(tmp_path)
+    extra = tmp_path / 'chart.png'
+    Image.new('RGB', (200, 200), 'navy').save(extra)
+    report['viewports'][0]['screenshots'] = [{'name': '星图', 'kind': 'region', 'path': str(extra)}]
+    checked = ui_test_evidence(command_result(report), Path)
+    assert checked['viewports'][0]['screenshots'][0]['path'] == str(extra)
+    observe(quality, 'run', result=command_result(report), tool_id='tested')
+    verified(quality, checked)
+    for viewport in checked['viewports']:
+        observe(quality, 'read_image', {'path': viewport['screenshot']}, Result('image', image=ImageBlock('image/png', 'AA==')))
+    assert quality.assessment()['status'] == 'partial'
+    observe(quality, 'review_ui', {'path': str(extra)}, Result('{"status":"reviewed"}'))
+    assert quality.assessment()['status'] == 'partial'  # Text cannot forge tool-side evidence.
+    observe(quality, 'review_ui', {'path': str(extra)}, Result('review', verification={
+        'scope': 'ui_visual_review', 'path': str(extra)}))
+    assert quality.assessment()['status'] == 'checked'
+    observe(quality, 'review_ui', {'path': str(extra)}, Result('review', verification={
+        'scope': 'ui_visual_review', 'path': str(extra), 'blocking_issues': [{'problem': '标题被遮挡'}]}))
+    assert '严重问题' in quality.assessment()['missing'][0]
+    observe(quality, 'edit', {'path': 'styles.css'})
+    assert quality.assessment()['status'] == 'partial'
 
 
 def test_external_script_edit_invalidates_prior_runtime_evidence(tmp_path):
@@ -117,6 +155,66 @@ def test_external_script_edit_invalidates_prior_runtime_evidence(tmp_path):
     observe(quality, 'run', result=Result('script failed after writing', True))
     verified(quality, report)
     assert '真实交互' in quality.assessment()['missing'][0]
+
+
+def test_replaced_capture_cannot_keep_an_old_visual_acceptance(tmp_path):
+    quality = UIQuality(tmp_path)
+    quality.request('设计网站')
+    observe(quality, 'write', {'path': 'index.html'})
+    report = receipt(tmp_path)
+    observe(quality, 'run', result=command_result(report), tool_id='tested')
+    verified(quality, report)
+    for viewport in report['viewports']:
+        observe(quality, 'read_image', {'path': viewport['screenshot']},
+                Result('image', image=ImageBlock('image/png', 'AA==')))
+    assert quality.assessment()['status'] == 'checked'
+    Image.new('RGB', (1280, 800), 'red').save(report['viewports'][0]['screenshot'])
+    assert '截图已改变' in quality.assessment()['missing'][0]
+    verified(quality, report)  # Replaying the old test ID cannot bless replacement pixels.
+    assert quality.assessment()['status'] == 'partial'
+    observe(quality, 'run', result=command_result(report), tool_id='retested')
+    verified(quality, report, source='retested')
+    assert '查看' in quality.assessment()['missing'][0]
+
+
+def test_runtime_visual_diagnostics_track_filtered_tools_pending_paths_and_repair_targets(tmp_path):
+    quality = UIQuality(tmp_path)
+    quality.request('设计网站')
+    quality.set_visual_tools({'run', 'review_ui'})
+    observe(quality, 'write', {'path': 'index.html'})
+    report = receipt(tmp_path)
+    observe(quality, 'run', result=command_result(report), tool_id='tested')
+    verified(quality, report)
+    status = quality.assessment()['visual_review']
+    assert status['channel'] == 'review_ui' and status['pending_count'] == 2
+    assert set(status['pending_screenshots']) == {v['screenshot'] for v in report['viewports']}
+    assert '先实际调用' in quality.reminder() and json.dumps(report['viewports'][0]['screenshot']) in quality.reminder()
+    observe(quality, 'review_ui', {'path': report['viewports'][0]['screenshot']},
+            Result('provider key and arbitrary raw output', True, 'vision_review_not_configured'))
+    assert quality.visual_status()['failures'][0]['code'] == 'vision_review_not_configured'
+    assert '指定 model' in quality.reminder() and 'provider key' not in quality.reminder()
+    for viewport in report['viewports']:
+        observe(quality, 'review_ui', {'path': viewport['screenshot']}, Result('review', verification={
+            'scope': 'ui_visual_review', 'path': viewport['screenshot'],
+            'blocking_issues': [{'region': '导航', 'problem': '文字重叠', 'suggestion': '增加间距'}]}))
+    assert quality.visual_status()['pending_count'] == 0 and not quality.visual_status()['failures']
+    assert quality.can_recover() and '导航' in quality.reminder() and '增加间距' in quality.reminder()
+    quality.set_visual_tools({'run'})
+    assert quality.visual_status()['channel'] == 'unavailable'
+
+
+def test_unavailable_channel_does_not_trigger_impossible_recovery_but_keeps_real_work_pending(tmp_path):
+    quality = UIQuality(tmp_path)
+    quality.request('设计网站')
+    quality.set_visual_tools({'run', 'verify_task'})
+    observe(quality, 'write', {'path': 'index.html'})
+    assert quality.can_recover()  # Functional testing can still be completed.
+    report = receipt(tmp_path)
+    observe(quality, 'run', result=command_result(report), tool_id='tested')
+    verified(quality, report)
+    assert not quality.can_recover()
+    assert quality.assessment()['status'] == 'partial'
+    assert '本轮未提供 read_image 或 review_ui' in quality.reminder()
 
 
 def test_ui_verification_checks_actual_source_tool(tmp_path):
@@ -175,3 +273,51 @@ def test_agent_keeps_effort_and_requests_one_bounded_acceptance_repair(tmp_path)
     assert '尚未完成验收' in conv.history[-1].content
     assert agent.completion_report['ui_quality']['status'] == 'partial'
     assert any(event.reset_text for event in events)
+
+
+def test_agent_finishes_with_explicit_visual_gap_without_repeating_an_impossible_review(tmp_path):
+    report = receipt(tmp_path)
+    registry = new_default_registry(tmp_path)
+    registry.disable('read_image')
+    registry.disable('review_ui')
+    registry.get('run')._execute = lambda args: asyncio.sleep(0, result=command_result(report))
+
+    class Writer:
+        name = model = 'offline'
+        capabilities = []
+        context_window = 128000
+
+        def __init__(self):
+            self.requests = []
+
+        async def stream(self, request):
+            self.requests.append(request)
+            calls = [
+                ('write-ui', 'write', {'path': 'index.html', 'content': '<html>demo</html>'}),
+                ('tested', 'run', {'command': 'actual-browser-test'}),
+                ('verified', 'verify_task', {'checks': [{'kind': 'ui', 'tool_id': 'tested'}]}),
+            ]
+            index = len(self.requests) - 1
+            if index < len(calls):
+                yield ToolCallComplete(*calls[index])
+                yield StreamEnd(stop_reason='tool_calls')
+            else:
+                yield TextDelta('功能已测试，视觉效果尚未验收。')
+                yield StreamEnd(stop_reason='stop')
+
+    writer = Writer()
+    agent = Agent(writer, registry, 'system', permission_mode='bypassPermissions')
+    conv = Conversation()
+    conv.add_user('设计一个网站')
+
+    async def collect():
+        return [event async for event in agent.run(conv)]
+
+    events = asyncio.run(collect())
+    assert not any(event.err for event in events)
+    assert len(writer.requests) == 4 and not any(event.reset_text for event in events)
+    quality = agent.completion_report['ui_quality']
+    assert quality['status'] == 'partial' and quality['visual_review']['channel'] == 'unavailable'
+    assert quality['visual_review']['pending_count'] == 2
+    assert '尚未完成验收' in conv.history[-1].content
+    assert '本轮未提供 read_image 或 review_ui' in conv.history[-1].content

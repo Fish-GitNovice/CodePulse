@@ -1,4 +1,8 @@
-"""Completed provider edits persist to disk and runtime without a Save action."""
+"""Provider edits publish through the panel's 「保存」, never behind the user's back.
+
+面板是显式保存的：输入、切字段、失焦都不会写盘，只有页脚「保存」才发布
+（与参考稿的取消/保存一致）。这一层钉的就是"什么时候落盘"。
+"""
 from dataclasses import replace
 
 import yaml
@@ -25,7 +29,7 @@ def test_opening_and_browsing_editor_does_not_write_config(qapp, window):
     assert not page.providers_changed()
 
 
-def test_text_edit_saves_after_pause_and_focus_completion(qapp, window):
+def test_text_edit_waits_for_the_save_button(qapp, window):
     _, page = open_models_page(window)
     page._edit(0)
     editor = page._editor
@@ -33,17 +37,14 @@ def test_text_edit_saves_after_pause_and_focus_completion(qapp, window):
     before = path.read_bytes()
     editor._api_key.selectAll()
     QTest.keyClicks(editor._api_key, 'new-offline-key')
-    assert path.read_bytes() == before
+    # 输入、失焦都不落盘：草稿只活在面板里。
+    editor._api_key.editingFinished.emit()
     QTest.qWait(650)
+    assert path.read_bytes() == before
+    page._editor_dialog._save_button.click()
     assert load(path).providers[0].api_key == 'new-offline-key'
     assert window.providers[0].api_key == 'new-offline-key'
-    assert page._editor is editor
-    editor._api_key.setText('another-offline-key')
-    editor._api_key.editingFinished.emit()
-    assert load(path).providers[0].api_key == 'another-offline-key'
-    written = path.stat().st_mtime_ns
-    QTest.qWait(650)
-    assert path.stat().st_mtime_ns == written
+    assert page._editor is None
 
 
 def test_add_remove_and_readd_persist_without_duplicates(qapp, window):
@@ -55,16 +56,21 @@ def test_add_remove_and_readd_persist_without_duplicates(qapp, window):
     for model in ('second', 'third'):
         editor._model.setCurrentText(model)
         editor._add_model()
+        editor.save()
     assert [cfg.model for cfg in load(path).providers] == [
         'deepseek-chat', 'added-model', 'second', 'third']
     editor._remove_model('added-model')
+    editor.save()
     editor._remove_model('second')
+    editor.save()
     assert [cfg.model for cfg in window.providers] == ['deepseek-chat', 'third']
     editor._remove_model('third')
+    editor.save()
     assert [cfg.model for cfg in load(path).providers] == ['deepseek-chat']
     assert page._editor is editor
     editor._model.setCurrentText('added-model')
     editor._add_model()
+    editor.save()
     assert [cfg.model for cfg in window.providers] == ['deepseek-chat', 'added-model']
     assert page.providers()[1].name == identity
     assert len({cfg.name for cfg in load(path).providers}) == 2
@@ -90,7 +96,7 @@ def test_connection_changes_preserve_per_model_values_and_environment_key(qapp, 
     page._edit(0)
     editor = page._editor
     editor._base_url.setText('https://proxy.example/v1')
-    editor._base_url.editingFinished.emit()
+    editor.save()
     configs = load(path).providers
     assert [cfg.context_window for cfg in configs] == [128000, 256000]
     assert [cfg.params for cfg in configs] == [first.params, second.params]
@@ -110,12 +116,12 @@ def test_invalid_edit_keeps_disk_and_runtime_then_corrected_edit_saves(qapp, win
     path = project_config_path(window.project)
     before = path.read_bytes()
     editor._base_url.setText('invalid-url')
-    editor._base_url.editingFinished.emit()
+    assert editor.save() is False
     assert path.read_bytes() == before
     assert window.providers[0].base_url == 'https://api.deepseek.com'
     assert '尚未保存' in editor._status.text()
     editor._base_url.setText('https://proxy.example/v1')
-    editor._base_url.editingFinished.emit()
+    assert editor.save() is True
     assert load(path).providers[0].base_url == 'https://proxy.example/v1'
     assert window.providers[0].base_url == 'https://proxy.example/v1'
     assert editor._status.text() == ''
@@ -132,7 +138,7 @@ def test_closing_settings_flushes_pending_text_without_waiting(qapp, window):
     assert not editor._autosave.isActive()
 
 
-def test_failed_autosave_preserves_input_and_retries_on_return(qapp, window, monkeypatch):
+def test_failed_save_preserves_input_and_retries_on_save(qapp, window, monkeypatch):
     from codepulse import desktop_glass
     dialog, page = open_models_page(window)
     page._edit(0)
@@ -144,14 +150,14 @@ def test_failed_autosave_preserves_input_and_retries_on_return(qapp, window, mon
         raise PermissionError('file is read-only')
     monkeypatch.setattr(desktop_glass, 'save_providers', fail)
     editor._api_key.setText('retry-offline-key')
-    editor._api_key.editingFinished.emit()
-    dialog.reject()
+    dialog_ = page._editor_dialog
+    dialog_._save_button.click()
     assert window._settings_dialog is dialog and page._editor is editor
     assert editor._api_key.text() == 'retry-offline-key'
     assert path.read_bytes() == before
     assert '保存失败' in editor._status.text()
     monkeypatch.setattr(desktop_glass, 'save_providers', real_save)
-    editor._on_cancel()
+    dialog_._save_button.click()
     assert page._editor is None
     assert load(path).providers[0].api_key == 'retry-offline-key'
     assert window.providers[0].api_key == 'retry-offline-key'

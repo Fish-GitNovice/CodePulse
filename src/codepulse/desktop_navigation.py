@@ -3,9 +3,10 @@ from __future__ import annotations
 
 from collections import defaultdict
 from pathlib import Path
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, QTimer
 from PySide6.QtGui import QBrush, QCursor, QColor, QFontMetrics, QFontMetricsF, QIcon, QKeySequence, QLinearGradient, QPainter, QPen, QPixmap, QShortcut
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidgetItem, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget, QTabBar, QFrame, QLayout
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget, QTabBar, QFrame, QLayout
+from shiboken6 import isValid
 
 from . import desktop_theme as theme, desktop_typography as typography
 from .desktop_popup import HoverCard
@@ -23,7 +24,7 @@ PINNED_ROLE = int(Qt.ItemDataRole.UserRole)+2
 # 是因为列表会被 `_refresh_sessions` 原地复用条目——载荷跟着条目走就不会错位。
 TIP_ROLE = int(Qt.ItemDataRole.UserRole)+3
 # 该会话有正在执行的轮次（后台运行也标）。`_refresh_sessions` 每次原地刷写，
-# 行画不画点只看这个角色，不回头查运行注册表。
+# 最近列表的行尾指示只看这个角色，不回头查运行注册表。
 RUNNING_ROLE = int(Qt.ItemDataRole.UserRole)+4
 
 
@@ -43,10 +44,76 @@ class ConversationDelegate(QStyledItemDelegate):
 
     ROW_HEIGHT = 52
     COMPACT_ROW_HEIGHT = 30
+    PULSE_INTERVAL = 600
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._font_key = None
+        self._pulse_bright = True
+        self._running_rows = []
+        self._pulse_timer = QTimer(self)
+        self._pulse_timer.setInterval(self.PULSE_INTERVAL)
+        self._pulse_timer.timeout.connect(self._pulse)
+        if parent is not None and parent.property('runningIndicator'):
+            parent.installEventFilter(self)
+            model = parent.model()
+            model.dataChanged.connect(self._running_data_changed)
+            for signal in (model.rowsInserted, model.rowsRemoved, model.rowsMoved,
+                           model.modelReset, model.layoutChanged):
+                signal.connect(self._sync_running_indicator)
+            self._sync_running_indicator()
+
+    def _running_data_changed(self, _first, _last, roles):
+        if not roles or RUNNING_ROLE in roles:
+            self._sync_running_indicator()
+
+    def _sync_running_indicator(self, *_):
+        listing = self.parent()
+        # Model teardown can emit rowsRemoved after the parent has already
+        # become a plain QWidget wrapper. Never query that dying list.
+        if not isinstance(listing, QListWidget) or not isValid(listing):
+            self._running_rows = []
+            self._pulse_timer.stop()
+            return
+        self._running_rows = [row for row in range(listing.count())
+                              if listing.item(row).data(RUNNING_ROLE)]
+        if self._running_rows and listing.isVisible():
+            if not self._pulse_timer.isActive():
+                self._pulse_bright = True
+                self._pulse_timer.start()
+        else:
+            self._pulse_timer.stop()
+            self._pulse_bright = True
+
+    def eventFilter(self, watched, event):
+        if watched is self.parent() and event.type() in (QEvent.Type.Show, QEvent.Type.Hide):
+            self._sync_running_indicator()
+        return super().eventFilter(watched, event)
+
+    def _pulse(self):
+        self._pulse_bright = not self._pulse_bright
+        listing = self.parent()
+        if not isinstance(listing, QListWidget) or not isValid(listing):
+            self._sync_running_indicator()
+            return
+        # Only repaint the small trailing marker of running rows. No session
+        # refresh, layout work or repaint of the spaces tree on each tick.
+        for row in self._running_rows:
+            item = listing.item(row)
+            if item is not None:
+                rect = listing.visualItemRect(item)
+                listing.viewport().update(QRect(rect.right() - 28, rect.top(), 29, rect.height()))
+
+    def _shows_running(self, index):
+        listing = self.parent()
+        return bool(listing is not None and listing.property('runningIndicator') and index.data(RUNNING_ROLE))
+
+    def menu_rect(self, rect, index):
+        """Share the painted menu position with SessionList's hit testing."""
+        compact = bool(self.parent().property('compactConversation'))
+        area = QRectF(rect).adjusted(1, 1, -1, -1) if compact else QRectF(rect).adjusted(1, 3, -2, -3)
+        right = area.right() - (24 if self._shows_running(index) else 0)
+        return QRectF(right - 34, area.top(), 34, area.height())
 
     def _prepare_fonts(self, compact):
         key = (compact, typography.ui_scale(), typography.FONT_STACK)
@@ -79,14 +146,9 @@ class ConversationDelegate(QStyledItemDelegate):
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
         pinned = bool(index.data(PINNED_ROLE))
         running = bool(index.data(RUNNING_ROLE))
-        if selected:
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(theme.token_color("session_selected"))
-            painter.drawRoundedRect(area, 12, 12)
-        elif hovered:
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(theme.token_color("session_selected" if compact else "hover"))
-            painter.drawRoundedRect(area, 12, 12)
+        show_running = self._shows_running(index)
+        if selected or hovered:
+            theme.paint_sidebar_row_background(painter, area)
 
         ink = theme.token_color("ink" if compact or selected else "ink_soft")
         if selected:
@@ -104,7 +166,11 @@ class ConversationDelegate(QStyledItemDelegate):
         payload = index.data(TIP_ROLE)
         updated = payload[1] if payload else 0
         stamp = time_ago(updated).replace(" ", "") if updated else ""
-        if compact and stamp:
+        if show_running:
+            # The dot replaces the timestamp; reserve room for its hover menu
+            # too, so moving the pointer does not shift or truncate the title.
+            reserve = 60
+        elif compact and stamp:
             stamp_width = self._detail_metrics.horizontalAdvance(stamp)
             # 时间和菜单共用右侧区域，切换时保持标题宽度不变。
             stamp_right = area.right() - 6
@@ -112,22 +178,26 @@ class ConversationDelegate(QStyledItemDelegate):
             reserve = round(area.right() - stamp_right + stamp_width) + typography.ui_px(8)
         else:
             reserve = 36 if compact or show_menu else 12
-        if running:
-            # 运行中的会话行左侧一枚琥珀点（与顶栏状态线同语义的暖色）。
-            # 置顶点也是蓝点，运行时让位——先知道它在跑，比知道它被置顶要紧。
-            painter.setBrush(theme.token_color("warning"))
+        top = area.top() + (0 if compact else typography.ui_px(4))
+        title_rect = QRectF(left, top, max(0, area.width() - (left - area.left()) - reserve),
+                            area.height() if compact else typography.ui_px(23))
+        # 置顶标记留在标题前；运行标记仅在最近列表的行尾绘制。
+        dot_center = QPointF(area.left() + (16 if compact else 5.5), title_rect.center().y())
+        if show_running:
+            color = theme.token_color('danger')
+            if not self._pulse_bright:
+                color.setAlpha(64)
+            painter.setBrush(color)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(QPointF(area.left() + 5.5, area.center().y()), 2.5, 2.5)
-        elif pinned:
+            painter.drawEllipse(QPointF(area.right() - 17, title_rect.center().y()), 2.5, 2.5)
+        if pinned and not running:
             painter.setBrush(theme.token_color("accent"))
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(QPointF(area.left() + 5.5, area.center().y()), 2.0, 2.0)
+            painter.drawEllipse(dot_center, 2.0, 2.0)
         # Status dots disable the outline; restore the text pen before the title.
         painter.setPen(ink)
-        title_width = max(0, area.width() - (left - area.left()) - reserve)
+        title_width = title_rect.width()
         title = index.data() or ""
-        top = area.top() + (1 if compact else typography.ui_px(4))
-        title_rect = QRectF(left, top, title_width, area.height() if compact else typography.ui_px(23))
         painter.save()
         painter.setClipRect(title_rect, Qt.ClipOperation.IntersectClip)
         if compact and title_metrics.horizontalAdvance(title) > title_width:
@@ -142,14 +212,16 @@ class ConversationDelegate(QStyledItemDelegate):
             painter.setPen(QPen(QBrush(fade), 1))
         elif not compact:
             title = title_metrics.elidedText(title, Qt.TextElideMode.ElideRight, round(title_width))
-        painter.drawText(title_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
-                         | Qt.TextFlag.TextSingleLine, title)
+        typography.draw_text_centred(painter, title_rect, title,
+                                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
+                                     | Qt.TextFlag.TextSingleLine)
         painter.restore()
-        if compact and stamp and not show_menu:
+        if compact and stamp and not show_menu and not show_running:
             painter.setFont(self._detail_font)
             painter.setPen(theme.token_color("session_meta"))
-            painter.drawText(QRectF(stamp_right - stamp_width, area.top(), stamp_width, area.height()),
-                             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, stamp)
+            typography.draw_text_centred(
+                painter, QRectF(stamp_right - stamp_width, area.top(), stamp_width, area.height()),
+                stamp, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
         if payload and not compact:
             updated_at, project = payload[1], payload[2]
             painter.setFont(self._detail_font)
@@ -157,13 +229,15 @@ class ConversationDelegate(QStyledItemDelegate):
             detail = self._detail_metrics.elidedText(
                 f"{project}  ·  {time_ago(updated_at) if updated_at else '刚刚'}", Qt.TextElideMode.ElideRight,
                 max(1, round(area.width() - 25)))
-            painter.drawText(QRectF(left, area.top()+typography.ui_px(28), area.width()-25, typography.ui_px(19)), Qt.AlignmentFlag.AlignVCenter, detail)
+            typography.draw_text_centred(
+                painter, QRectF(left, area.top()+typography.ui_px(28), area.width()-25, typography.ui_px(19)),
+                detail)
         if show_menu:
             # Paint real dots at the display's DPR. The font's ellipsis glyph
             # can be almost invisible at the sidebar's compact text size.
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(theme.token_color("session_meta" if compact else "ink_soft"))
-            center = QPointF(area.right()-17, area.center().y())
+            center = self.menu_rect(option.rect, index).center()
             for offset in (-4.5, 0, 4.5):
                 painter.drawEllipse(center + QPointF(offset, 0), 1.25, 1.25)
         painter.restore()
@@ -684,7 +758,7 @@ class SidebarNavigation:
             theme.style_widget(more,
                 "QPushButton { text-align:left; color:@muted; background:transparent; border:0;"
                 " padding:0 0 0 8px; font-size:12px; }"
-                "QPushButton:hover { color:@accent; }")
+                "QPushButton:hover { color:@ink; }")
             layout.addWidget(more)
             container.more_button = more
         self.project_lists[project] = children

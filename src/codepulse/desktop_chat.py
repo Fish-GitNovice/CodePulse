@@ -6,6 +6,7 @@ import math
 import re
 import time
 import weakref
+from bisect import bisect_left
 from shiboken6 import isValid
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
@@ -33,13 +34,17 @@ from .desktop_thinking import ThinkingLabel
 from .desktop_stream import MarkdownStream, ReasoningMarkdown, StreamRenderer, regular_process_text
 from .desktop_scrollbars import ReasoningScrollBar, RevealScrollBar, reveal_scrollbar_style
 from .stream_widgets import PlanCard, PhaseBar, TurnFailureCard, span_text
-from .stream_markdown import fence_blocks, plain_response_labels
+from .stream_markdown import PlainLabelStream, fence_blocks, plain_response_labels
 from . import desktop_theme as theme
 from . import desktop_scrim
 from . import desktop_typography as typography
 from . import desktop_ui as ui
 from .desktop_typography import BODY_SIZE, FONT_STACK, UI_SIZE, text_font
 from .desktop_popup import POPUP_INK, POPUP_MARGIN, POPUP_MUTED, POPUP_RULE, WhitePopup
+from .desktop_chat_code import (
+    CODE_COLORS, CODE_HEADER_HEIGHT, CODE_KEYWORDS, CODE_TOKEN_RE, CODE_VERTICAL_PADDING,
+    CodeCardMixin, _isolated_emphasis, chat_font,
+)
 
 
 # 会真正改变**每条消息**长相的外观字段。其余字段（玻璃层不透明度、滚动条宽度）
@@ -49,18 +54,10 @@ MESSAGE_APPEARANCE_FIELDS = frozenset(
 )
 
 
-def _isolated_emphasis(text, paragraph):
-    """A lone CJK connector between code spans should not become a bold island."""
-    text = text.strip()
-    return bool(text != paragraph.strip() and re.fullmatch(r'[\u3400-\u9fff]', text))
-
-
-def chat_font(size=BODY_SIZE, mono=False, *, family=None):
-    font = text_font(size, mono=mono, family=family, scaled=False)
-    font.setWeight(QFont.Weight.Normal)
-    font.setLetterSpacing(QFont.SpacingType.PercentageSpacing,
-                          100. if mono else typography.CHAT_LETTER_SPACING)
-    return font
+def message_appearance_signature(preferences):
+    """One comparison contract for eagerly and lazily refreshed message rows."""
+    return (theme.current(), preferences.chat_font_size, preferences.chat_font_family,
+            preferences.show_elapsed, getattr(preferences, 'stream_animation', True))
 
 
 def natural_text_width(browser):
@@ -105,41 +102,6 @@ def short_duration(seconds):
     return span_text(seconds)
 
 
-# Fallback status offset while a fence has not yet grown into a card.
-CODE_HEADER_HEIGHT = 22
-CODE_VERTICAL_PADDING = 12
-
-# 代码块语法高亮底色（对应 VS Code Light 风格，参考用户提供的截图）。
-# 这里是"浅色档的字面量"，实际取色必须在绘制时过一遍 theme.color()——
-# 写成模块级常量会在导入期冻死，主题切换时不会跟着变。
-CODE_COLORS = {
-    "keyword": "#a626a4",   # 关键字：紫
-    "type": "#c18401",      # 类型/类名：橙
-    "method": "#4078f2",    # 方法调用：蓝
-    "number": "#2e7d32",    # 数字：绿
-    "string": "#2e7d32",    # 字符串：绿
-    "key": "#d6336c",       # JSON / dict 键：玫红
-    "comment": "#9da5b4",   # 注释：灰（斜体）
-}
-
-# 常见语言关键字并集（Java/Python/JS/C），聊天里的代码片段够用了。
-CODE_KEYWORDS = {
-    "public", "private", "protected", "class", "interface", "static", "final", "void",
-    "return", "new", "if", "else", "for", "while", "import", "package", "extends",
-    "implements", "this", "super", "try", "catch", "throw", "throws", "finally",
-    "abstract", "synchronized", "enum", "null", "true", "false", "break", "continue",
-    "case", "switch", "default", "do", "instanceof", "assert", "def", "elif", "lambda",
-    "pass", "with", "as", "from", "yield", "async", "await", "let", "const", "var",
-    "function", "not", "and", "or", "is", "in", "of", "del", "global", "raise", "except",
-}
-
-CODE_TOKEN_RE = re.compile(
-    r'(?P<comment>//[^\n]*|#[^\n]*|/\*(?:[^*]|\*(?!/))*\*/)'
-    r'|(?P<string>"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\')'
-    r'|(?P<number>\b\d+(?:\.\d+)?\b)'
-    r'|(?P<word>[A-Za-z_]\w*)'
-)
-
 # 少于这个行数的围栏块（比如 `javac xxx` 两行命令提示）不上框。
 
 
@@ -158,15 +120,15 @@ class TextContextRow(QPushButton):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("hover"))
                 painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 7, 7)
-            painter.setFont(ui.ui_font(13, 400))
+            painter.setFont(typography.text_font(typography.BODY_SIZE))
             painter.setPen(theme.token_color("ink" if self.isEnabled() else "faint"))
-            painter.drawText(QRectF(12, 0, self.width()-24, self.height()),
-                             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.title)
+            typography.draw_text_centred(painter, QRectF(12, 0, self.width()-24, self.height()), self.title)
             if self.shortcut:
                 painter.setFont(ui.mono_font(10.5, 500))
                 painter.setPen(theme.token_color("muted" if self.isEnabled() else "faint"))
-                painter.drawText(QRectF(12, 0, self.width()-24, self.height()),
-                                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, self.shortcut)
+                typography.draw_text_centred(painter, QRectF(12, 0, self.width()-24, self.height()),
+                                             self.shortcut,
+                                             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
 
 
 class TextContextPopup(WhitePopup):
@@ -371,7 +333,7 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
     def paintEvent(self, event):
         painter = QPainter(self.viewport())
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        paint_tables(self, painter)
+        paint_tables(self, painter, event.rect())
         painter.end()
         # Each code range has its own full-column surface under the text.
         if self._code_cards:
@@ -380,7 +342,8 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
             painter.setPen(theme.border_pen("code_border"))
             painter.setBrush(theme.token_color("code_bg"))
             for rect in self._code_cards:
-                painter.drawRoundedRect(rect, 8, 8)
+                if rect.intersects(QRectF(event.rect())):
+                    painter.drawRoundedRect(rect, 8, 8)
             painter.end()
         super().paintEvent(event)
 
@@ -732,13 +695,12 @@ class RowTitle(ContentHitButton):
         hover = self._content_hover
         ink = theme.token_color('activity_hover' if hover else 'activity_ink')
         painter.setPen(ink)
-        painter.drawText(QRect(0, 0, verb_width + 2, self.height()),
-                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._shown_verb())
+        typography.draw_text_centred(painter, QRect(0, 0, verb_width + 2, self.height()),
+                                     self._shown_verb())
         if shown:
             painter.setFont(self.argument_font)
             painter.setPen(ink)
-            painter.drawText(QRect(left, 0, room, self.height()),
-                             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, shown)
+            typography.draw_text_centred(painter, QRect(left, 0, room, self.height()), shown)
         if self.property('persistentDisclosure') or self._content_hover or self.paints_keyboard_focus():
             ui.draw_chevron(painter, QPointF(min(tail + self._suffix_room() + 10, self.width()-6), self.height()/2), size=3.2,
                             color=ink,
@@ -1069,6 +1031,7 @@ class ToolRecord(QFrame):
         # 只保留一枚矢量图标：早前这里还会再叠一个 emoji（🌐/☀），
         # 两个图标并排且基线不齐，是最刺眼的一处。
         self.dot = ToolGlyph(self)
+        self.dot.setStyleSheet("background:transparent; border:0;")
         header.addWidget(self.dot, 0)
         self.toggle = RowTitle(self)
         self.toggle.setCheckable(True)
@@ -1177,8 +1140,9 @@ class ToolRecord(QFrame):
         return "$ "+str(command) if command is not None else json.dumps(self.arguments, ensure_ascii=False, indent=2) if self.arguments else "等待工具参数…"
 
     def _render_title(self):
+        # Tool state changes here; RowTitle handles clipping on resize itself.
+        # Rebuilding this row on every divider move repolishes all tool icons.
         symbol = tool_icon(self.name)
-        self.dot.setStyleSheet("background:transparent; border:0;")
         self.dot.set_symbol(symbol, 'danger' if self.failed and not self.quiet_failure else 'activity_ink')
         # 执行中让图标自己呼吸，替代原来"一行蓝点 + 静态图标"的双重状态提示。
         self.dot.set_pulsing(self.state in {"requested", "start", "waiting"})
@@ -1407,10 +1371,6 @@ class ToolRecord(QFrame):
                               'background:@shell_bg; border-radius:10px;') + ' }')
         self.content.hide()
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._render_title()
-
 
 class ProcessSummary(ui.KeyboardFocusMixin, QPushButton):
     """收尾行：「已完成，用时 N」+ 展开箭头。过程区的展开入口就是它本身。"""
@@ -1506,7 +1466,7 @@ class ActivityDisclosure(ContentHitButton):
             painter.setPen(ink)
             painter.setFont(self.label_font)
             text = self._display_text()
-            painter.drawText(self.rect().adjusted(self._text_left(), 0, -self.CHEVRON_ROOM-4, 0), Qt.AlignmentFlag.AlignVCenter, text)
+            typography.draw_text_centred(painter, self.rect().adjusted(self._text_left(), 0, -self.CHEVRON_ROOM-4, 0), text)
             if self.trailing:
                 trailing = self._trailing_rect()
                 painter.save()
@@ -1514,8 +1474,7 @@ class ActivityDisclosure(ContentHitButton):
                 painter.setBrush(ink)
                 painter.drawEllipse(QPointF(trailing.left()-10, self.height()/2), 1.9, 1.9)
                 painter.restore()
-                painter.drawText(trailing,
-                                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.trailing)
+                typography.draw_text_centred(painter, trailing, self.trailing)
             # 键盘焦点不再画虚线框：那圈点线读起来像"选中了一个调试面板"，
             # 也让整块过程区看起来有边框。焦点只提亮文字颜色。
 
@@ -1904,9 +1863,10 @@ class ActivityPanel(QWidget):
         self.changed.emit()
 
     def _refresh_summary(self, expanded=False):
-        tool_count = len(self._history_tool_names())
+        names = self._history_tool_names()
+        tool_count = len(names)
         count = f"{tool_count}次操作" if tool_count else ""
-        details = self.has_details()
+        details = self.has_details(names=names)
         # Late results may add details, but must never open a completed turn.
         if self._finished:
             self.setVisible(details and self._history_expanded)
@@ -1929,9 +1889,13 @@ class ActivityPanel(QWidget):
         self.summary_toggle.setAccessibleDescription(
             (f"{action} · {count}" if count else action) if details else text)
         self.summary_toggle.update()
-        self._refresh_activities()
+        self._refresh_activities(names=names, details=details)
 
-    def _refresh_activities(self):
+    def _refresh_activities(self, *, names=None, details=None):
+        if names is None:
+            names = self._history_tool_names()
+        if details is None:
+            details = self.has_details(names=names)
         labels = {
             'run': '运行了命令', 'edit': '编辑了文件', 'write': '创建了文件',
             'read': '已读取文件', 'read_image': '查看了图像', 'generate_image': '生成了图片', 'generate_video': '生成了视频', 'search': '搜索了文件内容',
@@ -1939,7 +1903,7 @@ class ActivityPanel(QWidget):
             'get_weather': '查询了天气',
         }
         parts = list(dict.fromkeys(labels.get(name, '调用了'+tool_display(name)[0])
-                                   for name in self._history_tool_names()))
+                                   for name in names))
         if self.has_reasoning() and not parts:
             parts.append('进行了思考')
         if self._runs and not parts:
@@ -1950,10 +1914,11 @@ class ActivityPanel(QWidget):
         self.activities_toggle.setText(text)
         self.activities_toggle.setAccessibleDescription(
             '收起活动列表' if self.activities_toggle.isChecked() else '展开活动列表')
-        self.activities_toggle.setVisible(self._finished and self.has_details())
+        self.activities_toggle.setVisible(self._finished and details)
 
-    def has_details(self):
-        names = self._history_tool_names()
+    def has_details(self, *, names=None):
+        if names is None:
+            names = self._history_tool_names()
         deferred = self._deferred_stream
         deferred_details = bool(deferred)
         if deferred is not None and deferred.native_tools and not names:
@@ -2521,7 +2486,7 @@ def summary_button(text, callback):
     return button
 
 
-class ChatMessage(QWidget):
+class ChatMessage(CodeCardMixin, QWidget):
     changed = Signal()
     editRequested = Signal(object)
     undoRequested = Signal()
@@ -2547,6 +2512,16 @@ class ChatMessage(QWidget):
         self._md_start = None
         self._md_end = None
         self._markdown_stream = None
+        self._plain_labels = None
+        # 代码块范围扫描的续扫点与结果，按文档（正文 / 每帧的 scratch 文档）分槽。
+        self._code_ranges_scan = {}
+        self._code_ranges_cache = {}
+        # 生成中根框架已经留出底部内边距（避免每穿过一次围栏边界就重排全文）。
+        self._code_bottom_inset = False
+        # 行内代码芯片的扫描进度（冻结前缀 + 活尾）。
+        self._inline_scan = None
+        # 代码卡片几何（按排版键失效）。
+        self._card_cache = None
         self._md_pending = False
         self._full_body_text = None
         self.body_expand_button = None
@@ -2613,12 +2588,12 @@ class ChatMessage(QWidget):
         self._pending_code.hide()
         self.body.viewport().setMouseTracking(True)
         self.body.viewport().installEventFilter(self)
-        # 一段 Markdown 的样式是逐片段 merge 出来的，而每次 merge 都会让
-        # `documentSizeChanged`/`resized` 触发一次：`_fit_body` 强制整份文档重排、
-        # `_refresh_code_overlays` 重新丈量每个代码块。长代码块于是把一次 append
-        # 放大成几百次整文档遍历（实测图书馆那条约 355 次、占 6.0s 建页里的 4.4s，
-        # 用户看到的就是"无响应"）。围栏内两个处理器只记脏标记，围栏关闭时各跑一次。
+        # Rich-text edits emit synchronous size/resized and activity signals.
+        # One render batch collects their width, footer, height and overlay
+        # requests, then commits against the final content and reading width.
         self._defer_depth = 0
+        self._width_dirty = False
+        self._footer_dirty = False
         self._body_fit_dirty = False
         self._overlays_dirty = False
         self.body.document().documentLayout().documentSizeChanged.connect(self._refresh_code_overlays)
@@ -2824,9 +2799,7 @@ class ChatMessage(QWidget):
         现在分档：只有字体类字段才碰文本，其余直接返回。
         """
         previous_signature = getattr(self, '_appearance_signature', None)
-        signature = (theme.current(), preferences.chat_font_size,
-                     preferences.chat_font_family, preferences.show_elapsed,
-                     getattr(preferences, 'stream_animation', True))
+        signature = message_appearance_signature(preferences)
         if getattr(self, '_appearance_signature', None) == signature:
             return
         self._appearance_signature = signature
@@ -2856,7 +2829,7 @@ class ChatMessage(QWidget):
             return
         self.font_size = preferences.chat_font_size
         self.font_family = preferences.chat_font_family
-        with self._defer_document_work():
+        with self._render_batch():
             self.body.setFont(self._body_font())
             self.body.setStyleSheet(self._body_stylesheet())
             cursor = QTextCursor(self.body.document())
@@ -2936,6 +2909,12 @@ class ChatMessage(QWidget):
             self.copy_button.confirm_copy()
 
     def _refresh_footer(self, *_):
+        if self._defer_depth:
+            self._footer_dirty = True
+            return
+        self._apply_footer()
+
+    def _apply_footer(self):
         generating = self.role == "assistant" and (
             self._generating or (self.activity is not None and self.activity.running))
         self.time_label.setText(self.clock)
@@ -2954,9 +2933,12 @@ class ChatMessage(QWidget):
         deferred = self.activity._deferred_stream if self.activity is not None else None
         # Updating a footer must not construct the hidden process just to ask
         # whether its Copy action should be enabled.
-        copyable = (any(block.kind == 'text' and block.buf for block in deferred.state.blocks)
-                    if deferred is not None else bool(self.copy_text()))
-        self.copy_button.setEnabled(not generating and copyable)
+        # Live output cannot be copied yet. Avoid serializing the growing
+        # document just to keep this action disabled; completion computes the
+        # current content again, including deferred history and sealed runs.
+        copyable = not generating and (any(block.kind == 'text' and block.buf for block in deferred.state.blocks)
+                                      if deferred is not None else bool(self.copy_text()))
+        self.copy_button.setEnabled(copyable)
 
     def set_generating(self, generating):
         if self._generating != generating:
@@ -2964,6 +2946,11 @@ class ChatMessage(QWidget):
             if not generating and hasattr(self, 'stream'):
                 self.stream.finish()
             self._refresh_footer()
+            if not generating:
+                # 生成中根框架的底部内边距是“留住了就不再收回”的，收尾时必须按
+                # 最终内容再算一次，否则代码块收尾的那几帧会让卡片超出浏览器。
+                self._overlay_key = None
+                self._refresh_code_overlays()
 
     def set_timestamp(self, created_at):
         self.clock = message_clock(created_at, historical=True)
@@ -3008,6 +2995,13 @@ class ChatMessage(QWidget):
 
     def set_width(self, available):
         self._available_width = available
+        if self._defer_depth:
+            self._width_dirty = True
+            return
+        with self._render_batch():
+            self._apply_width(available)
+
+    def _apply_width(self, available):
         self.row_layout.setContentsMargins(0, 0, 0, 0)
         # The row spans the composer; the content column only takes what it
         # needs. Keep long user bubbles narrower while retaining right alignment.
@@ -3139,7 +3133,7 @@ class ChatMessage(QWidget):
                     self.activity.layout().activate()
                 self.column_layout.activate()
                 self.row_layout.activate()
-                transcript._relayout_rows()
+                transcript._relayout_rows(changed=(self,))
                 if following:
                     bar = transcript.verticalScrollBar()
                     bar.setValue(bar.maximum())
@@ -3158,13 +3152,29 @@ class ChatMessage(QWidget):
                 transcript._update_edge_fade()
 
     @contextmanager
-    def _defer_document_work(self):
-        """Consolidate the handler storm one styling pass produces (see __init__)."""
+    def _render_batch(self):
+        """Commit nested content changes once, using their final state.
+
+        Width and footer requests can arrive through any child signal. Keep
+        them pending until the outer batch finishes, then measure document
+        height and overlays after the final footer and reading width exist.
+        Cleanup also runs if the producer raises; no timer or stale snapshot
+        is involved in publishing the partially received content.
+        """
         self._defer_depth += 1
         try:
             yield
         finally:
-            self._defer_depth -= 1
+            try:
+                if self._defer_depth == 1:
+                    if self._footer_dirty:
+                        self._footer_dirty = False
+                        self._apply_footer()
+                    if self._width_dirty:
+                        self._width_dirty = False
+                        self._apply_width(self._available_width)
+            finally:
+                self._defer_depth -= 1
             if self._defer_depth == 0:
                 if self._body_fit_dirty:
                     self._body_fit_dirty = False
@@ -3197,7 +3207,7 @@ class ChatMessage(QWidget):
     def _render_text(self, text, *, done=False, live=False):
         if self.activity is not None and text:
             self.activity.response_started()
-        with self._defer_document_work():
+        with self._render_batch():
             self._append_markdown(text, done=done, live=live)
         self.body.show()
 
@@ -3206,6 +3216,12 @@ class ChatMessage(QWidget):
         self.body.clear()
         self._full_body_text = None
         self._md_text = ""
+        self._plain_labels = None
+        # 文档内容已换，任何按位置记住的扫描结果都失效了。
+        self._code_ranges_scan.clear()
+        self._code_ranges_cache.clear()
+        self._inline_scan = None
+        self._code_bottom_inset = False
         self._sealed_md_sources.clear()
         self._md_start = None
         self._md_end = None
@@ -3241,6 +3257,8 @@ class ChatMessage(QWidget):
         if self._md_text:
             self._sealed_md_sources.append(self._md_text)
         self._md_text = ""
+        self._plain_labels = None
+        self._inline_scan = None
         self._md_start = None
         self._md_end = None
         self._markdown_stream = None
@@ -3269,764 +3287,6 @@ class ChatMessage(QWidget):
             style.setForeground(theme.color(typography.INK))
         style.setFontFixedPitch(code)
         return style
-
-    def _append_markdown(self, text, *, done=False, live=False):
-        """Append to the unfinished tail; never reparse frozen document ranges."""
-        if self._markdown_stream is None:
-            self._markdown_stream = MarkdownStream(self)
-            self._markdown_stream.end = self.body.document().characterCount()-1
-        self._md_text += text
-        cursor = QTextCursor(self.body.document())
-        # Replacing the live tail involves removal, insertion and block
-        # formatting. Publish them together so Qt never lays out the temporary
-        # empty paragraph and leaves the final text with no paintable lines.
-        cursor.beginEditBlock()
-        try:
-            source = (plain_response_labels(self._md_text)
-                      if self.role == 'assistant' else self._md_text)
-            self._markdown_stream.render(source, done=done, live=live)
-            reflow_tables(self.body.document(), self.body.lineWrapColumnOrWidth(), self._body_font())
-            self._style_markdown(self._md_start, self._md_end)
-        finally:
-            cursor.endEditBlock()
-        cursor.setPosition(self._md_end)
-        self.body.setTextCursor(cursor)
-
-    @staticmethod
-    def _with_hard_breaks(text):
-        """CommonMark folds a soft break into a space; keep the model's own lines.
-
-        Two trailing spaces are CommonMark's hard-break syntax, which renders as
-        a real line break instead of a space. Fenced code keeps its literal text.
-        """
-        lines = text.split("\n")
-        out = []
-        in_fence = False
-        for index, line in enumerate(lines):
-            stripped = line.lstrip()
-            if stripped.startswith("```") or stripped.startswith("~~~"):
-                in_fence = not in_fence
-                out.append(line)
-                continue
-            following = lines[index + 1] if index + 1 < len(lines) else ""
-            if not in_fence and line.strip() and following.strip():
-                out.append(line.rstrip() + "  ")
-            else:
-                out.append(line)
-        return "\n".join(out)
-
-    def _markdown_fragment(self, text, *, highlight=True, with_formats=False):
-        scratch = QTextDocument()
-        scratch.setDefaultFont(self._body_font())
-        scratch.setIndentWidth(max(24, round(self.font_size * 1.8)))
-        scratch.setMarkdown(text, QTextDocument.MarkdownFeature.MarkdownDialectGitHub
-                            | QTextDocument.MarkdownFeature.MarkdownNoHTML)
-        # Raw HTML is disabled; additionally strip executable link schemes.
-        block = scratch.firstBlock()
-        unsafe = []
-        while block.isValid():
-            it = block.begin()
-            while not it.atEnd():
-                fragment = it.fragment()
-                href = fragment.charFormat().anchorHref() if fragment.isValid() else ''
-                if re.match(r'\s*(?:javascript|vbscript|data):', href, re.I):
-                    unsafe.append((fragment.position(), fragment.length()))
-                it += 1
-            block = block.next()
-        for position, length in unsafe:
-            cursor = QTextCursor(scratch)
-            cursor.setPosition(position)
-            cursor.setPosition(position+length, QTextCursor.MoveMode.KeepAnchor)
-            fmt = QTextCharFormat()
-            fmt.setAnchor(False)
-            fmt.setAnchorHref('')
-            cursor.mergeCharFormat(fmt)
-        # Everything per-run happens on this throwaway document: ink colour,
-        # explicit font families and syntax colours. Merging formats run by run
-        # into the *live* document makes Qt re-shape the text on each merge, and
-        # every later merge pays for the dirty layout too (measured: the library
-        # session spent ~0.9 s of a 1.3 s page build styling one code block —
-        # 905 colour merges at 0.6 ms each; the same merges cost ~4 ms here,
-        # because this document is never laid out).
-        end = max(0, scratch.characterCount()-1)
-        cursor = QTextCursor(scratch)
-        cursor.setPosition(0)
-        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-        ink = QTextCharFormat()
-        ink.setForeground(theme.color(typography.INK))
-        cursor.mergeCharFormat(ink)
-        self._normalize_text_fonts(0, end, document=scratch)
-        self._format_markdown_blocks(scratch, 0, end)
-        if highlight:
-            self._highlight_code_blocks(self._code_block_ranges(document=scratch), document=scratch)
-        important_code = {match[1].strip() for match in re.findall(
-            r'(?:\*\*|__)(`+)([^\n]+?)\1(?:\*\*|__)', text)}
-        self._style_inline_code(scratch, important=important_code)
-        source = QTextCursor(scratch)
-        source.select(QTextCursor.SelectionType.Document)
-        if with_formats:
-            first = scratch.firstBlock()
-            return source.selection(), first.blockFormat(), first.charFormat()
-        return source.selection()
-
-    def _style_markdown(self, start, end):
-        """Use the selected text face without losing Markdown emphasis or code."""
-        if end <= start:
-            return
-        # Text colour, families and syntax colours already arrived with the
-        # fragment, including semantic paragraph/list/heading spacing. Applying
-        # one fixed line height here used to squash the larger headings.
-        ranges = self._code_block_ranges()
-        framed = self._framed_ranges(ranges)
-        # Even short fences imported as <pre> must wrap instead of clipping.
-        # 是否已关由首块代表：markdown 导入时整段一起带 <pre>，这里的合并也是
-        # 整段一次（或上次 _wrap_code_blocks 整段处理过），不会出现段内不一致。
-        for begin, finish in ranges:
-            cursor = QTextCursor(self.body.document())
-            cursor.setPosition(begin)
-            if cursor.block().isValid() and cursor.block().blockFormat().nonBreakableLines():
-                cursor.setPosition(finish-1, QTextCursor.MoveMode.KeepAnchor)
-                wrapping = QTextBlockFormat()
-                wrapping.setNonBreakableLines(False)
-                cursor.mergeBlockFormat(wrapping)
-        # 缩进/防裁折行只给真围栏块；行内代码独占行不上框也不动布局。
-        self._wrap_code_blocks(framed)
-        self._refresh_code_overlays()
-
-    def _format_markdown_blocks(self, document, start, end):
-        """A shared reading rhythm for paragraphs, headings and native lists.
-
-        Run on the scratch document during streaming, before it is laid out;
-        changing font preferences also reapplies these styles to existing text.
-        """
-        document.setIndentWidth(max(24, round(self.font_size * 1.8)))
-        seen_lists = set()
-        number_gutters = {}
-        code_ranges = self._code_block_ranges(document=document)
-        block = document.findBlock(start)
-        while block.isValid() and block.position() <= end:
-            cursor = QTextCursor(block)
-            layout = block.blockFormat()
-            # Hidden thematic breaks and their empty separator blocks must not
-            # retain body-height lines. Keep blank lines inside fences intact.
-            in_code = any(begin <= block.position() < finish for begin, finish in code_ranges)
-            separator = (not block.text() and cursor.currentTable() is None
-                         and block.textList() is None and not in_code)
-            layout.clearProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth)
-            if separator:
-                layout.setTopMargin(0)
-                layout.setBottomMargin(0)
-                layout.setLineHeight(1, QTextBlockFormat.LineHeightTypes.FixedHeight.value)
-                cursor.setBlockFormat(layout)
-                block = block.next()
-                continue
-            level = layout.headingLevel()
-            listing = block.textList()
-            if cursor.currentTable() is None:
-                layout.setAlignment(Qt.AlignmentFlag.AlignLeft)
-            layout.setTopMargin(0)
-            layout.setBottomMargin(typography.CHAT_PARAGRAPH_GAP)
-            line_height = typography.chat_line_height(self.font_size)
-            if in_code:
-                line_height = self.font_size+10
-            if level:
-                size = self.font_size + {1: 8, 2: 5, 3: 3}.get(level, 1)
-                gap = round(self.font_size * (.6 if level <= 2 else .4))
-                layout.setTopMargin(0 if block.position() == start else gap)
-                layout.setBottomMargin(round(self.font_size * .45))
-                line_height = typography.chat_line_height(size)
-                # Markdown's relative FontSizeAdjustment wins over pixel size.
-                # Remove it from each run, preserving links and inline emphasis.
-                runs = []
-                iterator = block.begin()
-                while not iterator.atEnd():
-                    fragment = iterator.fragment()
-                    if fragment.isValid():
-                        runs.append((fragment.position(), fragment.length(), fragment.charFormat(), fragment.text()))
-                    iterator += 1
-                for position, length, emphasis, fragment_text in runs:
-                    emphasis.clearProperty(QTextFormat.Property.FontSizeAdjustment)
-                    emphasis.clearProperty(QTextFormat.Property.FontPointSize)
-                    emphasis.setProperty(QTextFormat.Property.FontPixelSize, size)
-                    emphasis.setFontWeight(400 if _isolated_emphasis(fragment_text, block.text()) else 700)
-                    cursor.setPosition(position)
-                    cursor.setPosition(position+length, QTextCursor.MoveMode.KeepAnchor)
-                    cursor.setCharFormat(emphasis)
-            elif listing is not None:
-                layout.setTopMargin(1)
-                following = block.next()
-                layout.setBottomMargin(2 if following.isValid() and following.textList() else round(self.font_size * .45))
-                # Qt measures a single space glyph for its marker gap, ignoring
-                # word/letter spacing. Stretch the marker-only space advance;
-                # disc/circle geometry uses line height and stays circular.
-                marker = block.charFormat()
-                identity = listing.objectIndex()
-                list_style = listing.format().style()
-                unordered = list_style in {QTextListFormat.Style.ListDisc, QTextListFormat.Style.ListCircle, QTextListFormat.Style.ListSquare}
-                marker_font = self._body_font()
-                if unordered:
-                    space = QFontMetricsF(marker_font).horizontalAdvance(" ")
-                    marker_font.setStretch(round(100 * max(10, self.font_size * .7) / max(1, space)))
-                marker.setFont(marker_font)
-                marker.setForeground(theme.color(typography.INK))
-                cursor.setBlockCharFormat(marker)
-                if identity not in seen_lists:
-                    seen_lists.add(identity)
-                    style = listing.format()
-                    if unordered:
-                        style.setStyle(QTextListFormat.Style.ListDisc if style.indent() == 1 else QTextListFormat.Style.ListCircle)
-                    else:
-                        style.setNumberSuffix(style.numberSuffix().rstrip() + "\u2002")
-                    listing.setFormat(style)
-                    if not unordered:
-                        metrics = QFontMetricsF(marker_font)
-                        widest = max(metrics.horizontalAdvance(listing.itemText(listing.item(index)))
-                                     for index in range(listing.count()))
-                        number_gutters[identity] = max(0, widest+metrics.horizontalAdvance(" ")+4
-                                                       - document.indentWidth()*style.indent())
-                if not unordered:
-                    layout.setLeftMargin(number_gutters[identity])
-            layout.setLineHeight(line_height, QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
-            cursor.clearSelection()
-            cursor.setPosition(block.position())
-            cursor.setBlockFormat(layout)
-            block = block.next()
-
-        style_tables(document, self._body_font())
-
-    def _style_inline_code(self, document, *, important=()):
-        """Give a few reference points blue emphasis; keep ordinary code neutral."""
-        spans = []
-        block = document.firstBlock()
-        while block.isValid():
-            fmt = block.blockFormat()
-            if not (fmt.hasProperty(QTextFormat.Property.BlockCodeFence)
-                    or fmt.hasProperty(QTextFormat.Property.BlockCodeLanguage)):
-                iterator = block.begin()
-                while not iterator.atEnd():
-                    fragment = iterator.fragment()
-                    if (fragment.isValid() and fragment.charFormat().fontFixedPitch()
-                            and not fragment.charFormat().isAnchor()):
-                        text = fragment.text().strip()
-                        weight = 0
-                        if text in important or (fragment.charFormat().fontWeight() >= 600 and not fmt.headingLevel()):
-                            weight = 4
-                        elif re.search(r'(?:[/\\]|\.(?:py|java|js|jsx|ts|tsx|vue|html|css|json|ya?ml|toml|xml|md|sql|properties)\b)', text, re.I):
-                            weight = 3
-                        elif re.search(r'^@[A-Za-z]|\b[A-Za-z_]\w*\([^\n]*\)$', text):
-                            weight = 2
-                        spans.append((fragment.position(), fragment.length(), text, weight, block.position()))
-                    iterator += 1
-            block = block.next()
-        # Limit emphasis to a quarter of code spans, one per paragraph and one
-        # occurrence per identifier. Explicit emphasis takes priority over paths.
-        highlighted, seen, paragraphs = set(), set(), set()
-        previous_count, previous_highlights = 0, 0
-        # Frozen Markdown is inserted in pieces. Count the already rendered
-        # prefix so each new paragraph cannot restart its own blue allowance.
-        if document is not self.body.document():
-            previous = self.body.document().firstBlock()
-            while previous.isValid():
-                fmt = previous.blockFormat()
-                if not (fmt.hasProperty(QTextFormat.Property.BlockCodeFence)
-                        or fmt.hasProperty(QTextFormat.Property.BlockCodeLanguage)):
-                    iterator = previous.begin()
-                    while not iterator.atEnd():
-                        fragment = iterator.fragment()
-                        if fragment.isValid() and fragment.charFormat().fontFixedPitch() and not fragment.charFormat().isAnchor():
-                            previous_count += 1
-                            if fragment.charFormat().foreground().color() == theme.token_color('inline_code_accent'):
-                                previous_highlights += 1
-                                seen.add(fragment.text().strip())
-                        iterator += 1
-                previous = previous.next()
-        budget = max(1, (previous_count + len(spans)) // 4) - previous_highlights
-        for position, _, text, weight, paragraph in sorted(spans, key=lambda span: (-span[3], span[0])):
-            if budget > 0 and weight and text not in seen and paragraph not in paragraphs:
-                highlighted.add(position)
-                seen.add(text)
-                paragraphs.add(paragraph)
-                if len(highlighted) >= budget:
-                    break
-        for position, length, _, _, _ in spans:
-            style = QTextCharFormat()
-            style.setForeground(theme.token_color("inline_code_accent" if position in highlighted else "inline_code"))
-            style.setBackground(QBrush(Qt.BrushStyle.NoBrush))
-            cursor = QTextCursor(document)
-            cursor.setPosition(position)
-            cursor.setPosition(position+length, QTextCursor.MoveMode.KeepAnchor)
-            cursor.mergeCharFormat(style)
-
-    def _normalize_text_fonts(self, start, end, *, document=None):
-        """Give every imported run explicit families, including after code.
-
-        A Markdown fragment doesn't carry its document's default font. Runs
-        without a family can otherwise inherit the previous insertion format.
-        Check code's requested fixed pitch rather than an installed font's
-        resolved pitch, which varies with available platform fallbacks.
-        """
-        if document is None:
-            document = self.body.document()
-        ranges = []
-        block = document.findBlock(start)
-        while block.isValid() and block.position() <= end:
-            iterator = block.begin()
-            while not iterator.atEnd():
-                fragment = iterator.fragment()
-                if fragment.isValid():
-                    fmt = fragment.charFormat()
-                    families = fmt.fontFamilies() or []
-                    code = fmt.fontFixedPitch() or any(
-                        family.casefold() in {"consolas", "monospace", "courier", "courier new"}
-                        for family in families)
-                    weight = fmt.fontWeight()
-                    if not code and weight >= 600 and _isolated_emphasis(fragment.text(), block.text()):
-                        weight = 400
-                    ranges.append((max(start, fragment.position()),
-                                   min(end, fragment.position()+fragment.length()),
-                                   code, weight))
-                iterator += 1
-            block = block.next()
-        for begin, finish, code, weight in ranges:
-            if finish <= begin:
-                continue
-            cursor = QTextCursor(document)
-            cursor.setPosition(begin)
-            cursor.setPosition(finish, QTextCursor.MoveMode.KeepAnchor)
-            style = QTextCharFormat()
-            style.setFontFamilies(["Consolas", *FONT_STACK] if code else [self.font_family, *FONT_STACK])
-            style.setFontFixedPitch(code)
-            style.setProperty(QTextFormat.Property.FontPixelSize, self.font_size)
-            font = chat_font(self.font_size, mono=code, family=self.font_family)
-            if not code and weight >= 600:
-                font = typography.emphasis_font(self.font_size, family=self.font_family, scaled=False)
-            style.setFontStyleName(font.styleName())
-            style.setFontLetterSpacingType(font.letterSpacingType())
-            style.setFontLetterSpacing(font.letterSpacing())
-            if code or weight < 600:
-                style.setFontWeight(font.weight())
-            style.setFontHintingPreference(font.hintingPreference())
-            style.setFontStyleStrategy(font.styleStrategy())
-            cursor.mergeCharFormat(style)
-
-    def _code_block_ranges(self, *, document=None):
-        """找出围栏代码块：连续整行都是等宽字体的段落。
-
-        行内 code span 会和正文混在同一行，只有整段等宽的连续行才可能是
-        ``` 包起来的块——这正是要加卡片和复制按钮的对象。
-        """
-        if document is None:
-            document = self.body.document()
-        # 同一帧里 _style_markdown 与 _refresh_code_overlays（defer 出口）各调
-        # 一次；文档没变（revision 相同）就直接复用上一次的全量扫描——流式期间
-        # 这是每帧最大的固定开销（约 150 万次 fragment 访问/45KB 正文）。
-        cache = getattr(self, "_code_ranges_cache", None)
-        revision = document.revision()
-        if cache is not None and cache[0] is document and cache[1] == revision:
-            return cache[2]
-        runs, current = [], None
-        block = document.firstBlock()
-        while block.isValid():
-            text = block.text()
-            end = block.position() + block.length()
-            if not text.strip():
-                # 空行在代码块内部很常见：跟着当前 run 走，别把它当分隔符。
-                if current:
-                    current = (current[0], end)
-                block = block.next()
-                continue
-            # 标题永远不是围栏里的代码行，哪怕它整行只有一个 code span：
-            # `#### \`disconnect(name)\`` 曾因此被粘进上一个代码块，围栏内容
-            # 对不上源文本，卡片整块丢失。
-            code_line = not block.blockFormat().headingLevel()
-            iterator = block.begin()
-            while code_line and not iterator.atEnd():
-                fragment = iterator.fragment()
-                if (fragment.isValid() and fragment.text().strip()
-                        and not fragment.charFormat().fontFixedPitch()):
-                    code_line = False
-                iterator += 1
-            if code_line:
-                if current and current[1] == block.position():
-                    current = (current[0], end)
-                else:
-                    if current:
-                        runs.append(current)
-                    current = (block.position(), end)
-            elif current:
-                runs.append(current)
-                current = None
-            block = block.next()
-        if current:
-            runs.append(current)
-        self._code_ranges_cache = (document, revision, runs)
-        return runs
-
-    def _fence_blocks(self, *, include_open=False):
-        """从 markdown 源里取出 ``` 围栏的 (语言, 内容行)，按出现顺序返回。
-
-        流式期间每帧都会调用（_style_markdown 与 _refresh_code_overlays 各一
-        次），而 sealed 源一旦封存就不再改动、_md_text 只追加——长度不变内容
-        就不变，所以按长度做备忘，避免每帧对全文重新 splitlines。
-        """
-        key = (include_open, len(self._md_text),
-               tuple(len(source) for source in self._sealed_md_sources))
-        cache = getattr(self, "_fence_blocks_cache", None)
-        if cache is not None and cache[0] == key:
-            return cache[1]
-        blocks = []
-        for source in [*self._sealed_md_sources, self._md_text]:
-            blocks.extend(fence_blocks(source, include_open=include_open))
-        self._fence_blocks_cache = (key, blocks)
-        return blocks
-
-    def _fence_contents(self, *, include_open=False):
-        """从 markdown 源里取出 ``` 围栏的内容行，按出现顺序返回。
-
-        只有闭合的围栏才算：尾部未闭合的（流式进行中）不返回。
-        """
-        return [lines for _language, lines in self._fence_blocks(include_open=include_open)]
-
-    def _framed_code_blocks(self, ranges=None):
-        """围栏块 → (起点, 终点, 语言)，只给多行围栏配卡片。
-
-        单行围栏（`manager.tools_of("server_name")` 这种一句示例）如果也配
-        整块卡片和复制图标，一篇讲解下来就是十几个空荡荡的框。它按行内
-        代码渲染成一枚芯片即可，复制整条消息本来就够用。
-        """
-        if ranges is None:
-            ranges = self._code_block_ranges()
-        document = self.body.document()
-        blocks = self._fence_blocks(include_open=True)
-        used = [False] * len(blocks)
-        framed = []
-        for begin, finish in ranges:
-            lines = []
-            block = document.findBlock(begin)
-            while block.isValid() and block.position() < finish:
-                lines.append(block.text().rstrip())
-                block = block.next()
-            for index, (language, content) in enumerate(blocks):
-                if used[index] or len([line for line in content if line.strip()]) <= 1:
-                    continue
-                # 行数不等必然不匹配，先挡掉再建比较列表：流式期间每个代码块
-                # 每帧都会走到这里，逐块建全量行列表是大头。
-                if len(content) != len(lines):
-                    continue
-                if [line.rstrip() for line in content] == lines:
-                    used[index] = True
-                    framed.append((begin, finish, language or 'text'))
-                    break
-        return framed
-
-    def _framed_ranges(self, ranges=None):
-        """Only genuine multi-line fences get a card, from their first line onward.
-
-        Inline code occupying a whole paragraph remains an inline annotation.
-        Keeping short and pending fences framed prevents height jumps at EOF.
-        """
-        return [(begin, finish) for begin, finish, _language in self._framed_code_blocks(ranges)]
-
-    def _wrap_code_blocks(self, ranges):
-        """代码块留出卡片内边距；圆角底色由 ChatTextBrowser.paintEvent 绘制。
-
-        markdown 导入的代码块带 nonBreakableLines（<pre> 语义），长行不会折、
-        直接被右边界裁掉——这里显式关掉，让它按正文宽度折行。
-
-        流式期间每帧都带着全部围栏块走到这里。早年逐行 merge 让文档每行重排
-        一次（图书馆会话 652 行 ≈ 344ms），改成整段 merge 后仍有残留：每帧对
-        从未变化的块重复 merge，文档每帧都标脏重排，逐帧耗时随正文长度线性
-        上涨（基准实测 45KB 回答 1.7ms → 23ms）。现在逐块比对期望格式，只回写
-        真正变化的块——冻结区一旦排好就不再动，尾部增长只碰它自己。
-        """
-        document = self.body.document()
-        for begin, finish in ranges:
-            blocks = []
-            probe = document.findBlock(begin)
-            while probe.isValid() and probe.position() < finish:
-                blocks.append(probe)
-                probe = probe.next()
-            if not blocks:
-                continue
-            last = len(blocks) - 1
-            for index, block in enumerate(blocks):
-                # Qt imports empty fenced lines without a font run. Give the
-                # empty paragraph the same metrics it had while streaming.
-                if not block.text() and not block.charFormat().fontFixedPitch():
-                    QTextCursor(block).mergeBlockCharFormat(self._plain_stream_format(code=True))
-                layout = block.blockFormat()
-                layout.setLeftMargin(14)
-                # Reserve the copy action beside the first paragraph instead
-                # of adding an otherwise empty toolbar above the content.
-                layout.setRightMargin(48 if index == 0 else 14)
-                layout.setTopMargin(CODE_VERTICAL_PADDING if index == 0 else 0)
-                layout.setBottomMargin(CODE_VERTICAL_PADDING if index == last else 0)
-                layout.setNonBreakableLines(False)
-                current = block.blockFormat()
-                if (round(current.leftMargin()) != round(layout.leftMargin())
-                        or round(current.rightMargin()) != round(layout.rightMargin())
-                        or round(current.topMargin()) != round(layout.topMargin())
-                        or round(current.bottomMargin()) != round(layout.bottomMargin())
-                        or bool(current.nonBreakableLines())):
-                    QTextCursor(block).mergeBlockFormat(layout)
-
-    def _highlight_code_blocks(self, ranges, *, document=None):
-        """轻量语法高亮：关键字/类型/方法/数字/字符串/键/注释，按块逐行上色。"""
-        if document is None:
-            document = self.body.document()
-        # 每次绘制都重新取色：主题可能在两次渲染之间被切换过。
-        palette = {kind: theme.token_color("code_" + kind)
-                   for kind in ("comment", "key", "string", "number", "keyword", "method", "type")}
-        for begin, finish in ranges:
-            base = QTextCursor(document)
-            base.setPosition(begin)
-            base.setPosition(finish-1, QTextCursor.MoveMode.KeepAnchor)
-            ink = QTextCharFormat()
-            ink.setForeground(theme.token_color("code_ink"))
-            base.mergeCharFormat(ink)
-            block = document.findBlock(begin)
-            while block.isValid() and block.position() < finish:
-                text = block.text()
-                offset = block.position()
-                for match in CODE_TOKEN_RE.finditer(text):
-                    kind = match.lastgroup
-                    color = None
-                    if kind == "comment":
-                        color = palette["comment"]
-                    elif kind == "string":
-                        # A quoted token followed by ':' is a JSON / dict key;
-                        # keep values green and keys rose, as in the reference.
-                        rest = text[match.end():].lstrip()
-                        color = palette["key"] if rest.startswith(":") else palette["string"]
-                    elif kind == "number":
-                        color = palette["number"]
-                    else:
-                        word = match.group("word")
-                        rest = text[match.end():].lstrip()
-                        if word in CODE_KEYWORDS:
-                            color = palette["keyword"]
-                        elif rest.startswith("("):
-                            color = palette["method"]
-                        elif word[0].isupper():
-                            color = palette["type"]
-                    if color is None:
-                        continue
-                    cursor = QTextCursor(document)
-                    cursor.setPosition(offset + match.start())
-                    cursor.setPosition(offset + match.end(), QTextCursor.MoveMode.KeepAnchor)
-                    style = QTextCharFormat()
-                    style.setForeground(color)
-                    cursor.mergeCharFormat(style)
-                block = block.next()
-
-    def _apply_code_reveal(self):
-        """Show a card's copy icon only while that card is hovered or focused."""
-        for index, button in enumerate(self._code_buttons):
-            button.set_revealed(index == self._hovered_code or button.hasFocus())
-
-    def _set_hovered_code(self, index):
-        if self._hovered_code == index:
-            return
-        self._hovered_code = index
-        self._apply_code_reveal()
-
-    def _sync_code_hover(self, point):
-        hovered = -1
-        for index, card in enumerate(self.body._code_cards):
-            if card.contains(QPointF(point)):
-                hovered = index
-                break
-        self._set_hovered_code(hovered)
-
-    def _sync_code_hover_from_cursor(self):
-        self._sync_code_hover(self.body.viewport().mapFromGlobal(QCursor.pos()))
-
-    def eventFilter(self, obj, event):
-        if obj is self.body.viewport():
-            if event.type() == QEvent.Type.MouseMove:
-                self._sync_code_hover(event.position().toPoint())
-            elif event.type() in (QEvent.Type.Leave, QEvent.Type.Hide):
-                self._set_hovered_code(-1)
-        elif obj in self._code_buttons and event.type() in (
-            QEvent.Type.Enter, QEvent.Type.Leave,
-            QEvent.Type.FocusIn, QEvent.Type.FocusOut,
-        ):
-            self._sync_code_hover_from_cursor()
-        return super().eventFilter(obj, event)
-
-    def _pad_code_first_message(self):
-        """Keep fence padding inside the document at either message edge.
-
-        Qt ignores a first block's top margin at document start, so a code-only
-        reply would otherwise paint its card above the viewport. Set the root
-        frame's top margin instead; it only shifts vertically, leaving the
-        code's left/right padding intact.
-        """
-        document = self.body.document()
-        first = document.firstBlock()
-        starts_with_code = (
-            first.isValid()
-            and bool(first.text().strip())
-            and not first.blockFormat().headingLevel()
-        )
-        if starts_with_code:
-            iterator = first.begin()
-            while not iterator.atEnd():
-                fragment = iterator.fragment()
-                if (fragment.isValid() and fragment.text().strip()
-                        and not fragment.charFormat().fontFixedPitch()):
-                    starts_with_code = False
-                    break
-                iterator += 1
-        frame = document.rootFrame()
-        fmt = frame.frameFormat()
-        wanted = CODE_VERTICAL_PADDING if starts_with_code else 0
-        last = document.lastBlock().blockFormat()
-        # Qt also omits the final paragraph's bottom margin. Without a root
-        # inset the rounded card extends beyond the browser and gets cut off.
-        bottom = CODE_VERTICAL_PADDING if (last.hasProperty(QTextFormat.Property.BlockCodeLanguage)
-                                          or last.hasProperty(QTextFormat.Property.BlockCodeFence)) else 0
-        if round(fmt.topMargin()) != wanted or round(fmt.bottomMargin()) != bottom:
-            fmt.setTopMargin(wanted)
-            fmt.setBottomMargin(bottom)
-            frame.setFrameFormat(fmt)
-
-    def _refresh_code_overlays(self, *_):
-        """维护每个代码块右上角的复制图标与卡片几何。"""
-        if self._defer_depth:
-            self._overlays_dirty = True
-            return
-        self._pad_code_first_message()
-        key = (self.body.document().revision(), self.body.viewport().size(), self._md_pending,
-               self.font_size, theme.is_dark(),
-               tuple(button.copied for button in self._code_buttons))
-        if getattr(self, '_overlay_key', None) == key:
-            return
-        self._overlay_key = key
-        if ('`' not in self._md_text and '~~~' not in self._md_text
-                and not self._sealed_md_sources and not self._code_buttons):
-            self.body._code_cards = ()
-            self.body._inline_codes = ()
-            return
-        blocks = self._framed_code_blocks(self._code_block_ranges())
-        ranges = [(begin, finish) for begin, finish, _language in blocks]
-        viewport = self.body.viewport()
-        pending_position = self._markdown_stream.tail_position if self._markdown_stream else 0
-        while len(self._code_buttons) < len(ranges):
-            button = MessageAction("copy", viewport, ink="muted")
-            button.title = "复制代码"
-            button.setToolTip("复制代码")
-            button.setAccessibleName("复制代码")
-            button.set_revealed(False)
-            button.installEventFilter(self)
-            button.clicked.connect(lambda _checked=False, b=button: self._copy_code_block(b))
-            self._code_buttons.append(button)
-        document = self.body.document()
-        cards = []
-        pending_card = None
-        for index, button in enumerate(self._code_buttons):
-            if index >= len(blocks):
-                button.hide()
-                continue
-            begin, finish, _language = blocks[index]
-            pending = self._md_pending and begin >= pending_position
-            button.setEnabled(not pending)
-            # 整块 selectedText() 是每帧的大头：流式期间已闭合的块范围不变、
-            # 内容也不变（变化只会伴随块结构重排，范围必然跟着变），按范围
-            # 缓存，尾部块每帧照常刷新。
-            if getattr(button, "_code_range", None) != (begin, finish):
-                reader = QTextCursor(document)
-                reader.setPosition(begin)
-                reader.setPosition(finish - 1, QTextCursor.MoveMode.KeepAnchor)
-                button._code_text = reader.selectedText().replace("\u2029", "\n")
-                button._code_range = (begin, finish)
-            first = document.findBlock(begin)
-            if first.isValid():
-                # 卡片底边按块尾（折行后的最后一行）算，末块折行时不缺高度。
-                top_line = self.body.cursorRect(QTextCursor(first))
-                tail = QTextCursor(document)
-                tail.setPosition(finish - 1)
-                bottom_line = self.body.cursorRect(tail)
-                y0 = max(0, top_line.y() - CODE_VERTICAL_PADDING + 1)
-                y1 = bottom_line.y() + bottom_line.height() + CODE_VERTICAL_PADDING
-                width = max(1, viewport.width()-4)
-                card = QRectF(2, y0, width, y1-y0)
-                cards.append(card)
-                button.move(max(4, round(card.right())-button.width()-10),
-                            round(card.top())+5)
-                if pending:
-                    pending_card = card
-                    button.hide()
-                else:
-                    if not button.isVisible():
-                        button.show()
-                    button.raise_()
-        if self._md_pending:
-            self._pending_code.adjustSize()
-            if pending_card is not None:
-                pending_x = round(pending_card.right())-self._pending_code.width()-12
-                pending_y = round(pending_card.top())+7
-            else:
-                anchor = QTextCursor(document)
-                anchor.setPosition(pending_position)
-                pending_x = max(10, viewport.width()-self._pending_code.width()-16)
-                pending_y = max(0, self.body.cursorRect(anchor).y()-CODE_HEADER_HEIGHT)
-            self._pending_code.move(pending_x, pending_y)
-            self._pending_code.show()
-            self._pending_code.raise_()
-        else:
-            self._pending_code.hide()
-        self.body._code_cards = cards
-        self._apply_code_reveal()
-        inline = []
-        # 卡片范围直接作为"不是行内代码"的判据：早前用文本回比围栏源，代码块
-        # 多粘一行时判不出来，芯片会叠在卡片上。
-        fenced = ranges
-        # 围栏范围与块对齐：先把落在围栏里的块位置收集成集合，逐块判一次归属，
-        # 不再对每个等宽 fragment 跑线性 any()（45KB 正文每帧百万次级）。
-        fenced_blocks = set()
-        for first, last in fenced:
-            walker = document.findBlock(first)
-            while walker.isValid() and walker.position() < last:
-                fenced_blocks.add(walker.position())
-                walker = walker.next()
-        block = document.firstBlock()
-        while block.isValid():
-            # 语法高亮按 token 上色，会把一段行内代码切成多个相邻 fragment。
-            # 逐个 fragment 画芯片会让 `manager.tools_of("x")` 变成 5 个碎块，
-            # 所以同一段里首尾相接的等宽 fragment 要合回一个区间。
-            in_fenced = block.position() in fenced_blocks
-            span = None
-            iterator = block.begin()
-            while not iterator.atEnd():
-                fragment = iterator.fragment()
-                inside = (fragment.isValid() and fragment.charFormat().fontFixedPitch()
-                          and not in_fenced)
-                if not inside:
-                    if span:
-                        inline.append(span)
-                        span = None
-                else:
-                    begin, end = fragment.position(), fragment.position()+fragment.length()
-                    if span and span[1] == begin:
-                        span = (span[0], end)
-                    else:
-                        if span:
-                            inline.append(span)
-                        span = (begin, end)
-                iterator += 1
-            if span:
-                inline.append(span)
-            block = block.next()
-        self.body._inline_codes = inline
-        self.body.viewport().update()
-
-    def _copy_code_block(self, button):
-        text = getattr(button, "_code_text", "")
-        if not text:
-            return
-        QApplication.clipboard().setText(text)
-        button.confirm_copy()
 
     def seal_before_tool(self):
         if not self.body.toPlainText().strip():
@@ -4156,6 +3416,27 @@ class TranscriptStage(QWidget):
                 self.composer.paint_composer_glow(painter, QRect(origin, self.composer.size()))
 
 
+class TranscriptEdgeFade(QWidget):
+    """Paint just one edge band on a solid canvas, without rasterizing the chat."""
+
+    def __init__(self, parent, *, bottom=False):
+        super().__init__(parent)
+        self.bottom = bottom
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.hide()
+
+    def paintEvent(self, event):
+        color = theme.token_color('canvas')
+        clear = QColor(color)
+        clear.setAlpha(0)
+        gradient = QLinearGradient(0, 0, 0, self.height())
+        gradient.setColorAt(0, clear if self.bottom else color)
+        gradient.setColorAt(1, color if self.bottom else clear)
+        with QPainter(self) as painter:
+            painter.fillRect(event.rect(), gradient)
+
+
 class ChatTranscript(QScrollArea):
     SCROLL_GAP = 16
     editRequested = Signal(object)
@@ -4170,8 +3451,8 @@ class ChatTranscript(QScrollArea):
     # 可见把手固定这个宽度：跟参考界面一样，是一条贴着窗口右缘的细灰线，
     # 不是一条能看出厚度的"轨道"。把手右沿与滚动条右缘（即窗口右缘）之间
     # 留这条缝，圆角不至于顶到窗口边框上。
-    HANDLE_WIDTH = 5
-    HANDLE_RIGHT_GAP = 2
+    HANDLE_WIDTH = RevealScrollBar.HANDLE_WIDTH
+    HANDLE_RIGHT_GAP = RevealScrollBar.HANDLE_RIGHT_GAP
 
     @staticmethod
     def _scrollbar_style(width: int) -> str:
@@ -4213,13 +3494,17 @@ class ChatTranscript(QScrollArea):
         # 常驻透明滚动槽：无论是否出现滚动内容，气泡可用宽度都保持不变。
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         # 把手默认隐身，悬停淡入、移开淡出（RevealScrollBar）。
-        self.setVerticalScrollBar(RevealScrollBar(self))
+        self.setVerticalScrollBar(RevealScrollBar(self, thumb_length_scale=1.1))
         theme.style_widget(self.verticalScrollBar(), self._scrollbar_style(10))
         self.viewport().setAutoFillBackground(False)
         self.edge_fade = QGraphicsOpacityEffect(self.viewport())
         self.edge_fade.setOpacity(1.)
         self.edge_fade.setEnabled(False)
+        self._edge_fade_key = None
         self.viewport().setGraphicsEffect(self.edge_fade)
+        self._top_fade = TranscriptEdgeFade(self.viewport())
+        self._bottom_fade = TranscriptEdgeFade(self.viewport(), bottom=True)
+        self._solid_fade_key = None
         self.content = QWidget()
         self.content.setProperty('_codepulseDeferredTheme', True)
         self.rows = QVBoxLayout(self.content)
@@ -4283,18 +3568,25 @@ class ChatTranscript(QScrollArea):
             return
         self._syncing_appearance = True
         try:
-            bar = self.verticalScrollBar()
-            top, bottom = bar.value(), bar.value() + self.viewport().height()
-            for message in self.messages:
-                if message.y() + message.height() < top or message.y() > bottom:
-                    continue
-                signature = (theme.current(), self.appearance.chat_font_size,
-                             self.appearance.chat_font_family, self.appearance.show_elapsed)
+            signature = message_appearance_signature(self.appearance)
+            for message in self._visible_messages():
                 if getattr(message, '_appearance_signature', None) != signature:
                     theme.refresh_widgets(message)
                     message.apply_appearance(self.appearance, {'theme'})
         finally:
             self._syncing_appearance = False
+
+    def _visible_messages(self):
+        # Rows are laid out in message order. Read current geometry rather than
+        # maintaining a second index that can go stale after streaming/reflow.
+        top = self.verticalScrollBar().value()
+        bottom = top + self.viewport().height()
+        first = bisect_left(self.messages, top, key=lambda message: message.y() + message.height())
+        for index in range(first, len(self.messages)):
+            message = self.messages[index]
+            if message.y() > bottom:
+                break
+            yield message
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -4400,8 +3692,28 @@ class ChatTranscript(QScrollArea):
         height = max(1, self.viewport().height())
         top = bar.value() > bar.minimum()
         bottom = bar.value() < bar.maximum()
-        self.edge_fade.setEnabled(top or bottom)
+        host = self.window()
+        background = getattr(host, '_background_pixmap', None)
+        solid = (getattr(host, 'main_panel', None) is not None
+                 and background is not None and background.isNull())
+        # An opacity effect captures the entire viewport on every scroll. The
+        # solid canvas can produce the same fade with two small overlay bands;
+        # keep the alpha mask for wallpaper, where the real backdrop must show.
+        self.edge_fade.setEnabled((top or bottom) and not solid)
+        solid_key = (solid, top, bottom, self.viewport().size(), theme.current())
+        if solid_key != self._solid_fade_key:
+            band = min(28, height / 3)
+            for overlay, visible, y in ((self._top_fade, top, 0),
+                                         (self._bottom_fade, bottom, height - round(band))):
+                overlay.setGeometry(0, y, self.viewport().width(), round(band))
+                overlay.setVisible(solid and visible)
+                overlay.raise_()
+                overlay.update()
+            self._solid_fade_key = solid_key
         if not (top or bottom):
+            return
+        key = (height, top, bottom)
+        if key == self._edge_fade_key:
             return
         # Keep the middle fully opaque, including in a short viewport.
         band = min(28., height/3)
@@ -4411,6 +3723,7 @@ class ChatTranscript(QScrollArea):
         mask.setColorAt(1-band/height, Qt.GlobalColor.black)
         mask.setColorAt(1, Qt.GlobalColor.transparent if bottom else Qt.GlobalColor.black)
         self.edge_fade.setOpacityMask(QBrush(mask))
+        self._edge_fade_key = key
 
     def _schedule_scroll(self, *_):
         if self._restore_depth:
@@ -4433,7 +3746,7 @@ class ChatTranscript(QScrollArea):
         if self.follow_bottom:
             self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
 
-    def _relayout_rows(self, *, force=False):
+    def _relayout_rows(self, *, force=False, changed=None):
         """Commit wrapped row heights and the scroll range before painting.
 
         A QTextBrowser can update its document height immediately while its
@@ -4443,7 +3756,16 @@ class ChatTranscript(QScrollArea):
         for _ in range(2):
             available = max(150, self.viewport().width())
             reflow_all = force or available != self._laid_out_width
-            for message in self.messages:
+            if reflow_all:
+                # A width change can grow rich documents during the first
+                # pass; settle all those row hints in the second pass too.
+                changed = None
+            # A streaming frame changes one row. Invalidating every historical
+            # column twice per token makes cost grow with the whole transcript.
+            # A real width change still reflows every row, including offscreen
+            # ones, so scroll ranges and reading anchors remain exact.
+            targets = self.messages if reflow_all or changed is None else changed
+            for message in targets:
                 # Older rows arrive from an offscreen page with its own viewport
                 # width. Reflow them even when this viewport has not resized.
                 if reflow_all or message._available_width != available:
@@ -4513,7 +3835,7 @@ class ChatTranscript(QScrollArea):
         self.verticalScrollBar().setValue(y-offset)
 
     @contextmanager
-    def relayout_batch(self, *, anchor=None):
+    def relayout_batch(self, *, anchor=None, changed=None):
         """Publish a container resize with wrapped content and scroll together."""
         if self._restore_depth:
             yield
@@ -4533,7 +3855,7 @@ class ChatTranscript(QScrollArea):
             yield
         finally:
             try:
-                self._relayout_rows(force=explicit_anchor)
+                self._relayout_rows(force=explicit_anchor, changed=changed)
                 if following:
                     self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
                 else:
@@ -4836,7 +4158,7 @@ class ChatTranscript(QScrollArea):
         self._restore_depth += 1
         try:
             super().resizeEvent(event)
-            self._relayout_rows()
+            self._relayout_rows(changed=())
             if following:
                 self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
             else:
@@ -4907,7 +4229,8 @@ class MessageHistoryRow(QWidget):
             text_rect = self.rect().adjusted(8, 0, -8, 0)
             label = painter.fontMetrics().elidedText(
                 self.text, Qt.TextElideMode.ElideRight, max(1, text_rect.width()))
-            painter.drawText(text_rect, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, label)
+            typography.draw_text_centred(painter, text_rect, label,
+                                         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
 
 class MessageHistoryCard(QWidget):

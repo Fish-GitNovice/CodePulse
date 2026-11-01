@@ -12,6 +12,7 @@ from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, 
 from PySide6.QtWidgets import QComboBox, QPushButton, QStyle, QStyleOptionButton, QWidget
 
 from . import desktop_theme as theme
+from .desktop_typography import draw_text_centred, visual_centre_shift  # noqa: F401  (re-export)
 from .font_catalog import FONT_STACK
 
 # Noto Sans SC has native Regular/Medium/Bold faces. Keep the rounded face as
@@ -289,7 +290,7 @@ class SectionHeading(QPushButton):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setFont(self.font())
             painter.setPen(option.palette.buttonText().color())
-            painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+            draw_text_centred(painter, text_rect, text)
             draw_chevron(painter, center,
                          size=3.2, direction="down", color=option.palette.buttonText().color(),
                          angle=self.chevron.angle / 2 - 90.0)
@@ -435,11 +436,11 @@ class StartAction(QPushButton):
             draw_hairline(p, 0, area.bottom(), area.right())
             p.setFont(ui_font(15, 500))
             p.setPen(theme.token_color("ink"))
-            p.drawText(QRectF(12, 0, 105, self.height()), Qt.AlignmentFlag.AlignVCenter, self.title)
+            draw_text_centred(p, QRectF(12, 0, 105, self.height()), self.title)
             p.setFont(ui_font(13))
             p.setPen(theme.token_color("muted"))
             detail = elide(self.detail, p.font(), self.width() - 155)
-            p.drawText(QRectF(118, 0, max(1, self.width() - 155), self.height()), Qt.AlignmentFlag.AlignVCenter, detail)
+            draw_text_centred(p, QRectF(118, 0, max(1, self.width() - 155), self.height()), detail)
             draw_chevron(p, QPointF(self.width() - 15, self.height() / 2), direction="right", size=3.5)
 
 
@@ -574,8 +575,7 @@ class StatusToast(QWidget):
             text_left = card.left() + 34
             text_width = max(1, round(card.right() - 14 - text_left))
             text = QFontMetricsF(font).elidedText(self._text, Qt.TextElideMode.ElideRight, text_width)
-            painter.drawText(QRectF(text_left, card.top(), text_width, card.height()),
-                             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+            draw_text_centred(painter, QRectF(text_left, card.top(), text_width, card.height()), text)
 
 
 class PulseMark(QWidget):

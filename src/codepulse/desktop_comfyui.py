@@ -1,16 +1,28 @@
-"""Address-only setup for image and video generation on ComfyUI."""
+"""Card-based setup for image and video generation (ComfyUI / model service).
+
+图片与视频各是一张**状态卡片**：平时只露一行摘要（图标、名称、方式徽标、
+连接状态、地址），点「配置」才在卡片内部展开表单。地址框和「连接并保存」
+合成一个输入组，页面上不再出现两块孤零零的深色大按钮。
+"""
 from __future__ import annotations
 
 import asyncio
+import time
 from copy import deepcopy
 
-from PySide6.QtCore import QThread, Signal, Slot
-from PySide6.QtWidgets import QApplication, QComboBox, QFormLayout, QFrame, QLabel, QLineEdit, QVBoxLayout, QWidget
+from PySide6.QtCore import (QEasingCurve, QEvent, QPointF, QRectF, QSize, Qt, QThread,
+                            QVariantAnimation, Signal, Slot)
+from PySide6.QtGui import QFontMetrics, QPainter, QPen
+from PySide6.QtWidgets import (QApplication, QBoxLayout, QCheckBox, QComboBox, QFrame,
+                               QHBoxLayout, QLabel, QLineEdit, QPushButton,
+                               QVBoxLayout, QWidget)
 
+from . import desktop_theme as theme
 from .comfyui_image import discover_settings, probe, validate_settings, validate_workflow
 from .config import ConfigError
+from .desktop_provider_editor import FeedbackLabel, action, field_label
+from .desktop_ui import draw_chevron, ui_font
 from .image_generation import ImageGenerationError
-from .desktop_provider_editor import FeedbackLabel, action
 
 
 def _validate(settings, media):
@@ -54,8 +66,267 @@ class WorkflowDiscovery(QThread):
             self.settings_ready.emit(settings, "")
 
 
+class LatencyProbe(QThread):
+    """「测速」：只读地敲一次 system_stats，顺便量一下往返毫秒数。"""
+
+    result = Signal(bool, str, int)
+
+    def __init__(self, address):
+        super().__init__(QApplication.instance())
+        self.address = address
+        QApplication.instance().aboutToQuit.connect(self.finish_before_quit)
+
+    @Slot()
+    def finish_before_quit(self):
+        self.wait()
+
+    def run(self):
+        started = time.monotonic()
+        try:
+            message = asyncio.run(probe(self.address))
+        except (ConfigError, ImageGenerationError) as exc:
+            self.result.emit(False, str(exc), 0)
+        except Exception:
+            self.result.emit(False, "连接失败，请检查服务地址和 ComfyUI 运行状态后重试。", 0)
+        else:
+            self.result.emit(True, message, max(1, int((time.monotonic() - started) * 1000)))
+
+
+class _MediaGlyph(QWidget):
+    """36px 圆角图标：图片 / 视频两种线性图形，跟着主题色走，不引外部资源。"""
+
+    def __init__(self, kind="image", parent=None):
+        super().__init__(parent)
+        self.kind = kind
+        self.setFixedSize(36, 36)
+
+    def paintEvent(self, event):
+        tone = "positive" if self.kind == "image" else "accent"
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(theme.token_color(tone + "_soft"))
+            painter.drawRoundedRect(QRectF(0, 0, 36, 36), 10, 10)
+            pen = QPen(theme.token_color(tone), 1.6)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            if self.kind == "image":
+                painter.drawRoundedRect(QRectF(9.5, 11, 17, 14), 2.6, 2.6)
+                painter.drawPolyline([QPointF(11, 22.4), QPointF(15.2, 17.6),
+                                      QPointF(18.2, 20.6), QPointF(20.8, 18),
+                                      QPointF(25, 22.4)])
+                painter.drawEllipse(QPointF(21.4, 15), 1.15, 1.15)
+            else:
+                painter.drawRoundedRect(QRectF(9, 12, 12.5, 12), 2.6, 2.6)
+                painter.drawPolyline([QPointF(21.5, 17.4), QPointF(26.5, 14.2),
+                                      QPointF(26.5, 21.8), QPointF(21.5, 18.6)])
+
+
+class _StatusDot(QLabel):
+    """连接状态点：绿=已连上，琥珀=有改动没保存，红=连不上，灰=没配。"""
+
+    TONES = {"ok": "live", "warn": "warning", "fail": "danger_ink", "idle": "faint"}
+
+    def __init__(self, parent=None):
+        super().__init__("●", parent)
+        self.setFont(ui_font(9, 400))
+        self.setFixedWidth(12)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.set_state("idle")
+
+    def set_state(self, tone):
+        theme.style_widget(self, "color:@" + self.TONES.get(tone, "faint") + "; font-size:9px;")
+
+
+class _Ellipsis(QLabel):
+    """一行放不下就省略的文本；完整内容留在 tooltip 里。
+
+    `padding` 是样式表给这个标签留的内边距（徽标是 8px），算可用宽度时要扣掉，
+    否则省略号会顶到边框上。`minimumSizeHint` 故意压到很小：布局只有被允许把
+    控件压窄，才会走到"省略"这条路上——否则 Qt 会直接把文字切掉半个字。
+    """
+
+    def __init__(self, text="", parent=None, *, padding=0):
+        super().__init__(parent)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self._padding = padding
+        self._full = text
+        self.setMinimumWidth(self._padding * 2 + 10)
+        self._apply()
+
+    def full_text(self):
+        return self._full
+
+    def setText(self, text):
+        self._full = str(text)
+        self.setToolTip(self._full)
+        self.updateGeometry()
+        self._apply()
+
+    def sizeHint(self):
+        """按**完整**文字报宽度：不按当前显示的省略稿报，否则会一路缩下去。"""
+        metrics = QFontMetrics(self.font())
+        return QSize(metrics.horizontalAdvance(self._full) + self._padding * 2 + 2,
+                     super().sizeHint().height())
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        return QSize(min(hint.width(), self._padding * 2 + 10), hint.height())
+
+    def _apply(self):
+        width = self.width() - self._padding * 2
+        if width <= 8:
+            # 还没排版：先摆原文，等 resizeEvent 再收敛。
+            super().setText(self._full)
+            return
+        super().setText(self.fontMetrics().elidedText(
+            self._full, Qt.TextElideMode.ElideRight, max(1, width - 2)))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply()
+
+
+class _EndpointField(QFrame):
+    """地址输入组：输入框与「连接并保存」拼成一块，按钮贴在右端。
+
+    以前按钮是输入框下面一个独立的深色大块，两张卡片并排时页面上像挂了两块
+    黑砖。并进输入组以后，一行就交代完"填哪儿 + 存"。
+    """
+
+    def __init__(self, line, parent=None):
+        super().__init__(parent)
+        self.setObjectName("mediaEngineEndpoint")
+        self.line = line
+        box = QHBoxLayout(self)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(0)
+        box.addWidget(line, 1)
+        line.installEventFilter(self)
+
+    def add_action(self, button):
+        self.layout().addWidget(button, 0)
+
+    def set_inherited(self, inherited):
+        self._repolish("inherited", bool(inherited))
+
+    def _repolish(self, name, value):
+        if self.property(name) == value:
+            return
+        self.setProperty(name, value)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def eventFilter(self, watched, event):
+        if watched is self.line and event.type() in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+            self._repolish("focused", event.type() == QEvent.Type.FocusIn)
+        return False
+
+
+class _DisclosureButton(QPushButton):
+    """「配置 / 收起」：文字与边框走样式表，右侧箭头自己画，展开时转 180°。"""
+
+    def __init__(self, text="配置", parent=None):
+        super().__init__(text, parent)
+        self.setObjectName("mediaEngineToggle")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMinimumHeight(34)
+        self._angle = 0.0
+        self._animation = QVariantAnimation(self)
+        self._animation.setDuration(160)
+        self._animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._animation.valueChanged.connect(self._turn)
+
+    def _turn(self, value):
+        self._angle = float(value)
+        self.update()
+
+    def set_open(self, opened, *, animate=True):
+        target = 180.0 if opened else 0.0
+        if not animate or self._angle == target:
+            self._angle = target
+            self.update()
+            return
+        self._animation.stop()
+        self._animation.setStartValue(self._angle)
+        self._animation.setEndValue(target)
+        self._animation.start()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            draw_chevron(painter, QPointF(self.width() - 14, self.height() / 2),
+                         size=3.2, color=theme.token("muted"), angle=self._angle)
+
+
+class _AdaptiveFields(QWidget):
+    """两列字段；列宽不够时自动改成上下排，窄窗口里也不会把地址挤成一条缝。"""
+
+    def __init__(self, left, right, *, threshold=500, parent=None):
+        super().__init__(parent)
+        self.threshold = threshold
+        self.box = QBoxLayout(QBoxLayout.Direction.LeftToRight, self)
+        self.box.setContentsMargins(0, 0, 0, 0)
+        self.box.setSpacing(12)
+        self.box.addWidget(left, 5)
+        self.box.addWidget(right, 7)
+        self._stacked = False
+
+    def resizeEvent(self, event):
+        stacked = self.width() < self.threshold
+        if stacked != self._stacked:
+            self._stacked = stacked
+            self.box.setDirection(QBoxLayout.Direction.TopToBottom if stacked
+                                  else QBoxLayout.Direction.LeftToRight)
+            self.box.setStretch(0, 0 if stacked else 5)
+            self.box.setStretch(1, 0 if stacked else 7)
+        super().resizeEvent(event)
+
+
+class MediaEngineSection(QWidget):
+    """「多模态生成引擎」一节：标题 + 地址联动开关 + 两张引擎卡片。"""
+
+    sync_toggled = Signal(bool)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        box = QVBoxLayout(self)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(12)
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(10)
+        title = QLabel("多模态生成引擎")
+        title.setObjectName("mediaEngineSectionTitle")
+        head.addWidget(title)
+        self.sync = QCheckBox("视频复用图片 ComfyUI 地址")
+        self.sync.setObjectName("mediaEngineSync")
+        self.sync.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sync.setToolTip("图片和视频跑在同一个 ComfyUI 上时，改一次地址两边同步")
+        self.sync.toggled.connect(self.sync_toggled)
+        head.addStretch()
+        head.addWidget(self.sync)
+        box.addLayout(head)
+        self.body = QVBoxLayout()
+        self.body.setContentsMargins(0, 0, 0, 0)
+        self.body.setSpacing(10)
+        box.addLayout(self.body)
+
+    def add_card(self, card):
+        self.body.addWidget(card)
+
+    def set_shared(self, shared):
+        """按已保存的配置回填开关，不触发用户回调。"""
+        self.sync.blockSignals(True)
+        self.sync.setChecked(bool(shared))
+        self.sync.blockSignals(False)
+
+
 class ComfyUISettings(QFrame):
-    def __init__(self, defaults, on_save, parent=None, *, media="image"):
+    def __init__(self, defaults, on_save, parent=None, *, media="image", model_combo=None):
         super().__init__(parent)
         self.media = media
         self.media_label = "视频" if media == "video" else "图片"
@@ -63,47 +334,247 @@ class ComfyUISettings(QFrame):
         self.on_save = on_save
         self._settings = {}
         self._discovery = None
+        self._probe = None
         self._revision = 0
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 12, 16, 12)
-        layout.setSpacing(10)
-        layout.addWidget(QLabel("视频生成 · ComfyUI" if media == "video" else "图片生成方式"))
-        self.backend = QComboBox()
-        self.backend.setObjectName("imageGenerationBackend")
-        if media == "image":
-            self.backend.addItem("模型服务", "openai")
-        self.backend.addItem("ComfyUI · 本机或局域网", "comfyui")
-        layout.addWidget(self.backend)
-        if media == "video":
-            self.backend.hide()
-        self.details = QWidget()
-        details = QVBoxLayout(self.details)
-        details.setContentsMargins(0, 0, 0, 0)
-        details.setSpacing(10)
-        form = QFormLayout()
-        self.server = QLineEdit()
-        self.server.setObjectName("comfyuiVideoServerAddress" if media == "video" else "comfyuiServerAddress")
-        self.server.setPlaceholderText("http://192.168.1.50:8188")
-        form.addRow("服务地址", self.server)
-        details.addLayout(form)
-        self.auto_button = action("连接并保存", self.auto_configure, primary=True)
-        details.addWidget(self.auto_button)
-        layout.addWidget(self.details)
-        # The alternative model-service backend still needs a way to save the
-        # selection. ComfyUI has only the address and its connection action.
-        self.save_button = action("保存生图方式", self.save, primary=True)
-        layout.addWidget(self.save_button)
-        self.status = FeedbackLabel()
-        layout.addWidget(self.status)
+        self._inherited = False
+        self._model_combo = model_combo
+
+        card = QVBoxLayout(self)
+        card.setContentsMargins(0, 0, 0, 0)
+        card.setSpacing(0)
+        card.addWidget(self._build_head())
+
+        self.details = self._build_drawer()
+        card.addWidget(self.details)
+
         self.backend.currentIndexChanged.connect(self._backend_changed)
         self.backend.currentIndexChanged.connect(self._edited)
         self.server.textChanged.connect(self._edited)
         self.server.returnPressed.connect(self.auto_configure)
+        self.drawer_toggle.clicked.connect(self.toggle_drawer)
+        self.set_drawer_open(media == "image", animate=False)
         self.set_configuration(defaults)
+
+    # ── 组装 ──────────────────────────────────────────────
+
+    def _build_head(self):
+        head = QWidget()
+        head.setObjectName("mediaEngineHead")
+        row = QHBoxLayout(head)
+        row.setContentsMargins(16, 14, 16, 14)
+        row.setSpacing(12)
+        row.addWidget(_MediaGlyph("video" if self.media == "video" else "image"),
+                      0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._copy = QWidget()
+        copy = QVBoxLayout(self._copy)
+        copy.setContentsMargins(0, 0, 0, 0)
+        copy.setSpacing(4)
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(8)
+        self.title = QLabel("视频生成" if self.media == "video" else "图片生成")
+        self.title.setObjectName("mediaEngineTitle")
+        self.title.setProperty("settingsWeight", 500)
+        title_row.addWidget(self.title)
+        # 徽标和联动徽标都可能被挤：宽度不够时先省略文字，再整块收起来，
+        # 绝不让文字被切掉半个字。
+        self.badge = _Ellipsis("ComfyUI · 本机或局域网", padding=9)
+        self.badge.setObjectName("mediaEngineBadge")
+        self.badge.setMinimumWidth(52)
+        title_row.addWidget(self.badge)
+        self.share_pill = _Ellipsis("复用图片节点", padding=9)
+        self.share_pill.setObjectName("mediaEngineShare")
+        self.share_pill.setVisible(False)
+        title_row.addWidget(self.share_pill)
+        title_row.addStretch()
+        copy.addLayout(title_row)
+
+        state_row = QHBoxLayout()
+        state_row.setContentsMargins(0, 0, 0, 0)
+        state_row.setSpacing(6)
+        self.dot = _StatusDot()
+        state_row.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.state = QLabel("未配置")
+        self.state.setObjectName("mediaEngineState")
+        self.state.setProperty("mediaTone", "idle")
+        state_row.addWidget(self.state)
+        self.separator = QLabel("·")
+        self.separator.setObjectName("mediaEngineSeparator")
+        state_row.addWidget(self.separator)
+        self.endpoint = _Ellipsis("")
+        self.endpoint.setObjectName("mediaEngineAddress")
+        state_row.addWidget(self.endpoint, 1)
+        self.latency = QLabel("")
+        self.latency.setObjectName("mediaEngineLatency")
+        state_row.addWidget(self.latency)
+        copy.addLayout(state_row)
+        row.addWidget(self._copy, 1)
+
+        self.ping_button = QPushButton("测速")
+        self.ping_button.setObjectName("mediaEnginePing")
+        self.ping_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ping_button.setMinimumHeight(34)
+        self.ping_button.setToolTip("测试连接并测量延迟，不会触发生成")
+        self.ping_button.clicked.connect(self.check_connection)
+        row.addWidget(self.ping_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.drawer_toggle = _DisclosureButton("配置")
+        self.drawer_toggle.setAccessibleName("配置" + self.title.text())
+        row.addWidget(self.drawer_toggle, 0, Qt.AlignmentFlag.AlignVCenter)
+        return head
+
+    def _build_drawer(self):
+        details = QFrame()
+        details.setObjectName("mediaEngineDrawer")
+        drawer = QVBoxLayout(details)
+        drawer.setContentsMargins(16, 16, 16, 16)
+        drawer.setSpacing(12)
+
+        # 图片走"模型服务"时，选的是聊天模型清单里的哪一条。
+        self._model_row = QWidget()
+        model_box = QVBoxLayout(self._model_row)
+        model_box.setContentsMargins(0, 0, 0, 0)
+        model_box.setSpacing(6)
+        model_box.addWidget(field_label("图片生成使用"))
+        if self._model_combo is not None:
+            model_box.addWidget(self._model_combo)
+        self._model_row.setVisible(False)
+        drawer.addWidget(self._model_row)
+
+        self.backend = QComboBox()
+        self.backend.setObjectName("imageGenerationBackend")
+        if self.media == "image":
+            self.backend.addItem("模型服务", "openai")
+        self.backend.addItem("ComfyUI · 本机或局域网", "comfyui")
+        self._method_field = QWidget()
+        method = QVBoxLayout(self._method_field)
+        method.setContentsMargins(0, 0, 0, 0)
+        method.setSpacing(6)
+        method.addWidget(field_label("视频生成方式" if self.media == "video" else "图片生成方式"))
+        method.addWidget(self.backend)
+        if self.media == "video":
+            # 视频目前只有 ComfyUI 一种后端，摆一个只有一项的下拉没有意义。
+            self.backend.hide()
+            self._method_field.hide()
+
+        self.server = QLineEdit()
+        self.server.setObjectName("comfyuiVideoServerAddress" if self.media == "video" else "comfyuiServerAddress")
+        self.server.setPlaceholderText("http://192.168.1.50:8188")
+        self.endpoint_field = _EndpointField(self.server)
+        self.auto_button = QPushButton("连接并保存")
+        self.auto_button.setObjectName("mediaEngineConnect")
+        self.auto_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.auto_button.setToolTip("连接成功后自动读取并保存工作流")
+        self.auto_button.clicked.connect(self.auto_configure)
+        self.endpoint_field.add_action(self.auto_button)
+        self._address_field = QWidget()
+        address = QVBoxLayout(self._address_field)
+        address.setContentsMargins(0, 0, 0, 0)
+        address.setSpacing(6)
+        address.addWidget(field_label("服务地址"))
+        address.addWidget(self.endpoint_field)
+
+        self._fields = _AdaptiveFields(self._method_field, self._address_field)
+        drawer.addWidget(self._fields)
+
+        self.save_button = action("保存生图方式", self.save, primary=True)
+        self.save_button.hide()
+        save_row = QHBoxLayout()
+        save_row.setContentsMargins(0, 0, 0, 0)
+        save_row.addWidget(self.save_button)
+        save_row.addStretch()
+        drawer.addLayout(save_row)
+
+        self.status = FeedbackLabel()
+        drawer.addWidget(self.status)
+        return details
+
+    # ── 折叠 ──────────────────────────────────────────────
+
+    def set_drawer_open(self, opened, *, animate=True):
+        self.details.setVisible(bool(opened))
+        self.drawer_toggle.setText("收起" if opened else "配置")
+        self.drawer_toggle.set_open(bool(opened), animate=animate)
+
+    def toggle_drawer(self, *_):
+        self.set_drawer_open(self.details.isHidden())
+
+    # ── 摘要行 ────────────────────────────────────────────
 
     @property
     def workflow(self):
         return self._settings.get("workflow", {})
+
+    def saved_address(self):
+        address = self._settings.get("base_url", "")
+        return address.rstrip("/") if isinstance(address, str) else ""
+
+    def _set_tone(self, tone, text):
+        self.dot.set_state(tone)
+        if self.state.text() != text:
+            self.state.setText(text)
+        if self.state.property("mediaTone") != tone:
+            self.state.setProperty("mediaTone", tone)
+            self.state.style().unpolish(self.state)
+            self.state.style().polish(self.state)
+
+    @staticmethod
+    def _relabel(label, text):
+        """文字没变就别碰：每次改地址都会走这里，省一次重新排版。"""
+        if label.full_text() != text:
+            label.setText(text)
+
+    def _refresh_summary(self):
+        if not hasattr(self, "endpoint"):
+            return
+        if self.backend.currentData() != "comfyui":
+            self._relabel(self.badge, "模型服务")
+            model = self._model_combo.currentText() if self._model_combo is not None else ""
+            self._relabel(self.endpoint, model or "尚未选择模型")
+            self.latency.hide()
+            self._set_tone("idle", "已配置" if model else "未选择")
+            return
+        self.latency.show()
+        self._relabel(self.badge, "ComfyUI · 本机或局域网")
+        address = self.server.text().strip()
+        self._relabel(self.endpoint, address or "尚未填写服务地址")
+        saved = self.saved_address()
+        if not address:
+            self._set_tone("idle", "未配置")
+        elif saved and address.rstrip("/") == saved:
+            self._set_tone("ok", "已配置")
+        else:
+            self._set_tone("warn", "待保存")
+
+    def refresh_model_row(self):
+        """「图片生成使用」只在"模型服务 + 真有两个以上可选模型"时露脸。"""
+        comfyui = self.backend.currentData() == "comfyui"
+        available = self._model_combo is not None and not self._model_combo.isHidden()
+        self._model_row.setVisible(not comfyui and available)
+        self._refresh_summary()
+
+    def set_inherited(self, inherited):
+        """视频地址跟随图片节点时锁住输入框，并挂上「复用图片节点」徽标。"""
+        self._inherited = bool(inherited)
+        self.server.setEnabled(not self._inherited)
+        self.server.setToolTip("跟随图片生成使用的 ComfyUI 地址" if self._inherited else "")
+        self.endpoint_field.set_inherited(self._inherited)
+        self._fit_share_pill()
+
+    def _fit_share_pill(self):
+        """摘要行放得下才挂「复用图片节点」，窄窗口里先把它收起来。"""
+        if not (self._inherited and self.media == "video"):
+            self.share_pill.setVisible(False)
+            return
+        available = self._copy.width()
+        needed = (self.title.sizeHint().width() + self.badge.sizeHint().width()
+                  + self.share_pill.sizeHint().width() + 24)
+        self.share_pill.setVisible(available <= 1 or available >= needed)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_share_pill()
 
     def set_configuration(self, defaults):
         self._edited()
@@ -116,16 +587,25 @@ class ComfyUISettings(QFrame):
         address = self._settings.get("base_url", "")
         self.server.setText(address if isinstance(address, str) else "")
         self.backend.setCurrentIndex(max(0, self.backend.findData(defaults.get("backend", "openai"))))
+        self.latency.setText("")
         self._backend_changed()
 
     def _backend_changed(self, *_):
         comfyui = self.backend.currentData() == "comfyui"
-        self.details.setVisible(comfyui)
+        if self.media == "image":
+            self._method_field.setVisible(True)
+        self._address_field.setVisible(comfyui)
         self.save_button.setVisible(not comfyui)
+        self.ping_button.setVisible(comfyui)
+        self.refresh_model_row()
         self.status.clear()
 
     def _edited(self, *_):
         self._revision += 1
+        self.latency.setText("")
+        self._refresh_summary()
+
+    # ── 保存 / 连接 ───────────────────────────────────────
 
     def configuration(self):
         settings = deepcopy(self._settings)
@@ -159,6 +639,8 @@ class ComfyUISettings(QFrame):
         except ConfigError:
             pass
         self.auto_button.setEnabled(False)
+        self.auto_button.setText("连接中…")
+        self._set_tone("warn", "连接中")
         self.status.setText("正在连接并自动配置…")
         self._discovery_revision = self._revision
         self._discovery = thread = WorkflowDiscovery(self.server.text().strip(), self.media, existing=existing)
@@ -171,21 +653,60 @@ class ComfyUISettings(QFrame):
         thread = self._discovery
         self._discovery = None
         self.auto_button.setEnabled(True)
+        self.auto_button.setText("连接并保存")
         if (thread is None or self._discovery_revision != self._revision
                 or thread.address != self.server.text().strip()
                 or self.backend.currentData() != "comfyui"):
+            self._refresh_summary()
             self.status.setText("设置已变更，未应用自动配置结果。请重新连接。")
             return
         if settings is None:
+            self._refresh_summary()
+            self._set_tone("fail", "连接失败")
             self.status.setText(message)
             return
         previous = self._settings
         self._settings = deepcopy(settings)
         revision = self._revision
         if self.save():
+            self._set_tone("ok", "已连接")
             self.status.setText("已连接并自动保存配置，可以直接让 Agent 生成" + self.media_label + "。")
         elif self._revision == revision:
             # A save conflict may already have reloaded a newer configuration.
             self._settings = previous
+            self._refresh_summary()
         else:
+            self._refresh_summary()
             self.status.setText("设置已变更，未应用自动配置结果。请重新连接。")
+
+    def check_connection(self):
+        if self._probe is not None:
+            return
+        address = self.server.text().strip()
+        if not address:
+            self._refresh_summary()
+            self.status.setText("请先填写 ComfyUI 服务地址。")
+            return
+        self.ping_button.setEnabled(False)
+        self._set_tone("warn", "测试中")
+        self._probe = thread = LatencyProbe(address)
+        thread.result.connect(self._probe_result)
+        thread.finished.connect(thread.deleteLater)
+        thread.start()
+
+    @Slot(bool, str, int)
+    def _probe_result(self, ok, message, milliseconds):
+        thread = self._probe
+        self._probe = None
+        self.ping_button.setEnabled(True)
+        if thread is None or thread.address != self.server.text().strip():
+            return
+        if ok:
+            self.latency.setText(f"({milliseconds}ms)")
+            self._set_tone("ok", "已连接")
+            self.status.set_state("ok", message)
+        else:
+            self.latency.setText("")
+            self._refresh_summary()
+            self._set_tone("fail", "连接失败")
+            self.status.set_state("fail", message)

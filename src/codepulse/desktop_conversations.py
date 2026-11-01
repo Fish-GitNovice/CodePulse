@@ -433,8 +433,11 @@ class DesktopConversationView:
         w = self.window
         session_id = arguments.strip()
         if not session_id:
-            # 没有可恢复的 id：打开侧栏空间树让用户自己挑一条会话。
-            w._toggle_sidebar()
+            # 没有可恢复的 id：确保侧栏打开，让用户自己挑一条会话。
+            # 这里必须"确保展开"而不是 `_toggle_sidebar()`：侧栏本来就开着时
+            # 切换会把用户刚看到的面板收起来，还会把收起状态写进设置。
+            if w.navigation_sidebar.isHidden():
+                w._set_sidebar_visible(True)
             if w.sessions_box.count():
                 w._set_status("在左侧空间中选择要恢复的会话")
                 w.sessions_box.setFocus()
@@ -960,7 +963,7 @@ class DesktopConversationView:
         field = ChatLineEdit(current)
         field.setFont(text_font(17))
         field.setFixedHeight(43)
-        theme.style_widget(field, "QLineEdit { background: rgba(255,255,255,75); border: 1px solid rgba(255,255,255,155); border-radius: 11px; padding: 0 12px; color: #202124; selection-background-color: #b5c9df; }")
+        theme.style_widget(field, "QLineEdit { background: rgba(255,255,255,75); border: 1px solid rgba(255,255,255,155); border-radius: 11px; padding: 0 12px; color: @ink; selection-background-color: @selected; selection-color:@ink; }")
         field.returnPressed.connect(dialog.accept)
         layout.addWidget(field)
         actions = QHBoxLayout()

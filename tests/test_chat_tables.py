@@ -1,9 +1,11 @@
 """Tables reflow with real chat font preferences and viewport changes."""
 from dataclasses import replace
+import time
 
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QContextMenuEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from codepulse.desktop_chat import ChatMessage
@@ -72,6 +74,12 @@ def test_numbered_prose_reserves_a_compact_gutter_across_resize_and_font_changes
         row.append(ISSUES)
     row.stream.finish()
     row.set_generating(False)
+    # Completion is committed by the frame timer. Faster paints no longer
+    # incidentally spend that timer interval before these geometry assertions.
+    deadline = time.monotonic() + 1
+    while row.stream.pending() and time.monotonic() < deadline:
+        QTest.qWait(5)
+    assert not row.stream.pending()
     gutters = []
     active_size = None
     for width, size in [(1400, 20), (640, 20), (400, 24), (1400, 20)]:

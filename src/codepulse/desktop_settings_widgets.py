@@ -1,9 +1,9 @@
 """Native controls for the settings workspace."""
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QCheckBox, QPushButton, QFrame, QLabel, QBoxLayout, QVBoxLayout, QScrollArea, QSizePolicy, QWidget
+from PySide6.QtWidgets import QCheckBox, QPushButton, QFrame, QHBoxLayout, QLabel, QBoxLayout, QVBoxLayout, QScrollArea, QSizePolicy, QWidget
 from .desktop_settings_style import palette
-from .desktop_ui import mono_font, ui_font
+from .desktop_ui import draw_text_centred, mono_font, ui_font
 from .desktop_ui import AnimatedComboBox, draw_chevron
 from .desktop_typography import ui_px, set_ui_height
 from . import desktop_theme as theme
@@ -48,9 +48,10 @@ class FontSizeChoice(AnimatedComboBox):
             painter.drawRoundedRect(field, ui_px(10), ui_px(10))
             painter.setFont(ui_font(14))
             painter.setPen(theme.token_color('ink'))
-            painter.drawText(field, Qt.AlignmentFlag.AlignCenter, self.currentText())
+            draw_text_centred(painter, field, self.currentText(),
+                              Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
             painter.setPen(theme.token_color('muted'))
-            painter.drawText(QRectF(ui_px(80), 0, ui_px(24), self.height()), Qt.AlignmentFlag.AlignVCenter, 'px')
+            draw_text_centred(painter, QRectF(ui_px(80), 0, ui_px(24), self.height()), 'px')
             draw_chevron(painter, QPointF(ui_px(118), self.height()/2), size=3, angle=self.chevron.angle)
             if self.hasFocus():
                 painter.setPen(QPen(theme.token_color('focus'), 1))
@@ -136,6 +137,40 @@ class SettingRow(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self._stacked = False
 
+    def _ends_section(self):
+        """这一行是否是所在分节里最后一块可见内容。
+
+        分节之间靠 `QFrame#preferenceSection` 的顶线分隔。如果分节的最后一行
+        也画底线，两条线之间只隔一段 `content_layout` 间距，看上去就是两条
+        挨着的连续线条。所以只有后面还有可见控件时才补行分隔线。
+        """
+        parent = self.parentWidget()
+        if parent is None or parent.objectName() != "preferenceSection":
+            return False
+        layout = parent.layout()
+        if layout is None:
+            return False
+        start = layout.indexOf(self)
+        if start < 0:
+            return False
+        for index in range(start + 1, layout.count()):
+            item = layout.itemAt(index)
+            widget = item.widget() if item is not None else None
+            if widget is None or widget is self or widget.isHidden():
+                continue
+            return False
+        return True
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._ends_section():
+            return
+        # 1 逻辑像素的底线走抗锯齿填充：150% 缩放下和样式表边框一样落在
+        # 1.5 个物理像素上，不会变成一条更粗更亮的实线。
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.fillRect(QRectF(0, self.height() - 1, self.width(), 1), QColor(palette()["soft"]))
+
     def resizeEvent(self, event):
         stacked = self.width() < max(510, self.control.minimumSizeHint().width() + 270)
         if stacked != self._stacked:
@@ -144,6 +179,41 @@ class SettingRow(QFrame):
             self.row.setSpacing(10 if stacked else 16)
             self.row.setAlignment(self.control, Qt.AlignmentFlag.AlignLeft if stacked else Qt.AlignmentFlag.AlignVCenter)
         super().resizeEvent(event)
+
+
+class StatusBadge(QFrame):
+    """圆点+文字的状态徽标（已启用/待信任/连接失败…）。
+
+    按约定不自绘 paintEvent：圆点是一个走 `style_widget` 模板的小
+    QLabel，颜色取主题 token，换主题时跟随整批重样式；文字用默认
+    调色板色，浅深两档都读得清。
+    """
+
+    TONES = {"positive": "positive", "warning": "warning", "danger": "danger", "muted": "faint"}
+
+    def __init__(self, text="", tone="muted", parent=None):
+        super().__init__(parent)
+        box = QHBoxLayout(self)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(ui_px(6))
+        self.dot = QLabel("●")
+        self.dot.setFont(ui_font(10, 400))
+        box.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.label = QLabel()
+        self.label.setFont(ui_font(12, 400))
+        box.addWidget(self.label, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._text = ""
+        self.set_state(text, tone)
+
+    def set_state(self, text, tone):
+        self._text = str(text)
+        self.label.setText(self._text)
+        self.label.setToolTip(self._text)
+        self.dot.setToolTip(self._text)
+        theme.style_widget(self.dot, "color:@" + self.TONES.get(tone, "faint") + ";")
+
+    def text(self):
+        return self._text
 
 
 class SettingsSwitch(QCheckBox):
@@ -162,10 +232,10 @@ class SettingsSwitch(QCheckBox):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
-            fill = p["accent"] if self.isChecked() else p["border"]
+            fill = p["checked"] if self.isChecked() else p["border"]
             if not self.isEnabled():
                 fill = p["soft"]
             painter.setBrush(QColor(fill))
             painter.drawRoundedRect(QRectF(1, 3, 40, 20), 10, 10)
-            painter.setBrush(QColor(p["primary_ink"] if self.isChecked() else p["text"] if p["page"] == "#141414" else "#ffffff"))
+            painter.setBrush(QColor(p["checked_ink"] if self.isChecked() else p["text"] if p["page"] == "#141414" else "#ffffff"))
             painter.drawEllipse(QPointF(31 if self.isChecked() else 11, 13), 7, 7)

@@ -19,6 +19,7 @@ from .toolnames import canonical_tool_name
 BUILTIN_TOOLS: tuple[str, ...] = (
     "read",
     "read_image",
+    "review_ui",
     "read_document_image",
     "validate_file",
     "verify_task", "task_executions", "continue_task",
@@ -46,6 +47,7 @@ TOOL_VOCABULARY: dict[str, tuple[str, str]] = {
     'continue_task': ('续做中断任务', '任务'),
     "read": ("读取", "文件"),
     "read_image": ("查看图像", "图片"),
+    "review_ui": ("审查网页截图", "验收"),
     "read_document_image": ("查看文档图像", "文档"),
     "validate_file": ("校验文件", "文件"),
     "generate_image": ("生成图片", "图片"),

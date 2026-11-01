@@ -98,7 +98,14 @@ class HeightDisclosure(QObject):
             self.animation.start()
         else:
             self.widget.setMaximumHeight(target)
-            self.widget.setVisible(expanded and extent > 0)
+            if parent is None:
+                # 还没挂进布局的控件一旦 setVisible(True) 就会变成一个独立的
+                # 顶层窗口：侧栏每次刷新会话组，屏幕上就会闪出几个带标题栏的
+                # 空白小窗（用户反馈的「首次对话弹一堆窗口一闪而过」）。
+                # 可见性交给挂载之后再决定。
+                self.widget.setVisible(False)
+            else:
+                self.widget.setVisible(expanded and extent > 0)
         self._height_changed()
 
     def _finish(self):

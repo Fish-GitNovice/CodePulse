@@ -202,10 +202,11 @@ def test_settings_footer_buttons_carry_explicit_roles(window):
 def test_labels_use_light_literals_so_white_panels_keep_contrast():
     """`row_label` 的模板存浅色档字面量：深色档靠 css() 翻，白面板上原样贴。"""
     from PySide6.QtWidgets import QLabel
+    from codepulse.desktop_typography import LIGHT_MUTED
 
     plain = desktop_panels.row_label("标题")
     muted = desktop_panels.row_label("说明", muted=True)
-    for label, ink in ((plain, "#202124"), (muted, "#626970")):
+    for label, ink in ((plain, "#202124"), (muted, LIGHT_MUTED)):
         assert isinstance(label, QLabel)
         template = label.property(theme.STYLE_TEMPLATE_PROPERTY)
         assert ink in template, f"模板应当是浅色字面量，实际 {template!r}"

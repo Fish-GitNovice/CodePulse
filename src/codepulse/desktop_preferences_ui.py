@@ -109,19 +109,34 @@ def build_settings(builder):
     def scrolling_page(index, title, description):
         scroll = CenteredSettingsPage(index)
         intro = scroll.intro_layout
+        # 标题 + 说明在左，页面级动作（「打开配置文件」这类）在右：参考稿的
+        # 模型页就是这么排的，动作和标题同一行，不再占一行独立按钮。
+        head = QHBoxLayout()
+        head.setSpacing(12)
+        copy = QVBoxLayout()
+        copy.setSpacing(6)
         caption = QLabel(title)
         caption.setProperty('settingsPageHeading', True)
         caption.setFont(ui_font(21, 600))
         theme.style_widget(caption, "font-size:21px; font-weight:700; color:@ink;")
         caption.setProperty("preserveTypography", True)
-        intro.addWidget(caption)
-        intro.addWidget(note(description, 13))
+        copy.addWidget(caption)
+        copy.addWidget(note(description, 13))
+        head.addLayout(copy, 1)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        head.addLayout(actions, 0)
+        head.setAlignment(actions, Qt.AlignmentFlag.AlignTop)
+        intro.addLayout(head)
+        scroll.intro_actions = actions
         stack.addWidget(scroll)
+        pages[index] = scroll
         return scroll.content_layout
 
+    pages = {}
     general = scrolling_page(0, "通用设置", "调整常用的界面与会话偏好。")
-    models = scrolling_page(1, "模型", "管理提供商、连接与可用模型。")
-    tools = scrolling_page(2, "工具", "选择允许使用的内置工具。")
+    models = scrolling_page(1, "模型", "填入各提供商的 API 密钥即可使用其模型。")
+    tools = scrolling_page(2, "工具", "选择允许使用的内置工具，并管理 MCP 工具服务。")
 
     def section(parent, title):
         frame = QFrame()
@@ -203,7 +218,6 @@ def build_settings(builder):
         nonlocal model_page, provider
         if model_page is not None:
             return
-        from . import model_scope
         from .config import ConfigError
         from .desktop_models import ModelsPage
         from .image_generation import MappingSnapshot, image_config_path
@@ -222,33 +236,16 @@ def build_settings(builder):
                                            scope=w.model_scope)
         except ConfigError:
             video_path = config_path
-        # 「模型清单」放在模型卡片之前：先回答"这些模型是从哪份配置来的"，
-        # 再看具体有哪些。切换范围会立刻重载配置并刷新下面的卡片。
-        scope_combo = AnimatedComboBox()
-        scope_combo.setObjectName("settingsModelScope")
-        for value, title, description in model_scope.CHOICES:
-            scope_combo.addItem(title, value)
-            scope_combo.setItemData(scope_combo.count()-1, description, Qt.ItemDataRole.ToolTipRole)
-        scope_combo.setCurrentIndex(max(0, scope_combo.findData(w.model_scope)))
-        scope_combo.setMinimumWidth(180)
-        scope_row = option(models, "模型清单", scope_combo,
-                           "跟随工作区：每个空间用自己的配置；统一：全部空间共用一份")
-        scope_row.search_text += " 模型 清单 全局 workspace global 统一"
-
-        def scope_changed(_index):
-            if w.set_model_scope(scope_combo.currentData()):
-                return
-            with QSignalBlocker(scope_combo):
-                scope_combo.setCurrentIndex(max(0, scope_combo.findData(w.model_scope)))
-        scope_combo.currentIndexChanged.connect(scope_changed)
-        b._scope_combo = scope_combo
+        # 「模型清单」范围不再出现在设置里：范围是"这份配置从哪来"的实现细节，
+        # 不该让用户在这里配置。`window.model_scope` 仍由其他入口维护。
         initial_count, row_count, section_count = models.count(), len(rows), len(sections)
         try:
             candidate = ModelsPage(layout=models, card=section, setting_row=option,
                                    providers=list(w.providers), project=w.project,
                                    notify=models_saved, image_path=image_path, video_path=video_path,
                                    config_path=config_path, read_config=snapshot,
-                                   scope=w.model_scope)
+                                   scope=w.model_scope,
+                                   heading_actions=pages[1].intro_actions)
             selected = w.providers[w.provider_index] if w.providers else None
             combo = candidate.build(selected_name=getattr(selected, 'name', None))
         except Exception:
@@ -284,6 +281,7 @@ def build_settings(builder):
     tool_descriptions = {
         'read': '读取文本及 PDF、Word、Excel 中的文字和表格', 'read_image': '仅在模型声明视觉能力时读取本地图片内容',
         'read_document_image': '按页查看 PDF/Word 的实际渲染图像，核对排版、公式与扫描题',
+        'review_ui': '将单张网页截图交给已配置的视觉模型审查，主模型无需具备读图能力',
         'validate_file': '交付前重新打开并校验文档、表格、图片与文本文件',
         'generate_image': '使用图片生成模型或 ComfyUI 服务保存图片素材',
         'generate_video': '使用同一 ComfyUI 连接和独立视频工作流生成视频',
@@ -302,12 +300,20 @@ def build_settings(builder):
     tool_groups = (
         ("阅读与定位", ("read", "read_image", "read_document_image", "validate_file", "find", "search")),
         ("修改与运行", ("write", "edit", "generate_image", "generate_video", "run")),
-        ("验收与续做", ("verify_task", "task_executions", "continue_task")),
+        ("验收与续做", ("review_ui", "verify_task", "task_executions", "continue_task")),
         ("联网信息", ("web_search", "web_fetch", "get_weather")),
         ("浏览器与调度", ("browser", "browser_snapshot", "schedule", "schedule_list")),
     )
     tools_search_text = '工具 ' + ' '.join(title for title, _ in tool_groups) + ' ' + ' '.join(
         f'{name} {tool_label(name)} {description}' for name, description in tool_descriptions.items())
+    # MCP 工具服务的关键字：服务名在构建时轻量读一次配置（只取键名），
+    # 让搜索"echo"这类服务名也能先把工具页物化出来。
+    try:
+        from .config import mcp_server_names
+        mcp_keywords = ' '.join(sorted(mcp_server_names(w.project, user_config=getattr(w, 'user_config_path', None))))
+    except Exception:
+        mcp_keywords = ''
+    tools_search_text += ' mcp 工具服务 添加工具服务 项目级 用户级 自带 ' + mcp_keywords
 
     def ensure_tools():
         nonlocal tools_ready
@@ -324,6 +330,17 @@ def build_settings(builder):
                 row = option(group, tool_label(name), toggle, tool_descriptions[name])
                 row.search_text += ' ' + name
                 tool_boxes[name] = toggle
+
+        # 内置工具之后是 MCP 工具服务区：按来源分组（自带/项目级/用户级）、
+        # 状态徽标、行内详情与添加表单。行与分组经回调注册进搜索索引。
+        from .desktop_mcp_settings import McpToolsSection
+        page_index = tools.parentWidget().property("settingsCategory") or 2
+        mcp = McpToolsSection(
+            app_window=w, page_layout=tools, make_section=section,
+            register_row=lambda row: rows.append((page_index, row)),
+            rows_list=rows, sections_list=sections, notify=show_feedback)
+        mcp.build()
+        b._mcp_tools_section = mcp
 
         def sync_tools():
             enabled = [box for box in tool_boxes.values() if box.isChecked()]

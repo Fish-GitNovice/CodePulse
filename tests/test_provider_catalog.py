@@ -8,7 +8,13 @@ from codepulse.provider_catalog import (
     CAP_THINKING,
     CAP_TOOL_USE,
     CAP_VISION,
+    PROVIDER_GROUPS,
     PROVIDERS,
+    grouped_provider_keys,
+    infer_provider_key,
+    is_loopback_url,
+    model_options,
+    normalize_base_url,
     normalize_capabilities,
     ordered_provider_keys,
     protocol_default_capabilities,
@@ -183,3 +189,171 @@ def test_suggested_models_is_empty_for_unknown_provider():
 def test_suggested_models_ignores_case_and_padding():
     assert suggested_models("  DeepSeek ") == suggested_models("deepseek")
 
+
+
+# ── 分组与表单开关（「添加模型」方案落地） ────────────────────
+
+def test_groups_list_every_provider_exactly_once():
+    """分组是下拉框的唯一来源：漏一家就等于界面上少一家。"""
+    groups = grouped_provider_keys()
+    keys = [key for _group, _label, items in groups for key in items]
+    assert len(keys) == len(set(keys)) == len(PROVIDERS)
+    assert set(keys) == set(PROVIDERS)
+
+
+def test_group_order_follows_the_declared_groups():
+    """组顺序按使用频率排：常用服务第一，本地端点最后。"""
+    order = [group for group, _label, _items in grouped_provider_keys()]
+    assert order[:len(PROVIDER_GROUPS)] == [group for group, _label in PROVIDER_GROUPS]
+    assert order[-1] == "custom"
+
+
+def test_every_provider_declares_known_switch_values():
+    """六个开关写错一个字母，界面就静默退回默认行为——这里钉住取值域。"""
+    for key, preset in PROVIDERS.items():
+        assert preset.group in {group for group, _label in PROVIDER_GROUPS}, key
+        assert preset.endpoint_mode in {"readonly", "editable"}, key
+        assert preset.model_input_mode in {"select_or_input", "input"}, key
+        assert preset.advanced_config_mode in {"hidden", "optional"}, key
+        assert preset.save_policy in {"auto_from_model", "manual"}, key
+
+
+def test_manual_save_policy_is_the_only_capability_form():
+    """能力勾选只给自建端点：目录驱动的供应商必须继续自动推断。"""
+    manual = {key for key, preset in PROVIDERS.items() if preset.show_capabilities_in_form}
+    assert manual == {key for key, preset in PROVIDERS.items() if preset.save_policy == "manual"}
+    assert "selfhosted" in manual
+    assert "deepseek" not in manual
+
+
+def test_readonly_endpoints_are_the_packaged_plans():
+    """套餐网关地址固定；能指向中转站的供应商必须保留可编辑。"""
+    readonly = {key for key, preset in PROVIDERS.items() if preset.endpoint_mode == "readonly"}
+    assert "tencent-token-plan-pro" in readonly and "glm-coding" in readonly
+    assert "deepseek" not in readonly and "selfhosted" not in readonly
+
+
+def test_model_options_put_recommended_first():
+    options = model_options("deepseek")
+    assert options[0][0] == "deepseek-flash" and options[0][1].recommended
+    assert [name for name, _preset in options] == suggested_models("deepseek")
+
+
+def test_catalogued_model_carries_reasoning_and_token_limits():
+    """目录里的档位/上限是表单默认值的来源，缺了就只能让用户手填。
+
+    GLM 的思考是开关不是档位，所以只声明 high 一档；声明 `medium` 会让界面上
+    根本选不到默认值（见 `test_declared_reasoning_tiers_stay_inside_the_supported_levels`）。
+    """
+    preset = resolve_model("glm-coding", "glm-4.6")
+    assert preset.max_output_tokens == 131_072
+    assert preset.context_window == 200_000
+    assert preset.reasoning.default_effort == "high"
+    assert preset.reasoning.supported_efforts == ("high",)
+    assert preset.reasoning.can_disable_thinking is True
+
+
+# ── 地址归一化 / 本地端点 / 供应商反推 ────────────────────────
+
+@pytest.mark.parametrize("given,expected", [
+    ("https://x.test/v1/chat/completions", "https://x.test/v1"),
+    ("https://x.test/v1/chat/completions/", "https://x.test/v1"),
+    ("https://x.test/v1/", "https://x.test/v1"),
+    ("https://x.test", "https://x.test"),
+    ("https://x.test/v1/chat/completions?api-version=1", "https://x.test/v1"),
+    ("", ""),
+])
+def test_normalize_base_url_strips_the_chat_path(given, expected):
+    """粘完整对话地址是最常见的 404 来源：SDK 会再拼一次 /chat/completions。"""
+    assert normalize_base_url(given) == expected
+
+
+def test_normalize_base_url_follows_the_protocol():
+    assert normalize_base_url("https://api.anthropic.com/v1/messages", protocol="anthropic") == "https://api.anthropic.com"
+    assert normalize_base_url("https://x.test/v1/responses", protocol="openai") == "https://x.test/v1"
+    # 非 http(s) 原样返回：交给表单报"地址必须以 http(s) 开头"。
+    assert normalize_base_url("file:///tmp/x") == "file:///tmp/x"
+
+
+@pytest.mark.parametrize("url,expected", [
+    ("http://localhost:11434/v1", True),
+    ("http://127.0.0.1:8000/v1", True),
+    ("http://[::1]:8000/v1", True),
+    ("http://box.localhost/v1", True),
+    ("https://api.deepseek.com", False),
+    ("", False),
+])
+def test_loopback_detection(url, expected):
+    """回环地址免 Key 是本地模型能用的唯一原因。"""
+    assert is_loopback_url(url) is expected
+
+
+def test_infer_provider_key_by_endpoint_and_vendor():
+    assert infer_provider_key("https://api.deepseek.com/chat/completions") == "deepseek"
+    assert infer_provider_key("https://open.bigmodel.cn/api/coding/paas/v4") == "glm-coding"
+    assert infer_provider_key("", vendor="Moonshot") == "moonshot"
+    assert infer_provider_key("https://unknown.test/v1") == ""
+
+
+def test_declared_reasoning_tiers_stay_inside_the_supported_levels():
+    """目录里声明的档位必须能被界面选中。
+
+    档位域只有 `REASONING_LEVELS`（low/high/max）。以前 GLM-4.6 声明了
+    `medium`：界面上永远选不到它，默认值却指向它，等于给模型写了一个发不出去
+    的档位。这类错字只能靠遍历目录守住。
+    """
+    from codepulse.reasoning import REASONING_LEVELS
+
+    offenders = []
+    for key, preset in PROVIDERS.items():
+        for name, entry in preset.models.items():
+            reasoning = entry.reasoning
+            if reasoning is None:
+                continue
+            unknown = set(reasoning.supported_efforts) - set(REASONING_LEVELS)
+            if reasoning.default_effort not in REASONING_LEVELS:
+                unknown.add(reasoning.default_effort)
+            if unknown:
+                offenders.append(f"{key}/{name}: {sorted(unknown)}")
+    assert not offenders, "目录声明了界面无法表达的推理档位：" + "; ".join(offenders)
+
+
+def test_declared_reasoning_default_is_one_of_its_own_tiers():
+    """默认档位得在该模型自己声明的档位里，否则"默认"是个选不中的值。"""
+    offenders = []
+    for key, preset in PROVIDERS.items():
+        for name, entry in preset.models.items():
+            reasoning = entry.reasoning
+            if reasoning is None or not reasoning.supported_efforts:
+                continue
+            if reasoning.default_effort not in reasoning.supported_efforts:
+                offenders.append(f"{key}/{name}: {reasoning.default_effort}")
+    assert not offenders, "默认档位不在 supported_efforts 里：" + "; ".join(offenders)
+
+
+# ── 模型显示名：目录声明优先，其余按 ID 推断 ────────────────
+
+def test_model_titles_follow_the_catalogue_when_it_declares_one():
+    from codepulse.provider_catalog import model_title
+
+    assert model_title("deepseek", "deepseek-v4-pro") == "DeepSeek V4 Pro"
+    assert model_title("dashscope", "qwen3.6-flash") == "Qwen3.6 Flash"
+
+
+def test_humanized_model_ids_keep_the_brand_spelling_users_expect():
+    """推断只求"不难看"，但 GLM / Qwen / GPT 这类写法不能猜错。"""
+    from codepulse.provider_catalog import humanize_model_id
+
+    assert humanize_model_id("glm-5.2") == "GLM-5.2"
+    assert humanize_model_id("qwen3.8-max") == "Qwen3.8 Max"
+    assert humanize_model_id("deepseek-v4-pro-0813") == "DeepSeek V4 Pro 0813"
+    assert humanize_model_id("gpt-4o") == "GPT-4o"
+    assert humanize_model_id("openai/gpt-4o-mini") == "GPT-4o Mini"
+    assert humanize_model_id("acme-think-v2") == "Acme Think V2"
+
+
+def test_model_title_falls_back_to_the_id_when_the_catalogue_is_silent():
+    from codepulse.provider_catalog import model_title
+
+    assert model_title("", "my-private-model") == "My Private Model"
+    assert model_title("", "") == ""

@@ -1,0 +1,266 @@
+"""工具页 MCP 区：按来源分组、状态徽标、行内详情、信任/移除/添加表单。
+
+对应《WorkBuddy-工具设置-展示整理方案》在 CodePulse 的落地：
+- 数据视图模型（mcp_server_rows）是纯函数，直接单测；
+- 控件测试沿用项目约定：窗口 fixture + findChild 按 objectName 查找。
+"""
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import yaml
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import (QApplication, QLabel, QLineEdit, QListWidget, QPushButton,
+                               QScrollArea, QWidget)
+
+from codepulse import desktop_glass
+from codepulse.desktop_mcp import mcp_server_rows
+from codepulse.desktop_mcp_settings import McpServerRow, _definition_from_form, _parse_kv
+from codepulse.desktop_settings_widgets import SettingRow, StatusBadge
+
+
+def write_project_servers(project, servers):
+    path = project / ".codepulse.yaml"
+    path.write_text(yaml.safe_dump({"mcp_servers": servers}, allow_unicode=True, sort_keys=False),
+                    encoding="utf-8")
+    return path
+
+
+def project_servers(project):
+    data = yaml.safe_load((project / ".codepulse.yaml").read_text(encoding="utf-8")) or {}
+    return data.get("mcp_servers", {})
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    app = QApplication.instance() or QApplication([])
+    app.setStyle("Fusion")
+    app.setQuitOnLastWindowClosed(False)
+    yield app
+
+
+@pytest.fixture
+def window(qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr(desktop_glass, "load", lambda _: SimpleNamespace(providers=[
+        SimpleNamespace(name="local", model="m")]))
+    project = tmp_path / "proj"
+    project.mkdir(parents=True)
+    # 项目层：一个 stdio 一个 http，均未信任。
+    write_project_servers(project, {
+        "echo": {"type": "stdio", "command": "echo-server"},
+        "web": {"type": "http", "url": "https://example.invalid/mcp"},
+    })
+    # 用户层：跨项目共享的一个 http 服务。
+    user = tmp_path / "global.yaml"
+    user.write_text(yaml.safe_dump({"mcp_servers": {
+        "shared": {"type": "http", "url": "https://user.invalid/mcp"}}}), encoding="utf-8")
+    w = desktop_glass.SilverDesktopApp(project)
+    w.user_config_path = user
+    w.mcp_trust_path = tmp_path / "trust.yaml"
+    w.show()
+    QTest.qWait(50)
+    yield w
+    w.close()
+    QApplication.processEvents()
+
+
+def settle():
+    QApplication.processEvents()
+    QTest.qWait(30)
+
+
+def open_tools(window):
+    window._open_settings_now()
+    page = window._settings_dialog
+    page.findChild(QListWidget, "settingsCategories").setCurrentRow(2)
+    settle()
+    return page
+
+
+def mcp_row(page, name):
+    return next(row for row in page.findChildren(McpServerRow) if row.data["name"] == name)
+
+
+def reveal(page, widget):
+    """工具页很长，MCP 区在页面底部：点击前先把目标滚进视口。
+
+    QTest 按目标的全局坐标经窗口投递，目标在视口外时事件会落到
+    视口处的其它控件上——这正是行点击时灵时不灵的原因。
+    """
+    parent = widget.parentWidget()
+    while parent is not None and not isinstance(parent, QScrollArea):
+        parent = parent.parentWidget()
+    if parent is not None:
+        parent.ensureWidgetVisible(widget, 0, 0)
+        QApplication.processEvents()
+        QTest.qWait(50)  # 等画布重布局落定，否则点击点还是滚动前的旧坐标
+        QApplication.processEvents()
+
+
+# ---------------------------------------------------------------- 纯逻辑层
+
+def test_rows_split_by_origin_and_track_trust(tmp_path):
+    project = tmp_path / "proj"
+    project.mkdir()
+    write_project_servers(project, {"echo": {"type": "stdio", "command": "echo-server"}})
+    user = tmp_path / "global.yaml"
+    user.write_text(yaml.safe_dump({"mcp_servers": {
+        "shared": {"type": "http", "url": "https://user.invalid/mcp"}}}), encoding="utf-8")
+    trust = tmp_path / "trust.yaml"
+
+    rows = {row["name"]: row for row in mcp_server_rows(project, user_config=user, trust_path=trust)}
+    assert rows["echo"]["origin"] == "project" and rows["echo"]["tone"] == "warning"
+    assert rows["shared"]["origin"] == "user" and rows["shared"]["tone"] == "muted"
+    assert rows["shared"]["storage"] == user
+    assert rows["echo"]["storage"] == (project / ".codepulse.yaml").resolve()
+
+    # 项目层覆盖用户级同名条目：同名时按项目级处理。
+    write_project_servers(project, {"shared": {"type": "stdio", "command": "local-echo"}})
+    rows = {row["name"]: row for row in mcp_server_rows(project, user_config=user, trust_path=trust)}
+    assert rows["shared"]["origin"] == "project"
+
+    # 信任后翻绿；实时连接失败摘要优先级最高，直接红。
+    from codepulse.mcp.trust import remember_trust, server_fingerprint
+    remember_trust(trust, str(project.resolve()), "shared", server_fingerprint(rows["shared"]["config"]))
+    rows = {row["name"]: row for row in mcp_server_rows(project, user_config=user, trust_path=trust)}
+    assert rows["shared"]["tone"] == "positive"
+    rows = {row["name"]: row for row in mcp_server_rows(project, user_config=user, trust_path=trust,
+                                                        live={"shared": "连接失败 · 超时"})}
+    assert rows["shared"]["tone"] == "danger" and "连接失败" in rows["shared"]["status"]
+
+
+def test_bundled_servers_get_their_own_origin(monkeypatch, tmp_path):
+    from codepulse import desktop_mcp
+    write_project_servers(tmp_path, {"weather": {"type": "stdio", "command": "python", "args": ["weather.py"]}})
+    monkeypatch.setattr(desktop_mcp, "is_bundled_server",
+                        lambda project, config: config.name == "weather")
+    row = next(row for row in mcp_server_rows(tmp_path) if row["name"] == "weather")
+    assert row["origin"] == "bundled" and row["tone"] == "muted"
+    assert "无需确认" in row["status"]
+
+
+def test_form_definition_parsing_matches_mcp_add_semantics():
+    assert _parse_kv("A=1\n\nB = 2") == {"A": "1", "B": "2"}
+    with pytest.raises(ValueError):
+        _parse_kv("没有等号")
+    definition = _definition_from_form("stdio", 'npx -y "some server"', "KEY=1")
+    assert definition == {"type": "stdio", "command": "npx", "args": ["-y", "some server"],
+                          "env": {"KEY": "1"}}
+    assert _definition_from_form("http", "https://x.invalid/mcp", "Authorization=Bearer t") == {
+        "type": "http", "url": "https://x.invalid/mcp", "headers": {"Authorization": "Bearer t"}}
+    with pytest.raises(ValueError):
+        _definition_from_form("stdio", "   ", "")
+
+
+# ---------------------------------------------------------------- 控件层
+
+def test_tools_page_groups_servers_by_origin_with_badges(window):
+    page = open_tools(window)
+    headings = [label.text() for label in page.findChildren(QLabel)
+                if label.text().startswith("工具服务 ·")]
+    assert "工具服务 · 项目级服务（2）" in headings
+    assert "工具服务 · 用户级服务（1）" in headings
+
+    badge = page.findChild(StatusBadge, "mcpBadge_echo")
+    assert badge is not None and "待信任" in badge.text()
+    assert page.findChild(StatusBadge, "mcpBadge_shared") is not None
+    row = mcp_row(page, "echo")
+    detail = page.findChild(QWidget, "mcpDetail_echo")
+    assert not detail.isVisible()
+    reveal(page, row)
+    QTest.mouseClick(row, Qt.MouseButton.LeftButton)
+    settle()
+    assert detail.isVisible()
+    assert any("信任指纹" in label.text() for label in detail.findChildren(QLabel))
+    # 徽标是行右侧控件，行走 SettingRow 通道参与搜索过滤。
+    assert isinstance(row, SettingRow)
+
+
+def test_trust_button_flips_badge_and_persists_trust(window):
+    page = open_tools(window)
+    button = page.findChild(QPushButton, "mcpTrust_echo")
+    assert button is not None
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    settle()
+    assert "已信任" in page.findChild(StatusBadge, "mcpBadge_echo").text()
+    # 信任按钮随刷新消失（已信任无需再信任）
+    assert page.findChild(QPushButton, "mcpTrust_echo") is None
+    from codepulse.mcp.trust import load_trust
+    trust = load_trust(window.mcp_trust_path)
+    assert any("echo" in entries for entries in trust.values())
+
+
+def test_remove_needs_double_confirm_and_updates_project_yaml(window):
+    page = open_tools(window)
+    button = page.findChild(QPushButton, "mcpRemove_web")
+    assert button is not None
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    settle()
+    assert button.text() == "确认移除"  # 第一击只确认，不落盘
+    assert "web" in project_servers(window.project)
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    settle()
+    assert "web" not in project_servers(window.project)
+    QTest.qWait(20)
+    QApplication.processEvents()
+    assert page.findChild(QPushButton, "mcpRemove_web") is None
+    # 移除只动项目层：echo 还在
+    assert "echo" in project_servers(window.project)
+
+
+def test_user_layer_removal_targets_user_config(window):
+    page = open_tools(window)
+    button = page.findChild(QPushButton, "mcpRemove_shared")
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    settle()
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    settle()
+    user_servers = yaml.safe_load(window.user_config_path.read_text(encoding="utf-8"))["mcp_servers"]
+    assert "shared" not in user_servers
+    assert "shared" not in project_servers(window.project)
+
+
+def test_add_form_writes_project_layer_and_remembers_trust(window):
+    page = open_tools(window)
+    form = page.findChild(QWidget, "mcpAddForm")
+    assert form is not None and not form.isVisible()
+    QTest.mouseClick(page.findChild(QPushButton, "mcpAddToggle"), Qt.MouseButton.LeftButton)
+    settle()
+    assert form.isVisible()
+
+    page.findChild(QLineEdit, "mcpAddName").setText("weather2")
+    page.findChild(QLineEdit, "mcpAddEndpoint").setText("npx -y weather-mcp")
+    QTest.mouseClick(page.findChild(QPushButton, "mcpAddSave"), Qt.MouseButton.LeftButton)
+    settle()
+    servers = project_servers(window.project)
+    assert servers["weather2"] == {"type": "stdio", "command": "npx", "args": ["-y", "weather-mcp"]}
+    # 与 /mcp add 同语义：亲手填的命令直接记住信任
+    assert "已信任" in page.findChild(StatusBadge, "mcpBadge_weather2").text()
+
+    # 重复名在写入前被拦下
+    QTest.mouseClick(page.findChild(QPushButton, "mcpAddToggle"), Qt.MouseButton.LeftButton)
+    settle()
+    page.findChild(QLineEdit, "mcpAddName").setText("echo")
+    QTest.mouseClick(page.findChild(QPushButton, "mcpAddSave"), Qt.MouseButton.LeftButton)
+    settle()
+    error = page.findChild(QLabel, "mcpAddError")
+    assert error.isVisible() and "已在配置中" in error.text()
+    assert set(project_servers(window.project)) == {"echo", "web", "weather2"}
+
+
+def test_search_reaches_server_names_without_breaking_builtin_counts(window):
+    page = window._open_settings_now() or window._settings_dialog
+    search = page.findChild(QLineEdit, "settingsSearch")
+    search.setText("echo")  # 服务名在未访问工具页时也能触发物化
+    settle()
+    visible = [row for row in page.findChildren(SettingRow) if row.isVisible()]
+    assert any(isinstance(row, McpServerRow) and row.data["name"] == "echo" for row in visible)
+    search.setText("run")
+    settle()
+    visible = [row for row in page.findChildren(SettingRow) if row.isVisible()]
+    assert len(visible) == 1 and visible[0].control.objectName() == "settingsTool_run"
+    search.setText("definitely-nothing-matches")
+    settle()
+    assert not any(row.isVisible() for row in page.findChildren(SettingRow))

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import desktop_theme as theme
+from .desktop_typography import set_ui_height
 
 # 启动期预热的隐藏视图（含 profile）。首次创建 QWebEngineView/Profile 会同步
 # 加载 QtWebEngine 资源并拉起浏览器与渲染子进程——主窗口已经显示后再做这件事，
@@ -95,7 +96,7 @@ class WorkspaceBrowser(QWidget):
         bar = QWidget()
         bar.setObjectName('workspaceBrowserBar')
         head = QHBoxLayout(bar)
-        head.setContentsMargins(18, 12, 18, 12)
+        head.setContentsMargins(18, 6, 18, 6)
         head.setSpacing(10)
         self.back_button = owner._tool('back', '后退 (Alt+←)', self.back, head)
         self.forward_button = owner._tool('forward', '前进 (Alt+→)', self.forward, head)
@@ -106,7 +107,7 @@ class WorkspaceBrowser(QWidget):
         self.url.setPlaceholderText('搜索或输入网址')
         self.url.setAccessibleName('搜索或输入网址')
         self.url.setMinimumWidth(40)
-        self.url.setFixedHeight(34)
+        set_ui_height(self.url, 30)
         self.url.returnPressed.connect(self.open_location)
         head.addWidget(self.url, 1)
         self.reload_button = owner._tool('refresh', '刷新 (Ctrl+R)', self.reload, head)
@@ -368,6 +369,8 @@ class WorkspaceBrowser(QWidget):
 
     def show_menu(self):
         menu = QMenu(self)
+        from .desktop_popup import MENU_FONT_STYLE
+        theme.style_widget(menu, MENU_FONT_STYLE)
         menu.addAction('在系统浏览器打开', lambda: QDesktopServices.openUrl(browser_url(self.url.text(), self.root)))
         menu.addAction('复制地址', lambda: QApplication.clipboard().setText(self.url.text()))
         menu.addSeparator()

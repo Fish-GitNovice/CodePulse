@@ -92,6 +92,11 @@ class TurnTrace:
                    tools=[{'name': t['name'], 'schema_hash': digest(t.get('input_schema', {})),
                            'definition_hash': digest(t)} for t in request.tools],
                    tool_policy=self.context.get('tool_policy', {}),
+                   ui_workflow={key: value for key, value in self.context.get('ui_workflow', {}).items()
+                                if (key in {'active', 'game'} and type(value) is bool)
+                                or (key in {'screenshots', 'pending_screenshots'} and type(value) is int and value >= 0)
+                                or (key == 'visual_channel' and isinstance(value, str)
+                                    and value in {'unknown', 'direct', 'review_ui', 'unavailable'})},
                    mcp_connections={name: state for name, state in self.context.get('mcp_connections', {}).items()
                                     if state in ('connected', 'failed', 'unavailable')},
                    generation={**({'max_output_tokens': request.max_output_tokens} if request.max_output_tokens else {}),

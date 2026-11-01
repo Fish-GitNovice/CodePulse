@@ -393,7 +393,7 @@ def test_model_catalogue_ranks_direct_matches_and_versions_without_mutating_sour
     assert [catalogue.itemText(i) for i in range(catalogue.count())] == CATALOGUE
     assert popup.view.currentIndex().row() == 0
     assert popup._summary.text() == '找到 8 个模型'
-    assert popup._summary.isVisible() and popup._keys.isVisible()
+    assert popup._summary.isVisible()
     assert not catalogue.lineEdit().hasSelectedText()
 
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 
-from ..conversation import _message_chars, _message_units, text_units
+from ..conversation import Conversation, _message_chars, _message_units, text_units
 from ..llm import Message, Request, request_context
 
 
@@ -30,5 +30,14 @@ def request_overhead(request: Request) -> int:
     return math.ceil(sum(len(part.encode('utf-8')) for part in parts) / 3) + 16 * len(request.tools)
 
 
-def estimate_request(request: Request, conversation) -> int:
-    return conversation.estimate_tokens(request.messages, overhead_tokens=request_overhead(request))
+def estimate_request(request: Request, conversation: Conversation) -> int:
+    return int(conversation.estimate_tokens(request.messages, overhead_tokens=request_overhead(request)))
+
+
+__all__ = [
+    "estimate_request",
+    "message_chars",
+    "message_units",
+    "request_overhead",
+    "text_units",
+]

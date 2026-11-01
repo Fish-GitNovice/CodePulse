@@ -16,7 +16,7 @@ from .persist import persist_local_allow, persist_local_directory
 from .rule import RuleSet, normalize_tool
 from .sandbox import PathSandbox
 
-PATH_READ_TOOLS = {"read", "read_image", "read_document_image", "validate_file"}
+PATH_READ_TOOLS = {"read", "read_image", "review_ui", "read_document_image", "validate_file"}
 READ_TOOLS = PATH_READ_TOOLS | {"find", "search", "load_skill"}
 WRITE_TOOLS = {"write", "edit", "generate_image", "generate_video"}
 COMMAND_TOOLS = {"run"}
@@ -130,6 +130,16 @@ class PermissionEngine:
             return PermissionDecision("deny", f"未知工具：{tool_name}", "unknown_tool")
         if not isinstance(args, dict):
             return PermissionDecision("deny", "工具参数必须是对象", "invalid_arguments")
+        if tool == 'review_ui' and 'reference_path' in args:
+            reference = args['reference_path']
+            if not isinstance(reference, str) or not reference.strip() or '\0' in reference:
+                return PermissionDecision('deny', 'reference_path 必须为有效图片路径', 'invalid_arguments')
+            main = {key: value for key, value in args.items() if key != 'reference_path'}
+            decisions = [self.check(tool, main), self.check(tool, {**main, 'path': reference})]
+            # A grant for the current screenshot cannot authorize sending a
+            # different reference file. Denies on either path always win.
+            return next((item for item in decisions if item.effect == 'deny'),
+                        next((item for item in decisions if item.effect == 'ask'), decisions[0]))
         if tool in AUTOMATION_TOOLS:
             from ..automation.specs import validate
             try:
@@ -215,11 +225,11 @@ class PermissionEngine:
             if dynamic:
                 return PermissionDecision("ask", "Skill 专属工具可能产生副作用，需要确认", "skill_confirmation")
             return PermissionDecision("ask", "委派子 Agent / 操作后台任务会启动独立上下文，需要确认", "agent_confirmation")
-        required = {"run": ("command",), "read": ("path",), "read_image": ("path",), "read_document_image": ("path",), "validate_file": ("path",), "generate_image": ("prompt", "path"), "generate_video": ("prompt", "path"), "write": ("path", "content"), "edit": ("path", "old_string", "new_string"), "find": ("pattern",), "search": ("pattern",), "load_skill": ("name",), "install_skill": ("source",)}[tool]
+        required = {"run": ("command",), "read": ("path",), "read_image": ("path",), "review_ui": ("path", "goal"), "read_document_image": ("path",), "validate_file": ("path",), "generate_image": ("prompt", "path"), "generate_video": ("prompt", "path"), "write": ("path", "content"), "edit": ("path", "old_string", "new_string"), "find": ("pattern",), "search": ("pattern",), "load_skill": ("name",), "install_skill": ("source",)}[tool]
         for key in required:
             if not isinstance(args.get(key), str) or (key not in {"content", "new_string"} and not args[key].strip()):
                 return PermissionDecision("deny", f"参数 {key} 必须为有效字符串", "invalid_arguments")
-        optional = {"path", "glob"} if tool == "search" else {"path"} if tool == "find" else {"size", "duration_seconds", "preset", "audio", "steps"} if tool == "generate_video" else {"size", "preset", "steps"} if tool == "generate_image" else {"timeout", "shell", "env", "expected_exit_codes"} if tool == "run" else {"offset", "limit"} if tool == "read" else {"index", "mode"} if tool == "read_document_image" else set()
+        optional = {"model"} if tool == "review_ui" else {"path", "glob"} if tool == "search" else {"path"} if tool == "find" else {"size", "duration_seconds", "preset", "audio", "steps"} if tool == "generate_video" else {"size", "preset", "steps"} if tool == "generate_image" else {"timeout", "shell", "env", "expected_exit_codes"} if tool == "run" else {"offset", "limit"} if tool == "read" else {"index", "mode"} if tool == "read_document_image" else set()
         if tool == 'run':
             try:
                 validate_run_options(args)
@@ -346,13 +356,21 @@ class PermissionEngine:
 
     def request(self, tool_name: str, args: dict[str, Any], decision: PermissionDecision) -> PermissionRequest:
         category = "network" if tool_name in NETWORK_TOOLS else "read" if tool_name in READ_TOOLS else "write" if tool_name in WRITE_TOOLS else "command"
-        return PermissionRequest(tool_name, {str(k): str(v) for k, v in args.items()}, _content(tool_name, args), decision.reason, category)
+        content = _content(tool_name, args)
+        if normalize_tool(tool_name) == 'review_ui' and args.get('reference_path'):
+            content += '\n参考图：' + args['reference_path']
+        return PermissionRequest(tool_name, {str(k): str(v) for k, v in args.items()}, content, decision.reason, category)
 
     def allow_once(self, tool_name: str, args: dict[str, Any]) -> None:
         """A one-time answer deliberately leaves no reusable grant."""
 
     def allow_for_session(self, tool_name: str, args: dict[str, Any]) -> None:
         tool = normalize_tool(tool_name)
+        if tool == 'review_ui' and 'reference_path' in args:
+            main = {key: value for key, value in args.items() if key != 'reference_path'}
+            self.allow_for_session(tool, main)
+            self.allow_for_session(tool, {**main, 'path': args['reference_path']})
+            return
         self._session_allows.add((tool, self._grant_value(tool, args)))
 
     def session_grants(self) -> frozenset[tuple[str, str]]:
@@ -373,6 +391,10 @@ class PermissionEngine:
 
     def allow_always(self, tool_name: str, args: dict[str, Any]) -> Path:
         tool = normalize_tool(tool_name)
+        if tool == 'review_ui' and 'reference_path' in args:
+            main = {key: value for key, value in args.items() if key != 'reference_path'}
+            self.allow_always(tool, {**main, 'path': args['reference_path']})
+            return self.allow_always(tool, main)
         value = self._grant_value(tool, args)
         if tool in WRITE_TOOLS | PATH_READ_TOOLS:
             value = str(self.sandbox.resolve(value))

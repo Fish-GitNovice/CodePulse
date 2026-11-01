@@ -1,0 +1,138 @@
+"""Visible thumb geometry must agree with Qt's hit testing and scroll mapping."""
+from contextlib import contextmanager
+from dataclasses import replace
+
+import pytest
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt
+from PySide6.QtGui import QMouseEvent
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QAbstractSlider, QStyle, QStyleOptionSlider, QWidget
+
+from codepulse import desktop_theme as theme
+from codepulse.desktop_scrollbars import RevealScrollBar, reveal_scrollbar_style
+from test_message_content_layout import qapp, window, settle  # noqa: F401
+
+
+def control(bar, part):
+    option = QStyleOptionSlider()
+    bar.initStyleOption(option)
+    return bar.style().subControlRect(QStyle.ComplexControl.CC_ScrollBar, option, part, bar)
+
+
+@contextmanager
+def scrollbars(qapp, *, height=600, maximum=2400, page=600):
+    bars = [RevealScrollBar(thumb_length_scale=scale) for scale in (1., 1.1)]
+    try:
+        for bar in bars:
+            bar.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+            bar.resize(10, height)
+            theme.style_widget(bar, reveal_scrollbar_style(10))
+            bar.setPageStep(page)
+            bar.setRange(0, maximum)
+            bar.show()
+        qapp.processEvents()
+        yield bars
+    finally:
+        for bar in bars:
+            bar.close()
+            bar.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+@pytest.mark.parametrize('maximum,page', [(2400, 600), (100000, 600), (500, 600), (30, 600), (4000, 0)])
+def test_thumb_grows_ten_percent_without_changing_native_scroll_steps(qapp, maximum, page):
+    with scrollbars(qapp, maximum=maximum, page=page) as (original, longer):
+        groove = control(longer, QStyle.SubControl.SC_ScrollBarGroove)
+        expected = min(groove.height() - 1, round(original.handle_rect().height() * 1.1))
+        assert longer.handle_rect().height() == expected
+        assert longer.pageStep() == original.pageStep() == page
+        assert longer.maximum() == original.maximum() == maximum
+        for value in (0, maximum // 2, maximum):
+            longer.setValue(value)
+            painted = longer.handle_rect()
+            native = control(longer, QStyle.SubControl.SC_ScrollBarSlider)
+            assert (painted.top(), painted.height()) == (native.top(), native.height())
+            assert groove.contains(painted)
+            if value == 0:
+                assert painted.top() == groove.top()
+            if value == maximum:
+                assert painted.bottom() == groove.bottom()
+
+
+def test_enlarged_tail_is_draggable_and_both_endpoints_and_page_actions_work(qapp):
+    with scrollbars(qapp) as (original, longer):
+        old_end = original.handle_rect().bottom()
+        point = QPoint(longer.handle_rect().center().x(), longer.handle_rect().bottom() - 2)
+        assert point.y() > old_end
+        option = QStyleOptionSlider()
+        longer.initStyleOption(option)
+        assert longer.style().hitTestComplexControl(QStyle.ComplexControl.CC_ScrollBar, option, point, longer) == QStyle.SubControl.SC_ScrollBarSlider
+        for start, target, expected in ((point, QPoint(point.x(), 900), longer.maximum()),
+                                        (None, QPoint(point.x(), -300), longer.minimum())):
+            start = start or longer.handle_rect().center()
+            QTest.mousePress(longer, Qt.MouseButton.LeftButton, pos=start)
+            assert longer.isSliderDown()
+            event = QMouseEvent(QEvent.Type.MouseMove, QPointF(target), QPointF(longer.mapToGlobal(target)),
+                                Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+            QApplication.sendEvent(longer, event)
+            QTest.mouseRelease(longer, Qt.MouseButton.LeftButton, pos=target)
+            assert not longer.isSliderDown()
+            assert longer.value() == expected
+        longer.triggerAction(QAbstractSlider.SliderAction.SliderPageStepAdd)
+        assert longer.value() == longer.pageStep() == 600
+
+
+def test_thumb_tracks_resize_content_page_and_theme_without_restyling_on_scroll(qapp):
+    class StyleEvents(QObject):
+        count = 0
+
+        def eventFilter(self, watched, event):
+            if event.type() == QEvent.Type.StyleChange:
+                self.count += 1
+            return False
+
+    with scrollbars(qapp) as (original, longer):
+        for height, maximum, page in ((900, 3000, 900), (420, 7000, 420), (600, 2400, 600)):
+            for bar in (original, longer):
+                bar.resize(10, height)
+                bar.setRange(0, maximum)
+                bar.setPageStep(page)
+                theme.refresh_widgets(bar)
+            qapp.processEvents()
+            assert longer.handle_rect().height() == round(original.handle_rect().height() * 1.1)
+        probe = StyleEvents(longer)
+        longer.installEventFilter(probe)
+        for value in range(0, 2400, 60):
+            longer.setValue(value)
+            qapp.processEvents()
+        assert probe.count == 0
+
+
+@pytest.mark.parametrize('appearance', ['light', 'dark'])
+def test_navigation_and_transcript_paint_the_same_thumb_width(window, qapp, appearance):
+    window._preview_appearance(replace(window.preferences, theme=appearance), {'theme'})
+    filler = QWidget()
+    filler.setFixedHeight(2000)
+    window.navigation_scroll.widget().layout().addWidget(filler)
+    window.transcript.start_message('assistant', '\n\n'.join('一段较长的会话内容。' for _ in range(150)))
+    settle(qapp)
+    left = window.navigation_scroll.verticalScrollBar()
+    right = window.transcript.verticalScrollBar()
+    left_rect = control(left, QStyle.SubControl.SC_ScrollBarSlider)
+    assert left.maximum() > 0 and right.maximum() > 0
+    assert right.handle_rect().width() == RevealScrollBar.HANDLE_WIDTH
+    # This pair of images also guards against a wider native hit rect masking
+    # a thinner painted sidebar thumb, including fractional display scaling.
+    window.navigation_sidebar._set_scrollbar_hover(True)
+    right._reveal = 1.
+    right._handle_hovered = False
+    for bar, rect in ((left, left_rect), (right, right.handle_rect())):
+        image = bar.grab().toImage()
+        ratio = image.devicePixelRatio()
+        y = round(rect.center().y() * ratio)
+        ink = theme.token_color('faint')
+        pixels = [x for x in range(image.width())
+                  if image.pixelColor(x, y) == ink]
+        # Fractional edges can occupy two partially blended pixels, excluded
+        # from this count of fully opaque foreground pixels.
+        assert abs(len(pixels) - RevealScrollBar.HANDLE_WIDTH * ratio) <= 1.5

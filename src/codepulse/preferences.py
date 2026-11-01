@@ -29,7 +29,7 @@ class Preferences:
     stream_animation: bool = True
     auto_expand_artifacts: bool = AUTO_EXPAND_ARTIFACTS
     enabled_tools: tuple[str, ...] = (
-        "read", "read_image", "read_document_image", "validate_file", "generate_image", "generate_video", "write", "edit", "run", "find", "search",
+        "read", "read_image", "review_ui", "read_document_image", "validate_file", "generate_image", "generate_video", "write", "edit", "run", "find", "search",
         "web_search", "web_fetch", "get_weather",
         "browser", "browser_snapshot", "schedule", "schedule_list",
         "verify_task", "task_executions", "continue_task",
@@ -38,6 +38,7 @@ class Preferences:
     automation_tools_version: int = 1
     document_tools_version: int = 1
     reliability_tools_version: int = 1
+    ui_tools_version: int = 1
     permission_mode: str = "default"
     capability_mode: str = "balanced"
     # Empty preserves the model's configured/default effort until explicitly chosen.
@@ -71,7 +72,7 @@ PREFERENCE_FIELDS = (
     "provider_index", "provider_key", "provider_source", "show_usage", "theme", "show_elapsed",
     "show_thinking", "stream_animation", "enabled_tools", "permission_mode",
     "capability_mode", "reasoning_level", "glass_opacity", "bubble_opacity", "chat_font_size",
-    "chat_font_family", "scrollbar_width", "network_tools_version", "automation_tools_version", "document_tools_version", "reliability_tools_version",
+    "chat_font_family", "scrollbar_width", "network_tools_version", "automation_tools_version", "document_tools_version", "reliability_tools_version", "ui_tools_version",
 )
 
 _VALID_THEMES = {"system", "dark", "light"}
@@ -164,20 +165,24 @@ def preferences_from_mapping(
                            else base.permission_mode)
         document_tools = {'read_document_image', 'validate_file'}
         reliability_tools = {'verify_task', 'task_executions', 'continue_task'}
-        previous_default = set(Preferences.enabled_tools) - reliability_tools
-        old_default = set(Preferences.enabled_tools) - {'browser', 'browser_snapshot', 'schedule', 'schedule_list'}
+        default_tools = set(Preferences.enabled_tools) - ({'review_ui'} - set(enabled_tools))
+        previous_default = default_tools - reliability_tools
+        old_default = default_tools - {'browser', 'browser_snapshot', 'schedule', 'schedule_list'}
         if (isinstance(raw_tools, list) and set(enabled_tools) in (
                 old_default, old_default - document_tools, old_default - reliability_tools,
                 old_default - document_tools - reliability_tools)
                 and integer(data.get('automation_tools_version'), 0) < 1):
             enabled_tools += ('browser', 'browser_snapshot', 'schedule', 'schedule_list')
         if (isinstance(raw_tools, list) and set(enabled_tools) in (
-                previous_default - document_tools, set(Preferences.enabled_tools) - document_tools)
+                previous_default - document_tools, default_tools - document_tools)
                 and integer(data.get('document_tools_version'), 0) < 1):
             enabled_tools += ('read_document_image', 'validate_file')
         if (isinstance(raw_tools, list) and set(enabled_tools) == previous_default
                 and integer(data.get('reliability_tools_version'), 0) < 1):
             enabled_tools += ('verify_task', 'task_executions', 'continue_task')
+        if (isinstance(raw_tools, list) and set(enabled_tools) == default_tools and 'review_ui' not in enabled_tools
+                and integer(data.get('ui_tools_version'), 0) < 1):
+            enabled_tools += ('review_ui',)
         capability_mode = str(value("capability_mode"))
         reasoning_level = str(value("reasoning_level"))
         appearance = {}
@@ -250,6 +255,7 @@ def save_preferences(path: str | Path, preferences: Preferences, *,
         "automation_tools_version": preferences.automation_tools_version,
         "document_tools_version": preferences.document_tools_version,
         "reliability_tools_version": preferences.reliability_tools_version,
+        "ui_tools_version": preferences.ui_tools_version,
         "capability_mode": preferences.capability_mode,
         "reasoning_level": preferences.reasoning_level,
         "glass_opacity": preferences.glass_opacity,

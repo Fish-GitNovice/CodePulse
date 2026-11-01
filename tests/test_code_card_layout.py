@@ -25,6 +25,14 @@ LONG_CODE = (
     "print(count)\n"
     "return result"
 )
+# 只服务于下面的"宽 → 窄必须重新折行"断言：首行要长到窄列比宽列多折出两行以上。
+# 之前这里复用 LONG_CODE，两档宽度恰好折成 4 行和 5 行（余量约 0.05 行），字体度量
+# 动一点点，断言就会在没有任何回归的情况下翻红。
+REFLOW_CODE = (
+    "result = calculate_total(" + ", ".join(f"value_{index}" for index in range(50)) + ")\n"
+    "count = len(result)\n"
+    "print(count)"
+)
 CHECK_RESULTS = ('查重拦截(相同ISBN)  → OK\n'
                  '归还借书(ID=33)    → OK\n'
                  '删除有借阅的图书   → OK (返回"存在借阅记录，无法删除")\n'
@@ -444,9 +452,20 @@ def test_code_card_recalculates_height_when_chat_font_size_changes(window, qapp)
     assert_text_fits(message)
 
 
+def laid_out_line_count(message):
+    """正文文档里实际排版出来的行数（折行后），用于判断是否真的重新换行。"""
+    block = message.body.document().firstBlock()
+    total = 0
+    while block.isValid():
+        layout = block.layout()
+        total += layout.lineCount() if layout is not None else 0
+        block = block.next()
+    return total
+
+
 def test_wide_and_narrow_layouts_keep_cards_full_width(window, qapp):
     message = window._start_message(
-        "assistant", fenced(SHORT_CODE) + "\n\n第二段代码要随窗口换行。\n\n" + fenced(LONG_CODE)
+        "assistant", fenced(SHORT_CODE) + "\n\n第二段代码要随窗口换行。\n\n" + fenced(REFLOW_CODE)
     )
     window.resize(1920, 880)
     settle(qapp)
@@ -454,13 +473,24 @@ def test_wide_and_narrow_layouts_keep_cards_full_width(window, qapp):
     short_width, long_width = (card.width() for card in wide_cards)
     assert abs(short_width - long_width) <= 2
     long_height = wide_cards[1].height()
+    wide_lines = laid_out_line_count(message)
 
     window.resize(940, 820)
     settle(qapp)
     narrow_cards, _ = cards_and_buttons(message)
     assert abs(narrow_cards[0].width() - narrow_cards[1].width()) <= 2
     assert narrow_cards[0].width() < short_width
-    assert narrow_cards[1].height() > long_height
+    narrow_lines = laid_out_line_count(message)
+    # 先确认真的多折了行，再看高度：只断言高度时，"两档都没折"和"折得一样多"
+    # 是同一种表现，报错信息也指不出原因。
+    assert narrow_lines > wide_lines, (
+        f"窄列 {narrow_cards[0].width()}px 没有比宽列 {short_width}px 多折行："
+        f"{wide_lines} 行 → {narrow_lines} 行"
+    )
+    assert narrow_cards[1].height() > long_height, (
+        f"代码卡片没有随折行变高：{long_height}px（{wide_lines} 行）"
+        f" → {narrow_cards[1].height()}px（{narrow_lines} 行）"
+    )
     assert_text_fits(message)
 
 
@@ -527,8 +557,11 @@ def test_transcript_scrollbar_darkens_when_the_handle_is_hovered(window, qapp):
 
     bar = window.transcript.verticalScrollBar()
     assert isinstance(bar, RevealScrollBar)
-    bar.setRange(0, 100)
+    # A real document owns this range; the scroll area resets a manually
+    # assigned range while processing its pending layout events.
+    window._start_message('assistant', '\n\n'.join(f'会话内容 {index}' for index in range(80)))
     settle(qapp)
+    assert bar.maximum() > 0
     assert bar.ink_token() == "faint"
     bar.sync_handle_hover(bar.handle_rect().center())
     assert bar._handle_hovered

@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QVBoxLayout, QW
 
 from . import desktop_theme as theme
 from .desktop_tooltip import anchored_position
-from .desktop_typography import FONT_STACK_CSS, apply_font_weight, text_font, ui_px, ui_scale, remember_font
+from .desktop_typography import BODY_SIZE, FONT_STACK_CSS, LIGHT_MUTED, apply_font_weight, text_font, ui_px, ui_scale, remember_font
 
 
 POPUP_MARGIN = 8
@@ -22,11 +22,11 @@ POPUP_MAX_WIDTH = 320
 # 的正常间隔，不会让人"点了没反应"。
 REPLAY_GUARD_MS = 250
 POPUP_INK = "#202124"
-POPUP_MUTED = "#70757d"
+POPUP_MUTED = LIGHT_MUTED
 POPUP_HOVER = "#f0f2f5"
 POPUP_RULE = "#e4e9f1"
 POPUP_STYLE = f"""
-QWidget {{ background: transparent; color: {POPUP_INK}; font-family: {FONT_STACK_CSS}; font-size:15px; }}
+QWidget {{ background: transparent; color: {POPUP_INK}; font-family: {FONT_STACK_CSS}; font-size:{BODY_SIZE}px; font-weight:400; }}
 QLabel {{ border: none; }}
 QPushButton {{ background: transparent; color: {POPUP_INK}; border: none; border-radius: 5px; padding: 0; }}
 QPushButton:hover, QPushButton:focus {{ background: {POPUP_HOVER}; }}
@@ -34,13 +34,15 @@ QPushButton:pressed {{ background: #e9edef; }}
 QPushButton:disabled {{ color: #a0a4aa; }}
 QScrollArea, QAbstractItemView {{ background: transparent; border: none; outline: none; }}
 QScrollBar:vertical {{ background: transparent; width: 8px; }}
-QScrollBar::handle:vertical {{ background: #c4c9ce; border-radius: 2px; min-height: 25px; }}
+QScrollBar::handle:vertical {{ background: #c4c9ce; border-radius: 3px; min-height: 25px; }}
+QScrollBar::handle:vertical:hover {{ background: {POPUP_MUTED}; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
 """
 MENU_ROW_STYLE = f"""
 QPushButton {{ background: transparent; border: none; border-radius: 5px;
- text-align: left; padding: 0 12px; color: {POPUP_INK}; }}
+ text-align: left; padding: 0 12px; color: {POPUP_INK};
+ font-family:{FONT_STACK_CSS}; font-size:{BODY_SIZE}px; font-weight:400; }}
 QPushButton:hover, QPushButton:focus {{ background: {POPUP_HOVER}; }}
 QPushButton:pressed {{ background: #e9edef; }}
 QPushButton:disabled {{ color: #a0a4aa; }}
@@ -66,6 +68,10 @@ def _semantic(sheet):
 POPUP_STYLE = _semantic(POPUP_STYLE)
 MENU_ROW_STYLE = _semantic(MENU_ROW_STYLE)
 COMBO_VIEW_STYLE = _semantic(COMBO_VIEW_STYLE)
+
+# Native context menus must not inherit a bold heading or a terminal's mono face.
+MENU_FONT_STYLE = (f'QMenu {{ font-family:{FONT_STACK_CSS}; '
+                   f'font-size:{BODY_SIZE}px; font-weight:400; }}')
 
 
 def _bold(size: int) -> QFont:
@@ -550,7 +556,7 @@ class HoverCard(QWidget):
         self.preview.setWordWrap(True)
         self.preview.setTextFormat(Qt.TextFormat.PlainText)
         self.preview.setFont(text_font(13))
-        theme.style_widget(self.preview, "color:@muted; font-size:13px;")
+        theme.style_widget(self.preview, "color:@activity_ink; font-size:13px;")
         self.preview.setVisible(False)
         layout.addWidget(self.preview)
 
@@ -561,7 +567,7 @@ class HoverCard(QWidget):
         self.project = QLabel("")
         self.project.setTextFormat(Qt.TextFormat.PlainText)
         self.project.setFont(text_font(13))
-        theme.style_widget(self.project, "color:@ink; font-size:13px;")
+        theme.style_widget(self.project, "color:@ink; font-size:13px; font-weight:400;")
         row.addWidget(self.project)
         row.addStretch(1)
         row.addWidget(self.meta)

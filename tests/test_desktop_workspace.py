@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionSlider
 
 from codepulse import desktop_glass
 from codepulse import desktop_theme as theme
+from codepulse.desktop_workspace import CHAT_MIN_WIDTH, WORKSPACE_MIN_WIDTH
 from codepulse.desktop_workspace_data import read_preview, search_files, session_changes
 
 
@@ -131,16 +132,20 @@ def test_workspace_is_embedded_and_chat_remains_usable(window, width):
     workspace_left = workspace.mapTo(window, QPoint()).x()
     assert chat_right == workspace_left
     assert workspace_left + workspace.width() <= window.width()
-    assert window.stage.width() >= 380
+    available = window.workspace_splitter.width() - window.workspace_splitter.handleWidth()
+    minimum_chat = min(CHAT_MIN_WIDTH, available - WORKSPACE_MIN_WIDTH)
+    assert window.stage.width() >= minimum_chat
     assert workspace.width() <= 720
-    assert workspace.width() <= window.workspace_column.width()
+    # In the smallest window the sidebar stays open, so the workbench's
+    # minimum can occupy more than half of the remaining width.
+    assert workspace.width() <= max(WORKSPACE_MIN_WIDTH, window.workspace_column.width())
     window.workspace_splitter.moveSplitter(-100000, 1)
     QApplication.processEvents()
     # Dragging can make the workbench wider than the conversation; the chat
     # keeps its usable minimum rather than imposing a permanent 50% cap.
-    assert workspace.width() <= window.workspace_splitter.width() - 450
-    assert window.workspace_column.width() >= 450
-    assert window.stage.width() >= 380
+    assert workspace.width() <= available - minimum_chat
+    assert window.workspace_column.width() >= minimum_chat
+    assert window.stage.width() >= minimum_chat
     assert window.input.isVisible() and window.send_button.isVisible()
     assert window.composer.mapTo(window.stage, QPoint()).x() >= 0
     assert window.composer.mapTo(window.stage, QPoint(window.composer.width(), 0)).x() <= window.stage.width()
@@ -1518,3 +1523,30 @@ def test_preview_is_remembered_separately_for_each_project(window):
     wait_until(lambda: workspace.text.toPlainText() == "first project")
     assert workspace.active_path == first
     assert workspace.tabs.count() == 2
+
+
+def test_toolbar_workspace_toggle_steps_aside_while_the_panel_is_open(window):
+    """面板打开后，太阳（主题开关）旁边那枚「右侧栏」开关必须让位。
+
+    收起入口已经在面板自己的标题栏里（`close_panel`），顶栏再挂一枚同语义的
+    开关就是重复件（用户截图指出太阳右边那枚要去掉）。反过来，面板收起时它
+    必须回来：除了 Ctrl+B / 视图菜单，这是鼠标唯一能点到的重新打开入口。
+    """
+    workspace = window.file_workspace
+    button = workspace.toggle_button
+    assert button.parent() is window.topbar
+    workspace.set_open(False)
+    QApplication.processEvents()
+    assert not button.isHidden(), "面板收起时顶栏必须留着打开开关"
+
+    workspace.set_open(True)
+    QApplication.processEvents()
+    assert not workspace.isHidden()
+    assert button.isHidden(), "面板打开后顶栏仍留着重复的面板开关"
+    assert workspace.close_panel.isVisibleTo(window), "面板自己的收起开关必须还在"
+
+    # 隐藏只作用于顶栏那枚：快捷键 / 视图菜单走的是同一条 toggled 路径。
+    window._toggle_file_workspace()
+    QApplication.processEvents()
+    assert not workspace.requested_open
+    assert not button.isHidden(), "面板收起后开关没有回来"

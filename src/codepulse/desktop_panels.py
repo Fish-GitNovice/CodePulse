@@ -217,6 +217,8 @@ class ContextRing(QWidget):
         中线上。字重算没有缓存——换了模型名，圆环自动跟着重新对齐。
         """
         ref = self._text_ref
+        if ref is not None and getattr(ref, 'compact', False):
+            return 0.0
         font = ref.font() if ref is not None else text_font(15)
         metrics = QFontMetricsF(font, self)
         text = ref.text() if ref is not None else ""
@@ -225,7 +227,11 @@ class ContextRing(QWidget):
         line_box_centre = ref.height() / 2
         baseline = line_box_centre + (metrics.ascent() - metrics.descent()) / 2
         glyphs = metrics.tightBoundingRect(text)
-        return baseline + (glyphs.top() + glyphs.bottom()) / 2 - line_box_centre
+        # 旁边的模型名由 `draw_text_centred` 绘制：它已经按视觉中心上移了
+        # `visual_centre_shift`。这里要减掉同一个位移，圆环才跟文字同一条中线。
+        from .desktop_typography import visual_centre_shift
+        return (baseline + (glyphs.top() + glyphs.bottom()) / 2 - line_box_centre
+                - visual_centre_shift(font))
 
     def _numbers(self, used=None):
         if used is None:
@@ -554,9 +560,9 @@ def _check_style() -> str:
         "QCheckBox::indicator { width: 15px; height: 15px; border: 1px solid #c3cbd6;"
         " border-radius: 3px; background: #ffffff; }"
         "QCheckBox::indicator:hover { border-color: @border_strong; }"
-        "QCheckBox::indicator:checked { background: #356c60; border-color: @border;"
+        "QCheckBox::indicator:checked { background: @checked; border-color: @checked;"
         f' image: url("{_ASSETS}/field-check.svg"); }}'
-        "QCheckBox::indicator:checked:hover { background: #253b55; border-color: @border; }"
+        "QCheckBox::indicator:checked:hover { background: @checked; border-color: @checked; }"
         "QCheckBox::indicator:disabled { background: #f1f3f6; border-color: #e1e5ea; }"
     )
 
@@ -618,7 +624,7 @@ def _combo_style(light: bool = False) -> str:
                 " width: 9px; height: 7px; }"
             ),
         ) + _COMBO_POPUP.format(
-            fill=LIGHT_FIELD_FILL, ink=LIGHT_FIELD_INK, selected="#e8efe8", hover="#f2f5ef"
+            fill=LIGHT_FIELD_FILL, ink=LIGHT_FIELD_INK, selected="@selected", hover="@hover"
         )
     return (
         "QComboBox { background: rgba(255,255,255,130); border: 1px solid rgba(255,255,255,185);"
@@ -626,7 +632,7 @@ def _combo_style(light: bool = False) -> str:
         "QComboBox:hover { background: rgba(255,255,255,175); }"
         "QComboBox::drop-down { border: none; background: transparent; width: 22px; }"
     ) + _COMBO_POPUP.format(
-        fill="#ffffff", ink="#202124", selected="#e2edfb", hover="#f1f6fc"
+        fill="@sheet", ink="@ink", selected="@selected", hover="@hover"
     )
 
 
@@ -733,10 +739,14 @@ def save_window_preferences(project: Path, preferences: Preferences, *, settings
         })
 
     if settings is None:
-        save_preferences(target, preferences)
+        save_preferences(target, preferences, include_permission_mode=False)
         return
     previous = target.read_bytes() if target.exists() else None
-    save_preferences(target, preferences)
+    # 权限模式是用户级意图，归应用档案；项目里的 settings.yaml 受仓库控制，写进去
+    # 等于让仓库有机会携带（进而在别的机器上影响）用户的安全设置。读取侧早已忽略
+    # 它（见 load_window_preferences 的 allow_permission_mode=False），写入侧也一
+    # 并不写，否则文件和读取语义会各说各话。TUI 的保存路径本来就是这么做的。
+    save_preferences(target, preferences, include_permission_mode=False)
     try:
         if fields:
             _store_preferences(settings, preferences, fields=fields)
@@ -953,6 +963,7 @@ def _apply_stored_preferences(preferences: Preferences, settings, provider_count
              "automation_tools_version": settings.value(_preference_key("automation_tools_version"), 0),
              "document_tools_version": settings.value(_preference_key("document_tools_version"), 0),
              "reliability_tools_version": settings.value(_preference_key("reliability_tools_version"), 0),
+             "ui_tools_version": settings.value(_preference_key("ui_tools_version"), 0),
              name: normalised}, provider_count, fallback=base)
         values[name] = getattr(candidate, name)
     from .runtime_policy import AUTO_EXPAND_ARTIFACTS, MAX_AGENT_ITERATIONS

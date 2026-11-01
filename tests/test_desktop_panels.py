@@ -74,13 +74,15 @@ def test_context_ring_sits_next_to_the_model_selector(window):
 def test_context_ring_centres_on_the_model_name(window):
     """圆心要和模型名「中心对中心」。
 
-    模型名由 ``GlassSelector`` 用 ``AlignVCenter`` 绘制，Qt 居中用的是
-    ascent+descent 的行盒；圆环若跟着行盒居中，看上去就比文字高一线
-    （截图反馈过两轮）。正确的目标是**字形外接矩形**的中心——含 g/p 这类
-    下伸部——所以圆环要跟着这个中心走，换模型名也要跟着重算。
+    模型名由 ``GlassSelector`` 经 ``draw_text_centred`` 绘制：它先把字形按视觉
+    中心对齐（Qt 的 ``AlignVCenter`` 居中的是 ascent+descent 行盒，比字形中心
+    低一线，所以整体上移了 ``visual_centre_shift``）。圆环要跟同一条中线走，
+    换模型名也要跟着重算。
     """
     from PySide6.QtCore import QPoint
     from PySide6.QtGui import QFontMetricsF
+
+    from codepulse import desktop_typography as typography
 
     ring, menu = window.context_ring, window.provider_menu
     assert ring.property("composerCompact")
@@ -92,7 +94,8 @@ def test_context_ring_centres_on_the_model_name(window):
         top = menu.mapTo(window, QPoint(0, 0)).y()
         baseline = top + menu.height() / 2 + (metrics.ascent() - metrics.descent()) / 2
         glyphs = metrics.tightBoundingRect(menu.text())
-        return baseline + (glyphs.top() + glyphs.bottom()) / 2
+        return (baseline + (glyphs.top() + glyphs.bottom()) / 2
+                - typography.visual_centre_shift(menu.font()))
 
     def ring_centre():
         drawn, _stroke = ring._ring_geometry()   # 真正被画出来的那个圆

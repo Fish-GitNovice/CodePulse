@@ -47,7 +47,7 @@ from . import desktop_theme as theme
 from .desktop_appearance import AppearanceCoordinator, merge_appearance
 from . import desktop_typography as typography
 from . import desktop_ui as ui
-from .desktop_typography import FONT_FAMILY, FONT_STACK, load_user_fonts, text_font
+from .desktop_typography import FONT_FAMILY, FONT_STACK, load_user_fonts, set_ui_height, text_font
 from .desktop_wallpaper import bounded_number, compose_background
 from .desktop_tooltip import configure_tooltips
 from .desktop_popup import PopupToggle, popup_open
@@ -175,9 +175,20 @@ TEAM_POLL_SECONDS = 0.5
 # 停止队员是一次取消操作，不该让界面等太久。
 TEAM_STOP_TIMEOUT = 15.0
 # Share a centered reading lane, with breathing room in windowed layouts.
-COMPOSER_WIDTH = 900
-COMPOSER_STAGE_RATIO = .72
-COMPOSER_MIN_WIDTH = 420
+# 卡片宽度**封顶**在 COMPOSER_WIDTH，车道再宽也不继续变宽，只增加两侧留白。
+# 780 是按用户给的录屏量出来的：录屏里窗口 1427 逻辑像素、右侧面板 360、
+# 聊天列 1068 时，卡片外框正好占 1176 物理像素（÷1.5 = 784 逻辑像素）。
+COMPOSER_WIDTH = 780
+# 输入卡与车道边缘的固定间距。挤压时的行为是"先吃留白、后收宽度"：车道变窄
+# 时卡片宽度不变，两侧留白同步收缩，收到这个值以后才开始收卡片宽度。
+# 录屏里挤压到极限时左留白 38 物理像素（÷1.5 ≈ 25 逻辑像素），与左面板保持
+# 的就是这段距离；卡片随后一直贴着这条线上继续变窄。
+COMPOSER_COMPACT_SIDE_MARGIN = 25
+# 输入卡右缘与滚动条槽位之间的最小净空。滚动条默认 10px，卡片右侧 25px 留白仍然
+# 盖在槽位之外；但用户把滚动条调到 32px 时，卡片右缘会伸进抓取区 7px——看起来
+# 就是"卡片右缘越过了消息列的右缘"。留白因此按 `净空 + 滚动条宽度` 一起算：
+# 挤压到极限时先是留白变宽（卡片变窄），而不是让卡片压到滚动条上。
+COMPOSER_SCROLLBAR_CLEARANCE = 14
 # 空会话的输入卡不再贴底：卡面中心放在舞台高度的这个比例处，
 # 与参考界面里"问候语 + 输入框"位于窗口中部的构图一致。
 EMPTY_COMPOSER_CENTER_RATIO = .55
@@ -409,7 +420,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         right.setSpacing(0)
         shell.addWidget(self.right_column, 1)
         self.topbar = TopBar(self)
-        self.topbar.setFixedHeight(WORKSPACE_HEADER_HEIGHT)
+        set_ui_height(self.topbar, WORKSPACE_HEADER_HEIGHT)
         right.addWidget(self.topbar)
         self._apply_pulse_speed()
         top = QHBoxLayout(self.topbar)
@@ -689,7 +700,6 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.workspace_splitter.addWidget(self.file_workspace)
         self.workspace_splitter.setStretchFactor(0, 1)
         self.workspace_splitter.setStretchFactor(1, 0)
-        self.workspace_splitter.splitterMoved.connect(lambda *_: self._schedule_compose_relayout())
         self.file_workspace.sync_visibility()
         self.rail_files = self.file_workspace.toggle_button
         self.rail_files.setChecked(self.file_workspace.toggle_button.isChecked())
@@ -991,51 +1001,66 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self.welcome.layout().invalidate()
 
     def _layout_stage(self):
-        workspace = getattr(self, "file_workspace", None)
         resize = getattr(self, 'navigation_resize', None)
         # Navigation width and visibility belong to explicit user gestures and
         # the toolbar toggle. Responsive layout must never fold or resize it.
         # 拿导航对象供本方法末尾的 fit_projects() 使用。
         navigation = getattr(self, "sidebar_navigation", None)
-        # 输入框随聊天区域缩放，两侧保留相等留白。
-        # 在原有 80% 比例与 1000px 上限上统一缩短 10%，
-        # 保留两侧相等的留白，避免最大化时输入框横跨整个页面。
-        # 窄列仍优先保证工具栏。
+        # 输入卡横向落位。右侧面板是 `workspace_splitter` 的第二个 pane，
+        # 打开/拖动分隔条都会让聊天列（`stage`）变窄。这里的规则是
+        # **先在可见聊天列里吃满，再封顶居中**：两侧固定留 gutter，卡片随车道
+        # 一起变窄；车道足够宽时卡片封顶 COMPOSER_WIDTH，多出来的宽度平分到
+        # 两侧。曾经的"按无面板车道钉住左边缘"和"宽度按 72% 比例缩放"都试过，
+        # 前者会把卡片顶到面板边上，后者让左留白永远缩不下来——用户给录屏否掉了。
+        lane = max(1, self.stage.width())
         scrollbar_width = self.transcript.verticalScrollBar().sizeHint().width()
-        scroll_space = scrollbar_width+self.transcript.SCROLL_GAP
-        # 两侧留出相同空隙，右侧空隙还需容纳对话滚动条。
-        max_width = max(1, self.stage.width()-2*(8+scroll_space))
-        width = min(COMPOSER_WIDTH, max_width,
-                    max(COMPOSER_MIN_WIDTH, round(self.stage.width()*COMPOSER_STAGE_RATIO)))
-        if (self.navigation_sidebar.isVisible()
-                and workspace is not None and workspace.isVisible()):
-            # 三栏时放宽聊天列，同时保留滚动条需要的留白。
-            width = min(max_width, round((self.stage.width()+width)/2))
+        # 输入卡横向：**先吃满车道，再封顶居中**。
+        # 车道变窄时不立刻缩卡片——卡片保持原宽，两侧留白一起被吃掉，留白收到
+        # gutter 才开始收宽度。用户给的录屏就是这个手感：拖动右侧分隔条时卡片
+        # 先整体向左滑（左留白 143→31），撞到 25 之后才一格一格变窄。
+        # 以前是 `width = max(MIN, lane*0.72)`，宽度和车道按比例同步缩，
+        # 留白永远同比例变化，永远也滑不到左面板跟前，用户反复截图报"太偏右"。
+        # 两侧留白固定取 COMPOSER_COMPACT_SIDE_MARGIN，但滚动条比留白还宽时
+        # （用户把滚动条调到 32px）卡片右缘会伸进滚动条的抓取槽：卡片右缘于是
+        # 越过了消息列的右缘，看起来"输入卡比正文宽出一截"。这里把留白抬到
+        # `净空 + 滚动条宽度`，两侧同步抬，卡片仍然严格居中，右侧始终留出
+        # COMPOSER_SCROLLBAR_CLEARANCE。滚动条 10px 时 `净空 + 槽宽` 仍小于 25，
+        # 默认外观一点不变。
+        gutter = max(COMPOSER_COMPACT_SIDE_MARGIN, COMPOSER_SCROLLBAR_CLEARANCE + scrollbar_width)
+        width = min(COMPOSER_WIDTH, max(1, lane-round(2*gutter)))
         self.plan_badge.setVisible(self.plan_mode)
         visible_controls = [self.toolbar.itemAt(index).widget() for index in range(self.toolbar.count())]
         visible_controls = [widget for widget in visible_controls if widget is not None and not widget.isHidden()]
-        # Keep the model beside Send at every pane width. Shrink the labels
-        # instead of moving the model/ring into a different row when split.
+        # Keep one row. Switch both selectors to icons before their labels
+        # become fragments; measure expanded hints so resizing cannot oscillate.
         margins = self.composer.layout().contentsMargins()
         reserved = margins.left() + margins.right() + 6 + (len(visible_controls)-1)*self.toolbar.spacing()
         reserved += sum(min(widget.maximumWidth(), max(widget.minimumWidth(), widget.sizeHint().width()))
                         for widget in visible_controls if widget not in (self.provider_menu, self.permission_menu))
         available = max(0, width-reserved)
-        permission_width = max(36, min(self.permission_menu.sizeHint().width(), available-85))
-        self.permission_menu.setMaximumWidth(permission_width)
-        self.provider_menu.setMaximumWidth(max(52, min(320, available-permission_width)))
+        permission_hint = self.permission_menu.expanded_size_hint().width()
+        model_hint = self.provider_menu.expanded_size_hint().width()
+        compact = available < permission_hint + min(typography.ui_px(160), model_hint)
+        if compact != self.provider_menu.compact:
+            self.context_ring.update()
+        self.permission_menu.set_compact(compact)
+        self.provider_menu.set_compact(compact)
+        if compact:
+            self.permission_menu.setMaximumWidth(self.permission_menu.sizeHint().width())
+            self.provider_menu.setMaximumWidth(self.provider_menu.sizeHint().width())
+        else:
+            permission_width = min(permission_hint, available-85)
+            self.permission_menu.setMaximumWidth(permission_width)
+            self.provider_menu.setMaximumWidth(min(320, available-permission_width))
         # 读 sizeHint 前先作废三层缓存：附件条显隐/输入框增矮发生在任何路径上
         # （含定时器回调）都可能带着陈旧缓存进来，不失效就会把旧几何钉死。
         self._invalidate_compose_chain()
         height = self.compose_layout.sizeHint().height()
-        # 输入卡片**严格水平居中**：左右两侧空白宽度必须相等。
-        # 曾经的写法是按主区域宽度的固定比例取 x（`round(width*.16)`），那是照着
-        # 745px 宽的参考窗口调的——宽度一变，左右间隙就不再相等（1440 偏左 14px、
-        # 1100 偏右 28px），用户直接截图报过。这里改成用剩余空间除以二，
-        # 与窗口宽度、窄屏回退、内容动态变化都无关。
-        # 横向只需对最终卡片宽度之外的剩余空间二分，不能额外扣滚动条槽位，
-        # 否则会偏左。
-        x = max(0, round((self.stage.width()-width)/2))
+        # 横向只对最终卡片宽度之外的剩余空间二分：左右留白必须相等。
+        # 曾经按主区域宽度的固定比例取 x（`round(width*.16)`），那是照着 745px
+        # 宽的参考窗口调的，宽度一变左右就不等了（1440 偏左 14px、1100 偏右
+        # 28px），用户直接截图报过。也不能额外扣滚动条槽位，否则会偏左。
+        x = max(0, round((lane-width)/2))
         bottom_margin = 12
         empty = not self.showing_chat
         if empty:
@@ -1068,9 +1093,15 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         transcript_width = max(1, self.stage.width())
         previous = self.transcript.geometry()
         # Finish the fade at the input area's upper edge, without an empty gap.
-        self.transcript.setGeometry(0, 0, transcript_width, max(1, y))
-        self.transcript.set_reading_inset(
-            x, transcript_width - x - width - scrollbar_width)
+        # Both calls synchronously resize the viewport. Publish their final
+        # reading width together; reflowing at the intermediate width doubles
+        # the main-thread work on every divider movement.
+        geometry = (0, 0, transcript_width, max(1, y))
+        inset = (max(0, x), max(0, transcript_width - x - width - scrollbar_width))
+        if previous.getRect() != geometry or self.transcript._reading_inset != inset:
+            with self.transcript.relayout_batch(changed=()):
+                self.transcript.setGeometry(*geometry)
+                self.transcript.set_reading_inset(*inset)
         if self.transcript.geometry() != previous:
             # 阅读栏薄纱由舞台画，尺寸一变就得跟着重画一次。
             self.stage.update()
@@ -1127,7 +1158,6 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             return
         if not self.isVisible() or self.isMinimized():
             return
-        self.update()
         if self.busy and not self._last_error:
             activity = self.transcript.activity()
             if activity is not None:
@@ -1215,7 +1245,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
         旧的流光与星点不再绘制。它们不承载任何状态，却在空闲时以 ~6fps
         驱动整窗重绘；新语言用排版、留白和一条朱砂强调线建立气质，不靠背景
-        装饰。`_light_timer` 仍然保留，用来在生成时推进顶栏的呼吸线。
+        装饰。进度计时只更新活动控件；顶栏状态线有自己的局部动效。
         """
         with QPainter(self) as painter:
             # Straight screen edges must cover the last physical pixel at
@@ -2267,7 +2297,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         theme.style_widget(
             input_box,
             "QPlainTextEdit { background: transparent; border: none; color: @ink;"
-            " selection-background-color: @accent_soft; selection-color: @ink;"
+            " selection-background-color: @selected; selection-color: @ink;"
             f" font-family: {typography.font_css(family)};"
             f" font-weight: {typography.font_weight(family)}; font-size: {font_size}px; }}")
 
@@ -3967,6 +3997,34 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _render_conversation(self):
         return self.conversation_view._render_conversation()
 
+    def _restore_sidebar_state(self):
+        """启动时按上次记录恢复左栏开合；没有记录就默认展开。
+
+        写入方只有用户手势（工具栏按钮 / Ctrl+\\ / 视图菜单 / 拖拽收起），
+        所以这里读的键必须与它们写的是同一个，否则重启后的状态会和用户
+        最后一次操作对不上。
+        """
+        collapsed = self._settings.value("navigation/collapsed", False, type=bool)
+        self.navigation_sidebar.setVisible(not collapsed)
+        resize = getattr(self, 'navigation_resize', None)
+        if resize is not None:
+            resize.sync_geometry()
+        self._sync_sidebar_toggle()
+        # 窗口条（菜单栏）晚于本方法装配，等它建好再对一次菜单勾选态。
+        QTimer.singleShot(0, self, self._sync_sidebar_toggle)
+
+    def _sync_sidebar_toggle(self):
+        """把工具栏按钮的勾选态对齐到左栏真实状态。
+
+        按钮是 checkable 的：按下 = 已收起。以前只靠 `ReferenceChrome`
+        每 500 毫秒轮询纠正，启动后或从设置页返回时会有一段时间图标与实际
+        状态相反——用户照着图标点，得到的是相反的效果。
+        """
+        toggle = getattr(self, 'side_toggle', None)
+        if toggle is not None:
+            with QSignalBlocker(toggle):
+                toggle.setChecked(self.navigation_sidebar.isHidden())
+
     def _toggle_sidebar(self):
         resize = getattr(self, 'navigation_resize', None)
         if resize is not None:
@@ -3983,6 +4041,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self.file_workspace.set_open(False)
         self.navigation_sidebar.setVisible(opening)
         self._settings.setValue("navigation/collapsed", self.navigation_sidebar.isHidden())
+        # 立刻落盘：`QSettings` 默认要等事件循环空闲才写，被强杀或崩溃时
+        # 这次手势就丢了，下次启动读到的是上一版状态。
+        self._settings.sync()
+        self._sync_sidebar_toggle()
         if resize is not None:
             resize.sync_geometry()
         QTimer.singleShot(0, self, self._layout_stage)
@@ -4006,7 +4068,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             settings.reject()
         self.main_stack.setCurrentWidget(self.chat_panel)
         self.file_workspace.sync_visibility()
-        self.side_toggle.setChecked(False)
+        self._sync_sidebar_toggle()
         QTimer.singleShot(0, self, self._layout_stage)
         QTimer.singleShot(0, self.input, self.input.setFocus)
 

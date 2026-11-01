@@ -9,7 +9,10 @@ def test_trace_only_contains_whitelisted_metadata(tmp_path):
     request = Request(messages=[Message('user', secret)], system=System(secret, secret), reminder=secret,
                       tools=[{'name': 'read', 'input_schema': {'type': 'object'}}])
     trace = TurnTrace(tmp_path, turn_id='turn-a', provider='test', model='model-a',
-                      context={'mcp_connections': {'weather': 'connected', 'fetch': secret}})
+                      context={'mcp_connections': {'weather': 'connected', 'fetch': secret},
+                               'ui_workflow': {'active': True, 'game': False, 'visual_channel': 'review_ui',
+                                               'screenshots': 2, 'pending_screenshots': 1,
+                                               'goal': secret, 'path': secret}})
     record = trace.begin(request, 1)
     record_transport(request, {'max_output_tokens': 4096, 'reasoning': {'effort': 'high', 'secret': secret},
                                'api_key': secret, 'input': secret, 'extra_headers': {'Authorization': secret}}, 'openai')
@@ -20,6 +23,8 @@ def test_trace_only_contains_whitelisted_metadata(tmp_path):
     records = [json.loads(line) for line in raw.splitlines()]
     assert {r['turn_id'] for r in records} == {'turn-a'}
     assert records[0]['mcp_connections'] == {'weather': 'connected'}
+    assert records[0]['ui_workflow'] == {'active': True, 'game': False, 'visual_channel': 'review_ui',
+                                        'screenshots': 2, 'pending_screenshots': 1}
     assert records[1]['generation']['reasoning'] == {'effort': 'high'}
     assert records[2]['request_id'] == records[0]['request_id']
 
@@ -66,3 +71,22 @@ def test_analyzer_distinguishes_missing_usage_and_provider_cache_accounting():
     assert report['cache_hit_fraction'] == .8
     assert report['usage_unavailable'] == 1
     assert report['timings_ms']['model_response'] == {'samples': 2, 'p50': 20, 'p95': 30}
+
+
+def test_analyzer_exposes_missing_or_unused_visual_channels_and_keeps_turns_separate():
+    import runpy
+    from pathlib import Path
+    analyze = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts' / 'analyze_requests.py'))['analyze']
+    report = analyze([
+        {'event': 'request', 'turn_id': 'old', 'tools': [{'name': 'run'}]},
+        {'event': 'request', 'turn_id': 'unused', 'tools': [{'name': 'review_ui'}]},
+        {'event': 'request', 'turn_id': 'failed', 'tools': [{'name': 'review_ui'}]},
+        {'event': 'tool_result', 'turn_id': 'failed', 'tool_name': 'review_ui', 'code': 'timeout', 'is_error': True},
+        {'event': 'request', 'turn_id': 'new', 'tools': [{'name': 'read_image'}],
+         'ui_workflow': {'active': True, 'pending_screenshots': 1}},
+        {'event': 'tool_result', 'turn_id': 'new', 'tool_name': 'read_image', 'code': 'ok', 'is_error': False},
+        {'event': 'request', 'turn_id': 'new', 'tools': []},
+    ])['ui_workflows']
+    assert [item['visual_status'] for item in report] == ['unavailable', 'not_attempted', 'attempt_failed', 'tool_completed']
+    assert report[0]['active'] is None  # Older traces cannot prove task intent.
+    assert report[-1]['visual_channel'] == 'direct' and report[-1]['pending_screenshots'] == 1

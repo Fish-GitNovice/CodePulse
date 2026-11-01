@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+import time
 
 from ..config import ProviderConfig
 from ..reasoning import can_disable_thinking, reasoning_options
@@ -30,6 +31,35 @@ from .errors import (
 PROBE_PROMPT = "只回复 OK 两个字母，不要任何其他内容。"
 _PROBE_OUTPUT_TOKENS = 32
 DEFAULT_PROBE_TIMEOUT = 25.0
+
+
+def _status_of(exc: BaseException) -> int | None:
+    """取出 HTTP 状态码。
+
+    适配器抛的是自己的 :class:`LLMError`，状态码留在 ``__cause__`` 指向的 SDK
+    异常上；探到这里来取，就不用为了"给探测分个类"去改三个适配器。
+    """
+    for candidate in (exc, exc.__cause__):
+        status = getattr(candidate, "status_code", None)
+        if isinstance(status, int):
+            return status
+    return None
+
+
+def _describe(exc: LLMError) -> str:
+    """把 404 / 403 / 400 翻译成"接下来该改什么"。
+
+    这三种在探测里最常见，而适配器把它们统一成一句"API 错误"：用户看到
+    `Error code: 404` 只会去怀疑密钥，实际原因是地址多了一段 `/v1` 或模型名拼错。
+    """
+    status = _status_of(exc)
+    if status == 404:
+        return "接口地址或模型不存在（404）：请确认地址里的 /v1 是否多余、模型 ID 是否拼对"
+    if status == 403:
+        return "无权访问该模型（403）：密钥有效，但当前套餐不包含它"
+    if status == 400:
+        return f"请求被拒绝（400）：{exc}"
+    return str(exc)
 
 
 async def _probe_async(cfg: ProviderConfig, timeout: float) -> None:
@@ -57,6 +87,7 @@ def probe_provider(
     known_switch = bool(reasoning_options(cfg)) or cfg.protocol == 'anthropic'
     probe_cfg = replace(cfg, thinking=False if known_switch and can_disable_thinking(cfg) else None,
                         max_output_tokens=_PROBE_OUTPUT_TOKENS)
+    started = time.perf_counter()
     try:
         asyncio.run(_probe_async(probe_cfg, timeout))
     except AuthenticationError as exc:
@@ -72,10 +103,12 @@ def probe_provider(
     except TimeoutError:
         return False, f"超过 {timeout:.0f} 秒没有响应，请检查接口地址"
     except LLMError as exc:
-        return False, str(exc)
+        return False, _describe(exc)
     except Exception as exc:  # 兜底：SDK 之外的意外也要变成一句人话
         return False, f"{type(exc).__name__}: {exc}"
-    return True, "连接正常，模型已成功响应"
+    # 延迟一起报出来：同一个模型换两条线路时，"能用"之外最有用的信息就是快慢。
+    elapsed = int((time.perf_counter() - started) * 1000)
+    return True, f"连接正常，模型已成功响应 · {elapsed} ms"
 
 
 __all__ = ["DEFAULT_PROBE_TIMEOUT", "PROBE_PROMPT", "probe_provider"]

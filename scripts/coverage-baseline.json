@@ -1,0 +1,13 @@
+{
+  "_comment": "只许不下降：core 组用例对 agent/ tool/ permission/ compact/ 的覆盖率。",
+  "group": "core",
+  "target": [
+    "src/codepulse/agent",
+    "src/codepulse/tool",
+    "src/codepulse/permission",
+    "src/codepulse/compact"
+  ],
+  "modules": 123,
+  "percent": 89.5,
+  "tolerance": 0.05
+}

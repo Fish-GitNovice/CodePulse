@@ -92,15 +92,28 @@ def test_all_categories_use_one_surface_and_only_page_titles_are_bold(window, mo
             if (not isinstance(widget, (QLabel, QPushButton)) or not widget.isVisible()
                     or widget.property('settingsFontSample')):
                 continue
-            expected = 700 if widget.property('settingsPageHeading') else 400
-            assert widget.font().weight() == expected, (widget.objectName(), widget.font().weight())
-            assert widget.font().families()[0] == FONT_FAMILY
+            # 字重只有三档：正文 400、卡片/字段标题 Medium、页面标题 700。
+            # 标题按 Medium 声明，但 Windows 上的 Noto Sans SC 把 Medium 面登记成
+            # 独立字面（weight 仍是 400），所以"是 Medium"要看字面名，不能只看数字。
+            medium = {'providerCardTitle', 'settingsFieldLabel', 'settingsSectionLabel',
+                      'mediaEngineTitle', 'mediaEngineSectionTitle'}
+            font = widget.font()
+            if widget.property('settingsPageHeading'):
+                assert font.weight() == 700, (widget.objectName(), font.weight())
+            elif widget.objectName() in medium:
+                assert font.weight() == 500 or font.styleName() == 'Medium', (
+                    widget.objectName(), font.weight(), font.styleName())
+            else:
+                assert font.weight() == 400, (widget.objectName(), font.weight())
+            assert font.families()[0] == FONT_FAMILY
         image = page.grab().toImage()
         assert image.pixelColor(image.width()-round(24*image.devicePixelRatio()), 5) == theme.token_color('canvas')
         if index == 1:
             models = window._settings_builder._models_page
-            assert not models._overview.isVisible()
-            assert models._editor.panel.isVisible()
+            # 「添加模型」是页面内联面板：表单挂在设置页里，页面本体仍在。
+            assert models._overview.isVisible()
+            assert models._editor_dialog is not None
+            assert models._editor_dialog.isAncestorOf(models._editor.panel)
             assert models._editor._catalog_hint.isHidden()
             assert models._editor._status.isHidden()
             assert not page.findChildren(QWidget, 'providerModelsEmpty')
@@ -262,7 +275,7 @@ def test_checkbox_indicator_is_drawn_explicitly():
     assert "QCheckBox::indicator" in style, "必须显式声明指示器，否则 Qt 不画方框"
     assert "width: 15px" in style and "height: 15px" in style
     from codepulse.desktop_settings_style import adapt_sheet, palette
-    assert palette()["accent"] in adapt_sheet(style, palette())
+    assert palette()["checked"] in adapt_sheet(style, palette())
     assert "field-check.svg" in style, "勾选态应当用白色对勾图"
     assert "background: #ffffff" in style, "未勾选态应当是白底方框"
 

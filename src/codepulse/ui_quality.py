@@ -12,6 +12,12 @@ _UI_SUFFIXES = {'.html', '.htm', '.jsx', '.tsx', '.vue', '.svelte'}
 RECEIPT_PREFIX = 'CODEPULSE_UI_TEST='
 
 
+def screenshot_paths(viewport):
+    """Include all captures; retain compatibility with older single-shot receipts."""
+    return list(dict.fromkeys([viewport['screenshot'],
+                              *(item['path'] for item in viewport.get('screenshots', []))]))
+
+
 def ui_test_evidence(record, resolve):
     """Accept an executed test receipt, never file_contains/function names."""
     from .automation.browser import http_url
@@ -56,15 +62,29 @@ def ui_test_evidence(record, resolve):
                 interactions.add(check['name'])
         if kinds != {'interaction', 'layout'}:
             raise ValueError('每个视口必须同时验证交互和布局')
-        screenshot = resolve(viewport['screenshot'])
-        if not screenshot.is_file() or screenshot.stat().st_size > 32_000_000:
-            raise ValueError('测试截图缺失或超过 32 MB')
-        with Image.open(screenshot) as image:
-            if image.width < width or image.height < height:
-                raise ValueError('截图尺寸小于声明的测试视口')
-            image.verify()
+        captures = viewport.get('screenshots', [])
+        if (not isinstance(captures, list) or len(captures) > 24 or any(
+                not isinstance(item, dict) or item.get('kind') not in {'initial', 'full_page', 'region', 'state'}
+                or not isinstance(item.get('path'), str) or not item['path']
+                or not isinstance(item.get('name'), str) or not item['name'].strip()
+                for item in captures)):
+            raise ValueError('截图清单需要包含有效的名称、类型与实际路径（最多 24 张）')
+        normalized = []
+        for value in screenshot_paths(viewport):
+            screenshot = resolve(value)
+            if not screenshot.is_file() or screenshot.stat().st_size > 32_000_000:
+                raise ValueError('测试截图缺失或超过 32 MB')
+            with Image.open(screenshot) as image:
+                if value == viewport['screenshot'] and (image.width < width or image.height < height):
+                    raise ValueError('截图尺寸小于声明的测试视口')
+                if image.width * image.height > 40_000_000:
+                    raise ValueError('测试截图超过 4000 万像素，请分区域截图')
+                image.verify()
+        for item in captures:
+            normalized.append({**item, 'path': str(resolve(item['path']))})
         widths.append(width)
-        evidence.append({'width': width, 'height': height, 'screenshot': str(screenshot), 'checks': checks})
+        evidence.append({'width': width, 'height': height, 'screenshot': str(resolve(viewport['screenshot'])),
+                         'screenshots': normalized, 'checks': checks})
     if min(widths) > 480 or max(widths) < 900 or len(interactions) < 2:
         raise ValueError('至少需要桌面(>=900px)、窄屏(<=480px)和两个不同关键交互断言')
     return {'url': url, 'viewports': evidence,
@@ -74,9 +94,13 @@ def ui_test_evidence(record, resolve):
 def workflow_reminder(game=False):
     return ('【交互成品制作与验收】\n'
             '先确定适合任务的视觉方向与核心使用路径，直接实现，不把可逆设计选择变成问卷。'
-            '复用项目已有组件、素材与测试环境；简洁不等于只交演示骨架。\n'
+            '复用项目已有组件、素材与测试环境；简洁不等于只交演示骨架。'
+            '网站制作按需加载 frontend Skill，落实构图、字体层级、色彩和内容密度，不把所有主题套成同一种卡片模板。\n'
             '实现后在真实浏览器操作关键路径，检查正常、失败和重开/恢复流程；'
-            '至少检查桌面与窄屏的布局、内容裁切和操作可达性。截图后用 read_image 查看实际画面，'
+            '至少检查桌面与窄屏的布局、内容裁切和操作可达性。分别查看首屏、整页、关键区域和交互状态，不能只看最后的弹窗。'
+            '本轮有 read_image 时直接看图；主模型不能看图但提供 review_ui 时，用它调用已配置的视觉模型审查截图。'
+            '用户提供参考图时，用 reference_path 同时对照相近视口和区域，优先落实最多三项可见差距；不凭链接猜测风格。'
+            '没有视觉通道时明确缺项，不向同样不能看图的子 Agent 反复委派。'
             '修复发现的问题后重新验证。页面能打开、函数存在、像素变化都不能代替体验验收。\n'
             + ('游戏使用时间差更新运动/冷却/难度，处理窗口失焦与触控；检查移动、射击命中反馈、'
                '敌我辨识、难度节奏和重开。按正常玩法测试，不能改血量、跳关来宣称真实战斗通过；'
@@ -85,10 +109,11 @@ def workflow_reminder(game=False):
             '已有开发服务先探活复用，不要反复换端口/命令写法启动。连续失败先读日志定位原因。'
             '展示用 open_preview，独立自动化测试不能替代右侧展示。\n'
             '可用本应用 Python 执行 python -m codepulse.ui_test URL --plan plan.json --output 截图目录；'
-            '计划为 {"steps":[{"action":"click","selector":"#start"},'
-            '{"action":"expect","selector":"#game","attribute":"data-state","value":"playing",'
-            '"name":"开始后进入游戏"},第二次操作及断言],"mobile_steps":[窄屏实际操作及断言]}。'
-            '支持 click、fill(value)、press(key,duration_ms) 和 expect(text 或 attribute/value 或只读 expression)；'
+            '计划为 {"steps":[{"action":"click","selector":"#openDetails"},'
+            '{"action":"expect","selector":"#details","attribute":"data-state","value":"visible",'
+            '"name":"打开后显示详情"},第二次操作及断言],"mobile_steps":[窄屏实际操作及断言]}。'
+            '支持 click、fill(value)、press(key,duration_ms)、screenshot(name,selector 可选) 和 expect(text 或 attribute/value 或只读 expression)；'
+            '顶层 screenshot_selectors 可列出星图、图鉴等实际区域选择器；脚本自动保存操作前首屏与整页，操作中可保存详情状态。'
             '每个视口至少两个操作后的状态断言，自动检查控制台错误、画布裁切并保存截图。'
             '选择器和预期取自实际实现，不能照抄示例猜测。其他项目环境可读取此入口源码或自行编写同等测试。'
             '也可用 run 执行已有的真实浏览器断言；每个视口记录实际执行的 interaction 和 layout 检查。'
@@ -112,10 +137,36 @@ class UIQuality:
         self.revision = 0
         self.tested_revision = -1
         self.screenshots = set()
+        self.screenshot_stamps = {}
         self.viewed = {}
+        self.visual_issues = {}
         self.tool_positions = {}
         self.sources = {}
         self.recovery_requested = False
+        self.visual_tools = None
+        self.visual_failures = {}
+
+    def set_visual_tools(self, exposed):
+        """Bind to the filtered request, never to the unfiltered registry."""
+        self.visual_tools = set(exposed) & {'read_image', 'review_ui'}
+
+    def visual_status(self):
+        tools = self.visual_tools
+        channel = ('unknown' if tools is None else 'direct' if 'read_image' in tools
+                   else 'review_ui' if 'review_ui' in tools else 'unavailable')
+        test_position = getattr(self, '_test_position', self.position)
+        pending = sorted(path for path in self.screenshots if self.viewed.get(path, -1) <= test_position)
+        failures = [dict(tool=name, **failure) for name, failure in sorted(self.visual_failures.items())
+                    if tools is None or name in tools]
+        return {'channel': channel, 'available_tools': sorted(tools or ()),
+                'total': len(self.screenshots), 'pending_count': len(pending),
+                'pending_screenshots': pending[:6], 'failures': failures}
+
+    def can_recover(self):
+        """Do not spend another model request on an unavailable visual channel."""
+        missing = self.assessment()['missing']
+        return bool(missing) and not (self.visual_tools == set() and len(missing) == 1
+                                      and missing[0].startswith('查看本次测试'))
 
     def request(self, text):
         if _TARGET.search(text) and _ACTION.search(text):
@@ -148,6 +199,21 @@ class UIQuality:
         # Shell scripts and failed commands can still modify files. Keep old
         # test evidence stale even when the model bypasses write/edit tools.
         self._refresh_sources()
+        if call.tool_name in {'read_image', 'review_ui'}:
+            if result.is_error:
+                # Keep fixed, actionable codes, not arbitrary provider output.
+                hints = {
+                    'vision_review_not_configured': '核对视觉模型配置；有多个候选时按返回名称指定 model',
+                    'vision_review_incomplete': '审查回复不完整或格式无效，本张截图仍待审查',
+                    'vision_review_unavailable': '视觉模型未能识图，核对该端点的真实图片输入能力',
+                    'stale_screenshot': '截图已改变，重新测试并审查最新图片',
+                    'size_limit': '图片超过输入限制，改用关键区域截图',
+                }
+                code = result.code if result.code in hints else 'tool_failed'
+                self.visual_failures[call.tool_name] = {
+                    'code': code, 'next_step': hints.get(code, '依据工具错误修复后重试，未完成前保留待验收状态')}
+            elif result.image is not None or (result.verification or {}).get('scope') == 'ui_visual_review':
+                self.visual_failures.pop(call.tool_name, None)
         if result.is_error:
             return
         args, name = call.arguments, call.tool_name
@@ -161,7 +227,6 @@ class UIQuality:
                           r'<canvas\b|addEventListener|onClick|useState|<script\b', content, re.I))
             if new_ui:
                 self.active = True
-                self.game |= bool(re.search(r'<canvas\b|requestAnimationFrame', content))
             if self.active and Path(path).suffix.lower() in _UI_SUFFIXES | {'.js', '.ts', '.css', '.scss'}:
                 self.changed = True
                 self.revision = self.position
@@ -171,6 +236,11 @@ class UIQuality:
             self.changed = True
         if name == 'read_image' and result.image is not None and path:
             self.viewed[self._path(path)] = self.position
+        if name == 'review_ui' and path and result.verification:
+            evidence = result.verification
+            if evidence.get('scope') == 'ui_visual_review' and evidence.get('path') == self._path(path):
+                self.viewed[self._path(path)] = self.position
+                self.visual_issues[self._path(path)] = evidence.get('blocking_issues', [])
         if name != 'verify_task':
             return
         try:
@@ -180,7 +250,10 @@ class UIQuality:
                 source = self.tool_positions.get(evidence.get('tool_id'), -1)
                 if check.get('kind') == 'ui' and check.get('passed') and source >= self.revision and source > 0:
                     self.tested_revision = self.revision
-                    self.screenshots = {self._path(v['screenshot']) for v in evidence['viewports']}
+                    captures = {self._path(p) for v in evidence['viewports'] for p in screenshot_paths(v)}
+                    if source != getattr(self, '_test_position', -1) or captures != self.screenshots:
+                        self.screenshot_stamps = {path: self._stamp(path) for path in captures}
+                    self.screenshots = captures
                     self._test_position = source
         except (ValueError, TypeError, KeyError, AttributeError):
             return
@@ -191,15 +264,45 @@ class UIQuality:
         if self.active and self.changed:
             if self.tested_revision != self.revision:
                 missing.append('桌面与窄屏的真实交互和布局测试')
+            elif any(self._stamp(path) is None or self._stamp(path) != self.screenshot_stamps.get(path)
+                     for path in self.screenshots):
+                missing.append('本次测试截图已改变或缺失，需要重新运行测试并查看最新截图')
             elif not self.screenshots or any(self.viewed.get(path, -1) <= self._test_position for path in self.screenshots):
-                missing.append('查看本次测试生成的截图并检查视觉效果')
+                missing.append('查看本次测试生成的截图并检查视觉效果'
+                               + ('（本轮未提供 read_image 或 review_ui）' if self.visual_tools == set() else ''))
+            elif any(self.visual_issues.get(path) for path in self.screenshots):
+                missing.append('修复视觉审查指出的遮挡、裁切或无法阅读等严重问题并重新验收')
         return {'status': 'partial' if missing else 'checked' if self.active and self.changed else 'not_required',
                 'active': self.active, 'game': self.game,
                 'missing': missing,
+                'visual_review': self.visual_status(),
                 'scope': '记录运行断言和截图输入，不自动判定美观、手感或所有业务需求'}
 
     def reminder(self):
         if not self.active:
             return ''
-        pending = self.assessment()['missing']
-        return workflow_reminder(self.game) + ('\n当前尚缺：' + '；'.join(pending) if pending else '')
+        assessment = self.assessment()
+        pending, visual = assessment['missing'], assessment['visual_review']
+        details = []
+        if visual['channel'] == 'unavailable':
+            details.append('本轮未提供 read_image 或 review_ui；继续完成可执行的功能检查，'
+                           '保留视觉未验收项，不反复委派给同样不能看图的子 Agent。')
+        elif visual['channel'] == 'review_ui':
+            details.append('本轮看图通道是 review_ui：主模型无需支持图片；先实际调用，不能未经尝试就说没有读图通道。')
+        elif visual['channel'] == 'direct':
+            details.append('本轮已提供 read_image，可直接检查实际截图。')
+        if visual['pending_count']:
+            details.append('待看截图 ' + str(visual['pending_count']) + ' 张，先处理：'
+                           + json.dumps(visual['pending_screenshots'][:3], ensure_ascii=False))
+        for failure in visual['failures']:
+            details.append(f"{failure['tool']} 上次失败：{failure['code']}；{failure['next_step']}。")
+        # Preserve concrete repair targets across compaction; merely repeating
+        # "fix severe issues" loses the location and the proposed correction.
+        blocking = [dict(path=path, **{key: str(issue.get(key, ''))[:240]
+                                     for key in ('region', 'problem', 'suggestion')})
+                    for path in sorted(self.screenshots) for issue in self.visual_issues.get(path, [])][:3]
+        if blocking:
+            details.append('当前截图的严重问题（审查意见，须结合实际实现核对）：'
+                           + json.dumps(blocking, ensure_ascii=False))
+        return (workflow_reminder(self.game) + ('\n当前尚缺：' + '；'.join(pending) if pending else '')
+                + ('\n' + '\n'.join(details) if details else ''))

@@ -109,12 +109,16 @@ class RevealScrollBar(QScrollBar):
     HANDLE_WIDTH = 5
     HANDLE_RIGHT_GAP = 2
     HORIZONTAL_HEIGHT = 10
+    MIN_HANDLE_LENGTH = 28
 
     REST_INK = "faint"
     HOVER_INK = "muted"
 
-    def __init__(self, parent=None, *, orientation=Qt.Orientation.Vertical):
+    def __init__(self, parent=None, *, orientation=Qt.Orientation.Vertical, thumb_length_scale=1.):
         super().__init__(orientation, parent)
+        self._thumb_length_scale = thumb_length_scale
+        self._thumb_base_style = ''
+        self._syncing_thumb = False
         self._overlay = False
         self._hovered = False
         self._handle_hovered = False
@@ -126,6 +130,59 @@ class RevealScrollBar(QScrollBar):
         self._fade.valueChanged.connect(self._on_fade)
         # 滚轮 / 拖动会让把手自己挪走，光标不动也得重算命中，否则色档停在旧位置。
         self.valueChanged.connect(self._sync_handle_hover_from_cursor)
+
+    def setStyleSheet(self, style):
+        self._thumb_base_style = style
+        self._syncing_thumb = True
+        try:
+            super().setStyleSheet(style)
+        finally:
+            self._syncing_thumb = False
+        self._sync_thumb_length()
+
+    def _sync_thumb_length(self):
+        if (getattr(self, '_syncing_thumb', False)
+                or getattr(self, '_thumb_length_scale', 1.) == 1.
+                or self.orientation() != Qt.Orientation.Vertical
+                or not getattr(self, '_thumb_base_style', '')):
+            return
+        option = QStyleOptionSlider()
+        self.initStyleOption(option)
+        groove = self.style().subControlRect(
+            QStyle.ComplexControl.CC_ScrollBar, option,
+            QStyle.SubControl.SC_ScrollBarGroove, self)
+        available = max(0, groove.height())
+        total = self.maximum() - self.minimum() + self.pageStep()
+        natural = available * self.pageStep() // total if total else available
+        natural = min(available, max(self.MIN_HANDLE_LENGTH, natural))
+        # A scrollable document still needs travel when it almost fits.
+        maximum = max(0, available - (self.maximum() > self.minimum()))
+        length = min(maximum, round(natural * self._thumb_length_scale))
+        # Let Qt own the enlarged slider's painting, hit regions and value
+        # mapping. pageStep/range remain the actual viewport/document sizes.
+        style = (self._thumb_base_style
+                 + f'QScrollBar::handle:vertical {{ min-height:{length}px; }}')
+        if self.styleSheet() == style:
+            return
+        self._syncing_thumb = True
+        try:
+            super().setStyleSheet(style)
+        finally:
+            self._syncing_thumb = False
+
+    def sliderChange(self, change):
+        super().sliderChange(change)
+        if change != QScrollBar.SliderChange.SliderValueChange:
+            self._sync_thumb_length()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_thumb_length()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.StyleChange:
+            self._sync_thumb_length()
 
     def sizeHint(self):
         hint = super().sizeHint()
@@ -266,8 +323,9 @@ def reveal_scrollbar_style(width: int, orientation=Qt.Orientation.Vertical, *, h
     radius = max(2, handle // 2)
     direction = 'vertical' if vertical else 'horizontal'
     size = f'width:{width}px; margin:8px 0;' if vertical else f'height:{width}px; margin:0 8px;'
-    thumb = (f'min-height:28px; min-width:0; margin:0 {right}px 0 {left}px;' if vertical else
-             f'min-width:28px; min-height:0; margin:{left}px 0 {right}px 0;')
+    minimum = RevealScrollBar.MIN_HANDLE_LENGTH
+    thumb = (f'min-height:{minimum}px; min-width:0; margin:0 {right}px 0 {left}px;' if vertical else
+             f'min-width:{minimum}px; min-height:0; margin:{left}px 0 {right}px 0;')
     return (
         f'QScrollBar:{direction} {{ background:transparent; {size} padding:0; border:0; }}'
         f'QScrollBar::handle:{direction} {{ background:transparent; border-radius:{radius}px; {thumb} border:0; }}'

@@ -113,7 +113,8 @@ class ContextManager:
         # 摘要请求（全应用最大的单请求）可路由到同连接的廉价模型；未配置时沿用主 provider。
         self.summary_provider = summary_provider or provider
         self.runtime = runtime
-        self.context_window = int(context_window or getattr(provider, "context_window", 200_000))
+        fallback_window = int(getattr(provider, "context_window", 200_000) or 200_000)
+        self.context_window = int(context_window) if context_window else fallback_window
         self.summary_window = (int(getattr(summary_provider, 'context_window', self.context_window))
                                if summary_provider is not None else self.context_window)
         self.last_error = ""

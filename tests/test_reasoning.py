@@ -9,7 +9,7 @@ from codepulse.config import ProviderConfig
 from codepulse.conversation import Conversation
 from codepulse.llm import ThinkingBlock, ThinkingComplete, ThinkingDelta, ToolCallComplete, ToolUseBlock, new_provider
 from codepulse.preferences import Preferences, load_preferences, save_preferences
-from codepulse.reasoning import effective_reasoning_level, reasoning_options, with_reasoning_level
+from codepulse.reasoning import effective_reasoning_level, reasoning_label, reasoning_options, with_reasoning_level
 from test_provider_tools import FakeResponses, FakeStream
 
 
@@ -82,6 +82,31 @@ def test_default_and_unsupported_models_preserve_existing_reasoning_configuratio
     unknown = ProviderConfig("offline", "openai-compat", "key", "custom-model")
     assert reasoning_options(unknown) == ()
     assert with_reasoning_level(unknown, "max") is unknown
+
+
+@pytest.mark.parametrize("model,level,expected", [
+    ("qwen3.6-flash", "max", "Max"),
+    ("qwen3.6-flash", "low", "Low"),
+    ("deepseek-v4-pro", "high", "High"),
+    ("gpt-5.1", "max", "High"),      # 只有 low/high 的型号：max 落到最高档，标签说 high
+    ("gpt-4o", "max", ""),           # 没有档位控制：不声明，让模型说无法确认
+])
+def test_reasoning_label_reports_the_effective_level_without_inventing_one(model, level, expected):
+    config = ProviderConfig("offline", "openai-compat", "key", model, provider="dashscope")
+    assert reasoning_label(with_reasoning_level(config, level)) == expected
+
+
+def test_reasoning_label_is_empty_when_thinking_is_off():
+    config = ProviderConfig("offline", "openai-compat", "key", "qwen3.6-flash", provider="dashscope")
+    assert reasoning_label(with_reasoning_level(config, "max")) == "Max"
+    assert reasoning_label(with_reasoning_level(ProviderConfig("offline", "openai-compat", "key", "qwen3.6-flash",
+                                                              provider="dashscope", thinking=False), "max")) == ""
+
+
+def test_provider_exposes_the_reasoning_label_used_by_the_environment_block():
+    config = ProviderConfig("offline", "openai-compat", "key", "qwen3.6-flash", provider="dashscope")
+    assert new_provider(config).reasoning_label == ""
+    assert new_provider(with_reasoning_level(config, "max")).reasoning_label == "Max"
 
 
 def test_reasoning_preferences_round_trip_separately_from_legacy_verbosity(tmp_path):

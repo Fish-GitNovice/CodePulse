@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 from ..hook.executor import _spawn_protected
-from ..git_safety import inspection_environment
+from ..git_safety import config_environment, inspection_environment
 
 GIT_TIMEOUT = 60.0
 
@@ -30,11 +30,27 @@ def _git_env() -> dict[str, str]:
 
 async def run_git(work_dir: str | Path, *args: str) -> str:
     """在指定目录跑一条 git 命令，返回 stdout（去尾换行）；失败抛 RuntimeError。"""
+    return await _run_git(work_dir, args, _git_env())
+
+
+async def run_git_config(work_dir: str | Path, *args: str) -> str:
+    """跑一条**读写用户配置**的 git 命令。
+
+    `run_git` 的注入环境里带着 `core.hooksPath=<devnull>` 这类命令级配置，
+    用来阻止仓库内容在探测时执行。它们本身也是配置：`git config --get
+    core.hooksPath` 会先读到我们自己的哨兵值（Windows 上是 `nul`），把用户
+    真实写下的路径盖掉——于是 Worktree 继承了一个不存在的 hooks 目录。
+    凡是要按"用户配置了什么"做决定的命令，都走这一条。
+    """
+    return await _run_git(work_dir, args, config_environment())
+
+
+async def _run_git(work_dir: str | Path, args, env) -> str:
     # _spawn_protected：取消/超时落在进程创建窗口内时也回收进程树，避免孤儿 git。
     process = await _spawn_protected(asyncio.create_subprocess_exec(
         "git", *args,
         cwd=str(work_dir),
-        env=_git_env(),
+        env=env,
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -170,4 +186,5 @@ __all__ = [
     "has_worktree_changes",
     "resolve_head_sha_from_fs",
     "run_git",
+    "run_git_config",
 ]

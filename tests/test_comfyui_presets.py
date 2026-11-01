@@ -200,9 +200,14 @@ def test_address_only_ui_preserves_saved_profile_and_custom_defaults(qapp, windo
         settings["parameters"].update(duration_seconds=8, audio="on")
     card.set_configuration({"backend": "comfyui", "comfyui": settings})
     assert card.findChildren(QLineEdit) == [card.server]
-    assert card.findChildren(QComboBox) == [card.backend]
+    # 图片卡片里带着「图片生成使用」的模型下拉；除它之外只有方式下拉。
+    assert set(card.findChildren(QComboBox)) == ({card.backend, page.image_combo}
+                                                 if media == "image" else {card.backend})
     assert card.findChildren(QSpinBox) == []
-    assert [b.text() for b in card.findChildren(QPushButton) if not b.isHidden()] == ["连接并保存"]
+    # 卡片头上的「测速 / 配置 / 收起面板」是开合动作，不是表单提交；抽屉里
+    # 能提交的只有一个「连接并保存」。
+    assert [b.text() for b in card.findChildren(QPushButton)
+            if not b.isHidden() and b.objectName() in {"mediaEngineConnect", "providerPrimary"}] == ["连接并保存"]
     assert card.save(), card.status.text()
     saved = video.load_video_config(page._video_path) if media == "video" else load_image_config(page.config_path()).comfyui
     assert saved == settings

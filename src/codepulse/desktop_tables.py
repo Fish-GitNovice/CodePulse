@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import math
 import re
+from bisect import bisect_left
 from html import escape
 from dataclasses import dataclass
 
-from PySide6.QtCore import QMimeData, QPointF, QRectF, Qt
+from PySide6.QtCore import QMimeData, QObject, QPointF, QRectF, Qt
 from PySide6.QtGui import QBrush, QFontMetricsF, QPainterPath, QPen, QTextCursor, QTextFormat, QTextLength, QTextTable
+from shiboken6 import isValid
 
 from . import desktop_theme as theme
 
@@ -221,20 +223,96 @@ def table_geometry(document, table):
                   max(bottom - ys[0], content_height)), xs[1:], ys[1:]
 
 
-def paint_tables(browser, painter):
+class _TablePaintGeometry(QObject):
+    """Cache cell measurements for painting, owned and invalidated by the document."""
+
+    def __init__(self, document):
+        super().__init__(document)
+        self.entries = {}
+        self.key = None
+        self.layout = None
+        self.frames = None
+        document.contentsChanged.connect(self.invalidate)
+        document.documentLayoutChanged.connect(self.bind_layout)
+        self.bind_layout()
+
+    def invalidate(self, *_):
+        self.entries.clear()
+        self.key = None
+        self.frames = None
+
+    def bind_layout(self):
+        if self.layout is not None and isValid(self.layout):
+            self.layout.documentSizeChanged.disconnect(self.invalidate)
+            self.layout.updateBlock.disconnect(self.invalidate)
+        self.layout = self.parent().documentLayout()
+        self.layout.documentSizeChanged.connect(self.invalidate)
+        self.layout.updateBlock.connect(self.invalidate)
+        self.invalidate()
+
+    def prepare(self, document):
+        # Width/default font can change without editing document contents.
+        key = (document.revision(), document.textWidth(), document.documentMargin(),
+               document.pageSize(), document.defaultFont().key())
+        if key != self.key:
+            self.invalidate()
+            self.key = key
+        return key
+
+    def visible_tables(self, document, clip):
+        self.prepare(document)
+        if self.frames is None:
+            frames = []
+            for table in tables(document):
+                if table.format().property(_ROUNDED_TABLE):
+                    padding = table.format().cellPadding() + 2
+                    bounds = self.layout.frameBoundingRect(table).adjusted(-padding, -padding, padding, padding)
+                    frames.append((bounds, table))
+            frames.sort(key=lambda item: item[0].top())
+            # Prefix maxima also handle nested tables whose vertical ranges
+            # overlap; sorting only by their bottoms would lose parent tables.
+            bottoms, end = [], float('-inf')
+            for bounds, _ in frames:
+                end = max(end, bounds.bottom())
+                bottoms.append(end)
+            self.frames, self.bottoms = frames, bottoms
+        first = bisect_left(self.bottoms, clip.top())
+        for index in range(first, len(self.frames)):
+            bounds, table = self.frames[index]
+            if bounds.top() > clip.bottom():
+                break
+            if bounds.intersects(clip):
+                yield table
+
+    def geometry(self, document, table):
+        key = self.prepare(document)
+        position = table.firstPosition()
+        if position not in self.entries:
+            result = table_geometry(document, table)
+            self.entries[position] = result
+            self.key = key
+        rect, columns, rows = self.entries[position]
+        return QRectF(rect), columns, rows
+
+
+def paint_tables(browser, painter, clip=None):
     document = browser.document()
+    cache = getattr(document, '_codepulse_table_paint_geometry', None)
+    if cache is None:
+        cache = document._codepulse_table_paint_geometry = _TablePaintGeometry(document)
     offset = QPointF(-browser.horizontalScrollBar().value(), -browser.verticalScrollBar().value())
-    for table in tables(document):
-        if not table.format().property(_ROUNDED_TABLE):
-            continue
-        rect, columns, rows = table_geometry(document, table)
+    clip = QRectF(browser.viewport().rect() if clip is None else clip)
+    # A reply spans its whole document; the paint event (including QWidget.grab)
+    # supplies the real damaged slice, unlike the huge inner viewport rect.
+    for table in cache.visible_tables(document, clip.translated(-offset)):
+        rect, columns, rows = cache.geometry(document, table)
         rect.translate(offset)
         # A hidden scrollbar may still move by Qt's column-rounding overflow.
         # Inset both visible edges before stroking, including that tiny offset.
         rect.setLeft(max(rect.left(), 0.))
         rect.setRight(min(rect.right(), float(browser.viewport().width())))
         rect.adjust(.5, .5, -.5, -.5)
-        if not rect.intersects(QRectF(browser.viewport().rect())):
+        if not rect.intersects(clip):
             continue
         path = QPainterPath()
         kind = table_kind(table)

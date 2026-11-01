@@ -159,7 +159,8 @@ def test_desktop_weather_turn_never_opens_an_operation_approval(app, tmp_path, m
     monkeypatch.setattr(desktop_glass, 'load', lambda _: SimpleNamespace(providers=[config]))
     monkeypatch.setattr('codepulse.desktop_mcp.load_mcp_servers', lambda _: [])
     provider = Provider([[ToolCallComplete('weather', 'get_weather', {'province': '广西', 'city': '玉林'}),
-                          StreamEnd(stop_reason='tool_calls')], [TextDelta('玉林多云'), StreamEnd()]])
+                          StreamEnd(stop_reason='tool_calls')], [TextDelta('玉林多云'), StreamEnd()],
+                         [TextDelta('{"suffix":""}'), StreamEnd()]])
     monkeypatch.setattr(desktop_loop, 'new_provider', lambda _: provider)
     requests, invoked = [], []
     async def weather(self, args):
@@ -184,7 +185,8 @@ def test_desktop_weather_turn_never_opens_an_operation_approval(app, tmp_path, m
             window._drain()
             time.sleep(.01)
         assert not window.busy and not window._last_error
-        assert not requests and len(invoked) == 1 and len(provider.requests) == 2
+        assert not requests and len(invoked) == 1 and len(provider.requests) == 3
+        assert provider.requests[-1].tools == [] and provider.requests[-1].output_contract is not None
         assert window.conversation.history[-1].content == '玉林多云'
     finally:
         window.close()

@@ -1,11 +1,15 @@
 """Mouse and first-frame regressions for the embedded workbench."""
+import time
+
 import pytest
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
 from test_desktop_redesign import app, window, settle
-from codepulse.desktop_workspace import CHAT_MIN_WIDTH, WORKSPACE_MIN_WIDTH, WORKSPACE_SNAP_DISTANCE
+from codepulse.desktop_workspace import (
+    CHAT_MIN_WIDTH, WORKSPACE_COLLAPSE_PULL, WORKSPACE_MIN_WIDTH, WORKSPACE_SNAP_DISTANCE,
+)
 
 
 def drag_handle(splitter, distance):
@@ -18,6 +22,13 @@ def drag_handle(splitter, distance):
 
 def move_pointer(widget, global_point):
     QTest.mouseMove(widget, widget.mapFromGlobal(global_point), delay=20)
+    # Live resizing commits once per frame; wait for that commit rather than
+    # relying on the Windows timer granularity fitting an arbitrary sleep.
+    splitter = widget.parentWidget().host.workspace_splitter
+    deadline = time.monotonic() + .5
+    while splitter._pending_position is not None and time.monotonic() < deadline:
+        QTest.qWait(5)
+    assert splitter._pending_position is None
 
 
 @pytest.mark.parametrize('mode', ['light', 'dark'])
@@ -32,15 +43,20 @@ def test_drag_past_split_limit_snaps_full_and_reverse_restores_limit(window, mod
     maximum = splitter.maximum_workspace_width()
     start = edge.rect().center()
     origin = edge.mapToGlobal(start)
-    limit_delta = splitter.getRange(1)[0] - splitter.sizes()[0]
+    # 会话列能缩到的最窄宽度；从这里还要再拖 WORKSPACE_COLLAPSE_PULL 才收起。
+    limit_delta = edge._column_floor(splitter) - splitter.sizes()[0]
     QTest.mousePress(edge, Qt.MouseButton.LeftButton, pos=start)
     # Ordinary movement first reaches the usable split limit without snapping.
-    near = origin + QPoint(limit_delta - WORKSPACE_SNAP_DISTANCE + 5, 0)
+    near = origin + QPoint(limit_delta, 0)
     move_pointer(edge, near)
     settle(window)
     assert not workspace.expanded
     assert splitter.sizes()[1] == maximum
-    snapped = origin + QPoint(limit_delta - WORKSPACE_SNAP_DISTANCE - 5, 0)
+    # 越过上限一点点还不算收起：收起必须是一段明确的多余拖动。
+    move_pointer(edge, origin + QPoint(limit_delta - WORKSPACE_COLLAPSE_PULL + 20, 0))
+    settle(window)
+    assert not workspace.expanded
+    snapped = origin + QPoint(limit_delta - WORKSPACE_COLLAPSE_PULL - 5, 0)
     move_pointer(edge, snapped)
     settle(window)
     assert workspace.expanded
@@ -86,11 +102,40 @@ def test_drag_past_split_limit_snaps_full_and_reverse_restores_limit(window, mod
     assert splitter.sizes()[1] == maximum - 90
     assert edge.mapToGlobal(start).x() == released.x()
     # The same held drag can still cross back into full mode normally.
-    move_pointer(edge, boundary - QPoint(WORKSPACE_SNAP_DISTANCE + 5, 0))
+    move_pointer(edge, boundary - QPoint(WORKSPACE_COLLAPSE_PULL + 5, 0))
     settle(window)
     assert workspace.expanded
     QTest.mouseRelease(edge, Qt.MouseButton.LeftButton, pos=edge.mapFromGlobal(released))
     assert QWidget.mouseGrabber() is not edge
+
+
+def test_slight_drag_near_the_split_limit_does_not_close_the_conversation(window):
+    """轻微拖动只调宽、不收起。
+
+    窄窗口里会话列被挤到（甚至低于）可缩下限，旧逻辑拿"当前位置比下限还窄"当
+    收起判据，于是抓住分隔条轻推十几像素，整列就没了——录屏里"界面动一下就
+    被直接关闭"的那一幕。收起必须是一段明确的多余拖动（WORKSPACE_COLLAPSE_PULL）。
+    """
+    window.resize(940, 960)
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    settle(window)
+    splitter, edge = window.workspace_splitter, workspace.divider
+    floor = edge._column_floor(splitter)
+    assert splitter.sizes()[0] <= floor          # 会话列一开始就在下限附近
+    start = edge.rect().center()
+    origin = edge.mapToGlobal(start)
+    QTest.mousePress(edge, Qt.MouseButton.LeftButton, pos=start)
+    for step in (10, 40, 90):
+        move_pointer(edge, origin - QPoint(step, 0))
+        settle(window)
+        assert not workspace.expanded, step
+        assert window.workspace_column.isVisible()
+    move_pointer(edge, origin - QPoint(WORKSPACE_COLLAPSE_PULL + 30, 0))
+    settle(window)
+    assert workspace.expanded
+    QTest.mouseRelease(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
+    settle(window)
 
 
 def test_native_handle_hands_drag_to_fullscreen_edge_then_new_drag_restores(window):
@@ -103,7 +148,8 @@ def test_native_handle_hands_drag_to_fullscreen_edge_then_new_drag_restores(wind
     handle = splitter.handle(1)
     point = handle.rect().center()
     origin = handle.mapToGlobal(point)
-    distance = splitter.getRange(1)[0] - splitter.sizes()[0] - WORKSPACE_SNAP_DISTANCE - 5
+    distance = (edge._column_floor(splitter) - splitter.sizes()[0]
+                - WORKSPACE_COLLAPSE_PULL - 5)
     QTest.mousePress(handle, Qt.MouseButton.LeftButton, pos=point)
     move_pointer(edge, origin + QPoint(distance, 0))
     settle(window)
@@ -271,13 +317,18 @@ def test_workspace_toggle_uses_toolbar_feedback_without_a_latched_background(win
     for opened in (True, False, True):
         assert background(QStyle.StateFlag.State_MouseOver) == theme.token_color('hover')
         assert background(QStyle.StateFlag.State_Sunken) == theme.token_color('selected')
-        QTest.mouseClick(action, Qt.MouseButton.LeftButton)
+        # 面板打开时顶栏这枚开关是隐藏的（收起入口改由面板自己的标题栏承担），
+        # 隐藏控件收不到 QTest 的鼠标事件，所以走 click() 的同一条 toggled 路径。
+        assert action.isHidden() == workspace.requested_open
+        action.click()
         QTest.mouseMove(window.destination_title, QPoint(2, 2))
         settle(window)
         assert workspace.requested_open == action.isChecked() == opened
         assert not action.hasFocus()
         assert background(QStyle.StateFlag.State_None) == theme.token_color('topbar')
 
+    workspace.set_open(False)
+    settle(window)
     action.setFocus(Qt.FocusReason.TabFocusReason)
     settle(window)
     assert action.hasFocus()

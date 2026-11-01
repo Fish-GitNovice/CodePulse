@@ -13,7 +13,7 @@ from .desktop_file_preview import NumberedCode
 from .desktop_diff import ADDED_COLOR, REMOVED_COLOR
 from .desktop_ui import KeyboardFocusMixin, SectionHeading
 from .desktop_scrollbars import RevealScrollAreaMixin
-from .desktop_typography import text_font
+from .desktop_typography import draw_text_centred, text_font
 from .desktop_workspace_data import VIDEO_SUFFIXES
 from . import desktop_theme as theme
 
@@ -188,8 +188,7 @@ class ArtifactChipDelegate(QStyledItemDelegate):
         elif isinstance(decoration, QIcon):
             decoration.paint(painter, QRect(chip.x() + 8, row.center().y() - 10, 20, 20))
         painter.setPen(theme.token_color('ink'))
-        painter.drawText(chip.adjusted(36, 0, -12, 0),
-                         int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), text)
+        draw_text_centred(painter, chip.adjusted(36, 0, -12, 0), text)
         painter.restore()
 
 
@@ -220,13 +219,13 @@ class WorkbenchChangeDelegate(QStyledItemDelegate):
         for text, color in stats:
             span = painter.fontMetrics().horizontalAdvance(text)
             painter.setPen(theme.color(color))
-            painter.drawText(QRect(x, rect.y(), span, rect.height()), Qt.AlignmentFlag.AlignVCenter, text)
+            draw_text_centred(painter, QRect(x, rect.y(), span, rect.height()), text)
             x += span
         painter.setFont(text_font(13, mono=True))
         painter.setPen(theme.token_color('ink'))
         available = max(12, rect.width() - width - 54)
         title = painter.fontMetrics().elidedText(path.name, Qt.TextElideMode.ElideRight, available)
-        painter.drawText(QRect(rect.x() + 36, rect.y(), available, rect.height()), Qt.AlignmentFlag.AlignVCenter, title)
+        draw_text_centred(painter, QRect(rect.x() + 36, rect.y(), available, rect.height()), title)
         painter.restore()
 
 
@@ -289,8 +288,8 @@ class WorkbenchAction(KeyboardFocusMixin, QPushButton):
             painter.setFont(text_font(14))
             painter.setPen(theme.token_color('ink'))
             left = self.PAD + self.GLYPH + self.GAP
-            painter.drawText(QRectF(left, 0, max(0, self.width() - left - 8), self.height()),
-                             int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), self.text())
+            draw_text_centred(painter, QRectF(left, 0, max(0, self.width() - left - 8), self.height()),
+                              self.text())
 
 
 class WorkbenchBlock(QFrame):

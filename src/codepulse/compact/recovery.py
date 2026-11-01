@@ -8,7 +8,7 @@ from .const import CHARS_PER_TOKEN, FILE_SNAPSHOT_TOKEN_LIMIT, RECENT_FILE_LIMIT
 from .state import RecoveryState
 
 
-def build_recovery_attachment(state: RecoveryState, tool_defs: list[dict]) -> str:
+def build_recovery_attachment(state: RecoveryState, tool_defs: list[dict[str, object]]) -> str:
     sections: list[str] = []
     files = state.recent_files(RECENT_FILE_LIMIT)
     if files:

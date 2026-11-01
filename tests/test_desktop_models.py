@@ -13,11 +13,13 @@ from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QDialog, QFrame, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QApplication, QDialog, QFrame, QLabel, QPushButton,
+                               QVBoxLayout, QWidget)
 
 from codepulse import desktop_models
 from codepulse.config import ConfigError, ProviderConfig, project_config_path
 from codepulse.desktop_models import ModelsPage
+from codepulse.provider_catalog import CUSTOM_PROVIDER_KEY
 
 
 @pytest.fixture(scope="module")
@@ -104,7 +106,7 @@ def test_empty_draft_shows_a_hint_instead_of_nothing(qapp, tmp_path):
     assert page._list_layout.count() == 1
     label = page._list_layout.itemAt(0).widget()
     assert isinstance(label, QLabel)
-    assert "添加提供商" in label.text()
+    assert "添加模型" in label.text()
 
 
 def test_providers_returns_a_copy_not_the_draft(qapp, tmp_path):
@@ -132,11 +134,15 @@ def test_equivalent_but_distinct_objects_are_not_a_change(qapp, tmp_path):
     assert page.providers_changed() is False
 
 
-def test_note_exposes_the_config_file_in_its_tooltip(qapp, tmp_path):
+def test_page_does_not_offer_a_config_file_button(qapp, tmp_path):
+    """「打开工作区配置」已去掉：普通用户不需要直接编辑 YAML。
+
+    配置路径仍留在页面对象的 `config_path()` 上，命令行与测试还能拿到。
+    """
     page = build_page(tmp_path, [provider()])
-    notes = page.host.findChildren(QWidget)
-    assert any("config.yaml" in label.toolTip() for label in notes)
-    assert any("MCP" in label.toolTip() for label in notes)
+    texts = [button.text() for button in page.host.findChildren(QPushButton)]
+    assert not any("打开" in text and "配置" in text for text in texts)
+    assert page.config_path() == page._config_path
 
 
 # ── 增删改（表单用替身，避开模态 exec） ─────────────────────
@@ -158,20 +164,29 @@ def test_delete_removes_when_more_than_one(qapp, tmp_path):
 
 
 def fill_custom_editor(page, name="added", model="added-model"):
+    """把弹窗表单填成一条自定义连接并点「保存」。
+
+    弹窗模式下改动不再自动落盘（「保存」按钮才发布），所以这里替用户按一下。
+    """
     editor = page._editor
-    editor._mode.button(1).click()
+    editor._preset.setCurrentIndex(editor._preset.findData(CUSTOM_PROVIDER_KEY))
     editor._id.setText(name)
     editor._base_url.setText("https://example.test/v1")
     editor._api_key.setText("offline-key")
     editor._model.setCurrentText(model)
     editor._add_model()
+    editor.save()
     return editor
 
 
-def test_add_appends_and_selects_the_new_provider(qapp, tmp_path):
+def test_add_opens_the_inline_panel_and_appends_the_new_provider(qapp, tmp_path):
     page = build_page(tmp_path, [provider()])
     page._add()
-    assert page._editor.panel.window() is page.host
+    panel = page._editor_dialog
+    assert panel is not None
+    # 内联形态：表单挂在设置页里，不再开独立窗口。
+    assert panel.isAncestorOf(page._editor.panel)
+    assert page._editor.panel.window() is not panel
     editor = fill_custom_editor(page)
     assert [item.name for item in page.providers()] == ["local", "added"]
     assert page.active_index() == 1
@@ -179,7 +194,45 @@ def test_add_appends_and_selects_the_new_provider(qapp, tmp_path):
     assert page._editor is editor
 
 
-def test_return_from_editor_keeps_automatically_saved_changes(qapp, tmp_path):
+def test_cancel_discards_unsaved_changes(qapp, tmp_path):
+    """弹窗里点了「取消」：草稿留在表单里，配置文件不动。"""
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = page._editor
+    editor._preset.setCurrentIndex(editor._preset.findData(CUSTOM_PROVIDER_KEY))
+    editor._id.setText("half-done")
+    editor._base_url.setText("https://example.test/v1")
+    editor._api_key.setText("offline-key")
+    editor._model.setCurrentText("half-model")
+    editor._add_model()
+    # 没点「保存」之前，失焦/切字段都不该把半张表单写进配置。
+    editor._api_key.editingFinished.emit()
+    assert page.providers_changed() is False
+    editor._on_cancel()
+    assert not page.providers_changed()
+    assert page._editor is None
+    assert page._editor_dialog is None
+
+
+def test_save_button_writes_and_closes_the_panel(qapp, tmp_path):
+    page = build_page(tmp_path, [provider()])
+    page._add()
+    editor = page._editor
+    editor._preset.setCurrentIndex(editor._preset.findData(CUSTOM_PROVIDER_KEY))
+    editor._id.setText("saved-via-button")
+    editor._base_url.setText("https://example.test/v1")
+    editor._api_key.setText("offline-key")
+    editor._model.setCurrentText("button-model")
+    editor._add_model()
+    panel = page._editor_dialog
+    panel._save_button.click()
+    assert not panel.isVisible()
+    assert page._editor is None and page._editor_dialog is None
+    assert [cfg.name for cfg in page.providers()] == ["local", "saved-via-button"]
+    assert page.providers_changed() is True
+
+
+def test_cancel_keeps_already_saved_changes(qapp, tmp_path):
     page = build_page(tmp_path, [provider()])
     page._add()
     editor = fill_custom_editor(page)
@@ -235,21 +288,34 @@ def two_models():
             provider("dashscope-2", "qwen3.7-flash", connection_id="dashscope")]
 
 
-def card_menu(page):
-    from PySide6.QtWidgets import QMenu
-    card = page._list_layout.itemAt(0).widget()
-    return card, card.findChildren(QMenu)[0]
+def card(page):
+    return page._list_layout.itemAt(0).widget()
 
 
-def test_card_menu_keeps_only_delete(qapp, tmp_path):
-    """测试搬到编辑表单后，卡片菜单里不该再冒出测试入口。"""
+def test_card_offers_edit_and_delete_buttons(qapp, tmp_path):
+    """卡片右上角是「编辑 / 删除」两个按钮，不再挂一个「…」菜单。"""
+    from PySide6.QtWidgets import QMenu, QPushButton
+    page = build_page(tmp_path, [provider("one", "m-one"), provider("two", "m-two")])
+    row = card(page)
+    assert row.findChildren(QMenu) == []
+    texts = [button.text() for button in row.findChildren(QPushButton)]
+    assert texts == ["编辑", "删除"]
+    assert row.findChild(QPushButton, "providerDelete").isEnabled()
+
+
+def test_last_connection_cannot_be_deleted(qapp, tmp_path):
+    """只剩一条连接时「删除」置灰：删光了设置页就没有模型可选。"""
+    from PySide6.QtWidgets import QPushButton
     page = build_page(tmp_path, two_models())
-    _, menu = card_menu(page)
-    assert [action.text() for action in menu.actions()] == ["删除提供商"]
+    assert not card(page).findChild(QPushButton, "providerDelete").isEnabled()
 
 
 def test_card_lists_every_model_of_the_connection(qapp, tmp_path):
+    """多模型连接在卡片上只显示「N 个模型」，完整清单放进 tooltip——
+    一长串省略号模型名是最显脏的地方。"""
     page = build_page(tmp_path, two_models())
-    card, _ = card_menu(page)
-    texts = [label.text() for label in card.findChildren(QLabel)]
-    assert any("qwen3.6-flash、qwen3.7-flash" in text for text in texts)
+    row = card(page)
+    texts = [label.text() for label in row.findChildren(QLabel)]
+    assert any("2 个模型" in text for text in texts)
+    count = next(label for label in row.findChildren(QLabel) if "个模型" in label.text())
+    assert "qwen3.6-flash" in count.toolTip() and "qwen3.7-flash" in count.toolTip()

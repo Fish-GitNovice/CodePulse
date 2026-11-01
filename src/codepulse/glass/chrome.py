@@ -42,10 +42,15 @@ class SessionList(QListWidget):
             self.hoverCleared.emit()
         if (theme.is_dark() or self.property("compactConversation")) and event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
             item = self.itemAt(event.position().toPoint())
-            if item is not None and event.position().x() >= self.visualItemRect(item).right()-36:
-                self.menuRequested.emit(event.position().toPoint())
-                event.accept()
-                return True
+            if item is not None:
+                row = self.visualItemRect(item)
+                menu_rect = getattr(self.itemDelegate(), 'menu_rect', None)
+                target = (menu_rect(row, self.indexFromItem(item)) if callable(menu_rect)
+                          else QRectF(row).adjusted(row.width()-36, 0, 0, 0))
+                if target.contains(event.position()):
+                    self.menuRequested.emit(event.position().toPoint())
+                    event.accept()
+                    return True
         if event.type() == QEvent.Type.ContextMenu:
             self.menuRequested.emit(event.pos())
             event.accept()
@@ -444,7 +449,9 @@ class TopBar(QWidget):
             # 已经淡回静态线，停表省电
             self._busy_spread = 0.0
             self._timer.stop()
-        self.update()
+        # Only the bottom divider moves. Repainting the whole header at 60 Hz
+        # also redraws its wallpaper and child controls during a long task.
+        self.update(0, max(0, self.height() - 3), self.width(), 3)
 
     @staticmethod
     def _breath_brightness(phase: float) -> float:

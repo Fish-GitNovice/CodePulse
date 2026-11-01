@@ -40,6 +40,10 @@ def run_plan(url, plan, output):
     selectors = plan.get('layout_selectors', [])
     if not isinstance(selectors, list) or any(not isinstance(s, str) or not s for s in selectors):
         raise ValueError('layout_selectors 必须是选择器列表')
+    regions = plan.get('screenshot_selectors', [])
+    if (not isinstance(regions, list) or len(regions) > 8
+            or any(not isinstance(s, str) or not s.strip() for s in regions)):
+        raise ValueError('screenshot_selectors 必须为最多 8 个区域选择器')
     output = Path(output).resolve() / uuid.uuid4().hex[:12]
     output.mkdir(parents=True, exist_ok=False)
     report = {'url': url, 'viewports': []}
@@ -61,6 +65,29 @@ def run_plan(url, plan, output):
                     response = page.goto(url, wait_until='domcontentloaded', timeout=15000)
                     if response is None or response.status >= 400:
                         raise AssertionError('页面加载失败')
+                    captures = []
+
+                    def capture(name, kind, selector=None):
+                        if len(captures) >= 24:
+                            raise ValueError('每个视口最多保存 24 张截图')
+                        target = page.locator(selector) if selector else page
+                        shot = output / f'{width}x{height}-{len(captures):02d}-{kind}.png'
+                        if kind == 'full_page':
+                            dimensions = page.evaluate('({width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight})')
+                            if dimensions['width'] * dimensions['height'] > 40_000_000:
+                                raise ValueError('整页截图超过 4000 万像素，请拆分页面或使用分区域验收')
+                        target.screenshot(path=str(shot), animations='disabled', scale='css',
+                                          **({'full_page': True} if kind == 'full_page' else {}))
+                        captures.append({'name': name, 'kind': kind, 'path': str(shot),
+                                         **({'selector': selector} if selector else {})})
+
+                    capture('首屏', 'initial')
+                    capture('整页', 'full_page')
+                    for selector in regions:
+                        capture(selector, 'region', selector)
+                    # Region screenshots scroll the page. Start interactions at
+                    # the original position without resetting form/app state.
+                    page.evaluate('window.scrollTo({top: 0, left: 0, behavior: "instant"})')
                     checks, acted = [], False
                     for step in steps:
                         action = step['action']
@@ -98,6 +125,10 @@ def run_plan(url, plan, output):
                                 raise ValueError('断言需要 text、attribute/value 或 expression 条件')
                             checks.append({'name': step['name'], 'kind': 'interaction', 'passed': True})
                             acted = False
+                        elif action == 'screenshot':
+                            if not isinstance(step.get('name'), str) or not step['name'].strip():
+                                raise ValueError('截图步骤需要具体名称')
+                            capture(step['name'], 'state', step.get('selector'))
                         else:
                             raise ValueError(f'不支持的步骤：{action}')
                     if len(checks) < 2:
@@ -110,7 +141,7 @@ def run_plan(url, plan, output):
                     shot = output / f'{width}x{height}.png'
                     page.screenshot(path=str(shot))
                     report['viewports'].append({'width': width, 'height': height,
-                                                'screenshot': str(shot), 'checks': checks})
+                                                'screenshot': str(shot), 'screenshots': captures, 'checks': checks})
                 except Exception:
                     # A failed check is evidence to fix, not a reason to hide
                     # the screen that caused it. Never emit a passing receipt.

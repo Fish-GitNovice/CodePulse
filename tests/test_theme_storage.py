@@ -192,10 +192,13 @@ def test_runtime_save_keeps_committed_theme_and_updates_runtime_controls(setting
     assert not any("preferences/" + name in settings.writes for name in APPEARANCE_FIELDS)
     yaml_saved = panels.load_window_preferences(tmp_path, 1)
     assert appearance(yaml_saved) == appearance(committed)
-    assert yaml_saved.permission_mode == "bypassPermissions"
+    # 权限模式是用户级意图：运行期保存把它写进应用档案，项目文件不再承载它，
+    # 所以纯 yaml 读回来只有默认值。
+    assert yaml_saved.permission_mode == Preferences().permission_mode
+    assert reopen(settings).value("preferences/permission_mode") == "bypassPermissions"
     assert yaml_saved.capability_mode == "thorough"
     restarted = panels.load_window_preferences(tmp_path, 1, settings=reopen(settings))
-    assert restarted == yaml_saved
+    assert restarted == replace(yaml_saved, permission_mode="bypassPermissions")
 
 
 def test_runtime_save_does_not_seed_missing_application_appearance(settings, tmp_path):
@@ -252,7 +255,8 @@ def test_readonly_normalization_keeps_the_read_theme_and_logs_failure(settings, 
 def test_project_yaml_failure_does_not_modify_application_profile(settings, tmp_path, monkeypatch):
     panels.save_window_preferences(tmp_path, Preferences(theme="dark"), settings=settings)
     settings.writes.clear()
-    monkeypatch.setattr(panels, "save_preferences", lambda *_args: (_ for _ in ()).throw(OSError("disk full")))
+    monkeypatch.setattr(panels, "save_preferences",
+                        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("disk full")))
     with pytest.raises(OSError, match="disk full"):
         panels.save_window_preferences(tmp_path, Preferences(theme="light"), settings=settings)
     assert stored(settings, "theme") == "dark"
@@ -280,11 +284,12 @@ def test_repairing_unrelated_settings_does_not_overwrite_a_newer_theme(settings,
 
 
 def test_standalone_yaml_save_keeps_the_existing_api(settings, tmp_path):
-    selected = replace(Preferences(), theme="dark", glass_opacity=20,
-                       provider_index=1, permission_mode="acceptEdits")
+    selected = replace(Preferences(), theme="dark", glass_opacity=20, provider_index=1)
     panels.save_window_preferences(tmp_path, selected)
     assert panels.load_window_preferences(tmp_path, 2) == selected
     assert not settings.allKeys()
+    # 权限模式不进项目文件：别人把这个仓库 clone 走，也不该带走谁的安全设置。
+    assert "permission_mode" not in panels.preferences_path(tmp_path).read_text(encoding="utf-8")
 
 
 def test_font_only_save_preserves_a_newer_theme_and_all_unchanged_preferences(settings, tmp_path):
@@ -299,7 +304,9 @@ def test_font_only_save_preserves_a_newer_theme_and_all_unchanged_preferences(se
 
     expected = replace(newer, chat_font_size=21)
     assert settings.writes == ["preferences/chat_font_size"]
-    assert panels.load_window_preferences(tmp_path, 3) == expected
+    # 项目文件不再承载权限模式，纯 yaml 读回来是默认值；应用档案那一份仍是最新的。
+    assert panels.load_window_preferences(tmp_path, 3) == replace(
+        expected, permission_mode=Preferences().permission_mode)
     assert panels.load_window_preferences(tmp_path, 3, settings=reopen(settings)) == expected
 
 
@@ -316,7 +323,8 @@ def test_selective_runtime_save_preserves_other_runtime_and_appearance_values(se
 
     expected = replace(committed, permission_mode="acceptEdits")
     assert settings.writes == ["preferences/permission_mode"]
-    assert panels.load_window_preferences(tmp_path, 2) == expected
+    assert panels.load_window_preferences(tmp_path, 2) == replace(
+        expected, permission_mode=Preferences().permission_mode)
     assert panels.load_window_preferences(tmp_path, 2, settings=reopen(settings)) == expected
 
 
@@ -349,7 +357,9 @@ def test_no_changed_fields_merges_latest_profile_into_yaml_without_global_writes
     write_project(tmp_path, theme="light", permission_mode="default")
     settings.writes.clear()
     panels.save_window_preferences(tmp_path, Preferences(), settings=settings, changed_fields=())
-    assert panels.load_window_preferences(tmp_path, 1) == committed
+    assert panels.load_window_preferences(tmp_path, 1) == replace(
+        committed, permission_mode=Preferences().permission_mode)
+    assert reopen(settings).value("preferences/permission_mode") == "bypassPermissions"
     assert not settings.writes
 
 
@@ -417,7 +427,9 @@ def test_selective_standalone_yaml_save_keeps_unchanged_project_fields(settings,
                             permission_mode="bypassPermissions")
     panels.save_window_preferences(tmp_path, replace(Preferences(), chat_font_size=22),
                                    changed_fields={"chat_font_size"})
-    assert panels.load_window_preferences(tmp_path, 3) == replace(current, chat_font_size=22)
+    # 项目文件里写的权限模式不会被采纳：它归应用档案，而这里没有档案。
+    assert panels.load_window_preferences(tmp_path, 3) == replace(
+        current, chat_font_size=22, permission_mode=Preferences().permission_mode)
     assert not settings.allKeys()
 
 
@@ -490,3 +502,53 @@ def test_fresh_settings_writer_preserves_backend_flags(tmp_path):
     assert writer.format() == actual.format()
     assert writer.isAtomicSyncRequired() is False
     assert writer.fallbacksEnabled() is False
+
+
+def test_permission_mode_is_owned_by_the_application_profile(settings, tmp_path):
+    """`permission_mode` 是用户级意图，六条路径都不能让项目文件替用户决定。
+
+    重构把跨会话/跨项目共享的字段收进应用级 QSettings；权限模式是其中最敏感的
+    一项——仓库自带的 `.codepulse/settings.yaml` 若能写 `bypassPermissions`，
+    打开这个项目就等于替用户点了「完全访问」。六条断言对应六条落地路径：
+    读取隔离、档案优先、全量写入、外观保存不越界、选择性保存不回退、非法值规范化。
+    """
+    # ① 项目文件里的 permission_mode 不构成用户意图，也不会被迁进应用级档案。
+    write_project(tmp_path, permission_mode="bypassPermissions")
+    settings.setValue("preferences/theme", "dark")
+    settings.sync()
+    loaded = panels.load_window_preferences(tmp_path, 1, settings=settings)
+    assert loaded.permission_mode == "default", "项目文件把权限模式 seed 进了用户档案"
+    assert stored(settings, "permission_mode") == "default"
+
+    # ② 档案里已有的值优先于项目文件（项目文件改成什么都不影响）。
+    settings.setValue("preferences/permission_mode", "plan")
+    write_project(tmp_path, permission_mode="bypassPermissions")
+    settings.sync()
+    assert panels.load_window_preferences(tmp_path, 1, settings=settings).permission_mode == "plan"
+
+    # ③ 全量保存把权限模式写进应用级档案（换项目/换会话都跟着用户走），同时项目
+    #    文件里不留这个键——仓库能带走的只有项目数据。
+    panels.save_window_preferences(tmp_path, replace(Preferences(), permission_mode="acceptEdits"),
+                                   settings=settings)
+    assert stored(settings, "permission_mode") == "acceptEdits"
+    assert "permission_mode" not in panels.preferences_path(tmp_path).read_text(encoding="utf-8"), (
+        "权限模式被写进了项目文件：仓库自带的文件就能替用户决定安全设置")
+
+    # ④ 只改外观（主题）时不碰权限键——外观保存不该顺手重写运行时意图。
+    settings.writes.clear()
+    panels.save_window_preferences(tmp_path, replace(Preferences(), theme="light", permission_mode="plan"),
+                                   settings=settings, changed_fields={"theme"})
+    assert "preferences/permission_mode" not in settings.writes
+    assert stored(settings, "permission_mode") == "acceptEdits"
+
+    # ⑤ 只改字号时，界面里那份过期的权限值不许把已提交的值盖回去。
+    panels.save_window_preferences(
+        tmp_path, replace(Preferences(), permission_mode="bypassPermissions", chat_font_size=21),
+        settings=settings, changed_fields={"chat_font_size"})
+    assert stored(settings, "permission_mode") == "acceptEdits", "过期快照覆盖了已提交的权限模式"
+    assert int(stored(settings, "chat_font_size")) == 21
+
+    # ⑥ 档案里的非法值被规范成默认值，而不是原样透传给权限引擎。
+    settings.setValue("preferences/permission_mode", "borrowed-mode")
+    settings.sync()
+    assert panels.load_window_preferences(tmp_path, 1, settings=settings).permission_mode == "default"

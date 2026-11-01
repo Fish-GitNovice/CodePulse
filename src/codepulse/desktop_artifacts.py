@@ -14,7 +14,7 @@ from .artifacts import (ARTIFACT_TOOLS, IMPLICIT_ARTIFACT_TOOLS, artifact_path, 
                         history_artifacts, verification_note)
 from .desktop_popup import PopupToggle, popup_open
 from .desktop_tooltip import anchored_position
-from .desktop_typography import text_font
+from .desktop_typography import draw_text_centred, text_font
 
 __all__ = ['ARTIFACT_TOOLS', 'IMPLICIT_ARTIFACT_TOOLS', 'ArtifactCard', 'ArtifactPanel', 'artifact_icon',
            'artifact_note', 'artifact_path', 'event_artifact', 'file_size', 'history_artifact_entries',
@@ -213,11 +213,11 @@ class ArtifactCard(QPushButton):
             painter.setFont(font)
             painter.setPen(theme.token_color('ink'))
             label = painter.fontMetrics().elidedText(self.path.name, Qt.TextElideMode.ElideMiddle, text_width)
-            painter.drawText(QRect(text_left, ui_px(15), text_width, ui_px(26)), Qt.AlignmentFlag.AlignVCenter, label)
+            draw_text_centred(painter, QRect(text_left, ui_px(15), text_width, ui_px(26)), label)
             painter.setFont(text_font(13))
             painter.setPen(theme.token_color('muted'))
             detail = painter.fontMetrics().elidedText(self.size_text, Qt.TextElideMode.ElideRight, text_width)
-            painter.drawText(QRect(text_left, ui_px(43), text_width, ui_px(22)), Qt.AlignmentFlag.AlignVCenter, detail)
+            draw_text_centred(painter, QRect(text_left, ui_px(43), text_width, ui_px(22)), detail)
 
     def set_note(self, note):
         if note == self.note:

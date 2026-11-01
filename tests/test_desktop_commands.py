@@ -364,8 +364,8 @@ def test_turns_reuse_http_connection_without_sharing_generation_state(window, mo
         provider = OpenAICompatProvider(cfg)
         created.append(provider)
         async def stream(request):
-            seen.append((provider._client._client, provider._max_output_tokens))
-            yield TextDelta('offline reply')
+            seen.append((provider._client._client, provider._max_output_tokens, request.output_contract is not None))
+            yield TextDelta('{"suffix":""}' if request.output_contract is not None else 'offline reply')
             yield StreamEnd()
         provider.stream = stream
         return provider
@@ -378,9 +378,12 @@ def test_turns_reuse_http_connection_without_sharing_generation_state(window, mo
     window.capability_mode = 'balanced'
     window.conversation.add_user('second')
     window._run_turn()
-    assert len(seen) == 2 and seen[0][0] is seen[1][0]
-    assert created[0] is not created[1]
-    assert seen[0][1] == 1024 and seen[1][1] == 4096
+    main = [item for item in seen if not item[2]]
+    reviews = [item for item in seen if item[2]]
+    assert len(main) == 2 and main[0][0] is main[1][0]
+    assert created[0] is not created[2]
+    assert main[0][1] == 1024 and main[1][1] == 4096
+    assert len(reviews) == 2 and all(item[1] == 1024 for item in reviews)
 
 
 def test_subagent_host_needs_a_running_turn(window):

@@ -342,6 +342,42 @@ def test_setup_inherits_explicit_core_hooks_path(repo):
     assert Path(configured).resolve() == hooks.resolve()
 
 
+def test_hook_inheritance_reads_the_users_config_not_the_probe_sandbox(repo):
+    """回归：读配置必须走干净环境，否则读回的是我们自己注入的哨兵值。
+
+    探测环境为了"仓库内容不能在探测时执行"往命令级配置里塞
+    `core.hooksPath=<devnull>`。那条注入对 `git config --get` 同样生效——按
+    "先匹配者胜"的顺序，它把用户的真实值盖掉了。于是 `_setup_git_hooks` 读到
+    `nul`，再把 `nul` 当相对路径拼到仓库根上（`…\\repo\\nul`）写进 Worktree，
+    用户显式配置的 hooks 目录反而丢了，Worktree 还多出一条指向非法路径的配置。
+    """
+    from codepulse.git_safety import config_environment, inspection_environment
+    from codepulse.worktree.git import run_git_config
+
+    injected = {"GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "core.hooksPath",
+                "GIT_CONFIG_VALUE_0": "sandbox-value"}
+    sandbox = inspection_environment(injected)
+    assert sandbox["GIT_CONFIG_COUNT"] == "4"
+    assert [sandbox[f"GIT_CONFIG_KEY_{index}"] for index in range(4)].count("core.hooksPath") == 2
+    clean = config_environment(injected)
+    assert not any(name.startswith("GIT_CONFIG_") for name in clean)
+    assert clean["GIT_TERMINAL_PROMPT"] == "0" and clean["NoDefaultCurrentDirectoryInExePath"] == "1"
+
+    git(["config", "core.hooksPath", "tools/hooks"], repo)
+    sandboxed = asyncio.run(run_git(repo, "config", "--get", "core.hooksPath")).strip()
+    assert "tools/hooks" not in sandboxed, "探测环境已经不再注入哨兵值？这条用例的前提变了"
+    assert asyncio.run(run_git_config(repo, "config", "--get", "core.hooksPath")).strip() == "tools/hooks"
+
+    from codepulse.worktree.setup import _setup_git_hooks
+
+    target = repo / "inherited"
+    target.mkdir()
+    asyncio.run(_setup_git_hooks(repo, target, ()))
+    inherited = git(["config", "--get", "core.hooksPath"], target, check=False).stdout.strip()
+    assert Path(inherited) == (repo / "tools" / "hooks"), f"继承了哨兵值而不是用户配置：{inherited}"
+
+
 def test_setup_symlinks_large_dirs(repo, capsys, tmp_path):
     (repo / "node_modules").mkdir()
     (repo / "node_modules" / "pkg.js").write_text("x", encoding="utf-8")

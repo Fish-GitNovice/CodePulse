@@ -18,7 +18,10 @@ def main():
     isolate_desktop_settings(theme='light', copy_current=False)
     app = QApplication([])
     app.setStyle('Fusion')
-    desktop_glass.load = lambda _: SimpleNamespace(providers=[SimpleNamespace(name='offline', model='offline')])
+    # `load()` 现在带 project_root / trust_path，旧 lambda 只收一个位置参数，
+    # 会在构造窗口时抛 TypeError，导致本脚本长期无法运行。
+    desktop_glass.load = lambda _target, **_kwargs: SimpleNamespace(
+        providers=[SimpleNamespace(name='offline', model='offline')])
     window = desktop_glass.SilverDesktopApp(Path.cwd())
     window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     window.resize(1280, 820)

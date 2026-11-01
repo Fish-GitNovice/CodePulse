@@ -220,3 +220,66 @@ def test_activity_titles_follow_their_message_body_font(qapp, family):
                     QFontMetricsF(body_font).horizontalAdvance('function calling LangGraph Agent'))
     finally:
         message.deleteLater()
+
+
+def test_ui_px_scales_a_design_value_exactly_once(qapp):
+    """`ui_px` 是唯一的缩放口径：设计尺寸乘以当前倍率，一次到位。
+
+    重构把散落各处的 `* scale` / `round(size*1.4)` 收成一个函数。这条断言钉住它的
+    数学定义——基准字号下是恒等映射（设计尺寸就是像素尺寸），换到其它字号时严格
+    等于 `round(设计值 × 倍率)`，不做二次取整、也不再叠加别的系数。
+    """
+    typography.set_ui_font_size(typography.BODY_SIZE)
+    for value in (11, 13, 18, 24, 38):
+        assert typography.ui_px(value) == value, f"{value} 在基准字号下不该被改动"
+    try:
+        for size in (12, 15, 18, 24):
+            typography.set_ui_font_size(size)
+            scale = size / typography.BODY_SIZE
+            for value in (11, 13, 24, 38):
+                assert typography.ui_px(value) == max(1, round(value * scale))
+    finally:
+        typography.set_ui_font_size(typography.BODY_SIZE)
+
+
+def test_ui_px_does_not_compound_when_a_control_is_remeasured(qapp):
+    """控件高度记的是**设计值**，字号变化后从设计值重算，不叠乘两次。
+
+    曾经的写法把 `ui_px` 的结果再喂回 `ui_px`（换字号时按当前像素高度重设），
+    24px 字号下 34px 的按钮会长成 58×(24/14)≈99px。`set_ui_height` 因此把设计
+    高度存进控件属性，重贴时只读这一个值。
+    """
+    from PySide6.QtWidgets import QWidget
+
+    widget = QWidget()
+    typography.set_ui_font_size(typography.BODY_SIZE)
+    typography.set_ui_height(widget, 34)
+    assert widget.property("_typographyControlHeight") == 34
+    assert widget.minimumHeight() == widget.maximumHeight() == 34
+    try:
+        typography.set_ui_font_size(24)
+        typography.set_ui_height(widget, widget.property("_typographyControlHeight"))
+        expected = max(1, round(34 * 24 / typography.BODY_SIZE))
+        assert widget.minimumHeight() == widget.maximumHeight() == expected
+        assert widget.minimumHeight() != round(expected * 24 / typography.BODY_SIZE), "高度被叠乘了两次"
+    finally:
+        typography.set_ui_font_size(typography.BODY_SIZE)
+        typography.set_ui_height(widget, widget.property("_typographyControlHeight"))
+        assert widget.minimumHeight() == 34
+        widget.deleteLater()
+
+
+def test_ui_px_keeps_zero_and_a_one_pixel_floor_inside_the_clamped_range(qapp):
+    """边界：0 保持 0（无边距不该被撑成 1px），最小值不归零，字号被夹在 12–24。"""
+    typography.set_ui_font_size(typography.BODY_SIZE)
+    assert typography.ui_px(0) == 0
+    try:
+        typography.set_ui_font_size(12)
+        assert typography.ui_px(1) == 1
+        typography.set_ui_font_size(4)  # 低于下限 → 夹到 12
+        assert typography.ui_scale() == 12 / typography.BODY_SIZE
+        typography.set_ui_font_size(96)  # 高于上限 → 夹到 24
+        assert typography.ui_scale() == 24 / typography.BODY_SIZE
+        assert typography.ui_px(1) >= 1
+    finally:
+        typography.set_ui_font_size(typography.BODY_SIZE)

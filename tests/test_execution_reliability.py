@@ -778,9 +778,10 @@ def test_desktop_turn_wires_automatic_memory_without_reusing_chat_provider(tmp_p
     monkeypatch.setattr(desktop_glass, 'load', lambda _: SimpleNamespace(providers=[config]))
     monkeypatch.setattr('codepulse.desktop_mcp.load_mcp_servers', lambda _: [])
     chat = Provider([[TextDelta('记住了'), StreamEnd()]])
+    review = Provider([[TextDelta('{"suffix":""}'), StreamEnd()]])
     memory = Provider([[TextDelta(json.dumps([{'action': 'create', 'type': 'project', 'title': '语言',
                     'slug': 'language', 'description': '使用中文', 'content': '以后用中文回复'}], ensure_ascii=False)), StreamEnd()]])
-    monkeypatch.setattr(desktop_loop, 'new_provider', lambda _: chat)
+    monkeypatch.setattr(desktop_loop, 'new_provider', lambda cfg: review if cfg.max_output_tokens == 1024 else chat)
     monkeypatch.setattr('codepulse.llm.new_provider', lambda _: memory)
     app = QApplication.instance() or QApplication([])
     window = desktop_glass.SilverDesktopApp(tmp_path)
@@ -797,6 +798,7 @@ def test_desktop_turn_wires_automatic_memory_without_reusing_chat_provider(tmp_p
         assert not window.busy and not window._last_error
         assert memory.closed and window.memory_manager.load_all()
         assert len(chat.requests) == 1 and len(memory.requests) == 1
+        assert len(review.requests) == 1 and review.requests[0].tools == []
         assert ExecutionJournal(tmp_path).list()
     finally:
         window.close()

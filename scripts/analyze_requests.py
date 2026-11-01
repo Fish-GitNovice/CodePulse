@@ -16,6 +16,38 @@ def distribution(values):
             'p95': round(values[math.ceil(len(values) * .95) - 1], 3)}
 
 
+def ui_workflows(records):
+    """Separate visual tool availability from execution, including old traces."""
+    turns = {}
+    for item in records:
+        if item.get('event') not in {'request', 'tool_result'}:
+            continue
+        turn = turns.setdefault(item.get('turn_id', ''), {'requests': [], 'results': []})
+        turn['requests' if item['event'] == 'request' else 'results'].append(item)
+    summaries = []
+    for turn_id, turn in turns.items():
+        if not turn['requests']:
+            continue
+        # A tool-free closing request does not mean tools were never available.
+        requests = [item for item in turn['requests'] if item.get('tools')]
+        request = (requests or turn['requests'])[-1]
+        tools = {tool.get('name') for tool in request.get('tools', []) if isinstance(tool, dict)}
+        workflow = request.get('ui_workflow', {})
+        channel = ('direct' if 'read_image' in tools else 'review_ui' if 'review_ui' in tools else 'unavailable')
+        reviews = [item for item in turn['results'] if item.get('tool_name') in {'read_image', 'review_ui'}]
+        successes = sum(item.get('is_error') is False and item.get('code') == 'ok' for item in reviews)
+        summaries.append({
+            'turn_id': turn_id, 'active': workflow.get('active'), 'visual_channel': channel,
+            'visual_tool_calls': len(reviews), 'visual_tool_successes': successes,
+            'visual_tool_errors': sum(item.get('is_error') is True for item in reviews),
+            'visual_status': ('tool_completed' if successes else 'attempt_failed' if reviews
+                              else 'unavailable' if channel == 'unavailable' else 'not_attempted'),
+            'pending_screenshots': workflow.get('pending_screenshots'),
+            'scope': '工具成功仅证明读取或审查工具已完成；不代表全部截图已检查、设计美观或已修复问题',
+        })
+    return summaries
+
+
 def analyze(records):
     records = [item for item in records if isinstance(item, dict)]
     responses = [item for item in records if item.get('event') == 'response']
@@ -54,6 +86,7 @@ def analyze(records):
         'cache_measured_requests': len(cache),
         'cache_hit_fraction': round(hits / inputs, 4) if inputs else None,
         'tokens': token_totals,
+        'ui_workflows': ui_workflows(records),
         'timings_ms': {
             'mcp_connect': timings('startup', 'mcp_connect_ms'),
             'prepare': timings('prepare', 'duration_ms'),

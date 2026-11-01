@@ -40,6 +40,7 @@ def popup_owner(qapp):
 def test_popup_reading_font_survives_polish_and_theme_refresh(qapp, popup_owner, kind):
     from codepulse import desktop_typography as typography
 
+    popup_owner.setStyleSheet('QWidget { font-size:20px; font-weight:700; }')
     if kind == 'add':
         popup = GlassAddPopup(popup_owner, [
             ('file', '文件', 'file', '添加图片或文本文件，也可粘贴截图', lambda: None)], 500)
@@ -62,6 +63,9 @@ def test_popup_reading_font_survives_polish_and_theme_refresh(qapp, popup_owner,
             assert widget.font().families()[0] == typography.FONT_FAMILY
             assert widget.font().styleStrategy() == typography.TEXT_STRATEGY
         for row in popup.rows:
+            if kind in {'session', 'text'}:
+                assert int(row.font().weight()) == 400
+                assert row.font().pixelSize() == typography.ui_px(typography.BODY_SIZE)
             if hasattr(row, 'detail_font'):
                 assert row.detail_font.pixelSize() >= 13
                 layout = QTextLayout('添加文件工具权限', row.detail_font)

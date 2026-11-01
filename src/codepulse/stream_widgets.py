@@ -253,5 +253,5 @@ class PhaseBar(ThinkingLabel):
                 painter.setPen(QPen(QBrush(sweep), 1))
             else:
                 painter.setPen(muted)
-            painter.drawText(QRectF(inset, 0, max(0, self.width()-inset), self.height()),
-                             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+            typography.draw_text_centred(painter, QRectF(inset, 0, max(0, self.width()-inset), self.height()),
+                                         text)

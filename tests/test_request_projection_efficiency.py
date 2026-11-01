@@ -88,6 +88,60 @@ def test_agent_uses_filtered_tools_for_environment_probe(tmp_path, monkeypatch, 
     assert len(requests) == 1
 
 
+def test_agent_forwards_provider_reasoning_facts_into_environment(tmp_path, monkeypatch):
+    """档位与窗口是事实，必须由 provider 传到环境块——链路断在 provider 处时模型只能编。"""
+    requests = []
+
+    class Provider:
+        name = model = 'qwen3.6-flash'
+        context_window = 262144
+        reasoning_label = 'Max'
+
+        async def stream(self, request):
+            requests.append(request)
+            yield TextDelta('推理强度是 Max。')
+            yield StreamEnd()
+
+    probe = Mock(wraps=environment.gather_environment)
+    monkeypatch.setattr(agent_module, 'gather_environment', probe)
+    agent = Agent(Provider(), new_default_registry(tmp_path), cwd=tmp_path)
+
+    async def run():
+        return [event async for event in agent.run(Conversation([Message('user', '我现在是什么推理强度')]))]
+
+    asyncio.run(run())
+    assert probe.call_args.kwargs['reasoning_label'] == 'Max'
+    assert probe.call_args.kwargs['context_window'] == 262144
+    system = requests[0].system.environment
+    assert '推理强度: Max' in system
+    assert '上下文窗口: 262144 tokens' in system
+
+
+def test_environment_omits_reasoning_facts_the_provider_cannot_declare(tmp_path, monkeypatch):
+    """测试替身没有这些属性时少两行而已，不能抛错、更不能编造档位。"""
+    requests = []
+
+    class Provider:
+        name = model = 'offline'
+        context_window = 200000
+
+        async def stream(self, request):
+            requests.append(request)
+            yield TextDelta('已核对。')
+            yield StreamEnd()
+
+    monkeypatch.setattr(agent_module, 'gather_environment', Mock(wraps=environment.gather_environment))
+    agent = Agent(Provider(), new_default_registry(tmp_path), cwd=tmp_path)
+
+    async def run():
+        return [event async for event in agent.run(Conversation([Message('user', '核对要求')]))]
+
+    asyncio.run(run())
+    system = requests[0].system.environment
+    assert '推理强度' not in system
+    assert '上下文窗口: 200000 tokens' in system
+
+
 def read_pair(ident, payload):
     return [Message('assistant', '', tool_uses=[ToolUseBlock(ident, 'read', {'path': 'evidence.txt'})]),
             Message('user', '', tool_results=[ToolResultBlock(ident, payload)])]

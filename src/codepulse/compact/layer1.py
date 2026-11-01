@@ -10,7 +10,7 @@ import hashlib
 import json
 import re
 
-from ..llm import Message
+from ..llm import Message, ToolResultBlock
 from .const import MESSAGE_RESULT_LIMIT, PREVIEW_BYTE_LIMIT, PREVIEW_LINE_LIMIT, SINGLE_RESULT_LIMIT
 from .state import SessionRuntime
 
@@ -38,7 +38,8 @@ def _repeat_references(messages: list[Message]) -> dict[str, str]:
     call_counts = Counter(call.tool_use_id for call in calls)
     result_counts = Counter(block.tool_use_id for message in messages for block in message.tool_results)
     by_id = {call.tool_use_id: call for call in calls}
-    seen, references = {}, {}
+    seen: dict[bytes, str] = {}
+    references: dict[str, str] = {}
     for message in messages:
         for block in message.tool_results:
             call = by_id.get(block.tool_use_id)
@@ -133,7 +134,7 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime) -> tuple[
             if not message.tool_results:
                 continue
             blocks = list(message.tool_results)
-            candidates: list[tuple[int, int, object]] = []
+            candidates: list[tuple[int, int, ToolResultBlock]] = []
             total = 0
             for block_index, block in enumerate(message.tool_results):
                 if block.tool_use_id in ledger.seen_ids:

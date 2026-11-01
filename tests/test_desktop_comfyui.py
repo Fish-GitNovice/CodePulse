@@ -2,7 +2,7 @@
 from copy import deepcopy
 from dataclasses import replace
 
-from PySide6.QtWidgets import QListWidget
+from PySide6.QtWidgets import QListWidget, QPushButton
 import pytest
 import yaml
 
@@ -110,3 +110,52 @@ def test_comfy_form_can_be_reached_and_fits_settings_width(qapp, window, tmp_pat
     assert card.isVisible() and card.details.isVisible()
     assert card.width() <= dialog.width()
     assert card.server.width() > 150
+
+
+def test_media_cards_summarise_then_expand_in_place(qapp, window, workflow):
+    """两张引擎卡片平时只有一行摘要，表单收在卡片自己的抽屉里。"""
+    _, page = open_models_page(window)
+    image = prepare_card(page, workflow)
+    video = page.video_settings
+    # 图片卡片默认展开（第一次进来就看得见该填哪儿），视频卡片默认收起。
+    assert not image.details.isHidden() and video.details.isHidden()
+    assert image.drawer_toggle.text() == "收起" and video.drawer_toggle.text() == "配置"
+    video.drawer_toggle.click()
+    assert not video.details.isHidden() and video.drawer_toggle.text() == "收起"
+    video.drawer_toggle.click()
+    assert video.details.isHidden() and video.drawer_toggle.text() == "配置"
+    # 抽屉里只有字段本身：没有额外提示行，也没有第二个「收起」入口。
+    assert [b for b in video.details.findChildren(QPushButton) if not b.isHidden()] == [video.auto_button]
+    # 摘要行：方式徽标 + 状态 + 地址。
+    assert image.badge.text() == "ComfyUI · 本机或局域网"
+    assert image.endpoint.full_text().rstrip("/") == "http://192.168.1.50:8188"
+    assert image.state.text() == "已配置" and image.state.property("mediaTone") == "ok"
+
+
+def test_media_state_tracks_unsaved_address(qapp, window, workflow):
+    _, page = open_models_page(window)
+    card = page.comfyui_settings
+    card.set_configuration({"backend": "comfyui", "comfyui": {}})
+    assert card.state.text() == "未配置" and card.state.property("mediaTone") == "idle"
+    card.server.setText("http://192.168.1.50:8188")
+    assert card.state.text() == "待保存" and card.state.property("mediaTone") == "warn"
+    prepare_card(page, workflow)
+    assert card.state.text() == "已配置" and card.state.property("mediaTone") == "ok"
+
+
+def test_video_address_follows_image_until_unlinked(qapp, window):
+    """同一个 ComfyUI 不该让人填两遍；解除联动后两边可以各填各的。"""
+    _, page = open_models_page(window)
+    image, video = page.comfyui_settings, page.video_settings
+    sync = page._media_section.sync
+    assert sync.isChecked()
+    assert not video.server.isEnabled() and not video.share_pill.isHidden()
+    image.server.setText("http://10.0.0.7:8188")
+    assert video.server.text() == "http://10.0.0.7:8188"
+    sync.setChecked(False)
+    assert video.server.isEnabled() and video.share_pill.isHidden()
+    image.server.setText("http://10.0.0.8:8188")
+    assert video.server.text() == "http://10.0.0.7:8188"
+    sync.setChecked(True)
+    assert video.server.text() == "http://10.0.0.8:8188"
+    assert not page.providers_changed()

@@ -1,0 +1,249 @@
+import asyncio
+import json
+
+import pytest
+
+from codepulse.agent import Agent
+from codepulse.agent.reply_review import apply_suffix, review_reply, TAIL_CHARS
+from codepulse.conversation import Conversation
+from codepulse.llm import Message, StreamEnd, TextDelta, TextComplete, ToolCallComplete
+from codepulse.llm.errors import NetworkError, RateLimitError
+from codepulse.tool import new_default_registry
+
+
+class Provider:
+    name = 'synthetic'
+    model = 'synthetic'
+    context_window = 200000
+
+    def __init__(self, scripts):
+        self.scripts = scripts
+        self.requests = []
+        self.closed = False
+
+    async def stream(self, request):
+        script = self.scripts[len(self.requests)]
+        self.requests.append(request)
+        try:
+            for event in script:
+                if isinstance(event, BaseException):
+                    raise event
+                yield event
+        finally:
+            self.closed = True
+
+
+def reviewer(suffix):
+    return Provider([[TextDelta(json.dumps({'suffix': suffix}, ensure_ascii=False)), StreamEnd()]])
+
+
+def collect(tmp_path, main, review, user='你都知道些什么'):
+    conv = Conversation([Message('user', user)])
+    agent = Agent(main, new_default_registry(tmp_path), 'stable policy', reply_review_provider=review)
+
+    async def run():
+        return [event async for event in agent.run(conv)]
+
+    return agent, conv, asyncio.run(run())
+
+
+@pytest.mark.parametrize('draft,suffix,user,expected', [
+    ('你好！有什么可以帮你的吗？', '有什么可以帮你的吗？', '你好', '你好！'),
+    ('能解释概念。你想做什么，直接说就行。', '你想做什么，直接说就行。', '你会什么', '能解释概念。'),
+    ('请提供原文。', '', '帮我润色这段话', '请提供原文。'),
+    ('你好。', '你好。', '你好', None),
+    ('正常答案。', '改写全部内容。', '问题', None),
+    ('说明：\n```text\n直接说就行\n```', '直接说就行\n```', '给代码', None),
+    ('说明：\n> 有需要直接说。', '有需要直接说。', '分析引文', None),
+    ('说明：“有需要直接说。”', '有需要直接说。”', '分析引文', None),
+    ('说明：“有需要直接说。', '有需要直接说。', '分析引文', None),
+    ('说明：`有需要直接说`', '有需要直接说`', '给示例', None),
+    ('文案：有需要直接说。', '有需要直接说。', '只给文案：有需要直接说。', None),
+    ('答案。' + '尾'*385, '尾'*385, '问题', None),
+    # 删掉邀约尾话后不能留下连接用的逗号——它连接的对象已经被删了。
+    ('深度思考已开启，最长可处理 128K，有什么可以帮你的吗？', '有什么可以帮你的吗？',
+     '我现在是什么推理强度', '深度思考已开启，最长可处理 128K'),
+    # 审校模型按新策略把前置连接标点一起返回时，结果必须一致。
+    ('深度思考已开启，最长可处理 128K，有什么可以帮你的吗？', '，有什么可以帮你的吗？',
+     '我现在是什么推理强度', '深度思考已开启，最长可处理 128K'),
+    ('结论：A、B，有什么可以帮你的吗？', '有什么可以帮你的吗？', '列一下结论', '结论：A、B'),
+    # 句末标点是合法结尾，不能跟着一起剥。
+    ('你好！有什么可以帮你的吗？', '有什么可以帮你的吗？', '你好', '你好！'),
+    ('答案是 42。有什么可以帮你的吗？', '有什么可以帮你的吗？', '答案是多少', '答案是 42。'),
+    # 引文与代码块保持逐字不变，只去掉外侧悬挂的逗号。
+    ('说明：“有需要直接说”，有什么可以帮你的吗？', '有什么可以帮你的吗？', '分析引文',
+     '说明：“有需要直接说”'),
+    ('代码：```text\nx\n```，有什么可以帮你的吗？', '有什么可以帮你的吗？', '给代码',
+     '代码：```text\nx\n```'),
+    # 剥完只剩标点等于删掉整个回答，必须拒绝。
+    ('，有什么可以帮你的吗？', '有什么可以帮你的吗？', '问题', None),
+])
+def test_only_exact_bounded_unprotected_suffix_can_be_deleted(draft, suffix, user, expected):
+    assert apply_suffix(draft, suffix, user) == expected
+
+
+def test_main_chain_withholds_suffix_and_persists_only_reviewed_text(tmp_path):
+    draft = '能解释概念。你想做什么，直接说就行。'
+    main = Provider([[TextDelta(draft), TextComplete(),
+                      StreamEnd(input_tokens=20, output_tokens=10, usage_available=True,
+                                response_items=[{'type': 'message', 'text': draft}])]])
+    review = reviewer('你想做什么，直接说就行。')
+    agent, conv, events = collect(tmp_path, main, review)
+    assert ''.join(event.text for event in events) == '能解释概念。'
+    assert all('直接说' not in event.text for event in events)
+    assert conv.history[-1].content == '能解释概念。'
+    assert conv.history[-1].response_items == []
+    assert conv.history[-1].turn_status == 'answered'
+    assert agent.reply_review_status == 'trimmed'
+    assert review.requests[0].tools == []
+    assert review.requests[0].max_output_tokens == 1024
+    assert review.requests[0].managed_retries
+    assert len(conv.history) == 2
+    assert conv._anchor_input_tokens == 30  # Review is a separate usage event, not this anchor.
+    assert events[-1].done
+
+
+def test_long_body_streams_while_final_tail_waits_for_review(tmp_path):
+    body, tail = '正文。'*300, '有需要直接说。'
+    main = Provider([[TextDelta(body), TextDelta(tail), StreamEnd()]])
+    review = reviewer(tail)
+    conv = Conversation([Message('user', '解释这个概念')])
+    agent = Agent(main, new_default_registry(tmp_path), 'policy', reply_review_provider=review)
+
+    async def run():
+        events = []
+        before_review = ''
+        async for event in agent.run(conv):
+            if event.text and not review.requests:
+                before_review += event.text
+            events.append(event)
+        assert len(before_review) >= len(body)-TAIL_CHARS
+        assert tail not in before_review
+        return events
+
+    events = asyncio.run(run())
+    assert ''.join(event.text for event in events) == body
+    assert conv.history[-1].content == body
+
+
+@pytest.mark.parametrize('script', [
+    [TextDelta('{"suffix":"wrong substring"}'), StreamEnd()],
+    [TextDelta('not json'), StreamEnd()],
+    [TextDelta('{"suffix":""}'), StreamEnd(stop_reason='length')],
+    [ToolCallComplete('bad', 'write', {'path': 'never.txt', 'content': 'bad'}), StreamEnd(stop_reason='tool_calls')],
+    [ValueError('synthetic failure')],
+])
+def test_bad_review_keeps_original_and_is_not_reported_as_passed(tmp_path, script):
+    main = Provider([[TextDelta('原始回复。'), StreamEnd()]])
+    agent, conv, events = collect(tmp_path, main, Provider([script]))
+    assert conv.history[-1].content == ''.join(event.text for event in events) == '原始回复。'
+    assert agent.reply_review_status in {'invalid', 'unavailable'}
+    assert any(event.notice_kind == 'reply_review' for event in events)
+    assert not (tmp_path/'never.txt').exists()
+
+
+def test_review_deadline_closes_stream_without_retries(monkeypatch):
+    import codepulse.agent.reply_review as module
+
+    class Slow(Provider):
+        async def stream(self, request):
+            self.requests.append(request)
+            try:
+                await asyncio.Event().wait()
+                yield StreamEnd()
+            finally:
+                self.closed = True
+
+    monkeypatch.setattr(module, 'REVIEW_TIMEOUT', 0.01)
+    provider = Slow([])
+    result = asyncio.run(review_reply(provider, [Message('user', '你好')], '你好。'))
+    assert result.status == 'unavailable' and result.error_type == 'TimeoutError'
+    assert len(provider.requests) == 1 and provider.closed
+
+
+def test_cancellation_propagates_instead_of_becoming_review_failure():
+    provider = Provider([[asyncio.CancelledError()]])
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(review_reply(provider, [Message('user', '你好')], '你好。'))
+
+
+def test_json_contract_skips_prose_review(tmp_path):
+    main = Provider([[TextDelta('{"text":"有需要直接说。"}'), StreamEnd()]])
+    review = Provider([])
+    _, conv, events = collect(tmp_path, main, review, '只输出JSON：{"text":"有需要直接说。"}')
+    assert review.requests == []
+    assert json.loads(conv.history[-1].content) == {'text': '有需要直接说。'}
+    assert not any(event.err for event in events)
+
+
+def test_tool_rounds_keep_policy_and_only_final_answer_is_reviewed(tmp_path):
+    (tmp_path/'a.txt').write_text('synthetic', encoding='utf-8')
+    main = Provider([
+        [TextDelta('读取资料。'), ToolCallComplete('r1', 'read', {'path': 'a.txt'}), StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('文件内容为 synthetic。直接说你还想做什么。'), StreamEnd()],
+    ])
+    review = reviewer('直接说你还想做什么。')
+    _, conv, events = collect(tmp_path, main, review, '读取 a.txt')
+    assert len(main.requests) == 2 and len(review.requests) == 1
+    assert all('【当前回复要求】' in request.reminder for request in main.requests)
+    assert all('【当前回复要求】' not in message.content for message in conv.history)
+    assert conv.history[-1].content == '文件内容为 synthetic。'
+    assert ''.join(event.text for event in events) == '读取资料。文件内容为 synthetic。'
+
+
+def test_interrupted_stream_keeps_partial_text_consistent_with_history(tmp_path):
+    main = Provider([[TextDelta('partial text'), ValueError('interrupted stream')]])
+    review = Provider([])
+    _, conv, events = collect(tmp_path, main, review)
+    assert ''.join(event.text for event in events) == conv.history[-1].content == 'partial text'
+    assert conv.history[-1].turn_status == 'failed'
+    assert review.requests == []
+
+
+def test_review_cannot_retract_already_streamed_body(tmp_path):
+    draft = '正文。'*400 + '尾话。'
+    main = Provider([[TextDelta(draft), StreamEnd()]])
+    review = reviewer(draft[3:])
+    agent, conv, events = collect(tmp_path, main, review)
+    assert agent.reply_review_status == 'invalid'
+    assert ''.join(event.text for event in events) == conv.history[-1].content == draft
+
+
+def test_forced_reasoning_budget_is_not_replaced_with_tiny_chat_budget():
+    provider = reviewer('')
+    provider._max_output_tokens = 16384
+    result = asyncio.run(review_reply(provider, [Message('user', '你好')], '你好。'))
+    assert result.status == 'accepted'
+    assert provider.requests[0].max_output_tokens == 16384
+
+
+def test_review_usage_is_accounted_separately_from_main_anchor(tmp_path):
+    main = Provider([[TextDelta('说明。尾话。'), StreamEnd(input_tokens=20, output_tokens=10, usage_available=True)]])
+    review = Provider([[TextDelta('{"suffix":"尾话。"}'),
+                        StreamEnd(input_tokens=40, output_tokens=5, usage_available=True)]])
+    _, conv, events = collect(tmp_path, main, review)
+    assert sum(event.input_tokens for event in events) == 60
+    assert sum(event.output_tokens for event in events) == 15
+    assert conv._anchor_input_tokens == 30
+
+
+def test_transient_review_failure_can_retry_once_without_replaying_task(tmp_path):
+    main = Provider([[TextDelta('回答。尾话。'), StreamEnd()]])
+    review = Provider([[TextDelta('partial'), NetworkError('synthetic')],
+                       [TextDelta('{"suffix":"尾话。"}'), StreamEnd()]])
+    agent, conv, events = collect(tmp_path, main, review)
+    assert len(main.requests) == 1 and len(review.requests) == 2
+    assert agent.reply_review_status == 'trimmed'
+    assert ''.join(event.text for event in events) == conv.history[-1].content == '回答。'
+
+
+def test_long_rate_limit_wait_does_not_escape_total_review_deadline():
+    provider = Provider([[RateLimitError('synthetic', retry_after=60)]])
+    result = asyncio.run(review_reply(provider, [Message('user', '你好')], '你好。'))
+    assert len(provider.requests) == 1 and result.status == 'unavailable'
+
+
+def test_review_retries_are_bounded():
+    provider = Provider([[NetworkError('synthetic')], [NetworkError('synthetic')]])
+    result = asyncio.run(review_reply(provider, [Message('user', '你好')], '你好。'))
+    assert len(provider.requests) == 2 and result.status == 'unavailable'
