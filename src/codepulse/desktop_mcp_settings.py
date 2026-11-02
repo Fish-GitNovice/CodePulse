@@ -304,6 +304,9 @@ class McpToolsSection:
         if stale_frames:
             self.sections_list[:] = [entry for entry in self.sections_list if entry[2] not in stale_frames]
         self.render()
+        callback = getattr(self, 'on_refreshed', None)
+        if callable(callback):
+            callback()
 
     def render(self):
         live = dict(getattr(self.app_window, "mcp_summary", []) or [])
@@ -316,7 +319,7 @@ class McpToolsSection:
             members = sorted(groups[origin], key=lambda row: row["name"])
             if not members:
                 continue
-            title = f"工具服务 · {MCP_ORIGIN_LABELS[origin]}（{len(members)}）"
+            title = f"MCP 服务 · {MCP_ORIGIN_LABELS[origin]}（{len(members)}）"
             layout = self.make_section(self.page_layout, title)
             for row in members:
                 item = McpServerRow(row, self)
@@ -325,9 +328,9 @@ class McpToolsSection:
                 layout.addWidget(item)
             self._mount(layout.parentWidget())
         if not rows:
-            layout = self.make_section(self.page_layout, "工具服务 · MCP（0）")
+            layout = self.make_section(self.page_layout, "MCP 服务")
             layout.addWidget(_text_label(
-                "当前没有配置任何 MCP 工具服务。可在下方添加，或用终端 /mcp add —— 两者写同一个配置文件。"))
+                "连接外部工具服务，为 Agent 添加更多能力。"))
             self._mount(layout.parentWidget())
         self._render_add_section()
 

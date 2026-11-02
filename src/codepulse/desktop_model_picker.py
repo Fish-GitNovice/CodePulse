@@ -2,7 +2,7 @@
 from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, QStringListModel, Qt, Signal
 from PySide6.QtGui import QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (QAbstractItemView, QListView, QPushButton, QScrollArea,
-                               QStyledItemDelegate, QStyle, QVBoxLayout, QWidget)
+                               QSizePolicy, QStyledItemDelegate, QStyle, QVBoxLayout, QWidget)
 
 from . import desktop_theme as theme
 from .desktop_model_icons import model_icon_name
@@ -19,6 +19,12 @@ from .glass.surface import permission_icon
 class ModelReasoningSelector(GlassSelector):
     """Retain the model selector's data contract, with one trailing effort label."""
     activated = Signal(int)
+
+    # 模型名前的品牌标识。尺寸取 16（和收起态那枚图标一样），换档时不会「长大」。
+    LOGO = 16
+    LOGO_GAP = 6
+    # 留给模型名的净宽小于这个数就收起品牌标识，只保证名字可读。
+    MIN_TEXT = 40
 
     def __init__(self):
         super().__init__("选择模型")
@@ -53,6 +59,7 @@ class ModelReasoningSelector(GlassSelector):
         metrics = QFontMetrics(ui_font(14, 500))
         suffix = metrics.horizontalAdvance(self.level_text()) + 6 if self.level_text() else 0
         return QSize(min(360, max(85, metrics.horizontalAdvance(self.text()) + suffix
+                                 + self.LOGO + self.LOGO_GAP
                                  + FLAT_SELECTOR_PAD * 2 + FLAT_SELECTOR_ARROW
                                  + FLAT_SELECTOR_SLACK)), 32)
 
@@ -63,7 +70,7 @@ class ModelReasoningSelector(GlassSelector):
             if hover or self.paints_keyboard_focus() or self.popup is not None:
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("hover"))
-                painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 15, 15)
+                painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 2.0), 15, 15)
             if self.compact:
                 painter.drawPixmap((self.width() - 18) // 2, (self.height() - 18) // 2,
                                    permission_icon(model_icon_name(self.text()),
@@ -77,14 +84,26 @@ class ModelReasoningSelector(GlassSelector):
             suffix_width = metrics.horizontalAdvance(suffix) if suffix else 0
             # 模型名和推理等级是一组内容：左右留白一致，箭头单独占右侧。
             # 旧版把模型名钉在 x=6、右侧留 32，短名字看起来整体偏左。
-            text_width = max(1, self.width() - FLAT_SELECTOR_PAD * 2 - FLAT_SELECTOR_ARROW)
+            # 品牌标识固定贴左边距，文字整组右移 LOGO+间距——和收起态那枚图标
+            # 是同一个位置关系，展开/收起不会左右跳。
+            logo_space = self.LOGO + self.LOGO_GAP
+            # 挤到极限宽度时先把品牌标识让出去：85px 里「qw…」比一枚看不清的
+            # 图标有用（模型名才是用户要读的东西）。
+            if self.width() - FLAT_SELECTOR_PAD * 2 - FLAT_SELECTOR_ARROW - logo_space < self.MIN_TEXT:
+                logo_space = 0
+            text_width = max(1, self.width() - FLAT_SELECTOR_PAD * 2 - FLAT_SELECTOR_ARROW - logo_space)
             # Preserve an identifiable model name when the pane is narrow.
             # The selected effort remains available in the popup and accessibility label.
             if suffix and text_width-suffix_width-6 < min(64, metrics.horizontalAdvance(self.text())):
                 suffix, suffix_width = '', 0
             model_width = max(1, text_width - suffix_width - (6 if suffix else 0))
             model = elide(self.text(), font, model_width)
-            left = FLAT_SELECTOR_PAD
+            left = FLAT_SELECTOR_PAD + logo_space
+            if logo_space:
+                painter.drawPixmap(FLAT_SELECTOR_PAD, (self.height() - self.LOGO) // 2,
+                                   permission_icon(model_icon_name(self.text()),
+                                                   theme.token("ink_soft" if self.isEnabled() else "faint"),
+                                                   self.LOGO, dpr=self.devicePixelRatioF()))
             painter.setPen(theme.token_color("ink_soft" if self.isEnabled() else "faint"))
             draw_text_centred(painter, QRectF(left, 0, model_width, self.height()), model)
             if suffix:
@@ -136,7 +155,7 @@ class ModelSettingsRow(QPushButton):
             if self.underMouse() or self.hasFocus():
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("hover"))
-                painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 12, 12)
+                painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 2.0), 12, 12)
             font = ui_font(14, 400)
             painter.setFont(font)
             painter.setPen(theme.token_color("ink" if self.isEnabled() else "faint"))
@@ -190,7 +209,10 @@ class ModelSettingsPopup(GlassPopup):
             return
         self.active_row = row
         self.main_page.hide()
-        self.choice_page = CompactModelChoices(self, row.selector)
+        # 品牌标识只属于模型清单：推理等级（Low/High/Max）不是模型，套上去
+        # 只会落回 `generic` 那枚芯片图，用户报过「这里不用加上图案」。
+        self.choice_page = CompactModelChoices(self, row.selector,
+                                               show_logo=row.selector is self.selector)
         self.layout().addWidget(self.choice_page)
         self.setFixedHeight(2*(POPUP_MARGIN+5) + self.choice_page.sizeHint().height())
         self.layout().activate()
@@ -239,9 +261,20 @@ class ModelSettingsPopup(GlassPopup):
 
 
 class CompactModelChoiceRow(QPushButton):
-    def __init__(self, popup, index, title, checked):
+    # 模型名前的品牌标识。比胶囊上那枚大 2px：列表是逐行比对的地方，logo
+    # 要一眼能分出「哪几行是同一家」，缩到胶囊尺寸反而要凑近才认得出。
+    LOGO = 18
+    LOGO_GAP = 8
+
+    def __init__(self, popup, index, title, checked, show_logo=True):
         super().__init__(title, popup)
         self.popup, self.index, self.checked = popup, index, checked
+        self.show_logo = show_logo
+        self.icon_name = model_icon_name(title)
+        # 行宽只能由弹层决定，不能由模型名长度决定：QPushButton 的 sizeHint 跟着
+        # 文本走，一个 `anthropic/claude-…-20241022` 就能把滚动内容撑得比弹层还宽，
+        # 于是 elide 按撑宽后的宽度算、永远不生效，末行直接被窗口硬切掉。
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.label_font = ui_font(14, 500 if checked else 400, tracking=0)
         set_ui_height(self, POPUP_ROW_HEIGHT)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -255,12 +288,20 @@ class CompactModelChoiceRow(QPushButton):
             if self.underMouse() or self.hasFocus():
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("hover"))
-                painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 15, 15)
+                painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 2.0), 15, 15)
             font = self.label_font
             painter.setFont(font)
+            # logo 占掉左侧一段，文字整体右移同样宽度；右侧 42 是勾选标记的地盘。
+            logo_space = self.LOGO + self.LOGO_GAP if self.show_logo else 0
+            text_left = 10 + logo_space
+            text_width = max(1, self.width() - text_left - 42)
+            if logo_space:
+                painter.drawPixmap(10, (self.height()-self.LOGO)//2,
+                                   permission_icon(self.icon_name, theme.token("ink"),
+                                                   self.LOGO, dpr=self.devicePixelRatioF()))
             painter.setPen(theme.token_color("ink"))
-            draw_text_centred(painter, QRectF(10, 0, self.width()-42, self.height()),
-                              elide(self.text(), font, self.width()-42))
+            draw_text_centred(painter, QRectF(text_left, 0, text_width, self.height()),
+                              elide(self.text(), font, text_width))
             if self.checked:
                 pen = QPen(theme.token_color("ink_soft"), 1.4)
                 pen.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -277,13 +318,21 @@ class CompactModelChoiceRow(QPushButton):
 
 
 class _ModelChoiceDelegate(QStyledItemDelegate):
+    LOGO = CompactModelChoiceRow.LOGO
+    LOGO_GAP = CompactModelChoiceRow.LOGO_GAP
+
     def __init__(self, choices, parent):
         super().__init__(parent)
         self.choices = choices
+        self.show_logo = getattr(choices, "show_logo", True)
         self.refresh_typography()
 
     def refresh_typography(self):
         self.fonts = [ui_font(14, 400), ui_font(14, 500)]
+
+    def icon_for(self, index):
+        """与按钮行同一套解析，列表长短两张皮不该有两种品牌标识。"""
+        return model_icon_name(str(index.data() or ''))
 
     def sizeHint(self, option, index):
         return QSize(100, ui_px(POPUP_ROW_HEIGHT))
@@ -291,7 +340,7 @@ class _ModelChoiceDelegate(QStyledItemDelegate):
     def paint(self, painter, option, index):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        rect = QRectF(option.rect).adjusted(1, 1, -1, -1)
+        rect = theme.inside_stroke_rect(painter, QRectF(option.rect), 2.0)
         if option.state & (QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_Selected):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(theme.token_color('hover'))
@@ -299,9 +348,15 @@ class _ModelChoiceDelegate(QStyledItemDelegate):
         checked = index.row() == self.choices.selector.currentIndex()
         font = self.fonts[checked]
         painter.setFont(font)
+        logo_space = self.LOGO + self.LOGO_GAP if self.show_logo else 0
+        if logo_space:
+            painter.drawPixmap(QPointF(rect.left()+9, rect.center().y() - self.LOGO/2),
+                               permission_icon(self.icon_for(index), theme.token('ink'),
+                                               self.LOGO, dpr=self.choices.devicePixelRatioF()))
         painter.setPen(theme.token_color('ink'))
-        draw_text_centred(painter, rect.adjusted(10, 0, -32, 0),
-                          elide(str(index.data() or ''), font, max(1, int(rect.width())-42)))
+        draw_text_centred(painter, rect.adjusted(10+logo_space, 0, -32, 0),
+                          elide(str(index.data() or ''), font,
+                                max(1, int(rect.width())-42-logo_space)))
         if checked:
             pen = QPen(theme.token_color('ink_soft'), 1.4)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -322,9 +377,11 @@ class _ModelChoiceList(QListView):
 class CompactModelChoices(QWidget):
     """Embedded choice page; the owning popup remains the only window."""
 
-    def __init__(self, root, selector):
+    def __init__(self, root, selector, show_logo=True):
         super().__init__(root)
         self.root, self.selector = root, selector
+        # 品牌标识只对模型清单有意义；推理等级没有品牌，画出来会落回通用芯片图。
+        self.show_logo = bool(show_logo)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self.rows = []
@@ -357,7 +414,8 @@ class CompactModelChoices(QWidget):
         choices.setContentsMargins(0, 0, 0, 0)
         choices.setSpacing(0)
         for index, item in enumerate(selector.items):
-            row = CompactModelChoiceRow(self, index, item[0], index == selector.currentIndex())
+            row = CompactModelChoiceRow(self, index, item[0], index == selector.currentIndex(),
+                                        show_logo=self.show_logo)
             choices.addWidget(row)
             self.rows.append(row)
         self.scroll = scroll

@@ -38,6 +38,7 @@ from .agent import MAX_ITERATIONS, Agent, Event
 # 能力模式（性能挡位）的档位定义、提示词约束与 token 预算收敛在 codepulse.capability，
 # 终端版与桌面端共用同一份，避免两端漂移。这里保留同名导出，历史导入路径继续可用。
 from .capability import CAPABILITY_DIRECTIVES, CAPABILITY_TOKEN_BUDGET, apply_output_budget
+from .background import background_scope
 from .compact import ContextManager
 from .compact.manager import CompactEvent
 from .desktop_mcp import DesktopMCP
@@ -378,7 +379,8 @@ class TurnRunner:
                     **{name: 'connected' for name in mcp.manager.clients},
                     **{name: 'failed' for name in mcp.manager.errors}}, 'startup': {
                         **startup, 'duration_ms': round((time.perf_counter() - startup_started) * 1000, 3)}}
-                with with_cwd(active_cwd):
+                with with_cwd(active_cwd), background_scope(
+                        self.project, getattr(controller, "session_id", "") or getattr(self, "session_id", "")):
                     stream = controller.run(self.agent) if controller is not None else self.agent.run(self.conversation)
                     async for event in stream:
                         messages.put(events.ModelEvent(event))

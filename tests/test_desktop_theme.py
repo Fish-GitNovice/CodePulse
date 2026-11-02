@@ -26,6 +26,24 @@ def _restore_light_theme():
 # ── 调色板本身 ────────────────────────────────────────────────
 
 @pytest.mark.parametrize('mode', [theme.LIGHT, theme.DARK])
+def test_group_divider_stands_out_from_the_popup_surface(mode):
+    """弹层里的分组线必须比卡面**亮**够，否则整块菜单读成一整片。
+
+    深色档曾经直接复用 `border`（#2a2a2c）画菜单分隔线，而卡面是 `sheet`
+    （#2c2c2e）——差 2 个灰阶，肉眼完全看不见（用户 2026-11-02 截图：右键菜单
+    没有层次）。分组线是"卡面内部"的线，方向必须朝上抬，不能跟着外轮廓往深走。
+    """
+    theme.set_theme(mode)
+    surface = theme.token_color('sheet').lightness()
+    divider = theme.token_color('divider').lightness()
+    gap = abs(divider - surface)
+    # 方向由档位决定：浅色档卡面是白的，线只能往深走；深色档反过来，线要比卡面亮。
+    if mode == theme.DARK:
+        assert divider > surface, f"深色档分组线落在卡面下：divider {divider} / sheet {surface}"
+    assert gap >= 10, f"{mode} 档分组线只差 {gap} 个灰阶，肉眼读不出分组"
+
+
+@pytest.mark.parametrize('mode', [theme.LIGHT, theme.DARK])
 @pytest.mark.parametrize('ratio', [1., 1.25, 1.5, 2.])
 def test_separators_match_sidebar_color_and_single_physical_pixel(mode, ratio):
     from codepulse.desktop_ui import draw_hairline
@@ -393,9 +411,9 @@ def test_acrylic_tint_follows_the_theme_and_packs_abgr():
     dark = desktop_glass.acrylic_tint()
 
     assert light != dark
-    assert dark & 0xFF == 20              # R —— 低字节
+    assert dark & 0xFF == 23              # R —— 低字节
     assert dark >> 8 & 0xFF == 23         # G
-    assert dark >> 16 & 0xFF == 28        # B
+    assert dark >> 16 & 0xFF == 23        # B
     assert dark >> 24 & 0xFF == 48        # A —— 深色档要压得更实
     assert light >> 24 & 0xFF == 16       # 浅色档维持原来那个几乎全透明的值
     assert light == 0x10F5F3F2            # 浅色档就是改造前那个字面量，一个 bit 都不能变

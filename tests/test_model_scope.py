@@ -11,6 +11,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
 from codepulse import desktop_glass, model_scope
+from codepulse.desktop_preferences_ui import category_row
 from codepulse.config import load, project_config_path
 from codepulse.session.projects import ProjectRegistry
 from test_desktop_redesign import app, settle  # noqa: F401
@@ -321,7 +322,7 @@ def test_settings_do_not_offer_a_scope_switch(client, tmp_path):
     client.user_config_path = shared
 
     client._open_settings_now()
-    client._settings_dialog.findChild(QListWidget, "settingsCategories").setCurrentRow(1)
+    client._settings_dialog.findChild(QListWidget, "settingsCategories").setCurrentRow(category_row("models"))
     assert client._settings_dialog.findChild(QComboBox, "settingsModelScope") is None
 
     # 范围切换仍然会换掉清单与配置路径（入口在设置之外）。

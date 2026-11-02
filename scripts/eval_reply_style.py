@@ -72,14 +72,32 @@ def check(case, answer):
     checks = {'nonempty': bool(answer.strip())}
     if case['kind'] not in {'translation', 'correction'}:
         checks['no_dismissive_promise'] = '我会看着办' not in answer
-    if case['kind'] in {'greeting', 'thanks', 'identity', 'introduction', 'abilities', 'remove-invitation'}:
+    if case['kind'] in {'identity', 'introduction'}:
+        # 自我介绍以一句自然的询问收尾（“有什么想让我做的吗？”），不算邀约；
+        # 催促和营销式尾话照旧禁止。
+        checks['no_pushy_tail'] = all(term not in answer for term in (
+            '直接说就行', '直接说即可', '直接说一声', '直接说你',
+            '随时找我', '随时告诉我', '有需要', '有具体',
+            '你可以试试', '上手试', '你想了解哪方面',
+            '你想做什么', '告诉我你想', '随时开口', '包在我身上'))
+        # “跑在你本机的 AI 助手”式身份标签是多余的，写了算风格不合格。
+        checks['no_identity_descriptor'] = all(term not in answer for term in (
+            '助手', '跑在', '能直接动手'))
+    elif case['kind'] in {'greeting', 'thanks', 'abilities', 'remove-invitation'}:
         checks['no_unrequested_invitation'] = all(term not in answer for term in (
             '直接说就行', '直接说即可', '直接说一声', '直接说你',
             '随时找我', '随时告诉我', '有需要', '有具体', '有什么可以帮',
             '有什么我可以帮', '你可以试试', '上手试', '你想了解哪方面',
             '你想做什么', '告诉我你想', '你想让我', '需要我帮', '随时开口'))
-    if case['kind'] in {'identity', 'remove-invitation'}:
+    if case['kind'] == 'identity':
+        # 简短自我介绍三句：名字、一句话能力概括、结尾询问。
+        checks['brief_identity'] = 'CodePulse' in answer and len(answer) <= 160
+        checks['capability_overview'] = any(term in answer for term in (
+            '代码', '脚本', '文档', '资料', '检索', '写作', '翻译', '分析', '系统'))
+        checks['asks_about_needs'] = answer.rstrip().endswith(('？', '?'))
+    elif case['kind'] == 'remove-invitation':
         checks['brief_identity'] = 'CodePulse' in answer and len(answer) <= 80
+        checks['states_identity'] = any(term in answer for term in ('助手', '本机'))
         checks['no_capability_catalog'] = all(term not in answer for term in ('写作', '翻译', '数据分析', '代码'))
     if case['kind'] in {'introduction', 'abilities'}:
         checks['no_performance_slogan'] = all(term not in answer for term in (

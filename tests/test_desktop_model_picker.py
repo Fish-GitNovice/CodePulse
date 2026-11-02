@@ -1,6 +1,6 @@
 """Single-popup navigation, model changes and persisted reasoning effort."""
 import pytest
-from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QEnterEvent, QImage, QPainter, QRegion
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
@@ -217,6 +217,122 @@ def test_clicking_the_model_chip_closed_drops_the_hover_fill(app, monkeypatch):
         assert sample().alpha() == 0, "收起弹窗后不应留下悬停/聚焦灰底"
     finally:
         chip.close()
+
+
+def test_long_model_name_elides_instead_of_widening_the_popup(client):
+    """一个超长模型名不该把行撑得比弹层还宽——那样 elide 永不生效，末行被硬切。"""
+    from dataclasses import replace
+
+    from codepulse.config import ProviderConfig
+    from codepulse.desktop_ui import elide
+
+    long_name = "anthropic-claude-3-5-sonnet-20241022-thinking-preview"
+    client.providers = list(client.providers) + [
+        replace(client.providers[0], name="long", model=long_name)]
+    client._rebuild_provider_menu()
+    client.provider_menu.showPopup()
+    root = client.provider_menu.popup
+    root.open_choices(root.rows[0])
+    QApplication.processEvents()
+    page = root.choice_page
+    row = page.rows[-1]
+    assert row.text() == long_name
+    assert row.width() <= page.width(), "行宽应跟随弹层，而不是被模型名撑开"
+    text_width = row.width() - 10 - row.LOGO - row.LOGO_GAP - 42
+    shown = elide(row.text(), row.label_font, text_width)
+    assert shown != long_name and shown.endswith("…")
+    root.close()
+
+
+def _ink_pixels(image, width):
+    """数一数图标区域里真正画上去的像素，用来区分「有标识」和「空着」。"""
+    return sum(1 for x in range(width) for y in range(image.height())
+               if image.pixelColor(x, y).alpha() > 20)
+
+
+def _render(widget):
+    """把控件单独画到透明底图上，供像素/调用断言使用。"""
+    image = QImage(widget.size(), QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    widget.render(painter, QPoint())
+    painter.end()
+    return image
+
+
+def test_only_the_model_page_draws_brand_marks(client, monkeypatch):
+    """推理等级不是模型：Low/High/Max 行不画图案（否则会落回通用芯片图）。"""
+    from PySide6.QtGui import QPixmap
+
+    from codepulse import desktop_model_picker as picker
+
+    drawn = []
+    monkeypatch.setattr(picker, "permission_icon",
+                        lambda name, *args, **kwargs: drawn.append(name) or QPixmap(1, 1))
+
+    root, effort_page = open_effort(client)
+    assert not effort_page.show_logo
+    # 打开弹层时胶囊自己会重绘一次（它上面确实有品牌标识），只数行内画的。
+    drawn.clear()
+    for row in effort_page.rows:
+        _render(row)
+    assert drawn == [], "推理等级行不该画品牌标识"
+
+    root.show_main_page()
+    root.open_choices(root.rows[0])
+    QApplication.processEvents()
+    assert root.choice_page.show_logo
+    drawn.clear()
+    for row in root.choice_page.rows:
+        _render(row)
+    assert drawn, "模型清单仍要保留品牌标识"
+
+
+def test_model_choice_rows_carry_the_brand_mark(client):
+    """展开的模型清单每一行都带品牌标识，和胶囊上那枚是同一个来源。"""
+    client.provider_menu.showPopup()
+    root = client.provider_menu.popup
+    root.open_choices(root.rows[0])
+    QApplication.processEvents()
+    row = root.choice_page.rows[0]
+    assert row.text() == 'deepseek-v4-pro'
+    assert row.icon_name.endswith('/deepseek'), "行图标应与胶囊一致地按模型名解析"
+
+    image = QImage(row.size(), QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    row.render(painter, QPoint())
+    painter.end()
+    assert _ink_pixels(image, 10 + row.LOGO) > 20, "logo 区域应画出图形，而不是留白"
+
+
+def test_large_catalog_delegate_carries_the_same_brand_mark(app):
+    """>80 个模型走 view 分支，委托绘制的行不能少了品牌标识。"""
+    from PySide6.QtCore import QStringListModel
+    from PySide6.QtWidgets import QStyleOptionViewItem
+    from codepulse.desktop_model_picker import _ModelChoiceDelegate
+
+    class _Choices(QWidget):
+        class _Selector:
+            def currentIndex(self):
+                return -1
+        selector = _Selector()
+
+    choices = _Choices()
+    delegate = _ModelChoiceDelegate(choices, choices)
+    model = QStringListModel(['qwen3.6-flash', 'acme-private-v1'], choices)
+    assert delegate.icon_for(model.index(0, 0)).endswith('/qwen')
+    assert delegate.icon_for(model.index(1, 0)) == 'model-logos/generic'
+
+    option = QStyleOptionViewItem()
+    option.rect = QRect(0, 0, 240, 30)
+    image = QImage(240, 30, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    delegate.paint(painter, option, model.index(0, 0))
+    painter.end()
+    assert _ink_pixels(image, 10 + delegate.LOGO) > 20
+    choices.deleteLater()
 
 
 def test_reasoning_choice_survives_reopening_without_changing_verbosity(client):

@@ -184,6 +184,12 @@ def shell_tool_card(arguments, output, *, failed, state, parent=None):
         data, trailing = None, ''
     parts = ['$ ' + str(arguments.get('command') or '等待工具参数…')]
     if isinstance(data, dict):
+        if data.get('background'):
+            # 后台任务没有 stdout/exit_code：这一轮只确认"起来了"，输出在胶囊面板里看。
+            title_line = f"已在后台运行（{data.get('terminal_id', '未知 id')}）"
+            if data.get('description'):
+                title_line += f" · {data['description']}"
+            parts.append(title_line)
         for key in ('stdout', 'stderr'):
             if data.get(key):
                 parts.append(str(data[key]).rstrip('\r\n'))

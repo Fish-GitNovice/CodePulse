@@ -16,7 +16,7 @@ class ThemeToggleButton(QPushButton):
         super().__init__(window)
         self.owner = window
         self.setObjectName('themeToggle')
-        self.setFixedSize(30, 30)
+        self.setFixedSize(32, 32)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.clicked.connect(lambda: toggle_theme(window))
@@ -36,7 +36,7 @@ class ThemeToggleButton(QPushButton):
             if self.isDown():
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color('hover'))
-                painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 5, 5)
+                painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 2.0), 5, 5)
             pen = QPen(theme.token_color('ink_soft' if self.underMouse() or self.hasFocus() else 'muted'), 1.6)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
@@ -58,17 +58,18 @@ class ThemeToggleButton(QPushButton):
 
 
 class ThemeReveal(QWidget):
-    """Composite two native-resolution frames, then return to the live UI."""
+    """Reveal a cached idle frame or the live UI through an expanding circle."""
     DURATION_MS = 560
 
-    def __init__(self, window, snapshot, origin):
+    def __init__(self, window, snapshot, origin, *, live=False):
         super().__init__(window)
         self.setObjectName('themeReveal')
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_NoMousePropagation)
-        # The overlay paints every pixel. Qt can skip repainting the whole
-        # transcript/tree under it on each animation tick.
-        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        # Idle overlays paint every pixel and avoid repainting the tree below;
+        # live overlays leave the revealed circle transparent to that tree.
+        self.live = live
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, not live)
         self.snapshot = snapshot
         self.target_snapshot = QPixmap()
         self.origin = QPointF(origin)
@@ -90,13 +91,22 @@ class ThemeReveal(QWidget):
         # No event loop runs between hide/grab/show, so the freshly styled
         # window is captured without flashing it before the reveal starts.
         self.hide()
-        self.target_snapshot = self.parentWidget().grab()
+        if not self.live:
+            self.target_snapshot = self.parentWidget().grab()
         self.show()
         self.raise_()
         # Theme stylesheet polishing may reset this attribute; restore it only
         # after the new palette and the overlay's show event have settled.
-        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, not self.live)
         self.animation.start()
+
+    def use_live_target(self):
+        # Keep the old frame outside the circle while newly revealed widgets
+        # paint normally. Starting a turn must not cancel an in-flight reveal.
+        self.live = True
+        self.target_snapshot = QPixmap()
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+        self.update()
 
     def set_radius(self, radius):
         self.radius = float(radius)
@@ -107,6 +117,10 @@ class ThemeReveal(QWidget):
         circle.addEllipse(self.origin, self.radius, self.radius)
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            if self.live:
+                outside = QPainterPath()
+                outside.addRect(QRectF(self.rect()))
+                painter.setClipPath(outside.subtracted(circle))
             painter.drawPixmap(0, 0, self.snapshot)
             if not self.target_snapshot.isNull():
                 painter.setClipPath(circle)
@@ -141,18 +155,16 @@ def toggle_theme(window):
         return False
     target = theme.LIGHT if theme.is_dark() else theme.DARK
     window._dismiss_topbar_menu()
-    # A cached-frame reveal freezes every visible progress indicator and stream
-    # for its entire duration, even though their timers keep running underneath.
-    # Active turns must keep painting the live widget tree instead.
+    # Active turns reveal the live tree so streaming and progress keep painting.
     transcript = getattr(window, 'transcript', None)
     activity = transcript.activity() if transcript is not None else None
     running = (getattr(window, 'busy', False) or getattr(transcript, 'busy', False)
                or activity is not None and activity.running)
-    snapshot = window.grab() if window.isVisible() and not running else None
+    snapshot = window.grab() if window.isVisible() else None
     reveal = None
     if snapshot is not None and not snapshot.isNull():
         origin = window.rect().topRight()
-        reveal = ThemeReveal(window, snapshot, origin)
+        reveal = ThemeReveal(window, snapshot, origin, live=bool(running))
         window._theme_reveal = reveal
         reveal.show()
         reveal.raise_()

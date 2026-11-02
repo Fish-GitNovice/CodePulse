@@ -13,8 +13,8 @@ QFont、偏好默认值、设置里的下拉）都从这里取，别就地再写
 from pathlib import Path
 from functools import lru_cache
 
-from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QFont, QFontDatabase, QFontMetricsF, QGuiApplication, QPainter
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetricsF, QGuiApplication, QImage, QPainter
 
 from .font_catalog import BODY_SIZE, FONT_FAMILY, FONT_STACK, FONT_STACK_CSS, UI_SIZE, font_css, font_families, font_weight
 
@@ -106,6 +106,64 @@ def draw_text_centred(painter, rect, text, flags=Qt.AlignmentFlag.AlignLeft
     painter.translate(0.0, -visual_centre_shift(painter.font()))
     painter.drawText(QRectF(rect), flags, text)
     painter.restore()
+
+
+# 单枚字形的居中基线缓存：(font.key(), 字形, dpr, 盒宽, 盒高) → 逻辑基线 y。
+_GLYPH_BASELINES: dict[tuple, float] = {}
+
+
+def glyph_centred_baseline(font: QFont, glyph: str, dpr: float,
+                           box_width: float, box_height: float) -> float:
+    """返回基线 y（逻辑像素）：在 ``box_width × box_height`` 的盒里按 advance
+    居中画 ``glyph`` 时，**墨迹盒**的正中落在盒心，上下留白相等。
+
+    两件事让"按字体度量居中"不可靠，这里改用真渲染搜基线：
+
+    - ``tightBoundingRect`` 是字形设计盒不是墨迹盒——U+2212 的设计盒下沿压在
+      基线上、盒内下半截是空的（Segoe UI 17px 实测盒 5.5 高、墨迹只有 1px），
+      按它居中会让「−」整体偏上；
+    - 这套字栈渲染时基线向整设备像素吸附，理想基线的小数相位和探针差 0.5
+      个设备像素就会让墨迹跳 1 行（150% 缩放下肉眼可见）。
+
+    所以探针直接按按钮的尺寸与落笔位置画，理想值附近按 0.5 设备像素格试
+    几个候选基线，取墨迹盒最居中的那个。按（字体, 字形, dpr, 盒）缓存。
+    """
+    key = (font.key(), glyph, round(dpr, 2), box_width, box_height)
+    hit = _GLYPH_BASELINES.get(key)
+    if hit is not None:
+        return hit
+    scale = dpr if dpr > 0 else 1.0
+    metrics = QFontMetricsF(font)
+    advance = metrics.horizontalAdvance(glyph)
+    width = max(2, round(box_width * scale))
+    height = max(2, round(box_height * scale))
+    target = height / 2.0
+
+    def ink_centre(baseline: float) -> float:
+        """按按钮同款画法渲染一枚字形，返回**可见**墨迹盒中线（设备像素）。
+
+        阈值 64/255 ≈ 四分之一覆盖率，和肉眼（以及验收脚本按亮度差 40
+        的口径）看到的墨迹一致；把肉眼看不见的抗锯齿晕算进来会把
+        「×」这类对角字形的中线带偏一行。
+        """
+        image = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        painter.scale(scale, scale)
+        painter.setFont(font)
+        painter.setPen(QColor(255, 255, 255))
+        painter.drawText(QPointF(box_width / 2 - advance / 2, baseline), glyph)
+        painter.end()
+        rows = [y for y in range(height)
+                if any(image.pixelColor(x, y).alpha() > 64 for x in range(width))]
+        return (rows[0] + rows[-1] + 1) / 2 if rows else target
+
+    probe = metrics.ascent()
+    ideal = probe + (target - ink_centre(probe)) / scale
+    candidates = [ideal + delta / scale for delta in (-1.0, -.5, 0.0, .5, 1.0)]
+    best = min(candidates, key=lambda y: (abs(ink_centre(y) - target), abs(y - ideal)))
+    _GLYPH_BASELINES[key] = best
+    return best
 
 LIGHT_INK = "#202124"
 LIGHT_MUTED = "#767779"

@@ -5,11 +5,12 @@ import re
 from PySide6.QtCore import QEvent, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMenu,
+    QApplication, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
     QProgressBar, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from . import desktop_theme as theme
+from .desktop_menu import rounded_menu
 from .desktop_typography import set_ui_height
 
 # 启动期预热的隐藏视图（含 profile）。首次创建 QWebEngineView/Profile 会同步
@@ -368,9 +369,8 @@ class WorkspaceBrowser(QWidget):
             download.cancel()
 
     def show_menu(self):
-        menu = QMenu(self)
-        from .desktop_popup import MENU_FONT_STYLE
-        theme.style_widget(menu, MENU_FONT_STYLE)
+        # 与项目菜单、终端菜单同一种圆角卡片（原生 QMenu 是直角方窗）。
+        menu = rounded_menu(self)
         menu.addAction('在系统浏览器打开', lambda: QDesktopServices.openUrl(browser_url(self.url.text(), self.root)))
         menu.addAction('复制地址', lambda: QApplication.clipboard().setText(self.url.text()))
         menu.addSeparator()

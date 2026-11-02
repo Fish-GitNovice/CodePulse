@@ -7,6 +7,7 @@ from PySide6.QtWidgets import QApplication, QComboBox, QLineEdit, QListWidget, Q
 import pytest
 
 from codepulse.agent import Agent, Event
+from codepulse.desktop_preferences_ui import category_row
 from codepulse.config import load, project_config_path
 from codepulse.desktop_events import Finished, ModelEvent
 from codepulse.desktop_settings_widgets import SettingsSwitch
@@ -36,7 +37,11 @@ def drain(window):
 def test_every_settings_entry_works_without_stopping_the_turn(window, monkeypatch, entry):
     reply = start_turn(window, monkeypatch)
     if entry == "sidebar":
-        window.sidebar_navigation.settings_destination.click()
+        # 侧栏底部是账号胶囊，「设置」是账号面板里的一项（原来那行「设置」已并入面板）。
+        chip = window.sidebar_navigation.account_chip
+        chip.click()
+        QApplication.processEvents()
+        chip.popup.rows["设置"].click()
     elif entry == "shortcut":
         shortcut = next(item for item in window.findChildren(QShortcut) if item.key().toString() == "Ctrl+,")
         shortcut.activated.emit()
@@ -125,7 +130,7 @@ def test_runtime_preferences_save_for_later_turn_without_replacing_active_agent(
     window.open_settings()
     QApplication.processEvents()
     dialog = window._settings_dialog
-    dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(1)
+    dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(category_row('models'))
     page = window._settings_builder._models_page
     page._edit(0)
     page._editor._api_key.setText("next-turn-key")
@@ -133,7 +138,7 @@ def test_runtime_preferences_save_for_later_turn_without_replacing_active_agent(
     mode = dialog.findChild(QComboBox, "settingsPermission")
     mode.setCurrentIndex(mode.findData("bypassPermissions"))
     assert dialog.findChild(QSpinBox, "settingsMaxIterations") is None
-    dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(2)
+    dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(category_row('tools'))
     dialog.findChild(SettingsSwitch, "settingsTool_run").setChecked(True)
     assert load(project_config_path(window.project)).providers[0].api_key == "next-turn-key"
     assert window.providers[0].api_key == "next-turn-key"

@@ -29,7 +29,9 @@ LONG_CODE = (
 # 之前这里复用 LONG_CODE，两档宽度恰好折成 4 行和 5 行（余量约 0.05 行），字体度量
 # 动一点点，断言就会在没有任何回归的情况下翻红。
 REFLOW_CODE = (
-    "result = calculate_total(" + ", ".join(f"value_{index}" for index in range(50)) + ")\n"
+    # 长行要足够长：输入卡封顶收到 680 后，宽/窄两档的卡片宽度只差约 60px，
+    # 短长行在两档里会折出同样的行数，"窄列必须多折行"的前置断言就失效了。
+    "result = calculate_total(" + ", ".join(f"value_{index}" for index in range(150)) + ")\n"
     "count = len(result)\n"
     "print(count)"
 )
@@ -585,7 +587,9 @@ def test_scrollbar_gutter_does_not_change_composer_alignment(window, qapp, windo
     composer_right = right_edge(window.composer, window)
     bar = window.transcript.verticalScrollBar()
     scrollbar_left = bar.mapTo(window, QPoint(0, 0)).x()
-    assert scrollbar_left - composer_right >= 14
+    # 留白取 max(25, 滚动条宽度)：滚动条比 25 宽时卡片右缘正好落在槽位左缘上，
+    # 既不越过正文，也不再额外留 14px 净空（那会把两侧留白抬到 42/46）。
+    assert scrollbar_left - composer_right >= 0
     stage_right = window.stage.mapTo(window, QPoint(0, 0)).x() + window.stage.width()
     assert abs(scrollbar_left + bar.width() - stage_right) <= 1
     # The reference puts the scrollbar on the window's absolute right edge,
@@ -594,7 +598,7 @@ def test_scrollbar_gutter_does_not_change_composer_alignment(window, qapp, windo
     assert abs(right_edge(user.user_bubble, window) - composer_right) <= 2
     for card in cards_and_buttons(message)[0]:
         card_right = message.body.viewport().mapTo(window, QPoint(0, 0)).x() + card.right()
-        assert scrollbar_left - card_right >= 14
+        assert scrollbar_left - card_right >= 0
 
 
 def test_smaller_default_font_applies_without_overwriting_theme(window, qapp):

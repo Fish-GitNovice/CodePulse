@@ -25,7 +25,8 @@ def test_size_changes_sidebar_settings_and_chat_together(window, size):
     change_size(window, size)
     assert ui_font(14).pixelSize() == size
     assert brand.font().pixelSize() == typography.ui_px(17)
-    assert window.recent_heading.font().pixelSize() == typography.ui_px(12)
+    # 侧栏分区标题 11px（参考图里「空间 (2)」比正文小一档，2026-11-01 从 12 改的）。
+    assert window.recent_heading.font().pixelSize() == typography.ui_px(11)
     assert window.input.font().pixelSize() == size
     assert window.close_button.height() == window.window_bar.height()
     assert message.body.font().pixelSize() == size
@@ -283,7 +284,7 @@ def test_inline_approval_uses_current_size_and_reflows_live(window, qapp):
 
 def test_permission_config_dialog_reflows_with_current_scale(window, qapp, tmp_path):
     from types import SimpleNamespace
-    from codepulse.desktop_permission_trust import PermissionConfigDialog
+    from codepulse.desktop_permission_trust import DIALOG_WIDTH, PermissionConfigDialog
     window.resize(1440, 1000)
     rules = SimpleNamespace(trust=SimpleNamespace(approvals=lambda: {}))
     policy = SimpleNamespace(path=tmp_path / "permissions.yaml", summary="确认额外目录权限", scope="project", pending=True)
@@ -292,11 +293,43 @@ def test_permission_config_dialog_reflows_with_current_scale(window, qapp, tmp_p
     try:
         for size in (24, 12, 18, 14):
             change_size(window, size)
-            assert dialog.width() == typography.ui_px(620)
-            assert dialog.details.font().pixelSize() == typography.ui_px(15)
+            assert dialog.width() == typography.ui_px(DIALOG_WIDTH)
+            assert dialog.details.font().pixelSize() == typography.ui_px(12)
             assert dialog.trust_button.height() >= dialog.trust_button.fontMetrics().height()
+            assert dialog.height() >= dialog.details.height()
     finally:
         dialog.reject()
+
+
+def test_permission_config_dialog_fits_its_rule_box_to_the_rules(window, qapp, tmp_path):
+    """规则框高度跟着规则条数走：旧版固定 180px，两条规则也铺一块空面板。"""
+    from types import SimpleNamespace
+    from codepulse.desktop_permission_trust import CODE_SIZE, PermissionConfigDialog
+
+    rules = SimpleNamespace(trust=SimpleNamespace(approvals=lambda: {}))
+
+    def build(summary):
+        policy = SimpleNamespace(path=tmp_path / "permissions.local.yaml", summary=summary,
+                                 scope="project", pending=True)
+        dialog = PermissionConfigDialog(window, rules, policy)
+        dialog.ensurePolished()
+        return dialog
+
+    few = build("allow: find(**/*)\nallow: mcp__fetch__fetch(*)")
+    many = build("\n".join(f"allow: rule_{i}(**/*)" for i in range(40)))
+    try:
+        assert few.details.height() < typography.ui_px(90)
+        assert many.details.height() > few.details.height()
+        # 封顶后由面板内部滚动，弹窗不会跟着规则条数无限长高。
+        assert many.details.height() <= typography.ui_px(180)
+        # 规则内容是代码，必须是等宽字（宽度与界面正文那族不同，这里按墨宽判定）。
+        from PySide6.QtGui import QFontMetricsF
+        metrics = QFontMetricsF(few.details.font())
+        assert metrics.horizontalAdvance("W") == metrics.horizontalAdvance("i")
+        assert few.details.font().pixelSize() == typography.ui_px(CODE_SIZE)
+    finally:
+        few.reject()
+        many.reject()
 
 
 def test_sidebar_reflows_without_replacing_conversations(window):

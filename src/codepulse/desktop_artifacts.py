@@ -202,7 +202,7 @@ class ArtifactCard(QPushButton):
                      if self.underMouse() or self._keyboard_focus else 'artifact_bg')
             painter.setBrush(theme.token_color(token))
             radius = ui_px(16)
-            painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), radius, radius)
+            painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 2.0), radius, radius)
             icon_size = ui_px(34)
             paint_icon(painter, artifact_icon(self.path), theme.token('muted'),
                        QRect(ui_px(14), (self.height()-icon_size)//2, icon_size, icon_size))

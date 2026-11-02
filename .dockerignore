@@ -1,0 +1,17 @@
+**
+!services/
+!services/auth/
+!services/auth/requirements.txt
+!services/auth/manage.py
+!services/auth/auth_service/
+!services/auth/auth_service/**
+!src/
+!src/codepulse/
+!src/codepulse/account/
+!src/codepulse/account/web/
+!src/codepulse/account/web/**
+**/__pycache__
+**/*.pyc
+**/*.sqlite3*
+**/.env
+**/.env.*

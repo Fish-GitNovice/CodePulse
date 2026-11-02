@@ -377,17 +377,14 @@ def paint_lens(painter, rect, radius, *, strength=1.0, hover=False):
     小块纸，hover 只把纸色抬一档。保留函数名与参数，调用点不需要改。
     """
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    area = QRectF(rect).adjusted(.6, .6, -.6, -.6)
+    area = QRectF(rect)
     radius = min(radius, area.height() / 2)
-    path = QPainterPath()
-    path.addRoundedRect(area, radius, radius)
     fill = QColor(theme.token("sheet_alt" if hover else "sheet"))
     fill.setAlpha(255 if hover else round(245 * min(1.2, max(.55, strength))))
-    painter.fillPath(path, fill)
     edge = QColor(theme.token("border_strong" if hover else "border"))
     edge.setAlpha(230 if hover else 190)
-    painter.setPen(theme.outline_pen(edge))
-    painter.drawPath(path)
+    # 面和线分开：线走内侧（`paint_surface`），不再与填充共用同一条边界路径。
+    theme.paint_surface(painter, area, radius, fill=fill, border=edge)
 
 
 def window_corner_radius(widget) -> int:
@@ -467,10 +464,10 @@ def paint_panel_surface(widget, painter, name):
     # filling a rectangle through a raster clip produces a stepped silhouette.
     painter.fillPath(surface, fill)
     if name == "sidebar":
-        # 发丝分隔线取代原来的玻璃高光边界。
-        pen = theme.border_pen()
-        painter.setPen(pen)
-        x = widget.width() - .5
+        # 发丝分隔线取代原来的玻璃高光边界。半个**物理**像素内缩，线整格落在
+        # 侧栏最后一列里；按逻辑半像素缩放在 150% 上会落进两列之间。
+        painter.setPen(theme.border_pen())
+        x = widget.width() - .5 / (widget.devicePixelRatioF() or 1.0)
         painter.drawLine(QPointF(x, 18), QPointF(x, widget.height() - 18))
     return True
 

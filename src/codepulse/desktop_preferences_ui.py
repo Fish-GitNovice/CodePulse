@@ -11,8 +11,29 @@ from . import desktop_theme as theme
 from .desktop_settings_widgets import CenteredSettingsPage, SettingsSwitch, SettingRow, FontSizeChoice
 from .desktop_ui import AnimatedComboBox, ui_font
 from .desktop_typography import ui_px
-from .desktop_tools import BUILTIN_TOOLS, tool_label
+from .desktop_tools import BUILTIN_TOOLS
+from .desktop_tools_settings import BuiltinToolsSection, tools_search_text as tools_search_keywords
 from .desktop_permissions import PERMISSION_CHOICES
+from . import desktop_profile_page as profile_page
+
+
+# 设置页的分类表。顺序同时是**导航顺序**与 `QStackedWidget` 序号：`build_settings`
+# 按这张表建导航项、也按同一张表建页面，行号与页面下标因此永远一致。
+# 「个人资料」是账号入口，排在最上面；判断"这是哪一页"一律用名字，别写死行号。
+CATEGORY_DEFS = (
+    (profile_page.NAME, profile_page.TITLE, "settings_profile"),
+    ("general", "通用设置", "settings_general"),
+    ("models", "模型", "settings_models"),
+    ("tools", "工具", "settings_tools"),
+)
+
+
+def category_row(name):
+    """分类名 → 导航行号（也是内容栈下标），不认识的分类直接报错。"""
+    for index, (category, _title, _symbol) in enumerate(CATEGORY_DEFS):
+        if category == name:
+            return index
+    raise KeyError(name)
 
 
 def build_settings(builder):
@@ -84,7 +105,11 @@ def build_settings(builder):
     from PySide6.QtCore import QSize
     from .desktop_aether import glyph
     categories.setIconSize(QSize(20, 20))
-    category_items = (("通用设置", "settings_general"), ("模型", "settings_models"), ("工具", "settings_tools"))
+    # 分类的身份用**名字**表达，下标只是它在导航里的位置：窗口层要跳「个人资料」
+    # 时传名字，别处调整分类顺序不会把跳转指到别人身上。
+    category_defs = CATEGORY_DEFS
+    category_index = {name: index for index, (name, _title, _symbol) in enumerate(category_defs)}
+    category_items = tuple((title, symbol) for _name, title, symbol in category_defs)
     for title, symbol in category_items:
         item = QListWidgetItem(glyph(symbol, theme.token("muted"), w.devicePixelRatioF(), size=20), title)
         item.setSizeHint(QSize(168, ui_px(44)))
@@ -134,9 +159,13 @@ def build_settings(builder):
         return scroll.content_layout
 
     pages = {}
-    general = scrolling_page(0, "通用设置", "调整常用的界面与会话偏好。")
-    models = scrolling_page(1, "模型", "填入各提供商的 API 密钥即可使用其模型。")
-    tools = scrolling_page(2, "工具", "选择允许使用的内置工具，并管理 MCP 工具服务。")
+    # 建页顺序必须与 `category_defs` 一致：`addWidget` 的先后就是 stack 序号，
+    # 而 stack 序号又被当作分类下标写进 `settingsCategory` 属性。
+    profile = scrolling_page(category_index[profile_page.NAME], profile_page.TITLE,
+                             profile_page.DESCRIPTION)
+    general = scrolling_page(category_index["general"], "通用设置", "调整常用的界面与会话偏好。")
+    models = scrolling_page(category_index["models"], "模型", "填入各提供商的 API 密钥即可使用其模型。")
+    tools = scrolling_page(category_index["tools"], "工具", "管理扩展能力与 MCP 服务，按需调整高级工具设置。")
 
     def section(parent, title):
         frame = QFrame()
@@ -162,6 +191,10 @@ def build_settings(builder):
                                            if frame is parent.parentWidget()), '')
         rows.append((index, row))
         return row
+
+    # 资料由账号服务保存，不参与 Preferences 的收集或即改即存。
+    profile_page.build_profile_page(profile, w, section=section, option=option, note=note,
+                                    actions=pages[category_index[profile_page.NAME]].intro_actions)
 
     appearance = section(general, "外观")
     size = FontSizeChoice(current.chat_font_size)
@@ -245,7 +278,7 @@ def build_settings(builder):
                                    notify=models_saved, image_path=image_path, video_path=video_path,
                                    config_path=config_path, read_config=snapshot,
                                    scope=w.model_scope,
-                                   heading_actions=pages[1].intro_actions)
+                                   heading_actions=pages[category_index["models"]].intro_actions)
             selected = w.providers[w.provider_index] if w.providers else None
             combo = candidate.build(selected_name=getattr(selected, 'name', None))
         except Exception:
@@ -275,39 +308,10 @@ def build_settings(builder):
     size.currentIndexChanged.connect(apply_appearance)
     general.addStretch()
 
-    tool_boxes = {}
     tool_states = {name: name in current.enabled_tools for name in BUILTIN_TOOLS}
     tools_ready = False
-    tool_descriptions = {
-        'read': '读取文本及 PDF、Word、Excel 中的文字和表格', 'read_image': '仅在模型声明视觉能力时读取本地图片内容',
-        'read_document_image': '按页查看 PDF/Word 的实际渲染图像，核对排版、公式与扫描题',
-        'review_ui': '将单张网页截图交给已配置的视觉模型审查，主模型无需具备读图能力',
-        'validate_file': '交付前重新打开并校验文档、表格、图片与文本文件',
-        'generate_image': '使用图片生成模型或 ComfyUI 服务保存图片素材',
-        'generate_video': '使用同一 ComfyUI 连接和独立视频工作流生成视频',
-        'find': '按文件名查找文件', 'search': '在文件中搜索文字',
-        'write': '创建或写入文件', 'edit': '修改现有文件内容',
-        'run': '执行命令、数据处理、文档制作与自动化脚本', 'web_search': '搜索互联网信息',
-        'web_fetch': '读取网页内容', 'get_weather': '查询天气与预报',
-        'browser': '使用 Playwright 打开网页、点击、填写、截图和下载',
-        'browser_snapshot': '读取浏览器页面和标签状态',
-        'schedule': '创建、修改和管理关闭主窗口后仍可运行的定时任务',
-        'schedule_list': '查看定时任务和执行结果',
-        'verify_task': '按用户目标声明检查项，实际读取成果做验收',
-        'task_executions': '查看中断任务已完成的步骤和执行记录',
-        'continue_task': '从中断处续做任务，不重放已完成的操作',
-    }
-    tool_groups = (
-        ("阅读与定位", ("read", "read_image", "read_document_image", "validate_file", "find", "search")),
-        ("修改与运行", ("write", "edit", "generate_image", "generate_video", "run")),
-        ("验收与续做", ("review_ui", "verify_task", "task_executions", "continue_task")),
-        ("联网信息", ("web_search", "web_fetch", "get_weather")),
-        ("浏览器与调度", ("browser", "browser_snapshot", "schedule", "schedule_list")),
-    )
-    tools_search_text = '工具 ' + ' '.join(title for title, _ in tool_groups) + ' ' + ' '.join(
-        f'{name} {tool_label(name)} {description}' for name, description in tool_descriptions.items())
-    # MCP 工具服务的关键字：服务名在构建时轻量读一次配置（只取键名），
-    # 让搜索"echo"这类服务名也能先把工具页物化出来。
+    builtin_tools = None
+    tools_search_text = tools_search_keywords()
     try:
         from .config import mcp_server_names
         mcp_keywords = ' '.join(sorted(mcp_server_names(w.project, user_config=getattr(w, 'user_config_path', None))))
@@ -316,47 +320,25 @@ def build_settings(builder):
     tools_search_text += ' mcp 工具服务 添加工具服务 项目级 用户级 自带 ' + mcp_keywords
 
     def ensure_tools():
-        nonlocal tools_ready
+        nonlocal tools_ready, builtin_tools
         if tools_ready:
             return
-        summary = note("")
-        tools.addWidget(summary)
-        for title, entries in tool_groups:
-            group = section(tools, title)
-            for name in entries:
-                toggle = SettingsSwitch()
-                toggle.setObjectName("settingsTool_"+name)
-                toggle.setChecked(tool_states[name])
-                row = option(group, tool_label(name), toggle, tool_descriptions[name])
-                row.search_text += ' ' + name
-                tool_boxes[name] = toggle
+        builtin_tools = BuiltinToolsSection(
+            page_layout=tools, make_section=section, make_option=option,
+            states=tool_states, commit=commit, note=note)
+        builtin_tools.build_capabilities()
+        b._builtin_tools_section = builtin_tools
 
-        # 内置工具之后是 MCP 工具服务区：按来源分组（自带/项目级/用户级）、
-        # 状态徽标、行内详情与添加表单。行与分组经回调注册进搜索索引。
         from .desktop_mcp_settings import McpToolsSection
-        page_index = tools.parentWidget().property("settingsCategory") or 2
+        page_index = category_index['tools']
         mcp = McpToolsSection(
             app_window=w, page_layout=tools, make_section=section,
             register_row=lambda row: rows.append((page_index, row)),
             rows_list=rows, sections_list=sections, notify=show_feedback)
         mcp.build()
+        mcp.on_refreshed = lambda: search_settings(search.text())
         b._mcp_tools_section = mcp
-
-        def sync_tools():
-            enabled = [box for box in tool_boxes.values() if box.isChecked()]
-            summary.setText(f"{len(enabled)} 项已启用 / {len(tool_boxes)} 项内置能力")
-            for box in tool_boxes.values():
-                box.setEnabled(not (len(enabled) == 1 and box.isChecked()))
-                box.setToolTip("至少保留一项工具" if not box.isEnabled() else "即时生效，用于后续请求")
-
-        def tool_changed(name, checked):
-            tool_states[name] = checked
-            sync_tools()
-            commit()
-
-        for name, box in tool_boxes.items():
-            box.toggled.connect(lambda checked, name=name: tool_changed(name, checked))
-        sync_tools()
+        builtin_tools.build_advanced()
         tools.addStretch()
         finish_surface(tools.parentWidget())
         tools_ready = True
@@ -368,25 +350,50 @@ def build_settings(builder):
     empty_layout.addStretch()
     stack.addWidget(empty)
     def show_category(index):
-        if index < 0:
+        if not 0 <= index < len(category_defs):
             return
-        if index == 1:
+        name = category_defs[index][0]
+        if name == "models":
             try:
                 ensure_models()
             except Exception:
                 show_feedback('模型设置无法加载，请检查配置文件后重试。')
+                fallback = category_index["general"]
                 with QSignalBlocker(categories):
-                    categories.setCurrentRow(0)
-                stack.setCurrentIndex(0)
+                    categories.setCurrentRow(fallback)
+                stack.setCurrentIndex(fallback)
                 return
-        elif index == 2:
+        elif name == "tools":
             ensure_tools()
         stack.setCurrentIndex(index)
 
     categories.currentRowChanged.connect(show_category)
-    categories.setCurrentRow(0)
+    # 打开设置默认落在「通用设置」，不跟随导航第一行：个人资料排在导航最上面
+    # 只是因为它是账号入口，进设置的人多半是来改偏好的。
+    categories.setCurrentRow(category_index["general"])
+
+    def select_category(index):
+        """跳到一个分类：导航高亮与右侧内容必须一起走。
+
+        设置页会从别处被叫起来（账号菜单点「个人资料」），所以这里既处理
+        「还没进过这一页」（走 `show_category` 的惰性物化），也处理「已经停在
+        这一页、只是要重新落一次」。
+        """
+        if not isinstance(index, int) or not 0 <= index < categories.count():
+            return False
+        if categories.currentRow() == index:
+            show_category(index)
+        else:
+            categories.setCurrentRow(index)
+        return True
+
+    def show_named_category(name):
+        index = category_index.get(str(name))
+        return select_category(index) if index is not None else False
+
     # 模型弹层里的「管理」直接落到这一页。
-    b.show_category = show_category
+    b.show_category = select_category
+    b.show_named_category = show_named_category
     def search_settings(text):
         query = text.strip().casefold()
         # Search metadata is cheap; materialize the tool controls only when a
@@ -394,19 +401,30 @@ def build_settings(builder):
         if query and query in tools_search_text.casefold():
             ensure_tools()
         found = set()
-        matching_categories = {index for index, (title, _) in enumerate(category_items) if query in title.casefold()}
+        # 空查询不是"每个标题都包含空串"：那会把所有分类都算成命中，再把用户
+        # 搬到导航第一行去。空查询只解除过滤，停在哪一页就留在哪一页。
+        matching_categories = ({index for index, (title, _) in enumerate(category_items)
+                                if query and query in title.casefold()})
+        if builtin_tools is not None:
+            builtin_tools.filter_search(query, category_match=category_index['tools'] in matching_categories)
         for index, row in rows:
             matches = not query or query in row.search_text or index in matching_categories
             row.setVisible(matches)
             if matches:
                 found.add(index)
-        for index, title, frame in sections:
+        for index, title, frame in reversed(sections):
             frame.setVisible(not query or index in matching_categories or query in title.casefold()
                              or any(row.isVisibleTo(frame) for row in frame.findChildren(SettingRow)))
-        if query and query in "通用设置外观appearance":
-            found.add(0)
-        if not query or query in "模型连接服务商密钥apikey接口添加编辑测试图片生成生图image图片视频生成video服务接入comfyui局域网moss工作流":
-            found.add(1)
+        if not query:
+            if stack.currentWidget() is empty:
+                show_category(categories.currentRow())
+            return
+        if query in "通用设置外观appearance":
+            found.add(category_index["general"])
+        if query in "个人资料账号头像昵称用户名邮箱profileaccount":
+            found.add(category_index[profile_page.NAME])
+        if query in "模型连接服务商密钥apikey接口添加编辑测试图片生成生图image图片视频生成video服务接入comfyui局域网moss工作流":
+            found.add(category_index["models"])
         if found:
             selected = (min(matching_categories) if matching_categories else
                         categories.currentRow() if categories.currentRow() in found else min(found))

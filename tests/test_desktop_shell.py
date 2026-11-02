@@ -126,7 +126,7 @@ def test_three_columns_have_independent_aligned_headers(window, mode):
     assert origin(side, window).x() + side.width() == origin(conversation, window).x()
     assert origin(files, window).x() > origin(conversation, window).x()
     assert origin(sidebar_header, window).y() == origin(conversation, window).y() == origin(files, window).y()
-    assert sidebar_header.height() == conversation.height() == files.height() == 56
+    assert sidebar_header.height() == conversation.height() == files.height() == 46
     assert window.window_bar.height() == origin(files, window).y()
     assert window.window_controls.parentWidget() is window.window_bar
     assert window.file_workspace.tabs.parentWidget() is files
@@ -232,3 +232,143 @@ def test_help_shortcut_opens_the_shortcut_window(window):
     dialog = getattr(window.window_bar, '_shortcuts_dialog', None)
     assert dialog is not None and dialog.isVisible()
     dialog.close()
+
+
+def test_menu_item_padding_compensates_the_trailing_bracket_bearing(window):
+    """菜单项左右留白不能对称：墨迹本来就偏左，留白得往左多给一点。
+
+    QMenuBar 按字符串的打字宽度居中排字，可「帮助(H)」首字是齐边汉字（左边距
+    约 0.5px），末字是半角「)」（右边距约 2px）——墨迹比 advance 早结束，整体
+    偏左。150% 缩放下差 2~3 物理像素，用户 2026-11-02 截图报的「底色左右留白
+    不对」就是这个。旧实现写死 `padding:2px 9px`，左右各 9，所以偏。
+    """
+    from PySide6.QtGui import QFontMetricsF
+
+    from codepulse.desktop_shell import MENU_ITEM_PAD
+
+    bar = window.window_bar
+    pad_left, pad_right = bar._menu_item_padding()
+    # 只挪字、不改项宽：左右之和恒等于两倍基准留白。
+    assert pad_left + pad_right == 2 * MENU_ITEM_PAD
+    assert pad_left > pad_right, "墨迹偏左，左边必须比右边宽"
+
+    # 补的量要跟字体度量对得上：四个标签右/左边距差的一半，取整。
+    metrics = QFontMetricsF(bar.menus.font())
+    shifts = []
+    for menu in (bar.file_menu, bar.edit_menu, bar.view_menu, bar.help_menu):
+        title = menu.title().replace("&", "")
+        ink = metrics.boundingRect(title)
+        shifts.append((metrics.horizontalAdvance(title) - ink.right() - ink.left()) / 2)
+    assert pad_left - MENU_ITEM_PAD == int(round(sum(shifts) / len(shifts)))
+
+
+def test_menu_item_padding_only_shifts_text_inside_the_item(window):
+    """补出来的留白不能撑宽菜单项：四个项的宽度仍旧只差在字形宽窄上。"""
+    bar = window.window_bar.menus
+    widths = [bar.actionGeometry(action).width() for action in bar.actions()]
+    assert max(widths) - min(widths) <= 4
+
+
+def test_caption_glyphs_sit_centred_in_their_hit_boxes(window):
+    """窗口控制按钮 − □ ×：字形墨迹上下留白相等，三枚共一条中线。
+
+    样式表按 Qt 行盒居中排字，可 −/□/× 的墨迹悬在数学中线附近、比行盒小
+    一圈，直接画出来上留白比下留白大：2026-11-02 用户截图（150% 缩放）实测
+    三枚按钮都是「上 − 下 = +4 物理像素」。`CaptionButton` 改按真渲染量出的
+    可见墨迹盒居中（`desktop_typography.glyph_centred_baseline`）。这里按
+    像素量回来；±1 设备像素是抗锯齿噪声容差。
+    """
+    def ink_rows(button):
+        image = button.grab().toImage()
+        rows = [y for y in range(image.height())
+                if any(image.pixelColor(x, y).alpha() > 64 for x in range(image.width()))]
+        return image, rows
+
+    centres = []
+    for button, glyph in ((window.min_button, "−"),
+                          (window.max_button, "□"),
+                          (window.close_button, "×")):
+        assert button.text() == glyph, "CaptionButton 的 text() 要能读回字形"
+        image, rows = ink_rows(button)
+        gap_top, gap_bottom = rows[0], image.height() - 1 - rows[-1]
+        assert abs(gap_top - gap_bottom) <= 1, (
+            f"{glyph} 上下留白不等：上 {gap_top} / 下 {gap_bottom}（设备像素）")
+        centres.append((rows[0] + rows[-1]) / 2)
+    assert max(centres) - min(centres) <= 1, f"三枚字形不共中线：{centres}"
+
+
+
+def test_menu_bar_dropdowns_are_rounded_cards(window):
+    """菜单栏下拉和右键菜单是同一套圆角卡片 + 分层投影，不是直角方窗。
+
+    `QMenu` 在 Windows 上默认是直角方窗，QSS 的 `border-radius` 只作用于面板绘制。
+    这里看窗口自己的像素：四角必须透明；卡片在投影环内侧必须是实心的；
+    环里必须有半透明影子——没有它菜单贴在纸面上，就没有"分层"。
+    """
+    from PySide6.QtGui import QImage
+
+    from codepulse.desktop_menu import MENU_SHADOW_RING, RoundedMenu
+
+    bar = window.window_bar
+    for menu in (bar.file_menu, bar.edit_menu, bar.view_menu, bar.help_menu):
+        assert isinstance(menu, RoundedMenu)
+    menu = bar.view_menu
+    menu.popup(bar.menus.mapToGlobal(QPoint(0, bar.menus.height())))
+    try:
+        settle(window)
+        image = menu.grab().toImage().convertToFormat(QImage.Format.Format_ARGB32)
+        corners = [image.pixelColor(x, y).alpha()
+                   for x, y in ((0, 0), (image.width() - 1, 0),
+                                (0, image.height() - 1), (image.width() - 1, image.height() - 1))]
+        assert corners == [0, 0, 0, 0]
+        # 这里的像素坐标是**物理**像素，投影环宽是逻辑像素，须按 devicePixelRatio
+        # 折算（150% 缩放下 8 逻辑像素 = 12 物理像素）。
+        ring = round(MENU_SHADOW_RING * image.devicePixelRatio())
+        card = image.pixelColor(image.width() // 2, image.height() - ring - 2)
+        assert card.alpha() == 255
+        shadow = image.pixelColor(image.width() // 2, image.height() - 3)
+        assert 0 < shadow.alpha() < 255, f"菜单投影没画出来：{shadow.alpha()}"
+    finally:
+        menu.close()
+
+
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+@pytest.mark.parametrize('width', [940, 1660])
+@pytest.mark.parametrize('font_size', [12, 14, 24])
+def test_header_actions_and_tab_pills_have_balanced_vertical_space(window, mode, width, font_size):
+    from dataclasses import replace
+    from PySide6.QtWidgets import QTabBar
+
+    window._apply_appearance(replace(window.preferences, chat_font_size=font_size),
+                             fields={'chat_font_size'})
+    window.resize(width, 960)
+    window.apply_theme(mode)
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    settle(window)
+    header_y = origin(workspace.header, window).y()
+    for control in (workspace.tabs, workspace.open_button, workspace.expand_button,
+                    workspace.close_panel, window.theme_toggle):
+        parent = workspace.header if control is not window.theme_toggle else window.topbar
+        top = control.mapTo(parent, QPoint()).y()
+        bottom = parent.height() - top - control.height()
+        assert top >= 0 and bottom >= 0
+        assert abs(top - bottom) <= 1
+        center = origin(control, window).y() + control.height() / 2
+        assert abs(center - (header_y + workspace.header.height() / 2)) <= 1
+
+    tab = workspace.tabs.tabRect(0)
+    close = workspace.tabs.tabButton(0, QTabBar.ButtonPosition.RightSide)
+    assert abs((close.y() + close.height()/2) - (tab.y() + tab.height()/2)) <= 1
+    # Check the painted pill too: widget geometry alone misses QRect's lost
+    # half pixel, which leaves a visible extra row below the selected background.
+    image = workspace.header.grab().toImage()
+    scale = image.devicePixelRatio()
+    selected = '#2d2d2e' if mode == 'dark' else '#f2f2f2'
+    start = workspace.tabs.mapTo(workspace.header, tab.topLeft())
+    rows = [y for y in range(image.height())
+            if any(image.pixelColor(x, y).name() == selected
+                   for x in range(round(start.x()*scale),
+                                  round((start.x()+tab.width()-2)*scale)))]
+    assert rows
+    assert abs(min(rows) - (image.height() - 1 - max(rows))) <= 2

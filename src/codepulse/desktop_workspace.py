@@ -340,15 +340,16 @@ class DocumentPreview(RevealScrollAreaMixin, QTextBrowser):
             layout = self.document().documentLayout()
             with QPainter(self.viewport()) as painter:
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-                painter.setPen(theme.border_pen('border_strong'))
-                painter.setBrush(theme.token_color('field'))
                 for frame in self._code_frames:
                     style = frame.frameFormat()
                     area = layout.frameBoundingRect(frame).adjusted(
                         0, style.topMargin(), 0, -style.bottomMargin())
                     area.translate(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
                     if area.intersects(QRectF(event.rect())):
-                        painter.drawRoundedRect(area.adjusted(.5, .5, -.5, -.5), CODE_RADIUS, CODE_RADIUS)
+                        # 底与边分开画：边整格落在形状内侧，不再用逻辑半像素内缩。
+                        theme.paint_surface(painter, area, CODE_RADIUS,
+                                            fill=theme.token_color('field'),
+                                            border='border_strong')
         super().paintEvent(event)
         if not getattr(self, '_markdown', False):
             return
@@ -554,15 +555,17 @@ class WorkbenchTabs(QTabBar):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setClipRect(event.rect())
             for index in range(self.count()):
-                rect = self.tabRect(index).adjusted(0, 0, -2, 0)
+                # Keep the painted pill and its contents on the same geometric center.
+                # QRect.bottom()/center() lose half a pixel on even-height tabs.
+                rect = QRectF(self.tabRect(index)).adjusted(0, 0, -2, 0)
                 selected = index == self.currentIndex()
                 hovered = index == self._hovered_tab
                 if selected or hovered:
                     painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(QColor('#29292e' if theme.is_dark() else '#f2f2f2')
+                    painter.setBrush(QColor('#2d2d2e' if theme.is_dark() else '#f2f2f2')
                                      if selected else theme.token_color('hover'))
                     painter.drawRoundedRect(rect, 9, 9)
-                self.tabIcon(index).paint(painter, QRectF(rect.left() + 10, rect.center().y() - 8, 17, 17).toRect())
+                self.tabIcon(index).paint(painter, QRectF(rect.left() + 10, rect.center().y() - 8.5, 17, 17).toRect())
                 painter.setFont(text_font(14))
                 painter.setPen(theme.token_color('ink' if selected else 'ink_soft'))
                 text_rect = QRectF(rect.left() + 34, rect.top(), max(0, rect.width() - (60 if selected or hovered else 44)), rect.height())
@@ -715,8 +718,9 @@ class FileWorkspace(QWidget):
     TAB_WORKSPACE = "workspace"  # 完整项目文件树
     TAB_BROWSER = "browser"      # 内嵌浏览器
     TAB_TERMINAL = "terminal"    # 持久化 PTY 终端
+    TAB_BACKGROUND = "background"  # 后台任务的只读输出（载荷是 terminal id）
     # 这些页没有查看栏要维护，左侧目录默认也不展开（要展开按目录按钮）。
-    PLAIN_TABS = (TAB_HOME, TAB_WORKSPACE, TAB_BROWSER, TAB_TERMINAL)
+    PLAIN_TABS = (TAB_HOME, TAB_WORKSPACE, TAB_BROWSER, TAB_TERMINAL, TAB_BACKGROUND)
 
     def __init__(self, host):
         super().__init__(host)
@@ -816,7 +820,7 @@ class FileWorkspace(QWidget):
         self.header.setObjectName("workspaceHeader")
         set_ui_height(self.header, WORKSPACE_HEADER_HEIGHT)
         row = QHBoxLayout(self.header)
-        row.setContentsMargins(16, 8, 8, 8)
+        row.setContentsMargins(16, 0, 8, 0)
         row.setSpacing(8)
         self.workbench_title = QLabel('项目工作台')
         self.workbench_title.setObjectName('workspaceTitle')
@@ -852,6 +856,10 @@ class FileWorkspace(QWidget):
         self.expand_button = self._tool('expand', '展开工作台', self.toggle_expanded, row)
         self.close_panel = self._tool("workspace", "收起右侧栏", lambda: self.set_open(False), row)
         self.close_panel.setObjectName("artifactClose")
+        # Match the tab pill and theme action: equal hit areas, equal top/bottom gaps.
+        for control in (self.open_button, self.expand_button, self.close_panel):
+            control.setFixedSize(32, 32)
+            row.setAlignment(control, Qt.AlignmentFlag.AlignVCenter)
         outer.addWidget(self.header)
         self.body = QSplitter(Qt.Orientation.Horizontal)
         self.body.setChildrenCollapsible(False)
@@ -1149,6 +1157,9 @@ class FileWorkspace(QWidget):
         self.terminal_page = WorkspaceTerminal(self)
         self._terminal_pages = [self.terminal_page]
         self.pages.addWidget(self.terminal_page)
+        # 后台任务详情按 terminal id 缓存：关掉标签页就随页面一起销毁，
+        # 但**不**终止进程——那是「后台任务」面板的取消按钮的职责。
+        self._background_pages = {}
         toolbar.removeWidget(self.metadata)
         self.metadata.setAlignment(Qt.AlignmentFlag.AlignRight)
         self.metadata.setContentsMargins(12, 4, 12, 6)
@@ -1305,6 +1316,8 @@ class FileWorkspace(QWidget):
         self.workspace_page.tree.viewport().update()
         for terminal in self._terminal_pages:
             terminal._render()
+        for page in self._background_pages.values():
+            page.sync_theme()
 
     def warm_terminal(self):
         """启动画面期间先把终端页的视口和样式初始化一次。
@@ -1924,6 +1937,26 @@ class FileWorkspace(QWidget):
             if updates:
                 host.setUpdatesEnabled(True)
 
+    def open_background_task(self, terminal_id: str):
+        """后台任务详情：只读输出，按 terminal id 复用同一张标签页。"""
+        from .desktop_background_tasks import BackgroundTaskDetail, short_title
+        self.set_open(True)
+        board = getattr(self.host, "background_board", None)
+        view = board.view_of(terminal_id) if board is not None else None
+        title = short_title(view, 18) if view is not None else "后台任务"
+        index = self._find_tab(self.TAB_BACKGROUND, terminal_id)
+        if index < 0:
+            page = BackgroundTaskDetail(self, terminal_id)
+            self._background_pages[terminal_id] = page
+            self.pages.addWidget(page)
+            index = self._open_action_tab(self.TAB_BACKGROUND, terminal_id, title,
+                                          f"后台任务输出：{title}")
+        if self.tabs.currentIndex() != index:
+            self.tabs.setCurrentIndex(index)
+        else:
+            self._tab_changed(index)
+        return index
+
     def open_file(self, path):
         path = Path(path).resolve()
         self.set_open(True)
@@ -2010,7 +2043,7 @@ class FileWorkspace(QWidget):
             return icon(file_icon_kind(payload), muted, dpr, size=17)
         return icon({self.TAB_CHANGES: "tab", self.TAB_HOME: "tab",
                      self.TAB_WORKSPACE: "folder", self.TAB_BROWSER: "browser",
-                     self.TAB_TERMINAL: "terminal"}.get(kind, "workspace"),
+                     self.TAB_TERMINAL: "terminal", self.TAB_BACKGROUND: "history"}.get(kind, "workspace"),
                     muted, dpr)
 
     def _add_tab(self, kind, payload=None, title="", tooltip=""):
@@ -2135,7 +2168,7 @@ class FileWorkspace(QWidget):
             self.fit, self.zoom = True, 100
             self._load_preview(self._tab_payload(index))
         else:
-            # 新标签页 / 工作空间 / 浏览器 / 终端：各自的页面，没有查看栏要维护。
+            # 新标签页 / 工作空间 / 浏览器 / 终端 / 后台任务：各自的页面，没有查看栏要维护。
             if kind == self.TAB_BROWSER:
                 self.browser_page = self._tab_payload(index)
             elif kind == self.TAB_TERMINAL:
@@ -2143,13 +2176,14 @@ class FileWorkspace(QWidget):
             page = {self.TAB_HOME: self.home,
                     self.TAB_WORKSPACE: self.workspace_page,
                     self.TAB_BROWSER: self.browser_page,
-                    self.TAB_TERMINAL: self.terminal_page}[kind]
+                    self.TAB_TERMINAL: self.terminal_page,
+                    self.TAB_BACKGROUND: self._background_pages.get(self._tab_payload(index))}[kind]
             self._place_change_list()
             self.attach_button.hide()
             self.view_modes.hide()
             self.copy_artifact.hide()
             self.find_button.hide()
-            self.pages.setCurrentWidget(page)
+            self.pages.setCurrentWidget(page if page is not None else self.home)
             # 这些页默认不带左侧目录；上一页临时展开的目录也收回去。
             self._home_tree = False
             if kind == self.TAB_HOME:
@@ -2174,6 +2208,12 @@ class FileWorkspace(QWidget):
         elif kind == self.TAB_TERMINAL:
             # 关终端标签页就得停掉还在跑的命令，不能让它挂着孤儿进程。
             payload.reset(self._root or self.host.project)
+        elif kind == self.TAB_BACKGROUND:
+            # 关的只是"看输出"的窗口，后台进程继续跑；取消要在胶囊面板里点。
+            page = self._background_pages.pop(payload, None)
+            if page is not None:
+                self.pages.removeWidget(page)
+                page.deleteLater()
         elif kind == self.TAB_BROWSER:
             payload.sync_project(self._root or self.host.project)
         self._tab_kinds.pop(index)

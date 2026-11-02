@@ -1,5 +1,5 @@
 """Focused checks for the workspace-pill clear affordance and chevrons."""
-from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QPropertyAnimation, Qt
 from PySide6.QtGui import QColor, QEnterEvent, QImage, QMouseEvent, QPainter, QRegion
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
@@ -156,11 +156,10 @@ def test_animated_combo_hides_native_arrow_and_rotates(app):
             break
     assert combo.chevron.angle == 180
     combo.hidePopup()
-    for _ in range(20):
-        QTest.qWait(50)
-        if combo.chevron.angle == 0:
-            break
+    # 弹层收起没有退场动画，箭头不能还在等动画驱动下一帧：那样列表已经消失，
+    # 箭头却仍朝上停留几十毫秒，观感就是"收起时卡一下"。
     assert combo.chevron.angle == 0
+    assert combo.chevron._animation.state() == QPropertyAnimation.State.Stopped
     root.close()
 
 

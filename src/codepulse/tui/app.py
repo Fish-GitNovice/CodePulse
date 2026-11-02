@@ -1949,6 +1949,9 @@ class CodePulseApp(SessionHost, App):
         if self.team_runtime is not None:
             await self.team_runtime.close()
         await self._close_task_manager()
+        # 后台 run_in_background 起的是真实子进程：退出 TUI 不能把它们留成孤儿。
+        from ..background import background_hub, scope_key
+        background_hub().kill_scope(scope_key(self.cwd, getattr(self, "session_id", "")))
         await self._close_memory_resources()
         if self.mcp_manager is not None:
             await self.mcp_manager.close()
@@ -1984,6 +1987,8 @@ class CodePulseApp(SessionHost, App):
         if self.team_runtime is not None:
             await self.team_runtime.close()
         await self._close_task_manager()
+        from ..background import background_hub, scope_key
+        background_hub().kill_scope(scope_key(self.cwd, getattr(self, "session_id", "")))
         await self._close_memory_resources()
         if self.mcp_manager is not None:
             await self.mcp_manager.close()

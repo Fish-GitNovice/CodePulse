@@ -11,6 +11,8 @@ class ReasoningScrollBar(QScrollBar):
 
     def __init__(self, parent=None):
         super().__init__(Qt.Orientation.Vertical, parent)
+        # Consume context-menu requests here; do not open Qt's menu or forward to the view.
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
         self._hover_control = QStyle.SubControl.SC_None
         self.setMouseTracking(True)
         # QSS owns the native hit regions; painting below is independent of the
@@ -116,6 +118,7 @@ class RevealScrollBar(QScrollBar):
 
     def __init__(self, parent=None, *, orientation=Qt.Orientation.Vertical, thumb_length_scale=1.):
         super().__init__(orientation, parent)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
         self._thumb_length_scale = thumb_length_scale
         self._thumb_base_style = ''
         self._syncing_thumb = False

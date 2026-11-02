@@ -6,11 +6,12 @@ The public desktop has two choices; legacy `system` values can still be read.
 """
 from __future__ import annotations
 
+import math
 import re
 from contextlib import contextmanager
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QPalette, QPen
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QColor, QPainter, QPalette, QPen
 
 from .desktop_typography import DARK_ERROR, DARK_INK, DARK_MUTED, LIGHT_ERROR, LIGHT_INK, LIGHT_MUTED
 
@@ -25,7 +26,9 @@ DEFAULT_THEME = LIGHT
 # Navigation, lists and text selections share neutral surfaces. Checked
 # indicators have their own neutral fill so white ticks remain legible.
 _LIGHT_SELECTION = '#ebebeb'
-_DARK_SELECTION = '#2c303a'
+# 深色档的列表选中面：中性灰（不带蓝）。参考稿的侧栏选中行就是 #2d2d2e，
+# 压在 #1b1b1c 的侧栏上正好一层；带蓝的旧值会在整片中性灰里跳出来。
+_DARK_SELECTION = '#2d2d2e'
 
 # Semantic colors are independently tuned for white and black surfaces.
 # User bubbles use a subdued surface; their text keeps the theme's normal ink.
@@ -36,14 +39,19 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'window_menu_hover': '#d6dbe2',
            'window_menu_pressed': '#c7ced8',
            'topbar': '#ffffff',
-           # Sampled from the user's latest sidebar reference (2026-10-29).
-           'sidebar': '#f7f7f7',
-           'sidebar_veil': '#f7f7f7',
-           'sidebar_hover': '#f0f0f0',
-           'sidebar_selected': _LIGHT_SELECTION,
+           # 侧栏底色比画布深一档，层次只靠这层面色分——右缘不描边
+           # （参考稿 2026-11-01：侧栏 #f2f2f2 直接接到白色画布，没有分割线）。
+           'sidebar': '#f2f2f2',
+           'sidebar_veil': '#f2f2f2',
+           'sidebar_hover': '#e9e9e9',
+           'account_card': '#e9e9e9',
+           'account_avatar': '#0fbfa6',
+           'account_avatar_ink': '#ffffff',
+           'sidebar_selected': '#e3e3e3',
            # 侧栏会话行的"当前这条"底色：参考图给的是中性浅灰（不带蓝），
-           # 压在 #f7f7f7 的侧栏上刚好一层。
-           'session_selected': _LIGHT_SELECTION,
+           # 压在 #f2f2f2 的侧栏上刚好一层。#ebebeb 比旧值 #e3e3e3 淡一档——
+           # 参考图里选中胶囊只比侧栏深 7 个灰阶，旧值压出来像一块实心灰砖。
+           'session_selected': '#ebebeb',
            'session_meta': '#757575',
            'sidebar_border': '#dde3e7',
            'canvas': '#ffffff',
@@ -65,6 +73,11 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'checked_ink': '#ffffff',
            'border': '#e3e8ed',
            'border_strong': '#cdd6df',
+           # 弹层内部的分组线：菜单分隔线、弹窗里的 group rule。
+           # 浅色档与 border 同值（浅色外观是逐轮对截图调出来的，不动）；
+           # 深色档不能继续跟 border——border 是"卡片外轮廓"，比卡片底色还深一档，
+           # 压在 #2c2c2e 的卡面上等于没画（用户 2026-11-02 截图：菜单没分层）。
+           'divider': '#e3e8ed',
            'hairline': '#dde3e7',
            # 中性灰边框：设置页的卡片/输入框用它。带蓝调的 border 在整片白底上
            # 会泛出一层冷色，排一列卡片时尤其明显（参考稿是纯中性灰）。
@@ -72,6 +85,9 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'line_strong': '#d6d6da',
            # 状态点用的鲜绿：positive 是"文字用的深绿"，压在白底上偏暗。
            'live': '#22c55e',
+           # 「运行中」的行尾标记：参考图是青绿（不是纯绿），压在浅灰侧栏上
+           # 比 live 更容易和「已完成」的绿点区分。
+           'running': '#10c39c',
            # 卡片里的「删除」：danger 是给确认弹窗用的深砖红，压在白卡片上发闷，
            # 参考稿是一眼能认出的鲜红。
            'danger_ink': '#ef4444',
@@ -109,53 +125,65 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'code_keyword': '#7951b0',
            'code_method': '#225fa2',
            'code_type': '#176779'},
- 'dark': {'user_bg': '#2b2b2b', 'page': '#0b0c0e',
-          'page_veil': '#0b0c0e',
-          'window_bar': '#0b0c0e',
-          'window_menu_hover': '#343841',
-          'window_menu_pressed': '#414754',
-          'topbar': '#16181d',
-          'sidebar': '#111317',
-          'sidebar_veil': '#111317',
-          'sidebar_hover': '#24272f',
+ # 主界面背景按参考色样统一为中性深灰 RGB(20, 20, 20)。
+ 'dark': {'user_bg': '#2c2c2e', 'page': '#141414',
+          'page_veil': '#141414',
+          # 菜单条压在窗口最上缘，比纸面再暗一档，仍是中性灰（不带蓝）。
+          'window_bar': '#111113',
+          'window_menu_hover': '#262628',
+          'window_menu_pressed': '#323234',
+          'topbar': '#141414',
+          # 侧栏比画布亮一档（参考稿：画布 #141414、侧栏 #1b1b1c）。
+          # 层次靠"面抬起来"而不是靠一条描边，所以侧栏分隔线也压到几乎看不见。
+          'sidebar': '#1b1b1c',
+          'sidebar_veil': '#1b1b1c',
+          'sidebar_hover': '#242426',
+          'account_card': '#2b2b2b',
+          'account_avatar': '#0fbfa6',
+          'account_avatar_ink': '#ffffff',
           'sidebar_selected': _DARK_SELECTION,
           'session_selected': _DARK_SELECTION,
-          'session_meta': '#8b919c',
-          'sidebar_border': '#2b3038',
-          'canvas': '#16181d',
-          'canvas_veil': '#16181d',
-          'sheet': '#1e2028',
-          'sheet_alt': '#121418',
-          'field': '#22252e',
-          'artifact_bg': '#24272f',
-          'shell_bg': '#242629',
-          'shell_border': '#383a3d',
-          'shell_ink': '#c5c6c7',
-          'shell_scrollbar': '#505255',
-          'artifact_hover': '#2e323c',
-          'artifact_pressed': '#383d48',
-          'hover': '#24272f',
-          'window_hover': '#343841',
+          'session_meta': '#8b8b8e',
+          'sidebar_border': '#232325',
+          'canvas': '#141414',
+          'canvas_veil': '#141414',
+          # 抬起来的那张纸：输入卡、弹层、卡片都是它（参考稿输入卡 #2c2c2e）。
+          'sheet': '#2c2c2e',
+          'sheet_alt': '#232325',
+          'field': '#262628',
+          'artifact_bg': '#232325',
+          'shell_bg': '#202022',
+          'shell_border': '#333335',
+          'shell_ink': '#c6c6c8',
+          'shell_scrollbar': '#4a4a4d',
+          'artifact_hover': '#2a2a2c',
+          'artifact_pressed': '#323234',
+          'hover': '#242426',
+          'window_hover': '#2a2a2c',
           'selected': _DARK_SELECTION,
-          'checked': '#777777',
+          'checked': '#777779',
           'checked_ink': '#ffffff',
-          'border': '#2b3038',
-          'border_strong': '#3a424c',
-          'hairline': '#2b3038',
-          'line': '#2f333a',
-          'line_strong': '#3d434c',
+          'border': '#2a2a2c',
+          'border_strong': '#3a3a3c',
+          # 分组线要**比卡面亮**才看得见：卡面 #2c2c2e 上取 #3f3f43，差 19 个灰阶，
+          # 一条 1px 细线刚好读成"这儿断开了"，再亮就会变成一道实线边框。
+          'divider': '#3f3f43',
+          'hairline': '#232325',
+          'line': '#2a2a2c',
+          'line_strong': '#38383a',
           'live': '#3ddc84',
+          'running': '#2fd4ae',
           'danger_ink': '#f87171',
-          'wash': '#1f2229',
-          'ink': '#f3f4f6',
-          'ink_soft': '#b0b7c3',
+          'wash': '#202022',
+          'ink': '#f2f2f3',
+          'ink_soft': '#b6b6b9',
           'muted': DARK_MUTED,
           'activity_ink': DARK_MUTED,
-          'activity_hover': '#f3f4f6',
-          'faint': '#717b8b',
-          'accent': '#3b82f6',
-          'accent_strong': '#60a5fa',
-          'accent_soft': '#1c2b46',
+          'activity_hover': '#f2f2f3',
+          'faint': '#77777b',
+          'accent': '#4d6bfe',
+          'accent_strong': '#7b8fff',
+          'accent_soft': '#232842',
           'accent_ink': '#ffffff',
           'positive': '#65bd92',
           'positive_soft': '#1c332a',
@@ -163,15 +191,15 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
           'warning_soft': '#332d22',
           'danger': '#ed8790',
           'danger_soft': '#38252b',
-          'focus': '#a3a3a3',
-          'code_bg': '#0d0f13',
-          'code_border': '#2b3038',
-          'code_ink': '#e5e7eb',
-          'inline_code': '#c6cbd2',
-          'inline_code_accent': '#88a8d5',
+          'focus': '#8a8a8e',
+          'code_bg': '#101012',
+          'code_border': '#2c2c2e',
+          'code_ink': '#e8e8ea',
+          'inline_code': '#c8c8cb',
+          'inline_code_accent': '#9aa9e8',
           'shadow': '#000000',
           'white': '#ffffff',
-          'code_comment': '#8e9bb0',
+          'code_comment': '#8b8b8f',
           'code_key': '#f783ac',
           'code_string': '#8ce99a',
           'code_number': '#8ce99a',
@@ -203,6 +231,23 @@ def paint_sidebar_row_background(painter, rect):
     painter.drawRoundedRect(rect, 7, 7)
 
 
+# 侧栏相邻两行之间的垂直缝隙（逻辑像素）。紧凑档的会话行和空间行都从
+# 「行矩形」里内缩这么多画胶囊，两行的圆角卡之间才留得出一道看得见的缝，
+# 而不是连成一片。参考图里每一行都是各自独立的圆角卡片，行距 34、行高 32，
+# 上下各内缩 1 正好是那条 2px 的缝（150% 屏上约 3 物理像素）。
+SIDEBAR_ROW_GAP = 1
+
+
+def sidebar_row_area(rect, horizontal: int = 1) -> QRectF:
+    """The rounded card a sidebar row paints inside its own row rectangle.
+
+    Both the compact conversation rows and the space rows go through here so
+    the two surfaces stay pixel-identical: same inset, same radius, same gap.
+    """
+    gap = SIDEBAR_ROW_GAP
+    return QRectF(rect).adjusted(horizontal, gap, -horizontal, -gap)
+
+
 def border_pen(name: str = "border") -> QPen:
     """A shared, one-physical-pixel outline for desktop surfaces."""
     return outline_pen(token_color(name))
@@ -214,6 +259,114 @@ def outline_pen(color: QColor | str) -> QPen:
     pen.setCosmetic(True)
     return pen
 
+
+# ── 以线为边缘 ────────────────────────────────────────────────────────────
+#
+# 项目里所有**有轮廓**的形状（浮层、卡片、输入框、胶囊、表格框、对话框、
+# 开关、聚焦环）都走同一条规范：
+#
+#   1. 形状的边 = 一条线，而不是"两块填色挨在一起露出来的那条缝"；
+#   2. 线宽恒为 1 个**物理**像素（`border_pen()`，cosmetic），不随 UI 缩放
+#      变成 1.5 根或 0.75 根；
+#   3. 这条线**整格落在形状内侧**：轮廓和描边路径都吸附到设备像素网格，笔心落在
+#      最外那一格像素的中心，于是线在形状里正好占满一格，形状外侧一格不多占；
+#   4. 面按真实几何铺满，线只在面里侧那一圈——线与面之间不留缝，线外也不留半条。
+#
+# 两条反例，都曾真实地出现在这个仓库里：
+#
+#   * 描边画在几何边界上（`drawRoundedRect(rect)`，面和线共用同一条路径）。
+#     笔宽 1 是**跨**在路径两侧各半格：一半在形状里、一半压在投影或背景上。
+#     同一条边，外侧读到的是"线"，内侧读到的是"线 + 面"，到底哪一侧算边缘
+#     就说不清了；相邻两块面各自画半条线，接缝还会比别处粗一倍。
+#   * 逻辑半像素内缩（`.adjusted(.5, .5, -.5, -.5)` 或 `.4/.6/.7/.8`）。
+#     逻辑 0.5 在 150% 屏上是 0.75 个物理像素，笔心落在格子中间，抗锯齿把
+#     一格线摊成两列灰：边缘发虚，说不清到底有没有线、线在哪一侧。
+#
+# 用法：`paint_surface(painter, rect, radius, fill=..., border=...)`；只画轮廓
+# 时把 `fill` 留空，只铺面时把 `border` 传 None。
+
+
+def _device_ratio(painter: QPainter | None) -> float:
+    if painter is None:
+        return 1.0
+    try:
+        return float(painter.device().devicePixelRatioF()) or 1.0
+    except RuntimeError:            # 画笔已 end()
+        return 1.0
+
+
+def _snap_edge(edge: float, ratio: float, *, outer: bool) -> float:
+    """把一条边吸到设备像素边界上，`outer=True` 时向外扩到整格。
+
+    形状的几何边界很少正好落在像素边界上（150% 缩放下一半的控件落在半格）。
+    向内收，形状会缩水最多一格——贴边的表格/卡片看起来就是"框线往里缩了一
+    道"；向外扩，形状最多多半格，肉眼看不出，而边线正好压住边界所在那一格。
+    浮点噪声也不会翻向：`.5` 两边都落到同一侧。
+    """
+    scaled = edge * ratio
+    return (math.ceil(scaled) if outer else math.floor(scaled)) / ratio
+
+
+def inside_stroke_rect(painter: QPainter | None, rect, width: float = 1.0) -> QRectF:
+    """描边要走的路径：宽 `width` 个物理像素的线整格压在形状内侧。
+
+    形状边界先吸到设备像素网格（向外取整），线再占住边界里侧那一格。
+    `width=0` 时返回的就是"面该铺到哪"——面和线共用同一条网格，中间不留缝，
+    外侧不越界。
+    """
+    ratio = _device_ratio(painter)
+    frame = QRectF(rect)
+    half = width / 2 / ratio          # 半个**设备**像素折成逻辑单位
+    left = _snap_edge(frame.left(), ratio, outer=False) + half
+    top = _snap_edge(frame.top(), ratio, outer=False) + half
+    right = _snap_edge(frame.right(), ratio, outer=True) - half
+    bottom = _snap_edge(frame.bottom(), ratio, outer=True) - half
+    return QRectF(left, top, max(0.0, right - left), max(0.0, bottom - top))
+
+
+def paint_surface(painter: QPainter, rect, radius: float, *, fill=None,
+                  border="border", width: float = 1.0) -> None:
+    """按「以线为边缘」的规范画一块面：面铺满形状，线压在形状内侧。
+
+    `fill` 收语义色名 / 字面色值 / QColor / 任意笔刷；`border` 收语义色名 /
+    字面色值 / QColor / QPen，传 None 表示这块面不描边（例如纯高亮底）。
+
+    面和线用的是**同一条设备像素网格**：形状边界先吸到最近的格子边界，面铺到这
+    条边界，线再占住边界里侧那一格。于是形状外侧一格都不会被染到，面与线之间
+    也不会留缝。
+    """
+    frame = QRectF(rect)
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    if fill is not None:
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(paint_color(fill))
+        painter.drawRoundedRect(inside_stroke_rect(painter, frame, 0.0), radius, radius)
+    if border is not None:
+        pen = border if isinstance(border, QPen) else outline_pen(paint_color(border))
+        path = inside_stroke_rect(painter, frame, width)
+        inner_radius = max(0.0, radius - width / 2)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(pen)
+        painter.drawRoundedRect(path, inner_radius, inner_radius)
+    painter.restore()
+
+
+def paint_color(value) -> QColor:
+    """描边/填充参数归一化：语义色名走色板，字面色值（#rrggbb / white）直接用。"""
+    if isinstance(value, QColor):
+        return value
+    if not isinstance(value, str):
+        return value
+    literal = QColor(value)
+    return literal if literal.isValid() else token_color(value)
+
+
+def paint_outline(painter: QPainter, rect, radius: float, border="border",
+                  width: float = 1.0) -> None:
+    """只画那一条线，不动下面的底（聚焦环、选中环）。"""
+    paint_surface(painter, rect, radius, border=border, width=width)
+
 # 深色档的显式覆盖：键 = 浅色档的字面量 (r,g,b,a)，值 = 深色档取值。
 # 只放"结构色"——面板底、输入条、玻璃体与描边、边框；其余交给规则回退。
 _EXPLICIT: dict[tuple[int, int, int, int], tuple[int, int, int, int]] = {
@@ -222,57 +375,57 @@ _EXPLICIT: dict[tuple[int, int, int, int], tuple[int, int, int, int]] = {
     (182, 188, 196, 220): (118, 130, 147, 220),
     (193, 198, 205, 255): (91, 103, 119, 255),
     # ── 面板底（有背景图时的整片纱幕）────────────────────────
-    (248, 249, 251, 108): (20, 23, 28, 168),
-    (244, 245, 247, 96): (17, 20, 25, 160),
-    (248, 249, 251, 106): (20, 23, 28, 166),
+    (248, 249, 251, 108): (23, 23, 23, 168),
+    (244, 245, 247, 96): (20, 20, 20, 160),
+    (248, 249, 251, 106): (23, 23, 23, 166),
     # ── 侧栏（无背景图时的实体面）────────────────────────────
-    (238, 247, 255, 185): (30, 36, 45, 235),
-    (238, 249, 255, 157): (26, 31, 39, 231),
-    (229, 243, 255, 177): (28, 34, 43, 233),
+    (238, 247, 255, 185): (35, 35, 35, 235),
+    (238, 249, 255, 157): (31, 31, 31, 231),
+    (229, 243, 255, 177): (33, 33, 33, 233),
     # ── 侧栏（有背景图时压在图片上的白纱）────────────────────
-    (255, 255, 255, 86): (14, 17, 21, 170),
-    (255, 255, 255, 70): (12, 15, 19, 164),
-    (255, 255, 255, 80): (14, 17, 21, 168),
+    (255, 255, 255, 86): (17, 17, 17, 170),
+    (255, 255, 255, 70): (15, 15, 15, 164),
+    (255, 255, 255, 80): (17, 17, 17, 168),
     # ── 侧栏内侧描边：浅色是"高光 + 冷色阴影"，深色反过来 ─────
     (255, 255, 255, 215): (255, 255, 255, 42),
     (255, 255, 255, 155): (255, 255, 255, 32),
     (105, 143, 182, 60): (0, 0, 0, 120),
     (70, 107, 146, 36): (0, 0, 0, 80),
     # ── 输入条 ─────────────────────────────────────────────
-    (255, 255, 255, 252): (38, 43, 50, 250),
-    (253, 253, 254, 247): (31, 36, 42, 246),
+    (255, 255, 255, 252): (42, 42, 42, 250),
+    (253, 253, 254, 247): (35, 35, 35, 246),
     (220, 223, 228, 220): (255, 255, 255, 34),
     # ── 玻璃控件（paint_lens）：体 ───────────────────────────
-    (255, 255, 255, 208): (62, 68, 77, 236),
-    (255, 255, 255, 185): (56, 62, 70, 232),
-    (250, 251, 252, 170): (50, 56, 64, 228),
-    (250, 251, 252, 148): (45, 50, 58, 224),
-    (239, 242, 246, 182): (41, 46, 53, 230),
-    (239, 242, 246, 160): (37, 42, 49, 226),
+    (255, 255, 255, 208): (67, 67, 67, 236),
+    (255, 255, 255, 185): (61, 61, 61, 232),
+    (250, 251, 252, 170): (55, 55, 55, 228),
+    (250, 251, 252, 148): (50, 50, 50, 224),
+    (239, 242, 246, 182): (45, 45, 45, 230),
+    (239, 242, 246, 160): (41, 41, 41, 226),
     # ── 玻璃控件：描边 ─────────────────────────────────────
     (176, 200, 225, 145): (140, 168, 200, 120),
     (176, 200, 225, 112): (130, 158, 190, 96),
     (140, 171, 202, 175): (120, 150, 186, 150),
     (140, 171, 202, 132): (110, 140, 176, 124),
     # ── 弹层／卡片：浅色实体面 ───────────────────────────────
-    (250, 252, 255, 212): (44, 50, 58, 236),
-    (241, 246, 250, 196): (38, 44, 51, 230),
-    (234, 241, 249, 204): (34, 40, 47, 232),
-    (246, 248, 251, 250): (36, 42, 49, 248),
+    (250, 252, 255, 212): (49, 49, 49, 236),
+    (241, 246, 250, 196): (43, 43, 43, 230),
+    (234, 241, 249, 204): (39, 39, 39, 232),
+    (246, 248, 251, 250): (41, 41, 41, 248),
     (241, 245, 249, 68): (255, 255, 255, 20),
-    (245, 247, 249, 115): (24, 28, 34, 200),
+    (245, 247, 249, 115): (28, 28, 28, 200),
     # ── 消息气泡 / 代码块卡片 ────────────────────────────────
-    (235, 246, 255, 246): (34, 40, 48, 244),
-    (218, 235, 253, 239): (31, 37, 44, 240),
-    (240, 245, 249, 250): (36, 42, 49, 248),
-    (219, 235, 252, 212): (33, 39, 47, 236),
-    (230, 237, 245, 255): (38, 44, 52, 248),
+    (235, 246, 255, 246): (39, 39, 39, 244),
+    (218, 235, 253, 239): (36, 36, 36, 240),
+    (240, 245, 249, 250): (41, 41, 41, 248),
+    (219, 235, 252, 212): (38, 38, 38, 236),
+    (230, 237, 245, 255): (43, 43, 43, 248),
     (230, 237, 245, 55): (255, 255, 255, 16),
-    (234, 237, 241, 170): (52, 58, 67, 200),
-    (237, 240, 244, 170): (52, 58, 67, 200),
-    (241, 244, 247, 195): (46, 52, 60, 225),
-    (246, 251, 255, 245): (36, 43, 51, 246),
-    (238, 243, 250, 255): (40, 46, 54, 250),
+    (234, 237, 241, 170): (57, 57, 57, 200),
+    (237, 240, 244, 170): (57, 57, 57, 200),
+    (241, 244, 247, 195): (51, 51, 51, 225),
+    (246, 251, 255, 245): (42, 42, 42, 246),
+    (238, 243, 250, 255): (45, 45, 45, 250),
     (176, 202, 227, 210): (96, 124, 158, 180),
     (165, 194, 227, 170): (92, 120, 156, 150),
     (138, 181, 227, 205): (74, 108, 150, 190),
@@ -298,7 +451,7 @@ _EXPLICIT: dict[tuple[int, int, int, int], tuple[int, int, int, int]] = {
     (255, 255, 255, 35): (255, 255, 255, 12),
     (255, 255, 255, 26): (255, 255, 255, 10),
     # ── 置顶摘要卡（跟主题翻档；composer / 弹出菜单才是"恒白岛"）────
-    (224, 225, 228, 255): (56, 63, 72, 255),    # 卡片描边（比卡底亮一档）
+    (224, 225, 228, 255): (62, 62, 62, 255),    # 卡片描边（比卡底亮一档）
     (237, 243, 255, 255): (43, 58, 84, 255),    # 置顶开关选中底：浅蓝 → 暗蓝
     # ── 视图选中 / 悬停（列表）───────────────────────────────
     (248, 252, 255, 175): (255, 255, 255, 20),
@@ -306,7 +459,7 @@ _EXPLICIT: dict[tuple[int, int, int, int], tuple[int, int, int, int]] = {
     (211, 220, 230, 125): (255, 255, 255, 26),
     (206, 216, 229, 155): (58, 72, 92, 200),
     (151, 187, 225, 180): (94, 132, 180, 160),
-    (252, 253, 255, 208): (44, 50, 58, 232),
+    (252, 253, 255, 208): (49, 49, 49, 232),
     (238, 242, 246, 130): (255, 255, 255, 22),
     (221, 227, 233, 140): (255, 255, 255, 24),
     (159, 172, 188, 100): (120, 138, 160, 90),
@@ -316,7 +469,7 @@ _EXPLICIT: dict[tuple[int, int, int, int], tuple[int, int, int, int]] = {
     (126, 143, 160, 140): (160, 176, 194, 110),
     (204, 85, 95, 190): (198, 74, 84, 200),
     (198, 80, 90, 145): (204, 84, 94, 160),
-    (244, 250, 255, 211): (40, 46, 54, 232),
+    (244, 250, 255, 211): (45, 45, 45, 232),
     (226, 240, 255, 222): (36, 50, 68, 226),
     (145, 184, 224, 165): (86, 122, 164, 150),
     (117, 153, 190, 92): (255, 255, 255, 18),
@@ -324,11 +477,11 @@ _EXPLICIT: dict[tuple[int, int, int, int], tuple[int, int, int, int]] = {
     # ── 不挂在控件上的两处：亚克力着色 / 壁纸预览衬底 ─────────
     # 亚克力 tint 是塞给 DWM 的值（`apply_acrylic`）。浅色档几乎是全透明的暖白，
     # 深色档必须换成压暗的冷黑——照抄浅色档的话，深色界面背后会透出一片发亮的壁纸。
-    (242, 243, 245, 16): (20, 23, 28, 48),
+    (242, 243, 245, 16): (23, 23, 23, 48),
     # 壁纸预览那张圆角卡片的衬底（`WallpaperCanvas.paintEvent`）。
     # 不能交给"冷色降亮度"的规则回退：那是给描边用的，225/230/236 落进去会算出
     # 101/115/132 这种中调蓝灰，压在深色设置窗里依然发亮。
-    (225, 230, 236, 255): (24, 27, 32, 255),
+    (225, 230, 236, 255): (27, 27, 27, 255),
 }
 
 # 浅色档的文本色（与 desktop_typography 同源）与深色档对应值。
@@ -401,13 +554,13 @@ _TEXT_DARK = {
 }
 # CSS 里出现的浅色档三元组 → 深色档（表驱动，避免逐行改样式表）。
 _SURFACE_DARK = {
-    (255, 255, 255): (36, 42, 49),
-    (244, 250, 255): (40, 46, 54),
+    (255, 255, 255): (41, 41, 41),
+    (244, 250, 255): (45, 45, 45),
     (226, 240, 255): (36, 50, 68),
     (145, 184, 224): (86, 122, 164),
-    (221, 227, 233): (52, 58, 66),
-    (238, 242, 246): (44, 49, 57),
-    (248, 252, 255): (44, 50, 58),
+    (221, 227, 233): (57, 57, 57),
+    (238, 242, 246): (49, 49, 49),
+    (248, 252, 255): (49, 49, 49),
     (214, 232, 251): (44, 58, 76),
     (206, 216, 229): (58, 72, 92),
     (211, 220, 230): (52, 62, 78),
@@ -417,21 +570,21 @@ _SURFACE_DARK = {
     (100, 118, 139): (96, 114, 136),
     (159, 172, 188): (120, 138, 160),
     (204, 85, 95): (198, 74, 84),
-    (230, 237, 242): (44, 49, 57),
+    (230, 237, 242): (49, 49, 49),
     (150, 175, 200): (96, 124, 158),
     (105, 120, 135): (255, 255, 255),
     # 顶栏（浅底 → 深底）。注意"栏底 / 下边框 / 悬停块"三者必须各自不同档，
     # 否则深色档里边框和悬停都退化成同一个颜色、等于没有。
-    (250, 250, 250): (36, 42, 49),      # 栏底
-    (236, 237, 239): (56, 63, 72),      # 下边框（比栏底亮一档）
-    (236, 238, 241): (47, 54, 63),      # 图标按钮悬停块
-    (240, 242, 244): (47, 54, 63),      # 胶囊悬停块
+    (250, 250, 250): (41, 41, 41),      # 栏底
+    (236, 237, 239): (62, 62, 62),      # 下边框（比栏底亮一档）
+    (236, 238, 241): (53, 53, 53),      # 图标按钮悬停块
+    (240, 242, 244): (53, 53, 53),      # 胶囊悬停块
     (217, 220, 224): (98, 110, 125),    # 胶囊描边
     (173, 181, 191): (130, 142, 160),
-    (251, 231, 240): (58, 40, 52),      # Spark 徽标底
+    (251, 231, 240): (45, 45, 45),      # Spark 徽标底
     # 置顶摘要卡：悬停块与分隔线（CSS 字面量走这张表）。
-    (245, 246, 248): (47, 54, 63),      # 卡内按钮悬停
-    (236, 236, 238): (47, 54, 63),      # 卡内分隔线（比描边更接近卡底，更轻）
+    (245, 246, 248): (53, 53, 53),      # 卡内按钮悬停
+    (236, 236, 238): (53, 53, 53),      # 卡内分隔线（比描边更接近卡底，更轻）
 }
 
 _RGBA = re.compile(r"rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*(?:,\s*(\d{1,3})\s*)?\)")

@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QListWidget, QWidget
 
 from codepulse import image_generation as images
 from codepulse.config import ConfigError, project_config_path
+from codepulse.desktop_preferences_ui import category_row
 from codepulse.desktop_settings_widgets import SettingsSwitch
 from test_desktop_model_settings import qapp, window  # noqa: F401
 
@@ -43,14 +44,14 @@ def test_models_share_one_parse_and_revisits_reuse_the_existing_widgets(window, 
     window._open_settings_now()
     dialog = window._settings_dialog
     nav = dialog.findChild(QListWidget, 'settingsCategories')
-    nav.setCurrentRow(1)
+    nav.setCurrentRow(category_row('models'))
     page = window._settings_builder._models_page
     assert page is not None
     assert sum(Path(call.args[0]) == path for call in reads.call_args_list) == 1
     count = reads.call_count
-    nav.setCurrentRow(0)
-    nav.setCurrentRow(2)
-    nav.setCurrentRow(1)
+    nav.setCurrentRow(category_row('general'))
+    nav.setCurrentRow(category_row('tools'))
+    nav.setCurrentRow(category_row('models'))
     assert window._settings_builder._models_page is page
     assert reads.call_count == count
 
@@ -62,7 +63,7 @@ def test_unvisited_tool_state_is_preserved_and_later_materialized(window):
     usage = dialog.findChild(SettingsSwitch, 'settingsUsage')
     usage.setChecked(not usage.isChecked())
     assert window.enabled_tools == {'read'}
-    dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(2)
+    dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(category_row('tools'))
     read = dialog.findChild(SettingsSwitch, 'settingsTool_read')
     run = dialog.findChild(SettingsSwitch, 'settingsTool_run')
     assert read.isChecked() and not read.isEnabled() and not run.isChecked()
@@ -72,7 +73,7 @@ def test_unvisited_tool_state_is_preserved_and_later_materialized(window):
 
 def test_model_reload_never_reuses_the_construction_snapshot(window):
     window._open_settings_now()
-    window._settings_dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(1)
+    window._settings_dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(category_row('models'))
     page = window._settings_builder._models_page
     path = project_config_path(window.project)
     original = yaml.safe_load(path.read_text(encoding='utf-8'))
@@ -93,18 +94,19 @@ def test_failing_lazy_page_leaves_general_settings_usable_and_can_retry(window, 
     nav = dialog.findChild(QListWidget, 'settingsCategories')
     original = images.read_mapping
     monkeypatch.setattr(images, 'read_mapping', Mock(side_effect=ConfigError('bad yaml')))
-    nav.setCurrentRow(1)
-    assert window._settings_dialog is dialog and nav.currentRow() == 0
+    nav.setCurrentRow(category_row('models'))
+    # 模型页建失败要退回「通用设置」，用户仍能改偏好。
+    assert window._settings_dialog is dialog and nav.currentRow() == category_row('general')
     assert window._settings_builder._models_page is None
     monkeypatch.setattr(images, 'read_mapping', original)
-    nav.setCurrentRow(1)
+    nav.setCurrentRow(category_row('models'))
     assert window._settings_builder._models_page is not None
     assert len(dialog.findChildren(QWidget, 'comfyuiImageSettings')) == 1
 
 
 def test_unchanged_config_notification_does_not_rebuild_models_or_clear_feedback(window, monkeypatch):
     window._open_settings_now()
-    window._settings_dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(1)
+    window._settings_dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(category_row('models'))
     page = window._settings_builder._models_page
     page.comfyui_settings.status.setText('保留连接结果')
     reload_page = Mock(wraps=page.replace_from_disk)
@@ -119,14 +121,14 @@ def test_model_save_can_enable_generation_before_tools_have_been_built(window):
     window._open_settings_now()
     dialog = window._settings_dialog
     nav = dialog.findChild(QListWidget, 'settingsCategories')
-    nav.setCurrentRow(1)
+    nav.setCurrentRow(category_row('models'))
     page = window._settings_builder._models_page
     # A successful model save automatically enables its generation tool.
     page._draft[0] = replace(page._draft[0], display_name='Renamed connection')
     assert page._notify() is True
     assert 'generate_image' in window.enabled_tools
     assert dialog.findChild(QWidget, 'settingsTool_generate_image') is None
-    nav.setCurrentRow(2)
+    nav.setCurrentRow(category_row('tools'))
     assert dialog.findChild(SettingsSwitch, 'settingsTool_generate_image').isChecked()
 
 
@@ -155,7 +157,7 @@ def test_model_reload_refreshes_video_settings_too(window):
     写回去。
     """
     window._open_settings_now()
-    window._settings_dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(1)
+    window._settings_dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(category_row('models'))
     page = window._settings_builder._models_page
     path = project_config_path(window.project)
     original = yaml.safe_load(path.read_text(encoding='utf-8'))

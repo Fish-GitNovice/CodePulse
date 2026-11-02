@@ -21,6 +21,7 @@ from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QPushButton, QStackedWidget
 
 from codepulse import desktop_glass
+from codepulse.desktop_preferences_ui import category_row
 from codepulse.config import project_config_path
 
 
@@ -63,7 +64,7 @@ def open_models_page(window):
     window._open_settings_now()
     assert window._settings_dialog is not None
     from PySide6.QtWidgets import QListWidget
-    window._settings_dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(1)
+    window._settings_dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(category_row('models'))
     builder = window._settings_builder
     page = builder._models_page
     assert page is not None, "设置窗应当有一页「模型」"
@@ -81,10 +82,11 @@ def test_settings_has_a_models_category(qapp, window):
 
     dialog, _page = open_models_page(window)
     nav = dialog.findChild(QListWidget, "settingsCategories")
-    assert [nav.item(i).text() for i in range(nav.count())] == ["通用设置", "模型", "工具"]
-    # 3 个分类页 + 1 个空状态页
+    # 「个人资料」是账号入口，排导航最上面；其余分类顺序不变。
+    assert [nav.item(i).text() for i in range(nav.count())] == ["个人资料", "通用设置", "模型", "工具"]
+    # 4 个分类页 + 1 个空状态页
     contents = dialog.findChild(QStackedWidget, "settingsContents")
-    assert contents.count() == 4
+    assert contents.count() == 5
     dialog.done(QDialog.DialogCode.Rejected)
 
 

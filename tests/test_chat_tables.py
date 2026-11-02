@@ -1,5 +1,6 @@
 """Tables reflow with real chat font preferences and viewport changes."""
 from dataclasses import replace
+import math
 import time
 
 import pytest
@@ -289,15 +290,30 @@ def test_weather_table_right_border_is_painted_inside_viewport(app, width):
     rect, _, rows = table_geometry(row.body.document(), table)
     assert rect.right() <= row.body.viewport().width()
     # Check the actual stroke between row separators, at fractional DPI too.
+    # 框线是"以线为边缘"的：压在表格边界**内侧那一格**上，而且是整格纯色。
+    # 以前这里只看视口最外侧两列，靠的是描边跨在边界上留下的 25% 混色——那
+    # 正是"说不清哪一侧是边缘"的那种像素，不能拿来当初的样子用。
     capture = row.body.viewport().grab()
     pixels = capture.toImage()
     scale = capture.devicePixelRatio()
     y = round((rows[0] + rows[1]) / 2 * scale)
     border = theme.token_color('border_strong')
-    for edge in (range(2), range(pixels.width() - 2, pixels.width())):
-        assert any(max(abs(pixels.pixelColor(x, y).red() - border.red()),
-                       abs(pixels.pixelColor(x, y).green() - border.green()),
-                       abs(pixels.pixelColor(x, y).blue() - border.blue())) < 16
-                   for x in edge)
+
+    def painted(x):
+        color = pixels.pixelColor(x, y)
+        return max(abs(color.red() - border.red()),
+                   abs(color.green() - border.green()),
+                   abs(color.blue() - border.blue())) < 16
+
+    band = max(3, round(6 * scale))
+    left_hits = [x for x in range(0, band) if painted(x)]
+    right_hits = [x for x in range(pixels.width() - band, pixels.width()) if painted(x)]
+    assert left_hits and right_hits, "表格左右边框没画出来"
+    assert left_hits[0] <= 1, "左边框要贴着表格左缘"
+    assert pixels.width() - right_hits[-1] <= 4 * scale, "右边框要贴着右缘，不能被裁掉"
+    # 线外侧那一格不能是"半条线"：要么整格都在表格外（透明），要么是干净底色
+    for outside in (left_hits[0] - 1, right_hits[-1] + 1):
+        if 0 <= outside < pixels.width():
+            assert pixels.pixelColor(outside, y).alpha() in (0, 255)
     row.close()
     row.deleteLater()

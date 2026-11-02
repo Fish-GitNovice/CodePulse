@@ -145,23 +145,13 @@ def draw_paper(
     border: str | QColor | None = None,
     border_width: float = 1.0,
 ) -> QPainterPath:
-    """一块纸面：实色填充 + 1px 发丝边，不叠渐变、不叠高光。"""
-    painter.save()
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    inset = border_width / (2 * painter.device().devicePixelRatioF())
-    area = QRectF(rect).adjusted(inset, inset, -inset, -inset)
-    path = paper_path(area, radius)
-    if fill is not None:
-        painter.fillPath(path, QColor(fill) if isinstance(fill, str) else fill)
-    if border is not None:
-        pen = QPen(QColor(border) if isinstance(border, str) else border, border_width)
-        pen.setCosmetic(True)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawPath(path)
-    painter.restore()
-    return path
+    """一块纸面：实色填充 + 1 物理像素的发丝边，不叠渐变、不叠高光。
+
+    边缘走 `theme.paint_surface` 的规范（线整格压在形状内侧），这里不再自己
+    算内缩——以前那版把面和线画在同一条内缩路径上，线有一半压在形状外面。
+    """
+    theme.paint_surface(painter, rect, radius, fill=fill, border=border, width=border_width)
+    return paper_path(theme.inside_stroke_rect(painter, rect, border_width), radius)
 
 
 def draw_hairline(painter: QPainter, x1: float, y: float, x2: float, *, color: str | None = None) -> None:
@@ -397,11 +387,14 @@ class AnimatedComboBox(QComboBox):
             self._choice_popup.close()
         super().hidePopup()
         if hasattr(self, 'chevron'):
-            self.chevron.set_open(False)
+            # 收起不跟着做 180° 回转：弹层本身没有退场动画，而动画驱动的第一帧
+            # 在 Windows 上常要等 30–50ms 才来。这段时间里列表已经消失、箭头却
+            # 还停在朝上，看起来就是"收起时卡一下"。收起直接归位，让这一下干净。
+            self.chevron.set_open(False, animate=False)
 
     def _choice_closed(self):
         self._choice_popup = None
-        self.chevron.set_open(False)
+        self.chevron.set_open(False, animate=False)
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -431,7 +424,7 @@ class StartAction(QPushButton):
     def paintEvent(self, event):
         with QPainter(self) as p:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            area = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5)
+            area = theme.inside_stroke_rect(p, self.rect(), 0.0)
             p.fillRect(area, theme.token_color("hover" if self.underMouse() or self.hasFocus() else "canvas"))
             draw_hairline(p, 0, area.bottom(), area.right())
             p.setFont(ui_font(15, 500))

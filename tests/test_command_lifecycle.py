@@ -134,6 +134,33 @@ def test_expected_exit_policy_cannot_turn_timeout_into_success(tmp_path):
     assert json.loads(result.content.split('\n命令超过')[0])['cleanup_complete']
 
 
+def test_command_that_finished_at_the_deadline_is_not_reported_as_timeout(tmp_path, monkeypatch):
+    """deadline 与子进程退出撞在一起时，不能既给 exit_code=0 又说 timed_out。
+
+    真实形态是 `spawn` 的返回值比 `protocol.process_exited` 晚到：`run_process`
+    手里还没有 transport，旧代码据此判成超时，上层于是把一条已经跑完的命令报成
+    「命令超过 N 秒未结束，已终止」。
+    """
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        original = loop.subprocess_exec
+
+        async def late_return(factory, executable, *args, **kwargs):
+            transport, protocol = await original(factory, executable, *args, **kwargs)
+            # 进程已经退出（退出码已交给 protocol），transport 还在交还的路上。
+            await asyncio.wait_for(asyncio.shield(protocol.exited), 5)
+            await asyncio.sleep(1)
+            return transport, protocol
+
+        monkeypatch.setattr(loop, 'subprocess_exec', late_return)
+        argv = ['cmd.exe', '/c', 'echo ok'] if os.name == 'nt' else ['sh', '-c', 'echo ok']
+        result = await run_process(argv=argv, cwd=str(tmp_path), timeout=0.5, output_limit=1024)
+        assert result.exit_code == 0, result
+        assert result.timed_out is False, result
+        assert b'ok' in result.stdout
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize('extra', [
     {'env': {'BAD=NAME': 'x'}}, {'env': {'': 'x'}}, {'env': {'A': 3}},
     {'env': {'A': 'x\0y'}}, {'env': {'A\0B': 'x'}}, {'env': []},

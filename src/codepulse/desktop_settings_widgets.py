@@ -54,9 +54,7 @@ class FontSizeChoice(AnimatedComboBox):
             draw_text_centred(painter, QRectF(ui_px(80), 0, ui_px(24), self.height()), 'px')
             draw_chevron(painter, QPointF(ui_px(118), self.height()/2), size=3, angle=self.chevron.angle)
             if self.hasFocus():
-                painter.setPen(QPen(theme.token_color('focus'), 1))
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawRoundedRect(field.adjusted(.5, .5, -.5, -.5), ui_px(10), ui_px(10))
+                theme.paint_outline(painter, field, ui_px(10), 'focus')
 
 
 class CenteredSettingsPage(QScrollArea):

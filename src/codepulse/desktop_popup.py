@@ -17,6 +17,31 @@ from .desktop_typography import BODY_SIZE, FONT_STACK_CSS, LIGHT_MUTED, apply_fo
 POPUP_MARGIN = 8
 POPUP_ROW_HEIGHT = 30
 POPUP_MAX_WIDTH = 320
+# 投影相对卡片向下的坠量：层次感主要来自底部那一圈更重的影子（参考稿 2026-11-02）。
+SHADOW_DROP = 2
+
+
+def paint_popup_shadow(painter, surface, radius, *, ring=POPUP_MARGIN, peak=48):
+    """在卡片四周的透明环里画柔和投影；卡片本体由调用方接着画。
+
+    `surface` 是卡片矩形，`ring` 是窗口边缘到卡片的透明环宽度。做法是沿环宽
+    画一圈圈 1px 的同心圆角矩形，每层的透明度让**累计**覆盖度沿外向内按平方
+    曲线上升（逐层做差，telescoping）——肉眼看是一条平滑衰减的模糊影子，
+    而不是一圈圈色带。贴卡处的累计不透明度约 peak×0.77。
+
+    `WhitePopup` / `HoverCard` / `RoundedMenu`（desktop_menu）三处共用这一套，
+    新浮层不要再自己写阴影循环：各处影子深浅不一，同一个界面读起来就不是
+    同一个高度。
+    """
+    previous = 0
+    for spread in range(ring - 1, 0, -1):
+        edge = (ring - spread) / ring
+        current = round(peak * edge * edge)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, max(0, current - previous)))
+        painter.drawRoundedRect(surface.adjusted(-spread, -spread + SHADOW_DROP, spread, spread + SHADOW_DROP),
+                                radius + spread, radius + spread)
+        previous = current
 # 弹层被"点触发器"那一下收起后，触发器上那道一次性闸门的存活时间（毫秒）。
 # 只用来兜住 Qt 的重放（实测比收起晚不止一轮事件循环），远短于用户再点一次
 # 的正常间隔，不会让人"点了没反应"。
@@ -69,9 +94,8 @@ POPUP_STYLE = _semantic(POPUP_STYLE)
 MENU_ROW_STYLE = _semantic(MENU_ROW_STYLE)
 COMBO_VIEW_STYLE = _semantic(COMBO_VIEW_STYLE)
 
-# Native context menus must not inherit a bold heading or a terminal's mono face.
-MENU_FONT_STYLE = (f'QMenu {{ font-family:{FONT_STACK_CSS}; '
-                   f'font-size:{BODY_SIZE}px; font-weight:400; }}')
+# 原生菜单（QMenu）的字体、圆角卡片和阴影统一在 `desktop_menu.py`：外形和字体
+# 必须一起给，只贴字体的话菜单依旧是直角方窗。
 
 
 def _bold(size: int) -> QFont:
@@ -437,16 +461,11 @@ class WhitePopup(QWidget):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             surface = QRectF(self.rect()).adjusted(POPUP_MARGIN, POPUP_MARGIN, -POPUP_MARGIN, -POPUP_MARGIN)
-            # The outer pixels stay transparent. Each band only contributes to
-            # the shadow; the solid card prevents wallpaper from muddying text.
-            for spread in range(POPUP_MARGIN-1, 0, -1):
-                shadow = surface.adjusted(-spread, -spread+2, spread, spread+2)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(0, 0, 0, 2 + (POPUP_MARGIN-spread)//2))
-                painter.drawRoundedRect(shadow, self.corner_radius+spread, self.corner_radius+spread)
-            painter.setPen(theme.border_pen())
-            painter.setBrush(theme.token_color("sheet"))
-            painter.drawRoundedRect(surface.adjusted(.4, .4, -.4, -.4), self.corner_radius, self.corner_radius)
+            # The outer pixels stay transparent. The shadow lives in that ring;
+            # the solid card prevents wallpaper from muddying text.
+            paint_popup_shadow(painter, surface, self.corner_radius)
+            theme.paint_surface(painter, surface, self.corner_radius,
+                                fill=theme.token_color("sheet"))
 
 
 def style_combo_popup(combo):
@@ -694,13 +713,7 @@ class HoverCard(QWidget):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             surface = QRectF(self.rect()).adjusted(POPUP_MARGIN, POPUP_MARGIN, -POPUP_MARGIN, -POPUP_MARGIN)
-            for spread in range(POPUP_MARGIN - 1, 0, -1):
-                shadow = surface.adjusted(-spread, -spread + 2, spread, spread + 2)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(31, 35, 40, 2 + (POPUP_MARGIN - spread) // 2))
-                painter.drawRoundedRect(shadow, 9 + spread, 9 + spread)
-            painter.setPen(theme.border_pen())
-            painter.setBrush(theme.token_color("sheet"))
-            painter.drawRoundedRect(surface.adjusted(.4, .4, -.4, -.4), 9, 9)
+            paint_popup_shadow(painter, surface, 9)
+            theme.paint_surface(painter, surface, 9, fill=theme.token_color("sheet"))
 
 

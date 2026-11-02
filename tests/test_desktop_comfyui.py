@@ -7,6 +7,7 @@ import pytest
 import yaml
 
 from codepulse.config import load, project_config_path
+from codepulse.desktop_preferences_ui import category_row
 from codepulse.image_generation import load_image_config, read_mapping
 from test_comfyui_image import workflow  # noqa: F401
 from test_desktop_model_settings import qapp, window, open_models_page  # noqa: F401
@@ -104,7 +105,7 @@ def test_malformed_saved_config_can_still_open_settings(qapp, window, settings):
 
 def test_comfy_form_can_be_reached_and_fits_settings_width(qapp, window, tmp_path, workflow):
     dialog, page = open_models_page(window)
-    dialog.findChild(QListWidget, "settingsCategories").setCurrentRow(1)
+    dialog.findChild(QListWidget, "settingsCategories").setCurrentRow(category_row("models"))
     card = prepare_card(page, workflow)
     qapp.processEvents()
     assert card.isVisible() and card.details.isVisible()

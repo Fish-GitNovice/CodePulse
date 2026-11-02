@@ -6,7 +6,6 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 
 from codepulse.desktop_scaling import apply_font_size
-from codepulse.desktop_glass import COMPOSER_SCROLLBAR_CLEARANCE
 from codepulse.desktop_workspace import CHAT_MIN_WIDTH
 from codepulse.config import ProviderConfig
 from test_desktop_model_picker import app, client, settle  # noqa: F401
@@ -62,6 +61,8 @@ def test_narrow_toolbar_uses_icons_and_restores_labels(client, mode, size, plan)
     for _ in range(2):
         client.file_workspace.set_open(False)
         settle(client)
+        # 宽列恢复后工具条应展开回带文字的标签；900 的输入卡在 24 号字下
+        # 也放得下（实测约需 767px），不再按字号放宽。
         assert not client.permission_menu.compact and not client.provider_menu.compact
         assert client.permission_menu.width() > 32
         assert client.provider_menu.width() > 32
@@ -154,9 +155,9 @@ def test_compact_mark_follows_the_model_even_on_a_relay(client, monkeypatch, mod
 def test_composer_right_edge_stays_clear_of_the_scrollbar(client, window_size, scrollbar):
     """输入卡右缘不许压进滚动条的抓取槽（回归：32px 滚动条下越界 7px）。
 
-    两侧留白原来固定 25px，不看滚动条宽度：滚动条调到 32px 时，卡片右缘比滚动条
-    左缘还靠右 7px，于是"输入卡比消息列宽出一截"。现在留白取
-    `净空 + 滚动条宽度`，两侧同步抬，卡片仍然严格居中。
+    留白取 `max(25, 滚动条宽度)`：滚动条比 25 宽时卡片右缘正好落在消息列右缘上，
+    既不越过正文，也不再多留一段净空（曾经写成 `净空 14 + 槽宽`，28px 滚动条下
+    两侧留白变 42，被用户截图否掉"我要的是图二那样的左右留白"）。
     """
     client._apply_settings(replace(client.preferences, scrollbar_width=scrollbar),
                            changed_fields={"scrollbar_width"})
@@ -172,7 +173,7 @@ def test_composer_right_edge_stays_clear_of_the_scrollbar(client, window_size, s
     bar = client.transcript.verticalScrollBar()
     assert bar.width() == scrollbar
     scrollbar_left = bar.mapTo(stage, QPoint(0, 0)).x()
-    assert scrollbar_left - right >= COMPOSER_SCROLLBAR_CLEARANCE, (
+    assert scrollbar_left - right >= 0, (
         f"{window_size} 滚动条 {scrollbar}px：卡片右缘 {right} 压到滚动条左缘 {scrollbar_left}")
     # 消息列右缘与卡片右缘严格对齐（卡片不越过正文）。
     viewport = client.transcript.viewport()

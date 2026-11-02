@@ -228,22 +228,27 @@ def test_context_popup_marks_the_175k_boundary(window):
 # ── 设置面板 ──────────────────────────────────────────────────
 
 def test_settings_button_toggles_the_window(window):
-    """Pressing 设置 again must close it - no need to reach 保存 / 取消."""
-    button = _sidebar_settings_button(window)
-    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
-    QApplication.processEvents()
+    """Pressing 设置 again must close it - no need to reach 保存 / 取消.
+
+    侧栏底部现在是账号胶囊，「设置」在账号面板里；再点一次仍要能关掉设置页。
+    """
+    chip = _sidebar_account_chip(window)
+    _open_settings_from_account_menu(window)
     first = window._settings_dialog
     assert first is not None and first.isVisible()
 
-    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    QTest.mouseClick(chip, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    popup = chip.popup
+    assert popup is not None
+    popup.rows["设置"].click()
     QApplication.processEvents()
     assert window._settings_dialog is None
     from shiboken6 import isValid
     assert not isValid(first) or not first.isVisible()
 
     # and it can be opened again straight away
-    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
-    QApplication.processEvents()
+    _open_settings_from_account_menu(window)
     assert window._settings_dialog is not None
     window._settings_dialog.close()
 
@@ -660,11 +665,10 @@ def test_settings_dialog_closes_with_escape(window):
 
 
 def test_settings_button_click_opens_the_dialog(window, monkeypatch):
-    button = _sidebar_settings_button(window)
+    """账号面板里的「设置」必须真的调到打开设置页的那条路径。"""
     calls = []
     monkeypatch.setattr(window, "_open_settings_now", lambda: calls.append("opened"))
-    button.click()
-    QApplication.processEvents()
+    _open_settings_from_account_menu(window)
     assert calls == ["opened"]
 
 
@@ -682,23 +686,64 @@ def test_settings_page_has_no_back_to_chat_button(window):
     assert window._settings_dialog is None
 
 
-def _sidebar_settings_button(window):
-    return window.sidebar_navigation.settings_destination
+def _sidebar_account_chip(window):
+    """侧栏底部的账号胶囊；账号面板里的「设置」才是设置页的入口。"""
+    return window.sidebar_navigation.account_chip
 
 
-def test_settings_button_sits_at_the_bottom_left(window):
-    """设置内嵌为侧栏底部整行，列表不能占用这一行。"""
-    button = _sidebar_settings_button(window)
+def _open_settings_from_account_menu(window):
+    chip = _sidebar_account_chip(window)
+    QTest.mouseClick(chip, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    popup = chip.popup
+    assert popup is not None, "点账号胶囊应当弹出账号面板"
+    popup.rows["设置"].click()
+    QApplication.processEvents()
+
+
+def test_account_chip_sits_at_the_bottom_left(window):
+    """账号胶囊占侧栏底部整行（上方是分隔线），列表不能占用这一行。
+
+    分隔线是侧栏的一道边（通宽压到左右缘），胶囊是这道边里的内容（左右各缩 8）。
+    """
+    button = _sidebar_account_chip(window)
     layout = window.navigation_sidebar.layout()
     widgets = [layout.itemAt(index).widget() for index in range(layout.count())]
     widgets = [widget for widget in widgets if widget is not None]
-    assert widgets[-1] is button.parentWidget()
-    QApplication.processEvents()
-    margins = button.parentWidget().layout().contentsMargins()
-    assert button.mapTo(window.navigation_sidebar, QPoint()).x() == margins.left()
-    # 按钮铺满自己的 footer 行（footer 与侧栏本体差 1px 物理像素留白，不比侧栏总宽）。
-    assert button.width() == button.parentWidget().width() - margins.left() - margins.right()
-    assert button.mapTo(window.navigation_sidebar, button.rect().bottomLeft()).y() == window.navigation_sidebar.height() - layout.contentsMargins().bottom() - 1
+    footer = widgets[-1]
+    # footer 内部：1px 分隔线在上，芯片行在下。
+    assert button.parentWidget().parentWidget() is footer
+    chip_row = button.parentWidget()
+    chip_margins = chip_row.layout().contentsMargins()
+    # 胶囊上方（离分隔线）与下方（离侧栏底缘）的留白必须相等：2026-11-02 用户
+    # 截图报「底色上下留白不一样」——彼时上是 6、下是 8（侧栏底边距），150%
+    # 缩放下差 3 物理像素，胶囊看着就往一边坠。
+    assert chip_margins.top() == layout.contentsMargins().bottom()
+    # 扩大后的底色左右各留 8，内部头像与文字自行留白。
+    assert chip_margins.left() == 8 and chip_margins.right() == 8
+    assert button.mapTo(window.navigation_sidebar, QPoint()).x() == 8
+    assert button.width() == chip_row.width() - 8 - 8
+    # 底边距还差那 1px 物理留白（侧栏内容区比总高矮 1px，右缘那条规矩的地盘）。
+    bottom_edge = button.mapTo(window.navigation_sidebar, button.rect().bottomLeft()).y()
+    assert bottom_edge == window.navigation_sidebar.height() - layout.contentsMargins().bottom() - 1
+
+
+def test_sidebar_account_rule_spans_the_panel_edge(window):
+    """账号区上方的分隔线通宽压到侧栏左右缘——它就是侧栏的一道边。
+
+    2026-11-01 用户要求：「以线为边缘，然后把线弄长点」。原先那条线左右各缩进
+    12 逻辑像素，读起来像浮在账号区上方的一小截，而不是边缘本身。
+    """
+    from codepulse.desktop_account import _Rule
+
+    sidebar = window.navigation_sidebar
+    rules = sidebar.findChildren(_Rule)
+    assert len(rules) == 1, "侧栏底部只有账号区上方这一条分隔线"
+    rule = rules[0]
+    assert rule.mapTo(sidebar, QPoint()).x() == 0, "分隔线左端顶到侧栏边缘"
+    # 右端留 1 逻辑像素：侧栏最外那一列必须是纯底色
+    # （`test_sidebar_edge_stays_flat_beside_opaque_scroll_gutter` 守着）。
+    assert rule.width() == sidebar.width() - 1
 
 
 def test_turn_registry_honours_enabled_tools(tmp_path, monkeypatch):

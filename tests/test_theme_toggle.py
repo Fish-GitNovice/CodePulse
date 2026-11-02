@@ -47,8 +47,10 @@ def test_theme_action_is_single_and_shared_by_every_topbar_page(window, app):
 
 
 @pytest.mark.parametrize('initial', ['light', 'dark'])
-def test_click_persists_opposite_theme_and_reveals_from_top_right_corner(window, app, initial):
+@pytest.mark.parametrize('running', [False, True])
+def test_click_persists_opposite_theme_and_reveals_from_top_right_corner(window, app, initial, running):
     window._apply_settings(replace(window.preferences, theme=initial), changed_fields={'theme'})
+    window.busy = running
     settle(window)
     before = window.grab().toImage()
     target = 'dark' if initial == 'light' else 'light'
@@ -94,6 +96,34 @@ def test_click_persists_opposite_theme_and_reveals_from_top_right_corner(window,
     assert window._theme_reveal is None
 
 
+@pytest.mark.parametrize('promote', [False, True])
+def test_revealed_region_paints_live_changes_without_recapture(window, app, monkeypatch, promote):
+    probe = QWidget(window)
+    probe.setGeometry(window.width() - 180, 90, 60, 60)
+    probe.setStyleSheet('background: #ff0000;')
+    probe.show()
+    window.busy = not promote
+    assert toggle_theme(window)
+    reveal = window._theme_reveal
+    reveal.animation.pause()
+    if promote:
+        window.busy = True
+    reveal.set_radius(reveal.max_radius * .5)
+    app.processEvents()
+    original_grab = window.grab
+    monkeypatch.setattr(window, 'grab', lambda: pytest.fail('Live frames must not recapture the tree.'))
+    for color in ('#00ff00', '#0000ff'):
+        probe.setStyleSheet(f'background: {color};')
+        app.processEvents()
+        frame = original_grab().toImage()
+        point = probe.mapTo(window, probe.rect().center())
+        point = QPoint(round(point.x() * frame.devicePixelRatio()),
+                       round(point.y() * frame.devicePixelRatio()))
+        assert frame.pixelColor(point).name() == color
+    assert window._theme_reveal is reveal
+    complete(window, app)
+
+
 def test_new_theme_survives_font_edit_and_closing_settings(window, app):
     window._open_settings_now()
     choice = window._settings_dialog.findChild(FontSizeChoice, 'appearance_chat_font_size')
@@ -125,7 +155,7 @@ def test_animation_reuses_cached_frames_without_recapturing_window(window, app, 
 
 @pytest.mark.parametrize('initial', ['light', 'dark'])
 @pytest.mark.parametrize('phase', ['requesting', 'reasoning', 'tool'])
-def test_running_turn_switches_without_covering_live_animation(window, app, monkeypatch, initial, phase):
+def test_running_turn_reveals_theme_while_animation_keeps_advancing(window, app, monkeypatch, initial, phase):
     window._apply_settings(replace(window.preferences, theme=initial), changed_fields={'theme'})
     window._set_chat_mode(True)
     page = window.transcript
@@ -151,13 +181,12 @@ def test_running_turn_switches_without_covering_live_animation(window, app, monk
     ticks = []
     label._timer.timeout.connect(lambda: ticks.append(time.monotonic()))
 
-    def unexpected_capture(*args):
-        pytest.fail('An active turn must never be covered by a static window snapshot.')
-
-    monkeypatch.setattr(window, 'grab', unexpected_capture)
     window.theme_toggle.click()
-    assert getattr(window, '_theme_reveal', None) is None
-    assert not any(item.isVisible() for item in window.findChildren(ThemeReveal))
+    reveal = window._theme_reveal
+    assert isinstance(reveal, ThemeReveal) and reveal.live
+    assert reveal.isVisible() and reveal.target_snapshot.isNull()
+    assert not reveal.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+    monkeypatch.setattr(window, 'grab', lambda: pytest.fail('Live animation must not recapture the window.'))
     assert theme.current() == ('dark' if initial == 'light' else 'light')
     assert window.preferences.theme == window._settings.value('preferences/theme') == theme.current()
     assert activity.running and label._shimmer and label._timer.isActive()
@@ -186,9 +215,10 @@ def test_text_reveal_keeps_advancing_across_theme_switch(window, app, monkeypatc
     row.stream.flush(animate=True)
     before = row.body.toPlainText()
     assert row.stream.pending() and 0 < len(before) < len(text)
-    monkeypatch.setattr(window, 'grab', lambda: pytest.fail('Streaming text must remain live.'))
     window.theme_toggle.click()
-    assert getattr(window, '_theme_reveal', None) is None
+    reveal = window._theme_reveal
+    assert isinstance(reveal, ThemeReveal) and reveal.live
+    monkeypatch.setattr(window, 'grab', lambda: pytest.fail('Streaming must not recapture the window.'))
     assert row.stream.pending() and row.stream.timer.isActive()
     QTest.qWait(120)
     after = row.body.toPlainText()
@@ -196,25 +226,31 @@ def test_text_reveal_keeps_advancing_across_theme_switch(window, app, monkeypatc
     assert not row.stream.adapter.stopped and window.busy
 
 
-def test_starting_a_turn_during_idle_reveal_exposes_live_ui_immediately(window, app):
+def test_starting_a_turn_during_idle_reveal_keeps_circle_and_reveals_live_ui(window, app):
     window.theme_toggle.click()
     reveal = window._theme_reveal
     assert reveal is not None
     reveal.animation.pause()
+    radius = reveal.max_radius * .4
+    reveal.set_radius(radius)
     window.busy = True
-    assert window._theme_reveal is None
-    assert not reveal.isVisible()
-    assert reveal.snapshot.isNull() and reveal.target_snapshot.isNull()
+    assert window._theme_reveal is reveal
+    assert reveal.isVisible() and reveal.live
+    assert reveal.radius == radius
+    assert not reveal.snapshot.isNull() and reveal.target_snapshot.isNull()
+    assert not reveal.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+    complete(window, app)
 
 
-def test_transcript_activity_also_prevents_static_reveal(window, app, monkeypatch):
+def test_transcript_activity_also_uses_live_circular_reveal(window, app, monkeypatch):
     window._set_chat_mode(True)
     window.transcript.start_message('assistant')
     window.transcript.start_activity(time.monotonic())
     assert not window.busy and window.transcript.activity().running
-    monkeypatch.setattr(window, 'grab', lambda: pytest.fail('A running activity must stay live.'))
     assert toggle_theme(window)
-    assert getattr(window, '_theme_reveal', None) is None
+    assert isinstance(window._theme_reveal, ThemeReveal)
+    assert window._theme_reveal.live
+    complete(window, app)
 
 
 def test_failed_save_and_resize_remove_overlay_without_stranding_input(window, app, monkeypatch):
