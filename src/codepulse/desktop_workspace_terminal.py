@@ -11,9 +11,10 @@ import time
 import pyte
 from PySide6.QtCore import QObject, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPalette, QTextCharFormat, QTextCursor
-from PySide6.QtWidgets import QApplication, QMenu, QPlainTextEdit, QTextEdit, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QPlainTextEdit, QTextEdit, QVBoxLayout, QWidget
 
 from . import desktop_theme as theme
+from .desktop_menu import rounded_menu
 from .desktop_typography import text_font
 from .desktop_scrollbars import RevealScrollAreaMixin
 
@@ -236,9 +237,8 @@ class TerminalView(RevealScrollAreaMixin, QPlainTextEdit):
         self.terminal.schedule_resize()
 
     def contextMenuEvent(self, event):
-        menu = QMenu(self)
-        from .desktop_popup import MENU_FONT_STYLE
-        theme.style_widget(menu, MENU_FONT_STYLE)
+        # 和项目菜单、侧栏菜单同一种圆角卡片：原生 QMenu 在深色档下是直角实心块。
+        menu = rounded_menu(self)
         copy = menu.addAction('复制', self.copy)
         copy.setEnabled(self.textCursor().hasSelection())
         menu.addAction('粘贴', self.terminal.paste)

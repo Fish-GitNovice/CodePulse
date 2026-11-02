@@ -183,8 +183,21 @@ async def run_process(*, command: str | None = None, argv: list[str] | None = No
                 await asyncio.shield(protocol.exited)
         except TimeoutError:
             # The exit callback and deadline can become ready in the same loop
-            # turn. Consult the transport before declaring a timeout or killing.
-            if transport is None or transport.get_returncode() is None:
+            # turn. A captured exit code outranks the deadline: `process_exited`
+            # can run before `spawn` hands back the transport, so a missing
+            # transport (or a not-yet-reaped returncode) is not proof of a hang.
+            # Declaring a timeout here would ship a result that says "exit_code
+            # 0" and "timed out" at once, and callers report that as a failed
+            # command with a scary kill notice.
+            exited = protocol.exited.done() and protocol.exited.result() is not None
+            if exited:
+                if transport is None:
+                    # Recover it only so the pipes get closed below.
+                    try:
+                        transport, _ = await asyncio.wait_for(asyncio.shield(spawn), CLEANUP_SECONDS)
+                    except TimeoutError:
+                        pass
+            elif transport is None or transport.get_returncode() is None:
                 timed_out = True
                 cleanup_complete = await _stop_spawn(spawn)
         if not timed_out:

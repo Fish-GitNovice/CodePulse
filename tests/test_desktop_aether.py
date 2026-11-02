@@ -6,6 +6,7 @@ import pytest
 
 from test_desktop_redesign import app, window, settle
 from codepulse import desktop_theme as theme
+from codepulse.desktop_preferences_ui import category_row
 from codepulse.desktop_settings_widgets import SettingsSwitch
 from codepulse.conversation import Conversation
 from codepulse.sessions import save_session, get_session_file_path
@@ -28,7 +29,7 @@ def test_font_search_opens_the_compact_conversation_size_setting(window):
     page = window._settings_dialog
     page.findChild(QLineEdit, "settingsSearch").setText("字体")
     settle(window)
-    assert page.findChild(QListWidget, "settingsCategories").currentRow() == 0
+    assert page.findChild(QListWidget, "settingsCategories").currentRow() == category_row("general")
     rows = [row for row in page.findChildren(SettingRow) if row.isVisible()]
     assert len(rows) == 1 and isinstance(rows[0].control, FontSizeChoice)
     assert rows[0].title.text() == '字号大小'

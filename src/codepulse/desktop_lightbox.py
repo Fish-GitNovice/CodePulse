@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
 from . import desktop_theme as theme
@@ -120,12 +120,8 @@ class ImageLightbox(QWidget):
             painter.fillRect(card, theme.token_color("sheet", "#ffffff"))
             painter.drawPixmap(card, scaled, QRectF(scaled.rect()))
             painter.restore()
-            # 描边内缩半像素：1px 的线正好压在一个像素上，不然会跨两列发虚。
-            edge = QPainterPath()
-            edge.addRoundedRect(card.adjusted(.5, .5, -.5, -.5), CARD_RADIUS, CARD_RADIUS)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(CARD_BORDER[key], 1))
-            painter.drawPath(edge)
+            # 框线走形状内侧：1 物理像素整格落在卡片里，外侧不留半条线。
+            theme.paint_outline(painter, card, CARD_RADIUS, CARD_BORDER[key])
 
     def _paint_shadow(self, painter: QPainter, card: QRectF, key: str) -> None:
         color = QColor(0, 0, 0)

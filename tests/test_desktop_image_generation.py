@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QApplication, QComboBox, QLineEdit, QListWidget, Q
 import yaml
 
 from codepulse.agent import Phase, ToolEvent
+from codepulse.desktop_preferences_ui import category_row
 from codepulse.config import config_version, load, project_config_path
 from codepulse.image_generation import ImageGenerationConfig, load_image_config, read_mapping, save_image_config
 from codepulse.tool import Result
@@ -34,7 +35,7 @@ def test_browsing_unified_models_does_not_write_or_show_separate_image_form(qapp
     assert dialog.findChild(QWidget, "imageGenerationApiKey") is None
     dialog.findChild(QLineEdit, "settingsSearch").setText("生图")
     qapp.processEvents()
-    assert dialog.findChild(QListWidget, "settingsCategories").currentRow() == 1
+    assert dialog.findChild(QListWidget, "settingsCategories").currentRow() == category_row("models")
     assert page.image_combo.isHidden()
     dialog.reject()
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before

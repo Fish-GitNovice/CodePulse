@@ -11,6 +11,7 @@ from .runtime_policy import AUTO_EXPAND_ARTIFACTS, MAX_AGENT_ITERATIONS
 # 老配置里存的是改名前（read_file / bash / glob…）的工具名，读回来先映射，
 # 否则会被下面的"未知工具"过滤全部丢掉——用户看到的是一夜之间所有工具被关掉。
 from .toolnames import LEGACY_TOOL_NAMES
+from .desktop_tools import BUILTIN_TOOLS
 
 
 @dataclass
@@ -210,7 +211,7 @@ def preferences_from_mapping(
         show_thinking = True
     if not isinstance(stream_animation, bool):
         stream_animation = True
-    valid_tools = set(Preferences.enabled_tools)
+    valid_tools = set(BUILTIN_TOOLS)
     enabled_tools = tuple(name for name in enabled_tools if name in valid_tools)
     if permission_mode not in _VALID_PERMISSIONS:
         permission_mode = "default"

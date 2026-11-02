@@ -14,7 +14,7 @@ from PySide6.QtCore import (QEasingCurve, QEvent, QPointF, QRectF, QSize, Qt, QT
                             QVariantAnimation, Signal, Slot)
 from PySide6.QtGui import QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (QApplication, QBoxLayout, QCheckBox, QComboBox, QFrame,
-                               QHBoxLayout, QLabel, QLineEdit, QPushButton,
+                               QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy,
                                QVBoxLayout, QWidget)
 
 from . import desktop_theme as theme
@@ -346,6 +346,11 @@ class ComfyUISettings(QFrame):
 
         self.details = self._build_drawer()
         card.addWidget(self.details)
+        # 卡片高度只听内容的：抽屉收起后外层布局要晚一两帧才把高度改回来，
+        # 这期间多出来的空间必须落到这里，否则会被表头吃掉 —— 表头一被撑满
+        # 整张高卡，徽标就成了竖长灰块、图标掉行、摘要被顶到底，看着就是"跳一下"。
+        card.addStretch(1)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
 
         self.backend.currentIndexChanged.connect(self._backend_changed)
         self.backend.currentIndexChanged.connect(self._edited)
@@ -496,6 +501,22 @@ class ComfyUISettings(QFrame):
         self.details.setVisible(bool(opened))
         self.drawer_toggle.setText("收起" if opened else "配置")
         self.drawer_toggle.set_open(bool(opened), animate=animate)
+        self._settle_layout()
+
+    def _settle_layout(self):
+        """当场把挂起的布局跑完，别等下一帧。
+
+        抽屉一隐藏，卡片高度要等「卡片 → 本节 → 内容列 → 滚动区」这一串
+        布局逐层跑完才收得回去，而每层各占一个事件循环：中间那几帧卡片还是
+        展开时的高度，下面那张卡被吊在半空，然后"啪"地弹上去 —— 用户说的
+        "老是跳一下"就是这个。把挂起的 LayoutRequest 连续发掉（每发一轮
+        才解锁下一层），同一帧里就收敛，画面上不再出现中间态。
+        """
+        if not self.isVisible():
+            # 还没上屏（构造期、离屏测试）没有"中间帧"要保护，别去动别人的布局。
+            return
+        for _ in range(6):
+            QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
 
     def toggle_drawer(self, *_):
         self.set_drawer_open(self.details.isHidden())
@@ -599,6 +620,8 @@ class ComfyUISettings(QFrame):
         self.ping_button.setVisible(comfyui)
         self.refresh_model_row()
         self.status.clear()
+        # 换「生成方式」也会改抽屉高度（地址组/模型行二选一），同样别留中间帧。
+        self._settle_layout()
 
     def _edited(self, *_):
         self._revision += 1

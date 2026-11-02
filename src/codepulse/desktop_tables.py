@@ -335,7 +335,7 @@ def paint_tables(browser, painter, clip=None):
         for y in rows:
             painter.drawLine(QPointF(rect.left(), y + offset.y()), QPointF(rect.right(), y + offset.y()))
         painter.restore()
-        painter.setPen(theme.border_pen('border_strong'))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
         if kind != 'description':
-            painter.drawPath(path)
+            # 框线走内侧：填充与裁剪用 path（含 .5 内缩的版面），描边单独吸到
+            # 设备像素网格上，1 物理像素整格落在表格里侧。
+            theme.paint_outline(painter, rect, radius, "border_strong")

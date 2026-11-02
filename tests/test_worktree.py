@@ -623,8 +623,10 @@ def test_six_core_tools_follow_ctx_cwd(repo):
     assert "worktrees" in results["run"].content
     # ctx 注入不暴露工作目录参数；环境与退出码策略是显式执行参数。
     # read 多一个 force：重复读取默认命中会话缓存，force=true 强制重读。
+    # run 多两个显式参数：run_in_background 与它的显示名 description（后台任务面板）。
     assert registry.get("read").parameters["properties"].keys() == {"path", "offset", "limit", "force"}
-    assert registry.get("run").parameters["properties"].keys() == {"command", "shell", "timeout", "env", "expected_exit_codes"}
+    assert registry.get("run").parameters["properties"].keys() == {
+        "command", "shell", "timeout", "env", "expected_exit_codes", "run_in_background", "description"}
 
 
 # ── subagent isolation ────────────────────────────────────────

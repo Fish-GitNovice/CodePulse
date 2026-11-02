@@ -3,6 +3,7 @@ from dataclasses import replace
 
 from PySide6.QtWidgets import QListWidget, QLineEdit, QStackedWidget, QWidget
 
+from codepulse.desktop_preferences_ui import category_row
 from codepulse.desktop_settings_widgets import FontSizeChoice, SettingRow
 from codepulse.runtime_policy import MAX_AGENT_ITERATIONS
 from test_desktop_redesign import app, window, settle
@@ -13,8 +14,10 @@ def test_only_common_settings_are_shown_and_hidden_values_survive_edits(window):
     window._open_settings_now()
     page = window._settings_dialog
     nav = page.findChild(QListWidget, 'settingsCategories')
-    assert [nav.item(i).text() for i in range(nav.count())] == ['通用设置', '模型', '工具']
-    assert page.findChild(QStackedWidget, 'settingsContents').count() == 4
+    # 「个人资料」是账号入口，排导航最上面；其余分类顺序不变。
+    assert [nav.item(i).text() for i in range(nav.count())] == ['个人资料', '通用设置', '模型', '工具']
+    # 4 个分类页 + 1 个空状态页
+    assert page.findChild(QStackedWidget, 'settingsContents').count() == 5
     # 外观/排版细项不暴露；轮次上限等执行策略由程序管理（runtime_policy），同样不暴露。
     for name in ('appearance_scrollbar_width', 'appearance_glass_opacity',
                  'appearance_chat_font_family', 'typographySpecimen', 'wallpaperFit'):
@@ -60,7 +63,9 @@ def test_search_reaches_each_category_and_clears_removed_options(window):
     page = window._settings_dialog
     search = page.findChild(QLineEdit, 'settingsSearch')
     nav = page.findChild(QListWidget, 'settingsCategories')
-    for query, index in (('字号', 0), ('模型', 1), ('get_weather', 2)):
+    for query, index in (('字号', category_row('general')),
+                         ('模型', category_row('models')),
+                         ('get_weather', category_row('tools'))):
         search.setText(query)
         settle(window)
         assert nav.currentRow() == index
@@ -68,7 +73,7 @@ def test_search_reaches_each_category_and_clears_removed_options(window):
     settle(window)
     assert not any(row.isVisible() for row in page.findChildren(SettingRow))
     search.clear()
-    nav.setCurrentRow(0)
+    nav.setCurrentRow(category_row('general'))
     settle(window)
     assert page.findChild(FontSizeChoice, 'appearance_chat_font_size').isVisible()
 
@@ -86,7 +91,7 @@ def test_section_end_rows_do_not_repeat_the_divider(window):
 
     window._open_settings_now()
     page = window._settings_dialog
-    page.findChild(QListWidget, 'settingsCategories').setCurrentRow(0)
+    page.findChild(QListWidget, 'settingsCategories').setCurrentRow(category_row('general'))
     settle(window)
 
     rows = {row.title.text(): row for row in page.findChildren(SettingRow)}

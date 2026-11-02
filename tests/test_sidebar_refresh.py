@@ -1,13 +1,14 @@
 """Project rows stay stable while opening and refreshing conversations."""
 from types import SimpleNamespace
 import time
+from collections import Counter
 from time import monotonic
 
 import pytest
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, Qt
-from PySide6.QtGui import QEnterEvent, QImage, QMouseEvent, QPainter, QWheelEvent
+from PySide6.QtGui import QColor, QEnterEvent, QImage, QMouseEvent, QPainter, QWheelEvent
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication, QListWidget, QListWidgetItem, QStyle, QStyleOptionSlider, QStyleOptionViewItem
+from PySide6.QtWidgets import QApplication, QListWidget, QListWidgetItem, QStyle, QStyleOptionSlider, QStyleOptionViewItem, QWidget
 
 from codepulse import desktop_glass
 from codepulse import desktop_theme as theme
@@ -44,7 +45,7 @@ def test_project_mouse_focus_does_not_leave_a_highlight_after_pointer_leaves(qap
         QTest.mouseMove(host, QPoint(370, 130))
         qapp.processEvents()
         assert not row.paints_keyboard_focus()
-        assert not row._shows_plus()
+        assert not row._shows_actions()
         row.clearFocus()
         row.setFocus(Qt.FocusReason.TabFocusReason)
         qapp.processEvents()
@@ -53,7 +54,7 @@ def test_project_mouse_focus_does_not_leave_a_highlight_after_pointer_leaves(qap
         QTest.mouseMove(host, QPoint(370, 130))
         qapp.processEvents()
         assert not row.paints_keyboard_focus()
-        assert not row._shows_plus()
+        assert not row._shows_actions()
     finally:
         host.close()
         host.deleteLater()
@@ -101,6 +102,73 @@ def test_recent_and_space_row_highlights_match(qapp, mode, state):
             assert images[0].copy(corner) == images[1].copy(corner)
     finally:
         space.close()
+        listing.close()
+        theme.set_theme(before)
+
+
+def _surface_bands(image, color, column=None):
+    """图像里每一段「卡片底色」连续像素的上下边界（沿一列自上而下扫）。"""
+    x = image.width() // 2 if column is None else column
+    bands = []
+    start = None
+    for y in range(image.height()):
+        pixel = image.pixelColor(x, y)
+        solid = (abs(pixel.red() - color.red()) <= 2
+                 and abs(pixel.green() - color.green()) <= 2
+                 and abs(pixel.blue() - color.blue()) <= 2)
+        if solid and start is None:
+            start = y
+        elif not solid and start is not None:
+            bands.append((start, y - 1))
+            start = None
+    if start is not None:
+        bands.append((start, image.height() - 1))
+    return bands
+
+
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+def test_compact_session_rows_keep_a_visible_gap_between_cards(qapp, mode):
+    """相邻两行的圆角卡之间必须留出一道看得见的缝。
+
+    参考图里每一行都是各自独立的圆角卡片，行与行之间有 2px 的缝
+    （150% 屏上约 3 物理像素）；之前胶囊铺满整行，两行连成一片。
+    """
+    before = theme.current()
+    theme.set_theme(mode)
+    listing = QListWidget()
+    listing.setProperty('compactConversation', True)
+    for index in range(2):
+        QListWidgetItem(f'会话 {index}', listing)
+    delegate = navigation.ConversationDelegate(listing)
+    listing.setItemDelegate(delegate)
+    listing.resize(320, 120)
+    listing.show()
+    qapp.processEvents()
+    surface = theme.token_color('session_selected')
+    try:
+        row_height = listing.visualItemRect(listing.item(0)).height()
+        image = QImage(320, row_height * 2, QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(theme.token_color('sidebar'))
+        painter = QPainter(image)
+        try:
+            for row, state in enumerate((QStyle.StateFlag.State_Selected,
+                                         QStyle.StateFlag.State_MouseOver)):
+                option = QStyleOptionViewItem()
+                option.widget = listing
+                option.rect = QRect(0, row * row_height, 320, row_height)
+                option.state = QStyle.StateFlag.State_Enabled | state
+                delegate.paint(painter, option, listing.model().index(row, 0))
+        finally:
+            painter.end()
+        bands = _surface_bands(image, surface)
+        assert len(bands) == 2, '相邻两行必须各自是一张卡片，不能连成一片'
+        (top, bottom), (next_top, next_bottom) = bands
+        # 胶囊在行内上下各内缩 1px：卡片比行矮 2px。
+        assert bottom - top + 1 == row_height - 2
+        assert next_bottom - next_top + 1 == row_height - 2
+        # 行与行之间那道缝：上下各内缩 1px 合起来是 2px。
+        assert next_top - bottom - 1 >= 2
+    finally:
         listing.close()
         theme.set_theme(before)
 
@@ -233,13 +301,81 @@ def _paint_row(listing, item, state, size=QRect(0, 0, 320, 30), delegate=None):
     return image, delegate
 
 
+def _ink_left(image, threshold=40):
+    """最左的实心墨迹列——用来量标题实际起笔的位置。"""
+    for x in range(image.width()):
+        for y in range(image.height()):
+            if image.pixelColor(x, y).alpha() > threshold:
+                return x
+    return None
+
+
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+def test_title_inset_property_aligns_rows_to_the_section_heading(qapp, mode):
+    """「最近」区的行标题缩进可以整体改写：默认按空间名（36），区里按标题（12）。"""
+    before = theme.current()
+    theme.set_theme(mode)
+    listing = QListWidget()
+    listing.setProperty('compactConversation', True)
+    item = QListWidgetItem('会话标题', listing)
+    row = QRect(0, 0, 320, navigation.ConversationDelegate.COMPACT_ROW_HEIGHT)
+    try:
+        plain, _ = _paint_row(listing, item, QStyle.StateFlag.State_None, row)
+        listing.setProperty('titleInset', navigation.HEADING_TEXT_INSET)
+        aligned, _ = _paint_row(listing, item, QStyle.StateFlag.State_None, row)
+        plain_left, aligned_left = _ink_left(plain), _ink_left(aligned)
+        assert plain_left is not None and aligned_left is not None
+        # 默认（空间树里的会话）压在空间名的 36 上。
+        assert plain_left == pytest.approx(36, abs=2)
+        # 和分区标题齐平的档位：起笔就在标题文字的 12 上。
+        assert aligned_left == pytest.approx(navigation.HEADING_TEXT_INSET, abs=2)
+        assert plain_left - aligned_left == pytest.approx(24, abs=2)
+    finally:
+        listing.close()
+        theme.set_theme(before)
+
+
+def test_recent_rows_align_with_their_section_heading(client, qapp):
+    """「最近 (N)」下面那一列会话要和标题的文字左缘齐在一条竖线上。"""
+    client.recent_heading.setChecked(True)
+    QTest.qWait(HeightDisclosure.DURATION + 40)
+    qapp.processEvents()
+    recent = client.recent_box
+    assert recent.count() > 0
+    assert recent.property('titleInset') == navigation.HEADING_TEXT_INSET
+
+    # 两边的坐标都换算到侧栏滚动内容里再比：标题文字 vs 行标题实际的起笔位置。
+    content = client.navigation_scroll.widget()
+    _, text_rect, _, _ = client.recent_heading._heading_geometry()
+    heading_left = client.recent_heading.mapTo(content, QPoint(0, 0)).x() + text_rect.left()
+    viewport_left = recent.viewport().mapTo(content, QPoint(0, 0)).x()
+    width = recent.viewport().width()
+    row_left = []
+    for index in range(min(3, recent.count())):
+        item = recent.item(index)
+        image, _ = _paint_row(recent, item, QStyle.StateFlag.State_None,
+                              QRect(0, 0, width, recent.visualItemRect(item).height()))
+        row_left.append(viewport_left + _ink_left(image))
+    assert all(left is not None for left in row_left)
+    for left in row_left:
+        assert left == pytest.approx(heading_left, abs=2.5), '最近区的行标题没有和分区标题对齐'
+
+    # 空间树里挂在空间名下的会话仍按 36 缩进，没有被这次改动带走。
+    inside = client.sidebar_navigation.project_lists[client.project]
+    assert inside.count() > 0
+    item = inside.item(0)
+    image, _ = _paint_row(inside, item, QStyle.StateFlag.State_None,
+                          QRect(0, 0, width, inside.visualItemRect(item).height()))
+    assert _ink_left(image) == pytest.approx(36, abs=2)
+
+
 @pytest.mark.parametrize('mode', ['light', 'dark'])
 @pytest.mark.parametrize('compact', [True, False])
 @pytest.mark.parametrize('recent', [True, False])
 @pytest.mark.parametrize('state', [QStyle.StateFlag.State_None,
                                   QStyle.StateFlag.State_Selected,
                                   QStyle.StateFlag.State_MouseOver])
-def test_running_dot_is_at_recent_row_end_and_absent_from_spaces(qapp, mode, compact, recent, state):
+def test_running_marker_sits_at_recent_row_end_and_absent_from_spaces(qapp, mode, compact, recent, state):
     before = theme.current()
     theme.set_theme(mode)
     listing = QListWidget()
@@ -249,34 +385,71 @@ def test_running_dot_is_at_recent_row_end_and_absent_from_spaces(qapp, mode, com
     # A running pinned conversation must show only its running marker.
     item.setData(navigation.PINNED_ROLE, True)
     item.setData(navigation.RUNNING_ROLE, True)
-    size = QRect(0, 0, 320, 30 if compact else 52)
+    size = QRect(0, 0, 320, navigation.ConversationDelegate.COMPACT_ROW_HEIGHT if compact else 52)
+    # 运行标记是一个 12px 的白色 conic 环：整圈是渐变扫过，绝大多数像素都是
+    # 「墨色 × 某个透明度」叠在行底色上，不可能和墨色全等。所以认定方式改成
+    # 「这一块里和行底色不一样」，位置用外接框量。
+    ink = theme.token_color('ink')
+    marker_size = navigation.ConversationDelegate.SPIN_SIZE
+    center_x = 302 if compact else 301
+    # 紧凑行只有一行标题，标题的中线就是行中线；完整行是标题块
+    # （顶部 ui_px(4) 起、高 ui_px(23)）的中线。
+    title_center_y = (navigation.ConversationDelegate.COMPACT_ROW_HEIGHT / 2 if compact
+                      else 7 + navigation.typography.ui_px(23) / 2)
+    window = QRect(round(center_x) - 8, round(title_center_y) - 8, 17, 17)
+
+    def solid_ink(color):
+        """近实心的墨色：只可能是画出来的标记本身，不会是抗锯齿后的边。"""
+        return (color.alpha() > 200
+                and abs(color.red() - ink.red()) <= 12
+                and abs(color.green() - ink.green()) <= 12
+                and abs(color.blue() - ink.blue()) <= 12)
+
+    def scan(image):
+        """窗口里和底色不同的像素：底色取该窗口的众数（行底色占绝对多数）。"""
+        box = window.intersected(image.rect())
+        colors = Counter(image.pixelColor(x, y).getRgb()
+                         for y in range(box.top(), box.bottom() + 1)
+                         for x in range(box.left(), box.right() + 1))
+        background = QColor(*colors.most_common(1)[0][0])
+        return [(x, y) for y in range(box.top(), box.bottom() + 1)
+                for x in range(box.left(), box.right() + 1)
+                if max(abs(image.pixelColor(x, y).red() - background.red()),
+                       abs(image.pixelColor(x, y).green() - background.green()),
+                       abs(image.pixelColor(x, y).blue() - background.blue()),
+                       abs(image.pixelColor(x, y).alpha() - background.alpha())) > 24]
     try:
         image, _ = _paint_row(listing, item, state, size)
-        red = theme.token_color('danger')
-        assert all(image.pixelColor(x, y) != red for y in range(image.height()) for x in range(30))
-        pixels = [(x + .5, y + .5) for y in range(image.height())
-                  for x in range(image.width()) if image.pixelColor(x, y) == red]
+        # 左侧装订线（置顶圆点、标题起点）不该出现运行标记。
+        assert all(not solid_ink(image.pixelColor(x, y))
+                   for y in range(image.height()) for x in range(30))
+        pixels = scan(image)
+        hovered = state == QStyle.StateFlag.State_MouseOver
         if not recent:
-            assert not pixels
+            # 悬停时行尾画的本来就是三点菜单，和标记同位置，这里不判像素；
+            # 菜单与标记的避让由 test_recent_running_indicator_does_not_overlap_menu_hit_target 管。
+            if not hovered:
+                assert not pixels
             return
         assert pixels
-        center_x = sum(x for x, _ in pixels) / len(pixels)
-        center_y = sum(y for _, y in pixels) / len(pixels)
-        assert center_x == pytest.approx(302 if compact else 301, abs=.6)
-        # 紧凑行只有一行标题，标题的中线就是行中线（30px 的行，中心在 15）；
-        # 完整行是标题块（顶部 ui_px(4) 起、高 ui_px(23)）的中线。
-        title_center_y = 15 if compact else 7 + navigation.typography.ui_px(23) / 2
-        assert center_y == pytest.approx(title_center_y, abs=.6)
+        left = min(x for x, _ in pixels)
+        right = max(x for x, _ in pixels)
+        top = min(y for _, y in pixels)
+        bottom = max(y for _, y in pixels)
+        assert right - left + 1 >= marker_size - 2
+        assert bottom - top + 1 >= marker_size - 2
+        assert (left + right + 1) / 2 == pytest.approx(center_x, abs=1.2)
+        assert (top + bottom + 1) / 2 == pytest.approx(title_center_y, abs=1.2)
         item.setData(navigation.RUNNING_ROLE, False)
-        stopped, _ = _paint_row(listing, item, state, size)
-        assert all(stopped.pixelColor(x, y) != red
-                   for y in range(stopped.height()) for x in range(stopped.width()))
+        if not hovered:
+            stopped, _ = _paint_row(listing, item, state, size)
+            assert not scan(stopped)
     finally:
         listing.close()
         theme.set_theme(before)
 
 
-def test_recent_running_dot_alternates_and_timer_stops_when_idle_or_hidden(qapp):
+def test_recent_running_spinner_rotates_and_timer_stops_when_idle_or_hidden(qapp):
     listing = QListWidget()
     listing.setProperty('compactConversation', True)
     listing.setProperty('runningIndicator', True)
@@ -287,26 +460,27 @@ def test_recent_running_dot_alternates_and_timer_stops_when_idle_or_hidden(qapp)
     listing.resize(320, 70)
     try:
         listing.show()
-        assert not delegate._pulse_timer.isActive()
+        assert not delegate._spin_timer.isActive()
         item.setData(navigation.RUNNING_ROLE, True)
-        assert delegate._pulse_timer.isActive()
-        bright, _ = _paint_row(listing, item, QStyle.StateFlag.State_Selected, delegate=delegate)
-        spy = QSignalSpy(delegate._pulse_timer.timeout)
-        assert spy.wait(delegate.PULSE_INTERVAL + 200)
-        dim, _ = _paint_row(listing, item, QStyle.StateFlag.State_Selected, delegate=delegate)
-        assert bright != dim
+        assert delegate._spin_timer.isActive()
+        first, _ = _paint_row(listing, item, QStyle.StateFlag.State_Selected, delegate=delegate)
+        spy = QSignalSpy(delegate._spin_timer.timeout)
+        assert spy.wait(delegate.SPIN_INTERVAL + 200)
+        second, _ = _paint_row(listing, item, QStyle.StateFlag.State_Selected, delegate=delegate)
+        # 转了 16ms（约 7°），标记会变；标题和左侧装订线一个像素都不许动。
+        assert first != second
         # Only the trailing indicator changes, never the title or left gutter.
-        assert bright.copy(QRect(0, 0, 290, 30)) == dim.copy(QRect(0, 0, 290, 30))
+        assert first.copy(QRect(0, 0, 290, 30)) == second.copy(QRect(0, 0, 290, 30))
         listing.hide()
-        assert not delegate._pulse_timer.isActive()
+        assert not delegate._spin_timer.isActive()
         listing.show()
-        assert delegate._pulse_timer.isActive() and delegate._pulse_bright
+        assert delegate._spin_timer.isActive()
         item.setData(navigation.RUNNING_ROLE, False)
-        assert not delegate._pulse_timer.isActive()
+        assert not delegate._spin_timer.isActive()
         item.setData(navigation.RUNNING_ROLE, True)
-        assert delegate._pulse_timer.isActive()
+        assert delegate._spin_timer.isActive()
         listing.clear()
-        assert not delegate._pulse_timer.isActive()
+        assert not delegate._spin_timer.isActive()
     finally:
         listing.close()
 
@@ -674,8 +848,8 @@ def test_default_workspace_uses_workspace_icon_and_refreshes_its_own_sessions(cl
         QTest.qWait(20)
     assert any(navigation.project_lists[general].item(i).text() == '更新后的默认会话'
                for i in range(navigation.project_lists[general].count()))
-    project = client.project_registry.paths[0]
-    client.project_registry.toggle_pin(project)
+    # 默认工作区恒在用户空间之前：空间列表已平铺（工作区右键不再有置顶/分区），
+    # 这个先后只由内置工作区的身份决定，跟任何可切换的状态无关。
     client._refresh_sessions()
     assert client.project_tree_layout.itemAt(0).widget() is client.project_buttons[general]
 
@@ -765,6 +939,30 @@ def test_recent_keeps_all_sessions_and_can_open_older_than_a_hundred(client, qap
     client.sidebar_navigation.toggle_pin(oldest.session_id, project)
     assert recent.item(0).data(Qt.ItemDataRole.UserRole) == oldest.session_id
     assert recent.item(0).data(navigation.PINNED_ROLE)
+
+
+@pytest.mark.parametrize('appearance', ['light', 'dark'])
+@pytest.mark.parametrize('height', [720, 900])
+def test_sidebar_scroll_content_ends_at_account_divider(client, qapp, appearance, height):
+    """文字应在线处裁切，不能在线上方另留一段看不见的滚动边界。"""
+    client.apply_theme(appearance)
+    client.resize(1200, height)
+    client.projects_heading.setChecked(True)
+    client.recent_heading.setChecked(True)
+    QTest.qWait(HeightDisclosure.DURATION + 40)
+    sidebar = client.navigation_sidebar
+    viewport = client.navigation_scroll.viewport()
+    divider = sidebar.findChild(QWidget, 'accountFooterDivider')
+    assert divider is not None
+    divider_y = divider.mapTo(sidebar, QPoint()).y()
+    bar = client.navigation_scroll.verticalScrollBar()
+    assert bar.maximum() > 0
+    for position in (0, 17, bar.maximum()):
+        bar.setValue(position)
+        qapp.processEvents()
+        assert viewport.mapTo(sidebar, QPoint(0, viewport.height())).y() == divider_y
+        assert bar.mapTo(sidebar, QPoint(0, bar.height())).y() == divider_y
+        assert client.sidebar_navigation.account_chip.mapTo(sidebar, QPoint()).y() > divider_y
 
 
 def test_spaces_and_recent_share_edge_scrollbar_and_fixed_footer(client, qapp):
@@ -857,7 +1055,13 @@ def test_sidebar_scrollbar_only_paints_while_hovered_without_shifting_content(cl
 
 
 @pytest.mark.parametrize('mode', ['light', 'dark'])
-def test_sidebar_divider_remains_visible_beside_opaque_scroll_gutter(client, qapp, mode):
+def test_sidebar_edge_stays_flat_beside_opaque_scroll_gutter(client, qapp, mode):
+    """侧栏右缘不再画分割线，整条边就是侧栏底色本身。
+
+    参考稿（2026-11-01）里侧栏是 `#f2f2f2` 直接接到白色画布，没有 1px 描边；
+    用户原话是「左侧面板的线条太明显了」。这条测试守住两件事：边缘不再出现
+    `sidebar_border`，以及那块不透明的滚动条留白没有把边缘涂成别的颜色。
+    """
     original = theme.current()
     try:
         client.apply_theme(mode)
@@ -874,10 +1078,12 @@ def test_sidebar_divider_remains_visible_beside_opaque_scroll_gutter(client, qap
             qapp.processEvents()
             image = sidebar.grab().toImage()
             edge = image.width() - 1
-            expected = theme.token_color('sidebar_border')
-            missing = [y for y in range(1, image.height() - 1)
-                       if image.pixelColor(edge, y) != expected]
-            assert not missing, f'{mode}: divider covered at physical rows {missing[:8]}'
+            surface = theme.token_color('sidebar')
+            divider = theme.token_color('sidebar_border')
+            off = [y for y in range(1, image.height() - 1)
+                   if image.pixelColor(edge, y) != surface]
+            assert not off, f'{mode}: 侧栏右缘不是纯底色，物理行 {off[:8]}'
+            assert surface != divider
     finally:
         client.apply_theme(original)
 
@@ -1656,6 +1862,26 @@ def test_a_space_row_shows_an_open_or_closed_folder_instead_of_a_chevron(client,
     assert client.project_buttons[client.project]._icon_name() == "folder_closed"
 
 
+def test_space_row_actions_only_appear_on_mouse_hover(qapp):
+    """行尾「+」「⋯」只在鼠标悬停时露出来，键盘焦点也不顶出来。"""
+    from codepulse.desktop_aether import ProjectRow
+
+    row = ProjectRow('空间', 2)
+    row.setProperty('menuAction', True)
+    try:
+        assert not row._shows_actions(), '静止的行不该画动作'
+        row._keyboard_focus = True
+        row.hasFocus = lambda: True
+        assert not row._shows_actions(), 'Tab 停在行上不该把动作顶出来'
+        row.underMouse = lambda: True
+        assert row._shows_actions(), '悬停才露出动作'
+        # 命中判定与悬停解耦：合成点击（测试、辅助输入）照样生效。
+        assert row._hit_action(row._action_rects()['new'].center()) == 'new'
+        assert row._hit_action(row._action_rects()['more'].center()) == 'more'
+    finally:
+        row.deleteLater()
+
+
 def test_the_plus_on_a_space_row_starts_an_empty_task_without_toggling(client, qapp):
     """行尾不再是会话数：那一小块是「+」，点它落一张空白会话页。"""
     navigation = client.sidebar_navigation
@@ -1665,7 +1891,7 @@ def test_the_plus_on_a_space_row_starts_an_empty_task_without_toggling(client, q
     project, expanded = client.project, client.project_buttons[client.project].property('expanded')
 
     row = client.project_buttons[client.project]
-    QTest.mouseClick(row, Qt.MouseButton.LeftButton, pos=row._plus_rect().center().toPoint())
+    QTest.mouseClick(row, Qt.MouseButton.LeftButton, pos=row._action_rects()["new"].center().toPoint())
     QTest.qWait(60)
     qapp.processEvents()
 
@@ -1685,7 +1911,7 @@ def test_the_plus_on_another_space_row_switches_project_and_lands_on_an_empty_pa
     qapp.processEvents()
 
     row = client.project_buttons[other]
-    QTest.mouseClick(row, Qt.MouseButton.LeftButton, pos=row._plus_rect().center().toPoint())
+    QTest.mouseClick(row, Qt.MouseButton.LeftButton, pos=row._action_rects()["new"].center().toPoint())
     deadline = monotonic() + 3
     while client.project != other and monotonic() < deadline:
         QTest.qWait(5)

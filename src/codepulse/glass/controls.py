@@ -26,8 +26,22 @@ from ..desktop_ui import (
 from .surface import ASSETS_DIR, label, paint_lens, paint_panel_surface, permission_icon
 
 # 有可发送内容时加深蓝底；空输入等未就绪状态仍使用下方的浅色禁用样式。
+# 浅色档维持原来那枚天蓝；深色档跟着新的中性色板走，用 @accent 的靛蓝，
+# 免得整窗只剩这一处是"另一种蓝"。
 SEND_FILL = QColor("#4f86e8")
 SEND_FILL_HOVER = QColor("#3b73d4")
+# 空输入时发送钮仍是一枚**看得见的**圆底：箭头用卡片色挖空，读起来是「还没
+# 东西可发」。以前禁用态直接取 `field`，和 composer 卡片几乎同色，按钮在
+# 空态下等于消失。
+SEND_IDLE_DARK = QColor("#4b5e82")
+SEND_IDLE_LIGHT = QColor("#cdd2d9")
+
+
+def send_fill(hover: bool = False) -> QColor:
+    """发送圆底的填充色：深色档取语义 accent，浅色档沿用天蓝。"""
+    if theme.is_dark():
+        return theme.token_color("accent_strong" if hover else "accent")
+    return SEND_FILL_HOVER if hover else SEND_FILL
 
 # composer 工具条上的裸选择器统一用同一套内边距。文字/图标作为一组在胶囊里
 # 居中，避免「均匀」「完全访问」这类短标签贴着左边、看上去歪歪扭扭。
@@ -66,17 +80,15 @@ class LiquidPanel(QFrame):
     def _paint_composer(self, painter):
         """A uniform paper surface with a fine, neutral outline."""
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        outer = QRectF(self.rect()).adjusted(.8, .8, -.8, -.8)
-        surface = QPainterPath()
-        surface.addRoundedRect(outer, self.radius, self.radius)
-        painter.fillPath(surface, theme.token_color("sheet"))
+        frame = QRectF(self.rect())
+        theme.paint_surface(painter, frame, self.radius, border=None,
+                            fill=theme.token_color("sheet"))
         if self.property("attachmentDropActive"):
-            painter.fillPath(surface, theme.token_color("selected"))
-            painter.setPen(theme.border_pen("focus"))
+            theme.paint_surface(painter, frame, self.radius,
+                                fill=theme.token_color("selected"), border="focus")
         else:
-            painter.setPen(theme.border_pen() if theme.is_dark() else QPen(QColor("#e2e2e2"), 1.0))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawPath(surface)
+            theme.paint_outline(painter, frame, self.radius,
+                                theme.token_color("border") if theme.is_dark() else QColor("#e2e2e2"))
 
     def paint_composer_glow(self, painter, bounds):
         """Paint outside the card on its stage, keeping text sharp and layout intact."""
@@ -86,7 +98,8 @@ class LiquidPanel(QFrame):
         shadow = theme.token_color("shadow")
         shadow.setAlpha(3 if theme.is_dark() else 1)
         painter.setBrush(shadow)
-        card = QRectF(bounds).adjusted(.8, .8, -.8, -.8).translated(0, 2)
+        # 光晕跟着卡片的同一张设备像素网格走，外缘才不会有两层半格灰。
+        card = theme.inside_stroke_rect(painter, bounds, 0).translated(0, 2)
         for step in range(14, 0, -1):
             spread = step * .75
             painter.drawRoundedRect(card.adjusted(-spread, -spread, spread, spread),
@@ -152,7 +165,8 @@ class LiquidButton(QPushButton):
                 # are no inset mini-capsules or spaces between the hit areas.
                 panel = self.parentWidget()
                 outline = QPainterPath()
-                area = QRectF(panel.rect()).translated(-self.x(), -self.y()).adjusted(1, 1, -1, -1)
+                area = theme.inside_stroke_rect(
+                    painter, QRectF(panel.rect()).translated(-self.x(), -self.y()), 2.0)
                 outline.addRoundedRect(area, panel.radius, panel.radius)
                 painter.setClipPath(outline)
                 active = self.underMouse() or self.hasFocus()
@@ -180,7 +194,7 @@ class LiquidButton(QPushButton):
             if name in {"settingsPrimary", "settingsGhost"} or self.property("settingsControl"):
                 from ..desktop_settings_style import palette
                 colors = palette()
-                area = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5)
+                area = theme.inside_stroke_rect(painter, self.rect(), 0.0)
                 hover = self.underMouse() and self.isEnabled()
                 painter.setFont(self.font())
                 if name == "settingsPrimary":
@@ -201,20 +215,65 @@ class LiquidButton(QPushButton):
                 typography.draw_text_centred(painter, self.rect(), self.text(),
                                              Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
                 return
+            form_role = self.property("formActionRole") or name
+            if form_role in {"formPrimary", "formGhost", "formDanger"}:
+                # 紧凑表单窗的底部动作条（见 glass/form.py）：主按钮走墨色实心，
+                # 取消是裸文字，危险动作是淡红底 + 红字，三档各司其职。
+                area = theme.inside_stroke_rect(painter, self.rect(), 0.0)
+                hover = self.underMouse() and self.isEnabled()
+                painter.setFont(self.font())
+                if not self.isEnabled():
+                    # 禁用态不能继续沿用启用态（墨色实心 / 淡红底红字），否则按钮
+                    # 看着还能点：权限确认框里「信任上述配置」在未变更时正是这个状态。
+                    if form_role == "formPrimary":
+                        painter.setPen(Qt.PenStyle.NoPen)
+                        painter.setBrush(theme.token_color("line_strong"))
+                        painter.drawRoundedRect(area, 9, 9)
+                    painter.setPen(theme.token_color("faint"))
+                    typography.draw_text_centred(painter, self.rect(), self.text(),
+                                                 Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+                    return
+                if form_role == "formPrimary":
+                    fill = theme.token_color("ink")
+                    if self.isDown():
+                        fill = fill.darker(114 if theme.is_dark() else 120)
+                    elif hover:
+                        fill = fill.darker(105 if theme.is_dark() else 112)
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(fill)
+                    painter.drawRoundedRect(area, 9, 9)
+                    painter.setPen(theme.token_color("sheet"))
+                elif form_role == "formDanger":
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    fill = theme.token_color("danger_soft")
+                    if self.isDown() or hover:
+                        fill = fill.lighter(103) if theme.is_dark() else fill.darker(103)
+                    painter.setBrush(fill)
+                    painter.drawRoundedRect(area, 9, 9)
+                    painter.setPen(theme.token_color("danger"))
+                else:
+                    if hover or self.isDown():
+                        painter.setPen(Qt.PenStyle.NoPen)
+                        painter.setBrush(theme.token_color("hover"))
+                        painter.drawRoundedRect(area, 9, 9)
+                    painter.setPen(theme.token_color("ink" if hover else "muted"))
+                typography.draw_text_centred(painter, self.rect(), self.text(),
+                                             Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+                return
             if name in {"send", "stop"}:
-                area = QRectF(self.rect()).adjusted(2.5, 2.5, -2.5, -2.5)
+                # 圆钮铺满 34px 的按钮盒：空态那枚浅底也要有存在感，否则工具条
+                # 右端只剩一根悬空的箭头。
+                area = theme.inside_stroke_rect(painter, self.rect(), 0.0)
                 painter.setPen(Qt.PenStyle.NoPen)
                 if name == "stop":
                     painter.setBrush(theme.token_color("danger"))
                 elif not self.isEnabled():
-                    painter.setBrush(theme.token_color("field"))
+                    painter.setBrush(SEND_IDLE_DARK if theme.is_dark() else SEND_IDLE_LIGHT)
                 else:
-                    painter.setBrush(SEND_FILL_HOVER
-                                     if self.underMouse() or self.isDown()
-                                     else SEND_FILL)
+                    painter.setBrush(send_fill(self.underMouse() or self.isDown()))
                 painter.drawRoundedRect(area, area.height()/2, area.height()/2)
                 ink = (theme.token_color("accent_ink") if self.isEnabled()
-                       else theme.token_color("faint"))
+                       else theme.token_color("sheet"))
                 pen = QPen(ink, 1.8)
                 pen.setCapStyle(Qt.PenCapStyle.RoundCap)
                 painter.setPen(pen)
@@ -232,11 +291,12 @@ class LiquidButton(QPushButton):
                 # 参考图里「＋」是裸图标：静止时没有灰色圆底，只保留点击/悬停反馈。
                 active = self._clicked_hover or self.underMouse()
                 if active:
-                    area = QRectF(self.rect()).adjusted(.8, .8, -.8, -.8)
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(theme.token_color("selected" if self._clicked_hover else "hover"))
-                    radius = min(area.width(), area.height())/2
-                    painter.drawRoundedRect(area, radius, radius)
+                    # 悬停底也吸到设备像素网格上：圆边才不会出现半格灰。
+                    area = theme.inside_stroke_rect(painter, self.rect(), 0)
+                    radius = min(area.width(), area.height()) / 2
+                    theme.paint_surface(painter, area, radius, border=None,
+                                        fill=theme.token_color("selected" if self._clicked_hover
+                                                               else "hover"))
                 pen = QPen(theme.token_color("ink" if self.isEnabled() else "faint"), 1.55)
                 pen.setCapStyle(Qt.PenCapStyle.RoundCap)
                 painter.setPen(pen)
@@ -246,7 +306,7 @@ class LiquidButton(QPushButton):
                 return
             elif name == "sidebarNewChat" or name == "sidebarUtility" \
                     or (name == "projectButton" and self.property("sidebarProject")):
-                area = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5)
+                area = theme.inside_stroke_rect(painter, self.rect(), 0.0)
                 center = area.center()
                 if name == "sidebarNewChat":
                     fill = theme.token_color("accent_strong" if self.underMouse() or self.isDown() else "accent")
@@ -292,10 +352,11 @@ class LiquidButton(QPushButton):
                     typography.draw_text_centred(painter, QRectF(35, 0, self.width()-39, self.height()), text)
                 return
             elif name == "newChat":
-                area = QRectF(self.rect()).adjusted(1, 1, -1, -1)
-                painter.setPen(QPen(theme.color(126, 169, 214, 145 if self.underMouse() else 70), 1))
-                painter.setBrush(theme.color(246, 251, 255, 188 if self.underMouse() else 115))
-                painter.drawRoundedRect(area, 10, 10)
+                # 面与线分开：线走内侧一格，不再和填充共用同一条边界路径。
+                theme.paint_surface(
+                    painter, self.rect(), 10,
+                    fill=theme.color(246, 251, 255, 188 if self.underMouse() else 115),
+                    border=theme.color(126, 169, 214, 145 if self.underMouse() else 70))
             elif name not in {"projectButton", "attachmentRemove"}:
                 radius = self.height()/2 if self.property("composerRounded") else 12
                 paint_lens(painter, self.rect(), radius, strength=1.12 if self.underMouse() else .8)
@@ -323,13 +384,59 @@ def button(text, callback, name="", width=None):
     return item
 
 
+class CaptionButton(QPushButton):
+    """窗口控制按钮（− □ ×）：样式表只画底色，字形墨迹自己居中画。
+
+    样式表排字按 Qt 的**行盒**（ascent+descent）居中，而 −/□/× 的墨迹悬在
+    数学中线附近、比行盒小一圈，直接画出来上留白比下留白大：2026-11-02
+    用户截图（150% 缩放）实测三枚按钮都是「上 − 下 = +4 物理像素」，字形
+    整体压低 2 物理像素。这里按 ``typography.glyph_centred_baseline``（真渲染
+    搜出来的基线）把**墨迹**中心放到按钮正中——三枚按钮共一条中线，上下留白
+    相等；悬停底色仍归样式表。
+    """
+
+    def __init__(self, glyph, *args, **kwargs):
+        # 内部字符串留空：字形由 paintEvent 自己排，样式表别再按行盒排一遍。
+        super().__init__("", *args, **kwargs)
+        self._glyph = glyph
+
+    def text(self):
+        # `text()` 不是虚函数，只影响 Python 侧读数；Qt 内部仍看到空串。
+        return self._glyph
+
+    def paintEvent(self, event):
+        super().paintEvent(event)  # 悬停块 / 关闭红块来自样式表
+        painter = QPainter(self)
+        painter.setFont(self.font())
+        painter.setPen(QPen(self._glyph_color()))
+        metrics = QFontMetricsF(self.font())
+        # 居中不能按字体度量算（设计盒 ≠ 墨迹盒、基线还会向整设备像素吸附），
+        # 走真渲染搜出来的基线：墨迹盒正中落在按钮正中，上下留白相等。
+        baseline = typography.glyph_centred_baseline(
+            self.font(), self._glyph, self.devicePixelRatioF(),
+            self.width(), self.height())
+        advance = metrics.horizontalAdvance(self._glyph)
+        painter.drawText(
+            QPointF(self.width() / 2 - advance / 2, baseline), self._glyph)
+
+    def _glyph_color(self):
+        # 与样式表同款语义色：常态 @muted，悬停 @ink，关闭钮悬停时白字压红底。
+        active = self.underMouse() or self.isDown()
+        if self.objectName() == "closeButton":
+            return QColor("white") if active else theme.token_color("muted")
+        return theme.token_color("ink") if active else theme.token_color("muted")
+
+
 def flat_button(text, callback, name, *, size=None, focus_policy=Qt.FocusPolicy.NoFocus):
     """顶栏和面板工具栏共用的扁平按钮（普通 QPushButton）。
 
     顶栏是不透明实体条：``LiquidButton`` 那套 paint_lens 玻璃透镜压上去会显脏，
     所以这里交给样式表画（描边胶囊 / 悬停块），主题切换由 ``style_widget`` 负责。
     """
-    item = QPushButton(text)
+    if name in {"windowButton", "closeButton"}:
+        item = CaptionButton(text)
+    else:
+        item = QPushButton(text)
     item.setObjectName(name)
     item.setCursor(Qt.CursorShape.PointingHandCursor)
     item.setFocusPolicy(focus_policy)
@@ -375,7 +482,7 @@ class GlassChoiceRow(QPushButton):
             if selected or self.underMouse() or self.hasFocus():
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("hover" if self.underMouse() or self.hasFocus() else "selected"))
-                painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 5, 5)
+                painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 2.0), 5, 5)
             # 强调色只留给「完全访问权限」这一档（高风险提示）：选中它整行走橙色，
             # 其余档位无论是否选中一律普通黑，选中与否只靠右侧的勾选标记区分。
             selected = self.popup.selector.currentIndex() == self.index
@@ -520,7 +627,7 @@ class GlassAddRow(QPushButton):
             if self.underMouse() or self.hasFocus():
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("hover"))
-                painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 5, 5)
+                painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 2.0), 5, 5)
             painter.setPen(theme.token_color("accent"))
             painter.setFont(typography.text_font(19))
             typography.draw_text_centred(painter, QRectF(12, 0, 22, self.height()), "+",
@@ -648,10 +755,19 @@ class GlassSessionPopup(GlassAddPopup):
         self.adjustSize()
 
     def _add_rule(self, layout):
+        """分组线：一条 1px 的 `divider`，上下各留 4px。
+
+        以前用 `@hairline`——那是"比卡面更深"的分隔缝色，深色档下卡面 #2c2c2e、
+        hairline #232325，比卡面还暗，压上去等于没画，整张弹窗读成一整块（用户
+        2026-11-02 截图）。分组线要**比卡面亮**才读得出层次，所以单独取 `divider`。
+        上下再加 4px：只靠 3px 的行距，线会贴着上下两行的灰底，分组感出不来。
+        """
+        layout.addSpacing(4)
         rule = QFrame(self)
         rule.setFixedHeight(1)
-        theme.style_widget(rule, "background:@hairline; border:none;")
+        theme.style_widget(rule, "background:@divider; border:none;")
         layout.addWidget(rule)
+        layout.addSpacing(4)
 
     def _add_entry(self, layout, entry):
         if entry.get('info'):
@@ -846,7 +962,7 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
                 # 参考图的工具栏是裸文字/裸图标：静止时不画胶囊底，只留悬停反馈。
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("hover"))
-                area = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+                area = theme.inside_stroke_rect(painter, self.rect(), 2.0)
                 painter.drawRoundedRect(area, area.height()/2, area.height()/2)
             # 带图标的选择器（权限档位）只在「完全访问权限」档走强调色，与弹层规则一致；
             # 其余档位普通黑，避免用户误以为橙=选中态。

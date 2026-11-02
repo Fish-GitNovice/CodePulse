@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication, QLabel, QListWidget, QPushButton, QW
 
 from codepulse import desktop_glass, desktop_panels
 from codepulse import desktop_theme as theme
+from codepulse.desktop_preferences_ui import category_row
 
 
 @pytest.fixture(scope="module")
@@ -85,7 +86,7 @@ def test_all_categories_use_one_surface_and_only_page_titles_are_bold(window, mo
     nav = page.findChild(QListWidget, 'settingsCategories')
     for index in range(nav.count()):
         nav.setCurrentRow(index)
-        if index == 1:
+        if index == category_row('models'):
             window._settings_builder._models_page._add()
         QApplication.processEvents()
         for widget in page.findChildren(QWidget):
@@ -108,7 +109,7 @@ def test_all_categories_use_one_surface_and_only_page_titles_are_bold(window, mo
             assert font.families()[0] == FONT_FAMILY
         image = page.grab().toImage()
         assert image.pixelColor(image.width()-round(24*image.devicePixelRatio()), 5) == theme.token_color('canvas')
-        if index == 1:
+        if index == category_row('models'):
             models = window._settings_builder._models_page
             # 「添加模型」是页面内联面板：表单挂在设置页里，页面本体仍在。
             assert models._overview.isVisible()

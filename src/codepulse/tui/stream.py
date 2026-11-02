@@ -15,6 +15,7 @@ from contextlib import aclosing
 import time
 
 from ..agent import Agent, Phase
+from ..background import background_scope
 from ..tool import with_cwd
 from .transcript import Transcript
 from .view import assistant_block
@@ -62,8 +63,9 @@ async def consume_stream(app) -> None:
         from ..model_scope import execution_source
         agent.model_source = execution_source(app)
         # 进入 Worktree 后，本轮所有工具调用都以副本目录为工作目录（explicit cwd，
-        # 不改进程 cwd）；没进 Worktree 时 with_cwd("") 是空操作。
-        with with_cwd(app.active_cwd):
+        # 不改进程 cwd）；没进 Worktree 时 with_cwd("") 是空操作。后台任务按会话
+        # 归属记账，退出时按会话终止，和桌面端共用同一层。
+        with with_cwd(app.active_cwd), background_scope(app.cwd, getattr(app, "session_id", "")):
             async with aclosing(app.session_controller.run(agent, mode=app.turn_mode)) as stream:
                 async for event in stream:
                     if app._session_closing:

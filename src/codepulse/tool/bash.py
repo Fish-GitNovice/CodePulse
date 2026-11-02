@@ -32,7 +32,7 @@ from .base import (
 )
 from .ctx import cwd_from_ctx
 from ..process_runtime import run_process
-from ..process_guard import ProcessProtectionError
+from ..process_guard import ProcessProtectionError, check_process_command
 from ..shell_runtime import SHELL_NAMES, native_shell, shell_argv, validate_run_options
 from ..git_safety import inspection_environment
 from ..permission.commands import command_kind
@@ -94,7 +94,10 @@ class Bash(BaseTool):
         "PowerShell 脚本直接填写 command 并设置 shell=powershell，无需再嵌套 powershell -Command 或手动转义外层引号。"
         "每次调用是独立进程；用 env 对象传入临时环境变量，避免 set/export 的引号与跨调用问题。"
         "默认仅退出码 0 成功；查询工具以 1 表示无匹配时，可显式设置 expected_exit_codes=[0,1]，真实退出码仍返回。"
-        "后台服务需重定向输出到日志，并另行检查进程、端口或健康接口；启动命令退出不等于服务已就绪。"
+        "需要长期运行、本轮不该阻塞等待的命令（dev server、watch、长构建、日志跟随）设置 run_in_background=true："
+        "命令立刻返回 terminal id，输出持续记录到「后台任务」，由用户在同一处查看或取消；"
+        "后台启动成功不等于服务已就绪，要另发命令检查进程、端口或健康接口，不要反复重跑启动命令。"
+        "一次性命令不要用 run_in_background——那样模型拿不到退出码和输出，还得再查一遍。"
         "Windows 后台 Python 服务使用 python.exe（不要用 pythonw.exe 运行 http.server），"
         "通过 Start-Process -WindowStyle Hidden -PassThru 启动并分别重定向 stdout/stderr 到日志，保存返回的 PID。"
         "终止服务前先核实 PID、命令行和端口，再以明确 PID 结束；禁止按 python/pythonw 等进程名批量结束，"
@@ -113,6 +116,15 @@ class Bash(BaseTool):
     # The executor accepts numeric seconds as well as the legacy string form.
     parameters['properties']['timeout']['type'] = ['string', 'number']
     parameters['properties']['shell']['enum'] = list(SHELL_NAMES)
+    parameters['properties']['run_in_background'] = {
+        'type': 'boolean',
+        'description': '是否放到后台运行：立刻返回 terminal id，输出记录到「后台任务」面板；'
+                       '仅用于不该阻塞本轮的长驻命令，一次性命令保持默认 false',
+    }
+    parameters['properties']['description'] = {
+        'type': 'string',
+        'description': '可选，一句话说明这条命令在做什么，显示为后台任务标题（如「启动 Vite 开发服务器」）',
+    }
     parameters['properties']['env'] = {
         'type': 'object', 'additionalProperties': {'type': 'string'},
         'description': '仅本次命令使用的环境变量，覆盖继承值；不会修改应用或系统环境',
@@ -187,6 +199,8 @@ class Bash(BaseTool):
                 overridden = {key.upper() for key in args['env']}
                 child_env = {key: value for key, value in child_env.items() if key.upper() not in overridden}
             child_env.update(args['env'])
+        if args.get('run_in_background') is True:
+            return self._start_background(args, shell, argv, work_dir, child_env)
         try:
             captured = await run_process(
                 command=args['command'] if shell == 'cmd' else None,
@@ -218,3 +232,37 @@ class Bash(BaseTool):
         payload = {"stdout": stdout, "stderr": stderr, "exit_code": exit_code, "shell": shell, "cwd": work_dir,
                    **metadata, 'exit_code_accepted': accepted}
         return Result(json.dumps(payload, ensure_ascii=False), not accepted, "ok" if accepted else "nonzero_exit")
+
+    def _start_background(self, args: dict[str, Any], shell: str, argv: list[str],
+                          work_dir: str, child_env: dict[str, str]) -> Result:
+        """把命令交给后台注册表，立刻返回 terminal id。
+
+        后台任务不在本轮读取退出码，所以这里**不做超时**：它就是用来跑那些
+        "等到超时也没意义"的长驻命令。真正的生命周期归 UI 的「后台任务」面板
+        （取消 / 查看输出），或者在 App 退出时按会话统一终止。
+        """
+        from ..background import background_hub
+
+        try:
+            check_process_command(args['command'])
+        except ProcessProtectionError as exc:
+            return Result(str(exc), True, 'process_protected')
+        description = str(args.get('description') or '').strip()[:120]
+        try:
+            view = background_hub().start(
+                args['command'], cwd=work_dir,
+                argv=None if shell == 'cmd' else argv,
+                executable=argv[0] if shell == 'cmd' else None,
+                env=child_env, description=description,
+            )
+        except OSError as exc:
+            return Result(json.dumps({"error": f"无法启动后台命令：{exc}", "shell": shell, "cwd": work_dir},
+                                     ensure_ascii=False), True, "shell_start_error")
+        payload = {
+            "background": True, "terminal_id": view.terminal_id, "shell": shell, "cwd": work_dir,
+            "command": args['command'], "description": description,
+            "message": (f"命令已在后台启动（terminal_id: {view.terminal_id}），输出会持续记录到「后台任务」面板。"
+                        "后台启动成功不代表服务已就绪：需要确认时另发一条命令检查进程、端口或日志，"
+                        "不要重复启动同一条命令；取消由用户在后台任务面板里操作。"),
+        }
+        return Result(json.dumps(payload, ensure_ascii=False), False, "background_started")

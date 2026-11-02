@@ -291,6 +291,21 @@
 
 回归用例：`tests/test_combo_popup.py::test_press_on_the_trigger_arms_no_mouse_replay`（机制）、`tests/test_desktop_popups.py::test_press_on_the_popup_over_the_trigger_swallows_the_replayed_press`（闸门）、`tests/test_desktop_glass.py::test_composer_menu_trigger_click_toggles_popup`（真实窗口路由的点开→收起→再点开）。
 
+#### 原生菜单也必须是圆角卡片（`desktop_menu.RoundedMenu`）
+
+`QMenu` 在 Windows 上建的是**直角方窗**：样式表里的 `border-radius` 只改面板的绘制，窗口自身那层不透明底色会把四个角切回方形——2026-11-02 用户截图报的**项目右键菜单**就是这个。桌面端所有原生菜单现在统一由 `desktop_menu` 出外形：
+
+| 入口 | 修复前 | 现在 |
+| --- | --- | --- |
+| 项目右键菜单 `desktop_project_menu` | 圆角只写在 QSS 里，窗口是方角 | `RoundedMenu` + `PROJECT_MENU_ITEMS`；子菜单「分区」同款 |
+| 终端右键菜单 `desktop_workspace_terminal` | 裸 `QMenu`，只贴了字体 | `rounded_menu()`（`PLAIN_MENU_ITEMS`） |
+| 网页预览菜单 `desktop_workspace_browser` | 同上 | `rounded_menu()` |
+| 菜单栏下拉 `desktop_shell`（文件 / 编辑 / 视图 / 帮助） | 已无边框+透明，但样式各自拼字符串 | `RoundedMenu` + `MENU_BAR_ITEMS`，主题切换由 `apply_palette` 统一重贴 |
+
+窗口能透是关键：`FramelessWindowHint` + `WA_TranslucentBackground`（再加 `NoDropShadowWindowHint`，否则系统的方形投影会从圆角后面露出来）。侧栏、会话 ⋯、文件树右键、文本域右键这些早就是 `GlassSessionPopup` / `TextContextPopup`，不在其列——写新的菜单不要再直接 `QMenu(...)`。
+
+回归用例：`tests/test_desktop_menu.py`（浅/深两档四角 alpha 均为 0）、`tests/test_desktop_project_menu.py::test_project_menu_and_its_submenu_are_rounded_cards`、`tests/test_desktop_shell.py::test_menu_bar_dropdowns_are_rounded_cards`。
+
 ### 4.7 斜杠命令（全链路已通）
 
 `desktop_commands.new_desktop_registry()` 注册的内置命令全部有桌面端落点，**没有一条会落到 `/{name} 在桌面端尚未接入` 兜底分支**（`desktop_glass.py:3579`）：

@@ -47,7 +47,7 @@ from . import desktop_theme as theme
 from .desktop_appearance import AppearanceCoordinator, merge_appearance
 from . import desktop_typography as typography
 from . import desktop_ui as ui
-from .desktop_typography import FONT_FAMILY, FONT_STACK, load_user_fonts, set_ui_height, text_font
+from .desktop_typography import FONT_FAMILY, FONT_STACK, load_user_fonts, set_ui_height, text_font, ui_px
 from .desktop_wallpaper import bounded_number, compose_background
 from .desktop_tooltip import configure_tooltips
 from .desktop_popup import PopupToggle, popup_open
@@ -175,20 +175,41 @@ TEAM_POLL_SECONDS = 0.5
 # 停止队员是一次取消操作，不该让界面等太久。
 TEAM_STOP_TIMEOUT = 15.0
 # Share a centered reading lane, with breathing room in windowed layouts.
-# 卡片宽度**封顶**在 COMPOSER_WIDTH，车道再宽也不继续变宽，只增加两侧留白。
-# 780 是按用户给的录屏量出来的：录屏里窗口 1427 逻辑像素、右侧面板 360、
-# 聊天列 1068 时，卡片外框正好占 1176 物理像素（÷1.5 = 784 逻辑像素）。
-COMPOSER_WIDTH = 780
-# 输入卡与车道边缘的固定间距。挤压时的行为是"先吃留白、后收宽度"：车道变窄
+# 普通对话在宽屏封顶 900；缩窗时按聊天区比例收窄，保持参考截图中的留白。
+COMPOSER_WIDTH = 900
+# 普通对话按参考截图占聊天区约 78%，缩窗时仍保留两侧留白。
+COMPOSER_CHAT_WIDTH_RATIO = .78
+# 空会话（欢迎页）的输入卡封顶保持旧观感：用户 2026-11-01 反馈 900 在没有
+# 对话时"也很大"，要求空会话保持原来的样子。分状态封顶：对话中 900，
+# 空会话 780（今天上午之前的长期值）。所有档位都**始终居中**。
+COMPOSER_EMPTY_WIDTH = 780
+# 右侧面板**展开**时的封顶。同一支参考录屏（2026-11-01，屏幕 DPR=1.5）里，
+# 面板收起时聊天列 2198 物理、卡片 1356 物理（两侧留白 422/420）；面板展开后
+# 同一条列收到 1662 / 1366 物理，卡片始终 1174 物理（≈783 逻辑），留白仍是
+# 245/97 这种**左右相等**的形状。也就是"面板一开，卡片比正文窄一档、但依旧
+# 在可见车道里居中"。只居中不降档的话，宽窗口下面板展开后卡片宽度纹丝不动，
+# 与录屏里"看得见地收窄一截"不符。
+COMPOSER_PANEL_WIDTH = 780
+# 右侧工作区展开时，输入卡与车道边缘的固定间距。挤压时的行为是"先吃留白、后收宽度"：车道变窄
 # 时卡片宽度不变，两侧留白同步收缩，收到这个值以后才开始收卡片宽度。
 # 录屏里挤压到极限时左留白 38 物理像素（÷1.5 ≈ 25 逻辑像素），与左面板保持
 # 的就是这段距离；卡片随后一直贴着这条线上继续变窄。
 COMPOSER_COMPACT_SIDE_MARGIN = 25
-# 输入卡右缘与滚动条槽位之间的最小净空。滚动条默认 10px，卡片右侧 25px 留白仍然
-# 盖在槽位之外；但用户把滚动条调到 32px 时，卡片右缘会伸进抓取区 7px——看起来
-# 就是"卡片右缘越过了消息列的右缘"。留白因此按 `净空 + 滚动条宽度` 一起算：
-# 挤压到极限时先是留白变宽（卡片变窄），而不是让卡片压到滚动条上。
-COMPOSER_SCROLLBAR_CLEARANCE = 14
+
+
+def composer_gutter(scrollbar_width):
+    """输入卡与可见车道左右边缘的留白。
+
+    常态就是 25（参考界面实测 24~25）。滚动条比留白还宽时（用户把宽度调到
+    28/32）**按槽宽让位**：卡片右缘正好落在消息列的右缘上，既不会越过正文，
+    也不再多留一段净空。
+
+    这里曾经写成 `净空(14) + 滚动条宽度`，把滚动条宽度也算进了两侧留白：
+    滚动条 28px 时左右留白变成 42，卡片比参考界面窄一大截，用户 2026-11-01
+    直接截图否掉（"我要的是图二这样的输入框左右留白"）。滚动条只铺到消息列表
+    底部，和输入卡在垂直方向上并不重叠，对齐到列宽就够了，不需要再加 14。
+    """
+    return max(COMPOSER_COMPACT_SIDE_MARGIN, scrollbar_width)
 # 空会话的输入卡不再贴底：卡面中心放在舞台高度的这个比例处，
 # 与参考界面里"问候语 + 输入框"位于窗口中部的构图一致。
 EMPTY_COMPOSER_CENTER_RATIO = .55
@@ -207,14 +228,20 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     @staticmethod
     def _general_chat_project():
-        return Path.home() / ".codepulse" / "chats"
+        # 走 `userdirs` 而不是写死 `~/.codepulse/chats`：账号登录之后用户态全部
+        # 搬到 `users/<id>/` 下，写死的路径会让所有账号共用同一个「通用对话」目录。
+        from . import userdirs
+        return userdirs.path("chats")
 
     @property
     def selected_project(self):
         return None if self.project == self._general_project else self.project
 
-    def __init__(self, project: Path, *, start_on_home: bool = True):
+    def __init__(self, project: Path, *, start_on_home: bool = True, account_store=None):
         super().__init__()
+        # 账号表由 `desktop_launch.main()` 注入；测试和旧入口不传时界面按「未登录」
+        # 呈现，其余功能照旧（这一层不能成为构造窗口的硬依赖）。
+        self._account_store = account_store
         load_user_fonts()
         configure_tooltips()
         self.setFont(text_font(typography.UI_SIZE))
@@ -359,6 +386,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         QTimer.singleShot(0, self.input, self.input.setFocus)
         self.reference_chrome = ReferenceChrome(self)
         self.sidebar_navigation = SidebarNavigation(self)
+        if self._account_store is not None:
+            from .desktop_login import AccountSessionEvents
+            self._account_session_events = AccountSessionEvents(self._account_store.auth, self)
+            self._account_session_events.changed.connect(self._on_account_session_changed)
+            self._account_session_events.expired.connect(self._on_account_session_expired)
+            self._account_session_events.external_login.connect(self._finish_browser_login)
         from .desktop_shell import install_window_commands
         install_window_commands(self)
         from .desktop_navigation_resize import NavigationResizeHandle
@@ -424,7 +457,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         right.addWidget(self.topbar)
         self._apply_pulse_speed()
         top = QHBoxLayout(self.topbar)
-        top.setContentsMargins(16, 0, 10, 0)
+        top.setContentsMargins(16, 0, 8, 0)
         top.setSpacing(10)
         self.side_toggle = QPushButton()
         self.side_toggle.setObjectName('shellDestination')
@@ -569,6 +602,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.composer.setObjectName("composer")
         self.stage.composer = self.composer
         self.compose_layout.addWidget(self.composer)
+        # 「N 个后台任务运行中」胶囊：常态是输入卡上方的第一行，点开就是面板。
+        # 它进 `compose_layout` 而不是像空间选择器那样绝对定位，因为显隐与展开
+        # 都要推动输入卡上下让位，交给布局算比手算 y 更稳。
+        from .desktop_background_tasks import BackgroundTaskBoard, BackgroundTaskCapsule
+        self.background_board = BackgroundTaskBoard(self)
+        self.background_capsule = BackgroundTaskCapsule(self.background_board, self.compose_group)
+        self.compose_layout.insertWidget(self.compose_layout.indexOf(self.composer),
+                                         self.background_capsule)
         compose = QVBoxLayout(self.composer)
         compose.setContentsMargins(18, 14, 16, 11)
         compose.setSpacing(8)
@@ -589,7 +630,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.input.setObjectName("promptInput")
         self.input.setFont(self._text_font())
         self._apply_input_palette()
-        self.input.setPlaceholderText("发送消息，或描述你想完成的工作…")
+        self.input.setPlaceholderText("今天帮你做些什么？ / 调用技能与指令")
         # 高度由 PromptEdit 按内容自己算（单行 43，最多 8 行后转滚动条），
         # 长高时通过 heightChanged 触发重排，把 composer 顶上去、对话区让位。
         self._compose_relayout = QTimer(self)
@@ -1000,34 +1041,43 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self.greeting.setText(text)
             self.welcome.layout().invalidate()
 
+    def _composer_cap(self):
+        """输入卡的宽度封顶，按"面板/空会话"分三档。
+
+        - 空会话（欢迎页）：`COMPOSER_EMPTY_WIDTH` 780——用户看到 900 后反馈
+          "没有对话时输入框也很大"，欢迎页保持旧观感。
+        - 对话中 + 面板展开：`COMPOSER_PANEL_WIDTH` 780——参考录屏里面板一开
+          卡片就从 1356 物理收窄到 1174 物理。
+        - 对话中 + 面板收起：`COMPOSER_WIDTH` 900——参考录屏静息态实测。
+
+        封顶**不随字号缩放**：阅读列宽度是字体无关的。
+        """
+        if not self.showing_chat:
+            return COMPOSER_EMPTY_WIDTH
+        if self.file_workspace.isVisible():
+            return COMPOSER_PANEL_WIDTH
+        return COMPOSER_WIDTH
+
     def _layout_stage(self):
         resize = getattr(self, 'navigation_resize', None)
         # Navigation width and visibility belong to explicit user gestures and
         # the toolbar toggle. Responsive layout must never fold or resize it.
         # 拿导航对象供本方法末尾的 fit_projects() 使用。
         navigation = getattr(self, "sidebar_navigation", None)
-        # 输入卡横向落位。右侧面板是 `workspace_splitter` 的第二个 pane，
-        # 打开/拖动分隔条都会让聊天列（`stage`）变窄。这里的规则是
-        # **先在可见聊天列里吃满，再封顶居中**：两侧固定留 gutter，卡片随车道
-        # 一起变窄；车道足够宽时卡片封顶 COMPOSER_WIDTH，多出来的宽度平分到
-        # 两侧。曾经的"按无面板车道钉住左边缘"和"宽度按 72% 比例缩放"都试过，
-        # 前者会把卡片顶到面板边上，后者让左留白永远缩不下来——用户给录屏否掉了。
+        # 普通对话保留参考截图中的左右留白；右侧工作区展开时沿用
+        # 面板拖动的紧凑布局，空会话沿用欢迎页宽度。
         lane = max(1, self.stage.width())
         scrollbar_width = self.transcript.verticalScrollBar().sizeHint().width()
-        # 输入卡横向：**先吃满车道，再封顶居中**。
-        # 车道变窄时不立刻缩卡片——卡片保持原宽，两侧留白一起被吃掉，留白收到
-        # gutter 才开始收宽度。用户给的录屏就是这个手感：拖动右侧分隔条时卡片
-        # 先整体向左滑（左留白 143→31），撞到 25 之后才一格一格变窄。
-        # 以前是 `width = max(MIN, lane*0.72)`，宽度和车道按比例同步缩，
-        # 留白永远同比例变化，永远也滑不到左面板跟前，用户反复截图报"太偏右"。
-        # 两侧留白固定取 COMPOSER_COMPACT_SIDE_MARGIN，但滚动条比留白还宽时
-        # （用户把滚动条调到 32px）卡片右缘会伸进滚动条的抓取槽：卡片右缘于是
-        # 越过了消息列的右缘，看起来"输入卡比正文宽出一截"。这里把留白抬到
-        # `净空 + 滚动条宽度`，两侧同步抬，卡片仍然严格居中，右侧始终留出
-        # COMPOSER_SCROLLBAR_CLEARANCE。滚动条 10px 时 `净空 + 槽宽` 仍小于 25，
-        # 默认外观一点不变。
-        gutter = max(COMPOSER_COMPACT_SIDE_MARGIN, COMPOSER_SCROLLBAR_CLEARANCE + scrollbar_width)
-        width = min(COMPOSER_WIDTH, max(1, lane-round(2*gutter)))
+        gutter = composer_gutter(scrollbar_width)
+        # 封顶值**不随字号缩放**：阅读列宽度是字体无关的（代码卡宽度在字号切换
+        # 期间必须保持不变，见 test_code_card_layout）。大字号下工具条展开标签
+        # 放不下时由下面的 compact 判定退成图标，那是响应式该干的事。
+        # 封顶值**分状态**：面板收起时 900、面板展开时 780（参考录屏实测），
+        # 空会话保持旧值 780。三种状态都**居中**，见下面的 `x` 计算。
+        cap = self._composer_cap()
+        width = min(cap, max(1, lane-round(2*gutter)))
+        if self.showing_chat and not self.file_workspace.isVisible():
+            width = min(width, max(1, round(lane * COMPOSER_CHAT_WIDTH_RATIO)))
         self.plan_badge.setVisible(self.plan_mode)
         visible_controls = [self.toolbar.itemAt(index).widget() for index in range(self.toolbar.count())]
         visible_controls = [widget for widget in visible_controls if widget is not None and not widget.isHidden()]
@@ -1036,7 +1086,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         margins = self.composer.layout().contentsMargins()
         reserved = margins.left() + margins.right() + 6 + (len(visible_controls)-1)*self.toolbar.spacing()
         reserved += sum(min(widget.maximumWidth(), max(widget.minimumWidth(), widget.sizeHint().width()))
-                        for widget in visible_controls if widget not in (self.provider_menu, self.permission_menu))
+                        for widget in visible_controls
+                        if widget not in (self.provider_menu, self.permission_menu))
         available = max(0, width-reserved)
         permission_hint = self.permission_menu.expanded_size_hint().width()
         model_hint = self.provider_menu.expanded_size_hint().width()
@@ -1056,12 +1107,13 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # （含定时器回调）都可能带着陈旧缓存进来，不失效就会把旧几何钉死。
         self._invalidate_compose_chain()
         height = self.compose_layout.sizeHint().height()
-        # 横向只对最终卡片宽度之外的剩余空间二分：左右留白必须相等。
-        # 曾经按主区域宽度的固定比例取 x（`round(width*.16)`），那是照着 745px
-        # 宽的参考窗口调的，宽度一变左右就不等了（1440 偏左 14px、1100 偏右
-        # 28px），用户直接截图报过。也不能额外扣滚动条槽位，否则会偏左。
+        # 横向落位：**恒居中**。见 _composer_cap 的说明——参考录屏里不论面板
+        # 开还是关，卡片左右留白都相等（收起 422/420 物理，展开 95/97 物理）。
+        # 曾经在面板开着时把左缘钉在 gutter（"再往左靠点"），但封顶后多出来的
+        # 空间全留在面板一侧，宽窗口下就变成左 43 / 右 137 的明显偏心——用户
+        # 拿新录屏否掉了。封顶值本身已经随面板状态降一档，卡片仍然居中。
         x = max(0, round((lane-width)/2))
-        bottom_margin = 12
+        bottom_margin = 24
         empty = not self.showing_chat
         if empty:
             # 空会话时输入卡位于窗口中部的参考位置（卡面中心约 55%），
@@ -1208,7 +1260,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if value:
             reveal = getattr(self, '_theme_reveal', None)
             if reveal is not None:
-                reveal.finish()
+                reveal.use_live_target()
         topbar = getattr(self, "topbar", None)
         if topbar is not None:
             topbar.set_busy(value)
@@ -1260,9 +1312,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 return
             painter.fillPath(shape, QColor(theme.token("page")))
             if radius:
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.setPen(theme.border_pen("border_strong"))
-                painter.drawRoundedRect(area.adjusted(.4, .4, -.4, -.4), radius, radius)
+                theme.paint_outline(painter, area, radius, "border_strong")
 
     @staticmethod
     def _make_settings() -> QSettings:
@@ -1384,7 +1434,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     @staticmethod
     def _background_storage_dir():
-        return Path.home() / ".codepulse" / "desktop-backgrounds"
+        from . import userdirs
+        return userdirs.path("desktop-backgrounds")
 
     def _apply_background_selection(self, selection):
         if not selection:
@@ -1568,33 +1619,49 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         identity = hashlib.sha256(str(project).casefold().encode("utf-8")).hexdigest()
         return f"goals/{identity}"
 
-    def _ask_text(self, title, initial, placeholder, accept_text):
-        dialog = GlassDialog(self)
-        dialog.setWindowTitle(title)
-        dialog.setModal(True)
-        dialog.setFixedWidth(560)
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(24, 22, 24, 22)
-        layout.setSpacing(15)
-        layout.addWidget(label(title, font_size=20))
-        editor = ChatPlainTextEdit(initial)
-        editor.setFont(text_font(16))
-        editor.setPlaceholderText(placeholder)
-        editor.setFixedHeight(145)
-        theme.style_widget(editor, "QPlainTextEdit { background: rgba(255,255,255,65); border: 1px solid rgba(255,255,255,150); border-radius: 12px; padding: 9px; color: #202124; }")
-        layout.addWidget(editor)
-        actions = QHBoxLayout()
-        actions.addStretch()
-        actions.addWidget(button("取消", dialog.reject))
-        actions.addWidget(button(accept_text, dialog.accept, "newChat"))
-        layout.addLayout(actions)
-        QTimer.singleShot(0, editor.setFocus)
-        return editor.toPlainText().strip() if dialog.exec() == QDialog.DialogCode.Accepted else None
+    def _ask_text(self, title, initial, placeholder, accept_text, *, multiline=False, hint=""):
+        """一句话输入的紧凑弹窗（参考稿 2026-11-02）。
+
+        旧版不分场景，一律铺一块 560×145 的多行文本框：问"新建分区叫什么"时，
+        弹窗下半截全是空白，比内容高一倍。现在默认是**一行**输入（带描边、焦点环
+        和回车提交），只有目标/反馈这类真的要多行的场景才传 `multiline=True`，
+        文本域也收到 104px。
+        """
+        from .glass.form import FormDialog, FormField
+        dialog = FormDialog(self, title, hint=hint, width=420)
+        if multiline:
+            editor = ChatPlainTextEdit(initial, dialog)
+            editor.setFont(text_font(15))
+            editor.setPlaceholderText(placeholder)
+            editor.setFixedHeight(ui_px(104))
+            theme.style_widget(editor,
+                "QPlainTextEdit { background:@sheet; border:1px solid @border_strong; border-radius:10px;"
+                " padding:8px 10px; color:@ink; font-size:15px; }")
+            dialog.add_body(editor)
+            focus = editor.setFocus
+            def value():
+                return editor.toPlainText()
+        else:
+            field = FormField(placeholder=placeholder, initial=initial,
+                              dpr=self.devicePixelRatioF(), parent=dialog)
+            field.editor.returnPressed.connect(dialog.accept)
+            dialog.add_body(field)
+            focus = field.set_focus
+            def value():
+                return field.text()
+        dialog.footer.addStretch(1)
+        dialog.add_footer("取消", dialog.reject, "ghost")
+        dialog.add_footer(accept_text, dialog.accept, "primary")
+        QTimer.singleShot(0, focus)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return value().strip()
 
     def _edit_goal(self):
         if self.busy:
             return
-        goal = self._ask_text("长期任务目标", self.goal_text, "描述你希望 CodePulse 持续关注的目标；留空并保存可清除。", "保存")
+        goal = self._ask_text("长期任务目标", self.goal_text, "描述你希望 CodePulse 持续关注的目标", "保存",
+                              multiline=True, hint="留空并保存可清除。")
         if goal is None:
             return
         self.goal_text = goal
@@ -1621,7 +1688,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if not self.conversation.history:
             self._set_status("请先开始一个会话，再发送反馈")
             return
-        feedback = self._ask_text("反馈当前会话", "", "描述哪里需要调整，反馈会作为当前会话的消息发送。", "发送")
+        feedback = self._ask_text("反馈当前会话", "", "描述哪里需要调整", "发送",
+                                  multiline=True, hint="反馈会作为当前会话的消息发送。")
         if not feedback:
             return
         draft = self.input.toPlainText()
@@ -2366,6 +2434,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         theme.refresh_widgets(self)
         self._style_composer_surface()
         self._refresh_topbar_icons()
+        capsule = getattr(self, "background_capsule", None)
+        if capsule is not None:
+            # 图标是按当前档位的颜色栅格化的 QPixmap，换主题必须重画一遍。
+            capsule.refresh_theme()
         reference = getattr(self, "reference_chrome", None)
         if reference:
             reference.apply()
@@ -2484,13 +2556,191 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.stage.update()
         self.file_workspace.update()
 
-    def open_settings(self):
-        """Toggle preferences while the active turn keeps running independently."""
+    # ── 账号 ────────────────────────────────────────────────────────────
+    def account_store(self):
+        return self._account_store
+
+    def current_account(self):
+        if getattr(self, "_account_reauth_required", False):
+            return None
+        store = self._account_store
+        return store.current() if store is not None else None
+
+    def sign_in(self):
+        """点「登录」直接打开浏览器，后台接收授权后切目录并重建窗口。
+
+        登录前后是**两套用户态目录**（游客留在根目录，身份有自己的 `users/<id>/`），
+        而窗口里几乎所有状态都是构造时按目录读出来的（设置、会话列表、信任库、
+        项目注册表……）。就地改这些对象比重建窗口更容易漏，所以走重建。
+        """
+        store = self._account_store
+        if store is None:
+            self._set_status("当前没有账号层，无法登录", timeout_ms=2600)
+            return
+        from .desktop_login import BrowserLogin
+
+        login = getattr(self, "_browser_login", None)
+        if login is None:
+            login = BrowserLogin(store, self)
+            login.status.connect(lambda text: self._set_status(text, timeout_ms=5200))
+            login.failed.connect(lambda text: self._set_status(text, timeout_ms=8000))
+            login.changed.connect(self._sync_browser_login)
+            login.succeeded.connect(self._finish_browser_login)
+            self._browser_login = login
+        login.start()
+
+    def _sync_browser_login(self):
+        login = getattr(self, "_browser_login", None)
+        self.sidebar_navigation.account_chip.set_login_pending(login is not None and login.running)
+
+    def _on_account_session_changed(self, session):
+        self._account_reauth_required = False
+        self.sidebar_navigation.account_chip.set_state(session.account if session is not None else None)
+
+    def _on_account_session_expired(self):
+        self._account_reauth_required = True
+        self._pending_login_account = None
+        timer = getattr(self, "_login_switch_timer", None)
+        if timer is not None:
+            timer.stop()
+        popup = self.sidebar_navigation.account_chip.popup
+        if popup is not None:
+            popup.close()
+        self.sidebar_navigation.account_chip.set_state(None)
+        self._set_status("登录状态已过期，请从账号菜单重新登录。", timeout_ms=8000)
+
+    def _finish_browser_login(self, account):
+        self._account_reauth_required = False
+        self._pending_login_account = account
+        if self._login_switch_is_safe():
+            self._apply_pending_login()
+            return
+        self.sidebar_navigation.account_chip.set_state(account)
+        self._set_status("登录成功，当前任务结束后会自动切换账号。", timeout_ms=8000)
+        timer = getattr(self, "_login_switch_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setInterval(750)
+            timer.timeout.connect(self._apply_pending_login)
+            self._login_switch_timer = timer
+        timer.start()
+
+    def _login_switch_is_safe(self):
+        from .background import background_hub
+        return (not self.busy and not any(run.running for run in self.session_runs.runs.values())
+                and not background_hub().has_active_tasks()
+                and not any(backend.background_active() for backend in self._project_backends.values()))
+
+    def _apply_pending_login(self):
+        account = getattr(self, "_pending_login_account", None)
+        if account is None or not self._login_switch_is_safe():
+            return
+        timer = getattr(self, "_login_switch_timer", None)
+        if timer is not None:
+            timer.stop()
+        self._pending_login_account = None
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self._relaunch(account)
+
+    def switch_account(self, target):
+        """切到另一个身份（同一个人在不同企业下）：换令牌 → 换目录 → 重建窗口。"""
+        store = self._account_store
+        if store is None or target is None:
+            self._set_status("当前没有账号层，无法切换账号", timeout_ms=2600)
+            return
+        from .account import AuthError, describe_error
+
+        try:
+            session = store.auth.switch_account(target)
+        except AuthError as exc:
+            self._set_status(describe_error(exc), timeout_ms=3600)
+            return
+        self._relaunch(session.account)
+
+    def sign_out(self):
+        """退出登录：清会话 → 关窗 → 回根目录 → 以游客身份重建窗口。
+
+        不再顺手弹登录窗：没登录也能用，退出登录不该把人关在门外。
+        """
+        from .account import deactivate
+        store = self._account_store
+        if store is None:
+            self._set_status("当前没有账号层，无法退出登录", timeout_ms=2600)
+            return
+        self._pending_login_account = None
+        timer = getattr(self, "_login_switch_timer", None)
+        if timer is not None:
+            timer.stop()
+        store.sign_out()
+        deactivate(store.root)
+        self._relaunch(None)
+
+    def _relaunch(self, account):
+        """账号层变了：关窗 → 切目录 → 按新身份重建一扇窗口。
+
+        在进程内重建而不是重启进程：重启会撞上单实例守卫——新进程启动时旧进程
+        还持有互斥体，新进程会去激活旧窗口然后自己退出，用户看到的是"点了登录，
+        应用直接没了"。关窗前先把 `quitOnLastWindowClosed` 关掉，否则关掉最后
+        一扇窗的那一瞬间 Qt 就已经排好了退出事件。
+        """
+        from .account import activate, deactivate, seed_guest_config
+        store = self._account_store
+        if store is None:
+            self._set_status("当前没有账号层，无法切换账号", timeout_ms=2600)
+            return
+        app = QApplication.instance()
+        previous = app.quitOnLastWindowClosed()
+        app.setQuitOnLastWindowClosed(False)
+        try:
+            self.close()
+            if account is None:
+                deactivate(store.root)
+                seed_guest_config(store.root)
+            else:
+                activate(account, root=store.root)   # 首次登录会顺手搬走游客数据
+            window = SilverDesktopApp(Path(__file__).resolve().parents[2], start_on_home=True,
+                                      account_store=store)
+            window.show()
+            persistence_error = store.auth.persistence_error
+            if persistence_error:
+                window._set_status(persistence_error, timeout_ms=10000)
+        finally:
+            app.setQuitOnLastWindowClosed(previous)
+        self.deleteLater()
+
+    def open_settings(self, category=None):
+        """打开/收起设置页；给了分类就**直接落到那一页**。
+
+        `category` 可以是分类名（``"profile"``）或下标。两处细节：
+
+        * 已经开着设置页时不再"先关再开"——关掉会丢掉正在编辑的草稿，而用户
+          的意图是"跳到个人资料"，不是"重新进设置"；
+        * 首次打开走 ``QTimer.singleShot(0, ...)``，分类名先记在
+          ``_pending_settings_category``，等页面建好再切过去。
+        """
+        if category is not None:
+            if self._settings_dialog is not None:
+                self._show_settings_category(category)
+                return
+            self._pending_settings_category = category
+            QTimer.singleShot(0, self._open_settings_now)
+            return
         if getattr(self, "_settings_dialog", None) is not None:
             self._settings_dialog.close()
             return
         # Opening from a fresh event-loop turn avoids a nested loop on the stack.
         QTimer.singleShot(0, self._open_settings_now)
+
+    def _show_settings_category(self, category):
+        """把已开的设置页切到某个分类；页面还没建好就是一次空操作。"""
+        builder = getattr(self, "_settings_builder", None)
+        if builder is None:
+            return False
+        show = (getattr(builder, "show_named_category", None) if isinstance(category, str)
+                else getattr(builder, "show_category", None))
+        return bool(show(category)) if callable(show) else False
 
     def _open_settings_now(self):
         if getattr(self, "_settings_dialog", None) is not None:
@@ -2504,6 +2754,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             dialog = builder.build()
         except Exception as exc:
             self._appearance_controller.finish(self)
+            # 建页失败就别把「下次打开要跳到个人资料」挂在那里：下次用户按 Ctrl+,
+            # 会因为这条残留的待跳转而莫名其妙地落在另一页。
+            self._pending_settings_category = None
             self._set_status(f"打开设置失败：{type(exc).__name__}: {exc}")
             return
         self._settings_dialog = dialog
@@ -2511,9 +2764,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         pending = getattr(self, "_pending_settings_category", None)
         self._pending_settings_category = None
         if pending is not None:
-            show = getattr(builder, "show_category", None)
-            if callable(show):
-                show(pending)
+            self._show_settings_category(pending)
         self.sidebar_navigation.settings_destination.setChecked(True)
         embedded = not dialog.isWindow()
         if embedded:
@@ -3460,22 +3711,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._command_output(f"项目配置里没有 {name}。")
 
     def _confirm(self, title, detail, accept_text="确认"):
-        dialog = GlassDialog(self)
-        dialog.setWindowTitle(title)
-        dialog.setModal(True)
-        dialog.setMinimumWidth(460)
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(24, 22, 24, 22)
-        layout.setSpacing(15)
-        layout.addWidget(label(title, font_size=20))
-        body = label(detail, "muted")
-        body.setWordWrap(True)
-        layout.addWidget(body)
-        row = QHBoxLayout()
-        row.addStretch()
-        row.addWidget(button("取消", dialog.reject))
-        row.addWidget(button(accept_text, dialog.accept, "newChat"))
-        layout.addLayout(row)
+        # 同一个紧凑骨架：标题一行、说明一段、动作条一行，宽度收到 408。
+        from .glass.form import FormDialog
+        dialog = FormDialog(self, title, hint=detail, width=408)
+        dialog.footer.addStretch(1)
+        dialog.add_footer("取消", dialog.reject, "ghost")
+        dialog.add_footer(accept_text, dialog.accept, "primary")
         return dialog.exec() == QDialog.DialogCode.Accepted
 
     # ── 用量与压缩 ────────────────────────────────────────────
@@ -4371,6 +4612,19 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._set_project(self._general_project, opened=False, silent=silent)
 
     def closeEvent(self, event):
+        session_events = getattr(self, "_account_session_events", None)
+        if session_events is not None:
+            session_events.close()
+        timer = getattr(self, "_login_switch_timer", None)
+        if timer is not None:
+            timer.stop()
+        login = getattr(self, "_browser_login", None)
+        if login is not None:
+            login.cancel()
+        board = getattr(self, "background_board", None)
+        if board is not None:
+            # 后台任务属于这个会话，窗口关了就不该留孤儿进程。
+            board.shutdown()
         self.session_runs.cancel_all()
         approvals = getattr(self, '_approvals', None)
         if approvals is not None:
@@ -4442,7 +4696,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         super().closeEvent(event)
 
 
-def main():
+def main(*, account_store=None):
+    """跑起桌面窗口。账号门禁与单实例守卫在 ``desktop_launch.main()`` 里。"""
     typography.configure_high_dpi()
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("CodePulse")
@@ -4454,20 +4709,12 @@ def main():
     # 否则 FONT_STACK 里的主字体还不存在、这一轮会回退到雅黑。
     load_user_fonts()
     app.setFont(SilverDesktopApp._text_font(15))
-    # 单实例守卫必须先于窗口构造：多个窗口并存时，各自关闭都会把内存里的
-    # 设置快照写回同一份 desktop.ini，后关的覆盖先关的（界面"被回退"的根因）。
-    from .desktop_instance import SingleInstance, activate_existing_window, notify_already_running
 
-    instance = SingleInstance()
-    if not instance.acquire():
-        activate_existing_window()
-        notify_already_running()
-        return
-    app.aboutToQuit.connect(instance.release)
-
+    # 单实例守卫与账号目录选择都在 `desktop_launch.main()`：守卫先于窗口，
+    # 目录选择先于 `desktop_glass` 的导入（信任库路径是导入期算出来的）。
+    #
     # 主窗口构造约 1.3 s，这段时间先前是"点了没反应"。先亮一张与客户端同风格
-    # 的启动画面，构建完成再淡出切换。splash 必须在单实例守卫之后——重复启动
-    # 时应当直接唤醒已有窗口，而不是先闪一下启动画面。
+    # 的启动画面，构建完成再淡出切换。
     #
     # 主题也要在 splash 之前定下来：splash 的 paintEvent 按 typography 的当前
     # 档位取色，而全局默认是浅色。若等 SilverDesktopApp 构造到中途才设置，
@@ -4500,7 +4747,8 @@ def main():
     try:
         splash.bump(0.35, "正在读取设置…")
         app.processEvents()
-        window = SilverDesktopApp(Path(__file__).resolve().parents[2], start_on_home=True)
+        window = SilverDesktopApp(Path(__file__).resolve().parents[2], start_on_home=True,
+                                  account_store=account_store)
     except (ConfigError, OSError) as exc:
         splash.close()
         dialog = GlassDialog()

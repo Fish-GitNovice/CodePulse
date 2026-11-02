@@ -24,13 +24,16 @@ _FIXED_LAYOUT: tuple[tuple[int, str], ...] = (
     (20, "constraints"),
     (25, "instruction_sources"),
     (27, "external_tools"),
-    (30, "task_mode"),
-    (35, "understanding"),
-    (38, "general_work"),
-    (40, "actions"),
-    (45, "editing"),
-    (48, "research"),
-    (50, "tools"),
+    # 工具纪律紧跟在策略之后、任务规则之前：先给模型「手上的工具怎么用」，
+    # 再给「这类任务怎么推进」。这是 Harness 的段位（TOOL_* 在任务规则之前），
+    # 也避免任务规则先入为主地决定用不用工具。
+    (30, "tools"),
+    (35, "task_mode"),
+    (38, "understanding"),
+    (40, "general_work"),
+    (45, "actions"),
+    (48, "editing"),
+    (50, "research"),
     (55, "verification"),
     (60, "tone"),
     (65, "work_updates"),

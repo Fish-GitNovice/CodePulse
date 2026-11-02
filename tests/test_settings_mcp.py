@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (QApplication, QLabel, QLineEdit, QListWidget, QPu
                                QScrollArea, QWidget)
 
 from codepulse import desktop_glass
+from codepulse.desktop_preferences_ui import category_row
 from codepulse.desktop_mcp import mcp_server_rows
 from codepulse.desktop_mcp_settings import McpServerRow, _definition_from_form, _parse_kv
 from codepulse.desktop_settings_widgets import SettingRow, StatusBadge
@@ -74,7 +75,7 @@ def settle():
 def open_tools(window):
     window._open_settings_now()
     page = window._settings_dialog
-    page.findChild(QListWidget, "settingsCategories").setCurrentRow(2)
+    page.findChild(QListWidget, "settingsCategories").setCurrentRow(category_row("tools"))
     settle()
     return page
 

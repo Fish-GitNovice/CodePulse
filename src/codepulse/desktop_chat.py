@@ -119,7 +119,7 @@ class TextContextRow(QPushButton):
             if self.isEnabled() and (self.underMouse() or self.hasFocus()):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("hover"))
-                painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 7, 7)
+                painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 0.0), 7, 7)
             painter.setFont(typography.text_font(typography.BODY_SIZE))
             painter.setPen(theme.token_color("ink" if self.isEnabled() else "faint"))
             typography.draw_text_centred(painter, QRectF(12, 0, self.width()-24, self.height()), self.title)
@@ -339,11 +339,10 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         if self._code_cards:
             painter = QPainter(self.viewport())
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(theme.border_pen("code_border"))
-            painter.setBrush(theme.token_color("code_bg"))
             for rect in self._code_cards:
                 if rect.intersects(QRectF(event.rect())):
-                    painter.drawRoundedRect(rect, 8, 8)
+                    theme.paint_surface(painter, rect, 8, fill=theme.token_color("code_bg"),
+                                        border="code_border")
             painter.end()
         super().paintEvent(event)
 
@@ -2331,7 +2330,7 @@ class MessageAction(QPushButton):
             if self.underMouse() and self.isEnabled():
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("hover"))
-                painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 5, 5)
+                painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 2.0), 5, 5)
             painter.translate(14, 14)
             scale = .6 if self.action == "pin" else .65
             painter.scale(scale, scale)
@@ -2419,14 +2418,11 @@ class MessageSurface(QWidget):
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            area = QRectF(self.rect()).adjusted(1, 1, -1, -1)
             if self.stays_light:
                 fill, border = QColor("#ffffff"), QColor("#d9dde0")
             else:
                 fill, border = theme.token_color("sheet"), theme.token_color("border")
-            painter.setBrush(fill)
-            painter.setPen(theme.outline_pen(border))
-            painter.drawRoundedRect(area, 10, 10)
+            theme.paint_surface(painter, self.rect(), 10, fill=fill, border=border)
 
 
 class TurnSummaryCard(MessageSurface):
@@ -4289,9 +4285,7 @@ class MessageHistoryCard(QWidget):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor(31, 35, 40, 2 + (POPUP_MARGIN - spread) // 2))
                 painter.drawRoundedRect(shadow, 14 + spread, 14 + spread)
-            painter.setPen(theme.border_pen())
-            painter.setBrush(theme.token_color("sheet"))
-            painter.drawRoundedRect(surface.adjusted(.4, .4, -.4, -.4), 14, 14)
+            theme.paint_surface(painter, surface, 14, fill=theme.token_color("sheet"))
 
 
 class MessageNavigator(QWidget):

@@ -1109,9 +1109,17 @@ def test_add_menu_and_send_include_selected_file(window, tmp_path, monkeypatch):
 
 
 def test_goal_plan_and_feedback_menu_actions(window, monkeypatch):
-    monkeypatch.setattr(window, "_ask_text", lambda title, initial, placeholder, accept: "检查质量" if title == "长期任务目标" else "请减少冗余")
+    # 目标/反馈是仅有的两处**多行**输入：这里既验证文案，也钉住它们确实走多行分支。
+    seen = []
+
+    def fake_ask(title, initial, placeholder, accept, *, multiline=False, hint=""):
+        seen.append((title, multiline))
+        return "检查质量" if title == "长期任务目标" else "请减少冗余"
+
+    monkeypatch.setattr(window, "_ask_text", fake_ask)
     window._edit_goal()
     assert window.goal_text == "检查质量"
+    assert seen[-1] == ("长期任务目标", True)
     assert window._settings.value(window._goal_key(window.project)) == "检查质量"
     window._toggle_plan_mode()
     assert window.plan_mode and window.plan_badge.isVisible()
@@ -1243,35 +1251,38 @@ def test_composer_stays_centered_after_sidebar_toggle(window, width, chat):
 
 @pytest.mark.parametrize("size", [(1045, 625), (1280, 820), (1660, 960)])
 def test_starting_a_chat_only_moves_the_composer_down(window, size):
-    """开始对话后输入框只做垂直平移：x 与长度都不许变。"""
+    """开始对话后输入框移到底部，按参考比例收宽并保持居中。"""
     window.resize(*size)
     QApplication.processEvents()
     window._layout_stage()
     QApplication.processEvents()
     before = window.composer.mapTo(window.stage, QPoint(0, 0))
     width_before = window.composer.width()
+    lane = window.stage.width()
+    assert abs(before.x() - (lane - width_before) / 2) <= 1, "空会话输入框必须居中"
+    assert width_before == min(desktop_glass.COMPOSER_EMPTY_WIDTH,
+                               lane - 2*desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN)
 
     window._set_chat_mode(True)
     QApplication.processEvents()
     window._layout_stage()
     QApplication.processEvents()
     after = window.composer.mapTo(window.stage, QPoint(0, 0))
-
-    assert after.x() == before.x()
-    assert window.composer.width() == width_before
+    lane = window.stage.width()
+    expected = min(desktop_glass.COMPOSER_WIDTH, round(lane * .78),
+                   lane - 2*desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN)
+    assert window.composer.width() == expected, "对话态按聊天区 78% 收窄，宽屏封顶"
+    assert abs(after.x() - (lane - expected) / 2) <= 1, "对话态输入框必须居中"
     assert after.y() > before.y()
 
 
 @pytest.mark.parametrize("appearance", ["light", "dark"])
-def test_composer_fills_the_lane_and_caps_on_wide_screens(window, appearance):
-    """输入卡"先吃满车道，再封顶居中"：窄时跟着车道走，宽时停在 COMPOSER_WIDTH。
-
-    旧实现用 `lane*0.72` 的固定比例，卡片永远只有车道的七成，两侧留白永远跟着
-    同比例变化；用户给的录屏里，卡片是贴着 25px 留白铺满车道的，只有超过上限
-    才停下居中。
-    """
+def test_composer_preserves_reference_gaps_and_caps_on_wide_screens(window, appearance):
+    """缩窗时输入卡占聊天区约 78%，宽屏封顶 900，并始终居中。"""
     from dataclasses import replace
     assert window._apply_settings(replace(window.preferences, theme=appearance), changed_fields={"theme"})
+    window._set_chat_mode(True)
+    QApplication.processEvents()
     widths = []
     for size in [(1045, 625), (1280, 820), (1706, 1020), (1920, 1080), (2560, 1440)]:
         window.resize(*size)
@@ -1280,7 +1291,7 @@ def test_composer_fills_the_lane_and_caps_on_wide_screens(window, appearance):
         QApplication.processEvents()
         widths.append(window.composer.width())
         lane = window.stage.width()
-        expected = min(desktop_glass.COMPOSER_WIDTH,
+        expected = min(desktop_glass.COMPOSER_WIDTH, round(lane * .78),
                        lane - 2 * desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN)
         assert abs(window.composer.width() - expected) <= 1, f"{size}: 车道 {lane} 宽度不符"
         assert window.composer.width() < window.stage.width()
@@ -1289,23 +1300,62 @@ def test_composer_fills_the_lane_and_caps_on_wide_screens(window, appearance):
         assert abs(left - (lane - left - window.composer.width())) <= 1
     assert widths == sorted(widths), "窗口变宽时输入卡不许变窄"
     assert widths[-3:] == [desktop_glass.COMPOSER_WIDTH]*3
-    assert widths[0] <= desktop_glass.COMPOSER_WIDTH
+
+
+def test_empty_session_keeps_the_old_composer_width_and_centering(window):
+    """空会话（欢迎页）输入卡保持旧观感（用户 2026-11-01）。
+
+    没有对话时用户要求"保持原来的样子"——封顶 780、面板开着也严格居中；
+    对话中则是面板收起 900 / 展开 780，两种状态都居中。
+    """
+    from dataclasses import replace
+    assert desktop_glass.COMPOSER_EMPTY_WIDTH == 780
+    assert window._apply_settings(replace(window.preferences, theme="light"), changed_fields={"theme"})
+    assert window.showing_chat is False
+    window.resize(1636, 960)
+    _fix_workspace_width(window)
+    for opened in (False, True):
+        window.file_workspace.set_open(opened)
+        QApplication.processEvents()
+        QTest.qWait(60)
+        window._layout_stage()
+        QApplication.processEvents()
+        assert window.file_workspace.isVisible() is opened
+        lane = window.stage.width()
+        left = window.compose_group.x()
+        width = window.compose_group.width()
+        right = lane - left - width
+        assert abs(left - right) <= 1, f"面板={opened}: 空会话必须居中（左 {left} / 右 {right}）"
+        expected = min(desktop_glass.COMPOSER_EMPTY_WIDTH, lane - 2*desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN)
+        assert abs(width - expected) <= 1, f"面板={opened}: 宽度 {width} ≠ {expected}"
+    window.file_workspace.set_open(False)
+    # 发出第一条消息进入对话态后，封顶切到 900。
+    window._set_chat_mode(True)
+    QApplication.processEvents()
+    window._layout_stage()
+    QApplication.processEvents()
+    lane = window.stage.width()
+    assert window.compose_group.width() == min(desktop_glass.COMPOSER_WIDTH, round(lane * .78), lane - 2*desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN)
+    # 对话态面板关着时仍居中。
+    left = window.compose_group.x()
+    assert abs(left - (lane - left - window.compose_group.width())) <= 1
 
 
 def test_composer_eats_the_gutter_before_it_narrows(window):
-    """挤压顺序：**先吃留白，再收宽度**（照用户录屏的曲线还原）。
+    """挤压顺序：**先吃留白，再收宽度**，全程左右留白相等。
 
-    录屏（1427×988 逻辑像素窗口、右侧面板从 360 拖到吃掉大半个车道）里，
-    卡片外框宽度在聊天列 1068→843 之间一直是 784（封顶值），左留白从 143
-    一路缩到 30；聊天列再窄下去，卡片才开始变窄，而左留白钉在 25 不动。
-    这条曲线是"卡片先整体向左滑到左面板跟前，再贴左边收窄"，与固定比例缩放
-    的观感完全不同。
+    车道收窄时卡片先保持宽度、两侧留白一起被吃掉；留白收到 gutter 之后卡片
+    才开始收窄。面板展开时封顶是 COMPOSER_PANEL_WIDTH（录屏 1174 物理
+    ÷1.5 ≈ 783），不再沿用 900：参考录屏里面板一开卡片就收窄一截，而且
+    左右留白始终相等（245/97 物理两种情况都是对称的）。
     """
     window.resize(1427, 988)
     window._set_chat_mode(True)
     QApplication.processEvents()
-    capped = desktop_glass.COMPOSER_WIDTH
+    capped = desktop_glass.COMPOSER_PANEL_WIDTH
     margin = desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN
+    scrollbar = window.transcript.verticalScrollBar().sizeHint().width()
+    gutter = desktop_glass.composer_gutter(scrollbar)
     narrow_started = False
     for panel in (360, 500, 584, 660, 800, 1026):
         _fix_workspace_width(window, panel)
@@ -1319,15 +1369,13 @@ def test_composer_eats_the_gutter_before_it_narrows(window):
         width = window.compose_group.width()
         right = lane - left - width
         assert abs(left - right) <= 1, f"面板 {panel}: 左 {left} / 右 {right} 不居中"
-        if lane - 2*margin >= capped:
+        assert min(left, right) >= margin - 1, f"面板 {panel}: 贴住了车道边"
+        expected = min(capped, lane - 2*gutter)
+        if lane - 2*gutter >= capped:
             assert width == capped, f"面板 {panel}: 车道 {lane} 还宽，卡片不该变窄"
-            # 这一段左留白应该已经在往左缩，而不是停在居中位置。
-            assert left >= margin - 1
         else:
             narrow_started = True
-            assert left == margin, f"面板 {panel}: 触底后左留白必须钉在 {margin}"
-            assert width == lane - 2*margin
-        assert width <= capped
+            assert width == expected, f"面板 {panel}: 触底后宽度 {width} ≠ {expected}"
     assert narrow_started, "用例没有覆盖到'触底后收窄'这一段"
     window.file_workspace.set_open(False)
 
@@ -1340,17 +1388,21 @@ def _fix_workspace_width(window, width=360):
     QApplication.processEvents()
 
 
-def test_opening_the_workspace_keeps_the_composer_centered_in_the_visible_lane(window):
-    """打开右侧栏后，输入卡在**可见聊天列**里居中，两边留白相等。
+def test_opening_the_workspace_narrows_the_composer_but_keeps_it_centered(window):
+    """面板展开：卡片收窄一档（900→780），但左右留白始终相等。
 
-    右侧面板是 `workspace_splitter` 的第二个 pane，一打开聊天列就变窄。曾经试过
-    "按无面板时的车道钉住左边缘"，结果侧栏收起 + 面板打开时卡片被顶到右边贴住
-    面板（左 204 / 右 52，用户截图否掉）。正确行为是在变窄后的列里重新居中：
-    卡片会往左收，但两侧始终对称，也不会一边贴左栏一边贴面板。
+    右侧面板是 `workspace_splitter` 的第二个 pane。参考录屏（用户 2026-11-01
+    第二次给的录屏）里，面板收起时卡片 1356 物理（≈904 逻辑）、展开后同一列里
+    收到 1174 物理（≈783 逻辑），两次测量左右留白都相等（422/420 与 245/97）。
+    曾经把左缘钉在 gutter（"再往左靠点"），封顶后多出来的空间全留在面板一侧，
+    宽窗口下变成左 43 / 右 137 的偏心——被这支录屏否掉了。
     """
     window.resize(1636, 960)
     window._set_chat_mode(True)
     _fix_workspace_width(window)
+    scrollbar = window.transcript.verticalScrollBar().sizeHint().width()
+    gutter = desktop_glass.composer_gutter(scrollbar)
+    widths = {}
     for sidebar in (True, False):
         if window.navigation_sidebar.isHidden() == sidebar:
             window._toggle_sidebar()
@@ -1366,27 +1418,43 @@ def test_opening_the_workspace_keeps_the_composer_centered_in_the_visible_lane(w
             lane = window.stage.width()
             left = window.compose_group.x()
             right = lane - left - window.compose_group.width()
+            cap = desktop_glass.COMPOSER_PANEL_WIDTH if opened else desktop_glass.COMPOSER_WIDTH
             assert abs(left - right) <= 1, f"侧栏={sidebar} 面板={opened}: 左 {left} / 右 {right} 不居中"
-            assert min(left, right) >= desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN - 1
-            assert window.compose_group.width() <= desktop_glass.COMPOSER_WIDTH
+            assert min(left, right) >= gutter - 1, f"侧栏={sidebar} 面板={opened}: 留白侵入 gutter"
+            expected = min(cap, lane - 2*gutter) if opened else min(cap, round(lane * .78), lane - 2*gutter)
+            assert window.compose_group.width() == expected
+            widths[(sidebar, opened)] = (window.compose_group.width(), lane)
+    # 车道够宽时，面板展开必须看得见地收窄；挤到触底后两者都等于 车道-2*gutter。
+    closed_width, closed_lane = widths[(True, False)]
+    open_width, open_lane = widths[(True, True)]
+    if min(round(closed_lane * .78), closed_lane - 2*gutter) >= desktop_glass.COMPOSER_WIDTH:
+        assert closed_width == desktop_glass.COMPOSER_WIDTH
+        assert open_width == min(desktop_glass.COMPOSER_PANEL_WIDTH, open_lane - 2*gutter)
+        assert open_width < closed_width, "面板展开后卡片必须比收起时窄"
     window.file_workspace.set_open(False)
 
 
-def test_composer_margins_stay_symmetric_when_the_lane_is_squeezed(window):
-    """聊天列被挤窄时输入卡只收宽度，两边留白同步收，任何一边都不许归零。"""
+def test_composer_margins_stay_within_the_gutter_when_the_lane_is_squeezed(window):
+    """聊天列被挤窄时左右留白都不许归零，且始终相等。
+
+    面板展开后封顶降到 COMPOSER_PANEL_WIDTH，车道挤到封顶以下后左右留白
+    同为 gutter；无论哪一档，卡片都不贴死任何一边。
+    """
     window._set_chat_mode(True)
     window.file_workspace.set_open(True)
+    scrollbar = window.transcript.verticalScrollBar().sizeHint().width()
+    gutter = desktop_glass.composer_gutter(scrollbar)
     for size in ((1636, 960), (1280, 860), (1100, 820), (960, 780)):
         window.resize(*size)
         _fix_workspace_width(window)
         QApplication.processEvents()
         window._layout_stage()
         QApplication.processEvents()
+        lane = window.stage.width()
         left = window.compose_group.x()
-        right = window.stage.width() - left - window.compose_group.width()
-        assert left >= desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN - 1, f"{size} 贴住了左栏"
-        assert right >= desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN - 1, f"{size} 贴住了面板"
+        right = lane - left - window.compose_group.width()
         assert abs(left - right) <= 1, f"{size}: 左 {left} / 右 {right} 不居中"
+        assert min(left, right) >= desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN - 1, f"{size} 贴住了车道边"
 
 
 def test_prompt_input_grows_with_its_content(window):
@@ -4018,15 +4086,18 @@ def test_composer_is_strictly_horizontally_centered(window, qapp):
         left, right = gaps()
         assert abs(left - right) <= 1, f"{width}px 宽时左{left} / 右{right} 不居中"
 
-    # 欢迎页与对话页切换不能改变水平位置。
+    # 欢迎页与对话页采用各自宽度，但必须始终居中。
     window.resize(1280, 860)
     window._set_chat_mode(False)
     welcome = gaps()
+    welcome_width = window.composer.width()
     window._set_chat_mode(True)
     chat = gaps()
     assert abs(welcome[0] - welcome[1]) <= 1
     assert abs(chat[0] - chat[1]) <= 1
-    assert welcome == chat, "欢迎页与对话页的输入框水平位置应当一致"
+    shift = round((window.composer.width() - welcome_width) / 2)
+    assert abs((welcome[0] - chat[0]) - shift) <= 2, \
+        f"两种状态的中心必须相同：左缘变化 {welcome[0] - chat[0]}，预期 {shift}"
 
     # 计划模式会额外预留宽度，但依然必须居中。
     window.plan_mode = True

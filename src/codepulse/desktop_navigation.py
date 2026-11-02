@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import time
 from pathlib import Path
+from typing import NamedTuple
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, QTimer
 from PySide6.QtGui import QBrush, QCursor, QColor, QFontMetrics, QFontMetricsF, QIcon, QKeySequence, QLinearGradient, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget, QTabBar, QFrame, QLayout
@@ -12,6 +14,7 @@ from . import desktop_theme as theme, desktop_typography as typography
 from .desktop_popup import HoverCard
 from .desktop_project_menu import ProjectActions
 from .desktop_session_cache import session_key
+from .desktop_spinner import PERIOD as SPIN_PERIOD, paint_spinner
 from .desktop_typography import text_font
 from .desktop_ui import ui_font
 from .glass.chrome import SessionList
@@ -26,6 +29,25 @@ TIP_ROLE = int(Qt.ItemDataRole.UserRole)+3
 # 该会话有正在执行的轮次（后台运行也标）。`_refresh_sessions` 每次原地刷写，
 # 最近列表的行尾指示只看这个角色，不回头查运行注册表。
 RUNNING_ROLE = int(Qt.ItemDataRole.UserRole)+4
+# 分区标题（「空间」「最近」）的文字左缘 = 侧栏内容左缘 + 12（标题按钮 QSS 的
+# padding-left）。「最近」列表的行要跟它上面的标题齐在同一条竖线上，缩进就用这个
+# 值（`titleInset` 属性，相对行左缘）——不用空间名的 36，那是空间树里的对齐基准。
+HEADING_TEXT_INSET = 12
+
+
+class _ProjectState(NamedTuple):
+    """侧栏一行的渲染指纹：任一项变了才重建空间树。
+
+    用具名元组而不是裸元组：展开/收起要就地改 `expanded`（`_toggle_project`），
+    裸元组只能按下标切片重拼；字段一变，切片就会静默改错位置——`len(sessions)`
+    被写成 `False`，快照永远对不上，每次刷新都重建整棵树。
+    """
+    path: Path
+    title: str
+    expanded: bool
+    show_all: bool
+    count: int
+    sessions: tuple
 
 
 def is_empty_task(session):
@@ -43,17 +65,25 @@ class ConversationDelegate(QStyledItemDelegate):
     """
 
     ROW_HEIGHT = 52
-    COMPACT_ROW_HEIGHT = 30
-    PULSE_INTERVAL = 600
+    # 紧凑行高按参考图量出来是 32（150% 屏上相邻两行文字基线相距 51px）。
+    # 30 会让整列会话比参考稿紧一档，行数一多就越差越明显。
+    # 紧凑档行高 34：参考图里空间下的会话是 51 物理px 一行（DPR1.5），
+    # 32 会让整列比空间行还挤，层级看着反了。
+    COMPACT_ROW_HEIGHT = 34
+    # 行尾「运行中」标记是一个 0.8s 一圈的 conic 环（画法见 desktop_spinner）：
+    # 16ms 一拍让它匀速转，每拍只重绘标记那一小块矩形，不碰标题和列表。
+    SPIN_INTERVAL = 16
+    SPIN_SIZE = 12
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._font_key = None
-        self._pulse_bright = True
+        self._spin_started = time.monotonic()
         self._running_rows = []
-        self._pulse_timer = QTimer(self)
-        self._pulse_timer.setInterval(self.PULSE_INTERVAL)
-        self._pulse_timer.timeout.connect(self._pulse)
+        self._spin_timer = QTimer(self)
+        self._spin_timer.setInterval(self.SPIN_INTERVAL)
+        self._spin_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._spin_timer.timeout.connect(self._spin)
         if parent is not None and parent.property('runningIndicator'):
             parent.installEventFilter(self)
             model = parent.model()
@@ -73,25 +103,23 @@ class ConversationDelegate(QStyledItemDelegate):
         # become a plain QWidget wrapper. Never query that dying list.
         if not isinstance(listing, QListWidget) or not isValid(listing):
             self._running_rows = []
-            self._pulse_timer.stop()
+            self._spin_timer.stop()
             return
         self._running_rows = [row for row in range(listing.count())
                               if listing.item(row).data(RUNNING_ROLE)]
         if self._running_rows and listing.isVisible():
-            if not self._pulse_timer.isActive():
-                self._pulse_bright = True
-                self._pulse_timer.start()
+            if not self._spin_timer.isActive():
+                self._spin_started = time.monotonic()
+                self._spin_timer.start()
         else:
-            self._pulse_timer.stop()
-            self._pulse_bright = True
+            self._spin_timer.stop()
 
     def eventFilter(self, watched, event):
         if watched is self.parent() and event.type() in (QEvent.Type.Show, QEvent.Type.Hide):
             self._sync_running_indicator()
         return super().eventFilter(watched, event)
 
-    def _pulse(self):
-        self._pulse_bright = not self._pulse_bright
+    def _spin(self):
         listing = self.parent()
         if not isinstance(listing, QListWidget) or not isValid(listing):
             self._sync_running_indicator()
@@ -111,7 +139,10 @@ class ConversationDelegate(QStyledItemDelegate):
     def menu_rect(self, rect, index):
         """Share the painted menu position with SessionList's hit testing."""
         compact = bool(self.parent().property('compactConversation'))
-        area = QRectF(rect).adjusted(1, 1, -1, -1) if compact else QRectF(rect).adjusted(1, 3, -2, -3)
+        # 紧凑档的命中区跟着胶囊走（上下也内缩 1px），菜单点才不会落在
+        # 行与行之间的缝上。
+        area = (theme.sidebar_row_area(rect) if compact
+                else QRectF(rect).adjusted(1, 3, -2, -3))
         right = area.right() - (24 if self._shows_running(index) else 0)
         return QRectF(right - 34, area.top(), 34, area.height())
 
@@ -140,7 +171,10 @@ class ConversationDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         compact = self._compact(option)
         self._prepare_fonts(compact)
-        area = (QRectF(option.rect).adjusted(1, 1, -1, -1) if compact
+        # 紧凑档的胶囊在行内上下各内缩 1px（`theme.sidebar_row_area`），
+        # 相邻两行之间才留得出 2px 的缝——参考图里每一行都是各自独立的圆角
+        # 卡片，不是连成一片。左右各留 1px，免得相邻行圆角贴在一起。
+        area = (theme.sidebar_row_area(option.rect) if compact
                 else QRectF(option.rect).adjusted(1, 3, -2, -3))
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
@@ -159,7 +193,16 @@ class ConversationDelegate(QStyledItemDelegate):
         painter.setPen(ink)
         # Indent the title, while keeping the task's rounded surface as wide as
         # its project row. Indenting the whole list cuts off its left side.
-        left = area.left() + (32 if compact else 12)
+        # 缩进：紧凑档（空间下的会话）和空间名左缘对齐——参考图里会话标题
+        # 正好压在空间名的起始位置（`ProjectRow.TEXT_LEFT` = 36），不是再往里
+        # 缩一截。`area` 比行本身多缩了 1px，所以这里取 35。
+        # 列表可以用 `titleInset`（相对行左缘的逻辑像素）整体改写缩进：「最近」区的
+        # 行上面直接压着分区标题，缩进要按标题的 12 来，否则整列比标题右 24px。
+        left = area.left() + (35 if compact else 12)
+        inset = option.widget.property("titleInset") if option.widget is not None else None
+        if inset is not None:
+            left = QRectF(option.rect).left() + float(inset)
+        heading_aligned = inset is not None
         # 三点操作入口只跟悬停走：参考图里选中的行右侧只有时间，没有菜单点。
         show_menu = hovered
         # 右侧相对时间：参考图把"7分钟前"贴在行尾，标题再长也只在它左边省略。
@@ -181,15 +224,20 @@ class ConversationDelegate(QStyledItemDelegate):
         top = area.top() + (0 if compact else typography.ui_px(4))
         title_rect = QRectF(left, top, max(0, area.width() - (left - area.left()) - reserve),
                             area.height() if compact else typography.ui_px(23))
-        # 置顶标记留在标题前；运行标记仅在最近列表的行尾绘制。
-        dot_center = QPointF(area.left() + (16 if compact else 5.5), title_rect.center().y())
+        # 置顶标记留在标题前；运行标记仅在最近列表的行尾绘制。默认缩进（36）里
+        # 那块留白够画点；和分区标题齐平的列表标题贴着左缘，点跟着退到 6，免得压字。
+        dot_center = QPointF(area.left() + (6 if heading_aligned else (16 if compact else 5.5)),
+                             title_rect.center().y())
         if show_running:
-            color = theme.token_color('danger')
-            if not self._pulse_bright:
-                color.setAlpha(64)
-            painter.setBrush(color)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(QPointF(area.right() - 17, title_rect.center().y()), 2.5, 2.5)
+            # 运行中：行尾一枚 0.8s 一圈的白色 conic 环（样式见 desktop_spinner），
+            # 位置和「3分钟前」重叠——有状态时不占时间的位置，直接把它顶掉。
+            size = self.SPIN_SIZE
+            center = QPointF(area.right() - 17, title_rect.center().y())
+            paint_spinner(painter,
+                          QRectF(center.x() - size/2, center.y() - size/2, size, size),
+                          theme.token_color("ink"),
+                          (time.monotonic() - self._spin_started)/SPIN_PERIOD % 1.,
+                          thickness=1.3)
         if pinned and not running:
             painter.setBrush(theme.token_color("accent"))
             painter.setPen(Qt.PenStyle.NoPen)
@@ -625,10 +673,10 @@ class SidebarNavigation:
             sessions.sort(key=lambda s: (not self.is_pinned(s.session_id, project), -s.updated_at))
             visible = sessions if project in self.show_all else sessions[:5]
             title = '默认工作区' if project == general else w.project_registry.display_name(project)
-            snapshot.append((project, title, w.project_registry.is_pinned(project),
-                             w.project_registry.section(project), project in self.expanded, project in self.show_all,
-                             len(sessions), tuple((s.session_id, self.title(s), self.is_pinned(s.session_id, project))
-                                                  for s in visible)))
+            snapshot.append(_ProjectState(
+                project, title, project in self.expanded, project in self.show_all, len(sessions),
+                tuple((s.session_id, self.title(s), self.is_pinned(s.session_id, project))
+                      for s in visible)))
         return theme.current(), tuple(snapshot)
 
     def _rebuild_projects(self, grouped):
@@ -644,19 +692,14 @@ class SidebarNavigation:
         self.project_groups = {}
         w.project_buttons = {}
         self._visible_sessions = sum(len(sessions) for sessions in grouped.values())
-        # The built-in workspace always precedes user project sections.
+        # The built-in workspace always precedes user projects.
         general = w.project_registry.general_project
         if general is not None and (grouped.get(general) or w.project == general):
             self._project_row(general, grouped.get(general, []), title="默认工作区", symbol="project")
-        groups = {}
+        # 一格一个空间，平铺。旧版按「置顶 / 分区」分组，但这两档的状态只有右键
+        # 菜单能改；菜单收成三项后它们没有入口了，分组头就只是留在界面上的旧状态。
         for project in w.project_registry.ordered_projects():
-            section = "置顶" if w.project_registry.is_pinned(project) else w.project_registry.section(project)
-            groups.setdefault(section, []).append(project)
-        for section, projects in groups.items():
-            if section:
-                w.project_tree_layout.addWidget(self._tree_heading(section))
-            for project in projects:
-                self._project_row(project, grouped[project])
+            self._project_row(project, grouped[project])
         w.project_tree_layout.addStretch(1)
         # 刚建出来的控件带 WA_WState_Hidden：不 show() 的话布局把它们当空项跳过，
         # 树的高度会算成 0，滚动区永远不出滚动条。老版本也是靠这一手。
@@ -678,22 +721,12 @@ class SidebarNavigation:
                 widget.hide()
                 widget.deleteLater()
 
-    @staticmethod
-    def _tree_heading(section):
-        heading = QLabel(section)
-        heading.setObjectName("treeSectionHeading")
-        theme.style_widget(heading,
-            "QLabel { color:@faint; font-size:11px; font-weight:700; letter-spacing:.6px;"
-            " background:transparent; padding:8px 0 2px 8px; }")
-        return heading
-
     def _project_row(self, project, sessions, *, title=None, symbol="folder"):
         """项目行 +（展开时）它下面的会话子列表。"""
         from .desktop_aether import ProjectRow
         w = self.w
         row = ProjectRow(title or w.project_registry.display_name(project), len(sessions),
                          expanded=project in self.expanded, symbol=symbol)
-        row.setProperty("projectPinned", w.project_registry.is_pinned(project))
         row.setToolTip(str(project))
         row.clicked.connect(lambda _=False, p=project: self.select_project(p, toggle=True))
         row.newSessionRequested.connect(lambda p=project: self.new_chat_in_project(p))
@@ -701,6 +734,11 @@ class SidebarNavigation:
             row.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             row.customContextMenuRequested.connect(
                 lambda pos, p=project, source=row: self.project_actions.show(p, source.mapToGlobal(pos)))
+            # 行尾「⋯」和右键是同一份菜单（参考图把入口摆到了行内）。
+            row.setProperty("menuAction", True)
+            row.menuRequested.connect(
+                lambda point, p=project, source=row: self.project_actions.show(
+                    p, source.mapToGlobal(point.toPoint())))
         w.project_tree_layout.addWidget(row)
         w.project_buttons[project] = row
         if sessions:
@@ -816,7 +854,7 @@ class SidebarNavigation:
             # the animation still invalidates it when the animation finishes.
             appearance, projects = self._project_snapshot
             self._project_snapshot = appearance, tuple(
-                state[:4] + (expanded,) + state[5:] if state[0] == project else state
+                state._replace(expanded=expanded) if state.path == project else state
                 for state in projects)
         bar = w.navigation_scroll.verticalScrollBar()
         position = bar.value()

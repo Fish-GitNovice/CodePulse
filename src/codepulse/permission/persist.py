@@ -107,6 +107,75 @@ def persist_local_directory(cwd: str | Path, directory: str | Path) -> Path:
     return target
 
 
+def local_directories(cwd: str | Path) -> list[Path]:
+    """本地权限文件里已登记的附加目录（不含项目根）。"""
+    data = _load(_local_path(cwd))
+    entries = data.get("additionalDirectories")
+    if isinstance(entries, str):
+        entries = [entries]
+    if not isinstance(entries, list):
+        return []
+    found: list[Path] = []
+    seen: set[str] = set()
+    for item in entries:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        candidate = Path(item).expanduser()
+        if not candidate.is_absolute():
+            candidate = Path(cwd).resolve() / candidate
+        try:
+            resolved = candidate.resolve(strict=False)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        key = os.path.normcase(str(resolved))
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append(resolved)
+    return found
+
+
+def forget_local_directory(cwd: str | Path, directory: str | Path) -> Path:
+    """把目录从本地权限文件的 additionalDirectories 里摘掉。
+
+    与 :func:`persist_local_directory` 对称：目录一旦不在配置里，`RuleSet` 重新
+    加载后沙箱就不再把它算作可访问根，agent 也读不到它了。只动这一条，其余规则与
+    其他目录原样保留；配置文件里没有这条时也照样把文件写回（保持幂等）。
+    """
+    target = _local_path(cwd)
+    if not PathSandbox(cwd).contains(target):
+        raise ValueError("权限配置路径超出项目，无法修改永久授权")
+    resolved = Path(directory).expanduser()
+    if not resolved.is_absolute():
+        resolved = Path(cwd).resolve() / resolved
+    resolved = resolved.resolve(strict=False)
+    data = _load(target)
+    directories = data.get("additionalDirectories")
+    if isinstance(directories, str):
+        directories = data["additionalDirectories"] = [directories]
+    if not isinstance(directories, list):
+        raise ValueError("现有 additionalDirectories 必须为列表，已保留原文件")
+    target_key = os.path.normcase(str(resolved))
+    kept = []
+    for item in directories:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        candidate = Path(item).expanduser()
+        if not candidate.is_absolute():
+            candidate = Path(cwd).resolve() / candidate
+        try:
+            key = os.path.normcase(str(candidate.resolve(strict=False)))
+        except (OSError, ValueError, RuntimeError):
+            kept.append(item)
+            continue
+        if key != target_key:
+            kept.append(item)
+    if kept != directories:
+        data["additionalDirectories"] = kept
+        _write(target, data)
+    return target
+
+
 def persist_default_mode(user_dir: str | Path | None, mode: str) -> Path:
     """Persist the user's permission default in the *user* layer.
 

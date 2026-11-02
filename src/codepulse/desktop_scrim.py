@@ -206,7 +206,8 @@ def paint_reading_lane(transcript, painter) -> bool:
     if not stops:
         return False
     view = transcript.viewport()
-    rect = QRectF(view.geometry().translated(transcript.pos())).adjusted(.5, .5, -.5, -.5)
+    rect = theme.inside_stroke_rect(
+        painter, QRectF(view.geometry().translated(transcript.pos())), 0.0)
     gradient = QLinearGradient(0, rect.top(), 0, rect.bottom())
     for position, color in stops:
         gradient.setColorAt(position, color)

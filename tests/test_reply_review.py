@@ -48,7 +48,7 @@ def collect(tmp_path, main, review, user='你都知道些什么'):
 
 
 @pytest.mark.parametrize('draft,suffix,user,expected', [
-    ('你好！有什么可以帮你的吗？', '有什么可以帮你的吗？', '你好', '你好！'),
+    ('你好！我是 CodePulse。有什么可以帮你的吗？', '我是 CodePulse。有什么可以帮你的吗？', '你好', '你好！'),
     ('能解释概念。你想做什么，直接说就行。', '你想做什么，直接说就行。', '你会什么', '能解释概念。'),
     ('请提供原文。', '', '帮我润色这段话', '请提供原文。'),
     ('你好。', '你好。', '你好', None),
@@ -67,8 +67,8 @@ def collect(tmp_path, main, review, user='你都知道些什么'):
     ('深度思考已开启，最长可处理 128K，有什么可以帮你的吗？', '，有什么可以帮你的吗？',
      '我现在是什么推理强度', '深度思考已开启，最长可处理 128K'),
     ('结论：A、B，有什么可以帮你的吗？', '有什么可以帮你的吗？', '列一下结论', '结论：A、B'),
-    # 句末标点是合法结尾，不能跟着一起剥。
-    ('你好！有什么可以帮你的吗？', '有什么可以帮你的吗？', '你好', '你好！'),
+    # 句末标点是合法结尾，不能跟着一起剥；问身份时结尾那句询问属于自我介绍的组成部分，不删。
+    ('我是 CodePulse。有什么要处理的吗？', '有什么要处理的吗？', '你是谁', '我是 CodePulse。有什么要处理的吗？'),
     ('答案是 42。有什么可以帮你的吗？', '有什么可以帮你的吗？', '答案是多少', '答案是 42。'),
     # 引文与代码块保持逐字不变，只去掉外侧悬挂的逗号。
     ('说明：“有需要直接说”，有什么可以帮你的吗？', '有什么可以帮你的吗？', '分析引文',
@@ -77,9 +77,76 @@ def collect(tmp_path, main, review, user='你都知道些什么'):
      '代码：```text\nx\n```'),
     # 剥完只剩标点等于删掉整个回答，必须拒绝。
     ('，有什么可以帮你的吗？', '有什么可以帮你的吗？', '问题', None),
+    # 用户只问身份时，紧接名字的那句身份说明就是回答主体，不能当尾巴删掉，
+    # 否则回答从“我是谁”退化成“我叫什么”。
+    ('我是 CodePulse，一个跑在你本机的 AI 助手。', '，一个跑在你本机的 AI 助手。', '你是谁',
+     '我是 CodePulse，一个跑在你本机的 AI 助手。'),
+    ('我是 CodePulse，一个跑在你本机的 AI 助手。', '一个跑在你本机的 AI 助手。', '你是谁',
+     '我是 CodePulse，一个跑在你本机的 AI 助手。'),
+    # 身份说明、能力概括和结尾询问都是自我介绍的组成部分，护栏整段护住；
+    # 能力句之后的营销邀约照常删。
+    ('我是 CodePulse，一个跑在你本机的 AI 助手。可以帮你写作和翻译。', '可以帮你写作和翻译。', '你是谁',
+     '我是 CodePulse，一个跑在你本机的 AI 助手。可以帮你写作和翻译。'),
+    ('我是 CodePulse，一个跑在你本机的 AI 助手。有需要随时找我。', '有需要随时找我。', '你是 CodePulse 吗',
+     '我是 CodePulse，一个跑在你本机的 AI 助手。'),
+    # 能力概括和结尾询问被整段当邀约删时退回原稿。
+    ('我是 CodePulse。写代码、查资料都能交给我。有什么想让我做的吗？',
+     '写代码、查资料都能交给我。有什么想让我做的吗？', '你是谁',
+     '我是 CodePulse。写代码、查资料都能交给我。有什么想让我做的吗？'),
+    # 结尾询问单独被当邀约删也不行。
+    ('我是 CodePulse。有什么想让我做的吗？', '有什么想让我做的吗？', '你是谁',
+     '我是 CodePulse。有什么想让我做的吗？'),
+    # 询问之后的营销承诺照常删，自我介绍保留。
+    ('我是 CodePulse。写代码、查资料都能交给我。有什么想让我做的吗？有需要随时找我。',
+     '有需要随时找我。', '你是谁',
+     '我是 CodePulse。写代码、查资料都能交给我。有什么想让我做的吗？'),
+    # 护栏只在问身份时生效，正文里出现“助手”不等于回答主体。
+    ('这个助手会记录日志。有需要随时找我。', '有需要随时找我。', '解释一下这个日志', '这个助手会记录日志。'),
 ])
 def test_only_exact_bounded_unprotected_suffix_can_be_deleted(draft, suffix, user, expected):
     assert apply_suffix(draft, suffix, user) == expected
+
+
+def test_identity_guard_follows_current_request_not_history():
+    draft = '我是 CodePulse，一个跑在你本机的 AI 助手。'
+    suffix = '一个跑在你本机的 AI 助手。'
+    # 传了 latest_user 就按当前这轮判断：历史里问过身份，不能否决后来的裁剪。
+    assert apply_suffix(draft, suffix, '你是谁\n解释一下这个报错',
+                        latest_user='解释一下这个报错') == '我是 CodePulse'
+    # 不传则退回全量 user_text 判断，宁可少删一条尾巴也不删掉身份说明。
+    assert apply_suffix(draft, suffix, '你是谁\n解释一下这个报错') == draft
+
+
+def test_identity_intro_survives_end_to_end_review(tmp_path):
+    intro = '我是 CodePulse。写代码、处理文档、查资料都能直接交给我。有什么想让我做的吗？'
+    main = Provider([[TextDelta(intro + '有需要随时找我，包在我身上！'), StreamEnd()]])
+    agent, conv, events = collect(tmp_path, main, reviewer('有需要随时找我，包在我身上！'), '你是谁')
+    assert agent.reply_review_status == 'trimmed'
+    assert conv.history[-1].content == intro
+    assert '有什么想让我做的吗' in ''.join(event.text for event in events)
+
+
+def test_reviewer_trimming_capability_or_question_keeps_full_intro(tmp_path):
+    draft = '我是 CodePulse。写代码、处理文档、查资料都能直接交给我。有什么想让我做的吗？'
+    main = Provider([[TextDelta(draft), StreamEnd()]])
+    # 审校模型沿旧习惯把能力概括和结尾询问当邀约整段删：护栏退还原稿，记为 accepted
+    # 而非 invalid，避免给用户弹一条“审校失败”通知。
+    agent, conv, events = collect(
+        tmp_path, main, reviewer('写代码、处理文档、查资料都能直接交给我。有什么想让我做的吗？'), '你是谁')
+    assert agent.reply_review_status == 'accepted'
+    assert conv.history[-1].content == draft
+    assert not any(event.notice_kind == 'reply_review' for event in events)
+
+
+def test_reviewer_deleting_the_identity_clause_keeps_original_without_alerting(tmp_path):
+    draft = '我是 CodePulse，一个跑在你本机的 AI 助手。有需要随时找我。'
+    main = Provider([[TextDelta(draft), StreamEnd()]])
+    # 审校模型把身份说明连同尾巴整段当邀约返回：护栏退还原稿，记为 accepted 而非
+    # invalid，避免给用户弹一条“审校失败”通知。
+    agent, conv, events = collect(tmp_path, main, reviewer('，一个跑在你本机的 AI 助手。有需要随时找我。'), '你是谁')
+    assert agent.reply_review_status == 'accepted'
+    assert conv.history[-1].content == draft
+    assert not any(event.notice_kind == 'reply_review' for event in events)
 
 
 def test_main_chain_withholds_suffix_and_persists_only_reviewed_text(tmp_path):

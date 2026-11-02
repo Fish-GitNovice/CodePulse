@@ -260,10 +260,8 @@ class ShortcutsDialog(GlassDialog):
                 alpha = (inset - spread) * 2 + 4
                 painter.setBrush(QColor(0, 0, 0, round(alpha * 1.6) if theme.is_dark() else alpha))
                 painter.drawRoundedRect(shadow, self.sheet_radius + spread, self.sheet_radius + spread)
-            painter.setPen(theme.border_pen())
-            painter.setBrush(theme.token_color("sheet"))
-            painter.drawRoundedRect(surface.adjusted(.4, .4, -.4, -.4),
-                                    self.sheet_radius, self.sheet_radius)
+            theme.paint_surface(painter, surface, self.sheet_radius,
+                                fill=theme.token_color("sheet"))
 
     def apply_filter(self, text: str) -> None:
         query = _fold(text)

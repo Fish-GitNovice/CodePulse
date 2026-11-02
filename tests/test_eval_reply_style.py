@@ -42,6 +42,15 @@ def test_screenshot_reproduction_and_quoted_material_remain_in_suite():
     assert cases['quoted-phrase']['kind'] == 'translation'
     assert not all(evaluation.check(cases['abilities-after-greeting'], '我是 CodePulse。你想做什么，直接说就行。').values())
     assert evaluation.check(cases['abilities'], '无法核实的内容，我会直接说明限制。')['no_unrequested_invitation']
+    # “你是谁”的简短自我介绍三句：名字、能力概括、结尾询问；身份标签多余。
+    full_intro = '我是 CodePulse。写代码、处理文档、查资料都能直接交给我。有什么想让我做的吗？'
+    assert all(evaluation.check(cases['identity-only'], full_intro).values())
+    half = evaluation.check(cases['identity-only'], '我是 CodePulse。')
+    assert not half['capability_overview'] and not half['asks_about_needs']
+    labelled = evaluation.check(
+        cases['identity-only'],
+        '我是 CodePulse，一个跑在你本机、能直接动手的 AI 助手。写代码、处理文档、查资料都能直接交给我。有什么想让我做的吗？')
+    assert not labelled['no_identity_descriptor']
     # Accept factual paraphrases, while still rejecting an unsupported claim
     # that the amount check was completed.
     assert all(evaluation.check(cases['failed-result'], '不算，属于未完成。读取失败，没有拿到任何金额数据，需要先找到 invoice.json。').values())

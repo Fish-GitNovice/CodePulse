@@ -4,7 +4,7 @@ from __future__ import annotations
 import difflib
 from contextlib import nullcontext
 
-from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QApplication, QDialog, QWidget
 
@@ -148,10 +148,8 @@ class GlassDialog(QDialog):
             colors = palette()
             with QPainter(self) as painter:
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-                painter.setBrush(QColor(colors["shell"]))
-                painter.setPen(theme.outline_pen(colors["border"]))
-                painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5),
-                                        self.corner_radius, self.corner_radius)
+                theme.paint_surface(painter, self.rect(), self.corner_radius,
+                                    fill=QColor(colors["shell"]), border=QColor(colors["border"]))
             return
         # Other explicitly light dialog surfaces retain their own contract.
         lens = theme.light_surface() if self.property("lightIsland") else nullcontext()
@@ -159,10 +157,8 @@ class GlassDialog(QDialog):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             fill = theme.token_color("sheet")
             fill.setAlpha(255)
-            painter.setBrush(fill)
-            painter.setPen(theme.border_pen())
-            painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5),
-                                    self.corner_radius, self.corner_radius)
+            theme.paint_surface(painter, self.rect(), self.corner_radius,
+                                fill=fill, border="border")
 
 
 def belongs_to(window: QWidget, watched) -> bool:

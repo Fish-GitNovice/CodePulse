@@ -62,7 +62,9 @@ def test_checked_navigation_matches_space_background(qapp, mode, compact):
         qapp.processEvents()
         space_image, button_image = render(space), render(button)
         expected = space_image.pixelColor(200, space.height() // 2)
-        assert expected == theme.token_color('selected')
+        # 侧栏的选中面是它自己那一档（`session_selected`），比通用的 `selected`
+        # 深一级——侧栏底色本身已经是 #f2f2f2，用通用档会淡到看不见。
+        assert expected == theme.token_color('session_selected')
         assert button_image.pixelColor(200, button.height() // 2) == expected
         assert_no_blue_selection(button_image)
     finally:

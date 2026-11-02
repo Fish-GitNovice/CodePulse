@@ -1,0 +1,12 @@
+{$AUTH_DOMAIN} {
+    encode zstd gzip
+    request_body {
+        max_size 720KB
+    }
+    reverse_proxy app:8000 {
+        # Overwrite incoming forwarding headers; Django trusts only this proxy.
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Forwarded-For {remote_host}
+    }
+    # No access log: login ticket URLs must not be written to logs.
+}

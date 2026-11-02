@@ -51,6 +51,8 @@ _permission_preview/
 # 根目录排查用的截图裁剪产物
 _scroll_crop.png
 terminal-measure.png
+_*.png
+settings_nav_order.png
 
 # 手工排查用的草稿目录（探针截图 / bench 脚本 / 日志 / 配置备份，非源码）
 .test-tmp/
@@ -69,6 +71,9 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .ruff_cache/
+deploy/auth/.env
+services/auth/*.sqlite3
+services/auth/.venv/
 build/
 dist/
 

@@ -8,6 +8,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QListWidget, QLineEdit, QPushButton, QComboBox, QSpinBox, QLabel, QStackedWidget
 
 from codepulse import desktop_glass, desktop_theme as theme
+from codepulse.desktop_preferences_ui import category_row
 from codepulse import desktop_typography as typography
 from codepulse.desktop_settings_widgets import SettingRow, SettingsSwitch
 from codepulse.desktop_aether import StarterButton
@@ -53,13 +54,17 @@ def test_composer_lifts_in_empty_state_and_controls_stay_inside_bounds(window, m
     window.resize(*size)
     settle(window)
     empty = window.composer.mapTo(window.stage, QPoint())
+    empty_width = window.composer.width()
     # 空会话：输入卡抬到窗口中部的参考位置，不再贴着底边。
     assert empty.y() < window.stage.height() * .62
     window._set_chat_mode(True)
     settle(window)
     chat = window.composer.mapTo(window.stage, QPoint())
-    # 进入对话后输入卡回到窗口底部，只做垂直平移。
-    assert chat.x() == empty.x()
+    # 进入对话后输入卡回到窗口底部。封顶值换档（空会话 780 → 对话 900），
+    # 所以左缘可能跟着平移最多 (900-780)/2；两张卡各自居中，左右留白相等。
+    lane = window.stage.width()
+    assert abs(empty.x() - (lane - empty.x() - empty_width)) <= 1, "空会话输入卡必须居中"
+    assert abs(chat.x() - (lane - chat.x() - window.composer.width())) <= 1, "对话态输入卡必须居中"
     assert chat.y() > empty.y()
     for control in (window.add_button, window.permission_menu, window.provider_menu, window.send_controls):
         origin = control.mapTo(window.composer, QPoint())
@@ -216,14 +221,14 @@ def test_settings_search_filters_actual_options_and_closing_keeps_the_choice(win
     search = page.findChild(QLineEdit, "settingsSearch")
     search.setText("run")
     settle(window)
-    assert categories.currentRow() == 2
+    assert categories.currentRow() == category_row("tools")
     visible = [row for row in page.findChildren(SettingRow) if row.isVisible()]
     assert len(visible) == 1 and visible[0].control.objectName() == "settingsTool_run"
     search.setText("definitely-no-setting")
     settle(window)
     assert not any(row.isVisible() for row in page.findChildren(SettingRow))
     search.clear()
-    categories.setCurrentRow(0)
+    categories.setCurrentRow(category_row("general"))
     settle(window)
     from theme_actions import choose_theme
     assert page.findChild(QComboBox, "settingsTheme") is None
@@ -262,7 +267,7 @@ def test_tool_selection_cannot_silently_enable_a_disabled_tool_on_save(window):
     window._open_settings_now()
     page = window._settings_dialog
     assert page is not None
-    page.findChild(QListWidget, 'settingsCategories').setCurrentRow(2)
+    page.findChild(QListWidget, 'settingsCategories').setCurrentRow(category_row('tools'))
     switches = [box for box in page.findChildren(SettingsSwitch)
                 if box.objectName().startswith("settingsTool_")]
     for box in switches[1:]:
@@ -417,7 +422,7 @@ def test_appearance_text_remains_readable_after_both_theme_transitions(window):
     window._open_settings_now()
     page = window._settings_dialog
     categories = page.findChild(QListWidget, "settingsCategories")
-    categories.setCurrentRow(0)
+    categories.setCurrentRow(category_row("general"))
     for mode in (theme.DARK, theme.LIGHT):
         choose_theme(window, mode)
         settle(window)

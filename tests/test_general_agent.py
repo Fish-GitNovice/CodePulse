@@ -79,8 +79,8 @@ def test_capabilities_follow_disabled_denied_allowed_and_plan_filters(tmp_path):
     request = provider.requests[0]
     assert {tool['name'] for tool in request.tools} == {'read', 'ask_user'}
     block = request.system.environment.split('【本轮能力与工具边界】')[1]
-    assert 'read 可读取' in block
-    assert all(name not in block for name in ('write/edit', 'read_image', 'web_search/web_fetch', 'run 可执行'))
+    assert 'read 的提取受' in block
+    assert all(name not in block for name in ('write/edit', 'read_image', 'web_search/web_fetch', 'run 的依赖'))
     assert '规划模式' in request.reminder
 
 
@@ -102,7 +102,7 @@ def test_capability_snapshot_refreshes_during_continuation_and_closing_has_no_to
     # web_fetch still exists; only statements about provided tools are made.
     assert closing.tools == []
     assert '本次请求没有可调用工具' in closing.system.environment
-    assert 'run 可执行' not in closing.system.environment
+    assert 'run 的依赖' not in closing.system.environment
     for request in provider.requests:
         assert '【权限与操作边界】' in request.system.stable
         assert '【指令来源与内容可信度】' in request.system.stable

@@ -128,6 +128,17 @@ def activate_existing_window(title: str = WINDOW_TITLE) -> bool:
     user32.GetWindowTextLengthW.argtypes = (wintypes.HWND,)
     user32.GetWindowTextW.restype = ctypes.c_int
     user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    user32.GetClassNameW.restype = ctypes.c_int
+    user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.BringWindowToTop.argtypes = (wintypes.HWND,)
+    user32.BringWindowToTop.restype = wintypes.BOOL
+    user32.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_int, ctypes.c_int, wintypes.UINT)
+    user32.SetWindowPos.restype = wintypes.BOOL
     user32.EnumWindows.restype = wintypes.BOOL
 
     matches: list[int] = []
@@ -136,12 +147,20 @@ def activate_existing_window(title: str = WINDOW_TITLE) -> bool:
     def visit(hwnd, _lparam):
         if not user32.IsWindowVisible(hwnd):
             return True
+        # Browser tabs are also titled "CodePulse". Only our Qt desktop windows
+        # may satisfy an activation request from that browser page.
+        class_name = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, class_name, len(class_name))
+        if not class_name.value.startswith("Qt"):
+            return True
         length = user32.GetWindowTextLengthW(hwnd)
         if length <= 0:
             return True
         buffer = ctypes.create_unicode_buffer(length + 1)
         user32.GetWindowTextW(hwnd, buffer, length + 1)
-        if buffer.value.startswith(title):
+        if buffer.value == title:
+            matches.insert(0, hwnd)
+        elif buffer.value.startswith(title + " · "):
             matches.append(hwnd)
         return True
 

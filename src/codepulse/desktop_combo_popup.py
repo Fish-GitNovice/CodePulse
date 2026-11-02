@@ -178,9 +178,8 @@ class ChoiceDelegate(QStyledItemDelegate):
             painter.drawRoundedRect(rect, 9, 9)
         if active and enabled and not (option.state & QStyle.StateFlag.State_MouseOver):
             # 键盘高亮态在悬停底色之上加一圈 1px 内描边：纯键盘导航也看得清落点。
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(theme.outline_pen(theme.token_color('border_strong')))
-            painter.drawRoundedRect(rect.adjusted(1, 2, -1, -2), 9, 9)
+            # 内缩由 `paint_outline` 统一吸附到设备像素网格（以前写死 1/2，横竖不等宽）。
+            theme.paint_outline(painter, rect, 9, 'border_strong')
         painter.setFont(self.fonts[chosen])
         painter.setPen(theme.token_color('ink' if enabled else 'faint'))
         # 行首图标（品牌 logo）：只要这一列有图标，就统一留槽位（见 icon_gutter），

@@ -751,12 +751,11 @@ class DesktopConversationView:
         for project in w.project_registry.session_paths:
             if not project.is_dir():
                 continue
-            # 只有当前项目的这个会话是"正开着的"；别的项目里的会话档案不会因
-            # 这次刷新而变，照常走指纹缓存。
-            archived = w.project_registry.archived_sessions(project)
+            # 当前项目的这个会话是"正开着的"；别的项目里的会话档案不会因这次刷新
+            # 而变，照常走指纹缓存。早先这里还会跳过 `archived` 记过的会话——归档
+            # 入口随右键菜单一起去掉了，那些会话必须回到列表里，否则就永久隐身。
             for session in list_sessions(str(project), live=live if project == w.project else None):
-                if session.session_id not in archived:
-                    entries.append((session, project))
+                entries.append((session, project))
         entries.sort(key=lambda pair: w.project_registry.last_visited(pair[1], pair[0].session_id) or pair[0].updated_at, reverse=True)
         # Older versions created an empty archive on every New Task click.
         # Show one reusable entry per space without deleting those archives
@@ -1034,6 +1033,9 @@ class DesktopConversationView:
             return
         if w.session_id == session_id and project == w.project:
             w.new_chat()
+        # 会话没了，它名下的后台命令也失去查看入口：顺手终止，别留下孤儿进程。
+        from .background import background_hub, scope_key
+        background_hub().kill_scope(scope_key(project, session_id))
         self.session_states.pop(session_key(project, session_id), None)
         w._refresh_sessions()
         w._set_status("会话已删除", timeout_ms=3000)

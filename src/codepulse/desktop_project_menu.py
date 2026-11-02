@@ -6,27 +6,42 @@ from pathlib import Path
 from PySide6.QtCore import QByteArray, QRectF, Qt
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QMenu
+from PySide6.QtWidgets import QDialog
 
-from .desktop_popup import MENU_FONT_STYLE, attach_popup_trigger_reset, white_palette
+from .desktop_menu import MENU_RULE_MARGIN, RoundedMenu, menu_style
+from .desktop_popup import attach_popup_trigger_reset, white_palette
 from . import desktop_theme as theme
-from .desktop_typography import text_font
 from .desktop_file_icons import FILE_ICONS
 
 
+# 图标列 + 勾选列的行：图标贴在行首，文字避开两块预留位。
+# 行高按参考稿（2026-11-02）放宽到 10px 上下内边距：文字与图标之间留出呼吸，
+# 整块菜单读起来是一列清楚的清单，而不是挤在一起的灰行。`min-width` 反而收窄了——
+# 旧值 185 让菜单比最长的一项宽出一大截，深色档下像一块空面板；只剩三项之后
+# 再收到 96：卡片宽度由「打开文件夹」五个字决定，右边不再拖一块空白。
+PROJECT_MENU_ITEMS = (
+    "QMenu::item { padding:10px 22px 10px 26px; min-width:96px; border-radius:8px;"
+    " background:transparent; }"
+    "QMenu::item:selected { background:@hover; }"
+    "QMenu::item:disabled { color:@faint; }"
+    f"QMenu::separator {{ height:1px; background:@divider; margin:{MENU_RULE_MARGIN}px 10px; }}"
+    "QMenu::icon { left:14px; }"
+)
+
+# 工作区右键只剩三件事（2026-11-02 用户要求）：打开文件夹、重命名、移除项目。
+# 置顶、分区、归档聊天三项连同它们的入口一起去掉了——少一层子菜单，也少三种
+# "只有这个菜单能改、别处看不见"的状态。
 _PATHS = {
-    "pin": '<path d="m8 3 8 2-2 6 3 4-5-1-4 5-1-6-4-3 5-2Z"/><path d="m8 16-5 5"/>',
     "edit": '<path d="m14 4 6 6M4 16l12-12 4 4L8 20H4Z"/>',
-    "section": '<path d="M8 5h13M8 12h13M8 19h13M3 5h1M3 12h1M3 19h1"/>',
     "folder": FILE_ICONS['folder_closed'],
-    "archive": '<rect x="4" y="7" width="16" height="14" rx="3"/><path d="M3 3h18v4H3ZM9 12h6"/>',
     "remove": '<path d="m6 6 12 12M18 6 6 18"/>',
 }
 
 
-def action_icon(kind, dpr):
+def action_icon(kind, dpr, *, color=None):
+    ink = color or theme.token("ink_soft")
     svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
-           f'fill="none" color="{theme.token("ink_soft")}" stroke="{theme.token("ink_soft")}" stroke-width="1.6" stroke-linecap="round" '
+           f'fill="none" color="{ink}" stroke="{ink}" stroke-width="1.6" stroke-linecap="round" '
            f'stroke-linejoin="round">{_PATHS[kind]}</svg>')
     pixmap = QPixmap(round(18 * dpr), round(18 * dpr))
     pixmap.setDevicePixelRatio(dpr)
@@ -54,46 +69,29 @@ class ProjectActions:
         if previous is not None:
             previous.close()
             previous.deleteLater()
-        menu = QMenu(self.w)
+        # 圆角卡片由 `desktop_menu` 统一画：原生 QMenu 是直角方窗，深色档下四角
+        # 会露出实心方角（用户 2026-11-02 截图）。这里只保留行规则。
+        # 调色板必须在样式表**之后**贴：QSS 的 `background:transparent` 会把
+        # `QPalette::Window` 一并写成透明，先贴会被它盖掉（勾选框、滚动箭头这些
+        # 由 Qt 自己画的部分读的就是调色板）。
+        menu = RoundedMenu(self.w)
         menu.setObjectName("projectContextMenu")
-        menu.setFont(text_font())
+        theme.style_widget(menu, menu_style(PROJECT_MENU_ITEMS))
         white_palette(menu)
-        theme.style_widget(menu, f"""
-            QMenu {{ background:@sheet; color:@ink; border:1px solid @border;
-                border-radius:10px; padding:7px 0; }}
-            QMenu::item {{ padding:9px 30px 9px 36px; min-width:185px; background:transparent; }}
-            QMenu::item:selected {{ background:@hover; }}
-            QMenu::item:disabled {{ color:@faint; }}
-            QMenu::separator {{ height:1px; background:@border; margin:6px 0; }}
-            QMenu::icon {{ left:12px; }}
-        """ + MENU_FONT_STYLE)
 
-        def add(title, kind, callback, *, enabled=True):
-            action = menu.addAction(action_icon(kind, self.w.devicePixelRatioF()), title)
+        def add(title, kind, callback, *, enabled=True, danger=False):
+            action = menu.addAction(
+                action_icon(kind, self.w.devicePixelRatioF(), color=theme.token("danger") if danger else None),
+                title)
             action.setEnabled(enabled)
             action.triggered.connect(lambda _checked=False: callback(project))
             return action
 
-        add("取消置顶" if self.registry.is_pinned(project) else "置顶", "pin", self.toggle_pin)
-        add("编辑", "edit", self.edit)
+        add("打开文件夹", "folder", self.w._reveal_folder)
+        add("重命名", "edit", self.edit)
         menu.addSeparator()
-        section = menu.addMenu(action_icon("section", self.w.devicePixelRatioF()), "分区")
-        white_palette(section)
-        for name in ["", *self.registry.sections()]:
-            action = section.addAction(name or "未分区")
-            action.setCheckable(True)
-            action.setChecked(name == self.registry.section(project))
-            action.triggered.connect(lambda _checked=False, name=name: self.set_section(project, name))
-        section.addSeparator()
-        section.addAction("新建分区…").triggered.connect(lambda: self.new_section(project))
-        add("在资源管理器中打开", "folder", self.w._reveal_folder)
-        menu.addSeparator()
-        add("归档聊天", "archive", self.archive, enabled=not (self.w.busy and project == self.w.project))
-        archived = self.registry.archived_sessions(project)
-        if archived:
-            add(f"恢复归档聊天（{len(archived)}）", "archive", self.restore)
-        menu.addSeparator()
-        add("移除项目", "remove", self.remove, enabled=not (self.w.busy and project == self.w.project))
+        add("移除项目", "remove", self.remove,
+            enabled=not (self.w.busy and project == self.w.project), danger=True)
         self.w._project_menu = menu
         # 项目卡片也是"点击开合"的弹层触发器：收起后同样要把悬停灰底归位。
         trigger = getattr(self.w, "project_buttons", {}).get(project)
@@ -101,64 +99,42 @@ class ProjectActions:
             attach_popup_trigger_reset(menu, trigger)
         menu.popup(position)
 
-    def toggle_pin(self, project):
-        if project not in self.registry.paths:
-            return
-        self.registry.toggle_pin(project)
-        self.w._refresh_projects()
-
     def edit(self, project):
         if project not in self.registry.paths:
             return
-        name = self.w._ask_text("编辑项目", self.registry.display_name(project),
-                                f"项目显示名称\n文件夹：{project}", "保存")
-        if name is None:
+        # 改名、源文件夹、移除三件事现在在同一个弹窗里（参考稿 2026-11-02）：
+        # 旧版只问一个名字，却铺开一块 145px 高的多行文本框，弹窗高度是需要的两倍。
+        from .desktop_project_editor import ProjectEditorDialog, apply_folder_changes, source_folders
+        dialog = ProjectEditorDialog(
+            self.w, project,
+            initial_name=self.registry.display_name(project),
+            extra_folders=source_folders(project),
+            dpr=self.w.devicePixelRatioF())
+        if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        try:
-            self.registry.rename(project, name)
-        except ValueError as exc:
-            self.w._set_status(str(exc))
+        if dialog.removed:
+            self.remove(project)
             return
-        self.w._refresh_projects()
-        self.w._set_status("项目名称已保存", timeout_ms=2400)
-
-    def set_section(self, project, name):
-        if project not in self.registry.paths:
-            return
-        self.registry.set_section(project, name)
-        self.w._refresh_projects()
-
-    def new_section(self, project):
-        name = self.w._ask_text("新建项目分区", "", "分区名称", "创建")
-        if name:
-            self.set_section(project, name)
-
-    def archive(self, project):
-        if project not in self.registry.paths or (self.w.busy and project == self.w.project):
-            return
-        if project == self.w.project:
+        added, removed = dialog.folder_diff()
+        if added or removed:
+            apply_folder_changes(self.w, project, added, removed)
+        name = dialog.result_name()
+        if name and name != self.registry.display_name(project):
             try:
-                self.w.session_controller.save()
-            except OSError as exc:
-                self.w._set_status(f"无法归档聊天：{exc}")
+                self.registry.rename(project, name)
+            except ValueError as exc:
+                self.w._set_status(str(exc))
                 return
-        identities = [session.session_id for session, owner in self.w._iter_recent_sessions() if owner == project]
-        self.registry.archive_sessions(project, identities)
-        self.w._refresh_sessions()
-        self.w._set_status(f"已归档 {len(identities)} 个聊天，可在项目右键菜单恢复", timeout_ms=3500)
-
-    def restore(self, project):
-        self.registry.restore_archived_sessions(project)
-        self.w._refresh_sessions()
-        self.w._set_status("归档聊天已恢复", timeout_ms=2400)
+        self.w._refresh_projects()
+        self.w._set_status("项目设置已保存", timeout_ms=2400)
 
     def remove(self, project):
         if project not in self.registry.paths or (self.w.busy and project == self.w.project):
             return
         if project == self.w.project:
             try:
-                # 与 archive 同一守卫：当前对话落不了盘就不能移除，否则切换项目
-                # 的过程会把它丢掉。首页"无会话且无历史不写盘"的优化在 save() 内部。
+                # 当前对话落不了盘就不能移除，否则切换项目的过程会把它丢掉。
+                # 首页"无会话且无历史不写盘"的优化在 save() 内部。
                 self.w.session_controller.save()
             except OSError as exc:
                 self.w._set_status(f"无法移除项目：{exc}")

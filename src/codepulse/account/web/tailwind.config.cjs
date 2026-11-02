@@ -1,0 +1,13 @@
+// Match the user's codepulse (2).html Play CDN configuration.
+module.exports = {
+  content: ["./src/codepulse/account/web/*.{html,js}"],
+  darkMode: "class",
+  theme: {
+    extend: {
+      fontFamily: {
+        sans: ['"Inter"', '"Noto Sans SC"', "-apple-system", "BlinkMacSystemFont", "sans-serif"],
+        mono: ['"JetBrains Mono"', "monospace"],
+      },
+    },
+  },
+};
