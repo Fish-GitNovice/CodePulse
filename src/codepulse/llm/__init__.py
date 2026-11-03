@@ -107,6 +107,9 @@ class Message:
     turn_status: str = field(default="", compare=False)
     # Local failure details; never part of the assistant's generated prose.
     turn_error: str = field(default="", compare=False)
+    # Local acceptance/delivery record; never included in provider payloads.
+    completion_report: dict = field(default_factory=dict, compare=False)
+    steering_id: str = field(default='', compare=False)
 
 
 # ───────── 流式事件族 ─────────

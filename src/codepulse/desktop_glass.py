@@ -31,7 +31,7 @@ from . import __version__
 from . import desktop_panels
 from . import model_scope
 from .agent import MAX_ITERATIONS
-from .desktop_attachments import IMAGE_SUFFIXES, MAX_IMAGES, encode_image, image_pixmap, preview_image, read_image
+from .desktop_attachments import IMAGE_SUFFIXES, MAX_IMAGES, ImageAttachmentThumb, encode_image, image_pixmap, preview_image, read_image
 from .desktop_document_attachments import DocumentAttachments
 from .document_text import DOCUMENT_SUFFIXES
 from . import history as prompt_history
@@ -597,6 +597,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 项目本来就已经显示在侧栏「项目」区和顶栏 crumb 上；换 / 取消项目在侧栏也有
         # 入口（「＋ 打开项目文件夹」、项目菜单里的「取消项目选择」）。**别再自动加回来。**
         self.file_chip_buttons = []
+        self._popped_image_keys = set()   # 已播过生长动画的图片附件：重建芯片时不重播
         self.attachment_layout.addStretch()
         self.composer = LiquidPanel(radius=24, strength=.8)
         self.composer.setObjectName("composer")
@@ -1549,25 +1550,31 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self.attachment_layout.insertWidget(self.attachment_layout.count()-1, chip)
             self.file_chip_buttons.append(chip)
         for key, image in self._attached_images.items():
-            chip = LiquidPanel(radius=21, strength=.45)
+            # 参考样式：正方形缩略图 + 悬停时右上角浮出小叉号（见
+            # ImageAttachmentThumb），点叉号移除、点图片预览；芯片只比图片
+            # 大一圈，是个方圆角小方块，不再在图片旁边常驻「×」按钮。
+            chip = LiquidPanel(radius=16, strength=.45)
             chip.setProperty("lightIsland", False)
-            chip.setFixedHeight(42)
+            # 高度随缩略图生长（贴图动画期间从 0 长到 54），所以垂直 Fixed
+            # 策略 + 上限，而不是一步 setFixedHeight 撑满。
+            chip.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+            chip.setMaximumHeight(54)
             row = QHBoxLayout(chip)
-            row.setContentsMargins(4, 3, 3, 3)
-            thumbnail = QPushButton()
-            thumbnail.setFixedSize(44, 34)
-            thumbnail.setCursor(Qt.CursorShape.PointingHandCursor)
-            theme.style_widget(thumbnail, "border:none; border-radius:17px; background:rgba(255,255,255,50);")
+            row.setContentsMargins(3, 3, 3, 3)
+            row.setSpacing(0)
+            thumbnail = ImageAttachmentThumb(image_pixmap(image))
+            if key not in self._popped_image_keys:
+                # 新贴的图从 35% 平滑长到全尺寸；已在场的老图重建芯片时不重播。
+                self._popped_image_keys.add(key)
+                thumbnail.appear(on_frame=self._grow_layout_tick)
             thumbnail.clicked.connect(lambda _checked=False, image=image: preview_image(image, self))
-            thumbnail.setIcon(QIcon(image_pixmap(image)))
-            thumbnail.setIconSize(QSize(40, 30))
-            thumbnail.setToolTip(image.name + " · 点击预览")
+            thumbnail.remove_requested.connect(lambda _=None, key=key: self._remove_file(key))
+            theme.style_widget(thumbnail, "border:none; border-radius:9px; background:@field;")
+            thumbnail.setToolTip(image.name + " · 点击预览，悬停右上角 × 移除")
             row.addWidget(thumbnail)
-            remove = button("×", lambda _checked=False, key=key: self._remove_file(key), "attachmentRemove", 23)
-            remove.setToolTip("移除 " + image.name)
-            row.addWidget(remove)
             self.attachment_layout.insertWidget(self.attachment_layout.count()-1, chip)
             self.file_chip_buttons.append(chip)
+        self._popped_image_keys &= set(self._attached_images)   # 换草稿/编辑消息后清掉失效 key
         self.attachment_strip.setVisible(bool(self._attached_files or self._attached_images or pending_documents))
         self._style_attachment_surface()   # 芯片是重建的，浅色模板要重设
         self.compose_layout.invalidate()
@@ -1580,10 +1587,20 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._document_imports.cancel(path)
             self._attached_files.pop(path, None)
             self._attached_images.pop(path, None)
+            self._popped_image_keys.discard(path)   # 同一张图删了再贴回来：重新播生长动画
             self._refresh_attachments()
             if was_pending:
                 pending = len(self._document_imports.pending_paths())
                 self._set_status(f"正在读取 {pending} 个文档…" if pending else "")
+
+    def _grow_layout_tick(self):
+        """贴图生长动画的每帧回调：芯片长一截，输入卡跟着重排一截。
+
+        不逐帧重排的话 attachment_strip 停在贴图瞬间的高度，长出来的部分
+        会被父级裁掉（芯片永远停在半截高度）。
+        """
+        self.compose_layout.invalidate()
+        self._layout_stage()
 
     def _dismiss_add_menu(self):
         if self._add_menu is not None:
@@ -2407,8 +2424,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 size = " font-size: 12px;" if item.objectName() == "fileAttachmentName" else ""
                 theme.style_widget(item, "QLabel { color: @ink; border: none;" + size + " }")
             elif isinstance(item, QPushButton):
-                # 图片芯片的缩略图按钮。
-                theme.style_widget(item, "border:none; border-radius:17px; background:@field;")
+                # 图片芯片的缩略图按钮（自绘图片 + 悬停叉号，底色只当透明图片的衬底）。
+                theme.style_widget(item, "border:none; border-radius:9px; background:@field;")
 
     def apply_theme(self, name):
         """切换浅色 / 深色：改调色板 → 重算样式表 → 重塞亚克力着色 → 整窗重绘。
@@ -2723,6 +2740,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if category is not None:
             if self._settings_dialog is not None:
                 self._show_settings_category(category)
+                self._settings_dialog.showNormal()
+                self._settings_dialog.raise_()
+                self._settings_dialog.activateWindow()
                 return
             self._pending_settings_category = category
             QTimer.singleShot(0, self._open_settings_now)
@@ -2745,8 +2765,6 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _open_settings_now(self):
         if getattr(self, "_settings_dialog", None) is not None:
             return
-        from .desktop_automation import close_automation
-        close_automation(self)
         self._sync_appearance()
         settings_project = self.project
         try:
@@ -2821,8 +2839,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             if embedded:
                 self.main_stack.setCurrentWidget(self.chat_panel)
                 self.main_stack.removeWidget(dialog)
-                dialog.deleteLater()
                 QTimer.singleShot(0, self, self._layout_stage)
+            dialog.deleteLater()
             self._appearance_controller.finish(self)
 
         dialog.finished.connect(finished)
@@ -3809,7 +3827,17 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._input_changed()
             self._dispatch_command(prompt)
             return
-        if self.busy or (not prompt and not self._attached_files and not self._attached_images):
+        if self.busy:
+            if self._attached_files or self._attached_images:
+                self._set_status('运行中可按 Enter 补充文字；附件请在本轮结束后发送。')
+            elif prompt and self.session_runs.steer(prompt):
+                self.input.clear()
+                self._input_changed()
+                self._set_status('补充要求已排入当前任务，将在安全步骤边界处理。')
+            elif prompt:
+                self._set_status('当前任务正在准备或结束，输入已保留，请稍后发送。')
+            return
+        if not prompt and not self._attached_files and not self._attached_images:
             return
         draft = self.input.toPlainText()
         if not prompt:
@@ -4294,6 +4322,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         """侧栏「最近」区的折叠开关；状态记进设置，重开应用保持。"""
         self._settings.setValue("navigation/recentExpanded", bool(expanded))
         self.recent_reveal.set_expanded(expanded, max(0, self.recent_reveal.extent), animate=True)
+        # 「查看更多」行跟着「最近」区一起藏/现。
+        navigation = self.sidebar_navigation
+        if navigation is not None:
+            navigation.sync_recent_more_row()
 
     def _toggle_spaces_section(self, expanded):
         """侧栏「空间」树的折叠开关；状态记进设置，重开应用保持。"""

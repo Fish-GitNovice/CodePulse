@@ -16,7 +16,7 @@ import httpx
 from ..public_http import (AsyncPinnedTransport, PublicAddressError, http_url,
                            is_public_address, public_target_async)
 from .base import BaseTool, Result, schema
-from .search_quality import (excerpt_around, focus_from_query, focus_mention,
+from .search_quality import (excerpt_around, focus_from_query, focus_mention, is_date_focus,
                              rewrite_queries, select_relevant)
 
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -364,6 +364,9 @@ class WebSearch(BaseTool):
         focus = focus_from_query(query, args.get('focus', ''))
         if len(focus) > 80 or (focus and focus.casefold() not in query.casefold()):
             return Result('focus须为query中原样出现的核心名称，最长80字。', True, 'invalid_arguments')
+        if focus and is_date_focus(focus):
+            return Result('日期是时间约束，不能作为focus核心名称。请将日期保留在query中，省略focus或填写真实对象名称。',
+                          True, 'invalid_arguments')
         intent = args.get('intent', 'general').strip()
         if intent not in {'general', 'person'} or (intent == 'person' and not focus):
             return Result('intent只支持general或person；人物检索须提供focus核心名称。', True, 'invalid_arguments')
@@ -515,7 +518,9 @@ class WebSearch(BaseTool):
         return Result(json.dumps({'status': 'insufficient_evidence', 'query': query, 'focus': focus,
                                   'results': [], 'sources': [], 'attempts': attempts,
                                   'message': '已完成有限检索，但未获得满足核心名称与内容相关性要求的资料。',
-                                  'next_action': '不能据此断言存在多个同名对象。至少再换两组不同关键词或来源继续核对；仍无证据时说明检索限制，不要反问用户已经给出的名字。'},
+                                  'next_action': '本次检索不足以确认事实，也不能证明事件没有发生或不存在相关报道。'
+                                  '至少再换两组不同关键词或来源继续核对；新闻可切换中英文并核对事件日期与报道日期。'
+                                  '仍无证据时说明具体检索限制，不要反问用户已经提供的信息，也不能推断存在多个同名对象。'},
                                  ensure_ascii=False), True, code)
 
 

@@ -8,6 +8,7 @@ import threading
 
 from PySide6.QtCore import QObject, QRunnable, Signal
 from PySide6.QtGui import QImageReader
+from shiboken6 import isValid
 from .document_text import DOCUMENT_SUFFIXES, read_document
 
 TEXT_LIMIT = 2_000_000
@@ -35,7 +36,14 @@ class WorkspaceJob(QRunnable):
             result, error = (None if self.cancelled.is_set() else self.function(self.cancelled)), ""
         except Exception as exc:
             result, error = None, str(exc)
-        self.signals.completed.emit((self.kind, self.ticket, result, error))
+        # A window/application can destroy the signal QObject while this
+        # worker finishes. Preserve normal/cancelled completion for live owners.
+        if isValid(self.signals):
+            try:
+                self.signals.completed.emit((self.kind, self.ticket, result, error))
+            except RuntimeError:
+                if isValid(self.signals):
+                    raise
 
 
 def file_stamp(path):

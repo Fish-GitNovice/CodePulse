@@ -1191,6 +1191,13 @@ class CodePulseApp(SessionHost, App):
             return
         # fork 型 Skill 执行期间（compacting 占位）同样拒绝新提交。
         if (self.stream_task is not None or self.compacting) and not text.startswith("/"):
+            agent = getattr(self, '_active_agent', None)
+            steer = getattr(agent, 'steer', None)
+            if not self.compacting and callable(steer) and steer(text):
+                self.query_one('#input', InputArea).clear()
+                self.show_notice('补充要求已排入当前任务，将在安全步骤边界处理。')
+            else:
+                self.show_notice('当前任务正在准备或结束，输入已保留，请稍后发送。')
             return
         input_area = self.query_one("#input", InputArea)
         if not text.startswith("/"):
@@ -1874,6 +1881,11 @@ class CodePulseApp(SessionHost, App):
             elif m.role == "assistant":
                 if m.content:
                     blocks.append(assistant_block(m.content))
+                if m.completion_report:
+                    from ..verification import completion_notice
+                    notice = completion_notice(m.completion_report)
+                    if notice:
+                        blocks.append(assistant_block(notice))
                 for tool_use in m.tool_uses:
                     if tool_use.tool_use_id not in hidden_tools:
                         outcome = outcomes[tool_use.tool_use_id]

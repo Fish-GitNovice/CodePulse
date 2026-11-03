@@ -125,8 +125,20 @@ class VerifyTask(BaseTool):
                 else:
                     if caller is None or not check.get('tool_id') or not check.get('contains'):
                         raise ValueError('需要已执行的 tool_id 和要核对的具体结果 contains')
-                    passed = not record.is_error and (not check.get('contains') or check['contains'] in record.content)
-                    evidence = {'tool_id': check['tool_id'], 'is_error': record.is_error}
+                    content = record.content
+                    try:
+                        payload = json.loads(content)
+                    except (ValueError, TypeError):
+                        payload = None
+                    command_output = isinstance(payload, dict) and 'exit_code' in payload and 'stdout' in payload
+                    if command_output:
+                        # Exit code, duration and other transport fields only
+                        # show execution status; acceptance needs actual output.
+                        content = '\n'.join(value for key in ('stdout', 'stderr')
+                                            if isinstance(value := payload.get(key), str))
+                    passed = not record.is_error and check['contains'] in content
+                    evidence = {'tool_id': check['tool_id'], 'is_error': record.is_error,
+                                'scope': 'command_output' if command_output else 'recorded_result'}
                 if record is not None:
                     evidence['tool_id'] = check['tool_id']
                 raw = json.dumps(evidence, ensure_ascii=False)
@@ -135,9 +147,9 @@ class VerifyTask(BaseTool):
                     evidence = {'path': evidence.get('path'), 'status': evidence.get('status'), 'tool_id': evidence.get('tool_id'),
                                 'details_truncated': True, 'sha256': hashlib.sha256(raw.encode()).hexdigest(),
                                 'preview': raw[:4000]}
-                reports.append({'kind': kind, 'passed': bool(passed), 'evidence': evidence})
+                reports.append({'kind': kind, 'passed': bool(passed), 'evidence': evidence, 'condition': dict(check)})
             except (ValueError, OSError, PermissionError, KeyError, IndexError, TypeError) as exc:
-                reports.append({'kind': kind, 'passed': False, 'error': str(exc)[:500]})
+                reports.append({'kind': kind, 'passed': False, 'error': str(exc)[:500], 'condition': dict(check)})
         passed = all(report['passed'] for report in reports)
         report = {'status': 'passed' if passed else 'failed', 'checks': reports,
                   'not_checked': ['仅验证上述明确条件，不代表所有业务要求或整份内容均正确']}

@@ -43,9 +43,7 @@ def build_settings(builder):
     current = w.preferences
     root = SettingsPage(w.main_panel)
     root.setWindowTitle("CodePulse · 偏好设置")
-    outer = QVBoxLayout(root)
-    outer.setContentsMargins(0, 0, 0, 0)
-    outer.setSpacing(0)
+    outer = root.window_layout
 
     def note(text, size=12, muted=True):
         label = QLabel(text)
@@ -172,13 +170,23 @@ def build_settings(builder):
         frame.setObjectName("preferenceSection")
         index = parent.parentWidget().property("settingsCategory")
         frame.setProperty("settingsCategory", index)
+        framed = index in (category_index["general"], category_index["tools"])
+        frame.setProperty("settingsSectionCard", framed)
         layout = QVBoxLayout(frame)
-        layout.setContentsMargins(0, 12, 0, 0)
+        if framed:
+            layout.setContentsMargins(16, 16, 16, 12)
+        else:
+            layout.setContentsMargins(0, 12, 0, 0)
         layout.setSpacing(2)
         heading = QLabel(title)
-        heading.setFont(ui_font(14, 400))
+        heading.setFont(ui_font(14, 500 if framed else 400))
+        if framed:
+            heading.setProperty("settingsSectionHeading", True)
+            heading.setProperty("settingsWeight", 500)
         heading.setProperty("preserveTypography", True)
         layout.addWidget(heading)
+        if framed:
+            layout.addSpacing(8)
         parent.addWidget(frame)
         sections.append((index, title, frame))
         return layout
@@ -232,11 +240,12 @@ def build_settings(builder):
     def enable_tool(name):
         if tool_states.get(name):
             return
-        if name in tool_boxes:
-            tool_boxes[name].setChecked(True)
+        if builtin_tools is not None:
+            builtin_tools.apply({name: True})
         else:
             tool_states[name] = True
-            commit()
+            if commit() is False:
+                tool_states[name] = False
 
     def models_saved():
         result = commit()

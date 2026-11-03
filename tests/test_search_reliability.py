@@ -11,6 +11,46 @@ from codepulse.tool.search_quality import focus_from_query, rewrite_queries, sel
 from codepulse.permission import PermissionEngine
 
 
+@pytest.mark.parametrize('date', ['November 1', 'November 1, 2026', '1 November 2026',
+                                  '2026-11-01', '2026年11月1日', '11月1日'])
+def test_quoted_dates_are_constraints_not_entity_names(date):
+    query = f'"{date}" plane crash United States deaths'
+    assert focus_from_query(query) == ''
+    assert terms(query) == ['plane', 'crash', 'united', 'states', 'deaths']
+    assert rewrite_queries(query, focus_from_query(query)) == []
+
+
+def test_date_quote_does_not_hide_a_real_quoted_entity():
+    assert focus_from_query('"November 1" "Boeing" crash') == 'Boeing'
+    assert focus_from_query('2026 2026 plane crash') == ''
+
+
+def test_replayed_news_query_does_not_accept_calendar_pages(monkeypatch, tmp_path):
+    calls = []
+
+    async def search(provider, query, key):
+        calls.append(query)
+        return [item('November 1 Holidays and Observances', 'Birthdays, Deaths, Events'),
+                item('On This Day November 1', 'Historical events and famous deaths')]
+
+    monkeypatch.setattr(web, '_search_provider', search)
+    result = execute(tmp_path, query='"November 1" 2026 plane crash United States deaths')
+    data = json.loads(result.content)
+    assert result.is_error and data['status'] == 'insufficient_evidence'
+    assert data['focus'] == '' and not data['results'] and not data['sources']
+    assert len(calls) == 2 and all('plane crash' in query for query in calls)
+    assert '不能证明事件没有发生' in data['next_action']
+
+
+def test_explicit_date_focus_returns_actionable_validation_error(monkeypatch, tmp_path):
+    async def unexpected(*args):
+        raise AssertionError('date-only entity search must not reach provider')
+
+    monkeypatch.setattr(web, '_search_provider', unexpected)
+    result = execute(tmp_path, query='"November 1" plane crash', focus='November 1')
+    assert result.code == 'invalid_arguments' and '日期是时间约束' in result.content
+
+
 def item(title, snippet='', url='https://example.com/profile'):
     return {'title':title,'snippet':snippet,'url':url,'published_at':''}
 

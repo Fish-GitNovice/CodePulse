@@ -8,7 +8,6 @@ from PySide6.QtWidgets import QPushButton, QVBoxLayout, QWidget
 from . import desktop_theme as theme
 from .desktop_settings_widgets import SettingsSwitch
 from .desktop_tools import BUILTIN_TOOLS, tool_label
-from .preferences import Preferences
 
 
 TOOL_DESCRIPTIONS = {
@@ -51,7 +50,7 @@ CAPABILITIES = (
 
 
 def tools_search_text():
-    return '工具 扩展能力 高级设置 内置工具 恢复默认 ' + ' '.join(
+    return '工具 扩展能力 高级设置 内置工具 ' + ' '.join(
         f'{name} {TOOL_TITLES.get(name, tool_label(name))} {TOOL_DESCRIPTIONS.get(name, "")}'
         for name in BUILTIN_TOOLS) + ' ' + ' '.join(
             f'{title} {description}' for _, title, description, _ in CAPABILITIES)
@@ -139,11 +138,6 @@ class BuiltinToolsSection:
                 self.boxes[name] = toggle
                 self.advanced_rows.append(row)
                 toggle.toggled.connect(lambda checked, name=name: self.apply({name: checked}))
-        reset_group = self.section(layout, '默认设置')
-        self.reset = self._button('恢复默认', 'settingsToolsReset')
-        self.option(reset_group, '恢复内置工具默认设置', self.reset, '按推荐配置重新设置内置工具')
-        self.reset.clicked.connect(lambda: self.apply(
-            {name: name in Preferences.enabled_tools for name in self.states}))
         group.addWidget(self.body)
         self.body.hide()
         self.toggle.clicked.connect(self._toggle_advanced)
@@ -189,8 +183,6 @@ class BuiltinToolsSection:
             box.setToolTip('部分启用，点击启用整组' if state == Qt.CheckState.PartiallyChecked else
                            '至少保留一项工具' if not box.isEnabled() else '即时生效，用于后续请求')
         self.summary.setText(f'{count} / {len(self.states)} 项工具已启用')
-        defaults = {name: name in Preferences.enabled_tools for name in self.states}
-        self.reset.setEnabled(self.states != defaults)
 
     def _toggle_advanced(self, checked):
         self._expanded = checked
@@ -199,7 +191,7 @@ class BuiltinToolsSection:
     def filter_search(self, query, *, category_match=False):
         self._search_expanded = bool(query and not category_match and (
             any(query in row.search_text for row in self.advanced_rows)
-            or query in '高级设置 内置工具 恢复默认 默认设置'))
+            or query in '高级设置 内置工具'))
         self._sync_expansion()
 
     def _sync_expansion(self):

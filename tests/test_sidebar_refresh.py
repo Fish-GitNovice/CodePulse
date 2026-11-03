@@ -8,7 +8,7 @@ import pytest
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QColor, QEnterEvent, QImage, QMouseEvent, QPainter, QWheelEvent
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication, QListWidget, QListWidgetItem, QStyle, QStyleOptionSlider, QStyleOptionViewItem, QWidget
+from PySide6.QtWidgets import QApplication, QListWidget, QListWidgetItem, QPushButton, QStyle, QStyleOptionSlider, QStyleOptionViewItem, QWidget
 
 from codepulse import desktop_glass
 from codepulse import desktop_theme as theme
@@ -575,6 +575,14 @@ def test_wide_row_hover_uses_the_same_neutral_grey_as_selection(qapp):
 def client(qapp, monkeypatch, tmp_path):
     monkeypatch.setattr(desktop_glass, "load", lambda _: SimpleNamespace(
         providers=[SimpleNamespace(name="local", model="test-model")]))
+    # 「查看更多」的展开态持久化在共享的 QSettings 里；每个用例回到默认折叠，
+    # 否则上一个点过「查看更多」的用例会把展开态漏给后面的。
+    from codepulse.desktop_settings import open_desktop_settings
+    from PySide6.QtCore import QSettings as _QSettings
+    persisted = open_desktop_settings(settings_factory=_QSettings)
+    persisted.setValue("navigation/recentShowAll", False)
+    persisted.setValue("navigation/spacesShowAll", False)
+    persisted.sync()
     # 预置档案要写进桌面端的作用域（`sessions/desktop/`）：会话记录按客户端分域后，
     # 按默认（终端）作用域写下的会话，桌面端列表里不会出现。
     session_store.set_client(session_store.CLIENT_DESKTOP)
@@ -916,8 +924,17 @@ def test_recent_keeps_all_sessions_and_can_open_older_than_a_hundred(client, qap
     QTest.qWait(HeightDisclosure.DURATION + 40)
     qapp.processEvents()
     recent = client.recent_box
-    assert recent.count() == len(entries)
+    # 默认折叠：只列前 RECENT_VISIBLE 条，余下的收进「查看更多 (N)」。
+    assert recent.count() == navigation.SidebarNavigation.RECENT_VISIBLE
+    more = client.recent_more
+    assert more.isVisible()
+    assert more.text() == f'查看更多 ({len(entries) - navigation.SidebarNavigation.RECENT_VISIBLE})'
     assert client.recent_heading.text() == f'最近 ({len(entries)})'
+    # 点「查看更多」展开全部：老会话仍全部可达、可打开、可置顶。
+    QTest.mouseClick(more, Qt.MouseButton.LeftButton)
+    qapp.processEvents()
+    assert recent.count() == len(entries)
+    assert more.text() == '收起'
     assert {(client._session_project(recent.item(row)), recent.item(row).data(Qt.ItemDataRole.UserRole))
             for row in range(recent.count())} == {(project, session.session_id) for session, project in entries}
 
@@ -940,11 +957,22 @@ def test_recent_keeps_all_sessions_and_can_open_older_than_a_hundred(client, qap
     assert recent.item(0).data(Qt.ItemDataRole.UserRole) == oldest.session_id
     assert recent.item(0).data(navigation.PINNED_ROLE)
 
+    # 「收起」折回：回到截断显示，最近一条仍在列表顶端。
+    QTest.mouseClick(more, Qt.MouseButton.LeftButton)
+    qapp.processEvents()
+    assert recent.count() == navigation.SidebarNavigation.RECENT_VISIBLE
+    assert more.text().startswith('查看更多')
+
 
 @pytest.mark.parametrize('appearance', ['light', 'dark'])
 @pytest.mark.parametrize('height', [720, 900])
-def test_sidebar_scroll_content_ends_at_account_divider(client, qapp, appearance, height):
-    """文字应在线处裁切，不能在线上方另留一段看不见的滚动边界。"""
+def test_sidebar_scroll_stops_above_account_footer(client, qapp, appearance, height):
+    """视口与滚动条止于账号栏上缘，不再伸到底部栏的背后。
+
+    参考界面里滚动条的把手到栏顶就停了，列表内容也不会从栏背后穿过；
+    分层感由栏面抬高一档的色阶独自承担（2026-11-03 用户定稿）。滚动时
+    栏与胶囊纹丝不动。
+    """
     client.apply_theme(appearance)
     client.resize(1200, height)
     client.projects_heading.setChecked(True)
@@ -952,17 +980,115 @@ def test_sidebar_scroll_content_ends_at_account_divider(client, qapp, appearance
     QTest.qWait(HeightDisclosure.DURATION + 40)
     sidebar = client.navigation_sidebar
     viewport = client.navigation_scroll.viewport()
-    divider = sidebar.findChild(QWidget, 'accountFooterDivider')
-    assert divider is not None
-    divider_y = divider.mapTo(sidebar, QPoint()).y()
+    footer = sidebar.account_footer
+    assert footer is not None
+    footer_top = footer.mapTo(sidebar, QPoint()).y()
+    assert footer_top + footer.height() == sidebar.height()
     bar = client.navigation_scroll.verticalScrollBar()
     assert bar.maximum() > 0
     for position in (0, 17, bar.maximum()):
         bar.setValue(position)
         qapp.processEvents()
-        assert viewport.mapTo(sidebar, QPoint(0, viewport.height())).y() == divider_y
-        assert bar.mapTo(sidebar, QPoint(0, bar.height())).y() == divider_y
-        assert client.sidebar_navigation.account_chip.mapTo(sidebar, QPoint()).y() > divider_y
+        # 视口和滚动条都停在栏的上缘：行与把手不再钻到栏的背后。
+        assert viewport.mapTo(sidebar, QPoint(0, viewport.height())).y() == footer_top
+        assert bar.mapTo(sidebar, QPoint(0, bar.height())).y() == footer_top
+        assert footer.mapTo(sidebar, QPoint()).y() == footer_top
+        # 胶囊上下使用相同留白，不额外预留一条阴影带。
+        chip = client.sidebar_navigation.account_chip
+        chip_y = chip.mapTo(sidebar, QPoint()).y()
+        assert chip_y - footer_top == sidebar.height() - chip_y - chip.height()
+
+
+@pytest.mark.parametrize('active_default', [True, False])
+def test_overflow_spaces_keep_one_default_workspace_and_the_active_user_space(client, qapp, active_default):
+    from codepulse.desktop_aether import ProjectRow
+
+    general = _seed_default_workspace(client)
+    for index in range(13):
+        project = client.project.parent / f'overflow-space-{index}'
+        project.mkdir(exist_ok=True)
+        client.project_registry.add(project)
+    registered = client.project_registry.ordered_projects()
+    assert len(registered) == 14 and general not in registered
+    if not active_default:
+        client._set_project(registered[-1], opened=True)
+    client._refresh_sessions()
+    client.projects_heading.setChecked(True)
+
+    def settled_rows(expanded):
+        QTest.qWait(HeightDisclosure.DURATION + 80)
+        qapp.processEvents()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        rows = [client.project_tree_layout.itemAt(index).widget()
+                for index in range(client.project_tree_layout.count())]
+        rows = [row for row in rows if isinstance(row, ProjectRow)]
+        defaults = [row for row in rows if row.toolTip() == str(general)]
+        assert len(defaults) == 1
+        assert rows[0] is defaults[0] and defaults[0]._icon_name() == 'project'
+        assert defaults[0].count == 11
+        paths = [row.toolTip() for row in rows[1:]]
+        assert len(paths) == (14 if expanded else 5)
+        assert len(set(paths)) == len(paths) and set(paths) <= {str(path) for path in registered}
+        if not active_default:
+            assert str(client.project) in paths
+        assert client.projects_heading.text() == '空间 (14)'
+        more = client.navigation_sidebar.findChild(QPushButton, 'spacesMoreRow')
+        assert more.text() == ('收起' if expanded else '查看更多 (9)')
+        return more
+
+    more = settled_rows(False)
+    QTest.mouseClick(more, Qt.MouseButton.LeftButton)
+    more = settled_rows(True)
+    QTest.mouseClick(more, Qt.MouseButton.LeftButton)
+    settled_rows(False)
+
+
+def test_spaces_collapse_into_view_more_after_five(client, qapp, monkeypatch):
+    """空间超过 5 个时折进「查看更多 (N)」；当前空间排在折断线外也保持可见。
+
+    参考界面把超量的空间收成一行「查看更多」，标题计数仍是总数；展开后
+    变「收起」，再点折回。用户正在用的空间不能被折掉——高亮和它下面的
+    会话子列表都要留在屏上。
+    """
+    client.resize(1200, 900)
+    client.projects_heading.setChecked(True)
+    QTest.qWait(HeightDisclosure.DURATION + 40)
+    counter = iter(range(100))
+    root = client.project.parent
+
+    def fake_dialog(*args, **kwargs):
+        path = root / f"extra-{next(counter)}"
+        path.mkdir(exist_ok=True)
+        return str(path)
+
+    monkeypatch.setattr(desktop_glass.QFileDialog, "getExistingDirectory", fake_dialog)
+    for _ in range(5):
+        client.change_project()
+    qapp.processEvents()
+    nav = client.sidebar_navigation
+    assert len(client.project_registry.ordered_projects()) == 6
+    more = client.navigation_sidebar.findChild(QPushButton, 'spacesMoreRow')
+    assert more is not None and more.isVisible()
+    assert more.text() == "查看更多 (1)"
+    assert client.project in client.project_buttons
+    assert len(client.project_buttons) == nav.SPACES_VISIBLE
+    assert client.projects_heading.text() == "空间 (6)"
+    # 展开：全部空间列出，行变「收起」。（树重建会整行换新，旧行走
+    # deleteLater——先冲刷延迟删除，findChild 才不会摸到还没销毁的旧行。）
+    QTest.mouseClick(more, Qt.MouseButton.LeftButton)
+    qapp.processEvents()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert len(client.project_buttons) == 6
+    more = client.navigation_sidebar.findChild(QPushButton, 'spacesMoreRow')
+    assert more.text() == "收起"
+    # 收起：回到折叠，当前空间仍在。
+    QTest.mouseClick(more, Qt.MouseButton.LeftButton)
+    qapp.processEvents()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    more = client.navigation_sidebar.findChild(QPushButton, 'spacesMoreRow')
+    assert len(client.project_buttons) == nav.SPACES_VISIBLE
+    assert more.text().startswith("查看更多")
+    assert client.project in client.project_buttons
 
 
 def test_spaces_and_recent_share_edge_scrollbar_and_fixed_footer(client, qapp):
@@ -1061,6 +1187,8 @@ def test_sidebar_edge_stays_flat_beside_opaque_scroll_gutter(client, qapp, mode)
     参考稿（2026-11-01）里侧栏是 `#f2f2f2` 直接接到白色画布，没有 1px 描边；
     用户原话是「左侧面板的线条太明显了」。这条测试守住两件事：边缘不再出现
     `sidebar_border`，以及那块不透明的滚动条留白没有把边缘涂成别的颜色。
+    底部悬浮账号栏（含投影带）是浮在列表上的另一层纸，压过右缘下段属于
+    预期，所以纯底色只检查栏顶以上的边缘。
     """
     original = theme.current()
     try:
@@ -1080,7 +1208,9 @@ def test_sidebar_edge_stays_flat_beside_opaque_scroll_gutter(client, qapp, mode)
             edge = image.width() - 1
             surface = theme.token_color('sidebar')
             divider = theme.token_color('sidebar_border')
-            off = [y for y in range(1, image.height() - 1)
+            ratio = image.height() / sidebar.height()
+            footer_top = round(sidebar.account_footer.mapTo(sidebar, QPoint()).y() * ratio)
+            off = [y for y in range(1, footer_top - 1)
                    if image.pixelColor(edge, y) != surface]
             assert not off, f'{mode}: 侧栏右缘不是纯底色，物理行 {off[:8]}'
             assert surface != divider
@@ -1093,6 +1223,12 @@ def test_recent_heading_follows_space_contents_when_groups_toggle(client, qapp):
     client.projects_heading.setChecked(True)
     client.recent_heading.setChecked(False)
     nav = client.sidebar_navigation
+    # 这条测试量的是「最近」区随空间树展开/收起的位移：先把查看更多展开，
+    # 让 recent 行数与档案总数一致（否则折叠行数会跟着位移量一起变）。
+    if not nav.recent_show_all:
+        nav.recent_show_all = True
+        client.recent_box.recent_signature = None
+        client._refresh_sessions()
     for project in tuple(nav.expanded):
         if project in client.project_buttons:
             client.project_buttons[project].click()
@@ -1123,6 +1259,12 @@ def test_expanding_recent_keeps_project_tree_and_heading_in_place(client, qapp, 
     client.resize(1200, height)
     client.projects_heading.setChecked(True)
     client.recent_heading.setChecked(False)
+    # 断言里比对 recent 行数与档案总数：先展开「查看更多」，让两者一致。
+    nav = client.sidebar_navigation
+    if not nav.recent_show_all:
+        nav.recent_show_all = True
+        client.recent_box.recent_signature = None
+        client._refresh_sessions()
     for _ in range(5):
         qapp.processEvents()
     tree = client.project_tree_scroll
@@ -1144,7 +1286,7 @@ def test_expanding_recent_keeps_project_tree_and_heading_in_place(client, qapp, 
         assert recent.isVisible() and recent.count() == len(client._iter_recent_sessions())
         assert settings.geometry() == settings_geometry
         margins = settings.parentWidget().layout().contentsMargins()
-        # The footer fills its own container, inside the reserved divider.
+        # The chip fills its row container inside the floating account footer.
         assert settings.width() == settings.parentWidget().width() - margins.left() - margins.right()
         assert recent.height() == recent.maximumHeight()
         assert recent.verticalScrollBar().maximum() == 0

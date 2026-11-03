@@ -48,7 +48,7 @@ from . import desktop_theme as theme
 from . import desktop_typography as typography
 from .desktop_typography import text_font
 from .desktop_popup import style_combo_popup
-from .glass.surface import window_corner_radius, window_surface_path
+from .desktop_settings_window import FloatingSettingsWindow
 from .desktop_wallpaper import WallpaperCanvas, compose_background
 from .llm.validator import resolve_context_window
 from .preferences import (
@@ -406,24 +406,8 @@ class WallpaperEditor:
         return self.canvas.zoom, self.canvas.focus_x, self.canvas.focus_y
 
 
-class SettingsPage(QDialog):
-    """An embedded page retaining the existing accept/reject settings contract."""
-
-    def __init__(self, parent):
-        super().__init__(parent, Qt.WindowType.Widget)
-        self.setWindowFlags(Qt.WindowType.Widget)
-        self._acrylic = False
-        self.setObjectName("settingsPage")
-        from .desktop_settings_style import finish_surface
-        finish_surface(self, sheet=True)
-
-    def paintEvent(self, event):
-        from .desktop_settings_style import palette
-        # 设置页铺满阅读区，底边就是窗口底边：按矩形填充会把窗口下方两个
-        # 圆角盖成直角（和侧栏、文件面板同一类问题）。
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(self)))
-            painter.fillPath(window_surface_path(self), QColor(palette()["shell"]))
+class SettingsPage(FloatingSettingsWindow):
+    """Floating shell retaining the existing accept/reject settings contract."""
 
     def accept(self):
         self.done(QDialog.DialogCode.Accepted)

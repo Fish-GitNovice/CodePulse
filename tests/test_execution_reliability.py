@@ -150,6 +150,9 @@ def test_continuation_reuses_completed_mutation_and_rejects_old_record_after_han
     journal.complete(old, call, Result('saved'))
     journal.checkpoint(old, conv.messages(), status='interrupted')
     provider = Provider([[ToolCallComplete('new-id', 'write', call.arguments), StreamEnd(stop_reason='tool_calls')],
+                         [ToolCallComplete('accept', 'verify_task', {'checks': [
+                             {'kind': 'file_contains', 'path': 'a.txt', 'contains': 'data'}]}),
+                          StreamEnd(stop_reason='tool_calls')],
                          [TextDelta('完成'), StreamEnd()]])
     agent = make_agent(tmp_path, provider)
     agent.execution_journal, agent.resume_execution_id = journal, old
@@ -242,7 +245,8 @@ def test_automatic_memory_uses_owned_provider_and_correct_project_snapshot(tmp_p
     config = ProviderConfig('offline', 'openai', 'unused', 'main', summary_model='cheap')
     manager = MemoryManager(tmp_path / 'project-a', user_dir=tmp_path / 'memory-user')
     actions = [{'action': 'create', 'type': 'project', 'title': '响应语言', 'slug': 'language',
-                'description': '使用中文', 'content': '本项目用户希望以后用中文回复。'}]
+                'description': '使用中文', 'content': '本项目用户希望以后用中文回复。',
+                'evidence': '本项目以后用中文回复'}]
     provider = Provider([[TextDelta(json.dumps(actions, ensure_ascii=False)), StreamEnd()]])
     configs = []
     def factory(cfg):
@@ -378,6 +382,9 @@ def test_continue_tool_runs_original_context_with_intersection_of_grants(tmp_pat
                                          'origin': 'fork', 'max_iterations': 2})
     journal.checkpoint(old, conv.messages(), status='interrupted')
     provider = Provider([[ToolCallComplete('write', 'write', {'path': 'result.txt', 'content': '42'}), StreamEnd(stop_reason='tool_calls')],
+                         [ToolCallComplete('accept', 'verify_task', {'checks': [
+                             {'kind': 'file_contains', 'path': 'result.txt', 'contains': '42'}]}),
+                          StreamEnd(stop_reason='tool_calls')],
                          [TextDelta('已保存 42'), StreamEnd()]])
     parent = make_agent(tmp_path, provider)
     parent.execution_journal = journal
@@ -740,7 +747,7 @@ def test_delivery_preserves_unchecked_generation_steps():
                     read_only=False)
     assessment = tracker.assessment()
     assert assessment['status'] == 'partial'
-    assert [operation['tool_id'] for operation in assessment['unverified_operations']] == ['r']
+    assert [operation['tool_id'] for operation in assessment['unverified_operations']] == ['w', 'r']
 
 
 def test_editing_after_delivery_is_still_unverified():
@@ -780,7 +787,8 @@ def test_desktop_turn_wires_automatic_memory_without_reusing_chat_provider(tmp_p
     chat = Provider([[TextDelta('记住了'), StreamEnd()]])
     review = Provider([[TextDelta('{"suffix":""}'), StreamEnd()]])
     memory = Provider([[TextDelta(json.dumps([{'action': 'create', 'type': 'project', 'title': '语言',
-                    'slug': 'language', 'description': '使用中文', 'content': '以后用中文回复'}], ensure_ascii=False)), StreamEnd()]])
+                    'slug': 'language', 'description': '使用中文', 'content': '以后用中文回复',
+                    'evidence': '本项目以后用中文回复'}], ensure_ascii=False)), StreamEnd()]])
     monkeypatch.setattr(desktop_loop, 'new_provider', lambda cfg: review if cfg.max_output_tokens == 1024 else chat)
     monkeypatch.setattr('codepulse.llm.new_provider', lambda _: memory)
     app = QApplication.instance() or QApplication([])

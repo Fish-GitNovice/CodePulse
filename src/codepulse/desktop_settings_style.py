@@ -11,8 +11,14 @@ from .desktop_typography import LIGHT_MUTED
 ROOT_PROPERTY = "_codepulseSettingsRoot"
 # Settings and model forms share the workbench semantic palettes.
 def _settings_palette(t):
-    roles = {"page":"canvas", "shell":"canvas", "nav":"canvas", "panel":"canvas",
-             "panel_end":"canvas", "field":"canvas", "border":"border", "soft":"hairline",
+    # 表面统一起点用 `sheet` 而不是 `canvas`：浅色两档同为 #ffffff（观感不变），
+    # 深色从 #141414 抬到 #2c2c2e——设置浮窗与主窗顶栏、账号栏、各弹层同一张
+    # 纸面。用户 2026-11-03 报「顶部弄成黑的」：canvas 是全应用最深的底色，
+    # 浮窗压在被遮罩压暗的主窗口（≈#0b0b0b）上只差一线，整窗读作一块黑；
+    # 抬到 sheet 后与遮罩拉开两档，内部 hover/selected/field 比页面深一档的
+    # 相对关系与浅色档同构，不受影响。
+    roles = {"page":"sheet", "shell":"sheet", "nav":"sheet", "panel":"sheet",
+             "panel_end":"sheet", "field":"sheet", "border":"border", "soft":"hairline",
              "text":"ink", "muted":"muted", "sub":"ink_soft", "accent":"accent",
              "accent_end":"accent_strong", "focus":"focus", "selected":"selected", "hover":"hover",
              "primary_ink":"accent_ink", "checked":"checked", "checked_ink":"checked_ink",
@@ -21,7 +27,7 @@ def _settings_palette(t):
              "disabled":"faint", "mono":"muted", "danger":"danger", "danger_bg":"danger_soft",
              "line":"line", "line_strong":"line_strong", "live":"live",
              "danger_ink":"danger_ink", "wash":"wash",
-             "card":"canvas"}
+             "card":"sheet"}
     return {role:t[token] for role, token in roles.items()}
 
 LIGHT_PALETTE = _settings_palette(theme.DESIGN_TOKENS[theme.LIGHT])
@@ -49,13 +55,9 @@ def stylesheet(p):
         font-family: __FONT_STACK_CSS__;
         font-size: 14px; font-weight: 400;
     }
-    /* 底色由 SettingsPage.paintEvent 沿窗口外形填充：设置页铺满阅读区，
-       底边就是窗口底边，样式表的矩形底色会把下方两个圆角盖成直角。 */
+    /* 浮窗由 GlassDialog 统一绘制圆角底色和细边框，内部页面沿用原布局。 */
+    QFrame#settingsTitleBar { background:transparent; border:none; }
     QFrame#settingsShell { background: transparent; border: none; border-radius: 0; }
-    QWidget#settingsNavigation {
-        background: @nav; border-right: 1px solid @border;
-        border-top-left-radius: 10px; border-bottom-left-radius: 10px;
-    }
     QFrame#settingsWorkspaceHeader { background: transparent; border-bottom: 1px solid @soft; }
     QFrame#settingsFormGroup {
         background: transparent; border: none;
@@ -275,10 +277,11 @@ def stylesheet(p):
     QPushButton:focus { background: @hover; }
     QPushButton:disabled { color: @disabled; border-color: @soft; background: @soft; }
     QPushButton#settingsClose {
-        background: @field; border: 1px solid @border; padding: 0;
+        background: transparent; border: none; border-radius:7px; padding: 0;
         font-size:20px; color: @muted;
     }
     QPushButton#settingsClose:hover { background: @hover; color: @text; }
+    QPushButton#settingsClose:pressed { background: @selected; }
     QPushButton#settingsReset {
         background: transparent; border: none; color: @accent;
         padding: 5px 0; font-size:12px;
@@ -305,12 +308,14 @@ def stylesheet(p):
     QSpinBox::up-arrow { image:url(__ARROW_UP__); width:8px; height:6px; }
     QSpinBox::down-arrow { image:url(__ARROW_DOWN__); width:8px; height:6px; }
     QScrollArea, QStackedWidget { background: transparent; border: none; }
-    QScrollBar:vertical { background: transparent; width: 7px; margin: 0; }
-    QScrollBar::handle:vertical { background: @border; border-radius: 2px; min-height: 30px; margin: 0 2px; }
+    /* 设置窗口滚动条 2026-11-03 用户反馈太细（把手只有槽宽减左右边距的 3px）：
+       槽加宽到 10px、左右各留 2px，把手 6px，圆角跟着把手半径走。 */
+    QScrollBar:vertical { background: transparent; width: 10px; margin: 0; }
+    QScrollBar::handle:vertical { background: @border; border-radius: 3px; min-height: 30px; margin: 0 2px; }
     QScrollBar::handle:vertical:hover { background: @muted; }
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; border: none; }
     QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
-    QScrollArea#modelFormScroll QScrollBar:vertical { width: 9px; }
+    QScrollArea#modelFormScroll QScrollBar:vertical { width: 12px; }
     QScrollArea#modelFormScroll QScrollBar::handle:vertical { background: @muted; }
     QScrollArea#modelFormScroll { background: transparent; border: none; }
     QScrollArea#modelFormScroll > QWidget > QWidget { background: transparent; }
@@ -321,6 +326,11 @@ def stylesheet(p):
     QPushButton#settingsPrimary { background:@accent; color:@primary_ink; border:1px solid @accent; padding:6px 18px; }
     QPushButton#settingsPrimary:hover { background:@accent_end; }
     QFrame#preferenceSection { border:0; border-top:1px solid @soft; }
+    /* 通用设置与工具页的分区各自成卡片，沿用媒体引擎卡片的圆角细边。 */
+    QFrame#preferenceSection[settingsSectionCard="true"] {
+        background:@panel; border:1px solid @line_strong; border-radius:14px;
+    }
+    QLabel[settingsSectionHeading="true"] { color:@text; font-weight:500; }
     QFrame#typographySpecimen { background:@panel; border:1px solid @border; border-radius:14px; }
     QToolTip {
         background: @text; color: @shell; border: none; border-radius: 4px;
@@ -502,7 +512,8 @@ def refresh_surface(root):
             continue
         template = widget.property(theme.STYLE_TEMPLATE_PROPERTY)
         if template and not widget.property(ROOT_PROPERTY):
-            widget.setStyleSheet(adapt_sheet(template, p, heading=bool(widget.property('settingsPageHeading'))))
+            widget.setStyleSheet(adapt_sheet(template, p, heading=bool(
+                widget.property('settingsPageHeading') or widget.property('settingsWeight'))))
         elif widget is not root and widget.property(ROOT_PROPERTY):
             # 嵌套的设置面（模型表单弹窗自己也带 ROOT_PROPERTY）不会走到上面那
             # 条分支——它的模板被 finish_surface 清空了。漏掉这一步，切主题后

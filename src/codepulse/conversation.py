@@ -103,8 +103,10 @@ class Conversation:
     def from_messages(cls, messages: list[Message], on_append=None, on_replace=None) -> "Conversation":
         return cls(history=deepcopy(list(messages)), on_append=on_append, on_replace=on_replace)
 
-    def add_user(self, text: str, images: list[ImageBlock] | None = None, *, attachment_context: str = "") -> None:
-        self._append(Message(role="user", content=text, images=list(images or []), attachment_context=attachment_context))
+    def add_user(self, text: str, images: list[ImageBlock] | None = None, *, attachment_context: str = "",
+                 turn_status: str = "", steering_id: str = "") -> None:
+        self._append(Message(role="user", content=text, images=list(images or []),
+                             attachment_context=attachment_context, turn_status=turn_status, steering_id=steering_id))
 
     def _notify(self, callback, value) -> None:
         if callback is not None:
@@ -128,6 +130,7 @@ class Conversation:
         response_items: list[dict] | None = None,
         turn_status: str = "",
         turn_error: str = "",
+        completion_report: dict | None = None,
     ) -> None:
         """追加 assistant 回复。thinking_blocks 带签名随历史保存，
         下一轮请求原样回传（anthropic 协议的篡改校验需要它）。"""
@@ -140,6 +143,7 @@ class Conversation:
                 response_items=response_items or [],
                 turn_status=turn_status,
                 turn_error=turn_error,
+                completion_report=completion_report or {},
             )
         )
 

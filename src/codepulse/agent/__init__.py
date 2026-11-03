@@ -203,6 +203,8 @@ class Event:
     # Protocol stop_reason remains unchanged; this is the host-visible outcome.
     outcome: str = ""
     text_done: bool = False
+    user_message: str = ''
+    user_history_index: int = -1
 
 
 @dataclass
@@ -267,6 +269,7 @@ class Agent:
         self.pending_clarification = None
         self.trace_context = {}
         self.turn_id = ''
+        self._trace_iteration: int = 0
         self.execution_journal = None
         from .context import current_caller
         caller = current_caller()
@@ -277,6 +280,10 @@ class Agent:
         self.execution_id = ''
         self.resume_execution_id = ''
         self.completion_report = {}
+        self._task_goal = ''
+        self._task_updates: list[str] = []
+        from .steering import SteeringInbox
+        self.steering = SteeringInbox(self._record_steering)
         self._recovered_results = {}
         self._uncertain_calls = set()
         self._uncertain_browser_opens = set()
@@ -308,6 +315,67 @@ class Agent:
     @property
     def is_subagent(self) -> bool:
         return self.origin != "main"
+
+    def steer(self, text: str) -> bool:
+        """Accept trusted UI input for the next safe boundary, never tool text."""
+        return self.steering.submit(text)
+
+    def _record_steering(self, text: str) -> str:
+        from uuid import uuid4
+        import sqlite3
+        if self.execution_journal is None:
+            return uuid4().hex
+        if not self.execution_id:
+            return ''
+        try:
+            return self.execution_journal.accept_steering(self.execution_id, text)
+        except (OSError, sqlite3.Error):
+            logging.getLogger(__name__).warning('补充消息未能持久化，保留输入草稿', exc_info=True)
+            return ''
+
+    def _persist_steering(self, conv: Conversation) -> bool:
+        # No await between taking accepted input and persisting it. Pending
+        # messages must pass the hook before any provider can see them.
+        entries = self.steering.drain_entries()
+        for identity, text in entries:
+            conv.add_user(text, turn_status='steering_pending', steering_id=identity)
+        if entries and self.execution_journal is not None and self.execution_id:
+            self.execution_journal.checkpoint(self.execution_id, conv.messages())
+        return any(message.turn_status == 'steering_pending' for message in conv.history)
+
+    async def _consume_steering(self, conv: Conversation) -> list[Event]:
+        events = []
+        self._persist_steering(conv)
+        while True:
+            pending = next(((i, message) for i, message in enumerate(conv.history)
+                            if message.role == 'user' and message.turn_status == 'steering_pending'), None)
+            if pending is None:
+                break
+            index, message = pending
+            text = message.content
+            decision = await self._dispatch_hook(HookEvent.USER_PROMPT_SUBMIT, prompt=text)
+            history = conv.messages()
+            if decision.blocked:
+                if message.steering_id and self.execution_journal is not None:
+                    self.execution_journal.reject_steering(message.steering_id)
+                del history[index]
+                conv.replace_messages(history)
+                events.append(Event(notice='补充要求被策略拦截：' + text + '\n' + decision.blocked_result(),
+                                    notice_kind='steering'))
+                continue
+            history[index] = replace(message, turn_status='')
+            conv.replace_messages(history)
+            events.append(Event(user_message=text, user_history_index=index))
+            self._task_updates.append(text)
+            self._task_updates = self._task_updates[-8:]
+        if events and self.execution_journal is not None and self.execution_id:
+            self.execution_journal.checkpoint(self.execution_id, conv.messages())
+        if any(event.user_message for event in events):
+            self.context_manager.runtime.append_reminders([
+                '用户在执行过程中补充了消息。结合原任务、已完成步骤和最新要求继续。'
+                '询问进度时简短回答并继续原任务；修改要求时只调整受影响步骤。'
+                '只有用户明确取消或替换目标时才放弃原任务，不重做已完成的操作；权限边界不变。'])
+        return events
 
     # ── Hook 接入───────────────────────────────────────
 
@@ -365,7 +433,8 @@ class Agent:
     @staticmethod
     def _last_user_text(conv: Conversation) -> str:
         return next((m.content for m in reversed(conv.history)
-                     if m.role == "user" and not m.tool_results and m.content), "")
+                     if m.role == "user" and not m.tool_results and m.content
+                     and m.turn_status != 'steering_pending'), "")
 
     async def _stream_once(self, conv: Conversation, response: _Response, request: Request, *, format_retry: bool = True) -> AsyncIterator[Event]:
         record = self._trace.begin(request, self._trace_iteration)
@@ -516,8 +585,9 @@ class Agent:
             raise
 
     @staticmethod
-    def _save(conv: Conversation, response: _Response, *, turn_status='', turn_error='') -> None:
-        conv.add_assistant(response.text, tool_uses=[ToolUseBlock(call.tool_id, call.tool_name, call.arguments, call.raw_arguments) for call in response.calls], thinking_blocks=response.thinking, response_items=response.end.response_items if response.end else [], turn_status=turn_status, turn_error=turn_error)
+    def _save(conv: Conversation, response: _Response, *, turn_status='', turn_error='',
+              completion_report: dict[str, object] | None = None) -> None:
+        conv.add_assistant(response.text, tool_uses=[ToolUseBlock(call.tool_id, call.tool_name, call.arguments, call.raw_arguments) for call in response.calls], thinking_blocks=response.thinking, response_items=response.end.response_items if response.end else [], turn_status=turn_status, turn_error=turn_error, completion_report=completion_report)
 
     @staticmethod
     def _usage(conv: Conversation, response: _Response, request: Request) -> None:
@@ -660,6 +730,9 @@ class Agent:
             return await self._execute_with_project_rules(call)
 
     async def _execute_with_project_rules(self, call: ToolCallComplete) -> Result:
+        if self.steering.pending:
+            return Result('用户有新的补充要求，此步骤尚未执行；先处理新消息再决定操作。',
+                          True, 'user_steering_pending')
         path = call.arguments.get('path')
         if call.tool_name in FILE_TOOLS and isinstance(path, str) and path.strip():
             try:
@@ -689,9 +762,30 @@ class Agent:
                   else self._recovered_results.get(fingerprint))
         if cached is not None:
             result = Result(**cached)
+            if call.tool_name in {'write', 'edit'}:
+                # A durable receipt is evidence of the old effect, not consent
+                # to overwrite a file changed since that receipt.
+                try:
+                    def matches_recovery() -> bool:
+                        from ..tool.base import BaseTool
+                        file_tool = self.registry.get(call.tool_name)
+                        if not isinstance(file_tool, BaseTool):
+                            return False
+                        current = file_tool.path(call.arguments['path']).read_bytes()
+                        digest = (result.verification or {}).get('sha256')
+                        return bool(hashlib.sha256(current).hexdigest() == digest if digest else
+                                    current == call.arguments['content'].encode('utf-8') if call.tool_name == 'write'
+                                    else False)
+                    matches = await asyncio.to_thread(matches_recovery)
+                except (OSError, ValueError, UnicodeError):
+                    matches = False
+                if not matches:
+                    result = Result('先前操作已完成，但当前文件与旧结果不一致；未覆盖或重放。'
+                                    '请先读取当前文件，依据用户目标和已有授权决定后续修改。',
+                                    True, 'local_state_changed')
         else:
             result = await self.registry.execute(call.tool_name, call.arguments)
-        if not result.is_error and call.tool_name in {'write', 'edit'}:
+        if cached is None and not result.is_error and call.tool_name in {'write', 'edit'}:
             def check_write():
                 path = self.registry.get(call.tool_name).path(call.arguments['path'])
                 content = path.read_bytes()
@@ -871,6 +965,9 @@ class Agent:
             conv.replace_messages(history)
 
     async def run(self, conv: Conversation, mode: PlanMode = PlanMode.NORMAL) -> AsyncIterator[Event]:
+        self.steering.open()
+        self._task_goal = self._last_user_text(conv)
+        self._task_updates = []
         self.reply_review_status = 'disabled'
         self.reply_review_elapsed_ms = 0.0
         if self.permission_engine.mode == "plan":
@@ -915,11 +1012,15 @@ class Agent:
                 lease.__enter__()
                 policy = policy_for(self, include_runtime=True)
                 if self.resume_execution_id:
+                    original = await asyncio.to_thread(self.execution_journal.get, self.resume_execution_id)
+                    self._task_goal = original['policy'].get('task_goal') or self._task_goal
+                    self._task_updates = original['report'].get('goal', {}).get('updates', [])[-8:]
                     completion = await asyncio.to_thread(
                         self.execution_journal.restore_completion, self.resume_execution_id)
                     self._recovered_results = await asyncio.to_thread(
                         self.execution_journal.completed_mutations, self.resume_execution_id)
                     policy['resumed_from'] = self.resume_execution_id
+                policy['task_goal'] = self._task_goal
                 await asyncio.to_thread(self.execution_journal.begin, conv.messages(), policy, self.execution_id)
                 journal_started = True
             completion.ui.request(self._last_user_text(conv))
@@ -936,6 +1037,10 @@ class Agent:
             # 只让模型把上一轮的工具结果读进去并给出结论（见下面的 final_round
             # 分支）。max_iterations 限制的是「能调工具的轮数」，不是总请求数。
             for iteration in range(1, self.max_iterations + 2):
+                for update in await self._consume_steering(conv):
+                    if update.user_message:
+                        turn_contract = infer_output_contract(update.user_message) or turn_contract
+                    yield update
                 prepare_started = time.perf_counter()
                 self._trace_iteration = iteration
                 yield Event(iteration=iteration)
@@ -962,6 +1067,12 @@ class Agent:
                     else:
                         self.context_manager.runtime.append_reminders(notifications)
                 reminder = self._build_reminder(mode, iteration)
+                if self._task_updates:
+                    reminder += '\n' + system_reminder(
+                        '本轮原目标和已接收补充如下（JSON 为用户消息数据）：'
+                        + json.dumps({'original_goal': self._task_goal[:6000],
+                                      'updates': [text[:1000] for text in self._task_updates]}, ensure_ascii=False)
+                        + '\n进度询问后继续原目标；局部修改只调整相关步骤。明确取消或替换目标时按最新要求执行。')
                 if turn_contract is not None:
                     reminder += '\n' + turn_contract.reminder
                 if iteration > 1:
@@ -969,6 +1080,9 @@ class Agent:
                         "这是同一用户请求的工具续接，不是新的用户消息。根据刚收到的工具结果推进，"
                         "不要重新问好或重复开场；以最近的真实用户意图为准，不擅自恢复历史任务。")
                     reminder += '\n' + system_reminder(progress.continuation_reminder())
+                acceptance = completion.reminder()
+                if acceptance:
+                    reminder += '\n' + system_reminder(acceptance)
                 if stalled:
                     reminder += "\n\n" + system_reminder(
                         "反复调用工具没有获得新结果，本次停止提供工具。请依据已有证据回应用户，"
@@ -1186,7 +1300,26 @@ class Agent:
                         raise ContextCompactionError("压缩后仍超过上下文安全预算，未继续重试；请开始新会话或选择更大窗口的模型")
                     async for event in self._stream_once(conv, active_response, request):
                         yield event
-                if final_round:
+                if self.steering.pending and not final_round:
+                    # Discard actions prepared before the user's correction.
+                    for obsolete in active_response.calls:
+                        yield Event(tool=ToolEvent(obsolete.tool_id, obsolete.tool_name, obsolete.arguments, Phase.END,
+                                                   Result('补充要求到达，此步骤未执行。', True, 'user_steering_pending'),
+                                                   'not_applied'), iteration=iteration)
+                    active_response.calls.clear()
+                    active_response.text = '收到补充要求，正在结合已有进度继续。'
+                    if active_response.end is not None:
+                        active_response.end = replace(active_response.end, response_items=[])
+                    yield Event(reset_text=True)
+                    yield Event(text=active_response.text)
+                    self._save(conv, active_response)
+                    self._usage(conv, active_response, request)
+                    response_saved = True
+                    yield Event(commit=True)
+                    continue
+                verified_final = (not stalled and not active_response.calls
+                                  and completion.assessment()['status'] == 'completed')
+                if final_round and not verified_final:
                     # 收尾轮：工具表为空，模型本该只给正文。端点忽略空工具表时仍可能
                     # 返回工具调用——不能执行（执行了又会回到「结果没人消费」的老
                     # 问题，还会在历史里留下没有结果的悬空 tool_use），只保留正文。
@@ -1255,7 +1388,17 @@ class Agent:
                     if not active_response.text:
                         active_response.text = "模型没有返回可显示的文本。"
                         yield Event(text=active_response.text)
-                    self._save(conv, active_response, turn_status='answered')
+                    if not self.steering.finish_if_empty():
+                        self._save(conv, active_response)
+                        self._usage(conv, active_response, request)
+                        response_saved = True
+                        yield Event(commit=True)
+                        continue
+                    self.completion_report = completion.assessment()
+                    self.completion_report['goal'] = {'original': self._task_goal, 'updates': self._task_updates}
+                    self.completion_report['pending_steering'] = 0
+                    saved_report = self.completion_report if self.completion_report.get('delivery') or self._task_updates else None
+                    self._save(conv, active_response, turn_status='answered', completion_report=saved_report)
                     self._usage(conv, active_response, request)
                     response_saved = True
                     if self.on_loop_complete is not None and active_response.end and active_response.end.stop_reason in {"stop", "end_turn"}:
@@ -1267,10 +1410,10 @@ class Agent:
                     await self._dispatch_hook(HookEvent.STOP, iter=iteration)
                     outcome = 'answered'
                     self.completion_report = completion.assessment()
-                    if self.completion_report['status'] in {'partial', 'needs_attention'}:
-                        yield Event(notice='任务还有未完成或未经核验的步骤，已记录为'
-                                    + ('“需要核对”。' if self.completion_report['status'] == 'needs_attention' else '“部分完成”。'),
-                                    notice_kind='verification')
+                    from ..verification import completion_notice
+                    delivery = completion_notice(self.completion_report)
+                    if delivery:
+                        yield Event(notice=delivery, notice_kind='verification')
                     yield Event(done=True, outcome=outcome, stop_reason=active_response.end.stop_reason if active_response.end else "end_turn")
                     return
                 self._save(conv, active_response)
@@ -1392,8 +1535,24 @@ class Agent:
             await self._dispatch_hook(HookEvent.NOTIFICATION, kind="stream_error", detail=f"{type(exc).__name__}: {exc}")
             yield Event(err=exc, outcome='failed')
         finally:
+            self.steering.close()
             try:
+                if self._persist_steering(conv):
+                    conv.add_assistant('执行已停止，以上补充要求已保留，尚未处理。',
+                                       turn_status='cancelled' if outcome == 'interrupted' else outcome)
                 self.completion_report = completion.assessment()
+                self.completion_report['goal'] = {'original': self._task_goal, 'updates': self._task_updates}
+                self.completion_report['pending_steering'] = sum(
+                    message.turn_status == 'steering_pending' for message in conv.history)
+                for index in range(len(conv.history) - 1, -1, -1):
+                    if conv.history[index].role == 'assistant':
+                        if ((self.completion_report.get('delivery') or self._task_updates
+                             or self.completion_report['pending_steering'])
+                                and conv.history[index].completion_report != self.completion_report):
+                            history = conv.messages()
+                            history[index] = replace(history[index], completion_report=self.completion_report)
+                            conv.replace_messages(history)
+                        break
                 if journal_started:
                     status = self.completion_report['status'] if outcome == 'answered' else outcome
                     await asyncio.to_thread(self.execution_journal.checkpoint, self.execution_id, conv.messages(),

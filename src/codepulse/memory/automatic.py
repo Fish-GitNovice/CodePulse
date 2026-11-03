@@ -8,7 +8,8 @@ import re
 
 from .extractor import MemoryExtractor
 
-SIGNALS = ('记住', '记忆', '别忘', '以后', '偏好', 'remember', 'memo', 'prefer', '不要再', '下次')
+SIGNALS = ('记住', '记忆', '别忘', '以后', '偏好', 'remember', 'memo', 'prefer', '不要再', '下次',
+           '纠正', '更正', '说错', 'correction')
 
 
 def _bounded_content(text, *, user):
@@ -32,7 +33,8 @@ def _bounded_content(text, *, user):
 
 
 def snapshot(conversation):
-    messages = [m for m in conversation.messages() if m.content and m.role in {'user', 'assistant'}]
+    messages = [m for m in conversation.messages() if m.content and m.role in {'user', 'assistant'}
+                and not m.tool_results and not m.tool_uses and m.turn_status != 'steering_pending']
     records = [{'role': m.role, 'content': _bounded_content(m.content, user=m.role == 'user')}
                for m in messages[-12:]]
     text = json.dumps(records, ensure_ascii=False)

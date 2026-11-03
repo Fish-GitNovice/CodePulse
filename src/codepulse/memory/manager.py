@@ -212,8 +212,20 @@ class MemoryManager:
                     if not isinstance(body, str) or not body.strip() or not isinstance(title, str) or not title.strip() or len(body.encode("utf-8")) > 100_000:
                         continue
                     now = datetime.now(timezone.utc).isoformat()
-                    header = {"name": title, "description": action.get("description") or body.splitlines()[0][:200], "type": kind,
+                    header = {**old_header, "name": title, "description": action.get("description") or body.splitlines()[0][:200], "type": kind,
                               "created": old_header.get("created", now), "updated": now}
+                    provenance = action.get('provenance')
+                    if isinstance(provenance, dict):
+                        header['provenance'] = {**provenance, 'recorded_at': now}
+                    else:
+                        # The previous quote supports the previous body, not
+                        # an arbitrary direct rewrite of the current note.
+                        header['provenance'] = {'method': 'direct_write', 'recorded_at': now}
+                    if old_header.get('provenance'):
+                        history = old_header.get('provenance_history')
+                        history = history if isinstance(history, list) else []
+                        header['provenance_history'] = [*history,
+                                                        old_header['provenance']][-5:]
                     atomic_write(path, "---\n" + yaml.safe_dump(header, allow_unicode=True, sort_keys=False) + "---\n\n" + body.strip() + "\n")
                     saved.append(filename)
                 except (ValueError, TypeError, AttributeError, OSError, yaml.YAMLError):

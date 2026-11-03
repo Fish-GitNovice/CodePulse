@@ -68,7 +68,8 @@ class ContinueTask(BaseTool):
                               origin=policy.get('origin', 'main'), tool_filter=lambda name: name in allowed,
                               allowed_tools=allowed, denied_tools=list(parent.denied_tools | {'continue_task'}),
                               max_iterations=min(parent.max_iterations, policy.get('max_iterations', parent.max_iterations)),
-                              summary_provider=parent.context_manager.summary_provider)
+                              summary_provider=parent.context_manager.summary_provider,
+                              hook_engine=parent.hook_engine)
                 child.execution_journal, child.resume_execution_id = journal, run['id']
                 conversation.add_user('用户要求从此中断位置继续完成原目标。先检查实际状态，保留已完成步骤；'
                                       '不要重复发送、提交、生成或其他已完成操作。不能扩大原授权。完成后用 verify_task 验收。')

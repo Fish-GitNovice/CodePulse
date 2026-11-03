@@ -24,8 +24,8 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QFontMetricsF, QPainter
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
-    QVBoxLayout, QWidget,
+    QApplication, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel,
+    QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from . import __version__
@@ -39,6 +39,7 @@ from .desktop_ui import elide, ui_font
 from .desktop_avatar import paint_avatar
 from .desktop_workspace import ICONS, icon_pixmap, paint_icon
 from .glass.dialog import GlassDialog
+from .glass.surface import window_corner_radius, window_surface_path
 
 # 账号相关的字形都在这里注册，避免污染 desktop_workspace 的主图标表；四个来源
 # 共用同一套 24×24 描边风格，和侧栏其它图标摆一起不会显得两种笔画。
@@ -77,6 +78,10 @@ CHIP_AVATAR = 28
 AVATAR_SIZE = 28
 # 卡片下缘到账号入口的距离；滑入起点恰好位于入口上缘。
 MENU_GAP = 12
+# 滑入动画参数。淡入必须走**内容重绘**（QGraphicsOpacityEffect），不能动
+# `windowOpacity`：Windows 上 Qt 6 对带半透明背景的 Popup 顶窗不把窗口级
+# 透明度逐帧提交给合成器——属性值在跑，上屏的像素第一帧之后就是全亮，
+# 200ms 的淡入实测只剩一帧，观感是硬切。
 MENU_REVEAL_MS = 200
 MENU_REVEAL_DISTANCE = 12
 
@@ -98,8 +103,7 @@ class _Rule(QWidget):
     不用 `QFrame` + 样式表：弹层自己的 QSS 已经把 `QWidget` 背景设成透明，
     1px 的 QFrame 在这个上下文里不出线（实测整条消失）。自绘一行像素最稳。
 
-    `token` 缺省沿用弹层那套（深色 `border_strong`、浅色 `border`）；侧栏底部
-    那条压在 `sidebar` 上，用更轻的 `line` 才不会比参考图重。
+    `token` 缺省沿用弹层那套（深色 `border_strong`、浅色 `border`）。
     """
 
     def __init__(self, parent=None, *, token="", hairline=False):
@@ -123,6 +127,31 @@ class _Rule(QWidget):
                 painter.drawLine(QPointF(0, edge), QPointF(self.width(), edge))
             else:
                 painter.fillRect(self.rect(), theme.token_color(token))
+
+
+class AccountFooter(QWidget):
+    """固定在侧栏底部的账号栏，沿上缘画一条细分隔线。
+
+    表面与列表共用 `sidebar` 底色，上缘用 `border` 区分账号区。
+    分隔线直接绘在栏内，不改变账号留白或滚动区的边界；栏的锚定见
+    `NavigationSidebar._place_account_footer`，悬停反馈由账号胶囊自绘。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName('accountFooter')
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing,
+                                  bool(window_corner_radius(self)))
+            # 表面沿窗口外形铺：左下角是窗口圆角，矩形填充会把它盖成直角。
+            painter.fillPath(window_surface_path(self), theme.token_color("sidebar"))
+            # 使用一个物理像素的浅色线，缩放时仍保持纤细，深浅主题自动适配。
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            painter.setPen(theme.border_pen())
+            edge = .5 / self.devicePixelRatioF()
+            painter.drawLine(QPointF(0, edge), QPointF(self.width(), edge))
 
 
 class AccountChip(QPushButton):
@@ -297,11 +326,14 @@ class AccountPopup(WhitePopup):
         self._placing = False
         self._reveal = QParallelAnimationGroup(self)
         self._slide = QPropertyAnimation(self, b"pos")
-        self._fade = QPropertyAnimation(self, b"windowOpacity")
+        self._fade = QPropertyAnimation(self)
+        self._fade.setPropertyName(b"opacity")
         for animation in (self._slide, self._fade):
             animation.setDuration(MENU_REVEAL_MS)
             animation.setEasingCurve(QEasingCurve.Type.OutCubic)
             self._reveal.addAnimation(animation)
+        # 动画结束（含中途被叫停）一律摘掉效果器，静止态回到直接绘制。
+        self._reveal.finished.connect(self._end_fade)
         self.chip = chip
         self.account = account
         self.store = store
@@ -385,12 +417,23 @@ class AccountPopup(WhitePopup):
             distance = min(distance, max(0, bounds.bottom() + 1 - target.y() - self.height()))
         start = target + QPoint(0, distance)
         self.move(start)
-        self.setWindowOpacity(0)
+        self._begin_fade()
         self._slide.setStartValue(start)
         self._slide.setEndValue(target)
         self._fade.setStartValue(0.)
         self._fade.setEndValue(1.)
         self._reveal.start()
+
+    def _begin_fade(self):
+        """淡入走内容重绘，不动 `windowOpacity`（原因见 MENU_REVEAL_MS 注释）。"""
+        effect = QGraphicsOpacityEffect(self)
+        effect.setOpacity(0.)
+        self.setGraphicsEffect(effect)
+        self._fade.setTargetObject(effect)
+
+    def _end_fade(self):
+        self._fade.setTargetObject(None)
+        self.setGraphicsEffect(None)
 
     def hideEvent(self, event):
         self._reveal.stop()
@@ -553,7 +596,7 @@ def place_account_menu(popup: "AccountPopup", chip, *, bounds: QRect | None = No
 
 def _place_account_menu(popup: "AccountPopup", chip, *, bounds: QRect | None) -> None:
     popup._reveal.stop()
-    popup.setWindowOpacity(1.)
+    popup._end_fade()
     if bounds is None:
         bounds = _menu_bounds(chip)
     width = ui_px(popup.WIDTH)

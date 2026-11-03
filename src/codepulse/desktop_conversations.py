@@ -543,6 +543,14 @@ class DesktopConversationView:
                 w._turn_stage = item.text
             elif isinstance(item, events.ModelEvent):
                 event = item.event
+                if getattr(event, 'user_message', ''):
+                    previous = w.transcript.current
+                    if previous is not None:
+                        previous.stream.finish()
+                        previous.set_generating(False)
+                    w._start_message('user', event.user_message, history_index=event.user_history_index)
+                    w._start_message('assistant')
+                    w.transcript.start_activity(w._turn_started)
                 if getattr(event, 'outcome', ''):
                     w._turn_outcome = event.outcome
                 if getattr(event, "input_tokens", 0):
@@ -840,9 +848,15 @@ class DesktopConversationView:
         recent = getattr(w, "recent_box", None)
         if recent is not None:
             visible_recent = entries
-            signature = tuple((session.session_id, str(project), navigation.title(session),
-                               navigation.is_pinned(session.session_id, project))
-                              for session, project in visible_recent)
+            # 「查看更多」折叠：默认只列前 RECENT_VISIBLE 条，余下的收进行尾的
+            # 查看更多行里；展开态进签名，切换时强制重建行。
+            show_all = bool(getattr(navigation, "recent_show_all", False))
+            display_recent = (visible_recent if show_all
+                              else visible_recent[:navigation.RECENT_VISIBLE])
+            signature = (show_all,
+                         tuple((session.session_id, str(project), navigation.title(session),
+                                navigation.is_pinned(session.session_id, project))
+                               for session, project in display_recent))
             if signature != getattr(recent, "recent_signature", None):
                 # 「最近」按打开时间排序：点开一条，它下一拍就会被顶到最前。行是重建的，
                 # 所以要把用户刚点的那一行按（空间, 会话）重新点亮；只点亮「最近」
@@ -854,7 +868,7 @@ class DesktopConversationView:
                 recent.recent_signature = signature
                 with QSignalBlocker(recent):
                     recent.clear()
-                    for session, project in visible_recent:
+                    for session, project in display_recent:
                         recent.addItem(navigation.item(session, project))
                     if key is not None:
                         for row in range(recent.count()):
@@ -867,13 +881,15 @@ class DesktopConversationView:
                 # Keep every recent row at full height; the shared sidebar
                 # viewport scrolls both sections together.
                 from .desktop_typography import ui_px
-                recent.reveal_extent = len(visible_recent) * ui_px(ConversationDelegate.COMPACT_ROW_HEIGHT) + 2
+                recent.reveal_extent = len(display_recent) * ui_px(ConversationDelegate.COMPACT_ROW_HEIGHT) + 2
             # 标题计数在签名门外即时刷新（箭头由 SectionHeading 自己画，不进文本）。
+            # 计数始终是会话总数，不随「查看更多」折叠变。
             w.recent_heading.setText(f"最近 ({len(visible_recent)})")
             w.recent_heading.setToolTip("展开或收起最近会话")
             has_recent = bool(visible_recent)
             w.recent_heading.setVisible(has_recent)
             w.recent_reveal.set_expanded(has_recent and w.recent_heading.isChecked(), recent.reveal_extent)
+            navigation.sync_recent_more_row()
         self._sync_running_rows()
         # 三处列表都可能刚被重排或重建，点击留下的选中会随行一起丢；把高亮重新
         # 对到「现在正在看的那条会话」上——程序性打开（`/resume`、恢复上次会话、
@@ -1629,6 +1645,11 @@ class DesktopConversationView:
                     if cut > assistant_visible_chars:
                         assistant_row.append(combined[assistant_visible_chars:cut])
                         assistant_visible_chars = cut
+                if message.completion_report:
+                    from .verification import completion_notice
+                    notice = completion_notice(message.completion_report)
+                    if notice:
+                        assistant_row.append('\n' + notice + '\n', 'meta')
             for call in message.tool_uses:
                 arguments = call.input if isinstance(call.input, dict) else {}
                 transcript.tool_event(ToolEvent(call.tool_use_id, call.name, arguments, Phase.REQUESTED))

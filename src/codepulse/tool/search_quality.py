@@ -19,7 +19,18 @@ _LATIN = re.compile(r'[a-z0-9][a-z0-9_+.-]*')
 _WORD = re.compile(r'[a-z0-9][a-z0-9_+.-]*|[\u3400-\u9fff]+')
 # 日期是约束条件，不是内容词：页面正文很少重复写“2026-10-19”，
 # 把它算进覆盖度会把当天正确的天气页判成不相关。
-_DATE = re.compile(r'\d{4}[-/.]\d{1,2}([-/.]\d{1,2})?|\d{1,2}月\d{1,2}日|\d{1,2}日')
+_MONTH = (r'(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|'
+          r'jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)')
+_DATE = re.compile(
+    rf'(?<!\w){_MONTH}\.?\s+\d{{1,2}}(?:st|nd|rd|th)?(?:,?\s+\d{{4}})?(?!\w)'
+    rf'|(?<!\w)\d{{1,2}}\s+{_MONTH}\.?(?:\s+\d{{4}})?(?!\w)'
+    r'|\d{4}[-/.]\d{1,2}(?:[-/.]\d{1,2})?(?!\d)'
+    r'|(?:\d{4}年)?\d{1,2}月\d{1,2}日|\d{1,2}日', re.I)
+
+
+def is_date_focus(value: str) -> bool:
+    """Quoted dates constrain a search; they are not entity names."""
+    return bool(_DATE.fullmatch(normalize(value).strip()))
 _CJK_GENERIC = tuple(sorted((word for word in GENERIC if not word.isascii()), key=len, reverse=True))
 # Model display names often separate family/version with spaces while API IDs
 # use hyphens. Keep the decimal version literal; never apply this to identities
@@ -41,7 +52,7 @@ def _cjk_term(run: str) -> str:
 
 def terms(query: str) -> list[str]:
     found = []
-    for run in _WORD.findall(normalize(query)):
+    for run in _WORD.findall(_DATE.sub(' ', normalize(query))):
         word = run if _LATIN.fullmatch(run) else _cjk_term(run)
         if len(word) > 1 and word not in GENERIC and not word.isdigit() and word not in found:
             found.append(word)
@@ -52,12 +63,14 @@ def focus_from_query(query: str, explicit: str = '') -> str:
     if explicit:
         return explicit.strip()
     quoted = re.findall(r'["“「]([^"”」]{2,80})["”」]', query)
-    if quoted:
-        return quoted[0].strip()
+    for value in quoted:
+        if not is_date_focus(value):
+            return value.strip()
     # Repeated non-generic names are strong hints in model-written keyword
     # lists. Don't invent a person/name from arbitrary Chinese substrings.
     counts = Counter(re.findall(r'[a-zA-Z0-9_+.-]+|[\u3400-\u9fff]+', query))
-    repeated = [word for word, count in counts.items() if count > 1 and normalize(word) not in GENERIC and 1 < len(word) <= 80]
+    repeated = [word for word, count in counts.items() if count > 1 and normalize(word) not in GENERIC
+                and not word.isdigit() and not is_date_focus(word) and 1 < len(word) <= 80]
     return max(repeated, key=counts.get) if repeated else ''
 
 

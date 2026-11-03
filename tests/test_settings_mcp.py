@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -160,9 +161,9 @@ def test_form_definition_parsing_matches_mcp_add_semantics():
 def test_tools_page_groups_servers_by_origin_with_badges(window):
     page = open_tools(window)
     headings = [label.text() for label in page.findChildren(QLabel)
-                if label.text().startswith("工具服务 ·")]
-    assert "工具服务 · 项目级服务（2）" in headings
-    assert "工具服务 · 用户级服务（1）" in headings
+                if label.text().startswith("MCP 服务 ·")]
+    assert "MCP 服务 · 项目级服务（2）" in headings
+    assert "MCP 服务 · 用户级服务（1）" in headings
 
     badge = page.findChild(StatusBadge, "mcpBadge_echo")
     assert badge is not None and "待信任" in badge.text()
@@ -265,3 +266,86 @@ def test_search_reaches_server_names_without_breaking_builtin_counts(window):
     search.setText("definitely-nothing-matches")
     settle()
     assert not any(row.isVisible() for row in page.findChildren(SettingRow))
+
+
+def test_empty_mcp_card_can_add_a_service_and_returns_after_removing_the_last_one(window):
+    write_project_servers(window.project, {})
+    window.user_config_path.write_text("mcp_servers: {}\n", encoding="utf-8")
+    page = open_tools(window)
+    section = window._settings_builder._mcp_tools_section
+    assert len(section._frames) == 1
+    assert not page.findChildren(McpServerRow)
+    toggle = page.findChild(QPushButton, "mcpAddToggle")
+    assert toggle.isVisible() and toggle.text() == "添加服务"
+    assert section._frames[0].isAncestorOf(toggle)
+    assert section._frames[0].isAncestorOf(section.add_form)
+    search = page.findChild(QLineEdit, "settingsSearch")
+    search.setText("mcp")
+    settle()
+    assert toggle.isVisible()
+    search.clear()
+    reveal(page, toggle)
+    toggle.click()
+    settle()
+    assert section.add_form.isVisible() and toggle.text() == "收起"
+    form = section.add_form
+    assert form.parentWidget().rect().contains(form.geometry())
+    fields = (form.name, form.kind, form.endpoint, form.kv, form.save)
+    for earlier, later in zip(fields, fields[1:]):
+        assert earlier.geometry().bottom() < later.geometry().top()
+    section.add_form.name.setText("first")
+    section.add_form.endpoint.setText("example-server")
+    section.add_form.save.click()
+    settle()
+    assert "first" in project_servers(window.project)
+    assert mcp_row(page, "first").isVisible()
+    assert not any(label.text() == "尚未添加服务" for label in page.findChildren(QLabel))
+    remove = page.findChild(QPushButton, "mcpRemove_first")
+    remove.click()
+    remove.click()
+    settle()
+    assert not project_servers(window.project)
+    assert len(section._frames) == 1
+    assert page.findChild(QPushButton, "mcpAddToggle").isVisible()
+    assert any(label.text() == "尚未添加服务" for label in page.findChildren(QLabel))
+
+
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+@pytest.mark.parametrize('width', [940, 1400])
+def test_mcp_form_resizes_its_card_and_pushes_following_cards_down(window, mode, width):
+    window._apply_settings(replace(window.preferences, theme=mode), changed_fields={'theme'}, announce=False)
+    window.resize(width, 900)
+    page = open_tools(window)
+    mcp = window._settings_builder._mcp_tools_section
+    tools = window._settings_builder._builtin_tools_section
+
+    def check_layout():
+        settle()
+        form = mcp.add_form
+        card = form.parentWidget()
+        following = tools.toggle.parentWidget().parentWidget()
+        assert following.y() >= card.y() + card.height() + 20
+        assert card.width() == following.width()
+        if form.isVisible():
+            assert card.rect().contains(form.geometry())
+            assert form.height() >= form.minimumSizeHint().height()
+            fields = [form.name, form.kind, form.endpoint, form.kv]
+            if form.error.isVisible():
+                fields.append(form.error)
+            fields.append(form.save)
+            assert all(first.geometry().bottom() < second.geometry().top()
+                       for first, second in zip(fields, fields[1:]))
+        return card.height(), following.y()
+
+    closed_height, closed_y = check_layout()
+    for _ in range(3):
+        mcp.add_toggle.click()
+        height, next_y = check_layout()
+        assert height > closed_height and next_y > closed_y
+        mcp.add_form._fail('请先填写服务名称')
+        error_height, _ = check_layout()
+        assert error_height > height
+        mcp.add_toggle.click()
+        assert check_layout() == (closed_height, closed_y)
+        mcp.refresh()
+        assert check_layout() == (closed_height, closed_y)
