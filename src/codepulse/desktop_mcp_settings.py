@@ -291,10 +291,13 @@ class McpToolsSection:
     def refresh(self):
         stale_rows = {id(row) for row in self._registered_rows}
         stale_frames = list(self._frames)
+        positions = [self.page_layout.indexOf(frame) for frame in stale_frames]
+        if any(index >= 0 for index in positions):
+            self._insert_at = min(index for index in positions if index >= 0)
         for frame in stale_frames:
             index = self.page_layout.indexOf(frame)
             if index >= 0:
-                self.page_layout.takeAt(index)
+                self.page_layout.removeWidget(frame)
             frame.setParent(None)
             frame.deleteLater()
         self._frames.clear()
@@ -304,6 +307,9 @@ class McpToolsSection:
         if stale_frames:
             self.sections_list[:] = [entry for entry in self.sections_list if entry[2] not in stale_frames]
         self.render()
+        from .desktop_settings_style import finish_surface
+        for frame in self._frames:
+            finish_surface(frame)
         callback = getattr(self, 'on_refreshed', None)
         if callable(callback):
             callback()
@@ -327,20 +333,18 @@ class McpToolsSection:
                 self._registered_rows.append(item)
                 layout.addWidget(item)
             self._mount(layout.parentWidget())
-        if not rows:
-            layout = self.make_section(self.page_layout, "MCP 服务")
-            layout.addWidget(_text_label(
-                "连接外部工具服务，为 Agent 添加更多能力。"))
-            self._mount(layout.parentWidget())
-        self._render_add_section()
+        self._render_add_section(empty=not rows)
 
-    def _render_add_section(self):
-        layout = self.make_section(self.page_layout, "添加工具服务")
-        toggle = _action_button("添加…", self._toggle_form, "mcpAddToggle")
+    def _render_add_section(self, *, empty=False):
+        layout = self.make_section(self.page_layout, "MCP 服务" if empty else "添加工具服务")
+        toggle = _action_button("添加服务", self._toggle_form, "mcpAddToggle")
         toggle.setCheckable(True)
-        row = SettingRow("添加工具服务", toggle,
-                         "写入当前项目的 .codepulse.yaml，与终端 /mcp add 相同；改动下一条消息生效")
-        row.search_text += " mcp 工具服务 新增 stdio http"
+        toggle.setAccessibleName("添加 MCP 服务")
+        self.add_toggle = toggle
+        row = SettingRow("尚未添加服务" if empty else "添加工具服务", toggle,
+                         "连接外部工具，扩展 Agent 能力。" if empty else
+                         "添加到当前项目，下条消息生效。")
+        row.search_text += " mcp 工具服务 添加工具服务 新增 stdio http"
         self.register_row(row)
         self._registered_rows.append(row)
         layout.addWidget(row)
@@ -351,20 +355,30 @@ class McpToolsSection:
 
     def _toggle_form(self):
         if self.add_form is not None:
-            self.add_form.setVisible(not self.add_form.isVisible())
+            expanded = self.add_form.isHidden()
+            self.add_form.setVisible(expanded)
+            self.add_toggle.setChecked(expanded)
+            self.add_toggle.setText("收起" if expanded else "添加服务")
+            self.add_toggle.setAccessibleName("收起添加表单" if expanded else "添加 MCP 服务")
+            if expanded:
+                self.add_form.name.setFocus()
 
     def _mount(self, frame):
-        """把分组框挪到 stretch 之前，保持 MCP 区块压在内置工具组之后。
+        """刷新后仍放回原位置，保持 MCP 位于常用能力与高级设置之间。
 
         make_section 会把框先 append 到布局末尾（rebuild 时在 stretch 之后），
         这里摘下来重插到本轮区块的起始位置。
         """
         self._frames.append(frame)
         current = self.page_layout.indexOf(frame)
-        if current >= 0:
-            self.page_layout.takeAt(current)
+        item = self.page_layout.takeAt(current) if current >= 0 else None
         index = self._insert_at if self._insert_at is not None else self.page_layout.count()
-        self.page_layout.insertWidget(index, frame)
+        if item is not None:
+            # 移动原布局项，不能丢弃后再 insertWidget 创建第二份尺寸缓存。
+            # 否则展开表单时 updateGeometry 更新旧项，新项仍按收起高度排列。
+            self.page_layout.insertItem(index, item)
+        else:
+            self.page_layout.insertWidget(index, frame)
         if self._insert_at is not None:
             self._insert_at = index + 1
 

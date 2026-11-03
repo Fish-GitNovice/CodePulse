@@ -876,6 +876,85 @@ def test_images_are_bounded_and_busy_paste_keeps_draft(window):
     assert "最多" in window.status.text()
 
 
+def test_image_attachment_remove_lives_in_hover_badge(window):
+    """图片附件的「×」收进悬停浮层：不再在图片旁边常驻移除按钮。
+
+    悬停缩略图右上角出小叉号，点叉号移除附件且不触发预览；点其余区域仍是预览。
+    """
+    from PySide6.QtCore import QEvent, QPointF, QPoint, Qt
+    from PySide6.QtGui import QColor, QMouseEvent, QImage
+    from PySide6.QtWidgets import QPushButton
+
+    from codepulse.desktop_attachments import ImageAttachmentThumb
+
+    image = QImage(40, 30, QImage.Format.Format_RGB32)
+    image.fill(QColor("#417bab"))
+    window._paste_image(image)
+    assert len(window._attached_images) == 1
+    chip = window.file_chip_buttons[-1]
+    thumbs = chip.findChildren(ImageAttachmentThumb)
+    assert len(thumbs) == 1
+    thumb = thumbs[0]
+    # 旧版在缩略图旁边常驻一枚「×」按钮，新样式芯片里只有缩略图自己。
+    assert chip.findChildren(QPushButton) == [thumb]
+
+    badge = thumb._badge_rect()
+    center = badge.center().toPoint()
+    assert badge.width() <= 16 and thumb.rect().contains(center)   # 小叉号，且落在图内
+
+    def mouse(kind, pos, button):
+        return QMouseEvent(kind, QPointF(pos), thumb.mapToGlobal(QPoint(pos.x(), pos.y())),
+                           button, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier)
+
+    QApplication.sendEvent(thumb, mouse(QEvent.Type.MouseMove, center, Qt.MouseButton.NoButton))
+    assert thumb._badge_hovered
+    QApplication.sendEvent(thumb, QEvent(QEvent.Type.Leave))
+    assert not thumb._badge_hovered
+
+    QApplication.sendEvent(thumb, mouse(QEvent.Type.MouseMove, center, Qt.MouseButton.NoButton))
+    clicked, removed = [], []
+    thumb.clicked.connect(lambda: clicked.append(True))
+    thumb.remove_requested.connect(lambda: removed.append(True))
+    QApplication.sendEvent(thumb, mouse(QEvent.Type.MouseButtonPress, center, Qt.MouseButton.LeftButton))
+    QApplication.sendEvent(thumb, mouse(QEvent.Type.MouseButtonRelease, center, Qt.MouseButton.LeftButton))
+    assert removed and not clicked
+    assert not window._attached_images
+    assert window.attachment_strip.isHidden()
+
+
+def test_image_chip_appears_with_grow_animation(window):
+    """贴图时芯片是长出来的：缩略图从 35% 平滑长到 48×48，老图不重播。"""
+    from PySide6.QtGui import QColor, QImage
+
+    from codepulse.desktop_attachments import THUMB_SIZE, ImageAttachmentThumb
+
+    image = QImage(40, 30, QImage.Format.Format_RGB32)
+    image.fill(QColor("#417bab"))
+    window._paste_image(image)
+    thumb = window.file_chip_buttons[-1].findChildren(ImageAttachmentThumb)[0]
+    assert thumb.width() < THUMB_SIZE.width()   # 刚贴上还在长，不是瞬间撑满
+    QTest.qWait(460)
+    assert (thumb.width(), thumb.height()) == (THUMB_SIZE.width(), THUMB_SIZE.height())
+    assert thumb.parentWidget().height() == 54  # 芯片只比缩略图大一圈
+
+    other = QImage(40, 30, QImage.Format.Format_RGB32)
+    other.fill(QColor("#ba417b"))
+    window._paste_image(other)   # _refresh_attachments 重建全部芯片
+    thumbs = [chip.findChildren(ImageAttachmentThumb)[0] for chip in window.file_chip_buttons]
+    assert len(thumbs) == 2
+    assert thumbs[0].width() == THUMB_SIZE.width()   # 在场老图不重播动画
+    assert thumbs[1].width() < THUMB_SIZE.width()    # 新图在长
+    QTest.qWait(460)
+    assert all((t.width(), t.height()) == (THUMB_SIZE.width(), THUMB_SIZE.height())
+               for t in thumbs)
+
+    window._remove_file(next(iter(window._attached_images)))   # 删掉再贴：重新长
+    window._paste_image(image)
+    thumb = window.file_chip_buttons[-1].findChildren(ImageAttachmentThumb)[0]
+    assert thumb.width() < THUMB_SIZE.width()
+    QTest.qWait(460)
+
+
 def test_cancel_edit_restores_draft_images_and_resend_keeps_old_context(window, monkeypatch):
     from PySide6.QtGui import QImage
     from codepulse.desktop_attachments import encode_image
@@ -1072,8 +1151,10 @@ def test_schedules_workspace_returns_to_saved_session_and_settings(window, monke
     QApplication.processEvents()
     try:
         assert window._settings_dialog is not None
-        assert not window._automation_active
-        assert not page.timer.isActive()
+        # Settings now use a modeless window, preserving the active workspace.
+        assert window._automation_active
+        assert window.main_stack.currentWidget() is page
+        assert page.timer.isActive()
         assert window.navigation_sidebar.isVisible()
     finally:
         if window._settings_dialog is not None:
@@ -2501,7 +2582,9 @@ def test_actual_sdk_agent_and_desktop_stream_then_restore(window, monkeypatch):
         ]
         body = "".join("data: "+json.dumps(event, ensure_ascii=False)+"\n\n" for event in events)
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
-    cfg = ProviderConfig("test", "openai", "test-key", "test-model", context_window=32768)
+    # This exercises SDK streaming and persistence; budget refusal has its own
+    # tests. Leave room for the current built-in tool schemas and output reserve.
+    cfg = ProviderConfig("test", "openai", "test-key", "test-model", context_window=128000)
     window.providers = [cfg]
     window.provider_index = 0
     def factory(_cfg):

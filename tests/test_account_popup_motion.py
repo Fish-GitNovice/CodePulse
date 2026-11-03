@@ -3,7 +3,7 @@
 import pytest
 from PySide6.QtCore import QAbstractAnimation, QEvent, QPoint, QRect, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QGraphicsOpacityEffect, QWidget
 from shiboken6 import isValid
 
 from codepulse import desktop_theme as theme
@@ -57,7 +57,8 @@ def test_account_menu_slides_up_without_horizontal_or_size_jumps(host, mode, fon
     anchor = QRect(chip.mapToGlobal(QPoint()), chip.size())
     assert surface(popup).left() == anchor.left()
     assert popup.width() == ui_px(popup.WIDTH)
-    assert popup.windowOpacity() < .1
+    effect = popup.graphicsEffect()
+    assert isinstance(effect, QGraphicsOpacityEffect) and effect.opacity() < .1
     QApplication.processEvents()
     assert popup._reveal.state() == QAbstractAnimation.State.Running
     # 固定采样同一帧，避免 Windows 首次创建原生窗口时的调度延迟影响断言。
@@ -66,14 +67,15 @@ def test_account_menu_slides_up_without_horizontal_or_size_jumps(host, mode, fon
     assert middle.x() == start.x()
     assert middle.size() == start.size()
     assert middle.y() < start.y()
-    assert .1 < popup.windowOpacity() < 1.
+    assert .1 < effect.opacity() < 1.
     QTest.qWait(MENU_REVEAL_MS + 30)
     final = QRect(popup.geometry())
     assert final.x() == start.x()
     assert final.size() == start.size()
     assert final.y() < middle.y()
     assert surface(popup).bottom() + 1 == anchor.top() - ui_px(MENU_GAP)
-    assert popup.windowOpacity() == 1.
+    # 淡入走内容重绘，收尾后效果器被摘掉：静止态必须是直接绘制的全亮卡片。
+    assert popup.graphicsEffect() is None
     assert window.geometry().contains(final)
 
 
@@ -111,5 +113,5 @@ def test_escape_or_hide_during_reveal_stops_motion_and_allows_reopening(host):
     open_account_menu(chip, None, window)
     QTest.qWait(MENU_REVEAL_MS + 30)
     assert chip.popup.isVisible()
-    assert chip.popup.windowOpacity() == 1.
+    assert chip.popup.graphicsEffect() is None
 

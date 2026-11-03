@@ -97,9 +97,10 @@ def test_settings_subtree_is_not_a_forced_light_island(window):
 
 def choose_mode(dialog, mode):
     from theme_actions import choose_theme
-    choose_theme(dialog.window(), mode)
+    host = dialog.parentWidget().window()
+    choose_theme(host, mode)
     QApplication.processEvents()
-    assert dialog.window().preferences.theme == mode
+    assert host.preferences.theme == mode
 
 
 def test_theme_choices_update_the_existing_page_and_controls(window):

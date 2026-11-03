@@ -50,7 +50,8 @@ def test_every_settings_entry_works_without_stopping_the_turn(window, monkeypatc
         action.trigger()
     QApplication.processEvents()
     dialog = window._settings_dialog
-    assert dialog is not None and window.main_stack.currentWidget() is dialog
+    assert dialog is not None and dialog.isWindow() and dialog.isVisible()
+    assert window.main_stack.currentWidget() is window.chat_panel
     assert window.busy and window.transcript.current is reply
     assert not window._cancel_requested.is_set()
     # 运行中可以换模型（只对下一轮生效），所以选择器保持可点。
@@ -70,7 +71,8 @@ def test_reply_keeps_streaming_under_settings_and_is_complete_on_return(window, 
     dialog = window._settings_dialog
     window.messages.put(ModelEvent(Event(text="第二段继续到达。")))
     drain(window)
-    assert window._settings_dialog is dialog and window.main_stack.currentWidget() is dialog
+    assert window._settings_dialog is dialog and dialog.isVisible()
+    assert window.main_stack.currentWidget() is window.chat_panel
     assert window.transcript.current is reply and window.busy
     dialog.reject()
     window.messages.put(ModelEvent(Event(text="最终回复。")))
@@ -98,7 +100,8 @@ def test_reply_completion_keeps_settings_open_and_preserves_editor_focus(window,
     window.messages.put(Finished())
     drain(window)
     assert not window.busy and not focus_calls
-    assert window._settings_dialog is dialog and window.main_stack.currentWidget() is dialog
+    assert window._settings_dialog is dialog and dialog.isVisible()
+    assert window.main_stack.currentWidget() is window.chat_panel
     assert search.text() == "模型"
     dialog.reject()
 
@@ -110,7 +113,8 @@ def test_prompt_gate_or_background_continuation_does_not_replace_settings(window
     dialog = window._settings_dialog
     window._set_chat_mode(True)
     assert window.showing_chat
-    assert window._settings_dialog is dialog and window.main_stack.currentWidget() is dialog
+    assert window._settings_dialog is dialog and dialog.isVisible()
+    assert window.main_stack.currentWidget() is window.chat_panel
     dialog.reject()
     assert window.main_stack.currentWidget() is window.chat_panel
     window.busy = False
@@ -134,7 +138,8 @@ def test_runtime_preferences_save_for_later_turn_without_replacing_active_agent(
     page = window._settings_builder._models_page
     page._edit(0)
     page._editor._api_key.setText("next-turn-key")
-    page._editor._api_key.editingFinished.emit()
+    # 模型连接沿用现有表单的显式保存；其它通用设置仍然即时保存。
+    page._editor_dialog._save_button.click()
     mode = dialog.findChild(QComboBox, "settingsPermission")
     mode.setCurrentIndex(mode.findData("bypassPermissions"))
     assert dialog.findChild(QSpinBox, "settingsMaxIterations") is None

@@ -138,7 +138,9 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
           'sidebar': '#1b1b1c',
           'sidebar_veil': '#1b1b1c',
           'sidebar_hover': '#242426',
-          'account_card': '#2b2b2b',
+          # 胶囊悬停色压在与列表同色的账号栏（sidebar #1b1b1c）上：底色更暗，
+          # #3a3a3c 的灰阶差足够读出「悬停在这条上」。
+          'account_card': '#3a3a3c',
           'account_avatar': '#0fbfa6',
           'account_avatar_ink': '#ffffff',
           'sidebar_selected': _DARK_SELECTION,

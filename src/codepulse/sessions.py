@@ -671,6 +671,8 @@ def _message_to_dict(m: Message) -> dict:
         **({"attachment_context": m.attachment_context} if m.attachment_context else {}),
         **({"turn_status": m.turn_status} if m.turn_status else {}),
         **({"turn_error": m.turn_error} if m.turn_error else {}),
+        **({"completion_report": m.completion_report} if m.completion_report else {}),
+        **({"steering_id": m.steering_id} if m.steering_id else {}),
         **({"images": [{"media_type": image.media_type, "data": image.data, "name": image.name} for image in m.images]} if m.images else {}),
         **({"created_at": m.created_at} if m.created_at is not None else {}),
     }
@@ -710,6 +712,8 @@ def _message_from_dict(d: dict) -> Message:
         attachment_context=d.get("attachment_context", ""),
         turn_status=d.get("turn_status", ""),
         turn_error=d.get("turn_error", ""),
+        completion_report=d.get("completion_report", {}) if isinstance(d.get("completion_report"), dict) else {},
+        steering_id=d.get('steering_id', '') if isinstance(d.get('steering_id'), str) else '',
         created_at=stamp,
     )
 

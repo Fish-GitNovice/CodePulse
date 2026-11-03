@@ -50,6 +50,9 @@ def glyph(name, color, dpr=1, size=18):
 
 
 class NavigationSidebar(QFrame):
+    # 悬浮账号栏（`AccountFooter`）：不进侧栏布局，由 resizeEvent 钉在底缘。
+    account_footer = None
+
     def _set_scrollbar_hover(self, hovered):
         scroll = self.findChild(QScrollArea, 'navigationScroll')
         if scroll is None:
@@ -61,6 +64,23 @@ class NavigationSidebar(QFrame):
         bar.style().unpolish(bar)
         bar.style().polish(bar)
         bar.update()
+
+    def _place_account_footer(self):
+        footer = self.account_footer
+        if footer is None:
+            return
+        footer.adjustSize()
+        height = max(1, footer.sizeHint().height())
+        footer.setGeometry(0, max(0, self.height() - height), self.width(), height)
+        # 滚动区（视口与滚动条）止于账号栏上缘：列表和滚动把手都不再伸到
+        # 底部栏的背后——参考界面里把手到栏顶就停了。
+        layout = self.layout()
+        if layout is not None and layout.contentsMargins().bottom() != height:
+            layout.setContentsMargins(0, 0, 0, height)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._place_account_footer()
 
     def enterEvent(self, event):
         self._set_scrollbar_hover(True)
@@ -838,13 +858,11 @@ class HeadingRow(QWidget):
 def build_navigation(n):
     w = n.w
     side = QVBoxLayout(w.navigation_sidebar)
-    # 侧栏右缘不画线，内容直接顶到边（原先留 1px 给那条分割线让位）。
-    # 底部这 8 同时是账号胶囊**下方**的留白，胶囊**上方**必须取同一个值
-    # （见下面 footer 里的 `chip_layout`）：一边 6 一边 8 的话，胶囊在 150%
-    # 缩放下看着就是上紧下松。
-    side.setContentsMargins(0, 0, 0, FOOTER_PAD)
-    # 滚动视口下沿直接接账号分隔线；统一的 8px spacing 会让最后一行
-    # 在线上方提前截断。顶栏与滚动区之间的间距单独保留。
+    # 滚动视口一直伸到侧栏底缘：底部账号栏是悬浮在列表上方的覆盖层，不占
+    # 布局里的一行，列表行从栏的背后穿过——栏顶那条被裁掉一半的行正是
+    # 分层感的来源。原先视口止于账号分隔线，列表和栏是两块拼接的面，
+    # 中间一条 1px 硬线，怎么调都是平的。
+    side.setContentsMargins(0, 0, 0, 0)
     side.setSpacing(0)
     header = QWidget()
     header_layout = QVBoxLayout(header)
@@ -985,7 +1003,11 @@ def build_navigation(n):
     # 这一区是跨空间的扁平清单，头顶紧挨着的就是分区标题，缩进对不上就会看出
     # 整列往右偏了 24px。空间树里的会话行仍按 36 对齐空间名。
     w.recent_box.setProperty("titleInset", HEADING_TEXT_INSET)
-    w.recent_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+    # 纵向 Fixed：高度由 HeightDisclosure 用 min/max 钉死（fit_height），布局
+    # 必须认这个高度——原先的 Ignored 让布局把列表当 0 高，它后面再排别的
+    # 行（「查看更多」）就会被叠进列表里。Ignored 只有在列表后面什么都不排
+    # 时才碰巧不出事。
+    w.recent_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
     w.recent_box.setItemDelegate(ConversationDelegate(w.recent_box))
     w.recent_box.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     w.recent_box.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -999,12 +1021,26 @@ def build_navigation(n):
     n.bind_listing(w.recent_box)
     sections.addWidget(w.recent_box)
     w.recent_reveal = HeightDisclosure(w.recent_box, fit_height=True)
+    # ── 「查看更多 / 收起」行 ─────────────────────────────────
+    # 最近区超出 SidebarNavigation.RECENT_VISIBLE 条时，余下的收进这一行
+    # （参考界面同款）。可见性与文案由 `sync_recent_more_row` 统一刷：
+    # 会话刷新与标题折叠开关都会调它；「最近」区折叠时它跟着藏。
+    w.recent_more = QPushButton("查看更多")
+    w.recent_more.setObjectName('recentMoreRow')
+    w.recent_more.setCursor(Qt.CursorShape.PointingHandCursor)
+    w.recent_more.setFixedHeight(30)
+    w.recent_more.hide()
+    theme.style_widget(w.recent_more,
+        "QPushButton { text-align:left; color:@muted; background:transparent; border:0;"
+        f" padding:0 0 0 {HEADING_TEXT_INSET}px; font-size:12px; }}"
+        "QPushButton:hover { color:@ink; }")
+    w.recent_more.clicked.connect(n.toggle_recent_show_all)
+    sections.addWidget(w.recent_more)
     sections.addStretch()
     # ── 账号入口 ──────────────────────────────────────────────
     # 侧栏底部原来是整行的「设置」。参考图把它换成一枚账号胶囊（圆形头像 + 号码），
     # 点它弹出账号面板，「设置」作为面板里的一项——Ctrl+, 与文件菜单入口照旧。
-    from .desktop_account import AccountChip, open_account_menu
-    from .desktop_account import _Rule as SidebarRule
+    from .desktop_account import AccountChip, AccountFooter, open_account_menu
     account_chip = AccountChip(w.current_account())
     account_chip.setObjectName('accountChip')
     # checkable 只作为"设置页正开着"的状态位：胶囊自己不画选中态。
@@ -1015,30 +1051,30 @@ def build_navigation(n):
         lambda _checked=False: open_account_menu(account_chip, w.account_store(), w))
     n.account_chip = account_chip
     n.settings_destination = account_chip
-    footer = QWidget()
-    footer.setObjectName('accountFooter')
+    # ── 悬浮账号栏 ────────────────────────────────────────────
+    # 参考界面（用户截图）把底部账号区做成浮在列表上的一层：列表行从栏的背后
+    # 穿过。2026-11-03 用户先定稿「把分层统一颜色」（渐变投影带在 150% 缩放下
+    # 横穿栏的中部、把颜色劈成两半），再按参考截图把表面从抬高一档的 `sheet`
+    # 换成与列表同色的 `sidebar`（AccountFooter 自绘），账号区与列表连成一块。
+    # 锚定交给 NavigationSidebar.resizeEvent。
+    footer = AccountFooter()
     footer_layout = QVBoxLayout(footer)
-    # 参考图在账号区上方压了一条细线：账号区靠线跟会话区隔开，不靠留白。
-    # 这条线是侧栏下缘的一道边，所以通宽压到左右缘——原先左右各缩 12 的话，它
-    # 读起来像浮在账号区上方的一小截，而不是这条边本身。
-    # 右缘留 1 逻辑像素不画：侧栏最外那一列必须保持纯底色
-    # （`test_sidebar_edge_stays_flat_beside_opaque_scroll_gutter` 守着），
-    # 通宽的线会把右缘涂花。
-    footer_layout.setContentsMargins(0, 0, 1, 0)
+    # 整栏一块平色，边距归零：胶囊上下的留白全部由 chip_row 的 FOOTER_PAD
+    # 给出，两边相等（2026-11-02 用户报过「底色上下留白不一样」）。
+    footer_layout.setContentsMargins(0, 0, 0, 0)
     footer_layout.setSpacing(0)
-    divider = SidebarRule(token="line", hairline=True)
-    divider.setObjectName('accountFooterDivider')
-    footer_layout.addWidget(divider)
     chip_row = QWidget()
     chip_layout = QVBoxLayout(chip_row)
-    # 线下面留 `FOOTER_PAD`，和侧栏底边距一样：胶囊上方（离分隔线）与下方
-    # （离侧栏底缘）的留白必须相等，否则胶囊看着就往一边坠。原先这里是 6、
-    # 底下是 8，150% 缩放下差 3 物理像素，肉眼能看出上紧下松。
-    # 底色向左右扩展，头像和文字的留白由胶囊内部控制。
-    chip_layout.setContentsMargins(8, FOOTER_PAD, 8, 0)
+    # 胶囊上下留白用同一个 FOOTER_PAD：一边 6 一边 8 的话，150% 缩放下
+    # 能看出胶囊往上贴、往下坠。底色向左右扩展，头像和文字的留白由
+    # 胶囊内部控制。
+    chip_layout.setContentsMargins(8, FOOTER_PAD, 8, FOOTER_PAD)
     chip_layout.addWidget(account_chip)
     footer_layout.addWidget(chip_row)
-    side.addWidget(footer)
+    footer.setParent(w.navigation_sidebar)
+    footer.raise_()
+    w.navigation_sidebar.account_footer = footer
+    w.navigation_sidebar._place_account_footer()
     n.scope = QTabBar(w)
     n.scope.addTab("全部会话")
     n.scope.addTab("当前项目")

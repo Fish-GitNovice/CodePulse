@@ -34,12 +34,14 @@ def mutation_uncertain(result, read_only=False):
             'tool_filtered', 'path_outside_project', 'plan_mode_blocked', 'file_not_found', 'not_a_file',
             'file_exists', 'shell_unavailable', 'shell_start_error', 'process_protected', 'video_generation_not_configured',
             'video_generation_config_error', 'image_generation_not_configured', 'project_instructions_required',
-            'automation_precondition'}
+            'automation_precondition', 'local_state_changed', 'user_steering_pending'}
     return result.is_error and not read_only and result.code not in safe
 
 
 def result_status(result, read_only=False):
     """The same factual execution state for the journal and UI metadata."""
+    if result.code == 'user_steering_pending':
+        return 'not_applied'
     return ('uncertain' if mutation_uncertain(result, read_only) else
             'failed' if result.is_error else 'completed')
 
@@ -67,14 +69,19 @@ class ExecutionJournal:
                     PRIMARY KEY(run_id, tool_id)
                 );
                 CREATE INDEX IF NOT EXISTS execution_step_run ON steps(run_id);
+                CREATE TABLE IF NOT EXISTS steering_inputs (
+                    id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
+                    content TEXT NOT NULL, status TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS steering_input_run ON steering_inputs(run_id);
             ''')
             db.execute('BEGIN IMMEDIATE')
             if 'arguments' not in {column['name'] for column in db.execute('PRAGMA table_info(steps)')}:
                 db.execute("ALTER TABLE steps ADD COLUMN arguments TEXT NOT NULL DEFAULT '{}'")
 
     @contextmanager
-    def connect(self):
-        db = sqlite3.connect(self.path, timeout=10)
+    def connect(self, *, timeout=10):
+        db = sqlite3.connect(self.path, timeout=timeout)
         db.row_factory = sqlite3.Row
         try:
             with db:
@@ -112,8 +119,27 @@ class ExecutionJournal:
         with self.connect() as db:
             db.execute('UPDATE executions SET messages=?,status=?,report=?,updated=? WHERE id=? AND project=?',
                        (self._messages(run_id, messages), status, encoded(report or {}), stamp(), run_id, self.project))
+            for message in messages:
+                if message.steering_id and message.turn_status != 'steering_pending':
+                    db.execute("UPDATE steering_inputs SET status='processed' WHERE id=? AND status='pending'",
+                               (message.steering_id,))
         if status != 'running':
             self._prefixes.pop(run_id, None)
+
+    def accept_steering(self, run_id: str, text: str) -> str:
+        identity = uuid4().hex
+        # A busy journal must leave the draft intact, not freeze the GUI.
+        with self.connect(timeout=0.25) as db:
+            run = db.execute('SELECT status FROM executions WHERE id=? AND project=?',
+                             (run_id, self.project)).fetchone()
+            if run is None or run['status'] != 'running':
+                return ''
+            db.execute("INSERT INTO steering_inputs VALUES (?,?,?,'pending')", (identity, run_id, text))
+        return identity
+
+    def reject_steering(self, identity: str) -> None:
+        with self.connect() as db:
+            db.execute("UPDATE steering_inputs SET status='blocked' WHERE id=?", (identity,))
 
     @contextmanager
     def claim(self, run_id):
@@ -167,10 +193,12 @@ class ExecutionJournal:
             if row is None:
                 raise ValueError('当前工作区没有这个执行记录')
             steps = db.execute('SELECT * FROM steps WHERE run_id=? ORDER BY rowid', (run_id,)).fetchall()
+            steering = db.execute('SELECT * FROM steering_inputs WHERE run_id=? ORDER BY rowid', (run_id,)).fetchall()
         saved = json.loads(row['messages'])
         messages = self.messages.load(saved['tail']) if isinstance(saved, dict) else saved
         return {**dict(row), 'messages': messages, 'policy': json.loads(row['policy']),
-                'report': json.loads(row['report']), 'steps': [dict(step) for step in steps]}
+                'report': json.loads(row['report']), 'steps': [dict(step) for step in steps],
+                'steering': [dict(item) for item in steering]}
 
     def list(self):
         with self.connect() as db:
@@ -218,6 +246,17 @@ class ExecutionJournal:
         if run['status'] in {'completed', 'answered'}:
             raise ValueError('此任务已完成；重复执行请创建新任务')
         messages = [_message_from_dict(message) for message in run['messages']]
+        # A rejection can commit before the next conversation checkpoint. Its
+        # durable decision wins over an old pending message, including messages
+        # originally accepted by an ancestor execution before continuation.
+        with self.connect() as db:
+            blocked = {message.steering_id for message in messages
+                       if message.steering_id and message.turn_status == 'steering_pending'
+                       and db.execute("SELECT 1 FROM steering_inputs s JOIN executions e ON e.id=s.run_id "
+                                      "WHERE s.id=? AND e.project=? AND s.status='blocked'",
+                                      (message.steering_id, self.project)).fetchone()}
+        if blocked:
+            messages = [message for message in messages if message.steering_id not in blocked]
         # Recover the exact returned results, even if a process died between
         # the tool commit and the normal conversation checkpoint.
         steps = {step['tool_id']: step for step in run['steps']}
@@ -259,6 +298,11 @@ class ExecutionJournal:
                     missing.append(ToolResultBlock(call.tool_use_id, text, not (step and step['status'] == 'completed')))
             if missing:
                 rebuilt.append(Message('user', '', tool_results=missing))
+        present = {message.steering_id for message in rebuilt if message.steering_id}
+        for item in run['steering']:
+            if item['status'] == 'pending' and item['id'] not in present:
+                rebuilt.append(Message('user', item['content'], turn_status='steering_pending',
+                                       steering_id=item['id']))
         return Conversation.from_messages(rebuilt), run
 
     def completed_mutations(self, run_id):
@@ -314,6 +358,7 @@ class ExecutionJournal:
                     tracker.position += 1
                     tracker.operations[(operation['tool'], operation['target'])] = {
                         **operation, 'position': tracker.position}
+        tracker.invalidate_restored_evidence()
         return tracker
 
 

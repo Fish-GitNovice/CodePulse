@@ -368,13 +368,16 @@ def test_tool_validation_does_not_start_service(tmp_path, monkeypatch):
     assert result.code == 'path_outside_project'
 
 
-@pytest.mark.parametrize('mode,expected', [('default', 'needs_attention'), ('acceptEdits', 'completed')])
-def test_unattended_agent_retains_permission_and_saves_result(tmp_path, monkeypatch, mode, expected):
+@pytest.mark.parametrize('mode,allow_read,expected', [
+    ('default', True, 'needs_attention'), ('acceptEdits', True, 'completed'), ('acceptEdits', False, 'partial')])
+def test_unattended_agent_retains_permission_and_saves_result(tmp_path, monkeypatch, mode, allow_read, expected):
     from codepulse.automation.runner import execute_agent
     from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
     from test_agent import FakeProvider
     provider = FakeProvider([
         [ToolCallComplete('w', 'write', {'path': 'output.txt', 'content': 'actual'}), StreamEnd(stop_reason='tool_calls')],
+        [ToolCallComplete('v', 'verify_task', {'checks': [
+            {'kind': 'file_contains', 'path': 'output.txt', 'contains': 'actual'}]}), StreamEnd(stop_reason='tool_calls')],
         [TextDelta('执行结果已核对。'), StreamEnd()],
     ])
     provider.context_window = 100_000
@@ -382,7 +385,8 @@ def test_unattended_agent_retains_permission_and_saves_result(tmp_path, monkeypa
     monkeypatch.setattr('codepulse.llm.new_provider', lambda _: provider)
     store = Store(tmp_path / 'home')
     spec = definition(kind='agent')
-    spec['execution'] = {'permission_mode': mode, 'allowed_tools': ['read', 'write', 'schedule', 'ask_user'],
+    spec['execution'] = {'permission_mode': mode,
+                         'allowed_tools': ['write', 'schedule', 'ask_user'] + (['read'] if allow_read else []),
                          'provider_name': 'test', 'provider_model': 'test'}
     store.put('a' * 32, str(tmp_path), spec)
     run_id = store.begin(store.get('a' * 32))
@@ -393,6 +397,7 @@ def test_unattended_agent_retains_permission_and_saves_result(tmp_path, monkeypa
     assert run['status'] == expected, run['result']
     assert (tmp_path / 'output.txt').exists() == (mode == 'acceptEdits')
     assert not {'schedule', 'schedule_list', 'ask_user'} & {d['name'] for d in provider.requests[0][1]}
+    assert 'verify_task' in {d['name'] for d in provider.requests[0][1]}
 
 
 def test_unattended_run_can_declare_its_deliverable(tmp_path, monkeypatch):
@@ -533,6 +538,11 @@ def test_agent_runs_in_real_subprocess_with_local_model_and_file_output(tmp_path
                 delta = {'role': 'assistant', 'tool_calls': [{'index': 0, 'id': 'write-output', 'type': 'function',
                          'function': {'name': 'write', 'arguments': json.dumps({'path': 'report.txt', 'content': 'real scheduled output'})}}]}
                 reason = 'tool_calls'
+            elif len(received) == 2:
+                delta = {'role': 'assistant', 'tool_calls': [{'index': 0, 'id': 'verify-output', 'type': 'function',
+                         'function': {'name': 'verify_task', 'arguments': json.dumps({'checks': [
+                             {'kind': 'file_contains', 'path': 'report.txt', 'contains': 'real scheduled output'}]})}}]}
+                reason = 'tool_calls'
             else:
                 delta, reason = {'role': 'assistant', 'content': 'Saved report.txt successfully.'}, 'stop'
             chunk = {'id': 'test', 'object': 'chat.completion.chunk', 'created': 1, 'model': 'local-test',
@@ -570,7 +580,7 @@ def test_agent_runs_in_real_subprocess_with_local_model_and_file_output(tmp_path
         assert result['status'] == 'completed', result
         assert (project / 'report.txt').read_text() == 'real scheduled output'
         assert 'Saved report' in result['result']
-        assert len(received) == 2
+        assert len(received) == 3
     finally:
         server.shutdown()
         server.server_close()

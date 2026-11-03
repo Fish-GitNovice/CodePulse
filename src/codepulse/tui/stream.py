@@ -62,12 +62,18 @@ async def consume_stream(app) -> None:
         )
         from ..model_scope import execution_source
         agent.model_source = execution_source(app)
+        app._active_agent = agent
         # 进入 Worktree 后，本轮所有工具调用都以副本目录为工作目录（explicit cwd，
         # 不改进程 cwd）；没进 Worktree 时 with_cwd("") 是空操作。后台任务按会话
         # 归属记账，退出时按会话终止，和桌面端共用同一层。
         with with_cwd(app.active_cwd), background_scope(app.cwd, getattr(app, "session_id", "")):
             async with aclosing(app.session_controller.run(agent, mode=app.turn_mode)) as stream:
                 async for event in stream:
+                    if getattr(event, 'user_message', ''):
+                        from .view import user_block
+                        app.query_one('#log', Transcript).finish_typing()
+                        app.query_one('#log', Transcript).write(user_block(event.user_message))
+                        app.cur_reply = ''
                     if app._session_closing:
                         return
                     # 过程详情：轮次 / 首个输出时刻 / 本轮累计 token。状态行和
@@ -141,3 +147,5 @@ async def consume_stream(app) -> None:
     except Exception as err:  # 分类异常统一在此展示：显示错误但不退出
         if not app._session_closing:
             app.finish_with_error(err)
+    finally:
+        app._active_agent = None

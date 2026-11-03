@@ -3,6 +3,7 @@ from collections import deque
 from hashlib import sha256
 import json
 import re
+from urllib.parse import urlsplit
 
 from ..llm import ToolCallComplete, ToolResultBlock
 
@@ -25,6 +26,14 @@ def _failure_key(call, result):
     """Compare actual diagnostics, not the spelling of a failed invocation."""
     payload = _payload(result.content)
     scope = call.arguments.get('path', call.arguments.get('url', ''))
+    url = call.arguments.get('url')
+    if isinstance(url, str):
+        try:
+            parsed = urlsplit(url)
+            if parsed.scheme in {'http', 'https'} and parsed.hostname:
+                scope = (parsed.scheme, parsed.hostname, parsed.port, parsed.path or '/')
+        except ValueError:
+            pass
     if isinstance(payload, dict) and 'exit_code' in payload:
         parts = [payload.get('stderr') or '', payload.get('stdout') or '']
         diagnostic = '\n'.join(part if isinstance(part, str) else json.dumps(
@@ -39,6 +48,8 @@ def _failure_key(call, result):
     command = call.arguments.get('command')
     if isinstance(command, str) and command:
         diagnostic = diagnostic.replace(command, '<command>')
+    if isinstance(url, str) and url:
+        diagnostic = diagnostic.replace(url, '<url>')
     diagnostic = re.sub(r'\s+', ' ', diagnostic).strip()
     return sha256(json.dumps([call.tool_name, scope, diagnostic], ensure_ascii=False).encode('utf-8')).digest()
 
@@ -81,6 +92,9 @@ class ToolProgress:
         self.routine_success = False
         self.preview_failures = 0
         self._warning_due = False
+        self.failure_counts = {}
+        self.failure_actions = {}
+        self.repeated_failures = 0
 
     @property
     def warning_due(self):
@@ -88,9 +102,15 @@ class ToolProgress:
 
     @property
     def stalled(self):
-        return self.stale_rounds >= 5 or self.failure_rounds >= 4 or self.preview_failures >= 6
+        return (self.stale_rounds >= 5 or self.failure_rounds >= 4
+                or self.preview_failures >= 6 or self.repeated_failures >= 5)
 
     def continuation_reminder(self):
+        recovery = ('\n已重复出现相同失败证据。先判断是参数/环境错误、访问限制、网络故障还是目标不存在；'
+                    '使用读取日志、检查实际状态或其他可用来源取得新证据，再选择不同方案。'
+                    '不要只换命令拼写、URL 参数或无关检查重置失败计数。'
+                    '涉及发送、提交、删除或生成时，先确认原操作是否生效；无法核实则报告阻塞。'
+                    if self.failure_rounds >= 1 or max(self.failure_counts.values(), default=0) >= 2 else '')
         preview = ('\n本机预览启动/访问已失败至少三次；先读取日志、确认入口和实际监听状态，'
                    '不要继续只换端口或命令写法。静态 HTML 使用 start_preview；'
                    '不能把启动进程退出码 0 当作服务探活成功。' if self.preview_failures >= 3 else '')
@@ -98,7 +118,7 @@ class ToolProgress:
                 + json.dumps(list(self.latest), ensure_ascii=False, separators=(',', ':'))
                 + '\n直接依据工具结果执行下一步或交付结论；保留已有进度，不重新复述用户需求和完整计划。'
                   '写入成功只代表文件已保存；检查与交互验收仍需根据用户目标继续，'
-                  '不能将工具成功当作成品质量通过。' + preview)
+                  '不能将工具成功当作成品质量通过。' + recovery + preview)
 
     def observe(self, calls: list[ToolCallComplete], results: list[ToolResultBlock]) -> int:
         previous_failures = self.failure_rounds
@@ -108,6 +128,7 @@ class ToolProgress:
         new_success = False
         known = set().union(*self.recent)
         routine = []
+        current_failures = set()
         for call in calls:
             result = by_id.get(call.tool_id)
             if result is None:
@@ -135,6 +156,17 @@ class ToolProgress:
                 failure = _failure_key(call, result)
                 if failure is not None:
                     failures.add(failure)
+                    current_failures.add(failure)
+                    # Unrelated successful reads cannot erase a recurring
+                    # failure. Only a success of the failed action clears it.
+                    self.failure_counts[failure] = self.failure_counts.get(failure, 0) + 1
+                    self.failure_actions.setdefault(failure, set()).add(self._action_key(call))
+            else:
+                action = self._action_key(call)
+                for failure, actions in list(self.failure_actions.items()):
+                    if action in actions:
+                        self.failure_counts.pop(failure, None)
+                        self.failure_actions.pop(failure, None)
             routine.append(_routine_success(call, result))
             self.completed += 1
             self.latest.append({'tool': call.tool_name, 'id': call.tool_id[:80],
@@ -149,7 +181,18 @@ class ToolProgress:
             self.failure_rounds = self.failure_rounds + 1 if failures <= known_failures else 0
         if failures:
             self.failures.append(failures)
-        self._warning_due = self.stale_rounds == 3 or (self.failure_rounds == 2 and previous_failures != 2)
+        while len(self.failure_counts) > 32:
+            oldest = next(iter(self.failure_counts))
+            self.failure_counts.pop(oldest)
+            self.failure_actions.pop(oldest, None)
+        self.repeated_failures = max((self.failure_counts.get(key, 0) for key in current_failures), default=0)
+        self._warning_due = (self.stale_rounds == 3 or self.repeated_failures == 3
+                             or (self.failure_rounds == 2 and previous_failures != 2))
         self.routine_success = bool(routine) and len(routine) == len(calls) and all(routine) and not self.stalled
         self.recent.append(evidence)
         return self.stale_rounds
+
+    @staticmethod
+    def _action_key(call: ToolCallComplete) -> bytes:
+        return sha256(json.dumps([call.tool_name, call.arguments], sort_keys=True,
+                                 ensure_ascii=False).encode('utf-8')).digest()

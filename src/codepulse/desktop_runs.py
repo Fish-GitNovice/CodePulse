@@ -113,6 +113,12 @@ class DesktopRuns:
     def find(self, project, session_id):
         return self.runs.get(session_key(project, session_id))
 
+    def steer(self, text):
+        run = self.current()
+        agent = getattr(run.runner, 'agent', None) if run is not None and run.running else None
+        steer = getattr(agent, 'steer', None)
+        return bool(callable(steer) and steer(text))
+
     def start(self, target="_run_turn", args=()):
         w = self.window
         view = w.conversation_view

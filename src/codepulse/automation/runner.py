@@ -185,10 +185,11 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
             allowed = [name for name in allowed if name in current_allowed]
         denied = ['schedule', 'schedule_list', 'ask_user', 'continue_task']
         allowed = [name for name in allowed if name not in denied]
-        # deliver 只是把成品登记成产物，不写文件；它跟主应用一样常开。
-        # 老任务存的工具清单里没有它，这里补上，免得提示词要求登记却调用不到。
-        if 'deliver' not in allowed:
-            allowed.append('deliver')
+        # 旧任务清单也要能登记和验收成果。verify_task 内部仍逐项检查
+        # read/browser 等原工具权限，开放入口不会扩大任务的读取范围。
+        for name in ('deliver', 'verify_task'):
+            if name not in allowed:
+                allowed.append(name)
         system = build_system_prompt(instructions=load_instructions(project),
                                      memory=MemoryManager(project).build_system_reminder(),
                                      skills_catalog=render_skills_catalog(catalog.to_prompt_records()))

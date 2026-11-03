@@ -292,6 +292,12 @@ class ConversationDelegate(QStyledItemDelegate):
 
 
 class SidebarNavigation:
+    # 「查看更多」折叠（参考界面同款）：最近区默认只列这么多条、空间树默认只
+    # 列这么多行，余下的收进一行「查看更多 (N)」，点开看全部、再点「收起」
+    # 折回。状态记进设置，重开应用保持。
+    RECENT_VISIBLE = 30
+    SPACES_VISIBLE = 5
+
     def __init__(self, window):
         self.w = w = window
         self.project_actions = ProjectActions(self)
@@ -299,6 +305,11 @@ class SidebarNavigation:
         self.collapsed_projects = set()
         self._active_project = w.project
         self.show_all = set()
+        settings = getattr(w, "_settings", None)
+        self.recent_show_all = bool(settings.value("navigation/recentShowAll", False, type=bool)) \
+            if settings is not None else False
+        self.spaces_show_all = bool(settings.value("navigation/spacesShowAll", False, type=bool)) \
+            if settings is not None else False
         self.entries = []
         self.project_lists = {}
         self.project_groups = {}
@@ -638,8 +649,10 @@ class SidebarNavigation:
                     tree.setUpdatesEnabled(True)
         # 标题记的是**空间（项目）数量**，不是会话数（会话数在每行末尾）。默认
         # 工作区是内置空间，不计入——它只是会话的兜底去处。折叠箭头由
-        # SectionHeading 自己画，不进文本；计数在这里即时刷新。
-        spaces = len([project for project in w.project_buttons
+        # SectionHeading 自己画，不进文本；计数在这里即时刷新。计数从注册表
+        # 取而不是数可见行：空间树折叠后（查看更多），藏起来的行不在
+        # `project_buttons` 里，但总数照旧要报。
+        spaces = len([project for project in w.project_registry.ordered_projects()
                       if project != w.project_registry.general_project])
         w.projects_heading.setText(f"空间 ({spaces})" if spaces else "空间")
         w.projects_heading.setToolTip(
@@ -696,10 +709,32 @@ class SidebarNavigation:
         general = w.project_registry.general_project
         if general is not None and (grouped.get(general) or w.project == general):
             self._project_row(general, grouped.get(general, []), title="默认工作区", symbol="project")
-        # 一格一个空间，平铺。旧版按「置顶 / 分区」分组，但这两档的状态只有右键
-        # 菜单能改；菜单收成三项后它们没有入口了，分组头就只是留在界面上的旧状态。
-        for project in w.project_registry.ordered_projects():
+        # 空间树折叠：默认工作区不计入限额、始终可见；用户空间超过
+        # SPACES_VISIBLE 个时只列前 5 个，余下的收进「查看更多 (N)」，
+        # 点开看全部、再点「收起」折回（参考界面同款）。标题上的计数
+        # 始终是空间总数，不随折叠变。
+        projects = w.project_registry.ordered_projects()
+        overflow = len(projects) - self.SPACES_VISIBLE
+        if overflow > 0 and not self.spaces_show_all:
+            active_user_project = w.project in projects
+            projects = projects[:self.SPACES_VISIBLE]
+            if active_user_project and w.project not in projects:
+                # 当前空间被折掉的话，正在看的上下文（高亮、会话子列表）就
+                # 消失了：把它顶进可见列表的最后一格，隐掉排第五的那个。
+                # 默认工作区已单列在上方，不应再插进普通空间列表。
+                projects[-1] = w.project
+        for project in projects:
             self._project_row(project, grouped[project])
+        if overflow > 0:
+            more = self.utility("收起" if self.spaces_show_all else f"查看更多 ({overflow})",
+                                lambda _=False: self.toggle_spaces_show_all(),
+                                "展开或收起空间列表")
+            more.setObjectName('spacesMoreRow')
+            theme.style_widget(more,
+                "QPushButton { text-align:left; color:@muted; background:transparent; border:0;"
+                " padding:0 0 0 12px; font-size:12px; }"
+                "QPushButton:hover { color:@ink; }")
+            w.project_tree_layout.addWidget(more)
         w.project_tree_layout.addStretch(1)
         # 刚建出来的控件带 WA_WState_Hidden：不 show() 的话布局把它们当空项跳过，
         # 树的高度会算成 0，滚动区永远不出滚动条。老版本也是靠这一手。
@@ -942,6 +977,45 @@ class SidebarNavigation:
             True, count * typography.ui_px(ConversationDelegate.COMPACT_ROW_HEIGHT) + 2, animate=True)
         if group.session_body.reveal.animation.state() != group.session_body.reveal.animation.State.Running:
             self._finish_session_reveal(project, group)
+
+    def toggle_recent_show_all(self):
+        """最近区「查看更多 / 收起」：截断显示与全量之间切换，状态记进设置。"""
+        self._hide_session_card()
+        self.recent_show_all = not self.recent_show_all
+        settings = getattr(self.w, "_settings", None)
+        if settings is not None:
+            settings.setValue("navigation/recentShowAll", self.recent_show_all)
+        # 签名里含展开态，置空强制下一轮刷新重建行。
+        self.w.recent_box.recent_signature = None
+        self.w.conversation_view._refresh_sessions()
+
+    def toggle_spaces_show_all(self):
+        """空间树「查看更多 / 收起」：截断显示与全量之间切换，状态记进设置。"""
+        self._hide_session_card()
+        self.spaces_show_all = not self.spaces_show_all
+        settings = getattr(self.w, "_settings", None)
+        if settings is not None:
+            settings.setValue("navigation/spacesShowAll", self.spaces_show_all)
+        self._project_snapshot = None
+        self.refresh_projects()
+
+    def sync_recent_more_row(self):
+        """「查看更多」行的可见性与文案：跟着会话数、展开态与标题折叠态走。
+
+        由会话刷新与「最近」标题的折叠开关共同调用；行本身在 build_navigation
+        里建，本函数是它唯一的驱动方。折叠判断用标题的**勾选态**而不是
+        `isVisible()`——启动路径上首次会话刷新发生在窗口上屏之前，那时
+        什么都是不可见的，拿它判断会把行错误地藏到下次刷新为止。
+        """
+        w = self.w
+        more = getattr(w, "recent_more", None)
+        if more is None:
+            return
+        overflow = len(self.entries) - self.RECENT_VISIBLE
+        visible = bool(w.recent_heading.isChecked() and overflow > 0)
+        more.setVisible(visible)
+        if overflow > 0:
+            more.setText("收起" if self.recent_show_all else f"查看更多 ({overflow})")
 
     def new_chat_in_project(self, project):
         """空间行尾的「+」：切到这个空间，停在一条空白会话上。

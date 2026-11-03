@@ -503,7 +503,8 @@ def test_open_settings_is_available_while_busy(window):
         QApplication.processEvents()
         dialog = window._settings_dialog
         assert dialog is not None
-        assert window.main_stack.currentWidget() is dialog
+        assert dialog.isWindow() and dialog.isVisible()
+        assert window.main_stack.currentWidget() is window.chat_panel
         assert window.busy
         window.open_settings()
         QApplication.processEvents()
@@ -539,19 +540,20 @@ def test_settings_dialog_is_populated_and_fits_on_screen(window):
 
 
 @pytest.mark.parametrize("size", [(940, 640), (1280, 820), (1660, 960)])
-def test_settings_page_fills_remaining_area_at_different_sizes(window, size):
+def test_settings_window_fits_over_the_chat_at_different_sizes(window, size):
     from PySide6.QtWidgets import QPushButton, QScrollArea
+    from codepulse.glass.dialog import visible_dialog_area
     window.resize(*size)
     window._open_settings_now()
     QApplication.processEvents()
     dialog = window._settings_dialog
     assert dialog is not None
-    # 设置页嵌在 main_stack 里，必须正好铺满内容区。
-    assert dialog.geometry() == window.main_stack.contentsRect()
-    assert not window.chat_panel.isVisible()
+    assert dialog.isWindow() and visible_dialog_area(dialog).contains(dialog.frameGeometry())
+    assert window.chat_panel.isVisible()
+    assert window.main_stack.indexOf(dialog) == -1
     # 导航栏不再随窗口宽度自动收起（显隐只归工具栏开关），窄窗下同样可见。
     assert window.navigation_sidebar.isVisible()
-    # 设置页没有「保存 / 取消 / 返回对话」：控件一变就落盘，离开用 Esc 或再次点击设置入口。
+    # 内部仍然即改即存，标题栏关闭按钮是新增的外壳操作。
     texts = {button.text() for button in dialog.findChildren(QPushButton)}
     assert "返回对话" not in texts
     assert "保存" not in texts and "取消" not in texts
@@ -702,48 +704,53 @@ def _open_settings_from_account_menu(window):
 
 
 def test_account_chip_sits_at_the_bottom_left(window):
-    """账号胶囊占侧栏底部整行（上方是分隔线），列表不能占用这一行。
+    """账号胶囊住在悬浮账号栏里：栏钉在侧栏底缘，列表从栏背后穿过。
 
-    分隔线是侧栏的一道边（通宽压到左右缘），胶囊是这道边里的内容（左右各缩 8）。
+    2026-11-03 参考界面的分层感：栏不再占布局里的一行（旧设计是「分隔线 +
+    胶囊行」拼在列表下方），而是铺在滚动区上方的覆盖层——栏顶永远压着一条
+    被裁掉一半的会话行。整栏一块平色（同日用户定稿去掉渐变投影带），胶囊
+    上下的留白仍须相等（2026-11-02 用户报过「底色上下留白不一样」）。
     """
     button = _sidebar_account_chip(window)
-    layout = window.navigation_sidebar.layout()
-    widgets = [layout.itemAt(index).widget() for index in range(layout.count())]
-    widgets = [widget for widget in widgets if widget is not None]
-    footer = widgets[-1]
-    # footer 内部：1px 分隔线在上，芯片行在下。
+    sidebar = window.navigation_sidebar
+    footer = sidebar.account_footer
+    assert footer is not None and footer.parent() is sidebar
+    # 悬浮栏不进侧栏布局：布局里没有它，列表视口才能一直伸到底缘。
+    layout = sidebar.layout()
+    layout_widgets = [layout.itemAt(index).widget() for index in range(layout.count())]
+    assert footer not in [widget for widget in layout_widgets if widget is not None]
     assert button.parentWidget().parentWidget() is footer
     chip_row = button.parentWidget()
     chip_margins = chip_row.layout().contentsMargins()
-    # 胶囊上方（离分隔线）与下方（离侧栏底缘）的留白必须相等：2026-11-02 用户
-    # 截图报「底色上下留白不一样」——彼时上是 6、下是 8（侧栏底边距），150%
-    # 缩放下差 3 物理像素，胶囊看着就往一边坠。
-    assert chip_margins.top() == layout.contentsMargins().bottom()
+    assert chip_margins.top() == chip_margins.bottom()
     # 扩大后的底色左右各留 8，内部头像与文字自行留白。
     assert chip_margins.left() == 8 and chip_margins.right() == 8
-    assert button.mapTo(window.navigation_sidebar, QPoint()).x() == 8
+    assert button.mapTo(sidebar, QPoint()).x() == 8
     assert button.width() == chip_row.width() - 8 - 8
-    # 底边距还差那 1px 物理留白（侧栏内容区比总高矮 1px，右缘那条规矩的地盘）。
-    bottom_edge = button.mapTo(window.navigation_sidebar, button.rect().bottomLeft()).y()
-    assert bottom_edge == window.navigation_sidebar.height() - layout.contentsMargins().bottom() - 1
+    # 栏的下缘钉在侧栏底缘；整栏一块平色，胶囊直接落在表面里。
+    assert footer.mapTo(sidebar, footer.rect().bottomLeft()).y() == sidebar.height() - 1
+    footer_margins = footer.layout().contentsMargins()
+    assert footer_margins.top() == 0 and footer_margins.bottom() == 0
+    chip_top = button.mapTo(sidebar, QPoint()).y()
+    assert chip_top == footer.mapTo(sidebar, QPoint()).y() + chip_margins.top()
 
 
-def test_sidebar_account_rule_spans_the_panel_edge(window):
-    """账号区上方的分隔线通宽压到侧栏左右缘——它就是侧栏的一道边。
+def test_sidebar_account_footer_floats_without_divider(window):
+    """底部账号栏不画 1px 分隔线、没有投影带，整栏一块与列表同色的平色。
 
-    2026-11-01 用户要求：「以线为边缘，然后把线弄长点」。原先那条线左右各缩进
-    12 逻辑像素，读起来像浮在账号区上方的一小截，而不是边缘本身。
+    2026-11-01 用户要求「以线为边缘，然后把线弄长点」；2026-11-03 参考界面
+    （用户截图）改成悬浮层，同日用户定稿「把分层统一颜色」——渐变投影带
+    在 150% 缩放下横穿栏的中部、把颜色劈成两半，整栏回到一块平色；随后再按
+    参考截图把表面从抬高一档的 `sheet` 换成与列表同色的 `sidebar`。侧栏里
+    不再有任何 `_Rule`——分隔线只属于弹层。
     """
-    from codepulse.desktop_account import _Rule
+    from codepulse.desktop_account import AccountFooter, _Rule
 
     sidebar = window.navigation_sidebar
-    rules = sidebar.findChildren(_Rule)
-    assert len(rules) == 1, "侧栏底部只有账号区上方这一条分隔线"
-    rule = rules[0]
-    assert rule.mapTo(sidebar, QPoint()).x() == 0, "分隔线左端顶到侧栏边缘"
-    # 右端留 1 逻辑像素：侧栏最外那一列必须是纯底色
-    # （`test_sidebar_edge_stays_flat_beside_opaque_scroll_gutter` 守着）。
-    assert rule.width() == sidebar.width() - 1
+    assert sidebar.findChildren(_Rule) == [], "侧栏底部不再画分隔线"
+    footer = sidebar.account_footer
+    assert isinstance(footer, AccountFooter)
+    assert not hasattr(footer, "shadow_band"), "2026-11-03 用户定稿：整栏一块平色，不再有渐变投影带"
 
 
 def test_turn_registry_honours_enabled_tools(tmp_path, monkeypatch):
