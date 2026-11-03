@@ -574,7 +574,7 @@ def test_activity_style_matches_live_across_chats_reload_and_theme(window, qapp,
     from PySide6.QtCore import QPoint, QPointF
     from PySide6.QtGui import QEnterEvent
     from codepulse import desktop_ui as ui
-    from codepulse.agent import Phase, ToolEvent
+    from codepulse.agent import ToolPhase, ToolEvent
     from codepulse.desktop_chat import ChatMessage
     from codepulse.llm import ToolUseBlock
     from codepulse.tool import Result
@@ -594,9 +594,9 @@ def test_activity_style_matches_live_across_chats_reload_and_theme(window, qapp,
         key = f'style-{index}'
         conversation.add_assistant('', tool_uses=[ToolUseBlock(key, name, arguments)])
         conversation.add_tool_result(key, 'done')
-        for phase in (Phase.REQUESTED, Phase.START, Phase.END):
+        for phase in (ToolPhase.REQUESTED, ToolPhase.START, ToolPhase.END):
             live.stream.tool(ToolEvent(key, name, arguments, phase,
-                                      Result('done', False) if phase == Phase.END else None), immediate=True)
+                                      Result('done', False) if phase == ToolPhase.END else None), immediate=True)
     conversation.add_assistant('检查完成。')
     live.set_generating(False)
     live.activity.finish()

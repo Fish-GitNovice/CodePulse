@@ -3,16 +3,38 @@ import asyncio
 import json
 import os
 import shutil
+import shlex
+import subprocess
 import sys
 
 import pytest
 
 from codepulse.tool import new_default_registry
 from codepulse.tool.bash import Bash
+from codepulse.compact.const import SINGLE_RESULT_CHARS
 
 
 def execute(tmp_path, arguments):
     return asyncio.run(new_default_registry(tmp_path).execute('run', arguments))
+
+
+@pytest.mark.parametrize('character', ['证', '😀'])
+@pytest.mark.parametrize('size', [30_000, 31_000])
+def test_output_budget_counts_characters_in_both_native_streams(tmp_path, character, size):
+    script = tmp_path / 'emit output.py'
+    script.write_text('import sys\n'
+                      f'data = (chr({ord(character)}) * {size}).encode("utf-8")\n'
+                      'sys.stdout.buffer.write(data)\nsys.stderr.buffer.write(data)\n', encoding='utf-8')
+    argv = [sys.executable, str(script)]
+    command = subprocess.list2cmdline(argv) if os.name == 'nt' else shlex.join(argv)
+    result = execute(tmp_path, {'command': command, 'shell': 'cmd' if os.name == 'nt' else 'bash'})
+    assert not result.is_error, result.content
+    payload = json.loads(result.content)
+    expected = character * 30_000 + ('\n[truncated]' if size > 30_000 else '')
+    assert payload['stdout'] == payload['stderr'] == expected
+    assert payload['output_truncated'] == (size > 30_000)
+    assert payload['output_complete']
+    assert len(result.to_content()) < SINGLE_RESULT_CHARS
 
 
 @pytest.mark.parametrize('shell', ['powershell', 'pwsh'])

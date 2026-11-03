@@ -12,7 +12,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel
 
 from codepulse import desktop_chat, desktop_diff, desktop_glass
-from codepulse.agent import Event, Phase, ToolEvent
+from codepulse.agent import Event, ToolPhase, ToolEvent
 from codepulse.desktop_events import AssistantMessage, CommandOutput, Failure, Finished, ModelEvent, TaskNotice
 from codepulse.tool import Result
 
@@ -68,9 +68,9 @@ def drain(window):
 
 
 def edit_event(tool_id="edit-1", path="note.txt", old="旧内容\n", new="旧内容\n新内容\n",
-               phase=Phase.END, error=False):
+               phase=ToolPhase.END, error=False):
     arguments = {"path": path, "old_string": old, "new_string": new}
-    result = Result("已写入", error) if phase == Phase.END else None
+    result = Result("已写入", error) if phase == ToolPhase.END else None
     return ToolEvent(tool_id, "edit", arguments, phase, result)
 
 
@@ -213,11 +213,11 @@ def test_text_done_does_not_skip_subsequent_tools(window, monkeypatch):
     window.messages.put(ModelEvent(Event(text='我先查看文件。')))
     window.messages.put(ModelEvent(Event(text_done=True)))
     drain(window)
-    feed(window, ToolEvent('read-after-text', 'read', {'path': 'note.txt'}, Phase.START))
+    feed(window, ToolEvent('read-after-text', 'read', {'path': 'note.txt'}, ToolPhase.START))
     assert row.activity.running and window.busy
     assert row.activity.records['read-after-text'].state == 'start'
     assert '正在执行工具' in row.activity.phase_label.text()
-    feed(window, ToolEvent('read-after-text', 'read', {'path': 'note.txt'}, Phase.END, Result('内容')))
+    feed(window, ToolEvent('read-after-text', 'read', {'path': 'note.txt'}, ToolPhase.END, Result('内容')))
     window.messages.put(ModelEvent(Event(text='\n\n已检查。', done=True, outcome='answered')))
     window.messages.put(Finished())
     drain(window)
@@ -250,14 +250,14 @@ def test_search_process_preserves_query_and_source_count_through_canonical_strea
     start_turn(window, monkeypatch, '搜索明天玉林天气')
     window.busy = True
     args = {'query': '玉林 2026-10-19 天气'}
-    feed(window, ToolEvent('web-test', 'web_search', args, Phase.START))
+    feed(window, ToolEvent('web-test', 'web_search', args, ToolPhase.START))
     record = window.transcript.current.activity.records['web-test']
     assert record.summary() == args['query']
     payload = json.dumps({'provider': 'Bing Web', 'results': [
         {'title': '玉林天气预报', 'url': 'https://example.com/weather', 'snippet': '来源摘要'}],
         'attempts': [{'provider': '360 Search', 'query': args['query'], 'status': 'irrelevant'},
                      {'provider': 'Bing Web', 'query': args['query'], 'status': 'matched'}]}, ensure_ascii=False)
-    feed(window, ToolEvent('web-test', 'web_search', args, Phase.END, Result(payload)))
+    feed(window, ToolEvent('web-test', 'web_search', args, ToolPhase.END, Result(payload)))
     assert record.kind.text() == '1 个来源'
     assert '已搜索网页' in record.toggle.text()
     assert '玉林' in record.toggle.accessibleName()
@@ -275,7 +275,7 @@ def test_live_process_details_are_explicitly_expandable(window, monkeypatch):
     window.busy = True
     reply = window.transcript.current
     window.messages.put(ModelEvent(Event(thinking='检查目录和说明文件。')))
-    feed(window, ToolEvent('team', 'TeamCreate', {'name': 'review'}, Phase.START))
+    feed(window, ToolEvent('team', 'TeamCreate', {'name': 'review'}, ToolPhase.START))
     activity = reply.activity
     record = activity.records['team']
     assert activity.process_content.isVisible()
@@ -286,7 +286,7 @@ def test_live_process_details_are_explicitly_expandable(window, monkeypatch):
     assert record.details.isHidden()
     record.toggle.click()
     assert record.details.isVisible()
-    feed(window, ToolEvent('team', 'TeamCreate', {}, Phase.END, Result('{"backend":"in-process"}', False)))
+    feed(window, ToolEvent('team', 'TeamCreate', {}, ToolPhase.END, Result('{"backend":"in-process"}', False)))
     assert record.details.isVisible()  # Respect a deliberate expansion.
     window.messages.put(Finished())
     drain(window)
@@ -338,7 +338,7 @@ def test_end_busy_state_stops_orphaned_process_panels(qapp):
 # ── 过程行：编辑统计 ──────────────────────────────────────────
 
 def test_edit_row_shows_added_and_removed_lines(window):
-    record = desktop_chat.ToolRecord(edit_event(phase=Phase.START), None)
+    record = desktop_chat.ToolRecord(edit_event(phase=ToolPhase.START), None)
     assert (record.added, record.removed) == (0, 0)      # nothing until it finishes
     record.update_event(edit_event())
     # the row reports the tool's own fragments: 2 new lines replacing 1
@@ -350,14 +350,14 @@ def test_edit_row_shows_added_and_removed_lines(window):
 
 def test_write_row_counts_added_lines(window):
     event = ToolEvent("w1", "write", {"path": "new.txt", "content": "a\nb\nc\n"},
-                      Phase.END, Result("ok", False))
+                      ToolPhase.END, Result("ok", False))
     record = desktop_chat.ToolRecord(event, None)
     assert (record.added, record.removed) == (3, 0)
     assert "-0" not in record.stats.text()
 
 
 def test_read_rows_have_no_stats(window):
-    event = ToolEvent("r1", "read", {"path": "note.txt"}, Phase.END, Result("内容", False))
+    event = ToolEvent("r1", "read", {"path": "note.txt"}, ToolPhase.END, Result("内容", False))
     record = desktop_chat.ToolRecord(event, None)
     assert (record.added, record.removed) == (0, 0)
     assert record.stats.isHidden()
@@ -365,9 +365,9 @@ def test_read_rows_have_no_stats(window):
 
 def test_activity_panel_edited_files(window, monkeypatch):
     start_turn(window, monkeypatch)
-    feed(window, edit_event(phase=Phase.REQUESTED))
+    feed(window, edit_event(phase=ToolPhase.REQUESTED))
     feed(window, edit_event())
-    feed(window, ToolEvent("r1", "read", {"path": "note.txt"}, Phase.END, Result("x", False)))
+    feed(window, ToolEvent("r1", "read", {"path": "note.txt"}, ToolPhase.END, Result("x", False)))
     activity = window.transcript.activity()
     files = activity.edited_files()
     assert [item[0] for item in files] == ["note.txt"]
@@ -388,7 +388,7 @@ def test_turn_finish_collapses_process_without_change_card(window, monkeypatch, 
     target = _prepare_change(window, tmp_path)
     start_turn(window, monkeypatch)
     target.write_text('旧内容\n新内容\n', encoding='utf-8')
-    feed(window, edit_event(phase=Phase.REQUESTED))
+    feed(window, edit_event(phase=ToolPhase.REQUESTED))
     feed(window, edit_event())
     window.messages.put(("finished",))
     window._drain()
@@ -408,7 +408,7 @@ def test_turn_finish_collapses_process_without_change_card(window, monkeypatch, 
 
 def test_no_card_when_nothing_was_edited(window, monkeypatch):
     start_turn(window, monkeypatch, "看一下 note.txt")
-    feed(window, ToolEvent("r1", "read", {"path": "note.txt"}, Phase.END, Result("x", False)))
+    feed(window, ToolEvent("r1", "read", {"path": "note.txt"}, ToolPhase.END, Result("x", False)))
     window.messages.put(("finished",))
     window._drain()
     assert window.transcript.current.summary_card is None
@@ -418,7 +418,7 @@ def test_undo_rewinds_to_the_turn_checkpoint(window, monkeypatch, tmp_path):
     target = _prepare_change(window, tmp_path)
     start_turn(window, monkeypatch)
     target.write_text('旧内容\n新内容\n', encoding='utf-8')
-    feed(window, edit_event(phase=Phase.REQUESTED))
+    feed(window, edit_event(phase=ToolPhase.REQUESTED))
     feed(window, edit_event())
     window.messages.put(("finished",))
     window._drain()
@@ -432,7 +432,7 @@ def test_view_diff_shows_the_change_in_workspace(window, monkeypatch, tmp_path):
     target = _prepare_change(window, tmp_path)
     start_turn(window, monkeypatch)
     target.write_text('旧内容\n新内容\n', encoding='utf-8')
-    feed(window, edit_event(phase=Phase.REQUESTED))
+    feed(window, edit_event(phase=ToolPhase.REQUESTED))
     feed(window, edit_event())
     window.messages.put(("finished",))
     window._drain()
@@ -520,7 +520,7 @@ def test_thinking_ignored_when_preference_off(window, monkeypatch):
 
 def test_open_activity_without_reasoning_stays_quiet(window, monkeypatch):
     start_turn(window, monkeypatch)
-    feed(window, ToolEvent("r1", "read", {"path": "note.txt"}, Phase.END, Result("x", False)))
+    feed(window, ToolEvent("r1", "read", {"path": "note.txt"}, ToolPhase.END, Result("x", False)))
     activity = window.transcript.activity()
     assert not activity.has_reasoning() and not activity._thought_rows
 
@@ -581,7 +581,7 @@ def test_a_quiet_panel_does_not_build_its_heavy_children(qapp):
     assert panel._thought_rows == {} and panel._runs == []
     assert _process_order(panel) == ["tools"]
 
-    panel.tool_event(ToolEvent("t1", "read", {"path": "a"}, Phase.END, Result("ok", False)))
+    panel.tool_event(ToolEvent("t1", "read", {"path": "a"}, ToolPhase.END, Result("ok", False)))
     assert panel._thought_rows == {} and panel._runs == [], \
         "只有工具记录时不该把思考块或叙述段落造出来"
 
@@ -589,9 +589,9 @@ def test_a_quiet_panel_does_not_build_its_heavy_children(qapp):
 def test_sealed_runs_interleave_with_tool_chips_in_reading_order(qapp):
     panel = desktop_chat.ActivityPanel()
     panel.seal_run("先说明")
-    panel.tool_event(ToolEvent("t1", "read", {"path": "a"}, Phase.END, Result("ok", False)))
+    panel.tool_event(ToolEvent("t1", "read", {"path": "a"}, ToolPhase.END, Result("ok", False)))
     panel.seal_run("再说明")
-    panel.tool_event(ToolEvent("t2", "run", {"command": "ls"}, Phase.END, Result("ok", False)))
+    panel.tool_event(ToolEvent("t2", "run", {"command": "ls"}, ToolPhase.END, Result("ok", False)))
 
     assert [run["text"] for run in panel._runs] == ["先说明", "再说明"]
     # 过程流里的阅读顺序就是发生顺序：叙述、胶囊、叙述、胶囊。
@@ -608,10 +608,10 @@ def test_live_turn_keeps_narration_in_process_and_final_answer_outside(window, m
     start_turn(window, monkeypatch, "先读再改")
     window.messages.put(("event", Event(text="先看下文件。")))
     window._drain()
-    feed(window, ToolEvent("r1", "read", {"path": "note.txt"}, Phase.START))
+    feed(window, ToolEvent("r1", "read", {"path": "note.txt"}, ToolPhase.START))
     window.messages.put(("event", Event(text="再写下新内容。")))
     window._drain()
-    feed(window, edit_event(phase=Phase.START))
+    feed(window, edit_event(phase=ToolPhase.START))
     window.messages.put(("event", Event(text="改完了。")))
     window._drain()
 

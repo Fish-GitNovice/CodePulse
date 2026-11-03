@@ -208,9 +208,9 @@ class LiquidButton(QPushButton):
                     painter.drawRoundedRect(area, 6, 6)
                     painter.setPen(QColor(colors["primary_ink"]))
                 else:
-                    painter.setPen(theme.outline_pen(colors["preview_border"] if hover else colors["border"]))
+                    painter.setPen(theme.outline_pen(colors["preview_border"] if hover else colors["line_strong"]))
                     painter.setBrush(QColor(colors["selected"] if self.isDown() else colors["hover"] if hover else colors["field"]))
-                    painter.drawRoundedRect(area, 6, 6)
+                    painter.drawRoundedRect(area, 8, 8)
                     painter.setPen(QColor(colors["sub"] if self.isEnabled() else colors["disabled"]))
                 typography.draw_text_centred(painter, self.rect(), self.text(),
                                              Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
@@ -385,18 +385,25 @@ def button(text, callback, name="", width=None):
 
 
 class CaptionButton(QPushButton):
-    """窗口控制按钮（− □ ×）：样式表只画底色，字形墨迹自己居中画。
+    """窗口控制按钮（− □ ×）：样式表只画底色，图标按矢量几何画。
 
-    样式表排字按 Qt 的**行盒**（ascent+descent）居中，而 −/□/× 的墨迹悬在
-    数学中线附近、比行盒小一圈，直接画出来上留白比下留白大：2026-11-02
-    用户截图（150% 缩放）实测三枚按钮都是「上 − 下 = +4 物理像素」，字形
-    整体压低 2 物理像素。这里按 ``typography.glyph_centred_baseline``（真渲染
-    搜出来的基线）把**墨迹**中心放到按钮正中——三枚按钮共一条中线，上下留白
-    相等；悬停底色仍归样式表。
+    以前这三枚按钮是用**字符**画的（`drawText("−" / "□" / "×")`），两个问题
+    都在 2026-11-03 的用户截图里露出来了：
+
+    1. 深色档 `□` 的两条竖边只有 1 物理像素宽，落在亚像素网格上被 ClearType
+       染成一边蓝一边橙（实测 `#2a74b7` / `#b5742c`），笔画还上实下虚；
+    2. 最大化时 `setText("❐")` 只换了 Qt 内部文本，`super().paintEvent()`
+       会先把 ❐ 排一遍，紧接着 `drawText` 又把 `_glyph` 的 □ 画一遍——两个
+       字形叠成一团花框；而且 ❐（右下带阴影）的朝向跟 Windows 标准的还原
+       图标正好相反。
+
+    现在统一走 `QPainter` 画几何图形：线条不受字体和子像素渲染影响，还原态
+    按 Windows 惯例画成「前框左下完整、后框右上只露顶边和右边」。坐标取整数
+    中心 + 半像素落笔，1px 线才落在单个设备像素上，不会糊成两行灰。
     """
 
     def __init__(self, glyph, *args, **kwargs):
-        # 内部字符串留空：字形由 paintEvent 自己排，样式表别再按行盒排一遍。
+        # 内部字符串留空：图标由 paintEvent 自己画，样式表别再按行盒排一遍。
         super().__init__("", *args, **kwargs)
         self._glyph = glyph
 
@@ -404,20 +411,65 @@ class CaptionButton(QPushButton):
         # `text()` 不是虚函数，只影响 Python 侧读数；Qt 内部仍看到空串。
         return self._glyph
 
+    def setText(self, text):
+        """只更新语义标记，Qt 内部文本恒为空。
+
+        `toggle_maximized` 之类的老调用点仍会 setText；图标改由 paintEvent
+        按窗口真实状态自绘后，这里必须把 Qt 的文本抹掉，否则样式表会再排一遍
+        字，和矢量图标叠在一起（就是那个「上小框 + 下大框」的花框）。
+        """
+        if text:
+            self._glyph = text
+        super().setText("")
+        self.update()
+
     def paintEvent(self, event):
         super().paintEvent(event)  # 悬停块 / 关闭红块来自样式表
-        painter = QPainter(self)
-        painter.setFont(self.font())
-        painter.setPen(QPen(self._glyph_color()))
-        metrics = QFontMetricsF(self.font())
-        # 居中不能按字体度量算（设计盒 ≠ 墨迹盒、基线还会向整设备像素吸附），
-        # 走真渲染搜出来的基线：墨迹盒正中落在按钮正中，上下留白相等。
-        baseline = typography.glyph_centred_baseline(
-            self.font(), self._glyph, self.devicePixelRatioF(),
-            self.width(), self.height())
-        advance = metrics.horizontalAdvance(self._glyph)
-        painter.drawText(
-            QPointF(self.width() / 2 - advance / 2, baseline), self._glyph)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            # 平头端点 + 圆角接合，跟系统标题栏按钮的观感对齐。
+            painter.setPen(QPen(self._glyph_color(), 1.0, Qt.PenStyle.SolidLine,
+                                Qt.PenCapStyle.FlatCap, Qt.PenJoinStyle.RoundJoin))
+            cx, cy = round(self.width() / 2), round(self.height() / 2)
+            if self.objectName() == "closeButton":
+                painter.drawLine(QPointF(cx - 5, cy - 5), QPointF(cx + 5, cy + 5))
+                painter.drawLine(QPointF(cx + 5, cy - 5), QPointF(cx - 5, cy + 5))
+            elif self._glyph in {"−", "-"}:
+                painter.drawLine(QPointF(cx - 6, cy), QPointF(cx + 6, cy))
+            elif self._window_maximized():
+                self._paint_restore(painter, cx, cy)
+            else:
+                painter.drawRoundedRect(QRectF(cx - 5.5, cy - 5.5, 11, 11), 1.5, 1.5)
+
+    def _window_maximized(self):
+        window = self.window()
+        return bool(window is not None and window.isMaximized())
+
+    @staticmethod
+    def _paint_restore(painter, cx, cy):
+        """Windows 标准的「还原」：前框在左下完整，后框在右上只露顶边和右边。
+
+        两个都是圆角框（2026-11-03 用户拿系统标题栏做参照：全屏态是「左下
+        完整圆角框 + 右上圆角 L 形」，小屏态是单个圆角框）。后框只画 L 形的
+        两条边，左边和下边被前框挡住；它在前框右沿之外，不会穿进前框内部。
+        这跟 ❐ 字符的「方框 + 右下阴影块」是两回事：❐ 把阴影画在右下，方向
+        整个反了，而且它和 □ 会叠在一起变成花框。
+
+        前框 9px + 偏移 3px = 整体 12px，和最大化态那个 11px 单框基本等大——
+        切换时图标不会忽大忽小（参照图里两种状态的墨迹盒也是等大的）。
+        """
+        radius = 1.5
+        painter.drawRoundedRect(QRectF(cx - 5.5, cy - 3.5, 9, 9), radius, radius)
+        left, top = cx - 2.5, cy - 6.5
+        right, bottom = cx + 5.5, cy + 2.5
+        path = QPainterPath()
+        path.moveTo(left, top + radius)
+        path.quadTo(left, top, left + radius, top)
+        path.lineTo(right - radius, top)
+        path.quadTo(right, top, right, top + radius)
+        path.lineTo(right, bottom)
+        painter.drawPath(path)
 
     def _glyph_color(self):
         # 与样式表同款语义色：常态 @muted，悬停 @ink，关闭钮悬停时白字压红底。

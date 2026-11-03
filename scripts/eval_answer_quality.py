@@ -20,7 +20,7 @@ from pathlib import Path
 import re
 import time
 
-from codepulse.agent import Agent, Phase
+from codepulse.agent import Agent, ToolPhase
 from codepulse.capability import apply_output_budget, directive
 from codepulse.compact import ContextManager, new_session_runtime
 from codepulse.config import load_effective
@@ -226,7 +226,7 @@ async def agent_answer(case, conversation, root, cfg, meter, capability, summary
               'result': event.tool.result.content if event.tool.result else '',
               'verification': event.tool.result.verification if event.tool.result else None,
               'error': event.tool.result.is_error if event.tool.result else None}
-             for event in events if event.tool and event.tool.phase == Phase.END]
+             for event in events if event.tool and event.tool.phase == ToolPhase.END]
     answer = next((message.content for message in reversed(conversation.messages())
                    if message.role == 'assistant' and message.content and not message.tool_uses), '')
     error = type(final.err).__name__ if final and final.err else ''

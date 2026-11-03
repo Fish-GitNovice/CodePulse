@@ -6,7 +6,7 @@ import json
 from urllib.parse import urlsplit
 
 from ..automation.browser import http_url
-from ..desktop_events import PreviewRequested
+from ..events import PreviewRequested
 from .base import BaseTool, Result, schema
 
 

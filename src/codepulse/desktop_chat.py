@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import QTextDocument, QTextFormat, QTextLayout, QTextOption
 
-from .agent import Phase
+from .agent import ToolPhase
 # 行数增减估算与终端版共用（终端也要在工具行 / 回合汇总里显示 +A -D）；
 # 放在独立模块避免终端为了一个纯函数把 PySide6 拖进来。
 from .editstat import EDIT_TOOLS, edit_stats
@@ -1199,6 +1199,8 @@ class ToolRecord(QFrame):
         result = event.result
         self.result = result
         self.execution_status = event.execution_status
+        if event.approval_status:
+            self.state = {'awaiting_approval': 'waiting', 'approved': 'start', 'denied': 'notice'}[event.approval_status]
         self.failed = result is not None and result.is_error
         self.quiet_failure = False
         if result is not None:
@@ -2199,7 +2201,7 @@ class ActivityPanel(QWidget):
             self._streaming_response = False
             self._response_kind = 'tool'
             self.phase_label.start("正在执行工具…")
-        if event.phase == Phase.START:
+        if event.phase == ToolPhase.START:
             for previous in self._records.values():
                 if previous.tool_id != event.tool_id and previous.state in {"end", "failed", "notice", "uncertain"} and not previous.user_toggled:
                     previous.toggle.setChecked(False)
@@ -2212,6 +2214,8 @@ class ActivityPanel(QWidget):
             record.changed.connect(self.changed)
         else:
             record.update_event(event)
+        if self.running and any(item.state == 'waiting' for item in self._records.values()):
+            self.phase_label.start('等待你的授权')
         recovered = recovered_tool_failures(self._records.values())
         for previous in self._records.values():
             hidden = previous.tool_id in recovered
@@ -3330,7 +3334,7 @@ class ChatMessage(CodeCardMixin, QWidget):
     def observe_artifact(self, event):
         from .artifacts import validation_updates
         from .desktop_artifacts import ArtifactPanel, artifact_note, event_artifact
-        if self.role == 'assistant' and event.phase == Phase.END and event.result is not None:
+        if self.role == 'assistant' and event.phase == ToolPhase.END and event.result is not None:
             updates = validation_updates(event.name, event.arguments, event.result.content, self.artifact_root)
             for update in updates:
                 owner = getattr(self, 'artifact_transcript', None)

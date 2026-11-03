@@ -61,7 +61,7 @@ class StreamAdapter:
         return self.delta('text', self.decoder.feed(chunk))
 
     def tool(self, event):
-        from .agent import Phase
+        from .agent import ToolPhase
         if self.stopped:
             return []
         events = self.start()+self.close('text')+self.close('thinking')
@@ -71,7 +71,7 @@ class StreamAdapter:
             self.titles[key] = event.name
             events.append({'t': 'tool.start', 'id': key, 'title': event.name,
                            'kind': native_tool_kind(event.name), 'status': 'pending'})
-        elif event.phase == Phase.REQUESTED and event.arguments:
+        elif event.phase == ToolPhase.REQUESTED and event.arguments:
             # The canonical block only changes when the title changes; the UI
             # reads the latest native arguments from native_tools. This makes
             # a streaming path/query appear before the tool starts executing.
@@ -80,15 +80,26 @@ class StreamAdapter:
             if title != self.titles.get(key):
                 self.titles[key] = title
                 events.append({'t': 'tool.update', 'id': key, 'title': title})
-        if event.phase != Phase.REQUESTED:
+        if event.phase != ToolPhase.REQUESTED:
             self.results.add(key)
             events.append({'t': 'tool.update', 'id': key, 'status': 'in_progress'})
-            if event.phase == Phase.END:
+            if event.phase == ToolPhase.END:
                 self.completed_results.add(key)
                 result = event.result
                 events.append({'t': 'tool.update', 'id': key,
                                'output': result.content if result else '',
                                'status': 'failed' if result and result.is_error else 'completed'})
+                if event.name == 'update_plan' and result and not result.is_error:
+                    from .agent.plan import PlanDoc
+                    try:
+                        events.append(PlanDoc.parse(json.loads(result.content)).to_event())
+                    except (ValueError, TypeError, KeyError):
+                        pass  # A malformed historical receipt is not a plan.
+        if event.approval_status:
+            title = {'awaiting_approval': '等待你的授权 · ', 'approved': '已授权 · ', 'denied': '已拒绝 · '}[event.approval_status] + event.name
+            events.append({'t': 'tool.update', 'id': key, 'title': title,
+                           'status': 'pending' if event.approval_status == 'awaiting_approval' else
+                                     'failed' if event.approval_status == 'denied' else 'in_progress'})
         return events
 
     def notice(self, text, name='meta'):
@@ -649,19 +660,24 @@ class StreamRenderer(QObject):
             self.finish_timer.start()
 
     def _canonical_tool(self, block, previous):
-        from .agent import Phase, ToolEvent
+        from .agent import ToolPhase, ToolEvent
         from .tool import Result
         activity = self.row.add_activity()
         native = self.native_tools.get(block.id)
         name = native.name if native else block.title
         arguments = native.arguments if native else {}
-        phase = {'pending': Phase.REQUESTED, 'in_progress': Phase.START,
-                 'completed': Phase.END, 'failed': Phase.END}[block.status]
+        phase = {'pending': ToolPhase.REQUESTED, 'in_progress': ToolPhase.START,
+                 'completed': ToolPhase.END, 'failed': ToolPhase.END}[block.status]
         content = block.buf+'\n'.join(path+'\n'+diff for path, diff in block.diff)
         result = (native.result if native and native.result is not None else
                   Result(content, block.status == 'failed')) if block.done else None
         status = native.execution_status if native else ''
-        activity._render_tool_event(ToolEvent(block.id, name, arguments, phase, result, status))
+        approval = native.approval_status if native else ''
+        if approval:
+            # Awaiting/denied are approval metadata; a synthetic canonical
+            # failure is not a tool execution receipt.
+            phase, result = native.phase, native.result
+        activity._render_tool_event(ToolEvent(block.id, name, arguments, phase, result, status, approval))
         record = activity.records[block.id]
         kind = tool_display(name)[1] if native else {
             'read': '读取', 'edit': '编辑', 'search': '搜索',
@@ -678,7 +694,7 @@ class StreamRenderer(QObject):
             record._set_content(record._format_arguments(), content)
 
     def _tool(self, block, previous):
-        from .agent import Phase, ToolEvent
+        from .agent import ToolPhase, ToolEvent
         from .tool import Result
         key = block.id.removeprefix('tool:').rsplit(':', 1)[0]
         activity = self.row.add_activity()
@@ -691,14 +707,14 @@ class StreamRenderer(QObject):
                         raise ValueError('工具参数应为 JSON 对象')
                 except (ValueError, TypeError):
                     arguments = {'无效 JSON': block.buf}
-            activity._render_tool_event(ToolEvent(key, block.name or '', arguments, Phase.REQUESTED))
+            activity._render_tool_event(ToolEvent(key, block.name or '', arguments, ToolPhase.REQUESTED))
             if not block.done:
                 activity.records[key].content.setPlainText(block.buf)
         elif not block.done:
             if previous is None:
                 record = activity.records.get(key)
                 args = record.arguments if record else {}
-                activity._render_tool_event(ToolEvent(key, block.name or '', args, Phase.START))
+                activity._render_tool_event(ToolEvent(key, block.name or '', args, ToolPhase.START))
         else:
             try:
                 result = json.loads(block.buf)
@@ -706,6 +722,6 @@ class StreamRenderer(QObject):
                 result = {'content': block.buf, 'is_error': True}
             record = activity.records.get(key)
             args = record.arguments if record else {}
-            activity._render_tool_event(ToolEvent(key, block.name or '', args, Phase.END,
+            activity._render_tool_event(ToolEvent(key, block.name or '', args, ToolPhase.END,
                                                 Result(result['content'], result['is_error'], result.get('code', 'ok')),
                                                 result.get('execution_status', '')))

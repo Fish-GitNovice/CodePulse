@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from .llm.errors import LLMError
 from .llm.serialization import image_payload_counts
+from .metrics import TurnMetrics, categories
 
 
 def digest(value):
@@ -61,12 +62,15 @@ def record_transport(request, kwargs, protocol):
 
 
 class TurnTrace:
-    def __init__(self, directory: Path, *, turn_id='', provider='', model='', origin='main', context=None):
+    def __init__(self, directory: Path, *, turn_id='', provider='', model='', origin='main', context=None,
+                 metrics_directory: Path | None = None):
         self.path = directory / 'requests.jsonl'
         self.turn_id = turn_id or uuid4().hex
         self.provider, self.model, self.origin = provider, model, origin
         self.context = context or {}
         self._previous_transport = None
+        self.metrics = (TurnMetrics(metrics_directory, self.turn_id, provider=provider, model=model, origin=origin)
+                        if metrics_directory is not None else None)
 
     def write(self, event, **values):
         record = {'version': 1, 'time': time.time(), 'turn_id': self.turn_id,
@@ -79,11 +83,17 @@ class TurnTrace:
         except (OSError, TypeError, ValueError):
             # Observability must not abort a user's task or leak prompt data in errors.
             logging.getLogger(__name__).warning('请求诊断记录无法写入；任务继续执行')
+        if self.metrics is not None:
+            try:
+                self.metrics.observe(event, values)
+            except (OSError, TypeError, ValueError):
+                logging.getLogger(__name__).warning('轮次统计无法写入；任务继续执行')
 
     def begin(self, request, iteration):
         request_id = uuid4().hex
         started = time.perf_counter()
         self.write('request', request_id=request_id, iteration=iteration,
+                   usage_by_category=categories(request.usage_by_category),
                    instructions_hash=digest(request.system.stable),
                    environment_hash=digest(request.system.environment), reminder_hash=digest(request.reminder),
                    message_count=len(request.messages),

@@ -101,7 +101,7 @@ def test_all_categories_use_one_surface_and_only_page_titles_are_bold(window, mo
             font = widget.font()
             if widget.property('settingsPageHeading'):
                 assert font.weight() == 700, (widget.objectName(), font.weight())
-            elif widget.objectName() in medium:
+            elif widget.objectName() in medium or widget.property('settingsSectionHeading'):
                 assert font.weight() == 500 or font.styleName() == 'Medium', (
                     widget.objectName(), font.weight(), font.styleName())
             else:

@@ -6,6 +6,7 @@ from dataclasses import replace
 
 from .llm import Request
 from .llm.errors import UpstreamError
+from .request_trace import digest
 
 
 # 首包阶段包含建连、图片上传和上游排队，不能按普通空闲计算；真正拿到第一个
@@ -40,6 +41,31 @@ def first_event_timeout(config) -> float:
 def idle_timeout(config) -> float:
     """首事件之后，两个可显示事件之间允许的最长静默。"""
     return _budget(config, MODEL_IDLE_TIMEOUT)
+
+
+async def pool_provider_client(provider, config, pool, leases):
+    """Borrow a transport for any model role with identical connection settings.
+
+    Providers retain their own model/output options; only their HTTP client is
+    shared. The project pool owns borrowed clients until shutdown or retirement.
+    """
+    client = getattr(provider, '_client', None)
+    if pool is None or client is None:
+        return False
+    key = digest({name: getattr(config, name, None) for name in
+                  ('protocol', 'api_key', 'base_url', 'headers', 'timeout', 'max_retries')})
+    async def create():
+        return client
+    try:
+        lease = await pool.acquire('llm', key, create, reusable=lambda resource: not resource.is_closed())
+    except BaseException:
+        await client.close()
+        raise
+    leases.append(lease)
+    provider._client = lease.resource
+    if lease.resource is not client:
+        await client.close()
+    return True
 
 
 class DesktopProvider:

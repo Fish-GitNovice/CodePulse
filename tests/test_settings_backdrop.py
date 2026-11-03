@@ -58,11 +58,10 @@ def test_shade_dims_the_live_host_but_not_the_floating_settings(window, mode):
     shaded = image.pixelColor(round(probe.x() * ratio), round(probe.y() * ratio))
     assert shaded.lightness() < original.lightness()
     # The separate settings surface remains fully opaque above the host shade.
-    # 2026-11-03 用户报「顶部弄成黑的」：浮窗表面从 canvas（深色 #141414，压在
-    # 遮罩上读作一块黑）抬到与各弹层同纸面的 sheet（#2c2c2e）。
+    # The shell uses the canvas surface; the raised cards provide contrast.
     popup = page.grab().toImage()
     pixel = popup.pixelColor(30, 10)
-    assert pixel == theme.token_color('sheet') and pixel.alpha() == 255
+    assert pixel == theme.token_color('canvas') and pixel.alpha() == 255
 
 
 def test_theme_change_repaints_the_existing_shade_without_reopening(window):

@@ -15,7 +15,7 @@ import pytest
 from rich.console import Console
 import io
 
-from codepulse.agent import Phase, ToolEvent
+from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.config import ProviderConfig
 from codepulse.llm import ToolResultBlock, ToolUseBlock
 from codepulse.tool import Result, new_default_registry
@@ -98,9 +98,9 @@ def test_successful_tool_writes_a_result_summary(tmp_path, monkeypatch):
         app = _app(tmp_path, monkeypatch)
         async with app.run_test(size=(100, 30)) as pilot:
             await pilot.pause()
-            app.show_tool(ToolEvent("t1", "run", {"command": "echo hi"}, Phase.START))
+            app.show_tool(ToolEvent("t1", "run", {"command": "echo hi"}, ToolPhase.START))
             await pilot.pause()
-            app.finish_tool(ToolEvent("t1", "run", {"command": "echo hi"}, Phase.END,
+            app.finish_tool(ToolEvent("t1", "run", {"command": "echo hi"}, ToolPhase.END,
                                       Result('{"stdout": "hi", "stderr": "", "exit_code": 0}'), 'completed'))
             await pilot.pause()
             text = _plain(_unwrapped(app.query_one("#log").query(".transcript-block")[-1].content))
@@ -117,9 +117,9 @@ def test_failed_tool_keeps_one_bounded_notice(tmp_path, monkeypatch):
         app = _app(tmp_path, monkeypatch)
         async with app.run_test(size=(100, 30)) as pilot:
             await pilot.pause()
-            app.show_tool(ToolEvent("t2", "read", {"path": "nope.py"}, Phase.START))
+            app.show_tool(ToolEvent("t2", "read", {"path": "nope.py"}, ToolPhase.START))
             await pilot.pause()
-            app.finish_tool(ToolEvent("t2", "read", {"path": "nope.py"}, Phase.END,
+            app.finish_tool(ToolEvent("t2", "read", {"path": "nope.py"}, ToolPhase.END,
                                       Result("文件不存在", True, "file_not_found"), 'failed'))
             await pilot.pause()
             text = _plain(_unwrapped(app.query_one("#log").query(".transcript-block")[-1].content))

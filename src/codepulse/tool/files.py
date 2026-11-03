@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .base import BaseTool, MAX_CONTENT, MAX_EDIT_BYTES, Result, schema
+from .base import BaseTool, MAX_EDIT_BYTES, Result, schema
 from ..mutations import BackupError, FileConflict, backup, run_mutation
 from ..document_text import DOCUMENT_SUFFIXES, read_document
 
@@ -17,6 +17,8 @@ from ..document_text import DOCUMENT_SUFFIXES, read_document
 DEFAULT_READ_LINES = 800
 MAX_READ_LINE_CHARS = 2000
 MAX_READ_OUTPUT_CHARS = 48_000
+# Raw I/O is bounded in bytes; do not tie it to the character output budget.
+MAX_READ_BYTES = 256 * 1024
 MAX_READ_CACHE_ENTRIES = 256
 
 
@@ -42,6 +44,10 @@ class ReadFile(BaseTool):
     async def _execute(self, args: dict[str, Any]) -> Result:
         def read() -> Result:
             path = self.path(args["path"])
+            from ..agent.context import current_caller
+            caller = current_caller()
+            archived = (caller is not None and
+                        path.is_relative_to(caller[0].context_manager.runtime.tool_results_dir.resolve()))
             offset, limit = args.get("offset", 1), args.get("limit", DEFAULT_READ_LINES)
             force = bool(args.get("force"))
             if path.suffix.lower() in DOCUMENT_SUFFIXES:
@@ -50,7 +56,7 @@ class ReadFile(BaseTool):
             stamp = (stat.st_mtime_ns, stat.st_size)
             key = str(path)
             cached = self._reads.get(key)
-            if (not force and cached is not None and cached["stamp"] == stamp
+            if (not archived and not force and cached is not None and cached["stamp"] == stamp
                     and cached["complete"] and cached["offset"] <= offset):
                 # complete=True 表示整份文件都已进入上下文：这次请求不管要多少
                 # 行，内容都在缓存那一页里（limit 大于文件长度是常态——默认 800
@@ -62,15 +68,15 @@ class ReadFile(BaseTool):
                 )
             with path.open("rb") as handle:
                 for _ in range(offset - 1):
-                    part = handle.readline(MAX_CONTENT + 1)
+                    part = handle.readline(MAX_READ_BYTES + 1)
                     while part and not part.endswith(b"\n"):
-                        part = handle.readline(MAX_CONTENT + 1)
+                        part = handle.readline(MAX_READ_BYTES + 1)
                     if not part:
                         break
-                data = handle.read(MAX_CONTENT + 1)
-            byte_truncated = len(data) > MAX_CONTENT
+                data = handle.read(MAX_READ_BYTES + 1)
+            byte_truncated = len(data) > MAX_READ_BYTES
             truncated = byte_truncated
-            data = data[:MAX_CONTENT]
+            data = data[:MAX_READ_BYTES]
             if b"\x00" in data:
                 return Result("不是支持的文本文件（检测到二进制内容）", True, "binary_file")
             # 上限可能落在 UTF-8 字符中间，仅忽略被截断的尾字节。
@@ -103,6 +109,8 @@ class ReadFile(BaseTool):
                     content += "（单行超过字节上限，请用命令工具处理）"
             if clipped_line:
                 content += ("；" if truncated else "\n[truncated] ") + "部分长行仅展示前 2000 字符；需要完整长行时使用 search 定位或 run 定向处理，不要重复读取同一范围。"
+            if archived:
+                content += "\n这是已归档的工具结果；需要完整原文时，请用 offset/limit 分段读取。"
             snapshot = (str(path), text) if offset == 1 and not truncated and not clipped_line else None
             end = offset + len(shown) - 1
             if len(self._reads) >= MAX_READ_CACHE_ENTRIES:

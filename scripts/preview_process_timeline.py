@@ -8,7 +8,7 @@ from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 from codepulse import desktop_theme as theme
-from codepulse.agent import Phase, ToolEvent
+from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.desktop_chat import ActivityThought, ChatMessage
 from codepulse.preferences import Preferences
 from codepulse.tool import Result
@@ -41,7 +41,7 @@ for mode in ('light', 'dark'):
             app.processEvents()
 
     def tool(key, name, args, failed=False):
-        row.stream.tool(ToolEvent(key, name, args, Phase.END,
+        row.stream.tool(ToolEvent(key, name, args, ToolPhase.END,
                                  Result(json.dumps({'stdout': '检查完成', 'exit_code': 1 if failed else 0}), failed)))
         flush()
 

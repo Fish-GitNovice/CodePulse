@@ -69,7 +69,11 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'hover': '#f0f0f0',
            'window_hover': '#e1e1e1',
            'selected': _LIGHT_SELECTION,
-           'checked': '#666666',
+           # 选中态（开关轨道、勾选框底）用近墨黑而不是中性灰 #666666：
+           # 2026-11-03 用户截图给的参考开关是 #0f1115，灰轨道在白底上像个
+           # 未完成的占位块，墨黑才读作"已经打开"。白圆点/白勾压在它上面
+           # 对比度也更高（checked_ink 仍是 #ffffff）。
+           'checked': '#0f1115',
            'checked_ink': '#ffffff',
            'border': '#e3e8ed',
            'border_strong': '#cdd6df',

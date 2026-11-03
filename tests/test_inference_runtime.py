@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from codepulse.agent import Agent, Phase, PlanMode
+from codepulse.agent import Agent, ToolPhase, PlanMode
 from codepulse.config import ProviderConfig
 from codepulse.conversation import Conversation
 from codepulse.llm import Message, Request, StreamEnd, System, TextDelta, ToolCallComplete, ToolResultBlock, ToolUseBlock, new_provider
@@ -42,6 +42,84 @@ class ReadTool:
 
     def __init__(self, execute):
         self.execute = execute
+
+
+@pytest.mark.parametrize('failure,code', [('tool', 'execution_error'), ('registry', 'internal_error'),
+                                       ('malformed', 'internal_error')])
+@async_test
+async def test_one_tool_crash_keeps_sibling_receipts_and_finishes_turn(tmp_path, failure, code):
+    async def execute(args):
+        if args.get('fail'):
+            if failure == 'malformed':
+                return None
+            raise RuntimeError('broken extension')
+        return Result('actual evidence')
+    class FailingRegistry(Registry):
+        async def execute(self, name, args, timeout=None):
+            if failure == 'registry' and args.get('fail'):
+                raise RuntimeError('broken registry extension')
+            return await super().execute(name, args, timeout)
+    registry = FailingRegistry(tmp_path)
+    registry.register(ReadTool(execute))
+    calls = [ToolCallComplete('bad', 'read_test', {'fail': True}),
+             ToolCallComplete('good', 'read_test', {})]
+    provider = ScriptProvider([[*calls, StreamEnd(stop_reason='tool_calls')],
+                               [TextDelta('done'), StreamEnd()]])
+    conv = Conversation([Message('user', 'read')])
+    events = [event async for event in Agent(provider, registry).run(conv)]
+    results = next(message.tool_results for message in conv.history if message.tool_results)
+    assert [result.tool_use_id for result in results] == ['bad', 'good']
+    assert results[0].is_error and json.loads(results[0].content)['code'] == code
+    assert not results[1].is_error and results[1].content == 'actual evidence'
+    assert not any(event.err for event in events)
+    assert events[-1].done and conv.history[-1].content == 'done'
+
+
+@async_test
+async def test_tool_completion_storage_error_is_not_downgraded(tmp_path):
+    async def execute(args):
+        return Result('already completed')
+    registry = Registry(tmp_path)
+    registry.register(ReadTool(execute))
+    agent = Agent(ScriptProvider([]), registry)
+    def fail_checkpoint(call, result):
+        raise OSError('checkpoint unavailable')
+    with pytest.raises(OSError, match='checkpoint unavailable'):
+        async for _ in agent._execute([ToolCallComplete('call', 'read_test', {})],
+                                      PlanMode.NORMAL, Conversation(), on_complete=fail_checkpoint):
+            pass
+
+
+@async_test
+async def test_execution_journal_error_is_not_downgraded(tmp_path):
+    async def execute(args):
+        return Result('already completed')
+    class BrokenJournal:
+        def intent(self, *args):
+            pass
+        def complete(self, *args):
+            raise OSError('journal unavailable')
+    registry = Registry(tmp_path)
+    registry.register(ReadTool(execute))
+    agent = Agent(ScriptProvider([]), registry)
+    agent.execution_journal = BrokenJournal()
+    agent.execution_id = 'run'
+    with pytest.raises(OSError, match='journal unavailable'):
+        async for _ in agent._execute([ToolCallComplete('call', 'read_test', {})],
+                                      PlanMode.NORMAL, Conversation()):
+            pass
+
+
+def test_reply_reminder_cadence_does_not_delay_hook_prompts(tmp_path):
+    agent = Agent(ScriptProvider([]), Registry(tmp_path))
+    from codepulse.prompt.reminder import reply_reminder
+    reminder = reply_reminder()
+    for iteration in range(1, 10):
+        agent.context_manager.runtime.append_reminders([f'hook-{iteration}'])
+        text = agent._build_reminder(PlanMode.NORMAL, iteration)
+        assert f'hook-{iteration}' in text
+        assert (reminder in text) == (iteration in (1, 5, 9))
+    assert not agent.context_manager.runtime.take_reminders()
 
 
 @async_test
@@ -117,7 +195,7 @@ async def test_cancel_parallel_batch_preserves_completed_result_and_call_order(t
     conv = Conversation([Message("user", "read")])
     async def consume():
         async for event in agent.run(conv):
-            if event.tool and event.tool.tool_id == "fast" and event.tool.phase is Phase.END:
+            if event.tool and event.tool.tool_id == "fast" and event.tool.phase is ToolPhase.END:
                 fast_reported.set()
     task = asyncio.create_task(consume())
     await asyncio.wait_for(fast_reported.wait(), 2)
@@ -177,7 +255,7 @@ async def test_closing_run_drains_workers_and_repairs_tool_history(tmp_path):
     conv = Conversation([Message('user', 'task')])
     stream = agent.run(conv)
     async for event in stream:
-        if event.tool and event.tool.phase is Phase.END:
+        if event.tool and event.tool.phase is ToolPhase.END:
             break
     await stream.aclose()
     assert running == 0
@@ -249,7 +327,10 @@ async def test_dynamic_context_is_instruction_and_preserves_real_history(protoco
     if protocol == "openai":
         assert payloads[0]['instructions'] == payloads[1]['instructions']
     assert payloads[0][inputs][:-1] == payloads[1][inputs][:-1]
-    assert payloads[1][inputs][-1]['role'] == 'system'
+    # P1-7: openai-compat 把运行时上下文改作末尾 user（严格端点拒非首条 system），
+    # Responses 仍用末尾 system；两者之前的历史前缀逐字节一致。
+    expected_tail_role = "user" if protocol == "openai-compat" else "system"
+    assert payloads[1][inputs][-1]['role'] == expected_tail_role
     assert "git changed" in str(payloads[1][inputs][-1])
     assert "plan" in str(payloads[1][inputs][-1])
     if after_tool:

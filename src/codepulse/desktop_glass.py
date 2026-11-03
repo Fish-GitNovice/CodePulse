@@ -1500,7 +1500,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def toggle_maximized(self):
         self.showNormal() if self.isMaximized() or self.isFullScreen() else self.showMaximized()
-        self.max_button.setText("❐" if self.isMaximized() else "□")
+        # 图标由 `CaptionButton` 按窗口真实状态自绘（还原态是标准的双框），
+        # 这里只催一次重绘；别再 setText 换字符，那会和矢量图标叠在一起。
+        self.max_button.update()
 
     def _input_changed(self):
         self.send_button.setEnabled(

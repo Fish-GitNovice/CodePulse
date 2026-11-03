@@ -23,13 +23,15 @@ from dataclasses import asdict, dataclass, field
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any
 
-from ..agent import Agent, Phase
+from ..agent.events import ToolPhase
 from ..conversation import Conversation
 from ..memory.manager import atomic_write
 from ..sessions import _message_from_dict, _message_to_dict
 
 if TYPE_CHECKING:  # pragma: no cover
-    from ..agent import Event
+    # Agent 只作类型标注（本模块开了 from __future__ import annotations，注解懒求值）；
+    # 不在此加载整个 agent 包，避免为了一个类型把 compact/llm/tool 全拉进来。
+    from ..agent import Agent, Event
 
 EVENT_QUEUE_SIZE = 64
 
@@ -369,7 +371,7 @@ class Manager:
                     setattr(bt.usage, name, getattr(bt.usage, name) + value)
                 bt.events.codepulse_overflow = {}
                 return
-            if event.tool is not None and event.tool.phase is Phase.END:
+            if event.tool is not None and event.tool.phase is ToolPhase.END:
                 bt.tool_count += 1
                 bt.last_activity = event.tool.name
             bt.usage.input += event.input_tokens

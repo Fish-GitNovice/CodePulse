@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QPlainTextEdit, QVBoxLayout, QWidget
 
 from codepulse import desktop_theme as theme
-from codepulse.agent import Phase, ToolEvent
+from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.desktop_chat import ToolRecord
 from codepulse.tool import Result
 
@@ -24,9 +24,9 @@ for mode in ('light', 'dark'):
     host.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     layout = QVBoxLayout(host)
     layout.setContentsMargins(24, 20, 24, 20)
-    weather = ToolRecord(ToolEvent('weather', 'get_weather', {'city': '玉林'}, Phase.END, Result(error, True)))
+    weather = ToolRecord(ToolEvent('weather', 'get_weather', {'city': '玉林'}, ToolPhase.END, Result(error, True)))
     search = ToolRecord(ToolEvent('search', 'web_search', {'query': '玉林明天天气 2026年10月21日 广西'},
-                                  Phase.END, Result(error, True)))
+                                  ToolPhase.END, Result(error, True)))
     layout.addWidget(weather)
     layout.addWidget(search)
     layout.addStretch()
@@ -47,7 +47,7 @@ for mode in ('light', 'dark'):
     source = Path('src/codepulse/desktop_chat.py').read_text(encoding='utf-8').splitlines()
     start = max(0, next(index for index, line in enumerate(source) if 'def restore_batch(' in line) - 5)
     captured = '\n'.join(f'{index + 1:6d}\t{source[index]}' for index in range(start, min(start + 40, len(source))))
-    record = ToolRecord(ToolEvent('file', 'read', {'path': r'src\codepulse\desktop_chat.py'}, Phase.END, Result(captured)))
+    record = ToolRecord(ToolEvent('file', 'read', {'path': r'src\codepulse\desktop_chat.py'}, ToolPhase.END, Result(captured)))
     layout.addWidget(record)
     layout.addStretch()
     host.resize(920, 350)
@@ -74,7 +74,7 @@ for mode in ('light', 'dark'):
                         for index, line in enumerate(Path('src/codepulse/desktop_chat.py').read_text(encoding='utf-8').splitlines())
                         if any(word in line for word in ('clipboard', 'selectedText', 'mimeData')))
     shell = ToolRecord(ToolEvent('shell', 'run', {'command': command, 'expected_exit_codes': [0, 1]},
-                                Phase.END, Result(json.dumps({'stdout': matches, 'stderr': '', 'exit_code': 0,
+                                ToolPhase.END, Result(json.dumps({'stdout': matches, 'stderr': '', 'exit_code': 0,
                                                               'shell': 'powershell', 'output_complete': True}))))
     layout.addWidget(shell)
     layout.addStretch()
@@ -90,7 +90,7 @@ for mode in ('light', 'dark'):
         app.processEvents()
     host.grab().save(str(output / f'{mode}-shell-bottom.png'))
     shell.update_event(ToolEvent('shell', 'run', {'command': 'node --version 2>nul || echo NO_NODE'},
-                                Phase.END, Result(json.dumps({'stdout': 'v24.15.0\r\n',
+                                ToolPhase.END, Result(json.dumps({'stdout': 'v24.15.0\r\n',
                                                              'stderr': '', 'exit_code': 0}))))
     host.resize(740, 1)
     for _ in range(8):
@@ -107,7 +107,7 @@ for mode in ('light', 'dark'):
     old = 'cursor.setPosition(following.position(), QTextCursor.MoveMode.KeepAnchor)\nfragment = cursor.selection()\nmime.setText(fragment.toPlainText())\nmime.setHtml(fragment.toHtml())'
     new = 'cursor.setPosition(following.position(), QTextCursor.MoveMode.KeepAnchor)\nfirst = self.document().findBlock(cursor.selectionStart())\nif cursor.hasSelection() and first.textList() is not None:\n    text = cursor.selectedText().replace("\\u2029", "\\n")\n    mime.setText(text)\nelse:\n    mime.setText(cursor.selectedText())'
     edit = ToolRecord(ToolEvent('edit', 'edit', {'path': 'src/codepulse/desktop_chat.py', 'old_string': old,
-                                              'new_string': new}, Phase.END, Result('已编辑文件')))
+                                              'new_string': new}, ToolPhase.END, Result('已编辑文件')))
     layout.addWidget(edit)
     layout.addStretch()
     host.resize(1140, 340)

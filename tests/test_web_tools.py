@@ -5,7 +5,7 @@ import json
 import httpx
 import pytest
 
-from codepulse.agent import Agent, Phase, ToolEvent
+from codepulse.agent import Agent, ToolPhase, ToolEvent
 from codepulse.conversation import Conversation
 from codepulse.desktop_chat import ToolRecord
 from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
@@ -248,7 +248,7 @@ def test_desktop_search_row_shows_keywords_sources_and_human_readable_output(tmp
     payload = json.dumps({"provider": "Bing Web", "results": [{"title": "天气预报", "url": "https://example.com", "snippet": "原始资料"}],
                           "sources": [{"url": "https://example.com", "title": "天气预报", "excerpt": "玉林明天有雨", "focus_mentioned": None}]}, ensure_ascii=False)
     from codepulse.tool import Result
-    record = ToolRecord(ToolEvent("search", "web_search", {"query": "玉林 明天天气"}, Phase.END, Result(payload)))
+    record = ToolRecord(ToolEvent("search", "web_search", {"query": "玉林 明天天气"}, ToolPhase.END, Result(payload)))
     record.resize(850, 100)
     record._render_title()
     assert record.summary() == "玉林 明天天气"

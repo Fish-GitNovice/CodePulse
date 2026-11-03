@@ -31,7 +31,7 @@ def read_pair(call_id, content, *, tool='read', args=None, error=False, image=No
 
 
 def test_repeated_reads_preserve_full_history_and_stable_prefix():
-    payload = '准确原文\n' * 1000
+    payload = '准确原文\n' * 1800
     original = read_pair('first', payload) + read_pair('second', payload)
     snapshot = deepcopy(original)
     first = deduplicate_results(original)

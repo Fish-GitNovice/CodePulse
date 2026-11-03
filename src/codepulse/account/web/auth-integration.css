@@ -8,6 +8,15 @@ html.dark { color-scheme: dark; }
 input { min-width: 0; }
 button:disabled { cursor: default; opacity: .6; }
 button:focus-visible, input[type="radio"]:focus-visible { outline: 2px solid #60a5fa; outline-offset: 3px; }
+.account-choice-actions {
+  display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px;
+  padding-top: 10px; border-top: 1px solid var(--notice-border);
+}
+.account-choice-actions button {
+  min-height: 32px; padding: 4px 2px; border: 0; border-radius: 5px;
+  background: transparent; color: var(--notice-action); font: inherit; font-size: 12px; cursor: pointer;
+}
+.account-choice-actions button:hover:not(:disabled) { text-decoration: underline; text-underline-offset: 3px; }
 .precision-slot:has([aria-invalid="true"]), .otp-cell[aria-invalid="true"], .reset-otp-cell[aria-invalid="true"] { border-color: #f43f5e; }
 .status-emblem { width: 44px; height: 44px; margin: 0 auto; display: grid; place-items: center; border-radius: 14px; font-size: 23px; }
 .balanced-copy { text-wrap: balance; }

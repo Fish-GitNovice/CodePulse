@@ -195,7 +195,7 @@ def test_tool_latin_glyphs_use_compact_ui_text(qapp, size):
 @pytest.mark.parametrize('family', [FONT_FAMILY, BUNDLED_FAMILY, 'Segoe UI'])
 def test_activity_titles_follow_their_message_body_font(qapp, family):
     from PySide6.QtGui import QFontMetricsF
-    from codepulse.agent import Phase, ToolEvent
+    from codepulse.agent import ToolPhase, ToolEvent
     from codepulse.desktop_chat import ChatMessage
     from codepulse.preferences import Preferences
     from codepulse.tool import Result
@@ -204,7 +204,7 @@ def test_activity_titles_follow_their_message_body_font(qapp, family):
     try:
         # The application UI scale deliberately differs from this message.
         message.apply_appearance(Preferences(chat_font_size=18, chat_font_family=family))
-        event = ToolEvent('font', 'read', {'path': 'ai_service.py'}, Phase.END, Result('ok', False))
+        event = ToolEvent('font', 'read', {'path': 'ai_service.py'}, ToolPhase.END, Result('ok', False))
         message.stream.tool(event, immediate=True)
         message.append('function calling LangGraph Agent')
         record = message.activity.records['font']

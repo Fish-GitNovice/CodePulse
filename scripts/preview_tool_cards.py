@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 from codepulse import desktop_theme as theme
-from codepulse.agent import Phase, ToolEvent
+from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.desktop_chat import ChatMessage
 from codepulse.preferences import Preferences
 from codepulse.tool import Result
@@ -86,14 +86,14 @@ def build(mode, name, events, *, open_record=None, open_thought=False):
 
 
 for mode in ('light', 'dark'):
-    build(mode, 'weather', [ToolEvent('w', 'get_weather', {'city': '玉林', 'province': '广西'}, Phase.END,
+    build(mode, 'weather', [ToolEvent('w', 'get_weather', {'city': '玉林', 'province': '广西'}, ToolPhase.END,
                                       Result(WEATHER, False))], open_record='w')
-    build(mode, 'search', [ToolEvent('s', 'web_search', {'query': '玉林 天气预报 明天'}, Phase.END,
+    build(mode, 'search', [ToolEvent('s', 'web_search', {'query': '玉林 天气预报 明天'}, ToolPhase.END,
                                      Result(SEARCH, False))], open_record='s', open_thought=True)
-    build(mode, 'thought', [ToolEvent('w', 'get_weather', {'city': '玉林'}, Phase.END,
+    build(mode, 'thought', [ToolEvent('w', 'get_weather', {'city': '玉林'}, ToolPhase.END,
                                       Result(WEATHER, False))], open_thought=True)
     build(mode, 'shell', [ToolEvent('b', 'run', {'command': 'python -m pytest tests/test_activity_timeline.py -q'},
-                                    Phase.END, Result(json.dumps({'stdout': '51 passed in 26.96s', 'stderr': '', 'exit_code': 0}), False))],
+                                    ToolPhase.END, Result(json.dumps({'stdout': '51 passed in 26.96s', 'stderr': '', 'exit_code': 0}), False))],
           open_record='b')
 
 print(output)

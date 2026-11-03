@@ -38,7 +38,7 @@ from ..git_safety import inspection_environment
 from ..permission.commands import command_kind
 from ..permission.sandbox import PathSandbox
 
-OUTPUT_LIMIT = 30000
+OUTPUT_LIMIT = 60_000  # Characters across stdout/stderr; 30K per stream.
 # 外层护栏相对内层上限的余量（秒）。
 OUTER_GUARD_MARGIN = 30.0
 ENV_TIMEOUT = "CODEPULSE_BASH_TIMEOUT"
@@ -205,7 +205,8 @@ class Bash(BaseTool):
             captured = await run_process(
                 command=args['command'] if shell == 'cmd' else None,
                 argv=argv if shell != 'cmd' else None, executable=argv[0] if shell == 'cmd' else None,
-                cwd=work_dir, env=child_env, timeout=limit, output_limit=OUTPUT_LIMIT,
+                # Capture up to four UTF-8 bytes per displayed character in each stream.
+                cwd=work_dir, env=child_env, timeout=limit, output_limit=(OUTPUT_LIMIT // 2) * 4,
             )
         except ProcessProtectionError as exc:
             return Result(str(exc), True, 'process_protected')

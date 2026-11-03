@@ -6,7 +6,7 @@ from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtWidgets import QApplication, QPlainTextEdit, QVBoxLayout, QWidget
 
 from codepulse import desktop_theme as theme
-from codepulse.agent import Phase, ToolEvent
+from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.desktop_chat import ActivityThought, ChatMessage, RowTitle
 from codepulse.preferences import Preferences
 from codepulse.tool import Result
@@ -40,16 +40,16 @@ def row(app, request):
 
 
 def tool(row, key, name='read', arguments=None, failed=False):
-    row.stream.tool(ToolEvent(key, name, arguments or {'path': key+'.py'}, Phase.END,
+    row.stream.tool(ToolEvent(key, name, arguments or {'path': key+'.py'}, ToolPhase.END,
                               Result('output '+key, failed)), immediate=True)
 
 
 def test_intermediate_failure_stays_collapsed_and_can_be_inspected_after_recovery(row, app):
     import json
     command = {'command': 'python visual_check.py'}
-    row.stream.tool(ToolEvent('first', 'run', command, Phase.START), immediate=True)
+    row.stream.tool(ToolEvent('first', 'run', command, ToolPhase.START), immediate=True)
     failed_output = json.dumps({'stdout': 'game started', 'stderr': 'UnicodeEncodeError: gbk', 'exit_code': 1})
-    row.stream.tool(ToolEvent('first', 'run', command, Phase.END, Result(failed_output, True)), immediate=True)
+    row.stream.tool(ToolEvent('first', 'run', command, ToolPhase.END, Result(failed_output, True)), immediate=True)
     failed = row.activity.records['first']
     assert failed.failed and not failed.toggle.isChecked() and failed.details.isHidden()
     assert '退出码 1：UnicodeEncodeError: gbk' in failed.toggle.text()
@@ -72,7 +72,7 @@ def test_intermediate_failure_stays_collapsed_and_can_be_inspected_after_recover
 def test_failure_reason_survives_lazy_history_replay_and_refolding(row, app):
     reason = '浏览器只接受不含账号密码的 HTTP/HTTPS 网址'
     row.stream.begin_history()
-    row.stream.tool(ToolEvent('saved-error', 'browser', {'url': 'file:///C:/x.html'}, Phase.END,
+    row.stream.tool(ToolEvent('saved-error', 'browser', {'url': 'file:///C:/x.html'}, ToolPhase.END,
                               Result(Result(reason, True, 'automation_error').to_content(), True)))
     row.stream.text('已改用本地 HTTP 地址完成验证。')
     row.stream.replaying_history = False
@@ -217,17 +217,17 @@ def test_only_the_recovered_failure_is_hidden_live_and_in_lazy_history(row, app,
         row.stream.begin_history()
     else:
         row.add_activity(time.monotonic())
-        row.stream.tool(ToolEvent('quiet', 'read', {'path': 'a.txt'}, Phase.START), immediate=True)
+        row.stream.tool(ToolEvent('quiet', 'read', {'path': 'a.txt'}, ToolPhase.START), immediate=True)
         assert not row.activity.records['quiet'].isHidden()
     result = Result('missing file diagnostics', True, 'file_not_found')
-    row.stream.tool(ToolEvent('quiet', 'read', {'path': 'a.txt'}, Phase.END,
+    row.stream.tool(ToolEvent('quiet', 'read', {'path': 'a.txt'}, ToolPhase.END,
                              result, 'failed'), immediate=not replay)
-    row.stream.tool(ToolEvent('other', 'read', {'path': 'b.txt'}, Phase.END,
+    row.stream.tool(ToolEvent('other', 'read', {'path': 'b.txt'}, ToolPhase.END,
                              Result('other file'), 'completed'), immediate=not replay)
     if not replay:
         assert not row.activity.records['quiet'].isHidden()
         assert row.activity.records['quiet'].toggle.verb.startswith('未完成')
-    row.stream.tool(ToolEvent('retry', 'read', {'path': 'a.txt'}, Phase.END,
+    row.stream.tool(ToolEvent('retry', 'read', {'path': 'a.txt'}, ToolPhase.END,
                              Result('recovered file'), 'completed'), immediate=not replay)
     if replay:
         row.stream.replaying_history = False
@@ -249,7 +249,7 @@ def test_only_the_recovered_failure_is_hidden_live_and_in_lazy_history(row, app,
 
 def test_browser_cleanup_does_not_create_a_visible_activity_summary(row, app):
     row.add_activity(time.monotonic())
-    row.stream.tool(ToolEvent('cleanup', 'browser', {'action': 'close'}, Phase.END,
+    row.stream.tool(ToolEvent('cleanup', 'browser', {'action': 'close'}, ToolPhase.END,
                              Result('{"status":"ok","closed":true}', False)), immediate=True)
     activity = row.activity
     assert activity.records['cleanup'].isHidden()

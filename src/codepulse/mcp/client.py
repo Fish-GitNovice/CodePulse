@@ -113,7 +113,12 @@ class _StdioTransport(_Transport):
             try:
                 await asyncio.wait_for(process.wait(), 2)
             except asyncio.TimeoutError:
-                process.kill()
+                # The child can exit between the timeout and kill on Windows.
+                # Still drain its pipes and preserve the original cancellation.
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
                 await process.wait()
         # process.wait() only observes exit. On Windows the pipe transports may
         # still be open when the event loop closes, producing unraisable errors.

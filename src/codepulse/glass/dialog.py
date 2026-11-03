@@ -55,7 +55,8 @@ def visible_dialog_area(dialog: QDialog) -> QRect | None:
     return bounds
 
 
-def fit_dialog_to_screen(dialog: QDialog, *, edge: int = DIALOG_EDGE) -> None:
+def fit_dialog_to_screen(dialog: QDialog, *, edge: int = DIALOG_EDGE,
+                         position: QPoint | None = None) -> None:
     """把对话框钳进 :func:`visible_dialog_area`：尺寸封顶 + 位置回拉。
 
     这是所有 `GlassDialog` 的兜底闸门，而不是某一个窗的补丁。无边框 + 半透明
@@ -64,6 +65,7 @@ def fit_dialog_to_screen(dialog: QDialog, *, edge: int = DIALOG_EDGE) -> None:
     把窗口顶出可用区域——用户看到的则是底部按钮被任务栏吞掉、点不到。所以窗口
     本体永远不许越界；内容装不下由内容自己负责（QScrollArea 滚动条）。
 
+    `position` 是待移动的目标坐标：先钳制再移动，避免拖动时先越界、再回拉。
     先 `setMaximumSize` 再钳当前尺寸：布局后续再触发自动长高时，Qt 会在
     maximumSize 处收住，而不是每次布局变化都靠这里再拦一遍。下限取布局自己的
     `minimumSizeHint`（再小的屏幕也写不进更小），且封顶不超过可视区域，避免
@@ -71,6 +73,8 @@ def fit_dialog_to_screen(dialog: QDialog, *, edge: int = DIALOG_EDGE) -> None:
     """
     area = visible_dialog_area(dialog)
     if area is None:
+        if position is not None:
+            dialog.move(position)
         return
     floor = dialog.minimumSizeHint()
     max_w = max(min(floor.width(), area.width()), area.width() - 2 * edge)
@@ -86,7 +90,8 @@ def fit_dialog_to_screen(dialog: QDialog, *, edge: int = DIALOG_EDGE) -> None:
     left, top = area.left() + edge, area.top() + edge
     right = max(left, area.right() + 1 - dialog.width() - edge)
     bottom = max(top, area.bottom() + 1 - dialog.height() - edge)
-    position = QPoint(min(max(dialog.x(), left), right), min(max(dialog.y(), top), bottom))
+    requested = dialog.pos() if position is None else position
+    position = QPoint(min(max(requested.x(), left), right), min(max(requested.y(), top), bottom))
     if position != dialog.pos():
         dialog.move(position)
 

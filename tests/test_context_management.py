@@ -61,7 +61,7 @@ def test_layer1_aggregate_budget_freezes_decisions(tmp_path):
     blocks = [ToolResultBlock(str(i), "x" * 45_000) for i in range(5)]
     original = [Message("user", "", tool_results=blocks)]
     first, count = offload_and_snip(original, runtime)
-    assert count == 1
+    assert count == 2
     assert sum(len(b.content.encode()) for b in first[0].tool_results) < 200_000
     repeated, count = offload_and_snip(original, runtime)
     assert count == 0 and repeated == first
@@ -72,7 +72,7 @@ def test_layer1_aggregate_budget_freezes_decisions(tmp_path):
 def test_failed_spill_retries_without_losing_raw_result(tmp_path):
     runtime = new_session_runtime(tmp_path)
     (tmp_path / ".codepulse").write_text("blocks directory creation")
-    messages = [Message("user", "", tool_results=[ToolResultBlock("a", "x" * 50_001)])]
+    messages = [Message("user", "", tool_results=[ToolResultBlock("a", "x" * 64_001)])]
     prepared, count = offload_and_snip(messages, runtime)
     assert count == 0 and prepared == messages
     assert not runtime.replacements.seen_ids
@@ -82,7 +82,7 @@ def test_failed_spill_retries_without_losing_raw_result(tmp_path):
 
 def test_concurrent_spill_has_one_stable_decision(tmp_path):
     runtime = new_session_runtime(tmp_path)
-    messages = [Message("user", "", tool_results=[ToolResultBlock("a", "中" * 20_000)])]
+    messages = [Message("user", "", tool_results=[ToolResultBlock("a", "中" * 64_001)])]
     with ThreadPoolExecutor(max_workers=8) as pool:
         outputs = list(pool.map(lambda _: offload_and_snip(messages, runtime), range(20)))
     assert sum(count for _, count in outputs) == 1
@@ -92,12 +92,12 @@ def test_concurrent_spill_has_one_stable_decision(tmp_path):
 
 def test_unsafe_tool_ids_cannot_collide_or_escape(tmp_path):
     runtime = new_session_runtime(tmp_path)
-    messages = [Message("user", "", tool_results=[ToolResultBlock("a/b", "x" * 51_000), ToolResultBlock("a_b", "y" * 51_000)])]
+    messages = [Message("user", "", tool_results=[ToolResultBlock("a/b", "x" * 65_000), ToolResultBlock("a_b", "y" * 65_000)])]
     _, count = offload_and_snip(messages, runtime)
     assert count == 2
     files = list(runtime.tool_results_dir.iterdir())
     assert len(files) == 2 and all(path.parent == runtime.tool_results_dir for path in files)
-    assert {path.read_text() for path in files} == {"x" * 51_000, "y" * 51_000}
+    assert {path.read_text() for path in files} == {"x" * 65_000, "y" * 65_000}
 
 
 def test_recent_tail_keeps_both_minima_and_call_owner():
@@ -285,7 +285,7 @@ def test_legacy_provider_receives_spilled_request_copy(tmp_path):
             yield TextDelta("ok")
             yield StreamEnd()
     provider = LegacyProvider()
-    raw = "大" * 30_000
+    raw = "大" * 65_000
     conv = Conversation([Message("user", "task"), Message("assistant", "", tool_uses=[ToolUseBlock("call", "read")]),
                          Message("user", "", tool_results=[ToolResultBlock("call", raw)])])
     async def run():

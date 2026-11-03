@@ -77,9 +77,9 @@ def test_capabilities_follow_disabled_denied_allowed_and_plan_filters(tmp_path):
     events = collect(agent, conv, PlanMode.PLAN)
     assert not any(event.err for event in events)
     request = provider.requests[0]
-    assert {tool['name'] for tool in request.tools} == {'read', 'ask_user'}
+    assert {tool['name'] for tool in request.tools} == {'read', 'ask_user', 'update_plan'}
     block = request.system.environment.split('【本轮能力与工具边界】')[1]
-    assert 'read 的提取受' in block
+    assert 'read 的提取受' not in block  # Pagination is already described in the tool schema.
     assert all(name not in block for name in ('write/edit', 'read_image', 'web_search/web_fetch', 'run 的依赖'))
     assert '规划模式' in request.reminder
 
@@ -107,8 +107,10 @@ def test_capability_snapshot_refreshes_during_continuation_and_closing_has_no_to
         assert '【权限与操作边界】' in request.system.stable
         assert '【指令来源与内容可信度】' in request.system.stable
         assert '【验证与失败处理】' in request.system.stable
-    assert 'run 用于' in first.system.stable
-    assert 'run 用于' not in closing.system.stable
+    # P1-8：工具用法说明已移到缓存断点之后的动态尾部（environment），不再进 stable。
+    assert 'run 用于' in first.system.environment
+    assert 'run 用于' not in first.system.stable
+    assert 'run 用于' not in closing.system.environment
 
 
 @pytest.mark.parametrize('capabilities,expected', [

@@ -10,14 +10,10 @@ from .desktop_typography import LIGHT_MUTED
 
 ROOT_PROPERTY = "_codepulseSettingsRoot"
 # Settings and model forms share the workbench semantic palettes.
-def _settings_palette(t):
-    # 表面统一起点用 `sheet` 而不是 `canvas`：浅色两档同为 #ffffff（观感不变），
-    # 深色从 #141414 抬到 #2c2c2e——设置浮窗与主窗顶栏、账号栏、各弹层同一张
-    # 纸面。用户 2026-11-03 报「顶部弄成黑的」：canvas 是全应用最深的底色，
-    # 浮窗压在被遮罩压暗的主窗口（≈#0b0b0b）上只差一线，整窗读作一块黑；
-    # 抬到 sheet 后与遮罩拉开两档，内部 hover/selected/field 比页面深一档的
-    # 相对关系与浅色档同构，不受影响。
-    roles = {"page":"sheet", "shell":"sheet", "nav":"sheet", "panel":"sheet",
+def _settings_palette(t, *, card="sheet"):
+    # 两档共用页面与卡片的层次：深色为黑底灰卡，浅色为白底浅灰卡。
+    # 卡片独立取色，输入框和操作按钮继续使用 sheet，避免在浅色卡片里糊成一片。
+    roles = {"page":"canvas", "shell":"canvas", "nav":"canvas", "panel":"sheet",
              "panel_end":"sheet", "field":"sheet", "border":"border", "soft":"hairline",
              "text":"ink", "muted":"muted", "sub":"ink_soft", "accent":"accent",
              "accent_end":"accent_strong", "focus":"focus", "selected":"selected", "hover":"hover",
@@ -27,10 +23,10 @@ def _settings_palette(t):
              "disabled":"faint", "mono":"muted", "danger":"danger", "danger_bg":"danger_soft",
              "line":"line", "line_strong":"line_strong", "live":"live",
              "danger_ink":"danger_ink", "wash":"wash",
-             "card":"sheet"}
+             "card":card}
     return {role:t[token] for role, token in roles.items()}
 
-LIGHT_PALETTE = _settings_palette(theme.DESIGN_TOKENS[theme.LIGHT])
+LIGHT_PALETTE = _settings_palette(theme.DESIGN_TOKENS[theme.LIGHT], card="wash")
 DARK_PALETTE = _settings_palette(theme.DESIGN_TOKENS[theme.DARK])
 
 
@@ -55,8 +51,14 @@ def stylesheet(p):
         font-family: __FONT_STACK_CSS__;
         font-size: 14px; font-weight: 400;
     }
-    /* 浮窗由 GlassDialog 统一绘制圆角底色和细边框，内部页面沿用原布局。 */
-    QFrame#settingsTitleBar { background:transparent; border:none; }
+    /* 浮窗由 GlassDialog 统一绘制圆角底色和细边框，内部页面沿用原布局。
+       标题栏与左侧分类条是「黑框」：两者都填 @nav（深色档 = canvas #141414），
+       右侧内容仍露窗底 @sheet。上沿圆角跟窗框半径（12）减掉 window_layout
+       的 1px 内距，取 11，四角才不会在窗框底色上留出白边。 */
+    QFrame#settingsTitleBar {
+        background:@nav; border:none;
+        border-top-left-radius:11px; border-top-right-radius:11px;
+    }
     QFrame#settingsShell { background: transparent; border: none; border-radius: 0; }
     QFrame#settingsWorkspaceHeader { background: transparent; border-bottom: 1px solid @soft; }
     QFrame#settingsFormGroup {
@@ -71,7 +73,7 @@ def stylesheet(p):
     /* 提供商是一条独立卡片：圆角边框 + 卡片底色，列表之间靠间距分开。
        边框用中性灰 @line_strong（≈#d6d6da）：@line 压在白底上几乎看不见，
        参考稿那条线是能数出来的 1px 浅灰。 */
-    QFrame#providerCard { background:@panel; border:1px solid @line_strong; border-radius:14px; }
+    QFrame#providerCard { background:@card; border:1px solid @line_strong; border-radius:14px; }
     QFrame#providerCard:hover { border-color:@faint; }
     QLabel#providerCardTitle { color:@text; font-size:17px; font-weight:500; }
     QLabel#providerCardCount { color:@muted; font-size:13px; }
@@ -84,7 +86,7 @@ def stylesheet(p):
     }
     QPushButton#providerEdit:hover { background:@hover; border-color:@faint; }
     QPushButton#providerDelete {
-        background:transparent; border:1px solid transparent; border-radius:9px;
+        background:@panel; border:1px solid @line_strong; border-radius:8px;
         color:@danger_ink; padding:0 8px; font-size:14px;
     }
     QPushButton#providerDelete:hover { background:@danger_bg; }
@@ -105,7 +107,7 @@ def stylesheet(p):
     QFrame#providerDivider { background:@line; border:none; }
     QLabel#providerModeHint { color:@muted; font-size:13px; }
     QPushButton#providerSectionToggle {
-        background:transparent; border:none; color:@sub; padding:2px 0;
+        background:@panel; border:1px solid @line_strong; border-radius:8px; color:@sub; padding:4px 10px;
         font-size:13px; text-align:left;
     }
     QPushButton#providerSectionToggle:hover { color:@text; }
@@ -113,7 +115,7 @@ def stylesheet(p):
        下面那条 `QFrame#providerEditor QLineEdit` 之后：两条选择器权重相同，
        后写的赢。 */
     /* 文字按钮（「获取可用模型」）：比说明文字深一档，否则读起来像禁用态。 */
-    QPushButton#providerLink { background:transparent; border:none; color:@sub; padding:2px 0; font-size:14px; }
+    QPushButton#providerLink { background:@panel; border:1px solid @line_strong; border-radius:8px; color:@sub; padding:4px 10px; font-size:14px; }
     QPushButton#providerLink:hover { color:@text; }
     QPushButton#providerLink:disabled { color:@faint; }
     /* Token 档位按钮走紧凑尺寸：四个档位并排时别把整列撑到 640 以上。 */
@@ -128,7 +130,7 @@ def stylesheet(p):
     QLabel#settingsSectionLabel { color:@ink; font-size:15px; font-weight:500; }
     QWidget#providerModeTabs { background:@selected; border-radius:10px; }
     QPushButton#providerMode {
-        background:transparent; border:1px solid transparent; border-radius:8px;
+        background:@panel; border:1px solid @line_strong; border-radius:8px;
         color:@muted; padding:5px 16px; font-size:13px;
     }
     QPushButton#providerMode:checked { background:@panel; border-color:@line; color:@text; }
@@ -176,7 +178,7 @@ def stylesheet(p):
     QFrame#providerModelRow QLineEdit:hover:!focus { border-color:@line_strong; }
     QFrame#providerModelRow QLineEdit:focus { border-color:@focus; }
     QPushButton#providerModelMore, QPushButton#providerModelRemove {
-        background:transparent; border:none; border-radius:6px; padding:0;
+        background:@panel; border:1px solid @line_strong; border-radius:6px; padding:0;
     }
     QPushButton#providerModelMore:hover, QPushButton#providerModelRemove:hover { background:@hover; }
     /* 展开区：上下文窗口 / 输出上限两行 + 内置能力说明。输入框沿用
@@ -205,7 +207,7 @@ def stylesheet(p):
         background:@checked; border-color:@checked; image:url(__CHECK__);
     }
     QPushButton#providerAction, QPushButton#providerRevealKey {
-        background:transparent; color:@text; border:1px solid @border;
+        background:@panel; color:@text; border:1px solid @line_strong;
         border-radius:10px; padding:8px 14px; font-size:13px;
     }
     QPushButton#providerAction:hover, QPushButton#providerRevealKey:hover { background:@hover; }
@@ -220,7 +222,7 @@ def stylesheet(p):
     QPushButton#providerPrimary:disabled { background:@disabled; border-color:@disabled; color:@shell; }
     QPushButton#providerAction:disabled { color:@disabled; }
     QPushButton#providerDisclosure {
-        background:transparent; border:none; color:@muted; padding:3px 0; text-align:left;
+        background:@panel; border:1px solid @line_strong; border-radius:8px; color:@muted; padding:5px 10px; text-align:left;
     }
     QPushButton#providerDisclosure:hover { color:@text; }
     QLabel#providerCatalogState { color:@muted; font-size:13px; }
@@ -248,11 +250,17 @@ def stylesheet(p):
     }
     QLabel#settingsNavCaption { color: @muted; font-size:12px; }
     QLineEdit#settingsSearch {
-        background: @field; color: @text; border: 1px solid @border;
+        background: @card; color: @text; border: 1px solid @border;
         border-radius: 6px; padding: 7px 10px; font-size:13px;
     }
     QLineEdit#settingsSearch:focus { background: @panel; }
-    QWidget#settingsTabStrip { background: transparent; border-right: 1px solid @soft; }
+    /* 左侧分类条是「黑框」的竖边：填 @nav，右下角跟窗框圆角走。
+       右缘不画分隔线——黑底上那条 1px 灰线几乎不可见，两侧靠面色差分层
+       （参考图就是这样切开的）。 */
+    QWidget#settingsTabStrip {
+        background: @nav;
+        border: none; border-bottom-left-radius: 11px;
+    }
     QListWidget#settingsCategories { border: none; background: transparent; outline: none; padding: 0; }
     QListWidget#settingsCategories::item {
         padding: 7px 12px; margin: 2px 0; border: 1px solid transparent;
@@ -269,13 +277,13 @@ def stylesheet(p):
     }
     QTabBar#appearanceTabs::tab:selected { background: @selected; color: @text; }
     QPushButton {
-        background: @field; border: 1px solid @border; border-radius: 6px;
-        padding: 6px 12px; color: @sub;
+        background: @field; border: 1px solid @line_strong; border-radius: 8px;
+        padding: 6px 12px; color: @text;
     }
     QPushButton:hover { background: @hover; border-color: @preview_border; color: @text; }
     QPushButton:pressed { background: @selected; }
     QPushButton:focus { background: @hover; }
-    QPushButton:disabled { color: @disabled; border-color: @soft; background: @soft; }
+    QPushButton:disabled { color: @disabled; border-color: @line; background: @soft; }
     QPushButton#settingsClose {
         background: transparent; border: none; border-radius:7px; padding: 0;
         font-size:20px; color: @muted;
@@ -283,8 +291,8 @@ def stylesheet(p):
     QPushButton#settingsClose:hover { background: @hover; color: @text; }
     QPushButton#settingsClose:pressed { background: @selected; }
     QPushButton#settingsReset {
-        background: transparent; border: none; color: @accent;
-        padding: 5px 0; font-size:12px;
+        background: @panel; border: 1px solid @line_strong; border-radius:8px; color: @accent;
+        padding: 5px 10px; font-size:12px;
     }
     QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
         background: @panel; color: @text; border: 1px solid @line;
@@ -328,10 +336,10 @@ def stylesheet(p):
     QFrame#preferenceSection { border:0; border-top:1px solid @soft; }
     /* 通用设置与工具页的分区各自成卡片，沿用媒体引擎卡片的圆角细边。 */
     QFrame#preferenceSection[settingsSectionCard="true"] {
-        background:@panel; border:1px solid @line_strong; border-radius:14px;
+        background:@card; border:1px solid @line_strong; border-radius:14px;
     }
     QLabel[settingsSectionHeading="true"] { color:@text; font-weight:500; }
-    QFrame#typographySpecimen { background:@panel; border:1px solid @border; border-radius:14px; }
+    QFrame#typographySpecimen { background:@card; border:1px solid @border; border-radius:14px; }
     QToolTip {
         background: @text; color: @shell; border: none; border-radius: 4px;
         padding: 6px 10px; font-size:13px;
@@ -340,7 +348,7 @@ def stylesheet(p):
        两张引擎卡片沿用提供商卡片的语言（白底、@line_strong 1px 边、圆角 14），
        收起时只有一行摘要；展开的抽屉用 @wash 淡灰，把白底字段衬出来。 */
     QFrame#comfyuiImageSettings, QFrame#comfyuiVideoSettings {
-        background:@panel; border:1px solid @line_strong; border-radius:14px;
+        background:@card; border:1px solid @line_strong; border-radius:14px;
     }
     QFrame#mediaEngineDrawer {
         background:@wash; border:none; border-top:1px solid @line;
@@ -366,10 +374,9 @@ def stylesheet(p):
        设置页只允许一套正文字族（test_settings_theme_consistency 守着）。 */
     QLabel#mediaEngineAddress { color:@muted; font-size:12px; }
     QLabel#mediaEngineLatency { color:@muted; font-size:12px; }
-    /* 摘要行右侧的两个动作：测速是纯文字，配置是描边小按钮（和提供商卡片的
-       「编辑」同一档尺寸），都不抢眼。 */
+    /* 卡片操作沿用提供商「编辑」的细描边按钮。 */
     QPushButton#mediaEnginePing {
-        background:transparent; border:1px solid transparent; border-radius:9px;
+        background:@panel; border:1px solid @line_strong; border-radius:8px;
         color:@muted; padding:0 10px; font-size:13px;
     }
     QPushButton#mediaEnginePing:hover { background:@hover; color:@text; }

@@ -113,7 +113,9 @@ def test_agent_builds_request_with_dynamic_environment_and_transient_reminder(tm
     assert "当前模型: model-x" in request.system.environment
     assert request.reminder.startswith("<system-reminder>")
     assert all("<system-reminder>" not in message.content for message in conversation.history)
-    assert len(request.tools) == 15
+    # 规划模式只暴露只读工具；含 native-plan 引入的 update_plan，共 16 个。
+    assert len(request.tools) == 16
     assert 'validate_file' in {tool['name'] for tool in request.tools}
     assert 'ask_user' in {tool['name'] for tool in request.tools}
+    assert 'update_plan' in {tool['name'] for tool in request.tools}
     assert events[-1].done

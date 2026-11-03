@@ -7,7 +7,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from codepulse import desktop_theme as theme
-from codepulse.agent import Phase, ToolEvent
+from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.desktop_chat import ChatTranscript
 from codepulse.preferences import Preferences
 
@@ -38,7 +38,7 @@ def view(app, request):
         row.stream.tool(ToolEvent("image", "generate_image", {
             "prompt": "A simple test image with a long descriptive prompt. " * 16,
             "path": "test-image.png", "size": "512x512",
-        }, Phase.START), immediate=True)
+        }, ToolPhase.START), immediate=True)
     for _ in range(5):
         app.processEvents()
     yield view

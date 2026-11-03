@@ -1969,11 +1969,11 @@ class FileWorkspace(QWidget):
         右侧面板顶开。只有交付声明（deliver）和媒体生成这类“天生是成品”的
         输出才值得打断用户。
         """
-        from .agent import Phase
+        from .agent import ToolPhase
         from .desktop_artifacts import artifact_path
         # 判定与路径解析只有 artifact_path 一份：这里以前又写了一遍 expanduser /
         # 项目相对路径，和产物卡片各算各的。失败的结果不打断用户，所以仍然早退。
-        if (not self.host.preferences.auto_expand_artifacts or event.phase != Phase.END
+        if (not self.host.preferences.auto_expand_artifacts or event.phase != ToolPhase.END
                 or event.result is None or event.result.is_error):
             return
         path = artifact_path(event.name, event.arguments, event.result.content,

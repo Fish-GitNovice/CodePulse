@@ -115,9 +115,11 @@ class OpenAICompatProvider:
             messages.insert(0, {"role": "system", "content": req.system.stable})
         context = request_context(req)
         if context:
-            # Runtime context is an application instruction, never a new user
-            # turn. Keep the real user/tool history and its cache prefix intact.
-            messages.append({"role": "system", "content": context})
+            # P1-7: 严格的 Chat Completions 端点会拒绝「非首条 system」。把每轮都会变
+            # 的运行时上下文（环境快照、模式提醒）改作末尾 user 轮发送：它之前的整段
+            # 历史逐轮不变，隐式前缀缓存继续命中；块内仍带「不是用户原文」的包装，边界
+            # 不混进真实用户材料。与 Anthropic 把动态尾块放在缓存断点之后是同一落点。
+            messages.append({"role": "user", "content": context})
 
         # 注意：这里的预算参数叫 max_tokens（Responses API 叫 max_output_tokens）
         # 请求级覆盖优先（压缩摘要需要比 provider 默认更长的输出预算）。

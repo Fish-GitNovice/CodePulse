@@ -503,14 +503,14 @@ def test_legacy_system_theme_follows_system_without_a_settings_selector(window, 
     ("deliver", False, False, False),
 ])
 def test_artifact_panel_uses_real_successful_outputs(window, kind, failed, enabled, opens):
-    from codepulse.agent import Phase, ToolEvent
+    from codepulse.agent import ToolPhase, ToolEvent
     from codepulse.tool import Result
     path = window.project / "output.txt"
     path.write_text("actual output", encoding="utf-8")
     window.preferences.auto_expand_artifacts = enabled
     panel = window.file_workspace
     panel.set_open(False)
-    panel.present_tool_output(ToolEvent("call", kind, {"path": "output.txt"}, Phase.END,
+    panel.present_tool_output(ToolEvent("call", kind, {"path": "output.txt"}, ToolPhase.END,
                                        Result("done", is_error=failed)))
     settle(window)
     assert panel.isVisible() is opens

@@ -432,7 +432,7 @@ def test_automatic_followup_keeps_previous_output_and_its_own_waiting_status(mon
 def test_burst_reasoning_tool_and_reply_keep_typing_across_handoffs(monkeypatch, tmp_path):
     from dataclasses import replace
 
-    from codepulse.agent import Event, Phase, ToolEvent
+    from codepulse.agent import Event, ToolPhase, ToolEvent
     from codepulse.tool import Result
     from codepulse.tui.typewriter import TypingText
 
@@ -445,9 +445,9 @@ def test_burst_reasoning_tool_and_reply_keep_typing_across_handoffs(monkeypatch,
             yield Event(thinking="THINKSTART " + "a " * 12 + "THINKEND")
             yield Event(text="BODYSTART " + "b " * 12 + "BODYEND")
             yield Event(commit=True)
-            yield Event(tool=ToolEvent("call", "find", {}, Phase.START))
+            yield Event(tool=ToolEvent("call", "find", {}, ToolPhase.START))
                         # 用失败结果，因为只有失败的工具才会补一行可打字的结果摘要。
-            yield Event(tool=ToolEvent("call", "find", {}, Phase.END,
+            yield Event(tool=ToolEvent("call", "find", {}, ToolPhase.END,
                                        Result("TOOLSTART c c TOOLEND", True, "execution_error")))
             yield Event(done=True)
 

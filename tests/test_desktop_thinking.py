@@ -9,7 +9,7 @@ from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QApplication, QFrame
 
 from codepulse import desktop_glass, desktop_theme as theme
-from codepulse.agent import Event, Phase, ToolEvent
+from codepulse.agent import Event, ToolPhase, ToolEvent
 from codepulse.desktop_chat import ChatTranscript
 from codepulse.desktop_events import Finished, ModelEvent
 from codepulse.desktop_thinking import ThinkingLabel
@@ -142,7 +142,7 @@ def test_animation_frames_do_not_emit_layout_changes_or_edit_document(transcript
 def test_response_hides_generation_spinner_and_keeps_elapsed_time_above_reply(transcript, qapp):
     message = transcript.current
     activity = transcript.activity()
-    transcript.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, Phase.START))
+    transcript.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, ToolPhase.START))
     transcript.append_text('正文逐步显示。')
     qapp.processEvents()
     bar = activity.phase_label
@@ -169,7 +169,7 @@ def test_live_processing_time_survives_response_and_retry_then_freezes(transcrip
     message = transcript.current
     activity = transcript.activity()
     activity.started = clock[0]
-    transcript.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, Phase.START))
+    transcript.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, ToolPhase.START))
     activity.tick()
     assert activity.elapsed_label.isVisible() and activity.elapsed_label.text() == '已处理 0s'
     assert activity.header.parentWidget() is message.column
@@ -310,8 +310,8 @@ def test_thought_and_tool_rows_never_show_durations(transcript, qapp, monkeypatc
     activity.tick()
     assert thought.toggle.text() == '思考过程', "耗时不拼进正文，读屏拿到的还是这句"
     assert thought.toggle.trailing == ''
-    transcript.tool_event(ToolEvent('t1', 'run', {'command': 'dir'}, Phase.START, None))
-    transcript.tool_event(ToolEvent('t1', 'run', {'command': 'dir'}, Phase.END, Result('ok', False)))
+    transcript.tool_event(ToolEvent('t1', 'run', {'command': 'dir'}, ToolPhase.START, None))
+    transcript.tool_event(ToolEvent('t1', 'run', {'command': 'dir'}, ToolPhase.END, Result('ok', False)))
     qapp.processEvents()
     clock[0] += 30
     activity.tick()
@@ -327,7 +327,7 @@ def test_restored_history_does_not_invent_durations(qapp):
     from codepulse import desktop_chat
     panel = desktop_chat.ActivityPanel()
     panel.add_reasoning('历史里的一段思考。')
-    panel.tool_event(ToolEvent('h1', 'read', {'path': 'a'}, Phase.END, Result('ok', False)))
+    panel.tool_event(ToolEvent('h1', 'read', {'path': 'a'}, ToolPhase.END, Result('ok', False)))
     thought = next(iter(panel._thought_rows.values()))
     assert thought.toggle.trailing == ''
     assert not hasattr(panel.records['h1'], 'duration')
@@ -401,17 +401,17 @@ def test_top_timer_runs_through_tool_rounds_and_followup_thinking(transcript, mo
     monkeypatch.setattr(desktop_chat.time, 'monotonic', lambda: clock[0])
     activity = transcript.activity()
     activity.started = clock[0]
-    transcript.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, Phase.REQUESTED))
+    transcript.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, ToolPhase.REQUESTED))
     record = activity.records['execute']
     clock[0] += 30
     activity.tick()
     assert activity.elapsed_label.text() == '已处理 30s'
     assert not hasattr(record, 'duration')
-    transcript.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, Phase.START))
+    transcript.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, ToolPhase.START))
     clock[0] += 2
     activity.tick()
     assert activity.elapsed_label.text() == '已处理 32s'
-    transcript.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, Phase.END, Result('ok', False)))
+    transcript.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, ToolPhase.END, Result('ok', False)))
     activity.begin_waiting(2)
     transcript.reasoning('根据读取结果整理答案。')
     activity.tick()
@@ -435,7 +435,7 @@ def test_lazy_history_reports_total_elapsed_for_every_turn(transcript, with_tool
     stream.begin_history()
     stream.thinking('已存储的思考记录。')
     if with_tool:
-        stream.tool(ToolEvent('history', 'read', {'path': 'a'}, Phase.END, Result('ok', False)))
+        stream.tool(ToolEvent('history', 'read', {'path': 'a'}, ToolPhase.END, Result('ok', False)))
     stream.text('历史回答。')
     stream.replaying_history = False
     stream.flush()
@@ -576,8 +576,8 @@ def test_thinking_sits_where_it_happened_and_footer_follows_answer(transcript, q
         for index in (1, 2):
             transcript.append_text(f"第 {index} 步说明。")
             tool_id = f"read-{index}"
-            transcript.tool_event(ToolEvent(tool_id, "read", {"path": "a"}, Phase.START))
-            transcript.tool_event(ToolEvent(tool_id, "read", {"path": "a"}, Phase.END, Result("ok", False)))
+            transcript.tool_event(ToolEvent(tool_id, "read", {"path": "a"}, ToolPhase.START))
+            transcript.tool_event(ToolEvent(tool_id, "read", {"path": "a"}, ToolPhase.END, Result("ok", False)))
             if not reasoning_first:
                 transcript.reasoning("工具之后收到的思考。")
             activity.begin_waiting(index)
@@ -650,10 +650,10 @@ def test_event_queue_retries_and_tool_rounds(qapp, monkeypatch, tmp_path):
         assert window.transcript.current.body.toPlainText() == ""
         feed(Event(text="重试后的内容"))
         # Starting a tool during the fade must cancel the old fade callback.
-        feed(Event(tool=ToolEvent("read-1", "read", {"path": "a"}, Phase.START), iteration=1))
+        feed(Event(tool=ToolEvent("read-1", "read", {"path": "a"}, ToolPhase.START), iteration=1))
         assert label._timer.isActive() and "执行工具" in label.text()
         assert "思考" not in label.text()
-        feed(Event(tool=ToolEvent("read-1", "read", {"path": "a"}, Phase.END, Result("ok", False)), iteration=1))
+        feed(Event(tool=ToolEvent("read-1", "read", {"path": "a"}, ToolPhase.END, Result("ok", False)), iteration=1))
         feed(Event(iteration=2))
         assert label._shimmer and label._timer.isActive()
         # Repeated usage/iteration metadata cannot restart a streaming label.

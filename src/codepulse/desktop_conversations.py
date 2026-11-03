@@ -21,7 +21,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QHBoxLayout, Q
 
 from . import desktop_events as events, desktop_theme as theme
 from . import sessions
-from .agent import Phase, ToolEvent
+from .agent import ToolPhase, ToolEvent
 from .conversation import Conversation
 from .desktop_chat import ChatLineEdit
 from .desktop_session_cache import (
@@ -553,6 +553,8 @@ class DesktopConversationView:
                     w.transcript.start_activity(w._turn_started)
                 if getattr(event, 'outcome', ''):
                     w._turn_outcome = event.outcome
+                if getattr(event, 'plan', None) is not None and w.transcript.current is not None:
+                    w.transcript.current.stream.feed([event.plan.to_event()], immediate=True)
                 if getattr(event, "input_tokens", 0):
                     w.total_input_tokens += event.input_tokens
                 if getattr(event, "output_tokens", 0):
@@ -593,7 +595,9 @@ class DesktopConversationView:
                 if event.tool:
                     w.transcript.tool_event(event.tool)
                     w.file_workspace.present_tool_output(event.tool)
-                    w._turn_stage = "正在准备工具调用" if event.tool.phase == Phase.REQUESTED else "正在执行工具" if event.tool.phase == Phase.START else "正在处理工具结果"
+                    w._turn_stage = "正在准备工具调用" if event.tool.phase == ToolPhase.REQUESTED else "正在执行工具" if event.tool.phase == ToolPhase.START else "正在处理工具结果"
+                    if event.tool.approval_status:
+                        w._turn_stage = {'awaiting_approval': '等待你的授权', 'approved': '正在执行工具', 'denied': '授权已拒绝'}[event.tool.approval_status]
                 if event.notice and getattr(event, 'retry', None) is None:
                     w._append("\n"+event.notice+"\n", "meta")
                     w._turn_stage = event.notice
@@ -1652,7 +1656,7 @@ class DesktopConversationView:
                         assistant_row.append('\n' + notice + '\n', 'meta')
             for call in message.tool_uses:
                 arguments = call.input if isinstance(call.input, dict) else {}
-                transcript.tool_event(ToolEvent(call.tool_use_id, call.name, arguments, Phase.REQUESTED))
+                transcript.tool_event(ToolEvent(call.tool_use_id, call.name, arguments, ToolPhase.REQUESTED))
                 records[call.tool_use_id] = (transcript.activity(), call)
                 yield index
             if message.tool_uses:
@@ -1673,7 +1677,7 @@ class DesktopConversationView:
                     if call is None:
                         continue
                     arguments = call.input if isinstance(call.input, dict) else {}
-                    transcript.tool_event(ToolEvent(call.tool_use_id, call.name, arguments, Phase.REQUESTED))
+                    transcript.tool_event(ToolEvent(call.tool_use_id, call.name, arguments, ToolPhase.REQUESTED))
                     assistant_row = transcript.current
                     pending = records[result.tool_use_id] = (transcript.activity(), call)
                 activity, call = pending
@@ -1697,7 +1701,7 @@ class DesktopConversationView:
                     status = result_status(restored, w.skills_registry.is_read_only(call.name)
                                            and not call.name.startswith('mcp__'))
                 activity.tool_event(ToolEvent(result.tool_use_id, call.name, arguments,
-                                              Phase.END, restored, status))
+                                              ToolPhase.END, restored, status))
                 activity.phase_label.hide()
                 yield index
             yield index

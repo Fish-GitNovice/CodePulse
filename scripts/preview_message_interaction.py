@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QApplication
 sys.path.insert(0, str(Path(__file__).parent))
 from _desktop_qa import isolate_desktop_settings
 from codepulse import desktop_glass
-from codepulse.agent import Phase, ToolEvent
+from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.tool import Result
 
 mode = 'dark' if 'dark' in sys.argv else 'light'
@@ -37,10 +37,10 @@ reply = window._start_message('assistant')
 activity = reply.add_activity(time.monotonic())
 activity.add_reasoning('先核对项目入口，再检查调用关系。\n\n需要确认配置读取与启动流程一致，检查结果保留在执行记录中。')
 reply.append('我会先读取入口文件，检查配置加载与启动顺序。')
-reply.stream.tool(ToolEvent('read', 'read', {'path': 'app.py'}, Phase.END,
+reply.stream.tool(ToolEvent('read', 'read', {'path': 'app.py'}, ToolPhase.END,
                            Result('配置加载后启动主窗口。', False)), immediate=True)
 reply.append('接下来运行项目检查，确认启动流程没有回归。')
-reply.stream.tool(ToolEvent('run', 'run', {'command': 'python -m pytest'}, Phase.END,
+reply.stream.tool(ToolEvent('run', 'run', {'command': 'python -m pytest'}, ToolPhase.END,
                            Result('所有检查通过。', False)), immediate=True)
 reply.append('检查已完成。入口与配置加载顺序正常，**项目检查通过**。\n\n可以点击上方“已完成”旁的小箭头查看思考和执行过程。')
 activity.finish(elapsed_seconds=286)

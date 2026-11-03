@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
-from codepulse.agent import Phase, ToolEvent
+from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.conversation import Conversation
 from codepulse.desktop_chat import ChatTranscript
 from codepulse import desktop_artifacts
@@ -20,7 +20,7 @@ from codepulse.tool.base import Result
 from test_desktop_workspace import picture, qapp, wait_until, window
 
 
-def output(path, *, name='deliver', failed=False, phase=Phase.END, content='ok'):
+def output(path, *, name='deliver', failed=False, phase=ToolPhase.END, content='ok'):
     return ToolEvent(str(path), name, {'path': str(path)}, phase, Result(content, failed))
 
 
@@ -61,7 +61,7 @@ def test_collect_only_successful_outputs_and_actual_image_path(tmp_path):
     path = tmp_path / 'result.png'
     assert event_artifact(output(path, name='read_file'), tmp_path) is None
     assert event_artifact(output(path, failed=True), tmp_path) is None
-    assert event_artifact(output(path, phase=Phase.START), tmp_path) is None
+    assert event_artifact(output(path, phase=ToolPhase.START), tmp_path) is None
     assert event_artifact(output(path, name='generate_image', content='unconfigured'), tmp_path) is None
     event = output('requested.png', name='generate_image', content=json.dumps({'status': 'ok', 'path': str(path)}))
     assert event_artifact(event, tmp_path) == path
@@ -72,7 +72,7 @@ def test_collect_only_successful_outputs_and_actual_image_path(tmp_path):
 def test_browser_outputs_are_not_artifacts(tmp_path, action):
     """截图/下载是过程材料：用户要它时由 deliver 显式声明，不再自动上榜。"""
     path = tmp_path / 'actual.png'
-    event = ToolEvent('b', 'browser', {'action': action, 'path': 'requested.png'}, Phase.END,
+    event = ToolEvent('b', 'browser', {'action': action, 'path': 'requested.png'}, ToolPhase.END,
                       Result(json.dumps({'status': 'ok', 'path': str(path)})))
     assert event_artifact(event, tmp_path) is None
 
@@ -136,7 +136,7 @@ def test_checked_delivery_shows_evidence_backed_label_live_and_after_restore(win
     path.write_text('# 检查报告\n正文', encoding='utf-8')
     result = asyncio.run(new_default_registry(window.project).execute('deliver', {'path': str(path)}))
     row = window.transcript.start_message('assistant', '交付文件。')
-    row.stream.tool(ToolEvent('d', 'deliver', {'path': str(path)}, Phase.END, result), immediate=True)
+    row.stream.tool(ToolEvent('d', 'deliver', {'path': str(path)}, ToolPhase.END, result), immediate=True)
     assert row.artifacts.cards[0].note == '文件检查通过'
     assert '文件检查通过' not in row.artifacts.cards[0].accessibleName()
     history = [
@@ -172,11 +172,11 @@ def test_explicit_validation_in_a_later_turn_updates_the_existing_card(window, t
             {'kind': 'file', 'passed': passed, 'evidence': evidence}]}), {'checks': [
                 {'kind': 'file', 'path': str(path)}]}
     report, arguments = checked('structure_valid')
-    later.stream.tool(ToolEvent('check', tool, arguments, Phase.END, Result(report)), immediate=True)
+    later.stream.tool(ToolEvent('check', tool, arguments, ToolPhase.END, Result(report)), immediate=True)
     assert card.note == '文件检查通过'
     assert later.artifacts is None
     report, arguments = checked('invalid')
-    later.stream.tool(ToolEvent('failed-check', tool, arguments, Phase.END,
+    later.stream.tool(ToolEvent('failed-check', tool, arguments, ToolPhase.END,
                                 Result(report, True)), immediate=True)
     assert card.note == '校验未通过'
 
@@ -211,7 +211,7 @@ def test_failed_validation_keeps_the_card_instead_of_hiding_the_file(window):
     content = json.dumps({'path': str(path), 'verification': {'status': 'failed'}},
                          ensure_ascii=False)
     row = window.transcript.start_message('assistant', '成品结构有问题。')
-    row.stream.tool(ToolEvent(str(path), 'deliver', {'path': str(path)}, Phase.END,
+    row.stream.tool(ToolEvent(str(path), 'deliver', {'path': str(path)}, ToolPhase.END,
                               Result(content, True, 'verification_failed')), immediate=True)
     assert row.artifacts.paths == [path]
     assert row.artifacts.cards[0].note == '校验未通过'
@@ -227,7 +227,7 @@ def test_failed_validation_keeps_the_card_instead_of_hiding_the_file(window):
 def test_missing_file_delivery_still_shows_no_card(window):
     """文件根本没生成（file_not_found）时没有可交付的东西，不该凭空出现卡片。"""
     row = window.transcript.start_message('assistant', '没能生成。')
-    row.stream.tool(ToolEvent('作业.docx', 'deliver', {'path': '作业.docx'}, Phase.END,
+    row.stream.tool(ToolEvent('作业.docx', 'deliver', {'path': '作业.docx'}, ToolPhase.END,
                               Result('文件不存在，无法交付：作业.docx', True, 'file_not_found')), immediate=True)
     assert row.artifacts is None      # 产物区是惰性建的：没有产物就连容器都不建
 
@@ -237,7 +237,7 @@ def test_unverified_delivery_keeps_internal_note_out_of_card_labels(window):
     path.write_bytes(b'pk')
     content = json.dumps({'path': str(path), 'verification': {'status': 'unverified'}}, ensure_ascii=False)
     row = window.transcript.start_message('assistant', '已交付。')
-    row.stream.tool(ToolEvent(str(path), 'deliver', {'path': str(path)}, Phase.END, Result(content)), immediate=True)
+    row.stream.tool(ToolEvent(str(path), 'deliver', {'path': str(path)}, ToolPhase.END, Result(content)), immediate=True)
     assert row.artifacts.paths == [path]
     card = row.artifacts.cards[0]
     assert card.note == '内容未校验'

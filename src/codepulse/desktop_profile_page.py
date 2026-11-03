@@ -147,10 +147,12 @@ class ProfileCard(QFrame):
         self.more.setAccessibleName("编辑个人资料")
         self.more.setCursor(Qt.CursorShape.PointingHandCursor)
         self.more.setAutoDefault(False)
-        theme.style_widget(self.more, "QPushButton { color:@ink; background:transparent; border:0;"
-                           " border-radius:7px; font-size:13px; padding:7px 14px; }"
-                           "QPushButton:hover { background:@hover; }"
-                           "QPushButton:focus { background:@hover; }")
+        theme.style_widget(self.more, "QPushButton { color:@ink; background:@sheet;"
+                           " border:1px solid @line_strong; border-radius:8px;"
+                           " font-size:13px; padding:7px 14px; }"
+                           "QPushButton:hover { background:@hover; border-color:@border_strong; }"
+                           "QPushButton:focus { border-color:@focus; }"
+                           "QPushButton:pressed { background:@selected; }")
         self.more.clicked.connect(self.open_editor)
         row.addWidget(self.more)
         self.set_account(account)

@@ -240,6 +240,97 @@ def test_registration_browser_login_reaches_desktop_and_persists(tmp_path, chrom
             context.close()
 
 
+@pytest.mark.parametrize("entry", ["login", "register"])
+def test_identity_choice_can_change_account_and_complete_pending_desktop_login(tmp_path, chromium, entry):
+    with AuthServer(users_path=tmp_path / "users.sqlite3") as server:
+        previous = server.directory.create("previous@example.com", PASSWORD, username="previous_user")
+        if entry == "login":
+            server.directory.create(EMAIL, PASSWORD, username="next_user")
+        context = chromium.new_context(viewport={"width": 1000, "height": 900})
+        page = context.new_page()
+        errors, requests = [], []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("request", lambda request: requests.append(request.url) if "/sso/api/" in request.url else None)
+        opened, results = Queue(), Queue()
+        provider = ExternalLinkAuthProvider(
+            AuthConfig(endpoint=server.base_url, interval=.05, timeout=60),
+            opener=lambda url: (opened.put(url), True)[1])
+        store = AccountStore(tmp_path / "desktop", provider=provider)
+
+        def login():
+            try:
+                results.put(store.auth.login())
+            except Exception as exc:
+                results.put(exc)
+
+        thread = Thread(target=login, daemon=True)
+        try:
+            # An existing browser session is what opens the identity chooser
+            # instead of the login form on the next desktop login attempt.
+            page.goto(authorize_url(server))
+            page.locator("#login-username").fill("previous@example.com")
+            page.locator("#login-password").fill(PASSWORD)
+            page.locator("#login-submit-btn").click()
+            expect(page.locator("#view-success")).to_be_visible()
+            thread.start()
+            page.goto(opened.get(timeout=5))
+            state = page.url.split("state=")[1]
+            expect(page.locator("#view-accounts")).to_be_visible()
+            expect(page.locator("#account-options")).to_contain_text("previous_user")
+            for width in (1000, 320):
+                page.set_viewport_size({"width": width, "height": 900})
+                for theme in ("light", "dark"):
+                    page.locator("#theme-btn-" + theme).click()
+                    for selector in ("#choose-other-account", "#choose-register-account"):
+                        expect(page.locator(selector)).to_be_visible()
+                        expect(page.locator(selector)).to_be_enabled()
+                    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            requests.clear()
+            button = "choose-other-account" if entry == "login" else "choose-register-account"
+            page.locator("#" + button).focus()
+            page.keyboard.press("Enter")
+            expect(page.locator("#view-" + entry)).to_be_visible()
+            expect(page.locator("#reg-username" if entry == "register" else "#login-username")).to_be_focused()
+            assert not requests  # Opening a form neither logs out nor authorizes the old identity.
+            assert server.state.state_of(state).identity is None
+            assert results.empty()
+            if entry == "register":
+                page.locator("#reg-username").fill("next_user")
+                page.locator("#reg-email").fill(EMAIL)
+                page.locator("#reg-password").fill(PASSWORD)
+                page.locator("#reg-submit-btn").click()
+                expect(page.locator("#view-login")).to_be_visible()
+                expect(page.locator("#login-username")).to_have_value("next_user")
+                expect(page.locator("#reg-password")).to_be_empty()
+                assert server.state.state_of(state).identity is None
+            else:
+                expect(page.locator("#login-username")).to_be_empty()
+                page.locator("#login-username").fill(EMAIL)
+            page.locator("#login-password").fill("incorrect")
+            page.locator("#login-submit-btn").click()
+            expect(page.locator("#form-error")).to_have_text("账号或密码错误。")
+            assert server.state.state_of(state).identity is None
+            assert results.empty()
+            page.locator("#login-password").fill(PASSWORD)
+            page.locator("#login-submit-btn").click()
+            expect(page.locator("#view-success")).to_be_visible()
+            expect(page.locator("#logged-user-display")).to_have_text("next_user")
+            expect(page.locator("#enter-app")).to_have_attribute("href", "codepulse://open")
+            session = results.get(timeout=5)
+            assert not isinstance(session, Exception), session
+            assert session.account.email == EMAIL and session.account.uid != previous["uid"]
+            assert server.state.state_of(state).identity.uid == session.account.uid
+            assert store.storage.load().account.uid == session.account.uid
+            assert not any(url.endswith("/browser-login") for url in requests)
+            assert not errors, errors
+        finally:
+            store.auth.cancel_login()
+            if thread.ident is not None:
+                thread.join(timeout=5)
+            store.close()
+            context.close()
+
+
 def test_theme_keyboard_mobile_and_expired_page(tmp_path, chromium):
     with AuthServer() as server:
         context = chromium.new_context(viewport={"width": 375, "height": 812}, color_scheme="light")
@@ -328,13 +419,28 @@ def test_network_failure_allows_retry_and_double_click_does_not_resubmit(chromiu
             expect(page.locator("#login-password")).to_have_value("123456")
             page.unroute("**/sso/api/login")
             calls = []
-            page.on("request", lambda request: calls.append(request.url) if request.url.endswith("/api/login") else None)
+            page.on("request", lambda request: calls.append(request.url)
+                    if request.url.endswith(("/api/login", "/api/authorize")) else None)
             page.locator("#view-login").evaluate("form => { form.requestSubmit(); form.requestSubmit(); }")
             expect(page.locator("#view-accounts")).to_be_visible()
             assert len(calls) == 1
             page.locator('#account-options input[value="ent-42"]').check()
-            page.locator("#account-choice button").click()
+            page.route("**/sso/api/authorize", lambda route: route.abort())
+            assert page.locator("#account-choice").evaluate("""form => {
+              form.requestSubmit(); form.requestSubmit();
+              document.querySelector('#choose-other-account').dispatchEvent(new MouseEvent('click'));
+              return [...document.querySelectorAll('#view-accounts input, #view-accounts button')].every(el => el.disabled);
+            }""")
+            expect(page.locator("#form-error")).to_contain_text("无法连接登录服务")
+            expect(page.locator("#view-accounts")).to_be_visible()
+            expect(page.locator("#choose-other-account")).to_be_enabled()
+            expect(page.locator("#choose-register-account")).to_be_enabled()
+            expect(page.locator('#account-options input[value="ent-42"]')).to_be_checked()
+            page.unroute("**/sso/api/authorize")
+            calls.clear()
+            page.locator("#account-choice").evaluate("form => { form.requestSubmit(); form.requestSubmit(); }")
             expect(page.locator("#view-success")).to_be_visible()
+            assert len([url for url in calls if url.endswith("/api/authorize")]) == 1
             expect(page.locator("#logged-user-display")).to_have_text("演示账号（示例科技）")
             page.reload()
             expect(page.locator("#view-success")).to_be_visible()
