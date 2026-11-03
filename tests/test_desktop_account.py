@@ -2,7 +2,7 @@
 
 需求对照（用户给的截图）：
 * 侧栏底部那行「设置」换成账号胶囊：圆形头像 + 昵称/号码；
-* 点胶囊弹出账号面板，面板里是「个人资料 / 切换账号 / 设置 / 帮助与建议 / 退出登录」；
+* 点胶囊弹出账号面板，面板里是「个人资料 / 切换账号 / 设置 / 退出登录」；
 * 「剩余用量」与左下角那台电脑按用户要求不实现——这里正着断言它们不存在。
 """
 
@@ -97,7 +97,7 @@ def test_clicking_the_chip_opens_the_account_menu(signed_in, window):
     chip, popup = open_menu(window)
     assert isinstance(popup, AccountPopup) and popup.isVisible()
     # 顺序与参考图一致；「剩余用量」按用户要求不实现。
-    assert list(popup.rows) == ["个人资料", "切换账号", "设置", "帮助与建议", "退出登录"]
+    assert list(popup.rows) == ["个人资料", "切换账号", "设置", "退出登录"]
     assert "剩余用量" not in popup.rows
     labels = [label.text() for label in popup.findChildren(QLabel)]
     assert "演示账号" in labels and "138****1234" in labels
@@ -119,7 +119,7 @@ def test_switch_row_is_hidden_when_there_is_only_one_identity(window, tmp_path):
     chip = window.sidebar_navigation.account_chip
     chip.set_state(account)
     _, popup = open_menu(window)
-    assert list(popup.rows) == ["个人资料", "设置", "帮助与建议", "退出登录"]
+    assert list(popup.rows) == ["个人资料", "设置", "退出登录"]
     popup.close()
     QApplication.processEvents()
     store.close()
@@ -337,15 +337,14 @@ def test_profile_category_stays_put_when_settings_is_already_open(signed_in, win
     QTest.qWait(10)
 
 
-def test_help_row_opens_the_help_dialog(signed_in, window):
+def test_help_dialog_offers_diagnostics(signed_in, window):
+    """菜单不再暴露「帮助与建议」入口，但 HelpDialog 本身保留；直接构造验证诊断信息可复制。"""
     from codepulse.desktop_account import HelpDialog
 
     store, _ = signed_in
-    _, popup = open_menu(window)
-    popup.rows["帮助与建议"].click()
+    dialog = HelpDialog(window, store)
+    dialog.show()
     QApplication.processEvents()
-    dialog = next((item for item in window.findChildren(HelpDialog) if item.isVisible()), None)
-    assert dialog is not None
     dialog.copy_diagnostics()
     assert "CodePulse" in QApplication.clipboard().text()
     assert "数据目录" in QApplication.clipboard().text()
@@ -372,7 +371,7 @@ def test_signed_out_menu_offers_login_and_hides_account_only_rows(window):
     """
     assert window.current_account() is None
     _, popup = open_menu(window)
-    assert list(popup.rows) == ["登录", "设置", "帮助与建议"]
+    assert list(popup.rows) == ["登录", "设置"]
     labels = [label.text() for label in popup.findChildren(QLabel)]
     assert "未登录" in labels and "无需登录也能使用" in labels
     popup.close()
@@ -418,7 +417,7 @@ def test_login_menu_opens_browser_and_receives_account_without_a_dialog(window, 
             assert pump(lambda: window._browser_login.can_resume)
             assert window.sidebar_navigation.account_chip.label == "正在登录…"
             _, waiting = open_menu(window)
-            assert list(waiting.rows) == ["登录", "设置", "帮助与建议"]
+            assert list(waiting.rows) == ["登录", "设置"]
             assert waiting.rows["登录"].text() == "登录"
             assert waiting.rows["登录"].isEnabled()
             assert waiting.subtitle.text() == "等待浏览器授权"

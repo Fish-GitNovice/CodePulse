@@ -44,7 +44,7 @@ def test_multiple_models_share_one_card_and_survive_save_reload(qapp, tmp_path):
 def test_edit_preserves_unexposed_and_per_model_options(qapp, tmp_path):
     first = provider('gateway', 'one', connection_id='gateway', display_name='网关',
                      top_p=.8, max_retries=4, headers={'X-Route': 'team'},
-                     params={'extra_body': {'route': 'local'}}, context_window=128000)
+                     params={'extra_body': {'route': 'local'}}, context_window=128000, prompt_cache='ephemeral')
     second = replace(first, name='gateway-2', model='two', context_window=256000,
                      temperature=.2, params={'extra_body': {'route': 'other'}})
     page = build_page(tmp_path, [first, second])
@@ -55,6 +55,7 @@ def test_edit_preserves_unexposed_and_per_model_options(qapp, tmp_path):
     updated = page.providers()
     assert updated[0].top_p == .8 and updated[0].max_retries == 4
     assert updated[0].headers == first.headers and updated[0].params == first.params
+    assert updated[0].prompt_cache == updated[1].prompt_cache == 'ephemeral'
     assert updated[1].params == second.params
     assert updated[1].context_window == 256000 and updated[1].temperature == .2
     assert page.active_index() == 1
@@ -359,7 +360,7 @@ def _silence_picker(monkeypatch, chosen=()):
 
     seen = []
 
-    def pick(cls, parent, candidates, *, selected=(), title=''):
+    def pick(cls, parent, candidates, *, selected=(), title='', provider=''):
         seen.append((list(candidates), list(selected)))
         return list(chosen)
 
@@ -602,7 +603,7 @@ def test_inline_save_reloads_runtime_models_and_preserves_other_sections(qapp, w
     assert page._list_layout.count() == 1
     page.active_combo.setCurrentIndex(1)
     assert window.provider_index == 1
-    assert window.provider_menu.text() == 'deepseek-v4-pro'
+    assert window.provider_menu.text() == 'DeepSeek-V4-Pro'
     assert window.provider_menu.level_text() == 'High'
     raw = yaml.safe_load(project_config_path(window.project).read_text(encoding='utf-8'))
     assert raw['mcp_servers'] == {'echo': {'command': 'echo-server'}}
@@ -619,7 +620,7 @@ def test_rejected_model_never_reaches_the_composer_picker(qapp, window):
     assert editor._selected_models == ['deepseek-chat']
     editor._accept()
     assert window.provider_menu.count() == 1
-    assert window.provider_menu.text() == 'deepseek-chat'
+    assert window.provider_menu.text() == 'DeepSeek-Chat'
 
 
 def test_actual_disk_failure_keeps_runtime_and_form_intact(qapp, window, monkeypatch):
@@ -675,7 +676,7 @@ def test_model_rows_offer_their_own_test_action(qapp, tmp_path, monkeypatch):
         if editor._probe is None:
             break
     assert seen == ['second-model']
-    assert 'second-model' in editor._status.text()
+    assert 'Second-Model' in editor._status.text()
     assert '连接成功' in editor._status.text()
 
 
@@ -832,7 +833,7 @@ def test_model_row_pairs_the_id_with_a_display_name(qapp, tmp_path):
     label = row.findChild(QLineEdit, "providerModelLabel")
     assert ident.text() == "qwen3.6-flash"
     # 目录里声明了显示名就用它，不靠猜。
-    assert label.text() == "Qwen3.6 Flash"
+    assert label.text() == "Qwen3.6-Flash"
     assert row.findChild(QPushButton, "providerModelMore") is not None
     assert row.findChild(QPushButton, "providerModelRemove") is not None
 
@@ -856,7 +857,7 @@ def test_clearing_the_display_name_falls_back_to_the_derived_title(qapp, tmp_pat
     page = build_page(tmp_path, [provider(model="acme-think-v2")])
     page._edit(0)
     editor = page._editor
-    assert editor._models.findChild(QLineEdit, "providerModelLabel").text() == "Acme Think V2"
+    assert editor._models.findChild(QLineEdit, "providerModelLabel").text() == "Acme-Think-V2"
     editor._remember_model_label("acme-think-v2", "")
     assert editor.save() is True
     assert page.providers()[0].model_label == ""

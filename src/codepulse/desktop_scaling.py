@@ -143,7 +143,7 @@ class TypographyController(QObject):
                 if base is not None and not widget.property(ABSOLUTE_TEXT):
                     widget.setProperty("_typographyBaseSize", float(base))
             typography.set_ui_font_size(size)
-            QApplication.instance().setFont(typography.text_font(typography.UI_SIZE))
+            QApplication.instance().setFont(typography.control_font(typography.UI_SIZE))
             for widget, name, font, base in cached_fonts:
                 font.setPixelSize(typography.ui_px(base))
                 setattr(widget, name, typography.remember_font(font, base))

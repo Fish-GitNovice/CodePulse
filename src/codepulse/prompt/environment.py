@@ -108,10 +108,8 @@ def gather_environment(version: str, model: str, cwd: str | Path | None = None, 
         if candidate.is_file():
             project_python = str(candidate)
             break
-    command_python = Path(sys.executable)
-    if command_python.name.lower() == 'pythonw.exe':
-        console_python = command_python.with_name('python.exe')
-        command_python = console_python if console_python.is_file() else command_python
+    from ..python_runtime import command_python as select_command_python
+    command_python = select_command_python(working_dir)
     return Environment(
         working_dir=working_dir,
         platform=system,

@@ -4,8 +4,8 @@
 SINGLE_RESULT_CHARS = 64_000
 MESSAGE_RESULT_CHARS = 160_000
 SUMMARY_OUTPUT_RESERVE = 20_000
-# 175K is the user's input trigger for the 200K meter; smaller windows retain
-# their conservative reserves, and large output budgets can trigger earlier.
+# 175K / 200K defines the proportional trigger for windows >= 200K (87.5%).
+# Smaller windows retain conservative reserves; output budgets can trigger earlier.
 AUTO_COMPACT_TOKEN_LIMIT = 175_000
 AUTO_COMPACT_MIN_WINDOW = 200_000
 AUTO_SAFETY_MARGIN = 13_000

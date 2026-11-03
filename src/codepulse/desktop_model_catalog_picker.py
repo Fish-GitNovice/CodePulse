@@ -15,6 +15,7 @@ from . import desktop_theme as theme
 from .desktop_typography import ui_px
 from .desktop_ui import ui_font
 from .glass.dialog import GlassDialog
+from .provider_catalog import model_selector_labels
 
 PICKER_WIDTH = 520
 PICKER_HEIGHT = 480
@@ -32,12 +33,13 @@ def _note(text, size=13, muted=True):
 class ModelPickerDialog(GlassDialog):
     """勾选式模型清单：全选/取消全选 + 搜索 + 「添加所选」。"""
 
-    def __init__(self, parent, *, candidates, selected=(), title="选择要添加的模型"):
+    def __init__(self, parent, *, candidates, selected=(), title="选择要添加的模型", provider=""):
         super().__init__(parent, acrylic=False)
         self.setWindowTitle(title)
         self.chosen: list[str] = []
         self._candidates = [str(item) for item in candidates]
         self._selected = {str(item) for item in selected}
+        self._provider = provider
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(ui_px(22), ui_px(18), ui_px(18), ui_px(18))
@@ -117,7 +119,8 @@ class ModelPickerDialog(GlassDialog):
     def _fill(self):
         # 默认全勾上：一次拿回几十个候选，用户通常只想去掉少数几个。
         for name in self._candidates:
-            item = QListWidgetItem(name)
+            item = QListWidgetItem(model_selector_labels(self._provider, name)[1])
+            item.setToolTip(name)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Checked)
             item.setData(Qt.ItemDataRole.UserRole, name)
@@ -132,7 +135,9 @@ class ModelPickerDialog(GlassDialog):
         needle = str(text).strip().casefold()
         for row in range(self._list.count()):
             item = self._list.item(row)
-            item.setHidden(bool(needle) and needle not in item.text().casefold())
+            raw = item.data(Qt.ItemDataRole.UserRole)
+            item.setHidden(bool(needle) and needle not in item.text().casefold()
+                           and needle not in raw.casefold())
         self._sync_count()
 
     def _toggle_everything(self):
@@ -144,7 +149,7 @@ class ModelPickerDialog(GlassDialog):
         self._sync_count()
 
     def _checked(self) -> list[str]:
-        return [self._list.item(row).text() for row in range(self._list.count())
+        return [self._list.item(row).data(Qt.ItemDataRole.UserRole) for row in range(self._list.count())
                 if self._list.item(row).checkState() == Qt.CheckState.Checked]
 
     def _sync_count(self):
@@ -161,9 +166,9 @@ class ModelPickerDialog(GlassDialog):
     # ── 入口 ──────────────────────────────────────────────
 
     @classmethod
-    def pick(cls, parent, candidates, *, selected=(), title="选择要添加的模型") -> list[str]:
+    def pick(cls, parent, candidates, *, selected=(), title="选择要添加的模型", provider="") -> list[str]:
         """弹窗选完返回模型 ID 列表；取消返回空列表。"""
-        dialog = cls(parent, candidates=candidates, selected=selected, title=title)
+        dialog = cls(parent, candidates=candidates, selected=selected, title=title, provider=provider)
         dialog.exec()
         return list(dialog.chosen)
 

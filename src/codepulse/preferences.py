@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
-from .font_catalog import BODY_SIZE, CHAT_FONT_CHOICES
+from .font_catalog import BODY_SIZE, CHAT_FONT_CHOICES, LEGACY_FONT_FAMILY
 from .runtime_policy import AUTO_EXPAND_ARTIFACTS, MAX_AGENT_ITERATIONS
 # 老配置里存的是改名前（read_file / bash / glob…）的工具名，读回来先映射，
 # 否则会被下面的"未知工具"过滤全部丢掉——用户看到的是一夜之间所有工具被关掉。
@@ -191,6 +191,10 @@ def preferences_from_mapping(
             low, high = APPEARANCE_BOUNDS[name]
             appearance[name] = max(low, min(high, integer(value(name), getattr(base, name))))
         family = value("chat_font_family")
+        # Move the previous default to the unified desktop face, including
+        # unversioned application settings. Other explicit choices still round-trip.
+        if family == LEGACY_FONT_FAMILY:
+            family = CHAT_FONT_CHOICES[0]
         if version is not None and version < 3 and family == "PingFang SC Medium":
             family = CHAT_FONT_CHOICES[0]
         appearance["chat_font_family"] = family if family in CHAT_FONT_CHOICES else CHAT_FONT_CHOICES[0]

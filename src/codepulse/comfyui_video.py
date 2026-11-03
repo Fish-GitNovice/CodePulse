@@ -245,6 +245,11 @@ def load_video_config(path, *, project_root=None, trust_path=None):
         connection = image.get("comfyui", {}) if isinstance(image, dict) else {}
         if isinstance(connection, dict):
             settings["base_url"] = connection.get("base_url", "")
+            # 视频默认复用图片那个 ComfyUI，认证也得一起复用，否则地址对、
+            # 密码没带，视频任务全部 401。
+            for key in ("auth_user", "auth_password"):
+                if connection.get(key) and not settings.get(key):
+                    settings[key] = connection[key]
     settings.setdefault("timeout", MAX_TIMEOUT)
     validate_settings(settings)
     return settings

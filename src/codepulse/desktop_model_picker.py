@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QListView, QPushButton, QScrol
 
 from . import desktop_theme as theme
 from .desktop_model_icons import model_icon_name
+from .provider_catalog import model_selector_labels
 from .desktop_typography import ui_px, set_ui_height
 from .desktop_popup import POPUP_MARGIN, POPUP_ROW_HEIGHT
 from .desktop_ui import draw_chevron, draw_text_centred, elide, ui_font
@@ -37,6 +38,13 @@ class ModelReasoningSelector(GlassSelector):
         selector.currentIndexChanged.connect(self.refresh_summary)
         self.refresh_summary()
 
+    def add_provider(self, provider, *, data=None):
+        short, title = model_selector_labels(getattr(provider, 'provider', ''), provider.model,
+                                             getattr(provider, 'model_label', ''))
+        # Selection still uses the connection identity; API calls use ProviderConfig.model.
+        self.addItem(title, provider.name if data is None else data, description=provider.model,
+                     icon=model_icon_name(provider.model), short=short)
+
     def level_text(self):
         selector = self.reasoning_selector
         if selector is None:
@@ -46,14 +54,27 @@ class ModelReasoningSelector(GlassSelector):
         return selector.text() or "Default"
 
     def refresh_summary(self, *_args):
-        self.setAccessibleName(f"模型：{self.text()}，推理等级：{self.level_text() or 'Not supported'}")
+        raw = self.items[self._current][2] if self._current >= 0 else ''
+        self.setAccessibleName(f"模型：{self.full_title()}，推理等级：{self.level_text() or 'Not supported'}"
+                               + (f'，模型 ID：{raw}' if raw else ''))
         self._update_selection_tip()
         self.updateGeometry()
         self.update()
 
     def _selection_summary(self):
         level = self.level_text()
-        return f"{self.text()} · {level}" if level else self.text()
+        title = self.full_title()
+        return f"{title} · {level}" if level else title
+
+    def full_title(self):
+        return self.items[self._current][0] if self._current >= 0 else self.text()
+
+    def _update_selection_tip(self):
+        super()._update_selection_tip()
+        if self._current >= 0:
+            raw = self.items[self._current][2]
+            self.setToolTip(f'{self.hover_tip}：{self._selection_summary()}'
+                            + (f'\n模型 ID：{raw}' if raw else ''))
 
     def expanded_size_hint(self):
         metrics = QFontMetrics(ui_font(14, 500))
@@ -73,7 +94,7 @@ class ModelReasoningSelector(GlassSelector):
                 painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 2.0), 15, 15)
             if self.compact:
                 painter.drawPixmap((self.width() - 18) // 2, (self.height() - 18) // 2,
-                                   permission_icon(model_icon_name(self.text()),
+                                   permission_icon(self._icon or model_icon_name(self.text()),
                                                    theme.token("ink_soft" if self.isEnabled() else "faint"),
                                                    18, dpr=self.devicePixelRatioF()))
                 return
@@ -101,7 +122,7 @@ class ModelReasoningSelector(GlassSelector):
             left = FLAT_SELECTOR_PAD + logo_space
             if logo_space:
                 painter.drawPixmap(FLAT_SELECTOR_PAD, (self.height() - self.LOGO) // 2,
-                                   permission_icon(model_icon_name(self.text()),
+                                   permission_icon(self._icon or model_icon_name(self.text()),
                                                    theme.token("ink_soft" if self.isEnabled() else "faint"),
                                                    self.LOGO, dpr=self.devicePixelRatioF()))
             painter.setPen(theme.token_color("ink_soft" if self.isEnabled() else "faint"))
@@ -191,7 +212,8 @@ class ModelSettingsPopup(GlassPopup):
         main_layout.setSpacing(0)
         layout.addWidget(self.main_page)
         effort = selector.reasoning_selector
-        self.rows = [ModelSettingsRow(self, "模型", selector.text(), selector),
+        title = selector.items[selector.currentIndex()][0] if selector.currentIndex() >= 0 else selector.text()
+        self.rows = [ModelSettingsRow(self, "模型", title, selector),
                      ModelSettingsRow(self, "推理等级", selector.level_text() or "Not supported", effort)]
         self.rows[1].setEnabled(effort is not None and effort.isEnabled() and effort.count() > 0)
         for row in self.rows:
@@ -271,6 +293,10 @@ class CompactModelChoiceRow(QPushButton):
         self.popup, self.index, self.checked = popup, index, checked
         self.show_logo = show_logo
         self.icon_name = model_icon_name(title)
+        if show_logo:
+            item = popup.selector.items[index]
+            self.icon_name = item[3] or self.icon_name
+            self.setToolTip(f'{title}\n模型 ID：{item[2]}' if item[2] else title)
         # 行宽只能由弹层决定，不能由模型名长度决定：QPushButton 的 sizeHint 跟着
         # 文本走，一个 `anthropic/claude-…-20241022` 就能把滚动内容撑得比弹层还宽，
         # 于是 elide 按撑宽后的宽度算、永远不生效，末行直接被窗口硬切掉。
@@ -332,6 +358,9 @@ class _ModelChoiceDelegate(QStyledItemDelegate):
 
     def icon_for(self, index):
         """与按钮行同一套解析，列表长短两张皮不该有两种品牌标识。"""
+        items = getattr(self.choices.selector, 'items', [])
+        if 0 <= index.row() < len(items) and items[index.row()][3]:
+            return items[index.row()][3]
         return model_icon_name(str(index.data() or ''))
 
     def sizeHint(self, option, index):

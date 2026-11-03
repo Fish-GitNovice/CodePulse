@@ -116,7 +116,7 @@ def test_status_command_reports_mode_usage_and_directory(window):
     output = transcript(window)
     assert "Tokens" in output
     assert "1,200" in output and "340" in output
-    assert "test-model" in output
+    assert "Test-Model" in output
     assert str(window.project) in output
 
 

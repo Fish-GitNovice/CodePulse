@@ -26,7 +26,7 @@ from . import desktop_theme as theme
 from .background import (
     background_hub, completed, failed, format_duration, killed, running, scope_key,
 )
-from .desktop_typography import set_ui_height, text_font, ui_px
+from .desktop_typography import set_ui_height, control_font, ui_px
 from .glass.controls import flat_button
 from .glass.dialog import GlassDialog
 from .glass.surface import label
@@ -179,7 +179,7 @@ class CancelTaskDialog(GlassDialog):
         layout.addWidget(heading)
         detail = label(f"{title}\n取消后进程会被终止，已产生的输出仍保留在面板里。", "muted")
         detail.setWordWrap(True)
-        detail.setFont(text_font(13))
+        detail.setFont(control_font(13))
         theme.style_widget(detail, "color:@muted; font-size:13px; background:transparent;")
         layout.addWidget(detail)
         actions = QHBoxLayout()
@@ -231,12 +231,12 @@ class BackgroundTaskRow(QWidget):
         layout.setContentsMargins(8, 0, 4, 0)
         layout.setSpacing(8)
         self.name = label(short_title(view), "backgroundTaskName")
-        self.name.setFont(text_font(13))
+        self.name.setFont(control_font(13))
         self.name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         theme.style_widget(self.name, "color:@ink; font-size:13px; background:transparent;")
         layout.addWidget(self.name, 1)
         self.status = label("", "backgroundTaskStatus")
-        self.status.setFont(text_font(12))
+        self.status.setFont(control_font(12))
         theme.style_widget(self.status, "color:@faint; font-size:12px; background:transparent;")
         layout.addWidget(self.status, 0)
         self.cancel_button = flat_button("", self._confirm_cancel, "backgroundTaskCancel", size=24)
@@ -316,7 +316,7 @@ class BackgroundTaskCapsule(QWidget):
         self.pill.setAccessibleName("后台任务")
         set_ui_height(self.pill, 36)
         self.pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-        self.pill.setFont(text_font(14))
+        self.pill.setFont(control_font(14))
         theme.style_widget(self.pill,
             "QPushButton#backgroundTaskPill { background:@sheet; border:1px solid @line; border-radius:18px;"
             " padding-left:13px; padding-right:16px; color:@muted; text-align:left; }"
@@ -338,7 +338,7 @@ class BackgroundTaskCapsule(QWidget):
         self.header_icon = QLabel()
         header.addWidget(self.header_icon, 0, Qt.AlignmentFlag.AlignVCenter)
         self.panel_title = label("", "backgroundTaskPanelTitle")
-        self.panel_title.setFont(text_font(13))
+        self.panel_title.setFont(control_font(13))
         theme.style_widget(self.panel_title, "color:@ink_soft; font-size:13px; background:transparent;")
         header.addWidget(self.panel_title, 1)
         self.close_button = flat_button("", self.collapse, "backgroundTaskCollapse", size=24)
@@ -489,12 +489,12 @@ class BackgroundTaskDetail(QWidget):
         header = QHBoxLayout()
         header.setSpacing(8)
         self.title = label("", "backgroundTaskDetailTitle")
-        self.title.setFont(text_font(14))
+        self.title.setFont(control_font(14))
         theme.style_widget(self.title, "color:@ink; font-size:14px; font-weight:700; background:transparent;")
         self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         header.addWidget(self.title, 1)
         self.status = label("", "backgroundTaskDetailStatus")
-        self.status.setFont(text_font(12))
+        self.status.setFont(control_font(12))
         theme.style_widget(self.status, "color:@muted; font-size:12px; background:transparent;")
         header.addWidget(self.status, 0)
         self.copy_button = flat_button("", self.copy_output, "backgroundTaskCopy", size=24)
@@ -505,7 +505,7 @@ class BackgroundTaskDetail(QWidget):
         # 会让人以为点哪个都是关窗口。取消是**终止进程**，写清楚更好。
         self.cancel_button = QPushButton("取消任务")
         self.cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.cancel_button.setFont(text_font(12))
+        self.cancel_button.setFont(control_font(12))
         self.cancel_button.setAccessibleName("取消后台任务")
         self.cancel_button.setToolTip("终止这个后台任务的进程")
         theme.style_widget(self.cancel_button,
@@ -519,7 +519,7 @@ class BackgroundTaskDetail(QWidget):
         self.output = QPlainTextEdit()
         self.output.setObjectName("backgroundTaskOutput")
         self.output.setReadOnly(True)
-        self.output.setFont(text_font(13, mono=True))
+        self.output.setFont(control_font(13, mono=True))
         self.output.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.output.setPlaceholderText("命令还没有产生输出…")
         theme.style_widget(self.output,

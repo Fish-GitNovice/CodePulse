@@ -1,7 +1,7 @@
 """Bundled outlines and predictable text rendering at fractional scale factors."""
 import pytest
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontInfo, QImage, QPainter, QRawFont
 from PySide6.QtWidgets import QApplication
 
@@ -33,12 +33,48 @@ def test_bundled_medium_and_bold_resolve_without_system_install(qapp):
 def test_default_reading_face_uses_clear_native_sans(qapp):
     from codepulse.desktop_ui import UI_STACK, ui_font
 
-    assert FONT_FAMILY == UI_STACK[0] == "Noto Sans SC"
+    assert FONT_FAMILY == BUNDLED_FAMILY
+    assert UI_STACK[0] == BUNDLED_FAMILY
     assert typography.text_font(14).families()[0] == FONT_FAMILY
-    assert ui_font(14).families()[0] == FONT_FAMILY
+    assert ui_font(14).families()[0] == BUNDLED_FAMILY
+    assert QFontInfo(typography.control_font(14)).styleName() == "Medium"
+    assert typography.control_font(14).families() == ui_font(14).families()
     if FONT_FAMILY in QFontDatabase.families():
         assert QFontInfo(typography.text_font(14)).family() == FONT_FAMILY
         assert QFontInfo(typography.emphasis_font(14)).styleName() == "Bold"
+
+
+def test_sidebar_uses_bundled_medium_without_changing_reading_fonts(qapp):
+    from codepulse.desktop_ui import navigation_font, ui_font
+
+    normal = navigation_font(13)
+    selected = navigation_font(13, 700)
+    assert QFontInfo(normal).family() == BUNDLED_FAMILY
+    assert QFontInfo(normal).styleName() == 'Medium'
+    assert QFontInfo(selected).styleName() == 'Bold'
+    assert normal.pixelSize() == selected.pixelSize() == typography.ui_px(13)
+    assert ui_font(13).families()[0] == BUNDLED_FAMILY
+    assert typography.text_font(13).families()[0] == FONT_FAMILY
+
+
+@pytest.mark.parametrize('ratio', [1., 1.25, 1.5, 2.])
+@pytest.mark.parametrize('backdrop,ink', [('#f2f2f2', '#181818'), ('#1b1b1b', '#dedede')])
+def test_sidebar_text_keeps_greyscale_edges_on_opaque_surfaces(qapp, ratio, backdrop, ink):
+    from codepulse.desktop_ui import navigation_font
+
+    image = QImage(round(340 * ratio), round(42 * ratio), QImage.Format.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(ratio)
+    background = QColor(backdrop)
+    image.fill(background)
+    with QPainter(image) as painter:
+        painter.setFont(navigation_font(13))
+        painter.setPen(QColor(ink))
+        typography.draw_sidebar_text(painter, QRectF(5, 3, 320, 36), '上传文件到 GitHub · 最近会话')
+    glyphs = [image.pixelColor(x, y) for y in range(image.height()) for x in range(image.width())
+              if image.pixelColor(x, y) != background]
+    assert glyphs
+    assert all(color.red() == color.green() == color.blue() for color in glyphs)
+    assert any(0 < abs(color.red() - background.red()) < 100 for color in glyphs)
 
 
 @pytest.mark.parametrize('family', [FONT_FAMILY, BUNDLED_FAMILY, 'Segoe UI'])
@@ -65,7 +101,7 @@ def test_selected_weight_actually_paints_more_ink_instead_of_thin(qapp, ratio):
     ink = []
     for weight in (400, 500, 600, 700):
         font = ui_font(14, weight, tracking=0)
-        assert font.styleName()
+        assert QFontInfo(font).styleName() in {'Medium', 'Bold'}
         image = QImage(round(500*ratio), round(44*ratio), QImage.Format.Format_ARGB32_Premultiplied)
         image.setDevicePixelRatio(ratio)
         image.fill(Qt.GlobalColor.transparent)
@@ -76,8 +112,10 @@ def test_selected_weight_actually_paints_more_ink_instead_of_thin(qapp, ratio):
                              'deepseek-r1-distill-llama-70b 15 选择模型')
         ink.append(sum(image.pixelColor(x, y).alpha()
                        for y in range(image.height()) for x in range(image.width())))
-    assert ink[1] > ink[0] * 1.05
-    assert ink[2] >= ink[1] and ink[3] >= ink[2]
+    # The bundled face has Medium/Bold: a Regular request resolves to Medium,
+    # and the intermediate 600 request resolves to the actual Bold face.
+    assert ink[1] == ink[0]
+    assert ink[2] > ink[1] * 1.05 and ink[3] == ink[2]
 
 
 def test_desktop_styles_only_request_real_native_weights(qapp):
@@ -87,8 +125,9 @@ def test_desktop_styles_only_request_real_native_weights(qapp):
 
     if FONT_FAMILY not in QFontDatabase.families():
         pytest.skip('Reference family is not installed on this host')
-    weights = {int(QFontDatabase.weight(FONT_FAMILY, style))
-               for style in QFontDatabase.styles(FONT_FAMILY)}
+    # Regular remains valid for code, terminal and explicit reading alternates.
+    weights = {400, *(int(QFontDatabase.weight(FONT_FAMILY, style))
+                      for style in QFontDatabase.styles(FONT_FAMILY))}
     source = Path(typography.__file__).parent
     files = [*source.glob('desktop*.py'), *source.joinpath('glass').glob('*.py')]
     unsupported = []
@@ -151,8 +190,8 @@ def test_tool_titles_match_selected_size_for_live_and_new_rows(qapp):
                     assert row.verb_font.pixelSize() == size
                     assert row.argument_font.pixelSize() == size
                     assert row.font().pixelSize() == size
-                    assert row.verb_font.weight() == QFont.Weight.Normal
-                    assert row.argument_font.weight() == QFont.Weight.Normal
+                    assert row.verb_font.weight() == typography.font_weight()
+                    assert row.argument_font.weight() == typography.font_weight()
                     assert row.height() >= row.fontMetrics().height() + 2
             finally:
                 new_title.deleteLater()

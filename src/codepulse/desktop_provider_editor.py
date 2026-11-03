@@ -25,7 +25,8 @@ from .provider_catalog import (
     PROVIDERS,
     grouped_provider_keys,
     is_loopback_url,
-    model_title,
+    model_display_name,
+    model_selector_labels,
     normalize_base_url,
     ordered_provider_keys,
     resolve_capabilities,
@@ -106,10 +107,15 @@ _FEEDBACK_TEMPLATE = (
 _OK_MARKERS = ('成功', '获取到')
 _FAIL_MARKERS = ('失败', '无法', '请', '不在可用列表', '已存在', '已改变', '不支持',
                  '至少要保留', '无效', '尚未保存', '不可写')
+# 否定式的"成功"：文案里常常既有「成功」又有坏消息（"未找到最近成功生成图片的
+# 记录"），按关键词判色会把它染成绿色成功条。这类开头一律先按失败处理。
+_NEGATED_OPENERS = ('未找到', '未获取到', '无法', '尚未', '不可')
 
 
 def _feedback_state(text) -> str:
     text = str(text)
+    if text.lstrip().startswith(_NEGATED_OPENERS):
+        return 'fail'
     if any(marker in text for marker in _OK_MARKERS):
         return 'ok'
     if any(marker in text for marker in _FAIL_MARKERS):
@@ -1231,7 +1237,7 @@ class ProviderEditor:
         ident.editingFinished.connect(lambda field=ident, old=model: self._rename_model(old, field))
         box.addWidget(ident, 5)
 
-        label = QLineEdit(self._model_labels.get(model) or model_title(self._preset_key, model))
+        label = QLineEdit(model_selector_labels(self._preset_key, model, self._model_labels.get(model, ''))[1])
         label.setObjectName("providerModelLabel")
         label.setMinimumHeight(30)
         label.setPlaceholderText("显示名称")
@@ -1260,7 +1266,7 @@ class ProviderEditor:
         remove.setAccessibleName(f"移除 {model}")
         remove.setToolTip("从模型目录中移除")
         remove.setIcon(QIcon(permission_icon(
-            "reference-trash", theme.token("muted"), 16,
+            "reference-trash", theme.token("danger_ink"), 16,
             dpr=self.panel.devicePixelRatioF())))
         remove.setIconSize(QSize(16, 16))
         remove.clicked.connect(lambda _checked=False, value=model: self._remove_model(value))
@@ -1397,7 +1403,7 @@ class ProviderEditor:
     def _remember_model_label(self, model, text):
         """记下用户改过的显示名；清空即回到"按 ID 推断"。"""
         value = str(text or "").strip()
-        if value and value != model_title(self._preset_key, model):
+        if value and value != model_selector_labels(self._preset_key, model)[1]:
             self._model_labels[model] = value
         else:
             self._model_labels.pop(model, None)
@@ -1557,6 +1563,7 @@ class ProviderEditor:
             model=model,
             base_url=base_url,
             thinking=previous.thinking if previous else None,
+            prompt_cache=previous.prompt_cache if previous and protocol == 'openai-compat' else 'auto',
             max_output_tokens=previous.max_output_tokens if previous else None,
             context_window=model_preset.context_window if model_preset else None,
             provider=self._preset_key,
@@ -1616,6 +1623,8 @@ class ProviderEditor:
                            base_url=config.base_url, provider=config.provider,
                            connection_id=connection_id, display_name=label,
                            model_label=self._model_labels.get(model, ""))
+            if config.protocol != 'openai-compat':
+                changes['prompt_cache'] = 'auto'
             if original is None:
                 # New models resolve their own metadata instead of inheriting
                 # the first model's explicit YAML overrides.
@@ -1713,7 +1722,7 @@ class ProviderEditor:
         """
         from .desktop_model_catalog_picker import ModelPickerDialog
         chosen = ModelPickerDialog.pick(
-            self.panel.window(), candidates, selected=self._selected_models)
+            self.panel.window(), candidates, selected=self._selected_models, provider=self._preset_key)
         if not chosen:
             return
         added = [name for name in chosen if name not in self._selected_models]
@@ -1760,11 +1769,12 @@ class ProviderEditor:
         cfg = self._request_config(config)
         job = ProbeThread(cfg, QApplication.instance())
         self._probe = job
-        self._status.setText(f"正在测试 {model}…")
+        title = model_display_name(config)
+        self._status.setText(f"正在测试 {title}…")
         signature = self._probe_signature()
         def done(ok, message):
             if isValid(self.panel):
-                prefix = f"{model} · "
+                prefix = f"{title} · "
                 self._status.setText(("连接成功 · " if ok else "连接失败 · ") + prefix + self._probe_message(cfg, message)
                                      if signature == self._probe_signature() else '配置已改变，请重新测试该模型。')
                 self._update_save()

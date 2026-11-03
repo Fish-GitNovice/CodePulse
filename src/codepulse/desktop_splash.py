@@ -230,7 +230,7 @@ class SplashScreen(QWidget):
         p.fillPath(fill, grad)
 
         # 状态文字放在进度条下方，居中、极小
-        p.setFont(typography.text_font(13))
+        p.setFont(typography.control_font(13))
         p.setPen(DARK_SLOGAN if self._is_dark() else SLOGAN_GREY)
         typography.draw_text_centred(p, QRectF(0, bar_y + 14, w, typography.ui_px(20)), self._message,
                                      Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)

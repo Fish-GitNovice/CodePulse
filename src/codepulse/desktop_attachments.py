@@ -10,6 +10,7 @@ from PySide6.QtGui import QColor, QImage, QImageReader, QPainter, QPainterPath, 
 from PySide6.QtWidgets import QPushButton
 
 from .llm import ImageBlock
+from . import desktop_theme as theme
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 MAX_IMAGES = 4
@@ -180,7 +181,11 @@ class ImageAttachmentThumb(QPushButton):
     def _draw_badge(self, painter):
         rect = self._badge_rect()
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(24, 26, 30, 205 if self._badge_hovered else 160))
+        # 移除附件：圆片用 danger 红而不是中性深灰——它是这张缩略图上唯一
+        # 会"弄丢东西"的动作，和整窗其它删除/移除入口同一套颜色语义。
+        badge = theme.token_color("danger_ink")
+        badge.setAlpha(205 if self._badge_hovered else 165)
+        painter.setBrush(badge)
         painter.drawEllipse(rect)
         pen = QPen(QColor(255, 255, 255, 255 if self._badge_hovered else 235), 1.6)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)

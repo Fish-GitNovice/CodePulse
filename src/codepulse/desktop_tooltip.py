@@ -48,7 +48,8 @@ from PySide6.QtGui import QColor, QFontMetrics, QGuiApplication, QPalette, QText
 from PySide6.QtWidgets import QApplication, QLabel, QToolTip, QWidget
 
 from . import desktop_theme as theme
-from .desktop_typography import FONT_STACK_CSS, text_font
+from .font_catalog import UI_FONT_STACK_CSS
+from .desktop_typography import control_font
 
 
 TOOLTIP_STYLE = f"""
@@ -58,7 +59,7 @@ QToolTip, QLabel {{
     border: none;
     border-radius: 9px;
     padding: 4px 8px;
-    font-family: {FONT_STACK_CSS};
+    font-family: {UI_FONT_STACK_CSS};
     font-size:13px;
     font-weight: 500;
     opacity: 255;
@@ -171,7 +172,7 @@ def ensure_tip_style(tip: QWidget) -> bool:
     # QTipLabel is a reused native singleton and may be styled before Polish.
     # Give it the final size here, and exclude it from a second global scaling.
     tip.setProperty("codepulseAbsoluteTypography", True)
-    tip.setFont(text_font(13))
+    tip.setFont(control_font(13))
     theme.style_widget(tip, scaled_stylesheet(TOOLTIP_STYLE), light=True)
     return True
 
@@ -374,7 +375,7 @@ def configure_tooltips():
         for role in (QPalette.ColorRole.ToolTipText, QPalette.ColorRole.WindowText, QPalette.ColorRole.Text):
             palette.setColor(group, role, QColor("#f5f6f7"))
     QToolTip.setPalette(palette)
-    QToolTip.setFont(text_font(13))
+    QToolTip.setFont(control_font(13))
     guard = _TooltipStyle(app)
     app.installEventFilter(guard)
     app._codepulse_tooltips = guard

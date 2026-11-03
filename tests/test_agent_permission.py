@@ -20,11 +20,12 @@ class Provider:
             yield event
 
 
-def collect(tmp_path, scripts, prompt=None, engine=None):
+def collect(tmp_path, scripts, prompt=None, engine=None, tool_loading=None):
     provider = Provider(scripts)
     conv = Conversation()
     conv.add_user("task")
-    agent = Agent(provider, new_default_registry(tmp_path), permission_engine=engine, permission_prompt=prompt)
+    agent = Agent(provider, new_default_registry(tmp_path), permission_engine=engine, permission_prompt=prompt,
+                  tool_loading=tool_loading)
     events = asyncio.run(run(agent, conv))
     return provider, conv, events
 
@@ -79,7 +80,7 @@ def test_plan_mode_hides_writes_and_rejects_model_bypassing_definitions(tmp_path
     provider, _, events = collect(tmp_path, [
         [ToolCallComplete("write", "write", {"path": "file", "content": "x"}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("plan only"), StreamEnd()],
-    ], engine=PermissionEngine(tmp_path, "plan", user_dir=tmp_path / "user"))
+    ], engine=PermissionEngine(tmp_path, "plan", user_dir=tmp_path / "user"), tool_loading='full')
     assert {tool["name"] for tool in provider.requests[0].tools} == {"read", "read_image", "review_ui", "read_document_image", "validate_file", "find", "search", "ask_user", "update_plan", "web_search", "web_fetch", "get_weather", "browser_snapshot", "schedule_list", "verify_task", "task_executions"}
     assert provider.requests[0].reminder
     assert not (tmp_path / "file").exists()

@@ -48,6 +48,54 @@ def open_effort(client):
     return root, root.choice_page
 
 
+@pytest.mark.parametrize('mode', [theme.LIGHT, theme.DARK])
+def test_dated_model_keeps_a_short_title_and_distinct_release_choices(client, mode, monkeypatch):
+    from dataclasses import replace
+    from codepulse import desktop_model_picker as picker
+
+    raw = 'deepseek-v4.1-flash-1017'
+    first = replace(client.providers[0], model=raw)
+    client.providers = [first, replace(first, name='new-release', model='deepseek-v4.1-flash-1024'),
+                        replace(first, name='alias', model_label='我的主模型')]
+    client._rebuild_provider_menu()
+    client._sync_reasoning_picker()
+    client.apply_theme(mode)
+    selector = client.provider_menu
+    assert selector.text() == 'DeepSeek-V4.1-Flash'
+    assert selector.full_title() == 'DeepSeek-V4.1-Flash-1017'
+    assert raw in selector.toolTip() and raw in selector.accessibleName()
+    assert selector.level_text() == 'High'
+    assert client._effective_provider_config(client.providers[0]).model == raw
+
+    painted = []
+    class RecordingPainter(QPainter):
+        def drawText(self, *args):
+            if len(args) == 3:
+                painted.append(args[2])
+            return super().drawText(*args)
+    monkeypatch.setattr(picker, 'QPainter', RecordingPainter)
+    selector.set_compact(False)
+    selector.setFixedWidth(280)
+    selector.grab()
+    assert 'DeepSeek-V4.1-Flash' in painted and raw not in painted
+
+    selector.showPopup()
+    root = selector.popup
+    root.open_choices(root.rows[0])
+    rows = root.choice_page.rows
+    assert [row.text() for row in rows] == ['DeepSeek-V4.1-Flash-1017', 'DeepSeek-V4.1-Flash-1024', '我的主模型']
+    assert rows[2].icon_name.endswith('/deepseek')
+    QTest.mouseClick(rows[1], Qt.MouseButton.LeftButton)
+    assert client.provider_index == 1
+    assert client._effective_provider_config(client.providers[1]).model == 'deepseek-v4.1-flash-1024'
+    assert '1024' in selector.toolTip()
+    # The same presentation is restored after a settings/workspace refresh.
+    client._rebuild_provider_menu()
+    selector.setCurrentIndex(2)
+    assert selector.text() == '我的主模型'
+    assert selector._icon.endswith('/deepseek')
+
+
 @pytest.mark.parametrize("mode", [theme.LIGHT, theme.DARK])
 def test_in_place_effort_menu_selects_max_and_updates_the_combined_entry(client, mode):
     client.apply_theme(mode)
@@ -107,11 +155,11 @@ def test_model_choice_page_switches_model_and_uses_its_supported_effort_levels(c
     root = client.provider_menu.popup
     root.open_choices(root.rows[0])
     QApplication.processEvents()
-    assert [row.text() for row in root.choice_page.rows] == [cfg.model for cfg in client.providers]
+    assert [row.text() for row in root.choice_page.rows] == ['DeepSeek-V4-Pro', 'GPT-5.1', 'GPT-4o']
     QTest.mouseClick(root.choice_page.rows[1], Qt.MouseButton.LeftButton)
     settle(client)
     assert client.provider_index == 1
-    assert client.provider_menu.text() == "gpt-5.1"
+    assert client.provider_menu.text() == "GPT-5.1"
     assert client.provider_menu.level_text() == "High"
     assert [item[0] for item in client.reasoning_menu.items] == ["Low", "High"]
     assert client.preferences.reasoning_level == "max"
@@ -236,11 +284,12 @@ def test_long_model_name_elides_instead_of_widening_the_popup(client):
     QApplication.processEvents()
     page = root.choice_page
     row = page.rows[-1]
-    assert row.text() == long_name
+    assert row.text() == 'Anthropic-Claude-3-5-Sonnet-20241022-Thinking-Preview'
+    assert long_name in row.toolTip()
     assert row.width() <= page.width(), "行宽应跟随弹层，而不是被模型名撑开"
     text_width = row.width() - 10 - row.LOGO - row.LOGO_GAP - 42
     shown = elide(row.text(), row.label_font, text_width)
-    assert shown != long_name and shown.endswith("…")
+    assert shown != row.text() and shown.endswith("…")
     root.close()
 
 
@@ -295,7 +344,7 @@ def test_model_choice_rows_carry_the_brand_mark(client):
     root.open_choices(root.rows[0])
     QApplication.processEvents()
     row = root.choice_page.rows[0]
-    assert row.text() == 'deepseek-v4-pro'
+    assert row.text() == 'DeepSeek-V4-Pro'
     assert row.icon_name.endswith('/deepseek'), "行图标应与胶囊一致地按模型名解析"
 
     image = QImage(row.size(), QImage.Format.Format_ARGB32_Premultiplied)

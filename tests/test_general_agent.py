@@ -94,7 +94,7 @@ def test_capability_snapshot_refreshes_during_continuation_and_closing_has_no_to
     ], after_request=lambda index: registry.disable('web_search') if index == 0 else None)
     conv = Conversation()
     conv.add_user('总结材料')
-    collect(Agent(provider, registry, max_iterations=2), conv)
+    collect(Agent(provider, registry, max_iterations=2, tool_loading='full'), conv)
     assert len(provider.requests) == 3
     first, second, closing = provider.requests
     assert 'web_search' in {tool['name'] for tool in first.tools}
@@ -108,9 +108,9 @@ def test_capability_snapshot_refreshes_during_continuation_and_closing_has_no_to
         assert '【指令来源与内容可信度】' in request.system.stable
         assert '【验证与失败处理】' in request.system.stable
     # P1-8：工具用法说明已移到缓存断点之后的动态尾部（environment），不再进 stable。
-    assert 'run 用于' in first.system.environment
-    assert 'run 用于' not in first.system.stable
-    assert 'run 用于' not in closing.system.environment
+    assert '不要把 Bash 的 heredoc' in first.system.environment
+    assert '不要把 Bash 的 heredoc' not in first.system.stable
+    assert '不要把 Bash 的 heredoc' not in closing.system.environment
 
 
 @pytest.mark.parametrize('capabilities,expected', [

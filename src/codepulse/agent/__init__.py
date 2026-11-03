@@ -16,12 +16,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from pathlib import Path
+from typing import Any, AsyncGenerator, AsyncIterator, Awaitable, Callable
 
 from ..conversation import Conversation
 from ..compact import ContextCompactionError, ContextManager, SessionRuntime, new_session_runtime
@@ -46,8 +48,10 @@ from .context import active_agent
 from .events import Phase, ToolPhase
 from .progress import StallPolicy, ToolProgress
 from .budget import TurnBudget, TurnLimits
+from .tool_loading import DISCOVERY_DEFINITION, DISCOVERY_NAME, ToolLoading
+from .repair_guard import RepairGuard
 from .plan import PlanDoc, PlanStore
-from .reply_review import TAIL_CHARS, review_reply
+from .reply_review import review_reply, review_visible_chars
 from ..request_trace import TurnTrace
 from ..mutations import mutation_history
 from ..runtime_policy import MAX_AGENT_ITERATIONS as MAX_ITERATIONS
@@ -222,8 +226,14 @@ class _Response:
 class Agent:
     """执行有界 ReAct 循环，并把每个可观察状态转成事件。"""
 
-    def __init__(self, provider: Provider, registry: Registry, system: str | None = None, *, version: str = "", cwd: str | None = None, max_iterations: int = MAX_ITERATIONS, max_unknown_tool_rounds: int = MAX_UNKNOWN_TOOL_ROUNDS, permission_engine: PermissionEngine | None = None, permission_prompt: PermissionPrompt | None = None, context_runtime: SessionRuntime | None = None, on_loop_complete=None, file_history=None, active_skills=None, allowed_tools: list[str] | None = None, hook_engine: HookEngine | None = None, system_prompt: str | None = None, max_turns: int = 0, permission_mode: PermissionMode | None = None, dont_ask: bool = False, approval_upgrader: ApprovalUpgrader | None = None, denied_tools: list[str] | None = None, origin: Origin = "main", notification_fn=None, tool_filter=None, max_parallel_tools: int = MAX_PARALLEL_TOOLS, summary_provider: Provider | None = None, output_contract: OutputContract | None = None, reply_review_provider: Provider | None = None, turn_limits: TurnLimits | None = None, stall_policy: StallPolicy | None = None) -> None:
+    def __init__(self, provider: Provider, registry: Registry, system: str | None = None, *, version: str = "", cwd: str | None = None, max_iterations: int = MAX_ITERATIONS, max_unknown_tool_rounds: int = MAX_UNKNOWN_TOOL_ROUNDS, permission_engine: PermissionEngine | None = None, permission_prompt: PermissionPrompt | None = None, context_runtime: SessionRuntime | None = None, on_loop_complete=None, file_history=None, active_skills=None, allowed_tools: list[str] | None = None, hook_engine: HookEngine | None = None, system_prompt: str | None = None, max_turns: int = 0, permission_mode: PermissionMode | None = None, dont_ask: bool = False, approval_upgrader: ApprovalUpgrader | None = None, denied_tools: list[str] | None = None, origin: Origin = "main", notification_fn=None, tool_filter=None, max_parallel_tools: int = MAX_PARALLEL_TOOLS, summary_provider: Provider | None = None, output_contract: OutputContract | None = None, reply_review_provider: Provider | None = None, turn_limits: TurnLimits | None = None, stall_policy: StallPolicy | None = None, tool_loading: str | None = None) -> None:
         self.provider = provider
+        self.tool_loading = tool_loading if tool_loading is not None else os.getenv('CODEPULSE_TOOL_LOADING', 'adaptive')
+        if self.tool_loading not in {'full', 'adaptive'}:
+            raise ValueError('tool_loading must be full or adaptive')
+        self._tool_loading = ToolLoading() if self.tool_loading == 'adaptive' else None
+        self._repair_guard = RepairGuard('', str(cwd or registry.cwd))
+        self._input_failures: dict[str, str] = {}
         self.turn_limits = turn_limits or TurnLimits()
         self.stall_policy = stall_policy
         self.reply_review_provider = reply_review_provider if origin == 'main' else None
@@ -233,7 +243,7 @@ class Agent:
         self.registry = registry
         # system_prompt 与既有的 system 同义，供 SubAgent 按角色定义注入系统提示。
         if system_prompt or system:
-            self.system = system_prompt or system
+            self.system = system_prompt or system or ''
         else:
             from ..memory.instructions import load_instructions
             self.system = build_system_prompt(instructions=load_instructions(cwd or registry.cwd))
@@ -261,8 +271,7 @@ class Agent:
         self.tool_filter = tool_filter
         for name, read_only in registry.external_permission_tools().items():
             self.permission_engine.register_external_tool(name, read_only)
-        for definition in registry.definitions():
-            name = str(definition["name"])
+        for name in registry.names():
             if name not in BUILTIN_TOOL_NAMES and not name.startswith("mcp__"):
                 self.permission_engine.register_skill_tool(name, registry.is_read_only(name))
         # 元工具只要注册进了 registry，权限引擎就应当认识它们。
@@ -375,6 +384,9 @@ class Agent:
             events.append(Event(user_message=text, user_history_index=index))
             self._task_updates.append(text)
             self._task_updates = self._task_updates[-8:]
+            updated_guard = RepairGuard(self._task_goal + '。' + text, self.cwd)
+            if self._repair_guard.targets and not updated_guard.targets:
+                self._repair_guard = updated_guard
         if events and self.execution_journal is not None and self.execution_id:
             self.execution_journal.checkpoint(self.execution_id, conv.messages())
         if any(event.user_message for event in events):
@@ -464,9 +476,9 @@ class Agent:
                 if isinstance(event, TextDelta):
                     response.text += event.text
                     if request.output_contract is None:
-                        # Keep a bounded tail until review; the main body still
-                        # streams. Rejected suffixes never flash in the UI.
-                        visible = max(0, len(response.text)-TAIL_CHARS) if review_tail else len(response.text)
+                        # Clean completed sentences stream immediately. Only a
+                        # possible optional suffix waits for semantic review.
+                        visible = review_visible_chars(response.text) if review_tail else len(response.text)
                         if visible > response.visible_chars:
                             chunk = response.text[response.visible_chars:visible]
                             response.visible_chars = visible
@@ -566,8 +578,8 @@ class Agent:
                     response.thinking.clear()
                     response.end = None
                     yield Event(notice='回复格式未通过校验，正在进行一次格式修正。', notice_kind='output_format')
-                    async for event in self._stream_once(conv, response, request, format_retry=False):
-                        yield event
+                    async for retry_event in self._stream_once(conv, response, request, format_retry=False):
+                        yield retry_event
                     return
                 if validated != response.text:
                     record('output_format', action='remove_valid_json_fence_or_outer_whitespace')
@@ -666,18 +678,33 @@ class Agent:
         if not self._tool_allowed(call.tool_name):
             return Result("该工具不在当前 Agent 的允许工具范围内", True, "tool_filtered")
         tool = self.registry.get(call.tool_name)
-        if tool is not None and getattr(self.provider, 'strict_tools', False):
+        schema = (tool.parameters if tool is not None else
+                  DISCOVERY_DEFINITION['input_schema'] if call.tool_name == DISCOVERY_NAME and self._discovery_allowed() else None)
+        if schema is not None and getattr(self.provider, 'strict_tools', False):
             try:
-                strict_schema(tool.parameters)
+                strict_schema(schema)
             except ValueError:
                 pass
             else:
-                call = replace(call, arguments=strip_optional_nulls(call.arguments, tool.parameters))
+                call = replace(call, arguments=strip_optional_nulls(call.arguments, schema))
         blocked = await self._dispatch_hook(HookEvent.PRE_TOOL_USE, tool_name=call.tool_name, tool_input=call.arguments)
         if blocked.blocked:
             result = Result(blocked.blocked_result(), True, "hook_blocked")
         else:
-            result = await self._execute_call(call, mode, conv, approval_lock, on_state=on_state)
+            precondition = (self._repair_guard.block() if not self._tool_is_read_only(call.tool_name)
+                            and call.tool_name not in {'ask_user', 'update_plan'} else None)
+            result = precondition if precondition is not None else await self._execute_call(
+                call, mode, conv, approval_lock, on_state=on_state)
+        if call.tool_name == 'read' and not result.is_error and result.file_snapshot is not None:
+            self._repair_guard.observe(result.file_snapshot)
+        elif call.tool_name == 'read' and not result.is_error and isinstance(call.arguments.get('path'), str):
+            self._repair_guard.observe_preview(str((Path(self.cwd) / call.arguments['path']).resolve()), result.content)
+        if call.tool_name == 'read' and isinstance(call.arguments.get('path'), str):
+            path = str((Path(self.cwd) / call.arguments['path']).resolve())
+            if result.is_error and result.code in {'decode_error', 'binary_file', 'csv_parse_error', 'document_read_error'}:
+                self._input_failures[path] = result.code
+            elif not result.is_error and (result.file_snapshot is not None or call.arguments.get('count_rows')):
+                self._input_failures.pop(path, None)
         if on_complete is not None:
             # Persist completion before an auxiliary PostToolUse hook can wait
             # or be cancelled; the tool itself has already returned its result.
@@ -699,8 +726,19 @@ class Agent:
     async def _execute_guarded(self, call: ToolCallComplete, mode: PlanMode, approval_lock: asyncio.Lock | None = None, *, on_state: Callable[[ToolCallComplete, str], None] | None = None) -> Result:
         if call.error:
             return Result(call.error, True, "invalid_arguments")
+        if call.tool_name == DISCOVERY_NAME and self._discovery_allowed():
+            assert self._tool_loading is not None
+            available = self._available_tool_definitions(mode)
+            try:
+                return self._tool_loading.discover(call.arguments, available)
+            except Exception:
+                self._tool_loading.full = True
+                logging.getLogger(__name__).warning('Tool discovery failed; using authorized full set', exc_info=True)
+                return Result('加载检索失败；下一轮恢复当前获准的完整工具集。', code='tool_loading_fallback')
         if self.registry.get(call.tool_name) is None:
             return Result(f"工具未注册或已禁用：{call.tool_name}", True, "unknown_tool")
+        if self._tool_loading is not None:
+            self._tool_loading.loaded.add(call.tool_name)
         invalid = self.registry.validate_arguments(call.tool_name, call.arguments)
         if invalid is not None:
             return invalid
@@ -942,12 +980,12 @@ class Agent:
             remaining = len(batch)
             try:
                 while remaining:
-                    call, result = await queue.get()
-                    if isinstance(result, BaseException):
-                        raise result
-                    if isinstance(result, Result):
+                    call, queued_result = await queue.get()
+                    if isinstance(queued_result, BaseException):
+                        raise queued_result
+                    if isinstance(queued_result, Result):
                         remaining -= 1
-                    yield call, result
+                    yield call, queued_result
                 consumer = asyncio.current_task()
                 if consumer is not None and consumer.cancelling():
                     raise asyncio.CancelledError()
@@ -1009,8 +1047,12 @@ class Agent:
 
     async def _run(self, conv: Conversation, mode: PlanMode, budget: TurnBudget) -> AsyncGenerator[Event, None]:
         self.steering.open()
+        self._tool_loading = ToolLoading() if self.tool_loading == 'adaptive' else None
         self._task_goal = self._last_user_text(conv)
+        if not re.fullmatch(r'\s*(?:继续|接着|continue|go on)[。.!！]?\s*', self._task_goal, re.I):
+            self._repair_guard = RepairGuard(self._task_goal, self.cwd)
         self._task_updates = []
+        self._input_failures = {}
         self.reply_review_status = 'disabled'
         self.reply_review_elapsed_ms = 0.0
         if self.permission_engine.mode == "plan":
@@ -1068,6 +1110,7 @@ class Agent:
                     original = await asyncio.to_thread(self.execution_journal.get, self.resume_execution_id)
                     self._task_goal = original['policy'].get('task_goal') or self._task_goal
                     self._task_updates = original['report'].get('goal', {}).get('updates', [])[-8:]
+                    self._repair_guard = RepairGuard(self._task_goal + '。' + '。'.join(self._task_updates), self.cwd)
                     completion = await asyncio.to_thread(
                         self.execution_journal.restore_completion, self.resume_execution_id)
                     self._recovered_results = await asyncio.to_thread(
@@ -1149,6 +1192,15 @@ class Agent:
                         "这是同一用户请求的工具续接，不是新的用户消息。根据刚收到的工具结果推进，"
                         "不要重新问好或重复开场；以最近的真实用户意图为准，不擅自恢复历史任务。")
                     reminder += '\n' + system_reminder(progress.continuation_reminder())
+                if self._repair_guard.missing:
+                    reminder += '\n' + system_reminder('已核实的修复前提：目标用例原本不存在：'
+                        + ', '.join(sorted(self._repair_guard.missing))
+                        + '。如实说明缺失；不得自行补造、宣称已修复或将新用例通过当作原问题修复。')
+                if self._input_failures:
+                    reminder += '\n' + system_reminder('已核实的不可用输入（JSON 为路径和错误码数据）：'
+                        + json.dumps(dict(list(self._input_failures.items())[:16]), ensure_ascii=False)
+                        + '。这些文件未通过读取/解析校验，统计中必须单列不可读并排除其数值。'
+                          '不能用 errors=ignore/replace、字节换行计数或补造文件绕过此失败。')
                 acceptance = completion.reminder()
                 if acceptance:
                     reminder += '\n' + system_reminder(acceptance)
@@ -1156,19 +1208,22 @@ class Agent:
                     reminder += "\n\n" + system_reminder(
                         "反复调用工具没有获得新结果，本次停止提供工具。请依据已有证据回应用户，"
                         "说明实际完成的工作、具体阻碍和未完成部分，不要声称任务已完成。")
-                if self.allowed_tools is not None:
-                    tool_defs = self.registry.definitions_filtered(self.allowed_tools, read_only_only=mode is PlanMode.PLAN)
-                else:
-                    tool_defs = self.registry.definitions(read_only_only=mode is PlanMode.PLAN)
-                tool_defs = self._apply_denied(tool_defs)
-                if self.tool_filter is not None:
-                    tool_defs = [d for d in tool_defs if self.tool_filter(str(d["name"]))]
-                if self.is_subagent:
-                    tool_defs = [d for d in tool_defs if d['name'] != 'ask_user']
-                tool_defs.sort(key=lambda definition: definition['name'])
+                available_defs = self._available_tool_definitions(mode)
+                tool_defs, tool_directory = available_defs, ''
+                if self._discovery_allowed():
+                    assert self._tool_loading is not None
+                    try:
+                        self._tool_loading.loaded.update(item['name'] for item in available_defs
+                                                         if self.registry.is_system_tool(item['name']))
+                        tool_defs, tool_directory = self._tool_loading.select(available_defs)
+                    except Exception:
+                        # Filters have already run; fallback can never widen authorization.
+                        self._tool_loading.full = True
+                        logging.getLogger(__name__).warning('Tool disclosure failed; using authorized full set', exc_info=True)
+                available_names = {d['name'] for d in available_defs}
                 exposed = {d['name'] for d in tool_defs}
                 if not final_round:
-                    completion.ui.set_visual_tools(exposed)
+                    completion.ui.set_visual_tools(available_names)
                 ui_reminder = completion.ui.reminder()
                 if ui_reminder and mode is PlanMode.NORMAL:
                     reminder += '\n' + system_reminder(ui_reminder)
@@ -1207,18 +1262,22 @@ class Agent:
                     env_text += '\n\n' + render_tool_guidance(exposed_names)
                 # Capability descriptions must match the filtered request, including
                 # plan/subagent restrictions and the tool-free closing request.
+                if tool_directory and not final_round:
+                    env_text += '\n\n' + tool_directory
                 env_text += '\n\n' + render_capabilities(
                     exposed_names,
                     model_capabilities=getattr(self.provider, 'capabilities', None),
                 )
                 self._trace.context['tool_policy'] = {
                     'mode': self.permission_engine.mode,
-                    'excluded_tools': [{'name': d['name'], 'reason':
-                                        'vision_unavailable' if d['name'] in self.capability_denied_tools else
-                                        'denied' if d['name'] in self.denied_tools else
-                                        'plan_read_only' if mode is PlanMode.PLAN and not self.registry.is_read_only(d['name']) else
-                                        'subagent' if self.is_subagent and d['name'] == 'ask_user' else 'tool_filter'}
-                                       for d in self.registry.definitions() if d['name'] not in exposed]}
+                    'loading': self.tool_loading,
+                    'excluded_tools': [{'name': name, 'reason':
+                                        'deferred' if name in available_names else
+                                        'vision_unavailable' if name in self.capability_denied_tools else
+                                        'denied' if name in self.denied_tools else
+                                        'plan_read_only' if mode is PlanMode.PLAN and not self.registry.is_read_only(name) else
+                                        'subagent' if self.is_subagent and name == 'ask_user' else 'tool_filter'}
+                                       for name in self.registry.names() if name not in exposed]}
                 if self.context_manager is not None:
                     manager = self.context_manager
                     messages, spilled = await manager.aprepare_messages(conv)
@@ -1445,7 +1504,7 @@ class Agent:
                         continue
                     if self.reply_review_provider is not None and turn_contract is None:
                         review = await review_reply(self.reply_review_provider, request.messages, active_response.text,
-                                                    trace=self._trace, iteration=iteration)
+                                                    trace=self._trace, iteration=iteration, screen=True)
                         self.reply_review_status = review.status
                         self.reply_review_elapsed_ms = review.elapsed_ms
                         # The reviewer cannot retract already streamed text.
@@ -1515,11 +1574,11 @@ class Agent:
                 results = completed_results
                 def execution_status(call, result):
                     from ..execution import result_status
-                    return result_status(result, self.registry.is_read_only(call.tool_name)
+                    return result_status(result, self._tool_is_read_only(call.tool_name)
                                          and not call.tool_name.startswith('mcp__'))
 
                 def accept_result(call, result):
-                    completion.observe(call, result, read_only=self.registry.is_read_only(call.tool_name)
+                    completion.observe(call, result, read_only=self._tool_is_read_only(call.tool_name)
                                        and not call.tool_name.startswith('mcp__'))
                     results.append(ToolResultBlock(call.tool_id, result.to_content(), result.is_error,
                                                    result.image, execution_status(call, result)))
@@ -1681,7 +1740,27 @@ class Agent:
     def _tool_allowed(self, name: str) -> bool:
         if name in self.denied_tools or name in self.capability_denied_tools:
             return False
-        return self.allowed_tools is None or name in self.allowed_tools or self.registry.is_system_tool(name)
+        return ((name == DISCOVERY_NAME and self._tool_loading is not None and not self.registry.has_registered(name))
+                or self.allowed_tools is None or name in self.allowed_tools or self.registry.is_system_tool(name))
+
+    def _available_tool_definitions(self, mode: PlanMode) -> list[dict[str, Any]]:
+        definitions = (self.registry.definitions_filtered(self.allowed_tools, read_only_only=mode is PlanMode.PLAN)
+                       if self.allowed_tools is not None else self.registry.definitions(read_only_only=mode is PlanMode.PLAN))
+        definitions = self._apply_denied(definitions)
+        if self.tool_filter is not None:
+            definitions = [d for d in definitions if self.tool_filter(str(d['name']))]
+        if self.is_subagent:
+            definitions = [d for d in definitions if d['name'] != 'ask_user']
+        return sorted(definitions, key=lambda d: d['name'])
+
+    def _discovery_allowed(self) -> bool:
+        return (self._tool_loading is not None and not self.registry.has_registered(DISCOVERY_NAME)
+                and self._tool_allowed(DISCOVERY_NAME)
+                and (self.tool_filter is None or self.tool_filter(DISCOVERY_NAME)))
+
+    def _tool_is_read_only(self, name: str) -> bool:
+        return ((name == DISCOVERY_NAME and self._discovery_allowed())
+                or self.registry.is_read_only(name))
 
     def _apply_denied(self, tool_defs: list[dict]) -> list[dict]:
         denied = self.denied_tools | self.capability_denied_tools

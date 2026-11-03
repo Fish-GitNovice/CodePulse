@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 from . import desktop_theme as theme
 from .desktop_ui import AnimatedComboBox
 from .glass import label
+from .provider_catalog import model_display_name, model_selector_labels
 
 
 def button(text, callback, name=''):
@@ -364,7 +365,8 @@ class TaskForm(QWidget):
         self.providers = list(getattr(host, 'providers', []))
         self.model.clear()
         for index, provider in enumerate(self.providers):
-            self.model.addItem(f'{provider.model} · {provider.name}', index)
+            self.model.addItem(f'{model_display_name(provider)} · {provider.name}', index)
+            self.model.setItemData(index, provider.model, Qt.ItemDataRole.ToolTipRole)
         if not self.providers:
             self.model.addItem('使用当前配置', None)
         self.model.setCurrentIndex(min(getattr(host, 'provider_index', 0), self.model.count() - 1))
@@ -486,7 +488,7 @@ class TaskForm(QWidget):
                 matched = True
                 break
         if not matched and policy.get('provider_model'):
-            self.model.addItem(policy['provider_model'] + '（未连接）', None)
+            self.model.addItem(model_selector_labels('', policy['provider_model'])[1] + '（未连接）', None)
             self.model.setCurrentIndex(self.model.count() - 1)
         self.effort.setCurrentIndex(max(0, self.effort.findData(policy.get('reasoning_level', ''))))
 

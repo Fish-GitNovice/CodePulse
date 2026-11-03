@@ -72,6 +72,9 @@ class OpenAICompatProvider:
         self._context_window = resolve_context_window(cfg.context_window, cfg.model, cfg.protocol)
         self._capabilities = cfg.capabilities
         self.strict_tools = cfg.strict_tools
+        if cfg.prompt_cache not in {'auto', 'ephemeral'}:
+            raise ValueError('prompt_cache must be auto or ephemeral')
+        self._prompt_cache = cfg.prompt_cache
         self._auto_stream_usage = 'stream_options' not in cfg.params
         self._stream_usage_supported = True
         # Reasoning models can reject sampling overrides while thinking.
@@ -112,7 +115,11 @@ class OpenAICompatProvider:
             req.messages, include_reasoning=bool(req.tools) and
             self._model.lower().split("/")[-1].startswith("deepseek"))
         if req.system.stable:
-            messages.insert(0, {"role": "system", "content": req.system.stable})
+            content: Any = req.system.stable
+            if self._prompt_cache == 'ephemeral':
+                content = [{'type': 'text', 'text': req.system.stable,
+                            'cache_control': {'type': 'ephemeral'}}]
+            messages.insert(0, {"role": "system", "content": content})
         context = request_context(req)
         if context:
             # P1-7: 严格的 Chat Completions 端点会拒绝「非首条 system」。把每轮都会变
@@ -182,7 +189,8 @@ class OpenAICompatProvider:
                             cached = getattr(usage, "prompt_cache_hit_tokens", None)
                         cache_read_available = cached is not None
                         cache_read = cached or 0
-                        cache_write = getattr(details, "cache_write_tokens", 0) or 0
+                        cache_write = (getattr(details, 'cache_creation_input_tokens', None)
+                                       or getattr(details, "cache_write_tokens", 0) or 0)
                     if not chunk.choices:
                         continue
                     choice = chunk.choices[0]

@@ -5,7 +5,7 @@ from codepulse.prompt import build_system_prompt
 from codepulse.prompt.projection import project_system_prompt, render_tool_guidance
 
 # 随本轮工具集增减、必须待在缓存断点之后动态尾部的内容标记。
-_TOOL_SCOPED_MARKERS = ('read 用于', '【外部 MCP 工具】', '【检索与研究】', '【资料与事实核对】')
+_TOOL_SCOPED_MARKERS = ('read 的 offset/limit', '【外部 MCP 工具】', '【检索与研究】', '【资料与事实核对】')
 
 
 def test_stable_prompt_is_tool_independent():
@@ -24,9 +24,9 @@ def test_stable_prompt_is_tool_independent():
 
 def test_tool_guidance_matches_the_registry():
     guidance = render_tool_guidance(['read', 'write', 'verify_task'])
-    assert 'read 用于' in guidance and 'write 用于' in guidance
-    assert 'run 用于' not in guidance
-    assert 'generate_video 用远程' not in guidance
+    assert 'read 的 offset/limit' in guidance and 'write 用于' in guidance
+    assert '不要把 Bash 的 heredoc' not in guidance
+    assert '不把静态图片' not in guidance
 
 
 def test_network_and_mcp_guidance_appear_when_those_tools_exist():
@@ -47,7 +47,7 @@ def test_no_tool_guidance_keeps_fact_check_without_research_promise():
     assert '【资料与事实核对】' in guidance        # 无联网工具仍要求以证据为准、不虚构来源
     assert '【检索与研究】' not in guidance
     assert '【外部 MCP 工具】' not in guidance
-    assert 'read 用于' not in guidance
+    assert 'read 的 offset/limit' not in guidance
 
 
 def test_custom_system_is_opaque_and_suffix_survives():
@@ -60,10 +60,10 @@ def test_custom_system_is_opaque_and_suffix_survives():
 
 
 def test_every_run_note_is_dropped_without_the_run_tool():
-    """工具说明按条目声明归属；没有 run 时动态尾部不能残留任何 run 用法（含「每次 run …」）。"""
+    """工具说明按条目声明归属；没有 run 时动态尾部不能残留任何 run 用法约定。"""
     guidance = render_tool_guidance(['read'])
-    assert 'run 用于数据处理' not in guidance
-    assert '每次 run 使用独立进程' not in guidance
+    assert '不要把 Bash 的 heredoc' not in guidance
+    assert '命令失败后根据具体错误' not in guidance
     assert '优先使用项目现有虚拟环境' not in guidance
 
 

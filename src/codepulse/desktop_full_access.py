@@ -4,7 +4,7 @@ from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from . import desktop_theme as theme
-from .desktop_typography import text_font, ui_px
+from .desktop_typography import control_font, ui_px
 from .glass.dialog import GlassDialog, visible_dialog_area
 from .glass.surface import ASSETS_DIR, permission_icon
 
@@ -82,7 +82,7 @@ class FullAccessDialog(GlassDialog):
         body.addWidget(capabilities)
 
         self.acknowledgement = QCheckBox("我已了解风险，并对自己的数据安全负责")
-        self.acknowledgement.setFont(text_font(14))
+        self.acknowledgement.setFont(control_font(14))
         theme.style_widget(self.acknowledgement,
             "QCheckBox { color:@ink; font-size:14px; font-weight:400; spacing:8px; background:transparent; }"
             "QCheckBox::indicator { width:16px; height:16px; background:@sheet; border:1px solid @border_strong; border-radius:4px; }"
@@ -133,7 +133,7 @@ class FullAccessDialog(GlassDialog):
         label = QLabel(text)
         label.setTextFormat(Qt.TextFormat.PlainText)
         label.setWordWrap(True)
-        label.setFont(text_font(size))
+        label.setFont(control_font(size))
         theme.style_widget(label, f"color:@{color}; font-size:{size}px; font-weight:400; background:transparent; border:none;")
         return label
 

@@ -30,7 +30,8 @@ def test_200k_configuration_reaches_provider_and_compaction(tmp_path, protocol):
 
 @pytest.mark.parametrize('window,output,expected', [
     (200_000, 4096, 175_000), (128_000, 4096, 95_000),
-    (1_000_000, 4096, 175_000),
+    (1_000_000, 4096, 875_000), (400_000, 4096, 350_000),
+    (262_144, 4096, 229_376), (1_000_000, 150_000, 847_000),
     (200_000, 65_536, 131_464), (10_000, 4096, 5000),
     (10_000, 10_000, 0),
 ])
@@ -39,7 +40,8 @@ def test_input_limit_reserves_output_and_safety(window, output, expected):
     assert expected + output + safety_margin(window) <= window or expected == 0
 
 
-def test_200k_agent_accepts_history_beyond_the_old_128k_window(tmp_path):
+@pytest.mark.parametrize('window,used', [(200_000, 140_000), (1_000_000, 300_000), (1_000_000, 850_000)])
+def test_agent_uses_available_window_without_premature_compaction(tmp_path, window, used):
     from codepulse.agent import Agent
     from codepulse.conversation import Conversation
     from codepulse.llm import Message, StreamEnd, TextDelta
@@ -47,7 +49,7 @@ def test_200k_agent_accepts_history_beyond_the_old_128k_window(tmp_path):
 
     class Provider:
         name = model = 'offline'
-        context_window = 200_000
+        context_window = window
         _max_output_tokens = 4096
 
         async def stream(self, request):
@@ -57,7 +59,7 @@ def test_200k_agent_accepts_history_beyond_the_old_128k_window(tmp_path):
 
     provider = Provider()
     conversation = Conversation([Message('user', 'continue')])
-    conversation.update_usage(140_000)
+    conversation.update_usage(used)
     agent = Agent(provider, Registry(tmp_path), system='Continue the task.')
 
     async def run():

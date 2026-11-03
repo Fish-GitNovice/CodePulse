@@ -29,7 +29,7 @@ from .desktop_session_cache import (
 )
 from .desktop_session_loader import LatestSessionLoader
 from .desktop_navigation import PINNED_ROLE, RUNNING_ROLE, TIP_ROLE, is_empty_task
-from .desktop_typography import text_font
+from .desktop_typography import control_font
 from .history_window import (
     ASSISTANT_PREVIEW_CHARS,
     HISTORY_PAGE_CHARS,
@@ -950,7 +950,8 @@ class DesktopConversationView:
             ("重命名", lambda: w._rename_session(item)),
             ("导出", lambda: w._export_session(item)),
             (None, None),
-            ("删除", lambda: w._delete_session(item)),
+            # 删除不可逆：菜单里用红字，别和上面几项长得一样。
+            {'title': "删除", 'callback': lambda: w._delete_session(item), 'danger': True},
         ]
         navigation = getattr(w, "sidebar_navigation", None)
         if navigation is not None:
@@ -980,7 +981,7 @@ class DesktopConversationView:
         layout.setSpacing(15)
         layout.addWidget(self.label_factory("重命名会话", font_size=20))
         field = ChatLineEdit(current)
-        field.setFont(text_font(17))
+        field.setFont(control_font(17))
         field.setFixedHeight(43)
         theme.style_widget(field, "QLineEdit { background: rgba(255,255,255,75); border: 1px solid rgba(255,255,255,155); border-radius: 11px; padding: 0 12px; color: @ink; selection-background-color: @selected; selection-color:@ink; }")
         field.returnPressed.connect(dialog.accept)

@@ -67,6 +67,10 @@ class Registry:
     def get(self, name: str) -> Tool | None:
         return None if name in self._disabled else self._tools.get(name)
 
+    def has_registered(self, name: str) -> bool:
+        """Include disabled registrations when checking name ownership."""
+        return name in self._tools
+
     def count(self) -> int:
         """Number of available tools, including connected MCP tools."""
         return len(self._tools) - len(self._disabled)
@@ -102,14 +106,20 @@ class Registry:
             and (not read_only_only or getattr(tool, "read_only", False))
         ]
 
+    def names(self) -> list[str]:
+        """Enabled names in registration order, without copying any schema."""
+        return [name for name in self._tools if name not in self._disabled]
+
     def definitions_filtered(self, allowed: list[str], *, read_only_only: bool = False) -> list[dict[str, Any]]:
         """按 allowedTools 白名单过滤；系统工具（如 load_skill）永远可见，
         这是 Skill 嵌套调用的通道。空白名单只保留系统工具。"""
         allow = set(allowed)
         return [
-            definition
-            for definition in self.definitions(read_only_only=read_only_only)
-            if str(definition["name"]) in allow or self.is_system_tool(str(definition["name"]))
+            {"name": tool.name, "description": tool.description, "input_schema": deepcopy(tool.parameters)}
+            for tool in self._tools.values()
+            if tool.name not in self._disabled
+            and (not read_only_only or getattr(tool, "read_only", False))
+            and (tool.name in allow or getattr(tool, "is_system", False))
         ]
 
     def is_system_tool(self, name: str) -> bool:

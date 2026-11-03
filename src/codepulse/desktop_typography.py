@@ -6,17 +6,20 @@
 名字在导入那一刻就绑死了，切主题看不到任何变化（这正是一开始"theme 字段落了盘却
 没人读"的翻版）。
 
-字族同理，但**只有一个来源**：`FONT_STACK`。界面上任何要写字体名的地方（样式表、
-QFont、偏好默认值、设置里的下拉）都从这里取，别就地再写一份字面量——否则换字体时
-总会漏掉几处，表现为"局部没变"。
+字族统一由 font_catalog 管理：界面控件走 UI_FONT_STACK / control_font，
+聊天和阅读内容走 FONT_STACK / text_font，代码与终端保留等宽回退链。
+正文偏好不会改写按钮、菜单或设置页的界面字体。
 """
 from pathlib import Path
 from functools import lru_cache
+from math import ceil, floor
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetricsF, QGuiApplication, QImage, QPainter
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontDatabase, QFontMetricsF,
+                          QGuiApplication, QImage, QLinearGradient, QPainter, QPen)
 
 from .font_catalog import BODY_SIZE, FONT_FAMILY, FONT_STACK, FONT_STACK_CSS, UI_SIZE, font_css, font_families, font_weight
+from .font_catalog import BUNDLED_FAMILY, UI_FONT_FAMILY, UI_FONT_STACK
 
 # The rounded family is bundled with its SIL OFL license. Medium (500) keeps
 # small CJK strokes substantial; Bold (700) is a separate native face.
@@ -106,6 +109,43 @@ def draw_text_centred(painter, rect, text, flags=Qt.AlignmentFlag.AlignLeft
     painter.translate(0.0, -visual_centre_shift(painter.font()))
     painter.drawText(QRectF(rect), flags, text)
     painter.restore()
+
+
+@lru_cache(maxsize=128)
+def _sidebar_text_layer(font, text, bounds, dpr, rgba, flags, fade_width):
+    """Keep native hinting while drawing onto alpha, where DirectWrite uses grayscale."""
+    rect = QRectF(*bounds)
+    layer = QImage(max(1, ceil(rect.right() * dpr)), max(1, ceil(rect.bottom() * dpr)),
+                   QImage.Format.Format_ARGB32_Premultiplied)
+    layer.setDevicePixelRatio(dpr)
+    layer.fill(Qt.GlobalColor.transparent)
+    with QPainter(layer) as painter:
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        painter.setFont(font)
+        color = QColor.fromRgba(rgba)
+        painter.setPen(color)
+        if fade_width:
+            fade = QLinearGradient(max(rect.left(), rect.right() - fade_width), 0, rect.right(), 0)
+            fade.setColorAt(0, color)
+            color.setAlpha(0)
+            fade.setColorAt(1, color)
+            painter.setPen(QPen(QBrush(fade), 1))
+        draw_text_centred(painter, rect, text, flags)
+    return layer
+
+
+def draw_sidebar_text(painter, rect, text, flags=Qt.AlignmentFlag.AlignLeft
+                      | Qt.AlignmentFlag.AlignVCenter, *, fade_width=0):
+    """Avoid LCD colour fringes on opaque sidebar surfaces at their actual display DPR."""
+    rect = QRectF(rect)
+    if not text or rect.isEmpty():
+        return
+    dpr = painter.device().devicePixelRatioF()
+    origin = QPointF(floor(rect.left() * dpr) / dpr, floor(rect.top() * dpr) / dpr)
+    bounds = (rect.left() - origin.x(), rect.top() - origin.y(), rect.width(), rect.height())
+    layer = _sidebar_text_layer(QFont(painter.font()), str(text), bounds, dpr,
+                                painter.pen().color().rgba(), int(flags), fade_width)
+    painter.drawImage(origin, layer)
 
 
 # 单枚字形的居中基线缓存：(font.key(), 字形, dpr, 盒宽, 盒高) → 逻辑基线 y。
@@ -214,7 +254,11 @@ def apply_font_weight(font: QFont, weight: int) -> QFont:
         if native:
             actual, name = native
             font.setWeight(QFont.Weight(actual))
-            font.setStyleName(name)
+            # Static bundled faces resolve by their native weight. A named
+            # style would also be inherited by a child declaring a monospace
+            # family in QSS, making Qt fall back to the parent's rounded face.
+            if font.families()[0] != BUNDLED_FAMILY:
+                font.setStyleName(name)
     return remember_font(font, base) if base is not None else font
 
 
@@ -283,6 +327,16 @@ def text_font(size=BODY_SIZE, *, mono=False, family=None, scaled=True):
     font.setKerning(True)
     font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, CHAT_LETTER_SPACING)
     font.setFixedPitch(mono)
+    return remember_font(font, size) if scaled else font
+
+
+def control_font(size=UI_SIZE, *, mono=False, scaled=True):
+    """Interface font; reading text continues to use text_font and saved preferences."""
+    if mono:
+        return text_font(size, mono=True, scaled=scaled)
+    font = text_font(size, family=UI_FONT_FAMILY, scaled=scaled)
+    font.setFamilies(list(UI_FONT_STACK))
+    apply_font_weight(font, 500)
     return remember_font(font, size) if scaled else font
 
 

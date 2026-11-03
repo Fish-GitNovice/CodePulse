@@ -1,10 +1,9 @@
 """侧栏底部的账号入口与它的账号菜单。
 
 参考实现（用户给的截图）把原来那行「设置」换成一枚账号胶囊：圆形头像 + 号码。
-点它弹出账号面板，面板里才有「个人资料 / 设置 / 帮助与建议 / 退出登录」。
+点它弹出账号面板，面板里才有「个人资料 / 设置 / 退出登录」。
 
-**未登录也是一等身份**：胶囊显示「未登录」，面板里则是「登录 / 设置 /
-帮助与建议」。登录不是进客户端的门槛，只是把这些数据归到某个手机号名下。
+**未登录也是一等身份**：胶囊显示「未登录」，面板里则是「登录 / 设置」。登录不是进客户端的门槛，只是把这些数据归到某个手机号名下。
 
 两条设计约定：
 
@@ -37,7 +36,7 @@ from .desktop_tooltip import window_bounds
 from .desktop_typography import draw_text_centred, ui_px
 from .desktop_ui import elide, ui_font
 from .desktop_avatar import paint_avatar
-from .desktop_workspace import ICONS, icon_pixmap, paint_icon
+from .desktop_workspace import ICONS, paint_icon
 from .glass.dialog import GlassDialog
 from .glass.surface import window_corner_radius, window_surface_path
 
@@ -316,7 +315,7 @@ class AccountRow(QPushButton):
 
 
 class AccountPopup(WhitePopup):
-    """账号面板：头部身份卡 + 动作列表（未登录时是登录 + 设置 + 帮助）。"""
+    """账号面板：头部身份卡 + 动作列表（未登录时是登录 + 设置）。"""
 
     corner_radius = 16
     WIDTH = 300
@@ -368,14 +367,6 @@ class AccountPopup(WhitePopup):
         identity.addWidget(title)
         identity.addWidget(subtitle)
         head.addLayout(identity, 1)
-        if account is not None:
-            # 那枚「本机已登录」标记只在真的登录了才有意义；游客身份挂上去是撒谎。
-            qr = QLabel(header)
-            icon = ui_px(19)
-            qr.setPixmap(icon_pixmap("account_qr", theme.token("ink_soft"), self.devicePixelRatioF(), icon))
-            qr.setToolTip("本机已登录")
-            qr.setFixedSize(icon, icon)
-            head.addWidget(qr, 0, Qt.AlignmentFlag.AlignTop)
         layout.addWidget(header)
         layout.addSpacing(6)
         self._rule(layout)
@@ -387,16 +378,12 @@ class AccountPopup(WhitePopup):
             # 所以整行不出现——宁可少一行，也不留一个点了没反应的死入口。
             self._add_row(layout, "登录", "account_login", self.login)
             self._add_row(layout, "设置", "account_gear", self.settings, trailing="Ctrl+,")
-            self._rule(layout)
-            self._add_row(layout, "帮助与建议", "account_help", self.help)
         else:
             self._add_row(layout, "个人资料", "account_person", self.profile)
             # 多身份（同一个人 + 企业）才出现这一行：只有一个身份时它点了没有对象。
             if self._switchable():
                 self._add_row(layout, "切换账号", "account_switch", self.switch)
             self._add_row(layout, "设置", "account_gear", self.settings, trailing="Ctrl+,")
-            self._rule(layout)
-            self._add_row(layout, "帮助与建议", "account_help", self.help)
             self._rule(layout)
             self._add_row(layout, "退出登录", "account_logout", self.sign_out)
         self.adjustSize()

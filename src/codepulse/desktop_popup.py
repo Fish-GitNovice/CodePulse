@@ -10,8 +10,9 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from . import desktop_theme as theme
+from .font_catalog import UI_FONT_STACK_CSS
 from .desktop_tooltip import anchored_position
-from .desktop_typography import BODY_SIZE, FONT_STACK_CSS, LIGHT_MUTED, apply_font_weight, text_font, ui_px, ui_scale, remember_font
+from .desktop_typography import BODY_SIZE, LIGHT_MUTED, apply_font_weight, control_font, ui_px, ui_scale, remember_font
 
 
 POPUP_MARGIN = 8
@@ -51,7 +52,7 @@ POPUP_MUTED = LIGHT_MUTED
 POPUP_HOVER = "#f0f2f5"
 POPUP_RULE = "#e4e9f1"
 POPUP_STYLE = f"""
-QWidget {{ background: transparent; color: {POPUP_INK}; font-family: {FONT_STACK_CSS}; font-size:{BODY_SIZE}px; font-weight:400; }}
+QWidget {{ background: transparent; color: {POPUP_INK}; font-family: {UI_FONT_STACK_CSS}; font-size:{BODY_SIZE}px; font-weight:500; }}
 QLabel {{ border: none; }}
 QPushButton {{ background: transparent; color: {POPUP_INK}; border: none; border-radius: 5px; padding: 0; }}
 QPushButton:hover, QPushButton:focus {{ background: {POPUP_HOVER}; }}
@@ -67,7 +68,7 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: tran
 MENU_ROW_STYLE = f"""
 QPushButton {{ background: transparent; border: none; border-radius: 5px;
  text-align: left; padding: 0 12px; color: {POPUP_INK};
- font-family:{FONT_STACK_CSS}; font-size:{BODY_SIZE}px; font-weight:400; }}
+ font-family:{UI_FONT_STACK_CSS}; font-size:{BODY_SIZE}px; font-weight:500; }}
 QPushButton:hover, QPushButton:focus {{ background: {POPUP_HOVER}; }}
 QPushButton:pressed {{ background: #e9edef; }}
 QPushButton:disabled {{ color: #a0a4aa; }}
@@ -99,14 +100,14 @@ COMBO_VIEW_STYLE = _semantic(COMBO_VIEW_STYLE)
 
 
 def _bold(size: int) -> QFont:
-    font = text_font(size)
+    font = control_font(size)
     apply_font_weight(font, 700)
     return font
 
 
 def popup_font(size: int, weight: int = 400, *, scaled=True) -> QFont:
-    """Use the reading face for menu text, including custom-painted rows."""
-    font = text_font(size, scaled=scaled)
+    """Use the interface face for menu text, including custom-painted rows."""
+    font = control_font(size, scaled=scaled)
     apply_font_weight(font, weight)
     return font
 
@@ -326,7 +327,7 @@ class WhitePopup(QWidget):
         self.trigger = owner
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setFont(text_font(14))
+        self.setFont(control_font(14))
         white_palette(self)
         theme.style_widget(self, POPUP_STYLE, light=False)
         self._typography_ready = True
@@ -502,7 +503,7 @@ CARD_TITLE_MIN_W = 160
 CARD_GAP = 10
 
 HOVER_CARD_STYLE = f"""
-QWidget {{ background: transparent; color: {POPUP_INK}; font-family: {FONT_STACK_CSS}; }}
+QWidget {{ background: transparent; color: {POPUP_INK}; font-family: {UI_FONT_STACK_CSS}; }}
 QLabel {{ border: none; background: transparent; }}
 """
 
@@ -567,14 +568,14 @@ class HoverCard(QWidget):
         self.device = QLabel()
         meta.addWidget(self.device)
         self.time = QLabel("")
-        self.time.setFont(text_font(12))
+        self.time.setFont(control_font(12))
         theme.style_widget(self.time, "color:@muted; font-size:12px;")
         meta.addWidget(self.time)
 
         self.preview = QLabel("")
         self.preview.setWordWrap(True)
         self.preview.setTextFormat(Qt.TextFormat.PlainText)
-        self.preview.setFont(text_font(13))
+        self.preview.setFont(control_font(13))
         theme.style_widget(self.preview, "color:@activity_ink; font-size:13px;")
         self.preview.setVisible(False)
         layout.addWidget(self.preview)
@@ -585,8 +586,8 @@ class HoverCard(QWidget):
         row.addWidget(self.folder)
         self.project = QLabel("")
         self.project.setTextFormat(Qt.TextFormat.PlainText)
-        self.project.setFont(text_font(13))
-        theme.style_widget(self.project, "color:@ink; font-size:13px; font-weight:400;")
+        self.project.setFont(control_font(13))
+        theme.style_widget(self.project, "color:@ink; font-size:13px; font-weight:500;")
         row.addWidget(self.project)
         row.addStretch(1)
         row.addWidget(self.meta)

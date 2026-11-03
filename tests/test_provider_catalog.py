@@ -336,8 +336,8 @@ def test_declared_reasoning_default_is_one_of_its_own_tiers():
 def test_model_titles_follow_the_catalogue_when_it_declares_one():
     from codepulse.provider_catalog import model_title
 
-    assert model_title("deepseek", "deepseek-v4-pro") == "DeepSeek V4 Pro"
-    assert model_title("dashscope", "qwen3.6-flash") == "Qwen3.6 Flash"
+    assert model_title("deepseek", "deepseek-v4-pro") == "DeepSeek-V4-Pro"
+    assert model_title("dashscope", "qwen3.6-flash") == "Qwen3.6-Flash"
 
 
 def test_humanized_model_ids_keep_the_brand_spelling_users_expect():
@@ -345,15 +345,62 @@ def test_humanized_model_ids_keep_the_brand_spelling_users_expect():
     from codepulse.provider_catalog import humanize_model_id
 
     assert humanize_model_id("glm-5.2") == "GLM-5.2"
-    assert humanize_model_id("qwen3.8-max") == "Qwen3.8 Max"
-    assert humanize_model_id("deepseek-v4-pro-0813") == "DeepSeek V4 Pro 0813"
+    assert humanize_model_id("qwen3.8-max") == "Qwen3.8-Max"
+    assert humanize_model_id("deepseek-v4-pro-0813") == "DeepSeek-V4-Pro-0813"
     assert humanize_model_id("gpt-4o") == "GPT-4o"
-    assert humanize_model_id("openai/gpt-4o-mini") == "GPT-4o Mini"
-    assert humanize_model_id("acme-think-v2") == "Acme Think V2"
+    assert humanize_model_id("openai/gpt-4o-mini") == "GPT-4o-Mini"
+    assert humanize_model_id("acme-think-v2") == "Acme-Think-V2"
+
+
+@pytest.mark.parametrize('raw,title', [
+    ('deepseek-v4.1-flash', 'DeepSeek-V4.1-Flash'),
+    ('glm5.2', 'GLM5.2'),
+    ('chatglm3-6b', 'ChatGLM3-6B'),
+    ('minimax2.5', 'MiniMax2.5'),
+    ('minimax-m2.5', 'MiniMax-M2.5'),
+    ('internlm3-8b-instruct', 'InternLM3-8B-Instruct'),
+    ('meta-llama/llama-3.3-70b-instruct', 'Llama-3.3-70B-Instruct'),
+    ('qwen/qwen3-30b-a3b-instruct', 'Qwen3-30B-A3B-Instruct'),
+    ('gpt-oss-120b', 'GPT-OSS-120B'),
+    ('gpt-4o-mini', 'GPT-4o-Mini'),
+    ('o3-mini', 'o3-Mini'),
+    ('gemini-2.5-flash', 'Gemini-2.5-Flash'),
+    ('claude-sonnet-4-5', 'Claude-Sonnet-4-5'),
+    ('grok-4', 'Grok-4'),
+    ('ernie-4.5', 'ERNIE-4.5'),
+    ('qwq-32b', 'QwQ-32B'),
+    ('allenai/olmo-7b-instruct', 'OLMo-7B-Instruct'),
+    ('gpt_4o_mini', 'GPT_4o_Mini'),
+    ('my--private-model', 'My--Private-Model'),
+    ('my private model', 'My Private Model'),
+])
+def test_model_family_capitalization_handles_versions_and_parameter_sizes(raw, title):
+    from codepulse.provider_catalog import humanize_model_id
+    assert humanize_model_id(raw) == title
 
 
 def test_model_title_falls_back_to_the_id_when_the_catalogue_is_silent():
     from codepulse.provider_catalog import model_title
 
-    assert model_title("", "my-private-model") == "My Private Model"
+    assert model_title("", "my-private-model") == "My-Private-Model"
     assert model_title("", "") == ""
+
+
+@pytest.mark.parametrize('provider,model,short,full', [
+    ('', 'deepseek-v4.1-flash-1017', 'DeepSeek-V4.1-Flash', 'DeepSeek-V4.1-Flash-1017'),
+    ('deepseek', 'deepseek-flash-1017', 'DeepSeek-V4.1-Flash', 'DeepSeek-V4.1-Flash-1017'),
+    ('', 'anthropic/claude-3.5-sonnet-20241022', 'Claude-3.5-Sonnet', 'Claude-3.5-Sonnet-20241022'),
+    ('', 'Qwen/Qwen3-32B', 'Qwen3-32B', 'Qwen3-32B'),
+    ('', 'deepseek_v4.1_flash_1017', 'DeepSeek_V4.1_Flash', 'DeepSeek_V4.1_Flash_1017'),
+    ('', 'deepseek-v4.1-flash-1499', 'DeepSeek-V4.1-Flash-1499', 'DeepSeek-V4.1-Flash-1499'),
+])
+def test_selector_labels_separate_release_dates_from_names(provider, model, short, full):
+    from codepulse.provider_catalog import model_selector_labels
+    assert model_selector_labels(provider, model) == (short, full)
+
+
+def test_selector_labels_respect_custom_aliases_and_normalize_a_raw_id_label():
+    from codepulse.provider_catalog import model_selector_labels
+    model = 'deepseek-v4.1-flash-1017'
+    assert model_selector_labels('', model, '我的主模型') == ('我的主模型', '我的主模型')
+    assert model_selector_labels('', model, model) == ('DeepSeek-V4.1-Flash', 'DeepSeek-V4.1-Flash-1017')

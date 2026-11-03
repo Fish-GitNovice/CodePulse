@@ -109,11 +109,30 @@ def test_template_saves_task_and_selects_returned_id(task_workspace):
     assert not page.detail.input.toolTip()
 
 
+def test_task_model_alias_refresh_keeps_the_execution_id(task_workspace):
+    app, page, calls = task_workspace
+    page.gallery.cards[0].click()
+    wait_for(app, lambda: not page.jobs)
+    original = page.detail.model.currentData()
+    page.host.providers[0].model_label = '我的主模型'
+    page.show_result()
+    assert page.detail.model.full_title() == '我的主模型'
+    assert page.detail.model.currentData() == original
+    assert original[1] == 'test-model'
+    page.detail.input.setPlainText('继续执行')
+    page.save_followup()
+    wait_for(app, lambda: not page.jobs)
+    updated = [args for method, _, args in calls if method == 'schedule'][-1]
+    assert updated['_execution']['provider_model'] == 'test-model'
+
+
 def test_task_form_freezes_global_model_source(task_workspace):
     app, page, calls = task_workspace
     page.host.model_scope = 'global'
     page.host.user_config_path = page.host.project / 'global.yaml'
     page.new_task()
+    assert page.form.model.itemText(0) == 'Test-Model · local'
+    assert page.form.model.itemData(0) == 0
     source = dict(page.form.model_source)
     page.host.model_scope = 'workspace'
     page.form.name.setText('来源快照')
@@ -164,6 +183,8 @@ def test_task_chat_permission_selector_persists_full_policy(task_workspace):
     detail = page.detail
     assert detail.permission.isVisible() and detail.permission.currentData() == 'default'
     assert detail.model.isVisible()
+    assert detail.model.full_title() == 'Test-Model'
+    assert detail.model.currentData()[1] == 'test-model'
     mode_index = next(index for index in range(detail.permission.count())
                       if detail.permission.itemData(index) == 'bypassPermissions')
     detail.permission.setCurrentIndex(mode_index)

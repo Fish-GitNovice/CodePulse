@@ -1,0 +1,4 @@
+.selftest/
+.compare/
+.recheck-config/
+__pycache__/

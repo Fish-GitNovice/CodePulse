@@ -102,6 +102,7 @@ def test_agent_builds_request_with_dynamic_environment_and_transient_reminder(tm
             "stable rules",
             version="v5",
             cwd=tmp_path,
+            tool_loading='full',
         ).run(conversation, PlanMode.PLAN)]
 
     events = asyncio.run(collect())

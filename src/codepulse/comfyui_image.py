@@ -10,17 +10,92 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import secrets
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 import uuid
 
 import httpx
 
-from .config import ConfigError
+from .config import ConfigError, _expand_env_refs
 
 MAX_WORKFLOW_BYTES = 4 * 1024 * 1024
 MAX_JSON_BYTES = 4 * 1024 * 1024
 POLL_INTERVAL = 1.0
+# 一次取最近多少条历史来判断"最近的图片/视频工作流"。图片只看 5 条时，
+# 同一台 ComfyUI 上跑过几个视频任务就会把图片记录挤出去，误报"没有生成记录"。
+HISTORY_ITEMS = 20
+# 跨公网/隧道时单次建连就要 2–3 秒，10 秒的默认值会让"其实连得上"的机器报超时。
+PROBE_TIMEOUT = 30
 OUTPUT_CLASSES = {"SaveImage", "PreviewImage"}
+
+
+def split_credentials(address):
+    """把地址里写着的 `user:pass@` 拆出来。
+
+    用户习惯直接把带账号密码的地址整条粘进来（`https://u:p@host/path`）。
+    服务地址本身必须保持干净：`validate_address` 不允许凭据，凭据单独存进
+    `auth_user` / `auth_password`，这样配置文件和摘要行里不会到处漏密码。
+
+    无法解析或没有凭据时原样返回，永不抛错——地址校验另有专门的地方负责。
+    """
+    if not isinstance(address, str):
+        return address, None
+    try:
+        url = urlsplit(address)
+    except ValueError:
+        return address, None
+    if not url.username and not url.password:
+        return address, None
+    netloc = url.hostname or ""
+    try:
+        port = url.port
+    except ValueError:
+        return address, None
+    if port is not None:
+        netloc += f":{port}"
+    clean = urlunsplit((url.scheme, netloc, url.path, "", ""))
+    return clean, (unquote(url.username or ""), unquote(url.password or ""))
+
+
+def auth_fields(auth):
+    """凭据对 → 要写进配置的两个字段；没填就是空字典（不往 YAML 里塞空行）。"""
+    if not auth:
+        return {}
+    user, password = auth
+    user, password = (user or "").strip(), password or ""
+    if not user and not password.strip():
+        return {}
+    return {"auth_user": user, "auth_password": password}
+
+
+def _request_auth(auth):
+    """凭据对 → httpx 的 auth 参数（密码支持 ${环境变量} 引用）。
+
+    用户名和密码必须同时有值：只填一半时不发认证头，让服务端回 401，
+    提示里再让用户把两处补全，而不是拿个空密码去撞服务。
+    """
+    if not auth:
+        return None
+    user, password = auth
+    if (not isinstance(user, str) or not isinstance(password, str)
+            or not user.strip() or not password):
+        return None
+    return (user.strip(), _expand_env_refs(password, "ComfyUI 访问认证密码"))
+
+
+def connection_auth(settings):
+    """一条 ComfyUI 配置的请求凭据；未配置认证时返回 None。"""
+    return _request_auth((settings.get("auth_user", ""), settings.get("auth_password", "")))
+
+
+def validate_auth(settings):
+    user = settings.get("auth_user", "")
+    password = settings.get("auth_password", "")
+    if not isinstance(user, str) or not isinstance(password, str):
+        raise ConfigError("ComfyUI 访问认证的用户名和密码需要为文本。")
+    if bool(user.strip()) != bool(password.strip()):
+        raise ConfigError("请同时填写 ComfyUI 访问认证的用户名和密码；服务没开认证时两处都留空。")
+    if any(ord(char) < 32 for char in user + password):
+        raise ConfigError("ComfyUI 访问认证不能包含换行或控制字符。")
 
 
 def validate_address(address):
@@ -33,7 +108,8 @@ def validate_address(address):
     except (TypeError, ValueError, AttributeError):
         valid = False
     if not valid:
-        raise ConfigError("ComfyUI 服务地址需要为 http(s) 地址，例如 http://192.168.1.50:8188；不能带凭据或查询参数。")
+        raise ConfigError("ComfyUI 服务地址需要为 http(s) 地址，例如 http://192.168.1.50:8188；"
+                          "不能带查询参数，账号密码请填在下方「访问认证」里。")
 
 
 def validate_workflow(workflow):
@@ -105,6 +181,7 @@ def validate_settings(settings, *, require_ready=False, output_classes=None, max
     timeout = settings.get("timeout", 600)
     if type(timeout) is not int or not 10 <= timeout <= max_timeout:
         raise ConfigError(f"ComfyUI 等待时间需在 10–{max_timeout} 秒之间。")
+    validate_auth(settings)
     address = settings.get("base_url", "")
     if address or require_ready:
         validate_address(address)
@@ -158,6 +235,10 @@ async def _json(client, method, path, **kwargs):
     from .image_generation import ImageGenerationError, _bounded_image
     async with client.stream(method, path, **kwargs) as response:
         if not response.is_success:
+            if response.status_code in {401, 403}:
+                raise ImageGenerationError(
+                    f"ComfyUI 要求身份验证（HTTP {response.status_code}），"
+                    "请在「访问认证」里填写服务端设置的用户名和密码后重试。")
             hint = "工作流校验失败，请检查节点和模型文件" if response.status_code == 400 else "请检查生图电脑的服务地址和运行状态"
             raise ImageGenerationError(f"ComfyUI 请求失败（HTTP {response.status_code}），{hint}。")
         raw = await _bounded_image(response, MAX_JSON_BYTES)
@@ -170,13 +251,15 @@ async def _json(client, method, path, **kwargs):
     return value
 
 
-async def probe(address):
+async def probe(address, auth=None):
     """Read-only connection check; never submits a generation."""
     validate_address(address)
     from .image_generation import ImageGenerationError
+    credentials = _request_auth(auth)
     try:
-        async with asyncio.timeout(10):
-            async with httpx.AsyncClient(base_url=address.rstrip("/") + "/", timeout=10,
+        async with asyncio.timeout(PROBE_TIMEOUT):
+            async with httpx.AsyncClient(base_url=address.rstrip("/") + "/", timeout=PROBE_TIMEOUT,
+                                         auth=credentials,
                                          trust_env=False, follow_redirects=False) as client:
                 stats = await _json(client, "GET", "system_stats")
         if not isinstance(stats.get("system"), dict) or not isinstance(stats.get("devices"), list):
@@ -200,7 +283,7 @@ def _dependencies(workflow, roots):
     return found
 
 
-def settings_from_history(address, history, *, media="image"):
+def settings_from_history(address, history, *, media="image", auth=None):
     """Reuse the latest successful image graph, without copying queue metadata.
 
     Refuse ambiguous graphs rather than changing the wrong conditioning input
@@ -232,7 +315,9 @@ def settings_from_history(address, history, *, media="image"):
             record = candidate
             break
     if record is None:
-        raise ImageGenerationError(f"未找到最近成功生成{label}的记录。请先在 ComfyUI 生成{label}，再点击连接并保存。")
+        raise ImageGenerationError(
+            f"未找到最近可用的{label}生成记录：最近的 {HISTORY_ITEMS} 条历史里没有成功输出{label}的任务。"
+            f"ComfyUI 的历史只存在服务进程内存里，重启后会清空；请先在 ComfyUI 生成{label}，再点击连接并保存。")
     prompt = record.get("prompt")
     if not isinstance(prompt, list) or len(prompt) < 3:
         raise ImageGenerationError("最近生成记录没有保留完整工作流，请先在 ComfyUI 重新生成，再连接。")
@@ -285,23 +370,28 @@ def settings_from_history(address, history, *, media="image"):
         bindings.pop("height", None)
     settings = {"base_url": address.rstrip("/"), "workflow": workflow,
                 "bindings": bindings, "output_node": output, "timeout": timeout}
+    settings.update(auth_fields(auth))
     validate(settings, require_ready=True)
     return settings
 
 
-async def discover_settings(address, *, media="image"):
+async def discover_settings(address, *, media="image", auth=None):
     """Read-only address-only setup; never enqueues or downloads an image."""
     validate_address(address)
     from .image_generation import ImageGenerationError
+    credentials = _request_auth(auth)
     try:
-        async with asyncio.timeout(10):
-            async with httpx.AsyncClient(base_url=address.rstrip("/") + "/", timeout=10,
+        async with asyncio.timeout(PROBE_TIMEOUT):
+            async with httpx.AsyncClient(base_url=address.rstrip("/") + "/", timeout=PROBE_TIMEOUT,
+                                         auth=credentials,
                                          trust_env=False, follow_redirects=False) as client:
                 stats = await _json(client, "GET", "system_stats")
                 if not isinstance(stats.get("system"), dict) or not isinstance(stats.get("devices"), list):
                     raise ImageGenerationError("该地址没有返回 ComfyUI 系统信息，请确认端口。")
-                history = await _json(client, "GET", "history", params={"max_items": 20 if media == "video" else 5})
-                return settings_from_history(address, history, media=media)
+                # 图片和视频一起用同一个窗口：视频任务会把图片记录挤出历史，
+                # 只看 5 条时"刚生成过图"也会被判成没有记录。
+                history = await _json(client, "GET", "history", params={"max_items": HISTORY_ITEMS})
+                return settings_from_history(address, history, media=media, auth=auth)
     except (TimeoutError, httpx.HTTPError) as exc:
         raise ImageGenerationError("无法自动配置 ComfyUI，请检查生图电脑的服务地址、监听状态及防火墙。") from exc
 
@@ -346,10 +436,14 @@ async def submit_workflow(settings, workflow, output_reference, maximum, *, medi
     prompt_id = ""
     try:
         timeout = settings.get("timeout", 600)
+        # 隧道/跨公网链路实测 10–20 KB/s：1 MB 的图要一分半，视频更久。读超时按
+        # 媒体给足（图 300s、视频 900s），否则"任务跑完了却下载超时"会被当成失败。
+        read_timeout = min(900 if media == "视频" else 300, timeout)
         async with asyncio.timeout(timeout):
             async with httpx.AsyncClient(base_url=settings["base_url"].rstrip("/") + "/",
-                                         timeout=min(30, timeout), trust_env=False,
-                                         follow_redirects=False) as client:
+                                         timeout=httpx.Timeout(PROBE_TIMEOUT, read=read_timeout),
+                                         auth=connection_auth(settings),
+                                         trust_env=False, follow_redirects=False) as client:
                 from .comfyui_presets import prepare_memory
                 await prepare_memory(client, settings, media=media)
                 # Never retry submission: the remote GPU may already be working.

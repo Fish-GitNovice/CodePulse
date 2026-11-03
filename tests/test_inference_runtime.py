@@ -382,3 +382,36 @@ async def test_trace_records_stage_times_and_usage_without_prompt_contents(tmp_p
     response = next(item for item in records if item["event"] == "response")
     assert response["cache_read"] == 80 and response["usage_available"]
     assert records[-1]["duration_ms"] >= response["elapsed_ms"]
+
+
+@pytest.mark.parametrize('mode', ['auto', 'ephemeral'])
+@async_test
+async def test_compat_explicit_cache_marks_only_stable_prefix_and_accounts_creation(mode):
+    provider = new_provider(ProviderConfig('offline', 'openai-compat', 'offline-key', 'offline-model',
+                                          prompt_cache=mode))
+    original_client = provider._client
+    usage = SimpleNamespace(prompt_tokens=100, completion_tokens=2,
+                            prompt_tokens_details=SimpleNamespace(cached_tokens=70,
+                                                                  cache_creation_input_tokens=20))
+    client = FakeResponses(FakeStream([
+        SimpleNamespace(usage=usage, choices=[SimpleNamespace(
+            delta=SimpleNamespace(content='OK', tool_calls=[]), finish_reason='stop')])]))
+    provider._client = SimpleNamespace(chat=SimpleNamespace(completions=client))
+    request = Request(system=System('stable reference', 'changing environment'), reminder='changing reminder',
+                      messages=[Message('user', 'task')])
+    before = deepcopy(request)
+    try:
+        events = [event async for event in provider.stream(request)]
+    finally:
+        await original_client.close()
+    messages = client.kwargs['messages']
+    if mode == 'ephemeral':
+        assert messages[0]['content'] == [{'type': 'text', 'text': 'stable reference',
+                                          'cache_control': {'type': 'ephemeral'}}]
+    else:
+        assert messages[0]['content'] == 'stable reference'
+    assert 'cache_control' not in str(messages[1:])
+    assert 'changing environment' in str(messages[-1])
+    assert request == before
+    assert events[-1].cache_write == 20 and events[-1].cache_read == 70
+    assert events[-1].input_tokens == 100 and events[-1].input_includes_cache

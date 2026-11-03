@@ -1,23 +1,33 @@
-"""Shared fonts: clear Noto Sans SC for reading, bundled rounded face optional.
+"""Separate interface, reading and monospace families.
 
-System fonts are resolved locally; no font download is required. The optional
-bundled family retains its SIL OFL license in assets/fonts.
+The bundled default retains its SIL OFL license in assets/fonts.
+System fallback fonts are resolved locally; no font download is required.
 """
 
 BUNDLED_FAMILY = "Resource Han Rounded CN"
-FONT_FAMILY = "Noto Sans SC"
+FONT_FAMILY = BUNDLED_FAMILY
+LEGACY_FONT_FAMILY = "Noto Sans SC"
 # Native UI styles use 400/500/700. Intermediate weights must go through
 # desktop_typography.apply_font_weight; Windows can misrender inferred VF faces.
 FONT_STACK = (
     FONT_FAMILY,
+    LEGACY_FONT_FAMILY,
     "Microsoft YaHei UI",
     "Microsoft YaHei",
     "PingFang SC",
     "Segoe UI",
 )
+# Interface controls and navigation share the bundled native Medium face.
+# Reading and controls have separate entry points but now share one default.
+UI_FONT_FAMILY = BUNDLED_FAMILY
+UI_FONT_STACK = tuple(dict.fromkeys((
+    BUNDLED_FAMILY, "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", *FONT_STACK,
+)))
+UI_FONT_STACK_CSS = ", ".join(f"'{name}'" for name in UI_FONT_STACK)
+NAVIGATION_FONT_STACK = UI_FONT_STACK
 CHAT_FONT_CHOICES = (
     FONT_FAMILY,
-    BUNDLED_FAMILY,
+    LEGACY_FONT_FAMILY,
     "Microsoft YaHei UI",
     "PingFang SC Medium",
     "PingFang SC",

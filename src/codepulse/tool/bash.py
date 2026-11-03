@@ -37,6 +37,7 @@ from ..shell_runtime import SHELL_NAMES, native_shell, shell_argv, validate_run_
 from ..git_safety import inspection_environment
 from ..permission.commands import command_kind
 from ..permission.sandbox import PathSandbox
+from ..python_runtime import command_environment
 
 OUTPUT_LIMIT = 60_000  # Characters across stdout/stderr; 30K per stream.
 # 外层护栏相对内层上限的余量（秒）。
@@ -93,6 +94,7 @@ class Bash(BaseTool):
         "默认 Windows 使用 cmd，其他系统使用 sh；可用 shell 参数选择 powershell、pwsh、cmd、sh 或 bash（须已安装）。"
         "PowerShell 脚本直接填写 command 并设置 shell=powershell，无需再嵌套 powershell -Command 或手动转义外层引号。"
         "每次调用是独立进程；用 env 对象传入临时环境变量，避免 set/export 的引号与跨调用问题。"
+        "裸 python 优先使用项目 .venv/venv，否则使用 Agent 的 Python；env 中显式 PATH 可覆盖。"
         "默认仅退出码 0 成功；查询工具以 1 表示无匹配时，可显式设置 expected_exit_codes=[0,1]，真实退出码仍返回。"
         "需要长期运行、本轮不该阻塞等待的命令（dev server、watch、长构建、日志跟随）设置 run_in_background=true："
         "命令立刻返回 terminal id，输出持续记录到「后台任务」，由用户在同一处查看或取消；"
@@ -194,6 +196,7 @@ class Bash(BaseTool):
             python_keys = {'PYTHONUTF8', 'PYTHONIOENCODING'}
             child_env = {key: value for key, value in child_env.items() if key.upper() not in python_keys}
         child_env.update({'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8'})
+        child_env = command_environment(work_dir, child_env)
         if args.get('env'):
             if os.name == 'nt':
                 overridden = {key.upper() for key in args['env']}

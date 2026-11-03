@@ -74,6 +74,7 @@ from .mcp.trust import remember_trust as remember_mcp_trust, server_fingerprint
 from .worktree_adapter import WorktreeAdapter, open_manager
 from .desktop_loop import TurnRunner
 from .desktop_model_selection import model_index, model_key
+from .provider_catalog import model_display_name
 from .sessions import delete_session, export_session, list_sessions, record_session_model, rename_session
 from .session.controller import SessionController, SessionHost
 from .session.projects import ProjectRegistry, ProjectView
@@ -244,7 +245,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._account_store = account_store
         load_user_fonts()
         configure_tooltips()
-        self.setFont(text_font(typography.UI_SIZE))
+        self.setFont(typography.control_font(typography.UI_SIZE))
         self.project = project.resolve()
         # 桌面端是本进程的客户端作用域：会话写进 `sessions/desktop/`，终端在同一个
         # 项目里的记录不会出现在侧栏「最近」里（反之亦然）。必须早于
@@ -668,7 +669,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         toolbar.addWidget(self.add_button)
         self.permission_menu = PermissionSelector()
         self.permission_menu.setProperty("composerFlat", True)
-        self.permission_menu.setFont(text_font(15))
+        self.permission_menu.setFont(typography.control_font(15))
         self.permission_menu.currentIndexChanged.connect(self._permission_changed)
         toolbar.addWidget(self.permission_menu)
         self.plan_badge = label("计划模式", "badge")
@@ -681,10 +682,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         from .desktop_model_picker import ModelReasoningSelector
         self.provider_menu = ModelReasoningSelector()
         self.provider_menu.setProperty("composerFlat", True)
-        self.provider_menu.setFont(text_font(15))
+        self.provider_menu.setFont(typography.control_font(15))
         for provider in self.providers:
             # 只显示模型名：provider 名（如 liwang）属于配置层标识，不该出现在选择模型里。
-            self.provider_menu.addItem(provider.model, provider.name)
+            self.provider_menu.add_provider(provider)
         self.provider_menu.currentIndexChanged.connect(self._provider_changed)
         self.provider_menu.activated.connect(self._provider_activated)
         toolbar.addWidget(self.provider_menu)
@@ -695,7 +696,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # model + real reasoning effort are exposed by the composer picker.
         self.capability_menu.setParent(self.composer)
         self.capability_menu.hide()
-        self.capability_menu.setFont(text_font(15))
+        self.capability_menu.setFont(typography.control_font(15))
         for title, mode, description, _prompt in CAPABILITY_MODES:
             self.capability_menu.addItem(title, mode, description)
         self.capability_menu.currentIndexChanged.connect(self._capability_changed)
@@ -1546,7 +1547,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             row.addWidget(name_label)
             remove = button("×", lambda _checked=False, key=path: self._remove_file(key), "attachmentRemove", 18)
             remove.setFixedHeight(18)
-            theme.style_widget(remove, "QPushButton { background: transparent; border: none; padding: 0; font-size: 14px; }")
+            # 移除附件：叉号本身是红色，和芯片上的文件名分开。
+            theme.style_widget(remove, "QPushButton { background: transparent; border: none; padding: 0;"
+                                       " font-size: 14px; color: @danger_ink; }")
             remove.setToolTip("移除 " + file_path.name)
             row.addWidget(remove)
             self.attachment_layout.insertWidget(self.attachment_layout.count()-1, chip)
@@ -1799,7 +1802,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             # skill 执行器和上下文窗口这些运行时对象留到本轮结束再对齐。
             self._sync_reasoning_picker()
             self._provider_sync_pending = True
-            self._set_status(f"已切换到 {getattr(self.providers[index], 'model', '')}，下一轮对话生效",
+            self._set_status(f"已切换到 {model_display_name(self.providers[index])}，下一轮对话生效",
                              timeout_ms=3200)
             return
         self._sync_provider_runtime()
@@ -2214,7 +2217,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         try:
             menu.clear()
             for provider in self.providers:
-                menu.addItem(provider.model, provider.name)
+                menu.add_provider(provider)
         finally:
             menu.blockSignals(False)
 
@@ -3732,11 +3735,13 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def _confirm(self, title, detail, accept_text="确认"):
         # 同一个紧凑骨架：标题一行、说明一段、动作条一行，宽度收到 408。
+        # 走到这里的都是不可逆动作（删会话 / 清记忆 / 回滚检查点）：确认键
+        # 走实心红（白字 + 深红描边），取消键补一圈边框，两个才读成一对。
         from .glass.form import FormDialog
         dialog = FormDialog(self, title, hint=detail, width=408)
         dialog.footer.addStretch(1)
-        dialog.add_footer("取消", dialog.reject, "ghost")
-        dialog.add_footer(accept_text, dialog.accept, "primary")
+        dialog.add_footer("取消", dialog.reject, "outline")
+        dialog.add_footer(accept_text, dialog.accept, "dangerSolid")
         return dialog.exec() == QDialog.DialogCode.Accepted
 
     # ── 用量与压缩 ────────────────────────────────────────────
@@ -4742,7 +4747,7 @@ def main(*, account_store=None):
     # 用户字体目录（~/.codepulse/fonts/）里的字要先注册再设 app 字体，
     # 否则 FONT_STACK 里的主字体还不存在、这一轮会回退到雅黑。
     load_user_fonts()
-    app.setFont(SilverDesktopApp._text_font(15))
+    app.setFont(typography.control_font(15))
 
     # 单实例守卫与账号目录选择都在 `desktop_launch.main()`：守卫先于窗口，
     # 目录选择先于 `desktop_glass` 的导入（信任库路径是导入期算出来的）。

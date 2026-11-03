@@ -77,9 +77,31 @@ def test_page_lists_every_provider_in_the_active_combo(qapp, tmp_path):
     page = build_page(tmp_path, [provider(), provider("other", "other-model")])
     assert page.active_combo.count() == 2
     # 下拉只写模型名：provider 名（如 liwang）不上界面。
-    assert page.active_combo.itemText(0) == "test-model"
-    assert page.active_combo.itemText(1) == "other-model"
+    assert page.active_combo.itemText(0) == "Test-Model"
+    assert page.active_combo.itemText(1) == "Other-Model"
     assert page.active_index() == 0
+
+
+def test_model_titles_are_consistent_without_changing_selected_ids(qapp, tmp_path):
+    from codepulse.desktop_model_picker import ModelReasoningSelector
+
+    entries = [provider('glm', 'glm5.2'), provider('mini', 'minimax2.5'),
+               provider('dated', 'deepseek-v4.1-flash-1017'),
+               provider('alias', 'qwen3-max', model_label='我的 qwen')]
+    page = build_page(tmp_path, entries)
+    selector = ModelReasoningSelector()
+    expected = ['GLM5.2', 'MiniMax2.5', 'DeepSeek-V4.1-Flash-1017', '我的 qwen']
+    for index, (entry, title) in enumerate(zip(entries, expected)):
+        selector.add_provider(entry)
+        assert selector.items[index][0] == title
+        assert page.active_combo.itemText(index) == title
+        assert page.image_combo.itemText(index) == title
+        assert page.active_combo.itemData(index) == entry.name
+        assert page.active_combo.itemData(index, Qt.ItemDataRole.ToolTipRole) == entry.model
+    page.active_combo.setCurrentIndex(2)
+    assert page.providers()[page.active_index()].model == 'deepseek-v4.1-flash-1017'
+    assert page.providers() == entries
+    selector.deleteLater()
 
 
 def test_active_index_follows_the_combo_without_pressing_use(qapp, tmp_path):

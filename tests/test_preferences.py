@@ -139,6 +139,16 @@ def test_legacy_default_font_migrates_without_resetting_other_preferences(tmp_pa
     assert load_preferences(path, provider_count=1) == preferences
 
 
+def test_previous_noto_default_migrates_to_unified_font_without_resetting_preferences():
+    from codepulse.font_catalog import FONT_FAMILY
+    from codepulse.preferences import preferences_from_mapping
+
+    loaded = preferences_from_mapping({'chat_font_family': 'Noto Sans SC', 'chat_font_size': 18,
+                                       'theme': 'dark'}, provider_count=1)
+    assert loaded.chat_font_family == FONT_FAMILY
+    assert loaded.chat_font_size == 18 and loaded.theme == 'dark'
+
+
 def test_custom_font_remains_selectable_after_upgrade(tmp_path):
     path = tmp_path / "settings.yaml"
     preferences = Preferences(chat_font_family="PingFang SC Medium")

@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
 import re
 from typing import Mapping
 from urllib.parse import urlsplit, urlunsplit
@@ -251,7 +252,7 @@ PROVIDERS: dict[str, ProviderPreset] = {
             "deepseek-flash": ModelPreset(
                 context_window=1_000_000,
                 capabilities=frozenset({CAP_JSON_MODE, CAP_THINKING, CAP_VISION}),
-                display_name="DeepSeek V4.1 Flash",
+                display_name="DeepSeek-V4.1-Flash",
                 reasoning=ReasoningPreset("high", ("low", "high", "max"), can_disable_thinking=True),
                 recommended=True,
                 order=10,
@@ -259,7 +260,7 @@ PROVIDERS: dict[str, ProviderPreset] = {
             "deepseek-v4-pro": ModelPreset(
                 context_window=1_000_000,
                 capabilities=frozenset({CAP_JSON_MODE, CAP_THINKING}),
-                display_name="DeepSeek V4 Pro",
+                display_name="DeepSeek-V4-Pro",
                 reasoning=ReasoningPreset("high", ("low", "high", "max"), can_disable_thinking=True),
                 order=20,
             ),
@@ -282,7 +283,7 @@ PROVIDERS: dict[str, ProviderPreset] = {
             # 2026-10-25 实测可正确读取本地截图；未列入的模型不再假设识图能力。
             "kimi-k2.7-code": ModelPreset(
                 capabilities=frozenset({CAP_VISION}),
-                display_name="Kimi K2.7 Code",
+                display_name="Kimi-K2.7-Code",
                 recommended=True,
             ),
         },
@@ -307,7 +308,7 @@ PROVIDERS: dict[str, ProviderPreset] = {
             # 声明 thinking：否则用户在设置里勾"开启思考"会被当成无效配置忽略。
             "qwen3.6-flash": ModelPreset(
                 capabilities=frozenset({CAP_VISION, CAP_THINKING}),
-                display_name="Qwen3.6 Flash",
+                display_name="Qwen3.6-Flash",
                 recommended=True,
             ),
         },
@@ -470,7 +471,7 @@ PROVIDERS: dict[str, ProviderPreset] = {
                 context_window=983_040,
                 max_output_tokens=65_536,
                 capabilities=frozenset({CAP_TOOL_USE, CAP_THINKING}),
-                display_name="Hunyuan 4 Preview",
+                display_name="Hunyuan-4-Preview",
                 reasoning=ReasoningPreset("high", ("high", "max"), can_disable_thinking=True),
                 recommended=True,
             ),
@@ -689,16 +690,21 @@ def resolve_model(provider: str, model: str) -> ModelPreset | None:
 _MODEL_BRANDS = {
     "deepseek": "DeepSeek", "glm": "GLM", "qwen": "Qwen", "gpt": "GPT",
     "claude": "Claude", "kimi": "Kimi", "llama": "Llama", "gemini": "Gemini",
-    "mistral": "Mistral", "hunyuan": "Hunyuan", "ernie": "Ernie", "doubao": "Doubao",
+    "mistral": "Mistral", "hunyuan": "Hunyuan", "ernie": "ERNIE", "doubao": "Doubao",
     "moonshot": "Moonshot", "minimax": "MiniMax", "internlm": "InternLM",
     "gemma": "Gemma", "phi": "Phi", "sonnet": "Sonnet", "opus": "Opus",
     "haiku": "Haiku", "vl": "VL", "llm": "LLM", "tts": "TTS", "asr": "ASR",
-    "api": "API", "id": "ID",
+    "api": "API", "id": "ID", "chatglm": "ChatGLM", "chatgpt": "ChatGPT",
+    "openai": "OpenAI", "codellama": "CodeLlama", "grok": "Grok",
+    "oss": "OSS", "moe": "MoE", "fp8": "FP8", "fp16": "FP16",
+    "bf16": "BF16", "int8": "INT8", "int4": "INT4",
+    "qwq": "QwQ", "qvq": "QVQ", "stepfun": "StepFun", "olmo": "OLMo", "dbrx": "DBRX",
 }
+_MODEL_BRAND_PREFIXES = tuple(sorted(_MODEL_BRANDS, key=len, reverse=True))
 
 
 def humanize_model_id(model: str) -> str:
-    """模型 ID → 给人看的显示名（`qwen3.8-max` → `Qwen3.8 Max`）。
+    """模型 ID → 显示名：规范大小写，保留原有分隔符。
 
     纯推断，只在用户没填显示名时兜底。规则刻意保守：宁可少改一个字母，
     也不要拼出一个厂商根本不这么写的名字——用户随时可以在表单里改。
@@ -708,24 +714,30 @@ def humanize_model_id(model: str) -> str:
         return ""
     # `openai/gpt-4o` 这类带命名空间的 ID 只保留模型段。
     text = text.rsplit("/", 1)[-1]
-    words = [word for word in re.split(r"[-_\s]+", text) if word]
-    parts: list[str] = []
-    for index, word in enumerate(words):
+
+    def format_word(match: re.Match[str]) -> str:
+        word = match.group()
         lowered = word.lower()
         if lowered in _MODEL_BRANDS:
-            parts.append(_MODEL_BRANDS[lowered])
-            continue
+            return _MODEL_BRANDS[lowered]
+        # 连写的品牌与版本也保留品牌内部大小写（GLM5 / MiniMax2.5）。
+        brand = next((key for key in _MODEL_BRAND_PREFIXES
+                      if lowered.startswith(key) and re.fullmatch(
+                          r"[vm]?\d[\w.]*", lowered[len(key):])), None)
+        if brand:
+            suffix = word[len(brand):]
+            return _MODEL_BRANDS[brand] + suffix[:1].upper() + suffix[1:]
+        if re.fullmatch(r"o\d+", lowered):
+            return lowered
+        if re.fullmatch(r"a\d+(?:\.\d+)?b", lowered):
+            return lowered.upper()
         if word[0].isdigit():
-            # 版本号紧跟品牌时用连字符（GLM-5.2 / GPT-4o），否则空格隔开
-            # （DeepSeek V4 Pro 0813）。
-            join = index == 1 or re.fullmatch(r"\d+[a-z]{1,2}", lowered) is not None
-            if join and parts:
-                parts[-1] = parts[-1] + "-" + word
-            else:
-                parts.append(word)
-            continue
-        parts.append(word[:1].upper() + word[1:])
-    return " ".join(parts)
+            if re.fullmatch(r"\d+(?:\.\d+)?b", lowered):
+                return lowered.upper()
+            return word
+        return word[:1].upper() + word[1:]
+
+    return re.sub(r"[^-_\s]+", format_word, text)
 
 
 def model_title(provider: str, model: str) -> str:
@@ -734,6 +746,35 @@ def model_title(provider: str, model: str) -> str:
     if preset is not None and preset.display_name:
         return preset.display_name
     return humanize_model_id(model)
+
+
+def model_selector_labels(provider: str, model: str, label: str = "") -> tuple[str, str]:
+    """Return a compact title and a version-aware menu title; never rewrite an API ID."""
+    raw = str(model or '').strip()
+    custom = str(label or '').strip()
+    if custom and custom != raw:
+        return custom, custom
+    match = re.fullmatch(r'(.+)([-_])(\d{4}|20\d{6})', raw)
+    if match:
+        base, separator, revision = match.groups()
+        try:
+            date(int(revision[:4]) if len(revision) == 8 else 2000,
+                 int(revision[-4:-2]), int(revision[-2:]))
+        except ValueError:
+            pass
+        else:
+            title = model_title(provider, base)
+            return title, f'{title}{separator}{revision}'
+    title = model_title(provider, raw)
+    return title, title
+
+
+def model_display_name(config, *, compact: bool = False) -> str:
+    """Shared UI title for a configured model; configuration identifiers stay untouched."""
+    labels = model_selector_labels(getattr(config, 'provider', ''),
+                                   getattr(config, 'model', ''),
+                                   getattr(config, 'model_label', ''))
+    return labels[0 if compact else 1]
 
 
 def protocol_default_capabilities(protocol: str) -> frozenset[str]:

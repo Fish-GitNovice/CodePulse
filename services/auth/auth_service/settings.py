@@ -98,7 +98,8 @@ X_FRAME_OPTIONS = "DENY"
 # Enable only for the bundled Caddy deployment, where app port is private.
 SECURE_PROXY_SSL_HEADER = (("HTTP_X_FORWARDED_PROTO", "https")
                            if os.environ.get("AUTH_TRUST_PROXY") == "1" else None)
-DATA_UPLOAD_MAX_MEMORY_SIZE = 720 * 1024
+# 需 ≥ profiles.MAX_PROFILE_BODY（4 MB），否则 512 头像的 base64 会在 Django 解析阶段被拒。
+DATA_UPLOAD_MAX_MEMORY_SIZE = 4 * 1024 * 1024
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 USE_TZ = True
 TIME_ZONE = "UTC"

@@ -16,6 +16,7 @@ from pathlib import Path
 
 from .command import AgentSummary, Command, Kind, Registry, TaskSummary, parse, register_builtins
 from .config import load_mcp_servers
+from .provider_catalog import model_display_name
 
 
 def new_desktop_registry() -> Registry:
@@ -86,7 +87,7 @@ class DesktopCommandUI:
         index = getattr(self.window, "provider_index", 0)
         if not providers or not 0 <= index < len(providers):
             return ""
-        return providers[index].model
+        return model_display_name(providers[index])
 
     def cwd(self) -> str:
         return str(self.window.project)

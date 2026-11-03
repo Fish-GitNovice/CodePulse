@@ -118,8 +118,8 @@ class ToolProgress:
         self.routine_success = False
         self.preview_failures = 0
         self._warning_due = False
-        self.failure_counts = {}
-        self.failure_actions = {}
+        self.failure_counts: dict[bytes, int] = {}
+        self.failure_actions: dict[bytes, set[bytes]] = {}
         self.repeated_failures = 0
 
     @property

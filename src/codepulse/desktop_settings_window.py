@@ -7,6 +7,15 @@ from shiboken6 import isValid
 from .desktop_settings_backdrop import present_backdrop
 from .glass.dialog import DIALOG_EDGE, GlassDialog, fit_dialog_to_screen, visible_dialog_area
 
+# 设置面板相对主窗的留白与尺寸上下限。留白是**常量**而不是比例：见
+# `FloatingSettingsWindow._fit_to_host` 里对「按比例永远显大」的说明。
+PANEL_GUTTER_X = 120
+PANEL_GUTTER_Y = 80
+PANEL_MIN_WIDTH = 680
+PANEL_MIN_HEIGHT = 480
+PANEL_MAX_WIDTH = 1040
+PANEL_MAX_HEIGHT = 760
+
 
 class SettingsTitleBar(QFrame):
     def __init__(self, dialog):
@@ -66,8 +75,8 @@ class FloatingSettingsWindow(GlassDialog):
         self.setObjectName("settingsPage")
         self.setWindowModality(Qt.WindowModality.NonModal)
         QShortcut(QKeySequence("Ctrl+,"), self, activated=self.close)
-        self.setMinimumSize(560, 360)
-        self.resize(1040, 760)
+        self.setMinimumSize(PANEL_MIN_WIDTH, PANEL_MIN_HEIGHT)
+        self.resize(PANEL_MAX_WIDTH, PANEL_MAX_HEIGHT)
         self._placed = False
         self._available_size = None
         self.backdrop = None
@@ -103,13 +112,18 @@ class FloatingSettingsWindow(GlassDialog):
         if area is None or area.size() == self._available_size:
             return
         self._available_size = area.size()
-        # Adapt the shell, keeping normal typography and comfortable controls.
-        # A smaller host retains breathing room instead of filling every pixel;
-        # larger hosts stop at the original, readable settings dimensions.
+        # 面板是浮在主窗上的「一扇窗」，四周必须露出能看见底下的空隙。
+        # 所以按**固定内缩**算，不按可用区域的比例：按比例（曾经是 .86/.88）
+        # 无论窗口多大都占掉八成以上，小窗里看起来就是「几乎铺满」，用户的
+        # 感受是「缩小了还是这么大」——比例缩放没有参照物，永远显大。
+        # 上下限：小到 680x480 仍放得下左侧分类条 + 一列表单（再小模型页的
+        # 卡片会被裁），大到 1040x760 就是原设计稿尺寸，不再跟着屏幕无限长。
         available = QSize(max(1, area.width() - 2 * DIALOG_EDGE),
                           max(1, area.height() - 2 * DIALOG_EDGE))
-        preferred = QSize(max(560, min(1040, round(area.width() * .86))),
-                          max(360, min(760, round(area.height() * .88))))
+        preferred = QSize(
+            max(PANEL_MIN_WIDTH, min(PANEL_MAX_WIDTH, area.width() - 2 * PANEL_GUTTER_X)),
+            max(PANEL_MIN_HEIGHT, min(PANEL_MAX_HEIGHT, area.height() - 2 * PANEL_GUTTER_Y)),
+        )
         self.resize(preferred.boundedTo(available))
         fit_dialog_to_screen(self)
 

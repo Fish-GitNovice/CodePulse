@@ -13,11 +13,9 @@ from PySide6.QtWidgets import QComboBox, QPushButton, QStyle, QStyleOptionButton
 
 from . import desktop_theme as theme
 from .desktop_typography import draw_text_centred, visual_centre_shift  # noqa: F401  (re-export)
-from .font_catalog import FONT_STACK
+from .font_catalog import UI_FONT_STACK, NAVIGATION_FONT_STACK
 
-# Noto Sans SC has native Regular/Medium/Bold faces. Keep the rounded face as
-# an explicit alternate rather than making every control inherit its shape.
-UI_STACK = FONT_STACK
+UI_STACK = UI_FONT_STACK
 DISPLAY_STACK = UI_STACK
 # 技术信息：时间、计数、快捷键、分类编号、设置页 eyebrow。
 MONO_STACK = (
@@ -34,6 +32,8 @@ UI_TRACKING = 0.1
 MONO_TRACKING = 0.5
 
 def _font(stack, size, weight, *, tracking=0.0, italic=False) -> QFont:
+    from .desktop_typography import load_bundled_fonts
+    load_bundled_fonts()
     font = QFont(stack[0])
     font.setFamilies(list(stack))
     from .desktop_typography import ui_px, remember_font
@@ -111,6 +111,13 @@ def display_font(size: float = 34, weight: int = 600, *, tracking: float = DISPL
 def ui_font(size: float = 15, weight: int = 500, *, tracking: float = UI_TRACKING) -> QFont:
     """界面主体字体（默认 Medium：正文/控件文字比常规重一档，可读性更好）。"""
     return _font(UI_STACK, size, weight, tracking=tracking)
+
+
+def navigation_font(size: float = 13, weight: int = 500) -> QFont:
+    """Compact sidebar type, independent of the conversation's body family."""
+    from .desktop_typography import load_bundled_fonts
+    load_bundled_fonts()
+    return _font(NAVIGATION_FONT_STACK, size, weight, tracking=0)
 
 
 def mono_font(size: float = 12, weight: int = 500, *, tracking: float = MONO_TRACKING) -> QFont:

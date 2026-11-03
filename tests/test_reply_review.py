@@ -4,7 +4,7 @@ import json
 import pytest
 
 from codepulse.agent import Agent
-from codepulse.agent.reply_review import apply_suffix, review_reply, TAIL_CHARS
+from codepulse.agent.reply_review import apply_suffix, needs_review, review_reply, review_visible_chars, TAIL_CHARS
 from codepulse.conversation import Conversation
 from codepulse.llm import Message, StreamEnd, TextDelta, TextComplete, ToolCallComplete
 from codepulse.llm.errors import NetworkError, RateLimitError
@@ -37,9 +37,9 @@ def reviewer(suffix):
     return Provider([[TextDelta(json.dumps({'suffix': suffix}, ensure_ascii=False)), StreamEnd()]])
 
 
-def collect(tmp_path, main, review, user='你都知道些什么'):
+def collect(tmp_path, main, review, user='你都知道些什么', *, system='stable policy'):
     conv = Conversation([Message('user', user)])
-    agent = Agent(main, new_default_registry(tmp_path), 'stable policy', reply_review_provider=review)
+    agent = Agent(main, new_default_registry(tmp_path), system, reply_review_provider=review)
 
     async def run():
         return [event async for event in agent.run(conv)]
@@ -201,9 +201,10 @@ def test_long_body_streams_while_final_tail_waits_for_review(tmp_path):
     [ValueError('synthetic failure')],
 ])
 def test_bad_review_keeps_original_and_is_not_reported_as_passed(tmp_path, script):
-    main = Provider([[TextDelta('原始回复。'), StreamEnd()]])
+    draft = '原始回复。有需要随时找我。'
+    main = Provider([[TextDelta(draft), StreamEnd()]])
     agent, conv, events = collect(tmp_path, main, Provider([script]))
-    assert conv.history[-1].content == ''.join(event.text for event in events) == '原始回复。'
+    assert conv.history[-1].content == ''.join(event.text for event in events) == draft
     assert agent.reply_review_status in {'invalid', 'unavailable'}
     assert any(event.notice_kind == 'reply_review' for event in events)
     assert not (tmp_path/'never.txt').exists()
@@ -243,16 +244,20 @@ def test_json_contract_skips_prose_review(tmp_path):
     assert not any(event.err for event in events)
 
 
-def test_tool_rounds_keep_policy_and_only_final_answer_is_reviewed(tmp_path):
+def test_tool_rounds_keep_stable_policy_and_refresh_reminder_periodically(tmp_path):
+    from codepulse.prompt import build_system_prompt
     (tmp_path/'a.txt').write_text('synthetic', encoding='utf-8')
     main = Provider([
         [TextDelta('读取资料。'), ToolCallComplete('r1', 'read', {'path': 'a.txt'}), StreamEnd(stop_reason='tool_calls')],
         [TextDelta('文件内容为 synthetic。直接说你还想做什么。'), StreamEnd()],
     ])
     review = reviewer('直接说你还想做什么。')
-    _, conv, events = collect(tmp_path, main, review, '读取 a.txt')
+    _, conv, events = collect(tmp_path, main, review, '读取 a.txt', system=build_system_prompt())
     assert len(main.requests) == 2 and len(review.requests) == 1
-    assert all('【当前回复要求】' in request.reminder for request in main.requests)
+    assert '【当前回复要求】' in main.requests[0].reminder
+    # The full rule stays in the stable prompt; the runtime refresh is periodic.
+    assert '【当前回复要求】' not in main.requests[1].reminder
+    assert all('【沟通方式】' in request.system.stable for request in main.requests)
     assert all('【当前回复要求】' not in message.content for message in conv.history)
     assert conv.history[-1].content == '文件内容为 synthetic。'
     assert ''.join(event.text for event in events) == '读取资料。文件内容为 synthetic。'
@@ -268,7 +273,7 @@ def test_interrupted_stream_keeps_partial_text_consistent_with_history(tmp_path)
 
 
 def test_review_cannot_retract_already_streamed_body(tmp_path):
-    draft = '正文。'*400 + '尾话。'
+    draft = '正文。'*400 + '有需要随时找我。'
     main = Provider([[TextDelta(draft), StreamEnd()]])
     review = reviewer(draft[3:])
     agent, conv, events = collect(tmp_path, main, review)
@@ -285,8 +290,8 @@ def test_forced_reasoning_budget_is_not_replaced_with_tiny_chat_budget():
 
 
 def test_review_usage_is_accounted_separately_from_main_anchor(tmp_path):
-    main = Provider([[TextDelta('说明。尾话。'), StreamEnd(input_tokens=20, output_tokens=10, usage_available=True)]])
-    review = Provider([[TextDelta('{"suffix":"尾话。"}'),
+    main = Provider([[TextDelta('说明。有需要随时找我。'), StreamEnd(input_tokens=20, output_tokens=10, usage_available=True)]])
+    review = Provider([[TextDelta('{"suffix":"有需要随时找我。"}'),
                         StreamEnd(input_tokens=40, output_tokens=5, usage_available=True)]])
     _, conv, events = collect(tmp_path, main, review)
     assert sum(event.input_tokens for event in events) == 60
@@ -295,9 +300,9 @@ def test_review_usage_is_accounted_separately_from_main_anchor(tmp_path):
 
 
 def test_transient_review_failure_can_retry_once_without_replaying_task(tmp_path):
-    main = Provider([[TextDelta('回答。尾话。'), StreamEnd()]])
+    main = Provider([[TextDelta('回答。有需要随时找我。'), StreamEnd()]])
     review = Provider([[TextDelta('partial'), NetworkError('synthetic')],
-                       [TextDelta('{"suffix":"尾话。"}'), StreamEnd()]])
+                       [TextDelta('{"suffix":"有需要随时找我。"}'), StreamEnd()]])
     agent, conv, events = collect(tmp_path, main, review)
     assert len(main.requests) == 1 and len(review.requests) == 2
     assert agent.reply_review_status == 'trimmed'
@@ -314,3 +319,70 @@ def test_review_retries_are_bounded():
     provider = Provider([[NetworkError('synthetic')], [NetworkError('synthetic')]])
     result = asyncio.run(review_reply(provider, [Message('user', '你好')], '你好。'))
     assert len(provider.requests) == 2 and result.status == 'unavailable'
+
+
+@pytest.mark.parametrize('draft', [
+    '答案是 42。', '总额：18450 元', 'The total is 42.',
+    '```python\nprint("有需要随时找我。")\n```',
+    '译文：“Let me know if you need anything.”',
+    '> 有需要随时找我。', '代码：`有需要随时找我。`',
+])
+def test_clean_or_protected_answers_skip_model_review(tmp_path, draft):
+    main = Provider([[TextDelta(draft), StreamEnd()]])
+    review = Provider([])
+    agent, conv, events = collect(tmp_path, main, review)
+    assert not review.requests and agent.reply_review_status == 'not_needed'
+    assert ''.join(event.text for event in events) == conv.history[-1].content == draft
+
+
+@pytest.mark.parametrize('tail', ['有需要随时找我。', '你想做什么，直接说就行。',
+                                 '如果还有其他需要，我可以继续帮你。', 'Feel free to ask me anything.'])
+def test_screening_only_requests_review_and_never_deletes(tail):
+    draft = '答案是 42。' + tail
+    assert needs_review(draft)
+    assert review_visible_chars(draft) == len('答案是 42。')
+
+
+def test_clean_sentences_stream_before_response_finishes(tmp_path):
+    review = Provider([])
+
+    class Streaming(Provider):
+        async def stream(self, request):
+            self.requests.append(request)
+            yield TextDelta('答案是 42。')
+            assert seen == ['答案是 42。']
+            yield StreamEnd()
+
+    main = Streaming([])
+    seen = []
+    agent = Agent(main, new_default_registry(tmp_path), 'policy', reply_review_provider=review)
+
+    async def run():
+        async for event in agent.run(Conversation([Message('user', '计算结果')])):
+            if event.text:
+                seen.append(event.text)
+
+    asyncio.run(run())
+    assert not review.requests and agent.reply_review_status == 'not_needed'
+
+
+def test_fragmented_invitation_stays_hidden_until_review(tmp_path):
+    main = Provider([[TextDelta('答案是 42。'), TextDelta('有需'), TextDelta('要随时找我。'), StreamEnd()]])
+    agent, conv, events = collect(tmp_path, main, reviewer('有需要随时找我。'))
+    assert agent.reply_review_status == 'trimmed'
+    assert ''.join(event.text for event in events) == conv.history[-1].content == '答案是 42。'
+
+
+def test_incomplete_clean_sentence_is_not_flushed_before_invitation_arrives():
+    prefix = '答案是 42，'
+    assert review_visible_chars(prefix) == 0
+    assert review_visible_chars(prefix + '有需要随时找我。') == 0
+
+
+def test_over_limit_draft_streams_fully_and_skips_review(tmp_path):
+    draft = '正文' * 6100 + '有需要随时找我。'
+    main, review = Provider([[TextDelta(draft), StreamEnd()]]), Provider([])
+    agent, conv, events = collect(tmp_path, main, review)
+    assert review_visible_chars(draft) == len(draft)
+    assert not review.requests and agent.reply_review_status == 'skipped'
+    assert ''.join(event.text for event in events) == conv.history[-1].content == draft

@@ -199,7 +199,8 @@ def test_address_only_ui_preserves_saved_profile_and_custom_defaults(qapp, windo
     if media == "video":
         settings["parameters"].update(duration_seconds=8, audio="on")
     card.set_configuration({"backend": "comfyui", "comfyui": settings})
-    assert card.findChildren(QLineEdit) == [card.server]
+    # 抽屉里的输入框只有：服务地址 + 访问认证（用户名/密码）。
+    assert card.findChildren(QLineEdit) == [card.server, card.auth_user, card.auth_password]
     # 图片卡片里带着「图片生成使用」的模型下拉；除它之外只有方式下拉。
     assert set(card.findChildren(QComboBox)) == ({card.backend, page.image_combo}
                                                  if media == "image" else {card.backend})

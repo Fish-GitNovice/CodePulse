@@ -23,6 +23,8 @@ THEME_CHOICES = (
     ("深色", DARK),
 )
 DEFAULT_THEME = LIGHT
+# Shared project/session row rhythm; font-size preferences scale it once.
+SIDEBAR_ROW_HEIGHT = 32
 # Navigation, lists and text selections share neutral surfaces. Checked
 # indicators have their own neutral fill so white ticks remain legible.
 _LIGHT_SELECTION = '#ebebeb'
@@ -52,6 +54,7 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            # 压在 #f2f2f2 的侧栏上刚好一层。#ebebeb 比旧值 #e3e3e3 淡一档——
            # 参考图里选中胶囊只比侧栏深 7 个灰阶，旧值压出来像一块实心灰砖。
            'session_selected': '#ebebeb',
+           'session_title': '#303030',
            'session_meta': '#757575',
            'sidebar_border': '#dde3e7',
            'canvas': '#ffffff',
@@ -149,7 +152,8 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
           'account_avatar_ink': '#ffffff',
           'sidebar_selected': _DARK_SELECTION,
           'session_selected': _DARK_SELECTION,
-          'session_meta': '#8b8b8e',
+          'session_title': '#dedede',
+          'session_meta': '#929292',
           'sidebar_border': '#232325',
           'canvas': '#141414',
           'canvas_veil': '#141414',

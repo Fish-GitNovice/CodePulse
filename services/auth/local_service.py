@@ -239,8 +239,9 @@ def worker(root):
     from auth_service.wsgi import application
     from waitress import serve
 
+    # max_request_body_size 需 ≥ profiles.MAX_PROFILE_BODY（4 MB），否则 512 头像会在服务层被拒。
     serve(application, listen=f"127.0.0.1:{config['app_port']}", threads=8, ident="CodePulseAuth",
-          max_request_body_size=720 * 1024, max_request_header_size=32768, channel_timeout=30)
+          max_request_body_size=4 * 1024 * 1024, max_request_header_size=32768, channel_timeout=30)
 
 
 def supervise(root):

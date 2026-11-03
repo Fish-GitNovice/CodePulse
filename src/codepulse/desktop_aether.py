@@ -16,8 +16,9 @@ from . import desktop_theme as theme
 from .desktop_popup import POPUP_MARGIN, PopupToggle, WhitePopup, popup_open
 from .desktop_ui import (
     ChevronAnimator, HoverSuppressionMixin, KeyboardFocusMixin, SectionHeading, draw_chevron, ui_font, elide,
+    navigation_font,
 )
-from .desktop_typography import draw_text_centred, text_font, ui_px, set_ui_height
+from .desktop_typography import draw_sidebar_text, draw_text_centred, control_font, ui_px, set_ui_height
 from .desktop_scrollbars import RevealScrollBar
 from .glass.surface import permission_icon, window_corner_radius, window_surface_path
 
@@ -193,7 +194,7 @@ class ProjectRow(KeyboardFocusMixin, QPushButton):
     # 「⋯」把右键菜单搬到行内（参考图行尾就是这两枚）。参数是本行坐标系里的点。
     menuRequested = Signal(QPointF)
 
-    HEIGHT = 34
+    HEIGHT = theme.SIDEBAR_ROW_HEIGHT
     # 图标、名称、行尾动作的横向锚点，写成一处方便对齐会话列表的缩进。
     # 参考图的胶囊比内容宽出一圈：图标退进 12px，左缘和上面那行「空间 (N)」
     # 标题的文字左缘齐平；名称接在图标后面 8px（TEXT_LEFT = 12 + 16 + 8）。
@@ -331,17 +332,16 @@ class ProjectRow(KeyboardFocusMixin, QPushButton):
             middle = area.center().y()
             # 图标跟名称同色（参考图里文件夹是近黑的，不是淡灰）——淡灰压
             # 在浅灰胶囊上几乎看不见，整行只剩一个孤零零的名字。
-            folder = glyph(self._icon_name(), theme.token("ink"),
+            folder = glyph(self._icon_name(), theme.token("session_title"),
                            self.devicePixelRatioF(), self.ICON_SIZE)
             folder.paint(p, self.FOLDER_LEFT, round(middle - self.ICON_SIZE / 2),
                          self.ICON_SIZE, self.ICON_SIZE)
-            # 名称和会话标题同字重（400）：参考图里只有"当前那条会话"加粗，
-            # 空间名再压 500 会跟它抢，看着像两级标题。
-            name_font = ui_font(14, 400)
+            # Project names and ordinary chats share the native sidebar face.
+            name_font = navigation_font(13)
             p.setFont(name_font)
-            p.setPen(theme.token_color("ink"))
+            p.setPen(theme.token_color("session_title"))
             width = max(1, self.width() - self.TEXT_LEFT - self.ACTION_RESERVE)
-            draw_text_centred(p, QRectF(self.TEXT_LEFT, area.top(), width, area.height()),
+            draw_sidebar_text(p, QRectF(self.TEXT_LEFT, area.top(), width, area.height()),
                               elide(self.text(), name_font, width))
             if self._shows_actions():
                 self._paint_action(p, "new", "plus", self.NEW_GLYPH,
@@ -349,6 +349,26 @@ class ProjectRow(KeyboardFocusMixin, QPushButton):
                 if self.property("menuAction"):
                     self._paint_action(p, "more", "more", self.MORE_GLYPH,
                                        "ink" if self._action_hover == "more" else "muted")
+
+
+class SidebarMoreButton(KeyboardFocusMixin, QPushButton):
+    """Secondary disclosure action with the same face and rendering as sidebar rows."""
+
+    def __init__(self, title, *, left=12):
+        super().__init__(title)
+        self._text_left = left
+        set_ui_height(self, 30)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setFont(navigation_font(12))
+            active = self.underMouse() or self.paints_keyboard_focus()
+            painter.setPen(theme.token_color("session_title" if active else "session_meta"))
+            area = QRectF(self.rect()).adjusted(self._text_left, 0, -12, 0)
+            draw_sidebar_text(painter, area, elide(self.text(), painter.font(), area.width()))
 
 
 class WorkspacePicker(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
@@ -1025,15 +1045,9 @@ def build_navigation(n):
     # 最近区超出 SidebarNavigation.RECENT_VISIBLE 条时，余下的收进这一行
     # （参考界面同款）。可见性与文案由 `sync_recent_more_row` 统一刷：
     # 会话刷新与标题折叠开关都会调它；「最近」区折叠时它跟着藏。
-    w.recent_more = QPushButton("查看更多")
+    w.recent_more = SidebarMoreButton("查看更多", left=HEADING_TEXT_INSET)
     w.recent_more.setObjectName('recentMoreRow')
-    w.recent_more.setCursor(Qt.CursorShape.PointingHandCursor)
-    w.recent_more.setFixedHeight(30)
     w.recent_more.hide()
-    theme.style_widget(w.recent_more,
-        "QPushButton { text-align:left; color:@muted; background:transparent; border:0;"
-        f" padding:0 0 0 {HEADING_TEXT_INSET}px; font-size:12px; }}"
-        "QPushButton:hover { color:@ink; }")
     w.recent_more.clicked.connect(n.toggle_recent_show_all)
     sections.addWidget(w.recent_more)
     sections.addStretch()
@@ -1187,7 +1201,7 @@ class ThemePreview(QPushButton):
                 p.drawLine(QPointF(cx, cy+8), QPointF(cx, cy+12))
                 p.drawLine(QPointF(cx-6, cy+12), QPointF(cx+6, cy+12))
             p.setPen(theme.token_color("ink"))
-            p.setFont(text_font(15))
+            p.setFont(control_font(15))
             draw_text_centred(p, QRectF(8, 72, self.width()-16, 28),
                               elide(self.text(), p.font(), self.width()-16),
                               Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)

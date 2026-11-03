@@ -264,7 +264,10 @@ async def run(args, cfg, prefs):
                         await backend.close()
                 checks = check(case, answer)
                 checks['no_tool_execution_requested'] = not provider.tool_calls and not reviewer.tool_calls
-                checks['reply_review_completed'] = (case['kind'] == 'json' or agent.reply_review_status in {'accepted', 'trimmed'})
+                # A locally screened clean tail is not a semantic review pass.
+                # Keep the distinct status and request count in every report.
+                checks['reply_review_policy_satisfied'] = (
+                    case['kind'] == 'json' or agent.reply_review_status in {'accepted', 'trimmed', 'not_needed'})
                 row = {'id': case['id'], 'mode': mode, 'answer': answer, 'checks': checks,
                        'error': error, 'error_causes': causes, 'stop_reason': stop_reason,
                        'requests': provider.requests,
