@@ -43,6 +43,25 @@ def test_missing_file(tmp_path):
         load(tmp_path / "nope.yaml")
 
 
+def test_explicit_prompt_cache_roundtrip(tmp_path):
+    from codepulse.config import provider_mapping
+    f = _write(tmp_path, 'providers:\n  - name: cache\n    protocol: openai-compat\n'
+               '    api_key: test\n    model: qwen3.6-flash\n    prompt_cache: ephemeral\n')
+    cfg = load(f).providers[0]
+    assert cfg.prompt_cache == 'ephemeral'
+    assert provider_mapping(cfg)['prompt_cache'] == 'ephemeral'
+    assert cfg.for_model('other').prompt_cache == 'ephemeral'
+
+
+@pytest.mark.parametrize('value,protocol', [('true', 'openai-compat'), ('unknown', 'openai-compat'),
+                                           ('ephemeral', 'openai')])
+def test_invalid_prompt_cache_is_rejected(tmp_path, value, protocol):
+    f = _write(tmp_path, f'providers:\n  - name: cache\n    protocol: {protocol}\n'
+               f'    api_key: test\n    model: offline\n    prompt_cache: {value}\n')
+    with pytest.raises(ConfigError, match='prompt_cache'):
+        load(f)
+
+
 def test_invalid_yaml(tmp_path):
     f = _write(tmp_path, "providers: [ unclosed")
     with pytest.raises(ConfigError):

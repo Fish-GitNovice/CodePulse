@@ -23,6 +23,9 @@ def _settings_palette(t, *, card="sheet"):
              "disabled":"faint", "mono":"muted", "danger":"danger", "danger_bg":"danger_soft",
              "line":"line", "line_strong":"line_strong", "live":"live",
              "danger_ink":"danger_ink", "wash":"wash",
+             # 按钮的细描边走冷调的 border_strong：比 line_strong 轻半档，
+             # 和紧凑弹窗里「取消」那枚带框按钮是同一种灰。
+             "border_strong":"border_strong",
              "card":card}
     return {role:t[token] for role, token in roles.items()}
 
@@ -45,11 +48,11 @@ ACCENT = LIGHT_PALETTE["accent"]
 def stylesheet(p):
     sheet = """
     QWidget { background: transparent; color: @text;
-        font-family: __FONT_STACK_CSS__; font-size:14px; font-weight:400; }
+        font-family: __UI_FONT_STACK_CSS__; font-size:14px; font-weight:500; }
     QWidget#settingsPage, QWidget#settingsScrollCanvas { background: transparent; }
     QWidget[settingsTypography="true"] {
-        font-family: __FONT_STACK_CSS__;
-        font-size: 14px; font-weight: 400;
+        font-family: __UI_FONT_STACK_CSS__;
+        font-size: 14px; font-weight: 500;
     }
     /* 浮窗由 GlassDialog 统一绘制圆角底色和细边框，内部页面沿用原布局。
        标题栏与左侧分类条是「黑框」：两者都填 @nav（深色档 = canvas #141414），
@@ -81,12 +84,12 @@ def stylesheet(p):
     QWidget#providerCardDot { background:@live; border-radius:5px; }
     QLabel#providerCardModels { color:@muted; font-size:12px; }
     QPushButton#providerEdit {
-        background:@panel; border:1px solid @line_strong; border-radius:9px;
+        background:@panel; border:1px solid @border_strong; border-radius:9px;
         color:@text; padding:0 14px; font-size:14px;
     }
     QPushButton#providerEdit:hover { background:@hover; border-color:@faint; }
     QPushButton#providerDelete {
-        background:@panel; border:1px solid @line_strong; border-radius:8px;
+        background:@panel; border:1px solid @border_strong; border-radius:8px;
         color:@danger_ink; padding:0 8px; font-size:14px;
     }
     QPushButton#providerDelete:hover { background:@danger_bg; }
@@ -95,7 +98,7 @@ def stylesheet(p):
        虚线边框 Qt 会把四个圆角单独画成实线弧、和直边的虚线相位接不上，两端
        会各留一道缺口。线色与卡片边框一致（@line_strong）。 */
     QPushButton#providerAddRow {
-        background:transparent; border:1px solid @line_strong; border-radius:14px;
+        background:transparent; border:1px solid @border_strong; border-radius:14px;
         color:@text; padding:0 12px; font-size:16px;
     }
     QPushButton#providerAddRow:hover { background:@hover; border-color:@faint; }
@@ -107,7 +110,7 @@ def stylesheet(p):
     QFrame#providerDivider { background:@line; border:none; }
     QLabel#providerModeHint { color:@muted; font-size:13px; }
     QPushButton#providerSectionToggle {
-        background:@panel; border:1px solid @line_strong; border-radius:8px; color:@sub; padding:4px 10px;
+        background:@panel; border:1px solid @border_strong; border-radius:8px; color:@sub; padding:4px 10px;
         font-size:13px; text-align:left;
     }
     QPushButton#providerSectionToggle:hover { color:@text; }
@@ -115,7 +118,7 @@ def stylesheet(p):
        下面那条 `QFrame#providerEditor QLineEdit` 之后：两条选择器权重相同，
        后写的赢。 */
     /* 文字按钮（「获取可用模型」）：比说明文字深一档，否则读起来像禁用态。 */
-    QPushButton#providerLink { background:@panel; border:1px solid @line_strong; border-radius:8px; color:@sub; padding:4px 10px; font-size:14px; }
+    QPushButton#providerLink { background:@panel; border:1px solid @border_strong; border-radius:8px; color:@sub; padding:4px 10px; font-size:14px; }
     QPushButton#providerLink:hover { color:@text; }
     QPushButton#providerLink:disabled { color:@faint; }
     /* Token 档位按钮走紧凑尺寸：四个档位并排时别把整列撑到 640 以上。 */
@@ -130,7 +133,7 @@ def stylesheet(p):
     QLabel#settingsSectionLabel { color:@ink; font-size:15px; font-weight:500; }
     QWidget#providerModeTabs { background:@selected; border-radius:10px; }
     QPushButton#providerMode {
-        background:@panel; border:1px solid @line_strong; border-radius:8px;
+        background:@panel; border:1px solid @border_strong; border-radius:8px;
         color:@muted; padding:5px 16px; font-size:13px;
     }
     QPushButton#providerMode:checked { background:@panel; border-color:@line; color:@text; }
@@ -178,9 +181,12 @@ def stylesheet(p):
     QFrame#providerModelRow QLineEdit:hover:!focus { border-color:@line_strong; }
     QFrame#providerModelRow QLineEdit:focus { border-color:@focus; }
     QPushButton#providerModelMore, QPushButton#providerModelRemove {
-        background:@panel; border:1px solid @line_strong; border-radius:6px; padding:0;
+        background:@panel; border:1px solid @border_strong; border-radius:6px; padding:0;
     }
-    QPushButton#providerModelMore:hover, QPushButton#providerModelRemove:hover { background:@hover; }
+    QPushButton#providerModelMore:hover { background:@hover; }
+    /* 垃圾桶=移除模型：图标本身是红描边，悬停底色也跟着转红，和旁边那个
+       「更多」按钮的灰底分开——同一行里只有这一个动作是不可逆的。 */
+    QPushButton#providerModelRemove:hover { background:@danger_bg; border-color:@danger; }
     /* 展开区：上下文窗口 / 输出上限两行 + 内置能力说明。输入框沿用
        `QFrame#providerModelRow QLineEdit`，这里只压一下档位按钮的尺寸，
        四个档位并排才不会把模型行撑破。 */
@@ -207,7 +213,7 @@ def stylesheet(p):
         background:@checked; border-color:@checked; image:url(__CHECK__);
     }
     QPushButton#providerAction, QPushButton#providerRevealKey {
-        background:@panel; color:@text; border:1px solid @line_strong;
+        background:@panel; color:@text; border:1px solid @border_strong;
         border-radius:10px; padding:8px 14px; font-size:13px;
     }
     QPushButton#providerAction:hover, QPushButton#providerRevealKey:hover { background:@hover; }
@@ -222,7 +228,7 @@ def stylesheet(p):
     QPushButton#providerPrimary:disabled { background:@disabled; border-color:@disabled; color:@shell; }
     QPushButton#providerAction:disabled { color:@disabled; }
     QPushButton#providerDisclosure {
-        background:@panel; border:1px solid @line_strong; border-radius:8px; color:@muted; padding:5px 10px; text-align:left;
+        background:@panel; border:1px solid @border_strong; border-radius:8px; color:@muted; padding:5px 10px; text-align:left;
     }
     QPushButton#providerDisclosure:hover { color:@text; }
     QLabel#providerCatalogState { color:@muted; font-size:13px; }
@@ -376,13 +382,13 @@ def stylesheet(p):
     QLabel#mediaEngineLatency { color:@muted; font-size:12px; }
     /* 卡片操作沿用提供商「编辑」的细描边按钮。 */
     QPushButton#mediaEnginePing {
-        background:@panel; border:1px solid @line_strong; border-radius:8px;
+        background:@panel; border:1px solid @border_strong; border-radius:8px;
         color:@muted; padding:0 10px; font-size:13px;
     }
     QPushButton#mediaEnginePing:hover { background:@hover; color:@text; }
     QPushButton#mediaEnginePing:disabled { color:@disabled; }
     QPushButton#mediaEngineToggle {
-        background:@panel; border:1px solid @line_strong; border-radius:9px;
+        background:@panel; border:1px solid @border_strong; border-radius:9px;
         color:@text; padding:0 26px 0 14px; font-size:13px;
     }
     QPushButton#mediaEngineToggle:hover { background:@hover; border-color:@faint; }
@@ -411,11 +417,11 @@ def stylesheet(p):
     QCheckBox#mediaEngineSync { color:@sub; font-size:13px; spacing:7px; }
     """
     from pathlib import Path
-    from .font_catalog import FONT_STACK_CSS
+    from .font_catalog import UI_FONT_STACK_CSS
     assets = Path(__file__).parent / "assets"
     sheet = sheet.replace("__ARROW_DOWN__", (assets / "scroll-down.svg").as_posix())
     sheet = sheet.replace("__ARROW_UP__", (assets / "scroll-up.svg").as_posix())
-    sheet = sheet.replace("__FONT_STACK_CSS__", FONT_STACK_CSS)
+    sheet = sheet.replace("__UI_FONT_STACK_CSS__", UI_FONT_STACK_CSS)
     sheet = sheet.replace('__CHECK__', (assets / 'field-check.svg').as_posix())
     for key in sorted(p, key=len, reverse=True):
         sheet = sheet.replace("@" + key, p[key])
@@ -551,19 +557,24 @@ def finish_surface(root: QWidget, *, sheet=False):
         if widget.property("settingsFontSample"):
             widget.setProperty("settingsTypography", False)
             continue
-        widget.setProperty("settingsTypography", True)
         previous = widget.font()
-        # 设置页统一用一套正文字族；字重只分三档——正文 400、字段/卡片标题
-        # 500（`settingsWeight` 声明）、页面标题 700。
-        from .font_catalog import FONT_STACK
-        font = QFont(FONT_STACK[0])
-        font.setFamilies(list(FONT_STACK))
+        # Technical editors keep their explicit monospace family.
+        if previous.fixedPitch():
+            widget.setProperty("settingsTypography", False)
+            continue
+        widget.setProperty("settingsTypography", True)
+        # Controls use native Medium; headings use the bundled Bold face.
+        from .font_catalog import UI_FONT_STACK
+        from .desktop_typography import load_bundled_fonts
+        load_bundled_fonts()
+        font = QFont(UI_FONT_STACK[0])
+        font.setFamilies(list(UI_FONT_STACK))
         from .desktop_typography import apply_font_weight
         declared = widget.property('settingsWeight')
         if declared:
             weight = int(declared)
         else:
-            weight = 700 if widget.property('settingsPageHeading') else 400
+            weight = 700 if widget.property('settingsPageHeading') else 500
         apply_font_weight(font, weight)
         if previous.pixelSize() > 0:
             font.setPixelSize(previous.pixelSize())

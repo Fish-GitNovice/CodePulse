@@ -20,7 +20,7 @@ from . import desktop_theme as theme
 from .config import ConfigError, ProviderConfig, config_version, provider_mapping
 from .desktop_ui import AnimatedComboBox
 from .llm.probe import probe_provider
-from .provider_catalog import infer_provider_key, resolve_provider
+from .provider_catalog import infer_provider_key, model_display_name, resolve_provider
 
 # 能力名 → 界面上的人话。顺序即展示顺序。
 CAPABILITY_LABELS: tuple[tuple[str, str], ...] = (
@@ -471,7 +471,8 @@ class ModelsPage:
         dot.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         dot.setToolTip("已配置")
         outer.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
-        models = [self._draft[i].model for i in indices]
+        models = [f'{model_display_name(self._draft[i])}\n模型 ID：{self._draft[i].model}'
+                  for i in indices]
         if len(models) > 1:
             count = QLabel(f"{len(models)} 个模型")
             count.setObjectName("providerCardCount")
@@ -504,7 +505,7 @@ class ModelsPage:
 
     def _model_summary(self, indices, active: int) -> str:
         """这条连接下的模型清单（tooltip / 无障碍文本用）。"""
-        models = [self._draft[i].model for i in indices]
+        models = [model_display_name(self._draft[i]) for i in indices]
         return '、'.join(models) + (' · 当前使用' if active in indices else '')
 
     # ── 交互 ──────────────────────────────────────────────
@@ -518,7 +519,8 @@ class ModelsPage:
         try:
             combo.clear()
             for provider in self._draft:
-                combo.addItem(provider.model, provider.name)
+                combo.addItem(model_display_name(provider), provider.name)
+                combo.setItemData(combo.count() - 1, provider.model, Qt.ItemDataRole.ToolTipRole)
             if combo.count():
                 found = combo.findData(selected_name) if selected_name else -1
                 combo.setCurrentIndex(found if found >= 0 else min(max(previous, 0), combo.count() - 1))
@@ -533,7 +535,9 @@ class ModelsPage:
         try:
             self.image_combo.clear()
             for cfg in self._draft:
-                self.image_combo.addItem(cfg.model, cfg.name)
+                self.image_combo.addItem(model_display_name(cfg), cfg.name)
+                self.image_combo.setItemData(self.image_combo.count() - 1, cfg.model,
+                                            Qt.ItemDataRole.ToolTipRole)
             selected = self.image_combo.findData(self.image_provider())
             self.image_combo.setCurrentIndex(max(0, selected))
             # 只有一个模型时没有可选项，整行不露脸（卡片按这个状态决定要不要挂出来）。
@@ -598,11 +602,15 @@ class ModelsPage:
         video = deepcopy(self._video_original) if isinstance(self._video_original, dict) else {}
         if not video.get("base_url"):
             video["base_url"] = self.comfyui_settings.server.text()
+            for key, value in self.comfyui_settings.saved_auth().items():
+                video.setdefault(key, value)
         self.video_defaults = video
         self.video_settings = ComfyUISettings({"backend": "comfyui", "comfyui": video},
                                               self._save_video_backend, section, media="video")
         section.add_card(self.video_settings)
         self.comfyui_settings.server.textChanged.connect(self._share_comfy_address)
+        self.comfyui_settings.auth_user.textChanged.connect(self._share_comfy_auth)
+        self.comfyui_settings.auth_password.textChanged.connect(self._share_comfy_auth)
         self._sync_shared_address()
 
     def _reload_video_settings(self):
@@ -617,6 +625,8 @@ class ModelsPage:
         video = deepcopy(self._video_original) if isinstance(self._video_original, dict) else {}
         if not video.get("base_url"):
             video["base_url"] = self.comfyui_settings.server.text()
+            for key, value in self.comfyui_settings.saved_auth().items():
+                video.setdefault(key, value)
         self.video_defaults = video
         self.video_settings.set_configuration({"backend": "comfyui", "comfyui": video})
         self._sync_shared_address()
@@ -639,10 +649,12 @@ class ModelsPage:
         self.video_settings.set_inherited(shared)
         if shared:
             self.video_settings.server.setText(self.comfyui_settings.server.text())
+            self.video_settings.set_auth_text(*self.comfyui_settings.auth_text())
 
     def _toggle_shared_address(self, checked):
         if checked:
             self.video_settings.server.setText(self.comfyui_settings.server.text())
+            self.video_settings.set_auth_text(*self.comfyui_settings.auth_text())
         self.video_settings.set_inherited(bool(checked))
 
     def _share_comfy_address(self, address):
@@ -650,6 +662,11 @@ class ModelsPage:
         # image server rather than making users enter the same address twice.
         if self._media_section.sync.isChecked():
             self.video_settings.server.setText(address)
+
+    def _share_comfy_auth(self, *_):
+        """地址联动时认证也跟着联动：同一个服务不可能只有地址相同、密码不同。"""
+        if self._media_section.sync.isChecked():
+            self.video_settings.set_auth_text(*self.comfyui_settings.auth_text())
 
     def _save_video_backend(self, values):
         from .comfyui_video import save_video_config

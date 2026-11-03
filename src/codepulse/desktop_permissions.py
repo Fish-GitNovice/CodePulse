@@ -5,7 +5,7 @@ from PySide6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QPushButton,
 from . import desktop_theme as theme
 from .desktop_popup import POPUP_MARGIN, WhitePopup
 from .desktop_settings_widgets import SettingsSwitch
-from .desktop_typography import text_font, ui_px
+from .desktop_typography import control_font, ui_px
 from .glass.controls import GlassSelector
 from .permission.settings import MODE_DESCRIPTIONS
 
@@ -63,7 +63,7 @@ class PermissionPopup(WhitePopup):
         self.description = QLabel()
         self.description.setTextFormat(Qt.TextFormat.PlainText)
         self.description.setWordWrap(True)
-        self.description.setFont(text_font(13))
+        self.description.setFont(control_font(13))
         self.description.setContentsMargins(8, 0, 8, 0)
         theme.style_widget(self.description, "color:@muted; font-size:13px; background:transparent; border:none;")
         layout.addWidget(self.description)
@@ -75,7 +75,7 @@ class PermissionPopup(WhitePopup):
         row.setContentsMargins(8, 0, 8, 0)
         row.setSpacing(24)
         title = QLabel("完全访问")
-        title.setFont(text_font(15))
+        title.setFont(control_font(15))
         theme.style_widget(title, "color:@ink; background:transparent; border:none;")
         row.addWidget(title)
         row.addStretch()

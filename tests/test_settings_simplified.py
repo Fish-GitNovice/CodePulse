@@ -87,8 +87,6 @@ def test_section_end_rows_do_not_repeat_the_divider(window):
     from PySide6.QtCore import QPoint
     from PySide6.QtGui import QColor
 
-    from codepulse import desktop_theme as theme
-
     window._open_settings_now()
     page = window._settings_dialog
     page.findChild(QListWidget, 'settingsCategories').setCurrentRow(category_row('general'))
@@ -99,20 +97,32 @@ def test_section_end_rows_do_not_repeat_the_divider(window):
     assert rows['流式显示动效']._ends_section()
     assert not rows['用量']._ends_section()
 
-    image = page.grab().toImage()
     dpr = page.devicePixelRatioF()
-    canvas = QColor(theme.token('canvas'))
+    scroll = page.findChild(QStackedWidget, 'settingsContents').currentWidget()
 
-    def has_divider(row):
+    def sample(row):
+        """(行末像素, 行自身底色)。
+
+        行可能落在滚动视口下方：先滚进可视区再截图，否则采样点落到图外，
+        `not has_divider(...)` 会**假通过**——面板变矮后「用量」行正好在视口外。
+        底色取行内上方几个像素处，而不是固定的 canvas token：行现在落在分节
+        卡片（wash）上，拿画布白当基准会把卡片底色误判成"有底线"。
+        """
+        scroll.ensureWidgetVisible(row, 0, 24)
+        settle(window)
+        image = page.grab().toImage()
         bottom = row.mapTo(page, QPoint(0, row.height() - 1))
         x = int((bottom.x() + row.width() / 2) * dpr)
-        first = int((bottom.y() + 0.5) * dpr)
-        for y in range(first, min(first + 3, image.height())):
-            color = QColor(image.pixel(x, y))
-            if abs(color.red() - canvas.red()) + abs(color.green() - canvas.green()) \
-                    + abs(color.blue() - canvas.blue()) > 6:
-                return True
-        return False
+        y = int((bottom.y() + 0.5) * dpr)
+        assert 0 <= y < image.height() - 1, f'{row.title.text()} 没滚进可视区，采样不可信'
+        background_y = int((row.mapTo(page, QPoint(0, 4)).y() + 0.5) * dpr)
+        return QColor(image.pixel(x, y)), QColor(image.pixel(x, background_y))
 
-    assert has_divider(rows['用量'])
-    assert not has_divider(rows['字号大小'])
+    def differs(a, b):
+        return abs(a.red() - b.red()) + abs(a.green() - b.green()) + abs(a.blue() - b.blue()) > 6
+
+    line, background = sample(rows['用量'])
+    assert differs(line, background), '分节中间的行应当画底线'
+    for name in ('字号大小', '流式显示动效'):
+        line, background = sample(rows[name])
+        assert not differs(line, background), f'{name} 是分节末尾，不该再画底线'

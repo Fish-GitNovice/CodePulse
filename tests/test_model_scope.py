@@ -150,7 +150,7 @@ def test_background_source_does_not_silently_strip_untrusted_routes(tmp_path):
 def test_workspace_scope_lists_only_this_workspace_models(client):
     assert client.model_scope == model_scope.WORKSPACE
     assert client.provider_menu.count() == 2
-    assert [client.provider_menu.items[index][0] for index in range(2)] == ["local-model-a", "local-model-b"]
+    assert [client.provider_menu.items[index][0] for index in range(2)] == ["Local-Model-A", "Local-Model-B"]
 
 
 def test_a_workspace_with_its_own_catalogue_never_borrows_another(app, tmp_path):
@@ -198,7 +198,7 @@ def test_switching_to_global_reads_the_shared_file(client, tmp_path):
     assert client.set_model_scope(model_scope.GLOBAL) is True
 
     assert client.provider_menu.count() == 3
-    assert client.provider_menu.text() == "global-one"
+    assert client.provider_menu.text() == "Global-One"
     assert client._model_config_path() == shared
     assert client._settings.value("preferences/model_scope") == model_scope.GLOBAL
 

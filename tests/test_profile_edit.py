@@ -80,7 +80,7 @@ def test_editor_saves_avatar_username_and_reopens_server_profile(app, tmp_path):
     prepared = prepare_avatar(str(path))
     assert not avatar_pixmap(prepared).isNull()
     with Image.open(io.BytesIO(base64.b64decode(prepared.split(',')[1]))) as image:
-        assert image.size == (256, 256)
+        assert image.size == (512, 512)
     card = ProfileCard(account, Store(), None)
     card.resize(640, 80)
     card.show()

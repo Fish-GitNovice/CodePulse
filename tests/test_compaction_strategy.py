@@ -44,15 +44,17 @@ def conversation_with_active_tools():
     return conversation
 
 
-@pytest.mark.parametrize('used,expected', [(174_999, False), (175_000, True), (175_001, True)])
-def test_automatic_compaction_boundary_and_exact_archive(tmp_path, used, expected):
+@pytest.mark.parametrize('offset,expected', [(-1, False), (0, True), (1, True)])
+@pytest.mark.parametrize('window,threshold', [(200_000, 175_000), (1_000_000, 875_000)])
+def test_automatic_compaction_boundary_and_exact_archive(tmp_path, offset, expected, window, threshold):
     provider = Provider([SUMMARY])
+    provider.context_window = window
     runtime = new_session_runtime(tmp_path)
     manager = ContextManager(provider, runtime)
     conversation = conversation_with_active_tools()
     original = deepcopy(conversation.history)
     retained_from = keep_start(original)
-    conversation.update_usage(used)
+    conversation.update_usage(threshold + offset)
     prepared = manager.prepare_messages(conversation)[0]
     assert manager.should_auto_compact(conversation, prepared) is expected
     _, _, changed = asyncio.run(manager.aprepare(conversation, []))
@@ -63,7 +65,7 @@ def test_automatic_compaction_boundary_and_exact_archive(tmp_path, used, expecte
         assert '当前任务：验证文档内容' not in provider.requests[0].messages[0].content
         archived = next((runtime.session_dir / 'compactions').glob('*.json'))
         assert json.loads(archived.read_text(encoding='utf-8')) == [asdict(message) for message in original]
-        assert conversation.estimate_tokens() < 175_000
+        assert conversation.estimate_tokens() < threshold
     else:
         assert not provider.requests and conversation.history == original
         assert not (runtime.session_dir / 'compactions').exists()

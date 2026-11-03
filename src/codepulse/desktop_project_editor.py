@@ -72,7 +72,7 @@ class ProjectEditorDialog(FormDialog):
 
         self.section_label = label("源文件夹", "formSectionLabel")
         theme.style_widget(self.section_label,
-            "color:@ink_soft; font-size:14px; font-weight:600; background:transparent;")
+            "color:@ink_soft; font-size:14px; font-weight:700; background:transparent;")
         self.add_body(self.section_label)
         self.card = FormCard()
         self.add_body(self.card)

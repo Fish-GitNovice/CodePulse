@@ -22,6 +22,20 @@ REVIEW_TIMEOUT = 6.0
 MAX_DRAFT_CHARS = 12000
 MAX_CONTEXT_CHARS = 6000
 TAIL_CHARS = 384
+# This is only a cheap review trigger, never a deletion rule. The semantic
+# reviewer and apply_suffix still decide whether anything may be removed.
+TAIL_RISK = re.compile(
+    r'(?:有|如果|若|如|还|你).{0,16}(?:需要|想|希望)|随时|直接说|告诉我|包在我'
+    r'|我(?:可以|能|会|来|帮)|交给我|我是\s*CodePulse|能帮你|欢迎'
+    r'|let me know|feel free|happy to help|if you|i can|would you like|anything else',
+    re.IGNORECASE,
+)
+PROTECTED_TEXT = re.compile(
+    r'```[\s\S]*?(?:```|\Z)|~~~[\s\S]*?(?:~~~|\Z)'
+    r'|`[^`\n]*(?:`|$)|“[^”]*(?:”|\Z)|「[^」]*(?:」|\Z)'
+    r'|"[^"\n]*(?:"|$)|(?m:^\s*>[^\n]*)'
+)
+SENTENCE_END = re.compile(r'[。！？!?\n]+|\.(?=\s|$)')
 # 删掉尾话后可能留下连接用的标点：`…128K，有什么可以帮你的吗？` 只删邀约就剩一个
 # 悬挂的逗号，它连接的对象已经不在了。句末标点（。！？）是合法结尾，一律不碰。
 CONNECTIVE_PUNCTUATION = "，、；：,;:"
@@ -66,6 +80,35 @@ class ReviewResult:
     error_type: str = ''
 
 
+def _unprotected_text(draft: str) -> str:
+    # Keep offsets intact so the streaming boundary refers to the original.
+    return PROTECTED_TEXT.sub(lambda match: ' ' * len(match[0]), draft)
+
+
+def needs_review(draft: str) -> bool:
+    """Skip clean/protected tails; unfamiliar wording may escape screening."""
+    return bool(draft.strip() and len(draft) <= MAX_DRAFT_CHARS
+                and TAIL_RISK.search(_unprotected_text(draft)[-TAIL_CHARS:]))
+
+
+def review_visible_chars(draft: str) -> int:
+    """Stream completed benign sentences; hold only a bounded possible suffix.
+
+    An incomplete sentence stays buffered because its next chunk can turn it
+    into an invitation. Already visible text is never retracted.
+    """
+    if len(draft) > MAX_DRAFT_CHARS:
+        return len(draft)
+    visible = max(0, len(draft) - TAIL_CHARS)
+    text = _unprotected_text(draft)
+    start = visible
+    for boundary in SENTENCE_END.finditer(draft, visible):
+        if TAIL_RISK.search(text[start:boundary.end()]):
+            break
+        visible = start = boundary.end()
+    return visible
+
+
 def apply_suffix(draft: str, suffix: str, user_text: str, *, latest_user: str | None = None) -> str | None:
     """Accept deletion only, preserving protected material byte for byte.
 
@@ -90,10 +133,7 @@ def apply_suffix(draft: str, suffix: str, user_text: str, *, latest_user: str | 
     # A model must not edit code, quotations or Markdown quote blocks, even
     # when the quoted sentence resembles an invitation. Unclosed fences and
     # quotes protect through EOF as well.
-    protected = re.compile(r'```[\s\S]*?(?:```|\Z)|~~~[\s\S]*?(?:~~~|\Z)'
-                           r'|`[^`\n]*(?:`|$)|“[^”]*(?:”|\Z)|「[^」]*(?:」|\Z)'
-                           r'|"[^"\n]*(?:"|$)|(?m:^\s*>[^\n]*)')
-    if any(match.end() > len(body) for match in protected.finditer(draft)):
+    if any(match.end() > len(body) for match in PROTECTED_TEXT.finditer(draft)):
         return None
     # Exact source text supplied by the user is data, not assistant style.
     # Check the deleted string rather than matching a blacklist of phrases.
@@ -114,10 +154,12 @@ def apply_suffix(draft: str, suffix: str, user_text: str, *, latest_user: str | 
     return body
 
 
-async def review_reply(provider, messages, draft: str, *, trace=None, iteration=0) -> ReviewResult:
+async def review_reply(provider, messages, draft: str, *, trace=None, iteration=0, screen: bool = False) -> ReviewResult:
     """Small no-tool review; at most one transient retry within one deadline."""
     if not draft.strip() or len(draft) > MAX_DRAFT_CHARS:
         return ReviewResult(draft, 'skipped')
+    if screen and not needs_review(draft):
+        return ReviewResult(draft, 'not_needed')
     recent = []
     remaining = MAX_CONTEXT_CHARS
     user_texts = []

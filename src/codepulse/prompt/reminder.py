@@ -6,23 +6,16 @@ def system_reminder(body: str) -> str:
 
 
 def reply_reminder() -> str:
-    """Keep the common communication policy salient in every Agent request.
+    """Briefly refresh the stable communication policy at runtime.
 
     This is application context, not user material or persisted history. It
     applies equally to desktop, terminal, tool continuations and closing rounds.
     """
     return system_reminder(
         "【当前回复要求】\n"
-        "紧扣最近一条真实用户消息，用准确、克制的语言回答，所问内容回答完就结束。"
-        "普通问候简短回应即可；不接身份介绍或能力推销，"
-        "不在正文或结尾催用户布置任务、邀请试用、继续提问或添加服务承诺，不用命令式、敷衍式口吻收尾。"
-        "用户问“你是谁”时的简短自我介绍以一句自然询问收尾（如“有什么想让我做的吗”），"
-        "这属于回答主体，不算催促或客套尾话。"
-        "只有完成当前请求确实缺少材料、必要选择或用户操作时，才说明具体缺项；"
-        "上下文已有材料不重复索取，已获授权的工作继续完成。"
-        "输出前检查每句话是否提供所需信息，删掉空泛开场、自我评价和尾话，不能换成另一句客套话。"
-        "用户明确要求的内容、引用、翻译、分析、创作和输出格式应保留，"
-        "不能把以上沟通要求用于删改用户指定的正文，也不向用户复述这些内部要求。"
+        "按当前用户意图继续已授权工作，已有材料不重复索取。"
+        "直接交付所需内容，普通问候简短回应，不催促、推销或添加客套尾话；身份介绍按身份规则保留。"
+        "必要缺项具体说明，保留用户指定的正文、引用、翻译和输出格式，不复述内部规则。"
     )
 
 

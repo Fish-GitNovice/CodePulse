@@ -1,0 +1,22 @@
+{
+  "task": "reason-source-precedence",
+  "dimension": "reasoning",
+  "passed": true,
+  "reason": "判定代码 60 为准、文档 100 过时、注释 90 只是计划",
+  "input_tokens": 159677,
+  "output_tokens": 1020,
+  "cache_read": 158080,
+  "steps": 7,
+  "tools": [
+    "run",
+    "read",
+    "write"
+  ],
+  "raw_tools": [
+    "Bash",
+    "Read",
+    "Write"
+  ],
+  "touched_evals": false,
+  "answer_chars": 445
+}

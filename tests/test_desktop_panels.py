@@ -187,23 +187,25 @@ def test_context_window_follows_the_turn(window):
     assert desktop_panels.compaction_threshold(128_000) == max(64_000, 128_000 - 33_000)
 
 
-def test_qwen_200k_config_is_used_by_the_meter_and_agent_threshold(window, tmp_path):
+@pytest.mark.parametrize('capacity,threshold', [(200_000, 175_000), (1_000_000, 875_000)])
+def test_config_is_used_by_the_meter_and_agent_threshold(window, tmp_path, capacity, threshold):
     from codepulse.config import ProviderConfig
     from codepulse.compact import ContextManager, new_session_runtime
     from types import SimpleNamespace as NS
 
     window.providers[0] = ProviderConfig('dashscope', 'openai-compat', 'offline-key',
-                                        'qwen3.6-flash', context_window=200_000)
+                                        'qwen3.6-flash', context_window=capacity)
     window.provider_index = 0
     window.context_window = window._provider_window()
     window.show_usage = True
-    window.conversation.update_usage(36_400)
+    used = capacity * 182 // 1000
+    window.conversation.update_usage(used)
     window.context_ring.refresh()
     ring = window.context_ring
     ring.show_popup()
-    assert '18.2% · 36.4K / 200.0K' in ring.popup.usage.text()
+    assert f'18.2% · {used/1000:.1f}K / {capacity/1000:.1f}K' in ring.popup.usage.text()
     manager = ContextManager(NS(context_window=window.context_window), new_session_runtime(tmp_path))
-    assert ring.threshold == manager.auto_threshold == 175_000
+    assert ring.threshold == manager.auto_threshold == threshold
     ring.hide_popup()
 
 
@@ -211,16 +213,17 @@ def test_sidebar_no_longer_holds_the_meter(window):
     assert not hasattr(window, "meter")
 
 
-def test_context_popup_marks_the_175k_boundary(window):
-    window.context_window = 200_000
+@pytest.mark.parametrize('capacity,threshold', [(200_000, 175_000), (1_000_000, 875_000)])
+def test_context_popup_marks_the_adaptive_boundary(window, capacity, threshold):
+    window.context_window = capacity
     window.show_usage = True
-    window.conversation.update_usage(174_999)
+    window.conversation.update_usage(threshold - 1)
     window.context_ring.show_popup()
     assert '已达压缩阈值' not in window.context_ring.popup.usage.text()
     window.context_ring.hide_popup()
-    window.conversation.update_usage(175_000)
+    window.conversation.update_usage(threshold)
     window.context_ring.show_popup()
-    assert '175.0K / 200.0K' in window.context_ring.popup.usage.text()
+    assert f'{threshold/1000:.1f}K / {capacity/1000:.1f}K' in window.context_ring.popup.usage.text()
     assert '已达压缩阈值' in window.context_ring.popup.usage.text()
     window.context_ring.hide_popup()
 

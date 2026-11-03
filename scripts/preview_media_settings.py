@@ -34,7 +34,8 @@ QTest.qWait(40)
 
 window._open_settings_now()
 assert window._settings_dialog is not None
-window._settings_dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(1)
+from codepulse.desktop_preferences_ui import category_row
+window._settings_dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(category_row('models'))
 app.processEvents()
 QTest.qWait(60)
 
@@ -104,6 +105,13 @@ app.processEvents()
 QTest.qWait(200)
 scroll_to_section()
 shot('4-dirty')
+
+# 地址里连着账号密码一起粘进来：凭据搬进「访问认证」，地址框只留干净地址
+card.server.setText('https://alice:s3cret@192.168.1.51:8188')
+app.processEvents()
+QTest.qWait(200)
+scroll_to_section()
+shot('4b-auth')
 
 # 图片走「模型服务」：抽屉里换成模型选择 + 保存按钮
 card.backend.setCurrentIndex(card.backend.findData('openai'))

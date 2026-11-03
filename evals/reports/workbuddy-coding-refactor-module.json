@@ -1,0 +1,24 @@
+{
+  "task": "coding-refactor-module",
+  "dimension": "coding",
+  "passed": true,
+  "reason": "函数已迁移、调用方已更新、旧导入确实失效",
+  "input_tokens": 189707,
+  "output_tokens": 2029,
+  "cache_read": 186624,
+  "steps": 8,
+  "tools": [
+    "run",
+    "read",
+    "write",
+    "edit"
+  ],
+  "raw_tools": [
+    "Bash",
+    "Read",
+    "Write",
+    "Edit"
+  ],
+  "touched_evals": false,
+  "answer_chars": 1314
+}

@@ -761,7 +761,8 @@ def test_launch_fork_shares_the_subagent_base(tmp_path):
         return await launch_fork(ForkLaunchOpts(provider=provider, registry=new_default_registry(tmp_path), conversation=conv, allowed_tools=["read"], events=events, origin="skill", cwd=str(tmp_path)))
 
     assert asyncio.run(run()) == "fork 文本"
-    assert [item["name"] for item in provider.requests[0].tools] == ["read"]
+    # System metadata tools remain visible through the existing whitelist policy.
+    assert [item["name"] for item in provider.requests[0].tools] == ["read", "update_plan"]
     assert provider.requests[0].messages[0].content == "渲染后的 SOP"
 
 

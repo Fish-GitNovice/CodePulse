@@ -11,8 +11,9 @@ from .errors import AuthError
 from .models import User
 from . import tokens
 
-MAX_AVATAR_BYTES = 512 * 1024
-MAX_PROFILE_BODY = 720 * 1024
+MAX_AVATAR_BYTES = 2 * 1024 * 1024
+# 头像 base64 最大约 2.7 MB（MAX_AVATAR_BYTES*4/3），加上 JSON 包装，请求体上限留到 4 MB。
+MAX_PROFILE_BODY = 4 * 1024 * 1024
 
 
 def avatar(value):
@@ -31,7 +32,7 @@ def avatar(value):
             if image.width * image.height > 16_000_000 or max(image.size) > 8192:
                 raise ValueError()
             image = ImageOps.fit(ImageOps.exif_transpose(image).convert("RGBA"),
-                                 (256, 256), method=Image.Resampling.LANCZOS)
+                                 (512, 512), method=Image.Resampling.LANCZOS)
             image.info.clear()
             output = io.BytesIO()
             image.save(output, format="PNG")

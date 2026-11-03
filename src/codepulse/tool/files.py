@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
+import csv
+import io
+import json
 import time
 from pathlib import Path
 from typing import Any
@@ -26,12 +30,13 @@ class ReadFile(BaseTool):
     name = "read"
     read_only = True
     timeout = 120
-    description = "读取文本或提取 PDF、Word(.docx)、Excel(.xlsx/.xlsm/.xls)文字与表格，文档最多32 MB、提取最多96 KB。扫描PDF自动本地OCR（最多20页/60秒，可能有识别误差）；Word提取常见公式，Excel附公式缓存与图表数据区域。原页图像请用read_document_image；校验或核算表格用validate_file。offset/limit 按行分页，默认 800 行、48K 字符，能一次读完就不必分页。同一文件在内容未变化时的重复读取只返回提示（force=true 强制重读）。文本先search定位；独立文件可并行读取。"
+    description = "读取文本或提取 PDF、Word(.docx)、Excel(.xlsx/.xlsm/.xls)文字与表格，文档最多32 MB、提取最多96 KB。扫描PDF自动本地OCR（最多20页/60秒，可能有识别误差）；Word提取常见公式，Excel附公式缓存与图表数据区域。原页图像请用read_document_image；校验或核算表格用validate_file。CSV/TSV数据行数统计用count_rows=true：严格校验全文件编码并按记录计数，不含表头，不用命令行换行数代替。offset/limit 按行分页，默认 800 行、48K 字符，能一次读完就不必分页。同一文件在内容未变化时的重复读取只返回提示（force=true 强制重读）。文本先search定位；独立文件可并行读取。"
     parameters = schema(["path"], path="文本、PDF、Word 或 Excel 文件路径")
     parameters["properties"].update({
         "offset": {"type": "integer", "minimum": 1, "maximum": 10000000, "description": "起始行号，默认 1"},
         "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "返回行数，默认 800；仅在确有需要时扩大范围"},
         "force": {"type": "boolean", "description": "重复读取同一文件时强制返回内容，默认 False"},
+        "count_rows": {"type": "boolean", "description": "CSV/TSV统计数据记录数（不含表头、忽略空行、支持引号内换行），先严格校验整个文件；最多16 MiB。此模式忽略offset/limit，始终统计全文件。"},
     })
 
     def __init__(self, cwd: Path | str, sandbox=None) -> None:
@@ -44,6 +49,8 @@ class ReadFile(BaseTool):
     async def _execute(self, args: dict[str, Any]) -> Result:
         def read() -> Result:
             path = self.path(args["path"])
+            if args.get('count_rows'):
+                return self._count_rows(path)
             from ..agent.context import current_caller
             caller = current_caller()
             archived = (caller is not None and
@@ -65,6 +72,7 @@ class ReadFile(BaseTool):
                     f"该文件本次会话已读取（第 {cached['offset']}–{cached['end']} 行，内容未变化），"
                     "上下文中已有这段内容，无需重复读取；确需重新加载时加 force=true。",
                     code="already_read",
+                    file_snapshot=cached.get('snapshot'),
                 )
             with path.open("rb") as handle:
                 for _ in range(offset - 1):
@@ -79,8 +87,14 @@ class ReadFile(BaseTool):
             data = data[:MAX_READ_BYTES]
             if b"\x00" in data:
                 return Result("不是支持的文本文件（检测到二进制内容）", True, "binary_file")
-            # 上限可能落在 UTF-8 字符中间，仅忽略被截断的尾字节。
-            text = data.decode("utf-8-sig", errors="ignore" if truncated else "strict")
+            # Only an incomplete character at the byte boundary may be buffered.
+            # errors='ignore' also erased corrupt bytes in the middle of a page.
+            try:
+                decoder = codecs.getincrementaldecoder('utf-8-sig')(errors='strict')
+                text = decoder.decode(data, final=not byte_truncated)
+            except UnicodeDecodeError:
+                return Result('文件不是合法 UTF-8 文本，无法可靠读取或统计；请确认源文件编码。',
+                              True, 'decode_error')
             lines = text.splitlines()
             truncated = truncated or len(lines) > limit
             shown, output_size, clipped_line = [], 0, False
@@ -119,9 +133,37 @@ class ReadFile(BaseTool):
             self._reads[key] = {
                 "stamp": stamp, "offset": offset, "end": end,
                 "at": time.monotonic(), "complete": snapshot is not None,
+                "snapshot": snapshot,
             }
             return Result(content or "（空文件或已到文件末尾）", file_snapshot=snapshot)
         return await asyncio.to_thread(read)
+
+    @staticmethod
+    def _count_rows(path: Path) -> Result:
+        if path.suffix.lower() not in {'.csv', '.tsv'}:
+            return Result('count_rows 仅支持 CSV/TSV 文件。', True, 'unsupported_format')
+        with path.open('rb') as stream:
+            data = stream.read(MAX_EDIT_BYTES + 1)
+        if len(data) > MAX_EDIT_BYTES:
+            return Result('文件超过 16 MiB 统计上限，未返回部分计数。', True, 'size_limit')
+        if b'\x00' in data:
+            return Result('检测到二进制内容，不能统计有效数据记录。', True, 'binary_file')
+        try:
+            text = data.decode('utf-8-sig', errors='strict')
+        except UnicodeDecodeError:
+            return Result('文件不是合法 UTF-8 文本，无法可靠统计；请确认源文件编码。', True, 'decode_error')
+        if '\ufffd' in text:
+            return Result('文件含替换字符，数据可能已损坏；未返回有效记录数。', True, 'decode_error')
+        try:
+            rows = (row for row in csv.reader(io.StringIO(text, newline=''),
+                    delimiter='\t' if path.suffix.lower() == '.tsv' else ',', strict=True) if row)
+            header = next(rows, None)
+            count = sum(1 for _ in rows)
+        except csv.Error:
+            return Result('CSV/TSV 格式无法完整解析，未返回部分计数。', True, 'csv_parse_error')
+        return Result(json.dumps({'path': str(path), 'data_rows': count,
+                                 'header_rows': int(header is not None), 'complete': True,
+                                 'encoding': 'utf-8-sig'}, ensure_ascii=False))
 
     @staticmethod
     def _read_document(path, offset: int, limit: int) -> Result:
@@ -190,7 +232,7 @@ class EditFile(BaseTool):
     description = "将文件中唯一匹配的 old_string 替换为 new_string；必须先用 read 读取文件，保留足够上下文确保只匹配一次。规划模式下不可用。"
     parameters = schema(
         ["path", "old_string", "new_string"], path="要编辑的文件路径",
-        old_string="要替换的准确原文，不能为空", new_string="替换后的文本，允许空字符串",
+        old_string="要替换的准确原文，不能为空；包含所在函数或配置项的邻近上下文，保证唯一匹配", new_string="替换后的文本，允许空字符串",
     )
     requires_permission = True
 

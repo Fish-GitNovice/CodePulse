@@ -328,7 +328,7 @@
     add.textContent = "+ 使用其他账号"; add.addEventListener("click", () => useAnotherAccount(null)); accountMenu.append(add);
   }
   function showAvatar(element, value) {
-    if (typeof value !== "string" || value.length > 720 * 1024 || !/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(value)) return;
+    if (typeof value !== "string" || value.length > 4 * 1024 * 1024 || !/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(value)) return;
     const image = document.createElement("img"); image.src = value; image.alt = "";
     image.className = "profile-avatar-image"; image.draggable = false;
     element.replaceChildren(image);

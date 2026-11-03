@@ -13,7 +13,9 @@ from PySide6.QtGui import QPainterPath, QPixmap
 @lru_cache(maxsize=16)
 def avatar_pixmap(value: str) -> QPixmap:
     pixmap = QPixmap()
-    if not value.startswith("data:image/png;base64,") or len(value) > 720 * 1024:
+    # 512×512 头像的 PNG base64 最大约 2.7 MB（服务端 MAX_AVATAR_BYTES=2 MB），
+    # 这里按 4 MB 留出余量；超过直接当作无效数据，不解码。
+    if not value.startswith("data:image/png;base64,") or len(value) > 4 * 1024 * 1024:
         return pixmap
     try:
         pixmap.loadFromData(base64.b64decode(value.split(",", 1)[1], validate=True), "PNG")
@@ -47,7 +49,7 @@ def prepare_avatar(path: str) -> str:
             if image.width * image.height > 16_000_000 or max(image.size) > 8192:
                 raise ValueError("图片尺寸过大，请选择较小的图片。")
             image = ImageOps.fit(ImageOps.exif_transpose(image).convert("RGBA"),
-                                 (256, 256), method=Image.Resampling.LANCZOS)
+                                 (512, 512), method=Image.Resampling.LANCZOS)
             image.info.clear()
             output = io.BytesIO()
             image.save(output, format="PNG")

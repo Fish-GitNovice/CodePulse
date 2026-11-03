@@ -74,7 +74,6 @@ def _isolated_emphasis(text, paragraph):
 
 def chat_font(size=BODY_SIZE, mono=False, *, family=None):
     font = text_font(size, mono=mono, family=family, scaled=False)
-    font.setWeight(QFont.Weight.Normal)
     font.setLetterSpacing(QFont.SpacingType.PercentageSpacing,
                           100. if mono else typography.CHAT_LETTER_SPACING)
     return font

@@ -52,10 +52,11 @@ def test_repeated_changes_do_not_accumulate_and_new_popups_match(window):
         refresh_popup_fonts(popup)
         QApplication.processEvents()
         row = popup.rows[0]
-        assert row.font().pixelSize() == typography.ui_px(15)
+        # Compact menu rows use the current 14px design baseline.
+        assert row.font().pixelSize() == typography.ui_px(14)
         assert row.height() >= row.fontMetrics().height()
         refresh_popup_fonts(popup)
-        assert row.font().pixelSize() == typography.ui_px(15)
+        assert row.font().pixelSize() == typography.ui_px(14)
         popup.close()
 
 
@@ -82,7 +83,7 @@ def test_cached_popups_resize_and_refresh_painted_fonts_with_settings(window, qa
         for size in (24, 12, 18, 14):
             change_size(window, size)
             assert menu.width() == typography.ui_px(200)
-            assert menu.rows[0].font().pixelSize() == typography.ui_px(15)
+            assert menu.rows[0].font().pixelSize() == typography.ui_px(14)
             assert menu.rows[0].height() >= menu.rows[0].fontMetrics().height()
             assert all(font.pixelSize() == size for font in choices._delegate.fonts.values())
             assert choices._delegate.metrics[False].height() == choices._delegate.metrics[True].height()
@@ -107,7 +108,7 @@ def test_open_menu_keeps_following_size_changes_without_closing(window, qapp):
             assert menu.isVisible()
             assert menu.width() == typography.ui_px(216)
             row = menu.rows[0]
-            assert row.font().pixelSize() == typography.ui_px(15)
+            assert row.font().pixelSize() == typography.ui_px(14)
             assert row.height() >= row.fontMetrics().height()
             assert menu.height() >= menu.layout().minimumSize().height()
     finally:
@@ -179,8 +180,8 @@ def test_dropdown_permission_and_workspace_popups_use_current_fonts_and_space(wi
         popup.show()
         qapp.processEvents()
         label = popup._summary
-        assert label.font().pixelSize() == typography.ui_px(12)
-        assert label.height() == typography.ui_px(24)
+        assert label.font().pixelSize() == typography.ui_px(13)
+        assert label.height() == typography.ui_px(26)
         assert label.height() >= label.fontMetrics().height()
         popup.close()
         combo.deleteLater()
@@ -323,7 +324,9 @@ def test_permission_config_dialog_fits_its_rule_box_to_the_rules(window, qapp, t
         # 封顶后由面板内部滚动，弹窗不会跟着规则条数无限长高。
         assert many.details.height() <= typography.ui_px(180)
         # 规则内容是代码，必须是等宽字（宽度与界面正文那族不同，这里按墨宽判定）。
-        from PySide6.QtGui import QFontMetricsF
+        from PySide6.QtGui import QFontDatabase, QFontMetricsF
+        if not any(QFontDatabase.isFixedPitch(name) for name in QFontDatabase.families()):
+            pytest.skip('This platform has no installed monospace fonts')
         metrics = QFontMetricsF(few.details.font())
         assert metrics.horizontalAdvance("W") == metrics.horizontalAdvance("i")
         assert few.details.font().pixelSize() == typography.ui_px(CODE_SIZE)

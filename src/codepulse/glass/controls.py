@@ -19,7 +19,7 @@ from ..desktop_popup import (
     PopupToggle, WhitePopup, popup_font, popup_open,
 )
 from ..desktop_tooltip import TIP_SIDE_PROPERTY
-from ..desktop_typography import text_font
+from ..desktop_typography import control_font
 from ..desktop_ui import (
     ChevronAnimator, HoverSuppressionMixin, KeyboardFocusMixin, elide, ui_font,
 )
@@ -208,15 +208,22 @@ class LiquidButton(QPushButton):
                     painter.drawRoundedRect(area, 6, 6)
                     painter.setPen(QColor(colors["primary_ink"]))
                 else:
-                    painter.setPen(theme.outline_pen(colors["preview_border"] if hover else colors["line_strong"]))
-                    painter.setBrush(QColor(colors["selected"] if self.isDown() else colors["hover"] if hover else colors["field"]))
-                    painter.drawRoundedRect(area, 8, 8)
+                    # 与 formOutline 同一条线脚：走 `paint_surface` 让面和线共用
+                    # 设备像素网格，线整格压在边界里侧——直白的
+                    # `outline_pen` + `drawRoundedRect` 会往形状外溢半像素，
+                    # 圆角处就虚了。
+                    theme.paint_surface(
+                        painter, self.rect(), 8,
+                        fill=QColor(colors["selected"] if self.isDown()
+                                    else colors["hover"] if hover else colors["field"]),
+                        border=QColor(colors["preview_border"] if hover else colors["line_strong"]))
                     painter.setPen(QColor(colors["sub"] if self.isEnabled() else colors["disabled"]))
                 typography.draw_text_centred(painter, self.rect(), self.text(),
                                              Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
                 return
             form_role = self.property("formActionRole") or name
-            if form_role in {"formPrimary", "formGhost", "formDanger"}:
+            if form_role in {"formPrimary", "formGhost", "formDanger", "formDangerSolid",
+                             "formOutline"}:
                 # 紧凑表单窗的底部动作条（见 glass/form.py）：主按钮走墨色实心，
                 # 取消是裸文字，危险动作是淡红底 + 红字，三档各司其职。
                 area = theme.inside_stroke_rect(painter, self.rect(), 0.0)
@@ -243,6 +250,20 @@ class LiquidButton(QPushButton):
                     painter.setBrush(fill)
                     painter.drawRoundedRect(area, 9, 9)
                     painter.setPen(theme.token_color("sheet"))
+                elif form_role == "formDangerSolid":
+                    # 确认删除 / 清空这类不可逆动作：实心红 + 白字。
+                    # 底色压到白字读得清的深度（浅色 #e5484d、深色 #bf3f4a）。
+                    # 走 `paint_surface` 而不是自己 drawRoundedRect：面和线共用
+                    # 同一张设备像素网格，线的圆角按 width/2 内缩，四角才不会
+                    # 各露半个像素、整圈描边也不会糊成一团。
+                    fill = QColor("#bf3f4a") if theme.is_dark() else QColor("#e5484d")
+                    if self.isDown():
+                        fill = fill.darker(112)
+                    elif hover:
+                        fill = fill.darker(106)
+                    theme.paint_surface(painter, self.rect(), 10, fill=fill,
+                                        border=fill.darker(114))
+                    painter.setPen(QColor("#ffffff"))
                 elif form_role == "formDanger":
                     painter.setPen(Qt.PenStyle.NoPen)
                     fill = theme.token_color("danger_soft")
@@ -251,6 +272,15 @@ class LiquidButton(QPushButton):
                     painter.setBrush(fill)
                     painter.drawRoundedRect(area, 9, 9)
                     painter.setPen(theme.token_color("danger"))
+                elif form_role == "formOutline":
+                    # 取消：白底 + 一圈细边。边色取 `border_strong` 而不是
+                    # `line_strong`——后者压在纯白卡面上几乎看不见，按钮会读成
+                    # "一行浮着的字"。字色用 ink_soft，和实心红并排时重量相当。
+                    theme.paint_surface(
+                        painter, self.rect(), 10,
+                        fill=theme.token_color("hover" if (hover or self.isDown()) else "sheet"),
+                        border=theme.token_color("border_strong"))
+                    painter.setPen(theme.token_color("ink_soft"))
                 else:
                     if hover or self.isDown():
                         painter.setPen(Qt.PenStyle.NoPen)
@@ -597,7 +627,7 @@ class GlassChoicePopup(GlassPopup):
         content_width = max((detail_metrics.horizontalAdvance(item[2]) for item in selector.items), default=0)
         minimum = 260 if selector.heading == "工具权限" else 240
         self.choice_width = min(ui_px(POPUP_MAX_WIDTH), max(ui_px(minimum), round(content_width)+2*(POPUP_MARGIN+6)+22))
-        self.setFont(text_font(15))
+        self.setFont(control_font(15))
         layout = QVBoxLayout(self)
         layout.setContentsMargins(POPUP_MARGIN+6, POPUP_MARGIN+7, POPUP_MARGIN+6, POPUP_MARGIN+6)
         layout.setSpacing(5)
@@ -681,7 +711,7 @@ class GlassAddRow(QPushButton):
                 painter.setBrush(theme.token_color("hover"))
                 painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 2.0), 5, 5)
             painter.setPen(theme.token_color("accent"))
-            painter.setFont(typography.text_font(19))
+            painter.setFont(typography.control_font(19))
             typography.draw_text_centred(painter, QRectF(12, 0, 22, self.height()), "+",
                                          Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
             painter.setFont(self.title_font)
@@ -830,14 +860,24 @@ class GlassSessionPopup(GlassAddPopup):
             layout.addWidget(info)
             return
         self._add_row(layout, entry['title'], entry.get('callback'), icon=entry.get('icon'),
-                      enabled=entry.get('enabled', True), checked=entry.get('checked'))
+                      enabled=entry.get('enabled', True), checked=entry.get('checked'),
+                      danger=entry.get('danger', False))
 
-    def _add_row(self, layout, title, callback, icon=None, enabled=True, checked=None):
+    def _add_row(self, layout, title, callback, icon=None, enabled=True, checked=None,
+                 danger=False):
         row = MenuRow(title, self)
         set_ui_height(row, self.ROW_HEIGHT)
-        row.setFont(text_font(14))
+        row.setFont(control_font(14))
         row.setCursor(Qt.CursorShape.PointingHandCursor)
-        theme.style_widget(row, MENU_ROW_STYLE)
+        # 删除/移除这类不可逆动作统一红字：菜单里最容易被误点的一项，颜色是
+        # 唯一来得及的提示。悬停底色同步换成淡红，和普通项的灰底区分开。
+        # 追加在 `MENU_ROW_STYLE` 之后——同优先级下后写的规则生效。
+        style = MENU_ROW_STYLE
+        if danger:
+            style += ("QPushButton { color: @danger_ink; }\n"
+                      "QPushButton:hover, QPushButton:focus { background: @danger_soft; }\n"
+                      "QPushButton:disabled { color: @faint; }\n")
+        theme.style_widget(row, style)
         if icon is not None:
             row.setIcon(icon)
             row.setIconSize(QSize(16, 16))

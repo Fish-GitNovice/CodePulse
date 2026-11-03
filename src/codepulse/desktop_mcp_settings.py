@@ -36,10 +36,17 @@ def _text_label(text, *, size=12, muted=True, wrap=True):
     return label
 
 
-def _action_button(text, callback, object_name):
+def _action_button(text, callback, object_name, *, danger=False):
     from .desktop_provider_editor import action
     button = action(text, callback)
     button.setObjectName(object_name)
+    if danger:
+        # 「移除」是这个详情区里唯一的破坏性动作：红字 + 悬停淡红底，
+        # 和旁边的「信任此服务」一眼分得开。
+        button.setProperty("dangerAction", True)
+        theme.style_widget(button,
+            'QPushButton[dangerAction="true"] { color:@danger_ink; }'
+            'QPushButton[dangerAction="true"]:hover { background:@danger_soft; border-color:@danger; }')
     return button
 
 
@@ -129,7 +136,7 @@ class McpServerRow(SettingRow):
                 actions.addWidget(_action_button(
                     "信任此服务", lambda: self.section.trust(self.data), f"mcpTrust_{row['name']}"))
             remove_button = _action_button("移除", lambda: self._arm_remove(remove_button),
-                                           f"mcpRemove_{row['name']}")
+                                           f"mcpRemove_{row['name']}", danger=True)
             actions.addWidget(remove_button)
             detail_layout.addLayout(actions)
         self._detail.setVisible(False)

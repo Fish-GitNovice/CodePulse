@@ -39,7 +39,7 @@ def test_address_only_discovery_then_actual_tool_submission(tmp_path, monkeypatc
         if request.url.path == "/system_stats":
             return httpx.Response(200, json={"system": {}, "devices": []})
         if request.url.path == "/history":
-            assert request.url.params["max_items"] == "5"
+            assert request.url.params["max_items"] == "20"
             return httpx.Response(200, json=records)
         if request.url.path == "/prompt":
             payload = json.loads(request.content)
@@ -119,7 +119,7 @@ def wait_discovery(card):
 def test_settings_need_only_address_and_automatically_save(qapp, window, workflow, monkeypatch):
     dialog, page = open_models_page(window)
     card = page.comfyui_settings
-    async def discover(address):
+    async def discover(address, **kwargs):
         return comfy.settings_from_history(address, history(workflow))
     monkeypatch.setattr(desktop_comfyui, "discover_settings", discover)
     card.backend.setCurrentIndex(card.backend.findData("comfyui"))
@@ -145,12 +145,14 @@ def test_failed_reconnect_preserves_working_config_and_draft(qapp, window, workf
     card.set_configuration({"backend": "comfyui", "comfyui": settings})
     assert card.save()
     before = page.config_path().read_bytes(), deepcopy(card.workflow)
-    async def discover(address):
+    async def discover(address, **kwargs):
         raise ImageGenerationError("未找到最近成功出图的记录")
     monkeypatch.setattr(desktop_comfyui, "probe", discover)
     card.auto_configure()
     wait_discovery(card)
     assert "未找到" in card.status.text()
+    # 文案里有「成功」二字，但这是失败：不能染成绿色成功条。
+    assert card.status.property("feedbackState") == "fail"
     assert (page.config_path().read_bytes(), card.workflow) == before
 
 
@@ -167,7 +169,7 @@ def test_reconnect_preserves_profile_defaults_without_reading_history(qapp, wind
         settings["parameters"].update(duration_seconds=8, audio="on")
     card.set_configuration({"backend": "comfyui", "comfyui": settings})
     calls = []
-    async def check(address):
+    async def check(address, **kwargs):
         calls.append(address)
         return "已连接 ComfyUI"
     async def no_discovery(*args, **kwargs):
@@ -187,7 +189,7 @@ def test_editing_address_during_discovery_discards_stale_result(qapp, window, wo
     _, page = open_models_page(window)
     card = page.comfyui_settings
     release = Event()
-    async def discover(address):
+    async def discover(address, **kwargs):
         await asyncio.to_thread(release.wait, 2)
         return comfy.settings_from_history(address, history(workflow))
     monkeypatch.setattr(desktop_comfyui, "discover_settings", discover)
@@ -205,7 +207,7 @@ def test_editing_address_during_discovery_discards_stale_result(qapp, window, wo
 def test_config_conflict_during_auto_setup_preserves_external_change(qapp, window, workflow, monkeypatch):
     _, page = open_models_page(window)
     card = page.comfyui_settings
-    async def discover(address):
+    async def discover(address, **kwargs):
         import yaml
         data = read_mapping(page.config_path())
         data["external"] = True
@@ -220,3 +222,41 @@ def test_config_conflict_during_auto_setup_preserves_external_change(qapp, windo
     assert "设置已变更" in card.status.text()
     assert read_mapping(page.config_path())["external"] is True
     assert card.workflow == {} and not page.providers_changed()
+
+
+def test_discovery_authenticates_and_keeps_credentials(monkeypatch, workflow):
+    import base64
+    expected = "Basic " + base64.b64encode(b"alice:s3cret").decode()
+    seen = []
+    def handle(request):
+        seen.append(request.headers.get("authorization"))
+        if request.url.path == "/system_stats":
+            return httpx.Response(200, json={"system": {}, "devices": []})
+        return httpx.Response(200, json=history(workflow))
+    mock_server(monkeypatch, handle)
+    settings = asyncio.run(comfy.discover_settings("http://192.168.1.50:8188",
+                                                   auth=("alice", "s3cret")))
+    assert set(seen) == {expected}
+    assert (settings["auth_user"], settings["auth_password"]) == ("alice", "s3cret")
+    # 没填认证时不能往配置里塞空字段。
+    plain = comfy.settings_from_history("http://192.168.1.50:8188", history(workflow))
+    assert "auth_user" not in plain and "auth_password" not in plain
+
+
+def test_discovery_authenticates_and_keeps_credentials(monkeypatch, workflow):
+    import base64
+    expected = "Basic " + base64.b64encode(b"alice:s3cret").decode()
+    seen = []
+    def handle(request):
+        seen.append(request.headers.get("authorization"))
+        if request.url.path == "/system_stats":
+            return httpx.Response(200, json={"system": {}, "devices": []})
+        return httpx.Response(200, json=history(workflow))
+    mock_server(monkeypatch, handle)
+    settings = asyncio.run(comfy.discover_settings("http://192.168.1.50:8188",
+                                                   auth=("alice", "s3cret")))
+    assert set(seen) == {expected}
+    assert (settings["auth_user"], settings["auth_password"]) == ("alice", "s3cret")
+    # 没填认证时不能往配置里塞空字段。
+    plain = comfy.settings_from_history("http://192.168.1.50:8188", history(workflow))
+    assert "auth_user" not in plain and "auth_password" not in plain

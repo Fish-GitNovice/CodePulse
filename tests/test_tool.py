@@ -32,6 +32,51 @@ def test_registry_definitions_and_enable_disable(tmp_path):
     assert registry.get('write').requires_permission
 
 
+@pytest.mark.parametrize('read_only', [False, True])
+def test_filtered_definitions_skip_unselected_schemas_and_keep_system_tools(tmp_path, read_only):
+    class Selected(BaseTool):
+        name = 'selected'
+        read_only = True
+        parameters = {'type': 'object', 'properties': {'value': {'type': 'string'}}}
+
+    class System(Selected):
+        name = 'system'
+        is_system = True
+
+    class Hidden(BaseTool):
+        name = 'hidden'
+
+        @property
+        def parameters(self):
+            raise AssertionError('unselected schema must not be accessed')
+
+    class Disabled(Hidden):
+        name = 'disabled'
+
+    registry = Registry(tmp_path)
+    for cls in (Selected, System, Hidden, Disabled):
+        registry.register(cls(tmp_path))
+    registry.disable('disabled')
+    assert registry.names() == ['selected', 'system', 'hidden']
+    definitions = registry.definitions_filtered(['selected', 'disabled'], read_only_only=read_only)
+    assert [item['name'] for item in definitions] == ['selected', 'system']
+    definitions[0]['input_schema']['properties'].clear()
+    assert registry.get('selected').parameters['properties']
+    assert [item['name'] for item in registry.definitions_filtered([])] == ['system']
+
+
+def test_filtered_definitions_apply_plan_mode_to_system_tools(tmp_path):
+    class MutatingSystem(BaseTool):
+        name = 'system_write'
+        is_system = True
+        read_only = False
+
+    registry = Registry(tmp_path)
+    registry.register(MutatingSystem(tmp_path))
+    assert len(registry.definitions_filtered([])) == 1
+    assert registry.definitions_filtered([], read_only_only=True) == []
+
+
 def test_deliver_registers_real_files_inside_and_outside_the_project(tmp_path):
     registry = new_default_registry(tmp_path)
     homework = tmp_path / '作业.txt'
@@ -84,6 +129,42 @@ def test_read_limits_binary_missing_and_directory(tmp_path):
     assert run(registry, 'read', {'path': 'binary'}).code == 'binary_file'
     assert run(registry, 'read', {'path': 'missing'}).is_error
     assert run(registry, 'read', {'path': '.'}).is_error
+
+
+@pytest.mark.parametrize('suffix', [b'', b'x' * 100])
+@pytest.mark.parametrize('corrupt', [b'\xff', b'\xe4\xb8', b'\xed\xa0\x80'])
+def test_read_rejects_invalid_utf8_even_when_byte_truncated(tmp_path, monkeypatch, suffix, corrupt):
+    from codepulse.tool import files
+    monkeypatch.setattr(files, 'MAX_READ_BYTES', 64)
+    (tmp_path / 'bad.csv').write_bytes(b'id,value\n1,' + corrupt + b'\n' + suffix)
+    result = run(new_default_registry(tmp_path), 'read', {'path': 'bad.csv'})
+    assert result.is_error and result.code == 'decode_error'
+    assert 'UTF-8' in result.content and result.file_snapshot is None
+
+
+@pytest.mark.parametrize('char', ['é', '中', '😀'])
+@pytest.mark.parametrize('bom', [b'', b'\xef\xbb\xbf'])
+def test_read_buffers_only_incomplete_utf8_at_byte_boundary(tmp_path, monkeypatch, char, bom):
+    from codepulse.tool import files
+    monkeypatch.setattr(files, 'MAX_READ_BYTES', 64)
+    encoded = char.encode('utf-8')
+    prefix = bom + b'header\n'
+    padding = b'a' * (64 - len(prefix) - 1)
+    (tmp_path / 'valid.txt').write_bytes(prefix + padding + encoded + b'\nlast\n')
+    registry = new_default_registry(tmp_path)
+    first = run(registry, 'read', {'path': 'valid.txt'})
+    assert not first.is_error and 'offset=2' in first.content
+    assert '\ufffd' not in first.content and first.file_snapshot is None
+    following = run(registry, 'read', {'path': 'valid.txt', 'offset': 2})
+    assert not following.is_error and char in following.content
+    last = run(registry, 'read', {'path': 'valid.txt', 'offset': 3})
+    assert not last.is_error and 'last' in last.content
+
+
+def test_read_rejects_incomplete_utf8_at_real_eof(tmp_path):
+    (tmp_path / 'bad.txt').write_bytes(b'header\nvalue\xe4\xb8')
+    result = run(new_default_registry(tmp_path), 'read', {'path': 'bad.txt'})
+    assert result.is_error and result.code == 'decode_error'
 
 
 def test_read_defaults_to_one_full_page_but_allows_explicit_larger_ranges(tmp_path):

@@ -326,7 +326,7 @@ class ProfileTests(TestCase):
         self.assertEqual(data["username"], "new_name")
         self.assertEqual(data["nickname"], "new_name")
         with Image.open(io.BytesIO(base64.b64decode(data["avatar_url"].split(",")[1]))) as image:
-            self.assertEqual(image.size, (256, 256))
+            self.assertEqual(image.size, (512, 512))
         self.user.refresh_from_db()
         self.assertEqual(self.user.avatar_url, data["avatar_url"])
         self.assertEqual(self.user.auth_version, 1)

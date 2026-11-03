@@ -149,7 +149,7 @@ class BuiltinToolsSection:
         button.setObjectName(name)
         button.setCursor(Qt.CursorShape.PointingHandCursor)
         theme.style_widget(button, 'QPushButton { color:@ink_soft; background:@sheet;'
-                           ' border:1px solid @line_strong; border-radius:8px; padding:7px 14px; }'
+                           ' border:1px solid @border_strong; border-radius:8px; padding:7px 14px; }'
                            ' QPushButton:hover { color:@ink; background:@hover; }'
                            ' QPushButton:focus { border-color:@focus; }'
                            ' QPushButton:disabled { color:@faint; }')

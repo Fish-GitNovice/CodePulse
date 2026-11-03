@@ -144,9 +144,14 @@ def test_settings_adapts_to_host_size_without_scaling_text_or_losing_edits(windo
         window.resize(width, height)
         QApplication.processEvents()
         assert window.frameGeometry().contains(page.frameGeometry())
-        assert page.width() <= min(1040, round(width * .86))
-        assert page.height() <= min(760, round(height * .88))
-        assert page.width() >= 560 and page.height() >= 360
+        # 面板是浮在主窗上的一扇窗：四周要真的露出应用背景，不能是「按比例
+        # 缩放到 86%」——那样任何窗口下都读作铺满。
+        assert page.width() <= min(desktop_settings_window.PANEL_MAX_WIDTH,
+                                   width - 2 * desktop_settings_window.PANEL_GUTTER_X)
+        assert page.height() <= min(desktop_settings_window.PANEL_MAX_HEIGHT,
+                                    height - 2 * desktop_settings_window.PANEL_GUTTER_Y)
+        assert page.width() >= desktop_settings_window.PANEL_MIN_WIDTH
+        assert page.height() >= desktop_settings_window.PANEL_MIN_HEIGHT
         assert search.font() == font and search.text() == '模型'
         assert nav.currentRow() == category_row('models')
         assert window._settings_dialog is page

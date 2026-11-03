@@ -105,7 +105,7 @@ def test_heading_and_bold_text_keep_the_body_rendering_settings(window):
     for mode in ('light', 'dark', 'light'):
         window.apply_theme(mode)
         fragments = list(text_fragments(message.body))
-        regular = next(fmt for text, fmt in fragments if fmt.fontWeight() == 400)
+        regular = next(fmt for text, fmt in fragments if fmt.fontWeight() == typography.font_weight())
         bold = [fmt for text, fmt in fragments if fmt.fontWeight() >= 600]
         assert len(bold) >= 2
         for fmt in bold:
@@ -123,3 +123,36 @@ def test_tool_output_keeps_regular_monospace_under_rounded_parent_qss(window):
     assert font.families()[0] == "Consolas"
     assert font.weight() == 400
     assert font.styleStrategy() == typography.text_font(14, mono=True).styleStrategy()
+
+
+def test_interface_family_stays_separate_from_reading_and_code_across_refreshes(window):
+    from PySide6.QtGui import QFontInfo
+    from codepulse.desktop_popup import refresh_popup_fonts
+    from codepulse.font_catalog import UI_FONT_FAMILY
+    from codepulse.glass.controls import GlassSessionPopup
+
+    message = window._start_message('assistant', '正文 **重点** 与 `inline code`')
+    window._open_settings_now()
+    page = window._settings_dialog
+    label = next(label for label in page.findChildren(QLabel) if label.text() == '字号大小')
+    menu = GlassSessionPopup(window, [('打开文件夹', lambda: None)])
+    try:
+        for size, family, mode in [(12, 'Segoe UI', 'light'), (24, typography.FONT_FAMILY, 'dark'),
+                                   (18, 'Segoe UI', 'light')]:
+            window._apply_appearance(replace(window.preferences, chat_font_family=family, chat_font_size=size))
+            window.apply_theme(mode)
+            refresh_popup_fonts(menu)
+            QApplication.processEvents()
+            for widget in (window, label, menu.rows[0], window.recent_heading):
+                widget.ensurePolished()
+                assert QFontInfo(widget.font()).family() == UI_FONT_FAMILY
+            assert window.input.font().families()[0] == family
+            assert window.input.font().pixelSize() == size
+            fragments = list(text_fragments(message.body))
+            assert all(fmt.fontFamilies()[0] == ('Consolas' if fmt.fontFixedPitch() else family)
+                       for _, fmt in fragments)
+            assert any(fmt.fontFixedPitch() for _, fmt in fragments)
+            assert any(fmt.fontWeight() == 700 for _, fmt in fragments)
+    finally:
+        menu.close()
+        page.reject()

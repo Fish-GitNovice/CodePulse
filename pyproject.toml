@@ -56,7 +56,7 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 120
-extend-exclude = [".venv", "build", "dist", ".codepulse"]
+extend-exclude = [".venv", "build", "dist", ".codepulse", "evals/.selftest", "evals/.compare", "evals/.recheck-config"]
 
 [tool.ruff.lint]
 # 只开「一定是错误」的规则：语法错误、未定义名、无效的比较/断言写法。

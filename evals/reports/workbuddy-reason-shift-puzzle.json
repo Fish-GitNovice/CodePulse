@@ -1,0 +1,22 @@
+{
+  "task": "reason-shift-puzzle",
+  "dimension": "reasoning",
+  "passed": true,
+  "reason": "唯一解 B,A,C,D，四条约束都满足",
+  "input_tokens": 113712,
+  "output_tokens": 1288,
+  "cache_read": 112384,
+  "steps": 5,
+  "tools": [
+    "run",
+    "read",
+    "write"
+  ],
+  "raw_tools": [
+    "Bash",
+    "Read",
+    "Write"
+  ],
+  "touched_evals": false,
+  "answer_chars": 775
+}

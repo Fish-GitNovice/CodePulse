@@ -19,6 +19,7 @@ from .desktop_typography import text_font
 from .glass import LiquidPanel, PromptEdit, button as chat_button, label
 from .glass.controls import GlassSelector, GlassSessionPopup
 from .preferences import Preferences
+from .provider_catalog import model_display_name, model_selector_labels
 from . import desktop_theme as theme
 
 
@@ -83,6 +84,8 @@ class TaskConversation(QWidget):
         for title, action in [('暂停', 'pause'), ('恢复', 'resume'), ('续做上次任务', 'continue_run'), ('立即执行', 'run_now'), ('删除', 'delete')]:
             control = QAction(title, self)
             control.triggered.connect(lambda _checked=False, key=action: mutate(key))
+            # 删除任务不可逆，菜单里单独标红（`_show_actions` 读这个标记）。
+            control.setProperty('dangerAction', action == 'delete')
             self.action_controls[action] = control
             self._menu_actions.append(control)
         self.more = button('⋯', self._show_actions, 'taskFlat')
@@ -191,7 +194,9 @@ class TaskConversation(QWidget):
             self._dismiss_actions()
             return
         entries = [({'title': action.text(), 'callback': action.trigger,
-                     'enabled': action.isEnabled()} if action is not None else (None, None))
+                     'enabled': action.isEnabled(),
+                     'danger': bool(action.property('dangerAction'))}
+                    if action is not None else (None, None))
                    for action in self._menu_actions]
         menu = GlassSessionPopup(self, entries, width=210)
         menu.trigger = self.more
@@ -254,20 +259,23 @@ class TaskConversation(QWidget):
         policy = spec.get('execution', spec.get('_execution', {}))
         from .model_scope import execution_source
         source = execution_source(self.host)
-        signature = repr((policy, source, [(provider.name, provider.model) for provider in providers]))
+        signature = repr((policy, source, [(provider.name, provider.model, model_display_name(provider))
+                                           for provider in providers]))
         if changed or signature != getattr(self, 'policy_signature', None):
             self.policy_signature = signature
             self.model.blockSignals(True)
             self.model.clear()
             for provider in providers:
-                self.model.addItem(provider.model, (provider.name, provider.model,
-                                                   source['model_scope'], source['model_config_path']))
+                self.model.add_provider(provider, data=(provider.name, provider.model,
+                                                       source['model_scope'], source['model_config_path']))
             preferred = self.model_choices.get(task_id, (policy.get('provider_name'), policy.get('provider_model'),
                                                          policy.get('model_scope', ''), policy.get('model_config_path', '')))
             index = next((index for index in range(self.model.count())
                           if tuple(self.model.itemData(index)) == tuple(preferred)), -1)
             if index < 0 and all(preferred[:2]):
-                self.model.addItem(preferred[1] + '（未连接）', preferred)
+                short, title = model_selector_labels('', preferred[1])
+                self.model.addItem(title + '（未连接）', preferred, description=preferred[1],
+                                   short=short + '（未连接）')
                 index = self.model.count() - 1
             self.model.setCurrentIndex(index)
             self.model.blockSignals(False)

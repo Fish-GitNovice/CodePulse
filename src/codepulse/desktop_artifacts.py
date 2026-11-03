@@ -14,7 +14,7 @@ from .artifacts import (ARTIFACT_TOOLS, IMPLICIT_ARTIFACT_TOOLS, artifact_path, 
                         history_artifacts, verification_note)
 from .desktop_popup import PopupToggle, popup_open
 from .desktop_tooltip import anchored_position
-from .desktop_typography import draw_text_centred, text_font
+from .desktop_typography import draw_text_centred, control_font
 
 __all__ = ['ARTIFACT_TOOLS', 'IMPLICIT_ARTIFACT_TOOLS', 'ArtifactCard', 'ArtifactPanel', 'artifact_icon',
            'artifact_note', 'artifact_path', 'event_artifact', 'file_size', 'history_artifact_entries',
@@ -101,7 +101,7 @@ class ArtifactCard(QPushButton):
         self.more_button = QPushButton('⋯', self)
         self.more_button.setObjectName('artifactMore')
         self.more_button.setFixedSize(24, 24)
-        self.more_button.setFont(text_font(18))
+        self.more_button.setFont(control_font(18))
         self.more_button.setToolTip('更多文件操作')
         self.more_button.setAccessibleName(f'{path.name}，更多文件操作')
         self.more_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -208,13 +208,13 @@ class ArtifactCard(QPushButton):
                        QRect(ui_px(14), (self.height()-icon_size)//2, icon_size, icon_size))
             text_left = ui_px(56)
             text_width = max(0, self.width() - text_left - self.more_button.width() - ui_px(28))
-            font = text_font(15)
+            font = control_font(15)
             font.setBold(True)
             painter.setFont(font)
             painter.setPen(theme.token_color('ink'))
             label = painter.fontMetrics().elidedText(self.path.name, Qt.TextElideMode.ElideMiddle, text_width)
             draw_text_centred(painter, QRect(text_left, ui_px(15), text_width, ui_px(26)), label)
-            painter.setFont(text_font(13))
+            painter.setFont(control_font(13))
             painter.setPen(theme.token_color('muted'))
             detail = painter.fontMetrics().elidedText(self.size_text, Qt.TextElideMode.ElideRight, text_width)
             draw_text_centred(painter, QRect(text_left, ui_px(43), text_width, ui_px(22)), detail)

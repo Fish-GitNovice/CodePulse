@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 
 from .automation.client import call, ensure_service
 from .automation.paths import automation_home
-from .desktop_typography import text_font
+from .desktop_typography import control_font
 from .desktop_workspace_data import WorkspaceJob
 from .desktop_automation_ui import TaskForm, TaskGallery, TaskListDelegate, WEEKEND_PROMPT, button, scroll_page, style_workspace
 from .desktop_automation_chat import TaskConversation, next_time
@@ -39,7 +39,7 @@ class AutomationPage(QWidget):
         self.host = window
         self.project = window.project
         self.setObjectName('automationPage')
-        self.setFont(text_font(14))
+        self.setFont(control_font(14))
         self.jobs = {}
         self.data = {}
         self.details = {}

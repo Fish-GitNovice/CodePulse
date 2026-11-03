@@ -34,8 +34,9 @@ from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QMenu
 
 from . import desktop_theme as theme
+from .font_catalog import UI_FONT_STACK_CSS
 from .desktop_popup import paint_popup_shadow
-from .desktop_typography import BODY_SIZE, FONT_STACK_CSS, text_font
+from .desktop_typography import BODY_SIZE, control_font
 
 # 与 `GlassSessionPopup` 的 12 对齐：参考稿（2026-11-02）里菜单卡片的圆角明显比
 # 行内的 hover 块钝，10 和 8px 的行内圆角放在一起几乎分不出来。
@@ -76,7 +77,7 @@ def menu_style(items: str = "", *, font_size: int = BODY_SIZE, radius: int = MEN
         panel = (f"QMenu {{ background: @sheet; color: @ink; border: 1px solid @border;"
                  f" border-radius: {radius}px; padding: {pad}px;")
     return (panel
-            + f" font-family: {FONT_STACK_CSS}; font-size: {font_size}px; font-weight: 400; }}"
+            + f" font-family: {UI_FONT_STACK_CSS}; font-size: {font_size}px; font-weight: 500; }}"
             + items)
 
 
@@ -94,7 +95,7 @@ class RoundedMenu(QMenu):
         self.setWindowFlags(Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint
                             | Qt.WindowType.NoDropShadowWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setFont(text_font())
+        self.setFont(control_font())
 
     def showEvent(self, event):
         super().showEvent(event)

@@ -244,3 +244,162 @@ def test_import_normal_canvas_and_oversized_workflow_are_rejected(tmp_path, monk
     monkeypatch.setattr(comfy, "MAX_WORKFLOW_BYTES", 8)
     with pytest.raises(ConfigError, match="超过"):
         comfy.read_workflow(path)
+
+
+# ── ComfyUI 开了访问密码（HTTP Basic）时的连通性 ──────────────────
+
+def _basic(user, password):
+    import base64
+    return "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+
+
+@pytest.mark.parametrize("address,clean,expected", [
+    ("https://alice:s3cret@comfyui-pc.tail40c156.ts.net/5XRqVDch", 
+     "https://comfyui-pc.tail40c156.ts.net/5XRqVDch", ("alice", "s3cret")),
+    ("http://user%40corp:p%2Fss@10.0.0.7:8188", "http://10.0.0.7:8188", ("user@corp", "p/ss")),
+    ("http://10.0.0.7:8188", "http://10.0.0.7:8188", None),
+    ("not-a-url", "not-a-url", None),
+])
+def test_address_credentials_are_split_out(address, clean, expected):
+    assert comfy.split_credentials(address) == (clean, expected)
+
+
+def test_generation_sends_basic_auth_on_every_request(tmp_path, monkeypatch, config, pixels):
+    settings = dict(config.comfyui, auth_user="alice", auth_password="s3cret")
+    images.save_image_config(tmp_path / ".codepulse/config.yaml", replace(config, comfyui=settings))
+    seen = []
+
+    def handle(request):
+        seen.append((request.url.path, request.headers.get("authorization")))
+        if request.url.path == "/prompt":
+            return httpx.Response(200, json={"prompt_id": "job-123"})
+        if request.url.path == "/history/job-123":
+            return httpx.Response(200, json=completed())
+        assert request.url.path == "/view"
+        return httpx.Response(200, content=pixels)
+
+    mock_server(monkeypatch, handle)
+    result = asyncio.run(GenerateImage(tmp_path).execute({"prompt": "draw", "path": "monkey.png"}))
+    assert not result.is_error, result.content
+    assert seen and {value for _, value in seen} == {_basic("alice", "s3cret")}
+
+
+def test_auth_password_may_reference_an_environment_variable(monkeypatch):
+    monkeypatch.setenv("CP_COMFY_PW", "from-env")
+    assert comfy.connection_auth({"auth_user": "bob", "auth_password": "${CP_COMFY_PW}"}) == ("bob", "from-env")
+    monkeypatch.delenv("CP_COMFY_PW")
+    with pytest.raises(ConfigError, match="环境变量"):
+        comfy.connection_auth({"auth_user": "bob", "auth_password": "${CP_COMFY_PW}"})
+    assert comfy.connection_auth({}) is None
+
+
+def test_missing_credentials_get_an_actionable_hint(monkeypatch):
+    mock_server(monkeypatch, lambda request: httpx.Response(
+        401, text="Authentication required.",
+        headers={"WWW-Authenticate": 'Basic realm="ComfyUI"'}))
+    with pytest.raises(images.ImageGenerationError, match="访问认证"):
+        asyncio.run(comfy.probe("http://localhost:8188"))
+
+
+def test_probe_sends_configured_credentials(monkeypatch):
+    seen = []
+    def handle(request):
+        seen.append(request.headers.get("authorization"))
+        return httpx.Response(200, json={"system": {}, "devices": []})
+    mock_server(monkeypatch, handle)
+    asyncio.run(comfy.probe("http://localhost:8188", auth=("alice", "s3cret")))
+    assert seen == [_basic("alice", "s3cret")]
+
+
+# ── ComfyUI 开了访问密码（HTTP Basic）时的连通性 ──────────────────
+
+def _basic(user, password):
+    import base64
+    return "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+
+
+@pytest.mark.parametrize("address,clean,expected", [
+    ("https://alice:s3cret@comfyui-pc.tail40c156.ts.net/5XRqVDch", 
+     "https://comfyui-pc.tail40c156.ts.net/5XRqVDch", ("alice", "s3cret")),
+    ("http://user%40corp:p%2Fss@10.0.0.7:8188", "http://10.0.0.7:8188", ("user@corp", "p/ss")),
+    ("http://10.0.0.7:8188", "http://10.0.0.7:8188", None),
+    ("not-a-url", "not-a-url", None),
+])
+def test_address_credentials_are_split_out(address, clean, expected):
+    assert comfy.split_credentials(address) == (clean, expected)
+
+
+def test_generation_sends_basic_auth_on_every_request(tmp_path, monkeypatch, config, pixels):
+    settings = dict(config.comfyui, auth_user="alice", auth_password="s3cret")
+    images.save_image_config(tmp_path / ".codepulse/config.yaml", replace(config, comfyui=settings))
+    seen = []
+
+    def handle(request):
+        seen.append((request.url.path, request.headers.get("authorization")))
+        if request.url.path == "/prompt":
+            return httpx.Response(200, json={"prompt_id": "job-123"})
+        if request.url.path == "/history/job-123":
+            return httpx.Response(200, json=completed())
+        assert request.url.path == "/view"
+        return httpx.Response(200, content=pixels)
+
+    mock_server(monkeypatch, handle)
+    result = asyncio.run(GenerateImage(tmp_path).execute({"prompt": "draw", "path": "monkey.png"}))
+    assert not result.is_error, result.content
+    assert seen and {value for _, value in seen} == {_basic("alice", "s3cret")}
+
+
+def test_auth_password_may_reference_an_environment_variable(monkeypatch):
+    monkeypatch.setenv("CP_COMFY_PW", "from-env")
+    assert comfy.connection_auth({"auth_user": "bob", "auth_password": "${CP_COMFY_PW}"}) == ("bob", "from-env")
+    monkeypatch.delenv("CP_COMFY_PW")
+    with pytest.raises(ConfigError, match="环境变量"):
+        comfy.connection_auth({"auth_user": "bob", "auth_password": "${CP_COMFY_PW}"})
+    assert comfy.connection_auth({}) is None
+
+
+def test_missing_credentials_get_an_actionable_hint(monkeypatch):
+    mock_server(monkeypatch, lambda request: httpx.Response(
+        401, text="Authentication required.",
+        headers={"WWW-Authenticate": 'Basic realm="ComfyUI"'}))
+    with pytest.raises(images.ImageGenerationError, match="访问认证"):
+        asyncio.run(comfy.probe("http://localhost:8188"))
+
+
+def test_probe_sends_configured_credentials(monkeypatch):
+    seen = []
+    def handle(request):
+        seen.append(request.headers.get("authorization"))
+        return httpx.Response(200, json={"system": {}, "devices": []})
+    mock_server(monkeypatch, handle)
+    asyncio.run(comfy.probe("http://localhost:8188", auth=("alice", "s3cret")))
+    assert seen == [_basic("alice", "s3cret")]
+
+
+def test_slow_tunnel_download_gets_a_generous_read_timeout(monkeypatch, config, pixels):
+    """隧道实测 10–20 KB/s：读超时若是 30 秒，任务跑完也会下载失败。"""
+    captured = {}
+    handler_calls = []
+
+    def handle(request):
+        handler_calls.append(request.url.path)
+        if request.url.path == "/prompt":
+            return httpx.Response(200, json={"prompt_id": "job-123"})
+        if request.url.path == "/history/job-123":
+            return httpx.Response(200, json=completed())
+        return httpx.Response(200, content=pixels)
+
+    real = httpx.AsyncClient
+    def factory(**kwargs):
+        captured.update(kwargs)
+        return real(transport=httpx.MockTransport(handle), **kwargs)
+
+    monkeypatch.setattr(comfy.httpx, "AsyncClient", factory)
+    monkeypatch.setattr(comfy, "POLL_INTERVAL", 0)
+    settings = dict(config.comfyui, timeout=600)  # 默认等待上限，慢链路才有下载余量
+    graph = comfy.prepare_workflow(settings, "draw", "auto")
+    asyncio.run(comfy.submit_workflow(settings, graph, comfy._image_reference,
+                                      images.MAX_IMAGE_BYTES))
+    timeout = captured["timeout"]
+    assert isinstance(timeout, httpx.Timeout) and timeout.read >= 300
+    assert handler_calls[-1] == "/view"

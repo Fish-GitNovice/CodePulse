@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 
 from .agent.decision import Clarification
 from . import desktop_theme as theme
-from .desktop_typography import FONT_STACK_CSS
+from .font_catalog import UI_FONT_STACK_CSS
 
 
 QUESTION_STYLE = """
@@ -31,7 +31,7 @@ QPushButton#clarificationSubmit { background:@ink; color:@canvas;
     border:none; border-radius:8px; padding:7px 14px; font-size:13px; }
 QPushButton#clarificationSubmit:disabled { background:@selected; color:@muted; }
 QPushButton#clarificationDismiss { color:@muted; background:transparent; border:none; padding:0; }
-""".replace('__QUESTION_FONT__', FONT_STACK_CSS)
+""".replace('__QUESTION_FONT__', UI_FONT_STACK_CSS)
 
 
 def pending_question(conversation):

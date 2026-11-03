@@ -107,6 +107,7 @@ def test_comfy_form_can_be_reached_and_fits_settings_width(qapp, window, tmp_pat
     dialog, page = open_models_page(window)
     dialog.findChild(QListWidget, "settingsCategories").setCurrentRow(category_row("models"))
     card = prepare_card(page, workflow)
+    card.drawer_toggle.click()  # 卡片默认收起，点开抽屉才能看到表单
     qapp.processEvents()
     assert card.isVisible() and card.details.isVisible()
     assert card.width() <= dialog.width()
@@ -118,17 +119,21 @@ def test_media_cards_summarise_then_expand_in_place(qapp, window, workflow):
     _, page = open_models_page(window)
     image = prepare_card(page, workflow)
     video = page.video_settings
-    # 图片卡片默认展开（第一次进来就看得见该填哪儿），视频卡片默认收起。
-    assert not image.details.isHidden() and video.details.isHidden()
-    assert image.drawer_toggle.text() == "收起" and video.drawer_toggle.text() == "配置"
+    # 两张卡片默认都收起（打开设置只给一行摘要），点开才展开各自抽屉。
+    assert image.details.isHidden() and video.details.isHidden()
+    assert image.drawer_toggle.text() == "配置" and video.drawer_toggle.text() == "配置"
+    image.drawer_toggle.click()
+    assert not image.details.isHidden() and image.drawer_toggle.text() == "收起"
+    image.drawer_toggle.click()
+    assert image.details.isHidden() and image.drawer_toggle.text() == "配置"
     video.drawer_toggle.click()
     assert not video.details.isHidden() and video.drawer_toggle.text() == "收起"
     video.drawer_toggle.click()
     assert video.details.isHidden() and video.drawer_toggle.text() == "配置"
     # 抽屉里只有字段本身：没有额外提示行，也没有第二个「收起」入口。
     assert [b for b in video.details.findChildren(QPushButton) if not b.isHidden()] == [video.auto_button]
-    # 摘要行：方式徽标 + 状态 + 地址。
-    assert image.badge.text() == "ComfyUI · 本机或局域网"
+    # 摘要行：方式徽标（收起态宽度不够会省略，所以读完整文本）+ 状态 + 地址。
+    assert image.badge.full_text() == "ComfyUI · 本机或局域网"
     assert image.endpoint.full_text().rstrip("/") == "http://192.168.1.50:8188"
     assert image.state.text() == "已配置" and image.state.property("mediaTone") == "ok"
 
@@ -160,3 +165,71 @@ def test_video_address_follows_image_until_unlinked(qapp, window):
     sync.setChecked(True)
     assert video.server.text() == "http://10.0.0.8:8188"
     assert not page.providers_changed()
+
+
+# ── 开了访问密码的 ComfyUI：地址里粘凭据也能用 ───────────────────
+
+def test_pasted_credentials_leave_the_address_and_are_saved(qapp, window, workflow):
+    from PySide6.QtWidgets import QLineEdit
+    _, page = open_models_page(window)
+    card = prepare_card(page, workflow)
+    card.server.setText("https://alice:s3cret@comfyui-pc.tail40c156.ts.net/5XRqVDch")
+    # 地址框只剩干净地址，凭据搬进两个输入框；密码框打点。
+    assert card.server.text() == "https://comfyui-pc.tail40c156.ts.net/5XRqVDch"
+    assert (card.auth_user.text(), card.auth_password.text()) == ("alice", "s3cret")
+    assert card.auth_password.echoMode() == QLineEdit.EchoMode.Password
+    assert "s3cret" not in card.endpoint.full_text()
+    assert card.save(), card.status.text()
+    saved = load_image_config(page.config_path()).comfyui
+    assert saved["base_url"] == "https://comfyui-pc.tail40c156.ts.net/5XRqVDch"
+    assert (saved["auth_user"], saved["auth_password"]) == ("alice", "s3cret")
+    assert "s3cret" not in page.config_path().read_text(encoding="utf-8").split("auth_password")[0]
+
+
+def test_username_without_password_is_refused(qapp, window, workflow):
+    _, page = open_models_page(window)
+    card = prepare_card(page, workflow)
+    card.auth_user.setText("alice")
+    assert card.save() is False
+    assert "密码" in card.status.text()
+
+
+def test_auth_fields_round_trip_through_the_page(qapp, window, workflow):
+    dialog, page = open_models_page(window)
+    card = prepare_card(page, workflow)
+    card.auth_user.setText("alice")
+    card.auth_password.setText("s3cret")
+    assert card.save(), card.status.text()
+    dialog.reject()
+    _, reopened = open_models_page(window)
+    reopened_card = reopened.comfyui_settings
+    assert (reopened_card.auth_user.text(), reopened_card.auth_password.text()) == ("alice", "s3cret")
+    assert reopened_card.configuration()["comfyui"]["auth_user"] == "alice"
+
+
+def test_video_inherits_image_credentials_while_linked(qapp, window):
+    _, page = open_models_page(window)
+    image, video = page.comfyui_settings, page.video_settings
+    image.server.setText("http://alice:s3cret@10.0.0.7:8188")
+    assert (video.auth_user.text(), video.auth_password.text()) == ("alice", "s3cret")
+    assert not video.auth_user.isEnabled() and not video.auth_password.isEnabled()
+    page._media_section.sync.setChecked(False)
+    assert video.auth_user.isEnabled() and video.auth_password.isEnabled()
+
+
+def test_editing_only_credentials_marks_the_card_unsaved(qapp, window, workflow):
+    _, page = open_models_page(window)
+    card = prepare_card(page, workflow)
+    assert card.state.text() == "已配置"
+    card.auth_user.setText("alice")
+    card.auth_password.setText("s3cret")
+    assert card.state.text() == "待保存" and card.state.property("mediaTone") == "warn"
+
+
+def test_editing_only_credentials_marks_the_card_unsaved(qapp, window, workflow):
+    _, page = open_models_page(window)
+    card = prepare_card(page, workflow)
+    assert card.state.text() == "已配置"
+    card.auth_user.setText("alice")
+    card.auth_password.setText("s3cret")
+    assert card.state.text() == "待保存" and card.state.property("mediaTone") == "warn"

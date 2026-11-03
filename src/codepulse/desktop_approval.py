@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QPlainT
 from . import desktop_theme as theme
 from .desktop_popup import PopupToggle, popup_open
 from .desktop_tools import tool_label
-from .desktop_typography import set_ui_height, text_font, ui_px
+from .desktop_typography import set_ui_height, control_font, ui_px
 from .glass.controls import GlassSessionPopup
 
 
@@ -61,7 +61,7 @@ class ApprovalCard(QWidget):
         self._title = title
         self.title = QLabel(title)
         self.title.setTextFormat(Qt.TextFormat.PlainText)
-        title_font = text_font(16)
+        title_font = control_font(16)
         title_font.setBold(True)
         self.title.setFont(title_font)
         theme.style_widget(self.title, 'color:@ink; background:transparent; border:none; font-size:16px; font-weight:700;')
@@ -73,7 +73,7 @@ class ApprovalCard(QWidget):
         self.details = QPlainTextEdit()
         self.details.setPlainText(text)
         self.details.setReadOnly(True)
-        self.details.setFont(text_font(13))
+        self.details.setFont(control_font(13))
         self.details.setMinimumHeight(32)
         self.details.setAccessibleName('请求内容与授权原因')
         theme.style_widget(self.details,
@@ -96,7 +96,7 @@ class ApprovalCard(QWidget):
         self.scope_button.clicked.connect(self.toggle_scope)
         PopupToggle.attach(self.scope_button, lambda: popup_open(self.popup), self.close_popup)
         for widget in (self.deny_button, self.allow_button, self.scope_button):
-            widget.setFont(text_font(14))
+            widget.setFont(control_font(14))
             set_ui_height(widget, 36)
             widget.setCursor(Qt.CursorShape.PointingHandCursor)
             widget.setAutoDefault(False)

@@ -85,6 +85,8 @@ class ProviderConfig:
     model_label: str = ""
     # Explicit opt-in for endpoints supporting constrained function arguments.
     strict_tools: bool = False
+    # Opt-in for Chat Completions endpoints supporting content cache breakpoints.
+    prompt_cache: Literal['auto', 'ephemeral'] = 'auto'
     # 地址原样使用：不做 /chat/completions 归一化。
     # 给"自建了非 OpenAI 路径"的端点用（例如自己在网关里挂了 /messages）。
     # 归一化本身在保存表单时做，这个标记的唯一作用是**别动我填的地址**。
@@ -503,6 +505,8 @@ def provider_mapping(cfg: ProviderConfig) -> dict[str, Any]:
         data["params"] = dict(cfg.params)
     if cfg.strict_tools:
         data["strict_tools"] = True
+    if cfg.prompt_cache != 'auto':
+        data['prompt_cache'] = cfg.prompt_cache
     if cfg.use_custom_protocol:
         data["use_custom_protocol"] = True
     if cfg.reasoning_efforts:
@@ -625,8 +629,15 @@ def _plaintext_secret_fields(data: dict[str, Any]) -> list[str]:
                 if _SECRET_HEADER.search(str(name)) and plain(value):
                     found.append(f"providers[{index}].headers.{name}")
     image = data.get("image_generation")
-    if isinstance(image, dict) and plain(image.get("api_key")):
-        found.append("image_generation.api_key")
+    if isinstance(image, dict):
+        if plain(image.get("api_key")):
+            found.append("image_generation.api_key")
+        comfy = image.get("comfyui")
+        if isinstance(comfy, dict) and plain(comfy.get("auth_password")):
+            found.append("image_generation.comfyui.auth_password")
+    video = data.get("video_generation")
+    if isinstance(video, dict) and plain(video.get("auth_password")):
+        found.append("video_generation.auth_password")
     return found
 
 
@@ -868,6 +879,11 @@ def _config_from_mapping(data) -> Config:
         strict_tools = item.get("strict_tools", False)
         if not isinstance(strict_tools, bool):
             raise ConfigError(f"providers[{i}].strict_tools 必须是 true 或 false")
+        prompt_cache = item.get('prompt_cache', 'auto')
+        if prompt_cache not in ('auto', 'ephemeral'):
+            raise ConfigError(f"providers[{i}].prompt_cache 必须是 auto 或 ephemeral")
+        if prompt_cache == 'ephemeral' and protocol != 'openai-compat':
+            raise ConfigError(f"providers[{i}].prompt_cache=ephemeral 仅适用于 openai-compat")
         use_custom_protocol = item.get("use_custom_protocol", False)
         if not isinstance(use_custom_protocol, bool):
             raise ConfigError(f"providers[{i}].use_custom_protocol 必须是 true 或 false")
@@ -896,6 +912,7 @@ def _config_from_mapping(data) -> Config:
                 model_label=str(item.get("model_label", "") or "").strip(),
                 summary_model=str(item.get("summary_model", "") or "").strip(),
                 strict_tools=strict_tools,
+                prompt_cache=prompt_cache,
                 use_custom_protocol=use_custom_protocol,
                 reasoning_efforts=reasoning_efforts,
                 purpose=purpose,

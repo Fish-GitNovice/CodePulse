@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, QTimer
-from PySide6.QtGui import QBrush, QCursor, QColor, QFontMetrics, QFontMetricsF, QIcon, QKeySequence, QLinearGradient, QPainter, QPen, QPixmap, QShortcut
+from PySide6.QtGui import QCursor, QFontMetrics, QFontMetricsF, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget, QTabBar, QFrame, QLayout
 from shiboken6 import isValid
 
@@ -16,7 +16,8 @@ from .desktop_project_menu import ProjectActions
 from .desktop_session_cache import session_key
 from .desktop_spinner import PERIOD as SPIN_PERIOD, paint_spinner
 from .desktop_typography import text_font
-from .desktop_ui import ui_font
+from .desktop_ui import navigation_font, ui_font
+from .font_catalog import NAVIGATION_FONT_STACK
 from .glass.chrome import SessionList
 from .session.projects import ProjectRegistry
 from .sessions import time_ago
@@ -61,15 +62,13 @@ class ConversationDelegate(QStyledItemDelegate):
     当前会话和悬停行都显示操作入口；三个圆点独立绘制，不依赖字体字形。
 
     项目树里挂在项目下面的子列表是**紧凑档**（`compactConversation`）：项目名
-    已经写在父行上，副标题再重复一遍只是噪音，所以只留一行标题、行高压到 30。
+    已经写在父行上，副标题不再重复，只保留一行标题。
     """
 
     ROW_HEIGHT = 52
-    # 紧凑行高按参考图量出来是 32（150% 屏上相邻两行文字基线相距 51px）。
-    # 30 会让整列会话比参考稿紧一档，行数一多就越差越明显。
-    # 紧凑档行高 34：参考图里空间下的会话是 51 物理px 一行（DPR1.5），
-    # 32 会让整列比空间行还挤，层级看着反了。
-    COMPACT_ROW_HEIGHT = 34
+    # At the user's 15px preference and 150% display scale, 32 design pixels
+    # become 51 physical pixels, matching the reference list's baseline rhythm.
+    COMPACT_ROW_HEIGHT = theme.SIDEBAR_ROW_HEIGHT
     # 行尾「运行中」标记是一个 0.8s 一圈的 conic 环（画法见 desktop_spinner）：
     # 16ms 一拍让它匀速转，每拍只重绘标记那一小块矩形，不碰标题和列表。
     SPIN_INTERVAL = 16
@@ -147,12 +146,12 @@ class ConversationDelegate(QStyledItemDelegate):
         return QRectF(right - 34, area.top(), 34, area.height())
 
     def _prepare_fonts(self, compact):
-        key = (compact, typography.ui_scale(), typography.FONT_STACK)
+        key = (compact, typography.ui_scale(), NAVIGATION_FONT_STACK)
         if key != self._font_key:
-            self._title_font = ui_font(13 if compact else 14, 400 if compact else 500, tracking=0)
+            self._title_font = navigation_font(13 if compact else 14)
             # 当前这条用更重的字重：参考图里选中的标题明显比其余行粗。
-            self._title_strong_font = ui_font(13 if compact else 14, 700, tracking=0)
-            self._detail_font = ui_font(10 if compact else 12, 400 if compact else 500, tracking=0)
+            self._title_strong_font = navigation_font(13 if compact else 14, 700)
+            self._detail_font = navigation_font(10 if compact else 12)
             self._title_metrics = QFontMetricsF(self._title_font)
             self._title_strong_metrics = QFontMetricsF(self._title_strong_font)
             self._detail_metrics = QFontMetricsF(self._detail_font)
@@ -184,7 +183,7 @@ class ConversationDelegate(QStyledItemDelegate):
         if selected or hovered:
             theme.paint_sidebar_row_background(painter, area)
 
-        ink = theme.token_color("ink" if compact or selected else "ink_soft")
+        ink = theme.token_color("session_title" if compact else "ink_soft")
         if selected:
             ink = theme.token_color("ink")
         title_font = self._title_strong_font if selected else self._title_font
@@ -218,7 +217,7 @@ class ConversationDelegate(QStyledItemDelegate):
             # 时间和菜单共用右侧区域，切换时保持标题宽度不变。
             stamp_right = area.right() - 6
             # 小号时间完整显示；标题在它左侧渐隐，保留一段呼吸空间。
-            reserve = round(area.right() - stamp_right + stamp_width) + typography.ui_px(8)
+            reserve = round(area.right() - stamp_right + stamp_width) + typography.ui_px(10)
         else:
             reserve = 36 if compact or show_menu else 12
         top = area.top() + (0 if compact else typography.ui_px(4))
@@ -248,26 +247,19 @@ class ConversationDelegate(QStyledItemDelegate):
         title = index.data() or ""
         painter.save()
         painter.setClipRect(title_rect, Qt.ClipOperation.IntersectClip)
-        if compact and title_metrics.horizontalAdvance(title) > title_width:
-            # Fade the glyphs themselves, so selected rows and wallpaper keep
-            # their actual background rather than receiving an opaque overlay.
-            fade = QLinearGradient(max(left, title_rect.right() - typography.ui_px(24)), 0,
-                                   title_rect.right(), 0)
-            fade.setColorAt(0, ink)
-            transparent = QColor(ink)
-            transparent.setAlpha(0)
-            fade.setColorAt(1, transparent)
-            painter.setPen(QPen(QBrush(fade), 1))
-        elif not compact:
+        if not compact:
             title = title_metrics.elidedText(title, Qt.TextElideMode.ElideRight, round(title_width))
-        typography.draw_text_centred(painter, title_rect, title,
-                                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
-                                     | Qt.TextFlag.TextSingleLine)
+        # A transparent text layer preserves hinting and the actual row fill,
+        # while avoiding Windows LCD colour fringes on the opaque sidebar.
+        typography.draw_sidebar_text(
+            painter, title_rect, title,
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextSingleLine,
+            fade_width=typography.ui_px(18) if compact and title_metrics.horizontalAdvance(title) > title_width else 0)
         painter.restore()
         if compact and stamp and not show_menu and not show_running:
             painter.setFont(self._detail_font)
             painter.setPen(theme.token_color("session_meta"))
-            typography.draw_text_centred(
+            typography.draw_sidebar_text(
                 painter, QRectF(stamp_right - stamp_width, area.top(), stamp_width, area.height()),
                 stamp, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
         if payload and not compact:
@@ -277,7 +269,7 @@ class ConversationDelegate(QStyledItemDelegate):
             detail = self._detail_metrics.elidedText(
                 f"{project}  ·  {time_ago(updated_at) if updated_at else '刚刚'}", Qt.TextElideMode.ElideRight,
                 max(1, round(area.width() - 25)))
-            typography.draw_text_centred(
+            typography.draw_sidebar_text(
                 painter, QRectF(left, area.top()+typography.ui_px(28), area.width()-25, typography.ui_px(19)),
                 detail)
         if show_menu:
@@ -726,14 +718,11 @@ class SidebarNavigation:
         for project in projects:
             self._project_row(project, grouped[project])
         if overflow > 0:
-            more = self.utility("收起" if self.spaces_show_all else f"查看更多 ({overflow})",
-                                lambda _=False: self.toggle_spaces_show_all(),
-                                "展开或收起空间列表")
+            from .desktop_aether import SidebarMoreButton
+            more = SidebarMoreButton("收起" if self.spaces_show_all else f"查看更多 ({overflow})")
+            more.setToolTip("展开或收起空间列表")
+            more.clicked.connect(lambda _=False: self.toggle_spaces_show_all())
             more.setObjectName('spacesMoreRow')
-            theme.style_widget(more,
-                "QPushButton { text-align:left; color:@muted; background:transparent; border:0;"
-                " padding:0 0 0 12px; font-size:12px; }"
-                "QPushButton:hover { color:@ink; }")
             w.project_tree_layout.addWidget(more)
         w.project_tree_layout.addStretch(1)
         # 刚建出来的控件带 WA_WState_Hidden：不 show() 的话布局把它们当空项跳过，

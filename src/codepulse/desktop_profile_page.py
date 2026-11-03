@@ -134,7 +134,7 @@ class ProfileCard(QFrame):
         row.addWidget(self.avatar)
         identity = QVBoxLayout()
         identity.setSpacing(ui_px(4))
-        self.title = _label("", "color:@ink; font-size:14px; font-weight:600;", self, elide=True)
+        self.title = _label("", "color:@ink; font-size:14px; font-weight:700;", self, elide=True)
         self.subtitle = _label("", "color:@muted; font-size:13px;", self, elide=True)
         for label in [self.title, self.subtitle]:
             label.setMinimumWidth(0)
@@ -148,9 +148,9 @@ class ProfileCard(QFrame):
         self.more.setCursor(Qt.CursorShape.PointingHandCursor)
         self.more.setAutoDefault(False)
         theme.style_widget(self.more, "QPushButton { color:@ink; background:@sheet;"
-                           " border:1px solid @line_strong; border-radius:8px;"
+                           " border:1px solid @border_strong; border-radius:8px;"
                            " font-size:13px; padding:7px 14px; }"
-                           "QPushButton:hover { background:@hover; border-color:@border_strong; }"
+                           "QPushButton:hover { background:@hover; border-color:@line_strong; }"
                            "QPushButton:focus { border-color:@focus; }"
                            "QPushButton:pressed { background:@selected; }")
         self.more.clicked.connect(self.open_editor)
@@ -194,7 +194,7 @@ class ProfileEditor(FormDialog):
         self.avatar_card = FormCard(surface="sheet_alt" if theme.is_dark() else "sheet")
         self.avatar_card.add_row(avatar_row)
         self.add_body(self.avatar_card)
-        self.add_body(_label("用户名", "color:@ink_soft; font-size:14px; font-weight:600;"))
+        self.add_body(_label("用户名", "color:@ink_soft; font-size:14px; font-weight:700;"))
         self.username_field = FormField(icon=PERSON, initial=account.username or account.nickname,
                                         placeholder="用户名", surface="shell_bg" if theme.is_dark() else "sheet")
         self.username = self.username_field.editor

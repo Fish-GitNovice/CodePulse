@@ -107,7 +107,7 @@ def test_video_inherits_image_address_until_saved(window):
 def test_auto_video_discovery_runs_off_gui_thread_and_saves(window, monkeypatch, video_settings):
     called = []
     gui_thread = threading.get_ident()
-    async def discover(address, *, media="image"):
+    async def discover(address, *, media="image", **kwargs):
         called.append((media, threading.get_ident()))
         return deepcopy(video_settings)
     monkeypatch.setattr(desktop_comfyui, "discover_settings", discover)

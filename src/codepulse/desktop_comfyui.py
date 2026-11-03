@@ -18,7 +18,8 @@ from PySide6.QtWidgets import (QApplication, QBoxLayout, QCheckBox, QComboBox, Q
                                QVBoxLayout, QWidget)
 
 from . import desktop_theme as theme
-from .comfyui_image import discover_settings, probe, validate_settings, validate_workflow
+from .comfyui_image import (auth_fields, discover_settings, probe, split_credentials, validate_settings,
+                            validate_workflow)
 from .config import ConfigError
 from .desktop_provider_editor import FeedbackLabel, action, field_label
 from .desktop_ui import draw_chevron, ui_font
@@ -36,11 +37,12 @@ def _validate(settings, media):
 class WorkflowDiscovery(QThread):
     settings_ready = Signal(object, str)
 
-    def __init__(self, address, media="image", *, existing=None):
+    def __init__(self, address, media="image", *, existing=None, auth=None):
         # The page can close while a bounded request is in flight.
         super().__init__(QApplication.instance())
         self.address = address
         self.media = media
+        self.auth = auth
         self.existing = deepcopy(existing)
         QApplication.instance().aboutToQuit.connect(self.finish_before_quit)
 
@@ -53,11 +55,10 @@ class WorkflowDiscovery(QThread):
             if self.existing is not None:
                 # Reconnecting must not replace a working graph or its defaults
                 # with an unrelated job from the server's shared history.
-                asyncio.run(probe(self.address))
+                asyncio.run(probe(self.address, auth=self.auth))
                 settings = self.existing
             else:
-                settings = asyncio.run(discover_settings(self.address, media="video") if self.media == "video" else
-                                       discover_settings(self.address))
+                settings = asyncio.run(discover_settings(self.address, media=self.media, auth=self.auth))
         except (ConfigError, ImageGenerationError) as exc:
             self.settings_ready.emit(None, str(exc))
         except Exception:
@@ -71,9 +72,10 @@ class LatencyProbe(QThread):
 
     result = Signal(bool, str, int)
 
-    def __init__(self, address):
+    def __init__(self, address, auth=None):
         super().__init__(QApplication.instance())
         self.address = address
+        self.auth = auth
         QApplication.instance().aboutToQuit.connect(self.finish_before_quit)
 
     @Slot()
@@ -83,7 +85,7 @@ class LatencyProbe(QThread):
     def run(self):
         started = time.monotonic()
         try:
-            message = asyncio.run(probe(self.address))
+            message = asyncio.run(probe(self.address, auth=self.auth))
         except (ConfigError, ImageGenerationError) as exc:
             self.result.emit(False, str(exc), 0)
         except Exception:
@@ -337,6 +339,7 @@ class ComfyUISettings(QFrame):
         self._probe = None
         self._revision = 0
         self._inherited = False
+        self._splitting = False
         self._model_combo = model_combo
 
         card = QVBoxLayout(self)
@@ -355,9 +358,13 @@ class ComfyUISettings(QFrame):
         self.backend.currentIndexChanged.connect(self._backend_changed)
         self.backend.currentIndexChanged.connect(self._edited)
         self.server.textChanged.connect(self._edited)
+        self.server.textChanged.connect(self._absorb_credentials)
+        self.auth_user.textChanged.connect(self._edited)
+        self.auth_password.textChanged.connect(self._edited)
         self.server.returnPressed.connect(self.auto_configure)
         self.drawer_toggle.clicked.connect(self.toggle_drawer)
-        self.set_drawer_open(media == "image", animate=False)
+        # 两张卡片默认都收起：打开设置时只给一行摘要，需要改地址/工作流再手动展开。
+        self.set_drawer_open(False, animate=False)
         self.set_configuration(defaults)
 
     # ── 组装 ──────────────────────────────────────────────
@@ -483,6 +490,30 @@ class ComfyUISettings(QFrame):
         self._fields = _AdaptiveFields(self._method_field, self._address_field)
         drawer.addWidget(self._fields)
 
+        # ComfyUI 开了访问密码（basic auth）时，光有地址只会拿到 401。
+        # 用户名/密码单独一行，不塞进地址里：摘要行、配置文件、tooltip 都不会漏密码。
+        self._auth_field = QWidget()
+        auth_box = QVBoxLayout(self._auth_field)
+        auth_box.setContentsMargins(0, 0, 0, 0)
+        auth_box.setSpacing(6)
+        auth_box.addWidget(field_label("访问认证（服务未开密码时留空）"))
+        auth_row = QHBoxLayout()
+        auth_row.setContentsMargins(0, 0, 0, 0)
+        auth_row.setSpacing(10)
+        suffix = "video" if self.media == "video" else "image"
+        self.auth_user = QLineEdit()
+        self.auth_user.setObjectName(f"comfyui{suffix.title()}AuthUser")
+        self.auth_user.setPlaceholderText("用户名")
+        self.auth_password = QLineEdit()
+        self.auth_password.setObjectName(f"comfyui{suffix.title()}AuthPassword")
+        self.auth_password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.auth_password.setPlaceholderText("密码，或 ${环境变量名}")
+        self.auth_password.setToolTip("地址里直接粘了 user:pass@ 时，会自动搬到这两个框里")
+        auth_row.addWidget(self.auth_user, 1)
+        auth_row.addWidget(self.auth_password, 1)
+        auth_box.addLayout(auth_row)
+        drawer.addWidget(self._auth_field)
+
         self.save_button = action("保存生图方式", self.save, primary=True)
         self.save_button.hide()
         save_row = QHBoxLayout()
@@ -531,6 +562,27 @@ class ComfyUISettings(QFrame):
         address = self._settings.get("base_url", "")
         return address.rstrip("/") if isinstance(address, str) else ""
 
+    def saved_auth(self):
+        """已保存的认证两行（视频联动时用来补齐同一个服务的凭据）。"""
+        return {key: self._settings[key] for key in ("auth_user", "auth_password")
+                if self._settings.get(key)}
+
+    def _auth_matches_saved(self):
+        """只改密码没改地址时，摘要行也要显示「待保存」。"""
+        saved = {}
+        for key, value in self.saved_auth().items():
+            if isinstance(value, str):
+                saved[key] = value.strip() if key == "auth_user" else value
+        return auth_fields(self._form_auth()) == saved
+
+    def auth_text(self):
+        """表单里当前的认证原文；联动时按原样搬给视频卡片，不做校验。"""
+        return self.auth_user.text(), self.auth_password.text()
+
+    def set_auth_text(self, user, password):
+        self.auth_user.setText(user or "")
+        self.auth_password.setText(password or "")
+
     def _set_tone(self, tone, text):
         self.dot.set_state(tone)
         if self.state.text() != text:
@@ -563,7 +615,7 @@ class ComfyUISettings(QFrame):
         saved = self.saved_address()
         if not address:
             self._set_tone("idle", "未配置")
-        elif saved and address.rstrip("/") == saved:
+        elif saved and address.rstrip("/") == saved and self._auth_matches_saved():
             self._set_tone("ok", "已配置")
         else:
             self._set_tone("warn", "待保存")
@@ -578,7 +630,8 @@ class ComfyUISettings(QFrame):
     def set_inherited(self, inherited):
         """视频地址跟随图片节点时锁住输入框，并挂上「复用图片节点」徽标。"""
         self._inherited = bool(inherited)
-        self.server.setEnabled(not self._inherited)
+        for field in (self.server, self.auth_user, self.auth_password):
+            field.setEnabled(not self._inherited)
         self.server.setToolTip("跟随图片生成使用的 ComfyUI 地址" if self._inherited else "")
         self.endpoint_field.set_inherited(self._inherited)
         self._fit_share_pill()
@@ -607,6 +660,8 @@ class ComfyUISettings(QFrame):
             self._settings["workflow"] = {}
         address = self._settings.get("base_url", "")
         self.server.setText(address if isinstance(address, str) else "")
+        self.auth_user.setText(str(self._settings.get("auth_user") or ""))
+        self.auth_password.setText(str(self._settings.get("auth_password") or ""))
         self.backend.setCurrentIndex(max(0, self.backend.findData(defaults.get("backend", "openai"))))
         self.latency.setText("")
         self._backend_changed()
@@ -616,6 +671,7 @@ class ComfyUISettings(QFrame):
         if self.media == "image":
             self._method_field.setVisible(True)
         self._address_field.setVisible(comfyui)
+        self._auth_field.setVisible(comfyui)
         self.save_button.setVisible(not comfyui)
         self.ping_button.setVisible(comfyui)
         self.refresh_model_row()
@@ -630,9 +686,40 @@ class ComfyUISettings(QFrame):
 
     # ── 保存 / 连接 ───────────────────────────────────────
 
+    def _absorb_credentials(self, text):
+        """地址里粘了 `user:pass@host` 就搬进认证框，地址框只留干净地址。
+
+        整条复制粘贴是最常见的用法，让用户自己去拆两处很容易漏。拆完地址
+        立刻重写成干净形式，摘要行和保存下来的配置里都不会出现密码。
+        """
+        if self._splitting:
+            return
+        address, auth = split_credentials(text)
+        if not auth:
+            return
+        self._splitting = True
+        try:
+            self.server.setText(address)
+            self.auth_user.setText(auth[0])
+            self.auth_password.setText(auth[1])
+        finally:
+            self._splitting = False
+
+    def _form_auth(self):
+        """当前表单里的凭据对；两处都空就是没有认证。"""
+        user = self.auth_user.text().strip()
+        password = self.auth_password.text()
+        if not user and not password.strip():
+            return None
+        return (user, password)
+
     def configuration(self):
         settings = deepcopy(self._settings)
-        settings["base_url"] = self.server.text().strip().rstrip("/")
+        address, embedded = split_credentials(self.server.text().strip())
+        settings["base_url"] = address.strip().rstrip("/")
+        settings.pop("auth_user", None)
+        settings.pop("auth_password", None)
+        settings.update(auth_fields(self._form_auth() or embedded))
         backend = self.backend.currentData()
         if backend == "comfyui":
             _validate(settings, self.media)
@@ -661,12 +748,14 @@ class ComfyUISettings(QFrame):
                 existing = configuration
         except ConfigError:
             pass
+        address, embedded = split_credentials(self.server.text().strip())
         self.auto_button.setEnabled(False)
         self.auto_button.setText("连接中…")
         self._set_tone("warn", "连接中")
         self.status.setText("正在连接并自动配置…")
         self._discovery_revision = self._revision
-        self._discovery = thread = WorkflowDiscovery(self.server.text().strip(), self.media, existing=existing)
+        self._discovery = thread = WorkflowDiscovery(
+            address, self.media, existing=existing, auth=self._form_auth() or embedded)
         thread.settings_ready.connect(self._discovery_result)
         thread.finished.connect(thread.deleteLater)
         thread.start()
@@ -686,7 +775,8 @@ class ComfyUISettings(QFrame):
         if settings is None:
             self._refresh_summary()
             self._set_tone("fail", "连接失败")
-            self.status.setText(message)
+            # 显式 fail：文案里带「成功」「未找到」时自动判色会猜错，把失败染成绿色。
+            self.status.set_state("fail", message)
             return
         previous = self._settings
         self._settings = deepcopy(settings)
@@ -705,14 +795,14 @@ class ComfyUISettings(QFrame):
     def check_connection(self):
         if self._probe is not None:
             return
-        address = self.server.text().strip()
+        address, embedded = split_credentials(self.server.text().strip())
         if not address:
             self._refresh_summary()
             self.status.setText("请先填写 ComfyUI 服务地址。")
             return
         self.ping_button.setEnabled(False)
         self._set_tone("warn", "测试中")
-        self._probe = thread = LatencyProbe(address)
+        self._probe = thread = LatencyProbe(address, self._form_auth() or embedded)
         thread.result.connect(self._probe_result)
         thread.finished.connect(thread.deleteLater)
         thread.start()

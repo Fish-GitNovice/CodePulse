@@ -13,7 +13,10 @@ def safety_margin(window_tokens: int) -> int:
 def compaction_threshold(window_tokens: int) -> int:
     window = max(1, int(window_tokens))
     if window >= AUTO_COMPACT_MIN_WINDOW:
-        return AUTO_COMPACT_TOKEN_LIMIT
+        # Preserve the established 175K / 200K headroom without capping
+        # larger models at 175K. Integer arithmetic keeps meter and runtime
+        # boundaries identical, including non-round model window sizes.
+        return window * AUTO_COMPACT_TOKEN_LIMIT // AUTO_COMPACT_MIN_WINDOW
     return max(window // 2, window - SUMMARY_OUTPUT_RESERVE - AUTO_SAFETY_MARGIN)
 
 

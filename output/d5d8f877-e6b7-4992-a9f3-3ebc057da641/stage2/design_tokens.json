@@ -1,0 +1,31 @@
+{
+  "theme_name": "business-modern",
+  "genre": "business-report",
+  "theme_file": "skills/design-token/tokens/themes/business-modern.json",
+  "css_variables": {
+    "--color-primary": "#1565C0",
+    "--color-secondary": "#0288D1",
+    "--color-accent": "#00897B",
+    "--color-text": "#212121",
+    "--color-muted": "#616161",
+    "--color-heading": "#1A237E",
+    "--color-border": "#D0D0D0",
+    "--color-surface": "#F5F7FA",
+    "--color-bg": "#FFFFFF",
+    "--ff-body": "\"宋体\", SimSun, serif",
+    "--ff-heading": "\"黑体\", SimHei, sans-serif",
+    "--ff-code": "Consolas, \"Courier New\", monospace",
+    "--fs-body": "12pt",
+    "--fs-table": "10.5pt",
+    "--fs-h2": "16pt",
+    "--fs-h3": "13pt",
+    "--spacing-paragraph": "0.75em",
+    "--spacing-section": "2.2em",
+    "--margin-page": "2.5cm",
+    "--page-content-width": "15.6cm"
+  },
+  "notes": [
+    "字体与字号按 S3 转换硬要求覆盖主题默认值：正文宋体 12pt（小四），标题黑体。主题 business-modern 原设 9pt 正文面向幻灯片式报告，不适用于 A4 文档版心。",
+    "配色、间距、页边距沿用 business-modern 令牌。"
+  ]
+}

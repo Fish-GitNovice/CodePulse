@@ -23,7 +23,8 @@ def add_image(page, model="offline-image-model"):
     editor._model.setCurrentText(model)
     editor._add_model()
     editor.save()  # 弹窗模式下「保存」才落盘
-    page.image_combo.setCurrentIndex(page.image_combo.findText(model))
+    entry = next(cfg for cfg in page.providers() if cfg.model == model)
+    page.image_combo.setCurrentIndex(page.image_combo.findData(entry.name))
     return editor
 
 
@@ -122,7 +123,7 @@ def test_multiple_image_models_default_switch_survives_reopening(qapp, window):
     assert window.provider_index == 0
     dialog.reject()
     _, reopened = open_models_page(window)
-    assert reopened.image_combo.currentText().endswith("image-two")
+    assert reopened.image_combo.currentText().endswith("Image-Two")
     assert reopened.active_combo.count() == 3
 
 
@@ -169,7 +170,7 @@ def test_inherited_name_collision_keeps_selected_model_and_connections_separate(
     save_providers(window.project, [chat, first, selected], config_path=window.user_config_path,
                    image_provider="deepseek")
     _, page = open_models_page(window)
-    assert page.image_combo.currentText().endswith("selected-image")
+    assert page.image_combo.currentText().endswith("Selected-Image")
     assert page.image_provider() == "deepseek-image"
     assert len({cfg.connection_id or cfg.name for cfg in page.providers()}) == 3
     page._edit(0)

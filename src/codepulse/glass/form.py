@@ -141,15 +141,17 @@ class FormDialog(GlassDialog):
         return widget
 
     def add_action(self, text, callback, kind="ghost"):
-        """底部动作按钮：`ghost`（取消）/ `primary`（保存）/ `danger`（移除）。"""
-        names = {"ghost": "formGhost", "primary": "formPrimary", "danger": "formDanger"}
+        """底部动作按钮：`ghost`（取消）/ `primary`（保存）/ `danger`（移除）/
+        `dangerSolid`（不可逆确认）/ `outline`（带框的次要动作）。"""
+        names = {"ghost": "formGhost", "primary": "formPrimary", "danger": "formDanger",
+                 "dangerSolid": "formDangerSolid", "outline": "formOutline"}
         item = LiquidButton(text, self)
         item.setObjectName(names.get(kind, "formGhost"))
         # 业务可以重命名 objectName 来定位按钮，绘制角色仍须保留。
         item.setProperty("formActionRole", names.get(kind, "formGhost"))
         item.setCursor(Qt.CursorShape.PointingHandCursor)
         item.setFixedHeight(ui_px(BUTTON_HEIGHT))
-        item.setMinimumWidth(ui_px(74 if kind == "danger" else 62))
+        item.setMinimumWidth(ui_px(74 if kind in {"danger", "dangerSolid"} else 62))
         # QDialog 里的 QPushButton 默认 autoDefault：焦点不在任何按钮上时，回车会
         # 落到布局里的**第一枚** autoDefault 按钮。第一枚恰好是「移除本地项目」，
         # 在输入框里敲回车就删项目——所以除主按钮外一律关掉。
