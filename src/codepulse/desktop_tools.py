@@ -42,6 +42,7 @@ BUILTIN_TOOLS: tuple[str, ...] = (
 # 未登记的第三方工具保留原名，便于辨认具体服务。
 TOOL_VOCABULARY: dict[str, tuple[str, str]] = {
     'ask_user': ('补充必要信息', '对话'),
+    'update_plan': ('更新计划', '任务'),
     'verify_task': ('验收任务成果', '验收'),
     'task_executions': ('查看执行记录', '任务'),
     'continue_task': ('续做中断任务', '任务'),

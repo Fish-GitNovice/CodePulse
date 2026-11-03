@@ -314,7 +314,7 @@ def test_retry_notice_is_amber_context_notices_keep_their_style():
     ('permission_denied', 'failed', True, True, False),
 ])
 def test_only_recovered_terminal_failures_are_hidden(monkeypatch, tmp_path, code, status, retry, same_turn, hidden):
-    from codepulse.agent import Phase, ToolEvent
+    from codepulse.agent import ToolPhase, ToolEvent
     from codepulse.llm import ToolUseBlock, ToolResultBlock
 
     async def check():
@@ -322,13 +322,13 @@ def test_only_recovered_terminal_failures_are_hidden(monkeypatch, tmp_path, code
         async with app.run_test(size=(90, 30)) as pilot:
             args = {'path': 'check_project_file'}
             result = Result('diagnostic retained', True, code)
-            app.show_tool(ToolEvent('failure', 'read', args, Phase.START))
+            app.show_tool(ToolEvent('failure', 'read', args, ToolPhase.START))
             widget = app._tool_widgets['failure']
             await pilot.pause()
             assert widget.display
             log = app.query_one('#log', Transcript)
             count = len(log.query('.transcript-block'))
-            app.finish_tool(ToolEvent('failure', 'read', args, Phase.END, result, status))
+            app.finish_tool(ToolEvent('failure', 'read', args, ToolPhase.END, result, status))
             await pilot.pause()
             assert widget.display
             assert len(log.query('.transcript-block')) == count + 1
@@ -347,8 +347,8 @@ def test_only_recovered_terminal_failures_are_hidden(monkeypatch, tmp_path, code
                 if not same_turn:
                     app._end_turn()
                     app.conversation.add_user('read again')
-                app.show_tool(ToolEvent('retry', 'read', args, Phase.START))
-                app.finish_tool(ToolEvent('retry', 'read', args, Phase.END, Result('success'), 'completed'))
+                app.show_tool(ToolEvent('retry', 'read', args, ToolPhase.START))
+                app.finish_tool(ToolEvent('retry', 'read', args, ToolPhase.END, Result('success'), 'completed'))
                 app.conversation.add_assistant('', tool_uses=[ToolUseBlock('retry', 'read', args)])
                 app.conversation.add_tool_results([ToolResultBlock('retry', 'success')])
             await pilot.pause()

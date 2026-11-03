@@ -13,7 +13,7 @@ root = Path.cwd()
 sys.path.insert(0, str(root/'scripts'))
 from _desktop_qa import isolate_desktop_settings
 from codepulse import desktop_glass
-from codepulse.agent import Event, Phase, ToolEvent
+from codepulse.agent import Event, ToolPhase, ToolEvent
 from codepulse.desktop_events import Finished, ModelEvent, TaskNotice
 from codepulse.desktop_typography import load_bundled_fonts, text_font
 from codepulse.tool import Result
@@ -79,10 +79,10 @@ drain()
 capture('thinking')
 intro = '我先检查目录、说明文档和主要入口。'
 feed(Event(text=intro))
-feed(Event(tool=ToolEvent('team', 'TeamCreate', {'name': 'review', 'backend': 'in-process'}, Phase.START)))
-feed(Event(tool=ToolEvent('team', 'TeamCreate', {}, Phase.END, Result('{"name":"review","members":[{"name":"lead","status":"idle"}]}', False))))
+feed(Event(tool=ToolEvent('team', 'TeamCreate', {'name': 'review', 'backend': 'in-process'}, ToolPhase.START)))
+feed(Event(tool=ToolEvent('team', 'TeamCreate', {}, ToolPhase.END, Result('{"name":"review","members":[{"name":"lead","status":"idle"}]}', False))))
 feed(Event(thinking='检查目录与关键配置，再整理需要关注的项目。'))
-feed(Event(tool=ToolEvent('read', 'read', {'path': 'README.md'}, Phase.END, Result('项目说明文档。', False))))
+feed(Event(tool=ToolEvent('read', 'read', {'path': 'README.md'}, ToolPhase.END, Result('项目说明文档。', False))))
 window.messages.put(TaskNotice('task-demo', 'team:review:inspector'))
 drain()
 window._turn_stage = '正在整理检查结果'

@@ -17,7 +17,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from codepulse.agent import Agent, Phase
+from codepulse.agent import Agent, ToolPhase
 from codepulse.capability import CAPABILITY_DIRECTIVES, apply_output_budget
 from codepulse.config import load_effective
 from codepulse.conversation import Conversation
@@ -119,7 +119,7 @@ async def evaluate(args, cfg, cases, directory):
                 except Exception as exc:
                     error = type(exc).__name__
                 error = error or next((type(e.err).__name__ for e in events if e.err), '')
-                calls = [e.tool for e in events if e.tool and e.tool.phase == Phase.END]
+                calls = [e.tool for e in events if e.tool and e.tool.phase == ToolPhase.END]
                 terminal = next((e for e in reversed(events) if e.done), None)
                 outcome = terminal.outcome if terminal else 'failed'
                 content = '\n'.join(m.content for m in conv.history if m.role == 'assistant' and m.content)

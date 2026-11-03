@@ -13,7 +13,7 @@ from codepulse import desktop_panels, desktop_theme as theme
 from codepulse.desktop_settings_widgets import FontSizeChoice
 from codepulse.desktop_theme_transition import ThemeReveal, ThemeToggleButton, toggle_theme
 from codepulse.desktop_chat import ChatMessage
-from codepulse.agent import Phase, ToolEvent
+from codepulse.agent import ToolPhase, ToolEvent
 from test_desktop_redesign import app, window, settle
 
 
@@ -169,7 +169,7 @@ def test_running_turn_reveals_theme_while_animation_keeps_advancing(window, app,
         row.stream.flush()
         window._turn_stage = '正在思考'
     elif phase == 'tool':
-        row.stream.tool(ToolEvent('image', 'generate_image', {'path': 'test.png'}, Phase.START), immediate=True)
+        row.stream.tool(ToolEvent('image', 'generate_image', {'path': 'test.png'}, ToolPhase.START), immediate=True)
         window._turn_stage = '正在执行工具'
     else:
         activity.begin_waiting(1)

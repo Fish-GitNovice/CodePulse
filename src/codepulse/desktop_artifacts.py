@@ -22,8 +22,8 @@ __all__ = ['ARTIFACT_TOOLS', 'IMPLICIT_ARTIFACT_TOOLS', 'ArtifactCard', 'Artifac
 
 
 def event_artifact(event, root):
-    from .agent import Phase
-    if event.phase != Phase.END or event.result is None:
+    from .agent import ToolPhase
+    if event.phase != ToolPhase.END or event.result is None:
         return None
     return artifact_path(event.name, event.arguments, event.result.content, event.result.is_error, root)
 

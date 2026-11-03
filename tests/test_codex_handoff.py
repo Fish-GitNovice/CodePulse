@@ -19,7 +19,7 @@ from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 from codepulse.desktop_chat import ChatTranscript
 from codepulse.desktop_conversations import DesktopConversationView
-from codepulse.agent import Phase, ToolEvent
+from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.llm import Message, ToolUseBlock, ToolResultBlock
 from codepulse.tool import Result
 from codepulse.render.typewriter import advance
@@ -331,8 +331,8 @@ def test_tool_narration_is_folded_without_losing_final_answer_or_copy(view, afte
     if not buffered:
         row.stream.flush()
         assert row.body.isVisible() and row.body.toPlainText() == answer
-    row.stream.tool(ToolEvent('task', 'TaskGet', {}, Phase.START))
-    row.stream.tool(ToolEvent('task', 'TaskGet', {}, Phase.END, Result('done', False)))
+    row.stream.tool(ToolEvent('task', 'TaskGet', {}, ToolPhase.START))
+    row.stream.tool(ToolEvent('task', 'TaskGet', {}, ToolPhase.END, Result('done', False)))
     if not buffered:
         row.stream.flush()
         assert row.activity.sealed_text() == answer

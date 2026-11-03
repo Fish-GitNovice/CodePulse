@@ -1,5 +1,5 @@
 """Movable settings shell; category pages keep their existing layouts."""
-from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QPushButton, QVBoxLayout
 from shiboken6 import isValid
@@ -42,8 +42,7 @@ class SettingsTitleBar(QFrame):
     def mouseMoveEvent(self, event):
         if self._drag_origin is not None and event.buttons() & Qt.MouseButton.LeftButton:
             delta = event.globalPosition().toPoint() - self._drag_origin
-            self.window().move(self._window_origin + delta)
-            fit_dialog_to_screen(self.window())
+            fit_dialog_to_screen(self.window(), position=self._window_origin + delta)
             event.accept()
             return
         super().mouseMoveEvent(event)
@@ -70,13 +69,14 @@ class FloatingSettingsWindow(GlassDialog):
         self.setMinimumSize(560, 360)
         self.resize(1040, 760)
         self._placed = False
+        self._available_size = None
         self.backdrop = None
         self._host = parent.window()
         self._host_position = self._host.pos()
         self._host.installEventFilter(self)
         self._fit_timer = QTimer(self)
         self._fit_timer.setSingleShot(True)
-        self._fit_timer.timeout.connect(lambda: fit_dialog_to_screen(self))
+        self._fit_timer.timeout.connect(self._fit_to_host)
         self.window_layout = QVBoxLayout(self)
         self.window_layout.setContentsMargins(1, 1, 1, 1)
         self.window_layout.setSpacing(0)
@@ -87,6 +87,7 @@ class FloatingSettingsWindow(GlassDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._fit_to_host()
         self.backdrop = present_backdrop(self, self._host)
         if not self._placed:
             area = visible_dialog_area(self)
@@ -94,6 +95,23 @@ class FloatingSettingsWindow(GlassDialog):
                 self.move(area.center() - QPoint(self.width() // 2, self.height() // 2))
                 fit_dialog_to_screen(self, edge=DIALOG_EDGE)
             self._placed = True
+
+    def _fit_to_host(self):
+        area = visible_dialog_area(self)
+        # Refresh the old size cap first, so growing the host can restore space.
+        fit_dialog_to_screen(self)
+        if area is None or area.size() == self._available_size:
+            return
+        self._available_size = area.size()
+        # Adapt the shell, keeping normal typography and comfortable controls.
+        # A smaller host retains breathing room instead of filling every pixel;
+        # larger hosts stop at the original, readable settings dimensions.
+        available = QSize(max(1, area.width() - 2 * DIALOG_EDGE),
+                          max(1, area.height() - 2 * DIALOG_EDGE))
+        preferred = QSize(max(560, min(1040, round(area.width() * .86))),
+                          max(360, min(760, round(area.height() * .88))))
+        self.resize(preferred.boundedTo(available))
+        fit_dialog_to_screen(self)
 
     def hideEvent(self, event):
         if self.backdrop is not None and isValid(self.backdrop):
@@ -105,7 +123,7 @@ class FloatingSettingsWindow(GlassDialog):
             if event.type() == QEvent.Type.Move:
                 position = self._host.pos()
                 if self.isVisible():
-                    self.move(self.pos() + position - self._host_position)
+                    fit_dialog_to_screen(self, position=self.pos() + position - self._host_position)
                     self._fit_timer.start(0)
                 self._host_position = position
             elif event.type() == QEvent.Type.Resize and self.isVisible():

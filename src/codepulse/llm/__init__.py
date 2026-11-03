@@ -235,6 +235,8 @@ class Request:
     output_contract: OutputContract | None = field(default=None, repr=False, compare=False)
     # Local execution policy, never sent as a vendor-specific request field.
     routine_continuation: bool = False
+    # Local context estimates, excluded from provider payloads and billing usage.
+    usage_by_category: dict[str, int] = field(default_factory=dict, repr=False, compare=False)
 
 
 def request_context(request: Request) -> str:

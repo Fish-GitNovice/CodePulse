@@ -1,5 +1,7 @@
 """Floating settings retain their pages and save behavior while moving safely."""
-from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from dataclasses import replace
+
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit, QListWidget, QPushButton, QStackedWidget
@@ -78,12 +80,80 @@ def test_drag_cannot_lose_the_close_button_outside_the_app(window, delta):
     assert page.findChild(QPushButton, 'settingsClose').isVisible()
 
 
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+def test_drag_never_moves_through_an_offscreen_position(window, mode):
+    window._apply_settings(replace(window.preferences, theme=mode), changed_fields={'theme'})
+    page = open_settings(window)
+    page.resize(640, 500)
+    QApplication.processEvents()
+    frames = []
+
+    class Moves(QObject):
+        def eventFilter(self, watched, event):
+            if event.type() == QEvent.Type.Move:
+                frames.append((visible_dialog_area(page), page.frameGeometry()))
+            return False
+
+    observer = Moves(page)
+    page.installEventFilter(observer)
+    size = page.size()
+    bar = page.title_bar
+    start = QPoint(bar.width() // 2, bar.height() // 2)
+    origin = bar.mapToGlobal(start)
+    QTest.mousePress(bar, Qt.MouseButton.LeftButton, pos=start)
+    for delta in (QPoint(10000, 10000), QPoint(-10000, -10000), QPoint(0, 0)):
+        global_pos = origin + delta
+        event = QMouseEvent(QEvent.Type.MouseMove, QPointF(bar.mapFromGlobal(global_pos)),
+                            QPointF(global_pos), Qt.MouseButton.NoButton,
+                            Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(bar, event)
+    QTest.mouseRelease(bar, Qt.MouseButton.LeftButton, pos=start)
+    QApplication.processEvents()
+    assert frames
+    assert all(area.contains(frame) for area, frame in frames), frames
+    assert page.size() == size
+
+
 def test_resizing_the_main_window_keeps_settings_accessible(window):
     window.resize(1400, 1000)
     page = open_settings(window)
     window.resize(940, 640)
     QApplication.processEvents()
     assert visible_dialog_area(page).contains(page.frameGeometry())
+
+
+@pytest.mark.parametrize('initially_small', [False, True])
+def test_settings_adapts_to_host_size_without_scaling_text_or_losing_edits(window, monkeypatch, initially_small):
+    from codepulse.glass import dialog as glass_dialog
+    from codepulse import desktop_settings_window
+
+    # Exercise large and restored app windows independently of the headless
+    # display's default 800x800 work area.
+    area = lambda _: window.frameGeometry()
+    monkeypatch.setattr(glass_dialog, 'visible_dialog_area', area)
+    monkeypatch.setattr(desktop_settings_window, 'visible_dialog_area', area)
+    window.resize(940, 640) if initially_small else window.resize(1400, 1000)
+    page = open_settings(window)
+    search = page.findChild(QLineEdit, 'settingsSearch')
+    nav = page.findChild(QListWidget, 'settingsCategories')
+    nav.setCurrentRow(category_row('models'))
+    search.setText('模型')
+    font = search.font()
+    sizes = []
+    for width, height in [(1400, 1000), (1100, 800), (940, 640), (1400, 1000)]:
+        window.resize(width, height)
+        QApplication.processEvents()
+        assert window.frameGeometry().contains(page.frameGeometry())
+        assert page.width() <= min(1040, round(width * .86))
+        assert page.height() <= min(760, round(height * .88))
+        assert page.width() >= 560 and page.height() >= 360
+        assert search.font() == font and search.text() == '模型'
+        assert nav.currentRow() == category_row('models')
+        assert window._settings_dialog is page
+        sizes.append(page.size())
+    assert sizes[0].width() > sizes[1].width() > sizes[2].width()
+    assert sizes[0].height() > sizes[1].height() > sizes[2].height()
+    assert sizes[0] == sizes[3]
 
 
 def test_category_entry_reuses_and_raises_the_existing_window_without_losing_search(window):

@@ -1,4 +1,4 @@
-"""Phase-level timing for the theme toggle, without cProfile distortion."""
+"""ToolPhase-level timing for the theme toggle, without cProfile distortion."""
 from pathlib import Path
 import sys
 from time import perf_counter

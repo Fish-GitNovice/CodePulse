@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 from codepulse import desktop_glass, desktop_theme as theme
 from codepulse import sessions as session_store
-from codepulse.agent import Phase, ToolEvent
+from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.conversation import Conversation
 from codepulse.desktop_chat import ChatMessage, ChatTranscript
 from codepulse.llm import Message, ThinkingBlock
@@ -191,7 +191,7 @@ def test_clock_stays_separate_from_live_and_finished_elapsed_time(make_message):
     stamp = datetime(2025, 7, 16, 9, 5).timestamp()
     message = make_message(created_at=stamp)
     activity = message.add_activity(time.monotonic() - 90)
-    activity.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, Phase.START))
+    activity.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, ToolPhase.START))
     message.stream.flush()
     activity.tick()
     assert activity.elapsed_label.text() == "已处理 1m 30s"
@@ -239,7 +239,7 @@ def test_process_precedes_answer_without_owning_its_content(make_message, qapp, 
 def test_elapsed_header_stays_above_reply_through_theme_changes_and_collapse(make_message, qapp):
     message = make_message(text="")
     activity = message.add_activity(time.monotonic())
-    activity.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, Phase.START))
+    activity.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, ToolPhase.START))
     activity.add_reasoning("思考过程。")
     message.append("回答正文。")
     assert activity.summary_toggle.isHidden()
@@ -297,7 +297,7 @@ def test_completion_arrow_never_hides_answer_or_its_actions(make_message, qapp, 
 def test_completion_disclosure_reports_actual_outcome(make_message, qapp, ending, title):
     message = make_message(text='')
     activity = message.add_activity(time.monotonic())
-    activity.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, Phase.START))
+    activity.tool_event(ToolEvent('execute', 'read', {'path': 'a'}, ToolPhase.START))
     activity.add_reasoning('已有的思考记录。')
     message.append('保留已生成的正文。')
     activity.finish(elapsed_seconds=2709, **ending)

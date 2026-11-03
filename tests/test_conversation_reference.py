@@ -5,7 +5,7 @@ from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 from codepulse import desktop_theme as theme, desktop_typography as typography
-from codepulse.agent import ToolEvent, Phase
+from codepulse.agent import ToolEvent, ToolPhase
 from codepulse.desktop_chat import ChatMessage
 from codepulse.preferences import Preferences
 from codepulse.tool import Result
@@ -40,10 +40,10 @@ def row(app, request):
 
 def test_completion_click_only_toggles_process_and_keeps_reply_visible(row, app):
     row.append('先检查 **项目文件**。')
-    row.stream.tool(ToolEvent('edit', 'edit', {'path': 'app.py'}, Phase.END,
+    row.stream.tool(ToolEvent('edit', 'edit', {'path': 'app.py'}, ToolPhase.END,
                               Result('updated', False)), immediate=True)
     row.append('然后运行检查。')
-    row.stream.tool(ToolEvent('run', 'run', {'command': 'python -m pytest'}, Phase.END,
+    row.stream.tool(ToolEvent('run', 'run', {'command': 'python -m pytest'}, ToolPhase.END,
                               Result('passed', False)), immediate=True)
     row.append('所有检查已通过。')
     row.activity.finish(elapsed_seconds=8)
@@ -87,7 +87,7 @@ def test_completion_click_only_toggles_process_and_keeps_reply_visible(row, app)
 
 def test_font_and_theme_changes_keep_process_commentary_at_regular_weight(row, app):
     row.append('常规正文与 **强调文字**。')
-    row.stream.tool(ToolEvent('read', 'read_image', {'path': 'ref.png'}, Phase.END,
+    row.stream.tool(ToolEvent('read', 'read_image', {'path': 'ref.png'}, ToolPhase.END,
                               Result('ok', False)), immediate=True)
     row.append('最后一段。')
     row.activity.finish()

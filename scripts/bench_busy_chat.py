@@ -18,7 +18,7 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QWidget
 
-from codepulse.agent import Phase, ToolEvent
+from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.desktop_chat import ChatTranscript
 from codepulse.desktop_typography import load_bundled_fonts
 from codepulse.tool import Result
@@ -92,7 +92,7 @@ def main():
     for index in range(args.tools):
         row.stream.thinking('检查已有实现并完成下一步修改。' * 8)
         row.stream.tool(ToolEvent(str(index), 'write', {'path': f'src/page{index}.html',
-                                                      'content': '<p>project content</p>\n' * 200}, Phase.END,
+                                                      'content': '<p>project content</p>\n' * 200}, ToolPhase.END,
                                   Result('saved')))
         row.stream.flush()
     app.processEvents()

@@ -147,6 +147,8 @@ python -m codepulse.account.server --port 8765 --write-config
 短信登录、获取验证码以及免密码找回入口和接口均已删除。
 「保持登录」控制参考服务 Cookie 是 1 小时持久 Cookie 还是随浏览器会话结束。
 注册本身不授权客户端，注册后仍需输入密码登录并批准当前票据。
+浏览器已有登录态时，身份选择页在「授权并继续」下提供「切换账号登录」和「注册账号」。
+这两个入口保留当前尚未完成的客户端票据，新账号验证成功后完成本次登录；授权提交期间禁用切换入口，失败后可重试。
 
 `web_accounts.py` 用 SQLite 保存账号，密码以随机盐 + scrypt 哈希保存；默认数据库为
 `<CODEPULSE_HOME>/account/server/users.sqlite3`（可用 `--users-db` 指定）。账号在服务重启后

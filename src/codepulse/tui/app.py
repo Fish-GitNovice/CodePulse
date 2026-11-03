@@ -46,7 +46,7 @@ from textual.widgets import Static, TextArea
 from dataclasses import replace
 
 from .. import __version__, prompt, sessions
-from ..agent import Phase, PlanMode, ToolEvent
+from ..agent import ToolPhase, PlanMode, ToolEvent
 from ..capability import (
     CAPABILITY_DIRECTIVES,
     CAPABILITY_MODES,
@@ -1322,8 +1322,9 @@ class CodePulseApp(SessionHost, App):
             if widget is None:
                 continue
             started = self._tool_started_at.get(tool_id)
+            status = {'awaiting_approval': 'waiting', 'denied': 'denied'}.get(tool.approval_status, 'running')
             widget.update(tool_line(
-                tool.name, tool.arguments, status="running", frame=frame,
+                tool.name, tool.arguments, status=status, frame=frame,
                 duration=(now - started) if started is not None else None,
                 width=self.size.width,
             ))
@@ -1334,17 +1335,20 @@ class CodePulseApp(SessionHost, App):
             self.cur_reply = ""
 
     def show_tool(self, tool: ToolEvent) -> None:
-        if tool.phase == Phase.REQUESTED:
+        if tool.phase == ToolPhase.REQUESTED:
+            status = {'awaiting_approval': 'waiting', 'approved': 'running', 'denied': 'denied'}.get(tool.approval_status, 'pending')
+            if tool.approval_status:
+                self.current_tools[tool.tool_id] = tool
             # 模型刚请求工具、参数还在流式解析：先占一行 pending，参数分片到达
             # 时原地补上路径/命令，START 时再换成 running——三个阶段共用同一行。
             widget = self._tool_widgets.get(tool.tool_id)
             if widget is None:
                 self._tool_widgets[tool.tool_id] = self.query_one("#log", Transcript).write(
-                    tool_line(tool.name, tool.arguments, status="pending", width=self.size.width)
+                    tool_line(tool.name, tool.arguments, status=status, width=self.size.width)
                 )
             elif tool.arguments:
-                widget.update(tool_line(tool.name, tool.arguments, status="pending", width=self.size.width))
-        elif tool.phase == Phase.START:
+                widget.update(tool_line(tool.name, tool.arguments, status=status, width=self.size.width))
+        elif tool.phase == ToolPhase.START:
             self.commit_thinking()
             self.current_tools[tool.tool_id] = tool
             self._tool_started_at[tool.tool_id] = time.monotonic()
@@ -1867,7 +1871,7 @@ class CodePulseApp(SessionHost, App):
                     # 会把一次读文件的失败当成"结果不确定"。
                     status = result_status(result, read_only=self.registry.is_read_only(
                         canonical_tool_name(use.name)) and not use.name.startswith('mcp__'))
-                event = ToolEvent(use.tool_use_id, use.name, use.input, Phase.END, result, status)
+                event = ToolEvent(use.tool_use_id, use.name, use.input, ToolPhase.END, result, status)
                 outcomes[use.tool_use_id] = event
                 turn.append(event)
         hidden_tools.update(recovered_tool_failures(turn))

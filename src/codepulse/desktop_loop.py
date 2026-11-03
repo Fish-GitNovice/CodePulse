@@ -42,13 +42,12 @@ from .background import background_scope
 from .compact import ContextManager
 from .compact.manager import CompactEvent
 from .desktop_mcp import DesktopMCP
-from .desktop_runtime import DesktopProvider
+from .desktop_runtime import DesktopProvider, pool_provider_client
 from .desktop_tools import BUILTIN_TOOLS
 from .llm import new_provider, summary_provider_for
 from .permission import PermissionEngine
 from .sessions import save_session
 from .tool import new_default_registry, with_cwd
-from .request_trace import digest
 
 
 def _dispatch_work(worker, coro) -> None:
@@ -199,8 +198,8 @@ class TurnRunner:
             reply_review_provider = None
             mcp = None
             leases = []
-            spare_client = None
             pooled_provider = pooled_mcp = False
+            pooled_summary = pooled_review = False
             startup_started = time.perf_counter()
             startup = {}
             try:
@@ -287,37 +286,23 @@ class TurnRunner:
                 provider_started = time.perf_counter()
                 raw_provider = new_provider(provider_cfg)
                 client = getattr(raw_provider, '_client', None)
-                spare_client = client
-                if pool is not None and client is not None:
-                    key = digest({name: getattr(provider_cfg, name, None) for name in
-                                  ('protocol', 'api_key', 'base_url', 'headers', 'timeout', 'max_retries')})
-                    async def new_client():
-                        return client
-                    lease = await pool.acquire('llm', key, new_client,
-                                               reusable=lambda resource: not resource.is_closed())
-                    leases.append(lease)
-                    pooled_provider = True
-                    raw_provider._client = lease.resource
-                    if lease.resource is client:
-                        spare_client = None  # Ownership transferred to the pool.
-                    startup['http_reused'] = lease.resource is not client
-                    if lease.resource is not client:
-                        await client.close()
-                        spare_client = None
+                pooled_provider = await pool_provider_client(raw_provider, provider_cfg, pool, leases)
+                startup['http_reused'] = pooled_provider and raw_provider._client is not client
                 provider = DesktopProvider(raw_provider, provider_cfg,
                                            attachment_context=getattr(self, "_turn_attachment_context", ""))
                 from .config import ProviderConfig
                 if isinstance(provider_cfg, ProviderConfig):
                     from .reasoning import background_config
                     review_config = background_config(provider_cfg, max_output_tokens=1024)
-                    reply_review_provider = DesktopProvider(new_provider(review_config), review_config)
-                # 摘要专用模型（可选）：压缩摘要是最大的单请求，路由到同连接的
-                # 廉价模型。对象本回合构造、本回合关闭，不参与连接池——摘要
-                # 一轮至多一次，常驻池化收益抵不过生命周期复杂度。
+                    review_raw = new_provider(review_config)
+                    pooled_review = await pool_provider_client(review_raw, review_config, pool, leases)
+                    reply_review_provider = DesktopProvider(review_raw, review_config)
+                # Model roles keep separate request options and borrow the same
+                # project-owned connection when their transport settings match.
                 summary_raw = summary_provider_for(provider_cfg)
                 if summary_raw is not None:
+                    pooled_summary = await pool_provider_client(summary_raw, provider_cfg, pool, leases)
                     summary_provider = DesktopProvider(summary_raw, provider_cfg)
-                spare_client = None
                 startup['provider_prepare_ms'] = round((time.perf_counter() - provider_started) * 1000, 3)
                 # 能力模式的底层生效：按档位改写单轮 token 预算（硬约束）。快速档压到
                 # 1024，极致档放大到 8192；均匀档不覆盖、沿用 config 原值。三个 provider
@@ -398,11 +383,6 @@ class TurnRunner:
             finally:
                 # 每一步独立兜底：任何一步抛异常都不能跳过后面的资源释放。
                 try:
-                    if spare_client is not None:
-                        await spare_client.close()
-                except Exception:
-                    pass
-                try:
                     if pool is not None:
                         await pool.release(leases, background_active=backend.background_active())
                 except Exception:
@@ -419,12 +399,12 @@ class TurnRunner:
                 except Exception:
                     pass
                 try:
-                    if summary_provider is not None:
+                    if summary_provider is not None and not pooled_summary:
                         await summary_provider.close()
                 except Exception:
                     pass
                 try:
-                    if reply_review_provider is not None:
+                    if reply_review_provider is not None and not pooled_review:
                         await reply_review_provider.close()
                 except Exception:
                     pass

@@ -87,6 +87,9 @@ def build_settings(builder):
     outer.addLayout(body, 1)
     navigation = QWidget()
     navigation.setObjectName("settingsTabStrip")
+    # QWidget 的样式表底色要这个属性才真画：没有它，`background:@nav`
+    # 会被当成透明，左侧继续露出窗底的灰。
+    navigation.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
     navigation.setFixedWidth(204)
     nav = QVBoxLayout(navigation)
     nav.setContentsMargins(16, 24, 16, 20)

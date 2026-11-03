@@ -14,7 +14,7 @@ import asyncio
 from contextlib import aclosing
 import time
 
-from ..agent import Agent, Phase
+from ..agent import Agent, ToolPhase
 from ..background import background_scope
 from ..tool import with_cwd
 from .transcript import Transcript
@@ -84,6 +84,10 @@ async def consume_stream(app) -> None:
                         app.first_output_at = time.monotonic()
                     if event.notice:
                         app.show_notice(event.notice, event.notice_kind)
+                    if getattr(event, 'plan', None) is not None:
+                        app.show_notice('计划进度：\n' + '\n'.join(
+                            {'pending': '○', 'in_progress': '◉', 'completed': '✓'}[step.status] + ' ' + step.title
+                            for step in event.plan.steps), 'plan')
                     if event.compact:
                         status = event.compact
                         label = "自动压缩" if status.reason == "auto" else "超限恢复"
@@ -119,7 +123,7 @@ async def consume_stream(app) -> None:
                     if event.commit:
                         app.commit_reply()
                     if event.tool:
-                        if event.tool.phase == Phase.END:
+                        if event.tool.phase == ToolPhase.END:
                             app.finish_tool(event.tool)
                         else:
                             app.show_tool(event.tool)

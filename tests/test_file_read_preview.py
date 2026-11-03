@@ -134,11 +134,11 @@ def test_expanded_file_fonts_follow_shared_detail_style_and_live_settings(record
 
 
 def test_open_file_preview_follows_the_real_window_theme_and_narrow_layout(window, app):
-    from codepulse.agent import Phase, ToolEvent
+    from codepulse.agent import ToolPhase, ToolEvent
     from codepulse.tool import Result
     window._set_chat_mode(True)
     row = window._start_message('assistant')
-    row.stream.tool(ToolEvent('read', 'read', {'path': 'src/example.py'}, Phase.END,
+    row.stream.tool(ToolEvent('read', 'read', {'path': 'src/example.py'}, ToolPhase.END,
                              Result('1\tdef example():\n2\t    return 42')), immediate=True)
     row.append('读取完成。')
     row.activity.finish(elapsed_seconds=3)

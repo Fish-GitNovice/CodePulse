@@ -8,7 +8,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QComboBox, QLineEdit, QListWidget, QPushButton, QWidget
 import yaml
 
-from codepulse.agent import Phase, ToolEvent
+from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.desktop_preferences_ui import category_row
 from codepulse.config import config_version, load, project_config_path
 from codepulse.image_generation import ImageGenerationConfig, load_image_config, read_mapping, save_image_config
@@ -220,7 +220,7 @@ def test_success_opens_real_generated_image_in_right_workspace(qapp, window):
     Image.new("RGB", (32, 24), "blue").save(path)
     workspace = window.file_workspace
     assert workspace.isHidden()
-    failed = ToolEvent("image", "generate_image", {"path": "hero.png"}, Phase.END,
+    failed = ToolEvent("image", "generate_image", {"path": "hero.png"}, ToolPhase.END,
                        Result("failed", True, "image_generation_error"))
     workspace.present_tool_output(failed)
     assert workspace.isHidden()

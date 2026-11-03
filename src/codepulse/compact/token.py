@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import replace
 
 from ..conversation import Conversation, _message_chars, _message_units, text_units
 from ..llm import Message, Request, request_context
@@ -34,10 +35,54 @@ def estimate_request(request: Request, conversation: Conversation) -> int:
     return int(conversation.estimate_tokens(request.messages, overhead_tokens=request_overhead(request)))
 
 
+def _allocate(total: int, weights: dict[str, float]) -> dict[str, int]:
+    """Largest-remainder allocation keeps displayed estimates additive."""
+    weights = {key: max(0.0, value) for key, value in weights.items()}
+    weight = sum(weights.values())
+    if not weight:
+        return {key: 0 for key in weights}
+    total = max(0, total)
+    shares = {key: total * value / weight for key, value in weights.items()}
+    result = {key: math.floor(value) for key, value in shares.items()}
+    for key in sorted(shares, key=lambda key: shares[key] - result[key], reverse=True)[:total - sum(result.values())]:
+        result[key] += 1
+    return result
+
+
+def usage_categories(request: Request, conversation: Conversation, *, skill_message: bool = False,
+                     estimated_total: int | None = None) -> dict[str, int]:
+    """Break down our context estimate, never claim these are billed tokens.
+
+    The same UTF-8 overhead and provider usage anchor as estimate_request are
+    used. Application wrappers and separators belong to environment/reminder;
+    an injected skill message is removed from history to avoid double counting.
+    """
+    context = request_context(request)
+    environment = request_context(replace(request, reminder=''))
+    components = {
+        'system': len(request.system.stable.encode('utf-8')) / 3,
+        'environment': len(environment.encode('utf-8')) / 3,
+        'tools': (len(json.dumps(request.tools, ensure_ascii=False).encode('utf-8')) / 3
+                  + 16 * len(request.tools)) if request.tools else 0,
+        'reminder': (len(context.encode('utf-8')) - len(environment.encode('utf-8'))) / 3,
+    }
+    total = max(0, estimate_request(request, conversation) if estimated_total is None else estimated_total)
+    overhead = min(total, request_overhead(request))
+    result = _allocate(overhead, components)
+    history_total = max(0, total - overhead)
+    skill_units = message_units(request.messages[0]) if skill_message and request.messages else 0
+    all_units = sum(message_units(message) for message in request.messages)
+    result.update(_allocate(history_total, {'history': max(0, all_units - skill_units), 'skill_block': skill_units}))
+    # Provider anchors can be positive even when a custom request has no messages.
+    result['history'] += max(0, total - sum(result.values()))
+    return result
+
+
 __all__ = [
     "estimate_request",
     "message_chars",
     "message_units",
     "request_overhead",
     "text_units",
+    "usage_categories",
 ]

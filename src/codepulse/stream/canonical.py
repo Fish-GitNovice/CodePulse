@@ -3,7 +3,9 @@ from typing import Literal, NotRequired, TypedDict
 
 ToolKind = Literal['read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'other']
 ToolStatus = Literal['pending', 'in_progress', 'completed', 'failed']
-Phase = Literal['preparing', 'model_requesting', 'model_streaming', 'model_done', 'idle']
+DisplayPhase = Literal['preparing', 'model_requesting', 'model_streaming', 'model_done', 'idle']
+# Compatibility for external adapters; new code uses DisplayPhase.
+Phase = DisplayPhase
 
 
 class Diff(TypedDict):
@@ -52,7 +54,7 @@ class PlanSet(TypedDict):
 
 class PhaseEvent(TypedDict):
     t: Literal['phase']
-    phase: Phase
+    phase: DisplayPhase
 
 
 class Usage(TypedDict):

@@ -13,6 +13,39 @@ from codepulse.tool import new_default_registry
 from codepulse.agent import Agent
 
 
+def test_stdio_cleanup_drains_pipes_if_child_exits_at_kill_boundary():
+    class Stdin:
+        drained = False
+        def is_closing(self):
+            return False
+        def close(self):
+            pass
+        async def wait_closed(self):
+            self.drained = True
+    class Stdout:
+        drained = False
+        async def read(self, size):
+            self.drained = True
+            return b''
+    class Process:
+        returncode = None
+        stdin, stdout = Stdin(), Stdout()
+        waits = 0
+        async def wait(self):
+            self.waits += 1
+            if self.waits == 1:
+                raise TimeoutError()
+            return self.returncode
+        def kill(self):
+            self.returncode = 0
+            raise ProcessLookupError()
+    transport = _StdioTransport(type('Config', (), {'name': 'fake'})())
+    process = transport.process = Process()
+    asyncio.run(transport.close())
+    assert process.waits == 2 and process.stdin.drained and process.stdout.drained
+    assert transport.process is None
+
+
 def test_mcp_config_merges_and_expands_only_secret_values(monkeypatch, tmp_path):
     monkeypatch.setenv("MCP_TOKEN", "secret")
     user = tmp_path / "user.yaml"

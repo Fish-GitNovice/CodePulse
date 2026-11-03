@@ -62,11 +62,11 @@ def settle(app):
     ('permission_denied', 'failed', '执行失败 · 运行'),
 ])
 def test_native_stream_preserves_error_code_and_execution_status(rows, app, code, status, title):
-    from codepulse.agent import Phase, ToolEvent
+    from codepulse.agent import ToolPhase, ToolEvent
     from codepulse.tool import Result
     row = rows()
     result = Result('diagnostic output', True, code)
-    event = ToolEvent('native-error', 'run', {'command': 'check'}, Phase.END, result, status)
+    event = ToolEvent('native-error', 'run', {'command': 'check'}, ToolPhase.END, result, status)
     row.stream.tool(event)
     row.stream.flush()
     settle(app)
@@ -79,7 +79,7 @@ def test_native_stream_preserves_error_code_and_execution_status(rows, app, code
 
 
 def test_stream_frame_commits_height_and_scroll_before_paint(rows, app):
-    from codepulse.agent import Phase, ToolEvent
+    from codepulse.agent import ToolPhase, ToolEvent
     row = rows(scroll=True)
     view = row._scroll_view
     view.start_activity(time.monotonic())
@@ -98,7 +98,7 @@ def test_stream_frame_commits_height_and_scroll_before_paint(rows, app):
         settle(app)
         assert geometry() == immediate
 
-    row.stream.tool(ToolEvent('frame-tool', 'read', {'path': 'a'}, Phase.START))
+    row.stream.tool(ToolEvent('frame-tool', 'read', {'path': 'a'}, ToolPhase.START))
     row.stream.flush()
     immediate = geometry()
     assert row.activity.sealed_text()
@@ -108,22 +108,22 @@ def test_stream_frame_commits_height_and_scroll_before_paint(rows, app):
 
 
 def test_requested_tool_row_updates_when_argument_fragments_arrive(rows, app):
-    from codepulse.agent import Phase, ToolEvent
+    from codepulse.agent import ToolPhase, ToolEvent
     row = rows()
-    row.stream.tool(ToolEvent('stream-read', 'read', {}, Phase.REQUESTED))
+    row.stream.tool(ToolEvent('stream-read', 'read', {}, ToolPhase.REQUESTED))
     row.stream.flush()
     record = row.activity.records['stream-read']
     assert record.summary() == ''
     assert record.toggle.verb == '准备读取'
 
-    row.stream.tool(ToolEvent('stream-read', 'read', {'path': 'src/app.py'}, Phase.REQUESTED))
+    row.stream.tool(ToolEvent('stream-read', 'read', {'path': 'src/app.py'}, ToolPhase.REQUESTED))
     row.stream.flush()
     assert record.summary() == 'src/app.py'
     assert 'src/app.py' in record.toggle.text()
 
 
 def test_reading_previous_message_does_not_jump_when_reply_grows(rows, app):
-    from codepulse.agent import Phase, ToolEvent
+    from codepulse.agent import ToolPhase, ToolEvent
     row = rows(scroll=True)
     view = row._scroll_view
     view.start_activity(time.monotonic())
@@ -140,7 +140,7 @@ def test_reading_previous_message_does_not_jump_when_reply_grows(rows, app):
     assert not view.follow_bottom
     assert abs(bar.value()-before) <= 1
     anchor = view._reading_anchor()
-    row.stream.tool(ToolEvent('reading-tool', 'read', {'path': 'a'}, Phase.START))
+    row.stream.tool(ToolEvent('reading-tool', 'read', {'path': 'a'}, ToolPhase.START))
     row.stream.flush()
     settle(app)
     remapped = view._reading_anchor()

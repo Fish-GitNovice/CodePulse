@@ -1,11 +1,36 @@
 """Detect repeated tool evidence without treating longer tasks as stalled."""
 from collections import deque
+from dataclasses import dataclass
 from hashlib import sha256
 import json
 import re
 from urllib.parse import urlsplit
 
 from ..llm import ToolCallComplete, ToolResultBlock
+
+
+@dataclass(frozen=True)
+class StallPolicy:
+    stale_rounds: int = 5
+    failure_rounds: int = 4
+    # Preview startup can involve process and port readiness; allow more attempts.
+    preview_failures: int = 6
+    repeated_failures: int = 5
+    stale_warning: int = 3
+    failure_warning: int = 2
+    preview_warning: int = 3
+    repeated_warning: int = 3
+
+    def __post_init__(self) -> None:
+        for stop, warning in ((self.stale_rounds, self.stale_warning),
+                              (self.failure_rounds, self.failure_warning),
+                              (self.preview_failures, self.preview_warning),
+                              (self.repeated_failures, self.repeated_warning)):
+            if (type(stop) is not int or type(warning) is not int or not 0 < warning <= stop):
+                raise ValueError('停滞阈值必须为正整数，且预警线不得超过停止线。')
+
+
+STALL = StallPolicy()
 
 
 def _payload(content):
@@ -82,7 +107,8 @@ class ToolProgress:
     # Status polling is explicitly supported by these asynchronous task tools.
     POLL_TOOLS = frozenset({'TaskGet', 'TaskList'})
 
-    def __init__(self):
+    def __init__(self, policy: StallPolicy | None = None):
+        self.policy = policy or STALL
         self.recent = deque(maxlen=8)
         self.stale_rounds = 0
         self.failures = deque(maxlen=8)
@@ -102,8 +128,9 @@ class ToolProgress:
 
     @property
     def stalled(self):
-        return (self.stale_rounds >= 5 or self.failure_rounds >= 4
-                or self.preview_failures >= 6 or self.repeated_failures >= 5)
+        return (self.stale_rounds >= self.policy.stale_rounds or self.failure_rounds >= self.policy.failure_rounds
+                or self.preview_failures >= self.policy.preview_failures
+                or self.repeated_failures >= self.policy.repeated_failures)
 
     def continuation_reminder(self):
         recovery = ('\n已重复出现相同失败证据。先判断是参数/环境错误、访问限制、网络故障还是目标不存在；'
@@ -111,9 +138,9 @@ class ToolProgress:
                     '不要只换命令拼写、URL 参数或无关检查重置失败计数。'
                     '涉及发送、提交、删除或生成时，先确认原操作是否生效；无法核实则报告阻塞。'
                     if self.failure_rounds >= 1 or max(self.failure_counts.values(), default=0) >= 2 else '')
-        preview = ('\n本机预览启动/访问已失败至少三次；先读取日志、确认入口和实际监听状态，'
+        preview = (f'\n本机预览启动/访问已失败至少 {self.policy.preview_warning} 次；先读取日志、确认入口和实际监听状态，'
                    '不要继续只换端口或命令写法。静态 HTML 使用 start_preview；'
-                   '不能把启动进程退出码 0 当作服务探活成功。' if self.preview_failures >= 3 else '')
+                   '不能把启动进程退出码 0 当作服务探活成功。' if self.preview_failures >= self.policy.preview_warning else '')
         return (f'同一请求已收到 {self.completed} 次工具回执；最近回执（仅状态，不代表业务验收）：'
                 + json.dumps(list(self.latest), ensure_ascii=False, separators=(',', ':'))
                 + '\n直接依据工具结果执行下一步或交付结论；保留已有进度，不重新复述用户需求和完整计划。'
@@ -186,8 +213,10 @@ class ToolProgress:
             self.failure_counts.pop(oldest)
             self.failure_actions.pop(oldest, None)
         self.repeated_failures = max((self.failure_counts.get(key, 0) for key in current_failures), default=0)
-        self._warning_due = (self.stale_rounds == 3 or self.repeated_failures == 3
-                             or (self.failure_rounds == 2 and previous_failures != 2))
+        self._warning_due = (self.stale_rounds == self.policy.stale_warning
+                             or self.repeated_failures == self.policy.repeated_warning
+                             or (self.failure_rounds == self.policy.failure_warning
+                                 and previous_failures != self.policy.failure_warning))
         self.routine_success = bool(routine) and len(routine) == len(calls) and all(routine) and not self.stalled
         self.recent.append(evidence)
         return self.stale_rounds

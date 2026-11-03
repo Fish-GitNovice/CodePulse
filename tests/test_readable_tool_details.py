@@ -6,7 +6,7 @@ from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import QApplication, QLabel, QPlainTextEdit, QPushButton
 
 from codepulse import desktop_theme as theme
-from codepulse.agent import Phase, ToolEvent
+from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.desktop_chat import ToolRecord
 from codepulse.tool import Result
 
@@ -18,7 +18,7 @@ def record_factory(request):
     theme.set_theme(request.param)
     records = []
 
-    def create(name, arguments, output, *, failed=False, phase=Phase.END, code='ok', execution_status=''):
+    def create(name, arguments, output, *, failed=False, phase=ToolPhase.END, code='ok', execution_status=''):
         record = ToolRecord(ToolEvent('detail', name, arguments, phase,
                                       Result(output, failed, code), execution_status))
         record.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
@@ -51,7 +51,7 @@ def test_uncertain_nonzero_exit_stays_visible_with_a_short_reason(record_factory
     assert 'assertion failed' in record._card.findChild(QPlainTextEdit, 'shellToolOutput').toPlainText()
     assert record.output == output
     record.toggle.click()
-    record.update_event(ToolEvent('detail', 'run', {}, Phase.START))
+    record.update_event(ToolEvent('detail', 'run', {}, ToolPhase.START))
     assert not record.failed and not record.quiet_failure and record.toggle.verb == '正在运行'
     assert not record.isHidden()
 
@@ -96,13 +96,13 @@ def test_failed_title_explains_the_cause_while_details_stay_collapsed(record_fac
     from codepulse.automation.browser import http_url
 
     record = record_factory('browser', {'action': 'open', 'url': 'file:///C:/x.html'},
-                            '等待执行结果…', phase=Phase.START)
+                            '等待执行结果…', phase=ToolPhase.START)
     record.toggle.click()
     old_card = record._card
     with pytest.raises(ValueError) as rejected:
         http_url('file:///C:/x.html')
     reason = str(rejected.value)
-    record.update_event(ToolEvent('detail', 'browser', {}, Phase.END, Result(reason, True)))
+    record.update_event(ToolEvent('detail', 'browser', {}, ToolPhase.END, Result(reason, True)))
     assert '执行失败 · 控制浏览器 · ' + reason in record.toggle.text()
     assert reason in record.toggle.accessibleName()
     assert not record.toggle.isChecked() and record.details.isHidden()
@@ -110,7 +110,7 @@ def test_failed_title_explains_the_cause_while_details_stay_collapsed(record_fac
     assert record.output == reason
     record.toggle.click()
     assert record._card.findChild(QLabel, 'toolFailureExplanation').text() == reason
-    record.update_event(ToolEvent('detail', 'browser', {}, Phase.END, Result('{"status":"ok"}')))
+    record.update_event(ToolEvent('detail', 'browser', {}, ToolPhase.END, Result('{"status":"ok"}')))
     assert record.failure_reason() == '' and reason not in record.toggle.text()
     assert record.toggle.verb == '已控制浏览器'
 
@@ -256,8 +256,8 @@ def test_expanded_cards_share_shell_surface_and_latin_and_chinese_fonts(record_f
 
 
 def test_open_record_updates_from_waiting_to_failure_without_showing_raw_data(record_factory):
-    record = record_factory('web_fetch', {'url': 'https://example.com'}, '等待执行结果…', phase=Phase.START)
-    record.update_event(ToolEvent('detail', 'web_fetch', {}, Phase.END, Result('网络连接失败', True)))
+    record = record_factory('web_fetch', {'url': 'https://example.com'}, '等待执行结果…', phase=ToolPhase.START)
+    record.update_event(ToolEvent('detail', 'web_fetch', {}, ToolPhase.END, Result('网络连接失败', True)))
     visible = '\n'.join(label.text() for label in record._card.findChildren(QLabel))
     assert '网络连接失败' in visible and 'https://example.com' in visible
     assert not record.content.isVisible()
@@ -318,9 +318,9 @@ def test_browser_result_separates_page_content_from_hidden_protocol_metadata(rec
 
 def test_browser_waiting_and_failure_never_report_success(record_factory):
     record = record_factory('browser', {'action': 'open', 'url': 'http://localhost:8765'},
-                            '等待执行结果…', phase=Phase.START)
+                            '等待执行结果…', phase=ToolPhase.START)
     assert record._card.findChild(QLabel, 'browserResultStatus').text() == '执行中'
-    record.update_event(ToolEvent('detail', 'browser', {}, Phase.END, Result('页面加载失败：连接被拒绝', True)))
+    record.update_event(ToolEvent('detail', 'browser', {}, ToolPhase.END, Result('页面加载失败：连接被拒绝', True)))
     assert record._card.findChild(QLabel, 'browserResultStatus').text() == '执行失败'
     assert '连接被拒绝' in record._card.findChild(QLabel, 'toolFailureExplanation').text()
     assert record._card.findChild(QLabel, 'browserPageUrl').text() == 'http://localhost:8765'
@@ -332,12 +332,12 @@ def test_browser_waiting_and_failure_never_report_success(record_factory):
     ('deliver', {'path': 'plane-war.html'}),
 ])
 def test_routine_tool_records_stay_hidden_but_errors_reappear(record_factory, name, arguments):
-    record = record_factory(name, arguments, '等待执行结果…', phase=Phase.START)
+    record = record_factory(name, arguments, '等待执行结果…', phase=ToolPhase.START)
     assert record.isHidden()
-    record.update_event(ToolEvent('detail', name, {}, Phase.END,
+    record.update_event(ToolEvent('detail', name, {}, ToolPhase.END,
                                  Result('{"status":"ok","closed":true}', False)))
     assert record.isHidden()
-    record.update_event(ToolEvent('detail', name, {}, Phase.END, Result('操作失败', True)))
+    record.update_event(ToolEvent('detail', name, {}, ToolPhase.END, Result('操作失败', True)))
     assert not record.isHidden()
     assert record._card.findChild(QLabel, 'toolFailureExplanation').text() == '操作失败'
 
@@ -421,9 +421,9 @@ def test_short_shell_with_long_lines_reserves_space_for_horizontal_scrollbar(rec
 
 
 def test_shell_waiting_record_updates_to_result(record_factory):
-    record = record_factory('run', {'command': 'echo hello'}, '等待执行结果…', phase=Phase.START)
+    record = record_factory('run', {'command': 'echo hello'}, '等待执行结果…', phase=ToolPhase.START)
     assert '等待执行结果…' in record._card.findChild(QPlainTextEdit, 'shellToolOutput').toPlainText()
-    record.update_event(ToolEvent('detail', 'run', {}, Phase.END,
+    record.update_event(ToolEvent('detail', 'run', {}, ToolPhase.END,
                                  Result(json.dumps({'stdout': 'hello', 'exit_code': 0}))))
     assert record._card.findChild(QPlainTextEdit, 'shellToolOutput').toPlainText() == '$ echo hello\n\nhello'
 
@@ -487,7 +487,7 @@ def test_file_write_preview_and_failed_edit(record_factory):
     record = record_factory('write', {'path': 'new.py', 'content': 'one\ntwo'}, '已写入')
     assert record._card.stats.text() == '+2 -0'
     assert record._card.code.toPlainText() == 'one\ntwo'
-    record.update_event(ToolEvent('detail', 'write', {}, Phase.END, Result('权限不足', True)))
+    record.update_event(ToolEvent('detail', 'write', {}, ToolPhase.END, Result('权限不足', True)))
     assert record._card.objectName() == 'readableToolDetail'
     assert '权限不足' in '\n'.join(label.text() for label in record._card.findChildren(QLabel))
 
@@ -594,7 +594,7 @@ def test_closed_tool_invalidates_cached_card_when_result_changes(record_factory,
     record = record_factory('run', {'command': 'check'}, json.dumps({'stdout': 'before', 'exit_code': 0}))
     old = record._card
     record.toggle.click()
-    record.update_event(ToolEvent('detail', 'run', {}, Phase.END,
+    record.update_event(ToolEvent('detail', 'run', {}, ToolPhase.END,
                                  Result(json.dumps({'stdout': updated, 'exit_code': 0}))))
     assert record._card is old
     record.toggle.click()

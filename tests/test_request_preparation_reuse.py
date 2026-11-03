@@ -32,6 +32,7 @@ def spy_preparation(monkeypatch):
     estimate = Mock(wraps=agent_module.estimate_request)
     monkeypatch.setattr(agent_module, 'deduplicate_results', project)
     monkeypatch.setattr(agent_module, 'estimate_request', estimate)
+    monkeypatch.setattr('codepulse.compact.token.estimate_request', estimate)
     return project, estimate
 
 

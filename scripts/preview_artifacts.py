@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QApplication
 
 from _desktop_qa import isolate_desktop_settings
 from codepulse import desktop_glass
-from codepulse.agent import Phase, ToolEvent
+from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.tool.base import Result
 
 
@@ -42,7 +42,7 @@ def main():
             path.write_text('# Generated file\n', encoding='utf-8')
             paths.append(path)
         for path in paths:
-            row.stream.tool(ToolEvent(str(path), 'write_file', {'path': str(path)}, Phase.END, Result('ok')), immediate=True)
+            row.stream.tool(ToolEvent(str(path), 'write_file', {'path': str(path)}, ToolPhase.END, Result('ok')), immediate=True)
         row.append('图片和文件已保存，点击下方卡片可以查看。')
         row.stream.flush()
         row.activity.finish()

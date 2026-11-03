@@ -7,7 +7,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 from ..agent.agent_tool import AgentTool, SubAgentHost
-from ..agent import Phase
+from ..agent import ToolPhase
 from ..config import load_effective
 from ..llm import new_provider
 from ..permission import PermissionEngine
@@ -69,7 +69,7 @@ async def run(args):
                     event = await events.get()
                     if event is None:
                         return
-                    if event.tool and event.tool.phase is Phase.END:
+                    if event.tool and event.tool.phase is ToolPhase.END:
                         member.tool_count += 1
                         member.last_activity = event.tool.name
                     member.tokens += event.input_tokens + event.output_tokens

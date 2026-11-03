@@ -3,7 +3,7 @@ import base64
 import json
 import pytest
 
-from codepulse.agent import Agent, MAX_ITERATIONS_NOTICE, Phase
+from codepulse.agent import Agent, MAX_ITERATIONS_NOTICE, ToolPhase
 from codepulse.conversation import Conversation
 from codepulse.llm import StreamEnd, TextComplete, TextDelta, ThinkingComplete, ThinkingDelta, ToolCallComplete, ToolCallDelta, ToolCallStart
 from codepulse.tool import new_default_registry
@@ -79,7 +79,7 @@ def test_real_tool_round_with_multiple_calls_and_thinking(tmp_path):
     assert messages[1].thinking_blocks[0].signature == 'sig'
     assert [r.tool_use_id for r in messages[2].tool_results] == ['a', 'b']
     assert 'actual' in messages[2].tool_results[1].content
-    assert [e.tool.phase for e in events if e.tool and e.tool.phase != Phase.REQUESTED] == [Phase.START, Phase.END, Phase.START, Phase.END]
+    assert [e.tool.phase for e in events if e.tool and e.tool.phase != ToolPhase.REQUESTED] == [ToolPhase.START, ToolPhase.END, ToolPhase.START, ToolPhase.END]
     assert conv.history[-1].content == 'The file contains actual'
 
 
@@ -94,7 +94,7 @@ def test_streamed_tool_arguments_reach_ui_before_execution(tmp_path):
         [TextDelta('done'), StreamEnd()],
     ])
     previews = [event.tool.arguments.get('path') or '' for event in events
-                if event.tool and event.tool.phase == Phase.REQUESTED]
+                if event.tool and event.tool.phase == ToolPhase.REQUESTED]
     # 分片解析：先占位，随后路径随参数到达即时补上，而不是等整轮结束。
     assert previews == ['', 'a', 'a.txt']
     assert provider.requests[1][0][2].tool_results[0].content
@@ -163,7 +163,7 @@ def test_tool_status_metadata_matches_recovery_without_changing_model_error(tmp_
         agent = Agent(provider, registry, 'system', permission_prompt=approve)
         return [event async for event in agent.run(conv)]
     events = asyncio.run(collect())
-    ended = next(event.tool for event in events if event.tool and event.tool.phase == Phase.END)
+    ended = next(event.tool for event in events if event.tool and event.tool.phase == ToolPhase.END)
     block = conv.history[2].tool_results[0]
     assert ended.execution_status == block.execution_status == status
     assert ended.result.is_error and block.is_error

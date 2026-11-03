@@ -674,6 +674,10 @@ def tool_line(name: str, arguments: dict, *, status: str = "", frame: str = "⠋
     line.append(" " * max(_TOOL_STATUS_COL - cell_len(line.plain), 2))
     if status == "pending":
         line.append("○", style=FAINT)
+    elif status == "waiting":
+        line.append("等待你的授权", style=AMBER)
+    elif status == "denied":
+        line.append("已拒绝", style=AMBER)
     elif status == "running":
         line.append(frame, style=ACCENT)
     elif status == "ok":

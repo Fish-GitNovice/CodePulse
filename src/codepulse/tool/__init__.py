@@ -27,6 +27,7 @@ from .load_skill import LoadSkillTool
 from .search import Glob, Grep
 from .skill_tool import SkillTool
 from .ask_user import AskUser
+from .plan import UpdatePlan
 from .web import WebFetch, WebSearch
 from .weather import GetWeather
 from .automation import Browser, BrowserSnapshot, Schedule, ScheduleList
@@ -185,6 +186,7 @@ def new_default_registry(cwd: Path | str | None = None, sandbox: PathSandbox | N
     for cls in (Glob, Grep):
         registry.register(cls(root, sandbox=registry.sandbox))
     registry.register(AskUser())
+    registry.register(UpdatePlan())
     for cls in (WebSearch, WebFetch, GetWeather):
         registry.register(cls(root, sandbox=registry.sandbox))
     for cls in (Browser, BrowserSnapshot, Schedule, ScheduleList):

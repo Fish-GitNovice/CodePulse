@@ -30,7 +30,7 @@ BUILTIN_TOOL_NAMES = frozenset({
     "read_document_image", "validate_file", "review_ui",
     "read", "read_image", "generate_image", "generate_video", "write", "edit", "run", "find", "search", "load_skill", "install_skill",
     "deliver",
-    "verify_task", "task_executions", "continue_task",
+    "verify_task", "task_executions", "continue_task", "update_plan",
     "web_search", "web_fetch", "get_weather",
     "browser", "browser_snapshot", "schedule", "schedule_list",
     "Agent", "TaskList", "TaskGet", "TaskStop", "SendMessage", "TeamCreate", "TeamDelete", "SpawnTeammate", "ListTeams", "TaskCreate", "TaskUpdate", "ask_user",

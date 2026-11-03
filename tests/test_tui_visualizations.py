@@ -10,7 +10,7 @@ from rich.console import Console
 from rich.text import Text
 import io
 
-from codepulse.agent import Phase, ToolEvent
+from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.config import ProviderConfig
 from codepulse.tool import Result, new_default_registry
 from codepulse.tui.app import CodePulseApp
@@ -69,7 +69,7 @@ def test_edit_tool_records_delta_and_turn_summary_is_written(tmp_path, monkeypat
             tool = ToolEvent(
                 tool_id="t1", name="edit",
                 arguments={"path": "src/a.py", "old_string": "x", "new_string": "x\ny\nz"},
-                phase=Phase.END,
+                phase=ToolPhase.END,
                 result=Result(content="ok", is_error=False, code="ok"),
             )
             app.finish_tool(tool)
@@ -98,7 +98,7 @@ def test_non_edit_tool_has_no_line_delta(tmp_path, monkeypatch):
             await pilot.pause()
             tool = ToolEvent(
                 tool_id="t2", name="read", arguments={"path": "src/a.py"},
-                phase=Phase.END, result=Result(content="ok", is_error=False, code="ok"),
+                phase=ToolPhase.END, result=Result(content="ok", is_error=False, code="ok"),
             )
             app.finish_tool(tool)
             await pilot.pause()
@@ -121,7 +121,7 @@ def test_failed_edit_is_not_counted_as_edited(tmp_path, monkeypatch):
             tool = ToolEvent(
                 tool_id="t3", name="edit",
                 arguments={"path": "src/a.py", "old_string": "x", "new_string": "x\ny"},
-                phase=Phase.END,
+                phase=ToolPhase.END,
                 result=Result(content="not found", is_error=True, code="not_found"),
             )
             app.finish_tool(tool)
@@ -146,7 +146,7 @@ def test_failed_edit_is_not_counted_as_edited(tmp_path, monkeypatch):
             tool = ToolEvent(
                 tool_id="t3", name="edit",
                 arguments={"path": "src/a.py", "old_string": "x", "new_string": "x\ny"},
-                phase=Phase.END,
+                phase=ToolPhase.END,
                 result=Result(content="not found", is_error=True, code="not_found"),
             )
             app.finish_tool(tool)

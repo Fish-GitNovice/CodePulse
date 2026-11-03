@@ -230,11 +230,17 @@
     event.preventDefault(); if (busy) return;
     const selected = document.querySelector("#account-options input:checked");
     if (!selected) return report(new Error("请选择登录身份。"));
-    busy = true; const button = event.currentTarget.querySelector("button"); button.disabled = true;
+    busy = true; const button = event.currentTarget.querySelector("button");
+    const controls = [...$("view-accounts").querySelectorAll("input,button")];
+    const states = controls.map(control => control.disabled);
+    controls.forEach(control => { control.disabled = true; });
     const original = button.textContent; button.textContent = "授权中";
     try { showSuccess((await api("authorize", {identity_key: selected.value}, 360)).account); }
     catch (error) { report(error); }
-    finally { busy = false; button.disabled = false; button.textContent = original; }
+    finally {
+      busy = false; controls.forEach((control, index) => { control.disabled = states[index]; });
+      button.textContent = original;
+    }
   });
   $("browser-logout").addEventListener("click", async () => {
     if (busy) return;
@@ -267,21 +273,33 @@
     if (accountMenu.matches(":popover-open")) accountMenu.hidePopover();
     if (focus) accountPicker.focus();
   }
-  function useAnotherAccount(account) {
+  function useAnotherAccount(account, mode = "login") {
+    if (busy) return;
     closeAccountMenu();
-    browserOnlyLogin = true;
-    switchMode("login", true);
+    // Pending desktop authorization must keep using /login and its original
+    // ticket. Only an already approved page switches the browser separately.
+    browserOnlyLogin = finished;
+    switchMode(mode, true);
     $("login-username").value = account ? account.email || account.username : "";
     handleLoginAccountInput($("login-username").value);
     clearPassword("login-password");
-    const field = account ? $("login-password") : $("login-username");
+    clearPassword("reg-password"); updatePasswordStrength("", "strength-bar");
+    const field = mode === "register" ? $("reg-username") : account ? $("login-password") : $("login-username");
     field.focus();
     // Native popover dismissal can restore its invoker's focus after this
     // handler. Settle the form transition without stealing a user's new focus.
-    setTimeout(() => {
-      if (currentViewMode === "login" && !document.activeElement.closest("#view-login")) field.focus({preventScroll: true});
-    }, reducedMotion.matches ? 0 : 300);
+    const settleFocus = () => {
+      if (currentViewMode === mode && !document.activeElement.closest("#view-" + mode)) field.focus({preventScroll: true});
+    };
+    requestAnimationFrame(settleFocus);
+    // Wait for the actual panel transition rather than guessing its duration.
+    // An input in a still-hidden panel can reject the initial focus request.
+    const transitions = $("view-" + mode).getAnimations().map(animation => animation.finished);
+    if (morph) transitions.push(morph.finished);
+    Promise.allSettled(transitions).then(settleFocus);
   }
+  $("choose-other-account").addEventListener("click", () => useAnotherAccount(null));
+  $("choose-register-account").addEventListener("click", () => useAnotherAccount(null, "register"));
   function renderAccountMenu() {
     if (!currentAccount) return;
     const seen = new Set(), profiles = [currentAccount, ...readHistory("sessionStorage"), ...readHistory("localStorage")]

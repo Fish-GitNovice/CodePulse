@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from _desktop_qa import isolate_desktop_settings  # noqa: E402
 from codepulse import desktop_glass, desktop_scrim  # noqa: E402
-from codepulse.agent import Phase, ToolEvent  # noqa: E402
+from codepulse.agent import ToolPhase, ToolEvent  # noqa: E402
 from codepulse.desktop_typography import load_bundled_fonts, text_font  # noqa: E402
 from codepulse.tool import Result  # noqa: E402
 
@@ -40,14 +40,14 @@ def build_conversation(window):
     reply = window.transcript.start_message("assistant", WEATHER)
     reply.add_activity()
     activity = reply.activity
-    activity.tool_event(ToolEvent("t1", "get_weather", {"city": "玉林"}, Phase.END,
+    activity.tool_event(ToolEvent("t1", "get_weather", {"city": "玉林"}, ToolPhase.END,
                                   Result('{"status":"ok","地点":"广西玉林"}', False)))
     activity.finish(elapsed_seconds=16)
     window.transcript.start_message("user", "你知道网络主播少羽吗")
     reply2 = window.transcript.start_message("assistant", SEARCH_REPLY)
     reply2.add_activity()
     activity2 = reply2.activity
-    activity2.tool_event(ToolEvent("t2", "web_search", {"query": "网络主播 少羽"}, Phase.END,
+    activity2.tool_event(ToolEvent("t2", "web_search", {"query": "网络主播 少羽"}, ToolPhase.END,
                                    Result('{"provider":"bing","results":[]}', False)))
     activity2.finish(elapsed_seconds=18)
     window._set_chat_mode(True)

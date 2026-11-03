@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from codepulse.agent import Phase, ToolEvent
+from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.tool import Result
 from test_message_content_layout import qapp, window, settle, assert_body_fits  # noqa: F401
 
@@ -22,7 +22,7 @@ def populate(window, qapp, *, tools=12):
     view.start_activity(time.monotonic())
     for index in range(tools):
         current.stream.tool(ToolEvent(str(index), 'write', {'path': f'src/page{index}.html'},
-                                      Phase.END, Result('saved')))
+                                      ToolPhase.END, Result('saved')))
     current.stream.text('当前任务的正文。\n\n')
     current.stream.flush()
     settle(qapp)
@@ -69,7 +69,7 @@ def test_tool_burst_yields_to_other_controls_and_finishes_in_order(window, qapp,
     monkeypatch.setattr(stream, '_canonical_tool', costly)
     for index in range(12):
         stream.tool(ToolEvent(f'burst-{index}', 'run', {'command': f'echo {index}'},
-                              Phase.END, Result(str(index))))
+                              ToolPhase.END, Result(str(index))))
     stream.flush(animate=True)
     assert len(current.activity.records) == 1
     assert stream.pending() and stream.timer.isActive()
@@ -150,7 +150,7 @@ def test_tool_resize_keeps_state_and_only_refits_the_painted_title(window, qapp,
     render.assert_not_called()
     assert (record.toggle.text(), record.toggle.file_path, record.stats.text()) == original
     assert record.toggle.file_rect().right() <= record.toggle.width()
-    record.update_event(ToolEvent(record.tool_id, 'write', record.arguments, Phase.END,
+    record.update_event(ToolEvent(record.tool_id, 'write', record.arguments, ToolPhase.END,
                                   Result('permission denied', is_error=True)))
     render.assert_called_once()
     assert record.failed and '失败' in record.toggle.text()
@@ -321,7 +321,7 @@ def test_activity_summary_uses_one_current_projection_without_stale_tool_counts(
         names.assert_called_once()
         assert f'{count}次操作' in activity.summary_toggle.accessibleDescription()
     activity._render_tool_event(ToolEvent('run-new', 'run', {'command': 'echo done'},
-                                           Phase.END, Result('done')))
+                                           ToolPhase.END, Result('done')))
     names.reset_mock()
     activity._refresh_summary()
     names.assert_called_once()

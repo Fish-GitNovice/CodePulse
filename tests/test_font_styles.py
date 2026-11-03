@@ -8,7 +8,7 @@ from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QApplication, QLabel
 
 from codepulse import desktop_glass, desktop_typography as typography
-from codepulse.agent import Phase, ToolEvent
+from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.desktop_chat import ToolRecord
 
 
@@ -117,7 +117,7 @@ def test_heading_and_bold_text_keep_the_body_rendering_settings(window):
 
 
 def test_tool_output_keeps_regular_monospace_under_rounded_parent_qss(window):
-    record = ToolRecord(ToolEvent("font-check", "run", {"command": "echo test"}, Phase.START), window)
+    record = ToolRecord(ToolEvent("font-check", "run", {"command": "echo test"}, ToolPhase.START), window)
     record.content.ensurePolished()
     font = record.content.font()
     assert font.families()[0] == "Consolas"

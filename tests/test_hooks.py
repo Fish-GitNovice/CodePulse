@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from codepulse.agent import Agent, Phase
+from codepulse.agent import Agent, ToolPhase
 from codepulse.command import HookSummary
 from codepulse.config import ProviderConfig
 from codepulse.conversation import Conversation
@@ -864,7 +864,7 @@ def test_agent_pretooluse_block_skips_tool_and_feeds_reason_back(tmp_path):
     assert payload["content"] == "[hook block-json] 禁止直接写入 JSON 文件，请使用专用工具"
     assert payload["code"] == "hook_blocked"
     # 用户仍然能看到工具被尝试过：PhaseStart/PhaseEnd 照常发出。
-    assert [e.tool.phase for e in events if e.tool and e.tool.phase != Phase.REQUESTED] == [Phase.START, Phase.END]
+    assert [e.tool.phase for e in events if e.tool and e.tool.phase != ToolPhase.REQUESTED] == [ToolPhase.START, ToolPhase.END]
     assert executor.calls[0][1]["tool_name"] == "write"
     assert executor.calls[0][1]["tool_input"] == {"path": "config.json", "content": "{}"}
     # PostToolUse 在拦截路径上也触发，is_error=true。

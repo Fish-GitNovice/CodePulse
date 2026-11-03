@@ -1,7 +1,8 @@
 """Fixed budgets for context management."""
 
-SINGLE_RESULT_LIMIT = 50_000
-MESSAGE_RESULT_LIMIT = 200_000
+# Character budgets match read/bash/web output limits, including CJK text.
+SINGLE_RESULT_CHARS = 64_000
+MESSAGE_RESULT_CHARS = 160_000
 SUMMARY_OUTPUT_RESERVE = 20_000
 # 175K is the user's input trigger for the 200K meter; smaller windows retain
 # their conservative reserves, and large output budgets can trigger earlier.
@@ -27,8 +28,9 @@ SUMMARY_MAX_REDUCTIONS = 6
 # 摘要输出预算的下限：小窗口模型按窗口 1/4 收窄后仍不低于这个值。
 SUMMARY_MIN_OUTPUT = 1024
 CHARS_PER_TOKEN = 3.5
-PREVIEW_BYTE_LIMIT = 2_048
-PREVIEW_LINE_LIMIT = 20
+PREVIEW_HEAD_CHARS = 4_096
+PREVIEW_TAIL_CHARS = 1_024
+PREVIEW_LINE_LIMIT = 160
 # 摘要输入里单条工具数据（tool_use 参数 / tool_result）的字符截断线。
 # 摘要要的是"做过什么、得到什么"，不是每个字节；完整原文在压缩归档里。
 SUMMARY_TOOL_SNIPPET_CHARS = 2_000

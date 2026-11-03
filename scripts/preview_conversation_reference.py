@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QApplication
 sys.path.insert(0, str(Path(__file__).parent))
 from _desktop_qa import isolate_desktop_settings
 from codepulse import desktop_glass
-from codepulse.agent import Phase, ToolEvent
+from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.tool import Result
 
 
@@ -40,10 +40,10 @@ if greeting:
     reply.add_activity().finish(elapsed_seconds=8)
 else:
     reply.append('可以。我会先看成熟 Agent 工具如何组织会话、项目上下文、执行过程和变更检查，再把适合 CodePulse 的部分落实到界面。')
-    reply.stream.tool(ToolEvent('read', 'read_image', {'path': 'reference.png'}, Phase.END, Result('图像已读取', False)), immediate=True)
+    reply.stream.tool(ToolEvent('read', 'read_image', {'path': 'reference.png'}, ToolPhase.END, Result('图像已读取', False)), immediate=True)
     reply.append('会话负责推进任务，执行记录可以展开检查；文件与差异在旁侧核对，模型和权限靠近输入区。设置保持紧凑，让当前值和生效方式一眼可见。')
-    reply.stream.tool(ToolEvent('edit', 'edit', {'path': 'desktop_chat.py'}, Phase.END, Result('已完成编辑', False)), immediate=True)
-    reply.stream.tool(ToolEvent('run', 'run', {'command': 'python -m pytest'}, Phase.END, Result('检查通过', False)), immediate=True)
+    reply.stream.tool(ToolEvent('edit', 'edit', {'path': 'desktop_chat.py'}, ToolPhase.END, Result('已完成编辑', False)), immediate=True)
+    reply.stream.tool(ToolEvent('run', 'run', {'command': 'python -m pytest'}, ToolPhase.END, Result('检查通过', False)), immediate=True)
     reply.append('现在继续校正黑白模式和窄窗口下的排版，检查文字大小、气泡高度和消息间距。')
     reply.activity.finish(elapsed_seconds=15)
     window._start_message('user', '这下看出大小区别了吗', '你 · 10:25')
