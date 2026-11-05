@@ -6,9 +6,10 @@ monospaced stack. Semantic colors and keyboard focus are shared across pages.
 from __future__ import annotations
 
 from PySide6.QtCore import (
-    QEasingCurve, QEvent, QObject, QPointF, Property, QPropertyAnimation, QRectF, Qt, QTimer, Signal,
+    QEasingCurve, QEvent, QObject, QPointF, Property, QPropertyAnimation, QRectF, QSize, Qt, QTimer,
+    Signal,
 )
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QComboBox, QPushButton, QStyle, QStyleOptionButton, QWidget
 
 from . import desktop_theme as theme
@@ -31,9 +32,59 @@ DISPLAY_TRACKING = 0.0
 UI_TRACKING = 0.1
 MONO_TRACKING = 0.5
 
+_OVERLAY_CACHE: dict = {}
+
+
+def cached_overlay_pixmap(key, logical_size, dpr, paint_layers) -> QImage:
+    """Render rarely-changing multi-layer artwork once, then blit it forever.
+
+    多层同心圆角矩形（弹层投影、输入框辉光、Toast 影子）的内容只跟尺寸和
+    主题有关，却在动态壁纸模式下每秒被重绘几十次。键值命中就直接返回上次
+    渲好的 ARGB 图；缓存有上限，几何变化后旧条目随之淘汰。
+    """
+    scaled = QSize(max(1, round(logical_size.width() * dpr)),
+                   max(1, round(logical_size.height() * dpr)))
+    full_key = (*key, scaled.width(), scaled.height())
+    hit = _OVERLAY_CACHE.get(full_key)
+    if hit is not None:
+        return hit
+    image = QImage(scaled, QImage.Format.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(dpr)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    paint_layers(painter)
+    painter.end()
+    if len(_OVERLAY_CACHE) > 48:
+        _OVERLAY_CACHE.clear()
+    _OVERLAY_CACHE[full_key] = image
+    return image
+
+
+def paint_device_ratio(painter) -> float:
+    try:
+        device = painter.device()
+    except RuntimeError:
+        return 1.0
+    ratio = device.devicePixelRatioF() if device is not None else 1.0
+    return ratio or 1.0
+
+
+_FONT_CACHE: dict = {}
+
+
 def _font(stack, size, weight, *, tracking=0.0, italic=False) -> QFont:
-    from .desktop_typography import load_bundled_fonts
+    from .desktop_typography import load_bundled_fonts, ui_scale
     load_bundled_fonts()
+    # 按样式缓存构造结果：视频壁纸模式下每秒几十次重绘 × 每块面板 2-3 次
+    # 字体构造全是重复劳动。必须返回副本——shiboken 缓存命中给出的是同一个
+    # C++ 对象，调用方就地改动（setPixelSize/setWeight…）会污染缓存条目；
+    # QFont 拷贝只是浅引用计数，比重新解析字体栈便宜得多。缩放档位进 key，
+    # 改字号后自然重建。
+    key = (tuple(stack), size, weight, tracking, italic, round(ui_scale(), 3))
+    hit = _FONT_CACHE.get(key)
+    if hit is not None:
+        return QFont(hit)
     font = QFont(stack[0])
     font.setFamilies(list(stack))
     from .desktop_typography import ui_px, remember_font
@@ -47,7 +98,9 @@ def _font(stack, size, weight, *, tracking=0.0, italic=False) -> QFont:
     font.setStyleStrategy(TEXT_STRATEGY)
     if tracking:
         font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, float(tracking))
-    return remember_font(font, size)
+    remember_font(font, size)
+    _FONT_CACHE[key] = font
+    return font
 
 
 class KeyboardFocusMixin:
@@ -444,6 +497,20 @@ class StartAction(QPushButton):
             draw_chevron(p, QPointF(self.width() - 15, self.height() / 2), direction="right", size=3.5)
 
 
+def _toast_shadow_layers(painter, card, radius, color):
+    """Toast 投影的原始 20 层画法，仅供 `cached_overlay_pixmap` 离线渲染。"""
+    painter.setPen(Qt.PenStyle.NoPen)
+    # More, fainter layers than the old seven-layer ring, which read as a dark
+    # outline. This spreads the same shadow over a wider radius.
+    for step in range(20, 0, -1):
+        spread = step * .85
+        layer = QColor(color)
+        layer.setAlpha(1 + (20 - step) * 2 // 19)
+        painter.setBrush(layer)
+        bounds = card.adjusted(-spread, -spread + 2, spread, spread + 4)
+        painter.drawRoundedRect(bounds, radius + spread, radius + spread)
+
+
 class StatusToast(QWidget):
     """A quiet, non-blocking status card at the top of the work area.
 
@@ -537,15 +604,13 @@ class StatusToast(QWidget):
             # QGraphicsDropShadowEffect) avoids platform-specific clipping and
             # keeps the grab()/screenshot output identical to what users see.
             shadow = QColor(theme.token_color("shadow"))
-            painter.setPen(Qt.PenStyle.NoPen)
-            # More, fainter layers than before: the old seven-layer ring read as
-            # a dark outline. This spreads the same shadow over a wider radius.
-            for step in range(20, 0, -1):
-                spread = step * .85
-                shadow.setAlpha(1 + (20 - step) * 2 // 19)
-                painter.setBrush(shadow)
-                bounds = card.adjusted(-spread, -spread + 2, spread, spread + 4)
-                painter.drawRoundedRect(bounds, radius + spread, radius + spread)
+            # 20 层同心圆角矩形渲一次成位图；内容只跟尺寸/主题有关，逐次重画
+            # 在动态壁纸模式下每秒要重跑几十遍。
+            image = cached_overlay_pixmap(
+                ('toastShadow', shadow.rgba(), round(paint_device_ratio(painter), 3)),
+                self.rect().size(), paint_device_ratio(painter),
+                lambda p: _toast_shadow_layers(p, card, radius, shadow))
+            painter.drawImage(QPointF(0, 0), image)
             draw_paper(painter, card, radius=radius, fill=theme.token("canvas"),
                        border=theme.token("border") if theme.is_dark() else None)
 

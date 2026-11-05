@@ -149,7 +149,14 @@ class SessionScreen(ModalScreen[tuple[str, str | None]]):
             return
         from ..sessions import delete_session
 
-        delete_session(self._project_dir, meta.session_id)
+        try:
+            delete_session(self._project_dir, meta.session_id)
+        except OSError as exc:
+            # 正在使用的会话把 conversation.jsonl 以追加模式常开，Windows 上删不掉。
+            # 桌面端会先关句柄再删；终端这里不换会话身份，只能如实拒绝，别崩。
+            self.query_one("#history-detail", Static).update(
+                f"删除失败：{exc}\n\n会话仍被本进程使用，先结束当前对话（/new 或退出）再删除。")
+            return
         self._metas = [m for m in self._metas if m.session_id != meta.session_id]
         self._filtered = [m for m in self._filtered if m.session_id != meta.session_id]
         self._refresh_table()

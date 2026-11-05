@@ -107,10 +107,10 @@ def test_main_creates_splash_after_single_instance_guard():
     assert guard < gate < glass_call, "顺序必须是 守卫 → 登录门禁 → 桌面主入口"
 
     source = inspect.getsource(desktop_glass.main)
-    splash = source.find("SplashScreen()")
+    splash = source.find("create_boot_splash(app_settings)")
     window = source.find("SilverDesktopApp(Path(__file__).resolve().parents[2], start_on_home=True")
 
-    assert splash != -1, "main() 里应创建 splash"
+    assert splash != -1, "main() 里应通过工厂创建 splash（视频动画或极简启动卡）"
     assert window != -1, "main() 里应构造主窗口"
     assert splash < window, "顺序必须是 splash → 主窗口"
 

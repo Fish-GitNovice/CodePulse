@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import csv
+from decimal import Decimal, InvalidOperation
 import io
 import json
 import time
@@ -21,6 +22,11 @@ from ..document_text import DOCUMENT_SUFFIXES, read_document
 DEFAULT_READ_LINES = 800
 MAX_READ_LINE_CHARS = 2000
 MAX_READ_OUTPUT_CHARS = 48_000
+# Tables are inspected to learn their shape, then processed locally. Numeric
+# cells tokenize poorly; sending the ordinary source-code page can consume an
+# entire model context even when its character count fits the output budget.
+TABLE_PREVIEW_LINES = 40
+MAX_TABLE_OUTPUT_CHARS = 8_000
 # Raw I/O is bounded in bytes; do not tie it to the character output budget.
 MAX_READ_BYTES = 256 * 1024
 MAX_READ_CACHE_ENTRIES = 256
@@ -30,13 +36,15 @@ class ReadFile(BaseTool):
     name = "read"
     read_only = True
     timeout = 120
-    description = "读取文本或提取 PDF、Word(.docx)、Excel(.xlsx/.xlsm/.xls)文字与表格，文档最多32 MB、提取最多96 KB。扫描PDF自动本地OCR（最多20页/60秒，可能有识别误差）；Word提取常见公式，Excel附公式缓存与图表数据区域。原页图像请用read_document_image；校验或核算表格用validate_file。CSV/TSV数据行数统计用count_rows=true：严格校验全文件编码并按记录计数，不含表头，不用命令行换行数代替。offset/limit 按行分页，默认 800 行、48K 字符，能一次读完就不必分页。同一文件在内容未变化时的重复读取只返回提示（force=true 强制重读）。文本先search定位；独立文件可并行读取。"
+    description = "读取文本或提取PDF、Word、Excel文字与表格，文档最多32 MB、提取最多96 KB。扫描PDF自动本地OCR（最多20页/60秒）；Excel附公式缓存与图表数据区域。原页图像用read_document_image，核算表格用validate_file。CSV/TSV：数据行数用count_rows=true；数值列最大/最小值及原始行号用stat=max/min和column列名。这些统计严格校验全文件，最多16 MiB，不受分页限制。表格预览默认40行、最多8K字符，不能据此统计全表；复杂汇总用严格解析的定向脚本。其他文本按行offset/limit分页，默认800行、48K字符。同一文件未变化时重复读取仅提示（force=true强制重读）。文本先search定位；独立文件可并行读取。"
     parameters = schema(["path"], path="文本、PDF、Word 或 Excel 文件路径")
     parameters["properties"].update({
         "offset": {"type": "integer", "minimum": 1, "maximum": 10000000, "description": "起始行号，默认 1"},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "返回行数，默认 800；仅在确有需要时扩大范围"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "返回行数上限，文本默认800，CSV/TSV默认40且最多8K字符；仅在确有需要时扩大范围"},
         "force": {"type": "boolean", "description": "重复读取同一文件时强制返回内容，默认 False"},
         "count_rows": {"type": "boolean", "description": "CSV/TSV统计数据记录数（不含表头、忽略空行、支持引号内换行），先严格校验整个文件；最多16 MiB。此模式忽略offset/limit，始终统计全文件。"},
+        "stat": {"type": "string", "enum": ["max", "min"], "description": "CSV/TSV数值列极值查询，须同时指定column；严格解析全文件并返回精确值、数据记录号与原始物理行号，最多16 MiB，不受分页限制。"},
+        "column": {"type": "string", "description": "stat查询的列名，必须与唯一的表头精确匹配；该列所有非空记录都必须是有限数值。"},
     })
 
     def __init__(self, cwd: Path | str, sandbox=None) -> None:
@@ -49,13 +57,16 @@ class ReadFile(BaseTool):
     async def _execute(self, args: dict[str, Any]) -> Result:
         def read() -> Result:
             path = self.path(args["path"])
-            if args.get('count_rows'):
-                return self._count_rows(path)
+            if args.get('count_rows') or 'stat' in args or 'column' in args:
+                return self._count_rows(path, args.get('stat'), args.get('column'))
             from ..agent.context import current_caller
             caller = current_caller()
             archived = (caller is not None and
                         path.is_relative_to(caller[0].context_manager.runtime.tool_results_dir.resolve()))
-            offset, limit = args.get("offset", 1), args.get("limit", DEFAULT_READ_LINES)
+            table = path.suffix.lower() in {'.csv', '.tsv'}
+            offset = args.get('offset', 1)
+            limit = args.get('limit', TABLE_PREVIEW_LINES if table else DEFAULT_READ_LINES)
+            output_limit = MAX_TABLE_OUTPUT_CHARS if table else MAX_READ_OUTPUT_CHARS
             force = bool(args.get("force"))
             if path.suffix.lower() in DOCUMENT_SUFFIXES:
                 return self._read_document(path, offset, limit)
@@ -103,7 +114,7 @@ class ReadFile(BaseTool):
                 display = line[:MAX_READ_LINE_CHARS] + (" … [长行已截断]" if clipped else "")
                 numbered = f"{index:6d}\t{display}"
                 # Reserve room for the continuation hint, including large offsets.
-                if output_size + len(numbered) + 1 > MAX_READ_OUTPUT_CHARS - 512:
+                if output_size + len(numbered) + 1 > output_limit - 512:
                     truncated = True
                     break
                 shown.append(numbered)
@@ -123,6 +134,8 @@ class ReadFile(BaseTool):
                     content += "（单行超过字节上限，请用命令工具处理）"
             if clipped_line:
                 content += ("；" if truncated else "\n[truncated] ") + "部分长行仅展示前 2000 字符；需要完整长行时使用 search 定位或 run 定向处理，不要重复读取同一范围。"
+            if table and (truncated or clipped_line):
+                content += '\n这是表格局部预览，不能据此推断全表统计；行数用 count_rows=true，极值和行号用 stat=max/min、column=列名；复杂汇总用严格解析全文件的定向脚本，只输出结果。'
             if archived:
                 content += "\n这是已归档的工具结果；需要完整原文时，请用 offset/limit 分段读取。"
             snapshot = (str(path), text) if offset == 1 and not truncated and not clipped_line else None
@@ -136,12 +149,18 @@ class ReadFile(BaseTool):
                 "snapshot": snapshot,
             }
             return Result(content or "（空文件或已到文件末尾）", file_snapshot=snapshot)
-        return await asyncio.to_thread(read)
+        try:
+            return await asyncio.to_thread(read)
+        except FileNotFoundError:
+            return Result('文件不存在，未读取内容：' + str(args['path']), True, 'file_not_found')
 
     @staticmethod
-    def _count_rows(path: Path) -> Result:
+    def _count_rows(path: Path, operation: str | None = None, column: str | None = None) -> Result:
         if path.suffix.lower() not in {'.csv', '.tsv'}:
-            return Result('count_rows 仅支持 CSV/TSV 文件。', True, 'unsupported_format')
+            return Result('表格统计仅支持 CSV/TSV 文件。', True, 'unsupported_format')
+        if (operation is not None or column is not None) and (
+                operation not in {'max', 'min'} or not isinstance(column, str) or not column.strip()):
+            return Result('极值统计须同时指定 stat=max/min 和非空 column 列名。', True, 'invalid_arguments')
         with path.open('rb') as stream:
             data = stream.read(MAX_EDIT_BYTES + 1)
         if len(data) > MAX_EDIT_BYTES:
@@ -155,15 +174,46 @@ class ReadFile(BaseTool):
         if '\ufffd' in text:
             return Result('文件含替换字符，数据可能已损坏；未返回有效记录数。', True, 'decode_error')
         try:
-            rows = (row for row in csv.reader(io.StringIO(text, newline=''),
-                    delimiter='\t' if path.suffix.lower() == '.tsv' else ',', strict=True) if row)
-            header = next(rows, None)
-            count = sum(1 for _ in rows)
+            reader = csv.reader(io.StringIO(text, newline=''),
+                                delimiter='\t' if path.suffix.lower() == '.tsv' else ',', strict=True)
+            header = next((row for row in reader if row), None)
+            if operation and (header is None or column is None or header.count(column) != 1):
+                return Result('极值查询的列不存在或表头不唯一：' + str(column), True, 'invalid_column')
+            index = header.index(column) if operation and header and column is not None else 0
+            count, previous_end, ties = 0, reader.line_num, 0
+            best: Decimal | None = None
+            best_record = best_start = best_end = 0
+            for row in reader:
+                start = previous_end + 1
+                previous_end = reader.line_num
+                if not row:
+                    continue
+                count += 1
+                if not operation:
+                    continue
+                if index >= len(row) or len(row[index]) > 1000:
+                    return Result('数值列缺失或单个数值超过1000字符，未返回部分极值。', True, 'non_numeric_column')
+                try:
+                    number = Decimal(row[index])
+                except InvalidOperation:
+                    return Result(f'第 {start} 行的 {column} 不是有效数值，未返回部分极值。', True, 'non_numeric_column')
+                if not number.is_finite():
+                    return Result(f'第 {start} 行的 {column} 不是有限数值，未返回部分极值。', True, 'non_numeric_column')
+                better = best is None or (number > best if operation == 'max' else number < best)
+                if better:
+                    best, best_record, best_start, best_end, ties = number, count, start, previous_end, 1
+                elif number == best:
+                    ties += 1
         except csv.Error:
             return Result('CSV/TSV 格式无法完整解析，未返回部分计数。', True, 'csv_parse_error')
-        return Result(json.dumps({'path': str(path), 'data_rows': count,
-                                 'header_rows': int(header is not None), 'complete': True,
-                                 'encoding': 'utf-8-sig'}, ensure_ascii=False))
+        payload = {'path': str(path), 'data_rows': count, 'header_rows': int(header is not None),
+                   'complete': True, 'encoding': 'utf-8-sig'}
+        if operation:
+            if best is None:
+                return Result('表格没有数据记录，无法给出数值极值。', True, 'empty_table')
+            payload.update(stat=operation, column=column, value=str(best), data_record=best_record,
+                           line_number=best_start, line_end=best_end, ties=ties)
+        return Result(json.dumps(payload, ensure_ascii=False))
 
     @staticmethod
     def _read_document(path, offset: int, limit: int) -> Result:

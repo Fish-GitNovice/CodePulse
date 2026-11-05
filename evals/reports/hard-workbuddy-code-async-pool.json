@@ -1,0 +1,12 @@
+{
+  "task": "code-async-pool",
+  "dimension": "coding",
+  "passed": true,
+  "reason": "并发上限、退避序列、失败归属、串行性等 9 组隐藏用例全过",
+  "input_tokens": 0,
+  "output_tokens": 0,
+  "cache_read": 0,
+  "steps": 0,
+  "tools": [],
+  "raw_tools": []
+}

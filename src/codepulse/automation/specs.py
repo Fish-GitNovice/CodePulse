@@ -1,8 +1,6 @@
 """Shared, closed schemas for model tools and the local service boundary."""
 from __future__ import annotations
 
-from jsonschema import Draft202012Validator
-
 
 def obj(properties, required=()):
     return {'type': 'object', 'properties': properties, 'required': list(required), 'additionalProperties': False}
@@ -61,6 +59,9 @@ TOOL_SCHEMAS = {'browser': BROWSER_SCHEMA, 'browser_snapshot': BROWSER_READ_SCHE
 def validate(tool: str, arguments):
     if tool not in TOOL_SCHEMAS:
         raise ValueError('未知自动化工具')
+    # 这里只是登记 schema；jsonschema 等到真的校验一次再加载。
+    from jsonschema import Draft202012Validator
+
     error = next(Draft202012Validator(TOOL_SCHEMAS[tool]).iter_errors(arguments), None)
     if error:
         raise ValueError(f'自动化参数无效：{error.message}')

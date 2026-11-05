@@ -22,10 +22,13 @@ def is_visible_failure(code: str) -> bool:
     return code not in QUIET_FAILURE_CODES
 
 
-def failure_state(is_error: bool, code: str, execution_status: str = '') -> str:
+def failure_state(is_error: bool, code: str, execution_status: str = '', *, tool_name: str = '') -> str:
     """Unresolved errors stay visible; uncertainty takes precedence over styling."""
     if not is_error:
         return 'end'
+    if canonical_tool_name(tool_name) in {'find', 'search', 'discover_tools'} and code in {
+            'timeout', 'search_error', 'file_not_found', 'tool_filtered'}:
+        return 'notice'  # Read-only discovery has no uncertain external mutation.
     if execution_status == 'uncertain':
         return 'uncertain'
     if not is_visible_failure(code):

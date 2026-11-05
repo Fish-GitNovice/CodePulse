@@ -1,0 +1,12 @@
+{
+  "task": "office-xlsx-model",
+  "dimension": "office",
+  "passed": true,
+  "reason": "三表齐备，36 条明细、revenue 全为公式、汇总用 SUMIFS，合计 87500.00 与 JSON 一致",
+  "input_tokens": 0,
+  "output_tokens": 0,
+  "cache_read": 0,
+  "steps": 0,
+  "tools": [],
+  "raw_tools": []
+}

@@ -33,7 +33,7 @@ from . import desktop_profile_page as profile_page
 from .account import AccountStore, AuthAccount, masked_phone
 from .desktop_popup import POPUP_MARGIN, WhitePopup, popup_open
 from .desktop_tooltip import window_bounds
-from .desktop_typography import draw_text_centred, ui_px
+from .desktop_typography import draw_text_centred, set_ui_height, ui_px
 from .desktop_ui import elide, ui_font
 from .desktop_avatar import paint_avatar
 from .desktop_workspace import ICONS, paint_icon
@@ -142,6 +142,10 @@ class AccountFooter(QWidget):
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
+            if getattr(self.window(), "_wallpaper_effects_active", False):
+                from .glass.surface import paint_panel_surface
+                paint_panel_surface(self, painter, "sidebar", divider=False)
+                return
             painter.setRenderHint(QPainter.RenderHint.Antialiasing,
                                   bool(window_corner_radius(self)))
             # 表面沿窗口外形铺：左下角是窗口圆角，矩形填充会把它盖成直角。
@@ -163,7 +167,9 @@ class AccountChip(QPushButton):
         self._hover_suppressed = False
         self._login_pending = False
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedHeight(ui_px(CHIP_HEIGHT))
+        # 设计值走 set_ui_height 登记：只 setFixedHeight(ui_px(...)) 的话，
+        # polish 时的 fit_control 会把渲染值再当设计值缩一档（见 desktop_scaling）。
+        set_ui_height(self, CHIP_HEIGHT)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setProperty("accountChip", True)
@@ -273,7 +279,7 @@ class AccountRow(QPushButton):
         self.kind = kind
         self.trailing = trailing
         self.popup = parent
-        self.setFixedHeight(ui_px(self.HEIGHT))
+        set_ui_height(self, self.HEIGHT)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(title)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
@@ -432,7 +438,11 @@ class AccountPopup(WhitePopup):
         self.deleteLater()
 
     def refresh_typography(self):
-        super().refresh_typography()
+        # 基类在同一档位+主题下是空操作；此时不要跟着重摆——`place_account_menu`
+        # 会停掉正在跑的滑入/淡入（见 `_place_account_menu`），而构造期 StyleChange
+        # 挂起的延迟刷新恰好落在 show 之后一拍，等于弹层刚出现就被硬切。
+        if not super().refresh_typography():
+            return
         if self.isVisible() and hasattr(self, "chip"):
             place_account_menu(self, self.chip)
 

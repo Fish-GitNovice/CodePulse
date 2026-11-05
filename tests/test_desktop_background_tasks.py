@@ -1,4 +1,4 @@
-"""输入区上方的后台任务胶囊 / 面板 / 详情标签页。"""
+"""聊天面板右上角的后台任务胶囊 / 面板 / 详情标签页。"""
 import sys
 import time
 
@@ -57,11 +57,11 @@ def test_capsule_appears_only_while_tasks_exist(window, hub):
 
     view = start_task(hub, window, description="启动开发服务器")
     assert pump(window, lambda: capsule.isVisible()), "有后台任务时胶囊必须出现"
-    assert capsule.pill.text() == "1 个后台任务运行中"
+    assert capsule.pill.toolTip() == "1 个后台任务运行中"
     assert "1 个后台任务运行中" in capsule.pill.accessibleName()
 
     assert hub.cancel(view.terminal_id) == "cancelled"
-    assert pump(window, lambda: "已完成" in capsule.pill.text())
+    assert pump(window, lambda: "已完成" in capsule.pill.toolTip())
     # 结束后不立刻消失：面板里还要能回看这次任务的输出。
     assert capsule.isVisible()
 
@@ -167,7 +167,7 @@ def test_capsule_returns_after_session_switch_and_panel_collapses(window, hub):
     view = start_task(hub, window, description="切回来还要在")
     assert pump(window, lambda: capsule.isVisible())
     capsule.toggle()
-    assert capsule.expanded and not capsule.pill.isVisibleTo(capsule)
+    assert capsule.expanded and capsule.pill.isVisibleTo(capsule)
 
     window.session_id = "another-session"
     assert pump(window, lambda: not capsule.isVisible())
@@ -223,3 +223,74 @@ def test_short_title_prefers_description():
         command = "x" * 80
 
     assert short_title(Long()).endswith("…")
+
+
+def test_capsule_is_inside_chat_upper_right_and_popup_does_not_resize_composer(window, hub):
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    window.show()
+    window._set_chat_mode(True)
+    view = start_task(hub, window, description="右上角任务")
+    capsule = window.background_capsule
+    assert pump(window, lambda: capsule.isVisible())
+    assert capsule.parentWidget() is window.stage
+    assert window.compose_layout.indexOf(capsule) == -1
+    QApplication.processEvents()
+    before = window.compose_group.geometry()
+    assert capsule.geometry().right() > window.stage.width() * .7
+    assert capsule.y() > 0 and capsule.y() < 30
+    assert window.transcript.y() == 0
+    pinned = capsule.pos()
+    window.transcript.verticalScrollBar().setValue(10)
+    QApplication.processEvents()
+    assert capsule.pos() == pinned
+    window.resize(940, 700)
+    QApplication.processEvents()
+    window._layout_stage()
+    assert capsule.geometry().right() <= window.stage.width()
+    assert capsule.geometry().right() >= window.stage.width() - 40
+    before = window.compose_group.geometry()
+    capsule.pill.click()
+    QApplication.processEvents()
+    assert capsule.expanded and capsule.popup.isVisible()
+    assert capsule.popup.y() >= capsule.pill.mapToGlobal(QPoint(0, capsule.pill.height())).y()
+    assert window.compose_group.geometry() == before
+    QTest.keyClick(capsule.popup, Qt.Key.Key_Escape)
+    QApplication.processEvents()
+    assert not capsule.popup.isVisible() and not capsule.expanded
+    capsule.pill.click()
+    QApplication.processEvents()
+    assert capsule.popup.isVisible()
+    capsule.collapse()
+    hub.cancel(view.terminal_id)
+
+
+def test_task_entry_does_not_move_chat_and_compacts_with_right_panel(window, hub):
+    from PySide6.QtCore import QPoint
+    window.show()
+    window._set_chat_mode(True)
+    window._layout_stage()
+    QApplication.processEvents()
+    chat_before = window.transcript.geometry()
+    composer_before = window.compose_group.geometry()
+    view = start_task(hub, window, description="测试位置")
+    capsule = window.background_capsule
+    assert pump(window, lambda: capsule.isVisible())
+    window._layout_stage()
+    assert window.transcript.geometry() == chat_before
+    assert window.compose_group.geometry() == composer_before
+    window.file_workspace.open_background_task(view.terminal_id)
+    QApplication.processEvents()
+    window._layout_stage()
+    assert capsule.compact and capsule.pill.text() == '1'
+    assert '1 个后台任务运行中' in capsule.pill.toolTip()
+    assert capsule.width() < 90
+    assert window.transcript.y() == 0
+    # The compact overlay stays in the existing right margin, off the message viewport.
+    viewport_right = window.transcript.viewport().mapTo(window.stage, QPoint(window.transcript.viewport().width(), 0)).x()
+    assert capsule.x() >= viewport_right
+    capsule.pill.click()
+    QApplication.processEvents()
+    assert capsule.popup.isVisible()
+    capsule.collapse()
+    hub.cancel(view.terminal_id)

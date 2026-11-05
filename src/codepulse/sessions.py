@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
@@ -1215,12 +1216,51 @@ def list_sessions(cwd: str, *, live: dict[str, list] | None = None) -> list[Sess
     return metas
 
 
+# 删除一个会话目录要重试几次、间隔多久。目录里除了 conversation.jsonl 还有
+# file-history/（检查点消息、备份），Windows 上任何一处被占用都会让整棵树删不掉。
+DELETE_ATTEMPTS = 4
+DELETE_BACKOFF = .05
+_LOCK_ERRNOS = frozenset({errno.EACCES, errno.EPERM, errno.EBUSY, errno.ENOTEMPTY})
+_WIN_LOCK_CODES = frozenset({5, 32, 33})  # ERROR_ACCESS_DENIED / SHARING_VIOLATION / LOCK_VIOLATION
+
+
+def _is_share_conflict(exc: OSError) -> bool:
+    return exc.errno in _LOCK_ERRNOS or getattr(exc, "winerror", None) in _WIN_LOCK_CODES
+
+
+def _remove_tree(directory: Path) -> None:
+    """递归删除会话目录；对**瞬时**占用退避重试，权限/占用一直存在则照常抛出。
+
+    这里只兜「别处刚扫了一下」这一档：本进程自己握着的句柄不可能在这里解开，
+    必须由持有者（``SessionController``/``Writer``）先关（见 ``delete_session``）。
+    """
+    for attempt in range(DELETE_ATTEMPTS):
+        try:
+            shutil.rmtree(directory)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if attempt + 1 >= DELETE_ATTEMPTS or not _is_share_conflict(exc):
+                raise
+            time.sleep(DELETE_BACKOFF * (2 ** attempt))
+
+
 def delete_session(cwd: str, session_id: str) -> bool:
+    """删掉会话目录（含 file-history）与旧版单文件 ``<id>.json``。
+
+    **调用方必须先放开自己手里的写句柄**：``Writer`` 用 ``open("ab")`` 常开
+    ``conversation.jsonl``，Windows 不允许删除仍被打开的文件，``rmtree`` 会抛
+    ``PermissionError [WinError 32]``——画面上的「删除失败：另一个程序正在使用
+    此文件」就是它。桌面端因此在删当前会话前先 ``session_controller.close()``
+    （只放句柄、不换身份），删成功后才 ``new_chat()``；这里的重试只负责杀软/
+    索引器那类瞬时占用。
+    """
     json_path = _session_json_path(cwd, session_id)  # Validate before building deletion targets.
     removed = False
     directory = get_session_file_path(cwd, session_id).parent
     if directory.exists():
-        shutil.rmtree(directory)
+        _remove_tree(directory)
         removed = True
     try:
         json_path.unlink()

@@ -1,0 +1,12 @@
+{
+  "task": "office-docx-report",
+  "dimension": "office",
+  "passed": true,
+  "reason": "Title/3 个一级标题/2207 字/4 列表格含 tblHeader/页脚 PAGE 域全部满足",
+  "input_tokens": 0,
+  "output_tokens": 0,
+  "cache_read": 0,
+  "steps": 0,
+  "tools": [],
+  "raw_tools": []
+}

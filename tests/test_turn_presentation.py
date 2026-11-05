@@ -18,7 +18,7 @@ def app():
     return QApplication.instance() or QApplication([])
 
 
-def test_native_plan_receipt_restores_a_real_card(app):
+def test_native_plan_receipt_stays_internal(app):
     doc = PlanDoc.parse({'steps': [{'title': '核对源码', 'status': 'completed'},
                                    {'title': '执行验证', 'status': 'in_progress'}]})
     adapter = StreamAdapter()
@@ -27,9 +27,11 @@ def test_native_plan_receipt_restores_a_real_card(app):
     for event in events:
         state = reduce(state, event)
     row = ChatMessage('assistant', '')
+    widgets_before = row.column_layout.count()
     row.render_presentation(state)
-    assert row.plan_card.steps == (('核对源码', 'completed'), ('执行验证', 'in_progress'))
-    assert not row.plan_card.isHidden()
+    assert state.plan == (('核对源码', 'completed'), ('执行验证', 'in_progress'))
+    assert not hasattr(row, 'plan_card')
+    assert row.column_layout.count() == widgets_before
     row.close(); row.deleteLater()
 
 

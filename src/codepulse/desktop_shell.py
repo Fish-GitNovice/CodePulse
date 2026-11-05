@@ -11,7 +11,7 @@ from .desktop_menu import RoundedMenu, menu_style
 from .desktop_popup import white_palette
 from .desktop_ui import ui_font
 from .desktop_typography import set_ui_height, ui_px
-from .glass.surface import window_corner_radius, window_surface_path
+from .glass.surface import paint_effects_header, window_corner_radius, window_surface_path
 from shiboken6 import isValid
 
 WINDOW_BAR_HEIGHT = 30
@@ -34,6 +34,9 @@ class WindowCommandBar(QFrame):
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
+            if getattr(self.window(), "_wallpaper_effects_active", False):
+                paint_effects_header(self, painter)
+                return
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(self)))
             # 菜单条横跨整个窗口上缘，必须沿窗口外形填充，否则左上/右上
             # 圆角会被这条直角横带盖掉。
@@ -66,8 +69,8 @@ class WindowCommandBar(QFrame):
         self.file_menu.addAction('打开文件…', window.file_workspace.choose_files)
         self.file_menu.addSeparator()
         self.file_menu.addAction('导出当前会话…', lambda: window._export_current_session('markdown'))
-        from .desktop_automation import open_automation
-        self.file_menu.addAction('定时任务…', lambda: open_automation(window))
+        self.file_menu.addAction('定时任务…', window._open_automation)
+        self.file_menu.addAction('插件…', window._open_plugins)
         self.file_menu.addAction('设置', window.open_settings)
         self.file_menu.addSeparator()
         self.file_menu.addAction('关闭窗口', window.close)
@@ -132,7 +135,9 @@ class WindowCommandBar(QFrame):
             callback()
 
     def prepare_view(self):
-        self.files_action.setEnabled(self.w._settings_dialog is None and not getattr(self.w, '_automation_active', False))
+        self.files_action.setEnabled(self.w._settings_dialog is None
+                                    and not getattr(self.w, '_automation_active', False)
+                                    and not getattr(self.w, '_plugins_active', False))
 
     def shortcuts(self):
         # 模态窗挡住主窗，重复触发（菜单 / Ctrl+/）只把已开的窗提到前面。

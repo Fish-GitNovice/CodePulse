@@ -1,0 +1,12 @@
+{
+  "task": "intel-code-trace",
+  "dimension": "reasoning",
+  "passed": true,
+  "reason": "三个 n 的 total/count/last 全部正确",
+  "input_tokens": 0,
+  "output_tokens": 0,
+  "cache_read": 0,
+  "steps": 0,
+  "tools": [],
+  "raw_tools": []
+}

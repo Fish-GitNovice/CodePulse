@@ -119,7 +119,7 @@ async def _run_agent(task: Task, provider: Provider, root: Path, *, result: Task
                     'code': tool_result.code if tool_result is not None else 'missing_result',
                     'is_error': tool_result.is_error if tool_result is not None else True,
                     'arguments': {key: value[:1000] for key, value in event.tool.arguments.items()
-                                  if key in {'command', 'shell', 'path', 'query', 'pattern'} and isinstance(value, str)},
+                                  if key in {'command', 'shell', 'path', 'query', 'pattern', 'stat', 'column'} and isinstance(value, str)},
                     'error': tool_result.content[:2000] if tool_result is not None and tool_result.is_error else '',
                 })
                 if tool_result is not None and getattr(tool_result, "is_error", False):

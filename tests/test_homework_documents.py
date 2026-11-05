@@ -188,30 +188,36 @@ def test_document_image_is_real_pdf_page_and_rejects_invalid_index(tmp_path):
 
 
 @pytest.mark.parametrize('vision', [True, False])
-def test_actual_agent_exposes_document_images_only_to_vision_models(tmp_path, vision):
+@pytest.mark.parametrize('tool_loading', ['full', 'adaptive'])
+def test_actual_agent_exposes_document_images_only_to_vision_models(tmp_path, vision, tool_loading):
     from codepulse.agent import Agent
     from codepulse.conversation import Conversation
     from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
     from test_general_agent import Provider, collect
     path = scan(tmp_path / 'question.pdf')
-    provider = Provider([
+    frames = [
         [ToolCallComplete('page', 'read_document_image', {'path': path.name}), StreamEnd(stop_reason='tool_calls')],
         [ToolCallComplete('check', 'validate_file', {'path': path.name}), StreamEnd(stop_reason='tool_calls')],
         [TextDelta('已核对。'), StreamEnd()],
-    ])
+    ]
+    offset = int(tool_loading == 'adaptive')
+    if offset:
+        frames.insert(0, [ToolCallComplete('discover-pages', 'discover_tools',
+                      {'names': ['read_document_image', 'validate_file']}), StreamEnd(stop_reason='tool_calls')])
+    provider = Provider(frames)
     provider.capabilities = frozenset({'tool_use', 'vision'} if vision else {'tool_use'})
     conversation = Conversation()
     conversation.add_user('核对这份题目')
-    events = collect(Agent(provider, new_default_registry(tmp_path)), conversation)
+    events = collect(Agent(provider, new_default_registry(tmp_path), tool_loading=tool_loading), conversation)
     assert events[-1].done and not any(event.err for event in events)
-    names = {item['name'] for item in provider.requests[0].tools}
+    names = {item['name'] for item in provider.requests[offset].tools}
     assert ('read_document_image' in names) is vision
-    result = provider.requests[1].messages[-1].tool_results[0]
+    result = provider.requests[1 + offset].messages[-1].tool_results[0]
     if vision:
         assert not result.is_error and result.image is not None
     else:
         assert result.is_error and 'vision_unavailable' in result.content
-    checked = provider.requests[2].messages[-1].tool_results[0]
+    checked = provider.requests[2 + offset].messages[-1].tool_results[0]
     assert not checked.is_error and json.loads(checked.content)['pages'] == 1
 
 

@@ -7,6 +7,9 @@ import os
 import re
 import subprocess
 import tempfile
+from collections import deque
+from dataclasses import dataclass, field
+from time import monotonic
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +22,31 @@ IGNORED_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".codepu
                 ".pytest_cache", ".ruff_cache", ".mypy_cache", ".tox", ".next"}
 MAX_SCAN_FILES = 10000
 MAX_PATH_LIST_BYTES = 4 * 1024 * 1024
+SCAN_SECONDS = 8.0
+MAX_SCAN_DIRECTORIES = 512
+
+
+@dataclass
+class ScanBudget:
+    deadline: float = field(default_factory=lambda: monotonic() + SCAN_SECONDS)
+    reasons: set[str] = field(default_factory=set)
+    skipped: int = 0
+
+    def available(self):
+        if monotonic() >= self.deadline:
+            self.reasons.add('扫描时间预算')
+            return False
+        return True
+
+    def annotate(self, result):
+        if self.skipped:
+            self.reasons.add(f'{self.skipped} 个无法访问的目录或文件')
+        if self.reasons:
+            result.content += ('\n[truncated: ' + '、'.join(sorted(self.reasons))
+                               + '；以上仅为已扫描部分。请优先查找已知项目/附件目录，或指定更小的 path 继续，勿重复扫描同一大目录。]')
+        elif result.content.startswith('未找到匹配'):
+            result.content += '\n请调整文件名/关键词，或换到已知项目、附件所在目录继续查找；本次未命中不代表其他目录也不存在。'
+        return result
 
 
 def matches(path: str, pattern: str) -> bool:
@@ -55,12 +83,15 @@ def display_path(file: Path, base: Path | None) -> str:
     return str(file)
 
 
-def iter_files(root: Path):
+def iter_files(root: Path, *, budget=None):
     if root.is_file():
         yield root
         return
     if not root.is_dir():
         raise FileNotFoundError(f"搜索路径不存在：{root}")
+    if budget is not None:
+        yield from _iter_files_uncached(root, budget=budget)
+        return
     sandbox = PathSandbox(root)
     for candidate in file_lists.files(root, _iter_files_uncached, ignored=IGNORED_DIRS, limit=MAX_SCAN_FILES):
         # A cached name is never authority to access a path: links, deletions
@@ -69,23 +100,30 @@ def iter_files(root: Path):
             yield candidate
 
 
-def _iter_files_uncached(root: Path):
+def _iter_files_uncached(root: Path, *, budget=None):
     sandbox = PathSandbox(root)
+    if budget is not None and not budget.available():
+        return
     # Git applies nested ignore files, negations and .git/info/exclude itself.
     # Spooling bounds Python memory and keeps directory traversal out of the UI.
     try:
         with tempfile.TemporaryFile() as output:
             options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
             result = subprocess.run(["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."],
-                                    stdout=output, stderr=subprocess.DEVNULL, timeout=5,
+                                    stdout=output, stderr=subprocess.DEVNULL, timeout=min(5, max(.01, budget.deadline - monotonic())) if budget else 5,
                                     env=inspection_environment(), **options)
             if result.returncode == 0:
                 output.seek(0)
                 raw = output.read(MAX_PATH_LIST_BYTES + 1)
                 if len(raw) > MAX_PATH_LIST_BYTES:
-                    raise ValueError("Git 文件清单超过 4 MiB，请缩小搜索目录")
+                    if budget is None:
+                        raise ValueError("Git 文件清单超过 4 MiB，请缩小搜索目录")
+                    budget.reasons.add('文件清单大小上限')
+                    raw = raw[:MAX_PATH_LIST_BYTES].rsplit(b"\0", 1)[0]
                 seen = set()
                 for item in raw.split(b"\0"):
+                    if budget is not None and not budget.available():
+                        return
                     if not item or item in seen:
                         continue
                     seen.add(item)
@@ -96,6 +134,37 @@ def _iter_files_uncached(root: Path):
                 return
     except (FileNotFoundError, subprocess.TimeoutExpired):
         pass  # Plain directories and machines without Git retain bounded walking.
+    if budget is not None:
+        # Breadth first: inspect neighboring project folders before descending
+        # through one huge subtree. No full cache/watch pass before first match.
+        pending = deque([root])
+        visited = 0
+        while pending and budget.available():
+            if visited >= MAX_SCAN_DIRECTORIES:
+                budget.reasons.add('目录数量上限')
+                return
+            directory = pending.popleft()
+            visited += 1
+            try:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        if not budget.available():
+                            return
+                        candidate = Path(entry.path)
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if entry.name not in IGNORED_DIRS and sandbox.contains(candidate):
+                                    if len(pending) + visited < MAX_SCAN_DIRECTORIES:
+                                        pending.append(candidate)
+                                    else:
+                                        budget.reasons.add('目录数量上限')
+                            elif entry.is_file() and sandbox.contains(candidate):
+                                yield candidate
+                        except OSError:
+                            budget.skipped += 1
+            except OSError:
+                budget.skipped += 1
+        return
     def fail(error):
         raise error
     for directory, dirs, files in os.walk(root, onerror=fail, followlinks=False):
@@ -119,8 +188,12 @@ class Glob(BaseTool):
     def _search(self, root, pattern):
         results = []
         clipped = False
-        for count, file in enumerate(iter_files(root), 1):
-            relative = file.relative_to(root).as_posix() if root.is_dir() else file.name
+        budget = ScanBudget()
+        directory = root.is_dir()
+        if not directory and not root.is_file():
+            return Result(f'搜索目录或文件不存在：{root}。请检查上级目录或换到已知项目/附件目录继续查找。')
+        for count, file in enumerate(iter_files(root, budget=budget), 1):
+            relative = file.relative_to(root).as_posix() if directory else file.name
             if matches(relative, pattern):
                 if len(results) == MAX_RESULTS:
                     clipped = True
@@ -130,7 +203,9 @@ class Glob(BaseTool):
                 clipped = True
                 break
         results.sort()
-        return Result(("\n".join(results) or "未找到匹配文件") + ("\n[truncated: 文件数量或扫描上限]" if clipped else ""))
+        if clipped:
+            budget.reasons.add('文件数量或结果上限')
+        return budget.annotate(Result("\n".join(results) or "未找到匹配文件"))
 
 
 class Grep(BaseTool):
@@ -143,12 +218,23 @@ class Grep(BaseTool):
         from .search_worker import search_pool
 
         root = self.path(args.get("path", "."))
+        budget = ScanBudget()
+        if not root.exists():
+            return Result(f'搜索目录或文件不存在：{root}。请检查上级目录或换到已知项目/附件目录继续查找。')
+        def collect():
+            paths = []
+            for path in iter_files(root, budget=budget):
+                paths.append(str(path))
+                if len(paths) >= MAX_SCAN_FILES:
+                    budget.reasons.add('文件数量上限')
+                    break
+            return paths
         try:
-            files = await asyncio.to_thread(lambda: [str(path) for path in iter_files(root)])
+            files = await asyncio.to_thread(collect)
         except Exception as exc:
             return Result(f"{type(exc).__name__}: {exc}", True, "search_error")
         payload = {**args, "path": str(self.path(str(root))), "base": str(self.cwd)}
-        return await search_pool().execute(payload, files)
+        return budget.annotate(await search_pool().execute(payload, files))
 
 
 def grep_sync(args: dict[str, Any], files=None) -> Result:
@@ -166,6 +252,7 @@ def grep_sync(args: dict[str, Any], files=None) -> Result:
         base = Path(args["base"]) if args.get("base") else None
         results = []
         clipped = False
+        skipped = 0
         if files is None:
             candidates = iter_files(root)
         else:
@@ -195,11 +282,16 @@ def grep_sync(args: dict[str, Any], files=None) -> Result:
                         if len(results) == MAX_RESULTS:
                             clipped = True
                             break
-                except OSError as exc:
-                    return Result(f"读取搜索文件失败：{file}: {exc}", True, "read_error")
+                except OSError:
+                    # A single removed/locked file is not a reason to abandon
+                    # the remaining candidates. Keep partial evidence explicit.
+                    skipped += 1
             if count >= MAX_SCAN_FILES:
                 clipped = True
                 break
-        return Result(("\n".join(results) or "未找到匹配内容") + ("\n[truncated: 搜索结果或扫描内容不完整]" if clipped else ""))
+        content = ("\n".join(results) or "未找到匹配内容") + ("\n[truncated: 搜索结果或扫描内容不完整]" if clipped else "")
+        if skipped:
+            content += f'\n[truncated: 已跳过 {skipped} 个无法读取的文件；以上仅为可读部分，请换其他相关文件继续查找。]'
+        return Result(content)
     except Exception as exc:
         return Result(f"{type(exc).__name__}: {exc}", True, "search_error")

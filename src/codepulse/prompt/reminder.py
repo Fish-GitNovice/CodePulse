@@ -1,8 +1,11 @@
 """Dynamic instruction messages that must not become conversation history."""
 
 
-def system_reminder(body: str) -> str:
-    return f"<system-reminder>\n{body.strip()}\n</system-reminder>"
+def system_reminder(body: str, *, role: str = "") -> str:
+    # role 非空时输出 data-role 属性（如 message-queue），供模型侧按来源分类；
+    # 不带 role 的既有调用保持原样，避免破坏任何依赖确切字面量的提示词缓存。
+    attr = f' data-role="{role}"' if role else ""
+    return f"<system-reminder{attr}>\n{body.strip()}\n</system-reminder>"
 
 
 def reply_reminder() -> str:

@@ -17,6 +17,13 @@ from .glass.controls import (
 from .glass.surface import permission_icon
 
 
+def _choice_fill(checked):
+    color = theme.token_color('selected' if checked else 'hover')
+    if checked and theme.animation_enabled():
+        color.setAlpha(180)
+    return color
+
+
 class ModelReasoningSelector(GlassSelector):
     """Retain the model selector's data contract, with one trailing effort label."""
     activated = Signal(int)
@@ -72,9 +79,7 @@ class ModelReasoningSelector(GlassSelector):
     def _update_selection_tip(self):
         super()._update_selection_tip()
         if self._current >= 0:
-            raw = self.items[self._current][2]
-            self.setToolTip(f'{self.hover_tip}：{self._selection_summary()}'
-                            + (f'\n模型 ID：{raw}' if raw else ''))
+            self.setToolTip(f'{self.hover_tip}：{self._selection_summary()}')
 
     def expanded_size_hint(self):
         metrics = QFontMetrics(ui_font(14, 500))
@@ -296,7 +301,6 @@ class CompactModelChoiceRow(QPushButton):
         if show_logo:
             item = popup.selector.items[index]
             self.icon_name = item[3] or self.icon_name
-            self.setToolTip(f'{title}\n模型 ID：{item[2]}' if item[2] else title)
         # 行宽只能由弹层决定，不能由模型名长度决定：QPushButton 的 sizeHint 跟着
         # 文本走，一个 `anthropic/claude-…-20241022` 就能把滚动内容撑得比弹层还宽，
         # 于是 elide 按撑宽后的宽度算、永远不生效，末行直接被窗口硬切掉。
@@ -311,9 +315,9 @@ class CompactModelChoiceRow(QPushButton):
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            if self.underMouse() or self.hasFocus():
+            if self.checked or self.underMouse() or self.hasFocus():
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(theme.token_color("hover"))
+                painter.setBrush(_choice_fill(self.checked))
                 painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 2.0), 15, 15)
             font = self.label_font
             painter.setFont(font)
@@ -370,11 +374,11 @@ class _ModelChoiceDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = theme.inside_stroke_rect(painter, QRectF(option.rect), 2.0)
-        if option.state & (QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_Selected):
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(theme.token_color('hover'))
-            painter.drawRoundedRect(rect, 15, 15)
         checked = index.row() == self.choices.selector.currentIndex()
+        if checked or option.state & (QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_Selected):
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(_choice_fill(checked))
+            painter.drawRoundedRect(rect, 15, 15)
         font = self.fonts[checked]
         painter.setFont(font)
         logo_space = self.LOGO + self.LOGO_GAP if self.show_logo else 0

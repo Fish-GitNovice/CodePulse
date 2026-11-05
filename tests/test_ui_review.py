@@ -254,7 +254,8 @@ def test_agent_passes_both_approved_paths_to_tool_sandbox(tmp_path, monkeypatch)
     assert len(reviewer.requests) == 1 and reviewer.closed
 
 
-def test_text_only_agent_completes_visual_material_review_without_image_tool(tmp_path, monkeypatch):
+@pytest.mark.parametrize('tool_loading', ['full', 'adaptive'])
+def test_text_only_agent_completes_visual_material_review_without_image_tool(tmp_path, monkeypatch, tool_loading):
     from codepulse.agent import Agent
     from codepulse.conversation import Conversation
     from codepulse.llm import ToolCallComplete
@@ -290,8 +291,14 @@ def test_text_only_agent_completes_visual_material_review_without_image_tool(tmp
         async def stream(self, request):
             self.requests.append(request)
             names = {tool['name'] for tool in request.tools}
-            assert 'read_image' not in names and 'review_ui' in names
-            index = len(self.requests)
+            assert 'read_image' not in names
+            if tool_loading == 'adaptive' and len(self.requests) == 1:
+                assert 'discover_tools' in names and 'review_ui' in request.system.environment
+                yield ToolCallComplete('discover-review', 'discover_tools', {'names': ['review_ui', 'verify_task']})
+                yield StreamEnd(stop_reason='tool_calls')
+                return
+            assert 'review_ui' in names
+            index = len(self.requests) - int(tool_loading == 'adaptive')
             calls = [
                 ('write-page', 'write', {'path': 'index.html', 'content': '<html>site</html>'}),
                 ('tested', 'run', {'command': 'local-browser-assertions'}),
@@ -307,7 +314,7 @@ def test_text_only_agent_completes_visual_material_review_without_image_tool(tmp
                 yield StreamEnd(stop_reason='stop')
 
     writer = Writer()
-    agent = Agent(writer, registry, 'system', permission_mode='bypassPermissions')
+    agent = Agent(writer, registry, 'system', permission_mode='bypassPermissions', tool_loading=tool_loading)
     conv = Conversation()
     conv.add_user('设计网站')
 
@@ -316,7 +323,7 @@ def test_text_only_agent_completes_visual_material_review_without_image_tool(tmp
 
     events = asyncio.run(run())
     assert not [event.err for event in events if event.err]
-    assert len(writer.requests) == 6
+    assert len(writer.requests) == 6 + int(tool_loading == 'adaptive')
     assert agent.completion_report['ui_quality']['status'] == 'checked'
     assert len(reviewers) == 2 and all(reviewer.closed for reviewer in reviewers)
     assert not any(event.reset_text for event in events)

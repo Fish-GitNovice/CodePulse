@@ -6,10 +6,21 @@ import re
 from copy import deepcopy
 from typing import Any
 
-from jsonschema import validators
-from referencing import Registry as SchemaRegistry
-
 from . import ToolCallComplete
+
+_VALIDATION = None
+
+
+def _validator_args():
+    """jsonschema 只在 null 与非 null 都要判断时才用得上，推迟到首次调用。"""
+    global _VALIDATION
+    if _VALIDATION is None:
+        from jsonschema import validators
+        from referencing import Registry as SchemaRegistry
+
+        _VALIDATION = (validators, SchemaRegistry)
+    return _VALIDATION
+
 
 # 与 desktop_tools.SUMMARY_KEYS 保持同一优先级；这里单独列一份是为了让
 # llm/ 不依赖界面模块。工具行只需要一个能代表调用的参数。
@@ -128,6 +139,8 @@ def strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
 
 def strip_optional_nulls(arguments: dict, schema: dict) -> dict:
     """Strict wire format uses null for omitted fields; tools keep omission semantics."""
+    validators, SchemaRegistry = _validator_args()
+
     def clean(value, node):
         if isinstance(value, dict):
             required = node.get('required', [])

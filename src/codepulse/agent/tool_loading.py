@@ -61,9 +61,10 @@ class ToolLoading:
             return Result('参数须为 names 字符串数组、query 字符串或 load_all 布尔值。', True, 'invalid_arguments')
         by_name = {item['name']: item for item in available}
         requested = set(args.get('names', []))
-        if requested - by_name.keys():
-            # Do not reveal whether a forbidden tool exists behind the filter.
-            return Result('请求包含当前不可用的工具；请依据当前目录选择。', True, 'tool_filtered')
+        # Unknown and filtered names have the same fallback. Only disclose the
+        # already-authorized catalog, never infer tools behind a permission filter.
+        unavailable = bool(requested - by_name.keys())
+        requested.intersection_update(by_name)
         query = args.get('query', '').strip().casefold()
         if query:
             words = re.findall(r'\w+', query)
@@ -71,10 +72,11 @@ class ToolLoading:
                 -sum(word in (name + ' ' + by_name[name]['description']).casefold() for word in words), name))
             requested.update(name for name in ranked[:8]
                              if any(word in (name + ' ' + by_name[name]['description']).casefold() for word in words))
-        fallback = args.get('load_all', False) or not requested
+        fallback = args.get('load_all', False) or unavailable or not requested
         if fallback:
             self.full = True
             requested = set(by_name)
         self.loaded.update(requested)
         return Result(json.dumps({'loaded': sorted(requested), 'full_fallback': fallback,
-                                  'next': '已加载；在下一次请求中依据工具定义调用。'}, ensure_ascii=False))
+                                  'next': ('已回退到当前获准的完整目录；请选用实际工具继续任务。' if unavailable
+                                           else '已加载；在下一次请求中依据工具定义调用。')}, ensure_ascii=False))

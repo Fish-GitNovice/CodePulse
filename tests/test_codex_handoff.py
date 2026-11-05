@@ -300,7 +300,8 @@ def test_completed_process_is_hidden_and_late_tools_do_not_reopen_it(view):
     # 流式中的思考块就地展开；本轮结束后按 ActivityThought 的约定收起，但仍留在原位。
     assert thought.toggle.isChecked()
     assert row.activity.process_content.isVisible()
-    assert row.plan_card.isVisible()
+    assert row.stream.state.plan == (('检查结果', 'completed'),)
+    assert not hasattr(row, 'plan_card')
     row.activity.finish()
     assert not thought.toggle.isChecked()
     assert row.activity.process_content.isHidden()

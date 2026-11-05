@@ -113,7 +113,8 @@ class RoundedMenu(QMenu):
                                                    -MENU_SHADOW_RING, -MENU_SHADOW_RING)
             paint_popup_shadow(painter, surface, self.corner_radius, ring=MENU_SHADOW_RING)
             # 面和线共用同一张设备像素网格：卡片边就是那一格实线，线内即卡面。
-            theme.paint_surface(painter, surface, self.corner_radius, fill="sheet")
+            if not theme.paint_animation_surface(self, painter, surface, self.corner_radius, backdrop=True):
+                theme.paint_surface(painter, surface, self.corner_radius, fill="sheet")
         # 行、图标、勾选、分组线仍由 QMenu 按样式表画：面板是透明的，不会盖住卡片。
         super().paintEvent(event)
 

@@ -43,6 +43,7 @@ class SessionState:
     cursor: tuple = (0, 0)
     checkpoint: tuple | None = None
     activity_disclosures: tuple = ()
+    pending_messages: tuple = ()
 
 
 @dataclass

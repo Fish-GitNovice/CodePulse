@@ -1,4 +1,4 @@
-"""Shared black and white desktop palettes.
+"""Shared black/white palettes and an optional animation presentation layer.
 
 New presentation uses semantic tokens. Literal mapping below remains only for
 older transcript/rendering consumers and backwards-compatible preference data.
@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import math
 import re
+from weakref import WeakSet
 from contextlib import contextmanager
 
-from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QPainter, QPalette, QPen
+from PySide6.QtCore import QPoint, QRectF, Qt
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPalette, QPen
 
 from .desktop_typography import DARK_ERROR, DARK_INK, DARK_MUTED, LIGHT_ERROR, LIGHT_INK, LIGHT_MUTED
 
@@ -29,8 +30,11 @@ SIDEBAR_ROW_HEIGHT = 32
 # indicators have their own neutral fill so white ticks remain legible.
 _LIGHT_SELECTION = '#ebebeb'
 # 深色档的列表选中面：中性灰（不带蓝）。参考稿的侧栏选中行就是 #2d2d2e，
-# 压在 #1b1b1c 的侧栏上正好一层；带蓝的旧值会在整片中性灰里跳出来。
+# 压在 #1f1f1f 的侧栏上仍然读得出来；带蓝的旧值会在整片中性灰里跳出来。
 _DARK_SELECTION = '#2d2d2e'
+# 侧栏自己的选中面：2026-11-03 侧栏底色抬到 #1f1f1f（用户色样），选中胶囊
+# 跟着抬同样 4 个灰阶，仍是"比侧栏亮一档"的那一层，不会因为底色变亮而糊平。
+_DARK_SIDEBAR_SELECTION = '#313132'
 
 # Semantic colors are independently tuned for white and black surfaces.
 # User bubbles use a subdued surface; their text keeps the theme's normal ink.
@@ -140,21 +144,21 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
           'window_menu_hover': '#262628',
           'window_menu_pressed': '#323234',
           'topbar': '#141414',
-          # 侧栏比画布亮一档（参考稿：画布 #141414、侧栏 #1b1b1c）。
+          # 侧栏比画布亮一档（2026-11-03 用户色样：画布 #141414、侧栏 #1f1f1f）。
           # 层次靠"面抬起来"而不是靠一条描边，所以侧栏分隔线也压到几乎看不见。
-          'sidebar': '#1b1b1c',
-          'sidebar_veil': '#1b1b1c',
-          'sidebar_hover': '#242426',
-          # 胶囊悬停色压在与列表同色的账号栏（sidebar #1b1b1c）上：底色更暗，
-          # #3a3a3c 的灰阶差足够读出「悬停在这条上」。
-          'account_card': '#3a3a3c',
+          'sidebar': '#1f1f1f',
+          'sidebar_veil': '#1f1f1f',
+          'sidebar_hover': '#282828',
+          # 胶囊悬停色压在与列表同色的账号栏（sidebar #1f1f1f）上：底色更暗，
+          # #3e3e40 的灰阶差足够读出「悬停在这条上」。
+          'account_card': '#3e3e40',
           'account_avatar': '#0fbfa6',
           'account_avatar_ink': '#ffffff',
-          'sidebar_selected': _DARK_SELECTION,
-          'session_selected': _DARK_SELECTION,
+          'sidebar_selected': _DARK_SIDEBAR_SELECTION,
+          'session_selected': _DARK_SIDEBAR_SELECTION,
           'session_title': '#dedede',
           'session_meta': '#929292',
-          'sidebar_border': '#232325',
+          'sidebar_border': '#272727',
           'canvas': '#141414',
           'canvas_veil': '#141414',
           # 抬起来的那张纸：输入卡、弹层、卡片都是它（参考稿输入卡 #2c2c2e）。
@@ -219,10 +223,104 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
 
 _TOKEN_NAME = re.compile(r"@([a-z_]+)")
 
+# The optional animation theme is a presentation layer over the saved light /
+# dark choice. Never mutate DESIGN_TOKENS: switching it off restores that exact
+# palette, including already-created menus and historical message rows.
+_animation_theme = False
+ANIMATION_TOKENS = {
+    LIGHT: {
+        'user_bg': '#cadff5', 'page': '#e5edf7', 'page_veil': '#e5edf7',
+        'canvas': '#e8f0fa', 'canvas_veil': '#e8f0fa', 'sidebar': '#e0e9f5',
+        'sidebar_veil': '#e0e9f5', 'topbar': '#e4edf8', 'window_bar': '#dce7f5',
+        'sheet': '#e6effb', 'sheet_alt': '#dbe8f7', 'field': '#d5e4f5',
+        'wash': '#dce8f7', 'hover': '#cddff1', 'selected': '#bad8ed',
+        'session_selected': '#b5d4e9', 'sidebar_selected': '#b5d4e9',
+        'sidebar_hover': '#cddff1', 'account_card': '#cddff1',
+        'border': '#b3c9e0', 'border_strong': '#9ab6d3', 'divider': '#9ab6d3',
+        'sidebar_border': '#9ab6d3', 'hairline': '#9ab6d3',
+        'line': '#9ab6d3', 'line_strong': '#9ab6d3',
+        'artifact_bg': '#dce8f7', 'artifact_hover': '#cddff1', 'artifact_pressed': '#bad8ed',
+        'shell_bg': '#dce8f7', 'shell_border': '#b3c9e0', 'shell_ink': '#35516d',
+        'shell_scrollbar': '#9ab6d3', 'code_bg': '#deebf9', 'code_border': '#a7c0db',
+        'table_bg': '#e1edfa', 'table_header': '#ccdff3',
+        'window_hover': '#cddff1', 'window_menu_hover': '#cddff1',
+        'window_menu_pressed': '#bad8ed', 'accent': '#236e98', 'accent_strong': '#195578',
+        'accent_soft': '#c5e4f3', 'focus': '#4c8aa9',
+        'ink': '#14283f', 'ink_soft': '#3c566f', 'muted': '#586f87',
+        'activity_ink': '#586f87', 'activity_hover': '#14283f', 'faint': '#758ca3',
+        'session_title': '#223b54', 'session_meta': '#607991',
+        'checked': '#236e98', 'checked_ink': '#ffffff',
+        'code_ink': '#1c344f', 'inline_code': '#304b69', 'inline_code_accent': '#236e98',
+    },
+    DARK: {
+        'user_bg': '#294366', 'page': '#080f20', 'page_veil': '#080f20',
+        'canvas': '#0b1428', 'canvas_veil': '#0b1428', 'sidebar': '#0b1223',
+        'sidebar_veil': '#0b1223', 'topbar': '#0e192d', 'window_bar': '#0b1425',
+        'sheet': '#14223a', 'sheet_alt': '#192d49', 'field': '#1b304c',
+        'wash': '#14243c', 'hover': '#223b58', 'selected': '#24495e',
+        'session_selected': '#24495e', 'sidebar_selected': '#24495e',
+        'sidebar_hover': '#1a3049', 'account_card': '#223b58',
+        'border': '#476283', 'border_strong': '#476283', 'divider': '#526b8e',
+        'sidebar_border': '#526b8e', 'hairline': '#526b8e',
+        'line': '#526b8e', 'line_strong': '#526b8e',
+        'artifact_bg': '#14243c', 'artifact_hover': '#223b58', 'artifact_pressed': '#294a66',
+        'shell_bg': '#101e34', 'shell_border': '#304964', 'shell_ink': '#bbd0e8',
+        'shell_scrollbar': '#476283', 'code_bg': '#0d1931', 'code_border': '#385372',
+        'table_bg': '#101e35', 'table_header': '#1c3352',
+        'window_hover': '#223b58', 'window_menu_hover': '#1a3049',
+        'window_menu_pressed': '#24495e', 'accent': '#67c5df', 'accent_strong': '#409dbd',
+        'accent_soft': '#1d4057', 'accent_ink': '#07131f', 'focus': '#67afc9',
+        'ink': '#e7effa', 'ink_soft': '#c2d3e9', 'muted': '#a1b5cf',
+        'activity_ink': '#a1b5cf', 'activity_hover': '#e7effa', 'faint': '#7c94b2',
+        'session_title': '#deebfa', 'session_meta': '#8fa9c6',
+        'checked': '#67c5df', 'checked_ink': '#07131f',
+        'code_ink': '#e0eafa', 'inline_code': '#c9dcf0', 'inline_code_accent': '#8dd9ee',
+    },
+}
+for _mode, _palette in DESIGN_TOKENS.items():
+    # QSS-only aliases let old tool cards keep their exact original surface.
+    _palette['glass_bg'] = _palette['shell_bg']
+    _palette['glass_edge'] = _palette['shell_border']
+    ANIMATION_TOKENS[_mode]['glass_bg'] = ('rgba(16,30,53,100)' if _mode == DARK
+                                         else 'rgba(225,237,250,100)')
+    ANIMATION_TOKENS[_mode]['glass_edge'] = ANIMATION_TOKENS[_mode]['border_strong']
+_ANIMATION_PALETTES = {mode: {**DESIGN_TOKENS[mode], **overlay}
+                       for mode, overlay in ANIMATION_TOKENS.items()}
+
+# Interaction washes should reveal the wallpaper, just like the glass panels.
+# ARGB works in both QColor painters and native QSS/settings palettes. Keep
+# sidebar/session selection independent: its approved solid fill is intentional.
+_ANIMATION_WASH_ALPHA = {
+    'hover': 90, 'selected': 120, 'sheet_alt': 95, 'field': 100, 'wash': 90,
+    'accent_soft': 100, 'account_card': 95,
+    'artifact_hover': 90, 'artifact_pressed': 120,
+    'window_hover': 90, 'window_menu_hover': 90, 'window_menu_pressed': 120,
+}
+for _palette in _ANIMATION_PALETTES.values():
+    for _role, _alpha in _ANIMATION_WASH_ALPHA.items():
+        _tint = QColor(_palette[_role])
+        _tint.setAlpha(_alpha)
+        _palette[_role] = _tint.name(QColor.NameFormat.HexArgb)
+
+
+def animation_enabled() -> bool:
+    return _animation_theme
+
+
+def set_animation_theme(enabled: bool) -> bool:
+    """Set the app-wide optional theme, just like the existing base theme."""
+    global _animation_theme
+    changed = _animation_theme != bool(enabled)
+    _animation_theme = bool(enabled)
+    if changed:
+        _refresh_selection_palette()
+    return changed
+
 
 def tokens() -> dict[str, str]:
     """当前生效档位的语义色板（浅色 / 深色）。"""
-    return DESIGN_TOKENS[DARK if _dark else LIGHT]
+    palettes = _ANIMATION_PALETTES if _animation_theme else DESIGN_TOKENS
+    return palettes[DARK if _dark else LIGHT]
 
 
 def token(name: str, fallback: str = "") -> str:
@@ -231,11 +329,76 @@ def token(name: str, fallback: str = "") -> str:
 
 
 def token_color(name: str, fallback: str = "#000000") -> QColor:
-    return QColor(token(name, fallback))
+    result = QColor(token(name, fallback))
+    if _animation_theme:
+        # Header tint is drawn OVER the table body; a low alpha avoids two
+        # translucent layers accidentally adding up to an opaque header.
+        alpha = {'user_bg': 100, 'table_bg': 100, 'table_header': 55, 'code_bg': 100}.get(name)
+        if alpha is not None:
+            result.setAlpha(alpha)
+    return result
+
+
+def animation_surface_color(*, hover=False, pressed=False) -> QColor:
+    """The approved table tint, shared by cards, popups and the workbench."""
+    result = QColor(token('table_bg'))
+    result.setAlpha(140 if pressed else 120 if hover else 100)
+    return result
+
+
+def paint_animation_backdrop(widget, painter, rect, radius=14, *, path=None) -> bool:
+    """只做 `paint_animation_surface` 的采样那一半：把壁纸采进 `rect` 身后。
+
+    给需要"整块采一次样、再把染色/描边拆开铺"的调用方用（FileWorkspace 的
+    头带要保持裸壁纸，染色只铺头带以下）。动态壁纸模式下每少一次采样就是
+    每帧少一次全幅模糊位图的搬运。
+
+    `path` 用来传一个非矩形轮廓（比如带小三角的气泡）：采样被裁到这条路径里，
+    而不是圆角矩形——否则三角那几像素采不到壁纸，只有染色，会明显发灰。
+    """
+    owner = widget
+    while owner is not None and not callable(getattr(owner, '_paint_background_image', None)):
+        owner = owner.parentWidget()
+    if owner is None or not getattr(owner, '_wallpaper_effects_active', False):
+        return False
+    if not hasattr(owner, '_animation_backdrops'):
+        owner._animation_backdrops = WeakSet()
+    owner._animation_backdrops.add(widget)
+    shape = QPainterPath()
+    if path is not None:
+        shape.addPath(path)
+    else:
+        shape.addRoundedRect(QRectF(rect), radius, radius)
+    painter.save()
+    painter.setClipPath(shape, Qt.ClipOperation.IntersectClip)
+    origin = owner.mapFromGlobal(widget.mapToGlobal(QPoint()))
+    painter.translate(-origin.x(), -origin.y())
+    owner._paint_background_image(painter, soft=True)
+    painter.restore()
+    return True
+
+
+def paint_animation_surface(widget, painter, rect, radius=14, *, backdrop=False,
+                            hover=False, pressed=False) -> bool:
+    """Paint one glass layer and hairline; optionally sample the app wallpaper.
+
+    Detached menus and nested panes sample wallpaper at their global position,
+    avoiding both desktop capture and stacked opaque parent/card backgrounds.
+    """
+    if not animation_enabled():
+        return False
+    if backdrop:
+        paint_animation_backdrop(widget, painter, rect, radius)
+    paint_surface(painter, rect, radius,
+                  fill=animation_surface_color(hover=hover, pressed=pressed), border='border_strong')
+    return True
 
 
 def paint_sidebar_row_background(painter, rect):
     """Keep space and conversation row highlights on the same surface."""
+    if animation_enabled():
+        paint_surface(painter, rect, 7, fill=token_color('session_selected'), border='focus')
+        return
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(token_color("session_selected"))
     painter.drawRoundedRect(rect, 7, 7)
@@ -794,6 +957,13 @@ def _literal_color(text: str) -> QColor:
     的品牌色），替它做主比放过更容易出事。
     """
     literal = QColor(text)
+    if _animation_theme and literal.isValid():
+        # Older text renderers still use typography literals. Keep them in
+        # step with semantic labels, without changing white brand icons.
+        from . import desktop_typography as typography
+        for value, role in ((typography.INK, 'ink'), (typography.MUTED, 'muted')):
+            if literal.name().lower() == value.lower():
+                return token_color(role)
     if not _dark or not literal.isValid():
         return literal
     r, g, b = literal.red(), literal.green(), literal.blue()
@@ -820,9 +990,8 @@ def _substitute_tokens(text: str, palette: dict[str, str]) -> str:
 
 def css(text: str) -> str:
     """样式表字符串的主题化：语义 token、`rgba()` 与 `#rrggbb` 都过一遍。"""
-    text = _substitute_tokens(text, tokens())
     if not _dark:
-        return text
+        return _substitute_tokens(text, tokens())
 
     def rgba(match: re.Match) -> str:
         r, g, b = (int(match.group(i)) for i in (1, 2, 3))
@@ -833,6 +1002,8 @@ def css(text: str) -> str:
     def hexcode(match: re.Match) -> str:
         raw = match.group(1)
         lower = "#" + raw.lower()
+        if _animation_theme and lower in tokens().values():
+            return lower
         if lower in _TEXT_DARK:
             return _TEXT_DARK[lower]
         if raw.lower() in _DARK_HEX:
@@ -842,7 +1013,9 @@ def css(text: str) -> str:
         nr, ng, nb = _SURFACE_DARK.get((r, g, b)) or _map(r, g, b, 255)[:3]
         return f"#{nr:02x}{ng:02x}{nb:02x}"
 
-    return _HEX.sub(hexcode, _RGBA.sub(rgba, text))
+    # Map legacy literals first. Semantic values (especially the blue animation
+    # palette) are already designed colours and must never be mapped again.
+    return _substitute_tokens(_HEX.sub(hexcode, _RGBA.sub(rgba, text)), tokens())
 
 
 # 样式表「模板」存在控件的动态属性上：主题切换时只要遍历一遍控件树，
@@ -915,6 +1088,15 @@ def refresh_widgets(root=None) -> None:
             widget = pending.pop()
             if widget is not root and widget.property('_codepulseDeferredTheme'):
                 boundaries.append(widget)
+                # 边界不参与下面的遍历，但要能带着自己那份样式表随主题重算：
+                # 万一将来有边界自己也持有 QSS，不至于停在旧色上。
+                template = widget.property(STYLE_TEMPLATE_PROPERTY)
+                if template:
+                    combined = (widget.property('_codepulseScopeStyle') or '') + template
+                    rendered = (_substitute_tokens(combined, DESIGN_TOKENS[LIGHT])
+                                if widget.property("_codepulseLightSurface") else css(combined))
+                    if widget.styleSheet() != rendered:
+                        widget.setStyleSheet(rendered)
                 continue
             widgets.append(widget)
             pending.extend(widget.findChildren(QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly))
@@ -942,12 +1124,17 @@ def refresh_widgets(root=None) -> None:
             if widget.styleSheet() != rendered:
                 widget.setStyleSheet(rendered)
         widget.update()
+        refresh = getattr(widget, '_refresh_theme_palette', None)
+        if callable(refresh):
+            refresh()
     # Settings use their own explicit light/dark palette, rather than the
     # wallpaper-oriented color conversion used by the chat surfaces.
     from .desktop_settings_style import ROOT_PROPERTY, refresh_surface
     for widget in widgets:
         if widget.property(ROOT_PROPERTY):
             refresh_surface(widget)
+    from .desktop_tooltip import refresh_tooltip_theme
+    refresh_tooltip_theme()
 
 
 __all__ = [
@@ -955,4 +1142,6 @@ __all__ = [
     "SYSTEM", "THEME_CHOICES", "accent", "color", "css", "current", "is_dark",
     "make_light_island", "paint_sidebar_row_background", "refresh_widgets", "resolve", "set_theme", "style_widget",
     "system_scheme_changed", "token", "token_color", "tokens", "border_pen", "outline_pen",
+    "ANIMATION_TOKENS", "animation_enabled", "set_animation_theme",
+    "animation_surface_color", "paint_animation_surface",
 ]

@@ -1,5 +1,6 @@
 """Steering must keep drafts, attachments, stop controls and session ownership."""
 from types import SimpleNamespace
+from dataclasses import replace
 import time
 
 from PySide6.QtWidgets import QApplication
@@ -7,13 +8,15 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 
 from codepulse.agent import Event
+from codepulse.agent.steering import SteerResult
 from codepulse import desktop_events as events
 from test_desktop_glass import qapp, window
 
 
 def test_busy_send_queues_text_without_starting_a_second_turn(window, monkeypatch):
     accepted = []
-    monkeypatch.setattr(window.session_runs, 'steer', lambda text: accepted.append(text) or True)
+    monkeypatch.setattr(window.session_runs, 'steer',
+                        lambda text: accepted.append(text) or SteerResult(True))
     window.busy = True
     window.send_controls.setCurrentWidget(window.stop_button)
     window.input.setPlainText('保留原任务，把输出改成 CSV')
@@ -23,29 +26,161 @@ def test_busy_send_queues_text_without_starting_a_second_turn(window, monkeypatc
     assert window.input.toPlainText() == ''
     assert window.busy and window.conversation is original
     assert window.send_controls.currentWidget() is window.stop_button
+    # 乐观引导行已挂起，等待注入确认。
+    assert window._pending_guidance_rows and window._pending_guidance_rows[0][1] == 'pending'
+    assert window._pending_guidance_rows[0][0] not in window.transcript.messages
+    assert not window.conversation.history
+    window._drop_pending_guidance()
     window.busy = False
 
 
-def test_unaccepted_steering_keeps_the_draft(window, monkeypatch):
-    monkeypatch.setattr(window.session_runs, 'steer', lambda text: False)
+def test_finalization_race_keeps_the_complete_staged_message(window, monkeypatch):
+    monkeypatch.setattr(window.session_runs, 'steer', lambda text: SteerResult(False, reason='idle'))
     window.busy = True
     window.input.setPlainText('尚未接收的补充')
     window.send()
-    assert window.input.toPlainText() == '尚未接收的补充'
+    assert window.input.toPlainText() == ''
+    assert window._pending_prompt_queue[0].text == '尚未接收的补充'
+    assert window._pending_prompt_queue[0].kind == 'queued'
     window.busy = False
 
 
-def test_busy_attachments_remain_owned_by_the_draft(window, monkeypatch):
-    def forbidden(text):
-        raise AssertionError('text was queued without its attachment')
-    monkeypatch.setattr(window.session_runs, 'steer', forbidden)
+def test_busy_attachments_are_submitted_with_the_text(window, monkeypatch):
+    received = []
+    monkeypatch.setattr(window.session_runs, 'steer',
+                        lambda text, **payload: received.append((text, payload)) or SteerResult(True))
     window.busy = True
     window.input.setPlainText('看看这个文件')
     window._attached_files['report.txt'] = 'attachment text'
     window.send()
-    assert window.input.toPlainText() == '看看这个文件'
-    assert window._attached_files == {'report.txt': 'attachment text'}
+    assert window.input.toPlainText() == ''
+    assert window._attached_files == {}
+    assert received == [('看看这个文件', {'attachment_context': '[{"path": "report.txt", "content": "attachment text"}]'})]
+    assert window._pending_prompt_queue[0].files == {'report.txt': 'attachment text'}
     window.busy = False
+
+
+def test_queue_row_edits_text_image_and_video_back_to_composer(window, tmp_path):
+    from PySide6.QtGui import QImage, QColor
+    from codepulse.desktop_attachments import encode_image
+    window.preferences = replace(window.preferences, queue_send_mode='queue')
+    video = tmp_path / 'clip.mp4'
+    video.write_bytes(b'video-placeholder')
+    image = QImage(12, 12, QImage.Format.Format_RGB32)
+    image.fill(QColor('blue'))
+    block = encode_image(image, 'picture.png')
+    window.busy = True
+    window._add_files([str(video)])
+    window._attached_images['clipboard:test'] = block
+    window.input.setPlainText('补充图和视频')
+    window.send()
+    row = window._pending_guidance_rows[0][0]
+    assert row.parent() is window.pending_messages_content
+    assert row.edit_button.text() == '编辑消息'
+    assert not window.transcript.messages and not window.conversation.history
+    assert not window._attached_images and not window._attached_files
+    row.edit_button.click()
+    assert window.input.toPlainText() == '补充图和视频'
+    assert window._attached_images == {'clipboard:test': block}
+    assert str(video) in window._attached_files
+    assert 'video' in window._attached_files[str(video)]
+    assert not window._pending_prompt_queue
+    assert window.pending_messages.isHidden()
+    window.busy = False
+
+
+def test_edit_pending_message_preserves_the_new_draft(window):
+    window.preferences = replace(window.preferences, queue_send_mode='queue')
+    window.busy = True
+    window.input.setPlainText('原补充')
+    window.send()
+    row = window._pending_guidance_rows[0][0]
+    window.input.setPlainText('还没发送的新草稿')
+    window._attached_files['draft.txt'] = 'draft'
+    row.edit_button.click()
+    assert window.input.toPlainText() == '原补充'
+    assert window._attached_files == {}
+    saved = window._pending_prompt_queue[0]
+    assert saved.text == '还没发送的新草稿' and saved.files == {'draft.txt': 'draft'}
+    window.busy = False
+
+
+def test_guide_submits_current_task_and_edit_withdraws_before_consumption(window, monkeypatch):
+    from codepulse.agent.steering import SteeringInbox
+    inbox = SteeringInbox()
+    monkeypatch.setattr(window.session_runs, 'steer', inbox.submit)
+    monkeypatch.setattr(window.session_runs, 'unsteer', inbox.withdraw)
+    window.preferences = replace(window.preferences, queue_send_mode='queue')
+    window.busy = True
+    window.input.setPlainText('修改当前要求')
+    window.send()
+    assert not inbox.pending
+    row = window._pending_guidance_rows[0][0]
+    row.guide_button.click()
+    assert inbox.pending and window.busy
+    assert not window.conversation.history
+    window._pending_guidance_rows[0][0].edit_button.click()
+    assert not inbox.pending
+    assert window.input.toPlainText() == '修改当前要求'
+    assert not window._pending_prompt_queue
+    window.busy = False
+
+
+def test_edit_cannot_withdraw_a_message_already_being_consumed(window, monkeypatch):
+    from codepulse.agent.steering import SteeringInbox
+    inbox = SteeringInbox()
+    monkeypatch.setattr(window.session_runs, 'steer', inbox.submit)
+    monkeypatch.setattr(window.session_runs, 'unsteer', inbox.withdraw)
+    window.busy = True
+    window.input.setPlainText('已开始读取')
+    window.send()
+    inbox.drain_entries()
+    window.input.setPlainText('新草稿')
+    window._pending_guidance_rows[0][0].edit_button.click()
+    assert window.input.toPlainText() == '新草稿'
+    assert window._pending_prompt_queue[0].text == '已开始读取'
+    window.busy = False
+
+
+def test_finished_dispatches_queue_with_attachments_and_preserves_draft(window, monkeypatch):
+    window.preferences = replace(window.preferences, queue_send_mode='queue')
+    window.busy = True
+    window._attached_files['report.txt'] = 'original attachment'
+    window.input.setPlainText('原排队消息')
+    window.send()
+    window.input.setPlainText('后来写的草稿')
+    window._attached_files['new.txt'] = 'later attachment'
+    received = []
+    monkeypatch.setattr(window, '_submit', lambda text, **kwargs:
+                        received.append((text, dict(window._attached_files))))
+    window.messages.put(events.Finished())
+    window._drain()
+    assert received == [('原排队消息', {'report.txt': 'original attachment'})]
+    assert window.input.toPlainText() == '后来写的草稿'
+    assert window._attached_files == {'new.txt': 'later attachment'}
+    assert not window._pending_prompt_queue
+
+
+def test_pending_confirmation_matches_identity_instead_of_fifo(window):
+    from codepulse.desktop_pending_messages import PendingMessage
+    first = PendingMessage('first', kind='pending', steering_id='one')
+    second = PendingMessage('second', kind='pending', steering_id='two')
+    window._pending_prompt_queue.extend([first, second])
+    window._sync_pending_messages()
+    assert window._pop_pending_guidance('pending', 'two')
+    assert list(window._pending_prompt_queue) == [first]
+
+
+def test_finish_resumes_persisted_unread_guidance_without_duplicate_user_message(window, monkeypatch):
+    from codepulse.desktop_pending_messages import PendingMessage
+    window.conversation.add_user('原请求')
+    window.conversation.add_user('补充', turn_status='steering_pending', steering_id='one')
+    window._pending_prompt_queue.append(PendingMessage('补充', kind='pending', steering_id='one'))
+    launches = []
+    monkeypatch.setattr(window, '_launch_turn', lambda: launches.append(True))
+    window._continue_pending_guidance()
+    assert launches == [True]
+    assert len(window.conversation.history) == 2
 
 
 def test_accepted_user_event_creates_a_user_row_and_new_response(window):
@@ -96,3 +231,153 @@ def test_saved_delivery_notice_reopens_separately_from_json_answer(window):
     assert row.copy_text() == '{"saved":true}'
     notices = [block.buf for block in row.stream.state.blocks if block.id in row.stream.adapter.notices]
     assert any('result.txt' in text and '已有相关验收证据' in text for text in notices)
+
+
+def test_pending_rows_keep_height_when_rebuilt_and_many_messages_scroll(window):
+    from codepulse.desktop_pending_messages import PendingMessage
+    from codepulse.desktop_typography import ui_px
+    window._pending_prompt_queue.append(PendingMessage('first'))
+    window._sync_pending_messages()
+    QApplication.processEvents()
+    for i in range(7):
+        window._pending_prompt_queue.append(PendingMessage(str(i)))
+    window._sync_pending_messages()
+    QApplication.processEvents()
+    QTest.qWait(50)
+    assert window.pending_messages.height() == ui_px(144)
+    assert window.pending_messages.verticalScrollBar().maximum() > 0
+    assert window.compose_group.geometry().top() >= 0
+
+
+def test_queue_attachment_snapshot_survives_async_prompt_gate(window, monkeypatch):
+    from codepulse.desktop_pending_messages import PendingMessage
+    from codepulse.hook import Event as HookEvent
+    staged = PendingMessage('queued text', {'queued.txt': 'queued attachment'})
+    window._pending_prompt_queue.append(staged)
+    window.input.setPlainText('new draft')
+    window._attached_files['new.txt'] = 'new attachment'
+    gate = SimpleNamespace(gate={})
+    monkeypatch.setattr(window.session_runs, 'current', lambda: gate)
+    monkeypatch.setattr(window.session_runs, 'finished', lambda: None)
+    monkeypatch.setattr(window.session_runs, 'start_gate', lambda *args: None)
+    monkeypatch.setattr(window, '_prompt_gate_events', lambda: (HookEvent.USER_PROMPT_SUBMIT,))
+    accepted = []
+    monkeypatch.setattr(window, '_begin_turn', lambda prompt:
+                        accepted.append((prompt, dict(window._attached_files))))
+    window._send_pending_message(staged)
+    assert window.busy and gate.gate['staged_message'] is staged
+    assert window._attached_files == {'new.txt': 'new attachment'}
+    window._finish_prompt_gate(None)
+    assert accepted == [('queued text', {'queued.txt': 'queued attachment'})]
+    assert window.input.toPlainText() == 'new draft'
+    assert window._attached_files == {'new.txt': 'new attachment'}
+
+
+def test_blocked_queued_prompt_returns_to_staging_without_overwriting_draft(window, monkeypatch):
+    from codepulse.desktop_pending_messages import PendingMessage
+    staged = PendingMessage('blocked', {'queued.txt': 'queued attachment'})
+    gate = SimpleNamespace(gate={'staged_message': staged})
+    monkeypatch.setattr(window.session_runs, 'current', lambda: gate)
+    monkeypatch.setattr(window.session_runs, 'finished', lambda: None)
+    window._pending_prompt = ('blocked', 'blocked', True)
+    window.input.setPlainText('new draft')
+    window._attached_files['new.txt'] = 'new attachment'
+    window._finish_prompt_gate(SimpleNamespace(blocked_result=lambda: 'Blocked by test policy'))
+    assert window._pending_prompt_queue[0] is staged and staged.kind == 'held'
+    assert window.input.toPlainText() == 'new draft'
+    assert window._attached_files == {'new.txt': 'new attachment'}
+
+
+def test_pending_messages_remain_owned_by_session_when_switching(window, monkeypatch):
+    from codepulse.desktop_pending_messages import PendingMessage
+    from codepulse.sessions import save_session
+    window.conversation.add_user('original session')
+    window.session_id = window.context_runtime.session_id
+    save_session(window.project, window.session_id, window.conversation, title='original session')
+    window._set_chat_mode(True)
+    window._render_conversation()
+    queued = PendingMessage('supplement', {'clip.mp4': 'video reference'})
+    window._pending_prompt_queue.append(queued)
+    window._sync_pending_messages()
+    window.conversation_view._save_current_page()
+    key = (window.project.resolve(), window.session_id)
+    state = window.conversation_view.session_states[key]
+    window.new_chat()
+    assert not window._pending_prompt_queue
+    window._open_session_by_id(state.key[1])
+    assert list(window._pending_prompt_queue) == [queued]
+    assert window._pending_guidance_rows[0][0].message.files == {'clip.mp4': 'video reference'}
+
+
+def test_busy_file_drop_is_staged_instead_of_blocked(window, tmp_path):
+    from PySide6.QtCore import QMimeData, QUrl, QPointF
+    from PySide6.QtGui import QDragEnterEvent, QDropEvent
+    window.preferences = replace(window.preferences, queue_send_mode='queue')
+    window.busy = True
+    path = tmp_path / 'note.txt'
+    path.write_text('supplement contents', encoding='utf-8')
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(path))])
+    target = window.input.viewport()
+    point = QPointF(target.rect().center())
+    enter = QDragEnterEvent(point, Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(target, enter)
+    assert enter.isAccepted()
+    drop = QDropEvent(point, Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(target, drop)
+    assert drop.isAccepted()
+    window.send()
+    assert window._pending_prompt_queue[0].files == {str(path): 'supplement contents'}
+    window.busy = False
+
+
+def test_persisted_unread_message_can_be_edited_after_failure(window):
+    from codepulse.desktop_pending_messages import PendingMessage
+    window.conversation.add_user('original')
+    window.conversation.add_user('unread', turn_status='steering_pending', steering_id='unread-one')
+    queued = PendingMessage('unread', {'video.mp4': 'video reference'}, kind='pending', steering_id='unread-one')
+    window._pending_prompt_queue.append(queued)
+    window._last_error = 'connection closed'
+    window._sync_pending_messages()
+    window._pending_guidance_rows[0][0].edit_button.click()
+    assert window.input.toPlainText() == 'unread'
+    assert window._attached_files == {'video.mp4': 'video reference'}
+    assert not window._pending_prompt_queue
+    assert all(message.steering_id != 'unread-one' for message in window.conversation.history)
+
+
+def test_cancelling_prompt_gate_returns_staged_payload_to_pending_area(window, monkeypatch):
+    from codepulse.desktop_pending_messages import PendingMessage
+    staged = PendingMessage('queued', {'clip.mp4': 'video reference'})
+    run = SimpleNamespace(gate={'staged_message': staged})
+    holder = {'run': run}
+    monkeypatch.setattr(window.session_runs, 'current', lambda: holder['run'])
+    monkeypatch.setattr(window.session_runs, 'finished', lambda: holder.update(run=None))
+    window._pending_prompt = ('queued', 'queued', True)
+    window.busy = True
+    window.messages.put(events.Cancelled())
+    window.messages.put(events.Finished())
+    while not window.messages.empty():
+        window._drain()
+    assert window._pending_prompt_queue[0] is staged
+    assert staged.kind == 'held' and staged.files == {'clip.mp4': 'video reference'}
+    assert not window.busy
+
+
+def test_reopened_unread_supplement_appears_in_composer_and_restores_attachments(window):
+    from codepulse.conversation import Conversation
+    from codepulse.sessions import save_session
+    conv = Conversation()
+    conv.add_user('original')
+    conv.add_assistant('progress')
+    conv.add_user('unread supplement', attachment_context='[{"path":"clip.mp4","content":"video reference"}]',
+                  turn_status='steering_pending', steering_id='saved-unread')
+    save_session(window.project, 'saved-pending', conv, title='pending input')
+    window._open_session_by_id('saved-pending')
+    assert 'unread supplement' not in window.transcript.toPlainText()
+    assert len(window._pending_prompt_queue) == 1
+    row = window._pending_guidance_rows[0][0]
+    assert row.message.text == 'unread supplement'
+    row.edit_button.click()
+    assert window.input.toPlainText() == 'unread supplement'
+    assert window._attached_files == {'clip.mp4': 'video reference'}

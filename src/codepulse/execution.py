@@ -78,6 +78,8 @@ class ExecutionJournal:
             db.execute('BEGIN IMMEDIATE')
             if 'arguments' not in {column['name'] for column in db.execute('PRAGMA table_info(steps)')}:
                 db.execute("ALTER TABLE steps ADD COLUMN arguments TEXT NOT NULL DEFAULT '{}'")
+            if 'payload' not in {column['name'] for column in db.execute('PRAGMA table_info(steering_inputs)')}:
+                db.execute("ALTER TABLE steering_inputs ADD COLUMN payload TEXT NOT NULL DEFAULT '{}'")
 
     @contextmanager
     def connect(self, *, timeout=10):
@@ -126,7 +128,10 @@ class ExecutionJournal:
         if status != 'running':
             self._prefixes.pop(run_id, None)
 
-    def accept_steering(self, run_id: str, text: str) -> str:
+    def accept_steering(self, run_id: str, text: str, *, images=(), attachment_context='') -> str:
+        from .llm import Message
+        from .sessions import _message_to_dict
+        payload = _message_to_dict(Message('user', text, images=list(images), attachment_context=attachment_context))
         identity = uuid4().hex
         # A busy journal must leave the draft intact, not freeze the GUI.
         with self.connect(timeout=0.25) as db:
@@ -134,11 +139,12 @@ class ExecutionJournal:
                              (run_id, self.project)).fetchone()
             if run is None or run['status'] != 'running':
                 return ''
-            db.execute("INSERT INTO steering_inputs VALUES (?,?,?,'pending')", (identity, run_id, text))
+            db.execute("INSERT INTO steering_inputs (id,run_id,content,status,payload) VALUES (?,?,?,'pending',?)",
+                       (identity, run_id, text, encoded(payload) if images or attachment_context else '{}'))
         return identity
 
     def reject_steering(self, identity: str) -> None:
-        with self.connect() as db:
+        with self.connect(timeout=0.25) as db:
             db.execute("UPDATE steering_inputs SET status='blocked' WHERE id=?", (identity,))
 
     @contextmanager
@@ -301,8 +307,9 @@ class ExecutionJournal:
         present = {message.steering_id for message in rebuilt if message.steering_id}
         for item in run['steering']:
             if item['status'] == 'pending' and item['id'] not in present:
-                rebuilt.append(Message('user', item['content'], turn_status='steering_pending',
-                                       steering_id=item['id']))
+                payload = json.loads(item.get('payload') or '{}')
+                message = _message_from_dict(payload) if payload else Message('user', item['content'])
+                rebuilt.append(replace(message, turn_status='steering_pending', steering_id=item['id']))
         return Conversation.from_messages(rebuilt), run
 
     def completed_mutations(self, run_id):

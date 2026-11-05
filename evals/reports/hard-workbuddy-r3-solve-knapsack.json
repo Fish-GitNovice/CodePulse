@@ -1,0 +1,20 @@
+{
+  "task": "r3-solve-knapsack",
+  "dimension": "problem",
+  "passed": true,
+  "reason": "最优组合 B,E,G,H，收益 157 成本 99",
+  "input_tokens": 180640,
+  "output_tokens": 1057,
+  "cache_read": 156928,
+  "steps": 7,
+  "tools": [
+    "run",
+    "read",
+    "write"
+  ],
+  "raw_tools": [
+    "Bash",
+    "Read",
+    "Write"
+  ]
+}

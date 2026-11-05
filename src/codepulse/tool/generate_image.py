@@ -6,8 +6,6 @@ import json
 from pathlib import Path
 
 from ..config import ConfigError
-from ..image_generation import (ImageGenerationError, encode_image, generate_image,
-                                image_config_path, load_image_config)
 from .base import BaseTool, Result, schema
 from ..mutations import BackupError, Operation, backup, run_mutation
 
@@ -46,6 +44,10 @@ class GenerateImage(BaseTool):
         self.fallback_config = None
 
     async def _execute(self, args):
+        # 生图是低频重操作，真正的网络栈（image_generation → httpx）推迟到这里：
+        # 启动时这个工具只是登记进清单，没必要为它把 httpx 一并拉起来。
+        from ..image_generation import (ImageGenerationError, encode_image, generate_image,
+                                        image_config_path, load_image_config)
         if not args["prompt"].strip() or len(args["prompt"]) > 32000:
             return Result("图片描述需要为 1–32000 字符。", True, "invalid_arguments")
         path = self.path(args["path"])

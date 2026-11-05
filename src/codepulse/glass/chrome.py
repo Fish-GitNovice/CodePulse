@@ -27,17 +27,27 @@ class SessionList(QListWidget):
         self.setUniformItemSizes(True)
         # 不按下鼠标也要收 MouseMove，否则悬停卡只在拖拽时才更新。
         self.viewport().setMouseTracking(True)
+        self._hovered_item = None
 
     def viewportEvent(self, event):
         kind = event.type()
         if kind == QEvent.Type.MouseMove:
             item = self.itemAt(event.position().toPoint())
             if item is None:
-                self.hoverCleared.emit()
+                if self._hovered_item is not None:
+                    self._hovered_item = None
+                    self._hovered_rect = None
+                    self.hoverCleared.emit()
             else:
                 row = self.visualItemRect(item)
-                self.rowHovered.emit(item, QRect(self.viewport().mapTo(self.window(), row.topLeft()),
-                                                 row.size()))
+                mapped = QRect(self.viewport().mapTo(self.window(), row.topLeft()), row.size())
+                # 只在行或其窗口位置变化时上报：行内移动本就不重建卡片，每次
+                # 移动都发信号只是白做一次信号编组。位置变了（缩放/滚动）仍要
+                # 重发，下游靠新的 row_rect 重摆悬停卡。
+                if item is not self._hovered_item or mapped != self._hovered_rect:
+                    self._hovered_item = item
+                    self._hovered_rect = mapped
+                    self.rowHovered.emit(item, mapped)
         elif kind == QEvent.Type.Leave:
             self.hoverCleared.emit()
         if (theme.is_dark() or self.property("compactConversation")) and event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
@@ -500,6 +510,10 @@ class TopBar(QWidget):
     def paintEvent(self, event):
         window = self.window()
         with QPainter(self) as painter:
+            from .surface import paint_effects_header
+            if paint_effects_header(self, painter):
+                self._paint_busy_line(painter)
+                return
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(self)))
             # 顶栏贴着窗口上缘，必须沿窗口外形填充：矩形填充会把窗口的
             # 左上/右上圆角盖成直角。

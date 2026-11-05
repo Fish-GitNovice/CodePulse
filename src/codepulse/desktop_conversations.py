@@ -21,7 +21,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QHBoxLayout, Q
 
 from . import desktop_events as events, desktop_theme as theme
 from . import sessions
-from .agent import ToolPhase, ToolEvent
+from .agent_events import ToolEvent, ToolPhase
 from .conversation import Conversation
 from .desktop_chat import ChatLineEdit
 from .desktop_session_cache import (
@@ -60,7 +60,13 @@ SESSION_PROJECT_ROLE = Qt.ItemDataRole.UserRole + 1
 #     107 MiB      1.5 s       —
 # Parse runs ~6–14 ms per MiB, so the two limits below keep both terms near or
 # below the ~100 ms where a switch starts to feel like a hang.
-SYNC_LOAD_BYTES = 4 * 1024 * 1024
+#
+# The token total is the third cost of a cold open: `estimate_tokens()` walks
+# every record and measures CJK text with a regex, which is ~20 ms/MiB for mixed
+# prose and ~100 ms/MiB for dense Chinese tool output. It is cached after the
+# first scan and warmed in the loader thread, so the limit below only has to
+# cover a synchronous first scan; 1 MiB keeps that under ~30 ms.
+SYNC_LOAD_BYTES = 1 * 1024 * 1024
 SYNC_RENDER_BUDGET = HISTORY_PAGE_CHARS
 # Start from a small tail and let _iter_prepare_history fill the viewport.
 # Building 48 offscreen records before publishing can still delay a cold click
@@ -201,10 +207,28 @@ class DesktopConversationView:
             ring.used if ring is not None and getattr(ring, "conversation_signature", None) == signature else None,
             (conversation._anchor_input_tokens, conversation._anchor_units),
             (w.input.textCursor().position(), w.input.textCursor().anchor()), checkpoint,
-            activity_disclosures=tuple(activity_disclosures))
+            activity_disclosures=tuple(activity_disclosures), pending_messages=tuple(w._pending_prompt_queue))
 
     def _restore_session_state(self, state, *, rebuilt=False):
         w = self.window
+        from collections import deque
+        w._pending_prompt_queue = deque(state.pending_messages if state is not None else ())
+        from .desktop_pending_messages import PendingMessage
+        known = {item.steering_id for item in w._pending_prompt_queue if item.steering_id}
+        for message in w.conversation.history:
+            if message.steering_id and message.turn_status == 'steering_pending' and message.steering_id not in known:
+                import json
+                files = {}
+                if message.attachment_context:
+                    try:
+                        entries = json.loads(message.attachment_context)
+                        files = {entry['path']: entry['content'] for entry in entries}
+                    except (ValueError, KeyError, TypeError):
+                        files = {'附加上下文.txt': message.attachment_context}
+                images = {f'history:{i}': image for i, image in enumerate(message.images)}
+                w._pending_prompt_queue.append(PendingMessage(message.content, files, images,
+                                                              kind='pending', steering_id=message.steering_id))
+        w._sync_pending_messages()
         valid = False
         if state is not None:
             try:
@@ -548,7 +572,20 @@ class DesktopConversationView:
                     if previous is not None:
                         previous.stream.finish()
                         previous.set_generating(False)
-                    w._start_message('user', event.user_message, history_index=event.user_history_index)
+                    # 注入确认：核销一条乐观引导行；插话消息以引导块（已注入）呈现，
+                    # 不退化成普通用户气泡（对齐 WorkBuddy 的 queue-guidance 投影）。
+                    w._pop_pending_guidance('pending', getattr(event, 'steering_id', ''))
+                    history = w.conversation.history
+                    _index = event.user_history_index
+                    _steered = (0 <= _index < len(history)
+                                and bool(getattr(history[_index], 'steering_id', '')))
+                    _row = w._start_message('user', event.user_message,
+                                            history_index=event.user_history_index,
+                                            presentation='guidance' if _steered else 'user')
+                    if _steered:
+                        _row.set_guidance_status('injected')
+                    if 0 <= _index < len(history):
+                        _row.set_images(history[_index].images)
                     w._start_message('assistant')
                     w.transcript.start_activity(w._turn_started)
                 if getattr(event, 'outcome', ''):
@@ -599,6 +636,9 @@ class DesktopConversationView:
                     if event.tool.approval_status:
                         w._turn_stage = {'awaiting_approval': '等待你的授权', 'approved': '正在执行工具', 'denied': '授权已拒绝'}[event.tool.approval_status]
                 if event.notice and getattr(event, 'retry', None) is None:
+                    if getattr(event, 'notice_kind', '') == 'steering':
+                        # 插话被策略拦截：核销对应的乐观引导行。
+                        w._pop_pending_guidance('pending', getattr(event, 'steering_id', ''))
                     w._append("\n"+event.notice+"\n", "meta")
                     w._turn_stage = event.notice
                 if getattr(event, 'retry', None) is not None:
@@ -643,6 +683,13 @@ class DesktopConversationView:
             elif isinstance(item, events.Finished):
                 self._finish_reply()
                 if runs is not None:
+                    run = runs.current()
+                    staged = run.gate.get('staged_message') if run is not None and run.gate else None
+                    if staged is not None and staged not in w._pending_prompt_queue:
+                        staged.kind = 'held'
+                        w._pending_prompt_queue.appendleft(staged)
+                        w._pending_prompt = None
+                        w._sync_pending_messages()
                     runs.finished()
                 w.busy = False
                 w.transcript.set_busy(False)
@@ -670,9 +717,14 @@ class DesktopConversationView:
                     from .desktop_clarification import show_question
                     w._set_status('等待你补充信息，提交后继续执行')
                     show_question(w)
+                # Reconcile accepted input before dispatching any new turn; persisted
+                # unread supplements resume without appending a duplicate user message.
+                w._continue_pending_guidance()
                 # 本轮结束后才处理攒下的队员消息：运行中开新轮会把正在跑的回合截断。
                 if w._turn_outcome != 'needs_input':
                     w._flush_team_messages()
+                # Dispatch complete staged messages, including clarification supplements.
+                w._flush_queued_prompts()
             if w.busy and not w._last_error:
                 activity = w.transcript.activity()
                 if activity is not None:
@@ -740,6 +792,9 @@ class DesktopConversationView:
         w._turn_stage = w._last_error = ""
         w._turn_outcome = ''
         w._stopped = w._input_locked = False
+        # 新会话不继承上一场对话的排队与乐观引导行。
+        w._pending_prompt_queue.clear()
+        w._drop_pending_guidance()
         w.input.clear()
         w.sessions_box.clearSelection()
         w._set_status("")
@@ -1039,27 +1094,74 @@ class DesktopConversationView:
         w._set_status(f"已导出到 {path}")
 
     def _delete_session(self, item):
+        """侧栏菜单入口：删的是「选中的那条」，按列表项定位。"""
         w = self.window
         session_id = item.data(Qt.ItemDataRole.UserRole)
         project = w._session_project(item)
-        run = w.session_runs.find(project, session_id)
-        if run is not None:
+        self.delete_session_files(project, session_id)
+
+    def delete_session_files(self, project, session_id):
+        """删除会话：先放句柄，再删文件，最后清索引。
+
+        活着的会话把 ``conversation.jsonl`` 以 ``open("ab")`` 常开（sessions.Writer），
+        Windows 不允许删仍被打开的文件。旧实现在这里直接 rmtree，于是「刚聊完、想
+        删掉的这一场」永远失败（WinError 32）。顺序改成：
+
+        1. 已结束的运行轮连句柄一起丢弃（还在跑的不让删，对齐 workbuddy 的
+           ``shouldProtectSessionFromDelete``）；
+        2. 删的是当前会话就先 ``SessionController.close()``——只放句柄、不换身份，
+           所以删除失败时用户还留在原来那一场（``ensure_writer`` 会在下一条消息
+           时惰性重开文件，档案本来也还在）；
+        3. 删目录；成功后才 ``new_chat()``，让窗口落到一个全新身份上，不会把刚删
+           掉的档案写回来；
+        4. 清内存页缓存/会话状态、置顶、最近访问记录与后台命令。
+
+        侧栏菜单（``_delete_session``）与窗口命令（``_delete_current_session``）
+        共用这一条流程——删除只有一个实现，句柄顺序不会在某个入口漏掉。
+        """
+        w = self.window
+        if not w.session_runs.release(project, session_id):
             w._set_status("请先停止这个会话的任务，再删除会话。", timeout_ms=3000)
-            return
+            return False
+        current = w.session_id == session_id and project == w.project
+        if current:
+            w.session_controller.close()
         try:
             if not delete_session(project, session_id):
                 raise FileNotFoundError("会话不存在")
         except (OSError, ValueError) as exc:
-            w._set_status(f"删除失败：{exc}")
-            return
-        if w.session_id == session_id and project == w.project:
+            w._refresh_sessions()
+            w._set_status(f"删除失败：{exc}", timeout_ms=5000)
+            return False
+        if current:
             w.new_chat()
         # 会话没了，它名下的后台命令也失去查看入口：顺手终止，别留下孤儿进程。
         from .background import background_hub, scope_key
         background_hub().kill_scope(scope_key(project, session_id))
         self.session_states.pop(session_key(project, session_id), None)
+        # 会话没了，它留在页缓存里的那页（含 transcript 控件）也没有再显示的机会。
+        cached = self.session_cache.take(project, session_id)
+        if cached is not None:
+            self.session_cache.dispose(cached)
+        self._forget_session_indices(project, session_id)
         w._refresh_sessions()
         w._set_status("会话已删除", timeout_ms=3000)
+        return True
+
+    def _forget_session_indices(self, project, session_id):
+        """会话的函数外索引：置顶开关、最近访问时间、上次停留的会话指针。
+
+        这些都不在会话目录里，删档不会带走它们；留着会让同一 ID 再来时继承旧
+        置顶/旧排序，也让「上次打开」指向一个不存在的会话（workbuddy 在删除后
+        同样清掉 registry 与 usage 缓存）。
+        """
+        w = self.window
+        navigation = getattr(w, "sidebar_navigation", None)
+        if navigation is not None:
+            navigation.forget_session(session_id, project)
+        registry = getattr(w, "project_registry", None)
+        if registry is not None:
+            registry.forget_session(project, session_id)
 
     def _open_selected_session(self, item):
         w = self.window
@@ -1092,12 +1194,13 @@ class DesktopConversationView:
     def _requires_background_load(project, session_id):
         """Keep ordinary chats synchronous; send the unavoidable work elsewhere.
 
-        The decision has two calibrated terms, because opening pays for two
-        different things (see the constants above): parsing the archive, which
-        scales with its size, and painting one page, which scales with the render
-        work the newest records represent. A size-only gate cannot see the second
-        one at all — a 177 KB archive whose newest record carries three 30 KB
-        tool calls has a 90 K page — so measure both, and only then decide.
+        The decision has three calibrated terms, because a cold open pays for
+        three different things (see the constants above): parsing the archive and
+        totalling its tokens, both of which scale with size, and painting one
+        page, which scales with the render work the newest records represent. A
+        size-only gate cannot see the third one at all — a 177 KB archive whose
+        newest record carries three 30 KB tool calls has a 90 K page — so measure
+        all of them, and only then decide.
         """
         try:
             archive = get_session_file_path(str(project), session_id)
@@ -1162,6 +1265,11 @@ class DesktopConversationView:
             def load_in_background():
                 try:
                     metadata, conv = load_session(str(project), session_id)
+                    # The token total walks the whole history with a regex; warm
+                    # it here so the first switch does not pay that on the GUI
+                    # thread while it computes the context ring.
+                    if conv is not None:
+                        conv.units()
                     error = None
                 except Exception as exc:
                     metadata = conv = None
@@ -1604,6 +1712,8 @@ class DesktopConversationView:
         history = conversation.history
         for index in range(start_index, len(history) if end_index is None else end_index):
             message = history[index]
+            if message.turn_status == 'steering_pending':
+                continue
             if message.role == "user" and (message.content or message.images) and not message.tool_results:
                 finish_turn()
                 needs_input = False
@@ -1615,8 +1725,14 @@ class DesktopConversationView:
                 turn_started = message.created_at
                 turn_ended = None
                 records.clear()
+                # 引导消息（steering_id 非空）重建为引导块：刷新/重开后样式不退化，
+                # 不会混同于普通用户气泡（对齐 WorkBuddy 的持久化标记要求）。
+                _steered = bool(message.steering_id)
                 row = transcript.start_message("user", message.content[:ASSISTANT_PREVIEW_CHARS], created_at=message.created_at,
-                                          history_index=index, historical=True)
+                                          history_index=index, historical=True,
+                                          presentation='guidance' if _steered else 'user')
+                if _steered:
+                    row.set_guidance_status('injected')
                 if len(message.content) > ASSISTANT_PREVIEW_CHARS:
                     row.set_body_preview(message.content)
                 row.set_images(message.images)

@@ -35,14 +35,14 @@ def git(root, *args):
     return subprocess.run(['git', '-C', str(root), *args], capture_output=True, check=True)
 
 
-def test_find_and_search_share_listing_but_read_fresh_contents(tmp_path, cached_search):
+def test_find_streams_while_content_search_reuses_listing_and_reads_fresh_contents(tmp_path, cached_search):
     path = tmp_path / 'sample.txt'
     path.write_text('first', encoding='utf-8')
     assert 'sample.txt' in search.Glob(tmp_path)._search(tmp_path, '*.txt').content
     assert 'first' in search.grep_sync({'path': str(tmp_path), 'pattern': 'first'}).content
     path.write_text('second', encoding='utf-8')
     assert 'second' in search.grep_sync({'path': str(tmp_path), 'pattern': 'second'}).content
-    assert cached_search.call_count == 1
+    assert cached_search.call_count == 2
 
 
 def test_new_file_in_existing_empty_directory_and_deletion_are_immediate(tmp_path, cached_search):
@@ -255,6 +255,6 @@ def test_denied_path_never_starts_a_worker(tmp_path, pool):
     assert result.code == 'path_outside_project' and not pool.workers
 
 
-def test_missing_directory_keeps_search_error_and_never_starts_a_worker(tmp_path, pool):
+def test_missing_directory_returns_next_step_without_starting_a_worker(tmp_path, pool):
     result = asyncio.run(search.Grep(tmp_path).execute({'path': str(tmp_path / 'missing'), 'pattern': 'x'}))
-    assert result.is_error and result.code == 'search_error' and not pool.workers
+    assert not result.is_error and '继续' in result.content and not pool.workers

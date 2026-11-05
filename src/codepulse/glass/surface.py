@@ -26,6 +26,7 @@ _ICON_CACHE: dict[tuple[str, str, int], QPixmap] = {}
 # 取六成它就永远落在曲线外面：外形由窗口自己画，区域只负责让圆角外的点击漏出去、
 # 让 DWM 阴影跟着形状走。详见 `clip_native_glass`。
 REGION_CORNER_SCALE = 0.6
+_EFFECTS_LIGHT_HEADER_VEIL = (232, 240, 250, 100)
 
 
 def permission_icon(name: str, color: str, size: int = 18, dpr: float = 1.0) -> QPixmap:
@@ -376,6 +377,8 @@ def paint_lens(painter, rect, radius, *, strength=1.0, hover=False):
     旧版的名字叫"透镜"，因为它是半透明玻璃。新语言不再用玻璃：控件就是一
     小块纸，hover 只把纸色抬一档。保留函数名与参数，调用点不需要改。
     """
+    if theme.paint_animation_surface(None, painter, rect, radius, hover=hover):
+        return
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     area = QRectF(rect)
     radius = min(radius, area.height() / 2)
@@ -398,25 +401,89 @@ def window_corner_radius(widget) -> int:
     return int(radius() or 0) if callable(radius) else 0
 
 
-def window_surface_path(widget) -> QPainterPath:
+def window_surface_path(widget, *, navigation_curve=True) -> QPainterPath:
     """The part of the window silhouette that covers `widget`.
 
     贴到窗口边缘的面板（侧栏、顶栏、菜单条、阅读区）必须用这个形状去
     `fillPath`，不能用矩形填充、也不能 `setClipPath` 之后再 `fillRect`：
     前者把窗口的圆角盖成直角，后者的边缘是栅格裁剪出来的阶梯。用户报过
     「缩小后四个角不够圆润」「四个角不一致」，都是这两条踩出来的。
+
+    结果按 (控件几何, 窗口几何, 模式) 缓存在控件上：动态壁纸模式下每帧每块
+    面板都要取两三次这条路径（含整窗轮廓布尔运算），几何不变时重建纯属浪费。
+    返回值只被 translated/intersected/subtracted（都产生新路径），可共享。
     """
     window = widget.window()
+    sidebar = getattr(window, 'navigation_sidebar', None)
+    curved = bool(navigation_curve and theme.animation_enabled() and sidebar is not None
+                  and (widget is sidebar or sidebar.isAncestorOf(widget)))
+    origin = widget.mapTo(window, QPoint(0, 0))
+    key = (widget.width(), widget.height(), origin.x(), origin.y(),
+           window.width(), window.height(), window_corner_radius(widget), curved,
+           sidebar.width() if curved else 0, sidebar.height() if curved else 0)
+    cache = widget.__dict__.setdefault('_surface_path_cache', {})
+    slot = (bool(navigation_curve), key)
+    cached = cache.get(slot)
+    if cached is not None:
+        return cached
     surface = QPainterPath()
     surface.addRect(QRectF(widget.rect()))
+    if curved:
+        # The navigation column has its own upper-right curve below the menu.
+        local = widget.mapTo(sidebar, QPoint())
+        bounds = QRectF(sidebar.rect())
+        radius = min(16., bounds.width() / 2, bounds.height() / 2)
+        panel = QPainterPath()
+        panel.moveTo(bounds.topLeft())
+        panel.lineTo(bounds.right() - radius, bounds.top())
+        panel.quadTo(bounds.topRight(), QPointF(bounds.right(), bounds.top() + radius))
+        panel.lineTo(bounds.bottomRight())
+        panel.lineTo(bounds.bottomLeft())
+        panel.closeSubpath()
+        surface = surface.intersected(panel.translated(-local.x(), -local.y()))
     outline = getattr(window, "_window_path", None)
-    if not callable(outline):
-        return surface
-    origin = widget.mapTo(window, QPoint(0, 0))
-    return outline().translated(-origin.x(), -origin.y()).intersected(surface)
+    if callable(outline):
+        surface = outline().translated(-origin.x(), -origin.y()).intersected(surface)
+    if len(cache) > 8:
+        cache.clear()
+    cache[slot] = surface
+    return surface
 
 
-def paint_panel_surface(widget, painter, name):
+def paint_effects_header(widget, painter, *, height=None, divider=False,
+                         sample_ground=True):
+    """One continuous wallpaper tint across the menu and workspace headers.
+
+    `sample_ground=False` 给"刚在自己的 paintEvent 里整块采过同一张壁纸"的
+    调用方用（如 `FileWorkspace`）：头带下面的像素已经在，这里只补那层
+    veil，省掉一次重复的壁纸采样。
+    """
+    window = widget.window()
+    if not getattr(window, "_wallpaper_effects_active", False):
+        return False
+    surface = window_surface_path(widget)
+    bounds = QRectF(0, 0, widget.width(), height if height is not None else widget.height())
+    painter.save()
+    painter.setClipPath(surface)
+    painter.setClipRect(bounds, Qt.ClipOperation.IntersectClip)
+    if sample_ground:
+        origin = widget.mapTo(window, QPoint())
+        painter.translate(-origin.x(), -origin.y())
+        # This animation header continues the clear startup wallpaper.
+        window._paint_background_image(painter)
+        painter.translate(origin.x(), origin.y())
+    # Dark exposure belongs to the wallpaper itself, including the menu bar.
+    # Extra header tints create a visible stripe across the continuous image.
+    veil = QColor(3, 8, 24, 0) if theme.is_dark() else QColor(*_EFFECTS_LIGHT_HEADER_VEIL)
+    painter.fillRect(bounds, veil)
+    if divider:
+        from ..desktop_ui import draw_hairline
+        draw_hairline(painter, 0, bounds.height() - 1, widget.width())
+    painter.restore()
+    return True
+
+
+def paint_panel_surface(widget, painter, name, *, divider=True):
     """Paint navigation and canvas as two sheets of the same paper system.
 
     有壁纸时，壁纸仍然属于窗口的一部分，只是被一层厚得多的纸纱压住：导航与
@@ -431,7 +498,8 @@ def paint_panel_surface(widget, painter, name):
     surface = window_surface_path(widget)
     # Match the window's solid screen edges; antialiasing a fractional physical
     # bottom edge would blend this panel with the desktop underneath it.
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(widget)))
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing,
+                         theme.animation_enabled() or bool(window_corner_radius(widget)))
 
     has_wallpaper = False
     try:
@@ -439,11 +507,28 @@ def paint_panel_surface(widget, painter, name):
     except (AttributeError, RuntimeError):
         has_wallpaper = False
     fill = QColor(theme.token("sidebar" if name == "sidebar" else "canvas"))
-    if has_wallpaper:
+    # 深色动态主题的导航是一张**不透明**的海军蓝渐变（下方分支）：先采壁纸
+    # 再整块盖掉，动态壁纸模式下等于每帧白做一整块侧栏面积的模糊采样。
+    # 跳过它画面逐像素不变——采样结果本来就被渐变完全覆盖。
+    opaque_sidebar_sheet = (theme.animation_enabled() and name == 'sidebar'
+                            and theme.is_dark())
+    if has_wallpaper and not opaque_sidebar_sheet:
         painter.save()
-        painter.setClipPath(surface)
+        # The sidebar's rounded cutout still belongs to the window. Paint its
+        # ground too, including the same light-mode veil as the adjacent header;
+        # otherwise it exposes a dark rectangular patch of the raw wallpaper.
+        sidebar_ground = (theme.animation_enabled() and name == 'sidebar'
+                          and widget is getattr(window, 'navigation_sidebar', None))
+        ground = window_surface_path(widget, navigation_curve=False) if sidebar_ground else surface
+        painter.setClipPath(ground)
         painter.translate(-origin.x(), -origin.y())
-        window._paint_background_image(painter, soft=True)
+        # Keep the animation's fine lines intact after entry. Only ordinary
+        # wallpaper themes use the frosted quarter-resolution sample.
+        window._paint_background_image(
+            painter, soft=not getattr(window, "_wallpaper_effects_active", False))
+        painter.translate(origin.x(), origin.y())
+        if sidebar_ground and not theme.is_dark():
+            painter.fillPath(ground.subtracted(surface), QColor(*_EFFECTS_LIGHT_HEADER_VEIL))
         painter.restore()
         preferences = getattr(window, "_appearance_preferences", None) or getattr(window, "preferences", None)
         try:
@@ -458,12 +543,51 @@ def paint_panel_surface(widget, painter, name):
         # 阅读栏另有 `desktop_scrim` 按实际亮度补纱，薄一点不会牺牲可读性。
         base_alpha = (238 if name == "sidebar" else 190) if not theme.is_dark() else (
             246 if name == "sidebar" else 208)
+        if getattr(window, "_wallpaper_effects_active", False):
+            # Optional wallpaper layer only. The two saved themes retain their
+            # original paper density as soon as the effects switch is off.
+            base_alpha = (244 if name == "sidebar" else 100) if not theme.is_dark() else (
+                242 if name == "sidebar" else 0)
         fill = QColor(theme.token("sidebar_veil" if name == "sidebar" else "canvas_veil"))
-        fill.setAlpha(min(255, round(base_alpha * density)))
+        if getattr(window, "_wallpaper_effects_active", False) and theme.is_dark():
+            fill = QColor(12, 15, 29) if name == "sidebar" else QColor(3, 8, 24)
+        alpha = min(255, round(base_alpha * density))
+        if getattr(window, "_wallpaper_effects_active", False) and name == "sidebar":
+            # Navigation is a readable panel, not bare wallpaper. Keep code
+            # rain behind the labels faint even at a low saved glass setting.
+            alpha = max(base_alpha, alpha)
+        fill.setAlpha(alpha)
     # Fill the curve itself so the raster paint engine antialiases the edge;
     # filling a rectangle through a raster clip produces a stepped silhouette.
-    painter.fillPath(surface, fill)
-    if name == "sidebar":
+    if opaque_sidebar_sheet:
+        sidebar = getattr(window, 'navigation_sidebar', window)
+        offset = widget.mapTo(sidebar, QPoint())
+        gradient = QLinearGradient(0, -offset.y(), 0, sidebar.height() - offset.y())
+        # Reference navigation is a navy sheet, without code rain bleeding
+        # through its labels. Keep this independent of wallpaper exposure.
+        for stop, rgb in ((0., '#0d1425'), (.5, '#070f21'), (1., '#081025')):
+            color = QColor(rgb)
+            gradient.setColorAt(stop, color)
+        painter.fillPath(surface, gradient)
+        painter.save()
+        painter.setClipPath(surface)
+        pen = theme.border_pen('border')
+        pen.setColor(QColor('#253448'))
+        painter.setPen(pen)
+        inset = .5 / (widget.devicePixelRatioF() or 1.)
+        right = sidebar.width() - inset - offset.x()
+        top = inset - offset.y()
+        radius = 16.
+        edge = QPainterPath()
+        edge.moveTo(-offset.x(), top)
+        edge.lineTo(right - radius, top)
+        edge.quadTo(QPointF(right, top), QPointF(right, top + radius))
+        edge.lineTo(right, sidebar.height() - offset.y())
+        painter.drawPath(edge)
+        painter.restore()
+    else:
+        painter.fillPath(surface, fill)
+    if name == "sidebar" and divider:
         # 发丝分隔线取代原来的玻璃高光边界。半个**物理**像素内缩，线整格落在
         # 侧栏最后一列里；按逻辑半像素缩放在 150% 上会落进两列之间。
         painter.setPen(theme.border_pen())

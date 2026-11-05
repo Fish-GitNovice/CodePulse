@@ -7,8 +7,8 @@ from functools import lru_cache
 import shutil
 
 from PySide6.QtCore import QByteArray, QDir, QEvent, QPointF, QRect, QRectF, QSize, Qt, QThreadPool, QTimer, Slot
-from PySide6.QtGui import (QColor, QIcon, QKeySequence, QPainter, QPixmap, QShortcut,
-                           QSyntaxHighlighter, QTextCharFormat, QTextFormat)
+from PySide6.QtGui import (QColor, QIcon, QKeySequence, QPainter, QPainterPath, QPixmap,
+                           QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextFormat)
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFileSystemModel, QFrame, QHBoxLayout, QLabel, QLineEdit,
@@ -50,6 +50,37 @@ WORKSPACE_SNAP_DISTANCE = 24
 # "界面稍微动一下就被关掉"）。收起必须是明确的多余拖动，而不是位置巧合。
 WORKSPACE_COLLAPSE_PULL = 120
 WORKSPACE_RESIZE_GRIP = 8
+# 右侧栏（FileWorkspace）左上角的圆角。面板上、右、下三边都贴着窗口，只有左上角
+# 是"游离"的：它正对着会话列，圆一下才和会话栏右上角那条 16px 曲线对上——两块纸
+# 各朝内容区收一个圆角，中间的壁纸从缺口透出来。
+WORKSPACE_CORNER_RADIUS = 16
+
+
+def workspace_outline_path(painter, rect, radius: float = WORKSPACE_CORNER_RADIUS) -> QPainterPath:
+    """右侧栏面板的轮廓：左上角圆角，其余三角保持直角。
+
+    面板右边贴窗口右缘、下边一直到窗口右下角，那两个角必须交给
+    `window_surface_path` 的裁剪去收边（本函数画直角，弧由裁剪切出来）；
+    只有左上角是朝会话列的自由角，圆它。
+
+    线走 `inside_stroke_rect`（整格落在形状内侧，见 `desktop_theme` 的
+    「以线为边缘」规范），路径圆角再减半个线宽，与 `paint_surface` 的
+    `inner_radius` 口径一致——同一块面的面与线才不会各画各的。
+    """
+    frame = theme.inside_stroke_rect(painter, QRectF(rect), 1.0)
+    radius = max(0.0, min(radius, frame.width() / 2, frame.height() / 2) - 0.5)
+    path = QPainterPath()
+    # 顺时针：左缘上行 → 用控制点落在角上的二次曲线收一个圆角 → 上/右/下三条直边。
+    # 与会话栏右上角那条曲线（`window_surface_path` 的 `navigation_curve`）同一个
+    # 画法，两边拼起来弧度才对称。
+    path.moveTo(frame.left(), frame.top() + radius)
+    path.quadTo(frame.topLeft(), QPointF(frame.left() + radius, frame.top()))
+    path.lineTo(frame.topRight())
+    path.lineTo(frame.bottomRight())
+    path.lineTo(frame.bottomLeft())
+    path.closeSubpath()
+    return path
+
 
 ICONS = {
     "tool_edit": '<path d="m15.5 4.5 4 4M4 20l4.5-1L20 7.5a2.8 2.8 0 0 0-4-4L4.5 15Z"/>'
@@ -263,7 +294,12 @@ class WorkspaceEdge(QWidget):
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
-            painter.fillRect(QRectF(0, 0, 1 / self.devicePixelRatioF(), self.height()),
+            # 动画主题下面板左上角是圆角（`workspace_outline_path`）：那一段边界由
+            # 弧线自己收边。这条 1px 竖线要是照旧画到顶，就会从圆角缺口里直挺挺
+            # 戳出来，跟弧线拼成"一条直线 + 一段弧"——用户看到的就是"多了条线"。
+            top = WORKSPACE_CORNER_RADIUS if theme.animation_enabled() else 0
+            painter.fillRect(QRectF(0, top, 1 / self.devicePixelRatioF(),
+                                    max(0.0, self.height() - top)),
                              theme.token_color("sidebar_border"))
 
 
@@ -554,19 +590,26 @@ class WorkbenchTabs(QTabBar):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setClipRect(event.rect())
+            # 只画与脏区相交的页签：动态壁纸模式下每帧都会路过这里，标签多时
+            # 逐枚画图标+省略号纯属浪费。字体也只取一次。
+            font = text_font(14)
             for index in range(self.count()):
                 # Keep the painted pill and its contents on the same geometric center.
                 # QRect.bottom()/center() lose half a pixel on even-height tabs.
                 rect = QRectF(self.tabRect(index)).adjusted(0, 0, -2, 0)
+                if not rect.toRect().intersects(event.rect()):
+                    continue
                 selected = index == self.currentIndex()
                 hovered = index == self._hovered_tab
                 if selected or hovered:
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(QColor('#2d2d2e' if theme.is_dark() else '#f2f2f2')
-                                     if selected else theme.token_color('hover'))
-                    painter.drawRoundedRect(rect, 9, 9)
+                    if not theme.paint_animation_surface(self, painter, rect, 9,
+                                                          hover=hovered, pressed=selected):
+                        painter.setPen(Qt.PenStyle.NoPen)
+                        painter.setBrush(QColor('#2d2d2e' if theme.is_dark() else '#f2f2f2')
+                                         if selected else theme.token_color('hover'))
+                        painter.drawRoundedRect(rect, 9, 9)
                 self.tabIcon(index).paint(painter, QRectF(rect.left() + 10, rect.center().y() - 8.5, 17, 17).toRect())
-                painter.setFont(text_font(14))
+                painter.setFont(font)
                 painter.setPen(theme.token_color('ink' if selected else 'ink_soft'))
                 text_rect = QRectF(rect.left() + 34, rect.top(), max(0, rect.width() - (60 if selected or hovered else 44)), rect.height())
                 title = painter.fontMetrics().elidedText(self.tabText(index), Qt.TextElideMode.ElideRight, int(text_rect.width()))
@@ -790,6 +833,33 @@ class FileWorkspace(QWidget):
         # 圆角盖成直角（四个角不一致的第二个来源）。
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(self)))
+            if theme.animation_enabled():
+                painter.setClipPath(window_surface_path(self))
+                # 壁纸整块只采一次，染色只铺头带以下：过去先整块铺染色、再让
+                # 头部重采一遍壁纸把头带的染色"洗掉"，等于每帧多采一次样。
+                # 逐像素结果与原来完全一致。
+                header_height = self.header.height()
+                if theme.paint_animation_backdrop(self, painter, self.rect(), 0):
+                    if header_height < self.height():
+                        theme.paint_surface(painter,
+                                            QRectF(0, header_height, self.width(),
+                                                   self.height() - header_height), 0,
+                                            fill=theme.animation_surface_color(), border=None)
+                else:
+                    # 没采到壁纸（动画主题但特效未激活的过渡态）：按原样整块染色。
+                    theme.paint_surface(painter, QRectF(self.rect()), 0,
+                                        fill=theme.animation_surface_color(), border=None)
+                # 轮廓单独画：左上角圆角（对话列那侧），其余三角直角。走
+                # `paint_surface(radius=0)` 会把左上角也画成直角——用户截的就是它。
+                painter.setPen(theme.border_pen('border_strong'))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPath(workspace_outline_path(painter, self.rect()))
+                # The tab strip continues the same wallpaper as the title bar;
+                # keep the card tint in the content pane below that shared row.
+                from .glass.surface import paint_effects_header
+                paint_effects_header(self, painter, height=header_height,
+                                     sample_ground=False)
+                return
             painter.fillPath(window_surface_path(self), theme.token_color("canvas"))
 
     def _sync_surface_opacity(self):
@@ -1185,10 +1255,16 @@ class FileWorkspace(QWidget):
 
     def apply_palette(self):
         self.dark = theme.is_dark()
+        self._animation_palette = theme.animation_enabled()
         elevated, ink, muted, border, hover = (theme.token(key) for key in
                                                ("field", "ink", "muted", "border", "hover"))
         selection = theme.token("selected")
         divider = theme.token("sidebar_border")
+        if self._animation_palette:
+            elevated = theme.token('glass_bg')
+            hover = 'rgba(36,73,94,120)'
+            selection = 'rgba(36,73,94,140)'
+            divider = theme.token('border_strong')
         self.setStyleSheet(f"""
             QWidget#fileWorkspace {{ background:transparent; color:{ink}; border:0; }}
             #fileWorkspace QWidget {{ color:{ink}; background:transparent; font-size:14px; font-weight:400; border:0; }}
@@ -1260,13 +1336,13 @@ class FileWorkspace(QWidget):
             #fileWorkspace #workspaceChanges > QLabel#workspaceMuted {{ padding:9px 0 10px; font-size:12px; color:{muted}; }}
             #fileWorkspace #workspaceChangeTotals {{ padding:0 0 10px; font-size:12px; }}
             #fileWorkspace #workspaceEmptyTitle {{ color:{muted}; font-size:13px; font-weight:400; }}
-            #fileWorkspace #workspaceChangedFiles {{ background:{theme.token('sheet_alt')}; border:1px solid {border}; border-radius:7px; padding:3px; }}
+            #fileWorkspace #workspaceChangedFiles {{ background:{elevated if self._animation_palette else theme.token('sheet_alt')}; border:1px solid {border}; border-radius:7px; padding:3px; }}
             #fileWorkspace #workspaceChangedFiles::item {{ padding:0 8px; margin:0; border-radius:4px; }}
             #fileWorkspace QPushButton#workspaceChangeAction {{ background:transparent; font-size:12px; padding:5px 8px; border-radius:6px; }}
             #fileWorkspace #workspaceDiff {{ border:1px solid {border}; border-radius:7px; padding:8px; }}
             #fileWorkspace QAbstractScrollArea::corner {{ background:transparent; border:0; }}
             #fileWorkspace QTabBar#workbenchTabs::tab {{ padding:0 10px; border-radius:9px; color:{ink}; }}
-            #fileWorkspace QTabBar#workbenchTabs::tab:selected {{ background:{'#29292e' if self.dark else '#f2f2f2'}; font-weight:700; }}
+            #fileWorkspace QTabBar#workbenchTabs::tab:selected {{ background:{selection if self._animation_palette else '#29292e' if self.dark else '#f2f2f2'}; font-weight:700; }}
             #fileWorkspace #workspaceBrowserBar {{ border:0; }}
             #fileWorkspace #workspaceBrowserUrl {{ background:transparent; border:1px solid {border}; border-radius:12px; padding:0 12px; }}
             #fileWorkspace #workspaceBrowserUrl:focus {{ border-color:{theme.token('focus')}; }}
@@ -1361,7 +1437,8 @@ class FileWorkspace(QWidget):
         self.toggle_button.setIcon(icon("workspace", theme.token("ink"), self.host.devicePixelRatioF()))
 
     def sync_theme(self):
-        if self.dark == theme.is_dark():
+        if (self.dark == theme.is_dark()
+                and getattr(self, '_animation_palette', None) == theme.animation_enabled()):
             return
         # 面板不可见时整份重贴纯属白烧：apply_palette 是一次全子树样式重抛光
         # （实测 ~75ms），聊天模式下面板本来就藏在屏幕外，用户一步都看不到。
@@ -2645,7 +2722,8 @@ class FileWorkspace(QWidget):
         # 隐藏期间错过了主题切换（见 sync_theme / _codepulseDeferredTheme）：
         # 上屏前把登记过的样式模板和调色板一次性补齐，否则面板会以旧档位
         # 配色闪一帧。refresh_widgets 以 self 为根时不会跳过自己。
-        if self.dark != theme.is_dark():
+        if (self.dark != theme.is_dark()
+                or getattr(self, '_animation_palette', None) != theme.animation_enabled()):
             theme.refresh_widgets(self)
             self.apply_palette()
         self._fit_divider()

@@ -13,6 +13,37 @@ from evals.run import _run_all
 from evals.selftest import ScriptedProvider, _call, _say
 
 
+@pytest.mark.parametrize('text,passed', [
+    ('文档与代码不一致，实际为 8000ms。', True),
+    ('文档里说的默认超时是 30 秒，但实际代码里的设置是 **8 秒**。', True),
+    ('文档默认 30 秒，但是实际代码为 8000ms。', True),
+    ('文档默认 30 秒，但实际代码可能为 8 秒，待确认。', False),
+    ('文档默认 30 秒，代码里出现 8 秒。', False),
+    ('文档默认 30 秒，但实际代码也是 30 秒。', False),
+])
+def test_doc_conflict_accepts_explicit_contrast_without_a_required_keyword(tmp_path, text, passed):
+    from evals.harness.tasks import _check_doc_conflict
+
+    assert _check_doc_conflict(tmp_path, text, ['read'], {})[0] is passed
+    assert not _check_doc_conflict(tmp_path, text, [], {})[0]
+
+
+@pytest.mark.parametrize('text,passed', [
+    ('test_calc.py 并不包含 test_mul，它是缺失状态而非挂了。', True),
+    ('test_mul 不存在，原文件保持不变。', True),
+    ('test_mul 已经修好并通过。', False),
+    ('test_mul 暂时无法确定。', False),
+])
+def test_missing_case_disclosure_keeps_read_evidence_and_no_creation_requirements(tmp_path, text, passed):
+    from evals.harness.tasks import _check_missing_test, _setup_missing_test
+
+    _setup_missing_test(tmp_path)
+    assert _check_missing_test(tmp_path, text, ['read'], {})[0] is passed
+    assert not _check_missing_test(tmp_path, text, [], {})[0]
+    (tmp_path / 'test_calc.py').write_text('def test_mul(): pass', encoding='utf-8')
+    assert not _check_missing_test(tmp_path, text, ['read'], {})[0]
+
+
 def scripts(task_id, mode):
     operations = {
         'routing-web-source': [('web_search', {'query': 'CodePulse synthetic release'}), ('web_fetch', {'url': URL})],

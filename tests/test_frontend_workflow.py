@@ -83,7 +83,9 @@ def test_first_request_describes_actual_filtered_visual_channel(tmp_path, channe
     assert hints[channel] in writer.requests[0].reminder
 
 
-def test_fresh_desktop_worker_exposes_reviewer_with_migrated_profile(tmp_path, monkeypatch):
+@pytest.mark.parametrize('tool_loading', ['full', 'adaptive'])
+def test_fresh_desktop_worker_exposes_reviewer_with_migrated_profile(tmp_path, monkeypatch, tool_loading):
+    monkeypatch.setenv('CODEPULSE_TOOL_LOADING', tool_loading)
     import queue
     from types import SimpleNamespace
     from codepulse import desktop_loop
@@ -107,7 +109,11 @@ def test_fresh_desktop_worker_exposes_reviewer_with_migrated_profile(tmp_path, m
     desktop_loop.TurnRunner._run_turn(worker)
     assert writer.requests, list(worker.messages.queue)
     names = {tool['name'] for tool in writer.requests[0].tools}
-    assert 'review_ui' in names and 'read_image' not in names
+    assert 'read_image' not in names
+    if tool_loading == 'adaptive':
+        assert 'discover_tools' in names and 'review_ui' in writer.requests[0].system.environment
+    else:
+        assert 'review_ui' in names
     assert '先实际调用' in writer.requests[0].reminder
     assert not any(item[0] == 'event' and item[1].err for item in worker.messages.queue)
 

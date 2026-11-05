@@ -10,13 +10,58 @@ import hashlib
 import json
 import re
 
-from ..llm import Message, ToolResultBlock
+from ..llm import Message, ToolResultBlock, ToolUseBlock
 from .const import MESSAGE_RESULT_CHARS, PREVIEW_HEAD_CHARS, PREVIEW_TAIL_CHARS, PREVIEW_LINE_LIMIT, SINGLE_RESULT_CHARS
 from .state import SessionRuntime
 
 
 REPEAT_MIN_CHARS = 8_192
 REPEAT_READ_TOOLS = frozenset({'read', 'search', 'find', 'web_fetch', 'browser_snapshot'})
+# 归档回读的护栏：读的是 tool-results/ 里已经落盘的那份，再归档一次就是"归档的归档"，
+# 每轮都把上一份的预览再放大一次——长链任务里这条循环会自己把自己喂到窗口上限。
+# 所以回读内容不再写新归档，只按固定窗口内联，并在重复到阈值后只回指针。
+ARCHIVE_REREAD_CHARS = 8_000
+ARCHIVE_REREAD_LIMIT = 3
+ARCHIVE_READ_TOOLS = frozenset({'read', 'search'})
+# 历史里的 write 正文：超过这个长度的写入成功后只留路径和长度，最近两次保持原样。
+WRITE_ELIDE_MIN_CHARS = 1_200
+WRITE_ELIDE_KEEP_RECENT = 2
+
+
+def _archive_target(call, root: Path) -> Path | None:
+    """这段结果读的是不是会话自己的归档文件。"""
+    if call is None or call.name not in ARCHIVE_READ_TOOLS:
+        return None
+    raw = (call.input or {}).get('path')
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            candidate = Path(root) / candidate
+        candidate = candidate.resolve()
+        candidate.relative_to(Path(root).resolve())
+    except (OSError, ValueError):
+        return None
+    return candidate
+
+
+def _archive_excerpt(content: str, path: Path, attempt: int) -> str:
+    if attempt >= ARCHIVE_REREAD_LIMIT:
+        return (
+            f"<persisted-output>\n这是对归档文件 {path} 的第 {attempt} 次读取，已停止回传正文。\n"
+            "同一份归档反复整段读取不会得到新信息：请按需要的行号用 read 的 offset/limit 定向读取，"
+            "或直接从片段里引用已确认的那几行。\n</persisted-output>"
+        )
+    window = content[:ARCHIVE_REREAD_CHARS].rstrip()
+    suffix = '' if len(content) <= ARCHIVE_REREAD_CHARS else (
+        f"\n[…本次只回传前 {ARCHIVE_REREAD_CHARS} 字符；共 {len(content):,} 字符。"
+        f"剩余部分用 read 的 offset/limit 按行定向读取，不要整段重读。]")
+    return (
+        f"<persisted-output>\n本次读取的是会话归档 {path} 的片段（第 {attempt} 次），"
+        "不再生成新的归档副本。\n"
+        f"{window}{suffix}\n</persisted-output>"
+    )
 
 
 def _result_digest(name: str, arguments: str, content: str) -> bytes:
@@ -136,6 +181,14 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime) -> tuple[
     result = list(messages)
     ledger = runtime.replacements
     spilled = 0
+    try:
+        archive_root: Path | None = runtime.tool_results_dir
+    except OSError:
+        # 落盘目录建不起来（只读盘、被占位文件挡住）时不影响主流程：
+        # 回读识别退化成普通落盘，_spill 自己会放弃并保留原文。
+        archive_root = None
+    by_id = {call.tool_use_id: call for message in messages for call in message.tool_uses}
+    archive_reads: Counter[str] = Counter()
     with ledger.lock:
         for message_index, message in enumerate(messages):
             if not message.tool_results:
@@ -158,7 +211,13 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime) -> tuple[
                 if size <= SINGLE_RESULT_CHARS and total <= MESSAGE_RESULT_CHARS:
                     ledger.seen_ids.add(block.tool_use_id)
                     continue
-                replacement = _spill(block.content, block.tool_use_id, runtime)
+                archive = _archive_target(by_id.get(block.tool_use_id), archive_root) if archive_root else None
+                if archive is not None and size > ARCHIVE_REREAD_CHARS:
+                    # 回读归档：内联截断，不再落新归档（否则每轮都会产生新文件和新预览）。
+                    archive_reads[str(archive)] += 1
+                    replacement = _archive_excerpt(block.content, archive, archive_reads[str(archive)])
+                else:
+                    replacement = _spill(block.content, block.tool_use_id, runtime)
                 if replacement is None:
                     continue
                 blocks[block_index] = replace(block, content=replacement)
@@ -168,4 +227,70 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime) -> tuple[
                 spilled += 1
             if any(old is not new for old, new in zip(message.tool_results, blocks)):
                 result[message_index] = replace(message, tool_results=blocks)
+        result = _elide_write_payloads(result)
     return result, spilled
+
+
+def _write_placeholder(call, size: int) -> str:
+    path = call.input.get('path') or call.input.get('file_path') or ''
+    return (f'[已写入 {size:,} 字符到 {path or "目标文件"}；正文已落盘，'
+            '这里不再重发。需要核对原文时用 read/offset 读取该文件。]')
+
+
+def _elide_write_payloads(messages: list[Message]) -> list[Message]:
+    """把历史里已经成功的 write 参数正文换成占位符。
+
+    ``write`` 的 tool_use 参数里带着整份文件内容，成功落盘后这段内容会在之后
+    每一次请求里被重发一次——长链任务里它是历史膨胀的主要来源（改一次文件就
+    多几千 token，而且永不消失）。文件在磁盘上，需要时 read 就有，所以这里只
+    保留路径和长度。最近 WRITE_ELIDE_KEEP_RECENT 次写入保持原样：模型往往还要
+    拿刚写的版本做增量修改。
+    """
+    results = {block.tool_use_id: block for message in messages for block in message.tool_results}
+    targets: list[tuple[int, int, int]] = []
+    for message_index, message in enumerate(messages):
+        for call_index, call in enumerate(message.tool_uses):
+            if call.name != 'write':
+                continue
+            result = results.get(call.tool_use_id)
+            if result is None or result.is_error:
+                continue
+            content = call.input.get('content')
+            if not isinstance(content, str) or len(content) <= WRITE_ELIDE_MIN_CHARS:
+                continue
+            targets.append((message_index, call_index, len(content)))
+    if len(targets) <= WRITE_ELIDE_KEEP_RECENT:
+        return messages
+    keep = set(range(len(targets) - WRITE_ELIDE_KEEP_RECENT, len(targets)))
+    edits: dict[int, dict[int, str]] = {}
+    for position, (message_index, call_index, size) in enumerate(targets):
+        if position in keep:
+            continue
+        edits.setdefault(message_index, {})[call_index] = _write_placeholder(
+            messages[message_index].tool_uses[call_index], size)
+    if not edits:
+        return messages
+    result = list(messages)
+    for message_index, replacements in edits.items():
+        message = messages[message_index]
+        calls = [_with_elided_input(call, replacements[call_index]) if call_index in replacements else call
+                 for call_index, call in enumerate(message.tool_uses)]
+        items = [_with_elided_item(item, message.tool_uses, replacements) for item in message.response_items]
+        result[message_index] = replace(message, tool_uses=calls, response_items=items)
+    return result
+
+
+def _with_elided_input(call, placeholder: str) -> ToolUseBlock:
+    # raw_arguments 优先于 input 被序列化；不清空它，占位符根本不会生效。
+    return replace(call, input={**call.input, 'content': placeholder}, raw_arguments=None)
+
+
+def _with_elided_item(item, calls, replacements: dict[int, str]) -> dict:
+    """OpenAI Responses 协议直接回放 response_items，参数也要同步替换。"""
+    if not isinstance(item, dict) or item.get('type') != 'function_call':
+        return item
+    for call_index, call in enumerate(calls):
+        if call_index in replacements and item.get('call_id') == call.tool_use_id:
+            return {**item, 'arguments': json.dumps(
+                {**call.input, 'content': replacements[call_index]}, ensure_ascii=False)}
+    return item

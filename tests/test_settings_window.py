@@ -9,6 +9,7 @@ import pytest
 
 from codepulse.desktop_preferences_ui import CATEGORY_DEFS, category_row
 from codepulse.desktop_panels import SettingsPage
+from codepulse.desktop_settings_widgets import SettingRow
 from codepulse.glass.dialog import visible_dialog_area
 from test_desktop_model_settings import qapp, window  # noqa: F401
 
@@ -22,6 +23,29 @@ def open_settings(window):
     window._open_settings_now()
     QApplication.processEvents()
     return window._settings_dialog
+
+
+def pin_visible_area(monkeypatch, window, size=None):
+    """把"可视区域"钉成主窗矩形（或一块更小的矩形），摆脱离屏环境那块
+    固定 800x800 的假屏幕。
+
+    真机上可视区域是「屏幕可用区域 ∩ 主窗矩形」，离屏平台下主窗永远被那块
+    800x800 兜住；主窗自己又有 940x640 的硬下限，所以"小窗"只能靠钉区域
+    来模拟——这和把主窗拖到小屏幕上、或拖得只露一部分是同一回事。
+    """
+    from PySide6.QtCore import QRect, QSize
+    from codepulse import desktop_settings_window
+    from codepulse.glass import dialog as glass_dialog
+
+    rect = window.frameGeometry() if size is None else QRect(window.pos(), QSize(*size))
+    area = lambda _dialog: rect
+    monkeypatch.setattr(glass_dialog, "visible_dialog_area", area)
+    monkeypatch.setattr(desktop_settings_window, "visible_dialog_area", area)
+    return rect
+
+
+def current_page(page):
+    return page.findChild(QStackedWidget, "settingsContents").currentWidget()
 
 
 def drag(bar, delta):
@@ -219,3 +243,126 @@ def test_opening_settings_preserves_the_underlying_automation_page(window, monke
     assert window._automation_active and window.main_stack.currentWidget() is before
     page.reject()
     assert window._automation_active and window.main_stack.currentWidget() is before
+
+
+@pytest.mark.parametrize('size', [(940, 640), (700, 560), (560, 520)])
+def test_settings_panel_never_grows_past_the_visible_area(window, monkeypatch, size):
+    """小窗口里设置面板必须整体落在可视区域内，而不是被切掉底边/右边。
+
+    面板是无边框顶层窗，不受窗口管理器的边界约束：只要 `minimumSize` 比可用
+    区域大，Qt 就会无视 resize 把窗口顶出去，用户看到的是滚动条、关闭按钮和
+    内容一起跑到屏幕外。
+    """
+    area = pin_visible_area(monkeypatch, window, size)
+    page = open_settings(window)
+    assert area.contains(page.frameGeometry()), (area.getRect(), page.frameGeometry().getRect())
+    close = page.findChild(QPushButton, 'settingsClose')
+    assert close.isVisible() and page.rect().contains(close.geometry().center())
+
+
+@pytest.mark.parametrize('size', [(560, 520), (472, 560)])
+def test_settings_content_scrolls_inside_the_panel_instead_of_running_past_it(window, monkeypatch, size):
+    """内容比面板高时靠内部滚动，滚到底每一条都能看到。"""
+    pin_visible_area(monkeypatch, window, size)
+    page = open_settings(window)
+    scroll = current_page(page)
+    bar = scroll.verticalScrollBar()
+    assert bar.maximum() > 0, '通用设置页在小窗里应当可以内部滚动'
+    rows = [row for row in scroll.content.findChildren(SettingRow) if row.isVisible()]
+    assert rows
+    last = rows[-1]
+    bar.setValue(bar.maximum())
+    QApplication.processEvents()
+    bottom = last.mapTo(scroll.viewport(), QPoint(last.width() // 2, last.height() - 1))
+    assert scroll.viewport().rect().contains(bottom), '滚到底后最后一条设置仍被切在视口外'
+
+
+def test_scroll_edge_fade_appears_only_while_more_content_is_below(window, monkeypatch):
+    """底部渐隐是"下面还有内容"的提示：滚到底就该消失。"""
+    pin_visible_area(monkeypatch, window, (940, 640))
+    page = open_settings(window)
+    scroll = current_page(page)
+    bar = scroll.verticalScrollBar()
+    assert bar.maximum() > 0
+    assert scroll._edge_fade.isVisible()
+    assert scroll._edge_fade.geometry().bottom() == scroll.viewport().rect().bottom()
+    bar.setValue(bar.maximum())
+    QApplication.processEvents()
+    assert not scroll._edge_fade.isVisible()
+
+
+@pytest.mark.parametrize('size', [(700, 560), (620, 540)])
+def test_narrow_panel_moves_the_category_strip_to_the_top(window, monkeypatch, size):
+    """窄面板把 204px 的左侧分类条折成顶部横排，内容列才不至于被挤成一条缝。"""
+    from PySide6.QtWidgets import QListView
+    from codepulse.desktop_typography import ui_px
+
+    pin_visible_area(monkeypatch, window, size)
+    page = open_settings(window)
+    nav = page.findChild(QListWidget, 'settingsCategories')
+    strip = nav.parentWidget()
+    search = page.findChild(QLineEdit, 'settingsSearch')
+    assert strip.property('settingsNavCompact') is True
+    assert strip.width() > strip.height()
+    assert nav.flow() == QListView.Flow.LeftToRight
+    assert nav.textElideMode() == Qt.TextElideMode.ElideNone
+    # 每个分类标签都要点得到：一行排不下时会出横向滚动条，而不是把标签切掉。
+    total = sum(nav.item(i).sizeHint().width() for i in range(nav.count()))
+    available = nav.viewport().width() + nav.horizontalScrollBar().maximum()
+    assert total <= available + 2 * ui_px(10), (total, available)
+    if search.isVisible():
+        assert strip.width() - search.width() >= total
+
+
+def test_widening_the_panel_restores_the_sidebar_navigation(window, monkeypatch):
+    """放大回来必须还原左侧竖排：形态是响应式的，不是一次性降级。"""
+    from PySide6.QtWidgets import QListView
+    from codepulse.desktop_preferences_ui import NAV_COMPACT_WIDTH
+
+    pin_visible_area(monkeypatch, window, (620, 540))
+    page = open_settings(window)
+    nav = page.findChild(QListWidget, 'settingsCategories')
+    assert nav.parentWidget().property('settingsNavCompact') is True
+
+    # 换成一块大区域重新摆一次（真机上就是窗口被放大 / 拖到更大的屏幕）。
+    pin_visible_area(monkeypatch, window, (1200, 900))
+    page._fit_to_host()
+    page.apply_responsive_nav()
+    assert page.width() > NAV_COMPACT_WIDTH
+    QApplication.processEvents()
+    assert nav.parentWidget().property('settingsNavCompact') is False
+    assert nav.flow() == QListView.Flow.TopToBottom
+    assert nav.parentWidget().width() == 204
+    search = page.findChild(QLineEdit, 'settingsSearch')
+    assert search.isVisible()
+    # 搜索框跟着回到竖排口径：铺满分类条（204 减去左右各 16 的内边距），
+    # 而不是留着横排时的那条窄宽度。
+    assert search.width() == nav.parentWidget().width() - 32
+
+
+def test_hiding_the_compact_search_never_strands_an_active_filter(window, monkeypatch):
+    """窄面板可以把搜索框让给分类标签，但不能把"正在用"的那个也藏了。"""
+    pin_visible_area(monkeypatch, window, (460, 520))
+    page = open_settings(window)
+    search = page.findChild(QLineEdit, 'settingsSearch')
+    assert not search.isVisible()
+    search.setText('字体')
+    page.apply_responsive_nav()
+    assert search.isVisible(), '带着关键字的搜索框被藏掉，过滤结果就没法清空了'
+    search.clear()
+    page.apply_responsive_nav()
+    assert not search.isVisible()
+
+
+def test_hiding_the_compact_search_never_strands_an_active_filter(window, monkeypatch):
+    """窄面板可以把搜索框让给分类标签，但不能把"正在用"的那个也藏了。"""
+    pin_visible_area(monkeypatch, window, (460, 520))
+    page = open_settings(window)
+    search = page.findChild(QLineEdit, 'settingsSearch')
+    assert not search.isVisible()
+    search.setText('字体')
+    page.apply_responsive_nav()
+    assert search.isVisible(), '带着关键字的搜索框被藏掉，过滤结果就没法清空了'
+    search.clear()
+    page.apply_responsive_nav()
+    assert not search.isVisible()

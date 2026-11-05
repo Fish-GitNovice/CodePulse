@@ -229,13 +229,17 @@ class PermissionEngine:
         for key in required:
             if not isinstance(args.get(key), str) or (key not in {"content", "new_string"} and not args[key].strip()):
                 return PermissionDecision("deny", f"参数 {key} 必须为有效字符串", "invalid_arguments")
-        optional = {"model"} if tool == "review_ui" else {"path", "glob"} if tool == "search" else {"path"} if tool == "find" else {"size", "duration_seconds", "preset", "audio", "steps"} if tool == "generate_video" else {"size", "preset", "steps"} if tool == "generate_image" else {"timeout", "shell", "env", "expected_exit_codes", "description", "run_in_background"} if tool == "run" else {"offset", "limit", "force", "count_rows"} if tool == "read" else {"index", "mode"} if tool == "read_document_image" else set()
+        optional = {"model"} if tool == "review_ui" else {"path", "glob"} if tool == "search" else {"path"} if tool == "find" else {"size", "duration_seconds", "preset", "audio", "steps"} if tool == "generate_video" else {"size", "preset", "steps"} if tool == "generate_image" else {"timeout", "shell", "env", "expected_exit_codes", "description", "run_in_background"} if tool == "run" else {"offset", "limit", "force", "count_rows", "stat", "column"} if tool == "read" else {"index", "mode"} if tool == "read_document_image" else set()
         if tool == 'run':
             try:
                 validate_run_options(args)
             except ValueError as exc:
                 return PermissionDecision('deny', str(exc), 'invalid_arguments')
         for key, item in args.items():
+            if tool == 'read' and key == 'stat':
+                if not isinstance(item, str) or item not in {'max', 'min'}:
+                    return PermissionDecision('deny', 'stat 必须为 max 或 min', 'invalid_arguments')
+                continue
             if (tool == 'read' and key in {'force', 'count_rows'}) or (tool == 'run' and key == 'run_in_background'):
                 if type(item) is not bool:
                     return PermissionDecision('deny', f'{key} 必须是布尔值', 'invalid_arguments')

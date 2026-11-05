@@ -1,6 +1,9 @@
 """sessions 模块单测：序列化往返（含签名）、倒序排列、标题提取、坏文件容错。"""
 
 import json
+import sys
+
+import pytest
 
 import codepulse.sessions as sessions_module
 from codepulse.conversation import Conversation
@@ -154,6 +157,26 @@ def test_delete_session(tmp_path):
     assert delete_session(str(tmp_path), "gone") is True
     assert list_sessions(str(tmp_path)) == []
     assert delete_session(str(tmp_path), "gone") is False
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="POSIX 允许删除仍被打开的文件")
+def test_delete_session_cannot_win_against_its_own_open_writer(tmp_path):
+    """会话档案被 Writer 常开时删不掉：重试只兜瞬时占用，句柄得由持有者先关。
+
+    这是「无法删除刚聊完的会话」的存储层事实。桌面端的修复是在删除前先
+    ``SessionController.close()`` 放掉 writer，不是在这里加大重试次数。
+    """
+    from codepulse.sessions import Writer, get_session_file_path
+
+    writer = Writer(tmp_path, "busy")
+    writer.mark_created()
+    archive = get_session_file_path(tmp_path, "busy")
+    with pytest.raises(PermissionError):
+        delete_session(str(tmp_path), "busy")
+    assert archive.exists()
+    writer.close()
+    assert delete_session(str(tmp_path), "busy") is True
+    assert not archive.parent.exists()
 
 
 def test_rename_persists_after_the_next_saved_reply_and_exports_both_formats(tmp_path):

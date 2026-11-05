@@ -165,7 +165,12 @@ def ensure_tip_style(tip: QWidget) -> bool:
     进来时样式已经等于模板，直接原路返回。
     """
     from .desktop_scaling import scaled_stylesheet
-    if tip.styleSheet() == scaled_stylesheet(TOOLTIP_STYLE):
+    sheet = TOOLTIP_STYLE
+    if theme.animation_enabled():
+        sheet = sheet.replace('#34373c', theme.token('glass_bg')).replace('#f5f6f7', theme.token('ink'))
+        sheet = sheet.replace('border: none;', f"border: 1px solid {theme.token('border_strong')};")
+    sheet = scaled_stylesheet(sheet)
+    if tip.styleSheet() == sheet:
         return False
     # 主题刷新或白色菜单祖先的样式都可能顺手改到这个气泡，所以模板由我们自己持有。
     tip.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -173,8 +178,18 @@ def ensure_tip_style(tip: QWidget) -> bool:
     # Give it the final size here, and exclude it from a second global scaling.
     tip.setProperty("codepulseAbsoluteTypography", True)
     tip.setFont(control_font(13))
-    theme.style_widget(tip, scaled_stylesheet(TOOLTIP_STYLE), light=True)
+    theme.style_widget(tip, sheet, light=True)
     return True
+
+
+def refresh_tooltip_theme():
+    """Qt reuses one detached tip; update it on either theme transition."""
+    app = QApplication.instance()
+    if app is None:
+        return
+    for tip in app.topLevelWidgets():
+        if tip.windowType() == Qt.WindowType.ToolTip:
+            ensure_tip_style(tip)
 
 
 def anchored_position(size: QSize, anchor: QRect, side: str, *,

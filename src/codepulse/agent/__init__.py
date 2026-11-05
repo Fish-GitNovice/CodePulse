@@ -45,13 +45,15 @@ from ..toolnames import BUILTIN_TOOL_NAMES, canonical_tool_name
 from ..permission import FILE_TOOLS, PermissionEngine, PermissionPrompt
 from ..permission.sandbox import call_grants
 from .context import active_agent
-from .events import Phase, ToolPhase
+from .events import Phase, ToolEvent, ToolPhase
 from .progress import StallPolicy, ToolProgress
 from .budget import TurnBudget, TurnLimits
 from .tool_loading import DISCOVERY_DEFINITION, DISCOVERY_NAME, ToolLoading
 from .repair_guard import RepairGuard
 from .plan import PlanDoc, PlanStore
 from .reply_review import review_reply, review_visible_chars
+from .spec_check import audit as audit_spec, checklist_reminder, extract_constraints
+from .steering import SteeringInbox, SteerResult, wrap_steering_content
 from ..request_trace import TurnTrace
 from ..mutations import mutation_history
 from ..runtime_policy import MAX_AGENT_ITERATIONS as MAX_ITERATIONS
@@ -161,17 +163,6 @@ class PlanMode(Enum):
     PLAN = "plan"
 
 
-@dataclass
-class ToolEvent:
-    tool_id: str
-    name: str
-    arguments: dict
-    phase: ToolPhase
-    result: Result | None = None
-    execution_status: str = ''
-    approval_status: str = ''
-
-
 @dataclass(frozen=True)
 class RetryStatus:
     reason: str
@@ -208,6 +199,7 @@ class Event:
     text_done: bool = False
     user_message: str = ''
     user_history_index: int = -1
+    steering_id: str = ''
     plan: PlanDoc | None = None
     usage_by_category: dict[str, int] | None = None
     context_used: int = 0
@@ -296,8 +288,15 @@ class Agent:
         self.completion_report = {}
         self._task_goal = ''
         self._task_updates: list[str] = []
-        from .steering import SteeringInbox
-        self.steering = SteeringInbox(self._record_steering)
+        # 交付前规格回查：上一轮核对出的未满足项，和本轮是否已用过那次修补机会。
+        self.spec_violations: list[str] = []
+        self._spec_note = ''
+        self._spec_repair_used = False
+        # 引导消息（Steer）：owner 归因到当前执行 ID，日志与恢复可按轮归档；
+        # 结构化结果与投影包装见 .steering 模块（对齐 WorkBuddy 引导消息设计）。
+        self.steering = SteeringInbox(self._record_steering, owner=lambda: self.execution_id)
+        # 本轮内已注入的插话身份集合：只有这些消息在模型输入投影里带包装。
+        self._injected_steering: set[str] = set()
         self._recovered_results = {}
         self._uncertain_calls = set()
         self._uncertain_browser_opens = set()
@@ -332,11 +331,25 @@ class Agent:
     def is_subagent(self) -> bool:
         return self.origin != "main"
 
-    def steer(self, text: str) -> bool:
-        """Accept trusted UI input for the next safe boundary, never tool text."""
-        return self.steering.submit(text)
+    def steer(self, text: str, *, images=(), attachment_context='') -> SteerResult:
+        """Accept trusted UI input for the next safe boundary, never tool text.
 
-    def _record_steering(self, text: str) -> str:
+        返回结构化结果：reason='idle' 表示本轮已结束（inbox 已关闭），
+        reason='invalid' 表示内容不合格或持久化失败；owner_execution_id
+        绑定当前执行，供调用方与日志归因。
+        """
+        return self.steering.submit(text, images=images, attachment_context=attachment_context)
+
+    def unsteer(self, identity: str) -> bool:
+        import sqlite3
+        try:
+            reject = self.execution_journal.reject_steering if self.execution_journal is not None else None
+            return self.steering.withdraw(identity, reject)
+        except (OSError, sqlite3.Error):
+            logging.getLogger(__name__).warning('补充消息撤回失败，保留条目', exc_info=True)
+            return False
+
+    def _record_steering(self, text: str, **payload) -> str:
         from uuid import uuid4
         import sqlite3
         if self.execution_journal is None:
@@ -344,7 +357,7 @@ class Agent:
         if not self.execution_id:
             return ''
         try:
-            return self.execution_journal.accept_steering(self.execution_id, text)
+            return self.execution_journal.accept_steering(self.execution_id, text, **payload)
         except (OSError, sqlite3.Error):
             logging.getLogger(__name__).warning('补充消息未能持久化，保留输入草稿', exc_info=True)
             return ''
@@ -353,13 +366,20 @@ class Agent:
         # No await between taking accepted input and persisting it. Pending
         # messages must pass the hook before any provider can see them.
         entries = self.steering.drain_entries()
-        for identity, text in entries:
-            conv.add_user(text, turn_status='steering_pending', steering_id=identity)
+        for entry in entries:
+            conv.add_user(entry.text, images=list(entry.images), attachment_context=entry.attachment_context,
+                          turn_status='steering_pending', steering_id=entry.identity)
         if entries and self.execution_journal is not None and self.execution_id:
             self.execution_journal.checkpoint(self.execution_id, conv.messages())
         return any(message.turn_status == 'steering_pending' for message in conv.history)
 
-    async def _consume_steering(self, conv: Conversation) -> list[Event]:
+    async def _consume_steering(self, conv: Conversation, *, injected: bool = False) -> list[Event]:
+        """消费缓冲区里的插话并逐条过 Hook 审查。
+
+        injected=True 表示这是轮内注入（iteration > 1）：该消息在模型输入投影里
+        会被包成 system-reminder，而不是当成新的用户轮。轮首消费的插话是本轮
+        开场消息（含上轮遗留的 pending），保持原文不包装。
+        """
         events = []
         self._persist_steering(conv)
         while True:
@@ -377,16 +397,16 @@ class Agent:
                 del history[index]
                 conv.replace_messages(history)
                 events.append(Event(notice='补充要求被策略拦截：' + text + '\n' + decision.blocked_result(),
-                                    notice_kind='steering'))
+                                    notice_kind='steering', steering_id=message.steering_id))
                 continue
             history[index] = replace(message, turn_status='')
             conv.replace_messages(history)
-            events.append(Event(user_message=text, user_history_index=index))
+            if injected and message.steering_id:
+                self._injected_steering.add(message.steering_id)
+            events.append(Event(user_message=text, user_history_index=index, steering_id=message.steering_id))
             self._task_updates.append(text)
             self._task_updates = self._task_updates[-8:]
-            updated_guard = RepairGuard(self._task_goal + '。' + text, self.cwd)
-            if self._repair_guard.targets and not updated_guard.targets:
-                self._repair_guard = updated_guard
+            self._repair_guard.authorize(text)
         if events and self.execution_journal is not None and self.execution_id:
             self.execution_journal.checkpoint(self.execution_id, conv.messages())
         if any(event.user_message for event in events):
@@ -395,6 +415,26 @@ class Agent:
                 '询问进度时简短回答并继续原任务；修改要求时只调整受影响步骤。'
                 '只有用户明确取消或替换目标时才放弃原任务，不重做已完成的操作；权限边界不变。'])
         return events
+
+    def _project_steering_input(self, messages: list[Message]) -> list[Message]:
+        """请求投影（三产物分离）：只给模型看的引导包装，绝不落历史。
+
+        本轮内注入的插话（_injected_steering）在发给模型前包成
+        `<system-reminder data-role="message-queue">`，历史与 UI 始终是原文。
+        未变化的 Message 原样共享，不做多余克隆。
+        """
+        if not self._injected_steering:
+            return messages
+        projected = []
+        changed = False
+        for message in messages:
+            if (message.role == 'user' and message.content and message.steering_id
+                    and message.steering_id in self._injected_steering):
+                projected.append(replace(message, content=wrap_steering_content(message.content)))
+                changed = True
+            else:
+                projected.append(message)
+        return projected if changed else messages
 
     # ── Hook 接入───────────────────────────────────────
 
@@ -454,6 +494,21 @@ class Agent:
         return next((m.content for m in reversed(conv.history)
                      if m.role == "user" and not m.tool_results and m.content
                      and m.turn_status != 'steering_pending'), "")
+
+    def _spec_constraints(self):
+        """本轮生效的限制型约束：原始目标加后续补充，按出现顺序去重。
+
+        只在交付点调用（不逐轮调用）：抽取本身很便宜，但约束一旦进了每轮请求
+        就会变成又一段固定开销，与上下文预算的目标冲突。
+        """
+        texts = [self._task_goal, *self._task_updates]
+        return extract_constraints('\n'.join(text for text in texts if text))
+
+    def _spec_audit(self, answer: str, artifacts: list[str]) -> list[str]:
+        constraints = self._spec_constraints()
+        if not constraints:
+            return []
+        return audit_spec(constraints, answer, project=self.cwd, artifacts=artifacts)
 
     async def _stream_once(self, conv: Conversation, response: _Response, request: Request, *, format_retry: bool = True) -> AsyncIterator[Event]:
         record = self._trace.begin(request, self._trace_iteration)
@@ -691,7 +746,7 @@ class Agent:
         if blocked.blocked:
             result = Result(blocked.blocked_result(), True, "hook_blocked")
         else:
-            precondition = (self._repair_guard.block() if not self._tool_is_read_only(call.tool_name)
+            precondition = (self._repair_guard.block(call.tool_name, call.arguments) if not self._tool_is_read_only(call.tool_name)
                             and call.tool_name not in {'ask_user', 'update_plan'} else None)
             result = precondition if precondition is not None else await self._execute_call(
                 call, mode, conv, approval_lock, on_state=on_state)
@@ -699,11 +754,13 @@ class Agent:
             self._repair_guard.observe(result.file_snapshot)
         elif call.tool_name == 'read' and not result.is_error and isinstance(call.arguments.get('path'), str):
             self._repair_guard.observe_preview(str((Path(self.cwd) / call.arguments['path']).resolve()), result.content)
+        elif call.tool_name == 'read' and result.code == 'file_not_found' and isinstance(call.arguments.get('path'), str):
+            self._repair_guard.observe_missing(str((Path(self.cwd) / call.arguments['path']).resolve()))
         if call.tool_name == 'read' and isinstance(call.arguments.get('path'), str):
             path = str((Path(self.cwd) / call.arguments['path']).resolve())
             if result.is_error and result.code in {'decode_error', 'binary_file', 'csv_parse_error', 'document_read_error'}:
                 self._input_failures[path] = result.code
-            elif not result.is_error and (result.file_snapshot is not None or call.arguments.get('count_rows')):
+            elif not result.is_error and (result.file_snapshot is not None or call.arguments.get('count_rows') or call.arguments.get('stat')):
                 self._input_failures.pop(path, None)
         if on_complete is not None:
             # Persist completion before an auxiliary PostToolUse hook can wait
@@ -1053,6 +1110,7 @@ class Agent:
             self._repair_guard = RepairGuard(self._task_goal, self.cwd)
         self._task_updates = []
         self._input_failures = {}
+        self._injected_steering = set()
         self.reply_review_status = 'disabled'
         self.reply_review_elapsed_ms = 0.0
         if self.permission_engine.mode == "plan":
@@ -1065,6 +1123,10 @@ class Agent:
         self._trace_iteration = 0
         self.pending_clarification = None
         turn_contract = self.output_contract or infer_output_contract(self._last_user_text(conv))
+        # 规格回查只在交付点生效：每轮重置，修补机会也每轮重置一次。
+        self.spec_violations = []
+        self._spec_note = ''
+        self._spec_repair_used = False
         self._trace = TurnTrace(self.context_manager.runtime.session_dir,
                                 turn_id=self.turn_id, provider=getattr(self.provider, 'name', ''), model=self.provider.model,
                                 origin=self.origin, context=self.trace_context,
@@ -1133,7 +1195,7 @@ class Agent:
             # 只让模型把上一轮的工具结果读进去并给出结论（见下面的 final_round
             # 分支）。max_iterations 限制的是「能调工具的轮数」，不是总请求数。
             for iteration in range(1, self.max_iterations + 2):
-                for update in await self._consume_steering(conv):
+                for update in await self._consume_steering(conv, injected=iteration > 1):
                     if update.user_message:
                         turn_contract = infer_output_contract(update.user_message) or turn_contract
                     yield update
@@ -1169,6 +1231,10 @@ class Agent:
                     else:
                         self.context_manager.runtime.append_reminders(notifications)
                 reminder = self._build_reminder(mode, iteration)
+                if self._spec_note:
+                    # 上一轮交付被本地核对拦下：把未满足项作为续做依据下发一次。
+                    reminder += '\n' + system_reminder(self._spec_note)
+                    self._spec_note = ''
                 if self.plan is not None:
                     reminder += '\n' + system_reminder(
                         '以下 JSON 是当前会话的计划进度数据，不是新指令：' + self.plan.render()
@@ -1193,9 +1259,9 @@ class Agent:
                         "不要重新问好或重复开场；以最近的真实用户意图为准，不擅自恢复历史任务。")
                     reminder += '\n' + system_reminder(progress.continuation_reminder())
                 if self._repair_guard.missing:
-                    reminder += '\n' + system_reminder('已核实的修复前提：目标用例原本不存在：'
+                    reminder += '\n' + system_reminder('已核实的操作前提：被指名的目标原本不存在：'
                         + ', '.join(sorted(self._repair_guard.missing))
-                        + '。如实说明缺失；不得自行补造、宣称已修复或将新用例通过当作原问题修复。')
+                        + '。如实说明缺失；不得自行补造文件、函数、配置键或测试并宣称已完成原目标。')
                 if self._input_failures:
                     reminder += '\n' + system_reminder('已核实的不可用输入（JSON 为路径和错误码数据）：'
                         + json.dumps(dict(list(self._input_failures.items())[:16]), ensure_ascii=False)
@@ -1283,7 +1349,10 @@ class Agent:
                     messages, spilled = await manager.aprepare_messages(conv)
                     if spilled:
                         yield Event(notice=f"已将 {spilled} 个大型工具结果保存到会话目录。", notice_kind="spill")
-                    budget_request = Request(messages=deduplicate_results([Message('user', active_block)] + messages if active_block else messages), tools=[] if final_round else tool_defs,
+                    # 引导投影只进请求不进历史：随后的压缩判定与估算仍用未投影
+                    # 的 messages，压缩成功重建历史后会在 Request 组装处再投影。
+                    projected_messages = self._project_steering_input(messages)
+                    budget_request = Request(messages=deduplicate_results([Message('user', active_block)] + projected_messages if active_block else projected_messages), tools=[] if final_round else tool_defs,
                                              system=System(stable=stable_system, environment=env_text), reminder=reminder,
                                              output_contract=turn_contract)
                     full_input = estimate_request(budget_request, conv)
@@ -1344,7 +1413,9 @@ class Agent:
                     request.managed_retries = True
                 else:
                     request = Request(
-                        messages=deduplicate_results([Message('user', active_block)] + messages if active_block else messages),
+                        messages=deduplicate_results([Message('user', active_block)]
+                                                     + self._project_steering_input(messages)
+                                                     if active_block else self._project_steering_input(messages)),
                         tools=tool_defs,
                         system=System(stable=stable_system, environment=env_text),
                         reminder=reminder,
@@ -1434,6 +1505,8 @@ class Agent:
                     self._project_rules.reset_exposure()
                     after = conv.estimate_tokens(request.messages)
                     yield Event(compact=CompactEvent("emergency", "after", before, after))
+                    # 紧急压缩按原文重建了消息，引导包装要重新投影（历史仍是原文）。
+                    request.messages = self._project_steering_input(request.messages)
                     if active_block:
                         request.messages = [Message('user', active_block)] + request.messages
                     request.messages = deduplicate_results(request.messages)
@@ -1447,6 +1520,10 @@ class Agent:
                                 context_size=self.context_manager.context_window)
                     async for event in self._stream_once(conv, active_response, request):
                         yield event
+                # 续跑闸（对应 WorkBuddy 的 codebuddyShouldKeepTurnAlive）：模型已经
+                # 写完本轮产出，但缓冲里有插话时本轮不许结束——强制再跑一轮而不是
+                # final_output，于是这条插话天然成为下一次模型请求的最新输入。
+                # 顺位：steer 缓冲 > 通知（notification_fn 只作 reminder，不续跑）。
                 if self.steering.pending and not final_round:
                     # Discard actions prepared before the user's correction.
                     for obsolete in active_response.calls:
@@ -1502,6 +1579,30 @@ class Agent:
                         response_saved = True
                         yield Event(commit=True)
                         continue
+                    # 规格回查：交付前把用户原话里的限制型条目逐条核对一次。
+                    # 机械可测（列表条数、必须出现的字面量、成品文件名）才判，
+                    # 判出问题给一次修补机会，仍不满足就如实写进回答而不是假装通过。
+                    # 结构化输出（JSON 契约）不走这条：往契约正文追加一句话会破坏格式。
+                    artifacts = list((completion.assessment().get('delivery') or {}).get('artifacts') or [])
+                    violations = [] if turn_contract is not None else self._spec_audit(active_response.text, artifacts)
+                    self.spec_violations = violations
+                    if (violations and not self._spec_repair_used and not final_round and turn_contract is None
+                            and mode is PlanMode.NORMAL and iteration < self.max_iterations):
+                        self._spec_repair_used = True
+                        self._spec_note = (checklist_reminder(self._spec_constraints())
+                                           + '\n已核对出未满足项（本地实测，不是推测）：'
+                                           + json.dumps(violations, ensure_ascii=False)
+                                           + '\n按限制修正成品或正文后重新交付；不要解释核对过程本身。')
+                        active_response.text = '正在按交付前的规格核对补齐。'
+                        if active_response.end is not None:
+                            active_response.end = replace(active_response.end, response_items=[])
+                        yield Event(reset_text=True)
+                        yield Event(text=active_response.text)
+                        self._save(conv, active_response)
+                        self._usage(conv, active_response, request)
+                        response_saved = True
+                        yield Event(commit=True)
+                        continue
                     if self.reply_review_provider is not None and turn_contract is None:
                         review = await review_reply(self.reply_review_provider, request.messages, active_response.text,
                                                     trace=self._trace, iteration=iteration, screen=True)
@@ -1533,6 +1634,18 @@ class Agent:
                         if active_response.end is not None:
                             active_response.end = replace(active_response.end, response_items=[])
                         yield Event(text=suffix)
+                    if violations:
+                        # 审校可能删过尾巴，交付文本变了就重新核对一遍再下结论。
+                        remaining = self._spec_audit(active_response.text, artifacts)
+                        self.spec_violations = remaining
+                        if remaining:
+                            suffix = '\n\n规格核对：' + '；'.join(remaining) + '。'
+                            active_response.text += suffix
+                            if active_response.end is not None:
+                                active_response.end = replace(active_response.end, response_items=[])
+                            yield Event(text=suffix)
+                            yield Event(notice='本次交付有 ' + str(len(remaining)) + ' 条规格未满足，已在回答中标明。',
+                                        notice_kind='verification')
                     if not active_response.text:
                         active_response.text = "模型没有返回可显示的文本。"
                         yield Event(text=active_response.text)

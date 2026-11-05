@@ -1,0 +1,189 @@
+"""Exercise real decoding across the initial seek and window visibility race."""
+import pytest
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QPixmap
+from PySide6.QtMultimedia import QMediaPlayer
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QWidget
+
+from codepulse.desktop_wallpaper_motion import LOOP_END_MS, LOOP_RESTART_MS, LOOP_START_MS, WallpaperMotion
+from codepulse.desktop_wallpaper_reveal import REVEAL_POSTER
+
+
+@pytest.fixture(scope="module")
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+def wait_until(predicate, timeout=6000):
+    for _ in range(timeout // 50):
+        if predicate():
+            return
+        QTest.qWait(50)
+    assert predicate()
+
+
+@pytest.mark.parametrize("load_hidden", [False, True])
+def test_video_advances_after_show_and_resumes_after_hide(app, load_hidden):
+    window = QWidget()
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window._wallpaper_effects_active = True
+    window.background_image_path = str(REVEAL_POSTER)
+    window._background_pixmap = QPixmap(str(REVEAL_POSTER))
+    motion = WallpaperMotion(window)
+    try:
+        if load_hidden:
+            wait_until(lambda: motion._player.position() >= LOOP_START_MS)
+        window.show()
+        wait_until(lambda: motion._player.position() > LOOP_START_MS + 400)
+        before = window._background_pixmap.cacheKey()
+        wait_until(lambda: window._background_pixmap.cacheKey() != before)
+        window.hide()
+        wait_until(lambda: motion._player.playbackState() == QMediaPlayer.PlaybackState.PausedState)
+        paused = motion._player.position()
+        QTest.qWait(200)
+        assert abs(motion._player.position() - paused) < 100
+        window.show()
+        wait_until(lambda: motion._player.position() > paused + 250)
+        window._wallpaper_effects_active = False
+        motion.sync_source()
+        assert not motion._active
+        assert motion._player.playbackState() == QMediaPlayer.PlaybackState.StoppedState
+    finally:
+        window.close()
+
+
+def test_calm_video_wraps_to_open_eyes_and_keeps_decoding(app):
+    window = QWidget()
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window._wallpaper_effects_active = True
+    window.background_image_path = str(REVEAL_POSTER)
+    motion = WallpaperMotion(window)
+    presented = []
+    motion.framePresented.connect(presented.append)
+    try:
+        window.show()
+        wait_until(lambda: bool(presented))
+        assert abs(motion._player.duration() - LOOP_END_MS) <= 2
+        assert motion._player.playbackRate() == 1.0
+        presented.clear()
+        motion._player.setPosition(LOOP_END_MS - 250)
+        wait_until(lambda: any(ms >= LOOP_END_MS - 300 for ms in presented))
+        wait_until(lambda: any(LOOP_RESTART_MS <= ms < LOOP_RESTART_MS + 500 for ms in presented))
+        assert all(ms >= LOOP_START_MS for ms in presented), "A loop must never replay the startup"
+        before = len(presented)
+        wait_until(lambda: len(presented) >= before + 3)
+        assert motion._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+    finally:
+        window.close()
+
+
+def test_windows_delivery_jitter_keeps_adjacent_frames_but_input_still_throttles(app, monkeypatch):
+    from types import SimpleNamespace
+
+    window = QWidget()
+    window._wallpaper_effects_active = True
+    window.background_image_path = str(REVEAL_POSTER)
+    motion = WallpaperMotion(window)
+    delivered = []
+    try:
+        monkeypatch.setattr(motion, "_visible", lambda: True)
+        monkeypatch.setattr(motion, "_dispatch", lambda frame: delivered.append(frame.startTime()))
+        # On Windows, consecutive 24fps frames can arrive only 31ms apart.
+        motion._frame_clock = SimpleNamespace(isValid=lambda: True, elapsed=lambda: 31,
+                                               start=lambda: None)
+        for position in (6500000, 6541666):
+            motion._frame(SimpleNamespace(isValid=lambda: True, startTime=lambda: position))
+        assert delivered == [6500000, 6541666]
+        motion._input_clock = SimpleNamespace(isValid=lambda: True, elapsed=lambda: 0)
+        motion._frame(SimpleNamespace(isValid=lambda: True, startTime=lambda: 6583333))
+        assert delivered == [6500000, 6541666]
+    finally:
+        window.close()
+
+
+def test_scroll_gate_covers_child_wheel_easing_drag_and_inflight_frames(app, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QScrollBar
+
+    window = QWidget()
+    window._wallpaper_effects_active = False  # No decoder needed for this gate.
+    motion = WallpaperMotion(window)
+    bar = QScrollBar(window)
+    easing = SimpleNamespace(isActive=lambda: False)
+    window.transcript = SimpleNamespace(verticalScrollBar=lambda: bar,
+                                        _wheel_scroll=SimpleNamespace(timer=easing))
+    try:
+        motion._active = True
+        assert not motion._scrolling()
+        motion.note_input(QEvent.Type.Wheel)
+        assert motion._scrolling()
+        assert motion._input_clock.isValid()
+        motion._wheel_clock.invalidate()
+        easing.isActive = lambda: True
+        assert motion._scrolling()
+        easing.isActive = lambda: False
+        bar.setSliderDown(True)
+        assert motion._scrolling()
+        motion._composing = True
+        motion._params = {'ratio': 1.}
+        publish = Mock()
+        monkeypatch.setattr(motion, '_dispatch', publish)
+        # An in-flight frame must not repaint the whole window mid-drag.
+        motion._composed(QImage(), QImage(), QImage(), motion._serial)
+        assert not motion._composing
+        assert not hasattr(window, '_background_pixmap')
+        publish.assert_not_called()
+        bar.setSliderDown(False)
+        assert not motion._scrolling()
+        monkeypatch.setattr(motion, '_visible', lambda: True)
+        frame = SimpleNamespace(isValid=lambda: True, startTime=lambda: LOOP_START_MS * 1000)
+        motion._frame(frame)
+        publish.assert_called_once_with(frame)
+    finally:
+        window.close()
+
+
+def test_frame_conversion_runs_in_worker_and_publication_returns_to_gui(app):
+    from threading import Event
+    from PySide6.QtCore import QThread
+    from PySide6.QtGui import QImage
+
+    window = QWidget()
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.resize(96, 96)
+    motion = WallpaperMotion(window)
+    converted = []
+    delivered = []
+    finished = Event()
+
+    class Frame:
+        def startTime(self):
+            return LOOP_START_MS * 1000
+
+        def toImage(self):
+            converted.append(QThread.currentThread())
+            image = QImage(16, 16, QImage.Format.Format_RGB32)
+            image.fill(0)
+            return image
+
+    def presented(_position):
+        delivered.append(QThread.currentThread())
+        finished.set()
+
+    # Direct observation records the thread running the real publication
+    # callback, rather than introducing a queued test receiver of its own.
+    motion.framePresented.connect(presented, Qt.ConnectionType.DirectConnection)
+    try:
+        window.show()
+        motion._active = True
+        motion._dispatch(Frame())
+        wait_until(finished.is_set)
+        assert converted == [motion._thread]
+        assert converted[0] != app.thread()
+        assert delivered == [app.thread()]
+    finally:
+        window.close()

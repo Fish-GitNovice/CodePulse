@@ -1,0 +1,86 @@
+"""Composer-owned pending messages, separate from accepted conversation history."""
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QPainter
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy
+
+from . import desktop_theme as theme
+from .desktop_typography import control_font, ui_px
+
+
+@dataclass(eq=False)
+class PendingMessage:
+    text: str
+    files: dict = field(default_factory=dict)
+    images: dict = field(default_factory=dict)
+    kind: str = 'queued'
+    steering_id: str = ''
+
+
+class PendingMessageRow(QFrame):
+    def __init__(self, message, guide, remove, edit, parent):
+        super().__init__(parent)
+        self.message = message
+        self.setObjectName('pendingMessageRow')
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(ui_px(12), ui_px(6), ui_px(8), ui_px(6))
+        layout.setSpacing(ui_px(8))
+        marker = QLabel('↳')
+        marker.setFont(control_font(15))
+        theme.style_widget(marker, 'background:transparent; border:none; color:@muted;')
+        layout.addWidget(marker)
+        self.preview = QLabel()
+        self.preview.setTextFormat(Qt.TextFormat.PlainText)
+        self.preview.setFont(control_font(13))
+        self.preview.setMinimumWidth(0)
+        self.preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.preview.setToolTip(message.text)
+        theme.style_widget(self.preview, 'background:transparent; border:none; color:@ink;')
+        layout.addWidget(self.preview, 1)
+        self.guide_button = self._action('↪ 引导', lambda: guide(message))
+        self.guide_button.setToolTip('提交，作为当前任务的补充；不中断正在执行的工具')
+        self.remove_button = self._action('删除', lambda: remove(message))
+        self.edit_button = self._action('编辑消息', lambda: edit(message))
+        self.refresh()
+
+    def _action(self, text, callback):
+        control = QPushButton(text)
+        control.setFont(control_font(12))
+        control.setCursor(Qt.CursorShape.PointingHandCursor)
+        control.setAccessibleName(text.replace('↪ ', ''))
+        theme.style_widget(control, '''QPushButton {background:transparent; border:none;
+            color:@muted; padding:4px 6px; border-radius:6px;}
+            QPushButton:hover {background:@hover; color:@ink;}
+            QPushButton:disabled {color:@muted;}''')
+        control.clicked.connect(callback)
+        self.layout().addWidget(control)
+        return control
+
+    def refresh(self):
+        message = self.message
+        attachments = [Path(path).name for path in message.files]
+        attachments.extend(image.name for image in message.images.values())
+        self._text = ' '.join(message.text.splitlines())
+        if attachments:
+            self._text += ('  ·  ' if self._text else '') + '、'.join(attachments)
+        pending = message.kind == 'pending'
+        self.guide_button.setText('已提交' if pending else '↪ 引导')
+        self.guide_button.setEnabled(not pending)
+        self._elide()
+        self.updateGeometry()
+
+    def _elide(self):
+        self.preview.setText(self.preview.fontMetrics().elidedText(
+            self._text, Qt.TextElideMode.ElideRight, max(0, self.preview.width())))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._elide()
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            if not theme.paint_animation_surface(self, painter, self.rect(), ui_px(14)):
+                theme.paint_surface(painter, self.rect(), ui_px(14), fill='sheet', border='border')

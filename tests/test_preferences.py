@@ -188,17 +188,15 @@ def test_renamed_tools_in_old_settings_keep_their_switches(tmp_path):
     assert loaded.enabled_tools == ("read", "run", "find", "web_search")
 
 
-def test_renamed_tools_in_old_settings_keep_their_switches(tmp_path):
-    """改名前存下的工具开关必须继续生效。
+def test_startup_animation_defaults_on_and_round_trips(tmp_path):
+    """启动动画开关：缺省开启，显式关闭经 YAML 完整往返，非法值回落默认。"""
+    from codepulse.preferences import preferences_from_mapping
 
-    read_file / bash / glob 这些老名字在设置里躺了很久；改名后如果直接按
-    "未知工具"过滤掉，用户升级后会以为所有内置工具都被关掉了。
-    """
+    assert preferences_from_mapping({}, 1).startup_animation is True
+    assert preferences_from_mapping({"startup_animation": False}, 1).startup_animation is False
+    # QSettings 往返可能把 bool 变字符串：非 bool 一律回落默认，而不是当 False 吞掉。
+    assert preferences_from_mapping({"startup_animation": "false"}, 1).startup_animation is True
+
     path = tmp_path / "settings.yaml"
-    path.write_text(
-        "version: 3\nnetwork_tools_version: 2\n"
-        "enabled_tools: [read_file, bash, glob, web_search]\n",
-        encoding="utf-8",
-    )
-    loaded = load_preferences(path, 1)
-    assert loaded.enabled_tools == ("read", "run", "find", "web_search")
+    save_preferences(path, Preferences(startup_animation=False))
+    assert load_preferences(path, 1).startup_animation is False

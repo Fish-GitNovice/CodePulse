@@ -711,7 +711,7 @@ def test_file_drag_attaches_mixed_files_across_the_composer(window, tmp_path, ar
 
 
 @pytest.mark.parametrize("area", ["editor", "composer"])
-@pytest.mark.parametrize("gate", ["busy", "locked", "read_only"])
+@pytest.mark.parametrize("gate", ["locked", "read_only"])
 def test_attachment_drag_respects_input_lock_even_after_enter(window, tmp_path, area, gate):
     from PySide6.QtCore import QMimeData, QUrl
     from PySide6.QtGui import QDragEnterEvent, QDropEvent
@@ -856,7 +856,7 @@ def test_clipboard_image_and_file_drop_are_real_persisted_attachments(window, tm
     assert window.transcript.messages[0].image_strip is not None
 
 
-def test_images_are_bounded_and_busy_paste_keeps_draft(window):
+def test_images_are_bounded_and_busy_paste_can_supplement_the_task(window):
     from PySide6.QtGui import QImage
     from codepulse.desktop_attachments import image_pixmap
     image = QImage(3000, 1500, QImage.Format.Format_RGB32)
@@ -865,8 +865,9 @@ def test_images_are_bounded_and_busy_paste_keeps_draft(window):
     pixmap = image_pixmap(next(iter(window._attached_images.values())))
     assert (pixmap.width(), pixmap.height()) == (2048, 1024)
     window.busy = True
+    image.fill(QColor("#306090"))
     window._paste_image(image)
-    assert len(window._attached_images) == 1
+    assert len(window._attached_images) == 2
     window.busy = False
     window._attached_images.clear()
     for number in range(5):
@@ -1059,15 +1060,15 @@ def test_appearance_controls_apply_and_persist_immediately(window):
     assert streamed.body.document().begin().blockFormat().lineHeight() == chat_line_height(18)
 
 
-def test_schedules_entry_below_new_task_opens_manager(window, monkeypatch):
-    from codepulse import desktop_automation
+def test_plugins_entry_below_new_task_opens_manager(window, monkeypatch):
+    from codepulse import desktop_plugins
 
     opened = []
-    monkeypatch.setattr(desktop_automation, "open_automation", opened.append)
+    monkeypatch.setattr(desktop_plugins, "open_plugins", opened.append)
     sidebar = window.new_button.parentWidget().layout()
-    button = window.schedules_button
-    assert sidebar.indexOf(button) == sidebar.indexOf(window.new_button) + 1
-    assert button.text() == "定时任务"
+    button = window.plugins_button
+    assert sidebar.indexOf(button) == sidebar.indexOf(window.schedules_button) + 1
+    assert button.text() == "插件"
     assert button.width() == window.new_button.width()
     assert button.geometry().top() > window.new_button.geometry().bottom()
     QTest.mouseClick(button, Qt.MouseButton.LeftButton)
@@ -3579,6 +3580,146 @@ def test_general_recent_entry_reopens_without_becoming_a_registered_project(wind
     window._delete_session(item)
     assert window.selected_project is None and window.session_id is None
     assert original in window.project_buttons
+
+
+def test_deleting_the_open_session_closes_its_writer_before_removing_the_archive(window):
+    """回归：删「刚用过、想删掉的这一场」曾经必然失败（WinError 32）。
+
+    Writer 用 open("ab") 常开 conversation.jsonl，Windows 不允许删除仍被打开的
+    文件；旧实现在没有切换会话的前提下直接 rmtree，于是只能报「删除失败：另一个
+    程序正在使用此文件」。修复要求：删前先 ``session_controller.close()`` 放掉
+    句柄（只放句柄、不换身份），删成功后才 ``new_chat()`` 落到新会话。
+    """
+    from PySide6.QtWidgets import QListWidgetItem
+    from codepulse.desktop_conversations import SESSION_PROJECT_ROLE
+    from codepulse.sessions import get_session_file_path
+
+    window.new_chat()
+    window.conversation.add_user("今天先聊到这里")
+    window.session_controller.save()
+    session_id, project = window.session_id, window.project
+    archive = get_session_file_path(project, session_id)
+    assert archive.exists()
+    assert window.session_controller.writer is not None
+
+    item = QListWidgetItem("今天先聊到这里")
+    item.setData(Qt.ItemDataRole.UserRole, session_id)
+    item.setData(SESSION_PROJECT_ROLE, project)
+    window._delete_session(item)
+
+    assert window.session_id is None                  # 删掉当前会话后落到新会话
+    assert not archive.exists() and not archive.parent.exists()
+    assert window.status.text() == "会话已删除"
+
+
+def test_release_closes_a_finished_run_writer_without_touching_its_archive(window):
+    """被切走、但这一轮早已结束的运行轮仍攥着句柄：release 只放句柄，不删档。
+
+    旧实现按"有没有 run"一刀切，把这类会话也挡在删除门外（提示先停止任务）；
+    release 之后它们可以正常删除，仍在跑的轮才继续被拒。
+    """
+    from types import SimpleNamespace
+    from codepulse.desktop_session_cache import session_key
+    from codepulse.sessions import get_session_file_path
+
+    window.new_chat()
+    window.conversation.add_user("被切走的一场对话")
+    window.session_controller.save()
+    controller, session_id, project = window.session_controller, window.session_id, window.project
+    assert controller.writer is not None
+    run = SimpleNamespace(running=True, controller=controller, page=None, pending=[])
+    window.session_runs.runs[session_key(project, session_id)] = run
+
+    assert window.session_runs.release(project, session_id) is False   # 还在跑：不放手
+    assert controller.writer is not None
+
+    run.running = False
+    assert window.session_runs.release(project, session_id) is True
+    assert controller.writer is None
+    assert get_session_file_path(project, session_id).exists()          # 只放句柄，没删档
+
+
+def test_deleting_a_current_session_with_a_finished_run_removes_it(window):
+    """用户实际场景：这一场刚用完（轮次已结束）→ 点删除必须成功。
+
+    旧实现只要 ``runs`` 里有这条记录就拒绝（提示"先停止任务"），而已经结束的轮
+    仍留在里面，于是"刚刚用过的会话删不掉"。现在按 ``running`` 判定：结束的轮
+    先 release 放句柄，再删档。
+    """
+    from types import SimpleNamespace
+    from PySide6.QtWidgets import QListWidgetItem
+    from codepulse.desktop_conversations import SESSION_PROJECT_ROLE
+    from codepulse.desktop_session_cache import session_key
+    from codepulse.sessions import get_session_file_path
+
+    window.new_chat()
+    window.conversation.add_user("跑完这一轮就想删掉")
+    window.session_controller.save()
+    controller, session_id, project = window.session_controller, window.session_id, window.project
+    archive = get_session_file_path(project, session_id)
+    assert archive.exists() and controller.writer is not None
+    window.session_runs.runs[session_key(project, session_id)] = SimpleNamespace(
+        running=False, controller=controller, page=None, pending=[])
+
+    item = QListWidgetItem("跑完这一轮就想删掉")
+    item.setData(Qt.ItemDataRole.UserRole, session_id)
+    item.setData(SESSION_PROJECT_ROLE, project)
+    window._delete_session(item)
+
+    assert window.status.text() == "会话已删除"
+    assert not archive.exists() and not archive.parent.exists()
+    assert window.session_runs.find(project, session_id) is None
+
+
+def test_a_running_session_still_refuses_to_be_deleted(window):
+    """还在跑的会话仍必须拒绝：删档前不能把活着的轮次连同句柄一起掀掉。"""
+    from types import SimpleNamespace
+    from PySide6.QtWidgets import QListWidgetItem
+    from codepulse.desktop_conversations import SESSION_PROJECT_ROLE
+    from codepulse.desktop_session_cache import session_key
+    from codepulse.sessions import get_session_file_path
+
+    window.new_chat()
+    window.conversation.add_user("这一轮还在跑")
+    window.session_controller.save()
+    controller, session_id, project = window.session_controller, window.session_id, window.project
+    archive = get_session_file_path(project, session_id)
+    window.session_runs.runs[session_key(project, session_id)] = SimpleNamespace(
+        running=True, controller=controller, page=None, pending=[])
+
+    item = QListWidgetItem("这一轮还在跑")
+    item.setData(Qt.ItemDataRole.UserRole, session_id)
+    item.setData(SESSION_PROJECT_ROLE, project)
+    window._delete_session(item)
+
+    assert "请先停止" in window.status.text()
+    assert archive.exists()
+    assert window.session_id == session_id          # 拒绝后身份不变，用户没被踢走
+    # 这条 run 是测试替身，留在窗口里会让 teardown 的 cancel_all/closeEvent 找不到
+    # runner/thread 字段而报错；真实 run 由 finished() 自己出队。
+    window.session_runs.runs.pop(session_key(project, session_id), None)
+
+
+def test_window_command_also_releases_the_writer_before_deleting(window):
+    """窗口命令「删除当前会话」与侧栏菜单共用同一条流程，不能各写一份。
+
+    旧实现里这条入口直接 ``delete_session``，当前会话的 writer 还开着，必然
+    WinError 32——和侧栏菜单踩的是同一个坑。
+    """
+    from codepulse.sessions import get_session_file_path
+
+    window.new_chat()
+    window.conversation.add_user("从命令入口删掉这一场")
+    window.session_controller.save()
+    session_id, project = window.session_id, window.project
+    archive = get_session_file_path(project, session_id)
+    assert archive.exists() and window.session_controller.writer is not None
+
+    window._confirm = lambda *args, **kwargs: True
+    window._delete_current_session()
+
+    assert window.status.text() == "会话已删除"
+    assert not archive.exists() and not archive.parent.exists()
 
 
 def test_the_reference_chrome_draws_no_window_traffic_lights(window):

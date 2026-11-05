@@ -87,7 +87,9 @@ for line in sys.stdin:
     return tmp_path
 
 
-def test_desktop_worker_exposes_mcp_calls_with_permissions_and_saves(configured_project, monkeypatch):
+@pytest.mark.parametrize('tool_loading', ['full', 'adaptive'])
+def test_desktop_worker_exposes_mcp_calls_with_permissions_and_saves(configured_project, monkeypatch, tool_loading):
+    monkeypatch.setenv('CODEPULSE_TOOL_LOADING', tool_loading)
     root = configured_project
     approvals, requests = [], []
 
@@ -100,7 +102,12 @@ def test_desktop_worker_exposes_mcp_calls_with_permissions_and_saves(configured_
 
         async def stream(self, request):
             requests.append(request)
-            if len(requests) == 1:
+            if tool_loading == 'adaptive' and len(requests) == 1:
+                assert 'mcp__weather__get_weather' in request.system.environment
+                assert 'discover_tools' in {item['name'] for item in request.tools}
+                yield ToolCallComplete('discover-weather', 'discover_tools', {'names': ['mcp__weather__get_weather']})
+                yield StreamEnd(stop_reason='tool_calls')
+            elif len(requests) == (2 if tool_loading == 'adaptive' else 1):
                 assert "mcp__weather__get_weather" in {item["name"] for item in request.tools}
                 yield ToolCallComplete("weather-call", "mcp__weather__get_weather", {"city": "玉林"})
                 yield StreamEnd(stop_reason="tool_calls")

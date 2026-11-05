@@ -50,12 +50,12 @@ def _pytest(root: Path, *targets: str) -> tuple[bool, str]:
     rootdir 插入太依赖目录形态，显式给路径才不会出现「本地能跑、判分报
     ImportError」的假失败。
     """
-    env = {**os.environ, "PYTHONPATH": str(root)}
+    env = {**os.environ, "PYTHONPATH": str(root), "PYTHONIOENCODING": "utf-8"}
     try:
         done = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "--no-header",
              "-p", "no:cacheprovider", *targets],
-            cwd=root, capture_output=True, text=True, timeout=180, env=env,
+            cwd=root, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=180, env=env,
         )
     except subprocess.TimeoutExpired:
         return False, "测试超时（可能有死循环）"

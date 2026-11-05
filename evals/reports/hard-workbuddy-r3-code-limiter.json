@@ -1,0 +1,20 @@
+{
+  "task": "r3-code-limiter",
+  "dimension": "coding",
+  "passed": true,
+  "reason": "桶上限、惰性补充、回退、cost>burst、key 隔离等 9 组隐藏用例全过",
+  "input_tokens": 160036,
+  "output_tokens": 3189,
+  "cache_read": 136448,
+  "steps": 6,
+  "tools": [
+    "run",
+    "read",
+    "write"
+  ],
+  "raw_tools": [
+    "Bash",
+    "Read",
+    "Write"
+  ]
+}

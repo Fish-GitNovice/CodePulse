@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from math import ceil
 
-from PySide6.QtCore import QByteArray, QEvent, QObject, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QByteArray, QEvent, QObject, QRect, QRectF, QSize, Qt, QTimer, QPointF, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPalette, QPen, QPixmap, QTextLayout, QTextOption
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QVBoxLayout, QWidget
@@ -33,14 +33,29 @@ def paint_popup_shadow(painter, surface, radius, *, ring=POPUP_MARGIN, peak=48):
     `WhitePopup` / `HoverCard` / `RoundedMenu`（desktop_menu）三处共用这一套，
     新浮层不要再自己写阴影循环：各处影子深浅不一，同一个界面读起来就不是
     同一个高度。
+
+    动态壁纸模式下浮层每帧都在重绘，同心圆环只跟尺寸/圆角有关——按
+    `cached_overlay_pixmap` 渲一次成位图，之后每次只是贴图。
     """
+    from .desktop_ui import cached_overlay_pixmap, paint_device_ratio
+    dpr = paint_device_ratio(painter)
+    pad = ring - 1
+    card = QRectF(pad, pad - SHADOW_DROP, surface.width(), surface.height())
+    image = cached_overlay_pixmap(
+        ('popupShadow', round(radius), ring, peak, round(dpr, 3)),
+        card.size() + QSize(2 * pad, 2 * pad), dpr,
+        lambda p: _popup_shadow_layers(p, card, radius, ring, peak))
+    painter.drawImage(QPointF(surface.left() - pad, surface.top() - pad + SHADOW_DROP), image)
+
+
+def _popup_shadow_layers(painter, card, radius, ring, peak):
     previous = 0
+    painter.setPen(Qt.PenStyle.NoPen)
     for spread in range(ring - 1, 0, -1):
         edge = (ring - spread) / ring
         current = round(peak * edge * edge)
-        painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(0, 0, 0, max(0, current - previous)))
-        painter.drawRoundedRect(surface.adjusted(-spread, -spread + SHADOW_DROP, spread, spread + SHADOW_DROP),
+        painter.drawRoundedRect(card.adjusted(-spread, -spread + SHADOW_DROP, spread, spread + SHADOW_DROP),
                                 radius + spread, radius + spread)
         previous = current
 # 弹层被"点触发器"那一下收起后，触发器上那道一次性闸门的存活时间（毫秒）。
@@ -332,6 +347,9 @@ class WhitePopup(QWidget):
         theme.style_widget(self, POPUP_STYLE, light=False)
         self._typography_ready = True
 
+    def _refresh_theme_palette(self):
+        white_palette(self)
+
     def changeEvent(self, event):
         super().changeEvent(event)
         if (event.type() == QEvent.Type.StyleChange and getattr(self, '_typography_ready', False)
@@ -361,7 +379,16 @@ class WhitePopup(QWidget):
                     widget.setProperty(key, minimum / scale)
                     widget.setProperty(key + 'Rendered', minimum)
 
-    def refresh_typography(self):
+    def refresh_typography(self) -> bool:
+        # 同一缩放档 + 同一主题下排过版就不再重复：showEvent 每次弹出都会调
+        # _refresh_fonts → 这里，原来的三遍 findChildren + setFont 风暴全部落在
+        # 点击打开弹层的路径上。档位/主题变了（或首次）才真正重排。
+        # 返回是否真的动了布局：子类靠它决定要不要跟着重摆——构造期 StyleChange
+        # 挂起的延迟调用恰好落在 show 之后一拍，无变化时跟着动一下就会把刚开始
+        # 的滑入/淡入掐成硬切。
+        signature = (ui_scale(), theme.current())
+        if getattr(self, '_typography_applied', None) == signature and not self._typography_prepared:
+            return False
         if not self._typography_prepared:
             self.prepare_typography()
         refresh_popup_fonts(self)
@@ -375,6 +402,7 @@ class WhitePopup(QWidget):
                 widget.setProperty(key + 'Rendered', target)
                 getattr(widget, 'setFixed' + axis)(target)
         self._typography_scale = ui_scale()
+        self._typography_applied = signature
         self._typography_prepared = False
         layout = self.layout()
         if layout is not None:
@@ -389,6 +417,7 @@ class WhitePopup(QWidget):
             bounds = self.screen().availableGeometry()
             self.move(max(bounds.left(), min(self.x(), bounds.right() + 1 - self.width())),
                       max(bounds.top(), min(self.y(), bounds.bottom() + 1 - self.height())))
+        return True
 
     def showEvent(self, event):
         # 重放开关是**一次性**的：每次弹出都从"允许重放"起算。同一个弹层对象被
@@ -465,6 +494,8 @@ class WhitePopup(QWidget):
             # The outer pixels stay transparent. The shadow lives in that ring;
             # the solid card prevents wallpaper from muddying text.
             paint_popup_shadow(painter, surface, self.corner_radius)
+            if theme.paint_animation_surface(self, painter, surface, self.corner_radius, backdrop=True):
+                return
             theme.paint_surface(painter, surface, self.corner_radius,
                                 fill=theme.token_color("sheet"))
 
@@ -601,14 +632,12 @@ class HoverCard(QWidget):
     def show_for(self, title: str, meta: str, project: str, anchor: QRect,
                  preview: str = "") -> None:
         """填内容、按锚点摆好再显示。`anchor` 是锚点在**父控件坐标**里的矩形。"""
-        dpr = self.devicePixelRatioF()
         self.title.setText(title)
         self.title.setAccessibleName(title)
         self.time.setText(meta)
         self.project.setText(project)
         self.project.setAccessibleName(project)
-        self.device.setPixmap(glyph_pixmap("card-monitor", theme.token("muted"), 14, dpr))
-        self.folder.setPixmap(glyph_pixmap("card-folder", theme.token("muted"), 15, dpr))
+        self._refresh_theme_palette()
         self.preview.setText(preview or "")
         self.preview.setAccessibleName(preview or "")
         self.preview.setVisible(bool(preview))
@@ -619,6 +648,11 @@ class HoverCard(QWidget):
         self._place(anchor)
         self.raise_()
         self.show()
+
+    def _refresh_theme_palette(self):
+        dpr = self.devicePixelRatioF()
+        self.device.setPixmap(glyph_pixmap("card-monitor", theme.token("muted"), 14, dpr))
+        self.folder.setPixmap(glyph_pixmap("card-folder", theme.token("muted"), 15, dpr))
 
     def enterEvent(self, event):
         super().enterEvent(event)
@@ -715,6 +749,8 @@ class HoverCard(QWidget):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             surface = QRectF(self.rect()).adjusted(POPUP_MARGIN, POPUP_MARGIN, -POPUP_MARGIN, -POPUP_MARGIN)
             paint_popup_shadow(painter, surface, 9)
+            if theme.paint_animation_surface(self, painter, surface, 9, backdrop=True):
+                return
             theme.paint_surface(painter, surface, 9, fill=theme.token_color("sheet"))
 
 

@@ -7,35 +7,73 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from jsonschema import validators
-from jsonschema.exceptions import SchemaError
-from referencing import Registry as SchemaRegistry
-
 from ..permission.sandbox import PathSandbox
 from .base import BaseTool, DEFAULT_BASH_TIMEOUT, DEFAULT_TIMEOUT, MAX_BASH_TIMEOUT, Result, Tool
 from .bash import Bash
 from .ctx import cwd_from_ctx, resolve_path, with_cwd
 from .deliver import Deliver
 from .files import EditFile, ReadFile, WriteFile
-from .images import ReadImage
-from .ui_review import ReviewUI
-from .documents import ReadDocumentImage, ValidateFile
-from .generate_image import GenerateImage
-from .generate_video import GenerateVideo
-from .install_skill import InstallSkillTool
 from .load_skill import LoadSkillTool
 from .search import Glob, Grep
 from .skill_tool import SkillTool
 from .ask_user import AskUser
 from .plan import UpdatePlan
-from .web import WebFetch, WebSearch
-from .weather import GetWeather
-from .automation import Browser, BrowserSnapshot, Schedule, ScheduleList
+from .static_preview import StartPreview
 from .verification import VerifyTask
 from .continuation import TaskExecutions, ContinueTask
-from .static_preview import StartPreview
+
+# 这几个工具的实现各自带重依赖——生图/生视频要 httpx 与 Pillow，网页与天气要
+# httpx，文档图片也要 Pillow，自动化要浏览器协议。注册中心在启动期就会被
+# 建立，但这些工具一次都不会被调用；用 PEP 562 的模块级 __getattr__ 改成
+# "第一次真的取用才导入"，启动链上就不再为它们付几秒钟。
+_LAZY_TOOLS = {
+    "InstallSkillTool": ".install_skill",
+    "ReviewUI": ".ui_review",
+    "ReadImage": ".images",
+    "ReadDocumentImage": ".documents",
+    "ValidateFile": ".documents",
+    "GenerateImage": ".generate_image",
+    "GenerateVideo": ".generate_video",
+    "WebSearch": ".web",
+    "WebFetch": ".web",
+    "GetWeather": ".weather",
+    "Browser": ".automation",
+    "BrowserSnapshot": ".automation",
+    "Schedule": ".automation",
+    "ScheduleList": ".automation",
+}
+
+
+def __getattr__(name: str):
+    module = _LAZY_TOOLS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib import import_module
+
+    value = getattr(import_module(module, __name__), name)
+    globals()[name] = value
+    return value
 
 __all__ = ["BaseTool", "DEFAULT_BASH_TIMEOUT", "DEFAULT_TIMEOUT", "MAX_BASH_TIMEOUT", "Deliver", "InstallSkillTool", "LoadSkillTool", "Result", "SkillTool", "Tool", "Registry", "cwd_from_ctx", "new_default_registry", "resolve_path", "with_cwd"]
+
+
+_VALIDATION = None
+
+
+def _validation():
+    """jsonschema 只在真正校验工具参数时才需要。
+
+    注册中心在启动期就要建好，但 schema 校验一次都不会发生；把这三个导入
+    压到首次校验，启动链上就少掉 jsonschema（含 referencing / rpds）那一段。
+    """
+    global _VALIDATION
+    if _VALIDATION is None:
+        from jsonschema import validators
+        from jsonschema.exceptions import SchemaError
+        from referencing import Registry as SchemaRegistry
+
+        _VALIDATION = (validators, SchemaError, SchemaRegistry)
+    return _VALIDATION
 
 
 class Registry:
@@ -59,7 +97,10 @@ class Registry:
                 isinstance(existing, SkillTool) and isinstance(tool, SkillTool)
                 and Path(existing.spec.base_dir).resolve() == Path(tool.spec.base_dir).resolve()
             )
-            same_system = type(existing) is type(tool) and isinstance(tool, (LoadSkillTool, InstallSkillTool))
+            # InstallSkillTool 是惰性导入的（见 _LAZY_TOOLS），这里按工具名认它：
+            # 为一次类型比较去拉安装技能的网络栈不值得。
+            same_system = type(existing) is type(tool) and (
+                isinstance(tool, LoadSkillTool) or tool.name == "install_skill")
             if not same_skill and not same_system:
                 raise ValueError(f"工具名称已被其他工具占用：{tool.name}")
         self._tools[tool.name] = tool
@@ -133,6 +174,7 @@ class Registry:
         if tool is None:
             return Result(f"工具未注册或已禁用：{name}", True, "unknown_tool")
         schema = tool.parameters
+        validators, SchemaError, SchemaRegistry = _validation()
         try:
             encoded = json.dumps(schema, sort_keys=True)
             cached = self._validators.get(name)
@@ -184,6 +226,17 @@ def new_default_registry(cwd: Path | str | None = None, sandbox: PathSandbox | N
     """
     root = Path(cwd or Path.cwd()).resolve()
     registry = Registry(root, sandbox)
+    # 这些工具模块是惰性导入的（见 _LAZY_TOOLS）：只在真正要建注册中心时才
+    # 付它们的导入成本，光启动界面不会碰到。
+    from .automation import Browser, BrowserSnapshot, Schedule, ScheduleList
+    from .documents import ReadDocumentImage, ValidateFile
+    from .generate_image import GenerateImage
+    from .generate_video import GenerateVideo
+    from .images import ReadImage
+    from .ui_review import ReviewUI
+    from .web import WebFetch, WebSearch
+    from .weather import GetWeather
+
     for cls in (ReadFile, ReadImage, ReviewUI, ReadDocumentImage, ValidateFile, WriteFile, EditFile):
         registry.register(cls(root, sandbox=registry.sandbox))
     registry.register(Deliver(root, sandbox=registry.sandbox))

@@ -124,6 +124,7 @@ def test_navigation_and_transcript_paint_the_same_thumb_width(window, qapp, appe
     # This pair of images also guards against a wider native hit rect masking
     # a thinner painted sidebar thumb, including fractional display scaling.
     window.navigation_sidebar._set_scrollbar_hover(True)
+    QTest.qWait(RevealScrollBar.FADE_MS + 30)
     right._reveal = 1.
     right._handle_hovered = False
     for bar, rect in ((left, left_rect), (right, right.handle_rect())):
@@ -136,3 +137,50 @@ def test_navigation_and_transcript_paint_the_same_thumb_width(window, qapp, appe
         # Fractional edges can occupy two partially blended pixels, excluded
         # from this count of fully opaque foreground pixels.
         assert abs(len(pixels) - RevealScrollBar.HANDLE_WIDTH * ratio) <= 1.5
+
+
+@pytest.mark.parametrize('appearance', ['light', 'dark'])
+def test_wallpaper_sidebar_has_no_scroll_track_outline(window, qapp, appearance):
+    from PySide6.QtGui import QColor, QPixmap
+
+    window._apply_settings(replace(window.preferences, theme=appearance, wallpaper_effects_enabled=True),
+                           changed_fields={'theme', 'wallpaper_effects_enabled'}, announce=False)
+    window._wallpaper_motion._failed()
+    background = QPixmap(80, 60)
+    background.fill(QColor('#587b92'))
+    window._background_pixmap = background
+    window._background_cache_key = None
+    filler = QWidget()
+    filler.setFixedHeight(2000)
+    window.navigation_scroll.widget().layout().addWidget(filler)
+    QTest.qWait(500)  # finish the wallpaper crossfade before comparing pixels
+    settle(qapp)
+    sidebar = window.navigation_sidebar
+    bar = window.navigation_scroll.verticalScrollBar()
+    assert bar.maximum() > 0
+    window.navigation_sidebar._set_scrollbar_hover(False)
+    QTest.qWait(RevealScrollBar.FADE_MS + 30)
+    image = window.grab().toImage()
+    ratio = image.devicePixelRatio()
+    y = bar.mapTo(window, QPoint(0, bar.height() // 2)).y()
+    edge = round(sidebar.width() * ratio)
+    reference = image.pixelColor(edge - round(16 * ratio), round(y * ratio))
+    # The hidden thumb, its reserved slot and the pane edge must all be clear.
+    for x in range(edge - round(10 * ratio), edge):
+        assert image.pixelColor(x, round(y * ratio)) == reference
+    window.navigation_sidebar._set_scrollbar_hover(True)
+    QTest.qWait(RevealScrollBar.FADE_MS + 30)
+    hovered = window.grab().toImage()
+    handle = control(bar, QStyle.SubControl.SC_ScrollBarSlider)
+    y = bar.mapTo(window, QPoint(0, handle.bottom() + 20)).y()
+    for x in range(edge - round(10 * ratio), edge):
+        assert hovered.pixelColor(x, round(y * ratio)) == image.pixelColor(x, round(y * ratio))
+    assert window.navigation_scroll.viewport().geometry().right() == window.navigation_scroll.contentsRect().right()
+    start = bar.handle_rect().center()
+    end = start + QPoint(0, 80)
+    QTest.mousePress(bar, Qt.MouseButton.LeftButton, pos=start)
+    event = QMouseEvent(QEvent.Type.MouseMove, QPointF(end), QPointF(bar.mapToGlobal(end)),
+                       Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(bar, event)
+    QTest.mouseRelease(bar, Qt.MouseButton.LeftButton, pos=end)
+    assert bar.value() > 0

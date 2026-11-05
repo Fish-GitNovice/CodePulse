@@ -115,7 +115,9 @@ def test_desktop_worker_loop_can_execute_commands(tmp_path):
     worker = TurnRunner()
     try:
         result = worker._submit_worker(new_default_registry(tmp_path).execute('run', {
-            'command': 'python --version', 'timeout': 5,
+            # This verifies execution on the worker loop, not interpreter startup
+            # latency (Windows cmd AutoRun hooks may initialize an environment).
+            'command': 'python --version', 'timeout': 30,
         }))
         assert not result.is_error, result.content
         assert 'Python' in json.loads(result.content)['stdout']

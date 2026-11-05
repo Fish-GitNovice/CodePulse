@@ -10,8 +10,8 @@ DETAIL_FONT_SIZE = typography.BODY_SIZE - 2
 
 
 def apply_tool_detail_style(card):
-    theme.style_widget(card, f'QFrame#{card.objectName()} {{ background:@shell_bg; '
-                       'border:1px solid @shell_border; border-radius:10px; }')
+    theme.style_widget(card, f'QFrame#{card.objectName()} {{ background:@glass_bg; '
+                       'border:1px solid @glass_edge; border-radius:10px; }')
     if card.layout() is not None:
         card.layout().setContentsMargins(8, 6, 4, 8)
     # Editing keeps its semantic diff colors, inside the same quiet surface.
