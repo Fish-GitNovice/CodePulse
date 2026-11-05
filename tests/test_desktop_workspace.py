@@ -458,14 +458,23 @@ def test_workspace_toggle_sits_in_the_topbar(window, width, appearance):
     assert toggle.parentWidget() is window.topbar
 
 
-def test_settings_hides_workspace_then_restores_it(window):
+def test_settings_preserves_workspace_state_with_the_current_shell(window):
     workspace = window.file_workspace
     workspace.set_open(True)
     window._open_settings_now()
     QApplication.processEvents()
-    assert workspace.isHidden() and not workspace.poll_timer.isActive()
+    dialog = window._settings_dialog
+    assert dialog is not None
+    if dialog.isWindow():
+        # Settings now uses an owned nonmodal window. The workbench remains
+        # available underneath; only an embedded page replaces the chat pane.
+        assert workspace.isVisible() and workspace.poll_timer.isActive()
+        assert window.main_stack.currentWidget() is window.chat_panel
+    else:
+        assert workspace.isHidden() and not workspace.poll_timer.isActive()
     assert workspace.toggle_button.isChecked()
-    window._settings_dialog.reject()
+    assert workspace.requested_open
+    dialog.reject()
     QApplication.processEvents()
     assert workspace.isVisible() and workspace.poll_timer.isActive()
 

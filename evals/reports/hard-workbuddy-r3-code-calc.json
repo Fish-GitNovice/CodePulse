@@ -1,0 +1,22 @@
+{
+  "task": "r3-code-calc",
+  "dimension": "coding",
+  "passed": true,
+  "reason": "优先级、结合性、向零截断、三类错误的 code/position 共 13 组隐藏用例全过",
+  "input_tokens": 311116,
+  "output_tokens": 15240,
+  "cache_read": 283648,
+  "steps": 9,
+  "tools": [
+    "run",
+    "read",
+    "write",
+    "edit"
+  ],
+  "raw_tools": [
+    "Bash",
+    "Read",
+    "Write",
+    "Edit"
+  ]
+}

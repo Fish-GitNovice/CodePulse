@@ -182,7 +182,8 @@ class BuiltinToolsSection:
             box.setEnabled(not (state == Qt.CheckState.Checked and selected == count))
             box.setToolTip('部分启用，点击启用整组' if state == Qt.CheckState.PartiallyChecked else
                            '至少保留一项工具' if not box.isEnabled() else '即时生效，用于后续请求')
-        self.summary.setText(f'{count} / {len(self.states)} 项工具已启用')
+        visible_count = sum(self.states[name] for name in self.boxes)
+        self.summary.setText(f'{visible_count} / {len(self.boxes)} 项工具已启用')
 
     def _toggle_advanced(self, checked):
         self._expanded = checked

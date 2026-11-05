@@ -109,6 +109,25 @@ class SearchGlyph(QLabel):
                              QPointF(self.SIZE - 1.5, self.SIZE - 1.5))
 
 
+_HIGHLIGHT_PATTERNS: dict = {}
+
+
+def _highlight_pattern(query: str):
+    """Compile the search-fragment alternation once per query.
+
+    搜索时每敲一个字所有可见行都要重绘：正则的 compile 逐行逐次重跑纯属
+    重复劳动。按查询串缓存编译结果（容量封顶，旧查询自然淘汰）。
+    """
+    pattern = _HIGHLIGHT_PATTERNS.get(query)
+    if pattern is None:
+        if len(_HIGHLIGHT_PATTERNS) > 16:
+            _HIGHLIGHT_PATTERNS.clear()
+        pattern = re.compile('|'.join(re.escape(token) for token in query.split()),
+                             re.IGNORECASE)
+        _HIGHLIGHT_PATTERNS[query] = pattern
+    return pattern
+
+
 class ChoiceDelegate(QStyledItemDelegate):
     HEIGHT = POPUP_ROW_HEIGHT
     ICON = 18
@@ -199,25 +218,29 @@ class ChoiceDelegate(QStyledItemDelegate):
                                               max(0, int(area.width()) - 12))
         query = self.query()
         if query and self.combo.property('modelCatalogue'):
-            layout = QTextLayout(text, self.fonts[chosen])
-            formats = []
-            pattern = '|'.join(re.escape(token) for token in query.split())
-            for match in re.finditer(pattern, text, re.IGNORECASE):
-                span = QTextLayout.FormatRange()
-                # QTextLayout offsets are UTF-16, whereas regex offsets are
-                # Python codepoints (model IDs may include non-BMP characters).
-                span.start = len(text[:match.start()].encode('utf-16-le')) // 2
-                span.length = len(match.group().encode('utf-16-le')) // 2
-                span.format = QTextCharFormat()
-                span.format.setForeground(theme.token_color('accent'))
-                formats.append(span)
-            layout.setFormats(formats)
-            layout.beginLayout()
-            line = layout.createLine()
-            line.setLineWidth(area.width())
-            layout.endLayout()
-            layout.draw(painter, QPointF(area.left(), area.center().y()-line.height()/2
-                                        - visual_centre_shift(self.fonts[chosen])))
+            pattern = _highlight_pattern(query)
+            if pattern.search(text) is None:
+                # 没有命中就别建 QTextLayout 了：搜索过滤后的列表大多行行无高亮。
+                draw_text_centred(painter, area, text)
+            else:
+                layout = QTextLayout(text, self.fonts[chosen])
+                formats = []
+                for match in pattern.finditer(text):
+                    span = QTextLayout.FormatRange()
+                    # QTextLayout offsets are UTF-16, whereas regex offsets are
+                    # Python codepoints (model IDs may include non-BMP characters).
+                    span.start = len(text[:match.start()].encode('utf-16-le')) // 2
+                    span.length = len(match.group().encode('utf-16-le')) // 2
+                    span.format = QTextCharFormat()
+                    span.format.setForeground(theme.token_color('accent'))
+                    formats.append(span)
+                layout.setFormats(formats)
+                layout.beginLayout()
+                line = layout.createLine()
+                line.setLineWidth(area.width())
+                layout.endLayout()
+                layout.draw(painter, QPointF(area.left(), area.center().y()-line.height()/2
+                                            - visual_centre_shift(self.fonts[chosen])))
         else:
             draw_text_centred(painter, area, text)
         if chosen and enabled:

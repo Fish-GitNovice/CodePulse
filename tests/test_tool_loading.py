@@ -101,7 +101,10 @@ def test_discovery_cannot_restore_filtered_definitions(tmp_path, restriction):
     events = run(agent, PlanMode.PLAN if restriction == 'plan' else PlanMode.NORMAL)
     assert all('generate_image' not in names(request) for request in provider.requests)
     results = [e.tool.result for e in events if e.tool and e.tool.result]
-    assert any(result.code == 'tool_filtered' for result in results)
+    discovery = next(result for result in results if not result.is_error)
+    payload = json.loads(discovery.content)
+    assert payload['full_fallback'] and 'generate_image' not in payload['loaded']
+    assert 'generate_image' not in discovery.content
 
 
 def test_loading_does_not_approve_actual_operation(tmp_path):

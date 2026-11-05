@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 
 from .base import BaseTool, Result
-from .documents import _background
+from .background import _background
 from ..automation.specs import BROWSER_READ_SCHEMA
 
 
@@ -15,11 +15,19 @@ class VerifyTask(BaseTool):
     description = ('按用户目标执行验收检查，而非仅声明完成。支持 file 格式校验、file_contains 文件文字、'
                    'json_value 指定字段值、browser 当前页面状态、tool_result 已执行工具的实际结果、'
                    'ui 已成功 run 输出的 CODEPULSE_UI_TEST 浏览器测试回执（需 tool_id，桌面与窄屏断言和截图）。'
+                   'presentation 使用 rules 验收 PPTX 页数、标题占位符/显式字号、正文要点上限、备注、真表格和图表；slide 从 1 开始，省略则检查全部页面。'
                    'checks 必须对应用户要求；不能用文件存在或无关成功代替内容/提交结果验收。')
     parameters = {'type': 'object', 'required': ['checks'], 'additionalProperties': False, 'properties': {
         'checks': {'type': 'array', 'minItems': 1, 'maxItems': 20, 'items': {
             'type': 'object', 'required': ['kind'], 'additionalProperties': False, 'properties': {
-                'kind': {'type': 'string', 'enum': ['file', 'file_contains', 'json_value', 'browser', 'tool_result', 'ui']},
+                'kind': {'type': 'string', 'enum': ['file', 'file_contains', 'json_value', 'browser', 'tool_result', 'ui', 'presentation']},
+                'slide': {'type': 'integer', 'minimum': 1},
+                'rules': {'type': 'object', 'minProperties': 1, 'additionalProperties': False, 'properties': {
+                    **{key: {'type': 'integer', 'minimum': 0} for key in ('slide_count', 'max_body_paragraphs', 'min_notes_chars', 'min_table_rows', 'min_table_columns')},
+                    'min_title_pt': {'type': 'number', 'minimum': 1},
+                    'title_contains': {'type': 'string', 'minLength': 1},
+                    **{key: {'type': 'boolean'} for key in ('title_placeholder', 'require_table', 'require_chart')},
+                }},
                 'path': {'type': 'string', 'maxLength': 4096},
                 'contains': {'type': 'string', 'minLength': 1, 'maxLength': 8000},
                 'key': {'type': 'string', 'description': 'JSON 对象中用点分隔的字段路径'},
@@ -45,7 +53,7 @@ class VerifyTask(BaseTool):
                                    if r.tool_use_id == check['tool_id']), None)
                     if record is None or record.is_error:
                         raise ValueError('关联的工具步骤不存在或未成功，不能作为成果来源')
-                if kind in {'file', 'file_contains', 'json_value'}:
+                if kind in {'file', 'file_contains', 'json_value', 'presentation'}:
                     if not check.get('path'):
                         raise ValueError('缺少文件路径')
                     from .ctx import resolve_path
@@ -60,6 +68,9 @@ class VerifyTask(BaseTool):
                     else:
                         path = self.path(check['path'])
                     def inspect_file(cancelled):
+                        if kind == 'presentation':
+                            from ..presentation_validation import check_presentation
+                            return check_presentation(path, check.get('rules'), check.get('slide'), cancelled)
                         from ..document_validation import validate_file
                         if kind == 'file':
                             from ..verification import file_verification

@@ -41,6 +41,7 @@ BUILTIN_TOOLS: tuple[str, ...] = (
 # 所有内置工具统一使用中文动作名；注册名和模型调用协议保持不变。
 # 未登记的第三方工具保留原名，便于辨认具体服务。
 TOOL_VOCABULARY: dict[str, tuple[str, str]] = {
+    'discover_tools': ('选择工具', '协作'),
     'ask_user': ('补充必要信息', '对话'),
     'update_plan': ('更新计划', '任务'),
     'verify_task': ('验收任务成果', '验收'),

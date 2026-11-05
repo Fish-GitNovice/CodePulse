@@ -179,3 +179,115 @@ def test_replacing_browser_document_does_not_reuse_the_previous_table_cache(qapp
         assert list(cache.visible_tables(document, QRectF(0, 0, 1000, 10000))) == list(desktop_tables.tables(document))
     assert documents[0]._codepulse_table_paint_geometry is not documents[1]._codepulse_table_paint_geometry
     browser.close()
+
+
+@pytest.mark.parametrize('animated', [False, True])
+def test_wallpaper_edge_bands_match_transparent_viewport_and_do_not_scroll_the_backdrop(window, qapp, tmp_path, animated):
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QColor, QLinearGradient, QPixmap
+    from PySide6.QtWidgets import QLabel
+    from codepulse.desktop_background_state import apply_saved_background
+
+    picture = QPixmap(400, 500)
+    with QPainter(picture) as painter:
+        gradient = QLinearGradient(0, 0, 400, 500)
+        gradient.setColorAt(0, QColor('#205477'))
+        gradient.setColorAt(1, QColor('#bc9270'))
+        painter.fillRect(picture.rect(), gradient)
+    path = tmp_path / 'wallpaper.png'
+    assert picture.save(str(path))
+    window._settings.setValue('background_image', str(path))
+    assert apply_saved_background(window)
+    if animated:
+        window._apply_settings(replace(window.preferences, wallpaper_effects_enabled=True),
+                               changed_fields={'wallpaper_effects_enabled'}, announce=False)
+    window._background_fade_start = 0.
+    view = window.transcript
+    stripe = QLabel(view.content)
+    stripe.setStyleSheet('background:#c44750')
+    stripe.setFixedHeight(2400)
+    view.rows.addWidget(stripe)
+    settle(qapp)
+    view._scroll_timer.stop()
+    bar = view.verticalScrollBar()
+    bar.setValue(bar.maximum() // 2)
+    qapp.processEvents()
+    assert view._local_backdrop
+    assert not view.edge_fade.isEnabled()
+    origin = view.viewport().mapTo(window, QPoint())
+    height = view.viewport().height()
+
+    def samples():
+        image = window.grab().toImage()
+        ratio = image.devicePixelRatio()
+        x = round((origin.x() + view.viewport().width() / 2) * ratio)
+        return [image.pixelColor(x, round((origin.y() + y) * ratio))
+                for y in (2, 12, 24, 40, height // 2, height - 3, height - 13, height - 25, height - 41)]
+
+    overlay = samples()
+    bar.setValue(bar.value() + 80)
+    qapp.processEvents()
+    assert samples() == overlay  # Wallpaper coordinates stay fixed during scrolling.
+    # Compare against the old transparent viewport and full alpha-mask path.
+    view._local_backdrop = False
+    view.viewport().setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+    view._top_fade.hide()
+    view._bottom_fade.hide()
+    view.edge_fade.setEnabled(True)
+    view.viewport().update()
+    qapp.processEvents()
+    masked = samples()
+    # At fractional DPR Qt quantizes the full-height alpha mask and the short
+    # edge gradient differently (less than one physical pixel at 150% scaling).
+    for actual, expected in zip(overlay, masked):
+        assert max(abs(a - b) for a, b in zip(actual.getRgb(), expected.getRgb())) <= 6
+
+
+def test_cached_chat_ground_tracks_frames_resize_and_appearance(window, qapp, tmp_path):
+    from PySide6.QtGui import QColor, QPixmap
+    from codepulse.desktop_background_state import apply_saved_background
+
+    picture = QPixmap(400, 500)
+    picture.fill(QColor('#205477'))
+    path = tmp_path / 'ground.png'
+    assert picture.save(str(path))
+    window._settings.setValue('background_image', str(path))
+    assert apply_saved_background(window)
+    window._background_fade_start = 0.
+    view = window.transcript
+    view.start_message('assistant', 'A long scrolling reply.\n\n' * 150)
+    settle(qapp)
+    view._scroll_timer.stop()
+    bar = view.verticalScrollBar()
+    viewport = view.viewport()
+    bar.setValue(bar.maximum() // 2)
+    settle(qapp)
+    original = viewport.ground().cacheKey()
+    for delta in (-80, -80, 120, 40):
+        bar.setValue(bar.value() + delta)
+        qapp.processEvents()
+        assert viewport.ground().cacheKey() == original
+
+    old_pixel = viewport.ground().toImage().pixelColor(100, 100)
+    picture.fill(QColor('#dba979'))
+    # Exercise the same surface invalidation as the video pipeline; the
+    # opaque viewport must not retain the old wallpaper after a new frame.
+    window._background_pixmap = picture
+    window._background_cache_key = None
+    window._refresh_background_surfaces()
+    settle(qapp)
+    updated = viewport.ground().cacheKey()
+    assert updated != original
+    assert viewport.ground().toImage().pixelColor(100, 100) != old_pixel
+
+    window.resize(window.width() + 110, window.height() + 70)
+    settle(qapp)
+    resized = viewport.ground().cacheKey()
+    assert resized != updated
+    assert viewport.ground().deviceIndependentSize().toSize() == viewport.size()
+    window._preview_appearance(replace(window.preferences, glass_opacity=20), {'glass_opacity'})
+    settle(qapp)
+    assert viewport.ground().cacheKey() != resized
+
+    viewport.hide()
+    assert viewport._ground is None  # Cached sessions release the large bitmap.

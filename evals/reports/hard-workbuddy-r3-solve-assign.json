@@ -1,0 +1,20 @@
+{
+  "task": "r3-solve-assign",
+  "dimension": "problem",
+  "passed": true,
+  "reason": "最优指派正确，总损失 23",
+  "input_tokens": 154589,
+  "output_tokens": 1440,
+  "cache_read": 130944,
+  "steps": 6,
+  "tools": [
+    "run",
+    "read",
+    "write"
+  ],
+  "raw_tools": [
+    "Bash",
+    "Read",
+    "Write"
+  ]
+}

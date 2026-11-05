@@ -1,6 +1,6 @@
 """Native controls for the settings workspace."""
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QCheckBox, QPushButton, QFrame, QHBoxLayout, QLabel, QBoxLayout, QVBoxLayout, QScrollArea, QSizePolicy, QWidget
 from .desktop_settings_style import palette
 from .desktop_ui import draw_text_centred, mono_font, ui_font
@@ -57,6 +57,39 @@ class FontSizeChoice(AnimatedComboBox):
                 theme.paint_outline(painter, field, ui_px(10), 'focus')
 
 
+class ScrollEdgeFade(QWidget):
+    """滚动区底边的渐隐：内容还没到底时，把切口化开成"下面还有"。
+
+    设置页是一列铺满的卡片，内容比窗口高的时候，最后一行会被滚动区底边
+    **直接切断**——看上去像渲染坏了，而不是"这里可以滚"。滚动条在深色档里
+    只有 6px 宽，用户未必当成提示。这层渐变从透明过渡到页面底色，既给出
+    继续滚动的信号，也让被切开的卡片圆角不至于突兀；滚到底即自动隐藏。
+
+    颜色在 paintEvent 里现取 `palette()`，换主题不用重建。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.hide()
+
+    def paintEvent(self, event):
+        color = QColor(palette()["page"])
+        clear = QColor(color)
+        clear.setAlpha(0)
+        soft = QColor(color)
+        soft.setAlpha(110)
+        gradient = QLinearGradient(0, 0, 0, max(1, self.height()))
+        # 前 3/5 只轻轻压一点，最后一段才压满：渐变全长 34px，若全程线性，
+        # 上面那截已经把整行文字染灰了一层。
+        gradient.setColorAt(0.0, clear)
+        gradient.setColorAt(0.6, soft)
+        gradient.setColorAt(1.0, color)
+        with QPainter(self) as painter:
+            painter.fillRect(self.rect(), gradient)
+
+
 class CenteredSettingsPage(QScrollArea):
     """Default settings template: a page intro and a centered, bounded form.
 
@@ -64,6 +97,7 @@ class CenteredSettingsPage(QScrollArea):
     """
 
     CONTENT_MAX_WIDTH = 640
+    EDGE_FADE_HEIGHT = 34
 
     def __init__(self, category, parent=None):
         super().__init__(parent)
@@ -87,7 +121,14 @@ class CenteredSettingsPage(QScrollArea):
         self.content_layout.setSpacing(20)
         self.canvas_layout.addWidget(self.content, 1, Qt.AlignmentFlag.AlignHCenter)
         self.setWidget(canvas)
+        # 渐隐挂在 viewport 上（不是 canvas）：滚动移动的是 canvas，挂在它上面
+        # 会跟着内容跑。viewport 的子控件不随滚动位移。
+        self._edge_fade = ScrollEdgeFade(self.viewport())
+        bar = self.verticalScrollBar()
+        bar.valueChanged.connect(self._sync_edge_fade)
+        bar.rangeChanged.connect(self._sync_edge_fade)
         self._sync_width()
+        self._sync_edge_fade()
 
     def _sync_width(self):
         available = self.viewport().width()
@@ -95,10 +136,22 @@ class CenteredSettingsPage(QScrollArea):
         self.canvas_layout.setContentsMargins(gutter, 28, gutter, 32)
         self.content.setFixedWidth(max(1, min(self.CONTENT_MAX_WIDTH, available - gutter * 2)))
 
+    def _sync_edge_fade(self, *args):
+        """只在"下面还有内容"时露出渐隐；到底或无需滚动时收起。"""
+        bar = self.verticalScrollBar()
+        more = bar.maximum() > 0 and bar.value() < bar.maximum()
+        height = min(self.EDGE_FADE_HEIGHT, max(0, self.viewport().height() // 3))
+        self._edge_fade.setGeometry(0, max(0, self.viewport().height() - height),
+                                    self.viewport().width(), height)
+        self._edge_fade.setVisible(more)
+        if more:
+            self._edge_fade.raise_()
+
     def viewportEvent(self, event):
         result = super().viewportEvent(event)
         if event.type() == QEvent.Type.Resize and hasattr(self, "content"):
             self._sync_width()
+            self._sync_edge_fade()
         return result
 
 

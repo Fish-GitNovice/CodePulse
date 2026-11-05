@@ -61,6 +61,9 @@ class AutomationService:
                 self.scheduler.pause_job(task_id)
             elif task['state'] == 'active' and job.next_run_time is None:
                 self.scheduler.resume_job(task_id)
+        # Scheduling is a core feature. Retire the previous plugin-wide gate,
+        # while preserving each task's own active/paused state.
+        (self.home / 'schedule.disabled').unlink(missing_ok=True)
         self.scheduler.resume()
 
     def _missed(self, event):

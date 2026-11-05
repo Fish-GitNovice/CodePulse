@@ -28,6 +28,10 @@ RUN_STATES = {'running': '执行中', 'completed': '已完成', 'partial': '部�
 
 class AutomationPage(QWidget):
     def paintEvent(self, event):
+        if theme.animation_enabled():
+            # The main panel already paints the correctly aligned wallpaper.
+            # A second opaque page fill would hide it beneath every task view.
+            return
         # 定时任务页铺满阅读区，底边就是窗口底边：底色沿窗口外形填充，
         # 否则下方两个圆角会被这层直角底色盖住。
         with QPainter(self) as painter:
@@ -63,6 +67,7 @@ class AutomationPage(QWidget):
         self.tasks_heading.setWordWrap(True)
         side.addWidget(self.tasks_heading)
         self.task_list = QListWidget()
+        self.task_list.viewport().setAutoFillBackground(False)
         self.task_list.setItemDelegate(TaskListDelegate(self.task_list))
         self.task_list.setWordWrap(True)
         self.task_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -108,6 +113,9 @@ class AutomationPage(QWidget):
         style_workspace(self)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
+
+    def _refresh_theme_palette(self):
+        style_workspace(self)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -393,6 +401,9 @@ class AutomationPage(QWidget):
 
 
 def open_automation(window):
+    from .desktop_plugins import close_plugins
+    close_plugins(window)
+    window._plugin_return = False
     window._close_settings_page()
     page = getattr(window, '_automation_page', None)
     if page is None or page.project != window.project:

@@ -9,7 +9,10 @@ from test_desktop_model_picker import app, client, settle  # noqa: F401
 @pytest.mark.parametrize('mode,idle', [(theme.DARK, SEND_IDLE_DARK), (theme.LIGHT, SEND_IDLE_LIGHT)])
 def test_empty_composer_keeps_a_visible_send_disc(client, mode, idle):
     """空输入时发送钮也得是一枚看得见的圆底，而不是一根悬空的箭头。"""
-    client.apply_theme(mode)
+    from theme_actions import choose_theme
+
+    # 走用户切换路径并保存选择，避免外观控制器恢复仍保存为浅色的偏好。
+    choose_theme(client, mode)
     settle(client)
     assert not client.send_button.isEnabled()
     image = client.send_button.grab().toImage()
@@ -37,3 +40,31 @@ def test_expanded_model_entry_draws_the_brand_mark(client, monkeypatch):
     assert not client.provider_menu.compact
     client.provider_menu.grab()
     assert rendered[-1] == 'model-logos/color/deepseek'
+
+
+@pytest.mark.parametrize('mode', [theme.DARK, theme.LIGHT])
+def test_composer_outline_reads_against_its_own_surface(app, mode):
+    """输入卡那一圈细线必须比卡面亮/暗得出读，不能和卡面同色。
+
+    深色档曾经直接用 `@border`(#2a2a2c)，比卡面 `@sheet`(#2c2c2e) 还暗两阶：
+    描边确实画了，屏幕上却是一条看不见的线（用户 2026-11-03 截图反馈
+    「输入框边缘没有线条」）。这里直接量渲染结果，把"线要看得出来"钉死。
+    """
+    from codepulse.glass.controls import LiquidPanel
+
+    theme.set_theme(mode)
+    panel = LiquidPanel(radius=24, strength=.8)
+    panel.setObjectName('composer')
+    panel.resize(240, 96)
+    image = panel.grab().toImage()
+    ratio = image.width() / max(1, panel.width())
+
+    def luma(x, y):
+        color = image.pixelColor(int(x), int(y))
+        return (color.red() + color.green() + color.blue()) / 3
+
+    surface = luma(image.width() / 2, image.height() / 2)
+    edge = luma(image.width() / 2, ratio * .5)
+    # 深色：线比卡面亮；浅色：线比卡面暗（白卡 + 中性灰描边）。
+    delta = edge - surface if mode == theme.DARK else surface - edge
+    assert delta >= 15, f'{mode} 档的 composer 描边读不出来：edge={edge:.0f} surface={surface:.0f}'

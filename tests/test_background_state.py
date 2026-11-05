@@ -390,3 +390,37 @@ def test_background_commit_can_retry_after_real_settings_access_error(persistent
     reopened.sync()
     assert reopened.status() == QSettings.Status.NoError
     assert reopened.value("background_fit") == "custom"
+
+
+class FadingWindow(WallpaperWindow):
+    """Real windows expose the crossfade hook; the plain stub deliberately does not."""
+
+    def __init__(self, settings):
+        super().__init__(settings)
+        self.fade_count = 0
+
+    def _start_background_fade(self):
+        self.fade_count += 1
+
+
+def test_changed_wallpaper_starts_one_crossfade_and_repeats_do_not(qapp, settings, tmp_path):
+    path = tmp_path / "selected.png"
+    save_picture(path, "blue")
+    settings.setValue("background_image", str(path))
+    window = FadingWindow(settings)
+    assert apply_saved_background(window)
+    assert window.fade_count == 1
+    # 同一个签名再调一次必须早退，否则每次主题刷新都会重新叠化一遍。
+    assert not apply_saved_background(window)
+    assert window.fade_count == 1
+    window.close()
+
+
+def test_window_without_crossfade_hook_still_applies(qapp, settings, tmp_path):
+    path = tmp_path / "selected.png"
+    save_picture(path, "blue")
+    settings.setValue("background_image", str(path))
+    window = WallpaperWindow(settings)
+    assert apply_saved_background(window)
+    assert window._background_pixmap.width() > 0
+    window.close()

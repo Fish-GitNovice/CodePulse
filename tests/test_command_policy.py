@@ -112,7 +112,9 @@ def test_agent_executes_routine_command_and_continues_without_prompt(tmp_path):
         async def stream(self, request):
             self.requests.append(request)
             if len(self.requests) == 1:
-                yield ToolCallComplete('version', 'run', {'command': 'python --version', 'timeout': 5})
+                # Approval/continuation is the contract here; shell startup may
+                # include the user's Windows cmd AutoRun environment hook.
+                yield ToolCallComplete('version', 'run', {'command': 'python --version', 'timeout': 30})
                 yield StreamEnd('tool_calls')
             else:
                 yield TextDelta('检查完成')

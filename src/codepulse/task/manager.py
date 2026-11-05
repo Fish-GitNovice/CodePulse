@@ -23,7 +23,7 @@ from dataclasses import asdict, dataclass, field
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any
 
-from ..agent.events import ToolPhase
+from ..agent_events import ToolPhase
 from ..conversation import Conversation
 from ..memory.manager import atomic_write
 from ..sessions import _message_from_dict, _message_to_dict

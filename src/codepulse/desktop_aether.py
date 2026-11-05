@@ -6,7 +6,7 @@ session, project and configuration controllers.
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QFontMetrics, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QShortcut
+from PySide6.QtGui import QFontMetrics, QKeySequence, QPainter, QPainterPath, QPen, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit, QPushButton, QScrollArea,
     QSizePolicy, QTabBar, QVBoxLayout, QWidget,
@@ -19,8 +19,8 @@ from .desktop_ui import (
     navigation_font,
 )
 from .desktop_typography import draw_sidebar_text, draw_text_centred, control_font, ui_px, set_ui_height
-from .desktop_scrollbars import RevealScrollBar
-from .glass.surface import permission_icon, window_corner_radius, window_surface_path
+from .desktop_scrollbars import RevealScrollBar, install_reveal_scrollbars
+from .glass.surface import permission_icon, window_corner_radius, window_surface_path, paint_panel_surface
 
 
 SETTINGS_GEAR = (Path(__file__).parent / "assets" / "settings-general.svg").read_text(encoding="utf-8").split("\n")[1]
@@ -36,34 +36,49 @@ SETTINGS_MODELS = (Path(__file__).parent / "assets" / "settings-models.svg").rea
 # 摆在一起不会有一枚比别的粗一圈。
 SETTINGS_PROFILE = (Path(__file__).parent / "assets" / "settings-profile.svg").read_text(encoding="utf-8").split("\n")[1]
 
+_ICONS_REGISTERED = False
+
+
 def glyph(name, color, dpr=1, size=18):
+    global _ICONS_REGISTERED
     from .desktop_workspace import ICONS, icon
-    ICONS.update({
-        "more": '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
-        "chat": '<path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8z"/>',
-        "settings_general": SETTINGS_GEAR,
-        "settings_models": SETTINGS_MODELS,
-        "settings_tools": SETTINGS_TOOLS,
-        "settings_profile": SETTINGS_PROFILE,
-        "settings": SETTINGS_GEAR,
-    })
+    # 注册只需一次：过去每次调用都重建这份七条目的 dict，侧栏每帧几十枚
+    # 图标 × 视频壁纸的 30fps 重绘，纯碎的每帧浪费。
+    if not _ICONS_REGISTERED:
+        ICONS.update({
+            "more": '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+            "chat": '<path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8z"/>',
+            "settings_general": SETTINGS_GEAR,
+            "settings_models": SETTINGS_MODELS,
+            "settings_tools": SETTINGS_TOOLS,
+            "settings_profile": SETTINGS_PROFILE,
+            "settings": SETTINGS_GEAR,
+        })
+        _ICONS_REGISTERED = True
     return icon(name, color, dpr, size=size)
 
 
 class NavigationSidebar(QFrame):
     # 悬浮账号栏（`AccountFooter`）：不进侧栏布局，由 resizeEvent 钉在底缘。
     account_footer = None
+    # 首次悬停时惰性查找并缓存（见 `_set_scrollbar_hover`）。
+    _navigation_scroll = None
 
     def _set_scrollbar_hover(self, hovered):
-        scroll = self.findChild(QScrollArea, 'navigationScroll')
+        # 缓存滚动区引用：进/出侧栏各查一次，不必每次都递归 findChild。
+        scroll = self._navigation_scroll
         if scroll is None:
-            return
+            scroll = self.findChild(QScrollArea, 'navigationScroll')
+            self._navigation_scroll = scroll
+            if scroll is None:
+                return
         bar = scroll.verticalScrollBar()
         if bar.property('sidebarHovered') == hovered:
             return
         bar.setProperty('sidebarHovered', hovered)
         bar.style().unpolish(bar)
         bar.style().polish(bar)
+        bar.sync_reveal()
         bar.update()
 
     def _place_account_footer(self):
@@ -103,6 +118,9 @@ class NavigationSidebar(QFrame):
         # WorkBuddy 就是这么收边的），一条 1px 灰线在白底上会把侧栏
         # 框成一个硬邦邦的方块（用户 2026-11-01 报「线条太明显」）。
         with QPainter(self) as painter:
+            if getattr(self.window(), "_wallpaper_effects_active", False):
+                paint_panel_surface(self, painter, "sidebar", divider=False)
+                return
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(self)))
             painter.fillPath(window_surface_path(self), theme.token_color("sidebar"))
 
@@ -119,9 +137,10 @@ class StarterButton(QPushButton):
     def paintEvent(self, event):
         with QPainter(self) as p:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            theme.paint_surface(p, self.rect(), 10, border="border",
-                                fill=theme.token_color("hover" if self.underMouse() or self.hasFocus()
-                                                       else "sheet"))
+            hovered = self.underMouse() or self.hasFocus()
+            if not theme.paint_animation_surface(self, p, self.rect(), 10, hover=hovered):
+                theme.paint_surface(p, self.rect(), 10, border="border",
+                                    fill=theme.token_color("hover" if hovered else "sheet"))
             glyph(self.symbol, theme.token("accent"), self.devicePixelRatioF()).paint(p, 12, 14, 18, 18)
             p.setPen(theme.token_color("ink_soft"))
             p.setFont(ui_font(15, 500))
@@ -152,8 +171,11 @@ class NavigationButton(QPushButton):
             # 悬停/选中底一律圆角：侧栏底部的「设置」以前画直角矩形，比上面
             # 每一项都硬一截，用户报过「就它是方角」。
             radius = 8 if self.compact else 10
+            color = theme.token_color(fill)
+            if getattr(self.window(), "_wallpaper_effects_active", False):
+                color.setAlpha(65 if self.elevated or fill == "session_selected" else 0)
             # 只有抬起的那一档有边线；边线整格落在形状内侧（`paint_surface`）。
-            theme.paint_surface(p, self.rect(), radius, fill=theme.token_color(fill),
+            theme.paint_surface(p, self.rect(), radius, fill=color,
                                 border="border" if self.elevated else None)
             ink = "ink_soft"
             icon_size = 16 if self.compact else 20
@@ -201,15 +223,16 @@ class ProjectRow(KeyboardFocusMixin, QPushButton):
     FOLDER_LEFT = 12
     TEXT_LEFT = 36
     ICON_SIZE = 16
-    # 行尾两枚动作的命中区：比字形宽，方便点中；右边缘留 10px 呼吸位。
+    # 行尾动作的命中区：比字形宽，方便点中；右边缘留 10px 呼吸位。
+    # 标题要让出的宽度由 `_action_reserve()` 按**实际有几枚动作**算——默认
+    # 工作区一枚都没有，别白留两枚的宽度。
     ACTION_SIZE = 20
     ACTION_RIGHT = 10
     ACTION_GAP = 4
-    ACTION_RESERVE = ACTION_RIGHT + ACTION_SIZE * 2 + ACTION_GAP + 2
     NEW_GLYPH = 17
     MORE_GLYPH = 15
 
-    def __init__(self, title, count, *, expanded=False, symbol="folder"):
+    def __init__(self, title, count, *, expanded=False, symbol="folder", new_session=True):
         super().__init__(title)
         self.count = count
         self.symbol = symbol
@@ -221,7 +244,13 @@ class ProjectRow(KeyboardFocusMixin, QPushButton):
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setObjectName("projectTreeRow")
-        self.setAccessibleName(f"{title}，{count} 条会话，行尾可新建会话或打开空间菜单")
+        # 行尾动作是**能力**不是装饰：默认工作区本来就没有「+」（它自己就是新会话
+        # 的兜底去处，再放一枚等于重复「新任务」），没有菜单的空间也没有「⋯」。
+        # 两个属性都为空的行，悬停只铺一层胶囊底，不出现任何图标。
+        self.setProperty("newAction", bool(new_session))
+        self.setAccessibleName(
+            f"{title}，{count} 条会话" if not new_session
+            else f"{title}，{count} 条会话，行尾可新建会话或打开空间菜单")
         self.setProperty("expanded", expanded)
         # 只有真的挂了菜单的空间行才画「⋯」——默认工作区没有右键菜单。
         self.setProperty("menuAction", False)
@@ -238,15 +267,29 @@ class ProjectRow(KeyboardFocusMixin, QPushButton):
         return "folder_open" if self.property("expanded") else "folder_closed"
 
     def _action_rects(self):
+        """行尾动作的命中区，按能力拼：先「⋯」占最右，再往前排「+」。
+
+        没有任何能力的行返回空字典——默认工作区就是这样，它既不能新建（本身
+        就是新会话的去处）也没有空间菜单，悬停时行尾必须是空的。
+        """
         top = (self.height() - self.ACTION_SIZE) / 2
-        more = QRectF(self.width() - self.ACTION_RIGHT - self.ACTION_SIZE, top,
-                      self.ACTION_SIZE, self.ACTION_SIZE)
-        new = QRectF(more.left() - self.ACTION_GAP - self.ACTION_SIZE, top,
-                     self.ACTION_SIZE, self.ACTION_SIZE)
-        rects = {"new": new}
+        rects = {}
+        right = self.width() - self.ACTION_RIGHT
         if self.property("menuAction"):
-            rects["more"] = more
+            rects["more"] = QRectF(right - self.ACTION_SIZE, top,
+                                   self.ACTION_SIZE, self.ACTION_SIZE)
+            right -= self.ACTION_SIZE + self.ACTION_GAP
+        if self.property("newAction"):
+            rects["new"] = QRectF(right - self.ACTION_SIZE, top,
+                                  self.ACTION_SIZE, self.ACTION_SIZE)
         return rects
+
+    def _action_reserve(self):
+        """标题右侧要给动作让出的宽度；没有动作时只留右内边距。"""
+        count = len(self._action_rects())
+        if not count:
+            return self.ACTION_RIGHT + 4
+        return self.ACTION_RIGHT + count * self.ACTION_SIZE + (count - 1) * self.ACTION_GAP + 2
 
     def _shows_actions(self):
         """行尾动作只在鼠标悬停（或按住）时露出来。
@@ -254,8 +297,10 @@ class ProjectRow(KeyboardFocusMixin, QPushButton):
         键盘焦点那一路已经去掉：用户要的是"鼠标放上去才显示"，Tab 停在行上
         不该把「+」「⋯」顶出来。键盘用户走的是同一份右键菜单（菜单键 /
         Shift+F10），行尾这两枚本来就是鼠标入口。
+
+        行尾没有任何能力时（默认工作区）永远返回 False：悬停只铺胶囊底。
         """
-        return self.underMouse() or self._action_armed != ""
+        return bool(self._action_rects()) and (self.underMouse() or self._action_armed != "")
 
     def _hit_action(self, point):
         """命中判定：不看悬停。合成点击（和辅助输入）落在这一小块时也要生效。"""
@@ -340,7 +385,7 @@ class ProjectRow(KeyboardFocusMixin, QPushButton):
             name_font = navigation_font(13)
             p.setFont(name_font)
             p.setPen(theme.token_color("session_title"))
-            width = max(1, self.width() - self.TEXT_LEFT - self.ACTION_RESERVE)
+            width = max(1, self.width() - self.TEXT_LEFT - self._action_reserve())
             draw_sidebar_text(p, QRectF(self.TEXT_LEFT, area.top(), width, area.height()),
                               elide(self.text(), name_font, width))
             if self._shows_actions():
@@ -768,7 +813,21 @@ class NavigationViewport(QWidget):
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
+            if getattr(self.window(), "_wallpaper_effects_active", False):
+                paint_panel_surface(self, painter, "sidebar", divider=False)
+                return
             painter.fillRect(event.rect(), theme.token_color('sidebar'))
+
+
+class NavigationScrollBar(RevealScrollBar):
+    def reveal_target(self):
+        return 1.0 if self.property('sidebarHovered') or self.isSliderDown() else 0.0
+
+    def sync_reveal(self):
+        # Sidebar hover has always exposed its handle immediately; retain that
+        # behavior while sharing transparent overlay geometry with other views.
+        self._fade.stop()
+        self._on_fade(self.reveal_target())
 
 
 class NavigationScroll(QScrollArea):
@@ -777,6 +836,8 @@ class NavigationScroll(QScrollArea):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setViewport(NavigationViewport(self))
+        self.setVerticalScrollBar(NavigationScrollBar(self))
+        install_reveal_scrollbars(self, width=RevealScrollBar.HANDLE_WIDTH + 2)
 
     def forward_wheel_from(self, viewport):
         viewport.installEventFilter(self)
@@ -910,9 +971,17 @@ def build_navigation(n):
     w.schedules_button.setCheckable(True)
     w.schedules_button.setProperty("navigationGlyph", "clock")
     w.schedules_button.setAccessibleName("定时任务")
-    w.schedules_button.setToolTip("查看、暂停、恢复定时任务与执行结果")
+    w.schedules_button.setToolTip("管理计划、提醒与执行记录")
     w.schedules_button.clicked.connect(w._open_automation)
     header_layout.addWidget(w.schedules_button)
+    w.plugins_button = NavigationButton("插件", "settings_tools")
+    w.plugins_button.setObjectName("aetherPlugins")
+    w.plugins_button.setCheckable(True)
+    w.plugins_button.setProperty("navigationGlyph", "settings_tools")
+    w.plugins_button.setAccessibleName("插件")
+    w.plugins_button.setToolTip("管理和配置可选扩展")
+    w.plugins_button.clicked.connect(w._open_plugins)
+    header_layout.addWidget(w.plugins_button)
     side.addWidget(header)
     side.addSpacing(8)
     # Only this outer viewport scrolls: spaces, their chats and recent chats
@@ -922,8 +991,7 @@ def build_navigation(n):
     w.navigation_scroll.setFrameShape(QFrame.Shape.NoFrame)
     w.navigation_scroll.setWidgetResizable(True)
     w.navigation_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-    # Reserve the narrow scrollbar gutter even when every row fits, so the
-    # section widths stay at their shorter size as content expands/collapses.
+    # Overlay the narrow handle on the viewport; no separate framed gutter.
     w.navigation_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
     navigation_bar = w.navigation_scroll.verticalScrollBar()
     navigation_bar.setProperty('sidebarHovered', False)
@@ -1127,19 +1195,7 @@ def refresh_navigation(n):
         "QScrollArea#projectTree { background:transparent; border:0; }"
         "QScrollArea#projectTree > QWidget > QWidget { background:transparent; }"
         "QScrollArea#navigationScroll { background:transparent; border:0; }"
-        "QScrollArea#navigationScroll > QWidget > QWidget { background:transparent; }"
-        f"QScrollArea#navigationScroll QScrollBar:vertical {{ width:{RevealScrollBar.HANDLE_WIDTH + 2}px; margin:0; background:transparent; }}"
-        "QScrollArea#navigationScroll QScrollBar::handle:vertical { background:transparent; margin:0 1px; border-radius:2px; }"
-        "QScrollArea#navigationScroll QScrollBar[sidebarHovered=\"true\"]::handle:vertical:enabled { background:@faint; }"
-        "QScrollArea#navigationScroll QScrollBar[sidebarHovered=\"true\"]::handle:vertical:enabled:hover { background:@muted; }"
-        "QScrollArea#navigationScroll QScrollBar::handle:vertical:disabled { background:transparent; }")
-    # The scrollbar's transparent gutter is outside the viewport. Fill its
-    # container too, or every range change still repaints the window behind it.
-    gutter = w.navigation_scroll.verticalScrollBar().parentWidget()
-    palette = gutter.palette()
-    palette.setColor(QPalette.ColorRole.Window, theme.token_color('sidebar'))
-    gutter.setPalette(palette)
-    gutter.setAutoFillBackground(True)
+        "QScrollArea#navigationScroll > QWidget > QWidget { background:transparent; }")
     for button in w.navigation_sidebar.findChildren(QPushButton):
         name = button.property("navigationGlyph")
         if name:

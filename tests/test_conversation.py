@@ -101,3 +101,38 @@ def test_message_chars_without_response_items_is_unchanged():
     c.add_assistant("回复", tool_uses=[ToolUseBlock("tu_1", "run", {"command": "ls"}, "{}")])
     assert _message_chars(c.history[0]) == len("你好")
     assert _message_chars(c.history[1]) == len("回复") + len('{"command": "ls"}')
+
+
+def test_units_are_incremental_and_invalidate_on_replacement():
+    """上下文总量按 append 增量维护；整表替换（加载/压缩）后必须重算。"""
+    from codepulse.conversation import _message_units
+
+    c = Conversation()
+    for index in range(40):
+        c.add_user(f"问题 {index} " * 20)
+        c.add_assistant(f"回答 {index} " * 60)
+    expected = sum(_message_units(m) for m in c.history)
+    assert c.units() == expected
+    assert c.estimate_tokens() == expected
+
+    c.add_user("再补一句")
+    expected += _message_units(c.history[-1])
+    assert c.units() == expected, "append 后缓存要跟着加，而不是留到下次重扫"
+
+    c.replace_messages(c.history[:2])
+    assert c.units() == sum(_message_units(m) for m in c.history)
+
+
+def test_units_hit_does_not_rescan_a_long_history():
+    """命中缓存后连读 200 次也要远快于一次全量扫描（切换会话就靠这个）。"""
+    from time import perf_counter
+
+    c = Conversation()
+    for index in range(400):
+        c.add_user("问题" * 50)
+        c.add_assistant("回答" * 100)
+    total = c.units()
+    started = perf_counter()
+    for _ in range(200):
+        assert c.estimate_tokens() == total
+    assert perf_counter() - started < 0.2

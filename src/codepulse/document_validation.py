@@ -210,13 +210,17 @@ def _validate_file(path, cancelled=None):
         if report['size'] > DOCUMENT_SIZE_LIMIT:
             raise ValueError('自动校验上限为 32 MB，请拆分后检查')
         suffix = path.suffix.lower()
-        if suffix in {'.docx', '.xlsx', '.xlsm'}:
+        if suffix in {'.docx', '.xlsx', '.xlsm', '.pptx'}:
             _check_package(path)
             with ZipFile(path) as archive:
                 if archive.testzip():
                     raise ValueError('Office 压缩包校验失败')
             report['checks'].append('Office 真实压缩包及 CRC 校验')
-        if suffix == '.docx':
+        if suffix == '.pptx':
+            from .presentation_validation import inspect_presentation
+            report.update(inspect_presentation(path, cancelled))
+            report['checks'].append('PowerPoint 页面、标题、备注、表格与图表结构重新解析；规格须另用 presentation checks 核验')
+        elif suffix == '.docx':
             from docx import Document
             document = Document(path)
             report.update(paragraphs=len(document.paragraphs), tables=len(document.tables),

@@ -52,12 +52,29 @@ def request(method, project, arguments=None, *, home=None, timeout=60):
     return result['result']
 
 
+def _resume_legacy_scheduler(home):
+    """Retire the plugin-wide pause in an already-running older daemon."""
+    marker = home / 'schedule.disabled'
+    if not marker.exists():
+        return
+    try:
+        request('schedule_plugin', home, {'enabled': True}, home=home)
+    except AutomationError as exc:
+        if str(exc) != '未知自动化操作':
+            raise
+        # Daemons predating that interface never used a plugin-wide pause.
+    marker.unlink(missing_ok=True)
+
+
 def ensure_service(*, home=None):
     home = ensure_home(Path(home or automation_home()))
     try:
-        return request('health', home, home=home, timeout=1)
+        health = request('health', home, home=home, timeout=1)
     except AutomationUnavailable:
         pass
+    else:
+        _resume_legacy_scheduler(home)
+        return health
     executable = Path(sys.executable)
     if os.name == 'nt' and (executable.parent / 'pythonw.exe').exists():
         executable = executable.parent / 'pythonw.exe'
@@ -75,9 +92,12 @@ def ensure_service(*, home=None):
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
         try:
-            return request('health', home, home=home, timeout=.5)
+            health = request('health', home, home=home, timeout=.5)
         except AutomationUnavailable:
             time.sleep(.1)
+        else:
+            _resume_legacy_scheduler(home)
+            return health
     raise AutomationUnavailable(f'自动化后台启动失败；诊断日志：{home / "service.log"}')
 
 

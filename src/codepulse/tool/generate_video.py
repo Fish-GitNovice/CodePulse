@@ -1,10 +1,7 @@
 """Generate and publish one video through a configured remote ComfyUI workflow."""
 import json
 
-from ..comfyui_video import (VIDEO_SUFFIXES, generate_video, load_video_config, requested_duration,
-                             video_config_path, video_duration)
 from ..config import ConfigError
-from ..image_generation import ImageGenerationError
 from ..mutations import BackupError, backup, run_mutation
 from .base import BaseTool, Result, schema
 
@@ -48,6 +45,11 @@ class GenerateVideo(BaseTool):
         self.trust_path = None
 
     async def _execute(self, args):
+        # 与生图同理：视频生成是低频重操作，ComfyUI 客户端与 httpx 只在真正
+        # 调用时加载，不让一个登记动作拖慢启动。
+        from ..comfyui_video import (VIDEO_SUFFIXES, generate_video, load_video_config,
+                                     requested_duration, video_config_path, video_duration)
+        from ..image_generation import ImageGenerationError
         if not args["prompt"].strip() or len(args["prompt"]) > 32000:
             return Result("视频描述需要为 1–32000 字符。", True, "invalid_arguments")
         path = self.path(args["path"])

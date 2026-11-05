@@ -186,7 +186,8 @@ def test_stop_cancels_active_search(monkeypatch, tmp_path):
     assert result.code == "timeout" and cancelled == [True]
 
 
-def test_agent_executes_search_then_reads_page_then_answers(monkeypatch, tmp_path):
+@pytest.mark.parametrize('tool_loading', ['full', 'adaptive'])
+def test_agent_executes_search_then_reads_page_then_answers(monkeypatch, tmp_path, tool_loading):
     async def request(*args, **kwargs):
         return SEARCH_HTML
     async def fetch(url):
@@ -199,11 +200,16 @@ def test_agent_executes_search_then_reads_page_then_answers(monkeypatch, tmp_pat
             self.requests = []
         async def stream(self, request):
             self.requests.append(request)
-            if len(self.requests) == 1:
+            index = len(self.requests) - int(tool_loading == 'adaptive')
+            if index == 0:
+                assert 'web_search' in request.system.environment
+                yield ToolCallComplete('discover-web', 'discover_tools', {'names': ['web_search', 'web_fetch']})
+                yield StreamEnd('tool_calls')
+            elif index == 1:
                 assert {"web_search", "web_fetch"} <= {t["name"] for t in request.tools}
                 yield ToolCallComplete("search", "web_search", {"query": "玉林 2026-10-19 天气"})
                 yield StreamEnd("tool_calls")
-            elif len(self.requests) == 2:
+            elif index == 2:
                 # 成功结果直接是 web_search 自己的负载（无 JSON 包装）
                 payload = json.loads(request.messages[-1].tool_results[0].content)
                 assert payload["results"][0]["url"] == "https://example.com/weather"
@@ -219,11 +225,11 @@ def test_agent_executes_search_then_reads_page_then_answers(monkeypatch, tmp_pat
     conversation = Conversation()
     conversation.add_user("明天玉林天气怎么样")
     async def run():
-        agent = Agent(provider, new_default_registry(tmp_path), cwd=tmp_path,
+        agent = Agent(provider, new_default_registry(tmp_path), cwd=tmp_path, tool_loading=tool_loading,
                       permission_engine=PermissionEngine(tmp_path, mode="acceptEdits", user_dir=tmp_path / "home"))
         return [event async for event in agent.run(conversation)]
     events = asyncio.run(run())
-    assert len(provider.requests) == 3 and events[-1].done
+    assert len(provider.requests) == 3 + int(tool_loading == 'adaptive') and events[-1].done
     assert "天气来源" in conversation.history[-1].content
     assert all(not event.tool.result.is_error for event in events if event.tool and event.tool.result)
 

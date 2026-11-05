@@ -36,6 +36,20 @@ SEND_FILL_HOVER = QColor("#3b73d4")
 SEND_IDLE_DARK = QColor("#4b5e82")
 SEND_IDLE_LIGHT = QColor("#cdd2d9")
 
+# composer 卡片那一圈细线。深色档**不能**直接取 `@border`：它是 #2a2a2c，比
+# 卡面 `@sheet`(#2c2c2e) 还暗两阶——线确实画了，但和卡面同色，屏幕上等于没线
+# （用户 2026-11-03 截图：输入框没有边缘）。这跟深色 `@divider` 当初从
+# `@border` 里独立出来是同一个毛病，取值也照它的口径：比卡面亮一档（#3f3f43，
+# 灰阶差 19），刚好读成"这儿有一条边"，再亮就变成一道实线框。
+# 浅色档沿用原来的 #e2e2e2——中性灰，不用带蓝调的 `@border`（白底上会泛冷色）。
+COMPOSER_OUTLINE_DARK = QColor("#3f3f43")
+COMPOSER_OUTLINE_LIGHT = QColor("#e2e2e2")
+
+
+def composer_outline() -> QColor:
+    """composer 卡片描边色：跟着当前档位走。"""
+    return COMPOSER_OUTLINE_DARK if theme.is_dark() else COMPOSER_OUTLINE_LIGHT
+
 
 def send_fill(hover: bool = False) -> QColor:
     """发送圆底的填充色：深色档取语义 accent，浅色档沿用天蓝。"""
@@ -62,6 +76,8 @@ class LiquidPanel(QFrame):
         with QPainter(self) as painter:
             name = self.objectName()
             if name == "fileAttachmentChip":
+                if theme.paint_animation_surface(self, painter, self.rect(), self.radius):
+                    return
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("field") if theme.is_dark() else QColor("#f2f2f2"))
@@ -81,30 +97,48 @@ class LiquidPanel(QFrame):
         """A uniform paper surface with a fine, neutral outline."""
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         frame = QRectF(self.rect())
-        theme.paint_surface(painter, frame, self.radius, border=None,
-                            fill=theme.token_color("sheet"))
+        if theme.paint_animation_surface(self, painter, frame, self.radius, backdrop=True):
+            if self.property("attachmentDropActive"):
+                theme.paint_outline(painter, frame, self.radius, 'focus')
+            return
+        fill = theme.token_color("sheet")
+        theme.paint_surface(painter, frame, self.radius, border=None, fill=fill)
         if self.property("attachmentDropActive"):
             theme.paint_surface(painter, frame, self.radius,
                                 fill=theme.token_color("selected"), border="focus")
         else:
-            theme.paint_outline(painter, frame, self.radius,
-                                theme.token_color("border") if theme.is_dark() else QColor("#e2e2e2"))
+            theme.paint_outline(painter, frame, self.radius, composer_outline())
 
     def paint_composer_glow(self, painter, bounds):
         """Paint outside the card on its stage, keeping text sharp and layout intact."""
-        painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(Qt.PenStyle.NoPen)
-        shadow = theme.token_color("shadow")
-        shadow.setAlpha(3 if theme.is_dark() else 1)
-        painter.setBrush(shadow)
-        # 光晕跟着卡片的同一张设备像素网格走，外缘才不会有两层半格灰。
+        # 14 层极淡的同心辉光只跟卡片尺寸/圆角/主题有关：动态壁纸模式下舞台
+        # 每帧重绘都要重画一遍，先渲成位图再贴。
+        from ..desktop_ui import cached_overlay_pixmap, paint_device_ratio
         card = theme.inside_stroke_rect(painter, bounds, 0).translated(0, 2)
-        for step in range(14, 0, -1):
-            spread = step * .75
-            painter.drawRoundedRect(card.adjusted(-spread, -spread, spread, spread),
-                                    self.radius + spread, self.radius + spread)
+        pad = 11  # 覆盖最外层 spread = 14 × .75 = 10.5 的外扩。
+        dpr = paint_device_ratio(painter)
+        image = cached_overlay_pixmap(
+            ('composerGlow', round(card.width()), round(card.height()), self.radius,
+             theme.is_dark(), round(dpr, 3)),
+            card.size() + QSize(2 * pad, 2 * pad), dpr,
+            lambda p: _paint_glow_layers(p, QRectF(pad, pad, card.width(), card.height()),
+                                         self.radius, theme.is_dark()))
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.drawImage(QPointF(card.left() - pad, card.top() - pad), image)
         painter.restore()
+
+
+def _paint_glow_layers(painter, card, radius, dark):
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    shadow = theme.token_color("shadow")
+    shadow.setAlpha(3 if dark else 1)
+    painter.setBrush(shadow)
+    for step in range(14, 0, -1):
+        spread = step * .75
+        painter.drawRoundedRect(card.adjusted(-spread, -spread, spread, spread),
+                                radius + spread, radius + spread)
 
 
 class LiquidButton(QPushButton):

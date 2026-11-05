@@ -1,7 +1,7 @@
 """The entire reading surface scrolls, including its centered side margins."""
 import pytest
 from types import SimpleNamespace
-from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QPlainTextEdit, QTextBrowser
@@ -50,6 +50,7 @@ def test_blank_side_margins_scroll_like_the_message_viewport(transcript, angle, 
     middle = bar.maximum() // 2
     bar.setValue(middle)
     wheel(transcript.viewport(), transcript.viewport().rect().center(), angle=angle)
+    QTest.qWait(180)
     native_value = bar.value()
     assert native_value != middle
     bar.setValue(middle)
@@ -60,6 +61,7 @@ def test_blank_side_margins_scroll_like_the_message_viewport(transcript, angle, 
     assert transcript.rect().contains(point) and not viewport.contains(point)
     assert transcript.childAt(point) is None  # This is a frame margin, not a child scroll area.
     assert wheel(transcript, point, angle=angle)
+    QTest.qWait(180)
     assert bar.value() == native_value
     assert not transcript.follow_bottom
 
@@ -124,10 +126,113 @@ def test_real_window_side_margins_scroll_without_moving_composer(qapp, monkeypat
             bar.setValue(bar.maximum() // 2)
             before = bar.value()
             assert wheel(receiver, point)
+            QTest.qWait(180)
             assert bar.value() > before
             assert window.composer.geometry() == composer
             assert bar.mapTo(window, QPoint()) == scrollbar_position
     finally:
+        window.close()
+        window.deleteLater()
+        qapp.processEvents()
+
+
+def test_wheel_moves_in_multiple_frames_and_reverses_without_old_tail(transcript):
+    bar = transcript.verticalScrollBar()
+    bar.setValue(bar.maximum() // 2)
+    before = bar.value()
+    values = []
+    bar.valueChanged.connect(values.append)
+    try:
+        wheel(transcript.viewport(), transcript.viewport().rect().center())
+        assert bar.value() == before  # Do not jump a whole notch synchronously.
+        QTest.qWait(55)
+        assert before < bar.value() < transcript._wheel_scroll.target
+        reverse_at = bar.value()
+        wheel(transcript.viewport(), transcript.viewport().rect().center(), angle=120)
+        QTest.qWait(180)
+        assert bar.value() < reverse_at
+        assert len(set(values)) >= 5
+        assert not transcript._wheel_scroll.timer.isActive()
+    finally:
+        bar.valueChanged.disconnect(values.append)
+
+
+def test_drag_and_programmatic_navigation_cancel_pending_wheel_motion(transcript):
+    bar = transcript.verticalScrollBar()
+    bar.setValue(bar.maximum() // 2)
+    wheel(transcript.viewport(), transcript.viewport().rect().center())
+    bar.setSliderDown(True)
+    assert not transcript._wheel_scroll.timer.isActive()
+    bar.setValue(300)
+    bar.setSliderDown(False)
+    QTest.qWait(180)
+    assert bar.value() == 300
+    wheel(transcript.viewport(), transcript.viewport().rect().center())
+    bar.setValue(450)
+    QTest.qWait(180)
+    assert bar.value() == 450
+
+
+def test_upward_easing_leaves_follow_mode_before_the_bottom_tolerance(transcript):
+    from time import monotonic
+    bar = transcript.verticalScrollBar()
+    bar.setValue(bar.maximum())
+    assert transcript.follow_bottom
+    wheel(transcript.viewport(), transcript.viewport().rect().center(), angle=120)
+    controller = transcript._wheel_scroll
+    # Advance just the first small frame, while still inside the old follow
+    # threshold. A streaming layout commit must not schedule a jump back down.
+    controller.started = monotonic() - .01
+    controller.advance()
+    assert 0 < bar.maximum() - bar.value() < 24
+    assert not transcript.follow_bottom
+    transcript._schedule_scroll()
+    assert not transcript._scroll_timer.isActive()
+    QTest.qWait(180)
+    assert not transcript.follow_bottom
+    assert bar.value() < bar.maximum()
+
+
+def test_wheel_notches_accumulate_and_touchpad_stops_wheel_easing(transcript):
+    bar = transcript.verticalScrollBar()
+    bar.setValue(bar.maximum() // 2)
+    before = bar.value()
+    point = transcript.viewport().rect().center()
+    for _ in range(3):
+        wheel(transcript.viewport(), point)
+    target = transcript._wheel_scroll.target
+    assert target - before == 3 * QApplication.wheelScrollLines() * bar.singleStep()
+    QTest.qWait(180)
+    assert bar.value() == target
+    wheel(transcript.viewport(), point)
+    wheel(transcript.viewport(), point, angle=0, pixels=-20)
+    assert not transcript._wheel_scroll.timer.isActive()
+    touchpad_at = bar.value()
+    QTest.qWait(180)
+    assert bar.value() == touchpad_at
+
+
+def test_accepted_child_wheel_notifies_wallpaper_activity(qapp, monkeypatch, tmp_path):
+    from unittest.mock import Mock
+    from codepulse import desktop_glass
+    providers = [SimpleNamespace(name='local', model='offline')]
+    monkeypatch.setattr(desktop_glass, 'load', lambda _: SimpleNamespace(providers=providers))
+    window = desktop_glass.SilverDesktopApp(tmp_path)
+    window.user_config_path = tmp_path / 'user-config.yaml'
+    try:
+        window.show()
+        window._set_chat_mode(True)
+        window._start_message('assistant', 'Long reply.\n\n' * 150)
+        QTest.qWait(40)
+        note_input = Mock()
+        window._wallpaper_motion = SimpleNamespace(note_input=note_input)
+        view = window.transcript
+        view._scroll_timer.stop()
+        view.verticalScrollBar().setValue(300)
+        assert wheel(view.viewport(), view.viewport().rect().center())
+        assert any(call.args == (QEvent.Type.Wheel,) for call in note_input.call_args_list)
+    finally:
+        window.__dict__.pop('_wallpaper_motion', None)
         window.close()
         window.deleteLater()
         qapp.processEvents()

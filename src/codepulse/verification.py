@@ -146,7 +146,7 @@ class CompletionTracker:
                     latest_file_checks[path] = passed
         failed_paths = {condition['path'] for key, passed in latest_conditions.items()
                         if not passed and (condition := json.loads(key)).get('path')
-                        and condition.get('kind') in {'file', 'file_contains', 'json_value'}}
+                        and condition.get('kind') in {'file', 'file_contains', 'json_value', 'presentation'}}
         def covered(op):
             # Unrelated successful checks cannot clear an unchecked operation.
             for report in self.checks:
@@ -190,7 +190,7 @@ class CompletionTracker:
             *(op['target'] for op in operations if not op['failed'] and op['tool'] in {'write', 'edit'}),
             *(str((self.project / check['evidence']['path']).resolve()) for report in self.checks
               for check in report.get('checks', []) if check.get('evidence', {}).get('path')
-              and check.get('kind') in {'file', 'file_contains', 'json_value'})]))
+              and check.get('kind') in {'file', 'file_contains', 'json_value', 'presentation'})]))
         delivery = ({'artifacts': artifacts, 'verified_operations': verified}
                     if operations or self.checks or self.unverified_artifacts else {})
         return {'status': status, 'checks': self.checks[-20:], 'failed_operations': failures,
@@ -206,7 +206,7 @@ class CompletionTracker:
         condition = dict(check.get('condition') or {
             'kind': check.get('kind'),
             **{key: evidence[key] for key in ('path', 'contains', 'key', 'page_id', 'tool_id') if key in evidence}})
-        if check.get('kind') in {'file', 'file_contains', 'json_value'}:
+        if check.get('kind') in {'file', 'file_contains', 'json_value', 'presentation'}:
             condition.pop('tool_id', None)
             if condition.get('path'):
                 condition['path'] = str((self.project / condition['path']).resolve())

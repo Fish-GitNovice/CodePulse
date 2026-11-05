@@ -98,6 +98,12 @@ class Conversation:
     _anchor_input_tokens: int | None = field(default=None, repr=False)
     _anchor_units: int = field(default=0, repr=False)
     _anchor_overhead_tokens: int = field(default=0, repr=False)
+    # 估算单位总量的增量缓存。按「列表身份 + 已计入条数」校验：直接整体替换
+    # history（加载旧档案、压缩）时自动失效重算，append 时只加新消息这一条。
+    # 冷启动扫一遍长历史要 100~3000 ms，切换会话时这一次不能落在 GUI 线程上。
+    _units: int = field(default=0, repr=False, compare=False)
+    _units_count: int = field(default=0, repr=False, compare=False)
+    _units_list: int = field(default=0, repr=False, compare=False)
 
     @classmethod
     def from_messages(cls, messages: list[Message], on_append=None, on_replace=None) -> "Conversation":
@@ -120,7 +126,24 @@ class Conversation:
             message.created_at = time.time()
         # Persist before publishing the message to the in-memory history.
         self._notify(self.on_append, message)
+        if self._units_list == id(self.history) and self._units_count == len(self.history):
+            self._units += _message_units(message)
+            self._units_count += 1
         self.history.append(message)
+
+    def units(self) -> int:
+        """全历史的估算单位总量；一次全量扫描后随 append 增量维护。
+
+        上下文环、轮次预算都读这里。没有缓存时（刚读入档案）这次扫描照常发生，
+        但调用方可以把它放在后台线程（见 desktop_conversations 的加载器），
+        避免切到长会话时在 GUI 线程上重扫几十 MB 正文。
+        """
+        history = self.history
+        if self._units_list != id(history) or self._units_count != len(history):
+            self._units = sum(_message_units(m) for m in history)
+            self._units_list = id(history)
+            self._units_count = len(history)
+        return self._units
 
     def add_assistant(
         self,
@@ -179,12 +202,14 @@ class Conversation:
         OpenAI 的 prompt_tokens 已含 cached_tokens，两者相加的口径必须对齐。
         """
         self._anchor_input_tokens = input_tokens + output_tokens + (0 if input_includes_cache else cache_read + cache_creation)
-        self._anchor_units = sum(_message_units(m) for m in (self.history if messages is None else messages))
+        self._anchor_units = (self.units() if messages is None
+                              else sum(_message_units(m) for m in messages))
         self._anchor_overhead_tokens = request_overhead_tokens
 
     def estimate_tokens(self, messages: list[Message] | None = None, *, overhead_tokens: int | None = None) -> int:
         """按真实 usage 锚点和估算单位变化推算当前请求的上下文量。"""
-        units = sum(_message_units(m) for m in (self.history if messages is None else messages))
+        units = (self.units() if messages is None
+                 else sum(_message_units(m) for m in messages))
         if self._anchor_input_tokens is None:
             estimate = units
             previous_overhead = 0
@@ -206,6 +231,7 @@ class Conversation:
         """用压缩后的历史替换当前历史，并清空旧 usage 锚点。"""
         self._notify(self.on_replace, messages)
         self.history = deepcopy(messages)
+        self._units = self._units_count = self._units_list = 0
         self._anchor_input_tokens = None
         self._anchor_units = 0
         self._anchor_overhead_tokens = 0

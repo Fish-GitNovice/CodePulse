@@ -101,6 +101,7 @@ def scroll_page():
     scroll = QScrollArea()
     scroll.setWidgetResizable(True)
     scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+    scroll.viewport().setAutoFillBackground(False)
     scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     body = QWidget()
     scroll.setWidget(body)
@@ -525,7 +526,7 @@ class TaskForm(QWidget):
 
 
 def style_workspace(page):
-    theme.style_widget(page,
+    template = (
         'QWidget#automationPage, QWidget#taskContent { background:transparent; color:@ink; }'
         'QWidget#taskSidebar { background:transparent; border-right:1px solid @border; }'
         'QLabel { color:@ink; background:transparent; border:0; }'
@@ -572,3 +573,11 @@ def style_workspace(page):
         ' QScrollArea#taskFormScroll QScrollBar::sub-page:vertical { background:transparent; }'
         'QScrollArea > QWidget > QWidget { background:transparent; }'
         'QTextBrowser { background:transparent; color:@ink; border:0; padding:0; }')
+    if theme.animation_enabled():
+        template = template.replace('@sheet', '@glass_bg')
+    theme.style_widget(page, template)
+    # The transcript's deferred theme boundary gives sibling branches their
+    # own window stylesheet. Keep task rules local to those same branches so
+    # generic transparent button rules cannot erase the template card surfaces.
+    for branch in (page.sidebar, page.gallery_scroll, page.form_scroll, page.detail):
+        theme.style_widget(branch, template)

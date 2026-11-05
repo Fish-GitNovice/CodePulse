@@ -1,0 +1,12 @@
+{
+  "task": "code-ttl-lru-cache",
+  "dimension": "coding",
+  "passed": true,
+  "reason": "过期边界、peek 不计热度、先清理后淘汰等 12 组隐藏用例全过",
+  "input_tokens": 0,
+  "output_tokens": 0,
+  "cache_read": 0,
+  "steps": 0,
+  "tools": [],
+  "raw_tools": []
+}

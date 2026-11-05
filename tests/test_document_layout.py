@@ -192,3 +192,42 @@ def test_real_renderer_and_homework_delivery(tmp_path):
     assert report['word']['layout']['pages'] >= 3
     assert len(report['page_images']) == report['word']['layout']['pages']
     assert report['originals_unchanged'] and report['numeric_answers_checked']
+
+
+def test_renderer_profile_is_shared_outside_the_conversion_temp_dir(tmp_path, monkeypatch):
+    """排版引擎配置整机共用一份：临时目录里不再铺上百个文件，收尾也就不会
+    触发安全删除守卫的批量拦截（评测里 docx 题两次都是这么断的）。"""
+    cache = tmp_path / 'cache'
+    cache.mkdir()
+    monkeypatch.setattr(layout, '_cache_root', lambda: cache)
+    commands = []
+
+    class Done:
+        pid = 0
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    def fake_popen(command, **kwargs):
+        commands.append(command)
+        (Path(kwargs['cwd']) / 'source.pdf').write_bytes(b'%PDF-1.4 fake')
+        return Done()
+
+    monkeypatch.setattr(layout.subprocess, 'Popen', fake_popen)
+    source = word(tmp_path / 'work.docx')
+
+    for index in range(2):
+        output = cache / f'render-{index}'
+        output.mkdir()
+        layout._convert(Path(sys.executable), source, output)
+
+    profile = cache / 'profile'
+    assert (profile / 'user' / 'registrymodifications.xcu').is_file()
+    # 两次转换共用同一份配置，且临时目录里没有 profile 副本
+    assert all(any(profile.as_uri() in part for part in command) for command in commands)
+    assert not any((cache / f'render-{index}' / 'profile').exists() for index in range(2))
+    assert sorted(item.name for item in (cache / 'render-0').iterdir()) == ['conversion.log', 'source.pdf']

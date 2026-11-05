@@ -320,14 +320,14 @@ def paint_tables(browser, painter, clip=None):
         path.addRoundedRect(rect, radius, radius)
         painter.save()
         painter.setClipPath(path)
-        painter.fillPath(path, theme.token_color('canvas'))
+        painter.fillPath(path, theme.token_color('table_bg' if theme.animation_enabled() else 'canvas'))
         header_bottom = rows[0] + offset.y() if rows else rect.bottom()
         if kind != 'description':
-            painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(), header_bottom - rect.top()), theme.token_color('sheet_alt'))
+            painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(), header_bottom - rect.top()), theme.token_color('table_header' if theme.animation_enabled() else 'sheet_alt'))
         if kind == 'data':
             boundaries = [header_bottom] + [y + offset.y() for y in rows[1:]] + [rect.bottom()]
             for index in range(1, len(boundaries) - 1, 2):
-                painter.fillRect(QRectF(rect.left(), boundaries[index], rect.width(), boundaries[index + 1] - boundaries[index]), theme.token_color('sheet_alt'))
+                painter.fillRect(QRectF(rect.left(), boundaries[index], rect.width(), boundaries[index + 1] - boundaries[index]), theme.token_color('table_header' if theme.animation_enabled() else 'sheet_alt'))
         painter.setPen(theme.border_pen('border_strong'))
         if kind == 'comparison':
             for x in columns:
@@ -335,7 +335,7 @@ def paint_tables(browser, painter, clip=None):
         for y in rows:
             painter.drawLine(QPointF(rect.left(), y + offset.y()), QPointF(rect.right(), y + offset.y()))
         painter.restore()
-        if kind != 'description':
+        if kind != 'description' or theme.animation_enabled():
             # 框线走内侧：填充与裁剪用 path（含 .5 内缩的版面），描边单独吸到
             # 设备像素网格上，1 物理像素整格落在表格里侧。
             theme.paint_outline(painter, rect, radius, "border_strong")

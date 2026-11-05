@@ -34,6 +34,8 @@ DARK_PALETTE = _settings_palette(theme.DESIGN_TOKENS[theme.DARK])
 
 
 def palette():
+    if theme.animation_enabled():
+        return _settings_palette(theme.tokens(), card="sheet" if theme.is_dark() else "wash")
     return DARK_PALETTE if theme.is_dark() else LIGHT_PALETTE
 
 
@@ -267,7 +269,27 @@ def stylesheet(p):
         background: @nav;
         border: none; border-bottom-left-radius: 11px;
     }
+    /* 窄窗形态：分类条折到标题栏下面成为一条通栏。左下的圆角必须收回——
+       它此刻悬在窗板上方，留着会在左边掏出一道缺口。 */
+    QWidget#settingsTabStrip[settingsNavCompact="true"] {
+        background: @nav; border: none; border-radius: 0;
+    }
     QListWidget#settingsCategories { border: none; background: transparent; outline: none; padding: 0; }
+    /* 横排标签：行紧贴文字、左右各留一点内边距，四个分类在 320px 宽里也排得下。 */
+    QListWidget#settingsCategories[settingsNavCompact="true"]::item {
+        padding: 4px 12px; margin: 0 2px; border-radius: 8px;
+    }
+    /* 横排标签排不下时的横向滚动条：跟竖条同一套语言（细把手、无箭头）。
+       默认的 Fusion 横向滚动条带左右两个方块箭头，压在 32px 的标签行里很扎眼。 */
+    QListWidget#settingsCategories QScrollBar:horizontal { background: transparent; height: 8px; margin: 0; }
+    QListWidget#settingsCategories QScrollBar::handle:horizontal {
+        background: @border; border-radius: 3px; min-width: 24px; margin: 2px 0;
+    }
+    QListWidget#settingsCategories QScrollBar::handle:horizontal:hover { background: @muted; }
+    QListWidget#settingsCategories QScrollBar::add-line:horizontal,
+    QListWidget#settingsCategories QScrollBar::sub-line:horizontal { width: 0; border: none; }
+    QListWidget#settingsCategories QScrollBar::add-page:horizontal,
+    QListWidget#settingsCategories QScrollBar::sub-page:horizontal { background: transparent; }
     QListWidget#settingsCategories::item {
         padding: 7px 12px; margin: 2px 0; border: 1px solid transparent;
         border-radius: 5px; color: @muted;

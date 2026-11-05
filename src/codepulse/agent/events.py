@@ -1,21 +1,9 @@
-"""Agent 事件协议里与运行时无关的叶子类型。
+"""兼容层：事件叶子类型的定义已移到包外的 ``codepulse.agent_events``。
 
-把 ``ToolPhase`` 这类纯枚举放进叶子模块，消费方（如后台任务管理器）就无需为了
-一个阶段标记去加载整个 ``codepulse.agent`` 包——那会连带拉起 compact / llm /
-permission / tool 等重依赖，也放大了 ``task ↔ agent`` 的耦合面。这里保持零依赖，
-由 ``agent/__init__.py`` 原样再导出，历史 ``from ..agent import ToolPhase`` 不受影响。
+保持它在这里是为了历史 ``from .events import Phase, ToolPhase`` 与
+``from ..agent.events import ToolPhase`` 继续可用；新代码请直接从
+``codepulse.agent_events`` 取，那条路径不会触发 ``codepulse.agent`` 包的导入。
 """
-from enum import Enum
+from ..agent_events import Phase, ToolEvent, ToolPhase
 
-
-class ToolPhase(Enum):
-    REQUESTED = "requested"
-    START = "start"
-    END = "end"
-
-
-# Public compatibility alias for existing integrations.
-Phase = ToolPhase
-
-
-__all__ = ["ToolPhase", "Phase"]
+__all__ = ["Phase", "ToolEvent", "ToolPhase"]

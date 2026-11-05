@@ -2043,16 +2043,21 @@ def test_the_plus_on_a_space_row_starts_an_empty_task_without_toggling(client, q
 
 
 def test_the_plus_on_another_space_row_switches_project_and_lands_on_an_empty_page(client, qapp):
-    """「+」落在别的空间上：切过去，但停空白页，不是那个空间上次的会话。"""
-    other = client._general_project
+    """「+」落在别的空间上：切过去，但停空白页，不是那个空间上次的会话。
+
+    用**用户空间**做目标：默认工作区行已按用户要求去掉「+」（它自己就是新会话
+    的兜底去处），行内新建只剩用户空间这一路。
+    """
+    other = _peer_space(client, '另一个空间')
     history = Conversation()
-    history.add_user('默认工作区的旧会话')
+    history.add_user('另一个空间的旧会话')
     history.add_assistant('旧回答')
-    save_session(str(other), 'general-chat', history, title='旧会话')
+    save_session(str(other), 'peer-chat', history, title='旧会话')
     client._refresh_sessions()
     qapp.processEvents()
 
     row = client.project_buttons[other]
+    assert "new" in row._action_rects()
     QTest.mouseClick(row, Qt.MouseButton.LeftButton, pos=row._action_rects()["new"].center().toPoint())
     deadline = monotonic() + 3
     while client.project != other and monotonic() < deadline:
@@ -2060,8 +2065,31 @@ def test_the_plus_on_another_space_row_switches_project_and_lands_on_an_empty_pa
     qapp.processEvents()
 
     assert client.project == other
-    assert client.selected_project is None
+    # selected_project 是派生值（project == 默认工作区时为 None），切到用户空间
+    # 后它就等于该空间——这里要的是"空间真的切过去了"。
+    assert client.selected_project == other
     assert not client.conversation.history, "切空间后要停在空白页，而不是恢复旧会话"
+
+
+def test_the_default_workspace_row_has_no_plus(client, qapp):
+    """默认工作区行尾不画「+」：它自己就是新会话的去处，这一枚是重复入口。
+
+    判定走 ``_action_rects()``（绘制与命中都读它），所以"不画"和"点不到"是
+    同一件事，不会出现图标消失但仍有一块隐形热区。
+    """
+    general = client._general_project
+    history = Conversation()
+    history.add_user('默认工作区的旧会话')
+    save_session(str(general), 'general-chat', history, title='旧会话')
+    client._refresh_sessions()
+    qapp.processEvents()
+
+    row = client.project_buttons[general]
+    assert row.text() == '默认工作区'
+    assert row._action_rects() == {}, "默认工作区行尾不该有任何动作"
+    row.underMouse = lambda: True
+    assert not row._shows_actions(), "悬停也不该露出动作"
+    assert row._hit_action(QPoint(row.width() - 16, row.height() // 2)) == ""
 
 
 def _blank_archive(client, qapp):

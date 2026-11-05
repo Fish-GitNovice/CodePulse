@@ -64,7 +64,9 @@ def test_popup_reading_font_survives_polish_and_theme_refresh(qapp, popup_owner,
             assert widget.font().styleStrategy() == typography.TEXT_STRATEGY
         for row in popup.rows:
             if kind in {'session', 'text'}:
-                assert int(row.font().weight()) == 400
+                # The existing POPUP_STYLE specifies 500. Theme refresh must
+                # preserve that reading weight rather than the owner's 700.
+                assert int(row.font().weight()) == 500
                 assert row.font().pixelSize() == typography.ui_px(typography.BODY_SIZE)
             if hasattr(row, 'detail_font'):
                 assert row.detail_font.pixelSize() >= 13

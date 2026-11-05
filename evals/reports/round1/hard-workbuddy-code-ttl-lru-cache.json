@@ -1,0 +1,12 @@
+{
+  "task": "code-ttl-lru-cache",
+  "dimension": "coding",
+  "passed": false,
+  "reason": "隐藏用例未通过：1 failed, 11 passed in 0.15s",
+  "input_tokens": 0,
+  "output_tokens": 0,
+  "cache_read": 0,
+  "steps": 0,
+  "tools": [],
+  "raw_tools": []
+}

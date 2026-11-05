@@ -63,7 +63,8 @@ def test_dated_model_keeps_a_short_title_and_distinct_release_choices(client, mo
     selector = client.provider_menu
     assert selector.text() == 'DeepSeek-V4.1-Flash'
     assert selector.full_title() == 'DeepSeek-V4.1-Flash-1017'
-    assert raw in selector.toolTip() and raw in selector.accessibleName()
+    assert raw not in selector.toolTip() and raw in selector.accessibleName()
+    assert selector.full_title() in selector.toolTip()
     assert selector.level_text() == 'High'
     assert client._effective_provider_config(client.providers[0]).model == raw
 
@@ -285,7 +286,7 @@ def test_long_model_name_elides_instead_of_widening_the_popup(client):
     page = root.choice_page
     row = page.rows[-1]
     assert row.text() == 'Anthropic-Claude-3-5-Sonnet-20241022-Thinking-Preview'
-    assert long_name in row.toolTip()
+    assert not row.toolTip()
     assert row.width() <= page.width(), "行宽应跟随弹层，而不是被模型名撑开"
     text_width = row.width() - 10 - row.LOGO - row.LOGO_GAP - 42
     shown = elide(row.text(), row.label_font, text_width)

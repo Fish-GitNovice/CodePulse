@@ -236,7 +236,8 @@ def test_search_root_nested_filter_and_empty(tmp_path):
     assert '未找到' in run(registry, 'find', {'pattern': '*.none'}).content
     assert not run(registry, 'search', {'pattern': 'absent'}).is_error
     assert run(registry, 'search', {'pattern': '['}).code == 'invalid_regex'
-    assert run(registry, 'find', {'pattern': '*', 'path': 'missing'}).is_error
+    missing = run(registry, 'find', {'pattern': '*', 'path': 'missing'})
+    assert not missing.is_error and '不存在' in missing.content and '继续' in missing.content
 
 
 def test_tool_argument_preview_tolerates_incomplete_json():

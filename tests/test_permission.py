@@ -11,6 +11,7 @@ from codepulse.permission.sandbox import PathSandbox
 
 @pytest.mark.parametrize('args', [{'path': 'data.csv', 'count_rows': True},
                                  {'path': 'data.csv', 'force': True},
+                                 {'path': 'data.csv', 'stat': 'max', 'column': 'value'},
                                  {'path': 'data.csv', 'count_rows': True, 'offset': 1, 'limit': 800}])
 def test_read_schema_options_reach_execution_boundary(tmp_path, args):
     engine = PermissionEngine(tmp_path, user_dir=tmp_path / 'home')
@@ -22,6 +23,12 @@ def test_read_schema_options_reach_execution_boundary(tmp_path, args):
 def test_read_boolean_options_do_not_accept_strings_or_integers(tmp_path, key, value):
     engine = PermissionEngine(tmp_path, user_dir=tmp_path / 'home')
     assert engine.check('read', {'path': 'data.csv', key: value}).code == 'invalid_arguments'
+
+
+@pytest.mark.parametrize('value', ['sum', 1, None, ['max']])
+def test_extreme_stat_options_are_validated_at_permission_boundary(tmp_path, value):
+    engine = PermissionEngine(tmp_path, user_dir=tmp_path / 'home')
+    assert engine.check('read', {'path': 'data.csv', 'stat': value, 'column': 'value'}).code == 'invalid_arguments'
 
 
 def test_run_metadata_preserves_approval_and_blacklist(tmp_path):

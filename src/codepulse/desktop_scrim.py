@@ -107,6 +107,12 @@ def main_panel_veil_alpha(window) -> float:
         except (AttributeError, TypeError, ValueError):
             opacity = 1.0
     key = theme.DARK if theme.is_dark() else theme.LIGHT
+    if getattr(window, "_wallpaper_effects_active", False):
+        glass = max(0.0, opacity * 40)
+        density = .70 + .30 * min(1.0, glass / 40)
+        if glass > 40:
+            density += min(.10, (glass - 40) / 40 * .10)
+        return min(1.0, (0 if theme.is_dark() else 100) * density / 255)
     return max(0.0, min(1.0, (sum(MAIN_PANEL_VEIL_ALPHAS[key]) / 3 / 255) * opacity))
 
 
@@ -202,6 +208,8 @@ def paint_reading_lane(transcript, painter) -> bool:
     （实测 `ChatTranscript.paintEvent` 一次都不会被调用）。父级先画底板，
     子级再把消息与滚动条画上去，壁纸在两侧照常透出。
     """
+    if getattr(transcript.window(), "_wallpaper_effects_active", False) and theme.is_dark():
+        return False
     stops = reading_lane_stops(transcript)
     if not stops:
         return False
@@ -221,10 +229,19 @@ def paint_reading_lane(transcript, painter) -> bool:
 
 
 def _background_image(window, pixmap: QPixmap) -> QImage:
-    """把壁纸转成 `QImage` 一次，之后采样只做无缩放的 `copy`。"""
+    """把壁纸转成 `QImage` 一次，之后采样只做无缩放的 `copy`。
+
+    动态壁纸下 `pixmap` 每帧都是新图：优先用管线在构图时顺手发布的小图
+    （`_paint_background_image` 里的 `_background_tint_sample`），免得每次
+    重绘都把整窗位图 `toImage()` 一遍——那是每秒 30 次的全幅像素拷贝。
+    """
     cached = getattr(window, _SOURCE_ATTR, None)
     if cached is not None and cached[0] == pixmap.cacheKey():
         return cached[1]
-    image = pixmap.toImage()
+    sample = getattr(window, "_background_tint_sample", None)
+    if sample is not None and sample[0] == pixmap.cacheKey() and not sample[1].isNull():
+        image = sample[1]
+    else:
+        image = pixmap.toImage()
     setattr(window, _SOURCE_ATTR, (pixmap.cacheKey(), image))
     return image

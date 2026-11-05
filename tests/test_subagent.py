@@ -471,7 +471,8 @@ def test_agent_tool_background_path_and_disabled_switch(tmp_path):
     assert asyncio.run(disabled.execute({"prompt": "p", "description": "d", "run_in_background": True})).code == "background_disabled"
 
 
-def test_agent_tool_fork_path_inherits_conversation(tmp_path):
+@pytest.mark.parametrize('loading', ['full', 'adaptive'])
+def test_agent_tool_fork_path_inherits_conversation(tmp_path, loading):
     provider = FakeProvider([[TextDelta("fork 结果"), StreamEnd()]])
     catalog = load_catalog(tmp_path, user_dir=tmp_path / "nouser")
     manager = Manager()
@@ -483,7 +484,7 @@ def test_agent_tool_fork_path_inherits_conversation(tmp_path):
     parent.add_user("之前聊的内容")
 
     async def run():
-        with active_agent(Agent(provider, host.registry, "sys"), parent):
+        with active_agent(Agent(provider, host.registry, "sys", tool_loading=loading), parent):
             result = await tool.execute({"prompt": "顺便做件事", "description": "fork"})
             # Fork 也是异步启动的后台任务：必须等它收尾再读 provider.requests。
             # 兄弟用例（后台路径）一直有这一步；这里原来没有，只是碰巧靠"子 Agent
@@ -496,7 +497,11 @@ def test_agent_tool_fork_path_inherits_conversation(tmp_path):
     first = provider.requests[0]
     assert first.messages[0].content == "之前聊的内容"            # 继承父对话
     assert first.messages[-1].content.startswith(FORK_BOILERPLATE_TAG)
-    assert "Agent" in [item["name"] for item in first.tools]      # Fork 保留 Agent 工具
+    if loading == 'full':
+        assert "Agent" in [item["name"] for item in first.tools]
+    else:
+        assert 'discover_tools' in [item['name'] for item in first.tools]
+        assert 'Agent:' in first.system.environment  # Retained and discoverable.
 
 
 def test_agent_tool_blocks_nested_calls(tmp_path):

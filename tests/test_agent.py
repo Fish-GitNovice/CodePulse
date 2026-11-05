@@ -29,14 +29,15 @@ class FakeProvider:
             yield event
 
 
-def execute(tmp_path, scripts):
+def execute(tmp_path, scripts, *, tool_loading=None):
     conv = Conversation()
     conv.add_user('task')
     provider = FakeProvider(scripts)
     async def collect():
         async def approve(request):
             return 'allow_once'
-        return [event async for event in Agent(provider, new_default_registry(tmp_path), 'system', permission_prompt=approve).run(conv)]
+        return [event async for event in Agent(provider, new_default_registry(tmp_path), 'system', permission_prompt=approve,
+                                               tool_loading=tool_loading).run(conv)]
     events = asyncio.run(collect())
     return conv, provider, events
 
@@ -69,7 +70,7 @@ def test_real_tool_round_with_multiple_calls_and_thinking(tmp_path):
          ToolCallStart('a', 'write'), ToolCallComplete('a', 'write', {'path': 'a.txt', 'content': 'actual'}),
          ToolCallComplete('b', 'read', {'path': 'a.txt'}), StreamEnd(stop_reason='tool_calls', input_tokens=10)],
         [TextDelta('The file contains actual'), StreamEnd()],
-    ])
+    ], tool_loading='full')
     assert (tmp_path / 'a.txt').read_text(encoding='utf-8') == 'actual'
     assert len(provider.requests) == 2
     tool_names = [tool['name'] for tool in provider.requests[0][1]]

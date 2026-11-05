@@ -66,12 +66,32 @@ def main() -> None:
     accounts = AccountStore()
     app.aboutToQuit.connect(accounts.close)
     startup_account(accounts)
+    # Start the independent renderer before importing the full UI. Importing
+    # desktop_glass and warming Chromium can block this event loop for seconds.
+    from .desktop_boot_animation import create_boot_splash
+    from .desktop_settings import open_desktop_settings
+    from .desktop_startup_process import IndependentWallpaperReveal
+
+    startup_splash = None
+    try:
+        candidate = create_boot_splash(open_desktop_settings())
+    except (OSError, RuntimeError):
+        candidate = None
+    if isinstance(candidate, IndependentWallpaperReveal):
+        startup_splash = candidate
+        startup_splash.show()
+        app.processEvents()
+    elif candidate is not None:
+        candidate.deleteLater()
     # 目录定下来之后再读主题：启动画面和客户端要用同一档位。
     _apply_theme(app, theme)
 
     from .desktop_glass import main as desktop_main
 
-    desktop_main(account_store=accounts)
+    if startup_splash is not None:
+        desktop_main(account_store=accounts, startup_splash=startup_splash)
+    else:
+        desktop_main(account_store=accounts)
 
 
 def _apply_theme(app, theme) -> None:

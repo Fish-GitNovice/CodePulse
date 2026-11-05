@@ -70,8 +70,10 @@ class ConversationDelegate(QStyledItemDelegate):
     # become 51 physical pixels, matching the reference list's baseline rhythm.
     COMPACT_ROW_HEIGHT = theme.SIDEBAR_ROW_HEIGHT
     # 行尾「运行中」标记是一个 0.8s 一圈的 conic 环（画法见 desktop_spinner）：
-    # 16ms 一拍让它匀速转，每拍只重绘标记那一小块矩形，不碰标题和列表。
-    SPIN_INTERVAL = 16
+    # 33ms 一拍（30fps）对一枚 12px 的小环足够顺滑；每拍只重绘标记那一小块
+    # 矩形，不碰标题和列表。壁纸播放时它叠加在每秒 30 次的全窗重绘之上，
+    # 60fps 的唤醒在这里纯属浪费。
+    SPIN_INTERVAL = 33
     SPIN_SIZE = 12
 
     def __init__(self, parent=None):
@@ -81,7 +83,7 @@ class ConversationDelegate(QStyledItemDelegate):
         self._running_rows = []
         self._spin_timer = QTimer(self)
         self._spin_timer.setInterval(self.SPIN_INTERVAL)
-        self._spin_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._spin_timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._spin_timer.timeout.connect(self._spin)
         if parent is not None and parent.property('runningIndicator'):
             parent.installEventFilter(self)
@@ -125,11 +127,13 @@ class ConversationDelegate(QStyledItemDelegate):
             return
         # Only repaint the small trailing marker of running rows. No session
         # refresh, layout work or repaint of the spaces tree on each tick.
+        # 环只有 12px 宽（中心在 right-17）：19px 宽的窄条足够容纳它和抗锯齿
+        # 边缘，不必把整个行高的 29px 条都刷掉。
         for row in self._running_rows:
             item = listing.item(row)
             if item is not None:
                 rect = listing.visualItemRect(item)
-                listing.viewport().update(QRect(rect.right() - 28, rect.top(), 29, rect.height()))
+                listing.viewport().update(QRect(rect.right() - 26, rect.top(), 19, rect.height()))
 
     def _shows_running(self, index):
         listing = self.parent()
@@ -591,6 +595,11 @@ class SidebarNavigation:
     def is_pinned(self, session_id, project) -> bool:
         return self.w._settings.value(self.pin_key(session_id, project), False, type=bool)
 
+    def forget_session(self, session_id, project) -> None:
+        """会话被删除：顺手抹掉它的置顶开关，别让同名 ID 继承旧状态。"""
+        self.w._settings.remove(self.pin_key(session_id, project))
+        self.w._settings.sync()
+
     def toggle_pin(self, session_id, project) -> None:
         """切换置顶并立刻重排列表——顺序真的变了才算生效。
 
@@ -749,8 +758,13 @@ class SidebarNavigation:
         """项目行 +（展开时）它下面的会话子列表。"""
         from .desktop_aether import ProjectRow
         w = self.w
+        general = w.project_registry.general_project
+        # 默认工作区不给行尾「+」：它本身就是新会话的兜底去处，再放一枚等于把
+        # 「新任务」重复一遍（用户指出这一枚多余）。用户空间保留——那是"切到
+        # 那个空间开一张空白页"的唯一行内入口。
         row = ProjectRow(title or w.project_registry.display_name(project), len(sessions),
-                         expanded=project in self.expanded, symbol=symbol)
+                         expanded=project in self.expanded, symbol=symbol,
+                         new_session=project != general)
         row.setToolTip(str(project))
         row.clicked.connect(lambda _=False, p=project: self.select_project(p, toggle=True))
         row.newSessionRequested.connect(lambda p=project: self.new_chat_in_project(p))

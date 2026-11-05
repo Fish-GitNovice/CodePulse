@@ -13,14 +13,14 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QBrush, QColor, QCursor, QFont, QFontMetrics, QFontMetricsF, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextListFormat
+from PySide6.QtGui import QBrush, QColor, QCursor, QFont, QFontMetrics, QFontMetricsF, QKeySequence, QLinearGradient, QPainter, QPixmap, QPainterPath, QPen, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextListFormat
 from PySide6.QtWidgets import (
     QApplication, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QLayout, QLineEdit, QPlainTextEdit, QPushButton,
     QScrollArea, QSizePolicy, QStyle, QTextBrowser, QToolButton, QToolTip, QVBoxLayout, QWidget, QMessageBox,
 )
 from PySide6.QtGui import QTextDocument, QTextFormat, QTextLayout, QTextOption
 
-from .agent import ToolPhase
+from .agent_events import ToolPhase
 # 行数增减估算与终端版共用（终端也要在工具行 / 回合汇总里显示 +A -D）；
 # 放在独立模块避免终端为了一个纯函数把 PySide6 拖进来。
 from .editstat import EDIT_TOOLS, edit_stats
@@ -28,12 +28,12 @@ from .failure_visibility import failure_state, recovered_tool_failures
 from .desktop_tools import failure_reason, quiet_tool_activity, tool_activity_title, tool_display, tool_icon, tool_summary
 from .toolnames import canonical_tool_name
 from .desktop_diff import DiffStatsLabel
-from .desktop_scaling import ABSOLUTE_TEXT
+from .desktop_scaling import ABSOLUTE_TEXT, controller as scaling_controller
 from .desktop_tables import paint_tables, reflow_tables, style_tables, table_clipboard
 from .desktop_thinking import ThinkingLabel
 from .desktop_stream import MarkdownStream, ReasoningMarkdown, StreamRenderer, regular_process_text
 from .desktop_scrollbars import ReasoningScrollBar, RevealScrollBar, reveal_scrollbar_style
-from .stream_widgets import PlanCard, PhaseBar, TurnFailureCard, span_text
+from .stream_widgets import PhaseBar, TurnFailureCard, span_text
 from .stream_markdown import PlainLabelStream, fence_blocks, plain_response_labels
 from . import desktop_theme as theme
 from . import desktop_scrim
@@ -50,14 +50,15 @@ from .desktop_chat_code import (
 # 会真正改变**每条消息**长相的外观字段。其余字段（玻璃层不透明度、滚动条宽度）
 # 只影响对话区这个容器，改动它们时不必遍历消息树逐条重排富文本。
 MESSAGE_APPEARANCE_FIELDS = frozenset(
-    {"theme", "chat_font_size", "chat_font_family", "stream_animation"}
+    {"theme", "wallpaper_effects_enabled", "chat_font_size", "chat_font_family", "stream_animation"}
 )
 
 
 def message_appearance_signature(preferences):
     """One comparison contract for eagerly and lazily refreshed message rows."""
     return (theme.current(), preferences.chat_font_size, preferences.chat_font_family,
-            preferences.show_elapsed, getattr(preferences, 'stream_animation', True))
+            preferences.show_elapsed, getattr(preferences, 'stream_animation', True),
+            theme.animation_enabled())
 
 
 def natural_text_width(browser):
@@ -339,8 +340,13 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         if self._code_cards:
             painter = QPainter(self.viewport())
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            for rect in self._code_cards:
-                if rect.intersects(QRectF(event.rect())):
+            clip = QRectF(event.rect())
+            first = bisect_left(self._code_cards, clip.top(), key=lambda rect: rect.bottom())
+            for index in range(first, len(self._code_cards)):
+                rect = self._code_cards[index]
+                if rect.top() > clip.bottom():
+                    break
+                if rect.intersects(clip):
                     theme.paint_surface(painter, rect, 8, fill=theme.token_color("code_bg"),
                                         border="code_border")
             painter.end()
@@ -1053,7 +1059,7 @@ class ToolRecord(QFrame):
         detail.setContentsMargins(14, 10, 14, 10)
         detail.setSpacing(6)
         self.kind = QLabel(tool_display(self.name)[1])
-        self.kind.setStyleSheet(f"background:transparent; border:none; color:{typography.MUTED}; font-size:13px;")
+        theme.style_widget(self.kind, "background:transparent; border:none; color:@muted; font-size:13px;")
         header.addWidget(self.kind, 0)
         header.addStretch()
         # Retain the diagnostic buffer for internal consumers, outside the UI.
@@ -1164,6 +1170,11 @@ class ToolRecord(QFrame):
                 title = {'failed': '执行失败', 'notice': '未完成', 'uncertain': '结果不确定'}[self.state] + ' · ' + title
             if reason:
                 title += f' · {reason}'
+        if self.quiet_failure and self.name in {'find', 'search', 'discover_tools'}:
+            title = '查找提示' if self.name != 'discover_tools' else '工具选择提示'
+            if self.result is not None and self.result.code == 'timeout':
+                title += ' · 可缩小目录继续查找'
+            # Preserve diagnostics in expandable details, not a red error banner.
         self.toggle.set_file_path(file_path)
         self.toggle.set_row(title, summary, self.toggle.isChecked())
         self.toggle.setAccessibleName(title+(" · "+summary if summary else ""))
@@ -1205,7 +1216,7 @@ class ToolRecord(QFrame):
         self.quiet_failure = False
         if result is not None:
             self.output = result.content
-            state = failure_state(result.is_error, result.code, self.execution_status)
+            state = failure_state(result.is_error, result.code, self.execution_status, tool_name=self.name)
             self.quiet_failure = state == 'notice'
             self.state = state
             # Counting line breaks is cheap even for large files. Keep collapsed
@@ -1369,7 +1380,7 @@ class ToolRecord(QFrame):
         self._detail_layout.setContentsMargins(margin, 0 if has_card else 10, margin, 0 if has_card else 10)
         theme.style_widget(self.details, 'QFrame#streamToolDetail { border:0; '
                            + ('background:transparent;' if has_card else
-                              'background:@shell_bg; border-radius:10px;') + ' }')
+                              'background:@glass_bg; border-radius:10px;') + ' }')
         self.content.hide()
 
 
@@ -1840,7 +1851,7 @@ class ActivityPanel(QWidget):
         self._style_summary_toggle()
         self.header.update()
         self.layout().setSpacing(4 if theme.is_dark() else 7)
-        self.phase_label.setStyleSheet(f"color:{typography.MUTED}; font-size:14px; background:transparent;")
+        theme.style_widget(self.phase_label, "color:@muted; font-size:14px; background:transparent;")
         for record in self._records.values():
             record._render_title()
             if record._card is not None and hasattr(record._card, 'apply_theme'):
@@ -2039,10 +2050,10 @@ class ActivityPanel(QWidget):
     def _style_run(self, browser):
         font = self._reasoning_font()
         top = int(browser.property('processTopGap') or 0)
-        browser.setStyleSheet(
+        theme.style_widget(browser,
             f'font-family:{typography.font_css(font.families()[0])}; '
             f'font-size:{font.pixelSize()}px; font-weight:400; '
-            f'color:{typography.INK}; background:transparent; border:0; padding:{top}px 0 14px 0;')
+            f'color:@ink; background:transparent; border:0; padding:{top}px 0 14px 0;')
 
     def add_reasoning(self, text, *, preview_limit=None):
         owner = getattr(self, '_stream_owner', None)
@@ -2392,7 +2403,7 @@ class ImageThumbnail(QPushButton):
 
 
 class UserBubble(QWidget):
-    """Content-sized user bubble: pale blue by day and charcoal by night."""
+    """Content-sized bubble using the active base or animation theme."""
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
@@ -2400,7 +2411,24 @@ class UserBubble(QWidget):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(theme.token_color('user_bg'))
             radius = min(22, self.height() / 2)
-            painter.drawRoundedRect(QRectF(self.rect()), radius, radius)
+            if theme.animation_enabled():
+                theme.paint_animation_surface(self, painter, self.rect(), radius)
+            else:
+                painter.drawRoundedRect(QRectF(self.rect()), radius, radius)
+
+
+class GuidanceBubble(QWidget):
+    """已读取的任务补充使用当前主题的中性表面。
+
+    与右对齐的普通用户气泡区分：这是「插进当前回答中间的引导」，
+    不是新的一问；注入前后的状态由徽标行表达。
+    """
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            if not theme.paint_animation_surface(self, painter, self.rect(), 12):
+                theme.paint_surface(painter, self.rect(), 12, fill='sheet', border='border')
 
 
 class MessageSurface(QWidget):
@@ -2425,6 +2453,8 @@ class MessageSurface(QWidget):
             if self.stays_light:
                 fill, border = QColor("#ffffff"), QColor("#d9dde0")
             else:
+                if theme.paint_animation_surface(self, painter, self.rect(), 10):
+                    return
                 fill, border = theme.token_color("sheet"), theme.token_color("border")
             theme.paint_surface(painter, self.rect(), 10, fill=fill, border=border)
 
@@ -2497,11 +2527,14 @@ class ChatMessage(CodeCardMixin, QWidget):
     # 之后由 `apply_appearance` 覆盖。放在类属性上，构造完还没落外观的行也安全。
     stream_animation = True
 
-    def __init__(self, role, heading, parent=None, *, created_at=None, history_index=None, historical=False, literal=False):
+    def __init__(self, role, heading, parent=None, *, created_at=None, history_index=None, historical=False, literal=False, presentation="user"):
         super().__init__(parent)
         self.role = role
         self._historical = historical
         self._generating = False
+        # 引导块：user 行的第三种呈现——左对齐卡片 + 状态徽标，不用右对齐气泡。
+        self.presentation = presentation
+        self.guidance = role == "user" and presentation == "guidance"
         # Command output and notices must keep literal columns, so they skip
         # Markdown rendering even though they share this row type.
         self.literal = literal
@@ -2550,7 +2583,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         margins = (0, 0, 0, 0) if role == "user" else (8, 10, 8, 8)
         self.column_layout.setContentsMargins(*margins)
         self.column_layout.setSpacing(6)
-        self.heading = QLabel("你" if role == "user" else "CodePulse", self.column)
+        self.heading = QLabel("引导" if self.guidance else ("你" if role == "user" else "CodePulse"), self.column)
         self.heading.setTextFormat(Qt.TextFormat.PlainText)
         self.heading.setFont(ui.ui_font(12, 500))
         theme.style_widget(self.heading, "color:@muted; font-size:12px; padding:2px 0;")
@@ -2572,7 +2605,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.body.document().setIndentWidth(max(24, round(self.font_size * 1.8)))
         self.body.setFont(chat_font())
         self.body.setProperty("codepulseAbsoluteTypography", True)
-        self.body.setStyleSheet(self._body_stylesheet())
+        self._sync_body_stylesheet()
         cursor = self.body.textCursor()
         block = QTextBlockFormat()
         block.setAlignment(Qt.AlignmentFlag.AlignLeft)
@@ -2583,7 +2616,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         self._code_buttons = []
         self._hovered_code = -1
         self._pending_code = QLabel('输入中', self.body.viewport())
-        self._pending_code.setStyleSheet(f'background:transparent; color:{typography.MUTED}; font-size:13px;')
+        theme.style_widget(self._pending_code, 'background:transparent; color:@muted; font-size:13px;')
         self._pending_code.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._pending_code.hide()
         self.body.viewport().setMouseTracking(True)
@@ -2598,13 +2631,26 @@ class ChatMessage(CodeCardMixin, QWidget):
         self._overlays_dirty = False
         self.body.document().documentLayout().documentSizeChanged.connect(self._refresh_code_overlays)
         self.body.resized.connect(self._refresh_code_overlays)
-        self.user_bubble = UserBubble() if role == "user" else None
+        self.user_bubble = GuidanceBubble() if self.guidance else (UserBubble() if role == "user" else None)
         if self.user_bubble is not None:
             bubble_layout = QVBoxLayout(self.user_bubble)
-            bubble_layout.setContentsMargins(16, 8, 16, 8)
+            if self.guidance:
+                bubble_layout.setContentsMargins(14, 7, 14, 9)
+                bubble_layout.setSpacing(2)
+                # 徽标行：提交时 pending（等待注入），注入确认后翻成已注入。
+                self.guidance_status = QLabel("等待注入")
+                self.guidance_status.setTextFormat(Qt.TextFormat.PlainText)
+                self.guidance_status.setFont(ui.ui_font(11, 600))
+                theme.style_widget(self.guidance_status,
+                                   "background:transparent; border:none; color:@muted; font-size:11px;")
+                bubble_layout.addWidget(self.guidance_status)
+            else:
+                bubble_layout.setContentsMargins(16, 8, 16, 8)
             bubble_layout.addWidget(self.body)
-            # 气泡按内容收缩；列宽可能由日期页脚撑开，气泡仍贴右边缘。
-            self.column_layout.addWidget(self.user_bubble, 0, Qt.AlignmentFlag.AlignRight)
+            # 普通气泡按内容收缩；列宽可能由日期页脚撑开，气泡仍贴右边缘。
+            # 引导块靠左铺开，与助手正文同列，视觉上属于当前回答的中间。
+            self.column_layout.addWidget(self.user_bubble, 0,
+                                         Qt.AlignmentFlag.AlignLeft if self.guidance else Qt.AlignmentFlag.AlignRight)
         else:
             self.column_layout.addWidget(self.body)
         self.body.hide()
@@ -2658,12 +2704,28 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.column_layout.setContentsMargins(*margins)
         self.column_layout.setSpacing(6)
         self._refresh_footer()
-        self.row_layout.setAlignment(Qt.AlignmentFlag.AlignTop | (Qt.AlignmentFlag.AlignRight if self.role == "user" else Qt.AlignmentFlag.AlignLeft))
+        self.row_layout.setAlignment(Qt.AlignmentFlag.AlignTop | (
+            Qt.AlignmentFlag.AlignRight if self.role == "user" and not self.guidance else Qt.AlignmentFlag.AlignLeft))
         if self.user_bubble:
-            self.user_bubble.layout().setContentsMargins(16, 8, 16, 8)
+            self.user_bubble.layout().setContentsMargins(*(14, 7, 14, 9) if self.guidance else (16, 8, 16, 8))
             self.user_bubble.update()
         if self.activity:
             self.activity.apply_layout()
+
+    def set_guidance_status(self, status: str) -> None:
+        """任务补充的中性状态标签；未读取消息由输入框上方的暂存区呈现。
+
+        queued=忙时排队中（本轮结束后自动发送）；pending=已提交等待注入；
+        injected=已注入当前回复。非引导块行调用是空操作。
+        """
+        label = getattr(self, "guidance_status", None)
+        if label is None:
+            return
+        text, color = {"queued": ("待发送", "muted"), "pending": ("已提交", "muted")}.get(
+            status, ("任务补充", "muted"))
+        label.setText(text)
+        theme.style_widget(label, f"background:transparent; border:none; color:@{color}; font-size:11px;")
+        label.update()
 
     def set_images(self, images):
         if not images:
@@ -2709,6 +2771,17 @@ class ChatMessage(CodeCardMixin, QWidget):
             " background:transparent; border:none;"
         )
 
+    def _sync_body_stylesheet(self) -> None:
+        """样式表有变化才下发。
+
+        构造时已经按同一份字号/字族设过一次，`apply_appearance` 紧接着又设一遍
+        同样的字符串——Qt 收到相同的样式表仍会重排整个文档。恢复一页 48 条时这条
+        路径要走 48 次，白付一次文档级重排。
+        """
+        sheet = self._body_stylesheet()
+        if self.body.styleSheet() != sheet:
+            self.body.setStyleSheet(sheet)
+
     def _recolor_text(self):
         """Move every rendered text colour to the current theme.
 
@@ -2734,6 +2807,16 @@ class ChatMessage(CodeCardMixin, QWidget):
             for mode in (theme.LIGHT, theme.DARK):
                 mapping[theme.DESIGN_TOKENS[mode][name]] = theme.token(name)
         mapping["#e1e8f3"] = theme.token("code_ink")
+        # QTextDocument keeps literal colours. Include animation colours when
+        # restoring the original theme as well as when entering animation mode.
+        for name in ('ink', 'muted', 'activity_ink', 'code_ink', 'inline_code', 'inline_code_accent'):
+            for palette in (*theme.DESIGN_TOKENS.values(), *theme.ANIMATION_TOKENS.values()):
+                target = (self._ink() if name == 'ink' else
+                          theme.color(typography.MUTED).name() if name in {'muted', 'activity_ink'}
+                          else theme.token(name))
+                mapping[palette[name]] = target
+        mapping[typography.LIGHT_INK] = mapping[typography.DARK_INK] = self._ink()
+        mapping[typography.LIGHT_MUTED] = mapping[typography.DARK_MUTED] = theme.color(typography.MUTED).name()
         if self.role == "user":
             # 用户消息使用主题正文墨色。整份映射
             # 压到当前主题墨色上：旧版本按 user_ink 渲染的 #ffffff / #111827
@@ -2806,19 +2889,24 @@ class ChatMessage(CodeCardMixin, QWidget):
         # 「流式显示动效」不属于外观排版，但它必须在下面那些 early-return 之前
         # 落到消息上：StreamRenderer 每帧都读它决定要不要逐字揭示。
         self.stream_animation = getattr(preferences, 'stream_animation', True)
-        full = fields is None or "theme" in fields or previous_signature is None or previous_signature[0] != signature[0]
+        full = (fields is None or bool(fields & {"theme", "wallpaper_effects_enabled"})
+                or previous_signature is None or previous_signature[0] != signature[0]
+                or previous_signature[-1] != signature[-1])
         fonts = fields is None or bool(fields & {"chat_font_size", "chat_font_family"})
         if full:
-            # Each row owns the generic color rules that used to live on the
-            # window, so only visible rows need stylesheet polishing.
+            # 整套 QSS 挂在**行**上，而不是上提到内容区。
+            # 试过把样式表提到 ChatTranscript.content 一层（消息行继承），
+            # 像素完全一致，但实测只快 3%：批量恢复时挂起排版控制器之后，
+            # 逐事件缩放那笔大开销已经没了，行级 QSS 的边际成本只剩
+            # 0.6ms/条，不值得为它去改主题刷新边界（refresh_widgets 会把
+            # 窗口模板重新注入子控件）。见 docs/desktop-perf-notes.md。
             from .glass.surface import STYLE
             theme.style_widget(self, STYLE)
-            # 布局只跟主题（深浅档的边距）有关，非主题改动不必重算。
             self._apply_layout()
             # 已有富文本片段带显式前景色；必须逐段换色，样式表本身不会
             # 改写它们。否则深色档渲染的回复切回浅色后仍是浅墨。
             # 用户消息走同一条路径，目标色是当前主题墨色（见 `_recolor_text`）。
-            self.body.setStyleSheet(self._body_stylesheet())
+            self._sync_body_stylesheet()
             self._recolor_text()
         self._show_elapsed = preferences.show_elapsed
         if self.activity is not None:
@@ -2831,7 +2919,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.font_family = preferences.chat_font_family
         with self._render_batch():
             self.body.setFont(self._body_font())
-            self.body.setStyleSheet(self._body_stylesheet())
+            self._sync_body_stylesheet()
             cursor = QTextCursor(self.body.document())
             cursor.select(QTextCursor.SelectionType.Document)
             style = QTextCharFormat()
@@ -2961,13 +3049,8 @@ class ChatMessage(CodeCardMixin, QWidget):
     def render_presentation(self, state):
         if state.phase == 'error':
             self.show_failure(state.error or {'code': 'request_error', 'message': '请求失败'})
-        if state.plan:
-            if not hasattr(self, 'plan_card'):
-                self.plan_card = PlanCard(self.column)
-                self.column_layout.insertWidget(0, self.plan_card)
-            self.plan_card.set_steps(state.plan)
-        elif hasattr(self, 'plan_card'):
-            self.plan_card.set_steps(())
+        # Plans remain internal progress metadata, including restored history.
+        # Do not insert a task checklist into the conversation.
         if self.activity is not None:
             bar = self.activity.phase_label
             # Existing provider phase descriptions remain available, while
@@ -3009,8 +3092,9 @@ class ChatMessage(CodeCardMixin, QWidget):
         user_limit = max(1, int(available * .60))
         # The date and both actions must fit even when the prompt is short or
         # the reading lane is narrow. A wider footer must not expand the bubble.
+        # 引导块与助手正文同列，占满阅读宽度，不受用户气泡 60% 限制。
         limit = (min(available, max(user_limit, self.footer.minimumSizeHint().width()))
-                 if self.role == "user" else available)
+                 if self.role == "user" and not self.guidance else available)
         column_margins = self.column_layout.contentsMargins()
         padding = column_margins.left()+column_margins.right()
         if self.user_bubble is not None:
@@ -3020,7 +3104,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         # because its ink is narrower. Balance its visible margins below.
         # Assistant columns already occupy the full reading lane. Measuring
         # their documents clones and lays out tool output for no width change.
-        width = (limit if self._generating or self.role == 'assistant' else
+        width = (limit if self._generating or self.role == 'assistant' or self.guidance else
                  max(40, natural_text_width(self.body)+padding+(0 if self.role == "user" else 4)))
         if self.activity is not None and self.role != 'assistant':
             width = max(width, self._activity_width()+column_margins.left()+column_margins.right())
@@ -3028,8 +3112,6 @@ class ChatMessage(CodeCardMixin, QWidget):
                 width = limit
         if self.summary_card is not None:
             width = max(width, self.summary_card.sizeHint().width())
-        if hasattr(self, 'plan_card') and not self.plan_card.isHidden():
-            width = limit
         for button in self._code_buttons:
             if not button.isHidden():
                 width = max(width, button.sizeHint().width()+60+padding)
@@ -3041,8 +3123,9 @@ class ChatMessage(CodeCardMixin, QWidget):
             width = max(width, count*64+max(0, count-1)*6
                         + column_margins.left()+column_margins.right())
         width = max(width, self.footer.sizeHint().width())
-        width = min(limit, width) if self.role == "user" else limit
-        bubble_width = min(content_width, width, user_limit) if self.user_bubble is not None else width
+        width = min(limit, width) if self.role == "user" and not self.guidance else limit
+        bubble_width = (min(content_width, width, user_limit)
+                        if self.user_bubble is not None and not self.guidance else width)
         self.column.setFixedWidth(width)
         if self.user_bubble is not None:
             self.user_bubble.setFixedWidth(max(1, bubble_width))
@@ -3405,19 +3488,86 @@ class TranscriptStage(QWidget):
 
     def paintEvent(self, event):
         super().paintEvent(event)
-        transcript = self.transcript
         with QPainter(self) as painter:
-            if transcript is not None and transcript.isVisible():
-                desktop_scrim.paint_reading_lane(transcript, painter)
-            # The stage owns the outer halo so the card's layout cannot clip it.
-            # Painting it here also avoids rasterizing the editor and its text.
-            if self.composer is not None and self.composer.isVisible():
-                origin = self.composer.mapTo(self, QPoint())
-                self.composer.paint_composer_glow(painter, QRect(origin, self.composer.size()))
+            self.paint_ground(painter)
+
+    def paint_ground(self, painter):
+        transcript = self.transcript
+        if transcript is not None and transcript.isVisible():
+            desktop_scrim.paint_reading_lane(transcript, painter)
+        if self.composer is not None and self.composer.isVisible():
+            origin = self.composer.mapTo(self, QPoint())
+            self.composer.paint_composer_glow(painter, QRect(origin, self.composer.size()))
+
+
+def paint_transcript_ground(transcript, target, painter):
+    """Reproduce the fixed backdrop locally, without repainting the window tree."""
+    from .glass.surface import paint_panel_surface
+    panel = transcript.window().main_panel
+    stage = transcript.parentWidget()
+    painter.save()
+    painter.fillRect(target.rect(), theme.token_color('canvas'))
+    origin = target.mapTo(panel, QPoint())
+    painter.translate(-origin)
+    paint_panel_surface(panel, painter, 'mainGlass', divider=False)
+    painter.translate(stage.mapTo(panel, QPoint()))
+    stage.paint_ground(painter)
+    painter.restore()
+
+
+class TranscriptViewport(QWidget):
+    _ground = None
+    _ground_key = None
+
+    def supports_ground(self):
+        transcript = self.parentWidget()
+        return (getattr(transcript.window(), 'main_panel', None) is not None
+                and isinstance(transcript.parentWidget(), TranscriptStage))
+
+    def invalidate_ground(self):
+        self._ground_key = None
+        self.update()
+
+    def _signature(self):
+        transcript = self.parentWidget()
+        host = transcript.window()
+        stage = transcript.parentWidget()
+        origin = self.mapTo(host, QPoint())
+        composer = stage.composer
+        preferences = getattr(host, '_appearance_preferences', None) or host.preferences
+        return (self.width(), self.height(), self.devicePixelRatioF(), origin.x(), origin.y(),
+                composer.geometry().getRect() if composer is not None else None,
+                host._background_pixmap.cacheKey(), host._background_cache_key,
+                theme.current(), getattr(host, '_wallpaper_effects_active', False), preferences.glass_opacity)
+
+    def ground(self):
+        key = self._signature()
+        if key != self._ground_key or self._ground is None:
+            ratio = self.devicePixelRatioF()
+            image = QPixmap(max(1, round(self.width() * ratio)), max(1, round(self.height() * ratio)))
+            image.setDevicePixelRatio(ratio)
+            with QPainter(image) as painter:
+                paint_transcript_ground(self.parentWidget(), self, painter)
+            self._ground = image
+            # Painting may have committed the new wallpaper composition key.
+            self._ground_key = self._signature()
+        return self._ground
+
+    def hideEvent(self, event):
+        self._ground = self._ground_key = None
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        transcript = self.parentWidget()
+        if getattr(transcript, '_local_backdrop', False):
+            with QPainter(self) as painter:
+                painter.drawPixmap(0, 0, self.ground())
+        else:
+            super().paintEvent(event)
 
 
 class TranscriptEdgeFade(QWidget):
-    """Paint just one edge band on a solid canvas, without rasterizing the chat."""
+    """Fade against the fixed ground using a small band, without rasterizing chat."""
 
     def __init__(self, parent, *, bottom=False):
         super().__init__(parent)
@@ -3434,7 +3584,25 @@ class TranscriptEdgeFade(QWidget):
         gradient.setColorAt(0, clear if self.bottom else color)
         gradient.setColorAt(1, color if self.bottom else clear)
         with QPainter(self) as painter:
-            painter.fillRect(event.rect(), gradient)
+            transcript = self.parentWidget().parentWidget()
+            if getattr(transcript, '_local_backdrop', False):
+                # Only these two 28px strips need alpha compositing. The message
+                # viewport itself stays opaque and avoids a full-window repaint.
+                ground = self.parentWidget().ground()
+                ratio = self.devicePixelRatioF()
+                key = (ground.cacheKey(), self.y(), self.width(), self.height(), ratio, self.bottom)
+                if key != getattr(self, '_band_key', None):
+                    image = QPixmap(max(1, round(self.width() * ratio)), max(1, round(self.height() * ratio)))
+                    image.setDevicePixelRatio(ratio)
+                    image.fill(Qt.GlobalColor.transparent)
+                    with QPainter(image) as layer:
+                        layer.drawPixmap(0, -self.y(), ground)
+                        layer.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+                        layer.fillRect(self.rect(), gradient)
+                    self._band_key, self._band = key, image
+                painter.drawPixmap(0, 0, self._band)
+            else:
+                painter.fillRect(event.rect(), gradient)
 
 
 class ChatTranscript(QScrollArea):
@@ -3496,6 +3664,8 @@ class ChatTranscript(QScrollArea):
         # 把手默认隐身，悬停淡入、移开淡出（RevealScrollBar）。
         self.setVerticalScrollBar(RevealScrollBar(self, thumb_length_scale=1.1))
         theme.style_widget(self.verticalScrollBar(), self._scrollbar_style(10))
+        self._local_backdrop = False
+        self.setViewport(TranscriptViewport(self))
         self.viewport().setAutoFillBackground(False)
         self.edge_fade = QGraphicsOpacityEffect(self.viewport())
         self.edge_fade.setOpacity(1.)
@@ -3518,6 +3688,8 @@ class ChatTranscript(QScrollArea):
         self.content.setAutoFillBackground(False)
         self.verticalScrollBar().valueChanged.connect(self._scroll_changed)
         self.verticalScrollBar().rangeChanged.connect(self._schedule_scroll)
+        from .desktop_chat_scroll import TranscriptWheelScroll
+        self._wheel_scroll = TranscriptWheelScroll(self)
         self._apply_layout()
 
     def _apply_layout(self):
@@ -3528,7 +3700,12 @@ class ChatTranscript(QScrollArea):
         if self._restore_depth:
             return
         self._reading_position = None
-        self.follow_bottom = value >= self.verticalScrollBar().maximum()-24
+        wheel = getattr(self, '_wheel_scroll', None)
+        leaving_bottom = (wheel is not None and wheel.applying
+                          and wheel.target < wheel.start)
+        # Early easing frames can still be inside the 24px bottom tolerance.
+        # A streamed token must not pull an upward gesture back to the bottom.
+        self.follow_bottom = value >= self.verticalScrollBar().maximum()-24 and not leaving_bottom
         self._sync_visible_appearance()
         self._update_edge_fade()
         self._check_earlier_history()
@@ -3559,7 +3736,8 @@ class ChatTranscript(QScrollArea):
         return super().event(event)
 
     def wheelEvent(self, event):
-        super().wheelEvent(event)
+        if not self._wheel_scroll.wheel(event):
+            super().wheelEvent(event)
         if event.angleDelta().y() > 0:
             self._check_earlier_history()
 
@@ -3696,17 +3874,22 @@ class ChatTranscript(QScrollArea):
         background = getattr(host, '_background_pixmap', None)
         solid = (getattr(host, 'main_panel', None) is not None
                  and background is not None and background.isNull())
-        # An opacity effect captures the entire viewport on every scroll. The
-        # solid canvas can produce the same fade with two small overlay bands;
-        # keep the alpha mask for wallpaper, where the real backdrop must show.
-        self.edge_fade.setEnabled((top or bottom) and not solid)
-        solid_key = (solid, top, bottom, self.viewport().size(), theme.current())
+        local = not solid and self.viewport().supports_ground()
+        if local != self._local_backdrop:
+            self._local_backdrop = local
+            self.viewport().setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, local)
+            self.viewport().update()
+        # Both wallpaper and solid themes paint their own fixed ground. Only
+        # standalone transcripts retain the original viewport opacity mask.
+        overlays = solid or local
+        self.edge_fade.setEnabled((top or bottom) and not overlays)
+        solid_key = (overlays, local, top, bottom, self.viewport().size(), theme.current())
         if solid_key != self._solid_fade_key:
             band = min(28, height / 3)
             for overlay, visible, y in ((self._top_fade, top, 0),
                                          (self._bottom_fade, bottom, height - round(band))):
                 overlay.setGeometry(0, y, self.viewport().width(), round(band))
-                overlay.setVisible(solid and visible)
+                overlay.setVisible(overlays and visible)
                 overlay.raise_()
                 overlay.update()
             self._solid_fade_key = solid_key
@@ -3734,6 +3917,7 @@ class ChatTranscript(QScrollArea):
 
     def follow_latest(self):
         """Follow the newest message, including after an asynchronous page swap."""
+        self._wheel_scroll.stop()
         self.follow_bottom = True
         self._scroll_timer.stop()
         self._update_edge_fade()
@@ -3880,6 +4064,11 @@ class ChatTranscript(QScrollArea):
         updates_enabled = self.updatesEnabled()
         bar = self.verticalScrollBar()
         old_value, old_maximum = bar.value(), bar.maximum()
+        # 一批几十条消息会各触发一轮 Polish/StyleChange，排版控制器逐事件缩放
+        # 几乎全是白跑（见 TypographyController.hold）。挂起它，收尾时对整页补一次。
+        scaling = scaling_controller()
+        if outermost and scaling is not None:
+            scaling.hold()
         if outermost:
             self._scroll_timer.stop()
             # A page switch may already have suspended the parent stage.
@@ -3893,6 +4082,10 @@ class ChatTranscript(QScrollArea):
         finally:
             try:
                 if outermost:
+                    # 先按当前档位落一遍字号与样式，再让行参与下面这次同步布局：
+                    # 反过来会让行按未缩放的字体量高度，最后一次 relayout 就白算了。
+                    if scaling is not None:
+                        scaling.release(self.content)
                     self.follow_bottom = not preserve_scroll
                     # QLayout normally posts the show for newly added children.
                     # Make them participate in this synchronous layout pass.
@@ -3973,7 +4166,8 @@ class ChatTranscript(QScrollArea):
         """
         previous = self.appearance
         self.appearance = preferences
-        full = fields is None or "theme" in fields
+        self.viewport().invalidate_ground()
+        full = fields is None or bool(fields & {"theme", "wallpaper_effects_enabled"})
         if full:
             self._apply_layout()
         width = preferences.scrollbar_width
@@ -3988,7 +4182,7 @@ class ChatTranscript(QScrollArea):
             fonts_changed = previous is None or any(
                 getattr(previous, name) != getattr(preferences, name)
                 for name in ('chat_font_size', 'chat_font_family'))
-            if fonts_changed or fields is not None and 'theme' not in fields:
+            if fonts_changed or fields is not None and not full:
                 for message in self.messages:
                     message.apply_appearance(preferences, None if full else fields)
             else:
@@ -4041,6 +4235,7 @@ class ChatTranscript(QScrollArea):
         self._schedule_scroll()
 
     def clear(self):
+        self._wheel_scroll.stop()
         self._scroll_timer.stop()
         self._reading_position = None
         for message in self.messages:
@@ -4117,6 +4312,7 @@ class ChatTranscript(QScrollArea):
         """
         if message not in self.messages:
             return
+        self._wheel_scroll.stop()
         self._pending_scroll_message = message
         self._scroll_timer.stop()
         self.follow_bottom = False
@@ -4280,16 +4476,29 @@ class MessageHistoryCard(QWidget):
         self.raise_()
 
     def paintEvent(self, event):
+        from .desktop_ui import cached_overlay_pixmap, paint_device_ratio
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             surface = QRectF(self.rect()).adjusted(
                 POPUP_MARGIN, POPUP_MARGIN, -POPUP_MARGIN, -POPUP_MARGIN)
-            for spread in range(POPUP_MARGIN - 1, 0, -1):
-                shadow = surface.adjusted(-spread, -spread + 2, spread, spread + 2)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(31, 35, 40, 2 + (POPUP_MARGIN - spread) // 2))
-                painter.drawRoundedRect(shadow, 14 + spread, 14 + spread)
-            theme.paint_surface(painter, surface, 14, fill=theme.token_color("sheet"))
+            # 悬浮卡登记在 _animation_backdrops 里，动态壁纸模式下每帧重绘；
+            # 同心影子渲一次成位图，之后只是贴图。
+            image = cached_overlay_pixmap(
+                ('navCardShadow', round(paint_device_ratio(painter), 3)),
+                self.rect().size(), paint_device_ratio(painter),
+                lambda p: _nav_card_shadow_layers(p, surface))
+            painter.drawImage(QPointF(0, 0), image)
+            if not theme.paint_animation_surface(self, painter, surface, 14, backdrop=True):
+                theme.paint_surface(painter, surface, 14, fill=theme.token_color("sheet"))
+
+
+def _nav_card_shadow_layers(painter, surface):
+    """悬浮卡影子的原始同心画法，仅供 `cached_overlay_pixmap` 离线渲染。"""
+    for spread in range(POPUP_MARGIN - 1, 0, -1):
+        shadow = surface.adjusted(-spread, -spread + 2, spread, spread + 2)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(31, 35, 40, 2 + (POPUP_MARGIN - spread) // 2))
+        painter.drawRoundedRect(shadow, 14 + spread, 14 + spread)
 
 
 class MessageNavigator(QWidget):
@@ -4401,20 +4610,32 @@ class MessageNavigator(QWidget):
         if transcript is None or not self._entries:
             return
         bar = transcript.verticalScrollBar()
-        active = 0
+        entries = self._entries
         if bar.maximum() > 0 and bar.value() >= bar.maximum() - 2:
-            active = len(self._entries) - 1
+            active = len(entries) - 1
         else:
             scanning = bar.value() + 12
-            for index, (message, _text) in enumerate(self._entries):
+
+            def top_of(index):
                 try:
-                    top = message.mapTo(transcript.content, QPoint(0, 0)).y()
+                    return entries[index][0].mapTo(transcript.content, QPoint(0, 0)).y()
                 except RuntimeError:
+                    return None
+
+            # 从上次的活跃项就近扫：行顶按文档序单调不减，滚动一跳只挪几行。
+            # 从头扫等于每个滚动步都把视口上方的行全部 mapTo 一遍，深会话里
+            # 一秒钟就要跑几千次父链遍历。
+            active = max(0, min(self._active, len(entries) - 1))
+            while active + 1 < len(entries):
+                top = top_of(active + 1)
+                if top is None or top > scanning:
                     break
-                if top <= scanning:
-                    active = index
-                else:
+                active += 1
+            while active > 0:
+                top = top_of(active)
+                if top is None or top <= scanning:
                     break
+                active -= 1
         if active != self._active:
             self._active = active
             self._card.set_active(active)

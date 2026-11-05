@@ -1,8 +1,8 @@
-"""后台任务的三段式界面：胶囊 → 面板 → 右侧详情。
+"""后台任务的三段式界面：右上角胶囊 → 弹出面板 → 右侧详情。
 
 形态参考 WorkBuddy 的「N 个后台任务运行中」：
 
-* **胶囊**常驻输入框上方第一行，只在有任务时出现；点了展开面板。
+* **胶囊**固定在标题栏下方的聊天面板右上角，只在有任务时出现；点了展开面板。
 * **面板**是胶囊的展开态：标题行 + 1px 分隔线 + 最高 96px 的滚动列表；每行
   悬停才露出取消按钮，取消前二次确认。
 * **详情**放在右侧工作台的标签页里（本项目没有独立的右侧详情面，最接近的
@@ -15,8 +15,8 @@ from __future__ import annotations
 
 import logging
 
-from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QFontMetrics, QTextCursor
+from PySide6.QtCore import QObject, QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QFontMetrics, QIcon, QTextCursor
 from PySide6.QtWidgets import (
     QDialog, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QScrollArea,
     QSizePolicy, QVBoxLayout, QWidget,
@@ -26,6 +26,8 @@ from . import desktop_theme as theme
 from .background import (
     background_hub, completed, failed, format_duration, killed, running, scope_key,
 )
+from .desktop_popup import WhitePopup, PopupToggle
+from .desktop_tooltip import anchored_position
 from .desktop_typography import set_ui_height, control_font, ui_px
 from .glass.controls import flat_button
 from .glass.dialog import GlassDialog
@@ -295,14 +297,31 @@ class BackgroundTaskRow(QWidget):
             self.board.cancel(self.terminal_id)
 
 
+class _TaskPopup(WhitePopup):
+    corner_radius = 14
+
+    def __init__(self, capsule):
+        super().__init__(capsule)
+        self.capsule = capsule
+        self.trigger = capsule.pill
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self.capsule.expanded = False
+        self.capsule.panel.hide()
+
+
 class BackgroundTaskCapsule(QWidget):
-    """输入框上方的胶囊；有任务才出现，点开就是面板。"""
+    """聊天面板右上角的胶囊；点开下方浮层，不挤占输入区。"""
 
     def __init__(self, board, parent=None):
         super().__init__(parent)
         self.board = board
         self.expanded = False
         self._rows = {}
+        self.compact = False
+        self._full_text = ''
         self.setObjectName("backgroundTaskCapsule")
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -321,15 +340,18 @@ class BackgroundTaskCapsule(QWidget):
             "QPushButton#backgroundTaskPill { background:@sheet; border:1px solid @line; border-radius:18px;"
             " padding-left:13px; padding-right:16px; color:@muted; text-align:left; }"
             "QPushButton#backgroundTaskPill:hover { border-color:@line_strong; color:@ink_soft; }"
-            "QPushButton#backgroundTaskPill:pressed { background:@hover; }")
+            "QPushButton#backgroundTaskPill:pressed { background:@hover; }"
+            "QPushButton#backgroundTaskPill[compact=\"true\"] { padding-left:0px; padding-right:0px; border-radius:9px; text-align:center; }")
         self.pill.clicked.connect(self.toggle)
         top.addWidget(self.pill, 0, Qt.AlignmentFlag.AlignLeft)
-        top.addStretch(1)
         outer.addLayout(top)
-        self.panel = QFrame()
+        self.popup = _TaskPopup(self)
+        popup_layout = QVBoxLayout(self.popup)
+        popup_layout.setContentsMargins(8, 8, 8, 8)
+        self.panel = QFrame(self.popup)
         self.panel.setObjectName("backgroundTaskPanel")
         theme.style_widget(self.panel,
-            "QFrame#backgroundTaskPanel { background:@sheet; border:1px solid @line; border-radius:14px; }")
+            "QFrame#backgroundTaskPanel { background:transparent; border:none; }")
         panel = QVBoxLayout(self.panel)
         panel.setContentsMargins(14, 10, 10, 10)
         panel.setSpacing(8)
@@ -368,7 +390,8 @@ class BackgroundTaskCapsule(QWidget):
         self.scroll.setWidget(self.panel_list)
         panel.addWidget(self.scroll)
         self.panel.hide()
-        outer.addWidget(self.panel)
+        popup_layout.addWidget(self.panel)
+        self._popup_toggle = PopupToggle(self.pill, lambda: self.popup.isVisible(), self.collapse)
         self.hide()
         self.board.add_listener(self.sync)
         self._sync_icons()
@@ -384,7 +407,7 @@ class BackgroundTaskCapsule(QWidget):
         from .desktop_workspace import icon
         dpr = self.devicePixelRatioF()
         muted = theme.token("muted")
-        self.pill.setIcon(icon("history", muted, dpr, 16))
+        self.pill.setIcon(QIcon() if self.compact else icon("history", muted, dpr, 16))
         self.pill.setIconSize(QSize(16, 16))
         self.header_icon.setPixmap(icon("history", muted, dpr, 16).pixmap(QSize(16, 16)))
         self.close_button.setIcon(icon("close", muted, dpr, 13))
@@ -396,7 +419,8 @@ class BackgroundTaskCapsule(QWidget):
             if self.expanded:
                 self.expanded = False
                 self.panel.hide()
-            # 任务清空后再来新任务时，胶囊必须重新出现（展开态让位给面板）。
+                self.popup.hide()
+            # 任务清空后再来新任务时，胶囊必须重新出现。
             self.pill.show()
             if self.isVisible():
                 self.hide()
@@ -407,7 +431,10 @@ class BackgroundTaskCapsule(QWidget):
             self.show()
             self._relayout()
         active = self.board.active_count
-        self.pill.setText(pill_text(active, len(tasks)))
+        self._full_text = pill_text(active, len(tasks))
+        self.pill.setText(self._full_text)
+        self.pill.setToolTip(self._full_text)
+        self.place()
         total = len(tasks)
         if active:
             self.panel_title.setText(f"{active} 个后台任务运行中")
@@ -415,7 +442,7 @@ class BackgroundTaskCapsule(QWidget):
             self.panel_title.setText("1 个后台任务")
         else:
             self.panel_title.setText(f"{total} 个后台任务")
-        self.pill.setAccessibleName(f"后台任务，{self.pill.text()}")
+        self.pill.setAccessibleName(f"后台任务，{self._full_text}")
         self._sync_rows(tasks)
 
     def _sync_rows(self, tasks) -> None:
@@ -434,8 +461,7 @@ class BackgroundTaskCapsule(QWidget):
                 self.list_layout.insertWidget(index, row)
             else:
                 row.update_view(view)
-        # 行数变化会改面板高度（最高 96px）。compose_group 的几何是手算的，
-        # 不让它重排一次，输入卡就会被新长出来的面板顶住。
+        # 行数变化只调整浮层高度和锚点，不改变输入区几何。
         if self.expanded and len(self._rows) != before:
             self._relayout()
 
@@ -445,10 +471,67 @@ class BackgroundTaskCapsule(QWidget):
             row.deleteLater()
         self._rows.clear()
 
+    def place(self) -> None:
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        gap = ui_px(4)
+        window = self.board.window
+        transcript = getattr(window, 'transcript', None)
+        # Use the final viewport, including frame and scrollbar geometry.
+        # The requested reading inset can differ by a few pixels after layout.
+        viewport = transcript.viewport() if transcript is not None else None
+        viewport_right = viewport.mapTo(parent, QPoint(viewport.width(), 0)).x() if viewport is not None else 0
+        gutter = max(0, parent.width() - viewport_right)
+        workspace = getattr(window, 'file_workspace', None)
+        # Measure the expanded label independently of the current compact state.
+        expanded_width = self.pill.fontMetrics().horizontalAdvance(self._full_text) + ui_px(58)
+        available = max(0, gutter - gap - ui_px(8))
+        total = len(self.board.tasks)
+        count = self.board.active_count or total
+        short_text = f'后台任务 {count}'
+        short_width = self.pill.fontMetrics().horizontalAdvance(short_text) + ui_px(58)
+        compact = bool((workspace is not None and workspace.isVisible()) or short_width > available)
+        if compact != self.compact:
+            self.compact = compact
+            self.pill.setProperty('compact', compact)
+            self.pill.style().unpolish(self.pill)
+            self.pill.style().polish(self.pill)
+            set_ui_height(self.pill, 28 if compact else 36)
+            self._sync_icons()
+        text = str(count) if self.compact else (self._full_text if expanded_width <= available else short_text)
+        self.pill.setText(text)
+        self.pill.setToolTip(self._full_text)
+        width = ui_px(max(28, 12 + 8 * len(text))) if self.compact else (expanded_width if text == self._full_text else short_width)
+        gap = min(gap, max(0, gutter // 6))
+        width = min(width, max(1, gutter - gap))
+        # Maximum size policy otherwise lets the one-digit button shrink to its
+        # text hint (19px), narrower than its rounded border and hit target.
+        self.pill.setFixedWidth(width)
+        self.setFixedSize(width, self.pill.height())
+        self.layout().activate()
+        self.move(max(0, parent.width() - width - gap), ui_px(6))
+        self.raise_()
+        if self.expanded:
+            self._place_popup()
+
     def _relayout(self) -> None:
-        relayout = getattr(self.board.window, "_schedule_compose_relayout", None)
+        self.place()
+        relayout = getattr(self.board.window, '_schedule_compose_relayout', None)
         if callable(relayout):
             relayout()
+
+    def _place_popup(self):
+        self.popup.setFixedWidth(min(ui_px(420), self.screen().availableGeometry().width() - 16))
+        self.popup.adjustSize()
+        anchor = QRect(self.pill.mapToGlobal(QPoint(0, 0)), self.pill.size())
+        self.popup.move(anchored_position(self.popup.size(), anchor, 'below',
+                                        bounds=self.screen().availableGeometry(), align='end'))
+
+    def hideEvent(self, event):
+        if hasattr(self, 'popup'):
+            self.collapse()
+        super().hideEvent(event)
 
     # ── 交互 ──────────────────────────────────────────────────────
     def toggle(self) -> None:
@@ -458,18 +541,19 @@ class BackgroundTaskCapsule(QWidget):
         if not self.board.tasks:
             return
         self.expanded = not self.expanded
-        # 展开时胶囊让位给面板：两处都写「N 个后台任务运行中」是重复信息。
-        self.pill.setVisible(not self.expanded)
         self.panel.setVisible(self.expanded)
         if self.expanded:
             self.sync()
-        self._relayout()
+            self._place_popup()
+            self.popup.show()
+        else:
+            self.popup.hide()
 
     def collapse(self) -> None:
         self.expanded = False
         self.panel.hide()
+        self.popup.hide()
         self.pill.show()
-        self._relayout()
 
 
 class BackgroundTaskDetail(QWidget):

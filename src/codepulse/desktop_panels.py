@@ -103,6 +103,9 @@ def row_label(text: str, *, muted: bool = False, wrap: bool = False, size: int =
 class ContextPopup(QWidget):
     """One-line context tooltip, painted in the window's native backing store."""
 
+    RADIUS = 7
+    TAIL = 4
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -114,6 +117,7 @@ class ContextPopup(QWidget):
         self.usage.setFont(text_font(12))
         self.usage.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.usage)
+        self._sync_ink()
 
     def set_values(self, used: int, window_tokens: int, threshold: int, hit: int, show_usage: bool = True) -> None:
         """一行上下文用量气泡。
@@ -122,14 +126,25 @@ class ContextPopup(QWidget):
         参数收下就扔了——勾掉开关气泡一个字都不变，等于设置项失效。开启时补上具体
         token 数与缓存命中率，关闭时只留百分比。
         `threshold` 是自动压缩的触发点，越过它就在同一行末尾标出来。
+
+        还没发过消息（`used == 0`）时不再拼 `0.0% · 0 / 200.0K`：百分比与分数
+        说的是同一件事（都说"没用"），"上下文已使用 0"本身也自相矛盾。空态只
+        报窗口容量——用户悬停想知道的是"我还有多少可用"，不是"我用了 0"。
         """
+        used = max(0, int(used))
+        window_tokens = int(window_tokens)
+        total_text = f"{window_tokens/1000:.1f}K" if window_tokens >= 1000 else str(window_tokens)
+        if used <= 0:
+            self.usage.setText(f"上下文尚未使用 · 窗口 {total_text}" if show_usage
+                               else "上下文尚未使用")
+            self.adjustSize()
+            return
         percent = used / window_tokens * 100 if window_tokens > 0 else 0
         if not show_usage:
             self.usage.setText(f"{percent:.1f}% 上下文已使用")
             self.adjustSize()
             return
         used_text = f"{used/1000:.1f}K" if used >= 1000 else str(used)
-        total_text = f"{window_tokens/1000:.1f}K" if window_tokens >= 1000 else str(window_tokens)
         parts = [f"{percent:.1f}% · {used_text} / {total_text} 上下文已使用"]
         if hit:
             parts.append(f"缓存命中 {hit}%")
@@ -139,11 +154,17 @@ class ContextPopup(QWidget):
         self.adjustSize()
 
     def show_at(self, anchor: QPoint) -> None:
-        """Anchor the triangle to the ring's top center; clamp to the window."""
+        """Anchor the triangle to the ring's top center; clamp to the window.
+
+        `anchor` 是圆环**可见外沿**的上沿中点（不是控件矩形上沿——折叠态圆环在
+        控件里内缩 4.5px，按控件矩形定位会让三角尖端悬空 9px，指不到圈上）。
+        尖端压进圆环 1px，避免 150% 缩放下取整后剩一条缝。
+        """
         self.adjustSize()
+        self._sync_ink()
         window = self.parentWidget()
         x = anchor.x() - self.width()//2
-        y = anchor.y() - self.height() - 4
+        y = anchor.y() - self.height() + 1
         if window is not None:
             x = max(8, min(x, window.width() - self.width() - 8))
             y = max(8, y)
@@ -153,18 +174,55 @@ class ContextPopup(QWidget):
         self.raise_()
         self.show()
 
+    def _bubble_path(self) -> QPainterPath:
+        """气泡轮廓：圆角矩形 + 底部小三角，合成**一条**路径。
+
+        合成一条是为了描边不断开——分开画的话三角根部和圆角底边之间会留缝，
+        在玻璃档下（半透明 + 发丝边）缝里透出的壁纸比别处亮，正好被看见。
+        """
+        body_bottom = self.height() - self.TAIL
+        shape = QPainterPath()
+        shape.addRoundedRect(QRectF(0, 0, self.width(), body_bottom),
+                             self.RADIUS, self.RADIUS)
+        triangle = QPainterPath()
+        triangle.moveTo(self._tip_x - self.TAIL, body_bottom - 1)
+        triangle.lineTo(self._tip_x, self.height())
+        triangle.lineTo(self._tip_x + self.TAIL, body_bottom - 1)
+        triangle.closeSubpath()
+        return shape.united(triangle)
+
+    def _sync_ink(self) -> None:
+        """文字色跟着材质走：玻璃档用墨色，静态档沿用深底白字。"""
+        glass = theme.animation_enabled()
+        colour = theme.token_color("ink") if glass else QColor("#ffffff")
+        style = ("background: transparent; border: none;"
+                 f" color: {colour.name()}; font-size: 12px; font-weight: 500;"
+                 f" font-family: {typography.font_css()};")
+        if self.usage.styleSheet() != style:
+            self.usage.setStyleSheet(style)
+
     def paintEvent(self, event):
+        # 换档只改一次样式表（相等就跳过），所以放在画之前对齐也不会每帧重排；
+        # 放在 painter 之外是怕重排把这一帧的绘制状态打断。
+        self._sync_ink()
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            body_bottom = self.height()-4
-            shape = QPainterPath()
-            shape.addRoundedRect(QRectF(0, 0, self.width(), body_bottom), 7, 7)
-            triangle = QPainterPath()
-            triangle.moveTo(self._tip_x-4, body_bottom-1)
-            triangle.lineTo(self._tip_x, self.height())
-            triangle.lineTo(self._tip_x+4, body_bottom-1)
-            triangle.closeSubpath()
-            painter.fillPath(shape.united(triangle), theme.color("#3f3f3f"))
+            bubble = self._bubble_path()
+            if theme.animation_enabled():
+                # 动态壁纸档：跟输入栏、候选卡、菜单同一层玻璃——采样身后的壁纸、
+                # 铺一层淡染、压一道发丝边。原先这里写死 `#3f3f3f`，透明主题下
+                # 就是一块不透光的灰板，跟整窗材质对不上。
+                theme.paint_animation_backdrop(
+                    self, painter, QRectF(0, 0, self.width(), self.height() - self.TAIL),
+                    self.RADIUS, path=bubble)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(theme.animation_surface_color())
+                painter.drawPath(bubble)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(theme.outline_pen(theme.token_color("border_strong")))
+                painter.drawPath(bubble)
+                return
+            painter.fillPath(bubble, theme.color("#3f3f3f"))
 
 
 def _card_label(size: int, colour: str) -> QLabel:
@@ -308,7 +366,13 @@ class ContextRing(QWidget):
         self.refresh()
         self.popup.set_values(self.used, self.window_tokens, self.threshold, self.hit,
                               getattr(self.app_window, "show_usage", True))
-        self.popup.show_at(self.mapTo(self.app_window, QPoint(self.width()//2, 0)))
+        # 锚点取**可见圆环**的上沿：折叠态圆环内缩 4.5px、线宽 1.5px，按控件
+        # 矩形定位气泡会离圈 9px，三角看起来悬在半空。
+        rect, stroke = self._ring_geometry()
+        self.popup.show_at(self.mapTo(
+            self.app_window,
+            QPoint(self.width() // 2, int(round(rect.top() - stroke / 2))),
+        ))
 
     def hide_popup(self):
         self.popup.hide()

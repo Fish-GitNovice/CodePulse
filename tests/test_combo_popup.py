@@ -197,7 +197,7 @@ def test_settings_permission_combo_closes_on_second_click_through_the_window(win
 
     两个细节缺一不可，否则用例会永远绿着、测不出问题：
 
-    * 两次点击都投给**主窗口**——弹层抓着鼠标时 Qt 会把这次按下改投到弹层窗口，
+    * 两次点击都投给**承载设置的顶层窗口**——弹层抓着鼠标时 Qt 会把这次按下改投到弹层窗口，
       于是走"收起 + 重放"那条真实路径（实测顺序：按下→hide→release→重放按下）；
     * 两次点击之间要**等弹层的 grab 建立**。紧接着点，按下还落在主窗口上，走的是
       `PopupToggle` 那条路，掩盖掉重放问题。
@@ -206,11 +206,12 @@ def test_settings_permission_combo_closes_on_second_click_through_the_window(win
     app.processEvents()
     dialog = window._settings_dialog
     choice = dialog.findChild(QComboBox, 'settingsPermission')
-    assert choice is not None and choice.isVisibleTo(window)
+    assert choice is not None and choice.isVisible()
+    host = choice.window()
 
     def click_trigger():
-        point = choice.mapTo(window, choice.rect().center())
-        QTest.mouseClick(window.windowHandle(), Qt.MouseButton.LeftButton, pos=point)
+        point = choice.mapTo(host, choice.rect().center())
+        QTest.mouseClick(host.windowHandle(), Qt.MouseButton.LeftButton, pos=point)
 
     click_trigger()
     app.processEvents()

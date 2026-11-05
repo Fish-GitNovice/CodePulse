@@ -11,6 +11,7 @@ import pstats
 import statistics
 import tempfile
 import time
+from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
@@ -21,7 +22,7 @@ from PySide6.QtWidgets import QApplication
 
 from bench_busy_chat import desktop_host
 from codepulse.desktop_background_state import apply_saved_background
-from codepulse.desktop_chat import ChatTextBrowser
+from codepulse.desktop_chat import ChatTextBrowser, TranscriptViewport
 from codepulse.desktop_typography import load_bundled_fonts
 
 
@@ -45,8 +46,15 @@ def main():
     parser.add_argument('--kind', choices=('plain', 'rich'), default='plain')
     parser.add_argument('--wallpaper', action='store_true')
     parser.add_argument('--wheel', action='store_true')
+    parser.add_argument('--drag', action='store_true', help='Measure native thumb dragging with video interaction gating')
     parser.add_argument('--profile', action='store_true')
+    parser.add_argument('--width', type=int, default=1350)
+    parser.add_argument('--height', type=int, default=850)
+    parser.add_argument('--effects', action='store_true')
+    parser.add_argument('--legacy-render', action='store_true', help='Compare with the former full-viewport alpha mask')
     args = parser.parse_args()
+    if args.wheel and args.drag:
+        parser.error('--wheel and --drag are separate input probes')
     if min(args.messages, args.blocks, args.frames) < 1:
         parser.error('messages, blocks and frames must be positive')
     app = QApplication.instance() or QApplication([])
@@ -54,8 +62,12 @@ def main():
     load_bundled_fonts()
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='codepulse-scroll-bench-')))
+        stack.enter_context(patch.dict(os.environ, CODEPULSE_HOME=str(root / 'home'),
+                                      CODEPULSE_AUTOMATION_HOME=str(root / 'automation')))
+        if args.legacy_render:
+            stack.enter_context(patch.object(TranscriptViewport, 'supports_ground', lambda _: False))
         host = desktop_host(stack, root)
-        host.resize(1350, 850)
+        host.resize(args.width, args.height)
         if args.wallpaper:
             picture = QImage(1350, 850, QImage.Format.Format_RGB32)
             with QPainter(picture) as painter:
@@ -67,6 +79,10 @@ def main():
             assert picture.save(str(path))
             host._settings.setValue('background_image', str(path))
             apply_saved_background(host)
+        if args.effects:
+            from dataclasses import replace
+            host._apply_settings(replace(host.preferences, theme='dark', wallpaper_effects_enabled=True),
+                                 changed_fields={'theme', 'wallpaper_effects_enabled'}, announce=False)
         view = host.transcript
         text = reply(args.kind, args.blocks)
         with view.restore_batch():
@@ -81,6 +97,8 @@ def main():
         view._scroll_timer.stop()
         bar.setValue(bar.maximum() // 2)
         app.processEvents()
+        if args.drag:
+            bar.setSliderDown(True)
 
         class PaintProbe(QObject):
             def __init__(self, parent):
@@ -122,6 +140,10 @@ def main():
                                  QPoint(0, direction * 120))
             else:
                 bar.setValue(before + direction * 96)
+            if args.wheel:
+                # Advance one display interval: the new wheel path animates
+                # asynchronously rather than jumping during event delivery.
+                QTest.qWait(16)
             app.processEvents()
             QApplication.sendPostedEvents(None, QEvent.Type.UpdateRequest)
             samples.append((time.perf_counter() - start) * 1000)
@@ -132,7 +154,9 @@ def main():
             raise RuntimeError('Scroll probe did not move the transcript; increase the history or check event delivery')
         ordered = sorted(samples)
         report = {'kind': args.kind, 'messages': args.messages * 2, 'blocks_per_reply': args.blocks,
-                  'wallpaper': args.wallpaper, 'wheel': args.wheel, 'frames': args.frames,
+                  'wallpaper': args.wallpaper, 'wheel': args.wheel, 'drag': args.drag, 'frames': args.frames,
+                  'legacy_render': args.legacy_render, 'effects': args.effects,
+                  'window': [args.width, args.height], 'dpr': host.devicePixelRatioF(),
                   'wheel_targets': sorted(wheel_targets),
                   'median_ms': round(statistics.median(samples), 3),
                   'p95_ms': round(ordered[max(0, int(len(ordered) * .95) - 1)], 3),
@@ -146,6 +170,7 @@ def main():
         if args.profile:
             with args.output.with_suffix('.profile.txt').open('w', encoding='utf-8') as stream:
                 pstats.Stats(profiler, stream=stream).sort_stats('cumulative').print_stats(55)
+        bar.setSliderDown(False)
         host.close()
         app.processEvents()
 

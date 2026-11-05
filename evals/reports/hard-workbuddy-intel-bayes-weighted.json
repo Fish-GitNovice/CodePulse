@@ -1,0 +1,12 @@
+{
+  "task": "intel-bayes-weighted",
+  "dimension": "reasoning",
+  "passed": false,
+  "reason": "后验概率不是 0.9033",
+  "input_tokens": 0,
+  "output_tokens": 0,
+  "cache_read": 0,
+  "steps": 0,
+  "tools": [],
+  "raw_tools": []
+}

@@ -43,6 +43,9 @@ class Task:
     # 工具 schema），否则所有任务都会因为底噪超标而失败。
     context_ceiling: int | None = None
     max_iterations: int = 16
+    # 难度层次：2=直接推理/单文件实现，3=多约束联动，4=多源整合或逐字符正确。
+    # 只用于出题表和报告排序，不参与判分。
+    level: int = 2
     notes: str = ""
     # Deterministic external-service fixtures; local tools and permission checks remain real.
     tool_stubs: dict = field(default_factory=dict)

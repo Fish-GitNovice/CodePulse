@@ -28,6 +28,12 @@ class Preferences:
     show_thinking: bool = True
     # 流式动画：关掉后模型输出"收到即显示"，不做打字机逐字揭示。
     stream_animation: bool = True
+    # 启动动画：关掉后启动时用极简启动卡，不播全屏品牌短片（desktop_boot_animation）。
+    startup_animation: bool = True
+    # Optional visual layer; never replaces the saved light/dark theme.
+    wallpaper_effects_enabled: bool = False
+    # direct skips introductory branding and authorization screens.
+    startup_animation_style: str = "direct"
     auto_expand_artifacts: bool = AUTO_EXPAND_ARTIFACTS
     enabled_tools: tuple[str, ...] = (
         "read", "read_image", "review_ui", "read_document_image", "validate_file", "generate_image", "generate_video", "write", "edit", "run", "find", "search",
@@ -42,6 +48,9 @@ class Preferences:
     ui_tools_version: int = 1
     permission_mode: str = "default"
     capability_mode: str = "balanced"
+    # 忙时发送方式（对齐 WorkBuddy「队列发送方式」）：immediate=立即引导当前回复
+    # （steer，默认，保持既有行为）；queue=忙时入队，本轮结束后自动作为新一轮发送。
+    queue_send_mode: str = "immediate"
     # Empty preserves the model's configured/default effort until explicitly chosen.
     reasoning_level: str = ""
     glass_opacity: int = 40
@@ -71,14 +80,25 @@ APPEARANCE_FIELDS = ("theme", "chat_font_family", *APPEARANCE_BOUNDS)
 # hook、skill 这些真正的项目数据。
 PREFERENCE_FIELDS = (
     "provider_index", "provider_key", "provider_source", "show_usage", "theme", "show_elapsed",
-    "show_thinking", "stream_animation", "enabled_tools", "permission_mode",
-    "capability_mode", "reasoning_level", "glass_opacity", "bubble_opacity", "chat_font_size",
+    "show_thinking", "stream_animation", "startup_animation", "startup_animation_style",
+    "wallpaper_effects_enabled",
+    "enabled_tools", "permission_mode",
+    "capability_mode", "queue_send_mode", "reasoning_level", "glass_opacity", "bubble_opacity", "chat_font_size",
     "chat_font_family", "scrollbar_width", "network_tools_version", "automation_tools_version", "document_tools_version", "reliability_tools_version", "ui_tools_version",
 )
 
 _VALID_THEMES = {"system", "dark", "light"}
+_VALID_BOOT_STYLES = {"direct", "video"}
 _VALID_PERMISSIONS = {"default", "acceptEdits", "plan", "bypassPermissions"}
 _VALID_CAPABILITIES = {"fast", "balanced", "thorough"}
+_VALID_QUEUE_SEND_MODES = {"immediate", "queue"}
+
+# 队列发送方式的选项口径（标题, 存储值, 说明）：设置页下拉与状态提示共用，
+# 放在这里避免界面模块互相导入。
+QUEUE_SEND_MODES = (
+    ("立即发送", "immediate", "队列消息直接插入当前回复，引导 Agent 优先处理"),
+    ("本轮结束后发送", "queue", "队列消息等当前回复结束，再自动逐条发送"),
+)
 
 
 def load_preferences(path: str | Path, provider_count: int, *, default_permission_mode: str = "default",
@@ -143,6 +163,9 @@ def preferences_from_mapping(
         show_elapsed = value("show_elapsed")
         show_thinking = value("show_thinking")
         stream_animation = value("stream_animation")
+        startup_animation = value("startup_animation")
+        wallpaper_effects_enabled = value("wallpaper_effects_enabled")
+        startup_animation_style = value("startup_animation_style")
         raw_tools = data.get("enabled_tools")
         if isinstance(raw_tools, str):
             # QSettings 把单元素列表读回来就是字符串。
@@ -185,6 +208,7 @@ def preferences_from_mapping(
                 and integer(data.get('ui_tools_version'), 0) < 1):
             enabled_tools += ('review_ui',)
         capability_mode = str(value("capability_mode"))
+        queue_send_mode = str(value("queue_send_mode"))
         reasoning_level = str(value("reasoning_level"))
         appearance = {}
         for name in APPEARANCE_BOUNDS:
@@ -215,12 +239,20 @@ def preferences_from_mapping(
         show_thinking = True
     if not isinstance(stream_animation, bool):
         stream_animation = True
+    if not isinstance(startup_animation, bool):
+        startup_animation = True
+    if not isinstance(wallpaper_effects_enabled, bool):
+        wallpaper_effects_enabled = False
+    if startup_animation_style not in _VALID_BOOT_STYLES:
+        startup_animation_style = "direct"
     valid_tools = set(BUILTIN_TOOLS)
     enabled_tools = tuple(name for name in enabled_tools if name in valid_tools)
     if permission_mode not in _VALID_PERMISSIONS:
         permission_mode = "default"
     if capability_mode not in _VALID_CAPABILITIES:
         capability_mode = "balanced"
+    if queue_send_mode not in _VALID_QUEUE_SEND_MODES:
+        queue_send_mode = base.queue_send_mode
     return Preferences(
         provider_index=index,
         provider_key=value("provider_key") if isinstance(value("provider_key"), str) else "",
@@ -231,10 +263,14 @@ def preferences_from_mapping(
         show_elapsed=show_elapsed,
         show_thinking=show_thinking,
         stream_animation=stream_animation,
+        startup_animation=startup_animation,
+        wallpaper_effects_enabled=wallpaper_effects_enabled,
+        startup_animation_style=startup_animation_style,
         auto_expand_artifacts=AUTO_EXPAND_ARTIFACTS,
         enabled_tools=enabled_tools,
         permission_mode=permission_mode,
         capability_mode=capability_mode,
+        queue_send_mode=queue_send_mode,
         reasoning_level=reasoning_level if reasoning_level in {"low", "high", "max"} else "",
         **appearance,
     )
@@ -255,6 +291,9 @@ def save_preferences(path: str | Path, preferences: Preferences, *,
         "show_elapsed": preferences.show_elapsed,
         "show_thinking": preferences.show_thinking,
         "stream_animation": preferences.stream_animation,
+        "startup_animation": preferences.startup_animation,
+        "wallpaper_effects_enabled": preferences.wallpaper_effects_enabled,
+        "startup_animation_style": preferences.startup_animation_style,
         "enabled_tools": list(preferences.enabled_tools),
         "network_tools_version": preferences.network_tools_version,
         "automation_tools_version": preferences.automation_tools_version,
@@ -262,6 +301,7 @@ def save_preferences(path: str | Path, preferences: Preferences, *,
         "reliability_tools_version": preferences.reliability_tools_version,
         "ui_tools_version": preferences.ui_tools_version,
         "capability_mode": preferences.capability_mode,
+        "queue_send_mode": preferences.queue_send_mode,
         "reasoning_level": preferences.reasoning_level,
         "glass_opacity": preferences.glass_opacity,
         "bubble_opacity": preferences.bubble_opacity,

@@ -4,7 +4,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -147,8 +147,11 @@ def test_context_popup_is_an_in_window_card(window):
     window.context_ring.show_popup()
     from PySide6.QtCore import QPoint
 
-    ring_top = window.context_ring.mapTo(window, QPoint(0, 0)).y()
-    assert popup.geometry().bottom() < ring_top
+    # 气泡贴的是圆环**可见外沿**（折叠态圆环在控件里内缩），三角尖端压在圈顶
+    # 1px 上；断言用可见外沿而不是控件矩形，否则会把"尖端悬空 9px"当成正确行为。
+    rect, stroke = window.context_ring._ring_geometry()
+    circle_top = window.context_ring.mapTo(window, QPoint(0, 0)).y() + rect.top() - stroke / 2
+    assert abs(popup.geometry().bottom() - circle_top) <= 2, "三角尖端没有贴住圆环"
     assert popup.geometry().right() <= window.width()
     window.context_ring.hide_popup()
 
@@ -161,6 +164,58 @@ def test_context_popup_uses_crisp_regular_fonts(window):
     assert popup.usage.font().weight() < QFont.Weight.Bold
     assert popup.usage.font().family() == FONT_FAMILY
     assert popup.usage.font().pixelSize() == 12
+
+
+def _body_pixel(popup):
+    """取气泡本体左上角的一枚像素（内边距 7/4，避开文字与三角）。"""
+    image = popup.grab().toImage()
+    ratio = image.width() / max(1, popup.width())
+    return image.pixelColor(int(round(3 * ratio)), int(round(8 * ratio)))
+
+
+def test_context_popup_is_glass_in_the_wallpaper_theme(window, monkeypatch):
+    """透明壁纸档下气泡必须跟其他浮层同一层玻璃，不能还是一块不透明灰板。
+
+    原先 `paintEvent` 写死 `#3f3f3f`：静态主题下没问题，切到动态壁纸主题后
+    整窗都是半透明玻璃，只有这枚气泡是不透光的灰方块（用户截图报的"灰底"）。
+    """
+    from codepulse import desktop_theme as theme
+
+    popup = window.context_ring.popup
+    window.context_ring.show_popup()
+    seen = {}
+    real_backdrop = theme.paint_animation_backdrop
+
+    def spy(widget, painter, rect, radius=14, *, path=None):
+        seen['path'] = path
+        return real_backdrop(widget, painter, rect, radius, path=path)
+
+    monkeypatch.setattr(theme, 'animation_enabled', lambda: True)
+    monkeypatch.setattr(theme, 'paint_animation_backdrop', spy)
+    popup.repaint()
+
+    assert 'path' in seen, "透明档没有走玻璃绘制路径"
+    assert seen['path'] is not None and seen['path'].contains(QPointF(popup._tip_x, popup.height() - 2)), \
+        "采样裁剪没覆盖小三角，三角那几像素只会剩染色、明显发灰"
+    glass = _body_pixel(popup)
+    assert glass.getRgb()[:3] != (63, 63, 63) or glass.alpha() < 250, "气泡本体还是不透明灰板"
+    # 文字跟着材质翻成墨色；白字压在浅玻璃上会看不见。
+    assert theme.token_color('ink').name() in popup.usage.styleSheet()
+    window.context_ring.hide_popup()
+
+
+def test_context_popup_keeps_the_solid_tooltip_without_the_wallpaper_theme(window):
+    """静态主题下仍是原来那块深灰提示气泡（不跟随改版，像素不变）。"""
+    from codepulse import desktop_theme as theme
+
+    assert not theme.animation_enabled()
+    popup = window.context_ring.popup
+    window.context_ring.show_popup()
+    popup.repaint()
+    colour = _body_pixel(popup)
+    assert colour.getRgb()[:3] == (63, 63, 63), colour.name()
+    assert '#ffffff' in popup.usage.styleSheet()
+    window.context_ring.hide_popup()
 
 
 def test_context_ring_hides_cache_when_usage_disabled(window):
@@ -177,8 +232,9 @@ def test_context_window_comes_from_the_provider_config(window):
     window.provider_index = 0
     assert window._provider_window() == 258_000
     window.context_window = window._provider_window()
+    # 空会话气泡只报窗口容量，所以这里断言容量本身（不再有 "/ 258.0K" 的分数）。
     window.context_ring.show_popup()
-    assert "/ 258.0K" in window.context_ring.popup.usage.text()
+    assert "258.0K" in window.context_ring.popup.usage.text()
     window.context_ring.hide_popup()
 
 
@@ -800,6 +856,7 @@ def test_hovering_the_context_ring_shows_the_one_line_popup(window):
     from PySide6.QtCore import QPointF
     from PySide6.QtGui import QEnterEvent
 
+    window.conversation.add_user("你好" * 40)
     ring = window.context_ring
     ring.hide_popup()
     ring.enterEvent(QEnterEvent(QPointF(1, 1), QPointF(1, 1), QPointF(1, 1)))
@@ -809,3 +866,36 @@ def test_hovering_the_context_ring_shows_the_one_line_popup(window):
     assert "\n" not in ring.popup.usage.text(), "气泡必须只有一行"
     ring.leaveEvent(QEvent(QEvent.Type.Leave))
     assert not ring.popup.isVisible()
+
+
+def test_empty_context_bubble_reports_the_window_not_zero_usage(window):
+    """一条消息都没发时不能说 "0.0% · 0 / 200.0K 上下文已使用"。
+
+    百分比与分数在 0 处说的是同一件事，"已使用 0"读起来也自相矛盾；空态只报
+    窗口容量，用户悬停想知道的是"还有多少可用"。
+    """
+    window.context_window = 200_000
+    window.show_usage = True
+    ring = window.context_ring
+    ring.show_popup()
+    empty = ring.popup.usage.text()
+    ring.hide_popup()
+    assert "尚未使用" in empty, empty
+    assert "200.0K" in empty, f"空态丢了窗口容量：{empty}"
+    assert "0.0%" not in empty and "0 /" not in empty, f"空态还留着 0 用量：{empty}"
+    assert "\n" not in empty
+
+    # 关掉「显示用量」时同样不能露出 0.0% / token 数。
+    window.show_usage = False
+    ring.show_popup()
+    lean = ring.popup.usage.text()
+    ring.hide_popup()
+    assert lean == "上下文尚未使用", lean
+
+    # 一有内容就回到原来的用量口径。
+    window.show_usage = True
+    window.conversation.add_user("你好" * 40)
+    ring.show_popup()
+    used = ring.popup.usage.text()
+    ring.hide_popup()
+    assert "% · " in used and "上下文已使用" in used, used

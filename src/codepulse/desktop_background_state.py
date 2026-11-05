@@ -67,6 +67,8 @@ def apply_saved_background(window) -> bool:
     previous attributes and the last valid pixmap intact.
     """
     state = read_background_state(window._settings)
+    from .desktop_wallpaper_effects import effective_background
+    state = effective_background(window, state)
     signature = _signature(state)
     if signature == getattr(window, "_saved_background_signature", None):
         return False
@@ -85,13 +87,26 @@ def apply_saved_background(window) -> bool:
     window._background_pixmap = picture
     window._background_cache_key = None
     window._saved_background_signature = signature
+    motion = getattr(window, "_wallpaper_motion", None)
+    if motion is not None:
+        motion.sync_source()
+    # 此刻 `_background_scaled` 还是上一张合成结果（下一次 paintEvent 才会重算），
+    # 所以这里抓到的正好是"旧图"，可以垫在新图下面淡出，避免换壁纸时闪一下。
+    fade = getattr(window, "_start_background_fade", None)
+    if fade is not None:
+        fade()
     window.update()
     # 侧栏改名成 `navigation_sidebar` 之后这里漏改过一次：`getattr(..., None)`
-    # 会安静地跳过不存在的名字，于是换壁纸时侧栏一直画着旧图。
-    for name in ("navigation_sidebar", "main_panel", "stage"):
-        panel = getattr(window, name, None)
-        if panel is not None:
-            panel.update()
+    # 会安静地跳过不存在的名字，于是换壁纸时侧栏一直画着旧图。现在统一交给
+    # 窗口自己那份清单（它还要给叠化的每一帧用），桩窗口仍走下面的兜底。
+    refresh = getattr(window, "_refresh_background_surfaces", None)
+    if callable(refresh):
+        refresh()
+    else:
+        for name in ("navigation_sidebar", "main_panel", "stage"):
+            panel = getattr(window, name, None)
+            if panel is not None:
+                panel.update()
     transcript = getattr(window, 'transcript', None)
     if transcript is not None:
         transcript._update_edge_fade()

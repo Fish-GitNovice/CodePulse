@@ -26,10 +26,23 @@ def scaled_stylesheet(text):
     return _FONT_SIZE.sub(lambda match: f"{match[1]}{typography.ui_px(float(match[2]))}{match[3]}", text)
 
 
+def controller(app=None):
+    """当前 QApplication 上装的排版控制器；没有 GUI 时返回 None。
+
+    批量构造（会话恢复）要能把它挂起，所以这里给一个不依赖控件树的取用口，
+    免得调用方去翻 ``app._codepulse_typography`` 这个私有属性。
+    """
+    application = app if app is not None else QApplication.instance()
+    return getattr(application, "_codepulse_typography", None) if application is not None else None
+
+
 class TypographyController(QObject):
     def __init__(self, app):
         super().__init__(app)
         self.busy = False
+        # 批量构造的嵌套计数：一段恢复流程里可能套着别的恢复流程，
+        # 只有最外层结束时才做收尾刷新。
+        self._holds = 0
         app.installEventFilter(self)
 
     def _style(self, widget):
@@ -86,6 +99,12 @@ class TypographyController(QObject):
         base = widget.property("_typographyControlHeight")
         if base is None:
             base = widget.height()
+            if base:
+                # 固定高度是**按当前档渲染出来的结果**，不是设计值：直接记下来，
+                # 下一次 polish 会拿它再乘一档——控件每次被 polish 就长一号
+                # （弹层每次新建，恰好把这次生长演给用户看）。除回当前档才是
+                # 设计值，此后 ui_px(base) 恒等于现高，polish 变成无操作。
+                base = base / typography.ui_scale()
             widget.setProperty("_typographyControlHeight", base)
         padding = 4 if text_control else 0
         height = max(typography.ui_px(base), widget.fontMetrics().height() + padding)
@@ -119,6 +138,48 @@ class TypographyController(QObject):
     def fit_control(self, widget):
         if isValid(widget):
             self._fit_control(widget)
+
+    def hold(self) -> None:
+        """挂起逐控件的字号缩放，等 ``release`` 时整棵子树补一遍。
+
+        为什么值得挂起：恢复一页历史时每个新建控件都会收到 Polish / StyleChange /
+        FontChange，而一条消息里的样式表又会把事件级联给整棵子树。实测 30 条消息
+        触发了 3150 次 ``_style``（真正要改样式：0 次）和 7680 次 ``_font``
+        （真正要改字体：30 次）——这些调用每次都要复制一遍样式表字符串、读一遍
+        QFont，纯属白跑。挂起期间两件事都不做，收尾时按控件表走一遍同样的判定，
+        结果一致，事件量降两个数量级。
+        """
+        self._holds += 1
+        self.busy = True
+
+    def release(self, root=None) -> None:
+        """结束挂起；最外层释放时对 ``root`` 子树补一遍样式与字号。"""
+        self._holds = max(0, self._holds - 1)
+        if self._holds:
+            return
+        self.busy = False
+        if root is not None:
+            self.refresh_subtree(root)
+
+    def refresh_subtree(self, root) -> None:
+        """把 ``root`` 及其后代按当前档位重新落一遍样式、字号与控制高度。
+
+        全程占着 ``busy``：补的过程中自己 setStyleSheet/setFont 引发的事件不必再
+        逐条回流——下面这轮循环本来就会覆盖每一个控件。
+        """
+        self.busy = True
+        try:
+            widgets = [root, *root.findChildren(QWidget)]
+            for widget in widgets:
+                self._style(widget)
+                self._font(widget)
+            for widget in widgets:
+                if (widget.property("_typographyControlHeight") is not None
+                        or isinstance(widget, (QAbstractButton, QComboBox, QLineEdit,
+                                               QAbstractSpinBox, QLabel))):
+                    self._fit_control(widget)
+        finally:
+            self.busy = False
 
     def apply(self, size):
         from .desktop_popup import WhitePopup

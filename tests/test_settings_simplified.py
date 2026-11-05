@@ -69,7 +69,9 @@ def test_search_reaches_each_category_and_clears_removed_options(window):
         search.setText(query)
         settle(window)
         assert nav.currentRow() == index
-    search.setText('壁纸')
+    # 「壁纸」现在是真选项了（内置图 + 本地图片），改用仍然被移除的细项做这条断言：
+    # 搜索命不中任何行时必须一行都不露，而不是把上一轮的结果留在屏上。
+    search.setText('滚动条宽度')
     settle(window)
     assert not any(row.isVisible() for row in page.findChildren(SettingRow))
     search.clear()
@@ -107,8 +109,11 @@ def test_section_end_rows_do_not_repeat_the_divider(window):
         `not has_divider(...)` 会**假通过**——面板变矮后「用量」行正好在视口外。
         底色取行内上方几个像素处，而不是固定的 canvas token：行现在落在分节
         卡片（wash）上，拿画布白当基准会把卡片底色误判成"有底线"。
+        底部留 40px 而不是贴着视口边缘：滚动区底边压着一层渐隐（内容没到底时
+        提示"下面还有"，见 `CenteredSettingsPage.EDGE_FADE_HEIGHT`），行末落在
+        那 34px 里会被淡淡染一层，读数就不再是行自己的底色。
         """
-        scroll.ensureWidgetVisible(row, 0, 24)
+        scroll.ensureWidgetVisible(row, 0, 40)
         settle(window)
         image = page.grab().toImage()
         bottom = row.mapTo(page, QPoint(0, row.height() - 1))

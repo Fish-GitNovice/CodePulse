@@ -15,6 +15,7 @@ import shutil
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import replace
 from ctypes import wintypes
 from pathlib import Path
@@ -49,6 +50,7 @@ from . import desktop_typography as typography
 from . import desktop_ui as ui
 from .desktop_typography import FONT_FAMILY, FONT_STACK, load_user_fonts, set_ui_height, text_font, ui_px
 from .desktop_wallpaper import bounded_number, compose_background
+from .desktop_window_shape import WINDOW_RADIUS
 from .desktop_tooltip import configure_tooltips
 from .desktop_popup import PopupToggle, popup_open
 from .desktop_permissions import (PERMISSION_CHOICES, PermissionSelector, desktop_permission_mode,
@@ -66,7 +68,7 @@ from .skills.active import ActiveSkills
 from .skills.catalog import load_catalog_with_pending
 from .skills.executor import Executor
 from .skills.trust import remember_trust as remember_skill_trust, skill_fingerprint
-from .tool import InstallSkillTool, LoadSkillTool, SkillTool, new_default_registry
+from .tool import LoadSkillTool, SkillTool, new_default_registry
 from .config import ConfigChangedError, ConfigError, load, load_mcp_servers, project_config_path, remove_mcp_server, save_providers, upsert_mcp_server, user_config_path
 from .conversation import Conversation
 from .mcp import MCPManager
@@ -120,7 +122,12 @@ from .glass import (
     visible_dialog_area,
 )
 
-WINDOW_RADIUS = 8
+# 换壁纸的交叉叠化：上一张垫在下面淡出，两张同时"够实"地叠着换。
+# 单段淡出再接单段淡入会在交界处露出底色，看起来就是闪一下，所以宁可让两层重叠。
+# tick 用 33ms（30fps）：叠化只有 420ms 一次换壁纸时才发生，没必要按 60fps
+# 每步都全窗重绘。
+BACKGROUND_FADE_MS = 420
+BACKGROUND_FADE_TICK_MS = 33
 # 任务执行期间刷新用时与阶段；空间开合使用自己的动画时钟。
 LIGHT_INTERVAL_MS = 160
 # 用户输入和尺寸变化可以唤醒运行中任务的用时刷新；绘制和定时器事件不能续期。
@@ -157,6 +164,10 @@ CAPABILITY_PULSE_MS = {
     "thorough": 4000,
 }
 CAPABILITY_PULSE_FALLBACK = CAPABILITY_PULSE_MS[CAPABILITY_DEFAULT]
+
+# 忙时排队上限（对齐 WorkBuddy 引导队列的 19 条）：满了直接拒绝并提示，
+# 不做静默丢弃——排队的每一条都是用户明确的发送意图。
+PROMPT_QUEUE_LIMIT = 19
 
 # /mcp 的用法文本。桌面端与终端版共用同一套子命令语义；写清楚"Server 会以你的身份
 # 在本机运行"，因为 /mcp add 会把命令原样落进 .codepulse.yaml 并在下一轮执行。
@@ -272,6 +283,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._background_pixmap = self._read_background(self.background_image_path, quiet=True)
         self._background_scaled = QPixmap()
         self._background_cache_key = None
+        self._background_tint_sample = None
+        self._window_path_cache = None
+        # 换壁纸的交叉叠化：上一张垫在下面淡出，避免硬切闪一下。
+        self._background_prev = QPixmap()
+        self._background_fade_start = 0.0
+        self._background_fade_size = (0, 0)
         self._remember_geometry = False
         self.goal_text = str(self._settings.value(self._goal_key(self.project), ""))
         # Command framework: handlers run off the Qt thread and answer through
@@ -348,6 +365,13 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 队员消息在 worker 线程上收，但"要不要开一轮"只有 GUI 线程说了算：
         # 忙的时候先攒在这里，等 finished 再一次性唤醒 Lead。
         self._pending_team_messages: list[str] = []
+        # 完整的待处理消息（文本、文件和图片），上限 19 条。
+        # 本轮 Finished 后由 _flush_queued_prompts 逐条派发为新一轮，走完整
+        # 提交链（Hook 门、prompt 历史、乐观用户行），与手输等价。
+        self._pending_prompt_queue: deque = deque()
+
+        # 输入框上方的可见条目；这些控件不属于聊天记录。
+        self._pending_guidance_rows: list = []
         self._settings_dialog = None
         self._settings_builder = None
         self.teams_dialog = None
@@ -432,6 +456,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
         from .desktop_config_watch import ModelConfigWatch
         self._model_config_watch = ModelConfigWatch(self)
+        from .desktop_window_border import WindowBorder
+        self._window_border = WindowBorder(self)
 
     def _build(self):
         outer = QVBoxLayout(self)
@@ -604,14 +630,23 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.composer.setObjectName("composer")
         self.stage.composer = self.composer
         self.compose_layout.addWidget(self.composer)
-        # 「N 个后台任务运行中」胶囊：常态是输入卡上方的第一行，点开就是面板。
-        # 它进 `compose_layout` 而不是像空间选择器那样绝对定位，因为显隐与展开
-        # 都要推动输入卡上下让位，交给布局算比手算 y 更稳。
+        self.pending_messages = QScrollArea(self.compose_group)
+        self.pending_messages.setObjectName('pendingMessages')
+        self.pending_messages.setWidgetResizable(True)
+        self.pending_messages.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.pending_messages.setFrameShape(QFrame.Shape.NoFrame)
+        self.pending_messages_content = QWidget()
+        self.pending_messages.setWidget(self.pending_messages_content)
+        theme.style_widget(self.pending_messages, 'QScrollArea, QScrollArea > QWidget > QWidget {background:transparent; border:none;}')
+        self.pending_messages_layout = QVBoxLayout(self.pending_messages_content)
+        self.pending_messages_layout.setContentsMargins(0, 0, 0, 0)
+        self.pending_messages_layout.setSpacing(ui_px(4))
+        self.compose_layout.insertWidget(0, self.pending_messages)
+        self.pending_messages.hide()
+        # 后台任务固定在聊天面板右上角（标题栏下方），列表以浮层展开。
         from .desktop_background_tasks import BackgroundTaskBoard, BackgroundTaskCapsule
         self.background_board = BackgroundTaskBoard(self)
-        self.background_capsule = BackgroundTaskCapsule(self.background_board, self.compose_group)
-        self.compose_layout.insertWidget(self.compose_layout.indexOf(self.composer),
-                                         self.background_capsule)
+        self.background_capsule = BackgroundTaskCapsule(self.background_board, self.stage)
         compose = QVBoxLayout(self.composer)
         compose.setContentsMargins(18, 14, 16, 11)
         compose.setSpacing(8)
@@ -644,7 +679,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.input.submitted.connect(self.send)
         self.input.filesAttached.connect(self._add_files)
         self.input.imageAttached.connect(self._paste_image)
-        self.input.attachments_enabled = lambda: not self.busy and not self._input_locked
+        self.input.attachments_enabled = lambda: not self._input_locked
         self.input.set_attachment_drop_surface(self.composer)
         self.input.textChanged.connect(self._input_changed)
         self.input.completion_provider = self._command_completions
@@ -780,6 +815,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._clear_editor_selection(watched)
         if kind in _ACTIVITY_EVENTS and belongs_to(self, watched):
             self._keep_animating()
+            motion = getattr(self, '_wallpaper_motion', None)
+            if motion is not None:
+                # Accepted wheel events stop at child viewports. The window's
+                # own event filter never sees them, so forward real activity
+                # here to keep video repaints out of the scrolling interval.
+                motion.note_input(kind)
         return super().eventFilter(watched, event)
 
     def _clear_editor_selection(self, watched) -> None:
@@ -801,6 +842,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if isinstance(focused, (ChatTextBrowser, ChatPlainTextEdit, ChatLineEdit)):
             targets.add(focused)
         for editor in targets:
+            from shiboken6 import isValid
+            if not isValid(editor):
+                continue
             # 点在自己身上是要选文本，别把刚拖出来的选区清掉。
             if watched is editor or editor.isAncestorOf(watched):
                 continue
@@ -841,11 +885,20 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         return min(WINDOW_RADIUS, self.width()//2, self.height()//2)
 
     def _window_path(self):
-        path = QPainterPath()
         radius = self._window_corner_radius()
+        rect = self.rect()
+        key = (rect.width(), rect.height(), radius)
+        cached = self._window_path_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        path = QPainterPath()
         # Extend painted coverage beyond the native mask so DPI rounding
         # cannot leave an unpainted sliver inside the outer corner.
-        path.addRoundedRect(QRectF(self.rect()).adjusted(-.5, -.5, .5, .5), radius, radius)
+        path.addRoundedRect(QRectF(rect).adjusted(-.5, -.5, .5, .5), radius, radius)
+        # 缓存整窗轮廓：视频壁纸模式下每帧有十几块面板各取一次这条路径，
+        # 不缓存就是每秒近百次 QPainterPath 重建。返回值只被 translated/
+        # intersected/subtracted（都产生新路径），从未被原地改写，可共享。
+        self._window_path_cache = (key, path)
         return path
 
     def _sync_window_shape(self, radius=WINDOW_RADIUS):
@@ -1026,15 +1079,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 所以与「回滚检查点」一样先要一次明确确认。
         if not self._confirm("删除会话", f"删除会话「{self._current_session_title()}」？此操作不可撤销。", "删除"):
             return
-        try:
-            if not delete_session(self.project, self.session_id):
-                raise FileNotFoundError("会话不存在")
-        except (OSError, ValueError) as exc:
-            self._set_status(f"删除失败：{exc}")
-            return
-        self.new_chat()
-        self._refresh_sessions()
-        self._set_status("会话已删除", timeout_ms=3000)
+        # 走会话视图里那条统一流程：先放 writer 句柄再删档，顺序不能在这个入口
+        # 另写一份（旧实现直接 delete_session，当前会话必 WinError 32）。
+        self.conversation_view.delete_session_files(self.project, self.session_id)
 
     def _sync_greeting(self):
         """同步空会话欢迎语；文本不变时不动 QLabel。"""
@@ -1117,6 +1164,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         x = max(0, round((lane-width)/2))
         bottom_margin = 24
         empty = not self.showing_chat
+        self.welcome.setVisible(empty)
         if empty:
             # 空会话时输入卡位于窗口中部的参考位置（卡面中心约 55%），
             # 而不是贴着窗口底部。新会话发出第一条消息后会切回底部停靠。
@@ -1180,6 +1228,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             navigation.fit_projects()
         if resize is not None:
             resize.sync_geometry()
+        capsule = getattr(self, 'background_capsule', None)
+        if capsule is not None:
+            capsule.place()
         approvals = getattr(self, '_approvals', None)
         if approvals is not None:
             approvals.relayout()
@@ -1187,7 +1238,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _set_chat_mode(self, active):
         # A prompt gate or background continuation can start while settings is
         # open. Update the chat underneath without taking over the visible page.
-        if (self._settings_dialog is None and not getattr(self, '_automation_active', False)
+        if (self._settings_dialog is None and not getattr(self, '_automation_active', False) and not getattr(self, '_plugins_active', False)
                 and self.main_stack.currentWidget() is not self.chat_panel):
             self.main_stack.setCurrentWidget(self.chat_panel)
         self.showing_chat = active
@@ -1314,7 +1365,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 return
             painter.fillPath(shape, QColor(theme.token("page")))
             if radius:
-                theme.paint_outline(painter, area, radius, "border_strong")
+                from .desktop_window_shape import paint_window_edge
+                paint_window_edge(painter, area, radius, theme.token_color("border_strong"),
+                                  ratio=self.devicePixelRatioF())
 
     @staticmethod
     def _make_settings() -> QSettings:
@@ -1355,6 +1408,61 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     _compose_background = staticmethod(compose_background)
 
+    # 自己画壁纸的子控件：窗口重绘不会顺带把它们重绘（`apply_saved_background`
+    # 里那串显式 `panel.update()` 就是为此存在的），叠化的每一帧都要一起刷，
+    # 否则侧栏/正文会停在"旧图"或"新图"，只有窗口本体在淡。
+    BACKGROUND_SURFACES = ("navigation_sidebar", "main_panel", "stage", "topbar", "window_bar", "file_workspace")
+
+    def _refresh_background_surfaces(self):
+        for name in self.BACKGROUND_SURFACES:
+            surface = getattr(self, name, None)
+            if surface is not None:
+                surface.update()
+        transcript = getattr(self, 'transcript', None)
+        if transcript is not None and getattr(transcript, '_local_backdrop', False):
+            # Opaque chat viewports stop ancestor paint propagation intentionally.
+            # Video/wallpaper frames must explicitly invalidate their local ground.
+            transcript.viewport().invalidate_ground()
+            transcript._top_fade.update()
+            transcript._bottom_fade.update()
+        # Detached popups sample wallpaper themselves. Repaint visible ones on
+        # every video frame; weak references do not retain dismissed controls.
+        from shiboken6 import isValid
+        for surface in tuple(getattr(self, '_animation_backdrops', ())):
+            if isValid(surface) and surface.isVisible():
+                surface.update()
+
+    def _start_background_fade(self):
+        """换壁纸时把上一张垫在下面淡出（交叉叠化）。
+
+        参考 ``dsh-chat-wallpaper`` 的做法：两层都"够实"地叠着换，而不是一层淡出
+        再接一层淡入——后者在两段淡的交界处会露出底色，看起来就是闪一下。
+        """
+        if self._background_scaled.isNull():
+            return
+        self._background_prev = self._background_scaled
+        self._background_fade_size = (self.width(), self.height())
+        self._background_fade_start = time.monotonic()
+        QTimer.singleShot(BACKGROUND_FADE_TICK_MS, self, self._tick_background_fade)
+
+    def _tick_background_fade(self):
+        if not self._background_fade_start:
+            return
+        if self._background_fade_elapsed() >= BACKGROUND_FADE_MS:
+            self._background_fade_start = 0.0
+            self._background_prev = QPixmap()
+            self.update()
+            self._refresh_background_surfaces()
+            return
+        self.update()
+        self._refresh_background_surfaces()
+        QTimer.singleShot(BACKGROUND_FADE_TICK_MS, self, self._tick_background_fade)
+
+    def _background_fade_elapsed(self) -> float:
+        if not self._background_fade_start:
+            return BACKGROUND_FADE_MS
+        return (time.monotonic() - self._background_fade_start) * 1000.0
+
     def _paint_background_image(self, painter, *, soft=False):
         ratio = self.devicePixelRatioF()
         # 档位必须进 key：`compose_background` 的衬底（fit 模式的留白、无图时的整片底色）
@@ -1367,16 +1475,47 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._background_scaled = self._compose_background(
                 self._background_pixmap, pixels, self.background_fit, self.background_position,
                 self.background_zoom, self.background_focus_x, self.background_focus_y)
-            small = self._background_scaled.scaled(
-                max(1, self._background_scaled.width()//2), max(1, self._background_scaled.height()//2),
-                Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
-            self._glass_background_scaled = small.scaled(
-                self._background_scaled.size(), Qt.AspectRatioMode.IgnoreAspectRatio,
-                Qt.TransformationMode.SmoothTransformation)
+            # 曝光/压暗烘进缓存图：过去每一块玻璃面每次重绘都各自做一遍
+            # Multiply 全幅填充（视频模式下一秒 30 帧 × 十几块面板），两头的
+            # 数学完全等价——均匀的乘法与半透明填充和模糊、交叉叠化都可交换。
+            if getattr(self, '_wallpaper_effects_active', False):
+                from .desktop_wallpaper_reveal import paint_wallpaper_shade
+                with QPainter(self._background_scaled) as shade_painter:
+                    paint_wallpaper_shade(shade_painter, self._background_scaled.rect())
+            # 软化（磨砂） backdrop：1/4 降采样再放大，比 1/2 的两趟平滑缩放
+            # 省一半以上带宽，隔着半透明纱看不出来。
+            if getattr(self, '_wallpaper_effects_active', False):
+                self._glass_background_scaled = self._background_scaled
+            else:
+                small = self._background_scaled.scaled(
+                    max(1, self._background_scaled.width()//4), max(1, self._background_scaled.height()//4),
+                    Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                self._glass_background_scaled = small.scaled(
+                    self._background_scaled.size(), Qt.AspectRatioMode.IgnoreAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation)
             self._background_scaled.setDevicePixelRatio(ratio)
             self._glass_background_scaled.setDevicePixelRatio(ratio)
             self._background_cache_key = key
+            # 供 desktop_scrim 采样亮度：一张小图随帧更新，免去每次重绘把
+            # 整窗位图 toImage() 一遍（视频模式下那是每秒 30 次全幅拷贝）。
+            # KeepAspectRatio 保证横纵缩放一致——scrim 按 image.width()/窗宽
+            # 折算区域，纵向比例错位会让行亮度采到别的行。
+            self._background_tint_sample = (
+                self._background_scaled.cacheKey(), self._background_scaled.scaled(
+                    96, 96, Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.FastTransformation).toImage())
         painter.drawPixmap(QPointF(0, 0), self._glass_background_scaled if soft else self._background_scaled)
+        if not self._background_prev.isNull() and self._background_fade_start:
+            if self._background_fade_size != (self.width(), self.height()):
+                # 淡出过程中窗口被改了尺寸：上一张的构图已经不对，直接收掉。
+                self._background_fade_start = 0.0
+                self._background_prev = QPixmap()
+            else:
+                progress = min(1.0, self._background_fade_elapsed() / BACKGROUND_FADE_MS)
+                painter.save()
+                painter.setOpacity(1.0 - progress)
+                painter.drawPixmap(QPointF(0, 0), self._background_prev)
+                painter.restore()
 
     def _commit_background(self, values):
         """Persist touched keys before applying them; a failed flush leaves the UI intact."""
@@ -1612,7 +1751,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._add_menu.close()
 
     def _show_add_menu(self):
-        if self.busy:
+        if self._input_locked:
             return
         if self._add_menu is not None:
             self._add_menu.close()
@@ -1628,6 +1767,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._add_menu = menu
         menu.move(self.composer.mapToGlobal(QPoint(0, -menu.height()-8)))
         menu.show()
+
+    def _open_plugins(self):
+        from .desktop_plugins import open_plugins
+        open_plugins(self)
 
     def _open_automation(self):
         if getattr(self, '_automation_active', False):
@@ -1720,13 +1863,13 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.input.setPlainText(draft)
 
     def _choose_files(self):
-        if self.busy:
+        if self._input_locked:
             return
         paths, _filter = QFileDialog.getOpenFileNames(self, "添加文件", str(self.project))
         self._add_files(paths)
 
     def _add_files(self, paths):
-        if self.busy or self._input_locked:
+        if self._input_locked:
             return
         errors = []
         for selected in paths:
@@ -1748,6 +1891,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 if len(self._attached_files) + len(self._document_imports.pending_paths()) >= 4:
                     errors.append("最多添加 4 个文件")
                     continue
+                if path.suffix.lower() in {'.mp4', '.webm', '.mov', '.mkv', '.avi', '.m4v'}:
+                    self._attached_files[key] = json.dumps(
+                        {'type': 'video', 'path': key, 'size_bytes': path.stat().st_size}, ensure_ascii=False)
+                    continue
                 if path.stat().st_size > 96_000:
                     raise ValueError("文件超过 96 KB")
                 content = path.read_text(encoding="utf-8-sig")
@@ -1768,7 +1915,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._set_status("；".join([*errors, *([progress] if progress else [])]))
 
     def _paste_image(self, image):
-        if self.busy or self._input_locked:
+        if self._input_locked:
             return
         try:
             if len(self._attached_images) >= MAX_IMAGES:
@@ -2360,8 +2507,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.show_thinking = preferences.show_thinking
         self.stream_animation = preferences.stream_animation
         appearance = controller.effective if controller is not None else preferences
+        theme.set_animation_theme(preferences.wallpaper_effects_enabled)
         self.apply_theme(appearance.theme)
         self._apply_appearance(appearance, fields=changed_fields)
+        from .desktop_wallpaper_effects import sync_wallpaper_effects
+        sync_wallpaper_effects(self)
 
     def _apply_input_palette(self):
         """Keep the placeholder readable in the current theme."""
@@ -2447,7 +2597,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         """
         application = QApplication.instance()
         chosen = theme.resolve(name, app=application)
-        if chosen == theme.current() and self._rendered_theme == chosen:
+        if (chosen == theme.current() and self._rendered_theme == chosen
+                and getattr(self, '_rendered_animation_theme', None) == theme.animation_enabled()):
             reference = getattr(self, "reference_chrome", None)
             if reference and reference.active != theme.is_dark():
                 reference.apply()
@@ -2482,6 +2633,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 的重磨）都会让 Qt 把 QSS 的 color 顺带写进 PlaceholderText，先写会被冲掉。
         self._apply_input_palette()
         self._rendered_theme = chosen
+        self._rendered_animation_theme = theme.animation_enabled()
         return chosen
 
     def _on_system_scheme_changed(self, *_):
@@ -2743,6 +2895,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
           ``_pending_settings_category``，等页面建好再切过去。
         """
         if category is not None:
+            if getattr(getattr(self, '_settings_dialog', None), '_plugin_id', None):
+                self._plugin_return = False
+                self._close_settings_page()
             if self._settings_dialog is not None:
                 self._show_settings_category(category)
                 self._settings_dialog.showNormal()
@@ -2770,11 +2925,22 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _open_settings_now(self):
         if getattr(self, "_settings_dialog", None) is not None:
             return
+        plugin_id = getattr(self, "_pending_plugin_config", None)
+        self._pending_plugin_config = None
+        if plugin_id:
+            from .desktop_plugins import close_plugins
+            from .desktop_automation import close_automation
+            close_plugins(self)
+            close_automation(self)
         self._sync_appearance()
         settings_project = self.project
         try:
             builder = desktop_panels.SettingsDialog(self)
-            dialog = builder.build()
+            if plugin_id == "transparent-theme":
+                from .desktop_transparent_plugin import build_transparent_page
+                dialog = build_transparent_page(builder)
+            else:
+                dialog = builder.build()
         except Exception as exc:
             self._appearance_controller.finish(self)
             # 建页失败就别把「下次打开要跳到个人资料」挂在那里：下次用户按 Ctrl+,
@@ -2788,7 +2954,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._pending_settings_category = None
         if pending is not None:
             self._show_settings_category(pending)
-        self.sidebar_navigation.settings_destination.setChecked(True)
+        self.sidebar_navigation.settings_destination.setChecked(not bool(plugin_id))
         embedded = not dialog.isWindow()
         if embedded:
             # 设置页嵌进右侧内容区（main_stack），左侧导航栏**保持可见**：改设置时
@@ -2847,8 +3013,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 QTimer.singleShot(0, self, self._layout_stage)
             dialog.deleteLater()
             self._appearance_controller.finish(self)
+            self.reference_chrome.sync()
+            if plugin_id and getattr(self, "_plugin_return", True):
+                QTimer.singleShot(0, self, lambda: self._open_plugins()
+                                 if self._settings_dialog is None and self._plugin_return else None)
 
+        self._plugin_return = bool(plugin_id)
         dialog.finished.connect(finished)
+        self.reference_chrome.sync()
         dialog.show()
         dialog.raise_()
         if dialog.isWindow():
@@ -3047,6 +3219,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._set_status(
                 f"项目带 {len(self.pending_skills)} 个未确认的 Skills，已停用：{names}；"
                 "输入 /skill 查看详情，/skill allow <名称> 确认", timeout_ms=10000)
+        # 安装技能要走网络栈（httpx）：启动界面时不该为它付导入成本，
+        # 用到的那一刻再取。
+        from .tool import InstallSkillTool
+
         registry = new_default_registry(self.project)
         registry.register_skill_tool(LoadSkillTool(self.skills_catalog, self.active_skills, registry))
         registry.register_skill_tool(
@@ -3835,14 +4011,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._dispatch_command(prompt)
             return
         if self.busy:
-            if self._attached_files or self._attached_images:
-                self._set_status('运行中可按 Enter 补充文字；附件请在本轮结束后发送。')
-            elif prompt and self.session_runs.steer(prompt):
-                self.input.clear()
-                self._input_changed()
-                self._set_status('补充要求已排入当前任务，将在安全步骤边界处理。')
-            elif prompt:
-                self._set_status('当前任务正在准备或结束，输入已保留，请稍后发送。')
+            if prompt or self._attached_files or self._attached_images:
+                self._dispatch_busy_prompt(prompt)
             return
         if not prompt and not self._attached_files and not self._attached_images:
             return
@@ -3852,6 +4022,198 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.input.clear()
         self._input_changed()
         self._submit(prompt, draft=draft)
+
+    # ── 忙时引导与排队（对齐 WorkBuddy「队列发送方式」）────────────
+
+    def _dispatch_busy_prompt(self, prompt):
+        """Stage the complete draft above the composer; never render it as history."""
+        from .desktop_pending_messages import PendingMessage
+        if len(self._pending_prompt_queue) >= PROMPT_QUEUE_LIMIT:
+            self._set_status(f'待处理消息已达 {PROMPT_QUEUE_LIMIT} 条上限。')
+            return
+        message = PendingMessage(prompt, dict(self._attached_files), dict(self._attached_images))
+        self._pending_prompt_queue.append(message)
+        self.input.clear()
+        self._attached_files.clear()
+        self._attached_images.clear()
+        self._refresh_attachments()
+        self._sync_pending_messages()
+        if getattr(self.preferences, 'queue_send_mode', 'immediate') == 'immediate':
+            self._guide_pending_message(message)
+        else:
+            self._set_status('消息已暂存；点击“引导”可立即补充当前任务，或等待本轮结束后发送。')
+
+    def _sync_pending_messages(self):
+        from .desktop_pending_messages import PendingMessageRow
+        # Widgets belong to the visible composer; only message data is session-owned.
+        while self.pending_messages_layout.count():
+            item = self.pending_messages_layout.takeAt(0)
+            item.widget().hide()
+            item.widget().deleteLater()
+        self._pending_guidance_rows = []
+        for message in self._pending_prompt_queue:
+            row = PendingMessageRow(message, self._guide_pending_message,
+                                    self._remove_pending_message, self._edit_pending_message,
+                                    self.pending_messages_content)
+            if message.kind == 'pending' and not self.busy:
+                row.guide_button.setText('继续')
+                row.guide_button.setEnabled(True)
+            self.pending_messages_layout.addWidget(row)
+            self._pending_guidance_rows.append((row, message.kind))
+        self.pending_messages_layout.invalidate()
+        height = sum(row.sizeHint().height() for row, _kind in self._pending_guidance_rows)
+        height += max(0, len(self._pending_guidance_rows) - 1) * self.pending_messages_layout.spacing()
+        self.pending_messages_content.setMinimumHeight(height)
+        self.pending_messages.setFixedHeight(min(ui_px(144), height))
+        self.pending_messages.setVisible(bool(self._pending_prompt_queue))
+        self._schedule_compose_relayout()
+
+    def _guide_pending_message(self, message):
+        if self._input_locked:
+            return
+        if message not in self._pending_prompt_queue:
+            return
+        if message.kind == 'pending':
+            if not self.busy:
+                self._start_message('assistant')
+                self._launch_turn()
+                self._sync_pending_messages()
+            return
+        if not self.busy:
+            self._send_pending_message(message)
+            return
+        import json
+        kwargs = {}
+        if message.files:
+            kwargs['attachment_context'] = json.dumps([
+                {'path': path, 'content': content} for path, content in message.files.items()], ensure_ascii=False)
+        if message.images:
+            kwargs['images'] = list(message.images.values())
+        result = self.session_runs.steer(message.text or '请查看我添加的图片或文件。', **kwargs)
+        if result and getattr(result, 'steered', False):
+            message.kind = 'pending'
+            message.steering_id = getattr(result, 'steering_id', '')
+            self._sync_pending_messages()
+            self._set_status('补充已提交，将在下一个安全步骤读取。')
+        else:
+            # Preparation/finalization can race with Enter; keep the complete
+            # staged draft so Finished can dispatch it instead of stranding it.
+            if getattr(result, 'reason', '') == 'invalid':
+                message.kind = 'held'
+                self._set_status('消息未能提交，请编辑后重试。')
+            else:
+                self._set_status('当前任务正在准备或结束，消息已保留，将在本轮结束后发送。')
+
+    def _withdraw_pending_message(self, message):
+        if message not in self._pending_prompt_queue:
+            return False
+        if message.kind == 'pending':
+            if not self.busy:
+                persisted = next((item for item in self.conversation.history
+                                  if item.steering_id == message.steering_id
+                                  and item.turn_status == 'steering_pending'), None)
+                if persisted is None:
+                    return False
+                from .execution import ExecutionJournal
+                import sqlite3
+                try:
+                    ExecutionJournal(self.project).reject_steering(message.steering_id)
+                    self.conversation.replace_messages([item for item in self.conversation.history if item is not persisted])
+                    if self.session_id is not None:
+                        self.session_controller.save()
+                except (OSError, sqlite3.Error):
+                    self._set_status('消息未能撤回，请稍后重试。')
+                    return False
+            elif not message.steering_id or not self.session_runs.unsteer(message.steering_id):
+                self._set_status('这条补充已开始读取，请在输入框继续补充修改。')
+                return False
+        self._pending_prompt_queue.remove(message)
+        self._sync_pending_messages()
+        return True
+
+    def _remove_pending_message(self, message):
+        self._withdraw_pending_message(message)
+
+    def _edit_pending_message(self, message):
+        if self._document_imports.pending_paths():
+            self._set_status('正在读取当前草稿的附件，请完成后再编辑消息。')
+            return
+        # Keep an existing new draft as its own staged item instead of silently
+        # overwriting text or merging different attachment identities.
+        from .desktop_pending_messages import PendingMessage
+        draft = self.input.toPlainText()
+        replacement = (PendingMessage(draft, dict(self._attached_files), dict(self._attached_images), kind='held')
+                       if draft or self._attached_files or self._attached_images else None)
+        if not self._withdraw_pending_message(message):
+            return
+        if replacement is not None:
+            self._pending_prompt_queue.append(replacement)
+        self.input.setPlainText(message.text)
+        self._attached_files = dict(message.files)
+        self._attached_images = dict(message.images)
+        self._refresh_attachments()
+        self._sync_pending_messages()
+        self.input.setFocus()
+        self.input.moveCursor(self.input.textCursor().MoveOperation.End)
+
+    def _drop_pending_guidance(self, kind=None):
+        self._pending_prompt_queue = deque(message for message in self._pending_prompt_queue
+                                           if kind is not None and message.kind != kind)
+        self._sync_pending_messages()
+
+    def _pop_pending_guidance(self, kind, steering_id=''):
+        for message in self._pending_prompt_queue:
+            if message.kind == kind and (not steering_id or message.steering_id == steering_id):
+                self._pending_prompt_queue.remove(message)
+                self._sync_pending_messages()
+                return True
+        return False
+
+    def _send_pending_message(self, message):
+        if self.busy or message not in self._pending_prompt_queue or message.kind == 'pending':
+            return
+        # The staged message has its own attachment snapshot. Preserve the new
+        # draft even through a prompt hook, which may complete asynchronously.
+        draft = self.input.toPlainText()
+        files, images = self._attached_files, self._attached_images
+        self._attached_files, self._attached_images = dict(message.files), dict(message.images)
+        self._pending_prompt_queue.remove(message)
+        self._sync_pending_messages()
+        try:
+            self._submit(message.text or '请查看我添加的图片或文件。', draft=message.text)
+            run = self.session_runs.current()
+            if run is not None and run.gate is not None:
+                run.gate['staged_message'] = message
+        finally:
+            self.input.setPlainText(draft)
+            self._attached_files, self._attached_images = files, images
+            self._refresh_attachments()
+
+    def _flush_queued_prompts(self):
+        if self.busy or self._last_error or self._stopped:
+            return
+        message = next((item for item in self._pending_prompt_queue if item.kind == 'queued'), None)
+        if message is not None:
+            self._send_pending_message(message)
+
+    def _continue_pending_guidance(self):
+        pending = [message for message in self._pending_prompt_queue if message.kind == 'pending']
+        if not pending:
+            return
+        saved = {message.steering_id: message for message in self.conversation.history if message.steering_id}
+        resume = False
+        for message in pending:
+            persisted = saved.get(message.steering_id)
+            if persisted is None:
+                message.kind = 'queued'
+            elif persisted.turn_status == 'steering_pending':
+                resume = True
+            else:
+                self._pending_prompt_queue.remove(message)
+        self._sync_pending_messages()
+        if resume and not self.busy and not self._last_error and not self._stopped:
+            self._start_message('assistant')
+            self._launch_turn()
 
     def _retry_failed_reply(self, message):
         if (self.busy or self._input_locked or self._editing_message is not None
@@ -3958,6 +4320,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _finish_prompt_gate(self, blocked) -> None:
         """判定回收：放行则开轮，被拦则退回输入框并如实说明。"""
         pending = self._pending_prompt
+        run = self.session_runs.current()
+        staged = run.gate.get('staged_message') if run is not None and run.gate else None
         self.session_runs.finished()
         self._pending_prompt = None
         self.busy = False
@@ -3965,6 +4329,21 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if pending is None:
             return
         prompt, draft, include_attachments = pending
+        if staged is not None:
+            if blocked is not None:
+                staged.kind = 'held'
+                self._pending_prompt_queue.appendleft(staged)
+                self._sync_pending_messages()
+                self._notice(blocked.blocked_result(), error=True)
+                return
+            files, images = self._attached_files, self._attached_images
+            self._attached_files, self._attached_images = dict(staged.files), dict(staged.images)
+            try:
+                self._begin_turn(prompt)
+            finally:
+                self._attached_files, self._attached_images = files, images
+                self._refresh_attachments()
+            return
         if blocked is not None:
             self._set_status("")
             if draft:
@@ -4236,8 +4615,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def new_chat(self, *, silent=False):
         if not self.busy:
-            from .desktop_automation import close_automation
-            close_automation(self)
+            self._show_chat()
         return self.conversation_view.new_chat(silent=silent)
 
     def _iter_recent_sessions(self):
@@ -4341,6 +4719,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def _show_chat(self):
         """Return from the settings page to the current task."""
+        self._plugin_return = False
+        from .desktop_plugins import close_plugins
+        close_plugins(self)
         from .desktop_automation import close_automation
         close_automation(self)
         settings = getattr(self, "_settings_dialog", None)
@@ -4353,7 +4734,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         QTimer.singleShot(0, self.input, self.input.setFocus)
 
     def _toggle_file_workspace(self):
-        if getattr(self, '_automation_active', False):
+        if getattr(self, '_automation_active', False) or getattr(self, '_plugins_active', False):
             return
         workspace = getattr(self, "file_workspace", None)
         if workspace is not None:
@@ -4586,6 +4967,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 # （PermissionError 也是 OSError，原来的语义就是在这里拦住。）
                 self._set_status(f"无法切换项目：{exc}")
                 return
+            self._plugin_return = False
+            from .desktop_plugins import close_plugins
+            close_plugins(self)
             self._close_settings_page()
             from .desktop_automation import close_automation
             close_automation(self)
@@ -4604,6 +4988,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._refresh_attachments()
         if changed:
             self._pending_team_messages.clear()
+            # 排队消息与乐观引导行属于旧项目/旧会话，换空间时一并作废。
+            self._pending_prompt_queue.clear()
+            self._drop_pending_guidance()
             self.live_provider = self.live_registry = self.live_permission = None
             # Reload config + preferences before new_chat(), because new_chat()
             # rebuilds the skill executor from self.providers[self.provider_index].
@@ -4702,6 +5089,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         ring = getattr(self, "context_ring", None)
         if ring is not None:
             ring.hide_popup()
+        self._plugin_return = False
+        plugins = getattr(self, '_plugins_page', None)
+        if plugins is not None:
+            plugins.timer.stop()
         settings = getattr(self, "_settings_dialog", None)
         if settings is not None:
             settings.close()
@@ -4735,7 +5126,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         super().closeEvent(event)
 
 
-def main(*, account_store=None):
+def main(*, account_store=None, startup_splash=None):
     """跑起桌面窗口。账号门禁与单实例守卫在 ``desktop_launch.main()`` 里。"""
     typography.configure_high_dpi()
     app = QApplication.instance() or QApplication(sys.argv)
@@ -4752,8 +5143,13 @@ def main(*, account_store=None):
     # 单实例守卫与账号目录选择都在 `desktop_launch.main()`：守卫先于窗口，
     # 目录选择先于 `desktop_glass` 的导入（信任库路径是导入期算出来的）。
     #
-    # 主窗口构造约 1.3 s，这段时间先前是"点了没反应"。先亮一张与客户端同风格
-    # 的启动画面，构建完成再淡出切换。
+    # 主窗口构造与 WebEngine 预热合计 2~3 s，这段时间先前是"点了没反应"。
+    # 启动画面的交棒顺序不同（详见 desktop_boot_animation 的模块 docstring）：
+    #   · 极简启动卡：先构造，构造完淡出切窗口；
+    #   · 直接揭幕：独立渲染进程播放线稿、扫描和上色，主进程同时加载界面；
+    #     主窗口完成绘制并对齐视频时钟后，原生启动窗口渐隐露出界面；
+    #   · 影片模式：**先播满影片，片尾才构造**——两者同步阻塞同一个 GUI 线程，
+    #     同时干只会互相拖累（早先版本因此黑屏 3 s、影片开头整段没画出来）。
     #
     # 主题也要在 splash 之前定下来：splash 的 paintEvent 按 typography 的当前
     # 档位取色，而全局默认是浅色。若等 SilverDesktopApp 构造到中途才设置，
@@ -4762,77 +5158,89 @@ def main(*, account_store=None):
     from .desktop_panels import committed_theme
     from .desktop_settings import open_desktop_settings
 
+    # settings 实例留给启动画面工厂复用：视频动画的开关也存在同一份 INI 里。
+    app_settings = None
     try:
-        startup_theme = committed_theme(open_desktop_settings())
+        app_settings = open_desktop_settings()
+        startup_theme = committed_theme(app_settings)
     except (OSError, RuntimeError):
         startup_theme = None
     if isinstance(startup_theme, str):
         theme.set_theme(startup_theme, app=app)
 
-    from .desktop_splash import SplashScreen
+    from .desktop_boot_animation import create_boot_splash
 
-    splash = SplashScreen()
+    splash = startup_splash if startup_splash is not None else create_boot_splash(app_settings)
     splash.show()
     splash.bump(0.15)
     app.processEvents()
+    def build_window(*, inside_loop: bool = False):
+        """加载界面；独立揭幕进程在此期间继续播放。"""
+        # Chromium 子进程要在主窗口可见之前拉起来：首个 QWebEngineView/Profile
+        # 的创建会同步加载 QtWebEngine 资源并孵化浏览器/渲染进程，窗口已经显示
+        # 后再做这件事，毛玻璃窗口被 DWM 重合成，用户看到整窗闪一下。
+        from .desktop_workspace_browser import prewarm_web_engine
+        prewarm_web_engine()
 
-    # Chromium 子进程要在主窗口可见之前拉起来：首个 QWebEngineView/Profile 的
-    # 创建会同步加载 QtWebEngine 资源并孵化浏览器/渲染进程，窗口已经显示后再做
-    # 这件事，毛玻璃窗口被 DWM 重合成，用户看到整窗闪一下。趁主窗口构造的
-    # 这 1.3s 预热，首次打开网址就只剩常规加载。
-    from .desktop_workspace_browser import prewarm_web_engine
-    prewarm_web_engine()
-
-    try:
-        splash.bump(0.35, "正在读取设置…")
+        try:
+            splash.bump(0.35, "正在读取设置…")
+            app.processEvents()
+            window = SilverDesktopApp(Path(__file__).resolve().parents[2], start_on_home=True,
+                                      account_store=account_store)
+        except (ConfigError, OSError) as exc:
+            splash.close()
+            dialog = GlassDialog()
+            dialog.setWindowTitle("CodePulse 配置错误")
+            dialog.setMinimumWidth(480)
+            layout = QVBoxLayout(dialog)
+            layout.setContentsMargins(24, 22, 24, 22)
+            layout.setSpacing(16)
+            layout.addWidget(label("CodePulse 配置错误", font_size=20))
+            detail = label(str(exc), "muted")
+            detail.setWordWrap(True)
+            layout.addWidget(detail)
+            row = QHBoxLayout()
+            row.addStretch()
+            row.addWidget(button("关闭", dialog.accept))
+            layout.addLayout(row)
+            dialog.exec()
+            if inside_loop:
+                app.quit()
+            return None
+        splash.bump(0.75, "正在准备界面…")
         app.processEvents()
-        window = SilverDesktopApp(Path(__file__).resolve().parents[2], start_on_home=True,
-                                  account_store=account_store)
-    except (ConfigError, OSError) as exc:
-        splash.close()
-        dialog = GlassDialog()
-        dialog.setWindowTitle("CodePulse 配置错误")
-        dialog.setMinimumWidth(480)
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(24, 22, 24, 22)
-        layout.setSpacing(16)
-        layout.addWidget(label("CodePulse 配置错误", font_size=20))
-        detail = label(str(exc), "muted")
-        detail.setWordWrap(True)
-        layout.addWidget(detail)
-        row = QHBoxLayout()
-        row.addStretch()
-        row.addWidget(button("关闭", dialog.accept))
-        layout.addLayout(row)
-        dialog.exec()
-        return
-    splash.bump(0.75, "正在准备界面…")
-    app.processEvents()
-    # 终端页第一次上屏要多发一次窗口级布局请求，透明主窗被 DWM 重新合成时
-    # 用户会看到对话区闪一下。趁启动画面还在（窗口尚未 show）先做掉。
-    workspace_panel = getattr(window, "file_workspace", None)
-    if workspace_panel is not None:
-        workspace_panel.warm_terminal()
+        # 终端页第一次上屏要多发一次窗口级布局请求，透明主窗被 DWM 重新合成时
+        # 用户会看到对话区闪一下。趁启动画面还在（窗口尚未 show）先做掉。
+        workspace_panel = getattr(window, "file_workspace", None)
+        if workspace_panel is not None:
+            workspace_panel.warm_terminal()
 
-    saved_geometry = window._settings.value("geometry")
-    if saved_geometry is not None:
-        window.restoreGeometry(saved_geometry)
-    window._remember_geometry = True
-    # 先不 show：交给 splash 淡出动画结束后再露出，避免两窗同屏的突兀切换。
-    splash.finish(window)
-    from .desktop_appearance_audit import record_appearance_event
-    def record_startup():
-        appearance = window._appearance_controller.effective
-        record_appearance_event(
-            window._settings, "desktop-started", source=str(Path(__file__).resolve()),
-            entrypoint=sys.argv[0],
-            project=str(window.project), saved_theme=appearance.theme,
-            rendered_theme=window._rendered_theme, runtime_theme=theme.current(),
-            reference_components=window.reference_chrome.active,
-            font_size=appearance.chat_font_size, background=window.background_image_path,
-            composer_width=window.composer.width(),
-            composer_x=window.composer.mapTo(window.stage, QPoint()).x(),
-            window_size=[window.width(), window.height()],
-        )
-    QTimer.singleShot(1200, window, record_startup)
+        from .desktop_startup_geometry import prepare_startup_geometry
+        prepare_startup_geometry(window, window._settings, screen=splash.screen())
+        window._remember_geometry = True
+        # 先不 show：交给 splash 把窗口垫在启动层下面再淡出。
+        splash.finish(window)
+        from .desktop_appearance_audit import record_appearance_event
+
+        def record_startup():
+            appearance = window._appearance_controller.effective
+            record_appearance_event(
+                window._settings, "desktop-started", source=str(Path(__file__).resolve()),
+                entrypoint=sys.argv[0],
+                project=str(window.project), saved_theme=appearance.theme,
+                rendered_theme=window._rendered_theme, runtime_theme=theme.current(),
+                reference_components=window.reference_chrome.active,
+                font_size=appearance.chat_font_size, background=window.background_image_path,
+                composer_width=window.composer.width(),
+                composer_x=window.composer.mapTo(window.stage, QPoint()).x(),
+                window_size=[window.width(), window.height()],
+            )
+        QTimer.singleShot(1200, window, record_startup)
+        return window
+
+    if hasattr(splash, "when_ready"):
+        # 独立揭幕首帧出现就开始加载；旧影片仍在片尾通知。finish() 负责交棒。
+        splash.when_ready(lambda: build_window(inside_loop=True))
+    elif build_window() is None:
+        return
     app.exec()

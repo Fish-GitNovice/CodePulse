@@ -3,7 +3,7 @@ import math
 from contextlib import nullcontext
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QPainter, QPainterPath, QPixmap
+from PySide6.QtGui import QImage, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import QWidget
 
 from . import desktop_theme as theme
@@ -35,6 +35,32 @@ def background_rect(picture_size, size, mode="fit", position="center", zoom=1., 
         anchor = {"top": 0., "center": .5, "bottom": 1.}.get(position, .5) if mode == "fill" else .5
         y = (size.height()-height)*anchor
     return QRectF(x, y, width, height)
+
+
+def compose_background_image(picture, size, mode="fit", position="center", zoom=1., focus_x=.5, focus_y=.5):
+    """`compose_background` 的 QImage 版：不依赖 GUI 线程，可在工作线程构图。
+
+    动态壁纸的逐帧加工（全窗重采样、留白、曝光）搬进工作线程后就地调用；
+    构图输出与 QPixmap 版逐像素一致。
+    """
+    canvas = QImage(size, QImage.Format.Format_RGB32)
+    # 衬底走主题（理由同 compose_background）：必须不透明，否则窗口边缘脏边。
+    backdrop = theme.color(230, 237, 245)
+    backdrop.setAlpha(255)
+    canvas.fill(backdrop)
+    if picture.isNull():
+        return canvas
+    transform = Qt.TransformationMode.SmoothTransformation
+    painter = QPainter(canvas)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    if mode == "fit":
+        small = picture.scaled(QSize(48, 48), Qt.AspectRatioMode.KeepAspectRatio, transform)
+        extension = background_rect(small.size(), size, "fill")
+        painter.drawImage(extension, small)
+    rect = background_rect(picture.size(), size, mode, position, zoom, focus_x, focus_y)
+    painter.drawImage(rect, picture)
+    painter.end()
+    return canvas
 
 
 def compose_background(picture, size, mode="fit", position="center", zoom=1., focus_x=.5, focus_y=.5):

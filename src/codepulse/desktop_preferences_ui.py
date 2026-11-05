@@ -1,9 +1,10 @@
 """Task-oriented preference workspace, independent of the chat shell layout."""
 from dataclasses import replace
 
-from PySide6.QtCore import Qt, QTimer, QSignalBlocker
+from PySide6.QtCore import Qt, QEvent, QObject, QSize, QTimer, QSignalBlocker
+from PySide6.QtGui import QFontMetrics, QIcon
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QBoxLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem,
     QStackedWidget, QVBoxLayout, QWidget,
 )
 
@@ -14,6 +15,7 @@ from .desktop_typography import ui_px
 from .desktop_tools import BUILTIN_TOOLS
 from .desktop_tools_settings import BuiltinToolsSection, tools_search_text as tools_search_keywords
 from .desktop_permissions import PERMISSION_CHOICES
+from .preferences import QUEUE_SEND_MODES
 from . import desktop_profile_page as profile_page
 
 
@@ -26,6 +28,17 @@ CATEGORY_DEFS = (
     ("models", "模型", "settings_models"),
     ("tools", "工具", "settings_tools"),
 )
+
+# 面板宽度低于这个值，分类条从左侧竖排折成顶部横排（见 `apply_responsive_nav`）。
+# 阈值必须**低于** `desktop_settings_window.PANEL_MIN_WIDTH`（680）：常规窗口
+# 永远走左侧竖排，只有宿窗口小到面板被压窄时才切形态。
+NAV_COMPACT_WIDTH = 660
+# 顶部横排形态：分类行高、上下内边距，以及并进同一行的搜索框宽度。
+COMPACT_ROW_HEIGHT = 32
+COMPACT_MARGIN_Y = 6
+COMPACT_SEARCH_WIDTH = 132
+# `setFixed*` 的反向操作：Qt 的"无上限"哨兵值（`QWIDGETSIZE_MAX` 是 C 宏，PySide 不导出）。
+UNBOUNDED = 16777215
 
 
 def category_row(name):
@@ -77,6 +90,9 @@ def build_settings(builder):
             # Controls save immediately. Retaining their already-saved preview
             # would let an old palette override a later header theme switch.
             w._appearance_controller.finish(w)
+            wallpaper_section = getattr(root, "wallpaper_section", None)
+            if wallpaper_section is not None:
+                wallpaper_section["refresh"]()
             dismiss_feedback()
             return True
         return False
@@ -115,14 +131,143 @@ def build_settings(builder):
         item = QListWidgetItem(glyph(symbol, theme.token("muted"), w.devicePixelRatioF(), size=20), title)
         item.setSizeHint(QSize(168, ui_px(44)))
         categories.addItem(item)
-    def refresh_typography():
-        for index in range(categories.count()):
-            categories.item(index).setSizeHint(QSize(168, ui_px(44)))
+    # ── 两种导航形态 ──────────────────────────────────────────────────
+    # 竖排（常规）：左侧 204px 分类条，图标 + 文字。
+    # 横排（窄窗）：顶部一行文字标签，图标让位给宽度，搜索框按剩余宽度决定去留。
+    # 判断依据是**面板宽度**：面板尺寸已经按可视区域钳过，它窄就说明真的没地方了。
+    nav_mode = {"compact": None, "search": None}
+
+    def nav_item_size(compact, title=""):
+        if compact:
+            # 行宽 = 文字墨迹 + 样式表给的左右内边距（12+12）+ 外边距（2+2）+ 描边，
+            # 少算任何一项 delegate 就会把标题省略成「个人…」。
+            metrics = QFontMetrics(categories.font())
+            return QSize(max(ui_px(44), metrics.horizontalAdvance(title) + ui_px(32)),
+                         ui_px(COMPACT_ROW_HEIGHT))
+        return QSize(168, ui_px(44))
+
+    def apply_nav_metrics(compact):
+        """按当前形态铺图标与行尺寸；主题刷新（`refresh_icons`）也要走这里。"""
+        for index, (title, symbol) in enumerate(category_items):
+            item = categories.item(index)
+            item.setIcon(QIcon() if compact
+                         else glyph(symbol, theme.token('muted'), w.devicePixelRatioF(), size=20))
+            item.setSizeHint(nav_item_size(compact, title))
         categories.doItemsLayout()
+
+    def set_nav_compact(compact):
+        navigation.setProperty("settingsNavCompact", compact)
+        categories.setProperty("settingsNavCompact", compact)
+        for widget in (navigation, categories):
+            widget.style().unpolish(widget)
+            widget.style().polish(widget)
+        body.setDirection(QBoxLayout.Direction.TopToBottom if compact
+                          else QBoxLayout.Direction.LeftToRight)
+        # 分类条内部的排列也跟着转：横排形态里搜索框和标签共处一行，竖排形态里
+        # 搜索框在上、列表占满剩余高度。只固定高度不转方向会把两者叠在一起。
+        nav.setDirection(QBoxLayout.Direction.LeftToRight if compact
+                         else QBoxLayout.Direction.TopToBottom)
+        if compact:
+            nav.setContentsMargins(ui_px(10), ui_px(COMPACT_MARGIN_Y),
+                                   ui_px(10), ui_px(COMPACT_MARGIN_Y))
+            nav.setSpacing(ui_px(8))
+            navigation.setMinimumWidth(0)
+            navigation.setMaximumWidth(UNBOUNDED)
+            navigation.setFixedHeight(ui_px(COMPACT_ROW_HEIGHT + 2 * COMPACT_MARGIN_Y))
+            categories.setFlow(QListView.Flow.LeftToRight)
+            categories.setWrapping(False)
+            # 横排标签的宽度是按文字量出来的，不能再让 delegate 二次省略：QSS 的
+            # 内边距会把它算得比实际可用宽度窄，标题会被省成「个人…」。
+            categories.setTextElideMode(Qt.TextElideMode.ElideNone)
+            # 面板窄到四个标签排不下时（主窗被拖到屏幕外只剩一条），让列表横着
+            # 滚，而不是把最后几个分类切在板外点不到。
+            categories.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            categories.setFixedHeight(ui_px(COMPACT_ROW_HEIGHT))
+        else:
+            nav.setContentsMargins(16, 24, 16, 20)
+            nav.setSpacing(12)
+            navigation.setMinimumHeight(0)
+            navigation.setMaximumHeight(UNBOUNDED)
+            navigation.setFixedWidth(204)
+            categories.setFlow(QListView.Flow.TopToBottom)
+            categories.setWrapping(False)
+            categories.setTextElideMode(Qt.TextElideMode.ElideRight)
+            categories.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            categories.setMinimumHeight(0)
+            categories.setMaximumHeight(UNBOUNDED)
+        apply_nav_metrics(compact)
+
+    def sync_compact_nav_height():
+        """横排标签溢出时给分类行让出一条横向滚动条的高度。"""
+        if not nav_mode["compact"]:
+            return
+        extra = ui_px(12) if categories.horizontalScrollBar().maximum() > 0 else 0
+        categories.setFixedHeight(ui_px(COMPACT_ROW_HEIGHT) + extra)
+        navigation.setFixedHeight(ui_px(COMPACT_ROW_HEIGHT + 2 * COMPACT_MARGIN_Y) + extra)
+
+    def apply_responsive_nav(*_):
+        """窄窗折行、宽窗复原。只在形态真的变了才动布局，避免 resize 抖动。"""
+        width = root.width()
+        compact = width < NAV_COMPACT_WIDTH
+        # 搜索框只在"让出它之后四个标签仍排得下"时才并进来：宁可少一个入口，
+        # 也不能把分类挤成横向滚动条。
+        tabs_width = sum(nav_item_size(True, title).width() for title, _symbol in category_items)
+        room = width - 2 - 2 * ui_px(10)
+        # 正在用的搜索框不能被藏掉：把窗口缩窄时若把带着关键字的搜索框一起隐藏，
+        # 列表还留在过滤后的结果上，用户却没有地方清空它了。
+        show_search = (not compact
+                       or bool(search.text().strip())
+                       or room - ui_px(COMPACT_SEARCH_WIDTH) - ui_px(8) >= tabs_width)
+        mode_changed = compact != nav_mode["compact"]
+        if mode_changed:
+            nav_mode["compact"] = compact
+            set_nav_compact(compact)
+        # 形态切换也要重排搜索框的宽度：竖排里它铺满分类条，横排里是固定窄条。
+        if mode_changed or show_search != nav_mode["search"]:
+            nav_mode["search"] = show_search
+            search.setVisible(show_search)
+            if compact:
+                search.setFixedWidth(ui_px(COMPACT_SEARCH_WIDTH))
+            else:
+                search.setMinimumWidth(0)
+                search.setMaximumWidth(UNBOUNDED)
+        sync_compact_nav_height()
+
+    root.apply_responsive_nav = apply_responsive_nav
+    # 关键字一变，搜索框的去留可能要跟着变（见上面"正在用的搜索框不能被藏掉"）。
+    search.textChanged.connect(lambda *_: apply_responsive_nav())
+
+    class _NavResizeWatcher(QObject):
+        """面板一改尺寸就重新判一次形态；挂在 root 上随之销毁。
+
+        `Show` 与紧随其后的一次零延时复查都是必需的：面板是在自己的
+        `showEvent` 里按可视区域钳尺寸的，那一次改尺寸发生在窗口还没有真正
+        可见的时候，Qt 不会补发 Resize——只监听 Resize 会在小屏上开出一个
+        仍是竖排分类条的窄面板（实测 412px 宽时左栏占到一半）。
+        """
+
+        def __init__(self, dialog):
+            super().__init__(dialog)
+            self._timer = QTimer(self)
+            self._timer.setSingleShot(True)
+            self._timer.setInterval(0)
+            self._timer.timeout.connect(apply_responsive_nav)
+
+        def eventFilter(self, watched, event):
+            if event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+                apply_responsive_nav()
+                self._timer.start()
+            return False
+
+    _nav_watcher = _NavResizeWatcher(root)
+    root.installEventFilter(_nav_watcher)
+    root._nav_resize_watcher = _nav_watcher
+
+    def refresh_typography():
+        apply_nav_metrics(bool(nav_mode["compact"]))
     root.refresh_typography = refresh_typography
     def refresh_icons():
-        for index, (_, symbol) in enumerate(category_items):
-            categories.item(index).setIcon(glyph(symbol, theme.token('muted'), w.devicePixelRatioF(), size=20))
+        apply_nav_metrics(bool(nav_mode["compact"]))
     root._settings_palette_changed = refresh_icons
     nav.addWidget(categories, 1)
     body.addWidget(navigation)
@@ -222,6 +367,14 @@ def build_settings(builder):
     permission.setMinimumWidth(180)
     group = section(general, "操作授权")
     option(group, "默认权限", permission, "选择文件修改与命令执行的授权方式")
+    queue_send = AnimatedComboBox()
+    queue_send.setObjectName("settingsQueueSendMode")
+    for title, value, _description in QUEUE_SEND_MODES:
+        queue_send.addItem(title, value)
+    queue_send.setCurrentIndex(max(0, queue_send.findData(current.queue_send_mode)))
+    queue_send.setMinimumWidth(180)
+    option(group, "队列发送方式", queue_send,
+           "回复进行中发送消息的处理方式：立即引导当前回复，或排队等本轮结束后自动发送")
     display = section(general, "对话中展示")
     display_controls = {}
     for field, name, title, description in (
@@ -465,15 +618,20 @@ def build_settings(builder):
     outer.addWidget(footer)
 
     permission.currentIndexChanged.connect(commit)
+    queue_send.currentIndexChanged.connect(commit)
     for control in display_controls.values():
         control.toggled.connect(commit)
 
     b._collect = lambda: replace(b._baseline,
         provider_index=provider.currentIndex() if provider is not None else w.provider_index,
         permission_mode=permission.currentData(),
+        queue_send_mode=queue_send.currentData(),
         chat_font_size=size.value(),
-        **{field:control.isChecked() for field, control in display_controls.items()},
+        **{field: control.isChecked()
+           for field, control in display_controls.items()},
         enabled_tools=tuple(name for name in BUILTIN_TOOLS if tool_states[name]))
     finish_surface(root)
+    # 字体定稿之后再判一次形态：横排标签的行宽是按最终字度量出来的。
+    apply_responsive_nav()
     root._preferences_ready = True
     return root

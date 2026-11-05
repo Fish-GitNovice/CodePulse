@@ -629,3 +629,15 @@ def test_large_edit_decorates_visible_lines_and_colors_new_rows_on_scroll(record
     assert code.document().firstBlock().blockFormat().background().color() == diff_background('added')
     card.copy_button.click()
     assert QApplication.clipboard().text() == source
+
+
+@pytest.mark.parametrize('name,code', [('find', 'timeout'), ('search', 'timeout'),
+                                      ('discover_tools', 'tool_filtered')])
+def test_readonly_lookup_problems_are_neutral_and_keep_diagnostics(record_factory, name, code):
+    record = record_factory(name, {'path': 'Desktop'}, 'lookup diagnostics', failed=True,
+                            code=code, execution_status='failed')
+    assert record.quiet_failure and record.state == 'notice'
+    assert record.dot._icon_role == 'activity_ink'
+    assert '执行失败' not in record.toggle.text() and '结果不确定' not in record.toggle.text()
+    assert '提示' in record.toggle.text()
+    assert record.output == 'lookup diagnostics' and record.result.is_error

@@ -1,0 +1,20 @@
+{
+  "task": "r3-logic-zebra",
+  "dimension": "reasoning",
+  "passed": true,
+  "reason": "唯一档案正确，去约束后 9 解",
+  "input_tokens": 212198,
+  "output_tokens": 2233,
+  "cache_read": 188160,
+  "steps": 8,
+  "tools": [
+    "read",
+    "run",
+    "write"
+  ],
+  "raw_tools": [
+    "Read",
+    "Bash",
+    "Write"
+  ]
+}

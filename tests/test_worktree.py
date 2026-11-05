@@ -186,6 +186,28 @@ def test_has_worktree_changes_detects_and_fails_closed(repo):
     assert asyncio.run(has_worktree_changes(repo.parent, "HEAD")) is True
 
 
+def test_worktree_runtime_telemetry_does_not_hide_user_changes(repo):
+    for name in ('sessions/turn/requests.jsonl', 'metrics/turns/' + 'a' * 64 + '.json'):
+        path = repo / '.codepulse' / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{}', encoding='utf-8')
+    assert asyncio.run(has_worktree_changes(repo, 'HEAD')) is False
+    (repo / '.codepulse' / 'metrics' / 'turns' / 'analysis.txt').write_text('user work', encoding='utf-8')
+    assert asyncio.run(has_worktree_changes(repo, 'HEAD')) is True
+
+
+def test_tracked_files_inside_runtime_directories_still_prevent_cleanup(repo):
+    name = 'b' * 64 + '.json'
+    path = repo / '.codepulse' / 'metrics' / 'turns' / name
+    path.parent.mkdir(parents=True)
+    path.write_text('{}', encoding='utf-8')
+    git(['add', '.codepulse/metrics/turns/' + name], repo)
+    git(['commit', '-qm', 'tracked user data'], repo)
+    assert asyncio.run(has_worktree_changes(repo, 'HEAD')) is False
+    path.write_text('{"changed": true}', encoding='utf-8')
+    assert asyncio.run(has_worktree_changes(repo, 'HEAD')) is True
+
+
 def test_resolve_head_sha_from_fs_matches_git(repo):
     manager = Manager(repo)
     worktree = asyncio.run(manager.create("probe", "HEAD", manual=True))
@@ -622,9 +644,10 @@ def test_six_core_tools_follow_ctx_cwd(repo):
     assert "edited" in results["search"].content and "worktrees" in results["search"].content
     assert "worktrees" in results["run"].content
     # ctx 注入不暴露工作目录参数；环境与退出码策略是显式执行参数。
-    # read 多一个 force：重复读取默认命中会话缓存，force=true 强制重读。
+    # read 保留缓存控制，并提供严格的全表记录计数与数值极值查询。
     # run 多两个显式参数：run_in_background 与它的显示名 description（后台任务面板）。
-    assert registry.get("read").parameters["properties"].keys() == {"path", "offset", "limit", "force"}
+    assert registry.get("read").parameters["properties"].keys() == {
+        "path", "offset", "limit", "force", "count_rows", "stat", "column"}
     assert registry.get("run").parameters["properties"].keys() == {
         "command", "shell", "timeout", "env", "expected_exit_codes", "run_in_background", "description"}
 
@@ -707,6 +730,9 @@ def test_agent_tool_isolated_run_keeps_main_dir_clean(repo):
     write_agent(repo, "wt-writer", "你是测试 Agent。", description="在 worktree 里写文件",
                 permissionMode="acceptEdits", maxTurns="5", isolation="worktree")
     (repo / "scratch.txt").write_text("MAIN", encoding="utf-8")
+    # 被要求覆盖的已有文件也必须存在于 HEAD，才能进入 Git 隔离副本。
+    git(["add", "scratch.txt"], repo)
+    git(["commit", "-qm", "add scratch fixture"], repo)
     catalog = load_catalog(repo, user_dir=repo / "nouser")
     provider = ScriptedProvider([
         [ToolCallComplete("a", "write", {"path": "scratch.txt", "content": "SUBAGENT"}), StreamEnd(stop_reason="tool_calls")],

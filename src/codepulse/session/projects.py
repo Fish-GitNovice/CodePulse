@@ -131,6 +131,14 @@ class ProjectRegistry:
         except (TypeError, ValueError, OverflowError):
             return 0.
 
+    def forget_session(self, project, session_id):
+        """会话被删除后清掉它的索引项：最近访问时间，以及指向它的「上次停留」。"""
+        key = self.session_key(project)
+        self.settings.remove("recent/" + key + "/" + session_id)
+        if self.settings.value(key, "") == session_id:
+            self.settings.remove(key)
+            self.settings.sync()
+
     @staticmethod
     def prepare(project, current_config, user_config=None, *, loader=load, scope=None):
         """Validate everything before the UI changes the active project.

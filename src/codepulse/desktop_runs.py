@@ -31,6 +31,8 @@ SESSION_FIELDS = (
     "_session_hooks_started", "_session_ended", "_turn_attachment_context",
     "_turn_started", "_turn_provider_config", "_provider_sync_pending",
     "_pending_team_messages", "_pending_prompt",
+    # 忙时排队与其乐观引导行：跨 park/restore 保留，切会话不打断用户排好的队。
+    "_pending_prompt_queue",
 )
 
 
@@ -113,11 +115,40 @@ class DesktopRuns:
     def find(self, project, session_id):
         return self.runs.get(session_key(project, session_id))
 
-    def steer(self, text):
+    def release(self, project, session_id):
+        """丢弃一个**已结束**的运行轮，并关掉它攥着的会话档案句柄。
+
+        被切走（park）的会话即使这一轮早就 Finished，仍留在 ``runs`` 里：它的
+        controller 还拿着 ``conversation.jsonl`` 的 "ab" 句柄。Windows 上只要
+        这个句柄在，删除会话目录就必然 WinError 32，所以删除前必须先放掉它。
+        还在跑的轮不归这里管：返回 False，让调用方提示"先停止任务"。
+        """
+        key = session_key(project, session_id)
+        run = self.runs.get(key)
+        if run is None:
+            return True
+        if run.running:
+            return False
+        self.runs.pop(key, None)
+        run.controller.close()
+        if run.page is not None:
+            run.page.transcript.deleteLater()
+            run.page = None
+        run.pending.clear()
+        return True
+
+    def steer(self, text, **payload):
+        """把文本提交给正在运行的 Agent；返回 SteerResult，无运行轮时为 None。"""
         run = self.current()
         agent = getattr(run.runner, 'agent', None) if run is not None and run.running else None
         steer = getattr(agent, 'steer', None)
-        return bool(callable(steer) and steer(text))
+        return steer(text, **payload) if callable(steer) else None
+
+    def unsteer(self, identity):
+        run = self.current()
+        agent = getattr(run.runner, 'agent', None) if run is not None and run.running else None
+        withdraw = getattr(agent, 'unsteer', None)
+        return bool(withdraw(identity)) if callable(withdraw) else False
 
     def start(self, target="_run_turn", args=()):
         w = self.window
@@ -242,7 +273,7 @@ class DesktopRuns:
         run.fields.update(_pending_prompt=None, _turn_attachment_context=context,
                           _turn_started=started, _turn_stage="正在连接模型", _turn_outcome="",
                           _last_error="", _stopped=False)
-        if gate.get("include_attachments", True):
+        if gate.get("include_attachments", True) and not gate.get('staged_message'):
             run.state.files.clear()
             run.state.images.clear()
         run.gate = None
@@ -274,6 +305,10 @@ class DesktopRuns:
         w.busy = False
         w._turn_provider_config = None
         w._pending_team_messages = []
+        # 队列与乐观行属于被切走的会话（快照已存进 run.fields）；窗口回到干净态。
+        w._pending_prompt_queue = deque()
+        w._pending_guidance_rows = []
+        w._sync_pending_messages()
         w.send_controls.setCurrentWidget(w.send_button)
         w.permission_menu.setEnabled(not w.plan_mode)
         w._input_changed()
@@ -329,6 +364,7 @@ class DesktopRuns:
         w.session_controller = run.controller
         for name, value in run.fields.items():
             setattr(w, name, value)
+        w._sync_pending_messages()
         state = run.state
         if state is not None:
             with QSignalBlocker(w.input):
@@ -343,6 +379,7 @@ class DesktopRuns:
              w.cache_read_tokens, w.cache_write_tokens) = state.usage
         w._cancel_requested = run.runner._cancel_requested
         w.busy = True  # Finished, if buffered, must finalize the retained page.
+        w._sync_pending_messages()
         w.transcript.set_busy(True)
         w.send_controls.setCurrentWidget(w.stop_button)
         w.permission_menu.setEnabled(False)

@@ -784,7 +784,9 @@ def test_desktop_turn_wires_automatic_memory_without_reusing_chat_provider(tmp_p
     config = ProviderConfig('offline', 'openai', 'unused', 'offline', context_window=200_000)
     monkeypatch.setattr(desktop_glass, 'load', lambda _: SimpleNamespace(providers=[config]))
     monkeypatch.setattr('codepulse.desktop_mcp.load_mcp_servers', lambda _: [])
-    chat = Provider([[TextDelta('记住了'), StreamEnd()]])
+    # Trigger the existing local screen so this test exercises the semantic
+    # review provider rather than the intentionally skipped ordinary-reply path.
+    chat = Provider([[TextDelta('记住了。如需帮助，随时告诉我。'), StreamEnd()]])
     review = Provider([[TextDelta('{"suffix":""}'), StreamEnd()]])
     memory = Provider([[TextDelta(json.dumps([{'action': 'create', 'type': 'project', 'title': '语言',
                     'slug': 'language', 'description': '使用中文', 'content': '以后用中文回复',

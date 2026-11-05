@@ -210,8 +210,10 @@ def test_solid_canvas_fades_match_mask_without_viewport_compositing(window, qapp
     view.edge_fade.setEnabled(True)
     qapp.processEvents()
     masked = samples()
+    # Full-viewport masks and short bands differ by less than one physical
+    # gradient pixel at fractional display scaling.
     for actual, expected in zip(overlay, masked):
-        assert max(abs(a - b) for a, b in zip(actual.getRgb(), expected.getRgb())) <= 3
+        assert max(abs(a - b) for a, b in zip(actual.getRgb(), expected.getRgb())) <= 6
     view._solid_fade_key = None
     view._update_edge_fade()
     top_geometry = view._top_fade.geometry()
@@ -238,8 +240,9 @@ def test_background_switch_updates_fade_without_scrolling(window, qapp, tmp_path
     assert picture.save(str(path))
     window._settings.setValue('background_image', str(path))
     assert apply_saved_background(window)
-    assert view.edge_fade.isEnabled()
-    assert view._top_fade.isHidden() and view._bottom_fade.isHidden()
+    assert not view.edge_fade.isEnabled()
+    assert view._local_backdrop
+    assert view._top_fade.isVisible() and view._bottom_fade.isVisible()
     window._settings.remove('background_image')
     assert apply_saved_background(window)
     assert not view.edge_fade.isEnabled()
