@@ -430,10 +430,6 @@ hooks:
       method: put
       headers: {X-Token: abc}
       body: '{"event": "{event}"}'
-  - name: subagent-form
-    event: SessionStart
-    only_once: true
-    action: {type: subagent, agent_name: reviewer, prompt: check}
   - name: negated
     event: Stop
     if:
@@ -443,14 +439,32 @@ hooks:
     action: {type: prompt, text: 检查失败}
 """)
     engine = trusted_load(tmp_path, user_dir=tmp_path / "no-user")
-    text_form, http_form, subagent, negated = engine.rules
+    text_form, http_form, negated = engine.rules
     assert text_form.timeout == 5.0
     assert [(atom.field, str(atom.matcher)) for atom in text_form.condition.atoms] == [("tool_name", "=write"), ("tool_input.path", "~\\.py$")]
     assert text_form.condition.mode == "all_of"
     assert http_form.action.http.method == "PUT" and http_form.action.http.header_map() == {"X-Token": "abc"}
     assert http_form.timeout == 30.0
-    assert subagent.only_once and subagent.action.subagent.agent_name == "reviewer"
     assert negated.condition.mode == "any_of" and str(negated.condition.atoms[0].matcher) == '!=false'
+
+
+def test_loader_rejects_subagent_action_instead_of_loading_a_noop_rule(tmp_path, capsys):
+    """subagent 没有接入运行时：加载期报错跳过，而不是留一条永远不执行的规则。"""
+    write_hooks(tmp_path, """
+hooks:
+  - name: security-review
+    event: PostToolUse
+    action: {type: subagent, agent_name: reviewer, prompt: 检查越权}
+  - name: still-loads
+    event: Stop
+    action: {type: prompt, text: ok}
+""")
+    engine, pending = load_with_pending(tmp_path, user_dir=tmp_path / "no-user",
+                                        trust_path=tmp_path / "hook_trust.yaml")
+    assert engine.rules == []
+    assert [rule.name for rule in pending] == ["still-loads"]
+    err = capsys.readouterr().err
+    assert "subagent 动作尚未接入运行时" in err and "security-review" in err
 
 
 def test_loader_rejects_mixed_logical_operators_in_text_condition(tmp_path, capsys):
@@ -604,7 +618,7 @@ def test_shipped_example_config_loads_without_warnings(tmp_path, capsys):
     assert capsys.readouterr().err == ""
     assert [rule.name for rule in engine.rules] == [
         "block-json-write", "block-vendor", "ruff-after-write", "project-context",
-        "warn-delete", "notify-stop", "security-review",
+        "warn-delete", "notify-stop",
     ]
 
 
@@ -744,7 +758,7 @@ def test_unsupported_subagent_action_returns_explicit_failure(tmp_path):
     executor = Executor()
     rule = Rule("audit", Event.SESSION_START, Action("subagent", subagent=SubagentAction("reviewer", "check the file")))
     outcome = asyncio.run(executor.run(rule, {}, blocking=False))
-    assert "未实现" in outcome.error and "reviewer" in outcome.error
+    assert "尚未接入" in outcome.error and "reviewer" in outcome.error
 
 
 # ── 引擎分派 ──────────────────────────────────────────────────

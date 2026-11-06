@@ -96,16 +96,11 @@ hooks:
       body: '{"text": "CodePulse 本轮结束，共 {iter} 次迭代"}'
     async: true
 
-  # ── 子 Agent（占位）────────────────────────────────────────
-  # 子 Agent 运行时尚未接入，这里只校验字段、运行期打一行占位日志。
-  - name: security-review
-    event: PostToolUse
-    if:
-      all_of:
-        - field: tool_name
-          match: {type: exact, value: write_file}
-    action:
-      type: subagent
-      agent_name: security-reviewer
-      prompt: "请检查刚才写入的文件是否有安全漏洞。"
-    async: true
+  # ── 需要「审查」该用什么 ───────────────────────────────────
+  # 动作只有 shell / prompt / http 三种。`subagent` 是保留名但**尚未接入运行时**，
+  # 写它会在启动时被拒绝并跳过（不会假装生效）。要审查刚写入的文件，用 prompt
+  # 把要求交给主 Agent，或用 shell 调外部脚本、把结论写到 stdout：
+  #   - name: security-review
+  #     event: PostToolUse
+  #     if: 'tool == "write" && args.path =~ /\.(py|js|ts)$/'
+  #     action: {type: prompt, text: "刚写入的文件请在收尾前自检注入与越权风险。"}
