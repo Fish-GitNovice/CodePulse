@@ -201,6 +201,9 @@ def test_wallpaper_edge_bands_match_transparent_viewport_and_do_not_scroll_the_b
     if animated:
         window._apply_settings(replace(window.preferences, wallpaper_effects_enabled=True),
                                changed_fields={'wallpaper_effects_enabled'}, announce=False)
+        # Compare the two compositors against one fixed frame. A playing video
+        # can deliver a new background between the two window grabs.
+        window._wallpaper_motion._failed()
     window._background_fade_start = 0.
     view = window.transcript
     stripe = QLabel(view.content)
@@ -240,7 +243,8 @@ def test_wallpaper_edge_bands_match_transparent_viewport_and_do_not_scroll_the_b
     # At fractional DPR Qt quantizes the full-height alpha mask and the short
     # edge gradient differently (less than one physical pixel at 150% scaling).
     for actual, expected in zip(overlay, masked):
-        assert max(abs(a - b) for a, b in zip(actual.getRgb(), expected.getRgb())) <= 6
+        assert max(abs(a - b) for a, b in zip(actual.getRgb(), expected.getRgb())) <= 6, (
+            [color.getRgb() for color in overlay], [color.getRgb() for color in masked])
 
 
 def test_cached_chat_ground_tracks_frames_resize_and_appearance(window, qapp, tmp_path):

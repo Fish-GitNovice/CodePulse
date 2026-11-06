@@ -92,8 +92,8 @@ def test_compact_icons_open_real_menus_and_update_tooltips(client):
     assert client.provider_menu.popup is None
     assert client.provider_menu.currentIndex() == 1
     assert client.provider_menu.compact
-    assert 'gpt-5.1' in client.provider_menu.toolTip()
-    assert 'gpt-5.1' in client.provider_menu.accessibleName()
+    assert 'GPT-5.1' in client.provider_menu.toolTip()
+    assert 'GPT-5.1' in client.provider_menu.accessibleName()
     client.input.setPlainText('继续处理项目')
     settle(client)
     assert client.send_button.isEnabled()

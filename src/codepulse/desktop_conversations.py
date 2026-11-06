@@ -660,7 +660,9 @@ class DesktopConversationView:
                     w._turn_stage = '正在收尾'
                     w._set_status('回复已结束，正在收尾')
             elif isinstance(item, events.PermissionNeeded):
-                w._turn_stage = "等待工具授权"
+                # 与工具事件带 approval_status='awaiting_approval' 时同一句话：
+                # 授权等待只有一个状态，不该因为消息从哪个入口进来而换说法。
+                w._turn_stage = "等待你的授权"
                 if w.transcript.current is not None:
                     w.transcript.current.stream.flush()
                 activity = w.transcript.activity()

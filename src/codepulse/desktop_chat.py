@@ -2259,11 +2259,17 @@ class ActivityPanel(QWidget):
         self._waiting_for_response = False
         self._streaming_response = False
         for record in reversed(list(self._records.values())):
-            if record.name == name and record.state == "start":
+            # 授权等待可能发生在 START 之前（工具事件只到 requested）或之后，
+            # 两个状态都要落到 waiting，否则整行停在「准备…」而阶段行已经在等授权。
+            if record.name == name and record.state in {"requested", "start"}:
                 record.state = "waiting"
                 record._render_title()
                 break
-        self.set_phase("等待工具授权")
+        # 授权等待有两个入口：工具事件带 approval_status 时走 _render_tool_event，
+        # PermissionNeeded 走这里。两处必须是同一句话，否则用户在同一秒里看到
+        # 「等待你的授权」和「等待工具授权」两种说法。也不走 set_phase：它在
+        # 「上一条是文本回复」时会提前返回，把授权等待整段吞掉。
+        self.phase_label.start("等待你的授权")
 
     def finish(self, error="", stopped=False, elapsed_seconds=None, *, needs_input=False):
         was_finished = self._finished
@@ -3596,8 +3602,15 @@ class TranscriptEdgeFade(QWidget):
         color = theme.token_color('canvas')
         clear = QColor(color)
         clear.setAlpha(0)
-        gradient = QLinearGradient(0, 0, 0, self.height())
+        # Keep the same full-viewport gradient coordinates as the opacity-mask
+        # fallback. Normalising to a short band changes Qt's gradient lookup
+        # quantisation, making its bottom edge visibly darker on dark wallpaper.
+        height = max(1, self.parentWidget().height())
+        band = min(28., height / 3)
+        gradient = QLinearGradient(0, -self.y(), 0, height - self.y())
         gradient.setColorAt(0, clear if self.bottom else color)
+        gradient.setColorAt(band / height, clear)
+        gradient.setColorAt(1 - band / height, clear)
         gradient.setColorAt(1, color if self.bottom else clear)
         with QPainter(self) as painter:
             transcript = self.parentWidget().parentWidget()

@@ -185,8 +185,9 @@ def test_desktop_weather_turn_never_opens_an_operation_approval(app, tmp_path, m
             window._drain()
             time.sleep(.01)
         assert not window.busy and not window._last_error
-        assert not requests and len(invoked) == 1 and len(provider.requests) == 3
-        assert provider.requests[-1].tools == [] and provider.requests[-1].output_contract is not None
+        assert not requests and len(invoked) == 1 and len(provider.requests) == 2
+        # A factual weather reply has no promotional suffix to review.
+        assert all(request.output_contract is None for request in provider.requests)
         assert window.conversation.history[-1].content == '玉林多云'
     finally:
         window.close()

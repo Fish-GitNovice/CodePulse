@@ -184,7 +184,7 @@ class PluginCatalog(QWidget):
         theme.style_widget(self,
             'QWidget#pluginCatalog, QFrame#pluginCard { background:transparent; border:0; }'
             'QLabel { color:@ink; background:transparent; border:0; }'
-            'QLabel#pluginPageTitle { font-size:26px; font-weight:600; }'
+            'QLabel#pluginPageTitle { font-size:26px; font-weight:700; }'
             'QLabel#pluginName { font-size:15px; font-weight:500; }'
             'QLabel#pluginEmptyTitle { font-size:16px; font-weight:500; }'
             'QLabel#pluginSectionTitle { font-size:14px; font-weight:500; }'

@@ -493,12 +493,13 @@ class StreamRenderer(QObject):
             return
         self._finish_decoders()
         # 动效关掉时没有"逐字追上"的过程，收尾就没什么可等的——直接落屏。
+        revealed = not self.pending()
         self.finishing = reason == 'end' and self.animated and self.animation
         self.requesting.stop()
         self.feed(self.adapter.stop(reason, error))
         if error:
             self.state = replace(self.state, error=error)
-        if self.finishing and not self.pending():
+        if self.finishing and revealed:
             self.flush()
         if not self.finishing:
             self.finish_timer.stop()
@@ -575,6 +576,10 @@ class StreamRenderer(QObject):
                  if self.rendered.get(b.id) != b]
         presentation = self.state.agent_phase, self.state.plan, self.state.usage, self.state.title, self.state.error
         if not dirty and presentation == self.presented and (self.state.phase not in {'cancelled', 'error'} or self.marker):
+            # Finishing an already revealed answer still needs the settle tick.
+            if self.finishing and not self.settling and not self.finish_timer.isActive():
+                self.settling = True
+                self.finish_timer.start()
             return
         self.flushes += 1
         deadline = time.monotonic() + .006 if animate else None

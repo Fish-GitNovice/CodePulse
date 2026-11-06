@@ -1437,7 +1437,7 @@ def test_composer_eats_the_gutter_before_it_narrows(window):
     capped = desktop_glass.COMPOSER_PANEL_WIDTH
     margin = desktop_glass.COMPOSER_COMPACT_SIDE_MARGIN
     scrollbar = window.transcript.verticalScrollBar().sizeHint().width()
-    gutter = desktop_glass.composer_gutter(scrollbar)
+    gutter = desktop_glass.composer_gutter(scrollbar, scroll_gap=window.transcript.SCROLL_GAP)
     narrow_started = False
     for panel in (360, 500, 584, 660, 800, 1026):
         _fix_workspace_width(window, panel)
@@ -1483,7 +1483,7 @@ def test_opening_the_workspace_narrows_the_composer_but_keeps_it_centered(window
     window._set_chat_mode(True)
     _fix_workspace_width(window)
     scrollbar = window.transcript.verticalScrollBar().sizeHint().width()
-    gutter = desktop_glass.composer_gutter(scrollbar)
+    gutter = desktop_glass.composer_gutter(scrollbar, scroll_gap=window.transcript.SCROLL_GAP)
     widths = {}
     for sidebar in (True, False):
         if window.navigation_sidebar.isHidden() == sidebar:
@@ -1525,7 +1525,7 @@ def test_composer_margins_stay_within_the_gutter_when_the_lane_is_squeezed(windo
     window._set_chat_mode(True)
     window.file_workspace.set_open(True)
     scrollbar = window.transcript.verticalScrollBar().sizeHint().width()
-    gutter = desktop_glass.composer_gutter(scrollbar)
+    gutter = desktop_glass.composer_gutter(scrollbar, scroll_gap=window.transcript.SCROLL_GAP)
     for size in ((1636, 960), (1280, 860), (1100, 820), (960, 780)):
         window.resize(*size)
         _fix_workspace_width(window)
@@ -2379,7 +2379,7 @@ def test_the_default_reading_face_is_shared_by_ui_and_chat():
     # 默认字面不再钉死具体字体名（随字体目录调整），只要求它排在回退链首位、
     # 且是设置里能选到的那一项。
     assert typography.FONT_FAMILY in preferences.CHAT_FONT_CHOICES
-    assert typography.font_weight() == 400   # 正文使用原生 Regular，强调内容使用原生 Bold。
+    assert typography.font_weight() == 500   # 随包圆体正文使用原生 Medium。
     # 选中的字面总是被插到回退链**最前面**（见 `font_catalog.font_families`），
     # 所以它不必同时出现在 `FONT_STACK` 里——随包分发的圆体就不在。
     for name in preferences.CHAT_FONT_CHOICES:
@@ -2683,7 +2683,8 @@ def test_topbar_menu_closes_when_anchor_is_clicked_again(window, route):
 def test_add_button_keeps_clicked_shade_until_pointer_leaves(window, monkeypatch):
     control = window.add_button
     pointer = [control.mapToGlobal(control.rect().center())]
-    monkeypatch.setattr(desktop_glass.QCursor, "pos", lambda: pointer[0])
+    from PySide6.QtGui import QCursor
+    monkeypatch.setattr(QCursor, "pos", lambda: pointer[0])
     initial = control.grab().toImage().pixelColor(control.width() // 2, 4)
 
     QTest.mouseClick(control, Qt.MouseButton.LeftButton)
@@ -3950,7 +3951,8 @@ def test_activity_waits_for_real_permission_then_shows_denial(window, monkeypatc
     assert window._permission_dialogs
     activity = window.transcript.activity()
     assert activity.records["edit"].state == "waiting"
-    assert "等待工具授权" in activity.phase_label.text()
+    # 授权等待只有一句话：卡片标题、阶段行、TUI 与网页端都用「等待你的授权」。
+    assert "等待你的授权" in activity.phase_label.text()
     next(iter(window._permission_dialogs)).reject()
     while window.busy and time.monotonic() < deadline:
         time.sleep(.01)

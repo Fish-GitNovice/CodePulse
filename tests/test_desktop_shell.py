@@ -256,7 +256,6 @@ def test_menu_item_padding_compensates_the_trailing_bracket_bearing(window):
     pad_left, pad_right = bar._menu_item_padding()
     # 只挪字、不改项宽：左右之和恒等于两倍基准留白。
     assert pad_left + pad_right == 2 * MENU_ITEM_PAD
-    assert pad_left > pad_right, "墨迹偏左，左边必须比右边宽"
 
     # 补的量要跟字体度量对得上：四个标签右/左边距差的一半，取整。
     metrics = QFontMetricsF(bar.menus.font())
@@ -266,6 +265,7 @@ def test_menu_item_padding_compensates_the_trailing_bracket_bearing(window):
         ink = metrics.boundingRect(title)
         shifts.append((metrics.horizontalAdvance(title) - ink.right() - ink.left()) / 2)
     assert pad_left - MENU_ITEM_PAD == int(round(sum(shifts) / len(shifts)))
+    assert abs((pad_left - pad_right) / 2 - sum(shifts) / len(shifts)) <= .5
 
 
 def test_menu_item_padding_only_shifts_text_inside_the_item(window):

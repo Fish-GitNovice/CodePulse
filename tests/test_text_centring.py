@@ -74,7 +74,7 @@ def test_compact_conversation_row_centres_the_title_block(qapp, monkeypatch):
     def record(painter, rect, text, flags=None, **kwargs):
         recorded.append((rect, text))
 
-    monkeypatch.setattr(typography, "draw_text_centred", record)
+    monkeypatch.setattr(typography, "draw_sidebar_text", record)
     before = theme.current()
     theme.set_theme("dark")
     listing = QListWidget()

@@ -26,7 +26,7 @@ def test_removed_execution_options_are_not_search_results(qapp, window):
         assert contents.currentIndex() == contents.count() - 1
     search.setText('权限')
     qapp.processEvents()
-    assert contents.currentIndex() == 0
+    assert contents.currentWidget().findChild(QWidget, 'settingsPermission') is not None
     dialog.reject()
 
 

@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import asyncio
 from threading import Event
+from typing import Callable, TypeVar
+
+T = TypeVar('T')
 
 
-async def _background(function):
+async def _background(function: Callable[[Event], T]) -> T:
     cancelled = Event()
     try:
         return await asyncio.to_thread(function, cancelled)

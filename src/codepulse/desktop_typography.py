@@ -206,7 +206,7 @@ def glyph_centred_baseline(font: QFont, glyph: str, dpr: float,
     return best
 
 LIGHT_INK = "#202124"
-LIGHT_MUTED = "#767779"
+LIGHT_MUTED = "#747577"
 LIGHT_ERROR = "#b4233b"
 DARK_INK = "#e7e9ea"
 DARK_MUTED = "#9b9c9f"

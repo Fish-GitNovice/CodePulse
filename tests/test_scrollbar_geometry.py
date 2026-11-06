@@ -165,15 +165,17 @@ def test_wallpaper_sidebar_has_no_scroll_track_outline(window, qapp, appearance)
     y = bar.mapTo(window, QPoint(0, bar.height() // 2)).y()
     edge = round(sidebar.width() * ratio)
     reference = image.pixelColor(edge - round(16 * ratio), round(y * ratio))
-    # The hidden thumb, its reserved slot and the pane edge must all be clear.
-    for x in range(edge - round(10 * ratio), edge):
+    # The hidden thumb and its slot are clear. Dark navigation retains its
+    # deliberate one-physical-pixel outer separator (#253448).
+    divider = 1 if appearance == 'dark' else 0
+    for x in range(edge - round(10 * ratio), edge - divider):
         assert image.pixelColor(x, round(y * ratio)) == reference
     window.navigation_sidebar._set_scrollbar_hover(True)
     QTest.qWait(RevealScrollBar.FADE_MS + 30)
     hovered = window.grab().toImage()
     handle = control(bar, QStyle.SubControl.SC_ScrollBarSlider)
     y = bar.mapTo(window, QPoint(0, handle.bottom() + 20)).y()
-    for x in range(edge - round(10 * ratio), edge):
+    for x in range(edge - round(10 * ratio), edge - divider):
         assert hovered.pixelColor(x, round(y * ratio)) == image.pixelColor(x, round(y * ratio))
     assert window.navigation_scroll.viewport().geometry().right() == window.navigation_scroll.contentsRect().right()
     start = bar.handle_rect().center()

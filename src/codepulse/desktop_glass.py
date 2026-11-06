@@ -208,19 +208,13 @@ COMPOSER_PANEL_WIDTH = 780
 COMPOSER_COMPACT_SIDE_MARGIN = 25
 
 
-def composer_gutter(scrollbar_width):
+def composer_gutter(scrollbar_width, *, scroll_gap=0):
     """输入卡与可见车道左右边缘的留白。
 
-    常态就是 25（参考界面实测 24~25）。滚动条比留白还宽时（用户把宽度调到
-    28/32）**按槽宽让位**：卡片右缘正好落在消息列的右缘上，既不会越过正文，
-    也不再多留一段净空。
-
-    这里曾经写成 `净空(14) + 滚动条宽度`，把滚动条宽度也算进了两侧留白：
-    滚动条 28px 时左右留白变成 42，卡片比参考界面窄一大截，用户 2026-11-01
-    直接截图否掉（"我要的是图二这样的输入框左右留白"）。滚动条只铺到消息列表
-    底部，和输入卡在垂直方向上并不重叠，对齐到列宽就够了，不需要再加 14。
+    欢迎页保留 25px 的紧凑留白。对话中输入卡与正文共用边界，因此还要为
+    消息列与滚动条之间的净空让位；宽滚动条下也不能把正文挤进滚动槽。
     """
-    return max(COMPOSER_COMPACT_SIDE_MARGIN, scrollbar_width)
+    return max(COMPOSER_COMPACT_SIDE_MARGIN, scrollbar_width + scroll_gap)
 # 空会话的输入卡不再贴底：卡面中心放在舞台高度的这个比例处，
 # 与参考界面里"问候语 + 输入框"位于窗口中部的构图一致。
 EMPTY_COMPOSER_CENTER_RATIO = .55
@@ -1125,7 +1119,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 面板拖动的紧凑布局，空会话沿用欢迎页宽度。
         lane = max(1, self.stage.width())
         scrollbar_width = self.transcript.verticalScrollBar().sizeHint().width()
-        gutter = composer_gutter(scrollbar_width)
+        gutter = composer_gutter(scrollbar_width,
+                                 scroll_gap=self.transcript.SCROLL_GAP if self.showing_chat else 0)
         # 封顶值**不随字号缩放**：阅读列宽度是字体无关的（代码卡宽度在字号切换
         # 期间必须保持不变，见 test_code_card_layout）。大字号下工具条展开标签
         # 放不下时由下面的 compact 判定退成图标，那是响应式该干的事。
