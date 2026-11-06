@@ -10,7 +10,7 @@ from codepulse import desktop_theme as theme
 from codepulse.desktop_chat import TextContextPopup
 from codepulse.desktop_glass import GlassAddPopup, GlassChoicePopup, GlassSelector, GlassSessionPopup
 from codepulse.desktop_popup import (
-    CARD_GAP, CARD_MAX_TITLE_W, CARD_PAD_X, HoverCard, POPUP_INK,
+    CARD_GAP, CARD_MAX_TITLE_W, CARD_PAD_X, HoverCard,
     POPUP_MARGIN, REPLAY_GUARD_MS, style_combo_popup,
 )
 
@@ -92,8 +92,13 @@ def card_pixel(popup):
 
 @pytest.mark.parametrize("mode", [theme.LIGHT, theme.DARK])
 @pytest.mark.parametrize("kind", ["choice", "add", "session", "text"])
-@pytest.mark.xfail(reason="在途改动把弹层配色改成主题语义色：深色档下弹层不再是恒白岛、浅色档墨色也从 #202124 变成主题 ink。需确认是设计变更还是回归——若确认跟随主题，删掉这三条用例；若恒白岛是约定，修 desktop_popup._semantic()", strict=False)
-def test_popup_surface_and_text_stay_white_and_dark_after_theme_refresh(qapp, popup_owner, mode, kind):
+def test_popup_surface_and_text_follow_the_theme(qapp, popup_owner, mode, kind):
+    """弹层与菜单、输入区共用一套语义配色（docs/usage.md「外观」）。
+
+    这条以前守的是"恒白岛"：深色档下弹层也是白卡、墨色固定 #202124。
+    现在的约定是跟随主题——卡片取 @sheet、文字取 @ink；改回白岛或写死颜色，
+    这里的采样就对不上。
+    """
     theme.set_theme(mode)
     if kind == "choice":
         selector = GlassSelector("模型")
@@ -116,13 +121,62 @@ def test_popup_surface_and_text_stay_white_and_dark_after_theme_refresh(qapp, po
         theme.set_theme(current)
         theme.refresh_widgets(popup)
         qapp.processEvents()
-        white = card_pixel(popup)
-        assert min(white.red(), white.green(), white.blue()) >= 245
-        assert white.alpha() == 255
-        for row in popup.rows:
-            color = row.palette().color(QPalette.ColorRole.ButtonText)
-            assert max(color.red(), color.green(), color.blue()) < (140 if row.isEnabled() else 180)
+        card = card_pixel(popup)
+        sheet = theme.token_color("sheet")
+        assert all(getattr(card, channel)() == getattr(sheet, channel)()
+                   for channel in ("red", "green", "blue")), (
+            f"{current} 档下弹层卡片应当等于 @sheet，实际 {card.getRgb()[:3]} vs {sheet.getRgb()[:3]}")
+        ink = theme.token_color("ink")
+        assert (card.red(), card.green(), card.blue()) != (ink.red(), ink.green(), ink.blue()), (
+            "卡片和文字同色等于看不见")
+        assert card.lightness() < 90 if current == theme.DARK else card.lightness() > 240
     popup.close()
+
+
+def test_settings_combo_popup_follows_theme_switches(qapp, popup_owner):
+    """下拉列表跟着主题走：Base 取 @sheet、Text 取 @ink（旧约定是恒白）。"""
+    combo = QComboBox(popup_owner)
+    combo.addItems(["浅色", "深色"])
+    style_combo_popup(combo)
+    for mode in (theme.LIGHT, theme.DARK, theme.LIGHT):
+        theme.set_theme(mode)
+        theme.refresh_widgets(popup_owner)
+        qapp.processEvents()
+        view = combo.view()
+        sheet = theme.token_color("sheet")
+        ink = theme.token_color("ink")
+        assert view.palette().color(QPalette.ColorRole.Base).rgb() == sheet.rgb(), mode
+        assert view.palette().color(QPalette.ColorRole.Text).rgb() == ink.rgb(), mode
+
+
+# ── 悬停信息卡 ────────────────────────────────────────────────
+#
+# 会话行的悬停信息原本是原生提示：它按光标摆放、这一侧放不下就自己翻到另一侧，
+# 结果落在行的右下方、把下面那条会话记录整条盖住；内容还铺的是完整项目路径，很长。
+# 现在换成固定摆在行**右侧**的 `HoverCard`。这几条守的是"固定"和"不长"。
+
+
+@pytest.mark.parametrize("mode", [theme.LIGHT, theme.DARK])
+def test_hover_card_surface_and_ink_follow_the_theme(qapp, popup_owner, mode):
+    """卡片是窗口的子控件，随主题刷新；文字取 @ink，不能钉死浅色墨。"""
+    popup_owner.resize(640, 420)
+    theme.set_theme(mode)
+    card = HoverCard(popup_owner)
+    card.show_for("重构提示气泡", "3 分钟前", "CodePulse", QRect(20, 40, 200, 30))
+    qapp.processEvents()
+    for current in (mode, theme.DARK if mode == theme.LIGHT else theme.LIGHT, mode):
+        theme.set_theme(current)
+        theme.refresh_widgets(popup_owner)
+        theme.refresh_widgets(card)
+        qapp.processEvents()
+        surface = card_pixel(card)
+        sheet = theme.token_color("sheet")
+        assert (surface.red(), surface.green(), surface.blue()) == (sheet.red(), sheet.green(), sheet.blue()), current
+        assert surface.alpha() == 255
+        ink = theme.token_color("ink").name().lower()
+        assert ink in card.title.styleSheet().lower(), (current, card.title.styleSheet())
+        assert ink in card.project.styleSheet().lower(), (current, card.project.styleSheet())
+    card.close()
 
 
 def _click(widget):
@@ -259,53 +313,6 @@ def test_menu_clicks_and_choice_navigation_preserve_callbacks(qapp, popup_owner)
     choice.choose(1)
     assert selector.currentData() == "b"
     assert selector.popup is None
-
-
-@pytest.mark.xfail(reason="在途改动把弹层配色改成主题语义色：深色档下弹层不再是恒白岛、浅色档墨色也从 #202124 变成主题 ink。需确认是设计变更还是回归——若确认跟随主题，删掉这三条用例；若恒白岛是约定，修 desktop_popup._semantic()", strict=False)
-def test_settings_combo_popup_remains_white_across_theme_switches(qapp, popup_owner):
-    combo = QComboBox(popup_owner)
-    combo.addItems(["浅色", "深色"])
-    style_combo_popup(combo)
-    for mode in (theme.LIGHT, theme.DARK, theme.LIGHT):
-        theme.set_theme(mode)
-        theme.refresh_widgets(popup_owner)
-        view = combo.view()
-        assert view.palette().color(QPalette.ColorRole.Base).name() == "#ffffff"
-        assert view.palette().color(QPalette.ColorRole.Text).name() == "#202124"
-        assert "background: #ffffff" in view.styleSheet()
-        assert "selection-background-color: #f0f2f5" in view.styleSheet()
-
-
-# ── 悬停信息卡 ────────────────────────────────────────────────
-#
-# 会话行的悬停信息原本是原生提示：它按光标摆放、这一侧放不下就自己翻到另一侧，
-# 结果落在行的右下方、把下面那条会话记录整条盖住；内容还铺的是完整项目路径，很长。
-# 现在换成固定摆在行**右侧**的 `HoverCard`。这几条守的是"固定"和"不长"。
-
-
-@pytest.mark.parametrize("mode", [theme.LIGHT, theme.DARK])
-@pytest.mark.xfail(reason="在途改动把弹层配色改成主题语义色：深色档下弹层不再是恒白岛、浅色档墨色也从 #202124 变成主题 ink。需确认是设计变更还是回归——若确认跟随主题，删掉这三条用例；若恒白岛是约定，修 desktop_popup._semantic()", strict=False)
-def test_hover_card_surface_stays_white_and_ink_stays_dark(qapp, popup_owner, mode):
-    """卡片是窗口的子控件（不是独立弹层），主题整批刷新会连它一起走一遍。
-
-    `theme.refresh_widgets` 只重设**登记过模板**的控件；卡片自己是 `light=True`
-    登记的恒白岛，标签走的是字面量样式表，两边都不该被深色档染指。
-    """
-    popup_owner.resize(640, 420)
-    theme.set_theme(mode)
-    card = HoverCard(popup_owner)
-    card.show_for("重构提示气泡", "3 分钟前", "CodePulse", QRect(20, 40, 200, 30))
-    qapp.processEvents()
-    for current in (mode, theme.DARK if mode == theme.LIGHT else theme.LIGHT, mode):
-        theme.set_theme(current)
-        theme.refresh_widgets(popup_owner)
-        qapp.processEvents()
-        surface = card_pixel(card)
-        assert min(surface.red(), surface.green(), surface.blue()) >= 245
-        assert surface.alpha() == 255
-        assert POPUP_INK in card.title.styleSheet()
-        assert POPUP_INK in card.project.styleSheet()
-    card.close()
 
 
 def test_hover_card_sits_to_the_right_of_its_row_top_aligned(qapp, popup_owner):

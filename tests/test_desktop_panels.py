@@ -325,169 +325,50 @@ def test_settings_window_is_not_modal(window):
     assert window._settings_dialog is None
 
 
-@pytest.mark.skip(reason="设置页改为即改即存、没有「保存」按钮：done(Accepted) 不再触发整体保存，用例前提已不存在；需按新流程重写")
-def test_open_settings_saves_and_applies(window, monkeypatch):
-    from PySide6.QtWidgets import QDialog
+def test_changing_a_setting_persists_immediately(window):
+    """即改即存：拨一下「显示用量」就落盘，不需要点保存。"""
+    from PySide6.QtWidgets import QCheckBox
 
-    new = Preferences(provider_index=1, show_usage=False, max_iterations=9,
-                      show_elapsed=False, enabled_tools=("read", "run"),
-                      permission_mode="acceptEdits")
-
-    class FakeBuilder:
-        def __init__(self, target):
-            self.dialog = QDialog(target)
-
-        def build(self):
-            return self.dialog
-
-        def result(self):
-            return new
-
-    monkeypatch.setattr(desktop_panels, "SettingsDialog", FakeBuilder)
     window._open_settings_now()
-    assert window._settings_dialog is not None
-    window._settings_dialog.done(QDialog.DialogCode.Accepted)
+    page = window._settings_dialog
+    box = page.findChild(QCheckBox, "settingsUsage")
+    assert box is not None
+    before = window.preferences.show_usage
+    box.setChecked(not before)
     QApplication.processEvents()
-    assert window._settings_dialog is None
-    # _apply_settings 保存后从磁盘重读（用户没改的字段要保留应用级的最新值），
-    # 所以这里断言的是**值**而不是对象同一性。
-    assert window.preferences == new
-    assert window.provider_index == 1
-    assert window.permission_mode == "acceptEdits"
-    assert window.max_iterations == 9
-    assert window.enabled_tools == {"read", "run"}
-    saved = desktop_panels.load_window_preferences(window.project, 2)
-    assert saved.max_iterations == 9
-    assert saved.enabled_tools == ("read", "run")
-    assert saved.permission_mode == "acceptEdits"
+    assert window.preferences.show_usage is (not before)
+    saved = desktop_panels.load_window_preferences(window.project, len(window.providers))
+    assert saved.show_usage is (not before)
     # 保存成功不弹提示：状态栏回落到常规内容（用量文本 / 空），不是一句"已保存"。
-    assert window.status.text() == window._usage_text()
     assert "已保存" not in window.status.text()
+    page.reject()
+    QApplication.processEvents()
 
 
-@pytest.mark.skip(reason="保存已从「接受对话框」移到每个控件改动时，本用例注入的失败点不再被调用；失败提示需按新流程重写")
 def test_save_failure_still_reports_in_the_status_bar(window, monkeypatch):
     """静默的只该是"成功"这一种预期结果；失败必须照旧说出来。"""
-    from PySide6.QtWidgets import QDialog
+    from PySide6.QtWidgets import QCheckBox
 
-    class FakeBuilder:
-        def __init__(self, target):
-            self.dialog = QDialog(target)
-
-        def build(self):
-            return self.dialog
-
-        def result(self):
-            return Preferences()
+    window._open_settings_now()
+    page = window._settings_dialog
+    box = page.findChild(QCheckBox, "settingsUsage")
+    assert box is not None
 
     def fails(*_args, **_kwargs):
         raise OSError("磁盘只读")
 
-    monkeypatch.setattr(desktop_panels, "SettingsDialog", FakeBuilder)
     monkeypatch.setattr(desktop_panels, "save_window_preferences", fails)
-    window._open_settings_now()
-    window._settings_dialog.done(QDialog.DialogCode.Accepted)
+    box.setChecked(not box.isChecked())
     QApplication.processEvents()
     assert "保存设置失败" in window.status.text()
     assert "磁盘只读" in window.status.text()
-
-
-@pytest.mark.skip(reason="背景选择改为即时落盘，reject() 不再回滚；「取消后不生效」的前提已不存在，需按新流程重写")
-def test_settings_background_image_can_be_chosen_saved_and_restored(window, monkeypatch, tmp_path):
-    from PySide6.QtCore import QSettings
-    from PySide6.QtGui import QImage, QPixmap
-    from PySide6.QtWidgets import QPushButton
-
-    picture = tmp_path / "my-wallpaper.png"
-    image = QImage(120, 80, QImage.Format.Format_RGB32)
-    image.fill("#357ac4")
-    assert image.save(str(picture))
-    window._settings = QSettings(str(tmp_path / "desktop.ini"), QSettings.Format.IniFormat)
-    window.background_image_path = ""
-    window.background_image_name = ""
-    window._background_pixmap = QPixmap()
-    window._background_cache_key = None
-    window.background_fit = "fit"
-    window.background_position = "center"
-    monkeypatch.setattr(window, "_background_storage_dir", lambda: tmp_path / "backgrounds")
-    monkeypatch.setattr(desktop_panels.QFileDialog, "getOpenFileName",
-                        lambda *args: (str(picture), "图片 (*.png)"))
-    def adjust(editor):
-        editor.canvas.set_transform(1.6, .3, .7)
-        return desktop_panels.QDialog.DialogCode.Accepted
-    monkeypatch.setattr(desktop_panels.WallpaperEditor, "exec", adjust)
-
-    def action(dialog, title):
-        return next(button for button in dialog.findChildren(QPushButton)
-                    if button.text() == title)
-
-    window._open_settings_now()
-    action(window._settings_dialog, "选择图片").click()
-    assert window._settings_builder.result_background() == str(picture)
-    fit_box = window._settings_dialog.findChild(desktop_panels.QComboBox, "wallpaperFit")
-    position_box = window._settings_dialog.findChild(desktop_panels.QComboBox, "wallpaperPosition")
-    assert not position_box.isEnabled()
-    fit_box.setCurrentIndex(fit_box.findData("fill"))
-    assert position_box.isEnabled()
-    window._settings_dialog.reject()
+    page.reject()
     QApplication.processEvents()
-    assert not window.background_image_path
-    assert window.background_fit == "fit"
 
-    window._open_settings_now()
-    action(window._settings_dialog, "选择图片").click()
-    window._settings_dialog.accept()
-    QApplication.processEvents()
-    stored = window.background_image_path
-    assert stored and stored != str(picture)
-    assert window.background_image_name == "my-wallpaper.png"
-    assert window._settings.value("background_image") == stored
-    assert window.background_fit == "custom"
-    assert window._settings.value("background_fit") == "custom"
-    assert (window.background_zoom, window.background_focus_x, window.background_focus_y) == (1.6, .3, .7)
-    persisted = QSettings(str(tmp_path / "desktop.ini"), QSettings.Format.IniFormat)
-    assert tuple(float(persisted.value(key)) for key in
-                 ("background_zoom", "background_focus_x", "background_focus_y")) == (1.6, .3, .7)
-    with monkeypatch.context() as restore_patch:
-        restore_patch.setattr(desktop_glass.SilverDesktopApp, "_make_settings",
-                              staticmethod(lambda: persisted))
-        restored = desktop_glass.SilverDesktopApp(tmp_path)
-        assert restored.background_fit == "custom"
-        assert (restored.background_zoom, restored.background_focus_x, restored.background_focus_y) == (1.6, .3, .7)
-        restored.close()
-        restored.deleteLater()
-    window._open_settings_now()
-    fit_box = window._settings_dialog.findChild(desktop_panels.QComboBox, "wallpaperFit")
-    position_box = window._settings_dialog.findChild(desktop_panels.QComboBox, "wallpaperPosition")
-    fit_box.setCurrentIndex(fit_box.findData("fill"))
-    position_box.setCurrentIndex(position_box.findData("top"))
-    window._settings_dialog.accept()
-    QApplication.processEvents()
-    persisted = QSettings(str(tmp_path / "desktop.ini"), QSettings.Format.IniFormat)
-    assert (persisted.value("background_fit"), persisted.value("background_position")) == ("fill", "top")
-    assert QSettings(str(tmp_path / "desktop.ini"), QSettings.Format.IniFormat).value("background_image") == stored
-    picture.unlink()
-    assert not window._read_background(stored).isNull()
-    assert not window._background_pixmap.isNull()
 
-    QApplication.processEvents()
-    sample = (window.width()-90, window.height()//2)
-    blue_pixel = window.grab().toImage().pixelColor(*sample)
-    warm = tmp_path / "warm.png"
-    image.fill("#cf4936")
-    assert image.save(str(warm))
-    assert window._apply_background_selection(str(warm))
-    QApplication.processEvents()
-    warm_pixel = window.grab().toImage().pixelColor(*sample)
-    assert warm_pixel.red() > blue_pixel.red() + 30
-    assert blue_pixel.blue() > warm_pixel.blue() + 30
-
-    window._open_settings_now()
-    action(window._settings_dialog, "恢复透明").click()
-    window._settings_dialog.accept()
-    QApplication.processEvents()
-    assert window._background_pixmap.isNull()
-    assert not window._settings.value("background_image")
+# 背景图的「选择 → 校验 → 落盘 → 重启恢复」由 tests/test_desktop_wallpaper.py 与
+# tests/test_background_state.py 覆盖；设置页改即改即存后，这里那套
+# 「accept 才保存、reject 回滚」的前提已不存在，故不再保留重复用例。
 
 
 def test_closing_the_settings_window_keeps_the_old_preferences(window, monkeypatch):
@@ -574,25 +455,19 @@ def test_open_settings_is_available_while_busy(window):
         window.busy = False
 
 
-@pytest.mark.skip(reason="设置页信息架构已重排（分类与控件数量都变了），本用例按旧结构数控件；需按新 IA 重写")
 def test_settings_dialog_is_populated_and_fits_on_screen(window):
-    from PySide6.QtWidgets import QCheckBox, QLabel
+    from PySide6.QtWidgets import QLabel
 
     window._open_settings_now()
     dialog = window._settings_dialog
     assert dialog is not None
     labels = [item.text() for item in dialog.findChildren(QLabel)]
-    assert len(dialog.findChildren(QCheckBox)) >= 9     # 7 tools + 显示用量 + 显示耗时
-    combos = dialog.findChildren(desktop_panels.QComboBox)
-    # 模型 / 工具权限 / 界面主题 / 背景适配 / 背景位置 / 对话字体
-    assert len(combos) == 6
-    assert any(combo.objectName() == "settingsTheme" for combo in combos)
-    assert len(dialog.findChildren(desktop_panels.QSpinBox)) == 1
-    assert any("设置" in text for text in labels)
-    assert any("模型" in text for text in labels)
+    assert sum(1 for text in labels if text.strip()) >= 10
     assert dialog._acrylic is False                     # opaque glass: never composites blank
-    assert not dialog.isWindow()
-    assert dialog.size() == window.main_stack.size()
+    # 面板是居中的固定宽度列，不铺满整个内容区；它必须落在可用屏幕内。
+    available = window.screen().availableGeometry()
+    assert dialog.width() <= available.width()
+    assert dialog.height() <= available.height()
     dialog.reject()
     QApplication.processEvents()
     assert window._settings_dialog is None
@@ -621,22 +496,10 @@ def test_settings_window_fits_over_the_chat_at_different_sizes(window, size):
     QApplication.processEvents()
 
 
-@pytest.mark.skip(reason="settingsShell 容器已随设置页改版移除，铺满行为由 SettingsPage 直接承担；断言对象不存在")
-def test_settings_shell_fills_the_available_area(window):
-    """设置面板铺满整个右侧内容区，四周不留空档。"""
-    from PySide6.QtWidgets import QFrame
-
-    window.resize(1024, 720)
-    window._open_settings_now()
-    QApplication.processEvents()
-    dialog = window._settings_dialog
-    shell = dialog.findChild(QFrame, "settingsShell")
-    assert shell is not None
-    # 内容区宽度没超过面板上限时，面板应当贴着侧栏 / 窗口边缘铺满。
-    assert shell.width() == dialog.width()
-    assert shell.height() == dialog.height()
-    dialog.reject()
-    QApplication.processEvents()
+# 「设置页铺满右侧内容区」是旧契约：现在设置面板是居中的固定宽度列
+# （见 docs/theme-settings.md 的 640 逻辑像素内容列）。铺满相关的断言已随
+# settingsShell 容器一起删除，改为在 test_settings_dialog_is_populated_and_fits_on_screen
+# 里校验「落在可用屏幕内」。
 
 
 def test_settings_page_keeps_the_navigation_sidebar_visible(window):
@@ -670,36 +533,32 @@ def test_settings_dialog_is_roomy_on_a_normal_screen(window):
     QApplication.processEvents()
 
 
-@pytest.mark.skip(reason="分类已改为「工作方式 / Agent / 外观与排版 / 快捷键与偏好…」，且不再有保存动作；需按新 IA 重写")
-def test_settings_categories_keep_existing_controls_and_save_behavior(window):
-    from PySide6.QtWidgets import QCheckBox, QComboBox, QListWidget, QSpinBox, QStackedWidget
+def test_settings_categories_match_the_definition_and_save_immediately(window):
+    from PySide6.QtWidgets import QListWidget, QStackedWidget
+
+    from codepulse.desktop_preferences_ui import CATEGORY_DEFS
+
     window._open_settings_now()
     page = window._settings_dialog
     navigation = page.findChild(QListWidget, "settingsCategories")
     contents = page.findChild(QStackedWidget, "settingsContents")
-    assert [navigation.item(i).text() for i in range(navigation.count())] == ["常规", "模型", "外观", "工具"]
-    page.findChild(QComboBox, "settingsProvider").setCurrentIndex(1)
-    permission = page.findChild(QComboBox, "settingsPermission")
-    permission.setCurrentIndex(permission.findData("acceptEdits"))
-    page.findChild(QSpinBox, "settingsMaxIterations").setValue(9)
-    page.findChild(QCheckBox, "settingsUsage").setChecked(False)
-    navigation.setCurrentRow(2)
-    assert contents.currentIndex() == 2
-    assert page.findChild(QComboBox, "wallpaperFit").isVisible()
-    navigation.setCurrentRow(3)
-    assert contents.currentIndex() == 3
-    for name in desktop_panels.BUILTIN_TOOLS:
-        page.findChild(QCheckBox, f"settingsTool_{name}").setChecked(name in {"read", "run"})
-    navigation.setCurrentRow(0)
-    assert page.findChild(QSpinBox, "settingsMaxIterations").value() == 9
-    page.accept()
+    expected = [title for _name, title, _symbol in CATEGORY_DEFS]
+    assert [navigation.item(i).text() for i in range(navigation.count())] == expected
+    # 导航顺序就是内容栈顺序：改分类表时这条会一起红。
+    for row in range(len(expected)):
+        navigation.setCurrentRow(row)
+        assert contents.currentIndex() == row
+    # 没有「保存」按钮：改完立刻生效。
+    from PySide6.QtWidgets import QCheckBox
+
+    box = page.findChild(QCheckBox, "settingsUsage")
+    assert box is not None
+    before = window.preferences.show_usage
+    box.setChecked(not before)
     QApplication.processEvents()
-    assert window.provider_index == 1
-    assert window.permission_mode == "acceptEdits"
-    assert window.max_iterations == 9
-    assert not window.show_usage
-    assert window.enabled_tools == {"read", "run"}
-    assert window.main_stack.currentWidget() is window.chat_panel
+    assert window.preferences.show_usage is (not before)
+    page.reject()
+    QApplication.processEvents()
 
 
 def test_closing_settings_restores_chat(window):

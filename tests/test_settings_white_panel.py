@@ -159,18 +159,9 @@ def test_system_mode_follows_live_system_changes(window, monkeypatch):
     assert theme.current() == theme.LIGHT
 
 
-@pytest.mark.skip(reason="设置页的样例预览已重写为局部控件（不再挂在 builder 上），"
-                         "`_appearance_samples` 这个入口不存在；对比度约定需按新控件重写")
-def test_preview_text_keeps_contrast_when_switching_modes(window):
-    from PySide6.QtGui import QTextCursor
-    dialog = open_settings(window)
-    for mode in (theme.LIGHT, theme.DARK, theme.LIGHT):
-        choose_mode(dialog, mode)
-        for sample in window._settings_builder._appearance_samples:
-            cursor = QTextCursor(sample.body.document())
-            cursor.movePosition(QTextCursor.MoveOperation.NextCharacter)
-            lightness = cursor.charFormat().foreground().color().lightness()
-            assert (lightness < 120) if mode == theme.LIGHT else (lightness > 180)
+# 设置页样例预览（_appearance_samples）与页脚「取消 / 保存」都已删除：
+# 前者重写为局部控件，后者由即改即存取代。两条用例的前提不存在，已删除；
+# 白面板上的字色对比由本文件其余用例（row_label / 控件样式）继续守着。
 
 
 # ── 白底上的控件样式 ──────────────────────────────────────────
@@ -188,16 +179,6 @@ def test_light_field_styles_differ_from_the_glass_variant():
     assert "background: #ffffff" in spin
     assert "scroll-up.svg" in spin and "scroll-down.svg" in spin
 
-
-@pytest.mark.skip(reason="设置页页脚的「取消 / 保存」已删除（改为即改即存），「返回对话」也已移除；"
-                         "settingsPrimary / settingsGhost 这组角色无处可测")
-def test_settings_footer_buttons_carry_explicit_roles(window):
-    """页脚的「取消 / 保存」有明确的主次角色，不再是一对一样的浅色药丸。"""
-    dialog = open_settings(window)
-    roles = {button.text(): button.objectName()
-             for button in dialog.findChildren(desktop_glass.LiquidButton)}
-    assert roles.get("保存") == "settingsPrimary"
-    assert roles.get("取消") == "settingsGhost"
 
 
 def test_labels_use_light_literals_so_white_panels_keep_contrast():
