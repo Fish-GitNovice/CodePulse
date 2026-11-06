@@ -144,17 +144,28 @@ def test_command_that_finished_at_the_deadline_is_not_reported_as_timeout(tmp_pa
     async def exercise():
         loop = asyncio.get_running_loop()
         original = loop.subprocess_exec
+        original_timeout = asyncio.timeout
+        deadline = None
+
+        def capture_timeout(delay):
+            nonlocal deadline
+            deadline = original_timeout(delay)
+            return deadline
 
         async def late_return(factory, executable, *args, **kwargs):
             transport, protocol = await original(factory, executable, *args, **kwargs)
             # 进程已经退出（退出码已交给 protocol），transport 还在交还的路上。
             await asyncio.wait_for(asyncio.shield(protocol.exited), 5)
+            # Start the boundary race only after exit, independently of OS
+            # process startup time on a loaded CI worker.
+            deadline.reschedule(loop.time() + .05)
             await asyncio.sleep(1)
             return transport, protocol
 
         monkeypatch.setattr(loop, 'subprocess_exec', late_return)
+        monkeypatch.setattr(asyncio, 'timeout', capture_timeout)
         argv = ['cmd.exe', '/c', 'echo ok'] if os.name == 'nt' else ['sh', '-c', 'echo ok']
-        result = await run_process(argv=argv, cwd=str(tmp_path), timeout=0.5, output_limit=1024)
+        result = await run_process(argv=argv, cwd=str(tmp_path), timeout=10, output_limit=1024)
         assert result.exit_code == 0, result
         assert result.timed_out is False, result
         assert b'ok' in result.stdout

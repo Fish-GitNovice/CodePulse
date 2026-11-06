@@ -144,7 +144,9 @@ def test_real_single_service_shutdown_leaves_host_running(tmp_path):
                              creationflags=subprocess.CREATE_NO_WINDOW)
     try:
         result = asyncio.run(new_default_registry(tmp_path).execute('run', {
-            'command': f'taskkill /PID {child.pid} /T /F', 'timeout': 5,
+            # This checks process ownership, not taskkill startup latency on a
+            # Windows worker running the full suite under coverage.
+            'command': f'taskkill /PID {child.pid} /T /F', 'timeout': 20,
         }))
         assert not result.is_error, result.content
         assert json.loads(result.content)['exit_code'] == 0

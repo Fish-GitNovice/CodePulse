@@ -10,6 +10,7 @@ import pytest
 from codepulse.llm.tools import preview_tool_arguments
 from codepulse.tool import BaseTool, Registry, Result, new_default_registry
 from codepulse.tool.search import matches
+from codepulse.git_specs import GIT_TOOL_NAMES
 
 
 def run(registry, name, args, timeout=30):
@@ -18,7 +19,7 @@ def run(registry, name, args, timeout=30):
 
 def test_registry_definitions_and_enable_disable(tmp_path):
     registry = new_default_registry(tmp_path)
-    assert [d['name'] for d in registry.definitions()] == ['read', 'read_image', 'review_ui', 'read_document_image', 'validate_file', 'write', 'edit', 'deliver', 'start_preview', 'verify_task', 'task_executions', 'continue_task', 'generate_image', 'generate_video', 'run', 'find', 'search', 'ask_user', 'update_plan', 'web_search', 'web_fetch', 'get_weather', 'browser', 'browser_snapshot', 'schedule', 'schedule_list']
+    assert [d['name'] for d in registry.definitions()] == ['read', 'read_image', 'review_ui', 'read_document_image', 'validate_file', 'write', 'edit', 'deliver', 'start_preview', 'verify_task', 'task_executions', 'continue_task', 'generate_image', 'generate_video', 'run', 'terminal_screenshot', *GIT_TOOL_NAMES, 'find', 'search', 'ask_user', 'update_plan', 'web_search', 'web_fetch', 'get_weather', 'browser', 'browser_snapshot', 'schedule', 'schedule_list']
     definitions = registry.definitions()
     definitions[0]['input_schema']['properties'].clear()
     assert registry.definitions()[0]['input_schema']['properties']
@@ -337,7 +338,8 @@ def test_bash_timeout_argument_parsing(tmp_path):
     for bad in ('abc', '0', '-3'):
         assert run(registry, 'run', {'command': 'echo hi', 'timeout': bad}).code == 'invalid_arguments'
     # 模型把数值写成 JSON number 也要能用，不能白扔一轮往返
-    result = run(registry, 'run', {'command': python_command('print("ok")'), 'timeout': 5})
+    # Verify a numeric argument without also imposing a short OS startup budget.
+    result = run(registry, 'run', {'command': python_command('print("ok")'), 'timeout': 20})
     assert not result.is_error and 'ok' in json.loads(result.content)['stdout']
 
 

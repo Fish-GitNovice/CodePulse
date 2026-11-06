@@ -216,7 +216,7 @@ def test_fixed_endpoint_cache_expires_and_identifies_client(monkeypatch):
         async def get(self, url, params):
             calls.append((url, params))
             return httpx.Response(200, json={'value': len(calls)}, request=httpx.Request('GET', url))
-    monkeypatch.setattr(weather.httpx, 'AsyncClient', Client)
+    monkeypatch.setattr(httpx, 'AsyncClient', Client)
     async def exercise():
         first = await weather._get_json(weather.MET_API, {'lat': 22, 'lon': 110})
         assert await weather._get_json(weather.MET_API, {'lat': 22, 'lon': 110}) == first
@@ -238,6 +238,6 @@ def test_transport_failure_retries_proxy_without_caching_error(monkeypatch):
             if not self.proxy:
                 raise httpx.ConnectError('fixture')
             return httpx.Response(200, json={'ok': True}, request=httpx.Request('GET', url))
-    monkeypatch.setattr(weather.httpx, 'AsyncClient', Client)
+    monkeypatch.setattr(httpx, 'AsyncClient', Client)
     assert asyncio.run(weather._get_json(weather.MET_API, {})) == {'ok': True}
     assert calls == [False, True]

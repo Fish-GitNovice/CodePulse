@@ -55,6 +55,9 @@ def _isolate_codepulse_home(monkeypatch, tmp_path_factory):
     """
     root = tmp_path_factory.mktemp("codepulse-home")
     monkeypatch.setenv("CODEPULSE_HOME", str(root))
+    # Automation has an independent home and may resume on window creation.
+    # Never attach test windows to the developer's scheduler or task database.
+    monkeypatch.setenv("CODEPULSE_AUTOMATION_HOME", str(root / "automation"))
     # Trust stores are resolved at import time.  Point the module constants at
     # the isolated tree as well, so a test that omits ``trust_path`` cannot
     # read or write the developer's real files.
