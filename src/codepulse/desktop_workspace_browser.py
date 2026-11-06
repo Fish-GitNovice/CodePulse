@@ -21,7 +21,7 @@ _prewarmed = None
 
 
 def prewarm_web_engine():
-    """主窗口可见之前把 Chromium 拉起来（桌面端 main() 在启动画面期间调用）。
+    """预建 Chromium 视图；动画启动在交棒后调用，极简启动卡期间同步调用。
 
     建一个隐藏视图加载 about:blank 即可触发子进程创建；信号连接留给
     `_ensure_view` 收养时再做，预热阶段不依赖任何工作区状态。组件未安装时

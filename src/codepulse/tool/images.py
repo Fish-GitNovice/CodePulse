@@ -7,8 +7,6 @@ import base64
 from io import BytesIO
 from typing import Any
 
-from PIL import Image, ImageFile
-
 from ..llm import ImageBlock
 from .base import BaseTool, Result, schema
 
@@ -39,6 +37,7 @@ class ReadImage(BaseTool):
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         def read() -> Result:
+            from PIL import Image, ImageFile
             path = self.path(args["path"])
             with path.open("rb") as handle:
                 data = handle.read(MAX_IMAGE_BYTES + 1)
@@ -80,6 +79,7 @@ class ReadImage(BaseTool):
     @staticmethod
     def _decode(data: bytes) -> None:
         """Decode to verify the pixels are readable; raises on unusable data."""
+        from PIL import Image
         with Image.open(BytesIO(data), formats=['PNG', 'JPEG', 'WEBP', 'GIF']) as image:
             if image.width * image.height > MAX_IMAGE_PIXELS:
                 raise Image.DecompressionBombError("over custom pixel budget")

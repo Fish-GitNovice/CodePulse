@@ -15,6 +15,8 @@ from .desktop_wallpaper_reveal import (LOOP_END_MS, LOOP_RESTART_MS, LOOP_START_
                                        REVEAL_POSTER, REVEAL_START_MS, REVEAL_VIDEO,
                                        paint_wallpaper_shade)
 # 空闲时跟随源帧；交互时降低发布频率，把 GUI 绘制时间留给滚动和输入。
+# 24fps 源上的 90ms 门槛实际每三帧才发布一帧（约 8fps）。
+# 保留 50ms 交互预算，通常每隔一帧发布；悬停和静置保持源帧率。
 MOTION_INTERVAL_BUSY_MS = 50
 # 最近一次用户输入落在这个窗口内，就认为交互仍在进行。
 INPUT_ACTIVE_MS = 400
@@ -266,7 +268,7 @@ class WallpaperMotion(QObject):
         if 0 <= frame.startTime() < LOOP_START_MS * 1000:
             return
         # 滚轮手势期间整段冻结发布，保住 Qt 的滚动位块传输；打字/点击仍有
-        # 20fps 的底限，壁纸不至于在打字时也完全停住。
+        # 交互降帧，壁纸不至于在打字时也完全停住。
         if self._scrolling():
             return
         # The source is already 24 fps. Windows delivers adjacent frames in
@@ -293,7 +295,11 @@ class WallpaperMotion(QObject):
         wheel = getattr(view, '_wheel_scroll', None)
         return view.verticalScrollBar().isSliderDown() or wheel is not None and wheel.timer.isActive()
 
-    def note_input(self, kind):
+    def note_input(self, kind, *, buttons=Qt.MouseButton.NoButton):
+        # Hovering is cheap input, not a reason to reduce video cadence. Both
+        # the app filter and the window filter forward mouse moves here.
+        if kind == QEvent.Type.MouseMove and buttons == Qt.MouseButton.NoButton:
+            return
         if kind == QEvent.Type.Wheel:
             self._wheel_clock.start()
         if kind in _INPUT_EVENTS:
@@ -398,7 +404,8 @@ class WallpaperMotion(QObject):
             self._thread.quit()
             self._thread.wait(2000)
         elif kind in _INPUT_EVENTS:
-            self.note_input(kind)
+            self.note_input(kind, buttons=event.buttons() if kind == QEvent.Type.MouseMove
+                            else Qt.MouseButton.NoButton)
         elif kind in (QEvent.Type.Show, QEvent.Type.Hide, QEvent.Type.WindowStateChange):
             # Evaluate after Qt has applied the new visibility/window state.
             QTimer.singleShot(0, self, self._sync_playback)

@@ -24,6 +24,11 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import httpx
+
 import json
 import hashlib
 import math
@@ -37,8 +42,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit, urlunsplit
-
-import httpx
 
 from .session import (
     AuthAccount, AuthSession, AuthTokens, BrowserOpenError, SignCanceled, SignError,
@@ -289,6 +292,7 @@ def is_loopback(host: str) -> bool:
 
 
 def build_client(config: AuthConfig) -> httpx.Client:
+    import httpx
     return httpx.Client(timeout=HTTP_TIMEOUT, follow_redirects=True,
                         trust_env=not is_loopback(config.host))
 
@@ -350,6 +354,7 @@ class ExternalLinkAuthProvider:
     def _call(self, method: str, path: str, *, params: dict | None = None,
               json_body: dict | None = None, headers: dict | None = None) -> tuple[int, str, dict]:
         """发一次请求，返回 ``(code, msg, data)``。HTTP 层错误统一翻译成异常。"""
+        import httpx
         self.config.validate()
         try:
             response = self.client.request(method, self.config.url(path), params=params,

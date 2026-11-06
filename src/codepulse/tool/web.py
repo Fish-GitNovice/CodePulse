@@ -1,6 +1,12 @@
 """真实网页搜索与有界正文读取；复用 Agent 的取消、权限和结果协议。"""
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import httpx
+    from ..public_http import AsyncPinnedTransport
+
 import asyncio
 import base64
 from datetime import datetime, timezone
@@ -11,10 +17,6 @@ import os
 import re
 from urllib.parse import parse_qs, urljoin, urlsplit
 
-import httpx
-
-from ..public_http import (AsyncPinnedTransport, PublicAddressError, http_url,
-                           is_public_address, public_target_async)
 from .base import BaseTool, Result, schema
 from .search_quality import (excerpt_around, focus_from_query, focus_mention, is_date_focus,
                              rewrite_queries, select_relevant)
@@ -29,11 +31,17 @@ ATTEMPT_LIMIT = 4
 USER_AGENT = "CodePulse/0.1 (desktop research assistant)"
 
 
+def is_public_address(value: str) -> bool:
+    from ..public_http import is_public_address as check
+    return check(value)
+
+
 class WebError(ValueError):
     pass
 
 
 def _http_url(value: str) -> str:
+    from ..public_http import PublicAddressError, http_url
     try:
         return http_url(value)
     except PublicAddressError:
@@ -181,6 +189,7 @@ async def _bounded_body(response: httpx.Response) -> bytes:
 
 async def _provider_request_once(method: str, url: str, *, trust_env=False, **kwargs) -> bytes:
     # URLs are fixed application-owned endpoints. Only the query/body is model supplied.
+    import httpx
     allowed_hosts = {
         'www.bing.com': {'www.bing.com', 'cn.bing.com', 'bing.com'},
         'www.so.com': {'www.so.com', 'so.com'},
@@ -213,6 +222,7 @@ async def _provider_request_once(method: str, url: str, *, trust_env=False, **kw
 
 
 async def _provider_request(method: str, url: str, **kwargs) -> bytes:
+    import httpx
     last_error = None
     for trust_env in (False, True):
         try:
@@ -352,6 +362,7 @@ class WebSearch(BaseTool):
                         intent="可选：person用于人物/主播介绍；general用于其他查询，默认general。人气线索不等于已确认的人气排名")
 
     async def _execute(self, args):
+        import httpx
         query = args["query"].strip()
         if not query or len(query) > 1000:
             return Result("搜索关键词不能为空且不能超过1000字", True, "invalid_arguments")
@@ -525,16 +536,20 @@ class WebSearch(BaseTool):
 
 
 async def _public_target(url: str) -> tuple[str, str]:
+    from ..public_http import PublicAddressError, public_target_async
     try:
         return await public_target_async(url)
     except PublicAddressError as exc:
         raise WebError(f"网页读取{exc}") from exc
 
 
-_PinnedTransport = AsyncPinnedTransport
+def _PinnedTransport(host: str, address: str) -> AsyncPinnedTransport:
+    from ..public_http import AsyncPinnedTransport
+    return AsyncPinnedTransport(host, address)
 
 
 async def fetch_public_page(url: str) -> tuple[str, str, str]:
+    import httpx
     url = _http_url(url)
     for _ in range(5):
         host, address = await _public_target(url)
@@ -616,6 +631,7 @@ class WebFetch(BaseTool):
     parameters = schema(["url"], url="要读取的公开网页完整链接")
 
     async def _execute(self, args):
+        import httpx
         try:
             url, text, kind = await fetch_public_page(args["url"])
             title, text = _page_text(text, kind)

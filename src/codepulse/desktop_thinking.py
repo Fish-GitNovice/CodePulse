@@ -27,7 +27,8 @@ class ThinkingLabel(QLabel):
         self._started = time.monotonic()
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._timer.setInterval(16)
+        # The sweep uses monotonic time, so fewer wakeups preserve its speed.
+        self._timer.setInterval(33)
         self._timer.timeout.connect(self._tick)
 
     def sizeHint(self):

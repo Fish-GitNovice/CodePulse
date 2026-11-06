@@ -65,7 +65,6 @@ def main() -> None:
 
     accounts = AccountStore()
     app.aboutToQuit.connect(accounts.close)
-    startup_account(accounts)
     # Start the independent renderer before importing the full UI. Importing
     # desktop_glass and warming Chromium can block this event loop for seconds.
     from .desktop_boot_animation import create_boot_splash
@@ -83,6 +82,7 @@ def main() -> None:
         app.processEvents()
     elif candidate is not None:
         candidate.deleteLater()
+    startup_account(accounts)
     # 目录定下来之后再读主题：启动画面和客户端要用同一档位。
     _apply_theme(app, theme)
 

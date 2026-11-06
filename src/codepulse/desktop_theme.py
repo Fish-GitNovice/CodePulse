@@ -328,7 +328,17 @@ def token(name: str, fallback: str = "") -> str:
     return tokens().get(name, fallback)
 
 
+# Store parsed values, but hand callers copies because QColor is mutable.
+_token_colors: dict[tuple[bool, bool, str, str], QColor] = {}
+_paint_colors: dict[tuple[bool, bool, str], QColor] = {}
+_surface_colors: dict[tuple[bool, bool, bool, bool], QColor] = {}
+
+
 def token_color(name: str, fallback: str = "#000000") -> QColor:
+    key = (_animation_theme, _dark, name, fallback)
+    cached = _token_colors.get(key)
+    if cached is not None:
+        return QColor(cached)
     result = QColor(token(name, fallback))
     if _animation_theme:
         # Header tint is drawn OVER the table body; a low alpha avoids two
@@ -336,14 +346,19 @@ def token_color(name: str, fallback: str = "#000000") -> QColor:
         alpha = {'user_bg': 100, 'table_bg': 100, 'table_header': 55, 'code_bg': 100}.get(name)
         if alpha is not None:
             result.setAlpha(alpha)
-    return result
+    _token_colors[key] = result
+    return QColor(result)
 
 
 def animation_surface_color(*, hover=False, pressed=False) -> QColor:
     """The approved table tint, shared by cards, popups and the workbench."""
-    result = QColor(token('table_bg'))
-    result.setAlpha(140 if pressed else 120 if hover else 100)
-    return result
+    key = (_animation_theme, _dark, bool(hover), bool(pressed))
+    cached = _surface_colors.get(key)
+    if cached is None:
+        cached = QColor(token('table_bg'))
+        cached.setAlpha(140 if pressed else 120 if hover else 100)
+        _surface_colors[key] = cached
+    return QColor(cached)
 
 
 def paint_animation_backdrop(widget, painter, rect, radius=14, *, path=None) -> bool:
@@ -531,8 +546,13 @@ def paint_color(value) -> QColor:
         return value
     if not isinstance(value, str):
         return value
-    literal = QColor(value)
-    return literal if literal.isValid() else token_color(value)
+    key = (_animation_theme, _dark, value)
+    cached = _paint_colors.get(key)
+    if cached is None:
+        literal = QColor(value)
+        cached = literal if literal.isValid() else token_color(value)
+        _paint_colors[key] = cached
+    return QColor(cached)
 
 
 def paint_outline(painter: QPainter, rect, radius: float, border="border",
