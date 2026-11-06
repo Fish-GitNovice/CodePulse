@@ -339,12 +339,9 @@ class WallpaperMotion(QObject):
             # with a fresh frame as soon as interaction finishes.
             return
         window = self.window
-        ratio = window.devicePixelRatioF()
-        if (ratio != params["ratio"]
-                or max(1, round(window.width() * ratio)) != params["width"]
-                or max(1, round(window.height() * ratio)) != params["height"]):
-            # 加工期间窗口几何变了：丢弃陈旧构图，下一帧按新几何重新派发。
-            return
+        # Size changes must not starve publication: a continuous native resize
+        # can outrun every worker job. Paint the latest completed snapshot to
+        # the current bounds; the next job picks up the latest geometry/DPR.
         pixmap = QPixmap.fromImage(full)
         pixmap.setDevicePixelRatio(params["ratio"])
         soft_pixmap = pixmap if params["effects"] else QPixmap.fromImage(soft)
@@ -352,6 +349,7 @@ class WallpaperMotion(QObject):
         window._background_pixmap = pixmap
         window._background_scaled = pixmap
         window._glass_background_scaled = soft_pixmap
+        window._background_motion_key = pixmap.cacheKey()
         # 键与 `_paint_background_image` 的懒构图键一致：首次绘制直接命中缓存，
         # GUI 线程不再构图。
         window._background_cache_key = (

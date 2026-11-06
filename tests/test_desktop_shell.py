@@ -11,6 +11,12 @@ def origin(widget, window):
     return widget.mapTo(window, QPoint())
 
 
+def test_synchronous_layout_consumes_pending_resize_request(window):
+    window._compose_relayout.start()
+    window._layout_stage()
+    assert not window._compose_relayout.isActive()
+
+
 def test_titlebar_menu_background_drags_without_intercepting_controls(window, monkeypatch):
     from unittest.mock import Mock
 
