@@ -9,6 +9,7 @@ from pathlib import Path
 import hashlib
 import json
 import re
+from typing import Any
 
 from ..llm import Message, ToolResultBlock, ToolUseBlock
 from .const import MESSAGE_RESULT_CHARS, PREVIEW_HEAD_CHARS, PREVIEW_TAIL_CHARS, PREVIEW_LINE_LIMIT, SINGLE_RESULT_CHARS
@@ -28,7 +29,7 @@ WRITE_ELIDE_MIN_CHARS = 1_200
 WRITE_ELIDE_KEEP_RECENT = 2
 
 
-def _archive_target(call, root: Path) -> Path | None:
+def _archive_target(call: ToolUseBlock | None, root: Path, project: Path) -> Path | None:
     """这段结果读的是不是会话自己的归档文件。"""
     if call is None or call.name not in ARCHIVE_READ_TOOLS:
         return None
@@ -38,7 +39,7 @@ def _archive_target(call, root: Path) -> Path | None:
     try:
         candidate = Path(raw).expanduser()
         if not candidate.is_absolute():
-            candidate = Path(root) / candidate
+            candidate = project / candidate
         candidate = candidate.resolve()
         candidate.relative_to(Path(root).resolve())
     except (OSError, ValueError):
@@ -211,11 +212,11 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime) -> tuple[
                 if size <= SINGLE_RESULT_CHARS and total <= MESSAGE_RESULT_CHARS:
                     ledger.seen_ids.add(block.tool_use_id)
                     continue
-                archive = _archive_target(by_id.get(block.tool_use_id), archive_root) if archive_root else None
+                archive = _archive_target(by_id.get(block.tool_use_id), archive_root, runtime.root) if archive_root else None
                 if archive is not None and size > ARCHIVE_REREAD_CHARS:
                     # 回读归档：内联截断，不再落新归档（否则每轮都会产生新文件和新预览）。
                     archive_reads[str(archive)] += 1
-                    replacement = _archive_excerpt(block.content, archive, archive_reads[str(archive)])
+                    replacement: str | None = _archive_excerpt(block.content, archive, archive_reads[str(archive)])
                 else:
                     replacement = _spill(block.content, block.tool_use_id, runtime)
                 if replacement is None:
@@ -231,7 +232,7 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime) -> tuple[
     return result, spilled
 
 
-def _write_placeholder(call, size: int) -> str:
+def _write_placeholder(call: ToolUseBlock, size: int) -> str:
     path = call.input.get('path') or call.input.get('file_path') or ''
     return (f'[已写入 {size:,} 字符到 {path or "目标文件"}；正文已落盘，'
             '这里不再重发。需要核对原文时用 read/offset 读取该文件。]')
@@ -252,8 +253,8 @@ def _elide_write_payloads(messages: list[Message]) -> list[Message]:
         for call_index, call in enumerate(message.tool_uses):
             if call.name != 'write':
                 continue
-            result = results.get(call.tool_use_id)
-            if result is None or result.is_error:
+            tool_result = results.get(call.tool_use_id)
+            if tool_result is None or tool_result.is_error:
                 continue
             content = call.input.get('content')
             if not isinstance(content, str) or len(content) <= WRITE_ELIDE_MIN_CHARS:
@@ -280,12 +281,12 @@ def _elide_write_payloads(messages: list[Message]) -> list[Message]:
     return result
 
 
-def _with_elided_input(call, placeholder: str) -> ToolUseBlock:
+def _with_elided_input(call: ToolUseBlock, placeholder: str) -> ToolUseBlock:
     # raw_arguments 优先于 input 被序列化；不清空它，占位符根本不会生效。
     return replace(call, input={**call.input, 'content': placeholder}, raw_arguments=None)
 
 
-def _with_elided_item(item, calls, replacements: dict[int, str]) -> dict:
+def _with_elided_item(item: dict[str, Any], calls: list[ToolUseBlock], replacements: dict[int, str]) -> dict[str, Any]:
     """OpenAI Responses 协议直接回放 response_items，参数也要同步替换。"""
     if not isinstance(item, dict) or item.get('type') != 'function_call':
         return item

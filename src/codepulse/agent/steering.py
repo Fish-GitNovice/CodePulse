@@ -12,9 +12,11 @@ from dataclasses import dataclass, field
 from threading import Lock
 from time import time
 from typing import Callable
+from collections.abc import Sequence
 from uuid import uuid4
 
 from ..prompt.reminder import system_reminder
+from ..llm import ImageBlock
 
 # 模型侧包装使用的 data-role 标记；与渲染层识别引导消息的常量保持同一来源。
 STEER_REMINDER_ROLE = "message-queue"
@@ -57,7 +59,7 @@ class SteeringEntry:
     text: str
     owner_execution_id: str = ""
     accepted_at: float = field(default_factory=time)
-    images: tuple = ()
+    images: tuple[ImageBlock, ...] = ()
     attachment_context: str = ''
 
 
@@ -70,7 +72,7 @@ class SteeringInbox:
         self._persist = persist
         self._owner = owner
 
-    def submit(self, text: str, *, images=(), attachment_context='') -> SteerResult:
+    def submit(self, text: str, *, images: Sequence[ImageBlock] = (), attachment_context: str = '') -> SteerResult:
         if not isinstance(text, str) or not text.strip() or len(text) > 32000:
             return SteerResult(False, REASON_INVALID)
         with self._lock:
@@ -87,7 +89,7 @@ class SteeringInbox:
                                               images=tuple(images), attachment_context=attachment_context))
             return SteerResult(True, owner_execution_id=owner, steering_id=identity)
 
-    def withdraw(self, identity: str, reject=None) -> bool:
+    def withdraw(self, identity: str, reject: Callable[[str], object] | None = None) -> bool:
         """Withdraw only while still queued; draining and retraction are atomic."""
         with self._lock:
             entry = next((item for item in self._items if item.identity == identity), None)

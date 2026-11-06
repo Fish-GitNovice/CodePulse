@@ -104,7 +104,7 @@ def extract_constraints(text: str, *, limit: int = MAX_CONSTRAINTS) -> list[Cons
     if not text:
         return []
     found: list[Constraint] = []
-    seen: set[tuple] = set()
+    seen: set[tuple[str, int, str, str, str, str]] = set()
 
     def add(item: Constraint) -> None:
         key = (item.kind, item.limit, item.unit, item.literal, item.path, item.scope)
@@ -122,11 +122,11 @@ def extract_constraints(text: str, *, limit: int = MAX_CONSTRAINTS) -> list[Cons
             continue
         snippet = sentence[:160]
         for pattern, scale in ((_LIMIT_CN, 1), (_LIMIT_SYMBOL, 1), (_LIMIT_EN, 1)):
-            match = pattern.search(sentence)
-            if match:
-                count = int(match.group(1)) * scale
+            limit_match = pattern.search(sentence)
+            if limit_match:
+                count = int(limit_match.group(1)) * scale
                 if 0 < count <= 200:
-                    add(Constraint('limit', snippet, limit=count, unit=match.group(2).lower(), scope=_scope(sentence)))
+                    add(Constraint('limit', snippet, limit=count, unit=limit_match.group(2).lower(), scope=_scope(sentence)))
                 break
         for pattern in (_REQUIRE_CN, _REQUIRE_EN):
             require_match = pattern.search(sentence)
