@@ -334,6 +334,34 @@ def test_restored_history_does_not_invent_durations(qapp):
     panel.deleteLater()
 
 
+@pytest.mark.parametrize('elapsed', [-1e12, 1e12])
+def test_spinner_bounds_native_angles_even_when_the_clock_changes(qapp, monkeypatch, elapsed):
+    from codepulse import stream_widgets
+    from PySide6.QtGui import QPainter
+
+    angles = []
+
+    class RecordingPainter(QPainter):
+        def drawArc(self, rect, start, span):
+            angles.append(start)
+            # Keep a regressing implementation from crashing Qt while recording
+            # the actual argument it attempted to pass to the native API.
+            return super().drawArc(rect, start % (360 * 16), span)
+
+    monkeypatch.setattr(stream_widgets, 'QPainter', RecordingPainter)
+    label = stream_widgets.PhaseBar()
+    label.resize(300, 30)
+    label.start('思考中…')
+    label._started = time.monotonic() - elapsed
+    try:
+        label.show()
+        label.grab()
+        assert angles and all(-360 * 16 <= angle <= 360 * 16 for angle in angles)
+    finally:
+        label.close()
+        label.deleteLater()
+
+
 def test_waiting_has_live_elapsed_without_branding_or_invented_reasoning(transcript):
     message = transcript.current
     activity = transcript.activity()

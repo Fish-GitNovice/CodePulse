@@ -51,6 +51,8 @@ class SingleInstance:
         # 默认安全描述符 + 已存在时打开而不新建：返回值即为"是否新创建"。
         kernel32.CreateMutexW.restype = wintypes.HANDLE
         kernel32.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.restype = wintypes.BOOL
         # 必须先清零再立刻取：任何中间的 ctypes 调用都会覆盖 last_error，
         # 隔一行读就会恒定拿到 0（那会让"已有实例"永远判成"没有"）。
         ctypes.set_last_error(0)
@@ -92,8 +94,12 @@ class SingleInstance:
         if self._handle is not None:
             try:
                 import ctypes
+                from ctypes import wintypes
 
-                ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(self._handle)
+                close_handle = ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle
+                close_handle.argtypes = (wintypes.HANDLE,)
+                close_handle.restype = wintypes.BOOL
+                close_handle(self._handle)
             except OSError:
                 pass
             self._handle = None

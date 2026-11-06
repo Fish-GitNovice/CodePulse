@@ -165,7 +165,7 @@ def test_main_guards_on_the_single_instance_before_building_a_window(monkeypatch
     """第二个实例必须在构造窗口之前就退出 —— 否则又是个会覆盖设置的窗口。"""
     from PySide6.QtGui import QFont
 
-    from codepulse import desktop_glass
+    from codepulse import desktop_glass, desktop_launch
 
     calls = []
 
@@ -218,7 +218,7 @@ def test_main_guards_on_the_single_instance_before_building_a_window(monkeypatch
     monkeypatch.setattr(desktop_glass, "load_user_fonts", lambda: None)
     monkeypatch.setattr(desktop_glass.QApplication, "instance", staticmethod(lambda: FakeApp()))
 
-    desktop_glass.main()
+    desktop_launch.main()
 
     assert calls == ["acquire", "activate", "notify"], calls
 

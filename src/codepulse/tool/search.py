@@ -8,6 +8,7 @@ import re
 import subprocess
 import tempfile
 from collections import deque
+from collections.abc import Iterator, Iterable
 from dataclasses import dataclass, field
 from time import monotonic
 from pathlib import Path
@@ -32,13 +33,13 @@ class ScanBudget:
     reasons: set[str] = field(default_factory=set)
     skipped: int = 0
 
-    def available(self):
+    def available(self) -> bool:
         if monotonic() >= self.deadline:
             self.reasons.add('扫描时间预算')
             return False
         return True
 
-    def annotate(self, result):
+    def annotate(self, result: Result) -> Result:
         if self.skipped:
             self.reasons.add(f'{self.skipped} 个无法访问的目录或文件')
         if self.reasons:
@@ -83,7 +84,7 @@ def display_path(file: Path, base: Path | None) -> str:
     return str(file)
 
 
-def iter_files(root: Path, *, budget=None):
+def iter_files(root: Path, *, budget: ScanBudget | None = None) -> Iterator[Path]:
     if root.is_file():
         yield root
         return
@@ -100,7 +101,7 @@ def iter_files(root: Path, *, budget=None):
             yield candidate
 
 
-def _iter_files_uncached(root: Path, *, budget=None):
+def _iter_files_uncached(root: Path, *, budget: ScanBudget | None = None) -> Iterator[Path]:
     sandbox = PathSandbox(root)
     if budget is not None and not budget.available():
         return
@@ -150,27 +151,27 @@ def _iter_files_uncached(root: Path, *, budget=None):
                     for entry in entries:
                         if not budget.available():
                             return
-                        candidate = Path(entry.path)
+                        entry_path = Path(entry.path)
                         try:
                             if entry.is_dir(follow_symlinks=False):
-                                if entry.name not in IGNORED_DIRS and sandbox.contains(candidate):
+                                if entry.name not in IGNORED_DIRS and sandbox.contains(entry_path):
                                     if len(pending) + visited < MAX_SCAN_DIRECTORIES:
-                                        pending.append(candidate)
+                                        pending.append(entry_path)
                                     else:
                                         budget.reasons.add('目录数量上限')
-                            elif entry.is_file() and sandbox.contains(candidate):
-                                yield candidate
+                            elif entry.is_file() and sandbox.contains(entry_path):
+                                yield entry_path
                         except OSError:
                             budget.skipped += 1
             except OSError:
                 budget.skipped += 1
         return
-    def fail(error):
+    def fail(error: OSError) -> None:
         raise error
-    for directory, dirs, files in os.walk(root, onerror=fail, followlinks=False):
-        dirs[:] = sorted(name for name in dirs if name not in IGNORED_DIRS and sandbox.contains(Path(directory) / name))
+    for walked_directory, dirs, files in os.walk(root, onerror=fail, followlinks=False):
+        dirs[:] = sorted(name for name in dirs if name not in IGNORED_DIRS and sandbox.contains(Path(walked_directory) / name))
         for name in sorted(files):
-            candidate = Path(directory) / name
+            candidate = Path(walked_directory) / name
             if sandbox.contains(candidate):
                 yield candidate
 
@@ -185,7 +186,7 @@ class Glob(BaseTool):
         root = self.path(args.get("path", "."))
         return await asyncio.to_thread(self._search, root, args["pattern"])
 
-    def _search(self, root, pattern):
+    def _search(self, root: Path, pattern: str) -> Result:
         results = []
         clipped = False
         budget = ScanBudget()
@@ -221,7 +222,7 @@ class Grep(BaseTool):
         budget = ScanBudget()
         if not root.exists():
             return Result(f'搜索目录或文件不存在：{root}。请检查上级目录或换到已知项目/附件目录继续查找。')
-        def collect():
+        def collect() -> list[str]:
             paths = []
             for path in iter_files(root, budget=budget):
                 paths.append(str(path))
@@ -237,7 +238,7 @@ class Grep(BaseTool):
         return budget.annotate(await search_pool().execute(payload, files))
 
 
-def grep_sync(args: dict[str, Any], files=None) -> Result:
+def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Result:
     """仅由有超时保护的独立进程调用。"""
     try:
         try:
@@ -263,7 +264,7 @@ def grep_sync(args: dict[str, Any], files=None) -> Result:
         for count, file in enumerate(candidates, 1):
             relative = file.relative_to(root).as_posix() if root.is_dir() else file.name
             if matches(relative, args.get("glob", "**/*")):
-                def read():
+                def read() -> bytes:
                     with file.open("rb") as handle:
                         return handle.read(MAX_CONTENT + 1)
                 try:

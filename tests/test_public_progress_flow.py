@@ -44,6 +44,7 @@ def test_model_progress_precedes_tools_and_final_answer_stays_independent(window
     deadline = time.monotonic() + 10
     while window.busy and time.monotonic() < deadline:
         QTest.qWait(10)
+        time.sleep(.001)  # Let the Python worker run between native Qt waits.
     assert not window.busy and not window._last_error
     row = window.transcript.current
     row.stream.flush()

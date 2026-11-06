@@ -236,7 +236,10 @@ class PhaseBar(ThinkingLabel):
                 painter.setPen(QPen(track, 2))
                 painter.drawEllipse(ring)
                 painter.setPen(QPen(muted, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-                painter.drawArc(ring, -int((now-self._started)/.8*360*16), 100*16)
+                # Qt takes a signed 32-bit angle. Bound the phase before converting,
+                # including clock resets and windows kept open for many days.
+                phase = ((now - self._started) / .8) % 1.0
+                painter.drawArc(ring, -int(phase * 360 * 16), 100*16)
             painter.setFont(self.font())
             text = self.text()+(' · '+self.elapsed_text() if self.show_elapsed and self.retry is None else '')
             inset = 24 if self._shimmer else 0

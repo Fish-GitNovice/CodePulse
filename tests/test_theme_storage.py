@@ -334,7 +334,8 @@ def test_full_save_without_changed_fields_still_commits_every_field(settings, tm
                        chat_font_size=21, show_elapsed=False)
     settings.writes.clear()
     panels.save_window_preferences(tmp_path, selected, settings=settings)
-    assert settings.writes == ["preferences/" + name for name in PREFERENCE_FIELDS] + [panels.THEME_COMMIT_KEY]
+    assert settings.writes == ["preferences/" + name for name in PREFERENCE_FIELDS] + [
+        panels.THEME_COMMIT_KEY, "preferences/font_family_version"]
     assert panels.load_window_preferences(tmp_path, 1, settings=reopen(settings)) == selected
 
 

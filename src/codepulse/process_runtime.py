@@ -11,6 +11,7 @@ import logging
 import os
 import signal
 import subprocess
+from collections.abc import Callable
 
 from .process_guard import check_process_command
 
@@ -42,7 +43,7 @@ class ProcessResult:
 
 
 class _Capture(asyncio.SubprocessProtocol):
-    def __init__(self, limit: int, stdin: bytes | None):
+    def __init__(self, limit: int, stdin: bytes | None, on_output: Callable[[int, bytes], None] | None = None):
         loop = asyncio.get_running_loop()
         self.exited = loop.create_future()
         self.drained = loop.create_future()
@@ -52,6 +53,7 @@ class _Capture(asyncio.SubprocessProtocol):
         self.pipe_error = False
         self.limit = limit
         self.stdin = stdin
+        self.on_output = on_output
 
     def connection_made(self, transport):
         self.transport = transport
@@ -68,6 +70,8 @@ class _Capture(asyncio.SubprocessProtocol):
         available = max(0, self.limit - len(buffer))
         buffer.extend(data[:available])
         self.truncated[fd] |= len(data) > available
+        if self.on_output is not None and available:
+            self.on_output(fd, data[:available])
 
     def pipe_connection_lost(self, fd, exc):
         if fd in self.buffers:
@@ -152,7 +156,8 @@ async def _stop_spawn(spawn) -> bool:
 async def run_process(*, command: str | None = None, argv: list[str] | None = None,
                       executable: str | None = None, cwd: str | None = None,
                       env: dict[str, str] | None = None, stdin: bytes | None = None,
-                      timeout: float, output_limit: int) -> ProcessResult:
+                      timeout: float, output_limit: int,
+                      on_output: Callable[[int, bytes], None] | None = None) -> ProcessResult:
     """Run one shell or argv invocation; timeout includes process creation.
 
     A completed launcher is never killed just because its descendants hold pipes.
@@ -164,7 +169,7 @@ async def run_process(*, command: str | None = None, argv: list[str] | None = No
     # permission mode. Do it before any OS process is created.
     check_process_command(command if command is not None else ' '.join(argv))
     loop = asyncio.get_running_loop()
-    protocol = _Capture(output_limit, stdin)
+    protocol = _Capture(output_limit, stdin, on_output)
     options = dict(cwd=cwd, env=env, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     options.update({'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt'

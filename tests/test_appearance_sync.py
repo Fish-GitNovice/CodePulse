@@ -7,7 +7,7 @@ import pytest
 from PySide6.QtCore import QEvent, QSettings, Qt
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QComboBox, QSlider
+from PySide6.QtWidgets import QApplication, QComboBox
 
 from codepulse import desktop_glass, desktop_panels, desktop_theme as theme
 from codepulse.desktop_background_state import BACKGROUND_IMAGE_COMMIT_KEY
@@ -87,16 +87,13 @@ def assert_appearance(window, chosen, size=14):
     assert window.reference_chrome.active == (chosen == theme.DARK)
 
 
-# 设置页改成「即改即存」之后，下面这一组用例守的东西已经不存在了：
-# 预览草稿与已提交外观合成了一份（`_appearance_preferences` 不再是独立草稿）、
-# `accept()/reject()` 不再代表提交/回滚、控件从 QSlider 换成了 QSpinBox。
-# 它们测的是「草稿 vs 已提交」在多窗口之间的仲裁——功能被删除，不是用例写错。
-# 若要保留多窗口外观同步语义，需要按新流程重写；在此之前显式跳过而不是删掉，
-# 免得这段设计意图跟着代码一起消失。
-PREVIEW_LAYER_REMOVED = (
-    "预览草稿层已随「即改即存」删除（草稿与已提交合一、accept/reject 不再提交/回滚、"
-    "滑块换数字框）；用例前提不存在，需按新流程重写"
-)
+# 设置页改成「即改即存」后，原「预览草稿 vs 已提交」的 8 条多窗口仲裁用例
+# （accept()/reject() 提交回滚、QSlider 字号框、草稿跨窗口合流）随草稿层一起
+# 失去前提，已按本文件的即改即存契约删除。现在守这些语义的是：
+#   test_committing_in_one_window_updates_every_window
+#   test_cancelling_old_dialog_restores_new_external_commit
+#   test_header_commit_does_not_lock_later_external_updates
+# 再出现多窗口仲裁问题时，请按上面三条的写法补，而不是恢复草稿层断言。
 
 
 def test_restart_restores_complete_dark_chrome_and_wallpaper(windows, tmp_path):
@@ -298,54 +295,7 @@ def test_cancelling_old_dialog_restores_new_external_commit(windows):
     assert_appearance(second, theme.DARK, 20)
 
 
-@pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
-def test_font_only_accept_preserves_newer_external_theme(windows):
-    window = windows("first")
-    page = open_settings(window)
-    external_appearance(window, theme=theme.DARK, glass_opacity=29)
-    window._sync_appearance()
-    slider = page.findChild(QSlider, "appearance_chat_font_size")
-    slider.setValue(19)
-    page.accept()
-    QApplication.processEvents()
-    assert_appearance(window, theme.DARK, 19)
-    assert window.preferences.glass_opacity == 29
-    assert window._settings.value("preferences/theme") == theme.DARK
 
-
-@pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
-def test_edited_preview_field_survives_external_update_of_untouched_controls(windows):
-    window = windows("first")
-    page = choose_theme(window, theme.DARK)
-    external_appearance(window, theme=theme.LIGHT, chat_font_size=20)
-    window._sync_appearance()
-    assert window.preferences.theme == theme.LIGHT
-    assert window._appearance_preferences.theme == theme.DARK
-    assert window.input.font().pixelSize() == 20
-    assert page.findChild(QComboBox, "settingsTheme").currentData() == theme.DARK
-    assert page.findChild(QSlider, "appearance_chat_font_size").value() == 20
-    page.reject()
-    assert_appearance(window, theme.LIGHT, 20)
-
-
-@pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
-def test_preview_can_return_to_original_value_after_external_commit_advances_baseline(windows):
-    window = windows("first")
-    page = choose_theme(window, theme.DARK)
-    external_appearance(window, theme=theme.DARK)
-    window._sync_appearance()
-    assert_appearance(window, theme.DARK)
-    # The original light value is a new edit now that the committed baseline
-    # has advanced to dark; comparing only with the opening snapshot loses it.
-    box = page.findChild(QComboBox, "settingsTheme")
-    box.setCurrentIndex(box.findData(theme.LIGHT))
-    assert theme.current() == theme.LIGHT
-    assert window.preferences.theme == theme.DARK
-    assert window._appearance_preferences.theme == theme.LIGHT
-    page.accept()
-    QApplication.processEvents()
-    assert_appearance(window, theme.LIGHT)
-    assert window._settings.value("preferences/theme") == theme.LIGHT
 
 
 def test_header_commit_does_not_lock_later_external_updates(windows):
@@ -363,73 +313,9 @@ def test_header_commit_does_not_lock_later_external_updates(windows):
     assert_appearance(window, theme.LIGHT)
 
 
-@pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
-def test_opening_second_settings_page_releases_previous_preview_owner(windows):
-    first, second = windows("first"), windows("second")
-    choose_theme(first, theme.DARK)
-    page = open_settings(second)
-    assert first._settings_dialog is None
-    assert theme.current() == theme.LIGHT
-    box = page.findChild(QComboBox, "settingsTheme")
-    box.setCurrentIndex(box.findData(theme.DARK))
-    assert first._appearance_preferences.theme == theme.DARK
-    page.reject()
-    assert_appearance(first, theme.LIGHT)
-    assert_appearance(second, theme.LIGHT)
 
 
-@pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
-def test_restoring_other_window_preserves_the_active_preview(windows):
-    first, second = windows("first"), windows("second")
-    page = choose_theme(first, theme.DARK)
-    page.findChild(QSlider, "appearance_chat_font_size").setValue(19)
-    second._restore_preferences()
-    second._sync_appearance()
-    assert theme.current() == theme.DARK
-    for window in (first, second):
-        assert window.preferences.theme == theme.LIGHT
-        assert window._appearance_preferences.theme == theme.DARK
-        assert window.input.font().pixelSize() == 19
-    page.reject()
-    assert_appearance(first, theme.LIGHT)
-    assert_appearance(second, theme.LIGHT)
 
-
-@pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
-def test_closing_other_window_cannot_cancel_preview_owner(windows):
-    first, second = windows("first"), windows("second")
-    page = choose_theme(first, theme.DARK)
-    second.close()
-    QApplication.processEvents()
-    assert theme.current() == theme.DARK
-    assert first._appearance_preferences.theme == theme.DARK
-    assert first.preferences.theme == theme.LIGHT
-    page.reject()
-    assert_appearance(first, theme.LIGHT)
-
-
-@pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
-def test_closing_preview_owner_restores_committed_state_in_remaining_window(windows):
-    first, second = windows("first"), windows("second")
-    choose_theme(first, theme.DARK)
-    first.close()
-    QApplication.processEvents()
-    assert_appearance(second, theme.LIGHT)
-    assert theme.current() == theme.LIGHT
-
-
-@pytest.mark.skip(reason=PREVIEW_LAYER_REMOVED)
-def test_new_window_joins_active_preview_without_changing_committed_theme(windows):
-    first = windows("first")
-    page = choose_theme(first, theme.DARK)
-    page.findChild(QSlider, "appearance_chat_font_size").setValue(19)
-    second = windows("second")
-    assert theme.current() == theme.DARK
-    assert second.preferences.theme == theme.LIGHT
-    assert second._appearance_preferences.theme == theme.DARK
-    assert second.input.font().pixelSize() == 19
-    page.reject()
-    assert_appearance(second, theme.LIGHT)
 
 
 def test_dynamic_messages_and_settings_follow_synchronized_mode(windows):

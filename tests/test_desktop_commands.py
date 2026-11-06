@@ -365,7 +365,8 @@ def test_turns_reuse_http_connection_without_sharing_generation_state(window, mo
         created.append(provider)
         async def stream(request):
             seen.append((provider._client._client, provider._max_output_tokens, request.output_contract is not None))
-            yield TextDelta('{"suffix":""}' if request.output_contract is not None else 'offline reply')
+            yield TextDelta('{"suffix":""}' if request.output_contract is not None else
+                            'offline reply. If you need more, let me know.')
             yield StreamEnd()
         provider.stream = stream
         return provider

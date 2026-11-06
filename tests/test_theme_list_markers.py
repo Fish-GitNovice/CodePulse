@@ -81,7 +81,10 @@ def test_single_connector_does_not_become_an_isolated_bold_glyph(window, qapp, s
     for mode in (theme.LIGHT, theme.DARK):
         choose(window, qapp, mode)
         document = row.body.document()
-        assert document.find('缺').charFormat().fontWeight() == 400
+        # Flattened headings use Regular for connectors; normal paragraphs use
+        # the reading face's native weight (Medium for the bundled family).
+        normal = 400 if source.startswith('### ') else typography.font_weight()
+        assert document.find('缺').charFormat().fontWeight() == normal
         assert document.find('半滚写入风险').charFormat().fontWeight() >= 600
         assert document.find('@Transactional').charFormat().fontFixedPitch()
 

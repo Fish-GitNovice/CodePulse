@@ -878,10 +878,15 @@ def _store_preferences(settings, preferences: Preferences, *, fields=PREFERENCE_
         previous[THEME_COMMIT_KEY] = (
             settings.contains(THEME_COMMIT_KEY), settings.value(THEME_COMMIT_KEY, None)
         )
+    font_version_key = _preference_key("font_family_version")
+    if "chat_font_family" in fields:
+        previous[font_version_key] = (settings.contains(font_version_key), settings.value(font_version_key, None))
     for name in fields:
         settings.setValue(_preference_key(name), getattr(preferences, name))
     if "theme" in fields:
         settings.setValue(THEME_COMMIT_KEY, preferences.theme)
+    if "chat_font_family" in fields:
+        settings.setValue(font_version_key, 4)
     try:
         _sync_settings(settings)
     except OSError as exc:
@@ -1006,12 +1011,14 @@ def _apply_stored_preferences(preferences: Preferences, settings, provider_count
         # "只迁一次"全靠它。按字段构造映射时必须带上存储里的版本号，否则每次加载
         # 都满足 `version < N` 的条件，把用户明确关掉的工具反复加回来。
         candidate = preferences_from_mapping(
-            {"version": 3, "network_tools_version":
+            {"version": settings.value(_preference_key("font_family_version"), 3), "network_tools_version":
                 settings.value(_preference_key("network_tools_version"), 0),
              "automation_tools_version": settings.value(_preference_key("automation_tools_version"), 0),
              "document_tools_version": settings.value(_preference_key("document_tools_version"), 0),
              "reliability_tools_version": settings.value(_preference_key("reliability_tools_version"), 0),
              "ui_tools_version": settings.value(_preference_key("ui_tools_version"), 0),
+             "terminal_tools_version": settings.value(_preference_key("terminal_tools_version"), 0),
+             "git_tools_version": settings.value(_preference_key("git_tools_version"), 0),
              name: normalised}, provider_count, fallback=base)
         values[name] = getattr(candidate, name)
     from .runtime_policy import AUTO_EXPAND_ARTIFACTS, MAX_AGENT_ITERATIONS

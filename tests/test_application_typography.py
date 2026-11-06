@@ -342,6 +342,7 @@ def test_sidebar_reflows_without_replacing_conversations(window):
     conversation.add_user("测试侧栏会话")
     save_session(str(window.project), "font-test", conversation, title="测试侧栏会话")
     window._refresh_sessions()
+    window._open_session_by_id('font-test')
     listing = window.recent_box
     assert listing.count() > 0
     item = listing.item(0)
