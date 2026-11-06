@@ -24,6 +24,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any, AsyncGenerator, AsyncIterator, Awaitable, Callable
+from collections.abc import Sequence
 
 from ..conversation import Conversation
 from ..compact import ContextCompactionError, ContextManager, SessionRuntime, new_session_runtime
@@ -32,7 +33,7 @@ from ..compact.layer1 import deduplicate_results
 from ..compact.budget import safety_margin
 from ..compact.token import estimate_request, request_overhead, usage_categories
 from ..hook import DispatchResult, Engine as HookEngine, Event as HookEvent, is_blocking
-from ..llm import Message, Provider, Request, StreamEnd, System, TextComplete, TextDelta, ThinkingBlock, ThinkingComplete, ThinkingDelta, ToolCallComplete, ToolCallDelta, ToolCallStart, ToolResultBlock, ToolUseBlock, stream_request
+from ..llm import ImageBlock, Message, Provider, Request, StreamEnd, System, TextComplete, TextDelta, ThinkingBlock, ThinkingComplete, ThinkingDelta, ToolCallComplete, ToolCallDelta, ToolCallStart, ToolResultBlock, ToolUseBlock, stream_request
 from ..llm.errors import LLMError, NetworkError, PromptTooLongError, RateLimitError, UpstreamError
 from ..llm.output import OutputContract, OutputFormatError, infer_output_contract
 from ..llm.tools import TOOL_ARGUMENT_PREVIEW_BYTES, preview_tool_arguments, strict_schema, strip_optional_nulls
@@ -43,6 +44,7 @@ from ..prompt.projection import is_builtin_system_prompt, project_system_prompt,
 from ..tool import Registry, Result
 from ..toolnames import BUILTIN_TOOL_NAMES, canonical_tool_name
 from ..permission import FILE_TOOLS, PermissionEngine, PermissionPrompt
+from ..permission.scope import TaskScope, scope_for_turn
 from ..permission.sandbox import call_grants
 from .context import active_agent
 from .events import Phase, ToolEvent, ToolPhase
@@ -302,6 +304,8 @@ class Agent:
         self._uncertain_browser_opens = set()
         self._browser_was_closed = False
         self.file_history = file_history
+        # 本轮任务范围契约（文档任务才激活）；每轮 _run 开头重设。
+        self.turn_scope: TaskScope | None = None
         # 激活的 Skill（duck 类型：实现 activate/clear/snapshot 即可，见 skills.active）。
         self.active_skills = active_skills
         # allowedTools 非空时工具清单按白名单收窄（fork 模式的渐进式披露）；
@@ -331,7 +335,7 @@ class Agent:
     def is_subagent(self) -> bool:
         return self.origin != "main"
 
-    def steer(self, text: str, *, images=(), attachment_context='') -> SteerResult:
+    def steer(self, text: str, *, images: Sequence[ImageBlock] = (), attachment_context: str = '') -> SteerResult:
         """Accept trusted UI input for the next safe boundary, never tool text.
 
         返回结构化结果：reason='idle' 表示本轮已结束（inbox 已关闭），
@@ -349,7 +353,7 @@ class Agent:
             logging.getLogger(__name__).warning('补充消息撤回失败，保留条目', exc_info=True)
             return False
 
-    def _record_steering(self, text: str, **payload) -> str:
+    def _record_steering(self, text: str, **payload: Any) -> str:
         from uuid import uuid4
         import sqlite3
         if self.execution_journal is None:
@@ -509,6 +513,23 @@ class Agent:
         if not constraints:
             return []
         return audit_spec(constraints, answer, project=self.cwd, artifacts=artifacts)
+
+    def _scope_notice(self) -> str:
+        """回合结束时如实汇报范围外的操作。
+
+        范围契约只把操作降级为「请你确认」，不会静默放行也不会静默撤销，所以这里
+        报的是本次尝试的次数——用户据此决定是否用检查点撤回。没有尝试就不打扰。
+        """
+        scope = self.turn_scope
+        if scope is None or not scope.blocked:
+            return ''
+        items = list(scope.blocked.values())
+        self._trace.write('task_scope', reason=scope.reason,
+                          blocked=items[:20], count=len(items))
+        shown = '；'.join(items[:3])
+        more = f' 等 {len(items)} 项' if len(items) > 3 else ''
+        return (f'本轮有 {len(items)} 次操作超出文档任务范围，已在确认框单独说明：{shown}{more}。'
+                '如果你只要补文档，可以用检查点把这些改动撤回。')
 
     async def _stream_once(self, conv: Conversation, response: _Response, request: Request, *, format_retry: bool = True) -> AsyncIterator[Event]:
         record = self._trace.begin(request, self._trace_iteration)
@@ -1113,6 +1134,10 @@ class Agent:
         self._injected_steering = set()
         self.reply_review_status = 'disabled'
         self.reply_review_elapsed_ms = 0.0
+        # 本轮任务范围：文档任务只允许写出文档，模式（含完全访问）不再等于范围无限。
+        # 每轮按当轮原话重设，上一轮的围栏不会遗留到下一个任务。
+        self.turn_scope = scope_for_turn(self._task_goal, self.cwd)
+        self.permission_engine.set_scope(self.turn_scope)
         if self.permission_engine.mode == "plan":
             mode = PlanMode.PLAN
         unknown_rounds = 0
@@ -1253,6 +1278,10 @@ class Agent:
                         + '\n进度询问后继续原目标；局部修改只调整相关步骤。明确取消或替换目标时按最新要求执行。')
                 if turn_contract is not None:
                     reminder += '\n' + turn_contract.reminder
+                # 范围契约只在首轮下发：它是本轮的边界而不是进度提示，后续轮次由
+                # 权限引擎强制，不必每轮重复占预算。
+                if iteration == 1 and self.turn_scope is not None and self.turn_scope.active:
+                    reminder += '\n' + system_reminder(self.turn_scope.reminder())
                 if iteration > 1:
                     reminder += "\n\n" + system_reminder(
                         "这是同一用户请求的工具续接，不是新的用户消息。根据刚收到的工具结果推进，"
@@ -1675,6 +1704,9 @@ class Agent:
                     delivery = completion_notice(self.completion_report)
                     if delivery:
                         yield Event(notice=delivery, notice_kind='verification')
+                    scoped = self._scope_notice()
+                    if scoped:
+                        yield Event(notice=scoped, notice_kind='task_scope')
                     yield Event(done=True, outcome=outcome, stop_reason=active_response.end.stop_reason if active_response.end else "end_turn")
                     return
                 self._save(conv, active_response)

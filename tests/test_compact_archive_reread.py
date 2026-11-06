@@ -1,4 +1,5 @@
 """归档回读不再二次归档：长链任务里这条循环会把上下文自己喂满。"""
+import pytest
 from codepulse.compact import new_session_runtime
 from codepulse.compact.layer1 import ARCHIVE_REREAD_LIMIT, offload_and_snip
 from codepulse.llm import Message, ToolResultBlock, ToolUseBlock
@@ -9,13 +10,15 @@ def _read_round(tool_id: str, path, content: str) -> list[Message]:
             Message('user', '', tool_results=[ToolResultBlock(tool_id, content)])]
 
 
-def test_reading_own_archive_does_not_create_another_archive(tmp_path):
+@pytest.mark.parametrize('relative', [False, True])
+def test_reading_own_archive_does_not_create_another_archive(tmp_path, relative):
     runtime = new_session_runtime(tmp_path)
     archive = runtime.tool_results_dir / 'orig'
     big = 'row\n' * 20_000
     archive.write_text(big, encoding='utf-8')
 
-    prepared, spilled = offload_and_snip(_read_round('r1', archive, big), runtime)
+    path = archive.relative_to(tmp_path) if relative else archive
+    prepared, spilled = offload_and_snip(_read_round('r1', path, big), runtime)
 
     text = prepared[1].tool_results[0].content
     assert spilled == 1
@@ -45,13 +48,15 @@ def test_repeated_archive_reads_stop_returning_content(tmp_path):
     assert len(bodies[-1]) < 400
 
 
-def test_reading_an_ordinary_large_file_still_spills_to_disk(tmp_path):
+@pytest.mark.parametrize('relative', [False, True])
+def test_reading_an_ordinary_large_file_still_spills_to_disk(tmp_path, relative):
     runtime = new_session_runtime(tmp_path)
     source = tmp_path / 'data.csv'
     big = 'a,b\n' * 40_000
     source.write_text(big, encoding='utf-8')
 
-    prepared, spilled = offload_and_snip(_read_round('r1', source, big), runtime)
+    path = source.relative_to(tmp_path) if relative else source
+    prepared, spilled = offload_and_snip(_read_round('r1', path, big), runtime)
 
     text = prepared[1].tool_results[0].content
     assert spilled == 1
