@@ -1,4 +1,4 @@
-"""四类动作执行器：shell / prompt / http / subagent。
+"""三类动作执行器：shell / prompt / http（subagent 在加载期即被拒绝）。
 
 设计上只有一个约定值得记住：**shell 动作的退出码 2 表达拦截**，stderr（或
 stdout）就是拒绝原因。其余一切失败——非零退出、超时、HTTP 报错、模板渲染
@@ -138,7 +138,9 @@ class Executor:
         if action.type == ACTION_HTTP and action.http is not None:
             return await self._run_http(action.http, rule.timeout, payload, blocking, rule.reject)
         if action.type == ACTION_SUBAGENT and action.subagent is not None:
-            return ExecutionResult(error=f"subagent Hook 尚未实现，未执行审查：{action.subagent.agent_name}")
+            # 加载期已经拒绝这类规则；这里是构造 Rule 直接调用时的兜底，
+            # 保持"明确失败"而不是静默放行。
+            return ExecutionResult(error=f"subagent 动作尚未接入运行时，未执行审查：{action.subagent.agent_name}")
         return ExecutionResult(error=f"unsupported action type {action.type!r}")
 
     async def _run_shell(self, command: str, timeout: float, payload: Payload, blocking: bool, reject: bool) -> ExecutionResult:

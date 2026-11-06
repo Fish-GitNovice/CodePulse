@@ -8,8 +8,9 @@
 上下文与通知级（PreCompact / PostCompact / Notification）。其中 PreToolUse 与
 UserPromptSubmit 是拦截类事件，能阻止工具执行或阻止消息进入对话历史。
 
-动作有四种：shell（跑命令，`exit 2` 表达拦截）、prompt（注入提醒，不进对话
-历史）、http（把事件通知发给外部系统）、subagent（子 Agent，占位）。
+动作有三种：shell（跑命令，`exit 2` 表达拦截）、prompt（注入提醒，不进对话
+历史）、http（把事件通知发给外部系统）。`subagent` 是保留的动作名，运行时尚
+未接入，加载期会报错并跳过该条规则——不保留"能加载但不执行"的静默占位。
 
 规则从 YAML 声明式加载，进程启动期一次性完成；任何加载错误只写 stderr 并跳过
 该条规则，不阻断启动。Hook 自身执行失败同样只记日志，绝不中断 Agent 主流程。

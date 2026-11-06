@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import cProfile
 import json
+import math
 import os
 import pstats
 import statistics
@@ -23,6 +24,8 @@ def main():
     parser.add_argument("--drag", action="store_true")
     parser.add_argument("--seconds", type=float, default=8)
     parser.add_argument("--native", action="store_true")
+    parser.add_argument("--resize", action="store_true", help="Continuously resize the real desktop window")
+    parser.add_argument("--messages", type=int, default=0, help="Populate synthetic chat history")
     args = parser.parse_args()
     if not args.native:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -42,16 +45,22 @@ def main():
         )
         desktop_workspace_terminal.WorkspaceTerminal.start = lambda self: None
         app = QApplication.instance() or QApplication([])
-        app.setQuitOnLastWindowClosed(False)
         project = Path(home) / "project"
         project.mkdir()
         window = desktop_glass.SilverDesktopApp(project, start_on_home=True)
+        window.setWindowTitle("CodePulse — Wallpaper cadence probe")
         window.resize(1600, 1000)
         window._apply_settings(
             replace(window.preferences, wallpaper_effects_enabled=True),
             changed_fields={"wallpaper_effects_enabled"},
             announce=False,
         )
+        if args.messages:
+            window._set_chat_mode(True)
+            with window.transcript.restore_batch():
+                for index in range(args.messages):
+                    row = window.transcript.start_message("user" if index % 2 == 0 else "assistant")
+                    row.append(f"消息 {index}\n\n" + "检查窗口缩放时正文换行与阅读位置。" * 25)
         motion = window._wallpaper_motion
         window.show()
         frames = []
@@ -72,6 +81,19 @@ def main():
         if args.hover or args.drag:
             hover.start(16)
         profiler = cProfile.Profile()
+        resize = QTimer(window)
+        resize_samples = []
+        resize_started = 0.
+
+        def resize_window():
+            now = time.perf_counter()
+            phase = (now - resize_started) * math.pi
+            window.resize(round(1370 + 220 * math.sin(phase)),
+                          round(850 + 120 * math.cos(phase)))
+            resize_samples.append(now)
+
+        resize.timeout.connect(resize_window)
+        resize.setInterval(16)
 
         def presented(pos):
             frames.append((time.perf_counter(), pos))
@@ -79,8 +101,12 @@ def main():
         motion.framePresented.connect(presented)
 
         def start():
+            nonlocal resize_started
             frames.clear()
             profiler.enable()
+            if args.resize:
+                resize_started = time.perf_counter()
+                resize.start()
             QTimer.singleShot(round(args.seconds * 1000), app.quit)
 
         QTimer.singleShot(2000, start)
@@ -91,12 +117,19 @@ def main():
             "hover": args.hover,
             "drag": args.drag,
             "native": args.native,
+            "resize": args.resize,
+            "messages": args.messages,
             "frames": len(frames),
             "fps": round((len(frames) - 1) / (frames[-1][0] - frames[0][0]), 2) if len(frames) > 1 else 0,
             "median_ms": round(statistics.median(intervals), 2) if intervals else None,
             "p95_ms": round(sorted(intervals)[int((len(intervals) - 1) * 0.95)], 2) if intervals else None,
             "max_ms": round(max(intervals), 2) if intervals else None,
         }
+        if args.resize:
+            ticks = [(b - a) * 1000 for a, b in zip(resize_samples, resize_samples[1:])]
+            report["resize_ticks"] = len(resize_samples)
+            report["resize_p95_ms"] = round(sorted(ticks)[int((len(ticks) - 1) * .95)], 2) if ticks else None
+            report["resize_max_ms"] = round(max(ticks), 2) if ticks else None
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, indent=2), encoding="utf-8")
         with args.output.with_suffix(".profile.txt").open("w", encoding="utf-8") as f:

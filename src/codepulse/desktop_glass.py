@@ -17,11 +17,10 @@ import threading
 import time
 from collections import deque
 from dataclasses import replace
-from ctypes import wintypes
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSettings, QSignalBlocker, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QCursor, QColor, QDesktopServices, QIcon, QImageReader, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QPixmap, QRadialGradient, QShortcut
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImageReader, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QPixmap, QRadialGradient, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QDialog, QFileDialog, QFrame,
     QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
@@ -421,6 +420,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         install_window_commands(self)
         from .desktop_navigation_resize import NavigationResizeHandle
         self.navigation_resize = NavigationResizeHandle(self)
+        from .desktop_window_resize import WindowResizeFrame
+        self.window_resize = WindowResizeFrame(self)
         self._refresh_sessions()
         self._appearance_controller.attach(self)
         self._restore_preferences()
@@ -864,7 +865,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 原生窗口的尺寸可能比 Qt 的 resize 事件晚一拍才生效，区域再贴一次兜底。
         QTimer.singleShot(0, self, self._sync_window_shape)
         if hasattr(self, "stage"):
-            QTimer.singleShot(0, self, self._layout_stage)
+            # Stage Resize also requests this layout. Share its single-shot
+            # timer instead of queuing a second full reflow for each size.
+            self._compose_relayout.start()
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -1111,6 +1114,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         return COMPOSER_WIDTH
 
     def _layout_stage(self):
+        # Synchronous callers also consume any already scheduled relayout.
+        self._compose_relayout.stop()
         resize = getattr(self, 'navigation_resize', None)
         # Navigation width and visibility belong to explicit user gestures and
         # the toolbar toggle. Responsive layout must never fold or resize it.
@@ -1231,6 +1236,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             navigation.fit_projects()
         if resize is not None:
             resize.sync_geometry()
+        window_resize = getattr(self, 'window_resize', None)
+        if window_resize is not None:
+            window_resize.sync_geometry()
         capsule = getattr(self, 'background_capsule', None)
         if capsule is not None:
             capsule.place()
@@ -1467,6 +1475,16 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         return (time.monotonic() - self._background_fade_start) * 1000.0
 
     def _paint_background_image(self, painter, *, soft=False):
+        if (not self._background_pixmap.isNull()
+                and getattr(self, '_background_motion_key', None) == self._background_pixmap.cacheKey()):
+            # A video frame is already fitted and shaded by the worker. During
+            # resize, stretch that completed snapshot until the next composition
+            # arrives; re-composing it here both stalls the GUI and shades it twice.
+            # Source pixels are physical pixels, including on fractional-DPI screens.
+            pixmap = self._glass_background_scaled if soft else self._background_scaled
+            painter.drawPixmap(QRectF(self.rect()), pixmap, QRectF(pixmap.rect()))
+            self._paint_background_fade(painter)
+            return
         ratio = self.devicePixelRatioF()
         # 档位必须进 key：`compose_background` 的衬底（fit 模式的留白、无图时的整片底色）
         # 是跟着主题取的，不重算的话切深色后那圈浅色留白会一直留在缓存里。
@@ -1508,6 +1526,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                     96, 96, Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.FastTransformation).toImage())
         painter.drawPixmap(QPointF(0, 0), self._glass_background_scaled if soft else self._background_scaled)
+        self._paint_background_fade(painter)
+
+    def _paint_background_fade(self, painter):
         if not self._background_prev.isNull() and self._background_fade_start:
             if self._background_fade_size != (self.width(), self.height()):
                 # 淡出过程中窗口被改了尺寸：上一张的构图已经不对，直接收掉。
@@ -1618,28 +1639,6 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                     temporary.unlink(missing_ok=True)
                 except OSError:
                     logging.getLogger(__name__).warning("无法清理未提交的背景临时文件", exc_info=True)
-
-    def nativeEvent(self, event_type, message):
-        if sys.platform == "win32" and self._window_corner_radius():
-            msg = wintypes.MSG.from_address(int(message))
-            if msg.message == 0x84:
-                point = self.mapFromGlobal(QCursor.pos())
-                left, right = point.x() < 6, point.x() > self.width()-6
-                top, bottom = point.y() < 6, point.y() > self.height()-6
-                near_left, near_right = point.x() < WINDOW_RADIUS+4, point.x() > self.width()-WINDOW_RADIUS-4
-                near_top, near_bottom = point.y() < WINDOW_RADIUS+4, point.y() > self.height()-WINDOW_RADIUS-4
-                result = (13 if (left and near_top) or (top and near_left) else
-                          14 if (right and near_top) or (top and near_right) else
-                          16 if (left and near_bottom) or (bottom and near_left) else
-                          17 if (right and near_bottom) or (bottom and near_right) else
-                          10 if left else 11 if right else 12 if top else 15 if bottom else None)
-                if result is not None:
-                    resize = getattr(self, 'navigation_resize', None)
-                    if (result == 10 and resize is not None and resize.isVisible()
-                            and resize.geometry().contains(point)):
-                        return True, 1  # The collapsed sidebar's pull-out target is client area.
-                    return True, result
-        return super().nativeEvent(event_type, message)
 
     def toggle_maximized(self):
         self.showNormal() if self.isMaximized() or self.isFullScreen() else self.showMaximized()

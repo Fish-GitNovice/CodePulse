@@ -46,7 +46,6 @@ from .rule import (
     PromptAction,
     Rule,
     ShellAction,
-    SubagentAction,
 )
 
 DEFAULT_TIMEOUT = 30.0
@@ -342,9 +341,12 @@ def _compile_action(raw: Any, name: str) -> Action:
             raise ValueError(f'hook "{name}": http 动作的 body 必须是字符串')
         return Action(ACTION_HTTP, http=HttpAction(url, method.strip().upper(), tuple(headers.items()), body))
     if kind == ACTION_SUBAGENT:
-        # 占位实现：字段照样校验，运行期只打日志，等真实运行时接入。
-        return Action(
-            ACTION_SUBAGENT,
-            subagent=SubagentAction(_required_text(raw, "agent_name", name, "subagent"), _required_text(raw, "prompt", name, "subagent")),
+        # 子 Agent 动作没有接入运行时：以前只校验字段、运行期打一行日志，
+        # 结果是一条「看着生效、实际什么都不做」的规则。宁可加载期报错跳过，
+        # 也不让用户以为自己配上了审查。确实需要审查时用 prompt 注入要求，
+        # 或用 shell 调用外部脚本。
+        raise ValueError(
+            f'hook "{name}": subagent 动作尚未接入运行时，该规则已跳过；'
+            '请改用 prompt 动作注入审查要求，或用 shell 动作调用外部脚本'
         )
     raise ValueError(f'hook "{name}": unknown action type {kind!r}, skipped')
