@@ -8,6 +8,11 @@ from PySide6.QtTest import QTest
 
 from codepulse.desktop_workspace_git import working_tree_changes
 from test_desktop_workspace import qapp, window, wait_until
+from test_desktop_git import file_row, wait_git
+
+# A Git diff starts several OS processes; allow startup contention on CI while
+# retaining the shorter wait for ordinary in-process workspace operations.
+GIT_WAIT_SECONDS = 15
 
 
 def git(root, *args):
@@ -55,6 +60,15 @@ def test_worktree_handles_unborn_repo_and_cancellation(tmp_path):
     assert working_tree_changes(tmp_path, cancelled)[0] == []
 
 
+def test_worktree_can_read_changes_at_a_detached_head(tmp_path):
+    path = init_repo(tmp_path)
+    git(tmp_path, 'checkout', '--detach', '-q')
+    path.write_text('value = 2\n', encoding='utf-8')
+    rows, omitted, label = working_tree_changes(tmp_path, threading.Event())
+    assert label == '分离的 HEAD' and omitted == 0
+    assert rows[0][:3] == ('main.py', 1, 1)
+
+
 def test_code_selection_is_added_to_current_draft_with_real_path_and_lines(window):
     path = window.project / 'selected.py'
     path.write_text('first = 1\nsecond = 2\nthird = 3\n', encoding='utf-8')
@@ -87,7 +101,7 @@ def test_workbench_reads_git_changes_and_attaches_diff_without_sending(window):
     workspace.set_open(True)
     workspace.show_changes()
     workspace.change_source.setCurrentIndex(1)
-    wait_until(lambda: any(row[0] == 'main.py' for row in workspace.change_rows))
+    wait_until(lambda: any(row[0] == 'main.py' for row in workspace.change_rows), timeout=GIT_WAIT_SECONDS)
     assert 'Git 工作区' in workspace.changes_caption.text()
     workspace.review_changed.click()
     assert any('+value = 20' in content for content in window._attached_files.values())
@@ -107,7 +121,7 @@ def test_change_view_saves_patch_and_double_click_opens_the_file(window, monkeyp
     workspace.set_open(True)
     workspace.show_changes()
     workspace.change_source.setCurrentIndex(1)
-    wait_until(lambda: any(row[0] == 'main.py' for row in workspace.change_rows))
+    wait_until(lambda: any(row[0] == 'main.py' for row in workspace.change_rows), timeout=GIT_WAIT_SECONDS)
     target = window.project / 'changes.patch'
     monkeypatch.setattr(workspace_module.QFileDialog, 'getSaveFileName',
                         lambda *args, **kwargs: (str(target), ''))
@@ -188,20 +202,24 @@ def test_review_sidebar_filters_files_and_keeps_details_when_resized(window, qap
     window.resize(1920, 900)
     workspace.set_open(True)
     workspace.show_changes()
-    wait_until(lambda: workspace.change_rows)
+    wait_until(lambda: workspace.change_rows, timeout=GIT_WAIT_SECONDS)
     assert workspace.change_list.parentWidget() is workspace.change_sidebar
     assert workspace.change_splitter.orientation() == Qt.Orientation.Horizontal
-    workspace.change_filter.setText('missing-file')
-    assert workspace.change_list.item(0).isHidden()
-    workspace.change_filter.clear()
-    assert not workspace.change_list.item(0).isHidden()
-    workspace.change_list.setCurrentRow(0)
+    panel = workspace.git_controls
+    wait_until(lambda: bool(panel.state) and not panel.busy, timeout=40)
+    panel.show_filter()
+    panel.filter.setText('missing-file')
+    assert file_row(panel, 'main.py').isHidden()
+    panel.filter.clear()
+    assert not file_row(panel, 'main.py').isHidden()
+    file_row(panel, 'main.py').preview.click()
+    wait_git(panel)
     original = workspace.diff.toPlainText()
     window.resize(1000, 900)
     qapp.processEvents()
     assert workspace.change_splitter.orientation() == Qt.Orientation.Vertical
     assert workspace.diff.toPlainText() == original
-    assert workspace.change_list.isVisible() and workspace.diff.isVisible()
+    assert workspace.git_controls.isVisible() and workspace.diff.isVisible()
 
 
 def test_change_selection_survives_refresh_and_directory_preference(window, qapp):
@@ -212,15 +230,18 @@ def test_change_selection_survives_refresh_and_directory_preference(window, qapp
     workspace.explorer_enabled = True
     workspace.set_open(True)
     workspace.show_changes()
-    wait_until(lambda: workspace.change_rows)
-    workspace.change_list.setCurrentRow(0)
+    wait_until(lambda: workspace.change_rows, timeout=GIT_WAIT_SECONDS)
+    panel = workspace.git_controls
+    wait_until(lambda: bool(panel.state) and not panel.busy, timeout=40)
+    file_row(panel, 'main.py').preview.click()
+    wait_git(panel)
     (window.project / 'a-before.py').write_text('new = True\n', encoding='utf-8')
     workspace.refresh()
-    wait_until(lambda: any(row[0] == 'a-before.py' for row in workspace.change_rows))
-    assert workspace.change_list.currentItem().text() == 'main.py'
+    wait_until(lambda: any(row[0] == 'a-before.py' for row in workspace.change_rows), timeout=GIT_WAIT_SECONDS)
+    assert workspace.git_controls.selected[0]['path'] == 'main.py'
     assert '+value = 42' in workspace.diff.toPlainText()
     assert workspace.explorer.isHidden()
-    assert workspace.change_list.isVisible()
+    assert workspace.git_controls.isVisible()
 
 
 def test_compact_change_row_click_shows_diff_and_keeps_selected_source(window, qapp):
@@ -230,11 +251,12 @@ def test_compact_change_row_click_shows_diff_and_keeps_selected_source(window, q
     workspace = window.file_workspace
     workspace.set_open(True)
     workspace.show_changes()
-    wait_until(lambda: workspace.change_rows)
+    wait_until(lambda: workspace.change_rows, timeout=GIT_WAIT_SECONDS)
     assert workspace.change_detail.currentWidget() is workspace.change_prompt
-    item = workspace.change_list.item(0)
-    QTest.mouseClick(workspace.change_list.viewport(), Qt.MouseButton.LeftButton,
-                     pos=workspace.change_list.visualItemRect(item).center())
+    panel = workspace.git_controls
+    wait_until(lambda: bool(panel.state) and not panel.busy, timeout=40)
+    QTest.mouseClick(file_row(panel, 'main.py').preview, Qt.MouseButton.LeftButton)
+    wait_git(panel)
     qapp.processEvents()
     assert workspace.pages.currentWidget() is workspace.changes_page
     assert '+value = 42' in workspace.diff.toPlainText()

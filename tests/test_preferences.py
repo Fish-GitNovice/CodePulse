@@ -1,6 +1,65 @@
 from codepulse.preferences import Preferences, load_preferences, save_preferences
 
 
+def test_git_tools_migrate_old_defaults_and_preserve_opt_out(tmp_path):
+    from codepulse.git_specs import GIT_TOOL_NAMES
+    from codepulse.preferences import preferences_from_mapping
+    added = set(GIT_TOOL_NAMES)
+    old = [name for name in Preferences.enabled_tools if name not in added]
+    assert added <= set(preferences_from_mapping({'enabled_tools': old}, 1).enabled_tools)
+    opted_out = preferences_from_mapping({'enabled_tools': old, 'git_tools_version': 1}, 1)
+    assert not added & set(opted_out.enabled_tools)
+    assert preferences_from_mapping({'enabled_tools': ['read', 'run']}, 1).enabled_tools == ('read', 'run')
+    path = tmp_path / 'git-preferences.yaml'
+    save_preferences(path, opted_out)
+    assert not added & set(load_preferences(path, 1).enabled_tools)
+    before_terminal = [name for name in old if name != 'terminal_screenshot']
+    assert added | {'terminal_screenshot'} <= set(preferences_from_mapping({'enabled_tools': before_terminal}, 1).enabled_tools)
+
+
+def test_desktop_git_tools_migration_persists_marker(tmp_path):
+    from PySide6.QtCore import QSettings
+    from codepulse import desktop_panels
+    from codepulse.git_specs import GIT_TOOL_NAMES
+    settings = QSettings(str(tmp_path / 'git.ini'), QSettings.Format.IniFormat)
+    old = [name for name in Preferences.enabled_tools if name not in GIT_TOOL_NAMES]
+    key = desktop_panels._preference_key
+    settings.setValue(key('enabled_tools'), old)
+    migrated = desktop_panels._apply_stored_preferences(Preferences(), settings, 1)
+    assert set(GIT_TOOL_NAMES) <= set(migrated.enabled_tools)
+    assert int(settings.value(key('git_tools_version'))) == 1
+    settings.setValue(key('enabled_tools'), old)
+    loaded = desktop_panels._apply_stored_preferences(Preferences(), settings, 1)
+    assert not set(GIT_TOOL_NAMES) & set(loaded.enabled_tools)
+
+
+def test_terminal_tool_upgrades_default_once_and_keeps_custom_lists(tmp_path):
+    from codepulse.preferences import preferences_from_mapping
+    old = [name for name in Preferences.enabled_tools if name != 'terminal_screenshot']
+    assert 'terminal_screenshot' in preferences_from_mapping({'enabled_tools': old}, 1).enabled_tools
+    opted_out = preferences_from_mapping({'enabled_tools': old, 'terminal_tools_version': 1}, 1)
+    assert 'terminal_screenshot' not in opted_out.enabled_tools
+    assert preferences_from_mapping({'enabled_tools': ['read', 'run']}, 1).enabled_tools == ('read', 'run')
+    path = tmp_path / 'settings.yaml'
+    save_preferences(path, opted_out)
+    assert 'terminal_screenshot' not in load_preferences(path, 1).enabled_tools
+
+
+def test_desktop_terminal_tool_migration_preserves_subsequent_opt_out(tmp_path):
+    from PySide6.QtCore import QSettings
+    from codepulse import desktop_panels
+    settings = QSettings(str(tmp_path / 'terminal.ini'), QSettings.Format.IniFormat)
+    old = [name for name in Preferences.enabled_tools if name != 'terminal_screenshot']
+    key = desktop_panels._preference_key
+    settings.setValue(key('enabled_tools'), old)
+    migrated = desktop_panels._apply_stored_preferences(Preferences(), settings, 1)
+    assert 'terminal_screenshot' in migrated.enabled_tools
+    assert int(settings.value(key('terminal_tools_version'))) == 1
+    settings.setValue(key('enabled_tools'), old)
+    loaded = desktop_panels._apply_stored_preferences(Preferences(), settings, 1)
+    assert 'terminal_screenshot' not in loaded.enabled_tools
+
+
 def test_automation_default_upgrade_preserves_subsequent_opt_out_and_custom_lists():
     from codepulse.preferences import preferences_from_mapping
     old = [name for name in Preferences.enabled_tools if name not in {'browser', 'browser_snapshot', 'schedule', 'schedule_list'}]

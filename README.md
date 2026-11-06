@@ -39,7 +39,11 @@ providers:
 
 ## 工具与权限
 
-默认 12 个可开关工具：`read`、`read_image`、`generate_image`、`generate_video`、`write`、`edit`、`run`、`find`、`search`、`web_search`、`web_fetch`、`get_weather`，另有结构化澄清工具 `ask_user`。模型按「请求工具 → 执行 → 带结果续答」循环，同轮只读工具并发，写入与命令按序执行。`web_search` 与 `get_weather` 开箱即用，无需密钥。
+需要真实命令运行画面时，Windows 桌面可使用内置 `terminal_screenshot` 执行命令并截取独立终端，返回图片和实际退出码。用法与限制见 [终端运行截图](docs/terminal-screenshot.md)。
+
+Git 版本管理支持真实的暂存、提交、分支和远端同步：桌面「变更 → Git 工作区」提供操作入口，Agent 也可调用 16 个结构化 Git 工具。用法见 [Git 版本管理](docs/git-tools.md)。
+
+常用的可开关工具包括 `read`、`read_image`、`generate_image`、`generate_video`、`write`、`edit`、`run`、`terminal_screenshot`、`find`、`search`、`web_search`、`web_fetch`、`get_weather`，另有结构化澄清工具 `ask_user`。模型按「请求工具 → 执行 → 带结果续答」循环，同轮只读工具并发，写入与命令按序执行。`web_search` 与 `get_weather` 开箱即用，无需密钥。
 
 | 模式 | 读取 / 搜索 | 写入 / 编辑 | 命令 |
 | --- | --- | --- | --- |
@@ -93,6 +97,8 @@ providers:
 运行代码在 `src/codepulse/`，离线测试在 `tests/`，设计与审计文档在 `docs/`。命令框架 `codepulse.command` 不依赖 Textual，本地查询、界面动作、提示词三类命令共用同一注册中心。
 
 ## 文档
+
+- [Git 版本管理](docs/git-tools.md)：桌面操作、Agent 工具、凭据与真实仓库验证。
 
 - [使用手册](docs/usage.md)：终端与桌面两端的界面行为、快捷键与命令清单。
 - [权限模式](docs/permission-modes.md)：模式对比、规则文件、匹配语法与授权卡片。

@@ -24,10 +24,18 @@ def working_tree_changes(project, cancelled, cache=None):
     if code:
         return [], 0, '当前项目未使用 Git'
     repo = Path(output.decode('utf-8', 'replace').strip()).resolve()
-    _, branch = _git(repo, 'branch', '--show-current')
-    label = branch.decode('utf-8', 'replace').strip() or '分离的 HEAD'
-    code, head = _git(repo, 'rev-parse', '--verify', 'HEAD')
-    revision = head.decode('ascii', 'replace').strip() if not code else ''
+    if cancelled.is_set():
+        return [], 0, ''
+    code, head = _git(repo, 'rev-parse', 'HEAD', '--abbrev-ref', 'HEAD')
+    if not code:
+        revision, branch = head.decode('utf-8', 'replace').splitlines()
+        label = branch if branch != 'HEAD' else '分离的 HEAD'
+    else:
+        revision = ''
+        _, branch = _git(repo, 'branch', '--show-current')
+        label = branch.decode('utf-8', 'replace').strip() or '分离的 HEAD'
+    if cancelled.is_set():
+        return [], 0, label
     code, output = _git(repo, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--', str(root))
     if code:
         raise OSError('无法读取 Git 工作区状态')

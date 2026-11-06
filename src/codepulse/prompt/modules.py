@@ -33,6 +33,9 @@ _FIXED_LAYOUT: tuple[tuple[int, str], ...] = (
     (40, "general_work"),
     (45, "actions"),
     (48, "editing"),
+    # 文档任务的收敛规则必须紧跟代码修改原则：两者都在讲"改什么"，而文档任务
+    # 最容易被"补齐证据"推成一次工程操作。
+    (49, "document_scope"),
     (50, "research"),
     (55, "verification"),
     (60, "tone"),

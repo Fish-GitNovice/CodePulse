@@ -90,6 +90,7 @@ def wait_until(predicate, timeout=4):
         if predicate():
             return
         QTest.qWait(10)
+        time.sleep(.001)  # QTest's native wait alone can starve Python workers.
     assert predicate(), "background workspace operation did not finish"
 
 
@@ -107,7 +108,9 @@ def terminal_ready(terminal, timeout=15):
     wait_until(lambda: terminal.process is not None, timeout=timeout)
     wait_until(lambda: terminal.output.toPlainText().strip() != '', timeout=timeout)
     terminal.write(f"printf '\\n{TERMINAL_MARKER}\\n'\r")
-    wait_until(lambda: TERMINAL_MARKER in terminal.output.toPlainText(), timeout=timeout)
+    # The echoed printf command contains the marker too. Require its actual
+    # output line before sending interactive input to the newly started shell.
+    wait_until(lambda: TERMINAL_MARKER in terminal.output.toPlainText().splitlines(), timeout=timeout)
 
 
 def picture(path, color="blue"):
@@ -344,7 +347,7 @@ def test_changes_empty_state_hides_editor_and_actions_and_restores_them(window):
     assert workspace.change_detail.currentWidget() is workspace.change_prompt
     assert not workspace.diff.isVisible()
     assert not workspace.open_changed.isVisible()
-    assert workspace.change_menu.isVisible()
+    assert workspace.git_controls.more.isVisible()
     assert not workspace.changes_caption.isVisible()
     assert not workspace.change_source.isTabVisible(2)
     workspace.show_turn_changes([('demo.py', 1, 0, '@@ -0,0 +1 @@\n+hello\n')], title='本轮代码变更')

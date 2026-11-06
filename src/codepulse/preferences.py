@@ -12,6 +12,7 @@ from .runtime_policy import AUTO_EXPAND_ARTIFACTS, MAX_AGENT_ITERATIONS
 # 否则会被下面的"未知工具"过滤全部丢掉——用户看到的是一夜之间所有工具被关掉。
 from .toolnames import LEGACY_TOOL_NAMES
 from .desktop_tools import BUILTIN_TOOLS
+from .git_specs import GIT_TOOL_NAMES
 
 
 @dataclass
@@ -40,12 +41,16 @@ class Preferences:
         "web_search", "web_fetch", "get_weather",
         "browser", "browser_snapshot", "schedule", "schedule_list",
         "verify_task", "task_executions", "continue_task",
+        "terminal_screenshot",
+        *GIT_TOOL_NAMES,
     )
     network_tools_version: int = 2
     automation_tools_version: int = 1
     document_tools_version: int = 1
     reliability_tools_version: int = 1
     ui_tools_version: int = 1
+    terminal_tools_version: int = 1
+    git_tools_version: int = 1
     permission_mode: str = "default"
     capability_mode: str = "balanced"
     # 忙时发送方式（对齐 WorkBuddy「队列发送方式」）：immediate=立即引导当前回复
@@ -84,7 +89,7 @@ PREFERENCE_FIELDS = (
     "wallpaper_effects_enabled",
     "enabled_tools", "permission_mode",
     "capability_mode", "queue_send_mode", "reasoning_level", "glass_opacity", "bubble_opacity", "chat_font_size",
-    "chat_font_family", "scrollbar_width", "network_tools_version", "automation_tools_version", "document_tools_version", "reliability_tools_version", "ui_tools_version",
+    "chat_font_family", "scrollbar_width", "network_tools_version", "automation_tools_version", "document_tools_version", "reliability_tools_version", "ui_tools_version", "terminal_tools_version", "git_tools_version",
 )
 
 _VALID_THEMES = {"system", "dark", "light"}
@@ -189,7 +194,7 @@ def preferences_from_mapping(
                            else base.permission_mode)
         document_tools = {'read_document_image', 'validate_file'}
         reliability_tools = {'verify_task', 'task_executions', 'continue_task'}
-        default_tools = set(Preferences.enabled_tools) - ({'review_ui'} - set(enabled_tools))
+        default_tools = set(Preferences.enabled_tools) - (({'review_ui', 'terminal_screenshot'} | set(GIT_TOOL_NAMES)) - set(enabled_tools))
         previous_default = default_tools - reliability_tools
         old_default = default_tools - {'browser', 'browser_snapshot', 'schedule', 'schedule_list'}
         if (isinstance(raw_tools, list) and set(enabled_tools) in (
@@ -207,6 +212,13 @@ def preferences_from_mapping(
         if (isinstance(raw_tools, list) and set(enabled_tools) == default_tools and 'review_ui' not in enabled_tools
                 and integer(data.get('ui_tools_version'), 0) < 1):
             enabled_tools += ('review_ui',)
+        if (isinstance(raw_tools, list)
+                and set(enabled_tools) == set(Preferences.enabled_tools) - {'terminal_screenshot'} - (set(GIT_TOOL_NAMES) - set(enabled_tools))
+                and integer(data.get('terminal_tools_version'), 0) < 1):
+            enabled_tools += ('terminal_screenshot',)
+        if (isinstance(raw_tools, list) and set(enabled_tools) == set(Preferences.enabled_tools) - set(GIT_TOOL_NAMES)
+                and integer(data.get('git_tools_version'), 0) < 1):
+            enabled_tools += GIT_TOOL_NAMES
         capability_mode = str(value("capability_mode"))
         queue_send_mode = str(value("queue_send_mode"))
         reasoning_level = str(value("reasoning_level"))
@@ -217,7 +229,7 @@ def preferences_from_mapping(
         family = value("chat_font_family")
         # Move the previous default to the unified desktop face, including
         # unversioned application settings. Other explicit choices still round-trip.
-        if family == LEGACY_FONT_FAMILY:
+        if family == LEGACY_FONT_FAMILY and (version is None or version < 4):
             family = CHAT_FONT_CHOICES[0]
         if version is not None and version < 3 and family == "PingFang SC Medium":
             family = CHAT_FONT_CHOICES[0]
@@ -282,7 +294,7 @@ def save_preferences(path: str | Path, preferences: Preferences, *,
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_suffix(target.suffix + ".tmp")
     payload = {
-        "version": 3,
+        "version": 4,
         "provider_index": preferences.provider_index,
         "provider_key": preferences.provider_key,
         "provider_source": preferences.provider_source,
@@ -300,6 +312,8 @@ def save_preferences(path: str | Path, preferences: Preferences, *,
         "document_tools_version": preferences.document_tools_version,
         "reliability_tools_version": preferences.reliability_tools_version,
         "ui_tools_version": preferences.ui_tools_version,
+        "terminal_tools_version": preferences.terminal_tools_version,
+        "git_tools_version": preferences.git_tools_version,
         "capability_mode": preferences.capability_mode,
         "queue_send_mode": preferences.queue_send_mode,
         "reasoning_level": preferences.reasoning_level,
