@@ -21,14 +21,17 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import httpx
+
 import re
 import threading
 import time
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 from urllib.parse import urlsplit
 from typing import Callable
-
-import httpx
 
 from .protocol import (
     AuthConfig, ExternalLinkAuthProvider, ServiceError, STEP_COMPLETED, build_client, error_text,
@@ -501,6 +504,7 @@ class AuthManager:
         这是「完整链路」里最后一段：令牌拿到手之后，所有业务调用都从这里走，
         才不会出现「登录态明明有效，某个页面却一直 401」这种各写各的注入逻辑。
         """
+        import httpx
         url = self.config.url(path)
         token = self.token()
         merged = self.headers(path=path, extra=headers)

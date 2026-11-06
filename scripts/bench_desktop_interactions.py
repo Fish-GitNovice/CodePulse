@@ -22,7 +22,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 from PySide6.QtCore import QEvent, QSettings, Qt
-from PySide6.QtWidgets import QApplication, QListWidget
+from PySide6.QtWidgets import QApplication
 import yaml
 
 from codepulse import desktop_glass, desktop_workspace_terminal
@@ -74,7 +74,7 @@ def main():
         config.write_text(yaml.safe_dump(dict(providers=[provider_mapping(p) for p in providers],
             image_generation=dict(backend='comfyui', comfyui=dict(workflow=workflow)),
             video_generation=dict(workflow=workflow))), encoding='utf-8')
-        mocks.enter_context(patch.object(desktop_glass, 'load', lambda _: Config(providers=providers)))
+        mocks.enter_context(patch.object(desktop_glass, 'load', lambda _, **_kwargs: Config(providers=providers)))
         mocks.enter_context(patch.object(desktop_glass.SilverDesktopApp, '_make_settings', staticmethod(
             lambda: QSettings(str(root/'settings.ini'), QSettings.Format.IniFormat))))
         mocks.enter_context(patch.object(desktop_glass.SilverDesktopApp, '_general_chat_project',
@@ -108,12 +108,11 @@ def main():
             popup.close()
             measure('model_switch', lambda: window.provider_menu.setCurrentIndex(50))
             measure('settings_open', window._open_settings_now)
-            nav = window._settings_dialog.findChild(QListWidget, 'settingsCategories')
-            measure('settings_models', lambda: nav.setCurrentRow(1))
+            measure('settings_models', lambda: window._settings_builder.show_named_category('models'))
             models = window._settings_builder._models_page
             measure('edit_provider_with_workflows', lambda: models._edit(0))
             models._close_editor()
-            measure('settings_tools', lambda: nav.setCurrentRow(2))
+            measure('settings_tools', lambda: window._settings_builder.show_named_category('tools'))
             window._settings_dialog.reject()
             workspace.set_open(True)
             for suffix, source in (('py', 'value = "example" # comment\n'*14000),

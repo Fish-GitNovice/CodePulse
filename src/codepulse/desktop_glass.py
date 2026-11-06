@@ -447,6 +447,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._startup_home_conversation = self.conversation
             self._set_chat_mode(False)
             self._project_restore_done = False
+            # A second disk scan must not hold up startup's reveal handoff.
+            self._defer_restore_refresh = True
             self._finish_project_restore()
         else:
             self._restore_project_view()
@@ -820,7 +822,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 # Accepted wheel events stop at child viewports. The window's
                 # own event filter never sees them, so forward real activity
                 # here to keep video repaints out of the scrolling interval.
-                motion.note_input(kind)
+                motion.note_input(kind, buttons=event.buttons() if kind == QEvent.Type.MouseMove
+                                  else Qt.MouseButton.NoButton)
         return super().eventFilter(watched, event)
 
     def _clear_editor_selection(self, watched) -> None:
@@ -4925,7 +4928,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if self._project_restore_done:
             return
         self._project_restore_done = True
-        self._refresh_sessions()
+        if getattr(self, "_defer_restore_refresh", False):
+            self._defer_restore_refresh = False
+            QTimer.singleShot(0, self, self._refresh_sessions)
+        else:
+            # Interactive project switches expose their session list immediately.
+            self._refresh_sessions()
         if self.session_id:
             self._session_hooks_started = True
             self._spawn_hook_chain((HookEvent.SESSION_RESUME, self._hook_payload(HookEvent.SESSION_RESUME)))
@@ -5176,11 +5184,12 @@ def main(*, account_store=None, startup_splash=None):
     app.processEvents()
     def build_window(*, inside_loop: bool = False):
         """加载界面；独立揭幕进程在此期间继续播放。"""
-        # Chromium 子进程要在主窗口可见之前拉起来：首个 QWebEngineView/Profile
-        # 的创建会同步加载 QtWebEngine 资源并孵化浏览器/渲染进程，窗口已经显示
-        # 后再做这件事，毛玻璃窗口被 DWM 重合成，用户看到整窗闪一下。
-        from .desktop_workspace_browser import prewarm_web_engine
-        prewarm_web_engine()
+        # Leave Chromium work until after the animated handoff. The minimal
+        # splash retains prewarming before the translucent window shows.
+        animated_startup = hasattr(splash, "when_ready")
+        if not animated_startup:
+            from .desktop_workspace_browser import prewarm_web_engine
+            prewarm_web_engine()
 
         try:
             splash.bump(0.35, "正在读取设置…")
@@ -5209,10 +5218,9 @@ def main(*, account_store=None, startup_splash=None):
             return None
         splash.bump(0.75, "正在准备界面…")
         app.processEvents()
-        # 终端页第一次上屏要多发一次窗口级布局请求，透明主窗被 DWM 重新合成时
-        # 用户会看到对话区闪一下。趁启动画面还在（窗口尚未 show）先做掉。
+        # With animated startup the terminal renders on its first actual use.
         workspace_panel = getattr(window, "file_workspace", None)
-        if workspace_panel is not None:
+        if not animated_startup and workspace_panel is not None:
             workspace_panel.warm_terminal()
 
         from .desktop_startup_geometry import prepare_startup_geometry
@@ -5220,6 +5228,15 @@ def main(*, account_store=None, startup_splash=None):
         window._remember_geometry = True
         # 先不 show：交给 splash 把窗口垫在启动层下面再淡出。
         splash.finish(window)
+        if animated_startup:
+            def deferred_prewarm():
+                # finish() starts an asynchronous handoff; wait for it to end.
+                if splash.isVisible():
+                    QTimer.singleShot(100, window, deferred_prewarm)
+                    return
+                from .desktop_workspace_browser import prewarm_web_engine
+                prewarm_web_engine()
+            QTimer.singleShot(1500, window, deferred_prewarm)
         from .desktop_appearance_audit import record_appearance_event
 
         def record_startup():

@@ -187,3 +187,30 @@ def test_frame_conversion_runs_in_worker_and_publication_returns_to_gui(app):
         assert delivered == [app.thread()]
     finally:
         window.close()
+
+
+def test_hover_preserves_video_cadence_but_drag_and_typing_mark_activity(app):
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QMouseEvent
+
+    window = QWidget()
+    window.setMouseTracking(True)
+    motion = WallpaperMotion(window)
+    try:
+        assert not motion._input_clock.isValid()
+        def move(buttons):
+            event = QMouseEvent(QEvent.Type.MouseMove, QPointF(5, 5), QPointF(5, 5),
+                                Qt.MouseButton.NoButton, buttons, Qt.KeyboardModifier.NoModifier)
+            app.sendEvent(window, event)
+        move(Qt.MouseButton.NoButton)
+        assert not motion._input_clock.isValid()
+        move(Qt.MouseButton.LeftButton)
+        assert motion._input_clock.isValid()
+        motion._input_clock.invalidate()
+        motion.note_input(QEvent.Type.KeyPress)
+        assert motion._input_clock.isValid()
+        motion._input_clock.invalidate()
+        motion.note_input(QEvent.Type.MouseMove)
+        assert not motion._input_clock.isValid()
+    finally:
+        window.close()

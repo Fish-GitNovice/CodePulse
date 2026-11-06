@@ -1065,6 +1065,8 @@ class ToolRecord(QFrame):
         # Retain the diagnostic buffer for internal consumers, outside the UI.
         self.content = ChatPlainTextEdit(self)
         self.content.setReadOnly(True)
+        # Cursor-based streaming must not retain an undo history for tool output.
+        self.content.setUndoRedoEnabled(False)
         self.content.setFont(chat_font(14, mono=True))
         theme.style_widget(self.content,
             "background:transparent; border:none; color:@ink_soft;"
@@ -1310,7 +1312,21 @@ class ToolRecord(QFrame):
         content = arguments+"\n\n"+output
         if len(content) > 30_000:
             content = content[:30_000]+"\n\n[输出较长，界面显示前 30000 字符]"
-        self.content.setPlainText(content)
+        previous = getattr(self, "_last_content", None)
+        if content != previous:
+            if previous is not None and len(content) <= 30_000 and content.startswith(previous):
+                selection = self.content.textCursor()
+                anchor, position = selection.anchor(), selection.position()
+                cursor = QTextCursor(self.content.document())
+                cursor.movePosition(QTextCursor.MoveOperation.End)
+                cursor.insertText(content[len(previous):])
+                if anchor != position:
+                    selection.setPosition(anchor)
+                    selection.setPosition(position, QTextCursor.MoveMode.KeepAnchor)
+                    self.content.setTextCursor(selection)
+            else:
+                self.content.setPlainText(content)
+            self._last_content = content
         self.content.setFixedHeight(min(180, max(62, (content.count("\n")+1)*21+6)))
         # Internal text consumers keep the result; the UI uses readable cards.
         self._card_output = self.output if self.output else output
@@ -4393,9 +4409,15 @@ NAV_CARD_PAD = 6
 
 def _navigation_text(message) -> str:
     """One line for the outline; user prompts can span many Markdown lines."""
-    text = message.body.toPlainText() if message.body is not None else ""
-    text = " ".join(text.split())
-    return text or "（空消息）"
+    if message.body is None:
+        return "（空消息）"
+    document = message.body.document()
+    key = (document, document.revision())
+    cached = getattr(message, "_navigation_text_cache", None)
+    if cached is None or cached[0] != key:
+        text = " ".join(message.body.toPlainText().split()) or "（空消息）"
+        cached = message._navigation_text_cache = (key, text)
+    return cached[1]
 
 
 class MessageHistoryRow(QWidget):

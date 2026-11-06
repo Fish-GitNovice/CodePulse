@@ -8,8 +8,6 @@ import time
 from threading import Lock
 from urllib.parse import urlencode
 
-import httpx
-
 from ..entities import resolve_places
 from .base import BaseTool, Result, schema
 from .weather_sources import (CHINA_TIME, WTTR_API, MET_API, AIR_API, number, in_horizon,
@@ -97,6 +95,7 @@ def _merge_day(readings, date):
 
 async def _get_json(url, params):
     # Fixed provider endpoints only; bounded cache also respects MET's Expires.
+    import httpx
     key = (url, urlencode(params))
     with _CACHE_LOCK:
         cached = _CACHE.get(key)
@@ -192,6 +191,7 @@ def _current(name, data):
 
 
 async def _provider(name, url, params, location, today):
+    import httpx
     try:
         data = await _bounded_json(url, params)
         used = []
@@ -217,6 +217,7 @@ async def _provider(name, url, params, location, today):
 
 
 async def _air_quality(location):
+    import httpx
     params = {'latitude': location['latitude'], 'longitude': location['longitude'],
               'current': 'us_aqi,pm2_5', 'timezone': 'Asia/Shanghai', 'domains': 'cams_global', 'forecast_days': 1}
     try:
@@ -258,6 +259,7 @@ class GetWeather(BaseTool):
                         location_id="有多个真实候选时，可传入返回的地点标识")
 
     async def _execute(self, args):
+        import httpx
         city = args["city"].strip()
         province = args.get("province", "").strip()
         if not city or len(city) > 80 or len(province) > 80:

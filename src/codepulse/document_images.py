@@ -9,8 +9,6 @@ from pathlib import Path
 from threading import Lock
 from time import monotonic
 
-from PIL import Image, ImageOps
-
 IMAGE_PIXELS = 40_000_000
 RENDER_EDGE = 2200
 _pdf_lock = Lock()  # PDFium is process-global and must never run concurrently.
@@ -107,6 +105,7 @@ def render_pdf_width(path, index=1, width=RENDER_EDGE, cancelled=None):
 
 
 def load_image(source):
+    from PIL import Image, ImageOps
     with Image.open(BytesIO(source) if isinstance(source, bytes) else source) as image:
         if image.width * image.height > IMAGE_PIXELS:
             raise ValueError('图片超过 4000 万像素')

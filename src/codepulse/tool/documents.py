@@ -6,7 +6,6 @@ import json
 from io import BytesIO
 from typing import Any
 
-from ..document_images import document_image
 from ..llm import ImageBlock
 from .background import _background
 from .base import BaseTool, Result, schema
@@ -29,6 +28,7 @@ class ReadDocumentImage(BaseTool):
     async def _execute(self, args: dict[str, Any]) -> Result:
         path = self.path(args['path'])
         def read(cancelled):
+            from ..document_images import document_image
             image, label = document_image(path, args.get('index', 1), cancelled, args.get('mode', 'page'))
             try:
                 output = BytesIO()

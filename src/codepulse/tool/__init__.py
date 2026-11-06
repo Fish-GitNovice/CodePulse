@@ -226,8 +226,8 @@ def new_default_registry(cwd: Path | str | None = None, sandbox: PathSandbox | N
     """
     root = Path(cwd or Path.cwd()).resolve()
     registry = Registry(root, sandbox)
-    # 这些工具模块是惰性导入的（见 _LAZY_TOOLS）：只在真正要建注册中心时才
-    # 付它们的导入成本，光启动界面不会碰到。
+    # 注册中心也会在桌面启动时构建；工具模块保持轻量，网络、图片和文档
+    # 依赖在执行时才加载，避免阻塞启动动画。
     from .automation import Browser, BrowserSnapshot, Schedule, ScheduleList
     from .documents import ReadDocumentImage, ValidateFile
     from .generate_image import GenerateImage
