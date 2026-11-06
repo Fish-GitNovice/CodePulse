@@ -184,7 +184,12 @@ def test_ignored_directory_includes_individual_files(repo, tmp_path):
 def test_skill_termination_cleans_process_tree(tmp_path, monkeypatch, stop):
     async def check():
         ready, marker = tmp_path / "ready", tmp_path / "orphan"
-        child = f"import time; from pathlib import Path; time.sleep(1); Path({str(marker)!r}).write_text('orphan')"
+        release = tmp_path / "release-child"
+        child = (
+            f"import time; from pathlib import Path; release=Path({str(release)!r}); deadline=time.monotonic()+30\n"
+            "while not release.exists() and time.monotonic()<deadline: time.sleep(.02)\n"
+            f"if release.exists(): Path({str(marker)!r}).write_text('orphan')"
+        )
         parent = f"import subprocess,sys,time; from pathlib import Path; subprocess.Popen([sys.executable,'-c',{child!r}]); Path({str(ready)!r}).write_text('ready'); time.sleep(60)"
         registry = new_default_registry(tmp_path)
         registry.register_skill_tool(SkillTool(ToolSpec("sleeper", [sys.executable, "-c", parent], base_dir=tmp_path)))
@@ -221,6 +226,9 @@ def test_skill_termination_cleans_process_tree(tmp_path, monkeypatch, stop):
                 assert not marker.exists()
                 return
             assert spawned and all(p.get_returncode() is not None for p in spawned)
+            # A child may run before a slow OS tree-kill completes. Only release
+            # it after cleanup, so the marker detects an actual surviving child.
+            release.touch()
             await asyncio.sleep(1.1)
             assert not marker.exists(), "child kept running after tool termination"
         finally:

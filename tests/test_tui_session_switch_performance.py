@@ -237,11 +237,17 @@ def test_the_earlier_page_is_reachable_by_keyboard_and_mouse(monkeypatch, tmp_pa
             assert app._history_start < first_screen_start
 
             # 鼠标路径：滚到顶部后提示行可见且可点。
+            # The history index changes before Textual finishes mounting and
+            # laying out the prepended widgets. Drain that work before scrolling.
+            await pilot.pause()
             log.scroll_home(animate=False, immediate=True)
-            await settle(pilot, lambda: "更早的记录" in app.export_screenshot())
+            marker = log.query_one("#earlier")
+            assert await settle(pilot, lambda: log.scroll_y == 0 and marker.region.height > 0
+                                and marker.region.offset in log.scrollable_content_region)
+            assert "更早的记录" in app.export_screenshot()
             second_start = app._history_start
             expected2 = history_window_start(app.conversation.history, second_start)
-            await pilot.click("#earlier")
+            assert await pilot.click("#earlier")
             await settle(pilot, lambda: app._history_start == expected2)
             assert app._history_start < second_start
 

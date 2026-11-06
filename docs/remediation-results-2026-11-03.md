@@ -59,6 +59,6 @@ $env:QT_QPA_PLATFORM='offscreen'
 
 静态检查：本次涉及的代码与测试通过 Ruff；全量 mypy 仍报告 232 项错误、涉及 40 个文件（共检查 64 个源文件），未作为通过项，也未扩展为全仓类型整改。
 
-已知既有缺口（与本批 P1-7 / P1-8 / P2-4 无关）：早前未提交的 native-plan 整改新增 `update_plan` 工具后，`test_subagent.py::test_launch_fork_shares_the_subagent_base` 及两个 `test_worktree.py` 隔离用例仍按旧工具集断言（fork 只期望 `read`、worktree 因 `update_plan` 写入被判脏而保留）。这些文件未在本次 24 文件回归集合内，属上一批 native-plan 集成未同步的测试，归入 native-plan 收尾而非本轮证据预算整改。
+已知既有缺口（与本批 P1-7 / P1-8 / P2-4 无关，**已于 2026-11-06 复核关闭**）：早前未提交的 native-plan 整改新增 `update_plan` 工具后，`test_subagent.py::test_launch_fork_shares_the_subagent_base` 及两个 `test_worktree.py` 隔离用例曾按旧工具集断言（fork 只期望 `read`、worktree 因 `update_plan` 写入被判脏而保留）。这些文件未在本次 24 文件回归集合内，属上一批 native-plan 集成未同步的测试。复核结果：`test_subagent.py` 38 条、`test_worktree.py` 46 条全绿，测试已随 native-plan 收尾同步，本条不再成立。
 
 验证使用离线 provider、模拟连接及真实本机子进程，没有发起付费模型调用。方案给出的输入 token、TLS 握手与耗时改善数字尚无真实上游对比，不能作为实测结果；实际缓存命中率与端到端任务效果仍需在真实会话中观察。

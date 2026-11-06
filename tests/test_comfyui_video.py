@@ -169,7 +169,7 @@ def test_actual_remote_container_controls_file_extension(tmp_path, monkeypatch, 
     video.save_video_config(project_config_path(tmp_path), video_settings)
     async def generate(*args, **kwargs):
         return mp4, ".mp4"
-    monkeypatch.setattr("codepulse.tool.generate_video.generate_video", generate)
+    monkeypatch.setattr(video, "generate_video", generate)
     result = asyncio.run(GenerateVideo(tmp_path).execute({"prompt": "sky", "path": "movie.webm"}))
     assert not result.is_error
     assert Path(json.loads(result.content)["path"]) == tmp_path / "movie.mp4"
