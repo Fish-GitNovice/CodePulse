@@ -8,9 +8,11 @@ from PySide6.QtWidgets import QPushButton, QVBoxLayout, QWidget
 from . import desktop_theme as theme
 from .desktop_settings_widgets import SettingsSwitch
 from .desktop_tools import BUILTIN_TOOLS, tool_label
+from .git_specs import GIT_TOOL_NAMES, GIT_TITLES
 
 
 TOOL_DESCRIPTIONS = {
+    **{name: title + '，返回实际执行结果并沿用操作权限' for name, title in GIT_TITLES.items()},
     'read': '读取文本及 PDF、Word、Excel 中的文字和表格',
     'read_image': '读取本地图片内容，需要模型支持视觉',
     'read_document_image': '按页查看文档的渲染图像，核对排版、公式与扫描内容',
@@ -21,6 +23,7 @@ TOOL_DESCRIPTIONS = {
     'find': '按文件名查找文件', 'search': '在文件中搜索文字',
     'write': '创建文件或写入完整文件内容', 'edit': '修改现有文件的部分内容',
     'run': '执行命令、处理数据与运行脚本',
+    'terminal_screenshot': '在独立 Windows 终端执行命令并保存真实窗口截图',
     'start_preview': '启动本地静态网页预览',
     'web_search': '搜索互联网信息', 'web_fetch': '读取网页内容',
     'get_weather': '查询天气与预报',
@@ -33,14 +36,16 @@ TOOL_DESCRIPTIONS = {
 }
 TOOL_TITLES = {'write': '创建与写入文件', 'edit': '修改文件内容'}
 TOOL_GROUPS = (
+    ('Git 版本管理', GIT_TOOL_NAMES),
     ('文件与文档', ('read', 'read_image', 'read_document_image', 'find', 'search', 'write', 'edit')),
-    ('执行与验收', ('run', 'start_preview', 'validate_file', 'review_ui', 'verify_task',
+    ('执行与验收', ('run', 'terminal_screenshot', 'start_preview', 'validate_file', 'review_ui', 'verify_task',
                  'task_executions', 'continue_task')),
     ('联网与浏览器', ('web_search', 'web_fetch', 'get_weather', 'browser', 'browser_snapshot')),
     ('媒体生成', ('generate_image', 'generate_video')),
     ('定时任务', ('schedule', 'schedule_list')),
 )
 CAPABILITIES = (
+    ('git', 'Git 版本管理', '查看差异、暂存提交、管理分支和同步远端', GIT_TOOL_NAMES),
     ('web', '联网搜索', '搜索互联网、读取网页和查询天气', ('web_search', 'web_fetch', 'get_weather')),
     ('browser', '浏览器操作', '打开网页并完成点击、填写、截图等操作', ('browser', 'browser_snapshot')),
     ('image', '图片生成', '使用已配置的图片模型或 ComfyUI 生成图片', ('generate_image',)),

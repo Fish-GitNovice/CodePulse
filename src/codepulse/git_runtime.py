@@ -1,0 +1,340 @@
+"""Structured Git operations shared by Agent tools and the desktop controls."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import time
+from typing import Any
+
+from .git_safety import config_environment, inspection_environment
+from .git_specs import validate_git
+from .permission.sandbox import PathSandbox
+from .process_runtime import run_process
+
+class GitError(Exception):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def _decode(data: bytes) -> str:
+    return data.decode('utf-8', 'replace')
+
+
+def _redact(text: str) -> str:
+    return re.sub(r'(https?://)[^/@\s]+@', r'\1***@', text)
+
+
+def _remove_tree(path: Path) -> None:
+    """Windows 上 Git 的对象文件是只读的，shutil 默认删不掉，先摘掉只读位再重试。"""
+    def retry(function, target, _error):
+        os.chmod(target, stat.S_IWRITE)
+        function(target)
+    shutil.rmtree(path, onerror=retry)
+
+
+class GitRepository:
+    def __init__(self, cwd: str | Path, sandbox: PathSandbox):
+        self.cwd, self.sandbox = Path(cwd).resolve(), sandbox
+        self.executable = shutil.which('git')
+
+    async def call(self, root: Path, *arguments: str, read_only: bool = True,
+                   stdin: bytes | None = None, timeout: float = 30, limit: int = 120000):
+        if not self.executable:
+            raise GitError('git_unavailable', '未找到 Git，请先安装 Git 并加入 PATH。')
+        env = inspection_environment() if read_only else config_environment()
+        # Config file routing is legitimate user configuration (and is how
+        # isolated tests avoid the machine's identity); only command injections
+        # such as GIT_CONFIG_COUNT/PARAMETERS are stripped for mutations.
+        if not read_only:
+            for key in ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM'):
+                if key in os.environ:
+                    env[key] = os.environ[key]
+        for key in list(env):
+            if key.upper() in {'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
+                               'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE',
+                               'GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS'}:
+                env.pop(key)
+        env.update(GCM_INTERACTIVE='Never', GIT_OPTIONAL_LOCKS='0' if read_only else '1')
+        env.setdefault('GIT_SSH_COMMAND', 'ssh -o BatchMode=yes -o StrictHostKeyChecking=yes')
+        return await run_process(
+            argv=[self.executable, '--no-pager', '--literal-pathspecs', '-c', 'color.ui=false',
+                  '-c', 'core.quotepath=false', '-c', 'protocol.ext.allow=never', '-C', str(root), *arguments],
+            cwd=str(root), env=env, stdin=stdin, timeout=timeout, output_limit=limit,
+        )
+
+    async def text(self, root: Path, *arguments: str, **options: Any) -> str:
+        result = await self.call(root, *arguments, **options)
+        if result.timed_out:
+            raise GitError('timeout', 'Git 执行超时，请先核对实际仓库状态再重试。')
+        if result.exit_code != 0:
+            raise GitError('git_error', _redact(_decode(result.stderr) or _decode(result.stdout)))
+        if result.stdout_truncated:
+            raise GitError('git_output_limit', 'Git 输出超过限制，请缩小路径或历史范围。')
+        return _decode(result.stdout)
+
+    def target(self, value: str) -> Path:
+        path = Path(value).expanduser()
+        path = (path if path.is_absolute() else self.cwd / path).resolve()
+        if not self.sandbox.contains(path):
+            raise PermissionError('仓库目录超出项目或受信任目录')
+        return path
+
+    async def root(self, value: str) -> Path:
+        requested = self.target(value)
+        if not requested.is_dir():
+            raise GitError('not_a_repository', '仓库目录不存在。')
+        probe = await self.call(requested, 'rev-parse', '--show-toplevel')
+        if probe.timed_out:
+            raise GitError('timeout', '读取仓库信息超时。')
+        if probe.exit_code != 0:
+            raise GitError('not_a_repository', '当前目录不是 Git 工作仓库；可使用 git_init 或 git_clone。')
+        root = Path(_decode(probe.stdout).strip()).resolve()
+        if not self.sandbox.contains(root):
+            raise PermissionError('检测到仓库根目录在项目外；请直接打开该仓库或加入受信任目录。')
+        return root
+
+    def paths(self, root: Path, values: list[str]) -> list[str]:
+        result = []
+        for value in values:
+            candidate = Path(value)
+            if candidate.is_absolute() or re.match(r'^[A-Za-z]:', value):
+                raise ValueError('文件路径必须相对仓库根目录')
+            full = (root / candidate).resolve()
+            if (not full.is_relative_to(root) or not self.sandbox.contains(full)
+                    or any(part.casefold() == '.git' for part in candidate.parts)):
+                raise PermissionError('文件路径超出仓库或指向 Git 内部目录')
+            result.append(full.relative_to(root).as_posix() or '.')
+        return result
+
+    async def status(self, root: Path) -> dict[str, Any]:
+        raw = await self.text(root, 'status', '--porcelain=v2', '-z', '--branch', '--untracked-files=all', limit=1024*1024)
+        records = iter(raw.split('\0'))
+        payload: dict[str, Any] = {'root': str(root), 'branch': '', 'head': '', 'upstream': '',
+                                   'ahead': 0, 'behind': 0, 'files': [], 'staged_count': 0,
+                                   'unstaged_count': 0, 'conflict_count': 0, 'untracked_count': 0,
+                                   'omitted_files': 0, 'clean': True}
+        used = 0
+        for record in records:
+            if record.startswith('# branch.'):
+                key, value = record[9:].split(' ', 1)
+                if key == 'head':
+                    payload['branch'] = value
+                elif key == 'oid':
+                    payload['head'] = '' if value == '(initial)' else value
+                elif key == 'upstream':
+                    payload['upstream'] = value
+                elif key == 'ab':
+                    ahead, behind = value.split()
+                    payload.update(ahead=int(ahead[1:]), behind=int(behind[1:]))
+                continue
+            if not record:
+                continue
+            original = None
+            if record.startswith('? '):
+                index, worktree, name = '?', '?', record[2:]
+                payload['untracked_count'] += 1
+            elif record.startswith(('1 ', '2 ', 'u ')):
+                parts = record.split(' ', {'1': 8, '2': 9, 'u': 10}[record[0]])
+                index, worktree = parts[1]
+                name = parts[-1]
+                if record[0] == '2':
+                    original = next(records)
+                payload['staged_count'] += index != '.'
+                payload['unstaged_count'] += worktree != '.'
+                payload['conflict_count'] += record[0] == 'u'
+            else:
+                continue
+            payload['clean'] = False
+            row = {'path': name, 'index': index, 'worktree': worktree, 'original_path': original}
+            size = len(json.dumps(row, ensure_ascii=False))
+            if len(payload['files']) < 200 and used + size < 100000:
+                payload['files'].append(row)
+                used += size
+            else:
+                payload['omitted_files'] += 1
+        return payload
+
+    async def branch_name(self, root: Path, name: str) -> None:
+        result = await self.call(root, 'check-ref-format', '--branch', name)
+        if result.exit_code or name.startswith('@{-'):
+            raise ValueError('分支名称无效')
+
+    async def discard(self, value: str) -> dict[str, Any]:
+        """Remove the metadata of a repository that has no commits yet.
+
+        The counterpart of a mistaken `git init`: while HEAD is unborn there is
+        no history, stash or remote-tracking data to lose, so only the `.git`
+        skeleton created by init disappears. Anything with history is refused.
+        """
+        requested = self.target(value)
+        if not requested.is_dir():
+            raise GitError('not_a_repository', '目录不存在。')
+        probe = await self.call(requested, 'rev-parse', '--show-toplevel')
+        if probe.exit_code != 0:
+            raise GitError('not_a_repository', '当前目录不是 Git 工作仓库。')
+        root = Path(_decode(probe.stdout).strip()).resolve()
+        if root != requested:
+            raise GitError('git_nested_repository', '当前目录位于另一个仓库内部，未删除任何内容。')
+        head = await self.call(root, 'rev-parse', '--verify', '--quiet', 'HEAD')
+        if head.exit_code == 0:
+            raise GitError('git_has_commits', '仓库已有提交，不能撤销初始化；请改用删除分支或新建仓库。')
+        for command in (('stash', 'list'), ('for-each-ref', 'refs/heads', 'refs/remotes')):
+            if _decode((await self.call(root, *command)).stdout).strip():
+                raise GitError('git_has_refs', '仓库里还有引用，未删除任何内容。')
+        git_dir = root / '.git'
+        if not git_dir.is_dir():
+            raise GitError('not_a_repository', '未找到 .git 目录。')
+        # 先改名再删：改名是原子的，删除中途失败还能原样改回来。
+        retired = root / f'.git.codepulse-undo-{int(time.time())}'
+        git_dir.rename(retired)
+        try:
+            _remove_tree(retired)
+        except OSError as exc:
+            retired.rename(git_dir)
+            raise GitError('git_undo_failed', f'删除 .git 失败，已恢复原状：{exc}') from exc
+        return {'operation': 'git_discard', 'exit_code': 0, 'timed_out': False, 'stderr': '',
+                'stdout': f'已删除 {git_dir}', 'removed': str(git_dir)}
+
+    async def execute(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        validate_git(name, args)
+        if name in {'git_init', 'git_clone'}:
+            target = self.target(args.get('path', '.'))
+            if name == 'git_clone':
+                if target.exists() and (not target.is_dir() or any(target.iterdir())):
+                    raise GitError('file_exists', '克隆目标非空，命令尚未执行。')
+                target.parent.mkdir(parents=True, exist_ok=True)
+                command = ['clone', '--', args['url'], str(target)]
+                if args.get('branch'):
+                    command[1:1] = ['--branch', args['branch']]
+                output = await self.text(target.parent, *command, read_only=False, timeout=180)
+            else:
+                target.mkdir(parents=True, exist_ok=True)
+                if (target / '.git').exists():
+                    raise GitError('file_exists', '目标已是仓库，未重新初始化。')
+                await self.branch_name(target, args.get('branch', 'main'))
+                output = await self.text(target, 'init', '--initial-branch=' + args.get('branch', 'main'), read_only=False)
+            return {'operation': name, 'stdout': output, 'exit_code': 0, 'status': await self.status(target)}
+        root = await self.root(args.get('path', '.'))
+        # Agent mutations and desktop requests are serialized by their caller;
+        # Git's own index/ref locks arbitrate other clients and processes.
+        return await self._execute(root, name, args)
+
+    async def _execute(self, root: Path, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        paths = self.paths(root, args.get('paths', []))
+        if name == 'git_status':
+            return await self.status(root)
+        if name == 'git_diff':
+            command = ['diff', '--no-ext-diff', '--no-textconv', '--no-color']
+            if args.get('staged'):
+                command.append('--cached')
+            if args.get('ref'):
+                command += ['--end-of-options', args['ref']]
+            result = await self.call(root, *command, '--', *paths, limit=30000)
+            payload = self.output(result, staged=args.get('staged', False))
+            payload['patch'] = payload.pop('stdout')
+            return payload
+        if name == 'git_log':
+            state = await self.status(root)
+            if not state['head']:
+                return {'commits': [], 'unborn': True}
+            raw = await self.text(root, 'log', '--no-show-signature', '-n', str(args.get('limit', 20)),
+                                  '--format=%H%x00%an%x00%aI%x00%s%x00', '--end-of-options',
+                                  args.get('ref', 'HEAD'), '--', *paths)
+            values = raw.rstrip('\n').split('\0')
+            return {'commits': [{'hash': values[i].strip(), 'author': values[i+1], 'date': values[i+2],
+                                 'subject': values[i+3]} for i in range(0, len(values)-1, 4)]}
+        if name == 'git_branches':
+            raw = await self.text(root, 'for-each-ref', '--format=%(refname:short)%00%(objectname)%00%(upstream:short)%00%(HEAD)%00%(refname)',
+                                  'refs/heads', 'refs/remotes')
+            branches = []
+            for line in raw.splitlines():
+                fields = line.split('\0')
+                local = fields[4].startswith('refs/heads/')
+                branch = {**dict(zip(('name', 'hash', 'upstream', 'current'), fields[:4])), 'local': local}
+                if local:
+                    branch['name'] = fields[4][len('refs/heads/'):]
+                branches.append(branch)
+            return {'branches': branches}
+        if name == 'git_remotes':
+            raw = await self.text(root, 'remote', '-v')
+            return {'remotes': _redact(raw)}
+        state = (await self.status(root) if name in {'git_unstage', 'git_commit', 'git_switch', 'git_pull', 'git_push'} else {})
+        if name in {'git_switch', 'git_pull'} and (state['staged_count'] or state['unstaged_count'] or state['conflict_count']):
+            raise GitError('git_dirty_worktree', '存在已跟踪文件的未提交修改或冲突；先提交或处理修改后再操作。')
+        command: list[str]
+        stdin = None
+        if name == 'git_stage':
+            command = ['add', '--', *paths]
+        elif name == 'git_unstage':
+            command = (['restore', '--staged', '--', *paths] if state['head'] else
+                       ['rm', '--cached', '-r', '-f', '--ignore-unmatch', '--', *paths])
+        elif name == 'git_commit':
+            if not state['staged_count']:
+                raise GitError('git_nothing_staged', '暂存区为空；请先查看差异并暂存要提交的明确文件。')
+            if state['conflict_count']:
+                raise GitError('git_conflict', '仍有未解决冲突，未创建提交。')
+            command, stdin = ['commit', '--file=-', '--cleanup=strip'], args['message'].encode('utf-8')
+        elif name in {'git_branch', 'git_switch'}:
+            await self.branch_name(root, args['name'])
+            if name == 'git_switch':
+                command = ['switch', '--', args['name']]
+            elif args['action'] == 'create':
+                command = ['branch', '--', args['name'], args.get('start_point', 'HEAD')]
+            else:
+                command = ['branch', '-d', '--', args['name']]
+        elif name == 'git_remote':
+            if not re.fullmatch(r'[\w.-]+', args['name']):
+                raise ValueError('远端名称只能包含字母、数字、下划线、点和连字符')
+            command = ['remote', args['action'], args['name']]
+            if args['action'] == 'add':
+                command.append(args['url'])
+        else:
+            remote = args.get('remote', 'origin')
+            remotes = (await self.text(root, 'remote')).splitlines()
+            if remote not in remotes:
+                raise GitError('git_remote_missing', f'远端 {remote} 不存在；先用 git_remotes 查看或 git_remote 添加。')
+            if name == 'git_fetch':
+                command = ['fetch', '--', remote]
+                if args.get('branch'):
+                    await self.branch_name(root, args['branch'])
+                    command.append(args['branch'])
+            else:
+                branch = args.get('branch') or state['branch']
+                await self.branch_name(root, branch)
+                if name == 'git_pull':
+                    command = ['pull', '--ff-only', '--no-rebase', '--no-autostash', '--', remote, branch]
+                else:
+                    destination = args.get('remote_branch', branch)
+                    await self.branch_name(root, destination)
+                    command = ['-c', 'push.followTags=false', '-c', 'push.recurseSubmodules=no',
+                               'push', '--porcelain', '--no-force']
+                    if args.get('set_upstream'):
+                        command.append('--set-upstream')
+                    command += ['--', remote, f'refs/heads/{branch}:refs/heads/{destination}']
+        result = await self.call(root, *command, read_only=False, stdin=stdin, timeout=180 if name in {'git_fetch', 'git_pull', 'git_push'} else 60,
+                                 limit=20000)
+        payload = self.output(result, operation=name)
+        try:
+            payload['status'] = await self.status(root)
+        except GitError as exc:
+            payload['status_error'] = str(exc)
+        if name == 'git_commit' and result.exit_code == 0 and not result.timed_out:
+            payload['commit'] = (payload.get('status') or {}).get('head', '')
+        return payload
+
+    @staticmethod
+    def output(result: Any, **extra: Any) -> dict[str, Any]:
+        return {'exit_code': result.exit_code, 'stdout': _redact(_decode(result.stdout)),
+                'stderr': _redact(_decode(result.stderr)), 'timed_out': result.timed_out,
+                'output_complete': result.output_complete,
+                'output_truncated': result.stdout_truncated or result.stderr_truncated,
+                'cleanup_complete': result.cleanup_complete, **extra}
+
+
+async def execute_git(name: str, args: dict[str, Any], cwd: str | Path, sandbox: PathSandbox) -> dict[str, Any]:
+    return await GitRepository(cwd, sandbox).execute(name, args)

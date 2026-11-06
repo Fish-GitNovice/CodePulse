@@ -12,6 +12,7 @@
 """
 
 from __future__ import annotations
+from .git_specs import GIT_TOOL_NAMES
 
 # 旧注册名 → 现注册名。
 LEGACY_TOOL_NAMES: dict[str, str] = {
@@ -26,7 +27,8 @@ LEGACY_TOOL_NAMES: dict[str, str] = {
 # 系统自带工具与元工具的注册名。集中在这里，Skill 工具名校验与 Agent 的
 # 权限注册共用同一份名单，避免两处各写一份后悄悄漂移。
 BUILTIN_TOOL_NAMES = frozenset({
-    "start_preview",
+    *GIT_TOOL_NAMES, "start_preview",
+    "terminal_screenshot",
     "read_document_image", "validate_file", "review_ui",
     "read", "read_image", "generate_image", "generate_video", "write", "edit", "run", "find", "search", "load_skill", "install_skill",
     "deliver",

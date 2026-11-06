@@ -5,21 +5,23 @@ import math
 import json
 import hashlib
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, cast
 
 from .blacklist import dangerous_command_reason
 from ..process_guard import ProcessProtectionError, check_process_command
 from .commands import command_kind, command_parts
 from ..shell_runtime import SHELL_NAMES, command_identity, validate_run_options
-from .models import PermissionDecision, PermissionMode, PermissionRequest
+from .models import PermissionDecision, PermissionEffect, PermissionMode, PermissionRequest
 from .persist import persist_local_allow, persist_local_directory
 from .rule import RuleSet, normalize_tool
 from .sandbox import PathSandbox
+from .scope import TaskScope, gate as scope_gate
+from ..git_specs import GIT_TOOL_NAMES, GIT_READ_TOOLS, validate_git
 
 PATH_READ_TOOLS = {"read", "read_image", "review_ui", "read_document_image", "validate_file"}
 READ_TOOLS = PATH_READ_TOOLS | {"find", "search", "load_skill"}
 WRITE_TOOLS = {"write", "edit", "generate_image", "generate_video"}
-COMMAND_TOOLS = {"run"}
+COMMAND_TOOLS = {"run", "terminal_screenshot", *GIT_TOOL_NAMES}
 NETWORK_TOOLS = {"web_search", "web_fetch", "get_weather"}
 AUTOMATION_TOOLS = {"browser", "browser_snapshot", "open_preview", "start_preview", "schedule", "schedule_list"}
 SKILL_TOOLS = {"load_skill", "install_skill"}
@@ -27,6 +29,9 @@ FILE_TOOLS = READ_TOOLS | WRITE_TOOLS
 
 
 def _content(tool: str, args: dict[str, Any]) -> str:
+    if tool == 'terminal_screenshot' or tool in GIT_TOOL_NAMES:
+        encoded = json.dumps(args, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+        return 'sha256:' + hashlib.sha256(encoded.encode('utf-8')).hexdigest()
     if tool in AUTOMATION_TOOLS:
         encoded = json.dumps(args, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
         # Reusable grants remain exact without persisting form values or task text.
@@ -61,7 +66,23 @@ class PermissionEngine:
         # 专属工具同构，但审批理由要说清是「启动子 Agent」而不是「Skill 工具」。
         self.agent_tools: dict[str, bool] = {}
         self.sandbox.extra_roots = list(self.rules.additional_directories)
+        # 本轮任务范围契约（见 permission/scope.py）：只收窄写入与命令，任何模式
+        # 都不能豁免它。子 Agent 默认继承父级的范围，角色文字不能扩大授权。
+        self._scope: TaskScope | None = None
         self.set_mode(mode or self.rules.default_mode)
+
+    @property
+    def scope(self) -> TaskScope | None:
+        if self._scope is not None:
+            return self._scope
+        return self.parent.scope if self.parent is not None else None
+
+    def set_scope(self, scope: TaskScope | None) -> None:
+        """每轮由 Agent 按用户原话重设；None 表示本轮不设范围围栏。"""
+        self._scope = scope
+
+    def _scope_decision(self, tool: str, args: dict[str, Any]) -> PermissionDecision | None:
+        return scope_gate(self.scope, tool, args, self.sandbox)
 
     def set_mode(self, mode: PermissionMode) -> None:
         if mode not in {"default", "acceptEdits", "plan", "bypassPermissions"}:
@@ -107,6 +128,10 @@ class PermissionEngine:
         """会话与持久化授权共用的键；MCP 工具以工具名为键（参数随调用变化）。"""
         if tool in self.external_tools or tool in self.agent_tools:
             return tool
+        if tool in GIT_TOOL_NAMES:
+            from ..tool.ctx import resolve_path
+            repository = str(self.sandbox.resolve(resolve_path(args.get('path', '.'))))
+            return _content(tool, {**args, 'path': repository})
         return _content(tool, args)
 
     def check(self, tool_name: str, args: dict[str, Any]) -> PermissionDecision:
@@ -130,6 +155,66 @@ class PermissionEngine:
             return PermissionDecision("deny", f"未知工具：{tool_name}", "unknown_tool")
         if not isinstance(args, dict):
             return PermissionDecision("deny", "工具参数必须是对象", "invalid_arguments")
+        if tool in GIT_TOOL_NAMES:
+            try:
+                validate_git(tool, args)
+            except (ValueError, TypeError) as exc:
+                return PermissionDecision('deny', str(exc), 'invalid_arguments')
+            from ..tool.ctx import resolve_path
+            if not self.sandbox.contains(resolve_path(args.get('path', '.'))):
+                return PermissionDecision('deny', 'Git 仓库须在项目或受信任目录内', 'path_outside_project')
+            value = self._grant_value(tool, args)
+            rule = self.rules.evaluate(tool, value)
+            # Respect broad existing shell Git denies as well as typed tool rules.
+            verb = {'stage': 'add', 'unstage': 'restore', 'branches': 'branch', 'remotes': 'remote'}.get(tool[4:], tool[4:])
+            suffix = (' '.join(args.get('paths', [])) or args.get('name') or args.get('remote')
+                      or ('origin' if tool in {'git_push', 'git_pull', 'git_fetch'} else args.get('message', '.')))
+            shell_rules = [self.rules.evaluate('run', command) for command in
+                           ('git ' + verb, 'git ' + verb + ' ' + suffix)]
+            if (rule and rule[0] == 'deny') or any(item and item[0] == 'deny' for item in shell_rules):
+                return PermissionDecision('deny', 'Git 操作被权限规则拒绝', 'rule')
+            if self.mode == 'plan' and tool not in GIT_READ_TOOLS:
+                return PermissionDecision('deny', '规划模式不能修改仓库或同步远端', 'plan_mode_blocked')
+            if tool in GIT_READ_TOOLS:
+                return PermissionDecision('allow', '只读 Git 查询', 'read_only')
+            if self.scope is not None and self.scope.active:
+                return PermissionDecision('ask', '本轮是文档任务，Git 修改超出任务范围', 'task_scope')
+            if rule:
+                return PermissionDecision(cast(PermissionEffect, rule[0]), rule[1], 'rule')
+            if (tool, value) in self._session_allows:
+                return PermissionDecision('allow', '本次会话已允许此 Git 操作', 'session_allow')
+            if self.mode == 'bypassPermissions':
+                return PermissionDecision('allow', 'bypassPermissions 模式', 'mode_allow')
+            return PermissionDecision('ask', '将执行指定 Git 操作；请核对仓库、文件、分支或远端', 'command_confirmation')
+        if tool == 'terminal_screenshot':
+            from ..tool.terminal import validate_terminal
+            try:
+                validate_terminal(args)
+            except (ValueError, TypeError) as exc:
+                return PermissionDecision('deny', str(exc), 'invalid_arguments')
+            # Compose both existing defenses; an allow for the screenshot must
+            # never override a denied command, protected process or output path.
+            decisions = [self.check('run', {key: value for key, value in args.items() if key != 'path'}),
+                         self.check('write', {'path': args['path'], 'content': ''})]
+            denied = next((item for item in decisions if item.effect == 'deny'), None)
+            if denied:
+                return denied
+            if not self.sandbox.contains(args['path']):
+                return PermissionDecision('deny', '截图请保存到项目或受信任目录。', 'path_outside_project')
+            value = _content(tool, args)
+            rule = self.rules.evaluate(tool, value)
+            if rule and rule[0] == 'deny':
+                return PermissionDecision('deny', rule[1], 'rule')
+            scoped = next((item for item in decisions if item.code == 'task_scope'), None)
+            if scoped:
+                return scoped
+            if rule:
+                return PermissionDecision(cast(PermissionEffect, rule[0]), rule[1], 'rule')
+            if (tool, value) in self._session_allows:
+                return PermissionDecision('allow', '本次会话已允许此命令及截图路径', 'session_allow')
+            if all(item.effect == 'allow' for item in decisions):
+                return PermissionDecision('allow', '命令执行与截图保存均已获准', 'mode_allow')
+            return PermissionDecision('ask', '将在独立终端执行指定命令并保存该窗口截图', 'command_confirmation')
         if tool == 'review_ui' and 'reference_path' in args:
             reference = args['reference_path']
             if not isinstance(reference, str) or not reference.strip() or '\0' in reference:
@@ -346,12 +431,21 @@ class PermissionEngine:
         if (tool, value) in self._session_allows:
             return PermissionDecision("allow", "本次会话已允许", "session_allow")
 
+        command_kind_now = None
         if tool == "run" and not args.get('env'):
-            kind = command_kind(args["command"], self.sandbox)
-            if kind == "read_only":
+            command_kind_now = command_kind(args["command"], self.sandbox)
+            if command_kind_now == "read_only":
                 return PermissionDecision("allow", "安全只读命令", "safe_command")
-            if kind == "project_task" and self.mode == "acceptEdits":
-                return PermissionDecision("allow", "帮我批准模式：自动执行项目测试、构建或检查", "project_command")
+
+        # 任务范围契约排在模式放行与项目命令放行之前：完全访问只放宽「确认次数」，
+        # 不放宽「本轮任务范围」。只读命令不受约束——文档任务里读项目是正常的。
+        if tool in WRITE_TOOLS or (tool == "run" and not args.get('env')):
+            scoped = self._scope_decision(tool, args)
+            if scoped is not None:
+                return scoped
+
+        if tool == "run" and command_kind_now == "project_task" and self.mode == "acceptEdits":
+            return PermissionDecision("allow", "帮我批准模式：自动执行项目测试、构建或检查", "project_command")
 
         if tool in READ_TOOLS:
             return PermissionDecision("allow", "只读工具", "read_only")
@@ -365,6 +459,12 @@ class PermissionEngine:
     def request(self, tool_name: str, args: dict[str, Any], decision: PermissionDecision) -> PermissionRequest:
         category = "network" if tool_name in NETWORK_TOOLS else "read" if tool_name in READ_TOOLS else "write" if tool_name in WRITE_TOOLS else "command"
         content = _content(tool_name, args)
+        if tool_name in GIT_TOOL_NAMES:
+            from ..tool.ctx import resolve_path
+            repository = str(self.sandbox.resolve(resolve_path(args.get('path', '.'))))
+            content = tool_name + '\n' + json.dumps({**args, 'path': repository}, ensure_ascii=False, indent=2)
+        if normalize_tool(tool_name) == 'terminal_screenshot':
+            content = f"{args.get('command', '')}\n截图：{args.get('path', '')}\n解释器：{args.get('shell', 'cmd')}"
         if normalize_tool(tool_name) == 'review_ui' and args.get('reference_path'):
             content += '\n参考图：' + args['reference_path']
         return PermissionRequest(tool_name, {str(k): str(v) for k, v in args.items()}, content, decision.reason, category)

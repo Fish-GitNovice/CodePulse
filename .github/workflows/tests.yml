@@ -70,3 +70,59 @@ jobs:
         run: uv sync --locked --extra test
       - name: Run regressions with isolated Qt lifetimes
         run: uv run --locked --extra test python scripts/run_regressions.py --group ${{ matrix.group }}
+
+  auth:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: codepulse_test
+          POSTGRES_PASSWORD: isolated-ci-only
+          POSTGRES_DB: codepulse_auth_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U codepulse_test -d codepulse_auth_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      AUTH_ENV: test
+      AUTH_SECRET_KEY: isolated-auth-ci-only
+      AUTH_PUBLIC_ORIGIN: http://127.0.0.1:8766
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with:
+          version: "0.12.10"
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install auth service dependencies
+        run: |
+          uv venv
+          uv pip install -r services/auth/requirements.txt
+      - name: Auth regressions with SQLite
+        env:
+          AUTH_DATABASE_URL: ""
+        run: uv run --no-project python services/auth/manage.py test auth_service --noinput
+      - name: Auth regressions with PostgreSQL (including concurrency)
+        env:
+          AUTH_DATABASE_URL: postgresql://codepulse_test:isolated-ci-only@127.0.0.1:5432/codepulse_auth_test
+        run: uv run --no-project python services/auth/manage.py test auth_service --noinput
+
+  distribution:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with:
+          version: "0.12.10"
+          python-version: "3.12"
+          enable-cache: true
+      - name: Build wheel from source distribution
+        run: uv build --out-dir dist
+      - name: Check distribution contents
+        run: uv run --no-project python scripts/check_distributions.py dist
+      - name: Windows auth launcher and protected storage
+        run: uv run --no-project --with-requirements services/auth/requirements.txt python -m unittest discover -s services/auth -p test_local_service.py

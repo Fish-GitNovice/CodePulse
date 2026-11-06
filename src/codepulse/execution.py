@@ -34,7 +34,9 @@ def mutation_uncertain(result, read_only=False):
             'tool_filtered', 'path_outside_project', 'plan_mode_blocked', 'file_not_found', 'not_a_file',
             'file_exists', 'shell_unavailable', 'shell_start_error', 'process_protected', 'video_generation_not_configured',
             'video_generation_config_error', 'image_generation_not_configured', 'project_instructions_required',
-            'automation_precondition', 'local_state_changed', 'user_steering_pending'}
+            'automation_precondition', 'local_state_changed', 'user_steering_pending',
+            'git_unavailable', 'not_a_repository', 'git_nothing_staged', 'git_conflict',
+            'git_dirty_worktree', 'git_remote_missing'}
     return result.is_error and not read_only and result.code not in safe
 
 

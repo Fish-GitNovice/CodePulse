@@ -51,6 +51,16 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/codepulse"]
 
+[tool.hatch.build.targets.sdist]
+# Ship reproducible sources, never local recordings, sessions or database files.
+include = [
+    "/src", "/tests", "/scripts", "/services", "/deploy", "/schema",
+    "/mcp_servers", "/docs", "/.github", "/README.md", "/CODEPULSE.md",
+    "/pyproject.toml", "/uv.lock", "/start_codepulse*.bat",
+    "/evals/*.py", "/evals/*.md", "/evals/*.json", "/evals/*.yaml",
+]
+exclude = ["**/__pycache__", "**/*.pyc", "**/.codepulse", "**/.pytest_cache", "**/*.sqlite3"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 

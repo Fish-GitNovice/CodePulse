@@ -44,7 +44,7 @@ _LAZY_TOOLS = {
 }
 
 
-def __getattr__(name: str):
+def __getattr__(name: str) -> Any:
     module = _LAZY_TOOLS.get(name)
     if module is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -60,7 +60,7 @@ __all__ = ["BaseTool", "DEFAULT_BASH_TIMEOUT", "DEFAULT_TIMEOUT", "MAX_BASH_TIME
 _VALIDATION = None
 
 
-def _validation():
+def _validation() -> tuple[Any, Any, Any]:
     """jsonschema 只在真正校验工具参数时才需要。
 
     注册中心在启动期就要建好，但 schema 校验一次都不会发生；把这三个导入
@@ -236,6 +236,8 @@ def new_default_registry(cwd: Path | str | None = None, sandbox: PathSandbox | N
     from .ui_review import ReviewUI
     from .web import WebFetch, WebSearch
     from .weather import GetWeather
+    from .terminal import TerminalScreenshot
+    from .git import git_tools
 
     for cls in (ReadFile, ReadImage, ReviewUI, ReadDocumentImage, ValidateFile, WriteFile, EditFile):
         registry.register(cls(root, sandbox=registry.sandbox))
@@ -246,6 +248,9 @@ def new_default_registry(cwd: Path | str | None = None, sandbox: PathSandbox | N
     registry.register(GenerateImage(root, sandbox=registry.sandbox))
     registry.register(GenerateVideo(root, sandbox=registry.sandbox))
     registry.register(Bash(root, sandbox=registry.sandbox, timeout=bash_timeout))
+    registry.register(TerminalScreenshot(root, sandbox=registry.sandbox))
+    for tool in git_tools(root, registry.sandbox):
+        registry.register(tool)
     for cls in (Glob, Grep):
         registry.register(cls(root, sandbox=registry.sandbox))
     registry.register(AskUser())

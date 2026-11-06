@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 
 from .toolnames import canonical_tool_name
+from .git_specs import GIT_TOOL_NAMES, GIT_TITLES
 
 # 用户可在设置里逐个开关的内置工具。顺序即设置面板里的显示顺序。
 BUILTIN_TOOLS: tuple[str, ...] = (
@@ -28,6 +29,8 @@ BUILTIN_TOOLS: tuple[str, ...] = (
     "write",
     "edit",
     "run",
+    "terminal_screenshot",
+    *GIT_TOOL_NAMES,
     "start_preview",
     "find",
     "search",
@@ -41,6 +44,7 @@ BUILTIN_TOOLS: tuple[str, ...] = (
 # 所有内置工具统一使用中文动作名；注册名和模型调用协议保持不变。
 # 未登记的第三方工具保留原名，便于辨认具体服务。
 TOOL_VOCABULARY: dict[str, tuple[str, str]] = {
+    **{name: (title, 'Git') for name, title in GIT_TITLES.items()},
     'discover_tools': ('选择工具', '协作'),
     'ask_user': ('补充必要信息', '对话'),
     'update_plan': ('更新计划', '任务'),
@@ -58,6 +62,7 @@ TOOL_VOCABULARY: dict[str, tuple[str, str]] = {
     "edit": ("编辑", "编辑"),
     "deliver": ("交付产物", "交付"),
     "run": ("运行", "Shell"),
+    "terminal_screenshot": ("截取终端运行画面", "Shell"),
     "find": ("查找", "搜索"),
     "search": ("搜索", "搜索"),
     "web_search": ("搜索网页", "联网"),
@@ -90,6 +95,7 @@ TOOL_VOCABULARY: dict[str, tuple[str, str]] = {
 UNKNOWN_TOOL = "工具"
 
 _CATEGORY_ICONS = {
+    'Git': 'terminal',
     '对话': 'tool_message', '验收': 'tool_check', '任务': 'list',
     '文件': 'file', '图片': 'image', '文档': 'image', '视频': 'tool_video',
     '编辑': 'tool_edit', '交付': 'folder', 'Shell': 'terminal',

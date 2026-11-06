@@ -83,6 +83,7 @@ def workspace_outline_path(painter, rect, radius: float = WORKSPACE_CORNER_RADIU
 
 
 ICONS = {
+    "account_person": '<circle cx="12" cy="8" r="3.2"/><path d="M5.7 20v-1.6a6.3 6.3 0 0 1 12.6 0V20"/>',
     "tool_edit": '<path d="m15.5 4.5 4 4M4 20l4.5-1L20 7.5a2.8 2.8 0 0 0-4-4L4.5 15Z"/>'
                  '<path d="m4.5 15 4.5 4"/>',
     "tool_check": '<path d="M9 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4M9 12l4 4L22 5"/>',
@@ -1005,9 +1006,9 @@ class FileWorkspace(QWidget):
         view.setSpacing(0)
         self.viewer_bar = QWidget()
         self.viewer_bar.setObjectName("workspaceViewerBar")
-        set_ui_height(self.viewer_bar, 52)
+        set_ui_height(self.viewer_bar, 36)
         toolbar = QHBoxLayout(self.viewer_bar)
-        toolbar.setContentsMargins(18, 8, 12, 8)
+        toolbar.setContentsMargins(18, 4, 12, 4)
         toolbar.setSpacing(8)
         self.viewer_name = QLabel("文件预览")
         self.viewer_name.setObjectName("workspaceFileTitle")
@@ -1117,6 +1118,18 @@ class FileWorkspace(QWidget):
         self.change_totals = DiffStatsLabel('暂无文件改动')
         self.change_totals.setObjectName('workspaceChangeTotals')
 
+        from .desktop_git_controls import GitControls
+        self.git_controls = GitControls(self.changes_page)
+        self._git_diff_override = None
+        self._git_selected_path = None
+        self.git_controls.changed.connect(self._git_changed)
+        self.git_controls.patch_ready.connect(self._git_patch)
+        self.git_controls.selection_changed.connect(self._git_selection)
+        self.git_controls.commit_requested.connect(self._git_commit_preview)
+        self.git_controls.file_activated.connect(lambda path: self.open_file(self._root / path)
+                                                 if (self._root / path).is_file() else None)
+        self.git_controls.session_requested.connect(lambda: self.change_source.setCurrentIndex(0))
+
         self.change_data = QWidget()
         self.change_data.setObjectName('workspaceChangeData')
         split_layout = QHBoxLayout(self.change_data)
@@ -1128,6 +1141,7 @@ class FileWorkspace(QWidget):
         self.change_sidebar = QWidget()
         self.change_sidebar.setObjectName('workspaceChangeSidebar')
         self.change_sidebar.setMinimumWidth(150)
+        self.change_splitter.addWidget(self.git_controls)
         left = QVBoxLayout(self.change_sidebar)
         left.setContentsMargins(16, 30, 12, 12)
         left.setSpacing(6)
@@ -1154,8 +1168,9 @@ class FileWorkspace(QWidget):
         self.change_detail_body = QWidget()
         self.change_detail.addWidget(self.change_detail_body)
         self.change_splitter.addWidget(self.change_detail)
-        self.change_splitter.setStretchFactor(1, 1)
-        self.change_splitter.setSizes([250, 390])
+        self.change_sidebar.hide()
+        self.change_splitter.setStretchFactor(2, 1)
+        self.change_splitter.setSizes([260, 0, 440])
         self._change_layout = QVBoxLayout(self.change_detail_body)
         self._change_layout.setContentsMargins(0, 0, 0, 0)
         self._change_layout.setSpacing(0)
@@ -1200,6 +1215,14 @@ class FileWorkspace(QWidget):
         self.diff.setPlaceholderText("当前会话暂无文件变更")
         self.diff_highlighter = DiffHighlighter(self.diff.document())
         self._change_layout.addWidget(self.change_actions)
+        self.git_diff_title = QLabel()
+        self.git_diff_title.setObjectName('workspaceMuted')
+        self.git_diff_title.setMinimumWidth(0)
+        self.git_diff_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.git_diff_title.setContentsMargins(14, 8, 14, 8)
+        self.git_diff_title.setTextFormat(Qt.TextFormat.PlainText)
+        self.git_diff_title.hide()
+        self._change_layout.addWidget(self.git_diff_title)
         self._change_layout.addWidget(self.diff, 1)
         self._update_change_state()
         self.pages.addWidget(self.changes_page)
@@ -1384,6 +1407,7 @@ class FileWorkspace(QWidget):
         drop_item_focus_ring(self.tree)
         drop_item_focus_ring(self.results)
         self.home.sync_theme()
+        self.git_controls.apply_palette()
         for browser in self._browser_pages:
             browser.sync_theme()
         if hasattr(self, "paginated_preview"):
@@ -1589,6 +1613,8 @@ class FileWorkspace(QWidget):
         project_changed = root != self._root
         if project_changed:
             self._root = root
+            self._git_selected_path = self._git_diff_override = None
+            self.git_diff_title.hide()
             self._invalidate("preview")
             self.active_path = None
             self._image = self.canvas.image = None
@@ -1669,6 +1695,8 @@ class FileWorkspace(QWidget):
         if self._tab_kind(self.tabs.currentIndex()) == self.TAB_FILE and self.active_path is not None:
             self._load_preview(self.active_path)
         self.sync_context()
+        if self._showing_changes and self.change_source.currentIndex() == 1:
+            self.git_controls.refresh(force=True)
         self.host._set_status('已刷新文件与变更', timeout_ms=1600)
 
     def _invalidate(self, kind):
@@ -2351,6 +2379,8 @@ class FileWorkspace(QWidget):
         # 标签页可能在 sync_context 之前就被点开（「查看变更」不依赖面板已同步）。
         if self._root is None or self._context is None or self._pending("changes"):
             return
+        if self.change_source.currentIndex() == 1:
+            self.git_controls.set_root(self._root)
         if self.change_source.currentIndex() == 2:
             self._completed(('changes', self._tickets['changes'], (self._turn_changes or [], 0), ''))
             return
@@ -2362,7 +2392,11 @@ class FileWorkspace(QWidget):
         else:
             self._submit("changes", lambda cancel: session_changes(root, session_id, cancel, cache))
 
-    def _change_source(self, index):
+    def _change_source(self, index, *, restore_selection=True):
+        self.git_controls.setVisible(index == 1)
+        self.change_sidebar.setVisible(index != 1)
+        self.git_diff_title.setVisible(index == 1 and bool(self._git_selected_path))
+        self._git_diff_override = None
         self._invalidate('changes')
         self.change_rows = []
         self.change_list.clear()
@@ -2374,6 +2408,53 @@ class FileWorkspace(QWidget):
         self.changes_caption.setText('正在读取文件变更…')
         self._update_change_state(loading=True)
         self._load_changes()
+        if index == 1 and restore_selection and self.git_controls.selected:
+            self.git_controls.preview_file(*self.git_controls.selected)
+
+    def _git_changed(self):
+        if self.change_source.currentIndex() == 1:
+            self._git_cache.clear()
+            self._change_source(1, restore_selection=False)
+
+    def _git_patch(self, patch):
+        if self.change_source.currentIndex() != 1:
+            return
+        self._git_diff_override = (self.change_list.currentRow(), patch)
+        self.change_detail.setCurrentWidget(self.change_detail_body)
+        self.open_changed.setEnabled(bool(self._git_selected_path))
+        self.diff.set_patch(patch)
+
+    def _git_commit_preview(self, title):
+        """提交历史里的选中项：标题写明是哪次提交，内容等差异读回来再填。"""
+        self._git_selected_path = ''
+        if self.change_source.currentIndex() != 1:
+            return
+        self._git_diff_override = None
+        self.diff.clear()
+        self.open_changed.setEnabled(False)
+        self.git_diff_title.setText(title)
+        self.git_diff_title.setToolTip(title)
+        self.git_diff_title.show()
+        self.change_prompt.setText('正在读取提交改动…')
+        self.change_detail.setCurrentWidget(self.change_prompt)
+
+    def _git_selection(self, path, staged):
+        self._git_selected_path = path
+        if self.change_source.currentIndex() != 1:
+            return
+        self._git_diff_override = None
+        self.diff.clear()
+        if not path:
+            self.git_diff_title.hide()
+            self.open_changed.setEnabled(False)
+            self.change_detail.setCurrentWidget(self.change_prompt)
+            return
+        self.git_diff_title.setText(path + ('  ·  暂存区' if staged else '  ·  工作区'))
+        self.git_diff_title.setToolTip(path)
+        self.git_diff_title.show()
+        self.open_changed.setEnabled(True)
+        self.change_prompt.setText('正在读取差异…')
+        self.change_detail.setCurrentWidget(self.change_prompt)
 
     def _set_change_title(self, count):
         """在标签提示中保留文件数量。"""
@@ -2414,12 +2495,15 @@ class FileWorkspace(QWidget):
                 control.setVisible(has_rows)
 
     def _place_change_list(self):
+        from .desktop_typography import ui_px
         # Change review owns its sidebar independently of the optional file tree.
         self.file_views.setCurrentWidget(self.results if self.search.text().strip() else self.tree)
         if hasattr(self, 'change_splitter'):
             narrow = self.width() < 420
             self.change_splitter.setOrientation(Qt.Orientation.Vertical if narrow else Qt.Orientation.Horizontal)
             self.change_sidebar.setMaximumHeight(200 if narrow else 16_777_215)
+            self.git_controls.set_compact(narrow)
+            self.git_controls.setMaximumHeight(ui_px(340) if narrow else 16_777_215)
 
     def _close_change_menu(self):
         if popup_open(self.change_menu_popup):
@@ -2466,6 +2550,13 @@ class FileWorkspace(QWidget):
         self._leave_compact_explorer()
 
     def open_selected_change(self):
+        if self.change_source.currentIndex() == 1 and self._git_selected_path:
+            path = self._root / self._git_selected_path
+            if path.is_file():
+                self.open_file(path)
+            else:
+                self.host._set_status('该文件已删除，仍可查看变更内容')
+            return
         self._open_change_row(self.change_list.currentRow())
 
     def _open_change_row(self, index):
@@ -2552,6 +2643,15 @@ class FileWorkspace(QWidget):
         self._attach_text(str(self._root / (source + '变更.patch')), content)
 
     def _select_change(self, index):
+        if self.change_source.currentIndex() == 1 and self._git_diff_override is not None:
+            selected_index, patch = self._git_diff_override
+            if index == selected_index or self._git_selected_path:
+                self.change_detail.setCurrentWidget(self.change_detail_body)
+                self.open_changed.setEnabled(bool(self._git_selected_path) or index >= 0)
+                if self.diff.toPlainText() != patch:
+                    self.diff.set_patch(patch)
+                return
+            self._git_diff_override = None
         selected = 0 <= index < len(self.change_rows)
         self.change_detail.setCurrentWidget(self.change_detail_body if selected else self.change_prompt)
         self.open_changed.setEnabled(selected)
