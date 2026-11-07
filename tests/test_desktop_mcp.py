@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+from codepulse.desktop import PROJECT_ROOT
 from codepulse.desktop.shell import desktop_loop
 from codepulse.desktop.settings import desktop_mcp
 from codepulse.config import load_mcp_servers
@@ -196,7 +197,7 @@ def test_session_connection_trust_is_volatile_and_requires_exact_config(configur
 
 def test_only_exact_app_bundled_servers_skip_connection_prompt(tmp_path):
     from codepulse.config import MCPServerConfig
-    root = Path(desktop_mcp.__file__).resolve().parents[2]
+    root = PROJECT_ROOT
     weather = MCPServerConfig("weather", "stdio", command=".venv/Scripts/python.exe",
                               args=("mcp_servers/weather_server.py",))
     fetch = MCPServerConfig("fetch", "stdio", command=".venv/Scripts/python.exe",
@@ -212,7 +213,7 @@ def test_only_exact_app_bundled_servers_skip_connection_prompt(tmp_path):
 
 def test_bundled_weather_connects_without_prompt(monkeypatch):
     from codepulse.config import MCPServerConfig
-    root = Path(desktop_mcp.__file__).resolve().parents[2]
+    root = PROJECT_ROOT
     weather = MCPServerConfig("weather", "stdio", command=".venv/Scripts/python.exe",
                               args=("mcp_servers/weather_server.py",))
     monkeypatch.setattr(desktop_mcp, "load_mcp_servers", lambda _root: [weather])
