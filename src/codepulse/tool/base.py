@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from ..permission.sandbox import PathSandbox, SandboxViolation
+from ..permission.sandbox import PathSandbox, SandboxViolation as SandboxViolation
 from ..llm import ImageBlock
 from .ctx import resolve_path
 
