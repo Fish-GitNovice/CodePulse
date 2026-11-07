@@ -101,3 +101,6 @@ src/codepulse/assets/wallpapers/tako.mp4
 # 工具侧的规划草稿与一次性临时 home（排查用，非源码）
 .zcode/
 _tmp_home/
+
+# 测试运行时写出的 QSettings 探针文件（每次跑都会重建）
+tests/_theme_probe.ini

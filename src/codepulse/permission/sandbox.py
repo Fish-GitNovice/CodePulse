@@ -11,6 +11,17 @@ import os
 from contextlib import contextmanager
 from pathlib import Path
 
+class SandboxViolation(PermissionError):
+    """沙箱/权限边界的哨兵异常。
+
+    ``BaseTool.path`` 对项目外路径抛出它；权限策略类拒绝（verification、
+    static_preview）与 Git 仓库越界检查也用它，以保持 ``path_outside_project``
+    分类。必须与 ``PermissionError`` 区分开：Windows 上文件被占用（WinError
+    32/5）抛的也是 ``PermissionError``，那是真实 IO 错误，标成"路径在项目外"
+    会把模型引向换路径重试，而它其实应该等文件释放。
+    """
+
+
 _call_grants: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar("codepulse_call_grants", default=frozenset())
 
 

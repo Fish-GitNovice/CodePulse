@@ -12,7 +12,7 @@ from typing import Any
 
 from .git_safety import config_environment, inspection_environment
 from .git_specs import validate_git
-from .permission.sandbox import PathSandbox
+from .permission.sandbox import PathSandbox, SandboxViolation
 from .process_runtime import run_process
 
 class GitError(Exception):
@@ -81,7 +81,7 @@ class GitRepository:
         path = Path(value).expanduser()
         path = (path if path.is_absolute() else self.cwd / path).resolve()
         if not self.sandbox.contains(path):
-            raise PermissionError('仓库目录超出项目或受信任目录')
+            raise SandboxViolation('仓库目录超出项目或受信任目录')
         return path
 
     async def root(self, value: str) -> Path:
@@ -95,7 +95,7 @@ class GitRepository:
             raise GitError('not_a_repository', '当前目录不是 Git 工作仓库；可使用 git_init 或 git_clone。')
         root = Path(_decode(probe.stdout).strip()).resolve()
         if not self.sandbox.contains(root):
-            raise PermissionError('检测到仓库根目录在项目外；请直接打开该仓库或加入受信任目录。')
+            raise SandboxViolation('检测到仓库根目录在项目外；请直接打开该仓库或加入受信任目录。')
         return root
 
     def paths(self, root: Path, values: list[str]) -> list[str]:
@@ -107,7 +107,7 @@ class GitRepository:
             full = (root / candidate).resolve()
             if (not full.is_relative_to(root) or not self.sandbox.contains(full)
                     or any(part.casefold() == '.git' for part in candidate.parts)):
-                raise PermissionError('文件路径超出仓库或指向 Git 内部目录')
+                raise SandboxViolation('文件路径超出仓库或指向 Git 内部目录')
             result.append(full.relative_to(root).as_posix() or '.')
         return result
 

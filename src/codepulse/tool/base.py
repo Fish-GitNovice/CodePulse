@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from ..permission.sandbox import PathSandbox
+from ..permission.sandbox import PathSandbox, SandboxViolation
 from ..llm import ImageBlock
 from .ctx import resolve_path
 
@@ -20,16 +20,9 @@ MAX_CONTENT = 256 * 1024
 MAX_EDIT_BYTES = 16 * 1024 * 1024
 MAX_RESULTS = 100
 
-
-class SandboxViolation(PermissionError):
-    """沙箱/权限边界的哨兵异常。
-
-    ``BaseTool.path`` 对项目外路径抛出它；权限策略类拒绝（verification、
-    static_preview）也用它保持 ``path_outside_project`` 分类。必须与
-    ``PermissionError`` 区分开：Windows 上文件被占用（WinError 32/5）抛的
-    也是 ``PermissionError``，那是真实 IO 错误，标成"路径在项目外"会把
-    模型引向换路径重试，而它其实应该等文件释放。
-    """
+# ``SandboxViolation`` 定义在 permission/sandbox.py：它是沙箱边界的哨兵异常，
+# 由工具层、权限策略层与 Git 运行时共同抛出，放在工具层会让后两者反向依赖工具包。
+# 这里保留同名导入，是因为历史调用点（verification / static_preview）从 tool.base 取它。
 
 
 def truncate(text: str, limit: int = MAX_CONTENT) -> str:
