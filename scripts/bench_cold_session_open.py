@@ -23,7 +23,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from PySide6.QtCore import QEvent, QObject, QSettings, Qt, QTimer
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_glass, desktop_conversations, sessions
+from codepulse import sessions
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.chat import desktop_conversations
 
 
 def main():
@@ -36,7 +38,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     source = args.archive.resolve()
     if args.eager_history:
-        from codepulse.desktop_stream import StreamRenderer
+        from codepulse.desktop.chat.desktop_stream import StreamRenderer
         StreamRenderer.begin_history = lambda self: None
     with tempfile.TemporaryDirectory(prefix="codepulse-cold-open-") as temporary:
         root = Path(temporary)

@@ -21,9 +21,9 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from bench_busy_chat import desktop_host
-from codepulse.desktop_background_state import apply_saved_background
-from codepulse.desktop_chat import ChatTextBrowser, TranscriptViewport
-from codepulse.desktop_typography import load_bundled_fonts
+from codepulse.desktop.theme.desktop_background_state import apply_saved_background
+from codepulse.desktop.chat.desktop_chat import ChatTextBrowser, TranscriptViewport
+from codepulse.desktop.theme.desktop_typography import load_bundled_fonts
 
 
 def reply(kind, blocks):

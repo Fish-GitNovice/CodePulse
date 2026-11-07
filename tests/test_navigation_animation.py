@@ -4,8 +4,8 @@ from PySide6.QtCore import QAbstractAnimation
 from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QApplication, QWidget
 
-from codepulse.desktop_navigation_animation import HeightDisclosure
-from codepulse.desktop_ui import ChevronAnimator
+from codepulse.desktop.shell.desktop_navigation_animation import HeightDisclosure
+from codepulse.desktop.theme.desktop_ui import ChevronAnimator
 
 
 @pytest.fixture(params=[False, True])

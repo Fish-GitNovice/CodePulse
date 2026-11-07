@@ -8,8 +8,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 from codepulse.agent import Agent
-from codepulse.desktop_clarification import pending_question, show_question
-from codepulse.desktop_events import Finished, ModelEvent
+from codepulse.desktop.chat.desktop_clarification import pending_question, show_question
+from codepulse.desktop.desktop_events import Finished, ModelEvent
 from codepulse.llm import StreamEnd, ToolCallComplete
 from codepulse.permission import PermissionEngine
 from codepulse.sessions import load_session

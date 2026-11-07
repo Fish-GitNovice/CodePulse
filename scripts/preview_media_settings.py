@@ -13,8 +13,8 @@ from PySide6.QtWidgets import QApplication, QListWidget, QScrollArea
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / 'scripts'))
 from _desktop_qa import isolate_desktop_settings
-from codepulse import desktop_glass
-from codepulse.desktop_typography import load_bundled_fonts, text_font
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.theme.desktop_typography import load_bundled_fonts, text_font
 
 theme = sys.argv[1] if len(sys.argv) > 1 else 'light'
 sandbox = isolate_desktop_settings(theme=theme, copy_current=False)
@@ -34,7 +34,7 @@ QTest.qWait(40)
 
 window._open_settings_now()
 assert window._settings_dialog is not None
-from codepulse.desktop_preferences_ui import category_row
+from codepulse.desktop.settings.desktop_preferences_ui import category_row
 window._settings_dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(category_row('models'))
 app.processEvents()
 QTest.qWait(60)

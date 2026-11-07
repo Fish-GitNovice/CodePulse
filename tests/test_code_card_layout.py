@@ -9,7 +9,7 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_glass
+from codepulse.desktop import desktop_glass
 from codepulse.history_window import (
     ASSISTANT_PREVIEW_CHARS,
     FENCE_OVERSHOOT_CHARS,
@@ -109,8 +109,8 @@ def right_edge(widget, ancestor):
 @pytest.mark.parametrize('streamed', [False, True])
 @pytest.mark.parametrize('prefix', ['', '检查结果如下。\n\n'])
 def test_result_card_has_balanced_vertical_padding(qapp, language, palette, streamed, prefix):
-    from codepulse import desktop_theme as theme
-    from codepulse.desktop_chat import ChatMessage
+    from codepulse.desktop.theme import desktop_theme as theme
+    from codepulse.desktop.chat.desktop_chat import ChatMessage
     from PySide6.QtGui import QTextCursor
 
     before = theme.current()
@@ -245,7 +245,7 @@ def test_code_copy_icon_only_appears_for_the_hovered_card(window, qapp):
 
 
 def test_code_card_uses_a_white_surface_and_reference_syntax_colours(window, qapp):
-    from codepulse import desktop_theme
+    from codepulse.desktop.theme import desktop_theme
 
     assert window._apply_settings(
         replace(window.preferences, theme="light"), changed_fields={"theme"}
@@ -390,7 +390,7 @@ def test_restoring_a_huge_code_answer_does_not_storm_the_document(window, qapp, 
     # 前提：整块代码确实在预览里落屏（否则这个回归就白测了）。
     assert ASSISTANT_PREVIEW_CHARS < cut <= ASSISTANT_PREVIEW_CHARS + FENCE_OVERSHOOT_CHARS
 
-    from codepulse import desktop_chat
+    from codepulse.desktop.chat import desktop_chat
 
     full_passes = []
     original = desktop_chat.ChatMessage._refresh_code_overlays
@@ -519,7 +519,7 @@ def test_transcript_scroll_keeps_card_and_copy_button_attached_to_the_message(wi
 
 
 def test_transcript_scrollbar_uses_a_thin_transparent_handle(window, qapp):
-    from codepulse.desktop_chat import RevealScrollBar
+    from codepulse.desktop.chat.desktop_chat import RevealScrollBar
 
     bar = window.transcript.verticalScrollBar()
     assert isinstance(bar, RevealScrollBar)
@@ -538,7 +538,7 @@ def test_transcript_scrollbar_uses_a_thin_transparent_handle(window, qapp):
 
 
 def test_transcript_scrollbar_reveals_only_while_hovered(window, qapp):
-    from codepulse.desktop_chat import RevealScrollBar
+    from codepulse.desktop.chat.desktop_chat import RevealScrollBar
 
     bar = window.transcript.verticalScrollBar()
     assert isinstance(bar, RevealScrollBar)
@@ -555,7 +555,7 @@ def test_transcript_scrollbar_reveals_only_while_hovered(window, qapp):
 
 def test_transcript_scrollbar_darkens_when_the_handle_is_hovered(window, qapp):
     """色档与左侧栏一致：显形是 faint，压到把手上再深一档 muted。"""
-    from codepulse.desktop_chat import RevealScrollBar
+    from codepulse.desktop.chat.desktop_chat import RevealScrollBar
 
     bar = window.transcript.verticalScrollBar()
     assert isinstance(bar, RevealScrollBar)

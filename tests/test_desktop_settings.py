@@ -11,7 +11,7 @@ import sys
 import pytest
 from PySide6.QtCore import QByteArray, QSettings
 
-from codepulse import desktop_settings
+from codepulse.desktop.settings import desktop_settings
 
 
 def legacy_settings(path, *, theme="dark", wallpaper="blue.png"):
@@ -135,7 +135,7 @@ def test_independent_process_with_other_legacy_values_reads_same_profile(tmp_pat
 import json
 import sys
 from PySide6.QtCore import QSettings
-from codepulse.desktop_settings import open_desktop_settings
+from codepulse.desktop.settings.desktop_settings import open_desktop_settings
 legacy = QSettings(sys.argv[2], QSettings.Format.IniFormat)
 settings = open_desktop_settings(sys.argv[1], legacy=legacy)
 print(json.dumps({
@@ -159,7 +159,8 @@ print(json.dumps({
 
 
 def prepare_qa_helper(monkeypatch, canonical):
-    from codepulse import desktop_glass, desktop_panels
+    from codepulse.desktop import desktop_glass
+    from codepulse.desktop.shell import desktop_panels
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     helper = importlib.import_module("_desktop_qa")

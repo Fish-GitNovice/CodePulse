@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel, QPushButton
 
-from codepulse.desktop_git_controls import GitControls
+from codepulse.desktop.workspace.desktop_git_controls import GitControls
 from test_desktop_workspace import qapp, window, wait_until
 
 
@@ -67,7 +67,7 @@ def test_changes_page_real_stage_review_unstage_commit(window, tmp_path):
 def test_git_panel_initialization_and_errors(qapp, tmp_path, monkeypatch):
     from types import SimpleNamespace
     clock = [100]
-    monkeypatch.setattr('codepulse.desktop_git_controls.time', SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr('codepulse.desktop.workspace.desktop_git_controls.time', SimpleNamespace(monotonic=lambda: clock[0]))
     panel = GitControls()
     panel.resize(650, 400)
     panel.show()
@@ -119,7 +119,7 @@ def test_branch_and_remote_buttons_use_real_git(qapp, tmp_path, monkeypatch):
     panel.set_root(root)
     wait_git(panel)
     answers = iter([('feature/ui', True), ('origin', True), (str(remote), True)])
-    monkeypatch.setattr('codepulse.desktop_git_controls.QInputDialog.getText', lambda *_a, **_kw: next(answers))
+    monkeypatch.setattr('codepulse.desktop.workspace.desktop_git_controls.QInputDialog.getText', lambda *_a, **_kw: next(answers))
     click_menu(panel, panel.more, '新建分支…')
     wait_git(panel)
     click_menu(panel, panel.branch, 'feature/ui')
@@ -210,7 +210,7 @@ def test_integrated_source_control_themes_and_partial_staging(window, qapp):
     for name in ('light', 'dark'):
         window._preview_appearance(replace(window.preferences, theme=name), {'theme'})
         qapp.processEvents()
-        from codepulse import desktop_theme
+        from codepulse.desktop.theme import desktop_theme
         assert desktop_theme.current() == name
         assert workspace.open_changed.isEnabled()
         assert panel.width() >= 200

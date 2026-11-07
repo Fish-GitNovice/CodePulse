@@ -16,9 +16,9 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QApplication, QDialog, QFrame, QLabel, QPushButton,
                                QVBoxLayout, QWidget)
 
-from codepulse import desktop_models
+from codepulse.desktop.settings import desktop_models
 from codepulse.config import ConfigError, ProviderConfig, project_config_path
-from codepulse.desktop_models import ModelsPage
+from codepulse.desktop.settings.desktop_models import ModelsPage
 from codepulse.provider_catalog import CUSTOM_PROVIDER_KEY
 
 
@@ -83,7 +83,7 @@ def test_page_lists_every_provider_in_the_active_combo(qapp, tmp_path):
 
 
 def test_model_titles_are_consistent_without_changing_selected_ids(qapp, tmp_path):
-    from codepulse.desktop_model_picker import ModelReasoningSelector
+    from codepulse.desktop.chat.desktop_model_picker import ModelReasoningSelector
 
     entries = [provider('glm', 'glm5.2'), provider('mini', 'minimax2.5'),
                provider('dated', 'deepseek-v4.1-flash-1017'),

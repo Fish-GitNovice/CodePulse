@@ -5,7 +5,7 @@ from PySide6.QtGui import QDesktopServices, QHelpEvent, QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
-from codepulse.desktop_chat import ResultLink, search_card
+from codepulse.desktop.chat.desktop_chat import ResultLink, search_card
 
 
 @pytest.fixture(scope='module')

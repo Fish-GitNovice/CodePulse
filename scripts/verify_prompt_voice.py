@@ -45,7 +45,7 @@ def main() -> int:
     # 只验证生成结果会高估残留。这里照 desktop_loop 的方式补上同一路配置。
     reviewer = None
     try:
-        from codepulse.desktop_loop import DesktopProvider
+        from codepulse.desktop.shell.desktop_loop import DesktopProvider
         from codepulse.reasoning import background_config
 
         review_config = background_config(provider_cfg, max_output_tokens=1024)

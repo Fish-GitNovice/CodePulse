@@ -15,7 +15,7 @@ from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPen
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
-from codepulse import desktop_glass
+from codepulse.desktop import desktop_glass
 from _desktop_qa import isolate_desktop_settings
 
 mode = sys.argv[1] if len(sys.argv) > 1 else 'after'

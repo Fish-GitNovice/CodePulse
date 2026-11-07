@@ -23,7 +23,7 @@ from PIL import Image
 from PySide6.QtCore import QPoint
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_glass  # noqa: E402
+from codepulse.desktop import desktop_glass  # noqa: E402
 from _desktop_qa import isolate_desktop_settings  # noqa: E402
 
 OUT = Path(".codepulse/ui-preview/caption").resolve()

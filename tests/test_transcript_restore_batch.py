@@ -9,7 +9,7 @@ from PySide6.QtCore import QEvent, QObject, QPoint
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
-from codepulse.desktop_chat import ChatTranscript
+from codepulse.desktop.chat.desktop_chat import ChatTranscript
 from codepulse.preferences import Preferences
 
 

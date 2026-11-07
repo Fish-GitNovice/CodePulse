@@ -1,0 +1,121 @@
+"""Reload the active model catalogue after external config edits."""
+from pathlib import Path
+
+from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer
+
+from codepulse.config import config_version, project_config_path, user_config_path
+
+# `Path.resolve()` goes through Win32 realpath, which opens a handle per call and
+# is slow when a filter driver (AV) sits in front of the directory. The poll runs
+# every second, so resolve each binding once and reuse it. A rename changes the
+# input string and therefore the key, so the cache cannot go stale silently.
+_RESOLVED: dict[str, Path] = {}
+
+
+def _resolved(path) -> Path:
+    path = Path(path)
+    key = str(path)
+    cached = _RESOLVED.get(key)
+    if cached is not None:
+        return cached
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path.absolute()
+    if len(_RESOLVED) > 32:
+        _RESOLVED.clear()
+    _RESOLVED[key] = resolved
+    return resolved
+
+
+class ModelConfigWatch(QObject):
+    """Debounce saves, rearm replaced files, and defer changes during a turn."""
+
+    def __init__(self, host):
+        super().__init__(host)
+        self.host = host
+        self._closed = False
+        self._seen = None
+        self._version_token = None
+        self._version = None
+        self.watcher = QFileSystemWatcher(self)
+        self.debounce = QTimer(self)
+        self.debounce.setSingleShot(True)
+        self.debounce.setInterval(200)
+        self.debounce.timeout.connect(self.check_now)
+        self.watcher.fileChanged.connect(self._schedule)
+        self.watcher.directoryChanged.connect(self._schedule)
+        # Also covers missed native notifications and not-yet-created parents.
+        self.poll = QTimer(self)
+        self.poll.setInterval(1000)
+        self.poll.timeout.connect(self.check_now)
+        self.reset()
+        self.poll.start()
+
+    def _schedule(self, _path):
+        if not self._closed:
+            self.debounce.start()
+
+    def _signature(self):
+        path = _resolved(self.host._model_config_path())
+        try:
+            stat = path.stat()
+        except OSError:
+            return path, None
+        # The poll only needs to notice a change; hashing the whole catalogue is
+        # needed just once per revision, not once per second.
+        token = (path, stat.st_mtime_ns, stat.st_size)
+        if self._version_token == token:
+            return path, self._version
+        try:
+            version = config_version(path)
+        except OSError as exc:
+            version = type(exc).__name__
+        self._version_token, self._version = token, version
+        return path, version
+
+    def _sync_paths(self):
+        candidates = {_resolved(self.host._model_config_path()),
+                      _resolved(project_config_path(self.host.project)),
+                      _resolved(user_config_path(self.host.user_config_path))}
+        paths = set()
+        for path in candidates:
+            if path.is_file():
+                paths.add(str(path))
+            parent = path.parent
+            while not parent.is_dir() and parent != parent.parent:
+                parent = parent.parent
+            if parent.is_dir():
+                paths.add(str(parent))
+        watched = set(self.watcher.files()) | set(self.watcher.directories())
+        if removed := watched-paths:
+            self.watcher.removePaths(sorted(removed))
+        if added := paths-watched:
+            self.watcher.addPaths(sorted(added))
+
+    def reset(self):
+        """A project switch or settings save already published the new config."""
+        if self._closed:
+            return
+        self.debounce.stop()
+        self._sync_paths()
+        self._seen = self._signature()
+
+    def check_now(self):
+        if self._closed:
+            return
+        self._sync_paths()
+        current = self._signature()
+        if current == self._seen or self.host.busy or self.host._input_locked:
+            return
+        # Remember invalid revisions too: report once, retry on the next edit.
+        self._seen = current
+        self.host._reload_model_config()
+
+    def close(self):
+        self._closed = True
+        self.debounce.stop()
+        self.poll.stop()
+        paths = self.watcher.files()+self.watcher.directories()
+        if paths:
+            self.watcher.removePaths(paths)

@@ -56,7 +56,7 @@ def main() -> int:
     os.environ["CODEPULSE_HOME"] = str(home)
 
     if args.no_hold:
-        from codepulse import desktop_scaling
+        from codepulse.desktop.theme import desktop_scaling
 
         desktop_scaling.controller = lambda app=None: None
 
@@ -72,7 +72,7 @@ def main() -> int:
     app.setQuitOnLastWindowClosed(False)
 
     t = time.perf_counter()
-    from codepulse import desktop_glass
+    from codepulse.desktop import desktop_glass
 
     result["import_ui_ms"] = _ms(t)
 

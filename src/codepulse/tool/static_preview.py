@@ -11,7 +11,7 @@ import threading
 from urllib.parse import quote
 from urllib.request import build_opener, ProxyHandler, Request
 
-from .base import BaseTool, Result, schema
+from .base import BaseTool, Result, SandboxViolation, schema
 
 
 def validate_preview_path(args):
@@ -97,7 +97,7 @@ class StartPreview(BaseTool):
         validate_preview_path(args)
         entry = self.path(args['path'])
         if not self.sandbox.contains(entry.parent):
-            raise PermissionError('静态预览需要入口所在目录在项目或受信任目录范围内')
+            raise SandboxViolation('静态预览需要入口所在目录在项目或受信任目录范围内')
         if not entry.is_file():
             raise ValueError('HTML 入口文件不存在')
         payload = await asyncio.to_thread(previews.start, entry)

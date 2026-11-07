@@ -1677,7 +1677,7 @@ class CodePulseApp(SessionHost, App):
         # 设置页只管理内置工具；MCP 与 Skill 相关工具不在这份清单的管辖
         # 范围内，按旧逻辑全量比对会把后接入的工具整批误关。
         enabled = set(self.preferences.enabled_tools)
-        from ..desktop_tools import BUILTIN_TOOLS
+        from codepulse.desktop.desktop_tools import BUILTIN_TOOLS
         for name in BUILTIN_TOOLS:
             if name in enabled:
                 self.registry.enable(name)

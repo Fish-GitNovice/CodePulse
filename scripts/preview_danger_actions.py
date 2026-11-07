@@ -14,7 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication, QWidget  # noqa: E402
 
-from codepulse import desktop_theme as theme  # noqa: E402
+from codepulse.desktop.theme import desktop_theme as theme  # noqa: E402
 from codepulse.glass.controls import GlassSessionPopup  # noqa: E402
 from codepulse.glass.form import FormDialog  # noqa: E402
 
@@ -50,7 +50,7 @@ dialog.grab().save(str(out / "danger-confirm.png"))
 dialog.close()
 
 # 文字类按钮：颜色只存在于样式表里，直接断言解析结果。
-from codepulse.desktop_mcp_settings import _action_button  # noqa: E402
+from codepulse.desktop.settings.desktop_mcp_settings import _action_button  # noqa: E402
 
 button = _action_button("移除", lambda: None, "mcpRemove_demo", danger=True)
 sheet = button.styleSheet()

@@ -9,11 +9,11 @@ from PySide6.QtWidgets import QApplication, QWidget
 from PySide6.QtCore import QSettings
 import pytest
 
-from codepulse import desktop_automation
+from codepulse.desktop.automation import desktop_automation
 
 
 def test_desktop_automation_opt_out_survives_settings_reads(tmp_path):
-    from codepulse.desktop_panels import _apply_stored_preferences, _preference_key
+    from codepulse.desktop.shell.desktop_panels import _apply_stored_preferences, _preference_key
     from codepulse.preferences import Preferences
     settings = QSettings(str(tmp_path / 'preferences.ini'), QSettings.Format.IniFormat)
     old = [name for name in Preferences.enabled_tools if name not in {'browser', 'browser_snapshot', 'schedule', 'schedule_list'}]
@@ -102,7 +102,7 @@ def test_template_saves_task_and_selects_returned_id(task_workspace):
     assert '已设置：每周六 08:00' in page.detail.confirmation.toPlainText()
     assert page.detail.open_button.isEnabled()
     assert not page.results.isVisible()  # No fabricated article or execution report.
-    from codepulse.desktop_chat import ChatTranscript
+    from codepulse.desktop.chat.desktop_chat import ChatTranscript
     from codepulse.glass import PromptEdit
     assert isinstance(page.detail.transcript, ChatTranscript)
     assert isinstance(page.detail.input, PromptEdit)
@@ -477,7 +477,7 @@ def test_form_reminder_and_one_off_ignore_agent_and_expiry_controls(task_workspa
 @pytest.mark.parametrize('field', ['kind', 'permission', 'trigger', 'expiry', 'model', 'effort'])
 def test_task_dropdown_uses_shared_popup_and_applies_selection(task_workspace, field):
     from codepulse.config import ProviderConfig
-    from codepulse.desktop_combo_popup import ComboPopup
+    from codepulse.desktop.theme.desktop_combo_popup import ComboPopup
     app, page, _calls = task_workspace
     page.host.providers.append(ProviderConfig('reasoning', 'openai', 'unused', 'gpt-6.1-sol'))
     page.host.provider_index = 1
@@ -580,6 +580,36 @@ def test_removed_task_cannot_mutate_a_stale_selection(task_workspace):
     before = len(calls)
     page.mutate('delete')
     assert len(calls) == before
+
+
+def test_delete_task_goes_through_a_confirmation_gate(task_workspace):
+    """「⋯ → 删除」点下去要先过确认门：取消就没有任何 RPC，确认才提交。
+
+    删除任务连同执行历史一起清掉且不可逆，菜单红字只是提示不是拦截。
+    """
+    app, page, calls = task_workspace
+    page.new_task(0)
+    page.create_task()
+    wait_for(app, lambda: not page.jobs)
+    assert page.selected_id()
+    confirmed = {}
+
+    def fake_confirm(title, detail, accept_text="确认"):
+        confirmed['detail'] = detail
+        return confirmed['answer']
+
+    page.host._confirm = fake_confirm
+    confirmed['answer'] = False
+    before = len(calls)
+    page.mutate('delete')
+    assert len(calls) == before                      # 取消：不发 RPC
+    assert '不可撤销' in confirmed['detail']
+
+    confirmed['answer'] = True
+    page.mutate('delete')
+    wait_for(app, lambda: not page.jobs)
+    assert any(method == 'schedule' and args.get('action') == 'delete'
+               for method, _, args in calls)
 
 
 def test_task_panel_displays_results_and_controls_real_ids(tmp_path, monkeypatch):

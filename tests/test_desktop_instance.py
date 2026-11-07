@@ -12,7 +12,8 @@ from pathlib import Path
 import pytest
 from PySide6.QtCore import QSettings
 
-from codepulse import desktop_instance, desktop_settings
+from codepulse.desktop.shell import desktop_instance
+from codepulse.desktop.settings import desktop_settings
 
 
 # ── 单实例守卫 ────────────────────────────────────────────────
@@ -75,7 +76,7 @@ def test_the_lock_actually_crosses_processes(tmp_path):
     holder.write_text(
         "import sys, time\n"
         f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / 'src')!r})\n"
-        "from codepulse.desktop_instance import SingleInstance\n"
+        "from codepulse.desktop.shell.desktop_instance import SingleInstance\n"
         f"i = SingleInstance({name!r})\n"
         "print(i.acquire(), flush=True)\n"
         "time.sleep(20)\n",
@@ -85,7 +86,7 @@ def test_the_lock_actually_crosses_processes(tmp_path):
     probe.write_text(
         "import sys\n"
         f"sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / 'src')!r})\n"
-        "from codepulse.desktop_instance import SingleInstance\n"
+        "from codepulse.desktop.shell.desktop_instance import SingleInstance\n"
         f"print(SingleInstance({name!r}).acquire())\n",
         encoding="utf-8",
     )
@@ -165,7 +166,8 @@ def test_main_guards_on_the_single_instance_before_building_a_window(monkeypatch
     """第二个实例必须在构造窗口之前就退出 —— 否则又是个会覆盖设置的窗口。"""
     from PySide6.QtGui import QFont
 
-    from codepulse import desktop_glass, desktop_launch
+    from codepulse.desktop import desktop_glass
+    from codepulse.desktop.shell import desktop_launch
 
     calls = []
 
@@ -227,7 +229,7 @@ def test_close_event_skips_the_geometry_write_when_another_process_won():
     """档案被别的进程改过时，关闭窗口不该再写回几何这一份旧快照。"""
     import inspect
 
-    from codepulse import desktop_glass
+    from codepulse.desktop import desktop_glass
 
     source = inspect.getsource(desktop_glass.SilverDesktopApp.closeEvent)
     assert "_profile_stale()" in source, "closeEvent 必须查档案是否已被别人改写"

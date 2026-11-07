@@ -235,6 +235,42 @@ class WriterProvider:
             yield StreamEnd()
 
 
+def test_checkpoint_survives_one_unreadable_tracked_file(tmp_path, monkeypatch):
+    """单文件读不动（被占用/超限）只跳过它自己，不能废掉整轮检查点。
+
+    旧实现一个文件失败整轮 raise：被锁（Windows AV 扫描）或超限的文件之后
+    每一轮都在同一处失败，检查点从此静默消失——撤销网没了用户也看不到。
+    跳过的文件同时摘出 tracked，之后被编辑时经 track_edit 重新纳入。
+    """
+    ok_file = tmp_path / "ok.txt"
+    ok_file.write_text("keep me", encoding="utf-8")
+    locked = tmp_path / "locked.log"
+    locked.write_text("busy", encoding="utf-8")
+    history = FileHistory(tmp_path, "tolerant")
+    history.track_edit(str(ok_file))
+    history.track_edit(str(locked))
+
+    real_backup = history._backup
+
+    def flaky(path):
+        if path.name == "locked.log":
+            raise PermissionError(32, "另一个程序正在使用此文件")
+        return real_backup(path)
+
+    monkeypatch.setattr(history, "_backup", flaky)
+
+    history.make_snapshot([], "turn one")   # 旧实现这里整轮 OSError，之后永远失败
+    assert len(history.snapshots) == 1
+    assert "ok.txt" in history.snapshots[-1].backups
+    assert "locked.log" not in history.tracked
+
+    ok_file.write_text("changed", encoding="utf-8")
+    history.make_snapshot([], "turn two")
+    assert len(history.snapshots) == 2
+    history.rewind(0)
+    assert ok_file.read_text(encoding="utf-8") == "keep me"
+
+
 def test_child_inherits_parent_checkpoint_and_iteration_budget(tmp_path):
     path = tmp_path / "a.txt"
     path.write_text("parent", encoding="utf-8")
@@ -440,7 +476,8 @@ def test_interrupted_backup_is_rebuilt_before_a_later_write(tmp_path):
 def test_unimplemented_rejecting_hook_cannot_approve_operation():
     rule = Rule("review", HookEvent.PRE_TOOL_USE, Action("subagent", subagent=SubagentAction("reviewer", "review")), reject=True)
     result = asyncio.run(Engine([rule]).dispatch(HookEvent.PRE_TOOL_USE, {}))
-    assert result.blocked and "未实现" in result.reason
+    # 未实现的 subagent 动作必须按拒绝处理（fail closed）；文案见 executor.py。
+    assert result.blocked and "尚未接入运行时" in result.reason
 
 
 @pytest.mark.parametrize("timeout", [2, 2.5, "3"])

@@ -15,7 +15,7 @@ from codepulse.conversation import Conversation
 from codepulse.agent.fork import build_forked_messages
 from codepulse.filehistory import FileHistory
 from codepulse.agent import Agent
-from codepulse.desktop_runtime import DesktopProvider
+from codepulse.desktop.shell.desktop_runtime import DesktopProvider
 from codepulse.llm import ImageBlock, Message, Request, StreamEnd, System, TextDelta, ToolCallComplete, ToolResultBlock, ToolUseBlock
 from codepulse.llm import generation_options, new_provider
 from codepulse.config import ProviderConfig

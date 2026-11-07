@@ -10,8 +10,9 @@ from dataclasses import replace
 import pytest
 from PySide6.QtWidgets import QApplication, QLabel
 
-from codepulse import desktop_scaling, desktop_theme as theme
-from codepulse import desktop_typography as typography
+from codepulse.desktop.theme import desktop_scaling
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme import desktop_typography as typography
 from test_font_styles import qapp, window
 
 

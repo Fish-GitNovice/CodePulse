@@ -12,10 +12,11 @@ from PySide6.QtCore import QEvent, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_glass, desktop_loop
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.shell import desktop_loop
 from codepulse.agent import Event
-from codepulse.desktop_events import EventScope, PreviewRequested
-from codepulse.desktop_runs import DesktopRuns
+from codepulse.desktop.desktop_events import EventScope, PreviewRequested
+from codepulse.desktop.chat.desktop_runs import DesktopRuns
 from codepulse.permission import PermissionEngine
 from codepulse.prompt.capabilities import render_capabilities
 from codepulse.tool import new_default_registry
@@ -99,7 +100,7 @@ def test_agent_tool_loads_only_inside_right_panel(window, frontend, path, final_
     def forbidden(*_args, **_kwargs):
         pytest.fail('Embedded preview must not launch an independent/system browser')
     monkeypatch.setattr('codepulse.tool.automation.call', forbidden)
-    monkeypatch.setattr('codepulse.desktop_workspace_browser.QDesktopServices.openUrl', forbidden)
+    monkeypatch.setattr('codepulse.desktop.workspace.desktop_workspace_browser.QDesktopServices.openUrl', forbidden)
     registry = new_default_registry(window.project)
     registry.register(OpenPreview(window.project, window.messages.bind(), sandbox=registry.sandbox))
     workspace = window.file_workspace

@@ -7,8 +7,8 @@ from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_glass
-from codepulse.desktop_navigation_resize import NavigationResizeHandle
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.shell.desktop_navigation_resize import NavigationResizeHandle
 
 
 @pytest.fixture(scope='module')

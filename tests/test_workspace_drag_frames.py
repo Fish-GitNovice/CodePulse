@@ -9,8 +9,8 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QTabBar, QWidget
 
 from test_desktop_redesign import app, window, settle
-from codepulse import desktop_typography as typography
-from codepulse import desktop_theme as theme
+from codepulse.desktop.theme import desktop_typography as typography
+from codepulse.desktop.theme import desktop_theme as theme
 
 
 def open_workspace(window):

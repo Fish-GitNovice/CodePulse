@@ -5,7 +5,7 @@ import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
-from codepulse.desktop_chat import ChatMessage
+from codepulse.desktop.chat.desktop_chat import ChatMessage
 from codepulse.preferences import Preferences
 
 

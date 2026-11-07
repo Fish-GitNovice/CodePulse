@@ -9,10 +9,11 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QPushButton, QWidget
 
-from codepulse import desktop_panels, desktop_theme as theme
-from codepulse.desktop_settings_widgets import FontSizeChoice
-from codepulse.desktop_theme_transition import ThemeReveal, ThemeToggleButton, toggle_theme
-from codepulse.desktop_chat import ChatMessage
+from codepulse.desktop.shell import desktop_panels
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice
+from codepulse.desktop.theme.desktop_theme_transition import ThemeReveal, ThemeToggleButton, toggle_theme
+from codepulse.desktop.chat.desktop_chat import ChatMessage
 from codepulse.agent import ToolPhase, ToolEvent
 from test_desktop_redesign import app, window, settle
 
@@ -306,5 +307,5 @@ def test_long_history_theme_work_is_limited_to_visible_rows(window, app, monkeyp
     assert first._appearance_signature[0] == theme.current()
     assert first in recolored
     assert first.body.toPlainText() == '问题 0'
-    from codepulse import desktop_typography
+    from codepulse.desktop.theme import desktop_typography
     assert first.body.document().begin().begin().fragment().charFormat().foreground().color().name() == desktop_typography.INK

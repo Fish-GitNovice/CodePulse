@@ -32,7 +32,7 @@ def build_atlas():
     from PySide6.QtCore import QBuffer, QIODevice, QRectF
     from PySide6.QtGui import QColor, QImage, QPainter
     from PySide6.QtWidgets import QApplication
-    from codepulse.desktop_wallpaper_reveal import WallpaperReveal, paint_wallpaper_shade
+    from codepulse.desktop.theme.desktop_wallpaper_reveal import WallpaperReveal, paint_wallpaper_shade
 
     app = QApplication.instance() or QApplication([])
     reveal = WallpaperReveal()

@@ -20,7 +20,7 @@ from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QApplication, QLineEdit, QWidget
 
-from codepulse.desktop_boot_sequence import (
+from codepulse.desktop.shell.desktop_boot_sequence import (
     DEFAULT_SPEED,
     SPEED_KEY,
     STEPS,
@@ -277,7 +277,7 @@ def test_boot_speed_defaults_and_clamps(tmp_path):
 
 
 def test_boot_theme_follows_setting_then_app_theme(tmp_path, monkeypatch):
-    from codepulse import desktop_theme as theme
+    from codepulse.desktop.theme import desktop_theme as theme
 
     settings = _settings(tmp_path, "theme.ini")
     monkeypatch.setattr(theme, "is_dark", lambda: True)
@@ -291,6 +291,6 @@ def test_boot_theme_follows_setting_then_app_theme(tmp_path, monkeypatch):
 
 
 def test_brand_svg_exists():
-    from codepulse.desktop_boot_sequence import BRAND_SVG
+    from codepulse.desktop.shell.desktop_boot_sequence import BRAND_SVG
 
     assert Path(BRAND_SVG).exists()

@@ -5,7 +5,8 @@ import sys
 
 import pytest
 
-from codepulse import desktop_instance, desktop_protocol
+from codepulse.desktop.shell import desktop_instance
+from codepulse.desktop.shell import desktop_protocol
 
 
 @pytest.mark.parametrize("uri", ["codepulse://open", "codepulse://open/", "CODEPULSE://OPEN"])
@@ -48,7 +49,7 @@ def test_launcher_registration_and_activation_do_not_build_another_app(monkeypat
     calls = []
     monkeypatch.setattr(desktop_protocol, "register_desktop_protocol", lambda project: calls.append("register") or True)
     monkeypatch.setattr(desktop_instance, "activate_existing_window", lambda: calls.append("activate") or True)
-    from codepulse import desktop_launch
+    from codepulse.desktop.shell import desktop_launch
     monkeypatch.setattr(desktop_launch, "main", lambda: calls.append("new app"))
     monkeypatch.setattr(sys, "argv", [str(launcher), "--register-url-handler"])
     assert module.main() == 0
@@ -69,7 +70,7 @@ def test_closed_app_link_continues_to_the_normal_single_instance_launcher(monkey
     spec.loader.exec_module(module)
     monkeypatch.setattr(desktop_protocol, "register_desktop_protocol", lambda project: True)
     monkeypatch.setattr(desktop_instance, "activate_existing_window", lambda: False)
-    from codepulse import desktop_launch
+    from codepulse.desktop.shell import desktop_launch
     calls = []
     monkeypatch.setattr(desktop_launch, "main", lambda: calls.append("guarded launch"))
     monkeypatch.setattr(sys, "argv", [str(launcher), "--open-url", "codepulse://open"])

@@ -7,7 +7,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
 from test_desktop_redesign import app, window, settle
-from codepulse.desktop_workspace import (
+from codepulse.desktop.workspace.desktop_workspace import (
     CHAT_MIN_WIDTH, WORKSPACE_COLLAPSE_PULL, WORKSPACE_MIN_WIDTH, WORKSPACE_SNAP_DISTANCE,
 )
 
@@ -289,7 +289,7 @@ def test_workspace_toggle_uses_toolbar_feedback_without_a_latched_background(win
     from dataclasses import replace
     from PySide6.QtGui import QImage, QPainter
     from PySide6.QtWidgets import QStyle, QStyleOptionButton
-    from codepulse import desktop_theme as theme
+    from codepulse.desktop.theme import desktop_theme as theme
 
     window._apply_settings(replace(window.preferences, theme=mode), changed_fields={'theme'})
     window.raise_()
@@ -358,7 +358,7 @@ def test_loading_indicator_does_not_resize_the_browser_viewport(window):
 
 @pytest.fixture
 def prewarmed(app):
-    from codepulse.desktop_workspace_browser import discard_prewarmed_view, prewarm_web_engine
+    from codepulse.desktop.workspace.desktop_workspace_browser import discard_prewarmed_view, prewarm_web_engine
     prewarm_web_engine()
     yield
     discard_prewarmed_view()
@@ -366,7 +366,7 @@ def prewarmed(app):
 
 
 def test_startup_browser_is_parented_before_the_first_panel_open(prewarmed, window):
-    from codepulse import desktop_workspace_browser
+    from codepulse.desktop.workspace import desktop_workspace_browser
     browser = window.file_workspace.browser_page
     assert browser.view is not None
     assert desktop_workspace_browser._prewarmed is None

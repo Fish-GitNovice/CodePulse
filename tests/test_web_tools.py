@@ -7,7 +7,7 @@ import pytest
 
 from codepulse.agent import Agent, ToolPhase, ToolEvent
 from codepulse.conversation import Conversation
-from codepulse.desktop_chat import ToolRecord
+from codepulse.desktop.chat.desktop_chat import ToolRecord
 from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
 from codepulse.permission import PermissionEngine
 from codepulse.preferences import Preferences, preferences_from_mapping, save_preferences, load_preferences
@@ -289,7 +289,7 @@ def test_provider_follows_only_its_own_https_redirects(monkeypatch):
 
 def test_desktop_application_preferences_migrate_once_without_reenabling_disabled_tools(tmp_path):
     from PySide6.QtCore import QSettings
-    from codepulse.desktop_panels import _apply_stored_preferences
+    from codepulse.desktop.shell.desktop_panels import _apply_stored_preferences
     settings = QSettings(str(tmp_path / "migration.ini"), QSettings.Format.IniFormat)
     legacy = ["read", "read_image", "write", "edit", "run", "find", "search"]
     settings.setValue("preferences/enabled_tools", legacy)

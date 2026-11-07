@@ -194,8 +194,10 @@ class OpenAIProvider:
                         response_model = getattr(event.response, 'model', '') or ''
                         usage = event.response.usage
                         usage_available = usage is not None
-                        usage_in = usage.input_tokens if usage else 0
-                        usage_out = usage.output_tokens if usage else 0
+                        # usage 对象存在但字段为 null 的中转端点也会走到这里：
+                        # None 穿到锚点算术会炸整轮，与 anthropic 侧同口径兜 0。
+                        usage_in = (usage.input_tokens if usage else 0) or 0
+                        usage_out = (usage.output_tokens if usage else 0) or 0
                         output_details = getattr(usage, 'output_tokens_details', None)
                         reasoning = getattr(output_details, 'reasoning_tokens', None)
                         reasoning_tokens_available = reasoning is not None

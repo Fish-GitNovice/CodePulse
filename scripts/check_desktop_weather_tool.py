@@ -6,7 +6,7 @@ from pathlib import Path
 
 from codepulse.agent import Agent
 from codepulse.conversation import Conversation
-from codepulse.desktop_mcp import DesktopMCP
+from codepulse.desktop.settings.desktop_mcp import DesktopMCP
 from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
 from codepulse.permission import PermissionEngine
 from codepulse.tool import new_default_registry

@@ -7,9 +7,10 @@ import pytest
 from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QApplication, QLabel
 
-from codepulse import desktop_glass, desktop_typography as typography
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.agent import ToolPhase, ToolEvent
-from codepulse.desktop_chat import ToolRecord
+from codepulse.desktop.chat.desktop_chat import ToolRecord
 
 
 @pytest.fixture(scope="module")
@@ -127,7 +128,7 @@ def test_tool_output_keeps_regular_monospace_under_rounded_parent_qss(window):
 
 def test_interface_family_stays_separate_from_reading_and_code_across_refreshes(window):
     from PySide6.QtGui import QFontInfo
-    from codepulse.desktop_popup import refresh_popup_fonts
+    from codepulse.desktop.theme.desktop_popup import refresh_popup_fonts
     from codepulse.font_catalog import UI_FONT_FAMILY
     from codepulse.glass.controls import GlassSessionPopup
 

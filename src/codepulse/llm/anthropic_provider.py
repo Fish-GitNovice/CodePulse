@@ -269,11 +269,12 @@ class AnthropicProvider:
                 async for event in stream:
                     etype = event.type
                     if etype == "message_start":
-                        # 整条消息的计量起点；缓存字段可能为 None，兜 0
+                        # 整条消息的计量起点；中转端点可能把任一字段发成 null，
+                        # None 穿到 update_usage 的锚点算术会炸掉整轮，全部兜 0
                         usage = event.message.usage
                         usage_available = usage is not None
                         cache_read_available = getattr(usage, "cache_read_input_tokens", None) is not None
-                        usage_in = usage.input_tokens
+                        usage_in = getattr(usage, "input_tokens", None) or 0
                         cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
                         cache_creation = getattr(usage, "cache_creation_input_tokens", 0) or 0
                     elif etype == "content_block_start":
@@ -313,9 +314,9 @@ class AnthropicProvider:
                             yield complete_tool_call(tool_id, tool_name or "", raw)
                             tool_id, tool_name = None, None
                     elif etype == "message_delta":
-                        # 消息级增量：停止原因 + 累计输出 token
+                        # 消息级增量：停止原因 + 累计输出 token（output_tokens 同样可能为 null）
                         stop_reason = event.delta.stop_reason or stop_reason
-                        usage_out = event.usage.output_tokens
+                        usage_out = getattr(event.usage, "output_tokens", None) or 0
                     elif etype == "message_stop":
                         stopped = True
             if not stopped:

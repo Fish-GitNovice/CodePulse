@@ -10,8 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from codepulse import desktop_loop
-from codepulse.desktop_loop import CAPABILITY_DIRECTIVES, CAPABILITY_TOKEN_BUDGET, TurnRunner
+from codepulse.desktop.shell import desktop_loop
+from codepulse.desktop.shell.desktop_loop import CAPABILITY_DIRECTIVES, CAPABILITY_TOKEN_BUDGET, TurnRunner
 from codepulse.preferences import Preferences, load_preferences, save_preferences
 
 

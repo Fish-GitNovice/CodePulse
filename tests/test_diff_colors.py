@@ -1,10 +1,10 @@
 import pytest
 from PySide6.QtWidgets import QApplication, QPlainTextEdit
 
-from codepulse import desktop_theme as theme
-from codepulse.desktop_chat import TurnSummaryCard
-from codepulse.desktop_diff import ADDED_COLOR, REMOVED_COLOR, turn_diff_rows
-from codepulse.desktop_workspace import DiffHighlighter
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.chat.desktop_chat import TurnSummaryCard
+from codepulse.desktop.workspace.desktop_diff import ADDED_COLOR, REMOVED_COLOR, turn_diff_rows
+from codepulse.desktop.workspace.desktop_workspace import DiffHighlighter
 
 
 @pytest.fixture(scope='module')

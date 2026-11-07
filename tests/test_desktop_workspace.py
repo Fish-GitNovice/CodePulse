@@ -10,10 +10,10 @@ from PySide6.QtGui import QColor, QEnterEvent, QHoverEvent, QImage, QPainter
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionSlider
 
-from codepulse import desktop_glass
-from codepulse import desktop_theme as theme
-from codepulse.desktop_workspace import CHAT_MIN_WIDTH, WORKSPACE_MIN_WIDTH
-from codepulse.desktop_workspace_data import read_preview, search_files, session_changes
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.workspace.desktop_workspace import CHAT_MIN_WIDTH, WORKSPACE_MIN_WIDTH
+from codepulse.desktop.workspace.desktop_workspace_data import read_preview, search_files, session_changes
 
 
 @pytest.mark.parametrize('suffix', ['.docx', '.xlsx'])
@@ -47,7 +47,7 @@ def test_office_text_fallback_and_save_original_bytes(window, monkeypatch, suffi
     workspace.copy_content()
     assert '销售汇总' in QApplication.clipboard().text()
     target = window.project / ('saved' + suffix)
-    monkeypatch.setattr('codepulse.desktop_workspace.QFileDialog.getSaveFileName',
+    monkeypatch.setattr('codepulse.desktop.workspace.desktop_workspace.QFileDialog.getSaveFileName',
                         lambda *_args: (str(target), ''))
     workspace.save_image()
     assert target.read_bytes() == original == path.read_bytes()
@@ -326,7 +326,7 @@ def test_turn_card_opens_exact_checkpoint_in_right_panel(window):
 
 
 def test_turn_diff_handles_deleted_files_and_context_switch(window):
-    from codepulse.desktop_diff import show_turn_diff
+    from codepulse.desktop.workspace.desktop_diff import show_turn_diff
     workspace = show_turn_diff(window, '检查点变更', [('deleted.py', 'old line\n', '')])
     assert '-old line' in workspace.diff.toPlainText()
     assert workspace.change_rows[0][1:3] == (0, 1)
@@ -364,7 +364,7 @@ def test_changes_empty_state_hides_editor_and_actions_and_restores_them(window):
 
 
 def test_project_switch_discards_slow_preview(window, monkeypatch):
-    import codepulse.desktop_workspace as module
+    import codepulse.desktop.workspace.desktop_workspace as module
     original = module.read_preview
     entered, release = threading.Event(), threading.Event()
 
@@ -535,7 +535,7 @@ def test_quick_close_reopen_and_keyboard_toggle(window):
 @pytest.mark.parametrize('mode', ['light', 'dark'])
 def test_document_scrollbars_match_transcript_geometry_hover_and_fade(window, qapp, mode):
     from dataclasses import replace
-    from codepulse.desktop_chat import RevealScrollBar
+    from codepulse.desktop.chat.desktop_chat import RevealScrollBar
 
     window._apply_settings(replace(window.preferences, theme=mode), changed_fields={'theme'})
     workspace = window.file_workspace
@@ -607,8 +607,8 @@ def test_document_scrollbars_match_transcript_geometry_hover_and_fade(window, qa
 
 def test_workspace_scrollbar_grab_width_follows_transcript_setting(window):
     from dataclasses import replace
-    from codepulse.desktop_scrollbars import RevealScrollBar
-    from codepulse.desktop_document_preview import PaginatedPreview
+    from codepulse.desktop.theme.desktop_scrollbars import RevealScrollBar
+    from codepulse.desktop.workspace.desktop_document_preview import PaginatedPreview
 
     workspace = window.file_workspace
     workspace.paginated_preview = PaginatedPreview(workspace.pages)
@@ -792,7 +792,7 @@ def test_markdown_grid_stays_visible_on_all_edges_when_switching_themes(window, 
 
 
 def test_markdown_panel_fonts_keep_clear_native_rendering_and_emphasis(window, qapp):
-    from codepulse import desktop_typography as typography
+    from codepulse.desktop.theme import desktop_typography as typography
 
     path = window.project / 'reading-fonts.md'
     path.write_text('# 标题\n\n正文 **加粗** *斜体* `inline_code`\n\n'
@@ -823,8 +823,8 @@ def test_markdown_panel_fonts_keep_clear_native_rendering_and_emphasis(window, q
 
 def test_markdown_panel_font_size_updates_without_rebuilding_frames(window, qapp):
     from dataclasses import replace
-    from codepulse import desktop_typography as typography
-    from codepulse.desktop_markdown import markdown_code_frames
+    from codepulse.desktop.theme import desktop_typography as typography
+    from codepulse.desktop.chat.desktop_markdown import markdown_code_frames
 
     source = '# 标题\n\n正文 `inline_code`\n\n```text\n代码内容\n```\n\n---\n\n结尾\n'
     path = window.project / 'reading-scale.md'
@@ -846,7 +846,7 @@ def test_markdown_panel_font_size_updates_without_rebuilding_frames(window, qapp
             assert document.find('inline_code').charFormat().font().pixelSize() == typography.ui_px(15)
             assert document.find('代码内容').charFormat().font().pixelSize() == typography.ui_px(15)
             assert tuple(markdown_code_frames(document.rootFrame())) == frames
-            from codepulse.desktop_markdown import RULE_BLOCK
+            from codepulse.desktop.chat.desktop_markdown import RULE_BLOCK
             rule = document.firstBlock()
             while rule.isValid() and not rule.blockFormat().boolProperty(RULE_BLOCK):
                 rule = rule.next()
@@ -859,7 +859,7 @@ def test_markdown_panel_font_size_updates_without_rebuilding_frames(window, qapp
 
 def test_markdown_inline_code_colors_follow_theme_together(window, qapp):
     from PySide6.QtGui import QTextCursor
-    from codepulse.desktop_markdown import CODE_FRAME
+    from codepulse.desktop.chat.desktop_markdown import CODE_FRAME
 
     source = ('正文 `inline code`。\n\n| 事件 | 数据 |\n| --- | --- |\n'
               '| `tool start` | `{"type": "status"}` |\n\n```text\ncode block\n```\n')
@@ -902,7 +902,7 @@ def test_markdown_inline_code_colors_follow_theme_together(window, qapp):
 
 
 def test_markdown_reading_page_centers_on_expand_and_reflows_after_restore(window, qapp):
-    from codepulse.desktop_markdown import CODE_FRAME, READING_WIDTH
+    from codepulse.desktop.chat.desktop_markdown import CODE_FRAME, READING_WIDTH
 
     source = ('# Reading page\n\n> Project: `lab-agent`\n> Updated: 2026-10-28\n\n'
               'A paragraph with **emphasis**.\n\n## Call flow\n\n'
@@ -956,7 +956,7 @@ def test_markdown_reading_page_centers_on_expand_and_reflows_after_restore(windo
     'ASCII glyphs gyjpq\n\n    indented line',
 ])
 def test_markdown_code_card_has_balanced_padding_and_subtle_corners(window, qapp, content):
-    from codepulse.desktop_markdown import CODE_FRAME
+    from codepulse.desktop.chat.desktop_markdown import CODE_FRAME
 
     path = window.project / 'code-card.md'
     source = f'```text\n{content}\n```\n'
@@ -1008,7 +1008,7 @@ def test_markdown_code_card_has_balanced_padding_and_subtle_corners(window, qapp
 
 
 def test_unchanged_diff_is_reused_and_disk_edits_invalidate_it(window, monkeypatch):
-    import codepulse.desktop_workspace_data as module
+    import codepulse.desktop.workspace.desktop_workspace_data as module
     path = window.project / "counts.txt"
     path.write_text("before\n", encoding="utf-8")
     history = window.file_history
@@ -1028,7 +1028,7 @@ def test_unchanged_diff_is_reused_and_disk_edits_invalidate_it(window, monkeypat
 
 
 def test_cancelled_search_restarts_after_reopening(window, monkeypatch):
-    import codepulse.desktop_workspace as module
+    import codepulse.desktop.workspace.desktop_workspace as module
     original = module.search_files
     entered, release = threading.Event(), threading.Event()
     (window.project / "target.py").write_text("pass", encoding="utf-8")
@@ -1069,7 +1069,7 @@ def test_switching_sessions_clears_the_previous_sessions_changes(window):
 
 
 def test_workspace_has_a_visible_separator_from_the_conversation(window):
-    from codepulse.desktop_workspace import WORKSPACE_RESIZE_GRIP
+    from codepulse.desktop.workspace.desktop_workspace import WORKSPACE_RESIZE_GRIP
 
     workspace = window.file_workspace
     workspace.set_open(True)
@@ -1164,7 +1164,7 @@ def test_browser_tab_opens_local_pages_inside_the_panel(window):
 @pytest.mark.parametrize('action,kind', [(0, 'browser'), (1, 'workspace'), (2, 'changes'), (3, 'terminal')])
 def test_home_action_replaces_current_tab_and_close_button_still_works(window, monkeypatch, action, kind):
     from PySide6.QtWidgets import QTabBar
-    from codepulse.desktop_workspace_terminal import WorkspaceTerminal
+    from codepulse.desktop.workspace.desktop_workspace_terminal import WorkspaceTerminal
     monkeypatch.setattr(WorkspaceTerminal, 'focus_input', lambda self: None)
     workspace = window.file_workspace
     workspace.set_open(True)
@@ -1222,7 +1222,7 @@ def test_multiple_browser_tabs_keep_pages_titles_and_navigation_separate(window)
 
 
 def test_new_terminal_tab_has_independent_state(window, monkeypatch):
-    from codepulse.desktop_workspace_terminal import WorkspaceTerminal
+    from codepulse.desktop.workspace.desktop_workspace_terminal import WorkspaceTerminal
     monkeypatch.setattr(WorkspaceTerminal, 'focus_input', lambda self: None)
     workspace = window.file_workspace
     workspace.set_open(True)
@@ -1267,7 +1267,7 @@ def test_terminal_tab_runs_commands_in_a_persistent_shell(window):
                                    "code_color", "document_color", "sheet_color", "file_color",
                                    "markdown_color", "python", "config_color", "image_color", "video_color"])
 def test_workspace_icons_keep_all_edges_at_high_dpi(qapp, kind, dpr):
-    from codepulse.desktop_workspace import icon
+    from codepulse.desktop.workspace.desktop_workspace import icon
 
     rendered = icon(kind, "#ffffff", dpr).pixmap(QSize(18, 18), dpr).toImage()
     assert not rendered.isNull()

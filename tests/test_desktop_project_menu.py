@@ -7,7 +7,7 @@ from PySide6.QtCore import QEvent, QPoint
 from PySide6.QtGui import QContextMenuEvent, QColor, QImage
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_glass
+from codepulse.desktop import desktop_glass
 from codepulse.conversation import Conversation
 from codepulse.sessions import get_session_file_path, save_session
 
@@ -66,8 +66,8 @@ def test_right_click_opens_the_project_menu_in_both_themes(window, appearance):
     assert [item.text() for item in menu.actions() if not item.isSeparator()] == [
         "打开文件夹", "重命名", "移除项目"]
     assert not any(item.menu() is not None for item in menu.actions()), "子菜单应该一并去掉"
-    from codepulse import desktop_theme as theme
-    from codepulse.desktop_menu import MENU_SHADOW_RING
+    from codepulse.desktop.theme import desktop_theme as theme
+    from codepulse.desktop.theme.desktop_menu import MENU_SHADOW_RING
 
     # 卡面颜色只能验像素：投影环那版起，QMenu 面板本身是 transparent（卡片由
     # RoundedMenu.paintEvent 自绘，环里留给投影），style 里的 transparent 会
@@ -86,7 +86,7 @@ def test_menu_group_rules_are_actually_drawn(window, appearance):
     有 separator 规则，画的却是和卡面同色的 `@border`，四张截图都看不出分组。
     这里数像素：横线上半幅以上都是 `divider` 色，才算一条读得出来的分组线。
     """
-    from codepulse import desktop_theme as theme
+    from codepulse.desktop.theme import desktop_theme as theme
     from codepulse.glass.controls import GlassSessionPopup
 
     window.apply_theme(appearance)
@@ -115,7 +115,7 @@ def test_project_menu_is_a_rounded_card(window, appearance):
     断言看窗口自己的像素：QSS 里的 `border-radius` 只有在窗口能透（translucent）
     时才裁得出圆角，只查样式表等于什么都没验。
     """
-    from codepulse.desktop_menu import RoundedMenu
+    from codepulse.desktop.theme.desktop_menu import RoundedMenu
 
     window.apply_theme(appearance)
     menu = open_menu(window)
@@ -142,7 +142,7 @@ def test_edit_targets_the_clicked_project_and_never_renames_its_folder(window, m
     # 「重命名」走紧凑表单窗（改名 + 源文件夹 + 移除都在同一个弹窗），
     # 这里替换掉弹窗本体，只验证它拿到的是**被右键的那个项目**。
     from PySide6.QtWidgets import QDialog
-    from codepulse import desktop_project_editor
+    from codepulse.desktop.shell import desktop_project_editor
     seen = {}
 
     class FakeEditor:

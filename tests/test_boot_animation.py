@@ -18,7 +18,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import QElapsedTimer, QSettings, Qt
 from PySide6.QtWidgets import QApplication, QLineEdit, QWidget
 
-from codepulse.desktop_boot_animation import (
+from codepulse.desktop.shell.desktop_boot_animation import (
     INTRO_VIDEO,
     PREFERENCE_KEY,
     EFFECTS_KEY,
@@ -29,8 +29,8 @@ from codepulse.desktop_boot_animation import (
     startup_animation_enabled,
     startup_animation_style,
 )
-from codepulse.desktop_startup_process import IndependentWallpaperReveal
-from codepulse.desktop_splash import SplashScreen
+from codepulse.desktop.shell.desktop_startup_process import IndependentWallpaperReveal
+from codepulse.desktop.shell.desktop_splash import SplashScreen
 
 
 @pytest.fixture(scope="module")
@@ -112,7 +112,7 @@ def test_factory_defaults_to_native_sequence(app, tmp_path):
 
 def test_factory_falls_back_to_sequence_when_video_missing(app, tmp_path, monkeypatch):
     """选了影片但文件不在 → 落回序列，而不是退回极简启动卡。"""
-    import codepulse.desktop_boot_animation as module
+    import codepulse.desktop.shell.desktop_boot_animation as module
 
     monkeypatch.setattr(module, "INTRO_VIDEO", tmp_path / "missing.mp4")
     settings = _settings(tmp_path, "missing_asset.ini", True)

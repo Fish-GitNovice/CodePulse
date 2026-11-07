@@ -6,10 +6,10 @@ from PySide6.QtGui import QFontDatabase, QFontMetricsF, QMouseEvent, QPalette, Q
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QWidget
 
-from codepulse import desktop_theme as theme
-from codepulse.desktop_chat import TextContextPopup
-from codepulse.desktop_glass import GlassAddPopup, GlassChoicePopup, GlassSelector, GlassSessionPopup
-from codepulse.desktop_popup import (
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.chat.desktop_chat import TextContextPopup
+from codepulse.desktop.desktop_glass import GlassAddPopup, GlassChoicePopup, GlassSelector, GlassSessionPopup
+from codepulse.desktop.theme.desktop_popup import (
     CARD_GAP, CARD_MAX_TITLE_W, CARD_PAD_X, HoverCard,
     POPUP_MARGIN, REPLAY_GUARD_MS, style_combo_popup,
 )
@@ -38,7 +38,7 @@ def popup_owner(qapp):
 
 @pytest.mark.parametrize('kind', ['add', 'choice', 'session', 'text'])
 def test_popup_reading_font_survives_polish_and_theme_refresh(qapp, popup_owner, kind):
-    from codepulse import desktop_typography as typography
+    from codepulse.desktop.theme import desktop_typography as typography
 
     popup_owner.setStyleSheet('QWidget { font-size:20px; font-weight:700; }')
     if kind == 'add':
@@ -284,7 +284,7 @@ def test_a_later_click_on_the_selector_opens_again(qapp, popup_owner):
 
 def test_destroyed_popup_reference_counts_as_closed(qapp, popup_owner):
     """弹层被 WA_DeleteOnClose 销毁后，残留的包装对象不能让触发器变成"永远收起"。"""
-    from codepulse.desktop_popup import popup_open
+    from codepulse.desktop.theme.desktop_popup import popup_open
 
     selector = GlassSelector("模型")
     selector.setParent(popup_owner)
@@ -415,7 +415,7 @@ def test_keyboard_dismissal_settle_keeps_focus_while_mouse_dismissal_clears_it(q
     焦点留给键盘用户（可按 Enter 重开或 Tab 走）；鼠标收起清掉灰底焦点。
     悬停归位两种收起都要做（由 test_mouse_dismissed_popup_returns_trigger_to_rest
     通过真实 hideEvent 路径锁住）。"""
-    from codepulse.desktop_popup import settle_popup_trigger
+    from codepulse.desktop.theme.desktop_popup import settle_popup_trigger
 
     trigger = _restless_trigger(qapp)
     QApplication.setActiveWindow(trigger)   # 离屏窗口默认不激活，焦点落不下去
@@ -438,7 +438,7 @@ def test_qmenu_trigger_reset_helper(qapp):
     trigger.show()
     menu = QMenu()
     menu.addAction('占位项', lambda: None)   # 空 QMenu 不会显示，aboutToHide 也就不会触发
-    from codepulse.desktop_popup import attach_popup_trigger_reset
+    from codepulse.desktop.theme.desktop_popup import attach_popup_trigger_reset
     attach_popup_trigger_reset(menu, trigger)
     menu.popup(QPoint(40, 40))
     qapp.processEvents()

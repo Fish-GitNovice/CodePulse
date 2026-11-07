@@ -2,8 +2,8 @@
 
 import pytest
 
-from codepulse.desktop_model_icons import brand_initial, model_icon_name, provider_icon_name
-from codepulse.desktop_models import provider_icon
+from codepulse.desktop.settings.desktop_model_icons import brand_initial, model_icon_name, provider_icon_name
+from codepulse.desktop.settings.desktop_models import provider_icon
 from codepulse.config import ProviderConfig
 
 
@@ -65,7 +65,7 @@ def test_every_catalog_brand_resolves_to_a_bundled_mark():
     漏一个的表现是下拉里"这一行没有图标、文字比别人靠左"，看起来像排版坏了，
     所以这里直接按目录全量核对，而不是挑几个品牌抽查。
     """
-    from codepulse.desktop_model_icons import provider_icon_name
+    from codepulse.desktop.settings.desktop_model_icons import provider_icon_name
     from codepulse.provider_catalog import PROVIDERS
 
     missing = [preset.key for preset in PROVIDERS.values()
@@ -74,7 +74,7 @@ def test_every_catalog_brand_resolves_to_a_bundled_mark():
 
 
 def test_new_brands_are_available_to_the_selector():
-    from codepulse.desktop_model_icons import provider_icon_name
+    from codepulse.desktop.settings.desktop_model_icons import provider_icon_name
 
     assert provider_icon_name("siliconflow") == "model-logos/color/siliconcloud"
     assert provider_icon_name("tencent-cloud") == "model-logos/color/tencentcloud"
@@ -120,7 +120,7 @@ def test_every_coloured_mark_file_exists(qapp, tmp_path):
     """彩色稿按目录全量核对：漏一个资源，渲染时会直接抛 FileNotFoundError。"""
     from pathlib import Path
 
-    from codepulse import desktop_model_icons as icons
+    from codepulse.desktop.settings import desktop_model_icons as icons
     from codepulse import provider_catalog
 
     assets = Path(icons.__file__).parent / 'assets' / 'model-logos' / 'color'
@@ -135,7 +135,7 @@ def test_every_coloured_mark_file_exists(qapp, tmp_path):
 
 def test_coloured_mark_renders_with_its_own_palette(qapp):
     """渲染管线只替换 currentColor：彩色稿必须按官方原色落到位图上。"""
-    from codepulse import desktop_model_icons as icons
+    from codepulse.desktop.settings import desktop_model_icons as icons
     from codepulse.glass.surface import permission_icon
 
     pixmap = permission_icon('model-logos/color/claude', '#111111', 18, dpr=2.0)

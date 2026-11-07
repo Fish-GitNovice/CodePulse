@@ -12,10 +12,10 @@ from pathlib import Path
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QApplication, QWidget
 
-from codepulse import desktop_theme as theme
-from codepulse.desktop_aether import ProjectRow
-from codepulse.desktop_typography import draw_text_centred, text_font
-from codepulse.desktop_ui import ui_font
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.shell.desktop_aether import ProjectRow
+from codepulse.desktop.theme.desktop_typography import draw_text_centred, text_font
+from codepulse.desktop.theme.desktop_ui import ui_font
 
 MODE = os.environ.get("PREVIEW_THEME", "dark")
 

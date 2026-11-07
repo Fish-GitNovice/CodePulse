@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QPalette, QTextCursor
 from PySide6.QtTest import QTest
 
-from codepulse.desktop_workspace_git import working_tree_changes
+from codepulse.desktop.workspace.desktop_workspace_git import working_tree_changes
 from test_desktop_workspace import qapp, window, wait_until
 from test_desktop_git import file_row, wait_git
 
@@ -42,7 +42,7 @@ def test_worktree_includes_manual_and_untracked_changes_with_cached_reads(tmp_pa
     changed = next(row for row in rows if row[0] == 'main.py')
     assert changed[1:3] == (1, 1)
     assert '-value = 1' in changed[3] and '+value = 2' in changed[3]
-    import codepulse.desktop_workspace_git as module
+    import codepulse.desktop.workspace.desktop_workspace_git as module
     def unexpected(*args, **kwargs):
         raise AssertionError('Unchanged working-tree files must reuse the diff cache')
     monkeypatch.setattr(module.difflib, 'unified_diff', unexpected)
@@ -114,7 +114,7 @@ def test_workbench_reads_git_changes_and_attaches_diff_without_sending(window):
 
 
 def test_change_view_saves_patch_and_double_click_opens_the_file(window, monkeypatch):
-    import codepulse.desktop_workspace as workspace_module
+    import codepulse.desktop.workspace.desktop_workspace as workspace_module
     path = init_repo(window.project)
     path.write_text('value = 24\n', encoding='utf-8')
     workspace = window.file_workspace
@@ -288,7 +288,7 @@ def test_theme_does_not_rehighlight_the_entire_large_preview(window, monkeypatch
     workspace = window.file_workspace
     workspace.open_file(path)
     wait_until(lambda: workspace._preview_kind == 'text')
-    from codepulse import desktop_theme as theme
+    from codepulse.desktop.theme import desktop_theme as theme
     def forbidden():
         raise AssertionError('Theme changes must not rehighlight all 3000 code lines')
     monkeypatch.setattr(workspace.text.highlighter, 'rehighlight', forbidden)

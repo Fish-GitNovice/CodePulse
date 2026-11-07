@@ -7,10 +7,10 @@ from PySide6.QtWidgets import QApplication, QComboBox, QLineEdit, QListWidget, Q
 import pytest
 
 from codepulse.agent import Agent, Event
-from codepulse.desktop_preferences_ui import category_row
+from codepulse.desktop.settings.desktop_preferences_ui import category_row
 from codepulse.config import load, project_config_path
-from codepulse.desktop_events import Finished, ModelEvent
-from codepulse.desktop_settings_widgets import SettingsSwitch
+from codepulse.desktop.desktop_events import Finished, ModelEvent
+from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch
 from codepulse.permission import PermissionEngine
 from codepulse.tool import new_default_registry
 from test_desktop_model_settings import qapp, window  # noqa: F401

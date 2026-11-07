@@ -10,8 +10,10 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 from _desktop_qa import isolate_desktop_settings
-from codepulse import desktop_glass, desktop_panels, desktop_theme as theme
-from codepulse.desktop_theme_transition import toggle_theme
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.shell import desktop_panels
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_theme_transition import toggle_theme
 
 
 def main():

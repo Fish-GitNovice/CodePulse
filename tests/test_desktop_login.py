@@ -14,7 +14,7 @@ from codepulse.account import (
 )
 from codepulse.account.protocol import STEP_BROWSER_OPEN, STEP_STATE_RECEIVED
 from codepulse.account.server import AuthServer
-from codepulse.desktop_login import BrowserLogin, AccountSessionEvents
+from codepulse.desktop.settings.desktop_login import BrowserLogin, AccountSessionEvents
 
 
 @pytest.fixture(scope="module")

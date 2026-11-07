@@ -7,9 +7,9 @@ from PySide6.QtCore import Qt, QRectF, Signal
 from PySide6.QtGui import QBrush, QLinearGradient, QPainter, QPen
 from PySide6.QtWidgets import QFrame, QLabel, QPushButton, QVBoxLayout
 
-from . import desktop_typography as typography
-from . import desktop_theme as theme
-from .desktop_thinking import ThinkingLabel
+from codepulse.desktop.theme import desktop_typography as typography
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.chat.desktop_thinking import ThinkingLabel
 from .llm.errors import looks_like_prompt_too_long
 
 

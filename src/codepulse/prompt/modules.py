@@ -62,17 +62,39 @@ class ToolNote:
         return not self.tools or bool(self.tools & available)
 
 
+_MODULE_TEXT_CACHE: dict[str, tuple[float, str]] = {}
+
+
 def _read(stem: str) -> str:
+    # 每轮构建系统提示都会走到这里：18 个固定模块 + tools.json 逐次重读盘是
+    # 每轮 2-10ms 的固定税。正文随包分发几乎不变，按 mtime 缓存，变了自动失效。
+    path = _TEXT_DIR / f"{stem}.txt"
+    stamp = path.stat().st_mtime_ns
+    cached = _MODULE_TEXT_CACHE.get(stem)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
     # 文件统一以单个换行结尾（便于 diff 与编辑器），读取时去掉；正文本身不以换行结尾。
-    return (_TEXT_DIR / f"{stem}.txt").read_text(encoding="utf-8").rstrip("\n")
+    text = path.read_text(encoding="utf-8").rstrip("\n")
+    _MODULE_TEXT_CACHE[stem] = (stamp, text)
+    return text
+
+
+_TOOL_NOTES_CACHE: tuple[float, tuple[ToolNote, ...]] | None = None
 
 
 def tool_notes() -> tuple[ToolNote, ...]:
-    payload = json.loads((_TEXT_DIR / "tools.json").read_text(encoding="utf-8"))
-    return tuple(
+    global _TOOL_NOTES_CACHE
+    path = _TEXT_DIR / "tools.json"
+    stamp = path.stat().st_mtime_ns
+    if _TOOL_NOTES_CACHE is not None and _TOOL_NOTES_CACHE[0] == stamp:
+        return _TOOL_NOTES_CACHE[1]
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    notes = tuple(
         ToolNote(frozenset(item.get("tools") or ()), str(item["text"]))
         for item in payload["notes"]
     )
+    _TOOL_NOTES_CACHE = (stamp, notes)
+    return notes
 
 
 def render_tool_notes(available: Iterable[str] | None = None) -> str:

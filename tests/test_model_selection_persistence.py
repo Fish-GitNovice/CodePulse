@@ -6,9 +6,10 @@ import yaml
 from PySide6.QtCore import QEvent, QSettings, Qt
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_glass, desktop_panels
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.shell import desktop_panels
 from codepulse.config import ProviderConfig, project_config_path
-from codepulse.desktop_model_selection import model_key
+from codepulse.desktop.chat.desktop_model_selection import model_key
 from codepulse.preferences import Preferences, save_preferences
 
 

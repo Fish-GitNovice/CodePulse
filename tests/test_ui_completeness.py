@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from codepulse import desktop_glass
+from codepulse.desktop import desktop_glass
 
 # PySide6 的 receivers() 要的是 "2信号(参数类型)" 这种字符串签名。
 SIGNALS = [

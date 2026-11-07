@@ -8,11 +8,12 @@ from PySide6.QtTest import QTest
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QApplication, QFrame
 
-from codepulse import desktop_glass, desktop_theme as theme
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.agent import Event, ToolPhase, ToolEvent
-from codepulse.desktop_chat import ChatTranscript
-from codepulse.desktop_events import Finished, ModelEvent
-from codepulse.desktop_thinking import ThinkingLabel
+from codepulse.desktop.chat.desktop_chat import ChatTranscript
+from codepulse.desktop.desktop_events import Finished, ModelEvent
+from codepulse.desktop.chat.desktop_thinking import ThinkingLabel
 from codepulse.preferences import Preferences
 from codepulse.tool import Result
 
@@ -163,7 +164,7 @@ def test_response_hides_generation_spinner_and_keeps_elapsed_time_above_reply(tr
 
 @pytest.mark.parametrize('ending', [{}, {'stopped': True}, {'error': 'offline'}])
 def test_live_processing_time_survives_response_and_retry_then_freezes(transcript, qapp, monkeypatch, ending):
-    from codepulse import desktop_chat
+    from codepulse.desktop.chat import desktop_chat
     clock = [1000.0]
     monkeypatch.setattr(desktop_chat.time, 'monotonic', lambda: clock[0])
     message = transcript.current
@@ -263,7 +264,7 @@ def test_streaming_process_has_no_full_width_horizontal_rule(transcript, qapp, c
 
 def test_top_timer_counts_the_whole_turn(transcript, monkeypatch):
     """计时只剩顶部一份：整轮总耗时，中途换段不归零。"""
-    from codepulse import desktop_chat
+    from codepulse.desktop.chat import desktop_chat
     clock = [1000.0]
     monkeypatch.setattr(desktop_chat.time, 'monotonic', lambda: clock[0])
     activity = transcript.activity()
@@ -279,7 +280,7 @@ def test_top_timer_counts_the_whole_turn(transcript, monkeypatch):
 
 def test_waiting_for_the_model_reads_as_thinking(transcript, monkeypatch):
     """「等待模型响应」是内部阶段，不该每请求一次模型就翻一次牌念给用户。"""
-    from codepulse import desktop_chat
+    from codepulse.desktop.chat import desktop_chat
     clock = [1000.0]
     monkeypatch.setattr(desktop_chat.time, 'monotonic', lambda: clock[0])
     activity = transcript.activity()
@@ -298,7 +299,7 @@ def test_waiting_for_the_model_reads_as_thinking(transcript, monkeypatch):
 
 def test_thought_and_tool_rows_never_show_durations(transcript, qapp, monkeypatch):
     """计时只剩顶部一份：思考块和工具行不再各自挂秒数。"""
-    from codepulse import desktop_chat
+    from codepulse.desktop.chat import desktop_chat
     clock = [1000.0]
     monkeypatch.setattr(desktop_chat.time, 'monotonic', lambda: clock[0])
     activity = transcript.activity()
@@ -324,7 +325,7 @@ def test_thought_and_tool_rows_never_show_durations(transcript, qapp, monkeypatc
 
 def test_restored_history_does_not_invent_durations(qapp):
     """会话里只存正文，没有逐块/逐次调用的时间戳，恢复后也不报秒数。"""
-    from codepulse import desktop_chat
+    from codepulse.desktop.chat import desktop_chat
     panel = desktop_chat.ActivityPanel()
     panel.add_reasoning('历史里的一段思考。')
     panel.tool_event(ToolEvent('h1', 'read', {'path': 'a'}, ToolPhase.END, Result('ok', False)))
@@ -424,7 +425,7 @@ def test_chat_without_tools_keeps_the_top_timer_and_reports_total(transcript, qa
 
 
 def test_top_timer_runs_through_tool_rounds_and_followup_thinking(transcript, monkeypatch):
-    from codepulse import desktop_chat
+    from codepulse.desktop.chat import desktop_chat
     clock = [1000.0]
     monkeypatch.setattr(desktop_chat.time, 'monotonic', lambda: clock[0])
     activity = transcript.activity()
@@ -534,7 +535,7 @@ def test_reasoning_uses_scrollable_upright_text_and_preserves_reading_position(t
 def test_completed_reasoning_opens_at_start_and_scrolls_without_expanding(qapp):
     from PySide6.QtCore import QPointF
     from PySide6.QtGui import QWheelEvent
-    from codepulse.desktop_chat import ActivityThought
+    from codepulse.desktop.chat.desktop_chat import ActivityThought
 
     thought = ActivityThought()
     thought.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)

@@ -1,8 +1,8 @@
 """File tools render their captured source, independent of diagnostic JSON."""
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_theme as theme
-from codepulse.desktop_file_preview import FileReadPreview, snapshot_lines
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.workspace.desktop_file_preview import FileReadPreview, snapshot_lines
 from test_readable_tool_details import record_factory  # noqa: F401
 from test_desktop_redesign import app, window  # noqa: F401
 
@@ -23,7 +23,7 @@ def test_read_pagination_hint_is_not_treated_as_source_code():
 
 
 def test_long_line_preview_keeps_full_copy_without_coloring_the_whole_line(record_factory):
-    from codepulse.desktop_file_preview import MAX_HIGHLIGHT_CHARS
+    from codepulse.desktop.workspace.desktop_file_preview import MAX_HIGHLIGHT_CHARS
     source = 'const value=123; ' * 6000
     record = record_factory('read', {'path': 'packed.js'}, '1\t' + source)
     card = record._card
@@ -63,7 +63,7 @@ def test_long_file_shows_every_captured_line_in_a_bounded_scroll_view(record_fac
 
 
 def test_long_read_uses_shared_overlay_bars_without_a_native_bottom_row(record_factory):
-    from codepulse.desktop_scrollbars import RevealScrollBar
+    from codepulse.desktop.theme.desktop_scrollbars import RevealScrollBar
     output = '\n'.join(f'{i + 1}\t' + 'long_content ' * 100 for i in range(80))
     card = record_factory('read', {'path': 'wide.txt'}, output)._card
     for _ in range(3):
@@ -103,9 +103,9 @@ def test_json_file_is_source_code_and_failed_reads_are_plain_errors(record_facto
 def test_expanded_file_fonts_follow_shared_detail_style_and_live_settings(record_factory):
     from PySide6.QtGui import QFontInfo, QFontMetricsF
     from PySide6.QtWidgets import QLabel
-    from codepulse.desktop_scaling import apply_font_size
-    from codepulse import desktop_typography as typography
-    from codepulse.desktop_tool_style import DETAIL_FONT_SIZE
+    from codepulse.desktop.theme.desktop_scaling import apply_font_size
+    from codepulse.desktop.theme import desktop_typography as typography
+    from codepulse.desktop.chat.desktop_tool_style import DETAIL_FONT_SIZE
 
     output = '\n'.join(f'{1000 + i}\t    RiskGuard_{i} = {i}' for i in range(30)) + '\n[truncated]'
     record = record_factory('read', {'path': 'C:/项目/RiskGuard.md'}, output)

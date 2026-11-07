@@ -5,7 +5,7 @@ from PySide6.QtGui import QTextCursor, QTextDocument
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from codepulse.desktop_chat import ChatMessage
+from codepulse.desktop.chat.desktop_chat import ChatMessage
 from codepulse.glass import PromptEdit
 
 
@@ -39,7 +39,7 @@ def test_list_boundary_copy_pastes_only_the_visible_row(app, reverse, boundary, 
         if method == 'shortcut':
             QTest.keyClick(row.body, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
         else:
-            from codepulse.desktop_chat import show_text_context_popup
+            from codepulse.desktop.chat.desktop_chat import show_text_context_popup
             from PySide6.QtGui import QContextMenuEvent
             point = row.body.cursorRect().center()
             event = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, point,
@@ -118,7 +118,7 @@ def test_list_and_table_copy_keeps_readable_cells_without_frame_markers(app, pre
 def test_context_paste_matches_shortcut_for_attachments_and_text(app, locked, kind):
     from PySide6.QtCore import QMimeData, QPoint, QUrl
     from PySide6.QtGui import QContextMenuEvent, QImage
-    from codepulse.desktop_chat import show_text_context_popup
+    from codepulse.desktop.chat.desktop_chat import show_text_context_popup
 
     prompt = PromptEdit()
     prompt.setPlainText('已有草稿')

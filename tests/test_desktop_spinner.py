@@ -14,7 +14,7 @@ import pytest
 from PySide6.QtCore import QRectF
 from PySide6.QtGui import QColor, QImage, QPainter
 
-from codepulse.desktop_spinner import PERIOD, THICKNESS_RATIO, paint_spinner
+from codepulse.desktop.theme.desktop_spinner import PERIOD, THICKNESS_RATIO, paint_spinner
 
 SIZE = 240
 BACKGROUND = QColor(0, 0, 0)

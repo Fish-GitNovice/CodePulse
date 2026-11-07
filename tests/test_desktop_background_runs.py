@@ -8,9 +8,10 @@ import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_loop, desktop_events as events
+from codepulse.desktop.shell import desktop_loop
+from codepulse.desktop import desktop_events as events
 from codepulse.agent import Event
-from codepulse.desktop_navigation import RUNNING_ROLE
+from codepulse.desktop.shell.desktop_navigation import RUNNING_ROLE
 from codepulse.sessions import load_session, save_session
 from codepulse.conversation import Conversation
 from test_desktop_glass import qapp, window

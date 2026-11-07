@@ -9,8 +9,8 @@ from PySide6.QtWidgets import QListWidget, QWidget
 
 from codepulse import image_generation as images
 from codepulse.config import ConfigError, project_config_path
-from codepulse.desktop_preferences_ui import category_row
-from codepulse.desktop_settings_widgets import SettingsSwitch
+from codepulse.desktop.settings.desktop_preferences_ui import category_row
+from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch
 from test_desktop_model_settings import qapp, window  # noqa: F401
 
 

@@ -13,7 +13,9 @@ from PySide6.QtCore import QEvent, QSize, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPalette, QPixmap
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_glass, desktop_theme as theme, desktop_typography as typography
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme import desktop_typography as typography
 
 
 @pytest.fixture(autouse=True)
@@ -46,7 +48,7 @@ def test_group_divider_stands_out_from_the_popup_surface(mode):
 @pytest.mark.parametrize('mode', [theme.LIGHT, theme.DARK])
 @pytest.mark.parametrize('ratio', [1., 1.25, 1.5, 2.])
 def test_separators_match_sidebar_color_and_single_physical_pixel(mode, ratio):
-    from codepulse.desktop_ui import draw_hairline
+    from codepulse.desktop.theme.desktop_ui import draw_hairline
 
     theme.set_theme(mode)
     image = QImage(round(40 * ratio), round(16 * ratio), QImage.Format.Format_ARGB32_Premultiplied)
@@ -161,7 +163,7 @@ def test_unknown_literals_are_left_alone():
 
 def test_code_highlights_stay_readable_on_the_dark_card():
     """深色档的语法高亮要有足够对比度——浅色档的紫/棕在深卡片上只有 1.6~2.6。"""
-    from codepulse import desktop_chat
+    from codepulse.desktop.chat import desktop_chat
 
     def luminance(colour: QColor) -> float:
         channels = []
@@ -309,7 +311,7 @@ def test_shared_top_chrome_updates_sidebar_toggle(window, chosen):
 
 def test_header_theme_action_round_trips_while_settings_are_open(window):
     """Theme lives in the header, commits immediately, and survives closing settings."""
-    from codepulse import desktop_panels
+    from codepulse.desktop.shell import desktop_panels
     from theme_actions import choose_theme
 
     assert window._apply_settings(replace(window.preferences, theme=theme.LIGHT),
@@ -334,7 +336,7 @@ def test_header_theme_action_round_trips_while_settings_are_open(window):
 
 def test_settings_accept_persists_the_chosen_theme(window, tmp_path):
     """Accepting unrelated settings must preserve the header's committed theme."""
-    from codepulse import desktop_panels
+    from codepulse.desktop.shell import desktop_panels
     from theme_actions import choose_theme
 
     assert window._apply_settings(replace(window.preferences, theme=theme.LIGHT),
@@ -425,7 +427,7 @@ def test_wallpaper_backdrop_follows_the_theme_and_stays_opaque():
     注意别拿 fit 模式的留白来测：那条带子是照片自己的模糊延伸铺出来的
     （`compose_background` 里 `mode == "fit"` 那一段），衬底色根本露不出来。
     """
-    from codepulse.desktop_wallpaper import compose_background
+    from codepulse.desktop.theme.desktop_wallpaper import compose_background
 
     theme.set_theme(theme.LIGHT)
     light = compose_background(QPixmap(), QSize(200, 120), "fit").toImage().pixelColor(5, 5)
@@ -438,7 +440,7 @@ def test_wallpaper_backdrop_follows_the_theme_and_stays_opaque():
 
 def test_wallpaper_preview_mat_and_cache_follow_the_theme(qapp):
     """预览卡片的衬底 + 位图缓存都要认档位；缓存不带档位就等于没切。"""
-    from codepulse.desktop_wallpaper import WallpaperCanvas
+    from codepulse.desktop.theme.desktop_wallpaper import WallpaperCanvas
 
     photo = QPixmap(120, 180)
     photo.fill(QColor("#254b74"))

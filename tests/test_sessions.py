@@ -471,6 +471,26 @@ def test_first_screen_probe_reads_only_the_tail(tmp_path, monkeypatch):
     assert work == sum(record_display_chars(m) for m in tail.history[window:]) == 48 * 300
 
 
+def test_first_screen_probe_skips_corrupt_tail_records(tmp_path):
+    """探针对尾部坏行与整档加载同口径：跳过，不炸。
+
+    崩溃残尾（半行/非法消息）是本项目明确承认会发生的事；旧实现的探针只兜
+    OSError，一条坏记录就让打开会话的前置探针抛 ValueError，档案本身却能
+    正常加载——同一个文件「能打开、探针炸」。
+    """
+    conversation = Conversation()
+    conversation.add_user("好的最后一条")
+    save_session(str(tmp_path), "corrupt", conversation, title="corrupt")
+    archive = sessions_module.get_session_file_path(str(tmp_path), "corrupt")
+    with archive.open("a", encoding="utf-8") as handle:
+        handle.write('{"role": "assistant", "content": "正常倒数第二条"}\n')
+        handle.write('{"role": "user", "content": ""}\n')      # 空消息：_valid_message 会 raise
+        handle.write('{"role": "bogus", "content": "x"}\n')    # 非法 role：同上
+        handle.write('半行截断')                                # 崩溃残尾：无换行结尾
+    tail = sessions_module._probe_tail(archive, 10, archive.stat().st_size)
+    assert [message.content for message in tail] == ["好的最后一条", "正常倒数第二条"]
+
+
 def test_first_screen_probe_keeps_the_newest_snapshot_reset(tmp_path, monkeypatch):
     """窗口里出现快照记录时仍要整块重置：压缩后的会话只按压缩后的内容计价。"""
     from codepulse.history_window import record_display_chars

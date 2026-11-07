@@ -5,10 +5,10 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QApplication, QWidget
 
-from codepulse.desktop_boot_animation import VideoBootSplash
-from codepulse.desktop_wallpaper_reveal import WallpaperReveal
-from codepulse.desktop_window_border import WindowBorder
-from codepulse.desktop_window_shape import ANIMATION_BORDER_COLOR, clear_window_corners, paint_window_edge
+from codepulse.desktop.shell.desktop_boot_animation import VideoBootSplash
+from codepulse.desktop.theme.desktop_wallpaper_reveal import WallpaperReveal
+from codepulse.desktop.shell.desktop_window_border import WindowBorder
+from codepulse.desktop.shell.desktop_window_shape import ANIMATION_BORDER_COLOR, clear_window_corners, paint_window_edge
 
 
 @pytest.fixture(scope="module")

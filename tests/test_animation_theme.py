@@ -6,12 +6,12 @@ from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QTextCursor
 from PySide6.QtWidgets import QLabel
 
-from codepulse import desktop_theme as theme
-from codepulse.desktop_menu import rounded_menu
-from codepulse.desktop_popup import HoverCard, WhitePopup
-from codepulse.desktop_settings_style import palette as settings_palette
-from codepulse.desktop_tables import paint_tables
-from codepulse.desktop_tooltip import ensure_tip_style
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_menu import rounded_menu
+from codepulse.desktop.theme.desktop_popup import HoverCard, WhitePopup
+from codepulse.desktop.settings.desktop_settings_style import palette as settings_palette
+from codepulse.desktop.workspace.desktop_tables import paint_tables
+from codepulse.desktop.theme.desktop_tooltip import ensure_tip_style
 from test_desktop_redesign import app, settle, window  # noqa: F401
 
 
@@ -138,7 +138,7 @@ def test_cached_history_updates_when_it_enters_viewport(window):
 
 @pytest.mark.parametrize('mode', ['light', 'dark'])
 def test_file_cards_and_popups_share_transparent_fill_and_follow_video(window, tmp_path, monkeypatch, mode):
-    from codepulse.desktop_artifacts import ArtifactCard
+    from codepulse.desktop.workspace.desktop_artifacts import ArtifactCard
 
     window._apply_settings(replace(window.preferences, theme=mode), changed_fields={'theme'}, announce=False)
     toggle(window, True)
@@ -249,7 +249,7 @@ def test_navigation_corner_cutout_matches_the_adjacent_header(window, monkeypatc
 
 def test_wallpaper_exposure_is_shared_with_startup_and_disappears_when_disabled(window):
     from PySide6.QtGui import QPixmap
-    from codepulse.desktop_wallpaper_reveal import paint_wallpaper_shade
+    from codepulse.desktop.theme.desktop_wallpaper_reveal import paint_wallpaper_shade
 
     def paint_background():
         image = QImage(window.size(), QImage.Format.Format_ARGB32_Premultiplied)
@@ -280,7 +280,7 @@ def test_wallpaper_exposure_is_shared_with_startup_and_disappears_when_disabled(
 
 def test_animation_header_has_no_extra_dark_band_and_rules_are_blue(window, monkeypatch):
     from codepulse.glass.surface import paint_effects_header, paint_panel_surface
-    from codepulse.desktop_ui import draw_hairline
+    from codepulse.desktop.theme.desktop_ui import draw_hairline
 
     window._apply_settings(replace(window.preferences, theme='dark'), changed_fields={'theme'}, announce=False)
     toggle(window, True)

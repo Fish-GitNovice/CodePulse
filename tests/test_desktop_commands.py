@@ -10,7 +10,8 @@ from PySide6.QtCore import QEvent, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_commands, desktop_glass
+from codepulse.desktop.chat import desktop_commands
+from codepulse.desktop import desktop_glass
 from codepulse.agent import Event
 from codepulse.compact.manager import CompactEvent
 from codepulse.conversation import Conversation
@@ -354,7 +355,7 @@ def test_tasks_command_reports_no_tasks_yet(window):
 
 
 def test_turns_reuse_http_connection_without_sharing_generation_state(window, monkeypatch):
-    from codepulse import desktop_loop
+    from codepulse.desktop.shell import desktop_loop
     from codepulse.config import ProviderConfig
     from codepulse.llm import StreamEnd, TextDelta
     from codepulse.llm.openai_compat_provider import OpenAICompatProvider
@@ -421,7 +422,7 @@ def test_preferences_restore_model_and_permission(window):
 
 
 def test_settings_loader_clamps_bad_values(tmp_path):
-    from codepulse import desktop_panels
+    from codepulse.desktop.shell import desktop_panels
     from codepulse.runtime_policy import MAX_AGENT_ITERATIONS
 
     (tmp_path / ".codepulse").mkdir()
@@ -438,7 +439,7 @@ def test_settings_loader_clamps_bad_values(tmp_path):
 
 def test_saved_execution_knobs_are_ignored_in_application_profile(tmp_path):
     from PySide6.QtCore import QSettings
-    from codepulse import desktop_panels
+    from codepulse.desktop.shell import desktop_panels
     from codepulse.runtime_policy import MAX_AGENT_ITERATIONS
 
     settings = QSettings(str(tmp_path / "migrate.ini"), QSettings.Format.IniFormat)
@@ -736,7 +737,7 @@ def test_rewind_without_checkpoints_reports(window):
 def test_turn_records_mcp_status_and_tool_count(tmp_path, monkeypatch):
     from types import SimpleNamespace as NS
 
-    from codepulse import desktop_loop
+    from codepulse.desktop.shell import desktop_loop
     from codepulse.llm import StreamEnd, TextDelta
     from codepulse.tool import new_default_registry
 

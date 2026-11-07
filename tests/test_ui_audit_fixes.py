@@ -17,7 +17,8 @@ from PySide6.QtCore import QEvent, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_glass, desktop_theme as theme
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.conversation import Conversation
 from codepulse.llm import ToolUseBlock
 from codepulse.sessions import save_session

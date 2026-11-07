@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from .base import BaseTool, Result
+from .base import BaseTool, Result, SandboxViolation
 from .background import _background
 from ..automation.specs import BROWSER_READ_SCHEMA
 
@@ -64,7 +64,7 @@ class VerifyTask(BaseTool):
                         if (agent.registry.get(name) is None or not agent._tool_allowed(name)
                                 or (agent.tool_filter and not agent.tool_filter(name))
                                 or agent.permission_engine.check(name, {'path': str(path)}).effect != 'allow'):
-                            raise PermissionError('当前工具或权限范围不允许读取这个文件')
+                            raise SandboxViolation('当前工具或权限范围不允许读取这个文件')
                     else:
                         path = self.path(check['path'])
                     def inspect_file(cancelled):
@@ -105,7 +105,7 @@ class VerifyTask(BaseTool):
                     arguments.update({name: check[name] for name in ('locator', 'offset', 'limit', 'snapshot_id')
                                       if name in check})
                     if agent.permission_engine.check('browser_snapshot', arguments).effect != 'allow':
-                        raise PermissionError('当前权限不允许读取浏览器状态')
+                        raise SandboxViolation('当前权限不允许读取浏览器状态')
                     result = await agent.registry.execute('browser_snapshot', arguments)
                     if result.is_error:
                         raise ValueError('浏览器状态读取失败')
@@ -129,7 +129,7 @@ class VerifyTask(BaseTool):
                         agent = caller[0]
                         if (not agent._tool_allowed('read') or (agent.tool_filter and not agent.tool_filter('read'))
                                 or agent.permission_engine.check('read', {'path': str(path)}).effect != 'allow'):
-                            raise PermissionError('当前权限不允许读取测试截图')
+                            raise SandboxViolation('当前权限不允许读取测试截图')
                         return path
                     evidence = await _background(lambda cancelled: ui_test_evidence(record, resolve_screenshot))
                     passed = True

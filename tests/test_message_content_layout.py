@@ -10,9 +10,9 @@ from PySide6.QtGui import QColor, QFontMetricsF, QImage, QTextCursor, QTextDocum
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
-from codepulse import desktop_glass
-from codepulse import desktop_typography as typography
-from codepulse.desktop_attachments import encode_image
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.theme import desktop_typography as typography
+from codepulse.desktop.chat.desktop_attachments import encode_image
 
 
 @pytest.fixture(scope="module")

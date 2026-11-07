@@ -19,9 +19,9 @@ from PySide6.QtWidgets import QApplication, QWidget
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from codepulse import desktop_theme as theme  # noqa: E402
-from codepulse.desktop_project_editor import ProjectEditorDialog  # noqa: E402
-from codepulse.desktop_typography import load_bundled_fonts, text_font  # noqa: E402
+from codepulse.desktop.theme import desktop_theme as theme  # noqa: E402
+from codepulse.desktop.shell.desktop_project_editor import ProjectEditorDialog  # noqa: E402
+from codepulse.desktop.theme.desktop_typography import load_bundled_fonts, text_font  # noqa: E402
 from codepulse.glass.form import FormDialog, FormField  # noqa: E402
 
 OUT = ROOT / ".codepulse" / "ui-preview"
@@ -74,7 +74,7 @@ def build_project_dialog(app, dark):
 def build_ask_dialog(app, *, multiline=False):
     dialog = FormDialog(None, "重命名聊天", hint="保持简短且易于识别", width=420)
     if multiline:
-        from codepulse.desktop_chat import ChatPlainTextEdit
+        from codepulse.desktop.chat.desktop_chat import ChatPlainTextEdit
         editor = ChatPlainTextEdit("检查质量")
         editor.setFixedHeight(104)
         theme.style_widget(editor,
@@ -91,9 +91,9 @@ def build_ask_dialog(app, *, multiline=False):
 
 
 def build_project_menu(app):
-    from codepulse.desktop_menu import RoundedMenu, menu_style
-    from codepulse.desktop_project_menu import PROJECT_MENU_ITEMS, action_icon
-    from codepulse.desktop_popup import white_palette
+    from codepulse.desktop.theme.desktop_menu import RoundedMenu, menu_style
+    from codepulse.desktop.shell.desktop_project_menu import PROJECT_MENU_ITEMS, action_icon
+    from codepulse.desktop.theme.desktop_popup import white_palette
 
     menu = RoundedMenu()
     menu.setObjectName("projectContextMenu")

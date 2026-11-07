@@ -8,7 +8,7 @@ from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QApplication, QDialog, QWidget
 
-from .. import desktop_theme as theme
+from codepulse.desktop.theme import desktop_theme as theme
 from .surface import STYLE, apply_acrylic, clip_native_glass
 
 
@@ -149,7 +149,7 @@ class GlassDialog(QDialog):
 
     def paintEvent(self, event):
         if self.property("_codepulseSettingsRoot"):
-            from ..desktop_settings_style import palette
+            from codepulse.desktop.settings.desktop_settings_style import palette
             colors = palette()
             with QPainter(self) as painter:
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)

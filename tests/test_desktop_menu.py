@@ -10,8 +10,8 @@ from PySide6.QtCore import QPoint
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_theme as theme
-from codepulse.desktop_menu import MENU_PAD, MENU_SHADOW_RING, RoundedMenu, menu_style, rounded_menu
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_menu import MENU_PAD, MENU_SHADOW_RING, RoundedMenu, menu_style, rounded_menu
 
 
 @pytest.fixture(scope="module")

@@ -4,7 +4,7 @@ from dataclasses import replace
 import pytest
 from PySide6.QtCore import QSettings
 
-from codepulse import desktop_panels as panels
+from codepulse.desktop.shell import desktop_panels as panels
 from codepulse.preferences import APPEARANCE_FIELDS, PREFERENCE_FIELDS, Preferences, save_preferences
 
 

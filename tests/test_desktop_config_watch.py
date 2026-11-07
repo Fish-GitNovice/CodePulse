@@ -9,9 +9,9 @@ from PySide6.QtCore import QEvent, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog
 
-from codepulse import desktop_glass
+from codepulse.desktop import desktop_glass
 from codepulse.config import config_version, project_config_path
-from codepulse.desktop_model_selection import model_key
+from codepulse.desktop.chat.desktop_model_selection import model_key
 
 
 def row(name='local', model='gpt-4o', **extra):

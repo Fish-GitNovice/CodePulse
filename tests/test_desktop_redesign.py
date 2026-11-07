@@ -7,11 +7,12 @@ from PySide6.QtGui import QColor, QImage
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QListWidget, QLineEdit, QPushButton, QComboBox, QSpinBox, QLabel, QStackedWidget
 
-from codepulse import desktop_glass, desktop_theme as theme
-from codepulse.desktop_preferences_ui import category_row
-from codepulse import desktop_typography as typography
-from codepulse.desktop_settings_widgets import SettingRow, SettingsSwitch
-from codepulse.desktop_aether import StarterButton
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.settings.desktop_preferences_ui import category_row
+from codepulse.desktop.theme import desktop_typography as typography
+from codepulse.desktop.settings.desktop_settings_widgets import SettingRow, SettingsSwitch
+from codepulse.desktop.shell.desktop_aether import StarterButton
 from codepulse.conversation import Conversation
 from codepulse.sessions import save_session
 
@@ -337,7 +338,7 @@ def test_composer_permission_chip_centres_icon_and_label(app):
 
 def test_model_reasoning_chip_centres_model_suffix_and_arrow(app):
     """模型名 + 推理档位 + 箭头要作为一个整体左右对称。"""
-    from codepulse.desktop_model_picker import ModelReasoningSelector
+    from codepulse.desktop.chat.desktop_model_picker import ModelReasoningSelector
     from codepulse.glass.controls import GlassSelector
 
     provider = ModelReasoningSelector()
@@ -382,10 +383,10 @@ def test_workspace_narrow_window_keeps_library_independent(window, tmp_path):
 
 
 def test_failed_settings_save_keeps_the_draft_open(window, monkeypatch):
-    from codepulse import desktop_panels
+    from codepulse.desktop.shell import desktop_panels
     window._open_settings_now()
     page = window._settings_dialog
-    from codepulse.desktop_settings_widgets import FontSizeChoice
+    from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice
     count = page.findChild(FontSizeChoice, "appearance_chat_font_size")
     count.setValue(21)
     monkeypatch.setattr(desktop_panels, "save_window_preferences", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
@@ -442,7 +443,7 @@ def test_appearance_text_remains_readable_after_both_theme_transitions(window):
 @pytest.mark.parametrize("mode", [theme.LIGHT, theme.DARK])
 @pytest.mark.parametrize("size", [(940, 640), (1880, 1000)])
 def test_all_settings_categories_keep_a_centered_readable_column(window, mode, size):
-    from codepulse.desktop_settings_widgets import CenteredSettingsPage
+    from codepulse.desktop.settings.desktop_settings_widgets import CenteredSettingsPage
     window.apply_theme(mode)
     window.resize(*size)
     window._open_settings_now()

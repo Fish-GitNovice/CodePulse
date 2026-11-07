@@ -5,12 +5,12 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QApplication, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
-from codepulse import desktop_theme as theme
-from codepulse.desktop_aether import ProjectRow
-from codepulse.desktop_artifacts import ArtifactCard
-from codepulse.desktop_file_icons import file_icon_kind
-from codepulse.desktop_typography import load_user_fonts, text_font
-from codepulse.desktop_workspace import icon
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.shell.desktop_aether import ProjectRow
+from codepulse.desktop.workspace.desktop_artifacts import ArtifactCard
+from codepulse.desktop.workspace.desktop_file_icons import file_icon_kind
+from codepulse.desktop.theme.desktop_typography import load_user_fonts, text_font
+from codepulse.desktop.workspace.desktop_workspace import icon
 
 
 class Glyph(QWidget):

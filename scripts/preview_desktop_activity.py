@@ -5,8 +5,8 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QLinearGradient, QPainter
 from PySide6.QtWidgets import QApplication, QWidget
-from codepulse import desktop_loop
-from codepulse.desktop_glass import SilverDesktopApp
+from codepulse.desktop.shell import desktop_loop
+from codepulse.desktop.desktop_glass import SilverDesktopApp
 from codepulse.llm import TextDelta, ToolCallStart, ToolCallComplete, StreamEnd
 from _desktop_qa import isolate_desktop_settings
 

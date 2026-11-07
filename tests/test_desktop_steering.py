@@ -9,7 +9,7 @@ from PySide6.QtTest import QTest
 
 from codepulse.agent import Event
 from codepulse.agent.steering import SteerResult
-from codepulse import desktop_events as events
+from codepulse.desktop import desktop_events as events
 from test_desktop_glass import qapp, window
 
 
@@ -62,7 +62,7 @@ def test_busy_attachments_are_submitted_with_the_text(window, monkeypatch):
 
 def test_queue_row_edits_text_image_and_video_back_to_composer(window, tmp_path):
     from PySide6.QtGui import QImage, QColor
-    from codepulse.desktop_attachments import encode_image
+    from codepulse.desktop.chat.desktop_attachments import encode_image
     window.preferences = replace(window.preferences, queue_send_mode='queue')
     video = tmp_path / 'clip.mp4'
     video.write_bytes(b'video-placeholder')
@@ -162,7 +162,7 @@ def test_finished_dispatches_queue_with_attachments_and_preserves_draft(window, 
 
 
 def test_pending_confirmation_matches_identity_instead_of_fifo(window):
-    from codepulse.desktop_pending_messages import PendingMessage
+    from codepulse.desktop.chat.desktop_pending_messages import PendingMessage
     first = PendingMessage('first', kind='pending', steering_id='one')
     second = PendingMessage('second', kind='pending', steering_id='two')
     window._pending_prompt_queue.extend([first, second])
@@ -172,7 +172,7 @@ def test_pending_confirmation_matches_identity_instead_of_fifo(window):
 
 
 def test_finish_resumes_persisted_unread_guidance_without_duplicate_user_message(window, monkeypatch):
-    from codepulse.desktop_pending_messages import PendingMessage
+    from codepulse.desktop.chat.desktop_pending_messages import PendingMessage
     window.conversation.add_user('原请求')
     window.conversation.add_user('补充', turn_status='steering_pending', steering_id='one')
     window._pending_prompt_queue.append(PendingMessage('补充', kind='pending', steering_id='one'))
@@ -234,8 +234,8 @@ def test_saved_delivery_notice_reopens_separately_from_json_answer(window):
 
 
 def test_pending_rows_keep_height_when_rebuilt_and_many_messages_scroll(window):
-    from codepulse.desktop_pending_messages import PendingMessage
-    from codepulse.desktop_typography import ui_px
+    from codepulse.desktop.chat.desktop_pending_messages import PendingMessage
+    from codepulse.desktop.theme.desktop_typography import ui_px
     window._pending_prompt_queue.append(PendingMessage('first'))
     window._sync_pending_messages()
     QApplication.processEvents()
@@ -250,7 +250,7 @@ def test_pending_rows_keep_height_when_rebuilt_and_many_messages_scroll(window):
 
 
 def test_queue_attachment_snapshot_survives_async_prompt_gate(window, monkeypatch):
-    from codepulse.desktop_pending_messages import PendingMessage
+    from codepulse.desktop.chat.desktop_pending_messages import PendingMessage
     from codepulse.hook import Event as HookEvent
     staged = PendingMessage('queued text', {'queued.txt': 'queued attachment'})
     window._pending_prompt_queue.append(staged)
@@ -274,7 +274,7 @@ def test_queue_attachment_snapshot_survives_async_prompt_gate(window, monkeypatc
 
 
 def test_blocked_queued_prompt_returns_to_staging_without_overwriting_draft(window, monkeypatch):
-    from codepulse.desktop_pending_messages import PendingMessage
+    from codepulse.desktop.chat.desktop_pending_messages import PendingMessage
     staged = PendingMessage('blocked', {'queued.txt': 'queued attachment'})
     gate = SimpleNamespace(gate={'staged_message': staged})
     monkeypatch.setattr(window.session_runs, 'current', lambda: gate)
@@ -289,7 +289,7 @@ def test_blocked_queued_prompt_returns_to_staging_without_overwriting_draft(wind
 
 
 def test_pending_messages_remain_owned_by_session_when_switching(window, monkeypatch):
-    from codepulse.desktop_pending_messages import PendingMessage
+    from codepulse.desktop.chat.desktop_pending_messages import PendingMessage
     from codepulse.sessions import save_session
     window.conversation.add_user('original session')
     window.session_id = window.context_runtime.session_id
@@ -332,7 +332,7 @@ def test_busy_file_drop_is_staged_instead_of_blocked(window, tmp_path):
 
 
 def test_persisted_unread_message_can_be_edited_after_failure(window):
-    from codepulse.desktop_pending_messages import PendingMessage
+    from codepulse.desktop.chat.desktop_pending_messages import PendingMessage
     window.conversation.add_user('original')
     window.conversation.add_user('unread', turn_status='steering_pending', steering_id='unread-one')
     queued = PendingMessage('unread', {'video.mp4': 'video reference'}, kind='pending', steering_id='unread-one')
@@ -347,7 +347,7 @@ def test_persisted_unread_message_can_be_edited_after_failure(window):
 
 
 def test_cancelling_prompt_gate_returns_staged_payload_to_pending_area(window, monkeypatch):
-    from codepulse.desktop_pending_messages import PendingMessage
+    from codepulse.desktop.chat.desktop_pending_messages import PendingMessage
     staged = PendingMessage('queued', {'clip.mp4': 'video reference'})
     run = SimpleNamespace(gate={'staged_message': staged})
     holder = {'run': run}

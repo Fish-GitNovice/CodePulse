@@ -7,9 +7,9 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit, QListWidget, QPushButton, QStackedWidget
 import pytest
 
-from codepulse.desktop_preferences_ui import CATEGORY_DEFS, category_row
-from codepulse.desktop_panels import SettingsPage
-from codepulse.desktop_settings_widgets import SettingRow
+from codepulse.desktop.settings.desktop_preferences_ui import CATEGORY_DEFS, category_row
+from codepulse.desktop.shell.desktop_panels import SettingsPage
+from codepulse.desktop.settings.desktop_settings_widgets import SettingRow
 from codepulse.glass.dialog import visible_dialog_area
 from test_desktop_model_settings import qapp, window  # noqa: F401
 
@@ -34,7 +34,7 @@ def pin_visible_area(monkeypatch, window, size=None):
     来模拟——这和把主窗拖到小屏幕上、或拖得只露一部分是同一回事。
     """
     from PySide6.QtCore import QRect, QSize
-    from codepulse import desktop_settings_window
+    from codepulse.desktop.settings import desktop_settings_window
     from codepulse.glass import dialog as glass_dialog
 
     rect = window.frameGeometry() if size is None else QRect(window.pos(), QSize(*size))
@@ -149,7 +149,7 @@ def test_resizing_the_main_window_keeps_settings_accessible(window):
 @pytest.mark.parametrize('initially_small', [False, True])
 def test_settings_adapts_to_host_size_without_scaling_text_or_losing_edits(window, monkeypatch, initially_small):
     from codepulse.glass import dialog as glass_dialog
-    from codepulse import desktop_settings_window
+    from codepulse.desktop.settings import desktop_settings_window
 
     # Exercise large and restored app windows independently of the headless
     # display's default 800x800 work area.
@@ -234,7 +234,7 @@ def test_keyboard_can_close_settings_from_its_search_field(window, key, modifier
 
 
 def test_opening_settings_preserves_the_underlying_automation_page(window, monkeypatch):
-    from codepulse.desktop_automation import AutomationPage, open_automation
+    from codepulse.desktop.automation.desktop_automation import AutomationPage, open_automation
     # This is a window-navigation check; do not start a scheduler service.
     monkeypatch.setattr(AutomationPage, 'refresh', lambda _: None)
     open_automation(window)
@@ -295,7 +295,7 @@ def test_scroll_edge_fade_appears_only_while_more_content_is_below(window, monke
 def test_narrow_panel_moves_the_category_strip_to_the_top(window, monkeypatch, size):
     """窄面板把 204px 的左侧分类条折成顶部横排，内容列才不至于被挤成一条缝。"""
     from PySide6.QtWidgets import QListView
-    from codepulse.desktop_typography import ui_px
+    from codepulse.desktop.theme.desktop_typography import ui_px
 
     pin_visible_area(monkeypatch, window, size)
     page = open_settings(window)
@@ -317,7 +317,7 @@ def test_narrow_panel_moves_the_category_strip_to_the_top(window, monkeypatch, s
 def test_widening_the_panel_restores_the_sidebar_navigation(window, monkeypatch):
     """放大回来必须还原左侧竖排：形态是响应式的，不是一次性降级。"""
     from PySide6.QtWidgets import QListView
-    from codepulse.desktop_preferences_ui import NAV_COMPACT_WIDTH
+    from codepulse.desktop.settings.desktop_preferences_ui import NAV_COMPACT_WIDTH
 
     pin_visible_area(monkeypatch, window, (620, 540))
     page = open_settings(window)

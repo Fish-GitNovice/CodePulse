@@ -7,9 +7,9 @@ from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
-from codepulse import desktop_theme as theme
+from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.agent import ToolPhase, ToolEvent
-from codepulse.desktop_chat import ActivityThought, ChatMessage
+from codepulse.desktop.chat.desktop_chat import ActivityThought, ChatMessage
 from codepulse.preferences import Preferences
 from codepulse.tool import Result
 

@@ -31,7 +31,7 @@ MESSAGES = [
 # 对照组开关：SNAP_NO_HOLD=1 时关掉"批量恢复挂起排版控制器"，用来证明
 # 优化前后渲染一致（两张图的 md5 应当相同）。
 if os.environ.get("SNAP_NO_HOLD") == "1":
-    from codepulse import desktop_scaling
+    from codepulse.desktop.theme import desktop_scaling
 
     desktop_scaling.controller = lambda app=None: None
 
@@ -52,8 +52,9 @@ def main() -> int:
     app = QApplication.instance() or QApplication([])
     app.setStyle("Fusion")
 
-    from codepulse import desktop_glass, desktop_theme as theme
-    from codepulse import desktop_chat
+    from codepulse.desktop import desktop_glass
+    from codepulse.desktop.theme import desktop_theme as theme
+    from codepulse.desktop.chat import desktop_chat
 
     # 消息行的时间戳取 datetime.now()，不钉死的话每次运行都差那三处时间文本，
     # md5 永远对不上、像素对比全是噪声。

@@ -110,7 +110,7 @@ def test_powershell_timeout_reaps_native_child(tmp_path, shell):
 
 
 def test_desktop_worker_loop_can_execute_commands(tmp_path):
-    from codepulse.desktop_loop import TurnRunner
+    from codepulse.desktop.shell.desktop_loop import TurnRunner
 
     worker = TurnRunner()
     try:

@@ -16,9 +16,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_conversations, desktop_glass
+from codepulse.desktop.chat import desktop_conversations
+from codepulse.desktop import desktop_glass
 from codepulse import sessions as session_store
-from codepulse.desktop_session_cache import session_key
+from codepulse.desktop.chat.desktop_session_cache import session_key
 
 PROJECT = Path(sys.argv[1] if len(sys.argv) > 1 else "C:/Users/admin/Desktop/lab-agent")
 

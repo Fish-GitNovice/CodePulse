@@ -15,7 +15,7 @@ import time
 from PySide6.QtCore import Qt, QEvent
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
-from codepulse.desktop_chat import ChatMessage
+from codepulse.desktop.chat.desktop_chat import ChatMessage
 
 
 def sample_answer(target_chars: int, blocks: int = 6) -> str:

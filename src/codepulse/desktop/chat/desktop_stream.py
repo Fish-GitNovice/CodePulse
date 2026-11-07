@@ -1,0 +1,732 @@
+"""Qt port of the canonical adapter -> reducer -> frame renderer pipeline."""
+from __future__ import annotations
+
+import json
+import base64
+import time
+from dataclasses import replace
+from uuid import uuid4
+
+from PySide6.QtCore import QObject, QTimer, Qt
+from PySide6.QtGui import QTextBlockFormat, QTextCharFormat, QTextCursor
+from PySide6.QtGui import QTextDocument, QTextFormat
+
+from codepulse.stream_contract import initialState, reduce
+from codepulse.stream_markdown import fence_tail, stable_cut, UTF8Stream
+from codepulse.stream.adapt import adapt
+from codepulse.render.batcher import FrameBatcher
+from codepulse.render.typewriter import advance
+from codepulse.desktop.theme.desktop_typography import BODY_SIZE, chat_line_height
+from codepulse.desktop.desktop_tools import tool_display, tool_summary
+
+
+class StreamAdapter:
+    """Translate existing semantic events, without changing model/tool calls."""
+
+    def __init__(self, turnId=None):
+        self.turnId = turnId or uuid4().hex
+        self.channels = {}
+        self.tools = {}
+        self.titles = {}
+        self.results = set()
+        self.completed_results = set()
+        self.started = False
+        self.stopped = False
+        self.sequence = 0
+        self.decoder = UTF8Stream()
+        self.notices = {}
+
+    def start(self, at=0):
+        if self.started:
+            return []
+        self.started = True
+        return [{'t': 'phase', 'phase': 'preparing'}]
+
+    def close(self, kind):
+        self.channels.pop(kind, None)
+        return []
+
+    def delta(self, kind, text):
+        if self.stopped or not text:
+            return []
+        events = self.start()
+        if kind not in self.channels:
+            self.sequence += 1
+            self.channels[kind] = f'{kind}:{self.sequence}'
+        events.append({'t': 'text.delta' if kind == 'text' else 'thought.delta',
+                       'itemId': self.channels[kind], 'text': text})
+        return events
+
+    def bytes(self, chunk):
+        return self.delta('text', self.decoder.feed(chunk))
+
+    def tool(self, event):
+        from codepulse.agent import ToolPhase
+        if self.stopped:
+            return []
+        events = self.start()+self.close('text')+self.close('thinking')
+        key = event.tool_id
+        if key not in self.tools:
+            self.tools[key] = event.name
+            self.titles[key] = event.name
+            events.append({'t': 'tool.start', 'id': key, 'title': event.name,
+                           'kind': native_tool_kind(event.name), 'status': 'pending'})
+        elif event.phase == ToolPhase.REQUESTED and event.arguments:
+            # The canonical block only changes when the title changes; the UI
+            # reads the latest native arguments from native_tools. This makes
+            # a streaming path/query appear before the tool starts executing.
+            summary = tool_summary(event.arguments)
+            title = f'{event.name} {summary}'.strip()
+            if title != self.titles.get(key):
+                self.titles[key] = title
+                events.append({'t': 'tool.update', 'id': key, 'title': title})
+        if event.phase != ToolPhase.REQUESTED:
+            self.results.add(key)
+            events.append({'t': 'tool.update', 'id': key, 'status': 'in_progress'})
+            if event.phase == ToolPhase.END:
+                self.completed_results.add(key)
+                result = event.result
+                events.append({'t': 'tool.update', 'id': key,
+                               'output': result.content if result else '',
+                               'status': 'failed' if result and result.is_error else 'completed'})
+                if event.name == 'update_plan' and result and not result.is_error:
+                    from codepulse.agent.plan import PlanDoc
+                    try:
+                        events.append(PlanDoc.parse(json.loads(result.content)).to_event())
+                    except (ValueError, TypeError, KeyError):
+                        pass  # A malformed historical receipt is not a plan.
+        if event.approval_status:
+            title = {'awaiting_approval': '等待你的授权 · ', 'approved': '已授权 · ', 'denied': '已拒绝 · '}[event.approval_status] + event.name
+            events.append({'t': 'tool.update', 'id': key, 'title': title,
+                           'status': 'pending' if event.approval_status == 'awaiting_approval' else
+                                     'failed' if event.approval_status == 'denied' else 'in_progress'})
+        return events
+
+    def notice(self, text, name='meta'):
+        if self.stopped:
+            return []
+        events = self.start()+self.close('text')
+        self.sequence += 1
+        blockId = f'notice:{self.sequence}'
+        self.notices[blockId] = name
+        return events+[{'t': 'text.delta', 'itemId': blockId, 'text': text}]
+
+    def stop(self, reason='end', error=None):
+        if self.stopped:
+            return []
+        events = self.start()+self.delta('text', self.decoder.finish())
+        for kind in tuple(self.channels):
+            events += self.close(kind)
+        self.stopped = True
+        if error:
+            events.append({'t': 'error', 'message': error['message']})
+        return events+[{'t': 'turn.end', 'reason': {'end': 'end_turn', 'cancel': 'interrupted', 'error': 'error'}[reason]}]
+
+
+def native_tool_kind(name):
+    return {'read': 'read', 'read_image': 'read', 'generate_image': 'edit', 'generate_video': 'edit', 'write': 'edit', 'edit': 'edit',
+            'find': 'search', 'search': 'search', 'web_search': 'search',
+            'web_fetch': 'read', 'get_weather': 'search', 'run': 'execute'}.get(name, 'other')
+
+
+class MarkdownStream:
+    """Freeze stable document ranges; append a plain-text tail in place."""
+
+    def __init__(self, row):
+        self.row = row
+        self.frozen = 0
+        self.end = 0
+        self.tail = ''
+        self.code = None
+        self.tail_position = 0
+        self.parses = 0
+
+    def _cursor(self):
+        return QTextCursor(self.row.body.document())
+
+    def _remove_tail(self):
+        cursor = self._cursor()
+        cursor.setPosition(self.end)
+        block = cursor.block()
+        block_format, marker_format = block.blockFormat(), block.charFormat()
+        cursor.movePosition(QTextCursor.MoveOperation.End, QTextCursor.MoveMode.KeepAnchor)
+        cursor.removeSelectedText()
+        if self.frozen:
+            # Removing the tail can invalidate/reassign an empty QTextBlock
+            # handle (notably after a thematic break). Restore by position so
+            # its format cannot migrate onto the preceding frozen paragraph.
+            keep = self._cursor()
+            keep.setPosition(self.end)
+            keep.setBlockFormat(block_format)
+            keep.setBlockCharFormat(marker_format)
+        return cursor
+
+    def _separate(self, cursor):
+        if cursor.position():
+            cursor.insertBlock(QTextBlockFormat(), QTextCharFormat())
+
+    def _rich(self, cursor, source, *, highlight=True):
+        self.parses += 1
+        position = cursor.position()
+        fragment, layout, marker = self.row._markdown_fragment(
+            self.row._with_hard_breaks(source), highlight=highlight, with_formats=True)
+        cursor.insertFragment(fragment)
+        block = self.row.body.document().findBlock(position)
+        if not block.text() and block.next().isValid() and block.next().textList() is not None:
+            trim = QTextCursor(block)
+            trim.deleteChar()
+        first = self.row.body.document().findBlock(position)
+        layout.clearProperty(QTextFormat.Property.ObjectIndex)
+        if first.textList() is not None:
+            layout.setObjectIndex(first.textList().objectIndex())
+        formatted = QTextCursor(first)
+        formatted.setBlockFormat(layout)
+        formatted.setBlockCharFormat(marker)
+
+    def render(self, source, *, done=False, live=False):
+        row = self.row
+        cut = self.frozen+stable_cut(source[self.frozen:])
+        if cut > self.frozen:
+            cursor = self._remove_tail()
+            self._separate(cursor)
+            self._rich(cursor, source[self.frozen:cut])
+            self.end = cursor.position()
+            self.frozen = cut
+            self.tail = ''
+            self.code = None
+        tail = source[self.frozen:]
+        fence = fence_tail(tail)
+        # Plain append never reparses any existing content, including long
+        # unterminated paragraphs. Code closure changes ink only, not geometry.
+        incremental = live and not done and tail.startswith(self.tail) and self.code is None and fence is None
+        code_append = (fence is not None and self.code is not None
+                       and fence[0] == self.code[0] and fence[1].startswith(self.code[1]))
+        if incremental and self.tail:
+            cursor = self._cursor()
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            cursor.insertText(tail[len(self.tail):], row._plain_stream_format())
+        elif code_append:
+            cursor = self._cursor()
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            cursor.insertText(fence[1][len(self.code[1]):], row._plain_stream_format(code=True))
+            if fence[2] and not self.code[2]:
+                row._highlight_code_blocks([(self.tail_position, cursor.position()+1)])
+        else:
+            cursor = self._remove_tail()
+            if tail:
+                self._separate(cursor)
+                self.tail_position = cursor.position()
+                if fence:
+                    # Native code metrics are identical while pending and done.
+                    cursor.setCharFormat(row._plain_stream_format(code=True))
+                    block = QTextBlockFormat()
+                    block.setProperty(QTextFormat.Property.BlockCodeLanguage, fence[0])
+                    block.setLineHeight(row.font_size+10, QTextBlockFormat.LineHeightTypes.FixedHeight.value)
+                    block.setLeftMargin(14)
+                    block.setRightMargin(14)
+                    block.setTopMargin(30)
+                    block.setBottomMargin(12)
+                    cursor.setBlockFormat(block)
+                    cursor.insertText(fence[1], row._plain_stream_format(code=True))
+                    if fence[2]:
+                        row._highlight_code_blocks([(self.tail_position, cursor.position()+1)])
+                elif live and not done:
+                    layout = QTextBlockFormat()
+                    layout.setLineHeight(chat_line_height(row.font_size), QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
+                    cursor.setBlockFormat(layout)
+                    cursor.insertText(tail, row._plain_stream_format())
+                else:
+                    self._rich(cursor, tail)
+        self.tail, self.code = tail, fence
+        row._md_pending = bool(fence and not fence[2] and not done)
+        row._md_start = 0
+        row._md_end = row.body.document().characterCount()-1
+
+
+def regular_process_text(document):
+    """Remove emphasis faces from process text without losing links or code."""
+    cursor = QTextCursor(document)
+    cursor.select(QTextCursor.SelectionType.Document)
+    style = QTextCharFormat()
+    style.setFontWeight(400)
+    style.setFontStyleName('')
+    cursor.mergeCharFormat(style)
+    block = document.firstBlock()
+    while block.isValid():
+        QTextCursor(block).mergeBlockCharFormat(style)
+        block = block.next()
+
+
+class ReasoningMarkdown:
+    """A small MarkdownStream host using the answer's reading font."""
+    font_size = BODY_SIZE
+
+    def __init__(self, browser, font, ink):
+        self.body, self.font, self.ink = browser, font, ink
+        self.source = ''
+        self.renderer = MarkdownStream(self)
+        self._md_start = self._md_end = 0
+        self._md_pending = False
+        self.font_size = font.pixelSize()
+        browser.setFont(font)
+        browser.document().setDefaultFont(font)
+
+    def set_font(self, font):
+        if self.font == font:
+            return
+        self.font, self.font_size = font, font.pixelSize()
+        self.body.setFont(font)
+        self.body.document().setDefaultFont(font)
+        # Appearance changes are rare; rebuild once so already frozen Markdown
+        # and future stream fragments use the same font and line metrics.
+        self.body.clear()
+        self.renderer = MarkdownStream(self)
+        self.renderer.render(self.source, done=True)
+
+    def set_ink(self, ink):
+        self.ink = ink
+        document = self.body.document()
+        cursor = QTextCursor(document)
+        style = QTextCharFormat()
+        style.setForeground(ink)
+        cursor.beginEditBlock()
+        try:
+            cursor.select(QTextCursor.SelectionType.Document)
+            cursor.mergeCharFormat(style)
+            block = document.firstBlock()
+            while block.isValid():
+                if block.textList() is not None and block.charFormat().foreground().color() != ink:
+                    cursor.setPosition(block.position())
+                    cursor.mergeBlockCharFormat(style)
+                block = block.next()
+        finally:
+            cursor.endEditBlock()
+
+    @staticmethod
+    def _with_hard_breaks(text):
+        return text.replace('\n', '  \n')
+
+    def _plain_stream_format(self, *, code=False):
+        style = QTextCharFormat()
+        style.setFont(self.font)
+        style.setForeground(self.ink)
+        return style
+
+    def _markdown_fragment(self, source, *, highlight=True, with_formats=False):
+        document = QTextDocument()
+        document.setDefaultFont(self.font)
+        document.setMarkdown(source, QTextDocument.MarkdownFeature.MarkdownDialectGitHub
+                             | QTextDocument.MarkdownFeature.MarkdownNoHTML)
+        cursor = QTextCursor(document)
+        cursor.select(QTextCursor.SelectionType.Document)
+        style = QTextCharFormat()
+        style.setFontFamilies(self.font.families())
+        style.setProperty(QTextFormat.Property.FontPixelSize, self.font_size)
+        style.setFontStyleName(self.font.styleName())
+        style.setFontLetterSpacingType(self.font.letterSpacingType())
+        style.setFontLetterSpacing(self.font.letterSpacing())
+        style.setFontHintingPreference(self.font.hintingPreference())
+        style.setFontStyleStrategy(self.font.styleStrategy())
+        style.setFontWeight(400)
+        style.setForeground(self.ink)
+        cursor.mergeCharFormat(style)
+        block = document.firstBlock()
+        while block.isValid():
+            layout = block.blockFormat()
+            layout.clearProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth)
+            layout.setTopMargin(0)
+            layout.setBottomMargin(4)
+            layout.setLineHeight(chat_line_height(self.font_size), QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
+            block_cursor = QTextCursor(block)
+            block_cursor.setBlockFormat(layout)
+            if block.textList() is not None:
+                block_cursor.mergeBlockCharFormat(style)
+            block = block.next()
+        cursor.select(QTextCursor.SelectionType.Document)
+        fragment = cursor.selection()
+        first = document.firstBlock()
+        return (fragment, first.blockFormat(), first.charFormat()) if with_formats else fragment
+
+    def _highlight_code_blocks(self, ranges):
+        pass  # Reasoning stays muted; executable examples belong in the answer.
+
+    def append(self, text='', *, done=False, live=True):
+        self.source += text
+        cursor = QTextCursor(self.body.document())
+        cursor.beginEditBlock()
+        try:
+            self.renderer.render(self.source, done=done, live=live)
+        finally:
+            cursor.endEditBlock()
+
+
+class StreamRenderer(QObject):
+    """Consumes canonical events only; at most one scheduled commit per frame."""
+
+    def __init__(self, row):
+        super().__init__(row)
+        self.row = row
+        self.adapter = StreamAdapter()
+        self.state = initialState
+        self.rendered = {}
+        self.active_text = None
+        self.marker = False
+        self.flushes = 0
+        self.timer = FrameBatcher(self, self.flush)
+        self.native_tools = {}
+        self.decoders = {}
+        self.presented = None
+        self.animated = False
+        self.finishing = False
+        self.settling = False
+        self.replaying_history = False
+        self.defer_history_details = False
+        self.finish_timer = QTimer(self)
+        self.finish_timer.setSingleShot(True)
+        self.finish_timer.setInterval(250)
+        self.finish_timer.timeout.connect(self._settled)
+        self.requesting = QTimer(self)
+        self.requesting.setSingleShot(True)
+        self.requesting.setInterval(600)
+        self.requesting.timeout.connect(lambda: self.apply({'t': 'phase', 'phase': 'model_requesting'}))
+
+    def _settled(self):
+        self.settling = False
+        self.finishing = False
+        self.apply({'t': 'phase', 'phase': 'idle'})
+
+    @property
+    def animation(self):
+        """设置里的「流式显示动效」；关掉时正文一次性显示已收到的内容。
+
+        帧批处理（FrameBatcher）照旧保留——那是每帧最多提交一次的性能约束，
+        不是动效；被关掉的只是逐字揭示（`advance`）。
+        """
+        return getattr(self.row, 'stream_animation', True)
+
+    def pending(self):
+        return any(self.rendered.get(b.id) != b for b in self.state.blocks)
+
+    def apply(self, event):
+        state = reduce(self.state, event)
+        if state is not self.state:
+            self.state = state
+            if self.replaying_history:
+                return
+            if event['t'] == 'phase' and event['phase'] == 'preparing':
+                self.requesting.start()
+            elif event['t'] in {'text.delta', 'thought.delta', 'tool.start', 'tool.update', 'turn.end'}:
+                self.requesting.stop()
+            if not self.timer.isActive():
+                self.timer.start()
+
+    def feed(self, events, *, immediate=False):
+        for event in events:
+            self.apply(event)
+        if immediate:
+            self.flush()
+
+    def live(self):
+        return self.row._generating or bool(self.row.activity and self.row.activity.running)
+
+    def begin_history(self):
+        """Accumulate one archived turn before projecting its visible answer."""
+        self.replaying_history = self.defer_history_details = True
+
+    def text(self, text):
+        self.animated = self.animated or self.live()
+        self.feed(self.adapter.delta('text', text), immediate=not self.live())
+
+    def notice(self, text, name='meta'):
+        self.feed(self.adapter.notice(text, name), immediate=not self.live())
+
+    def thinking(self, text):
+        self.animated = self.animated or self.live()
+        self.feed(self.adapter.delta('thinking', text), immediate=not self.live())
+
+    def tool(self, event, *, immediate=False):
+        self.native_tools[event.tool_id] = event
+        self.row.observe_artifact(event)
+        self.feed(self.adapter.tool(event), immediate=immediate)
+
+    def notification(self, notification):
+        """Called on the GUI thread after transport/scope filtering."""
+        method, p = notification['method'], notification.get('params', {})
+        decoded = ''
+        if method in {'process/outputDelta', 'command/exec/outputDelta'}:
+            key = p.get('processHandle', p.get('processId')), p['stream']
+            decoder = self.decoders.setdefault(key, UTF8Stream())
+            decoded = decoder.feed(base64.b64decode(p['deltaBase64'], validate=True))
+        terminal = method == 'turn/completed' or (method == 'error' and not p['willRetry'])
+        if method == 'process/exited' or terminal:
+            for key, decoder in list(self.decoders.items()):
+                if terminal or key[0] == p['processHandle']:
+                    tail = decoder.finish()
+                    if tail:
+                        self.apply({'t': 'tool.update', 'id': key[0], 'output': tail})
+                    del self.decoders[key]
+        self.animated = True
+        events = adapt(notification, self.state, decoded_output=decoded)
+        self.feed(events)
+        if method == 'turn/completed' or (method == 'error' and not p['willRetry']):
+            self.finishing = True
+            self.adapter.stopped = True
+        if any(e['t'] == 'turn.end' and e['reason'] != 'end_turn' for e in events):
+            self.finishing = False
+            self.settling = False
+            self.finish_timer.stop()
+            self.flush()
+
+    def transport_error(self, message):
+        self._finish_decoders()
+        if self.adapter.stopped:
+            self.finishing = self.settling = False
+            self.finish_timer.stop()
+            self.feed([{'t': 'error', 'message': message}, {'t': 'turn.end', 'reason': 'error'}])
+            self.marker = False
+            self.flush()
+        else:
+            self.finish('error', {'code': 'transport', 'message': message})
+
+    def finish(self, reason='end', error=None):
+        if self.adapter.stopped:
+            return
+        self._finish_decoders()
+        # 动效关掉时没有"逐字追上"的过程，收尾就没什么可等的——直接落屏。
+        revealed = not self.pending()
+        self.finishing = reason == 'end' and self.animated and self.animation
+        self.requesting.stop()
+        self.feed(self.adapter.stop(reason, error))
+        if error:
+            self.state = replace(self.state, error=error)
+        if self.finishing and revealed:
+            self.flush()
+        if not self.finishing:
+            self.finish_timer.stop()
+            self.settling = False
+            self.flush()
+
+    def _finish_decoders(self):
+        for (key, stream), decoder in self.decoders.items():
+            tail = decoder.finish()
+            if tail:
+                self.apply({'t': 'tool.update', 'id': key, 'output': tail})
+        self.decoders.clear()
+
+    def reset(self):
+        self.timer.stop()
+        self.adapter = StreamAdapter()
+        self.state = initialState
+        self.rendered.clear()
+        self.active_text = None
+        self.marker = False
+        self.presented = None
+        self.native_tools.clear()
+        self.decoders.clear()
+        self.requesting.stop()
+        self.finish_timer.stop()
+        self.animated = self.finishing = self.settling = False
+        self.replaying_history = self.defer_history_details = False
+        if self.row.activity is not None:
+            self.row.activity._deferred_stream = None
+
+    def materialize_history(self):
+        """Replay hidden process widgets only when their disclosure is opened."""
+        if not self.defer_history_details:
+            return
+        row = self.row
+        activity = row.activity
+        # Disable deferred replay first so callbacks through records/width/footer
+        # cannot re-enter hydration; keep its metadata pointer until completion.
+        self.defer_history_details = False
+        full_text = row._full_body_text
+        outcome, elapsed = activity._outcome, activity.elapsed
+        try:
+            # Keep archived metadata available during replay: synchronous row
+            # signals query has_details()/footer/records before all children
+            # exist. Clearing it early can hide the expanded parent midway.
+            self.rendered.clear()
+            self.active_text = None
+            self.presented = None
+            row.reset_body(keep_stream=True)
+            self.flush()
+            activity.finish(error='请求失败' if outcome == '请求失败' else '',
+                            stopped=outcome == '已停止', needs_input=outcome == '等待你回答',
+                            elapsed_seconds=elapsed)
+            if full_text is not None:
+                row.set_body_preview(full_text)
+        finally:
+            activity._deferred_stream = None
+
+    def flush(self, *, animate=False):
+        if self.replaying_history:
+            return
+        self.timer.stop()
+        row = self.row
+        hidden = set()
+        if self.defer_history_details:
+            last_tool = max((i for i, block in enumerate(self.state.blocks)
+                             if block.kind in {'tool', 'tool_use'}), default=-1)
+            hidden = {block.id for i, block in enumerate(self.state.blocks)
+                      if block.kind in {'thinking', 'tool', 'tool_use', 'tool_result'}
+                      or (block.kind == 'text' and i < last_tool)}
+            if hidden:
+                row.add_activity()._deferred_stream = self
+        dirty = [(b, self.rendered.get(b.id)) for b in self.state.blocks
+                 if self.rendered.get(b.id) != b]
+        presentation = self.state.agent_phase, self.state.plan, self.state.usage, self.state.title, self.state.error
+        if not dirty and presentation == self.presented and (self.state.phase not in {'cancelled', 'error'} or self.marker):
+            # Finishing an already revealed answer still needs the settle tick.
+            if self.finishing and not self.settling and not self.finish_timer.isActive():
+                self.settling = True
+                self.finish_timer.start()
+            return
+        self.flushes += 1
+        deadline = time.monotonic() + .006 if animate else None
+        with row._stream_frame(), row._render_batch():
+            for index, (block, previous) in enumerate(dirty):
+                # One large tool batch must not hold up clicks until every row
+                # is built. Explicit final/history flushes still drain it all.
+                if index and deadline is not None and time.monotonic() >= deadline:
+                    break
+                if block.id in hidden:
+                    self.rendered[block.id] = block
+                    continue
+                if animate and block.kind == 'tool':
+                    preceding = self.state.blocks[:self.state.blocks.index(block)]
+                    if any(b.kind in {'text', 'thinking'} and len(self.rendered[b.id].buf if b.id in self.rendered else '') < len(b.buf) for b in preceding):
+                        break
+                if animate and self.animation and self.animated and block.kind in {'text', 'thinking'} and self.state.phase not in {'error', 'cancelled'}:
+                    shown = advance(len(previous.buf) if previous else 0, len(block.buf))
+                    block = replace(block, buf=block.buf[:shown], done=block.done and shown == len(block.buf))
+                if block.kind == 'text':
+                    tag = self.adapter.notices.get(block.id, block.name)
+                    if tag == 'meta':
+                        row.add_activity().add_notice(block.buf, key=block.id)
+                        self.rendered[block.id] = block
+                        continue
+                    if tag in {'error', 'command'}:
+                        before = previous.buf if previous else ''
+                        row._append_plain(block.buf[len(before):], tag)
+                        row.body.show()
+                        self.rendered[block.id] = block
+                        continue
+                    if self.active_text != block.id:
+                        if previous is None and row._md_text and block.buf and not row._md_text.endswith('\n\n') and not block.buf.startswith('\n\n'):
+                            row._render_text('\n\n', live=self.live())
+                        self.active_text = block.id
+                    before = previous.buf if previous else ''
+                    row._render_text(block.buf[len(before):], done=block.done, live=self.live())
+                elif block.kind == 'thinking':
+                    before = previous.buf if previous else ''
+                    if len(block.buf) > len(before):
+                        activity = row.add_activity()
+                        activity._render_reasoning(block.buf[len(before):],
+                                                   preview_limit=getattr(activity, '_stream_preview_limit', None),
+                                                   block_id=block.id)
+                    if block.done and row.activity is not None:
+                        thought = row.activity._thought_rows.get(block.id)
+                        if thought is not None:
+                            thought.set_completed()
+                elif block.kind == 'tool':
+                    if previous is None:
+                        row.seal_before_tool()
+                    self._canonical_tool(block, previous)
+                else:
+                    if previous is None and block.kind == 'tool_use':
+                        row.seal_before_tool()
+                    self._tool(block, previous)
+                self.rendered[block.id] = block
+            if presentation != self.presented:
+                row.render_presentation(self.state)
+                self.presented = presentation
+            if not self.marker and self.state.phase in {'cancelled', 'error'}:
+                self.marker = True
+                if self.state.phase == 'cancelled':
+                    row._append_plain('\n已中断 · 内容保留\n', 'meta')
+                else:
+                    error = self.state.error or {'code': 'stream_error', 'message': '请求失败'}
+                    row.show_failure(error)
+                if row.body.toPlainText().strip():
+                    row.body.show()
+                if row.activity:
+                    row.activity._waiting_for_response = False
+                    row.activity._streaming_response = True
+                    row.activity.phase_label.show_status('已中断' if self.state.phase == 'cancelled' else '请求失败')
+            if row._available_width and not row.defer_width:
+                row.set_width(row._available_width)
+            row._fit_body()
+            row._refresh_footer()
+            row.changed.emit()
+        if self.pending():
+            self.timer.schedule()
+        elif self.finishing and not self.finish_timer.isActive() and not self.settling:
+            self.settling = True
+            self.finish_timer.start()
+
+    def _canonical_tool(self, block, previous):
+        from codepulse.agent import ToolPhase, ToolEvent
+        from codepulse.tool import Result
+        activity = self.row.add_activity()
+        native = self.native_tools.get(block.id)
+        name = native.name if native else block.title
+        arguments = native.arguments if native else {}
+        phase = {'pending': ToolPhase.REQUESTED, 'in_progress': ToolPhase.START,
+                 'completed': ToolPhase.END, 'failed': ToolPhase.END}[block.status]
+        content = block.buf+'\n'.join(path+'\n'+diff for path, diff in block.diff)
+        result = (native.result if native and native.result is not None else
+                  Result(content, block.status == 'failed')) if block.done else None
+        status = native.execution_status if native else ''
+        approval = native.approval_status if native else ''
+        if approval:
+            # Awaiting/denied are approval metadata; a synthetic canonical
+            # failure is not a tool execution receipt.
+            phase, result = native.phase, native.result
+        activity._render_tool_event(ToolEvent(block.id, name, arguments, phase, result, status, approval))
+        record = activity.records[block.id]
+        kind = tool_display(name)[1] if native else {
+            'read': '读取', 'edit': '编辑', 'search': '搜索',
+            'execute': '运行', 'other': '工具'}.get(block.tool_kind, '工具')
+        if getattr(record, 'source_count', None) is not None:
+            kind = f'{record.source_count} 个来源'
+        record.kind.setText(kind)
+        record.kind.hide()
+        if not native:
+            record.canonical_title = block.title
+            record._render_title()
+        if content and not block.done:
+            record.output = content
+            record._set_content(record._format_arguments(), content)
+
+    def _tool(self, block, previous):
+        from codepulse.agent import ToolPhase, ToolEvent
+        from codepulse.tool import Result
+        key = block.id.removeprefix('tool:').rsplit(':', 1)[0]
+        activity = self.row.add_activity()
+        if block.kind == 'tool_use':
+            arguments = {}
+            if block.done:
+                try:
+                    arguments = json.loads(block.buf)
+                    if not isinstance(arguments, dict):
+                        raise ValueError('工具参数应为 JSON 对象')
+                except (ValueError, TypeError):
+                    arguments = {'无效 JSON': block.buf}
+            activity._render_tool_event(ToolEvent(key, block.name or '', arguments, ToolPhase.REQUESTED))
+            if not block.done:
+                activity.records[key].content.setPlainText(block.buf)
+        elif not block.done:
+            if previous is None:
+                record = activity.records.get(key)
+                args = record.arguments if record else {}
+                activity._render_tool_event(ToolEvent(key, block.name or '', args, ToolPhase.START))
+        else:
+            try:
+                result = json.loads(block.buf)
+            except ValueError:
+                result = {'content': block.buf, 'is_error': True}
+            record = activity.records.get(key)
+            args = record.arguments if record else {}
+            activity._render_tool_event(ToolEvent(key, block.name or '', args, ToolPhase.END,
+                                                Result(result['content'], result['is_error'], result.get('code', 'ok')),
+                                                result.get('execution_status', '')))

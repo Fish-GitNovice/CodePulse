@@ -5,9 +5,9 @@ import pytest
 from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtWidgets import QApplication, QPlainTextEdit, QVBoxLayout, QWidget
 
-from codepulse import desktop_theme as theme
+from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.agent import ToolPhase, ToolEvent
-from codepulse.desktop_chat import ActivityThought, ChatMessage, RowTitle
+from codepulse.desktop.chat.desktop_chat import ActivityThought, ChatMessage, RowTitle
 from codepulse.preferences import Preferences
 from codepulse.tool import Result
 
@@ -365,7 +365,7 @@ def test_empty_turn_has_no_activity_summary(row):
 
 
 def test_assistant_tool_disclosure_does_not_measure_full_documents(row, app, monkeypatch):
-    from codepulse import desktop_chat
+    from codepulse.desktop.chat import desktop_chat
 
     row.append('检查结果。')
     tool(row, 'wide-output', 'run', {'command': 'check'})

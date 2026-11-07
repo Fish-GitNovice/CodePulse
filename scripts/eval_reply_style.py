@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from codepulse.capability import apply_output_budget, directive
 from codepulse.config import load_effective
-from codepulse.desktop_runtime import DesktopProvider
+from codepulse.desktop.shell.desktop_runtime import DesktopProvider
 from codepulse.agent import Agent
 from codepulse.conversation import Conversation
 from codepulse.llm import Message, ToolCallComplete, new_provider
@@ -171,7 +171,7 @@ class EvaluationProvider:
 
 def evaluation_registry(directory, prefs, tool_context):
     """Use desktop tool schemas, without loading personal skills or agents."""
-    from codepulse.desktop_tools import BUILTIN_TOOLS
+    from codepulse.desktop.desktop_tools import BUILTIN_TOOLS
     from codepulse.session.backends import ProjectBackend
     from codepulse.skills import ActiveSkills, Catalog
     from codepulse.subagent import Catalog as AgentCatalog
@@ -299,8 +299,8 @@ def main():
     if not args.live:
         parser.error('Pass --live to send configured-model requests.')
     from PySide6.QtCore import QSettings
-    from codepulse.desktop_model_selection import model_index
-    from codepulse.desktop_panels import load_window_preferences
+    from codepulse.desktop.chat.desktop_model_selection import model_index
+    from codepulse.desktop.shell.desktop_panels import load_window_preferences
 
     root = args.project.resolve()
     config = load_effective(root)

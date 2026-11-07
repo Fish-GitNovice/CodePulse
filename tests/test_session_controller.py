@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from codepulse.conversation import Conversation
-from codepulse.desktop_events import EventQueue, EventScope, Finished, ModelEvent, PermissionNeeded
+from codepulse.desktop.desktop_events import EventQueue, EventScope, Finished, ModelEvent, PermissionNeeded
 from codepulse.hook import DispatchResult, Event as HookEvent
 from codepulse.llm import Message, TextDelta
 from codepulse.session.controller import SessionController

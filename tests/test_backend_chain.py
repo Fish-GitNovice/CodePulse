@@ -364,7 +364,7 @@ def test_automation_rpc_follows_active_worktree(tmp_path, monkeypatch):
 
 def test_continue_command_follows_active_worktree(tmp_path):
     from codepulse.command.builtin_continue import handle_continue
-    from codepulse.desktop_commands import DesktopCommandUI
+    from codepulse.desktop.chat.desktop_commands import DesktopCommandUI
     from codepulse.tui.commands import CommandUI
     worktree = tmp_path / 'worktree'
     worktree.mkdir()

@@ -8,10 +8,10 @@ from PySide6.QtWidgets import (
     QPlainTextEdit, QTabBar, QVBoxLayout, QWidget,
 )
 
-from codepulse import desktop_theme as theme
-from codepulse.desktop_aether import NavigationButton, ProjectRow, ThemePreview
-from codepulse.desktop_settings_style import ROOT_PROPERTY
-from codepulse.desktop_settings_widgets import SettingsSwitch
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.shell.desktop_aether import NavigationButton, ProjectRow, ThemePreview
+from codepulse.desktop.settings.desktop_settings_style import ROOT_PROPERTY
+from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch
 from codepulse.glass.controls import MenuRow
 
 

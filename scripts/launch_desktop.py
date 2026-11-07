@@ -8,7 +8,7 @@ def main():
     project = Path(__file__).resolve().parents[1]
     os.chdir(project)
     sys.path.insert(0, str(project / "src"))
-    from codepulse.desktop_protocol import (
+    from codepulse.desktop.shell.desktop_protocol import (
         CONNECT_URI, OPEN_URI, account_root, connect_browser_account,
         handle_open_uri, register_desktop_protocol, valid_desktop_uri,
     )
@@ -38,7 +38,7 @@ def main():
                 return 1
         if handle_open_uri(OPEN_URI):
             return 0
-    from codepulse.desktop_launch import main as desktop_main
+    from codepulse.desktop.shell.desktop_launch import main as desktop_main
 
     desktop_main()
 

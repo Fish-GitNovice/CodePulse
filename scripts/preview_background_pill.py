@@ -16,13 +16,13 @@ OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.abspath(__fi
 from PySide6.QtCore import QObject
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
-from codepulse import desktop_typography as typography
+from codepulse.desktop.theme import desktop_typography as typography
 
 typography.configure_high_dpi()
 app = QApplication.instance() or QApplication(sys.argv)
 app.setStyle("Fusion")
 
-from codepulse import desktop_theme as theme
+from codepulse.desktop.theme import desktop_theme as theme
 
 theme.set_theme("dark", app=app)
 
@@ -44,7 +44,7 @@ class DummyWindow(QObject):
         pass
 
 
-from codepulse.desktop_background_tasks import BackgroundTaskBoard, BackgroundTaskCapsule
+from codepulse.desktop.shell.desktop_background_tasks import BackgroundTaskBoard, BackgroundTaskCapsule
 
 board = BackgroundTaskBoard(DummyWindow())
 capsule = BackgroundTaskCapsule(board)

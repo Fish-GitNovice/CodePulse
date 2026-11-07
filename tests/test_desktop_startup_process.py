@@ -9,7 +9,7 @@ from PySide6.QtCore import QProcess, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
-from codepulse.desktop_startup_process import IndependentWallpaperReveal
+from codepulse.desktop.shell.desktop_startup_process import IndependentWallpaperReveal
 
 
 @pytest.fixture(scope="module")
@@ -108,8 +108,8 @@ def test_cancel_during_startup_does_not_build_or_leave_a_process(app):
 
 
 def test_decoder_exit_before_color_recovers_the_deferred_wallpaper(app):
-    from codepulse.desktop_wallpaper_motion import WallpaperMotion
-    from codepulse.desktop_wallpaper_reveal import REVEAL_POSTER
+    from codepulse.desktop.theme.desktop_wallpaper_motion import WallpaperMotion
+    from codepulse.desktop.theme.desktop_wallpaper_reveal import REVEAL_POSTER
 
     splash = renderer()
     windows = []
@@ -142,8 +142,8 @@ def test_decoder_exit_before_color_recovers_the_deferred_wallpaper(app):
 
 def test_startup_pauses_before_cold_frame_readback(app, monkeypatch):
     from types import SimpleNamespace
-    from codepulse.desktop_startup_worker import StartupRenderer
-    from codepulse.desktop_wallpaper_reveal import REVEAL_START_MS, WallpaperReveal
+    from codepulse.desktop.shell.desktop_startup_worker import StartupRenderer
+    from codepulse.desktop.theme.desktop_wallpaper_reveal import REVEAL_START_MS, WallpaperReveal
 
     splash = StartupRenderer()
     events = []
@@ -171,8 +171,8 @@ def test_startup_pauses_before_cold_frame_readback(app, monkeypatch):
 
 
 def test_delayed_main_handoff_survives_the_first_video_loop(app):
-    from codepulse.desktop_wallpaper_motion import WallpaperMotion
-    from codepulse.desktop_wallpaper_reveal import LOOP_START_MS, REVEAL_POSTER
+    from codepulse.desktop.theme.desktop_wallpaper_motion import WallpaperMotion
+    from codepulse.desktop.theme.desktop_wallpaper_reveal import LOOP_START_MS, REVEAL_POSTER
 
     splash = renderer()
     window = QWidget()
@@ -208,9 +208,9 @@ def test_delayed_main_handoff_survives_the_first_video_loop(app):
 def test_oversized_frames_fall_back_once_without_repeating_failures(app, monkeypatch):
     from types import SimpleNamespace
     from PySide6.QtGui import QColor, QImage
-    from codepulse import desktop_startup_worker as worker_module
-    from codepulse.desktop_startup_worker import StartupRenderer
-    from codepulse.desktop_wallpaper_reveal import REVEAL_START_MS, WallpaperReveal
+    from codepulse.desktop.shell import desktop_startup_worker as worker_module
+    from codepulse.desktop.shell.desktop_startup_worker import StartupRenderer
+    from codepulse.desktop.theme.desktop_wallpaper_reveal import REVEAL_START_MS, WallpaperReveal
 
     splash = StartupRenderer()
     events = []
@@ -259,8 +259,8 @@ def test_finished_handoff_returns_visibility_control_to_the_main_window(app):
 
 @pytest.mark.parametrize("exit_during_fade", [None, "close", "disable"])
 def test_native_startup_hands_off_to_one_decoder_after_cold_readback(app, monkeypatch, exit_during_fade):
-    from codepulse.desktop_wallpaper_motion import WallpaperMotion
-    from codepulse.desktop_wallpaper_reveal import REVEAL_POSTER, WallpaperContinuation
+    from codepulse.desktop.theme.desktop_wallpaper_motion import WallpaperMotion
+    from codepulse.desktop.theme.desktop_wallpaper_reveal import REVEAL_POSTER, WallpaperContinuation
 
     splash = renderer()
     window = QWidget()

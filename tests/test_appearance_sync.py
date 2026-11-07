@@ -9,9 +9,11 @@ from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QComboBox
 
-from codepulse import desktop_glass, desktop_panels, desktop_theme as theme
-from codepulse.desktop_background_state import BACKGROUND_IMAGE_COMMIT_KEY
-from codepulse import desktop_typography as typography
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.shell import desktop_panels
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_background_state import BACKGROUND_IMAGE_COMMIT_KEY
+from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.preferences import Preferences, save_preferences
 
 
@@ -138,7 +140,7 @@ def test_refresh_repairs_one_stale_window_when_global_theme_is_correct(windows, 
 
 def test_ignored_legacy_theme_write_is_logged_once_without_changing_theme(windows):
     import json
-    from codepulse.desktop_appearance_audit import audit_path
+    from codepulse.desktop.settings.desktop_appearance_audit import audit_path
 
     window = windows("first")
     assert window._apply_settings(replace(window.preferences, theme=theme.DARK),
@@ -165,7 +167,7 @@ def test_committing_in_one_window_updates_every_window(windows):
     for index, window in enumerate((first, second)):
         assert_appearance(window, theme.DARK, 19)
         assert window.preferences.glass_opacity == 30
-        from codepulse.desktop_scaling import scaled_stylesheet
+        from codepulse.desktop.theme.desktop_scaling import scaled_stylesheet
         assert window.styleSheet() == scaled_stylesheet(light_sheets[index])
         assert window.status.styleSheet() != light_status[index]
     assert theme.current() == theme.DARK

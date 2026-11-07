@@ -5,9 +5,9 @@ from pathlib import Path
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
-from codepulse import desktop_theme as theme
+from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.agent import ToolPhase, ToolEvent
-from codepulse.desktop_chat import ChatMessage
+from codepulse.desktop.chat.desktop_chat import ChatMessage
 from codepulse.preferences import Preferences
 from codepulse.tool import Result
 
@@ -43,11 +43,11 @@ for mode in ('light', 'dark'):
 
     row.append('我会先检查回复区的状态切换，再把过程说明与最终答复分开显示。')
     capture('introduction')
-    row.stream.tool(ToolEvent('read', 'read', {'path': 'src/codepulse/desktop_chat.py'},
+    row.stream.tool(ToolEvent('read', 'read', {'path': 'src/codepulse/desktop/chat/desktop_chat.py'},
                               ToolPhase.END, Result('captured source code')), immediate=True)
     row.append('已定位到状态提示的入口。接下来调整生成正文时的显示，并验证回复内容始终可见。')
     row.stream.flush()
-    row.stream.tool(ToolEvent('edit', 'edit', {'path': 'src/codepulse/desktop_chat.py'},
+    row.stream.tool(ToolEvent('edit', 'edit', {'path': 'src/codepulse/desktop/chat/desktop_chat.py'},
                               ToolPhase.END, Result('updated')), immediate=True)
     row.append('修改已完成，正在核对等待、生成和结束三个阶段的行为。')
     capture('working')

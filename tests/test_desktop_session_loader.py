@@ -2,7 +2,7 @@
 from threading import Event, Lock
 from time import monotonic, sleep
 
-from codepulse.desktop_session_loader import LatestSessionLoader
+from codepulse.desktop.chat.desktop_session_loader import LatestSessionLoader
 
 
 def idle(loader):

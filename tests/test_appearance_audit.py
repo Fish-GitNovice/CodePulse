@@ -4,7 +4,8 @@ import json
 import pytest
 from PySide6.QtCore import QSettings
 
-from codepulse import desktop_appearance_audit as audit, desktop_panels as panels
+from codepulse.desktop.settings import desktop_appearance_audit as audit
+from codepulse.desktop.shell import desktop_panels as panels
 from codepulse.preferences import Preferences
 
 

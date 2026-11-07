@@ -34,7 +34,7 @@ from PySide6.QtWidgets import QApplication, QLineEdit, QWidget
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from codepulse.desktop_boot_animation import INTRO_VIDEO, VideoBootSplash
+from codepulse.desktop.shell.desktop_boot_animation import INTRO_VIDEO, VideoBootSplash
 
 OUT = Path(".codepulse/ui-preview/boot").resolve()
 SHOW = "--show" in sys.argv

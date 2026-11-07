@@ -10,9 +10,10 @@ from PySide6.QtCore import QEvent, QSize
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import QApplication, QLabel, QListWidget, QPushButton, QWidget
 
-from codepulse import desktop_glass, desktop_panels
-from codepulse import desktop_theme as theme
-from codepulse.desktop_preferences_ui import category_row
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.shell import desktop_panels
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.settings.desktop_preferences_ui import category_row
 
 
 @pytest.fixture(scope="module")
@@ -80,7 +81,7 @@ def open_settings(window):
 @pytest.mark.parametrize('mode', ['light', 'dark'])
 def test_all_categories_use_one_surface_and_only_page_titles_are_bold(window, mode):
     from dataclasses import replace
-    from codepulse.desktop_typography import FONT_FAMILY
+    from codepulse.desktop.theme.desktop_typography import FONT_FAMILY
     window._apply_settings(replace(window.preferences, theme=mode), changed_fields={'theme'})
     page = open_settings(window)
     nav = page.findChild(QListWidget, 'settingsCategories')
@@ -122,8 +123,8 @@ def test_all_categories_use_one_surface_and_only_page_titles_are_bold(window, mo
 
 
 def make_provider_editor(parent):
-    from codepulse.desktop_provider_editor import ProviderEditor
-    from codepulse.desktop_settings_style import finish_surface
+    from codepulse.desktop.settings.desktop_provider_editor import ProviderEditor
+    from codepulse.desktop.settings.desktop_settings_style import finish_surface
     editor = ProviderEditor(parent, existing=[], on_save=lambda _: None, on_cancel=lambda: None)
     finish_surface(editor.panel, sheet=True)
     return editor
@@ -189,7 +190,7 @@ def test_combo_popup_rules_are_part_of_the_combo_style():
 
 def test_combo_popup_container_is_recolored(window):
     """弹层**容器**（四周那圈边）不认父控件的样式表选择器，必须单独贴。"""
-    from codepulse.desktop_settings_style import palette, style_combo_popups
+    from codepulse.desktop.settings.desktop_settings_style import palette, style_combo_popups
 
     form = make_provider_editor(window)
     try:
@@ -212,7 +213,7 @@ def test_nested_settings_surface_refreshes_with_the_theme(qapp):
     `refresh_widgets()` 会逐个 root 重刷，所以这条是给"直接对外层调 refresh"的
     调用方上的保险。
     """
-    from codepulse.desktop_settings_style import (
+    from codepulse.desktop.settings.desktop_settings_style import (
         DARK_PALETTE,
         LIGHT_PALETTE,
         finish_surface,
@@ -250,7 +251,7 @@ def test_nested_settings_surface_refreshes_with_the_theme(qapp):
 # ── 服务商列表：登记模板，不裸贴样式表 ────────────────────────
 
 def test_inline_provider_picker_uses_the_settings_palette(window):
-    from codepulse.desktop_settings_style import palette, style_combo_popups
+    from codepulse.desktop.settings.desktop_settings_style import palette, style_combo_popups
     form = make_provider_editor(window)
     try:
         assert not form.panel.isWindow()
@@ -275,7 +276,7 @@ def test_checkbox_indicator_is_drawn_explicitly():
     style = desktop_panels._check_style()
     assert "QCheckBox::indicator" in style, "必须显式声明指示器，否则 Qt 不画方框"
     assert "width: 15px" in style and "height: 15px" in style
-    from codepulse.desktop_settings_style import adapt_sheet, palette
+    from codepulse.desktop.settings.desktop_settings_style import adapt_sheet, palette
     assert palette()["checked"] in adapt_sheet(style, palette())
     assert "field-check.svg" in style, "勾选态应当用白色对勾图"
     assert "background: #ffffff" in style, "未勾选态应当是白底方框"
@@ -283,7 +284,7 @@ def test_checkbox_indicator_is_drawn_explicitly():
 
 def test_field_check_asset_exists():
     """白勾图必须真的在磁盘上——样式表里写了个不存在的 url 会静默不画。"""
-    from codepulse.desktop_panels import _ASSETS
+    from codepulse.desktop.shell.desktop_panels import _ASSETS
     from pathlib import Path
 
     asset = Path(_ASSETS) / "field-check.svg"
@@ -307,7 +308,7 @@ def test_selection_palette_is_shared_across_white_panels(window):
     template = dialog.styleSheet()
     assert template
 
-    from codepulse.desktop_settings_style import adapt_sheet, palette
+    from codepulse.desktop.settings.desktop_settings_style import adapt_sheet, palette
     editor = make_provider_editor(dialog)
     picker = editor.panel.styleSheet()
     for colour in (palette()["selected"], palette()["hover"]):
@@ -323,7 +324,7 @@ def test_wallpaper_canvas_letterbox_follows_the_light_island(window):
     这是第一轮漏掉的一类：样式表能靠模板钉住，但 `theme.color()` 是绘制时
     才求值的——白面板正中会挖出一块深色框。
     """
-    from codepulse.desktop_wallpaper import WallpaperCanvas
+    from codepulse.desktop.theme.desktop_wallpaper import WallpaperCanvas
 
     canvas = WallpaperCanvas(sample_picture(), QSize(800, 600), 1., .5, .5)
     canvas.resize(400, 400)
@@ -347,7 +348,7 @@ def test_wallpaper_canvas_preview_cache_is_invalidated_by_the_island(window):
     不进 key 的话，先按深色档折一次位图、再打上浅色岛，`update()` 只会把旧
     位图重画一遍——白面板里留一圈深色留白。
     """
-    from codepulse.desktop_wallpaper import WallpaperCanvas
+    from codepulse.desktop.theme.desktop_wallpaper import WallpaperCanvas
 
     canvas = WallpaperCanvas(sample_picture(), QSize(800, 600), 1., .5, .5)
     canvas.resize(400, 400)

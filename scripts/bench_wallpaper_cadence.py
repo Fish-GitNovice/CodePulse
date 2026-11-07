@@ -35,7 +35,8 @@ def main():
         from PySide6.QtCore import Qt, QTimer, QEvent, QPointF
         from PySide6.QtGui import QMouseEvent
         from PySide6.QtWidgets import QApplication
-        from codepulse import desktop_glass, desktop_workspace_terminal
+        from codepulse.desktop import desktop_glass
+        from codepulse.desktop.workspace import desktop_workspace_terminal
         from codepulse.config import Config, ProviderConfig
         from _desktop_qa import isolate_desktop_settings
 

@@ -5,9 +5,9 @@ import json
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QPlainTextEdit, QVBoxLayout, QWidget
 
-from codepulse import desktop_theme as theme
+from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.agent import ToolPhase, ToolEvent
-from codepulse.desktop_chat import ToolRecord
+from codepulse.desktop.chat.desktop_chat import ToolRecord
 from codepulse.tool import Result
 
 
@@ -44,10 +44,10 @@ for mode in ('light', 'dark'):
     host.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     layout = QVBoxLayout(host)
     layout.setContentsMargins(20, 16, 20, 16)
-    source = Path('src/codepulse/desktop_chat.py').read_text(encoding='utf-8').splitlines()
+    source = Path('src/codepulse/desktop/chat/desktop_chat.py').read_text(encoding='utf-8').splitlines()
     start = max(0, next(index for index, line in enumerate(source) if 'def restore_batch(' in line) - 5)
     captured = '\n'.join(f'{index + 1:6d}\t{source[index]}' for index in range(start, min(start + 40, len(source))))
-    record = ToolRecord(ToolEvent('file', 'read', {'path': r'src\codepulse\desktop_chat.py'}, ToolPhase.END, Result(captured)))
+    record = ToolRecord(ToolEvent('file', 'read', {'path': r'src\codepulse\desktop/chat/desktop_chat.py'}, ToolPhase.END, Result(captured)))
     layout.addWidget(record)
     layout.addStretch()
     host.resize(920, 350)
@@ -69,9 +69,9 @@ for mode in ('light', 'dark'):
     host.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     layout = QVBoxLayout(host)
     layout.setContentsMargins(4, 4, 4, 4)
-    command = 'rg --files -g AGENTS.md; rg -n "createMimeDataFromSelection|insertFromMimeData|def copy|clipboard|selectedText|mimeData" src/codepulse/desktop_chat.py'
-    matches = '\n'.join(f'src/codepulse/desktop_chat.py:{index + 1}:  {line.strip()}'
-                        for index, line in enumerate(Path('src/codepulse/desktop_chat.py').read_text(encoding='utf-8').splitlines())
+    command = 'rg --files -g AGENTS.md; rg -n "createMimeDataFromSelection|insertFromMimeData|def copy|clipboard|selectedText|mimeData" src/codepulse/desktop/chat/desktop_chat.py'
+    matches = '\n'.join(f'src/codepulse/desktop/chat/desktop_chat.py:{index + 1}:  {line.strip()}'
+                        for index, line in enumerate(Path('src/codepulse/desktop/chat/desktop_chat.py').read_text(encoding='utf-8').splitlines())
                         if any(word in line for word in ('clipboard', 'selectedText', 'mimeData')))
     shell = ToolRecord(ToolEvent('shell', 'run', {'command': command, 'expected_exit_codes': [0, 1]},
                                 ToolPhase.END, Result(json.dumps({'stdout': matches, 'stderr': '', 'exit_code': 0,
@@ -106,7 +106,7 @@ for mode in ('light', 'dark'):
     layout.setContentsMargins(16, 12, 16, 12)
     old = 'cursor.setPosition(following.position(), QTextCursor.MoveMode.KeepAnchor)\nfragment = cursor.selection()\nmime.setText(fragment.toPlainText())\nmime.setHtml(fragment.toHtml())'
     new = 'cursor.setPosition(following.position(), QTextCursor.MoveMode.KeepAnchor)\nfirst = self.document().findBlock(cursor.selectionStart())\nif cursor.hasSelection() and first.textList() is not None:\n    text = cursor.selectedText().replace("\\u2029", "\\n")\n    mime.setText(text)\nelse:\n    mime.setText(cursor.selectedText())'
-    edit = ToolRecord(ToolEvent('edit', 'edit', {'path': 'src/codepulse/desktop_chat.py', 'old_string': old,
+    edit = ToolRecord(ToolEvent('edit', 'edit', {'path': 'src/codepulse/desktop/chat/desktop_chat.py', 'old_string': old,
                                               'new_string': new}, ToolPhase.END, Result('已编辑文件')))
     layout.addWidget(edit)
     layout.addStretch()

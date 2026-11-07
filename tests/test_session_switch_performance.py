@@ -14,7 +14,8 @@ from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_conversations, desktop_glass
+from codepulse.desktop.chat import desktop_conversations
+from codepulse.desktop import desktop_glass
 from codepulse import sessions as session_store
 from codepulse.conversation import Conversation
 from codepulse.llm import ToolUseBlock

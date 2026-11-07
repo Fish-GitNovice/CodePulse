@@ -6,8 +6,8 @@ from PySide6.QtWidgets import QApplication
 
 from codepulse.agent import ToolEvent, ToolPhase
 from codepulse.agent.plan import PlanDoc
-from codepulse.desktop_chat import ChatMessage, ToolRecord
-from codepulse.desktop_stream import StreamAdapter
+from codepulse.desktop.chat.desktop_chat import ChatMessage, ToolRecord
+from codepulse.desktop.chat.desktop_stream import StreamAdapter
 from codepulse.preferences import Preferences
 from codepulse.stream_contract import initialState, reduce
 from codepulse.tool import Result

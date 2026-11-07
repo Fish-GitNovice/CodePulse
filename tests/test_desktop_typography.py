@@ -5,7 +5,7 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontInfo, QImage, QPainter, QRawFont
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_typography as typography
+from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.font_catalog import BUNDLED_FAMILY, FONT_FAMILY
 
 
@@ -31,7 +31,7 @@ def test_bundled_medium_and_bold_resolve_without_system_install(qapp):
 
 
 def test_default_reading_face_uses_clear_native_sans(qapp):
-    from codepulse.desktop_ui import UI_STACK, ui_font
+    from codepulse.desktop.theme.desktop_ui import UI_STACK, ui_font
 
     assert FONT_FAMILY == BUNDLED_FAMILY
     assert UI_STACK[0] == BUNDLED_FAMILY
@@ -45,7 +45,7 @@ def test_default_reading_face_uses_clear_native_sans(qapp):
 
 
 def test_sidebar_uses_bundled_medium_without_changing_reading_fonts(qapp):
-    from codepulse.desktop_ui import navigation_font, ui_font
+    from codepulse.desktop.theme.desktop_ui import navigation_font, ui_font
 
     normal = navigation_font(13)
     selected = navigation_font(13, 700)
@@ -60,7 +60,7 @@ def test_sidebar_uses_bundled_medium_without_changing_reading_fonts(qapp):
 @pytest.mark.parametrize('ratio', [1., 1.25, 1.5, 2.])
 @pytest.mark.parametrize('backdrop,ink', [('#f2f2f2', '#181818'), ('#1b1b1b', '#dedede')])
 def test_sidebar_text_keeps_greyscale_edges_on_opaque_surfaces(qapp, ratio, backdrop, ink):
-    from codepulse.desktop_ui import navigation_font
+    from codepulse.desktop.theme.desktop_ui import navigation_font
 
     image = QImage(round(340 * ratio), round(42 * ratio), QImage.Format.Format_ARGB32_Premultiplied)
     image.setDevicePixelRatio(ratio)
@@ -94,7 +94,7 @@ def test_emphasis_keeps_body_family_spacing_and_raster_settings(qapp, family):
 
 @pytest.mark.parametrize('ratio', [1., 1.25, 1.5])
 def test_selected_weight_actually_paints_more_ink_instead_of_thin(qapp, ratio):
-    from codepulse.desktop_ui import ui_font
+    from codepulse.desktop.theme.desktop_ui import ui_font
 
     if FONT_FAMILY not in QFontDatabase.families():
         pytest.skip('Reference family is not installed on this host')
@@ -128,8 +128,9 @@ def test_desktop_styles_only_request_real_native_weights(qapp):
     # Regular remains valid for code, terminal and explicit reading alternates.
     weights = {400, *(int(QFontDatabase.weight(FONT_FAMILY, style))
                       for style in QFontDatabase.styles(FONT_FAMILY))}
-    source = Path(typography.__file__).parent
-    files = [*source.glob('desktop*.py'), *source.joinpath('glass').glob('*.py')]
+    # 桌面模块已按职责分组，扫描要从包根递归，不能只看 typography 自己所在的目录。
+    desktop_dir = Path(typography.__file__).parents[1]
+    files = [*desktop_dir.rglob('desktop*.py'), *desktop_dir.parent.joinpath('glass').glob('*.py')]
     unsupported = []
     for path in files:
         tree = ast.parse(path.read_text(encoding='utf-8'))
@@ -174,8 +175,8 @@ def test_code_keeps_regular_monospace_and_same_rendering_strategy(qapp):
 
 
 def test_tool_titles_match_selected_size_for_live_and_new_rows(qapp):
-    from codepulse.desktop_chat import RowTitle
-    from codepulse.desktop_scaling import apply_font_size
+    from codepulse.desktop.chat.desktop_chat import RowTitle
+    from codepulse.desktop.theme.desktop_scaling import apply_font_size
 
     title = RowTitle()
     title.set_row('read', 'C:/项目/说明.md')
@@ -203,8 +204,8 @@ def test_tool_titles_match_selected_size_for_live_and_new_rows(qapp):
 @pytest.mark.parametrize('size', [12, 15, 24])
 def test_tool_latin_glyphs_use_compact_ui_text(qapp, size):
     from PySide6.QtGui import QFontMetricsF
-    from codepulse.desktop_chat import ChatMessage, RowTitle
-    from codepulse.desktop_scaling import apply_font_size
+    from codepulse.desktop.chat.desktop_chat import ChatMessage, RowTitle
+    from codepulse.desktop.theme.desktop_scaling import apply_font_size
     from codepulse.preferences import Preferences
 
     message = ChatMessage('assistant', '')
@@ -235,7 +236,7 @@ def test_tool_latin_glyphs_use_compact_ui_text(qapp, size):
 def test_activity_titles_follow_their_message_body_font(qapp, family):
     from PySide6.QtGui import QFontMetricsF
     from codepulse.agent import ToolPhase, ToolEvent
-    from codepulse.desktop_chat import ChatMessage
+    from codepulse.desktop.chat.desktop_chat import ChatMessage
     from codepulse.preferences import Preferences
     from codepulse.tool import Result
 

@@ -10,11 +10,11 @@ from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
 from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.conversation import Conversation
-from codepulse.desktop_chat import ChatTranscript
-from codepulse import desktop_artifacts
-from codepulse.desktop_artifacts import (ArtifactCard, ArtifactPanel, artifact_icon, event_artifact,
+from codepulse.desktop.chat.desktop_chat import ChatTranscript
+from codepulse.desktop.workspace import desktop_artifacts
+from codepulse.desktop.workspace.desktop_artifacts import (ArtifactCard, ArtifactPanel, artifact_icon, event_artifact,
                                         history_artifacts)
-from codepulse.desktop_popup import popup_open
+from codepulse.desktop.theme.desktop_popup import popup_open
 from codepulse.llm import Message, ToolResultBlock, ToolUseBlock
 from codepulse.tool.base import Result
 from test_desktop_workspace import picture, qapp, wait_until, window
@@ -79,7 +79,7 @@ def test_browser_outputs_are_not_artifacts(tmp_path, action):
 
 def test_video_artifacts_get_their_own_play_glyph():
     """`.mp4` 以前落到 file_color（问号纸页），用户看到的就是一个不明文件。"""
-    from codepulse.desktop_file_icons import FILE_ICONS
+    from codepulse.desktop.workspace.desktop_file_icons import FILE_ICONS
 
     assert artifact_icon(Path('beach_wave.mp4')) == 'video_color'
     assert artifact_icon(Path('clip.webm')) == 'video_color'
@@ -93,7 +93,7 @@ def test_video_artifacts_get_their_own_play_glyph():
 
 def test_office_deliverables_keep_their_own_glyph(qapp):
     """作业是 .docx、成绩是 .xlsx：产物卡片上要能一眼看出是文档还是表格。"""
-    from codepulse.desktop_file_icons import FILE_ICONS, file_icon_kind
+    from codepulse.desktop.workspace.desktop_file_icons import FILE_ICONS, file_icon_kind
 
     assert artifact_icon(Path('软件工程作业.docx')) == 'document_color'
     assert artifact_icon(Path('说明.pdf')) == 'document_color'
@@ -106,7 +106,7 @@ def test_office_deliverables_keep_their_own_glyph(qapp):
     assert FILE_ICONS['sheet_color'] != FILE_ICONS['document_color']
     # 新图标必须真的画得出来：SVG 写错时 pixmap 会整块透明。
     from PySide6.QtCore import QSize
-    from codepulse.desktop_workspace import icon
+    from codepulse.desktop.workspace.desktop_workspace import icon
     for kind in ('document_color', 'sheet_color'):
         image = icon(kind, '#2b579a', 1.5).pixmap(QSize(30, 30), 1.5).toImage()
         assert not image.isNull()
@@ -116,7 +116,7 @@ def test_office_deliverables_keep_their_own_glyph(qapp):
 
 def test_delivery_verification_note_comes_from_the_declaration():
     """范围外的成品只能登记、读不到内容：这条标注写在卡片上，不改整轮结论。"""
-    from codepulse.desktop_artifacts import artifact_note
+    from codepulse.desktop.workspace.desktop_artifacts import artifact_note
 
     def note(status):
         content = json.dumps({'path': '作业.docx', 'verification': {'status': status}}, ensure_ascii=False)
@@ -278,7 +278,7 @@ def test_stored_artifacts_rebuild_as_cards_without_a_live_stream(window):
 
 def test_history_entries_keep_the_verification_note(tmp_path):
     """工作台只要路径，定时任务要连标注一起存：一条判定，两种取法。"""
-    from codepulse.desktop_artifacts import history_artifact_entries
+    from codepulse.desktop.workspace.desktop_artifacts import history_artifact_entries
     path = tmp_path / '作业.docx'
     path.write_bytes(b'pk')
     content = json.dumps({'path': str(path), 'verification': {'status': 'unverified'}}, ensure_ascii=False)
@@ -358,7 +358,7 @@ def test_artifacts_sit_at_the_end_after_the_change_summary(window, qapp):
 
 def test_workbench_artifacts_drop_locally_deleted_files(window, qapp):
     """本地删除的文件不再出现在产物列表里，数量标题同步更新。"""
-    from codepulse.desktop_workspace_widgets import ArtifactChipDelegate
+    from codepulse.desktop.workspace.desktop_workspace_widgets import ArtifactChipDelegate
 
     workspace = window.file_workspace
     row = window.transcript.start_message('assistant', '文件已生成。')
@@ -385,7 +385,7 @@ def test_artifact_chip_hugs_content_instead_of_column(window, qapp, mode, reques
     """空闲透明、悬停浅灰、选中稍深，所有状态都不把灰底拉满整列。"""
     from PySide6.QtGui import QImage, QPainter
     from PySide6.QtWidgets import QStyle, QStyleOptionViewItem
-    from codepulse import desktop_theme as theme
+    from codepulse.desktop.theme import desktop_theme as theme
 
     previous = theme.current()
     request.addfinalizer(lambda: theme.set_theme(previous))
@@ -632,7 +632,7 @@ def test_document_preview_source_toggle_is_available_in_menu(window):
 
 def test_file_menu_is_a_glass_popup_that_closes_from_its_own_trigger(window):
     """⋯ 菜单不能用原生 QMenu：黑底直角，而且再点一次收不起来。"""
-    from codepulse import desktop_glass
+    from codepulse.desktop import desktop_glass
 
     path = window.project / 'notes.md'
     path.write_text('# Heading\nSome content', encoding='utf-8')

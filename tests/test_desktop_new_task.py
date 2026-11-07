@@ -3,7 +3,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 
 from codepulse.conversation import Conversation
-from codepulse.desktop_navigation import is_empty_task
+from codepulse.desktop.shell.desktop_navigation import is_empty_task
 from codepulse.session.controller import SessionController
 from codepulse.sessions import get_session_file_path, list_sessions, load_session, rename_session, save_session
 from test_desktop_redesign import app, window  # noqa: F401 (fixtures)
@@ -170,7 +170,7 @@ def test_restart_starts_clean_without_the_blank_task(window, monkeypatch, tmp_pa
     """空任务退出即清：重启后不该有一条空会话等着被"接上"。"""
     from types import SimpleNamespace
 
-    from codepulse import desktop_glass
+    from codepulse.desktop import desktop_glass
 
     window.new_button.click()
     first = window.session_id

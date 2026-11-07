@@ -8,10 +8,11 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from codepulse import desktop_loop, desktop_mcp
+from codepulse.desktop.shell import desktop_loop
+from codepulse.desktop.settings import desktop_mcp
 from codepulse.config import load_mcp_servers
 from codepulse.conversation import Conversation
-from codepulse.desktop_mcp import DesktopMCP, is_bundled_server
+from codepulse.desktop.settings.desktop_mcp import DesktopMCP, is_bundled_server
 from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
 from codepulse.mcp import MCPManager
 from codepulse.mcp import manager as manager_module

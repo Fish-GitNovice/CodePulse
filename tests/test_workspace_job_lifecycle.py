@@ -2,7 +2,7 @@
 from PySide6.QtWidgets import QApplication
 from shiboken6 import delete
 
-from codepulse.desktop_workspace_data import WorkspaceJob
+from codepulse.desktop.workspace.desktop_workspace_data import WorkspaceJob
 
 
 def test_live_and_cancelled_jobs_still_deliver_completion():

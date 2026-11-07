@@ -5,9 +5,9 @@ from PySide6.QtWidgets import QLabel, QListWidget
 import pytest
 
 from test_desktop_redesign import app, window, settle
-from codepulse import desktop_theme as theme
-from codepulse.desktop_preferences_ui import category_row
-from codepulse.desktop_settings_widgets import SettingsSwitch
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.settings.desktop_preferences_ui import category_row
+from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch
 from codepulse.conversation import Conversation
 from codepulse.sessions import save_session, get_session_file_path
 
@@ -24,7 +24,7 @@ def test_artifact_opening_is_managed_internally(window):
 
 def test_font_search_opens_the_compact_conversation_size_setting(window):
     from PySide6.QtWidgets import QLineEdit, QComboBox
-    from codepulse.desktop_settings_widgets import FontSizeChoice, SettingRow
+    from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice, SettingRow
     window._open_settings_now()
     page = window._settings_dialog
     page.findChild(QLineEdit, "settingsSearch").setText("字体")

@@ -25,7 +25,7 @@ os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu --no-sandbox"
 def _isolate_application_typography():
     """Font scale is process-wide, just like Qt's palette and application font."""
     from PySide6.QtWidgets import QApplication
-    from codepulse import desktop_typography as typography
+    from codepulse.desktop.theme import desktop_typography as typography
     app_before = QApplication.instance()
     font_before = app_before.font() if app_before is not None else None
 
@@ -101,7 +101,7 @@ def _isolate_qsettings(tmp_path):
     from _pytest.monkeypatch import MonkeyPatch
     from PySide6.QtCore import QSettings
 
-    from codepulse import desktop_glass
+    from codepulse.desktop import desktop_glass
 
     # Reopening within a test keeps settings; unrelated test projects never
     # enter each other's now-global recent-conversation list.

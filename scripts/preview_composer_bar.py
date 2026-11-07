@@ -15,7 +15,7 @@ from PySide6.QtCore import QRect, QTimer
 from PySide6.QtWidgets import QApplication
 
 sys.path.insert(0, str(Path(__file__).parent))
-from codepulse import desktop_glass
+from codepulse.desktop import desktop_glass
 from _desktop_qa import isolate_desktop_settings
 
 MODE = next((x for x in sys.argv if x in {'light', 'dark'}), 'dark')

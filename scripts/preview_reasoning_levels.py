@@ -9,9 +9,9 @@ from pathlib import Path
 
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_theme as theme
-from codepulse.desktop_model_picker import ModelReasoningSelector, ModelSettingsPopup
-from codepulse.desktop_typography import text_font
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.chat.desktop_model_picker import ModelReasoningSelector, ModelSettingsPopup
+from codepulse.desktop.theme.desktop_typography import text_font
 from codepulse.glass.controls import GlassSelector
 
 MODE = os.environ.get("PREVIEW_THEME", "dark")

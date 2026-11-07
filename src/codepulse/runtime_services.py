@@ -9,7 +9,7 @@ from .mcp.trust import is_trusted, load_trust, server_fingerprint
 
 
 def trusted(project, config, project_names, trust):
-    from .desktop_mcp import is_bundled_server
+    from codepulse.desktop.settings.desktop_mcp import is_bundled_server
     return (config.name not in project_names or is_bundled_server(Path(project), config)
             or is_trusted(trust, str(project), config.name, server_fingerprint(config)))
 

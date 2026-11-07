@@ -3,9 +3,9 @@ import pytest
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import QApplication, QWidget
 
-from codepulse.desktop_startup_geometry import prepare_startup_geometry
-from codepulse.desktop_wallpaper_reveal import WallpaperReveal
-from codepulse.desktop_boot_animation import VideoBootSplash
+from codepulse.desktop.shell.desktop_startup_geometry import prepare_startup_geometry
+from codepulse.desktop.theme.desktop_wallpaper_reveal import WallpaperReveal
+from codepulse.desktop.shell.desktop_boot_animation import VideoBootSplash
 
 
 @pytest.fixture(scope="module")

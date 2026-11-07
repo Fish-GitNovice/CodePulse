@@ -3,8 +3,8 @@ from dataclasses import replace
 
 from PySide6.QtWidgets import QListWidget, QLineEdit, QStackedWidget, QWidget
 
-from codepulse.desktop_preferences_ui import category_row
-from codepulse.desktop_settings_widgets import FontSizeChoice, SettingRow
+from codepulse.desktop.settings.desktop_preferences_ui import category_row
+from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice, SettingRow
 from codepulse.runtime_policy import MAX_AGENT_ITERATIONS
 from test_desktop_redesign import app, window, settle
 

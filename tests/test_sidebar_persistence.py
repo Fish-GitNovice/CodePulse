@@ -12,7 +12,7 @@ from PySide6.QtCore import QEvent, QSettings, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_glass
+from codepulse.desktop import desktop_glass
 
 
 @pytest.fixture(scope="module")

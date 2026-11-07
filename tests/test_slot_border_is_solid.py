@@ -17,10 +17,10 @@ from PySide6.QtCore import QPoint, QRect
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QVBoxLayout, QWidget
 
-from codepulse import desktop_theme as theme
+from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.config import project_config_path
-from codepulse.desktop_models import ModelsPage
-from codepulse.desktop_settings_style import DARK_PALETTE, LIGHT_PALETTE, palette, stylesheet
+from codepulse.desktop.settings.desktop_models import ModelsPage
+from codepulse.desktop.settings.desktop_settings_style import DARK_PALETTE, LIGHT_PALETTE, palette, stylesheet
 
 INK_THRESHOLD = 10      # 与底色任一通道的差；1px 抗锯齿弧最暗处约 15
 RADIUS = 14

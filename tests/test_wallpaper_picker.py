@@ -8,8 +8,8 @@ import pytest
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import QWidget
 
-from codepulse import desktop_wallpaper_picker as picker
-from codepulse.desktop_plugins import open_theme_configuration
+from codepulse.desktop.settings import desktop_wallpaper_picker as picker
+from codepulse.desktop.settings.desktop_plugins import open_theme_configuration
 from test_desktop_redesign import app, settle, window  # noqa: F401
 
 

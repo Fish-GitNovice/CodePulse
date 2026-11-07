@@ -6,13 +6,13 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QGraphicsOpacityEffect, QWidget
 from shiboken6 import isValid
 
-from codepulse import desktop_theme as theme
+from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.account import AuthAccount
-from codepulse.desktop_account import (
+from codepulse.desktop.shell.desktop_account import (
     AccountChip, MENU_GAP, MENU_REVEAL_MS, open_account_menu,
 )
-from codepulse.desktop_popup import POPUP_MARGIN
-from codepulse.desktop_typography import set_ui_font_size, ui_px
+from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
+from codepulse.desktop.theme.desktop_typography import set_ui_font_size, ui_px
 
 
 @pytest.fixture

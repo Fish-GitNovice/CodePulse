@@ -6,9 +6,9 @@ from PySide6.QtGui import QMouseEvent, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QStyle
 
-from codepulse import desktop_theme as theme
-from codepulse.desktop_chat import ActivityThought
-from codepulse.desktop_scrollbars import ReasoningScrollBar
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.chat.desktop_chat import ActivityThought
+from codepulse.desktop.theme.desktop_scrollbars import ReasoningScrollBar
 
 
 @pytest.fixture(scope='module')

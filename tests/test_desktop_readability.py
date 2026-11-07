@@ -15,8 +15,9 @@ from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
-from codepulse import desktop_chat, desktop_scrim as scrim
-from codepulse import desktop_theme as theme
+from codepulse.desktop.chat import desktop_chat
+from codepulse.desktop.chat import desktop_scrim as scrim
+from codepulse.desktop.theme import desktop_theme as theme
 
 
 @pytest.fixture(scope="module")

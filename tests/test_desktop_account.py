@@ -11,16 +11,16 @@ from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QListWidget, QPushButton, QStackedWidget
 
-from codepulse import desktop_theme as theme
-from codepulse.desktop_preferences_ui import category_row
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.settings.desktop_preferences_ui import category_row
 from codepulse.account import (
     AccountStore, AuthAccount, AuthSession, AuthTokens, activate,
 )
-from codepulse.desktop_account import (
+from codepulse.desktop.shell.desktop_account import (
     CHIP_HEIGHT, MENU_REVEAL_MS, AccountChip, AccountPopup, SwitchDialog,
 )
-from codepulse.desktop_profile_page import ProfileCard
-from codepulse.desktop_typography import ui_px
+from codepulse.desktop.settings.desktop_profile_page import ProfileCard
+from codepulse.desktop.theme.desktop_typography import ui_px
 from test_desktop_model_settings import qapp, window  # noqa: F401
 
 
@@ -102,7 +102,7 @@ def test_clicking_the_chip_opens_the_account_menu(signed_in, window):
     labels = [label.text() for label in popup.findChildren(QLabel)]
     assert "演示账号" in labels and "138****1234" in labels
     # 固定宽度，只把卡片左缘对齐账号入口，透明投影环另算。
-    from codepulse.desktop_popup import POPUP_MARGIN
+    from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
 
     anchor = QRect(chip.mapToGlobal(QPoint()), chip.size())
     surface = popup.geometry().adjusted(POPUP_MARGIN, POPUP_MARGIN, -POPUP_MARGIN, -POPUP_MARGIN)
@@ -157,7 +157,7 @@ def test_menu_stays_inside_the_window_when_the_window_is_off_screen_edge(signed_
     assert box.top() >= frame.top()
     assert box.right() <= frame.right()
     assert box.bottom() <= frame.bottom()
-    from codepulse.desktop_popup import POPUP_MARGIN
+    from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
 
     assert box.left() + POPUP_MARGIN == chip.mapToGlobal(QPoint()).x()
     assert popup.width() == ui_px(AccountPopup.WIDTH)
@@ -171,7 +171,7 @@ def test_menu_narrows_instead_of_spilling_out_of_a_narrow_window(signed_in, wind
     用注入的窄边界模拟"窗口被拖得比 300pt 面板还窄"：收窄后行文本自己 elide，
     面板整体仍要落在边界内。
     """
-    from codepulse.desktop_account import place_account_menu
+    from codepulse.desktop.shell.desktop_account import place_account_menu
 
     chip, popup = open_menu(window)
     origin = chip.mapToGlobal(QPoint(0, 0))
@@ -187,7 +187,7 @@ def test_menu_narrows_instead_of_spilling_out_of_a_narrow_window(signed_in, wind
 
 def test_menu_flips_below_when_the_window_has_no_room_above(signed_in, window):
     """窗口很矮、胶囊上方放不下整块面板时，翻到胶囊下面，而不是顶出窗口。"""
-    from codepulse.desktop_account import place_account_menu
+    from codepulse.desktop.shell.desktop_account import place_account_menu
 
     chip, popup = open_menu(window)
     anchor = QRect(chip.mapToGlobal(QPoint(0, 0)), chip.size())
@@ -339,7 +339,7 @@ def test_profile_category_stays_put_when_settings_is_already_open(signed_in, win
 
 def test_help_dialog_offers_diagnostics(signed_in, window):
     """菜单不再暴露「帮助与建议」入口，但 HelpDialog 本身保留；直接构造验证诊断信息可复制。"""
-    from codepulse.desktop_account import HelpDialog
+    from codepulse.desktop.shell.desktop_account import HelpDialog
 
     store, _ = signed_in
     dialog = HelpDialog(window, store)
@@ -475,7 +475,9 @@ def test_expired_session_offers_login_without_a_modal_or_interruption(window, tm
 
 def test_sign_in_moves_the_home_and_rebuilds_the_window(window, tmp_path, monkeypatch):
     """登录成功后必须重建窗口：设置、会话、信任库都是构造时按目录读出来的。"""
-    from codepulse import desktop_glass, desktop_login, userdirs
+    from codepulse import userdirs
+    from codepulse.desktop import desktop_glass
+    from codepulse.desktop.settings import desktop_login
 
     store = AccountStore(tmp_path / "login-home")
     account = write_session(store)
@@ -504,7 +506,8 @@ def test_sign_in_moves_the_home_and_rebuilds_the_window(window, tmp_path, monkey
 
 def test_switch_account_moves_the_home_to_the_new_identity(window, tmp_path, monkeypatch):
     """切号不只换令牌：数据目录跟着换，否则企业 A 的会话会出现在企业 B 下。"""
-    from codepulse import desktop_glass, userdirs
+    from codepulse import userdirs
+    from codepulse.desktop import desktop_glass
 
     store = AccountStore(tmp_path / "switch-home")
     write_session(store)
@@ -534,7 +537,8 @@ def test_switch_account_moves_the_home_to_the_new_identity(window, tmp_path, mon
 
 def test_sign_out_returns_to_the_guest_directory_without_blocking(window, tmp_path, monkeypatch):
     """退出登录回到游客身份继续用，而不是把人关在门外。"""
-    from codepulse import desktop_glass, userdirs
+    from codepulse import userdirs
+    from codepulse.desktop import desktop_glass
 
     store = AccountStore(tmp_path / "logout-home")
     account = write_session(store)

@@ -10,11 +10,12 @@ from PySide6.QtGui import QContextMenuEvent, QEnterEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
-from codepulse import desktop_glass, desktop_theme as theme
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.theme import desktop_theme as theme
 from codepulse import sessions as session_store
 from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.conversation import Conversation
-from codepulse.desktop_chat import ChatMessage, ChatTranscript
+from codepulse.desktop.chat.desktop_chat import ChatMessage, ChatTranscript
 from codepulse.llm import Message, ThinkingBlock
 from codepulse.preferences import Preferences
 from codepulse.sessions import save_session
@@ -476,7 +477,7 @@ def test_legacy_history_without_timestamp_does_not_claim_current_clock(make_mess
 
 
 def test_live_reply_clock_matches_the_first_stored_reply(make_message):
-    from codepulse.desktop_conversations import DesktopConversationView
+    from codepulse.desktop.chat.desktop_conversations import DesktopConversationView
     base = datetime(2025, 7, 16, 12, 24).timestamp()
     message = make_message(created_at=base)
     conversation = Conversation.from_messages([

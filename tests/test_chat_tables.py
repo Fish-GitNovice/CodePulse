@@ -9,10 +9,10 @@ from PySide6.QtGui import QContextMenuEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from codepulse.desktop_chat import ChatMessage
-from codepulse.desktop_tables import table_geometry, table_kind, tables
+from codepulse.desktop.chat.desktop_chat import ChatMessage
+from codepulse.desktop.workspace.desktop_tables import table_geometry, table_kind, tables
 from codepulse.preferences import Preferences
-from codepulse import desktop_theme as theme
+from codepulse.desktop.theme import desktop_theme as theme
 
 
 SOURCE = '''## 📁 技术栈
@@ -21,7 +21,7 @@ SOURCE = '''## 📁 技术栈
 | --- | --- | --- |
 | 后端 | Spring Boot + MyBatis | FastAPI（Python） |
 | 安全性设计 | 基础 JWT | JWT + bcrypt + 登录限流 + IDOR 修复 + AI 工具白名单 |
-| 文件 | `src/codepulse/desktop_chat.py` | `desktop_ui.AnimatedComboBox` |
+| 文件 | `src/codepulse/desktop/chat/desktop_chat.py` | `desktop_ui.AnimatedComboBox` |
 
 ## 💡 说明
 

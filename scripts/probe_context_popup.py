@@ -36,7 +36,8 @@ def main() -> int:
     app = QApplication.instance() or QApplication([])
     app.setStyle("Fusion")
 
-    from codepulse import desktop_glass, desktop_theme as theme
+    from codepulse.desktop import desktop_glass
+    from codepulse.desktop.theme import desktop_theme as theme
 
     desktop_glass.load = lambda _p: SimpleNamespace(
         providers=[SimpleNamespace(name="local", model="deepseek-v4.1-flash-1017")]

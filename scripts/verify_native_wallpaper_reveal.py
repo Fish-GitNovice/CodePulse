@@ -37,12 +37,12 @@ def main():
         from PySide6.QtCore import QSettings, QTimer, Qt
         from PySide6.QtWidgets import QApplication, QWidget
         from _desktop_qa import isolate_desktop_settings
-        from codepulse import desktop_glass
+        from codepulse.desktop import desktop_glass
         from codepulse.config import ProviderConfig
-        from codepulse.desktop_typography import load_bundled_fonts
-        from codepulse.desktop_startup_process import IndependentWallpaperReveal
-        from codepulse.desktop_workspace_browser import prewarm_web_engine
-        from codepulse.desktop_startup_geometry import prepare_startup_geometry
+        from codepulse.desktop.theme.desktop_typography import load_bundled_fonts
+        from codepulse.desktop.shell.desktop_startup_process import IndependentWallpaperReveal
+        from codepulse.desktop.workspace.desktop_workspace_browser import prewarm_web_engine
+        from codepulse.desktop.shell.desktop_startup_geometry import prepare_startup_geometry
 
         sandbox = isolate_desktop_settings(theme=args.theme, copy_current=False)
         project = sandbox / "preview-project"

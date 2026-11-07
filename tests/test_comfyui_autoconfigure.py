@@ -12,7 +12,7 @@ from PySide6.QtTest import QTest
 import pytest
 
 from codepulse import comfyui_image as comfy
-from codepulse import desktop_comfyui
+from codepulse.desktop.settings import desktop_comfyui
 from codepulse.image_generation import ImageGenerationError, load_image_config, read_mapping, save_image_config, ImageGenerationConfig
 from codepulse.tool.generate_image import GenerateImage
 from test_comfyui_image import config, workflow, mock_server, completed  # noqa: F401

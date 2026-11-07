@@ -6,7 +6,7 @@ from PySide6.QtCore import QSettings
 from PySide6.QtGui import QColor, QImageReader, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
-from codepulse.desktop_background_state import (
+from codepulse.desktop.theme.desktop_background_state import (
     BACKGROUND_FIELDS, apply_saved_background, background_signature, read_background_state,
 )
 
@@ -200,7 +200,7 @@ def test_wallpaper_sync_does_not_write_or_flush_settings(qapp, settings, tmp_pat
 
 @pytest.fixture
 def persistent_window(qapp, settings, tmp_path):
-    from codepulse.desktop_glass import SilverDesktopApp
+    from codepulse.desktop.desktop_glass import SilverDesktopApp
 
     class PersistentWallpaperWindow(WallpaperWindow):
         _commit_background = SilverDesktopApp._commit_background
@@ -233,7 +233,7 @@ def seed_old_wallpaper(window, tmp_path):
 
 
 def test_wallpaper_commit_failure_keeps_previous_file_store_and_memory(persistent_window, monkeypatch, tmp_path):
-    from codepulse import desktop_panels
+    from codepulse.desktop.shell import desktop_panels
 
     window = persistent_window
     previous_path = seed_old_wallpaper(window, tmp_path)
@@ -260,7 +260,7 @@ def test_wallpaper_commit_failure_keeps_previous_file_store_and_memory(persisten
 
 
 def test_wallpaper_clear_failure_restores_removed_keys(persistent_window, monkeypatch, tmp_path):
-    from codepulse import desktop_panels
+    from codepulse.desktop.shell import desktop_panels
 
     window = persistent_window
     seed_old_wallpaper(window, tmp_path)
@@ -273,7 +273,7 @@ def test_wallpaper_clear_failure_restores_removed_keys(persistent_window, monkey
 
 
 def test_crop_failure_restores_only_touched_keys_and_does_not_repaint(persistent_window, monkeypatch, tmp_path):
-    from codepulse import desktop_panels
+    from codepulse.desktop.shell import desktop_panels
 
     window = persistent_window
     seed_old_wallpaper(window, tmp_path)
@@ -294,7 +294,7 @@ def test_crop_failure_restores_only_touched_keys_and_does_not_repaint(persistent
 
 
 def test_wallpaper_is_applied_only_after_a_successful_flush(persistent_window, monkeypatch, tmp_path):
-    from codepulse import desktop_panels
+    from codepulse.desktop.shell import desktop_panels
 
     window = persistent_window
     old_path = seed_old_wallpaper(window, tmp_path)

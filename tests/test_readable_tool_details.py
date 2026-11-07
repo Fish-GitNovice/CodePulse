@@ -5,9 +5,9 @@ import pytest
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import QApplication, QLabel, QPlainTextEdit, QPushButton
 
-from codepulse import desktop_theme as theme
+from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.agent import ToolPhase, ToolEvent
-from codepulse.desktop_chat import ToolRecord
+from codepulse.desktop.chat.desktop_chat import ToolRecord
 from codepulse.tool import Result
 
 
@@ -166,8 +166,8 @@ def test_generic_json_result_is_presented_as_fields(record_factory):
 
 @pytest.mark.parametrize('name', ['search', 'find'])
 def test_search_result_uses_a_scrollable_gray_surface_without_repeated_fields(record_factory, name):
-    output = '\n'.join(f'desktop_chat.py:{i}: def check_{i}(): return "result"' for i in range(600))
-    record = record_factory(name, {'path': 'desktop_chat.py', 'pattern': 'check_'}, output)
+    output = '\n'.join(f'desktop/chat/desktop_chat.py:{i}: def check_{i}(): return "result"' for i in range(600))
+    record = record_factory(name, {'path': 'desktop/chat/desktop_chat.py', 'pattern': 'check_'}, output)
     card = record._card
     text = card.findChild(QPlainTextEdit, 'readableToolOutput')
     assert not card.findChildren(QLabel)
@@ -194,9 +194,9 @@ def test_generic_tool_details_share_gray_surface(record_factory):
 
 def test_expanded_tool_fields_and_output_follow_detail_font_size(record_factory):
     from PySide6.QtWidgets import QPlainTextEdit
-    from codepulse.desktop_scaling import apply_font_size
-    from codepulse import desktop_typography as typography
-    from codepulse.desktop_tool_style import DETAIL_FONT_SIZE
+    from codepulse.desktop.theme.desktop_scaling import apply_font_size
+    from codepulse.desktop.theme import desktop_typography as typography
+    from codepulse.desktop.chat.desktop_tool_style import DETAIL_FONT_SIZE
     from codepulse.font_catalog import TERMINAL_FONT_STACK
 
     record = record_factory('find', {'path': 'C:/项目/RiskGuard'}, 'RiskGuard.md\nRiskGuard.py')
@@ -217,8 +217,8 @@ def test_expanded_tool_fields_and_output_follow_detail_font_size(record_factory)
 
 def test_expanded_cards_share_shell_surface_and_latin_and_chinese_fonts(record_factory):
     from PySide6.QtGui import QFontMetricsF
-    from codepulse.desktop_scaling import apply_font_size
-    from codepulse import desktop_typography as typography
+    from codepulse.desktop.theme.desktop_scaling import apply_font_size
+    from codepulse.desktop.theme import desktop_typography as typography
 
     shell = record_factory('run', {'command': 'echo RiskGuard 项目'}, 'RiskGuard 项目')._card
     shell_output = shell.findChild(QPlainTextEdit)
@@ -446,9 +446,9 @@ def test_shell_fades_only_edges_with_more_output(record_factory):
 
 @pytest.mark.parametrize('ending', ['', '\n', '\r\n', '\r\n\r\n'])
 def test_short_shell_result_has_no_fade_or_extra_height_and_rescales(record_factory, ending):
-    from codepulse import desktop_typography as typography
-    from codepulse.desktop_scaling import apply_font_size
-    from codepulse.desktop_tool_details import SHELL_FONT_SIZE
+    from codepulse.desktop.theme import desktop_typography as typography
+    from codepulse.desktop.theme.desktop_scaling import apply_font_size
+    from codepulse.desktop.chat.desktop_tool_details import SHELL_FONT_SIZE
 
     record = record_factory('run', {'command': 'echo hello'}, json.dumps({'stdout': 'hello' + ending, 'exit_code': 0}))
     text = record._card.findChild(QPlainTextEdit, 'shellToolOutput')
@@ -493,7 +493,7 @@ def test_file_write_preview_and_failed_edit(record_factory):
 
 
 def test_edit_preview_wraps_source_without_losing_indentation_or_filename(record_factory):
-    from codepulse.desktop_edit_preview import diff_background
+    from codepulse.desktop.workspace.desktop_edit_preview import diff_background
     source = '    value = ' + repr('long content ' * 80) + '\n\n    return value'
     path = 'src/__visual_check.py'
     record = record_factory('write', {'path': path, 'content': source}, '已写入')
@@ -523,7 +523,7 @@ def test_edit_emphasis_after_emoji_preserves_correct_character_offsets(record_fa
 def test_edit_preview_uses_thicker_shared_overlay_without_a_bottom_scrollbar(record_factory):
     from PySide6.QtCore import QPointF
     from PySide6.QtGui import QEnterEvent
-    from codepulse.desktop_scrollbars import RevealScrollBar
+    from codepulse.desktop.theme.desktop_scrollbars import RevealScrollBar
 
     source = '\n'.join(f'{i}：长行自动换行；' * 12 for i in range(226))
     record = record_factory('write', {'path': '项目说明.md', 'content': source}, '已写入')
@@ -604,7 +604,7 @@ def test_closed_tool_invalidates_cached_card_when_result_changes(record_factory,
 
 def test_large_edit_decorates_visible_lines_and_colors_new_rows_on_scroll(record_factory):
     from PySide6.QtGui import QTextFormat
-    from codepulse.desktop_edit_preview import diff_background
+    from codepulse.desktop.workspace.desktop_edit_preview import diff_background
 
     source = '\n'.join(f'value_{index} = {index}' for index in range(1600))
     record = record_factory('write', {'path': 'large.py', 'content': source}, '已写入')

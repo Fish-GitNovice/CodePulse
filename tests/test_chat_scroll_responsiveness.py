@@ -8,8 +8,9 @@ from PySide6.QtCore import QRectF
 from PySide6.QtGui import QFont, QImage, QPainter, QTextCursor, QTextDocument
 from PySide6.QtWidgets import QTextBrowser
 
-from codepulse import desktop_tables, desktop_theme as theme
-from codepulse.desktop_chat import ChatTranscript, message_appearance_signature
+from codepulse.desktop.workspace import desktop_tables
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.chat.desktop_chat import ChatTranscript, message_appearance_signature
 from test_busy_chat_responsiveness import populate
 from test_message_content_layout import qapp, window, settle  # noqa: F401
 
@@ -186,7 +187,7 @@ def test_wallpaper_edge_bands_match_transparent_viewport_and_do_not_scroll_the_b
     from PySide6.QtCore import QPoint, Qt
     from PySide6.QtGui import QColor, QLinearGradient, QPixmap
     from PySide6.QtWidgets import QLabel
-    from codepulse.desktop_background_state import apply_saved_background
+    from codepulse.desktop.theme.desktop_background_state import apply_saved_background
 
     picture = QPixmap(400, 500)
     with QPainter(picture) as painter:
@@ -249,7 +250,7 @@ def test_wallpaper_edge_bands_match_transparent_viewport_and_do_not_scroll_the_b
 
 def test_cached_chat_ground_tracks_frames_resize_and_appearance(window, qapp, tmp_path):
     from PySide6.QtGui import QColor, QPixmap
-    from codepulse.desktop_background_state import apply_saved_background
+    from codepulse.desktop.theme.desktop_background_state import apply_saved_background
 
     picture = QPixmap(400, 500)
     picture.fill(QColor('#205477'))

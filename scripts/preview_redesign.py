@@ -12,7 +12,7 @@ from PySide6.QtCore import QTimer, Qt, QPoint, QRect
 from PySide6.QtWidgets import QApplication, QListWidget, QComboBox
 
 sys.path.insert(0, str(Path(__file__).parent))
-from codepulse import desktop_glass
+from codepulse.desktop import desktop_glass
 from codepulse.conversation import Conversation
 from codepulse.sessions import save_session
 from _desktop_qa import isolate_desktop_settings
@@ -104,8 +104,8 @@ def capture_settings(index=0):
     shot(('general', 'models', 'tools')[index])
     if index == 0:
         from PySide6.QtGui import QColor, QPixmap, QPainter
-        from codepulse import desktop_theme as theme
-        from codepulse.desktop_settings_widgets import FontSizeChoice
+        from codepulse.desktop.theme import desktop_theme as theme
+        from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice
         def save_solid(frame, name):
             solid = QPixmap(frame.size())
             solid.setDevicePixelRatio(frame.devicePixelRatio())

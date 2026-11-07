@@ -15,7 +15,8 @@ from PySide6.QtWidgets import QApplication
 
 sys.path.insert(0, str(Path(__file__).parent))
 from _desktop_qa import isolate_desktop_settings
-from codepulse import desktop_glass, sessions
+from codepulse import sessions
+from codepulse.desktop import desktop_glass
 from codepulse.conversation import Conversation
 
 

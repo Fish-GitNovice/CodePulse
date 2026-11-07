@@ -96,6 +96,8 @@ Git 版本管理支持真实的暂存、提交、分支和远端同步：桌面�
 
 运行代码在 `src/codepulse/`，离线测试在 `tests/`，设计与审计文档在 `docs/`。命令框架 `codepulse.command` 不依赖 Textual，本地查询、界面动作、提示词三类命令共用同一注册中心。
 
+桌面端在 `src/codepulse/desktop/`，按职责分成 `shell` / `chat` / `settings` / `workspace` / `theme` / `automation` 六组，组合根是 `desktop_glass.py`。分组规则与目录锚点见 [桌面端模块布局](docs/desktop-layout.md)。
+
 ## 文档
 
 - [Git 版本管理](docs/git-tools.md)：桌面操作、Agent 工具、凭据与真实仓库验证。
@@ -111,4 +113,5 @@ Git 版本管理支持真实的暂存、提交、分支和远端同步：桌面�
 - [桌面主题与外观设置](docs/theme-settings.md)：偏好来源、预览 / 保存 / 恢复与失败回滚。
 - [终端界面改版](docs/terminal-ui-redesign.md) / [桌面端重设计](docs/desktop-redesign-2026-10.md)：两端设计动因与取舍。
 - [连接另一台电脑生成图片](docs/comfyui-image-generation.md) / [生成视频](docs/comfyui-video-generation.md)：沿用 ComfyUI 地址，自动读取工作流。
+- [桌面端模块布局](docs/desktop-layout.md)：分组判据、绝对导入约定与目录锚点。
 - [终端界面与核心功能的接口边界](docs/ui-core-boundary.md)、[桌面端 UI 组件审计](docs/ui-component-audit.md)、[双端功能同步审计](docs/terminal-parity.md)。

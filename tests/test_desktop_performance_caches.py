@@ -7,8 +7,8 @@ import pytest
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QApplication, QPlainTextEdit, QTextBrowser
 
-from codepulse import desktop_theme as theme
-from codepulse.desktop_chat import ToolRecord, _navigation_text
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.chat.desktop_chat import ToolRecord, _navigation_text
 
 
 @pytest.fixture
@@ -100,8 +100,10 @@ def test_registry_and_account_imports_leave_heavy_dependencies_unloaded():
 def test_startup_warms_chromium_after_handoff_only(app, monkeypatch, tmp_path, animated):
     from PySide6.QtCore import QSettings
     from PySide6.QtWidgets import QWidget
-    from codepulse import desktop_glass, desktop_workspace_browser, desktop_startup_geometry
-    from codepulse import desktop_settings
+    from codepulse.desktop import desktop_glass
+    from codepulse.desktop.workspace import desktop_workspace_browser
+    from codepulse.desktop.shell import desktop_startup_geometry
+    from codepulse.desktop.settings import desktop_settings
 
     timers, warmed, terminals = [], [], []
     monkeypatch.setattr(desktop_glass.QTimer, 'singleShot',

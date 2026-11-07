@@ -11,9 +11,9 @@ from PySide6.QtGui import QColor, QLinearGradient, QPainter
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
-from codepulse import desktop_glass
+from codepulse.desktop import desktop_glass
 from codepulse.config import load
-from codepulse.desktop_typography import text_font
+from codepulse.desktop.theme.desktop_typography import text_font
 from codepulse.mcp import trust
 from _desktop_qa import isolate_desktop_settings
 

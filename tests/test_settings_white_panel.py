@@ -6,8 +6,9 @@ import pytest
 from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QApplication, QWidget
 
-from codepulse import desktop_glass, desktop_panels
-from codepulse import desktop_theme as theme
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.shell import desktop_panels
+from codepulse.desktop.theme import desktop_theme as theme
 
 
 @pytest.fixture(scope="module")
@@ -80,7 +81,7 @@ def test_settings_window_renders_dark_with_the_app(window):
 
 def test_settings_subtree_is_not_a_forced_light_island(window):
     from PySide6.QtWidgets import QLabel
-    from codepulse.desktop_settings_style import ROOT_PROPERTY, palette
+    from codepulse.desktop.settings.desktop_settings_style import ROOT_PROPERTY, palette
     dialog = open_settings(window)
     assert dialog.property(ROOT_PROPERTY)
     widgets = [dialog, *dialog.findChildren(QWidget)]
@@ -105,9 +106,9 @@ def choose_mode(dialog, mode):
 
 def test_theme_choices_update_the_existing_page_and_controls(window):
     from PySide6.QtWidgets import QSpinBox, QComboBox
-    from codepulse.desktop_settings_style import palette
+    from codepulse.desktop.settings.desktop_settings_style import palette
     dialog = open_settings(window)
-    from codepulse.desktop_settings_widgets import FontSizeChoice
+    from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice
     spinner = dialog.findChild(FontSizeChoice, "appearance_chat_font_size")
     spinner.setValue(19)
     for mode in (theme.LIGHT, theme.DARK, theme.LIGHT):
@@ -138,7 +139,7 @@ def test_closing_the_page_keeps_the_chosen_theme(window):
 
 def test_system_mode_follows_live_system_changes(window, monkeypatch):
     from PySide6.QtWidgets import QComboBox
-    from codepulse.desktop_settings_style import palette
+    from codepulse.desktop.settings.desktop_settings_style import palette
     scheme = {"tier": theme.LIGHT}
     original = theme.resolve
     monkeypatch.setattr(theme, "resolve", lambda name, **kwargs:
@@ -184,7 +185,7 @@ def test_light_field_styles_differ_from_the_glass_variant():
 def test_labels_use_light_literals_so_white_panels_keep_contrast():
     """`row_label` 的模板存浅色档字面量：深色档靠 css() 翻，白面板上原样贴。"""
     from PySide6.QtWidgets import QLabel
-    from codepulse.desktop_typography import LIGHT_MUTED
+    from codepulse.desktop.theme.desktop_typography import LIGHT_MUTED
 
     plain = desktop_panels.row_label("标题")
     muted = desktop_panels.row_label("说明", muted=True)

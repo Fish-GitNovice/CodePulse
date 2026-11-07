@@ -22,8 +22,8 @@ from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from .. import desktop_theme as theme
-from ..desktop_typography import ui_px
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_typography import ui_px
 from .controls import LiquidButton
 from .dialog import GlassDialog
 from .surface import label
@@ -192,7 +192,7 @@ class FormField(QFrame):
             self.icon_label = glyph_label(icon, 18, dpr=dpr)
             row.addWidget(self.icon_label)
         # 延迟导入：desktop_chat 体量大，glass 层在它之前被导入。
-        from ..desktop_chat import ChatLineEdit
+        from codepulse.desktop.chat.desktop_chat import ChatLineEdit
         self.editor = ChatLineEdit(initial, self)
         self.editor.setFrame(False)
         self.editor.setPlaceholderText(placeholder)

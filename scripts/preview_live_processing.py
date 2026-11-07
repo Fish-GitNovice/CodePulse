@@ -5,8 +5,8 @@ from pathlib import Path
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
-from codepulse import desktop_theme as theme
-from codepulse.desktop_chat import ChatMessage
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.chat.desktop_chat import ChatMessage
 from codepulse.preferences import Preferences
 
 

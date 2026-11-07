@@ -15,7 +15,9 @@ import yaml
 from PySide6.QtCore import QEvent, QSettings, Qt
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_glass, desktop_panels as panels, desktop_theme as theme
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.shell import desktop_panels as panels
+from codepulse.desktop.theme import desktop_theme as theme
 from codepulse import sessions as session_store
 from codepulse.conversation import Conversation
 from codepulse.preferences import (

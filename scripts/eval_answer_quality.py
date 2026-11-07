@@ -25,7 +25,7 @@ from codepulse.capability import apply_output_budget, directive
 from codepulse.compact import ContextManager, new_session_runtime
 from codepulse.config import load_effective
 from codepulse.conversation import Conversation
-from codepulse.desktop_runtime import DesktopProvider
+from codepulse.desktop.shell.desktop_runtime import DesktopProvider
 from codepulse.llm import ImageBlock, Request, StreamEnd, System, TextDelta, ToolResultBlock, ToolUseBlock, new_provider, summary_provider_for
 from codepulse.permission import PermissionEngine
 from codepulse.prompt import build_system_prompt
@@ -351,8 +351,8 @@ def main():
     if not args.live:
         parser.error('Pass --live to authorize configured-model requests.')
     from PySide6.QtCore import QSettings
-    from codepulse.desktop_panels import load_window_preferences
-    from codepulse.desktop_model_selection import model_index
+    from codepulse.desktop.shell.desktop_panels import load_window_preferences
+    from codepulse.desktop.chat.desktop_model_selection import model_index
     root = Path(__file__).resolve().parents[1]
     cfg = load_effective(root)
     settings = QSettings(str(Path.home()/'.codepulse/desktop.ini'), QSettings.Format.IniFormat)

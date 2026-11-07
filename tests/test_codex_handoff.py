@@ -17,8 +17,8 @@ from PySide6.QtCore import QEvent, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
-from codepulse.desktop_chat import ChatTranscript
-from codepulse.desktop_conversations import DesktopConversationView
+from codepulse.desktop.chat.desktop_chat import ChatTranscript
+from codepulse.desktop.chat.desktop_conversations import DesktopConversationView
 from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.llm import Message, ToolUseBlock, ToolResultBlock
 from codepulse.tool import Result

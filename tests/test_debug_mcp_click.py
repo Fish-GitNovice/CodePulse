@@ -9,7 +9,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QScrollArea
 
 from tests.test_settings_mcp import window, qapp, open_tools, settle  # noqa: F401
-from codepulse.desktop_mcp_settings import McpServerRow
+from codepulse.desktop.settings.desktop_mcp_settings import McpServerRow
 
 
 class Snoop(QObject):

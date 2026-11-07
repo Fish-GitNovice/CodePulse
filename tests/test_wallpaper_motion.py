@@ -6,8 +6,8 @@ from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
-from codepulse.desktop_wallpaper_motion import LOOP_END_MS, LOOP_RESTART_MS, LOOP_START_MS, WallpaperMotion
-from codepulse.desktop_wallpaper_reveal import REVEAL_POSTER
+from codepulse.desktop.theme.desktop_wallpaper_motion import LOOP_END_MS, LOOP_RESTART_MS, LOOP_START_MS, WallpaperMotion
+from codepulse.desktop.theme.desktop_wallpaper_reveal import REVEAL_POSTER
 
 
 @pytest.fixture(scope="module")

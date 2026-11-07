@@ -7,8 +7,8 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 import pytest
 
-from codepulse import desktop_theme as theme
-from codepulse.desktop_settings_backdrop import SettingsBackdrop
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.settings.desktop_settings_backdrop import SettingsBackdrop
 from test_settings_window import isolate_automation, open_settings, qapp, window  # noqa: F401
 
 

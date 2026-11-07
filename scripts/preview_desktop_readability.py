@@ -23,9 +23,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from _desktop_qa import isolate_desktop_settings  # noqa: E402
-from codepulse import desktop_glass, desktop_scrim  # noqa: E402
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.chat import desktop_scrim  # noqa: E402
 from codepulse.agent import ToolPhase, ToolEvent  # noqa: E402
-from codepulse.desktop_typography import load_bundled_fonts, text_font  # noqa: E402
+from codepulse.desktop.theme.desktop_typography import load_bundled_fonts, text_font  # noqa: E402
 from codepulse.tool import Result  # noqa: E402
 
 WEATHER = ("玉林明天（10月19日）预计有小到中雨，气温约 23~33°C，降水概率 55%。"

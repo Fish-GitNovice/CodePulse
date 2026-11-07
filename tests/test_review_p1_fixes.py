@@ -19,7 +19,7 @@ import openai as _openai
 import pytest
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_glass
+from codepulse.desktop import desktop_glass
 from codepulse.compact import ContextManager, new_session_runtime
 from codepulse.config import ProviderConfig
 from codepulse.conversation import Conversation

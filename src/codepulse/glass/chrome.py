@@ -7,8 +7,8 @@ from PySide6.QtCore import QDateTime, QEvent, QPoint, QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPainterPath, QPalette, QPen
 from PySide6.QtWidgets import QApplication, QListWidget, QSizePolicy, QWidget
 
-from .. import desktop_theme as theme
-from ..desktop_chat import ChatPlainTextEdit
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.chat.desktop_chat import ChatPlainTextEdit
 from .dialog import belongs_to
 from .surface import window_corner_radius, window_surface_path
 
@@ -496,7 +496,7 @@ class TopBar(QWidget):
         """A fine divider with a short, monochrome running indicator."""
         painter.save()
         y = self.height() - 1
-        from ..desktop_ui import draw_hairline
+        from codepulse.desktop.theme.desktop_ui import draw_hairline
         draw_hairline(painter, 0, y, self.width())
         if self._busy_spread > .004:
             tone = theme.token_color("ink")

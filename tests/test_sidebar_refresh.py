@@ -10,13 +10,13 @@ from PySide6.QtGui import QColor, QEnterEvent, QImage, QMouseEvent, QPainter, QW
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QListWidget, QListWidgetItem, QPushButton, QStyle, QStyleOptionSlider, QStyleOptionViewItem, QWidget
 
-from codepulse import desktop_glass
-from codepulse import desktop_theme as theme
-from codepulse import desktop_navigation as navigation
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.shell import desktop_navigation as navigation
 from codepulse import sessions as session_store
 from codepulse.conversation import Conversation
-from codepulse.desktop_popup import CARD_GAP
-from codepulse.desktop_navigation_animation import HeightDisclosure
+from codepulse.desktop.theme.desktop_popup import CARD_GAP
+from codepulse.desktop.shell.desktop_navigation_animation import HeightDisclosure
 from codepulse.sessions import rename_session, save_session
 
 
@@ -30,7 +30,7 @@ def qapp():
 
 def test_project_mouse_focus_does_not_leave_a_highlight_after_pointer_leaves(qapp):
     from PySide6.QtWidgets import QWidget
-    from codepulse.desktop_aether import ProjectRow
+    from codepulse.desktop.shell.desktop_aether import ProjectRow
 
     host = QWidget()
     host.resize(400, 160)
@@ -66,7 +66,7 @@ def test_recent_and_space_row_highlights_match(qapp, mode, state):
     """Compare painted fills and corners, including theme and interaction states."""
     from PySide6.QtGui import QRegion
     from PySide6.QtWidgets import QWidget
-    from codepulse.desktop_aether import ProjectRow
+    from codepulse.desktop.shell.desktop_aether import ProjectRow
 
     before = theme.current()
     theme.set_theme(mode)
@@ -577,7 +577,7 @@ def client(qapp, monkeypatch, tmp_path):
         providers=[SimpleNamespace(name="local", model="test-model")]))
     # 「查看更多」的展开态持久化在共享的 QSettings 里；每个用例回到默认折叠，
     # 否则上一个点过「查看更多」的用例会把展开态漏给后面的。
-    from codepulse.desktop_settings import open_desktop_settings
+    from codepulse.desktop.settings.desktop_settings import open_desktop_settings
     from PySide6.QtCore import QSettings as _QSettings
     persisted = open_desktop_settings(settings_factory=_QSettings)
     persisted.setValue("navigation/recentShowAll", False)
@@ -607,7 +607,7 @@ def client(qapp, monkeypatch, tmp_path):
 
 @pytest.mark.parametrize('compact', [True, False])
 def test_reused_conversation_delegate_follows_live_font_size(qapp, compact):
-    from codepulse import desktop_typography as typography
+    from codepulse.desktop.theme import desktop_typography as typography
     listing = QListWidget()
     listing.setProperty('compactConversation', compact)
     item = QListWidgetItem('会话字体随设置实时变化', listing)
@@ -1001,7 +1001,7 @@ def test_sidebar_scroll_stops_above_account_footer(client, qapp, appearance, hei
 
 @pytest.mark.parametrize('active_default', [True, False])
 def test_overflow_spaces_keep_one_default_workspace_and_the_active_user_space(client, qapp, active_default):
-    from codepulse.desktop_aether import ProjectRow
+    from codepulse.desktop.shell.desktop_aether import ProjectRow
 
     general = _seed_default_workspace(client)
     for index in range(13):
@@ -2006,7 +2006,7 @@ def test_a_space_row_shows_an_open_or_closed_folder_instead_of_a_chevron(client,
 
 def test_space_row_actions_only_appear_on_mouse_hover(qapp):
     """行尾「+」「⋯」只在鼠标悬停时露出来，键盘焦点也不顶出来。"""
-    from codepulse.desktop_aether import ProjectRow
+    from codepulse.desktop.shell.desktop_aether import ProjectRow
 
     row = ProjectRow('空间', 2)
     row.setProperty('menuAction', True)

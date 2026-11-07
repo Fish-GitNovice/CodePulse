@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QApplication
 
 sys.path.insert(0, str(Path(__file__).parent))
 from _desktop_qa import isolate_desktop_settings
-from codepulse import desktop_glass
+from codepulse.desktop import desktop_glass
 from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.tool import Result
 

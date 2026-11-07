@@ -6,8 +6,8 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QColor, QLinearGradient, QPainter
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
-from codepulse import desktop_glass
-from codepulse.desktop_typography import text_font
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.theme.desktop_typography import text_font
 from _desktop_qa import isolate_desktop_settings
 
 isolate_desktop_settings()

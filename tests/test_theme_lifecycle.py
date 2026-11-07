@@ -6,9 +6,11 @@ import pytest
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import QApplication, QComboBox
 
-from codepulse.desktop_settings_widgets import FontSizeChoice
+from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice
 
-from codepulse import desktop_glass, desktop_panels, desktop_theme as theme
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.shell import desktop_panels
+from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.preferences import Preferences, load_preferences, save_preferences
 
 
@@ -134,7 +136,7 @@ def test_restore_preferences_does_not_persist_selector_signals(window, monkeypat
         return original(*args, **kwargs)
 
     monkeypatch.setattr(desktop_panels, "save_window_preferences", save)
-    from codepulse.desktop_model_selection import model_key
+    from codepulse.desktop.chat.desktop_model_selection import model_key
     window.preferences = replace(window.preferences, provider_index=1,
                                  provider_key=model_key(window.providers[1]),
                                  permission_mode="bypassPermissions", capability_mode="fast")

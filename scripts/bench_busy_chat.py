@@ -19,13 +19,14 @@ from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QWidget
 
 from codepulse.agent import ToolPhase, ToolEvent
-from codepulse.desktop_chat import ChatTranscript
-from codepulse.desktop_typography import load_bundled_fonts
+from codepulse.desktop.chat.desktop_chat import ChatTranscript
+from codepulse.desktop.theme.desktop_typography import load_bundled_fonts
 from codepulse.tool import Result
 
 
 def desktop_host(stack, root):
-    from codepulse import desktop_glass, desktop_workspace_terminal
+    from codepulse.desktop import desktop_glass
+    from codepulse.desktop.workspace import desktop_workspace_terminal
     from codepulse.config import Config, ProviderConfig
 
     stack.enter_context(patch.dict(os.environ, CODEPULSE_CACHE_DIR=str(root / 'cache')))

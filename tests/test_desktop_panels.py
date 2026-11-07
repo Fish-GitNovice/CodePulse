@@ -8,9 +8,11 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_glass, desktop_loop, desktop_panels
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.shell import desktop_loop
+from codepulse.desktop.shell import desktop_panels
 from codepulse.conversation import Conversation
-from codepulse.desktop_typography import FONT_FAMILY
+from codepulse.desktop.theme.desktop_typography import FONT_FAMILY
 from codepulse.preferences import Preferences
 
 
@@ -82,7 +84,7 @@ def test_context_ring_centres_on_the_model_name(window):
     from PySide6.QtCore import QPoint
     from PySide6.QtGui import QFontMetricsF
 
-    from codepulse import desktop_typography as typography
+    from codepulse.desktop.theme import desktop_typography as typography
 
     ring, menu = window.context_ring, window.provider_menu
     assert ring.property("composerCompact")
@@ -179,7 +181,7 @@ def test_context_popup_is_glass_in_the_wallpaper_theme(window, monkeypatch):
     原先 `paintEvent` 写死 `#3f3f3f`：静态主题下没问题，切到动态壁纸主题后
     整窗都是半透明玻璃，只有这枚气泡是不透光的灰方块（用户截图报的"灰底"）。
     """
-    from codepulse import desktop_theme as theme
+    from codepulse.desktop.theme import desktop_theme as theme
 
     popup = window.context_ring.popup
     window.context_ring.show_popup()
@@ -206,7 +208,7 @@ def test_context_popup_is_glass_in_the_wallpaper_theme(window, monkeypatch):
 
 def test_context_popup_keeps_the_solid_tooltip_without_the_wallpaper_theme(window):
     """静态主题下仍是原来那块深灰提示气泡（不跟随改版，像素不变）。"""
-    from codepulse import desktop_theme as theme
+    from codepulse.desktop.theme import desktop_theme as theme
 
     assert not theme.animation_enabled()
     popup = window.context_ring.popup
@@ -536,7 +538,7 @@ def test_settings_dialog_is_roomy_on_a_normal_screen(window):
 def test_settings_categories_match_the_definition_and_save_immediately(window):
     from PySide6.QtWidgets import QListWidget, QStackedWidget
 
-    from codepulse.desktop_preferences_ui import CATEGORY_DEFS
+    from codepulse.desktop.settings.desktop_preferences_ui import CATEGORY_DEFS
 
     window._open_settings_now()
     page = window._settings_dialog
@@ -662,7 +664,7 @@ def test_sidebar_account_footer_floats_without_divider(window):
     参考截图把表面从抬高一档的 `sheet` 换成与列表同色的 `sidebar`。侧栏里
     不再有任何 `_Rule`——分隔线只属于弹层。
     """
-    from codepulse.desktop_account import AccountFooter, _Rule
+    from codepulse.desktop.shell.desktop_account import AccountFooter, _Rule
 
     sidebar = window.navigation_sidebar
     assert sidebar.findChildren(_Rule) == [], "侧栏底部不再画分隔线"

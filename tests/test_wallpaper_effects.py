@@ -5,12 +5,12 @@ import pytest
 from PySide6.QtCore import QSettings
 from PySide6.QtGui import QColor, QPixmap
 
-from codepulse.desktop_background_state import read_background_state
-from codepulse.desktop_boot_animation import create_boot_splash
-from codepulse.desktop_splash import SplashScreen
-from codepulse.desktop_wallpaper_reveal import REVEAL_POSTER
+from codepulse.desktop.theme.desktop_background_state import read_background_state
+from codepulse.desktop.shell.desktop_boot_animation import create_boot_splash
+from codepulse.desktop.shell.desktop_splash import SplashScreen
+from codepulse.desktop.theme.desktop_wallpaper_reveal import REVEAL_POSTER
 from codepulse.preferences import Preferences, load_preferences, save_preferences
-from codepulse.desktop_plugins import open_theme_configuration
+from codepulse.desktop.settings.desktop_plugins import open_theme_configuration
 from test_desktop_redesign import app, settle, window  # noqa: F401
 
 
@@ -86,7 +86,7 @@ def test_toggle_restores_saved_theme_opacity_and_wallpaper(window, tmp_path, mod
     theme = window.preferences.theme
     original_radius = window.composer.radius
     from PySide6.QtTest import QTest
-    from codepulse.desktop_glass import BACKGROUND_FADE_MS
+    from codepulse.desktop.desktop_glass import BACKGROUND_FADE_MS
     QTest.qWait(BACKGROUND_FADE_MS + 50)
     bar = window.window_bar
     probe = (round(bar.width() * .65), bar.height() // 2)
@@ -131,7 +131,7 @@ def test_brand_belongs_to_sidebar_column_and_title_stays_in_main_pane(window, mo
     window._background_pixmap = background
     window._background_cache_key = None
     from PySide6.QtTest import QTest
-    from codepulse.desktop_glass import BACKGROUND_FADE_MS
+    from codepulse.desktop.desktop_glass import BACKGROUND_FADE_MS
     QTest.qWait(BACKGROUND_FADE_MS + 50)
     settle(window)
     sidebar = window.navigation_sidebar
@@ -161,7 +161,7 @@ def test_settings_switch_controls_effects_without_theme_write(window):
     open_theme_configuration(window)
     page = window._settings_dialog
     # SettingsSwitch is intentionally a distinct, accessible control type.
-    from codepulse.desktop_settings_widgets import SettingsSwitch
+    from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch
     switch = page.findChild(SettingsSwitch, "settingsWallpaperEffects")
     assert switch is not None and not switch.isChecked()
     before = window.preferences.theme
@@ -180,7 +180,7 @@ def test_settings_switch_controls_effects_without_theme_write(window):
 
 def test_effects_switch_is_visible_at_top_of_general_settings(window):
     from PySide6.QtCore import QPoint, QRect
-    from codepulse.desktop_settings_widgets import SettingsSwitch
+    from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch
 
     open_theme_configuration(window)
     page = window._settings_dialog
@@ -198,8 +198,8 @@ def test_effects_switch_is_visible_at_top_of_general_settings(window):
 @pytest.mark.parametrize("mode", ["light", "dark"])
 def test_wallpaper_disable_button_restores_plain_theme_and_persists(window, tmp_path, mode):
     from PySide6.QtWidgets import QPushButton, QLabel
-    from codepulse.desktop_panels import load_window_preferences
-    from codepulse.desktop_settings_widgets import SettingsSwitch
+    from codepulse.desktop.shell.desktop_panels import load_window_preferences
+    from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch
 
     image = QPixmap(80, 60)
     image.fill(QColor("#587b92"))
@@ -240,7 +240,7 @@ def test_wallpaper_disable_button_restores_plain_theme_and_persists(window, tmp_
 
 def test_wallpaper_disable_failure_keeps_switch_and_wallpaper_active(window, monkeypatch):
     from PySide6.QtWidgets import QPushButton
-    from codepulse.desktop_settings_widgets import SettingsSwitch
+    from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch
 
     window._apply_settings(replace(window.preferences, wallpaper_effects_enabled=True),
                            changed_fields={"wallpaper_effects_enabled"}, announce=False)
@@ -259,8 +259,8 @@ def test_wallpaper_disable_failure_keeps_switch_and_wallpaper_active(window, mon
 @pytest.mark.parametrize("mode", ["light", "dark"])
 def test_restore_transparent_theme_after_disabling_persists(window, mode):
     from PySide6.QtWidgets import QPushButton
-    from codepulse.desktop_panels import load_window_preferences
-    from codepulse.desktop_settings_widgets import SettingsSwitch
+    from codepulse.desktop.shell.desktop_panels import load_window_preferences
+    from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch
 
     window._apply_settings(replace(window.preferences, theme=mode, wallpaper_effects_enabled=True),
                            changed_fields={"theme", "wallpaper_effects_enabled"}, announce=False)
@@ -292,7 +292,7 @@ def test_restore_transparent_theme_after_disabling_persists(window, mode):
 
 def test_restore_transparent_failure_rolls_back_switch(window, monkeypatch):
     from PySide6.QtWidgets import QPushButton
-    from codepulse.desktop_settings_widgets import SettingsSwitch
+    from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch
 
     open_theme_configuration(window)
     page = window._settings_dialog
@@ -310,7 +310,7 @@ def test_restore_transparent_failure_rolls_back_switch(window, monkeypatch):
 def test_navigation_panel_suppresses_wallpaper_contrast_but_chat_remains_transparent(window, mode):
     from PySide6.QtCore import QPoint
     from PySide6.QtTest import QTest
-    from codepulse.desktop_glass import BACKGROUND_FADE_MS
+    from codepulse.desktop.desktop_glass import BACKGROUND_FADE_MS
 
     window._apply_settings(replace(window.preferences, theme=mode, glass_opacity=0,
                                    wallpaper_effects_enabled=True),

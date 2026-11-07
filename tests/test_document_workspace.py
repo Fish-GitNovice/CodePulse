@@ -11,9 +11,9 @@ from PySide6.QtCore import Signal
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import QApplication, QWidget
 
-from codepulse import desktop_document_preview as preview
-from codepulse import desktop_theme as theme
-from codepulse.desktop_workspace_data import read_preview
+from codepulse.desktop.workspace import desktop_document_preview as preview
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.workspace.desktop_workspace_data import read_preview
 from test_desktop_workspace import qapp, wait_until, window
 from test_document_layout import converter
 

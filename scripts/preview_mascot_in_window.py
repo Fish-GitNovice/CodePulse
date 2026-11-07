@@ -28,9 +28,10 @@ from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from _desktop_qa import isolate_desktop_settings  # noqa: E402
-from codepulse import desktop_glass, desktop_theme as theme  # noqa: E402
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.theme import desktop_theme as theme  # noqa: E402
 from codepulse.config import ProviderConfig  # noqa: E402
-from codepulse.desktop_typography import load_bundled_fonts, text_font  # noqa: E402
+from codepulse.desktop.theme.desktop_typography import load_bundled_fonts, text_font  # noqa: E402
 
 OUT = ROOT / ".codepulse" / "ui-preview" / "mascot"
 

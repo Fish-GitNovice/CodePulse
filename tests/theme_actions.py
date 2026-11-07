@@ -2,7 +2,7 @@
 from dataclasses import replace
 
 from PySide6.QtWidgets import QApplication
-from codepulse import desktop_theme as theme
+from codepulse.desktop.theme import desktop_theme as theme
 
 
 def choose_theme(window, mode):

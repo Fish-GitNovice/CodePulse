@@ -4,7 +4,7 @@ from pathlib import Path
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QColor, QPainter, QLinearGradient
 from PySide6.QtWidgets import QApplication, QWidget
-from codepulse.desktop_glass import SilverDesktopApp
+from codepulse.desktop.desktop_glass import SilverDesktopApp
 from _desktop_qa import isolate_desktop_settings
 
 isolate_desktop_settings()

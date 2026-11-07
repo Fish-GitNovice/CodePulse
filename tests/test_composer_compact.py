@@ -5,8 +5,8 @@ import pytest
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 
-from codepulse.desktop_scaling import apply_font_size
-from codepulse.desktop_workspace import CHAT_MIN_WIDTH
+from codepulse.desktop.theme.desktop_scaling import apply_font_size
+from codepulse.desktop.workspace.desktop_workspace import CHAT_MIN_WIDTH
 from codepulse.config import ProviderConfig
 from test_desktop_model_picker import app, client, settle  # noqa: F401
 
@@ -117,7 +117,7 @@ def test_drag_limit_and_navigation_width_survive_reopening(client):
 
 @pytest.mark.parametrize('mode', ['light', 'dark'])
 def test_compact_mark_follows_the_model_even_on_a_relay(client, monkeypatch, mode):
-    from codepulse import desktop_model_picker as picker
+    from codepulse.desktop.chat import desktop_model_picker as picker
     client.apply_theme(mode)
     narrow_chat(client)
     rendered = []

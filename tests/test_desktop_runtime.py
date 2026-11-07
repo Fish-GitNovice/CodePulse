@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from codepulse import desktop_runtime
+from codepulse.desktop.shell import desktop_runtime
 from codepulse.llm import Message, Request, TextDelta
 from codepulse.llm.errors import NetworkError, UpstreamError
 

@@ -19,7 +19,8 @@ def isolate_desktop_settings(*, theme=None, copy_current=True, directory=None):
     choice as startup. Wallpaper assets and compatibility YAML writes also
     stay inside the sandbox.
     """
-    from codepulse import desktop_glass, desktop_panels
+    from codepulse.desktop import desktop_glass
+    from codepulse.desktop.shell import desktop_panels
 
     if theme not in {None, "keep", "light", "dark", "system"}:
         raise ValueError(f"Unknown QA theme: {theme}")
@@ -33,7 +34,7 @@ def isolate_desktop_settings(*, theme=None, copy_current=True, directory=None):
     shadow = QSettings(str(ini), QSettings.Format.IniFormat)
     shadow.setFallbacksEnabled(False)
     if copy_current:
-        from codepulse.desktop_settings import settings_path
+        from codepulse.desktop.settings.desktop_settings import settings_path
 
         canonical = settings_path()
         # QA must never create or migrate the real profile as a side effect.

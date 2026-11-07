@@ -24,8 +24,8 @@ def qapp():
 
 def test_visual_centre_shift_lands_the_ink_box_on_the_centre(qapp):
     """修正量必须把字形外接矩形的中心挪到矩形中线上（误差 < 1px）。"""
-    from codepulse import desktop_typography as typography
-    from codepulse.desktop_ui import ui_font
+    from codepulse.desktop.theme import desktop_typography as typography
+    from codepulse.desktop.theme.desktop_ui import ui_font
 
     for size in (12, 13, 14, 15, 20, 34):
         for weight in (400, 500, 700):
@@ -46,8 +46,8 @@ def test_shift_only_depends_on_the_font_never_on_the_text(qapp):
     跟着文本内容算（用 tightBoundingRect）会让「g/p/y」比「你好」多上移一
     两像素，同一个列表里的行就高低不齐了。
     """
-    from codepulse import desktop_typography as typography
-    from codepulse.desktop_ui import ui_font
+    from codepulse.desktop.theme import desktop_typography as typography
+    from codepulse.desktop.theme.desktop_ui import ui_font
 
     font = ui_font(14, 500)
     assert typography.visual_centre_shift(font) == typography.visual_centre_shift(font)
@@ -65,9 +65,9 @@ def test_compact_conversation_row_centres_the_title_block(qapp, monkeypatch):
     叠加行盒偏移之后文字整体偏下 2px 以上，用户看到的就是"上空白多、下空白少"。
     断言的是传给绘制辅助函数的矩形，所以跟字体、缩放都无关。
     """
-    from codepulse import desktop_navigation as navigation
-    from codepulse import desktop_theme as theme
-    from codepulse import desktop_typography as typography
+    from codepulse.desktop.shell import desktop_navigation as navigation
+    from codepulse.desktop.theme import desktop_theme as theme
+    from codepulse.desktop.theme import desktop_typography as typography
 
     recorded = []
 
@@ -95,7 +95,7 @@ def test_compact_conversation_row_centres_the_title_block(qapp, monkeypatch):
 
 
 def _paint_row(listing, item, rect):
-    from codepulse.desktop_navigation import ConversationDelegate
+    from codepulse.desktop.shell.desktop_navigation import ConversationDelegate
 
     delegate = listing.itemDelegate()
     if not isinstance(delegate, ConversationDelegate):

@@ -764,7 +764,7 @@ def test_editing_after_delivery_is_still_unverified():
 
 def test_reliability_tools_migrate_once_and_keep_subsequent_desktop_optout(tmp_path):
     from PySide6.QtCore import QSettings
-    from codepulse.desktop_panels import _apply_stored_preferences, _preference_key
+    from codepulse.desktop.shell.desktop_panels import _apply_stored_preferences, _preference_key
     from codepulse.preferences import Preferences
     added = {'verify_task', 'task_executions', 'continue_task'}
     settings = QSettings(str(tmp_path / 'settings.ini'), QSettings.Format.IniFormat)
@@ -780,10 +780,11 @@ def test_desktop_turn_wires_automatic_memory_without_reusing_chat_provider(tmp_p
     import time
     from PySide6.QtCore import QEvent
     from PySide6.QtWidgets import QApplication
-    from codepulse import desktop_glass, desktop_loop
+    from codepulse.desktop import desktop_glass
+    from codepulse.desktop.shell import desktop_loop
     config = ProviderConfig('offline', 'openai', 'unused', 'offline', context_window=200_000)
     monkeypatch.setattr(desktop_glass, 'load', lambda _: SimpleNamespace(providers=[config]))
-    monkeypatch.setattr('codepulse.desktop_mcp.load_mcp_servers', lambda _: [])
+    monkeypatch.setattr('codepulse.desktop.settings.desktop_mcp.load_mcp_servers', lambda _: [])
     # Trigger the existing local screen so this test exercises the semantic
     # review provider rather than the intentionally skipped ordinary-reply path.
     chat = Provider([[TextDelta('记住了。如需帮助，随时告诉我。'), StreamEnd()]])

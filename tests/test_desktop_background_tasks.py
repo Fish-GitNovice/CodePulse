@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QApplication
 
 from codepulse import background
 from codepulse.background import BackgroundTasks, scope_key
-from codepulse.desktop_background_tasks import (
+from codepulse.desktop.shell.desktop_background_tasks import (
     BackgroundTaskDetail, pill_text, short_title, status_text,
 )
 from test_desktop_glass import qapp, window
@@ -18,7 +18,7 @@ def hub(window, monkeypatch):
     """把整个窗口切到私有注册表，测试之间不共享进程登记。"""
     private = BackgroundTasks()
     monkeypatch.setattr(background, "_HUB", private)
-    monkeypatch.setattr("codepulse.desktop_background_tasks.background_hub", lambda: private)
+    monkeypatch.setattr("codepulse.desktop.shell.desktop_background_tasks.background_hub", lambda: private)
     board = window.background_board
     monkeypatch.setattr(board, "_hub", private)
     board._unsubscribe()
@@ -182,7 +182,7 @@ def test_run_card_shows_background_identity(qapp):
     import json
 
     from PySide6.QtWidgets import QPlainTextEdit
-    from codepulse.desktop_tool_details import shell_tool_card
+    from codepulse.desktop.chat.desktop_tool_details import shell_tool_card
 
     payload = json.dumps({
         "background": True, "terminal_id": "term_1_deadbeef", "description": "启动 Vite",

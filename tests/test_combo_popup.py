@@ -5,7 +5,7 @@ from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QComboBox, QVBoxLayout, QWidget
 
-from codepulse.desktop_ui import AnimatedComboBox
+from codepulse.desktop.theme.desktop_ui import AnimatedComboBox
 from test_desktop_redesign import app, window  # noqa: F401
 
 

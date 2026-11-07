@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from codepulse.config import ProviderConfig
-from codepulse.desktop_runtime import pool_provider_client
+from codepulse.desktop.shell.desktop_runtime import pool_provider_client
 from codepulse.session.resources import ConnectionPool
 
 
@@ -77,7 +77,8 @@ def test_failed_pool_acquisition_closes_unowned_candidate(cancelled):
 
 @pytest.mark.parametrize('failed_turn', [False, True])
 def test_desktop_turn_cleanup_retains_all_pooled_model_roles(tmp_path, monkeypatch, failed_turn):
-    from codepulse import desktop_events, desktop_loop
+    from codepulse.desktop import desktop_events
+    from codepulse.desktop.shell import desktop_loop
     from codepulse.agent import Event
     from codepulse.conversation import Conversation
 

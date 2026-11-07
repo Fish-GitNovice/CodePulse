@@ -4,7 +4,7 @@
 需要投递 ``PreviewRequested``，界面负责消费。把它放进不带 ``desktop_`` 前缀的叶子
 模块，tool 层就不必反向依赖桌面层，分层方向重新变成 tool → events ← desktop。
 桌面层特有的装配（事件队列、旧协议兼容）仍留在 ``desktop_events``，从这里再导出，
-历史 ``from codepulse.desktop_events import EventScope, UiEvent, PreviewRequested`` 不受影响。
+历史 ``from codepulse.desktop.desktop_events import EventScope, UiEvent, PreviewRequested`` 不受影响。
 """
 from __future__ import annotations
 

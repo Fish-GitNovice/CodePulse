@@ -28,8 +28,8 @@ isolate_desktop_settings(theme=theme)
 app = QApplication([])
 app.setStyle('Fusion')
 
-from codepulse import desktop_glass  # noqa: E402
-from codepulse.desktop_ui import ui_font  # noqa: E402
+from codepulse.desktop import desktop_glass  # noqa: E402
+from codepulse.desktop.theme.desktop_ui import ui_font  # noqa: E402
 
 from types import SimpleNamespace  # noqa: E402
 desktop_glass.load = lambda path, **_kwargs: SimpleNamespace(

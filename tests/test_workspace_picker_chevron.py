@@ -4,9 +4,9 @@ from PySide6.QtGui import QColor, QEnterEvent, QImage, QMouseEvent, QPainter, QR
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
-from codepulse import desktop_theme as theme
-from codepulse.desktop_ui import AnimatedComboBox
-from codepulse.desktop_aether import WorkspacePicker, WorkspaceRow
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_ui import AnimatedComboBox
+from codepulse.desktop.shell.desktop_aether import WorkspacePicker, WorkspaceRow
 from test_desktop_redesign import app, window, settle  # noqa: F401 (fixtures)
 
 

@@ -22,8 +22,8 @@ from PIL import Image, ImageDraw
 from PySide6.QtCore import QRect
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_glass  # noqa: E402
-from codepulse import desktop_theme as theme  # noqa: E402
+from codepulse.desktop import desktop_glass  # noqa: E402
+from codepulse.desktop.theme import desktop_theme as theme  # noqa: E402
 from _desktop_qa import isolate_desktop_settings  # noqa: E402
 
 OUT = Path(".codepulse/ui-preview/window-bar").resolve()

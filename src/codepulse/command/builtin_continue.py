@@ -1,6 +1,7 @@
 """Human-only reconciliation and execution continuation commands."""
 import asyncio
 import json
+import sqlite3
 
 from ..execution import ExecutionJournal
 
@@ -22,5 +23,6 @@ async def handle_continue(ui, arguments=''):
                                '使用 continue_task 续做执行记录 ' + parts[0] + '，遵守原权限和当前授权，并报告验收结果。')
         else:
             ui.error('用法：/continue [执行ID]；核对外部操作：/continue resolve <执行ID> <步骤ID> completed|not_applied')
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        # journal 面向 sqlite：库被锁/损坏抛 sqlite3.Error，不是 OSError 子类。
         ui.error(str(exc))

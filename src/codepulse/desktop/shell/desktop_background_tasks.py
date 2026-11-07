@@ -1,0 +1,698 @@
+"""后台任务的三段式界面：右上角胶囊 → 弹出面板 → 右侧详情。
+
+形态参考 WorkBuddy 的「N 个后台任务运行中」：
+
+* **胶囊**固定在标题栏下方的聊天面板右上角，只在有任务时出现；点了展开面板。
+* **面板**是胶囊的展开态：标题行 + 1px 分隔线 + 最高 96px 的滚动列表；每行
+  悬停才露出取消按钮，取消前二次确认。
+* **详情**放在右侧工作台的标签页里（本项目没有独立的右侧详情面，最接近的
+  落位就是 `FileWorkspace` 的标签页），按前缀比对做增量写入并吸底。
+
+所有数据来自 :mod:`codepulse.background` 的注册表。注册表在读取线程里发通知，
+这里用 ``Signal`` 跨线程收敛成 GUI 线程的一次刷新——绝不在工作线程里碰控件。
+"""
+from __future__ import annotations
+
+import logging
+
+from PySide6.QtCore import QObject, QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QFontMetrics, QIcon, QTextCursor
+from PySide6.QtWidgets import (
+    QDialog, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QScrollArea,
+    QSizePolicy, QVBoxLayout, QWidget,
+)
+
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.background import (
+    background_hub, completed, failed, format_duration, killed, running, scope_key,
+)
+from codepulse.desktop.theme.desktop_popup import WhitePopup, PopupToggle
+from codepulse.desktop.theme.desktop_tooltip import anchored_position
+from codepulse.desktop.theme.desktop_typography import set_ui_height, control_font, ui_px
+from codepulse.glass.controls import flat_button
+from codepulse.glass.dialog import GlassDialog
+from codepulse.glass.surface import label
+
+# 详情页最多显示的字符数：注册表本身硬截 2 MB，但把 2 MB 全塞进
+# QPlainTextEdit 会让滚动和重排变卡，所以展示层再收一道。
+DISPLAY_LIMIT = 400_000
+# 面板列表高度 = 3 行的视觉高度（32 × 3），与参考实现的 96px 对齐。
+PANEL_MAX_HEIGHT = 96
+
+
+def status_text(view) -> str:
+    """状态文案：运行中补耗时，结束的补总耗时；killed 与 cancelled 共用「已取消」。"""
+    if view.status == running:
+        return "已运行 " + format_duration(view.started_at, None)
+    if view.status == completed:
+        return "已完成 · " + view.duration()
+    if view.status == killed:
+        return "已取消 · " + view.duration()
+    if view.status == failed:
+        return "任务失败 · " + view.duration()
+    return ""
+
+
+def short_title(view, limit: int = 40) -> str:
+    title = " ".join((view.description or view.command or "").split())
+    if not title:
+        return "后台任务"
+    return title if len(title) <= limit else title[:limit - 1] + "…"
+
+
+def pill_text(active_count: int, total: int) -> str:
+    if total <= 0:
+        return ""
+    if active_count:
+        return f"{active_count} 个后台任务运行中"
+    return f"{total} 个后台任务已完成"
+
+
+class BackgroundTaskBoard(QObject):
+    """注册表与界面之间唯一的桥：跨线程唤醒、按会话取快照、统一取消。"""
+
+    wake = Signal()
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.window = window
+        self.tasks = []
+        self.active_count = 0
+        self.cancel_supported = True
+        self.version = 0
+        self._listeners = []
+        self._hub = background_hub()
+        self._unsubscribe = self._hub.subscribe(self._hub_changed)
+        # 工作线程 emit → 队列投递到 GUI 线程；合并成一帧再读快照。
+        self.wake.connect(self._schedule, Qt.ConnectionType.QueuedConnection)
+        self._coalesce = QTimer(self)
+        self._coalesce.setSingleShot(True)
+        self._coalesce.setInterval(40)
+        self._coalesce.timeout.connect(self.refresh)
+        # 轮询兜底：切会话、切项目都不会有注册表通知，运行中的耗时也需要每秒
+        # 动一次。快照只是字典查找，700ms 一次的代价可以忽略。
+        self._poller = QTimer(self)
+        self._poller.setInterval(700)
+        self._poller.timeout.connect(self.refresh)
+        self._poller.start()
+
+    # ── 订阅 ──────────────────────────────────────────────────────
+    def add_listener(self, callback) -> None:
+        if callback not in self._listeners:
+            self._listeners.append(callback)
+
+    def remove_listener(self, callback) -> None:
+        if callback in self._listeners:
+            self._listeners.remove(callback)
+
+    def _hub_changed(self, _scope) -> None:
+        self.wake.emit()
+
+    def _schedule(self) -> None:
+        if not self._coalesce.isActive():
+            self._coalesce.start()
+
+    # ── 数据 ──────────────────────────────────────────────────────
+    def scope(self):
+        return scope_key(getattr(self.window, "project", ""), getattr(self.window, "session_id", "") or "")
+
+    def hub(self):
+        """面板与详情共用同一个注册表实例（测试会替换它）。"""
+        return self._hub
+
+    def view_of(self, terminal_id):
+        return next((task for task in self.tasks if task.terminal_id == terminal_id), None)
+
+    def refresh(self) -> None:
+        tasks = self._hub.snapshot(self.scope())
+        active = sum(1 for task in tasks if task.running)
+        self.tasks, self.active_count = tasks, active
+        self.version += 1
+        for listener in list(self._listeners):
+            try:
+                listener()
+            except RuntimeError:
+                self.remove_listener(listener)  # 控件已经销毁
+            except Exception:  # 单个监听方出问题不能带死整块界面
+                logging.getLogger(__name__).debug("background task listener failed", exc_info=True)
+
+    # ── 动作 ──────────────────────────────────────────────────────
+    def open_detail(self, terminal_id: str) -> None:
+        workspace = getattr(self.window, "file_workspace", None)
+        if workspace is not None:
+            workspace.open_background_task(terminal_id)
+
+    def cancel(self, terminal_id: str) -> str:
+        if not self.cancel_supported:
+            return "unsupported"
+        outcome = self._hub.cancel(terminal_id)
+        if outcome == "cancel_failed":
+            self.window._set_status("后台任务取消失败，它可能仍在运行", timeout_ms=4200)
+        self.refresh()
+        return outcome
+
+    def shutdown(self) -> None:
+        self._poller.stop()
+        self._coalesce.stop()
+        try:
+            self._unsubscribe()
+        except Exception:
+            pass
+        self._listeners.clear()
+        self._hub.kill_scope(self.scope())
+
+
+class CancelTaskDialog(GlassDialog):
+    """取消后台任务前的二次确认；后台任务被终止后无法恢复。"""
+
+    corner_radius = 20
+    native_border = False
+
+    def __init__(self, parent, title: str):
+        super().__init__(parent)
+        self.setWindowTitle("取消后台任务？")
+        self.setModal(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(14)
+        heading = label("取消这个后台任务？", "dialogTitle")
+        theme.style_widget(heading, "color:@ink; font-size:16px; font-weight:700; background:transparent;")
+        layout.addWidget(heading)
+        detail = label(f"{title}\n取消后进程会被终止，已产生的输出仍保留在面板里。", "muted")
+        detail.setWordWrap(True)
+        detail.setFont(control_font(13))
+        theme.style_widget(detail, "color:@muted; font-size:13px; background:transparent;")
+        layout.addWidget(detail)
+        actions = QHBoxLayout()
+        actions.setSpacing(10)
+        actions.addStretch()
+        self.keep_button = QPushButton("继续运行")
+        self.keep_button.setMinimumHeight(32)
+        theme.style_widget(self.keep_button,
+            "QPushButton { background:@sheet; color:@ink; border:1px solid @border; border-radius:9px; padding:5px 14px; }"
+            "QPushButton:hover { background:@hover; }")
+        self.keep_button.clicked.connect(self.reject)
+        actions.addWidget(self.keep_button)
+        self.stop_button = QPushButton("取消任务")
+        self.stop_button.setMinimumHeight(32)
+        # 与「完全访问」确认框用同一档实心红：白字压在 @danger_ink（浅色档的
+        # #f87171）上对比度不够，危险动作的按钮必须两边都看得清。
+        theme.style_widget(self.stop_button,
+            "QPushButton { background:#df4052; color:#ffffff; border:none; border-radius:9px; padding:5px 14px; }"
+            "QPushButton:hover { background:#ca3042; }")
+        self.stop_button.clicked.connect(self.accept)
+        actions.addWidget(self.stop_button)
+        layout.addLayout(actions)
+        self.setFixedWidth(ui_px(360))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.keep_button.setFocus(Qt.FocusReason.PopupFocusReason)
+
+
+class BackgroundTaskRow(QWidget):
+    """面板里的一行：标题 + 状态 + 悬停才出现的取消按钮。"""
+
+    def __init__(self, view, capsule):
+        super().__init__(capsule.panel_list)
+        self.terminal_id = view.terminal_id
+        self.capsule = capsule
+        self.board = capsule.board
+        self._running = bool(view.running)
+        self.setObjectName("backgroundTaskRow")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAccessibleName(f"后台任务：{short_title(view)}")
+        set_ui_height(self, 32)
+        theme.style_widget(self,
+            "QWidget#backgroundTaskRow { background:transparent; border-radius:8px; }"
+            "QWidget#backgroundTaskRow:hover { background:@hover; }")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(8, 0, 4, 0)
+        layout.setSpacing(8)
+        self.name = label(short_title(view), "backgroundTaskName")
+        self.name.setFont(control_font(13))
+        self.name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        theme.style_widget(self.name, "color:@ink; font-size:13px; background:transparent;")
+        layout.addWidget(self.name, 1)
+        self.status = label("", "backgroundTaskStatus")
+        self.status.setFont(control_font(12))
+        theme.style_widget(self.status, "color:@faint; font-size:12px; background:transparent;")
+        layout.addWidget(self.status, 0)
+        self.cancel_button = flat_button("", self._confirm_cancel, "backgroundTaskCancel", size=24)
+        self.cancel_button.setToolTip("取消这个后台任务")
+        self.cancel_button.setAccessibleName("取消后台任务")
+        self.cancel_button.hide()
+        layout.addWidget(self.cancel_button, 0)
+        self.update_view(view)
+
+    def _refresh_icon(self) -> None:
+        from codepulse.desktop.workspace.desktop_workspace import icon
+        self.cancel_button.setIcon(icon("close", theme.token("muted"), self.devicePixelRatioF(), 13))
+        self.cancel_button.setIconSize(QSize(13, 13))
+
+    def sync_theme(self) -> None:
+        self._refresh_icon()
+
+    def update_view(self, view) -> None:
+        self._refresh_icon()
+        self._running = bool(view.running)
+        self.status.setText(status_text(view))
+        # 行还没被布局过时 width() 是 0，用面板宽度兜底，免得首帧把标题截成一个字。
+        width = self.width() or self.capsule.width() or 320
+        available = max(40, width - self.status.sizeHint().width() - 56)
+        metrics = QFontMetrics(self.name.font())
+        self.name.setText(metrics.elidedText(short_title(view), Qt.TextElideMode.ElideRight, available))
+        self.setAccessibleName(f"后台任务：{short_title(view)}，{status_text(view)}")
+        self.cancel_button.setVisible(self._running and self.board.cancel_supported and self.underMouse())
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self.set_hover(True)
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self.set_hover(False)
+
+    def set_hover(self, hovered: bool) -> None:
+        """悬停才露出取消按钮；单独成方法，测试不必伪造 QEnterEvent。"""
+        self.cancel_button.setVisible(bool(hovered) and self.board.cancel_supported and self._running)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.board.open_detail(self.terminal_id)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def _confirm_cancel(self) -> None:
+        view = self.board.view_of(self.terminal_id)
+        if view is None or not view.running:
+            return
+        owner = self.board.window
+        dialog = CancelTaskDialog(owner, short_title(view))
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.board.cancel(self.terminal_id)
+
+
+class _TaskPopup(WhitePopup):
+    corner_radius = 14
+
+    def __init__(self, capsule):
+        super().__init__(capsule)
+        self.capsule = capsule
+        self.trigger = capsule.pill
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self.capsule.expanded = False
+        self.capsule.panel.hide()
+
+
+class BackgroundTaskCapsule(QWidget):
+    """聊天面板右上角的胶囊；点开下方浮层，不挤占输入区。"""
+
+    def __init__(self, board, parent=None):
+        super().__init__(parent)
+        self.board = board
+        self.expanded = False
+        self._rows = {}
+        self.compact = False
+        self._full_text = ''
+        self.setObjectName("backgroundTaskCapsule")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(6)
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(0)
+        self.pill = QPushButton("")
+        self.pill.setObjectName("backgroundTaskPill")
+        self.pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.pill.setAccessibleName("后台任务")
+        set_ui_height(self.pill, 36)
+        self.pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.pill.setFont(control_font(14))
+        theme.style_widget(self.pill,
+            "QPushButton#backgroundTaskPill { background:@sheet; border:1px solid @line; border-radius:18px;"
+            " padding-left:13px; padding-right:16px; color:@muted; text-align:left; }"
+            "QPushButton#backgroundTaskPill:hover { border-color:@line_strong; color:@ink_soft; }"
+            "QPushButton#backgroundTaskPill:pressed { background:@hover; }"
+            "QPushButton#backgroundTaskPill[compact=\"true\"] { padding-left:0px; padding-right:0px; border-radius:9px; text-align:center; }")
+        self.pill.clicked.connect(self.toggle)
+        top.addWidget(self.pill, 0, Qt.AlignmentFlag.AlignLeft)
+        outer.addLayout(top)
+        self.popup = _TaskPopup(self)
+        popup_layout = QVBoxLayout(self.popup)
+        popup_layout.setContentsMargins(8, 8, 8, 8)
+        self.panel = QFrame(self.popup)
+        self.panel.setObjectName("backgroundTaskPanel")
+        theme.style_widget(self.panel,
+            "QFrame#backgroundTaskPanel { background:transparent; border:none; }")
+        panel = QVBoxLayout(self.panel)
+        panel.setContentsMargins(14, 10, 10, 10)
+        panel.setSpacing(8)
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        self.header_icon = QLabel()
+        header.addWidget(self.header_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.panel_title = label("", "backgroundTaskPanelTitle")
+        self.panel_title.setFont(control_font(13))
+        theme.style_widget(self.panel_title, "color:@ink_soft; font-size:13px; background:transparent;")
+        header.addWidget(self.panel_title, 1)
+        self.close_button = flat_button("", self.collapse, "backgroundTaskCollapse", size=24)
+        self.close_button.setToolTip("收起后台任务")
+        self.close_button.setAccessibleName("收起后台任务")
+        header.addWidget(self.close_button, 0)
+        panel.addLayout(header)
+        self.divider = QFrame()
+        self.divider.setObjectName("backgroundTaskDivider")
+        self.divider.setFixedHeight(1)
+        theme.style_widget(self.divider, "background:@hairline; border:none;")
+        panel.addWidget(self.divider)
+        self.scroll = QScrollArea()
+        self.scroll.setObjectName("backgroundTaskScroll")
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setMaximumHeight(PANEL_MAX_HEIGHT)
+        theme.style_widget(self.scroll, "QScrollArea#backgroundTaskScroll { background:transparent; border:none; }")
+        self.panel_list = QWidget()
+        self.panel_list.setObjectName("backgroundTaskList")
+        theme.style_widget(self.panel_list, "QWidget#backgroundTaskList { background:transparent; }")
+        self.list_layout = QVBoxLayout(self.panel_list)
+        self.list_layout.setContentsMargins(0, 0, 0, 0)
+        self.list_layout.setSpacing(2)
+        self.list_layout.addStretch(1)
+        self.scroll.setWidget(self.panel_list)
+        panel.addWidget(self.scroll)
+        self.panel.hide()
+        popup_layout.addWidget(self.panel)
+        self._popup_toggle = PopupToggle(self.pill, lambda: self.popup.isVisible(), self.collapse)
+        self.hide()
+        self.board.add_listener(self.sync)
+        self._sync_icons()
+
+    # ── 渲染 ──────────────────────────────────────────────────────
+    def refresh_theme(self) -> None:
+        """换主题：图标是按旧档位的颜色栅格化的，必须整批重画。"""
+        self._sync_icons()
+        for row in self._rows.values():
+            row.sync_theme()
+
+    def _sync_icons(self) -> None:
+        from codepulse.desktop.workspace.desktop_workspace import icon
+        dpr = self.devicePixelRatioF()
+        muted = theme.token("muted")
+        self.pill.setIcon(QIcon() if self.compact else icon("history", muted, dpr, 16))
+        self.pill.setIconSize(QSize(16, 16))
+        self.header_icon.setPixmap(icon("history", muted, dpr, 16).pixmap(QSize(16, 16)))
+        self.close_button.setIcon(icon("close", muted, dpr, 13))
+        self.close_button.setIconSize(QSize(13, 13))
+
+    def sync(self) -> None:
+        tasks = self.board.tasks
+        if not tasks:
+            if self.expanded:
+                self.expanded = False
+                self.panel.hide()
+                self.popup.hide()
+            # 任务清空后再来新任务时，胶囊必须重新出现。
+            self.pill.show()
+            if self.isVisible():
+                self.hide()
+                self._relayout()
+            self._clear_rows()
+            return
+        if not self.isVisible():
+            self.show()
+            self._relayout()
+        active = self.board.active_count
+        self._full_text = pill_text(active, len(tasks))
+        self.pill.setText(self._full_text)
+        self.pill.setToolTip(self._full_text)
+        self.place()
+        total = len(tasks)
+        if active:
+            self.panel_title.setText(f"{active} 个后台任务运行中")
+        elif total == 1:
+            self.panel_title.setText("1 个后台任务")
+        else:
+            self.panel_title.setText(f"{total} 个后台任务")
+        self.pill.setAccessibleName(f"后台任务，{self._full_text}")
+        self._sync_rows(tasks)
+
+    def _sync_rows(self, tasks) -> None:
+        before = len(self._rows)
+        alive = {view.terminal_id for view in tasks}
+        for terminal_id in list(self._rows):
+            if terminal_id not in alive:
+                row = self._rows.pop(terminal_id)
+                self.list_layout.removeWidget(row)
+                row.deleteLater()
+        for index, view in enumerate(tasks):
+            row = self._rows.get(view.terminal_id)
+            if row is None:
+                row = BackgroundTaskRow(view, self)
+                self._rows[view.terminal_id] = row
+                self.list_layout.insertWidget(index, row)
+            else:
+                row.update_view(view)
+        # 行数变化只调整浮层高度和锚点，不改变输入区几何。
+        if self.expanded and len(self._rows) != before:
+            self._relayout()
+
+    def _clear_rows(self) -> None:
+        for row in self._rows.values():
+            self.list_layout.removeWidget(row)
+            row.deleteLater()
+        self._rows.clear()
+
+    def place(self) -> None:
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        gap = ui_px(4)
+        window = self.board.window
+        transcript = getattr(window, 'transcript', None)
+        # Use the final viewport, including frame and scrollbar geometry.
+        # The requested reading inset can differ by a few pixels after layout.
+        viewport = transcript.viewport() if transcript is not None else None
+        viewport_right = viewport.mapTo(parent, QPoint(viewport.width(), 0)).x() if viewport is not None else 0
+        gutter = max(0, parent.width() - viewport_right)
+        workspace = getattr(window, 'file_workspace', None)
+        # Measure the expanded label independently of the current compact state.
+        expanded_width = self.pill.fontMetrics().horizontalAdvance(self._full_text) + ui_px(58)
+        available = max(0, gutter - gap - ui_px(8))
+        total = len(self.board.tasks)
+        count = self.board.active_count or total
+        short_text = f'后台任务 {count}'
+        short_width = self.pill.fontMetrics().horizontalAdvance(short_text) + ui_px(58)
+        compact = bool((workspace is not None and workspace.isVisible()) or short_width > available)
+        if compact != self.compact:
+            self.compact = compact
+            self.pill.setProperty('compact', compact)
+            self.pill.style().unpolish(self.pill)
+            self.pill.style().polish(self.pill)
+            set_ui_height(self.pill, 28 if compact else 36)
+            self._sync_icons()
+        text = str(count) if self.compact else (self._full_text if expanded_width <= available else short_text)
+        self.pill.setText(text)
+        self.pill.setToolTip(self._full_text)
+        width = ui_px(max(28, 12 + 8 * len(text))) if self.compact else (expanded_width if text == self._full_text else short_width)
+        gap = min(gap, max(0, gutter // 6))
+        width = min(width, max(1, gutter - gap))
+        # Maximum size policy otherwise lets the one-digit button shrink to its
+        # text hint (19px), narrower than its rounded border and hit target.
+        self.pill.setFixedWidth(width)
+        self.setFixedSize(width, self.pill.height())
+        self.layout().activate()
+        self.move(max(0, parent.width() - width - gap), ui_px(6))
+        self.raise_()
+        if self.expanded:
+            self._place_popup()
+
+    def _relayout(self) -> None:
+        self.place()
+        relayout = getattr(self.board.window, '_schedule_compose_relayout', None)
+        if callable(relayout):
+            relayout()
+
+    def _place_popup(self):
+        self.popup.setFixedWidth(min(ui_px(420), self.screen().availableGeometry().width() - 16))
+        self.popup.adjustSize()
+        anchor = QRect(self.pill.mapToGlobal(QPoint(0, 0)), self.pill.size())
+        self.popup.move(anchored_position(self.popup.size(), anchor, 'below',
+                                        bounds=self.screen().availableGeometry(), align='end'))
+
+    def hideEvent(self, event):
+        if hasattr(self, 'popup'):
+            self.collapse()
+        super().hideEvent(event)
+
+    # ── 交互 ──────────────────────────────────────────────────────
+    def toggle(self) -> None:
+        # 先把数据刷新到位：只按下这一刻的旧快照判断，会出现"点了展开又立刻
+        # 被 sync 当成空列表收起来"的抖动。
+        self.board.refresh()
+        if not self.board.tasks:
+            return
+        self.expanded = not self.expanded
+        self.panel.setVisible(self.expanded)
+        if self.expanded:
+            self.sync()
+            self._place_popup()
+            self.popup.show()
+        else:
+            self.popup.hide()
+
+    def collapse(self) -> None:
+        self.expanded = False
+        self.panel.hide()
+        self.popup.hide()
+        self.pill.show()
+
+
+class BackgroundTaskDetail(QWidget):
+    """右侧标签页里的任务详情：状态行 + 只读终端输出。"""
+
+    def __init__(self, workspace, terminal_id: str):
+        super().__init__(workspace)
+        self.workspace = workspace
+        self.terminal_id = terminal_id
+        self.board = workspace.host.background_board
+        self.offset = 0
+        self._header_written = False
+        self.setObjectName("backgroundTaskDetail")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(10)
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        self.title = label("", "backgroundTaskDetailTitle")
+        self.title.setFont(control_font(14))
+        theme.style_widget(self.title, "color:@ink; font-size:14px; font-weight:700; background:transparent;")
+        self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        header.addWidget(self.title, 1)
+        self.status = label("", "backgroundTaskDetailStatus")
+        self.status.setFont(control_font(12))
+        theme.style_widget(self.status, "color:@muted; font-size:12px; background:transparent;")
+        header.addWidget(self.status, 0)
+        self.copy_button = flat_button("", self.copy_output, "backgroundTaskCopy", size=24)
+        self.copy_button.setToolTip("复制定整段输出")
+        self.copy_button.setAccessibleName("复制后台任务输出")
+        header.addWidget(self.copy_button, 0)
+        # 这里不用叉号：标签页右上角已经有一个"关标签页"的叉，两个叉挨在一起
+        # 会让人以为点哪个都是关窗口。取消是**终止进程**，写清楚更好。
+        self.cancel_button = QPushButton("取消任务")
+        self.cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cancel_button.setFont(control_font(12))
+        self.cancel_button.setAccessibleName("取消后台任务")
+        self.cancel_button.setToolTip("终止这个后台任务的进程")
+        theme.style_widget(self.cancel_button,
+            "QPushButton { background:transparent; border:1px solid @border; border-radius:7px;"
+            " padding:3px 9px; color:@danger_ink; font-size:12px; }"
+            "QPushButton:hover { background:@danger_soft; border-color:@danger; }"
+            "QPushButton:disabled { color:@faint; border-color:@line; }")
+        self.cancel_button.clicked.connect(self._confirm_cancel)
+        header.addWidget(self.cancel_button, 0)
+        layout.addLayout(header)
+        self.output = QPlainTextEdit()
+        self.output.setObjectName("backgroundTaskOutput")
+        self.output.setReadOnly(True)
+        self.output.setFont(control_font(13, mono=True))
+        self.output.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.output.setPlaceholderText("命令还没有产生输出…")
+        theme.style_widget(self.output,
+            "QPlainTextEdit#backgroundTaskOutput { background:@code_bg; color:@code_ink;"
+            " border:1px solid @code_border; border-radius:10px; padding:10px 12px; }")
+        layout.addWidget(self.output, 1)
+        self._sync_icons()
+        self.board.add_listener(self.refresh)
+        self.destroyed.connect(self._detach)
+        self.refresh()
+
+    def sync_theme(self) -> None:
+        self._sync_icons()
+
+    def _detach(self, *_):
+        board = getattr(self, "board", None)
+        if board is not None:
+            board.remove_listener(self.refresh)
+
+    def _sync_icons(self) -> None:
+        from codepulse.desktop.workspace.desktop_workspace import icon
+        dpr = self.devicePixelRatioF()
+        muted = theme.token("muted")
+        self.copy_button.setIcon(icon("copy", muted, dpr, 14))
+        self.copy_button.setIconSize(QSize(14, 14))
+
+    def refresh(self) -> None:
+        # 面板的 700ms 轮询可能还没跑到这条任务上，直接问注册表兜底。
+        view = self.board.view_of(self.terminal_id) or self.board.hub().get(self.terminal_id)
+        if view is None:
+            self.status.setText("已移除")
+            self.cancel_button.setVisible(False)
+            return
+        self.title.setText(short_title(view, 80))
+        self.status.setText(status_text(view))
+        self.cancel_button.setVisible(view.running)
+        self.cancel_button.setEnabled(view.running and self.board.cancel_supported)
+        if not self._header_written:
+            self._write_header(view)
+        text, offset = self.board.hub().output_text(self.terminal_id, self.offset)
+        self.offset = offset
+        if text:
+            self._append(text)
+
+    def _write_header(self, view) -> None:
+        self._header_written = True
+        bar = self.output.verticalScrollBar()
+        self.output.setPlainText(f"$ {view.command}\n\n")
+        bar.setValue(bar.maximum())
+
+    def _append(self, text: str) -> None:
+        bar = self.output.verticalScrollBar()
+        follow = bar.value() >= bar.maximum() - 4
+        cursor = self.output.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self.output.setTextCursor(cursor)
+        self.output.insertPlainText(text)
+        if self.output.document().characterCount() > DISPLAY_LIMIT:
+            self._trim()
+        if follow:
+            bar.setValue(bar.maximum())
+
+    def _trim(self) -> None:
+        """只保留尾部：注册表本身有 2MB 上限，展示层再收一道免得滚动卡顿。"""
+        text = self.output.toPlainText()
+        keep = text[-DISPLAY_LIMIT // 2:]
+        bar = self.output.verticalScrollBar()
+        self.output.setPlainText("…（更早的输出已省略）\n" + keep)
+        bar.setValue(bar.maximum())
+
+    def copy_output(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        content = self.output.toPlainText()
+        if not content:
+            self.workspace.host._set_status("这个后台任务还没有输出", timeout_ms=2600)
+            return
+        QApplication.clipboard().setText(content)
+        self.workspace.host._set_status("已复制后台任务输出", timeout_ms=2200)
+
+    def _confirm_cancel(self) -> None:
+        view = self.board.view_of(self.terminal_id)
+        if view is None or not view.running:
+            return
+        dialog = CancelTaskDialog(self.workspace.host, short_title(view))
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.board.cancel(self.terminal_id)
+
+
+__all__ = [
+    "BackgroundTaskBoard", "BackgroundTaskCapsule", "BackgroundTaskDetail",
+    "CancelTaskDialog", "pill_text", "short_title", "status_text",
+]

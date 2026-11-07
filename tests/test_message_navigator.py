@@ -8,7 +8,8 @@ from PySide6.QtGui import QEnterEvent, QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_chat, desktop_glass
+from codepulse.desktop.chat import desktop_chat
+from codepulse.desktop import desktop_glass
 
 
 @pytest.fixture(scope="module")

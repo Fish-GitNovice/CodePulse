@@ -10,7 +10,7 @@
 * 魔数内缩（`.4/.6/.7/.8`）或整数内缩（`1`、横 1 竖 2 不对称）——线心落在
   格子中间或格里，既不是"贴边"也不是"离边一格"。
 
-规范见 `codepulse.desktop_theme` 里「以线为边缘」那一段。这里把不变量固化成
+规范见 `codepulse.desktop.theme.desktop_theme` 里「以线为边缘」那一段。这里把不变量固化成
 像素断言，避免以后再退回去。
 """
 from __future__ import annotations
@@ -23,7 +23,7 @@ from PySide6.QtCore import QRectF
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_theme as theme
+from codepulse.desktop.theme import desktop_theme as theme
 
 BORDER = QColor("#ff0000")
 FILL = QColor("#0000ff")

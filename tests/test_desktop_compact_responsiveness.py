@@ -6,7 +6,7 @@ import threading
 from PySide6.QtCore import QTimer
 from PySide6.QtTest import QTest
 
-from codepulse import desktop_loop
+from codepulse.desktop.shell import desktop_loop
 from codepulse.llm import StreamEnd, TextDelta
 from test_desktop_commands import qapp, window, wait_until
 

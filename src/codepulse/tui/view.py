@@ -700,7 +700,7 @@ def tool_line(name: str, arguments: dict, *, status: str = "", frame: str = "⠋
 
 def tool_failure_notice(result: Result, state: str) -> Text:
     """One plain, bounded explanation; full diagnostics remain in the result."""
-    from ..desktop_tools import failure_reason
+    from codepulse.desktop.desktop_tools import failure_reason
     label = {'notice': '未完成', 'uncertain': '结果不确定'}.get(state, '执行失败')
     reason = failure_reason(result.content)
     return Text('  ' + label + (' · ' + reason if reason else ''), style=TEXT)

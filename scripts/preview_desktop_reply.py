@@ -12,10 +12,10 @@ from PySide6.QtWidgets import QApplication
 root = Path.cwd()
 sys.path.insert(0, str(root/'scripts'))
 from _desktop_qa import isolate_desktop_settings
-from codepulse import desktop_glass
+from codepulse.desktop import desktop_glass
 from codepulse.agent import Event, ToolPhase, ToolEvent
-from codepulse.desktop_events import Finished, ModelEvent, TaskNotice
-from codepulse.desktop_typography import load_bundled_fonts, text_font
+from codepulse.desktop.desktop_events import Finished, ModelEvent, TaskNotice
+from codepulse.desktop.theme.desktop_typography import load_bundled_fonts, text_font
 from codepulse.tool import Result
 
 parser = argparse.ArgumentParser(description=__doc__)

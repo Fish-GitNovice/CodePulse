@@ -9,8 +9,8 @@ from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
-from codepulse.desktop_chat import ChatMessage, ChatTranscript
-from codepulse.desktop_stream import StreamAdapter
+from codepulse.desktop.chat.desktop_chat import ChatMessage, ChatTranscript
+from codepulse.desktop.chat.desktop_stream import StreamAdapter
 from codepulse.stream_contract import initialState, reduce
 from codepulse.stream_markdown import UTF8Stream
 
@@ -403,7 +403,7 @@ def test_failure_messages_are_concise_without_exposing_provider_payload(code, me
 def test_failure_is_plain_visible_text_without_card_or_explanations(rows, app, mode):
     from PySide6.QtWidgets import QAbstractButton
     from PySide6.QtGui import QPalette
-    from codepulse import desktop_theme as theme
+    from codepulse.desktop.theme import desktop_theme as theme
 
     previous = theme.current()
     try:

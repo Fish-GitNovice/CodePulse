@@ -16,8 +16,11 @@ import pytest
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import QApplication, QSpinBox
 
-from codepulse import desktop_chat, desktop_glass, desktop_panels, desktop_theme as theme
-from codepulse.desktop_typography import chat_line_height
+from codepulse.desktop.chat import desktop_chat
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.shell import desktop_panels
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_typography import chat_line_height
 from codepulse.preferences import Preferences, save_preferences
 
 FONT_FIELDS = {"chat_font_size", "chat_font_family"}
@@ -84,7 +87,7 @@ def open_settings(window):
 
 
 def spin_of(page, field):
-    from codepulse.desktop_settings_widgets import FontSizeChoice
+    from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice
     spin = page.findChild(FontSizeChoice, f"appearance_{field}")
     assert spin is not None, f"找不到 {field} 的数字框"
     return spin

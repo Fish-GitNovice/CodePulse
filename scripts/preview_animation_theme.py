@@ -15,10 +15,10 @@ from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from _desktop_qa import isolate_desktop_settings  # noqa: E402
-from codepulse import desktop_glass  # noqa: E402
+from codepulse.desktop import desktop_glass  # noqa: E402
 from codepulse.config import ProviderConfig  # noqa: E402
-from codepulse.desktop_popup import HoverCard  # noqa: E402
-from codepulse.desktop_typography import load_bundled_fonts  # noqa: E402
+from codepulse.desktop.theme.desktop_popup import HoverCard  # noqa: E402
+from codepulse.desktop.theme.desktop_typography import load_bundled_fonts  # noqa: E402
 
 
 def main():

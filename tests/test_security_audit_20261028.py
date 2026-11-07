@@ -49,7 +49,7 @@ def test_automatic_git_inspection_does_not_run_repository_hooks(hook_repository,
         from codepulse.tool.search import _iter_files_uncached
         assert root / 'note.txt' in list(_iter_files_uncached(root))
     elif entry == 'workbench':
-        from codepulse.desktop_workspace_git import _git
+        from codepulse.desktop.workspace.desktop_workspace_git import _git
         assert _git(root, 'status', '--short')[0] == 0
     elif entry == 'worktree':
         from codepulse.worktree.git import run_git

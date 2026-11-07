@@ -20,8 +20,8 @@ from PySide6.QtWidgets import QApplication, QListWidget, QScrollArea
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / 'scripts'))
 from _desktop_qa import isolate_desktop_settings
-from codepulse import desktop_glass
-from codepulse.desktop_typography import load_bundled_fonts, text_font
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.theme.desktop_typography import load_bundled_fonts, text_font
 
 media = sys.argv[1] if len(sys.argv) > 1 else 'video'
 out = root / '.codepulse/ui-preview/drawer-jump'

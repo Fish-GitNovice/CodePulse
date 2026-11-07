@@ -54,7 +54,7 @@ def test_tool_burst_yields_to_other_controls_and_finishes_in_order(window, qapp,
     from types import SimpleNamespace
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QPushButton
-    from codepulse import desktop_stream
+    from codepulse.desktop.chat import desktop_stream
 
     _, current = populate(window, qapp, tools=0)
     stream = current.stream
@@ -228,7 +228,7 @@ def test_solid_canvas_fades_match_mask_without_viewport_compositing(window, qapp
 
 def test_background_switch_updates_fade_without_scrolling(window, qapp, tmp_path):
     from PySide6.QtGui import QColor, QPixmap
-    from codepulse.desktop_background_state import apply_saved_background
+    from codepulse.desktop.theme.desktop_background_state import apply_saved_background
 
     view, _ = populate(window, qapp, tools=0)
     bar = view.verticalScrollBar()

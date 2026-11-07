@@ -9,8 +9,8 @@ from PySide6.QtCore import QThreadPool, QTimer
 from PySide6.QtWidgets import QApplication
 
 from _desktop_qa import isolate_desktop_settings
-from codepulse import desktop_glass
-from codepulse.desktop_typography import text_font
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.theme.desktop_typography import text_font
 
 
 def main():

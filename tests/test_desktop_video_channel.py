@@ -3,7 +3,7 @@ import time
 
 from PySide6.QtGui import QColor, QImage
 
-from codepulse.desktop_video_channel import VideoChannel, _CAPACITY, _HEADER, _STAMP
+from codepulse.desktop.workspace.desktop_video_channel import VideoChannel, _CAPACITY, _HEADER, _STAMP
 
 
 def test_latest_frame_owns_its_pixels_after_overwrite_and_close():
@@ -51,7 +51,7 @@ def test_unfinished_slot_does_not_expose_torn_pixels():
 
 
 def test_oversized_frame_is_refused_instead_of_raising(monkeypatch):
-    import codepulse.desktop_video_channel as channel_module
+    import codepulse.desktop.workspace.desktop_video_channel as channel_module
 
     writer = VideoChannel()
     try:

@@ -6,9 +6,9 @@ from PySide6.QtCore import Qt, QEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
-from codepulse import desktop_theme as theme
-from codepulse.desktop_chat import ChatTranscript
-from codepulse.desktop_typography import load_bundled_fonts
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.chat.desktop_chat import ChatTranscript
+from codepulse.desktop.theme.desktop_typography import load_bundled_fonts
 from codepulse.preferences import Preferences
 
 

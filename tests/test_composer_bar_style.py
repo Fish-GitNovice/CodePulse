@@ -1,7 +1,7 @@
 """composer 工具条样式回归：空态发送圆底与展开态模型品牌标识。"""
 import pytest
 
-from codepulse import desktop_theme as theme
+from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.glass.controls import SEND_IDLE_DARK, SEND_IDLE_LIGHT
 from test_desktop_model_picker import app, client, settle  # noqa: F401
 
@@ -27,7 +27,7 @@ def test_empty_composer_keeps_a_visible_send_disc(client, mode, idle):
 
 
 def test_expanded_model_entry_draws_the_brand_mark(client, monkeypatch):
-    from codepulse import desktop_model_picker as picker
+    from codepulse.desktop.chat import desktop_model_picker as picker
     rendered = []
     original = picker.permission_icon
 

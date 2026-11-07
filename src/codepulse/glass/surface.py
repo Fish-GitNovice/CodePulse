@@ -11,9 +11,9 @@ from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainte
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QLabel, QWidget
 
-from .. import desktop_theme as theme
-from ..desktop_scrim import MAIN_PANEL_TINT, MAIN_PANEL_VEIL_ALPHAS
-from ..desktop_typography import FONT_STACK_CSS
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.chat.desktop_scrim import MAIN_PANEL_TINT, MAIN_PANEL_VEIL_ALPHAS
+from codepulse.desktop.theme.desktop_typography import FONT_STACK_CSS
 
 # 资源目录：glass 是 codepulse 的子包，assets 仍在包根。
 ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
@@ -150,7 +150,7 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: trans
 """
 STYLE = STYLE.replace("__ASSETS__", ASSETS_DIR.as_posix())
 # 字族只有一个来源；界面字体走 desktop_ui 的 UI 栈。
-from ..desktop_ui import font_css as _ui_font_css  # noqa: E402
+from codepulse.desktop.theme.desktop_ui import font_css as _ui_font_css  # noqa: E402
 
 STYLE = STYLE.replace("__FONT__", FONT_STACK_CSS).replace("__UI_FONT__", _ui_font_css())
 
@@ -477,7 +477,7 @@ def paint_effects_header(widget, painter, *, height=None, divider=False,
     veil = QColor(3, 8, 24, 0) if theme.is_dark() else QColor(*_EFFECTS_LIGHT_HEADER_VEIL)
     painter.fillRect(bounds, veil)
     if divider:
-        from ..desktop_ui import draw_hairline
+        from codepulse.desktop.theme.desktop_ui import draw_hairline
         draw_hairline(painter, 0, bounds.height() - 1, widget.width())
     painter.restore()
     return True

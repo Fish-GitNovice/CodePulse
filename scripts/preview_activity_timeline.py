@@ -5,9 +5,9 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
-from codepulse import desktop_theme as theme
+from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.agent import ToolPhase, ToolEvent
-from codepulse.desktop_chat import ChatMessage
+from codepulse.desktop.chat.desktop_chat import ChatMessage
 from codepulse.preferences import Preferences
 from codepulse.tool import Result
 
@@ -45,10 +45,10 @@ for mode in ('light', 'dark'):
     host.show()
     row.set_width(1036)
     row.stream.thinking('先定位过程区的渲染逻辑，再检查工具摘要与折叠状态。')
-    row.stream.tool(ToolEvent('search', 'search', {'pattern': 'ActivityPanel|ToolRecord'}, ToolPhase.END, Result('src/codepulse/desktop_chat.py', False)), immediate=True)
-    row.stream.tool(ToolEvent('read', 'read', {'path': 'src/codepulse/desktop_chat.py'}, ToolPhase.END, Result('class ActivityPanel(QWidget): ...', False)), immediate=True)
+    row.stream.tool(ToolEvent('search', 'search', {'pattern': 'ActivityPanel|ToolRecord'}, ToolPhase.END, Result('src/codepulse/desktop/chat/desktop_chat.py', False)), immediate=True)
+    row.stream.tool(ToolEvent('read', 'read', {'path': 'src/codepulse/desktop/chat/desktop_chat.py'}, ToolPhase.END, Result('class ActivityPanel(QWidget): ...', False)), immediate=True)
     row.stream.thinking('思考与工具操作按发生顺序排列，参数和原始结果放进单项详情。')
-    row.stream.tool(ToolEvent('edit', 'edit', {'path': 'src/codepulse/desktop_chat.py'}, ToolPhase.END, Result('文件已更新', False)), immediate=True)
+    row.stream.tool(ToolEvent('edit', 'edit', {'path': 'src/codepulse/desktop/chat/desktop_chat.py'}, ToolPhase.END, Result('文件已更新', False)), immediate=True)
     row.stream.tool(ToolEvent('test', 'run', {'command': 'python -m pytest tests/test_activity_timeline.py -q'}, ToolPhase.END, Result('checks passed', False)), immediate=True)
     row.append('执行过程现在可以按顺序展开查看。')
     row.activity.finish(elapsed_seconds=220)

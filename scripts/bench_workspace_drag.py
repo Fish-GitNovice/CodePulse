@@ -18,7 +18,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from bench_busy_chat import desktop_host
-from codepulse.desktop_typography import load_bundled_fonts
+from codepulse.desktop.theme.desktop_typography import load_bundled_fonts
 
 
 def main():

@@ -1,6 +1,6 @@
 """内置工具名单的唯一来源（P2-16）。
 
-以前 `desktop.py` / `desktop_panels.py` / `desktop_chat.py` 各维护一份名单，
+以前 `desktop.py` / `desktop/shell/desktop_panels.py` / `desktop/chat/desktop_chat.py` 各维护一份名单，
 加一个工具要改三处。tkinter 层删除后剩两个消费方，这里锁住"同源"这件事本身。
 """
 
@@ -8,7 +8,7 @@ import json
 
 import pytest
 
-from codepulse import desktop_tools
+from codepulse.desktop import desktop_tools
 
 
 @pytest.mark.parametrize(('output', 'expected'), [
@@ -75,7 +75,9 @@ def test_unknown_tools_fall_back_to_their_own_name():
 
 def test_every_ui_module_shares_one_source():
     """界面各层都从 desktop_tools 取名单，不再各留一份副本。"""
-    from codepulse import desktop_chat, desktop_loop, desktop_panels
+    from codepulse.desktop.chat import desktop_chat
+    from codepulse.desktop.shell import desktop_loop
+    from codepulse.desktop.shell import desktop_panels
 
     assert desktop_loop.BUILTIN_TOOLS is desktop_tools.BUILTIN_TOOLS
     assert desktop_panels.BUILTIN_TOOLS is desktop_tools.BUILTIN_TOOLS
@@ -84,7 +86,7 @@ def test_every_ui_module_shares_one_source():
 
 
 def test_every_tool_category_has_a_registered_functional_icon():
-    from codepulse.desktop_workspace import ICONS
+    from codepulse.desktop.workspace.desktop_workspace import ICONS
     from codepulse.toolnames import LEGACY_TOOL_NAMES
 
     for name in desktop_tools.TOOL_VOCABULARY:

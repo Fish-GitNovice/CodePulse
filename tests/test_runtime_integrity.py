@@ -277,8 +277,8 @@ def test_result_fingerprint_cache_invalidates_arguments_and_content():
 def test_desktop_event_drain_yields_without_loss_or_reordering(monkeypatch, time_budget):
     import queue
     from collections import deque
-    from codepulse import desktop_conversations as module
-    from codepulse.desktop_events import CommandOutput
+    from codepulse.desktop.chat import desktop_conversations as module
+    from codepulse.desktop.desktop_events import CommandOutput
     received = []
     view = object.__new__(module.DesktopConversationView)
     ticks = [0]

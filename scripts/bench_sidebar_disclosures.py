@@ -16,7 +16,8 @@ from PySide6.QtCore import QEvent, QObject, Qt, QThreadPool
 from PySide6.QtWidgets import QApplication
 
 from _desktop_qa import isolate_desktop_settings
-from codepulse import desktop_glass, sessions
+from codepulse import sessions
+from codepulse.desktop import desktop_glass
 from codepulse.conversation import Conversation
 
 

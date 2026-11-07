@@ -16,11 +16,11 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (QApplication, QLabel, QLineEdit, QListWidget, QPushButton,
                                QScrollArea, QWidget)
 
-from codepulse import desktop_glass
-from codepulse.desktop_preferences_ui import category_row
-from codepulse.desktop_mcp import mcp_server_rows
-from codepulse.desktop_mcp_settings import McpServerRow, _definition_from_form, _parse_kv
-from codepulse.desktop_settings_widgets import SettingRow, StatusBadge
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.settings.desktop_preferences_ui import category_row
+from codepulse.desktop.settings.desktop_mcp import mcp_server_rows
+from codepulse.desktop.settings.desktop_mcp_settings import McpServerRow, _definition_from_form, _parse_kv
+from codepulse.desktop.settings.desktop_settings_widgets import SettingRow, StatusBadge
 
 
 def write_project_servers(project, servers):
@@ -134,7 +134,7 @@ def test_rows_split_by_origin_and_track_trust(tmp_path):
 
 
 def test_bundled_servers_get_their_own_origin(monkeypatch, tmp_path):
-    from codepulse import desktop_mcp
+    from codepulse.desktop.settings import desktop_mcp
     write_project_servers(tmp_path, {"weather": {"type": "stdio", "command": "python", "args": ["weather.py"]}})
     monkeypatch.setattr(desktop_mcp, "is_bundled_server",
                         lambda project, config: config.name == "weather")

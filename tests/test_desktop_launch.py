@@ -9,7 +9,7 @@ import pytest
 
 from codepulse import userdirs
 from codepulse.account import AccountStore, AuthAccount, AuthSession, AuthTokens
-from codepulse.desktop_launch import startup_account
+from codepulse.desktop.shell.desktop_launch import startup_account
 
 
 @pytest.fixture
@@ -65,7 +65,7 @@ def test_guest_start_reclaims_a_model_config_after_a_previous_sign_out(store):
 
 def test_startup_does_not_block_on_login(store, monkeypatch):
     """启动路径里不许再出现"弹登录窗"这种阻塞动作。"""
-    from codepulse import desktop_login
+    from codepulse.desktop.settings import desktop_login
 
     def unexpected(*_args, **_kwargs):
         raise AssertionError("启动时不该弹登录窗：未登录也能进客户端")

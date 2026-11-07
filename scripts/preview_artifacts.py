@@ -10,7 +10,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from _desktop_qa import isolate_desktop_settings
-from codepulse import desktop_glass
+from codepulse.desktop import desktop_glass
 from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.tool.base import Result
 
@@ -37,7 +37,7 @@ def main():
             image = root / '西伯利亚哈士奇.png'
             shutil.copyfile(source, image)
             paths.append(image)
-        for name in ('ui-component-audit.md', 'desktop_popup.py', 'test_desktop_popups.py', 'test_combo_popup.py'):
+        for name in ('ui-component-audit.md', 'desktop/theme/desktop_popup.py', 'test_desktop_popups.py', 'test_combo_popup.py'):
             path = root / name
             path.write_text('# Generated file\n', encoding='utf-8')
             paths.append(path)

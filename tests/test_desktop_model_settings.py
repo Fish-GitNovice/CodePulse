@@ -20,8 +20,8 @@ import yaml
 from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QPushButton, QStackedWidget
 
-from codepulse import desktop_glass
-from codepulse.desktop_preferences_ui import category_row
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.settings.desktop_preferences_ui import category_row
 from codepulse.config import project_config_path
 
 

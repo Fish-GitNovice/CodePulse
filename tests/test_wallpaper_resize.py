@@ -6,8 +6,8 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
-from codepulse.desktop_glass import BACKGROUND_FADE_MS, SilverDesktopApp
-from codepulse.desktop_wallpaper_motion import LOOP_START_MS, WallpaperMotion
+from codepulse.desktop.desktop_glass import BACKGROUND_FADE_MS, SilverDesktopApp
+from codepulse.desktop.theme.desktop_wallpaper_motion import LOOP_START_MS, WallpaperMotion
 from test_wallpaper_motion import wait_until
 
 

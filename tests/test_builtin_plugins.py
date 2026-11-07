@@ -4,13 +4,13 @@ from dataclasses import replace
 import pytest
 from PySide6.QtWidgets import QPushButton, QWidget
 
-from codepulse.desktop_plugins import BUILTIN_PLUGINS, open_theme_configuration
-from codepulse.desktop_settings_widgets import SettingsSwitch
+from codepulse.desktop.settings.desktop_plugins import BUILTIN_PLUGINS, open_theme_configuration
+from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch
 from test_desktop_redesign import app, settle, window  # noqa: F401
 
 
 def test_schedules_and_plugins_are_independent_destinations(window, monkeypatch):
-    from codepulse import desktop_automation
+    from codepulse.desktop.automation import desktop_automation
     from PySide6.QtCore import QThreadPool
     monkeypatch.setattr(desktop_automation, 'call', lambda *a: {'tasks': [], 'runs': []})
     assert window.plugins_button is not window.schedules_button

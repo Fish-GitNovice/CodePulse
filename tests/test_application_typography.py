@@ -5,10 +5,10 @@ import pytest
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtWidgets import QApplication, QLabel, QStyleOptionViewItem
 
-from codepulse import desktop_typography as typography
-from codepulse.desktop_navigation import ConversationDelegate
-from codepulse.desktop_popup import refresh_popup_fonts
-from codepulse.desktop_ui import ui_font
+from codepulse.desktop.theme import desktop_typography as typography
+from codepulse.desktop.shell.desktop_navigation import ConversationDelegate
+from codepulse.desktop.theme.desktop_popup import refresh_popup_fonts
+from codepulse.desktop.theme.desktop_ui import ui_font
 from codepulse.glass.controls import GlassSessionPopup
 from test_font_styles import qapp, window, text_fragments
 
@@ -61,10 +61,10 @@ def test_repeated_changes_do_not_accumulate_and_new_popups_match(window):
 
 
 def test_cached_popups_resize_and_refresh_painted_fonts_with_settings(window, qapp, tmp_path):
-    from codepulse.desktop_artifacts import ArtifactCard
-    from codepulse.desktop_combo_popup import ComboPopup
-    from codepulse.desktop_model_picker import CompactModelChoices, ModelReasoningSelector, ModelSettingsPopup
-    from codepulse.desktop_ui import AnimatedComboBox
+    from codepulse.desktop.workspace.desktop_artifacts import ArtifactCard
+    from codepulse.desktop.theme.desktop_combo_popup import ComboPopup
+    from codepulse.desktop.chat.desktop_model_picker import CompactModelChoices, ModelReasoningSelector, ModelSettingsPopup
+    from codepulse.desktop.theme.desktop_ui import AnimatedComboBox
 
     card = ArtifactCard(tmp_path / '项目说明.md', window)
     menu = card.build_menu()
@@ -116,8 +116,8 @@ def test_open_menu_keeps_following_size_changes_without_closing(window, qapp):
 
 
 def test_tooltip_style_is_idempotent_at_a_large_font_size(window):
-    from codepulse.desktop_tooltip import ensure_tip_style, TOOLTIP_STYLE
-    from codepulse.desktop_scaling import scaled_stylesheet
+    from codepulse.desktop.theme.desktop_tooltip import ensure_tip_style, TOOLTIP_STYLE
+    from codepulse.desktop.theme.desktop_scaling import scaled_stylesheet
     change_size(window, 24)
     tip = QLabel("查看全部产物", window)
     assert ensure_tip_style(tip)
@@ -147,7 +147,7 @@ def test_conversation_hover_card_follows_size_after_reopening_and_theme_changes(
 
 
 def test_new_hover_card_uses_the_current_scale(window, qapp):
-    from codepulse.desktop_popup import HoverCard
+    from codepulse.desktop.theme.desktop_popup import HoverCard
     change_size(window, 20)
     card = HoverCard(window)
     card.show_for("新建的悬停卡", "刚刚", "默认工作区", QRect(30, 120, 180, 30), "摘要内容")
@@ -159,10 +159,10 @@ def test_new_hover_card_uses_the_current_scale(window, qapp):
 
 
 def test_dropdown_permission_and_workspace_popups_use_current_fonts_and_space(window, qapp):
-    from codepulse.desktop_aether import WorkspacePopup
-    from codepulse.desktop_combo_popup import ComboPopup
-    from codepulse.desktop_permissions import PermissionPopup
-    from codepulse.desktop_ui import AnimatedComboBox
+    from codepulse.desktop.shell.desktop_aether import WorkspacePopup
+    from codepulse.desktop.theme.desktop_combo_popup import ComboPopup
+    from codepulse.desktop.chat.desktop_permissions import PermissionPopup
+    from codepulse.desktop.theme.desktop_ui import AnimatedComboBox
     window.resize(1440, 1000)
     for size in (24, 12, 18):
         change_size(window, size)
@@ -200,8 +200,8 @@ def test_dropdown_permission_and_workspace_popups_use_current_fonts_and_space(wi
 
 
 def test_confirmation_context_tip_and_native_menus_scale_together(window, qapp):
-    from codepulse.desktop_full_access import FullAccessDialog
-    from codepulse.desktop_panels import ContextPopup
+    from codepulse.desktop.chat.desktop_full_access import FullAccessDialog
+    from codepulse.desktop.shell.desktop_panels import ContextPopup
     from PySide6.QtWidgets import QMenu, QMessageBox
     window.resize(1440, 1000)
     for size in (24, 12, 18):
@@ -240,7 +240,7 @@ def test_confirmation_context_tip_and_native_menus_scale_together(window, qapp):
 
 
 def test_open_confirmation_reflows_after_all_child_fonts_change(window, qapp):
-    from codepulse.desktop_full_access import FullAccessDialog
+    from codepulse.desktop.chat.desktop_full_access import FullAccessDialog
     window.resize(1440, 1000)
     dialog = FullAccessDialog(window)
     dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
@@ -259,7 +259,7 @@ def test_open_confirmation_reflows_after_all_child_fonts_change(window, qapp):
 def test_inline_approval_uses_current_size_and_reflows_live(window, qapp):
     import asyncio
     from types import SimpleNamespace
-    from codepulse.desktop_approval import ApprovalCard, REVEAL_MS
+    from codepulse.desktop.chat.desktop_approval import ApprovalCard, REVEAL_MS
     window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     window.resize(1440, 1000)
     window.show()
@@ -285,7 +285,7 @@ def test_inline_approval_uses_current_size_and_reflows_live(window, qapp):
 
 def test_permission_config_dialog_reflows_with_current_scale(window, qapp, tmp_path):
     from types import SimpleNamespace
-    from codepulse.desktop_permission_trust import DIALOG_WIDTH, PermissionConfigDialog
+    from codepulse.desktop.settings.desktop_permission_trust import DIALOG_WIDTH, PermissionConfigDialog
     window.resize(1440, 1000)
     rules = SimpleNamespace(trust=SimpleNamespace(approvals=lambda: {}))
     policy = SimpleNamespace(path=tmp_path / "permissions.yaml", summary="确认额外目录权限", scope="project", pending=True)
@@ -305,7 +305,7 @@ def test_permission_config_dialog_reflows_with_current_scale(window, qapp, tmp_p
 def test_permission_config_dialog_fits_its_rule_box_to_the_rules(window, qapp, tmp_path):
     """规则框高度跟着规则条数走：旧版固定 180px，两条规则也铺一块空面板。"""
     from types import SimpleNamespace
-    from codepulse.desktop_permission_trust import CODE_SIZE, PermissionConfigDialog
+    from codepulse.desktop.settings.desktop_permission_trust import CODE_SIZE, PermissionConfigDialog
 
     rules = SimpleNamespace(trust=SimpleNamespace(approvals=lambda: {}))
 
@@ -360,7 +360,7 @@ def test_sidebar_reflows_without_replacing_conversations(window):
 
 
 def test_existing_file_cards_grow_with_their_two_text_lines(window, tmp_path):
-    from codepulse.desktop_artifacts import ArtifactCard
+    from codepulse.desktop.workspace.desktop_artifacts import ArtifactCard
     path = tmp_path / "report.txt"
     path.write_text("example", encoding="utf-8")
     card = ArtifactCard(path, window)
@@ -371,7 +371,7 @@ def test_existing_file_cards_grow_with_their_two_text_lines(window, tmp_path):
 
 
 def test_committed_size_restores_full_interface_on_reopen(window, qapp):
-    from codepulse.desktop_glass import SilverDesktopApp
+    from codepulse.desktop.desktop_glass import SilverDesktopApp
     assert window._apply_settings(replace(window.preferences, chat_font_size=20),
                                   changed_fields={"chat_font_size"})
     restored = SilverDesktopApp(window.project)
@@ -393,7 +393,7 @@ def test_committed_size_restores_full_interface_on_reopen(window, qapp):
 
 
 def test_font_size_setting_keeps_its_proportions_and_short_description(window, qapp):
-    from codepulse.desktop_settings_widgets import FontSizeChoice, SettingRow
+    from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice, SettingRow
     window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     window.resize(1440, 1000)
     window.show()

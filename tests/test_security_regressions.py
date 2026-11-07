@@ -248,7 +248,7 @@ def test_skill_output_is_bounded(tmp_path):
 # ── S1 项目设置不能替用户选择权限模式 ────────────────────────────
 
 def test_project_settings_cannot_choose_permission_mode(tmp_path):
-    from codepulse import desktop_panels
+    from codepulse.desktop.shell import desktop_panels
     from codepulse.permission.persist import persist_default_mode
     from codepulse.preferences import Preferences, save_preferences
 
@@ -355,7 +355,7 @@ def test_image_and_video_endpoints_use_the_same_trust(tmp_path):
 def test_desktop_loader_applies_the_project_trust_gate(tmp_path):
     from types import SimpleNamespace
 
-    from codepulse.desktop_glass import SilverDesktopApp
+    from codepulse.desktop.desktop_glass import SilverDesktopApp
 
     project = tmp_path / "repo"
     path = _write_project_config(project)

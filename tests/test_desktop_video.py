@@ -12,10 +12,10 @@ from PySide6.QtTest import QTest
 import yaml
 import pytest
 
-from codepulse import desktop_comfyui
+from codepulse.desktop.settings import desktop_comfyui
 from codepulse.comfyui_video import load_video_config
-from codepulse.desktop_artifacts import artifact_path, history_artifacts
-from codepulse.desktop_workspace_data import read_preview
+from codepulse.desktop.workspace.desktop_artifacts import artifact_path, history_artifacts
+from codepulse.desktop.workspace.desktop_workspace_data import read_preview
 from codepulse.image_generation import read_mapping
 from codepulse.llm import Message, ToolUseBlock, ToolResultBlock
 from codepulse.tool.base import Result
@@ -219,7 +219,7 @@ def test_inline_player_has_poster_and_keeps_picture_at_end(window, mp4):
 
 def test_video_save_as_and_folder_actions_use_real_file(window, mp4, monkeypatch, tmp_path):
     from PySide6.QtWidgets import QFileDialog
-    from codepulse import desktop_artifacts
+    from codepulse.desktop.workspace import desktop_artifacts
 
     path = window.project / 'export.mp4'
     path.write_bytes(mp4)
@@ -243,7 +243,7 @@ def test_video_surface_paints_rounded_corners(qapp):
     """画面四角是圆角：角上露出预览面板底色，底部控制条不得把底角盖成方的。"""
     from PySide6.QtGui import QColor, QImage
 
-    from codepulse.desktop_video import VideoPreview
+    from codepulse.desktop.workspace.desktop_video import VideoPreview
 
     preview = VideoPreview()
     preview.resize(400, 300)
@@ -324,7 +324,7 @@ def test_timeline_hover_bubble_and_keyboard_steps(window, mp4):
     """悬停时间气泡跟随取值；方向键按 5 秒步进并驱动播放器定位。"""
     from PySide6.QtCore import Qt
 
-    from codepulse.desktop_video import _time
+    from codepulse.desktop.workspace.desktop_video import _time
 
     preview = _open_preview(window, mp4, "keys.mp4")
     try:

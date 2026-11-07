@@ -10,8 +10,9 @@ from PySide6.QtCore import QEvent, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
-from codepulse import desktop_glass, model_scope
-from codepulse.desktop_preferences_ui import category_row
+from codepulse import model_scope
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.settings.desktop_preferences_ui import category_row
 from codepulse.config import load, project_config_path
 from codepulse.session.projects import ProjectRegistry
 from test_desktop_redesign import app, settle  # noqa: F401

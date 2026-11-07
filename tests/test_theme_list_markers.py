@@ -6,8 +6,9 @@ from time import monotonic
 import pytest
 from PySide6.QtGui import QColor, QTextCursor, QTextListFormat
 
-from codepulse import desktop_theme as theme, desktop_typography as typography
-from codepulse.desktop_tables import tables
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme import desktop_typography as typography
+from codepulse.desktop.workspace.desktop_tables import tables
 from test_message_content_layout import qapp, window, settle
 
 

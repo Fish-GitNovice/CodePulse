@@ -33,8 +33,8 @@ from PySide6.QtGui import QFontMetrics, QHelpEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QToolTip, QWidget
 
-from codepulse import desktop_theme as theme
-from codepulse.desktop_tooltip import (
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_tooltip import (
     TIP_EVENTS,
     TIP_PLACE_EVENTS,
     TIP_SIDE_PROPERTY,
@@ -162,7 +162,7 @@ def test_preview_wraps_even_unbroken_paths_and_limits_lines(qapp, text):
 
 @pytest.mark.skipif(not has_real_windowing(), reason="离屏平台没有窗口合成")
 def test_long_native_tip_wraps_and_reuse_returns_to_a_small_bubble(qapp, host):
-    from codepulse.desktop_typography import ui_px
+    from codepulse.desktop.theme.desktop_typography import ui_px
     configure_tooltips()
     anchor = QWidget(host)
     anchor.setGeometry(100, 150, 80, 30)

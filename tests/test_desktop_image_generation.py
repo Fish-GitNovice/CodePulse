@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QApplication, QComboBox, QLineEdit, QListWidget, Q
 import yaml
 
 from codepulse.agent import ToolPhase, ToolEvent
-from codepulse.desktop_preferences_ui import category_row
+from codepulse.desktop.settings.desktop_preferences_ui import category_row
 from codepulse.config import config_version, load, project_config_path
 from codepulse.image_generation import ImageGenerationConfig, load_image_config, read_mapping, save_image_config
 from codepulse.tool import Result

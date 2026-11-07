@@ -21,6 +21,17 @@ MAX_EDIT_BYTES = 16 * 1024 * 1024
 MAX_RESULTS = 100
 
 
+class SandboxViolation(PermissionError):
+    """沙箱/权限边界的哨兵异常。
+
+    ``BaseTool.path`` 对项目外路径抛出它；权限策略类拒绝（verification、
+    static_preview）也用它保持 ``path_outside_project`` 分类。必须与
+    ``PermissionError`` 区分开：Windows 上文件被占用（WinError 32/5）抛的
+    也是 ``PermissionError``，那是真实 IO 错误，标成"路径在项目外"会把
+    模型引向换路径重试，而它其实应该等文件释放。
+    """
+
+
 def truncate(text: str, limit: int = MAX_CONTENT) -> str:
     return text if len(text) <= limit else text[:limit] + "\n[truncated]"
 
@@ -78,7 +89,7 @@ class BaseTool:
         # ctx cwd（Worktree 隔离副本）优先；没有时原样交给沙箱按项目根解析。
         target = resolve_path(value)
         if not self.sandbox.contains(target):
-            raise PermissionError(f"{self.sandbox.check(target)}（也可在确认弹窗中允许）")
+            raise SandboxViolation(f"{self.sandbox.check(target)}（也可在确认弹窗中允许）")
         return self.sandbox.resolve(target)
 
     async def execute(self, args: str | dict[str, Any]) -> Result:
@@ -121,8 +132,12 @@ class BaseTool:
             return result
         except (json.JSONDecodeError, ValueError, TypeError) as exc:
             return Result(str(exc), True, "invalid_arguments")
-        except PermissionError as exc:
+        except SandboxViolation as exc:
             return Result(str(exc), True, "path_outside_project")
+        except PermissionError as exc:
+            # 其余 PermissionError 是真实 IO/占用错误（Windows 文件锁、AV 扫描），
+            # 不是沙箱越界：不该进 execution.py 的"执行前可安全重试"白名单。
+            return Result(f"{type(exc).__name__}: {exc}", True, "execution_error")
         except Exception as exc:
             return Result(f"{type(exc).__name__}: {exc}", True, "execution_error")
 

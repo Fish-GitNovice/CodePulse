@@ -8,8 +8,8 @@ from PySide6.QtGui import QKeyEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from codepulse.desktop_workspace_browser import browser_url
-from codepulse.desktop_workspace_terminal import TerminalScreen
+from codepulse.desktop.workspace.desktop_workspace_browser import browser_url
+from codepulse.desktop.workspace.desktop_workspace_terminal import TerminalScreen
 from test_desktop_workspace import qapp, terminal_ready, wait_until, window
 from test_project_workbench import init_repo
 
@@ -280,7 +280,7 @@ def test_terminal_resizes_only_when_its_cell_dimensions_change(window):
 
 def test_closing_terminal_before_start_cancels_the_pending_shell(window, monkeypatch):
     from unittest.mock import Mock
-    from codepulse.desktop_workspace_terminal import PtyWorker
+    from codepulse.desktop.workspace.desktop_workspace_terminal import PtyWorker
     spawn = Mock()
     monkeypatch.setattr(PtyWorker, 'start', spawn)
     workspace = window.file_workspace
@@ -296,7 +296,7 @@ def test_closing_terminal_before_start_cancels_the_pending_shell(window, monkeyp
 
 
 def test_conversation_links_open_in_the_embedded_browser(window, monkeypatch):
-    from codepulse.desktop_chat import ChatTextBrowser
+    from codepulse.desktop.chat.desktop_chat import ChatTextBrowser
     opened = []
     monkeypatch.setattr(window.file_workspace, 'open_url', opened.append)
     browser = ChatTextBrowser(window)
@@ -320,7 +320,7 @@ def test_closing_a_new_tab_uses_its_own_identity(window):
 @pytest.mark.parametrize('width', [1000, 1560, 1920])
 def test_conversation_and_workbench_dividers_align_at_midpoint(window, qapp, width):
     from PySide6.QtCore import QPoint
-    from codepulse.desktop_shell import WORKSPACE_HEADER_HEIGHT
+    from codepulse.desktop.shell.desktop_shell import WORKSPACE_HEADER_HEIGHT
     window.resize(width, 900)
     workspace = window.file_workspace
     workspace.set_open(True)

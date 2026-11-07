@@ -139,7 +139,7 @@ def test_closing_settings_flushes_pending_text_without_waiting(qapp, window):
 
 
 def test_failed_save_preserves_input_and_retries_on_save(qapp, window, monkeypatch):
-    from codepulse import desktop_glass
+    from codepulse.desktop import desktop_glass
     dialog, page = open_models_page(window)
     page._edit(0)
     editor = page._editor

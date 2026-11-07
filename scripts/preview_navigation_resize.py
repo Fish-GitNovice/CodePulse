@@ -9,7 +9,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from _desktop_qa import isolate_desktop_settings
-from codepulse import desktop_glass
+from codepulse.desktop import desktop_glass
 
 
 isolate_desktop_settings(theme='light', copy_current=False)

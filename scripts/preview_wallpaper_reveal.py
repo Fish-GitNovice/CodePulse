@@ -17,10 +17,10 @@ from PySide6.QtCore import QTimer, Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from _desktop_qa import isolate_desktop_settings  # noqa: E402
-from codepulse import desktop_glass  # noqa: E402
+from codepulse.desktop import desktop_glass  # noqa: E402
 from codepulse.config import ProviderConfig  # noqa: E402
-from codepulse.desktop_typography import load_bundled_fonts  # noqa: E402
-from codepulse.desktop_wallpaper_reveal import WallpaperReveal  # noqa: E402
+from codepulse.desktop.theme.desktop_typography import load_bundled_fonts  # noqa: E402
+from codepulse.desktop.theme.desktop_wallpaper_reveal import WallpaperReveal  # noqa: E402
 
 
 def main():
@@ -57,7 +57,7 @@ def main():
     reveal.show()
     app.processEvents()
     record(reveal)
-    from codepulse.desktop_workspace_browser import prewarm_web_engine
+    from codepulse.desktop.workspace.desktop_workspace_browser import prewarm_web_engine
     prewarm_web_engine()
     record(reveal)
     window = desktop_glass.SilverDesktopApp(project)

@@ -250,7 +250,7 @@ def test_menu_item_padding_compensates_the_trailing_bracket_bearing(window):
     """
     from PySide6.QtGui import QFontMetricsF
 
-    from codepulse.desktop_shell import MENU_ITEM_PAD
+    from codepulse.desktop.shell.desktop_shell import MENU_ITEM_PAD
 
     bar = window.window_bar
     pad_left, pad_right = bar._menu_item_padding()
@@ -313,7 +313,7 @@ def test_menu_bar_dropdowns_are_rounded_cards(window):
     """
     from PySide6.QtGui import QImage
 
-    from codepulse.desktop_menu import MENU_SHADOW_RING, RoundedMenu
+    from codepulse.desktop.theme.desktop_menu import MENU_SHADOW_RING, RoundedMenu
 
     bar = window.window_bar
     for menu in (bar.file_menu, bar.edit_menu, bar.view_menu, bar.help_menu):

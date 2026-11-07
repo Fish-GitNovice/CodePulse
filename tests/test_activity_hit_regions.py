@@ -5,15 +5,15 @@ from PySide6.QtGui import QHelpEvent, QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QToolTip
 
-from codepulse import desktop_theme as theme
-from codepulse.desktop_chat import ActivityDisclosure, RowTitle, ToolRecord
-from codepulse.desktop_tooltip import anchor_rect
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.chat.desktop_chat import ActivityDisclosure, RowTitle, ToolRecord
+from codepulse.desktop.theme.desktop_tooltip import anchor_rect
 from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.tool import Result
 
 
 def test_completed_activity_disclosure_stays_in_sync_after_finish(qapp):
-    from codepulse.desktop_chat import ActivityPanel
+    from codepulse.desktop.chat.desktop_chat import ActivityPanel
     panel = ActivityPanel()
     panel._render_tool_event(ToolEvent('read', 'read', {'path': 'note.txt'}, ToolPhase.END, Result('contents')))
     panel.activities_toggle.setChecked(True)
@@ -110,8 +110,8 @@ def test_real_tool_rows_retain_noninteractive_trailing_space(qapp, name, argumen
 
 @pytest.mark.parametrize('kind', ['tool', 'edit', 'read', 'thought', 'summary'])
 def test_disclosure_arrows_follow_hover_and_open_state(qapp, monkeypatch, kind):
-    from codepulse import desktop_ui as ui
-    from codepulse.desktop_chat import ProcessSummary
+    from codepulse.desktop.theme import desktop_ui as ui
+    from codepulse.desktop.chat.desktop_chat import ProcessSummary
 
     record = None
     if kind in {'tool', 'edit', 'read'}:
@@ -231,7 +231,7 @@ def test_edit_counts_follow_filename_instead_of_window_edge(qapp, width):
 def test_edited_filename_opens_in_workspace_and_arrow_follows_counts(qapp, tmp_path, monkeypatch):
     from types import SimpleNamespace
     from PySide6.QtWidgets import QWidget
-    from codepulse import desktop_ui as ui
+    from codepulse.desktop.theme import desktop_ui as ui
 
     path = tmp_path / 'src' / 'example.py'
     path.parent.mkdir()

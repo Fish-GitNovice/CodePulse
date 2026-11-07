@@ -7,11 +7,12 @@ import pytest
 from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QApplication, QDialog, QPlainTextEdit, QWidget
 
-from codepulse import desktop_glass, desktop_project_editor
-from codepulse.desktop_project_editor import (
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.shell import desktop_project_editor
+from codepulse.desktop.shell.desktop_project_editor import (
     ProjectEditorDialog, apply_folder_changes, source_folders,
 )
-from codepulse.desktop_typography import ui_px
+from codepulse.desktop.theme.desktop_typography import ui_px
 from codepulse.glass.form import FormDialog, FormField
 
 

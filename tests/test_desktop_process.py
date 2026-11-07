@@ -11,9 +11,11 @@ from PySide6.QtCore import QEvent, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel
 
-from codepulse import desktop_chat, desktop_diff, desktop_glass
+from codepulse.desktop.chat import desktop_chat
+from codepulse.desktop.workspace import desktop_diff
+from codepulse.desktop import desktop_glass
 from codepulse.agent import Event, ToolPhase, ToolEvent
-from codepulse.desktop_events import AssistantMessage, CommandOutput, Failure, Finished, ModelEvent, TaskNotice
+from codepulse.desktop.desktop_events import AssistantMessage, CommandOutput, Failure, Finished, ModelEvent, TaskNotice
 from codepulse.tool import Result
 
 

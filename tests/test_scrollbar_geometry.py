@@ -8,8 +8,8 @@ from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QAbstractSlider, QStyle, QStyleOptionSlider, QWidget
 
-from codepulse import desktop_theme as theme
-from codepulse.desktop_scrollbars import RevealScrollBar, reveal_scrollbar_style
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_scrollbars import RevealScrollBar, reveal_scrollbar_style
 from test_message_content_layout import qapp, window, settle  # noqa: F401
 
 

@@ -28,7 +28,7 @@ from PySide6.QtGui import QColor, QFont, QImage, QPainter  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from codepulse.desktop_boot_sequence import BootCopy, BootSequence  # noqa: E402
+from codepulse.desktop.shell.desktop_boot_sequence import BootCopy, BootSequence  # noqa: E402
 
 OUT = ROOT / ".codepulse" / "ui-preview" / "boot"
 WIDTH, HEIGHT = 1440, 900

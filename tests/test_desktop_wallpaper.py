@@ -4,8 +4,8 @@ from PySide6.QtCore import QPoint, QPointF, QSettings, QSize, Qt
 from PySide6.QtGui import QColor, QPixmap, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
-from codepulse.desktop_wallpaper import WallpaperCanvas, background_rect, compose_background
-from codepulse.desktop_background_state import BACKGROUND_IMAGE_COMMIT_KEY, read_background_state
+from codepulse.desktop.theme.desktop_wallpaper import WallpaperCanvas, background_rect, compose_background
+from codepulse.desktop.theme.desktop_background_state import BACKGROUND_IMAGE_COMMIT_KEY, read_background_state
 
 
 @pytest.fixture(scope="module")
@@ -69,7 +69,8 @@ def test_choosing_a_picture_applies_at_once_and_cancel_keeps_framing(qapp, monke
     调整裁切。所以"取消后壁纸还是原来那张"这条老契约不成立——它守的是"取消 = 整页
     回滚"，而那一步已经不存在了。现在守的是：图立刻换掉，但取消不能顺手改掉裁切参数。
     """
-    from codepulse import desktop_glass, desktop_panels
+    from codepulse.desktop import desktop_glass
+    from codepulse.desktop.shell import desktop_panels
     from PySide6.QtWidgets import QPushButton
     from types import SimpleNamespace
 
@@ -96,7 +97,7 @@ def test_choosing_a_picture_applies_at_once_and_cancel_keeps_framing(qapp, monke
 
 
 def test_committed_wallpaper_survives_legacy_overwrite_and_restart(qapp, monkeypatch, tmp_path):
-    from codepulse import desktop_glass
+    from codepulse.desktop import desktop_glass
     from types import SimpleNamespace
 
     monkeypatch.setattr(desktop_glass, "load", lambda _: SimpleNamespace(

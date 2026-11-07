@@ -10,8 +10,8 @@ from PySide6.QtWidgets import QApplication, QPushButton
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / 'scripts'))
 from _desktop_qa import isolate_desktop_settings
-from codepulse import desktop_glass
-from codepulse.desktop_typography import load_bundled_fonts, text_font
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.theme.desktop_typography import load_bundled_fonts, text_font
 
 theme = sys.argv[1] if len(sys.argv) > 1 else 'dark'
 sandbox = isolate_desktop_settings(theme=theme, copy_current=False)
@@ -130,7 +130,7 @@ QTest.qWait(40)
 shot(panel, '4-custom')
 
 # 5) 「选择要添加的模型」多选弹窗
-from codepulse.desktop_model_catalog_picker import ModelPickerDialog
+from codepulse.desktop.settings.desktop_model_catalog_picker import ModelPickerDialog
 picker = ModelPickerDialog(
     window._settings_dialog,
     candidates=['deepseek.v3-v1:0', 'deepseek.v3.2', 'anthropic.claude-opus-4-5-v1:0',

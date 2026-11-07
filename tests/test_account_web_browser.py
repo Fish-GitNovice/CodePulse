@@ -91,7 +91,7 @@ def test_success_card_long_identity_and_return_link(chromium):
 
 def test_browser_account_dropdown_reauthenticates_and_hands_off_to_the_app(tmp_path, chromium):
     from codepulse.account.server import write_client_config
-    from codepulse.desktop_protocol import connect_browser_account
+    from codepulse.desktop.shell.desktop_protocol import connect_browser_account
 
     with AuthServer(users_path=tmp_path / "users.sqlite3") as server:
         first = server.directory.create("first@example.com", PASSWORD, username="first_user")

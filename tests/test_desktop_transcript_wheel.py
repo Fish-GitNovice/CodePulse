@@ -6,7 +6,7 @@ from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QPlainTextEdit, QTextBrowser
 
-from codepulse.desktop_chat import ChatTranscript
+from codepulse.desktop.chat.desktop_chat import ChatTranscript
 
 
 @pytest.fixture(scope='module')
@@ -99,7 +99,7 @@ def test_nested_tool_output_or_input_keeps_its_own_scroll(transcript, qapp, edit
 
 @pytest.mark.parametrize('width', [1280, 2000])
 def test_real_window_side_margins_scroll_without_moving_composer(qapp, monkeypatch, tmp_path, width):
-    from codepulse import desktop_glass
+    from codepulse.desktop import desktop_glass
     providers = [SimpleNamespace(name='local', model='offline')]
     monkeypatch.setattr(desktop_glass, 'load', lambda _: SimpleNamespace(providers=providers))
     window = desktop_glass.SilverDesktopApp(tmp_path)
@@ -214,7 +214,7 @@ def test_wheel_notches_accumulate_and_touchpad_stops_wheel_easing(transcript):
 
 def test_accepted_child_wheel_notifies_wallpaper_activity(qapp, monkeypatch, tmp_path):
     from unittest.mock import Mock
-    from codepulse import desktop_glass
+    from codepulse.desktop import desktop_glass
     providers = [SimpleNamespace(name='local', model='offline')]
     monkeypatch.setattr(desktop_glass, 'load', lambda _: SimpleNamespace(providers=providers))
     window = desktop_glass.SilverDesktopApp(tmp_path)

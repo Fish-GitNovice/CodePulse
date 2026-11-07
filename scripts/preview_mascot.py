@@ -22,8 +22,8 @@ from PySide6.QtWidgets import QApplication
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from codepulse import desktop_theme as theme
-from codepulse.desktop_mascot import ENTER_MS, MOTIONS, MascotView
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.shell.desktop_mascot import ENTER_MS, MOTIONS, MascotView
 
 OUT = Path(".codepulse/ui-preview/mascot").resolve()
 PAD = 18

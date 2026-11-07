@@ -14,7 +14,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
-from codepulse.desktop_splash import SplashScreen
+from codepulse.desktop.shell.desktop_splash import SplashScreen
 
 
 @pytest.fixture(scope="module")
@@ -52,7 +52,7 @@ def test_bump_only_moves_forward(app):
 
 
 def test_finish_shows_window_and_closes_splash(app):
-    from codepulse.desktop_glass import SilverDesktopApp
+    from codepulse.desktop.desktop_glass import SilverDesktopApp
 
     splash = SplashScreen()
     splash.show()
@@ -96,7 +96,8 @@ def test_main_creates_splash_after_single_instance_guard():
     """
     import inspect
 
-    from codepulse import desktop_glass, desktop_launch
+    from codepulse.desktop import desktop_glass
+    from codepulse.desktop.shell import desktop_launch
 
     launch_source = inspect.getsource(desktop_launch.main)
     guard = launch_source.find("instance.acquire()")
@@ -129,9 +130,9 @@ def test_main_applies_saved_theme_before_splash():
 
     from PySide6.QtCore import QSettings
 
-    from codepulse import desktop_theme as theme
-    from codepulse.desktop_panels import committed_theme
-    from codepulse.desktop_splash import SplashScreen
+    from codepulse.desktop.theme import desktop_theme as theme
+    from codepulse.desktop.shell.desktop_panels import committed_theme
+    from codepulse.desktop.shell.desktop_splash import SplashScreen
 
     # 复刻 main() 的前置：读已提交主题 → 应用到全局
     settings = QSettings(
@@ -180,7 +181,7 @@ def test_brand_assets_exist_and_are_valid_svg():
     from PySide6.QtCore import QByteArray
     from PySide6.QtSvg import QSvgRenderer
 
-    from codepulse.desktop_splash import ASSETS
+    from codepulse.desktop.shell.desktop_splash import ASSETS
 
     path = ASSETS / "brand-mark.svg"
     assert path.exists(), "缺少品牌资源 brand-mark.svg"
@@ -260,7 +261,7 @@ def test_vector_assets_stay_sharp_at_large_size(app):
 
 def test_both_theme_variants_use_different_card_colours(app):
     """浅色/深色两档的卡片底色必须不同——否则深色用户会被大白卡刺到。"""
-    from codepulse import desktop_theme as theme
+    from codepulse.desktop.theme import desktop_theme as theme
 
     def card_colour(mode):
         theme.set_theme(mode)

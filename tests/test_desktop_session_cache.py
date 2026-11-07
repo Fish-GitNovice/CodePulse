@@ -9,7 +9,9 @@ from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtWidgets import QApplication
 from PySide6.QtTest import QTest
 
-from codepulse import desktop_conversations, desktop_glass, desktop_theme as theme
+from codepulse.desktop.chat import desktop_conversations
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.theme import desktop_theme as theme
 from codepulse import sessions as session_store
 from codepulse.conversation import Conversation
 from codepulse.sessions import save_session
@@ -121,7 +123,7 @@ def test_warm_switch_does_no_archive_read_probe_or_widget_replay(window, monkeyp
 
 def test_cached_page_preserves_reader_position_draft_and_attachments(window):
     from PySide6.QtGui import QColor, QImage
-    from codepulse.desktop_attachments import encode_image
+    from codepulse.desktop.chat.desktop_attachments import encode_image
     open_chat(window, "alpha")
     page = window.transcript
     bar = page.verticalScrollBar()
@@ -573,9 +575,9 @@ def test_activity_style_matches_live_across_chats_reload_and_theme(window, qapp,
     """Archived, lazy, and cached rows must use the live disclosure renderer."""
     from PySide6.QtCore import QPoint, QPointF
     from PySide6.QtGui import QEnterEvent
-    from codepulse import desktop_ui as ui
+    from codepulse.desktop.theme import desktop_ui as ui
     from codepulse.agent import ToolPhase, ToolEvent
-    from codepulse.desktop_chat import ChatMessage
+    from codepulse.desktop.chat.desktop_chat import ChatMessage
     from codepulse.llm import ToolUseBlock
     from codepulse.tool import Result
 
@@ -689,7 +691,7 @@ def test_cold_open_leaves_process_unmounted_through_theme_changes_and_cache_swit
 
 @pytest.mark.parametrize('mode', [theme.LIGHT, theme.DARK])
 def test_opening_historical_process_materializes_exact_order_and_preserves_answer(window, mode):
-    from codepulse.desktop_chat import ActivityThought, ToolRecord
+    from codepulse.desktop.chat.desktop_chat import ActivityThought, ToolRecord
     _save_process_history(window)
     open_chat(window, 'cold-process')
     row = window.transcript.messages[-1]
@@ -829,7 +831,7 @@ def test_first_history_expansion_keeps_details_during_reentrant_layout_queries(w
 
 
 def test_copying_and_expanding_long_answer_keeps_deferred_process_available(window):
-    from codepulse.desktop_chat import ChatMessage
+    from codepulse.desktop.chat.desktop_chat import ChatMessage
     _save_process_history(window, answer='完整答复。' * 3500)
     open_chat(window, 'cold-process')
     row = window.transcript.messages[-1]
@@ -905,7 +907,7 @@ def test_first_sidebar_open_after_relaunch_paints_a_complete_stable_page(window,
         assert all(frame_page is page and rows == expected_rows and scroll == maximum and maximum > 0
                    and start == expected_start for frame_page, rows, scroll, maximum, start in frames)
         if with_tools:
-            from codepulse.desktop_chat import message_clock
+            from codepulse.desktop.chat.desktop_chat import message_clock
             row = page.messages[-1]
             assert row.clock == message_clock(conversation.history[21].created_at, historical=True)
             assert row.activity.elapsed == 85
@@ -924,7 +926,7 @@ def test_first_sidebar_open_after_relaunch_paints_a_complete_stable_page(window,
 def test_cold_open_fills_viewport_before_publishing_a_tool_heavy_tail(window, qapp, monkeypatch, opening):
     """48 archive records can collapse into one short, incomplete assistant row."""
     from PySide6.QtCore import QObject
-    from codepulse.desktop_chat import message_clock
+    from codepulse.desktop.chat.desktop_chat import message_clock
     from codepulse.llm import ToolUseBlock
 
     window.close()

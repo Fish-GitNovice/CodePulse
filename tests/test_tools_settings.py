@@ -6,12 +6,12 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel, QLineEdit, QListWidget, QPushButton
 
-from codepulse import desktop_theme as theme
+from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.config import project_config_path
-from codepulse.desktop_preferences_ui import category_row
-from codepulse.desktop_settings_widgets import SettingRow
-from codepulse.desktop_tools import BUILTIN_TOOLS
-from codepulse.desktop_tools_settings import CAPABILITIES
+from codepulse.desktop.settings.desktop_preferences_ui import category_row
+from codepulse.desktop.settings.desktop_settings_widgets import SettingRow
+from codepulse.desktop.desktop_tools import BUILTIN_TOOLS
+from codepulse.desktop.settings.desktop_tools_settings import CAPABILITIES
 from codepulse.preferences import preferences_from_mapping
 from test_desktop_model_settings import qapp, window  # noqa: F401
 

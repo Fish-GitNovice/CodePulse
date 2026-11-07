@@ -22,7 +22,7 @@ def app():
 
 @pytest.fixture
 def dialog(app):
-    from codepulse.desktop_shortcuts import ShortcutsDialog
+    from codepulse.desktop.shell.desktop_shortcuts import ShortcutsDialog
 
     window = ShortcutsDialog()
     # 窗口比内容矮，才需要滚动。

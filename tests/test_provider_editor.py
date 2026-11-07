@@ -9,7 +9,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QCheckBox, QPushButton, QWidget
 
-from codepulse import desktop_provider_editor as editor_module
+from codepulse.desktop.settings import desktop_provider_editor as editor_module
 from codepulse.config import ConfigError, load, project_config_path, save_providers
 from codepulse.llm.catalog import list_provider_models
 from codepulse.llm.validator import resolve_context_window
@@ -356,7 +356,7 @@ def test_preset_pointed_at_a_proxy_still_allows_manual_model_ids(qapp, tmp_path)
 
 def _silence_picker(monkeypatch, chosen=()):
     """勾选器是模态 exec()：离屏用例里没人点，必须换成直接返回。"""
-    from codepulse.desktop_model_catalog_picker import ModelPickerDialog
+    from codepulse.desktop.settings.desktop_model_catalog_picker import ModelPickerDialog
 
     seen = []
 
@@ -537,7 +537,7 @@ def test_fetch_is_async_and_ignores_results_for_changed_connection(qapp, tmp_pat
 
 
 def test_probe_uses_saved_headers_and_masks_secrets_in_feedback(qapp, tmp_path, monkeypatch):
-    from codepulse import desktop_models
+    from codepulse.desktop.settings import desktop_models
     seen = []
     def probe(config):
         seen.append(config)
@@ -565,7 +565,7 @@ def test_probe_uses_saved_headers_and_masks_secrets_in_feedback(qapp, tmp_path, 
 def test_inline_form_does_not_clip_controls(qapp, window, mode):
     """内联面板按设置页的列宽排版时，控件不许越出表单。"""
     from PySide6.QtWidgets import QScrollArea
-    from codepulse import desktop_theme as theme
+    from codepulse.desktop.theme import desktop_theme as theme
     from test_desktop_model_settings import open_models_page
 
     theme.set_theme(mode)
@@ -624,7 +624,7 @@ def test_rejected_model_never_reaches_the_composer_picker(qapp, window):
 
 
 def test_actual_disk_failure_keeps_runtime_and_form_intact(qapp, window, monkeypatch):
-    from codepulse import desktop_glass
+    from codepulse.desktop import desktop_glass
     path = project_config_path(window.project)
     before = path.read_bytes()
     def fail(*args, **kwargs):
@@ -649,7 +649,7 @@ def test_actual_disk_failure_keeps_runtime_and_form_intact(qapp, window, monkeyp
 def test_model_rows_offer_their_own_test_action(qapp, tmp_path, monkeypatch):
     """每个模型保留独立测试入口，不再显示底部的重复按钮。"""
     from PySide6.QtWidgets import QPushButton
-    from codepulse import desktop_models
+    from codepulse.desktop.settings import desktop_models
 
     seen = []
 

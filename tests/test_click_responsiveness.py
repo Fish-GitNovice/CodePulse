@@ -8,9 +8,9 @@ from PySide6.QtGui import QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
-from codepulse import desktop_theme as theme
-from codepulse.desktop_model_picker import ModelReasoningSelector
-from codepulse.desktop_workspace_terminal import PtyWorker
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.chat.desktop_model_picker import ModelReasoningSelector
+from codepulse.desktop.workspace.desktop_workspace_terminal import PtyWorker
 from test_desktop_workspace import qapp, window, wait_until  # noqa: F401
 
 

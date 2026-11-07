@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import secrets
 import os
@@ -91,15 +92,29 @@ class FileHistory:
     def _make_snapshot(self, messages, user_text):
         # A new user turn starts from the current disk contents. ``tracked``
         # still contains pre-edit bytes from the preceding turn.
-        backups = {name: self._backup(self._path(name)) for name in self.tracked}
+        # 单个文件读不动（>16 MiB 或被占用）只跳过它自己：整轮一起失败会让
+        # 这一个文件把之后所有检查点都拖死，而撤销网就此静默消失。
+        backups: dict[str, str | None] = {}
+        skipped: list[str] = []
+        for name in self.tracked:
+            try:
+                backups[name] = self._backup(self._path(name))
+            except (OSError, ValueError):
+                logging.getLogger(__name__).warning("检查点跳过文件 %s", name, exc_info=True)
+                skipped.append(name)
         label = " ".join(user_text.split())
         reference = self.store.save(_message_to_dict(m) for m in messages)
         self.snapshots.append(Snapshot(label[:60] + ("…" if len(label) > 60 else ""), backups=backups,
                                        message_ref=reference, store=self.store))
         dropped = len(self.snapshots) > MAX_SNAPSHOTS
         self.snapshots = self.snapshots[-MAX_SNAPSHOTS:]
+        # 跳过的文件同时摘出 tracked：下一轮不再在同一处反复失败；之后一旦
+        # 被编辑，_track_edit 会带着新的备份把它重新纳入跟踪。
         self.tracked = dict(backups)
         self.save()
+        if skipped:
+            logging.getLogger(__name__).warning(
+                "检查点本轮未覆盖 %d 个文件：%s", len(skipped), ", ".join(skipped))
         if dropped:
             self.store.collect(s.message_ref for s in self.snapshots)
 

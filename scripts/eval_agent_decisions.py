@@ -21,7 +21,7 @@ from codepulse.agent import Agent, ToolPhase
 from codepulse.capability import CAPABILITY_DIRECTIVES, apply_output_budget
 from codepulse.config import load_effective
 from codepulse.conversation import Conversation
-from codepulse.desktop_runtime import DesktopProvider
+from codepulse.desktop.shell.desktop_runtime import DesktopProvider
 from codepulse.entities import city_name
 from codepulse.llm import new_provider
 from codepulse.permission import PermissionEngine

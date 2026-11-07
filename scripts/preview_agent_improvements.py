@@ -5,10 +5,10 @@ import time
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
-from codepulse import desktop_theme as theme
+from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.agent import ToolEvent, ToolPhase
 from codepulse.agent.plan import PlanDoc
-from codepulse.desktop_chat import ChatMessage
+from codepulse.desktop.chat.desktop_chat import ChatMessage
 from codepulse.preferences import Preferences
 
 

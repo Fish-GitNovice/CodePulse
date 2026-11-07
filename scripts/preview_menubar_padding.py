@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 from PIL import Image
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_glass  # noqa: E402
+from codepulse.desktop import desktop_glass  # noqa: E402
 from _desktop_qa import isolate_desktop_settings  # noqa: E402
 
 OUT = Path(".codepulse/ui-preview/menubar").resolve()

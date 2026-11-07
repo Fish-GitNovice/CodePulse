@@ -319,7 +319,7 @@ def test_compaction_keeps_duplicate_evidence_after_its_original_is_summarized(tm
 
 @pytest.mark.parametrize('timeout,retries', [(42., None), (None, 5), (42., 5), (42., 0)])
 def test_desktop_preserves_explicit_transport_settings(timeout, retries):
-    from codepulse.desktop_runtime import DesktopProvider
+    from codepulse.desktop.shell.desktop_runtime import DesktopProvider
     cfg = ProviderConfig('test', 'openai', 'test-key', 'test-model', timeout=timeout, max_retries=retries)
     provider = new_provider(cfg)
     original_transport = provider._client._client

@@ -9,8 +9,8 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QApplication, QWidget
 
-from codepulse import desktop_theme as theme
-from codepulse.desktop_workspace import (WORKSPACE_CORNER_RADIUS, WORKSPACE_RESIZE_GRIP,
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.workspace.desktop_workspace import (WORKSPACE_CORNER_RADIUS, WORKSPACE_RESIZE_GRIP,
                                          WorkspaceEdge, workspace_outline_path)
 
 

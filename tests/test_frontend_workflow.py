@@ -88,7 +88,7 @@ def test_fresh_desktop_worker_exposes_reviewer_with_migrated_profile(tmp_path, m
     monkeypatch.setenv('CODEPULSE_TOOL_LOADING', tool_loading)
     import queue
     from types import SimpleNamespace
-    from codepulse import desktop_loop
+    from codepulse.desktop.shell import desktop_loop
     from codepulse.preferences import Preferences, preferences_from_mapping
 
     class TextWriter(Writer):

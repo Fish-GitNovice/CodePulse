@@ -6,8 +6,8 @@ from types import SimpleNamespace
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QFontInfo
 from PySide6.QtWidgets import QApplication, QWidget
-from codepulse import desktop_glass
-from codepulse.desktop_typography import text_font
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.theme.desktop_typography import text_font
 from _desktop_qa import isolate_desktop_settings
 
 isolate_desktop_settings()

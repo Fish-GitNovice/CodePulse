@@ -30,6 +30,7 @@ import time
 import uuid
 import re
 import shutil
+import tempfile
 import threading
 from collections import deque
 from dataclasses import dataclass, replace
@@ -203,9 +204,15 @@ def _read_title_override(path: Path) -> str | None:
 
 
 def _write_json_atomic(path: Path, payload: dict) -> None:
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(temp, path)
+    # 同目录随机临时名：桌面重命名与后台保存可能并发写同一份 metadata，
+    # 固定的 `.tmp` 名会让两方互相踩踏（os.replace 撞共享冲突或内容交错）。
+    fd, temp_name = tempfile.mkstemp(prefix=f"{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False, indent=1))
+        os.replace(Path(temp_name), path)
+    finally:
+        Path(temp_name).unlink(missing_ok=True)
 
 
 class Writer:
@@ -236,6 +243,24 @@ class Writer:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._file = self.path.open("ab")
+        try:
+            self._init_after_open(model, provider)
+        except BaseException:
+            # open 之后的初始化还会做磁盘/缓存 IO：失败时句柄必须还回去，
+            # 否则 Windows 上这个 conversation.jsonl 会一直被锁着删不掉。
+            self.close()
+            raise
+        if legacy is not None:
+            metadata, conversation = legacy
+            try:
+                self._write({"type": "snapshot", "messages": [_message_to_dict(m) for m in conversation.messages()],
+                             "title": metadata.title, "model": metadata.model, "provider": metadata.provider},
+                            timestamp=max(time.time(), metadata.updated_at + .000001))
+            except BaseException:
+                self.close()
+                raise
+
+    def _init_after_open(self, model: str, provider: str) -> None:
         self.model, self.provider = model, provider
         stored = _load_jsonl(self.path, self.session_id, cache_write=False)[0] if self.path.stat().st_size else None
         self._timestamp_floor = stored.updated_at if stored is not None else 0.0
@@ -250,15 +275,6 @@ class Writer:
                     self._file.write(b"\n")
                     self._file.flush()
                     os.fsync(self._file.fileno())
-        if legacy is not None:
-            metadata, conversation = legacy
-            try:
-                self._write({"type": "snapshot", "messages": [_message_to_dict(m) for m in conversation.messages()],
-                             "title": metadata.title, "model": metadata.model, "provider": metadata.provider},
-                            timestamp=max(time.time(), metadata.updated_at + .000001))
-            except BaseException:
-                self.close()
-                raise
 
     def _write(self, record: dict, *, timestamp: float | None = None) -> None:
         with self._lock:
@@ -981,18 +997,19 @@ def _probe_tail(path: Path, records: int, window: int) -> deque[Message]:
             continue
         if not isinstance(record, dict) or record.get("type") == "metadata":
             continue
-        if record.get("type") in {"compact", "compact_boundary", "snapshot"}:
-            tail.clear()
-            replacement = record.get("messages")
-            if isinstance(replacement, list):
-                for item in replacement:
-                    message = _valid_message(item)
-                    if message is not None:
-                        tail.append(message)
+        # 与 _ArchiveReplay.feed 同一口径：坏行跳过，不让探针比整档加载更脆。
+        # （_valid_message 对非法/空消息是 raise，不是返回 None。）
+        try:
+            if record.get("type") in {"compact", "compact_boundary", "snapshot"}:
+                tail.clear()
+                replacement = record.get("messages")
+                if isinstance(replacement, list):
+                    for item in replacement:
+                        tail.append(_valid_message(item))
+                continue
+            tail.append(_valid_message(record))
+        except (ValueError, TypeError, KeyError, AttributeError):
             continue
-        message = _valid_message(record)
-        if message is not None:
-            tail.append(message)
     return tail
 
 

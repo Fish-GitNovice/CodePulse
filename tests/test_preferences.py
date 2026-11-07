@@ -19,7 +19,7 @@ def test_git_tools_migrate_old_defaults_and_preserve_opt_out(tmp_path):
 
 def test_desktop_git_tools_migration_persists_marker(tmp_path):
     from PySide6.QtCore import QSettings
-    from codepulse import desktop_panels
+    from codepulse.desktop.shell import desktop_panels
     from codepulse.git_specs import GIT_TOOL_NAMES
     settings = QSettings(str(tmp_path / 'git.ini'), QSettings.Format.IniFormat)
     old = [name for name in Preferences.enabled_tools if name not in GIT_TOOL_NAMES]
@@ -47,7 +47,7 @@ def test_terminal_tool_upgrades_default_once_and_keeps_custom_lists(tmp_path):
 
 def test_desktop_terminal_tool_migration_preserves_subsequent_opt_out(tmp_path):
     from PySide6.QtCore import QSettings
-    from codepulse import desktop_panels
+    from codepulse.desktop.shell import desktop_panels
     settings = QSettings(str(tmp_path / 'terminal.ini'), QSettings.Format.IniFormat)
     old = [name for name in Preferences.enabled_tools if name != 'terminal_screenshot']
     key = desktop_panels._preference_key
@@ -130,7 +130,7 @@ def test_document_tools_upgrade_old_default_once_and_keep_custom_optouts(tmp_pat
 
 def test_desktop_document_tools_migration_persists_and_respects_later_optout(tmp_path):
     from PySide6.QtCore import QSettings
-    from codepulse import desktop_panels
+    from codepulse.desktop.shell import desktop_panels
     settings = QSettings(str(tmp_path / 'app.ini'), QSettings.Format.IniFormat)
     added = {'read_document_image', 'validate_file'}
     old = [name for name in Preferences.enabled_tools if name not in added]
@@ -146,7 +146,7 @@ def test_desktop_document_tools_migration_persists_and_respects_later_optout(tmp
 
 def test_desktop_ui_review_migrates_existing_profile_and_preserves_later_optout(tmp_path):
     from PySide6.QtCore import QSettings
-    from codepulse import desktop_panels
+    from codepulse.desktop.shell import desktop_panels
     settings = QSettings(str(tmp_path / 'ui-review.ini'), QSettings.Format.IniFormat)
     old = [name for name in Preferences.enabled_tools if name != 'review_ui']
     key = desktop_panels._preference_key

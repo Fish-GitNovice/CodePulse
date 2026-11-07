@@ -10,7 +10,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QWidget
 
 from _desktop_qa import isolate_desktop_settings
-from codepulse import desktop_glass, desktop_theme as theme
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.theme import desktop_theme as theme
 
 
 def main():
@@ -83,7 +84,7 @@ def main():
             widget.update()
             stats['update'] += (perf_counter() - started) * 1000
             stats['update_calls'] += 1
-        from codepulse.desktop_settings_style import ROOT_PROPERTY, refresh_surface
+        from codepulse.desktop.settings.desktop_settings_style import ROOT_PROPERTY, refresh_surface
         for widget in widgets:
             if widget.property(ROOT_PROPERTY):
                 refresh_surface(widget)

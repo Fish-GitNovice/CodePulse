@@ -4,7 +4,7 @@ import time
 
 from PySide6.QtTest import QTest
 
-from codepulse import desktop_loop
+from codepulse.desktop.shell import desktop_loop
 from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete, ToolCallStart
 from test_desktop_redesign import app, window  # noqa: F401
 
@@ -71,7 +71,7 @@ def test_model_progress_precedes_tools_and_final_answer_stays_independent(window
 
 
 def test_long_restored_final_preview_does_not_include_progress(window):
-    from codepulse.desktop_conversations import ASSISTANT_PREVIEW_CHARS
+    from codepulse.desktop.chat.desktop_conversations import ASSISTANT_PREVIEW_CHARS
     from codepulse.llm import ToolUseBlock
     introduction = '我会先检查文件，再说明检查结果。'
     final = '这是最终答复。\n' * (ASSISTANT_PREVIEW_CHARS // 8 + 100)

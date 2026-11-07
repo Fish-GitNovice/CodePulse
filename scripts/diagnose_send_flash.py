@@ -129,7 +129,7 @@ def main() -> int:
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QWidget
 
-    import codepulse.desktop_glass as glass
+    import codepulse.desktop.desktop_glass as glass
 
     app = QApplication.instance() or QApplication([])
     app.setStyle("Fusion")

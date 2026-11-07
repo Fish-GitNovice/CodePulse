@@ -10,8 +10,10 @@ import yaml
 from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtTest import QTest
 
-from codepulse import desktop_glass, desktop_panels, desktop_theme as theme
-from codepulse.desktop_settings_widgets import SettingsSwitch
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.shell import desktop_panels
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch
 from test_desktop_redesign import app, window
 
 
@@ -103,7 +105,7 @@ def test_permission_hint_stays_three_lines_with_a_full_tail(window, app):
     五行带短尾的旧文案用户已经打回过一次；改文案后这条会拦住超行和短尾。
     """
     from PySide6.QtGui import QTextLayout
-    from codepulse.desktop_permissions import PERMISSION_HINTS
+    from codepulse.desktop.chat.desktop_permissions import PERMISSION_HINTS
     selector = window.permission_menu
     selector.showPopup()
     app.processEvents()
@@ -149,7 +151,7 @@ def test_desktop_weather_turn_never_opens_an_operation_approval(app, tmp_path, m
     import time
     from PySide6.QtCore import QEvent
     from PySide6.QtWidgets import QApplication
-    from codepulse import desktop_loop
+    from codepulse.desktop.shell import desktop_loop
     from codepulse.config import ProviderConfig
     from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
     from codepulse.memory.manager import MemoryManager
@@ -157,7 +159,7 @@ def test_desktop_weather_turn_never_opens_an_operation_approval(app, tmp_path, m
     from test_permission_modes import Provider
     config = ProviderConfig('offline', 'openai', 'unused', 'offline', context_window=200_000)
     monkeypatch.setattr(desktop_glass, 'load', lambda _: SimpleNamespace(providers=[config]))
-    monkeypatch.setattr('codepulse.desktop_mcp.load_mcp_servers', lambda _: [])
+    monkeypatch.setattr('codepulse.desktop.settings.desktop_mcp.load_mcp_servers', lambda _: [])
     provider = Provider([[ToolCallComplete('weather', 'get_weather', {'province': '广西', 'city': '玉林'}),
                           StreamEnd(stop_reason='tool_calls')], [TextDelta('玉林多云'), StreamEnd()],
                          [TextDelta('{"suffix":""}'), StreamEnd()]])

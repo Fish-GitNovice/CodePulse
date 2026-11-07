@@ -7,7 +7,7 @@ from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from codepulse.desktop_approval import REVEAL_MS
+from codepulse.desktop.chat.desktop_approval import REVEAL_MS
 from test_desktop_glass import qapp, window
 
 
@@ -164,7 +164,7 @@ def test_session_switch_just_before_animation_finishes_cannot_commit_allow(windo
 
 def test_session_dropdown_authorizes_real_desktop_turns_only_in_current_chat(window, monkeypatch):
     import time
-    from codepulse import desktop_loop
+    from codepulse.desktop.shell import desktop_loop
     from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
     from codepulse.permission import PermissionEngine
     contents = iter(['first', 'second'])

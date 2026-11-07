@@ -7,7 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from codepulse import desktop_events as events, stream_widgets
+from codepulse import stream_widgets
+from codepulse.desktop import desktop_events as events
 from codepulse.agent import ERROR_NOTICE, Event, RetryStatus
 from codepulse.conversation import Conversation
 from codepulse.stream_widgets import PhaseBar, TurnFailureCard

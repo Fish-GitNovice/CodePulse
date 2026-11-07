@@ -10,8 +10,8 @@ import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
-from codepulse import desktop_mascot as mascot
-from codepulse import desktop_theme as theme
+from codepulse.desktop.shell import desktop_mascot as mascot
+from codepulse.desktop.theme import desktop_theme as theme
 
 
 @pytest.fixture(scope="module")

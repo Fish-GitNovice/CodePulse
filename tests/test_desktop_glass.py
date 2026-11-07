@@ -13,16 +13,17 @@ from PySide6.QtGui import (QColor, QContextMenuEvent, QEnterEvent, QFontMetricsF
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit, QVBoxLayout
 
-from codepulse import desktop_glass, desktop_loop
-from codepulse import desktop_typography as typography
-from codepulse.desktop_chat import ChatLineEdit, TextContextPopup, show_text_context_popup
-from codepulse.desktop_glass import CAPABILITY_PULSE_MS
-from codepulse.desktop_popup import REPLAY_GUARD_MS
-from codepulse.desktop_navigation_animation import HeightDisclosure
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.shell import desktop_loop
+from codepulse.desktop.theme import desktop_typography as typography
+from codepulse.desktop.chat.desktop_chat import ChatLineEdit, TextContextPopup, show_text_context_popup
+from codepulse.desktop.desktop_glass import CAPABILITY_PULSE_MS
+from codepulse.desktop.theme.desktop_popup import REPLAY_GUARD_MS
+from codepulse.desktop.shell.desktop_navigation_animation import HeightDisclosure
 from codepulse.conversation import Conversation
 from codepulse.hook import DispatchResult, Event as HookEvent
 from codepulse.sessions import load_session, save_session
-from codepulse import desktop_events
+from codepulse.desktop import desktop_events
 
 
 @pytest.fixture(scope="module")
@@ -858,7 +859,7 @@ def test_clipboard_image_and_file_drop_are_real_persisted_attachments(window, tm
 
 def test_images_are_bounded_and_busy_paste_can_supplement_the_task(window):
     from PySide6.QtGui import QImage
-    from codepulse.desktop_attachments import image_pixmap
+    from codepulse.desktop.chat.desktop_attachments import image_pixmap
     image = QImage(3000, 1500, QImage.Format.Format_RGB32)
     image.fill(QColor("#5094ba"))
     window._paste_image(image)
@@ -886,7 +887,7 @@ def test_image_attachment_remove_lives_in_hover_badge(window):
     from PySide6.QtGui import QColor, QMouseEvent, QImage
     from PySide6.QtWidgets import QPushButton
 
-    from codepulse.desktop_attachments import ImageAttachmentThumb
+    from codepulse.desktop.chat.desktop_attachments import ImageAttachmentThumb
 
     image = QImage(40, 30, QImage.Format.Format_RGB32)
     image.fill(QColor("#417bab"))
@@ -927,7 +928,7 @@ def test_image_chip_appears_with_grow_animation(window):
     """贴图时芯片是长出来的：缩略图从 35% 平滑长到 48×48，老图不重播。"""
     from PySide6.QtGui import QColor, QImage
 
-    from codepulse.desktop_attachments import THUMB_SIZE, ImageAttachmentThumb
+    from codepulse.desktop.chat.desktop_attachments import THUMB_SIZE, ImageAttachmentThumb
 
     image = QImage(40, 30, QImage.Format.Format_RGB32)
     image.fill(QColor("#417bab"))
@@ -958,7 +959,7 @@ def test_image_chip_appears_with_grow_animation(window):
 
 def test_cancel_edit_restores_draft_images_and_resend_keeps_old_context(window, monkeypatch):
     from PySide6.QtGui import QImage
-    from codepulse.desktop_attachments import encode_image
+    from codepulse.desktop.chat.desktop_attachments import encode_image
     original = QImage(80, 60, QImage.Format.Format_RGB32)
     original.fill(QColor("#708090"))
     history_image = encode_image(original, "history.png")
@@ -1017,7 +1018,7 @@ def test_appearance_controls_apply_and_persist_immediately(window):
     """
     from dataclasses import replace
     from codepulse.preferences import load_preferences
-    from codepulse.desktop_settings_widgets import FontSizeChoice
+    from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice
     user = window._start_message("user", "测试文字")
     assistant = window._start_message("assistant", "**加粗**和 `代码`")
     window._apply_settings(replace(window.preferences, glass_opacity=60,
@@ -1056,12 +1057,12 @@ def test_appearance_controls_apply_and_persist_immediately(window):
     assert streamed.body.font().pixelSize() == 18
     # 行高由字号折算（chat_line_height），不要写死具体像素——写死就等于把
     # 排版比例也钉进测试里，改比例时会被误报成功能回归。
-    from codepulse.desktop_typography import chat_line_height
+    from codepulse.desktop.theme.desktop_typography import chat_line_height
     assert streamed.body.document().begin().blockFormat().lineHeight() == chat_line_height(18)
 
 
 def test_plugins_entry_below_new_task_opens_manager(window, monkeypatch):
-    from codepulse import desktop_plugins
+    from codepulse.desktop.settings import desktop_plugins
 
     opened = []
     monkeypatch.setattr(desktop_plugins, "open_plugins", opened.append)
@@ -1077,7 +1078,7 @@ def test_plugins_entry_below_new_task_opens_manager(window, monkeypatch):
 
 @pytest.mark.parametrize('width', [940, 1600])
 def test_schedules_workspace_preserves_navigation_and_chat(window, monkeypatch, width):
-    from codepulse import desktop_automation
+    from codepulse.desktop.automation import desktop_automation
     from PySide6.QtCore import QThreadPool
 
     monkeypatch.setattr(desktop_automation, 'call', lambda *_args: {'tasks': [], 'runs': []})
@@ -1130,7 +1131,7 @@ def test_schedules_workspace_preserves_navigation_and_chat(window, monkeypatch, 
 
 
 def test_schedules_workspace_returns_to_saved_session_and_settings(window, monkeypatch):
-    from codepulse import desktop_automation
+    from codepulse.desktop.automation import desktop_automation
     from PySide6.QtCore import QThreadPool
 
     monkeypatch.setattr(desktop_automation, 'call', lambda *_args: {'tasks': [], 'runs': []})
@@ -1795,7 +1796,7 @@ def test_topbar_drops_the_dead_share_spark_more_buttons(window):
 
 
 def test_wallpaper_panels_touch_and_navigation_is_whiter(window):
-    from codepulse import desktop_theme as theme
+    from codepulse.desktop.theme import desktop_theme as theme
 
     window.apply_theme(theme.LIGHT)
     background = QPixmap(8, 8)
@@ -1907,7 +1908,7 @@ def test_reference_inline_code_wraps_and_never_paints_chips_over_fences(window):
     from dataclasses import replace
     assert window._apply_settings(replace(window.preferences, theme="dark"),
                                   changed_fields={"theme"})
-    from codepulse.desktop_chat import ChatMessage
+    from codepulse.desktop.chat.desktop_chat import ChatMessage
     row = ChatMessage("assistant", "", window)
     row.append("检查 `release-catalog.json`。\n\n```python\nvalue = 1\n```\n\n")
     row.append("`一个很长的行内代码字段名称用于验证窄窗口下的换行` 结束。\n\n```python\na = 1\nb = 2\nc = 3\nd = 4\n```\n")
@@ -1937,10 +1938,10 @@ def test_reference_inline_code_wraps_and_never_paints_chips_over_fences(window):
 
 def test_inline_code_uses_accent_emphasis_without_a_box_in_both_themes(window):
     from dataclasses import replace
-    from codepulse import desktop_theme as theme
-    from codepulse.desktop_chat import ChatMessage
+    from codepulse.desktop.theme import desktop_theme as theme
+    from codepulse.desktop.chat.desktop_chat import ChatMessage
     row = ChatMessage("assistant", "", window)
-    row.append("需要继续处理 `lab-agent` 项目吗？\n\n- `desktop_aether.py` 的定位逻辑同步更新。")
+    row.append("需要继续处理 `lab-agent` 项目吗？\n\n- `desktop/shell/desktop_aether.py` 的定位逻辑同步更新。")
     row.set_width(560)
     row.resize(560, row.sizeHint().height())
     row.show()
@@ -1964,7 +1965,7 @@ def test_inline_code_uses_accent_emphasis_without_a_box_in_both_themes(window):
             accents += color == theme.token_color("inline_code_accent")
             assert fmt.background().style() == Qt.BrushStyle.NoBrush
             assert not fmt.fontUnderline() and not fmt.isAnchor()
-        # budget = max(1, 2//4)：`desktop_aether.py` 命中路径规则拿唯一的强调名额，
+        # budget = max(1, 2//4)：`desktop/shell/desktop_aether.py` 命中路径规则拿唯一的强调名额，
         # `lab-agent` 不命中任何规则，保持正文色。
         assert accents == 1
         image = row.body.viewport().grab().toImage()
@@ -1997,7 +1998,7 @@ def test_streaming_keeps_manual_scroll_position(window):
 
 def test_markdown_text_fonts_stay_uniform_after_code_and_stream_deltas(window):
     from PySide6.QtGui import QFont
-    from codepulse.desktop_typography import FONT_STACK
+    from codepulse.desktop.theme.desktop_typography import FONT_STACK
     message = window._start_message("assistant", "")
     message.append("# 标题\n\n普通正文与 **加粗中文**，以及 `inline code`。\n\n```python\nvalue = 1\n```\n")
     message.append("\n- 列表正文\n\n代码后的普通中文。")
@@ -2720,7 +2721,7 @@ def test_text_context_menus_are_readable_and_localized(window):
     assert isinstance(menu, TextContextPopup)
     assert [row.title for row in menu.rows] == ["复制", "全选"]
     assert menu.rows[0].isEnabled()
-    from codepulse.desktop_popup import POPUP_MARGIN
+    from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
     assert menu.grab().toImage().pixelColor(menu.width() // 2, POPUP_MARGIN+4).lightness() > 180
     menu.rows[0].click()
     assert QApplication.clipboard().text() == "这是一条可以复制的回复。"
@@ -2963,7 +2964,7 @@ def test_reference_chrome_refreshes_only_its_own_window(window, monkeypatch):
     + `sync()`，不再调用进程级的 `refresh_widgets()`。这里同时锁两件事——本窗口的
     导航树被刷到，且没有任何一次 `refresh_widgets(root=None)` 的全局扫描漏出来。
     """
-    from codepulse import desktop_aether
+    from codepulse.desktop.shell import desktop_aether
 
     theme = desktop_glass.theme
     window.apply_theme(theme.LIGHT)  # 浅色档才会走刷新那条分支
@@ -3222,7 +3223,7 @@ def test_project_tree_keeps_all_histories_and_pin_reorders(window, tmp_path):
     不上屏（只在后台给 Ctrl+R / 按 id 打开会话兜底），用户看到的是空间树，
     所以断言改成对准 `project_lists`。
     """
-    from codepulse import desktop_theme as theme
+    from codepulse.desktop.theme import desktop_theme as theme
     first = Conversation()
     first.add_user("本项目的问题")
     second = Conversation()
@@ -3391,7 +3392,7 @@ def test_a_blank_new_task_leaves_nothing_behind_on_launch(window):
 
 
 def test_clearing_project_selection_preserves_project_history_and_separates_general_chats(window):
-    from codepulse import desktop_theme as theme
+    from codepulse.desktop.theme import desktop_theme as theme
     original = window.project
     window.sidebar_navigation.new_chat()
     project_id = window.session_id
@@ -3578,6 +3579,7 @@ def test_general_recent_entry_reopens_without_becoming_a_registered_project(wind
     assert window._general_project not in window.project_paths
     assert window.conversation.history[0].content == "从最近打开的普通聊天"
     item = window.sessions_box.item(0)
+    window._confirm = lambda *args, **kwargs: True   # 侧栏删除现在要过确认门
     window._delete_session(item)
     assert window.selected_project is None and window.session_id is None
     assert original in window.project_buttons
@@ -3592,7 +3594,7 @@ def test_deleting_the_open_session_closes_its_writer_before_removing_the_archive
     句柄（只放句柄、不换身份），删成功后才 ``new_chat()`` 落到新会话。
     """
     from PySide6.QtWidgets import QListWidgetItem
-    from codepulse.desktop_conversations import SESSION_PROJECT_ROLE
+    from codepulse.desktop.chat.desktop_conversations import SESSION_PROJECT_ROLE
     from codepulse.sessions import get_session_file_path
 
     window.new_chat()
@@ -3606,6 +3608,7 @@ def test_deleting_the_open_session_closes_its_writer_before_removing_the_archive
     item = QListWidgetItem("今天先聊到这里")
     item.setData(Qt.ItemDataRole.UserRole, session_id)
     item.setData(SESSION_PROJECT_ROLE, project)
+    window._confirm = lambda *args, **kwargs: True   # 侧栏删除现在要过确认门
     window._delete_session(item)
 
     assert window.session_id is None                  # 删掉当前会话后落到新会话
@@ -3620,7 +3623,7 @@ def test_release_closes_a_finished_run_writer_without_touching_its_archive(windo
     release 之后它们可以正常删除，仍在跑的轮才继续被拒。
     """
     from types import SimpleNamespace
-    from codepulse.desktop_session_cache import session_key
+    from codepulse.desktop.chat.desktop_session_cache import session_key
     from codepulse.sessions import get_session_file_path
 
     window.new_chat()
@@ -3649,8 +3652,8 @@ def test_deleting_a_current_session_with_a_finished_run_removes_it(window):
     """
     from types import SimpleNamespace
     from PySide6.QtWidgets import QListWidgetItem
-    from codepulse.desktop_conversations import SESSION_PROJECT_ROLE
-    from codepulse.desktop_session_cache import session_key
+    from codepulse.desktop.chat.desktop_conversations import SESSION_PROJECT_ROLE
+    from codepulse.desktop.chat.desktop_session_cache import session_key
     from codepulse.sessions import get_session_file_path
 
     window.new_chat()
@@ -3665,6 +3668,7 @@ def test_deleting_a_current_session_with_a_finished_run_removes_it(window):
     item = QListWidgetItem("跑完这一轮就想删掉")
     item.setData(Qt.ItemDataRole.UserRole, session_id)
     item.setData(SESSION_PROJECT_ROLE, project)
+    window._confirm = lambda *args, **kwargs: True   # 侧栏删除现在要过确认门
     window._delete_session(item)
 
     assert window.status.text() == "会话已删除"
@@ -3676,8 +3680,8 @@ def test_a_running_session_still_refuses_to_be_deleted(window):
     """还在跑的会话仍必须拒绝：删档前不能把活着的轮次连同句柄一起掀掉。"""
     from types import SimpleNamespace
     from PySide6.QtWidgets import QListWidgetItem
-    from codepulse.desktop_conversations import SESSION_PROJECT_ROLE
-    from codepulse.desktop_session_cache import session_key
+    from codepulse.desktop.chat.desktop_conversations import SESSION_PROJECT_ROLE
+    from codepulse.desktop.chat.desktop_session_cache import session_key
     from codepulse.sessions import get_session_file_path
 
     window.new_chat()
@@ -3691,6 +3695,7 @@ def test_a_running_session_still_refuses_to_be_deleted(window):
     item = QListWidgetItem("这一轮还在跑")
     item.setData(Qt.ItemDataRole.UserRole, session_id)
     item.setData(SESSION_PROJECT_ROLE, project)
+    window._confirm = lambda *args, **kwargs: True   # 确认过了，仍会被"还在跑"挡下
     window._delete_session(item)
 
     assert "请先停止" in window.status.text()
@@ -3698,6 +3703,35 @@ def test_a_running_session_still_refuses_to_be_deleted(window):
     assert window.session_id == session_id          # 拒绝后身份不变，用户没被踢走
     # 这条 run 是测试替身，留在窗口里会让 teardown 的 cancel_all/closeEvent 找不到
     # runner/thread 字段而报错；真实 run 由 finished() 自己出队。
+    window.session_runs.runs.pop(session_key(project, session_id), None)
+
+
+def test_sidebar_delete_requires_confirmation(window):
+    """侧栏「⋯ → 删除」与窗口命令删当前会话同一道确认门：取消就什么都不发生。
+
+    旧实现从侧栏删任意历史会话一次误点直接 rmtree（连检查点一起），而删「正在
+    看的这条」反而有确认——同一类不可逆操作两个入口必须口径一致。
+    """
+    from PySide6.QtWidgets import QListWidgetItem
+    from codepulse.desktop.chat.desktop_conversations import SESSION_PROJECT_ROLE
+    from codepulse.desktop.chat.desktop_session_cache import session_key
+    from codepulse.sessions import get_session_file_path
+
+    window.new_chat()
+    window.conversation.add_user("删之前再想想")
+    window.session_controller.save()
+    session_id, project = window.session_id, window.project
+    archive = get_session_file_path(project, session_id)
+    assert archive.exists()
+
+    item = QListWidgetItem("删之前再想想")
+    item.setData(Qt.ItemDataRole.UserRole, session_id)
+    item.setData(SESSION_PROJECT_ROLE, project)
+    window._confirm = lambda *args, **kwargs: False   # 用户在确认框点了取消
+    window._delete_session(item)
+
+    assert archive.exists() and archive.parent.exists()
+    assert window.session_id == session_id            # 取消后身份也不动
     window.session_runs.runs.pop(session_key(project, session_id), None)
 
 
@@ -3732,7 +3766,7 @@ def test_the_reference_chrome_draws_no_window_traffic_lights(window):
     视觉效果另用离线探针核对过（侧栏顶部 80px 内三色像素均为 0）。
     """
     from PySide6.QtWidgets import QPushButton, QWidget
-    from codepulse import desktop_theme as theme
+    from codepulse.desktop.theme import desktop_theme as theme
 
     window.apply_theme(theme.DARK)
     QApplication.processEvents()
@@ -3760,7 +3794,7 @@ def test_shared_chrome_keeps_the_window_buttons_and_drops_the_more_menu(window):
     原先把 `window_controls` 和分享 / Spark 一起藏掉，深色档下屏幕上**没有任何关闭入口**。
     所以「− □ × 在深色档必须可见」是硬要求，顺带盯住它们的字色不能还是浅色档的深灰。
     """
-    from codepulse import desktop_theme as theme
+    from codepulse.desktop.theme import desktop_theme as theme
 
     window.apply_theme(theme.DARK)
     QApplication.processEvents()
@@ -3808,7 +3842,7 @@ def test_composer_and_controls_follow_the_theme(window):
     """The card, editor and placeholder switch together without a white island."""
     from PySide6.QtGui import QPalette
 
-    from codepulse import desktop_theme as theme
+    from codepulse.desktop.theme import desktop_theme as theme
 
     for mode in (theme.DARK, theme.LIGHT, theme.DARK):
         window.apply_theme(mode)
@@ -3831,7 +3865,7 @@ def test_input_and_attachment_colors_survive_cross_window_theme_refresh(window, 
     from PySide6.QtGui import QImage, QPalette
     from PySide6.QtWidgets import QLabel, QPushButton
 
-    from codepulse import desktop_theme as theme
+    from codepulse.desktop.theme import desktop_theme as theme
 
     assert window._apply_settings(replace(window.preferences, theme=theme.DARK),
                                   changed_fields={"theme"})
@@ -4260,7 +4294,7 @@ def test_the_dark_chrome_drops_the_service_card(window):
 
     模型与用量的展示改由 composer 的上下文圆环承担（悬停弹一行气泡）。
     """
-    from codepulse import desktop_theme as theme
+    from codepulse.desktop.theme import desktop_theme as theme
 
     window.apply_theme(theme.DARK)
     QApplication.processEvents()
@@ -4277,7 +4311,7 @@ def test_the_dark_chrome_drops_the_service_card(window):
 
     模型与用量的展示改由 composer 的上下文圆环承担（悬停弹一行气泡）。
     """
-    from codepulse import desktop_theme as theme
+    from codepulse.desktop.theme import desktop_theme as theme
 
     window.apply_theme(theme.DARK)
     QApplication.processEvents()
@@ -4420,7 +4454,7 @@ def test_busy_property_syncs_to_topbar(window, qapp):
 
 def test_working_line_samples_stay_orange_yellow():
     """工作色带保持橙黄色，色表首尾同色以便无缝循环。"""
-    from codepulse.desktop_glass import TopBar
+    from codepulse.desktop.desktop_glass import TopBar
 
     samples = set()
     for i in range(12):
@@ -4445,7 +4479,7 @@ def test_busy_line_breath_is_smooth_not_blinking():
     直接调用源码里的 ``_breath_brightness``——不能用测试内重写的公式，
     否则源码改成闪烁测试也发现不了。
     """
-    from codepulse.desktop_glass import TopBar
+    from codepulse.desktop.desktop_glass import TopBar
 
     samples = [TopBar._breath_brightness(i / 240) for i in range(241)]
 
@@ -4465,7 +4499,7 @@ def test_busy_line_breath_is_smooth_not_blinking():
 
 def test_pulse_speed_tiers_are_distinct_and_monotonic():
     """三档脉动周期必须互不相同，且"快 → 均匀 → 极致"节奏依次变慢。"""
-    from codepulse.desktop_glass import CAPABILITY_PULSE_MS
+    from codepulse.desktop.desktop_glass import CAPABILITY_PULSE_MS
 
     values = [CAPABILITY_PULSE_MS[mode] for mode in ("fast", "balanced", "thorough")]
     assert len(set(values)) == 3, f"三档周期必须互不相同，实际 {values}"
@@ -4481,7 +4515,7 @@ def test_topbar_pulse_speed_changes_phase_advance_rate(qapp):
     不 monkeypatch ``QDateTime``（动 Qt 元类会把解释器搞崩），也不照抄
     ``dt / pulse_ms`` 的公式——源码把 tick 改回类常量的话，这个测试会红。
     """
-    from codepulse.desktop_glass import TopBar
+    from codepulse.desktop.desktop_glass import TopBar
 
     bar = TopBar()
     bar._busy = True
@@ -4511,7 +4545,7 @@ def test_topbar_pulse_speed_ignores_invalid_values(qapp):
     必须带上 ``qapp``：``TopBar`` 是 QWidget，没有 QApplication 就构造
     会直接把进程搞崩（实测：无夹具时 pytest 进程静默死掉、退出码 127）。
     """
-    from codepulse.desktop_glass import TopBar
+    from codepulse.desktop.desktop_glass import TopBar
 
     bar = TopBar()
     try:

@@ -5,7 +5,8 @@ from PySide6.QtGui import QEnterEvent, QImage, QPainter, QRegion
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
-from codepulse import desktop_glass, desktop_theme as theme
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.config import Config, ProviderConfig
 from test_desktop_redesign import app, settle  # noqa: F401
 
@@ -51,7 +52,7 @@ def open_effort(client):
 @pytest.mark.parametrize('mode', [theme.LIGHT, theme.DARK])
 def test_dated_model_keeps_a_short_title_and_distinct_release_choices(client, mode, monkeypatch):
     from dataclasses import replace
-    from codepulse import desktop_model_picker as picker
+    from codepulse.desktop.chat import desktop_model_picker as picker
 
     raw = 'deepseek-v4.1-flash-1017'
     first = replace(client.providers[0], model=raw)
@@ -118,7 +119,7 @@ def test_in_place_effort_menu_selects_max_and_updates_the_combined_entry(client,
 
 @pytest.mark.parametrize('width', [85, 320])
 def test_narrow_picker_keeps_the_model_name_visible(app, monkeypatch, width):
-    from codepulse import desktop_model_picker as picker
+    from codepulse.desktop.chat import desktop_model_picker as picker
     from codepulse.glass.controls import GlassSelector
     selector = picker.ModelReasoningSelector()
     selector.addItem('qwen3.8-max-0902', 'qwen')
@@ -234,7 +235,7 @@ def test_unsupported_model_does_not_offer_or_send_fake_effort_controls(client):
 
 
 def test_clicking_the_model_chip_closed_drops_the_hover_fill(app, monkeypatch):
-    from codepulse.desktop_model_picker import ModelReasoningSelector
+    from codepulse.desktop.chat.desktop_model_picker import ModelReasoningSelector
 
     chip = ModelReasoningSelector()
     # offscreen 平台不跟踪鼠标位置，underMouse() 恒为真；收起后的静止态只能显式声明。
@@ -273,7 +274,7 @@ def test_long_model_name_elides_instead_of_widening_the_popup(client):
     from dataclasses import replace
 
     from codepulse.config import ProviderConfig
-    from codepulse.desktop_ui import elide
+    from codepulse.desktop.theme.desktop_ui import elide
 
     long_name = "anthropic-claude-3-5-sonnet-20241022-thinking-preview"
     client.providers = list(client.providers) + [
@@ -314,7 +315,7 @@ def test_only_the_model_page_draws_brand_marks(client, monkeypatch):
     """推理等级不是模型：Low/High/Max 行不画图案（否则会落回通用芯片图）。"""
     from PySide6.QtGui import QPixmap
 
-    from codepulse import desktop_model_picker as picker
+    from codepulse.desktop.chat import desktop_model_picker as picker
 
     drawn = []
     monkeypatch.setattr(picker, "permission_icon",
@@ -360,7 +361,7 @@ def test_large_catalog_delegate_carries_the_same_brand_mark(app):
     """>80 个模型走 view 分支，委托绘制的行不能少了品牌标识。"""
     from PySide6.QtCore import QStringListModel
     from PySide6.QtWidgets import QStyleOptionViewItem
-    from codepulse.desktop_model_picker import _ModelChoiceDelegate
+    from codepulse.desktop.chat.desktop_model_picker import _ModelChoiceDelegate
 
     class _Choices(QWidget):
         class _Selector:

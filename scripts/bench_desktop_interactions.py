@@ -25,7 +25,8 @@ from PySide6.QtCore import QEvent, QSettings, Qt
 from PySide6.QtWidgets import QApplication
 import yaml
 
-from codepulse import desktop_glass, desktop_workspace_terminal
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.workspace import desktop_workspace_terminal
 from codepulse.config import Config, ProviderConfig, provider_mapping
 from codepulse.conversation import Conversation
 from codepulse.sessions import save_session

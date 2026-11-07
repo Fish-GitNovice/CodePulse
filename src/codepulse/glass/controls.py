@@ -11,16 +11,16 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QColor, QCursor, QFontMetricsF, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QFrame, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
-from .. import desktop_theme as theme
-from .. import desktop_typography as typography
-from ..desktop_typography import ui_px, set_ui_height
-from ..desktop_popup import (
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme import desktop_typography as typography
+from codepulse.desktop.theme.desktop_typography import ui_px, set_ui_height
+from codepulse.desktop.theme.desktop_popup import (
     MENU_ROW_STYLE, POPUP_MARGIN, POPUP_MAX_WIDTH, POPUP_MUTED, POPUP_ROW_HEIGHT, POPUP_RULE,
     PopupToggle, WhitePopup, popup_font, popup_open,
 )
-from ..desktop_tooltip import TIP_SIDE_PROPERTY
-from ..desktop_typography import control_font
-from ..desktop_ui import (
+from codepulse.desktop.theme.desktop_tooltip import TIP_SIDE_PROPERTY
+from codepulse.desktop.theme.desktop_typography import control_font
+from codepulse.desktop.theme.desktop_ui import (
     ChevronAnimator, HoverSuppressionMixin, KeyboardFocusMixin, elide, ui_font,
 )
 from .surface import ASSETS_DIR, label, paint_lens, paint_panel_surface, permission_icon
@@ -113,7 +113,7 @@ class LiquidPanel(QFrame):
         """Paint outside the card on its stage, keeping text sharp and layout intact."""
         # 14 层极淡的同心辉光只跟卡片尺寸/圆角/主题有关：动态壁纸模式下舞台
         # 每帧重绘都要重画一遍，先渲成位图再贴。
-        from ..desktop_ui import cached_overlay_pixmap, paint_device_ratio
+        from codepulse.desktop.theme.desktop_ui import cached_overlay_pixmap, paint_device_ratio
         card = theme.inside_stroke_rect(painter, bounds, 0).translated(0, 2)
         pad = 11  # 覆盖最外层 spread = 14 × .75 = 10.5 的外扩。
         dpr = paint_device_ratio(painter)
@@ -226,7 +226,7 @@ class LiquidButton(QPushButton):
                         painter.drawRect(QRectF(x-4.5, y-4.5, 9, 9))
                 return
             if name in {"settingsPrimary", "settingsGhost"} or self.property("settingsControl"):
-                from ..desktop_settings_style import palette
+                from codepulse.desktop.settings.desktop_settings_style import palette
                 colors = palette()
                 area = theme.inside_stroke_rect(painter, self.rect(), 0.0)
                 hover = self.underMouse() and self.isEnabled()
@@ -1158,7 +1158,7 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
                 return
             x = self.width() - FLAT_SELECTOR_PAD - 5 if flat else self.width() - 13
             y = self.height() / 2
-            from ..desktop_ui import draw_chevron
+            from codepulse.desktop.theme.desktop_ui import draw_chevron
 
             draw_chevron(painter, QPointF(x, y), size=3.2,
                          color=theme.token_color("faint"), direction="down",
