@@ -6,9 +6,22 @@ from pathlib import Path
 import re
 
 
-_TARGET = re.compile(r'飞机大战|网页游戏|小游戏|前端|网站|网页|落地页|仪表盘|\b(?:website|frontend|web\s*app|web\s*game|landing page)\b', re.I)
+# 触发词只管「提前置位」：即使这里没命中，写出真实交互/渲染产物也会在 observe()
+# 里补激活，所以词表不必穷举用户的所有说法。
+_TARGET = re.compile(r'飞机大战|网页游戏|小游戏|前端|网站|网页|页面|落地页|仪表盘|'
+                     r'\b(?:website|frontend|web\s*app|web\s*game|landing page|web\s*page)\b', re.I)
+# 图形/3D 是独立物种：验收口径是光照、材质、接地与画布分辨率，不是版面断点。
+_GRAPHICS = re.compile(r'3\s*d|三维|低多边形|low[-\s]?poly|three\.?js|webgl|shader|glsl|着色器|'
+                       r'建模|渲染|粒子|光线追踪|场景搭建', re.I)
 _ACTION = re.compile(r'写|做|生成|制作|创建|实现|开发|重写|设计|搭建|\b(?:build|create|implement|design|make|rewrite)\b', re.I)
+# 产物里出现这些标记才说明它在渲染/交互，而不是一份静态报告。
+_MARKUP = re.compile(r'<canvas\b|<script\b|addEventListener|onClick|useState|requestAnimationFrame|'
+                     r'new\s+THREE\.|createRenderer', re.I)
+# 只有这些才说明是 3D 渲染；<canvas> 也可能只是图表或星空背景，不能据此上 3D 口径。
+_PRODUCT_GRAPHICS = re.compile(r'new\s+THREE\.|WebGLRenderer|OrbitControls|gl_FragColor|'
+                               r'ShaderMaterial|BufferGeometry|InstancedMesh', re.I)
 _UI_SUFFIXES = {'.html', '.htm', '.jsx', '.tsx', '.vue', '.svelte'}
+_CHECK_KINDS = {'interaction', 'layout', 'visual'}
 RECEIPT_PREFIX = 'CODEPULSE_UI_TEST='
 
 
@@ -41,7 +54,7 @@ def ui_test_evidence(record, resolve):
     viewports = report['viewports']
     if not isinstance(viewports, list) or not 2 <= len(viewports) <= 6:
         raise ValueError('需要桌面和窄屏两类视口的实际测试')
-    widths, interactions, evidence = [], set(), []
+    widths, interactions, visuals, evidence = [], set(), [], []
     for viewport in viewports:
         if not isinstance(viewport, dict):
             raise ValueError('视口回执必须是对象')
@@ -55,13 +68,20 @@ def ui_test_evidence(record, resolve):
         for check in checks:
             if (not isinstance(check, dict) or not isinstance(check.get('name'), str) or not check['name'].strip()
                     or len(check['name']) > 300 or check.get('passed') is not True
-                    or check.get('kind') not in {'interaction', 'layout'}):
-                raise ValueError('UI 断言失败或缺少具体交互/布局条件，不能视为通过')
+                    or check.get('kind') not in _CHECK_KINDS):
+                raise ValueError('UI 断言失败或缺少具体交互/布局/画面条件，不能视为通过')
             kinds.add(check['kind'])
             if check['kind'] == 'interaction':
                 interactions.add(check['name'])
-        if kinds != {'interaction', 'layout'}:
-            raise ValueError('每个视口必须同时验证交互和布局')
+            elif check['kind'] == 'visual':
+                metrics = check.get('metrics')
+                if (not isinstance(metrics, dict)
+                        or not isinstance(metrics.get('contrast'), (int, float))
+                        or not isinstance(metrics.get('saturation'), (int, float))):
+                    raise ValueError('画面断言必须带实测指标（对比度/饱和度等），口头声明不算证据')
+                visuals.append(metrics)
+        if 'layout' not in kinds or not kinds & {'interaction', 'visual'}:
+            raise ValueError('每个视口必须有布局断言，且至少验证交互或画面指标')
         captures = viewport.get('screenshots', [])
         if (not isinstance(captures, list) or len(captures) > 24 or any(
                 not isinstance(item, dict) or item.get('kind') not in {'initial', 'full_page', 'region', 'state'}
@@ -85,23 +105,47 @@ def ui_test_evidence(record, resolve):
         widths.append(width)
         evidence.append({'width': width, 'height': height, 'screenshot': str(resolve(viewport['screenshot'])),
                          'screenshots': normalized, 'checks': checks})
-    if min(widths) > 480 or max(widths) < 900 or len(interactions) < 2:
-        raise ValueError('至少需要桌面(>=900px)、窄屏(<=480px)和两个不同关键交互断言')
-    return {'url': url, 'viewports': evidence,
-            'scope': '执行脚本报告的交互与布局断言；截图仍需 read_image 查看，不能据此宣称美观或手感通过'}
+    if min(widths) > 480 or max(widths) < 900 or len(interactions) + len(visuals) < 2:
+        raise ValueError('至少需要桌面(>=900px)、窄屏(<=480px)和两个关键断言（交互或画面指标）')
+    return {'url': url, 'viewports': evidence, 'visual_metrics': visuals,
+            'scope': '执行脚本报告的交互、布局与画面指标断言；指标只判渲染是否成立，'
+                     '美观与手感仍需 read_image 查看，不能据此宣称通过'}
 
 
-def workflow_reminder(game=False):
+def graphics_reminder():
+    """图形/3D 的验收口径与网页版面不同：量的是光照、接地、空气感与画布分辨率。"""
+    return ('【图形/3D 场景验收】\n'
+            '先定美术方案再写第一行代码：主光方向与色温、补光强度、5 个色值（地面/植被/主体/暗部/天空）、'
+            '主体占屏比、雾的起止距离。跳过这一步直接堆 primitive，就会得到「每件都在、每件都没调」的清单式场景。\n'
+            '低多边形靠三件事立住：① 面片明暗分割——环境光压到 0.25~0.35，主光给方向，亮面/暗面亮度比约 1:0.55；'
+            '② 接地——所有离地道具 castShadow，接触点有暗部，不允许悬浮；③ 空气透视——用雾把远景推向天空色，'
+            '远近同饱和会让画面彻底扁平。\n'
+            '造型语言要统一：树是硬面，地形就不能是光滑细分曲面；屋檐要有厚度、门窗要有进深。'
+            '色调映射不能留空（ACESFilmic + exposure 1.0~1.1），否则高光全部硬裁剪成奶白。\n'
+            '画布分辨率是画质的底线：renderer.setPixelRatio(Math.min(devicePixelRatio, 2))，'
+            'CSS 尺寸与画布同步；canvas 后备缓冲小于 CSS×dpr 的 90% 会被判失败。\n'
+            '完整场景通常 1500~3000 行，不要为了塞进一轮而删细节：先 write 骨架与美术参数，'
+            '再用 edit 分段补全（光照/材质、地形与植被、道具与细节、交互与界面）。'
+            '单轮输出被上限截断会作废重写，反而更费时间。\n'
+            '交付前用 ui_test 量画面指标（plan 写 "visual": true；画布占屏 ≥40% 时默认开启）：'
+            '门槛是亮度 p95-p5 ≥ 0.18、无白屏/黑屏、canvas 后备缓冲 ≥ CSS×dpr 的 90%；'
+            '质量目标另算——平均饱和度 ≥ 0.3、对比 ≥ 0.25。'
+            '指标不达标不会生成回执。指标只证明渲染成立，构图与美感仍要自己看图判断。\n')
+
+
+def workflow_reminder(game=False, graphics=False):
     return ('【交互成品制作与验收】\n'
             '先确定适合任务的视觉方向与核心使用路径，直接实现，不把可逆设计选择变成问卷。'
             '复用项目已有组件、素材与测试环境；简洁不等于只交演示骨架。'
-            '网站制作按需加载 frontend Skill，落实构图、字体层级、色彩和内容密度，不把所有主题套成同一种卡片模板。\n'
-            '实现后在真实浏览器操作关键路径，检查正常、失败和重开/恢复流程；'
+            '网站制作按需加载 frontend Skill，落实构图、字体层级、色彩和内容密度，不把所有主题套成同一种卡片模板。'
+            + ('3D/图形场景同时按需加载 graphics Skill（图形验收口径与版面不同）。\n' if graphics else '\n')
+            + '实现后在真实浏览器操作关键路径，检查正常、失败和重开/恢复流程；'
             '至少检查桌面与窄屏的布局、内容裁切和操作可达性。分别查看首屏、整页、关键区域和交互状态，不能只看最后的弹窗。'
             '本轮有 read_image 时直接看图；主模型不能看图但提供 review_ui 时，用它调用已配置的视觉模型审查截图。'
             '用户提供参考图时，用 reference_path 同时对照相近视口和区域，优先落实最多三项可见差距；不凭链接猜测风格。'
             '没有视觉通道时明确缺项，不向同样不能看图的子 Agent 反复委派。'
             '修复发现的问题后重新验证。页面能打开、函数存在、像素变化都不能代替体验验收。\n'
+            + (graphics_reminder() if graphics else '')
             + ('游戏使用时间差更新运动/冷却/难度，处理窗口失焦与触控；检查移动、射击命中反馈、'
                '敌我辨识、难度节奏和重开。按正常玩法测试，不能改血量、跳关来宣称真实战斗通过；'
                '这种隔离测试只能补充验证状态分支。\n' if game else '')
@@ -114,14 +158,16 @@ def workflow_reminder(game=False):
             '"name":"打开后显示详情"},第二次操作及断言],"mobile_steps":[窄屏实际操作及断言]}。'
             '支持 click、fill(value)、press(key,duration_ms)、screenshot(name,selector 可选) 和 expect(text 或 attribute/value 或只读 expression)；'
             '顶层 screenshot_selectors 可列出星图、图鉴等实际区域选择器；脚本自动保存操作前首屏与整页，操作中可保存详情状态。'
+            '有占屏 ≥40% 的 canvas 时脚本自动追加 kind=visual 的画面指标断言（可用 "visual": true/false 开关），'
+            '纯展示场景不强制两条交互断言。'
             '每个视口至少两个操作后的状态断言，自动检查控制台错误、画布裁切并保存截图。'
             '选择器和预期取自实际实现，不能照抄示例猜测。其他项目环境可读取此入口源码或自行编写同等测试。'
-            '也可用 run 执行已有的真实浏览器断言；每个视口记录实际执行的 interaction 和 layout 检查。'
+            '也可用 run 执行已有的真实浏览器断言；每个视口记录实际执行的 interaction、layout 和 visual 检查。'
             '测试脚本仅在断言通过后输出一行 CODEPULSE_UI_TEST=JSON：'
             '{"url":"实际地址","viewports":[{"width":1280,"height":800,"screenshot":"截图路径",'
             '"checks":[{"name":"具体操作及预期","kind":"interaction","passed":true},'
             '{"name":"内容未裁切","kind":"layout","passed":true}]}]}。'
-            '同时提供 width<=480 的窄屏记录；总体至少两个不同关键交互断言。'
+            '同时提供 width<=480 的窄屏记录；总体至少两个关键断言（交互或画面指标）。'
             '不要预填成功、用文件文字搜索伪装浏览器测试或绕过失败。'
             '之后 verify_task 使用 kind=ui、tool_id=该 run 的 ID；读取报告中的截图。'
             '源码再修改后需重测。不能运行浏览器或看图时保留成果，明确未验收项，不声称全面通过。')
@@ -132,6 +178,7 @@ class UIQuality:
         self.project = Path(project).resolve()
         self.active = False
         self.game = False
+        self.graphics = False
         self.changed = False
         self.position = 0
         self.revision = 0
@@ -145,6 +192,8 @@ class UIQuality:
         self.recovery_requested = False
         self.visual_tools = None
         self.visual_failures = {}
+        # 回执里带实测画面指标时为 True：没有读图通道也能靠数字完成画面验收。
+        self.metrics_ready = False
 
     def set_visual_tools(self, exposed):
         """Bind to the filtered request, never to the unfiltered registry."""
@@ -169,9 +218,44 @@ class UIQuality:
                                       and missing[0].startswith('查看本次测试'))
 
     def request(self, text):
-        if _TARGET.search(text) and _ACTION.search(text):
+        graphics = bool(_GRAPHICS.search(text or ''))
+        # 图形类措辞本身就是网页产物：不必等用户说"网页/前端"。
+        if _ACTION.search(text or '') and (_TARGET.search(text or '') or graphics):
             self.active = True
             self.game = bool(re.search(r'游戏|飞机大战|\bgame\b', text, re.I))
+            # 3D 游戏两套口径都要：玩法节奏与画面质感是两件事。
+            self.graphics = self.graphics or graphics
+
+    def output_floor(self):
+        """本任务要求的单轮输出下限；非交付物任务返回 0（沿用档位预算）。
+
+        判据复用本模块已有的 ``active``，不在预算层再写一份"什么算网页/3D"的
+        词表——两处词表迟早会漂移：一处认 3D、另一处不认，就会出现"闸门知道
+        要看画面、预算却仍按改错别字给额度"的自相矛盾。
+        """
+        from .capability import ARTIFACT_OUTPUT_FLOOR
+
+        return ARTIFACT_OUTPUT_FLOOR if self.active else 0
+
+    def _renders(self, content, path):
+        """True when this write/edit produces a page that actually renders or reacts.
+
+        ``edit`` only carries a fragment, so fall back to the file on disk:
+        writing a skeleton first and filling it in later must not escape the gate.
+        """
+        if _MARKUP.search(content or ''):
+            return True
+        target = self._path(path) if path else ''
+        if not target or not Path(target).is_file():
+            return False
+        try:
+            if Path(target).stat().st_size > 4_000_000:
+                return True
+            with open(target, 'r', encoding='utf-8', errors='ignore') as handle:
+                head = handle.read(400_000)
+        except OSError:
+            return False
+        return bool(_MARKUP.search(head))
 
     def _path(self, path):
         return str((self.project / path).resolve())
@@ -191,6 +275,7 @@ class UIQuality:
                 self.changed = True
                 self.revision = self.position
                 self.screenshots.clear()
+                self.metrics_ready = False
                 self.sources[path] = current
 
     def observe(self, call, result):
@@ -220,14 +305,16 @@ class UIQuality:
         path = str(args.get('path', ''))
         if name in {'write', 'edit'}:
             content = str(args.get('content', ''))
-            # A full interactive document also activates the workflow when the
-            # user only says "continue". Small style fixes do not opt in.
-            new_ui = (name == 'write' and Path(path).suffix.lower() in _UI_SUFFIXES
-                      and len(content) >= 800 and re.search(
-                          r'<canvas\b|addEventListener|onClick|useState|<script\b', content, re.I))
-            if new_ui:
+            suffix = Path(path).suffix.lower()
+            # 产物驱动激活：写/改一个真正在渲染或交互的页面就进入工作流。
+            # 不看字数、也不看用户第一句里有没有"网页"——分块写文件同样会进来。
+            # 静态报告（无 canvas/script/事件绑定）仍然不激活。
+            if suffix in _UI_SUFFIXES and (self.active or self._renders(content, path)):
                 self.active = True
-            if self.active and Path(path).suffix.lower() in _UI_SUFFIXES | {'.js', '.ts', '.css', '.scss'}:
+            if _PRODUCT_GRAPHICS.search(content):
+                self.active = True
+                self.graphics = True
+            if self.active and suffix in _UI_SUFFIXES | {'.js', '.ts', '.css', '.scss'}:
                 self.changed = True
                 self.revision = self.position
                 self.screenshots.clear()
@@ -250,6 +337,10 @@ class UIQuality:
                 source = self.tool_positions.get(evidence.get('tool_id'), -1)
                 if check.get('kind') == 'ui' and check.get('passed') and source >= self.revision and source > 0:
                     self.tested_revision = self.revision
+                    self.metrics_ready = bool(evidence.get('visual_metrics')) or any(
+                        item.get('kind') == 'visual'
+                        for viewport in evidence.get('viewports', [])
+                        for item in viewport.get('checks', []))
                     captures = {self._path(p) for v in evidence['viewports'] for p in screenshot_paths(v)}
                     if source != getattr(self, '_test_position', -1) or captures != self.screenshots:
                         self.screenshot_stamps = {path: self._stamp(path) for path in captures}
@@ -267,16 +358,22 @@ class UIQuality:
             elif any(self._stamp(path) is None or self._stamp(path) != self.screenshot_stamps.get(path)
                      for path in self.screenshots):
                 missing.append('本次测试截图已改变或缺失，需要重新运行测试并查看最新截图')
-            elif not self.screenshots or any(self.viewed.get(path, -1) <= self._test_position for path in self.screenshots):
+            elif self.graphics and not self.metrics_ready:
+                missing.append('画面指标未测：重跑 ui_test 并保留 kind=visual 断言'
+                               '（饱和度、亮度分布、canvas 后备缓冲），没有数字不算验收')
+            elif not self.metrics_ready and (
+                    not self.screenshots
+                    or any(self.viewed.get(path, -1) <= self._test_position for path in self.screenshots)):
                 missing.append('查看本次测试生成的截图并检查视觉效果'
                                + ('（本轮未提供 read_image 或 review_ui）' if self.visual_tools == set() else ''))
             elif any(self.visual_issues.get(path) for path in self.screenshots):
                 missing.append('修复视觉审查指出的遮挡、裁切或无法阅读等严重问题并重新验收')
         return {'status': 'partial' if missing else 'checked' if self.active and self.changed else 'not_required',
-                'active': self.active, 'game': self.game,
+                'active': self.active, 'game': self.game, 'graphics': self.graphics,
                 'missing': missing,
                 'visual_review': self.visual_status(),
-                'scope': '记录运行断言和截图输入，不自动判定美观、手感或所有业务需求'}
+                'scope': '记录运行断言、画面指标和截图输入；指标只判渲染是否成立，'
+                         '不自动判定美观、手感或所有业务需求'}
 
     def reminder(self):
         if not self.active:
@@ -304,5 +401,6 @@ class UIQuality:
         if blocking:
             details.append('当前截图的严重问题（审查意见，须结合实际实现核对）：'
                            + json.dumps(blocking, ensure_ascii=False))
-        return (workflow_reminder(self.game) + ('\n当前尚缺：' + '；'.join(pending) if pending else '')
+        return (workflow_reminder(self.game, self.graphics)
+                + ('\n当前尚缺：' + '；'.join(pending) if pending else '')
                 + ('\n' + '\n'.join(details) if details else ''))

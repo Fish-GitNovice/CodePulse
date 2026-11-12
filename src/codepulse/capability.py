@@ -41,6 +41,56 @@ CAPABILITY_TOKEN_BUDGET = {
     "thorough": 8192,
 }
 
+# 交付物类任务（3D/可视化/交互页面：单个 HTML 往往 1500~3000 行）的单轮输出下限。
+#
+# 档位控制的是**篇幅**，不该决定「一个成品能不能写完」：快速档 1024 tokens 连一段
+# 完整的 <script> 都装不下，模型只能交一版"能跑的最小实现"，于是画面里每件东西都
+# 在、每件都没调。下限是**上限值**（cap），不是目标值——写短文的任务不会因为上限
+# 变高就变长，正文长短仍由 CAPABILITY_DIRECTIVES 控制，所以抬高它只消除截断，不
+# 改变风格。
+ARTIFACT_OUTPUT_FLOOR = 8192
+
+# 截断后逐次放大预算的天花板。超过它就该改交付方式（分次写入/拆文件），
+# 而不是继续把单轮请求推到窗口边缘。
+OUTPUT_BUDGET_CEILING = 32768
+
+
+def raise_output_budget(current, floor=0, *, available=None,
+                        ceiling=OUTPUT_BUDGET_CEILING):
+    """把本请求的输出上限抬到 ``max(current, floor)``；只升不降。
+
+    三条边界，缺一条都会把"给交付物留空间"变成新的故障源：
+
+    - **不降**：``thorough`` 的基预算可能高于任何档位常量（思考模型 65536），
+      这里只做加法，绝不把用户已经调高的值改小。
+    - **不越过天花板**：单轮 32k 已经远超任何单文件交付物，再高只说明该分次写。
+    - **不越过可用窗口**：``available`` 是扣除输入与安全余量后的余量。若它比当前
+      值还小，说明本轮本来就贴着窗口上限——此时原样返回，让上游既有的
+      「超过上下文安全预算」分支照常报错，不在这里制造第二种失败语义。
+    """
+    current = int(current or 0)
+    floor = int(floor or 0)
+    if floor <= current:
+        return current
+    target = min(floor, ceiling) if ceiling > 0 else floor
+    if available is not None:
+        target = min(target, int(available))
+    return max(current, target)
+
+
+def grow_output_budget(current, *, available=None, ceiling=OUTPUT_BUDGET_CEILING):
+    """截断后把预算翻倍（至少到交付物下限）；返回 0 表示已经无法再放大。
+
+    返回 0 而不是抛出，交给调用方决定措辞：调用点比这里更清楚"这轮在做什么
+    交付物"，也只有它能把"该怎么改交付方式"写进错误信息。
+    """
+    current = int(current or 0)
+    target = max(ARTIFACT_OUTPUT_FLOOR, current * 2)
+    target = min(target, ceiling) if ceiling > 0 else target
+    if available is not None:
+        target = min(target, int(available))
+    return target if target > current else 0
+
 # 桌面端顶栏状态线的脉动周期（毫秒）：一档一个节奏，让"快/均匀/极致"在视觉上
 # 也能被感觉到。终端版没有顶栏动效，但保留这份口径供两端共享、避免漂移。
 CAPABILITY_PULSE_MS = {

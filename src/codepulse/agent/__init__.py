@@ -27,6 +27,7 @@ from typing import Any, AsyncGenerator, AsyncIterator, Awaitable, Callable
 from collections.abc import Sequence
 
 from ..conversation import Conversation
+from ..capability import grow_output_budget, raise_output_budget
 from ..compact import ContextCompactionError, ContextManager, SessionRuntime, new_session_runtime
 from ..compact.manager import CompactEvent, keep_start
 from ..compact.layer1 import deduplicate_results
@@ -34,7 +35,7 @@ from ..compact.budget import safety_margin
 from ..compact.token import estimate_request, request_overhead, usage_categories
 from ..hook import DispatchResult, Engine as HookEngine, Event as HookEvent, is_blocking
 from ..llm import ImageBlock, Message, Provider, Request, StreamEnd, System, TextComplete, TextDelta, ThinkingBlock, ThinkingComplete, ThinkingDelta, ToolCallComplete, ToolCallDelta, ToolCallStart, ToolResultBlock, ToolUseBlock, stream_request
-from ..llm.errors import LLMError, NetworkError, PromptTooLongError, RateLimitError, UpstreamError
+from ..llm.errors import LLMError, NetworkError, PromptTooLongError, RateLimitError, ResponseIncompleteError, UpstreamError
 from ..llm.output import OutputContract, OutputFormatError, infer_output_contract
 from ..llm.tools import TOOL_ARGUMENT_PREVIEW_BYTES, preview_tool_arguments, strict_schema, strip_optional_nulls
 from ..permission.models import PermissionMode, PermissionRequest
@@ -74,6 +75,10 @@ MAX_PARALLEL_TOOLS = 6
 # 退避 2/4/8/16/30 秒，整轮最多等 60 秒；期间用户随时可以「停止等待」。
 STREAM_MAX_RETRIES = 5
 STREAM_RETRY_MAX_DELAY = 30.0
+# 输出被单轮上限截断后的重试次数：每次把上限翻倍（8192 → 16384 → 32768 封顶）。
+# 只给两次——第三次还在截断说明体量确实超过单轮能力，继续加预算只是在同一个
+# 窗口里反复烧钱，该换成"分次写入"的交付方式。
+TRUNCATION_MAX_RETRIES = 2
 PLAN_REMINDER_INTERVAL = 4
 MAX_ITERATIONS_NOTICE = "已达到自动执行轮次上限，已停止继续调用工具。"
 # Backward-compatible alias for older callers.
@@ -142,6 +147,19 @@ def _retries_exhausted(exc: Exception, retries: int) -> Exception:
     if isinstance(exc, UpstreamError):
         return UpstreamError(message)
     return NetworkError(message)
+
+
+def _truncation_exhausted(exc: Exception, budget: int, code: bool = False) -> Exception:
+    """输出被单轮上限截断、且预算已经加不上去时的终态错误。
+
+    provider 的原话是「响应不完整」——对用户没有任何行动指引。真正的原因是
+    **这一轮的交付物体量超过了单轮输出上限**，可选的出路有三条，必须写在
+    错误里，否则用户只会点一次「重试」，然后拿到同样长度的废稿。
+    """
+    hint = ('先写结构与关键参数，再用 edit 分段补全' if code else '把这次交付拆成几次完成')
+    return ResponseIncompleteError(
+        f"{exc}。本轮输出上限是 {budget:,} tokens，已经是可用上限；"
+        f"这个体量需要分次完成：{hint}，或把能力档位切到「极致」后重试。")
 
 
 # 子 Agent 的来源。主 Agent 是 "main"；其余都是子 Agent，一律不能再 spawn。
@@ -712,27 +730,37 @@ class Agent:
                 continue
         return frozenset(grants)
 
-    def _active_skill_block(self, *, frontend=False, exposed=()) -> str:
+    def _active_skill_block(self, *, frontend=False, exposed=(), graphics=False) -> str:
         entries = []
         if self.active_skills is not None:
             entries = (self.active_skills.prompt_entries() if hasattr(self.active_skills, 'prompt_entries')
                        else self.active_skills.snapshot())
         # Include the design guide from the very first website request. Keep
         # it turn-local so a later unrelated question does not inherit it.
-        if frontend and 'load_skill' in exposed:
+        # 3D 场景额外挂 graphics：版面口径管不了光照与画布分辨率。
+        wanted = ([('frontend', 'frontend')] if frontend else []) + ([('graphics', 'graphics')] if graphics else [])
+        if wanted and 'load_skill' in exposed:
             loader = self.registry.get('load_skill')
             reference = getattr(loader, 'task_reference', None)
-            if (callable(reference) and self.permission_engine.check('load_skill', {'name': 'frontend'}).allowed
-                    and not any((entry.get('name') if isinstance(entry, dict) else entry[0]) == 'frontend'
-                                for entry in entries)):
-                candidate = reference('frontend')
+            candidates = list(entries)
+            for name, _label in wanted:
+                if not callable(reference):
+                    break
+                if any((entry.get('name') if isinstance(entry, dict) else entry[0]) == name
+                       for entry in candidates):
+                    continue
+                if not self.permission_engine.check('load_skill', {'name': name}).allowed:
+                    continue
+                candidate = reference(name)
                 if candidate is not None:
-                    try:
-                        return render_active_skills_block([*entries, candidate])
-                    except ValueError:
-                        # Explicitly active skills take priority over an
-                        # optional task guide when the injection budget is full.
-                        pass
+                    candidates.append(candidate)
+            if len(candidates) > len(entries):
+                try:
+                    return render_active_skills_block(candidates)
+                except ValueError:
+                    # Explicitly active skills take priority over an
+                    # optional task guide when the injection budget is full.
+                    pass
         return render_active_skills_block(entries)
 
     async def _execute_one(self, call: ToolCallComplete, mode: PlanMode, conv: Conversation, approval_lock: asyncio.Lock | None = None, *, on_complete=None, on_state: Callable[[ToolCallComplete, str], None] | None = None) -> Result:
@@ -1322,10 +1350,12 @@ class Agent:
                 ui_reminder = completion.ui.reminder()
                 if ui_reminder and mode is PlanMode.NORMAL:
                     reminder += '\n' + system_reminder(ui_reminder)
-                active_block = self._active_skill_block(frontend=completion.ui.active, exposed=exposed)
+                active_block = self._active_skill_block(frontend=completion.ui.active,
+                                                        graphics=completion.ui.graphics, exposed=exposed)
                 visual = completion.ui.visual_status()
                 self._trace.context['ui_workflow'] = {
                     'active': completion.ui.active, 'game': completion.ui.game,
+                    'graphics': completion.ui.graphics,
                     'visual_channel': visual['channel'], 'screenshots': visual['total'],
                     'pending_screenshots': visual['pending_count']}
                 if environment is None:
@@ -1457,8 +1487,19 @@ class Agent:
                                                 and turn_contract is None and not completion.ui.active)
                 # Reserve the effective output budget too. Test/third-party
                 # providers without a declared budget retain the safety margin.
-                output_budget = int(request.max_output_tokens or getattr(self.provider, '_max_output_tokens', 0) or 0)
                 safety = safety_margin(self.context_manager.context_window)
+                current_budget = int(request.max_output_tokens
+                                     or getattr(self.provider, '_max_output_tokens', 0) or 0)
+                # 交付物（3D/可视化/交互页面）的体量由内容决定，不由档位决定。
+                # 只抬**这一次请求**的上限、不动 provider 实例：否则下一轮、甚至
+                # 另一个会话都会继承这次抬高的额度。档位指令照旧控制篇幅，这里
+                # 只消除"写到一半被 cap 砍断"。
+                reserve = raise_output_budget(
+                    current_budget, completion.ui.output_floor(),
+                    available=self.context_manager.context_window - full_input - safety)
+                if reserve > current_budget:
+                    request.max_output_tokens = reserve
+                output_budget = max(current_budget, reserve)
                 if full_input + output_budget + safety >= self.context_manager.context_window:
                     raise ContextCompactionError(
                         f"完整请求预计需要 {full_input:,} 输入 tokens 和 {output_budget:,} 输出 tokens，"
@@ -1472,13 +1513,51 @@ class Agent:
                             context_used=sum(request.usage_by_category.values()),
                             context_size=self.context_manager.context_window)
                 try:
+                    truncated = 0
+                    pending_tools: dict[str, tuple[str, dict]] = {}
                     while True:
                         emitted = False
                         try:
                             async for event in self._stream_once(conv, active_response, request):
                                 emitted = True
+                                # 记下"只发出、没提交"的工具卡：截断后要把它收尾成
+                                # 未执行，否则重试会多出一张永远停在请求中的幽灵卡。
+                                if event.tool is not None and event.tool.phase == ToolPhase.REQUESTED:
+                                    pending_tools[event.tool.tool_id] = (event.tool.name,
+                                                                         event.tool.arguments)
                                 yield event
                             break
+                        except ResponseIncompleteError as exc:
+                            # 输出被单轮上限截断。同样的输入按同样的上限重跑，
+                            # 只会得到同样长的废稿——唯一有效的动作是把这一轮的
+                            # 上限抬上去，而不是像网络抖动那样原样重试。
+                            truncated += 1
+                            grown = grow_output_budget(
+                                output_budget,
+                                available=(self.context_manager.context_window
+                                           - full_input - safety))
+                            # 工具尚未执行（执行发生在这一轮流结束之后），所以
+                            # 作废半截响应重来不会产生副作用；预算也加不上去时，
+                            # 只能如实收尾并给出改法。
+                            if truncated > TRUNCATION_MAX_RETRIES or not grown:
+                                raise _truncation_exhausted(
+                                    exc, output_budget,
+                                    code=bool(pending_tools) or completion.ui.active) from exc
+                            for tool_id, (name, arguments) in pending_tools.items():
+                                yield Event(tool=ToolEvent(
+                                    tool_id, name, arguments, ToolPhase.END,
+                                    Result('输出被截断，此步骤未执行。', True, 'output_truncated'),
+                                    'not_applied'))
+                            pending_tools.clear()
+                            # 半截正文与半截调用一起作废，界面从头重放这一轮。
+                            yield Event(reset_text=True)
+                            active_response = _Response()
+                            yield Event(notice=(
+                                f"输出达到单轮上限（{output_budget:,} tokens），"
+                                f"已把上限提到 {grown:,} 后重试（第 {truncated}/{TRUNCATION_MAX_RETRIES} 次）…"),
+                                notice_kind="retry")
+                            output_budget = grown
+                            request.max_output_tokens = grown
                         except (RateLimitError, NetworkError) as exc:
                             retried += 1
                             if emitted:

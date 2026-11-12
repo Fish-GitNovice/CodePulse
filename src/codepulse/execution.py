@@ -352,6 +352,7 @@ class ExecutionJournal:
             ui = run['report'].get('ui_quality', {})
             tracker.ui.active |= bool(ui.get('active'))
             tracker.ui.game |= bool(ui.get('game'))
+            tracker.ui.graphics |= bool(ui.get('graphics'))
             calls = {call['tool_use_id']: call for message in run['messages'] for call in message.get('tool_uses', [])}
             recorded = {step['tool_id'] for step in run['steps']}
             for step in run['steps']:

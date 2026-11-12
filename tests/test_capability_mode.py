@@ -36,6 +36,24 @@ def test_verbosity_does_not_change_reasoning_and_balanced_restores_budget():
         assert provider._thinking is True and provider._gen_options == {'reasoning': {'effort': 'high'}}
 
 
+def test_artifact_floor_only_raises_the_cap_and_never_lowers_it():
+    from codepulse.capability import (ARTIFACT_OUTPUT_FLOOR, OUTPUT_BUDGET_CEILING,
+                                      grow_output_budget, raise_output_budget)
+    # 快速档 1024 装不下一个交付物；普通任务（floor=0）保持原值。
+    assert raise_output_budget(1024, ARTIFACT_OUTPUT_FLOOR) == ARTIFACT_OUTPUT_FLOOR
+    assert raise_output_budget(1024, 0) == 1024
+    # 思考模型的基预算本来就高于交付物下限，不能被"优化"回去。
+    assert raise_output_budget(65536, ARTIFACT_OUTPUT_FLOOR) == 65536
+    # 贴着窗口上限时保持原值：让上游既有的"超过上下文安全预算"分支照常报错。
+    assert raise_output_budget(1024, ARTIFACT_OUTPUT_FLOOR, available=3000) == 3000
+    assert raise_output_budget(4096, ARTIFACT_OUTPUT_FLOOR, available=1000) == 4096
+    # 截断恢复：翻倍、封顶、抬不动时返回 0（由调用方决定措辞）。
+    assert grow_output_budget(4096) == ARTIFACT_OUTPUT_FLOOR
+    assert grow_output_budget(20480) == OUTPUT_BUDGET_CEILING
+    assert grow_output_budget(OUTPUT_BUDGET_CEILING) == 0
+    assert grow_output_budget(4096, available=6000) == 6000
+
+
 class _Host(TurnRunner):
     def __init__(self, capability_mode):
         from pathlib import Path

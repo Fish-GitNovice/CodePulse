@@ -1,0 +1,277 @@
+"""画面指标与图形闸门：渲染是否成立要有数字，不能只看「跑起来了」。"""
+import asyncio
+import json
+from pathlib import Path
+
+from PIL import Image
+import pytest
+
+from codepulse.agent import Agent
+from codepulse.conversation import Conversation
+from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
+from codepulse.skills import ActiveSkills, Catalog
+from codepulse.tool import new_default_registry
+from codepulse.tool.base import Result
+from codepulse.tool.load_skill import LoadSkillTool
+from codepulse.ui_metrics import canvas_failure, judge, measure
+from codepulse.ui_quality import RECEIPT_PREFIX, UIQuality, ui_test_evidence
+
+RENDER_HTML = ('<!doctype html><canvas id="c"></canvas><script>'
+               'const renderer = new THREE.WebGLRenderer({canvas: document.querySelector("#c")});'
+               'requestAnimationFrame(() => renderer.render(scene, camera));</script>')
+
+
+def gradient(path, size=(1280, 800)):
+    image = Image.linear_gradient('L').resize(size).convert('RGB')
+    image.save(path)
+    return path
+
+
+def flat(path, size=(1280, 800), color=(128, 128, 128)):
+    Image.new('RGB', size, color).save(path)
+    return path
+
+
+def receipt(tmp_path, *, visuals=True, canvas=None):
+    viewports = []
+    for width, height in [(1280, 800), (390, 844)]:
+        shot = gradient(tmp_path / f'{width}.png', (width, height))
+        checks = [{'name': '开始后进入场景', 'kind': 'interaction', 'passed': True},
+                  {'name': '画面完整显示', 'kind': 'layout', 'passed': True}]
+        if visuals:
+            metrics = {key: 0.5 for key in ('contrast', 'saturation', 'sharpness')}
+            metrics.update({'luma_p5': 0.2, 'luma_p95': 0.8, 'dark_ratio': 0.0, 'bright_ratio': 0.0})
+            if canvas:
+                metrics['canvas'] = canvas
+            checks.append({'name': '画面指标', 'kind': 'visual', 'passed': True, 'metrics': metrics})
+        viewports.append({'width': width, 'height': height, 'screenshot': str(shot), 'checks': checks})
+    return {'url': 'http://127.0.0.1:1/scene.html', 'viewports': viewports}
+
+
+def command_result(report):
+    return Result(json.dumps({'exit_code': 0, 'stdout': RECEIPT_PREFIX + json.dumps(report),
+                              'stderr': '', 'output_complete': True}))
+
+
+def observe(quality, name, args=None, result=None, tool_id=None):
+    quality.observe(ToolCallComplete(tool_id or f'{name}-{quality.position}', name, args or {}),
+                    result or Result('saved'))
+
+
+def verified(quality, report):
+    observe(quality, 'verify_task', result=Result(json.dumps({
+        'status': 'passed', 'checks': [{'kind': 'ui', 'passed': True, 'evidence': {**report, 'tool_id': 'tested'}}]})))
+
+
+def metrics_for(path):
+    return measure(path)
+
+
+def test_blank_and_flat_screens_fail_the_metric_gate(tmp_path):
+    blank = Image.new('RGB', (1280, 800), 'white')
+    blank_path = tmp_path / 'blank.png'
+    blank.save(blank_path)
+    verdict = judge(metrics_for(blank_path))
+    assert not verdict['passed'] and '纯色' in verdict['failures'][0]
+
+    flat_path = flat(tmp_path / 'flat.png')
+    verdict = judge(metrics_for(flat_path))
+    assert not verdict['passed'] and '灰平' in verdict['failures'][0]
+
+
+def test_a_rendered_scene_passes_and_reports_its_numbers(tmp_path):
+    path = gradient(tmp_path / 'scene.png')
+    metrics = metrics_for(path)
+    verdict = judge(metrics)
+    assert verdict['passed'], verdict
+    assert metrics['contrast'] > 0.5 and 0 <= metrics['saturation'] <= 1
+
+
+def test_blurry_canvas_is_caught_from_real_browser_facts():
+    blurry = canvas_failure({'buffer_width': 1280, 'buffer_height': 800, 'css_width': 1280,
+                            'css_height': 800, 'device_pixel_ratio': 1.5})
+    assert blurry and 'setPixelRatio' in blurry
+    assert canvas_failure({'buffer_width': 2560, 'buffer_height': 1600, 'css_width': 1280,
+                           'css_height': 800, 'device_pixel_ratio': 2}) is None
+    assert canvas_failure(None) is None
+
+
+def test_visual_check_needs_measurements_not_a_claim(tmp_path):
+    report = receipt(tmp_path)
+    evidence = ui_test_evidence(command_result(report), Path)
+    assert evidence['visual_metrics']
+    forged = receipt(tmp_path, visuals=False)
+    forged['viewports'][0]['checks'].append({'name': '画面很好', 'kind': 'visual', 'passed': True})
+    with pytest.raises(ValueError, match='实测指标'):
+        ui_test_evidence(command_result(forged), Path)
+
+
+def test_visual_check_can_replace_the_second_interaction(tmp_path):
+    report = receipt(tmp_path, visuals=True)
+    for viewport in report['viewports']:
+        viewport['checks'] = [check for check in viewport['checks'] if check['kind'] != 'interaction']
+    evidence = ui_test_evidence(command_result(report), Path)  # 交互为 0，由画面指标顶上
+    assert len(evidence['viewports']) == 2
+
+
+def test_graphics_request_gets_graphics_language_and_web_requests_do_not(tmp_path):
+    scene = UIQuality(tmp_path)
+    scene.request('做一个低多边形 3D 林间小屋场景，可以拖拽旋转缩放')
+    assert scene.active and scene.graphics and not scene.game
+    reminder = scene.reminder()
+    assert '【图形/3D 场景验收】' in reminder and 'setPixelRatio' in reminder
+
+    site = UIQuality(tmp_path)
+    site.request('设计一个二十八宿网站')
+    assert site.active and not site.graphics
+    assert '【图形/3D 场景验收】' not in site.reminder()
+
+
+def test_incremental_writes_still_enter_the_workflow(tmp_path):
+    page = tmp_path / 'index.html'
+    page.write_text('<div id="hud"></div>', encoding='utf-8')
+    quality = UIQuality(tmp_path)
+    # 骨架先写一小段，再分块补：edit 也必须能激活，而不是只认第一次 write。
+    observe(quality, 'write', {'path': 'index.html', 'content': '<div id="hud"></div>'})
+    assert not quality.active
+    page.write_text(RENDER_HTML, encoding='utf-8')
+    observe(quality, 'edit', {'path': 'index.html', 'content': 'renderer.render(scene, camera);'})
+    assert quality.active
+    assert quality.assessment()['status'] == 'partial'
+
+
+def test_three_js_product_marks_the_task_as_graphics(tmp_path):
+    quality = UIQuality(tmp_path)
+    quality.request('做一个森林小屋')
+    observe(quality, 'write', {'path': 'index.html', 'content': RENDER_HTML + ' ' * 900})
+    assert quality.active and quality.graphics
+    assert '【图形/3D 场景验收】' in quality.reminder()
+
+
+def test_graphics_delivery_requires_measured_metrics_even_without_vision(tmp_path):
+    quality = UIQuality(tmp_path)
+    quality.request('做一个 3D 小岛场景')
+    quality.set_visual_tools({'run', 'verify_task'})   # 没有 read_image / review_ui
+    observe(quality, 'write', {'path': 'index.html', 'content': RENDER_HTML})
+    report = receipt(tmp_path, visuals=False)
+    observe(quality, 'run', result=command_result(report), tool_id='tested')
+    verified(quality, report)
+    missing = quality.assessment()['missing']
+    assert missing and missing[0].startswith('画面指标未测')
+    # 指标缺失必须能被补救，不能因为「没有读图通道」就直接放弃。
+    assert quality.can_recover()
+
+
+def test_graphics_delivery_passes_with_measured_metrics_and_real_canvas(tmp_path):
+    quality = UIQuality(tmp_path)
+    quality.request('做一个低多边形 3D 场景')
+    quality.set_visual_tools({'run', 'verify_task'})
+    observe(quality, 'write', {'path': 'index.html', 'content': RENDER_HTML})
+    report = receipt(tmp_path, visuals=True, canvas={
+        'buffer_width': 2560, 'buffer_height': 1600, 'css_width': 1280, 'css_height': 800,
+        'device_pixel_ratio': 2})
+    observe(quality, 'run', result=command_result(report), tool_id='tested')
+    verified(quality, report)
+    assert quality.assessment()['status'] == 'checked', quality.assessment()
+
+
+class Writer:
+    name = model = 'offline'
+    context_window = 128000
+
+    def __init__(self):
+        self.requests = []
+
+    async def stream(self, request):
+        self.requests.append(request)
+        yield TextDelta('ready')
+        yield StreamEnd(stop_reason='stop')
+
+
+def guides(request):
+    return [json.loads(message.content.split('\n', 2)[2])['active_skills']
+            for message in request.messages if message.content.startswith('## Active Skills\n')]
+
+
+def test_graphics_guide_is_injected_for_scene_requests(tmp_path):
+    catalog = Catalog.load(tmp_path, user_dir=tmp_path / 'skills')
+    assert 'graphics' in catalog.names()
+    registry = new_default_registry(tmp_path)
+    active = ActiveSkills()
+    registry.register(LoadSkillTool(catalog, active, registry))
+    writer = Writer()
+    agent = Agent(writer, registry, 'system', active_skills=active)
+    conversation = Conversation()
+    conversation.add_user('做一个低多边形 3D 林间小屋场景')
+
+    async def collect():
+        return [event async for event in agent.run(conversation)]
+
+    events = asyncio.run(collect())
+    assert not [event.err for event in events if event.err]
+    names = [item['name'] for item in guides(writer.requests[0])[0]]
+    assert 'graphics' in names and 'frontend' in names
+    body = next(item['body'] for item in guides(writer.requests[0])[0] if item['name'] == 'graphics')
+    assert 'setPixelRatio' in body and 'castShadow' in body
+
+
+# ── 真浏览器接线：画面断言必须真的出现在回执里 ─────────────────────────────
+
+SCENE = '''<!doctype html><html><meta charset="utf-8"><title>scene</title>
+<style>html,body{margin:0;height:100%;overflow:hidden}canvas{display:block;width:100%;height:100%}</style>
+<canvas id="scene" width="{width}" height="{height}"></canvas>
+<div id="state">menu</div>
+<script>
+const canvas = document.querySelector('#scene');
+const ctx = canvas.getContext('2d');
+const sky = ctx.createLinearGradient(0, 0, 0, canvas.height);
+sky.addColorStop(0, '#8ecae6'); sky.addColorStop(1, '#386641');
+ctx.fillStyle = sky; ctx.fillRect(0, 0, canvas.width, canvas.height);
+for (let i = 0; i < 20; i += 1) {
+  ctx.fillStyle = `hsl(${i * 18}, 70%, ${30 + (i % 3) * 15}%)`;
+  ctx.fillRect(i * 40, 40, 30, 60);
+}
+document.querySelector('#state').onclick = () => document.querySelector('#state').textContent = 'on';
+</script>'''
+
+
+def scene_plan():
+    steps = [{'action': 'click', 'selector': '#state'},
+             {'action': 'expect', 'selector': '#state', 'text': 'on', 'name': '点击切换场景状态'}]
+    return {'steps': steps, 'mobile_steps': steps}
+
+
+@pytest.fixture
+def preview_server():
+    from codepulse.tool.static_preview import previews
+    yield
+    previews.close()
+
+
+def serve(tmp_path, name, width, height):
+    (tmp_path / name).write_text(SCENE.replace('{width}', str(width)).replace('{height}', str(height)),
+                                 encoding='utf-8')
+    registry = new_default_registry(tmp_path)
+    result = asyncio.run(registry.execute('start_preview', {'path': name}))
+    assert not result.is_error, result.content
+    return json.loads(result.content)['url']
+
+
+def test_browser_receipt_carries_visual_metrics_for_a_fullscreen_canvas(tmp_path, preview_server):
+    from codepulse.ui_test import run_plan
+    url = serve(tmp_path, 'scene.html', 1280, 800)
+    report = run_plan(url, scene_plan(), tmp_path / 'shots')
+    visual = [check for viewport in report['viewports'] for check in viewport['checks']
+              if check['kind'] == 'visual']
+    assert len(visual) == 2 and all(check['passed'] for check in visual)
+    assert visual[0]['metrics']['canvas']['coverage'] >= 0.4
+    # 纯展示场景没有两处交互，指标可以顶替——回执必须能被校验通过。
+    assert ui_test_evidence(Result(json.dumps({'exit_code': 0, 'output_complete': True,
+                                               'stdout': RECEIPT_PREFIX + json.dumps(report)})), Path)
+
+
+def test_blurry_canvas_blocks_the_receipt_with_an_actionable_reason(tmp_path, preview_server):
+    from codepulse.ui_test import run_plan
+    url = serve(tmp_path, 'blurry.html', 320, 200)
+    with pytest.raises(AssertionError, match='setPixelRatio'):
+        run_plan(url, scene_plan(), tmp_path / 'shots')

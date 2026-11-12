@@ -1,0 +1,133 @@
+"""截图像素指标：给「看起来对不对」提供可计算的证据。
+
+`ui_quality` 原有的断言只覆盖交互与布局——「点得开、没被裁切」。画面本身
+（灰平、白屏、糊）过去只能靠视觉模型主观判断，没有读图通道的环境因此静默免检。
+
+本模块只用 Pillow，给出一条与分辨率无关的判定链：
+
+1. **空画面**：近黑/近白像素占比 ≥ 98.5% → 白屏、黑屏、还在加载。
+2. **灰平**：亮度 p95 - p5 < 0.18 → 渲染出来了但没有层次（低多边形场景最常见的失败）。
+3. **糊**：不靠像素统计猜，靠 ``canvas`` 后备缓冲与 CSS 尺寸的比例判
+   （见 :func:`canvas_failure`）。这是「画布没跟设备像素比」的直接证据，
+   比任何模糊度指标都准。
+
+饱和度与高频能量只作参考项（:func:`judge` 的 warnings）：扁平设计本来就低饱和、
+低高频，用它们做硬闸门会误伤。
+"""
+from __future__ import annotations
+
+from PIL import Image, ImageChops, ImageFilter, ImageStat
+
+STAT_SIDE = 480
+EDGE_SIDE = 960
+
+# 只判「明显不对劲」，不参与风格判断。
+# 灰平画面 contrast 通常 < 0.12；正常日照场景 > 0.35（实测林间小屋 0.66）。
+MIN_CONTRAST = 0.18
+BLANK_RATIO = 0.985
+# canvas 后备缓冲不得小于 CSS 尺寸 × 设备像素比的 90%。
+MIN_CANVAS_RATIO = 0.9
+
+
+def _fit(image: Image.Image, side: int) -> Image.Image:
+    if max(image.size) <= side:
+        return image
+    scale = side / max(image.size)
+    size = (max(1, round(image.width * scale)), max(1, round(image.height * scale)))
+    return image.resize(size, Image.BOX)
+
+
+def _percentile(histogram: list[int], fraction: float) -> int:
+    total = sum(histogram)
+    if not total:
+        return 0
+    target = total * fraction
+    seen = 0
+    for value, count in enumerate(histogram):
+        seen += count
+        if seen >= target:
+            return value
+    return 255
+
+
+def measure(path) -> dict:
+    """Return resolution-independent statistics for one screenshot.
+
+    ``canvas`` 由 :mod:`codepulse.ui_test` 在浏览器里读出后合并进来，
+    因此这里的返回值既可以是纯图片统计，也可以是「图片统计 + 画布事实」。
+    """
+    with Image.open(path) as source:
+        image = source.convert('RGB')
+    luma = _fit(image, STAT_SIDE).convert('L')
+    histogram = luma.histogram()
+    total = sum(histogram) or 1
+    p1, p5, p50, p95, p99 = (_percentile(histogram, q) for q in (0.01, 0.05, 0.5, 0.95, 0.99))
+    # 高频能量用高低频差值算：Pillow 的 3×3 有符号核在 L 模式会按无符号回绕，
+    # ImageChops.difference 不会有这个问题。
+    edges = _fit(image, EDGE_SIDE).convert('L')
+    detail = ImageChops.difference(edges, edges.filter(ImageFilter.GaussianBlur(1)))
+    sharpness = min(1.0, (ImageStat.Stat(detail).var[0] ** 0.5) / 255 * 6)
+    return {
+        'width': image.width,
+        'height': image.height,
+        'luma_p1': round(p1 / 255, 4),
+        'luma_p5': round(p5 / 255, 4),
+        'luma_p50': round(p50 / 255, 4),
+        'luma_p95': round(p95 / 255, 4),
+        'luma_p99': round(p99 / 255, 4),
+        'dark_ratio': round(sum(histogram[:21]) / total, 4),
+        'bright_ratio': round(sum(histogram[235:]) / total, 4),
+        'contrast': round((p95 - p5) / 255, 4),
+        'saturation': round(ImageStat.Stat(image.convert('HSV').getchannel('S')).mean[0] / 255, 4),
+        'sharpness': round(sharpness, 4),
+    }
+
+
+def canvas_failure(canvas) -> str | None:
+    """Blurry-canvas evidence from real browser facts, not from pixels."""
+    if not isinstance(canvas, dict):
+        return None
+    width, height = canvas.get('buffer_width'), canvas.get('buffer_height')
+    css_width, css_height = canvas.get('css_width'), canvas.get('css_height')
+    dpr = canvas.get('device_pixel_ratio') or 1
+    if not all(isinstance(value, (int, float)) and value > 0
+               for value in (width, height, css_width, css_height, dpr)):
+        return None
+    expected = max(css_width * dpr, css_height * dpr)
+    actual = max(width, height)
+    if actual >= expected * MIN_CANVAS_RATIO:
+        return None
+    ratio = actual / expected
+    return (f'canvas 后备缓冲 {int(actual)} 只有 CSS {int(max(css_width, css_height))}×dpr {dpr:g} '
+            f'的 {ratio:.0%}，画面会被拉伸变糊；设置 '
+            'renderer.setPixelRatio(Math.min(devicePixelRatio, 2)) 并让 CSS 尺寸与画布同步')
+
+
+def judge(metrics: dict) -> dict:
+    """Turn statistics into blocking failures and non-blocking warnings."""
+    failures, warnings = [], []
+    if metrics['dark_ratio'] >= BLANK_RATIO or metrics['bright_ratio'] >= BLANK_RATIO:
+        failures.append('画面接近纯色，可能白屏、黑屏或渲染尚未开始')
+    if metrics['contrast'] < MIN_CONTRAST:
+        failures.append(f"亮度层次不足（对比 {metrics['contrast']:.2f} < {MIN_CONTRAST}），画面灰平")
+    blur = canvas_failure(metrics.get('canvas'))
+    if blur:
+        failures.append(blur)
+    if metrics['saturation'] < 0.10:
+        warnings.append(f"平均饱和度很低（{metrics['saturation']:.2f}），确认是有意的单色调设计")
+    if metrics['sharpness'] < 0.01 and metrics['contrast'] >= 0.30:
+        warnings.append('画面高频细节偏少，确认不是整体失焦')
+    return {'passed': not failures, 'failures': failures, 'warnings': warnings}
+
+
+def summarize(metrics: dict) -> str:
+    """One line for receipts and reminders."""
+    parts = [f"对比 {metrics['contrast']:.2f}", f"饱和 {metrics['saturation']:.2f}",
+             f"近黑 {metrics['dark_ratio']:.2f}", f"近白 {metrics['bright_ratio']:.2f}",
+             f"亮度 p5/p95 {metrics['luma_p5']:.2f}/{metrics['luma_p95']:.2f}"]
+    canvas = metrics.get('canvas')
+    if isinstance(canvas, dict) and canvas.get('css_width'):
+        dpr = canvas.get('device_pixel_ratio') or 1
+        parts.append(f"canvas {int(canvas.get('buffer_width') or 0)}/"
+                     f"{int(max(canvas['css_width'], canvas.get('css_height') or 0) * dpr)}")
+    return ' · '.join(parts)

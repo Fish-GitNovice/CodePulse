@@ -9,7 +9,29 @@ import uuid
 from urllib.parse import urlsplit
 
 from .automation.browser import http_url
+from .ui_metrics import judge, measure, summarize
 from .ui_quality import RECEIPT_PREFIX
+
+
+_CANVAS_FACTS = '''() => {
+    const canvas = document.querySelector('canvas');
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    return {css_width: canvas.clientWidth, css_height: canvas.clientHeight,
+            buffer_width: canvas.width, buffer_height: canvas.height,
+            device_pixel_ratio: window.devicePixelRatio || 1,
+            rect_width: rect.width, rect_height: rect.height,
+            viewport_width: innerWidth, viewport_height: innerHeight,
+            coverage: (rect.width * rect.height) / Math.max(1, innerWidth * innerHeight)};
+}'''
+
+
+def canvas_facts(page):
+    """Canvas backbuffer vs CSS size; the direct evidence for a blurry render."""
+    try:
+        return page.evaluate(_CANVAS_FACTS)
+    except Exception:
+        return None
 
 
 def _check_layout(page, selectors):
@@ -131,7 +153,15 @@ def run_plan(url, plan, output):
                             capture(step['name'], 'state', step.get('selector'))
                         else:
                             raise ValueError(f'不支持的步骤：{action}')
-                    if len(checks) < 2:
+                    # 画面验收：画布占屏 ≥40% 才默认量（3D 场景、游戏、全屏可视化）；
+                    # 内联小 canvas（图表、图标）不自动上画质口径。plan 写
+                    # "visual": true/false 可显式开关。
+                    facts = canvas_facts(page)
+                    wants_visual = plan.get('visual')
+                    if wants_visual is None:
+                        wants_visual = bool(facts) and (facts.get('coverage') or 0) >= 0.4
+                    # 纯展示的 canvas 场景没有两处可交互，画面指标可以顶替交互断言。
+                    if len(checks) < 2 and not (wants_visual and facts):
                         raise ValueError('每个视口至少验证两条真实交互路径')
                     if not _check_layout(page, selectors):
                         raise AssertionError(f'{width}px 视口出现横向溢出或 canvas/指定元素被裁切')
@@ -140,6 +170,16 @@ def run_plan(url, plan, output):
                         raise AssertionError('浏览器运行错误：' + '\n'.join(errors)[:2000])
                     shot = output / f'{width}x{height}.png'
                     page.screenshot(path=str(shot))
+                    if wants_visual:
+                        metrics = measure(shot)
+                        if facts:
+                            metrics['canvas'] = facts
+                        verdict = judge(metrics)
+                        checks.append({'name': '画面指标：' + summarize(metrics), 'kind': 'visual',
+                                       'passed': verdict['passed'], 'metrics': metrics,
+                                       'failures': verdict['failures']})
+                        if not verdict['passed']:
+                            raise AssertionError('画面指标未达标：' + '；'.join(verdict['failures']))
                     report['viewports'].append({'width': width, 'height': height,
                                                 'screenshot': str(shot), 'screenshots': captures, 'checks': checks})
                 except Exception:
