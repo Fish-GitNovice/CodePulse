@@ -61,6 +61,13 @@ WORKSPACE_RESIZE_GRIP = 8
 # 各朝内容区收一个圆角，中间的壁纸从缺口透出来。
 WORKSPACE_CORNER_RADIUS = 16
 
+# 「预览」要真渲染的文件类型：交给 Chromium（`HtmlPreview`），不走 QTextDocument。
+HTML_SUFFIXES = {".html", ".htm"}
+
+
+def is_html_file(path) -> bool:
+    return path is not None and Path(path).suffix.lower() in HTML_SUFFIXES
+
 
 def workspace_outline_path(painter, rect, radius: float = WORKSPACE_CORNER_RADIUS) -> QPainterPath:
     """右侧栏面板的轮廓：左上角圆角，其余三角保持直角。
@@ -800,6 +807,9 @@ class FileWorkspace(QWidget):
         self.active_path = None
         self._preview_stamp = None
         self._preview_kind = None
+        # `.html` 的「预览」另走 Chromium（见 `_html_page`）：首个网页产物打开时
+        # 才创建，没用过网页的人不必为它付启动开销。
+        self._html_preview_page = None
         self._image = None
         self.fit, self.zoom = True, 100
         self.change_rows = []
@@ -1397,6 +1407,8 @@ class FileWorkspace(QWidget):
         if self._preview_kind == "text":
             self._render_document()
             self.document_preview.refresh_markdown_colors()
+        if self._html_preview_page is not None:
+            self._html_preview_page.sync_theme()
         self.file_model.dark = self.dark
         self.project_mark.setIcon(icon("directory", muted, self.devicePixelRatioF(), size=16))
         self.project_mark.setIconSize(QSize(16, 16))
@@ -1819,7 +1831,7 @@ class FileWorkspace(QWidget):
                 rendered = suffix in {".md", ".markdown", ".html", ".htm"}
                 self.view_modes.setTabEnabled(0, rendered)
                 self.view_modes.setTabEnabled(1, True)
-                if rendered:
+                if suffix in {".md", ".markdown"}:
                     self._render_document()
                 self.view_modes.setCurrentIndex(0 if rendered else 1)
                 self._change_view_mode(self.view_modes.currentIndex())
@@ -1882,6 +1894,18 @@ class FileWorkspace(QWidget):
         elif self._preview_kind == "video" and hasattr(self, "video_preview"):
             self.pages.setCurrentWidget(self.video_preview)
         elif self._preview_kind == "text":
+            if is_html_file(self.active_path):
+                # `.html` 的「预览」是 Chromium：QTextDocument 不执行脚本，
+                # canvas / 模块脚本页面在那里只剩一张空页（见 `HtmlPreview`）。
+                if index == 0:
+                    page = self._html_page()
+                    page.load(self.active_path)
+                    self.pages.setCurrentWidget(page)
+                else:
+                    if self._html_preview_page is not None:
+                        self._html_preview_page.stop()
+                    self.pages.setCurrentWidget(self.text)
+                return
             self.pages.setCurrentWidget(self.document_text if getattr(self, '_textual_document', False) else
                                         self.document_preview if index == 0 else self.text)
         elif self._preview_kind == 'pdf' and hasattr(self, 'paginated_preview'):
@@ -1902,10 +1926,15 @@ class FileWorkspace(QWidget):
         self.host._set_status('排版预览不可用：' + error)
 
     def _render_document(self):
+        """把 Markdown 贴进 QTextDocument。
+
+        `.html` 不在这里渲染：QTextDocument 只贴静态文字，脚本不跑、canvas 是空的，
+        单文件网页产物在那边就是一张空页。网页走 `_change_view_mode` 里的 Chromium。
+        """
         if self.active_path is None:
             return
         suffix = self.active_path.suffix.lower()
-        if suffix not in {".md", ".markdown", ".html", ".htm"}:
+        if suffix not in {".md", ".markdown"}:
             return
         # QTextDocument.revision also changes when a theme updates formatting.
         # Compare the source itself so style-only changes cannot trigger parsing.
@@ -1917,11 +1946,16 @@ class FileWorkspace(QWidget):
         # document forced a full Markdown/HTML parse on every theme change.
         self.document_preview.document().setDefaultStyleSheet(
             "body { font-size:16px; } pre, code { font-family:Consolas; }")
-        if suffix in {".md", ".markdown"}:
-            self.document_preview.setMarkdown(source)
-        else:
-            self.document_preview.setHtml(source)
+        self.document_preview.setMarkdown(source)
         self._document_render_signature = signature
+
+    def _html_page(self):
+        """按需创建的 Chromium 预览页；`HtmlPreview` 自己管组件缺失与加载失败。"""
+        if self._html_preview_page is None:
+            from codepulse.desktop.workspace.desktop_workspace_browser import HtmlPreview
+            self._html_preview_page = HtmlPreview(self.pages)
+            self.pages.addWidget(self._html_preview_page)
+        return self._html_preview_page
 
     def _search_changed(self, text):
         if self._showing_changes:
@@ -2104,6 +2138,9 @@ class FileWorkspace(QWidget):
         page = self.pages.currentWidget()
         if page is self.changes_page:
             return self.diff
+        if self._html_preview_page is not None and page is self._html_preview_page:
+            # 网页预览页里没有可选文字（渲染结果不是文本）：复制退回到源码。
+            return self.text
         if page is self.document_preview:
             return self.document_preview
         if page is self.text:
@@ -2265,6 +2302,8 @@ class FileWorkspace(QWidget):
         self.breadcrumb.hide()
         self.code_find.hide()
         self._showing_changes = kind == self.TAB_CHANGES
+        if self._html_preview_page is not None and kind != self.TAB_FILE:
+            self._html_preview_page.stop()
         self._sync_viewer_bar(kind)
         self.attach_button.setEnabled(False)
         self.view_modes.setTabEnabled(0, False)
@@ -2348,6 +2387,9 @@ class FileWorkspace(QWidget):
 
     def _load_preview(self, path):
         self._showing_changes = False
+        if self._html_preview_page is not None and not is_html_file(path):
+            # 换到别的文件：网页预览页要停下，页面里的动画循环不该在后台继续跑。
+            self._html_preview_page.stop()
         self._leave_compact_explorer()
         self._place_change_list()
         self.active_path = path
@@ -2609,7 +2651,7 @@ class FileWorkspace(QWidget):
             cursor = self.document_preview.textCursor()
             if cursor.hasSelection():
                 key = str(self.active_path) + ' (预览选区)'
-                content = (f'文件：{self.active_path}\n来源：Markdown / HTML 预览选区\n\n'
+                content = (f'文件：{self.active_path}\n来源：Markdown 预览选区\n\n'
                            + cursor.selectedText().replace('\u2029', '\n'))
                 self._attach_text(key, content)
                 return
@@ -2856,6 +2898,8 @@ class FileWorkspace(QWidget):
 
     def shutdown(self):
         self._closed = True
+        if self._html_preview_page is not None:
+            self._html_preview_page.stop()
         if hasattr(self, 'paginated_preview'):
             self.paginated_preview.shutdown()
         if hasattr(self, "video_preview"):

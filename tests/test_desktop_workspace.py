@@ -514,6 +514,22 @@ def test_file_tree_opens_real_file(window):
     wait_until(lambda: workspace.text.toPlainText() == "opened from tree")
 
 
+def open_static_document(workspace, markup):
+    """把 HTML 片段喂给静态文档预览（`QTextDocument`），返回该控件。
+
+    `.html` 文件的「预览」已经改走 Chromium（见 `HtmlPreview`）——宽表格、
+    背景色这类"静态排版"用例不该再借一份 html 文件当载体，直接在文档控件上
+    喂同一段标记即可，测的还是滚动条与像素那几条断言。
+    """
+    stub = Path(workspace.host.project) / 'static-document.md'
+    stub.write_text('# 静态文档\n', encoding='utf-8')
+    workspace.open_file(stub)
+    wait_until(lambda: workspace.pages.currentWidget() is workspace.document_preview)
+    preview = workspace.document_preview
+    preview.setHtml(markup)
+    return preview
+
+
 def test_quick_close_reopen_and_keyboard_toggle(window):
     path = window.project / "readme.md"
     path.write_text("# Preview", encoding="utf-8")
@@ -539,12 +555,9 @@ def test_document_scrollbars_match_transcript_geometry_hover_and_fade(window, qa
 
     window._apply_settings(replace(window.preferences, theme=mode), changed_fields={'theme'})
     workspace = window.file_workspace
-    path = window.project / 'wide-preview.html'
-    path.write_text('<table width="3000">' + ('<tr><td>RiskGuard</td><td>Directory</td></tr>' * 100)
-                    + '</table>', encoding='utf-8')
-    workspace.open_file(path)
-    wait_until(lambda: workspace.pages.currentWidget() is workspace.document_preview)
-    preview = workspace.document_preview
+    preview = open_static_document(
+        workspace,
+        '<table width="3000">' + ('<tr><td>RiskGuard</td><td>Directory</td></tr>' * 100) + '</table>')
     vertical, horizontal = preview.verticalScrollBar(), preview.horizontalScrollBar()
     wait_until(lambda: vertical.maximum() > 0 and horizontal.maximum() > 0)
     for bar, orientation in ((vertical, Qt.Orientation.Vertical), (horizontal, Qt.Orientation.Horizontal)):
@@ -635,15 +648,13 @@ def test_document_scrollbars_overlay_content_without_edge_strips(window, qapp, m
     window._apply_settings(replace(window.preferences, theme=mode, scrollbar_width=28),
                            changed_fields={'theme', 'scrollbar_width'})
     workspace = window.file_workspace
-    path = window.project / 'edge-to-edge.html'
     fill = '#e0e7ed' if mode == 'light' else '#303842'
-    path.write_text(f'<table width="3000" bgcolor="{fill}" cellspacing="0" cellpadding="0">'
-                    + '<tr><td height="32">Content under the scrollbar</td></tr>' * 100
-                    + '</table>', encoding='utf-8')
-    workspace.open_file(path)
-    preview = workspace.document_preview
-    wait_until(lambda: workspace.pages.currentWidget() is preview
-               and preview.horizontalScrollBar().maximum() > 0)
+    preview = open_static_document(
+        workspace,
+        f'<table width="3000" bgcolor="{fill}" cellspacing="0" cellpadding="0">'
+        + '<tr><td height="32">Content under the scrollbar</td></tr>' * 100
+        + '</table>')
+    wait_until(lambda: preview.horizontalScrollBar().maximum() > 0)
     qapp.processEvents()
     viewport = preview.viewport().geometry()
     # Both edges belong to the actual content viewport, even with a wide grab
@@ -676,11 +687,11 @@ def test_document_scrollbars_overlay_content_without_edge_strips(window, qapp, m
     wait_until(lambda: preview.verticalScrollBar().isHidden() and preview.horizontalScrollBar().isHidden())
 
 
-@pytest.mark.parametrize('suffix', ['.md', '.html'])
-def test_document_preview_background_matches_workspace_canvas(window, qapp, suffix):
-    path = window.project / ('preview-background' + suffix)
-    path.write_text('# 文档标题\n\n正文。' if suffix == '.md' else '<h1>文档标题</h1><p>正文。</p>',
-                    encoding='utf-8')
+def test_document_preview_background_matches_workspace_canvas(window, qapp):
+    # 只覆盖 Markdown：`.html` 的「预览」是 Chromium 页面，不再是 QTextDocument
+    # （见 test_html_preview_runs_scripts_inside_the_panel）。
+    path = window.project / 'preview-background.md'
+    path.write_text('# 文档标题\n\n正文。', encoding='utf-8')
     workspace = window.file_workspace
     workspace.open_file(path)
     wait_until(lambda: workspace.pages.currentWidget() is workspace.document_preview)
@@ -703,6 +714,50 @@ def test_document_preview_background_matches_workspace_canvas(window, qapp, suff
     workspace.set_open(True)
     qapp.processEvents()
     assert preview_background() == theme.token_color('canvas')
+
+
+def test_html_preview_runs_scripts_inside_the_panel(window, qapp):
+    """`.html` 的「预览」必须是真渲染：canvas 要画出来，脚本要跑。
+
+    QTextDocument 只贴静态文字——单文件网页产物（Three.js 场景之类）在它那里
+    是一张纯黑的空页。用户双击产物卡片看到空面板，以为文件坏了。
+    """
+    scene = window.project / 'scene.html'
+    scene.write_text(
+        '<!doctype html><html><head><meta charset="utf-8"><title>场景</title></head>'
+        '<body style="margin:0;background:#05060a">'
+        '<canvas id="c" width="200" height="120"></canvas>'
+        '<script>const g=document.getElementById("c").getContext("2d");'
+        'g.fillStyle="#ffcc66";g.fillRect(0,0,200,120);'
+        'document.title="绘制完成";</script></body></html>', encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.open_file(scene)
+    wait_until(lambda: workspace._preview_kind == 'text', timeout=12)
+    assert workspace.view_modes.isTabEnabled(0)
+    preview = workspace.pages.currentWidget()
+    assert preview is workspace._html_preview_page
+    wait_until(lambda: preview.view is not None and preview.view.title() == '绘制完成', timeout=20)
+
+    probe = {}
+    preview.view.page().runJavaScript(
+        '(function(){const c=document.getElementById("c");const d=c.getContext("2d")'
+        '.getImageData(50,50,1,1).data;return [d[0],d[1],d[2]].join(",");})()',
+        0, lambda value: probe.setdefault('pixel', value))
+    wait_until(lambda: probe.get('pixel') == '255,204,102', timeout=20)
+
+    # 「代码」仍然是源码，两个视图互不影响。
+    workspace.view_modes.setCurrentIndex(1)
+    qapp.processEvents()
+    assert workspace.pages.currentWidget() is workspace.text
+    assert '<canvas id="c"' in workspace.text.toPlainText()
+    workspace.view_modes.setCurrentIndex(0)
+    qapp.processEvents()
+    assert workspace.pages.currentWidget() is preview
+    # 网页预览里没有可选文字：查找要落到「代码」上，否则按钮点了没反应。
+    workspace.code_find.open()
+    qapp.processEvents()
+    assert workspace.pages.currentWidget() is workspace.text
+    assert workspace.code_find.isVisible()
 
 
 def test_markdown_preview_preserves_structure_code_spacing_and_original_source(window, qapp):
@@ -944,10 +999,10 @@ def test_markdown_reading_page_centers_on_expand_and_reflows_after_restore(windo
     panel.view_modes.setCurrentIndex(1)
     assert panel.text.toPlainText() == source
     panel.view_modes.setCurrentIndex(0)
-    html = window.project / 'after-markdown.html'
-    html.write_text('<p>HTML preview</p>', encoding='utf-8')
-    panel.open_file(html)
-    wait_until(lambda: preview.toPlainText() == 'HTML preview')
+    # 换成非 Markdown 的静态文档时不该继续按阅读页留白（`.html` 文件已改走
+    # Chromium，这条复位语义仍由静态文档控件自己负责）。
+    panel.document_preview.setHtml('<p>HTML preview</p>')
+    assert preview.toPlainText() == 'HTML preview'
     assert preview.document().rootFrame().frameFormat().leftMargin() == 16
 
 

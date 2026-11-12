@@ -425,8 +425,15 @@ class CodeFind(QWidget):
         self.shortcut.activated.connect(self.open)
 
     def open(self):
-        if self.owner.viewer.isHidden() or self.owner.pages.currentWidget() not in (
-            self.owner.text, self.owner.document_preview, self.owner.changes_page
+        owner = self.owner
+        page = owner.pages.currentWidget()
+        if page is getattr(owner, '_html_preview_page', None):
+            # 网页预览里选不中文字（渲染结果不是文本）：切到「代码」再搜，
+            # 命中高亮才看得见。否则这个按钮点了什么都不会发生。
+            owner.view_modes.setCurrentIndex(1)
+            page = owner.pages.currentWidget()
+        if owner.viewer.isHidden() or page not in (
+            owner.text, owner.document_preview, owner.changes_page
         ):
             return
         self.show()

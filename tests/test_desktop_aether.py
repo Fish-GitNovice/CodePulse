@@ -150,15 +150,19 @@ def test_artifact_preview_and_code_switch_without_changing_source(window, suffix
     panel.open_file(path)
     for _ in range(60):
         QTest.qWait(20)
-        if panel._preview_kind == "text":
+        if panel._preview_kind == "text" and panel.pages.currentWidget() is not panel.text:
             break
-    assert panel.pages.currentWidget() is panel.document_preview
-    assert "Document title" in panel.document_preview.toPlainText()
+    # Markdown 走 QTextDocument；`.html` 的「预览」是 Chromium（见 HtmlPreview）。
+    assert panel.pages.currentWidget() is (
+        panel.document_preview if suffix == ".md" else panel._html_preview_page)
     panel.view_modes.setCurrentIndex(1)
     assert panel.pages.currentWidget() is panel.text
     assert panel.text.toPlainText() == source
     panel.view_modes.setCurrentIndex(0)
     window.apply_theme(theme.DARK)
     settle(window)
-    assert "Document title" in panel.document_preview.toPlainText()
+    if suffix == ".md":
+        assert "Document title" in panel.document_preview.toPlainText()
+    else:
+        assert panel.pages.currentWidget() is panel._html_preview_page
     assert path.read_text(encoding="utf-8") == source

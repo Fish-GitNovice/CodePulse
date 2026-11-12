@@ -76,6 +76,94 @@ def browser_url(raw, root):
     return QUrl('https://www.google.com/search?q=' + bytes(QUrl.toPercentEncoding(text)).decode())
 
 
+class HtmlPreview(QWidget):
+    """`.html` 文件标签页的「预览」：交给真正的 Chromium 渲染。
+
+    `DocumentPreview`（QTextDocument）只贴静态文字：canvas、`<script>`、模块脚本、
+    外链样式全都不执行。单文件网页产物（Three.js 小场景、交互 demo）在那边就是
+    一片纯黑或纯白的空页——用户双击产物卡片，看到的是空面板，以为文件坏了。
+
+    这里复用右侧浏览器同一套 `QWebEngineView`：`file://` 直接加载、页面里的 JS
+    照常跑；独立 `QWebEngineProfile`，不与「浏览器」标签页共享 cookie 与历史。
+    「代码」标签页仍然显示源码，两个视图并存互不影响。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName('workspaceHtmlPreview')
+        self.view = None
+        self.profile = None
+        self.path = None
+        self._requested = QUrl()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.hint = QLabel()
+        self.hint.setObjectName('workspaceHtmlPreviewHint')
+        self.hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.hint.setWordWrap(True)
+        self.hint.setTextFormat(Qt.TextFormat.PlainText)
+        self.hint.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        theme.style_widget(self.hint, 'QLabel { background:transparent; border:0; color:@muted;'
+                                       ' padding:24px; font-size:13px; }')
+        self.hint.hide()
+        layout.addWidget(self.hint, 1)
+
+    def _ensure_view(self):
+        if self.view is not None:
+            return self.view
+        try:
+            from PySide6.QtWebEngineWidgets import QWebEngineView
+            from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
+        except ImportError:
+            self._message('浏览器组件未安装，无法渲染此页面；可切到「代码」查看源码。')
+            return None
+        view = QWebEngineView(self)
+        self.profile = QWebEngineProfile(view)
+        view.setPage(QWebEnginePage(self.profile, view))
+        view.loadFinished.connect(self._load_finished)
+        self.view = view
+        self.layout().addWidget(view, 1)
+        self.sync_theme()
+        return view
+
+    def load(self, path):
+        """把文件交给 Chromium；同一视图复用，切文件只是换地址。"""
+        self.path = Path(path)
+        view = self._ensure_view()
+        if view is None:
+            return False
+        self._requested = QUrl.fromLocalFile(str(self.path))
+        self.hint.hide()
+        view.show()
+        view.setUrl(self._requested)
+        return True
+
+    def stop(self):
+        """离开标签页时停掉页面里的动画循环，别让它在后台继续烧 CPU。"""
+        if self.view is not None:
+            self.view.stop()
+
+    def sync_theme(self):
+        if self.view is not None:
+            self.view.page().setBackgroundColor(theme.token_color('canvas'))
+
+    def _message(self, text):
+        self.hint.setText(text)
+        self.hint.show()
+        if self.view is not None:
+            self.view.hide()
+
+    def _load_finished(self, ok):
+        if ok or self.view is None or not self.isVisible():
+            return
+        # 被新的 load() 顶掉时 Chromium 也会发一次失败；此时地址已经是新页面、
+        # 或者新页面正在加载，都不是"渲染失败"，别弹假的错误。
+        if self.view.url() != self._requested or self.view.page().isLoading():
+            return
+        self._message(f'无法渲染此页面：{self.path}\n可切到「代码」查看源码。')
+
+
 class WorkspaceBrowser(QWidget):
     def __init__(self, owner):
         super().__init__()
