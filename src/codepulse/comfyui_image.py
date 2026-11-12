@@ -16,6 +16,7 @@ import uuid
 import httpx
 
 from .config import ConfigError, _expand_env_refs
+from .image_generation import ImageGenerationError
 
 MAX_WORKFLOW_BYTES = 4 * 1024 * 1024
 MAX_JSON_BYTES = 4 * 1024 * 1024
@@ -26,6 +27,22 @@ HISTORY_ITEMS = 20
 # 跨公网/隧道时单次建连就要 2–3 秒，10 秒的默认值会让"其实连得上"的机器报超时。
 PROBE_TIMEOUT = 30
 OUTPUT_CLASSES = {"SaveImage", "PreviewImage"}
+
+
+class WorkflowUnavailable(ImageGenerationError):
+    """连得上服务，但工作流推断不出来（缺历史、输出/提示词不唯一、依赖参考图）。
+
+    这一类失败**不是连接问题**：`system_stats` 已经回了，密码也对。把它当成
+    「连接失败」会让用户去查网络和防火墙，而真正要做的是导入一张工作流。
+    """
+
+
+class NoGenerationHistory(WorkflowUnavailable):
+    """能连上，但服务的历史里没有可复用的出图记录。
+
+    ComfyUI 的 `/history` 只活在进程内存里，重启即空，所以这是新装服务的常态，
+    不能让用户以为自己地址填错了。
+    """
 
 
 def split_credentials(address):
@@ -283,66 +300,66 @@ def _dependencies(workflow, roots):
     return found
 
 
-def settings_from_history(address, history, *, media="image", auth=None):
-    """Reuse the latest successful image graph, without copying queue metadata.
-
-    Refuse ambiguous graphs rather than changing the wrong conditioning input
-    or silently falling back to an older, unrelated model/workflow.
-    """
-    from .image_generation import ImageGenerationError
+def _media_classes(media):
+    """媒体类型 → (输出节点类, 结果校验函数, 名字, 等待秒数)。"""
     if media == "video":
-        from .comfyui_video import OUTPUT_CLASSES as classes, video_reference as reference, validate_settings as validate
-        label, timeout = "视频", 3600
-        def has_output(node):
-            return any(isinstance(node.get(key), list) and any(
-                isinstance(ref, dict) and Path(str(ref.get("filename", ""))).suffix.lower() in {".mp4", ".webm", ".mkv"}
-                for ref in node[key]) for key in ("images", "gifs", "videos"))
-    else:
-        classes, reference, validate = OUTPUT_CLASSES, _image_reference, validate_settings
-        label, timeout = "图片", 600
-        def has_output(node):
-            return isinstance(node.get("images"), list) and any(
-                not isinstance(ref, dict) or Path(str(ref.get("filename", ""))).suffix.lower() not in {".mp4", ".webm", ".mkv"}
-                for ref in node["images"])
-    record = None
-    for candidate in reversed(list(history.values())):
-        if not isinstance(candidate, dict):
-            continue
-        status, outputs = candidate.get("status"), candidate.get("outputs")
-        if (isinstance(status, dict) and status.get("completed") is True
-                and status.get("status_str") == "success" and isinstance(outputs, dict)
-                and any(isinstance(node, dict) and has_output(node) for node in outputs.values())):
-            record = candidate
-            break
-    if record is None:
-        raise ImageGenerationError(
-            f"未找到最近可用的{label}生成记录：最近的 {HISTORY_ITEMS} 条历史里没有成功输出{label}的任务。"
-            f"ComfyUI 的历史只存在服务进程内存里，重启后会清空；请先在 ComfyUI 生成{label}，再点击连接并保存。")
-    prompt = record.get("prompt")
-    if not isinstance(prompt, list) or len(prompt) < 3:
-        raise ImageGenerationError("最近生成记录没有保留完整工作流，请先在 ComfyUI 重新生成，再连接。")
-    workflow = prompt[2]
+        from .comfyui_video import OUTPUT_CLASSES as video_classes
+        from .comfyui_video import validate_settings as video_validate
+        return video_classes, video_validate, "视频", 3600
+    return OUTPUT_CLASSES, validate_settings, "图片", 600
+
+
+def _has_output(node, media):
+    """这个输出节点的返回里是否真的产出了对应媒体的文件。"""
+    video_suffixes = {".mp4", ".webm", ".mkv"}
+    if media == "video":
+        return any(isinstance(node.get(key), list) and any(
+            isinstance(ref, dict) and Path(str(ref.get("filename", ""))).suffix.lower() in video_suffixes
+            for ref in node[key]) for key in ("images", "gifs", "videos"))
+    return isinstance(node.get("images"), list) and any(
+        not isinstance(ref, dict) or Path(str(ref.get("filename", ""))).suffix.lower() not in video_suffixes
+        for ref in node["images"])
+
+
+def settings_from_workflow(address, workflow, *, media="image", auth=None,
+                           history_outputs=None, verify_output=None):
+    """把一张 API 工作流变成可提交的配置。
+
+    手动导入工作流和"从历史里挑一张最近的图"最终要做的是同一件事：确定输出
+    节点、正向提示词和参数绑定。以前这套推断只活在历史记录里，所以历史一空
+    （ComfyUI 重启就清空）用户就彻底没有入口；现在两条路共用它。
+
+    `history_outputs` 是历史记录里的 outputs，只用来排除"节点在图上但那次没出
+    文件"的输出；手动导入时没有，按节点类型选。
+    """
+    classes, validate, label, timeout = _media_classes(media)
     validate_workflow(workflow)
-    outputs = [node_id for node_id, node in workflow.items()
-               if node["class_type"] in classes
-               and isinstance(record["outputs"].get(node_id), dict)
-               and has_output(record["outputs"][node_id])]
-    if len(outputs) > 1:
+    nodes = [node_id for node_id, node in workflow.items() if node["class_type"] in classes]
+    if history_outputs is not None:
+        nodes = [node_id for node_id in nodes
+                 if isinstance(history_outputs.get(node_id), dict)
+                 and _has_output(history_outputs[node_id], media)]
+    if len(nodes) > 1:
         # A SaveImage + PreviewImage pair is unambiguous only when both read
         # exactly the same image socket.
-        saved = [node_id for node_id in outputs if workflow[node_id]["class_type"] == "SaveImage"]
-        sockets = [workflow[node_id]["inputs"].get("images") for node_id in outputs]
+        saved = [node_id for node_id in nodes if workflow[node_id]["class_type"] == "SaveImage"]
+        sockets = [workflow[node_id]["inputs"].get("images") for node_id in nodes]
         if len(saved) == 1 and sockets[0] is not None and all(s == sockets[0] for s in sockets):
-            outputs = saved
-    if len(outputs) != 1:
-        raise ImageGenerationError(f"最近工作流的{label}输出无法唯一确定，请在 ComfyUI 保留一个{label}输出并生成后重新连接。")
-    output = outputs[0]
-    reference(record, output)
+            nodes = saved
+    if len(nodes) != 1:
+        raise WorkflowUnavailable(
+            f"这个工作流里有 {len(nodes)} 个{label}输出节点，需要恰好一个才能确定存哪张。"
+            f"请在 ComfyUI 只保留一个{label}输出节点，重新导出 API 工作流。")
+    output = nodes[0]
+    if verify_output is not None:
+        verify_output(output)
     included = _dependencies(workflow, [output])
     workflow = {key: deepcopy(node) for key, node in workflow.items() if key in included}
     if media == "image" and any(node["class_type"] in {"LoadImage", "LoadImageMask", "LoadImageOutput"}
-           for node in workflow.values()):
-        raise ImageGenerationError("最近工作流依赖参考图片，自动配置需要文生图流程；请先在 ComfyUI 文生图后重新连接。")
+                                for node in workflow.values()):
+        raise WorkflowUnavailable(
+            "这个工作流依赖参考图片（LoadImage），自动配置只能接文生图。"
+            "请换一个纯文生图的 API 工作流，或先在 ComfyUI 文生图后连接。")
     positive, negative = set(), set()
     for node in workflow.values():
         for key, value in node["inputs"].items():
@@ -359,7 +376,9 @@ def settings_from_history(address, history, *, media="image", auth=None):
     if positive or positive_choices:
         choices = positive_choices
     if len(choices) != 1:
-        raise ImageGenerationError("最近工作流的正向提示词无法唯一确定，请在 ComfyUI 使用一个正向提示词输入并生成后重新连接。")
+        raise WorkflowUnavailable(
+            f"这个工作流的正向提示词找到 {len(choices)} 个候选（{', '.join(choices) or '无'}），"
+            "无法唯一确定把提示词写进哪个节点。可以只改接一个 CLIPTextEncode 正向输入后重新导出。")
     bindings = {"prompt": choices[0]}
     for kind in ("width", "height", "seed"):
         candidates = binding_choices(workflow, kind)
@@ -373,6 +392,39 @@ def settings_from_history(address, history, *, media="image", auth=None):
     settings.update(auth_fields(auth))
     validate(settings, require_ready=True)
     return settings
+
+
+def settings_from_history(address, history, *, media="image", auth=None):
+    """Reuse the latest successful image graph, without copying queue metadata.
+
+    Refuse ambiguous graphs rather than changing the wrong conditioning input
+    or silently falling back to an older, unrelated model/workflow.
+    """
+    reference = _image_reference
+    if media == "video":
+        from .comfyui_video import video_reference as reference
+    label = "视频" if media == "video" else "图片"
+    record = None
+    for candidate in reversed(list(history.values())):
+        if not isinstance(candidate, dict):
+            continue
+        status, outputs = candidate.get("status"), candidate.get("outputs")
+        if (isinstance(status, dict) and status.get("completed") is True
+                and status.get("status_str") == "success" and isinstance(outputs, dict)
+                and any(isinstance(node, dict) and _has_output(node, media) for node in outputs.values())):
+            record = candidate
+            break
+    if record is None:
+        raise NoGenerationHistory(
+            f"已连接，但这台服务最近没有成功出过{label}，读不到可用的工作流。")
+    prompt = record.get("prompt")
+    if not isinstance(prompt, list) or len(prompt) < 3:
+        raise NoGenerationHistory(
+            f"最近那条{label}任务的记录里没有保留完整工作流，没法照它反推。")
+    return settings_from_workflow(
+        address, prompt[2], media=media, auth=auth,
+        history_outputs=record["outputs"],
+        verify_output=lambda output: reference(record, output))
 
 
 async def discover_settings(address, *, media="image", auth=None):

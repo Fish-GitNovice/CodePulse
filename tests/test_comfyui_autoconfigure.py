@@ -72,16 +72,17 @@ def test_discovery_uses_latest_success_and_does_not_guess_older_model(workflow):
     graph = records["newer"]["prompt"][2]
     graph["extra"] = {"class_type": "CLIPTextEncode", "inputs": {"text": "another positive"}}
     graph["6"]["inputs"]["other"] = ["extra", 0]
-    with pytest.raises(ImageGenerationError, match="正向提示词无法唯一确定"):
+    with pytest.raises(comfy.WorkflowUnavailable, match="正向提示词找到"):
         comfy.settings_from_history("http://localhost:8188", records)
 
 
 @pytest.mark.parametrize("problem,match", [
-    ("empty", "未找到"), ("failed", "未找到"), ("no_graph", "没有保留"),
-    ("shared_prompt", "正向提示词"), ("two_outputs", "图片输出"),
+    ("empty", "没有成功出过"), ("failed", "没有成功出过"), ("no_graph", "没有保留"),
+    ("shared_prompt", "正向提示词"), ("two_outputs", "输出节点"),
     ("reference_image", "参考图片"),
 ])
 def test_unsupported_history_is_actionable(workflow, problem, match):
+    """推断不出工作流 ≠ 连不上：这些情况必须是 WorkflowUnavailable，界面才敢报琥珀而不是红。"""
     records = history(workflow)
     record = records["job-123"]
     graph = record["prompt"][2]
@@ -98,7 +99,7 @@ def test_unsupported_history_is_actionable(workflow, problem, match):
         record["outputs"]["10"] = deepcopy(record["outputs"]["9"])
     elif problem == "reference_image":
         graph["5"] = {"class_type": "LoadImage", "inputs": {"image": "reference.png"}}
-    with pytest.raises(ImageGenerationError, match=match):
+    with pytest.raises(comfy.WorkflowUnavailable, match=match):
         comfy.settings_from_history("http://localhost:8188", records)
 
 
@@ -260,3 +261,127 @@ def test_discovery_authenticates_and_keeps_credentials(monkeypatch, workflow):
     # 没填认证时不能往配置里塞空字段。
     plain = comfy.settings_from_history("http://192.168.1.50:8188", history(workflow))
     assert "auth_user" not in plain and "auth_password" not in plain
+
+
+# ── 「连得上，只是没有可复用的工作流」不能报成连接失败 ──────────────
+
+def test_reachable_server_without_history_reports_connected(qapp, window, monkeypatch):
+    """ComfyUI 的 /history 只活在进程内存里，重启即空。
+
+    地址、密码、服务全都对，只是历史里没有出过图 —— 这不是连接失败，红点会把
+    用户推去查防火墙。这里必须是琥珀的「已连接」，并且给出导入工作流的出口。
+    """
+    _, page = open_models_page(window)
+    card = page.comfyui_settings
+    before = page.config_path().read_bytes()
+
+    async def discover(address, **kwargs):
+        raise comfy.NoGenerationHistory(
+            "连得上 ComfyUI，但这台服务最近的 20 条任务里没有成功出过图片，"
+            "所以没法照着上一次的图反推工作流。")
+    monkeypatch.setattr(desktop_comfyui, "discover_settings", discover)
+    card.backend.setCurrentIndex(card.backend.findData("comfyui"))
+    card.server.setText("http://192.168.1.50:8188")
+    card.auto_configure()
+    wait_discovery(card)
+
+    assert card.state.property("mediaTone") == "warn"
+    assert card.state.text().startswith("已连接")
+    assert "连接失败" not in card.state.text()
+    assert card.status.property("feedbackState") == "warn"
+    assert not card.import_button.isHidden()
+    # 没连上工作流就不能写盘。
+    assert page.config_path().read_bytes() == before
+
+
+def test_unreachable_server_stays_red_and_hides_import(qapp, window, monkeypatch):
+    """对照：真的连不上时仍是红点，也不拿「导入工作流」误导人去导 JSON。"""
+    _, page = open_models_page(window)
+    card = page.comfyui_settings
+
+    async def discover(address, **kwargs):
+        raise ImageGenerationError("无法连接 ComfyUI，请检查生图电脑是否开机、服务监听地址及防火墙。")
+    monkeypatch.setattr(desktop_comfyui, "discover_settings", discover)
+    card.backend.setCurrentIndex(card.backend.findData("comfyui"))
+    card.server.setText("http://192.168.1.50:8188")
+    card.auto_configure()
+    wait_discovery(card)
+
+    assert card.state.text() == "连接失败" and card.state.property("mediaTone") == "fail"
+    assert card.status.property("feedbackState") == "fail"
+    assert card.import_button.isHidden()
+
+
+def test_manual_workflow_import_needs_no_history(qapp, window, workflow, tmp_path, monkeypatch):
+    """历史为空时的唯一出路：本地选一张 API JSON，全程不碰服务端历史。"""
+    _, page = open_models_page(window)
+    card = page.comfyui_settings
+    card.backend.setCurrentIndex(card.backend.findData("comfyui"))
+    card.server.setText("http://192.168.1.50:8188")
+    card.auth_user.setText("alice")
+    card.auth_password.setText("s3cret")
+    path = tmp_path / "api.json"
+    path.write_text(json.dumps(workflow), encoding="utf-8")
+    monkeypatch.setattr(desktop_comfyui.QFileDialog, "getOpenFileName",
+                        staticmethod(lambda *args, **kwargs: (str(path), "")))
+
+    card.import_workflow()
+
+    saved = load_image_config(page.config_path())
+    assert saved.backend == "comfyui" and saved.configured
+    assert saved.comfyui["bindings"]["prompt"] == "6.text"
+    assert saved.comfyui["output_node"] == "9"
+    # 认证框里的凭据要跟着保存，否则导入完生成会 401。
+    assert (saved.comfyui["auth_user"], saved.comfyui["auth_password"]) == ("alice", "s3cret")
+    assert card.import_button.isHidden()
+    assert card.status.property("feedbackState") == "ok"
+
+
+def test_saved_address_starts_at_scheme_and_password_can_be_revealed(qapp, window, workflow):
+    """回填的长地址要从 https:// 开始显示，别一上来就卷到尾巴。"""
+    from PySide6.QtWidgets import QLineEdit
+    _, page = open_models_page(window)
+    card = page.comfyui_settings
+    long = "https://comfyui-pc.tail40c156.ts.net/5XRqVDchnfrzi6h2"
+    card.set_configuration({"backend": "comfyui",
+                            "comfyui": {"base_url": long, "workflow": workflow}})
+    assert card.server.text() == long
+    assert card.server.cursorPosition() == 0
+
+    card.auth_password.setText("s3cret")
+    assert card.auth_password.echoMode() == QLineEdit.EchoMode.Password
+    card.reveal.click()
+    assert card.auth_password.echoMode() == QLineEdit.EchoMode.Normal
+    card.reveal.click()
+    assert card.auth_password.echoMode() == QLineEdit.EchoMode.Password
+
+
+def test_typing_credentials_keeps_the_import_offer(qapp, window, monkeypatch):
+    """用户是先看到琥珀提示才去填密码的：填的过程中入口和结论都不能消失。
+
+    结论绑在地址上——换地址才作废，改认证不算（凭据不影响"这台服务没有工作流"
+    这件事，重连一次才知道新凭据行不行）。
+    """
+    _, page = open_models_page(window)
+    card = page.comfyui_settings
+
+    async def discover(address, **kwargs):
+        raise comfy.NoGenerationHistory("已连接，但这台服务最近没有成功出过图片，读不到可用的工作流。")
+    monkeypatch.setattr(desktop_comfyui, "discover_settings", discover)
+    card.backend.setCurrentIndex(card.backend.findData("comfyui"))
+    card.server.setText("http://192.168.1.50:8188")
+    card.auto_configure()
+    wait_discovery(card)
+    assert not card.import_button.isHidden()
+
+    card.auth_user.setText("alice")
+    card.auth_password.setText("s3cret")
+    assert not card.import_button.isHidden()
+    assert card.state.text() == "已连接 · 待导入工作流"
+    assert card.state.property("mediaTone") == "warn"
+    assert card.status.property("feedbackState") == "warn"
+
+    # 换地址，旧结论作废：提示条和入口一起退场。
+    card.server.setText("http://192.168.1.51:8188")
+    assert card.import_button.isHidden()
+    assert card.state.text() == "待保存"

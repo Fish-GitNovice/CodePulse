@@ -402,12 +402,15 @@ def stylesheet(p):
        设置页只允许一套正文字族（test_settings_theme_consistency 守着）。 */
     QLabel#mediaEngineAddress { color:@muted; font-size:12px; }
     QLabel#mediaEngineLatency { color:@muted; font-size:12px; }
-    /* 卡片操作沿用提供商「编辑」的细描边按钮。 */
-    QPushButton#mediaEnginePing {
+    /* 卡片操作沿用提供商「编辑」的细描边按钮；「导入工作流」是自动推断失败时的
+       出口，跟「测速」同一档视觉重量，不能抢过主按钮。 */
+    QPushButton#mediaEnginePing, QPushButton#mediaEngineImport {
         background:@panel; border:1px solid @border_strong; border-radius:8px;
         color:@muted; padding:0 10px; font-size:13px;
     }
-    QPushButton#mediaEnginePing:hover { background:@hover; color:@text; }
+    QPushButton#mediaEnginePing:hover, QPushButton#mediaEngineImport:hover {
+        background:@hover; color:@text;
+    }
     QPushButton#mediaEnginePing:disabled { color:@disabled; }
     QPushButton#mediaEngineToggle {
         background:@panel; border:1px solid @border_strong; border-radius:9px;

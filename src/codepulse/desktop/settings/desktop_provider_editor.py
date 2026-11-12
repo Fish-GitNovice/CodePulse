@@ -101,6 +101,8 @@ _FEEDBACK_TEMPLATE = (
     ' border-radius:8px; padding:5px 10px; }'
     'QLabel[feedbackState="fail"] { background:@danger_soft; color:@danger;'
     ' border-radius:8px; padding:5px 10px; }'
+    'QLabel[feedbackState="warn"] { background:@warning_soft; color:@warning;'
+    ' border-radius:8px; padding:5px 10px; }'
     'QLabel[feedbackState="info"] { background:transparent; color:@muted;'
     ' border-radius:8px; padding:5px 10px; }'
 )
@@ -149,8 +151,12 @@ class FeedbackLabel(QLabel):
         self.hide()
 
     def set_state(self, state, text):
-        """按显式状态（ok / fail / info）写入反馈文本；状态变化时淡入。"""
-        if state not in {'ok', 'fail', 'info'}:
+        """按显式状态（ok / fail / warn / info）写入反馈文本；状态变化时淡入。
+
+        `warn` 是"没成功，但也不是错了"：服务连上了却没有可复用的工作流就属于
+        这一类——用户要做的是导一张工作流，而不是去查防火墙。
+        """
+        if state not in {'ok', 'fail', 'warn', 'info'}:
             state = 'info'
         changed = state != self._state
         self._state = state

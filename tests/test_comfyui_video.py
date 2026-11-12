@@ -90,7 +90,9 @@ def test_discovery_supports_native_and_vhs_outputs(video_settings, kind, output)
 
 
 def test_video_discovery_without_records_is_actionable():
-    with pytest.raises(ImageGenerationError, match="视频.*连接并保存"):
+    # 连得上、只是没历史：属于 WorkflowUnavailable（界面报琥珀 + 给导入入口），
+    # 不能报成「连接失败」。
+    with pytest.raises(comfy.WorkflowUnavailable, match="没有成功出过视频"):
         comfy.settings_from_history("http://localhost:8188", {}, media="video")
 
 

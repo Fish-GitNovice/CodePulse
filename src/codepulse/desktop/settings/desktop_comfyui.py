@@ -12,14 +12,15 @@ from copy import deepcopy
 
 from PySide6.QtCore import (QEasingCurve, QEvent, QPointF, QRectF, QSize, Qt, QThread,
                             QVariantAnimation, Signal, Slot)
-from PySide6.QtGui import QFontMetrics, QPainter, QPen
-from PySide6.QtWidgets import (QApplication, QBoxLayout, QCheckBox, QComboBox, QFrame,
-                               QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy,
-                               QVBoxLayout, QWidget)
+from PySide6.QtGui import QFontMetrics, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import (QApplication, QBoxLayout, QCheckBox, QComboBox, QFileDialog,
+                               QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+                               QSizePolicy, QToolButton, QVBoxLayout, QWidget)
 
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.comfyui_image import (auth_fields, discover_settings, probe, split_credentials, validate_settings,
-                            validate_workflow)
+from codepulse.comfyui_image import (WorkflowUnavailable, auth_fields, discover_settings,
+                                     probe, read_workflow, settings_from_workflow,
+                                     split_credentials, validate_settings, validate_workflow)
 from codepulse.config import ConfigError
 from codepulse.desktop.settings.desktop_provider_editor import FeedbackLabel, action, field_label
 from codepulse.desktop.theme.desktop_ui import draw_chevron, ui_font
@@ -35,7 +36,14 @@ def _validate(settings, media):
 
 
 class WorkflowDiscovery(QThread):
-    settings_ready = Signal(object, str)
+    """连一次服务，顺手把工作流推断出来。
+
+    `kind` 把两种失败分开：`unreachable` 是真的连不上（网络/端口/密码），
+    `workflow` 是已经连上了、只是这台服务没有可复用的工作流。后者不该显示
+    「连接失败」——那会把用户推去查防火墙，而他要做的是导入一张工作流。
+    """
+
+    settings_ready = Signal(object, str, str)
 
     def __init__(self, address, media="image", *, existing=None, auth=None):
         # The page can close while a bounded request is in flight.
@@ -59,12 +67,15 @@ class WorkflowDiscovery(QThread):
                 settings = self.existing
             else:
                 settings = asyncio.run(discover_settings(self.address, media=self.media, auth=self.auth))
+        except WorkflowUnavailable as exc:
+            self.settings_ready.emit(None, str(exc), "workflow")
         except (ConfigError, ImageGenerationError) as exc:
-            self.settings_ready.emit(None, str(exc))
+            self.settings_ready.emit(None, str(exc), "unreachable")
         except Exception:
-            self.settings_ready.emit(None, "连接失败，请检查服务地址和 ComfyUI 运行状态后重试。")
+            self.settings_ready.emit(None, "连接失败，请检查服务地址和 ComfyUI 运行状态后重试。",
+                                     "unreachable")
         else:
-            self.settings_ready.emit(settings, "")
+            self.settings_ready.emit(settings, "", "ok")
 
 
 class LatencyProbe(QThread):
@@ -264,6 +275,110 @@ class _DisclosureButton(QPushButton):
                          size=3.2, color=theme.token("muted"), angle=self._angle)
 
 
+class _AddressLine(QLineEdit):
+    """地址框：离开焦点时把视图退回开头。
+
+    隧道地址（`https://xxx.ts.net/<id>`）比输入框宽，`setText` 和打字都会把光标
+    留在末尾，框里只剩 `.../5XRqVDchn` 这一截。用户想核对协议头和域名时看不到，
+    会以为自己没填 `https://`。失焦说明看完了，退回开头。
+    """
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self.setCursorPosition(0)
+
+
+class _WrapFeedback(FeedbackLabel):
+    """抽屉里的反馈条要按“换行之后”的高度报尺寸。
+
+    `QLabel` 开了 wordWrap 以后 `sizeHint()` 仍按单行算，父布局于是只给一行半的
+    高度——三行文案的下半截就被裁掉了。这里把 `heightForWidth` 的结果并进
+    `sizeHint`，拿到真实宽度后重新报一次几何。
+    """
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        if self.width() <= 0:
+            return hint
+        # QLabel 的 sizeHint 对 wordWrap 是保守值（常常按两行给），而
+        # heightForWidth 才算得准。两个数不一致时，布局会拿 sizeHint 排版、
+        # 再拿 minimumHeight 压缩，结果就是提示条矮一截、下面的按钮被裁掉。
+        needed = self.heightForWidth(self.width())
+        return QSize(hint.width(), needed) if needed > 0 else hint
+
+    def set_state(self, state, text):
+        super().set_state(state, text)
+        self._fit_height()
+
+    def _fit_height(self):
+        if self.width() <= 0:
+            return
+        needed = self.heightForWidth(self.width())
+        if needed > 0 and self.minimumHeight() != needed:
+            # 光改 sizeHint 不够：卡片是固定高度，父布局照着 sizeHint 给，而
+            # QLabel 的 sizeHint 在宽度未定时算不出换行行数。把"这个宽度下真正
+            # 需要的高度"钉成 minimumHeight，父级就必须让出地方，按钮才不会被裁。
+            self.setMinimumHeight(needed)
+            self.updateGeometry()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_height()
+
+
+class _RevealToggle(QToolButton):
+    """密码框右端的睁眼/闭眼：点一下把密码显示成明文，再点回去。
+
+    自绘而不是贴图标资源：设置页里所有小图形（媒体图标、抽屉箭头、状态点）
+    都是画出来的，跟主题色走，缩放时不会糊。
+    """
+
+    def __init__(self, field, parent=None):
+        super().__init__(parent)
+        self.field = field
+        self.setObjectName("mediaEngineReveal")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedWidth(32)
+        self.setToolTip("显示密码")
+        self.clicked.connect(self._toggle)
+
+    def _toggle(self):
+        revealing = self.field.echoMode() == QLineEdit.EchoMode.Password
+        self.field.setEchoMode(QLineEdit.EchoMode.Normal if revealing
+                               else QLineEdit.EchoMode.Password)
+        self.setToolTip("隐藏密码" if revealing else "显示密码")
+        self.update()
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            if self.underMouse() and self.isEnabled():
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(theme.token_color("hover"))
+                painter.drawRoundedRect(QRectF(2, 7, self.width() - 4, self.height() - 14), 7, 7)
+            tone = theme.token_color("muted" if self.isEnabled() else "disabled")
+            pen = QPen(tone, 1.4)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            center_x, center_y = self.width() / 2, self.height() / 2
+            path = QPainterPath()
+            if self.field.echoMode() == QLineEdit.EchoMode.Normal:
+                # 睁眼：上下两道弧合成一只眼，中间一个瞳孔。
+                path.moveTo(center_x - 7.5, center_y)
+                path.quadTo(center_x, center_y - 6, center_x + 7.5, center_y)
+                path.quadTo(center_x, center_y + 6, center_x - 7.5, center_y)
+                painter.drawPath(path)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(tone)
+                painter.drawEllipse(QPointF(center_x, center_y), 1.8, 1.8)
+            else:
+                # 闭眼：一条下弯的弧就够了，加睫毛反而糊成一团。
+                path.moveTo(center_x - 7.5, center_y - 1)
+                path.quadTo(center_x, center_y + 5.5, center_x + 7.5, center_y - 1)
+                painter.drawPath(path)
+
+
 class _AdaptiveFields(QWidget):
     """两列字段；列宽不够时自动改成上下排，窄窗口里也不会把地址挤成一条缝。"""
 
@@ -341,6 +456,8 @@ class ComfyUISettings(QFrame):
         self._inherited = False
         self._splitting = False
         self._model_combo = model_combo
+        # 哪个地址上已经确认"连得上但缺工作流"；空串表示没有这个结论。
+        self._workflow_missing_at = ""
 
         card = QVBoxLayout(self)
         card.setContentsMargins(0, 0, 0, 0)
@@ -470,7 +587,7 @@ class ComfyUISettings(QFrame):
             self.backend.hide()
             self._method_field.hide()
 
-        self.server = QLineEdit()
+        self.server = _AddressLine()
         self.server.setObjectName("comfyuiVideoServerAddress" if self.media == "video" else "comfyuiServerAddress")
         self.server.setPlaceholderText("http://192.168.1.50:8188")
         self.endpoint_field = _EndpointField(self.server)
@@ -496,7 +613,7 @@ class ComfyUISettings(QFrame):
         auth_box = QVBoxLayout(self._auth_field)
         auth_box.setContentsMargins(0, 0, 0, 0)
         auth_box.setSpacing(6)
-        auth_box.addWidget(field_label("访问认证（服务未开密码时留空）"))
+        auth_box.addWidget(field_label("访问认证（未开密码可留空）"))
         auth_row = QHBoxLayout()
         auth_row.setContentsMargins(0, 0, 0, 0)
         auth_row.setSpacing(10)
@@ -507,10 +624,16 @@ class ComfyUISettings(QFrame):
         self.auth_password = QLineEdit()
         self.auth_password.setObjectName(f"comfyui{suffix.title()}AuthPassword")
         self.auth_password.setEchoMode(QLineEdit.EchoMode.Password)
-        self.auth_password.setPlaceholderText("密码，或 ${环境变量名}")
-        self.auth_password.setToolTip("地址里直接粘了 user:pass@ 时，会自动搬到这两个框里")
-        auth_row.addWidget(self.auth_user, 1)
-        auth_row.addWidget(self.auth_password, 1)
+        self.auth_password.setPlaceholderText("密码")
+        self.auth_password.setToolTip("支持 ${环境变量名}，例如 ${COMFYUI_PASS}；"
+                                      "地址里直接粘了 user:pass@ 时，会自动搬到这两个框里")
+        self.reveal = _RevealToggle(self.auth_password)
+        # 两栏都套上地址组那层白底边框，否则一边有框一边没框会看着没对齐。
+        self.user_box = _EndpointField(self.auth_user)
+        self._password_box = _EndpointField(self.auth_password)
+        self._password_box.add_action(self.reveal)
+        auth_row.addWidget(self.user_box, 1)
+        auth_row.addWidget(self._password_box, 1)
         auth_box.addLayout(auth_row)
         drawer.addWidget(self._auth_field)
 
@@ -522,8 +645,23 @@ class ComfyUISettings(QFrame):
         save_row.addStretch()
         drawer.addLayout(save_row)
 
-        self.status = FeedbackLabel()
+        self.status = _WrapFeedback()
         drawer.addWidget(self.status)
+
+        # 自动推断不出工作流时的出口：手动导入 ComfyUI 导出的 API JSON。
+        # 平时不占版面，只有真的需要用户选文件时才露出来。
+        self.import_button = QPushButton("导入工作流")
+        self.import_button.setObjectName("mediaEngineImport")
+        self.import_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.import_button.setMinimumHeight(32)
+        self.import_button.setToolTip("选择 ComfyUI 导出的 API 工作流 JSON：ComfyUI 里 File → Export Workflow (API)")
+        self.import_button.clicked.connect(self.import_workflow)
+        self.import_button.hide()
+        import_row = QHBoxLayout()
+        import_row.setContentsMargins(0, 0, 0, 0)
+        import_row.addWidget(self.import_button)
+        import_row.addStretch()
+        drawer.addLayout(import_row)
         return details
 
     # ── 折叠 ──────────────────────────────────────────────
@@ -532,6 +670,10 @@ class ComfyUISettings(QFrame):
         self.details.setVisible(bool(opened))
         self.drawer_toggle.setText("收起" if opened else "配置")
         self.drawer_toggle.set_open(bool(opened), animate=animate)
+        # 抽屉一展开，下面「图片生成方式」下拉就写着同样的内容，徽标纯属复述；
+        # 收起时才需要它把"这张卡连的是哪种引擎"补上。
+        self.badge.setVisible(not opened)
+        self._fit_share_pill()
         self._settle_layout()
 
     def _settle_layout(self):
@@ -546,6 +688,16 @@ class ComfyUISettings(QFrame):
         if not self.isVisible():
             # 还没上屏（构造期、离屏测试）没有"中间帧"要保护，别去动别人的布局。
             return
+        # 高度是从内往外长的：抽屉里多了一行提示、或者提示换行变多了，得先让
+        # 抽屉自己的尺寸失效，卡片、本节、内容列、滚动区才会依次让步。只发
+        # LayoutRequest 不动 updateGeometry，父级会拿着旧的 sizeHint 把内容裁掉。
+        widget = self.details
+        window = self.window()
+        while widget is not None:
+            widget.updateGeometry()
+            if widget is window:
+                break
+            widget = widget.parentWidget()
         for _ in range(6):
             QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
 
@@ -598,6 +750,16 @@ class ComfyUISettings(QFrame):
         if label.full_text() != text:
             label.setText(text)
 
+    def _workflow_missing(self):
+        """当前地址下是否已经确认"连得上但没有可复用的工作流"。
+
+        结论绑在地址上：换个地址就作废，改认证不算——凭据不影响"这台服务没有
+        工作流"这个事实，重连一次才知道新凭据行不行。
+        """
+        if not self._workflow_missing_at:
+            return False
+        return split_credentials(self.server.text().strip())[0] == self._workflow_missing_at
+
     def _refresh_summary(self):
         if not hasattr(self, "endpoint"):
             return
@@ -606,6 +768,7 @@ class ComfyUISettings(QFrame):
             model = self._model_combo.currentText() if self._model_combo is not None else ""
             self._relabel(self.endpoint, model or "尚未选择模型")
             self.latency.hide()
+            self.import_button.hide()
             self._set_tone("idle", "已配置" if model else "未选择")
             return
         self.latency.show()
@@ -616,9 +779,20 @@ class ComfyUISettings(QFrame):
         if not address:
             self._set_tone("idle", "未配置")
         elif saved and address.rstrip("/") == saved and self._auth_matches_saved():
-            self._set_tone("ok", "已配置")
+            # 「存过了」不等于「连得上」：这里用中性色，绿点只留给真正探测通过的
+            # 那一刻（_probe_result），否则两种绿在界面上分不出差别。
+            self._set_tone("idle", "已保存")
         else:
             self._set_tone("warn", "待保存")
+        # 连通性结论比"存没存"更值得占住状态位：服务是通的、只是缺工作流时，
+        # 用户下一步是导入，不该被「待保存」顶掉，导入入口也不能一改认证就消失。
+        missing = self._workflow_missing()
+        if self.import_button.isHidden() == missing:
+            # 只在可见性真的翻转时收一次布局：这条路径被每次按键调用。
+            self.import_button.setVisible(missing)
+            self._settle_layout()
+        if missing:
+            self._set_tone("warn", "已连接 · 待导入工作流")
 
     def refresh_model_row(self):
         """「图片生成使用」只在"模型服务 + 真有两个以上可选模型"时露脸。"""
@@ -634,6 +808,9 @@ class ComfyUISettings(QFrame):
             field.setEnabled(not self._inherited)
         self.server.setToolTip("跟随图片生成使用的 ComfyUI 地址" if self._inherited else "")
         self.endpoint_field.set_inherited(self._inherited)
+        self.user_box.set_inherited(self._inherited)
+        self._password_box.set_inherited(self._inherited)
+        self.reveal.setEnabled(not self._inherited)
         self._fit_share_pill()
 
     def _fit_share_pill(self):
@@ -642,8 +819,9 @@ class ComfyUISettings(QFrame):
             self.share_pill.setVisible(False)
             return
         available = self._copy.width()
-        needed = (self.title.sizeHint().width() + self.badge.sizeHint().width()
-                  + self.share_pill.sizeHint().width() + 24)
+        needed = (self.title.sizeHint().width() + self.share_pill.sizeHint().width() + 24)
+        if not self.badge.isHidden():
+            needed += self.badge.sizeHint().width()
         self.share_pill.setVisible(available <= 1 or available >= needed)
 
     def resizeEvent(self, event):
@@ -660,6 +838,9 @@ class ComfyUISettings(QFrame):
             self._settings["workflow"] = {}
         address = self._settings.get("base_url", "")
         self.server.setText(address if isinstance(address, str) else "")
+        # setText 会把光标留在末尾，长地址一上来就卷到右侧，`https://` 看不见，
+        # 看着像没填协议头。回填是程序写的，不是打字，光标归零让开头露出来。
+        self.server.setCursorPosition(0)
         self.auth_user.setText(str(self._settings.get("auth_user") or ""))
         self.auth_password.setText(str(self._settings.get("auth_password") or ""))
         self.backend.setCurrentIndex(max(0, self.backend.findData(defaults.get("backend", "openai"))))
@@ -683,6 +864,10 @@ class ComfyUISettings(QFrame):
         self._revision += 1
         self.latency.setText("")
         self._refresh_summary()
+        if not self.import_button.isHidden():
+            # 导入按钮在场时，改认证/改地址都会让摘要文字长度变一次，抽屉可能
+            # 多出或少掉一行。平时没有这个按钮，就别为每次按键去动整页布局。
+            self._settle_layout()
 
     # ── 保存 / 连接 ───────────────────────────────────────
 
@@ -700,6 +885,7 @@ class ComfyUISettings(QFrame):
         self._splitting = True
         try:
             self.server.setText(address)
+            self.server.setCursorPosition(0)
             self.auth_user.setText(auth[0])
             self.auth_password.setText(auth[1])
         finally:
@@ -738,6 +924,43 @@ class ComfyUISettings(QFrame):
         self.status.setText("视频生成设置已保存。" if self.media == "video" else "生图方式已保存。")
         return True
 
+    def import_workflow(self):
+        """手动导入 ComfyUI 的 API 工作流 JSON。
+
+        自动推断依赖服务端历史，而 `/history` 只活在 ComfyUI 进程内存里——重启
+        就空，新装的服务更是从来没有。这条路径不碰服务端，纯本地把 JSON 变成配置，
+        所以历史为空也有可走的路。
+        """
+        address, embedded = split_credentials(self.server.text().strip())
+        if not address:
+            self.status.set_state("fail", "请先填写 ComfyUI 服务地址，再导入工作流。")
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择 ComfyUI API 工作流", "", "ComfyUI API 工作流 (*.json);;所有文件 (*)")
+        if not path:
+            return
+        try:
+            workflow = read_workflow(path)
+            settings = settings_from_workflow(address, workflow, media=self.media,
+                                              auth=self._form_auth() or embedded)
+        except (ConfigError, ImageGenerationError) as exc:
+            self.import_button.show()
+            self.status.set_state("warn" if isinstance(exc, WorkflowUnavailable) else "fail", str(exc))
+            return
+        previous = self._settings
+        self._settings = deepcopy(settings)
+        if not self.save():
+            self._settings = previous
+            self._refresh_summary()
+            self.import_button.show()
+            return
+        self._workflow_missing_at = ""
+        self._set_tone("idle", "已保存工作流")
+        self.import_button.hide()
+        self.status.set_state(
+            "ok", f"工作流已导入并保存，可以直接让 Agent 生成{self.media_label}了。")
+        self._settle_layout()
+
     def auto_configure(self):
         if self._discovery is not None or self.backend.currentData() != "comfyui":
             return
@@ -760,8 +983,8 @@ class ComfyUISettings(QFrame):
         thread.finished.connect(thread.deleteLater)
         thread.start()
 
-    @Slot(object, str)
-    def _discovery_result(self, settings, message):
+    @Slot(object, str, str)
+    def _discovery_result(self, settings, message, kind):
         thread = self._discovery
         self._discovery = None
         self.auto_button.setEnabled(True)
@@ -773,11 +996,20 @@ class ComfyUISettings(QFrame):
             self.status.setText("设置已变更，未应用自动配置结果。请重新连接。")
             return
         if settings is None:
+            # 结论绑定在地址上，随后的「改认证」不该把这个结论清掉。
+            self._workflow_missing_at = thread.address if kind == "workflow" else ""
             self._refresh_summary()
-            self._set_tone("fail", "连接失败")
-            # 显式 fail：文案里带「成功」「未找到」时自动判色会猜错，把失败染成绿色。
-            self.status.set_state("fail", message)
+            if kind == "workflow":
+                # 服务是通的，只是没有可复用的工作流。报「连接失败」会把人推去查
+                # 防火墙和端口，而他要做的只是导一张工作流进来。
+                self.status.set_state("warn", message)
+            else:
+                self._set_tone("fail", "连接失败")
+                self.status.set_state("fail", message)
+            self._settle_layout()
             return
+        self._workflow_missing_at = ""
+        self.import_button.hide()
         previous = self._settings
         self._settings = deepcopy(settings)
         revision = self._revision

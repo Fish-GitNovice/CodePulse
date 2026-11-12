@@ -124,6 +124,8 @@ def test_media_cards_summarise_then_expand_in_place(qapp, window, workflow):
     assert image.drawer_toggle.text() == "配置" and video.drawer_toggle.text() == "配置"
     image.drawer_toggle.click()
     assert not image.details.isHidden() and image.drawer_toggle.text() == "收起"
+    # 展开后「图片生成方式」下拉写着同样的内容，徽标要收起来别复述。
+    assert image.badge.isHidden()
     image.drawer_toggle.click()
     assert image.details.isHidden() and image.drawer_toggle.text() == "配置"
     video.drawer_toggle.click()
@@ -134,8 +136,9 @@ def test_media_cards_summarise_then_expand_in_place(qapp, window, workflow):
     assert [b for b in video.details.findChildren(QPushButton) if not b.isHidden()] == [video.auto_button]
     # 摘要行：方式徽标（收起态宽度不够会省略，所以读完整文本）+ 状态 + 地址。
     assert image.badge.full_text() == "ComfyUI · 本机或局域网"
+    assert not image.badge.isHidden()  # 收起态靠它说明这张卡连的是哪种引擎
     assert image.endpoint.full_text().rstrip("/") == "http://192.168.1.50:8188"
-    assert image.state.text() == "已配置" and image.state.property("mediaTone") == "ok"
+    assert image.state.text() == "已保存" and image.state.property("mediaTone") == "idle"
 
 
 def test_media_state_tracks_unsaved_address(qapp, window, workflow):
@@ -146,7 +149,7 @@ def test_media_state_tracks_unsaved_address(qapp, window, workflow):
     card.server.setText("http://192.168.1.50:8188")
     assert card.state.text() == "待保存" and card.state.property("mediaTone") == "warn"
     prepare_card(page, workflow)
-    assert card.state.text() == "已配置" and card.state.property("mediaTone") == "ok"
+    assert card.state.text() == "已保存" and card.state.property("mediaTone") == "idle"
 
 
 def test_video_address_follows_image_until_unlinked(qapp, window):
@@ -220,7 +223,8 @@ def test_video_inherits_image_credentials_while_linked(qapp, window):
 def test_editing_only_credentials_marks_the_card_unsaved(qapp, window, workflow):
     _, page = open_models_page(window)
     card = prepare_card(page, workflow)
-    assert card.state.text() == "已配置"
+    # 「已保存」是中性的：存过不等于连得上，绿点只留给真正探测通过的那一刻。
+    assert card.state.text() == "已保存" and card.state.property("mediaTone") == "idle"
     card.auth_user.setText("alice")
     card.auth_password.setText("s3cret")
     assert card.state.text() == "待保存" and card.state.property("mediaTone") == "warn"
@@ -229,7 +233,8 @@ def test_editing_only_credentials_marks_the_card_unsaved(qapp, window, workflow)
 def test_editing_only_credentials_marks_the_card_unsaved(qapp, window, workflow):
     _, page = open_models_page(window)
     card = prepare_card(page, workflow)
-    assert card.state.text() == "已配置"
+    # 「已保存」是中性的：存过不等于连得上，绿点只留给真正探测通过的那一刻。
+    assert card.state.text() == "已保存" and card.state.property("mediaTone") == "idle"
     card.auth_user.setText("alice")
     card.auth_password.setText("s3cret")
     assert card.state.text() == "待保存" and card.state.property("mediaTone") == "warn"
