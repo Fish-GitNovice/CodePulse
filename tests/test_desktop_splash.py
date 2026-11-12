@@ -109,7 +109,7 @@ def test_main_creates_splash_after_single_instance_guard():
 
     source = inspect.getsource(desktop_glass.main)
     splash = source.find("create_boot_splash(app_settings)")
-    window = source.find("SilverDesktopApp(Path(__file__).resolve().parents[2], start_on_home=True")
+    window = source.find("SilverDesktopApp(PROJECT_ROOT, start_on_home=True")
 
     assert splash != -1, "main() 里应通过工厂创建 splash（视频动画或极简启动卡）"
     assert window != -1, "main() 里应构造主窗口"

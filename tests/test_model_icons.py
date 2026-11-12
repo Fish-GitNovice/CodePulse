@@ -118,12 +118,11 @@ def test_black_and_white_brands_stay_monochrome():
 
 def test_every_coloured_mark_file_exists(qapp, tmp_path):
     """彩色稿按目录全量核对：漏一个资源，渲染时会直接抛 FileNotFoundError。"""
-    from pathlib import Path
-
+    from codepulse.desktop import ASSETS
     from codepulse.desktop.settings import desktop_model_icons as icons
     from codepulse import provider_catalog
 
-    assets = Path(icons.__file__).parent / 'assets' / 'model-logos' / 'color'
+    assets = ASSETS / 'model-logos' / 'color'
     missing = [brand for brand in icons._COLOURED if not (assets / f'{brand}.svg').exists()]
     assert missing == []
     # 目录里的品牌要么有彩色稿、要么有单色稿，不允许两者皆无。

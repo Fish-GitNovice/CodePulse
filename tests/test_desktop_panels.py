@@ -146,6 +146,7 @@ def test_context_popup_is_an_in_window_card(window):
     assert popup.parentWidget() is window          # not a separate top-level window
     assert not popup.isWindow()
     assert popup.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    window.conversation.add_user("你好")           # 空会话不弹气泡，先造一条消息
     window.context_ring.show_popup()
     from PySide6.QtCore import QPoint
 
@@ -184,6 +185,7 @@ def test_context_popup_is_glass_in_the_wallpaper_theme(window, monkeypatch):
     from codepulse.desktop.theme import desktop_theme as theme
 
     popup = window.context_ring.popup
+    window.conversation.add_user("你好")
     window.context_ring.show_popup()
     seen = {}
     real_backdrop = theme.paint_animation_backdrop
@@ -212,6 +214,7 @@ def test_context_popup_keeps_the_solid_tooltip_without_the_wallpaper_theme(windo
 
     assert not theme.animation_enabled()
     popup = window.context_ring.popup
+    window.conversation.add_user("你好")
     window.context_ring.show_popup()
     popup.repaint()
     colour = _body_pixel(popup)
@@ -221,6 +224,9 @@ def test_context_popup_keeps_the_solid_tooltip_without_the_wallpaper_theme(windo
 
 
 def test_context_ring_hides_cache_when_usage_disabled(window):
+    window.conversation.add_user("你好")
+    window.total_input_tokens = 3000
+    window.cache_read_tokens = 1000
     window.show_usage = False
     window.context_ring.show_popup()
     assert "缓存命中" not in window.context_ring.popup.usage.text()
@@ -234,9 +240,10 @@ def test_context_window_comes_from_the_provider_config(window):
     window.provider_index = 0
     assert window._provider_window() == 258_000
     window.context_window = window._provider_window()
-    # 空会话气泡只报窗口容量，所以这里断言容量本身（不再有 "/ 258.0K" 的分数）。
+    # 容量体现在气泡的分母上；空会话不弹气泡，所以先有一条消息再悬停。
+    window.conversation.add_user("你好")
     window.context_ring.show_popup()
-    assert "258.0K" in window.context_ring.popup.usage.text()
+    assert "/ 258.0K" in window.context_ring.popup.usage.text()
     window.context_ring.hide_popup()
 
 
@@ -729,34 +736,47 @@ def test_hovering_the_context_ring_shows_the_one_line_popup(window):
     assert not ring.popup.isVisible()
 
 
-def test_empty_context_bubble_reports_the_window_not_zero_usage(window):
-    """一条消息都没发时不能说 "0.0% · 0 / 200.0K 上下文已使用"。
+def test_hovering_the_ring_in_a_new_task_shows_nothing(window):
+    """新任务页面（还没发消息）悬停圆环：什么都不弹。
 
-    百分比与分数在 0 处说的是同一件事，"已使用 0"读起来也自相矛盾；空态只报
-    窗口容量，用户悬停想知道的是"还有多少可用"。
+    用户截图报的就是这一下——鼠标划过输入栏，凭空冒出一句"上下文尚未使用 ·
+    窗口 200.0K"。空态没有可报的用量，就不该有这枚气泡。
+    """
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QEnterEvent
+
+    ring = window.context_ring
+    ring.hide_popup()
+    ring.enterEvent(QEnterEvent(QPointF(1, 1), QPointF(1, 1), QPointF(1, 1)))
+    QApplication.processEvents()
+    assert not ring.popup.isVisible(), ring.popup.usage.text()
+    assert window.input.toPlainText() == ""
+
+
+def test_empty_session_shows_no_context_bubble_at_all(window):
+    """还没有任何对话时，悬停圆环不该弹任何气泡（用户截图否掉的那一下）。
+
+    之前空态会给一句"上下文尚未使用 · 窗口 200.0K"——新任务页面上既没有上下文
+    可言，也没有人会为了看一个常量去悬停，气泡只是在鼠标划过输入栏时凭空冒出来。
+    空态连气泡都不弹；圆环留在原位（隐掉会让模型名横向跳动）。
     """
     window.context_window = 200_000
     window.show_usage = True
     ring = window.context_ring
-    ring.show_popup()
-    empty = ring.popup.usage.text()
     ring.hide_popup()
-    assert "尚未使用" in empty, empty
-    assert "200.0K" in empty, f"空态丢了窗口容量：{empty}"
-    assert "0.0%" not in empty and "0 /" not in empty, f"空态还留着 0 用量：{empty}"
-    assert "\n" not in empty
+    ring.show_popup()
+    assert not ring.popup.isVisible(), ring.popup.usage.text()
 
-    # 关掉「显示用量」时同样不能露出 0.0% / token 数。
+    # 「显示用量」开关的两种档位都别弹。
     window.show_usage = False
     ring.show_popup()
-    lean = ring.popup.usage.text()
-    ring.hide_popup()
-    assert lean == "上下文尚未使用", lean
+    assert not ring.popup.isVisible(), ring.popup.usage.text()
 
-    # 一有内容就回到原来的用量口径。
+    # 一有内容就回到原来的用量口径（且只有一个可见气泡）。
     window.show_usage = True
     window.conversation.add_user("你好" * 40)
     ring.show_popup()
     used = ring.popup.usage.text()
+    assert ring.popup.isVisible()
     ring.hide_popup()
     assert "% · " in used and "上下文已使用" in used, used

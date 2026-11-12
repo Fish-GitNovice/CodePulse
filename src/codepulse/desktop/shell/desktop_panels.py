@@ -129,9 +129,10 @@ class ContextPopup(QWidget):
         token 数与缓存命中率，关闭时只留百分比。
         `threshold` 是自动压缩的触发点，越过它就在同一行末尾标出来。
 
-        还没发过消息（`used == 0`）时不再拼 `0.0% · 0 / 200.0K`：百分比与分数
-        说的是同一件事（都说"没用"），"上下文已使用 0"本身也自相矛盾。空态只
-        报窗口容量——用户悬停想知道的是"我还有多少可用"，不是"我用了 0"。
+        `used == 0` 的分支只是兜底：空会话下 `ContextRing.show_popup` 根本不会弹
+        气泡（见那里的说明），生产路径不会再拿 0 用量进这里。真有人直接调
+        `set_values(0, …)` 时仍不能渲染 `0.0% · 0 / 200.0K` —— 百分比与分数说的
+        是同一件事，"上下文已使用 0"本身也自相矛盾，只报窗口容量。
         """
         used = max(0, int(used))
         window_tokens = int(window_tokens)
@@ -365,7 +366,17 @@ class ContextRing(QWidget):
 
     # ── 悬停卡片 ──────────────────────────────────────────────
     def show_popup(self):
+        """悬停圆环弹一行用量气泡；**空会话不弹**。
+
+        还没发过任何消息时，这枚气泡只有一句"上下文尚未使用 · 窗口 200.0K"：
+        新任务页面上既没有上下文可言，也没人会为了看一个常量去悬停——它只会在
+        鼠标划过输入栏时凭空冒出来打断视线（用户截图否掉的就是这一下）。所以
+        用量为 0 时连气泡都不弹，圆环照旧留在原位（隐掉会让模型名横向跳动）。
+        """
         self.refresh()
+        if self.used <= 0:
+            self.hide_popup()
+            return
         self.popup.set_values(self.used, self.window_tokens, self.threshold, self.hit,
                               getattr(self.app_window, "show_usage", True))
         # 锚点取**可见圆环**的上沿：折叠态圆环内缩 4.5px、线宽 1.5px，按控件
@@ -382,6 +393,7 @@ class ContextRing(QWidget):
     def enterEvent(self, event):
         # 悬停圆环弹**一行气泡**（"0.6% · 713 / 128.0K 上下文已使用"），不弹大卡——
         # 大卡（侧栏服务卡：账号·模型 / 输入输出 / 链接）已被用户要求去掉。
+        # 空会话（还没发过消息）连这一行都不弹，见 `show_popup`。
         self.show_popup()
         super().enterEvent(event)
 

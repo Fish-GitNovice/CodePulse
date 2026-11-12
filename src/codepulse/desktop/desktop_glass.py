@@ -1,7 +1,7 @@
 """Native Agent workbench with task, library and preference destinations."""
 from __future__ import annotations
 
-from codepulse.desktop import desktop_events as events
+from codepulse.desktop import PROJECT_ROOT, desktop_events as events
 
 import asyncio
 import hashlib
@@ -2871,7 +2871,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 seed_guest_config(store.root)
             else:
                 activate(account, root=store.root)   # 首次登录会顺手搬走游客数据
-            window = SilverDesktopApp(Path(__file__).resolve().parents[3], start_on_home=True,
+            window = SilverDesktopApp(PROJECT_ROOT, start_on_home=True,
                                       account_store=store)
             window.show()
             persistence_error = store.auth.persistence_error
@@ -5188,7 +5188,7 @@ def main(*, account_store=None, startup_splash=None):
         try:
             splash.bump(0.35, "正在读取设置…")
             app.processEvents()
-            window = SilverDesktopApp(Path(__file__).resolve().parents[3], start_on_home=True,
+            window = SilverDesktopApp(PROJECT_ROOT, start_on_home=True,
                                       account_store=account_store)
         except (ConfigError, OSError) as exc:
             splash.close()

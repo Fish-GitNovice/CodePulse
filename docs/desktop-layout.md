@@ -53,6 +53,10 @@ from codepulse.desktop import PROJECT_ROOT      # 仓库根
 不要再写 `Path(__file__).parent / "assets"` 或数 `parents[N]`——模块挪一层
 就会静默指错（资源读不到、根目录跳到 `src/`），而错误出现在运行期。
 
+这条对**测试**同样成立。迁移时 `tests/test_model_icons.py` 就是用
+`Path(icons.__file__).parent / 'assets'` 找彩色稿目录，下沉一层后 10 个品牌
+全部「缺失」；测试用的锚点必须和生产代码同一个来源，否则代码对了、断言错了。
+
 **3. 新增桌面模块直接进组，不再平铺到 `codepulse/` 根。**
 
 `codepulse/` 根只留领域层与组合入口。新增一块桌面界面时，先判断它属于
@@ -78,6 +82,26 @@ from codepulse.desktop import PROJECT_ROOT      # 仓库根
 - 约 1,470 处导入改写为绝对导入（含 `tests/`、`scripts/`、`evals/` 与
   `.codepulse/` 的自查脚本）；字符串形式的模块路径与文件名一并更新。
 - 顺带修掉一处隐性耦合：11 个文件各自用 `Path(__file__)` 反推资源目录，
-  现在统一走 `ASSETS`；另有 3 处项目根同样改为 `PROJECT_ROOT` / 固定下标。
+  现在统一走 `ASSETS`；另有 4 处项目根改为 `PROJECT_ROOT`（含 `main()` 构造
+  主窗口的 2 处，此前是 `parents[2]`，下沉后要数到 `parents[3]`——正是这种
+  「多一层就多一个数字」的写法该被消掉）。
 - `docs/architecture-review.md`、`docs/project-review.md` 里的行号与统计是
   当时的快照，未随本次迁移更新。
+
+## 迁移后的回归收尾（2026-11-07）
+
+全量回归（317 个模块、每模块独立进程 + 独立 basetemp）暴露了三类问题，都已
+处理：
+
+| 现象 | 真实原因 | 处理 |
+|---|---|---|
+| 10 个用例 `FileNotFoundError` | 测试 basetemp 用了 `%TEMP%` 长路径，`.codepulse/sessions/<uuid>/compactions/images/<sha>.png` 超过 Windows 260 字符上限 | 运行器改用短根（`C:/cp_t/mNNN`），非代码问题 |
+| 5 个用例挂死（`test_desktop_glass` 停在 145/214） | 侧栏「删除」加了确认门后，`test_recent_session_menu_targets_...` 没同步替换 `_confirm`，`FormDialog.exec()` 在没有事件循环的同步调用栈里阻塞 | 补 `window._confirm = lambda ...: True`，与同类删除用例一致 |
+| `test_model_icons` 报 10 个彩色稿缺失 | 测试用 `Path(icons.__file__).parent / 'assets'` 反推，下沉一层后指到组目录 | 改用 `codepulse.desktop.ASSETS` |
+
+仍为红色的 6 项经迁移前提交（`f92fa55`）对照，属既有缺陷，与本次迁移无关：
+`test_desktop_background_runs`（后台回合结束不清 `busy`）、`test_desktop_redesign`
+（工具选择保存成 `git_status`）、`test_desktop_shell` / `test_workbench_redesign` /
+`test_workspace_drag_frames`（像素级排版断言）、`test_desktop_preview`（离屏
+WebEngine 建不出 GLES 上下文）；`test_desktop_glass::..._spaces_section_...`
+依赖前一条用例留下的折叠状态，单独跑必失败，属测试隔离不足。

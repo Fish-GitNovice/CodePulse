@@ -2787,6 +2787,7 @@ def test_recent_session_menu_targets_the_chosen_duplicate_title(window, monkeypa
     # Opening moves the conversation in "Recent" and replaces its list items.
     target = next(window.sessions_box.item(i) for i in range(window.sessions_box.count())
                   if window.sessions_box.item(i).data(Qt.ItemDataRole.UserRole) == "one")
+    window._confirm = lambda *args, **kwargs: True   # 侧栏删除要过确认门
     window._show_session_menu(window.sessions_box.visualItemRect(target).center())
     QTest.mouseClick(window._session_menu.rows[-1], Qt.MouseButton.LeftButton)
     assert QApplication.activeModalWidget() is None

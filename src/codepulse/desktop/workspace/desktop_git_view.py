@@ -247,14 +247,14 @@ class GitView:
         theme.style_widget(self, '''
             QWidget#gitSourceControl { background:transparent; border-right:1px solid @divider; }
             #gitSourceControl QLabel { color:@ink; background:transparent; border:0; font-size:13px; }
-            #gitSourceControl QLabel#gitRepositoryName { font-size:13px; font-weight:600; }
+            #gitSourceControl QLabel#gitRepositoryName { font-size:13px; font-weight:700; }
             #gitSourceControl QLabel#gitMuted { color:@muted; font-size:11px; }
             #gitSourceControl QPushButton { color:@ink; background:transparent; border:0; border-radius:5px; padding:0; font-size:12px; }
             #gitSourceControl QPushButton:hover { background:@hover; }
             #gitSourceControl QPushButton:disabled { color:@faint; }
             #gitSourceControl QPushButton#gitBranchButton { text-align:left; color:@muted; padding:0 7px; }
             #gitSourceControl QPushButton#gitQuietButton { color:@muted; padding:0 8px; }
-            #gitSourceControl QPushButton#gitCommitButton { background:@checked; color:@checked_ink; font-weight:600; }
+            #gitSourceControl QPushButton#gitCommitButton { background:@checked; color:@checked_ink; font-weight:700; }
             #gitSourceControl QPushButton#gitCommitButton:hover { background:@ink_soft; }
             #gitSourceControl QPushButton#gitCommitButton:disabled { background:@selected; color:@faint; }
             #gitSourceControl QPlainTextEdit#gitCommitMessage { background:@field; color:@ink; border:1px solid @line; border-radius:7px; padding:7px; font-size:13px; }
@@ -266,14 +266,14 @@ class GitView:
             #gitSourceControl #gitFileRow[selected="true"] { background:@selected; }
             #gitSourceControl #gitFileRow QPushButton:hover { background:transparent; }
             #gitSourceControl #gitFileRow QPushButton#gitIconButton:hover { background:@border; }
-            #gitSourceControl QLabel#gitFileStatus { font-size:11px; font-weight:600; }
+            #gitSourceControl QLabel#gitFileStatus { font-size:11px; font-weight:700; }
             #gitSourceControl QLabel#gitFileStatus[kind="add"] { color:@positive; }
             #gitSourceControl QLabel#gitFileStatus[kind="delete"] { color:@danger_ink; }
             #gitSourceControl QLabel#gitFileStatus[kind="modify"] { color:@muted; }
-            #gitSourceControl QLabel#gitGroupTitle { color:@muted; font-size:12px; font-weight:600; }
+            #gitSourceControl QLabel#gitGroupTitle { color:@muted; font-size:12px; font-weight:700; }
             #gitSourceControl QLabel#gitGroupCount { color:@muted; background:@selected; border-radius:8px; padding:1px 5px; font-size:10px; }
-            #gitSourceControl QLabel#gitEmptyTitle { font-size:13px; font-weight:600; }
-            #gitSourceControl QPushButton#gitInitializeButton { background:@checked; color:@checked_ink; border:0; font-weight:600; padding:0 16px; font-size:12px; }
+            #gitSourceControl QLabel#gitEmptyTitle { font-size:13px; font-weight:700; }
+            #gitSourceControl QPushButton#gitInitializeButton { background:@checked; color:@checked_ink; border:0; font-weight:700; padding:0 16px; font-size:12px; }
             #gitSourceControl QPushButton#gitInitializeButton:hover { background:@ink_soft; }
             #gitSourceControl QPushButton#gitMoreFiles { text-align:left; color:@muted; font-size:11px; padding:6px 7px; }
             #gitSourceControl QPushButton#gitStatusLine { text-align:left; color:@muted; font-size:11px; }
