@@ -2900,7 +2900,10 @@ class FileWorkspace(QWidget):
                 self.update()
             elif event.type() == QEvent.Type.WindowDeactivate:
                 self.divider._end_drag(commit=True)
-        if watched.property('workspaceTabClose') and event.type() in (QEvent.Type.Enter, QEvent.Type.Leave):
+        if watched.property('workspaceTabClose') and event.type() in (
+                QEvent.Type.Enter, QEvent.Type.Leave, QEvent.Type.Hide):
+            # 隐藏（切走页签）时收不到 Leave，得在 Hide 上把悬停块收回来，
+            # 否则这张页签再出现时会带着别人留下的深色块。
             self._refresh_tab_close_icon(watched, hovered=event.type() == QEvent.Type.Enter)
         if watched is self.viewer_name:
             if event.type() == QEvent.Type.Resize:

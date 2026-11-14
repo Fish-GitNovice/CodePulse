@@ -1,3 +1,8 @@
+# 根目录的评测 / 对比 / 问题报告（内部评测产物，只留本机，绝不入库）
+/*评测*.md
+/*报告*.md
+/*对比*.md
+
 # 真实密钥配置，绝不提交
 .codepulse/config.yaml
 .codepulse/permissions.local.yaml
