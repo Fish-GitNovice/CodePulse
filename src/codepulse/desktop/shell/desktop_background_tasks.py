@@ -510,10 +510,27 @@ class BackgroundTaskCapsule(QWidget):
         self.pill.setFixedWidth(width)
         self.setFixedSize(width, self.pill.height())
         self.layout().activate()
-        self.move(max(0, parent.width() - width - gap), ui_px(6))
+        self.move(max(0, self._right_edge(parent, transcript) - width), ui_px(6))
         self.raise_()
         if self.expanded:
             self._place_popup()
+
+    @staticmethod
+    def _right_edge(parent, transcript) -> int:
+        """胶囊右缘允许到达的 x：滚动条左沿（再让 8px），没有滚动条就是窗宽。
+
+        两者都在 y≈6 这一行，胶囊顶到窗口右缘就会压在滚动条上。别拿
+        `gutter`（右侧 viewport 外边距）反推：宽窗口里那是一整列留白，几百
+        像素，和滚动条的位置完全不是一回事；滚动条自己就在 scroll area 的
+        右缘，读它的几何才准。
+        """
+        edge = parent.width() - ui_px(8)
+        if transcript is not None and transcript.isVisible():
+            bar_getter = getattr(transcript, "verticalScrollBar", None)
+            bar = bar_getter() if callable(bar_getter) else None
+            if bar is not None and bar.isVisible():
+                edge = bar.mapTo(parent, QPoint(0, 0)).x() - ui_px(8)
+        return min(edge, parent.width() - ui_px(8))
 
     def _relayout(self) -> None:
         self.place()

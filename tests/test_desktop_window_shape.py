@@ -1,7 +1,7 @@
 """Native silhouettes stay round even when a child fills the outer corners."""
 import pytest
 
-from PySide6.QtCore import QRectF, Qt
+from PySide6.QtCore import QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -177,3 +177,89 @@ def test_frame_ring_fills_the_erased_band_at_every_scale(app, ratio):
         for x in range(outermost - inset, outermost + 1):
             assert row[x].alpha() > 8, f"row {y}: erased band at x={x} was not repainted"
 
+
+
+def _frame_colors():
+    from codepulse.desktop.theme import desktop_theme as theme
+    return theme.token_color("border_strong")
+
+
+def _is_frame(color):
+    border = _frame_colors()
+    return (color.alpha() > 200 and abs(color.red() - border.red()) < 8
+            and abs(color.green() - border.green()) < 8
+            and abs(color.blue() - border.blue()) < 8)
+
+
+def test_close_hover_block_owns_the_window_corner(app):
+    """关闭钮悬停时，红色块自己构成右上角，描边必须在它底下让开。
+
+    2026-11-14 截图：方角红块铺到窗口最外一格，1px 描边再压上去，圆角处
+    读成「红 → 深红 → 线 → 桌面」的两道边，另外三个角却没有这道线。
+    """
+    from codepulse.glass.controls import CaptionButton
+
+    window = QWidget()
+    window.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+    window.resize(240, 160)
+    window._window_corner_radius = lambda: 8
+    background = QWidget(window)
+    background.setGeometry(window.rect())
+    background.setStyleSheet("background: #1f1f1f;")
+    button = CaptionButton("×", window)
+    button.setObjectName("closeButton")
+    button.setGeometry(194, 0, 46, 32)
+    window.close_button = button
+    WindowBorder(window)
+
+    def grab():
+        window.update()
+        QApplication.processEvents()
+        return window.grab().toImage()
+
+    try:
+        # 让按钮真正可见：`WindowBorder._frame_hole` 只给可见按钮让位。
+        window.show()
+        QApplication.processEvents()
+        image = grab()
+        w = image.width()
+        # 常态：关闭钮这一格仍是普通描边。
+        assert _is_frame(image.pixelColor(w - 1, 14))
+
+        button.setDown(True)
+        image = grab()
+        # 悬停：红块顶到窗口轮廓，圆弧自己收边——不再被描边横切。
+        assert not any(_is_frame(image.pixelColor(w - 1, y)) for y in range(6, 28))
+        assert image.pixelColor(w - 4, 14).red() > 120
+        # 圆弧外侧照旧擦成透明，不会留下一个方角或深色尖角。
+        assert image.pixelColor(w - 1, 0).alpha() < 60
+        # 描边只在按钮下方恢复，说明让开的只是这一块。
+        below = round(38 * image.devicePixelRatio())
+        assert _is_frame(image.pixelColor(w - 1, below))
+
+        button.setDown(False)
+        assert _is_frame(grab().pixelColor(w - 1, 14))
+    finally:
+        window.close()
+
+
+def test_interior_exposed_band_leaves_the_window_frame_alone(app, monkeypatch):
+    """滚动暴露出来的中间带不该重建整条圆角描边（实测 5.5ms/步）。"""
+    from PySide6.QtGui import QPaintEvent
+    from codepulse.desktop.shell import desktop_window_border as module
+
+    window = QWidget()
+    window.resize(400, 300)
+    window._window_corner_radius = lambda: 8
+    border = WindowBorder(window)
+    calls = []
+    monkeypatch.setattr(module, "paint_window_frame", lambda *args, **kwargs: calls.append(args))
+    try:
+        # 正文滚动：整条带都在描边环以内。
+        border.paintEvent(QPaintEvent(QRect(40, 40, 240, 120)))
+        assert calls == []
+        # 碰到窗口边缘（换壁纸、改窗口大小）仍然要画。
+        border.paintEvent(QPaintEvent(QRect(0, 100, 400, 8)))
+        assert len(calls) == 1
+    finally:
+        window.close()

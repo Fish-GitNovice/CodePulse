@@ -41,6 +41,13 @@ def window(qapp, monkeypatch, tmp_path):
     client = desktop_glass.SilverDesktopApp(tmp_path)
     # 指到一个不存在的路径：测试既不读也不写用户真实的 ~/.codepulse/config.yaml。
     client.user_config_path = tmp_path / "user-config.yaml"
+    # `AppearanceCoordinator` 挂着一支 1 秒轮询的看门狗（`_timer → refresh`），会
+    # 从 QSettings 读回"已提交的档位"并重贴整树。用例里大量直接调
+    # `window.apply_theme(...)` 验证渲染（不落盘），看门狗跑到第二秒就把档位翻回
+    # 磁盘上的旧值——于是同一个用例「有时过、有时在第三轮断言上挂」。它在产品里的
+    # 职责是"别的窗口/进程改了设置"的跨窗同步，与本文件的渲染断言无关；停掉它，
+    # 用例才是确定性的。跨窗同步请见 `tests/test_settings_theme_consistency.py`。
+    client._appearance_controller._timer.stop()
     client.show()
     qapp.processEvents()
     QTest.qWait(80)

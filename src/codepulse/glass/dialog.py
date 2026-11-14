@@ -4,7 +4,7 @@ from __future__ import annotations
 import difflib
 from contextlib import nullcontext
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QRect, QSize, Qt, QTimer, QVariantAnimation
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QApplication, QDialog, QWidget
 
@@ -164,6 +164,103 @@ class GlassDialog(QDialog):
             fill.setAlpha(255)
             theme.paint_surface(painter, self.rect(), self.corner_radius,
                                 fill=fill, border="border")
+
+
+# 模态表单背后的压暗层：浅色档压得比深色档轻。白纸本来亮，40 已经能读成
+# 「底下这层停住了」；深色档底色本来就暗，同样的 alpha 几乎看不出变化。
+SCRIM_ALPHA = {"light": 40, "dark": 78}
+SCRIM_FADE_MS = 130
+
+
+class ModalScrim(QWidget):
+    """模态弹窗背后的一层压暗纸。
+
+    删除会话这类确认窗和宿主里的输入卡是**同一种白**，中间只隔一条 1px 的
+    浅边——截图里两张卡片会读成互相穿插的一整块，看不出谁浮在上面。弹窗自己
+    是顶层窗口，z-order 已经是对的，能调整的只有"底下那层退后多少"，所以这里
+    在宿主窗口内部叠一层压暗，而不是去改弹窗的窗口标志。
+
+    遮罩挂在宿主窗口**内部**：弹窗永远是顶层窗，天然压在它之上。宿主的圆角
+    必须跟着走——主窗是逐像素透明的无边框窗，遮罩若铺满矩形，四个角会在桌面
+    上盖出四块半透明黑方角。
+    """
+
+    @classmethod
+    def attach(cls, host):
+        """给 `host` 所在窗口压暗；窗口还没显示过就不必了。"""
+        if host is None:
+            return None
+        window = host.window()
+        if window is None or not window.isVisible():
+            return None
+        return cls(window)
+
+    def __init__(self, host):
+        super().__init__(host)
+        self.setObjectName("modalScrim")
+        # 不透明子控件会用父窗的底色铺满矩形，角上那圈透明必须先被清掉。
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._alpha = 0.0
+        self._target = float(SCRIM_ALPHA["dark" if theme.is_dark() else "light"])
+        self._released = False
+        self.setGeometry(host.rect())
+        host.installEventFilter(self)
+        self._fade = QVariantAnimation(self)
+        self._fade.setDuration(SCRIM_FADE_MS)
+        self._fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._fade.valueChanged.connect(self._on_fade)
+        self.show()
+        self.raise_()
+        self._fade.setStartValue(0.0)
+        self._fade.setEndValue(self._target)
+        self._fade.start()
+
+    # ── 生命周期 ────────────────────────────────────────────────────
+    def _on_fade(self, value):
+        self._alpha = float(value)
+        self.update()
+
+    def eventFilter(self, watched, event):
+        host = self.parentWidget()
+        if watched is host and event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+            # 最大化/还原时宿主自己换了尺寸；遮罩不跟就会露出一条没压暗的边。
+            self.setGeometry(host.rect())
+            self.raise_()
+        return False
+
+    def release(self):
+        """弹窗关掉后淡出并自毁。调用方不怕重复调用。"""
+        if self._released:
+            return
+        self._released = True
+        host = self.parentWidget()
+        if host is not None:
+            host.removeEventFilter(self)
+        if not self.isVisible():
+            self.deleteLater()
+            return
+        self._fade.stop()
+        self._fade.setStartValue(self._alpha)
+        self._fade.setEndValue(0.0)
+        self._fade.finished.connect(self.deleteLater)
+        self._fade.start()
+
+    def paintEvent(self, event):
+        if self._alpha <= 0.5:
+            return
+        host = self.parentWidget()
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(theme.color(0, 0, 0, round(self._alpha)))
+            builder = getattr(host, "_window_path", None) if host is not None else None
+            path = builder() if callable(builder) else None
+            if path is not None and not path.isEmpty():
+                painter.drawPath(path)
+            else:
+                painter.drawRect(self.rect())
 
 
 def belongs_to(window: QWidget, watched) -> bool:

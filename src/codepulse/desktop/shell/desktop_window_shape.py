@@ -24,7 +24,8 @@ def _outside_corners(width, height, radius, offset):
     return outside.subtracted(rounded)
 
 
-def clear_window_corners(painter, bounds, radius=WINDOW_RADIUS, *, bleed=.5, inset=0.0):
+def clear_window_corners(painter, bounds, radius=WINDOW_RADIUS, *, bleed=.5, inset=0.0,
+                         hole=None):
     """Erase only the exterior, after edge-to-edge children have painted.
 
     A widget region is a binary mask and leaves stair-stepped corners. Clearing
@@ -57,12 +58,24 @@ def clear_window_corners(painter, bounds, radius=WINDOW_RADIUS, *, bleed=.5, ins
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setOpacity(1.0)
     painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
-    painter.fillPath(_outside_corners(bounds.width(), bounds.height(), radius, inset - bleed),
-                     Qt.GlobalColor.transparent)
+    outside = _outside_corners(bounds.width(), bounds.height(), radius, inset - bleed)
+    if hole is not None:
+        # 悬停中的关闭钮自己就是那条边：它底下的填色不能被擦掉，描边也不该
+        # 压在它上面，否则圆弧处会再出现一道红线。只保留**窗口轮廓以内**的
+        # 那一块——弧线外侧仍要擦成透明，否则直角会留一个深色尖角。
+        keep = QPainterPath()
+        keep.addRect(QRectF(hole).translated(-bounds.topLeft()))
+        inside = QPainterPath()
+        # 与窗口填色同一条路径（外扩半像素），否则弧线最外那半分会被擦掉，
+        # 红块边缘又会透出一条亮缝。
+        inside.addRoundedRect(QRectF(0, 0, bounds.width(), bounds.height()).adjusted(-.5, -.5, .5, .5),
+                              radius, radius)
+        outside = outside.subtracted(keep.intersected(inside))
+    painter.fillPath(outside, Qt.GlobalColor.transparent)
     painter.restore()
 
 
-def window_edge_path(bounds, radius=WINDOW_RADIUS, thickness=1.0, ratio=1.0):
+def window_edge_path(bounds, radius=WINDOW_RADIUS, thickness=1.0, ratio=1.0, hole=None):
     """窗口描边要填的那一圈：外沿就是窗口轮廓本身，厚度整一格物理像素。
 
     `QPen` 画 1 像素的弧线在圆角处根本落不在形状边界上（实测 1.5 倍缩放下
@@ -76,7 +89,12 @@ def window_edge_path(bounds, radius=WINDOW_RADIUS, thickness=1.0, ratio=1.0):
     inner = QPainterPath()
     inner.addRoundedRect(frame.adjusted(unit, unit, -unit, -unit),
                          max(0.0, radius - unit), max(0.0, radius - unit))
-    return outer.subtracted(inner)
+    ring = outer.subtracted(inner)
+    if hole is not None:
+        keep = QPainterPath()
+        keep.addRect(QRectF(hole))
+        ring = ring.subtracted(keep)
+    return ring
 
 
 def painter_scale(painter) -> float:
@@ -94,7 +112,7 @@ def painter_scale(painter) -> float:
 
 
 def paint_window_edge(painter, bounds, radius=WINDOW_RADIUS, color=None,
-                      *, thickness=1.0, ratio=None) -> None:
+                      *, thickness=1.0, ratio=None, hole=None) -> None:
     """画窗口那一条边：外沿压在轮廓上，圆角处也只剩这一条线。"""
     if radius <= 0 or color is None:
         return
@@ -102,15 +120,16 @@ def paint_window_edge(painter, bounds, radius=WINDOW_RADIUS, color=None,
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.fillPath(window_edge_path(bounds, radius, thickness, scale), color)
+    painter.fillPath(window_edge_path(bounds, radius, thickness, scale, hole), color)
     painter.restore()
 
 
-def paint_window_frame(painter, bounds, radius=WINDOW_RADIUS, color=None, *, ratio=None):
+def paint_window_frame(painter, bounds, radius=WINDOW_RADIUS, color=None, *, ratio=None,
+                       hole=None):
     """Trim the backing surface and fill the same physical-pixel frame ring."""
     scale = ratio or painter_scale(painter)
     painter.save()
     painter.setOpacity(1.0)
-    clear_window_corners(painter, bounds, radius, bleed=0.0, inset=1.0 / scale)
-    paint_window_edge(painter, bounds, radius, color, ratio=scale)
+    clear_window_corners(painter, bounds, radius, bleed=0.0, inset=1.0 / scale, hole=hole)
+    paint_window_edge(painter, bounds, radius, color, ratio=scale, hole=hole)
     painter.restore()

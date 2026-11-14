@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import ui_px
 from .controls import LiquidButton
-from .dialog import GlassDialog
+from .dialog import GlassDialog, ModalScrim
 from .surface import label
 
 # 表单窗的默认宽度：参考稿在 150% 缩放下约 640 物理像素，折算回来 ~420。
@@ -136,6 +136,19 @@ class FormDialog(GlassDialog):
         self.primary_action = None
 
     # ── 内容与动作 ────────────────────────────────────────────────
+    def exec(self):
+        """模态显示，并让宿主窗口在它底下退后一层。
+
+        这一步不能只给「删除会话」做：表单窗和宿主里的输入卡用的是同一张
+        纸面，任何一次确认都会出现「两块白粘在一起、分不出层」的观感。
+        """
+        scrim = ModalScrim.attach(self.parentWidget())
+        try:
+            return super().exec()
+        finally:
+            if scrim is not None:
+                scrim.release()
+
     def add_body(self, widget, *, stretch=0):
         self.body.addWidget(widget, stretch)
         return widget

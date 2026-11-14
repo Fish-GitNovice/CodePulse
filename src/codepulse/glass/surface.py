@@ -116,7 +116,9 @@ QPushButton#send:hover { background: @accent_strong; }
 QPushButton#send:disabled { background: @border; border-color: @border; color: rgba(255,255,255,220); }
 QPushButton#windowButton { border: none; border-radius: 0; padding: 0; color: @muted; font-size: 17px; }
 QPushButton#closeButton { border: none; border-radius: 0; padding: 0; color: @muted; font-size:20px; }
-QPushButton#closeButton:hover { color: white; background: @danger; }
+/* 关闭钮的悬停红块由 `CaptionButton.paintEvent` 自己画：它要贴着窗口**圆角**
+   收边，QSS 的方角平铺会一直铺到窗口最外一格，圆角处就只能再压一条描边。*/
+QPushButton#closeButton:hover { color: white; background: transparent; }
 QPushButton#topBarTool { background: transparent; border: none; border-radius: 6px; padding: 0; color: @muted; }
 QPushButton#topBarTool:hover { background: @hover; color: @ink; }
 QPushButton#topBarPill { background: transparent; border: 1px solid @border_strong; border-radius: 14px; padding: 0 13px; color: @ink; font-size:13px; font-weight: 700; }

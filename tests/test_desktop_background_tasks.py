@@ -249,6 +249,9 @@ def test_capsule_is_inside_chat_upper_right_and_popup_does_not_resize_composer(w
     window._layout_stage()
     assert capsule.geometry().right() <= window.stage.width()
     assert capsule.geometry().right() >= window.stage.width() - 40
+    # 右缘是给滚动条让出来的：胶囊和滚动条同一行，不能压上去。
+    assert capsule.geometry().right() < window.transcript.verticalScrollBar().mapTo(
+        window.stage, QPoint(0, 0)).x()
     before = window.compose_group.geometry()
     capsule.pill.click()
     QApplication.processEvents()
@@ -286,9 +289,12 @@ def test_task_entry_does_not_move_chat_and_compacts_with_right_panel(window, hub
     assert '1 个后台任务运行中' in capsule.pill.toolTip()
     assert capsule.width() < 90
     assert window.transcript.y() == 0
-    # The compact overlay stays in the existing right margin, off the message viewport.
-    viewport_right = window.transcript.viewport().mapTo(window.stage, QPoint(window.transcript.viewport().width(), 0)).x()
-    assert capsule.x() >= viewport_right
+    # 浮层让开滚动条：胶囊右缘停在滚动条左沿之外。胶囊和滚动条都在 y≈6 这
+    # 一行，贴到窗宽就会压在滚动条上（用户截图报的就是这个）。窄窗口 + 右侧
+    # 面板时，28px 的紧凑胶囊会伸进阅读列右侧的留白——那是空白 gutter，不是
+    # 正文，所以这里只守"不压滚动条"这一条。
+    bar_left = window.transcript.verticalScrollBar().mapTo(window.stage, QPoint(0, 0)).x()
+    assert capsule.geometry().right() < bar_left
     capsule.pill.click()
     QApplication.processEvents()
     assert capsule.popup.isVisible()

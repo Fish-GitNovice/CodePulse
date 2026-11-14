@@ -487,10 +487,44 @@ class CaptionButton(QPushButton):
         super().setText("")
         self.update()
 
+    def _window_corner_fill_path(self):
+        """关闭钮悬停红块的外形：与窗口轮廓**同一条**圆角。
+
+        关闭钮顶死窗口右上角。QSS 的方角底色会一直铺到窗口最外一格，窗口那
+        1px 描边再压上去，圆弧处就变成「红 → 深红 → 描边 → 桌面」的两道边；
+        四个角里只有这一块是亮色，于是只有右上角看着多一条线（2026-11-14
+        截图）。红块改成走窗口自己的圆角路径，同时 `WindowBorder` 在它底下
+        让出描边（见 `WindowBorder._frame_hole`），红块本身就是窗口的那条边。
+        """
+        window = self.window()
+        radius_of = getattr(window, "_window_corner_radius", None)
+        radius = radius_of() if callable(radius_of) else 0
+        if radius <= 0:                     # 最大化 / 全屏：直角，不需要裁
+            return None
+        origin = self.mapTo(window, QPoint(0, 0))
+        # 只有真正压在窗口右上角的那枚按钮才走这条路径。
+        if origin.y() > 1 or origin.x() + self.width() < window.width() - 1:
+            return None
+        area = QRectF(window.rect()).adjusted(-.5, -.5, .5, .5)
+        path = QPainterPath()
+        path.addRoundedRect(area, radius, radius)
+        path.translate(-origin.x(), -origin.y())
+        bounds = QPainterPath()
+        bounds.addRect(QRectF(self.rect()))
+        return path.intersected(bounds)
+
     def paintEvent(self, event):
-        super().paintEvent(event)  # 悬停块 / 关闭红块来自样式表
+        super().paintEvent(event)  # 悬停块来自样式表；关闭钮红块自己画
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            if self.objectName() == "closeButton" and (self.underMouse() or self.isDown()):
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(theme.token_color("danger_solid"))
+                corner = self._window_corner_fill_path()
+                if corner is None:
+                    painter.drawRect(self.rect())
+                else:
+                    painter.drawPath(corner)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             # 平头端点 + 圆角接合，跟系统标题栏按钮的观感对齐。
             painter.setPen(QPen(self._glyph_color(), 1.0, Qt.PenStyle.SolidLine,

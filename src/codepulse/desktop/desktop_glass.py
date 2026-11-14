@@ -45,6 +45,7 @@ from codepulse.desktop.chat.desktop_commands import (
 )
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.settings.desktop_appearance import AppearanceCoordinator, merge_appearance
+from codepulse.desktop.theme import desktop_scaling
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme import desktop_ui as ui
 from codepulse.desktop.theme.desktop_typography import FONT_FAMILY, FONT_STACK, load_user_fonts, set_ui_height, text_font, ui_px
@@ -1130,6 +1131,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         width = min(cap, max(1, lane-round(2*gutter)))
         if self.showing_chat and not self.file_workspace.isVisible():
             width = min(width, max(1, round(lane * COMPOSER_CHAT_WIDTH_RATIO)))
+        # 「需要你的输入」是输入框上方的一张便签：宽度取它自己的上限（560），
+        # 由 `compose_layout` 居中对齐；输入框本身不跟着变窄。宽度必须在读
+        # `sizeHint()` 之前定下来，否则问题行按旧宽度折行，高度会算错。
+        card = getattr(self, '_clarification_card', None)
+        if card is not None:
+            card.setFixedWidth(max(1, min(width, card.maximumWidth())))
+            # 先按新宽度排一次再读高度：问题行会折行，不排这一遍读到的是旧 hint。
+            card.layout().activate()
         self.plan_badge.setVisible(self.plan_mode)
         visible_controls = [self.toolbar.itemAt(index).widget() for index in range(self.toolbar.count())]
         visible_controls = [widget for widget in visible_controls if widget is not None and not widget.isHidden()]
@@ -1364,16 +1373,13 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             radius = self._window_corner_radius()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(radius))
             shape = self._window_path()
-            area = QRectF(self.rect())
             if not self._background_pixmap.isNull():
                 painter.setClipPath(shape)
                 self._paint_background_image(painter)
                 return
             painter.fillPath(shape, QColor(theme.token("page")))
-            if radius:
-                from codepulse.desktop.shell.desktop_window_shape import paint_window_edge
-                paint_window_edge(painter, area, radius, theme.token_color("border_strong"),
-                                  ratio=self.devicePixelRatioF())
+            # 描边只由 `WindowBorder` 画一层。这里再画一次会和那层错半像素叠加：
+            # 同一条 1px 线变成两格、圆角处出现第二条弧（2026-11-14 截图）。
 
     @staticmethod
     def _make_settings() -> QSettings:
@@ -2579,7 +2585,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 # 图片芯片的缩略图按钮（自绘图片 + 悬停叉号，底色只当透明图片的衬底）。
                 theme.style_widget(item, "border:none; border-radius:9px; background:@field;")
 
-    def apply_theme(self, name):
+    def apply_theme(self, name, *, smooth=None):
         """切换浅色 / 深色：改调色板 → 重算样式表 → 重塞亚克力着色 → 整窗重绘。
 
         取色不是全局状态就万事大吉：绘制代码每次 paint 都会重新问
@@ -2591,9 +2597,15 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         长会话下实测 **120 条消息 / 1701 个控件 ≈ 280ms**。而设置窗
         每次「保存」都会经 `_restore_preferences` 走到这里——白跑一趟就是一次明显卡顿。
         新控件在构造时就已经按当前档位取过色，跳过不会留下没上色的控件。
+
+        `smooth` 只在屏幕上有东西自己动的时候为真（视频播放 / 网页预览，
+        由 `_theme_smooth_restyle` 标记，见 `toggle_theme`）：整树重贴被切成
+        ~8ms 的小片并还给事件循环，视频帧因此不会被整队堵在事件队列里。
         """
         application = QApplication.instance()
         chosen = theme.resolve(name, app=application)
+        if smooth is None:
+            smooth = bool(getattr(self, '_theme_smooth_restyle', False))
         if (chosen == theme.current() and self._rendered_theme == chosen
                 and getattr(self, '_rendered_animation_theme', None) == theme.animation_enabled()):
             reference = getattr(self, "reference_chrome", None)
@@ -2601,34 +2613,51 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 reference.apply()
             return chosen
         theme.set_theme(chosen, app=application)
-        theme.refresh_widgets(self)
-        self._style_composer_surface()
-        self._refresh_topbar_icons()
-        capsule = getattr(self, "background_capsule", None)
-        if capsule is not None:
-            # 图标是按当前档位的颜色栅格化的 QPixmap，换主题必须重画一遍。
-            capsule.refresh_theme()
-        reference = getattr(self, "reference_chrome", None)
-        if reference:
-            reference.apply()
-        if getattr(self, "acrylic_enabled", False):
-            # 亚克力 tint 是塞给 DWM 的一次性值，重绘不会重设它；档位换了要重新塞。
-            # 只看"上次申请成功过"这个标志，免得对着本来就没开的窗口白调一次 DWM。
-            apply_acrylic(self)
-        self.update()
-        # 已渲染的富文本片段带着显式前景色，主题切换必须逐段重上色。
-        # `apply_theme` 可能被独立调用（系统配色、外部窗口同步、测试），不能
-        # 只依赖 `_on_appearance_changed` 之后那一次 `_apply_appearance`。
-        preferences = getattr(self, "_appearance_preferences", None) or self.preferences
-        transcript = getattr(self, "transcript", None)
-        if transcript is not None and getattr(transcript, "messages", None):
-            transcript.apply_appearance(preferences, {"theme"})
-        automation = getattr(self, '_automation_page', None)
-        if automation is not None:
-            automation.detail.apply_appearance(preferences, {'theme'})
-        # 占位符必须**最后**写：上面任何 setStyleSheet（refresh_widgets、reference
-        # 的重磨）都会让 Qt 把 QSS 的 color 顺带写进 PlaceholderText，先写会被冲掉。
-        self._apply_input_palette()
+        # 主题只换颜色、不换字号档：挂起逐控件的字号重算，把一次切换里上万条
+        # Polish/StyleChange 的级联收成一次收尾扫描（见 `desktop_scaling.render_for`）。
+        # 面板打开时实测 1947ms → 852ms，这是"切主题明显卡一下"的主因。
+        scaling = desktop_scaling.controller(application)
+        if scaling is not None:
+            scaling.hold()
+        try:
+            # 揭示圆从右上角（正是右侧面板那一角）张开，所以面板必须**第一个**
+            # 换好：反过来时圆已经扫过面板，面板却还是旧色/旧白底，
+            # 用户看到的就是"主题还没生效，右侧面板周边先变色了"。
+            workspace = getattr(self, 'file_workspace', None)
+            if workspace is not None:
+                workspace.sync_theme()
+            theme.refresh_widgets(self, yield_ms=8 if smooth else None)
+            self._style_composer_surface()
+            self._refresh_topbar_icons()
+            capsule = getattr(self, "background_capsule", None)
+            if capsule is not None:
+                # 图标是按当前档位的颜色栅格化的 QPixmap，换主题必须重画一遍。
+                capsule.refresh_theme()
+            reference = getattr(self, "reference_chrome", None)
+            if reference:
+                reference.apply()
+            if getattr(self, "acrylic_enabled", False):
+                # 亚克力 tint 是塞给 DWM 的一次性值，重绘不会重设它；档位换了要重新塞。
+                # 只看"上次申请成功过"这个标志，免得对着本来就没开的窗口白调一次 DWM。
+                apply_acrylic(self)
+            self.update()
+            # 已渲染的富文本片段带着显式前景色，主题切换必须逐段重上色。
+            # `apply_theme` 可能被独立调用（系统配色、外部窗口同步、测试），不能
+            # 只依赖 `_on_appearance_changed` 之后那一次 `_apply_appearance`。
+            preferences = getattr(self, "_appearance_preferences", None) or self.preferences
+            transcript = getattr(self, "transcript", None)
+            if transcript is not None and getattr(transcript, "messages", None):
+                transcript.apply_appearance(preferences, {"theme"})
+            automation = getattr(self, '_automation_page', None)
+            if automation is not None:
+                automation.detail.apply_appearance(preferences, {'theme'})
+            # 占位符必须**最后**写：上面任何 setStyleSheet（refresh_widgets、reference
+            # 的重磨）都会让 Qt 把 QSS 的 color 顺带写进 PlaceholderText，先写会被冲掉。
+            self._apply_input_palette()
+        finally:
+            if scaling is not None:
+                # 只补样式表：字号档没变，`_font()` 那 2000+ 次 QFont 复制是白跑。
+                scaling.release(self, fonts=False)
         self._rendered_theme = chosen
         self._rendered_animation_theme = theme.animation_enabled()
         return chosen
@@ -3959,6 +3988,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.transcript.append_text(text, tag)
 
     def _edit_message(self, message):
+        pending = getattr(message, 'pending_message', None)
+        if pending is not None:
+            # 已在对话里、但模型还没读到：编辑等于撤回后改回草稿（任务还在跑）。
+            self._edit_pending_message(pending)
+            return
         index = message.history_index
         if self.busy or message.role != "user" or index is None or not 0 <= index < len(self.conversation.history):
             return
@@ -4023,7 +4057,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     # ── 忙时引导与排队（对齐 WorkBuddy「队列发送方式」）────────────
 
     def _dispatch_busy_prompt(self, prompt):
-        """Stage the complete draft above the composer; never render it as history."""
+        """Stage drafts that are not in the conversation yet; never as history."""
         from codepulse.desktop.chat.desktop_pending_messages import PendingMessage
         if len(self._pending_prompt_queue) >= PROMPT_QUEUE_LIMIT:
             self._set_status(f'待处理消息已达 {PROMPT_QUEUE_LIMIT} 条上限。')
@@ -4048,22 +4082,46 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             item.widget().hide()
             item.widget().deleteLater()
         self._pending_guidance_rows = []
-        for message in self._pending_prompt_queue:
+        # 已提交（模型还没读到）的补充是对话里的消息，不占暂存区；暂存区只留
+        # 真正还没进入对话的草稿——排队等本轮结束的，和被策略拦下的。
+        staged = [message for message in self._pending_prompt_queue if message.kind != 'pending']
+        for message in staged:
             row = PendingMessageRow(message, self._guide_pending_message,
                                     self._remove_pending_message, self._edit_pending_message,
                                     self.pending_messages_content)
-            if message.kind == 'pending' and not self.busy:
-                row.guide_button.setText('继续')
-                row.guide_button.setEnabled(True)
             self.pending_messages_layout.addWidget(row)
             self._pending_guidance_rows.append((row, message.kind))
+        self._sync_pending_transcript_rows()
         self.pending_messages_layout.invalidate()
         height = sum(row.sizeHint().height() for row, _kind in self._pending_guidance_rows)
         height += max(0, len(self._pending_guidance_rows) - 1) * self.pending_messages_layout.spacing()
         self.pending_messages_content.setMinimumHeight(height)
         self.pending_messages.setFixedHeight(min(ui_px(144), height))
-        self.pending_messages.setVisible(bool(self._pending_prompt_queue))
+        self.pending_messages.setVisible(bool(staged))
         self._schedule_compose_relayout()
+
+    def _sync_pending_transcript_rows(self):
+        """让每条已提交待读取的补充在对话末尾都有一行真实消息。"""
+        for message in self._pending_prompt_queue:
+            if message.kind != 'pending':
+                continue
+            row = getattr(message, 'row', None)
+            if row is not None and row in self.transcript.messages:
+                continue
+            message.row = self.transcript.start_pending_message(
+                message.text or '请查看我添加的图片或文件。',
+                created_at=message.created_at,
+                images=list(message.images.values()),
+                pending=message)
+            message.row.offer_withdraw(
+                lambda _checked=False, message=message: self._withdraw_pending_message(message))
+
+    def _remove_pending_row(self, message):
+        """摘掉一条不再属于对话的行（撤回、被拦截，或改回草稿）。"""
+        row = getattr(message, 'row', None)
+        message.row = None
+        if row is not None and row in self.transcript.messages:
+            self.transcript.remove_message(row)
 
     def _guide_pending_message(self, message):
         if self._input_locked:
@@ -4071,10 +4129,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if message not in self._pending_prompt_queue:
             return
         if message.kind == 'pending':
-            if not self.busy:
-                self._start_message('assistant')
-                self._launch_turn()
-                self._sync_pending_messages()
+            # 已经提交过：它在对话里，等的只是模型读到（见 _continue_pending_guidance）。
             return
         if not self.busy:
             self._send_pending_message(message)
@@ -4125,6 +4180,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 self._set_status('这条补充已开始读取，请在输入框继续补充修改。')
                 return False
         self._pending_prompt_queue.remove(message)
+        self._remove_pending_row(message)
         self._sync_pending_messages()
         return True
 
@@ -4154,17 +4210,42 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.input.moveCursor(self.input.textCursor().MoveOperation.End)
 
     def _drop_pending_guidance(self, kind=None):
-        self._pending_prompt_queue = deque(message for message in self._pending_prompt_queue
-                                           if kind is not None and message.kind != kind)
+        kept = deque(message for message in self._pending_prompt_queue
+                     if kind is not None and message.kind != kind)
+        for message in self._pending_prompt_queue:
+            if message not in kept:
+                self._remove_pending_row(message)
+        self._pending_prompt_queue = kept
         self._sync_pending_messages()
 
     def _pop_pending_guidance(self, kind, steering_id=''):
         for message in self._pending_prompt_queue:
             if message.kind == kind and (not steering_id or message.steering_id == steering_id):
                 self._pending_prompt_queue.remove(message)
+                self._remove_pending_row(message)
                 self._sync_pending_messages()
                 return True
         return False
+
+    def _take_pending_steering(self, steering_id=''):
+        """模型读到了这条补充：队列出队，但保留它在对话里的那一行。
+
+        与 `_pop_pending_guidance` 的区别就是这个「保留」：消息进入历史后仍然
+        是同一行，只是不再有「撤回」入口。
+        """
+        message = next((item for item in self._pending_prompt_queue
+                        if item.kind == 'pending'
+                        and (not steering_id or item.steering_id == steering_id)), None)
+        if message is None:
+            return None, None
+        self._pending_prompt_queue.remove(message)
+        row = getattr(message, 'row', None)
+        message.row = None
+        if row is not None:
+            row.clear_withdraw()
+            row.pending_message = None
+            row.refresh_edit_action(self.busy)
+        return message, row
 
     def _send_pending_message(self, message):
         if self.busy or message not in self._pending_prompt_queue or message.kind == 'pending':
@@ -4202,11 +4283,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         for message in pending:
             persisted = saved.get(message.steering_id)
             if persisted is None:
+                # 历史里已经没有这条补充（被拦下或没落盘）：退回草稿区，等本轮结束再发。
                 message.kind = 'queued'
+                self._remove_pending_row(message)
             elif persisted.turn_status == 'steering_pending':
                 resume = True
             else:
                 self._pending_prompt_queue.remove(message)
+                self._remove_pending_row(message)
         self._sync_pending_messages()
         if resume and not self.busy and not self._last_error and not self._stopped:
             self._start_message('assistant')
