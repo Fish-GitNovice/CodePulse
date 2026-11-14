@@ -37,6 +37,14 @@ def _remove_tree(path: Path) -> None:
     shutil.rmtree(path, onerror=retry)
 
 
+# 应用自己的落盘目录（会话、检查点备份、设置）。它们从不属于项目内容。
+INTERNAL_PATHS = ('.codepulse/',)
+
+
+def is_internal_path(name: str) -> bool:
+    return any(name == value.rstrip('/') or name.startswith(value) for value in INTERNAL_PATHS)
+
+
 class GitRepository:
     def __init__(self, cwd: str | Path, sandbox: PathSandbox):
         self.cwd, self.sandbox = Path(cwd).resolve(), sandbox
@@ -98,6 +106,25 @@ class GitRepository:
             raise SandboxViolation('检测到仓库根目录在项目外；请直接打开该仓库或加入受信任目录。')
         return root
 
+    def _exclude_internal_paths(self, root: Path) -> None:
+        """把应用自己的目录写进 `.git/info/exclude`。
+
+        只写本地排除（不碰用户的 `.gitignore`，也不会被提交），这样终端里
+        `git status` 和面板看到的是同一件事；失败不影响初始化本身。
+        """
+        exclude = root / '.git' / 'info' / 'exclude'
+        try:
+            existing = exclude.read_text(encoding='utf-8') if exclude.exists() else ''
+            missing = [value for value in INTERNAL_PATHS if value not in existing]
+            if not missing:
+                return
+            exclude.parent.mkdir(parents=True, exist_ok=True)
+            prefix = '' if not existing or existing.endswith('\n') else '\n'
+            exclude.write_text(existing + prefix + ''.join(value + '\n' for value in missing),
+                               encoding='utf-8')
+        except OSError:
+            return
+
     def paths(self, root: Path, values: list[str]) -> list[str]:
         result = []
         for value in values:
@@ -137,6 +164,10 @@ class GitRepository:
             original = None
             if record.startswith('? '):
                 index, worktree, name = '?', '?', record[2:]
+                if is_internal_path(name):
+                    # `.codepulse/` 是应用自己的会话与备份数据，不属于项目内容：
+                    # 列进「文件变更」既看不懂，也容易被一起提交上去。
+                    continue
                 payload['untracked_count'] += 1
             elif record.startswith(('1 ', '2 ', 'u ')):
                 parts = record.split(' ', {'1': 8, '2': 9, 'u': 10}[record[0]])
@@ -148,6 +179,8 @@ class GitRepository:
                 payload['unstaged_count'] += worktree != '.'
                 payload['conflict_count'] += record[0] == 'u'
             else:
+                continue
+            if is_internal_path(name):
                 continue
             payload['clean'] = False
             row = {'path': name, 'index': index, 'worktree': worktree, 'original_path': original}
@@ -218,6 +251,7 @@ class GitRepository:
                     raise GitError('file_exists', '目标已是仓库，未重新初始化。')
                 await self.branch_name(target, args.get('branch', 'main'))
                 output = await self.text(target, 'init', '--initial-branch=' + args.get('branch', 'main'), read_only=False)
+                self._exclude_internal_paths(target)
             return {'operation': name, 'stdout': output, 'exit_code': 0, 'status': await self.status(target)}
         root = await self.root(args.get('path', '.'))
         # Agent mutations and desktop requests are serialized by their caller;

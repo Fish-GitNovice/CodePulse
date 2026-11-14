@@ -18,6 +18,7 @@ from zipfile import ZipFile
 from filelock import FileLock, Timeout
 from lxml import etree
 
+from .child_env import runtime_environment
 from .document_images import _cancel, render_pdf_page
 from .document_text import DOCUMENT_SIZE_LIMIT, _check_package
 
@@ -134,7 +135,10 @@ def _convert(executable, source, output, cancelled=None, seconds=None):
                '--outdir', str(output), str(source)]
     options = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {'start_new_session': True}
     with (output / 'conversion.log').open('wb') as log:
-        process = subprocess.Popen(command, cwd=output, stdout=log, stderr=log, **options)
+        # LibreOffice 是第三方可执行程序，没有理由读宿主凭据：白名单环境足够它
+        # 找到自己的资源目录（HOME/TEMP/PATH），宏已在 profile 里禁到 3 级。
+        process = subprocess.Popen(command, cwd=output, stdout=log, stderr=log,
+                                   env=runtime_environment(), **options)
         try:
             seconds = CONVERT_SECONDS if seconds is None else seconds
             deadline = monotonic() + seconds

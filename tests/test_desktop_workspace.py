@@ -310,7 +310,7 @@ def test_turn_card_opens_exact_checkpoint_in_right_panel(window):
     workspace.change_source.setCurrentIndex(1)
     window._show_turn_diff([('turn.py', 1, 1)])
     assert workspace.isVisible()
-    assert workspace.change_source.currentIndex() == 2
+    assert workspace.change_source.currentIndex() == 1
     assert workspace.changes_caption.text() == '本轮代码变更'
     patch = workspace.diff.toPlainText()
     assert '-previous' in patch and '+current' in patch
@@ -335,7 +335,7 @@ def test_turn_diff_handles_deleted_files_and_context_switch(window):
     window._set_project(other, opened=True)
     wait_until(lambda: workspace._root == other.resolve())
     assert workspace._turn_changes is None
-    assert not workspace.change_source.isTabEnabled(2)
+    assert not workspace.change_source.isTabEnabled(1)
     assert '-old line' not in workspace.diff.toPlainText()
 
 
@@ -347,16 +347,15 @@ def test_changes_empty_state_hides_editor_and_actions_and_restores_them(window):
     assert workspace.change_detail.currentWidget() is workspace.change_prompt
     assert not workspace.diff.isVisible()
     assert not workspace.open_changed.isVisible()
-    assert workspace.git_controls.more.isVisible()
     assert not workspace.changes_caption.isVisible()
-    assert not workspace.change_source.isTabVisible(2)
+    assert not workspace.change_source.isTabVisible(1)
     workspace.show_turn_changes([('demo.py', 1, 0, '@@ -0,0 +1 @@\n+hello\n')], title='本轮代码变更')
     QApplication.processEvents()
     assert workspace.change_data.isVisible()
     assert workspace.diff.isVisible() and workspace.open_changed.isVisible()
     assert workspace.change_list.isVisible()
     assert '+hello' in workspace.diff.toPlainText()
-    assert workspace.change_source.isTabVisible(2)
+    assert workspace.change_source.isTabVisible(1)
     workspace.show_turn_changes([], title='本轮代码变更')
     QApplication.processEvents()
     assert workspace.change_detail.currentWidget() is workspace.change_prompt

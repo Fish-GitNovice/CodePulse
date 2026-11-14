@@ -14,6 +14,7 @@ from time import monotonic
 from pathlib import Path
 from typing import Any
 
+from ..secret_guard import redact_with_notice
 from .base import BaseTool, MAX_CONTENT, MAX_RESULTS, Result, schema
 from .search_cache import file_lists
 from ..permission.sandbox import PathSandbox
@@ -293,6 +294,8 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
         content = ("\n".join(results) or "未找到匹配内容") + ("\n[truncated: 搜索结果或扫描内容不完整]" if clipped else "")
         if skipped:
             content += f'\n[truncated: 已跳过 {skipped} 个无法读取的文件；以上仅为可读部分，请换其他相关文件继续查找。]'
-        return Result(content)
+        # 搜索是第三个内容出口：`read` 与 `run` 都脱敏了，这里不脱敏就等于
+        # 用一句 `search("PASSWORD")` 绕开前两条。匹配行同样是文件原文。
+        return Result(redact_with_notice(content))
     except Exception as exc:
         return Result(f"{type(exc).__name__}: {exc}", True, "search_error")

@@ -8,7 +8,6 @@ from PySide6.QtTest import QTest
 
 from codepulse.desktop.workspace.desktop_workspace_git import working_tree_changes
 from test_desktop_workspace import qapp, window, wait_until
-from test_desktop_git import file_row, wait_git
 
 # A Git diff starts several OS processes; allow startup contention on CI while
 # retaining the shorter wait for ordinary in-process workspace operations.
@@ -94,15 +93,20 @@ def test_code_selection_is_added_to_current_draft_with_real_path_and_lines(windo
     assert workspace.text.textCursor().selectedText() == 'third'
 
 
-def test_workbench_reads_git_changes_and_attaches_diff_without_sending(window):
-    path = init_repo(window.project)
+def test_change_view_attaches_session_diff_without_sending(window):
+    """变更页看的是本会话改了什么；Git 的提交进度在独立窗口里。"""
+    path = window.project / 'main.py'
+    path.write_text('value = 1\n', encoding='utf-8')
+    history = window.file_history
+    history.make_snapshot([], 'start')
+    history.track_edit('main.py')
     path.write_text('value = 20\n', encoding='utf-8')
     workspace = window.file_workspace
     workspace.set_open(True)
     workspace.show_changes()
-    workspace.change_source.setCurrentIndex(1)
+    workspace.change_source.setCurrentIndex(0)
     wait_until(lambda: any(row[0] == 'main.py' for row in workspace.change_rows), timeout=GIT_WAIT_SECONDS)
-    assert 'Git 工作区' in workspace.changes_caption.text()
+    assert '本会话' in workspace.changes_caption.text()
     workspace.review_changed.click()
     assert any('+value = 20' in content for content in window._attached_files.values())
     assert not window.busy
@@ -113,26 +117,32 @@ def test_workbench_reads_git_changes_and_attaches_diff_without_sending(window):
     assert workspace.active_path == path
 
 
+
 def test_change_view_saves_patch_and_double_click_opens_the_file(window, monkeypatch):
     import codepulse.desktop.workspace.desktop_workspace as workspace_module
-    path = init_repo(window.project)
+    path = window.project / 'main.py'
+    path.write_text('value = 1\n', encoding='utf-8')
+    history = window.file_history
+    history.make_snapshot([], 'start')
+    history.track_edit('main.py')
     path.write_text('value = 24\n', encoding='utf-8')
     workspace = window.file_workspace
     workspace.set_open(True)
     workspace.show_changes()
-    workspace.change_source.setCurrentIndex(1)
+    workspace.change_source.setCurrentIndex(0)
     wait_until(lambda: any(row[0] == 'main.py' for row in workspace.change_rows), timeout=GIT_WAIT_SECONDS)
     target = window.project / 'changes.patch'
     monkeypatch.setattr(workspace_module.QFileDialog, 'getSaveFileName',
                         lambda *args, **kwargs: (str(target), ''))
     workspace.save_changes.click()
     saved = target.read_text(encoding='utf-8')
-    assert 'Git 工作区文件变更' in saved and '+value = 24' in saved
+    assert '当前会话文件变更' in saved and '+value = 24' in saved
     item = next(workspace.change_list.item(index) for index in range(workspace.change_list.count())
                 if workspace.change_list.item(index).text() == 'main.py')
     workspace.change_list.itemActivated.emit(item)
     wait_until(lambda: workspace._preview_kind == 'text')
     assert workspace.active_path == path
+
 
 
 def test_markdown_preview_find_and_selection_join_the_conversation(window):
@@ -195,72 +205,79 @@ def test_new_tab_and_file_preview_have_no_directory_sidebar(window, qapp):
     assert not workspace.explorer.isVisible()
 
 
-def test_review_sidebar_filters_files_and_keeps_details_when_resized(window, qapp):
-    path = init_repo(window.project)
+def test_review_sidebar_keeps_details_when_resized(window, qapp):
+    path = window.project / 'main.py'
+    path.write_text('value = 1\n', encoding='utf-8')
+    history = window.file_history
+    history.make_snapshot([], 'start')
+    history.track_edit('main.py')
     path.write_text('value = 42\n', encoding='utf-8')
     workspace = window.file_workspace
     window.resize(1920, 900)
     workspace.set_open(True)
     workspace.show_changes()
+    workspace.change_source.setCurrentIndex(0)
     wait_until(lambda: workspace.change_rows, timeout=GIT_WAIT_SECONDS)
     assert workspace.change_list.parentWidget() is workspace.change_sidebar
     assert workspace.change_splitter.orientation() == Qt.Orientation.Horizontal
-    panel = workspace.git_controls
-    wait_until(lambda: bool(panel.state) and not panel.busy, timeout=40)
-    panel.show_filter()
-    panel.filter.setText('missing-file')
-    assert file_row(panel, 'main.py').isHidden()
-    panel.filter.clear()
-    assert not file_row(panel, 'main.py').isHidden()
-    file_row(panel, 'main.py').preview.click()
-    wait_git(panel)
+    workspace.change_list.setCurrentRow(0)
+    qapp.processEvents()
     original = workspace.diff.toPlainText()
+    assert '+value = 42' in original
     window.resize(1000, 900)
     qapp.processEvents()
+    # 窄窗把列表折到上面，但已经选中的 diff 不能被重排弄丢。
     assert workspace.change_splitter.orientation() == Qt.Orientation.Vertical
     assert workspace.diff.toPlainText() == original
-    assert workspace.git_controls.isVisible() and workspace.diff.isVisible()
 
 
-def test_change_selection_survives_refresh_and_directory_preference(window, qapp):
-    path = init_repo(window.project)
-    path.write_text('value = 42\n', encoding='utf-8')
+
+def test_change_selection_survives_refresh(window, qapp):
+    path = window.project / 'main.py'
+    path.write_text('value = 1' + chr(10), encoding='utf-8')
+    history = window.file_history
+    history.make_snapshot([], 'start')
+    history.track_edit('main.py')
+    path.write_text('value = 42' + chr(10), encoding='utf-8')
     window.resize(1920, 900)
     workspace = window.file_workspace
     workspace.explorer_enabled = True
     workspace.set_open(True)
     workspace.show_changes()
+    workspace.change_source.setCurrentIndex(0)
     wait_until(lambda: workspace.change_rows, timeout=GIT_WAIT_SECONDS)
-    panel = workspace.git_controls
-    wait_until(lambda: bool(panel.state) and not panel.busy, timeout=40)
-    file_row(panel, 'main.py').preview.click()
-    wait_git(panel)
-    (window.project / 'a-before.py').write_text('new = True\n', encoding='utf-8')
-    workspace.refresh()
-    wait_until(lambda: any(row[0] == 'a-before.py' for row in workspace.change_rows), timeout=GIT_WAIT_SECONDS)
-    assert workspace.git_controls.selected[0]['path'] == 'main.py'
+    workspace.change_list.setCurrentRow(0)
+    qapp.processEvents()
     assert '+value = 42' in workspace.diff.toPlainText()
-    assert workspace.explorer.isHidden()
-    assert workspace.git_controls.isVisible()
+    path.write_text('value = 43' + chr(10), encoding='utf-8')
+    workspace.refresh()
+    wait_until(lambda: '+value = 43' in workspace.diff.toPlainText(), timeout=GIT_WAIT_SECONDS)
+    assert workspace.change_list.currentItem().text() == 'main.py'
+    assert workspace.change_detail.currentWidget() is workspace.change_detail_body
 
 
-def test_compact_change_row_click_shows_diff_and_keeps_selected_source(window, qapp):
-    path = init_repo(window.project)
+
+def test_compact_change_row_click_shows_diff(window, qapp):
+    path = window.project / 'main.py'
+    path.write_text('value = 1\n', encoding='utf-8')
+    history = window.file_history
+    history.make_snapshot([], 'start')
+    history.track_edit('main.py')
     path.write_text('value = 42\n', encoding='utf-8')
     window.resize(1000, 820)
     workspace = window.file_workspace
     workspace.set_open(True)
     workspace.show_changes()
+    workspace.change_source.setCurrentIndex(0)
     wait_until(lambda: workspace.change_rows, timeout=GIT_WAIT_SECONDS)
     assert workspace.change_detail.currentWidget() is workspace.change_prompt
-    panel = workspace.git_controls
-    wait_until(lambda: bool(panel.state) and not panel.busy, timeout=40)
-    QTest.mouseClick(file_row(panel, 'main.py').preview, Qt.MouseButton.LeftButton)
-    wait_git(panel)
+    QTest.mouseClick(workspace.change_list.viewport(), Qt.MouseButton.LeftButton)
+    workspace.change_list.setCurrentRow(0)
     qapp.processEvents()
     assert workspace.pages.currentWidget() is workspace.changes_page
     assert '+value = 42' in workspace.diff.toPlainText()
-    assert workspace.change_source.currentIndex() == 1
+    assert workspace.change_source.currentIndex() == 0
+
 
 
 def test_worktree_empty_files_renames_deletions_and_binary_omissions(tmp_path):

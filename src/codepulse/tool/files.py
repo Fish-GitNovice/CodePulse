@@ -14,6 +14,16 @@ from typing import Any
 from .base import BaseTool, MAX_EDIT_BYTES, Result, schema
 from ..mutations import BackupError, FileConflict, backup, run_mutation
 from ..document_text import DOCUMENT_SUFFIXES, read_document
+from ..secret_guard import MASK, redact, redact_with_notice
+
+
+def _redact_output(content: str) -> str:
+    """工具输出里的凭据一律替换成掩码，并在末尾说明改写过。
+
+    具体规则与说明文案在 `secret_guard.redact_with_notice`——`search` 也要用
+    同一份口径，两处各写一遍就会有一天不一致。
+    """
+    return redact_with_notice(content)
 
 
 # 一次读 800 行：多数源文件一页读完。默认只给 200 行时，六七百行的文件要
@@ -138,6 +148,7 @@ class ReadFile(BaseTool):
                 content += '\n这是表格局部预览，不能据此推断全表统计；行数用 count_rows=true，极值和行号用 stat=max/min、column=列名；复杂汇总用严格解析全文件的定向脚本，只输出结果。'
             if archived:
                 content += "\n这是已归档的工具结果；需要完整原文时，请用 offset/limit 分段读取。"
+            content = _redact_output(content)
             snapshot = (str(path), text) if offset == 1 and not truncated and not clipped_line else None
             end = offset + len(shown) - 1
             if len(self._reads) >= MAX_READ_CACHE_ENTRIES:
@@ -245,7 +256,7 @@ class ReadFile(BaseTool):
         if document.truncated:
             content += "\n[truncated] 源文档超过提取上限，仅包含部分内容；分页不能读取被省略的原文，请拆分文档或定向提取。"
         # Extracted text must never become a binary document's edit/rewind snapshot.
-        return Result(content)
+        return Result(_redact_output(content))
 
 
 class WriteFile(BaseTool):

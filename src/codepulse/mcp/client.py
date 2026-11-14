@@ -14,6 +14,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request as URLRequest
 
 from ..config import MCPServerConfig, valid_mcp_url
+from ..child_env import runtime_environment
 from ..http_redirects import open_authenticated as urlopen
 from ..tool.base import Result, truncate
 
@@ -54,10 +55,10 @@ class _StdioTransport(_Transport):
         self._write_lock = asyncio.Lock()
 
     async def start(self) -> None:
-        # MCP stdio servers are normal local processes. Preserve the host
-        # runtime environment (required by Node/Python on Windows), then let
-        # the server-specific map override selected values.
-        env = os.environ.copy()
+        # MCP stdio server 是第三方代码：只给运行时变量，再让 server 自己的
+        # env 覆盖。整份 os.environ 会让每个 `npx` 拉起的包都能读走宿主密钥，
+        # 而它连一句日志都不用写。
+        env = runtime_environment()
         env.update(self.config.env)
         # Windows 下 npx/uvx 等启动器是 .cmd 批处理，CreateProcess 无法直接执行，
         # 先按宿主 PATH 解析出真实路径，批处理再经 cmd.exe 转发。

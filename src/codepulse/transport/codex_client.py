@@ -11,8 +11,9 @@ import os
 from pathlib import Path
 import shutil
 
-from PySide6.QtCore import QObject, QProcess, QTimer, Signal
+from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal
 
+from ..child_env import config_search_paths, task_environment
 from ..stream_markdown import UTF8Stream
 
 
@@ -97,6 +98,14 @@ class CodexClient(QObject):
         try:
             program, prefix = resolve_codex(self.executable)
             self.process.setWorkingDirectory(str(cwd))
+            # codex 是第三方可执行程序，默认会继承整份宿主环境（含 CodePulse
+            # 自己在用的密钥）。只放行配置里 ${VAR} 点名要的那几个：用环境变量
+            # 认证 codex 的用户会写在配置里，没写的一律不给。项目级与用户级
+            # 两份配置都要扫——key 通常只写在 ~/.codepulse/config.yaml。
+            environment = QProcessEnvironment()
+            for key, value in task_environment(config_search_paths(cwd)).items():
+                environment.insert(key, value)
+            self.process.setProcessEnvironment(environment)
             self.process.start(program, prefix+['app-server', '--listen', 'stdio://'])
         except Exception as exc:
             self.failed.emit(str(exc))

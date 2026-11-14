@@ -27,6 +27,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..child_env import runtime_environment
+
 if TYPE_CHECKING:
     from PIL.Image import Image
 
@@ -157,7 +159,8 @@ def _linux_clipboard_image() -> "Image | None":
             continue
         try:
             completed = subprocess.run(
-                [command, *arguments], capture_output=True, timeout=5, check=False
+                [command, *arguments], capture_output=True, timeout=5, check=False,
+                env=runtime_environment(),
             )
         except (OSError, subprocess.SubprocessError):
             continue

@@ -445,7 +445,7 @@ def test_view_diff_shows_the_change_in_workspace(window, monkeypatch, tmp_path):
     workspace = window.file_workspace
     assert workspace.isVisible()
     assert workspace.pages.currentWidget() is workspace.changes_page
-    assert workspace.change_source.currentIndex() == 2
+    assert workspace.change_source.currentIndex() == 1
     assert workspace.change_list.item(0).text() == 'note.txt'
     assert '+1' in workspace.change_totals.text()
     assert '+新内容' in workspace.diff.toPlainText()

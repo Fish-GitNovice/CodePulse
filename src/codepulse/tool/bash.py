@@ -35,9 +35,11 @@ from ..process_runtime import run_process
 from ..process_guard import ProcessProtectionError, check_process_command
 from ..shell_runtime import SHELL_NAMES, native_shell, shell_argv, validate_run_options
 from ..git_safety import inspection_environment
+from ..child_env import filtered_environment
 from ..permission.commands import command_kind
 from ..permission.sandbox import PathSandbox
 from ..python_runtime import command_environment
+from ..secret_guard import redact
 
 OUTPUT_LIMIT = 60_000  # Characters across stdout/stderr; 30K per stream.
 # 外层护栏相对内层上限的余量（秒）。
@@ -186,9 +188,11 @@ class Bash(BaseTool):
             shell, argv = shell_argv(args["command"], shell)
         except FileNotFoundError as exc:
             return Result(json.dumps({"error": str(exc), "shell": shell, "cwd": work_dir}, ensure_ascii=False), True, "shell_unavailable")
-        child_env = os.environ.copy()
+        # 凭据不外传：子进程拿到的是剔除密钥后的环境。显式 env 参数仍然
+        # 可以把它加回来——那条路会显示在确认框里，且已经过了用户批准。
+        child_env = filtered_environment()
         if not args.get('env') and command_kind(args['command'], PathSandbox(work_dir)) == 'read_only':
-            child_env = inspection_environment()
+            child_env = inspection_environment(child_env)
         # Pipes on Chinese Windows otherwise make Python use GBK. A diagnostic
         # print containing an emoji must not abort the check it is reporting.
         # Scope this to the child; explicit per-command settings still win.
@@ -218,11 +222,17 @@ class Bash(BaseTool):
         exit_code = captured.exit_code if captured.exit_code is not None else -1
         # 总输出上限分配给两个流，字段仍是完整的 JSON 结构。
         out_text, err_text = _shell_output(captured.stdout, shell), _shell_output(captured.stderr, shell)
+        # 命令能打印任何东西，包括 printenv 与读文件；密钥在进上下文前先盖掉，
+        # 否则"跑一条命令看看"就是最省事的外带路径。
+        out_text, out_hits = redact(out_text)
+        err_text, err_hits = redact(err_text)
         stdout = truncate(out_text + ("\n[truncated]" if captured.stdout_truncated else ""), OUTPUT_LIMIT // 2)
         stderr = truncate(err_text + ("\n[truncated]" if captured.stderr_truncated else ""), OUTPUT_LIMIT // 2)
         metadata = {'output_complete': captured.output_complete,
                     'output_truncated': captured.stdout_truncated or captured.stderr_truncated
                     or len(out_text) > OUTPUT_LIMIT // 2 or len(err_text) > OUTPUT_LIMIT // 2}
+        if out_hits or err_hits:
+            metadata['secrets_redacted'] = out_hits + err_hits
         if not captured.output_complete:
             metadata['output_note'] = '命令进程已结束或已停止等待，输出管道未完整关闭。后台任务请重定向日志并单独验证就绪状态；不要仅因此重跑启动命令。'
         if captured.timed_out:

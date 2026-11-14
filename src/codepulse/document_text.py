@@ -69,6 +69,14 @@ def _check_package(path):
 def _pdf(path, text, cancelled):
     from pypdf import PdfReader
     from .document_images import recognize_image, render_pdf_page
+    from .pdf_probe import probe_pdf
+
+    # 结构解析先在受硬超时保护的子进程里跑完（pypdf 的 xref / 页树 / 加密字典
+    # 解析不检查取消标志，主线程的 cancelled 在那段循环里没有作用）。拿到页数
+    # 之后再进主进程，是为了复用已经加载的 OCR 模型——那部分每次重建要好几秒。
+    info = probe_pdf(path)
+    if info['pages'] > MAX_PAGES:
+        text.truncated = True
 
     ocr_pages = 0
     deadline = monotonic() + OCR_SECONDS

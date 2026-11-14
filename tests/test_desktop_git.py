@@ -21,7 +21,15 @@ def wait_git(panel):
     wait_until(lambda: not panel.busy, timeout=40)
 
 
-def test_changes_page_real_stage_review_unstage_commit(window, tmp_path):
+def open_git(workspace):
+    """变更页不再内嵌 Git：从这里打开独立窗口，拿它的面板。"""
+    git_window = workspace.open_git()
+    panel = git_window.controls
+    wait_until(lambda: bool(panel.state) and not panel.busy, timeout=40)
+    return git_window, panel
+
+
+def test_git_window_real_stage_review_unstage_commit(window, tmp_path):
     root = window.project
     git(root, 'init', '--initial-branch=main')
     git(root, 'config', 'user.name', 'Desktop Test')
@@ -32,9 +40,7 @@ def test_changes_page_real_stage_review_unstage_commit(window, tmp_path):
     workspace = window.file_workspace
     workspace.set_open(True)
     workspace.sync_context()
-    workspace.show_changes()
-    panel = workspace.git_controls
-    wait_until(lambda: bool(panel.state) and not panel.busy, timeout=40)
+    git_window, panel = open_git(workspace)
     assert panel.isVisible()
     assert not panel.commit.isEnabled()
 
@@ -44,8 +50,8 @@ def test_changes_page_real_stage_review_unstage_commit(window, tmp_path):
     assert git(root, 'diff', '--cached', '--name-only').stdout.decode('utf-8').strip()
     QTest.mouseClick(file_row(panel, path.name, True).preview, Qt.MouseButton.LeftButton)
     wait_git(panel)
-    assert '+actual content' in workspace.diff.toPlainText()
-    assert '暂存区' in workspace.git_diff_title.text()
+    assert '+actual content' in git_window.diff.toPlainText()
+    assert '暂存区' in git_window.detail_title.text()
     QTest.mouseClick(file_row(panel, path.name, True).action, Qt.MouseButton.LeftButton)
     wait_git(panel)
     assert panel.state['staged_count'] == 0 and path.exists()
@@ -58,10 +64,9 @@ def test_changes_page_real_stage_review_unstage_commit(window, tmp_path):
     assert panel.state['staged_count'] == 0
     assert git(root, 'log', '-1', '--format=%s').stdout.strip() == b'real desktop commit'
     assert not panel.message.toPlainText()
-    assert not workspace._git_selected_path
-    assert workspace.git_diff_title.isHidden()
-    workspace.change_source.setCurrentIndex(0)
-    assert panel.isHidden()
+    # 提交之后窗口还在，但右侧不再挂着旧文件的补丁。
+    git_window.close()
+    assert not git_window.isVisible()
 
 
 def test_git_panel_initialization_and_errors(qapp, tmp_path, monkeypatch):
@@ -195,16 +200,13 @@ def test_integrated_source_control_themes_and_partial_staging(window, qapp):
     workspace = window.file_workspace
     workspace.set_open(True)
     workspace.sync_context()
-    workspace.show_changes()
-    panel = workspace.git_controls
-    wait_until(lambda: bool(panel.state) and not panel.busy, timeout=40)
-    workspace.change_splitter.setSizes([270, 0, 500])
+    git_window, panel = open_git(workspace)
     assert file_row(panel, 'src/auth.py', True)
     assert file_row(panel, 'src/auth.py', False)
     QTest.mouseClick(file_row(panel, 'src/auth.py', True).preview, Qt.MouseButton.LeftButton)
     wait_git(panel)
-    assert '+    return user.is_active' in workspace.diff.toPlainText()
-    assert 'verified' not in workspace.diff.toPlainText()
+    assert '+    return user.is_active' in git_window.diff.toPlainText()
+    assert 'verified' not in git_window.diff.toPlainText()
     panel.message.setPlainText('完善用户认证与工作区配置')
     proof = os.environ.get('CODEPULSE_GIT_PROOF_DIR')
     for name in ('light', 'dark'):
@@ -212,30 +214,20 @@ def test_integrated_source_control_themes_and_partial_staging(window, qapp):
         qapp.processEvents()
         from codepulse.desktop.theme import desktop_theme
         assert desktop_theme.current() == name
-        assert workspace.open_changed.isEnabled()
         assert panel.width() >= 200
         assert panel.message.width() > 100
         assert file_row(panel, 'src/auth.py', True).preview.width() > 60
         if proof:
             target = Path(proof).resolve()
             target.mkdir(parents=True, exist_ok=True)
-            window.grab().save(str(target / ('source-control-'+name+'.png')))
-    workspace.toggle_expanded()
-    qapp.processEvents()
-    workspace.change_splitter.setSizes([300, 0, 1000])
-    if proof:
-        window.grab().save(str(Path(proof).resolve() / 'source-control-workbench.png'))
-    workspace.toggle_expanded()
-    qapp.processEvents()
+            git_window.grab().save(str(target / ('source-control-'+name+'.png')))
     QTest.mouseClick(file_row(panel, 'README.md').preview, Qt.MouseButton.LeftButton)
     wait_git(panel)
-    assert '+# CodePulse' in workspace.diff.toPlainText()
-    window.resize(1000, 820)
-    qapp.processEvents()
-    assert workspace.change_splitter.orientation() == Qt.Orientation.Vertical
-    assert panel.isVisible() and workspace.diff.isVisible()
+    assert '+# CodePulse' in git_window.diff.toPlainText()
+    assert panel.isVisible() and git_window.diff.isVisible()
     if proof:
-        window.grab().save(str(Path(proof).resolve() / 'source-control-compact.png'))
+        git_window.grab().save(str(Path(proof).resolve() / 'source-control-window.png'))
+    git_window.close()
 
 
 def test_preview_queue_errors_and_source_isolation(window):
@@ -245,25 +237,24 @@ def test_preview_queue_errors_and_source_isolation(window):
     (root / 'second.txt').write_text('second preview\n', encoding='utf-8')
     workspace = window.file_workspace
     workspace.set_open(True)
-    workspace.show_changes()
-    panel = workspace.git_controls
-    wait_until(lambda: bool(panel.state) and not panel.busy, timeout=40)
+    git_window, panel = open_git(workspace)
     panel.preview_file(file_row(panel, 'first.txt').row, False)
     panel.preview_file(file_row(panel, 'second.txt').row, False)
     wait_git(panel)
-    assert '+second preview' in workspace.diff.toPlainText()
-    assert 'first preview' not in workspace.diff.toPlainText()
+    assert '+second preview' in git_window.diff.toPlainText()
+    assert 'first preview' not in git_window.diff.toPlainText()
     row = file_row(panel, 'second.txt').row
     (root / 'second.txt').unlink()
     panel.preview_file(row, False)
     wait_git(panel)
-    assert '无法读取差异' in workspace.diff.toPlainText()
+    assert '无法读取差异' in git_window.diff.toPlainText()
     assert panel.result.isVisible()
-    workspace.change_source.setCurrentIndex(0)
-    workspace._git_patch('stale background Git patch')
-    assert 'stale background Git patch' not in workspace.diff.toPlainText()
-    workspace._git_selection('first.txt', False)
-    assert workspace.git_diff_title.isHidden()
+    # 变更页与 Git 窗口互不串台：窗口的补丁不会出现在「变更」页的 diff 里。
+    workspace.show_changes()
+    wait_until(lambda: not workspace._pending('changes'))
+    assert 'second preview' not in workspace.diff.toPlainText()
+    git_window._selection('', False)
+    assert git_window.detail_title.text() == '选择一个文件查看改动'
 
 
 def dialog_rows(dialog):
@@ -345,10 +336,9 @@ def test_source_control_history_dialogs_proof(window, qapp):
     workspace = window.file_workspace
     workspace.set_open(True)
     workspace.sync_context()
-    workspace.show_changes()
-    panel = workspace.git_controls
+    git_window = workspace.open_git()
+    panel = git_window.controls
     wait_until(lambda: not panel.busy and panel.empty_state.isVisible(), timeout=40)
-    workspace.change_splitter.setSizes([280, 0, 460])
 
     def capture(dialog, label, theme_name):
         dialog.show()
@@ -359,7 +349,7 @@ def test_source_control_history_dialogs_proof(window, qapp):
     for name in ('light', 'dark'):
         window._preview_appearance(replace(window.preferences, theme=name), {'theme'})
         qapp.processEvents()
-        window.grab().save(str(target / f'git-empty-state-{name}.png'))
+        git_window.grab().save(str(target / f'git-empty-state-{name}.png'))
         panel.exec_dialog = lambda dialog, n=name: capture(dialog, 'init-confirm', n)
         panel.initialize_repository()
 
@@ -370,7 +360,7 @@ def test_source_control_history_dialogs_proof(window, qapp):
         window._preview_appearance(replace(window.preferences, theme=name), {'theme'})
         qapp.processEvents()
         assert panel.state['untracked_count'] >= 12
-        window.grab().save(str(target / f'git-untracked-collapsed-{name}.png'))
+        git_window.grab().save(str(target / f'git-untracked-collapsed-{name}.png'))
         panel.exec_dialog = lambda dialog, n=name: capture(dialog, 'undo-confirm', n)
         panel.undo_repository()
     del panel.exec_dialog
@@ -433,3 +423,56 @@ def test_undo_initialization_restores_a_plain_directory(qapp, tmp_path, monkeypa
     assert panel.empty_state.isVisible()
     assert not panel.summary.isVisible()
     panel.close()
+
+
+def test_changes_page_is_about_changes_only(window):
+    """「变更」页不再内嵌 Git：没有暂存列表、提交框、分支或历史。"""
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.show_changes()
+    assert not hasattr(workspace, 'git_controls')
+    sources = [workspace.change_source.tabText(index)
+               for index in range(workspace.change_source.count())]
+    assert sources == ['本会话', '本轮']
+    workspace._change_menu()
+    titles = [row.text() for row in workspace.change_menu_popup.rows]
+    workspace.change_menu_popup.close()
+    assert 'Git 工作区变更' not in titles
+    # Git 的入口留在菜单里，点它开的是独立窗口。
+    assert 'Git 提交与推送…' in titles
+
+
+def test_git_window_is_reused_and_shows_commit_history(window, monkeypatch):
+    root = window.project
+    git(root, 'init', '--initial-branch=main')
+    git(root, 'config', 'user.name', 'Desktop Test')
+    git(root, 'config', 'user.email', 'desktop@example.invalid')
+    git(root, 'config', 'commit.gpgsign', 'false')
+    tracked = root / 'history.txt'
+    tracked.write_text('first\n', encoding='utf-8')
+    git(root, 'add', 'history.txt')
+    git(root, 'commit', '-m', 'first commit')
+    tracked.write_text('second\n', encoding='utf-8')
+    git(root, 'commit', '-am', 'second commit')
+
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.sync_context()
+    git_window, panel = open_git(workspace)
+    assert 'history commit' not in git_window.title_bar.project.text()
+    assert root.name in git_window.title_bar.project.text()
+    # 同一个项目只开一扇窗，再点一次不会叠出第二扇。
+    assert workspace.open_git() is git_window
+    assert [commit['subject'] for commit in panel.commits][:2] == ['second commit', 'first commit']
+
+    dialogs = []
+    monkeypatch.setattr(GitControls, 'exec_dialog', lambda self, dialog: dialogs.append(dialog))
+    click_menu(panel, panel.more, '提交历史…')
+    rows = dialog_rows(dialogs[-1])
+    assert [row._full_text for row in rows] == ['second commit', 'first commit']
+    rows[1]._on_click()
+    wait_git(panel)
+    assert 'first commit' in git_window.detail_title.text()
+    wait_until(lambda: 'diff --git a/history.txt b/history.txt' in git_window.diff.toPlainText(), timeout=40)
+    assert '+first' in git_window.diff.toPlainText()
+    git_window.close()

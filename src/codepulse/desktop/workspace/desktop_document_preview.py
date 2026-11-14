@@ -62,6 +62,11 @@ def read_paginated_preview(path, cancelled):
     if path.suffix.lower() == '.pdf':
         from pypdf import PdfReader
         from codepulse.document_text import TEXT_LIMIT, MAX_PAGES as TEXT_MAX_PAGES
+        from codepulse.pdf_probe import probe_pdf
+        # 用户提供的 PDF 可能带畸形 xref / 页树：先让子进程在硬超时下探明结构。
+        # 这一步不做的话，下面这次 PdfReader 就是唯一一道门，而它在纯 Python
+        # 循环里不理会 cancelled——预览面板会一直转，取消也停不下来。
+        probe_pdf(path)
         reader = PdfReader(BytesIO(data))
         if not reader.is_encrypted or reader.decrypt(''):
             parts, remaining = [], TEXT_LIMIT

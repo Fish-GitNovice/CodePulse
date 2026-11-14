@@ -13,6 +13,7 @@ from typing import Any
 from ..skills.types import ToolSpec
 from .base import Result, truncate
 from .ctx import cwd_from_ctx
+from ..child_env import filtered_environment
 from ..process_runtime import run_process
 from ..process_guard import ProcessProtectionError
 
@@ -52,7 +53,11 @@ class SkillTool:
         try:
             captured = await run_process(
                 argv=self._argv(), stdin=payload, cwd=cwd_from_ctx() or self.spec.base_dir,
-                timeout=SKILL_TIMEOUT, output_limit=8192,
+                # Skill 是过了信任门的本机脚本（未确认的根本不会加载），所以按
+                # "用户自己的代码"给全继承、只剔凭据。用白名单会静默砍掉脚本依赖
+                # 的自定义变量（EDITOR / GIT_SSH_COMMAND / 自己的 *_CONFIG），
+                # 表现为"脚本行为不对"而没有任何错误提示。
+                timeout=SKILL_TIMEOUT, output_limit=8192, env=filtered_environment(),
             )
         except ProcessProtectionError as exc:
             return Result(str(exc), True, 'process_protected')

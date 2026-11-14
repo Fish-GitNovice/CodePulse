@@ -16,6 +16,7 @@ import threading
 from time import monotonic
 from zipfile import ZipFile
 
+from .child_env import filtered_environment
 from .document_text import DOCUMENT_SIZE_LIMIT, _check_package
 
 CALC_CELLS = 5000
@@ -30,7 +31,8 @@ def _calculate(cells, targets):
             executable = executable.with_name('python.exe')
         result = subprocess.run([str(executable), '-m', 'codepulse.formula_worker'],
                                 input=json.dumps({'cells': cells, 'targets': targets}, ensure_ascii=True),
-                                capture_output=True, text=True, encoding='utf-8', timeout=20, **options)
+                                capture_output=True, text=True, encoding='utf-8', timeout=20,
+                                env=filtered_environment(), **options)
         if result.returncode:
             return {'status': 'unverified', 'reason': '公式核算引擎无法完成，未验证计算结果'}
         return json.loads(result.stdout)
@@ -239,16 +241,15 @@ def _validate_file(path, cancelled=None):
             _spreadsheet(path, report)
             report['checks'].append('Excel 工作表与单元格重新读取')
         elif suffix == '.pdf':
-            from pypdf import PdfReader
+            from .pdf_probe import probe_pdf
             from .document_images import render_pdf_page
-            with path.open('rb') as stream:
-                document = PdfReader(stream)
-                if document.is_encrypted and not document.decrypt(''):
-                    raise ValueError('PDF 已加密，无法校验')
-                count = len(document.pages)
-                if not count:
-                    raise ValueError('PDF 没有页面')
-                report['pages'] = count
+            # 结构探测在子进程里做（硬超时），加密与页数都由它给出；这里不再
+            # 二次构造 PdfReader——那等于把刚刚被隔离出去的解析风险又请回来。
+            info = probe_pdf(path)
+            count = info['pages']
+            if not count:
+                raise ValueError('PDF 没有页面')
+            report['pages'] = count
             for index in sorted({1, count}):
                 render_pdf_page(path, index, cancelled).close()
             report['checks'].append('PDF 页面结构及首页/末页实际渲染')

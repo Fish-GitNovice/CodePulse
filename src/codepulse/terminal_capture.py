@@ -17,6 +17,8 @@ import tempfile
 import time
 from typing import Any
 
+from .child_env import filtered_environment
+
 
 async def _kill_tree(process: asyncio.subprocess.Process) -> None:
     if process.returncode is None:
@@ -71,6 +73,9 @@ async def capture_terminal(args: dict[str, Any], cwd: str, target: Path) -> dict
         spawn = asyncio.create_task(asyncio.create_subprocess_exec(
             str(host), '-ForceNoHandoff', '--', str(executable), '-u', str(Path(__file__).resolve()), str(request),
             cwd=cwd, creationflags=subprocess.CREATE_NEW_CONSOLE,
+            # 承载进程同样过滤：worker 内部起命令时还会再过一遍，
+            # 但这一层不能留"以后加一行日志就把环境打出来"的口子。
+            env=filtered_environment(),
         ))
         try:
             process = await asyncio.shield(spawn)
@@ -166,7 +171,9 @@ async def _worker(request: Path) -> None:
         print(f"CodePulse terminal capture\nWorking directory: {args['cwd']}\nShell: {args.get('shell', 'cmd')}\n")
         print('> ' + args['command'] + '\n', flush=True)
         shell, argv = shell_argv(args['command'], args.get('shell', 'cmd'))
-        env = command_environment(args['cwd'], dict(os.environ))
+        # 截屏里的终端同样是子进程：`set` 一敲就能把宿主密钥打进画面上，
+        # 而画面会作为图片进入模型上下文。与 run 用同一套凭据过滤。
+        env = command_environment(args['cwd'], filtered_environment())
         env.update(PYTHONUTF8='1', PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1')
         decoders = {fd: codecs.getincrementaldecoder('utf-8')('replace') for fd in (1, 2)}
 

@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 
+from ..child_env import filtered_environment
 from .base import Result
 
 MAX_PACKET_BYTES = 8 * 1024 * 1024
@@ -107,6 +108,7 @@ class SearchPool:
                 worker.process = subprocess.Popen(
                     [sys.executable, '-m', 'codepulse.tool._grep_worker', '--serve'],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    env=filtered_environment(),
                     **({'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}),
                 )
             job.attach(worker.process)

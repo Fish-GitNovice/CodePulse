@@ -41,9 +41,61 @@ from . import session_cache
 from .conversation import Conversation
 from .history_window import HISTORY_PAGE_CHARS, record_display_chars
 from .llm import ImageBlock, Message, ThinkingBlock, ToolResultBlock, ToolUseBlock
+from .secret_guard import redact
 
 TITLE_MAX_CHARS = 80
 PREVIEW_MAX_CHARS = 320
+
+# 会话正文、工具输出、永久授权都是明文落盘（`sessions/`、`tasks/`、
+# `permissions.local.yaml`）。项目放在同步盘里时，这些内容会连同密钥片段一起
+# 上传到云端、同步到用户登录的每一台设备——这不是加密能解决的范围，而是
+# "选错目录"的问题，所以只能提示。识别用目录名特征，误报的代价只是一句警告。
+_SYNC_FOLDER_MARKERS = (
+    ("onedrive", "OneDrive"),
+    ("dropbox", "Dropbox"),
+    ("google drive", "Google Drive"),
+    ("googledrive", "Google Drive"),
+    ("my drive", "Google Drive"),
+    ("icloud drive", "iCloud Drive"),
+    ("com~apple~clouddocs", "iCloud Drive"),
+    ("nutstore", "坚果云"),
+    ("坚果云", "坚果云"),
+    ("yandex.disk", "Yandex.Disk"),
+    ("pcloud", "pCloud"),
+    ("synology drive", "Synology Drive"),
+    ("box sync", "Box Sync"),
+    ("seafile", "Seafile"),
+)
+_sync_warned: set[str] = set()
+
+
+def sync_folder_warning(path: str | Path) -> str | None:
+    """目录落在已知同步盘里时返回告警文案；否则 None。
+
+    只用来提示，不改变写入行为：用户有权把项目放在任何地方，但应该知道
+    「对话正文会同步出去」这件事。
+    """
+    text = str(path).replace("\\", "/").lower()
+    for marker, product in _SYNC_FOLDER_MARKERS:
+        if marker in text:
+            return (f"该项目的会话记录位于 {product} 同步目录：对话正文、工具输出与"
+                    "永久授权都是明文，会随之同步到云端与其它设备。建议改用本地目录。")
+    return None
+
+
+def _warn_sync_folder(path: Path) -> None:
+    """每个目录只提示一次，避免每轮对话都往 stderr 刷同一句话。"""
+    import sys
+
+    key = os.path.normcase(str(path))
+    if key in _sync_warned:
+        return
+    message = sync_folder_warning(path)
+    if message is None:
+        return
+    _sync_warned.add(key)
+    print(f"[session] warning: {message}", file=sys.stderr)
+
 
 # 还没被第一条用户消息命名过的标题。空壳会话（「新任务」按钮刚建出来的那份）在
 # 档案里就是这几个字，界面上分别显示成「新任务」「新会话」「未命名会话」。
@@ -241,6 +293,7 @@ class Writer:
                 if legacy is not None and self.path.exists() and _load_jsonl(self.path, session_id, cache_write=False)[0].updated_at >= legacy[0].updated_at:
                     legacy = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        _warn_sync_folder(self.path.parent)
         self._lock = threading.RLock()
         self._file = self.path.open("ab")
         try:
@@ -644,11 +697,25 @@ def clean_expired_sessions(cwd: str | Path, *, max_age_days: int = 30, current_s
     return removed
 
 
+def _title_text(content: str) -> str:
+    """标题文本：先脱敏再折叠空白，截断由调用方做。
+
+    标题会出现在侧栏、窗口标题、任务栏和截图里，是会话数据里最容易被
+    "顺手看到"的一处。导出已经在脱敏了，标题不脱就前后不一致：导出的
+    文件是干净的，屏幕上却挂着半截密钥。
+
+    脱敏必须发生在截断之前——截断会把密钥切成形态规则认不出的残片，
+    残片不会再被任何一道闸门拦下。
+    """
+    masked, _ = redact(content)
+    return " ".join(masked.split())
+
+
 def title_from_messages(messages: list[Message]) -> str:
-    """取第一条有正文的用户消息做标题；截断加省略号。"""
+    """取第一条有正文的用户消息做标题；脱敏后截断加省略号。"""
     for m in messages:
         if m.role == "user" and m.content.strip():
-            text = " ".join(m.content.split())
+            text = _title_text(m.content)
             if len(text) > TITLE_MAX_CHARS:
                 text = text[:TITLE_MAX_CHARS] + "…"
             return text
@@ -859,7 +926,12 @@ _MODEL_TAIL_BYTES = 64 * 1024
 
 
 def export_session(cwd: str | Path, session_id: str, destination: str | Path, *, format: str = "markdown") -> Path:
-    """Export a saved conversation in readable Markdown or lossless JSON."""
+    """Export a saved conversation in readable Markdown or lossless JSON.
+
+    导出是会话离开本应用管辖范围的时刻：文件会被发给同事、放进工单、传到
+    网盘。工具结果在进入历史时就已经脱敏，但**修复之前存下的历史**是明文，
+    所以这里再过一遍，并把命中数写进文件本身——静默改写会让人以为原文如此。
+    """
     meta, conversation = load_session(str(cwd), session_id)
     path = Path(destination)
     if format not in {"markdown", "json"}:
@@ -867,6 +939,7 @@ def export_session(cwd: str | Path, session_id: str, destination: str | Path, *,
     # Never replace the underlying archive through the export dialog.
     if path.resolve().is_relative_to(sessions_dir(str(cwd)).resolve()):
         raise ValueError("请选择会话存储目录之外的导出位置")
+    hits = 0
     if format == "json":
         payload = {"id": session_id, "title": meta.title, "model": meta.model,
                    "provider": meta.provider,
@@ -884,7 +957,21 @@ def export_session(cwd: str | Path, session_id: str, destination: str | Path, *,
                 lines.extend((f"### 工具结果：{result.tool_use_id}", "", "```text",
                               result.content, "```", ""))
         content = "\n".join(lines)
+    content, hits = redact(content)
+    if hits:
+        note = f"导出时已脱敏 {hits} 处疑似凭据；会话原始记录未改动。"
+        if format == "markdown":
+            content = content.rstrip("\n") + f"\n\n> {note}\n"
+        else:
+            # JSON 不接受注释：写回一个字段，保证仍是可解析的文档。
+            document = json.loads(content)
+            document["export_note"] = note
+            content = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
     path.write_text(content, encoding="utf-8")
+    if hits:
+        import sys
+
+        print(f"[session] warning: 导出时脱敏了 {hits} 处疑似凭据：{path}", file=sys.stderr)
     return path
 
 
@@ -962,7 +1049,7 @@ def _file_fingerprint(path: Path) -> tuple[int, int, int] | None:
 def _title_candidate(message: Message) -> str | None:
     if message.role != "user" or not message.content.strip():
         return None
-    title = " ".join(message.content.split())
+    title = _title_text(message.content)
     return title[:TITLE_MAX_CHARS] + "…" if len(title) > TITLE_MAX_CHARS else title
 
 

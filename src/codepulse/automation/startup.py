@@ -6,6 +6,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+from ..child_env import runtime_environment
+
 
 def set_startup(enabled, home):
     if os.name != 'nt':
@@ -24,7 +26,8 @@ def set_startup(enabled, home):
                   "$shortcut.WindowStyle = 7; $shortcut.Save()")
         subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script], check=True,
                        stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
-                       creationflags=subprocess.CREATE_NO_WINDOW)
+                       creationflags=subprocess.CREATE_NO_WINDOW,
+                       env=runtime_environment())
         return '已启用登录启动：' + str(target)
     target.unlink(missing_ok=True)
     return '已关闭自动化服务的登录启动（现有后台服务继续运行）'

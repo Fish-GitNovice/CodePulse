@@ -11,6 +11,7 @@ import sys
 
 from filelock import FileLock, Timeout
 
+from ..child_env import config_search_paths, task_environment
 from .store import Store
 from .notifications import notify
 
@@ -48,11 +49,15 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                 folder.mkdir(exist_ok=True)
                 logfile = folder / f'{run_id}.log'
                 try:
+                    # 无人值守入口没有确认框可问，但配置里写 ${VAR} 就是显式授权：
+                    # 只放行这些名字，其余凭据照旧剔除。项目级与用户级两份配置都扫，
+                    # 否则"key 只写在 ~/.codepulse/config.yaml"的用法会静默失败。
                     with logfile.open('wb') as output:
                         process = subprocess.Popen(
                             [sys.executable, '-m', 'codepulse.automation', 'execute', '--home', str(store.home),
                              '--task-id', task_id, '--run-id', run_id] + (['--resume-from', resume_from] if resume_from else []),
                             cwd=task['project'], stdin=subprocess.DEVNULL, stdout=output, stderr=output,
+                            env=task_environment(config_search_paths(task['project'])),
                             **({'creationflags': subprocess.CREATE_NO_WINDOW} if sys.platform == 'win32' else {'start_new_session': True}),
                         )
                         try:

@@ -20,6 +20,8 @@ from urllib.parse import urlsplit
 import yaml
 
 from . import config_trust, git_exclude, userdirs
+from .child_env import ENV_REF_PATTERN, is_credential
+from .secret_guard import register_secret
 from .provider_catalog import (
     CAP_THINKING,
     provider_keys,
@@ -165,8 +167,9 @@ class MCPServerConfig:
 
 
 _PROTOCOLS = ("anthropic", "openai", "openai-compat")
-# 匹配 "${VAR_NAME}" 整体：变量名必须以下划线或字母开头
-_ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+# 匹配 "${VAR_NAME}" 整体：变量名必须以下划线或字母开头。定义在 `child_env`，
+# 因为子进程环境过滤要按同一套语法判断"哪些变量是配置里指名要的"。
+_ENV_VAR_PATTERN = ENV_REF_PATTERN
 
 
 def _expand_api_key(value: object, index: int, *, warn_plaintext: bool = True) -> str:
@@ -189,6 +192,9 @@ def _expand_api_key(value: object, index: int, *, warn_plaintext: bool = True) -
             raise ConfigError(
                 f"providers[{index}].api_key 引用的环境变量 {env_name} 未设置"
             )
+        # 登记为已知密钥：此后任何工具输出里出现这把 key 都会被掩码，
+        # 不再依赖"读不到配置文件"这一道门。
+        register_secret(resolved)
         return resolved
     if warn_plaintext and "$" not in raw:
         # 明文 key 落盘即风险：配置文件会被备份/同步，同机其他账户也可能可读。
@@ -198,7 +204,11 @@ def _expand_api_key(value: object, index: int, *, warn_plaintext: bool = True) -
             "建议改为 \"${ENV_VAR}\" 引用环境变量，避免密钥随配置文件泄露",
             file=sys.stderr,
         )
-    return os.path.expandvars(raw)
+    expanded = os.path.expandvars(raw)
+    # 明文 key 也登记：它本来就写在项目内的 config.yaml 里，只要有一次读取
+    # 或一次 `run printenv` 就会外泄，登记后至少输出侧是干净的。
+    register_secret(expanded)
+    return expanded
 
 
 def _expand_env_refs(value: str, where: str) -> str:
@@ -207,11 +217,18 @@ def _expand_env_refs(value: str, where: str) -> str:
     与 api_key 的 fullmatch 策略不同：headers 里常见 "Bearer ${TOKEN}" 这种混写，
     所以要全局替换而不是整串匹配。报错也点名位置（providers[0].headers.Authorization）。
     """
+    # 只登记认证类头的值。把每个 ${VAR} 都登记成密钥，会让 "application/json"
+    # 这类普通值把输出里同名的正常文本一起涂掉。
+    sensitive = any(word in where.lower() for word in
+                    ("authorization", "api-key", "apikey", "token", "secret", "key"))
+
     def replace(match: re.Match[str]) -> str:
         name = match.group(1)
         resolved = os.environ.get(name, "").strip()
         if not resolved:
             raise ConfigError(f"{where} 引用的环境变量 {name} 未设置")
+        if sensitive:
+            register_secret(resolved)
         return resolved
 
     return _ENV_VAR_PATTERN.sub(replace, value)
@@ -959,6 +976,10 @@ def _expand_mcp_value(value: str, server: str, field: str) -> str:
         if name not in os.environ:
             print(f"[mcp] warning: {server}.{field} references unset ${{{name}}}", file=sys.stderr)
             return ""
+        # 展开出来的凭据要登记，和 `_expand_api_key` 同一口径：否则这把 key
+        # 只在"配置里写的是 ${VAR}"时逃过输出侧脱敏，换个写法就漏。
+        if is_credential(name):
+            register_secret(os.environ[name])
         return os.environ[name]
 
     return _MCP_VAR_PATTERN.sub(replace, value)

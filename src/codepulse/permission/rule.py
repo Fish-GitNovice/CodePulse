@@ -45,6 +45,44 @@ def normalize_tool(value: str) -> str:
     return _TOOL_ALIASES.get(raw, raw)
 
 
+# 读得到凭据文件 = 密钥直接进入对话历史。这几个名字由代码硬编码拒绝，
+# 不来自任何 yaml：deny 虽然跨层优先，但项目自带的 permissions.yaml 仍能靠
+# 一条更宽的 allow 与它并存——真正不可覆盖的只有这里。
+_SECRET_READ_TOOLS = frozenset({"read", "read_image", "review_ui", "read_document_image", "validate_file"})
+# 模板文件里只有键名没有值，本来就该被读。
+_ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template", ".env.dist"})
+_PRIVATE_KEY_NAMES = frozenset({"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"})
+
+
+def _file_name(value: str) -> tuple[str, str]:
+    """取 ``(文件名, 父目录名)``，全部小写。
+
+    Windows 上同一个文件有多种写法：``dir\\file``、末尾多余的点和空格、
+    ``file::$DATA`` 数据流。判定必须落在"最终落到哪个文件"上，否则加个冒号
+    就能绕过。
+    """
+    parts = str(value).replace("\\", "/").rstrip("/").split("/")
+    name = parts[-1].split(":", 1)[0].rstrip(". ").lower()
+    parent = parts[-2].lower() if len(parts) > 1 else ""
+    return name, parent
+
+
+def secret_file_reason(tool: str, value: str) -> str | None:
+    """凭据文件的读取理由；命中即 deny，且不受配置覆盖。"""
+    if tool not in _SECRET_READ_TOOLS:
+        return None
+    name, parent = _file_name(value)
+    if name == "config.yaml" and parent == ".codepulse":
+        return "内置规则：项目配置可能含明文密钥，禁止直接读取；需要查看结构请用设置界面"
+    if name == ".env" or (name.startswith(".env.") and name not in _ENV_TEMPLATES):
+        return "内置规则：环境变量文件可能含凭据，禁止直接读取；模板文件（.env.example 等）不受限"
+    if name in _PRIVATE_KEY_NAMES or name == "private.key":
+        # 公开证书（.pem/.crt）不在此列：它们不含私钥，读它们是正常需求；
+        # 私钥内容本身还有 secret_guard 的 PEM 形态兜底。
+        return "内置规则：私钥文件禁止读取"
+    return None
+
+
 @dataclass(frozen=True)
 class Rule:
     tool: str
@@ -251,6 +289,10 @@ class RuleSet:
 
     def evaluate(self, tool: str, value: str, *, exact_only: bool = False) -> tuple[str, str] | None:
         normalized = normalize_tool(tool)
+        # 内置凭据文件拒绝排在一切规则之前：它必须比用户/项目配置更硬。
+        blocked = secret_file_reason(normalized, value)
+        if blocked is not None:
+            return "deny", blocked
         matches = [rule for layer in reversed(self.layers) for rule in reversed(layer)
                    if (not exact_only or rule.exact or isinstance(rule.matcher, ExactMatcher))
                    and self._matches_rule(rule, normalized, value)]

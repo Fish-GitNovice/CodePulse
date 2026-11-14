@@ -11,7 +11,6 @@ from PySide6.QtWidgets import QApplication
 from codepulse.desktop.workspace.desktop_workspace_browser import browser_url
 from codepulse.desktop.workspace.desktop_workspace_terminal import TerminalScreen
 from test_desktop_workspace import qapp, terminal_ready, wait_until, window
-from test_project_workbench import init_repo
 
 
 def test_full_project_tree_opens_files_and_tracks_disk_changes(window):
@@ -82,14 +81,19 @@ def test_browser_resolves_relative_files_hosts_and_search(tmp_path):
 
 
 def test_changes_have_independent_sidebar_and_explicit_selection(window):
-    path = init_repo(window.project)
-    path.write_text('value = 42\n', encoding='utf-8')
+    path = window.project / 'main.py'
+    path.write_text('value = 1' + chr(10), encoding='utf-8')
+    history = window.file_history
+    history.make_snapshot([], 'start')
+    history.track_edit('main.py')
+    path.write_text('value = 42' + chr(10), encoding='utf-8')
     workspace = window.file_workspace
     window.resize(1800, 900)
     workspace.set_open(True)
     workspace.show_changes()
     wait_until(lambda: workspace.change_rows, timeout=12)
-    assert workspace.change_source.currentIndex() == 1
+    # 变更页只有一个来源：本会话的改动。
+    assert workspace.change_source.currentIndex() == 0
     assert workspace.change_list.isVisible()
     assert workspace.change_detail.currentWidget() is workspace.change_prompt
     row = next(i for i, change in enumerate(workspace.change_rows) if change[0] == path.name)

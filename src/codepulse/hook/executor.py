@@ -33,6 +33,7 @@ from .matcher import lookup_path
 from .rule import ACTION_HTTP, ACTION_PROMPT, ACTION_SHELL, ACTION_SUBAGENT, HttpAction, Payload, Rule
 from ..process_runtime import run_process
 from ..process_guard import ProcessProtectionError
+from ..child_env import filtered_environment
 from ..http_redirects import open_authenticated
 
 DEFAULT_TIMEOUT = 30.0
@@ -147,7 +148,10 @@ class Executor:
         # 序列化放在启动子进程之前：payload 万一不可序列化，也不会留下没人回收的进程。
         data = marshal_payload(payload).encode("utf-8")
         try:
-            captured = await run_process(command=command, stdin=data, timeout=timeout, output_limit=MAX_OUTPUT_BYTES)
+            # Hook 的 shell 动作是过了信任门、由用户自己写的命令，口径与 Skill
+            # 一致：全继承、只剔凭据。白名单会让依赖自定义变量的钩子静默失效。
+            captured = await run_process(command=command, stdin=data, timeout=timeout,
+                                         output_limit=MAX_OUTPUT_BYTES, env=filtered_environment())
         except (OSError, ProcessProtectionError) as exc:
             return ExecutionResult(error=f"cannot start shell: {exc}")
         if captured.timed_out:

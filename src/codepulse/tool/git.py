@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from ..git_specs import GIT_READ_TOOLS, GIT_SCHEMAS, GIT_TITLES, GIT_TOOL_NAMES
+from ..secret_guard import redact_with_notice
 from .base import BaseTool, Result, MAX_CONTENT
 from .ctx import cwd_from_ctx
 from ..permission.sandbox import PathSandbox
@@ -46,6 +47,11 @@ class GitTool(BaseTool):
             return Result(str(exc), True, exc.code)
         code = ('timeout' if payload.get('timed_out') else 'git_error'
                 if 'exit_code' in payload and payload['exit_code'] != 0 else 'ok')
+        # `git diff` / `git show` 直接把文件原文给模型，和 `read`、`run`、`search`
+        # 是同一条出口。少了这一步，用 diff 看一眼明文配置就绕开了其他三条。
+        for key in ('stdout', 'stderr'):
+            if isinstance(payload.get(key), str):
+                payload[key] = redact_with_notice(payload[key])
         encoded = json.dumps(payload, ensure_ascii=False)
         if len(encoded) > MAX_CONTENT:
             # Do not let BaseTool cut a JSON object in half. A mutation may
