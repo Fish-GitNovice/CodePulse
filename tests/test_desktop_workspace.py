@@ -504,6 +504,39 @@ def test_read_errors_truncation_and_search_ignore_dependencies(window):
     assert found == [window.project / "needle.txt"]
 
 
+def test_html_preview_is_served_over_loopback_not_file(window):
+    """`.html` 预览走本机静态服务，不用 `file://`。
+
+    `file://` 页面在 Chromium 里是不透明源：页内 `<script type="module">` 的外链
+    导入不会发起请求，Three.js 类产物打开后只剩 HUD、画布永远不画（实测 canvas
+    停在默认 300×150、时间码 00:00）。同一个目录换成 http 之后模块脚本才跑。
+    """
+    from codepulse.desktop.workspace.desktop_workspace_browser import HtmlPreview
+    path = window.project / "scene.html"
+    path.write_text("<!DOCTYPE html><p>hi</p>", encoding="utf-8")
+    url = HtmlPreview.page_url(path)
+    assert url.scheme() == "http"
+    assert url.host() in {"127.0.0.1", "localhost"}
+    assert url.path().endswith("/scene.html")
+    # 面板里打开的必须是这条地址，而不是 file://。
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_until(lambda: workspace._html_preview_page is not None
+               and str(workspace._html_preview_page._requested.toString()))
+    assert workspace._html_preview_page._requested.scheme() == "http"
+
+
+def test_html_preview_falls_back_to_file_when_the_server_cannot_start(monkeypatch):
+    """静态服务起不来（端口耗尽、组件缺失）时退回 file://，不能让预览直接失败。"""
+    from codepulse.desktop.workspace.desktop_workspace_browser import HtmlPreview
+    from codepulse.tool import static_preview
+    def boom(entry):
+        raise ValueError("静态入口探活失败")
+    monkeypatch.setattr(static_preview.previews, "start", boom)
+    url = HtmlPreview.page_url(Path("C:/tmp/notes.html"))
+    assert url.isLocalFile()
+
+
 def test_file_tree_opens_real_file(window):
     path = window.project / "click.txt"
     path.write_text("opened from tree", encoding="utf-8")

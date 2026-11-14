@@ -36,6 +36,25 @@ def controller(app=None):
     return getattr(application, "_codepulse_typography", None) if application is not None else None
 
 
+def render_for(widget, text: str) -> str:
+    """把当前字号档折进这份样式表，并登记为"已经按本档渲染过"。
+
+    主题重贴以前的路径是：先写模板原文，再等 ``StyleChange`` 事件回到
+    ``_style()`` 里换成缩放后的版本。于是**每个换主题的控件都要 setStyleSheet
+    两次**，第二次还会把整棵子树重新抛光一遍；而且一次主题切换会级联出上万条
+    Polish/StyleChange 事件，每条都要复制一遍样式表、读一遍 QFont。
+
+    改成在这里一次算好：写入的字符串与 ``_typographyRenderedStyle`` 一致，
+    ``_style()`` 的稳态快速路径直接命中，事件风暴里剩下的只是几次字符串比较。
+    """
+    base = text
+    result = base if widget.property(ABSOLUTE_TEXT) else scaled_stylesheet(base)
+    widget.setProperty("_typographyBaseStyle", base)
+    widget.setProperty("_typographyRenderedStyle", result)
+    widget.setProperty("_typographyRenderedScale", typography.ui_scale())
+    return result
+
+
 class TypographyController(QObject):
     def __init__(self, app):
         super().__init__(app)
@@ -152,27 +171,39 @@ class TypographyController(QObject):
         self._holds += 1
         self.busy = True
 
-    def release(self, root=None) -> None:
-        """结束挂起；最外层释放时对 ``root`` 子树补一遍样式与字号。"""
+    def release(self, root=None, *, fonts=True) -> None:
+        """结束挂起；最外层释放时对 ``root`` 子树补一遍样式与字号。
+
+        ``fonts=False`` 只补样式表：主题切换不改变字号档，字体本身不用重算，
+        而 ``_font()`` 每条事件都要复制一份 QFont（上千个控件约 0.28s）。
+        """
         self._holds = max(0, self._holds - 1)
         if self._holds:
             return
         self.busy = False
         if root is not None:
-            self.refresh_subtree(root)
+            self.refresh_subtree(root, fonts=fonts)
 
-    def refresh_subtree(self, root) -> None:
+    def refresh_subtree(self, root, *, fonts=True) -> None:
         """把 ``root`` 及其后代按当前档位重新落一遍样式、字号与控制高度。
 
         全程占着 ``busy``：补的过程中自己 setStyleSheet/setFont 引发的事件不必再
         逐条回流——下面这轮循环本来就会覆盖每一个控件。
+
+        ``fonts=False`` 是"字号档没变，只是样式表换了"的收尾扫描：`_font()` 要为
+        每个控件复制一份 QFont，`_fit_control()` 还要量一遍 fontMetrics，长会话下
+        几千个控件纯属白跑。这个模式只补样式表，命中 `_style()` 的稳态快速路径时
+        只是几次字符串比较。
         """
         self.busy = True
         try:
             widgets = [root, *root.findChildren(QWidget)]
             for widget in widgets:
                 self._style(widget)
-                self._font(widget)
+                if fonts:
+                    self._font(widget)
+            if not fonts:
+                return
             for widget in widgets:
                 if (widget.property("_typographyControlHeight") is not None
                         or isinstance(widget, (QAbstractButton, QComboBox, QLineEdit,

@@ -5,9 +5,10 @@ import time
 from time import perf_counter
 
 import pytest
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, QRect, Qt, QTimer
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QPushButton, QWidget
+from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
 from codepulse.desktop.shell import desktop_panels
 from codepulse.desktop.theme import desktop_theme as theme
@@ -309,3 +310,128 @@ def test_long_history_theme_work_is_limited_to_visible_rows(window, app, monkeyp
     assert first.body.toPlainText() == '问题 0'
     from codepulse.desktop.theme import desktop_typography
     assert first.body.document().begin().begin().fragment().charFormat().foreground().color().name() == desktop_typography.INK
+
+
+class _LiveSurface(QWidget):
+    """播放中的视频替身：每帧换色，并且自报"我还在动"。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.color = QColor('#ff0000')
+        self.paints = 0
+
+    def theme_live_surface(self):
+        return self.isVisible()
+
+    def paintEvent(self, event):
+        self.paints += 1
+        with QPainter(self) as painter:
+            painter.fillRect(self.rect(), self.color)
+
+    def place(self, window):
+        self.setGeometry(window.width() - 360, 200, 240, 160)
+        self.show()
+        self.raise_()
+        QApplication.processEvents()
+        return self
+
+
+def _pixel_at(window, widget):
+    frame = window.grab().toImage()
+    scale = frame.devicePixelRatio()
+    point = widget.mapTo(window, widget.rect().center())
+    return frame.pixelColor(round(point.x() * scale), round(point.y() * scale))
+
+
+def test_playing_video_is_punched_out_of_the_theme_reveal(window, app):
+    """切主题的旧帧遮罩必须给正在播放的画面留洞，否则视频被定格 560ms。"""
+    window._apply_settings(replace(window.preferences, theme='light'), changed_fields={'theme'})
+    surface = _LiveSurface(window).place(window)
+    surface.color = QColor('#00ff00')      # 切换前的最后一帧
+    app.processEvents()
+    assert toggle_theme(window)
+    reveal = window._theme_reveal
+    assert reveal.live and reveal.media_rects
+    assert QRect(surface.mapTo(window, QPoint(0, 0)), surface.size()) in reveal.media_rects
+    reveal.animation.pause()
+    reveal.animation.setCurrentTime(0)     # 圆还没张开：整窗本来都被旧帧盖着
+    app.processEvents()
+    surface.color = QColor('#0000ff')      # 遮罩挂在上面时来了新一帧
+    app.processEvents()
+    assert _pixel_at(window, surface).name() == '#0000ff', '正在播放的画面被主题遮罩冻住了'
+    reveal.finish()
+
+
+def test_live_video_restyles_the_window_in_slices(window, app, monkeypatch):
+    """有实时画面时整树重贴要切片并归还事件循环，否则视频帧全堵在队列里。"""
+    surface = _LiveSurface(window).place(window)
+    assert surface.isVisible()
+    seen = []
+    original = theme.refresh_widgets
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get('yield_ms'))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(theme, 'refresh_widgets', spy)
+    ticks = []
+    timer = QTimer(window)
+    timer.setInterval(1)
+    timer.timeout.connect(lambda: ticks.append(1))
+    timer.start()
+    try:
+        assert toggle_theme(window)
+    finally:
+        timer.stop()
+    assert seen and all(value == 8 for value in seen), seen
+    assert ticks, '整树重贴必须把事件循环还回去，否则视频帧全被堵住'
+    window._theme_reveal.finish()
+
+
+def test_idle_window_without_motion_keeps_the_synchronous_restyle(window, app, monkeypatch):
+    """没有实时画面时仍走原来的同步整树重贴（切片只在必要时开）。"""
+    seen = []
+    original = theme.refresh_widgets
+    monkeypatch.setattr(theme, 'refresh_widgets',
+                        lambda *args, **kwargs: (seen.append(kwargs.get('yield_ms')),
+                                                 original(*args, **kwargs))[1])
+    assert toggle_theme(window)
+    assert seen == [None]
+    window._theme_reveal.finish()
+
+
+
+def _outline_colors(image, span=4):
+    """窗口左缘中部那几列的颜色集合（含 1px 描边，高 dpr 下描边占两列）。"""
+    y = image.height() // 2
+    return {image.pixelColor(x, y).name() for x in range(span)}
+
+
+@pytest.mark.parametrize('initial', ['dark', 'light'])
+def test_window_outline_waits_for_the_circle_instead_of_switching_first(window, app, initial):
+    """黑变白时圆还没扫到边缘，那一圈 1px 描边不能抢先变成新主题的颜色。
+
+    描边由 `WindowBorder` 这个贴边的子控件自绘，而揭示层也是窗口的子控件：边框层
+    会在 ChildAdded 后延后一拍把自己 raise 到最上层，讲得通、却把新颜色的描边画在
+    旧帧遮罩**上面**——用户看到的就是"还没变完，边缘先变了"。
+    """
+    window.apply_theme(initial)
+    settle(window)
+    border = window._window_border
+    assert border.isVisible()
+    before = _outline_colors(window.grab().toImage())
+    assert toggle_theme(window)
+    reveal = window._theme_reveal
+    reveal.animation.pause()
+    reveal.animation.setCurrentTime(0)      # 圆还没张开，整窗还是旧帧
+    border.sync()                            # 复现 ChildAdded 那一拍的自我抬升
+    app.processEvents()
+    during = _outline_colors(window.grab().toImage())
+    reveal.animation.setCurrentTime(reveal.animation.duration())
+    app.processEvents()
+    assert window._theme_reveal is None
+    settled = _outline_colors(window.grab().toImage())
+    changed = settled - before
+    assert changed, '切换完成后描边与底色应当换成新主题'
+    assert during & before, '揭示期间描边仍应是旧主题的样子'
+    assert not during & changed, f'圆还没扫到窗口边缘，描边就先变成了 {sorted(during & changed)}'

@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+import time
 
 from PySide6.QtCore import (QCoreApplication, QElapsedTimer, QEvent, QObject, QSize, QThread, Qt, QTimer, QUrl,
                             Signal)
 from PySide6.QtGui import QImage, QPainter, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoFrame, QVideoSink
+from PySide6.QtWidgets import QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_wallpaper import compose_background_image
@@ -25,6 +27,17 @@ INPUT_ACTIVE_MS = 400
 # 这是"上下滑动很卡"的主因。手势结束后 150ms 内恢复，滚动中背景短暂静止
 # 在运动遮蔽下几乎不可察觉。
 WHEEL_FREEZE_MS = 150
+# 按住指针拖动（在右侧网页画布上旋转/拖动画布）与滚轮同等对待：发布一帧就是
+# 一次整窗重绘 + 一次整视口 ground 重建，而此刻 Chromium 自己也要出帧。拖动
+# 尾帧后 150ms 内恢复，松手时背景会跟上，手势本身看不到静止。
+DRAG_FREEZE_MS = 150
+# 屏幕上有**自己会动的画面**（内嵌网页里的 Three.js 画布、视频）时，把壁纸发布
+# 压到 5fps：这些画面每 16ms 就要一次合成，壁纸 24fps 的整窗重绘会和它抢同一条
+# GUI 线程。5fps 的壁纸在被网页盖住大半的窗口里看不出来，画布却拿回了帧预算。
+LIVE_MEDIA_INTERVAL_MS = 200
+# 巡检"自己会动的画面"的间隔。只在右侧工作区可见时才扫它自己的子树，避免每次
+# 都对整窗 findChildren。
+LIVE_MEDIA_SCAN_MS = 1000
 _INPUT_EVENTS = frozenset({
     QEvent.Type.MouseMove,
     QEvent.Type.MouseButtonPress,
@@ -87,6 +100,9 @@ class WallpaperMotion(QObject):
         self._frame_clock = QElapsedTimer()
         self._input_clock = QElapsedTimer()
         self._wheel_clock = QElapsedTimer()
+        self._drag_clock = QElapsedTimer()
+        self._live_widgets = []
+        self._live_scan_at = 0.
         self._serial = 0
         self._composing = False
         self._pending = None
@@ -267,9 +283,14 @@ class WallpaperMotion(QObject):
             return
         if 0 <= frame.startTime() < LOOP_START_MS * 1000:
             return
-        # 滚轮手势期间整段冻结发布，保住 Qt 的滚动位块传输；打字/点击仍有
+        # 滚轮/拖动期间整段冻结发布，保住 Qt 的滚动位块传输；打字/点击仍有
         # 交互降帧，壁纸不至于在打字时也完全停住。
         if self._scrolling():
+            return
+        # 网页画布或视频正在自己刷新时，壁纸让出帧预算：24fps 的整窗重绘会
+        # 直接吃掉画布的 1/4 帧。
+        if (self._live_media_visible() and self._frame_clock.isValid()
+                and self._frame_clock.elapsed() < LIVE_MEDIA_INTERVAL_MS):
             return
         # The source is already 24 fps. Windows delivers adjacent frames in
         # ~31/47ms bursts; a 38ms wall-clock gate discards valid frames and
@@ -289,11 +310,49 @@ class WallpaperMotion(QObject):
     def _scrolling(self):
         if self._wheel_clock.isValid() and self._wheel_clock.elapsed() < WHEEL_FREEZE_MS:
             return True
+        if self._drag_clock.isValid() and self._drag_clock.elapsed() < DRAG_FREEZE_MS:
+            return True
         view = getattr(self.window, 'transcript', None)
         if view is None:
             return False
         wheel = getattr(view, '_wheel_scroll', None)
         return view.verticalScrollBar().isSliderDown() or wheel is not None and wheel.timer.isActive()
+
+    def _live_media_visible(self):
+        """右侧工作区里有没有正在自己刷新的画面（网页画布/视频）。
+
+        只在这个区域可见时才扫它自己的子树，并对命中的控件缓存一秒：新建标签页
+        或视频控件最迟一秒后加入，而每帧都做一次整窗 `findChildren` 会把省下来的
+        帧预算又还回去。
+        """
+        workspace = getattr(self.window, 'file_workspace', None)
+        try:
+            if workspace is None or not workspace.isVisible():
+                return False
+        except RuntimeError:
+            return False
+        now = time.monotonic()
+        if (now - self._live_scan_at) * 1000 >= LIVE_MEDIA_SCAN_MS:
+            self._live_scan_at = now
+            probe = 'theme_live_surface'
+            found = []
+            for widget in workspace.findChildren(QWidget):
+                check = getattr(widget, probe, None)
+                if not callable(check):
+                    continue
+                try:
+                    if check():
+                        found.append(widget)
+                except RuntimeError:
+                    continue
+            self._live_widgets = found
+        for widget in self._live_widgets:
+            try:
+                if widget.isVisible():
+                    return True
+            except RuntimeError:
+                continue
+        return False
 
     def note_input(self, kind, *, buttons=Qt.MouseButton.NoButton):
         # Hovering is cheap input, not a reason to reduce video cadence. Both
@@ -302,6 +361,10 @@ class WallpaperMotion(QObject):
             return
         if kind == QEvent.Type.Wheel:
             self._wheel_clock.start()
+        if kind == QEvent.Type.MouseMove:
+            # 指针按住移动 = 正在拖画布/滑杆。鼠标没被按下时 Chromium 也可能
+            # 发带按键位的移动事件，靠释放事件把它清掉即可（150ms 后自然过期）。
+            self._drag_clock.start()
         if kind in _INPUT_EVENTS:
             self._input_clock.start()
 

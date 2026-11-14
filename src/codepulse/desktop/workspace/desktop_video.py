@@ -421,6 +421,10 @@ class VideoPreview(QWidget):
     def _playing(self):
         return not self._priming and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
 
+    def theme_live_surface(self):
+        """播放中的画面会被主题切换的旧帧遮罩冻住，必须自报家门让遮罩挖洞。"""
+        return self.isVisible() and self._playing()
+
     def _drop_fade(self):
         if self.controls_fade is not None:
             self.controls_fade.stop()

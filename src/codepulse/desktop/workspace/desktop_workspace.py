@@ -805,6 +805,9 @@ class FileWorkspace(QWidget):
         self.paths = []
         self._project_previews = {}
         self.active_path = None
+        # 运行中交付的成品：右栏要等这一轮说完再自动展开（见
+        # `reveal_pending_output`），否则成品面板会和还挂着阶段行的对话并排出现。
+        self._pending_output = None
         self._preview_stamp = None
         self._preview_kind = None
         # `.html` 的「预览」另走 Chromium（见 `_html_page`）：首个网页产物打开时
@@ -1299,12 +1302,17 @@ class FileWorkspace(QWidget):
                                                ("field", "ink", "muted", "border", "hover"))
         selection = theme.token("selected")
         divider = theme.token("sidebar_border")
+        # 标签关闭按钮的悬停块：选中页签的胶囊是 #2d2d2e，全局 hover token 在
+        # 它上面只暗 9 级，浅色主题（#f2f2f2 对 #f0f0f0）更是几乎看不出，
+        # 所以关闭按钮单独取一档明确"变深"的底色。
+        close_hover = 'rgba(0,0,0,0.30)' if self.dark else 'rgba(0,0,0,0.08)'
         if self._animation_palette:
             elevated = theme.token('glass_bg')
             hover = 'rgba(36,73,94,120)'
             selection = 'rgba(36,73,94,140)'
             divider = theme.token('border_strong')
-        self.setStyleSheet(f"""
+            close_hover = 'rgba(0,0,0,0.34)'
+        theme.apply_stylesheet(self, f"""
             QWidget#fileWorkspace {{ background:transparent; color:{ink}; border:0; }}
             #fileWorkspace QWidget {{ color:{ink}; background:transparent; font-size:14px; font-weight:400; border:0; }}
             #fileWorkspace QPlainTextEdit {{ font-family:{typography.font_css(mono=True)}; font-size:15px; }}
@@ -1347,6 +1355,15 @@ class FileWorkspace(QWidget):
             #fileWorkspace QPushButton:disabled {{ color:{theme.token("faint")}; }}
             #fileWorkspace QPushButton:focus {{ background:{hover}; color:{ink}; }}
             #fileWorkspace QPushButton:pressed {{ background:{selection}; }}
+            /* 页签关闭按钮：没有悬停时与页签同底，鼠标压上去才落一块更深的圆角块。
+               必须显式写 background —— 只给 padding/border-radius 时 Qt 会退回
+               原生按钮绘制，常驻一块 palette 按钮底（就是那个多余的 × 号底色）。
+               悬停态用 tabCloseHover 属性而不是 :hover：未选中页签的 × 是在指针
+               已经落进页签后才显示出来的，:hover 会跟着 WA_UnderMouse 乱亮。 */
+            #fileWorkspace QPushButton[workspaceTabClose="true"] {{ background:transparent; border:0; border-radius:6px; }}
+            #fileWorkspace QPushButton[workspaceTabClose="true"]:focus {{ background:transparent; }}
+            #fileWorkspace QPushButton[workspaceTabClose="true"][tabCloseHover="true"] {{ background:{close_hover}; }}
+            #fileWorkspace QPushButton[workspaceTabClose="true"]:pressed {{ background:{selection}; }}
             #fileWorkspace QLineEdit {{ background:{elevated}; border:1px solid {border}; border-radius:5px; padding:6px; }}
             #fileWorkspace QLineEdit:focus {{ background:{hover}; }}
             #fileWorkspace QTreeView, #fileWorkspace QListWidget {{ background:transparent; outline:0; }}
@@ -2131,6 +2148,17 @@ class FileWorkspace(QWidget):
         path = artifact_path(event.name, event.arguments, event.result.content,
                              event.result.is_error, self.host.project)
         if path is not None and path.is_file():
+            if getattr(self.host, 'busy', False):
+                # 本轮还没说完：只记下最后一个成品，收尾时统一展开。运行中就把
+                # 面板顶开，读起来像「结果已经出来了」，顶栏却还在跑工具。
+                self._pending_output = path
+                return
+            self.open_file(path)
+
+    def reveal_pending_output(self):
+        """本轮结束：把运行中攒下的自动展开落到实处（取最后一个成品）。"""
+        path, self._pending_output = self._pending_output, None
+        if path is not None and Path(path).is_file():
             self.open_file(path)
 
     def active_editor(self):
@@ -2211,6 +2239,9 @@ class FileWorkspace(QWidget):
         self.tabs.setTabToolTip(index, tooltip or title)
         close = QPushButton()
         close.setFixedSize(22, 22)
+        # 关掉焦点：不接键盘焦点，也就不吃 `QPushButton:focus` 那块底色，
+        # 鼠标移开后会自己回到与页签同底的样子。
+        close.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         close.setProperty("workspaceIcon", "close")
         close.setProperty('workspaceTabClose', True)
         self._refresh_tab_close_icon(close, hovered=False)
@@ -2220,6 +2251,10 @@ class FileWorkspace(QWidget):
         # 首页可变为其他种类；按关闭按钮身份寻找当前标签，避免捕获过期种类。
         close.clicked.connect(lambda _checked=False, button=close: self._close_tab_button(button))
         self.tabs.setTabButton(index, QTabBar.ButtonPosition.RightSide, close)
+        # 属性选择器（[workspaceTabClose="true"]）按 polish 时的属性值匹配，
+        # 所以在挂到页签栏之后再让样式重算一次，常驻底色才会被清掉。
+        close.style().unpolish(close)
+        close.style().polish(close)
         self.tabs.sync_close_buttons()
         return index
 
@@ -2229,6 +2264,14 @@ class FileWorkspace(QWidget):
         color = theme.token('ink') if hovered else ('#a3a6bc' if self.dark else '#818995')
         button.setIcon(icon('close', color, self.devicePixelRatioF()))
         button.setIconSize(QSize(12, 12))
+        # 底色跟着显式悬停态走：静止时按钮与页签同底（透明），压上去才落一块
+        # 更深的圆角块。只有真的换了状态才重算样式，免得每次进出都重绘。
+        hovered = bool(hovered)
+        if button.property('tabCloseHover') != hovered:
+            button.setProperty('tabCloseHover', hovered)
+            button.style().unpolish(button)
+            button.style().polish(button)
+            button.update()
 
     def _close_tab_ref(self, ref):
         index = self._find_tab(*ref)

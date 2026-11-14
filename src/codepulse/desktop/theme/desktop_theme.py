@@ -120,6 +120,9 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'warning': '#966d22',
            'warning_soft': '#faf3e5',
            'danger': '#c44750',
+           # 实心危险块（标题栏关闭钮悬停）用的深一档红：`danger` 还要当正文
+           # 颜色用，压在白/深底上都偏浅，单独给它一档实心色。
+           'danger_solid': '#c44750',
            'danger_soft': '#fceff0',
            'focus': '#737373',
            'code_bg': '#ffffff',
@@ -204,6 +207,9 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
           'warning': '#d6b475',
           'warning_soft': '#332d22',
           'danger': '#ed8790',
+          # 关闭钮悬停的实心红：`#ed8790` 是给深底上的**红字**用的，拿它铺满
+          # 46×32 的块会读成粉色（2026-11-14 截图）。实心块单独取深砖红。
+          'danger_solid': '#b23a48',
           'danger_soft': '#38252b',
           'focus': '#8a8a8e',
           'code_bg': '#101012',
@@ -1061,8 +1067,28 @@ def style_widget(widget, text: str, *, light: bool = False) -> None:
     widget.setProperty("_codepulseLightSurface", light)
     combined = (widget.property('_codepulseScopeStyle') or '') + text
     rendered = _substitute_tokens(combined, DESIGN_TOKENS[LIGHT]) if light else css(combined)
+    rendered = _scaled_for(widget, rendered)
     if widget.styleSheet() != rendered:
         widget.setStyleSheet(rendered)
+
+
+def apply_stylesheet(widget, text: str) -> None:
+    """写一份**已经算好颜色**的样式表，字号档一并折进去。
+
+    给自绘面板（`FileWorkspace.apply_palette` 那种整块 QSS）用：这些字符串不走
+    `style_widget` 的模板登记，但同样需要按当前字号档渲染，否则 `hold()` 期间
+    被抑制的 `StyleChange` 就没人补这一遍了。
+    """
+    rendered = _scaled_for(widget, text)
+    if widget.styleSheet() != rendered:
+        widget.setStyleSheet(rendered)
+
+
+def _scaled_for(widget, rendered: str) -> str:
+    """把排版缩放并进这次写入（见 `desktop_scaling.render_for`）。"""
+    from codepulse.desktop.theme import desktop_scaling
+
+    return desktop_scaling.render_for(widget, rendered)
 
 
 # 子树级"恒白面板"标记：见 `make_light_island()`。
@@ -1093,9 +1119,17 @@ def make_light_island(root) -> None:
             style_widget(widget, template, light=True)
 
 
-def refresh_widgets(root=None) -> None:
-    """主题切换后重算所有登记过的样式表，并让绘制型控件重新上色。"""
+def refresh_widgets(root=None, *, yield_ms: float | None = None) -> None:
+    """主题切换后重算所有登记过的样式表，并让绘制型控件重新上色。
+
+    `yield_ms` 是给"屏幕上还有东西在自己动"的场景（视频、网页预览）准备的：
+    一次整树重贴实测 104 次 `setStyleSheet`、合计 150–200ms，全程霸占 GUI 线程，
+    期间视频帧只能排队——用户看到的就是"切主题把视频卡住了"。给了这个值就每花掉
+    这么多毫秒把事件循环跑一次（`ExcludeUserInputEvents`：不吃鼠标键盘，避免重入），
+    让 Qt 有机会把积压的帧合成出去。默认 `None` 仍是原来的同步全量行为。
+    """
     from PySide6.QtWidgets import QApplication, QWidget
+    from shiboken6 import isValid
 
     if root is None:
         widgets = QApplication.allWidgets()
@@ -1115,6 +1149,7 @@ def refresh_widgets(root=None) -> None:
                     combined = (widget.property('_codepulseScopeStyle') or '') + template
                     rendered = (_substitute_tokens(combined, DESIGN_TOKENS[LIGHT])
                                 if widget.property("_codepulseLightSurface") else css(combined))
+                    rendered = _scaled_for(widget, rendered)
                     if widget.styleSheet() != rendered:
                         widget.setStyleSheet(rendered)
                 continue
@@ -1134,24 +1169,36 @@ def refresh_widgets(root=None) -> None:
                         local = widget.property(STYLE_TEMPLATE_PROPERTY) or widget.styleSheet()
                         widget.setProperty('_codepulseScopeStyle', template)
                         widget.setProperty(STYLE_TEMPLATE_PROPERTY, local)
+    from time import perf_counter
+
+    from PySide6.QtCore import QEventLoop
+    slice_start = perf_counter()
     for widget in widgets:
+        # `yield_ms` 会让事件循环在遍历途中跑起来，控件可能在此期间被销毁。
+        if not isValid(widget):
+            continue
         template = widget.property(STYLE_TEMPLATE_PROPERTY)
         scoped = widget.property('_codepulseScopeStyle') or ''
         if template or scoped:
             combined = scoped + (template or '')
             rendered = (_substitute_tokens(combined, DESIGN_TOKENS[LIGHT])
                         if widget.property("_codepulseLightSurface") else css(combined))
+            rendered = _scaled_for(widget, rendered)
             if widget.styleSheet() != rendered:
                 widget.setStyleSheet(rendered)
         widget.update()
         refresh = getattr(widget, '_refresh_theme_palette', None)
         if callable(refresh):
             refresh()
+        if yield_ms is not None and (perf_counter() - slice_start) * 1000 >= yield_ms:
+            # 只放行定时器/绘制，不吃鼠标键盘：拖动中的输入不会被这次重排打断。
+            QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+            slice_start = perf_counter()
     # Settings use their own explicit light/dark palette, rather than the
     # wallpaper-oriented color conversion used by the chat surfaces.
     from codepulse.desktop.settings.desktop_settings_style import ROOT_PROPERTY, refresh_surface
     for widget in widgets:
-        if widget.property(ROOT_PROPERTY):
+        if isValid(widget) and widget.property(ROOT_PROPERTY):
             refresh_surface(widget)
     from codepulse.desktop.theme.desktop_tooltip import refresh_tooltip_theme
     refresh_tooltip_theme()
@@ -1159,8 +1206,9 @@ def refresh_widgets(root=None) -> None:
 
 __all__ = [
     "DARK", "DEFAULT_THEME", "DESIGN_TOKENS", "LIGHT", "LIGHT_ISLAND_PROPERTY",
-    "SYSTEM", "THEME_CHOICES", "accent", "color", "css", "current", "is_dark",
-    "make_light_island", "paint_sidebar_row_background", "refresh_widgets", "resolve", "set_theme", "style_widget",
+    "SYSTEM", "THEME_CHOICES", "accent", "apply_stylesheet", "color", "css",
+    "current", "is_dark", "make_light_island", "paint_sidebar_row_background",
+    "refresh_widgets", "resolve", "set_theme", "style_widget",
     "system_scheme_changed", "token", "token_color", "tokens", "border_pen", "outline_pen",
     "ANIMATION_TOKENS", "animation_enabled", "set_animation_theme",
     "animation_surface_color", "paint_animation_surface",

@@ -52,6 +52,66 @@
 旧预览重新覆盖已保存的主题。可运行 `scripts/preview_theme_reveal.py` 检查双向扩散截图
 和缓存帧绘制耗时；行为、保存、失败清理与圆形覆盖范围由 `tests/test_theme_toggle.py` 验证。
 
+## 切主题不打断正在播放的画面（2026-11-12）
+
+症状：视频播放（或右侧预览里的 Three.js / canvas 页面）时点顶栏主题按钮，画面先定住
+再"跳一格"完成切换。
+
+根因有两条，都在切换动画的实现里，与播放器本身无关：
+
+1. **旧帧位图会把视频一起冻住。** 揭示动画的做法是"切换前抓一张整窗截图盖在最上层，
+   圆内再露出新界面"。这张截图是静止的——它盖住的每个像素在 560ms 内都不会变。
+   原先只有"对话正在运行"才会切到实时模式（`live=True`），播放视频不算运行中，
+   于是视频被 560ms 的静态图盖住。
+2. **整树重贴独占 GUI 线程。** 切换要从调色板重算每个控件的样式表：实测 104 次
+   `setStyleSheet`、合计 150–200ms（长会话更多）。这期间事件循环不跑，视频帧只能排在
+   队列里，切换开始那一刻就掉十几帧——用户感知为"先卡住"。此外整窗 `grab()` 会走两次
+   （切换前一次、`start()` 里再抓目标帧一次），每次 20–45ms。
+
+修法：给"自己会动的画面"一条通用通道，而不是逐个播放器打补丁。
+
+- **自报家门。** `VideoPreview`（播放中）、`HtmlPreview`、`WorkspaceBrowser` 各自实现
+  `theme_live_surface()`；`toggle_theme` 用 `live_media_rects(window)` 收集这些画面在
+  窗口里的矩形，命中就把揭示切到实时模式。
+- **遮罩挖洞。** `ThemeReveal` 在实时模式下从绘制区域里减去这些矩形：视频区域永远由
+  画面自己实时绘制，不再被旧帧盖住，也不用为它的每一帧重画整张遮罩。截图仍只抓一次。
+- **切片重贴。** `refresh_widgets(root, yield_ms=8)` 每花掉 8ms 就把事件循环跑一次
+  （`ExcludeUserInputEvents`，不吃鼠标键盘，避免重入），`apply_theme(smooth=...)` 由
+  `_theme_smooth_restyle` 标记触发。半新半旧的中间态被旧帧遮罩盖着，用户看不到；
+  没有实时画面时仍走原来的同步全量路径，行为与耗时不变。
+
+实测（1400×880，右侧打开一个 rAF 动画页）：切换期间最长停顿 270ms → 28ms，
+动画页像素在整个 560ms 揭示里持续推进（旧实现里是 1 帧不动）；
+`window.grab()` 从 2 次降到 1 次。
+
+回归：`tests/test_theme_toggle.py::test_playing_video_is_punched_out_of_the_theme_reveal`、
+`::test_live_video_restyles_the_window_in_slices`、`::test_idle_window_without_motion_keeps_the_synchronous_restyle`、
+`tests/test_desktop_video.py::test_only_a_playing_video_declares_itself_a_live_surface`。
+新增 `theme_live_surface()` 的画面（未来的播放器、3D 视口）只要实现这个方法就自动获得同样保护。
+
+
+## 描边不能抢在圆之前换色（2026-11-12）
+
+症状：黑变白时圆还没扫满，窗口四周的 1px 描边已经先变成浅色，看着像"边缘先变了"。
+
+根因是层叠顺序，不是配色。描边由贴边的子控件 `WindowBorder` 自绘；它的 `eventFilter`
+监听窗口的 `ChildAdded`，一旦有新子控件加入就 `QTimer.singleShot(0, sync)`，在下一拍
+`raise_()` 自己（本来是为了压住后加的贴边面板）。而主题揭示层 `ThemeReveal` 正是
+"切换时新加的子控件"，于是：揭示层先 `raise_()` 盖住整窗 → 一拍之后描边层把自己抬到
+揭示层**上面** → 它按新调色板重画描边，直接画在旧帧截图之上。整圈新颜色在不该出现的
+时刻出现，且与动画进度无关。实测（1400×880，深色底 `#3a3a3c` 描边→浅色 `#cdd6df`）：
+
+- 修复前，揭示进行到 0% 时窗口左缘像素已是 `#cdd6df`（用户截图同款）；
+- 把描边层 `hide()` 后同一位置回到 `#3a3a3c`，证明亮边来自这一层而非截图边缘透明。
+
+修法：`WindowBorder.sync()` 抬完自己后调用 `_stay_under_theme_reveal()`，把当前
+`window._theme_reveal` 再抬回去。旧帧截图里本来就画着旧描边，描边层让位即可，不需要
+额外遮罩，也不需要改绘制逻辑；揭示结束后覆盖层销毁，描边自然按新主题显示。
+
+回归：`tests/test_theme_toggle.py::test_window_outline_waits_for_the_circle_instead_of_switching_first`
+（深浅两向；旧实现报 `圆还没扫到窗口边缘，描边就先变成了 ['#cdd6df']`）。
+
+
 ## 个人资料进设置（2026-11-02）
 
 导航第一项是「个人资料」（人像图标 `assets/settings-profile.svg`，与另外三枚

@@ -83,8 +83,8 @@ class HtmlPreview(QWidget):
     外链样式全都不执行。单文件网页产物（Three.js 小场景、交互 demo）在那边就是
     一片纯黑或纯白的空页——用户双击产物卡片，看到的是空面板，以为文件坏了。
 
-    这里复用右侧浏览器同一套 `QWebEngineView`：`file://` 直接加载、页面里的 JS
-    照常跑；独立 `QWebEngineProfile`，不与「浏览器」标签页共享 cookie 与历史。
+    这里复用右侧浏览器同一套 `QWebEngineView`：页面由本机静态服务提供、页面里的
+    JS 照常跑；独立 `QWebEngineProfile`，不与「浏览器」标签页共享 cookie 与历史。
     「代码」标签页仍然显示源码，两个视图并存互不影响。
     """
 
@@ -133,16 +133,44 @@ class HtmlPreview(QWidget):
         view = self._ensure_view()
         if view is None:
             return False
-        self._requested = QUrl.fromLocalFile(str(self.path))
+        self._requested = self.page_url(self.path)
         self.hint.hide()
         view.show()
         view.setUrl(self._requested)
         return True
 
+    @staticmethod
+    def page_url(path):
+        """页面地址：本机静态服务优先，`file://` 只是退化路线。
+
+        `file://` 页面在 Chromium 里是不透明源，页内 `<script type="module">`
+        的外链导入会被直接丢掉——Three.js 这类单文件产物打开后只剩 HUD，画布
+        停在默认 300×150、时间码永远 00:00（实测导入的模块资源根本没有发起
+        请求）。同一个目录改由本机 HTTP 提供，模块脚本、`fetch`、相对路径资源
+        都按正常网页处理，地址也与 agent 用 `start_preview` 探活的那条一致。
+        """
+        path = Path(path)
+        try:
+            from codepulse.tool.static_preview import previews
+            return QUrl(previews.start(path)['url'])
+        except Exception:
+            # 组件缺失、端口被占、探活失败：退回 file://，纯静态页面照旧能看。
+            return QUrl.fromLocalFile(str(path))
+
     def stop(self):
         """离开标签页时停掉页面里的动画循环，别让它在后台继续烧 CPU。"""
         if self.view is not None:
             self.view.stop()
+
+    def theme_live_surface(self):
+        """Chromium 里的动画（Three.js / canvas / requestAnimationFrame）不受主题影响，
+        也不该被主题切换的旧帧遮罩盖住——只要视图可见就算活跃画面。"""
+        return self.view is not None and self.view.isVisible()
+
+    def theme_live_rect(self):
+        """只把 Chromium 视口挖出来：上面的「预览」提示和留白属于 chrome，
+        必须继续被旧帧盖着，否则切主题时它们会先一步变白。"""
+        return self.view
 
     def sync_theme(self):
         if self.view is not None:
@@ -254,6 +282,14 @@ class WorkspaceBrowser(QWidget):
         self.mark.setPixmap(icon_pixmap('browser_empty', theme.token('muted'), self.devicePixelRatioF(), 56))
         if self.view is not None:
             self.view.page().setBackgroundColor(theme.token_color('canvas'))
+
+    def theme_live_surface(self):
+        """浏览器标签上的页面（视频站、Three.js demo）切主题时同样不能被冻住。"""
+        return self.view is not None and self.pages.currentWidget() is self.view and self.view.isVisible()
+
+    def theme_live_rect(self):
+        """洞只挖页面本身：地址栏、工具栏、进度条都留在旧帧下面。"""
+        return self.view if self.pages.currentWidget() is self.view else None
 
     def _ensure_view(self):
         if self.view is not None:

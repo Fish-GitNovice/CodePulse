@@ -26,6 +26,14 @@ class _Handler(SimpleHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            # 页内换页、关标签、切到别的预览时客户端会自己掐断连接，传输到一半
+            # 就断了。这不是服务端错误，别把 traceback 打到宿主控制台。
+            self.close_connection = True
+
     def list_directory(self, path):
         self.send_error(403, 'Directory listing is disabled')
         return None

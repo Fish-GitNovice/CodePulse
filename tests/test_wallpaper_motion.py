@@ -214,3 +214,69 @@ def test_hover_preserves_video_cadence_but_drag_and_typing_mark_activity(app):
         assert not motion._input_clock.isValid()
     finally:
         window.close()
+
+
+def test_canvas_drag_freezes_publication_and_live_media_gives_up_the_frame(app, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from PySide6.QtCore import QEvent
+
+    window = QWidget()
+    window._wallpaper_effects_active = False  # No decoder needed for these gates.
+    motion = WallpaperMotion(window)
+    published = Mock()
+    frame = SimpleNamespace(isValid=lambda: True, startTime=lambda: LOOP_START_MS * 1000)
+    try:
+        motion._active = True
+        monkeypatch.setattr(motion, '_visible', lambda: True)
+        monkeypatch.setattr(motion, '_dispatch', published)
+        monkeypatch.setattr(motion, '_live_media_visible', lambda: False)
+        # 按住指针在右侧画布上拖动：这一帧必须让出去，否则每帧整窗重绘会和
+        # Chromium 的出帧一起抢同一条 GUI 线程。
+        motion.note_input(QEvent.Type.MouseMove, buttons=Qt.MouseButton.LeftButton)
+        assert motion._scrolling()
+        motion._frame(frame)
+        published.assert_not_called()
+        # 松手 150ms 后自动恢复，不需要额外的释放事件。
+        monkeypatch.setattr(motion, '_drag_clock', SimpleNamespace(isValid=lambda: True, elapsed=lambda: 400))
+        assert not motion._scrolling()
+        motion._frame(frame)
+        published.assert_called_once_with(frame)
+
+        # 屏幕上还有自己刷新的网页画布时，壁纸发布降到 5fps。
+        published.reset_mock()
+        monkeypatch.setattr(motion, '_live_media_visible', lambda: True)
+        motion._frame_clock = SimpleNamespace(isValid=lambda: True, elapsed=lambda: 16, start=lambda: None)
+        motion._frame(frame)
+        published.assert_not_called()
+        motion._frame_clock = SimpleNamespace(isValid=lambda: True, elapsed=lambda: 240, start=lambda: None)
+        motion._frame(frame)
+        published.assert_called_once_with(frame)
+    finally:
+        window.close()
+
+
+def test_live_media_probe_only_scans_a_visible_workspace(app):
+    window = QWidget()
+    workspace = QWidget(window)
+    window.file_workspace = workspace
+
+    class Surface(QWidget):
+        live = True
+
+        def theme_live_surface(self):
+            return self.live
+
+    surface = Surface(workspace)
+    motion = WallpaperMotion(window)
+    try:
+        # 工作区没打开时不去遍历它的子树，也不认为有实时画面。
+        assert not motion._live_media_visible()
+        window.show()
+        assert motion._live_media_visible()
+        surface.live = False
+        motion._live_scan_at = 0.  # 下一次调用重新巡检
+        assert not motion._live_media_visible()
+    finally:
+        window.close()
+

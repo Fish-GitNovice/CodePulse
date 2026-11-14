@@ -414,3 +414,25 @@ def test_scrub_state_recovers_from_lost_release(window, mp4, monkeypatch):
     finally:
         preview.player.stop()
         preview.player.setSource(QUrl())
+
+
+def test_only_a_playing_video_declares_itself_a_live_surface(window, mp4):
+    """播放中的视频要自报"我在动"，主题切换的旧帧遮罩才会给它让开。"""
+    from PySide6.QtCore import QPoint, QRect
+
+    from codepulse.desktop.theme.desktop_theme_transition import live_media_rects
+
+    preview = _open_preview(window, mp4, "theme-live.mp4")
+    try:
+        assert not preview.theme_live_surface(), "暂停的画面不需要挖洞"
+        preview.toggle()
+        wait_for(lambda: preview.theme_live_surface())
+        expected = QRect(preview.mapTo(window, QPoint(0, 0)), preview.size()).intersected(window.rect())
+        assert expected in live_media_rects(window)
+        preview.toggle()
+        wait_for(lambda: not preview.theme_live_surface())
+        assert expected not in live_media_rects(window)
+    finally:
+        preview.player.stop()
+        preview.player.setSource(QUrl())
+
