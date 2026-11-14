@@ -104,6 +104,8 @@ Git 版本管理支持真实的暂存、提交、分支和远端同步：桌面�
 
 - [使用手册](docs/usage.md)：终端与桌面两端的界面行为、快捷键与命令清单。
 - [权限模式](docs/permission-modes.md)：模式对比、规则文件、匹配语法与授权卡片。
+- [安全基线与能力边界](docs/security-baseline.md)：凭据的四道出口、明文落盘范围、四道信任门与"确认框才是最后一道门"。
+- [安全链路（维护者）](docs/security-chain.md)：四条链路的范围、联动接口、依赖关系与验收命令。
 - [运行时说明](docs/inference-runtime.md)：请求预算、工具并发、前缀复用与分阶段性能记录。
 - [浏览器与定时调度](docs/automation.md)：Playwright 控制、一次性 / 间隔 / cron 任务与后台运行。
 - [课程作业与文档校验](docs/homework-documents.md)：文档读取、整页渲染引擎安装与成果验收。
