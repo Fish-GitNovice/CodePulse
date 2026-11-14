@@ -11,7 +11,9 @@ dependencies = [
     "pyte>=0.8.2,<0.9",
     "ptyprocess>=0.7,<1; sys_platform != 'win32'",
     "pillow>=13,<14",
-    "pypdf[crypto]>=6,<7",
+    # 6.21.4 起才修完 7 条解析炸弹（CVE-2026-119203~119209）：低版本解析
+    # 外部 PDF 时会死循环或内存放大，32 MB 体积上限挡不住。
+    "pypdf[crypto]>=6.21.4,<7",
     "python-docx>=1.2,<2",
     "openpyxl>=3.1.5,<4",
     "xlrd>=2,<3",
@@ -24,6 +26,10 @@ dependencies = [
     "cryptography>=43",
     "mcp>=1.30,<2",
     "mcp-server-fetch>=2026.8.18",
+    # ReDoS 修复（CVE-2026-126190，后代组合选择器多项式复杂度）。这条是传递
+    # 依赖：mcp-server-fetch → readabilipy → bs4 → soupsieve，而 bs4 只要求
+    # >=1.6.1，不写死下限就永远停在有问题的版本上。
+    "soupsieve>=4.0.0",
     "jsonschema>=4.20,<5",
     "playwright>=1.58,<2",
     "APScheduler>=3.11,<4",

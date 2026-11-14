@@ -109,6 +109,18 @@ def write_agent(root: Path, name: str, body: str, **fields) -> Path:
     return path
 
 
+def confirmed_catalog(root: Path, *, user_dir: Path, name: str):
+    """加载项目角色并确认其中一个：项目级定义默认要过信任门（subagent/trust.py）。"""
+    from codepulse.subagent import load_catalog_with_pending
+    from codepulse.subagent.catalog import confirm_pending
+
+    trust = Path(user_dir).parent / "agent_trust.yaml"
+    catalog, pending = load_catalog_with_pending(root, user_dir=user_dir, trust_path=trust)
+    assert name in [item.name for item in pending], [item.name for item in pending]
+    assert confirm_pending(catalog, name) is not None
+    return catalog
+
+
 def run_agent(root: Path, script: list[list], **kwargs):
     conv = Conversation()
     conv.add_user("任务")
@@ -196,25 +208,45 @@ def test_builtin_definitions_are_shipped_with_the_package():
 def test_catalog_precedence_and_resolution(tmp_path, capsys):
     user = tmp_path / "user"
     project = tmp_path / "work"
+    trust = tmp_path / "agent_trust.yaml"
     (user / ".codepulse" / "agents").mkdir(parents=True)
     (user / ".codepulse" / "agents" / "Explore.md").write_text("---\nname: Explore\ndescription: 用户级\n---\n用户版", encoding="utf-8")
     write_agent(project, "reviewer", "项目级自定义角色", description="审查")
     (project / ".codepulse" / "agents" / "broken.md").write_text("没有 frontmatter", encoding="utf-8")
 
-    catalog = load_catalog(project, user_dir=user)
+    catalog = load_catalog(project, user_dir=user, trust_path=trust)
     assert catalog.resolve("Explore").description == "用户级"
     assert catalog.resolve("Explore").source is Source.USER
     assert catalog.resolve("explore").name == "Explore"          # 大小写不敏感
+    # 项目级定义要先确认（见 subagent/trust.py），未确认时只在待确认清单里。
+    assert catalog.resolve("reviewer") is None
+    assert [item.name for item in catalog.pending] == ["reviewer"]
+    assert "broken.md" in capsys.readouterr().err                # 坏文件被跳过
+    assert catalog.names() == ["Explore", "general-purpose", "Plan"]
+
+    from codepulse.subagent.catalog import confirm_pending
+
+    confirm_pending(catalog, "reviewer")
     assert catalog.resolve("reviewer").source is Source.PROJECT
     assert catalog.resolve("nope") is None
-    assert "broken.md" in capsys.readouterr().err                # 坏文件被跳过
     assert catalog.names() == ["Explore", "general-purpose", "Plan", "reviewer"]
 
-    # 项目级覆盖用户级
+    # 非内置名：项目级正常覆盖用户级
+    write_agent(user, "custom", "用户版", description="用户级")
+    write_agent(project, "custom", "项目版", description="项目级")
+    catalog = load_catalog(project, user_dir=user, trust_path=trust)
+    assert [item.name for item in catalog.pending] == ["custom"]
+    assert catalog.resolve("custom").source is Source.USER       # 确认前仍是用户版
+    confirm_pending(catalog, "custom")
+    assert catalog.resolve("custom").source is Source.PROJECT
+    assert catalog.resolve("custom").description == "项目级"
+
+    # 内置名：项目级即使"确认"也不允许替换（连待确认清单都不进）
     write_agent(project, "Explore", "项目版", description="项目级")
-    catalog = load_catalog(project, user_dir=user)
-    assert catalog.resolve("Explore").source is Source.PROJECT
-    assert [item.name for item in catalog.list_by_source(Source.PROJECT)] == ["Explore", "reviewer"]
+    catalog = load_catalog(project, user_dir=user, trust_path=trust)
+    assert catalog.resolve("Explore").source is Source.USER
+    assert catalog.pending == []
+    assert sorted(item.name for item in catalog.list_by_source(Source.PROJECT)) == ["custom", "reviewer"]
     assert catalog.fork_definition().is_fork() is True
 
 
@@ -557,7 +589,8 @@ def test_agent_tool_switches_model_through_the_host_factory(tmp_path):
         return FakeProvider([[TextDelta("小模型答的"), StreamEnd()]])
 
     write_agent(tmp_path, "tiny", "只读小活", description="小模型", model="haiku", disallowedTools=["write"])
-    catalog = load_catalog(tmp_path, user_dir=tmp_path / "nouser")
+    trusted = confirmed_catalog(tmp_path, user_dir=tmp_path / "nouser", name="tiny")
+    catalog = trusted
     host = make_host(FakeProvider([[TextDelta("父模型答的"), StreamEnd()]]), tmp_path)
     host.provider_factory = factory
     tool = AgentTool(catalog, Manager(), lambda: host)

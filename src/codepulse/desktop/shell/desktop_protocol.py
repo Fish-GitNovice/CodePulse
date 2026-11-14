@@ -16,13 +16,24 @@ OPEN_URI = "codepulse://open"
 CONNECT_URI = "codepulse://connect"
 REGISTRY_KEY = r"Software\Classes\codepulse"
 
+# 合法取值只有下面两个常量，长度上限与字符预筛是第二道：注册表里的 `"%1"`
+# 由 Windows 按原样展开，若键值被其它程序改写（或用户手工填了一个含引号、
+# 换行的格式串），这里仍能保证只有这两个固定串能走到后续分支。
+MAX_URI_LENGTH = 64
+
+
+def _plausible_uri(value: object) -> bool:
+    return (isinstance(value, str) and 0 < len(value) <= MAX_URI_LENGTH
+            and not any(char in value for char in '\r\n\x00'))
+
 
 def valid_open_uri(value: str) -> bool:
-    return value.casefold() in {OPEN_URI, OPEN_URI + "/"}
+    return _plausible_uri(value) and value.casefold() in {OPEN_URI, OPEN_URI + "/"}
 
 
 def valid_desktop_uri(value: str) -> bool:
-    return valid_open_uri(value) or value.casefold() in {CONNECT_URI, CONNECT_URI + "/"}
+    return _plausible_uri(value) and value.casefold() in {
+        OPEN_URI, OPEN_URI + "/", CONNECT_URI, CONNECT_URI + "/"}
 
 
 def account_root() -> Path:

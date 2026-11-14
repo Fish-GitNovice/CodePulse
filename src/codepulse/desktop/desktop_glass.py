@@ -3362,6 +3362,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._project_backends[self.project] = backend
         self.project_backend = backend
         self.subagent_catalog = backend.catalog
+        # 项目级角色定义同样有信任门（subagent/trust.py）：未确认的不进目录，
+        # 否则克隆一个仓库就等于让对方替换子 Agent 的系统提示词。
+        pending = list(getattr(backend.catalog, "pending", []) or [])
+        if pending and hasattr(self, "_status_timer"):
+            names = "、".join(item.name for item in pending)
+            self._set_status(
+                f"项目带 {len(pending)} 个未确认的 Agent 定义，已停用：{names}；"
+                "输入 /agents 查看详情，/agents allow <名称> 确认", timeout_ms=10000)
         self.task_manager = backend.tasks
         self.team_manager = backend.teams
         self.agent_tool = backend.agent_tool

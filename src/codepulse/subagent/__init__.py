@@ -11,7 +11,7 @@
 避免 agent ↔ subagent 互相引用。
 """
 
-from .catalog import AGENTS_DIR, Catalog, load_catalog
+from .catalog import AGENTS_DIR, Catalog, confirm_pending, load_catalog, load_catalog_with_pending
 from .definition import FORK_NAME, Definition, Source, VALID_ISOLATION, VALID_MODELS
 from .embed import builtin_definitions, fork_definition
 from .parser import AGENT_NAME_PATTERN, parse_definition, parse_file, split_frontmatter_and_body
@@ -26,8 +26,10 @@ __all__ = [
     "VALID_ISOLATION",
     "VALID_MODELS",
     "builtin_definitions",
+    "confirm_pending",
     "fork_definition",
     "load_catalog",
+    "load_catalog_with_pending",
     "parse_definition",
     "parse_file",
     "split_frontmatter_and_body",

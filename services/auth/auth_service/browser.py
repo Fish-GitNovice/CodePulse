@@ -33,10 +33,14 @@ def register(request, form):
             raise ValidationError("length")
     except ValidationError as exc:
         raise AuthError("请输入有效的邮箱地址。", field="reg-email") from exc
+    # 冲突文案与 field 都对"用户名"和"邮箱"保持一致：分开提示等于给出一个
+    # 账号枚举接口（"这个邮箱注册过吗"→ 409 或继续）。限流是注册 10 次/小时/IP，
+    # 挡不住换 IP 的批量探测，所以这里从可观测输出上直接抹平差异。
+    taken = "该用户名或邮箱已被使用；如果这是你自己的账号，请直接登录。"
     if User.objects.filter(username__iexact=username).exists():
-        raise AuthError("该用户名已被使用，请换一个。", status=409, field="reg-username")
+        raise AuthError(taken, status=409, field="reg-username")
     if User.objects.filter(email__iexact=email).exists():
-        raise AuthError("该邮箱已注册，请直接登录。", status=409, field="reg-email")
+        raise AuthError(taken, status=409, field="reg-username")
     user = User(username=username, email=email, nickname=username)
     validate_password(password, user, "reg-password")
     user.set_password(password)
@@ -44,7 +48,8 @@ def register(request, form):
         with transaction.atomic():
             user.save()
     except IntegrityError as exc:
-        raise AuthError("用户名或邮箱已注册，请检查后重试。", status=409, field="reg-username") from exc
+        # 并发注册撞唯一约束时也不能分辨是哪个字段冲突。
+        raise AuthError(taken, status=409, field="reg-username") from exc
     return user
 
 

@@ -47,6 +47,44 @@ def login_wall(url='', title='', password_field=False):
     return any(hint in folded for hint in LOGIN_TITLE_HINTS)
 
 
+# 下载与截图的落盘目标里，这些目录一旦写入就等于"持久化"：里面的文件会在
+# 用户下次登录或开机时被自动执行，或者本身就属于系统组件目录。它们不参与
+# "项目外路径确认"的流程——确认框可以让用户放行一个数据目录，但没理由让
+# 用户放行登录启动项。这里直接拒绝，且在 bypassPermissions 下同样生效。
+PROTECTED_SAVE_SEGMENTS: tuple[tuple[str, ...], ...] = (
+    ("start menu", "programs", "startup"),   # 当前用户与所有用户的登录启动项
+    ("windows", "system32"),
+    ("windows", "syswow64"),
+    ("windows", "tasks"),
+    ("system32", "tasks"),
+    (".config", "autostart"),                # Linux 桌面自启
+    ("etc", "cron.d"), ("etc", "cron.daily"), ("etc", "cron.hourly"),
+    ("etc", "cron.weekly"), ("etc", "cron.monthly"),
+    ("etc", "systemd", "system"), ("etc", "init.d"), ("etc", "profile.d"),
+    ("library", "launchagents"), ("library", "launchdaemons"),
+)
+
+
+def protected_target_reason(target) -> str | None:
+    """目标落在系统持久化目录时返回拒绝理由；否则 None。
+
+    用"连续路径段"匹配而不是子串：`C:\\code\\startup\\out.png` 这种普通项目
+    路径不该被误伤，只有真正位于 `…\\Start Menu\\Programs\\Startup\\` 下的才拦。
+    """
+    try:
+        resolved = Path(target).expanduser().resolve(strict=False)
+    except (OSError, ValueError, RuntimeError):
+        return '保存路径无法解析'
+    parts = [part.lower() for part in resolved.parts]
+    for segment in PROTECTED_SAVE_SEGMENTS:
+        width = len(segment)
+        for start in range(len(parts) - width + 1):
+            if tuple(parts[start:start + width]) == segment:
+                return (f'拒绝写入系统持久化目录：{resolved}；'
+                        '该位置的文件会在登录或开机时自动执行。请换到项目目录内。')
+    return None
+
+
 class BrowserWorker:
     def __init__(self, home):
         self.home = Path(home)
@@ -268,7 +306,7 @@ class BrowserWorker:
             elif action == 'select':
                 locator.select_option(args['value'])
             else:
-                target = self._target(args['path'])
+                target = self._target(project, args['path'])
                 with page.expect_download(timeout=25000) as download_info:
                     locator.click()
                 download = download_info.value
@@ -282,7 +320,7 @@ class BrowserWorker:
                     shutil.copyfileobj(source, output)
                 return {'status': 'ok', 'page_id': key, 'path': str(target), 'suggested_filename': download.suggested_filename}
         elif action == 'screenshot':
-            target = self._target(args['path'])
+            target = self._target(project, args['path'])
             if target.suffix.lower() != '.png':
                 raise ValueError('浏览器截图 path 必须使用 .png 后缀')
             data = (self._locator(page, args['locator']).screenshot(type='png') if args.get('locator') else
@@ -304,10 +342,18 @@ class BrowserWorker:
             raise AutomationError('操作已执行，但后续页面状态读取失败；请先核对实际结果。') from exc
 
     @staticmethod
-    def _target(value):
+    def _target(project, value):
+        """落盘目标的唯一入口：先排除系统持久化位置，再要求全新路径。
+
+        项目外的普通路径不在这里拒绝——那是权限引擎「越界询问」的职责，
+        用户可以在确认框里放行。这里的检查是不可协商的那一类。
+        """
         target = Path(value)
         if not target.is_absolute():
             raise ValueError('保存路径必须经过宿主解析为绝对路径')
+        blocked = protected_target_reason(target)
+        if blocked:
+            raise ValueError(blocked)
         if target.exists():
             raise ValueError('目标文件已存在，请使用新路径')
         target.parent.mkdir(parents=True, exist_ok=True)

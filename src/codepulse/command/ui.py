@@ -134,6 +134,13 @@ class UI(Protocol):
 
     # ── SubAgent 系统 ──────────────────────────────────
     def list_agents(self) -> list[AgentSummary]: ...
+
+    def agent_catalog(self) -> object | None:
+        """返回 subagent Catalog，供 `/agents allow` 确认项目级角色。
+
+        可选方法：`builtin_agent.handle_agents` 用 getattr 拿，未实现的宿主
+        按"没有待确认角色"处理，因此不破坏现有的 UI 实现与测试替身。
+        """
     def task_summaries(self) -> list[TaskSummary]: ...
     async def cancel_task(self, task_id: str) -> bool: ...
 

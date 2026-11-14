@@ -34,11 +34,28 @@ class _Handler(SimpleHTTPRequestHandler):
             # 就断了。这不是服务端错误，别把 traceback 打到宿主控制台。
             self.close_connection = True
 
+    def _host_allowed(self):
+        """只接受直接访问本机地址的请求。
+
+        服务已经绑在 127.0.0.1，但这拦不住 DNS 重绑定：恶意页面把自己的域名
+        解析到 127.0.0.1，浏览器就认为它和预览服务同源，于是可以读取预览目录
+        下的任意非点文件。Host 头是浏览器按真实请求地址填的，重绑定域名不会
+        出现在白名单里，因此这一句能挡住它。
+        """
+        allowed = getattr(self.server, 'allowed_hosts', None)
+        if not allowed:
+            return True
+        return (self.headers.get('Host') or '').strip().lower() in allowed
+
     def list_directory(self, path):
         self.send_error(403, 'Directory listing is disabled')
         return None
 
     def send_head(self):
+        # GET 与 HEAD 都汇到这里，Host 校验放在唯一入口上。
+        if not self._host_allowed():
+            self.send_error(403, 'Host not allowed')
+            return None
         target = Path(self.translate_path(self.path)).resolve()
         root = Path(self.directory).resolve()
         if not target.is_relative_to(root) or any(part.startswith('.') for part in target.relative_to(root).parts):
@@ -66,6 +83,12 @@ class StaticPreviews:
                     raise ValueError('已有 16 个静态预览目录，请先关闭不再使用的应用会话后重启')
                 server = ThreadingHTTPServer(('127.0.0.1', 0), partial(_Handler, directory=str(root)))
                 server.daemon_threads = True
+                # 端口是动态分配的，白名单只能在绑定之后算。两个名字都要：
+                # 探活与 open_preview 用 127.0.0.1，用户手敲地址常用 localhost。
+                server.allowed_hosts = {
+                    f'127.0.0.1:{server.server_port}',
+                    f'localhost:{server.server_port}',
+                }
                 thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .1}, daemon=True,
                                           name='codepulse-static-preview')
                 thread.start()

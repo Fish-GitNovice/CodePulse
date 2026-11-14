@@ -256,6 +256,10 @@ class DesktopCommandUI:
             for definition in catalog.list()
         ]
 
+    def agent_catalog(self):
+        """`/agents allow` 用它确认项目级角色定义（见 subagent/trust.py）。"""
+        return getattr(self.window, "subagent_catalog", None)
+
     def task_summaries(self):
         manager = getattr(self.window, "task_manager", None)
         if manager is None:

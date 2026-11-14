@@ -250,6 +250,17 @@ class PermissionEngine:
                 return PermissionDecision('deny', '规划模式不能控制浏览器或修改定时任务', 'plan_mode_blocked')
             if rule:
                 return PermissionDecision(rule[0], rule[1], 'rule')
+            if tool == 'browser':
+                # 下载与截图的落盘目标：与 write 的越界语义一致，项目外路径要确认。
+                # 系统持久化目录（登录启动项、System32 等）在工具层硬拒，到不了这里。
+                target = args.get('path')
+                if isinstance(target, str) and target and not self.sandbox.contains(target):
+                    return PermissionDecision(
+                        'ask',
+                        f'浏览器将把内容写入工作目录之外：{target}；'
+                        '确认后执行，或将目标目录加入 permissions.yaml 的 additionalDirectories',
+                        'path_outside_project',
+                    )
             if tool == 'start_preview':
                 return PermissionDecision('allow', '仅在本机提供项目内静态页面预览', 'local_preview')
             if (tool, value) in self._session_allows:

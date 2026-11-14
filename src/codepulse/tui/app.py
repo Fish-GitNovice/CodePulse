@@ -779,6 +779,10 @@ class CodePulseApp(SessionHost, App):
             for definition in self.subagent_catalog.list()
         ]
 
+    def agent_catalog(self):
+        """`/agents allow` 用它确认项目级角色定义（见 subagent/trust.py）。"""
+        return self.subagent_catalog
+
     def task_summaries(self) -> list[TaskSummary]:
         if self.task_mgr is None:
             return []

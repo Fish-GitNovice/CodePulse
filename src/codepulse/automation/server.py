@@ -9,6 +9,7 @@ import logging
 import os
 from pathlib import Path
 import secrets
+import subprocess
 import threading
 import uuid
 
@@ -25,6 +26,35 @@ from .runner import run_task
 from .specs import validate
 from .store import Store
 from .triggers import build_trigger, normalize_spec
+
+
+def _restrict_to_current_user(path: Path) -> None:
+    """把令牌文件收紧到只有当前账户可访问。
+
+    POSIX 上 `chmod 600` 就够了。Windows 上 `chmod` 是空操作（`os.chmod` 只改
+    只读位），文件的可见性完全由继承的 ACL 决定——`%USERPROFILE%` 默认按用户
+    隔离，但"默认"不是承诺：漫游配置文件、宽松的父目录策略、或者干脆把
+    `.codepulse` 建在共享路径下，都会让别的账户读到这个 token 并操作调度器。
+
+    所以显式裁掉继承（`/inheritance:r`）再只授当前账户完全控制。失败不阻断
+    启动——调度服务能起来比 ACL 完美更重要，但要留一条日志。
+    """
+    if os.name != 'nt':
+        path.chmod(0o600)
+        return
+    account = os.environ.get('USERNAME') or ''
+    domain = os.environ.get('USERDOMAIN') or ''
+    if not account:
+        return
+    principal = f'{domain}\\{account}' if domain else account
+    try:
+        subprocess.run(
+            ['icacls', str(path), '/inheritance:r', '/grant:r', f'{principal}:F'],
+            capture_output=True, timeout=10, check=False,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logging.getLogger(__name__).warning('无法收紧 %s 的访问权限：%s', path, exc)
 
 
 class AutomationService:
@@ -289,8 +319,8 @@ def _serve_locked(home):
     endpoint = home / 'endpoint.json'
     temporary = home / 'endpoint.tmp'
     temporary.write_text(json.dumps({'port': server.server_port, 'token': token, 'pid': os.getpid()}), encoding='utf-8')
-    if os.name != 'nt':
-        temporary.chmod(0o600)
+    # 先收紧再改名：os.replace 在同卷上是 rename，ACL 跟着文件走。
+    _restrict_to_current_user(temporary)
     temporary.replace(endpoint)
     try:
         server.serve_forever(poll_interval=.3)

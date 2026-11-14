@@ -3,6 +3,10 @@
 主 Agent 自己有 TaskList / TaskGet / TaskStop / SendMessage 四个工具，日常查询
 交给自然语言就够了；这几个命令是给用户直接看一眼用的——尤其是「现在有哪些
 后台任务在跑」这种不想为它发一轮对话的场景。
+
+`/agents allow <名称>` 是项目级角色定义的信任门入口（见 `subagent/trust.py`）：
+`.codepulse/agents/*.md` 随仓库分发、正文就是子 Agent 的 system prompt，
+确认前不进目录，只在这里列出来等用户点名。
 """
 from __future__ import annotations
 
@@ -13,18 +17,58 @@ MODEL_WIDTH = 8
 STATUS_WIDTH = 10
 
 
+def _catalog(ui: UI):
+    """取 subagent Catalog；宿主没实现这个可选方法时返回 None。"""
+    getter = getattr(ui, "agent_catalog", None)
+    return getter() if callable(getter) else None
+
+
 async def handle_agents(ui: UI, arguments: str = "") -> None:
+    arguments = (arguments or "").strip()
+    if arguments:
+        if not arguments.startswith("allow"):
+            ui.error("用法：/agents [allow <名称>]")
+            return
+        name = arguments[len("allow"):].strip()
+        catalog = _catalog(ui)
+        if catalog is None:
+            ui.error("当前界面不支持确认项目级 Agent 定义。")
+            return
+        from ..subagent.catalog import confirm_pending
+
+        confirmed = confirm_pending(catalog, name)
+        if confirmed is None:
+            ui.error(f"没有待确认的 Agent「{name}」。")
+            return
+        ui.println(f"已确认 Agent「{confirmed.name}」（{confirmed.file_path}）。"
+                   "正文与工具配置的任何改动都会再次要求确认。")
+        return
+
     agents = ui.list_agents()
-    if not agents:
+    pending = list(getattr(_catalog(ui), "pending", []) or [])
+    if not agents and not pending:
         ui.println("No subagents loaded.")
         return
-    ui.println(f"Available subagents ({len(agents)}):")
-    for agent in agents:
-        line = f"  {agent.name:<{NAME_WIDTH}} [{agent.source:<7}] {agent.model:<{MODEL_WIDTH}} {agent.description}"
-        ui.println(line.rstrip())
-        if agent.disallowed:
-            ui.println(f"  {'':<{NAME_WIDTH}} 不可用工具：{', '.join(agent.disallowed)}")
-    ui.println("用 Agent 工具指定 subagent_type 调用；留空则 Fork 当前上下文。")
+    if agents:
+        ui.println(f"Available subagents ({len(agents)}):")
+        for agent in agents:
+            line = f"  {agent.name:<{NAME_WIDTH}} [{agent.source:<7}] {agent.model:<{MODEL_WIDTH}} {agent.description}"
+            ui.println(line.rstrip())
+            if agent.disallowed:
+                ui.println(f"  {'':<{NAME_WIDTH}} 不可用工具：{', '.join(agent.disallowed)}")
+        ui.println("用 Agent 工具指定 subagent_type 调用；留空则 Fork 当前上下文。")
+    if pending:
+        ui.println(f"\n未确认（来自 .codepulse/agents，已停用）：{len(pending)} 个")
+        for definition in pending:
+            ui.println(f"  {definition.name:<{NAME_WIDTH}} {definition.description}")
+            rules = []
+            if definition.permission_mode != "default":
+                rules.append(f"permissionMode={definition.permission_mode}")
+            if definition.tools:
+                rules.append(f"tools={','.join(definition.tools)}")
+            ui.println(f"  {'':<{NAME_WIDTH}} 将注入的 system prompt：{len(definition.system_prompt)} 字符"
+                       + (f"；{'；'.join(rules)}" if rules else ""))
+        ui.println("确认执行：/agents allow <名称>")
 
 
 async def handle_tasks(ui: UI, arguments: str = "") -> None:

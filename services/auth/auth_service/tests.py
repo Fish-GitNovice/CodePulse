@@ -221,7 +221,18 @@ class AuthTests(TestCase):
             self.assertEqual(response.json()["data"]["field"], "reg-email")
         response = browser.post("register", {"username": "candidate", "email": EMAIL.upper(), "password": PASSWORD})
         self.assertEqual(response.status_code, 409)
-        self.assertEqual(response.json()["data"]["field"], "reg-email")
+        # 邮箱已注册与用户名已占用必须给出同一个 field：区分它们就等于提供
+        # 一个"这个邮箱有没有账号"的查询接口。
+        self.assertEqual(response.json()["data"]["field"], "reg-username")
+        self.assertIn("用户名或邮箱", response.json()["msg"])
+
+    def test_username_and_email_conflicts_are_indistinguishable(self):
+        browser = Browser()
+        by_email = browser.post("register", {"username": "another", "email": EMAIL.upper(), "password": PASSWORD})
+        by_name = browser.post("register", {"username": "pulseuser", "email": "fresh@example.com", "password": PASSWORD})
+        self.assertEqual(by_email.status_code, by_name.status_code)
+        self.assertEqual(by_email.json()["msg"], by_name.json()["msg"])
+        self.assertEqual(by_email.json()["data"]["field"], by_name.json()["data"]["field"])
 
     def test_email_uniqueness_is_enforced_by_database(self):
         from django.db import IntegrityError, transaction
