@@ -522,6 +522,35 @@ def test_artifact_panel_uses_real_successful_outputs(window, kind, failed, enabl
         assert not panel.isVisible()
 
 
+def test_running_turn_defers_the_workspace_auto_expand(window):
+    """运行中交付：右栏要等本轮结束再展开。
+
+    运行中就把成品面板顶开，读起来是「结果已经出来了」，可对话页脚还挂着
+    「正在准备工具调用…」——两处说法互相打脸。
+    """
+    from codepulse.agent import ToolPhase, ToolEvent
+    from codepulse.tool import Result
+    path = (window.project / "page.html").resolve()
+    path.write_text("<html></html>", encoding="utf-8")
+    window.preferences.auto_expand_artifacts = True
+    panel = window.file_workspace
+    panel.set_open(False)
+    window.busy = True
+    try:
+        panel.present_tool_output(ToolEvent("d", "deliver", {"path": "page.html"}, ToolPhase.END,
+                                           Result("done")))
+        settle(window)
+        assert not panel.isVisible()
+        assert panel._pending_output == path
+    finally:
+        window.busy = False
+    # 收尾走的是对话区那条路径（`Transcript.set_busy(False)`），不是直接调面板。
+    window.transcript.set_busy(False)
+    settle(window)
+    assert panel.isVisible()
+    assert panel.active_path == path
+
+
 def test_artifact_copy_preserves_actual_file(window):
     path = window.project / "output.txt"
     path.write_text("输出内容\nline 2", encoding="utf-8")

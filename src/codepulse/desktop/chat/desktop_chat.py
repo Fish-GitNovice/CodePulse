@@ -2439,20 +2439,6 @@ class UserBubble(QWidget):
                 painter.drawRoundedRect(QRectF(self.rect()), radius, radius)
 
 
-class GuidanceBubble(QWidget):
-    """已读取的任务补充使用当前主题的中性表面。
-
-    与右对齐的普通用户气泡区分：这是「插进当前回答中间的引导」，
-    不是新的一问；注入前后的状态由徽标行表达。
-    """
-
-    def paintEvent(self, event):
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            if not theme.paint_animation_surface(self, painter, self.rect(), 12):
-                theme.paint_surface(painter, self.rect(), 12, fill='sheet', border='border')
-
-
 class MessageSurface(QWidget):
     """Readable message card that still lets the chosen backdrop show around it."""
 
@@ -2549,14 +2535,14 @@ class ChatMessage(CodeCardMixin, QWidget):
     # 之后由 `apply_appearance` 覆盖。放在类属性上，构造完还没落外观的行也安全。
     stream_animation = True
 
-    def __init__(self, role, heading, parent=None, *, created_at=None, history_index=None, historical=False, literal=False, presentation="user"):
+    def __init__(self, role, heading, parent=None, *, created_at=None, history_index=None, historical=False, literal=False):
         super().__init__(parent)
         self.role = role
         self._historical = historical
         self._generating = False
-        # 引导块：user 行的第三种呈现——左对齐卡片 + 状态徽标，不用右对齐气泡。
-        self.presentation = presentation
-        self.guidance = role == "user" and presentation == "guidance"
+        # 执行中插话与外层「发起新一轮」的用户消息是同一种消息：同样的右对齐
+        # 气泡、同样的页脚。它只是先落进对话、稍后才被模型读到。
+        self.pending_message = None
         # Command output and notices must keep literal columns, so they skip
         # Markdown rendering even though they share this row type.
         self.literal = literal
@@ -2584,6 +2570,9 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.activity = None
         self.summary_card = None
         self.artifacts = None
+        # 本轮还在跑时收到的交付物先记账（路径, 标注），收尾再建卡：卡片是这条
+        # 回复的落点，运行中就摆出来会让人以为任务已经结束。
+        self._deferred_artifacts = []
         self.artifact_root = Path.cwd()
         self._show_elapsed = True
         self._available_width = 0
@@ -2605,7 +2594,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         margins = (0, 0, 0, 0) if role == "user" else (8, 10, 8, 8)
         self.column_layout.setContentsMargins(*margins)
         self.column_layout.setSpacing(6)
-        self.heading = QLabel("引导" if self.guidance else ("你" if role == "user" else "CodePulse"), self.column)
+        self.heading = QLabel("你" if role == "user" else "CodePulse", self.column)
         self.heading.setTextFormat(Qt.TextFormat.PlainText)
         self.heading.setFont(ui.ui_font(12, 500))
         theme.style_widget(self.heading, "color:@muted; font-size:12px; padding:2px 0;")
@@ -2653,26 +2642,13 @@ class ChatMessage(CodeCardMixin, QWidget):
         self._overlays_dirty = False
         self.body.document().documentLayout().documentSizeChanged.connect(self._refresh_code_overlays)
         self.body.resized.connect(self._refresh_code_overlays)
-        self.user_bubble = GuidanceBubble() if self.guidance else (UserBubble() if role == "user" else None)
+        self.user_bubble = UserBubble() if role == "user" else None
         if self.user_bubble is not None:
             bubble_layout = QVBoxLayout(self.user_bubble)
-            if self.guidance:
-                bubble_layout.setContentsMargins(14, 7, 14, 9)
-                bubble_layout.setSpacing(2)
-                # 徽标行：提交时 pending（等待注入），注入确认后翻成已注入。
-                self.guidance_status = QLabel("等待注入")
-                self.guidance_status.setTextFormat(Qt.TextFormat.PlainText)
-                self.guidance_status.setFont(ui.ui_font(11, 600))
-                theme.style_widget(self.guidance_status,
-                                   "background:transparent; border:none; color:@muted; font-size:11px;")
-                bubble_layout.addWidget(self.guidance_status)
-            else:
-                bubble_layout.setContentsMargins(16, 8, 16, 8)
+            bubble_layout.setContentsMargins(16, 8, 16, 8)
             bubble_layout.addWidget(self.body)
             # 普通气泡按内容收缩；列宽可能由日期页脚撑开，气泡仍贴右边缘。
-            # 引导块靠左铺开，与助手正文同列，视觉上属于当前回答的中间。
-            self.column_layout.addWidget(self.user_bubble, 0,
-                                         Qt.AlignmentFlag.AlignLeft if self.guidance else Qt.AlignmentFlag.AlignRight)
+            self.column_layout.addWidget(self.user_bubble, 0, Qt.AlignmentFlag.AlignRight)
         else:
             self.column_layout.addWidget(self.body)
         self.body.hide()
@@ -2710,6 +2686,8 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.copy_button = MessageAction("copy")
         self.copy_button.clicked.connect(self._copy)
         footer.addWidget(self.copy_button)
+        # 未读取的执行中补充：模型读到之前还能整条撤回。
+        self.withdraw_button = None
         if role != "user":
             footer.addWidget(self.time_label)
             footer.addStretch()
@@ -2727,27 +2705,48 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.column_layout.setSpacing(6)
         self._refresh_footer()
         self.row_layout.setAlignment(Qt.AlignmentFlag.AlignTop | (
-            Qt.AlignmentFlag.AlignRight if self.role == "user" and not self.guidance else Qt.AlignmentFlag.AlignLeft))
+            Qt.AlignmentFlag.AlignRight if self.role == "user" else Qt.AlignmentFlag.AlignLeft))
         if self.user_bubble:
-            self.user_bubble.layout().setContentsMargins(*(14, 7, 14, 9) if self.guidance else (16, 8, 16, 8))
+            self.user_bubble.layout().setContentsMargins(16, 8, 16, 8)
             self.user_bubble.update()
         if self.activity:
             self.activity.apply_layout()
 
-    def set_guidance_status(self, status: str) -> None:
-        """任务补充的中性状态标签；未读取消息由输入框上方的暂存区呈现。
-
-        queued=忙时排队中（本轮结束后自动发送）；pending=已提交等待注入；
-        injected=已注入当前回复。非引导块行调用是空操作。
-        """
-        label = getattr(self, "guidance_status", None)
-        if label is None:
+    def refresh_edit_action(self, busy):
+        """页脚的编辑入口：未读取的补充随时可改回草稿，历史消息要等本轮结束。"""
+        if self.edit_button is None:
             return
-        text, color = {"queued": ("待发送", "muted"), "pending": ("已提交", "muted")}.get(
-            status, ("任务补充", "muted"))
-        label.setText(text)
-        theme.style_widget(label, f"background:transparent; border:none; color:@{color}; font-size:11px;")
-        label.update()
+        self.edit_button.setEnabled(self.pending_message is not None
+                                    or (not busy and self.history_index is not None))
+
+    def offer_withdraw(self, callback):
+        """未读取的执行中补充：页脚多一个「撤回」，模型读过后再收走。"""
+        if self.withdraw_button is not None:
+            return
+        button = QPushButton("撤回", self.footer)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        button.setAccessibleName("撤回这条补充")
+        button.setToolTip("模型读取之前可以撤回这条补充")
+        button.setFont(ui.ui_font(12))
+        theme.style_widget(button, "QPushButton {background:transparent; border:none;"
+                                   " color:@muted; font-size:12px; padding:0 6px;}"
+                                   "QPushButton:hover {color:@ink;}")
+        button.clicked.connect(callback)
+        layout = self.footer.layout()
+        layout.insertWidget(max(0, layout.indexOf(self.time_label)), button)
+        self.withdraw_button = button
+        self._refresh_footer()
+
+    def clear_withdraw(self):
+        button = self.withdraw_button
+        self.withdraw_button = None
+        if button is None:
+            return
+        self.footer.layout().removeWidget(button)
+        button.hide()
+        button.deleteLater()
+        self._refresh_footer()
 
     def set_images(self, images):
         if not images:
@@ -3055,6 +3054,9 @@ class ChatMessage(CodeCardMixin, QWidget):
             self._generating = generating
             if not generating and hasattr(self, 'stream'):
                 self.stream.finish()
+            if not generating:
+                # 这一轮已经过去：现在才把运行中收到的成品摆出来。
+                self.reveal_artifacts()
             self._refresh_footer()
             if not generating:
                 # 生成中根框架的底部内边距是“留住了就不再收回”的，收尾时必须按
@@ -3114,9 +3116,8 @@ class ChatMessage(CodeCardMixin, QWidget):
         user_limit = max(1, int(available * .60))
         # The date and both actions must fit even when the prompt is short or
         # the reading lane is narrow. A wider footer must not expand the bubble.
-        # 引导块与助手正文同列，占满阅读宽度，不受用户气泡 60% 限制。
         limit = (min(available, max(user_limit, self.footer.minimumSizeHint().width()))
-                 if self.role == "user" and not self.guidance else available)
+                 if self.role == "user" else available)
         column_margins = self.column_layout.contentsMargins()
         padding = column_margins.left()+column_margins.right()
         if self.user_bubble is not None:
@@ -3126,7 +3127,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         # because its ink is narrower. Balance its visible margins below.
         # Assistant columns already occupy the full reading lane. Measuring
         # their documents clones and lays out tool output for no width change.
-        width = (limit if self._generating or self.role == 'assistant' or self.guidance else
+        width = (limit if self._generating or self.role == 'assistant' else
                  max(40, natural_text_width(self.body)+padding+(0 if self.role == "user" else 4)))
         if self.activity is not None and self.role != 'assistant':
             width = max(width, self._activity_width()+column_margins.left()+column_margins.right())
@@ -3145,9 +3146,9 @@ class ChatMessage(CodeCardMixin, QWidget):
             width = max(width, count*64+max(0, count-1)*6
                         + column_margins.left()+column_margins.right())
         width = max(width, self.footer.sizeHint().width())
-        width = min(limit, width) if self.role == "user" and not self.guidance else limit
+        width = min(limit, width) if self.role == "user" else limit
         bubble_width = (min(content_width, width, user_limit)
-                        if self.user_bubble is not None and not self.guidance else width)
+                        if self.user_bubble is not None else width)
         self.column.setFixedWidth(width)
         if self.user_bubble is not None:
             self.user_bubble.setFixedWidth(max(1, bubble_width))
@@ -3430,34 +3431,86 @@ class ChatMessage(CodeCardMixin, QWidget):
         """产物卡片排在回复正文之后、页脚之前：成果是这条回复的落点。"""
         return self.column_layout.indexOf(self.footer_slot)
 
+    def _artifact_panel(self):
+        """产物区惰性建：没有交付物连容器都不建。"""
+        if self.artifacts is None:
+            from codepulse.desktop.workspace.desktop_artifacts import ArtifactPanel
+            self.artifacts = ArtifactPanel(self.column)
+            # 产物是用户要的成果，排在正文之后（对话最后），不插在回复上方。
+            self.column_layout.insertWidget(self._artifact_slot(), self.artifacts)
+            self.artifacts.changed.connect(self.changed)
+        return self.artifacts
+
     def _tail_slot(self):
         """正文之后的普通尾卡（已编辑 N 个文件）落在产物卡片之前。"""
         if self.artifacts is not None and self.column_layout.indexOf(self.artifacts) >= 0:
             return self.column_layout.indexOf(self.artifacts)
         return self._artifact_slot()
 
+    def _defer_artifact(self, path, note=''):
+        """本轮还在跑：交付物先记账，收尾时一次落屏。
+
+        卡片落在页脚正上方，是这条回复的「落点」。运行中就把它建出来，用户
+        看到的画面是「正文结束 → 成品卡片 → 正在准备工具调用…」——成品像是
+        已经定稿，底下却还挂着进行中的阶段行，分不清任务到底跑完没有。
+        """
+        for index, (known, old_note) in enumerate(self._deferred_artifacts):
+            if known == path:
+                self._deferred_artifacts[index] = (known, note or old_note)
+                return
+        self._deferred_artifacts.append((path, note))
+
+    def note_artifact(self, path, note=''):
+        """后续校验只更新已有产物（卡片或待建条目），绝不新造一个。
+
+        返回是否命中：命中说明这条路径确实由本行交付过。
+        """
+        if self.artifacts is not None and path in self.artifacts.paths:
+            self.artifacts.add_path(path, note)
+            return True
+        for index, (known, old_note) in enumerate(self._deferred_artifacts):
+            if known == path:
+                self._deferred_artifacts[index] = (known, note or old_note)
+                return True
+        return False
+
+    def reveal_artifacts(self):
+        """本轮结束：把攒下的交付物一次性建卡。
+
+        正常结束、被用户停止、出错都算「这一轮过去了」——文件确实交付过，
+        这时不亮卡片，用户就再也找不到入口了。
+        """
+        entries, self._deferred_artifacts = self._deferred_artifacts, []
+        if not entries:
+            return
+        panel = self._artifact_panel()
+        panel.show()
+        for path, note in entries:
+            panel.add_path(path, note)
+        if self._available_width and not self.defer_width:
+            self.set_width(self._available_width)
+        self.changed.emit()
+
     def observe_artifact(self, event):
         from codepulse.artifacts import validation_updates
-        from codepulse.desktop.workspace.desktop_artifacts import ArtifactPanel, artifact_note, event_artifact
+        from codepulse.desktop.workspace.desktop_artifacts import artifact_note, event_artifact
         if self.role == 'assistant' and event.phase == ToolPhase.END and event.result is not None:
             updates = validation_updates(event.name, event.arguments, event.result.content, self.artifact_root)
             for update in updates:
                 owner = getattr(self, 'artifact_transcript', None)
                 for row in reversed(owner.messages if owner is not None else [self]):
-                    if row.artifacts is not None and update[0] in row.artifacts.paths:
-                        row.artifacts.add_path(*update)
+                    if row.note_artifact(*update):
                         break
             if updates:
                 return
         path = event_artifact(event, self.artifact_root)
         if self.role != 'assistant' or path is None:
             return
-        if self.artifacts is None:
-            self.artifacts = ArtifactPanel(self.column)
-            # 产物是用户要的成果，排在正文之后（对话最后），不插在回复上方。
-            self.column_layout.insertWidget(self._artifact_slot(), self.artifacts)
-            self.artifacts.changed.connect(self.changed)
-        self.artifacts.add_path(path, artifact_note(event))
+        if self._generating:
+            # 本轮的成品要等这一轮说完再出现，见 `reveal_artifacts`。
+            self._defer_artifact(path, artifact_note(event))
+            return
+        self._artifact_panel().add_path(path, artifact_note(event))
 
     def set_artifacts(self, entries):
         """用已存下的 (路径, 标注) 重建产物区。
@@ -3465,7 +3518,6 @@ class ChatMessage(CodeCardMixin, QWidget):
         定时任务的历史执行没有实时事件流：路径是跟着执行记录一起存下来的，
         但卡片必须是同一个组件，用户在这两处看到的东西才一致。
         """
-        from codepulse.desktop.workspace.desktop_artifacts import ArtifactPanel
         entries = [(Path(path), note) for path, note in entries if Path(path).is_file()]
         if self.artifacts is not None:
             self.artifacts.reset()
@@ -3473,11 +3525,7 @@ class ChatMessage(CodeCardMixin, QWidget):
             if self.artifacts is not None:
                 self.artifacts.hide()
             return
-        if self.artifacts is None:
-            self.artifacts = ArtifactPanel(self.column)
-            self.column_layout.insertWidget(self._artifact_slot(), self.artifacts)
-            self.artifacts.changed.connect(self.changed)
-        self.artifacts.show()
+        self._artifact_panel().show()
         for path, note in entries:
             self.artifacts.add_path(path, note)
 
@@ -3748,6 +3796,15 @@ class ChatTranscript(QScrollArea):
         self._earlier_scheduled = True
         QTimer.singleShot(0, self, self._request_earlier_history)
 
+    def is_scrolling(self) -> bool:
+        """用户手正放在滚动上（滚轮缓动中或拖住滚动条）。
+
+        历史分页要按这个让路：造一条消息约 20ms，正好落在读者往上滚的那几帧里，
+        表现就是"滑到顶部附近卡一下"。
+        """
+        wheel = getattr(self, '_wheel_scroll', None)
+        return self.verticalScrollBar().isSliderDown() or (wheel is not None and wheel.timer.isActive())
+
     def _request_earlier_history(self):
         self._earlier_scheduled = False
         if self.isVisible() and self._earlier_count:
@@ -3903,7 +3960,12 @@ class ChatTranscript(QScrollArea):
         background = getattr(host, '_background_pixmap', None)
         solid = (getattr(host, 'main_panel', None) is not None
                  and background is not None and background.isNull())
-        local = not solid and self.viewport().supports_ground()
+        # 纯色档也要用本地缓存底：透明视口每滚动一像素，暴露出来的那一条都要
+        # 从主面板玻璃（路径 + 圆角）到阅读栏薄纱、输入卡辉光整条链重画一遍，
+        # 单帧 10–20ms。缓存底把这一条变成一次 `drawPixmap`，位块传输也回来了。
+        # 纯色档的薄纱渐变本就为空（`reading_lane_stops` 无壁纸返回 None），
+        # 所以两种档位画出来是同一张图。
+        local = self.viewport().supports_ground()
         if local != self._local_backdrop:
             self._local_backdrop = local
             self.viewport().setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, local)
@@ -3959,14 +4021,22 @@ class ChatTranscript(QScrollArea):
         if self.follow_bottom:
             self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
 
-    def _relayout_rows(self, *, force=False, changed=None):
+    def _relayout_rows(self, *, force=False, changed=None, adopt_width=False):
         """Commit wrapped row heights and the scroll range before painting.
 
         A QTextBrowser can update its document height immediately while its
         parent QLayouts still have a posted LayoutRequest. Letting that state
         paint exposes the old content height, then a second scroll correction.
+
+        The second pass exists for **width changes**: rich documents rewrap and
+        grow during the first pass, so their hints must settle once more. A
+        row-local change (one streaming token, one inserted history page) does
+        not rewrap anything, so it is measured once — running both passes
+        unconditionally doubled the cost of every streamed frame.
         """
-        for _ in range(2):
+        available_width = max(150, self.viewport().width())
+        passes = 2 if (force or available_width != self._laid_out_width) else 1
+        for _ in range(passes):
             available = max(150, self.viewport().width())
             reflow_all = force or available != self._laid_out_width
             if reflow_all:
@@ -3981,7 +4051,7 @@ class ChatTranscript(QScrollArea):
             for message in targets:
                 # Older rows arrive from an offscreen page with its own viewport
                 # width. Reflow them even when this viewport has not resized.
-                if reflow_all or message._available_width != available:
+                if reflow_all or adopt_width or message._available_width != available:
                     message.set_width(available)
                     # Commit the column/browser viewport width before measuring
                     # row heights; these nested layouts otherwise update later.
@@ -3999,6 +4069,8 @@ class ChatTranscript(QScrollArea):
                 message.row_layout.invalidate()
                 message.row_layout.activate()
                 message.updateGeometry()
+            # Perf probe: how much of the transcript this call re-measured.
+            self._last_reflow = (len(targets), reflow_all)
             self._laid_out_width = available
             force = False
             self.rows.invalidate()
@@ -4016,10 +4088,15 @@ class ChatTranscript(QScrollArea):
             if widget is not None and isValid(widget) and widget.isVisible():
                 return widget, position, offset
             self._reading_position = None
-        for message in self.messages:
+        # Rows are ordered by y, so the first row that intersects the viewport
+        # is a bisect away. Scanning from `messages[0]` mapped every historical
+        # row into the viewport on each relayout — the same O(history) walk
+        # `_visible_messages()` already replaced.
+        viewport_top = self.verticalScrollBar().value()
+        first = bisect_left(self.messages, viewport_top,
+                            key=lambda message: message.y() + message.height())
+        for message in self.messages[first:]:
             top = message.mapTo(self.viewport(), QPoint()).y()
-            if top + message.height() <= 0:
-                continue
             browsers = message.findChildren(QTextBrowser) + message.findChildren(QPlainTextEdit)
             browsers = [browser for browser in browsers if browser.isVisible()]
             browsers.sort(key=lambda browser: browser.viewport().mapTo(self.viewport(), QPoint()).y())
@@ -4031,8 +4108,9 @@ class ChatTranscript(QScrollArea):
                 offset = origin + browser.cursorRect(cursor).y()
                 self._reading_position = weakref.ref(browser), cursor.position(), offset
                 return browser, cursor.position(), offset
-            self._reading_position = weakref.ref(message), None, top
-            return message, None, top
+            if top + message.height() > 0:
+                self._reading_position = weakref.ref(message), None, top
+                return message, None, top
         return None
 
     def _restore_reading_anchor(self, anchor):
@@ -4161,8 +4239,7 @@ class ChatTranscript(QScrollArea):
         message.retryRequested.connect(self.retryRequested)
         if self.messages and hasattr(self.messages[-1], 'failure_card'):
             self.messages[-1].failure_card.retry_button.setEnabled(False)
-        if message.edit_button:
-            message.edit_button.setEnabled(not self.busy and message.history_index is not None)
+        message.refresh_edit_action(self.busy)
         self.messages.append(message)
         self.current = message
         self.rows.addWidget(message)
@@ -4181,6 +4258,50 @@ class ChatTranscript(QScrollArea):
         if role == 'user' and self._restore_depth == 0:
             self.navigationChanged.emit()
         return message
+
+    def start_pending_message(self, text, *, created_at=None, images=None, pending=None):
+        """把刚提交、模型还没读到的补充追加到对话末尾。
+
+        它已经是对话的一部分（按提交时间排在最后），所以走普通用户气泡；但
+        `current` 必须留在仍在输出的助手行上——抢走 `current` 会让工具事件在气泡
+        下方另起一段，把正在写的回复从中间劈开。
+        """
+        streaming = self.current
+        row = self.start_message('user', text, created_at=created_at)
+        self.current = streaming
+        row.pending_message = pending
+        if images:
+            row.set_images(images)
+        row.refresh_edit_action(self.busy)
+        return row
+
+    def start_message_before(self, anchor, role, text=""):
+        """把新行插在 `anchor` 之前——本轮回复要落在还没读到的补充之上。"""
+        row = self.start_message(role, text)
+        if anchor not in self.messages:
+            return row
+        self.messages.remove(row)
+        self.messages.insert(self.messages.index(anchor), row)
+        self.rows.removeWidget(row)
+        self.rows.insertWidget(self.rows.indexOf(anchor), row)
+        self.current = row
+        row.show()
+        self._schedule_scroll()
+        return row
+
+    def remove_message(self, message):
+        """摘掉一条没有进入历史的行（撤回或被策略拦截的补充）。"""
+        if message not in self.messages:
+            return
+        self.messages.remove(message)
+        self.rows.removeWidget(message)
+        message.hide()
+        message.deleteLater()
+        if self.current is message:
+            self.current = self.messages[-1] if self.messages else None
+        self._schedule_scroll()
+        if message.role == 'user':
+            self.navigationChanged.emit()
 
     def apply_appearance(self, preferences, fields=None, *, live=False):
         """`fields` 见 :meth:`ChatMessage.apply_appearance`。
@@ -4228,10 +4349,21 @@ class ChatTranscript(QScrollArea):
             elif (message is self.current and message.role == "assistant"
                   and not message._historical and not message.literal):
                 message.set_generating(True)
-            if message.edit_button:
-                message.edit_button.setEnabled(not busy and message.history_index is not None)
+            if message.edit_button is not None:
+                message.refresh_edit_action(busy)
             if hasattr(message, 'failure_card'):
                 message.failure_card.retry_button.setEnabled(not busy and message is self.messages[-1])
+        if not busy:
+            # 成品的另一处落点：右栏的自动展开也等这一轮结束。挂在 `set_busy`
+            # 上是把所有收尾路径（原生回合、Codex 传输、失败）一次盖住。
+            self.reveal_workspace_output()
+
+    def reveal_workspace_output(self):
+        """本轮结束：右栏把运行中攒下的自动展开落到实处。"""
+        from codepulse.desktop.workspace.desktop_artifacts import workspace_for
+        workspace = workspace_for(self)
+        if workspace is not None:
+            workspace.reveal_pending_output()
 
     def append_text(self, text, tag="assistant"):
         if self.current is None or (tag == 'assistant' and self.current.literal):
@@ -4286,6 +4418,12 @@ class ChatTranscript(QScrollArea):
         """Insert only the new older rows; retain the current page and reader."""
         bar = self.verticalScrollBar()
         value, maximum, following = bar.value(), bar.maximum(), self.follow_bottom
+        # 每条行的 `setParent` 要 ~30ms，几乎全在重挂载引发的逐控件
+        # Polish/StyleChange 上（一页 40 条 ≈ 1.2s）。字号缩放控制器本来就有
+        # 挂起机制，整页补一遍远便宜于逐事件走：挂起再放，样式与字号结果一致。
+        scaling = scaling_controller()
+        if scaling is not None:
+            scaling.hold()
         self._restore_depth += 1
         self.setUpdatesEnabled(False)
         try:
@@ -4317,16 +4455,25 @@ class ChatTranscript(QScrollArea):
                 self.current = self.messages[-1] if self.messages else None
             prefix.messages.clear()
             prefix.current = None
-            self._relayout_rows()
+            # Only the inserted page needs measuring. The already-loaded rows
+            # keep valid height hints, and this runs while the reader is still
+            # scrolling upward — re-invalidating hundreds of them here is what
+            # made paging cost grow with history length.
+            self._relayout_rows(changed=incoming, adopt_width=True)
             bar.setValue(bar.maximum() if following else value + bar.maximum() - maximum)
             self.follow_bottom = following
         finally:
             self._restore_depth -= 1
+            if scaling is not None:
+                scaling.release(self.content)
             self.setUpdatesEnabled(True)
         self._sync_visible_appearance()
         self._update_edge_fade()
 
-        self.navigationChanged.emit()
+        if any(message.role == 'user' for message in incoming):
+            # The navigator indexes user prompts only. A page of replies leaves
+            # that list identical, so rebuilding it just walks the transcript.
+            self.navigationChanged.emit()
         self._check_earlier_history()
 
     def toPlainText(self):

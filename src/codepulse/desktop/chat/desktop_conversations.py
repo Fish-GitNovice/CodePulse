@@ -228,7 +228,8 @@ class DesktopConversationView:
                         files = {'附加上下文.txt': message.attachment_context}
                 images = {f'history:{i}': image for i, image in enumerate(message.images)}
                 w._pending_prompt_queue.append(PendingMessage(message.content, files, images,
-                                                              kind='pending', steering_id=message.steering_id))
+                                                              kind='pending', steering_id=message.steering_id,
+                                                              created_at=message.created_at))
         w._sync_pending_messages()
         valid = False
         if state is not None:
@@ -573,21 +574,30 @@ class DesktopConversationView:
                     if previous is not None:
                         previous.stream.finish()
                         previous.set_generating(False)
-                    # 注入确认：核销一条乐观引导行；插话消息以引导块（已注入）呈现，
-                    # 不退化成普通用户气泡（对齐 WorkBuddy 的 queue-guidance 投影）。
-                    w._pop_pending_guidance('pending', getattr(event, 'steering_id', ''))
+                    # 注入确认：这条补充提交时就已经作为普通用户消息排在对话末尾，
+                    # 这里只把它从「未读」交回历史（同一行，不另起一行）。
                     history = w.conversation.history
                     _index = event.user_history_index
-                    _steered = (0 <= _index < len(history)
-                                and bool(getattr(history[_index], 'steering_id', '')))
-                    _row = w._start_message('user', event.user_message,
-                                            history_index=event.user_history_index,
-                                            presentation='guidance' if _steered else 'user')
-                    if _steered:
-                        _row.set_guidance_status('injected')
-                    if 0 <= _index < len(history):
-                        _row.set_images(history[_index].images)
-                    w._start_message('assistant')
+                    _staged, _row = w._take_pending_steering(getattr(event, 'steering_id', ''))
+                    if _row is None:
+                        _row = w._start_message('user', event.user_message,
+                                                history_index=event.user_history_index)
+                        if 0 <= _index < len(history):
+                            _row.set_images(history[_index].images)
+                    else:
+                        _row.history_index = _index
+                        w.transcript.current = _row
+                    # 还有没读到的补充时，本段回复要插在它上面，保持提交顺序。
+                    _anchor = None
+                    for _pending in w._pending_prompt_queue:
+                        _candidate = getattr(_pending, 'row', None)
+                        if _pending.kind == 'pending' and _candidate in w.transcript.messages:
+                            _anchor = _candidate
+                            break
+                    if _anchor is None:
+                        w._start_message('assistant')
+                    else:
+                        w.transcript.start_message_before(_anchor, 'assistant')
                     w.transcript.start_activity(w._turn_started)
                 if getattr(event, 'outcome', ''):
                     w._turn_outcome = event.outcome
@@ -744,6 +754,9 @@ class DesktopConversationView:
             # Once execution is complete, expose the whole answer before the
             # input and model controls become available for the next task.
             w.transcript.current.stream.flush()
+        # 成品的两个落点同一拍：对话里的卡片由 `set_generating(False)` 亮出，
+        # 右栏的自动展开也只能到这时再顶开。
+        w.file_workspace.reveal_pending_output()
 
     def _sync_reply_timestamp(self):
         """The live grouped reply uses the same first record as history restore."""
@@ -1571,6 +1584,16 @@ class DesktopConversationView:
         if getattr(w, '_theme_reveal', None) is not None:
             self._earlier_timer.start(32)
             return
+        # 读者正在滚（滚轮缓动/拖滚动条）或手指按着拖画布时让路：一页消息
+        # 每条 ~20ms，插在这几帧里就是"滑到顶部卡一下"。松手后 8ms 立刻续上。
+        transcript = getattr(w, 'transcript', None)
+        scrolling = transcript is not None and getattr(transcript, 'is_scrolling', None)
+        if callable(scrolling) and scrolling():
+            self._earlier_timer.start(48)
+            return
+        if QApplication.mouseButtons() != Qt.MouseButton.NoButton:
+            self._earlier_timer.start(48)
+            return
         deadline = time.perf_counter() + .006
         try:
             while time.perf_counter() < deadline:
@@ -1631,6 +1654,9 @@ class DesktopConversationView:
             w.transcript.set_earlier_count(self._history_start)
         if restored_state is not None:
             self._restore_session_state(restored_state, rebuilt=True)
+        else:
+            # 重建会把整条对话连行一起清掉；已提交待读取的补充要重新挂回末尾。
+            w._sync_pending_messages()
         self._view_history_version = history_version(w.conversation)
         if w.session_id is not None:
             try:
@@ -1732,14 +1758,10 @@ class DesktopConversationView:
                 turn_started = message.created_at
                 turn_ended = None
                 records.clear()
-                # 引导消息（steering_id 非空）重建为引导块：刷新/重开后样式不退化，
-                # 不会混同于普通用户气泡（对齐 WorkBuddy 的持久化标记要求）。
-                _steered = bool(message.steering_id)
+                # 执行中的补充与普通用户消息同一呈现：它就是对话里的一条消息，
+                # 只是当初夹在一轮中间提交（steering_id 仍保留在历史里备用）。
                 row = transcript.start_message("user", message.content[:ASSISTANT_PREVIEW_CHARS], created_at=message.created_at,
-                                          history_index=index, historical=True,
-                                          presentation='guidance' if _steered else 'user')
-                if _steered:
-                    row.set_guidance_status('injected')
+                                          history_index=index, historical=True)
                 if len(message.content) > ASSISTANT_PREVIEW_CHARS:
                     row.set_body_preview(message.content)
                 row.set_images(message.images)

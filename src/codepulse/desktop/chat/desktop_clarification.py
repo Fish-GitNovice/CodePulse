@@ -1,36 +1,49 @@
-"""An inline question card in the composer; answering resumes the same task."""
+"""An inline question card above the composer; answering resumes the same task.
+
+布局口径（改这里之前先读）：
+
+- 卡片是输入卡上方的一张**便签**，不是第二块面板：宽度封顶
+  `QUESTION_CARD_WIDTH`，横向居中，下方始终留着正常的输入框。
+- 它**不隐藏、不改高、不改样式**输入框：输入框仍是那个 `LiquidPanel`
+  输入卡，自由说明就写在里面（`submit()` 从 `window.input` 取文本）。
+- 卡片与输入框之间的间距就是 `compose_layout.spacing()`（6px），不加额外留白。
+"""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QKeyEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QButtonGroup, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
-    QVBoxLayout,
+    QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton,
+    QSizePolicy, QVBoxLayout,
 )
 
 from codepulse.agent.decision import Clarification
 from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_typography import ui_px
 from codepulse.font_catalog import UI_FONT_STACK_CSS
 
 
+# 卡片宽度封顶（设计像素）。输入卡是 780–900，这张便签 560，一眼就能看出
+# 它是"输入框上方的小卡片"而不是又一块内容面板。
+QUESTION_CARD_WIDTH = 560
+QUESTION_INPUT_HINT = '写下你的回答，或补充所选项的要求…'
+
 QUESTION_STYLE = """
 QWidget { font-family:__QUESTION_FONT__; }
-QFrame#clarificationCard { background:@sheet; border:1px solid @border; border-radius:16px; }
-QLabel { background:transparent; border:none; color:@ink; font-size:14px; }
-QLabel#clarificationHeading, QLabel#clarificationHint { color:@muted; font-size:12px; }
-QLabel#clarificationQuestion { font-size:15px; font-weight:500; }
+QFrame#clarificationCard { background:@sheet; border:1px solid @border; border-radius:12px; }
+QLabel { background:transparent; border:none; color:@ink; font-size:13px; }
+QLabel#clarificationHeading, QLabel#clarificationHint { color:@muted; font-size:11px; }
+QLabel#clarificationQuestion { font-size:14px; font-weight:500; }
 QPushButton[questionOption="true"] { text-align:left; color:@ink; background:transparent;
-    border:1px solid @border; border-radius:8px; padding:7px 10px; font-size:14px; }
+    border:1px solid @border; border-radius:7px; padding:5px 9px; font-size:13px; }
 QPushButton[questionOption="true"]:hover { background:@hover; }
 QPushButton[questionOption="true"]:checked { background:@selected; border-color:@ink_soft; }
 QPushButton[questionOption="true"]:focus { border-color:@ink_soft; }
-QPlainTextEdit#clarificationDetails { background:@field; color:@ink; font-size:14px;
-    border:1px solid @border; border-radius:8px; padding:7px; }
-QPlainTextEdit#clarificationDetails:focus { border-color:@ink_soft; }
 QPushButton#clarificationSubmit { background:@ink; color:@canvas;
-    border:none; border-radius:8px; padding:7px 14px; font-size:13px; }
+    border:none; border-radius:7px; padding:5px 12px; font-size:12px; }
 QPushButton#clarificationSubmit:disabled { background:@selected; color:@muted; }
-QPushButton#clarificationDismiss { color:@muted; background:transparent; border:none; padding:0; }
+QPushButton#clarificationDismiss { color:@muted; background:transparent; border:none;
+    padding:0; font-size:13px; }
 """.replace('__QUESTION_FONT__', UI_FONT_STACK_CSS)
 
 
@@ -65,6 +78,10 @@ def close_question(window):
             widget.deleteLater()
     if not changed:
         return
+    placeholder = getattr(window, '_clarification_placeholder', None)
+    if placeholder is not None:
+        window.input.setPlaceholderText(placeholder)
+        window._clarification_placeholder = None
     window.composer.show()
     window.compose_layout.invalidate()
     window._layout_stage()
@@ -80,10 +97,17 @@ def show_question(window):
     close_question(window)
     card = ClarificationCard(window, question)
     window._clarification_card = card
-    window.compose_layout.insertWidget(window.compose_layout.indexOf(window.composer), card)
-    window.composer.hide()
+    # 输入框的占位提示临时换成"写答案"，关掉卡片后原样还回去。
+    window._clarification_placeholder = window.input.placeholderText()
+    window.input.setPlaceholderText(QUESTION_INPUT_HINT)
+    layout = window.compose_layout
+    layout.insertWidget(layout.indexOf(window.composer), card)
+    layout.setAlignment(card, Qt.AlignmentFlag.AlignHCenter)
+    # 输入框**不隐藏**：它就在卡片正下方，是自由说明的落点，也随时能改成
+    # 普通的一条消息发出去（那条路径由 `send()` → `close_question` 兜住）。
+    window.composer.show()
     card.show()
-    window.compose_layout.invalidate()
+    layout.invalidate()
     window._layout_stage()
     if window._settings_dialog is None:
         card.setFocus()
@@ -100,18 +124,24 @@ class ClarificationCard(QFrame):
         self._submitted = False
         self.setObjectName('clarificationCard')
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        # `_layout_stage` 按这个上限给固定宽度（窗口更窄时跟着变窄）。
+        self.setMaximumWidth(ui_px(QUESTION_CARD_WIDTH))
+        # 纵向必须"吃掉"布局里的余量：外层 `compose_layout` 的 sizeHint 比实际
+        # 排版多出几像素，默认策略下这点余量会被**输入卡**吃掉，输入框凭空高 4px。
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
         theme.style_widget(self, QUESTION_STYLE)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 12, 16, 12)
-        layout.setSpacing(7)
+        layout.setContentsMargins(14, 10, 14, 10)
+        layout.setSpacing(6)
         header = QHBoxLayout()
+        header.setSpacing(6)
         heading = QLabel('需要你的输入 · 1/1', self)
         heading.setObjectName('clarificationHeading')
         header.addWidget(heading)
         header.addStretch()
         later = QPushButton('×', self)
         later.setObjectName('clarificationDismiss')
-        later.setFixedSize(22, 22)
+        later.setFixedSize(18, 18)
         later.setToolTip('稍后回答')
         later.setAccessibleName('稍后回答')
         later.clicked.connect(self.dismiss)
@@ -132,13 +162,9 @@ class ClarificationCard(QFrame):
         self.other = self.make_option(f'{len(question.options) + 1}   其他 / 自由说明', -2)
         self.other.clicked.connect(self.details_focus)
         layout.addWidget(self.other)
-        self.details = QPlainTextEdit(self)
-        self.details.setObjectName('clarificationDetails')
-        self.details.setPlaceholderText('告诉我你的想法，或补充所选项的要求…')
-        self.details.setFixedHeight(55)
-        layout.addWidget(self.details)
         actions = QHBoxLayout()
-        self.hint = QLabel('选择选项或自由说明，提交后继续', self)
+        actions.setSpacing(8)
+        self.hint = QLabel('选择一项，或在下方输入框补充说明', self)
         self.hint.setObjectName('clarificationHint')
         self.hint.setWordWrap(True)
         actions.addWidget(self.hint, 1)
@@ -149,7 +175,8 @@ class ClarificationCard(QFrame):
         actions.addWidget(self.submit_button)
         layout.addLayout(actions)
         self.options.buttonToggled.connect(self.update_submit)
-        self.details.textChanged.connect(self.update_submit)
+        # 自由说明写在下面的输入框里，所以它一有字就让"提交"可用。
+        window.input.textChanged.connect(self.update_submit)
         shortcut = QShortcut(QKeySequence('Ctrl+Return'), self)
         shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         shortcut.activated.connect(self.submit)
@@ -162,12 +189,30 @@ class ClarificationCard(QFrame):
         self.options.addButton(button, index)
         return button
 
+    def sizeHint(self):
+        """按内容实际需要报高度。
+
+        `QFrame` 的默认 `sizeHint()` 在这张卡上比实际排版多出 4px（样式表边框被
+        算了两遍）。多出来的高度会变成外层 `compose_layout` 的余量，被**输入卡**
+        吃掉——卡片一出现，输入框就凭空高 4px。这里按内层布局的真实高度来报。
+        """
+        layout = self.layout()
+        if layout is None:
+            return super().sizeHint()
+        size, frame = layout.sizeHint(), 2 * self.frameWidth()
+        return QSize(size.width() + frame, size.height() + frame)
+
+    @property
+    def answer_field(self):
+        """自由说明的落点：始终是下方那个正式的输入框。"""
+        return self.owner.input
+
     def details_focus(self):
-        self.details.setFocus()
+        self.answer_field.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def update_submit(self, *_):
-        selected = self.options.checkedId()
-        self.submit_button.setEnabled(selected >= 0 or bool(self.details.toPlainText().strip()))
+        typed = bool(self.answer_field.toPlainText().strip())
+        self.submit_button.setEnabled(self.options.checkedId() >= 0 or typed)
 
     def keyPressEvent(self, event):
         index = event.key() - Qt.Key.Key_1
@@ -177,8 +222,26 @@ class ClarificationCard(QFrame):
             self.other.click()
         elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self.submit_button.isEnabled():
             self.submit()
+        elif self.forward_typing(event):
+            return
         else:
             super().keyPressEvent(event)
+
+    def forward_typing(self, event):
+        """卡片拿到焦点时，用户一开口打字就把这一下转给输入框。
+
+        否则卡片占着焦点、`QPlainTextEdit` 收不到按键，用户会以为输入框坏了。
+        """
+        text = event.text()
+        blocked = (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier
+                   | Qt.KeyboardModifier.MetaModifier)
+        if not text or not text.strip() or event.modifiers() & blocked:
+            return False
+        field = self.answer_field
+        field.setFocus(Qt.FocusReason.OtherFocusReason)
+        QApplication.sendEvent(field, QKeyEvent(event.type(), event.key(), event.modifiers(), text))
+        event.accept()
+        return True
 
     def dismiss(self):
         w = self.owner
@@ -204,7 +267,7 @@ class ClarificationCard(QFrame):
             self.hint.setText('当前会话状态已改变，请回到对应会话后再回答。')
             return
         selected = self.options.checkedId()
-        details = self.details.toPlainText().strip()
+        details = self.answer_field.toPlainText().strip()
         if selected < 0 and not details:
             return
         parts = [f'关于“{self.question.question}”：']
@@ -218,5 +281,7 @@ class ClarificationCard(QFrame):
             parts.append(f'补充说明：{details}')
         self._submitted = True
         self.submit_button.setEnabled(False)
+        # 这段文字已经变成答案，别让它在输入框里再被发一次。
+        self.answer_field.clear()
         close_question(w)
         w._submit('\n'.join(parts))

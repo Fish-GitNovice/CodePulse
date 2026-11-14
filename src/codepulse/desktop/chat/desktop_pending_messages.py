@@ -1,6 +1,13 @@
-"""Composer-owned pending messages, separate from accepted conversation history."""
+"""Composer-owned staged drafts that are not part of the conversation yet.
+
+Accepted supplements do not live here: a submitted message is a real row in the
+conversation from the moment it is accepted. This module only holds drafts that
+have not reached an agent turn (等待本轮结束的排队消息、被策略拦下的草稿) and the
+row widget that renders them above the composer.
+"""
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import time
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPainter
@@ -17,6 +24,9 @@ class PendingMessage:
     images: dict = field(default_factory=dict)
     kind: str = 'queued'
     steering_id: str = ''
+    created_at: float = field(default_factory=time)
+    # 已提交的补充在对话里那一行；由窗口建立、模型读到后交回历史。
+    row: object = field(default=None, repr=False, compare=False)
 
 
 class PendingMessageRow(QFrame):
@@ -66,9 +76,7 @@ class PendingMessageRow(QFrame):
         self._text = ' '.join(message.text.splitlines())
         if attachments:
             self._text += ('  ·  ' if self._text else '') + '、'.join(attachments)
-        pending = message.kind == 'pending'
-        self.guide_button.setText('已提交' if pending else '↪ 引导')
-        self.guide_button.setEnabled(not pending)
+        self.guide_button.setEnabled(True)
         self._elide()
         self.updateGeometry()
 

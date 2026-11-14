@@ -659,3 +659,39 @@ def test_preview_folder_action_opens_active_files_parent(window, monkeypatch):
     file_menu_action(workspace, '打开文件夹').click()
     assert len(opened) == 1
     assert Path(opened[0].toLocalFile()) == path.parent.resolve()
+
+
+def test_deliverable_card_waits_until_the_turn_ends(window):
+    """运行中交付的成品先记账，收尾才建卡。
+
+    卡片排在页脚正上方，是这条回复的落点。中途亮出来，画面就是
+    「正文结束 → 成品卡片 → 正在准备工具调用…」：成品像已经定稿，底下却还挂着
+    进行中的阶段行，用户没法判断任务到底跑完没有。
+    """
+    path = window.project / 'index.html'
+    path.write_text('<html></html>', encoding='utf-8')
+    row = window.transcript.start_message('assistant', '生成页面。')
+    window.transcript.set_busy(True)
+    row.stream.tool(output(path), immediate=True)
+    assert row.artifacts is None                      # 还没结束：连容器都不建
+    assert row._deferred_artifacts == [(path, '')]
+    window.transcript.set_busy(False)
+    assert row.artifacts.paths == [path]
+    assert row.column_layout.indexOf(row.artifacts) < row.column_layout.indexOf(row.footer_slot)
+
+
+def test_mid_turn_validation_updates_the_buffered_card(window):
+    """同一轮里的校验结果要落在待建条目上，不能因为还没建卡就丢掉标注。"""
+    path = window.project / 'report.md'
+    path.write_text('# Report', encoding='utf-8')
+    declaration = json.dumps({'path': str(path), 'verification': {'status': 'unverified'}})
+    report = json.dumps({'path': str(path), 'status': 'structure_valid', 'checks': ['text decoded']})
+    row = window.transcript.start_message('assistant', '交付并检查。')
+    row.set_generating(True)
+    row.stream.tool(output(path, content=declaration), immediate=True)
+    row.stream.tool(ToolEvent('v', 'validate_file', {'path': str(path)}, ToolPhase.END,
+                              Result(report)), immediate=True)
+    assert row.artifacts is None
+    assert row._deferred_artifacts == [(path, '文件检查通过')]
+    row.set_generating(False)
+    assert row.artifacts.cards[0].note == '文件检查通过'

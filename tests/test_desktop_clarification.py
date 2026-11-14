@@ -66,7 +66,9 @@ def test_real_tool_opens_three_options_and_free_text_after_cleanup(window, monke
     dialog = suspend(window, monkeypatch)
     assert dialog.isVisible() and not dialog.isWindow()
     assert dialog.parentWidget() is window.compose_group
-    assert window.composer.isHidden()
+    # 卡片不顶掉输入框：它就在输入框正上方，输入框保持可见可用。
+    assert window.composer.isVisible() and window.input.isVisible()
+    assert dialog.geometry().bottom() < window.composer.geometry().top()
     assert not window.busy
     assert len(dialog.option_buttons) == 3
     assert '自由说明' in dialog.other.text()
@@ -90,7 +92,7 @@ def test_selection_and_free_text_resume_same_conversation(window, monkeypatch, c
     else:
         dialog.other.click()
         assert not dialog.submit_button.isEnabled()
-    dialog.details.setPlainText(details)
+    window.input.setPlainText(details)
     assert dialog.submit_button.isEnabled()
     dialog.submit_button.click()
     assert window._clarification_card is None
@@ -113,7 +115,7 @@ def test_empty_or_later_answer_does_not_advance_the_model(window, monkeypatch):
     dialog = suspend(window, monkeypatch)
     length = len(window.conversation.history)
     dialog.other.click()
-    dialog.details.setPlainText('   ')
+    window.input.setPlainText('   ')
     dialog.submit()
     assert len(window.conversation.history) == length
     assert not window.busy
@@ -193,3 +195,50 @@ def test_background_team_report_does_not_answer_the_question(window, monkeypatch
     assert not window.busy
     assert window._pending_team_messages == ['队员检查已完成']
     assert window._clarification_card.isVisible()
+
+
+def test_card_is_a_compact_note_that_keeps_the_input_box_in_place(window, monkeypatch):
+    """卡片是输入框上方的一张便签：宽度封顶、居中，输入框照常在它下面且尺寸不变。"""
+    from codepulse.desktop.chat.desktop_clarification import QUESTION_CARD_WIDTH
+    from codepulse.desktop.theme.desktop_typography import ui_px
+
+    placeholder = window.input.placeholderText()
+    card = suspend(window, monkeypatch)
+    group = window.compose_group.geometry()
+    assert window.composer.isVisible() and window.input.isVisible()
+    assert card.width() <= ui_px(QUESTION_CARD_WIDTH)
+    # 便签不能长成第二块面板：高度也得收住（四个选项 + 页脚）。
+    assert card.height() < ui_px(QUESTION_CARD_WIDTH) * .55
+    assert card.geometry().bottom() + 1 + window.compose_layout.spacing() == \
+        window.composer.geometry().top()
+    assert abs(card.geometry().left() - (group.width() - card.geometry().right() - 1)) <= 1
+    assert window.composer.width() == group.width()
+    # 输入框不该被卡片挤矮：关掉卡片后高度一模一样。
+    during = window.composer.height()
+    card.dismiss()
+    QApplication.processEvents()
+    assert window.composer.height() == during
+    assert window.input.placeholderText() == placeholder
+
+
+def test_typing_on_the_card_hands_the_key_to_the_input_box(window, monkeypatch):
+    """卡片拿着焦点时用户一开口打字，这一下必须落到下面的输入框里。"""
+    card = suspend(window, monkeypatch)
+    card.setFocus()
+    QTest.keyClick(card, Qt.Key.Key_W)
+    assert window.input.toPlainText() == 'w'
+    assert card.submit_button.isEnabled()
+
+
+def test_free_text_answer_comes_from_the_input_box_and_is_cleared(window, monkeypatch):
+    card = suspend(window, monkeypatch)
+    card.option_buttons[0].click()
+    window.input.setPlainText('标准库就行')
+    assert card.submit_button.isEnabled()
+    card.submit()
+    assert card.answer_field is window.input
+    assert window.input.toPlainText() == ''
+    answer = window.conversation.history[-1].content
+    assert 'Web' in answer and '标准库就行' in answer
+    assert window._clarification_card is None
+    finish(window)

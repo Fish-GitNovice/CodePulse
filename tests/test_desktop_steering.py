@@ -13,10 +13,13 @@ from codepulse.desktop import desktop_events as events
 from test_desktop_glass import qapp, window
 
 
-def test_busy_send_queues_text_without_starting_a_second_turn(window, monkeypatch):
+def test_busy_send_appends_the_message_to_the_conversation(window, monkeypatch):
     accepted = []
     monkeypatch.setattr(window.session_runs, 'steer',
-                        lambda text: accepted.append(text) or SteerResult(True))
+                        lambda text: accepted.append(text) or SteerResult(True, steering_id='steer-one'))
+    window._set_chat_mode(True)
+    window._start_message('assistant')
+    streaming = window.transcript.current
     window.busy = True
     window.send_controls.setCurrentWidget(window.stop_button)
     window.input.setPlainText('保留原任务，把输出改成 CSV')
@@ -26,11 +29,42 @@ def test_busy_send_queues_text_without_starting_a_second_turn(window, monkeypatc
     assert window.input.toPlainText() == ''
     assert window.busy and window.conversation is original
     assert window.send_controls.currentWidget() is window.stop_button
-    # 乐观引导行已挂起，等待注入确认。
-    assert window._pending_guidance_rows and window._pending_guidance_rows[0][1] == 'pending'
-    assert window._pending_guidance_rows[0][0] not in window.transcript.messages
-    assert not window.conversation.history
+    # 提交即是对话里的一条消息：普通用户气泡，排在最后，不占输入框上方的暂存区。
+    row = window.transcript.messages[-1]
+    assert row.role == 'user' and row is not streaming
+    assert row.body.toPlainText() == '保留原任务，把输出改成 CSV'
+    assert row.pending_message is not None and row.pending_message.kind == 'pending'
+    # 正在写的助手行仍然是 current，补充不会把这一轮从中间劈开。
+    assert window.transcript.current is streaming
+    assert not window._pending_guidance_rows
+    assert window.pending_messages.isHidden()
     window._drop_pending_guidance()
+    window.busy = False
+
+
+def test_injected_supplement_keeps_its_row_instead_of_adding_a_second_one(window, monkeypatch):
+    monkeypatch.setattr(window.session_runs, 'steer',
+                        lambda text: SteerResult(True, steering_id='steer-one'))
+    window._set_chat_mode(True)
+    window._start_message('assistant')
+    window.busy = True
+    window.transcript.set_busy(True)
+    window._turn_started = time.monotonic()
+    window.input.setPlainText('补充要求')
+    window.send()
+    row = window.transcript.messages[-1]
+    window.conversation.add_user('补充要求', turn_status='steering_pending', steering_id='steer-one')
+    index = len(window.conversation.history) - 1
+    window.messages.put(events.ModelEvent(Event(user_message='补充要求', user_history_index=index,
+                                                steering_id='steer-one')))
+    QApplication.processEvents()
+    window._drain()
+    users = [message for message in window.transcript.messages if message.role == 'user']
+    assert users == [row]
+    assert row.pending_message is None and row.history_index == index
+    assert row.withdraw_button is None
+    assert window.transcript.messages[-1].role == 'assistant'
+    assert not window._pending_prompt_queue
     window.busy = False
 
 
@@ -115,13 +149,35 @@ def test_guide_submits_current_task_and_edit_withdraws_before_consumption(window
     window.input.setPlainText('修改当前要求')
     window.send()
     assert not inbox.pending
-    row = window._pending_guidance_rows[0][0]
-    row.guide_button.click()
+    staged = window._pending_guidance_rows[0][0]
+    staged.guide_button.click()
     assert inbox.pending and window.busy
     assert not window.conversation.history
-    window._pending_guidance_rows[0][0].edit_button.click()
+    # 提交之后它就是对话里的消息，编辑入口在消息自己的页脚上。
+    row = window.transcript.messages[-1]
+    assert row.pending_message is not None
+    assert not window._pending_guidance_rows
+    row.edit_button.click()
     assert not inbox.pending
     assert window.input.toPlainText() == '修改当前要求'
+    assert not window._pending_prompt_queue
+    assert row not in window.transcript.messages
+    window.busy = False
+
+
+def test_withdraw_action_removes_the_row_before_the_model_reads_it(window, monkeypatch):
+    from codepulse.agent.steering import SteeringInbox
+    inbox = SteeringInbox()
+    monkeypatch.setattr(window.session_runs, 'steer', inbox.submit)
+    monkeypatch.setattr(window.session_runs, 'unsteer', inbox.withdraw)
+    window.busy = True
+    window.input.setPlainText('这条不发现在这个')
+    window.send()
+    row = window.transcript.messages[-1]
+    assert row.withdraw_button is not None
+    row.withdraw_button.click()
+    assert not inbox.pending
+    assert row not in window.transcript.messages
     assert not window._pending_prompt_queue
     window.busy = False
 
@@ -134,11 +190,13 @@ def test_edit_cannot_withdraw_a_message_already_being_consumed(window, monkeypat
     window.busy = True
     window.input.setPlainText('已开始读取')
     window.send()
+    row = window.transcript.messages[-1]
     inbox.drain_entries()
     window.input.setPlainText('新草稿')
-    window._pending_guidance_rows[0][0].edit_button.click()
+    row.edit_button.click()
     assert window.input.toPlainText() == '新草稿'
     assert window._pending_prompt_queue[0].text == '已开始读取'
+    assert row in window.transcript.messages
     window.busy = False
 
 
@@ -200,6 +258,33 @@ def test_accepted_user_event_creates_a_user_row_and_new_response(window):
     assert window.transcript.messages[-2].body.toPlainText() == '补充要求'
     assert window.transcript.messages[-2].history_index == index
     assert window.transcript.current.role == 'assistant'
+    window.busy = False
+
+
+def test_two_unread_supplements_keep_submit_order_with_the_answer_between(window, monkeypatch):
+    identities = iter(['first', 'second'])
+    monkeypatch.setattr(window.session_runs, 'steer',
+                        lambda text: SteerResult(True, steering_id=next(identities)))
+    window._set_chat_mode(True)
+    window._start_message('assistant')
+    window.busy = True
+    window.transcript.set_busy(True)
+    window._turn_started = time.monotonic()
+    for text, identity in (('第一条补充', 'first'), ('第二条补充', 'second')):
+        window.input.setPlainText(text)
+        window.send()
+        window.conversation.add_user(text, turn_status='steering_pending', steering_id=identity)
+    first_index = next(i for i, message in enumerate(window.conversation.history)
+                       if message.steering_id == 'first')
+    window.messages.put(events.ModelEvent(Event(user_message='第一条补充',
+                                                user_history_index=first_index, steering_id='first')))
+    QApplication.processEvents()
+    window._drain()
+    assert [message.role for message in window.transcript.messages] == [
+        'assistant', 'user', 'assistant', 'user']
+    assert [message.body.toPlainText() for message in window.transcript.messages][1::2] == [
+        '第一条补充', '第二条补充']
+    assert window.transcript.current is window.transcript.messages[-2]
     window.busy = False
 
 
@@ -339,11 +424,14 @@ def test_persisted_unread_message_can_be_edited_after_failure(window):
     window._pending_prompt_queue.append(queued)
     window._last_error = 'connection closed'
     window._sync_pending_messages()
-    window._pending_guidance_rows[0][0].edit_button.click()
+    row = window.transcript.messages[-1]
+    assert row.body.toPlainText() == 'unread' and row.pending_message is queued
+    row.edit_button.click()
     assert window.input.toPlainText() == 'unread'
     assert window._attached_files == {'video.mp4': 'video reference'}
     assert not window._pending_prompt_queue
     assert all(message.steering_id != 'unread-one' for message in window.conversation.history)
+    assert row not in window.transcript.messages
 
 
 def test_cancelling_prompt_gate_returns_staged_payload_to_pending_area(window, monkeypatch):
@@ -364,7 +452,7 @@ def test_cancelling_prompt_gate_returns_staged_payload_to_pending_area(window, m
     assert not window.busy
 
 
-def test_reopened_unread_supplement_appears_in_composer_and_restores_attachments(window):
+def test_reopened_unread_supplement_appears_in_the_conversation_and_keeps_attachments(window):
     from codepulse.conversation import Conversation
     from codepulse.sessions import save_session
     conv = Conversation()
@@ -374,10 +462,12 @@ def test_reopened_unread_supplement_appears_in_composer_and_restores_attachments
                   turn_status='steering_pending', steering_id='saved-unread')
     save_session(window.project, 'saved-pending', conv, title='pending input')
     window._open_session_by_id('saved-pending')
-    assert 'unread supplement' not in window.transcript.toPlainText()
+    # 重开会话：未读补充仍在对话里（正文按普通用户消息重建），不在输入框上方另开一处。
+    assert 'unread supplement' in window.transcript.toPlainText()
     assert len(window._pending_prompt_queue) == 1
-    row = window._pending_guidance_rows[0][0]
-    assert row.message.text == 'unread supplement'
+    assert not window._pending_guidance_rows
+    row = window.transcript.messages[-1]
+    assert row.role == 'user' and row.pending_message is not None
     row.edit_button.click()
     assert window.input.toPlainText() == 'unread supplement'
     assert window._attached_files == {'clip.mp4': 'video reference'}
