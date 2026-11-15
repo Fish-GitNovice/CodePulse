@@ -184,7 +184,7 @@ polish 一遍。第三节的上提实验只快 3%，也是同一个原因——�
 单点关闭任何一项都在噪声内。要再上一个台阶得做行虚拟化（复用控件），那是架构
 改动，不是这条路。
 
-## 五、离屏页的整档重放：编辑重试 fork 从 7 s 降到 0.28 s
+## 五、离屏页的整档重放：编辑重试 fork 从 7 s 到"点击不阻塞"
 
 `SessionRuns._accept_background_prompt` 在编辑一条消息、所属会话又在后台跑时，
 会 fork 出一个新会话并重建它的离屏页。原实现：
@@ -219,9 +219,35 @@ for _ in view._iter_prepare_history(0, transcript=page.transcript,
 + `_restore_depth=1` 建完、`restore_batch()` 一次性结算。`scripts/bench_desktop.py`
 新增 `fork_replay_300_ms` / `fork_replay_rows` 两个指标把这条路径钉住。
 
-这 0.28 s 仍在 GUI 线程里同步跑完：它是"一次 300 条历史的重放"变成"一次首屏
-成本"，不是零成本。要彻底无感，得把它也做成 6 ms 分片（片与片之间让出事件循环），
-代价是 fork 之后页面要过几帧才算完整——在编辑重试这个场景里收益不大，故未做。
+### 从 0.28 s 再到 0.1 ms：构建本身也分片
+
+0.28 s 是"一次首屏"的成本，但它**一次性**占着 GUI 线程：点"编辑并重试"那一帧
+要等 265 ms 才返回。构建现在走 6 ms 分片（`begin_tail_page` + `_tail_timer`）：
+
+| 口径 | 点击那一帧的阻塞 | 总构建 |
+| --- | ---: | ---: |
+| 一次跑完 | 265 ms | 265 ms |
+| 6 ms 分片（现用） | **0.1 ms** | 265 ms（13 片，单片中位 19.6 ms） |
+
+每片之所以是 20 ms 而不是 6 ms：单片成本下限就是**一行**（实测 20 ms/行，
+空页 0.5 ms），预算到点时当前这一行必须建完。
+
+分片带来两个必须处理的约束，都是实测踩出来的：
+
+1. **分片期间不能往页里画东西**。`_iter_build_conversation` 每轮扩页都
+   `transcript.clear()` 重建，抢着追加的新 turn 行会被下一片抹掉。所以
+   `_accept_background_prompt` 把"画用户消息 + assistant 占位 + 启动 turn"
+   整段挂到 `begin_tail_page(on_ready=...)` 上。构建**异常中止也要回调**——
+   页面不完整不要紧（事件仍会进 `run.pending`），丢用户的提交才是事故。
+2. **首屏会把刚提交的记录吞进去**。分片期间 turn 已开始往
+   `conversation.history` 追加记录，`fill_viewport` 看到更长的历史就会把它们
+   建进首屏，随后 `on_ready` 又画一遍 → 重复。`_iter_prepare_history` 因此新增
+   `end_index`，把页面钉在提交那一刻的快照上。
+
+页面在可见之前必须补齐（`_settle_tail_restore`，由 `_activate_page(cached=...)`
+调用），否则读者会看着页面自下往上长。`scripts/bench_desktop.py` 的
+`fork_click_ms` 钉住"点击那一帧"，`fork_replay_300_ms` 钉住总构建——
+两个都要看，只测总数会漏掉"总量没变但阻塞位置变了"。
 
 ## 六、翻页进度态：只在真的慢的时候出现
 
