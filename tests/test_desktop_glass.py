@@ -407,7 +407,12 @@ def test_spaces_section_collapses_and_reveals_add_on_hover(window):
     assert window.project_tree_scroll.isVisible()
     assert window.projects_heading.isChecked()
     window.projects_heading.setChecked(False)
-    QTest.qWait(HeightDisclosure.DURATION + 40)
+    # 折叠的 `hide()` 落在动画的 `finished` 回调里，固定等 `DURATION + 40` 会卡在
+    # 边界上：机器一慢就晚一帧，实测 5 次里红 1 次。与上面「最近」那条一样改成
+    # 有界等待——判的还是"折叠后不可见"，只是不再赌帧时序。
+    deadline = time.monotonic() + 1
+    while window.project_tree_scroll.isVisible() and time.monotonic() < deadline:
+        QTest.qWait(20)
     assert not window.project_tree_scroll.isVisible()
     assert window.projects_heading.isChecked() is False
     assert window._settings.value("navigation/spacesExpanded", True, type=bool) is False
