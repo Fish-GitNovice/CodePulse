@@ -3,10 +3,18 @@
   "dimension": "reasoning",
   "passed": true,
   "reason": "去重、时区、退款、汇率四处口径都对，合计 7510.00",
-  "input_tokens": 0,
-  "output_tokens": 0,
-  "cache_read": 0,
-  "steps": 0,
-  "tools": [],
-  "raw_tools": []
+  "input_tokens": 162824,
+  "output_tokens": 2006,
+  "cache_read": 135168,
+  "steps": 6,
+  "tools": [
+    "run",
+    "read",
+    "write"
+  ],
+  "raw_tools": [
+    "Bash",
+    "Read",
+    "Write"
+  ]
 }

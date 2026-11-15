@@ -1,12 +1,20 @@
 {
   "task": "intel-bayes-weighted",
   "dimension": "reasoning",
-  "passed": false,
-  "reason": "后验概率不是 0.9033",
-  "input_tokens": 0,
-  "output_tokens": 0,
-  "cache_read": 0,
-  "steps": 0,
-  "tools": [],
-  "raw_tools": []
+  "passed": true,
+  "reason": "加权灵敏度 0.856，两次阳性后验 0.9033",
+  "input_tokens": 105133,
+  "output_tokens": 749,
+  "cache_read": 103936,
+  "steps": 4,
+  "tools": [
+    "read",
+    "run",
+    "write"
+  ],
+  "raw_tools": [
+    "Read",
+    "Bash",
+    "Write"
+  ]
 }

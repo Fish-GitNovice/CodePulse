@@ -3,10 +3,18 @@
   "dimension": "reasoning",
   "passed": true,
   "reason": "唯一解 王/李/赵/陈/孙，去掉赵约束后 5 解",
-  "input_tokens": 0,
-  "output_tokens": 0,
-  "cache_read": 0,
-  "steps": 0,
-  "tools": [],
-  "raw_tools": []
+  "input_tokens": 159192,
+  "output_tokens": 1427,
+  "cache_read": 132096,
+  "steps": 6,
+  "tools": [
+    "run",
+    "read",
+    "write"
+  ],
+  "raw_tools": [
+    "Bash",
+    "Read",
+    "Write"
+  ]
 }
