@@ -1702,6 +1702,11 @@ class ActivityPanel(QWidget):
         # 不再各自报秒数。关掉后**展开过程区的入口必须留着**，否则工具记录点不开。
         self.show_elapsed = True
         self._records = {}
+        # 「已查看 N 张图像」折叠条（逆向 WorkBuddy toolImagePreview 的本端口）。
+        # 一个回合（ActivityPanel）最多一条；按 tool_id 去重，流式重放同一
+        # 工具事件不会重复计数。
+        self._image_strip = None
+        self._image_strip_tools = set()
         self._deferred_stream = None
         self._thought_rows = {}
         self._active_thought = None
@@ -2249,10 +2254,37 @@ class ActivityPanel(QWidget):
             if previous._recovered_failure != hidden:
                 previous._recovered_failure = hidden
                 previous._render_title()
+        self._observe_image_views(event, record)
         if self.running:
             self.process_content.show()
             self.show()
         self._refresh_summary(not self.process_content.isHidden())
+        self.changed.emit()
+
+    def _observe_image_views(self, event, record):
+        """图片查看类工具完成 → 并入「已查看 N 张图像」折叠条。
+
+        采集时机对齐 WorkBuddy：END 事件（工具结果）一到达就进折叠条，
+        流式中即时可见，不等回合结束。折叠条插在首个看图工具行的正后方，
+        后续看图调用只往同一条里累加来源。
+        """
+        from codepulse.desktop.chat.desktop_image_strip import view_tool_sources
+        if event.tool_id in self._image_strip_tools:
+            return
+        sources = view_tool_sources(event)
+        if not sources:
+            return
+        self._image_strip_tools.add(event.tool_id)
+        strip = self._image_strip
+        if strip is None:
+            from codepulse.desktop.chat.desktop_image_strip import ImagePreviewStrip
+            strip = ImagePreviewStrip(self)
+            self._image_strip = strip
+            strip.changed.connect(self.changed)
+            index = self.tools.indexOf(record)
+            self.tools.insertWidget(index + 1 if index >= 0 else self.tools.count(), strip)
+        for source in sources:
+            strip.add_source(source)
         self.changed.emit()
 
     def waiting(self, name):
@@ -2305,6 +2337,10 @@ class ActivityPanel(QWidget):
         for record in self._records.values():
             if not record.user_toggled:
                 record.toggle.setChecked(False)
+        if self._image_strip is not None:
+            # 对应 WorkBuddy 的 isFinished 翻转：回合结束自动收起缩略图，
+            # 只留「已查看 N 张图像」标题行；用户手动展开过则尊重用户。
+            self._image_strip.set_streaming(False)
         self.changed.emit()
 
     def edited_files(self):
