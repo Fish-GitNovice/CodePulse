@@ -1,13 +1,15 @@
 """Bounded, per-window ownership of inactive conversation pages."""
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from pathlib import Path
 
 from codepulse import sessions
+from codepulse.session.projects import resolved_path
 
 
 def session_key(project, session_id):
-    return Path(project).resolve(), session_id
+    # 侧栏刷新会对每一行调一次；`Path.resolve()` 在 Windows 上是系统调用，
+    # 走项目注册表那份缓存（见 `codepulse.session.projects.resolved_path`）。
+    return resolved_path(project), session_id
 
 
 def archive_version(project, session_id):

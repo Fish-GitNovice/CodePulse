@@ -231,7 +231,13 @@ class Conversation:
         """用压缩后的历史替换当前历史，并清空旧 usage 锚点。"""
         self._notify(self.on_replace, messages)
         self.history = deepcopy(messages)
-        self._units = self._units_count = self._units_list = 0
+        # 换上一份新历史时增量计数必然失效，于是**下一次**读用量会重扫一遍全历史。
+        # 而这"下一次"通常就是压缩刚结束时上下文环在 GUI 线程上刷新那一次——压缩
+        # 恰好只在上下文快满时发生，正是最不该额外卡一下的时刻。就地称一遍：
+        # 调用方（压缩、删掉最后一轮）本来就不是绘制路径，代价也从那条路径上消失了。
+        self._units = sum(_message_units(m) for m in self.history)
+        self._units_list = id(self.history)
+        self._units_count = len(self.history)
         self._anchor_input_tokens = None
         self._anchor_units = 0
         self._anchor_overhead_tokens = 0

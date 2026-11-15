@@ -11,6 +11,34 @@ from ..conversation import Conversation
 from ..model_scope import catalogue_path, same_path
 
 
+# 项目路径的解析结果缓存。侧栏每刷一次会为**每一行**问一次项目名与置顶键，
+# 而 `Path.resolve()` 在 Windows 上是一次 `GetFinalPathNameByHandle` 系统调用
+# （实测 0.1~0.3 ms）。一份 80 条会话的列表因此要对同一批项目路径解析 160 次：
+# 在积累了很多工作区的档案上实测单次刷新 52 ms，其中 35 ms 全花在这条系统调用上；
+# 而刷新在每轮回复结束时都会跑一次（`AssistantMessage` → `_refresh_sessions`）。
+# 只有两三个工作区时这条成本是常数级，但那不该靠"用户没多开工作区"来保证。
+# 项目身份在一次运行期里不会变（换符号链接目标属于重建注册表的事），按绝对
+# 路径字符串缓存是安全的；相对路径不缓存（会跟着 cwd 变）。
+_RESOLVED_LIMIT = 512
+_resolved_cache: dict[str, Path] = {}
+
+
+def resolved_path(project) -> Path:
+    """Memoised ``Path(project).resolve()``; see the cache note above."""
+    path = project if isinstance(project, Path) else Path(project)
+    if not path.is_absolute():
+        return path.resolve()
+    key = str(path)
+    cached = _resolved_cache.get(key)
+    if cached is not None:
+        return cached
+    resolved = path.resolve()
+    if len(_resolved_cache) >= _RESOLVED_LIMIT:
+        _resolved_cache.clear()
+    _resolved_cache[key] = resolved
+    return resolved
+
+
 @dataclass
 class ProjectView:
     conversation: Conversation
@@ -47,7 +75,7 @@ class ProjectRegistry:
             self.add(initial)
 
     def add(self, project):
-        project = Path(project).resolve()
+        project = resolved_path(project)
         if self.is_removed(project):
             self.removed = {item for item in self.removed if item.casefold() != str(project).casefold()}
             self.settings.setValue("projects/removed", sorted(self.removed))
@@ -55,11 +83,11 @@ class ProjectRegistry:
             self.paths.append(project)
 
     def is_removed(self, project):
-        name = str(Path(project).resolve()).casefold()
+        name = str(resolved_path(project)).casefold()
         return any(item.casefold() == name for item in self.removed)
 
     def remove(self, project):
-        project = Path(project).resolve()
+        project = resolved_path(project)
         self.paths[:] = [path for path in self.paths if path != project]
         self.removed.add(str(project))
         self.settings.setValue("projects/removed", sorted(self.removed))
@@ -67,10 +95,10 @@ class ProjectRegistry:
 
     @staticmethod
     def metadata_key(project):
-        return "projects/metadata/" + ProjectRegistry.session_key(Path(project).resolve()).rsplit("/", 1)[1]
+        return "projects/metadata/" + ProjectRegistry.session_key(resolved_path(project)).rsplit("/", 1)[1]
 
     def display_name(self, project):
-        project = Path(project).resolve()
+        project = resolved_path(project)
         if project == self.general_project:
             return "默认工作区"
         return str(self.settings.value(self.metadata_key(project) + "/name", "")) or project.name or str(project)
