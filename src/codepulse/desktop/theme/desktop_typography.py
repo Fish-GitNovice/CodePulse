@@ -31,6 +31,10 @@ TEXT_STRATEGY = (QFont.StyleStrategy.PreferOutline | QFont.StyleStrategy.PreferA
 CHAT_LETTER_SPACING = 100.
 CHAT_LINE_HEIGHT_RATIO = 1.65
 CHAT_PARAGRAPH_GAP = 10
+# 侧栏会话行的标题字号。会话悬浮卡（`HoverCard`）的标题也是**同一段文字**，
+# 两处必须同一个字号——差 1px 加一个字重，鼠标一移到行上就能看出两个系统。
+# 行高的计算（COMPACT_ROW_HEIGHT）也是按这个字号定的，改它要一起量。
+SIDEBAR_TITLE_SIZE = 13
 _ui_font_size = BODY_SIZE
 _font_bases = {}
 

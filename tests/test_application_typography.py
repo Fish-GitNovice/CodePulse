@@ -138,7 +138,7 @@ def test_conversation_hover_card_follows_size_after_reopening_and_theme_changes(
             window.apply_theme(mode)
             card.show_for(title, "1 天前", "默认工作区", QRect(30, 120, 180, 30), preview)
             qapp.processEvents()
-            for label, base in ((card.title, 14), (card.preview, 13),
+            for label, base in ((card.title, typography.SIDEBAR_TITLE_SIZE), (card.preview, 13),
                                 (card.project, 13), (card.time, 12)):
                 assert label.font().pixelSize() == typography.ui_px(base)
                 assert label.height() >= label.fontMetrics().height()
@@ -152,9 +152,29 @@ def test_new_hover_card_uses_the_current_scale(window, qapp):
     card = HoverCard(window)
     card.show_for("新建的悬停卡", "刚刚", "默认工作区", QRect(30, 120, 180, 30), "摘要内容")
     qapp.processEvents()
-    assert card.title.font().pixelSize() == 20
+    assert card.title.font().pixelSize() == typography.ui_px(typography.SIDEBAR_TITLE_SIZE)
     assert card.title.font().weight() == 700
     assert card.preview.font().pixelSize() == typography.ui_px(13)
+    card.hide()
+
+
+def test_hover_card_title_matches_the_row_title_it_describes(window, qapp):
+    """卡片标题和它描述的那一行必须是同一号字。
+
+    同一段文字在行里是 13px、鼠标移上去变成 14px 加粗，用户看到的就是"两个
+    不一样的系统"（2026-11-14 反馈截图）。字号统一走 `SIDEBAR_TITLE_SIZE`，
+    层次只靠字重区分。
+    """
+    from codepulse.desktop.theme.desktop_popup import HoverCard
+
+    delegate = ConversationDelegate(window)
+    delegate._prepare_fonts(True)          # 紧凑档 = 上屏的会话行
+    card = HoverCard(window)
+    card.show_for("帮我生成一个段5秒的视频，要求：一只橘黄色的猫趴在窗台上",
+                  "20 天前", "默认工作区", QRect(30, 120, 180, 30), "视频已生成完成。")
+    qapp.processEvents()
+    assert card.title.font().pixelSize() == delegate._title_strong_font.pixelSize()
+    assert card.title.font().pixelSize() == delegate._title_font.pixelSize()
     card.hide()
 
 

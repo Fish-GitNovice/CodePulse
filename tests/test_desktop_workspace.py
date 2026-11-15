@@ -8,7 +8,7 @@ import pytest
 from PySide6.QtCore import QEvent, QPersistentModelIndex, QPoint, QPointF, QRect, QSize, Qt, QThreadPool
 from PySide6.QtGui import QColor, QEnterEvent, QHoverEvent, QImage, QPainter
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionSlider
+from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionSlider, QWidget
 
 from codepulse.desktop import desktop_glass
 from codepulse.desktop.theme import desktop_theme as theme
@@ -534,6 +534,71 @@ def test_html_preview_falls_back_to_file_when_the_server_cannot_start(monkeypatc
     monkeypatch.setattr(static_preview.previews, "start", boom)
     url = HtmlPreview.page_url(Path("C:/tmp/notes.html"))
     assert url.isLocalFile()
+
+
+def _sample(widget, x, y):
+    """离屏渲染一枚控件并取逻辑坐标 (x, y) 的像素颜色。"""
+    pixmap = widget.grab()
+    image = pixmap.toImage()
+    ratio = pixmap.devicePixelRatio() or 1.0
+    return image.pixelColor(round(x * ratio), round(y * ratio))
+
+
+def test_html_preview_covers_the_chromium_lag_strip_with_canvas(window):
+    """拖拽变宽面板时 Chromium 的合成帧跟不上，未渲染到的那条区域是透明的。
+
+    这条透明条一路漏到 FileWorkspace 的壁纸玻璃上：亮色海天动态壁纸从页面
+    右侧被"拉"出来一竖条（2026-11-14 录屏）。视图活着时 HtmlPreview 必须在
+    自己的整个矩形上先铺实心 canvas——正常渲染时被视口完全盖住，只有滞后条
+    显出来。视图不在（错误提示页）时不能铺：那一页要保持壁纸玻璃。
+    """
+    from codepulse.desktop.workspace.desktop_workspace_browser import HtmlPreview
+    workspace = window.file_workspace
+    preview = workspace._html_page()
+    try:
+        workspace.set_open(True)
+        workspace.pages.setCurrentWidget(preview)
+        QApplication.processEvents()
+        assert preview.isVisible()
+        preview.resize(240, 160)
+        # 视图不在：不铺 canvas，露出的是壁纸玻璃。
+        assert preview.view is None
+        bare = _sample(preview, 120, 80)
+        assert bare.alpha() == 0 or bare != QColor(theme.token('canvas'))
+        # 视图活着（测试里用普通控件替身模拟 Chromium 视口）：整块铺 canvas。
+        stub = QWidget(preview)
+        stub.setGeometry(preview.rect())
+        preview.view = stub
+        stub.show()
+        QApplication.processEvents()
+        assert stub.isVisible()
+        covered = _sample(preview, 120, 80)
+        assert covered == QColor(theme.token('canvas'))
+    finally:
+        # shutdown() 会对 view 调 stop()；替身不是真视口，摘掉再走收尾。
+        preview.view = None
+
+
+def test_workspace_browser_covers_the_chromium_lag_strip_in_its_pages_area(window):
+    """「浏览器」标签的滞后条同样要被 canvas 盖住，但只盖 pages 区域——
+    地址栏那条仍保持壁纸玻璃。"""
+    from codepulse.desktop.workspace.desktop_workspace_browser import WorkspaceBrowser
+    workspace = window.file_workspace
+    browser = WorkspaceBrowser(workspace)
+    browser.resize(260, 200)
+    stub = QWidget(browser.pages)
+    browser.view = stub
+    browser.pages.addWidget(stub)
+    browser.pages.setCurrentWidget(stub)
+    browser.show()
+    QApplication.processEvents()
+    assert stub.isVisible()
+    pages_top = browser.pages.mapTo(browser, QPoint()).y()
+    covered = _sample(browser, 130, pages_top + 60)
+    assert covered == QColor(theme.token('canvas'))
+    bar_pixel = _sample(browser, 130, pages_top // 2)
+    assert bar_pixel != QColor(theme.token('canvas'))
+    browser.deleteLater()
 
 
 def test_file_tree_opens_real_file(window):

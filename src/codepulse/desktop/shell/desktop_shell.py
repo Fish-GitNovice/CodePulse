@@ -121,6 +121,12 @@ class WindowCommandBar(QFrame):
             action.setEnabled(allowed)
 
     def remember_editor(self, previous, current):
+        # 连接挂在 QApplication.focusChanged 上，它比窗口活得久：窗口销毁后
+        # 只要还有一次焦点变化，这里就会被调用，而 self.w 的 C++ 对象已经没了，
+        # `isAncestorOf` 会抛 RuntimeError 并把进程带崩在退出阶段。
+        # 先确认窗口还活着，再碰任何 Qt 对象。
+        if not isValid(self.w):
+            return
         # A native menu temporarily removes focus from the editor. Retain its
         # target rather than sending Cut/Undo to the menu or an unrelated pane.
         for candidate in (previous, current):

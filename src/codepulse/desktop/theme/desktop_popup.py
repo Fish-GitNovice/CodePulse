@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QVBoxLayout, QW
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.font_catalog import UI_FONT_STACK_CSS
 from codepulse.desktop.theme.desktop_tooltip import anchored_position
-from codepulse.desktop.theme.desktop_typography import BODY_SIZE, LIGHT_MUTED, apply_font_weight, control_font, ui_px, ui_scale, remember_font
+from codepulse.desktop.theme.desktop_typography import BODY_SIZE, LIGHT_MUTED, SIDEBAR_TITLE_SIZE, apply_font_weight, control_font, ui_px, ui_scale, remember_font
 
 
 POPUP_MARGIN = 8
@@ -589,10 +589,12 @@ class HoverCard(QWidget):
         self.title.setWordWrap(True)
         self.title.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.title.setTextFormat(Qt.TextFormat.PlainText)
-        self.title.setFont(_bold(14))
+        # 和它所描述的那一行同字号（`SIDEBAR_TITLE_SIZE`）：行里的标题和卡片上的
+        # 标题是同一段文字，差一档字号鼠标一移上去就露馅。层次靠字重区分。
+        self.title.setFont(_bold(SIDEBAR_TITLE_SIZE))
         # Local size declarations survive the window's QWidget font rule.
         # setFont() alone is overridden when Qt repolishes a cached card.
-        theme.style_widget(self.title, "color:@ink; font-size:14px; font-weight:700;")
+        theme.style_widget(self.title, f"color:@ink; font-size:{SIDEBAR_TITLE_SIZE}px; font-weight:700;")
         layout.addWidget(self.title)
         self.meta = QWidget()
         meta = QHBoxLayout(self.meta)

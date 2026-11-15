@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 
 from PySide6.QtCore import QEvent, Qt, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut, QPainter
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
     QProgressBar, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
@@ -226,6 +226,17 @@ class HtmlPreview(QWidget):
         也不该被主题切换的旧帧遮罩盖住——只要视图可见就算活跃画面。"""
         return self.view is not None and self.view.isVisible()
 
+    def paintEvent(self, event):
+        # 拖拽改宽面板时 Chromium 的合成帧跟不上：视口里还没渲染到的那条区域
+        # 是**透明**的，会一路漏到 FileWorkspace 的壁纸玻璃上——亮色的海天壁纸
+        # 从页面右侧被"拉"出来一竖条（2026-11-14 录屏）。视图活着时先在自己
+        # 的整个矩形上铺一层实心 canvas：正常渲染时它被视口完全盖住、一个
+        # 像素都看不见，只有滞后条显出来，颜色与页面底色一致。
+        if self.view is not None and self.view.isVisible():
+            with QPainter(self) as painter:
+                painter.fillRect(event.rect(), theme.token_color('canvas'))
+        super().paintEvent(event)
+
     def theme_live_rect(self):
         """只把 Chromium 视口挖出来：上面的「预览」提示和留白属于 chrome，
         必须继续被旧帧盖着，否则切主题时它们会先一步变白。"""
@@ -335,6 +346,17 @@ class WorkspaceBrowser(QWidget):
         if watched is self.pages and event.type() == QEvent.Type.Resize:
             self.progress.setGeometry(0, 0, self.pages.width(), 2)
         return super().eventFilter(watched, event)
+
+    def paintEvent(self, event):
+        # 与 HtmlPreview.paintEvent 同一问题：「浏览器」标签上拖拽面板时
+        # Chromium 的滞后条是透明的，会露出壁纸。只在视口是当前页时铺实心
+        # canvas，且只铺 pages 区域——地址栏那一条仍保持壁纸玻璃。
+        if (self.view is not None and self.view.isVisible()
+                and self.pages.currentWidget() is self.view):
+            with QPainter(self) as painter:
+                painter.fillRect(event.rect() & self.pages.geometry(),
+                                 theme.token_color('canvas'))
+        super().paintEvent(event)
 
     def sync_theme(self):
         from codepulse.desktop.workspace.desktop_workspace import icon_pixmap

@@ -153,9 +153,10 @@ class ConversationDelegate(QStyledItemDelegate):
     def _prepare_fonts(self, compact):
         key = (compact, typography.ui_scale(), NAVIGATION_FONT_STACK)
         if key != self._font_key:
-            self._title_font = navigation_font(13 if compact else 14)
+            title_size = typography.SIDEBAR_TITLE_SIZE if compact else 14
+            self._title_font = navigation_font(title_size)
             # 当前这条用更重的字重：参考图里选中的标题明显比其余行粗。
-            self._title_strong_font = navigation_font(13 if compact else 14, 700)
+            self._title_strong_font = navigation_font(title_size, 700)
             self._detail_font = navigation_font(10 if compact else 12)
             self._title_metrics = QFontMetricsF(self._title_font)
             self._title_strong_metrics = QFontMetricsF(self._title_strong_font)
