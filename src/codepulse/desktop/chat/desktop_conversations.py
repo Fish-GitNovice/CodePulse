@@ -18,6 +18,7 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QSignalBlocker, Signal, Slot
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QHBoxLayout, QListWidgetItem, QVBoxLayout
+from shiboken6 import isValid
 
 from codepulse.desktop import desktop_events as events
 from codepulse.desktop.theme import desktop_theme as theme
@@ -138,6 +139,10 @@ class DesktopConversationView:
         self._earlier_timer = QTimer(self._session_load_bridge)
         self._earlier_timer.setSingleShot(True)
         self._earlier_timer.timeout.connect(self._advance_earlier_restore)
+        self._tail_restore = None
+        self._tail_timer = QTimer(self._session_load_bridge)
+        self._tail_timer.setSingleShot(True)
+        self._tail_timer.timeout.connect(self._advance_tail_restore)
 
     def close(self):
         self._closed = True
@@ -147,6 +152,7 @@ class DesktopConversationView:
         self._loader.close()
         self._cancel_staged_restore()
         self._cancel_earlier_restore()
+        self._cancel_tail_restore()
         self.session_cache.clear()
         self.session_states.clear()
 
@@ -407,6 +413,13 @@ class DesktopConversationView:
             retained = True
         previous.hide()
         if cached is not None:
+            # fork 页是分片建的：激活前先补完剩余部分，否则读者会看到页面
+            # 自上而下长出来（行一次比一次多，滚动位置也在变）。
+            settled = self._settle_tail_restore(page=cached.transcript)
+            if settled is not None:
+                # 扩页后的起点可能比构建时算的更小；不写回来的话
+                # `_history_start` 会偏大，"更早的消息"会漏掉中间一段。
+                cached.history_start = settled
             w.transcript = cached.transcript
         elif self._view_conversation is None and not previous.messages:
             w.transcript = previous
@@ -1530,6 +1543,158 @@ class DesktopConversationView:
     def _history_window_start(self, end, *, record_limit=HISTORY_PAGE_RECORDS):
         return history_window_start(self.window.conversation.history, end, record_limit=record_limit)
 
+    def _tail_window_start(self, conversation, *, record_limit=INITIAL_HISTORY_RECORDS, end_index=None):
+        """The newest window worth building, aligned to a turn boundary.
+
+        Same opening cost as a normal first visit: a record/character budget can
+        land inside a turn, so step back to the user row that owns the window —
+        otherwise the first visible row is a tool result whose turn header is
+        still "not loaded".
+        """
+        history = conversation.history
+        limit = len(history) if end_index is None else min(end_index, len(history))
+        return self._turn_start(history, history_window_start(
+            history, limit, record_limit=record_limit))
+
+    def begin_tail_page(self, transcript, conversation, *, record_limit=INITIAL_HISTORY_RECORDS,
+                        end_index=None, on_ready=None):
+        """Start building the newest window of `conversation` in short GUI slices.
+
+        Opening a session already does this (`INITIAL_VIEWPORT_RECORDS` + slices),
+        but the edit-retry fork used to replay the **entire** history into its
+        page synchronously: 300 messages ≈ 7 s of the GUI thread, inside a call
+        the user never sees progress for. A detached page has no reader looking
+        at the top, so the tail window plus `earlier_count` is enough — the
+        older prefix stays loadable once the page is activated.
+
+        The window is then grown until it fills the viewport, exactly like a cold
+        open (`_iter_prepare_history(fill_viewport=True)`). A page shorter than
+        its viewport would otherwise render with a blank tail: paging is driven
+        by visibility, and a hidden page never asks for more.
+
+        Building costs ~20 ms per row and next to nothing else (an empty page
+        measures 0.5 ms), so one 12-row page is ~230 ms of blocked GUI thread if
+        done at once. Slices keep that under a frame or two each. Returns the
+        history index the page starts at; `_settle_tail_restore()` finishes it
+        early when the page is about to become visible.
+        """
+        # 上一个还没建完的 fork 页先补完：它属于另一个 run，不能留半成品。
+        self._settle_tail_restore()
+        start = self._tail_window_start(conversation, record_limit=record_limit, end_index=end_index)
+        updates_enabled = transcript.updatesEnabled()
+        # 尺寸必须先按最终聊天栏量一遍（与 `_start_staged_restore` 同一步）：
+        # `fill_viewport` 是拿 `viewport().height()` 判断"够不够高"的，页面还没
+        # 定尺寸时量到的是一条窄条，第一页就够高，激活后底部会留白。
+        self._size_initial_page(transcript)
+        previous_depth = transcript._restore_depth
+        transcript.setUpdatesEnabled(False)
+        transcript._restore_depth = 1
+        self._tail_restore = {
+            'page': transcript, 'conversation': conversation, 'start': start,
+            'updates': updates_enabled, 'depth': previous_depth,
+            'on_ready': on_ready,
+            'iterator': self._iter_prepare_history(start, transcript=transcript,
+                                                   conversation=conversation, fill_viewport=True,
+                                                   end_index=end_index),
+        }
+        self._tail_timer.start(0)
+        return start
+
+    def _advance_tail_restore(self):
+        job = self._tail_restore
+        if job is None or self._closed:
+            return
+        deadline = time.perf_counter() + .006
+        try:
+            while time.perf_counter() < deadline:
+                next(job["iterator"])
+        except StopIteration as finished:
+            job["start"] = finished.value
+            self._tail_restore = None
+            self._finish_tail_restore(job)
+            return
+        except Exception:  # noqa: BLE001 - 页面可能已被丢弃，别再抛进事件循环
+            self._tail_restore = None
+            self._abort_tail_restore(job)
+            return
+        self._tail_timer.start(0)
+
+    def _finish_tail_restore(self, job):
+        page = job["page"]
+        page._restore_depth = job["depth"]
+        with page.restore_batch():
+            pass
+        if job["updates"]:
+            page.setUpdatesEnabled(True)
+        page.set_earlier_count(job["start"])
+        # 扩页会让起点比初始值更小（一直往前补到铺满视口）；`history_start`
+        # 必须跟着走，否则激活后"更早的消息"会漏掉中间那一段。
+        ready = job.get("on_ready")
+        if ready is not None:
+            ready(job["start"])
+
+    def _abort_tail_restore(self, job, *, notify=True):
+        try:
+            job["iterator"].close()
+        except Exception:  # noqa: BLE001 - 生成器已结束或页面已销毁
+            pass
+        page = job["page"]
+        try:
+            page._restore_depth = job["depth"]
+            if job["updates"]:
+                page.setUpdatesEnabled(True)
+        except RuntimeError:
+            pass
+        # 构建出错不等于调用方不要这一页了：fork 的 turn 还得跑，只是这一页
+        # 可能不完整（事件仍会进 `run.pending`，恢复会话时重放）。
+        ready = job.get("on_ready") if notify else None
+        if ready is not None:
+            ready(job["start"])
+
+    def _cancel_tail_restore(self):
+        job, self._tail_restore = self._tail_restore, None
+        self._tail_timer.stop()
+        if job is not None:
+            self._abort_tail_restore(job, notify=False)
+
+    def _settle_tail_restore(self, page=None):
+        """Build any unfinished fork page to completion right now.
+
+        `page` restricts the work to that transcript, so settling one page does
+        not pay for another. Returns the page's start index, or None when there
+        was nothing to settle (already finished, cancelled, or a different page).
+
+        Call this before a sliced page becomes visible: while sliced it only
+        holds part of the window, and showing it would make the page grow from
+        the top in front of the reader.
+        """
+        job = self._tail_restore
+        if job is None or (page is not None and job["page"] is not page):
+            return None
+        self._tail_timer.stop()
+        self._tail_restore = None
+        if not isValid(job["page"]):
+            self._abort_tail_restore(job)
+            return None
+        try:
+            try:
+                while True:
+                    next(job["iterator"])
+            except StopIteration as finished:
+                job["start"] = finished.value
+        except Exception:  # noqa: BLE001
+            self._abort_tail_restore(job)
+            return None
+        self._finish_tail_restore(job)
+        return job["start"]
+
+    def replay_tail_page(self, transcript, conversation, *, record_limit=INITIAL_HISTORY_RECORDS,
+                         end_index=None):
+        """Build the tail window synchronously (tests and callers that need it now)."""
+        self.begin_tail_page(transcript, conversation, record_limit=record_limit, end_index=end_index)
+        start = self._settle_tail_restore(page=transcript)
+        return 0 if start is None else start
+
     def _load_earlier_messages(self):
         if self._history_conversation is not self.window.conversation or self._history_start <= 0:
             return
@@ -1561,7 +1726,20 @@ class DesktopConversationView:
             'iterator': self._iter_build_conversation(start, transcript=page,
                          conversation=w.conversation, end_index=end),
         }
+        # 一张页通常是两三百毫秒的事，弹提示反而吵；只给"真的慢"的那几次
+        # 一个进度态，让"往上翻没反应"有个解释。提示挂在浮动条上，不进布局，
+        # 也就不会改动行序与阅读锚点。
+        QTimer.singleShot(300, self._show_earlier_progress)
         self._earlier_timer.start(0)
+
+    def _show_earlier_progress(self):
+        # 视图已关闭时定时器仍可能到点：`self.window` 的 C++ 对象已被销毁，
+        # 取属性会抛 RuntimeError。这里只是提示，直接放弃。
+        if self._earlier_restore is None or getattr(self, '_closed', False):
+            return
+        toast = getattr(self.window, "status_toast", None)
+        if toast is not None:
+            toast.show_message("正在加载更早的消息…", timeout=1600)
 
     def _cancel_earlier_restore(self):
         self._earlier_timer.stop()
@@ -1682,18 +1860,25 @@ class DesktopConversationView:
             start -= 1
         return start
 
-    def _iter_prepare_history(self, start, *, transcript, conversation, fill_viewport):
+    def _iter_prepare_history(self, start, *, transcript, conversation, fill_viewport, end_index=None):
         """Prepare complete turns and enough visible rows before the first paint.
 
         A record/character budget alone can yield a single collapsed tool group.
         Extend that page while hidden until it fills the actual reading viewport
         or reaches the archive beginning. Older, offscreen history stays paged.
+
+        `end_index` pins the page to a snapshot of the archive. Slicing a page
+        that is being built for a running turn needs it: the turn appends its own
+        records while the slices run, and without the pin the first viewport
+        would swallow the prompt the caller is about to draw itself.
         """
         history = conversation.history
-        if fill_viewport and start < len(history):
+        limit = len(history) if end_index is None else min(end_index, len(history))
+        if fill_viewport and start < limit:
             start = self._turn_start(history, start)
         while True:
-            yield from self._iter_build_conversation(start, transcript=transcript, conversation=conversation)
+            yield from self._iter_build_conversation(start, transcript=transcript, conversation=conversation,
+                                                     end_index=limit)
             if not fill_viewport or start == 0:
                 return start
             self._size_initial_page(transcript)

@@ -2535,9 +2535,20 @@ class ChatMessage(CodeCardMixin, QWidget):
     # 之后由 `apply_appearance` 覆盖。放在类属性上，构造完还没落外观的行也安全。
     stream_animation = True
 
-    def __init__(self, role, heading, parent=None, *, created_at=None, history_index=None, historical=False, literal=False):
+    def __init__(self, role, heading, parent=None, *, created_at=None, history_index=None, historical=False,
+                 literal=False, appearance=None):
         super().__init__(parent)
         self.role = role
+        # 行级 QSS 必须赶在子控件之前落下。`apply_appearance` 里的那一笔写在构造
+        # 之后，等于让 9 个已经各自带样式表的子控件再整树重解析一次——实测
+        # 3.9 ms/条，而在空行上写同一份 STYLE 只要 0.15 ms。差别不是样式表多大，
+        # 而是「已经有自己 QSS 的子控件要重新 polish」。
+        # 指纹记下来，随后的 `apply_appearance` 就不会再写第二遍（换主题时指纹
+        # 变化，仍会照常重写）。
+        if appearance is not None:
+            from codepulse.glass.surface import STYLE
+            theme.style_widget(self, STYLE)
+            self._row_style_signature = message_appearance_signature(appearance)
         self._historical = historical
         self._generating = False
         # 执行中插话与外层「发起新一轮」的用户消息是同一种消息：同样的右对齐
@@ -2917,12 +2928,16 @@ class ChatMessage(CodeCardMixin, QWidget):
         if full:
             # 整套 QSS 挂在**行**上，而不是上提到内容区。
             # 试过把样式表提到 ChatTranscript.content 一层（消息行继承），
-            # 像素完全一致，但实测只快 3%：批量恢复时挂起排版控制器之后，
-            # 逐事件缩放那笔大开销已经没了，行级 QSS 的边际成本只剩
-            # 0.6ms/条，不值得为它去改主题刷新边界（refresh_widgets 会把
-            # 窗口模板重新注入子控件）。见 docs/desktop-perf-notes.md。
+            # 像素完全一致，但实测只快 3%——收益不会凭空出现，只是从"事后
+            # 重解析"挪到了"子控件创建时解析"。为它去改主题刷新边界
+            # （refresh_widgets 会把窗口模板重新注入子控件）不划算。
+            # 见 docs/desktop-perf-notes.md 第三、四节。
             from codepulse.glass.surface import STYLE
-            theme.style_widget(self, STYLE)
+            # 构造时就带着同一份外观的行已经写过一次（见 `__init__`），
+            # 这里只补布局与换色，别再让整棵子树重解析一遍样式。
+            if getattr(self, '_row_style_signature', None) != signature:
+                theme.style_widget(self, STYLE)
+                self._row_style_signature = signature
             self._apply_layout()
             # 已有富文本片段带显式前景色；必须逐段换色，样式表本身不会
             # 改写它们。否则深色档渲染的回复切回浅色后仍是浅墨。
@@ -4221,7 +4236,8 @@ class ChatTranscript(QScrollArea):
                     self.navigationChanged.emit()
 
     def start_message(self, role, text="", heading=None, **metadata):
-        message = ChatMessage(role, heading, self.content, **metadata)
+        message = ChatMessage(role, heading, self.content,
+                              appearance=self.appearance, **metadata)
         message.artifact_transcript = self
         root = getattr(self, 'artifact_root', None) if self._restore_depth > 0 else None
         owner = self

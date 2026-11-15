@@ -97,6 +97,9 @@ def main():
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='codepulse-live-')))
         stack.enter_context(redirect_stdout(open(os.devnull, 'w')))
         host = desktop_host(stack, root)
+        # 同 `bench_long_chat_repaint`：不关窗就让解释器退出，Qt 会在 C++ 析构
+        # 阶段以 0xC0000005 结束，把真实回归埋掉。
+        stack.callback(host.close)
         host.resize(args.width, args.height)
         host.show()
         build(host.transcript, args.count)

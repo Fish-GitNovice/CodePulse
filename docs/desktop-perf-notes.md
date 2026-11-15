@@ -147,6 +147,139 @@ Python 要导入多少东西**。
 边界自己也持有样式模板，就随主题重算它自己（而不是跳过）。现在的代码没有这样的
 边界，但改动成本为零，能防住将来。
 
+## 四、更正：那 0.6 ms 是错的，行级 QSS 的贵在于「下得太晚」
+
+第三节末尾写的"剩下的只是字符串解析，每条 0.6 ms"是错的。按"子控件是否已经各自
+带样式"分开量，同一份 6 KB 的 `glass.surface.STYLE`：
+
+| 落样式的对象 | 单次 |
+| --- | ---: |
+| 还没有子控件的空行 | **0.15 ms** |
+| 已经有 9 个纯 QWidget 子控件的行 | 0.32 ms |
+| 已经建好的 `ChatMessage` 行（9 个子控件各自带 QSS） | **3.9 ms** |
+
+差别不在样式表多大，而在**整树重解析**：`apply_appearance` 在构造之后才写行级
+STYLE，此时每个子控件都已经带了自己的样式表，父级这一写就要把它们全部重新
+polish 一遍。第三节的上提实验只快 3%，也是同一个原因——开销没消失，只是挪到了
+子控件创建时。
+
+正确做法是**把行级 STYLE 赶在子控件之前落下**：`ChatMessage.__init__` 接受
+`appearance`，`super().__init__()` 之后立刻写一次并记下外观指纹；随后的
+`apply_appearance` 靠指纹跳过第二次写入（换主题时指纹变化，照常重写）。
+
+实测（`scripts/bench_desktop.py`，同机交替跑当前版本与 `git worktree` 里的
+基线版本，各 3–6 次取中位数。单次前后对比会吃到机器漂移：同一天不同时段同一份
+基线代码能差 10%，所以这里只认交替测量的数）：
+
+| 指标 | 改前（基线代码） | 改后（当前代码） |
+| --- | ---: | ---: |
+| `restore_300_ms`（300 条整档恢复） | 5,306 ms（5,109–6,054） | **4,447 ms（4,147–4,864，−16%）** |
+| 单条消息 | 18.0 ms | **13.8 ms** |
+
+渲染等价性：同进程 A/B 逐像素比对 1280×820 全窗，唯一差异是文本光标闪烁相位的
+20 个像素。守卫本身由 `tests/test_chat_row_stylesheet_once.py` 两条用例锁住
+（每条消息只写一次；换主题必须重写且切回后字节一致）。
+
+剩下的 13.8 ms/条是分布式成本（9 个子控件的创建、各自的 QSS、事件过滤器链），
+单点关闭任何一项都在噪声内。要再上一个台阶得做行虚拟化（复用控件），那是架构
+改动，不是这条路。
+
+## 五、离屏页的整档重放：编辑重试 fork 从 7 s 降到 0.28 s
+
+`SessionRuns._accept_background_prompt` 在编辑一条消息、所属会话又在后台跑时，
+会 fork 出一个新会话并重建它的离屏页。原实现：
+
+```python
+page.transcript.clear()
+for _ in view._iter_prepare_history(0, transcript=page.transcript,
+                                    conversation=controller.conversation, fill_viewport=False):
+    pass
+```
+
+`start=0` + `fill_viewport=False` = 把整段历史同步重放。300 条全在 GUI 线程里，
+而这一页是离屏的，用户看不到任何进度——只是整个窗口不动了。
+
+现实现：`ConversationView.replay_tail_page()` 只建尾部窗口，再交给
+`fill_viewport` 铺满视口。下表的"整档"与"尾部"是**同一份 300 条历史**、同一台
+机器交替跑的：
+
+| 口径 | 300 条历史 | 建成行数 |
+| --- | ---: | ---: |
+| 整档重放（基线代码） | 7.21 s | 300 |
+| 整档重放（当前代码，同一旧路径） | 5.67 s | 300 |
+| 尾部窗口 48 记录 | 0.89 s | 48 |
+| 尾部窗口 12 记录 + 铺满视口（现用） | **0.28 s** | 12 |
+
+为什么可以只建尾部：`history_start` + `earlier_count` 与"打开会话"是同一套分页
+口径，`_activate_page` 拿 `cached.history_start` 就能继续往前翻；`fill_viewport`
+保证页面不短于视口——否则离屏页会因为不可见而永远等不到"翻页补白"。
+
+构建配方照抄 `_start_staged_restore`：`_size_initial_page`（先按最终聊天栏定尺寸，
+否则 `fill_viewport` 是在一条窄条上判断"够不够高"）+ `setUpdatesEnabled(False)`
++ `_restore_depth=1` 建完、`restore_batch()` 一次性结算。`scripts/bench_desktop.py`
+新增 `fork_replay_300_ms` / `fork_replay_rows` 两个指标把这条路径钉住。
+
+这 0.28 s 仍在 GUI 线程里同步跑完：它是"一次 300 条历史的重放"变成"一次首屏
+成本"，不是零成本。要彻底无感，得把它也做成 6 ms 分片（片与片之间让出事件循环），
+代价是 fork 之后页面要过几帧才算完整——在编辑重试这个场景里收益不大，故未做。
+
+## 六、翻页进度态：只在真的慢的时候出现
+
+`prepend_page` 55 ms/页的顿挫在"往上翻"时可见，前面几秒的分片构建却没有任何
+反馈。原报告建议给一个进度态，实现放在浮动条上而不是行布局里：
+
+- `_load_earlier_messages` 起一个 300 ms 的延迟定时器，到点仍在翻页才提示
+  "正在加载更早的消息…"，快速翻页不闪；
+- 提示是 `StatusToast`（绝对定位、不进 `rows`），因此不改行序、不影响阅读锚点，
+  也不需要为它改任何 `messages` 索引计算。
+
+## 七、上下文快满时：每轮那几毫秒花在哪
+
+"快满窗"是这台机器上最容易卡的时刻，原因不是某处写得慢，而是**压缩只在此时发生**，
+它会把历史整体换掉，从而让所有"按历史算"的缓存同时失效。2026-11-15 用
+`scripts/bench_context_full_turn.py` 在一份 165K tokens / 296 条记录的合成会话上把
+每一条都量了一遍（`QT_QPA_PLATFORM=offscreen`、`CODEPULSE_HOME` 指到临时目录）：
+
+| 路径 | 修前 | 修后 | 说明 |
+| --- | ---: | ---: | --- |
+| 压缩后第一帧读用量（上下文环 + 状态栏） | 全历史重扫 | **0.2 ms** | `replace_messages` 就地称好，见下 |
+| 侧栏刷新（150 工作区档案） | 52.3 ms | **12.3 ms** | 其中 35 ms 是 `Path.resolve()` 系统调用 |
+| 每轮记账（`remember_current_state` + 时间戳） | 0.4 ms | 0.4 ms | 本来就只按行算 |
+| 正文流式帧（近满窗、下方跟随） | 0.02 ms 中位 | 0.02 ms 中位 | 帧批处理早已把它压平 |
+| 工具回执落屏（30 KB × 8） | 20~45 ms/条 | 未改 | 见"没有做的事" |
+| 冷开首屏（尾部窗口 + 铺满视口） | ~0.4 s | 未改 | 已 6 ms 分片，见第五节 |
+
+两笔改动：
+
+1. **历史替换就地称好单位数**（`conversation.replace_messages`）。换历史会把
+   `_units` 增量缓存作废，于是下一次 `estimate_tokens()`（压缩刚结束时上下文环
+   在 GUI 线程上那一次）要重扫全历史。压缩本身跑在 worker 线程上、本来就要
+   deepcopy 一遍，顺手称一遍不额外引入停顿，却把这次扫描从绘制路径上摘掉了。
+2. **项目路径解析记忆化**（`session.projects.resolved_path`）。侧栏每刷一次要为
+   每一行问一次项目名与置顶键，每次都走 `Path.resolve()`（Windows 上是
+   `GetFinalPathNameByHandle`）。按绝对路径字符串记忆后，刷新成本不再随
+   「工作区数 × 会话数」增长。
+
+没有做的事，以及为什么：
+
+- **工具回执 20~45 ms/条**：成本在 Qt 对 30 KB 正文的排版与卡片控件构造上，不在
+  Python 侧；要砍必须改交互（比如回执默认只渲前 12 K 字 + "查看全文"），
+  属于产品决定，不顺手改。
+- **收尾那一行的构造 ~30 ms**（`ChatMessage.__init__` 建 8 个子控件 + 样式表）：
+  结构性的，和上下文长度无关，属于控件预算而非重复计算。
+- **冷开首屏 ~0.4 s**：已经是 6 ms 分片，界面不僵；再省要动"首屏建多少条"的口径。
+
+复现（改前后对照用同一脚本，`--strict` 超预算退非零）：
+
+```bash
+.venv/Scripts/python.exe scripts/bench_context_full_turn.py --output output/context-full.json
+.venv/Scripts/python.exe scripts/bench_context_full_turn.py --tokens 175000 --strict
+```
+
+回归钉在 `tests/test_context_full_performance.py`：历史替换后读用量不得再调
+`_message_units`；追加仍按增量累加；上下文环读表不扫历史；15 次项目名查询最多
+一次 `resolve()`。
+
 ## 遗留
 
 - **`window_build` 0.84–1.13 s** 还没拆。它和 `import_ui` 是两笔：导入完了之后构造

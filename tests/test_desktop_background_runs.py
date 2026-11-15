@@ -122,7 +122,9 @@ def test_cross_project_navigation_keeps_original_execution(window, agents, tmp_p
     assert window.session_controller is controller
     assert window.transcript is page
     assert "原项目完成" in page.toPlainText()
-    assert not window.busy
+    # `_drain()` 是按 8 ms 预算走的：缓冲事件多或机器慢时，`Finished` 可能要
+    # 再过一轮才落地，所以这里等 "busy 归零"，而不是切回来就断言。
+    pump(window, lambda: not window.busy)
 
 
 def test_existing_history_can_open_during_stream(window, agents):

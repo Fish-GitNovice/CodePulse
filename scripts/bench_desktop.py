@@ -127,6 +127,40 @@ def main() -> int:
     app.processEvents()
     result["restore_300_ms"] = _ms(t)
 
+    # ── 离屏页（编辑重试 fork）：只建尾部窗口，不整档重放 ────────────
+    from codepulse.agent import Message
+    from codepulse.conversation import Conversation
+    from codepulse.desktop.chat.desktop_conversations import INITIAL_VIEWPORT_RECORDS
+
+    fork_conversation = Conversation.from_messages([
+        Message(role="user" if index % 2 == 0 else "assistant",
+                content=f"第 {index} 条，用来压离屏页的整档回放。\n\n" + "正文。" * 30)
+        for index in range(300)])
+    fork_page = type(transcript)(window.stage)
+    fork_page.hide()
+    fork_page.setGeometry(transcript.geometry())
+    fork_page.apply_appearance(window._appearance_preferences)
+    t = time.perf_counter()
+    tail_start = window.conversation_view.replay_tail_page(
+        fork_page, fork_conversation, record_limit=INITIAL_VIEWPORT_RECORDS)
+    result["fork_replay_300_ms"] = _ms(t)
+    result["fork_replay_rows"] = len(fork_page.messages)
+    result["fork_replay_start"] = tail_start
+    fork_page.deleteLater()
+
+    # 点击「编辑并重试」那一帧的阻塞：构建是 6 ms 分片的，调用必须立刻返回，
+    # 剩下的行由 `_tail_timer` 推进（实测 265 → 0.1 ms）。
+    click_page = type(transcript)(window.stage)
+    click_page.hide()
+    click_page.setGeometry(transcript.geometry())
+    click_page.apply_appearance(window._appearance_preferences)
+    t = time.perf_counter()
+    window.conversation_view.begin_tail_page(
+        click_page, fork_conversation, record_limit=INITIAL_VIEWPORT_RECORDS)
+    result["fork_click_ms"] = _ms(t)
+    window.conversation_view._settle_tail_restore(page=click_page)
+    click_page.deleteLater()
+
     # ── 重排：改窗口高度会触发全体行重算 ─────────────────────────────
     sizes = []
     for h in (900, 700, 820):

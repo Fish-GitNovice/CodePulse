@@ -252,29 +252,43 @@ class DesktopRuns:
             if page is not None:
                 page.key = session_key(controller.project, controller.session_id)
                 page.conversation = controller.conversation
-                page.transcript.clear()
-                for _ in self.window.conversation_view._iter_prepare_history(
-                        0, transcript=page.transcript, conversation=controller.conversation, fill_viewport=False):
-                    pass
+                self._rebuild_fork_page(
+                    page, controller.conversation,
+                    on_ready=lambda: self._launch_accepted_turn(
+                        run, controller, page, gate, prompt, context))
         prompt_history.append(controller.project / ".codepulse", prompt)
         controller.submit_user(prompt, images=gate["images"], attachment_context=context, defer_checkpoint=True)
         if sum(m.role == "user" for m in controller.conversation.history) == 1:
             run.title = prompt
+        if page is not None and gate["edit"] is not None:
+            # 分片重建还没跑完：现在往页里画行会被下一片 `clear()` 抹掉，所以
+            # 绘制与 turn 启动都挂在 `_rebuild_fork_page(on_ready=...)` 上，
+            # 而 `end_index` 锁住了提交前的历史长度，新记录不会被首屏吞进去。
+            return
+        self._launch_accepted_turn(run, controller, page, gate, prompt, context)
+
+    def _launch_accepted_turn(self, run, controller, page, gate, prompt, context):
+        """Draw the accepted prompt and start its agent turn."""
         sent = controller.conversation.history[-1]
         # page 可能为空：Hook 门判定期间用户切走会话、_save_current_page 又因版本
         # 校验拒绝保存时，detach 拿不到页。这里退化为纯后台提交——事件仍会进
         # run.pending，恢复会话时照常重放；对 None.transcript 取属性才是真事故。
         if page is not None:
-            transcript = page.transcript
-            row = transcript.start_message("user", created_at=sent.created_at,
-                                           history_index=len(controller.conversation.history) - 1)
-            row.append(prompt)
-            row.set_images(sent.images)
-            transcript.start_message("assistant")
+            try:
+                transcript = page.transcript
+                row = transcript.start_message("user", created_at=sent.created_at,
+                                               history_index=len(controller.conversation.history) - 1)
+                row.append(prompt)
+                row.set_images(sent.images)
+                transcript.start_message("assistant")
+            except RuntimeError:
+                # 页面在分片期间被回收了：turn 照跑，事件进 pending。
+                page = None
         started = time.monotonic()
         if page is not None:
             transcript.start_activity(started)
             transcript.set_busy(True)
+        runner = run.runner
         runner._turn_attachment_context = context
         run.fields.update(_pending_prompt=None, _turn_attachment_context=context,
                           _turn_started=started, _turn_stage="正在连接模型", _turn_outcome="",
@@ -286,6 +300,39 @@ class DesktopRuns:
         run.thread = threading.Thread(target=runner._run_turn, daemon=True)
         run.thread.start()
         self.window._refresh_sessions()
+
+    def _rebuild_fork_page(self, page, conversation, *, on_ready=None):
+        """编辑重试 fork 后，只把尾部窗口重建进这一页。
+
+        这一页是离屏的，用户看不到上面那几百行；整档同步重放（300 条 ≈ 7 s）
+        会把 GUI 线程整段占死，而 `history_start` + `earlier_count` 已经能保证
+        激活后继续往前翻。预算取视口档：`fill_viewport` 会一直铺到填满可见区，
+        起点更小只影响"多翻几页"，不影响首屏是否有内容。
+
+        构建走 6 ms 分片：12 行 ≈ 230 ms，一次跑完会明显卡一下，分片后每片只有
+        一两帧。分片期间**不能**往页里画东西——每轮扩页都会 `clear()` 重建，抢着
+        追加的行会被抹掉；所以调用方把"画新 turn + 启动"放进 `on_ready`，而
+        `end_index` 锁住提交前的历史长度，让首屏不会把提交的记录吞进去。
+        页面在激活前会被 `_settle_tail_restore()` 补完，读者看到的仍是完整一页。
+
+        这里**不要**顺手写 `view._view_history_version`：那个字段描述的是当前
+        正在看的那一页（`_save_current_page` 用它的 history id 判断页面还能不能
+        缓存）。fork 页是离屏的，用户此刻看的是别的会话；写进去会让那一次的页面
+        缓存校验直接失败。激活时 `_activate_page(cached=page)` 自己会同步它。
+        """
+        from codepulse.desktop.chat.desktop_conversations import INITIAL_VIEWPORT_RECORDS
+
+        def ready(start):
+            # 扩页会让起点比初始值更小，`history_start` 必须跟着走。
+            page.history_start = start
+            if on_ready is not None:
+                on_ready()
+
+        page.history_start = self.window.conversation_view.begin_tail_page(
+            page.transcript, conversation, record_limit=INITIAL_VIEWPORT_RECORDS,
+            end_index=len(conversation.history), on_ready=ready)
+        page.history_version = history_version(conversation)
+        return page.history_start
 
     def detach(self):
         """Called after saving the old page, before binding a different model."""

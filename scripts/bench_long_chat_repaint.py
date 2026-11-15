@@ -98,6 +98,11 @@ def main():
             import contextlib
             stack.enter_context(contextlib.redirect_stdout(open(os.devnull, 'w')))
             host = desktop_host(stack, root)
+            # 收尾必须真的关窗：`ExitStack` 只回收临时目录，窗口若活到解释器
+            # 退出，Qt 会在 C++ 析构阶段以 0xC0000005 结账（见
+            # `%TEMP%/cp-stab/teardown_probe.py` 的 A/D 对照）。CI 里那条
+            # 退出码异常会掩盖真实回归，所以这里走产品同一条 closeEvent。
+            stack.callback(host.close)
             host.resize(args.width, args.height)
             host.show()
             transcript = host.transcript
