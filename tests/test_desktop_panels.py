@@ -252,7 +252,8 @@ def test_context_window_follows_the_turn(window):
     assert desktop_panels.compaction_threshold(128_000) == max(64_000, 128_000 - 33_000)
 
 
-@pytest.mark.parametrize('capacity,threshold', [(200_000, 175_000), (1_000_000, 875_000)])
+@pytest.mark.parametrize('capacity,threshold',
+                         [(200_000, 175_000), (300_000, 262_500), (1_000_000, 875_000)])
 def test_config_is_used_by_the_meter_and_agent_threshold(window, tmp_path, capacity, threshold):
     from codepulse.config import ProviderConfig
     from codepulse.compact import ContextManager, new_session_runtime
@@ -278,7 +279,8 @@ def test_sidebar_no_longer_holds_the_meter(window):
     assert not hasattr(window, "meter")
 
 
-@pytest.mark.parametrize('capacity,threshold', [(200_000, 175_000), (1_000_000, 875_000)])
+@pytest.mark.parametrize('capacity,threshold',
+                         [(200_000, 175_000), (300_000, 262_500), (1_000_000, 875_000)])
 def test_context_popup_marks_the_adaptive_boundary(window, capacity, threshold):
     window.context_window = capacity
     window.show_usage = True

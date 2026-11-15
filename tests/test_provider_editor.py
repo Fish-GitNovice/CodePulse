@@ -894,3 +894,32 @@ def test_empty_catalogue_shows_the_placeholder_copy(qapp, tmp_path):
     placeholder = editor.panel.findChild(QLabel, "providerCatalogEmpty")
     assert placeholder is not None and not placeholder.isHidden()
     assert "目录外 ID 仍可直接发送" in placeholder.text()
+
+
+def test_token_preset_row_offers_the_plain_300k_slot(qapp):
+    """300K 是中转站按整十万报的档位：按钮写 300K，点下去必须填 300000。
+
+    2 的幂档位（262144）按 1024 换算成 256K；300K 若也按 1024 换算会写成
+    292K，跟圆环上的 300.0K 分母对不上，所以文字走 `preset_label` 分流。
+    """
+    picked = []
+    row = editor_module.TokenPresets(editor_module.TOKEN_PRESETS_INPUT, picked.append)
+    chips = row.findChildren(QPushButton)
+    assert [chip.text() for chip in chips] == ['32K', '64K', '128K', '256K', '300K']
+    assert editor_module.preset_label(262_144) == '256K'
+    chips[-1].click()
+    assert picked == [300_000]
+
+
+def test_capacity_keeps_the_300k_window_through_save(qapp, tmp_path):
+    """窗口填 300000 再保存，落盘仍是 300000（不回落 200K，也不动成 307200）。"""
+    page = build_page(tmp_path, [provider(context_window=300_000)])
+    page._edit(0)
+    editor = page._editor
+    field = editor._capacity_fields[('test-model', 'context_window')]
+    assert field.text() == '300000'          # 加载即按生效值播种，不是空框
+    editor._pick_capacity('test-model', 'context_window', 300_000)
+    assert editor._accept() is True
+    assert page.providers()[0].context_window == 300_000
+    save_providers(tmp_path, page.providers())
+    assert load(project_config_path(tmp_path)).providers[0].context_window == 300_000

@@ -239,8 +239,18 @@ class AdaptiveRow(QWidget):
 
 # Token 上限的快捷档位。数值都是常用的整档，用户点一下就填进上面的输入框，
 # 免得手动换算 128K 到底是 131072 还是 128000。
-TOKEN_PRESETS_INPUT: tuple[int, ...] = (32_768, 65_536, 131_072, 262_144)
+# 前四档是 2 的幂（256K = 262144）；300K 是中转站按「30 万 tokens」四舍五入
+# 报出来的整数档，写成 300000 才和圆环上的 300.0K 分母一致，别改成 307200。
+TOKEN_PRESETS_INPUT: tuple[int, ...] = (32_768, 65_536, 131_072, 262_144, 300_000)
 TOKEN_PRESETS_OUTPUT: tuple[int, ...] = (8_192, 16_384, 32_768, 65_536)
+
+
+def preset_label(value: int) -> str:
+    """档位按钮的文字：2 的幂档位写 256K，整千档位写 300K（不是 292K）。"""
+    value = int(value)
+    if value % 1024 == 0:
+        return f'{value // 1024}K'
+    return f'{value // 1000}K'
 
 
 class TokenPresets(QWidget):
@@ -253,7 +263,7 @@ class TokenPresets(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
         for value in values:
-            chip = QPushButton(f'{value // 1024}K')
+            chip = QPushButton(preset_label(value))
             chip.setObjectName('providerTokenPreset')
             chip.setCursor(Qt.CursorShape.PointingHandCursor)
             chip.setMinimumHeight(26)
