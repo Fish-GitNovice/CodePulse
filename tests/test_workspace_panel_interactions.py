@@ -1,6 +1,4 @@
 """Mouse and first-frame regressions for the embedded workbench."""
-import time
-
 import pytest
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt
 from PySide6.QtTest import QTest
@@ -21,14 +19,14 @@ def drag_handle(splitter, distance):
 
 
 def move_pointer(widget, global_point):
+    """把指针挪到某处并让这次移动事件落地。
+
+    拖动期间面板**不**落位（见 `WorkspaceDragGuide`：右栏改一次宽度要重排
+    整棵子树，逐帧跟随必然退化成 20Hz 步进 + 上百毫秒冻结），所以这里不再
+    等"悬挂位置被提交"，只推进指针；落位统一发生在松手。
+    """
     QTest.mouseMove(widget, widget.mapFromGlobal(global_point), delay=20)
-    # Live resizing commits once per frame; wait for that commit rather than
-    # relying on the Windows timer granularity fitting an arbitrary sleep.
-    splitter = widget.parentWidget().host.workspace_splitter
-    deadline = time.monotonic() + .5
-    while splitter._pending_position is not None and time.monotonic() < deadline:
-        QTest.qWait(5)
-    assert splitter._pending_position is None
+    QApplication.processEvents()
 
 
 @pytest.mark.parametrize('mode', ['light', 'dark'])
@@ -41,17 +39,20 @@ def test_drag_past_split_limit_snaps_full_and_reverse_restores_limit(window, mod
     settle(window)
     splitter, edge = window.workspace_splitter, workspace.divider
     maximum = splitter.maximum_workspace_width()
+    initial_panel = splitter.sizes()[1]
     start = edge.rect().center()
     origin = edge.mapToGlobal(start)
     # 会话列能缩到的最窄宽度；从这里还要再拖 WORKSPACE_COLLAPSE_PULL 才收起。
     limit_delta = edge._column_floor(splitter) - splitter.sizes()[0]
     QTest.mousePress(edge, Qt.MouseButton.LeftButton, pos=start)
-    # Ordinary movement first reaches the usable split limit without snapping.
+    # Ordinary movement first reaches the usable split limit. 拖动期间面板
+    # 一动不动（只跟预告线），所以这里断言的是"指针要求的宽度"。
     near = origin + QPoint(limit_delta, 0)
     move_pointer(edge, near)
     settle(window)
     assert not workspace.expanded
-    assert splitter.sizes()[1] == maximum
+    assert splitter.sizes()[1] == initial_panel
+    assert splitter._pending_position == edge._column_floor(splitter)
     # 越过上限一点点还不算收起：收起必须是一段明确的多余拖动。
     move_pointer(edge, origin + QPoint(limit_delta - WORKSPACE_COLLAPSE_PULL + 20, 0))
     settle(window)
@@ -96,11 +97,13 @@ def test_drag_past_split_limit_snaps_full_and_reverse_restores_limit(window, mod
         assert splitter.preferred_width == maximum
     # After catching up, movement resumes at the actual edge, without an
     # offset between the pointer and its original place in the drag grip.
+    # 面板这时候还停在最大宽度：拖动期间它只跟位图预览，松手才落位。
     released = boundary + QPoint(90, 0)
     move_pointer(edge, released)
     settle(window)
-    assert splitter.sizes()[1] == maximum - 90
-    assert edge.mapToGlobal(start).x() == released.x()
+    assert splitter.sizes()[1] == maximum
+    assert splitter._pending_position == splitter.sizes()[0] + 90
+    assert edge.drag_target() == splitter.sizes()[0] + 90
     # The same held drag can still cross back into full mode normally.
     move_pointer(edge, boundary - QPoint(WORKSPACE_COLLAPSE_PULL + 5, 0))
     settle(window)

@@ -6,6 +6,7 @@ import would be circular.
 """
 from __future__ import annotations
 
+import weakref
 from dataclasses import replace
 from pathlib import Path
 
@@ -259,6 +260,8 @@ class ContextRing(QWidget):
         self.threshold = compaction_threshold(200_000)
         self.hit = 0
         self._text_ref = None
+        #: 上一次称读数时用的那个会话对象（弱引用，不比 id，避免 id 复用误判）。
+        self._conversation_ref = None
         self.setFixedSize(self.DIAMETER, self.DIAMETER)
         self.setCursor(Qt.CursorShape.ArrowCursor)
         self.popup = ContextPopup(self.app_window)
@@ -303,9 +306,10 @@ class ContextRing(QWidget):
         hit = round(cache / (incoming + cache) * 100) if (incoming + cache) else 0
         return used, total, compaction_threshold(total), hit
 
-    def refresh(self, *, used=None):
+    def refresh(self, *, used=None, repaint=True):
         self.used, self.window_tokens, self.threshold, self.hit = self._numbers(used)
         conversation = self.app_window.conversation
+        self._conversation_ref = weakref.ref(conversation)
         history = getattr(conversation, "history", None)
         self.conversation_signature = (
             id(history), len(history), id(history[-1]) if history else None,
@@ -319,7 +323,25 @@ class ContextRing(QWidget):
         self.setAccessibleDescription(self.accessibleDescription() +
             f"（{tokens_text(self.used)} / {tokens_text(self.window_tokens)}）"
         )
-        self.update()
+        if repaint:
+            self.update()
+
+    def _sync_conversation(self) -> None:
+        """会话对象被换掉时，先把读数重新称一遍再画。
+
+        ``used`` 是 ``refresh`` 那一刻算好存下来的，而「新会话」「切项目」
+        「编辑后重发」换掉的都是 ``app_window.conversation`` 这个**对象本身**，
+        换的人不一定记得回头刷新圆环。漏了这一下，新建的空会话仍顶着上一场的
+        百分比：实测上一场 62K/200K，新会话第一帧就画成一圈 31% 的弧，看起来
+        像"还没开口就用了三成上下文"。
+        这里只比一次对象身份，稳态零成本；真换了才走重算那一遍。
+        """
+        reference = self._conversation_ref
+        conversation = self.app_window.conversation
+        if reference is not None and reference() is conversation:
+            return
+        # 画之前已经"在画这一帧"了，不必再 schedule 一次重绘。
+        self.refresh(repaint=False)
 
     def ratio(self) -> float:
         return min(1.0, self.used / self.window_tokens) if self.window_tokens else 0.0
@@ -348,6 +370,7 @@ class ContextRing(QWidget):
 
     def paintEvent(self, event):
         """The compact ring uses the same theme as the composer."""
+        self._sync_conversation()
         self._paint_ring(event)
 
     def _paint_ring(self, event):

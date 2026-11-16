@@ -338,7 +338,8 @@ class ContextManager:
                 attachment += image_recovery
                 replacement = Message(role='user', content=(
                     f'<context-summary>\n{summary}\n</context-summary>\n\n{attachment}'
-                    f'\n\n压缩前的完整历史归档：{archive_path}'))
+                    f'\n\n压缩前的完整历史归档：{archive_path}'),
+                    created_at=time.time())
                 after_chars = message_chars(replacement) + sum(message_chars(m) for m in kept)
                 if reason != 'emergency' and after_chars >= before_chars:
                     if reason == 'auto':

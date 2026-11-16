@@ -1,4 +1,6 @@
 """Native silhouettes stay round even when a child fills the outer corners."""
+import math
+
 import pytest
 
 from PySide6.QtCore import QRect, QRectF, Qt
@@ -8,7 +10,10 @@ from PySide6.QtWidgets import QApplication, QWidget
 from codepulse.desktop.shell.desktop_boot_animation import VideoBootSplash
 from codepulse.desktop.theme.desktop_wallpaper_reveal import WallpaperReveal
 from codepulse.desktop.shell.desktop_window_border import WindowBorder
-from codepulse.desktop.shell.desktop_window_shape import ANIMATION_BORDER_COLOR, clear_window_corners, paint_window_edge
+from codepulse.desktop.shell.desktop_window_shape import (ANIMATION_BORDER_COLOR,
+                                                          clear_window_corners,
+                                                          paint_window_edge,
+                                                          paint_window_frame)
 
 
 @pytest.fixture(scope="module")
@@ -263,3 +268,34 @@ def test_interior_exposed_band_leaves_the_window_frame_alone(app, monkeypatch):
         assert len(calls) == 1
     finally:
         window.close()
+
+
+@pytest.mark.parametrize("height", [60, 61, 63])
+def test_fractional_bottom_edge_keeps_one_opaque_frame_row(app, height):
+    """150% 屏上奇数逻辑高度 = 半个物理像素，描边必须仍是一整格实色。
+
+    旧实现里环和擦除带都压在半个像素上，底边被劈成两行各 50%：白底从擦除
+    边界渗回来，读成"两格、α≈0.75、颜色被壁纸稀释"的灰带（2026-11-16 用户
+    两张截图）；圆角处环甚至断成白洞。
+    """
+    ratio = 1.5
+    width = 120
+    device_bottom = math.ceil(height * ratio)
+    image = QImage(int(width * ratio) + 4, device_bottom + 4, QImage.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    try:
+        painter.scale(ratio, ratio)
+        paint_window_frame(painter, QRectF(0, 0, width, height), 8,
+                           QColor("#cdd6df"), ratio=ratio)
+    finally:
+        painter.end()
+
+    x = int(width * ratio) // 2
+    bottom = device_bottom - 1
+    assert image.pixelColor(x, bottom) == QColor("#cdd6df"), (
+        "底边那一格必须是整格实色，不能是半透明灰")
+    assert image.pixelColor(x, bottom - 1).alpha() == 0, (
+        "底边上面不许再有一行半透明的灰（环被劈成两行的特征）")
+    assert image.pixelColor(0, bottom // 2) == QColor("#cdd6df"), (
+        "左右两侧早就是整格实色，修底边不许把它们弄坏")

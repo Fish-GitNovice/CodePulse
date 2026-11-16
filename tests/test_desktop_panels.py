@@ -128,6 +128,45 @@ def test_context_ring_reports_percent_and_totals(window):
     assert "上下文" in window.context_ring.accessibleDescription()
 
 
+def test_context_ring_forgets_the_previous_session_on_new_chat(window, qapp):
+    """新会话第一帧不能顶着上一场的用量。
+
+    用户截图：重开一个新的会话后，输入栏模型名旁的圆环画着一圈三成的弧，
+    像"还没开口就用了三成上下文"。`used` 是 `refresh` 那一刻秤好存下来的，
+    而 `new_chat` 换掉的是 `app_window.conversation` 这个**对象本身**，以前
+    没有任何人回头再刷一次圆环。
+    """
+    conversation = window.conversation
+    conversation.add_user("先把列表页的卡片高度改掉。" * 40)
+    conversation.update_usage(48_000, 1_200, cache_read=6_000)
+    for index in range(6):
+        conversation.add_assistant(f"第 {index} 段分析。" * 200)
+    window.context_ring.refresh()
+    assert window.context_ring.used > 0
+
+    window.new_chat()
+    qapp.processEvents()
+    assert window.conversation.history == []
+    assert window.context_ring.used == 0
+    assert window.context_ring.ratio() == 0
+
+
+def test_context_ring_meters_a_swapped_conversation_on_the_next_frame(window):
+    """切项目 / 编辑后重发直接换 `conversation` 对象，不经过 `refresh`。
+
+    这两条路径只把 `w.conversation` 指向新对象，圆环得自己发现"读数不是这一场
+    的"，否则新页面继续显示上一场的百分比。
+    """
+    window.conversation.add_user("上一场聊了很多。" * 300)
+    window.context_ring.refresh()
+    assert window.context_ring.used > 0
+
+    window.conversation = Conversation()          # 换对象，故意不调 refresh
+    window.context_ring.repaint()
+    assert window.context_ring.used == 0
+    assert window.context_ring.ratio() == 0
+
+
 def test_context_popup_matches_the_reference_layout(window):
     window.conversation.add_user("你好" * 100)
     window.context_window = 258_000

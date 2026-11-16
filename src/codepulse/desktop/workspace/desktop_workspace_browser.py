@@ -111,6 +111,27 @@ def discard_prewarmed_view():
         view.deleteLater()
 
 
+def release_opaque_backdrop(view):
+    """撤掉 Chromium 委托控件的「这一个矩形我自己画满」声明。
+
+    `QWebEngineView` 里面那层 `QQuickWidget`（渲染委托）带
+    `WA_OpaquePaintEvent`。Qt 因此认定它盖住的地方不需要别人动手：父控件
+    **连一次 paintEvent 都收不到**（实测子控件重绘时，清掉这一位父控件收到
+    1 次全矩形重绘，留着就是 0 次）。于是「视图活着时先在整块矩形上铺实心
+    canvas」这条兜底从来没被执行过 —— 用例里的替身控件不是不透明的，所以
+    测试绿、真机还是漏。
+
+    真机上漏出来的就是这一条：拖宽右栏时 Chromium 的合成帧比控件窄几十
+    毫秒，多出来的竖条既没有页面、也没有铺底，直接透到工作台的壁纸玻璃上
+    （"壁纸从页面右侧被拉出来一竖条"）。撤掉这一位之后，透明区域下面就是
+    父控件铺的 canvas。属性只在创建时置位，实测 resize / reload 后不会被
+    重新设上。
+    """
+    for child in view.findChildren(QWidget):
+        if child.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent):
+            child.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+
+
 def browser_url(raw, root):
     """Resolve local paths before URL schemes (including Windows drive letters)."""
     text = raw.strip().strip('"')
@@ -128,6 +149,38 @@ def browser_url(raw, root):
     if not re.search(r'\s', text) and ('.' in text or text.startswith('localhost')):
         return QUrl.fromUserInput(('http://' if text.startswith(('localhost', '127.')) else 'https://') + text)
     return QUrl('https://www.google.com/search?q=' + bytes(QUrl.toPercentEncoding(text)).decode())
+
+
+class BrowserPages(QStackedWidget):
+    """页面区：网页页在前面时自己就是一层实心 canvas。
+
+    配合 `release_opaque_backdrop`：撤掉渲染委托的不透明声明后，Qt 会把
+    「最近的不透明祖先」之下整条链重画一遍，而那正好是 Chromium 每一帧的
+    频率（视频、canvas 动画）。把实心底铺在这一层，重画链就到此为止 ——
+    每帧只多一次整块 `fillRect`，不用再让 FileWorkspace 去采一次壁纸。
+
+    空状态页（输入网址的提示）要保持工作台的壁纸玻璃，所以只有真正的网页页
+    在前面时才置位 `WA_OpaquePaintEvent`：置位而不画会留下上一帧的残影。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._solid = False
+
+    def set_solid(self, solid):
+        solid = bool(solid)
+        if solid == self._solid:
+            return
+        self._solid = solid
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, solid)
+        self.update()
+
+    def paintEvent(self, event):
+        if self._solid:
+            with QPainter(self) as painter:
+                painter.fillRect(event.rect(), theme.token_color('canvas'))
+            return
+        super().paintEvent(event)
 
 
 class HtmlPreview(QWidget):
@@ -177,10 +230,13 @@ class HtmlPreview(QWidget):
         page = QWebEnginePage(self.profile, view)
         apply_page_security(page)
         view.setPage(page)
+        # 必须先撤掉委托的不透明声明，否则下面 paintEvent 里的铺底不会被执行。
+        release_opaque_backdrop(view)
         view.loadFinished.connect(self._load_finished)
         self.view = view
         self.layout().addWidget(view, 1)
         self.sync_theme()
+        self._sync_backdrop()
         return view
 
     def load(self, path):
@@ -195,6 +251,7 @@ class HtmlPreview(QWidget):
         apply_page_security(view.page(), javascript=javascript_allowed_for(self._requested))
         self.hint.hide()
         view.show()
+        self._sync_backdrop()
         view.setUrl(self._requested)
         return True
 
@@ -232,10 +289,23 @@ class HtmlPreview(QWidget):
         # 从页面右侧被"拉"出来一竖条（2026-11-14 录屏）。视图活着时先在自己
         # 的整个矩形上铺一层实心 canvas：正常渲染时它被视口完全盖住、一个
         # 像素都看不见，只有滞后条显出来，颜色与页面底色一致。
+        #
+        # 这段只在 `release_opaque_backdrop` 撤掉委托的不透明声明之后才会被
+        # 调用；否则 Qt 认为视口自己画满，父控件连 paintEvent 都收不到。
         if self.view is not None and self.view.isVisible():
             with QPainter(self) as painter:
                 painter.fillRect(event.rect(), theme.token_color('canvas'))
         super().paintEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_backdrop()
+
+    def _sync_backdrop(self):
+        """视图可见时本控件整块由自己画满，重画链到此为止（理由见 BrowserPages）。"""
+        opaque = self.view is not None and self.view.isVisible()
+        if self.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent) != opaque:
+            self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, opaque)
 
     def theme_live_rect(self):
         """只把 Chromium 视口挖出来：上面的「预览」提示和留白属于 chrome，
@@ -251,6 +321,8 @@ class HtmlPreview(QWidget):
         self.hint.show()
         if self.view is not None:
             self.view.hide()
+        # 提示页要保持工作台的壁纸玻璃：撤掉实心底。
+        self._sync_backdrop()
 
     def _load_finished(self, ok):
         if ok or self.view is None or not self.isVisible():
@@ -300,7 +372,8 @@ class WorkspaceBrowser(QWidget):
         self.reload_button = owner._tool('refresh', '刷新 (Ctrl+R)', self.reload, head)
         self.menu_button = owner._tool('more', '浏览器菜单', self.show_menu, head)
         layout.addWidget(bar)
-        self.pages = QStackedWidget()
+        self.pages = BrowserPages()
+        self.pages.currentChanged.connect(self._sync_backdrop)
         layout.addWidget(self.pages, 1)
         # Overlay loading progress instead of inserting/removing layout height:
         # resizing a live Chromium viewport twice causes a visible first-load jump.
@@ -342,12 +415,19 @@ class WorkspaceBrowser(QWidget):
         if _prewarmed is not None:
             self._ensure_view()
 
+    def _sync_backdrop(self, *_):
+        """网页页在前面时把 pages 变成实心底；空状态页保持工作台的壁纸玻璃。"""
+        self.pages.set_solid(self.view is not None and self.pages.currentWidget() is self.view)
+
     def eventFilter(self, watched, event):
         if watched is self.pages and event.type() == QEvent.Type.Resize:
             self.progress.setGeometry(0, 0, self.pages.width(), 2)
         return super().eventFilter(watched, event)
 
     def paintEvent(self, event):
+        # 真正兜住滞后条的是 `BrowserPages` 那层实心底：`pages` 一旦置位
+        # `WA_OpaquePaintEvent`，Qt 就不会再让本控件在它下面重绘，这里的铺底
+        # 只作为第二道网（离屏渲染/像素用例仍走这条路径）。
         # 与 HtmlPreview.paintEvent 同一问题：「浏览器」标签上拖拽面板时
         # Chromium 的滞后条是透明的，会露出壁纸。只在视口是当前页时铺实心
         # canvas，且只铺 pages 区域——地址栏那一条仍保持壁纸玻璃。
@@ -361,6 +441,7 @@ class WorkspaceBrowser(QWidget):
     def sync_theme(self):
         from codepulse.desktop.workspace.desktop_workspace import icon_pixmap
         self.mark.setPixmap(icon_pixmap('browser_empty', theme.token('muted'), self.devicePixelRatioF(), 56))
+        self.pages.update()
         if self.view is not None:
             self.view.page().setBackgroundColor(theme.token_color('canvas'))
 
@@ -397,6 +478,9 @@ class WorkspaceBrowser(QWidget):
         self.view = view
         # 预热视图可能是在收紧设置之前建的；收养后统一再应用一次。
         apply_page_security(self.view.page())
+        # 撤掉渲染委托的不透明声明：否则下面 pages 的实心底和本控件的铺底
+        # 都不会被 Qt 执行，拖宽面板时仍会漏出壁纸（见该函数注释）。
+        release_opaque_backdrop(self.view)
         self.view.page().newWindowRequested.connect(lambda request: request.openIn(self.view.page()))
         self.profile.downloadRequested.connect(self._download)
         self.view.urlChanged.connect(self._url_changed)
@@ -407,6 +491,7 @@ class WorkspaceBrowser(QWidget):
         self.view.page().loadingChanged.connect(self._preview_loading_changed)
         self.pages.addWidget(self.view)
         self.sync_theme()
+        self._sync_backdrop()
         return True
 
     def sync_project(self, root):

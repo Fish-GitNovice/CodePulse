@@ -812,6 +812,13 @@ class DesktopConversationView:
         conversation = Conversation()
         self._activate_page(conversation, session_key(w.project, None))
         w.conversation = conversation
+        # 新会话的上下文是 0：圆环必须当场归零，否则新任务页第一帧顶着上一场的
+        # 百分比（空会话画出一圈 30% 的弧）。换会话的其他路径（切项目、编辑重发）
+        # 由 `ContextRing._sync_conversation` 兜底。
+        ring = getattr(w, "context_ring", None)
+        if ring is not None:
+            ring.refresh()
+            ring.hide_popup()
         self._history_conversation = None
         self._history_start = 0
         w._turn_attachment_context = ""

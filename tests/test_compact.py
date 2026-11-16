@@ -61,3 +61,20 @@ def test_manual_compact_keeps_recovery_and_recent_tail(tmp_path):
     assert conversation.history[-1].content == "继续"
     # 最近一轮工具对必须完整保留，不能被摘要吃进历史里。
     assert conversation.history[-2].tool_results[0].tool_use_id == "read-1"
+
+
+def test_compact_summary_is_stamped_with_created_at(tmp_path):
+    """压缩替换消息必须带 created_at：缺了会被桌面端重放画成 "--:--"。"""
+    provider = SummaryProvider()
+    runtime = new_session_runtime(tmp_path)
+    conversation = Conversation()
+    for index in range(20):
+        conversation.add_user(f"旧输入 {index}：" + "u" * 6000)
+    conversation.add_user("任务目标")
+
+    async def run():
+        manager = ContextManager(provider, runtime)
+        await manager.acompact(conversation, [])
+
+    asyncio.run(run())
+    assert conversation.history[0].created_at is not None

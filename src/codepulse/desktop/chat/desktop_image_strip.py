@@ -128,7 +128,7 @@ def view_tool_sources(event):
 
 
 class ImageThumb(QPushButton):
-    """缩略图；点击进灯箱。超过内联上限的最后一枚画「+N 查看全部」浮层。"""
+    """缩略图；点击进灯箱。超过内联上限的最后一枚画「查看全部」浮层。"""
 
     THUMB = 64
     RADIUS = 10.0
@@ -145,8 +145,8 @@ class ImageThumb(QPushButton):
 
     def _open(self):
         if self.more_count:
-            # 对应 WorkBuddy 的 mediaGeneration.viewAllWithCount 覆层：
-            # 「+N 查看全部」点击展开全部，不进灯箱。
+            # 对应 WorkBuddy 的 mediaGeneration.viewAll 覆层：点击展开全部，
+            # 不进灯箱（覆层文字只留「查看全部」）。
             self._show_all_request()
             return
         block = self.source.block()
@@ -179,14 +179,11 @@ class ImageThumb(QPushButton):
             painter.setClipping(False)
             painter.fillRect(self.rect(), QColor(0, 0, 0, 145))
             painter.setPen(QPen(QColor(255, 255, 255)))
-            count_font = text_font(17)
-            count_font.setWeight(QFont.Weight.DemiBold)
-            painter.setFont(count_font)
-            painter.drawText(self.rect().adjusted(0, 0, 0, ui_px(14)),
-                             Qt.AlignmentFlag.AlignCenter, f'+{self.more_count}')
-            painter.setFont(text_font(11))
-            painter.drawText(self.rect().adjusted(0, ui_px(16), 0, 0),
-                             Qt.AlignmentFlag.AlignCenter, '查看全部')
+            # 只画「查看全部」四个字：数字（+N）去掉，文字独占整块居中。
+            label_font = text_font(12)
+            label_font.setWeight(QFont.Weight.Medium)
+            painter.setFont(label_font)
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, '查看全部')
 
 
 class ImagePreviewStrip(QWidget):

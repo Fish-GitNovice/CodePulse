@@ -211,6 +211,31 @@ def play_entry(widget, *, duration=260, rise=10):
     slide.start()
 
 
+# 表单里一次显隐要往上跳好几层布局（表单 panel → 面板壳 → 编辑器槽 → 页面列 →
+# 滚动画布）。一轮事件循环只推进一层，所以这里多跑几轮把它走完。
+_LAYOUT_SETTLE_PASSES = 4
+
+
+def settle_layout(widget=None):
+    """把排队的重排立刻跑完，别让下一帧画到"半成品"。
+
+    `setVisible()` 只是把 `LayoutRequest` 投进队列。点一下「自定义设置」收起
+    地址/协议那一块时，表单自己的高度是外层布局给的，而外层要等下一轮才收到
+    新尺寸：中间那一帧里内层 `QVBoxLayout` 已经重排完、面板还是旧高度，多出来
+    的空隙就被摊到各行上，底部那排「搜索模型 / 取消 / 保存」直接顶出可视区
+    —— 用户看到的就是"点一下整块表单闪一下"。
+
+    在离开槽函数前把这几轮重排走完，屏幕上只会出现最终那一帧。只在面板已经
+    上屏时调用；建表阶段没有窗口，重排会白跑。
+    """
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QApplication
+    if widget is not None and not widget.isVisible():
+        return
+    for _ in range(_LAYOUT_SETTLE_PASSES):
+        QApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
+
+
 def action(text, callback, *, primary=False):
     button = QPushButton(text)
     button.setObjectName("providerPrimary" if primary else "providerAction")
@@ -933,6 +958,9 @@ class ProviderEditor:
         self._custom_toggle.setIconSize(QSize(14, 14))
         self._custom_toggle.setAccessibleName(
             "收起自定义设置" if expanded else "展开自定义设置")
+        # 地址/协议这一块是整张表单里最高的一段，收起时表单高度一次掉一百多像素；
+        # 不在这里把重排走完，下一帧就会画成"内容已经收好、面板还是旧高度"。
+        settle_layout(self.panel)
 
     def _apply_key_mode(self, *_args):
         """按 `auth_mode` 与地址决定显示密钥框还是"无需密钥"说明。"""
@@ -944,6 +972,8 @@ class ProviderEditor:
             self._no_key_note.setText(
                 "该端点不校验密钥，无需填写。" if preset is not None
                 else "本地地址（localhost / 127.0.0.1）不校验密钥，无需填写。")
+        # 地址敲成回环地址时密钥框整行消失，也是同一类显隐跳变。
+        settle_layout(self.panel)
 
     def _load(self):
         editing = self.editing
@@ -1223,6 +1253,8 @@ class ProviderEditor:
         self._sync_capability_display()
         self._sync_catalog_state()
         self._update_save()
+        # 增删一行模型就换一次高度，同「自定义设置」：重排要在本帧走完。
+        settle_layout(self.panel)
 
     def _model_row(self, model):
         """模型目录的一行：模型 ID + 显示名称 + 展开箭头 + 移除。
@@ -1401,6 +1433,7 @@ class ProviderEditor:
             dpr=self.panel.devicePixelRatioF())))
         button.setAccessibleName(
             f"收起 {model} 的更多设置" if checked else f"展开 {model} 的更多设置")
+        settle_layout(self.panel)
 
     def _model_detail_text(self, model) -> str:
         """展开区的说明行：只讲内置元数据认出的能力。

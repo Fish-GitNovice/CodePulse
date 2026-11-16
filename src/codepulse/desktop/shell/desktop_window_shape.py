@@ -1,5 +1,6 @@
 """Shared antialiased outer corners for the window and its startup renderer."""
 from functools import lru_cache
+from math import ceil, floor
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QPainter, QPainterPath
@@ -111,25 +112,55 @@ def painter_scale(painter) -> float:
         return 1.0
 
 
+def snap_frame(bounds, ratio: float = 1.0) -> QRectF:
+    """把窗口轮廓吸到设备像素边界上，四条边一律**向外**取整。
+
+    窗口尺寸是逻辑像素，150% 屏上 `height=61` 就是 91.5 个物理像素：轮廓落在
+    半格上，1 物理像素宽的描边环和 `clear_window_corners` 的擦除带就各自被劈成
+    两行、各占一半覆盖率。两遍抗锯齿不互相抵消——擦除带没擦干净的半行白底
+    渗进环里，底边于是读成"两格、α≈0.75、颜色被壁纸稀释"的灰带，圆角处环
+    还会断成一截一截的白洞（2026-11-16 用户两张截图）。
+
+    向外取整（而不是向内）有两个原因：向内会让窗口缩水最多一格、边缘留一条
+    透明的缝；向外最多多半格，肉眼看不出，而环正好整格压在轮廓最外那一格上。
+    """
+    ratio = ratio or 1.0
+    left = floor(bounds.left() * ratio) / ratio
+    top = floor(bounds.top() * ratio) / ratio
+    right = ceil(bounds.right() * ratio) / ratio
+    bottom = ceil(bounds.bottom() * ratio) / ratio
+    return QRectF(left, top, max(0.0, right - left), max(0.0, bottom - top))
+
+
 def paint_window_edge(painter, bounds, radius=WINDOW_RADIUS, color=None,
                       *, thickness=1.0, ratio=None, hole=None) -> None:
-    """画窗口那一条边：外沿压在轮廓上，圆角处也只剩这一条线。"""
+    """画窗口那一条边：外沿压在轮廓上，圆角处也只剩这一条线。
+
+    轮廓先吸到设备像素边界（`snap_frame`），否则半格上的轮廓会把这条 1 物理
+    像素的环劈成两行灰度。
+    """
     if radius <= 0 or color is None:
         return
     scale = ratio or painter_scale(painter)
+    frame = snap_frame(QRectF(bounds), scale)
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.fillPath(window_edge_path(bounds, radius, thickness, scale, hole), color)
+    painter.fillPath(window_edge_path(frame, radius, thickness, scale, hole), color)
     painter.restore()
 
 
 def paint_window_frame(painter, bounds, radius=WINDOW_RADIUS, color=None, *, ratio=None,
                        hole=None):
-    """Trim the backing surface and fill the same physical-pixel frame ring."""
+    """Trim the backing surface and fill the same physical-pixel frame ring.
+
+    擦除带和描边环必须落在**同一条**吸附后的网格上：只吸环不吸擦除带，擦除
+    边界还压在半个像素上，白底照样从那一格里透上来。
+    """
     scale = ratio or painter_scale(painter)
+    frame = snap_frame(QRectF(bounds), scale)
     painter.save()
     painter.setOpacity(1.0)
-    clear_window_corners(painter, bounds, radius, bleed=0.0, inset=1.0 / scale, hole=hole)
-    paint_window_edge(painter, bounds, radius, color, ratio=scale, hole=hole)
+    clear_window_corners(painter, frame, radius, bleed=0.0, inset=1.0 / scale, hole=hole)
+    paint_window_edge(painter, frame, radius, color, ratio=scale, hole=hole)
     painter.restore()

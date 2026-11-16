@@ -601,8 +601,63 @@ def test_workspace_browser_covers_the_chromium_lag_strip_in_its_pages_area(windo
     browser.deleteLater()
 
 
+def test_chromium_render_delegate_is_not_left_opaque(window):
+    """渲染委托自称不透明时，Qt 会跳过父控件的重绘——兜底铺底等于没写。
+
+    实测：子控件重绘时，清掉 `WA_OpaquePaintEvent` 父控件收到一次全矩形
+    重绘；留着就是零次。真机 `QWebEngineView` 里那层 `QQuickWidget` 正是带着
+    这一位，所以"拖宽面板漏出壁纸"的兜底一直没被执行到——离屏用例里的替身
+    控件不是不透明的，测试绿、真机仍漏。
+    """
+    from codepulse.desktop.workspace.desktop_workspace_browser import release_opaque_backdrop
+    host = QWidget()
+    delegate = QWidget(host)          # 替身：QWebEngineView 里的 QQuickWidget
+    delegate.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+    release_opaque_backdrop(host)
+    assert not delegate.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+    host.deleteLater()
+
+
+def test_browser_pages_is_an_opaque_backplate_only_behind_a_page(window):
+    """`pages` 只有在网页页在前面时才铺实心底：空状态页要露出壁纸玻璃。"""
+    from codepulse.desktop.workspace.desktop_workspace_browser import BrowserPages
+    pages = BrowserPages()
+    pages.resize(200, 120)
+    empty = QWidget(pages)
+    pages.addWidget(empty)
+    pages.show()
+    QApplication.processEvents()
+    assert not pages.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+    # 空状态页：不铺底（真机上露出的就是工作台的壁纸玻璃，不是 canvas）。
+    assert _sample(pages, 100, 60) != QColor(theme.token('canvas'))
+    pages.set_solid(True)
+    QApplication.processEvents()
+    assert pages.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+    assert _sample(pages, 100, 60) == QColor(theme.token('canvas'))
+    pages.set_solid(False)
+    QApplication.processEvents()
+    assert not pages.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+    pages.deleteLater()
+
+
+def test_workspace_browser_backplate_follows_the_current_page(window):
+    """网页页在前 → pages 实心；切回空状态页 → 撤掉实心底。"""
+    from codepulse.desktop.workspace.desktop_workspace_browser import WorkspaceBrowser
+    browser = WorkspaceBrowser(window.file_workspace)
+    stub = QWidget(browser.pages)
+    browser.view = stub
+    browser.pages.addWidget(stub)
+    browser.pages.setCurrentWidget(stub)
+    assert browser.pages._solid
+    browser.pages.setCurrentWidget(browser.empty)
+    assert not browser.pages._solid
+    browser.view = None
+    browser.deleteLater()
+
+
 def test_file_tree_opens_real_file(window):
     path = window.project / "click.txt"
+
     path.write_text("opened from tree", encoding="utf-8")
     workspace = window.file_workspace
     workspace.set_open(True)

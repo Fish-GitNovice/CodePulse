@@ -18,14 +18,16 @@ import time
 
 import pytest
 from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import QApplication
 
 from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.desktop.chat.desktop_chat import ChatTranscript
 from codepulse.desktop.chat import desktop_image_strip
 from codepulse.desktop.chat.desktop_image_strip import (
-    ImagePreviewStrip, ImageViewSource, view_tool_sources,
+    ImagePreviewStrip, ImageThumb, ImageViewSource, view_tool_sources,
 )
+from codepulse.desktop.theme.desktop_typography import ui_px
 from codepulse.llm import ImageBlock
 from codepulse.tool import Result
 
@@ -181,7 +183,7 @@ def test_inline_grid_caps_at_four_with_more_overlay(transcript, tmp_path):
     # 展开的网格同样先只显示 4 张（对应 WorkBuddy 的 k1=4 + viewAll 覆层）。
     assert len(thumbs) == 4
     assert thumbs[-1].more_count == 2
-    thumbs[-1].click()  # 「+N 查看全部」浮层点击展开全部
+    thumbs[-1].click()  # 「查看全部」浮层点击展开全部
     thumbs = [strip.row.itemAt(i).widget() for i in range(strip.row.count())
               if strip.row.itemAt(i).widget() is not None]
     assert len(thumbs) == 6 and all(t.more_count == 0 for t in thumbs)
@@ -191,6 +193,42 @@ def test_inline_grid_caps_at_four_with_more_overlay(transcript, tmp_path):
     thumbs = [strip.row.itemAt(i).widget() for i in range(strip.row.count())
               if strip.row.itemAt(i).widget() is not None]
     assert len(thumbs) == 4 and thumbs[-1].more_count == 2
+
+
+def _white_ink_box(thumb):
+    """缩略图渲染一遍，取白色墨迹（覆层文字）的外接盒；无墨迹返回 None。"""
+    image = thumb.grab().toImage()
+    left = top = None
+    right = bottom = -1
+    for y in range(image.height()):
+        for x in range(image.width()):
+            pixel = image.pixelColor(x, y)
+            if pixel.red() > 200 and pixel.green() > 200 and pixel.blue() > 200:
+                left = x if left is None else min(left, x)
+                top = y if top is None else min(top, y)
+                right = max(right, x)
+                bottom = max(bottom, y)
+    if left is None:
+        return None
+    return left, top, right, bottom, image.width(), image.height()
+
+
+def test_view_all_overlay_drops_the_count(qapp):
+    """覆层只画「查看全部」：不再有 +N 计数，文字单行竖直居中。"""
+    source = ImageViewSource(label='a.png')
+    source._pixmap = QPixmap(4, 4)  # 纯黑底图，避免占位文字干扰墨迹判定
+    source._pixmap.fill(QColor(0, 0, 0))
+    thumb = ImageThumb(source)
+    thumb.more_count = 5
+    box = _white_ink_box(thumb)
+    assert box is not None
+    left, top, right, bottom, width, height = box
+    # 单行：墨迹高度只有一行字（原来是「+N」+「查看全部」两行，高度近两倍）。
+    assert bottom - top + 1 <= ui_px(20)
+    # 居中：整块字落在中段，原实现里「+N」占据了上半部分。
+    assert top >= height * 0.28 and bottom <= height * 0.72
+    assert abs((top + bottom) / 2 - height / 2) <= 2.5
+    assert left > 0 and right < width - 1
 
 
 # ── 展开/收起（对应 isFinished 翻转 + 用户切换优先）──

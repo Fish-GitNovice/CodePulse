@@ -583,3 +583,14 @@ def test_record_session_model_survives_a_crashed_tail(tmp_path):
     meta, loaded = load_session(str(tmp_path), "crashy")
     assert meta.model == "model-c"
     assert loaded.history[0].content == "帮我看看这个仓库"
+
+
+def test_compact_record_backfills_missing_created_at(tmp_path):
+    """旧版本压缩写出的 compact 记录没有 created_at；加载时必须用记录 ts 兜底，
+    否则桌面端重放会把上下文摘要那一行画成 "--:--"。"""
+    with sessions_module.Writer(str(tmp_path), "stamped") as writer:
+        # 直接构造无时间戳的消息，模拟修复前 compact/manager 写出的记录。
+        writer.replace_all([Message(role="user", content="<context-summary>\n摘要\n</context-summary>")])
+
+    _, loaded = load_session(str(tmp_path), "stamped")
+    assert loaded.history[0].created_at is not None

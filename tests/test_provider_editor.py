@@ -923,3 +923,58 @@ def test_capacity_keeps_the_300k_window_through_save(qapp, tmp_path):
     assert page.providers()[0].context_window == 300_000
     save_providers(tmp_path, page.providers())
     assert load(project_config_path(tmp_path)).providers[0].context_window == 300_000
+
+
+def _layout_snapshot(host, widgets):
+    """把一组控件落到宿主坐标里的 (y, 高度)，再加上宿主自身的高度。"""
+    shot = {}
+    for widget in widgets:
+        point = widget.mapTo(host, widget.rect().topLeft())
+        shot[widget.objectName() or repr(widget)[-18:]] = (point.y(), widget.height())
+    shot["@host"] = (0, host.height())
+    return shot
+
+
+def test_collapsing_custom_section_lands_in_one_frame(qapp, tmp_path):
+    """点「自定义设置」不能先画一帧半成品。
+
+    表单高度由外层布局给：`setVisible()` 只投一次 `LayoutRequest`，而这一块
+    收起时表单高度一次掉一百多像素。不把排队的那几轮重排走完，下一次 paint
+    会画成"内容已经收好、表单还是旧高度"——多出来的空隙被 `QVBoxLayout` 摊
+    到各行上，底部那排「搜索模型 / 取消 / 保存」被顶出可视区。用户看到的就是
+    点一下整块表单闪一下。
+
+    所以断言"点击返回时布局就已经是最终位置"：拿点击后立刻取到的快照，跟把
+    事件循环跑干净之后的快照逐项比对。
+    """
+    page = build_page(tmp_path, [provider(provider='deepseek', model='deepseek-chat',
+                                          base_url='https://api.deepseek.com')])
+    page.host.show()
+    qapp.processEvents()
+    page._edit(0)
+    for _ in range(6):
+        qapp.processEvents()
+
+    editor = page._editor
+    host = page._editor_dialog
+    toggle = editor._custom_toggle
+    watched = [editor.panel, editor._preset_group, editor._key_group,
+               editor._custom_toggle, editor._endpoint_group,
+               editor._catalog_empty, editor._models, host._save_button,
+               host._cancel_button]
+
+    toggle.setChecked(True)                      # 先展开成用户点的那个状态
+    for _ in range(6):
+        qapp.processEvents()
+    assert editor._endpoint_group.isVisible()
+
+    toggle.setChecked(False)                     # 点「自定义设置」收起
+    immediate = _layout_snapshot(host, watched)
+    for _ in range(6):
+        qapp.processEvents()
+    settled = _layout_snapshot(host, watched)
+
+    assert not editor._endpoint_group.isVisible()
+    assert immediate == settled, (
+        "收起后第一帧和最终布局不一致（会闪）："
+        f"{ {key: (immediate[key], settled[key]) for key in immediate if immediate[key] != settled[key]} }")

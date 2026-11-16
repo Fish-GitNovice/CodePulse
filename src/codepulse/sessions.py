@@ -549,6 +549,12 @@ class _ArchiveReplay:
             kind = record.get("type")
             if kind in {"compact", "compact_boundary", "snapshot"}:
                 replacement = [_valid_message(item) for item in record["messages"]] if "messages" in record else []
+                # compact/snapshot 是"一批消息共用一条记录"的载体：旧版本压缩
+                # 写出的 <context-summary> 没有 created_at，桌面端重放会把这行
+                # 画成 "--:--"。与普通消息同口径，用记录 ts 给缺失者兜底。
+                for item in replacement:
+                    if item.created_at is None and timestamp > 0:
+                        item.created_at = timestamp
                 self._replace(replacement)
                 if kind == "snapshot" and isinstance(record.get("title"), str):
                     self.saved_title = record["title"]

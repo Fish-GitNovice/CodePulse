@@ -6,7 +6,8 @@ from contextlib import nullcontext
 from functools import lru_cache
 import shutil
 
-from PySide6.QtCore import QByteArray, QDir, QEvent, QPointF, QRect, QRectF, QSize, Qt, QThreadPool, QTimer, Slot
+from PySide6.QtCore import (QByteArray, QDir, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt,
+                            QThreadPool, QTimer, Slot)
 from PySide6.QtGui import (QColor, QIcon, QKeySequence, QPainter, QPainterPath, QPixmap,
                            QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextFormat)
 from PySide6.QtSvg import QSvgRenderer
@@ -178,6 +179,189 @@ def _render_pixmap(source, color, dpr, size):
     return pixmap
 
 
+class WorkspaceDragPreview(QWidget):
+    """拖动右栏时铺在整块分栏上的位图预览：面板边缘**真的**跟着指针走。
+
+    为什么不直接改宽度：一次真实改宽要把两栏重画一遍，真机实测 44ms（空会话）
+    ～67ms（40 条消息），而一帧预算只有 16.7ms —— 60Hz 的指针永远跟不住，
+    录屏逐帧量到面板只有 14.5 次/秒的更新、中位步长 18px（2026-11-15）。
+
+    这里换成"快照 + 只重画边界条带"：
+
+    * 拖动开始时把两栏各抓一张位图（合计约 30ms，一次）；
+    * 左栏内容锚在左外缘，右栏快照**贴着分界线**画（面板是左对齐排版：
+      标签栏、动作行都贴左，内容跟着边缘走才像"真的在拖面板"）。
+      早期版本把右栏快照锚在右外缘，结果变宽时边界与内容之间露出一段
+      空白底色、变窄时把标签栏拦腰截断（2026-11-16 用户录屏指出的就是这两样）；
+    * 落点变化只重画新旧两段快照扫过的区域；
+    * 松手才 flush 一次真实布局，内容在那一次里按新宽度重新换行。
+
+    分界线移动后露出来的空白（快照没盖到的右端）底色用快照自己的像素采，
+    所以深浅色主题、壁纸都不会在这儿露出窗口背景。
+    """
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName('workspaceDragPreview')
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self._left = None
+        self._right = None
+        self._left_size = QSize()
+        self._right_size = QSize()
+        self._left_ground = QColor(Qt.GlobalColor.transparent)
+        self._right_ground = QColor(Qt.GlobalColor.transparent)
+        self._split = 0
+        self.hide()
+
+    @property
+    def split(self):
+        """当前预览落点（左侧栏宽度，分栏坐标）。"""
+        return self._split
+
+    def begin(self, splitter, use_screen=False):
+        """抓两栏快照并铺开；抓不到（隐藏/空尺寸/空图）返回 False。
+
+        `use_screen`：这一栏里 Chromium 在前面时置 True——它自己的合成器
+        不归 Qt 管，`grab()` 常常拿到黑图，改从屏幕上取：内容反正已经被
+        DWM 合成到屏幕上了，抓自己窗口那块区域就等于抓到了网页。
+        """
+        left, right = splitter.widget(0), splitter.widget(1)
+        if left is None or right is None or left.isHidden() or right.isHidden():
+            return False
+        if min(left.width(), right.width(), left.height(), right.height()) <= 0:
+            return False
+        grabbed = self._screen_grab(left, right) if use_screen else None
+        if use_screen and grabbed is None:
+            # 抓屏都拿不到时宁可不预览：退回 grab() 只会抓到一张黑图。
+            return False
+        left_pixmap = self._snap(left, grabbed)
+        right_pixmap = self._snap(right, grabbed)
+        if left_pixmap is None or right_pixmap is None:
+            return False
+        self._left, self._right = left_pixmap, right_pixmap
+        # 尺寸按逻辑像素记：pixmap 的宽是设备像素（150% 屏上要除以 dpr），
+        # 而 drawPixmap 的落点算的是逻辑坐标。
+        self._left_size, self._right_size = left.size(), right.size()
+        self._left_ground = self._ground(left_pixmap)
+        self._right_ground = self._ground(right_pixmap)
+        host = self.parentWidget()
+        origin = splitter.mapTo(host, QPoint(0, 0))
+        self.setGeometry(origin.x(), origin.y(), splitter.width(), splitter.height())
+        self._split = splitter.sizes()[0]
+        self.update()
+        self.show()
+        self.raise_()
+        return True
+
+    @staticmethod
+    def _snap(widget, grabbed):
+        """单栏快照。抓屏路径失败就整体失败（黑快照不如预告线）。"""
+        if grabbed is not None:
+            full, origin, dpr = grabbed
+            corner = widget.mapToGlobal(QPoint(0, 0))
+            rect = QRect(round((corner.x() - origin.x()) * dpr),
+                         round((corner.y() - origin.y()) * dpr),
+                         round(widget.width() * dpr), round(widget.height() * dpr))
+            if rect.isEmpty() or not QRect(0, 0, full.width(), full.height()).contains(rect):
+                return None
+            pixmap = full.copy(rect)
+            return None if pixmap.isNull() else pixmap
+        pixmap = widget.grab()
+        return None if pixmap.isNull() else pixmap
+
+    @staticmethod
+    def _screen_grab(left, right):
+        """从屏幕上抓两栏的包围矩形（一次 BitBlt，供 `_snap` 裁两块）。
+
+        Chromium 的画面不归 Qt 管，`grab()` 拿不到（黑图）；但它已经被 DWM
+        合成到屏幕上了，抓自己窗口那块区域就等于抓到了网页。区域重载吃
+        逻辑像素、返回带 DPR 的 pixmap（实测 400 逻辑px → 600 物理 px）。
+        """
+        screen = left.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return None
+        origin = left.mapToGlobal(QPoint(0, 0))
+        far = right.mapToGlobal(QPoint(right.width(), right.height()))
+        area = QRect(origin, far).normalized()
+        if area.isEmpty():
+            return None
+        pixmap = screen.grabWindow(0, area.x(), area.y(), area.width(), area.height())
+        if pixmap.isNull():
+            return None
+        return pixmap, origin, pixmap.devicePixelRatio() or 1.0
+
+    @staticmethod
+    def _ground(pixmap):
+        """快照的底色：取贴中段那一列靠下的像素，避开文字与图标。"""
+        image = pixmap.toImage()
+        if image.isNull() or image.width() < 1 or image.height() < 1:
+            return QColor(Qt.GlobalColor.transparent)
+        return image.pixelColor(image.width() // 2, max(0, image.height() - 3))
+
+    def set_split(self, position):
+        """把分界线挪到 `position`，重画新旧两段快照扫过的区域。
+
+        右栏快照贴着分界线画，落点一变整段快照都平移了：脏区必须盖住
+        新旧两个落点上的快照并集，只画 |delta| 竖带会在旧落点留下残影。
+        """
+        position = max(0, min(int(position), max(0, self.width())))
+        previous, self._split = self._split, position
+        if previous == position:
+            return
+        low, high = (previous, position) if previous <= position else (position, previous)
+        right = min(self.width(), high + self._right_size.width())
+        self.update(QRect(low, 0, right - low, self.height()))
+
+    def finish(self):
+        self.hide()
+        self._left = self._right = None
+
+    def paintEvent(self, event):
+        left, right = self._left, self._right
+        if left is None or right is None:
+            return
+        split = self._split
+        height = self.height()
+        with QPainter(self) as painter:
+            painter.fillRect(QRect(0, 0, split, height), self._left_ground)
+            painter.fillRect(QRect(split, 0, self.width() - split, height), self._right_ground)
+            painter.setClipRect(QRect(0, 0, split, height))
+            painter.drawPixmap(QPoint(0, 0), left)
+            painter.setClipRect(QRect(split, 0, self.width() - split, height))
+            # 右栏快照贴着分界线：面板内容左对齐排版，拖动时内容跟着边缘走。
+            # 面板变宽超出快照的右端由上面的 right_ground 兜底（面板右缘本来
+            # 就是留白），松手后那一段由真实布局按新宽度重新排出。
+            painter.drawPixmap(QPoint(split, 0), right)
+
+
+class WorkspaceDragGuide(QWidget):
+    """拖动右栏时那条 2px 预告线：面板本身一动不动。
+
+    现在它是**兜底**（见 `WorkspaceDragPreview`）：网页页在前、快照拿不到、
+    面板隐藏/展开这些情况才用它。成本与位图预览同一量级（真机各约 2.1ms/步），
+    但位图预览能让面板边缘真的跟着指针走，所以优先走那条路。
+
+    为什么不逐帧直接改宽度：右栏每改一次宽度都要重排/重画整棵工作台子树。
+    真机实测 44ms（空会话）～67ms（40 条消息），一帧预算只有 16.7ms —— 60Hz 的
+    指针**物理上**跟不住。2026-11-15 录屏逐帧量出来是：拖动中面板只有 14.5 次/秒
+    的更新，中位步长 18px，2/5 的帧是重复帧，19 次 66ms 冻结、5 次 100ms、
+    1 次 133ms，单帧最大跳 100px（步进卡顿 + 追不上就跳）。
+    """
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName('workspaceDragGuide')
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setFixedWidth(2)
+        self.hide()
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.fillRect(self.rect(), theme.token_color('focus'))
+
+
 class WorkspaceEdge(QWidget):
     """A thin divider with a stable drag target, including in expanded mode.
 
@@ -198,12 +382,20 @@ class WorkspaceEdge(QWidget):
         self._awaiting_rejoin = False
         # 会话列第一次被拖到下限时，指针的横坐标：收起距离从这里开始量。
         self._collapse_origin = None
+        # 「落位线」：拖动期间只移动它，松手才真的改宽度（见 WorkspaceDragGuide）。
+        self._guide = None
+        # 位图预览：能用就用它（面板边缘真跟手），用不了才退回落位线。
+        self._preview_panel = None
+        self._preview_live = False
 
     def mousePressEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton:
             return super().mousePressEvent(event)
         splitter = self.parentWidget().host.workspace_splitter
         splitter.cancel_resize()
+        # 上一次拖动若没收干净（失焦/被抢走 grab），这里把指示器一并作废。
+        self._hide_preview()
+        self._hide_guide()
         self._drag_x = event.globalPosition().x()
         self._drag_left = splitter.sizes()[0]
         self._drag_offset = self._drag_x - self.mapToGlobal(self.rect().topLeft()).x()
@@ -231,6 +423,8 @@ class WorkspaceEdge(QWidget):
             # catch up to the restored edge before shrinking the panel again.
             splitter.remember_width(splitter.maximum_workspace_width())
             splitter.cancel_resize()
+            self._hide_preview()
+            self._hide_guide()
             workspace.toggle_expanded()
             self._drag_left = splitter.sizes()[0]
             self._drag_x = self.mapToGlobal(self.rect().topLeft()).x() + self._drag_offset
@@ -242,9 +436,12 @@ class WorkspaceEdge(QWidget):
             self._awaiting_rejoin = False
         left = round(self._drag_left + x - self._drag_x)
         floor = self._column_floor(splitter)
-        # 先照常请求宽度：splitter 内部会把它夹到可用范围，会话列因此总能
-        # 缩到下限（这一步也是"拖动时有实时宽度反馈"的来源）。
-        splitter.request_resize(left)
+        # 记下指针要求的位置，但**不**在这一帧动面板：一次真实的改宽度要把两栏
+        # 重画一遍（真机 44–67ms，一帧预算 16.7ms），逐帧跟随必然退化成 14.5
+        # 次/秒的步进 + 60~130ms 冻结（2026-11-15 录屏逐帧量到的就是这组数）。
+        # 拖动期间铺一张位图预览（单步 1.08ms，面板边缘真跟手），松手才落位。
+        splitter.hold_resize(left)
+        self._preview(splitter, left)
         if left > floor:
             # 还在能正常调宽的区间：每次回到这里都作废之前累计的收起距离，
             # 这样"拖过去又拖回来"不会攒出一次意外的收起。
@@ -264,6 +461,8 @@ class WorkspaceEdge(QWidget):
             if self._collapse_origin - x >= WORKSPACE_COLLAPSE_PULL:
                 splitter.cancel_resize()
                 splitter.remember_width(splitter.maximum_workspace_width())
+                self._hide_preview()
+                self._hide_guide()
                 workspace.toggle_expanded()
                 # A separate reverse threshold prevents boundary jitter and
                 # keeps subsequent dragging relative to this snap position.
@@ -280,6 +479,91 @@ class WorkspaceEdge(QWidget):
         available = max(1, splitter.width() - splitter.handleWidth())
         return max(splitter.getRange(1)[0], available - splitter.maximum_workspace_width())
 
+    def _preview(self, splitter, width):
+        """拖动期间给指针一个可见的落点。
+
+        首选位图预览：面板本体按快照跟手（单步 1.08ms）。只有在两栏快照
+        完全抓不到（面板隐藏/展开、抓屏也失败）时才退回一根 2px 预告线。
+        """
+        workspace = self.parentWidget()
+        if workspace.expanded or workspace.isHidden() or not self.isVisible():
+            self._hide_preview()
+            self._hide_guide()
+            return
+        if self._bitmap_preview(workspace, splitter, width):
+            self._hide_guide()
+            return
+        self._hide_preview()
+        self._guide_preview(splitter, width)
+
+    def _bitmap_preview(self, workspace, splitter, width):
+        """铺位图预览；两栏快照都抓不到时返回 False（调用方退回预告线）。"""
+        needs_screen = self._preview_needs_screen(workspace)
+        if not self._preview_live:
+            preview = self._preview_panel
+            if preview is None:
+                preview = WorkspaceDragPreview(workspace.host)
+                self._preview_panel = preview
+            if not preview.begin(splitter, use_screen=needs_screen):
+                return False
+            self._preview_live = True
+        elif self._preview_panel.size() != splitter.size():
+            # 窗口在拖动中途变了尺寸：旧快照的坐标已经对不上，作废后这一帧重抓。
+            if not self._preview_panel.begin(splitter, use_screen=needs_screen):
+                self._hide_preview()
+                return False
+        self._preview_panel.set_split(width)
+        return True
+
+    @staticmethod
+    def _preview_needs_screen(workspace):
+        """网页页在前时位图快照要改走抓屏路径。
+
+        Chromium 的渲染走自己的合成器（内层 QQuickWidget），`grab()` 拿到的
+        往往是黑图；但画面已经被 DWM 合成到屏幕上了，抓屏照样拿得到——
+        所以这不是放弃预览的理由，只是换一条快照来源。
+        """
+        browser = getattr(workspace.host.file_workspace, 'browser_page', None)
+        if browser is None:
+            return False
+        view = getattr(browser, 'view', None)
+        if view is None or not view.isVisible():
+            return False
+        pages = getattr(browser, 'pages', None)
+        return pages is None or pages.currentWidget() is view
+
+    def _guide_preview(self, splitter, width):
+        """把待落位的分栏位置画成一根预告线；面板本身保持不动。"""
+        workspace = self.parentWidget()
+        host = workspace.host
+        edge = splitter.mapTo(host, QPoint(width, 0)).x()
+        top = splitter.mapTo(host, QPoint(0, 0)).y()
+        guide = self._ensure_guide()
+        guide.setGeometry(edge - 1, top, 2, max(1, splitter.height()))
+        if not guide.isVisible():
+            guide.show()
+            guide.raise_()
+
+    def _hide_preview(self):
+        self._preview_live = False
+        if self._preview_panel is not None:
+            self._preview_panel.finish()
+
+    def drag_target(self):
+        """拖动指示器当前落在哪个分栏位置（左侧栏宽度）；没有指示器返回 None。"""
+        if self._preview_live and self._preview_panel is not None:
+            return self._preview_panel.split
+        return None
+
+    def _ensure_guide(self):
+        if self._guide is None:
+            self._guide = WorkspaceDragGuide(self.parentWidget().host)
+        return self._guide
+
+    def _hide_guide(self):
+        if self._guide is not None and self._guide.isVisible():
+            self._guide.hide()
+
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self._drag_x is not None:
             self._end_drag(commit=True)
@@ -291,9 +575,15 @@ class WorkspaceEdge(QWidget):
         if self._drag_x is not None:
             splitter = self.parentWidget().host.workspace_splitter
             if commit:
+                # 先落位、后收预览：落位是一次同步布局，这一轮事件循环里的
+                # 重画发生在这之后——收早一帧会让旧布局在预览底下闪现。
+                # flush_resize 落位的就是拖动期间 hold_resize 记住的那一个位置：
+                # 指针怎么走，松手后就落在哪儿（面板只在这一次重排）。
                 splitter.flush_resize()
             else:
                 splitter.cancel_resize()
+        self._hide_preview()
+        self._hide_guide()
         self._drag_x = None
         self._awaiting_rejoin = False
         self._collapse_origin = None
@@ -743,6 +1033,15 @@ class WorkspaceSplitter(QSplitter):
         self._pending_position = int(position)
         if not self._resize_timer.isActive():
             self._resize_timer.start()
+
+    def hold_resize(self, position):
+        """记下指针要求的位置但**不动**面板：拖动期间只跟预告线，松手才落位。
+
+        与 `request_resize` 共用 `_pending_position`，所以隐藏面板、展开、
+        失焦这些"作废悬挂拖拽"的闸门一处都不用改。
+        """
+        self._resize_timer.stop()
+        self._pending_position = int(position)
 
     def flush_resize(self):
         self._resize_timer.stop()
