@@ -497,3 +497,51 @@ def test_reopened_unread_supplement_appears_in_the_conversation_and_keeps_attach
     row.edit_button.click()
     assert window.input.toPlainText() == 'unread supplement'
     assert window._attached_files == {'clip.mp4': 'video reference'}
+
+
+def test_editing_a_queued_message_turns_the_stop_button_back_into_send(window):
+    """运行中点「编辑」把排队那句塞回输入框，右侧按钮必须立刻换成可点的发送。
+
+    原来 `_input_changed` 带着 `not self.busy`，忙碌时发送钮永远禁用，栈也停在
+    停止页：用户改完这句话，输入框里明明有字，却找不到提交的入口。
+    """
+    from codepulse.desktop.chat.desktop_pending_messages import PendingMessage
+    window._set_chat_mode(True)
+    window.busy = True
+    queued = PendingMessage('先看一下 app.py', {}, {})
+    window._pending_prompt_queue.append(queued)
+    window._sync_pending_messages()
+    QApplication.processEvents()
+    assert window.send_controls.currentWidget() is window.stop_button
+    assert not window.send_button.isEnabled()
+
+    window._edit_pending_message(queued)
+    QApplication.processEvents()
+    assert window.input.toPlainText() == '先看一下 app.py'
+    assert window.send_controls.currentWidget() is window.send_button
+    assert window.send_button.isEnabled()
+
+    # 清空（提交后 / 手动删掉）就收回停止钮：这一轮还在跑。
+    window.input.clear()
+    QApplication.processEvents()
+    assert window.send_controls.currentWidget() is window.stop_button
+    assert not window.send_button.isEnabled()
+    window.busy = False
+
+
+def test_attachments_only_queued_message_also_switches_to_send(window):
+    """只有附件、没有文字时 setPlainText('') 不发 textChanged，按钮也得跟着变。"""
+    from codepulse.desktop.chat.desktop_pending_messages import PendingMessage
+    window._set_chat_mode(True)
+    window.busy = True
+    queued = PendingMessage('', {'notes.md': 'content'}, {})
+    window._pending_prompt_queue.append(queued)
+    window._sync_pending_messages()
+    QApplication.processEvents()
+    assert window.send_controls.currentWidget() is window.stop_button
+
+    window._edit_pending_message(queued)
+    QApplication.processEvents()
+    assert window.send_controls.currentWidget() is window.send_button
+    assert window.send_button.isEnabled()
+    window.busy = False
