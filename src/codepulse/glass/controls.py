@@ -5,11 +5,13 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QPoint, QPointF, Property, QRect, QRectF,
+    QEvent, QPoint, QPointF, Property, QRect, QRectF,
     QSize, Qt, QTimer, Signal,
 )
 from PySide6.QtGui import QColor, QCursor, QFontMetricsF, QIcon, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QFrame, QPushButton, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QFrame, QLineEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+)
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
@@ -756,91 +758,628 @@ class GlassChoicePopup(GlassPopup):
         super().closeEvent(event)
 
 
+# ── 「添加」菜单 ────────────────────────────────────────────────
+#
+# 参考稿（2026-11-16）是一张**紧凑卡**：顶上只有一行 muted 的「添加」当分组
+# 标签，下面几段「＋ 标题」。它不用分隔线与分组块，靠留白和色阶分段，强调色只
+# 出现在段首那个「＋」上。
+#
+# 2026-11-16 之后行里**只有标题**：右侧那列灰色说明（「图片、PDF、Word、Excel」
+# 「进入或退出计划模式」）用户明确不要——它们是每行都在重复同一件事的解释性文
+# 字，把一张动作菜单读成了一页说明。原来的说明文本没有删，降级成 tooltip 与无障
+# 碍描述：禁用行为什么禁用、连接器有几条，悬停时才说。
+#
+# 没有说明列以后宽度改成**贴内容**：卡宽 = 最长标题 + 图标列 + 两侧留白，只在
+# [ADD_CARD_MIN_WIDTH, ADD_CARD_WIDTH] 之间夹一次。仍是浮层而不是输入区的延伸，
+# 长文件名（引用列表）最多撑到上限后被省略。
+ADD_CARD_WIDTH = 320
+ADD_CARD_MIN_WIDTH = 176
+ADD_ROW_HEIGHT = 34
+# 行块（悬停/焦点底色）相对卡内沿的额外内缩：灰块要比卡片小一圈才读成"行"。
+ADD_ROW_INSET = 6
+ADD_ROW_RADIUS = 8
+# 段首「＋」占的列宽，以及它到标题的间距。
+ADD_ICON_COLUMN = 22
+ADD_ICON_GAP = 10
+# 标题右侧的留白（没有说明列了，这段就是纯留白）；有状态点再让出一格。
+ADD_TITLE_PAD = 14
+ADD_STATE_DOT = 12
+# 分组线的上下留白：比行内距大一档，菜单才读成"几段"而不是"一串"。
+ADD_RULE_MARGIN = 4
+ADD_RULE_HEIGHT = 1 + 2 * ADD_RULE_MARGIN
+
+
+class AddMenuRule(QWidget):
+    """段与段之间的细分隔线：只画一条 hairline，不参与命中与焦点。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        set_ui_height(self, ADD_RULE_HEIGHT)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            y = self.height() / 2
+            painter.setPen(QPen(theme.token_color("hairline"), 1))
+            painter.drawLine(QPointF(12, y), QPointF(self.width() - 12, y))
+
+
 class GlassAddRow(QPushButton):
-    def __init__(self, icon, title, english, detail, callback, parent):
+    """一行「＋ 标题」，行尾可选一枚状态点。
+
+    背景、加号、标题与状态点全部自绘：QPushButton 的样式表画不了"标题随可用
+    宽度省略"，也画不了行尾那枚状态点。`state="on"` 时行尾点一枚强调色圆点
+    ——计划模式这类"开着"的状态要回显在入口上，不能只留在工具条的徽标里。
+
+    构造参数里的 `detail` 不再画在行里（用户 2026-11-16 砍掉了右侧的说明列），
+    只作为 tooltip 与无障碍描述：悬停能读到"为什么这一行是灰的"、"连接器有几
+    条"，屏幕上则保持一行一个动作。
+    """
+
+    def __init__(self, icon, title, english, detail, callback, parent, *,
+                 enabled=True, state=None):
         super().__init__(parent)
         self.title, self.english, self.detail = title, english, detail
+        self.state = state
         self.title_font = popup_font(14, 500)
+        # `theme.refresh_popup_fonts` 按行内 font 的 pixelSize 重算字号；detail_font
+        # 留着是给刷新路径与既有测试用的同一个量（说明文字本身不再绘制）。
         self.detail_font = popup_font(13)
         self.setFont(self.title_font)
-        self.setIcon(QIcon(str(ASSETS_DIR / f"add-{icon}.svg")))
-        set_ui_height(self, 36)
+        set_ui_height(self, ADD_ROW_HEIGHT)
+        # 宽度只能由弹层决定：QPushButton 的 sizeHint 跟着文本走，一条长路径能把
+        # 卡片撑得比窗口还宽，标题就再也不会被省略。
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(title)
+        self.setAccessibleDescription(detail)
         self.setToolTip(detail)
+        self.setEnabled(bool(enabled))
         self.clicked.connect(lambda: parent.choose(callback))
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-            if self.underMouse() or self.hasFocus():
+            block = theme.inside_stroke_rect(painter, self.rect(), 2.0)
+            if self.isEnabled() and (self.underMouse() or self.hasFocus()):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("hover"))
-                painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 2.0), 5, 5)
-            painter.setPen(theme.token_color("accent"))
-            painter.setFont(typography.control_font(19))
-            typography.draw_text_centred(painter, QRectF(12, 0, 22, self.height()), "+",
-                                         Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+                painter.drawRoundedRect(block, ADD_ROW_RADIUS, ADD_ROW_RADIUS)
+            if self.hasFocus() and getattr(self.parentWidget(), "keyboard_focus", False):
+                # 只有键盘走过来才补一圈内描边：弹层打开时首个可执行行本来就带
+                # 焦点，直接画环会让它看起来"已经被选中"，和参考稿的悬停态混淆。
+                painter.setPen(QPen(theme.token_color("focus"), 1.0))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRoundedRect(block, ADD_ROW_RADIUS, ADD_ROW_RADIUS)
+            enabled = self.isEnabled()
+            if enabled:
+                # 禁用行不画加号：列宽照旧留着，标题不会左右跳，但读起来不再是
+                # "可添加"的动作。
+                painter.setFont(typography.control_font(19))
+                painter.setPen(theme.token_color("accent"))
+                typography.draw_text_centred(
+                    painter, QRectF(11, 0, ADD_ICON_COLUMN, self.height()), "+",
+                    Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+            left = 11 + ADD_ICON_COLUMN + ADD_ICON_GAP
+            # 右边距比说明列时期多留一格：标题现在是行里唯一的字，让它贴到内沿
+            # 会读成"被裁断"。
+            right = ADD_TITLE_PAD + (ADD_STATE_DOT if self.state else 0)
+            title_width = max(1.0, self.width() - left - right)
             painter.setFont(self.title_font)
-            painter.setPen(theme.color(typography.INK))
-            typography.draw_text_centred(painter, QRectF(42, 0, self.width()-54, self.height()), self.title)
-            title_width = painter.fontMetrics().horizontalAdvance(self.title)
-            painter.setPen(theme.color(typography.MUTED))
-            # Action names and their descriptions carry the meaning; no decorative bilingual labels.
-            if self.detail:
-                painter.setFont(self.detail_font)
-                detail_width = painter.fontMetrics().horizontalAdvance(self.detail)
-                left = max(42 + title_width + 12, self.width()-detail_width-15)
-                width = max(0, self.width()-left-15)
-                detail = painter.fontMetrics().elidedText(self.detail, Qt.TextElideMode.ElideRight, width)
-                typography.draw_text_centred(painter, QRectF(left, 0, width, self.height()), detail,
-                                             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            painter.setPen(theme.token_color("ink" if enabled else "faint"))
+            typography.draw_text_centred(
+                painter, QRectF(left, 0, title_width, self.height()),
+                elide(self.title, self.title_font, title_width))
+            if self.state:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(theme.token_color("accent" if enabled else "faint"))
+                painter.drawEllipse(QPointF(self.width() - ADD_TITLE_PAD - 3, self.height() / 2),
+                                    2.6, 2.6)
+
+    def keyPressEvent(self, event):
+        if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space}:
+            if self.isEnabled():
+                self.click()
+            event.accept()
+            return
+        parent = self.parentWidget()
+        if parent is not None:
+            parent.keyPressEvent(event)
+            return
+        super().keyPressEvent(event)
 
 
 class GlassAddPopup(GlassPopup):
-    corner_radius = 12
+    """「添加」菜单：一行标题 + 若干行，`None` 表示一段之间的细分隔线。
 
-    def __init__(self, owner, actions, width, heading="添加"):
+    `actions` 每项三种写法：
+
+    * 五元组 ``(icon, title, english, detail, callback)``——旧写法，保留；
+    * 字典——需要禁用或状态回显时用：``icon`` / ``title`` / ``detail`` /
+      ``callback`` / ``enabled`` / ``state``（``"on"`` 画行尾状态点）；
+    * ``None``——分隔线。
+
+    `width` 只是上限（调用方通常传输入卡宽度）；卡片实际宽度贴着最长的标题
+    收（见 `_card_width`），夹在 `ADD_CARD_MIN_WIDTH` 与 `ADD_CARD_WIDTH` 之间：
+    它是一张浮层，不是输入区的延伸。
+    """
+
+    corner_radius = 12
+    # 类级默认值：`GlassSessionPopup` 继承本类但自己走 `GlassPopup.__init__`，
+    # 这两个字段在它身上不存在——收起时（hideEvent/closeEvent）读不到就会在
+    # Qt 的事件回调里抛 AttributeError，表现为整进程 access violation。
+    on_close = None
+    _close_notified = False
+    keyboard_focus = False
+
+    @staticmethod
+    def _card_width(actions, width=None):
+        """按最长标题定宽：图标列 + 标题 + 右侧留白 + 两侧内沿，再夹到上下限。"""
+        titles, has_state = [], False
+        for entry in actions:
+            if entry is None:
+                continue
+            if isinstance(entry, dict):
+                titles.append(entry.get("title", ""))
+                has_state = has_state or bool(entry.get("state"))
+            else:
+                titles.append(entry[1])
+        metrics = QFontMetricsF(popup_font(14, 500))
+        widest = max((metrics.horizontalAdvance(title) for title in titles), default=0.0)
+        needed = (2 * (POPUP_MARGIN + ADD_ROW_INSET) + 11 + ADD_ICON_COLUMN + ADD_ICON_GAP
+                  + widest + ADD_TITLE_PAD + (ADD_STATE_DOT if has_state else 0))
+        limit = ui_px(ADD_CARD_WIDTH) if width is None else min(ui_px(ADD_CARD_WIDTH), int(width))
+        return int(max(min(limit, needed), min(ui_px(ADD_CARD_MIN_WIDTH), limit)))
+
+    def __init__(self, owner, actions, width=None, heading="添加", *, on_close=None):
         super().__init__(owner, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
-        self.setFixedWidth(min(ui_px(POPUP_MAX_WIDTH), width))
+        self.on_close = on_close
+        self._close_notified = False
+        # 行内的焦点描边只在"用键盘走过来的"时候画，见 GlassAddRow.paintEvent。
+        self.keyboard_focus = False
+        self.setFixedWidth(self._card_width(actions, width))
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(*([POPUP_MARGIN+6]*4))
+        inset = POPUP_MARGIN + ADD_ROW_INSET
+        layout.setContentsMargins(inset, POPUP_MARGIN + 6, inset, POPUP_MARGIN + 6)
         layout.setSpacing(2)
         heading_label = label(heading, "muted")
-        heading_label.setContentsMargins(12, 0, 0, 0)
-        theme.style_widget(heading_label, "color:@muted; font-size:14px;")
-        set_ui_height(heading_label, 24)
+        heading_label.setContentsMargins(3, 0, 0, 0)
+        theme.style_widget(heading_label, "color:@muted; font-size:13px;")
+        set_ui_height(heading_label, 20)
         layout.addWidget(heading_label)
-        self.rows = []
-        for icon, title, english, detail, callback in actions:
-            row = GlassAddRow(icon, title, english, detail, callback, self)
+        self.rows, self.rules = [], []
+        for entry in actions:
+            if entry is None:
+                rule = AddMenuRule(self)
+                layout.addWidget(rule)
+                self.rules.append(rule)
+                continue
+            if isinstance(entry, dict):
+                row = GlassAddRow(entry.get("icon", ""), entry.get("title", ""), "",
+                                  entry.get("detail", ""), entry.get("callback", lambda: None),
+                                  self, enabled=entry.get("enabled", True),
+                                  state=entry.get("state"))
+            else:
+                icon, title, english, detail, callback = entry
+                row = GlassAddRow(icon, title, english, detail, callback, self)
             layout.addWidget(row)
             self.rows.append(row)
-        self.setFixedHeight(2*(POPUP_MARGIN+6) + ui_px(24) + len(self.rows)*ui_px(36) + len(self.rows)*2)
+        items = 1 + len(self.rows) + len(self.rules)
+        self.setFixedHeight(2 * (POPUP_MARGIN + 6) + ui_px(20)
+                            + ui_px(ADD_ROW_HEIGHT) * len(self.rows)
+                            + ui_px(ADD_RULE_HEIGHT) * len(self.rules)
+                            + 2 * max(0, items - 1))
 
     def showEvent(self, event):
         super().showEvent(event)
-        if self.rows:
-            self.rows[0].setFocus()
+        self.keyboard_focus = False
+        enabled = self.enabled_rows()
+        if enabled:
+            enabled[0].setFocus(Qt.FocusReason.PopupFocusReason)
+
+    def enabled_rows(self):
+        return [row for row in self.rows if row.isEnabled()]
 
     def choose(self, callback):
         self.close()
         callback()
 
+    def notify_closed(self):
+        """收起只通知一次：`close()` 与 Qt 自己收起弹层都可能走到这里。"""
+        if self._close_notified:
+            return
+        self._close_notified = True
+        if self.on_close is not None:
+            self.on_close()
+
     def closeEvent(self, event):
-        owner = self.parentWidget().window()
-        if getattr(owner, "_add_menu", None) is self:
-            owner._add_menu = None
+        self.notify_closed()
         super().closeEvent(event)
 
+    def hideEvent(self, event):
+        # Qt 收起 `Qt::Popup` 时只 hide、不发 closeEvent（见 WhitePopup 的说明），
+        # 所以"菜单已关"这条状态得在 hide 里也记一次。
+        self.notify_closed()
+        super().hideEvent(event)
+
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Escape:
+        key = event.key()
+        if key == Qt.Key.Key_Escape:
             self.close()
             return
-        if event.key() in {Qt.Key.Key_Up, Qt.Key.Key_Down}:
-            current = next((i for i, row in enumerate(self.rows) if row.hasFocus()), 0)
-            self.rows[(current + (1 if event.key() == Qt.Key.Key_Down else -1)) % len(self.rows)].setFocus()
+        rows = self.enabled_rows()
+        if not rows:
+            super().keyPressEvent(event)
+            return
+        if key in {Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Home, Qt.Key.Key_End}:
+            self.keyboard_focus = True
+            current = next((i for i, row in enumerate(rows) if row.hasFocus()), -1)
+            if key == Qt.Key.Key_Home:
+                target = 0
+            elif key == Qt.Key.Key_End:
+                target = len(rows) - 1
+            elif current < 0:
+                target = 0 if key == Qt.Key.Key_Down else len(rows) - 1
+            else:
+                target = (current + (1 if key == Qt.Key.Key_Down else -1)) % len(rows)
+            rows[target].setFocus()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+# ── 技能面板 ────────────────────────────────────────────────────
+#
+# 技能名是英文标识、描述是一整句中文，塞进 320 宽的紧凑卡里只能截成
+# 「分析 git diff 并生成规范的 …」。参考稿给的是另一种形态：更宽的浮层、
+# 每项两行（名称 + 完整描述，描述换行不省略）、顶部一个搜索框、底部两个
+# 管理动作。这里按那个形态单独做面板，不复用「添加」卡的栅格——两者的信息
+# 密度差一个量级，硬套同一套行高只会两边都不合适。
+
+SKILL_CARD_WIDTH = 460
+SKILL_CARD_MIN_WIDTH = 380
+# 列表区最高 336：约七八条两行式技能，再多就滚动，卡片不会顶到屏幕外。
+SKILL_LIST_MAX_HEIGHT = 336
+SKILL_ROW_GAP = 2
+SKILL_BADGE_SIZE = 22
+SKILL_TITLE_HEIGHT = 24
+
+# 徽标配色：按名字取一档软底 + 同色前景。只求"相邻两项颜色不同、能一眼
+# 分开"，不做语义映射（技能类别本来也不稳定）。
+_SKILL_BADGE_TOKENS = ("accent", "positive", "warning", "danger")
+
+
+def _skill_badge_colors(name: str) -> tuple[QColor, QColor]:
+    seed = sum(ord(char) for char in name) if name else 0
+    token = _SKILL_BADGE_TOKENS[seed % len(_SKILL_BADGE_TOKENS)]
+    return theme.token_color(token), theme.token_color(f"{token}_soft")
+
+
+class SkillRow(QPushButton):
+    """技能行：徽标 + 名称 + 完整描述（自动换行，不省略）。
+
+    `detail` 为空时退化成单行动作行（底部「从本地添加技能」「管理技能」），
+    此时用 `glyph` 占徽标位。
+    """
+
+    def __init__(self, title, detail, callback, parent, *, content_width=0,
+                 glyph=None, active=False, on_pick=None):
+        super().__init__(parent)
+        self.title, self.detail, self.active, self.glyph = title, detail, active, glyph
+        self.title_font = popup_font(14, 500)
+        self.detail_font = popup_font(13)
+        self.setFont(self.title_font)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAccessibleName(title)
+        self.setAccessibleDescription(detail)
+        self.setToolTip(title + ("\n" + detail if detail else ""))
+        # 宽度由面板给：QPushButton 的 sizeHint 跟着文本走，一条长描述能把卡片
+        # 撑得比屏幕还宽。
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._content_width = content_width
+        self.setFixedHeight(self.preferred_height())
+        # `on_pick` 是"就地翻转"的路子（技能行）：面板不收起，用户能连着挑
+        # 好几个。不给就走 `choose`——动作行（添加/管理）点完就该关。
+        if on_pick is None:
+            self.clicked.connect(lambda: parent.choose(callback))
+        else:
+            self.clicked.connect(lambda: on_pick(self, callback))
+
+    def _text_width(self):
+        """描述/标题的可用宽度：量高度和绘制必须用同一个数。
+
+        量高时按 26 的内缩、绘制时按 14，就差出 12 px：卡在边界上的那句话
+        会被量成两行、画成一行，行里留下一条看不见的空白（列表里表现为
+        "每隔几行多出一段间距"）。两种宽度都从实际行宽来，就不会分叉。
+        """
+        width = self.width()
+        if width <= 200:      # 构造期还没进布局，宽度是默认值
+            width = self._content_width
+        return max(60.0, width - (10 + SKILL_BADGE_SIZE + 10) - 14)
+
+    def preferred_height(self):
+        if not self.detail:
+            return ui_px(ADD_ROW_HEIGHT)
+        bounds = QFontMetricsF(self.detail_font).boundingRect(
+            QRectF(0, 0, self._text_width(), 4000), int(Qt.TextFlag.TextWordWrap), self.detail)
+        # 上下各 6 的内边距 + 标题一行 + 描述实际行数：描述多长，行就多高。
+        return ui_px(12) + ui_px(SKILL_TITLE_HEIGHT) + round(bounds.height()) + ui_px(4)
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+            block = theme.inside_stroke_rect(painter, self.rect(), 2.0)
+            if self.underMouse() or self.hasFocus():
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(theme.token_color("hover"))
+                painter.drawRoundedRect(block, ADD_ROW_RADIUS, ADD_ROW_RADIUS)
+            if self.hasFocus() and getattr(self.parentWidget(), "keyboard_focus", False):
+                painter.setPen(QPen(theme.token_color("focus"), 1.0))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRoundedRect(block, ADD_ROW_RADIUS, ADD_ROW_RADIUS)
+            top = ui_px(6) if self.detail else 0
+            badge = ui_px(SKILL_BADGE_SIZE)
+            badge_y = top + (ui_px(SKILL_TITLE_HEIGHT) - badge) / 2
+            if self.glyph:
+                painter.setFont(typography.control_font(19))
+                painter.setPen(theme.token_color("accent"))
+                typography.draw_text_centred(
+                    painter, QRectF(10, top, badge, ui_px(SKILL_TITLE_HEIGHT)), self.glyph,
+                    Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+            else:
+                foreground, background = _skill_badge_colors(self.title)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(background)
+                painter.drawRoundedRect(QRectF(10, badge_y, badge, badge), 6, 6)
+                painter.setFont(popup_font(12, 600))
+                painter.setPen(foreground)
+                initial = (self.title[:1] or "?").upper()
+                typography.draw_text_centred(
+                    painter, QRectF(10, badge_y, badge, badge), initial,
+                    Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+            left = 10 + badge + 10
+            right = 26 if self.active else 10
+            title_width = max(1.0, self._text_width() + 14 - right)
+            painter.setFont(self.title_font)
+            painter.setPen(theme.token_color("ink"))
+            typography.draw_text_centred(
+                painter, QRectF(left, top, title_width, ui_px(SKILL_TITLE_HEIGHT)),
+                elide(self.title, self.title_font, title_width))
+            if self.detail:
+                painter.setFont(self.detail_font)
+                painter.setPen(theme.token_color("muted"))
+                painter.drawText(
+                    QRectF(left, top + ui_px(SKILL_TITLE_HEIGHT), self._text_width(),
+                           self.height() - top - ui_px(SKILL_TITLE_HEIGHT)),
+                    int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+                        | Qt.TextFlag.TextWordWrap),
+                    self.detail)
+            if self.active:
+                x, y = self.width() - 18, top + ui_px(SKILL_TITLE_HEIGHT) / 2
+                painter.setPen(QPen(theme.token_color("accent"), 1.5))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawLine(QPointF(x - 4, y), QPointF(x - 1, y + 3))
+                painter.drawLine(QPointF(x - 1, y + 3), QPointF(x + 5, y - 4))
+
+    def keyPressEvent(self, event):
+        if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space}:
+            self.click()
+            event.accept()
+            return
+        parent = self.parentWidget()
+        if parent is not None:
+            parent.keyPressEvent(event)
+            return
+        super().keyPressEvent(event)
+
+
+class SkillPanel(GlassPopup):
+    """技能面板：搜索 + 可滚动列表 + 底部管理动作。
+
+    `skills` 每项：``name`` / ``detail`` / ``active`` / ``callback``。
+    与「添加」卡共用同一条收起通知路径（`on_close` 只发一次）。
+    """
+
+    corner_radius = 12
+    on_close = None
+    _close_notified = False
+    keyboard_focus = False
+
+    def __init__(self, owner, skills, width=None, *, heading="技能",
+                 install=None, manage=None, on_close=None, max_list_height=None):
+        super().__init__(owner, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self.on_close = on_close
+        self._close_notified = False
+        self.keyboard_focus = False
+        # 列表上限既受设计高度约束，也要给屏幕留位置：小屏上 336 的列表会
+        # 让整张卡从输入框一直顶到屏幕顶。
+        self._max_list_height = min(ui_px(SKILL_LIST_MAX_HEIGHT),
+                                    int(max_list_height) if max_list_height else 10**6)
+        limit = ui_px(SKILL_CARD_WIDTH)
+        requested = (limit if width is None
+                     else max(ui_px(SKILL_CARD_MIN_WIDTH), min(int(width), limit)))
+        self.setFixedWidth(requested)
+        inset = POPUP_MARGIN + ADD_ROW_INSET
+        self._content_width = requested - 2 * inset - 12
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(inset, POPUP_MARGIN + 6, inset, POPUP_MARGIN + 6)
+        layout.setSpacing(4)
+        heading_label = label(heading, "muted")
+        heading_label.setContentsMargins(3, 0, 0, 0)
+        theme.style_widget(heading_label, "color:@muted; font-size:13px;")
+        set_ui_height(heading_label, 20)
+        layout.addWidget(heading_label)
+        self.heading = heading_label
+        self._heading_base = heading
+
+        self.search = QLineEdit(self)
+        self.search.setPlaceholderText("搜索技能")
+        self.search.setClearButtonEnabled(True)
+        self.search.setFixedHeight(ui_px(32))
+        theme.style_widget(
+            self.search,
+            "QLineEdit { background:@hover; border:none; border-radius:8px;"
+            " padding:0 10px; color:@ink; font-size:13px; }")
+        self.search.textChanged.connect(self.filter_rows)
+        self.search.installEventFilter(self)
+        layout.addWidget(self.search)
+
+        self.scroll = QScrollArea(self)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.viewport().setAutoFillBackground(False)
+        content = QWidget()
+        content.setAutoFillBackground(False)
+        rows_layout = QVBoxLayout(content)
+        rows_layout.setContentsMargins(0, 0, 0, 0)
+        rows_layout.setSpacing(ui_px(SKILL_ROW_GAP))
+        self.rows = []
+        for entry in skills:
+            row = SkillRow(entry["name"], entry.get("detail", ""), entry["callback"], self,
+                           content_width=self._content_width, active=entry.get("active", False),
+                           on_pick=self._pick)
+            self.rows.append(row)
+            rows_layout.addWidget(row)
+        rows_layout.addStretch(1)
+        self.scroll.setWidget(content)
+        layout.addWidget(self.scroll)
+
+        self.actions = []
+        if install is not None or manage is not None:
+            layout.addWidget(AddMenuRule(self))
+            if install is not None:
+                self.actions.append(self._action("从本地添加技能", "+", install))
+            if manage is not None:
+                self.actions.append(self._action("管理技能", "◎", manage))
+            for row in self.actions:
+                layout.addWidget(row)
+        self._sync_heading()
+        self._sync_list_height()
+
+    def _action(self, title, glyph, callback):
+        return SkillRow(title, "", callback, self, content_width=self._content_width, glyph=glyph)
+
+    def filter_rows(self, text):
+        needle = text.strip().casefold()
+        for row in self.rows:
+            # 名称与描述都参与匹配：只背得出"图像处理"这种描述词的用户，
+            # 也应该能把 buddy-image-processing 筛出来。
+            haystack = f"{row.title} {row.detail}".casefold()
+            row.setVisible(not needle or needle in haystack)
+        self._sync_list_height()
+
+    def _sync_list_height(self):
+        visible = [row for row in self.rows if not row.isHidden()]
+        total = sum(row.height() for row in visible)
+        total += round(ui_px(SKILL_ROW_GAP) * max(0, len(visible) - 1))
+        floor = ui_px(ADD_ROW_HEIGHT) if visible else ui_px(28)
+        self.scroll.setFixedHeight(min(self._max_list_height, max(floor, total)))
+        # `adjustSize()` 只按 sizeHint 增宽增高，过滤后要收回来得自己重设高度：
+        # 否则卡片保留上一次的尺寸，列表下面挂一块空白。
+        self.layout().activate()
+        self.setFixedHeight(self.layout().sizeHint().height())
+
+    def enabled_rows(self):
+        return [row for row in [*self.rows, *self.actions]
+                if not row.isHidden() and row.isEnabled()]
+
+    def choose(self, callback):
+        self.close()
+        callback()
+
+    def _pick(self, row, callback):
+        """技能行：就地翻转，面板不收起。
+
+        装技能很少只装一个——关掉面板再开一次是白白打断。勾选态本身就是
+        回执，所以这里不再弹提示条：浮层上再叠一条反而挡住下一行。
+        `callback` 返回真实状态（预算不够时激活会失败），面板以它为准。
+        """
+        wanted = not row.active
+        typing = self.search.hasFocus()
+        result = callback(wanted)
+        row.active = wanted if result is None else bool(result)
+        row.update()
+        self._sync_heading()
+        # 正在搜索框里筛技能的人，点一行只是想装它：焦点别被按钮抢走，
+        # 不然接着敲的两个字就落进空气里了。键盘上下选行时搜索框本来没有
+        # 焦点，这里自然也不会把焦点环从那一行挪开。
+        if typing:
+            self.search.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def active_count(self):
+        return sum(1 for row in self.rows if row.active)
+
+    def _sync_heading(self):
+        count = self.active_count()
+        self.heading.setText(
+            self._heading_base if not count else f"{self._heading_base} · 已激活 {count}")
+
+    def notify_closed(self):
+        if self._close_notified:
+            return
+        self._close_notified = True
+        if self.on_close is not None:
+            self.on_close()
+
+    def closeEvent(self, event):
+        self.notify_closed()
+        super().closeEvent(event)
+
+    def hideEvent(self, event):
+        self.notify_closed()
+        super().hideEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.keyboard_focus = False
+        # 行高是按真实宽度量的；真实宽度要进了布局才拿得到，所以这里补一次
+        # 复量，否则构造期按兜底宽度算出来的行高会多留或少留一两行。
+        for row in self.rows:
+            row.setFixedHeight(row.preferred_height())
+        self._sync_list_height()
+        self.search.setFocus(Qt.FocusReason.PopupFocusReason)
+
+    def eventFilter(self, obj, event):
+        if obj is self.search and event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+            if key in {Qt.Key.Key_Down, Qt.Key.Key_Up, Qt.Key.Key_Escape}:
+                self.keyPressEvent(event)
+                return True
+            if key in {Qt.Key.Key_Return, Qt.Key.Key_Enter}:
+                # 回车进搜索结果里的第一条：多条不猜用户想要哪条是空想——
+                # 列表里永远有"最上面那条"，和鼠标点第一行是同一个结果。
+                rows = [row for row in self.rows if not row.isHidden()]
+                if rows:
+                    rows[0].click()
+                return True
+        return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key == Qt.Key.Key_Escape:
+            self.close()
+            return
+        rows = self.enabled_rows()
+        if not rows:
+            super().keyPressEvent(event)
+            return
+        if key in {Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Home, Qt.Key.Key_End}:
+            self.keyboard_focus = True
+            current = next((index for index, row in enumerate(rows) if row.hasFocus()), -1)
+            if key == Qt.Key.Key_Home:
+                target = 0
+            elif key == Qt.Key.Key_End:
+                target = len(rows) - 1
+            elif current < 0:
+                target = 0 if key == Qt.Key.Key_Down else len(rows) - 1
+            else:
+                target = (current + (1 if key == Qt.Key.Key_Down else -1)) % len(rows)
+            rows[target].setFocus()
+            if rows[target] in self.rows:
+                self.scroll.ensureWidgetVisible(rows[target])
             event.accept()
             return
         super().keyPressEvent(event)

@@ -48,6 +48,21 @@ class ActiveSkills:
             self._index.clear()
             self._sources.clear()
 
+    def deactivate(self, name: str) -> bool:
+        """停用单个 Skill，返回是否真的移除。
+
+        删掉中间一条之后 `_index` 里后面的下标全部失效，所以必须重建；只
+        `del` 不重建会让下一次「重复激活同名」写到别人的位置上。
+        """
+        with self._lock:
+            position = self._index.get(name)
+            if position is None:
+                return False
+            del self._entries[position]
+            self._sources.pop(name, None)
+            self._index = {entry.name: index for index, entry in enumerate(self._entries)}
+            return True
+
     def snapshot(self) -> list[ActiveEntry]:
         with self._lock:
             return list(self._entries)

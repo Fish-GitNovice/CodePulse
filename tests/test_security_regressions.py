@@ -106,6 +106,24 @@ def test_skill_reload_retains_disable_and_ownership(tmp_path):
         registry.register_skill_tool(SkillTool(ToolSpec("inspect", [sys.executable], base_dir=tmp_path / "other")))
 
 
+def test_unregistering_a_skill_tool_never_touches_builtins(tmp_path):
+    """停用技能只撤它自己的工具：内置工具即使被同名请求碰到也不能删。"""
+    registry = new_default_registry(tmp_path)
+    registry.register_skill_tool(SkillTool(ToolSpec("inspect", [sys.executable], base_dir=tmp_path)))
+    registry.disable("inspect")
+    assert registry.unregister_skill_tool("inspect") is True
+    assert not registry.has_registered("inspect")
+    # 重新激活同名工具不该被上次的禁用位卡住。
+    registry.register_skill_tool(SkillTool(ToolSpec("inspect", [sys.executable], base_dir=tmp_path)))
+    assert registry.get("inspect") is not None
+
+    builtin = registry.get("run")
+    assert builtin is not None
+    assert registry.unregister_skill_tool("run") is False
+    assert registry.get("run") is builtin
+    assert registry.unregister_skill_tool("no_such_tool") is False
+
+
 def git(root, *args):
     return subprocess.run(["git", "-C", str(root), *args], capture_output=True,
                           check=True, text=True, timeout=20).stdout.strip()

@@ -95,6 +95,30 @@ def test_catalog_validation_and_prompt_adapters(tmp_path):
     assert active.snapshot() == []
 
 
+def test_deactivating_one_skill_keeps_the_others_addressable():
+    """停用中间一条之后，剩下的条目仍按新下标更新正文。
+
+    只 `del` 不重建下标表，下一次「重复激活同名」会写到别人的位置上（或直接
+    越界），表现为两个 Skill 的正文互相串。
+    """
+    active = ActiveSkills()
+    for name in ("alpha", "beta", "gamma"):
+        active.activate(name, f"{name} body")
+
+    assert active.deactivate("beta") is True
+    assert active.names() == ["alpha", "gamma"]
+    assert active.deactivate("beta") is False
+
+    active.activate("gamma", "gamma updated")
+    assert active.names() == ["alpha", "gamma"]
+    assert [entry.body for entry in active.snapshot()] == ["alpha body", "gamma updated"]
+
+    active.activate("delta", "delta body")
+    assert [entry["name"] for entry in active.prompt_entries()] == ["alpha", "gamma", "delta"]
+    assert [entry["body"] for entry in active.prompt_entries()] == [
+        "alpha body", "gamma updated", "delta body"]
+
+
 @pytest.mark.parametrize("body,args,expected", [
     ("hello $ARGUMENTS", "world", "hello world"),
     ("hello", "world", "## User Request"),

@@ -1182,7 +1182,8 @@ def test_add_menu_and_send_include_selected_file(window, tmp_path, monkeypatch):
     monkeypatch.setattr(window, "_choose_files", lambda: called.append(True))
     QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
-    assert [row.title for row in window._add_menu.rows] == ["文件", "目标", "计划", "反馈"]
+    assert [row.title for row in window._add_menu.rows] == [
+        "文件", "目标", "计划", "反馈", "技能", "连接器"]
     # 点「文件」直接进文件选择流程，不再经过「添加文件/打开文件夹」那层子菜单。
     window._add_menu.rows[0].click()
     QApplication.processEvents()
@@ -4596,3 +4597,183 @@ def test_pulse_speed_survives_preference_restore(window, qapp):
     assert window.capability_mode == target
     assert window.topbar.pulse_speed() == CAPABILITY_PULSE_MS[target], \
         "恢复偏好后节奏应跟随 capability_mode，而不是停在构造默认值"
+
+
+def test_add_menu_reflects_plan_mode_and_goal(window):
+    """菜单每次打开都按当前状态重建：计划开着要有状态点，目标要回显摘要。"""
+    window.plan_mode = True
+    window.goal_text = "把桌面端输入法切换做成设置项"
+    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    rows = {row.title: row for row in window._add_menu.rows}
+    assert rows["计划"].state == "on"
+    assert "退出" in rows["计划"].detail
+    assert rows["目标"].detail.startswith("把桌面端输入法")
+    window._add_menu.close()
+    QApplication.processEvents()
+    # 收起后窗口不再持有菜单引用，否则下一次点「＋」会走"关掉再打开"分支。
+    assert window._add_menu is None
+
+
+def test_add_menu_activates_an_installed_skill(window, monkeypatch, tmp_path):
+    """技能行走的是 load_skill 那条链路：热读正文、校验预算、进 ActiveSkills。"""
+    (tmp_path / "skill-demo").mkdir()
+    (tmp_path / "skill-demo" / "SKILL.md").write_text(
+        "---\nname: demo\ndescription: 演示技能\n---\n先读代码再改。", encoding="utf-8")
+
+    class FakeSkill:
+        meta = SimpleNamespace(name="demo", description="演示技能")
+        source_dir = str(tmp_path / "skill-demo")
+        source = "project"
+        tool_specs = []
+        prompt_body = "先读代码再改。"
+
+    monkeypatch.setattr(window, "_skill_catalog", lambda: [FakeSkill()])
+    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    skill_row = next(row for row in window._add_menu.rows if row.title == "技能")
+    assert skill_row.isEnabled()
+    skill_row.click()
+    QApplication.processEvents()
+    menu = window._add_menu
+    assert menu is not None and menu.rows[0].title == "demo"
+    menu.rows[0].click()
+    QApplication.processEvents()
+    assert "demo" in window.active_skills.names()
+
+
+def test_skill_panel_keeps_running_so_several_skills_can_be_turned_on(window, monkeypatch, tmp_path):
+    """面板不收起：连着点两行＝两个都激活，再点回去＝只停用那一个。
+
+    顺带盯住工具这一侧：Skill 声明的工具在激活时进工具表、停用时一起撤，
+    不然模型会对着一份已经离开提示词的说明去调工具。
+    """
+    from codepulse.skills.types import ToolSpec
+
+    class FakeSkill:
+        def __init__(self, name):
+            self.meta = SimpleNamespace(name=name, description=f"{name} 的说明")
+            self.source_dir = str(tmp_path / name)
+            self.source = "project"
+            self.tool_specs = [ToolSpec(f"{name}_tool", [sys.executable, "-c", "pass"],
+                                        base_dir=str(tmp_path / name))]
+
+    for name in ("alpha", "beta"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {name} 的说明\n---\n正文 {name}", encoding="utf-8")
+
+    skills = {name: FakeSkill(name) for name in ("alpha", "beta")}
+    monkeypatch.setattr(window, "_skill_catalog", lambda: list(skills.values()))
+
+    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    next(row for row in window._add_menu.rows if row.title == "技能").click()
+    QApplication.processEvents()
+    panel = window._add_menu
+    assert panel is not None and [row.title for row in panel.rows] == ["alpha", "beta"]
+
+    panel.rows[0].click()
+    QApplication.processEvents()
+    assert panel.isVisible(), "点第一行后面板收起了"
+    panel.rows[1].click()
+    QApplication.processEvents()
+    assert panel.isVisible()
+    assert window.active_skills.names() == ["alpha", "beta"]
+    assert panel.active_count() == 2
+    assert window.skills_registry.get("alpha_tool") is not None
+    # 解锁它需要真的进本轮注册表，而不只是躺在上一个 registry 里。
+    assert [tool.name for tool in window.skill_tools].count("alpha_tool") == 1
+
+    panel.rows[0].click()
+    QApplication.processEvents()
+    assert window.active_skills.names() == ["beta"]
+    assert window.skills_registry.get("alpha_tool") is None
+    assert "alpha_tool" not in [tool.name for tool in window.skill_tools]
+    assert window.skills_registry.get("beta_tool") is not None
+
+    panel.close()
+    QApplication.processEvents()
+
+
+def test_skill_panel_lists_every_skill_with_full_descriptions(window, monkeypatch):
+    """技能必须全部展开：面板自己滚动，不在中途砍掉一批，描述也不省略。"""
+    class FakeSkill:
+        def __init__(self, index):
+            self.meta = SimpleNamespace(
+                name=f"skill-{index:02d}",
+                description=f"第 {index} 个技能的完整说明，长到在 320 宽的紧凑卡里一定被截断")
+            self.tool_specs = []
+            self.source = "project"
+            self.source_dir = "."
+
+    monkeypatch.setattr(window, "_skill_catalog", lambda: [FakeSkill(i) for i in range(30)])
+    window._show_skill_menu()
+    QApplication.processEvents()
+    panel = window._add_menu
+    assert panel is not None
+    assert len(panel.rows) == 30
+    # 描述原样交给行，由行自己换行；不是提前 elide 过的半句。
+    assert panel.rows[0].detail.endswith("一定被截断")
+    assert panel.scroll.height() <= panel._max_list_height
+    panel.close()
+    QApplication.processEvents()
+
+
+def test_skill_panel_search_filters_and_shrinks(window, monkeypatch):
+    """搜索按名称与描述匹配；命中变少时卡片跟着收，不残留一块空白。"""
+    class FakeSkill:
+        def __init__(self, name, description):
+            self.meta = SimpleNamespace(name=name, description=description)
+            self.tool_specs = []
+            self.source = "project"
+            self.source_dir = "."
+
+    monkeypatch.setattr(window, "_skill_catalog", lambda: [
+        FakeSkill("commit", "分析 git diff 并生成规范的提交信息"),
+        FakeSkill("documents", "读取、总结和制作 Word/PDF 等文档"),
+        FakeSkill("test", "运行项目测试并分析失败原因"),
+    ])
+    window._show_skill_menu()
+    QApplication.processEvents()
+    panel = window._add_menu
+    tall = panel.height()
+    panel.search.setText("pdf")
+    QApplication.processEvents()
+    assert [row.title for row in panel.rows if not row.isHidden()] == ["documents"]
+    assert panel.height() < tall
+    panel.search.setText("没有这个技能")
+    QApplication.processEvents()
+    assert not any(not row.isHidden() for row in panel.rows)
+    assert panel.height() < tall
+    panel.close()
+    QApplication.processEvents()
+
+
+def test_add_menu_reports_the_connector_count(window, monkeypatch):
+    """连接器行的说明要读真实配置：没有服务时说清楚"去设置添加"。"""
+    monkeypatch.setattr(window, "_connector_count", lambda: 3)
+    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    rows = {row.title: row for row in window._add_menu.rows}
+    assert rows["连接器"].detail == "3 个工具服务"
+    window._add_menu.close()
+    QApplication.processEvents()
+
+    monkeypatch.setattr(window, "_connector_count", lambda: 0)
+    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    rows = {row.title: row for row in window._add_menu.rows}
+    assert "设置" in rows["连接器"].detail
+    window._add_menu.close()
+    QApplication.processEvents()
+
+
+def test_oversized_file_reports_why_it_was_not_attached(window, tmp_path):
+    """超过 96 KB 的文本挂不上附件：不挂、并且说清楚是体积问题。"""
+    big = tmp_path / "large.py"
+    big.write_text("# " + "x" * 120_000, encoding="utf-8")
+    window._add_files([str(big.resolve())])
+    QApplication.processEvents()
+    assert str(big.resolve()) not in window._attached_files
+    assert "96 KB" in window.status.text()

@@ -449,3 +449,228 @@ def test_qmenu_trigger_reset_helper(qapp):
     assert not trigger.underMouse()
     menu.deleteLater()
     trigger.deleteLater()
+
+
+# ── 「添加」菜单的栅格与键盘路径 ────────────────────────────────
+
+def test_add_menu_uses_the_compact_grid(popup_owner):
+    """卡宽贴着最长标题收、行高 34、分组线各占一格：调用方给的宽度只是上限。"""
+    from codepulse.desktop.theme.desktop_typography import ui_px
+    from codepulse.glass.controls import ADD_CARD_WIDTH, ADD_ROW_HEIGHT
+
+    popup = GlassAddPopup(popup_owner, [
+        ("file", "文件", "file", "添加本地文件", lambda: None),
+        None,
+        ("goal", "目标", "goal", "设置长期目标", lambda: None),
+    ], 900)
+    popup.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    popup.show()
+    qapp_process()
+    # 没有说明列以后宽度按标题算：短标题的卡远窄于上限，最长的那行才撑到顶。
+    narrow = popup.width()
+    assert narrow < ui_px(ADD_CARD_WIDTH)
+    assert len(popup.rules) == 1
+    for row in popup.rows:
+        assert row.height() == ui_px(ADD_ROW_HEIGHT)
+    popup.close()
+    qapp_process()
+
+    wide = GlassAddPopup(popup_owner, [
+        ("file", "引用对话中的文件", "file", "本会话用过的文件", lambda: None)], 900)
+    wide.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    wide.show()
+    qapp_process()
+    assert wide.width() > narrow
+    assert wide.width() <= ui_px(ADD_CARD_WIDTH)
+    wide.close()
+    qapp_process()
+
+
+def test_add_menu_draws_only_titles(popup_owner):
+    """行里只有标题：说明文字不进画面，但仍留在 tooltip 里。
+
+    用户 2026-11-16 砍掉了右侧那列灰色说明。同一行换成任意说明词，渲染出的
+    像素必须一模一样——否则说明列又被谁偷偷画回来了。
+    """
+    def render(detail):
+        popup = GlassAddPopup(popup_owner, [
+            {"icon": "file", "title": "文件", "detail": detail, "callback": lambda: None}], 600)
+        popup.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        popup.show()
+        qapp_process()
+        image = popup.grab().toImage()
+        assert popup.rows[0].toolTip() == detail
+        popup.close()
+        qapp_process()
+        return image
+
+    assert render("图片、PDF、Word、Excel") == render("")
+
+
+def test_add_menu_enter_activates_the_focused_row(popup_owner):
+    """回车/空格要能确认：QPushButton 在非对话框窗口里不响应 Return。"""
+    calls = []
+    popup = GlassAddPopup(popup_owner, [
+        ("file", "文件", "file", "添加本地文件", lambda: calls.append("file"))], 600)
+    popup.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    popup.show()
+    qapp_process()
+    QTest.keyClick(popup.rows[0], Qt.Key.Key_Return)
+    assert calls == ["file"]
+
+
+def test_add_menu_keyboard_skips_disabled_rows(popup_owner):
+    popup = GlassAddPopup(popup_owner, [
+        {"title": "文件", "detail": "当前不能添加", "callback": lambda: None, "enabled": False},
+        {"title": "目标", "detail": "设置长期目标", "callback": lambda: None},
+    ], 600)
+    popup.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    popup.show()
+    qapp_process()
+    assert not popup.rows[0].isEnabled()
+    assert popup.rows[1].hasFocus()
+    QTest.keyClick(popup, Qt.Key.Key_Down)
+    assert popup.rows[1].hasFocus()
+    popup.close()
+
+
+def test_add_menu_reports_closed_once(popup_owner):
+    """Qt 收起 Popup 只 hide、不发 closeEvent：两条路径都通知一次，且只一次。"""
+    closed = []
+    popup = GlassAddPopup(popup_owner, [
+        ("file", "文件", "file", "添加本地文件", lambda: None)], 600,
+        on_close=lambda: closed.append(True))
+    popup.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    popup.show()
+    qapp_process()
+    popup.close()
+    qapp_process()
+    assert closed == [True]
+
+
+def qapp_process():
+    QApplication.processEvents()
+
+
+# ── 技能面板：全部展开、可搜索、描述不截断 ─────────────────────
+
+def test_skill_panel_shows_full_descriptions(popup_owner):
+    """每行两行式：名称 + 完整描述；描述长则行变高，不是被省略号切掉。"""
+    from codepulse.glass.controls import SkillPanel
+
+    long_text = "这是一个很长的技能说明，长到在紧凑卡里一定会被截成半句，但面板里必须完整换行显示"
+    panel = SkillPanel(popup_owner, [
+        {"name": "documents", "detail": long_text, "callback": lambda on: None},
+        {"name": "test", "detail": "短说明", "callback": lambda on: None},
+    ], 700)
+    panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    panel.show()
+    QApplication.processEvents()
+    assert panel.rows[0].detail == long_text
+    # 长描述那一行必须比短描述高：高度是算出来的，不是固定 34。
+    assert panel.rows[0].height() > panel.rows[1].height()
+    panel.close()
+    QApplication.processEvents()
+
+
+def test_skill_panel_enter_opens_the_first_match(popup_owner):
+    calls = []
+    from codepulse.glass.controls import SkillPanel
+
+    panel = SkillPanel(popup_owner, [
+        {"name": "commit", "detail": "生成提交信息", "callback": lambda on: calls.append("commit")},
+        {"name": "test", "detail": "跑测试", "callback": lambda on: calls.append("test")},
+    ], 700)
+    panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    panel.show()
+    QApplication.processEvents()
+    panel.search.setText("co")
+    QApplication.processEvents()
+    assert [row.title for row in panel.rows if not row.isHidden()] == ["commit"]
+    QTest.keyClick(panel.search, Qt.Key.Key_Return)
+    QApplication.processEvents()
+    assert calls == ["commit"]
+
+
+def test_skill_panel_toggles_in_place_without_closing(popup_owner):
+    """装技能很少只装一个：点一行只翻转勾，面板留着让用户接着挑。"""
+    from codepulse.glass.controls import SkillPanel
+
+    state = {}
+
+    def toggle(name):
+        def apply(on):
+            state[name] = on
+            return on
+        return apply
+
+    panel = SkillPanel(popup_owner, [
+        {"name": "commit", "detail": "生成提交信息", "callback": toggle("commit")},
+        {"name": "design", "detail": "排版", "callback": toggle("design")},
+    ], 700)
+    panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    panel.show()
+    QApplication.processEvents()
+
+    panel.rows[0].click()
+    QApplication.processEvents()
+    assert panel.isVisible(), "点技能行后面板被关掉了"
+    assert panel.rows[0].active is True and state == {"commit": True}
+    assert panel.active_count() == 1 and "已激活 1" in panel.heading.text()
+
+    panel.rows[1].click()
+    QApplication.processEvents()
+    assert panel.isVisible() and panel.active_count() == 2
+    assert state == {"commit": True, "design": True}
+    assert "已激活 2" in panel.heading.text()
+
+    # 再点回去是停用，不是"又激活一次"。
+    panel.rows[0].click()
+    QApplication.processEvents()
+    assert panel.isVisible() and panel.active_count() == 1
+    assert state["commit"] is False and "已激活 1" in panel.heading.text()
+
+    panel.close()
+    QApplication.processEvents()
+
+
+def test_skill_panel_keeps_the_hook_off_when_activation_is_refused(popup_owner):
+    """预算不足时激活会被拒：勾不能停在已激活上，标题也不能骗人。"""
+    from codepulse.glass.controls import SkillPanel
+
+    panel = SkillPanel(popup_owner, [
+        {"name": "huge", "detail": "正文超出注入预算", "callback": lambda on: False},
+    ], 700)
+    panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    panel.show()
+    QApplication.processEvents()
+
+    panel.rows[0].click()
+    QApplication.processEvents()
+    assert panel.rows[0].active is False
+    assert panel.active_count() == 0
+    assert "已激活" not in panel.heading.text()
+    assert panel.isVisible()
+
+    panel.close()
+    QApplication.processEvents()
+
+
+def test_skill_panel_management_actions_still_close_it(popup_owner):
+    """底部「从本地添加技能」「管理技能」是动作，不是开关：点完就该收起。"""
+    from codepulse.glass.controls import SkillPanel
+
+    calls = []
+    panel = SkillPanel(popup_owner, [
+        {"name": "commit", "detail": "生成提交信息", "callback": lambda on: True},
+    ], 700, install=lambda: calls.append("install"), manage=lambda: calls.append("manage"),
+        on_close=lambda: calls.append("closed"))
+    panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    panel.show()
+    QApplication.processEvents()
+
+    assert [row.title for row in panel.actions] == ["从本地添加技能", "管理技能"]
+    panel.actions[0].click()
+    QApplication.processEvents()
+    # 收起通知在前、动作在后：面板对象在这一刻已经 deleteLater，不能再读它。
+    assert calls == ["closed", "install"]

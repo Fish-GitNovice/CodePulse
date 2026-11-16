@@ -698,7 +698,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.add_button.popup_toggle = PopupToggle.attach(
             self.add_button, lambda: popup_open(self._add_menu), self._dismiss_add_menu)
         self.add_button.setFixedHeight(34)
-        self.add_button.setToolTip("添加附件")
+        self.add_button.setToolTip("添加：文件、引用、目标、计划、技能与连接器")
+        self.add_button.setAccessibleName("添加")
         toolbar.addWidget(self.add_button)
         self.permission_menu = PermissionSelector()
         self.permission_menu.setProperty("composerFlat", True)
@@ -1814,23 +1815,244 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if self._add_menu is not None:
             self._add_menu.close()
 
+    def _add_menu_closed(self):
+        self._add_menu = None
+
     def _show_add_menu(self):
-        if self._input_locked:
-            return
         if self._add_menu is not None:
             self._add_menu.close()
             return
-        menu = GlassAddPopup(self.add_button, [
-            # 点「文件」直接弹文件选择框：中间那层「添加文件/打开文件夹」子菜单
-            # 是多一跳（用户实测反馈）。换工作文件夹走侧栏「项目」区的「＋」。
-            ("file", "文件", "file", "添加图片、PDF、Word、Excel 或文本文件，也可粘贴截图", self._choose_files),
-            ("goal", "目标", "goal", "设置或查看长期任务目标", self._edit_goal),
-            ("plan", "计划", "plan", "进入或退出计划模式", self._toggle_plan_mode),
-            ("feedback", "反馈", "feedback", "发送关于当前会话的反馈", self._send_feedback),
-        ], self.composer.width())
+        self._open_add_popup(self._add_menu_actions())
+
+    def _open_add_popup(self, actions, heading="添加"):
+        """把一张「添加」卡贴着输入卡左缘弹出来。"""
+        menu = GlassAddPopup(self.add_button, actions, self.composer.width(),
+                             heading, on_close=self._add_menu_closed)
         self._add_menu = menu
-        menu.move(self.composer.mapToGlobal(QPoint(0, -menu.height()-8)))
+        menu.move(self._add_menu_origin(menu))
         menu.show()
+
+    def _add_menu_origin(self, menu):
+        """贴输入卡左缘向上展开；窗口贴边或分屏时夹回可用区域。
+
+        旧版直接 `move(mapToGlobal(...))`：窗口贴屏幕右缘时整张卡会落到屏幕外，
+        用户点「＋」看不到任何东西。
+        """
+        anchor = self.composer.mapToGlobal(QPoint(0, 0))
+        x, y = anchor.x(), anchor.y() - menu.height() - 8
+        screen = self.screen()
+        if screen is not None:
+            bounds = screen.availableGeometry()
+            x = max(bounds.left() + 4, min(x, bounds.right() + 1 - menu.width() - 4))
+            y = max(bounds.top() + 4, min(y, bounds.bottom() + 1 - menu.height() - 4))
+        return QPoint(x, y)
+
+    def _add_menu_actions(self):
+        """「添加」菜单的实时内容。
+
+        每次打开都按当前状态重建：计划模式开着时行尾点状态点，连接器/技能条数
+        与目标摘要跟着变。这些文字**不画在行里**（2026-11-16 用户砍掉了右侧说明
+        列），只作 tooltip / 无障碍描述——悬停能读到"为什么这行是灰的"，屏幕上
+        保持一行一个动作。
+
+        「引用对话中的文件」这一行同日被砍掉：本会话用过的文件本来就挂在输入框
+        上方，多一个入口只会多一次点击。
+        """
+        busy = bool(self.busy)
+        goal = " ".join((self.goal_text or "").split())
+        goal_detail = (goal if len(goal) <= 11 else goal[:11] + "…") if goal else "设置或查看长期任务目标"
+        skills = self._skill_count()
+        connectors = self._connector_count()
+        return [
+            {"icon": "file", "title": "文件", "detail": "图片、PDF、Word、Excel",
+             "callback": self._choose_files, "enabled": not self._input_locked},
+            None,
+            {"icon": "goal", "title": "目标", "detail": goal_detail,
+             "callback": self._edit_goal, "enabled": not busy},
+            {"icon": "plan", "title": "计划",
+             "detail": "已开启，点击退出" if self.plan_mode else "进入或退出计划模式",
+             "callback": self._toggle_plan_mode, "enabled": not busy,
+             "state": "on" if self.plan_mode else None},
+            {"icon": "feedback", "title": "反馈", "detail": "发送关于当前会话的反馈",
+             "callback": self._send_feedback, "enabled": not busy},
+            None,
+            {"icon": "skill", "title": "技能",
+             "detail": f"{skills} 个可用" if skills else "暂无可用技能",
+             "callback": self._show_skill_menu, "enabled": bool(skills) and not busy},
+            {"icon": "connector", "title": "连接器",
+             "detail": (f"{connectors} 个工具服务" if connectors
+                        else "暂无工具服务，去设置添加"),
+             "callback": self._open_connector_settings},
+        ]
+
+    def _open_connector_settings(self):
+        """连接器落到设置·工具页：MCP 服务的增删与信任确认都在那一页。"""
+        self.open_settings("tools")
+
+    def _connector_count(self):
+        """本项目 MCP 服务的数量（用户级 + 项目级合并，项目级覆盖同名）。
+
+        `mcp_server_names` 只读两份 YAML 的键名，不展开每条配置，够菜单这一行
+        用；读不出来（配置写坏了）就按 0 处理，不能因为一个坏 YAML 让「添加」
+        菜单打不开。
+        """
+        try:
+            from codepulse.config import mcp_server_names
+            return len(mcp_server_names(self.project,
+                                        user_config=getattr(self, "user_config_path", None)))
+        except Exception:
+            return 0
+
+    # ── 技能：弹层里直接激活，走与 `load_skill` 工具同一条链路 ──────────
+    def _skill_catalog(self):
+        catalog = getattr(self, "skills_catalog", None)
+        return list(catalog.list()) if catalog is not None else []
+
+    def _skill_count(self):
+        try:
+            return len(self._skill_catalog())
+        except Exception:
+            return 0
+
+    def _show_skill_menu(self):
+        """技能列表全部展开，描述不截断；多了就滚动，不在中途减掉一批。"""
+        skills = self._skill_catalog()
+        if not skills:
+            return
+        active = set(self.active_skills.names()) if getattr(self, "active_skills", None) else set()
+        entries = [{"name": skill.meta.name,
+                    "detail": skill.meta.description or "已安装技能",
+                    "active": skill.meta.name in active,
+                    "callback": lambda on, target=skill: self._set_skill_state(target, on)}
+                   for skill in skills]
+        self._open_skill_panel(entries, f"技能 · {len(entries)} 个")
+
+    def _open_skill_panel(self, entries, heading):
+        from codepulse.glass.controls import SkillPanel
+
+        # 列表高度按屏幕留位置：卡片从输入框往上长，小屏上不能顶到屏幕顶。
+        screen = self.screen()
+        available = screen.availableGeometry().height() if screen is not None else 900
+        panel = SkillPanel(self.add_button, entries, self.composer.width(), heading=heading,
+                           install=self._install_skill_from_folder,
+                           manage=self._open_skills_dir,
+                           on_close=self._add_menu_closed,
+                           max_list_height=max(60, available - 220))
+        self._add_menu = panel
+        panel.move(self._add_menu_origin(panel))
+        panel.show()
+
+    def _install_skill_from_folder(self):
+        """从本地目录安装技能：选一个含 SKILL.md 的目录，复制进项目技能目录。
+
+        与 `install_skill` 工具（URL zip → 用户级目录）互补：这条是"我本机
+        已经有一份"，落在项目级 `.codepulse/skills/`，跟着项目走；同名不覆盖，
+        免得把用户正在用的版本悄悄换掉。
+        """
+        source = QFileDialog.getExistingDirectory(self, "选择技能目录（含 SKILL.md）")
+        if not source:
+            return
+        origin = Path(source)
+        if not (origin / "SKILL.md").is_file():
+            self._set_status("所选目录里没有 SKILL.md，不是技能目录", timeout_ms=8000)
+            return
+        target = Path(self.project) / ".codepulse" / "skills" / origin.name
+        if target.exists():
+            self._set_status(f"技能目录 {origin.name} 已存在，未覆盖", timeout_ms=8000)
+            return
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(origin, target)
+            self.skills_catalog.reload(self.project)
+        except (OSError, ValueError) as exc:
+            self._set_status(f"安装技能失败：{exc}", timeout_ms=8000)
+            return
+        # 清单与斜杠命令是两份注册：只 reload catalog 的话新技能不出现在 `/` 里。
+        self._reload_skill_commands()
+        self._set_status(f"已安装技能 {origin.name}", timeout_ms=6000)
+
+    def _open_skills_dir(self):
+        """管理技能：打开项目级技能目录，用户自己整理文件夹。"""
+        directory = Path(self.project) / ".codepulse" / "skills"
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._set_status(f"打不开技能目录：{exc}", timeout_ms=8000)
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
+
+    def _activate_skill(self, skill, *, quiet=False):
+        """热读正文 → 校验预算 → 注册专属工具 → 激活。
+
+        与 `tool/load_skill.py` 的 `execute` 是同一套顺序：跳过任何一步，Skill
+        要么进不了提示词，要么声明的工具在工具表里不存在。
+        `quiet` 供技能面板使用：勾选态已经是回执，再浮一条提示条就把下面的
+        行挡住了；失败仍然要说，那是用户必须知道的事。
+        """
+        from codepulse.skills.parser import fresh_body
+        from codepulse.tool.skill_tool import SkillTool
+
+        registry = getattr(self, "skills_registry", None)
+        active = getattr(self, "active_skills", None)
+        if registry is None or active is None:
+            self._set_status("技能系统尚未就绪", timeout_ms=8000)
+            return False
+        try:
+            body = fresh_body(skill)
+            provenance = {"source": str(skill.source),
+                          "path": str(Path(skill.source_dir) / "SKILL.md")}
+            active.validate(skill.meta.name, body, **provenance)
+            for spec in skill.tool_specs:
+                registry.register_skill_tool(SkillTool(spec))
+            active.activate(skill.meta.name, body, **provenance)
+        except (ValueError, OSError) as exc:
+            self._set_status(f"技能 {skill.meta.name} 未能加载：{exc}", timeout_ms=8000)
+            return False
+        self._track_skill_tools([spec.name for spec in skill.tool_specs])
+        if not quiet:
+            self._set_status(f"已加载技能 {skill.meta.name}", timeout_ms=6000)
+        return True
+
+    def _track_skill_tools(self, names):
+        """把刚注册的 Skill 工具挂进 `skill_tools`，否则下一轮拿不到它。
+
+        `register_extra_tools` 是逐轮从 `self.skill_tools` 抄进"本轮注册表"的，
+        启动期快照之后再激活的技能若只进 `skills_registry`，工具表里就没有它。
+        """
+        registry = getattr(self, "skills_registry", None)
+        tracked = getattr(self, "skill_tools", None)
+        if registry is None or tracked is None:
+            return
+        for name in names:
+            tool = registry.get(name)
+            if tool is not None and all(existing.name != name for existing in tracked):
+                tracked.append(tool)
+
+    def _set_skill_state(self, skill, on):
+        """按目标状态激活/停用，返回真实状态。
+
+        面板只认这个返回值：`validate` 因预算不足拒绝时，勾不能停在已激活上。
+        停用要连它声明的工具一起撤——正文已经不在提示词里，工具还挂在工具表
+        上，模型照着一份消失的说明去调它。
+        """
+        active = getattr(self, "active_skills", None)
+        if active is None:
+            return False
+        names = [spec.name for spec in skill.tool_specs]
+        if not on:
+            active.deactivate(skill.meta.name)
+            registry = getattr(self, "skills_registry", None)
+            if registry is not None:
+                for name in names:
+                    registry.unregister_skill_tool(name)
+            tracked = getattr(self, "skill_tools", None)
+            if tracked is not None:
+                tracked[:] = [tool for tool in tracked if tool.name not in set(names)]
+            return skill.meta.name in active.names()
+        self._activate_skill(skill, quiet=True)
+        return skill.meta.name in active.names()
+
+
 
     def _open_plugins(self):
         from codepulse.desktop.settings.desktop_plugins import open_plugins
@@ -4105,6 +4327,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             if self._edit_attachments is not None:
                 self._attached_files, self._attached_images = self._edit_attachments
                 self._refresh_attachments()
+        self._input_changed()
         self._edit_draft = ""
         self._edit_attachments = None
         # edit_notice.hide() 只是把布局失效投递出去，此刻同步读

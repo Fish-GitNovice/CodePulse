@@ -108,6 +108,21 @@ class Registry:
     def get(self, name: str) -> Tool | None:
         return None if name in self._disabled else self._tools.get(name)
 
+    def unregister_skill_tool(self, name: str) -> bool:
+        """Withdraw a Skill's tool when that Skill is deactivated.
+
+        Only `SkillTool` is removable here: everything else was registered by
+        the host at startup and has no owner that could take it back. A tool
+        whose instructions just left the prompt would otherwise stay callable
+        and fail at execution time.
+        """
+        tool = self._tools.get(name)
+        if not isinstance(tool, SkillTool):
+            return False
+        del self._tools[name]
+        self._disabled.discard(name)
+        return True
+
     def has_registered(self, name: str) -> bool:
         """Include disabled registrations when checking name ownership."""
         return name in self._tools
