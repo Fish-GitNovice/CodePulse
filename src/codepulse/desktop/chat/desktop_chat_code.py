@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import re
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QUrl
 from PySide6.QtGui import (
     QBrush, QCursor, QFont, QFontMetricsF, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument, QTextFormat,
     QTextListFormat,
@@ -70,6 +70,58 @@ def _isolated_emphasis(text, paragraph):
     """A lone CJK connector between code spans should not become a bold island."""
     text = text.strip()
     return bool(text != paragraph.strip() and re.fullmatch(r'[\u3400-\u9fff]', text))
+
+
+# 正文里能点的东西：网址与本地绝对路径。模型交付时常把产物路径直接写成纯文本
+# （有时还包在一对反引号里），在聊天里就只是一串灰字——既不像链接，也点不动。
+LINK_URL_RE = re.compile(r'(?:https?|file)://[^\s<>"\'`]+')
+LINK_PATH_RE = re.compile(r'(?<![\w])[A-Za-z]:[\\/](?:[^\s\\/:*?"<>|]+[\\/])*[^\s\\/:*?"<>|]+')
+# 行内代码整段就是一条路径时允许空格（`C:\Program Files\x.txt`）：正文靠空格
+# 断词，代码芯片里没有这个边界，含空格的路径只能是"整段都是路径"。
+LINK_CHIP_PATH_RE = re.compile(r'[A-Za-z]:[\\/][^<>|*?"`\r\n]+')
+# 紧跟在地址后面的标点属于句子，不属于链接。
+LINK_TRAILERS = '.,;:!?)]}>\'"。，、；：！？）】」』'
+
+
+def link_matches(text):
+    """一行正文里"该变成链接"的片段：[(起点, 文本)]，已去掉尾随标点。
+
+    网址先扫、再扫路径：`file:///C:/x` 里的 `C:/x` 也满足盘符路径的形状，
+    按起点排序后丢掉被前一段覆盖的命中，避免同一个地址被套两层锚点。
+    """
+    found = []
+    for pattern in (LINK_URL_RE, LINK_PATH_RE):
+        for match in pattern.finditer(text):
+            token = match.group(0).rstrip(LINK_TRAILERS)
+            if token:
+                found.append((match.start(), match.start() + len(token)))
+    found.sort()
+    result, end = [], -1
+    for start, stop in found:
+        if start >= end:
+            result.append((start, text[start:stop]))
+            end = stop
+    return result
+
+
+def link_href(text):
+    """点开时交给工作台/浏览器：网址原样，本地路径转成 `file://`。
+
+    直接把 Windows 盘符路径塞进 anchorHref，QUrl 会把它读成 scheme "c:"，
+    地址栏里也就剩不下什么东西了；`browser_url` 认得 `file://` 这一支。
+    """
+    if re.match(r'^(?:https?|file)://', text, re.I):
+        return text
+    return QUrl.fromLocalFile(text.replace('\\', '/')).toString()
+
+
+def chip_links(start, text):
+    """一整条行内芯片就是一条地址时，给出它的链接范围（否则空）。"""
+    target = text.strip()
+    if not target or not (LINK_URL_RE.fullmatch(target) or LINK_CHIP_PATH_RE.fullmatch(target)):
+        return []
+    lead = len(text) - len(text.lstrip())
+    return [(start+lead, len(target), link_href(target))]
 
 
 def chat_font(size=BODY_SIZE, mono=False, *, family=None):
@@ -199,6 +251,8 @@ class CodeCardMixin:
         important_code = {match[1].strip() for match in re.findall(
             r'(?:\*\*|__)(`+)([^\n]+?)\1(?:\*\*|__)', text)}
         self._style_inline_code(scratch, important=important_code)
+        # 链接最后收口：行内代码芯片会重写前景色，先上链接色就会被压回代码色。
+        self._annotate_links(scratch)
         source = QTextCursor(scratch)
         source.select(QTextCursor.SelectionType.Document)
         if with_formats:
@@ -393,6 +447,68 @@ class CodeCardMixin:
             cursor.setPosition(position)
             cursor.setPosition(position+length, QTextCursor.MoveMode.KeepAnchor)
             cursor.mergeCharFormat(style)
+
+    def _annotate_links(self, document):
+        """正文里的网址与本地路径变成能点的链接，并统一锚点字色。
+
+        Qt 的 Markdown 导入会给 `[文字](地址)` 建锚点，但正文墨色随即把它们的
+        前景色一起压掉了——满屏网址和正文一样黑，"能点"这件事全靠猜。模型直接
+        写出来的 `http://…` 与交付路径更彻底：连锚点都没有，交付入口只能靠人手
+        复制。两件事在这里一并补齐。
+
+        只认**围栏**代码块（BlockCodeFence / BlockCodeLanguage）里的内容：那里
+        是给人看的示例。整行都包在反引号里的路径仍是正文的一部分（模型交付时
+        习惯这么写），芯片字形保留，只换成链接色。
+        """
+        spans = []
+        block = document.firstBlock()
+        while block.isValid():
+            style = block.blockFormat()
+            fenced = (style.hasProperty(QTextFormat.Property.BlockCodeFence)
+                      or style.hasProperty(QTextFormat.Property.BlockCodeLanguage))
+            if not fenced:
+                chip = None
+                iterator = block.begin()
+                while not iterator.atEnd():
+                    fragment = iterator.fragment()
+                    if fragment.isValid():
+                        text, fmt = fragment.text(), fragment.charFormat()
+                        start, stop = fragment.position(), fragment.position()+len(text)
+                        open_chip = fmt.fontFixedPitch() and not fmt.isAnchor() and bool(text.strip())
+                        if not open_chip and chip is not None:
+                            spans.extend(chip_links(*chip))
+                            chip = None
+                        if fmt.isAnchor():
+                            # 已有锚点（`[文字](地址)`、Qt 自己识别的裸网址）：只换色。
+                            spans.append((start, stop-start, None))
+                        elif open_chip:
+                            # 一条行内芯片会被语法/强调切成好几段，先并回整条
+                            # 再判断"整段是不是一条地址"。
+                            if chip is None:
+                                chip = [start, text]
+                            else:
+                                chip[1] += text
+                        elif text:
+                            for offset, token in link_matches(text):
+                                spans.append((start+offset, len(token), link_href(token)))
+                    iterator += 1
+                if chip is not None:
+                    spans.extend(chip_links(*chip))
+            block = block.next()
+        if not spans:
+            return
+        color = theme.token_color('link')
+        for position, length, href in spans:
+            cursor = QTextCursor(document)
+            cursor.setPosition(position)
+            cursor.setPosition(position+length, QTextCursor.MoveMode.KeepAnchor)
+            link_style = QTextCharFormat()
+            if href is not None:
+                link_style.setAnchor(True)
+                link_style.setAnchorHref(href)
+            link_style.setForeground(color)
+            link_style.setFontUnderline(True)
+            cursor.mergeCharFormat(link_style)
 
     def _normalize_text_fonts(self, start, end, *, document=None):
         """Give every imported run explicit families, including after code.

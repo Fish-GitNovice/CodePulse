@@ -434,7 +434,8 @@ class DesktopRuns:
         w.busy = True  # Finished, if buffered, must finalize the retained page.
         w._sync_pending_messages()
         w.transcript.set_busy(True)
-        w.send_controls.setCurrentWidget(w.stop_button)
+        # 恢复的草稿可能非空：按钮要按「有内容 = 发送」重算，不能硬切成停止。
+        w._input_changed()
         w.permission_menu.setEnabled(False)
         w.project_registry.visit_session(project, w.session_id)
         w._set_chat_title(title or run.title)

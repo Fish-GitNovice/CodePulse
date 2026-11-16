@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import pytest
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QFont, QInputMethodEvent, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
@@ -108,6 +108,60 @@ def test_overflow_typing_and_ime_keep_the_real_composer_stable(window, paragraph
     assert window.compose_group.geometry() == composer
     assert box.viewport().rect().contains(box.cursorRect().center())
     assert box.verticalScrollBar().value() > 0
+
+
+def test_growing_paste_never_paints_the_editor_outside_its_card(window, qapp):
+    """粘一大段时，画出来的第一帧就必须是最终几何。
+
+    重排若是延后一拍，Qt 会先画一帧"285px 的输入框塞在 110px 的卡片里"——
+    文字溢出卡片、工具条被压掉——下一拍才跳到位。用户看到的正是那一下闪烁。
+    不变量：任何一帧里输入框都不能比它所在的卡片高。
+    """
+    window._set_chat_mode(True)
+    box = window.input
+    box.setPlainText("")
+    settle()
+    card_height = window.composer.height()
+    assert card_height == window.compose_group.height()
+
+    frames = []
+
+    class Watch(QObject):
+        def eventFilter(self, obj, event):
+            if event.type() == QEvent.Type.Paint and obj is window.stage:
+                frames.append((box.height(), window.composer.height()))
+            return False
+
+    watch = Watch()
+    qapp.installEventFilter(watch)
+    try:
+        box.setFocus()
+        box.insertPlainText("\n".join(f"第 {i} 行内容，七十个字符左右的一段话。" for i in range(1, 16)))
+        qapp.processEvents()
+        QTest.qWait(40)
+        qapp.processEvents()
+    finally:
+        qapp.removeEventFilter(watch)
+
+    assert frames, "粘贴期间舞台一帧都没画"
+    assert all(editor <= card for editor, card in frames), frames
+    assert frames[-1][0] == box.height() > 43
+
+    # 反方向同样要同一拍：换成一行短文本，卡片不能在"还很矮的一行字"下面
+    # 多留一帧空位。
+    frames.clear()
+    qapp.installEventFilter(watch)
+    try:
+        box.selectAll()
+        box.insertPlainText("一行短文本")
+        qapp.processEvents()
+        QTest.qWait(40)
+        qapp.processEvents()
+    finally:
+        qapp.removeEventFilter(watch)
+    assert frames
+    assert frames[-1][0] == box.height() == 43, frames
+    assert all(card == card_height for _editor, card in frames), frames
 
 
 def test_overflow_height_reacts_to_a_shorter_window_without_more_typing(editor):

@@ -672,7 +672,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._compose_relayout.setSingleShot(True)
         self._compose_relayout.setInterval(0)
         self._compose_relayout.timeout.connect(self._layout_stage)
-        self.input.heightChanged.connect(self._schedule_compose_relayout)
+        self.input.heightChanged.connect(self._commit_compose_height)
         self.input.setTabChangesFocus(True)
         self.input.submitted.connect(self.send)
         self.input.filesAttached.connect(self._add_files)
@@ -923,6 +923,35 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             layout.invalidate()
         self.composer.updateGeometry()
         self.compose_layout.invalidate()
+
+    def _commit_compose_height(self):
+        """输入框高度变了：**同步**重排，别等下一拍。
+
+        `heightChanged` 是在 `PromptEdit` 的高度定时器回调里发出的——那一刻
+        输入框已经是新高度，但父布局还没排。照旧延后一拍的话，Qt 会先按
+        "285px 的输入框塞在 110px 的卡片里"画一帧（文字溢出卡片、工具条被
+        压掉），下一拍才跳到正确几何。粘一大段 prompt 时用户看到的就是
+        "闪一下／卡一下"（实测两帧之间相隔 5ms，正好落在一帧里）。
+
+        同步重排前先把三层 sizeHint 缓存作废并 `activate()`：`setFixedHeight`
+        只把 LayoutRequest 投递给父布局，不作废就读到旧高度（见
+        `_invalidate_compose_chain`）。这样第一帧画出来就是最终几何。
+        """
+        if not hasattr(self, "stage"):
+            return
+        if getattr(self, "_compose_commit_depth", 0):
+            # 重排里宽度变了会让输入框再报一次高度（折行数变）。交给外层那一趟
+            # 收尾，别在这里递归重排——窗口缩小时会一层套一层。
+            self._compose_relayout.start()
+            return
+        self._compose_commit_depth = 1
+        try:
+            self._compose_relayout.stop()
+            self._invalidate_compose_chain()
+            self.compose_layout.activate()
+            self._layout_stage()
+        finally:
+            self._compose_commit_depth = 0
 
     def _schedule_compose_relayout(self):
         """输入框长高/缩矮后重排 composer，让 dialog 区跟着让位。
@@ -1332,6 +1361,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         topbar = getattr(self, "topbar", None)
         if topbar is not None:
             topbar.set_busy(value)
+        if hasattr(self, "send_controls"):
+            # 忙起来/停下来都要重算：中途插入的那句话还留在输入框里时，
+            # 结束一轮不能把按钮停成「停止」。
+            self._sync_send_controls()
         if hasattr(self, '_light_timer'):
             self._keep_animating()
 
@@ -1648,13 +1681,41 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.max_button.update()
 
     def _input_changed(self):
+        # 忙时也要点亮：内容非空就允许「引导当前任务 / 排进本轮之后」（send() 的
+        # busy 分支）。原来这里带着 `not self.busy`，于是运行中点「编辑」把排队
+        # 消息塞回输入框后，按钮既不亮也不会从「停止」换成「发送」，改完没地方提交。
         self.send_button.setEnabled(
-            bool(self.input.toPlainText().strip() or self._attached_files or self._attached_images)
-            and not self.busy
+            self._composer_has_content()
             and not self._input_locked
             and not self._document_imports.pending_paths()
         )
+        self._sync_send_controls()
         self._show_command_hint()
+
+    def _composer_has_content(self) -> bool:
+        editor = getattr(self, "input", None)
+        return bool((editor.toPlainText().strip() if editor is not None else "")
+                    or getattr(self, "_attached_files", None)
+                    or getattr(self, "_attached_images", None))
+
+    def _sync_send_controls(self):
+        """忙碌时按钮跟着输入框内容走；空闲时永远是发送（未就绪就置灰）。
+
+        对齐 WorkBuddy：回答进行中、输入框空着显示「■ 停止」，一打字就换成
+        「↑ 发送」。编辑排队消息会先把原文塞回输入框，按钮必须随之变过来，
+        否则用户看到的是「停止」，以为改完没地方提交。
+        """
+        controls = getattr(self, "send_controls", None)
+        send = getattr(self, "send_button", None)
+        if controls is None or send is None:
+            return
+        # 忙且输入框空 = 停止；忙但有内容（含编辑排队消息塞回来的原文）= 发送。
+        # 输入被锁（正在执行 Skill）时发送本来就按不动，别把停止钮挤掉。
+        staged = self._composer_has_content() and not self._input_locked
+        controls.setCurrentWidget(send if (not self.busy or staged) else self.stop_button)
+        tip = "发送到当前任务 · 排队或引导 · Enter" if self.busy else "发送消息 · Enter"
+        if send.toolTip() != tip:
+            send.setToolTip(tip)
 
     def _show_command_hint(self):
         """Offer slash-command candidates above the composer, without a popup."""
@@ -2540,7 +2601,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         theme.style_widget(
             input_box,
             "QPlainTextEdit { background: transparent; border: none; color: @ink;"
-            " selection-background-color: @selected; selection-color: @ink;"
+            " selection-background-color: @text_selection; selection-color: @ink;"
             f" font-family: {typography.font_css(family)};"
             f" font-weight: {typography.font_weight(family)}; font-size: {font_size}px; }}")
 
@@ -3794,9 +3855,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._last_error = ""
         self._stopped = False
         self._set_status("正在压缩上下文…")
-        self.send_button.setEnabled(False)
         self.permission_menu.setEnabled(False)
-        self.send_controls.setCurrentWidget(self.stop_button)
+        # 空输入该是禁用的发送钮 + 停止钮；压缩期间用户仍可打字排队。
+        self._input_changed()
         self.session_runs.start("_run_compact", (provider_cfg,))
 
     def _mcp_command(self, arguments=""):
@@ -3995,6 +4056,20 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _append(self, text, tag="assistant"):
         self.transcript.append_text(text, tag)
 
+    def _edit_view_from_top(self):
+        """编辑长消息时视图停回开头，光标仍留在末尾。
+
+        `moveCursor(End)` 之后 Qt 会把视图滚到光标处；行数一旦超过输入框的
+        `MAX_VISIBLE_LINES`（12 行），开头那几行就被滚出去了，看着像原文被
+        截断（2026-11-16 用户截图：气泡里有「使用Three.js…」，编辑框里从
+        「action4 3D 拆解可视化页面：」开始）。光标位置不动，接着写还是续在末尾；
+        高度自适应那一拍的 ensureCursorVisible 会再拉一次，所以压两拍。
+        """
+        editor = self.input
+        editor.verticalScrollBar().setValue(0)
+        for delay in (0, 40):
+            QTimer.singleShot(delay, editor, lambda: editor.verticalScrollBar().setValue(0))
+
     def _edit_message(self, message):
         pending = getattr(message, 'pending_message', None)
         if pending is not None:
@@ -4018,6 +4093,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._layout_stage()
         self.input.setFocus()
         self.input.moveCursor(self.input.textCursor().MoveOperation.End)
+        self._edit_view_from_top()
 
     def _cancel_message_edit(self, restore=True):
         if self._editing_message is None:
@@ -4076,6 +4152,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._attached_files.clear()
         self._attached_images.clear()
         self._refresh_attachments()
+        # 输入框空了：发送钮该收回禁用态，右侧按钮也从「发送」换回「停止」，
+        # 否则这一轮还在跑，按钮却停在一个点不动的箭头上。
+        self._input_changed()
         self._sync_pending_messages()
         if getattr(self.preferences, 'queue_send_mode', 'immediate') == 'immediate':
             self._guide_pending_message(message)
@@ -4213,9 +4292,13 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._attached_files = dict(message.files)
         self._attached_images = dict(message.images)
         self._refresh_attachments()
+        # 只有附件、没有文字时 setPlainText("") 不会发 textChanged：显式重算，
+        # 否则运行中点「编辑」后右侧还停在「停止」，改完的这句没地方提交。
+        self._input_changed()
         self._sync_pending_messages()
         self.input.setFocus()
         self.input.moveCursor(self.input.textCursor().MoveOperation.End)
+        self._edit_view_from_top()
 
     def _drop_pending_guidance(self, kind=None):
         kept = deque(message for message in self._pending_prompt_queue
@@ -4414,7 +4497,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.session_runs.finished()
         self._pending_prompt = None
         self.busy = False
-        self.send_button.setEnabled(True)
+        # 输入框此刻是空的（提交时已清），别再硬启用一枚点不动的发送钮。
+        self._input_changed()
         if pending is None:
             return
         prompt, draft, include_attachments = pending
@@ -4508,9 +4592,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._last_error = ""
         self._stopped = False
         self.transcript.start_activity(self._turn_started)
-        self.send_button.setEnabled(False)
         self.permission_menu.setEnabled(False)
-        self.send_controls.setCurrentWidget(self.stop_button)
+        # 开轮时输入框已清空 → 停止钮；若还有草稿（队列续发留下的），留给下一句。
+        self._input_changed()
         self._set_status("")
         self.session_runs.start()
 

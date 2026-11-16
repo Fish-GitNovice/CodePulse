@@ -1975,7 +1975,10 @@ class ActivityPanel(QWidget):
             self._notices_label.setTextFormat(Qt.TextFormat.PlainText)
             self._notices_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             self._notices_label.setWordWrap(True)
-            theme.style_widget(self._notices_label, 'color:@activity_ink; font-size:14px; background:transparent;')
+            # 旁注（验收记录、协作结果、重试说明）是给人读的内容，不是工具行的
+            # 元数据。整块压到 @activity_ink 后，一屏只剩一个灰：收尾行、工具行、
+            # 旁注全是 #747577，看不出哪句该先读（2026-11-16 用户截图）。
+            theme.style_widget(self._notices_label, 'color:@ink_soft; font-size:14px; background:transparent;')
             self._process_layout.insertWidget(0, self._notices_label)
         self._notices_label.setText('\n'.join(self.notices.values()))
         self._notices_label.setVisible(not self.running)
@@ -2871,13 +2874,15 @@ class ChatMessage(CodeCardMixin, QWidget):
         mapping[typography.DARK_MUTED] = typography.MUTED
         mapping[typography.LIGHT_ERROR] = typography.ERROR
         mapping[typography.DARK_ERROR] = typography.ERROR
-        for name in ("inline_code", "inline_code_accent", "code_ink", "code_comment", "code_key", "code_string", "code_number", "code_keyword", "code_method", "code_type"):
+        for name in ("inline_code", "inline_code_accent", "code_ink", "code_comment",
+                     "code_key", "code_string", "code_number", "code_keyword",
+                     "code_method", "code_type", "link"):
             for mode in (theme.LIGHT, theme.DARK):
                 mapping[theme.DESIGN_TOKENS[mode][name]] = theme.token(name)
         mapping["#e1e8f3"] = theme.token("code_ink")
         # QTextDocument keeps literal colours. Include animation colours when
         # restoring the original theme as well as when entering animation mode.
-        for name in ('ink', 'muted', 'activity_ink', 'code_ink', 'inline_code', 'inline_code_accent'):
+        for name in ('ink', 'ink_soft', 'muted', 'activity_ink', 'code_ink', 'inline_code', 'inline_code_accent'):
             for palette in (*theme.DESIGN_TOKENS.values(), *theme.ANIMATION_TOKENS.values()):
                 target = (self._ink() if name == 'ink' else
                           theme.color(typography.MUTED).name() if name in {'muted', 'activity_ink'}
@@ -3426,7 +3431,8 @@ class ChatMessage(CodeCardMixin, QWidget):
             style.setForeground(theme.color(typography.INK))
         elif tag == "meta":
             style.setFont(chat_font(UI_SIZE))
-            style.setForeground(theme.color(typography.MUTED))
+            # 与 `add_notice` 同一档：历史回放里的旁注也是内容，不是行元数据。
+            style.setForeground(theme.token_color("ink_soft"))
         else:
             style.setFont(self._body_font())
             style.setForeground(theme.color(typography.INK))

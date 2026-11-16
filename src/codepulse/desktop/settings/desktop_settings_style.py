@@ -17,6 +17,9 @@ def _settings_palette(t, *, card="sheet"):
              "panel_end":"sheet", "field":"sheet", "border":"border", "soft":"hairline",
              "text":"ink", "muted":"muted", "sub":"ink_soft", "accent":"accent",
              "accent_end":"accent_strong", "focus":"focus", "selected":"selected", "hover":"hover",
+             # 文字选区单独一档：`selected` 是"面上的选中态"，压在与它同色的输入
+             # 框上等于没有高亮（深色档相差 1 个灰阶）。
+             "text_selection":"text_selection",
              "primary_ink":"accent_ink", "checked":"checked", "checked_ink":"checked_ink",
              "preview":"sheet_alt", "preview_end":"field",
              "preview_border":"border_strong", "success":"positive", "success_bg":"positive_soft",
@@ -563,7 +566,7 @@ def refresh_surface(root):
     for role, key in ((QPalette.ColorRole.Text, "text"), (QPalette.ColorRole.WindowText, "text"),
                       (QPalette.ColorRole.Base, "field"), (QPalette.ColorRole.Window, "shell"),
                       (QPalette.ColorRole.PlaceholderText, "muted"),
-                      (QPalette.ColorRole.Highlight, "selected"), (QPalette.ColorRole.HighlightedText, "text")):
+                      (QPalette.ColorRole.Highlight, "text_selection"), (QPalette.ColorRole.HighlightedText, "text")):
         qp.setColor(role, QColor(p[key]))
     root.setPalette(qp)
     preview = getattr(root, "_settings_palette_changed", None)

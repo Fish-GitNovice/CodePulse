@@ -144,7 +144,9 @@ def test_native_selection_covers_existing_and_new_controls(qapp, initial):
                 for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive,
                               QPalette.ColorGroup.Disabled):
                     palette = widget.palette()
-                    assert palette.color(group, QPalette.ColorRole.Highlight) == theme.token_color('selected')
+                    # 文字选区走 `text_selection`：`selected` 是"面上的选中态"，
+                    # 深色档与输入卡 #2c2c2e 只差 1 个灰阶，拿它画选区等于没画。
+                    assert palette.color(group, QPalette.ColorRole.Highlight) == theme.token_color('text_selection')
                     assert palette.color(group, QPalette.ColorRole.HighlightedText) == theme.token_color('ink')
             fresh.deleteLater()
     finally:

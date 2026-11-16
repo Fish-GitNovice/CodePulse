@@ -35,6 +35,16 @@ _DARK_SELECTION = '#2d2d2e'
 # 侧栏自己的选中面：2026-11-03 侧栏底色抬到 #1f1f1f（用户色样），选中胶囊
 # 跟着抬同样 4 个灰阶，仍是"比侧栏亮一档"的那一层，不会因为底色变亮而糊平。
 _DARK_SIDEBAR_SELECTION = '#313132'
+# 文本选区与上面那些"面上的选中态"是两件事，必须分开取色。
+#
+# `selected` 描述的是"这一行/这一块被选中"，它只需要比**所在面**高一层灰（深色档
+# #2d2d2e 压在 #2c2c2e 的输入卡上只差 1 个灰阶——作为整行底色靠面积和文字色变浅
+# 来读，勉强够用）。拿它当**文字选区**底就完全看不见：输入框里拖选一段草稿，
+# 高亮块与卡面同色、`selection-color` 又和正文同色，用户在深色档上看到的就是
+# "拖了没反应"（2026-11-16 反馈）。文字选区必须比卡面明显亮/深一档，且仍保持
+# 中性（不带蓝，与整片中性灰的设计语言一致）。
+_LIGHT_TEXT_SELECTION = '#d8d8dc'
+_DARK_TEXT_SELECTION = '#535355'
 
 # Semantic colors are independently tuned for white and black surfaces.
 # User bubbles use a subdued surface; their text keeps the theme's normal ink.
@@ -76,6 +86,8 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'hover': '#f0f0f0',
            'window_hover': '#e1e1e1',
            'selected': _LIGHT_SELECTION,
+           # 文字选区底：白卡上要比 #ebebeb 再深一档才读得出边界。
+           'text_selection': _LIGHT_TEXT_SELECTION,
            # 选中态（开关轨道、勾选框底）用近墨黑而不是中性灰 #666666：
            # 2026-11-03 用户截图给的参考开关是 #0f1115，灰轨道在白底上像个
            # 未完成的占位块，墨黑才读作"已经打开"。白圆点/白勾压在它上面
@@ -115,6 +127,10 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'accent_strong': '#1d4ed8',
            'accent_soft': '#e9effd',
            'accent_ink': '#ffffff',
+           # 正文里的链接（网址 / 本地路径）：与 accent 同族，但比按钮的
+           # #2563eb 沉一档。回答里连着给出十条链接时，饱和蓝会把正文墨色
+           # 压成背景；这条蓝要能读成"可以点"，又不抢墨色。
+           'link': '#2f6fd0',
            'positive': '#27845e',
            'positive_soft': '#eaf5ef',
            'warning': '#966d22',
@@ -178,6 +194,9 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
           'hover': '#242426',
           'window_hover': '#2a2a2c',
           'selected': _DARK_SELECTION,
+          # 文字选区底：压在 #2c2c2e 的输入卡上是 #535355，差 23 个灰阶，
+          # 一眼能看出拖到哪儿；仍是无蓝的中性灰。
+          'text_selection': _DARK_TEXT_SELECTION,
           'checked': '#777779',
           'checked_ink': '#ffffff',
           'border': '#2a2a2c',
@@ -202,6 +221,8 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
           'accent_strong': '#7b8fff',
           'accent_soft': '#232842',
           'accent_ink': '#ffffff',
+          # 深色档的链接蓝：深底上要比 accent 亮一档才读得出"这是链接"。
+          'link': '#7fa9f5',
           'positive': '#65bd92',
           'positive_soft': '#1c332a',
           'warning': '#d6b475',
@@ -256,6 +277,8 @@ ANIMATION_TOKENS = {
         'activity_ink': '#586f87', 'activity_hover': '#14283f', 'faint': '#758ca3',
         'session_title': '#223b54', 'session_meta': '#607991',
         'checked': '#236e98', 'checked_ink': '#ffffff',
+        # 动画档的输入卡是浅蓝 #e6effb，文字选区跟着走更深一档的蓝灰。
+        'text_selection': '#b6cdea',
         'code_ink': '#1c344f', 'inline_code': '#304b69', 'inline_code_accent': '#236e98',
     },
     DARK: {
@@ -280,6 +303,8 @@ ANIMATION_TOKENS = {
         'activity_ink': '#a1b5cf', 'activity_hover': '#e7effa', 'faint': '#7c94b2',
         'session_title': '#deebfa', 'session_meta': '#8fa9c6',
         'checked': '#67c5df', 'checked_ink': '#07131f',
+        # 动画档的输入卡是深蓝 #14223a：选区提高一档蓝灰才读得出来。
+        'text_selection': '#33506f',
         'code_ink': '#e0eafa', 'inline_code': '#c9dcf0', 'inline_code_accent': '#8dd9ee',
     },
 }
@@ -860,7 +885,9 @@ def _refresh_selection_palette(app=None):
         return
     palette = application.palette()
     for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive, QPalette.ColorGroup.Disabled):
-        palette.setColor(group, QPalette.ColorRole.Highlight, token_color('selected'))
+        # 取 `text_selection` 而不是 `selected`：原生控件与没有本地 QSS 的弹窗
+        # 画文本选区时用的是 Highlight，用 `selected` 在深色档等于不给高亮。
+        palette.setColor(group, QPalette.ColorRole.Highlight, token_color('text_selection'))
         palette.setColor(group, QPalette.ColorRole.HighlightedText, token_color('ink'))
     if palette != application.palette():
         application.setPalette(palette)

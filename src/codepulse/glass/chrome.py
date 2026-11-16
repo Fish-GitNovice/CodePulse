@@ -4,7 +4,8 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import QDateTime, QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPainterPath, QPalette, QPen
+from PySide6.QtGui import (QBrush, QColor, QLinearGradient, QPainter, QPainterPath,
+                           QPalette, QPen, QTextCursor)
 from PySide6.QtWidgets import QApplication, QListWidget, QSizePolicy, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
@@ -110,7 +111,115 @@ class PromptEdit(ChatPlainTextEdit):
         self.textChanged.connect(self.sync_height)
         # 自动换行折出来的行不会触发 textChanged，只会让文档尺寸变，得单独听。
         self.document().documentLayout().documentSizeChanged.connect(self.sync_height)
+        self._init_drag_selection()
         QApplication.instance().installEventFilter(self)
+
+    # ── 左键拖选：框外自动滚动 ────────────────────────────────
+    # 按下-拖动-释放的连续选区由 QPlainTextEdit 原生完成（单选词、三击选行也是它）。
+    # 缺的一块是"拖到框外"：Qt 只给 QTextEdit 实现了拖出边界时的自动滚动
+    # （`_q_autoscroll`），QPlainTextEdit 没有——草稿超过一屏后，按住拖到框的下沿
+    # 只会停在当前可见的最后一行，选不到下面的内容。这里补上：指针停在视口外的
+    # 上下缘时按拍子滚一格并把选区延伸到新的可见边界，节奏与手速无关。
+    #
+    # 另一个坑：拖动会让滚动条把手等几何变化，Qt 会借机补发合成 MouseMove，
+    # 它的局部坐标不可信（实测拿陈旧的全局光标位置当局部坐标）。交给控件
+    # 处理会把选区"拖"回合成坐标映射的位置（文档开头），选区永远建不起来。
+    # 防线有两道：只认"发到视口、且局部坐标与 mapFromGlobal 对得上"的移动
+    # （`_drag_via_viewport`，见 eventFilter），拖动期间其余移动直接丢弃。
+    AUTOSCROLL_INTERVAL_MS = 30
+    # 每拍最多滚的行数：指针离边缘越远滚得越快，24px 一档。
+    AUTOSCROLL_BAND = 24
+    AUTOSCROLL_MAX_STEP = 4
+
+    def _init_drag_selection(self):
+        self._drag_anchor = None   # 这次按下真正落定的字符位置（释放后归 None）
+        self._drag_point = None    # 最近一次指针位置（视口坐标，允许越界）
+        self._drag_via_viewport = False  # 这条移动是否真的经过视口转发
+        self._drag_timer = QTimer(self)
+        self._drag_timer.setInterval(self.AUTOSCROLL_INTERVAL_MS)
+        self._drag_timer.timeout.connect(self._continue_drag_selection)
+        self.viewport().installEventFilter(self)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._end_drag_selection()
+        super().mousePressEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton:
+            # 锚点取"按下真正落定的位置"：普通点击后 super() 把光标放到按下处；
+            # 双击时它是被选中那个词的起点，随后的拖动仍从词首延伸。
+            self._drag_anchor = self.textCursor().anchor()
+            self._drag_point = event.position().toPoint()
+
+    def mouseMoveEvent(self, event):
+        via_viewport = self._drag_via_viewport
+        self._drag_via_viewport = False
+        if self._drag_anchor is not None and not via_viewport:
+            # 合成移动（见 _init_drag_selection 注释）：它的坐标是失真的，绝不能
+            # 交给控件——QWidgetTextControl 会把选区"拖"到合成坐标映射的位置，
+            # 实测每滚一格就被它拖回文档开头，选区永远建不起来。
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+        if self._drag_anchor is None or not via_viewport:
+            return
+        self._drag_point = event.position().toPoint()
+        if self._drag_is_outside():
+            # 先延伸一次再起拍子：指针一出去就该看到边界跟着动，不该等 30ms。
+            self._extend_drag_selection()
+            if not self._drag_timer.isActive():
+                self._drag_timer.start()
+        else:
+            self._drag_timer.stop()
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._end_drag_selection()
+
+    def _drag_is_outside(self):
+        point, rect = self._drag_point, self.viewport().rect()
+        if point is None or rect.height() <= 0:
+            return False
+        # 左右越界不用管：Qt 自己会把位置夹到行首/行尾，选区边界已经正确。
+        return point.y() < 0 or point.y() >= rect.height()
+
+    def _extend_drag_selection(self) -> bool:
+        """滚一格并把选区延伸到滚动后的可见边界；返回滚动条是否真的动了。"""
+        anchor, point = self._drag_anchor, self._drag_point
+        if anchor is None or point is None:
+            return False
+        rect = self.viewport().rect()
+        height = rect.height()
+        if height <= 0:
+            return False
+        above = point.y() < 0
+        distance = -point.y() if above else point.y() - (height - 1)
+        step = max(1, min(self.AUTOSCROLL_MAX_STEP, 1 + distance // self.AUTOSCROLL_BAND))
+        bar = self.verticalScrollBar()
+        value = bar.value()
+        target = (max(bar.minimum(), value - step) if above
+                  else min(bar.maximum(), value + step))
+        if target != value:
+            bar.setValue(target)
+        # 位置必须按"滚动之后"的可见边界取：先取位置再滚动会把选区停在旧的一行。
+        x = min(max(point.x(), 0), rect.width() - 1)
+        edge = 0 if above else height - 1
+        cursor = self.textCursor()
+        cursor.setPosition(anchor)
+        cursor.setPosition(self.cursorForPosition(QPoint(x, edge)).position(),
+                           QTextCursor.MoveMode.KeepAnchor)
+        self.setTextCursor(cursor)
+        return target != value
+
+    def _continue_drag_selection(self):
+        # 滚到头（或指针回到框内）就停拍子；选区的延伸仍由指针移动负责。
+        if not self._drag_is_outside() or not self._extend_drag_selection():
+            self._drag_timer.stop()
+
+    def _end_drag_selection(self):
+        self._drag_timer.stop()
+        self._drag_anchor = None
+        self._drag_point = None
 
     # ── 随内容长高 ────────────────────────────────────────────
     def _visual_line_count(self, limit=None):
@@ -264,6 +373,9 @@ class PromptEdit(ChatPlainTextEdit):
 
     def focusOutEvent(self, event):
         super().focusOutEvent(event)
+        # 拖选途中焦点被抢走（切窗口等）：停掉自动滚动的拍子，别留一个
+        # 在后台继续滚滚动条的定时器。
+        self._end_drag_selection()
         self._is_composing = False
         self._sync_placeholder()
 
@@ -271,6 +383,15 @@ class PromptEdit(ChatPlainTextEdit):
         if event.type() == QEvent.Type.Resize and watched is self.window():
             # The window-height cap can change without a change in text width.
             self.sync_height()
+        if watched is self.viewport() and event.type() == QEvent.Type.MouseMove:
+            # 给 mouseMoveEvent 打标记：这条移动确实经过了视口转发，且局部坐标
+            # 与全局坐标对得上。合成移动（拖动中滚动条把手等几何变化触发的那条）
+            # 虽然也发到视口，但局部坐标是窗口系的（实测 y 偏了整个视口高度），
+            # mapFromGlobal 对不上——不能当拖动位置用。
+            mapped = self.viewport().mapFromGlobal(event.globalPosition().toPoint())
+            local = event.position().toPoint()
+            self._drag_via_viewport = (abs(mapped.x() - local.x()) <= 1
+                                       and abs(mapped.y() - local.y()) <= 1)
         if (watched is self._attachment_drop_surface and event.type() in {
                 QEvent.Type.DragEnter, QEvent.Type.DragMove,
                 QEvent.Type.DragLeave, QEvent.Type.Drop}):

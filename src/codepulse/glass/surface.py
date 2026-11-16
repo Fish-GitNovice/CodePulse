@@ -59,7 +59,12 @@ def permission_icon(name: str, color: str, size: int = 18, dpr: float = 1.0) -> 
 
 STYLE = """
 QWidget { background: transparent; color: @ink; font-family: __UI_FONT__; font-size:15px; font-weight: 500; }
-QLineEdit, QTextEdit, QPlainTextEdit, QAbstractItemView, QComboBox {
+/* 文本选区走 `text_selection`（比 `selected` 高/低一档）；列表行、下拉项这些
+   "面上的选中态"仍是 `selected`——它们靠面积和字色读，两档不能混用。 */
+QLineEdit, QTextEdit, QPlainTextEdit {
+    selection-background-color: @text_selection; selection-color: @ink;
+}
+QAbstractItemView, QComboBox {
     selection-background-color: @selected; selection-color: @ink;
 }
 QLabel { border: none; background: transparent; }
@@ -132,7 +137,7 @@ QLabel#crumbTitle { color: @ink; font-size:16px; font-weight:500; }
 QLabel#crumbSep { color: @faint; font-size:12px; }
 QLabel#crumbDot { color: @muted; font-size: 8px; }
 QListWidget, QTextBrowser, QPlainTextEdit {
-    background: transparent; border: none; selection-background-color: @selected;
+    background: transparent; border: none; selection-background-color: @text_selection;
     selection-color: @ink; outline: none;
 }
 QListWidget#sessionList { font-size:15px; padding: 0; }
