@@ -2,7 +2,131 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from pathlib import Path
+from urllib.parse import urlsplit
+
+# 验收记录是回答正文后的一行旁注，不是工具日志的副本。一条 shell 命令的原文
+# 就有 200 字符（powershell -NoProfile -Command "…"），逐条贴进去会把它撑成
+# 四五行没有断句的字墙：既读不完，也看不出缺了哪一步。所以按"种类 + 计数"
+# 收敛，只保留能定位到具体文件或命令的短标识。
+ITEM_LIMIT = 3
+CHAR_BUDGET = 300
+TARGET_CHARS = 72
+
+
+def _flatten(text, limit=TARGET_CHARS):
+    """命令里的换行与连续空格压平，否则一条命令就吃掉整行。"""
+    flat = ' '.join(str(text).split())
+    return flat if len(flat) <= limit else flat[:limit - 1] + '…'
+
+
+def _tail(target, depth=2):
+    path = Path(str(target).replace('\\', '/'))
+    return '/'.join(path.parts[-depth:]) if path.parts else str(target)
+
+
+def _executable(command):
+    """命令只留可执行名：要判断的是哪类命令还悬着，不是读完整参数。"""
+    text = ' '.join(str(command).split())
+    if text[:1] in {'"', "'"}:
+        end = text.find(text[0], 1)
+        token = text[1:end] if end > 0 else text[1:]
+    else:
+        token = text.split(' ', 1)[0]
+    if '://' in token:
+        return urlsplit(token).netloc or token
+    return Path(token.replace('\\', '/')).name or '命令'
+
+
+def _artifact_items(artifacts):
+    paths = [str(path).replace('\\', '/') for path in artifacts]
+    if len(paths) == 1:
+        return [_flatten(_tail(paths[0]), 120)]
+    parents = {path.rsplit('/', 1)[0] if '/' in path else '' for path in paths}
+    if len(parents) == 1:
+        # 同一个目录下的产物没必要把长路径重复五遍，前缀只说一次。
+        parent, names = parents.pop(), [path.rsplit('/', 1)[-1] for path in paths]
+        body = '、'.join(names[:ITEM_LIMIT])
+        if len(names) > ITEM_LIMIT:
+            body += f' 等 {len(names)} 个'
+        head = _tail(parent) if parent else ''
+        return [_flatten(f'{head}：{body}' if head else body, 140)]
+    items = '、'.join(_tail(path) for path in paths[:ITEM_LIMIT])
+    if len(paths) > ITEM_LIMIT:
+        items += f' 等 {len(paths)} 个'
+    return [_flatten(items, 140)]
+
+
+def _operation_text(operations):
+    """文件逐条点名，命令按可执行名合并计数。"""
+    files, commands = [], []
+    for operation in operations:
+        target = operation.get('target') or ''
+        if operation.get('tool') in {'write', 'edit'}:
+            files.append(_flatten(_tail(target), 48))
+        else:
+            commands.append(_executable(target) if target else str(operation.get('tool', '')))
+    chunks = []
+    if files:
+        named = '、'.join(dict.fromkeys(files[:ITEM_LIMIT]))
+        chunks.append(named + (f' 等 {len(files)} 个文件' if len(files) > ITEM_LIMIT else ''))
+    counts = Counter(commands)
+    if commands:
+        named = '、'.join(f'{name} ×{count}' if count > 1 else name
+                          for name, count in list(counts.items())[:ITEM_LIMIT])
+        chunks.append(named + (f' 等 {len(counts)} 类' if len(counts) > ITEM_LIMIT else ''))
+    return '、'.join(chunks)
+
+
+def _record_items(report):
+    delivery = report.get('delivery') or {}
+    items = []
+    artifacts = [str(path) for path in delivery.get('artifacts') or []]
+    if artifacts:
+        items.append('产物 ' + '、'.join(_artifact_items(artifacts)))
+    verified = delivery.get('verified_operations') or []
+    if verified:
+        items.append(f'已有相关验收证据 {len(verified)} 项')
+    for name, label in (('failed_operations', '尚未解决'), ('unverified_operations', '尚未验收')):
+        operations = report.get(name) or []
+        if operations:
+            body = _operation_text(operations)
+            items.append(f'{label} {len(operations)} 项：{body}' if body else f'{label} {len(operations)} 项')
+    if report.get('unverified_artifacts'):
+        items.append('有交付文件尚未完成必要检查')
+    if report.get('status') in {'partial', 'needs_attention'} and not any(
+            item.startswith(('尚未', '有交付')) for item in items):
+        items.append('部分验收条件尚未通过或恢复后尚未复验')
+    if not items and report.get('checks'):
+        items.append('已记录明确条件的验收结果')
+    return items
+
+
+def _fit(items, budget=CHAR_BUDGET):
+    """预算之外把最后一条截短再收成计数，别整条丢掉或把整段撑回字墙。
+
+    整条丢掉是最坏的一手：被丢的往往正是"缺了哪一类"，用户就再也看不到
+    自己还欠什么。所以先截短保留开头，再用一条计数收尾。
+    """
+    kept, used = [], 0
+    for index, item in enumerate(items):
+        room = budget - used - 2
+        if len(item) > room:
+            counter = f'…等 {len(items) - index} 项'
+            room -= len(counter) + 2
+            if room >= 10:
+                kept.append(item[:room - 1] + '…')
+            kept.append(counter)
+            break
+        kept.append(item)
+        used += len(item) + 2
+    return kept
+
+
+def _render(items, scope):
+    body = _fit(items, CHAR_BUDGET - len(scope) - 2)
+    return '验收记录\n· ' + '\n· '.join([*body, scope]) + '。'
 
 
 def completion_notice(report: dict) -> str:
@@ -10,29 +134,10 @@ def completion_notice(report: dict) -> str:
     delivery = report.get('delivery', {})
     if not delivery and report.get('status') not in {'partial', 'needs_attention'}:
         return ''
-    parts = []
-    artifacts = delivery.get('artifacts', [])
-    if artifacts:
-        parts.append('产物：' + '、'.join(str(path)[:180] for path in artifacts[:5]))
-    verified = delivery.get('verified_operations', [])
-    if verified:
-        parts.append(f'已有相关验收证据 {len(verified)} 项')
-    for name, label in (('failed_operations', '尚未解决'), ('unverified_operations', '尚未验收')):
-        operations = report.get(name, [])
-        if operations:
-            parts.append(label + '：' + '、'.join(
-                str(op.get('target') or op.get('tool', ''))[:180] for op in operations[:5]))
-    if report.get('unverified_artifacts'):
-        parts.append('有交付文件尚未完成必要检查')
-    if report.get('status') in {'partial', 'needs_attention'} and not any(
-            part.startswith(('尚未', '有交付')) for part in parts):
-        parts.append('部分验收条件尚未通过或恢复后尚未复验')
-    if not parts and report.get('checks'):
-        parts.append('已记录明确条件的验收结果')
-    if not parts:
+    items = _record_items(report)
+    if not items:
         return ''
-    parts.append('验收范围仅覆盖已记录的条件')
-    return '验收记录：' + '；'.join(parts) + '。'
+    return _render(items, '验收范围仅覆盖已记录的条件')
 
 
 def file_verification(report):
@@ -256,20 +361,5 @@ class CompletionTracker:
         report = self.assessment()
         if report['status'] not in {'partial', 'needs_attention'}:
             return ''
-        failed = report['failed_operations']
-        unchecked = report['unverified_operations']
-        parts = []
-        def label(op):
-            target = op['target']
-            if op['tool'] in {'write', 'edit'}:
-                return str(target)[:180]
-            return op['tool'] + ('（' + str(target)[:100] + '）' if target else '')
-        if failed:
-            parts.append('尚未解决：' + '、'.join(label(op) for op in failed[:5]))
-        if unchecked:
-            parts.append('尚未验收：' + '、'.join(label(op) for op in unchecked[:5]))
-        if report['unverified_artifacts']:
-            parts.append('有交付文件尚未完成必要检查')
-        if not parts:
-            parts.append('部分验收条件尚未通过')
-        return '\n\n验收记录：' + '；'.join(parts) + '。已保存的修改仍保留；上述步骤不能计为已验证完成。'
+        items = _record_items(report) or ['部分验收条件尚未通过']
+        return '\n\n' + _render(items, '已保存的修改仍保留；上述步骤不能计为已验证完成')

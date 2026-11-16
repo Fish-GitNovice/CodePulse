@@ -318,6 +318,32 @@ def test_saved_delivery_notice_reopens_separately_from_json_answer(window):
     assert any('result.txt' in text and '已有相关验收证据' in text for text in notices)
 
 
+def test_overlong_delivery_notice_renders_as_short_separate_lines(window):
+    from codepulse.llm import Message
+    base = 'C:/work/chats/job'
+    report = {'status': 'partial',
+              'delivery': {'artifacts': [base + '/index.html', base + '/ui-plan.json'],
+                           'verified_operations': [{}]},
+              'failed_operations': [{'tool': 'bash', 'target':
+                                     'powershell -NoProfile -Command "Get-ChildItem -Path C:\\work -Recurse '
+                                     '-File -Include *.png -ErrorAction SilentlyContinue | Format-Table"'}],
+              'unverified_operations': [{'tool': 'write', 'target': base + '/index.html'}]}
+    window.conversation.add_user('做完并验收')
+    window.conversation._append(Message('assistant', '已生成页面。', completion_report=report))
+    window._render_conversation()
+    QApplication.processEvents()
+    row = window.transcript.messages[-1]
+    row.stream.flush()
+    activity = row.activity
+    assert activity is not None and activity._notices_label is not None
+    rendered = activity._notices_label.text()
+    # 命令原文不进正文，条目各自成行，用户能一眼扫到缺了哪一类。
+    assert 'Get-ChildItem' not in rendered
+    lines = [line for line in rendered.splitlines() if line.startswith('· ')]
+    assert len(lines) >= 4
+    assert any('尚未解决 1 项：powershell' in line for line in lines)
+
+
 def test_pending_rows_keep_height_when_rebuilt_and_many_messages_scroll(window):
     from codepulse.desktop.chat.desktop_pending_messages import PendingMessage
     from codepulse.desktop.theme.desktop_typography import ui_px
