@@ -2,8 +2,8 @@
 from pathlib import Path
 import re
 
-from PySide6.QtCore import QEvent, Qt, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut, QPainter
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
     QProgressBar, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
@@ -132,6 +132,219 @@ def release_opaque_backdrop(view):
             child.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
 
 
+class LiveResizeFrame(QWidget):
+    """拖动改宽的那几帧里，盖在 Chromium 上的一张"最后画面"。
+
+    为什么需要：`QWebEngineView` 的画面由渲染进程合成，控件几何改了之后要
+    等它自己再出一帧（真机几十到上百毫秒）。这段空窗里控件区域是空的——
+    父控件铺的底会显出来，看上去就是"面板填不满、露出一块空白"。而 60Hz
+    的指针每 16ms 就要一次新尺寸，Chromium 的合成永远追不上，逐帧真改宽
+    必然踩到这个空窗。
+
+    这里改成"一次抓图 + 每帧贴图"：拖动开始时抓一张屏幕像素，之后每帧只做
+    一次位图绘制。面板宽度、标签栏、代码页仍然逐帧真排——被冻住的只有
+    Chromium 那一块画面，几何停稳或松手就换回真实渲染。
+
+    **贴图不缩放**。早先的版本是 `drawPixmap(self.rect(), pixmap)`，把那张
+    截图线性拉伸到新宽度；结果同一张画面同时"变大 + 变糊"，右侧栏里的网页
+    看上去就是在变形（2026-11-18 反馈）。现在按原尺寸贴在左上角：面板变宽
+    时右边补一条 canvas，变窄时右边被裁掉——内容可能"被盖住"，但永远不会
+    被拉扁拉长，和真浏览器在改宽时的表现一致。
+    """
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName('workspaceLiveFrame')
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        # 自己画满整块：这层存在的意义就是"下面不许透出任何东西"。
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self._pixmap = QPixmap()
+        self.hide()
+
+    def set_frame(self, pixmap):
+        self._pixmap = pixmap
+        self.update()
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.fillRect(event.rect(), theme.token_color('canvas'))
+            if not self._pixmap.isNull():
+                # 只对齐左上角、不缩放：`_pixmap` 带着抓图那一刻的 dpr，
+                # `drawPixmap(QPoint, …)` 画出来就是它原本的逻辑尺寸。
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                painter.drawPixmap(QPoint(0, 0), self._pixmap)
+
+
+def screen_snapshot(widget):
+    """抓一块**屏幕**像素：Chromium 的合成层不在 `QWidget.grab()` 里。
+
+    抓取区域吃逻辑像素（返回值是物理像素，带 DPR；实测 400 逻辑 px → 600 物理 px），
+    与 `QScreen.grabWindow` 的既有用法一致。窗口不在屏幕上（最小化、离屏平台、
+    有一部分拖到屏幕外、抓屏被系统拒绝）时返回 None——调用方据此退回"逐帧真
+    改宽 + 铺底色"，而不是拿一张缺角的图去糊住页面。
+    """
+    if widget is None or widget.width() <= 0 or widget.height() <= 0:
+        return None
+    screen = widget.screen()
+    if screen is None:
+        return None
+    origin = widget.mapToGlobal(QPoint(0, 0))
+    area = QRect(origin, widget.size())
+    # 只有整块都在屏幕里才抓：缺出去的部分 grabWindow 会给黑块，糊上去比不糊更糟。
+    if not screen.geometry().contains(area):
+        return None
+    # 0 号窗口的抓取吃**屏幕内**坐标（Windows / X11），多显示器下要减掉屏幕原点。
+    local = area.translated(-screen.geometry().topLeft())
+    shot = screen.grabWindow(0, local.x(), local.y(), local.width(), local.height())
+    if shot.isNull() or shot.width() <= 0 or shot.height() <= 0:
+        return None
+    # 按实际倍数标好 dpr：150% 缩放屏上抓回来的是物理像素，不标就会被二次插值糊掉。
+    shot.setDevicePixelRatio(shot.width() / widget.width())
+    return shot
+
+
+class ChromiumFreeze(QObject):
+    """挂在持有 `QWebEngineView` 的容器上：只盖住拖动开头那一小段空窗。
+
+    拖动一开始 Chromium 还没出过新尺寸的帧，那 1~2 帧里既没页面也没底；这张
+    替身就是补这一段。之后**必须**尽快交还给真渲染：页面要跟着宽度重排，钉在
+    起点的那张旧图会被裁掉一半，看起来就是"页面不跟手"（2026-11-18 录屏，与
+    WorkBuddy 同一个页面对比）。所以两个出口都很短：几何停稳 `SETTLE_MS`，
+    或者连续拖动时 `HAND_BACK_MS` 兜底，松手照旧立即 `end()`。
+    """
+
+    # 指针停多久之后把真实渲染换回来。Chromium 出帧是几十到上百毫秒，这里
+    # 留一点余量，又短到"停下来看一眼"时感觉不到延迟。
+    SETTLE_MS = 90
+    # 一次拖动里冻结时长的硬上限。**必须短**：连续拖动时指针一直在动、
+    # 停稳判断永远不会触发，冻久了就是"页面被钉在起点、被裁掉一半"——比
+    # 拖动中右边补一条底色难看得多（2026-11-18 录屏对比 WorkBuddy）。
+    # 现在的语义是"只盖住拖动开头那一两帧的空窗"，之后交给 Chromium 自己追。
+    HAND_BACK_MS = 150
+
+    def __init__(self, owner, view):
+        """`view` 是取视图的回调——页面可能还没开始加载，视图也是懒建的。"""
+        super().__init__(owner)
+        self._owner = owner
+        self._view = view
+        self._frame = None
+        # 只有真的冻过才还原：提示页（视图本来就藏着）不能被"还原"成弹出来。
+        self._active = False
+        self._settle = QTimer(self)
+        self._settle.setSingleShot(True)
+        self._settle.timeout.connect(self._hand_back)
+        self._cap = QTimer(self)
+        self._cap.setSingleShot(True)
+        self._cap.timeout.connect(self._hand_back)
+
+    @property
+    def frame(self):
+        return self._frame
+
+    def begin(self):
+        view = self._view()
+        if view is None or not view.isVisible():
+            return False
+        pixmap = screen_snapshot(view)
+        if pixmap is None:
+            return False
+        frame = self._frame
+        if frame is None:
+            frame = self._frame = LiveResizeFrame(self._owner)
+        frame.set_frame(pixmap)
+        frame.setGeometry(self._owner.rect())
+        frame.show()
+        # 只把替身**盖在**上面，不藏视图：`hide()` 会让 Chromium 停掉这个控件
+        # 的合成（后台节流），放回来时要等渲染进程恢复出图——真机上就是松手后
+        # 页面还停在旧样子、也不重排（2026-11-18 录屏：右栏网页像被放大裁掉）。
+        # 视图一直可见，它就会照常按新宽度重排，替身一撤就是对的。
+        frame.raise_()
+        self._active = True
+        self._owner.installEventFilter(self)
+        self._settle.start(self.SETTLE_MS)
+        self._cap.start(self.HAND_BACK_MS)
+        return True
+
+    def _hand_back(self):
+        """把真实渲染露出来。拖动还在继续也只是"不再盖"，不重新抓图。"""
+        self.end()
+
+    def end(self):
+        if not self._active:
+            return
+        self._active = False
+        self._settle.stop()
+        self._cap.stop()
+        self._owner.removeEventFilter(self)
+        self._hide_frame()
+
+    def _hide_frame(self):
+        frame = self._frame
+        if frame is not None and frame.isVisible():
+            frame.hide()
+
+    def eventFilter(self, watched, event):
+        if watched is not self._owner:
+            return False
+        kind = event.type()
+        if kind == QEvent.Type.Resize:
+            self.follow()
+        elif kind == QEvent.Type.Hide:
+            # 面板被收起/切走：别把视图留在隐藏态，下一次显示会是一块空白。
+            # 在 eventFilter 里拆过滤器不安全，推到事件循环下一轮。
+            QTimer.singleShot(0, self.end)
+        return False
+
+    def follow(self):
+        """容器尺寸变了：替身跟着铺满，别在边上留一条没盖住的。"""
+        frame = self._frame
+        if frame is not None and frame.isVisible():
+            frame.setGeometry(self._owner.rect())
+        if self._active:
+            # 每帧重排都重新计时：只有真的停下来才交接给 Chromium。
+            self._settle.start(self.SETTLE_MS)
+
+
+def local_file_path(raw, root):
+    """链接指向的本机文件；不是磁盘上的文件就返回 None。
+
+    和 `browser_url` 用同一套判定顺序（本地绝对路径先于 URL scheme，Windows
+    盘符不能当协议），但只回答一个问题：这是不是一块打开就能读的文件。网页、
+    搜索词、目录一律 None —— 那些仍旧归浏览器。
+
+    为什么需要这个分流：本地 txt/json/md 交给 Chromium 之后，JSON 由它自己的
+    查看器接管，会在地址栏下面插一条自带样式的「Pretty-print」工具条和白底
+    内容区，跟工作面的底色、字体、行号全部接不上；同一批文件走 `TAB_FILE`
+    才是统一的等宽高亮视图。
+    """
+    text = str(raw).strip().strip('"')
+    if not text:
+        return None
+    if re.match(r'^file:', text, re.I):
+        try:
+            path = Path(QUrl(text).toLocalFile())
+        except (TypeError, ValueError):
+            return None
+        try:
+            # `file://` 也要看磁盘：聊天里的文件名链接是渲染那一刻解析成绝对
+            # 地址的，点到之前文件可能已经被移走。不检查的话工作面会开一个
+            # 空标签，而不是在状态栏说"文件已移动或删除"。
+            return path if path.is_absolute() and path.is_file() else None
+        except OSError:
+            return None
+    if re.match(r'^[a-z][a-z\d+.-]*://', text, re.I):
+        return None
+    path = Path(text).expanduser()
+    if not (path.is_absolute() or re.match(r'^[A-Za-z]:[\\/]', text)):
+        path = Path(root or '.') / path
+    try:
+        return path if path.is_file() else None
+    except OSError:
+        # 权限、坏符号链接、超长路径：当作"不是可打开的文件"，让浏览器去报错。
+        return None
+
+
 def browser_url(raw, root):
     """Resolve local paths before URL schemes (including Windows drive letters)."""
     text = raw.strip().strip('"')
@@ -202,6 +415,7 @@ class HtmlPreview(QWidget):
         self.profile = None
         self.path = None
         self._requested = QUrl()
+        self.freeze = ChromiumFreeze(self, lambda: self.view)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -245,7 +459,7 @@ class HtmlPreview(QWidget):
         view = self._ensure_view()
         if view is None:
             return False
-        self._requested = self.page_url(self.path)
+        self._requested = self.page_url(self.path, root=getattr(self, 'root', None))
         # 静态服务起不来时才走 file://：这类页面不给脚本执行权，避免它读本机
         # 其它文件再拼进 `<img src=https://…>` 外发。纯 HTML/CSS 照旧可见。
         apply_page_security(view.page(), javascript=javascript_allowed_for(self._requested))
@@ -256,7 +470,7 @@ class HtmlPreview(QWidget):
         return True
 
     @staticmethod
-    def page_url(path):
+    def page_url(path, root=None):
         """页面地址：本机静态服务优先，`file://` 只是退化路线。
 
         `file://` 页面在 Chromium 里是不透明源，页内 `<script type="module">`
@@ -264,14 +478,27 @@ class HtmlPreview(QWidget):
         停在默认 300×150、时间码永远 00:00（实测导入的模块资源根本没有发起
         请求）。同一个目录改由本机 HTTP 提供，模块脚本、`fetch`、相对路径资源
         都按正常网页处理，地址也与 agent 用 `start_preview` 探活的那条一致。
+
+        与 `StartPreview` 的 sandbox 校验同口径（2026-11-17 审计 P2-10）：
+        传入 root 时入口目录必须在项目根之内，静态服务才把整个目录暴露给
+        页面脚本；之外的路径退回 file://（无脚本），不为它起无鉴权服务。
+        root 为 None 保持旧行为（直接调用方，无项目上下文）。
         """
         path = Path(path)
-        try:
-            from codepulse.tool.static_preview import previews
-            return QUrl(previews.start(path)['url'])
-        except Exception:
-            # 组件缺失、端口被占、探活失败：退回 file://，纯静态页面照旧能看。
-            return QUrl.fromLocalFile(str(path))
+        inside = True
+        if root is not None:
+            try:
+                inside = path.resolve().is_relative_to(Path(root).resolve())
+            except OSError:
+                inside = False
+        if inside:
+            try:
+                from codepulse.tool.static_preview import previews
+                return QUrl(previews.start(path)['url'])
+            except Exception:
+                # 组件缺失、端口被占、探活失败：退回 file://，纯静态页面照旧能看。
+                pass
+        return QUrl.fromLocalFile(str(path))
 
     def stop(self):
         """离开标签页时停掉页面里的动画循环，别让它在后台继续烧 CPU。"""
@@ -300,6 +527,13 @@ class HtmlPreview(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self._sync_backdrop()
+
+    def begin_live_resize(self):
+        """分隔条拖动开始：把 Chromium 冻成一张位图（理由见 `LiveResizeFrame`）。"""
+        return self.freeze.begin()
+
+    def end_live_resize(self):
+        self.freeze.end()
 
     def _sync_backdrop(self):
         """视图可见时本控件整块由自己画满，重画链到此为止（理由见 BrowserPages）。"""
@@ -375,6 +609,8 @@ class WorkspaceBrowser(QWidget):
         self.pages = BrowserPages()
         self.pages.currentChanged.connect(self._sync_backdrop)
         layout.addWidget(self.pages, 1)
+        # 拖动改宽时的替身盖在页面区上（工具行不盖：它本来就跟得上）。
+        self.freeze = ChromiumFreeze(self.pages, lambda: self.view)
         # Overlay loading progress instead of inserting/removing layout height:
         # resizing a live Chromium viewport twice causes a visible first-load jump.
         self.progress = QProgressBar(self.pages)
@@ -418,6 +654,13 @@ class WorkspaceBrowser(QWidget):
     def _sync_backdrop(self, *_):
         """网页页在前面时把 pages 变成实心底；空状态页保持工作台的壁纸玻璃。"""
         self.pages.set_solid(self.view is not None and self.pages.currentWidget() is self.view)
+
+    def begin_live_resize(self):
+        """分隔条拖动开始：冻住网页画面（理由见 `LiveResizeFrame`）。"""
+        return self.freeze.begin()
+
+    def end_live_resize(self):
+        self.freeze.end()
 
     def eventFilter(self, watched, event):
         if watched is self.pages and event.type() == QEvent.Type.Resize:
@@ -508,6 +751,25 @@ class WorkspaceBrowser(QWidget):
 
     def set_location(self, location):
         self.url.setText(str(location))
+        self._show_location_head()
+
+    def _show_location_head(self):
+        """程序写入地址后，把可见区拨回开头。
+
+        `QLineEdit.setText` 会把光标挪到末尾，可见区也就跟着滚到尾部：面板
+        一窄、地址一长，地址栏里只剩 `…t_5307_17947333849` 这种碎片，连在
+        哪个站都看不出来（2026-11-18 用户截图：同一个链接在宽面板里好好的，
+        窄了就只剩半截）。这里只动显示、不动内容。
+
+        这条路径上的写入都是**程序性**的（点链接、跳转完回填最终地址），不
+        是用户正在敲字，所以不再按焦点分档——按焦点分档会在"面板一打开就
+        把焦点交给地址栏"的那种情形下静默失效，正好漏掉要修的这一种。
+        """
+        if not self.url.text():
+            return
+        if self.url.cursorPosition():
+            self.url.setCursorPosition(0)
+        self.url.deselect()
 
     def setFocus_url(self):
         self.url.setFocus()
@@ -527,6 +789,10 @@ class WorkspaceBrowser(QWidget):
         if target.isEmpty() or not self._ensure_view():
             return
         self.pages.setCurrentWidget(self.view)
+        # file:// 导航与 HtmlPreview 同一口径（2026-11-17 审计 P2-11）：本地页面
+        # 不给脚本执行权，否则对话里的 markdown 链接 `file:///...` 一经点击，
+        # 页内脚本就能加载远程子资源把本地内容外带。
+        apply_page_security(self.view.page(), javascript=javascript_allowed_for(target))
         self.view.load(target)
 
     def open_preview(self, request):
@@ -597,6 +863,9 @@ class WorkspaceBrowser(QWidget):
     def _url_changed(self, url):
         if url.toString() != 'about:blank':
             self.url.setText(url.toDisplayString())
+            # 页面加载完会再写一次地址（跳转后是最终地址）：同样把显示拨回开头，
+            # 否则上面 `set_location` 做的那一下会被这一次 `setText` 抵掉。
+            self._show_location_head()
         self._sync_navigation()
 
     def _title_changed(self, title):

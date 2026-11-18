@@ -666,6 +666,65 @@ def test_file_tree_opens_real_file(window):
     wait_until(lambda: workspace.text.toPlainText() == "opened from tree")
 
 
+def _ink_bands(widget, left, right, step=2):
+    """把 [left, right) 这条竖带里连续有墨迹的行折成 (top, bottom)，逻辑坐标。
+
+    底色按这条带里出现最多的颜色算：工作台的代码区是透明底、行号栏是白底，
+    取左上角一个像素当底色会被第一枚字形带偏。
+    """
+    pixmap = widget.grab()
+    image = pixmap.toImage()
+    ratio = pixmap.devicePixelRatio() or 1.0
+    x0 = max(0, round(left * ratio))
+    x1 = min(image.width(), round(right * ratio))
+    xs = range(x0, x1, step)
+    tally = {}
+    for y in range(0, image.height(), step):
+        for x in xs:
+            colour = image.pixelColor(x, y).rgb()
+            tally[colour] = tally.get(colour, 0) + 1
+    background = max(tally, key=tally.get) if tally else 0
+    bands, start = [], None
+    for y in range(image.height()):
+        inked = any(image.pixelColor(x, y).rgb() != background for x in xs)
+        if inked and start is None:
+            start = y
+        elif not inked and start is not None:
+            bands.append((start / ratio, (y - 1) / ratio))
+            start = None
+    if start is not None:
+        bands.append((start / ratio, (image.height() - 1) / ratio))
+    return bands
+
+
+def test_file_view_line_numbers_sit_on_their_own_lines(window):
+    """行号栏挂在**视口**左上角，不是编辑器原点。
+
+    `#fileWorkspace QPlainTextEdit { padding:12px }` 把视口整体内缩；行号栏
+    钉在 (0, 0) 时会比代码高出一整块内边距，看着像编号早了一行（2026-11-17
+    用户截图）。右缘同样要留在代码左缘以外，不能被内边距顶进正文。
+    """
+    path = window.project / "mcp.json"
+    path.write_text('{\n  "a": [\n    1,\n    2\n  ]\n}\n', encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.open_file(path)
+    wait_until(lambda: workspace.text.toPlainText().startswith('{'))
+    editor = workspace.text
+    QApplication.processEvents()
+    viewport, gutter = editor.viewport(), editor.gutter
+    assert viewport.y() > 0, "工作台样式不再给编辑器加内边距的话，这条用例就测不到东西了"
+    assert gutter.geometry().top() == viewport.geometry().top()
+    assert gutter.geometry().right() < viewport.geometry().left()
+    # 再按真实渲染核一遍：每行数字的行带要和它那行代码的行带同高。
+    digits = _ink_bands(editor, gutter.geometry().right() - 40, gutter.geometry().right())
+    lines = _ink_bands(editor, viewport.geometry().left(), viewport.geometry().left() + 200)
+    assert len(lines) >= 5 and len(digits) >= len(lines) - 1
+    for index, line in enumerate(lines):
+        assert abs((digits[index][0] + digits[index][1]) - (line[0] + line[1])) <= 3, (
+            f"第 {index + 1} 行的编号没跟代码同高：编号 {digits[index]}，代码 {line}")
+
+
 def open_static_document(workspace, markup):
     """把 HTML 片段喂给静态文档预览（`QTextDocument`），返回该控件。
 
@@ -1769,3 +1828,67 @@ def test_toolbar_workspace_toggle_steps_aside_while_the_panel_is_open(window):
     QApplication.processEvents()
     assert not workspace.requested_open
     assert not button.isHidden(), "面板收起后开关没有回来"
+
+
+def test_image_preview_paints_a_rounded_media_card(window):
+    """图片页与视频页同一档圆角：四角露底、中心仍是画面。
+
+    2026-11-18 起图片不再是一块直角色块：圆角 + 一像素描边 + 极淡投影，
+    与视频卡片共用 `theme.paint_media_shadow` 和同一个 12px 半径。
+    """
+    path = window.project / "rounded.png"
+    picture(path)
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_until(lambda: workspace._preview_kind == "image")
+    canvas = workspace.canvas
+    canvas.update()
+    QApplication.processEvents()
+    shot = canvas.grab().toImage()
+    scale = shot.devicePixelRatio()
+
+    def pixel(x, y):
+        ix = min(max(round(x * scale), 0), shot.width() - 1)
+        iy = min(max(round(y * scale), 0), shot.height() - 1)
+        return shot.pixelColor(ix, iy)
+
+    target = canvas.target
+    assert pixel(target.center().x(), target.center().y()).name() == "#0000ff"
+    outside = pixel(2, 2)          # 画布底色（透明），投影不会铺到这里
+    for x, y in ((target.x() + .5, target.y() + .5),
+                 (target.right() - .5, target.y() + .5),
+                 (target.x() + .5, target.bottom() - .5),
+                 (target.right() - .5, target.bottom() - .5)):
+        corner = pixel(x, y)
+        assert abs(corner.alpha() - outside.alpha()) <= 40, (x, y, corner.name(), outside.name())
+
+
+def test_image_card_hugs_the_stage_margin_instead_of_floating(window):
+    """图片页的卡片总有一对边贴到 `STAGE_MARGIN`，不会又飘回去。
+
+    2026-11-18 第三轮反馈：屏幕小时图片按高度缩，左右只剩 (面板-卡片)/2 的
+    富余边，24/16 两版都嫌远；留白收到 8 之后，紧的那一侧必须正好是 8。
+    """
+    from codepulse.desktop.workspace.desktop_video import STAGE_MARGIN
+
+    path = window.project / "hug.png"
+    # 大图才会走"缩到适应"，小图（小于面板）不放大，边距是居中的富余量。
+    image = QImage(1600, 900, QImage.Format.Format_ARGB32)
+    image.fill(QColor("blue"))
+    assert image.save(str(path))
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_until(lambda: workspace._preview_kind == "image")
+    scroll = workspace.image_scroll
+    for size in ((500, 291), (760, 520)):
+        scroll.setGeometry(0, 0, *size)
+        QApplication.processEvents()
+        workspace._size_image()
+        QApplication.processEvents()
+        viewport = scroll.viewport()
+        target = workspace.canvas.target
+        margins = (target.left(), viewport.width() - 1 - target.right(),
+                   target.top(), viewport.height() - 1 - target.bottom())
+        assert min(margins) == pytest.approx(STAGE_MARGIN, abs=1), (size, margins)
+        # 等比：卡片宽高比忠实原图，不被拉扁。
+        assert abs(target.width() / target.height() - 1600 / 900) < .02, (size, target)

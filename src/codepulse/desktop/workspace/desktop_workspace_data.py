@@ -17,6 +17,8 @@ IMAGE_LIMIT = 40_000_000
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico"}
 # 视频产物（生成视频 / ComfyUI 输出）要跟图片一样有自己的图标，别落回"问号纸页"。
 VIDEO_SUFFIXES = {".mp4", ".webm", ".mkv", ".mov", ".m4v"}
+# 真能内嵌播放的那几种（和图标判据分开：.mov/.m4v 只是长得像视频）。
+INLINE_VIDEO_SUFFIXES = {".mp4", ".webm", ".mkv"}
 SEARCH_SKIP = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache"}
 
 
@@ -59,7 +61,7 @@ def read_preview(path, cancelled):
     size = path.stat().st_size
     if not path.is_file():
         raise ValueError("请选择普通文件")
-    if path.suffix.lower() in {".mp4", ".webm", ".mkv"}:
+    if path.suffix.lower() in INLINE_VIDEO_SUFFIXES:
         return {"kind": "video", "path": path, "size": size}
     if path.suffix.lower() in IMAGE_SUFFIXES:
         if size > 40_000_000:

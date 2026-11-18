@@ -4,13 +4,14 @@ import time
 
 import pytest
 from PySide6.QtTest import QTest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtWidgets import QApplication
 
 from codepulse.agent import Agent
-from codepulse.desktop.chat.desktop_clarification import pending_question, show_question
+from codepulse.desktop.chat.desktop_clarification import (
+    CARD_GAP, REVEAL_MS, pending_question, show_question)
 from codepulse.desktop.desktop_events import Finished, ModelEvent
-from codepulse.llm import StreamEnd, ToolCallComplete
+from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
 from codepulse.permission import PermissionEngine
 from codepulse.sessions import load_session
 from codepulse.tool import new_default_registry
@@ -62,13 +63,24 @@ def finish(window):
     QApplication.processEvents()
 
 
+def settle(card):
+    """等生长动效播完，几何才是最终值。"""
+    deadline = time.monotonic() + 2
+    while card.animation.state() == card.animation.State.Running and time.monotonic() < deadline:
+        QTest.qWait(10)
+    QApplication.processEvents()
+
+
 def test_real_tool_opens_three_options_and_free_text_after_cleanup(window, monkeypatch):
     dialog = suspend(window, monkeypatch)
     assert dialog.isVisible() and not dialog.isWindow()
-    assert dialog.parentWidget() is window.compose_group
+    # 卡片是浮在输入卡上方的一层，不是 `compose_layout` 里的第三条内容带。
+    assert dialog.parentWidget() is window.stage
     # 卡片不顶掉输入框：它就在输入框正上方，输入框保持可见可用。
     assert window.composer.isVisible() and window.input.isVisible()
-    assert dialog.geometry().bottom() < window.composer.geometry().top()
+    settle(dialog)
+    anchor = window.composer.mapTo(window.stage, QPoint(0, 0))
+    assert dialog.geometry().bottom() < anchor.y()
     assert not window.busy
     assert len(dialog.option_buttons) == 3
     assert '自由说明' in dialog.other.text()
@@ -80,6 +92,57 @@ def test_real_tool_opens_three_options_and_free_text_after_cleanup(window, monke
     assert window.composer.isVisible()
     assert window._clarification_reopen.isVisible()
     assert not window.busy
+
+
+# 模型没调 ask_user，直接在正文里写问题加编号候选（2026-11-18 用户那次「我还没
+# 回复，对话就已经结束了」）。这一轮同样要停在等待态，卡片照样得给。
+PROSE_QUESTION = ('先确认你想要的方向，再动手：\n\n'
+                  'v7 的声音具体哪里不对？\n\n'
+                  '1. 台词内容不对：说的不是那三句（推荐先确认）\n'
+                  '2. 内容和语速基本对，但声音太小/含糊听不清\n'
+                  '3. 声音听着不像画里的人，像外面配的旁白')
+
+
+def suspend_in_prose(window, monkeypatch):
+    monkeypatch.setattr(window, '_run_turn', lambda: None)
+    window._begin_turn('v7 的声音不太对，帮我调一版')
+    provider = Provider([[TextDelta(PROSE_QUESTION), StreamEnd()]])
+    agent = Agent(provider, new_default_registry(window.project), cwd=str(window.project),
+                  permission_engine=PermissionEngine(window.project, user_dir=window.project/'user'))
+
+    async def collect():
+        return [event async for event in agent.run(window.conversation)]
+
+    events = asyncio.run(collect())
+    assert events[-1].outcome == 'needs_input'
+    for event in events:
+        window.messages.put(ModelEvent(event))
+    window.messages.put(Finished())
+    window._drain()
+    deadline = time.monotonic() + 3
+    while window.busy and time.monotonic() < deadline:
+        QTest.qWait(10)
+    assert not window.busy
+    return window._clarification_card
+
+
+def test_question_asked_in_prose_still_opens_the_card(window, monkeypatch):
+    card = suspend_in_prose(window, monkeypatch)
+    assert card is not None and card.isVisible()
+    settle(card)
+    assert '等待你回答' in window.transcript.activity().summary_toggle.text()
+    assert [message.role for message in window.conversation.history] == ['user', 'assistant']
+    assert window.conversation.history[-1].content == PROSE_QUESTION
+    assert len(card.option_buttons) == 3
+    assert '台词内容不对' in card.option_buttons[0].text()
+    card.option_buttons[0].click()
+    assert card.submit_button.isEnabled()
+    card.submit_button.click()
+    assert window._clarification_card is None
+    answer = window.conversation.history[-1].content
+    assert '我的选择：台词内容不对' in answer
+    assert pending_question(window.conversation) is None
+    finish(window)
 
 
 @pytest.mark.parametrize('choice,details', [(0, ''), (1, '只使用标准库'),
@@ -131,9 +194,15 @@ def test_card_stays_in_composer_bounds_and_keyboard_answer_resumes(window, monke
     window.resize(width, 640)
     window.apply_theme(mode)
     QTest.qWait(30)
-    assert card.parentWidget() is window.compose_group
+    settle(card)
+    assert card.parentWidget() is window.stage
     assert window.compose_group.geometry().bottom() < window.stage.height()
-    assert card.width() <= window.stage.width()
+    # 同宽、左右对齐、整张卡都在输入卡上方的可用空间里。
+    anchor = window.composer.mapTo(window.stage, QPoint(0, 0))
+    assert card.width() == window.composer.width()
+    assert card.geometry().left() == anchor.x()
+    assert card.geometry().top() >= 0
+    assert anchor.y() - card.geometry().bottom() - 1 == CARD_GAP
     card.setFocus()
     QTest.keyClick(card, Qt.Key.Key_1)
     assert card.option_buttons[0].isChecked()
@@ -197,22 +266,18 @@ def test_background_team_report_does_not_answer_the_question(window, monkeypatch
     assert window._clarification_card.isVisible()
 
 
-def test_card_is_a_compact_note_that_keeps_the_input_box_in_place(window, monkeypatch):
-    """卡片是输入框上方的一张便签：宽度封顶、居中，输入框照常在它下面且尺寸不变。"""
-    from codepulse.desktop.chat.desktop_clarification import QUESTION_CARD_WIDTH
-    from codepulse.desktop.theme.desktop_typography import ui_px
-
+def test_card_matches_the_input_box_and_floats_above_it(window, monkeypatch):
+    """卡片与输入框同宽、贴着输入框上沿长出来，且不占对话区的排版。"""
     placeholder = window.input.placeholderText()
     card = suspend(window, monkeypatch)
-    group = window.compose_group.geometry()
-    assert window.composer.isVisible() and window.input.isVisible()
-    assert card.width() <= ui_px(QUESTION_CARD_WIDTH)
-    # 便签不能长成第二块面板：高度也得收住（四个选项 + 页脚）。
-    assert card.height() < ui_px(QUESTION_CARD_WIDTH) * .55
-    assert card.geometry().bottom() + 1 + window.compose_layout.spacing() == \
-        window.composer.geometry().top()
-    assert abs(card.geometry().left() - (group.width() - card.geometry().right() - 1)) <= 1
-    assert window.composer.width() == group.width()
+    # 浮层不占 `compose_layout` 的份额：输入卡自己就是整个输入区的全部高度。
+    assert window.compose_group.height() == window.composer.height()
+    settle(card)
+    anchor = window.composer.mapTo(window.stage, QPoint(0, 0))
+    assert card.width() == window.composer.width()
+    assert card.geometry().left() == anchor.x()
+    assert anchor.y() - card.geometry().bottom() - 1 == CARD_GAP
+    assert card.height() > 0
     # 输入框不该被卡片挤矮：关掉卡片后高度一模一样。
     during = window.composer.height()
     card.dismiss()
@@ -228,6 +293,43 @@ def test_typing_on_the_card_hands_the_key_to_the_input_box(window, monkeypatch):
     QTest.keyClick(card, Qt.Key.Key_W)
     assert window.input.toPlainText() == 'w'
     assert card.submit_button.isEnabled()
+
+
+def test_free_text_option_puts_the_caret_straight_into_the_input_box(window, monkeypatch):
+    """点「其他 / 自由说明」之后就能直接打字：光标已在输入框里，页脚也说清去哪写。"""
+    from codepulse.desktop.chat.desktop_clarification import QUESTION_FREE_TEXT_HINT
+
+    card = suspend(window, monkeypatch)
+    QTest.mouseClick(card.other, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is window.input
+    assert card.hint.text() == QUESTION_FREE_TEXT_HINT
+    QTest.keyClick(window.input, Qt.Key.Key_W)
+    assert window.input.toPlainText() == 'w'
+    # 换成具体选项后，页脚回到"选择一项"的说法。
+    card.option_buttons[0].click()
+    assert card.hint.text() != QUESTION_FREE_TEXT_HINT
+
+
+def test_heading_shows_where_this_question_sits_in_the_chain(window, monkeypatch):
+    """抬头不能永远写 1/1：追问上限是 2，第一个问题就该显示 1/2。"""
+    from codepulse.desktop.chat.desktop_clarification import chain_position
+
+    card = suspend(window, monkeypatch)
+    assert card.heading.text() == '需要你的输入 · 1/2'
+    assert chain_position(window.conversation) == (1, 2)
+
+
+def test_a_long_question_is_shortened_for_the_card():
+    """模型把整段背景塞进 question 时，卡片只显示一句话，全文留在 tooltip。"""
+    from codepulse.desktop.chat.desktop_clarification import QUESTION_TEXT_CHARS, short_question
+
+    long = ('这一轮我需要确认三件事，逐条回答即可：1）视频要生成成多大的尺寸，横屏 1920×1080 '
+            '还是竖屏 1080×1920；2）帧率用 24 还是 30；3）首帧图片已经在附件里，是否要作为固定首帧传入。')
+    short = short_question(long)
+    assert len(short) <= QUESTION_TEXT_CHARS + 1
+    assert short.endswith('…')
+    assert short_question('用哪个模型？') == '用哪个模型？'
 
 
 def test_free_text_answer_comes_from_the_input_box_and_is_cleared(window, monkeypatch):

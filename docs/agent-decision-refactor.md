@@ -63,3 +63,44 @@
 这不是“以后再也不会误解”的保证。确定性约束作用于准确匹配和结构化追问路径。模型仍可能直接用普通正文反问、选择不合适的缺失项，或者以改变候选表述的方式避开字面校验。没有用问号正则判断语义，也没有为每条普通回答增加一次裁判模型请求。
 
 `answered` 不作为任务正确完成的证明。下一阶段若要进一步提高可靠性，应扩大真实行为样本、增加多轮和否定/比较语义评测，基于诊断记录定位具体失败，再决定是否对高风险或高失败率场景启用独立校验。不能用本次小样本 13 / 13 宣称生产环境零错误。
+
+## 追问频率治理与提问卡（2026-11-17 现状）
+
+上文"2–8 个候选"的口径已过时，当前契约如下：
+
+- **追问是最后手段**（提示词 `prompt/text/38-understanding.txt` + 工具描述
+  `tool/ask_user.py`）：配置值、设置项、依赖、路径、版本、运行结果自己查；
+  可逆选择自己定并说明假设；程序已给唯一修复路径的直接写路径，不做成选择题。
+- **运行时闸**：`asked_in_chain()` 按 `turn_status` 划出本任务链——同一个问题只问一次
+  （`repeated_clarification`）；链上追问到 `MAX_QUESTION_CHAIN = 2` 次后一律打回
+  （`clarification_budget`）。候选上限改为 3 个，自由说明由界面提供，不占选项。
+- **打回后的兜底**：模型连着两轮都在追问上打转（`redundant_clarification` /
+  `repeated_clarification` / `clarification_budget` 任一），本轮以 `blocked` 收尾
+  （`agent/__init__.py` 的 `CLARIFICATION_REJECTIONS`）；中间干过活会重新计数，
+  避免"问一次、干一段活、再问一次"被误判成死循环。
+- **提问卡 UI**（`desktop/chat/desktop_clarification.py`）：卡片从输入框顶上长出来
+  （挂 `stage`、与输入卡同宽、不占 `compose_layout`），高度放不下时内部滚动；
+  点「其他 / 自由说明」把焦点直接交给输入框；问题行截到 90 字、全文进 tooltip；
+  抬头显示本任务是第几个问题（`chain_position()`，如 `1/2`）。
+- 预览：`scripts/preview_agent_clarification.py` 用真实 ask_user 历史形状生成
+  `waiting.png` 与 `answered.png`。
+- 回归：`tests/test_agent_decision.py`（20 项）、`tests/test_desktop_clarification.py`
+  （18 项）、`tests/test_desktop_glass.py`（220 项）。
+
+## 2026-11-18 补充：正文里的追问同样停在等待态
+
+模型有时不调 `ask_user`，直接在回复末尾写「问题句 + 编号候选」就收尾（用户截图：
+「先确认你想要的方向，再动手：v7 的声音具体哪里不对？」+ 3 条选项）。运行时原先只认
+工具调用，这一轮被记成 `answered`——界面收尾成「已完成」，用户还没答，对话就已经结束。
+
+- **判定**（`agent/pending_question.py::pending_choice`）：只看回复尾部 1600 字，去掉代码
+  围栏与引用块；编号必须从 1 连续、2–5 条、每条不超过 80 字；紧邻的上一行是以 `？/ ?`
+  收尾的问题句；问题句连同引导语要带第二人称、疑问词或确认/挑选措辞，以「为什么」开头
+  的解释题不算。任一条件不成立就维持原来的 `answered`，绝不把普通回答变成卡片。
+- **收尾**：命中时这一轮写 `turn_status='needs_input'` 并以 `outcome='needs_input'` 结束，
+  正文照原样保存（不再追加一份渲染出来的选项）。子 Agent 的读者是主 Agent，不参与判定。
+- **卡片来源两处**：`ask_user` 的工具调用；找不到调用时 `pending_question()` 用同一判定从
+  正文还原（`desktop/chat/desktop_clarification.py`），选项照样可点、提交后继续原任务。
+- 回归：`tests/test_agent_pending_question.py`（含 9 条反例）、
+  `tests/test_agent_decision.py::test_prose_choice_question_suspends_the_turn`、
+  `tests/test_desktop_clarification.py::test_question_asked_in_prose_still_opens_the_card`。

@@ -67,8 +67,7 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
         self.line_numbers = range(1, self.blockCount() + 1)
         self.gutter_width = max(48, self.fontMetrics().horizontalAdvance('9') * len(str(self.blockCount())) + 24)
         self.setViewportMargins(self.gutter_width, 0, 0, 0)
-        self.gutter.setGeometry(0, 0, self.gutter_width, self.viewport().height())
-        self.gutter.update()
+        self.place_gutter()
 
     def set_patch(self, patch):
         self.setPlainText(patch)
@@ -90,8 +89,7 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
         digits = len(str(max((number for number in numbers if number is not None), default=1)))
         self.gutter_width = max(48, self.fontMetrics().horizontalAdvance('9') * digits + 24)
         self.setViewportMargins(self.gutter_width, 0, 0, 0)
-        self.gutter.setGeometry(0, 0, self.gutter_width, self.viewport().height())
-        self.gutter.update()
+        self.place_gutter()
 
 
 def drop_item_focus_ring(view):

@@ -12,7 +12,6 @@ from PySide6.QtWidgets import QApplication, QTabBar, QWidget
 from test_desktop_redesign import app, window, settle
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.workspace.desktop_workspace import WorkspaceDragPreview, WorkspaceEdge
 
 
 def open_workspace(window):
@@ -26,6 +25,13 @@ def pointer_move(edge, point):
     event = QMouseEvent(QEvent.Type.MouseMove, QPointF(edge.mapFromGlobal(point)), QPointF(point),
                         Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
     QApplication.sendEvent(edge, event)
+
+
+def drag_frame(edge, point):
+    """一次指针移动 + 等够一帧：合并窗口里的那次几何提交必须已经发生。"""
+    pointer_move(edge, point)
+    QTest.qWait(25)
+    QApplication.processEvents()
 
 
 def test_pointer_burst_commits_one_final_width_per_frame(window, monkeypatch):
@@ -49,17 +55,18 @@ def test_pointer_burst_commits_one_final_width_per_frame(window, monkeypatch):
     assert splitter.preferred_width == workspace.width()
 
 
-def test_pointer_drag_shows_a_snapshot_preview_until_release(window, monkeypatch):
-    """拖动期间面板本体不动，跟手的是一张位图预览；松手时一次落位。
+def test_every_drag_frame_resizes_the_panel_for_real(window, monkeypatch):
+    """拖动期间面板**逐帧**真的改宽度，不是松手才落位。
 
-    一次真实的改宽度要把两栏重画一遍（真机 44–67ms，一帧预算 16.7ms），逐帧
-    跟随必然退化成 14.5 次/秒的步进 + 60~130ms 冻结（2026-11-15 录屏逐帧量到
-    的就是这组数）。所以拖拽路径不逐帧调 `moveSplitter`，改铺快照：边界条带
-    重绘实测 1.08ms/步，面板边缘仍然真的跟着指针走。
+    2026-11-16 那版把拖动改成"铺一张快照、松手才落位"，用户录屏否掉了：快照
+    只平移像素，面板内容和会话文字都不跟随，看起来就是"拖动中界面没反应"。
+    这里的断言是几何本身：每移动一段指针，分栏尺寸、面板宽度和面板内的标签栏
+    位置都必须**当场**跟着走，松手只是把最后一个落点补上。
     """
     splitter, workspace = open_workspace(window)
     edge = workspace.divider
     initial = splitter.sizes()[0]
+    initial_edge = workspace.mapTo(window, QPoint(0, 0)).x()
     origin = edge.mapToGlobal(edge.rect().center())
     committed = []
     original = splitter.moveSplitter
@@ -67,132 +74,86 @@ def test_pointer_drag_shows_a_snapshot_preview_until_release(window, monkeypatch
                         lambda position, index: (committed.append(position),
                                                  original(position, index)))
     QTest.mousePress(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
-    for delta in range(1, 81):
-        pointer_move(edge, origin + QPoint(delta, 0))
-    # 面板宽度没变，也没有任何落位请求被提交。
-    assert splitter.sizes()[0] == initial
-    assert not committed
-    assert splitter._pending_position == initial + 80
-    # 预览铺满分栏、落点跟着指针，预告线不再出场。
-    preview = edge._preview_panel
-    assert preview is not None and preview.isVisible()
-    assert edge.drag_target() == initial + 80
-    assert preview.geometry().topLeft() == splitter.mapTo(window, QPoint(0, 0))
-    assert preview.size() == splitter.size()
-    assert preview.split == initial + 80
-    guide = edge._guide
-    assert guide is None or not guide.isVisible()
-    # 松手：一次提交、预览收起。
+    for delta in (20, 60, 120, 80):
+        drag_frame(edge, origin + QPoint(delta, 0))
+        assert splitter.sizes()[0] == initial + delta
+        # 面板本体（不是快照）当场就跟着走：宽度与左缘都对得上分栏尺寸。
+        assert splitter.sizes()[1] == workspace.width()
+        assert workspace.mapTo(window, QPoint(0, 0)).x() == initial_edge + delta
+        assert edge.drag_target() == initial + delta
+    # 松手：最后一个落点原样保留，不多跳一格。
     QTest.mouseRelease(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
-    assert committed == [initial + 80]
     assert splitter.sizes()[0] == initial + 80
-    assert not preview.isVisible()
+    assert workspace.mapTo(window, QPoint(0, 0)).x() == initial_edge + 80
     assert edge.drag_target() is None
+    # 每一段指针位移都真的动过面板（逐帧提交，而不是最后才动一次）。
+    assert committed == [initial + 20, initial + 60, initial + 120, initial + 80]
     settle(window)
     assert window.transcript.geometry().right() == window.stage.width() - 1
 
 
-def test_drag_falls_back_to_the_guide_line_when_the_preview_is_unavailable(window, monkeypatch):
-    """两栏快照彻底抓不到（连抓屏也失败）时退回预告线，落位语义完全一致。"""
-    splitter, workspace = open_workspace(window)
-    edge = workspace.divider
-    initial = splitter.sizes()[0]
-    origin = edge.mapToGlobal(edge.rect().center())
-    monkeypatch.setattr(type(edge), '_preview_needs_screen', staticmethod(lambda workspace: True))
-    monkeypatch.setattr(WorkspaceDragPreview, '_screen_grab', staticmethod(lambda left, right: None))
-    QTest.mousePress(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
-    for delta in range(1, 81):
-        pointer_move(edge, origin + QPoint(delta, 0))
-    assert splitter.sizes()[0] == initial
-    assert edge.drag_target() is None
-    guide = edge._guide
-    assert guide is not None and guide.isVisible()
-    target = splitter.mapTo(window, QPoint(initial + 80, 0)).x()
-    assert abs(guide.geometry().center().x() - target) <= 1
-    assert guide.height() == splitter.height()
-    QTest.mouseRelease(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
-    assert splitter.sizes()[0] == initial + 80
-    assert not guide.isVisible()
+def test_drag_rewraps_only_the_visible_rows_until_release(window):
+    """拖动中只给看得见的行换行，松手那一次把离屏行一起收口。
 
-
-def test_web_page_in_front_switches_the_snapshot_to_screen_grab():
-    """Chromium 的合成器抓不出位图（grab() 拿到黑图），但画面已被 DWM
-    合成到屏幕上——所以网页页在前时快照改走抓屏路径，预览照常跟手。"""
-    view = SimpleNamespace(isVisible=lambda: True)
-    hidden = SimpleNamespace(isVisible=lambda: False)
-    other = object()
-
-    def workspace(current, browser_view, browser=True):
-        page = SimpleNamespace(view=browser_view,
-                               pages=SimpleNamespace(currentWidget=lambda: current))
-        return SimpleNamespace(host=SimpleNamespace(
-            file_workspace=SimpleNamespace(browser_page=page if browser else None)))
-
-    assert WorkspaceEdge._preview_needs_screen(workspace(view, view)) is True
-    assert WorkspaceEdge._preview_needs_screen(workspace(other, view)) is False
-    assert WorkspaceEdge._preview_needs_screen(workspace(view, hidden)) is False
-    assert WorkspaceEdge._preview_needs_screen(workspace(view, view, browser=False)) is False
-
-
-def test_preview_snapshot_is_pinned_to_the_dragged_edge(window):
-    """右栏快照贴着分界线画：拖动时面板内容跟着边缘走。
-
-    旧画法把右栏快照锚在右外缘（"右外缘是窗口边、拖动时不动"）：变宽时
-    边界与内容之间露出一段空白底色，变窄时标签栏被拦腰截断——2026-11-16
-    用户录屏指出的就是这两样。改成贴边绘制后，快照内容到落点的偏移
-    必须恒定（内容随指针平移），而不是钉死在右外缘。
+    全量换行（40 条富文本）实测 20~30ms，一帧 16.7ms——逐帧全量做，指针就被
+    拖着走不动。过渡态只保证视口内正确；松手后**每一行**都必须落在最终宽度上，
+    且滚动范围能覆盖完整内容。
     """
     splitter, workspace = open_workspace(window)
     edge = workspace.divider
+    initial = splitter.sizes()[0]
     origin = edge.mapToGlobal(edge.rect().center())
+    transcript = window.transcript
+    window._set_chat_mode(True)
+    settle(window)
+    with transcript.restore_batch():
+        for index in range(24):
+            window._start_message('assistant', f'第 {index} 条：' + ('随宽度换行的正文。' * 40))
+    transcript.verticalScrollBar().setValue(0)
+    settle(window)
+    rows = list(transcript.messages)
+    assert len(rows) > 6
+
     QTest.mousePress(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
-    pointer_move(edge, origin + QPoint(-120, 0))
-    preview = edge._preview_panel
-    assert preview is not None and preview.isVisible()
+    drag_frame(edge, origin + QPoint(-120, 0))
+    assert splitter.sizes()[0] == initial - 120
+    measured, reflow_all = transcript._last_reflow
+    assert reflow_all is False
+    assert 0 < measured < len(rows)
+    visible_width = max(150, transcript.viewport().width())
+    assert all(row._available_width == visible_width
+               for row in transcript._visible_messages())
 
-    tabs_row = workspace.tabs.mapTo(preview, QPoint(0, 0)).y() + workspace.tabs.height() // 2
-
-    def first_content_column():
-        """落点右起的第一个内容像素：面板左缘线（快照第 0 列）贴着落点画。"""
-        image = QImage(preview.size(), QImage.Format.Format_ARGB32_Premultiplied)
-        image.fill(Qt.GlobalColor.transparent)
-        with QPainter(image) as painter:
-            preview.render(painter, QPoint(), QRegion(), QWidget.RenderFlag(0))
-        ground = preview._right_ground
-        for x in range(preview.split, image.width()):
-            color = image.pixelColor(x, tabs_row)
-            if color != ground and (abs(color.red() - ground.red())
-                                    + abs(color.green() - ground.green())
-                                    + abs(color.blue() - ground.blue())) > 24:
-                return x
-        return image.width()
-
-    split_a = preview.split
-    assert first_content_column() == split_a
-    pointer_move(edge, origin + QPoint(-220, 0))
-    split_b = preview.split
-    assert first_content_column() == split_b
-    QTest.mouseRelease(edge, Qt.MouseButton.LeftButton)
-    assert split_a - split_b == 100
-    # 面板左缘线（快照第 0 列）始终落在当前落点上：内容贴着边界走。
-    # 锚在右外缘的旧画法里，落点这一列是空白底色，边缘线钉在 width-快照宽 处。
+    QTest.mouseRelease(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
+    final_width = max(150, transcript.viewport().width())
+    assert [row._available_width for row in rows] == [final_width] * len(rows)
+    assert transcript._laid_out_width == final_width
+    # 收口后的滚动范围覆盖整份内容，内容不会因为过渡态被截短。
+    assert transcript.verticalScrollBar().maximum() > 0
+    assert transcript.content.height() >= transcript.rows.minimumSize().height()
 
 
-def test_release_commits_pending_pointer_without_waiting_for_timer(window):
+def test_release_writes_the_dragged_width_once(window, monkeypatch):
+    """宽度只在松手时落盘：拖动中每帧写 QSettings 没有意义，还会拖慢关键路径。"""
     splitter, workspace = open_workspace(window)
     edge = workspace.divider
     initial = splitter.sizes()[0]
     origin = edge.mapToGlobal(edge.rect().center())
+    writes = []
+    original = splitter.remember_width
+    monkeypatch.setattr(splitter, 'remember_width',
+                        lambda width: (writes.append(int(width)), original(width))[1])
+    stored = splitter.host._settings.value("workspace/width", 0)
     QTest.mousePress(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
-    for delta in range(1, 81):
-        pointer_move(edge, origin + QPoint(delta, 0))
-    assert splitter.sizes()[0] == initial
+    for delta in (30, 70, 110):
+        drag_frame(edge, origin + QPoint(delta, 0))
+    assert splitter.sizes()[0] == initial + 110
+    assert not writes
+    assert splitter.host._settings.value("workspace/width", 0) == stored
     QTest.mouseRelease(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
-    assert splitter.sizes()[0] == initial + 80
-    assert splitter._pending_position is None
-    settle(window)
-    assert window.transcript.geometry().right() == window.stage.width() - 1
-    assert QWidget.mouseGrabber() is not edge
+    assert writes == [splitter.sizes()[1]]
+    assert splitter.host._settings.value("workspace/width", 0) == splitter.sizes()[1]
+    assert splitter.preferred_width == splitter.sizes()[1]
 
 
 @pytest.mark.parametrize('action', ['hide', 'expand', 'expand_restore', 'ungrab', 'window_resize'])

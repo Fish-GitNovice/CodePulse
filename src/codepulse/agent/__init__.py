@@ -43,6 +43,8 @@ from ..prompt import build_system_prompt, gather_environment, plan_reminder, rep
 from ..prompt.scoped import ScopedInstructions
 from ..prompt.projection import is_builtin_system_prompt, project_system_prompt, render_tool_guidance
 from ..tool import Registry, Result
+from ..tool.ask_user import MAX_QUESTION_CHAIN, asked_in_chain
+from .pending_question import pending_choice
 from ..toolnames import BUILTIN_TOOL_NAMES, canonical_tool_name
 from ..permission import FILE_TOOLS, PermissionEngine, PermissionPrompt
 from ..permission.scope import TaskScope, scope_for_turn
@@ -88,6 +90,13 @@ CANCELLED_NOTICE = "本轮已取消，已保留当前对话历史。"
 ERROR_NOTICE = "本轮执行失败，已保留当前对话历史。"
 TURN_LIMIT_NOTICE = "本轮已达到时间预算，已停止自动执行；已有结果和修改已保留，未完成部分尚未核实。"
 NO_PROGRESS_NOTICE = "检测到工具调用反复返回相同结果，已停止重复执行；当前对话和已完成的修改均已保留。"
+# 追问被打回之后模型还接着追问，连着两轮就收尾：再问下去只会烧轮次。
+# `ask_user` 的三条打回回执都算"在追问上打转"，收尾语各自说明原因。
+CLARIFICATION_REJECTIONS = {
+    'redundant_clarification': "模型连续要求重复确认已提供的信息，本轮已停止；已有内容已保留。",
+    'repeated_clarification': "模型在同一件事上重复追问，本轮已停止；已有内容已保留。",
+    'clarification_budget': "本任务的追问次数已到上限，模型仍在追问，本轮已停止；已有内容已保留。",
+}
 # 这些是系统自带工具，不走「Skill 专属工具」的自动注册——否则 Agent 与任务
 # 管理元工具的审批理由会被说成「Skill 专属工具」。名单定义在 toolnames，
 # Skill 解析器共用同一份（见 RESERVED_SKILL_TOOL_NAMES）。
@@ -1166,6 +1175,19 @@ class Agent:
         # 每轮按当轮原话重设，上一轮的围栏不会遗留到下一个任务。
         self.turn_scope = scope_for_turn(self._task_goal, self.cwd)
         self.permission_engine.set_scope(self.turn_scope)
+        # 回答提问继续任务时，把追问预算送到模型眼前的决策点上：提示词它可能不重读，
+        # 但这句 reminder 在下一次请求里一定出现。能定的都自己定，别把机会浪费掉。
+        asked = asked_in_chain(conv.history)
+        if asked:
+            left = MAX_QUESTION_CHAIN - len(asked)
+            if left > 0:
+                budget_note = (f'本任务已向用户追问 {len(asked)} 次（上限 {MAX_QUESTION_CHAIN} 次）。'
+                               f'剩下的不确定项能定的都自己定并说明假设；再追问最多还有 {left} 次机会。')
+            else:
+                budget_note = (f'本任务已向用户追问 {MAX_QUESTION_CHAIN} 次，达到上限。'
+                               '剩下的不确定项一律按现有信息选合理默认值继续并说明假设，'
+                               '再调用 ask_user 只会被打回。')
+            self.context_manager.runtime.append_reminders([budget_note])
         if self.permission_engine.mode == "plan":
             mode = PlanMode.PLAN
         unknown_rounds = 0
@@ -1766,8 +1788,14 @@ class Agent:
                     self.completion_report = completion.assessment()
                     self.completion_report['goal'] = {'original': self._task_goal, 'updates': self._task_updates}
                     self.completion_report['pending_steering'] = 0
+                    # 正文里把候选摆给用户看，就是"停在这里等回答"：这一轮不能记成
+                    # answered。记成 answered 的后果是界面收尾成「已完成」、也没有
+                    # 任何等待态的入口，用户还没答，这次对话就已经结束了。
+                    # 子 Agent 的读者是主 Agent 不是用户，问题交不回用户手上，不算。
+                    waited = None if self.is_subagent else pending_choice(active_response.text)
                     saved_report = self.completion_report if self.completion_report.get('delivery') or self._task_updates else None
-                    self._save(conv, active_response, turn_status='answered', completion_report=saved_report)
+                    self._save(conv, active_response, turn_status='needs_input' if waited else 'answered',
+                               completion_report=saved_report)
                     self._usage(conv, active_response, request)
                     response_saved = True
                     if self.on_loop_complete is not None and active_response.end and active_response.end.stop_reason in {"stop", "end_turn"}:
@@ -1775,6 +1803,12 @@ class Agent:
                             self.on_loop_complete(conv)
                         except Exception:
                             logging.getLogger(__name__).debug("loop complete callback failed", exc_info=True)
+                    if waited is not None:
+                        # 具体问了什么由界面按正文还原（同一个判定），这里只把状态交出去。
+                        self.pending_clarification = waited
+                        await self._dispatch_hook(HookEvent.STOP, iter=iteration, outcome='needs_input')
+                        yield Event(done=True, outcome='needs_input', stop_reason='needs_input')
+                        return
                     # Stop 只在自然停止前触发：取消与出错路径不触发。
                     await self._dispatch_hook(HookEvent.STOP, iter=iteration)
                     outcome = 'answered'
@@ -1831,15 +1865,19 @@ class Agent:
                 if journal_started:
                     await asyncio.to_thread(self.execution_journal.checkpoint, self.execution_id, conv.messages())
                 pending_calls = []
-                if any(self._result_code(item.content) == 'redundant_clarification' for item in results):
-                    rejected_clarifications += 1
-                    if rejected_clarifications >= 2:
-                        text = '模型连续要求重复确认已提供的信息，本轮已停止；已有内容已保留。'
-                        conv.add_assistant(text, turn_status='blocked')
-                        outcome = 'blocked'
-                        yield Event(text='\n\n'+text, done=True, outcome='blocked', stop_reason='clarification_limit')
-                        await self._dispatch_hook(HookEvent.STOP, iter=iteration, outcome='blocked')
-                        return
+                # 追问被打回（重复确认 / 同一问题再问 / 追问超预算）说明模型不肯自己决定。
+                # 连着两轮都在追问上打转就收尾；中间干过活（这轮没有打回）就重新计数，
+                # 免得"问一次、干一段活、再问一次"也被判成死循环。
+                rejected = next((code for code in (self._result_code(item.content) for item in results)
+                                 if code in CLARIFICATION_REJECTIONS), '')
+                rejected_clarifications = rejected_clarifications + 1 if rejected else 0
+                if rejected_clarifications >= 2:
+                    text = CLARIFICATION_REJECTIONS[rejected]
+                    conv.add_assistant(text, turn_status='blocked')
+                    outcome = 'blocked'
+                    yield Event(text='\n\n'+text, done=True, outcome='blocked', stop_reason='clarification_limit')
+                    await self._dispatch_hook(HookEvent.STOP, iter=iteration, outcome='blocked')
+                    return
                 if self.pending_clarification is not None:
                     question = self.pending_clarification.render()
                     conv.add_assistant(question, turn_status='needs_input')

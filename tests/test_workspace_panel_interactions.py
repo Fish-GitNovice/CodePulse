@@ -21,9 +21,9 @@ def drag_handle(splitter, distance):
 def move_pointer(widget, global_point):
     """把指针挪到某处并让这次移动事件落地。
 
-    拖动期间面板**不**落位（见 `WorkspaceDragGuide`：右栏改一次宽度要重排
-    整棵子树，逐帧跟随必然退化成 20Hz 步进 + 上百毫秒冻结），所以这里不再
-    等"悬挂位置被提交"，只推进指针；落位统一发生在松手。
+    2026-11-17 起拖动逐帧真改宽度：指针挪到哪，面板当场就在哪（`settle` 里的
+    30ms 足够合并窗口那次提交落地）。所以断言的是几何本身，不再是"指针要求的
+    宽度"。
     """
     QTest.mouseMove(widget, widget.mapFromGlobal(global_point), delay=20)
     QApplication.processEvents()
@@ -45,14 +45,15 @@ def test_drag_past_split_limit_snaps_full_and_reverse_restores_limit(window, mod
     # 会话列能缩到的最窄宽度；从这里还要再拖 WORKSPACE_COLLAPSE_PULL 才收起。
     limit_delta = edge._column_floor(splitter) - splitter.sizes()[0]
     QTest.mousePress(edge, Qt.MouseButton.LeftButton, pos=start)
-    # Ordinary movement first reaches the usable split limit. 拖动期间面板
-    # 一动不动（只跟预告线），所以这里断言的是"指针要求的宽度"。
+    # Ordinary movement first reaches the usable split limit. 这一段位移是**真的**
+    # 在改宽度：面板当场吃到最大宽度，会话列停在下限（拖动中面板就跟手）。
     near = origin + QPoint(limit_delta, 0)
     move_pointer(edge, near)
     settle(window)
     assert not workspace.expanded
-    assert splitter.sizes()[1] == initial_panel
-    assert splitter._pending_position == edge._column_floor(splitter)
+    assert splitter.sizes()[1] == maximum
+    assert splitter.sizes()[0] == edge._column_floor(splitter)
+    assert initial_panel < maximum
     # 越过上限一点点还不算收起：收起必须是一段明确的多余拖动。
     move_pointer(edge, origin + QPoint(limit_delta - WORKSPACE_COLLAPSE_PULL + 20, 0))
     settle(window)
@@ -97,13 +98,12 @@ def test_drag_past_split_limit_snaps_full_and_reverse_restores_limit(window, mod
         assert splitter.preferred_width == maximum
     # After catching up, movement resumes at the actual edge, without an
     # offset between the pointer and its original place in the drag grip.
-    # 面板这时候还停在最大宽度：拖动期间它只跟位图预览，松手才落位。
+    # 指针一旦追上边界，面板立刻从最大宽度往回缩（逐帧落位），不再等到松手。
     released = boundary + QPoint(90, 0)
     move_pointer(edge, released)
     settle(window)
-    assert splitter.sizes()[1] == maximum
-    assert splitter._pending_position == splitter.sizes()[0] + 90
-    assert edge.drag_target() == splitter.sizes()[0] + 90
+    assert splitter.sizes()[1] == maximum - 90
+    assert edge.drag_target() == splitter.sizes()[0]
     # The same held drag can still cross back into full mode normally.
     move_pointer(edge, boundary - QPoint(WORKSPACE_COLLAPSE_PULL + 5, 0))
     settle(window)
@@ -429,3 +429,114 @@ def test_workbench_tabs_keep_one_shared_width(window):
     # 溢出时 Qt 会等比压缩，像素取整允许 1px 误差。
     assert max(widths) - min(widths) <= 1, widths
     assert all(abs(before - after) <= 1 for before, after in zip(widths, resized)), (widths, resized)
+
+
+def test_local_file_link_opens_the_workbench_preview_not_the_browser(window):
+    """点本地文件路径，跟「文件」标签打开的是同一个视图。
+
+    本地 txt/json 交给 Chromium 之后，JSON 由它自己的查看器接管：地址栏下面
+    会多出一条自带样式的「Pretty-print」工具条和白底内容区，跟工作面的行号、
+    等宽高亮、主题底色是两套观感（用户口径："右侧面板不好看"）。本地文件
+    因此一律转 `open_file`，浏览器标签只留给网址。
+    """
+    from PySide6.QtCore import QUrl
+
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    settle(window)
+    target = window.project / 'mcp.json'
+    target.write_text('{"mcpServers": {"rea": {"command": "cmd.exe"}}}', encoding='utf-8')
+    browsers = len(workspace._browser_pages)
+    workspace.open_url(QUrl.fromLocalFile(str(target)))
+    for _ in range(120):
+        QTest.qWait(50)
+        if workspace._preview_kind == 'text' and 'mcpServers' in workspace.text.toPlainText():
+            break
+    assert workspace._tab_kind(workspace.tabs.currentIndex()) == workspace.TAB_FILE
+    assert workspace.active_path == target.resolve()
+    assert 'mcpServers' in workspace.text.toPlainText()
+    # 没有为这个文件新开浏览器页：白条与白底内容根本没有机会出现。
+    assert len(workspace._browser_pages) == browsers
+
+
+def test_local_file_path_answers_only_for_files(tmp_path):
+    """URL/目录/不存在的路径都不算"能打开的文件"，仍旧归浏览器。"""
+    from PySide6.QtCore import QUrl
+
+    from codepulse.desktop.workspace.desktop_workspace_browser import local_file_path
+
+    folder = tmp_path / 'folder'
+    folder.mkdir()
+    page = tmp_path / 'a.json'
+    page.write_text('{}', encoding='utf-8')
+    assert local_file_path(str(page), tmp_path) == page
+    assert local_file_path(QUrl.fromLocalFile(str(page)).toString(), tmp_path) == page
+    assert local_file_path('a.json', tmp_path) == page
+    assert local_file_path('https://example.com/a.json', tmp_path) is None
+    assert local_file_path(str(folder), tmp_path) is None
+    assert local_file_path(str(tmp_path / 'missing.json'), tmp_path) is None
+    assert local_file_path('', tmp_path) is None
+
+
+def test_web_link_still_lands_in_the_browser_tab(window):
+    """分流只针对磁盘上的文件：网址仍旧进浏览器标签。"""
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    settle(window)
+    workspace.open_url('http://127.0.0.1:1/somewhere')
+    settle(window)
+    assert workspace._tab_kind(workspace.tabs.currentIndex()) == workspace.TAB_BROWSER
+    assert workspace.browser_page.url.text() == 'http://127.0.0.1:1/somewhere'
+
+
+def test_narrow_address_bar_still_starts_at_the_head_of_the_link(window):
+    """面板一窄，地址栏也不能只剩尾巴。
+
+    `QLineEdit.setText` 会把光标停在末尾，可见区跟着滚到尾部：宽面板里同一个
+    地址是完整的，窄面板里就只剩 `…t_5307_17947333849` 这种碎片，连在哪个站
+    都看不出来（2026-11-18 用户截图）。程序写入地址之后必须把显示拨回开头，
+    页面加载完 `urlChanged` 又写一次的这条路径同样要拨。
+    """
+    from PySide6.QtCore import QUrl
+    from PySide6.QtWidgets import QLineEdit
+
+    link = 'https://news.sina.cn/zt_d/subject_5307_17947333849'
+    # 机制本身：光 setText，光标停在末尾——这就是那段尾巴的来处。
+    plain = QLineEdit()
+    plain.setText(link)
+    assert plain.cursorPosition() == len(link)
+
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    settle(window)
+    workspace.open_url(link)
+    settle(window)
+    page = workspace.browser_page
+    field = page.url
+    field.clearFocus()          # 用户没在地址栏里编辑，焦点在别处
+    field.resize(160, 30)       # 窄面板：地址放不下
+    # 两条写入路径都要拨回开头：点链接这一下，以及页面加载完 urlChanged 那次。
+    assert field.cursorPosition() == 0
+    page._url_changed(QUrl(link))
+    settle(window)
+    assert field.text() == link
+    assert field.cursorPosition() == 0
+
+
+def test_missing_local_file_link_reports_instead_of_opening_the_browser(window):
+    """链接指向的文件已经不在了：状态栏说清楚，不要交给浏览器铺白屏。
+
+    正文里的文件名是**渲染那一刻**解析成绝对地址的，点到之前文件可能已经被
+    移走。Chromium 拿到一个不存在的 `file://` 只会给一页空白，看着像应用坏了。
+    """
+    from PySide6.QtCore import QUrl
+
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    settle(window)
+    browsers = len(workspace._browser_pages)
+    workspace.open_url(QUrl.fromLocalFile(str(window.project / 'gone-report.md')))
+    settle(window)
+    assert workspace._tab_kind(workspace.tabs.currentIndex()) != workspace.TAB_BROWSER
+    assert len(workspace._browser_pages) == browsers
+    assert 'gone-report.md' in window.status.text()

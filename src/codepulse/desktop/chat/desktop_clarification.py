@@ -1,36 +1,47 @@
-"""An inline question card above the composer; answering resumes the same task.
+"""A question card that pops out of the composer; answering resumes the same task.
 
 布局口径（改这里之前先读）：
 
-- 卡片是输入卡上方的一张**便签**，不是第二块面板：宽度封顶
-  `QUESTION_CARD_WIDTH`，横向居中，下方始终留着正常的输入框。
+- 卡片是**从输入框顶上长出来的一层**，不是对话区与输入框之间的第三条内容带：
+  它挂在 `window.stage` 上（与工具授权卡 `ApprovalCard` 同一层），宽度恒等于
+  输入卡宽度，左右边缘与输入卡对齐，下沿离输入卡上沿 `CARD_GAP`。
+- 因为它不占 `compose_layout` 的空间，对话区不会被它挤动，输入框也不会上下跳；
+  每次 `_layout_stage()` 都会调 `relayout()` 重新贴一次输入卡上沿。
 - 它**不隐藏、不改高、不改样式**输入框：输入框仍是那个 `LiquidPanel`
   输入卡，自由说明就写在里面（`submit()` 从 `window.input` 取文本）。
-- 卡片与输入框之间的间距就是 `compose_layout.spacing()`（6px），不加额外留白。
+- 高度按内容量，但绝不超过输入卡上方的可用空间：放不下时卡片内部滚动，
+  而不是去压输入框。
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QKeyEvent, QKeySequence, QShortcut
+from PySide6.QtCore import QEasingCurve, QPoint, QSize, Qt, QVariantAnimation
+from PySide6.QtGui import QKeyEvent, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton,
-    QSizePolicy, QVBoxLayout,
+    QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from codepulse.agent.decision import Clarification
+from codepulse.agent.pending_question import pending_choice
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import ui_px
 from codepulse.font_catalog import UI_FONT_STACK_CSS
 
 
-# 卡片宽度封顶（设计像素）。输入卡是 780–900，这张便签 560，一眼就能看出
-# 它是"输入框上方的小卡片"而不是又一块内容面板。
-QUESTION_CARD_WIDTH = 560
+# 卡片下沿与输入卡上沿的间距（设计像素）。参考工具授权卡：留一点缝，
+# 一眼能看出它是"从输入框弹出来的"，又不至于像另一块面板。
+CARD_GAP = 8
+# 生长动效：高度从 0 长到最终值、同时往上抬 CARD_GAP，看起来像从输入框里抽出来。
+REVEAL_MS = 200
+# 问题行最多显示这么多字：模型的背景叙述不该把卡片撑成一篇文章，全文留在 tooltip。
+QUESTION_TEXT_CHARS = 90
 QUESTION_INPUT_HINT = '写下你的回答，或补充所选项的要求…'
+QUESTION_HINT = '选择一项，或在下方输入框补充说明'
+QUESTION_FREE_TEXT_HINT = '在下方输入框写下你的说明，写完点提交'
 
 QUESTION_STYLE = """
 QWidget { font-family:__QUESTION_FONT__; }
-QFrame#clarificationCard { background:@sheet; border:1px solid @border; border-radius:12px; }
+QFrame#clarificationCard { background:@sheet; border:1px solid @border; border-radius:20px; }
 QLabel { background:transparent; border:none; color:@ink; font-size:13px; }
 QLabel#clarificationHeading, QLabel#clarificationHint { color:@muted; font-size:11px; }
 QLabel#clarificationQuestion { font-size:14px; font-weight:500; }
@@ -45,6 +56,23 @@ QPushButton#clarificationSubmit:disabled { background:@selected; color:@muted; }
 QPushButton#clarificationDismiss { color:@muted; background:transparent; border:none;
     padding:0; font-size:13px; }
 """.replace('__QUESTION_FONT__', UI_FONT_STACK_CSS)
+
+
+def short_question(text, limit=QUESTION_TEXT_CHARS):
+    """问题行只留一句话的长度；完整的题干与理由在 tooltip 里。
+
+    模型偶尔会把整段背景（"这一轮我需要确认三件事，逐条回答即可…"）塞进
+    `question`，卡片就成了文章。这里先按字数额度截，尽量在标点处断开。
+    """
+    lines = [' '.join(line.split()) for line in str(text).splitlines() if line.strip()]
+    whole = ' '.join(lines)
+    if len(whole) <= limit:
+        return '\n'.join(lines)
+    head = whole[:limit]
+    cut = max(head.rfind(mark) for mark in '。；！？;!?')
+    if cut >= limit // 2:
+        return head[:cut + 1] + '…'
+    return head.rstrip('，,、：:；; ') + '…'
 
 
 def pending_question(conversation):
@@ -63,7 +91,21 @@ def pending_question(conversation):
                 continue
             if question.render() == history[-1].content:
                 return question
-    return None
+    # 模型没调 ask_user，直接在正文里写了问题加编号候选（运行时由
+    # `agent.pending_question` 认出来并停在等待态）。同一件事，卡片照样得给，
+    # 否则这一轮只有「等待你补充信息」而没有任何可点的地方。
+    return pending_choice(history[-1].content)
+
+
+def chain_position(conversation):
+    """这是本任务里的第几个问题，以及上限（抬头显示成 `1/2`）。
+
+    追问次数由 `tool/ask_user.py` 的 `MAX_QUESTION_CHAIN` 卡着，界面不能永远写
+    `1/1`——用户看到"还会再问一个"和看到"最后一个"的反应不一样。
+    """
+    from codepulse.tool.ask_user import MAX_QUESTION_CHAIN, asked_in_chain
+    asked = len(asked_in_chain(conversation.history))
+    return max(1, min(asked, MAX_QUESTION_CHAIN)), MAX_QUESTION_CHAIN
 
 
 def close_question(window):
@@ -74,8 +116,12 @@ def close_question(window):
             changed = True
             setattr(window, name, None)
             window.compose_layout.removeWidget(widget)
-            widget.hide()
-            widget.deleteLater()
+            dispose = getattr(widget, 'dispose', None)
+            if dispose is not None:
+                dispose()
+            else:
+                widget.hide()
+                widget.deleteLater()
     if not changed:
         return
     placeholder = getattr(window, '_clarification_placeholder', None)
@@ -100,46 +146,62 @@ def show_question(window):
     # 输入框的占位提示临时换成"写答案"，关掉卡片后原样还回去。
     window._clarification_placeholder = window.input.placeholderText()
     window.input.setPlaceholderText(QUESTION_INPUT_HINT)
-    layout = window.compose_layout
-    layout.insertWidget(layout.indexOf(window.composer), card)
-    layout.setAlignment(card, Qt.AlignmentFlag.AlignHCenter)
     # 输入框**不隐藏**：它就在卡片正下方，是自由说明的落点，也随时能改成
     # 普通的一条消息发出去（那条路径由 `send()` → `close_question` 兜住）。
     window.composer.show()
+    # 先按最终尺寸定宽再播生长，否则问题行会按 0 宽折行、量出离谱的高度。
+    card.relayout()
     card.show()
-    layout.invalidate()
-    window._layout_stage()
+    card.reveal()
     if window._settings_dialog is None:
         card.setFocus()
 
 
-class ClarificationCard(QFrame):
+class ClarificationCard(QWidget):
     def __init__(self, window, question):
-        super().__init__(window.compose_group)
+        super().__init__(window.stage)
         self.owner = window
         self.question = question
         self.conversation = window.conversation
         self.identity = window.session_controller.identity
         self.message = window.conversation.history[-1]
         self._submitted = False
-        self.setObjectName('clarificationCard')
+        self._disposed = False
+        self._progress = 0.0
+        self._anchor = QPoint(0, 0)
+        self._width = 1
+        self._height = 1
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        # `_layout_stage` 按这个上限给固定宽度（窗口更窄时跟着变窄）。
-        self.setMaximumWidth(ui_px(QUESTION_CARD_WIDTH))
-        # 纵向必须"吃掉"布局里的余量：外层 `compose_layout` 的 sizeHint 比实际
-        # 排版多出几像素，默认策略下这点余量会被**输入卡**吃掉，输入框凭空高 4px。
-        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
-        theme.style_widget(self, QUESTION_STYLE)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 10, 14, 10)
+        # 外层只是个"剪窗口"：它按进度长高，把定好尺寸的卡片一点点让出来。
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.body = QFrame(self)
+        self.body.setObjectName('clarificationCard')
+        theme.style_widget(self.body, QUESTION_STYLE)
+        body_layout = QVBoxLayout(self.body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(0)
+        # 高度被上方的可用空间卡住时，内容在里面滚，绝不去压输入框。
+        self.scroll = QScrollArea(self.body)
+        self.scroll.setObjectName('clarificationScroll')
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        theme.style_widget(self.scroll,
+            'QScrollArea, QScrollArea > QWidget > QWidget { background:transparent; border:none; }')
+        self.content = QWidget()
+        self.scroll.setWidget(self.content)
+        body_layout.addWidget(self.scroll)
+        layout = QVBoxLayout(self.content)
+        layout.setContentsMargins(16, 12, 16, 12)
         layout.setSpacing(6)
         header = QHBoxLayout()
         header.setSpacing(6)
-        heading = QLabel('需要你的输入 · 1/1', self)
+        heading = QLabel('需要你的输入 · %d/%d' % chain_position(window.conversation), self.content)
         heading.setObjectName('clarificationHeading')
+        self.heading = heading
         header.addWidget(heading)
         header.addStretch()
-        later = QPushButton('×', self)
+        later = QPushButton('×', self.content)
         later.setObjectName('clarificationDismiss')
         later.setFixedSize(18, 18)
         later.setToolTip('稍后回答')
@@ -147,11 +209,11 @@ class ClarificationCard(QFrame):
         later.clicked.connect(self.dismiss)
         header.addWidget(later)
         layout.addLayout(header)
-        title = QLabel(question.question, self)
+        title = QLabel(short_question(question.question), self.content)
         title.setObjectName('clarificationQuestion')
         title.setTextFormat(Qt.TextFormat.PlainText)
         title.setWordWrap(True)
-        title.setToolTip(question.reason)
+        title.setToolTip(question.question + ('\n\n' + question.reason if question.reason else ''))
         layout.addWidget(title)
         self.options = QButtonGroup(self)
         self.option_buttons = []
@@ -164,43 +226,115 @@ class ClarificationCard(QFrame):
         layout.addWidget(self.other)
         actions = QHBoxLayout()
         actions.setSpacing(8)
-        self.hint = QLabel('选择一项，或在下方输入框补充说明', self)
+        self.hint = QLabel(QUESTION_HINT, self.content)
         self.hint.setObjectName('clarificationHint')
         self.hint.setWordWrap(True)
         actions.addWidget(self.hint, 1)
-        self.submit_button = QPushButton('提交 ↑', self)
+        self.submit_button = QPushButton('提交 ↑', self.content)
         self.submit_button.setObjectName('clarificationSubmit')
         self.submit_button.setEnabled(False)
         self.submit_button.clicked.connect(self.submit)
         actions.addWidget(self.submit_button)
         layout.addLayout(actions)
+        # 内容多时卡片内部滚动；宽度由 `relayout()` 跟着输入框走。
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.options.buttonToggled.connect(self.update_submit)
         # 自由说明写在下面的输入框里，所以它一有字就让"提交"可用。
         window.input.textChanged.connect(self.update_submit)
         shortcut = QShortcut(QKeySequence('Ctrl+Return'), self)
         shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         shortcut.activated.connect(self.submit)
+        self.animation = QVariantAnimation(self)
+        self.animation.setStartValue(0.0)
+        self.animation.setEndValue(1.0)
+        self.animation.setDuration(REVEAL_MS)
+        self.animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.animation.valueChanged.connect(self._frame)
 
     def make_option(self, text, index):
-        button = QPushButton(text, self)
+        button = QPushButton(text, self.content)
         button.setProperty('questionOption', True)
         button.setCheckable(True)
         button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.options.addButton(button, index)
         return button
 
-    def sizeHint(self):
-        """按内容实际需要报高度。
+    # ---- 几何：贴着输入卡上沿、同宽、不超过上方可用空间 -------------------
 
-        `QFrame` 的默认 `sizeHint()` 在这张卡上比实际排版多出 4px（样式表边框被
-        算了两遍）。多出来的高度会变成外层 `compose_layout` 的余量，被**输入卡**
-        吃掉——卡片一出现，输入框就凭空高 4px。这里按内层布局的真实高度来报。
+    def relayout(self):
+        """跟着输入卡重贴一次：宽度、可用高度、内部内容宽度都在这里定。"""
+        if self._disposed:
+            return
+        composer = self.owner.composer
+        stage = self.parentWidget() or self.owner.stage
+        anchor = composer.mapTo(stage, QPoint(0, 0))
+        width = max(1, composer.width())
+        frame = 2 * self.body.frameWidth()
+        available = max(ui_px(96), anchor.y() - CARD_GAP)
+        # 先量"不出现滚动条"的那种宽度；放不下才把竖向滚动条的宽度也让出来
+        # （宽度一变问题行就多折几行，所以顺序只能是这样，反过来会来回抖）。
+        inner = max(40, width - frame)
+        needed = self._measure(inner) + frame
+        scrolls = needed > available
+        if scrolls:
+            inner = max(40, inner - self.scroll.verticalScrollBar().sizeHint().width())
+            needed = self._measure(inner) + frame
+        # 刚好放得下时把滚动条钉死为"不出现"：像素取整偶尔差一行，
+        # AsNeeded 会让滚动条闪一下、顺带把正文挤窄。
+        policy = (Qt.ScrollBarPolicy.ScrollBarAsNeeded if scrolls
+                  else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        if self.scroll.verticalScrollBarPolicy() != policy:
+            self.scroll.setVerticalScrollBarPolicy(policy)
+        self._anchor = anchor
+        self._width = width
+        self._height = min(needed, available)
+        self._place()
+
+    def _measure(self, inner):
+        """内容在 `inner` 宽度下的自然高度（问题行会折行，所以必须按宽重量）。
+
+        `QLabel` 开了 `wordWrap` 之后 `sizeHint().height()` 报的是**上次排版**
+        那一版的行数——比真实需要少一行多（实测 322 vs 344）。按宽度要高度
+        只能走 `heightForWidth`。
         """
-        layout = self.layout()
-        if layout is None:
-            return super().sizeHint()
-        size, frame = layout.sizeHint(), 2 * self.frameWidth()
-        return QSize(size.width() + frame, size.height() + frame)
+        if self.content.width() != inner:
+            self.content.setFixedWidth(inner)
+        layout = self.content.layout()
+        layout.invalidate()
+        layout.activate()
+        if layout.hasHeightForWidth():
+            return max(1, layout.heightForWidth(inner))
+        return max(1, layout.sizeHint().height())
+
+    def _place(self):
+        if self._disposed:
+            return
+        shown = max(0, round(self._height * self._progress))
+        gap = round(CARD_GAP * self._progress)
+        if self.body.width() != self._width:
+            self.body.setFixedWidth(self._width)
+        if self.body.height() != shown:
+            self.body.setGeometry(0, 0, self._width, shown)
+        self.setGeometry(self._anchor.x(), self._anchor.y() - gap - shown, self._width, shown)
+        self.raise_()
+
+    def reveal(self):
+        self._progress = 0.0
+        self._place()
+        self.animation.stop()
+        self.animation.start()
+
+    def _frame(self, value):
+        self._progress = float(value)
+        self._place()
+
+    def dispose(self):
+        if self._disposed:
+            return
+        self._disposed = True
+        self.animation.stop()
+        self.hide()
+        self.deleteLater()
 
     @property
     def answer_field(self):
@@ -208,11 +342,25 @@ class ClarificationCard(QFrame):
         return self.owner.input
 
     def details_focus(self):
-        self.answer_field.setFocus(Qt.FocusReason.OtherFocusReason)
+        """点「其他 / 自由说明」之后直接就能打字：光标交给输入框，页面提示也换掉。
+
+        按钮自己会抢焦点，用户点完再敲字只会落在按钮上（按钮不接文本键），
+        看起来就是"点了没反应"。所以这里显式把焦点推进输入框。
+        """
+        self.hint.setText(QUESTION_FREE_TEXT_HINT)
+        field = self.answer_field
+        field.setFocus(Qt.FocusReason.OtherFocusReason)
+        if hasattr(field, 'moveCursor'):
+            field.moveCursor(QTextCursor.MoveOperation.End)
+        if hasattr(field, 'ensureCursorVisible'):
+            field.ensureCursorVisible()
 
     def update_submit(self, *_):
         typed = bool(self.answer_field.toPlainText().strip())
         self.submit_button.setEnabled(self.options.checkedId() >= 0 or typed)
+        # 选了具体选项后，页脚回到"选择一项"的说法；只有"其他"才提示去哪里写字。
+        if self.options.checkedId() != -2:
+            self.hint.setText(QUESTION_HINT)
 
     def keyPressEvent(self, event):
         index = event.key() - Qt.Key.Key_1
