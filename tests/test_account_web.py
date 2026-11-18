@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import secrets
 import sqlite3
 import time
 
@@ -23,8 +24,17 @@ class Browser:
     def __init__(self, server):
         self.server = server
         self.client = httpx.Client(base_url=server.base_url, trust_env=False)
-        self.state = self.client.post("/v2/plugin/auth/state").json()["data"]["state"]
+        # 服务端已强制 PKCE 证明（与生产对齐）：申请票据带上 challenge，轮询
+        # 令牌带上 verifier——不带或算错都会被拒。
+        self.verifier = secrets.token_urlsafe(48)
+        body = self.client.post("/v2/plugin/auth/state",
+                                json={"client_challenge": hashlib.sha256(self.verifier.encode()).hexdigest()}).json()
+        self.state = body["data"]["state"]
         self.config = bootstrap(self.client.get("/sso/authorize", params={"state": self.state}).text)
+
+    def poll_token(self):
+        return self.client.get("/v2/plugin/auth/token", params={"state": self.state},
+                               headers={"X-Login-Verifier": self.verifier}).json()["data"]
 
     def post(self, action, data=None, *, headers=None):
         response = self.client.post(f"/sso/api/{action}", json={"state": self.state, **(data or {})},
@@ -54,7 +64,7 @@ def test_register_login_account_and_browser_logout(browser):
     assert browser.register().status_code == 200
     assert browser.server.state.state_of(browser.state).identity is None
     assert browser.login(EMAIL.upper()).json()["data"]["approved"]
-    token = browser.client.get("/v2/plugin/auth/token", params={"state": browser.state}).json()["data"]
+    token = browser.poll_token()
     account = browser.client.get("/v2/plugin/login/account", params={"state": browser.state},
                                 headers={"Authorization": f"Bearer {token['access_token']}"}).json()["data"]
     assert account["email"] == EMAIL and account["nickname"] == "testuser"
@@ -130,18 +140,18 @@ def test_csrf_origin_host_and_approval_bypasses_rejected(browser):
 def test_wrong_password_and_login_rate_limit(browser):
     for _ in range(5):
         assert browser.login("admin", "wrong").status_code == 401
-    assert browser.login("admin", "123456").status_code == 429
+    assert browser.login("admin", browser.server.demo_passwords["admin"]).status_code == 429
 
 
 def test_enterprise_choice_requires_authenticated_owner(browser):
     assert browser.post("authorize", {"identity_key": "ent-42"}).status_code == 401
-    assert len(browser.login("admin", "123456").json()["data"]["identities"]) == 2
+    assert len(browser.login("admin", browser.server.demo_passwords["admin"]).json()["data"]["identities"]) == 2
     assert browser.post("authorize", {"identity_key": "ent-42"}).status_code == 200
     assert browser.server.state.state_of(browser.state).identity.enterprise_id == "ent-42"
 
 
 def test_another_user_cannot_choose_enterprise(browser):
-    assert browser.login("王小明", "123456").status_code == 200
+    assert browser.login("王小明", browser.server.demo_passwords["王小明"]).status_code == 200
     assert browser.server.state.state_of(browser.state).identity.uid == DEMO_GUEST.uid
     assert not browser.server.state.approve(browser.state, DEMO_PERSONAL)
     browser.state = browser.client.post("/v2/plugin/auth/state").json()["data"]["state"]

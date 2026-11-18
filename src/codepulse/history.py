@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from .memory.manager import atomic_write
+from .secret_guard import redact
 
 MAX_ENTRIES = 200
 FILENAME = "prompt_history.jsonl"
@@ -30,6 +31,10 @@ def append(directory: str | Path, text: str) -> None:
     text = text.strip()
     if not text:
         return
+    # 输入框历史不经任何工具，用户直接粘贴的密钥会原样落盘并跨会话保留
+    # （2026-11-18 审计 L-2）。这里只服务输入框的补全回放，落盘前统一脱敏，
+    # 不参与对话上下文，掩码不影响任何模型输入。
+    text = redact(text)[0]
     entries = load(directory)
     if not entries or entries[-1] != text:
         entries.append(text)

@@ -21,6 +21,19 @@ def open_workspace(window):
     return window.workspace_splitter, window.file_workspace
 
 
+def shrinkable_workspace(window):
+    """打开面板并先放宽 240px，让用例里的"缩小"位移不撞 640 策略下限。
+
+    `WORKSPACE_MIN_WIDTH` 起，1600 宽的窗口里面板最多只能缩 26px 就到底；
+    这些用例验证的是**逐帧提交几何**本身，不是在下限上试探（下限另有
+    test_panel_stops_at_the_comfortable_floor_instead_of_a_sliver）。先放宽
+    再缩，位移表保持原样。
+    """
+    splitter, workspace = open_workspace(window)
+    splitter.moveSplitter(splitter.sizes()[0] - 240, 1)
+    return splitter, workspace
+
+
 def pointer_move(edge, point):
     event = QMouseEvent(QEvent.Type.MouseMove, QPointF(edge.mapFromGlobal(point)), QPointF(point),
                         Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
@@ -35,7 +48,7 @@ def drag_frame(edge, point):
 
 
 def test_pointer_burst_commits_one_final_width_per_frame(window, monkeypatch):
-    splitter, workspace = open_workspace(window)
+    splitter, workspace = shrinkable_workspace(window)
     initial = splitter.sizes()[0]
     moves = []
     original = splitter.moveSplitter
@@ -63,7 +76,7 @@ def test_every_drag_frame_resizes_the_panel_for_real(window, monkeypatch):
     这里的断言是几何本身：每移动一段指针，分栏尺寸、面板宽度和面板内的标签栏
     位置都必须**当场**跟着走，松手只是把最后一个落点补上。
     """
-    splitter, workspace = open_workspace(window)
+    splitter, workspace = shrinkable_workspace(window)
     edge = workspace.divider
     initial = splitter.sizes()[0]
     initial_edge = workspace.mapTo(window, QPoint(0, 0)).x()
@@ -135,7 +148,7 @@ def test_drag_rewraps_only_the_visible_rows_until_release(window):
 
 def test_release_writes_the_dragged_width_once(window, monkeypatch):
     """宽度只在松手时落盘：拖动中每帧写 QSettings 没有意义，还会拖慢关键路径。"""
-    splitter, workspace = open_workspace(window)
+    splitter, workspace = shrinkable_workspace(window)
     edge = workspace.divider
     initial = splitter.sizes()[0]
     origin = edge.mapToGlobal(edge.rect().center())
@@ -180,7 +193,7 @@ def test_pending_drag_cannot_move_a_closed_or_snapped_panel(window, action):
 
 
 def test_window_deactivation_commits_last_drag_and_releases_mouse(window):
-    splitter, workspace = open_workspace(window)
+    splitter, workspace = shrinkable_workspace(window)
     edge = workspace.divider
     initial = splitter.sizes()[0]
     QTest.mousePress(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())

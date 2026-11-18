@@ -67,6 +67,18 @@ def set_ui_height(widget, height):
     widget.setFixedHeight(ui_px(height))
 
 
+def set_ui_size(widget, size):
+    """方形图标按钮：宽高都按字号档缩放，实时切档也一起重算。
+
+    `set_ui_height` 只重应用高度；方形按钮宽度不跟着走会变成长方形（
+    14pt 构造的 28×28 在 24pt 档被 `_fit_control` 拉成 28×48）。宽度单独
+    注册一个属性，`_fit_control` 两侧对称重应用。
+    """
+    widget.setProperty("_typographyControlHeight", size)
+    widget.setProperty("_typographyControlWidth", size)
+    widget.setFixedSize(ui_px(size), ui_px(size))
+
+
 def set_ui_font_size(size):
     global _ui_font_size
     _ui_font_size = max(12, min(24, int(size)))

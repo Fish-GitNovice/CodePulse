@@ -27,6 +27,37 @@ AUTOMATION_TOOLS = {"browser", "browser_snapshot", "open_preview", "start_previe
 SKILL_TOOLS = {"load_skill", "install_skill"}
 FILE_TOOLS = READ_TOOLS | WRITE_TOOLS
 
+# 这些文件的内容决定"之后的哪些操作可以免确认"：写入它们本身就是一次授权
+# 变更。规则层（新 allow 规则进 pending、config.yaml 路由过信任门）保证写入
+# 不会立即生效，但确认框必须把这件事说出口（2026-11-18 审计 G-1）——
+# acceptEdits 也不再静默放行这类文件，警告是"模型悄悄改权限"的唯一可见面。
+_SENSITIVE_CONFIG_FILES = {
+    "permissions.yaml": "权限规则文件",
+    "permissions.local.yaml": "本地权限规则文件",
+    "config.yaml": "模型路由配置（决定请求与密钥发往哪里）",
+    "hooks.yaml": "Hook 定义（内容会在本机执行）",
+}
+# 项目根下的 .codepulse.yaml 是 MCP 服务定义；SKILL.md / tool.json 是 Skill
+# 定义（指令直接进入系统提示词）。
+_MCP_DEFINITION = ".codepulse.yaml"
+_SKILL_FILES = {"skill.md", "tool.json"}
+
+
+def sensitive_config_reason(path: str) -> str | None:
+    """写入授权边界文件时返回给确认框的专项警示文案；未命中返回 None。"""
+    parts = [part.lower() for part in Path(path).parts]
+    for index, part in enumerate(parts):
+        if part == _MCP_DEFINITION:
+            return "MCP 服务定义（声明的命令会在本机执行）"
+        if part == ".codepulse" and index + 1 < len(parts):
+            rest = parts[index + 1:]
+            label = _SENSITIVE_CONFIG_FILES.get(rest[0])
+            if label:
+                return label
+            if rest[0] == "skills" and parts[-1] in _SKILL_FILES:
+                return "Skill 定义（指令会直接进入系统提示词）"
+    return None
+
 
 def _content(tool: str, args: dict[str, Any]) -> str:
     if tool == 'terminal_screenshot' or tool in GIT_TOOL_NAMES:
@@ -462,6 +493,17 @@ class PermissionEngine:
             return PermissionDecision("allow", "只读工具", "read_only")
         if self.mode == "bypassPermissions":
             return PermissionDecision("allow", "bypassPermissions 模式", "mode_allow")
+        if tool in {"write", "edit"}:
+            label = sensitive_config_reason(str(args.get("path", "")))
+            if label:
+                # 授权边界文件不进 acceptEdits 的静默放行：改它就是改授权。
+                # 会话内已批准、用户显式规则在上方已返回，走到这里的是首次。
+                return PermissionDecision(
+                    "ask",
+                    f"目标是{label}，写入它会改变本工作台后续的授权边界；"
+                    "请确认内容来源可信（新规则生效前仍需在设置里审批）",
+                    "sensitive_config_write",
+                )
         if self.mode == "acceptEdits" and tool in WRITE_TOOLS:
             return PermissionDecision("allow", "acceptEdits 模式", "mode_allow")
         category = "command" if tool == "run" else "write"

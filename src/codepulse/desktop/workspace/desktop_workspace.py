@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
-from codepulse.desktop.theme.desktop_typography import set_ui_height, text_font
+from codepulse.desktop.theme.desktop_typography import set_ui_height, set_ui_size, text_font
 from codepulse.desktop.theme.desktop_popup import PopupToggle, popup_open
 from codepulse.desktop.theme.desktop_tooltip import anchored_position
 from codepulse.desktop.workspace.desktop_diff import ADDED_COLOR, REMOVED_COLOR, DiffStatsLabel
@@ -40,7 +40,19 @@ from codepulse.desktop.workspace.desktop_workspace_data import (
     INLINE_VIDEO_SUFFIXES, WorkspaceJob, file_stamp, read_preview, search_files, session_changes,
 )
 
-WORKSPACE_MIN_WIDTH = 360
+# 右侧栏宽度的两段下限。
+#
+# `WORKSPACE_MIN_WIDTH` 是**策略**下限：用户拖动时面板最多缩到这里，再窄就没有
+# 使用价值了——面板里嵌的是真网页，站点自己的响应式断点大多在 790 上下，面板
+# 掉到 500 附近时网页右侧内容直接溢出被裁、连横向滚动条都不给（2026-11-18 录屏：
+# 导航"文创 区网"、AI 浮窗被切在视口外）。640 是"还能读完一篇文章"的位置。
+#
+# `WORKSPACE_FLOOR_WIDTH` 是**物理**下限：只写给 Qt 的 `setMinimumWidth`。窗口本身
+# 窄到 640 + 390（会话列下限）都放不下时，策略下限必须让路——否则窗口装不下面板，
+# 会话列被挤成负数。降级由 `WorkspaceSplitter.width_limits()` 按当前可用宽度算，
+# 不是在这里写死。
+WORKSPACE_MIN_WIDTH = 640
+WORKSPACE_FLOOR_WIDTH = 360
 WORKSPACE_DEFAULT_WIDTH = 720
 # 会改变工作区状态的 git 工具：Agent 执行成功后要联动刷新 GitControls。
 # 只读的 git_status/git_diff/git_log/git_branches/git_remotes 不在内。
@@ -764,10 +776,10 @@ class WorkspaceSplitter(QSplitter):
                 return
             # A real widget constraint also applies while dragging the handle.
             # Temporary clamps must not overwrite the user's remembered width.
-            maximum = self.maximum_workspace_width()
+            minimum, maximum = self.width_limits()
             self.widget(1).setMaximumWidth(maximum)
             preferred = self.preferred_width or min(WORKSPACE_DEFAULT_WIDTH, round(available * .5))
-            width = max(WORKSPACE_MIN_WIDTH, min(int(preferred), maximum))
+            width = max(minimum, min(int(preferred), maximum))
             self.setSizes([max(1, available - width), width])
         finally:
             self._adjusting = False
@@ -851,7 +863,7 @@ class WorkspaceSplitter(QSplitter):
         position, self._pending_position = self._pending_position, None
         if (position is not None and self.count() > 1 and not self.widget(1).isHidden()
                 and not getattr(self.widget(1), 'expanded', False)):
-            minimum, maximum = self.getRange(1)
+            minimum, maximum = self.drag_range()
             position = max(minimum, min(position, maximum))
             if position != self.sizes()[0]:
                 before = self.sizes()[0]
@@ -883,8 +895,36 @@ class WorkspaceSplitter(QSplitter):
         self._resize_timer.stop()
         self._pending_position = None
 
+    def width_limits(self):
+        """面板此刻能占的（最小, 最大）宽度——两端口径同源。
+
+        窗口够宽时最小就是策略下限 `WORKSPACE_MIN_WIDTH`；窗口窄到连会话列的
+        390 都保不住时，退回物理下限 `WORKSPACE_FLOOR_WIDTH`（宁可面板窄一条，
+        也不让会话列被挤没）。最大宽度用同一份 `room` 算并夹在最小值之上，
+        保证 `min <= max`：否则 `reflow` 的 `max(min, min(preferred, max))` 会
+        反过来把面板撑到比可用宽度还宽。
+        """
+        available = max(1, self.width() - self.handleWidth())
+        room = available - CHAT_MIN_WIDTH
+        minimum = max(WORKSPACE_FLOOR_WIDTH, min(WORKSPACE_MIN_WIDTH, room))
+        return minimum, max(minimum, room)
+
+    def drag_range(self):
+        """拖动时允许的会话列宽度区间（面板宽度的镜像）。
+
+        Qt 只知道两侧控件的 `minimumWidth`，那是物理下限；这里再叠上
+        `width_limits()` 的策略下限——用户往右拖到面板 640 就到底，
+        不会继续缩成一条缝。
+        """
+        minimum, maximum = self.getRange(1)
+        available = max(1, self.width() - self.handleWidth())
+        panel_min, panel_max = self.width_limits()
+        minimum = max(minimum, available - panel_max)
+        maximum = min(maximum, available - panel_min)
+        return minimum, max(minimum, maximum)
+
     def maximum_workspace_width(self):
-        return max(WORKSPACE_MIN_WIDTH, self.width() - self.handleWidth() - CHAT_MIN_WIDTH)
+        return self.width_limits()[1]
 
     def remember_width(self, width):
         self.preferred_width = int(width)
@@ -954,7 +994,10 @@ class FileWorkspace(QWidget):
         self.host = host
         self.setObjectName("fileWorkspace")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setMinimumWidth(WORKSPACE_MIN_WIDTH)
+        # 这里只能写**物理**下限：Qt 的最小宽度只有一个值，写策略下限会让
+        # 窄窗口里的布局装不下面板。策略下限由 `width_limits()` 在拖动与
+        # `reflow` 时按可用宽度另行夹紧。
+        self.setMinimumWidth(WORKSPACE_FLOOR_WIDTH)
         self.setMaximumWidth(16_777_215)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         # 主题切换的延迟边界：面板藏在屏幕外时（聊天模式的常态），refresh_widgets
@@ -1070,15 +1113,24 @@ class FileWorkspace(QWidget):
         if self.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent) != opaque:
             self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, opaque)
 
-    def _tool(self, kind, description, callback, parent_layout):
+    def _tool(self, kind, description, callback, parent_layout, *, scaled=False):
         item = flat_button('', callback, 'workspaceTool', size=26,
                            focus_policy=Qt.FocusPolicy.TabFocus)
         item.setToolTip(description)
         item.setAccessibleName(description)
         item.setProperty("workspaceIcon", kind)
+        if scaled:
+            # viewer_bar 这类随字号档收缩的条里的按钮（同 attach_button 的
+            # 注释）：26 设计 px 写死会在字号 12 时溢出内容区。header 里的
+            # 按钮不缩——46 设计 px 的条在最小档（39px）仍装得下 32px 按钮。
+            set_ui_size(item, 26)
         # Clicks should not leave the keyboard-focus grey fill behind. These
         # toolbar actions remain reachable by Tab, like the adjacent controls.
-        parent_layout.addWidget(item)
+        # 固定 26px 的按钮放进随字号收缩的条里（header 46 / viewer_bar 36），
+        # 字号 12 时内容区放不下；无对齐标记时布局把它顶格摆在格顶，中心偏下。
+        # 垂直居中在格大于按钮时就是布局默认重心，格小于按钮时也不会顶格——
+        # 与 header 里显式 setAlignment(AlignVCenter) 的口径一致（幂等）。
+        parent_layout.addWidget(item, 0, Qt.AlignmentFlag.AlignVCenter)
         return item
 
     def _build(self):
@@ -1248,11 +1300,20 @@ class FileWorkspace(QWidget):
         self.attach_button.clicked.connect(self.attach_context)
         self.attach_button.setEnabled(False)
         self.attach_button.setProperty('workspaceIcon', 'plus')
-        self.attach_button.setFixedSize(28, 28)
+        # viewer_bar 高度随字号档缩（36 设计 px，上下 margin 各 4），按钮 28 设计
+        # px 在 1.0 档恰好占满内容区、零余量——字号 12 时条只剩 31px，写死的
+        # 28px 放不下，布局整体溢出、按钮顶格下摆，中心偏离条中心 2.5px。
+        # 尺寸随档缩放（`set_ui_size`，实时切档由 _fit_control 重应用）后内容区
+        # 永远容得下。
+        set_ui_size(self.attach_button, 28)
         self.attach_button.setAccessibleName('加入对话')
-        toolbar.addWidget(self.attach_button)
-        self.find_button = self._tool('search', '查找当前文件 · Ctrl+F', lambda: self.code_find.open(), secondary)
-        self.copy_artifact = self._tool("copy", "复制当前内容", self.copy_content, secondary)
+        # 与 header 里那组 32px 按钮同一口径（`row.setAlignment(…, AlignVCenter)`）：
+        # viewer_bar 高度随字号缩（36 设计 px），按钮固定 28px，字号 12 时内容区
+        # 只剩 23px 放不下——没有对齐标记时布局把按钮顶格摆在内容区顶部，中心
+        # 偏离条中心 2.5px。上下 margin 对称（4/4），格内垂直居中在任何字号都归零。
+        toolbar.addWidget(self.attach_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.find_button = self._tool('search', '查找当前文件 · Ctrl+F', lambda: self.code_find.open(), secondary, scaled=True)
+        self.copy_artifact = self._tool("copy", "复制当前内容", self.copy_content, secondary, scaled=True)
         self.metadata = QLabel()
         self.metadata.setObjectName("workspaceMuted")
         self.metadata.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
@@ -1264,8 +1325,8 @@ class FileWorkspace(QWidget):
         secondary.addWidget(self.zoom_label)
         self.zoom_in = self._tool("plus", "放大图片", lambda: self.alter_zoom(25), secondary)
         self.fit_button = self._tool("fit", "适应窗口 / 原始尺寸", self.toggle_fit, secondary)
-        self.save_button = self._tool("save", "另存为副本…", self.save_image, toolbar)
-        self.more_button = self._tool('more', '更多文件操作', self._file_menu, toolbar)
+        self.save_button = self._tool("save", "另存为副本…", self.save_image, toolbar, scaled=True)
+        self.more_button = self._tool('more', '更多文件操作', self._file_menu, toolbar, scaled=True)
         # ⋯ 是开关不是单向触发：再点一次收起交给 PopupToggle（它认 press 和 dblclick，
         # 判开关统一走 popup_open）。只挂一次，弹层每次重建不用重挂。
         self.file_menu_popup = None

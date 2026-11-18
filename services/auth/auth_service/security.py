@@ -63,9 +63,20 @@ def nonce(request):
 def client_address(request):
     # The bundled proxy overwrites this header and the app has no public port.
     if settings.SECURE_PROXY_SSL_HEADER:
-        forwarded = request.META.get("HTTP_X_FORWARDED_FOR", "")
+        remote = request.META.get("REMOTE_ADDR", "")
         try:
-            return str(ipaddress.ip_address(forwarded))
+            remote_ip = ipaddress.ip_address(remote)
         except ValueError:
-            pass
+            remote_ip = None
+        # 只在直连方确实是受信代理（回环/私网，即经由 Caddy）时才采信
+        # X-Forwarded-For，并取最右一个值——Caddy 会整头覆写。绕过 Caddy
+        # 直连时 REMOTE_ADDR 是客户端自身地址，它自带的 XFF 不能作为限流键，
+        # 否则换一个头就能绕过 login/register 限流（2026-11-18 审计 L-5）。
+        if remote_ip is not None and (remote_ip.is_loopback or remote_ip.is_private):
+            candidate = request.META.get("HTTP_X_FORWARDED_FOR", "").rsplit(",", 1)[-1].strip()
+            try:
+                return str(ipaddress.ip_address(candidate))
+            except ValueError:
+                pass
+        return remote
     return request.META.get("REMOTE_ADDR", "")

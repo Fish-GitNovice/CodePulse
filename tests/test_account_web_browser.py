@@ -411,12 +411,13 @@ def test_network_failure_allows_retry_and_double_click_does_not_resubmit(chromiu
         try:
             page.goto(authorize_url(server))
             page.locator("#login-username").fill("admin")
-            page.locator("#login-password").fill("123456")
+            demo_password = server.demo_passwords["admin"]
+            page.locator("#login-password").fill(demo_password)
             page.route("**/sso/api/login", lambda route: route.abort())
             page.locator("#login-submit-btn").click()
             expect(page.locator("#form-error")).to_contain_text("无法连接登录服务")
             expect(page.locator("#login-submit-btn")).to_be_enabled()
-            expect(page.locator("#login-password")).to_have_value("123456")
+            expect(page.locator("#login-password")).to_have_value(demo_password)
             page.unroute("**/sso/api/login")
             calls = []
             page.on("request", lambda request: calls.append(request.url)

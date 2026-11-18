@@ -47,9 +47,13 @@ def registered_count() -> int:
 
 
 # 形态明确的供应商凭据：命中即整串替换。
+# sk- 系列的字符集包含 `.`：自建网关的 key（sk-xxx.YYY 形态）在点号处截断
+# 就永远凑不满长度下限，裸串形态会整体漏判（2026-11-18 审计 L-1，本机实测
+# 命中）。贪婪会把紧跟的句子句号一并掩进 [redacted]——多掩一个无害，漏掩
+# 才是事故。
 _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}"), MASK),
-    (re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9]{15,}"), MASK),
+    (re.compile(r"\bsk-[A-Za-z0-9_.\-]{16,}"), MASK),
+    (re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9_.\-]{15,}"), MASK),
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), MASK),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"), MASK),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), MASK),

@@ -20,6 +20,12 @@ import pytest
 #   3. 用 setdefault，外部已显式配置时尊重外部（例如想跑 GPU 对照）。
 os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu --no-sandbox")
 
+# 账号库的 scrypt 参数降档（生产默认 n=2^17，约 134 MiB / 次验证）：整套
+# 账号相关用例会构造几十个 AccountDirectory、跑几百次哈希，全量套件会被
+# 这一项拖慢到分钟级。安全默认值在源码里写死，这里只影响测试进程；必须
+# 在 codepulse.account.web_accounts 被导入前生效（conftest 先于测试模块）。
+os.environ.setdefault("CODEPULSE_SCRYPT_N", "16384")
+
 
 @pytest.fixture(autouse=True)
 def _isolate_application_typography():

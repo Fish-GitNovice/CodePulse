@@ -70,8 +70,15 @@ def csrf_failure(request, reason=""):
 def health(request):
     with connection.cursor() as cursor:
         cursor.execute("SELECT 1")
-    return result({"service": "codepulse-auth", "storage": connection.vendor,
-                   "mode": settings.ENVIRONMENT, "instance": settings.INSTANCE_ID})
+    data = {"service": "codepulse-auth"}
+    # 环境名与数据库类型是部署指纹：只回显给持有本实例 ID 的探活方
+    # （本地启动器拿 DPAPI 里的随机 instance ID 换完整确认字段，2026-11-18
+    # 审计 L-4）。匿名探活拿到 200 即可满足负载均衡。
+    if (settings.INSTANCE_ID
+            and request.GET.get("instance") == settings.INSTANCE_ID):
+        data.update({"storage": connection.vendor, "mode": settings.ENVIRONMENT,
+                     "instance": settings.INSTANCE_ID})
+    return result(data)
 
 
 @csrf_exempt

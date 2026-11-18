@@ -317,6 +317,51 @@ class AuthTests(TestCase):
 
 
 @override_settings(**TEST_SETTINGS)
+class HealthAndLimitKeyTests(TestCase):
+    """2026-11-18 审计 L-4 / L-5：/health 指纹减信息与限流键的代理信任链。"""
+
+    def test_health_hides_fingerprints_without_instance_id(self):
+        from django.conf import settings
+        with override_settings(INSTANCE_ID="probe-id"):
+            anonymous = self.client.get("/health")
+            data = anonymous.json()["data"]
+            self.assertEqual(data["service"], "codepulse-auth")
+            self.assertNotIn("storage", data)
+            self.assertNotIn("mode", data)
+            confirmed = self.client.get("/health", {"instance": "probe-id"})
+            full = confirmed.json()["data"]
+            self.assertEqual(full["instance"], "probe-id")
+            self.assertIn("storage", full)
+            wrong = self.client.get("/health", {"instance": "other"})
+            self.assertNotIn("mode", wrong.json()["data"])
+        with override_settings(INSTANCE_ID=""):
+            # 未配置实例 ID（手动部署）时任何请求都只拿基础响应。
+            bare = self.client.get("/health", {"instance": "anything"})
+            self.assertNotIn("mode", bare.json()["data"])
+
+    def test_limit_key_ignores_forwarded_for_from_untrusted_client(self):
+        from .security import client_address
+        request = SimpleNamespace(META={
+            # 不能用 RFC 5737 文档段：ipaddress.is_private 把它们也算私有。
+            "REMOTE_ADDR": "8.8.8.8",
+            "HTTP_X_FORWARDED_FOR": "10.0.0.1",
+        })
+        with override_settings(SECURE_PROXY_SSL_HEADER=("HTTP_X_FORWARDED_PROTO", "https")):
+            # 绕过 Caddy 直连：REMOTE_ADDR 是公网客户端，自带 XFF 不可信。
+            self.assertEqual(client_address(request), "8.8.8.8")
+            loopback = SimpleNamespace(META={
+                "REMOTE_ADDR": "127.0.0.1",
+                "HTTP_X_FORWARDED_FOR": "198.51.100.7, 10.0.0.1",
+            })
+            # 经受信代理：取最右一个值（Caddy 整头覆写后的语义）。
+            self.assertEqual(client_address(loopback), "10.0.0.1")
+            garbage = SimpleNamespace(META={
+                "REMOTE_ADDR": "127.0.0.1",
+                "HTTP_X_FORWARDED_FOR": "not-an-ip",
+            })
+            self.assertEqual(client_address(garbage), "127.0.0.1")
+
+
 class ProfileTests(TestCase):
     setUp = AuthTests.setUp
     signed_in = AuthTests.signed_in

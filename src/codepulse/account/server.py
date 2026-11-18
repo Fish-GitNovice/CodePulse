@@ -27,7 +27,10 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import hashlib
+import hmac
 import math
+import re
 import secrets
 import threading
 import time
@@ -45,6 +48,8 @@ CODE_ACCOUNT_PENDING = 12151
 CODE_IP_LIMIT = 10081
 STATE_TTL_SECONDS = 300.0
 SESSION_SCOPE = "openid profile offline_access email"
+# 客户端在 auth/state 里提交的 PKCE challenge 形态：sha256 的 64 位小写十六进制。
+_CHALLENGE_PATTERN = re.compile(r"[0-9a-f]{64}")
 
 
 # ── 演示身份 ────────────────────────────────────────────────────────────
@@ -78,6 +83,11 @@ DEMO_GUEST = Identity(uid="u-2002", nickname="王小明", phone="13900004321")
 @dataclass
 class _State:
     created: float
+    # PKCE 证明摘要：申请票据时客户端提交的 sha256(verifier)。轮询令牌时
+    # 必须带着原 verifier 重算出同一个摘要才放行——只看得到 state 的第三方
+    # （浏览器历史里的授权页 URL、能读屏幕的本地进程）换不走令牌。与生产
+    # Django 版 tokens.poll 的 proof_digest 校验同一语义。
+    challenge: str = ""
     identity: Identity | None = None
     auth: dict | None = None
     polls: int = 0
@@ -109,11 +119,11 @@ class AuthServerState:
     lock: threading.RLock = field(default_factory=threading.RLock)
 
     # ── 票据 ────────────────────────────────────────────────────────────
-    def new_state(self) -> str:
+    def new_state(self, challenge: str = "") -> str:
         state = secrets.token_urlsafe(18)
         with self.lock:
             self._expire()
-            self.states[state] = _State(created=time.time())
+            self.states[state] = _State(created=time.time(), challenge=challenge)
         return state
 
     def _expire(self) -> None:
@@ -348,8 +358,9 @@ class _Handler(BaseHTTPRequestHandler):
             return self._approve()
         if path == f"{self.prefix}/auth/state":
             # HTTP/1.1 复用连接：即使只用追踪元数据，也必须消费 JSON 请求体。
-            self._body()
-            return self._new_state(query)
+            # body 只在这里读一次并传下去——read 之后 rfile 已到 EOF，再读就
+            # 会阻塞到超时。
+            return self._new_state(query, self._body())
         if path == f"{self.prefix}/auth/token/refresh":
             return self._refresh()
         if path == f"{self.prefix}/auth/logout":
@@ -361,9 +372,13 @@ class _Handler(BaseHTTPRequestHandler):
         return self._json({"code": 404, "msg": f"没有这个接口：{path}", "data": {}}, status=404)
 
     # ── 端点实现 ────────────────────────────────────────────────────────
-    def _new_state(self, query: dict) -> None:
+    def _new_state(self, query: dict, body: dict | None = None) -> None:
         platform = (query.get("platform") or [""])[0]
-        state = self.state.new_state()
+        raw_challenge = str((body or {}).get("client_challenge") or "")
+        # 只收客户端声明的形态（sha256 的 64 位小写十六进制）；缺了或形态不对
+        # 都存空值——令牌阶段 fail-closed，让这台参考服务端与生产对齐。
+        challenge = raw_challenge if _CHALLENGE_PATTERN.fullmatch(raw_challenge) else ""
+        state = self.state.new_state(challenge)
         base = f"http://{self.headers.get('Host') or '127.0.0.1'}"
         auth_url = f"{base}/sso/authorize?state={state}"
         self._json({"code": CODE_OK, "msg": "ok",
@@ -494,10 +509,19 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _token(self, query: dict) -> None:
         state = (query.get("state") or [""])[0]
+        verifier = (self.headers.get("X-Login-Verifier") or "").strip()
         with self.state.lock:
             entry = self.state.state_of(state)
             if entry is None:
                 return self._json({"code": 41001, "msg": "登录票据无效或已过期", "data": {}})
+            # PKCE 证明校验（与生产对齐）：票据申请时记录的 challenge 必须能被
+            # 本次轮询携带的 verifier 重算出来。缺头、超长或摘要不一致都拒绝——
+            # 否则任何读得到 state 的本机组件（浏览器历史、同用户进程）都能在
+            # 授权页等待期间把令牌换走。
+            if (not verifier or len(verifier) > 128 or not entry.challenge
+                    or not hmac.compare_digest(entry.challenge,
+                                               hashlib.sha256(verifier.encode()).hexdigest())):
+                return self._json({"code": 403, "msg": "登录客户端证明无效，请重新登录。", "data": {}}, status=403)
             if entry.identity is None:
                 return self._json({"code": CODE_TOKEN_PENDING, "msg": "等待浏览器授权", "data": {}})
             entry.polls += 1
@@ -587,11 +611,18 @@ class AuthServer:
         self._httpd.verbose = verbose                # type: ignore[attr-defined]
         self._httpd.allow_test_auth = allow_test_auth
         self.directory = AccountDirectory(users_path)
+        self.demo_passwords: dict[str, str] = {}
         if demo_accounts:
+            # 演示账号密码随机生成并只打印一次：固定弱密码（曾用 123456）会让
+            # 长期运行的本地服务端变成同机进程可枚举的入口。需要程序化登录
+            # 演示账号（如测试）时从 server.demo_passwords 取，不走 stdout。
             for username, identity in (("admin", DEMO_PERSONAL), ("王小明", DEMO_GUEST)):
                 if not self.directory.find(username):
-                    self.directory.create(username+"@example.test", "123456", username=username,
+                    password = secrets.token_urlsafe(16)
+                    self.directory.create(username+"@example.test", password, username=username,
                                           nickname=identity.nickname, uid=identity.uid)
+                    self.demo_passwords[username] = password
+                    print(f"[demo] 演示账号 {username}（{username}@example.test）密码：{password}")
         self._httpd.account_directory = self.directory
         self._httpd.browser_auth = BrowserAuth(self.directory)
         self._thread: threading.Thread | None = None

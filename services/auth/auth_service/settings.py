@@ -4,6 +4,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from django.core.exceptions import ImproperlyConfigured
+from django.utils.crypto import get_random_string
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 ENVIRONMENT = os.environ.get("AUTH_ENV", "production")
@@ -15,7 +16,22 @@ SECRET_KEY = os.environ.get("AUTH_SECRET_KEY", "")
 if not SECRET_KEY:
     if PRODUCTION or ENVIRONMENT == "local":
         raise ImproperlyConfigured("AUTH_SECRET_KEY is required")
-    SECRET_KEY = "local-development-only-do-not-deploy-this-key"
+    # development/test 不再回退到源码里的固定串（它随仓库公开，等于任何拿到
+    # 代码的人都能伪造 session 与 Fernet 轮询密文）：首次启动生成随机密钥并
+    # 持久化到服务端目录，重启后 session 与加密轮询响应不失效。这两个环境
+    # 已被上面的 loopback 限制兜住，密钥文件又只落在本目录，不随仓库分发。
+    key_file = BASE_DIR / ".dev_secret_key"
+    try:
+        SECRET_KEY = key_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        SECRET_KEY = ""
+    if len(SECRET_KEY) < 50:
+        SECRET_KEY = get_random_string(64)
+        try:
+            key_file.write_text(SECRET_KEY, encoding="utf-8")
+            key_file.chmod(0o600)
+        except OSError:
+            pass  # 只读目录里放弃持久化：每次重启换密钥，session 失效但不放行
 if PRODUCTION and len(SECRET_KEY) < 50:
     raise ImproperlyConfigured("AUTH_SECRET_KEY must contain at least 50 random characters")
 

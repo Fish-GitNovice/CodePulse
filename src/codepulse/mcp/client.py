@@ -16,6 +16,7 @@ from urllib.request import Request as URLRequest
 from ..config import MCPServerConfig, valid_mcp_url
 from ..child_env import runtime_environment
 from ..http_redirects import open_authenticated as urlopen
+from ..secret_guard import redact_with_notice
 from ..tool.base import Result, truncate
 
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -310,7 +311,11 @@ class MCPClient:
                 elif isinstance(item, dict) and not self._warned_non_text:
                     print(f"[mcp] warning: ignored non-text result content from {self.config.name}", file=sys.stderr)
                     self._warned_non_text = True
-            return Result(truncate("\n".join(chunks)), bool(result.get("isError", False)), "mcp_error" if result.get("isError") else "ok")
+            # MCP server 是第三方代码：读文件、打印环境的输出里都可能带凭据。
+            # 与 bash / read / search / git / skill_tool 同一口径——工具结果在
+            # 进入上下文与会话记录之前先脱敏，缺这一条就是凭据外带的最后缺口。
+            text = redact_with_notice("\n".join(chunks))
+            return Result(truncate(text), bool(result.get("isError", False)), "mcp_error" if result.get("isError") else "ok")
         except (MCPError, asyncio.TimeoutError) as exc:
             self.healthy = False
             return Result(f"MCP 工具调用失败：{exc}", True, "mcp_error")

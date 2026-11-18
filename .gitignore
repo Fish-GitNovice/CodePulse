@@ -83,6 +83,7 @@ __pycache__/
 .ruff_cache/
 deploy/auth/.env
 services/auth/*.sqlite3
+services/auth/.dev_secret_key
 services/auth/.venv/
 build/
 dist/

@@ -293,7 +293,11 @@ def is_loopback(host: str) -> bool:
 
 def build_client(config: AuthConfig) -> httpx.Client:
     import httpx
-    return httpx.Client(timeout=HTTP_TIMEOUT, follow_redirects=True,
+    # 不跟随重定向：httpx 跨源重定向只剥 Authorization/Cookie，X-Refresh-Token、
+    # X-Login-Verifier 这类自定义认证头会原样转发到重定向目标（2026-11-18 审计
+    # M-4）。协议全程是 JSON API——收到 3xx 无法解析成 JSON，本来就当失败处理，
+    # 关闭跟随只是把这条基线与仓库其余外呼（public_http / http_redirects）对齐。
+    return httpx.Client(timeout=HTTP_TIMEOUT, follow_redirects=False,
                         trust_env=not is_loopback(config.host))
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 import re
 import secrets
 import sqlite3
@@ -18,8 +19,23 @@ class WebAuthError(Exception):
         self.status, self.field, self.retry_after = status, field, retry_after
 
 
-def password_hash(password, salt):
-    return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+# scrypt 参数：2026-11-18 审计 L-7 之前用 n=16384（约 16 MiB），低于 OWASP
+# 2024 的最低建议（n=2^17, r=8, p=1，约 128 MiB 内存代价）。本机参考服务端
+# 登录频率极低，峰值内存可以接受。新哈希一律带 b"s2:" 前缀落库；旧格式（无
+# 前缀）仍可验证，验证成功后立即用新参数重写——存量账号登录一次即完成迁移，
+# 不需要单独的迁移脚本。
+# CODEPULSE_SCRYPT_N 只用于测试套件降档提速（conftest 显式设置）；不设置时
+# 生产默认就是 2^17，安全下限不因环境变量存在而松动。
+_SCRYPT_N = int(os.environ.get("CODEPULSE_SCRYPT_N") or 131072)
+_SCRYPT_LEGACY_N = 16384
+_HASH_PREFIX = b"s2:"
+
+
+def password_hash(password, salt, *, n=_SCRYPT_N):
+    # n=2^17, r=8 需要 ~134 MiB 工作内存，超过 OpenSSL 的默认 maxmem 上限，
+    # 不显式放宽会直接 ValueError（memory limit exceeded）。
+    return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=8, p=1,
+                          maxmem=256 * 1024 * 1024, dklen=32)
 
 
 class AccountDirectory:
@@ -44,7 +60,9 @@ class AccountDirectory:
                 self._db.execute("""INSERT INTO users(uid,username,email,legacy_phone,nickname,salt,password_hash,created_at)
                     SELECT uid,username,'',phone,nickname,salt,password_hash,created_at FROM users_legacy_phone_backup""")
         self._dummy_salt = secrets.token_bytes(16)
-        self._dummy_hash = password_hash(secrets.token_urlsafe(24), self._dummy_salt)
+        # 防枚举的等时假哈希也按新格式存（带前缀），让未知用户与已知用户走
+        # 同一条验证路径、耗时接近。
+        self._dummy_hash = _HASH_PREFIX + password_hash(secrets.token_urlsafe(24), self._dummy_salt)
 
     @staticmethod
     def _public(row):
@@ -61,7 +79,7 @@ class AccountDirectory:
 
     def create(self, email, password, *, username, nickname=None, uid=None):
         salt = secrets.token_bytes(16)
-        digest = password_hash(password, salt)
+        digest = _HASH_PREFIX + password_hash(password, salt)
         user = {"uid": uid or f"u-{secrets.token_hex(12)}", "username": username,
                 "email": email.strip().lower(), "nickname": nickname or username}
         with self._lock:
@@ -80,10 +98,21 @@ class AccountDirectory:
     def authenticate(self, username, password):
         with self._lock:
             row = self._db.execute("SELECT * FROM users WHERE username = ? OR email = ?", (username, username)).fetchone()
-        expected = row["password_hash"] if row else self._dummy_hash
-        matched = hmac.compare_digest(password_hash(password, row["salt"] if row else self._dummy_salt), expected)
+        salt = row["salt"] if row else self._dummy_salt
+        stored = row["password_hash"] if row else self._dummy_hash
+        if stored.startswith(_HASH_PREFIX):
+            matched = hmac.compare_digest(password_hash(password, salt), stored[len(_HASH_PREFIX):])
+            legacy = False
+        else:
+            # 旧参数（无前缀）的存量哈希：验证命中后用新参数重写。
+            matched = hmac.compare_digest(password_hash(password, salt, n=_SCRYPT_LEGACY_N), stored)
+            legacy = matched
         if not matched or row is None:
             raise WebAuthError("账号或密码错误。", status=401, field="login-password")
+        if legacy:
+            with self._db:
+                self._db.execute("UPDATE users SET password_hash = ? WHERE uid = ?",
+                                 (_HASH_PREFIX + password_hash(password, salt), row["uid"]))
         return self._public(row)
 
     def close(self):

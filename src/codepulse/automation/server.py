@@ -318,9 +318,14 @@ def _serve_locked(home):
     service.start()
     endpoint = home / 'endpoint.json'
     temporary = home / 'endpoint.tmp'
-    temporary.write_text(json.dumps({'port': server.server_port, 'token': token, 'pid': os.getpid()}), encoding='utf-8')
-    # 先收紧再改名：os.replace 在同卷上是 rename，ACL 跟着文件走。
+    # 先建空文件并立刻收紧 ACL，再写内容：反过来（先写后收紧）会在继承 ACL
+    # 下暴露 token 一个毫秒级窗口（2026-11-18 审计 L-4）。清掉残留再重建，
+    # 上次崩溃留下的旧文件可能带着旧内容或旧 ACL。
+    temporary.unlink(missing_ok=True)
+    temporary.touch()
     _restrict_to_current_user(temporary)
+    temporary.write_text(json.dumps({'port': server.server_port, 'token': token, 'pid': os.getpid()}), encoding='utf-8')
+    # os.replace 在同卷上是 rename，ACL 跟着文件走。
     temporary.replace(endpoint)
     try:
         server.serve_forever(poll_interval=.3)

@@ -109,6 +109,10 @@ class TypographyController(QObject):
         height_base = widget.property("_typographyControlHeight")
         if height_base is not None:
             widget.setFixedHeight(typography.ui_px(height_base))
+        width_base = widget.property("_typographyControlWidth")
+        if width_base is not None:
+            # 方形图标按钮（`set_ui_size`）：宽度与高度同源重算，见那里注释。
+            widget.setFixedWidth(typography.ui_px(width_base))
         if not (text_control or text_label):
             return
         if isinstance(widget, QAbstractButton) and (not widget.text() or widget.text() in {"↑", "×", "✕", "⋯", "…", "+", "−", "–", "-", "□"}):

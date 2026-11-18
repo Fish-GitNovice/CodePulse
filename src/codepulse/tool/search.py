@@ -14,7 +14,7 @@ from time import monotonic
 from pathlib import Path
 from typing import Any
 
-from ..secret_guard import redact, redact_with_notice
+from ..secret_guard import redact_with_notice
 from ..permission.rule import secret_file_name
 from .base import BaseTool, MAX_CONTENT, MAX_RESULTS, Result, schema
 from .search_cache import file_lists
@@ -252,11 +252,9 @@ class Grep(BaseTool):
         result = budget.annotate(await search_pool().execute(payload, files))
         # 子进程里登记值脱敏必然失效（_registered 是本进程状态），所以结果
         # 回到父进程后再复检一遍：形态规则子进程已做过，这里兜住"配置里
-        # 实际在用的那几把 key"——它们恰好是最不能漏的。
-        masked, hits = redact(result.content)
-        if hits:
-            result.content = masked + (f"\n[已脱敏] 输出含 {hits} 处疑似凭据，已替换为 {MASK}；"
-                                       "文件原文未被修改，需要原文请由用户自行查看。")
+        # 实际在用的那几把 key"——它们恰好是最不能漏的。此前手工拼接提示
+        # 行时引用了未导入的 MASK，命中即 NameError——统一走 redact_with_notice。
+        result.content = redact_with_notice(result.content)
         return result
 
 

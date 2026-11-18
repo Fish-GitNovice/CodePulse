@@ -53,6 +53,10 @@ _SECRET_READ_TOOLS = frozenset({"read", "read_image", "review_ui", "read_documen
 # 模板文件里只有键名没有值，本来就该被读。
 _ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template", ".env.dist"})
 _PRIVATE_KEY_NAMES = frozenset({"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"})
+# 通用凭据存储：.npmrc 可含 _authToken，.git-credentials/.netrc 是明文口令库，
+# credentials.json 是 gcloud 等工具的默认凭据文件名（2026-11-18 审计 G-2）。
+# PEM 证书不在列：公开证书不含私钥，私钥内容还有 secret_guard 的形态兜底。
+_CREDENTIAL_STORES = frozenset({".git-credentials", ".netrc", ".npmrc", "credentials.json"})
 
 
 def _file_name(value: str) -> tuple[str, str]:
@@ -83,6 +87,8 @@ def secret_file_name(value: str) -> str | None:
         # 公开证书（.pem/.crt）不在此列：它们不含私钥，读它们是正常需求；
         # 私钥内容本身还有 secret_guard 的 PEM 形态兜底。
         return "私钥文件"
+    if name in _CREDENTIAL_STORES:
+        return "凭据存储文件（可能含访问令牌或明文口令）"
     return None
 
 

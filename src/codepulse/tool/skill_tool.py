@@ -16,6 +16,7 @@ from .ctx import cwd_from_ctx
 from ..child_env import filtered_environment
 from ..process_runtime import run_process
 from ..process_guard import ProcessProtectionError
+from ..secret_guard import redact_with_notice
 
 SKILL_TIMEOUT = 30.0
 
@@ -69,6 +70,11 @@ class SkillTool:
             return Result('专属工具已退出，输出未完整关闭；请将后台任务输出重定向到日志后核对结果', True, 'skill_tool_error')
         stdout = captured.stdout.decode('utf-8', 'replace') + ('\n[truncated]' if captured.stdout_truncated else '')
         stderr = captured.stderr.decode('utf-8', 'replace') + ('\n[truncated]' if captured.stderr_truncated else '')
+        # Skill 脚本同样可能 cat 凭据文件或打印敏感配置：与 bash / read / MCP
+        # 同一脱敏口径（secret_guard 的登记值 + 形态规则），不能因为是"过了
+        # 信任门的用户脚本"就豁免——脱敏挡的是工具结果落盘，不是脚本本身。
+        stdout = redact_with_notice(stdout)
+        stderr = redact_with_notice(stderr)
         output = truncate(stdout.strip())
         if captured.exit_code != 0:
             error = truncate(stderr.strip())
