@@ -1,12 +1,13 @@
 """Connect desktop tools using the same project trust boundary as the terminal."""
 from __future__ import annotations
 
+import shlex
 import subprocess
 from pathlib import Path
 
 from codepulse.desktop import PROJECT_ROOT
 
-from codepulse.config import load_mcp_servers, project_mcp_server_names, user_config_path
+from codepulse.config import (load_mcp_servers, project_mcp_server_names, user_config_path)
 from codepulse.mcp import MCPManager
 from codepulse.mcp.trust import describe_config, is_trusted, load_trust, remember_trust, server_fingerprint
 from codepulse.permission.models import PermissionRequest
@@ -22,6 +23,78 @@ _BUNDLED_SERVERS = {
 # bundled = 随应用分发的固定入口；project = 当前项目 .codepulse.yaml；
 # user = 用户级 config.yaml（跨项目共享，连接时无需确认）。
 MCP_ORIGIN_LABELS = {"bundled": "自带服务", "project": "项目级服务", "user": "用户级服务"}
+
+
+def mcp_transport_summary(config) -> str:
+    """一行说清"这个连接器怎么连"：stdio 给启动命令，http 给地址。
+
+    设置页的行内说明、连接器面板的 tooltip 与配置窗标题下都用它，
+    免得同一句话在三处各自拼一遍、三种省略口径。
+    """
+    if config.type == "stdio":
+        return "stdio · " + " ".join([config.command, *config.args])
+    return f"http · {config.url}"
+
+
+def parse_kv_lines(text: str) -> dict[str, str]:
+    """把「每行 KEY=VALUE」的文本解析成映射；空行跳过，坏行报错。"""
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if "=" not in line:
+            raise ValueError(f"「{line}」不是 KEY=VALUE 格式")
+        key, value = line.split("=", 1)
+        key, value = key.strip(), value.strip()
+        if not key:
+            raise ValueError("KEY 不能为空")
+        values[key] = value
+    return values
+
+
+def mcp_definition_from_form(kind: str, endpoint: str, kv_text: str) -> dict:
+    """把表单输入折算成 upsert_mcp_server 接受的定义。
+
+    stdio 的启动命令按 /mcp add 同一套规则切词（posix=False + 去引号），
+    第一个词是 command，其余进 args；http 只接受一个 URL。
+    """
+    kv = parse_kv_lines(kv_text)
+    if kind == "http":
+        definition: dict = {"type": "http", "url": endpoint.strip()}
+        if kv:
+            definition["headers"] = kv
+        return definition
+    tokens = [item.strip('"') for item in shlex.split(endpoint, posix=False)]
+    if not tokens or not tokens[0].strip():
+        raise ValueError("stdio 类型必须提供启动命令")
+    definition = {"type": "stdio", "command": tokens[0]}
+    if len(tokens) > 1:
+        definition["args"] = tokens[1:]
+    if kv:
+        definition["env"] = kv
+    return definition
+
+
+def mcp_definition_from_config(config) -> dict:
+    """把已存的定义折回表单字段，供编辑窗回填。
+
+    ``enabled`` 单独回填：它是"现在是否连接"，不是启动参数的一部分，
+    混进 endpoint 文本框里用户就看不出哪段是命令。
+
+    命令用 ``list2cmdline`` 拼：带空格的参数（``"some dir/server.js"``）会被
+    加引号，``mcp_definition_from_form`` 的 ``shlex.split(posix=False)`` 再把
+    引号剥回去——直接空格拼接的话，改一次别的字段就把参数拆成了两个。
+    """
+    if config.type == "http":
+        definition: dict = {"type": "http", "url": config.url,
+                            "headers": dict(config.headers)}
+    else:
+        definition = {"type": "stdio",
+                      "endpoint": subprocess.list2cmdline([config.command, *config.args]),
+                      "env": dict(config.env)}
+    definition["enabled"] = config.enabled
+    return definition
 
 
 def is_bundled_server(project: Path, config) -> bool:
@@ -42,11 +115,12 @@ def mcp_server_origins(project, *, user_config=None) -> dict[str, str]:
 
     load_mcp_servers 合并两层后不保留"来自哪层"，这里补上：
     bundled 按指纹精确匹配；项目层定义过的算 project；剩下的来自用户层。
+    停用的条目也要标（管理界面得能把它们列出来再启用）。
     """
     project_root = Path(project).resolve()
     project_names = project_mcp_server_names(project_root)
     origins: dict[str, str] = {}
-    for config in load_mcp_servers(project_root, user_config=user_config):
+    for config in load_mcp_servers(project_root, user_config=user_config, include_disabled=True):
         if is_bundled_server(project_root, config):
             origins[config.name] = "bundled"
         elif config.name in project_names:
@@ -54,6 +128,16 @@ def mcp_server_origins(project, *, user_config=None) -> dict[str, str]:
         else:
             origins[config.name] = "user"
     return origins
+
+
+def mcp_config_layer(origin: str) -> str:
+    """来源 → 该写哪一层。bundled 的定义就在项目级 .codepulse.yaml 里。
+
+    写入口（upsert / set_enabled / remove）只认 project|user，直接把 origin
+    传下去会让 bundled 走 ``*_mcp_server`` 的 ValueError 分支——那个异常在
+    界面层没人接，表现为点了按钮什么都不发生。
+    """
+    return "user" if origin == "user" else "project"
 
 
 def mcp_storage_location(project, name: str, origin: str, *, user_config=None) -> Path:
@@ -64,24 +148,27 @@ def mcp_storage_location(project, name: str, origin: str, *, user_config=None) -
 
 
 def mcp_server_rows(project, *, user_config=None, trust_path=None, live=None) -> list[dict]:
-    """设置页工具服务区的展示行（纯数据，不依赖 Qt）。
+    """设置页工具服务区 / 连接器面板的展示行（纯数据，不依赖 Qt）。
 
-    状态优先级：实时连接结果（live 摘要来自最近一轮请求的 mcp_summary）
-    覆盖静态推断；bundled/user 层不需要信任确认；项目层按 mcp_trust.yaml
-    的指纹判断是否待信任。
+    包含被停用的条目：管理界面必须看得到它们，否则"停用"就成了单向操作。
+    状态优先级：停用覆盖一切（停用服务不会去连，实时结果对它没有意义）；
+    其次是实时连接结果（live 摘要来自最近一轮请求的 mcp_summary）；
+    bundled/user 层不需要信任确认；项目层按 mcp_trust.yaml 的指纹判断是否待信任。
     """
     project_root = Path(project).resolve()
     origins = mcp_server_origins(project_root, user_config=user_config)
     trust = load_trust(trust_path)
     live = dict(live or {})
     rows = []
-    for config in load_mcp_servers(project_root, user_config=user_config):
+    for config in load_mcp_servers(project_root, user_config=user_config, include_disabled=True):
         origin = origins[config.name]
         fingerprint = server_fingerprint(config)
         trusted = is_bundled_server(project_root, config) or is_trusted(
             trust, str(project_root), config.name, fingerprint)
         state = live.get(config.name, "")
-        if state.startswith("连接失败"):
+        if not config.enabled:
+            status, tone = "已停用 · 不参与连接", "muted"
+        elif state.startswith("连接失败"):
             status, tone = state, "danger"
         elif state.startswith("已连接"):
             status, tone = state, "positive"
@@ -98,6 +185,7 @@ def mcp_server_rows(project, *, user_config=None, trust_path=None, live=None) ->
             "origin": origin,
             "origin_label": MCP_ORIGIN_LABELS[origin],
             "config": config,
+            "enabled": config.enabled,
             "fingerprint": fingerprint,
             "trusted": trusted,
             "status": status,

@@ -11,7 +11,7 @@ import re
 from weakref import WeakSet
 from contextlib import contextmanager
 
-from PySide6.QtCore import QPoint, QRectF, Qt
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPalette, QPen
 
 from codepulse.desktop.theme.desktop_typography import DARK_ERROR, DARK_INK, DARK_MUTED, LIGHT_ERROR, LIGHT_INK, LIGHT_MUTED
@@ -94,6 +94,13 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            # 对比度也更高（checked_ink 仍是 #ffffff）。
            'checked': '#0f1115',
            'checked_ink': '#ffffff',
+           # iOS 式开关（2026-11-17 用户给的参考图）：打开是鲜绿轨 + 白钮，
+           # 关闭是浅灰轨 + 白钮。与 `live`（状态点用的绿）分开取：状态点是
+           # 3px 的圆点，需要更饱和才看得见；这条轨道是大色块，同样的值铺满
+           # 34×20 会发荧光。
+           'switch_on': '#22c55e',
+           'switch_off': '#cfd4da',
+           'switch_knob': '#ffffff',
            'border': '#e3e8ed',
            'border_strong': '#cdd6df',
            # 弹层内部的分组线：菜单分隔线、弹窗里的 group rule。
@@ -199,6 +206,12 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
           'text_selection': _DARK_TEXT_SELECTION,
           'checked': '#777779',
           'checked_ink': '#ffffff',
+          # 深色档的开关轨：深底上不能沿用浅色的 #cfd4da（那是一条发白的
+          # 亮条，比卡片还抢眼），压到比卡面亮一档的中性灰。绿轨在深底上
+          # 提亮一档，和参考图里那枚 #34c759 的观感对齐。
+          'switch_on': '#34c759',
+          'switch_off': '#3a3a3c',
+          'switch_knob': '#ffffff',
           'border': '#2a2a2c',
           'border_strong': '#3a3a3c',
           # 分组线要**比卡面亮**才看得见：卡面 #2c2c2e 上取 #3f3f43，差 19 个灰阶，
@@ -571,6 +584,35 @@ def paint_surface(painter: QPainter, rect, radius: float, *, fill=None,
     painter.restore()
 
 
+# 媒体卡片（图片、视频）在预览面板里的投影：层数少、透明度极淡，只用来把卡片
+# 从画布上"托起"一档，不制造明显的影子。层数多了每层的抗锯齿会叠成一圈毛边。
+MEDIA_SHADOW_STEPS = 8
+MEDIA_SHADOW_SPREAD = 12
+
+
+def paint_media_shadow(painter: QPainter, rect, radius: float, *,
+                       steps: int = MEDIA_SHADOW_STEPS, spread: int = MEDIA_SHADOW_SPREAD) -> None:
+    """在一块媒体卡片的**外圈**叠出柔和投影。
+
+    调用方必须在这之后才画卡片本身（图片/画面会盖住内侧），投影只留在边缘外。
+    视频播放时每帧重绘的是画面子控件，父层这份投影不会跟着重画，等于免费。
+    """
+    alpha = 5 if is_dark() else 2
+    frame = QRectF(rect)
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    color = QColor(0, 0, 0)
+    color.setAlpha(alpha)
+    painter.setBrush(color)
+    dy = spread / 3
+    for step in range(steps, 0, -1):
+        grow = spread * step / steps
+        painter.drawRoundedRect(frame.adjusted(-grow, -grow + dy, grow, grow + dy),
+                                radius + grow, radius + grow)
+    painter.restore()
+
+
 def paint_color(value) -> QColor:
     """描边/填充参数归一化：语义色名走色板，字面色值（#rrggbb / white）直接用。"""
     if isinstance(value, QColor):
@@ -590,6 +632,42 @@ def paint_outline(painter: QPainter, rect, radius: float, border="border",
                   width: float = 1.0) -> None:
     """只画那一条线，不动下面的底（聚焦环、选中环）。"""
     paint_surface(painter, rect, radius, border=border, width=width)
+
+
+def paint_switch(painter: QPainter, rect, on: bool, *, hover: bool = False,
+                 muted: bool = False) -> None:
+    """画一枚 iOS 式开关：胶囊轨 + 圆钮，几何完全由 rect 决定。
+
+    调用方只给矩形和状态（`on`），尺寸/圆角/钮径都在这一处算：行内开关与
+    设置页开关要长得一模一样，不能各调一套数字。`on` 只决定轨道取哪一档
+    语义色、钮贴左边还是右边——开关状态本身仍归调用方的数据，这里不持有。
+
+    `hover` 提亮轨道（指针停在开关上＝"这里能点"），`muted` 是轨道半透明
+    （行被禁用时用）。
+    """
+    frame = QRectF(rect)
+    height = frame.height()
+    if height <= 0 or frame.width() <= 0:
+        return
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    track = token_color("switch_on" if on else "switch_off")
+    if hover:
+        # 关闭态本来就是深/浅中性灰，提亮幅度要大一点才看得出响应。
+        track = track.lighter(104 if on else (110 if _dark else 106))
+    if muted:
+        track.setAlphaF(0.5)
+    painter.setBrush(track)
+    painter.drawRoundedRect(frame, height / 2, height / 2)
+
+    inset = max(1.0, height * 0.1)
+    diameter = height - inset * 2
+    centre_x = (frame.right() - inset - diameter / 2) if on else (frame.left() + inset + diameter / 2)
+    painter.setBrush(token_color("switch_knob"))
+    painter.drawEllipse(QPointF(centre_x, frame.center().y()), diameter / 2, diameter / 2)
+    painter.restore()
+
 
 # 深色档的显式覆盖：键 = 浅色档的字面量 (r,g,b,a)，值 = 深色档取值。
 # 只放"结构色"——面板底、输入条、玻璃体与描边、边框；其余交给规则回退。
@@ -1235,6 +1313,7 @@ __all__ = [
     "DARK", "DEFAULT_THEME", "DESIGN_TOKENS", "LIGHT", "LIGHT_ISLAND_PROPERTY",
     "SYSTEM", "THEME_CHOICES", "accent", "apply_stylesheet", "color", "css",
     "current", "is_dark", "make_light_island", "paint_sidebar_row_background",
+    "paint_switch", "paint_outline", "paint_surface",
     "refresh_widgets", "resolve", "set_theme", "style_widget",
     "system_scheme_changed", "token", "token_color", "tokens", "border_pen", "outline_pen",
     "ANIMATION_TOKENS", "animation_enabled", "set_animation_theme",

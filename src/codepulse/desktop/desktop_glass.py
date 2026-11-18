@@ -69,7 +69,7 @@ from codepulse.skills.catalog import load_catalog_with_pending
 from codepulse.skills.executor import Executor
 from codepulse.skills.trust import remember_trust as remember_skill_trust, skill_fingerprint
 from codepulse.tool import LoadSkillTool, SkillTool, new_default_registry
-from codepulse.config import ConfigChangedError, ConfigError, load, load_mcp_servers, project_config_path, remove_mcp_server, save_providers, upsert_mcp_server, user_config_path
+from codepulse.config import ConfigChangedError, ConfigError, load, load_mcp_servers, project_config_path, remove_mcp_server, save_providers, set_mcp_server_enabled, upsert_mcp_server, user_config_path
 from codepulse.conversation import Conversation
 from codepulse.mcp import MCPManager
 from codepulse.mcp.trust import remember_trust as remember_mcp_trust, server_fingerprint
@@ -383,6 +383,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._started = time.monotonic()
         self._turn_started = self._started
         self._turn_stage = ""
+        # 本轮已经切过段的补充（steering_id）：事件重放时不再切第二次。
+        self._steering_segments: set[str] = set()
         self._turn_outcome = ''
         self._last_error = ""
         self._stopped = False
@@ -665,7 +667,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.input.setObjectName("promptInput")
         self.input.setFont(self._text_font())
         self._apply_input_palette()
-        self.input.setPlaceholderText("今天帮你做些什么？ / 调用技能与指令")
+        self.input.setPlaceholderText("有什么我可以帮你的吗？")
         # 高度由 PromptEdit 按内容自己算（单行 43，最多 8 行后转滚动条），
         # 长高时通过 heightChanged 触发重排，把 composer 顶上去、对话区让位。
         self._compose_relayout = QTimer(self)
@@ -1161,14 +1163,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         width = min(cap, max(1, lane-round(2*gutter)))
         if self.showing_chat and not self.file_workspace.isVisible():
             width = min(width, max(1, round(lane * COMPOSER_CHAT_WIDTH_RATIO)))
-        # 「需要你的输入」是输入框上方的一张便签：宽度取它自己的上限（560），
-        # 由 `compose_layout` 居中对齐；输入框本身不跟着变窄。宽度必须在读
-        # `sizeHint()` 之前定下来，否则问题行按旧宽度折行，高度会算错。
-        card = getattr(self, '_clarification_card', None)
-        if card is not None:
-            card.setFixedWidth(max(1, min(width, card.maximumWidth())))
-            # 先按新宽度排一次再读高度：问题行会折行，不排这一遍读到的是旧 hint。
-            card.layout().activate()
+        # 「需要你的输入」不参与这一层的排版：它挂在 stage 上、和输入卡同宽，
+        # 等下面 `compose_group` 定位好后由末尾的 `relayout()` 贴上去。
         self.plan_badge.setVisible(self.plan_mode)
         visible_controls = [self.toolbar.itemAt(index).widget() for index in range(self.toolbar.count())]
         visible_controls = [widget for widget in visible_controls if widget is not None and not widget.isHidden()]
@@ -1279,6 +1275,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         approvals = getattr(self, '_approvals', None)
         if approvals is not None:
             approvals.relayout()
+        # 提问卡浮在输入卡上方：等输入卡位置定下来再贴一次（同宽、同上沿间距），
+        # 顺便把它抬回最上层——别被后来 raise 的导航条盖住。
+        question = getattr(self, '_clarification_card', None)
+        if question is not None:
+            question.relayout()
 
     def _set_chat_mode(self, active):
         # A prompt gate or background continuation can start while settings is
@@ -1302,17 +1303,40 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.compose_layout.invalidate()
         self._layout_stage()
 
+    def _stage(self, text):
+        """记下本轮阶段：**只**写缓存，不画。
+
+        `_turn_stage` 只剩窗口状态快照一个用途；真正的呈现交给当前段
+        `ActivityPanel` 自己的事件方法（`begin_waiting` / `response_started` /
+        `tool_event` / `waiting`）——它们知道这句话该配省略号还是该配动画。
+        以前这里另外有两条回写（160ms 的 `_refresh_light`、每批事件末尾），
+        同一句话三个写者，切段之后旧段的文案还会被周期性地盖回来。
+        """
+        self._turn_stage = text
+
+    def _stage_status(self, text):
+        """记下阶段并**当场**显示一句状态（压缩上下文、正在停止、协作整理…）。
+
+        这些阶段没有专属的 `ActivityPanel` 方法，只有一句话，所以在这里落到
+        phase 行上；其余阶段走 `_stage()`，由过程区自己按事件画。
+        """
+        self._turn_stage = text
+        transcript = getattr(self, "transcript", None)
+        activity = transcript.activity() if transcript is not None else None
+        if activity is not None:
+            activity.status(text)
+
     def _refresh_light(self):
         if not self.busy:
             self._light_timer.stop()
             return
         if not self.isVisible() or self.isMinimized():
             return
-        if self.busy and not self._last_error:
-            activity = self.transcript.activity()
-            if activity is not None:
-                activity.set_phase(self._turn_stage)
-                activity.tick()
+        activity = self.transcript.activity()
+        if activity is not None:
+            # 只推时钟。阶段文案由过程区按事件自己写（`_stage()` 只记缓存），
+            # 定时回写会把已经收口的段落重新点亮（见 `ActivityPanel.seal`）。
+            activity.tick()
 
     def _keep_animating(self):
         """Only task progress needs periodic refresh; navigation paints locally."""
@@ -1881,13 +1905,157 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
              "callback": self._show_skill_menu, "enabled": bool(skills) and not busy},
             {"icon": "connector", "title": "连接器",
              "detail": (f"{connectors} 个工具服务" if connectors
-                        else "暂无工具服务，去设置添加"),
+                        else "暂无连接器，点击添加"),
              "callback": self._open_connector_settings},
         ]
 
     def _open_connector_settings(self):
-        """连接器落到设置·工具页：MCP 服务的增删与信任确认都在那一页。"""
-        self.open_settings("tools")
+        """连接器：就地打开管理卡，不再跳「设置 · 工具」。
+
+        以前这里 `open_settings("tools")`：用户点的是一个开关，被打断到另一页
+        去填表单，回来还得自己找回对话。现在与技能同形态——输入框旁一张浮层，
+        搜索、启用/停用、改配置、删除都在卡里完成。写盘仍走同一套 config 接口
+        （`desktop_connectors` 只做视图折算与表单，不发明存储）。
+        """
+        self._show_connector_panel()
+
+    def _connector_rows(self):
+        """当前项目的连接器视图模型（含停用项）。
+
+        配置写坏时 `mcp_server_rows` 可能抛异常——面板本身是唯一的修复入口，
+        打不开就等于把用户锁在门外，所以这里退化成空列表。
+        """
+        from codepulse.desktop.settings.desktop_mcp import mcp_server_rows
+        try:
+            return mcp_server_rows(self.project,
+                                   user_config=getattr(self, "user_config_path", None),
+                                   trust_path=getattr(self, "mcp_trust_path", None),
+                                   live=dict(getattr(self, "mcp_summary", []) or []))
+        except Exception:
+            logging.getLogger(__name__).warning("无法读取 MCP 连接器配置", exc_info=True)
+            return []
+
+    def _show_connector_panel(self):
+        from codepulse.glass.controls import ConnectorPanel
+        from codepulse.desktop.chat.desktop_connectors import connector_entries
+
+        entries = connector_entries(self._connector_rows(),
+                                    on_toggle=self._toggle_connector,
+                                    on_edit=self._edit_connector)
+        # 列表高度按屏幕留位置：卡片从输入框往上长，小屏上不能顶到屏幕顶。
+        screen = self.screen()
+        available = screen.availableGeometry().height() if screen is not None else 900
+        panel = ConnectorPanel(
+            self.add_button, entries, self.composer.width(), heading="连接器",
+            add=self._add_connector, on_close=self._add_menu_closed,
+            max_list_height=max(60, available - 260),
+            empty_hint="外部 MCP 工具服务能给 Agent 补上网页抓取、数据库、"
+                       "内部系统这类能力。点下面的「添加连接器」填启动命令或地址。")
+        self._add_menu = panel
+        panel.move(self._add_menu_origin(panel))
+        panel.show()
+
+    def _toggle_connector(self, row):
+        """行尾开关：写盘成功才翻转，失败留原状并说明原因。"""
+        from codepulse.desktop.settings.desktop_mcp import mcp_config_layer
+
+        wanted = not row.enabled
+        layer = mcp_config_layer(row.entry.get("origin", "project"))
+        changed = set_mcp_server_enabled(
+            self.project, row.name, wanted,
+            user_config=getattr(self, "user_config_path", None), layer=layer)
+        if not changed:
+            self._set_status(f"{'启用' if wanted else '停用'} {row.name} 失败："
+                             "配置文件可能已被外部改动", timeout_ms=8000)
+            return
+        panel = self._add_menu
+        if panel is not None and hasattr(panel, "set_enabled"):
+            panel.set_enabled(row.name, wanted,
+                              status="已启用 · 下一条消息生效" if wanted else "已停用 · 不参与连接")
+        self._set_status(f"已{'启用' if wanted else '停用'} {row.name}，下一条消息生效",
+                         timeout_ms=6000)
+
+    def _add_connector(self):
+        from codepulse.desktop.chat.desktop_connectors import ConnectorEditorDialog
+        from codepulse.config import mcp_server_names
+
+        storage = Path(self.project) / ".codepulse.yaml"
+
+        def submit(name, definition):
+            if name in mcp_server_names(self.project,
+                                        user_config=getattr(self, "user_config_path", None)):
+                return f"{name} 已在配置中；请先在面板里编辑它，或先移除再添加。"
+            try:
+                upsert_mcp_server(self.project, name, definition,
+                                  user_config=getattr(self, "user_config_path", None))
+            except (ValueError, OSError) as exc:
+                return f"保存失败：{exc}"
+            self._remember_connector_trust(name)
+            self._set_status(f"已添加连接器 {name}，下一条消息生效", timeout_ms=6000)
+            return None
+
+        self._dismiss_connector_panel()
+        ConnectorEditorDialog.open(self, name="", config=None, origin="project",
+                                   storage=storage, on_submit=submit)
+
+    def _edit_connector(self, row):
+        from codepulse.desktop.chat.desktop_connectors import ConnectorEditorDialog
+        from codepulse.desktop.settings.desktop_mcp import mcp_config_layer
+
+        entry = row.entry
+        layer = mcp_config_layer(entry.get("origin", "project"))
+
+        def submit(name, definition):
+            try:
+                upsert_mcp_server(self.project, name, definition,
+                                  user_config=getattr(self, "user_config_path", None),
+                                  layer=layer)
+            except (ValueError, OSError) as exc:
+                return f"保存失败：{exc}"
+            self._remember_connector_trust(name, layer=layer)
+            self._set_status(f"已保存连接器 {name}，下一条消息生效", timeout_ms=6000)
+            return None
+
+        def remove(name):
+            if not remove_mcp_server(self.project, name,
+                                     user_config=getattr(self, "user_config_path", None),
+                                     layer=layer):
+                return "移除失败：配置文件可能已被外部改动"
+            self._set_status(f"已移除连接器 {name}，下一条消息生效", timeout_ms=6000)
+            return None
+
+        self._dismiss_connector_panel()
+        ConnectorEditorDialog.open(self, name=entry["name"], config=entry["config"],
+                                   origin=entry.get("origin", "project"),
+                                   storage=entry.get("storage"),
+                                   on_submit=submit, on_remove=remove)
+
+    def _remember_connector_trust(self, name, *, layer="project"):
+        """用户亲手填的连接命令等于确认过来源，直接记住信任。
+
+        与 `/mcp add` 同一口径：不记的话，下一条消息会为刚保存的服务再弹一次
+        确认框，用户会以为自己刚才的保存没生效。用户级定义本来就不需要确认。
+        """
+        if layer != "project":
+            return
+        config = next((item for item in load_mcp_servers(
+            self.project, user_config=getattr(self, "user_config_path", None),
+            include_disabled=True) if item.name == name), None)
+        if config is None:
+            return
+        remember_mcp_trust(self.mcp_trust_path, str(Path(self.project).resolve()),
+                           name, server_fingerprint(config))
+
+    def _dismiss_connector_panel(self):
+        """打开配置窗前先收起浮层：Qt 弹层抢不到焦点会自己 hide，留着会双通知。"""
+        panel = self._add_menu
+        self._add_menu = None
+        if panel is None:
+            return
+        try:
+            panel.close()
+        except RuntimeError:
+            pass  # 浮层已随 WA_DeleteOnClose 销毁
 
     def _connector_count(self):
         """本项目 MCP 服务的数量（用户级 + 项目级合并，项目级覆盖同名）。
@@ -1964,6 +2132,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(origin, target)
             self.skills_catalog.reload(self.project)
+            # reload 会重走信任拆分：未确认的项目级 Skill 停在 pending，
+            # 同步宿主侧清单（/skill allow 与提示语都从这里读）。
+            self.pending_skills = list(getattr(self.skills_catalog, "pending", []) or [])
         except (OSError, ValueError) as exc:
             self._set_status(f"安装技能失败：{exc}", timeout_ms=8000)
             return
@@ -2155,13 +2326,23 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._add_files(paths)
 
     def _add_files(self, paths):
+        """Attach files and report what actually happened.
+
+        Callers cannot infer the outcome from `_attached_files`: duplicates are
+        skipped and failures only reach the hidden status label. Returning the
+        buckets lets the workspace's + button answer "已加入 / 已在对话中 /
+        为什么失败" instead of silently doing nothing.
+        """
+        outcome = {"added": [], "duplicates": [], "errors": [], "pending": 0, "locked": False}
         if self._input_locked:
-            return
-        errors = []
+            outcome["locked"] = True
+            return outcome
+        errors = outcome["errors"]
         for selected in paths:
             path = Path(selected).resolve()
             key = str(path)
             if key in self._attached_files or key in self._attached_images:
+                outcome["duplicates"].append(key)
                 continue
             try:
                 if path.is_dir():
@@ -2170,9 +2351,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                     if len(self._attached_images) >= MAX_IMAGES:
                         raise ValueError("最多添加 4 张图片")
                     self._attached_images[key] = read_image(path)
+                    outcome["added"].append(key)
                     continue
                 if path.suffix.lower() in DOCUMENT_SUFFIXES:
                     self._document_imports.add(path)
+                    outcome["added"].append(key)
                     continue
                 if len(self._attached_files) + len(self._document_imports.pending_paths()) >= 4:
                     errors.append("最多添加 4 个文件")
@@ -2180,6 +2363,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 if path.suffix.lower() in {'.mp4', '.webm', '.mov', '.mkv', '.avi', '.m4v'}:
                     self._attached_files[key] = json.dumps(
                         {'type': 'video', 'path': key, 'size_bytes': path.stat().st_size}, ensure_ascii=False)
+                    outcome["added"].append(key)
                     continue
                 if path.stat().st_size > 96_000:
                     raise ValueError("文件超过 96 KB")
@@ -2189,16 +2373,23 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 if sum(len(text.encode("utf-8")) for text in self._attached_files.values()) + len(content.encode("utf-8")) > 192_000:
                     raise ValueError("附件总量超过 192 KB")
                 self._attached_files[key] = content
+                outcome["added"].append(key)
             except UnicodeError:
                 errors.append(f"{path.name}：暂不支持非 UTF-8 文本或二进制文件")
             except (OSError, ValueError) as exc:
                 errors.append(f"{path.name}：{exc}")
         self._refresh_attachments()
         pending = len(self._document_imports.pending_paths())
+        outcome["pending"] = pending
         progress = f"正在读取 {pending} 个文档…" if pending else ""
         if pending:
             self._document_imports.messages.extend(errors)
-        self._set_status("；".join([*errors, *([progress] if progress else [])]))
+        # Failures used to be invisible: "文件超过 96 KB" has none of the
+        # danger words, so the summary was written to a hidden label with no
+        # toast. Give real errors a deadline; progress stays ambient.
+        self._set_status("；".join([*errors, *([progress] if progress else [])]),
+                         timeout_ms=3200 if errors else 0)
+        return outcome
 
     def _paste_image(self, image):
         if self._input_locked:
@@ -4106,9 +4297,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._command_output("当前项目未配置 MCP 工具服务。\n\n" + MCP_COMMAND_USAGE)
             return
         state = dict(getattr(self, "mcp_summary", []))
+        # 停用的条目不会出现在本轮连接摘要里：不标出来会被读成"连过了但没成功"。
+        disabled = {config.name for config in load_mcp_servers(
+            self.project, user_config=getattr(self, "user_config_path", None),
+            include_disabled=True) if not config.enabled}
         lines = ["MCP 工具服务："]
         for name, kind, target in rows:
-            lines.append(f"  {name}  ·  {kind}  ·  {state.get(name, '本轮未连接')}\n      {target}")
+            status = "已停用" if name in disabled else state.get(name, '本轮未连接')
+            lines.append(f"  {name}  ·  {kind}  ·  {status}\n      {target}")
         lines.append(f"配置文件：{Path(self.project) / '.codepulse.yaml'}")
         self._command_output("\n".join(lines))
 
@@ -4257,15 +4453,15 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         phase = getattr(compact, "phase", "")
         trigger = "手动" if getattr(compact, "reason", "") == "manual" else "自动"
         if phase == "before":
-            self._turn_stage = "正在压缩上下文"
+            self._stage_status("正在压缩上下文")
             self._set_status("正在压缩上下文，可随时停止…")
             self._notice(f"{trigger}压缩上下文：当前约 {compact.before:,} tokens，正在生成摘要…")
         elif phase == "after":
-            self._turn_stage = "等待模型响应"
+            self._stage_status("等待模型响应")
             self._refresh_usage()
             self._notice(f"{trigger}压缩完成：{compact.before:,} → {compact.after:,} tokens")
         elif phase == "failed":
-            self._turn_stage = "正在检查上下文预算"
+            self._stage_status("正在检查上下文预算")
             self._notice(f"{trigger}压缩失败：{getattr(compact, 'error', '')}", True)
 
     @staticmethod
@@ -4810,7 +5006,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.transcript.set_busy(True)
         self._cancel_requested.clear()
         self._turn_started = time.monotonic()
-        self._turn_stage = "正在连接模型"
+        self._steering_segments.clear()
+        self._stage("正在连接模型")
         self._turn_outcome = ''
         self._last_error = ""
         self._stopped = False
@@ -4848,10 +5045,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.conversation.add_user(text)
         self._start_message("assistant")
         self._launch_turn()
-        self._turn_stage = "正在整理协作结果"
+        self._stage_status("正在整理协作结果")
         activity = self.transcript.activity()
         activity.add_notice("已收到协作成员的结果，正在整理回复。")
-        activity.set_phase(self._turn_stage)
 
     def _show_teams(self):
         """团队列表、成员进度与停止操作；对应终端版的 Ctrl+T。
@@ -4989,7 +5185,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def stop(self):
         self._cancel_requested.set()
         self._stopped = True
-        self._turn_stage = "正在停止"
+        self._stage_status("正在停止")
         run = self.session_runs.current()
         if run is not None:
             run.runner.cancel()
@@ -5338,7 +5534,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._settings.remove(self._project_session_key(self.project))
         self._finish_project_restore()
 
-    def _set_project(self, project: Path, *, opened: bool, silent: bool = False):
+    def _set_project(self, project: Path, *, opened: bool, silent: bool = False,
+                     reveal_in_sidebar: bool = True):
         # `opened` 原本决定要不要在输入框里显示「当前工作文件夹」胶囊。那个胶囊已经删掉
         # （它把系统已知的项目回显进输入框，而输入框的内容是要发给 agent 的），所以这个
         # 参数现在不再影响界面；保留签名是因为调用点很多（侧栏 / 顶部菜单 / 测试）。
@@ -5382,6 +5579,15 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if workspace is not None:
             workspace.sync_context()
         self.project_registry.add(project)
+        # 显式切空间（胶囊选择器、添加空间、项目菜单、「新任务」）才把目标空间
+        # 在空间树里展开——展开态得在 `_refresh_projects()` 之前写进 `expanded`，
+        # 行才能一次建对。打开一条会话不算显式切空间：那条路径传 False，否则
+        # 从「最近」区点别的空间的会话会把上面的项目撑开，把下面整段内容推走。
+        if changed and reveal_in_sidebar:
+            navigation = getattr(self, "sidebar_navigation", None)
+            if navigation is not None:
+                navigation.collapsed_projects.discard(project)
+                navigation.expanded.add(project)
         self._settings.setValue("chat/project_unselected", self.selected_project is None)
         self.goal_text = str(self._settings.value(self._goal_key(project), ""))
         self._refresh_projects()

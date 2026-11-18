@@ -6,7 +6,6 @@
 """
 from __future__ import annotations
 
-import shlex
 from pathlib import Path
 
 from PySide6.QtCore import QTimer, Qt
@@ -14,8 +13,13 @@ from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit
                                QPlainTextEdit, QVBoxLayout, QWidget)
 
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.config import load_mcp_servers, mcp_server_names, remove_mcp_server, upsert_mcp_server
-from codepulse.desktop.settings.desktop_mcp import MCP_ORIGIN_LABELS, mcp_server_rows
+from codepulse.config import (load_mcp_servers, mcp_server_names, remove_mcp_server,
+                              set_mcp_server_enabled, upsert_mcp_server)
+from codepulse.desktop.settings.desktop_mcp import (
+    MCP_ORIGIN_LABELS, mcp_config_layer,
+    mcp_definition_from_form as _definition_from_form,
+    mcp_server_rows, mcp_transport_summary as _transport_summary,
+    parse_kv_lines as _parse_kv)
 from codepulse.desktop.settings.desktop_settings_widgets import SettingRow, StatusBadge
 from codepulse.desktop.theme.desktop_ui import ui_font
 from codepulse.mcp.trust import describe_config, remember_trust, server_fingerprint
@@ -50,52 +54,6 @@ def _action_button(text, callback, object_name, *, danger=False):
     return button
 
 
-def _transport_summary(config) -> str:
-    if config.type == "stdio":
-        return "stdio · " + " ".join([config.command, *config.args])
-    return f"http · {config.url}"
-
-
-def _parse_kv(text: str) -> dict[str, str]:
-    """把「每行 KEY=VALUE」的文本解析成映射；空行跳过，坏行报错。"""
-    values: dict[str, str] = {}
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        if "=" not in line:
-            raise ValueError(f"「{line}」不是 KEY=VALUE 格式")
-        key, value = line.split("=", 1)
-        key, value = key.strip(), value.strip()
-        if not key:
-            raise ValueError("KEY 不能为空")
-        values[key] = value
-    return values
-
-
-def _definition_from_form(kind: str, endpoint: str, kv_text: str) -> dict:
-    """把表单输入折算成 upsert_mcp_server 接受的定义。
-
-    stdio 的启动命令按 /mcp add 同一套规则切词（posix=False + 去引号），
-    第一个词是 command，其余进 args；http 只接受一个 URL。
-    """
-    kv = _parse_kv(kv_text)
-    if kind == "http":
-        definition: dict = {"type": "http", "url": endpoint.strip()}
-        if kv:
-            definition["headers"] = kv
-        return definition
-    tokens = [item.strip('"') for item in shlex.split(endpoint, posix=False)]
-    if not tokens or not tokens[0].strip():
-        raise ValueError("stdio 类型必须提供启动命令")
-    definition = {"type": "stdio", "command": tokens[0]}
-    if len(tokens) > 1:
-        definition["args"] = tokens[1:]
-    if kv:
-        definition["env"] = kv
-    return definition
-
-
 class McpServerRow(SettingRow):
     """一个工具服务的可点击行：右侧状态徽标，点击展开配置详情。
 
@@ -126,19 +84,24 @@ class McpServerRow(SettingRow):
         detail_layout.addWidget(storage_label)
         if row["origin"] == "bundled":
             detail_layout.addWidget(_text_label("随应用自带的固定入口，随 CodePulse 更新，无需信任确认。"))
-        else:
-            if row["origin"] == "user":
-                detail_layout.addWidget(_text_label("来自用户级 config.yaml，移除会影响所有项目。"))
-            actions = QHBoxLayout()
-            actions.setSpacing(8)
-            actions.addStretch(1)
-            if row["origin"] == "project" and not row["trusted"]:
-                actions.addWidget(_action_button(
-                    "信任此服务", lambda: self.section.trust(self.data), f"mcpTrust_{row['name']}"))
-            remove_button = _action_button("移除", lambda: self._arm_remove(remove_button),
-                                           f"mcpRemove_{row['name']}", danger=True)
-            actions.addWidget(remove_button)
-            detail_layout.addLayout(actions)
+        if row["origin"] == "user":
+            detail_layout.addWidget(_text_label("来自用户级 config.yaml，改动会影响所有项目。"))
+        # 启用/停用与连接器面板里行尾那枚开关是同一个写入口
+        # （set_mcp_server_enabled），两处不会各写一份 YAML。
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        actions.addStretch(1)
+        toggle = _action_button("停用" if row["enabled"] else "启用",
+                                lambda: self.section.set_enabled(self.data, not self.data["enabled"]),
+                                f"mcpToggle_{row['name']}")
+        actions.addWidget(toggle)
+        if row["origin"] == "project" and not row["trusted"] and row["enabled"]:
+            actions.addWidget(_action_button(
+                "信任此服务", lambda: self.section.trust(self.data), f"mcpTrust_{row['name']}"))
+        remove_button = _action_button("移除", lambda: self._arm_remove(remove_button),
+                                       f"mcpRemove_{row['name']}", danger=True)
+        actions.addWidget(remove_button)
+        detail_layout.addLayout(actions)
         self._detail.setVisible(False)
         self.row.addWidget(self._detail)
 
@@ -241,7 +204,8 @@ class McpAddForm(QFrame):
         except ValueError as exc:
             return self._fail(str(exc))
         config = next((item for item in load_mcp_servers(self.section.app_window.project,
-                                                         user_config=self.section.user_config)
+                                                         user_config=self.section.user_config,
+                                                         include_disabled=True)
                        if item.name == name), None)
         if config is not None:
             # 与 /mcp add 同一语义：命令是用户亲手填的，直接记住信任，
@@ -397,9 +361,21 @@ class McpToolsSection:
 
     def remove(self, row: dict):
         removed = remove_mcp_server(self.app_window.project, row["name"],
-                                    user_config=self.user_config, layer=row["origin"])
+                                    user_config=self.user_config,
+                                    layer=mcp_config_layer(row["origin"]))
         if not removed:
             self.notify(f"保存失败 · 无法移除 {row['name']}（配置文件可能已被外部改动）")
             return
         self.refresh()
         self.notify(f"保存成功 · 已移除 {row['name']}，下一条消息生效")
+
+    def set_enabled(self, row: dict, enabled: bool):
+        changed = set_mcp_server_enabled(self.app_window.project, row["name"], enabled,
+                                         user_config=self.user_config,
+                                         layer=mcp_config_layer(row["origin"]))
+        if not changed:
+            self.notify(f"保存失败 · 无法{'启用' if enabled else '停用'} {row['name']}"
+                        "（配置文件可能已被外部改动）")
+            return
+        self.refresh()
+        self.notify(f"已{'启用' if enabled else '停用'} {row['name']}，下一条消息生效")

@@ -300,9 +300,13 @@ class DesktopCommandUI:
 
 
 def configured_mcp_servers(project: Path) -> list[tuple[str, str, str]]:
-    """(name, type, target) for every server the project configures."""
+    """(name, type, target) for every server the project configures.
+
+    含被停用的条目：`/mcp list` 要能把"配了但没连"的说清楚，`/mcp add` 的
+    重名检查也不能因为对方停用就放行同名写入。
+    """
     rows = []
-    for config in load_mcp_servers(Path(project)):
+    for config in load_mcp_servers(Path(project), include_disabled=True):
         if config.type == "stdio":
             target = " ".join([config.command, *config.args])
         else:

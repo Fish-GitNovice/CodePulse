@@ -4751,7 +4751,7 @@ def test_skill_panel_search_filters_and_shrinks(window, monkeypatch):
 
 
 def test_add_menu_reports_the_connector_count(window, monkeypatch):
-    """连接器行的说明要读真实配置：没有服务时说清楚"去设置添加"。"""
+    """连接器行的说明要读真实配置：没有服务时说清楚"点进来添加"。"""
     monkeypatch.setattr(window, "_connector_count", lambda: 3)
     QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
@@ -4764,7 +4764,10 @@ def test_add_menu_reports_the_connector_count(window, monkeypatch):
     QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
     rows = {row.title: row for row in window._add_menu.rows}
-    assert "设置" in rows["连接器"].detail
+    # 2026-11-17 起连接器不再跳「设置 · 工具」：入口自己就是管理卡，
+    # 说明文字不能再把人往设置页引。
+    assert "添加" in rows["连接器"].detail
+    assert "设置" not in rows["连接器"].detail
     window._add_menu.close()
     QApplication.processEvents()
 
@@ -4773,7 +4776,12 @@ def test_oversized_file_reports_why_it_was_not_attached(window, tmp_path):
     """超过 96 KB 的文本挂不上附件：不挂、并且说清楚是体积问题。"""
     big = tmp_path / "large.py"
     big.write_text("# " + "x" * 120_000, encoding="utf-8")
-    window._add_files([str(big.resolve())])
+    outcome = window._add_files([str(big.resolve())])
     QApplication.processEvents()
     assert str(big.resolve()) not in window._attached_files
+    assert outcome["errors"] and not outcome["added"] and not outcome["duplicates"]
     assert "96 KB" in window.status.text()
+    # 体积错误不含「失败/无法」等危险词，过去只写进隐藏的状态标签；
+    # 现在必须走 toast，用户才看得到为什么没挂上。
+    assert window.status_toast.isVisible()
+    assert "96 KB" in window.status_toast._text

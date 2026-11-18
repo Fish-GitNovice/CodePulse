@@ -1385,6 +1385,376 @@ class SkillPanel(GlassPopup):
         super().keyPressEvent(event)
 
 
+# ── 连接器面板 ──────────────────────────────────────────────────
+#
+# 参考稿（WorkBuddy，2026-11-17）与技能面板同一形态：顶部搜索框、一列
+# 「徽标 + 名称 + 行尾动作」的条目、底部一个管理动作。差别在行尾那枚动作是
+# **可以就地翻转的开关**（连接/断开），点行本身则进配置——所以行被切成两个
+# 命中区，见 `ConnectorRow._switch_rect`。
+#
+# 行只有一行文字：外部服务的启动命令往往很长，塞进 460 宽的卡里只能截成
+# 「npx -y @modelcontext…」，读不出是哪个服务。完整命令留在 tooltip 里。
+CONNECTOR_CARD_WIDTH = 460
+CONNECTOR_CARD_MIN_WIDTH = 380
+CONNECTOR_LIST_MAX_HEIGHT = 336
+CONNECTOR_ROW_GAP = 2
+CONNECTOR_ROW_HEIGHT = 38
+CONNECTOR_BADGE_SIZE = 22
+# 行尾开关：iOS 比例（宽 ≈ 1.7 × 高）的胶囊轨 + 白钮，尺寸固定——以前那枚
+# 「已启用 / 启用」文字胶囊的宽度跟着字走，中英混排时行尾参差不齐。
+CONNECTOR_SWITCH_WIDTH = 34
+CONNECTOR_SWITCH_HEIGHT = 20
+# 右缘内缩与左侧徽标对称（徽标也压在 10px 上）。
+CONNECTOR_SWITCH_INSET = 10
+
+# 状态的文字口径：只进 tooltip / 无障碍描述，屏幕上画的是开关本身。
+_CONNECTOR_STATE_TEXT = {True: "已启用", False: "已停用"}
+
+
+class ConnectorRow(QPushButton):
+    """一个连接器：徽标 + 名称 + 行尾开关。
+
+    两个命中区：点行尾的开关只做启用/停用（就地翻转，面板不关）；点行其它
+    位置进配置窗。把两件事压在同一个 `clicked` 上会变成"点哪儿都在切状态"，
+    想改地址的人会先把服务关掉。
+    """
+
+    def __init__(self, entry, parent, *, content_width=0, on_toggle=None, on_edit=None):
+        super().__init__(parent)
+        # 原始条目留着：开关回调要按来源决定写哪一层配置，面板不该替调用方猜。
+        self.entry = entry
+        self.name = entry["name"]
+        self.detail = entry.get("detail", "")
+        self.origin_label = entry.get("origin_label", "")
+        self.status = entry.get("status", "")
+        self.enabled = bool(entry.get("enabled", True))
+        self.tone = entry.get("tone", "muted")
+        self.title_font = popup_font(14, 500)
+        self.setFont(self.title_font)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAccessibleName(self.name)
+        self.setAccessibleDescription(self._tip_text())
+        self.setToolTip(self._tip_text())
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        set_ui_height(self, CONNECTOR_ROW_HEIGHT)
+        self._content_width = content_width
+        self._on_toggle = on_toggle
+        self._on_edit = on_edit
+        # 指针压在开关上时提亮轨道：这行有两个动作，得让人看出"这一小块"才是开关。
+        self._hover_switch = False
+        self.setMouseTracking(True)
+        self.setFixedHeight(ui_px(CONNECTOR_ROW_HEIGHT))
+
+    def _tip_text(self):
+        lines = [self.name]
+        detail = f"{self.origin_label} · {self.detail}" if self.origin_label else self.detail
+        if detail:
+            lines.append(detail)
+        if self.status:
+            lines.append("状态：" + self.status)
+        else:
+            lines.append("当前：" + self.state_text())
+        lines.append("点右侧开关切换启用 · 点行其它位置配置")
+        return "\n".join(lines)
+
+    def state_text(self):
+        return _CONNECTOR_STATE_TEXT[self.enabled]
+
+    def _switch_rect(self) -> QRectF:
+        """行尾开关的矩形；绘制与命中用同一个函数，不会错位。"""
+        width = ui_px(CONNECTOR_SWITCH_WIDTH)
+        height = ui_px(CONNECTOR_SWITCH_HEIGHT)
+        right = self.width() - ui_px(CONNECTOR_SWITCH_INSET)
+        return QRectF(right - width, (self.height() - height) / 2, width, height)
+
+    def _hover_area(self) -> QRectF:
+        """悬停高亮的命中范围：比轨道四周各宽出几像素，贴边也不算走空。"""
+        return self._switch_rect().adjusted(-4, -7, 4, 7)
+
+    def mouseMoveEvent(self, event):
+        hover = self._hover_area().contains(event.position())
+        if hover != self._hover_switch:
+            self._hover_switch = hover
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        if self._hover_switch:
+            self._hover_switch = False
+            self.update()
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            inside_switch = self._switch_rect().contains(event.position())
+            handler = self._on_toggle if inside_switch else self._on_edit
+            if handler is not None:
+                handler(self)
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+            block = theme.inside_stroke_rect(painter, self.rect(), 2.0)
+            if self.underMouse() or self.hasFocus():
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(theme.token_color("hover"))
+                painter.drawRoundedRect(block, ADD_ROW_RADIUS, ADD_ROW_RADIUS)
+            if self.hasFocus() and getattr(self.parentWidget(), "keyboard_focus", False):
+                painter.setPen(QPen(theme.token_color("focus"), 1.0))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRoundedRect(block, ADD_ROW_RADIUS, ADD_ROW_RADIUS)
+
+            badge = ui_px(CONNECTOR_BADGE_SIZE)
+            badge_y = (self.height() - badge) / 2
+            foreground, background = _skill_badge_colors(self.name)
+            painter.setPen(Qt.PenStyle.NoPen)
+            # 停用的条目把徽标压成灰底：列表里一眼分得开"在用"和"挂着"。
+            painter.setBrush(background if self.enabled else theme.token_color("hover"))
+            painter.drawRoundedRect(QRectF(10, badge_y, badge, badge), 6, 6)
+            painter.setFont(popup_font(12, 600))
+            painter.setPen(foreground if self.enabled else theme.token_color("faint"))
+            typography.draw_text_centred(
+                painter, QRectF(10, badge_y, badge, badge), (self.name[:1] or "?").upper(),
+                Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+
+            switch = self._switch_rect()
+            left = 10 + badge + 10
+            title_width = max(1.0, switch.left() - left - 10)
+            painter.setFont(self.title_font)
+            painter.setPen(theme.token_color("ink" if self.enabled else "muted"))
+            typography.draw_text_centred(
+                painter, QRectF(left, 0, title_width, self.height()),
+                elide(self.name, self.title_font, title_width))
+
+            # 开关：iOS 式绿轨白钮，关掉是中性灰轨白钮。几何与配色都在
+            # theme.paint_switch 里，改尺寸/圆角/钮径只动那一处。
+            theme.paint_switch(painter, switch, self.enabled, hover=self._hover_switch)
+
+    def keyPressEvent(self, event):
+        if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter}:
+            if self._on_edit is not None:
+                self._on_edit(self)
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_Space:
+            if self._on_toggle is not None:
+                self._on_toggle(self)
+            event.accept()
+            return
+        parent = self.parentWidget()
+        if parent is not None:
+            parent.keyPressEvent(event)
+            return
+        super().keyPressEvent(event)
+
+
+class ConnectorPanel(GlassPopup):
+    """连接器面板：搜索 + 可滚动列表 + 底部「添加连接器」。
+
+    `entries` 每项：``name`` / ``detail``（启动命令或地址）/ ``status`` /
+    ``enabled`` / ``on_toggle`` / ``on_edit``。开关与编辑都走调用方给的
+    回调：面板只负责画和翻转，不碰配置——写盘失败时它拿不到原因，状态还
+    会停在"已启用"上。调用方按返回值调 `set_enabled` 回填真实状态。
+    """
+
+    corner_radius = 12
+    on_close = None
+    _close_notified = False
+    keyboard_focus = False
+
+    def __init__(self, owner, entries, width=None, *, heading="连接器", add=None,
+                 on_close=None, max_list_height=None, empty_hint=""):
+        super().__init__(owner, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self.on_close = on_close
+        self._close_notified = False
+        self.keyboard_focus = False
+        self._max_list_height = min(ui_px(CONNECTOR_LIST_MAX_HEIGHT),
+                                    int(max_list_height) if max_list_height else 10**6)
+        limit = ui_px(CONNECTOR_CARD_WIDTH)
+        requested = (limit if width is None
+                     else max(ui_px(CONNECTOR_CARD_MIN_WIDTH), min(int(width), limit)))
+        self.setFixedWidth(requested)
+        inset = POPUP_MARGIN + ADD_ROW_INSET
+        self._content_width = requested - 2 * inset - 12
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(inset, POPUP_MARGIN + 6, inset, POPUP_MARGIN + 6)
+        layout.setSpacing(4)
+
+        self._heading_base = heading
+        self.heading = label(heading, "muted")
+        self.heading.setContentsMargins(3, 0, 0, 0)
+        theme.style_widget(self.heading, "color:@muted; font-size:13px;")
+        set_ui_height(self.heading, 20)
+        layout.addWidget(self.heading)
+
+        self.search = QLineEdit(self)
+        self.search.setPlaceholderText("搜索连接器")
+        self.search.setClearButtonEnabled(True)
+        self.search.setFixedHeight(ui_px(32))
+        theme.style_widget(
+            self.search,
+            "QLineEdit { background:@hover; border:none; border-radius:8px;"
+            " padding:0 10px; color:@ink; font-size:13px; }")
+        self.search.textChanged.connect(self.filter_rows)
+        self.search.installEventFilter(self)
+        layout.addWidget(self.search)
+
+        self.scroll = QScrollArea(self)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.viewport().setAutoFillBackground(False)
+        content = QWidget()
+        content.setAutoFillBackground(False)
+        rows_layout = QVBoxLayout(content)
+        rows_layout.setContentsMargins(0, 0, 0, 0)
+        rows_layout.setSpacing(ui_px(CONNECTOR_ROW_GAP))
+        self.rows = []
+        for entry in entries:
+            row = ConnectorRow(entry, self, content_width=self._content_width,
+                               on_toggle=entry.get("on_toggle"), on_edit=entry.get("on_edit"))
+            self.rows.append(row)
+            rows_layout.addWidget(row)
+        if not self.rows and empty_hint:
+            hint = SkillRow("尚未连接任何外部工具", empty_hint, lambda: None, self,
+                            content_width=self._content_width, glyph="+")
+            hint.setEnabled(False)
+            self.rows.append(hint)
+            rows_layout.addWidget(hint)
+        rows_layout.addStretch(1)
+        self.scroll.setWidget(content)
+        layout.addWidget(self.scroll)
+
+        self.actions = []
+        if add is not None:
+            layout.addWidget(AddMenuRule(self))
+            self.actions.append(self._action("添加连接器", "+", add))
+            for row in self.actions:
+                layout.addWidget(row)
+        self._sync_heading()
+        self._sync_list_height()
+
+    def _action(self, title, glyph, callback):
+        return SkillRow(title, "", callback, self, content_width=self._content_width, glyph=glyph)
+
+    def connector_rows(self):
+        return [row for row in self.rows if isinstance(row, ConnectorRow)]
+
+    def filter_rows(self, text):
+        needle = text.strip().casefold()
+        for row in self.connector_rows():
+            haystack = f"{row.name} {row.detail} {row.origin_label} {row.status}".casefold()
+            row.setVisible(not needle or needle in haystack)
+        self._sync_list_height()
+
+    def _sync_list_height(self):
+        visible = [row for row in self.rows if not row.isHidden()]
+        total = sum(row.height() for row in visible)
+        total += round(ui_px(CONNECTOR_ROW_GAP) * max(0, len(visible) - 1))
+        floor = ui_px(ADD_ROW_HEIGHT) if visible else ui_px(28)
+        self.scroll.setFixedHeight(min(self._max_list_height, max(floor, total)))
+        self.layout().activate()
+        self.setFixedHeight(self.layout().sizeHint().height())
+
+    def set_enabled(self, name, enabled, *, status=None):
+        """按写盘结果回填开关：面板不自己假设写成功了。"""
+        for row in self.connector_rows():
+            if row.name != name:
+                continue
+            row.enabled = bool(enabled)
+            if status is not None:
+                row.status = status
+            row.setToolTip(row._tip_text())
+            row.setAccessibleDescription(row._tip_text())
+            row.update()
+        self._sync_heading()
+
+    def enabled_count(self):
+        return sum(1 for row in self.connector_rows() if row.enabled)
+
+    def _sync_heading(self):
+        total = len(self.connector_rows())
+        if not total:
+            self.heading.setText(self._heading_base)
+            return
+        self.heading.setText(f"{self._heading_base} · {self.enabled_count()}/{total} 个已启用")
+
+    def enabled_rows(self):
+        return [row for row in [*self.rows, *self.actions]
+                if not row.isHidden() and row.isEnabled()]
+
+    def choose(self, callback):
+        self.close()
+        callback()
+
+    def notify_closed(self):
+        if self._close_notified:
+            return
+        self._close_notified = True
+        if self.on_close is not None:
+            self.on_close()
+
+    def closeEvent(self, event):
+        self.notify_closed()
+        super().closeEvent(event)
+
+    def hideEvent(self, event):
+        self.notify_closed()
+        super().hideEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.keyboard_focus = False
+        self._sync_list_height()
+        self.search.setFocus(Qt.FocusReason.PopupFocusReason)
+
+    def eventFilter(self, obj, event):
+        if obj is self.search and event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+            if key in {Qt.Key.Key_Down, Qt.Key.Key_Up, Qt.Key.Key_Escape}:
+                self.keyPressEvent(event)
+                return True
+            if key in {Qt.Key.Key_Return, Qt.Key.Key_Enter}:
+                # 回车进搜索结果里的第一条的**配置**（不是开关）：搜索的人是想
+                # 找到某个服务再改它，回车直接把它停掉就太过了。
+                rows = [row for row in self.connector_rows() if not row.isHidden()]
+                if rows and rows[0]._on_edit is not None:
+                    rows[0]._on_edit(rows[0])
+                return True
+        return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key == Qt.Key.Key_Escape:
+            self.close()
+            return
+        rows = self.enabled_rows()
+        if not rows:
+            super().keyPressEvent(event)
+            return
+        if key in {Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Home, Qt.Key.Key_End}:
+            self.keyboard_focus = True
+            current = next((index for index, row in enumerate(rows) if row.hasFocus()), -1)
+            if key == Qt.Key.Key_Home:
+                target = 0
+            elif key == Qt.Key.Key_End:
+                target = len(rows) - 1
+            elif current < 0:
+                target = 0 if key == Qt.Key.Key_Down else len(rows) - 1
+            else:
+                target = (current + (1 if key == Qt.Key.Key_Down else -1)) % len(rows)
+            rows[target].setFocus()
+            if rows[target] in self.rows:
+                self.scroll.ensureWidgetVisible(rows[target])
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 class MenuRow(QPushButton):
     """菜单行：勾选态在右侧自绘对勾。
 
