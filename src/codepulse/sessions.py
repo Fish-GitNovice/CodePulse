@@ -1383,12 +1383,13 @@ def delete_session(cwd: str, session_id: str) -> bool:
 
 
 def time_ago(timestamp: float) -> str:
-    """相对时间文案：刚刚 / N 秒前 / N 分钟前 / N 小时前 / 昨天 / N 天前。"""
+    """相对时间文案：刚刚 / N 分钟前 / N 小时前 / 昨天 / N 天前。
+
+    一分钟以内统一叫「刚刚」——秒级跳动在列表里只是噪音。
+    """
     delta = max(0, int(time.time() - timestamp))
-    if delta < 10:
-        return "刚刚"
     if delta < 60:
-        return f"{delta} 秒前"
+        return "刚刚"
     if delta < 3600:
         return f"{delta // 60} 分钟前"
     if delta < 86400:

@@ -168,6 +168,17 @@ class ConversationDelegate(QStyledItemDelegate):
         widget = getattr(option, "widget", None)
         return bool(widget is not None and widget.property("compactConversation"))
 
+    @staticmethod
+    def stamp_text(updated) -> str:
+        """行尾相对时间：紧凑档贴边显示，去掉单位间的空格（「3分钟前」）。
+
+        文案是**在 paint 里现算**的，所以它只会和最近一次重绘时刻一致；
+        空闲列表由 `SidebarNavigation.refresh_stamps` 定时重绘来推进。
+        """
+        if not updated:
+            return ""
+        return time_ago(updated).replace(" ", "")
+
     def sizeHint(self, option, index):
         return QSize(150, typography.ui_px(self.COMPACT_ROW_HEIGHT if self._compact(option) else self.ROW_HEIGHT))
 
@@ -213,7 +224,7 @@ class ConversationDelegate(QStyledItemDelegate):
         # 右侧相对时间：参考图把"7分钟前"贴在行尾，标题再长也只在它左边省略。
         payload = index.data(TIP_ROLE)
         updated = payload[1] if payload else 0
-        stamp = time_ago(updated).replace(" ", "") if updated else ""
+        stamp = self.stamp_text(updated)
         if show_running:
             # The dot replaces the timestamp; reserve room for its hover menu
             # too, so moving the pointer does not shift or truncate the title.
@@ -328,6 +339,11 @@ class SidebarNavigation:
         self.hover_card.activated.connect(self._activate_hovered_session)
         self.hover_card.entered.connect(self._hover_hide_timer.stop)
         self.hover_card.left.connect(self._hide_session_card)
+        # 行尾的相对时间是在 paint 里算的，空闲列表不会自己重画——不主动 tick，
+        # 「刚刚」会一直挂到下次鼠标划过。20s 重绘一次就够（分钟级粒度）。
+        self._stamp_timer = QTimer(w)
+        self._stamp_timer.setInterval(20_000)
+        self._stamp_timer.timeout.connect(self.refresh_stamps)
         self.bind_listing(w.sessions_box)
         w.sessions_box.setItemDelegate(ConversationDelegate(w.sessions_box))
         w.new_button.clicked.disconnect()
@@ -338,6 +354,7 @@ class SidebarNavigation:
         self.apply()
         self.refresh(w._iter_recent_sessions())
         self.mark_active_session()
+        self._stamp_timer.start()
 
     @staticmethod
     def utility(text, callback, tooltip, height=30):
@@ -433,6 +450,16 @@ class SidebarNavigation:
         """侧栏里所有会话列表：遗留列表、「最近」区、每个展开空间的子列表。"""
         w = self.w
         return [w.sessions_box, getattr(w, "recent_box", None), *self.project_lists.values()]
+
+    def refresh_stamps(self) -> None:
+        """重画行尾的相对时间。
+
+        时间文案由 delegate 在 paint 时算，所以只动视口、不动模型——选择和滚动都
+        不受影响；分钟粒度上 20s 一次足够，代价只有一次可见行的重绘。
+        """
+        for listing in self.session_listings():
+            if listing is not None:
+                listing.viewport().update()
 
     def clear_session_selections(self, keep=None) -> None:
         """只留 `keep` 那一行的底色，其余会话列表的旧选中一并收掉。
@@ -621,10 +648,10 @@ class SidebarNavigation:
 
     def refresh_projects(self):
         w = self.w
-        if w.project != self._active_project:
-            if w.selected_project is not None and w.project not in self.collapsed_projects:
-                self.expanded.add(w.project)
-            self._active_project = w.project
+        # 只记账、不动展开态：切空间（含从「最近」区点别的空间的会话）不该顺手
+        # 展开目标空间。展开只认两个来源——项目行的手势与显式切空间的动作
+        # （`select_project` / `new_chat_in_project` / `new_chat`）。
+        self._active_project = w.project
         grouped = defaultdict(list)
         for session, project in self.entries:
             grouped[project].append(session)

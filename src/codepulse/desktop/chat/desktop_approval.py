@@ -282,7 +282,7 @@ class ApprovalQueue(QObject):
         self.owner._permission_dialogs.discard(card)
         self.current = None
         if not card.cancelled:
-            self.owner._turn_stage = '正在继续处理'
+            self.owner._stage_status('正在继续处理')
         QTimer.singleShot(0, self, self._next)
 
     def relayout(self):

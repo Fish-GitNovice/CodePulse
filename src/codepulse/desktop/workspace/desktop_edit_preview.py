@@ -259,8 +259,7 @@ class EditCode(NumberedCode):
             height += self.blockBoundingRect(block).height()
             block = block.next()
         self.setFixedHeight(min(280, math.ceil(height)))
-        self.gutter.setGeometry(0, 0, self.gutter_width, self.viewport().height())
-        self.gutter.update()
+        self.place_gutter()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

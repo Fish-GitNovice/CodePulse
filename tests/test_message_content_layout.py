@@ -425,6 +425,47 @@ def test_heading_spacing_scales_with_font_and_keeps_code_header(window, qapp, ap
     assert_body_fits(row)
 
 
+@pytest.mark.parametrize("font_size", [14, 22])
+def test_paragraph_gap_and_heading_lift_stay_readable(window, qapp, font_size):
+    """段落要分得开、标题要"起块"，两者都是相对行距的比例。
+
+    评审类回复常是六七个"粗体句首 + 长段"的块：段间距一旦和行间余量同档，
+    整篇就连成一坨，读者找不到落点；标题上方若不超过段间距，标题会被读成
+    上一段的结尾，层级只剩"字号大一点"这一条线索。14px 下的实测量级是
+    行间 9 / 段间 16 / 标题上 24 / 标题下 10。
+    """
+    source = "第一段正文。\n\n第二段正文。\n\n## 章节标题\n\n第三段正文。\n\n第四段正文。"
+    assert window._apply_settings(replace(window.preferences, chat_font_size=font_size),
+                                  changed_fields={"chat_font_size"})
+    row = window._start_message("assistant", source)
+    settle(qapp)
+
+    document = row.body.document()
+    layout = document.documentLayout()
+    blocks = []
+    block = document.firstBlock()
+    while block.isValid():
+        if block.text():
+            blocks.append(block)
+        block = block.next()
+    assert len(blocks) == 5
+    rects = [layout.blockBoundingRect(block) for block in blocks]
+    gaps = [rects[index+1].top() - (rects[index].top() + rects[index].height())
+            for index in range(len(rects)-1)]
+    # gaps: 段→段、段→标题、标题→段、段→段
+    leading = blocks[0].blockFormat().lineHeight() - font_size
+    assert leading > 0
+    assert gaps[0] > leading * 1.3, f"段间距 {gaps[0]} 与行间余量 {leading} 太接近，段落分不开"
+    assert gaps[1] > gaps[0], f"标题上距 {gaps[1]} 没超过段间距 {gaps[0]}，标题会读成上一段的结尾"
+    assert gaps[2] < gaps[0], f"标题下距 {gaps[2]} 不该大于段间距 {gaps[0]}，标题属于下一段"
+    # 三条比例来自 `desktop_typography`，缩回旧值（10/8/6）时上面两条会翻红。
+    assert blocks[0].blockFormat().bottomMargin() == round(font_size * typography.CHAT_PARAGRAPH_GAP_RATIO)
+    heading = blocks[2].blockFormat()
+    assert heading.topMargin() == round(font_size * typography.CHAT_HEADING_LIFT_RATIO)
+    assert heading.bottomMargin() == round(font_size * typography.CHAT_HEADING_DROP_RATIO)
+    assert_body_fits(row)
+
+
 def _chip_texts(row):
     document = row.body.document()
     chips = []

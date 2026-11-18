@@ -235,7 +235,9 @@ def test_time_ago_buckets():
 
     now = time.time()
     assert time_ago(now) == "刚刚"
-    assert time_ago(now - 30) == "30 秒前"
+    assert time_ago(now - 30) == "刚刚"
+    assert time_ago(now - 59) == "刚刚"
+    assert time_ago(now - 60) == "1 分钟前"
     assert time_ago(now - 120) == "2 分钟前"
     assert time_ago(now - 7200) == "2 小时前"
     assert time_ago(now - 90000) == "昨天"

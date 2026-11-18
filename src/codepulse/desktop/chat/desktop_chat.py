@@ -283,6 +283,11 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
     resized = Signal()
     _code_cards = ()
     _inline_codes = ()
+    # 悬停中的那条链接：(begin, finish, 字色, 字体)；None = 指针没压在链接上。
+    # 下划线是画出来的，不进文档格式（见 `_paint_link_underline`）。
+    _hover_link = None
+    _hover_link_rects = ()
+    _hover_link_revision = -1
     # 右键菜单开关：用户消息把它关掉（复制/编辑在页脚常驻），助手正文保留
     # 复制/全选/链接这些纯文本操作。
     suppress_context_menu = False
@@ -292,12 +297,211 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         # Conversation output is read-only. Neither Qt's focus caret nor a
         # second, manually painted caret belongs in the streamed answer.
         self.setCursorWidth(0)
+        # 这一下按下之后出来的选区是人有意拖/双击选的吗（点链接默认不是）。
+        self._selection_is_intentional = False
         self.anchorClicked.connect(lambda url: open_workspace_link(self, url))
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        # 点链接时 Qt 会把「当前锚点」整段选中，再给这一圈画点线框（给键盘链接
+        # 导航用的焦点提示）。正文是只读流：那层选区本来就看不见，框却一直留在
+        # 那里，看着像按钮按下去没弹起来。单击就把光标收到链接右侧；拖选和双击
+        # 取词出来的选区是人要的，原样留着。
+        if event.button() == Qt.MouseButton.LeftButton and not self._selection_is_intentional:
+            self.drop_anchor_focus_ring()
+
+    def mousePressEvent(self, event):
+        # 每一轮按下的默认预期是"这一下只是点链接"，拖动/双击再改成保留选区。
+        self._selection_is_intentional = False
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() & Qt.MouseButton.LeftButton:
+            self._selection_is_intentional = True
+        super().mouseMoveEvent(event)
+        self._sync_hover_link(event.position().toPoint())
+
+    def leaveEvent(self, event):
+        # 指针离开正文：那条线不能留在屏上。
+        self._set_hover_link(None)
+        super().leaveEvent(event)
+
+    @staticmethod
+    def _cursor_at(document, position):
+        cursor = QTextCursor(document)
+        cursor.setPosition(position)
+        return cursor
+
+    def _link_span_at(self, position):
+        """`position` 所在那条链接的范围、字色与字体；不在链接里返回 None。
+
+        一条链接会被强调、行内芯片切成好几段 fragment，但视觉上是一条，下划线
+        要一口气画到底——这里把同一 href 且首尾相接的片段并回一整段。
+        """
+        block = self.document().findBlock(position)
+        if not block.isValid():
+            return None
+        runs = []
+        iterator = block.begin()
+        while not iterator.atEnd():
+            fragment = iterator.fragment()
+            if fragment.isValid() and fragment.length():
+                start = fragment.position()
+                stop = start + fragment.length()
+                fmt = fragment.charFormat()
+                if not fmt.isAnchor():
+                    runs.append(None)
+                elif (runs and runs[-1] is not None and runs[-1][1] == start
+                        and runs[-1][2].anchorHref() == fmt.anchorHref()):
+                    runs[-1] = (runs[-1][0], stop, runs[-1][2])
+                else:
+                    runs.append((start, stop, fmt))
+            iterator += 1
+        for run in runs:
+            if run is not None and run[0] <= position < run[1]:
+                color = run[2].foreground().color()
+                return (run[0], run[1], color, run[2].font())
+        return None
+
+    def _link_line_rects(self, span):
+        """链接逐行的 (左, 右, 基线 y)，都是视口坐标。
+
+        横坐标走 `QTextLine.cursorToX`：它按"行内位置"算，折行处不会像光标矩形
+        那样把边界解释到下一行去。竖坐标从同一行内某个**严格落在行中**的字位取
+        光标矩形——折行边界上的字位会被 Qt 判给上一行。
+        """
+        begin, finish = span[0], span[1]
+        document = self.document()
+        rects = []
+        block = document.findBlock(begin)
+        while block.isValid() and block.position() < finish:
+            text_layout = block.layout()
+            base = block.position()
+            for index in range(text_layout.lineCount()):
+                line = text_layout.lineAt(index)
+                first = max(begin - base, line.textStart())
+                last = min(finish - base, line.textStart() + line.textLength())
+                if last <= first:
+                    continue
+                inside = line.textStart() + min(1, max(0, line.textLength() - 1))
+                anchor = self.cursorRect(self._cursor_at(document, base + inside))
+                origin = line.cursorToX(inside)[0]
+                left = anchor.x() + line.cursorToX(first)[0] - origin
+                right = anchor.x() + line.cursorToX(last)[0] - origin
+                if right <= left:
+                    continue
+                rects.append((left, right, anchor.y() + line.ascent()))
+            block = block.next()
+        return rects
+
+    def _hover_link_area(self):
+        """那条线可能覆盖的区域，用来只重画这一小条。"""
+        area = QRect()
+        for left, right, baseline in self._hover_link_rects:
+            band = QRectF(left - 1, baseline - 2, right - left + 2, 14).toAlignedRect()
+            area = band if area.isNull() else area.united(band)
+        return area
+
+    def _set_hover_link(self, span):
+        if self._hover_link is not None and span is not None:
+            if self._hover_link[:2] == span[:2]:
+                return
+        elif self._hover_link is None and span is None:
+            return
+        dirty = self._hover_link_area()
+        self._hover_link = span
+        self._hover_link_rects = self._link_line_rects(span) if span else ()
+        self._hover_link_revision = self.document().revision()
+        dirty = dirty.united(self._hover_link_area())
+        if not dirty.isNull():
+            self.viewport().update(dirty)
+
+    def _sync_hover_link(self, point):
+        span = None
+        if self.anchorAt(point):
+            position = self.cursorForPosition(point).position()
+            span = self._link_span_at(position)
+            if span is None and position > 0:
+                # 指针压在最末一个字的右半边时，光标落在链接**之后**那一格。
+                span = self._link_span_at(position - 1)
+        self._set_hover_link(span)
+
+    def _paint_link_underline(self):
+        """指针底下那条链接的一道线：常显的下划线会被满屏路径连成横线。"""
+        if self._hover_link is None:
+            return
+        revision = self.document().revision()
+        if revision != self._hover_link_revision:
+            # 流式追加、改字号、重排都会让字符位置与行几何一起失效：按旧起点
+            # 重新认一次这段文字还是不是链接，再重算几何。
+            span = self._link_span_at(self._hover_link[0])
+            self._hover_link = span
+            self._hover_link_rects = self._link_line_rects(span) if span else ()
+            self._hover_link_revision = revision
+        if not self._hover_link_rects:
+            return
+        metrics = QFontMetricsF(self._hover_link[3])
+        ratio = self.viewport().devicePixelRatioF() or 1.0
+        pen = QPen(self._hover_link[2])
+        pen.setCosmetic(True)
+        pen.setWidthF(max(1.0, metrics.lineWidth()))
+        pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+        painter = QPainter(self.viewport())
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        painter.setPen(pen)
+        offset = metrics.underlinePos()
+        for left, right, baseline in self._hover_link_rects:
+            # 落在整设备像素的中间才是一条实线，否则抗锯齿会糊成两行浅灰。
+            y = (round((baseline + offset) * ratio) + 0.5) / ratio
+            painter.drawLine(QPointF(left, y), QPointF(right, y))
+        painter.end()
+
+    def mouseDoubleClickEvent(self, event):
+        self._selection_is_intentional = True
+        super().mouseDoubleClickEvent(event)
+
+    def anchor_stop(self, position):
+        """`position` 落在某个锚点里时返回它右侧边界，否则 None。"""
+        iterator = self.document().findBlock(position).begin()
+        while not iterator.atEnd():
+            fragment = iterator.fragment()
+            if fragment.isValid():
+                start = fragment.position()
+                stop = start + len(fragment.text())
+                if start <= position < stop and fragment.charFormat().isAnchor():
+                    return stop
+            iterator += 1
+        return None
+
+    def drop_anchor_focus_ring(self):
+        """把落在链接上的光标（和那层看不见的选中）收掉，焦点框就不会画出来。"""
+        cursor = self.textCursor()
+        position = cursor.selectionEnd() if cursor.hasSelection() else cursor.position()
+        # 两个锚点紧挨着时右侧边界仍算在下一个锚点里，继续往右挪。
+        for _ in range(4):
+            stop = self.anchor_stop(position)
+            if stop is None:
+                break
+            position = stop
+        if position == cursor.position() and not cursor.hasSelection():
+            return
+        cursor.setPosition(position)
+        self.setTextCursor(cursor)
+        # 那一圈是随"当前锚点"画的：光标挪走之后要主动重画，否则旧像素还留在屏上。
+        self.viewport().update()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         reflow_tables(self.document(), self.viewport().width(), self.font())
+        if self._hover_link is not None:
+            self._hover_link_rects = self._link_line_rects(self._hover_link)
         self.resized.emit()
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        # 行几何是视口坐标：滚过之后旧的那条会钉在原地。
+        if self._hover_link is not None:
+            self._hover_link_rects = self._link_line_rects(self._hover_link)
 
     def createMimeDataFromSelection(self):
         mime = super().createMimeDataFromSelection()
@@ -351,6 +555,8 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
                                         border="code_border")
             painter.end()
         super().paintEvent(event)
+        # 下划线画在文字之上、只在指针压着的那条链接下面。
+        self._paint_link_underline()
 
     def inline_code_rects(self):
         """Diagnostic glyph bounds for wrapped inline code, without painted boxes."""
@@ -1013,6 +1219,8 @@ class ToolRecord(QFrame):
         self.failed = False
         self.quiet_failure = False
         self._recovered_failure = False
+        # 本段被插话切断时置真：结果会跟在下一条消息里，这里不再冒充「正在执行」。
+        self._frozen = False
         self.result = None
         self.execution_status = ''
         self._failure_reason_output = None
@@ -1152,7 +1360,8 @@ class ToolRecord(QFrame):
         symbol = tool_icon(self.name)
         self.dot.set_symbol(symbol, 'danger' if self.failed and not self.quiet_failure else 'activity_ink')
         # 执行中让图标自己呼吸，替代原来"一行蓝点 + 静态图标"的双重状态提示。
-        self.dot.set_pulsing(self.state in {"requested", "start", "waiting"})
+        # 被切断的段落（seal）不再呼吸：它已经交出去了，动画留在原地就是假活。
+        self.dot.set_pulsing(self.state in {"requested", "start", "waiting"} and not self._frozen)
         self.kind.hide()
         reason = self.failure_reason()
         title = tool_activity_title(self.name, self.state, reason)
@@ -1237,6 +1446,17 @@ class ToolRecord(QFrame):
             self._set_content(self._format_arguments(), output)
         self._render_title()
         self.changed.emit()
+
+    def freeze(self):
+        """本段被切断：停掉"正在执行"的动效，但不给这条记录判结局。
+
+        切断可能落在工具真还在跑的那一帧（长命令、等授权），此时它既没有结果
+        也不该有结局——写成 failed 是假失败。只把脉冲停掉，标题保持原样。
+        """
+        if self._frozen:
+            return
+        self._frozen = True
+        self._render_title()
 
     def _set_content(self, arguments, output):
         self._card_dirty = True
@@ -2223,6 +2443,21 @@ class ActivityPanel(QWidget):
                     self.phase_label.show_status(text)
                 self.changed.emit()
 
+    def status(self, text):
+        """一句话阶段：不套 `set_phase` 的省略号和「思考中」归一。
+
+        「正在压缩上下文」「正在停止」本身就是完整说法，`set_phase` 会再补一个
+        省略号，读起来成两截。只有这一段还在跑的时候才写。
+        """
+        if not self.running or self.phase_label.retry is not None:
+            return
+        if self._response_kind == 'text' and not self._waiting_for_response:
+            return
+        if text == self.phase_label.text() and self.phase_label.isVisible():
+            return
+        self.phase_label.start(text)
+        self.changed.emit()
+
     def tool_event(self, event):
         owner = getattr(self, '_stream_owner', None)
         if owner is not None:
@@ -2344,6 +2579,42 @@ class ActivityPanel(QWidget):
             # 对应 WorkBuddy 的 isFinished 翻转：回合结束自动收起缩略图，
             # 只留「已查看 N 张图像」标题行；用户手动展开过则尊重用户。
             self._image_strip.set_streaming(False)
+        self.changed.emit()
+
+    def seal(self, note=''):
+        """本段被后续补充切断：收口这一段，后续内容落到下一条消息里。
+
+        与 `finish()` 的分工是语义：`finish` 是"这一轮结束"——写 outcome、把悬空
+        的工具记录判成失败、亮出通知条；`seal` 只是"这个 panel 不再接收本轮事件"。
+        切段之后同一轮还在跑，用 `finish` 会把还在等结果的行写成「本轮结束，未
+        收到执行结果」，那是假失败。
+
+        不封这一段，`running` 会一直为真：`_apply_footer` 判这条消息"生成中"，
+        页脚的时间/复制入口永不出现，phase 行带着切断前的最后一句（常见是
+        「正在执行工具…」）停在消息末尾，`PhaseBar` 的 33ms 定时器也一直转——
+        2026-11-18 用户截图里那两处状态就是这么来的。
+        """
+        if self._finished:
+            return
+        self.tick()                  # 定格「已处理 X」：必须在 running 翻假之前
+        self._finished = True
+        self._outcome = "已完成"
+        self.running = False
+        self._waiting_for_response = self._streaming_response = False
+        self.tick()
+        self.phase_label.show_status(note)   # 空串即隐藏，shimmer 定时器同时停
+        for record in self._records.values():
+            record.freeze()
+        for thought in self._thought_rows.values():
+            thought.set_completed()
+            thought.show()
+        if self._notices_label is not None:
+            self._notices_label.show()
+        if self._image_strip is not None:
+            self._image_strip.set_streaming(False)
+        self._history_expanded = False
+        self._sync_activities_expansion(False)
+        self._refresh_summary()
         self.changed.emit()
 
     def edited_files(self):
@@ -2604,6 +2875,9 @@ class ChatMessage(CodeCardMixin, QWidget):
         self._md_end = None
         self._markdown_stream = None
         self._plain_labels = None
+        # 项目内相对路径的落点：token -> (href, 问过磁盘的时刻)。见
+        # `CodeCardMixin._relative_link`。
+        self._link_cache = {}
         # 代码块范围扫描的续扫点与结果，按文档（正文 / 每帧的 scratch 文档）分槽。
         self._code_ranges_scan = {}
         self._code_ranges_cache = {}
@@ -3080,6 +3354,10 @@ class ChatMessage(CodeCardMixin, QWidget):
         self._apply_footer()
 
     def _apply_footer(self):
+        # 过程区还在跑，这一行就还在产出——两个标志必须同步：`seal()` / `finish()`
+        # 都是先落 `running=False` 再走 `set_generating(False)`，所以"被切走的一段"
+        # 不会单独卡在 running 上。别把这里改成只认 `_generating`：那会让直接操作
+        # 过程区的路径（授权后继续、重试回放）看不见阶段行。
         generating = self.role == "assistant" and (
             self._generating or (self.activity is not None and self.activity.running))
         self.time_label.setText(self.clock)
@@ -3119,6 +3397,16 @@ class ChatMessage(CodeCardMixin, QWidget):
                 # 最终内容再算一次，否则代码块收尾的那几帧会让卡片超出浏览器。
                 self._overlay_key = None
                 self._refresh_code_overlays()
+
+    def seal_activity(self, note=''):
+        """这一行被切到后续消息里：封段 + 退出生成态，一步到位。
+
+        两个动作必须成对：只关 `_generating` 会留下过程区继续 `running`（页脚收
+        不回来、phase 行继续转）；只封段不关 `_generating` 则这一行仍算在打字。
+        """
+        if self.activity is not None:
+            self.activity.seal(note)
+        self.set_generating(False)
 
     def set_timestamp(self, created_at):
         self.clock = message_clock(created_at, historical=True)
@@ -3784,6 +4072,9 @@ class ChatTranscript(QScrollArea):
         self.follow_bottom = True
         self._restore_depth = 0
         self._laid_out_width = None
+        # 分隔条拖动期间的过渡态：只排可见行，松手再全量收口（见 begin_live_resize）。
+        self._live_resize = False
+        self._live_stale = False
         self._reading_position = None
         self._reading_inset = None
         self._scroll_timer = QTimer(self)
@@ -4078,7 +4369,7 @@ class ChatTranscript(QScrollArea):
         if self.follow_bottom:
             self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
 
-    def _relayout_rows(self, *, force=False, changed=None, adopt_width=False):
+    def _relayout_rows(self, *, force=False, changed=None, adopt_width=False, transient=False):
         """Commit wrapped row heights and the scroll range before painting.
 
         A QTextBrowser can update its document height immediately while its
@@ -4090,9 +4381,18 @@ class ChatTranscript(QScrollArea):
         row-local change (one streaming token, one inserted history page) does
         not rewrap anything, so it is measured once — running both passes
         unconditionally doubled the cost of every streamed frame.
+
+        `transient` is the divider-drag frame: the width is an in-between value
+        that will change again within 16ms, so only the rows inside the viewport
+        are rewrapped (one pass). Offscreen rows keep their old heights and the
+        width is **not** recorded as laid out — `end_live_resize` runs the full
+        two-pass settle when the pointer is released.
         """
         available_width = max(150, self.viewport().width())
-        passes = 2 if (force or available_width != self._laid_out_width) else 1
+        if transient and not force:
+            passes = 1
+        else:
+            passes = 2 if (force or available_width != self._laid_out_width) else 1
         for _ in range(passes):
             available = max(150, self.viewport().width())
             reflow_all = force or available != self._laid_out_width
@@ -4104,7 +4404,12 @@ class ChatTranscript(QScrollArea):
             # column twice per token makes cost grow with the whole transcript.
             # A real width change still reflows every row, including offscreen
             # ones, so scroll ranges and reading anchors remain exact.
-            targets = self.messages if reflow_all or changed is None else changed
+            if transient and not force:
+                reflow_all = False
+                self._live_stale = True
+                targets = list(self._visible_messages())
+            else:
+                targets = self.messages if reflow_all or changed is None else changed
             for message in targets:
                 # Older rows arrive from an offscreen page with its own viewport
                 # width. Reflow them even when this viewport has not resized.
@@ -4128,7 +4433,10 @@ class ChatTranscript(QScrollArea):
                 message.updateGeometry()
             # Perf probe: how much of the transcript this call re-measured.
             self._last_reflow = (len(targets), reflow_all)
-            self._laid_out_width = available
+            if not transient:
+                # 过渡宽度不当真：记下来会让松手那次以为"宽度已经排好了"，
+                # 于是跳过全量重排，离屏行永远停在旧宽度。
+                self._laid_out_width = available
             force = False
             self.rows.invalidate()
             self.rows.activate()
@@ -4203,7 +4511,8 @@ class ChatTranscript(QScrollArea):
             yield
         finally:
             try:
-                self._relayout_rows(force=explicit_anchor, changed=changed)
+                self._relayout_rows(force=explicit_anchor, changed=changed,
+                                    transient=self._live_resize and not explicit_anchor)
                 if following:
                     self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
                 else:
@@ -4277,7 +4586,24 @@ class ChatTranscript(QScrollArea):
                             self.setUpdatesEnabled(True)
                     self.navigationChanged.emit()
 
-    def start_message(self, role, text="", heading=None, **metadata):
+    def start_message(self, role, text="", heading=None, supersede=True, **metadata):
+        # 所有"一条 assistant 消息接替上一条"的路径都在这里汇合：插话切段、失败
+        # 重发、重放、Codex 新回合。上一条如果还有 running 的过程区，必须就地封段，
+        # 否则它的 phase 行永远停在切断前那一句（常见是「正在执行工具…」），页脚的
+        # 时间/复制入口再也不出现，33ms 动画定时器空转——2026-11-18 截图里那两处
+        # 状态就是"旧段没封 + 新段正常"叠出来的。放在这里而不是各调用方，是因为
+        # 漏掉任何一处都会复现同一个病；`seal_activity()` 自带 `_finished` 幂等。
+        #
+        # `supersede=False` 是给"回合内外挂一条说明"用的（`AssistantMessage` 事件
+        # 插一行通知后把 `current` 还回去）：那条行不接管本轮的输出，封掉旧段反而
+        # 会把还在跑的回合腰斩。历史恢复行与 literal 行同理，不从这条路走。
+        previous = self.current
+        if (supersede and role == 'assistant'
+                and not metadata.get('historical') and not metadata.get('literal')
+                and previous is not None
+                and previous.role == 'assistant'
+                and previous.activity is not None and previous.activity.running):
+            previous.seal_activity()
         message = ChatMessage(role, heading, self.content,
                               appearance=self.appearance, **metadata)
         message.artifact_transcript = self
@@ -4588,7 +4914,10 @@ class ChatTranscript(QScrollArea):
         self._restore_depth += 1
         try:
             super().resizeEvent(event)
-            self._relayout_rows(changed=())
+            # 拖动分隔条期间宽度是过渡态：只排视口里看得见的行，离屏行留给
+            # `end_live_resize` 那一次全量收口。
+            transient = self._live_resize and self.viewport().width() > 1
+            self._relayout_rows(changed=(), transient=transient)
             if following:
                 self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
             else:
@@ -4597,6 +4926,44 @@ class ChatTranscript(QScrollArea):
         finally:
             self._restore_depth -= 1
         self._sync_visible_appearance()
+        self._update_edge_fade()
+
+    def begin_live_resize(self) -> None:
+        """分隔条拖动开始：宽度逐帧真变，但只排视口里看得见的行。
+
+        一次真实的宽度变化要给整份已加载历史换行（40 条富文本消息实测 20~30ms），
+        拖动中每帧都做，面板就会落后指针一整帧以上——用户要的是"拖的时候界面
+        就在动"，所以过渡宽度只保证**看得见的部分**是对的：视口外的行留着旧
+        高度，等 `end_live_resize` 一次算准。
+        """
+        self._live_resize = True
+
+    def end_live_resize(self) -> None:
+        """分隔条拖动结束：全量重排一次，把过渡态留下的旧几何收干净。"""
+        if not self._live_resize:
+            return
+        self._live_resize = False
+        if not self._live_stale:
+            return
+        self._live_stale = False
+        if self.viewport().width() <= 1:
+            # 面板被收起、面页还没露出来：没有可用宽度可排，等下一次真正拿到
+            # 宽度的 resizeEvent 自己全量收口。
+            self._laid_out_width = None
+            return
+        following = self.follow_bottom
+        anchor = None if following else self._reading_anchor()
+        self._scroll_timer.stop()
+        self._restore_depth += 1
+        try:
+            self._relayout_rows(force=True)
+            if following:
+                self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
+            else:
+                self._restore_reading_anchor(anchor)
+            self.follow_bottom = following
+        finally:
+            self._restore_depth -= 1
         self._update_edge_fade()
 
 

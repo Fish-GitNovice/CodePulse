@@ -30,7 +30,20 @@ TEXT_STRATEGY = (QFont.StyleStrategy.PreferOutline | QFont.StyleStrategy.PreferA
 
 CHAT_LETTER_SPACING = 100.
 CHAT_LINE_HEIGHT_RATIO = 1.65
-CHAT_PARAGRAPH_GAP = 10
+# 阅读节奏靠这三个比例撑起来，都以正文字号为基准（14px 下：段间 13、
+# 标题上方 21、标题下方 7）。段间距必须明显大于行间余量（约 9px），否则
+# 段落之间与换行看不出区别；标题上方必须明显大于段间距，否则标题会被读成
+# 上一段的结尾——层级只剩"字大一号"这一条线索。
+CHAT_PARAGRAPH_GAP_RATIO = .95
+CHAT_HEADING_LIFT_RATIO = 1.5
+CHAT_HEADING_DROP_RATIO = .5
+# 行内代码芯片（`permissions.yaml`、`D:\REA`）相对正文的缩放。
+#
+# 等宽字体的 x-height 与等宽字面都比正文那套中文字面大一圈，同号排下去读成
+# "比正文大一号"（2026-11-17 用户截图：正文里的路径明显顶出来），而且它的
+# 上伸/下伸还会把同一行的行高顶开半像素。浏览器给 `code` 的 0.85~0.9 就是这个
+# 原因，这里取 0.9，使其字面高度与 14px 正文齐平。
+INLINE_CODE_SCALE = .9
 # 侧栏会话行的标题字号。会话悬浮卡（`HoverCard`）的标题也是**同一段文字**，
 # 两处必须同一个字号——差 1px 加一个字重，鼠标一移到行上就能看出两个系统。
 # 行高的计算（COMPACT_ROW_HEIGHT）也是按这个字号定的，改它要一起量。

@@ -169,7 +169,8 @@ class MarkdownStream:
         self.parses += 1
         position = cursor.position()
         fragment, layout, marker = self.row._markdown_fragment(
-            self.row._with_hard_breaks(source), highlight=highlight, with_formats=True)
+            self.row._with_hard_breaks(source), highlight=highlight, with_formats=True,
+            at_start=position == 0)
         cursor.insertFragment(fragment)
         block = self.row.body.document().findBlock(position)
         if not block.text() and block.next().isValid() and block.next().textList() is not None:
@@ -312,7 +313,10 @@ class ReasoningMarkdown:
         style.setForeground(self.ink)
         return style
 
-    def _markdown_fragment(self, source, *, highlight=True, with_formats=False):
+    def _markdown_fragment(self, source, *, highlight=True, with_formats=False, at_start=True):
+        # 思考区每段都从块首排起（下面统一把 TopMargin 压成 0），`at_start`
+        # 在这里只为与 `ChatMessage._markdown_fragment` 保持同一签名：`MarkdownStream._rich`
+        # 对两种宿主都传这个关键字，漏收就是整帧渲染抛 TypeError、正文再也画不出来。
         document = QTextDocument()
         document.setDefaultFont(self.font)
         document.setMarkdown(source, QTextDocument.MarkdownFeature.MarkdownDialectGitHub

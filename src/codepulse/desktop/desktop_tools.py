@@ -154,6 +154,11 @@ def _first_failure_line(text: str, limit: int = 60) -> str:
 def failure_reason(output: str) -> str:
     """A short failure cause for collapsed rows; leave full diagnostics intact.
 
+    A command that exited with a non-zero code has already reported its own
+    outcome, so the collapsed title must not restate it as a reason: exit code,
+    stdout and stderr belong to the expanded details. Only causes the reader can
+    act on (timeout, hook rejection, internal error, tool message) reach the title.
+
     Accept plain tool errors, command payloads and serialized Result wrappers.
     Bound nested decoding so malformed external results cannot recurse forever.
     """
@@ -180,10 +185,10 @@ def failure_reason(output: str) -> str:
             duration = f'（{seconds:g} 秒）' if type(seconds) in (int, float) and seconds > 0 else ''
             return f'命令执行超时{duration}'
         exit_code = value.get('exit_code')
-        first = _first_failure_line(value.get('stderr'))
         if exit_code not in (None, 0, '0'):
-            reason = f'退出码 {exit_code}' + (f'：{first}' if first else '')
-            return _first_failure_line(reason)
+            # 命令已经用退出码自报了失败；标题不复述，原始输出留在展开详情里。
+            return ''
+        first = _first_failure_line(value.get('stderr'))
         if first:
             return first
         nested = next((value[key] for key in ('content', 'message', 'error', 'detail')

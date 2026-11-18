@@ -558,7 +558,10 @@ class DesktopConversationView:
             elif isinstance(item, events.AssistantMessage):
                 w.conversation.add_assistant(item.text)
                 active = w.transcript.current if w.busy else None
-                row = w.transcript.start_message("assistant", created_at=w.conversation.history[-1].created_at)
+                # 外挂说明行：它不接管本轮输出（下面会把 current 还回去），所以
+                # 不能走"接替上一段"的收口逻辑，否则会把还在跑的回合腰斩。
+                row = w.transcript.start_message("assistant", supersede=False,
+                                                 created_at=w.conversation.history[-1].created_at)
                 row.append(item.text)
                 row.set_generating(False)
                 row.stream.finish()
@@ -579,39 +582,53 @@ class DesktopConversationView:
             elif isinstance(item, events.CommandIntent) and item.action is events.Action.COMPACT:
                 w._start_compact()
             elif isinstance(item, events.Stage):
-                w._turn_stage = item.text
+                w._stage_status(item.text)
             elif isinstance(item, events.ModelEvent):
                 event = item.event
                 if getattr(event, 'user_message', ''):
-                    previous = w.transcript.current
-                    if previous is not None:
-                        previous.stream.finish()
-                        previous.set_generating(False)
-                    # 注入确认：这条补充提交时就已经作为普通用户消息排在对话末尾，
-                    # 这里只把它从「未读」交回历史（同一行，不另起一行）。
-                    history = w.conversation.history
-                    _index = event.user_history_index
-                    _staged, _row = w._take_pending_steering(getattr(event, 'steering_id', ''))
-                    if _row is None:
-                        _row = w._start_message('user', event.user_message,
-                                                history_index=event.user_history_index)
-                        if 0 <= _index < len(history):
-                            _row.set_images(history[_index].images)
-                    else:
-                        _row.history_index = _index
-                        w.transcript.current = _row
-                    # 还有没读到的补充时，本段回复要插在它上面，保持提交顺序。
-                    _anchor = None
-                    for _pending in w._pending_prompt_queue:
-                        _candidate = getattr(_pending, 'row', None)
-                        if _pending.kind == 'pending' and _candidate in w.transcript.messages:
-                            _anchor = _candidate
-                            break
-                    if _anchor is None:
-                        w._start_message('assistant')
-                    else:
-                        w.transcript.start_message_before(_anchor, 'assistant')
-                    w.transcript.start_activity(w._turn_started)
+                    # 同一条补充只切一次段。事件被重放（重连、队列回放）时再切一次，
+                    # 会把刚起的那一段也封掉，对话里就多出一条空消息。
+                    _steering = getattr(event, 'steering_id', '')
+                    if not (_steering and _steering in w._steering_segments):
+                        if _steering:
+                            w._steering_segments.add(_steering)
+                        previous = w.transcript.current
+                        if previous is not None:
+                            previous.stream.finish()
+                            # 切段：上一段落到此为止。只 `set_generating(False)` 会把过程区
+                            # 留在 running —— 页脚的时间/复制入口收不回来，phase 行永远停在
+                            # 切断前那一句（「正在执行工具…」），且 33ms 动画一直转。
+                            previous.seal_activity()
+                        # 注入确认：这条补充提交时就已经作为普通用户消息排在对话末尾，
+                        # 这里只把它从「未读」交回历史（同一行，不另起一行）。
+                        history = w.conversation.history
+                        _index = event.user_history_index
+                        _staged, _row = w._take_pending_steering(_steering)
+                        if _row is None and _index >= 0:
+                            # 历史里那一行已经画过就复用，别插第二张一样的用户气泡。
+                            _row = next((row for row in w.transcript.messages
+                                         if row.role == 'user'
+                                         and getattr(row, 'history_index', None) == _index), None)
+                        if _row is None:
+                            _row = w._start_message('user', event.user_message,
+                                                    history_index=event.user_history_index)
+                            if 0 <= _index < len(history):
+                                _row.set_images(history[_index].images)
+                        else:
+                            _row.history_index = _index
+                            w.transcript.current = _row
+                        # 还有没读到的补充时，本段回复要插在它上面，保持提交顺序。
+                        _anchor = None
+                        for _pending in w._pending_prompt_queue:
+                            _candidate = getattr(_pending, 'row', None)
+                            if _pending.kind == 'pending' and _candidate in w.transcript.messages:
+                                _anchor = _candidate
+                                break
+                        if _anchor is None:
+                            w._start_message('assistant')
+                        else:
+                            w.transcript.start_message_before(_anchor, 'assistant')
+                        w.transcript.start_activity(w._turn_started)
                 if getattr(event, 'outcome', ''):
                     w._turn_outcome = event.outcome
                 if getattr(event, 'plan', None) is not None and w.transcript.current is not None:
@@ -629,7 +646,7 @@ class DesktopConversationView:
                 if getattr(event, "compact", None) is not None:
                     w._show_compact(event.compact)
                 if getattr(event, "iteration", 0):
-                    w._turn_stage = "等待模型响应"
+                    w._stage("等待模型响应")
                     activity = w.transcript.activity()
                     if activity is not None:
                         activity.begin_waiting(event.iteration)
@@ -641,30 +658,30 @@ class DesktopConversationView:
                     if activity is not None:
                         activity.reset_reasoning()
                         activity.begin_waiting()
-                        w._turn_stage = "正在重新连接模型"
+                        w._stage("正在重新连接模型")
                 if getattr(event, "thinking", "") and w.show_thinking:
                     w.transcript.reasoning(event.thinking)
-                    w._turn_stage = "正在思考"
+                    w._stage("正在思考")
                 if event.text:
                     w._append(event.text)
-                    w._turn_stage = "正在回复"
+                    w._stage("正在回复")
                 if getattr(event, 'text_done', False):
                     activity = w.transcript.activity()
                     if activity is not None:
                         activity.response_text_done()
-                    w._turn_stage = '等待模型结束确认'
+                    w._stage('等待模型结束确认')
                 if event.tool:
                     w.transcript.tool_event(event.tool)
                     w.file_workspace.present_tool_output(event.tool)
-                    w._turn_stage = "正在准备工具调用" if event.tool.phase == ToolPhase.REQUESTED else "正在执行工具" if event.tool.phase == ToolPhase.START else "正在处理工具结果"
+                    w._stage("正在准备工具调用" if event.tool.phase == ToolPhase.REQUESTED else "正在执行工具" if event.tool.phase == ToolPhase.START else "正在处理工具结果")
                     if event.tool.approval_status:
-                        w._turn_stage = {'awaiting_approval': '等待你的授权', 'approved': '正在执行工具', 'denied': '授权已拒绝'}[event.tool.approval_status]
+                        w._stage({'awaiting_approval': '等待你的授权', 'approved': '正在执行工具', 'denied': '授权已拒绝'}[event.tool.approval_status])
                 if event.notice and getattr(event, 'retry', None) is None:
                     if getattr(event, 'notice_kind', '') == 'steering':
                         # 插话被策略拦截：核销对应的乐观引导行。
                         w._pop_pending_guidance('pending', getattr(event, 'steering_id', ''))
                     w._append("\n"+event.notice+"\n", "meta")
-                    w._turn_stage = event.notice
+                    w._stage_status(event.notice)
                 if getattr(event, 'retry', None) is not None:
                     activity = w.transcript.activity()
                     if activity is not None:
@@ -681,12 +698,12 @@ class DesktopConversationView:
                     # Agent 完成与连接/会话清理分开。保留 busy 防止新轮抢用资源，
                     # 但不要把后台清理时间算成模型还在打字。
                     self._finish_reply()
-                    w._turn_stage = '正在收尾'
+                    w._stage('正在收尾')
                     w._set_status('回复已结束，正在收尾')
             elif isinstance(item, events.PermissionNeeded):
                 # 与工具事件带 approval_status='awaiting_approval' 时同一句话：
                 # 授权等待只有一个状态，不该因为消息从哪个入口进来而换说法。
-                w._turn_stage = "等待你的授权"
+                w._stage("等待你的授权")
                 if w.transcript.current is not None:
                     w.transcript.current.stream.flush()
                 activity = w.transcript.activity()
@@ -707,18 +724,24 @@ class DesktopConversationView:
                     stream.finish('error' if isinstance(item, events.Failure) else 'cancel',
                         {'code': 'request_error', 'message': item.text} if isinstance(item, events.Failure) else None)
             elif isinstance(item, events.Finished):
-                self._finish_reply()
-                if runs is not None:
-                    run = runs.current()
-                    staged = run.gate.get('staged_message') if run is not None and run.gate else None
-                    if staged is not None and staged not in w._pending_prompt_queue:
-                        staged.kind = 'held'
-                        w._pending_prompt_queue.appendleft(staged)
-                        w._pending_prompt = None
-                        w._sync_pending_messages()
-                    runs.finished()
-                w.busy = False
-                w.transcript.set_busy(False)
+                try:
+                    self._finish_reply()
+                finally:
+                    # 收尾渲染是"画"，运行态是"记账"：画失败也要把账结清。
+                    # 否则 `run.running` 与 `busy` 会一直停在"跑步中"——侧栏那条
+                    # 会话行尾的脉冲点永远转下去，用户也没法再发下一条。异常本身
+                    # 照旧抛出去（不吞），只是把记账放进 finally。
+                    if runs is not None:
+                        run = runs.current()
+                        staged = run.gate.get('staged_message') if run is not None and run.gate else None
+                        if staged is not None and staged not in w._pending_prompt_queue:
+                            staged.kind = 'held'
+                            w._pending_prompt_queue.appendleft(staged)
+                            w._pending_prompt = None
+                            w._sync_pending_messages()
+                        runs.finished()
+                    w.busy = False
+                    w.transcript.set_busy(False)
                 w.provider_menu.setEnabled(True)
                 w.permission_menu.setEnabled(not w.plan_mode)
                 # 运行中换过的模型现在才落地：本轮跑完，把 skill 执行器、上下文
@@ -751,10 +774,6 @@ class DesktopConversationView:
                     w._flush_team_messages()
                 # Dispatch complete staged messages, including clarification supplements.
                 w._flush_queued_prompts()
-            if w.busy and not w._last_error:
-                activity = w.transcript.activity()
-                if activity is not None:
-                    activity.set_phase(w._turn_stage)
 
     def _finish_reply(self):
         w = self.window
@@ -826,6 +845,7 @@ class DesktopConversationView:
         w._reset_session_resources()
         w._setup_skills()
         w._turn_stage = w._last_error = ""
+        w._steering_segments.clear()
         w._turn_outcome = ''
         w._stopped = w._input_locked = False
         # 新会话不继承上一场对话的排队与乐观引导行。
@@ -1203,6 +1223,55 @@ class DesktopConversationView:
         if registry is not None:
             registry.forget_session(project, session_id)
 
+    def delete_project_sessions(self, project):
+        """移除项目时把它名下的聊天记录一并删掉。
+
+        2026-11-16 口径：用户把「移除项目」读成「删掉这个项目」——旧实现只摘
+        侧栏行、档案全留，于是他重新添加同一个文件夹时，那些十几天的旧会话又
+        原样躺在侧栏里。现在移除＝删档：
+
+        * 顺序照 `delete_session_files`：先放句柄（当前项目由调用方先切走，
+          这里再兜一次 `session_controller.close()`），再删目录，最后清索引；
+        * 被 park 的运行轮仍攥着 ``conversation.jsonl`` 的 "ab" 句柄，Windows
+          删不掉；已结束的轮由 `session_runs.release` 丢弃，还在跑的轮不动，
+          计入失败数而不是抛错——移除不能因为一条任务没停就整个失败；
+        * 删完必须清「最近访问 / 上次停留 / 置顶」这些函数外索引，否则重新添加
+          同一个文件夹时，侧栏会按旧索引把已经不存在的会话排在最前。
+
+        返回 ``(删除条数, 失败条数)``。
+        """
+        w = self.window
+        project = project if isinstance(project, Path) else Path(project)
+        try:
+            ids = [meta.session_id for meta in list_sessions(str(project))]
+        except (OSError, ValueError):
+            ids = []
+        # 刚提交过、还没落盘的那一场不在磁盘清单里，也要一起清掉身份。
+        if w.project == project and w.session_id and w.session_id not in ids:
+            ids.append(w.session_id)
+        if w.project == project:
+            w.session_controller.close()
+        deleted = failed = 0
+        for session_id in ids:
+            if not w.session_runs.release(project, session_id):
+                failed += 1
+                continue
+            try:
+                if delete_session(str(project), session_id):
+                    deleted += 1
+            except (OSError, ValueError):
+                failed += 1
+                continue
+            # 会话没了，它名下的后台命令也失去查看入口：顺手终止，别留孤儿进程。
+            from codepulse.background import background_hub, scope_key
+            background_hub().kill_scope(scope_key(project, session_id))
+            self.session_states.pop(session_key(project, session_id), None)
+            cached = self.session_cache.take(project, session_id)
+            if cached is not None:
+                self.session_cache.dispose(cached)
+            self._forget_session_indices(project, session_id)
+        return deleted, failed
+
     def _open_selected_session(self, item):
         w = self.window
         w._show_chat()
@@ -1497,7 +1566,7 @@ class DesktopConversationView:
         # （用户报的"每次切换对话整个界面闪一下"就是这么来的）。
         switched = project != w.project
         if switched:
-            w._set_project(project, opened=True, silent=True)
+            w._set_project(project, opened=True, silent=True, reveal_in_sidebar=False)
             if w.busy or w.project != project:
                 w._set_status(f"无法打开会话：项目 {project} 切换失败")
                 return False
@@ -1531,10 +1600,11 @@ class DesktopConversationView:
             w._set_chat_title(title)
             w.input.setFocus()
             w.project_registry.visit_session(project, session_id)
-            navigation = getattr(w, "sidebar_navigation", None)
-            if (navigation is not None and w.selected_project is not None
-                    and project not in navigation.collapsed_projects):
-                navigation.expanded.add(project)
+            # 这里**不**碰 `navigation.expanded`：打开一条会话不是"展开这个空间"
+            # 的手势。从「最近」区点了一条别的空间的会话时，替用户把上面的项目
+            # 展开会把下面整段内容推走（用户反馈："点下面一条，上面的项目就自动
+            # 打开了"）。空间的展开/收起只由项目行（`_toggle_project`）与显式切
+            # 空间的动作（`select_project` / `new_chat_in_project`）决定。
             w._refresh_sessions()
             w._layout_stage()
             if state is not None:
@@ -1733,20 +1803,9 @@ class DesktopConversationView:
             'iterator': self._iter_build_conversation(start, transcript=page,
                          conversation=w.conversation, end_index=end),
         }
-        # 一张页通常是两三百毫秒的事，弹提示反而吵；只给"真的慢"的那几次
-        # 一个进度态，让"往上翻没反应"有个解释。提示挂在浮动条上，不进布局，
-        # 也就不会改动行序与阅读锚点。
-        QTimer.singleShot(300, self._show_earlier_progress)
+        # 翻页不弹任何提示：往上翻本身就是"还要更早"，进度态只会挡住正文。
+        # 分片构建仍然照旧（每片 6 ms），读者看到的是行陆续出现。
         self._earlier_timer.start(0)
-
-    def _show_earlier_progress(self):
-        # 视图已关闭时定时器仍可能到点：`self.window` 的 C++ 对象已被销毁，
-        # 取属性会抛 RuntimeError。这里只是提示，直接放弃。
-        if self._earlier_restore is None or getattr(self, '_closed', False):
-            return
-        toast = getattr(self.window, "status_toast", None)
-        if toast is not None:
-            toast.show_message("正在加载更早的消息…", timeout=1600)
 
     def _cancel_earlier_restore(self):
         self._earlier_timer.stop()

@@ -93,6 +93,31 @@ def test_code_selection_is_added_to_current_draft_with_real_path_and_lines(windo
     assert workspace.text.textCursor().selectedText() == 'third'
 
 
+def test_whole_file_attach_reports_success_and_duplicates(window):
+    """不选选区点 + 也要有回执：第一次说已加入，第二次说已在对话中。"""
+    path = window.project / 'mcp.json'
+    path.write_text('{\n  "mcpServers": {}\n}\n', encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.open_file(path)
+    wait_until(lambda: workspace._preview_kind == 'text' and workspace.attach_button.isEnabled())
+    # 普通源码的另存为价值低，只留在 ⋯ 菜单；一级栏只留 + 和 ⋯。
+    assert workspace.save_button.isHidden()
+    menu = workspace.build_file_menu()
+    assert '另存为…' in {row.text() for row in menu.rows}
+    menu.deleteLater()
+
+    QTest.mouseClick(workspace.attach_button, Qt.MouseButton.LeftButton)
+    assert list(window._attached_files) == [str(path.resolve())]
+    assert window.status.text() == '已加入当前对话，输入需求后发送'
+    assert window.status_toast.isVisible()
+    assert window.status_toast._text == '已加入当前对话，输入需求后发送'
+
+    QTest.mouseClick(workspace.attach_button, Qt.MouseButton.LeftButton)
+    assert list(window._attached_files) == [str(path.resolve())]
+    assert window.status.text() == '该文件已在当前对话中'
+    assert window.status_toast._text == '该文件已在当前对话中'
+
+
 def test_change_view_attaches_session_diff_without_sending(window):
     """变更页看的是本会话改了什么；Git 的提交进度在独立窗口里。"""
     path = window.project / 'main.py'

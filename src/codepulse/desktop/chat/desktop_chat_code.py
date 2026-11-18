@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 import re
+import time
+from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QUrl
 from PySide6.QtGui import (
@@ -72,8 +74,13 @@ def _isolated_emphasis(text, paragraph):
     return bool(text != paragraph.strip() and re.fullmatch(r'[\u3400-\u9fff]', text))
 
 
-# 正文里能点的东西：网址与本地绝对路径。模型交付时常把产物路径直接写成纯文本
+# 正文里能点的东西：网址与**文件**路径。模型交付时常把产物路径直接写成纯文本
 # （有时还包在一对反引号里），在聊天里就只是一串灰字——既不像链接，也点不动。
+#
+# 路径还要再分一档：点开**有详情可看**的才给锚点。末尾一段像文件名（有后缀）
+# 的是文档/产物，点进去是预览；目录（`D:\REA`、`D:\nodejs`、
+# `C:\Program Files\nodejs`）在正文里只是位置说明，点开只会在浏览器里铺一页
+# 目录索引——那就保持普通文字，没有手型、没有悬停、没有跳转。
 LINK_URL_RE = re.compile(r'(?:https?|file)://[^\s<>"\'`]+')
 LINK_PATH_RE = re.compile(r'(?<![\w])[A-Za-z]:[\\/](?:[^\s\\/:*?"<>|]+[\\/])*[^\s\\/:*?"<>|]+')
 # 行内代码整段就是一条路径时允许空格（`C:\Program Files\x.txt`）：正文靠空格
@@ -81,19 +88,83 @@ LINK_PATH_RE = re.compile(r'(?<![\w])[A-Za-z]:[\\/](?:[^\s\\/:*?"<>|]+[\\/])*[^\
 LINK_CHIP_PATH_RE = re.compile(r'[A-Za-z]:[\\/][^<>|*?"`\r\n]+')
 # 紧跟在地址后面的标点属于句子，不属于链接。
 LINK_TRAILERS = '.,;:!?)]}>\'"。，、；：！？）】」』'
+# 后缀超过这个长度就不像扩展名了（`v1.2024-11-17-release` 那种目录名）。
+PATH_SUFFIX_LIMIT = 12
+# 项目内的相对路径（`README.md`、`output/report.md`、`报告.md`）：没有盘符也没有
+# scheme，形状上只能猜"像不像文件"。够不够格当入口由磁盘回答——见
+# `relative_file_href`，落不到项目里的 token 保持普通文字。
+#
+# 字符表刻意收窄到 `\w` 与连字符（`\w` 已经含中日韩汉字）：正文是连着写的，
+# 放开到"非空白"会把前一句的「报告已经生成：」一起吞进 token（全角冒号不是
+# ASCII `:`，挡不住）。
+LINK_RELATIVE_RE = re.compile(
+    r'(?<![\w.~/\\:\-])'
+    r'(?:[\w\-]+[\\/])*'
+    r'[\w\-]+(?:\.[\w\-]+)*\.[A-Za-z0-9]{1,12}'
+    r'(?![\w])'
+)
+# 同一个 token 的存在性多久重问一次磁盘：流式期间每帧都会扫一遍正文，命中缓存
+# 就是一次字典查找；而"文件是这一轮才写出来的"要能在两秒内认出来。
+RELATIVE_LINK_TTL = 2.0
 
 
-def link_matches(text):
+def path_is_file(text):
+    """路径末段像不像一个文件名：有后缀，且不是 `.codepulse` 这种隐藏目录。
+
+    只看形状不看磁盘：流式渲染每追加一段都要过一遍，逐条 `exists()` 会为了
+    一串正文去打盘（映射盘/离线盘还会卡住 UI 线程），而"目录还是文件"在
+    正文里的判据本来就只是形状。
+    """
+    segment = re.split(r'[\\/]', text.rstrip('\\/'))[-1]
+    stem, dot, suffix = segment.rpartition('.')
+    if not dot or not suffix.isalnum() or len(suffix) > PATH_SUFFIX_LIMIT:
+        return False
+    return bool(stem.strip('.'))
+
+
+def relative_file_href(root, text):
+    """项目内的相对路径 → `file://` 绝对地址；落不到项目里就是 `None`。
+
+    差一档的判据和 `path_is_file` 相反：相对路径**没有形状可依**（`README.md`
+    与句末的 `v1.0` 长得一样），所以只看磁盘。`root` 来自消息行的
+    ``artifact_root``（项目根），`..` 与项目外的落点一律拒绝——正文里的
+    `../../etc/passwd` 不该是聊天里能点开的入口。
+    """
+    if root is None:
+        return None
+    candidate = text.strip().replace('\\', '/')
+    if not candidate or candidate.startswith('/') or '..' in candidate.split('/'):
+        return None
+    try:
+        base = Path(root).resolve()
+        path = (base / candidate).resolve()
+        if base != path and base not in path.parents:
+            return None
+        if not path.is_file():
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return QUrl.fromLocalFile(str(path)).toString()
+
+
+def link_matches(text, resolve=None):
     """一行正文里"该变成链接"的片段：[(起点, 文本)]，已去掉尾随标点。
 
     网址先扫、再扫路径：`file:///C:/x` 里的 `C:/x` 也满足盘符路径的形状，
     按起点排序后丢掉被前一段覆盖的命中，避免同一个地址被套两层锚点。
+    网址本身就是入口；路径只在末段是文件名时才算入口（见 `path_is_file`）；
+    相对路径要 ``resolve`` 确认项目里真有这个文件（见 `relative_file_href`）。
     """
     found = []
-    for pattern in (LINK_URL_RE, LINK_PATH_RE):
+    for pattern, openable in ((LINK_URL_RE, None), (LINK_PATH_RE, path_is_file)):
         for match in pattern.finditer(text):
             token = match.group(0).rstrip(LINK_TRAILERS)
-            if token:
+            if token and (openable is None or openable(token)):
+                found.append((match.start(), match.start() + len(token)))
+    if resolve is not None:
+        for match in LINK_RELATIVE_RE.finditer(text):
+            token = match.group(0).rstrip(LINK_TRAILERS)
+            if token and resolve(token):
                 found.append((match.start(), match.start() + len(token)))
     found.sort()
     result, end = [], -1
@@ -104,24 +175,39 @@ def link_matches(text):
     return result
 
 
-def link_href(text):
+def link_href(text, resolve=None):
     """点开时交给工作台/浏览器：网址原样，本地路径转成 `file://`。
 
     直接把 Windows 盘符路径塞进 anchorHref，QUrl 会把它读成 scheme "c:"，
     地址栏里也就剩不下什么东西了；`browser_url` 认得 `file://` 这一支。
+    相对路径在 ``resolve`` 那里已经换成绝对地址（项目根由消息行给出）。
     """
     if re.match(r'^(?:https?|file)://', text, re.I):
         return text
+    if not re.match(r'^[A-Za-z]:[\\/]', text) and resolve is not None:
+        resolved = resolve(text)
+        if resolved:
+            return resolved
     return QUrl.fromLocalFile(text.replace('\\', '/')).toString()
 
 
-def chip_links(start, text):
-    """一整条行内芯片就是一条地址时，给出它的链接范围（否则空）。"""
+def chip_links(start, text, resolve=None):
+    """一整条行内芯片就是一条地址时，给出它的链接范围（否则空）。
+
+    芯片里的目录路径同样不算入口：整段保持代码芯片的普通字形，只不再上
+    链接色、不给锚点。相对路径（``` `output/report.md` ```）同样要磁盘点头。
+    """
     target = text.strip()
-    if not target or not (LINK_URL_RE.fullmatch(target) or LINK_CHIP_PATH_RE.fullmatch(target)):
+    if not target:
+        return []
+    openable = LINK_URL_RE.fullmatch(target) or (
+        LINK_CHIP_PATH_RE.fullmatch(target) and path_is_file(target))
+    if not openable and resolve is not None and LINK_RELATIVE_RE.fullmatch(target):
+        openable = bool(resolve(target))
+    if not openable:
         return []
     lead = len(text) - len(text.lstrip())
-    return [(start+lead, len(target), link_href(target))]
+    return [(start+lead, len(target), link_href(target, resolve))]
 
 
 def chat_font(size=BODY_SIZE, mono=False, *, family=None):
@@ -204,7 +290,7 @@ class CodeCardMixin:
                 out.append(line)
         return "\n".join(out)
 
-    def _markdown_fragment(self, text, *, highlight=True, with_formats=False):
+    def _markdown_fragment(self, text, *, highlight=True, with_formats=False, at_start=True):
         scratch = QTextDocument()
         scratch.setDefaultFont(self._body_font())
         scratch.setIndentWidth(max(24, round(self.font_size * 1.8)))
@@ -245,7 +331,7 @@ class CodeCardMixin:
         ink.setForeground(theme.color(typography.INK))
         cursor.mergeCharFormat(ink)
         self._normalize_text_fonts(0, end, document=scratch)
-        self._format_markdown_blocks(scratch, 0, end)
+        self._format_markdown_blocks(scratch, 0, end, at_start=at_start)
         if highlight:
             self._highlight_code_blocks(self._code_block_ranges(document=scratch), document=scratch)
         important_code = {match[1].strip() for match in re.findall(
@@ -284,11 +370,15 @@ class CodeCardMixin:
         self._wrap_code_blocks(framed)
         self._refresh_code_overlays()
 
-    def _format_markdown_blocks(self, document, start, end):
+    def _format_markdown_blocks(self, document, start, end, *, at_start=True):
         """A shared reading rhythm for paragraphs, headings and native lists.
 
         Run on the scratch document during streaming, before it is laid out;
         changing font preferences also reapplies these styles to existing text.
+
+        ``at_start`` 表示这一段的起点就是文档开头（整篇渲染/整篇重排）。流式分片
+        是**片段**：片段的首块即便是标题，也要照常抬头，否则冻结进正文后它比
+        定稿少一档上距，定稿时整段又要往下跳一次。
         """
         document.setIndentWidth(max(24, round(self.font_size * 1.8)))
         seen_lists = set()
@@ -316,15 +406,15 @@ class CodeCardMixin:
             if cursor.currentTable() is None:
                 layout.setAlignment(Qt.AlignmentFlag.AlignLeft)
             layout.setTopMargin(0)
-            layout.setBottomMargin(typography.CHAT_PARAGRAPH_GAP)
+            layout.setBottomMargin(round(self.font_size * typography.CHAT_PARAGRAPH_GAP_RATIO))
             line_height = typography.chat_line_height(self.font_size)
             if in_code:
                 line_height = self.font_size+10
             if level:
                 size = self.font_size + {1: 8, 2: 5, 3: 3}.get(level, 1)
-                gap = round(self.font_size * (.6 if level <= 2 else .4))
-                layout.setTopMargin(0 if block.position() == start else gap)
-                layout.setBottomMargin(round(self.font_size * .45))
+                gap = round(self.font_size * (typography.CHAT_HEADING_LIFT_RATIO if level <= 2 else 1.1))
+                layout.setTopMargin(0 if at_start and block.position() == start else gap)
+                layout.setBottomMargin(round(self.font_size * typography.CHAT_HEADING_DROP_RATIO))
                 line_height = typography.chat_line_height(size)
                 # Markdown's relative FontSizeAdjustment wins over pixel size.
                 # Remove it from each run, preserving links and inline emphasis.
@@ -344,9 +434,13 @@ class CodeCardMixin:
                     cursor.setPosition(position+length, QTextCursor.MoveMode.KeepAnchor)
                     cursor.setCharFormat(emphasis)
             elif listing is not None:
+                # 列表是长回复里唯一的分条手段：项与项之间要留缝（否则读成一串
+                # 折行的句子），整块结束也要按时退回段间距，别把下一段吸住。
                 layout.setTopMargin(1)
                 following = block.next()
-                layout.setBottomMargin(2 if following.isValid() and following.textList() else round(self.font_size * .45))
+                layout.setBottomMargin(round(self.font_size * .3)
+                                        if following.isValid() and following.textList()
+                                        else round(self.font_size * typography.CHAT_PARAGRAPH_GAP_RATIO))
                 # Qt measures a single space glyph for its marker gap, ignoring
                 # word/letter spacing. Stretch the marker-only space advance;
                 # disc/circle geometry uses line height and stays circular.
@@ -448,8 +542,32 @@ class CodeCardMixin:
             cursor.setPosition(position+length, QTextCursor.MoveMode.KeepAnchor)
             cursor.mergeCharFormat(style)
 
+    def _relative_link(self, token):
+        """相对路径在这个项目里落在哪：命中过就照抄，否掉的过一会儿重问。
+
+        流式渲染每追加一段都会重扫一遍正文，逐个 token 去打盘不行。缓存按
+        ``RELATIVE_LINK_TTL`` 过期：这一轮才写出来的产物，两秒内就能变成链接。
+        """
+        cache = getattr(self, '_link_cache', None)
+        if cache is None:
+            cache = self._link_cache = {}
+        root = getattr(self, 'artifact_root', None)
+        if getattr(self, '_link_cache_root', None) != root:
+            # 换项目/换根之后旧的落点全失效（正负都算）。
+            cache.clear()
+            self._link_cache_root = root
+        now = time.monotonic()
+        entry = cache.get(token)
+        if entry is not None and now - entry[1] < RELATIVE_LINK_TTL:
+            return entry[0]
+        href = relative_file_href(root, token)
+        if len(cache) > 512:
+            cache.clear()
+        cache[token] = (href, now)
+        return href
+
     def _annotate_links(self, document):
-        """正文里的网址与本地路径变成能点的链接，并统一锚点字色。
+        """正文里的网址与文件路径变成能点的链接，并统一锚点字色。
 
         Qt 的 Markdown 导入会给 `[文字](地址)` 建锚点，但正文墨色随即把它们的
         前景色一起压掉了——满屏网址和正文一样黑，"能点"这件事全靠猜。模型直接
@@ -459,7 +577,23 @@ class CodeCardMixin:
         只认**围栏**代码块（BlockCodeFence / BlockCodeLanguage）里的内容：那里
         是给人看的示例。整行都包在反引号里的路径仍是正文的一部分（模型交付时
         习惯这么写），芯片字形保留，只换成链接色。
+
+        可点范围按"点开有没有东西可看"收：网址与**文件**路径给锚点，目录路径
+        保持普通文字（`path_is_file`）。一段话里顺手提到几个盘符目录时，全部
+        上链接色会把正文压成一片蓝，"哪里能点"反而更难认。
+
+        这里**不写**下划线：常显的下划线会在正文里横出一道道线，交付路径又常
+        整行都是链接，一行行连起来比文字还抢眼。悬停那一条由
+        :class:`ChatTextBrowser` 自绘（见 `_paint_link_underline`），既不用改
+        文档格式（每次 mergeCharFormat 都要重排这一段），也能精确只画指针
+        压着的那一条。
+
+        没有盘符、没有 scheme 的相对路径（`README.md`、`output/report.md`、
+        `workBuddy链路实测闭环报告.md`）只有在这个项目里才成立，所以判据是
+        ``artifact_root`` 下真**有**这个文件：模型交付时常把产物文件名直接写进
+        正文，看着和普通词没区别，不上锚点就只能靠手抄。
         """
+        resolve = self._relative_link
         spans = []
         block = document.firstBlock()
         while block.isValid():
@@ -476,7 +610,7 @@ class CodeCardMixin:
                         start, stop = fragment.position(), fragment.position()+len(text)
                         open_chip = fmt.fontFixedPitch() and not fmt.isAnchor() and bool(text.strip())
                         if not open_chip and chip is not None:
-                            spans.extend(chip_links(*chip))
+                            spans.extend(chip_links(*chip, resolve=resolve))
                             chip = None
                         if fmt.isAnchor():
                             # 已有锚点（`[文字](地址)`、Qt 自己识别的裸网址）：只换色。
@@ -489,11 +623,11 @@ class CodeCardMixin:
                             else:
                                 chip[1] += text
                         elif text:
-                            for offset, token in link_matches(text):
-                                spans.append((start+offset, len(token), link_href(token)))
+                            for offset, token in link_matches(text, resolve):
+                                spans.append((start+offset, len(token), link_href(token, resolve)))
                     iterator += 1
                 if chip is not None:
-                    spans.extend(chip_links(*chip))
+                    spans.extend(chip_links(*chip, resolve=resolve))
             block = block.next()
         if not spans:
             return
@@ -507,7 +641,6 @@ class CodeCardMixin:
                 link_style.setAnchor(True)
                 link_style.setAnchorHref(href)
             link_style.setForeground(color)
-            link_style.setFontUnderline(True)
             cursor.mergeCharFormat(link_style)
 
     def _normalize_text_fonts(self, start, end, *, document=None):
@@ -523,6 +656,11 @@ class CodeCardMixin:
         ranges = []
         block = document.findBlock(start)
         while block.isValid() and block.position() <= end:
+            block_style = block.blockFormat()
+            # 围栏块整段都是代码，字号跟正文一致（卡片里是纯代码，缩小反而难读）；
+            # 只有夹在正文里的行内芯片按 INLINE_CODE_SCALE 缩一档。
+            fenced = (block_style.hasProperty(QTextFormat.Property.BlockCodeFence)
+                      or block_style.hasProperty(QTextFormat.Property.BlockCodeLanguage))
             iterator = block.begin()
             while not iterator.atEnd():
                 fragment = iterator.fragment()
@@ -537,22 +675,28 @@ class CodeCardMixin:
                         weight = 400
                     ranges.append((max(start, fragment.position()),
                                    min(end, fragment.position()+fragment.length()),
-                                   code, weight))
+                                   code, weight, fenced))
                 iterator += 1
             block = block.next()
-        for begin, finish, code, weight in ranges:
+        for begin, finish, code, weight, fenced in ranges:
             if finish <= begin:
                 continue
+            size = (self.font_size if fenced or not code
+                    else max(1, round(self.font_size * typography.INLINE_CODE_SCALE)))
             cursor = QTextCursor(document)
             cursor.setPosition(begin)
             cursor.setPosition(finish, QTextCursor.MoveMode.KeepAnchor)
             style = QTextCharFormat()
             style.setFontFamilies(["Consolas", *FONT_STACK] if code else [self.font_family, *FONT_STACK])
             style.setFontFixedPitch(code)
-            style.setProperty(QTextFormat.Property.FontPixelSize, self.font_size)
-            font = chat_font(self.font_size, mono=code, family=self.font_family)
+            # 导入器可能给芯片留了相对字号（FontSizeAdjustment / 点字号），
+            # 它们会盖掉这里写的像素字号——标题那边已经踩过同一个坑。
+            style.clearProperty(QTextFormat.Property.FontSizeAdjustment)
+            style.clearProperty(QTextFormat.Property.FontPointSize)
+            style.setProperty(QTextFormat.Property.FontPixelSize, size)
+            font = chat_font(size, mono=code, family=self.font_family)
             if not code and weight >= 600:
-                font = typography.emphasis_font(self.font_size, family=self.font_family, scaled=False)
+                font = typography.emphasis_font(size, family=self.font_family, scaled=False)
             style.setFontStyleName(font.styleName())
             style.setFontLetterSpacingType(font.letterSpacingType())
             style.setFontLetterSpacing(font.letterSpacing())

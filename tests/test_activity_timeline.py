@@ -52,13 +52,14 @@ def test_intermediate_failure_stays_collapsed_and_can_be_inspected_after_recover
     row.stream.tool(ToolEvent('first', 'run', command, ToolPhase.END, Result(failed_output, True)), immediate=True)
     failed = row.activity.records['first']
     assert failed.failed and not failed.toggle.isChecked() and failed.details.isHidden()
-    assert '退出码 1：UnicodeEncodeError: gbk' in failed.toggle.text()
+    # 退出码与 stderr 留在折叠详情里，标题不复述。
+    assert '退出码' not in failed.toggle.text() and 'UnicodeEncodeError' not in failed.toggle.text()
     tool(row, 'retry', 'run', command)
     row.append('验证通过。')
     row.stream.flush(animate=False)
     row.activity.finish(elapsed_seconds=3)
     assert not failed.toggle.isChecked() and failed.details.isHidden()
-    assert '退出码 1：UnicodeEncodeError: gbk' in failed.toggle.text()
+    assert '退出码' not in failed.toggle.text()
     assert row.activity._outcome == '已完成'
     row.activity.summary_toggle.click()
     row.activity.activities_toggle.click()
@@ -489,3 +490,22 @@ def test_stream_end_without_new_text_closes_reasoning_immediately(row):
     assert not row.activity._finished
     assert thought.completed and not thought.toggle.isChecked()
     assert thought.browser.isHidden()
+
+
+def test_long_reasoning_stream_keeps_rendering_after_paragraph_breaks(row):
+    """长思考推进稳定段落时，思考宿主必须接受 `_rich` 的完整签名。
+
+    `MarkdownStream._rich` 对正文与思考两种宿主都传 `at_start=`。思考宿主漏收
+    这个关键字时抛 TypeError，`flush()` 在写正文之前就断了：界面只剩
+    「已完成，用时 N s」，回答区一片空白，重开会话走历史回放又正常。
+    """
+    row.add_activity(time.monotonic())
+    paragraphs = ''.join(f'第 {index} 段推理，接着往下看。\n\n' for index in range(12))
+    row.stream.thinking(paragraphs)
+    row.stream.flush()
+    thought = next(iter(row.activity._thought_rows.values()))
+    rendered = thought.browser.toPlainText()
+    assert '第 0 段推理' in rendered and '第 11 段推理' in rendered
+    # 收尾（done=True）会重排一次尾段，走的是同一条渲染路径。
+    row.activity.finish()
+    assert '第 11 段推理' in thought.browser.toPlainText()

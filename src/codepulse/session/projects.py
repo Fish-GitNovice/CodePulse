@@ -91,6 +91,12 @@ class ProjectRegistry:
         self.paths[:] = [path for path in self.paths if path != project]
         self.removed.add(str(project))
         self.settings.setValue("projects/removed", sorted(self.removed))
+        # 内存里的那份视图和"上次停留"指针都指向已经不存在的档案（移除项目会连
+        # 聊天记录一起删）：留着它们，重新添加同一个文件夹时窗口会先去恢复一场
+        # 已经不存在的对话，侧栏也可能按旧指针排序。项目名称（metadata/name）保留，
+        # 那是用户起的名字，不是聊天记录。
+        self.views.pop(project, None)
+        self.settings.remove(self.session_key(project))
         self.persist()
 
     @staticmethod

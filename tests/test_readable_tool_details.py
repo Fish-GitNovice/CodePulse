@@ -38,7 +38,7 @@ def record_factory(request):
     theme.set_theme(previous)
 
 
-def test_uncertain_nonzero_exit_stays_visible_with_a_short_reason(record_factory):
+def test_uncertain_nonzero_exit_stays_visible_without_restating_the_exit_code(record_factory):
     output = json.dumps({'stdout': '2 failed', 'stderr': 'assertion failed', 'exit_code': 3})
     record = record_factory('run', {'command': 'pytest'}, output, failed=True,
                             code='nonzero_exit', execution_status='uncertain')
@@ -46,7 +46,8 @@ def test_uncertain_nonzero_exit_stays_visible_with_a_short_reason(record_factory
     assert record.execution_status == 'uncertain'
     assert not record.isHidden()
     assert record.toggle.verb.startswith('结果不确定 · 运行')
-    assert record.failure_reason() == '退出码 3：assertion failed'
+    assert record.failure_reason() == ''
+    assert '退出码' not in record.toggle.text() and 'assertion failed' not in record.toggle.text()
     assert [label.text() for label in record._card.findChildren(QLabel)] == ['Shell']
     assert 'assertion failed' in record._card.findChild(QPlainTextEdit, 'shellToolOutput').toPlainText()
     assert record.output == output
@@ -130,13 +131,12 @@ def test_failed_titles_support_result_wrappers_and_custom_canonical_names(record
 
 
 def test_long_failure_title_fits_narrow_rows_without_losing_accessible_text(record_factory):
-    record = record_factory('run', {'command': 'check project'},
-                            json.dumps({'exit_code': 128, 'stderr': 'fatal: ' + 'x' * 1000}), failed=True)
+    record = record_factory('run', {'command': 'check project'}, 'fatal: ' + 'x' * 1000, failed=True)
     record.toggle.click()
     record.resize(330, 100)
     QApplication.processEvents()
     title = record.toggle
-    assert '退出码 128' in title.text()
+    assert 'fatal:' in title.text()
     assert len(record.failure_reason()) <= 61
     assert title._shown_verb().endswith('…')
     assert title._text_layout()[-1] + title.CHEVRON_ROOM <= title.width()
@@ -347,14 +347,19 @@ def test_routine_tool_records_stay_hidden_but_errors_reappear(record_factory, na
     {'stdout': '3 failed, 12 passed', 'stderr': '', 'exit_code': 1},
     {'stdout': 'partial test output', 'stderr': '', 'exit_code': -1, 'timed_out': True, 'timeout_seconds': 5},
 ])
-def test_command_failure_exposes_actual_reason_and_partial_output(record_factory, payload):
+def test_command_failure_keeps_the_exit_code_out_of_the_title(record_factory, payload):
     output = json.dumps(payload)
     if payload.get('timed_out'):
         output += '\n命令超时，已终止。'
     record = record_factory('run', {'command': 'check project'}, output, failed=True)
     visible = '\n'.join(label.text() for label in record._card.findChildren(QLabel))
     assert visible == 'Shell'
-    assert str(payload['exit_code']) in record.failure_reason() or '5 秒' in record.failure_reason()
+    # 退出码是命令自己的结论，不属于标题；能行动的原因（超时）才写进标题。
+    reason = record.failure_reason()
+    if payload.get('timed_out'):
+        assert '5 秒' in reason
+    else:
+        assert reason == ''
     transcript = record._card.findChild(QPlainTextEdit, 'shellToolOutput').toPlainText()
     assert (payload['stderr'] or payload['stdout']) in transcript
     assert '工具返回错误，未能完成本次操作' not in visible

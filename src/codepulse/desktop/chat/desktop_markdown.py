@@ -4,6 +4,7 @@ from PySide6.QtGui import QTextBlockFormat, QTextCursor, QTextFormat, QTextFrame
 from PySide6.QtWidgets import QTextEdit
 
 from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme.desktop_typography import text_font
 
 
@@ -110,9 +111,12 @@ def refresh_markdown_typography(document):
             style.clearProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth)
             style.setProperty(RULE_BLOCK, True)
         table = cursor.currentTable()
-        size = round(body.pixelSize() * {1: 1.85, 2: 1.5, 3: 1.25}.get(heading, 1.1)) if heading else body.pixelSize()
-        style.setTopMargin(18 if heading and block.position() else 0)
-        style.setBottomMargin(8 if heading else 10)
+        unit = body.pixelSize()
+        size = round(unit * {1: 1.85, 2: 1.5, 3: 1.25}.get(heading, 1.1)) if heading else unit
+        # 与聊天正文同一套阅读节奏（`CHAT_*_RATIO`）：段落要分开，标题要"起块"。
+        style.setTopMargin(round(unit * typography.CHAT_HEADING_LIFT_RATIO) if heading and block.position() else 0)
+        style.setBottomMargin(round(unit * (typography.CHAT_HEADING_DROP_RATIO if heading
+                                            else typography.CHAT_PARAGRAPH_GAP_RATIO)))
         style.setLineHeight(round(size * 1.6), QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
         if code:
             style.setTopMargin(round(mono.pixelSize() * .45) if code_block(block.previous()) else 0)

@@ -103,7 +103,7 @@ def test_status_toast_is_a_white_card_at_the_top_of_the_chat_pane(window):
     window.apply_theme(theme.LIGHT)
     settle(window)
     toast = window.status_toast
-    text = "项目已从侧栏移除，文件和聊天历史保留"
+    text = "项目已移除，2 条聊天记录已删除，项目文件夹保留"
     toast.show_message(text, timeout=5000)
     QApplication.processEvents()
 
@@ -135,6 +135,8 @@ def test_empty_state_shows_greeting_above_the_composer(window):
     hero = window.findChild(QLabel, "hero")
     assert hero is not None and hero.isVisible()
     assert hero.text() == "让我们向未知前行"
+    # 占位文案就是一句招呼；2026-11-16 用户把「今天帮你做些什么？ / 调用技能与指令」换掉。
+    assert window.input.placeholderText() == "有什么我可以帮你的吗？"
     assert hero.mapTo(window.stage, QPoint()).y() < window.composer.mapTo(window.stage, QPoint()).y()
     composer = window.composer.mapTo(window.stage, QPoint())
     picker = window.workspace_picker

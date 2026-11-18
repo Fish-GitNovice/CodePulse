@@ -406,7 +406,7 @@ class DesktopRuns:
         view = w.conversation_view
         project = run.controller.project
         if project != w.project:
-            w._set_project(project, opened=True, silent=True)
+            w._set_project(project, opened=True, silent=True, reveal_in_sidebar=False)
             if w.project != project:
                 return False
         page = run.page

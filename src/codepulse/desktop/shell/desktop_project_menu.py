@@ -131,6 +131,19 @@ class ProjectActions:
     def remove(self, project):
         if project not in self.registry.paths or (self.w.busy and project == self.w.project):
             return
+        # 移除＝删档（2026-11-16 用户口径）：以前只摘侧栏行、聊天档案全留，
+        # 重新添加同一个文件夹时十几天的旧会话又原样回来。删档不可撤销，
+        # 所以两个入口（右键菜单、重命名弹窗里的「移除本地项目」）都要过这道门。
+        from codepulse.sessions import list_sessions
+        try:
+            count = len(list_sessions(str(project)))
+        except (OSError, ValueError):
+            count = 0
+        detail = (f"移除「{self.registry.display_name(project)}」？该项目的 {count} 条聊天记录"
+                  "会被删除，且无法恢复。项目文件夹本身不受影响。" if count else
+                  f"移除「{self.registry.display_name(project)}」？项目文件夹本身不受影响。")
+        if not self.w._confirm("移除项目", detail, "移除"):
+            return
         if project == self.w.project:
             try:
                 # 当前对话落不了盘就不能移除，否则切换项目的过程会把它丢掉。
@@ -142,8 +155,17 @@ class ProjectActions:
             self.w.clear_project_selection()
             if self.w.project == project:
                 return
+        # 先切走再删：活着的会话把 conversation.jsonl 常开着，Windows 删不掉。
+        deleted, failed = self.w.conversation_view.delete_project_sessions(project)
         self.registry.remove(project)
         self.navigation.expanded.discard(project)
         self.navigation.show_all.discard(project)
         self.w._refresh_sessions()
-        self.w._set_status("项目已从侧栏移除，文件和聊天历史保留", timeout_ms=3500)
+        if failed:
+            self.w._set_status(
+                f"项目已移除，但 {failed} 条聊天记录删除失败（任务仍在运行）",
+                timeout_ms=5000)
+        else:
+            self.w._set_status(
+                f"项目已移除，{deleted} 条聊天记录已删除，项目文件夹保留" if deleted
+                else "项目已移除，项目文件夹保留", timeout_ms=3500)

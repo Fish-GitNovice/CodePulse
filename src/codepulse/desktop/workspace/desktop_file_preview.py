@@ -79,6 +79,9 @@ class CodeHighlighter(QSyntaxHighlighter):
 
 
 class LineNumbers(QWidget):
+    # 行号栏与代码之间留的缝，绘制时由 `width() - GUTTER_INSET` 决定。
+    GUTTER_INSET = 14
+
     def __init__(self, editor):
         super().__init__(editor)
         self.editor = editor
@@ -96,7 +99,7 @@ class LineNumbers(QWidget):
                 index = block.blockNumber()
                 number = editor.line_numbers[index] if index < len(editor.line_numbers) else None
                 if block.isVisible() and area.bottom() >= event.rect().top() and number is not None:
-                    painter.drawText(QRect(0, round(area.top()), self.width() - 14, round(area.height())),
+                    painter.drawText(QRect(0, round(area.top()), self.width() - self.GUTTER_INSET, round(area.height())),
                                      Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, str(number))
                 block = block.next()
 
@@ -118,6 +121,20 @@ class NumberedCode(QPlainTextEdit):
         self.updateRequest.connect(lambda *_: self.gutter.update())
         self.setTabStopDistance(self.fontMetrics().horizontalAdvance(' ') * 4)
 
+    def place_gutter(self):
+        """把行号栏挂在**视口**的左上角，而不是编辑器原点。
+
+        `#fileWorkspace QPlainTextEdit { padding:12px }` 会让视口整体内缩，
+        行号栏若仍钉在 (0, 0)，数字就比代码高出一整块内边距（用户截图里编号
+        像早了一行）。视口左边距里已经含着 `gutter_width`，所以栏宽直接取
+        `viewport.x()`：右缘仍与代码左缘相隔 `GUTTER_INSET`。
+        """
+        viewport = self.viewport()
+        # 视口还没排过版时 x() 是 0，退回内边距宽（= 加边距前的旧值）。
+        width = max(viewport.x(), self.gutter_width)
+        self.gutter.setGeometry(0, viewport.y(), width, viewport.height())
+        self.gutter.update()
+
     def set_rows(self, rows):
         self.line_numbers = [number for number, _ in rows]
         self.setPlainText('\n'.join(text for _, text in rows))
@@ -132,13 +149,12 @@ class NumberedCode(QPlainTextEdit):
         self.setTabStopDistance(self.fontMetrics().horizontalAdvance(' ') * 4)
         height = min(self.max_height, max(self.fontMetrics().lineSpacing() + 12, len(self.line_numbers) * self.fontMetrics().lineSpacing() + 12))
         self.setFixedHeight(height + self.horizontalScrollBar().sizeHint().height())
-        self.gutter.setGeometry(0, 0, self.gutter_width, self.viewport().height())
-        self.gutter.update()
+        self.place_gutter()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, 'gutter_width'):
-            self.gutter.setGeometry(0, 0, self.gutter_width, self.viewport().height())
+            self.place_gutter()
 
 
 class FileReadPreview(QFrame):

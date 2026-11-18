@@ -198,14 +198,29 @@ def test_legacy_archive_records_no_longer_hide_chats(window):
     assert path.read_bytes() == data
 
 
-def test_remove_active_project_keeps_files_and_history_and_stays_removed_on_restart(window):
+def test_remove_deletes_the_chat_archive_and_stays_removed_on_restart(window):
+    """移除项目＝删这个项目的聊天记录，项目文件夹自身不动（2026-11-16 用户口径）。
+
+    旧契约是"文件和聊天历史全留"，用户重新添加同一个文件夹时十几天的旧会话
+    又原样回到侧栏，于是报成"删了项目还保存着原来的项目"。
+    """
     root = window.project
-    path, data = add_history(root, "preserved", "do not delete")
+    path, _data = add_history(root, "preserved", "do not delete")
+    keep = root / "keep.txt"
+    keep.write_text("keep", encoding="utf-8")
+    other = root / "other-project"
+    other.mkdir()
+    other_path, other_data = add_history(other, "neighbour", "another project's chat")
+    window.project_registry.add(other)
+    window._confirm = lambda *args, **kwargs: True
     window._refresh_sessions()
     action(open_menu(window), "移除项目").trigger()
     assert window.selected_project is None
     assert root not in window.project_paths and root not in window.project_buttons
-    assert path.read_bytes() == data
+    assert not path.exists(), "移除项目后聊天档案必须删掉"
+    assert root.is_dir() and keep.read_text(encoding="utf-8") == "keep"
+    # 只删这个项目的档：隔壁项目的聊天一条都不能少。
+    assert other_path.read_bytes() == other_data
     restored = desktop_glass.SilverDesktopApp(root)
     try:
         assert root not in restored.project_paths
@@ -213,21 +228,97 @@ def test_remove_active_project_keeps_files_and_history_and_stays_removed_on_rest
         restored._set_project(root, opened=True)
         assert root in restored.project_paths
         assert not restored.project_registry.is_removed(root)
-        assert path.read_bytes() == data
+        # 重新添加是同一个文件夹、干净的项目：旧会话不会跟着回来。
+        assert [session.session_id for session, _ in restored._iter_recent_sessions()
+                if session.session_id == "preserved"] == []
+        assert not path.exists()
     finally:
         restored.close()
         restored.deleteLater()
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
+def test_remove_project_with_an_open_chat_releases_the_writer_and_deletes_it(window):
+    """移除前正在聊的那一场也要删掉：Writer 常开 jsonl，Windows 必须先把句柄放掉。
+
+    顺序与侧栏删会话一致——先切走项目（`session_controller.close()`），再删目录，
+    否则「刚聊完就移除项目」只会留下一条 WinError 32 的失败提示。
+    """
+    from codepulse.sessions import get_session_file_path
+
+    window.new_chat()
+    window.conversation.add_user("移除前正在聊的一场")
+    window.session_controller.save()
+    session_id, project = window.session_id, window.project
+    archive = get_session_file_path(project, session_id)
+    assert archive.exists() and window.session_controller.writer is not None
+    window._confirm = lambda *args, **kwargs: True
+    action(open_menu(window), "移除项目").trigger()
+    assert not archive.exists() and not archive.parent.exists()
+    assert window.selected_project is None
+    assert window.session_id is None
+
+
+def test_remove_from_the_editor_dialog_deletes_history_too(window, monkeypatch):
+    """「重命名项目」弹窗里的「移除本地项目」走的是同一条删档流程。
+
+    两个入口共用一个闸门（`ProjectActions.remove`），入口多一处、档案少一份
+    这种事最容易在第二个入口漏掉——这里钉住它。
+    """
+    from PySide6.QtWidgets import QDialog
+    from codepulse.desktop.shell import desktop_project_editor
+
+    root = window.project
+    path, _data = add_history(root, "preserved", "from the editor dialog")
+    window._confirm = lambda *args, **kwargs: True
+
+    class FakeEditor:
+        removed = True
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+        def result_name(self):
+            return ""
+
+        def folder_diff(self):
+            return [], []
+
+    monkeypatch.setattr(desktop_project_editor, "ProjectEditorDialog", FakeEditor)
+    action(open_menu(window), "重命名").trigger()
+    assert not path.exists()
+    assert window.selected_project is None
+    assert root not in window.project_paths
+
+
+def test_remove_keeps_everything_when_the_confirmation_is_declined(window):
+    """确认框是唯一的刹车：取消之后档案、侧栏、项目注册表都不许动。"""
+    root = window.project
+    path, data = add_history(root, "preserved", "still here")
+    window._confirm = lambda *args, **kwargs: False
+    window._refresh_sessions()
+    action(open_menu(window), "移除项目").trigger()
+    assert window.project == root
+    assert root in window.project_paths
+    assert not window.project_registry.is_removed(root)
+    assert path.read_bytes() == data
+
+
+
 def test_remove_aborts_when_the_current_chat_cannot_be_saved(window, monkeypatch):
     root = window.project
+    path, data = add_history(root, "preserved", "do not delete")
     def fail():
         raise PermissionError("disk unavailable")
     monkeypatch.setattr(window.session_controller, "save", fail)
+    window._confirm = lambda *args, **kwargs: True
     action(open_menu(window), "移除项目").trigger()
     assert window.project == root and root in window.project_paths
     assert not window.project_registry.is_removed(root)
+    assert path.read_bytes() == data, "落盘失败时不许动聊天档案"
 
 
 def test_running_chat_disables_its_project_removal(window):

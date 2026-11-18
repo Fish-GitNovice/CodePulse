@@ -372,6 +372,51 @@ def test_recent_rows_align_with_their_section_heading(client, qapp):
 @pytest.mark.parametrize('mode', ['light', 'dark'])
 @pytest.mark.parametrize('compact', [True, False])
 @pytest.mark.parametrize('recent', [True, False])
+def test_row_stamp_says_just_now_within_a_minute(qapp, mode, compact, recent):
+    """行尾时间一分钟以内一律「刚刚」——秒级数字在列表里只是噪音。"""
+    before = theme.current()
+    theme.set_theme(mode)
+    listing = QListWidget()
+    listing.setProperty('compactConversation', compact)
+    if recent:
+        listing.setProperty('titleInset', navigation.HEADING_TEXT_INSET)
+    item = QListWidgetItem('刚发的这句话', listing)
+    item.setData(navigation.TIP_ROLE, ('刚发的这句话', time.time() - 45, '空间', ''))
+    try:
+        delegate = navigation.ConversationDelegate(listing)
+        listing.setItemDelegate(delegate)
+        assert delegate.stamp_text(time.time() - 45) == '刚刚'
+        assert delegate.stamp_text(time.time() - 59) == '刚刚'
+        # 过一分钟才开始报分钟；没有时间戳（空行）不画。
+        assert delegate.stamp_text(time.time() - 60) == '1分钟前'
+        assert delegate.stamp_text(time.time() - 150) == '2分钟前'
+        assert delegate.stamp_text(0) == ''
+        # 文案确实落进行尾：这一行走一次真实 paint 不能抛，标题也还在。
+        image, _ = _paint_row(listing, item, QStyle.StateFlag.State_None)
+        assert _ink_left(image) is not None
+    finally:
+        listing.close()
+        theme.set_theme(before)
+
+
+def test_row_stamps_repaint_on_a_tick(client):
+    """行尾时间靠定时重绘推进：空闲列表不会一直挂着过期的「刚刚」。"""
+    nav = client.sidebar_navigation
+    assert nav._stamp_timer.isActive()
+    assert nav._stamp_timer.interval() <= 60_000
+    listing = client.recent_box
+    assert listing.count() > 0
+    stamp = listing.item(0).data(navigation.TIP_ROLE)
+    current = listing.currentRow()
+    nav.refresh_stamps()
+    # 只 update 视口：模型里的时间戳和选中都不能被 tick 动到。
+    assert listing.item(0).data(navigation.TIP_ROLE) == stamp
+    assert listing.currentRow() == current
+
+
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+@pytest.mark.parametrize('compact', [True, False])
+@pytest.mark.parametrize('recent', [True, False])
 @pytest.mark.parametrize('state', [QStyle.StateFlag.State_None,
                                   QStyle.StateFlag.State_Selected,
                                   QStyle.StateFlag.State_MouseOver])
@@ -1578,11 +1623,13 @@ def test_idle_navigation_does_not_restart_the_task_progress_timer(client, monkey
     client.busy = True
     assert client._light_timer.isActive()
     client._refresh_light()
-    assert updates == [('phase', client._turn_stage), ('tick',)]
+    # 定时器只推时钟：阶段文案由事件经 `_stage()` 落地，这里再回写一次就会把
+    # 已经收口的段落重新点亮（插话切段时那两处「正在执行工具…」）。
+    assert updates == [('tick',)]
     client.busy = False
     assert not client._light_timer.isActive()
     client._refresh_light()
-    assert len(updates) == 2
+    assert len(updates) == 1
     client._keep_animating()
     client.projects_heading.click()
     client.recent_heading.click()
@@ -2180,3 +2227,52 @@ def test_a_renamed_blank_task_is_kept(client, qapp):
 
     assert client.project == other
     assert archive.exists(), "改过名的空会话是有意保留的草稿"
+
+
+def test_clicking_recent_row_does_not_unfold_the_space_tree(client, qapp):
+    """点「最近」里别的空间的会话：只切会话，空间树里那个空间保持折叠。
+
+    用户原话：「我点『最近』里的一条，上面的项目就自动打开了」。展开是项目行
+    自己的手势（`_toggle_project`），在别的区点会话不该替用户做这个决定——
+    树一撑开，下面整段内容就被推走了。
+    """
+    other = _peer_space(client)
+    conversation = Conversation()
+    conversation.add_user("另一个空间的问题")
+    conversation.add_assistant("另一个空间的回答")
+    save_session(str(other), "peer-chat", conversation, title="另一个空间的对话")
+    client._refresh_sessions()
+    qapp.processEvents()
+
+    navigation = client.sidebar_navigation
+    client.recent_heading.setChecked(True)
+    qapp.processEvents()
+    assert other not in navigation.expanded, "新加的空间默认是折叠的"
+
+    recent = client.recent_box
+    _click_row(client, recent, _row_of(recent, "peer-chat"))
+    qapp.processEvents()
+
+    assert client.project == other
+    assert other not in navigation.expanded, "点「最近」里的会话不该把上面的空间展开"
+    group = navigation.project_groups.get(other)
+    assert group is None or not group.reveal.expanded
+
+
+def test_switching_space_by_gesture_still_unfolds_it(client, qapp):
+    """显式切空间（胶囊选择器 / 添加空间 / 项目菜单）照旧展开目标空间。"""
+    other = _peer_space(client)
+    conversation = Conversation()
+    conversation.add_user("另一个空间的问题")
+    save_session(str(other), "peer-chat-2", conversation, title="另一个空间的对话")
+    client._refresh_sessions()
+    qapp.processEvents()
+    navigation = client.sidebar_navigation
+    assert other not in navigation.expanded
+
+    client._set_project(other, opened=True, silent=True)
+    qapp.processEvents()
+
+    assert client.project == other
+    assert other in navigation.expanded, "用户自己切过来的空间要展开，才看得见它的会话"
+    assert client.project_buttons[other].property("expanded") is True
