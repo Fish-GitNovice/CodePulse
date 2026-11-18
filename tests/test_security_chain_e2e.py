@@ -102,12 +102,19 @@ def test_run_cat_env_is_masked_by_key_shape(tmp_path):
 
 
 def test_placeholder_values_do_not_count_as_redactions():
-    """`password = "please_change_me"` 不该替换，也不该报"已脱敏 1 处"。"""
+    """键名是强信号：`password = "..."` 后面 8+ 字符的值一律掩码。
+
+    2026-11-17 审计 H-2 有意放宽了旧口径（值须含数字且 ≥16 字符）：
+    `Hunter2Hunter2` 这类 12-15 位口令、纯字母口令过去全部漏网。代价是
+    `please_change_me` 这类占位符也会被掩一次——宁可多掩，不漏真口令。
+    """
     from codepulse.secret_guard import redact
 
-    text = 'password = "please_change_me"'
-    masked, hits = redact(text)
-    assert masked == text and hits == 0
+    masked, hits = redact('password = "please_change_me"')
+    assert "please_change_me" not in masked and hits == 1
+    # 没有凭据键名的普通文本仍然原样。
+    plain, plain_hits = redact("普通正文：hello world")
+    assert plain == "普通正文：hello world" and plain_hits == 0
 
 
 def test_search_matches_are_masked(tmp_path):
@@ -118,12 +125,29 @@ def test_search_matches_are_masked(tmp_path):
     """
     from codepulse.tool.search import Grep
 
-    (tmp_path / ".env").write_text(
+    (tmp_path / "settings.txt").write_text(
         "DB_PASSWORD=hunter2hunter2abc\nOPENAI_API_KEY=abcdef1234567890\n", encoding="utf-8")
     result = asyncio.run(Grep(tmp_path).execute({"pattern": "PASSWORD=hunter2hunter2abc"}))
     assert "hunter2hunter2abc" not in result.content
     assert "[redacted]" in result.content
     assert "已脱敏" in result.content
+
+
+def test_search_skips_credential_files_entirely(tmp_path):
+    """`.env` 对 `read` 是硬拒，对 `search` 也必须整文件不可见。
+
+    2026-11-17 审计 H-1：grep 在独立子进程跑，登记值脱敏在子进程里失效；
+    旧版 `search("PASSWORD")` 能原样返回 `.env` 明文，同一份数据换个工具
+    就绕过了文件侧的 deny。枚举端按 permission.rule.secret_file_name 跳过。
+    """
+    from codepulse.tool.search import Grep
+
+    (tmp_path / ".env").write_text("DB_PASSWORD=hunter2hunter2abc\n", encoding="utf-8")
+    (tmp_path / "notes.txt").write_text("normal line\n", encoding="utf-8")
+    result = asyncio.run(Grep(tmp_path).execute({"pattern": "hunter2hunter2abc|normal"}))
+    assert "hunter2hunter2abc" not in result.content
+    assert ".env" not in result.content
+    assert "notes.txt" in result.content
 
 
 def test_git_diff_output_is_masked(tmp_path, monkeypatch):

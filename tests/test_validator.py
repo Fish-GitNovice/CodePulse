@@ -55,3 +55,20 @@ def test_more_specific_families_win_over_the_generic_one_m_rule():
     assert resolve_context_window(None, "gpt-4o-1m-variant", "openai") == 1_000_000  # 1m 后缀优先
     assert resolve_context_window(None, "gpt-4.1-mini", "openai") == 1_000_000       # 4.1 系列
     assert resolve_context_window(None, "gpt-4o-2024-11-20", "openai") == 128_000
+
+
+@pytest.mark.parametrize('model', [
+    'deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash', ' DEEPSEEK-V4.1-FLASH-1017 ',
+    'alibaba/deepseek-v4.1-flash-1017',
+])
+def test_deepseek_flash_v4_1_window_is_recognized(model):
+    """百炼帮助页：deepseek-v4.1-flash 上下文 1M。之前它没进映射表，
+    没有显式配置的工作区会静默回落到 200K（圆环上就是 200.0K）。"""
+    assert resolve_context_window(None, model, 'openai-compat') == 1_000_000
+    assert resolve_context_window(300_000, model, 'openai-compat') == 300_000
+
+
+@pytest.mark.parametrize('model', ['deepseek-v4-pro-0813', 'deepseek-v3', 'deepseek-v4.1-flash-lite'])
+def test_unverified_deepseek_variants_keep_the_conservative_fallback(model):
+    """只认核实过的型号：写成 "deepseek" 全家匹配会给未核实的模型虚报 1M。"""
+    assert resolve_context_window(None, model, 'openai-compat') == 200_000

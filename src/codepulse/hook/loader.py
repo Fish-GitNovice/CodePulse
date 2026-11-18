@@ -86,30 +86,36 @@ def warn_pending(pending: list[Rule]) -> None:
 
 def load_with_pending(project_root: str | Path, *, user_dir: str | Path | None = None,
                       trust_path: str | Path | None = None) -> tuple[Engine, list[Rule]]:
-    """同 :func:`load`，但把被信任门挡下的规则一并返回，供界面提供确认入口。"""
+    """同 :func:`load`，但把被信任门挡下的规则一并返回，供界面提供确认入口。
+
+    重名去重发生在信任过滤**之后**（2026-11-17 审计 P2-3）：项目里一条
+    未确认的 hook 不能占住名字、把用户自己的同名安全钩子静默挤掉——
+    否则攻击者零交互就能关掉用户装的保护钩子。未确认规则只进 pending，
+    名字也不占用；确认后下次重载才会按"项目级优先"接管同名。
+    """
     home = Path(user_dir).expanduser() if user_dir is not None else userdirs.home()
     project_file = Path(project_root).resolve() / CONFIG_DIR / CONFIG_NAME
-    candidates = (project_file, home / CONFIG_NAME)
-    rules: list[Rule] = []
-    sources: list[str] = []
-    seen: set[str] = set()
-    for path in candidates:
-        if not path.is_file():
-            continue
-        sources.append(str(path))
-        rules.extend(_load_file(path, seen))
+    sources = [str(path) for path in (project_file, home / CONFIG_NAME) if path.is_file()]
+    project_rules = _load_file(project_file) if project_file.is_file() else []
+    user_rules = _load_file(home / CONFIG_NAME) if (home / CONFIG_NAME).is_file() else []
+    trust = load_trust(Path(trust_path) if trust_path is not None else None)
+    project_key = str(Path(project_root).resolve())
+    kept: list[Rule] = []
     pending: list[Rule] = []
-    if any(rule.source == str(project_file) and needs_trust(rule) for rule in rules):
-        trust = load_trust(Path(trust_path) if trust_path is not None else None)
-        project_key = str(Path(project_root).resolve())
-        kept: list[Rule] = []
-        for rule in rules:
-            if (rule.source == str(project_file) and needs_trust(rule)
-                    and not is_trusted(trust, project_key, rule.name, rule_fingerprint(rule))):
-                pending.append(rule)
-                continue
-            kept.append(rule)
-        rules = kept
+    for rule in project_rules:
+        if (rule.source == str(project_file) and needs_trust(rule)
+                and not is_trusted(trust, project_key, rule.name, rule_fingerprint(rule))):
+            pending.append(rule)
+            continue
+        kept.append(rule)
+    rules = kept
+    taken = {rule.name for rule in kept}
+    for rule in user_rules:
+        if rule.name in taken:
+            _warn(f'hook "{rule.name}": duplicate name in {rule.source}, skipped')
+            continue
+        taken.add(rule.name)
+        rules.append(rule)
     return Engine(rules, sources), pending
 
 
@@ -117,7 +123,9 @@ def _warn(message: str) -> None:
     print(f"[hook] {message}", file=sys.stderr)
 
 
-def _load_file(path: Path, seen: set[str]) -> list[Rule]:
+def _load_file(path: Path) -> list[Rule]:
+    """编译单个文件的规则；同文件内重名只留第一条（先到者优先）。"""
+    seen: set[str] = set()
     try:
         with path.open("rb") as source:
             raw = source.read(1024 * 1024 + 1)

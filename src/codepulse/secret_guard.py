@@ -49,37 +49,51 @@ def registered_count() -> int:
 # 形态明确的供应商凭据：命中即整串替换。
 _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}"), MASK),
+    (re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9]{15,}"), MASK),
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), MASK),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"), MASK),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), MASK),
+    (re.compile(r"\bglpat-[A-Za-z0-9_\-]{15,}"), MASK),
     (re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}"), MASK),
+    (re.compile(r"\bhooks\.slack\.com/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/[A-Za-z0-9]+"), MASK),
     (re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"), MASK),
+    (re.compile(r"\bya29\.[A-Za-z0-9_\-]{20,}"), MASK),
+    (re.compile(r"\bhf_[A-Za-z0-9]{20,}"), MASK),
+    (re.compile(r"\bnpm_[A-Za-z0-9]{20,}"), MASK),
+    # 阿里云 AccessKey ID / 腾讯云 SecretId 前缀。
+    (re.compile(r"\bLTAI[A-Za-z0-9]{12,}"), MASK),
+    (re.compile(r"\bAKID[A-Za-z0-9]{16,}"), MASK),
+    # Azure 共享访问签名。
+    (re.compile(r"(?i)[?&]sig=[A-Za-z0-9%\-_.+/]{20,}"), MASK),
     (re.compile(r"\beyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}"), MASK),
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"), MASK),
-    # 保留 "Bearer " 前缀，只盖住后面的令牌：模型需要知道这里原本是个认证头。
+    # 保留 "Bearer "/"Basic " 前缀，只盖住后面的令牌：模型需要知道这里原本是个认证头。
     (re.compile(r"(?i)\b(bearer\s+)([A-Za-z0-9._\-+/=]{16,})"), r"\1" + MASK),
-    # URL 里的 user:password@ 同样保留结构。
-    (re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://[^/\s:@]+:)([^/\s@]+)@"), r"\1" + MASK + "@"),
+    (re.compile(r"(?i)\b(basic\s+)([A-Za-z0-9+/=]{16,})"), r"\1" + MASK),
+    # URL 里的 user:password@ 同样保留结构。值段不含 `/` 与空白但**允许 `@`**：
+    # 正则贪婪回溯会一路吃到路径分隔符前的最后一个 `@`，口令里带 `@` 时
+    # 不会像旧版那样只掩一半、把残段留在输出里。
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://[^/\s:@]+:)([^/\s]+)@"), r"\1" + MASK + "@"),
 )
 
-# 键名赋值形态：password = "..."、api_key: xxx。值必须同时满足"够长"和
-# "含数字"，否则代码里的 password = "please_change_me" 也会被涂掉。
+# 键名赋值形态：password = "..."、api_key: xxx、--password=xxx。
 #
-# 键名允许带前后缀：`DB_PASSWORD=`、`OPENAI_API_KEY=`、`MYSQL_ROOT_PASSWORD=`
-# 才是真正会出现在 .env 里的写法。只认裸 `password` 的话，`run cat .env`
-# 就是一条绕过 `read` 拒绝的现成通道（文件侧拦得住，内容侧认不出）。
+# 键名本身已是强信号（api_key/password/token/secret），所以值只需"够长"
+# 且非空白，不再要求含数字——`Hunter2Hunter2` 这类 12–15 位口令、
+# 纯字母口令、带 `!@#` 的口令过去全部漏网。字符集放开到非空白可打印串。
+# 键名允许带前后缀（`DB_PASSWORD=`、`OPENAI_API_KEY=`），且允许 `--` 前缀
+# （`mysql --password=xxx` 的 lookbehind 不能被 `-` 卡住）。
 _ASSIGNMENT = re.compile(
-    r"(?i)(?P<head>(?<![A-Za-z0-9_.\-])[A-Za-z0-9_.\-]*"
+    r"(?i)(?P<head>(?<![A-Za-z0-9_.])[A-Za-z0-9_.\-]*"
     r"(?:api[_-]?key|apikey|access[_-]?key|secret[_-]?key|client[_-]?secret"
-    r"|auth[_-]?token|access[_-]?token|refresh[_-]?token|password|passwd)"
-    r"[A-Za-z0-9_.\-]*\s*[:=]\s*)"
-    r"(?P<quote>[\"']?)(?P<value>[A-Za-z0-9_\-+/=.]{16,})(?P=quote)"
+    r"|auth[_-]?token|access[_-]?token|refresh[_-]?token|password|passwd|pwd"
+    r"|token|secret|credential)"
+    r"(?![A-Za-z])\s*[:=]\s*)"
+    r"(?P<quote>[\"']?)(?P<value>[^\s\"']{8,})(?P=quote)"
 )
 
 
 def _mask_assignment(match: re.Match[str]) -> str:
-    value = match.group("value")
-    if not any(char.isdigit() for char in value):
-        return match.group(0)
     quote = match.group("quote")
     return f"{match.group('head')}{quote}{MASK}{quote}"
 

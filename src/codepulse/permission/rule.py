@@ -48,7 +48,8 @@ def normalize_tool(value: str) -> str:
 # 读得到凭据文件 = 密钥直接进入对话历史。这几个名字由代码硬编码拒绝，
 # 不来自任何 yaml：deny 虽然跨层优先，但项目自带的 permissions.yaml 仍能靠
 # 一条更宽的 allow 与它并存——真正不可覆盖的只有这里。
-_SECRET_READ_TOOLS = frozenset({"read", "read_image", "review_ui", "read_document_image", "validate_file"})
+# `search` 也在列：免确认的只读工具，直接把 path 指到凭据文件时同样要挡。
+_SECRET_READ_TOOLS = frozenset({"read", "read_image", "review_ui", "read_document_image", "validate_file", "search"})
 # 模板文件里只有键名没有值，本来就该被读。
 _ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template", ".env.dist"})
 _PRIVATE_KEY_NAMES = frozenset({"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"})
@@ -67,20 +68,36 @@ def _file_name(value: str) -> tuple[str, str]:
     return name, parent
 
 
+def secret_file_name(value: str) -> str | None:
+    """按"最终落到的文件名"判定凭据文件，与具体工具无关。
+
+    供遍历类工具（search/find）在枚举阶段整文件跳过：path 指向目录时权限层
+    挡不住 grep 逐文件读内容，只能靠枚举端把凭据文件排除出候选。
+    """
+    name, parent = _file_name(value)
+    if name == "config.yaml" and parent == ".codepulse":
+        return "项目配置可能含明文密钥"
+    if name == ".env" or (name.startswith(".env.") and name not in _ENV_TEMPLATES):
+        return "环境变量文件可能含凭据（模板文件 .env.example 等不受限）"
+    if name in _PRIVATE_KEY_NAMES or name == "private.key":
+        # 公开证书（.pem/.crt）不在此列：它们不含私钥，读它们是正常需求；
+        # 私钥内容本身还有 secret_guard 的 PEM 形态兜底。
+        return "私钥文件"
+    return None
+
+
 def secret_file_reason(tool: str, value: str) -> str | None:
     """凭据文件的读取理由；命中即 deny，且不受配置覆盖。"""
     if tool not in _SECRET_READ_TOOLS:
         return None
-    name, parent = _file_name(value)
-    if name == "config.yaml" and parent == ".codepulse":
+    reason = secret_file_name(value)
+    if reason is None:
+        return None
+    if reason.startswith("项目配置"):
         return "内置规则：项目配置可能含明文密钥，禁止直接读取；需要查看结构请用设置界面"
-    if name == ".env" or (name.startswith(".env.") and name not in _ENV_TEMPLATES):
+    if reason.startswith("环境变量"):
         return "内置规则：环境变量文件可能含凭据，禁止直接读取；模板文件（.env.example 等）不受限"
-    if name in _PRIVATE_KEY_NAMES or name == "private.key":
-        # 公开证书（.pem/.crt）不在此列：它们不含私钥，读它们是正常需求；
-        # 私钥内容本身还有 secret_guard 的 PEM 形态兜底。
-        return "内置规则：私钥文件禁止读取"
-    return None
+    return "内置规则：私钥文件禁止读取"
 
 
 @dataclass(frozen=True)

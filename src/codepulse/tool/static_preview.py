@@ -26,6 +26,20 @@ class _Handler(SimpleHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    # 预览服务的根是"入口 HTML 所在的整个目录"（2026-11-17 审计 P2-10），
+    # 页面脚本与该目录下所有文件同源——没有扩展名白名单时，`fetch('/id_rsa')`
+    # 或 `fetch('/secrets.json')` 都是 200，还能用 <img src> 把内容外带。
+    # 静态页面只可能引用这些资源类型；`.py`、`.env`、密钥、数据库等
+    # 一律 403。
+    ALLOWED_SUFFIXES = frozenset({
+        '.html', '.htm', '.css', '.js', '.mjs', '.json', '.map', '.txt', '.xml',
+        '.svg', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.ico',
+        '.woff', '.woff2', '.ttf', '.otf', '.eot',
+        '.mp3', '.mp4', '.webm', '.ogg', '.wav',
+        '.wasm', '.glb', '.gltf', '.obj', '.mtl', '.fbx', '.hdr', '.ktx2',
+        '.csv', '.md', '.vtt',
+    })
+
     def handle_one_request(self):
         try:
             super().handle_one_request()
@@ -56,15 +70,32 @@ class _Handler(SimpleHTTPRequestHandler):
         if not self._host_allowed():
             self.send_error(403, 'Host not allowed')
             return None
-        target = Path(self.translate_path(self.path)).resolve()
+        try:
+            target = Path(self.translate_path(self.path)).resolve()
+        except (ValueError, OSError):
+            # `%00` 等畸形路径在 translate/resolve 阶段抛 ValueError；
+            # 给 400 而不是让 traceback 冒到宿主控制台。
+            self.send_error(400, 'Invalid request path')
+            return None
         root = Path(self.directory).resolve()
         if not target.is_relative_to(root) or any(part.startswith('.') for part in target.relative_to(root).parts):
             self.send_error(403)
+            return None
+        if target.is_file() and target.suffix.lower() not in self.ALLOWED_SUFFIXES:
+            self.send_error(403, 'File type not served by static preview')
             return None
         return super().send_head()
 
     def end_headers(self):
         self.send_header('Cache-Control', 'no-store')
+        # 一律限本源：预览页不需要出网，connect-src 'self' 掐断 fetch/XHR 外带，
+        # default-src 'self' 掐断 <img>/<script> 指向第三方（外带通道的最后一环）。
+        # 代价是引用 CDN 资源的页面在预览里加载不出来——预览以安全优先，
+        # 需要真联网验收时用 browser 工具打开线上地址。
+        self.send_header('Content-Security-Policy',
+                         "default-src 'self'; connect-src 'self'; img-src 'self' data:; "
+                         "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
+                         "form-action 'self'; object-src 'none'; frame-ancestors 'self'")
         super().end_headers()
 
 

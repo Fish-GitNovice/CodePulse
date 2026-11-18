@@ -86,7 +86,7 @@ def test_redact_masks_credential_shapes_without_touching_normal_text():
         "aws = AKIAIOSFODNN7EXAMPLE\n"
         "token: ghp_0123456789abcdefghijklmnopqrstuvwx\n"
         "url = https://bob:hunter2pass@example.test/x\n"
-        "请把 password = \"please_change_me_later\" 改成强口令\n"
+        "请把 password = \"Hunter2Hunter2\" 改成强口令\n"
         "普通正文：hello world\n"
     )
     masked, hits = secret_guard.redact(text)
@@ -96,9 +96,14 @@ def test_redact_masks_credential_shapes_without_touching_normal_text():
     assert "hunter2pass" not in masked
     assert "https://bob:" in masked
     assert hits >= 4
-    # 无数字的长串是文案而不是凭据，保持原样。
-    assert "please_change_me_later" in masked
+    # 键名本身已是强信号：password= 后面的 8+ 字符值一律掩码，不再要求
+    # 含数字（2026-11-17 审计 H-2：`Hunter2Hunter2` 这类 12-15 位口令与
+    # 纯字母口令过去全部漏网）。宁可在占位符上多掩一次，也不漏真口令。
+    assert "Hunter2Hunter2" not in masked
     assert "普通正文：hello world" in masked
+    # 无键名前缀的普通文本不受影响。
+    plain, plain_hits = secret_guard.redact("normal prose without keys: hello world")
+    assert plain_hits == 0
 
 
 @pytest.mark.asyncio

@@ -28,12 +28,19 @@ from .types import Skill
 DEFAULT_TRUST_PATH = userdirs.path("skill_trust.yaml")
 
 
-def skill_fingerprint(skill: Skill) -> str:
+def skill_fingerprint(skill: Skill, *, body: str | None = None) -> str:
+    """计算项目级 Skill 的信任指纹。
+
+    ``body`` 用于"磁盘现值"复核：信任批准时指纹取扫描快照，而 load_skill
+    激活时会热读最新正文——把现值传进来重新计算，正文在批准后被改动过
+    （git pull / 切分支 / 手改）就会得到不同指纹，激活被拒绝（2026-11-17
+    审计 H-6）。默认取快照，保持批准路径的行为不变。
+    """
     payload = {
         "name": skill.meta.name,
         "mode": skill.meta.mode,
         "allowed_tools": sorted(skill.meta.allowed_tools),
-        "body": skill.prompt_body,
+        "body": skill.prompt_body if body is None else body,
         "tools": [
             {
                 "name": spec.name,

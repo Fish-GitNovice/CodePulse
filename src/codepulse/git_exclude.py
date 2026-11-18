@@ -77,10 +77,24 @@ def _exclude_path(root: Path) -> Path | None:
     return target
 
 
-def _has_pattern(text: str) -> bool:
+def _has_pattern(text: str, pattern: str = PATTERN) -> bool:
+    """exclude 文件里是否已有等价于 ``pattern`` 的行。
+
+    目录模式的尾斜杠可有可无（``.codepulse`` 与 ``.codepulse/`` 等价）；
+    其余模式按整行精确比较，避免把 ``.codepulse.yaml`` 误判成已被
+    ``.codepulse/`` 规则覆盖——那条规则只匹配目录。
+    """
+    wanted = pattern.rstrip("/")
     for line in text.splitlines():
         stripped = line.strip()
-        if stripped and not stripped.startswith("#") and stripped.rstrip("/") == ".codepulse":
+        if not stripped or stripped.startswith("#"):
+            continue
+        candidate = stripped.rstrip("/")
+        if wanted == ".codepulse" and candidate == ".codepulse":
+            return True
+        if pattern.endswith("/") and candidate == wanted:
+            return True
+        if not pattern.endswith("/") and stripped == pattern:
             return True
     return False
 
@@ -107,13 +121,16 @@ def ensure_ignored(path: str | Path, pattern: str = PATTERN) -> bool:
         text = ""
     except (OSError, UnicodeError):
         return False
-    if not _has_pattern(text):
+    if not _has_pattern(text, pattern):
         try:
             exclude.parent.mkdir(parents=True, exist_ok=True)
             with exclude.open("a", encoding="utf-8", newline="\n") as stream:
                 if text and not text.endswith("\n"):
                     stream.write("\n")
-                stream.write(pattern.rstrip("/") + "/\n")
+                if not pattern.endswith("/"):
+                    stream.write(pattern + "\n")
+                else:
+                    stream.write(pattern.rstrip("/") + "/\n")
         except OSError:
             return False
     relative = relative_path(root, target)

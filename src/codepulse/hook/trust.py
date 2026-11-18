@@ -35,13 +35,32 @@ def needs_trust(rule: Rule) -> bool:
 
 
 def rule_fingerprint(rule: Rule) -> str:
-    payload: dict = {"name": rule.name, "event": str(rule.event), "type": rule.action.type}
+    # 触发条件与行为开关也在指纹内（2026-11-17 审计 P2-1）：改 `if:` 扩大触发面、
+    # 加 `reject: true` 让 stdout 变成回灌模型的否决原因、调大 timeout、
+    # 换 header 值（换数据去向），任何一处都必须重新确认。
+    condition = rule.condition
+    payload: dict = {
+        "name": rule.name,
+        "event": str(rule.event),
+        "type": rule.action.type,
+        "condition": None if condition is None else {
+            "mode": condition.mode,
+            # matcher 用 str() 归一化：四种实现（=exact / ~regex / !not / glob）
+            # 的 __str__ 都还原成规则串写法，指纹与 YAML 写法解耦。
+            "atoms": [[atom.field, str(atom.matcher)] for atom in condition.atoms],
+        },
+        "only_once": rule.only_once,
+        "is_async": rule.is_async,
+        "timeout": rule.timeout,
+        "reject": rule.reject,
+    }
     if rule.action.shell is not None:
         payload["command"] = rule.action.shell.command
     if rule.action.http is not None:
         http = rule.action.http
-        # header 值经常是静态 token：改动它等于换了数据去向，一并纳入指纹
-        # （代价是轮换密钥要重新确认一次，宁可多问不可漏放）。
+        # header 键值对都纳入指纹：键决定写什么头，值经常是静态 token，
+        # 改动它等于换了数据去向（代价是轮换密钥要重新确认一次，
+        # 宁可多问不可漏放）。
         payload.update({
             "url": http.url,
             "method": http.method,
@@ -55,7 +74,7 @@ def rule_fingerprint(rule: Rule) -> str:
             "agent_name": rule.action.subagent.agent_name,
             "prompt": rule.action.subagent.prompt,
         })
-    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 

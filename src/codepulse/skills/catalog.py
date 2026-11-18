@@ -35,6 +35,14 @@ class Catalog:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._by_name: dict[str, Skill] = {}
+        # 信任门上下文：由 load_catalog_with_pending 填写。带上下文的 reload()
+        # 会重走信任拆分，未确认的项目级 Skill 只出现在 pending——2026-11-17
+        # 审计 H-5：旧的 reload() 全量替换，install_skill 一次就把项目里从未
+        # 确认的 Skill（含可执行 tool.json）放进可用清单，/skill allow 形同虚设。
+        self.trust_path: Path | None = None
+        self.work_dir: Path | None = None
+        self.user_dir: Path | None = None
+        self.pending: list[Skill] = []
 
     @classmethod
     def load(cls, work_dir: str | Path, *, user_dir: Path | None = None) -> "Catalog":
@@ -78,7 +86,32 @@ class Catalog:
             self._by_name = {skill.meta.name: skill for skill in skills}
 
     def reload(self, work_dir: str | Path, *, user_dir: Path | None = None) -> None:
+        """重扫三层目录；信任上下文存在时未确认的项目级 Skill 仍停在 pending。
+
+        install_skill 与宿主共用同一个 catalog 对象，安装后靠这里刷新清单。
+        """
         self.replace_all(scan_skills(work_dir, user_dir=user_dir))
+        self.work_dir = Path(work_dir)
+        if user_dir is not None:
+            self.user_dir = user_dir
+        self.pending = []
+        if self.trust_path is None:
+            return
+        from . import trust as skill_trust
+
+        root = str(Path(self.work_dir).resolve())
+        kept: list[Skill] = []
+        pending: list[Skill] = []
+        trust = skill_trust.load_trust(self.trust_path)
+        for skill in list(self.list()):
+            if skill.source is SkillSource.PROJECT and not skill_trust.is_trusted(
+                trust, root, skill.meta.name, skill_trust.skill_fingerprint(skill)
+            ):
+                pending.append(skill)
+            else:
+                kept.append(skill)
+        self.replace_all(kept)
+        self.pending = pending
 
     def validate_tools(self, registry: ToolLookup) -> list[ValidationIssue]:
         """fail-fast 依赖检查：allowed_tools 引用的工具必须已注册。"""
@@ -139,6 +172,9 @@ def load_catalog_with_pending(
     与 hooks 信任门同构（见 hook/trust.py）：`.codepulse/skills` 随仓库分发，
     正文会注入对话、tool.json 是外部可执行脚本，确认前一律停用；信任记录
     只落在用户目录。内置与用户级 Skill 不经过信任门。
+
+    返回的 catalog 带着信任上下文：之后任何一次 `reload()`（install_skill
+    之后的清单刷新）都会重走同一套拆分，未确认的 Skill 只会回到 pending。
     """
     from . import trust as skill_trust
 
@@ -156,4 +192,8 @@ def load_catalog_with_pending(
             kept.append(skill)
     catalog = Catalog()
     catalog.replace_all(kept)
+    catalog.trust_path = Path(trust_path) if trust_path is not None else skill_trust.DEFAULT_TRUST_PATH
+    catalog.work_dir = Path(work_dir)
+    catalog.user_dir = user_dir
+    catalog.pending = pending
     return catalog, pending

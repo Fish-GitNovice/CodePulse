@@ -60,18 +60,51 @@ CREDENTIAL_NAMES = frozenset({
     "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
     "AWS_SECURITY_TOKEN", "AWS_BEARER_TOKEN_BEDROCK",
     "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_API_KEY", "GCLOUD_API_KEY",
-    "GITHUB_TOKEN", "GH_TOKEN", "GITLAB_TOKEN", "NPM_TOKEN", "PYPI_TOKEN",
-    "TWINE_PASSWORD", "DOCKER_AUTH_CONFIG", "PGPASSWORD", "MYSQL_PWD",
-    "SSH_AUTH_SOCK", "GIT_ASKPASS", "NETRC", "ANSIBLE_VAULT_PASSWORD",
-    "DATABASE_URL", "DB_URL", "REDIS_URL", "SENTRY_AUTH_TOKEN",
+    "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_PAT", "GITLAB_TOKEN", "GITLAB_PAT",
+    "NPM_TOKEN", "PYPI_TOKEN", "_AUTHTOKEN",
+    "TWINE_PASSWORD", "DOCKER_AUTH_CONFIG", "PGPASSWORD", "PGPASSFILE",
+    "MYSQL_PWD", "SSH_AUTH_SOCK", "GIT_ASKPASS", "NETRC",
+    "ANSIBLE_VAULT_PASSWORD", "DATABASE_URL", "DB_URL", "REDIS_URL",
+    "SENTRY_AUTH_TOKEN",
+    # 裸名：用户/供应商把变量就叫这个（2026-11-17 审计 H-3 实测漏判）。
+    "TOKEN", "ACCESS_TOKEN", "AUTH_TOKEN", "REFRESH_TOKEN",
+    "PASSWORD", "PASSWD", "SECRET", "API_KEY", "APIKEY",
+    "CREDENTIALS", "CREDENTIAL",
 })
 # 后缀族：OPENAI_API_KEY、HF_TOKEN、DASHSCOPE_API_KEY 都被这几条覆盖。
+# `_KEY` 单独成族：OPENAI_KEY / ANTHROPIC_KEY 这类没有 `_API_` 中缀的写法；
+# 代价是 CACHE_KEY / LICENSE_KEY 也被算作凭据——宁严勿宽（审计 H-3）。
 CREDENTIAL_SUFFIXES = (
     "_API_KEY", "_APIKEY", "_ACCESS_KEY", "_SECRET_KEY", "_SECRET",
     "_TOKEN", "_PASSWORD", "_PASSWD", "_CREDENTIALS", "_PRIVATE_KEY",
+    "_KEY", "_PASS", "_PWD", "_DSN", "_CONNECTION_STRING", "_AUTH",
 )
 # 少数凭据靠前缀标记（没有统一后缀）。
 CREDENTIAL_PREFIXES = ("AWS_SECRET", "AWS_SESSION")
+
+# `http://user:pass@proxy:8080` 的 scheme 段（userinfo 单独算：口令里可能带 `@`）。
+_PROXY_SCHEME = re.compile(r"^(?:[a-z][a-z0-9+.\-]*://)?", re.I)
+
+
+def _strip_proxy_userinfo(value: str) -> str:
+    """剥掉代理 URL 的 userinfo 段，保留 host[:port][/path]。
+
+    口令里允许出现 `@`，所以 userinfo 取"authority 内最后一个 `@` 之前"的
+    全段（host 本身不可能含 `@`）——`alice:p@w@proxy:443` → `https://proxy:443`。
+    """
+    match = _PROXY_SCHEME.match(value)
+    scheme_end = match.end() if match else 0
+    head = value[scheme_end:]
+    slash = head.find("/")
+    authority = head if slash == -1 else head[:slash]
+    at = authority.rfind("@")
+    if at == -1:
+        return value
+    return value[:scheme_end] + authority[at + 1:] + head[len(authority):]
+
+# 代理变量名（含小写族）：下发前剥 userinfo。
+_PROXY_KEYS = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                         "http_proxy", "https_proxy", "all_proxy"})
 
 
 def is_credential(name: str) -> bool:
@@ -94,6 +127,8 @@ def runtime_environment(base: Mapping[str, str] | None = None) -> dict[str, str]
             continue
         if is_credential(key):
             continue
+        if key in _PROXY_KEYS or key.lower() in _PROXY_KEYS:
+            value = _strip_proxy_userinfo(value)
         env[key] = value
     return env
 

@@ -20,8 +20,8 @@ from urllib.parse import urlsplit
 import yaml
 
 from . import config_trust, git_exclude, userdirs
-from .child_env import ENV_REF_PATTERN, is_credential
-from .secret_guard import register_secret
+from .child_env import ENV_REF_PATTERN, filtered_environment, is_credential
+from .secret_guard import redact, register_secret
 from .provider_catalog import (
     CAP_THINKING,
     provider_keys,
@@ -155,7 +155,12 @@ class Config:
 
 @dataclass(frozen=True)
 class MCPServerConfig:
-    """A validated external MCP server definition."""
+    """A validated external MCP server definition.
+
+    ``enabled`` 是唯一的"用户开关"：停用的条目仍然留在配置里（名字被占用，
+    重名添加会被拒绝），但不会进入任何连接路径。它**不参与信任指纹**——
+    关掉再打开不该让用户重新确认一次来源。
+    """
 
     name: str
     type: Literal["stdio", "http"]
@@ -164,6 +169,7 @@ class MCPServerConfig:
     env: dict[str, str] = field(default_factory=dict)
     url: str = ""
     headers: dict[str, str] = field(default_factory=dict)
+    enabled: bool = True
 
 
 _PROTOCOLS = ("anthropic", "openai", "openai-compat")
@@ -324,6 +330,10 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
     POSIX 下临时文件以 0600 创建：配置可能含密钥或 MCP 定义，
     替换后的正式文件沿用临时文件的 inode，权限随之保留。
+    Windows 上 `chmod` 是空操作，可见性完全由继承的 ACL 决定——
+    漫游配置或宽松父目录会让其他账户读到明文凭据，所以落盘后用
+    `icacls` 显式裁掉继承、只授当前账户（失败仅告警：能写入配置
+    比权限完美更重要，2026-11-17 审计 P0-1）。
     """
     import tempfile
 
@@ -337,15 +347,43 @@ def _atomic_write_text(path: Path, text: str) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(name, path)
+        if os.name == "nt":
+            _restrict_windows_acl(path)
     finally:
         Path(name).unlink(missing_ok=True)
 
 
-def upsert_mcp_server(root: str | Path, name: str, definition: dict[str, Any]) -> None:
-    """把一个 MCP server 写入项目级 .codepulse.yaml（保留文件其余内容），原子写。
+def _restrict_windows_acl(path: Path) -> None:
+    account = os.environ.get("USERNAME") or ""
+    if not account:
+        return
+    principal = f"{os.environ.get('USERDOMAIN', '')}\\{account}" if os.environ.get("USERDOMAIN") else account
+    import logging
+    import subprocess
+    import sys
+    try:
+        result = subprocess.run(
+            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{principal}:F"],
+            capture_output=True, timeout=10, check=False,
+            env=filtered_environment(),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode != 0:
+            logging.getLogger(__name__).warning(
+                "无法收紧 %s 的访问权限（icacls 退出码 %d）", path, result.returncode)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logging.getLogger(__name__).warning("无法收紧 %s 的访问权限：%s", path, exc)
 
-    供 /mcp add 使用：写入前做与 load_mcp_servers 一致的基础校验，
-    避免把明显非法的定义落盘。
+
+def upsert_mcp_server(root: str | Path, name: str, definition: dict[str, Any], *,
+                      user_config: str | Path | None = None, layer: str = "project") -> None:
+    """把一个 MCP server 写入某一层配置（保留文件其余内容），原子写。
+
+    默认写项目级 ``.codepulse.yaml``（/mcp add 的历史语义）；``layer="user"``
+    写用户级 config.yaml，供连接器面板编辑跨项目的条目——不改层写的话，编辑一个
+    用户级条目会在项目层落一份同名副本，把原条目永久遮蔽掉。
+
+    写入前做与 load_mcp_servers 一致的基础校验，避免把明显非法的定义落盘。
     """
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", name):
         raise ValueError("服务器名只能包含字母、数字、下划线或短横线（1~100 位）")
@@ -356,21 +394,39 @@ def upsert_mcp_server(root: str | Path, name: str, definition: dict[str, Any]) -
         raise ValueError("stdio 类型必须提供 command")
     if kind == "http" and not valid_mcp_url(str(definition.get("url", ""))):
         raise ValueError("http 类型的 url 必须是不含账号密码的 http(s) 地址")
-    path = Path(root) / ".codepulse.yaml"
+    if not isinstance(definition.get("enabled", True), bool):
+        raise ValueError("enabled 必须是 true 或 false")
+    if layer == "project":
+        path = Path(root) / ".codepulse.yaml"
+    elif layer == "user":
+        path = user_config_path(user_config)
+    else:
+        raise ValueError("layer 必须是 project 或 user")
+    # 缺省即启用：不把 `enabled: true` 写进配置，YAML 里只留真正需要表达的键。
+    definition = dict(definition)
+    if definition.get("enabled", True):
+        definition.pop("enabled", None)
     data: dict[str, Any] = {}
     if path.exists():
         try:
             loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
         except yaml.YAMLError as exc:
-            raise ValueError(f"现有 .codepulse.yaml 无法解析，请先手动修复：{exc}") from exc
+            raise ValueError(f"现有 {path.name} 无法解析，请先手动修复：{exc}") from exc
         if loaded is not None:
             if not isinstance(loaded, dict):
-                raise ValueError("现有 .codepulse.yaml 顶层必须是键值映射")
+                raise ValueError(f"现有 {path.name} 顶层必须是键值映射")
             data = loaded
     servers = data.setdefault("mcp_servers", {})
     if not isinstance(servers, dict):
         raise ValueError("现有 mcp_servers 段必须是键值映射")
     servers[name] = definition
+    # 2026-11-17 审计 P0-1：根级 .codepulse.yaml 可能被 git 跟踪，/mcp add 的
+    # 明文 env/headers 一写进去 `git add .` 就推到远端。写前先把它加进本地排除，
+    # 再做与 save_providers 同款的明文凭据守卫（被跟踪的文件直接拒绝明文）。
+    from . import git_exclude
+    git_exclude.ensure_ignored(path, pattern=path.name)
+    _guard_secret_write(path, data)
+    path.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
 
 
@@ -400,6 +456,47 @@ def remove_mcp_server(root: str | Path, name: str, *, user_config: str | Path | 
     if name not in data["mcp_servers"]:
         return False
     del data["mcp_servers"][name]
+    _atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+    return True
+
+
+def set_mcp_server_enabled(root: str | Path, name: str, enabled: bool, *,
+                           user_config: str | Path | None = None,
+                           layer: str = "project") -> bool:
+    """把某层里的一个 MCP server 标记为启用/停用；返回是否真的改到了。
+
+    只动 ``mcp_servers[name].enabled`` 一个键：command/args/env/headers 原样保留
+    ——停用是"先别连"，不是"删掉重填"。启用时把这个键**摘掉**（缺省即启用），
+    配置里就不会留一地的 ``enabled: true``。
+
+    与 ``remove_mcp_server`` 同一种失败口径：文件读不出来、层级写错、名字不存在
+    都返回 False，由调用方提示"配置文件可能已被外部改动"，不抛异常给界面层。
+    """
+    if layer == "project":
+        path = Path(root) / ".codepulse.yaml"
+    elif layer == "user":
+        path = user_config_path(user_config)
+    else:
+        raise ValueError("layer 必须是 project 或 user")
+    if not path.exists():
+        return False
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return False
+    if not isinstance(data, dict) or not isinstance(data.get("mcp_servers"), dict):
+        return False
+    definition = data["mcp_servers"].get(name)
+    if not isinstance(definition, dict):
+        return False
+    if enabled:
+        if "enabled" not in definition:
+            return True   # 本来就是启用状态，不必重写文件
+        definition.pop("enabled")
+    else:
+        if definition.get("enabled") is False:
+            return True
+        definition["enabled"] = False
     _atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
     return True
 
@@ -655,6 +752,23 @@ def _plaintext_secret_fields(data: dict[str, Any]) -> list[str]:
     video = data.get("video_generation")
     if isinstance(video, dict) and plain(video.get("auth_password")):
         found.append("video_generation.auth_password")
+    # MCP 定义：env / headers 里的明文凭据同样会随仓库外带（2026-11-17 审计
+    # P0-1）。键名凭 `is_credential` 判定；无凭据字样的值再用 secret_guard 的
+    # 形态规则兜一层（sk-/AKIA/PEM 等认得出前缀的串不落到明文）。
+    servers = data.get("mcp_servers")
+    for server_name, item in (servers or {}).items() if isinstance(servers, dict) else ():
+        if not isinstance(item, dict):
+            continue
+        for field in ("headers", "env"):
+            values = item.get(field)
+            if not isinstance(values, dict):
+                continue
+            for key, value in values.items():
+                if not plain(value):
+                    continue
+                if is_credential(str(key)) or _SECRET_HEADER.search(str(key)) \
+                        or redact(str(value))[1] > 0:
+                    found.append(f"mcp_servers.{server_name}.{field}.{key}")
     return found
 
 
@@ -703,19 +817,25 @@ def load(path: str | Path, *, project_root: str | Path | None = None,
 
 
 def apply_config_trust(data, *, path: str | Path, project_root: str | Path | None,
-                       trust_path: str | Path | None = None):
+                       trust_path: str | Path | None = None, dropped: list[str] | None = None):
     """Apply the project-config routing trust gate and warn about dropped fields.
 
     Only the exact ``<project>/.codepulse/config.yaml`` is gated; user-level
     global configs and plain parser inputs pass through unchanged.
+
+    ``dropped`` is an optional out-parameter: callers that must explain *why* a
+    field is missing (the video/image tools) collect the field names here instead
+    of only leaving a warning on stderr that the chat model never sees.
     """
     if project_root is None or not _same_path(path, project_config_path(project_root)):
         return data
     approved = config_trust.trusted_sections(config_trust.load_trust(trust_path), project_root, data)
     if approved == config_trust.ROUTING_SECTIONS:
         return data
-    data, dropped = config_trust.sanitize(data, approved=approved)
-    for field in dropped:
+    data, dropped_fields = config_trust.sanitize(data, approved=approved)
+    if dropped is not None:
+        dropped.extend(dropped_fields)
+    for field in dropped_fields:
         print(
             f"[config] warning: 项目配置 {Path(path)} 中的 {field} 未受信任，已忽略；"
             "请确认仓库可信后，在桌面端「设置 → 模型」中保存一次以记录信任",
@@ -1021,11 +1141,32 @@ def mcp_server_names(root: str | Path, *, user_config: str | Path | None = None)
     return names
 
 
-def load_mcp_servers(root: str | Path, *, user_config: str | Path | None = None) -> list[MCPServerConfig]:
+def _read_mcp_enabled(raw: dict[str, Any]) -> bool:
+    """解析 ``enabled``：只有明确写成假值才算停用。
+
+    手写 YAML 里 ``enabled`` 可能写成 ``false`` / ``"no"`` / ``0``。读不懂的值
+    一律按启用处理——把一条用户以为在用的服务静默摘掉，比多连一次严重得多。
+    """
+    value = raw.get("enabled", True)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() not in {"false", "no", "off", "0", "disabled"}
+    return True
+
+
+def load_mcp_servers(root: str | Path, *, user_config: str | Path | None = None,
+                     include_disabled: bool = False) -> list[MCPServerConfig]:
     """Load user/project MCP servers; invalid entries are isolated and skipped.
 
     Project entries replace user entries by server name. Values in env/headers
     expand only ``${VAR}``; command, args and names remain literal.
+
+    默认**不返回** ``enabled: false`` 的条目：连接路径（运行时、CLI、TUI、
+    定时任务）都直接用这个函数取要连什么，不该各自记得再过滤一遍。管理界面
+    （设置页 / 连接器面板）要看到停用项，显式传 ``include_disabled=True``。
     """
     project_root = Path(root).resolve()
     user_path = user_config_path(user_config)
@@ -1043,6 +1184,9 @@ def load_mcp_servers(root: str | Path, *, user_config: str | Path | None = None)
         if kind not in {"stdio", "http"}:
             print(f"[mcp] warning: skip server {name}: type must be stdio or http", file=sys.stderr)
             continue
+        enabled = _read_mcp_enabled(raw)
+        if not enabled and not include_disabled:
+            continue
         if kind == "stdio":
             command = raw.get("command")
             args = raw.get("args", [])
@@ -1056,7 +1200,7 @@ def load_mcp_servers(root: str | Path, *, user_config: str | Path | None = None)
             if not isinstance(env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
                 print(f"[mcp] warning: skip server {name}: env must be a string map", file=sys.stderr)
                 continue
-            servers.append(MCPServerConfig(name, "stdio", command=command, args=tuple(args), env={k: _expand_mcp_value(v, name, "env") for k, v in env.items()}))
+            servers.append(MCPServerConfig(name, "stdio", command=command, args=tuple(args), env={k: _expand_mcp_value(v, name, "env") for k, v in env.items()}, enabled=enabled))
         else:
             url = raw.get("url")
             headers = raw.get("headers", {})
@@ -1066,5 +1210,5 @@ def load_mcp_servers(root: str | Path, *, user_config: str | Path | None = None)
             if not isinstance(headers, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in headers.items()):
                 print(f"[mcp] warning: skip server {name}: headers must be a string map", file=sys.stderr)
                 continue
-            servers.append(MCPServerConfig(name, "http", url=url, headers={k: _expand_mcp_value(v, name, "headers") for k, v in headers.items()}))
+            servers.append(MCPServerConfig(name, "http", url=url, headers={k: _expand_mcp_value(v, name, "headers") for k, v in headers.items()}, enabled=enabled))
     return servers

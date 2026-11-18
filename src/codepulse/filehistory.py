@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .llm import Message
 from .memory.manager import atomic_write
+from .permission.rule import secret_file_name
 from .sessions import _message_from_dict, _message_to_dict, get_session_file_path
 from .checkpoint_store import MessageStore
 from .mutations import file_lock, path_lock
@@ -50,6 +51,49 @@ class FileHistory:
             self.tracked = raw if isinstance(raw, dict) else {name: None for name in raw}
         except (OSError, ValueError, KeyError, TypeError):
             pass
+        self._purge_credential_backups()
+
+    def _is_secret_name(self, name: str) -> bool:
+        try:
+            return secret_file_name(str(self._path(name))) is not None
+        except (OSError, ValueError):
+            return False
+
+    def _purge_credential_backups(self) -> None:
+        """把凭据文件从检查点里整体摘除，并删掉历史版本留下的明文 .bak。
+
+        2026-11-17 审计 H-4：Agent 改一次 `.env`，原文件的全部密钥就被
+        全量复制进项目内的会话目录（无 ACL、随同步盘外带），且 `read`
+        可以直接读回。修复分两半：此后凭据文件不再入检查点（见
+        _track_edit / _make_snapshot）；启动时把旧检查点里的凭据条目
+        连同它们的 .bak 一并清掉。备份名不再被任何快照引用即视为孤儿，
+        与 MAX_SNAPSHOTS 裁剪留下的孤儿同类。
+        """
+        referenced: set[str] = set()
+        changed = False
+        for snapshot in self.snapshots:
+            kept = {name: bak for name, bak in snapshot.backups.items()
+                    if not self._is_secret_name(name)}
+            if len(kept) != len(snapshot.backups):
+                snapshot.backups = kept
+                changed = True
+            referenced.update(value for value in kept.values() if value)
+        kept_tracked = {name: bak for name, bak in self.tracked.items()
+                        if not self._is_secret_name(name)}
+        if len(kept_tracked) != len(self.tracked):
+            self.tracked = kept_tracked
+            changed = True
+        referenced.update(value for value in self.tracked.values() if value)
+        try:
+            for item in self.directory.glob("*.bak"):
+                if item.name not in referenced:
+                    item.unlink(missing_ok=True)
+                    changed = True
+        except OSError:
+            logging.getLogger(__name__).warning("清理检查点孤儿备份失败", exc_info=True)
+            changed = False
+        if changed:
+            self.save()
 
     def _path(self, path: str | Path) -> Path:
         path = Path(path)
@@ -97,6 +141,11 @@ class FileHistory:
         backups: dict[str, str | None] = {}
         skipped: list[str] = []
         for name in self.tracked:
+            if self._is_secret_name(name):
+                # 凭据文件从此不进检查点：明文备份等于把密钥复制到会话目录。
+                # 从 tracked 摘除（见下方 tracked 赋值），撤销动作不会碰它。
+                skipped.append(name)
+                continue
             try:
                 backups[name] = self._backup(self._path(name))
             except (OSError, ValueError):
@@ -125,6 +174,12 @@ class FileHistory:
     def _track_edit(self, value):
         path = self._path(value)
         name = str(path.relative_to(self.root))
+        if secret_file_name(str(path)) is not None:
+            # 凭据文件不做检查点（2026-11-17 审计 H-4）：备份是原文件全量
+            # 明文副本，落在项目内、无 ACL；撤销时不恢复它也比复制一份安全。
+            self.tracked.pop(name, None)
+            self.save()
+            return
         backup = self._backup(path)
         # Checkpoints are created before a user turn. Files first touched later
         # were unchanged at all earlier checkpoints, so fill their baselines.

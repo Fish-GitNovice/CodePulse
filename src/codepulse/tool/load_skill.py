@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ..skills import ActiveSkills, Catalog, fresh_body
+from ..skills.types import SkillSource
 from .base import Result, schema
 from .skill_tool import SkillTool
 
@@ -60,6 +61,25 @@ class LoadSkillTool:
             self.active.validate(skill.meta.name, body, **provenance)
         except ValueError as exc:
             return Result(str(exc), True, 'skill_budget_exceeded')
+        # 项目级 Skill 在热读之后复核指纹（2026-11-17 审计 H-6）：批准时记录
+        # 的是扫描快照的指纹，这里若仍按快照比对，正文被 git pull / 手改过的
+        # 未确认内容就会经 fresh_body 注入后续每一轮请求。指纹取磁盘现值
+        # 重算，不一致即拒绝，走 /skill allow 重新确认。
+        if skill.source is SkillSource.PROJECT:
+            from ..skills import trust as skill_trust
+
+            trust_path = getattr(self.catalog, "trust_path", None)
+            work_dir = getattr(self.catalog, "work_dir", None)
+            if trust_path is not None and work_dir is not None:
+                trust = skill_trust.load_trust(trust_path)
+                fingerprint = skill_trust.skill_fingerprint(skill, body=body)
+                root = str(Path(work_dir).resolve())
+                if not skill_trust.is_trusted(trust, root, skill.meta.name, fingerprint):
+                    return Result(
+                        f"Skill {skill.meta.name} 的正文在确认后被改动过（指纹不一致），"
+                        "已拒绝激活；确认新内容请运行 /skill allow " + skill.meta.name,
+                        True, "skill_modified",
+                    )
         try:
             for spec in skill.tool_specs:
                 existing = self.registry.get(spec.name)

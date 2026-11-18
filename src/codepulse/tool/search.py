@@ -14,7 +14,8 @@ from time import monotonic
 from pathlib import Path
 from typing import Any
 
-from ..secret_guard import redact_with_notice
+from ..secret_guard import redact, redact_with_notice
+from ..permission.rule import secret_file_name
 from .base import BaseTool, MAX_CONTENT, MAX_RESULTS, Result, schema
 from .search_cache import file_lists
 from ..permission.sandbox import PathSandbox
@@ -86,6 +87,18 @@ def display_path(file: Path, base: Path | None) -> str:
 
 
 def iter_files(root: Path, *, budget: ScanBudget | None = None) -> Iterator[Path]:
+    """可检索文件的统一入口：沙箱内 + 不在凭据文件名单上。
+
+    grep 在独立子进程里逐文件读内容，权限层只能看到"搜了个目录"，挡不住
+    它翻出 `.env`；所以凭据文件必须在枚举端整文件排除（与 read 的 deny
+    同一套名单，见 permission.rule.secret_file_name）。
+    """
+    for candidate in _iter_paths(root, budget=budget):
+        if secret_file_name(str(candidate)) is None:
+            yield candidate
+
+
+def _iter_paths(root: Path, *, budget: ScanBudget | None = None) -> Iterator[Path]:
     if root.is_file():
         yield root
         return
@@ -236,7 +249,15 @@ class Grep(BaseTool):
         except Exception as exc:
             return Result(f"{type(exc).__name__}: {exc}", True, "search_error")
         payload = {**args, "path": str(self.path(str(root))), "base": str(self.cwd)}
-        return budget.annotate(await search_pool().execute(payload, files))
+        result = budget.annotate(await search_pool().execute(payload, files))
+        # 子进程里登记值脱敏必然失效（_registered 是本进程状态），所以结果
+        # 回到父进程后再复检一遍：形态规则子进程已做过，这里兜住"配置里
+        # 实际在用的那几把 key"——它们恰好是最不能漏的。
+        masked, hits = redact(result.content)
+        if hits:
+            result.content = masked + (f"\n[已脱敏] 输出含 {hits} 处疑似凭据，已替换为 {MASK}；"
+                                       "文件原文未被修改，需要原文请由用户自行查看。")
+        return result
 
 
 def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Result:
@@ -261,6 +282,7 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
             sandbox = PathSandbox(root if root.is_dir() else root.parent)
             candidates = (Path(path) for path in files
                           if sandbox.contains(path) and Path(path).is_file()
+                          and secret_file_name(path) is None
                           and (root.is_dir() or Path(path) == root))
         for count, file in enumerate(candidates, 1):
             relative = file.relative_to(root).as_posix() if root.is_dir() else file.name

@@ -22,6 +22,10 @@ _MODEL_CONTEXT_WINDOWS = [
     # Model Studio lists this model's input tiers through 1M tokens:
     # https://help.aliyun.com/zh/model-studio/model-pricing
     (re.compile(r"(?:^|/)qwen3\.6-flash(?:-\d{4}-\d{2}-\d{2})?(?:-us)?$"), 1_000_000),
+    # 百炼帮助页（2026-11）：deepseek-v4.1-flash-1017 上下文 1,000,000、最大输入
+    # 1,000,000、最大输出 393,216。只认这一族——v4-pro / v3 等窗口未核实，
+    # 继续走 200K 保守兜底，别顺手写成 "deepseek" 全家匹配。
+    (re.compile(r"(?:^|/)deepseek-v4\.1-flash(?:-\d{4}(?:-\d{2}-\d{2})?)?$"), 1_000_000),
     (re.compile(r"(?:^|[-_.])1m(?:$|[-_.])"), 1_000_000),
     ("gpt-4.1", 1_000_000),
     ("gpt-4o", 128_000),
