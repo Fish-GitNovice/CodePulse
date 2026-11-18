@@ -14,12 +14,14 @@ class GenerateVideo(BaseTool):
         "按描述使用设置中的远程 ComfyUI 视频工作流生成并保存一段真实视频。"
         "与生图共用 ComfyUI 服务，聊天模型无需自身支持视频生成。"
         "用户指定秒数时必须传 duration_seconds（如5秒传5），不能只写在提示词里或省略。"
-        "工具按工作流帧率调整生成帧数、裁剪模型补齐帧并核验实际时长；未指定才沿用工作流。"
+        "工具按工作流帧率调整生成帧数（含按秒数推导帧数的表达式节点）、裁剪模型补齐帧并核验实际时长；未指定才沿用工作流。"
         "分辨率和参考图默认沿用视频工作流。"
         "启用 MiniMax 预设后可传 preset=draft/fast/best/cinema，audio=auto/on/off；best 默认5秒无音频。"
         "预设只是默认档位，用户指定尺寸、步数、时长、声音时用 size、steps、duration_seconds、audio 覆盖，不必套用固定档位。"
         "支持 MP4/WebM/MKV；最终扩展名跟随远程实际容器，返回真实本地路径。"
         "不覆盖已有文件；未配置时说明需要配置视频工作流，超时不得盲目重试。"
+        "失败信息已区分配置、地址、连接和远端任务四类，按提示处理即可，不要自己去改配置文件或手写脚本直连 ComfyUI。"
+        "生成一段视频通常要几分钟，等待期间不要重复提交。"
     )
     parameters = schema(["prompt", "path"], prompt="完整视频描述，包括主体动作、镜头运动、场景和风格",
                         path="新视频路径，如 public/videos/intro.mp4；扩展名自动匹配实际输出容器",
@@ -48,7 +50,8 @@ class GenerateVideo(BaseTool):
         # 与生图同理：视频生成是低频重操作，ComfyUI 客户端与 httpx 只在真正
         # 调用时加载，不让一个登记动作拖慢启动。
         from ..comfyui_video import (VIDEO_SUFFIXES, generate_video, load_video_config,
-                                     requested_duration, video_config_path, video_duration)
+                                     requested_duration, video_config_path, video_config_paths,
+                                     video_duration)
         from ..image_generation import ImageGenerationError
         if not args["prompt"].strip() or len(args["prompt"]) > 32000:
             return Result("视频描述需要为 1–32000 字符。", True, "invalid_arguments")
@@ -59,9 +62,18 @@ class GenerateVideo(BaseTool):
         if any(path.with_suffix(suffix).exists() for suffix in VIDEO_SUFFIXES):
             return Result("目标视频文件名已存在，请使用新的文件名。", True, "file_exists")
         try:
-            settings = load_video_config(self.config_path or video_config_path(
-                self.cwd, user_config=self.user_config, fallback=self.fallback_config),
-                project_root=self.cwd, trust_path=self.trust_path)
+            if self.config_path:
+                config_path, fallbacks = self.config_path, ()
+            else:
+                # 工作流留在主配置里；地址被信任门忽略时，允许顺着候选清单借一条
+                # 用户自己写过的地址，别让第一次调用就死在「没有地址」上。
+                candidates = video_config_paths(self.cwd, user_config=self.user_config,
+                                                fallback=self.fallback_config)
+                config_path = video_config_path(self.cwd, user_config=self.user_config,
+                                                fallback=self.fallback_config)
+                fallbacks = [item for item in candidates if item != config_path]
+            settings = load_video_config(config_path, project_root=self.cwd,
+                                         trust_path=self.trust_path, fallbacks=fallbacks)
             if not settings.get("workflow"):
                 return Result("尚未配置视频工作流。请到设置 → 模型 → 视频生成，沿用 ComfyUI 地址并自动读取最近成功的视频工作流，或导入 API 工作流 JSON。", True, "video_generation_not_configured")
             duration = requested_duration(args["prompt"], args.get("duration_seconds"))

@@ -76,6 +76,42 @@ def test_uncertain_timing_rejected_before_submission(video_settings, mode):
         video.apply_duration(graph, '9', 5)
 
 
+def expression_graph(video_settings, expression, operand=5, fps=12):
+    """MiniMax 那种把秒数换成 17k+5 帧的表达式节点。"""
+    graph = deepcopy(video_settings['workflow'])
+    graph['5']['class_type'] = 'MiniMaxH3ImageToVideo'
+    graph['5']['inputs']['length'] = ['frames', 1]
+    graph['frames'] = {'class_type': 'ComfyMathExpression',
+                       'inputs': {'expression': expression, 'values.a': operand}}
+    graph['8']['inputs']['fps'] = fps
+    return graph
+
+
+def test_expression_driven_frames_follow_requested_seconds(video_settings):
+    graph = expression_graph(video_settings,
+                             'max(5, round(a * 12)) + (5 - (max(5, round(a * 12)) % 17)) % 17')
+    video.apply_duration(graph, '9', 8)
+    # 秒数写进表达式操作数，由远端节点自己补到 17k+5 帧。
+    assert graph['frames']['inputs']['values.a'] == 8
+    crop = graph[graph['8']['inputs']['images'][0]]
+    assert crop['inputs']['length'] == 96
+
+
+def test_expression_that_cannot_reach_the_duration_is_rejected(video_settings):
+    graph = expression_graph(video_settings, '5 * 12')  # 只认 5 秒，改写操作数也没用
+    with pytest.raises(ConfigError, match='凑不满'):
+        video.apply_duration(graph, '9', 8)
+    assert graph['frames']['inputs']['values.a'] == 5
+
+
+@pytest.mark.parametrize('expression', ["__import__('os').system('x')", "open('x').read()", "a[0]", ''])
+def test_expression_nodes_are_never_executed(video_settings, expression):
+    graph = expression_graph(video_settings, expression)
+    with pytest.raises(ConfigError):
+        video.apply_duration(graph, '9', 8)
+    assert graph['frames']['inputs']['values.a'] == 5
+
+
 @pytest.mark.parametrize('prompt,expected', [('海浪，5秒，无人物', 5), ('A 5 second video', 5), ('5s ocean', 5), ('Ocean', None)])
 def test_duration_in_tool_prompt_is_not_silently_ignored(prompt, expected):
     assert video.requested_duration(prompt) == expected

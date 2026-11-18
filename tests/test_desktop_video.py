@@ -189,8 +189,10 @@ def test_inline_player_has_poster_and_keeps_picture_at_end(window, mp4):
     assert preview.player.position() < 100
     assert preview.controls.parentWidget() is preview.video
     assert preview.video.rect().contains(preview.position.mapTo(preview.video, QPoint()))
-    assert workspace.folder_button.isVisible()
+    # 视频不占查看栏的左侧：标题只在页签上，文件夹入口在 ⋯ 菜单里。
+    assert not workspace.viewer_name.isVisible()
     assert not workspace.save_button.isVisible()
+    assert workspace.more_button.isVisible()
     assert not workspace.metadata.isVisible()
     menu = workspace.build_file_menu()
     assert [row.text() for row in menu.rows] == ['打开文件夹', '另存为…']
@@ -436,3 +438,79 @@ def test_only_a_playing_video_declares_itself_a_live_surface(window, mp4):
         preview.player.stop()
         preview.player.setSource(QUrl())
 
+
+
+def test_video_card_sits_inside_the_same_stage_margin_as_images(window, mp4):
+    """视频卡片不再贴住面板边缘：四周留白与图片页（各 24）同一档。
+
+    2026-11-18 用户反馈"紧贴着不是很好看"：旧版把画面宽度钉成整页宽，
+    左右直接压到面板边缘，切到图片页（左右各 24）时整块画面会横向跳一下。
+    """
+    from codepulse.desktop.workspace.desktop_video import STAGE_MARGIN
+
+    preview = _open_preview(window, mp4, "stage-margin.mp4")
+    try:
+        geo = preview.video.geometry()
+        assert geo.left() == STAGE_MARGIN, geo
+        assert preview.width() - geo.right() - 1 == STAGE_MARGIN, (preview.width(), geo)
+        assert geo.top() >= STAGE_MARGIN and preview.height() - geo.bottom() - 1 >= STAGE_MARGIN
+        # 画面等比：宽高比忠实于解码出来的那一帧，不被拉伸。
+        image = preview.video.image
+        assert abs(geo.width() / geo.height() - image.width() / image.height()) < .01
+        # 控制条贴住画面底部、宽度与画面同宽，不会伸到卡片外面。
+        assert preview.controls.width() == geo.width()
+        assert preview.controls.geometry().bottom() == geo.height() - 1
+    finally:
+        preview.player.stop()
+        preview.player.setSource(QUrl())
+
+
+def test_video_card_fits_landscape_and_portrait_inside_the_margin(qapp):
+    """横屏、竖屏都留在留白之内：竖屏靠高度收窄，不会顶到面板上下边缘。"""
+    from PySide6.QtGui import QColor, QImage
+
+    from codepulse.desktop.workspace.desktop_video import STAGE_MARGIN, VideoPreview
+
+    preview = VideoPreview()
+    preview.resize(600, 400)
+    try:
+        for width, height in ((1600, 900), (900, 1600)):
+            poster = QImage(width, height, QImage.Format.Format_RGB32)
+            poster.fill(QColor(255, 0, 0))
+            preview.video.image = poster
+            preview._layout_video()
+            geo = preview.video.geometry()
+            assert geo.left() >= STAGE_MARGIN, (width, height, geo)
+            assert preview.width() - geo.right() - 1 >= STAGE_MARGIN, (width, height, geo)
+            assert geo.top() >= STAGE_MARGIN, (width, height, geo)
+            assert preview.height() - geo.bottom() - 1 >= STAGE_MARGIN, (width, height, geo)
+            assert abs(geo.width() / geo.height() - width / height) < .02, (width, height, geo)
+    finally:
+        preview.close()
+        preview.deleteLater()
+
+
+def test_video_tab_keeps_the_viewer_bar_title_free_and_gives_it_back(window, mp4):
+    """视频页不占查看栏左侧；切回文本页要把文件名还回来，而不是留一个「…」。
+
+    标题曾经靠自身宽度算省略：某次量到 0 宽就写成「…」，sizeHint 跟着变窄，
+    布局再也不给它空间——文件名从此只剩省略号。
+    """
+    workspace = window.file_workspace
+    video = window.project / 'clip.mp4'
+    video.write_bytes(mp4)
+    workspace.open_file(video)
+    wait_for(lambda: workspace._preview_kind == 'video')
+    assert not workspace.viewer_name.isVisible()
+    assert workspace.viewer_bar.isVisible()
+    assert workspace.more_button.isVisible()
+    assert not workspace.metadata.isVisible()
+
+    text = window.project / 'viewer_header_title_check.txt'
+    text.write_text('标题', encoding='utf-8')
+    workspace.open_file(text)
+    wait_for(lambda: workspace._preview_kind == 'text')
+    wait_for(lambda: workspace.viewer_name.isVisible())
+    name = workspace.viewer_name
+    assert name.text() == text.name
+    assert name.width() > 40, name.width()

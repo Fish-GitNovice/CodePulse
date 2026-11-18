@@ -107,17 +107,26 @@ class MappingSnapshot:
         self._mappings.clear()
 
 
+def image_config_paths(root, *, user_config=None, fallback=None, scope=None):
+    """图片/视频配置的候选文件，按优先级：项目 → 用户 → 显式回退。
+
+    生成工具只在第一个候选里取工作流，地址被信任门忽略时可以顺着这份清单往下
+    借一条用户自己写过的地址，而不是让一次生成直接失败。
+    """
+    from .model_scope import GLOBAL, normalize
+    paths = ([user_config_path(user_config)] if normalize(scope) == GLOBAL
+             else [project_config_path(root), user_config_path(user_config)])
+    if fallback is not None:
+        paths.append(Path(fallback))
+    return list(dict.fromkeys(paths))
+
+
 def image_config_path(root, *, user_config=None, fallback=None, read_config=None, scope=None):
     # Image credentials can be inherited even when chat providers are project-local.
     # 「所有工作区统一」档下聊天清单只看全局文件，图片/视频配置也得跟着走，
     # 否则设置页会出现"聊天模型是全局的、图片模型却是某个项目的"。
     from .model_scope import GLOBAL, normalize
-    if normalize(scope) == GLOBAL:
-        candidates = [user_config_path(user_config)]
-    else:
-        candidates = [project_config_path(root), user_config_path(user_config)]
-    if fallback is not None:
-        candidates.append(Path(fallback))
+    candidates = image_config_paths(root, user_config=user_config, fallback=fallback, scope=scope)
     for path in candidates:
         if path.exists():
             data = (read_config or read_mapping)(path)
@@ -133,12 +142,52 @@ def image_config_path(root, *, user_config=None, fallback=None, read_config=None
     return effective_config_path(root, user_config=user_config)
 
 
-def load_image_config(path, *, project_root=None, trust_path=None):
+def _connection_blocks(path, trust_path=None):
+    """一份配置里能提供 ComfyUI 连接的块（视频连接、图片连接），已过信任门。"""
+    from .config import _config_project_root
+    data = apply_config_trust(read_mapping(path), path=path, trust_path=trust_path,
+                              project_root=_config_project_root(Path(path), None))
+    video = data.get("video_generation")
+    image = data.get("image_generation")
+    comfyui = image.get("comfyui") if isinstance(image, dict) else None
+    return [block for block in (video, comfyui) if isinstance(block, dict)]
+
+
+def borrow_connection(settings, path, fallbacks, *, trust_path=None):
+    """settings 缺 ComfyUI 地址时，按 fallbacks 顺序借一条地址与认证。"""
+    from .comfyui_image import adopt_connection
+    if settings.get("base_url"):
+        return False
+    for other in fallbacks:
+        if Path(other) == Path(path):
+            continue
+        try:
+            blocks = _connection_blocks(other, trust_path)
+        except ConfigError:
+            continue
+        for block in blocks:
+            if adopt_connection(settings, block):
+                return True
+    return False
+
+
+def load_image_config(path, *, project_root=None, trust_path=None, fallbacks=()):
+    dropped = []
     data = read_mapping(path)
-    data = apply_config_trust(data, path=path, project_root=project_root, trust_path=trust_path)
+    data = apply_config_trust(data, path=path, project_root=project_root,
+                              trust_path=trust_path, dropped=dropped)
     raw = data.get("image_generation", {})
     if not isinstance(raw, dict):
         raise ConfigError("image_generation 需要为键值映射。")
+    comfyui = raw.get("comfyui")
+    if isinstance(comfyui, dict) and comfyui.get("workflow") and not comfyui.get("base_url"):
+        borrow_connection(comfyui, path, fallbacks, trust_path=trust_path)
+        if not comfyui.get("base_url") and any(field.endswith("base_url") for field in dropped):
+            # 已经配好工作流却唯独少了地址，多半是信任门拦的：说清楚，别让用户
+            # 以为"没配置"而去重填一遍工作流。
+            from .comfyui_image import missing_address_error
+            raise missing_address_error(path, dropped, purpose="图片生成",
+                                        section="image_generation.comfyui")
     rows = data.get("providers", [])
     models = [item for item in rows if isinstance(item, dict)] if isinstance(rows, list) else []
     # Legacy standalone connections remain usable until explicitly edited.

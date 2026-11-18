@@ -1,8 +1,10 @@
 """Video jobs on the same user-owned ComfyUI connection as image generation."""
 from __future__ import annotations
 
+import ast
 from copy import deepcopy
 import math
+import operator
 from pathlib import Path
 import re
 import struct
@@ -12,8 +14,8 @@ import yaml
 from . import comfyui_image as comfy
 from . import config_trust
 from .config import (ConfigChangedError, ConfigError, _atomic_write_text, _config_project_root,
-                     _guard_secret_write, apply_config_trust, project_config_path, user_config_path)
-from .image_generation import ImageGenerationError, read_mapping
+                     _guard_secret_write, apply_config_trust)
+from .image_generation import ImageGenerationError, borrow_connection, read_mapping
 
 OUTPUT_CLASSES = {"SaveVideo", "SaveWEBM", "VHS_VideoCombine"}
 VIDEO_SUFFIXES = {".mp4", ".webm", ".mkv"}
@@ -60,7 +62,102 @@ def _scalar(workflow, node, key):
             node, key = value[0], "value"
         else:
             break
-    raise ConfigError("无法确定视频帧数或帧率，不能保证请求的时长。请使用直接数值或数值 Primitive 节点。")
+    raise ConfigError("无法确定视频帧率，不能保证请求的时长。请使用直接数值或数值 Primitive 节点。")
+
+
+FRAME_INPUTS = ("length", "num_frames", "frames_number")
+PRIMITIVE_CLASSES = {"PrimitiveInt", "PrimitiveFloat"}
+MAX_EXPRESSION = 512
+_BIN_OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+            ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod}
+_UNARY_OPS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+_FUNCTIONS = {"min": min, "max": max, "round": round, "abs": abs,
+              "floor": math.floor, "ceil": math.ceil, "int": int}
+
+
+def _evaluate_expression(expression, variables):
+    """算一个纯算术表达式：ComfyUI 的表达式节点就是这样推导帧数的。
+
+    只认数字、四则取整和 min/max/round/abs/floor/ceil；属性、下标、函数调用一律
+    拒绝。算不出来返回 None——调用方据此决定是提前拒绝还是留给成片时长校验。
+    """
+    def walk(node):
+        if isinstance(node, ast.Expression):
+            return walk(node.body)
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            return node.value
+        if isinstance(node, ast.Name):
+            if node.id in variables and type(variables[node.id]) in (int, float):
+                return variables[node.id]
+            raise ValueError(node.id)
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
+            return _UNARY_OPS[type(node.op)](walk(node.operand))
+        if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
+            return _BIN_OPS[type(node.op)](walk(node.left), walk(node.right))
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in _FUNCTIONS and not node.keywords):
+            return _FUNCTIONS[node.func.id](*(walk(argument) for argument in node.args))
+        raise ValueError(ast.dump(node))
+
+    try:
+        value = walk(ast.parse(expression, mode="eval"))
+    except (SyntaxError, ValueError, TypeError, ZeroDivisionError, RecursionError, MemoryError):
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return value
+
+
+def _seconds_operand(node):
+    """表达式型帧数节点：唯一那个 values.* 数值输入就是"秒"。
+
+    MiniMax 这类工作流用 `max(5, round(a * 24)) + (5 - … % 17) % 17` 把秒换成
+    满足 17k+5 的帧数，秒数藏在 `values.a` 里。要求：表达式能算、当下算出来是
+    正数、`values.*` 正好一个——三条都成立才敢把它当秒数改写。
+    """
+    expression = node["inputs"].get("expression")
+    if not isinstance(expression, str) or not expression.strip() or len(expression) > MAX_EXPRESSION:
+        return None
+    operands = {key: value for key, value in node["inputs"].items()
+                if key.startswith("values.") and type(value) in (int, float)}
+    if len(operands) != 1:
+        return None
+    key, value = next(iter(operands.items()))
+    current = _evaluate_expression(expression, {key.split(".", 1)[1]: value})
+    return key if current is not None and current >= 1 else None
+
+
+def _pin_frame_count(workflow, node_id, key, *, frame_count, seconds):
+    """把"生成多少帧"写进工作流：直接数值、Primitive 节点、或表达式里的秒数。"""
+    inputs = workflow[node_id]["inputs"]
+    value = inputs[key]
+    if type(value) in (int, float):
+        if value != int(value):
+            raise ConfigError("视频帧数需要为整数。")
+        inputs[key] = frame_count
+        return
+    source = value[0] if (isinstance(value, list) and len(value) == 2
+                          and isinstance(value[0], str)) else None
+    node = workflow.get(source) if source else None
+    if node is not None:
+        if (value[1] == 0 and node["class_type"] in PRIMITIVE_CLASSES
+                and type(node["inputs"].get("value")) in (int, float)):
+            node["inputs"]["value"] = (frame_count if node["class_type"] == "PrimitiveInt"
+                                       else float(frame_count))
+            return
+        operand = _seconds_operand(node)
+        if operand is not None:
+            name = operand.split(".", 1)[1]
+            predicted = _evaluate_expression(node["inputs"]["expression"], {name: int(seconds)})
+            if predicted is not None and predicted < frame_count:
+                raise ConfigError(
+                    f"视频帧数由节点 {source}（{node['class_type']}）的表达式决定：把 {operand} 改成 "
+                    f"{int(seconds)} 秒后只得到 {int(predicted)} 帧，凑不满 {frame_count} 帧。"
+                    "请修正该节点里的秒数换算，或改用直接数值 / PrimitiveInt 输入。")
+            node["inputs"][operand] = int(seconds)
+            return
+    raise ConfigError("无法确定视频帧数，不能保证请求的时长。请使用直接数值、数值 Primitive 节点，"
+                      "或一个按秒数推导帧数的表达式节点。")
 
 
 def apply_duration(workflow, output, seconds):
@@ -73,7 +170,7 @@ def apply_duration(workflow, output, seconds):
     active = _ancestors(workflow, output)
     encoders = [key for key in active if workflow[key]["class_type"] in
                 {"CreateVideo", "SaveWEBM", "VHS_VideoCombine"}]
-    lengths = [(key, name) for key in active for name in ("length", "num_frames", "frames_number")
+    lengths = [(key, name) for key in active for name in FRAME_INPUTS
                if name in workflow[key]["inputs"] and workflow[key]["class_type"] != "ImageFromBatch"]
     if len(encoders) != 1 or len(lengths) != 1:
         raise ConfigError("这个视频工作流的帧数或合成节点不明确，无法应用指定时长；请使用单一帧数输入和 CreateVideo / SaveWEBM / VHS_VideoCombine 输出。")
@@ -87,14 +184,12 @@ def apply_duration(workflow, output, seconds):
     if encoder["class_type"] == "VHS_VideoCombine" and (inputs.get("pingpong") or inputs.get("loop_count", 0)):
         raise ConfigError("指定时长时请关闭 VHS 的往返和循环输出，以免改变实际时长。")
     frame_count = math.ceil(seconds * fps)
-    length_inputs, length_key = _scalar(workflow, *lengths[0])
-    if length_inputs is rate_inputs and length_key == rate_key:
-        raise ConfigError("视频帧数与帧率不能使用同一个数值输入。")
     if frame_count > 4096:
         raise ConfigError("请求时长与帧率的乘积超过 4096 帧，请降低时长或工作流帧率。")
-    if type(length_inputs[length_key]) is not int:
-        raise ConfigError("视频帧数需要为整数。")
-    length_inputs[length_key] = frame_count
+    length_node, length_key = lengths[0]
+    if rate_inputs is workflow[length_node]["inputs"] and length_key == rate_key:
+        raise ConfigError("视频帧数与帧率不能使用同一个数值输入。")
+    _pin_frame_count(workflow, length_node, length_key, frame_count=frame_count, seconds=seconds)
     image_key = "images"
     if image_key not in inputs:
         raise ConfigError("视频合成节点没有可裁剪的图像输入，不能应用指定时长。")
@@ -216,15 +311,19 @@ def validate_settings(settings, *, require_ready=False):
             raise ConfigError("VHS_VideoCombine 的 format 请选择视频格式（如 video/h264-mp4），不能使用 GIF 或 WebP。")
 
 
+def video_config_paths(root, *, user_config=None, fallback=None, scope=None):
+    """视频配置的候选文件，与 ``video_config_path`` 同序：项目 → 用户 → 显式回退。
+
+    工具用它给「主配置没有地址」的情况准备回落清单：项目配置里的地址可能被
+    信任门忽略，用户自己配置里那条才是能用的。「所有工作区统一」档下候选里
+    不含项目配置，与图片生成完全一致。
+    """
+    from .image_generation import image_config_paths
+    return image_config_paths(root, user_config=user_config, fallback=fallback, scope=scope)
+
+
 def video_config_path(root, *, user_config=None, fallback=None, read_config=None, scope=None):
-    from .model_scope import GLOBAL, normalize
-    if normalize(scope) == GLOBAL:
-        candidates = [user_config_path(user_config)]
-    else:
-        candidates = [project_config_path(root), user_config_path(user_config)]
-    if fallback is not None:
-        candidates.append(Path(fallback))
-    for path in dict.fromkeys(candidates):
+    for path in video_config_paths(root, user_config=user_config, fallback=fallback, scope=scope):
         if path.exists() and "video_generation" in (read_config or read_mapping)(path):
             return path
     # Start beside the existing ComfyUI image connection when no video settings exist.
@@ -233,23 +332,28 @@ def video_config_path(root, *, user_config=None, fallback=None, read_config=None
                              scope=scope)
 
 
-def load_video_config(path, *, project_root=None, trust_path=None):
+def load_video_config(path, *, project_root=None, trust_path=None, fallbacks=()):
+    dropped = []
     data = read_mapping(path)
-    data = apply_config_trust(data, path=path, project_root=project_root, trust_path=trust_path)
+    data = apply_config_trust(data, path=path, project_root=project_root,
+                              trust_path=trust_path, dropped=dropped)
     raw = data.get("video_generation", {})
     if not isinstance(raw, dict):
         raise ConfigError("video_generation 需要为键值映射。")
     settings = deepcopy(raw)
     if not settings.get("base_url"):
+        # 同一份文件里的生图连接（视频默认复用它）。
         image = data.get("image_generation", {})
-        connection = image.get("comfyui", {}) if isinstance(image, dict) else {}
-        if isinstance(connection, dict):
-            settings["base_url"] = connection.get("base_url", "")
-            # 视频默认复用图片那个 ComfyUI，认证也得一起复用，否则地址对、
-            # 密码没带，视频任务全部 401。
-            for key in ("auth_user", "auth_password"):
-                if connection.get(key) and not settings.get(key):
-                    settings[key] = connection[key]
+        comfy.adopt_connection(settings, image.get("comfyui") if isinstance(image, dict) else None)
+    if not settings.get("base_url"):
+        borrow_connection(settings, path, fallbacks, trust_path=trust_path)
+    if settings.get("workflow") and not settings.get("base_url"):
+        # 配了工作流却没有地址：多半是项目配置的地址被信任门忽略了。这句要
+        # 说清是哪一道门，不能报成「地址格式不对」把人引去查 URL 写法。
+        raise comfy.missing_address_error(path, dropped, purpose="视频生成",
+                                          section="video_generation.base_url")
+    # 形状保持不变：没有地址就是空串，不是缺键（设置页与工具都按这个读）。
+    settings.setdefault("base_url", "")
     settings.setdefault("timeout", MAX_TIMEOUT)
     validate_settings(settings)
     return settings

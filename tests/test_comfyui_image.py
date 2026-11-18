@@ -403,3 +403,145 @@ def test_slow_tunnel_download_gets_a_generous_read_timeout(monkeypatch, config, 
     timeout = captured["timeout"]
     assert isinstance(timeout, httpx.Timeout) and timeout.read >= 300
     assert handler_calls[-1] == "/view"
+
+
+def test_polling_survives_transient_resets_without_resubmitting(monkeypatch, config, pixels):
+    """隧道会周期性掐断连接：拿到任务号之后抖一下不能整单作废。"""
+    polls = []
+    def handle(request):
+        if request.method == "POST":
+            polls.append(request.url.path)
+            return httpx.Response(200, json={"prompt_id": "job-123"})
+        if request.url.path == "/history/job-123":
+            polls.append(request.url.path)
+            if len([path for path in polls if path.startswith("/history")]) <= 2:
+                raise httpx.ConnectError("tunnel reset", request=request)
+            return httpx.Response(200, json=completed())
+        return httpx.Response(200, content=pixels)
+    mock_server(monkeypatch, handle)
+    monkeypatch.setattr(comfy, "POLL_BACKOFF_MAX", 0)
+    settings = dict(config.comfyui, timeout=30)
+    graph = comfy.prepare_workflow(settings, "draw", "auto")
+    data, reference = asyncio.run(comfy.submit_workflow(settings, graph, comfy._image_reference,
+                                                        images.MAX_IMAGE_BYTES))
+    assert data == pixels and reference["filename"] == "MOSS_001.png"
+    assert polls.count("/prompt") == 1
+
+
+def test_gateway_error_during_polling_is_retried_as_transient(monkeypatch, config, pixels):
+    polls = []
+    def handle(request):
+        if request.method == "POST":
+            return httpx.Response(200, json={"prompt_id": "job-123"})
+        if request.url.path == "/history/job-123":
+            polls.append(request.url.path)
+            if len(polls) == 1:
+                return httpx.Response(502, text="bad gateway")
+            return httpx.Response(200, json=completed())
+        return httpx.Response(200, content=pixels)
+    mock_server(monkeypatch, handle)
+    monkeypatch.setattr(comfy, "POLL_BACKOFF_MAX", 0)
+    settings = dict(config.comfyui, timeout=30)
+    graph = comfy.prepare_workflow(settings, "draw", "auto")
+    asyncio.run(comfy.submit_workflow(settings, graph, comfy._image_reference, images.MAX_IMAGE_BYTES))
+    assert len(polls) == 2
+
+
+def test_polling_gives_up_after_the_transient_budget(monkeypatch, config):
+    posts = []
+    def handle(request):
+        if request.method == "POST":
+            posts.append(request)
+            return httpx.Response(200, json={"prompt_id": "job-123"})
+        raise httpx.ConnectError("down", request=request)
+    mock_server(monkeypatch, handle)
+    monkeypatch.setattr(comfy, "POLL_BACKOFF_MAX", 0)
+    monkeypatch.setattr(comfy, "POLL_TRANSIENT_BUDGET", 0.05)
+    settings = dict(config.comfyui, timeout=30)
+    graph = comfy.prepare_workflow(settings, "draw", "auto")
+    with pytest.raises(images.ImageGenerationError, match="连接连续中断"):
+        asyncio.run(comfy.submit_workflow(settings, graph, comfy._image_reference, images.MAX_IMAGE_BYTES))
+    # 放弃等待也绝不重新提交：远端 GPU 可能已经在跑。
+    assert len(posts) == 1
+
+
+def test_download_retries_after_a_reset(monkeypatch, config, pixels):
+    views = []
+    def handle(request):
+        if request.method == "POST":
+            return httpx.Response(200, json={"prompt_id": "job-123"})
+        if request.url.path == "/history/job-123":
+            return httpx.Response(200, json=completed())
+        views.append(request.url.path)
+        if len(views) == 1:
+            raise httpx.ConnectError("reset mid-download", request=request)
+        return httpx.Response(200, content=pixels)
+    mock_server(monkeypatch, handle)
+    monkeypatch.setattr(comfy, "DOWNLOAD_ATTEMPTS", 2)
+    settings = dict(config.comfyui, timeout=30)
+    graph = comfy.prepare_workflow(settings, "draw", "auto")
+    data, _ = asyncio.run(comfy.submit_workflow(settings, graph, comfy._image_reference,
+                                                images.MAX_IMAGE_BYTES))
+    assert data == pixels and views == ["/view", "/view"]
+
+
+def _project_comfyui(tmp_path, comfyui):
+    import yaml
+    path = tmp_path / "repo" / ".codepulse" / "config.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump({"image_generation": {"backend": "comfyui", "comfyui": comfyui}}),
+                    encoding="utf-8")
+    return tmp_path / "repo", path
+
+
+def test_untrusted_image_address_borrows_the_user_connection(tmp_path, workflow):
+    """项目配置被信任门剥掉地址时，用用户自己配置里那条把连接补齐。"""
+    import yaml
+    ready = {"workflow": workflow, "bindings": {"prompt": "6.text"}, "output_node": "9", "timeout": 10}
+    project, path = _project_comfyui(tmp_path, ready)
+    user = tmp_path / "user.yaml"
+    user.write_text(yaml.safe_dump({"image_generation": {"backend": "comfyui", "comfyui": {
+        "base_url": "http://192.168.1.50:8188"}}}), encoding="utf-8")
+    config = images.load_image_config(path, project_root=project, trust_path=tmp_path / "trust.yaml",
+                                      fallbacks=[user])
+    assert config.comfyui["base_url"] == "http://192.168.1.50:8188"
+    assert config.configured
+
+
+def test_untrusted_image_address_without_fallback_names_the_trust_gate(tmp_path, workflow):
+    ready = {"base_url": "http://172.20.24.94:8188", "workflow": workflow,
+             "bindings": {"prompt": "6.text"}, "output_node": "9", "timeout": 10}
+    project, path = _project_comfyui(tmp_path, ready)
+    with pytest.raises(ConfigError, match="信任"):
+        images.load_image_config(path, project_root=project, trust_path=tmp_path / "trust.yaml")
+
+
+def _project_comfyui(tmp_path, comfyui):
+    import yaml
+    path = tmp_path / "repo" / ".codepulse" / "config.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump({"image_generation": {"backend": "comfyui", "comfyui": comfyui}}),
+                    encoding="utf-8")
+    return tmp_path / "repo", path
+
+
+def test_untrusted_image_address_borrows_the_user_connection(tmp_path, workflow):
+    """项目配置被信任门剥掉地址时，用用户自己配置里那条把连接补齐。"""
+    import yaml
+    ready = {"workflow": workflow, "bindings": {"prompt": "6.text"}, "output_node": "9", "timeout": 10}
+    project, path = _project_comfyui(tmp_path, ready)
+    user = tmp_path / "user.yaml"
+    user.write_text(yaml.safe_dump({"image_generation": {"backend": "comfyui", "comfyui": {
+        "base_url": "http://192.168.1.50:8188"}}}), encoding="utf-8")
+    config = images.load_image_config(path, project_root=project, trust_path=tmp_path / "trust.yaml",
+                                      fallbacks=[user])
+    assert config.comfyui["base_url"] == "http://192.168.1.50:8188"
+    assert config.configured
+
+
+def test_untrusted_image_address_without_fallback_names_the_trust_gate(tmp_path, workflow):
+    ready = {"base_url": "http://172.20.24.94:8188", "workflow": workflow,
+             "bindings": {"prompt": "6.text"}, "output_node": "9", "timeout": 10}
+    project, path = _project_comfyui(tmp_path, ready)
+    with pytest.raises(ConfigError, match="信任"):
+        images.load_image_config(path, project_root=project, trust_path=tmp_path / "trust.yaml")

@@ -47,7 +47,7 @@ class GenerateImage(BaseTool):
         # 生图是低频重操作，真正的网络栈（image_generation → httpx）推迟到这里：
         # 启动时这个工具只是登记进清单，没必要为它把 httpx 一并拉起来。
         from ..image_generation import (ImageGenerationError, encode_image, generate_image,
-                                        image_config_path, load_image_config)
+                                        image_config_path, image_config_paths, load_image_config)
         if not args["prompt"].strip() or len(args["prompt"]) > 32000:
             return Result("图片描述需要为 1–32000 字符。", True, "invalid_arguments")
         path = self.path(args["path"])
@@ -56,9 +56,16 @@ class GenerateImage(BaseTool):
         if path.exists():
             return Result("目标文件已存在，请使用新的图片文件名。", True, "file_exists")
         try:
-            config = load_image_config(self.config_path or image_config_path(
-                self.cwd, user_config=self.user_config, fallback=self.fallback_config),
-                project_root=self.cwd)
+            if self.config_path:
+                config_path, fallbacks = self.config_path, ()
+            else:
+                # 与视频一致：地址缺失时允许顺着候选清单借一条用户配置里的地址。
+                candidates = image_config_paths(self.cwd, user_config=self.user_config,
+                                                 fallback=self.fallback_config)
+                config_path = image_config_path(self.cwd, user_config=self.user_config,
+                                                fallback=self.fallback_config)
+                fallbacks = [item for item in candidates if item != config_path]
+            config = load_image_config(config_path, project_root=self.cwd, fallbacks=fallbacks)
             if not config.configured:
                 return Result("尚未配置模型服务。请在设置 → 模型中添加模型，或在「图片生成方式」中填写 ComfyUI 地址并自动配置；也可以手动导入 API 工作流。", True, "image_generation_not_configured")
             options = {key: args[key] for key in ("preset", "steps") if key in args}

@@ -223,6 +223,61 @@ def test_video_config_source_is_independent_of_project_chat(tmp_path, video_sett
     assert video.video_config_path(tmp_path, user_config=user) == project_config_path(tmp_path)
 
 
+def untrusted_project(tmp_path, video_settings):
+    """项目配置带工作流+地址，但还没记信任：地址会被信任门忽略。"""
+    path = project_config_path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump({"video_generation": video_settings}), encoding="utf-8")
+    return path
+
+
+def test_untrusted_project_address_falls_back_to_user_config(tmp_path, video_settings):
+    path = untrusted_project(tmp_path, video_settings)
+    user = tmp_path / "user.yaml"
+    user.write_text(yaml.safe_dump({"video_generation": {
+        "base_url": "https://box.example/prefix/", "auth_user": "u", "auth_password": "p",
+    }}), encoding="utf-8")
+    settings = video.load_video_config(path, project_root=tmp_path, trust_path=tmp_path / "trust.yaml",
+                                       fallbacks=[user])
+    # 工作流仍取自项目配置，连接取自用户配置：两边各出各的那一半。
+    assert settings["workflow"] == video_settings["workflow"]
+    assert settings["base_url"] == "https://box.example/prefix/"
+    assert (settings["auth_user"], settings["auth_password"]) == ("u", "p")
+
+
+def test_untrusted_address_without_fallback_names_the_trust_gate(tmp_path, video_settings):
+    path = untrusted_project(tmp_path, video_settings)
+    with pytest.raises(ConfigError) as excinfo:
+        video.load_video_config(path, project_root=tmp_path, trust_path=tmp_path / "trust.yaml")
+    message = str(excinfo.value)
+    assert "信任" in message and "video_generation.base_url" in message
+    # 旧提示把「地址被信任门拦住」说成「地址格式不对」，把人引去查 URL 写法。
+    assert "需要为 http(s) 地址" not in message
+
+
+def test_first_video_call_uses_the_fallback_address(tmp_path, monkeypatch, video_settings, mp4):
+    """第一次调用就要能用：项目配置的地址没受信任，用户配置里有地址。"""
+    untrusted_project(tmp_path, video_settings)
+    user = tmp_path / "user.yaml"
+    user.write_text(yaml.safe_dump({"video_generation": {"base_url": video_settings["base_url"]}}),
+                    encoding="utf-8")
+    calls = []
+    def handler(request):
+        calls.append(request)
+        assert request.url.host == "192.168.1.50"
+        if request.method == "POST":
+            return httpx.Response(200, json={"prompt_id": "job-123"})
+        if request.url.path.startswith("/history"):
+            return httpx.Response(200, json={"job-123": record(video_settings)})
+        return httpx.Response(200, content=mp4)
+    mock_server(monkeypatch, handler)
+    tool = GenerateVideo(tmp_path)
+    tool.user_config = user
+    result = asyncio.run(tool.execute({"prompt": "sky", "path": "movie.mp4"}))
+    assert not result.is_error, result.content
+    assert Path(json.loads(result.content)["path"]).read_bytes() == mp4
+
+
 def test_video_registry_permissions_and_sandbox(tmp_path):
     registry = new_default_registry(tmp_path)
     assert registry.get("generate_video") and not registry.is_read_only("generate_video")

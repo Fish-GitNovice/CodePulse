@@ -10,6 +10,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import secrets
+import time
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 import uuid
 
@@ -21,6 +22,12 @@ from .image_generation import ImageGenerationError
 MAX_WORKFLOW_BYTES = 4 * 1024 * 1024
 MAX_JSON_BYTES = 4 * 1024 * 1024
 POLL_INTERVAL = 1.0
+# 隧道/跨公网链路会周期性把连接掐掉（实测 SSL: UNEXPECTED_EOF_WHILE_READING）。
+# 任务 id 已经拿到之后再失败一次就整单放弃，等于白等一次 GPU；这里给一个
+# 有界退避窗口：连续抖动不超过这个时长就继续等，绝不重新提交。
+POLL_TRANSIENT_BUDGET = 180.0
+POLL_BACKOFF_MAX = 8.0
+DOWNLOAD_ATTEMPTS = 3
 # 一次取最近多少条历史来判断"最近的图片/视频工作流"。图片只看 5 条时，
 # 同一台 ComfyUI 上跑过几个视频任务就会把图片记录挤出去，误报"没有生成记录"。
 HISTORY_ITEMS = 20
@@ -42,6 +49,14 @@ class NoGenerationHistory(WorkflowUnavailable):
 
     ComfyUI 的 `/history` 只活在进程内存里，重启即空，所以这是新装服务的常态，
     不能让用户以为自己地址填错了。
+    """
+
+
+class TransientComfyError(ImageGenerationError):
+    """链路抖动（5xx、网关 502、连接被重置）：同一个任务还能继续等。
+
+    与「任务失败」区分开，否则一次隧道抖动就会让一次已经跑起来的视频任务
+    在本地被判死，用户只能再排一次队。
     """
 
 
@@ -116,6 +131,11 @@ def validate_auth(settings):
 
 
 def validate_address(address):
+    # 空地址要说清"还没填"，不能报成"格式不对"——项目配置的地址被信任门剥掉时
+    # 传进来的就是这个空串，旧提示会把人引去查 URL 写法（连路径前缀都怀疑上）。
+    if not isinstance(address, str) or not address.strip():
+        raise ConfigError("还没有可用的 ComfyUI 服务地址：请到「设置 → 模型」的图片生成 / 视频生成里"
+                          "填写地址并保存；项目配置里的地址需要先确认信任才会生效。")
     try:
         url = urlsplit(address)
         valid = (url.scheme in {"http", "https"} and url.hostname and not url.username
@@ -127,6 +147,38 @@ def validate_address(address):
     if not valid:
         raise ConfigError("ComfyUI 服务地址需要为 http(s) 地址，例如 http://192.168.1.50:8188；"
                           "不能带查询参数，账号密码请填在下方「访问认证」里。")
+
+
+def adopt_connection(settings, block):
+    """用另一份配置块补 ComfyUI 地址与访问认证；settings 已有地址时不动。
+
+    项目配置里的地址被信任门忽略时，宁可用用户自己配置里那条地址把连接补齐，
+    也不要让一次生成直接失败——地址是用户自己写过的，不是仓库带进来的。
+    返回是否补到了地址。
+    """
+    if not isinstance(block, dict):
+        return False
+    address = block.get("base_url")
+    if not isinstance(address, str) or not address.strip():
+        return False
+    settings["base_url"] = address
+    for key in ("auth_user", "auth_password"):
+        if block.get(key) and not settings.get(key):
+            settings[key] = block[key]
+    return True
+
+
+def missing_address_error(path, dropped, *, purpose, section):
+    """地址缺失时把真正的原因说出来：信任门拦下的，和从来没填过的不是一回事。"""
+    blocked = [field for field in (dropped or ()) if field.endswith("base_url")]
+    if blocked:
+        return ConfigError(
+            f"{purpose}的 ComfyUI 地址被信任门拦下了：{Path(path)} 是项目配置，其中的 "
+            f"{'、'.join(blocked)} 还没有记入信任，已按安全策略忽略，这次没有地址可用。"
+            f"到「设置 → 模型」里把{purpose}的地址重新保存一次即可记录信任；"
+            f"或者删掉该项目配置里的 {section}，改用你自己的用户配置。")
+    return ConfigError(
+        f"{purpose}还没有填写 ComfyUI 服务地址：请到「设置 → 模型」→ {purpose} 里填写地址并保存。")
 
 
 def validate_workflow(workflow):
@@ -256,6 +308,10 @@ async def _json(client, method, path, **kwargs):
                 raise ImageGenerationError(
                     f"ComfyUI 要求身份验证（HTTP {response.status_code}），"
                     "请在「访问认证」里填写服务端设置的用户名和密码后重试。")
+            if response.status_code >= 500 or response.status_code == 429:
+                # 隧道/网关抖动，或服务端正在换批次。同一个任务还能继续等。
+                raise TransientComfyError(
+                    f"ComfyUI 暂时不可用（HTTP {response.status_code}），请求稍后重试。")
             hint = "工作流校验失败，请检查节点和模型文件" if response.status_code == 400 else "请检查生图电脑的服务地址和运行状态"
             raise ImageGenerationError(f"ComfyUI 请求失败（HTTP {response.status_code}），{hint}。")
         raw = await _bounded_image(response, MAX_JSON_BYTES)
@@ -483,6 +539,29 @@ async def generate(config, prompt, *, size=None, preset=None, steps=None):
     return data
 
 
+async def _download_output(client, reference, maximum, media):
+    """取回产物；链路被掐断时按有限次数重试——读文件是幂等的。"""
+    from .image_generation import ImageGenerationError
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        try:
+            async with client.stream("GET", "view", params=reference) as response:
+                if not response.is_success:
+                    raise ImageGenerationError(f"取回 ComfyUI {media}失败（HTTP {response.status_code}）。")
+                data = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if len(data) + len(chunk) > maximum:
+                        raise ImageGenerationError(f"生成的{media}超过 {maximum // (1024 * 1024)} MiB 下载上限。")
+                    data.extend(chunk)
+                return bytes(data), reference
+        except (httpx.HTTPError, TransientComfyError) as exc:
+            if attempt == DOWNLOAD_ATTEMPTS:
+                raise ImageGenerationError(
+                    f"下载 ComfyUI {media}时连接反复中断，任务已完成但文件没取全；"
+                    "请检查网络后再生成一次（远端产物仍在）。") from exc
+            await asyncio.sleep(float(attempt))
+    raise AssertionError("unreachable")
+
+
 async def submit_workflow(settings, workflow, output_reference, maximum, *, media="图片"):
     from .image_generation import ImageGenerationError
     prompt_id = ""
@@ -505,8 +584,22 @@ async def submit_workflow(settings, workflow, output_reference, maximum, *, medi
                 if (not isinstance(prompt_id, str) or not prompt_id or len(prompt_id) > 128
                         or not all(c.isascii() and (c.isalnum() or c in "-_") for c in prompt_id)):
                     raise ImageGenerationError("ComfyUI 未返回有效任务编号；请检查服务记录后再试。")
+                # 拿到任务号之后就只能等：连接抖动不能当成任务失败，否则一段
+                # 跑了五分钟的视频会在最后一跳被判死，用户只能再排一次队。
+                failures, outage_start = 0, None
                 while True:
-                    history = await _json(client, "GET", "history/" + quote(prompt_id, safe=""))
+                    try:
+                        history = await _json(client, "GET", "history/" + quote(prompt_id, safe=""))
+                    except (httpx.HTTPError, TransientComfyError) as exc:
+                        failures += 1
+                        outage_start = time.monotonic() if outage_start is None else outage_start
+                        if time.monotonic() - outage_start > POLL_TRANSIENT_BUDGET:
+                            raise ImageGenerationError(
+                                f"等待 ComfyUI {media}时连接连续中断（任务 {prompt_id}，已重试 {failures} 次）；"
+                                "任务可能仍在远端执行，请先检查服务记录，避免重复提交。") from exc
+                        await asyncio.sleep(min(POLL_BACKOFF_MAX, float(2 ** (failures - 1))))
+                        continue
+                    failures, outage_start = 0, None
                     record = history.get(prompt_id)
                     if record is not None:
                         if not isinstance(record, dict) or not isinstance(record.get("status"), dict):
@@ -516,15 +609,7 @@ async def submit_workflow(settings, workflow, output_reference, maximum, *, medi
                             raise ImageGenerationError(f"ComfyUI {media}任务执行失败，请检查远程电脑的节点、模型和显存。")
                         if status.get("completed") is True:
                             reference = output_reference(record, settings["output_node"])
-                            async with client.stream("GET", "view", params=reference) as response:
-                                if not response.is_success:
-                                    raise ImageGenerationError(f"取回 ComfyUI {media}失败（HTTP {response.status_code}）。")
-                                data = bytearray()
-                                async for chunk in response.aiter_bytes():
-                                    if len(data) + len(chunk) > maximum:
-                                        raise ImageGenerationError(f"生成的{media}超过 {maximum // (1024 * 1024)} MiB 下载上限。")
-                                    data.extend(chunk)
-                                return bytes(data), reference
+                            return await _download_output(client, reference, maximum, media)
                     await asyncio.sleep(POLL_INTERVAL)
     except (TimeoutError, httpx.TimeoutException) as exc:
         task = f"（任务 {prompt_id}）" if prompt_id else ""

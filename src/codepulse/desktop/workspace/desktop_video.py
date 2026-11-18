@@ -14,6 +14,26 @@ def _time(milliseconds):
     return f"{seconds // 60}:{seconds % 60:02d}"
 
 
+# 画面/图片到预览面板边缘的留白（设计像素）。图片页 `_size_image()` 的 `+16`
+# 也是左右各 8：两个媒体页切来切去时，四周留白必须是同一档，不能一张贴边、
+# 一张缩进。24 试过太散、16 用户仍嫌远，收到 8——卡片靠圆角和描边跟画布分开，
+# 不需要靠留白"托起来"。
+STAGE_MARGIN = 8
+# 控制条整体高度。旧版 88 太厚，画面被吃掉一条；80 刚好放下
+# 「按钮行(32) + 间距(6) + 进度条(14) + 上下内边距」。
+CONTROLS_HEIGHT = 80
+# 控制条上的圆形按钮：32 是拇指友好的下限，圆角取半径即为正圆。
+BUTTON_SIZE = 32
+# 音量滑杆展开后的总宽（按钮 + 滑杆）。
+REVEAL_WIDTH = 104
+
+
+def _outline_color():
+    """卡片边缘的一像素描边：浅色档压暗、深色档提亮，与灯箱同一口径。"""
+    from codepulse.desktop.theme import desktop_theme as theme
+    return QColor(255, 255, 255, 30) if theme.is_dark() else QColor(0, 0, 0, 26)
+
+
 class VideoSurface(QWidget):
     frameReady = Signal()
     clicked = Signal()
@@ -23,6 +43,7 @@ class VideoSurface(QWidget):
     def __init__(self, parent):
         super().__init__(parent)
         self.image = QImage()
+        self.outline = _outline_color()
         self.sink = QVideoSink(self)
         self.sink.videoFrameChanged.connect(self._frame)
 
@@ -49,6 +70,10 @@ class VideoSurface(QWidget):
                                 size.width(), size.height())
                 painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
                 painter.drawImage(target, self.image)
+            painter.setClipping(False)
+            # 描边走形状内侧：黑卡片压在浅色画布上时，这一像素就是它的边界。
+            from codepulse.desktop.theme import desktop_theme as theme
+            theme.paint_outline(painter, QRectF(self.rect()), self.CORNER_RADIUS, self.outline)
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -74,8 +99,8 @@ class VideoControls(QWidget):
             painter.setClipPath(path)
             gradient = QLinearGradient(0, 0, 0, self.height())
             gradient.setColorAt(0, QColor(0, 0, 0, 0))
-            gradient.setColorAt(.5, QColor(0, 0, 0, 100))
-            gradient.setColorAt(1, QColor(0, 0, 0, 220))
+            gradient.setColorAt(.55, QColor(0, 0, 0, 72))
+            gradient.setColorAt(1, QColor(0, 0, 0, 190))
             painter.fillRect(self.rect(), gradient)
 
 
@@ -223,7 +248,7 @@ class VolumeControl(QWidget):
         self.button, self.slider = button, slider
         button.setParent(self)
         slider.setParent(self)
-        self.setFixedSize(28, 28)
+        self.setFixedSize(BUTTON_SIZE, BUTTON_SIZE)
         self.slider.hide()
         self.animation = QPropertyAnimation(self, b"revealWidth", self)
         self.animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
@@ -244,16 +269,17 @@ class VolumeControl(QWidget):
     def _reveal(self, expanded):
         self.close_timer.stop()
         self.animation.stop()
-        target = 100 if expanded else 28
+        target = REVEAL_WIDTH if expanded else BUTTON_SIZE
         if expanded:
             self.slider.show()
-        self.animation.setDuration(max(1, round(300 * abs(target-self.width()) / 72)))
+        self.animation.setDuration(
+            max(1, round(300 * abs(target - self.width()) / (REVEAL_WIDTH - BUTTON_SIZE))))
         self.animation.setStartValue(self.width())
         self.animation.setEndValue(target)
         self.animation.start()
 
     def _settled(self):
-        if self.width() == 28:
+        if self.width() == BUTTON_SIZE:
             self.slider.hide()
 
     def _close_if_outside(self):
@@ -276,14 +302,14 @@ class VolumeControl(QWidget):
         return super().eventFilter(watched, event)
 
     def resizeEvent(self, event):
-        self.button.setGeometry(self.width()-28, 0, 28, 28)
-        self.slider.setGeometry(self.width()-100, 4, 64, 20)
+        self.button.setGeometry(self.width()-BUTTON_SIZE, 0, BUTTON_SIZE, BUTTON_SIZE)
+        self.slider.setGeometry(self.width()-REVEAL_WIDTH, 6, REVEAL_WIDTH-BUTTON_SIZE-6, 20)
         super().resizeEvent(event)
 
     def hideEvent(self, event):
         self.animation.stop()
         self.close_timer.stop()
-        self.setFixedWidth(28)
+        self.setFixedWidth(BUTTON_SIZE)
         self.slider.hide()
         super().hideEvent(event)
 
@@ -297,7 +323,9 @@ class VideoPreview(QWidget):
         super().__init__(parent)
         self.setObjectName("workspaceVideoPreview")
         from codepulse.desktop.theme import desktop_theme as theme
-        theme.style_widget(self, "QWidget#workspaceVideoPreview { background:@canvas; }")
+        # 背景透明：图片页也是透出 FileWorkspace 的 canvas/壁纸，视频页自己再铺一层
+        # 实色会在切页时变成"一块突然出现的白板"，动画主题下还会把壁纸挡掉。
+        theme.style_widget(self, "QWidget#workspaceVideoPreview { background:transparent; }")
         self.setMinimumWidth(0)
         self.path = None
         self._priming = False
@@ -312,14 +340,15 @@ class VideoPreview(QWidget):
         self.video.clicked.connect(self.toggle)
         self.controls = VideoControls(self.video)
         layout = QVBoxLayout(self.controls)
-        layout.setContentsMargins(12, 22, 12, 10)
-        layout.setSpacing(5)
+        layout.setContentsMargins(14, 18, 14, 8)
+        layout.setSpacing(6)
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(8)
         self.play_button = self._button("play", "播放或暂停视频", self.toggle)
         row.addWidget(self.play_button)
         self.clock = QLabel("0:00 / 0:00")
+        self.clock.setObjectName("videoClock")
         row.addWidget(self.clock)
         row.addStretch()
         self.mute_button = self._button("volume", "静音或恢复音量", self._mute)
@@ -348,14 +377,15 @@ class VideoPreview(QWidget):
         self.status.hide()
         self.controls.setStyleSheet(
             "QWidget { background:transparent; color:white; border:none; }"
-            "QPushButton { padding:0; border-radius:6px; }"
-            "QPushButton:hover, QPushButton:focus { background:rgba(255,255,255,35); }"
-            "QLabel { font-size:13px; }"
-            "QSlider::groove:horizontal { height:3px; background:rgba(255,255,255,90); border-radius:1px; }"
-            "QSlider::sub-page:horizontal { background:white; border-radius:1px; }"
-            "QSlider::handle:horizontal { width:9px; margin:-3px 0; background:white; border-radius:4px; }"
-            "QSlider[hover=\"true\"]::groove:horizontal { height:5px; border-radius:2px; }"
-            "QSlider[hover=\"true\"]::handle:horizontal { width:13px; margin:-4px 0; border-radius:6px; }"
+            "QPushButton { padding:0; border-radius:16px; }"
+            "QPushButton:hover, QPushButton:focus { background:rgba(255,255,255,38); }"
+            "QLabel { font-size:12px; }"
+            "QLabel#videoClock { color:rgba(255,255,255,208); }"
+            "QSlider::groove:horizontal { height:4px; background:rgba(255,255,255,70); border-radius:2px; }"
+            "QSlider::sub-page:horizontal { background:rgba(255,255,255,235); border-radius:2px; }"
+            "QSlider::handle:horizontal { width:10px; margin:-3px 0; background:white; border-radius:5px; }"
+            "QSlider[hover=\"true\"]::groove:horizontal { height:6px; border-radius:3px; }"
+            "QSlider[hover=\"true\"]::handle:horizontal { width:12px; margin:-3px 0; border-radius:6px; }"
             "QSlider::groove:horizontal:disabled { background:rgba(255,255,255,45); }"
             "QSlider::handle:horizontal:disabled { background:rgba(255,255,255,80); }")
         self._setup_autohide()
@@ -373,8 +403,8 @@ class VideoPreview(QWidget):
 
     def _button(self, symbol, title, callback):
         button = QPushButton(self.controls)
-        button.setFixedSize(28, 28)
-        button.setIconSize(QSize(18, 18))
+        button.setFixedSize(BUTTON_SIZE, BUTTON_SIZE)
+        button.setIconSize(QSize(20, 20))
         button.setToolTip(title)
         button.setAccessibleName(title)
         button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -391,7 +421,7 @@ class VideoPreview(QWidget):
             "volume": '<path d="M11 4 6 8H3v8h3l5 4Z"/><path d="M15 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/>',
             "muted": '<path d="M11 4 6 8H3v8h3l5 4Z"/><path d="m16 9 6 6m0-6-6 6"/>',
         }
-        button.setIcon(QIcon(_render_pixmap(paths[symbol], "#ffffff", self.devicePixelRatioF(), 18)))
+        button.setIcon(QIcon(_render_pixmap(paths[symbol], "#ffffff", self.devicePixelRatioF(), 20)))
 
     def _setup_autohide(self):
         """播放中空闲自动隐藏控制条；画面里一动鼠标或暂停就立刻恢复。
@@ -421,9 +451,31 @@ class VideoPreview(QWidget):
     def _playing(self):
         return not self._priming and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
 
+    def apply_theme(self):
+        """主题切换后重取描边色并重绘。
+
+        `FileWorkspace` 是延后刷新的边界，面板不可见时整棵子树不会被重新贴模板；
+        描边色是逐帧现取的，这里只需要把画面标脏一次。
+        """
+        self.video.outline = _outline_color()
+        self.video.update()
+
     def theme_live_surface(self):
         """播放中的画面会被主题切换的旧帧遮罩冻住，必须自报家门让遮罩挖洞。"""
         return self.isVisible() and self._playing()
+
+    def paintEvent(self, event):
+        """只画卡片外圈的投影。
+
+        画面是子控件、每一帧都在重绘，投影要是画进 VideoSurface 就等于按帧率
+        重算十层圆角矩形；画在父层则只在尺寸/主题变化时刷一次。
+        """
+        if not self.video.geometry().isValid():
+            return
+        from codepulse.desktop.theme import desktop_theme as theme
+        with QPainter(self) as painter:
+            theme.paint_media_shadow(painter, QRectF(self.video.geometry()),
+                                     VideoSurface.CORNER_RADIUS)
 
     def _drop_fade(self):
         if self.controls_fade is not None:
@@ -571,16 +623,33 @@ class VideoPreview(QWidget):
         self.status.show()
 
     def _layout_video(self):
-        ratio = self.video.image.height()/self.video.image.width() if not self.video.image.isNull() else 9/16
-        height = min(self.height(), round(self.width()*ratio))
-        # 画面在预览区里**垂直居中**。贴顶摆会让面板下方留出一大片死黑，用户明确
-        # 要求"把视频放在中间"——上下留出等高的黑边才像正常的播放器。
-        top = max(0, (self.height()-height)//2)
-        self.video.setGeometry(0, top, self.width(), max(1, height))
-        self.controls.setGeometry(0, max(0, height-88), self.width(), min(height, 88))
+        """按可用区等比适配，卡片居中、四周留白与图片页一致。
+
+        旧版把画面宽度钉成整页宽，只在高度上按比例缩，于是卡片左右直接贴住
+        面板边缘——切到图片页（左右各 24 留白）时整块画面会"跳"一下。
+        """
+        image = self.video.image
+        ratio = image.height()/image.width() if not image.isNull() and image.width() else 9/16
+        margin = STAGE_MARGIN
+        # 面板比两倍留白还窄时不能算出负数宽高。
+        margin = min(margin, max(0, (min(self.width(), self.height()) - 2) // 2))
+        available_w = max(1, self.width() - 2*margin)
+        available_h = max(1, self.height() - 2*margin)
+        width = available_w
+        height = round(width*ratio)
+        if height > available_h:
+            height = available_h
+            width = max(1, round(height/ratio))
+        left = (self.width() - width) // 2
+        top = (self.height() - height) // 2
+        self.video.setGeometry(left, top, width, height)
+        controls_height = min(height, CONTROLS_HEIGHT)
+        self.controls.setGeometry(0, height - controls_height, width, controls_height)
         self.controls.raise_()
-        self.status.setGeometry(16, max(0, height//2-40), max(1, self.width()-32), 80)
+        self.status.setGeometry(16, max(0, height//2-40), max(1, width-32), 80)
         self.status.raise_()
+        # 投影跟着卡片走：几何变了父层必须重画一次。
+        self.update()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
