@@ -123,8 +123,12 @@ def test_dashscope_vision_is_per_model():
     """同一兼容端点上，只给已验证识图的模型声明 vision。"""
     qwen = resolve_capabilities("openai-compat", provider="dashscope", model="qwen3.6-flash")
     deepseek = resolve_capabilities("openai-compat", provider="dashscope", model="deepseek-v4-flash-0731")
+    v41_flash = resolve_capabilities("openai-compat", provider="dashscope", model="deepseek-v4.1-flash-1017")
     assert CAP_VISION in qwen
     assert CAP_VISION not in deepseek
+    assert CAP_VISION not in v41_flash
+    assert {CAP_THINKING, CAP_JSON_MODE} <= v41_flash
+    assert resolve_model("dashscope", "deepseek-v4.1-flash-1017").context_window == 1_000_000
     assert CAP_VISION in resolve_capabilities(
         "openai-compat", provider="moonshot", model="kimi-k2.7-code")
 
