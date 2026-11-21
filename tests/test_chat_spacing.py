@@ -58,12 +58,10 @@ def test_section_gaps_remain_compact_after_streaming_and_font_changes(streamed):
 
 @pytest.mark.parametrize('size', [13, 14, 18, 24])
 def test_heading_levels_step_clearly_above_the_body(size):
-    """正文标题必须**明显**大过正文，而且要随字号档一起长。
+    """正文标题保持克制、逐级分明的阶梯，且随字号档缩放。
 
-    2026-11-20 用户截图：`### 他的身份和内容方向` 和正文几乎一样大，读起来只是
-    "加粗了一行字"，而同一份材料里的 `## 问题根因` 才像标题——因为标题尺寸当时
-    是**固定像素**（`font_size + {1:8, 2:5, 3:3}`），字号的倍率不跟着档位走，
-    h3 只有 1.21 倍。现在按倍数给：h3 落在原来 h2 的位置，h1/h2 保持次序。
+    h3 只比正文大一档（+2px 左右），依靠 700 字重与段落留白起块，
+    不因标题过大把对话撑散。
     """
     app = QApplication.instance() or QApplication([])
     source = ('## 二级标题\n\n正文一段。\n\n### 三级标题\n\n正文两段。\n\n# 一级标题\n\n正文三段。')
@@ -94,7 +92,8 @@ def test_heading_levels_step_clearly_above_the_body(size):
 
     body = sizes['body']
     assert body == size, "正文字号没按档位落下来"
-    assert sizes[3] >= round(body * 1.3), "h3 只比正文高一点，读起来还是正文"
+    assert body + 2 <= sizes[3] <= round(body * 1.2), "h3 应保持克制阶梯（既不与正文同号，也不过大）"
+    assert sizes[1] <= round(body * 1.4), "h1 过于庞大，挤压对话阅读区"
     assert sizes[3] < sizes[2] < sizes[1], "标题阶梯必须保持 h1 > h2 > h3"
     row.close()
     row.deleteLater()
@@ -102,17 +101,12 @@ def test_heading_levels_step_clearly_above_the_body(size):
 
 @pytest.mark.parametrize('size', [14, 18, 24])
 def test_a_fully_bold_line_reads_as_a_section_heading(size):
-    """`**他的身份和内容方向**` 必须排成标题，而不是"加粗了一行正文"。
-
-    模型的常用写法不是 `###` 而是整行加粗：这类段落 headingLevel 是 0、字号等于
-    正文，只有一个 700 的字重。中文黑体 500→700 的笔画差别有限，短行在深色底上
-    甚至比正文更弱——2026-11-20 用户截图（「标题不明显」）就是这个，只改真标题
-    的阶梯对它毫无作用。
-    """
+    """短小节名 `**标题**` 适度升档；编号条目 `**2. 修复…**` 保持正文号。"""
     app = QApplication.instance() or QApplication([])
     long_bold = '**' + '这是一条很长很长的加粗句子，长到它应该老老实实当正文而不是标题，' * 2 + '**'
     source = ('开头一句话，让标题不是全文第一段。\n\n**他的身份和内容方向**\n\n'
               '他是 B 站综合生活、旅行区的 UP 主。\n\n'
+              '**2. 修复编辑图书会重置可借册数**\n\n'
               '正文里 **局部加粗** 不算标题。\n\n' + long_bold + '\n\n结尾一段。')
     row = ChatMessage('assistant', '')
     row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
@@ -144,8 +138,9 @@ def test_a_fully_bold_line_reads_as_a_section_heading(size):
 
     # 键是段落前 10 个字；markdown 的 `**` 不进正文文本。
     heading_px, heading_top = look('他的身份和内容方向')
-    assert heading_px >= round(size * 1.3), "整行加粗没升档，读起来还是加粗的正文"
+    assert size + 2 <= heading_px <= round(size * 1.2), "短小节名应适度升档且不过大"
     assert heading_top > 0, "伪标题上面没有留白，会和上一段粘在一起"
+    assert look('2. 修复编辑图书会')[0] == size, "编号加粗条目不应被放大成大标题"
     assert look('他是 B 站综合生活')[0] == size, "正文被连坐放大了"
     assert look('正文里 局部加粗')[0] == size, "行内加粗不该当标题"
     assert look('这是一条很长很长的加')[0] == size, "长加粗句被误判成标题"
@@ -155,23 +150,23 @@ def test_a_fully_bold_line_reads_as_a_section_heading(size):
 
 @pytest.mark.parametrize('streamed', [False, True])
 @pytest.mark.parametrize('source', [
-    ('1. ### 高优先级\n1. 生产环境默认口令\n2. 前端主包过大\n\n'
-     '2. ### 中优先级\n3. 请求鉴权查库\n\n'
+    ('1. ### 高优先级\n- 生产环境默认口令\n- 前端主包过大\n\n'
+     '2. ### 中优先级\n- 请求鉴权查库\n\n'
      '3. ### 低优先级\n'),
-    ('1. ### 高优先级\n   1. 生产环境默认口令\n   2. 前端主包过大\n\n'
-     '1. ### 中优先级\n   3. 请求鉴权查库\n\n'
+    ('1. ### 高优先级\n   - 生产环境默认口令\n   - 前端主包过大\n\n'
+     '1. ### 中优先级\n   - 请求鉴权查库\n\n'
      '1. ### 低优先级\n'),
-    ('### 高优先级\n1. 生产环境默认口令\n2. 前端主包过大\n\n'
-     '### 中优先级\n3. 请求鉴权查库\n\n'
+    ('### 高优先级\n- 生产环境默认口令\n- 前端主包过大\n\n'
+     '### 中优先级\n- 请求鉴权查库\n\n'
      '### 低优先级\n'),
-    ('**高优先级**\n1. 生产环境默认口令\n2. 前端主包过大\n\n'
-     '**中优先级**\n3. 请求鉴权查库\n\n'
+    ('**高优先级**\n- 生产环境默认口令\n- 前端主包过大\n\n'
+     '**中优先级**\n- 请求鉴权查库\n\n'
      '**低优先级**\n'),
-    ('### 🔴 高优先级\n1. 生产环境默认口令\n2. 前端主包过大\n\n'
-     '### 🟡 中优先级\n3. 请求鉴权查库\n\n'
+    ('### 🔴 高优先级\n- 生产环境默认口令\n- 前端主包过大\n\n'
+     '### 🟡 中优先级\n- 请求鉴权查库\n\n'
      '### 🟢 低优先级\n'),
 ])
-def test_priority_headings_preserve_or_gain_ordinal_numbers(streamed, source):
+def test_priority_headings_stay_clean_without_injected_numbers(streamed, source):
     from codepulse.stream_markdown import PlainLabelStream, plain_response_labels
 
     app = QApplication.instance() or QApplication([])
@@ -203,20 +198,18 @@ def test_priority_headings_preserve_or_gain_ordinal_numbers(streamed, source):
     while block.isValid():
         if block.text().strip() or block.textList() is not None:
             tl = block.textList()
-            blocks.append((block.text().strip(), tl.itemText(block) if tl else None))
+            blocks.append((block.text().strip(), tl is not None))
         block = block.next()
 
     assert blocks == [
-        ('1. 高优先级', None),
-        ('生产环境默认口令', '1.\u2002'),
-        ('前端主包过大', '2.\u2002'),
-        ('2. 中优先级', None),
-        ('请求鉴权查库', '3.\u2002'),
-        ('3. 低优先级', None),
+        ('高优先级', False),
+        ('生产环境默认口令', True),
+        ('前端主包过大', True),
+        ('中优先级', False),
+        ('请求鉴权查库', True),
+        ('低优先级', False),
     ]
-    assert '1. 高优先级' in row.copy_text()
-    assert '2. 中优先级' in row.copy_text()
-    assert '3. 低优先级' in row.copy_text()
+    assert '高优先级' in row.copy_text()
     assert row._md_text == source
     row.close()
     row.deleteLater()
@@ -266,4 +259,4 @@ def test_isolated_priority_heading_and_fenced_code_stay_literal():
     assert plain_response_labels(fenced) == fenced
 
     prompt = build_system_prompt()
-    assert '### 1. 高优先级' in prompt
+    assert '不要把每一条改动都拆成带编号的标题' in prompt

@@ -38,7 +38,7 @@ class ModelReasoningSelector(GlassSelector):
         super().__init__("选择模型")
         self.reasoning_selector = None
         self.setObjectName("modelReasoningPicker")
-        self.setToolTip("选择模型与推理等级")
+        self.setToolTip(self.hover_tip)
 
     def bind_reasoning(self, selector):
         self.reasoning_selector = selector
@@ -70,16 +70,11 @@ class ModelReasoningSelector(GlassSelector):
 
     def _selection_summary(self):
         level = self.level_text()
-        title = self.full_title()
+        title = self.text()
         return f"{title} · {level}" if level else title
 
     def full_title(self):
         return self.items[self._current][0] if self._current >= 0 else self.text()
-
-    def _update_selection_tip(self):
-        super()._update_selection_tip()
-        if self._current >= 0:
-            self.setToolTip(f'{self.hover_tip}：{self._selection_summary()}')
 
     def expanded_size_hint(self):
         metrics = QFontMetrics(ui_font(14, 500))

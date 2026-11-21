@@ -115,7 +115,8 @@ def refresh_markdown_typography(document):
         # 与聊天气泡同一条阶梯（`typography.CHAT_HEADING_SCALES`）：同一份文档
         # 在对话里和文档预览里必须一个样。这里以前自带一套 {1: 1.85, 2: 1.5,
         # 3: 1.25}——两处各调各的，用户改字号时两个面互相对不上。
-        size = (round(unit * typography.CHAT_HEADING_SCALES.get(heading, typography.CHAT_HEADING_TAIL_SCALE))
+        size = (max(unit + (2 if heading <= 3 else 1),
+                    round(unit * typography.CHAT_HEADING_SCALES.get(heading, typography.CHAT_HEADING_TAIL_SCALE)))
                 if heading else unit)
         # 与聊天正文同一套阅读节奏（`CHAT_*_RATIO`）：段落要分开，标题要"起块"。
         style.setTopMargin(round(unit * typography.CHAT_HEADING_LIFT_RATIO) if heading and block.position() else 0)

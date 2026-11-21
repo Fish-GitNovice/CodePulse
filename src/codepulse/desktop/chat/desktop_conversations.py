@@ -1000,7 +1000,6 @@ class DesktopConversationView:
             # 标题计数在签名门外即时刷新（箭头由 SectionHeading 自己画，不进文本）。
             # 计数始终是会话总数，不随「查看更多」折叠变。
             w.recent_heading.setText(f"最近 ({len(visible_recent)})")
-            w.recent_heading.setToolTip("展开或收起最近会话")
             has_recent = bool(visible_recent)
             w.recent_heading.setVisible(has_recent)
             w.recent_reveal.set_expanded(has_recent and w.recent_heading.isChecked(), recent.reveal_extent)

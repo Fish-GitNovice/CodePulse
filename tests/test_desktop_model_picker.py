@@ -65,7 +65,8 @@ def test_dated_model_keeps_a_short_title_and_distinct_release_choices(client, mo
     assert selector.text() == 'DeepSeek-V4.1-Flash'
     assert selector.full_title() == 'DeepSeek-V4.1-Flash-1017'
     assert raw not in selector.toolTip() and raw in selector.accessibleName()
-    assert selector.full_title() in selector.toolTip()
+    assert selector.full_title() in selector.accessibleName()
+    assert selector.toolTip() == '更改模型'
     assert selector.level_text() == 'High'
     assert client._effective_provider_config(client.providers[0]).model == raw
 
@@ -90,7 +91,13 @@ def test_dated_model_keeps_a_short_title_and_distinct_release_choices(client, mo
     QTest.mouseClick(rows[1], Qt.MouseButton.LeftButton)
     assert client.provider_index == 1
     assert client._effective_provider_config(client.providers[1]).model == 'deepseek-v4.1-flash-1024'
-    assert '1024' in selector.toolTip()
+    assert selector.full_title() == 'DeepSeek-V4.1-Flash-1024'
+    assert '1024' in selector.accessibleName()
+    assert selector.toolTip() == '更改模型'
+    selector.set_compact(True)
+    assert selector.toolTip() == '更改模型：DeepSeek-V4.1-Flash · High'
+    selector.set_compact(False)
+    assert selector.toolTip() == '更改模型'
     # The same presentation is restored after a settings/workspace refresh.
     client._rebuild_provider_menu()
     selector.setCurrentIndex(2)

@@ -75,20 +75,23 @@ def _isolated_emphasis(text, paragraph):
 
 
 # 模型写"小节标题"最常用的不是 `###`，而是**整行加粗**：`**他的身份和内容方向**`。
-# 这类段落 headingLevel 是 0、字号等于正文，只有一个 700 的字重——中文黑体
-# 500→700 的笔画差本来就有限，短行看起来甚至比正文更弱，读起来就是"加粗了一行
-# 字"（2026-11-20 用户截图）。识别出来，按三级标题排。
-BOLD_HEADING_MAX_CHARS = 40
+# 短小节名按三级标题排，使其具备清晰的段落领起；但带阿拉伯序号的条目
+# （`**1. 修复…**`、`**2) …**`）属于列表项而非章节标题，保持正文字号+加粗，
+# 避免把一串编号条目全都放大成巨型标题。
+BOLD_HEADING_MAX_CHARS = 30
 # 以这些收尾的是句子/标签，不是标题。
 BOLD_HEADING_TAIL = '。！？.!?；;，,、：:'
+_NUMBERED_ITEM_PREFIX = re.compile(r'^(?:\d+[.)、．]\s*|[（(]\d+[)）]\s*)')
 
 
 def _standalone_bold(block):
-    """整段只有一个加粗 run（`**标题**`）→ 当成伪标题。"""
+    """整段只有一个加粗 run（`**标题**`）且非编号条目 → 当成小节标题。"""
     text = block.text().strip()
     if not 2 <= len(text) <= BOLD_HEADING_MAX_CHARS:
         return False
     if text[-1] in BOLD_HEADING_TAIL:
+        return False
+    if _NUMBERED_ITEM_PREFIX.match(text):
         return False
     visible = 0
     bold = 0
@@ -499,7 +502,8 @@ class CodeCardMixin:
                 line_height = self.font_size+10
             if level:
                 # 倍数而不是固定偏移：见 `typography.CHAT_HEADING_SCALES` 的说明。
-                size = max(self.font_size + 2, round(
+                min_bump = 2 if level <= 3 else 1
+                size = max(self.font_size + min_bump, round(
                     self.font_size * typography.CHAT_HEADING_SCALES.get(
                         level, typography.CHAT_HEADING_TAIL_SCALE)))
                 gap = round(self.font_size * (typography.CHAT_HEADING_LIFT_RATIO if level <= 2 else 1.1))

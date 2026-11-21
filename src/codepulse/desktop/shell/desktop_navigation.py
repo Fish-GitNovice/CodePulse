@@ -701,9 +701,6 @@ class SidebarNavigation:
         spaces = len([project for project in w.project_registry.ordered_projects()
                       if project != w.project_registry.general_project])
         w.projects_heading.setText(f"空间 ({spaces})" if spaces else "空间")
-        w.projects_heading.setToolTip(
-            f"{spaces} 个空间" + (f" · 当前列出 {self._visible_sessions} 个会话"
-                                  if self._visible_sessions else ""))
         w.project_label = w.project_buttons.get(w.selected_project)
         w.project_registry.persist()
 
@@ -774,7 +771,6 @@ class SidebarNavigation:
         if overflow > 0:
             from codepulse.desktop.shell.desktop_aether import SidebarMoreButton
             more = SidebarMoreButton("收起" if self.spaces_show_all else f"查看更多 ({overflow})")
-            more.setToolTip("展开或收起空间列表")
             more.clicked.connect(lambda _=False: self.toggle_spaces_show_all())
             more.setObjectName('spacesMoreRow')
             w.project_tree_layout.addWidget(more)
@@ -810,7 +806,7 @@ class SidebarNavigation:
         row = ProjectRow(title or w.project_registry.display_name(project), len(sessions),
                          expanded=project in self.expanded, symbol=symbol,
                          new_session=project != general)
-        row.setToolTip(str(project))
+        row.project = project
         row.clicked.connect(lambda _=False, p=project: self.select_project(p, toggle=True))
         row.newSessionRequested.connect(lambda p=project: self.new_chat_in_project(p))
         if project in w.project_registry.paths:
@@ -879,7 +875,6 @@ class SidebarNavigation:
                 "收起" if project in self.show_all else "展开全部",
                 left=ProjectRow.TEXT_LEFT,
             )
-            more.setToolTip("展开或收起此项目的会话")
             more.clicked.connect(lambda _=False, p=project: self.toggle_all(p))
             layout.addWidget(more)
             container.more_button = more

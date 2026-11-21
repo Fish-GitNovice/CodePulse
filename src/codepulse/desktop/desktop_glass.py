@@ -784,7 +784,6 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.projects_heading.setObjectName("sideSectionHeading")
         self.projects_heading.setChecked(self._settings.value("navigation/spacesExpanded", True, type=bool))
         self.projects_heading.setAccessibleName("空间列表")
-        self.projects_heading.setToolTip("展开或收起空间树")
         self.project_buttons = {}
         self.new_button = button("新会话", self.new_chat, "sidebarNewChat")
         self.new_button.setFixedHeight(36)

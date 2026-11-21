@@ -473,7 +473,6 @@ class WorkspacePicker(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setObjectName("workspacePicker")
         self.setAccessibleName("选择空间")
-        self.setToolTip("选择空间")
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setMouseTracking(True)
         # 再点一次胶囊 = 收起菜单（`open_menu` 里那句"已存在就 close"只在按下
@@ -1013,7 +1012,6 @@ def build_navigation(n):
     w.schedules_button.setCheckable(True)
     w.schedules_button.setProperty("navigationGlyph", "clock")
     w.schedules_button.setAccessibleName("定时任务")
-    w.schedules_button.setToolTip("管理计划、提醒与执行记录")
     w.schedules_button.clicked.connect(w._open_automation)
     header_layout.addWidget(w.schedules_button)
     w.plugins_button = NavigationButton("插件", "settings_tools")
@@ -1021,7 +1019,6 @@ def build_navigation(n):
     w.plugins_button.setCheckable(True)
     w.plugins_button.setProperty("navigationGlyph", "settings_tools")
     w.plugins_button.setAccessibleName("插件")
-    w.plugins_button.setToolTip("管理和配置可选扩展")
     w.plugins_button.clicked.connect(w._open_plugins)
     header_layout.addWidget(w.plugins_button)
     side.addWidget(header)
@@ -1111,7 +1108,6 @@ def build_navigation(n):
     w.recent_heading.setObjectName("recentHeading")
     w.recent_heading.setChecked(w._settings.value("navigation/recentExpanded", True, type=bool))
     w.recent_heading.setAccessibleName("最近会话")
-    w.recent_heading.setToolTip("展开或收起最近会话")
     theme.style_widget(w.recent_heading,
         'QPushButton { text-align:left; color:@muted; background:transparent; border:0; padding:0 0 0 12px;'
         ' font-size:11px; font-weight:500; letter-spacing:.3px; }'

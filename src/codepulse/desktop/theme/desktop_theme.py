@@ -52,15 +52,18 @@ _DARK_TEXT_SELECTION = '#535355'
 # Interactive states use surface fills rather than extra focus outlines.
 DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'page_veil': '#f6f7f9',
-           'window_bar': '#f7f7f7',
-           'window_menu_hover': '#d6dbe2',
-           'window_menu_pressed': '#c7ced8',
+           'window_bar': '#fafafa',
+           # 菜单项（文件/编辑/视图/帮助）的高亮底：中性灰、不带蓝。旧值
+           # #d6dbe2/#c7ced8 是整包去蓝调时漏下的一处，压在浅灰菜单条上
+           # 泛出一层蓝；改与卡片悬停同档的灰（2026-11-21 用户反馈），按下再深一档。
+           'window_menu_hover': '#e7e7e7',
+           'window_menu_pressed': '#dcdcdc',
            'topbar': '#ffffff',
-           'canvas_shell': '#f7f7f7',
+           'canvas_shell': '#fafafa',
            'canvas_border': '#e3e8ed',
-           # 侧栏底色比画布深一档，层次只靠这层面色分——右缘不描边。
-           'sidebar': '#f7f7f7',
-           'sidebar_veil': '#f7f7f7',
+           # 侧栏与外框底色取 #fafafa（用户色样），比纯白画布深一档，层次只靠这层面色分——右缘不描边。
+           'sidebar': '#fafafa',
+           'sidebar_veil': '#fafafa',
            'sidebar_hover': '#e9e9e9',
            'account_card': '#e9e9e9',
            'account_avatar': '#0fbfa6',

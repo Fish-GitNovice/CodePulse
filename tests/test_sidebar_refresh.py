@@ -1099,11 +1099,11 @@ def test_overflow_spaces_keep_one_default_workspace_and_the_active_user_space(cl
         rows = [client.project_tree_layout.itemAt(index).widget()
                 for index in range(client.project_tree_layout.count())]
         rows = [row for row in rows if isinstance(row, ProjectRow)]
-        defaults = [row for row in rows if row.toolTip() == str(general)]
+        defaults = [row for row in rows if row.project == general]
         assert len(defaults) == 1
         assert rows[0] is defaults[0] and defaults[0]._icon_name() == 'project'
         assert defaults[0].count == 11
-        paths = [row.toolTip() for row in rows[1:]]
+        paths = [str(row.project) for row in rows[1:]]
         assert len(paths) == (14 if expanded else 5)
         assert len(set(paths)) == len(paths) and set(paths) <= {str(path) for path in registered}
         if not active_default:
@@ -2355,3 +2355,32 @@ def test_switching_space_by_gesture_still_unfolds_it(client, qapp):
     assert client.project == other
     assert other in navigation.expanded, "用户自己切过来的空间要展开，才看得见它的会话"
     assert client.project_buttons[other].property("expanded") is True
+
+
+def test_sidebar_and_workspace_picker_have_no_redundant_tooltips(client, qapp):
+    """默认工作区与侧栏空间行、标题及导航按钮不挂多余原生 QToolTip。"""
+    general = _seed_default_workspace(client)
+    other = _peer_space(client)
+    for index in range(6):
+        project = client.project.parent / f'tip-space-{index}'
+        project.mkdir(exist_ok=True)
+        client.project_registry.add(project)
+    conversation = Conversation()
+    conversation.add_user("占位消息")
+    save_session(str(other), "tip-chat", conversation, title="占位会话")
+    client._refresh_sessions()
+    qapp.processEvents()
+
+    assert client.project_buttons[general].toolTip() == ""
+    assert client.project_buttons[other].toolTip() == ""
+    assert client.projects_heading.toolTip() == ""
+    assert client.recent_heading.toolTip() == ""
+    assert client.schedules_button.toolTip() == ""
+    assert client.plugins_button.toolTip() == ""
+    assert client.workspace_picker.toolTip() == ""
+
+    spaces_more = client.navigation_sidebar.findChild(QPushButton, 'spacesMoreRow')
+    assert spaces_more is not None and spaces_more.toolTip() == ""
+    group = client.sidebar_navigation.project_groups.get(general)
+    assert group is not None and group.more_button is not None
+    assert group.more_button.toolTip() == ""

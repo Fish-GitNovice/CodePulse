@@ -33,23 +33,6 @@ _LIST_HEADING = re.compile(
     r'^(?P<indent>[ \t]*)(?P<marker>(?P<num>\d+)[.)]|[-*+])[ \t]+'
     r'(?P<hashes>#{1,6})[ \t]+(?P<body>[^\r\n]*)(?P<eol>\r?\n?)$'
 )
-_ORDINAL_PREFIX = re.compile(
-    r'^(?:\d+[.)、．][ \t]*|[一二三四五六七八九十百千万]+[、.．][ \t]*'
-    r'|[（(](?:\d+|[一二三四五六七八九十]+)[)）][ \t]*'
-    r'|第[一二三四五六七八九十\d]+[点条项步部分级节][ \t、：:]*)'
-)
-_ATX_HEADING = re.compile(
-    r'^(?P<indent> {0,3})(?P<hashes>#{1,6})[ \t]+(?P<body>[^\r\n]*?)(?P<trail>[ \t]*)(?P<eol>\r?\n?)$'
-)
-_BOLD_LINE = re.compile(
-    r'^(?P<indent> {0,3})(?P<wrap>\*\*|__)(?P<body>[^\r\n]+?)(?P=wrap)(?P<trail>[ \t]*)(?P<eol>\r?\n?)$'
-)
-_PRIORITY_TIER = re.compile(
-    r'^(?:(?P<ord>\d+)[.)、．][ \t]*)?(?P<tier>极高|最高|高|中|低|次要|一般)优先级'
-    r'(?:[（(][^）)\r\n]{1,16}[）)])?'
-    r'(?:问题|事项|项|建议|任务|修复)?$'
-)
-_PRIORITY_RANK = {'极高': 0, '最高': 0, '高': 1, '中': 2, '低': 3, '次要': 3, '一般': 3}
 
 
 @lru_cache(maxsize=64)
@@ -96,43 +79,19 @@ def _status_words(text):
     return ''.join(parts)
 
 
-def _unwrap_bold(text: str) -> tuple[str, str]:
-    if len(text) > 4 and text[:2] in ('**', '__') and text.endswith(text[:2]) and text[:2] not in text[2:-2]:
-        return text[:2], text[2:-2]
-    return '', text
-
-
-def _format_heading_with_seq(prefix: str, wrap: str, body: str, seq: int, tail: str) -> str:
-    if wrap:
-        return f'{prefix}{wrap}{seq}. {body}{wrap}{tail}'
-    return f'{prefix}{seq}. {body}{tail}'
-
-
-def _new_label_state(*, priority_numbered: bool = False) -> dict:
+def _new_label_state() -> dict:
     return {
         'fence': None,
-        'heading_list_seq': {},
         'pending_dedent': None,
         'dedent_active': False,
-        'priority_numbered': priority_numbered,
-        'priority_count': 0,
-        'has_unnumbered_priority': False,
-        'priority_seq': 1,
-        'priority_rank': None,
     }
 
 
 def _copy_label_state(state: dict) -> dict:
     return {
         'fence': state['fence'],
-        'heading_list_seq': dict(state['heading_list_seq']),
         'pending_dedent': state['pending_dedent'],
         'dedent_active': state['dedent_active'],
-        'priority_numbered': state['priority_numbered'],
-        'priority_count': state['priority_count'],
-        'has_unnumbered_priority': state['has_unnumbered_priority'],
-        'priority_seq': state['priority_seq'],
-        'priority_rank': state['priority_rank'],
     }
 
 
@@ -156,44 +115,6 @@ def _maybe_dedent_child(line: str, state: dict) -> str:
     return expanded[cut:]
 
 
-def _rewrite_priority_heading(line: str, state: dict) -> str:
-    atx = _ATX_HEADING.match(line)
-    if atx:
-        prefix = f"{atx.group('indent')}{atx.group('hashes')} "
-        wrap, core = _unwrap_bold(atx.group('body').strip())
-        tail = atx.group('trail') + atx.group('eol')
-    else:
-        bold = _BOLD_LINE.match(line)
-        if not bold:
-            return line
-        prefix = bold.group('indent')
-        wrap = bold.group('wrap')
-        core = bold.group('body').strip()
-        tail = bold.group('trail') + bold.group('eol')
-    match = _PRIORITY_TIER.match(core)
-    if not match:
-        return line
-    state['priority_count'] += 1
-    ord_str = match.group('ord')
-    rank = _PRIORITY_RANK[match.group('tier')]
-    if ord_str is not None:
-        state['priority_seq'] = int(ord_str) + 1
-        state['priority_rank'] = rank
-        return line
-    if _ORDINAL_PREFIX.match(core):
-        return line
-    state['has_unnumbered_priority'] = True
-    if not state['priority_numbered']:
-        return line
-    prev_rank = state['priority_rank']
-    if prev_rank is not None and (rank == prev_rank or (prev_rank >= 2 and rank <= 1)):
-        state['priority_seq'] = 1
-    seq = state['priority_seq']
-    state['priority_seq'] = seq + 1
-    state['priority_rank'] = rank
-    return _format_heading_with_seq(prefix, wrap, core, seq, tail)
-
-
 def _label_line(line: str, state: dict) -> str:
     marker = _STYLE_FENCE.match(line)
     if state['fence']:
@@ -208,6 +129,8 @@ def _label_line(line: str, state: dict) -> str:
     line = _maybe_dedent_child(line, state)
     if line.startswith(('    ', '\t')) or line.lstrip().startswith('>'):
         return line
+    # 剥离误写的 `1. ### 标题` / `- ### 标题` 混合前缀，还原为干净的 ATX 标题，
+    # 不向标题里强加序号；同时保留缩进回收状态，防止下方子列表退化成代码块。
     list_heading = _LIST_HEADING.match(line)
     if list_heading:
         indent = list_heading.group('indent')
@@ -217,32 +140,14 @@ def _label_line(line: str, state: dict) -> str:
         eol = list_heading.group('eol')
         strip_cols = list_heading.start('hashes') - list_heading.end('indent')
         clean = _HEADING_ICON.sub(r'\1', f'{hashes} {body}')[len(hashes) + 1:]
-        wrap, inner = _unwrap_bold(clean.strip())
-        num = list_heading.group('num')
-        if num is not None:
-            raw_num = int(num)
-            seq_map = state['heading_list_seq']
-            prev = seq_map.get(indent_cols)
-            seq = (prev + 1) if (prev is not None and raw_num <= prev) else raw_num
-            seq_map[indent_cols] = seq
-            if _ORDINAL_PREFIX.match(inner):
-                line = f'{indent}{hashes} {clean}{eol}'
-            else:
-                line = _format_heading_with_seq(f'{indent}{hashes} ', wrap, inner, seq, eol)
-        else:
-            line = f'{indent}{hashes} {clean}{eol}'
+        line = f'{indent}{hashes} {clean}{eol}'
         state['pending_dedent'] = (indent_cols, strip_cols)
         state['dedent_active'] = False
     line = _status_words(line)
     # Require Markdown heading syntax; ordinary sentences are literal.
     if _HEADING_PREFIX.match(line):
         line = _HEADING_ICON.sub(r'\1', line)
-    if (line.strip() and not _LIST_ITEM.match(line)
-            and not _ATX_HEADING.match(line) and not _BOLD_LINE.match(line)):
-        lead = len(line) - len(line.lstrip(' '))
-        for key in [k for k in state['heading_list_seq'] if k >= lead]:
-            del state['heading_list_seq'][key]
-    return _rewrite_priority_heading(line, state)
+    return line
 
 
 def _label_lines(text: str, fence_or_state):
@@ -263,11 +168,7 @@ def plain_response_labels(source: str) -> str:
     history use the same formatting without modifying stored conversation data.
     """
     state = _new_label_state()
-    output = ''.join(_label_line(line, state) for line in source.splitlines(keepends=True))
-    if state['priority_count'] >= 2 and state['has_unnumbered_priority']:
-        state = _new_label_state(priority_numbered=True)
-        return ''.join(_label_line(line, state) for line in source.splitlines(keepends=True))
-    return output
+    return ''.join(_label_line(line, state) for line in source.splitlines(keepends=True))
 
 
 class PlainLabelStream:
@@ -293,11 +194,11 @@ class PlainLabelStream:
         self._dirty = False
         self.revision = 0
 
-    def reset(self, *, priority_numbered: bool = False):
+    def reset(self):
         self._done = 0
         self._output.clear()
         self._joined = ''
-        self._state = _new_label_state(priority_numbered=priority_numbered)
+        self._state = _new_label_state()
         self._probe = ''
         self._dirty = False
 
@@ -321,20 +222,6 @@ class PlainLabelStream:
             self._dirty = True
         tail_state = _copy_label_state(self._state)
         tail, _ = _label_lines(source[self._done:], tail_state)
-        if (not self._state['priority_numbered']
-                and tail_state['priority_count'] >= 2
-                and tail_state['has_unnumbered_priority']):
-            if self._done:
-                self.revision += 1
-            self.reset(priority_numbered=True)
-            if cut > 0:
-                label, _ = _label_lines(source[:cut], self._state)
-                self._output.append(label)
-                self._done = cut
-                self._probe = source[max(0, cut - self._PROBE):cut]
-                self._dirty = True
-            tail_state = _copy_label_state(self._state)
-            tail, _ = _label_lines(source[self._done:], tail_state)
         if self._dirty:
             self._joined = ''.join(self._output)
             self._dirty = False
