@@ -726,6 +726,14 @@ def test_run_in_worktree_reports_kept_path_on_failure(repo):
 # ── Agent 工具的 isolation 分支 ───────────────────────────────
 
 
+def _trusted_catalog(repo: Path):
+    from codepulse.subagent.catalog import confirm_pending
+    catalog = load_catalog(repo, user_dir=repo / "nouser", trust_path=repo.parent / "agent_trust.yaml")
+    for item in list(catalog.pending):
+        confirm_pending(catalog, item.name)
+    return catalog
+
+
 def test_agent_tool_isolated_run_keeps_main_dir_clean(repo):
     write_agent(repo, "wt-writer", "你是测试 Agent。", description="在 worktree 里写文件",
                 permissionMode="acceptEdits", maxTurns="5", isolation="worktree")
@@ -733,7 +741,7 @@ def test_agent_tool_isolated_run_keeps_main_dir_clean(repo):
     # 被要求覆盖的已有文件也必须存在于 HEAD，才能进入 Git 隔离副本。
     git(["add", "scratch.txt"], repo)
     git(["commit", "-qm", "add scratch fixture"], repo)
-    catalog = load_catalog(repo, user_dir=repo / "nouser")
+    catalog = _trusted_catalog(repo)
     provider = ScriptedProvider([
         [ToolCallComplete("a", "write", {"path": "scratch.txt", "content": "SUBAGENT"}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("已覆盖 scratch.txt"), StreamEnd()],
@@ -759,7 +767,7 @@ def test_agent_tool_isolated_run_keeps_main_dir_clean(repo):
 
 def test_agent_tool_isolated_run_cleans_when_clean(repo):
     write_agent(repo, "wt-reader", "你是只读 Agent。", description="只读", isolation="worktree")
-    catalog = load_catalog(repo, user_dir=repo / "nouser")
+    catalog = _trusted_catalog(repo)
     provider = ScriptedProvider([[TextDelta("读完了"), StreamEnd()]])
     manager = Manager(repo)
     tool = AgentTool(catalog, TaskManager(), lambda: make_host(provider, repo), worktree_mgr=manager)
@@ -772,7 +780,7 @@ def test_agent_tool_isolated_run_cleans_when_clean(repo):
 
 def test_agent_tool_isolation_requires_manager(repo):
     write_agent(repo, "wt-writer", "body", description="写", isolation="worktree")
-    catalog = load_catalog(repo, user_dir=repo / "nouser")
+    catalog = _trusted_catalog(repo)
     tool = AgentTool(catalog, TaskManager(), lambda: make_host(ScriptedProvider([[TextDelta("x"), StreamEnd()]]), repo))
     result = asyncio.run(tool.execute({"prompt": "p", "description": "d", "subagent_type": "wt-writer"}))
     assert result.is_error and result.code == "worktree_unavailable"
@@ -781,7 +789,7 @@ def test_agent_tool_isolation_requires_manager(repo):
 def test_agent_tool_isolation_forces_inline(repo):
     """isolation 与 run_in_background 同时出现时走前台：副本的清理时机不该交给后台。"""
     write_agent(repo, "wt-writer", "body", description="写", isolation="worktree")
-    catalog = load_catalog(repo, user_dir=repo / "nouser")
+    catalog = _trusted_catalog(repo)
     provider = ScriptedProvider([[TextDelta("前台跑完"), StreamEnd()]])
     tool = AgentTool(catalog, TaskManager(), lambda: make_host(provider, repo), worktree_mgr=Manager(repo))
     result = asyncio.run(tool.execute({"prompt": "p", "description": "d", "subagent_type": "wt-writer", "run_in_background": True}))
@@ -791,7 +799,7 @@ def test_agent_tool_isolation_forces_inline(repo):
 def test_agent_tool_isolation_failure_mentions_worktree(repo):
     # acceptEdits 让写操作真的落盘；否则写入被拒 → 副本无变更 → 被自动清理，就测不到「保留」路径
     write_agent(repo, "wt-writer", "body", description="写", isolation="worktree", permissionMode="acceptEdits")
-    catalog = load_catalog(repo, user_dir=repo / "nouser")
+    catalog = _trusted_catalog(repo)
     provider = ScriptedProvider([
         [ToolCallComplete("a", "write", {"path": "half.txt", "content": "half"}), StreamEnd(stop_reason="tool_calls")],
         [RuntimeError("模型炸了")],
