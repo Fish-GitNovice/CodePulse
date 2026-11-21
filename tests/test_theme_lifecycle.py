@@ -106,25 +106,25 @@ def test_system_mode_tracks_system_and_closing_settings_keeps_it(window, monkeyp
 
 def test_font_change_keeps_committed_theme_and_is_persisted(window):
     page = choose_theme(window, theme.DARK)
-    page.findChild(FontSizeChoice, "appearance_chat_font_size").setValue(19)
+    page.findChild(FontSizeChoice, "appearance_chat_font_size").setValue(18)
     window._restore_preferences()
     assert theme.current() == theme.DARK
     assert window._appearance_preferences.theme == theme.DARK
-    assert window._appearance_preferences.chat_font_size == 19
-    assert window.input.font().pixelSize() == 19
+    assert window._appearance_preferences.chat_font_size == 18
+    assert window.input.font().pixelSize() == 18
     assert window.preferences.theme == theme.DARK
-    assert load_preferences(window.preferences_path, len(window.providers)).chat_font_size == 19
+    assert load_preferences(window.preferences_path, len(window.providers)).chat_font_size == 18
 
 
 def test_cancel_does_not_roll_back_immediate_changes(window):
     page = choose_theme(window, theme.DARK)
-    assert window._apply_settings(replace(window.preferences, theme=theme.DARK, chat_font_size=20))
+    assert window._apply_settings(replace(window.preferences, theme=theme.DARK, chat_font_size=18))
     page.reject()
     QApplication.processEvents()
     assert window.preferences.theme == theme.DARK
     assert theme.current() == theme.DARK
-    assert window._appearance_preferences.chat_font_size == 20
-    assert window.input.font().pixelSize() == 20
+    assert window._appearance_preferences.chat_font_size == 18
+    assert window.input.font().pixelSize() == 18
 
 
 def test_restore_preferences_does_not_persist_selector_signals(window, monkeypatch):
@@ -154,7 +154,7 @@ def test_project_switch_does_not_carry_appearance_into_new_project(window, tmp_p
     save_preferences(path, Preferences(theme=theme.SYSTEM, chat_font_family="Noto Sans SC",
                                        enabled_tools=("read",)))
     page = choose_theme(window, theme.DARK)
-    page.findChild(FontSizeChoice, "appearance_chat_font_size").setValue(19)
+    page.findChild(FontSizeChoice, "appearance_chat_font_size").setValue(18)
     window._set_project(other, opened=True)
     QApplication.processEvents()
     assert window._settings_dialog is None
@@ -177,7 +177,7 @@ def test_save_failure_is_reported_without_pretending_to_persist(window, monkeypa
         raise OSError("模拟设置存储失败")
 
     monkeypatch.setattr(desktop_panels, "save_window_preferences", fail)
-    page.findChild(FontSizeChoice, "appearance_chat_font_size").setValue(19)
+    page.findChild(FontSizeChoice, "appearance_chat_font_size").setValue(18)
     QApplication.processEvents()
     assert window.preferences_path.read_bytes() == before
     feedback = page.findChild(QLabel, "settingsFeedback")

@@ -253,6 +253,8 @@ class ModalScrim(QWidget):
         host = self.parentWidget()
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            # 仅对宿主已有像素压暗，保持四个圆角外沿 alpha 与常态严格一致。
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(theme.color(0, 0, 0, round(self._alpha)))
             builder = getattr(host, "_window_path", None) if host is not None else None

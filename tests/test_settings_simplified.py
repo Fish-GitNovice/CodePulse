@@ -4,13 +4,13 @@ from dataclasses import replace
 from PySide6.QtWidgets import QListWidget, QLineEdit, QStackedWidget, QWidget
 
 from codepulse.desktop.settings.desktop_preferences_ui import category_row
-from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice, SettingRow
+from codepulse.desktop.settings.desktop_settings_widgets import FONT_SIZE_CHOICES, FontSizeChoice, SettingRow
 from codepulse.runtime_policy import MAX_AGENT_ITERATIONS
 from test_desktop_redesign import app, window, settle
 
 
 def test_only_common_settings_are_shown_and_hidden_values_survive_edits(window):
-    window._apply_settings(replace(window.preferences, scrollbar_width=22, glass_opacity=47))
+    window._apply_settings(replace(window.preferences, scrollbar_width=16, glass_opacity=47))
     window._open_settings_now()
     page = window._settings_dialog
     nav = page.findChild(QListWidget, 'settingsCategories')
@@ -24,7 +24,7 @@ def test_only_common_settings_are_shown_and_hidden_values_survive_edits(window):
         assert page.findChild(QWidget, name) is None
     page.findChild(FontSizeChoice, 'appearance_chat_font_size').setValue(18)
     assert window.preferences.max_iterations == MAX_AGENT_ITERATIONS
-    assert window.preferences.scrollbar_width == 22
+    assert window.preferences.scrollbar_width == 16
     assert window.preferences.glass_opacity == 47
 
 
@@ -47,15 +47,15 @@ def test_size_dropdown_follows_into_input_and_persists(window):
     window._open_settings_now()
     page = window._settings_dialog
     choice = page.findChild(FontSizeChoice, 'appearance_chat_font_size')
-    assert [choice.itemData(i) for i in range(choice.count())] == list(range(12, 25))
-    choice.setValue(20)
+    assert [choice.itemData(i) for i in range(choice.count())] == list(FONT_SIZE_CHOICES)
+    choice.setValue(18)
     settle(window)
-    assert message.body.font().pixelSize() == 20
-    assert window.input.font().pixelSize() == 20
-    assert window.preferences.chat_font_size == 20
+    assert message.body.font().pixelSize() == 18
+    assert window.input.font().pixelSize() == 18
+    assert window.preferences.chat_font_size == 18
     page.reject()
     window._open_settings_now()
-    assert window._settings_dialog.findChild(FontSizeChoice, 'appearance_chat_font_size').value() == 20
+    assert window._settings_dialog.findChild(FontSizeChoice, 'appearance_chat_font_size').value() == 18
 
 
 def test_search_reaches_each_category_and_clears_removed_options(window):

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
-from .font_catalog import BODY_SIZE, CHAT_FONT_CHOICES, LEGACY_FONT_FAMILY
+from .font_catalog import BODY_SIZE, CHAT_FONT_BOUNDS, CHAT_FONT_CHOICES, LEGACY_FONT_FAMILY
 from .runtime_policy import AUTO_EXPAND_ARTIFACTS, MAX_AGENT_ITERATIONS
 # 老配置里存的是改名前（read_file / bash / glob…）的工具名，读回来先映射，
 # 否则会被下面的"未知工具"过滤全部丢掉——用户看到的是一夜之间所有工具被关掉。
@@ -72,8 +72,8 @@ class Preferences:
 # 否则切项目时"整个界面会变回之前的"（用户报过）。
 APPEARANCE_BOUNDS = {
     "glass_opacity": (0, 80),
-    "chat_font_size": (12, 24),
-    "scrollbar_width": (10, 32),
+    "chat_font_size": CHAT_FONT_BOUNDS,
+    "scrollbar_width": (6, 16),
     # 气泡不透明度曾经游离在钳制表外：存得进、读不回（每次加载都静默回落默认值）。
     # 归位到外观口径后与其它透明度一样按 0–100 夹取并完整往返。
     "bubble_opacity": (0, 100),

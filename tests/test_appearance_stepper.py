@@ -106,10 +106,10 @@ def test_non_font_changes_do_not_relayout_the_transcript(window, recorded, qapp)
     assert window._appearance_preferences.glass_opacity == 70
 
     recorded.clear()
-    window._apply_settings(replace(window.preferences, scrollbar_width=24), changed_fields={"scrollbar_width"})
+    window._apply_settings(replace(window.preferences, scrollbar_width=16), changed_fields={"scrollbar_width"})
     QApplication.processEvents()
     assert not transcript_calls(window, recorded), "滚动条宽度只影响容器"
-    assert "width:24px" in window.transcript.verticalScrollBar().styleSheet()
+    assert "width:16px" in window.transcript.verticalScrollBar().styleSheet()
 
 
 def test_font_change_reaches_every_message(window, qapp):
@@ -118,11 +118,11 @@ def test_font_change_reaches_every_message(window, qapp):
     second = window._start_message("assistant", "第二条。")
     qapp.processEvents()
     page = open_settings(window)
-    spin_of(page, "chat_font_size").setValue(21)
+    spin_of(page, "chat_font_size").setValue(18)
     QApplication.processEvents()
     for message in (first, second):
-        assert message.body.font().pixelSize() == 21
-        assert message.body.document().begin().blockFormat().lineHeight() == chat_line_height(21)
+        assert message.body.font().pixelSize() == 18
+        assert message.body.document().begin().blockFormat().lineHeight() == chat_line_height(18)
 
 
 def test_closing_the_settings_page_releases_the_preview(window, qapp):

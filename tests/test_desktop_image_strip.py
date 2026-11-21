@@ -19,7 +19,7 @@ import time
 import pytest
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QColor, QPixmap
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QWidget
 
 from codepulse.agent import ToolPhase, ToolEvent
 from codepulse.desktop.chat.desktop_chat import ChatTranscript
@@ -197,13 +197,18 @@ def test_inline_grid_caps_at_four_with_more_overlay(transcript, tmp_path):
 
 def _white_ink_box(thumb):
     """缩略图渲染一遍，取白色墨迹（覆层文字）的外接盒；无墨迹返回 None。"""
-    image = thumb.grab().toImage()
+    dpr = thumb.devicePixelRatioF() or 1.0
+    canvas = QPixmap(round(thumb.width() * dpr), round(thumb.height() * dpr))
+    canvas.setDevicePixelRatio(dpr)
+    canvas.fill(Qt.GlobalColor.transparent)
+    thumb.render(canvas, renderFlags=QWidget.RenderFlag.DrawChildren)
+    image = canvas.toImage()
     left = top = None
     right = bottom = -1
     for y in range(image.height()):
         for x in range(image.width()):
             pixel = image.pixelColor(x, y)
-            if pixel.red() > 200 and pixel.green() > 200 and pixel.blue() > 200:
+            if pixel.alpha() > 0 and pixel.red() > 200 and pixel.green() > 200 and pixel.blue() > 200:
                 left = x if left is None else min(left, x)
                 top = y if top is None else min(top, y)
                 right = max(right, x)

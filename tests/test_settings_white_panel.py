@@ -110,7 +110,7 @@ def test_theme_choices_update_the_existing_page_and_controls(window):
     dialog = open_settings(window)
     from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice
     spinner = dialog.findChild(FontSizeChoice, "appearance_chat_font_size")
-    spinner.setValue(19)
+    spinner.setValue(18)
     for mode in (theme.LIGHT, theme.DARK, theme.LIGHT):
         choose_mode(dialog, mode)
         assert theme.current() == mode
@@ -120,7 +120,7 @@ def test_theme_choices_update_the_existing_page_and_controls(window):
         # 那条隐藏箭头的规则——所以查页面，而不是查控件。
         assert combo is not None and palette()["field"] in dialog.styleSheet()
         assert dialog.findChild(FontSizeChoice, "appearance_chat_font_size") is spinner
-        assert spinner.value() == 19
+        assert spinner.value() == 18
         theme.refresh_widgets(window)
         assert palette()["shell"] in dialog.styleSheet()
     assert light_fraction(dialog.grab().toImage()) > .75

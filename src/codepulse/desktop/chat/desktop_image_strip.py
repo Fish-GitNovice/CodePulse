@@ -166,18 +166,22 @@ class ImageThumb(QPushButton):
         side = ui_px(self.THUMB) - 2
         pixmap = self.source.pixmap()
         if pixmap is not None:
-            scaled = pixmap.scaled(side, side, Qt.AspectRatioMode.KeepAspectRatio,
+            dpr = self.devicePixelRatioF()
+            target_px = max(1, round(side * dpr))
+            scaled = pixmap.scaled(target_px, target_px, Qt.AspectRatioMode.KeepAspectRatio,
                                    Qt.TransformationMode.SmoothTransformation)
-            scaled.setDevicePixelRatio(self.devicePixelRatioF())
-            painter.drawPixmap(QRectF((self.width()-side)/2, (self.height()-side)/2, side, side),
+            scaled.setDevicePixelRatio(dpr)
+            width = scaled.width() / dpr
+            height = scaled.height() / dpr
+            painter.drawPixmap(QRectF((self.width() - width) / 2, (self.height() - height) / 2, width, height),
                                scaled, QRectF(scaled.rect()))
         else:
             painter.setPen(QPen(theme.token_color('muted'), 1.1))
             painter.setFont(text_font(typography.BODY_SIZE))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, '文件不存在')
         if self.more_count:
-            painter.setClipping(False)
             painter.fillRect(self.rect(), QColor(0, 0, 0, 145))
+            painter.setClipping(False)
             painter.setPen(QPen(QColor(255, 255, 255)))
             # 只画「查看全部」四个字：数字（+N）去掉，文字独占整块居中。
             label_font = text_font(12)

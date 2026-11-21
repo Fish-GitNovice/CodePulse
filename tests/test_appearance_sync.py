@@ -163,9 +163,9 @@ def test_committing_in_one_window_updates_every_window(windows):
     light_sheets = first.styleSheet(), second.styleSheet()
     light_status = first.status.styleSheet(), second.status.styleSheet()
     assert second._apply_settings(replace(second.preferences, theme=theme.DARK,
-                                          chat_font_size=19, glass_opacity=30))
+                                          chat_font_size=18, glass_opacity=30))
     for index, window in enumerate((first, second)):
-        assert_appearance(window, theme.DARK, 19)
+        assert_appearance(window, theme.DARK, 18)
         assert window.preferences.glass_opacity == 30
         from codepulse.desktop.theme.desktop_scaling import scaled_stylesheet
         assert window.styleSheet() == scaled_stylesheet(light_sheets[index])
@@ -176,10 +176,10 @@ def test_committing_in_one_window_updates_every_window(windows):
 def test_restore_replaces_stale_appearance_without_discarding_runtime_state(windows):
     first, second = windows("first"), windows("second")
     old = replace(first.preferences, permission_mode="bypassPermissions", capability_mode="fast")
-    assert second._apply_settings(replace(second.preferences, theme=theme.DARK, chat_font_size=20))
+    assert second._apply_settings(replace(second.preferences, theme=theme.DARK, chat_font_size=18))
     first.preferences = old
     first._restore_preferences()
-    assert_appearance(first, theme.DARK, 20)
+    assert_appearance(first, theme.DARK, 18)
     assert first.permission_mode == "bypassPermissions"
     assert first.capability_mode == "fast"
     assert second.preferences.permission_mode != first.permission_mode
@@ -187,10 +187,10 @@ def test_restore_replaces_stale_appearance_without_discarding_runtime_state(wind
 
 def test_external_storage_update_refreshes_all_windows_without_writing_it_back(windows):
     first, second = windows("first"), windows("second")
-    external_appearance(first, theme=theme.DARK, chat_font_size=21, glass_opacity=27)
+    external_appearance(first, theme=theme.DARK, chat_font_size=17, glass_opacity=27)
     first._sync_appearance()
     for window in (first, second):
-        assert_appearance(window, theme.DARK, 21)
+        assert_appearance(window, theme.DARK, 17)
         assert window.preferences.glass_opacity == 27
     # Refresh is a read operation; strings from an INI file need not be repaired
     # or seeded from a stale project's light preferences during normal use.
@@ -230,10 +230,10 @@ def test_legacy_theme_only_write_cannot_revert_explicit_dark_choice(windows):
 
 def test_invalid_or_missing_external_fields_retain_last_good_appearance(windows):
     window = windows("first")
-    assert window._apply_settings(replace(window.preferences, theme=theme.DARK, chat_font_size=19))
+    assert window._apply_settings(replace(window.preferences, theme=theme.DARK, chat_font_size=17))
     external_appearance(window, theme="invalid-old-theme", chat_font_size="not-a-number")
     window._sync_appearance()
-    assert_appearance(window, theme.DARK, 19)
+    assert_appearance(window, theme.DARK, 17)
     # A leftover migration key must not become authoritative again if a newer
     # canonical key disappears while the application is running.
     settings = QSettings(window._settings.fileName(), window._settings.format())
@@ -241,7 +241,7 @@ def test_invalid_or_missing_external_fields_retain_last_good_appearance(windows)
     settings.remove("preferences/theme")
     settings.sync()
     window._sync_appearance()
-    assert_appearance(window, theme.DARK, 19)
+    assert_appearance(window, theme.DARK, 17)
 
 
 def remove_canonical_theme_with_old_alias(window):
@@ -254,7 +254,7 @@ def remove_canonical_theme_with_old_alias(window):
 
 def test_project_switch_does_not_remigrate_missing_canonical_theme_from_old_alias(windows, tmp_path):
     window = windows("first")
-    assert window._apply_settings(replace(window.preferences, theme=theme.DARK, chat_font_size=19))
+    assert window._apply_settings(replace(window.preferences, theme=theme.DARK, chat_font_size=17))
     settings = remove_canonical_theme_with_old_alias(window)
     project = tmp_path / "legacy-light"
     project.mkdir()
@@ -262,18 +262,18 @@ def test_project_switch_does_not_remigrate_missing_canonical_theme_from_old_alia
     window._set_project(project, opened=True)
     window._sync_appearance()
     settings.sync()
-    assert_appearance(window, theme.DARK, 19)
+    assert_appearance(window, theme.DARK, 17)
     assert not settings.contains("preferences/theme"), "A route load is not another migration."
 
 
 def test_new_window_does_not_remigrate_missing_canonical_theme_from_old_alias(windows):
     first = windows("first")
-    assert first._apply_settings(replace(first.preferences, theme=theme.DARK, chat_font_size=19))
+    assert first._apply_settings(replace(first.preferences, theme=theme.DARK, chat_font_size=17))
     settings = remove_canonical_theme_with_old_alias(first)
     second = windows("legacy-light")
     settings.sync()
-    assert_appearance(first, theme.DARK, 19)
-    assert_appearance(second, theme.DARK, 19)
+    assert_appearance(first, theme.DARK, 17)
+    assert_appearance(second, theme.DARK, 17)
     assert theme.current() == theme.DARK
     assert not settings.contains("preferences/theme"), "Joining a live store must remain read-only."
 
@@ -289,12 +289,12 @@ def test_periodic_sync_imports_external_theme_without_manual_refresh(windows):
 def test_cancelling_old_dialog_restores_new_external_commit(windows):
     first, second = windows("first"), windows("second")
     page = open_settings(first)
-    external_appearance(second, theme=theme.DARK, chat_font_size=20)
+    external_appearance(second, theme=theme.DARK, chat_font_size=18)
     second._sync_appearance()
     page.reject()
     QApplication.processEvents()
-    assert_appearance(first, theme.DARK, 20)
-    assert_appearance(second, theme.DARK, 20)
+    assert_appearance(first, theme.DARK, 18)
+    assert_appearance(second, theme.DARK, 18)
 
 
 
@@ -322,35 +322,35 @@ def test_header_commit_does_not_lock_later_external_updates(windows):
 
 def test_dynamic_messages_and_settings_follow_synchronized_mode(windows):
     first, second = windows("first"), windows("second")
-    assert first._apply_settings(replace(first.preferences, theme=theme.DARK, chat_font_size=19))
+    assert first._apply_settings(replace(first.preferences, theme=theme.DARK, chat_font_size=17))
     message = second._start_message("assistant", "")
     message.append("动态正文与 **加粗**\n")
     message.append("后续流式内容。")
     page = open_settings(second)
     assert page.findChild(QComboBox, "settingsTheme") is None
     assert second.theme_toggle.accessibleName() == '切换为浅色'
-    assert message.body.font().pixelSize() == 19
+    assert message.body.font().pixelSize() == 17
     fragment = message.body.document().firstBlock().begin().fragment()
     assert fragment.charFormat().foreground().color() == QColor(typography.DARK_INK)
     assert theme.current() == theme.DARK
     page.reject()
-    assert_appearance(second, theme.DARK, 19)
+    assert_appearance(second, theme.DARK, 17)
 
 
 def test_project_transition_and_reopen_keep_latest_app_appearance(windows, tmp_path):
     first = windows("first")
     assert first._apply_settings(replace(first.preferences, theme=theme.DARK,
-                                         chat_font_size=20, glass_opacity=30))
+                                         chat_font_size=18, glass_opacity=30))
     project = tmp_path / "legacy-light"
     project.mkdir()
     save_preferences(desktop_panels.preferences_path(project), Preferences(theme=theme.LIGHT,
                                                                           chat_font_size=14))
     first._set_project(project, opened=True)
     first._restore_preferences()
-    assert_appearance(first, theme.DARK, 20)
+    assert_appearance(first, theme.DARK, 18)
     first.close()
     reopened = windows("legacy-light")
-    assert_appearance(reopened, theme.DARK, 20)
+    assert_appearance(reopened, theme.DARK, 18)
     assert reopened.preferences.glass_opacity == 30
 
 

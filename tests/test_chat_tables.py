@@ -231,7 +231,7 @@ def test_wide_numeric_table_uses_less_padding_without_shrinking_text(app):
     row.set_width(1000)
     row.append('| 项目 | 一月 | 二月 | 三月 | 四月 | 五月 |\n|---|---|---|---|---|---|\n| 甲 | 12 | 14 | 16 | 20 | 28 |\n| 乙 | 30 | 32 | 35 | 38 | 40 |')
     row.stream.finish()
-    row.apply_appearance(replace(Preferences(), chat_font_size=24))
+    row.apply_appearance(replace(Preferences(), chat_font_size=18))
     settle(app)
     table, = list(tables(row.body.document()))
     roomy_padding = table.format().cellPadding()
@@ -239,7 +239,7 @@ def test_wide_numeric_table_uses_less_padding_without_shrinking_text(app):
         row.set_width(width)
         settle(app)
         assert table_geometry(row.body.document(), table)[0].right() <= row.body.viewport().width() + 1
-        assert row.font_size == 24
+        assert row.font_size == 18
         if width == 420:
             assert table.format().cellPadding() < roomy_padding
         else:
@@ -279,7 +279,7 @@ def test_weather_table_right_border_is_painted_inside_viewport(app, width):
     row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     row.show()
     row.set_width(width)
-    row.apply_appearance(replace(Preferences(), theme='light', chat_font_size=20))
+    row.apply_appearance(replace(Preferences(), theme='light', chat_font_size=18))
     row.append('| 日期 | 天气 | 最低温 | 最高温 | 降水概率 |\n'
                '|---|---|---|---|---|\n'
                '| 10月21日（今天） | 小毛毛雨 | 23.8°C | 32.9°C | 16% |\n'

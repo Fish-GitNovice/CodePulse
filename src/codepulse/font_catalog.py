@@ -36,6 +36,7 @@ CHAT_FONT_CHOICES = (
 FONT_STACK_CSS = ", ".join(f"'{name}'" for name in FONT_STACK)
 BODY_SIZE = 14
 UI_SIZE = 14
+CHAT_FONT_BOUNDS = (13, 18)
 
 # Terminal transcripts use a quieter face than the file/code editor.
 TERMINAL_FONT_STACK = ('Cascadia Mono', 'Cascadia Code', 'Consolas', *FONT_STACK)

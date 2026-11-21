@@ -495,3 +495,149 @@ def test_new_task_button_has_crisp_one_pixel_border_at_fractional_origin(app, mo
         assert image.pixelColor(*inner_pt) == expected_fill, f"{mode} {name}边超过 1 物理像素或发虚"
         assert image.pixelColor(*outer_pt) == expected_bg, f"{mode} {name}边外渗"
 
+
+@pytest.mark.parametrize("ratio", [1.0, 1.25, 1.5, 2.0])
+@pytest.mark.parametrize("size", [(240, 160), (241, 161)])
+def test_close_hover_corner_matches_resting_silhouette_without_bulging(app, ratio, size):
+    """关闭钮悬停时右上角必须与常态严格重合，不向外多露一圈，奇数宽度右缘也不留灰缝。"""
+    from PySide6.QtGui import QPainterPath
+    from codepulse.desktop.shell.desktop_window_shape import WINDOW_RADIUS, snap_frame
+
+    width, height = size
+    fill = QColor("#b23a48")
+    frame_color = QColor("#464648")
+
+    def render(hovered):
+        image = QImage(math.ceil(width * ratio), math.ceil(height * ratio),
+                       QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        try:
+            painter.scale(ratio, ratio)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            frame = snap_frame(QRectF(0, 0, width, height), ratio)
+            window_path = QPainterPath()
+            window_path.addRoundedRect(frame, WINDOW_RADIUS, WINDOW_RADIUS)
+            painter.fillPath(window_path, QColor("#1f1f1f"))
+            hole = None
+            if hovered:
+                hole = QRectF(width - 46, 0, 46, 30)
+                bleed = 1.0 / ratio
+                btn_path = QPainterPath()
+                btn_path.addRoundedRect(frame.adjusted(-bleed, -bleed, bleed, bleed),
+                                        WINDOW_RADIUS + bleed, WINDOW_RADIUS + bleed)
+                btn_clip = QPainterPath()
+                btn_clip.addRect(QRectF(width - 46, 0, max(46.0, frame.right() - (width - 46)), 30))
+                painter.fillPath(btn_path.intersected(btn_clip), fill)
+            paint_window_frame(painter, QRectF(0, 0, width, height), WINDOW_RADIUS,
+                               frame_color, ratio=ratio, hole=hole)
+        finally:
+            painter.end()
+        return image
+
+    resting = render(False)
+    hovered = render(True)
+    iw = resting.width()
+    span = int(14 * ratio)
+    protruding = []
+    for y in range(span):
+        for x in range(iw - span, iw):
+            rest_a = resting.pixelColor(x, y).alpha()
+            hov_a = hovered.pixelColor(x, y).alpha()
+            # 轮廓外沿与窗外区域（常态 alpha < 240）严禁比常态更不透明，防止圆角向外凸出一圈。
+            if rest_a < 240 and hov_a > rest_a + 1:
+                protruding.append((x - (iw - 1), y, rest_a, hov_a))
+    assert protruding == [], f"ratio={ratio} size={size} 右上角悬停向外凸出：{protruding[:6]}"
+
+    # 奇数逻辑宽度下按钮最右一格也必须是纯红实色，不能夹出半格灰描边或半透明缝。
+    right_px = hovered.pixelColor(iw - 1, round(18 * ratio))
+    assert (right_px.red(), right_px.green(), right_px.blue(), right_px.alpha()) == (
+        fill.red(), fill.green(), fill.blue(), 255)
+
+    # 圆弧抗锯齿边缘必须是纯红淡出，不能被底层深灰染暗。
+    for y in range(span):
+        for x in range(iw - span, iw):
+            px = hovered.pixelColor(x, y)
+            if 40 < px.alpha() < 220:
+                assert abs(px.red() - fill.red()) <= 6, (
+                    f"ratio={ratio} size={size} 弧边 ({x},{y}) 混入底色：{px.getRgb()}")
+
+
+def test_overlays_do_not_bulge_or_double_blend_window_corners(app):
+    """压暗背板、模态遮罩与主题切换揭示层都不许让四个圆角外凸或二次叠深。"""
+    from PySide6.QtGui import QPainterPath
+    from codepulse.desktop.settings.desktop_settings_backdrop import SettingsBackdrop
+    from codepulse.desktop.shell.desktop_window_shape import WINDOW_RADIUS, snap_frame
+    from codepulse.desktop.theme.desktop_theme_transition import ThemeReveal
+    from codepulse.glass.dialog import ModalScrim
+
+    window = QWidget()
+    window.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+    window.resize(241, 161)
+    window._window_corner_radius = lambda: WINDOW_RADIUS
+
+    def _window_path():
+        path = QPainterPath()
+        ratio = window.devicePixelRatioF() or 1.0
+        path.addRoundedRect(snap_frame(QRectF(window.rect()), ratio), WINDOW_RADIUS, WINDOW_RADIUS)
+        return path
+
+    window._window_path = _window_path
+    surface = QWidget(window)
+    surface.setGeometry(window.rect())
+    surface.setStyleSheet("background: #1f1f1f;")
+    WindowBorder(window)
+
+    def max_corner_alpha_diff(current, baseline):
+        iw, ih = current.width(), current.height()
+        span = int(14 * current.devicePixelRatio())
+        worst = 0
+        for ox, oy in ((0, 0), (iw - span, 0), (0, ih - span), (iw - span, ih - span)):
+            for y in range(oy, oy + span):
+                for x in range(ox, ox + span):
+                    diff = abs(current.pixelColor(x, y).alpha() - baseline.pixelColor(x, y).alpha())
+                    if diff > worst:
+                        worst = diff
+        return worst
+
+    try:
+        window.show()
+        QApplication.processEvents()
+        baseline = window.grab().toImage()
+
+        backdrop = SettingsBackdrop(window)
+        backdrop.setGeometry(window.rect())
+        backdrop.progress = 1.0
+        backdrop.show()
+        backdrop.raise_()
+        QApplication.processEvents()
+        assert max_corner_alpha_diff(window.grab().toImage(), baseline) <= 1
+        backdrop.hide()
+        backdrop.deleteLater()
+        QApplication.processEvents()
+
+        scrim = ModalScrim.attach(window)
+        scrim._fade.setCurrentTime(scrim._fade.duration())
+        scrim.raise_()
+        QApplication.processEvents()
+        assert max_corner_alpha_diff(window.grab().toImage(), baseline) <= 1
+        scrim.hide()
+        scrim.deleteLater()
+        QApplication.processEvents()
+
+        snap = window.grab()
+        for live in (False, True):
+            reveal = ThemeReveal(window, snap, window.rect().topRight(), live=live)
+            window._theme_reveal = reveal
+            if not live:
+                reveal.target_snapshot = snap
+            reveal.show()
+            reveal.raise_()
+            reveal.set_radius(100)
+            QApplication.processEvents()
+            assert max_corner_alpha_diff(window.grab().toImage(), baseline) <= 1
+            reveal.finish()
+            QApplication.processEvents()
+    finally:
+        window.close()
+

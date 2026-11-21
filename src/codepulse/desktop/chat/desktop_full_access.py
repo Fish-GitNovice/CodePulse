@@ -1,12 +1,25 @@
 """Explicit acknowledgement before enabling full access from the composer."""
 from PySide6.QtCore import QEvent, QRectF, Qt, QTimer
-from PySide6.QtGui import QPainter
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
+from codepulse.desktop.settings.desktop_settings_backdrop import paint_surface_tint
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import control_font, ui_px
 from codepulse.glass.dialog import GlassDialog, visible_dialog_area
 from codepulse.glass.surface import ASSETS_DIR, permission_icon
+
+
+class _FullAccessBackdrop(QWidget):
+    """跟随主窗圆角廓形的半透明确认遮罩。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName("fullAccessBackdrop")
+        theme.style_widget(self, "background:transparent; border:0;")
+
+    def paintEvent(self, event):
+        paint_surface_tint(self, QColor(0, 0, 0, 50))
 
 
 class FullAccessDialog(GlassDialog):
@@ -19,9 +32,7 @@ class FullAccessDialog(GlassDialog):
         self.setWindowTitle("确认允许完全访问？")
         self.setModal(True)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self._shade = QWidget(parent)
-        self._shade.setObjectName("fullAccessBackdrop")
-        self._shade.setStyleSheet("background:rgba(0,0,0,50);")
+        self._shade = _FullAccessBackdrop(parent)
         self._shade.hide()
         parent.installEventFilter(self)
         self.finished.connect(self._clear_backdrop)

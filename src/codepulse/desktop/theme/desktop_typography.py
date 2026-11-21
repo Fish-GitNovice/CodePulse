@@ -20,7 +20,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontDatabase, QFontMetricsF,
                           QGuiApplication, QImage, QLinearGradient, QPainter, QPen)
 
-from codepulse.font_catalog import BODY_SIZE, FONT_FAMILY, FONT_STACK, FONT_STACK_CSS, UI_SIZE, font_css, font_families, font_weight
+from codepulse.font_catalog import BODY_SIZE, CHAT_FONT_BOUNDS, FONT_FAMILY, FONT_STACK, FONT_STACK_CSS, UI_SIZE, font_css, font_families, font_weight
 from codepulse.font_catalog import BUNDLED_FAMILY, UI_FONT_FAMILY, UI_FONT_STACK
 
 # The rounded family is bundled with its SIL OFL license. Medium (500) keeps
@@ -88,7 +88,8 @@ def set_ui_size(widget, size):
 
 def set_ui_font_size(size):
     global _ui_font_size
-    _ui_font_size = max(12, min(24, int(size)))
+    low, high = CHAT_FONT_BOUNDS
+    _ui_font_size = max(low, min(high, int(size)))
     _font_bases.clear()
 
 

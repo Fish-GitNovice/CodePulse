@@ -181,7 +181,7 @@ def test_tool_titles_match_selected_size_for_live_and_new_rows(qapp):
     title = RowTitle()
     title.set_row('read', 'C:/项目/说明.md')
     try:
-        for size in (12, 14, 18, 24, 14):
+        for size in (13, 14, 16, 18, 14):
             apply_font_size(title, size)
             new_title = RowTitle()
             try:
@@ -201,7 +201,7 @@ def test_tool_titles_match_selected_size_for_live_and_new_rows(qapp):
         title.deleteLater()
 
 
-@pytest.mark.parametrize('size', [12, 15, 24])
+@pytest.mark.parametrize('size', [13, 15, 18])
 def test_tool_latin_glyphs_use_compact_ui_text(qapp, size):
     from PySide6.QtGui import QFontMetricsF
     from codepulse.desktop.chat.desktop_chat import ChatMessage, RowTitle
@@ -248,7 +248,7 @@ def test_activity_titles_follow_their_message_body_font(qapp, family):
         message.stream.tool(event, immediate=True)
         message.append('function calling LangGraph Agent')
         record = message.activity.records['font']
-        for size, chosen in [(18, family), (12, FONT_FAMILY), (24, family)]:
+        for size, chosen in [(18, family), (13, FONT_FAMILY), (17, family)]:
             message.apply_appearance(Preferences(chat_font_size=size, chat_font_family=chosen))
             qapp.processEvents()
             body_font = message.body.document().find('function').charFormat().font()
@@ -273,7 +273,7 @@ def test_ui_px_scales_a_design_value_exactly_once(qapp):
     for value in (11, 13, 18, 24, 38):
         assert typography.ui_px(value) == value, f"{value} 在基准字号下不该被改动"
     try:
-        for size in (12, 15, 18, 24):
+        for size in (13, 15, 17, 18):
             typography.set_ui_font_size(size)
             scale = size / typography.BODY_SIZE
             for value in (11, 13, 24, 38):
@@ -286,8 +286,8 @@ def test_ui_px_does_not_compound_when_a_control_is_remeasured(qapp):
     """控件高度记的是**设计值**，字号变化后从设计值重算，不叠乘两次。
 
     曾经的写法把 `ui_px` 的结果再喂回 `ui_px`（换字号时按当前像素高度重设），
-    24px 字号下 34px 的按钮会长成 58×(24/14)≈99px。`set_ui_height` 因此把设计
-    高度存进控件属性，重贴时只读这一个值。
+    高字号下 34px 的按钮会被放大两次。`set_ui_height` 因此把设计高度存进控件属性，
+    重贴时只读这一个值。
     """
     from PySide6.QtWidgets import QWidget
 
@@ -297,11 +297,11 @@ def test_ui_px_does_not_compound_when_a_control_is_remeasured(qapp):
     assert widget.property("_typographyControlHeight") == 34
     assert widget.minimumHeight() == widget.maximumHeight() == 34
     try:
-        typography.set_ui_font_size(24)
+        typography.set_ui_font_size(18)
         typography.set_ui_height(widget, widget.property("_typographyControlHeight"))
-        expected = max(1, round(34 * 24 / typography.BODY_SIZE))
+        expected = max(1, round(34 * 18 / typography.BODY_SIZE))
         assert widget.minimumHeight() == widget.maximumHeight() == expected
-        assert widget.minimumHeight() != round(expected * 24 / typography.BODY_SIZE), "高度被叠乘了两次"
+        assert widget.minimumHeight() != round(expected * 18 / typography.BODY_SIZE), "高度被叠乘了两次"
     finally:
         typography.set_ui_font_size(typography.BODY_SIZE)
         typography.set_ui_height(widget, widget.property("_typographyControlHeight"))
@@ -310,16 +310,16 @@ def test_ui_px_does_not_compound_when_a_control_is_remeasured(qapp):
 
 
 def test_ui_px_keeps_zero_and_a_one_pixel_floor_inside_the_clamped_range(qapp):
-    """边界：0 保持 0（无边距不该被撑成 1px），最小值不归零，字号被夹在 12–24。"""
+    """边界：0 保持 0（无边距不该被撑成 1px），最小值不归零，字号被夹在 13–18。"""
     typography.set_ui_font_size(typography.BODY_SIZE)
     assert typography.ui_px(0) == 0
     try:
-        typography.set_ui_font_size(12)
+        typography.set_ui_font_size(13)
         assert typography.ui_px(1) == 1
-        typography.set_ui_font_size(4)  # 低于下限 → 夹到 12
-        assert typography.ui_scale() == 12 / typography.BODY_SIZE
-        typography.set_ui_font_size(96)  # 高于上限 → 夹到 24
-        assert typography.ui_scale() == 24 / typography.BODY_SIZE
+        typography.set_ui_font_size(4)  # 低于下限 → 夹到 13
+        assert typography.ui_scale() == 13 / typography.BODY_SIZE
+        typography.set_ui_font_size(96)  # 高于上限 → 夹到 18
+        assert typography.ui_scale() == 18 / typography.BODY_SIZE
         assert typography.ui_px(1) >= 1
     finally:
         typography.set_ui_font_size(typography.BODY_SIZE)

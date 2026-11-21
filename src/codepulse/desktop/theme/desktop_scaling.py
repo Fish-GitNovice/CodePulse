@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 
-from PySide6.QtCore import QEvent, QObject, QTimer
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication, QAbstractButton, QAbstractItemView, QComboBox, QLabel, QLineEdit, QAbstractSpinBox,
@@ -19,7 +19,68 @@ from codepulse.desktop.theme import desktop_typography as typography
 
 
 ABSOLUTE_TEXT = "codepulseAbsoluteTypography"
+DEFERRED_TYPOGRAPHY = "_codepulseDeferredTypography"
 _FONT_SIZE = re.compile(r"(font-size\s*:\s*)(\d+(?:\.\d+)?)(px|pt)", re.I)
+
+
+def mark_deferred_typography(widget: QWidget) -> None:
+    """Opt a heavy hidden page/panel out of background font relayouts until shown."""
+    widget.setProperty(DEFERRED_TYPOGRAPHY, True)
+    widget._typography_scale = typography.ui_scale()
+
+
+def sync_deferred_typography_on_show(widget: QWidget) -> None:
+    """Bring a deferred page/panel up to the active UI font scale on show."""
+    scale = typography.ui_scale()
+    if getattr(widget, "_typography_scale", scale) != scale:
+        ctrl = controller()
+        if ctrl is not None:
+            ctrl.sync_deferred_subtree(widget, widget._typography_scale)
+        widget._typography_scale = scale
+
+
+def apply_app_fonts(app) -> None:
+    """Set application default font and native popup class fonts at the current scale."""
+    app.setFont(typography.control_font(typography.UI_SIZE))
+    # Native QMenu / QMessageBox parented to the main window previously inherited
+    # 15px from the window's stylesheet. Keeping that size via class-level app fonts
+    # lets the main window stylesheet stay immutable across font-size changes.
+    app.setFont(typography.control_font(15), "QMenu")
+    app.setFont(typography.control_font(15), "QMessageBox")
+
+
+def _collect_active_widgets() -> list[QWidget]:
+    """Walk top-down from top-level widgets, skipping hidden deferred subtrees.
+
+    Hidden `_codepulseDeferredTheme` or `_codepulseDeferredTypography` subtrees
+    (collapsed FileWorkspace, hidden ChatTranscript behind Settings, hidden
+    AutomationPage / PluginsPage, warm-cached inactive sessions) can hold
+    hundreds of widgets. They record their own `_typography_scale` and catch up
+    via `sync_deferred_subtree()` when they next become visible.
+    """
+    widgets: list[QWidget] = []
+    seen: set[int] = set()
+    pending = list(QApplication.topLevelWidgets())
+    while pending:
+        widget = pending.pop()
+        if not isValid(widget):
+            continue
+        key = id(widget)
+        if key in seen:
+            continue
+        seen.add(key)
+        if widget.property("_codepulseDeferredTheme") or widget.property(DEFERRED_TYPOGRAPHY):
+            top = widget.window()
+            if top is not None and not widget.isVisibleTo(top):
+                continue
+            visible_children = getattr(widget, "_typography_visible_children", None)
+            if callable(visible_children) and top is not None and top.isVisible():
+                widgets.append(widget)
+                pending.extend(visible_children())
+                continue
+        widgets.append(widget)
+        pending.extend(widget.findChildren(QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly))
+    return widgets
 
 
 def scaled_stylesheet(text):
@@ -62,6 +123,7 @@ class TypographyController(QObject):
         # 批量构造的嵌套计数：一段恢复流程里可能套着别的恢复流程，
         # 只有最外层结束时才做收尾刷新。
         self._holds = 0
+        apply_app_fonts(app)
         app.installEventFilter(self)
 
     def _style(self, widget):
@@ -208,7 +270,10 @@ class TypographyController(QObject):
                     self._font(widget)
             if not fonts:
                 return
+            current_scale = typography.ui_scale()
             for widget in widgets:
+                if hasattr(widget, "_typography_scale"):
+                    widget._typography_scale = current_scale
                 if (widget.property("_typographyControlHeight") is not None
                         or isinstance(widget, (QAbstractButton, QComboBox, QLineEdit,
                                                QAbstractSpinBox, QLabel))):
@@ -216,31 +281,58 @@ class TypographyController(QObject):
         finally:
             self.busy = False
 
-    def apply(self, size):
+    def _apply_to_widgets(self, widgets, old_scale, *, set_font_size=None):
         from codepulse.desktop.theme.desktop_popup import WhitePopup
 
-        old_scale = typography.ui_scale()
-        if typography.ui_px(typography.BODY_SIZE) == size:
-            return False
-        widgets = list(QApplication.allWidgets())
         cached_fonts = []
+        live_change = set_font_size is not None
+        prev_busy = self.busy
         self.busy = True
         try:
             for widget in widgets:
+                if not isValid(widget):
+                    continue
                 if isinstance(widget, WhitePopup):
                     widget.prepare_typography(old_scale)
             for widget in widgets:
+                if not isValid(widget):
+                    continue
                 if not widget.property(ABSOLUTE_TEXT):
-                    for name, font in vars(widget).copy().items():
-                        if isinstance(font, QFont) and font.pixelSize() > 0:
-                            cached_fonts.append((widget, name, QFont(font), typography.font_base(font, font.pixelSize()/old_scale)))
-                font = widget.font()
-                base = typography.font_base(font, font.pixelSize()/old_scale if font.pixelSize() > 0 else None)
-                if base is not None and not widget.property(ABSOLUTE_TEXT):
-                    widget.setProperty("_typographyBaseSize", float(base))
-            typography.set_ui_font_size(size)
-            QApplication.instance().setFont(typography.control_font(typography.UI_SIZE))
+                    attrs = getattr(widget, "__dict__", None)
+                    if attrs:
+                        attr_bases = attrs.get("_typography_attr_bases")
+                        for name, font in list(attrs.items()):
+                            if isinstance(font, QFont) and font.pixelSize() > 0:
+                                recorded = attr_bases.get(name) if isinstance(attr_bases, dict) else None
+                                if recorded is None:
+                                    recorded = (typography.font_base(font, font.pixelSize() / old_scale)
+                                                if live_change else font.pixelSize() / old_scale)
+                                    if attr_bases is None:
+                                        attr_bases = {}
+                                        widget._typography_attr_bases = attr_bases
+                                    attr_bases[name] = float(recorded)
+                                cached_fonts.append((widget, name, QFont(font), recorded))
+                    existing_base = widget.property("_typographyBaseSize")
+                    font = widget.font()
+                    if live_change:
+                        base = typography.font_base(font)
+                        if base is None:
+                            base = existing_base
+                        if base is None and font.pixelSize() > 0:
+                            base = font.pixelSize() / old_scale
+                    else:
+                        base = existing_base
+                        if base is None and font.pixelSize() > 0:
+                            base = font.pixelSize() / old_scale
+                    if base is not None:
+                        widget.setProperty("_typographyBaseSize", float(base))
+            if live_change:
+                typography.set_ui_font_size(set_font_size)
+                apply_app_fonts(QApplication.instance())
+            current_scale = typography.ui_scale()
             for widget, name, font, base in cached_fonts:
+                if not isValid(widget):
+                    continue
                 font.setPixelSize(typography.ui_px(base))
                 setattr(widget, name, typography.remember_font(font, base))
             for widget in widgets:
@@ -265,16 +357,36 @@ class TypographyController(QObject):
                 widget.updateGeometry()
                 widget.update()
             # Reflow only after every child has its final font and control size.
-            # QApplication.allWidgets() has no parent-before-child ordering.
+            # Top-level walks have no guaranteed child-before-parent ordering.
             for widget in widgets:
                 if not isValid(widget):
                     continue
+                if hasattr(widget, "_typography_scale"):
+                    widget._typography_scale = current_scale
                 refresh = getattr(widget, "refresh_typography", None)
                 if callable(refresh):
                     refresh()
-            QToolTip.hideText()
+            if live_change:
+                QToolTip.hideText()
         finally:
-            self.busy = False
+            self.busy = prev_busy
+
+    def sync_deferred_subtree(self, root, old_scale) -> bool:
+        """Bring a deferred hidden subtree up to the current typography scale."""
+        if not isValid(root) or not old_scale or old_scale == typography.ui_scale():
+            if isValid(root) and hasattr(root, "_typography_scale"):
+                root._typography_scale = typography.ui_scale()
+            return False
+        widgets = [root, *root.findChildren(QWidget)]
+        self._apply_to_widgets(widgets, old_scale)
+        return True
+
+    def apply(self, size):
+        old_scale = typography.ui_scale()
+        if typography.ui_px(typography.BODY_SIZE) == size:
+            return False
+        widgets = _collect_active_widgets()
+        self._apply_to_widgets(widgets, old_scale, set_font_size=size)
         return True
 
 
@@ -290,7 +402,7 @@ def apply_font_size(root, size):
         for widget in list(app.allWidgets()):
             if isinstance(widget, HoverCard):
                 widget.hide()
-    navigation = getattr(root, "sidebar_navigation", None)
-    if navigation is not None:
-        navigation.refresh_typography()
+        navigation = getattr(root, "sidebar_navigation", None)
+        if navigation is not None:
+            navigation.refresh_typography()
     return changed

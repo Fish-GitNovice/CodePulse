@@ -151,7 +151,7 @@ def test_compact_mark_follows_the_model_even_on_a_relay(client, monkeypatch, mod
 
 
 @pytest.mark.parametrize('window_size', [(940, 780), (1280, 820), (1920, 1080)])
-@pytest.mark.parametrize('scrollbar', [10, 16, 24, 32])
+@pytest.mark.parametrize('scrollbar', [6, 10, 14, 16])
 def test_composer_right_edge_stays_clear_of_the_scrollbar(client, window_size, scrollbar):
     """输入卡右缘不许压进滚动条的抓取槽（回归：32px 滚动条下越界 7px）。
 

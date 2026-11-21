@@ -137,7 +137,7 @@ def test_new_theme_survives_font_edit_and_closing_settings(window, app):
     window.theme_toggle.click()
     target = window.preferences.theme
     complete(window, app)
-    choice.setValue(19)
+    choice.setValue(18)
     window._settings_dialog.reject()
     assert window.preferences.theme == target
     assert desktop_panels.load_window_preferences(window.project, 1, settings=window._settings).theme == target

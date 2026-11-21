@@ -68,7 +68,9 @@ class WindowBorder(QWidget):
     def eventFilter(self, watched, event):
         if watched is self._caption:
             if event.type() in (QEvent.Type.Enter, QEvent.Type.Leave,
-                                QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease):
+                                QEvent.Type.HoverEnter, QEvent.Type.HoverLeave,
+                                QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
+                                QEvent.Type.Hide, QEvent.Type.Show, QEvent.Type.EnabledChange):
                 self.update()
             return False
         if watched is self.parentWidget():
@@ -76,6 +78,8 @@ class WindowBorder(QWidget):
             if kind in (QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.WindowStateChange,
                         QEvent.Type.DevicePixelRatioChange, QEvent.Type.PaletteChange):
                 self.sync()
+            elif kind == QEvent.Type.WindowDeactivate and self._caption is not None:
+                self.update()
             elif kind == QEvent.Type.ChildAdded:
                 QTimer.singleShot(0, self, self.sync)
         return False

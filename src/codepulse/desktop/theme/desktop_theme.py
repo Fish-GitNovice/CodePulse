@@ -60,7 +60,7 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'window_menu_pressed': '#dcdcdc',
            'topbar': '#ffffff',
            'canvas_shell': '#fafafa',
-           'canvas_border': '#e3e8ed',
+           'canvas_border': '#ebebee',
            # 侧栏与外框底色取 #fafafa（用户色样），比纯白画布深一档，层次只靠这层面色分——右缘不描边。
            'sidebar': '#fafafa',
            'sidebar_veil': '#fafafa',
@@ -69,13 +69,11 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'account_avatar': '#0fbfa6',
            'account_avatar_ink': '#ffffff',
            'sidebar_selected': '#e3e3e3',
-           # 侧栏会话行的"当前这条"底色：参考图给的是中性浅灰（不带蓝），
-           # 压在 #f2f2f2 的侧栏上刚好一层。#ebebeb 比旧值 #e3e3e3 淡一档——
-           # 参考图里选中胶囊只比侧栏深 7 个灰阶，旧值压出来像一块实心灰砖。
-           'session_selected': '#ebebeb',
+           # 侧栏会话行的"当前这条"底色：中性浅灰（不带蓝），压在 #fafafa 侧栏上轻盈分明。
+           'session_selected': '#efefef',
            'session_selected_border': '#dadadc',
-           'session_title': '#303030',
-           'session_meta': '#757575',
+           'session_title': '#45484f',
+           'session_meta': '#a3a6ad',
            'sidebar_border': '#dde3e7',
            'canvas': '#ffffff',
            'canvas_veil': '#ffffff',
@@ -87,6 +85,10 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'shell_border': '#d9d9d9',
            'shell_ink': '#5f6263',
            'shell_scrollbar': '#d7d8d8',
+           # 侧栏与滚动区域共享的浅色中性灰把手（2026-11-21 用户色样 #cccccc），
+           # 与 @faint(#9ca3af) 脱钩，避免浅灰侧栏上的滚轮条泛蓝过深。
+           'scrollbar': '#cccccc',
+           'scrollbar_hover': '#969696',
            'artifact_hover': '#e7e7e7',
            'artifact_pressed': '#dddddd',
            'hover': '#f0f0f0',
@@ -218,6 +220,8 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
           'shell_border': '#333335',
           'shell_ink': '#c6c6c8',
           'shell_scrollbar': '#4a4a4d',
+          'scrollbar': '#77777b',
+          'scrollbar_hover': DARK_MUTED,
           'artifact_hover': '#202022',
           'artifact_pressed': '#28282a',
           'hover': '#2a2a2c',
@@ -318,7 +322,8 @@ ANIMATION_TOKENS = {
         'line': '#9ab6d3', 'line_strong': '#9ab6d3',
         'artifact_bg': '#dce8f7', 'artifact_hover': '#cddff1', 'artifact_pressed': '#bad8ed',
         'shell_bg': '#dce8f7', 'shell_border': '#b3c9e0', 'shell_ink': '#35516d',
-        'shell_scrollbar': '#9ab6d3', 'code_bg': '#deebf9', 'code_border': '#a7c0db',
+        'shell_scrollbar': '#9ab6d3', 'scrollbar': '#758ca3', 'scrollbar_hover': '#586f87',
+        'code_bg': '#deebf9', 'code_border': '#a7c0db',
         'table_bg': '#e1edfa', 'table_header': '#ccdff3',
         'window_hover': '#cddff1', 'window_menu_hover': '#cddff1',
         'window_menu_pressed': '#bad8ed', 'accent': '#236e98', 'accent_strong': '#195578',
@@ -345,7 +350,8 @@ ANIMATION_TOKENS = {
         'line': '#526b8e', 'line_strong': '#526b8e',
         'artifact_bg': '#14243c', 'artifact_hover': '#223b58', 'artifact_pressed': '#294a66',
         'shell_bg': '#101e34', 'shell_border': '#304964', 'shell_ink': '#bbd0e8',
-        'shell_scrollbar': '#476283', 'code_bg': '#0d1931', 'code_border': '#385372',
+        'shell_scrollbar': '#476283', 'scrollbar': '#7c94b2', 'scrollbar_hover': '#a1b5cf',
+        'code_bg': '#0d1931', 'code_border': '#385372',
         'table_bg': '#101e35', 'table_header': '#1c3352',
         'window_hover': '#223b58', 'window_menu_hover': '#1a3049',
         'window_menu_pressed': '#24495e', 'accent': '#67c5df', 'accent_strong': '#409dbd',
@@ -1197,12 +1203,20 @@ def css(text: str) -> str:
 STYLE_TEMPLATE_PROPERTY = "_codepulseThemeStyle"
 
 def style_window(widget, template):
-    """Keep metrics on the window; apply color rules to bounded chrome branches."""
+    """Keep neutral layout rules on the window; color and font-size rules live on bounded branches."""
     widget.setProperty('_codepulseWindowTemplate', template)
-    # Theme-dependent declarations move to chrome branches and message rows.
-    # The common ancestor of every historical row never changes its stylesheet.
+    # Theme-dependent and font-size declarations move to chrome branches and
+    # message rows. The common ancestor of every historical row must never change
+    # its stylesheet on theme OR font-size switches (a single setStyleSheet on
+    # the top-level window repolishes every historical row and hidden panel).
     neutral = re.sub(r'[\w-]+\s*:[^;{}]*@\w+[^;{}]*(?:;|(?=\}))', '', template)
+    neutral = re.sub(r'font-size\s*:[^;{}]*(?:;|(?=\}))', '', neutral, flags=re.I)
     widget.setStyleSheet(neutral)
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance()
+    if app is not None:
+        from codepulse.desktop.theme.desktop_scaling import apply_app_fonts
+        apply_app_fonts(app)
 
 def style_widget(widget, text: str, *, light: bool = False) -> None:
     """给控件设样式表，同时记住模板，供主题切换时整批重设。

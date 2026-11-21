@@ -84,7 +84,7 @@ def test_short_user_and_model_messages_shrink_to_their_content(window, qapp):
 
 
 @pytest.mark.parametrize("window_width", [940, 1280, 1920])
-@pytest.mark.parametrize("font_size", [14, 24])
+@pytest.mark.parametrize("font_size", [14, 18])
 def test_long_user_bubble_uses_at_most_sixty_percent_of_the_conversation(
     window, qapp, window_width, font_size
 ):
@@ -165,7 +165,7 @@ def test_user_message_right_edge_tracks_input_card_at_responsive_sizes(
 
 
 @pytest.mark.parametrize("window_width", [940, 1280, 1920])
-@pytest.mark.parametrize("scrollbar_width", [10, 32])
+@pytest.mark.parametrize("scrollbar_width", [6, 10, 16])
 def test_messages_track_input_edges_through_workspace_toggles_and_resizes(
     window, qapp, window_width, scrollbar_width
 ):
@@ -279,7 +279,7 @@ def test_theme_padding_and_large_fonts_reflow_existing_messages(window, qapp, ap
     assert ink == QColor(typography.INK)
     assert_body_fits(user)
     assert_body_fits(model)
-    assert window._apply_settings(replace(window.preferences, chat_font_size=24), changed_fields={"chat_font_size"})
+    assert window._apply_settings(replace(window.preferences, chat_font_size=18), changed_fields={"chat_font_size"})
     settle(qapp)
     assert abs(right_edge(user.user_bubble, window)-right_edge(window.composer, window)) <= 2
     assert_body_fits(user)
@@ -407,7 +407,7 @@ def test_painted_list_bullet_leaves_a_clear_gap_before_inline_code(window, qapp)
 def test_heading_spacing_scales_with_font_and_keeps_code_header(window, qapp, appearance):
     source = "## 章节标题\n\n### 小节标题\n\n正文段落。\n\n```python\nx = 1\ny = 2\nz = 3\nw = 4\n```"
     row = window._start_message("assistant", source)
-    assert window._apply_settings(replace(window.preferences, theme=appearance, chat_font_size=24),
+    assert window._apply_settings(replace(window.preferences, theme=appearance, chat_font_size=18),
                                   changed_fields={"theme", "chat_font_size"})
     settle(qapp)
     heading_sizes = []
@@ -421,11 +421,11 @@ def test_heading_spacing_scales_with_font_and_keeps_code_header(window, qapp, ap
         if block.text() == "x = 1":
             assert block.blockFormat().topMargin() == 12
         block = block.next()
-    assert heading_sizes[0] > heading_sizes[1] > 24
+    assert heading_sizes[0] > heading_sizes[1] > 18
     assert_body_fits(row)
 
 
-@pytest.mark.parametrize("font_size", [14, 22])
+@pytest.mark.parametrize("font_size", [14, 18])
 def test_paragraph_gap_and_heading_lift_stay_readable(window, qapp, font_size):
     """段落要分得开、标题要"起块"，两者都是相对行距的比例。
 

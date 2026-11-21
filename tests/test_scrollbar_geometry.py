@@ -131,7 +131,9 @@ def test_navigation_and_transcript_paint_the_same_thumb_width(window, qapp, appe
         image = bar.grab().toImage()
         ratio = image.devicePixelRatio()
         y = round(rect.center().y() * ratio)
-        ink = theme.token_color('faint')
+        ink = theme.token_color('scrollbar')
+        if appearance == 'light':
+            assert ink.name() == '#cccccc'
         pixels = [x for x in range(image.width())
                   if image.pixelColor(x, y) == ink]
         # Fractional edges can occupy two partially blended pixels, excluded

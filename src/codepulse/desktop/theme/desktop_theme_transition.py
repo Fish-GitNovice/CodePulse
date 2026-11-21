@@ -8,6 +8,7 @@ from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF,
 from PySide6.QtGui import QPainter, QPainterPath, QPen, QPixmap, QRegion
 from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
+from codepulse.desktop.shell.desktop_window_shape import snap_frame
 from codepulse.desktop.theme import desktop_theme as theme
 
 # 自己会动的画面（视频、网页预览）用这个鸭子类型的钩子自报家门。
@@ -260,10 +261,15 @@ class ThemeReveal(QWidget):
         circle.addEllipse(self.origin, self.radius, self.radius)
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            # 用 Source 直接替换覆盖区像素（含四角透明像素），避免半透明圆角边缘
+            # 与底层二次叠色导致四角突然变粗、多露一圈。
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
             if self.live:
                 # 实时画面的矩形从遮罩里挖掉：那里的像素由画面自己负责。
+                # 外框先按设备像素向外取整，避免奇数逻辑尺寸在 150% DPI 下底边/右边
+                # 被抗锯齿裁剪劈成 50% 半透明。
                 area = QPainterPath()
-                area.addRect(QRectF(self.rect()))
+                area.addRect(snap_frame(QRectF(self.rect()), self.devicePixelRatioF() or 1.0))
                 for rect in self.media_rects:
                     hole = QPainterPath()
                     hole.addRect(QRectF(rect))

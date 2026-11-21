@@ -81,7 +81,7 @@ class ShortcutRow(QWidget):
         self.title.setTextFormat(Qt.TextFormat.PlainText)
         theme.style_widget(self.title,
             "QLabel { background:transparent; border:none; color:@ink_soft;"
-            f" font-size:{ui_px(13)}px; font-weight:400; }}")
+            f" font-size:13px; font-weight:400; }}")
         row.addWidget(self.title, 1)
         self.caps = []
         for key in keys:
@@ -93,7 +93,7 @@ class ShortcutRow(QWidget):
             theme.style_widget(cap,
                 "QLabel { background:@selected; border:1px solid @border; border-radius:6px;"
                 " color:@ink_soft; padding:2px 7px;"
-                f" font-size:{ui_px(11)}px; font-weight:400; font-family:{font_css(MONO_STACK)}; }}")
+                f" font-size:11px; font-weight:400; font-family:{font_css(MONO_STACK)}; }}")
             row.addWidget(cap, 0, Qt.AlignmentFlag.AlignVCenter)
             self.caps.append(cap)
         self.setFixedHeight(ui_px(38))
@@ -114,7 +114,7 @@ class ShortcutSection(QWidget):
         self.heading.setContentsMargins(0, ui_px(14), 0, ui_px(4))
         theme.style_widget(self.heading,
             "QLabel { background:transparent; border:none; color:@ink;"
-            f" font-size:{ui_px(14)}px; font-weight:700; }}")
+            f" font-size:14px; font-weight:700; }}")
         column.addWidget(self.heading)
         self.rows = [ShortcutRow(name, keys, self) for name, keys in rows]
         for row in self.rows:
@@ -165,7 +165,7 @@ class ShortcutsDialog(GlassDialog):
         title.setTextFormat(Qt.TextFormat.PlainText)
         theme.style_widget(title,
             "QLabel { background:transparent; border:none; color:@ink;"
-            f" font-size:{ui_px(17)}px; font-weight:700; }}")
+            f" font-size:17px; font-weight:700; }}")
         header.addWidget(title)
         header.addStretch(1)
         self.close_button = QPushButton("×")
@@ -174,7 +174,7 @@ class ShortcutsDialog(GlassDialog):
         self.close_button.setCursor(Qt.CursorShape.PointingHandCursor)
         theme.style_widget(self.close_button,
             "QPushButton { background:transparent; border:none; border-radius:6px;"
-            f" color:@ink; font-size:{ui_px(19)}px; padding:0; }}"
+            f" color:@ink; font-size:19px; padding:0; }}"
             "QPushButton:hover { background:@hover; }")
         self.close_button.clicked.connect(self.reject)
         header.addWidget(self.close_button)
@@ -192,7 +192,7 @@ class ShortcutsDialog(GlassDialog):
         theme.style_widget(self.search,
             "QLineEdit { background:@field; border:1px solid transparent; border-radius:17px;"
             " color:@ink; padding:0 11px;"
-            f" font-size:{ui_px(13)}px; font-weight:400; }}"
+            f" font-size:13px; font-weight:400; }}"
             "QLineEdit:focus { background:@sheet_alt; border-color:@border_strong; }")
         # QSS 的 color 会顺带写进占位符，样式表落定后再单独压回弱一档的灰。
         palette = self.search.palette()
@@ -239,7 +239,7 @@ class ShortcutsDialog(GlassDialog):
         self.empty.setContentsMargins(0, ui_px(32), 0, ui_px(32))
         theme.style_widget(self.empty,
             "QLabel { background:transparent; border:none; color:@muted;"
-            f" font-size:{ui_px(13)}px; font-weight:400; }}")
+            f" font-size:13px; font-weight:400; }}")
         self.empty.hide()
         rows.addWidget(self.empty)
         rows.addStretch(1)

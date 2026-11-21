@@ -17,6 +17,7 @@ from codepulse.desktop.workspace.desktop_workspace_data import WorkspaceJob
 from codepulse.desktop.automation.desktop_automation_ui import TaskForm, TaskGallery, TaskListDelegate, WEEKEND_PROMPT, button, scroll_page, style_workspace
 from codepulse.desktop.automation.desktop_automation_chat import TaskConversation, next_time
 from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_scaling import mark_deferred_typography, sync_deferred_typography_on_show
 from codepulse.glass import label
 from codepulse.glass.surface import window_corner_radius, window_surface_path
 
@@ -111,6 +112,7 @@ class AutomationPage(QWidget):
         form_layout.addStretch(1)
         self.content.addWidget(self.form_scroll)
         style_workspace(self)
+        mark_deferred_typography(self)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
 
@@ -119,6 +121,7 @@ class AutomationPage(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        sync_deferred_typography_on_show(self)
         self.timer.start(5000)
         self.refresh()
 

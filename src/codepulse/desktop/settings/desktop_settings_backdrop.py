@@ -10,6 +10,16 @@ from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.glass.surface import window_surface_path
 
 
+def paint_surface_tint(widget: QWidget, shade: QColor) -> None:
+    """用宿主窗口圆角廓形压暗背景，避免四角在圆角窗口外露出直角阴影。"""
+    with QPainter(widget) as painter:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        # 只给宿主已绘制像素压暗、不增厚四角抗锯齿 alpha，浮在描边层之上时
+        # 也不会在四个圆角外多露出一圈暗边。
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
+        painter.fillPath(window_surface_path(widget), shade)
+
+
 class SettingsBackdrop(QWidget):
     def __init__(self, host):
         super().__init__(host)
@@ -73,9 +83,7 @@ class SettingsBackdrop(QWidget):
         # Paint over the live app, so streaming and task progress remain visible.
         # The silhouette follows the main window's rounded/maximized geometry.
         shade = QColor(0, 0, 0, round((112 if theme.is_dark() else 58) * self.progress))
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.fillPath(window_surface_path(self), shade)
+        paint_surface_tint(self, shade)
 
     def mousePressEvent(self, event):
         dialog = self._owner() if self._owner is not None else None

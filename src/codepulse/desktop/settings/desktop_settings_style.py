@@ -29,6 +29,9 @@ def _settings_palette(t, *, card="sheet"):
              # 按钮的细描边走冷调的 border_strong：比 line_strong 轻半档，
              # 和紧凑弹窗里「取消」那枚带框按钮是同一种灰。
              "border_strong":"border_strong",
+             "faint":"faint", "ink_soft":"ink_soft", "ink":"ink",
+             "positive":"positive", "warning":"warning", "warning_soft":"warning_soft",
+             "accent_soft":"accent_soft", "sheet":"sheet",
              "card":card}
     return {role:t[token] for role, token in roles.items()}
 
@@ -473,12 +476,12 @@ _TOKEN_ROLES = {
     "border": "border", "border_strong": "preview_border", "hairline": "soft",
     "line": "line", "line_strong": "line_strong", "live": "live",
     "danger_ink": "danger_ink", "wash": "wash",
-    "accent": "accent", "accent_strong": "accent_end", "accent_soft": "selected",
+    "accent": "accent", "accent_strong": "accent_end", "accent_soft": "accent_soft",
     "sheet": "panel", "sheet_alt": "panel_end", "field": "field",
     "hover": "hover", "selected": "selected", "focus": "focus",
     "canvas": "panel", "positive": "success", "positive_soft": "success_bg",
-    "warning": "accent_end", "warning_soft": "selected",
-    "danger": "danger", "danger_soft": "selected", "white": "panel",
+    "warning": "warning", "warning_soft": "warning_soft",
+    "danger": "danger", "danger_soft": "danger_bg", "white": "panel",
     "page": "page", "topbar": "shell", "sidebar": "nav",
 }
 

@@ -18,13 +18,13 @@ def change_size(window, size):
     QApplication.processEvents()
 
 
-@pytest.mark.parametrize("size", [12, 18, 24])
+@pytest.mark.parametrize("size", [13, 15, 18])
 def test_size_changes_sidebar_settings_and_chat_together(window, size):
     message = window._start_message("assistant", "正文和 **加粗文字**")
     brand = window.findChild(QLabel, "brand")
     change_size(window, size)
     assert ui_font(14).pixelSize() == size
-    assert brand.font().pixelSize() == typography.ui_px(17)
+    assert brand.font().pixelSize() == typography.ui_px(15)
     # 侧栏分区标题 11px（参考图里「空间 (2)」比正文小一档，2026-11-01 从 12 改的）。
     assert window.recent_heading.font().pixelSize() == typography.ui_px(11)
     assert window.input.font().pixelSize() == size
@@ -43,9 +43,9 @@ def test_size_changes_sidebar_settings_and_chat_together(window, size):
 
 def test_repeated_changes_do_not_accumulate_and_new_popups_match(window):
     brand = window.findChild(QLabel, "brand")
-    for size in (24, 18, 12, 24, 14):
+    for size in (18, 16, 13, 18, 14):
         change_size(window, size)
-        assert brand.font().pixelSize() == typography.ui_px(17)
+        assert brand.font().pixelSize() == typography.ui_px(15)
         assert window.input.font().pixelSize() == size
         popup = GlassSessionPopup(window, [("打开文件夹", lambda: None)])
         popup.ensurePolished()
@@ -80,7 +80,7 @@ def test_cached_popups_resize_and_refresh_painted_fonts_with_settings(window, qa
     menu.ensurePolished()
     choices.ensurePolished()
     try:
-        for size in (24, 12, 18, 14):
+        for size in (18, 13, 16, 14):
             change_size(window, size)
             assert menu.width() == typography.ui_px(200)
             assert menu.rows[0].font().pixelSize() == typography.ui_px(14)
@@ -103,7 +103,7 @@ def test_open_menu_keeps_following_size_changes_without_closing(window, qapp):
     menu.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     menu.show()
     try:
-        for size in (24, 12, 18, 14):
+        for size in (18, 13, 16, 14):
             change_size(window, size)
             assert menu.isVisible()
             assert menu.width() == typography.ui_px(216)
@@ -118,7 +118,7 @@ def test_open_menu_keeps_following_size_changes_without_closing(window, qapp):
 def test_tooltip_style_is_idempotent_at_a_large_font_size(window):
     from codepulse.desktop.theme.desktop_tooltip import ensure_tip_style, TOOLTIP_STYLE
     from codepulse.desktop.theme.desktop_scaling import scaled_stylesheet
-    change_size(window, 24)
+    change_size(window, 18)
     tip = QLabel("查看全部产物", window)
     assert ensure_tip_style(tip)
     assert tip.styleSheet() == scaled_stylesheet(TOOLTIP_STYLE)
@@ -132,7 +132,7 @@ def test_conversation_hover_card_follows_size_after_reopening_and_theme_changes(
     title = "帮我生成一张图片，要求：傍晚时分的日本郊外街道，电影级摄影，低机位中近景"
     preview = "本轮执行失败，已保留当前对话历史。"
     window.resize(1440, 1000)
-    for size in (*range(12, 25), 14, 24):
+    for size in (*range(13, 19), 14, 18):
         change_size(window, size)
         for mode in ("light", "dark"):
             window.apply_theme(mode)
@@ -148,7 +148,7 @@ def test_conversation_hover_card_follows_size_after_reopening_and_theme_changes(
 
 def test_new_hover_card_uses_the_current_scale(window, qapp):
     from codepulse.desktop.theme.desktop_popup import HoverCard
-    change_size(window, 20)
+    change_size(window, 18)
     card = HoverCard(window)
     card.show_for("新建的悬停卡", "刚刚", "默认工作区", QRect(30, 120, 180, 30), "摘要内容")
     qapp.processEvents()
@@ -184,7 +184,7 @@ def test_dropdown_permission_and_workspace_popups_use_current_fonts_and_space(wi
     from codepulse.desktop.chat.desktop_permissions import PermissionPopup
     from codepulse.desktop.theme.desktop_ui import AnimatedComboBox
     window.resize(1440, 1000)
-    for size in (24, 12, 18):
+    for size in (18, 13, 16):
         change_size(window, size)
         permission = PermissionPopup(window.permission_menu)
         permission.show()
@@ -224,7 +224,7 @@ def test_confirmation_context_tip_and_native_menus_scale_together(window, qapp):
     from codepulse.desktop.shell.desktop_panels import ContextPopup
     from PySide6.QtWidgets import QMenu, QMessageBox
     window.resize(1440, 1000)
-    for size in (24, 12, 18):
+    for size in (18, 13, 16):
         change_size(window, size)
         dialog = FullAccessDialog(window)
         dialog.ensurePolished()
@@ -266,7 +266,7 @@ def test_open_confirmation_reflows_after_all_child_fonts_change(window, qapp):
     dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     dialog.show()
     try:
-        for size in (24, 12, 18, 14):
+        for size in (18, 13, 16, 14):
             change_size(window, size)
             assert dialog.width() == typography.ui_px(520)
             assert dialog.acknowledgement.font().pixelSize() == size
@@ -291,7 +291,7 @@ def test_inline_approval_uses_current_size_and_reflows_live(window, qapp):
     card.animation.pause()
     card.animation.setCurrentTime(REVEAL_MS)
     try:
-        for size in (24, 12, 18, 14):
+        for size in (18, 13, 16, 14):
             change_size(window, size)
             assert card.title.font().pixelSize() == typography.ui_px(16)
             assert card.details.font().pixelSize() == typography.ui_px(13)
@@ -312,7 +312,7 @@ def test_permission_config_dialog_reflows_with_current_scale(window, qapp, tmp_p
     dialog = PermissionConfigDialog(window, rules, policy)
     dialog.ensurePolished()
     try:
-        for size in (24, 12, 18, 14):
+        for size in (18, 13, 16, 14):
             change_size(window, size)
             assert dialog.width() == typography.ui_px(DIALOG_WIDTH)
             assert dialog.details.font().pixelSize() == typography.ui_px(12)
@@ -367,7 +367,7 @@ def test_sidebar_reflows_without_replacing_conversations(window):
     assert listing.count() > 0
     item = listing.item(0)
     listing.setCurrentItem(item)
-    change_size(window, 24)
+    change_size(window, 18)
     assert listing.item(0) is item
     assert listing.currentItem() is item
     option = QStyleOptionViewItem()
@@ -385,35 +385,35 @@ def test_existing_file_cards_grow_with_their_two_text_lines(window, tmp_path):
     path.write_text("example", encoding="utf-8")
     card = ArtifactCard(path, window)
     card.ensurePolished()
-    for size in (24, 18, 14):
+    for size in (18, 16, 14):
         change_size(window, size)
         assert card.height() == typography.ui_px(80)
 
 
 def test_committed_size_restores_full_interface_on_reopen(window, qapp):
     from codepulse.desktop.desktop_glass import SilverDesktopApp
-    assert window._apply_settings(replace(window.preferences, chat_font_size=20),
+    assert window._apply_settings(replace(window.preferences, chat_font_size=18),
                                   changed_fields={"chat_font_size"})
     restored = SilverDesktopApp(window.project)
     try:
         restored.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
         restored.show()
         qapp.processEvents()
-        assert restored.preferences.chat_font_size == 20
-        assert restored.findChild(QLabel, "brand").font().pixelSize() == typography.ui_px(17)
-        assert restored.input.font().pixelSize() == 20
-        assert restored._apply_settings(replace(restored.preferences, chat_font_size=18),
+        assert restored.preferences.chat_font_size == 18
+        assert restored.findChild(QLabel, "brand").font().pixelSize() == typography.ui_px(15)
+        assert restored.input.font().pixelSize() == 18
+        assert restored._apply_settings(replace(restored.preferences, chat_font_size=16),
                                         changed_fields={"chat_font_size"})
         qapp.processEvents()
-        assert window.input.font().pixelSize() == 18
-        assert window.findChild(QLabel, "brand").font().pixelSize() == typography.ui_px(17)
+        assert window.input.font().pixelSize() == 16
+        assert window.findChild(QLabel, "brand").font().pixelSize() == typography.ui_px(15)
     finally:
         restored.close()
         restored.deleteLater()
 
 
 def test_font_size_setting_keeps_its_proportions_and_short_description(window, qapp):
-    from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice, SettingRow
+    from codepulse.desktop.settings.desktop_settings_widgets import FONT_SIZE_CHOICES, FontSizeChoice, SettingRow
     window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     window.resize(1440, 1000)
     window.show()
@@ -424,13 +424,84 @@ def test_font_size_setting_keeps_its_proportions_and_short_description(window, q
     row = next(row for row in page.findChildren(SettingRow) if row.control is control)
     description = row.findChild(QLabel, "settingDescription")
     assert description.text() == "统一调整界面字号"
-    assert [control.itemData(index) for index in range(control.count())] == list(range(12, 25))
-    for size in (*range(12, 25), 14):
+    assert [control.itemData(index) for index in range(control.count())] == list(FONT_SIZE_CHOICES)
+    for size in (*FONT_SIZE_CHOICES, 14):
         control.setValue(size)
         qapp.processEvents()
         assert window.preferences.chat_font_size == size
         assert window.input.font().pixelSize() == size
-        assert window.findChild(QLabel, "brand").font().pixelSize() == typography.ui_px(17)
+        assert window.findChild(QLabel, "brand").font().pixelSize() == typography.ui_px(15)
         assert control.width() == typography.ui_px(126)
         assert control.height() == typography.ui_px(36)
         assert description.fontMetrics().horizontalAdvance(description.text()) <= description.width()
+
+
+def test_font_size_choice_clamps_out_of_range_legacy_values(window):
+    from codepulse.desktop.settings.desktop_settings_widgets import FONT_SIZE_CHOICES, FontSizeChoice
+
+    assert FONT_SIZE_CHOICES == (13, 14, 15, 16, 17, 18)
+    choice = FontSizeChoice(22, window)
+    try:
+        assert choice.value() == 18
+        choice.setValue(12)
+        assert choice.value() == 13
+        choice.setValue(24)
+        assert choice.value() == 18
+        choice.setValue(15)
+        assert choice.value() == 15
+    finally:
+        choice.deleteLater()
+
+
+def test_deferred_hidden_transcript_and_workspace_sync_typography(window, qapp, monkeypatch):
+    from codepulse.desktop.chat import desktop_chat
+    from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice
+
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.resize(1360, 860)
+    window.show()
+    qapp.processEvents()
+
+    with window.transcript.restore_batch():
+        for index in range(10):
+            window._start_message("user" if index % 2 == 0 else "assistant", f"第 {index + 1} 条测试消息。")
+    qapp.processEvents()
+
+    window._open_settings_now()
+    qapp.processEvents()
+    assert not window.transcript.isVisible()
+    assert not window.file_workspace.isVisible()
+
+    sync_calls = []
+    original_apply = desktop_chat.ChatMessage.apply_appearance
+
+    def record(self, preferences, fields=None):
+        if self in window.transcript.messages:
+            sync_calls.append((self, preferences.chat_font_size))
+        return original_apply(self, preferences, fields)
+
+    monkeypatch.setattr(desktop_chat.ChatMessage, "apply_appearance", record)
+    control = window._settings_dialog.findChild(FontSizeChoice, "appearance_chat_font_size")
+    # Jump across intermediate sizes while both transcript and file_workspace are hidden.
+    control.setValue(15)
+    assert len(sync_calls) == 0, "隐藏长对话不应在切换字号那一帧同步全量重排"
+    control.setValue(18)
+    assert len(sync_calls) == 0, "二次切换仍应把隐藏对话留给切片队列"
+
+    window._settings_dialog.reject()
+    for _ in range(12):
+        qapp.processEvents()
+        if window.transcript._appearance_slice_queue is None:
+            break
+
+    assert window.transcript._appearance_slice_queue is None
+    for message in window.transcript.messages:
+        assert message.body.font().pixelSize() == 18
+        assert message.time_label.font().pixelSize() == typography.ui_px(12)
+
+    window.file_workspace.show()
+    qapp.processEvents()
+    assert window.file_workspace._typography_scale == typography.ui_scale()
+    for button in window.file_workspace.findChildren(QLabel):
+        if button.font().pixelSize() > 0:
+            assert button.font().pixelSize() >= typography.ui_px(11)

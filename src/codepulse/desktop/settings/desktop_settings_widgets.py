@@ -7,6 +7,11 @@ from codepulse.desktop.theme.desktop_ui import draw_text_centred, mono_font, ui_
 from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, draw_chevron
 from codepulse.desktop.theme.desktop_typography import ui_px, set_ui_height
 from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.font_catalog import CHAT_FONT_BOUNDS
+
+
+# 精简后的界面字号档位：去掉过小的 12px 与过大的 19–24px，一屏展示无需滚动条。
+FONT_SIZE_CHOICES = tuple(range(CHAT_FONT_BOUNDS[0], CHAT_FONT_BOUNDS[1] + 1))
 
 
 class FontSizeChoice(AnimatedComboBox):
@@ -14,7 +19,7 @@ class FontSizeChoice(AnimatedComboBox):
 
     def __init__(self, value=14, parent=None):
         super().__init__(parent)
-        for size in range(12, 25):
+        for size in FONT_SIZE_CHOICES:
             self.addItem(str(size), size)
         self.setValue(value)
         self.refresh_typography()
@@ -37,7 +42,15 @@ class FontSizeChoice(AnimatedComboBox):
         return self.currentData()
 
     def setValue(self, value):
-        self.setCurrentIndex(max(0, self.findData(value)))
+        index = self.findData(value)
+        if index < 0:
+            try:
+                target = int(value)
+            except (TypeError, ValueError):
+                target = FONT_SIZE_CHOICES[0]
+            nearest = min(FONT_SIZE_CHOICES, key=lambda size: (abs(size - target), size))
+            index = max(0, self.findData(nearest))
+        self.setCurrentIndex(index)
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
@@ -294,5 +307,9 @@ class SettingsSwitch(QCheckBox):
                 fill = p["soft"]
             painter.setBrush(QColor(fill))
             painter.drawRoundedRect(QRectF(1, 3, 40, 20), 10, 10)
-            painter.setBrush(QColor(p["checked_ink"] if self.isChecked() else p["text"] if p["page"] == "#141414" else "#ffffff"))
+            painter.setBrush(QColor(
+                p["checked_ink"] if self.isChecked()
+                else p["text"] if QColor(p["page"]).lightness() < 128
+                else "#ffffff"
+            ))
             painter.drawEllipse(QPointF(31 if self.isChecked() else 11, 13), 7, 7)

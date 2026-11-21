@@ -5,6 +5,7 @@ from PySide6.QtCore import QSignalBlocker, QTimer
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
 from codepulse.desktop.settings.desktop_plugin_catalog import PluginCatalog
+from codepulse.desktop.theme.desktop_scaling import mark_deferred_typography, sync_deferred_typography_on_show
 
 
 @dataclass(frozen=True)
@@ -36,9 +37,11 @@ class PluginsPage(QWidget):
         self.timer.setInterval(1000)
         self.timer.timeout.connect(self.refresh)
         self.refresh()
+        mark_deferred_typography(self)
 
     def showEvent(self, event):
         super().showEvent(event)
+        sync_deferred_typography_on_show(self)
         self.refresh()
         self.timer.start()
 

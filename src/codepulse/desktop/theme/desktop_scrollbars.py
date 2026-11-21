@@ -167,8 +167,8 @@ class RevealScrollBar(QScrollBar):
     按 `_reveal` 不透明度补画一层主题色，淡入淡出由 QVariantAnimation 驱动。
     拖动中（`isSliderDown`）即使光标滑出槽也保持显形，松手后再淡出。
 
-    色档与左侧栏滚动条同口径（2026-10-27 用户定稿「像左边那样深一点、压上去更深」）：
-    显形时用 `faint`，光标压到把手上再深一档 `muted`。
+    色档与左侧栏滚动条同口径（显形用 `scrollbar`，压到把手上再深一档 `scrollbar_hover`；
+    2026-11-21 浅色档由泛蓝 #9ca3af 调整为中性浅灰 #cccccc）。
     """
 
     FADE_MS = 140
@@ -181,8 +181,8 @@ class RevealScrollBar(QScrollBar):
     MIN_HANDLE_LENGTH = 28
     ARROW_EXTENT = 14
 
-    REST_INK = "faint"
-    HOVER_INK = "muted"
+    REST_INK = "scrollbar"
+    HOVER_INK = "scrollbar_hover"
 
     def __init__(self, parent=None, *, orientation=Qt.Orientation.Vertical, thumb_length_scale=1.):
         super().__init__(orientation, parent)

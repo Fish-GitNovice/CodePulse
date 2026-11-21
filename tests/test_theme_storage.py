@@ -53,7 +53,7 @@ def reopen(settings):
 
 def test_explicit_theme_save_survives_a_fresh_settings_reader(settings, tmp_path):
     selected = write_project(tmp_path, theme="light")
-    selected = replace(selected, theme="dark", glass_opacity=27, chat_font_size=19,
+    selected = replace(selected, theme="dark", glass_opacity=27, chat_font_size=17,
                        chat_font_family="Noto Sans SC", scrollbar_width=16)
     panels.save_window_preferences(tmp_path, selected, settings=settings)
 
@@ -74,7 +74,7 @@ def test_first_project_migrates_once_and_next_project_cannot_replace_it(settings
 
 
 def test_partial_global_profile_uses_defaults_instead_of_stale_project_fields(settings, tmp_path):
-    write_project(tmp_path, theme="light", glass_opacity=70, chat_font_size=23,
+    write_project(tmp_path, theme="light", glass_opacity=70, chat_font_size=18,
                   chat_font_family="Noto Sans SC", permission_mode="bypassPermissions")
     settings.setValue("preferences/theme", "dark")
     settings.sync()
@@ -89,13 +89,13 @@ def test_partial_global_profile_uses_defaults_instead_of_stale_project_fields(se
 
 def test_missing_global_theme_migrates_saved_project_appearance_once(settings, tmp_path):
     write_project(tmp_path, theme="dark", glass_opacity=70)
-    settings.setValue("preferences/chat_font_size", 20)
+    settings.setValue("preferences/chat_font_size", 18)
     settings.sync()
 
     actual = panels.load_window_preferences(tmp_path, 1, settings=settings)
     assert actual.theme == "dark"
     assert actual.glass_opacity == 70
-    assert actual.chat_font_size == 20
+    assert actual.chat_font_size == 18
     assert stored(settings, "theme") == "dark"
     other = tmp_path / "old-light-project"
     write_project(other, theme="light", glass_opacity=40)
@@ -105,7 +105,7 @@ def test_missing_global_theme_migrates_saved_project_appearance_once(settings, t
 
 def test_runtime_only_profile_does_not_replace_saved_dark_appearance_with_defaults(settings, tmp_path):
     expected = write_project(tmp_path, theme="dark", glass_opacity=30,
-                             chat_font_size=19, permission_mode="bypassPermissions")
+                             chat_font_size=17, permission_mode="bypassPermissions")
     settings.setValue("preferences/provider_index", 0)
     settings.setValue("preferences/permission_mode", "default")
     settings.sync()
@@ -155,13 +155,13 @@ def test_bad_numeric_field_preserves_a_valid_theme_and_other_global_fields(setti
     write_project(tmp_path, theme="light", glass_opacity=75)
     settings.setValue("preferences/theme", "dark")
     settings.setValue("preferences/glass_opacity", bad)
-    settings.setValue("preferences/chat_font_size", 21)
+    settings.setValue("preferences/chat_font_size", 17)
     settings.sync()
 
     actual = panels.load_window_preferences(tmp_path, 1, settings=settings)
     assert actual.theme == "dark"
     assert actual.glass_opacity == Preferences().glass_opacity
-    assert actual.chat_font_size == 21
+    assert actual.chat_font_size == 17
     assert stored(settings, "glass_opacity") == Preferences().glass_opacity
 
 
@@ -182,7 +182,7 @@ def test_invalid_theme_and_clamped_values_are_normalized_once(settings, tmp_path
 
 
 def test_runtime_save_keeps_committed_theme_and_updates_runtime_controls(settings, tmp_path):
-    committed = replace(Preferences(), theme="dark", glass_opacity=24, chat_font_size=20)
+    committed = replace(Preferences(), theme="dark", glass_opacity=24, chat_font_size=18)
     panels.save_window_preferences(tmp_path, committed, settings=settings)
     stale = replace(Preferences(), theme="light", glass_opacity=75,
                     permission_mode="bypassPermissions", capability_mode="thorough")
@@ -299,10 +299,10 @@ def test_font_only_save_preserves_a_newer_theme_and_all_unchanged_preferences(se
     panels.save_window_preferences(tmp_path, newer, settings=settings)
     settings.writes.clear()
 
-    panels.save_window_preferences(tmp_path, replace(stale, chat_font_size=21),
+    panels.save_window_preferences(tmp_path, replace(stale, chat_font_size=17),
                                    settings=settings, changed_fields={"chat_font_size"})
 
-    expected = replace(newer, chat_font_size=21)
+    expected = replace(newer, chat_font_size=17)
     assert settings.writes == ["preferences/chat_font_size"]
     # 项目文件不再承载权限模式，纯 yaml 读回来是默认值；应用档案那一份仍是最新的。
     assert panels.load_window_preferences(tmp_path, 3) == replace(
@@ -331,7 +331,7 @@ def test_selective_runtime_save_preserves_other_runtime_and_appearance_values(se
 def test_full_save_without_changed_fields_still_commits_every_field(settings, tmp_path):
     panels.save_window_preferences(tmp_path, Preferences(theme="dark"), settings=settings)
     selected = replace(Preferences(), theme="light", permission_mode="acceptEdits",
-                       chat_font_size=21, show_elapsed=False)
+                       chat_font_size=17, show_elapsed=False)
     settings.writes.clear()
     panels.save_window_preferences(tmp_path, selected, settings=settings)
     assert settings.writes == ["preferences/" + name for name in PREFERENCE_FIELDS] + [
@@ -365,7 +365,7 @@ def test_no_changed_fields_merges_latest_profile_into_yaml_without_global_writes
 
 
 def test_failed_selective_commit_restores_only_selected_keys_and_exact_yaml(settings, tmp_path):
-    old = replace(Preferences(), theme="dark", chat_font_size=19)
+    old = replace(Preferences(), theme="dark", chat_font_size=16)
     panels.save_window_preferences(tmp_path, old, settings=settings)
     path = panels.preferences_path(tmp_path)
     path.write_text(path.read_text(encoding="utf-8") + "# keep this note\n", encoding="utf-8")
@@ -376,13 +376,13 @@ def test_failed_selective_commit_restores_only_selected_keys_and_exact_yaml(sett
     settings.fail = True
 
     with pytest.raises(OSError):
-        panels.save_window_preferences(tmp_path, replace(old, chat_font_size=23),
+        panels.save_window_preferences(tmp_path, replace(old, chat_font_size=18),
                                        settings=settings, changed_fields={"chat_font_size"})
 
     assert path.read_bytes() == before
     assert settings.writes == ["preferences/chat_font_size", "preferences/chat_font_size"]
     assert reopen(settings).value("preferences/theme") == "light"
-    assert int(reopen(settings).value("preferences/chat_font_size")) == 19
+    assert int(reopen(settings).value("preferences/chat_font_size")) == 16
 
 
 def test_failed_theme_commit_restores_both_theme_keys(settings, tmp_path):
@@ -426,11 +426,11 @@ def test_readonly_reader_with_unconfigured_profile_preserves_project_without_mig
 def test_selective_standalone_yaml_save_keeps_unchanged_project_fields(settings, tmp_path):
     current = write_project(tmp_path, theme="dark", provider_index=2,
                             permission_mode="bypassPermissions")
-    panels.save_window_preferences(tmp_path, replace(Preferences(), chat_font_size=22),
+    panels.save_window_preferences(tmp_path, replace(Preferences(), chat_font_size=18),
                                    changed_fields={"chat_font_size"})
     # 项目文件里写的权限模式不会被采纳：它归应用档案，而这里没有档案。
     assert panels.load_window_preferences(tmp_path, 3) == replace(
-        current, chat_font_size=22, permission_mode=Preferences().permission_mode)
+        current, chat_font_size=18, permission_mode=Preferences().permission_mode)
     assert not settings.allKeys()
 
 
@@ -469,21 +469,21 @@ def test_real_qsettings_repeated_access_errors_still_restore_only_selected_keys(
     blocked.write_text("not a directory", encoding="utf-8")
     actual = QSettings(str(blocked / "app.ini"), QSettings.Format.IniFormat)
     actual.setValue("preferences/theme", "dark")
-    actual.setValue("preferences/chat_font_size", 19)
+    actual.setValue("preferences/chat_font_size", 16)
     actual.setValue("background_image", "keep.png")
     actual.sync()
     assert actual.status() == QSettings.Status.AccessError
     project = tmp_path / "project"
-    old = write_project(project, theme="dark", chat_font_size=19)
+    old = write_project(project, theme="dark", chat_font_size=16)
     before = panels.preferences_path(project).read_bytes()
 
-    for size in (21, 23):
+    for size in (17, 18):
         with pytest.raises(OSError, match="AccessError"):
             panels.save_window_preferences(project, replace(old, chat_font_size=size),
                                            settings=actual, changed_fields={"chat_font_size"})
         assert panels.preferences_path(project).read_bytes() == before
         assert actual.value("preferences/theme") == "dark"
-        assert int(actual.value("preferences/chat_font_size")) == 19
+        assert int(actual.value("preferences/chat_font_size")) == 16
         assert actual.value("background_image") == "keep.png"
 
 
@@ -544,10 +544,10 @@ def test_permission_mode_is_owned_by_the_application_profile(settings, tmp_path)
 
     # ⑤ 只改字号时，界面里那份过期的权限值不许把已提交的值盖回去。
     panels.save_window_preferences(
-        tmp_path, replace(Preferences(), permission_mode="bypassPermissions", chat_font_size=21),
+        tmp_path, replace(Preferences(), permission_mode="bypassPermissions", chat_font_size=17),
         settings=settings, changed_fields={"chat_font_size"})
     assert stored(settings, "permission_mode") == "acceptEdits", "过期快照覆盖了已提交的权限模式"
-    assert int(stored(settings, "chat_font_size")) == 21
+    assert int(stored(settings, "chat_font_size")) == 17
 
     # ⑥ 档案里的非法值被规范成默认值，而不是原样透传给权限引擎。
     settings.setValue("preferences/permission_mode", "borrowed-mode")

@@ -70,9 +70,9 @@ def clear_window_corners(painter, bounds, radius=WINDOW_RADIUS, *, bleed=.5, ins
         keep = QPainterPath()
         keep.addRect(QRectF(hole).translated(-bounds.topLeft()))
         inside = QPainterPath()
-        # 与窗口填色同一条路径（外扩半像素），否则弧线最外那半分会被擦掉，
-        # 红块边缘又会透出一条亮缝。
-        inside.addRoundedRect(QRectF(0, 0, bounds.width(), bounds.height()).adjusted(-.5, -.5, .5, .5),
+        # 与描边环外沿（`window_edge_path` 的 `outer`）严格重合，不能再外扩半逻辑像素，
+        # 否则关闭钮悬停时右上角圆弧会比常态向外多露出一圈。
+        inside.addRoundedRect(QRectF(0, 0, bounds.width(), bounds.height()),
                               radius, radius)
         outside = outside.subtracted(keep.intersected(inside))
     painter.fillPath(outside, Qt.GlobalColor.transparent)
@@ -136,6 +136,22 @@ def snap_frame(bounds, ratio: float = 1.0) -> QRectF:
     return QRectF(left, top, max(0.0, right - left), max(0.0, bottom - top))
 
 
+def _align_hole_to_frame(hole, bounds: QRectF, frame: QRectF):
+    """Extend outer edges of `hole` to `frame` so odd logical sizes leave no 0.5px border sliver."""
+    if hole is None:
+        return None
+    rect = QRectF(hole)
+    if rect.left() <= bounds.left() + 1.0:
+        rect.setLeft(frame.left())
+    if rect.top() <= bounds.top() + 1.0:
+        rect.setTop(frame.top())
+    if rect.right() >= bounds.right() - 1.0:
+        rect.setRight(frame.right())
+    if rect.bottom() >= bounds.bottom() - 1.0:
+        rect.setBottom(frame.bottom())
+    return rect
+
+
 def paint_window_edge(painter, bounds, radius=WINDOW_RADIUS, color=None,
                       *, thickness=WINDOW_BORDER_THICKNESS, ratio=None, hole=None) -> None:
     """画窗口那一条边：外沿压在轮廓上，圆角处也只剩这一条线。
@@ -146,11 +162,13 @@ def paint_window_edge(painter, bounds, radius=WINDOW_RADIUS, color=None,
     if radius <= 0 or color is None:
         return
     scale = ratio or painter_scale(painter)
-    frame = snap_frame(QRectF(bounds), scale)
+    bounds_rect = QRectF(bounds)
+    frame = snap_frame(bounds_rect, scale)
+    aligned_hole = _align_hole_to_frame(hole, bounds_rect, frame)
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.fillPath(window_edge_path(frame, radius, thickness, scale, hole), color)
+    painter.fillPath(window_edge_path(frame, radius, thickness, scale, aligned_hole), color)
     painter.restore()
 
 
@@ -178,11 +196,13 @@ def paint_window_frame(painter, bounds, radius=WINDOW_RADIUS, color=None, *, rat
     透不上来），外半边的填色被擦掉（最外那一格只剩描边本身）。
     """
     scale = ratio or painter_scale(painter)
-    frame = snap_frame(QRectF(bounds), scale)
+    bounds_rect = QRectF(bounds)
+    frame = snap_frame(bounds_rect, scale)
+    aligned_hole = _align_hole_to_frame(hole, bounds_rect, frame)
     painter.save()
     painter.setOpacity(1.0)
-    clear_window_corners(painter, frame, radius, bleed=0.0, inset=0.5 / scale, hole=hole)
-    paint_window_edge(painter, frame, radius, color, ratio=scale, thickness=thickness, hole=hole)
+    clear_window_corners(painter, frame, radius, bleed=0.0, inset=0.5 / scale, hole=aligned_hole)
+    paint_window_edge(painter, frame, radius, color, ratio=scale, thickness=thickness, hole=aligned_hole)
     painter.restore()
 
 
