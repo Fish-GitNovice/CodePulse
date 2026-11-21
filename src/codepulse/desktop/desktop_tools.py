@@ -151,6 +151,19 @@ def _first_failure_line(text: str, limit: int = 60) -> str:
     return ''
 
 
+# 结果码自带一句合格的原因时用它，不要再从正文里抠第一行——中止提示、让路提示
+# 这类正文是写给模型的长句，塞进折叠行会把标题撑成一段话。
+_CODE_REASONS = {
+    'user_steering_interrupted': '按你的补充中止',
+    'user_steering_pending': '补充到达前未执行',
+}
+
+
+def code_reason(code: str) -> str:
+    """结果码自带的原因（折叠行标题用）；没有就返回空串。"""
+    return _CODE_REASONS.get(code or '', '')
+
+
 def failure_reason(output: str) -> str:
     """A short failure cause for collapsed rows; leave full diagnostics intact.
 
@@ -180,6 +193,10 @@ def failure_reason(output: str) -> str:
             continue
         if not isinstance(value, dict):
             return ''
+        # 有些结果码本身就是一句合格的原因；把整段正文塞进标题会把折叠行撑爆。
+        short = code_reason(value.get('code'))
+        if short:
+            return short
         if value.get('timed_out'):
             seconds = value.get('timeout_seconds')
             duration = f'（{seconds:g} 秒）' if type(seconds) in (int, float) and seconds > 0 else ''

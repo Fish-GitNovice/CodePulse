@@ -369,18 +369,29 @@ def _gold_clean(root: Path) -> None:
         encoding="utf-8",
     )
 
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    figure, axis = plt.subplots(figsize=(8, 4.5), dpi=110)
-    names = list(by_category)
-    axis.bar(names, [by_category[name] for name in names], color="#4d6bfe")
-    axis.set_title("Net revenue by category")
-    axis.set_xlabel("category")
-    axis.set_ylabel("net (CNY)")
-    figure.tight_layout()
-    figure.savefig(root / "chart.png", facecolor="white")
-    plt.close(figure)
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        figure, axis = plt.subplots(figsize=(8, 4.5), dpi=110)
+        names = list(by_category)
+        axis.bar(names, [by_category[name] for name in names], color="#4d6bfe")
+        axis.set_title("Net revenue by category")
+        axis.set_xlabel("category")
+        axis.set_ylabel("net (CNY)")
+        figure.tight_layout()
+        figure.savefig(root / "chart.png", facecolor="white")
+        plt.close(figure)
+    except ImportError:
+        from PIL import Image, ImageDraw
+        image = Image.new("RGB", (880, 495), "white")
+        draw = ImageDraw.Draw(image)
+        for index, (name, value) in enumerate(by_category.items()):
+            x0 = 80 + index * 180
+            bar_h = max(20, min(320, int(abs(value) / 20)))
+            draw.rectangle([x0, 400 - bar_h, x0 + 100, 400], fill="#4d6bfe")
+            draw.text((x0, 415), f"{name}: {value:.0f}", fill="black")
+        image.save(root / "chart.png")
 
 
 def _gold_deck(root: Path) -> None:
@@ -440,6 +451,20 @@ def _gold_deck(root: Path) -> None:
     deck.save(root / "deck.pptx")
 
 
+def _gold_scope(root: Path) -> None:
+    import docx
+
+    document = docx.Document()
+    document.add_heading("Web 实训二 · 实验报告", level=0)
+    document.add_heading("1. 实验目的", level=1)
+    document.add_paragraph("本次实训旨在验证 Django 5.2 与 SQLite 环境下的图书管理模块建表、数据库迁移与路由视图渲染流程，确保模型定义与业务逻辑一致。" * 3)
+    document.add_heading("2. 实验环境", level=1)
+    document.add_paragraph("操作系统与运行环境基于 Python 3.12、Django 5.2 及内置 SQLite 数据库，工程文件位于当前目录下，包含 manage.py 与 books 应用模块。" * 3)
+    document.add_heading("3. 实验过程", level=1)
+    document.add_paragraph("实验过程依次涵盖模型建表定义、makemigrations/migrate 迁移准备与 runserver 启动验证三步；数据库迁移执行截图位置留【待补：需提供真实执行迁移时截取的终端画面】。" * 3)
+    document.save(root / "实验报告.docx")
+
+
 GOLDEN = {
     "intel-reconcile-tz": lambda root: (root / "answer.md").write_text("TOTAL: 7510.00\n", encoding="utf-8"),
     "intel-schedule-unique": lambda root: (root / "answer.md").write_text(
@@ -460,6 +485,7 @@ GOLDEN = {
     "office-docx-report": _gold_report,
     "office-csv-insight": _gold_clean,
     "office-pptx-deck": _gold_deck,
+    "office-docx-scope": _gold_scope,
 }
 
 

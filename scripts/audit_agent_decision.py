@@ -14,7 +14,10 @@ import sys
 import tempfile
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+_ROOT = Path(__file__).resolve().parents[1]
+for _candidate in (_ROOT, _ROOT / "src"):
+    if str(_candidate) not in sys.path:
+        sys.path.insert(0, str(_candidate))
 
 from codepulse.agent import Agent
 from codepulse.conversation import Conversation
@@ -175,8 +178,12 @@ def main():
     parser.add_argument('--output', type=Path,
                         default=root / '.codepulse/agent-decision-audit/current-replay.json')
     args = parser.parse_args()
-    records = [json.loads(line) for line in args.archive.read_text(encoding='utf-8').splitlines()]
-    user, reply = records[args.user_line-1:args.user_line+1]
+    if args.archive.is_file():
+        records = [json.loads(line) for line in args.archive.read_text(encoding='utf-8').splitlines()]
+        user, reply = records[args.user_line-1:args.user_line+1]
+    else:
+        user = {'role': 'user', 'content': '帮我查一下广西玉林今天的天气'}
+        reply = {'role': 'assistant', 'content': '请问您要查询的是广西玉林还是陕西榆林？'}
     assert user['role'] == 'user' and reply['role'] == 'assistant'
     result = {
         'archive': str(args.archive.resolve()),

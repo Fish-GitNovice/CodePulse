@@ -592,13 +592,22 @@ class DesktopConversationView:
                     if not (_steering and _steering in w._steering_segments):
                         if _steering:
                             w._steering_segments.add(_steering)
-                        previous = w.transcript.current
-                        if previous is not None:
-                            previous.stream.finish()
+                        # 提交那一刻切好的段（工具还在跑时就是这么做的）：它正接着
+                        # 这条补充的工具行，这里只认领，不能再切一刀——否则那次搬
+                        # 过来的进度行会连着它的结果一起被撇在上面。
+                        _cut_early = _steering in w._steering_cut
+                        w._steering_cut.discard(_steering)
+                        _live = w.transcript.current
+                        _segment = w._steering_rows.pop(_steering, None) if _steering else None
+                        if _segment is not None and _segment not in w.transcript.messages:
+                            _segment = None
+                        if not _cut_early:
                             # 切段：上一段落到此为止。只 `set_generating(False)` 会把过程区
                             # 留在 running —— 页脚的时间/复制入口收不回来，phase 行永远停在
                             # 切断前那一句（「正在执行工具…」），且 33ms 动画一直转。
-                            previous.seal_activity()
+                            if _live is not None:
+                                _live.stream.finish()
+                                _live.seal_activity()
                         # 注入确认：这条补充提交时就已经作为普通用户消息排在对话末尾，
                         # 这里只把它从「未读」交回历史（同一行，不另起一行）。
                         history = w.conversation.history
@@ -617,18 +626,31 @@ class DesktopConversationView:
                         else:
                             _row.history_index = _index
                             w.transcript.current = _row
-                        # 还有没读到的补充时，本段回复要插在它上面，保持提交顺序。
-                        _anchor = None
-                        for _pending in w._pending_prompt_queue:
-                            _candidate = getattr(_pending, 'row', None)
-                            if _pending.kind == 'pending' and _candidate in w.transcript.messages:
-                                _anchor = _candidate
-                                break
-                        if _anchor is None:
-                            w._start_message('assistant')
+                        if _segment is not None and _segment is _live:
+                            # 这一段的工具行刚好收完，阶段行切回「等待模型响应」，
+                            # 接下来这次请求就把补充读进去。
+                            w.transcript.current = _segment
+                            if _segment.activity is not None:
+                                _segment.activity.begin_waiting()
+                            else:
+                                w.transcript.start_activity(w._turn_started)
+                        elif _cut_early:
+                            # 后来那句补充已经把页面切到更下面了（这一段只剩认领
+                            # 气泡的份）：把当前段还回去，别把还在跑的那段再切一刀。
+                            w.transcript.current = _live
                         else:
-                            w.transcript.start_message_before(_anchor, 'assistant')
-                        w.transcript.start_activity(w._turn_started)
+                            # 还有没读到的补充时，本段回复要插在它上面，保持提交顺序。
+                            _anchor = None
+                            for _pending in w._pending_prompt_queue:
+                                _candidate = getattr(_pending, 'row', None)
+                                if _pending.kind == 'pending' and _candidate in w.transcript.messages:
+                                    _anchor = _candidate
+                                    break
+                            if _anchor is None:
+                                w._start_message('assistant')
+                            else:
+                                w.transcript.start_message_before(_anchor, 'assistant')
+                            w.transcript.start_activity(w._turn_started)
                 if getattr(event, 'outcome', ''):
                     w._turn_outcome = event.outcome
                 if getattr(event, 'plan', None) is not None and w.transcript.current is not None:
@@ -846,6 +868,8 @@ class DesktopConversationView:
         w._setup_skills()
         w._turn_stage = w._last_error = ""
         w._steering_segments.clear()
+        w._steering_rows.clear()
+        w._steering_cut.clear()
         w._turn_outcome = ''
         w._stopped = w._input_locked = False
         # 新会话不继承上一场对话的排队与乐观引导行。

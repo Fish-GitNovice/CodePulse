@@ -25,7 +25,7 @@ from codepulse.agent_events import ToolPhase
 # 放在独立模块避免终端为了一个纯函数把 PySide6 拖进来。
 from codepulse.editstat import EDIT_TOOLS, edit_stats
 from codepulse.failure_visibility import failure_presentation, failure_state, recovered_tool_failures
-from codepulse.desktop.desktop_tools import failure_reason, quiet_tool_activity, tool_activity_title, tool_display, tool_icon, tool_summary
+from codepulse.desktop.desktop_tools import code_reason, failure_reason, quiet_tool_activity, tool_activity_title, tool_display, tool_icon, tool_summary
 from codepulse.toolnames import canonical_tool_name
 from codepulse.desktop.workspace.desktop_diff import DiffStatsLabel
 from codepulse.desktop.theme.desktop_scaling import ABSOLUTE_TEXT, controller as scaling_controller
@@ -1444,6 +1444,11 @@ class ToolRecord(QFrame):
     def failure_reason(self):
         if not self.failed or self.state not in {'failed', 'notice', 'uncertain'}:
             return ''
+        # 结果码自带一句合格的原因时用它：正文是写给模型的长句（「已按用户最新
+        # 补充中止此步骤：执行被中断…」），塞进折叠行标题会把一整段话挤进去。
+        short = code_reason(getattr(self.result, 'code', '') or '')
+        if short:
+            return short
         # Resize, hover and folding redraw the title; decode each result once.
         if self._failure_reason_output is not self.output:
             self._failure_reason_output = self.output
@@ -2837,6 +2842,61 @@ class ActivityPanel(QWidget):
         self._refresh_summary()
         self.changed.emit()
 
+    def can_cut_for_steering(self):
+        """能否在"提交补充那一刻"切段：只认工具执行期。
+
+        出字期切段会把一句话劈成两半（上半句留在旧段、下半句掉进新段），那种
+        情形交给 agent 停流之后再切（`steering_cut`）；没有工具在跑时切的只是
+        等待模型的空白，切了只是多一条空行。
+        """
+        if not self.running or self._finished:
+            return False
+        if self._streaming_response or self._response_kind == 'text':
+            return False
+        return any(record.state == 'start' for record in self._records.values())
+
+    def release_live_tools(self):
+        """摘出还在跑的工具行（控件本体），交给下一段继续接收结果。
+
+        不判结局、不 `freeze()`：工具可能真的还在跑。搬的是同一批控件，结果
+        到达时新的一段按 `tool_id` 找到这行往上写，旧段不会多画一条空行。
+        """
+        live = [record for record in self._records.values() if record.state == 'start']
+        for record in live:
+            self._records.pop(record.tool_id, None)
+            try:
+                record.changed.disconnect(self.changed)
+            except (RuntimeError, TypeError):
+                pass
+            self.tools.removeWidget(record)
+            record.hide()
+        if live:
+            self._refresh_summary()
+            self.changed.emit()
+        return live
+
+    def adopt_live_tools(self, records):
+        """接住上一段摘下来的工具行：接着转，阶段行回到「执行工具」。"""
+        pending = [record for record in records or ()
+                   if record.tool_id not in self._records]
+        if not pending:
+            return
+        for record in pending:
+            record.changed.connect(self.changed)
+            self._records[record.tool_id] = record
+            self.tools.addWidget(record)
+            record.show()
+        self.running = True
+        self._finished = False
+        self._waiting_for_response = False
+        self._streaming_response = False
+        self._response_kind = 'tool'
+        self.phase_label.start('正在执行工具…')
+        self.process_content.show()
+        self.show()
+        self._refresh_summary(True)
+        self.changed.emit()
+
     def edited_files(self):
         """[(path, added, removed)] for this turn's edits, in call order."""
         found = []
@@ -3629,6 +3689,58 @@ class ChatMessage(CodeCardMixin, QWidget):
         if self.activity is not None:
             self.activity.seal(note)
         self.set_generating(False)
+
+    def is_blank(self):
+        """既没正文、也没过程记录的空壳——只可能是切段临时起的那一段。"""
+        if self._md_text.strip() or self.body.toPlainText().strip():
+            return False
+        if self.pending_message is not None or getattr(self, 'image_strip', None) is not None:
+            return False
+        if self.activity is None:
+            return True
+        return (not self.activity._records and not self.activity._thought_rows
+                and not self.activity.notices)
+
+    def release_live_tools(self):
+        """切段：把还在跑的工具行摘下来（交给下一段接着收结果）。
+
+        摘完还要把这几条工具块从本段的流状态里摘掉：流对象下一次 flush 看见
+        「已渲染过的工具块」还会照常调 `_render_tool_event`，旧面板会重新长出一
+        条同名记录——页面上就是两行同 id 的工具，上面那行永远不结束。
+        """
+        if self.activity is None:
+            return []
+        live = self.activity.release_live_tools()
+        if live:
+            self._detach_stream_block({record.tool_id for record in live})
+        return live
+
+    def _detach_stream_block(self, tool_ids):
+        """把指定工具的事件块从本段流里摘掉（切段搬走工具行时用）。"""
+        stream = getattr(self, 'stream', None)
+        state = getattr(stream, 'state', None)
+        if state is None or not getattr(state, 'blocks', None):
+            return
+        def belongs(block):
+            return any(block.id == tool_id or block.id.startswith(f'tool:{tool_id}:')
+                       or block.id.startswith(f'{tool_id}:') for tool_id in tool_ids)
+        kept = [block for block in state.blocks if not belongs(block)]
+        if len(kept) == len(state.blocks):
+            return
+        from dataclasses import replace
+        stream.state = replace(state, blocks=kept)
+        for block in state.blocks:
+            if belongs(block):
+                stream.rendered.pop(block.id, None)
+                stream.native_tools.pop(block.id, None)
+
+    def adopt_live_tools(self, records):
+        """接住上一段摘下来的工具行，这一段从「执行工具」接着走。"""
+        if not records:
+            return
+        activity = self.add_activity()
+        activity._stream_owner = self
+        activity.adopt_live_tools(records)
 
     def set_timestamp(self, created_at):
         self.clock = message_clock(created_at, historical=True)
