@@ -1,4 +1,4 @@
-"""Short wheel easing for chat; drag, keyboard and touchpad input remain direct."""
+"""Short wheel easing for scroll views; drag, keyboard and touchpad input remain direct."""
 from __future__ import annotations
 
 from time import monotonic
@@ -7,27 +7,46 @@ from PySide6.QtCore import QEvent, QObject, Qt, QTimer
 from PySide6.QtWidgets import QApplication
 
 
-class TranscriptWheelScroll(QObject):
+class SmoothWheelScroll(QObject):
+    """Smooth, refresh-rate-adaptive wheel easing with velocity-preserving continuation."""
+
     DURATION = .14
 
-    def __init__(self, view):
+    def __init__(self, view, *, immediate_first_step: bool = False):
         super().__init__(view)
         self.view = view
         self.bar = view.verticalScrollBar()
+        self.immediate_first_step = immediate_first_step
+        self.start = float(self.bar.value())
         self.target = float(self.bar.value())
+        self._position = float(self.bar.value())
+        self._velocity = 0.0
+        self._m0 = 3.0
+        self.started = 0.0
         self.applying = False
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self.timer.setInterval(16)
+        self.timer.setInterval(self._frame_interval())
         self.timer.timeout.connect(self.advance)
         view.installEventFilter(self)
         self.bar.installEventFilter(self)
         self.bar.sliderPressed.connect(self.stop)
         self.bar.valueChanged.connect(self.external_change)
 
+    def _frame_interval(self) -> int:
+        screen = self.view.screen() or QApplication.primaryScreen()
+        rate = float(screen.refreshRate()) if screen is not None else 60.0
+        if rate <= 0:
+            rate = 60.0
+        return max(4, min(16, round(1000.0 / rate)))
+
     def stop(self):
         self.timer.stop()
         self.target = float(self.bar.value())
+        self.start = self.target
+        self._position = self.target
+        self._velocity = 0.0
+        self._m0 = 3.0
 
     def external_change(self, _value):
         if not self.applying:
@@ -40,6 +59,9 @@ class TranscriptWheelScroll(QObject):
         if kind in (QEvent.Type.Hide, QEvent.Type.MouseButtonPress, QEvent.Type.KeyPress):
             self.stop()
         return False
+
+    def _before_start(self):
+        pass
 
     def wheel(self, event):
         # Pixel deltas already contain the device's own smooth motion. Never
@@ -63,22 +85,56 @@ class TranscriptWheelScroll(QObject):
             return False
         # Retarget from the current position so reversing direction takes effect
         # immediately, instead of finishing a stale queue of wheel notches.
-        self.start = float(current)
+        if continuing and abs(self._position - current) <= 1.0:
+            start_pos = self._position
+        else:
+            start_pos = float(current)
+        delta = target - start_pos
+        if continuing and delta:
+            m0 = max(0.5, min(3.0, self._velocity * self.DURATION / delta))
+        else:
+            m0 = 3.0
+        self.start = start_pos
+        self._position = start_pos
         self.target = target
+        self._m0 = m0
+        interval = self._frame_interval()
+        if self.timer.interval() != interval:
+            self.timer.setInterval(interval)
         self.started = monotonic()
-        self.view.follow_bottom = False
-        self.view._scroll_timer.stop()
+        self._before_start()
         self.timer.start()
+        if self.immediate_first_step:
+            self.started -= interval / 1000.0
+            self.advance()
         event.accept()
         return True
 
     def advance(self):
-        progress = min(1., (monotonic() - self.started) / self.DURATION)
-        position = self.start + (self.target - self.start) * (1 - (1 - progress) ** 3)
-        self.applying = True
-        try:
-            self.bar.setValue(round(position))
-        finally:
-            self.applying = False
-        if progress >= 1:
+        u = min(1.0, max(0.0, (monotonic() - self.started) / self.DURATION))
+        u2 = u * u
+        u3 = u2 * u
+        m0 = self._m0
+        h = (u3 - 2.0 * u2 + u) * m0 + (-2.0 * u3 + 3.0 * u2)
+        dh_du = (3.0 * u2 - 4.0 * u + 1.0) * m0 + (-6.0 * u2 + 6.0 * u)
+        delta = self.target - self.start
+        position = self.start + delta * h
+        self._position = position
+        self._velocity = (delta * dh_du) / self.DURATION
+        rounded = round(position)
+        if rounded != self.bar.value():
+            self.applying = True
+            try:
+                self.bar.setValue(rounded)
+            finally:
+                self.applying = False
+        if u >= 1.0:
             self.stop()
+
+
+class TranscriptWheelScroll(SmoothWheelScroll):
+    """Short wheel easing for chat; drag, keyboard and touchpad input remain direct."""
+
+    def _before_start(self):
+        self.view.follow_bottom = False
+        self.view._scroll_timer.stop()

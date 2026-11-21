@@ -443,3 +443,55 @@ def test_window_frame_token_is_the_subtlest_that_still_shows():
     gap = luma(dark["window_frame"]) - luma(dark["canvas"])
     assert 0 < gap <= 70, f"深色档描边比窗面亮 {gap}；超过 70 就会读成亮条"
     assert luma(light["canvas"]) - luma(light["window_frame"]) >= 30
+
+
+@pytest.mark.parametrize("mode,bg,fill,ring", [
+    ("light", "#f7f7f7", "#ffffff", "#e0e0e0"),
+    ("dark", "#1f1f1f", "#19191b", "#464648"),
+])
+def test_new_task_button_has_crisp_one_pixel_border_at_fractional_origin(app, mode, bg, fill, ring):
+    """「新任务」在 150% 缩放且纵坐标落在半物理像素时，四边仍是一格纯色 1px 细线。"""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QRegion
+    from codepulse.desktop.shell.desktop_aether import NavigationButton
+    from codepulse.desktop.theme import desktop_theme as theme
+
+    previous = theme.current()
+    theme.set_theme(mode)
+    button = NavigationButton("新任务", "plus", elevated=True)
+    ratio = 1.5
+    width, height = 244, 42
+    ox, oy = 12, 89  # 89 * 1.5 = 133.5（半格物理像素）
+    button.resize(width, height)
+    image = QImage(math.ceil((ox + width + 8) * ratio), math.ceil((oy + height + 8) * ratio),
+                   QImage.Format.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(ratio)
+    image.fill(QColor(bg))
+    try:
+        with QPainter(image) as painter:
+            painter.translate(ox, oy)
+            button.render(painter, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+    finally:
+        button.close()
+        theme.set_theme(previous)
+
+    left = math.ceil(ox * ratio)
+    top = math.ceil(oy * ratio)
+    right = math.floor((ox + width) * ratio) - 1
+    bottom = math.floor((oy + height) * ratio) - 1
+    cx = (left + right) // 2
+    cy = (top + bottom) // 2
+    expected_ring = QColor(ring)
+    expected_fill = QColor(fill)
+    expected_bg = QColor(bg)
+
+    for name, (edge_pt, inner_pt, outer_pt) in {
+        "上": ((cx, top), (cx, top + 1), (cx, top - 1)),
+        "下": ((cx, bottom), (cx, bottom - 1), (cx, bottom + 1)),
+        "左": ((left, cy), (left + 1, cy), (left - 1, cy)),
+        "右": ((right, cy), (right - 1, cy), (right + 1, cy)),
+    }.items():
+        assert image.pixelColor(*edge_pt) == expected_ring, f"{mode} {name}边描边色不对"
+        assert image.pixelColor(*inner_pt) == expected_fill, f"{mode} {name}边超过 1 物理像素或发虚"
+        assert image.pixelColor(*outer_pt) == expected_bg, f"{mode} {name}边外渗"
+

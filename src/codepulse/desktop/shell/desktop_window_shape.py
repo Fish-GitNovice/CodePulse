@@ -226,3 +226,36 @@ def paint_inset_frame(painter, bounds, radius=MAIN_PANEL_RADIUS, border_color=No
     if border_color is not None:
         painter.fillPath(window_edge_path(frame, r, thickness, scale), border_color)
     painter.restore()
+
+
+def snap_device_rect(painter, bounds) -> tuple[QRectF, float]:
+    """Snap `bounds` strictly inside itself on backing-store device pixels."""
+    dt = painter.deviceTransform()
+    scale = float(dt.m11()) or painter_scale(painter)
+    dx, dy = float(dt.dx()), float(dt.dy())
+    frame = QRectF(bounds)
+    left = (ceil(dx + frame.left() * scale - 1e-6) - dx) / scale
+    top = (ceil(dy + frame.top() * scale - 1e-6) - dy) / scale
+    right = (floor(dx + frame.right() * scale + 1e-6) - dx) / scale
+    bottom = (floor(dy + frame.bottom() * scale + 1e-6) - dy) / scale
+    return QRectF(left, top, max(0.0, right - left), max(0.0, bottom - top)), scale
+
+
+def paint_crisp_card(painter, bounds, radius, *, fill=None, border=None,
+                     thickness=WINDOW_BORDER_THICKNESS) -> None:
+    """Paint a filled rounded card with a crisp device-pixel-aligned edge ring."""
+    frame, scale = snap_device_rect(painter, bounds)
+    r = min(float(radius), frame.width() / 2, frame.height() / 2)
+    if r <= 0 or frame.isEmpty():
+        return
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    if fill is not None:
+        half = 0.5 / scale if border is not None else 0.0
+        inner_r = max(0.0, r - half)
+        painter.setBrush(fill)
+        painter.drawRoundedRect(frame.adjusted(half, half, -half, -half), inner_r, inner_r)
+    if border is not None:
+        painter.fillPath(window_edge_path(frame, r, thickness, scale), border)
+    painter.restore()

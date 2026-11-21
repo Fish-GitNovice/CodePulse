@@ -1,32 +1,75 @@
 """Shared fading scrollbars for the conversation and native workspace views."""
+import math
+
 from PySide6.QtCore import Qt, QEvent, QObject, QPointF, QRect, QRectF, QTimer, QVariantAnimation
-from PySide6.QtGui import QColor, QCursor, QPainter, QPen, QPolygonF
+from PySide6.QtGui import QColor, QCursor, QPainter, QPainterPath
 from PySide6.QtWidgets import QListWidget, QPlainTextEdit, QScrollArea, QScrollBar, QStyle, QStyleOptionSlider
 
 from codepulse.desktop.theme import desktop_theme as theme
 
 
-def _paint_scroll_arrow(painter, center: QPointF, orientation, direction: int, color: QColor) -> None:
-    """Draw a compact rounded-corner triangle arrow centered at `center`."""
-    x, y = center.x(), center.y()
+def _rounded_triangle_path(points: list[QPointF], radius: float) -> QPainterPath:
+    """Build a crisp closed triangle path with subtle rounded vertex fillets."""
+    path = QPainterPath()
+    count = len(points)
+    for idx in range(count):
+        prev_pt = points[(idx - 1) % count]
+        curr_pt = points[idx]
+        next_pt = points[(idx + 1) % count]
+        v1 = QPointF(prev_pt.x() - curr_pt.x(), prev_pt.y() - curr_pt.y())
+        v2 = QPointF(next_pt.x() - curr_pt.x(), next_pt.y() - curr_pt.y())
+        len1 = math.hypot(v1.x(), v1.y())
+        len2 = math.hypot(v2.x(), v2.y())
+        fillet = min(radius, len1 * 0.35, len2 * 0.35)
+        start = QPointF(curr_pt.x() + v1.x() / len1 * fillet, curr_pt.y() + v1.y() / len1 * fillet)
+        end = QPointF(curr_pt.x() + v2.x() / len2 * fillet, curr_pt.y() + v2.y() / len2 * fillet)
+        if idx == 0:
+            path.moveTo(start)
+        else:
+            path.lineTo(start)
+        path.quadTo(curr_pt, end)
+    path.closeSubpath()
+    return path
+
+
+def _paint_scroll_arrow(
+    painter,
+    center: QPointF,
+    orientation,
+    direction: int,
+    color: QColor,
+    *,
+    width: float = 4.8,
+    height: float = 3.5,
+    radius: float = 0.75,
+) -> None:
+    """Draw a refined, DPI-aligned rounded triangle arrow centered at `center`."""
+    device = painter.device()
+    dpr = max(1.0, float(device.devicePixelRatio())) if device is not None else 1.0
+    half_w = width / 2.0
     if orientation == Qt.Orientation.Vertical:
-        triangle = QPolygonF([
-            QPointF(x - 2.6, y - direction * 1.4),
-            QPointF(x + 2.6, y - direction * 1.4),
-            QPointF(x, y + direction * 2.1),
-        ])
+        cx = round(center.x() * dpr * 2.0) / (dpr * 2.0)
+        base_y = round((center.y() - direction * height / 2.0) * dpr) / dpr
+        tip_y = base_y + direction * height
+        points = [
+            QPointF(cx - half_w, base_y),
+            QPointF(cx + half_w, base_y),
+            QPointF(cx, tip_y),
+        ]
     else:
-        triangle = QPolygonF([
-            QPointF(x - direction * 1.4, y - 2.6),
-            QPointF(x - direction * 1.4, y + 2.6),
-            QPointF(x + direction * 2.1, y),
-        ])
-    pen = QPen(color, 1.0)
-    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-    painter.setPen(pen)
+        cy = round(center.y() * dpr * 2.0) / (dpr * 2.0)
+        base_x = round((center.x() - direction * height / 2.0) * dpr) / dpr
+        tip_x = base_x + direction * height
+        points = [
+            QPointF(base_x, cy - half_w),
+            QPointF(base_x, cy + half_w),
+            QPointF(tip_x, cy),
+        ]
+    painter.save()
+    painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(color)
-    painter.drawPolygon(triangle)
+    painter.drawPath(_rounded_triangle_path(points, radius))
+    painter.restore()
 
 
 class ReasoningScrollBar(QScrollBar):
@@ -105,14 +148,15 @@ class ReasoningScrollBar(QScrollBar):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(hover if self._hover_control == slider or self.isSliderDown() else rest)
             painter.drawRoundedRect(self.handle_rect(), 3, 3)
+            handle_x = self.handle_rect().center().x()
             for control, direction in ((QStyle.SubControl.SC_ScrollBarSubLine, -1),
                                        (QStyle.SubControl.SC_ScrollBarAddLine, 1)):
-                center = QRectF(self.control_rect(control)).center()
-                x, y = center.x(), center.y()
-                painter.setBrush(hover if self._hover_control == control else rest)
-                painter.drawPolygon(QPolygonF([QPointF(x - 3, y - direction * 1.5),
-                                               QPointF(x + 3, y - direction * 1.5),
-                                               QPointF(x, y + direction * 2.5)]))
+                slot = QRectF(self.control_rect(control))
+                color = hover if self._hover_control == control else rest
+                _paint_scroll_arrow(
+                    painter, QPointF(handle_x, slot.center().y()),
+                    Qt.Orientation.Vertical, direction, color,
+                    width=5.2, height=3.7, radius=0.75)
 
 
 class RevealScrollBar(QScrollBar):

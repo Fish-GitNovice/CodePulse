@@ -40,7 +40,7 @@ from codepulse.desktop.chat import desktop_scrim
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme import desktop_ui as ui
 from codepulse.desktop.theme.desktop_typography import BODY_SIZE, FONT_STACK, UI_SIZE, text_font
-from codepulse.desktop.theme.desktop_popup import POPUP_INK, POPUP_MARGIN, POPUP_MUTED, POPUP_RULE, WhitePopup, popup_card_border
+from codepulse.desktop.theme.desktop_popup import POPUP_INK, POPUP_MARGIN, POPUP_MUTED, POPUP_RULE, WhitePopup, paint_popup_shadow, popup_card_border
 from codepulse.desktop.chat.desktop_chat_code import (
     CODE_COLORS, CODE_HEADER_HEIGHT, CODE_KEYWORDS, CODE_TOKEN_RE, CODE_VERTICAL_PADDING,
     CodeCardMixin, _isolated_emphasis, chat_font,
@@ -218,8 +218,10 @@ def show_text_context_popup(editor, event, *, link=""):
     position = event.globalPos()
     screen = QApplication.screenAt(position) or editor.screen()
     bounds = screen.availableGeometry()
-    popup.move(max(bounds.left(), min(position.x(), bounds.right()-popup.width())),
-               max(bounds.top(), min(position.y(), bounds.bottom()-popup.height())))
+    # 卡面落在光标处（与原生 QMenu 一致）：窗口按光标摆会把它自带的
+    # POPUP_MARGIN 透明投影环顶在光标前，先把环减掉。
+    popup.move(max(bounds.left(), min(position.x() - POPUP_MARGIN, bounds.right()-popup.width())),
+               max(bounds.top(), min(position.y() - POPUP_MARGIN, bounds.bottom()-popup.height())))
     popup.show()
     for row in popup.rows:
         if row.isEnabled():
@@ -536,23 +538,26 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         return mime
 
     def paintEvent(self, event):
-        painter = QPainter(self.viewport())
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        paint_tables(self, painter, event.rect())
-        painter.end()
-        # Each code range has its own full-column surface under the text.
-        if self._code_cards:
+        doc = self.document()
+        table_cache = getattr(doc, '_codepulse_table_paint_geometry', None)
+        may_have_tables = (table_cache is None or table_cache.frames is None
+                           or bool(table_cache.frames))
+        if may_have_tables or self._code_cards:
             painter = QPainter(self.viewport())
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            clip = QRectF(event.rect())
-            first = bisect_left(self._code_cards, clip.top(), key=lambda rect: rect.bottom())
-            for index in range(first, len(self._code_cards)):
-                rect = self._code_cards[index]
-                if rect.top() > clip.bottom():
-                    break
-                if rect.intersects(clip):
-                    theme.paint_surface(painter, rect, 8, fill=theme.token_color("code_bg"),
-                                        border="code_border")
+            if may_have_tables:
+                paint_tables(self, painter, event.rect())
+            # Each code range has its own full-column surface under the text.
+            if self._code_cards:
+                clip = QRectF(event.rect())
+                first = bisect_left(self._code_cards, clip.top(), key=lambda rect: rect.bottom())
+                for index in range(first, len(self._code_cards)):
+                    rect = self._code_cards[index]
+                    if rect.top() > clip.bottom():
+                        break
+                    if rect.intersects(clip):
+                        theme.paint_surface(painter, rect, 8, fill=theme.token_color("code_bg"),
+                                            border="code_border")
             painter.end()
         super().paintEvent(event)
         # 下划线画在文字之上、只在指针压着的那条链接下面。
@@ -836,20 +841,33 @@ class RowTitle(ContentHitButton):
             self.suffix.setGeometry(self._text_layout()[-1] + 6, 0,
                                     self.suffix.sizeHint().width(), self.height())
 
-    def _shown_verb(self):
-        return QFontMetrics(self.verb_font).elidedText(
+    def _cached_layout(self):
+        suffix_room = self._suffix_room()
+        gap = self._argument_gap()
+        key = (self.width(), self.verb, self.arguments, suffix_room, gap,
+               self.verb_font.key(), self.argument_font.key())
+        cached = getattr(self, '_layout_cache', None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        shown_verb = QFontMetrics(self.verb_font).elidedText(
             self.verb, Qt.TextElideMode.ElideRight,
-            max(0, self.width() - self.CHEVRON_ROOM - self._suffix_room()))
-
-    def _text_layout(self):
-        verb_width = QFontMetrics(self.verb_font).horizontalAdvance(self._shown_verb())
-        left, tail, shown = verb_width+self._argument_gap(), verb_width, ''
-        room = max(0, self.width()-left-self.CHEVRON_ROOM-self._suffix_room())
+            max(0, self.width() - self.CHEVRON_ROOM - suffix_room))
+        verb_width = QFontMetrics(self.verb_font).horizontalAdvance(shown_verb)
+        left, tail, shown = verb_width + gap, verb_width, ''
+        room = max(0, self.width() - left - self.CHEVRON_ROOM - suffix_room)
         if self.arguments and room > 12:
             metrics = QFontMetrics(self.argument_font)
             shown = metrics.elidedText(self.arguments, Qt.TextElideMode.ElideRight, room)
-            tail = left+metrics.horizontalAdvance(shown)
-        return verb_width, left, room, shown, tail
+            tail = left + metrics.horizontalAdvance(shown)
+        result = (shown_verb, verb_width, left, room, shown, tail)
+        self._layout_cache = (key, result)
+        return result
+
+    def _shown_verb(self):
+        return self._cached_layout()[0]
+
+    def _text_layout(self):
+        return self._cached_layout()[1:]
 
     def interactive_rect(self):
         tail = self._text_layout()[-1] + self._suffix_room()
@@ -4222,11 +4240,8 @@ class ChatTranscript(QScrollArea):
         self._local_backdrop = False
         self.setViewport(TranscriptViewport(self))
         self.viewport().setAutoFillBackground(False)
-        self.edge_fade = QGraphicsOpacityEffect(self.viewport())
-        self.edge_fade.setOpacity(1.)
-        self.edge_fade.setEnabled(False)
+        self.edge_fade = None
         self._edge_fade_key = None
-        self.viewport().setGraphicsEffect(self.edge_fade)
         self._top_fade = TranscriptEdgeFade(self.viewport())
         self._bottom_fade = TranscriptEdgeFade(self.viewport(), bottom=True)
         self._solid_fade_key = None
@@ -4435,6 +4450,20 @@ class ChatTranscript(QScrollArea):
             signal.connect(handler)
         self._codex_binding = client, handlers, dialogs
 
+    def _ensure_edge_fade(self):
+        if self.edge_fade is None or self.viewport().graphicsEffect() is not self.edge_fade:
+            self.edge_fade = QGraphicsOpacityEffect(self.viewport())
+            self.edge_fade.setOpacity(1.)
+            self.viewport().setGraphicsEffect(self.edge_fade)
+            self._edge_fade_key = None
+        return self.edge_fade
+
+    def _detach_edge_fade(self):
+        if self.edge_fade is not None or self.viewport().graphicsEffect() is not None:
+            self.viewport().setGraphicsEffect(None)
+            self.edge_fade = None
+            self._edge_fade_key = None
+
     def _update_edge_fade(self):
         """Fade only edges with hidden content, leaving the wallpaper visible."""
         bar = self.verticalScrollBar()
@@ -4458,7 +4487,12 @@ class ChatTranscript(QScrollArea):
         # Both wallpaper and solid themes paint their own fixed ground. Only
         # standalone transcripts retain the original viewport opacity mask.
         overlays = solid or local
-        self.edge_fade.setEnabled((top or bottom) and not overlays)
+        if overlays:
+            # Any attached QGraphicsEffect (even disabled) makes Qt's occlusion
+            # culler treat the viewport as non-opaque and repaint ancestors.
+            self._detach_edge_fade()
+        else:
+            self._ensure_edge_fade().setEnabled(top or bottom)
         solid_key = (overlays, local, top, bottom, self.viewport().size(), theme.current())
         if solid_key != self._solid_fade_key:
             band = min(28, height / 3)
@@ -4469,7 +4503,7 @@ class ChatTranscript(QScrollArea):
                 overlay.raise_()
                 overlay.update()
             self._solid_fade_key = solid_key
-        if not (top or bottom):
+        if overlays or not (top or bottom):
             return
         key = (height, top, bottom)
         if key == self._edge_fade_key:
@@ -5221,7 +5255,9 @@ class MessageHistoryCard(QWidget):
         parent = self.parentWidget()
         if parent is None:
             return
-        x = rail_rect.left() - self.width() - 8
+        # 卡面右缘离导航栏 8px：x 按"窗口左上角"算，减掉自带的 POPUP_MARGIN
+        # 透明投影环，卡面才不会被环推离导航栏一圈。
+        x = rail_rect.left() - self.width() - 8 + POPUP_MARGIN
         y = min(max(8, rail_rect.center().y() - self.height() // 2),
                 max(8, parent.height() - self.height() - 8))
         self.move(max(8, x), y)
@@ -5229,30 +5265,17 @@ class MessageHistoryCard(QWidget):
         self.raise_()
 
     def paintEvent(self, event):
-        from codepulse.desktop.theme.desktop_ui import cached_overlay_pixmap, paint_device_ratio
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             surface = QRectF(self.rect()).adjusted(
                 POPUP_MARGIN, POPUP_MARGIN, -POPUP_MARGIN, -POPUP_MARGIN)
-            # 悬浮卡登记在 _animation_backdrops 里，动态壁纸模式下每帧重绘；
-            # 同心影子渲一次成位图，之后只是贴图。
-            image = cached_overlay_pixmap(
-                ('navCardShadow', round(paint_device_ratio(painter), 3)),
-                self.rect().size(), paint_device_ratio(painter),
-                lambda p: _nav_card_shadow_layers(p, surface))
-            painter.drawImage(QPointF(0, 0), image)
+            # 悬浮卡的影子与其他浮层同一套分层画法（paint_popup_shadow 内部已按
+            # 尺寸缓存成位图，动态壁纸模式下每帧只是贴图）——同一个界面读起来
+            # 必须是同一种悬浮高度。
+            paint_popup_shadow(painter, surface, 14)
             if not theme.paint_animation_surface(self, painter, surface, 14, backdrop=True):
                 theme.paint_surface(painter, surface, 14, fill=theme.token_color("sheet"),
                                     border=popup_card_border())
-
-
-def _nav_card_shadow_layers(painter, surface):
-    """悬浮卡影子的原始同心画法，仅供 `cached_overlay_pixmap` 离线渲染。"""
-    for spread in range(POPUP_MARGIN - 1, 0, -1):
-        shadow = surface.adjusted(-spread, -spread + 2, spread, spread + 2)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(31, 35, 40, 2 + (POPUP_MARGIN - spread) // 2))
-        painter.drawRoundedRect(shadow, 14 + spread, 14 + spread)
 
 
 class MessageNavigator(QWidget):
@@ -5372,7 +5395,10 @@ class MessageNavigator(QWidget):
 
             def top_of(index):
                 try:
-                    return entries[index][0].mapTo(transcript.content, QPoint(0, 0)).y()
+                    msg = entries[index][0]
+                    if msg.parentWidget() is transcript.content:
+                        return msg.y()
+                    return msg.mapTo(transcript.content, QPoint(0, 0)).y()
                 except RuntimeError:
                     return None
 

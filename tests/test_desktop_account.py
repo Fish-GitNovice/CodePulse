@@ -17,7 +17,8 @@ from codepulse.account import (
     AccountStore, AuthAccount, AuthSession, AuthTokens, activate,
 )
 from codepulse.desktop.shell.desktop_account import (
-    CHIP_HEIGHT, MENU_REVEAL_MS, AccountChip, AccountPopup, SwitchDialog,
+    AVATAR_SIZE, CHIP_AVATAR, CHIP_HEIGHT, MENU_REVEAL_MS, AccountChip,
+    AccountPopup, SwitchDialog, _Avatar,
 )
 from codepulse.desktop.settings.desktop_profile_page import ProfileCard
 from codepulse.desktop.theme.desktop_typography import ui_px
@@ -76,11 +77,13 @@ def test_chip_replaces_the_settings_row_and_shows_the_guest_state(window):
     assert chip.height() == ui_px(CHIP_HEIGHT)
 
 
-def test_chip_shows_the_nickname_and_masks_the_number_in_the_tooltip(signed_in, window):
+def test_chip_shows_the_nickname_and_keeps_details_out_of_tooltips(signed_in, window):
     _, account = signed_in
     chip = window.sidebar_navigation.account_chip
     assert chip.label == "演示账号"
-    assert "138****1234" in chip.toolTip()
+    # 胶囊上本来就印着昵称；悬停气泡只会重复一遍还带上完整邮箱——不挂 tooltip，
+    # 账号菜单开着时它也不会再冒出来挡视线。
+    assert chip.toolTip() == ""
 
 
 def test_chip_label_falls_back_to_the_number_without_a_nickname(signed_in, window, tmp_path):
@@ -106,9 +109,17 @@ def test_clicking_the_chip_opens_the_account_menu(signed_in, window):
 
     anchor = QRect(chip.mapToGlobal(QPoint()), chip.size())
     surface = popup.geometry().adjusted(POPUP_MARGIN, POPUP_MARGIN, -POPUP_MARGIN, -POPUP_MARGIN)
-    assert surface.left() == anchor.left()
+    # 卡面左缘对齐账号入口；投影环加宽到 16 后（2026-11-21），胶囊离窗口左缘
+    # 只有一个旧环宽（8px）时窗口塞不下，按窗口夹取，卡面贴到窗口内沿。
+    window_left = window.mapToGlobal(QPoint()).x()
+    assert surface.left() == max(anchor.left(), window_left + POPUP_MARGIN)
     assert popup.width() == ui_px(AccountPopup.WIDTH)
-    assert popup.geometry().bottom() <= chip.mapToGlobal(QPoint(0, 0)).y()
+    assert surface.bottom() + 1 <= chip.mapToGlobal(QPoint(0, 0)).y()
+    footer = window.navigation_sidebar.account_footer
+    assert surface.bottom() + 1 == footer.mapToGlobal(QPoint(0, 0)).y()
+    avatar = popup.findChild(_Avatar)
+    assert avatar is not None and AVATAR_SIZE == CHIP_AVATAR
+    assert avatar.width() == ui_px(CHIP_AVATAR) and avatar.height() == ui_px(CHIP_AVATAR)
 
 
 def test_switch_row_is_hidden_when_there_is_only_one_identity(window, tmp_path):
@@ -159,7 +170,9 @@ def test_menu_stays_inside_the_window_when_the_window_is_off_screen_edge(signed_
     assert box.bottom() <= frame.bottom()
     from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
 
-    assert box.left() + POPUP_MARGIN == chip.mapToGlobal(QPoint()).x()
+    # 卡面左缘对齐胶囊；塞不下（胶囊离窗口左缘 < 环宽）时窗口贴窗口左缘。
+    chip_x = chip.mapToGlobal(QPoint()).x()
+    assert box.left() == max(chip_x - POPUP_MARGIN, frame.left())
     assert popup.width() == ui_px(AccountPopup.WIDTH)
     popup.close()
     QApplication.processEvents()
@@ -187,6 +200,7 @@ def test_menu_narrows_instead_of_spilling_out_of_a_narrow_window(signed_in, wind
 
 def test_menu_flips_below_when_the_window_has_no_room_above(signed_in, window):
     """窗口很矮、胶囊上方放不下整块面板时，翻到胶囊下面，而不是顶出窗口。"""
+    from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
     from codepulse.desktop.shell.desktop_account import place_account_menu
 
     chip, popup = open_menu(window)
@@ -195,7 +209,9 @@ def test_menu_flips_below_when_the_window_has_no_room_above(signed_in, window):
     bounds = QRect(anchor.left() - 300, anchor.top() - 100, 900, 500)
     place_account_menu(popup, chip, bounds=bounds)
     box = popup.geometry()
-    assert box.top() >= anchor.top() + anchor.height()
+    # 翻转后卡面顶在胶囊下方 MENU_GAP 处：窗口坐标含透明投影环，卡面 = 窗口顶
+    # 再缩一圈 POPUP_MARGIN。
+    assert box.top() + POPUP_MARGIN >= anchor.top() + anchor.height()
     assert box.bottom() <= bounds.top() + bounds.height()
     popup.close()
     QApplication.processEvents()

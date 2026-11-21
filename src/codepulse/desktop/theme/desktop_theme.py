@@ -52,16 +52,15 @@ _DARK_TEXT_SELECTION = '#535355'
 # Interactive states use surface fills rather than extra focus outlines.
 DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'page_veil': '#f6f7f9',
-           'window_bar': '#f2f2f2',
+           'window_bar': '#f7f7f7',
            'window_menu_hover': '#d6dbe2',
            'window_menu_pressed': '#c7ced8',
            'topbar': '#ffffff',
-           'canvas_shell': '#f2f2f2',
+           'canvas_shell': '#f7f7f7',
            'canvas_border': '#e3e8ed',
-           # 侧栏底色比画布深一档，层次只靠这层面色分——右缘不描边
-           # （参考稿 2026-11-01：侧栏 #f2f2f2 直接接到白色画布，没有分割线）。
-           'sidebar': '#f2f2f2',
-           'sidebar_veil': '#f2f2f2',
+           # 侧栏底色比画布深一档，层次只靠这层面色分——右缘不描边。
+           'sidebar': '#f7f7f7',
+           'sidebar_veil': '#f7f7f7',
            'sidebar_hover': '#e9e9e9',
            'account_card': '#e9e9e9',
            'account_avatar': '#0fbfa6',

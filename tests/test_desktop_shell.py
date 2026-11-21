@@ -430,3 +430,45 @@ def test_main_card_has_rounded_inset_frame_and_original_colors(window, mode):
     window._toggle_sidebar()
     settle(window)
     assert card.x() == MAIN_PANEL_MARGIN
+
+
+@pytest.mark.parametrize('expanded_state', ['maximized', 'fullscreen'])
+def test_expanded_window_keeps_main_card_rounded_inset_frame(window, expanded_state):
+    from codepulse.desktop.shell.desktop_window_shape import MAIN_PANEL_MARGIN
+    from codepulse.desktop.theme import desktop_theme as theme
+
+    if expanded_state == 'maximized':
+        window.showMaximized()
+    else:
+        window.showFullScreen()
+    settle(window)
+
+    shell = window.main_panel_shell
+    card = window.main_card
+    assert window.main_panel_frame.isVisible()
+    assert card.x() == 0
+    assert shell.width() - (card.x() + card.width()) == MAIN_PANEL_MARGIN
+    assert shell.height() - (card.y() + card.height()) == MAIN_PANEL_MARGIN
+
+    image = card.grab().toImage()
+    ratio = image.devicePixelRatio()
+
+    def px(x, y):
+        return image.pixelColor(round(x * ratio), round(y * ratio))
+
+    assert px(1, 1) == theme.token_color('sidebar')
+    assert px(card.width() - 2, 1) == theme.token_color('canvas_shell')
+    assert px(1, card.height() - 2) == theme.token_color('canvas_shell')
+    assert px(card.width() - 2, card.height() - 2) == theme.token_color('canvas_shell')
+    assert px(24, 16) == theme.token_color('topbar')
+    assert px(24, card.height() - 24) == theme.token_color('canvas')
+
+    window._toggle_sidebar()
+    settle(window)
+    assert card.x() == MAIN_PANEL_MARGIN
+    assert shell.width() - (card.x() + card.width()) == MAIN_PANEL_MARGIN
+    assert shell.height() - (card.y() + card.height()) == MAIN_PANEL_MARGIN
+    collapsed = card.grab().toImage()
+    assert collapsed.pixelColor(round(1 * ratio), round(1 * ratio)) == theme.token_color('canvas_shell')
+    window.showNormal()
+    settle(window)

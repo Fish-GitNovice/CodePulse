@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 from codepulse import __version__
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.settings import desktop_profile_page as profile_page
-from codepulse.account import AccountStore, AuthAccount, masked_phone
+from codepulse.account import AccountStore, AuthAccount
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, WhitePopup, popup_open
 from codepulse.desktop.theme.desktop_tooltip import window_bounds
 from codepulse.desktop.theme.desktop_typography import draw_text_centred, set_ui_height, ui_px
@@ -72,13 +72,13 @@ ICONS.update({
                   '<path d="M14.6 14.6h2.4v2.4h-2.4zM19.6 14.6h1v6h-3M14.6 19.6v1h2"/>',
 })
 
-# 账号入口比会话行留出更舒展的空间，底色与头像一起放大，文字仍沿用侧栏字号。
-CHIP_HEIGHT = 42
-CHIP_AVATAR = 28
-# 面板头部的头像尺寸独立于侧栏入口。
-AVATAR_SIZE = 28
-# 卡片下缘到账号入口的距离；滑入起点恰好位于入口上缘。
-MENU_GAP = 12
+# 账号入口对齐参考侧栏尺寸（适度压缩高度并保留胶囊内留白）。
+CHIP_HEIGHT = 37
+CHIP_AVATAR = 26
+# 面板头部头像与侧栏入口保持同尺寸。
+AVATAR_SIZE = CHIP_AVATAR
+# 卡片下缘贴齐账号栏上缘分隔线（与 AccountFooter 上边距 FOOTER_PAD = 8 对齐）。
+MENU_GAP = 8
 # 滑入动画参数。淡入必须走**内容重绘**（QGraphicsOpacityEffect），不能动
 # `windowOpacity`：Windows 上 Qt 6 对带半透明背景的 Popup 顶窗不把窗口级
 # 透明度逐帧提交给合成器——属性值在跑，上屏的像素第一帧之后就是全亮，
@@ -115,8 +115,8 @@ class _Rule(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
     def paintEvent(self, event):
-        # 深色档的 `border`(#2a2a2c) 和弹层纸面 `sheet`(#2c2c2e) 只差两个灰阶，
-        # 画上去等于没画；分隔线用 `border_strong` 才看得出来。
+        # 深色档的 `border` 压在弹层纸面 `sheet` 上太淡（2026-11-20 卡面压深后
+        # 差 10 个灰阶，此前几乎同色）；分隔线用 `border_strong` 才看得出来。
         token = self._token or ("border_strong" if theme.is_dark() else "border")
         with QPainter(self) as painter:
             if self._hairline:
@@ -167,6 +167,7 @@ class AccountChip(QPushButton):
         self._account = account
         self.popup = None
         self._hover_suppressed = False
+        self._hovered = False
         self._login_pending = False
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         # 设计值走 set_ui_height 登记：只 setFixedHeight(ui_px(...)) 的话，
@@ -176,19 +177,13 @@ class AccountChip(QPushButton):
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setProperty("accountChip", True)
         self.setAccessibleName("账号菜单")
-        self.setToolTip("账号 · 点击打开菜单")
         self.set_state(account)
 
     # ── 状态 ────────────────────────────────────────────────────────────
     def set_state(self, account: AuthAccount | None):
         self._account = account
-        if account is None:
-            self.setToolTip("未登录 · 点击登录")
-        else:
-            # 完整号码不出现在提示里：账号胶囊是全屏可见的位置，只有资料页
-            # 才显示打码后的号码。
-            detail = account.email or (masked_phone(account.phone) if account.phone else account.uid)
-            self.setToolTip(f"{account.display_name} · {detail} · 点击打开账号菜单")
+        # 不挂 tooltip：胶囊上本来就印着昵称，悬停再冒一条"昵称 · 邮箱"的
+        # 气泡是纯噪音（账号菜单开着时它也会弹出来挡视线）。
         self.update()
 
     @property
@@ -198,21 +193,23 @@ class AccountChip(QPushButton):
     def set_login_pending(self, pending):
         self._login_pending = bool(pending)
         self.set_state(self._account)
-        if pending and self._account is None:
-            self.setToolTip("正在登录 · 请在浏览器中完成授权")
 
     def suppress_hover_until_leave(self):
         self._hover_suppressed = True
         self.update()
 
     def leaveEvent(self, event):
+        self._hovered = False
         self._hover_suppressed = False
         super().leaveEvent(event)
         self.update()
 
     def enterEvent(self, event):
+        # 只记状态，**不**清 `_hover_suppressed`：关闭菜单时 Qt 会补一个合成
+        # Enter（指针其实一直没离开），在那里解锁的话点「开→关」后底圈会一直亮着。
+        # 和 `HoverSuppressionMixin` 同一条口径。
+        self._hovered = True
         super().enterEvent(event)
-        self._hover_suppressed = False
         self.update()
 
     # ── 绘制 ────────────────────────────────────────────────────────────
@@ -220,11 +217,11 @@ class AccountChip(QPushButton):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             # 只在鼠标悬停时铺底色，菜单打开与键盘焦点都不锁定背景。
-            active = not self._hover_suppressed and self.underMouse()
+            active = not self._hover_suppressed and (self._hovered or self.underMouse())
             painter.setPen(Qt.PenStyle.NoPen)
             if active:
                 painter.setBrush(theme.token_color("account_card"))
-                radius = ui_px(9)
+                radius = ui_px(8)
                 painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 0.0),
                                         radius, radius)
 
@@ -233,7 +230,7 @@ class AccountChip(QPushButton):
             top = (self.height() - size) / 2
             painter.setBrush(theme.token_color("account_avatar"))
             painter.drawEllipse(QRectF(left, top, size, size))
-            icon = ui_px(20)
+            icon = ui_px(18)
             if not paint_avatar(painter, QRectF(left, top, size, size),
                                 self._account.avatar_url if self._account is not None else ""):
                 paint_icon(painter, "account_mark" if self._account is not None else "account_person",
@@ -275,6 +272,7 @@ class AccountRow(QPushButton):
     """账号面板里的一行：图标 + 标题 +（可选）行尾快捷键。"""
 
     HEIGHT = 34
+    _hovered = False
 
     def __init__(self, title, kind, *, trailing="", parent=None):
         super().__init__(title, parent)
@@ -286,11 +284,23 @@ class AccountRow(QPushButton):
         self.setAccessibleName(title)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
 
+    def enterEvent(self, event):
+        # 与 `HoverSuppressionMixin` 同一条口径：`underMouse()` 变化不会自己
+        # 换来重绘，悬停底色必须由事件写状态再主动 update。
+        self._hovered = True
+        super().enterEvent(event)
+        self.update()
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        super().leaveEvent(event)
+        self.update()
+
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             area = theme.inside_stroke_rect(painter, self.rect(), 2.0)
-            if self.underMouse() or self.hasFocus():
+            if self._hovered or self.hasFocus():
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("hover"))
                 painter.drawRoundedRect(area, 8, 8)
@@ -704,7 +714,18 @@ class SwitchDialog(GlassDialog):
             " border-radius:10px; padding:6px 12px; font-size:13px; text-align:left; }"
             "QPushButton:hover { background:@hover; }"
             "QPushButton:disabled { color:@muted; }")
-        button.setToolTip(account.subtitle)
+        # 身份的副标题（邮箱/企业名）受控地印在行内右侧，不再走悬停气泡——
+        # 多身份时它才是区分身份的关键信息，但该是"看得见的字"，不是悬停才
+        # 冒出来的气泡（与账号胶囊去 tooltip 同一条口径）。
+        hint = QLabel(account.subtitle, button)
+        hint.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        theme.style_widget(hint,
+            "QLabel { color:@muted; background:transparent; border:none; font-size:12px; }")
+        hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        row_layout = QHBoxLayout(button)
+        row_layout.setContentsMargins(ui_px(10), 0, ui_px(10), 0)
+        row_layout.addStretch()
+        row_layout.addWidget(hint)
         button.clicked.connect(lambda _checked=False, item=account: self._pick(item))
         layout.addWidget(button)
         return button
