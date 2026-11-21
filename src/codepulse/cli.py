@@ -63,6 +63,17 @@ def _claim_client_scope(argv: list[str]) -> list[str]:
     return rest
 
 
+def _usage() -> str:
+    return (
+        f"CodePulse v{__version__}\n"
+        "用法：codepulse [--client terminal|desktop] [automation ... | --teammate ...]\n"
+        "选项：\n"
+        "  -h, --help      显示此帮助信息并退出\n"
+        "  -V, --version   显示版本号并退出\n"
+        "  --client <域>   指定会话作用域（terminal / desktop）"
+    )
+
+
 def main() -> None:
     # 会话存储按客户端分域：终端与桌面端各自独立的记录。必须在读任何会话路径之前
     # 定下来（TUI 构造 `SessionController` 时就会用到，teammate 进程也会写会话）。
@@ -75,6 +86,15 @@ def main() -> None:
         from .team.member_cli import main as member_main
         member_main(argv)
         return
+    if any(arg in ("-h", "--help") for arg in argv):
+        print(_usage())
+        return
+    if any(arg in ("-V", "--version") for arg in argv):
+        print(f"codepulse {__version__}")
+        return
+    if argv:
+        print(f"[codepulse v{__version__}] 不支持的参数：{' '.join(argv)}\n{_usage()}", file=sys.stderr)
+        sys.exit(2)
     try:
         # 项目级 .codepulse/config.yaml → 用户级 ~/.codepulse/config.yaml 全局默认，
         # 与桌面端同一套解析口径。

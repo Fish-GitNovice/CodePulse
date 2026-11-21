@@ -354,11 +354,39 @@ class CodePulseApp(SessionHost, App):
         return "#090e16"
 
     def _apply_theme(self) -> None:
+        is_light = self.preferences.theme == "light"
         background = self._background_for_theme()
+        foreground = "#1f2328" if is_light else "#e4eaf4"
+        chrome_bg = "#eaeef2" if is_light else "#0d1420"
+        input_bg = background if is_light else "#0b111b"
+        input_border = "#d0d7de" if is_light else "#293443"
+
         self.screen.styles.background = background
-        input_area = self.query_one("#input", InputArea)
-        input_area.styles.background = background
-        input_area.styles.background_tint = background + " 0%"
+        self.screen.styles.color = foreground
+        for selector in ("#topbar", "#statusrow"):
+            try:
+                bar = self.query_one(selector)
+                bar.styles.background = chrome_bg
+                bar.styles.color = foreground
+            except Exception:
+                pass
+        for selector in ("#log", "#streaming"):
+            try:
+                self.query_one(selector).styles.color = foreground
+            except Exception:
+                pass
+        try:
+            input_bar = self.query_one("#inputbar")
+            input_bar.styles.border = ("round", input_border)
+        except Exception:
+            pass
+        try:
+            input_area = self.query_one("#input", InputArea)
+            input_area.styles.background = input_bg
+            input_area.styles.color = foreground
+            input_area.styles.background_tint = input_bg + " 0%"
+        except Exception:
+            pass
 
     def _apply_stream_animation(self) -> None:
         """把「流式动画」偏好同步到转录流：关闭时收到即显示，不做逐字揭示。"""
@@ -709,6 +737,8 @@ class CodePulseApp(SessionHost, App):
 
     def action_open_teams(self) -> None:
         from .teams import TeamsScreen
+        if isinstance(self.screen, TeamsScreen):
+            return
         self.push_screen(TeamsScreen(self.team_mgr, self.task_mgr))
 
     async def _consume_team_messages(self) -> None:
@@ -1105,17 +1135,52 @@ class CodePulseApp(SessionHost, App):
         if not manager.clients:
             self.query_one("#log", Transcript).write(assistant_block("MCP：没有成功连接的服务器，内置工具仍可用。"))
 
+    @staticmethod
+    async def _close_provider_clients(*providers) -> None:
+        seen: set[int] = set()
+        for item in providers:
+            if item is None:
+                continue
+            for target in (item, getattr(item, "provider", None), getattr(item, "_client", None),
+                           getattr(getattr(item, "provider", None), "_client", None)):
+                if target is None or id(target) in seen:
+                    continue
+                seen.add(id(target))
+                closer = getattr(target, "aclose", None) or getattr(target, "close", None)
+                if callable(closer):
+                    try:
+                        outcome = closer()
+                        if asyncio.iscoroutine(outcome):
+                            await outcome
+                    except Exception:
+                        logging.getLogger(__name__).debug("关闭旧 provider 客户端失败", exc_info=True)
+
+    def _schedule_close_providers(self, *providers) -> None:
+        if not any(providers):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self._close_provider_clients(*providers))
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
     def _setup_provider(self, index: int | None) -> None:
         if index is None:
             # 选择屏被 Esc 关掉：没有 provider 就没有可运行的后端，直接退出，
             # 不能留一个"看起来卡死"的空壳界面。
             self.exit()
             return
+        previous_provider = getattr(self, "provider", None)
+        previous_summary = getattr(self, "summary_provider", None)
         self.current_provider_index = index
         cfg = self.providers[index]
         self.provider_config = cfg
         self.provider = new_provider(cfg)
         self.summary_provider = summary_provider_for(cfg)
+        if previous_provider is not self.provider or previous_summary is not self.summary_provider:
+            self._schedule_close_providers(previous_provider, previous_summary)
         self.memory_extractor = MemoryExtractor(self.provider, self.memory_manager)
         if self.writer is not None:
             self.writer.model, self.writer.provider = self.provider.model, self.provider.name
@@ -1973,6 +2038,7 @@ class CodePulseApp(SessionHost, App):
         from ..background import background_hub, scope_key
         background_hub().kill_scope(scope_key(self.cwd, getattr(self, "session_id", "")))
         await self._close_memory_resources()
+        await self._close_provider_clients(getattr(self, "provider", None), getattr(self, "summary_provider", None))
         if self.mcp_manager is not None:
             await self.mcp_manager.close()
         self.exit()
@@ -2010,6 +2076,7 @@ class CodePulseApp(SessionHost, App):
         from ..background import background_hub, scope_key
         background_hub().kill_scope(scope_key(self.cwd, getattr(self, "session_id", "")))
         await self._close_memory_resources()
+        await self._close_provider_clients(getattr(self, "provider", None), getattr(self, "summary_provider", None))
         if self.mcp_manager is not None:
             await self.mcp_manager.close()
 
