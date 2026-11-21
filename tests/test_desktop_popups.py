@@ -1,4 +1,6 @@
 """Detached menus remain readable white cards in either window theme."""
+import types
+
 import pytest
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, Qt
@@ -81,6 +83,40 @@ def test_popup_reading_font_survives_polish_and_theme_refresh(qapp, popup_owner,
                     bounds = QFontMetricsF(row.detail_font).boundingRect(
                         QRectF(row.rect().adjusted(10, 28, -10, -2)), int(Qt.TextFlag.TextWordWrap), row.description)
                     assert bounds.height() <= row.height()-30
+    popup.close()
+
+
+def test_add_menu_dark_card_covers_the_workspace_chip_row(qapp, popup_owner):
+    """「添加」弹窗盖住「默认工作区」芯片行，但不许压到输入卡。
+
+    两个方向一起守：
+
+    * 窗口底边 = composer.top。再往下压（上一版是 composer.top+POPUP_MARGIN）
+      会把卡片那圈投影——贴卡处累计约 37/255 黑——整段铺在输入卡顶部 8px 上，
+      用户看到的就是"弹窗挡住了输入框"。所以这里要的是 **<=**。
+    * 暗卡下沿（窗口底边再缩一圈 POPUP_MARGIN）仍要落在芯片行内。芯片钉在
+      输入卡上方 4px、高 30（`WorkspacePicker.HEIGHT`），文字居中在 -26..-10；
+      下沿到 composer.top-8 就该把整行字吃掉，只留胶囊的圆弧底边。
+    """
+    from codepulse.desktop.desktop_glass import SilverDesktopApp
+
+    popup_owner.move(200, 300)
+    composer = QWidget(popup_owner)
+    composer.move(0, 60)
+    composer.resize(400, 120)
+    popup_owner.show()
+    qapp.processEvents()
+
+    stub = types.SimpleNamespace(composer=composer, screen=lambda: None)
+    popup = GlassAddPopup(popup_owner, [("file", "文件", "file", "添加本地文件", lambda: None)], 400)
+    popup.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    origin = SilverDesktopApp._add_menu_origin(stub, popup)
+    window_bottom = origin.y() + popup.height()
+    card_bottom = window_bottom - POPUP_MARGIN
+    composer_top = composer.mapToGlobal(QPoint(0, 0)).y()
+    assert window_bottom <= composer_top, (
+        f"弹窗窗口压进了输入卡：底边 {window_bottom} > composer.top {composer_top}")
+    assert 0 < composer_top - card_bottom <= 8, (card_bottom, composer_top)
     popup.close()
 
 
@@ -552,13 +588,21 @@ def qapp_process():
     QApplication.processEvents()
 
 
-# ── 技能面板：全部展开、可搜索、描述不截断 ─────────────────────
+# ── 技能面板：可搜索、说明单行省略 ─────────────────────────────
 
-def test_skill_panel_shows_full_descriptions(popup_owner):
-    """每行两行式：名称 + 完整描述；描述长则行变高，不是被省略号切掉。"""
-    from codepulse.glass.controls import SkillPanel
+def test_skill_panel_keeps_one_line_per_description(popup_owner):
+    """每行固定两行式：名称 + 一行说明；长说明省略，不换行、不撑高行。
 
-    long_text = "这是一个很长的技能说明，长到在紧凑卡里一定会被截成半句，但面板里必须完整换行显示"
+    参考稿（2026-11-20）就是这么排的：一列技能扫读时靠"名字 + 前半句"定位，
+    换行会让每行高度各不相同、列表参差不齐。行高不再与文本长度挂钩，所以这
+    里断的是"**原文保留 + 行高相同 + 完整句子还能读到**"三件事，而不是旧版
+    的"描述越长行越高"。
+    """
+    from codepulse.glass.controls import SKILL_ROW_HEIGHT, SkillPanel
+    from codepulse.desktop.theme.desktop_typography import ui_px
+    from PySide6.QtGui import QFontMetricsF
+
+    long_text = "这是一个很长的技能说明，长到在紧凑卡里一定会被截成半句，但完整句子要留在 tooltip 里"
     panel = SkillPanel(popup_owner, [
         {"name": "documents", "detail": long_text, "callback": lambda on: None},
         {"name": "test", "detail": "短说明", "callback": lambda on: None},
@@ -567,8 +611,12 @@ def test_skill_panel_shows_full_descriptions(popup_owner):
     panel.show()
     QApplication.processEvents()
     assert panel.rows[0].detail == long_text
-    # 长描述那一行必须比短描述高：高度是算出来的，不是固定 34。
-    assert panel.rows[0].height() > panel.rows[1].height()
+    # 说明确实放不下：省略号这条路必须被走到。
+    assert QFontMetricsF(panel.rows[0].detail_font).horizontalAdvance(long_text) > panel.rows[0]._text_width()
+    # 完整句子仍然读得到（tooltip / 无障碍描述）。
+    assert long_text in panel.rows[0].toolTip()
+    assert bool(panel.rows[0].accessibleDescription())
+    assert panel.rows[0].height() == panel.rows[1].height() == ui_px(SKILL_ROW_HEIGHT)
     panel.close()
     QApplication.processEvents()
 
@@ -674,3 +722,169 @@ def test_skill_panel_management_actions_still_close_it(popup_owner):
     QApplication.processEvents()
     # 收起通知在前、动作在后：面板对象在这一刻已经 deleteLater，不能再读它。
     assert calls == ["closed", "install"]
+
+
+# ── 两级菜单：行尾箭头与子卡（参考稿 2026-11-20）────────────────
+#
+# 用户给的参考图是"行尾一个 ›，点开在**右侧**长出下一层"。两条都要守：
+# 箭头真的画在行尾；子卡的高度是**算出来的**，不能在卡片底边把一行切成两半
+#（截图里「管理技能」和列表末行都被削过）。
+
+
+def _right_strip_ink(row):
+    """行尾（箭头那一段）有多少"墨"：和行内底色不同的像素数。
+
+    不能按 alpha 数：首行带焦点，整块行底本来就画满了不透明底色。
+    """
+    from codepulse.glass.controls import ADD_CHEVRON_WIDTH, ADD_TITLE_PAD
+    from codepulse.desktop.theme.desktop_typography import ui_px
+
+    image = row.grab().toImage()
+    ratio = row.devicePixelRatioF()
+    left = round((row.width() - ui_px(ADD_TITLE_PAD) - ui_px(ADD_CHEVRON_WIDTH)) * ratio)
+    right = round((row.width() - ui_px(ADD_TITLE_PAD)) * ratio)
+    top, bottom = round(4 * ratio), round((row.height() - 4) * ratio)
+    background = image.pixelColor(round(4 * ratio), round(row.height() * ratio / 2))
+    count = 0
+    for x in range(left, right):
+        for y in range(top, bottom):
+            colour = image.pixelColor(x, y)
+            if (abs(colour.red() - background.red()) + abs(colour.green() - background.green())
+                    + abs(colour.blue() - background.blue())) > 40:
+                count += 1
+    return count
+
+
+def test_add_menu_draws_a_chevron_only_on_rows_with_a_submenu(popup_owner):
+    def render(submenu):
+        entry = {"icon": "skill", "title": "技能", "detail": ""}
+        if submenu:
+            entry["submenu"] = lambda row: None
+        else:
+            entry["callback"] = lambda: None
+        popup = GlassAddPopup(popup_owner, [entry], 600)
+        popup.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        popup.show()
+        qapp_process()
+        row = popup.rows[0]
+        ink = _right_strip_ink(row)
+        popup.close()
+        qapp_process()
+        return ink
+
+    plain, arrow = render(False), render(True)
+    assert plain == 0, "没有下一层的行不该在行尾画东西"
+    assert arrow > 0, "有下一层的行必须画出行尾箭头"
+
+
+def test_add_menu_keeps_itself_open_for_a_submenu_row(popup_owner):
+    """点「技能」这类行：菜单不收起，行点亮，锚点交回给调用方去挂子卡。"""
+    opened = []
+    popup = GlassAddPopup(popup_owner, [
+        {"icon": "skill", "title": "技能", "detail": "", "submenu": opened.append},
+    ], 600)
+    popup.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    popup.show()
+    qapp_process()
+    popup.rows[0].click()
+    qapp_process()
+
+    assert popup.isVisible(), "子菜单行把父菜单关掉了（于是没有下一层可点）"
+    assert opened == [popup.rows[0]]
+    assert popup.rows[0].open is True, "展开的那一行必须保持高亮，否则看不出子卡从哪来"
+    assert popup.open_row is popup.rows[0]
+
+    popup.clear_open_row()
+    assert popup.rows[0].open is False and popup.open_row is None
+    popup.close()
+    qapp_process()
+
+
+def test_add_menu_still_closes_for_a_plain_action_row(popup_owner):
+    from codepulse.desktop.theme.desktop_popup import popup_open
+
+    calls = []
+    popup = GlassAddPopup(popup_owner, [
+        {"icon": "file", "title": "文件", "detail": "", "callback": lambda: calls.append("file")},
+    ], 600)
+    popup.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    popup.show()
+    qapp_process()
+    popup.rows[0].click()
+    qapp_process()
+    assert calls == ["file"]
+    assert not popup_open(popup), "普通动作行点完就该收起"
+
+
+def test_skill_panel_shows_whole_rows_only(popup_owner):
+    """列表高度必须落在"整行"上，卡片高度必须等于布局最小值（不裁最后一行）。"""
+    from codepulse.desktop.theme.desktop_typography import ui_px
+    from codepulse.glass.controls import SKILL_ROW_GAP, SkillPanel
+
+    panel = SkillPanel(popup_owner, [
+        {"name": f"skill-{index}", "detail": "短说明", "callback": lambda on: None}
+        for index in range(24)
+    ], None)
+    panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    panel.fit_to_height(560)
+    panel.show()
+    QApplication.processEvents()
+    panel.fit_to_height(560)
+
+    heights = [row.height() for row in panel.rows if not row.isHidden()]
+    gap = round(ui_px(SKILL_ROW_GAP))
+    prefixes, total = set(), 0
+    for index, height in enumerate(heights):
+        total += height if index == 0 else height + gap
+        prefixes.add(total)
+    assert panel.scroll.height() in prefixes, (
+        f"列表高度 {panel.scroll.height()} 不是整行高度，底边会切掉半行")
+    assert panel.height() == panel.layout().minimumSize().height(), "卡片比内容矮：最后一行被裁"
+    assert panel.height() <= 560, "卡片超出了调用方给的预算"
+    panel.close()
+    QApplication.processEvents()
+
+
+def test_skill_panel_shrinks_its_list_to_the_screen_budget(popup_owner):
+    """屏幕只给 300：列表退到一两行，整张卡片仍在预算之内。"""
+    from codepulse.glass.controls import SkillPanel
+
+    panel = SkillPanel(popup_owner, [
+        {"name": f"skill-{index}", "detail": "说明", "callback": lambda on: None}
+        for index in range(24)
+    ], None)
+    panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    panel.show()
+    QApplication.processEvents()
+    panel.fit_to_height(300)
+    assert panel.height() <= 300
+    assert panel.scroll.height() >= panel.rows[0].height()
+    panel.close()
+    QApplication.processEvents()
+
+
+def test_skill_panel_reports_the_smallest_card_it_can_still_use(popup_owner):
+    """`min_card_height` 是调用方压高度的下界，`fit_to_height` 只保证"放得进"。
+
+    行贴着屏幕底边时，调用方拿这个下界跟"下方还剩多少"取大——宁可让卡片往上
+    借一点空间，也不要压成只剩标题（2026-11-20 用户截图里最后一行就是这么丢的）。
+    """
+    from codepulse.glass.controls import SkillPanel
+
+    panel = SkillPanel(popup_owner, [
+        {"name": f"skill-{index}", "detail": "说明", "callback": lambda on: None}
+        for index in range(24)
+    ], None)
+    panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    panel.show()
+    QApplication.processEvents()
+
+    floor = panel.min_card_height()
+    assert floor > panel.rows[0].height(), "下界里连一行都放不下"
+    panel.fit_to_height(floor)
+    assert panel.height() <= floor
+    # 压到下界时列表还剩整行可看，而且是"被压过"的（没长回设计上限）。
+    assert panel.scroll.height() >= panel.rows[0].height()
+    assert panel.scroll.height() < panel._design_list_cap
+    panel.close()
+    QApplication.processEvents()

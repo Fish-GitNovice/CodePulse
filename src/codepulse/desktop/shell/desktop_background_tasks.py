@@ -26,8 +26,8 @@ from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.background import (
     background_hub, completed, failed, format_duration, killed, running, scope_key,
 )
-from codepulse.desktop.theme.desktop_popup import WhitePopup, PopupToggle
-from codepulse.desktop.theme.desktop_tooltip import anchored_position
+from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, WhitePopup, PopupToggle
+from codepulse.desktop.theme.desktop_tooltip import TIP_GAP, anchored_position
 from codepulse.desktop.theme.desktop_typography import set_ui_height, control_font, ui_px
 from codepulse.glass.controls import flat_button
 from codepulse.glass.dialog import GlassDialog
@@ -542,7 +542,8 @@ class BackgroundTaskCapsule(QWidget):
         self.popup.setFixedWidth(min(ui_px(420), self.screen().availableGeometry().width() - 16))
         self.popup.adjustSize()
         anchor = QRect(self.pill.mapToGlobal(QPoint(0, 0)), self.pill.size())
-        self.popup.move(anchored_position(self.popup.size(), anchor, 'below',
+        # gap 按卡面到锚点的缝给：减掉弹窗自带的 POPUP_MARGIN 透明投影环。
+        self.popup.move(anchored_position(self.popup.size(), anchor, 'below', gap=TIP_GAP-POPUP_MARGIN,
                                         bounds=self.screen().availableGeometry(), align='end'))
 
     def hideEvent(self, event):

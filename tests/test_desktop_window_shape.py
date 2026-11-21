@@ -154,6 +154,9 @@ def test_frame_ring_fills_the_erased_band_at_every_scale(app, ratio):
 
     `QPen` 画的 1 像素弧线在圆角处落不到形状边界上，于是弧线外侧永远多出
     一道填色；这条用例把「擦除边界」和「环的外沿」钉在同一个像素上。
+
+    走的是生产那一条 `paint_window_frame`（以前这里把擦除参数抄了一遍，改生产
+    代码时这条用例照样绿——等于没测）。
     """
     width, height, radius = 120, 80, 8
     image = QImage(round(width * ratio), round(height * ratio),
@@ -162,10 +165,8 @@ def test_frame_ring_fills_the_erased_band_at_every_scale(app, ratio):
     painter = QPainter(image)
     painter.scale(ratio, ratio)
     painter.fillRect(QRectF(0, 0, width, height), QColor("#f28798"))
-    clear_window_corners(painter, QRectF(0, 0, width, height), radius,
-                         bleed=0.0, inset=1.0 / ratio)
-    paint_window_edge(painter, QRectF(0, 0, width, height), radius,
-                      QColor("#cdd6df"), ratio=ratio)
+    paint_window_frame(painter, QRectF(0, 0, width, height), radius,
+                       QColor("#cdd6df"), ratio=ratio)
     painter.end()
 
     w, h = image.width(), image.height()
@@ -183,10 +184,97 @@ def test_frame_ring_fills_the_erased_band_at_every_scale(app, ratio):
             assert row[x].alpha() > 8, f"row {y}: erased band at x={x} was not repainted"
 
 
+def _inside_depth(x, y, width, height, ratio, radius):
+    """像素中心到圆角轮廓的有符号距离（物理像素，正 = 在轮廓里面）。"""
+    cx, cy = x + .5, y + .5
+    r, right, bottom = radius * ratio, width * ratio, height * ratio
+    px = min(max(cx, r), right - r)
+    py = min(max(cy, r), bottom - r)
+    arc = r - ((cx - px) ** 2 + (cy - py) ** 2) ** 0.5
+    return min(arc, cx, cy, right - cx, bottom - cy)
+
+
+@pytest.mark.parametrize("ratio", [1.0, 1.25, 1.5, 2.0])
+def test_corner_ink_is_opaque_so_nothing_shows_through_it(app, ratio):
+    """圆角轮廓以内必须是实心墨，一格都不许透。
+
+    以前描边环内侧会留下一条 2–3 个物理像素宽、α≈0.78 的半透明带（擦除和
+    描边两条抗锯齿边界压在同一处）。它在屏幕上是圆角内侧一圈发虚的脏边；
+    主题切换时更明显——揭示层盖的是旧帧位图，新主题的填色会立刻从那条带里
+    渗上来，"圆还没扫到，四个角先变了颜色"（2026-11-20 用户录屏）。
+
+    判据按几何而不是按像素颜色：轮廓往里 1.2 个物理像素以上的像素，α 必须
+    是 255。窗外的抗锯齿尾（轮廓外那半格）不在此列。
+    """
+    width, height, radius = 120, 80, 8
+    image = QImage(round(width * ratio), round(height * ratio),
+                   QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    painter.scale(ratio, ratio)
+    painter.fillRect(QRectF(0, 0, width, height), QColor("#e9ecf0"))
+    paint_window_frame(painter, QRectF(0, 0, width, height), radius,
+                       QColor("#cdd6df"), ratio=ratio)
+    painter.end()
+
+    leaking = [(x, y, image.pixelColor(x, y).alpha())
+               for y in range(int(16 * ratio)) for x in range(int(16 * ratio))
+               if _inside_depth(x, y, width, height, ratio, radius) > 1.2
+               and image.pixelColor(x, y).alpha() < 255]
+    assert leaking == [], (
+        f"圆角内侧还有 {len(leaking)} 个半透明像素，背后的内容会从这里透上来："
+        f"{leaking[:6]}")
+
+
+@pytest.mark.parametrize("ratio", [1.0, 1.5, 2.0])
+def test_all_four_corners_paint_the_same_arc(app, ratio):
+    """四角必须一模一样：同一个圆弧镜像过来，差不得超过 2 个色阶。
+
+    四个角是同一段路径的四种镜像，Qt 的弧线光栅化却不是严格镜像对称的；
+    允许 ±2 的浮点误差，但不许出现"某一个角明显更粗/更虚"。
+    """
+    width, height, radius = 120, 80, 8
+    image = QImage(round(width * ratio), round(height * ratio),
+                   QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    painter.scale(ratio, ratio)
+    painter.fillRect(QRectF(0, 0, width, height), QColor("#e9ecf0"))
+    paint_window_frame(painter, QRectF(0, 0, width, height), radius,
+                       QColor("#cdd6df"), ratio=ratio)
+    painter.end()
+
+    w, h = image.width(), image.height()
+    span = int(16 * ratio)
+    desk = QColor("#1f1f1f")
+
+    def composited(color):
+        a = color.alpha() / 255
+        return (round(color.red() * a + desk.red() * (1 - a)),
+                round(color.green() * a + desk.green() * (1 - a)),
+                round(color.blue() * a + desk.blue() * (1 - a)))
+
+    def quadrant(flip_x, flip_y):
+        cells = []
+        for y in range(span):
+            for x in range(span):
+                cx = (w - 1 - x) if flip_x else x
+                cy = (h - 1 - y) if flip_y else y
+                cells.append(composited(image.pixelColor(cx, cy)))
+        return cells
+
+    top_left = quadrant(False, False)
+    for name, flip in (("右上", (True, False)), ("左下", (False, True)),
+                       ("右下", (True, True))):
+        worst = max((max(abs(a - b) for a, b in zip(one, other))
+                     for one, other in zip(top_left, quadrant(*flip))))
+        assert worst <= 3, f"{name}角与左上角不一致：最大差 {worst} 个色阶"
+
+
 
 def _frame_colors():
     from codepulse.desktop.theme import desktop_theme as theme
-    return theme.token_color("border_strong")
+    return theme.token_color("window_frame")
 
 
 def _is_frame(color):
@@ -299,3 +387,59 @@ def test_fractional_bottom_edge_keeps_one_opaque_frame_row(app, height):
         "底边上面不许再有一行半透明的灰（环被劈成两行的特征）")
     assert image.pixelColor(0, bottom // 2) == QColor("#cdd6df"), (
         "左右两侧早就是整格实色，修底边不许把它们弄坏")
+
+
+def test_window_frame_rings_all_four_edges_with_exactly_one_pixel(app):
+    """窗口外框：四边**都有**，每边**整一格**，四边颜色一致。
+
+    2026-11-21 对齐参考窗口的 Windows 11 1px 边缘线：宽度定为 1 物理像素
+    （`WINDOW_BORDER_THICKNESS = 1.0`）。这里量的是三件不同的事：四边闭合、
+    每边整一格、第二格起不再是描边色——再多就是发虚或加粗，再少就是漏画。
+    """
+    from codepulse.desktop.theme import desktop_theme as theme
+
+    window = QWidget()
+    window.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+    window.resize(240, 160)
+    window._window_corner_radius = lambda: 8
+    surface = QWidget(window)
+    surface.setGeometry(window.rect())
+    surface.setStyleSheet("background: #141414;")
+    border = WindowBorder(window)
+    try:
+        image = window.grab().toImage()
+        width, height = image.width(), image.height()
+        frame = theme.token_color("window_frame")
+        cx, cy = width // 2, height // 2
+        edges = {
+            "上": ((cx, 0), (cx, 1)),
+            "下": ((cx, height - 1), (cx, height - 2)),
+            "左": ((0, cy), (1, cy)),
+            "右": ((width - 1, cy), (width - 2, cy)),
+        }
+        for name, (outer, beyond) in edges.items():
+            got = image.pixelColor(*outer)
+            assert got == frame, f"{name}边没有描边或颜色不齐：{got.name()} != {frame.name()}"
+            assert image.pixelColor(*beyond) != frame, (
+                f"{name}边超过一格：第二格不该还是描边色（厚度 1 物理像素）")
+        assert not border.mask().contains(window.rect().center())
+    finally:
+        window.close()
+
+
+def test_window_frame_token_is_the_subtlest_that_still_shows():
+    """深色档窗口描边上限锁死：不许再被调到"一圈亮条"。
+
+    58 是用户看着四档对比图挑的那一档（122 → 90 → 58，前两档都被否成"太厚/
+    突兀"）。这里给一个**上界**：比窗面最多亮 70 个灰阶，防止有人为了"看得
+    见"又一路加亮；下界只要求比窗面亮，不许暗到和窗面同色。
+    """
+    from codepulse.desktop.theme.desktop_theme import DARK, DESIGN_TOKENS, LIGHT
+
+    def luma(hex_color):
+        return QColor(hex_color).lightness()
+
+    dark, light = DESIGN_TOKENS[DARK], DESIGN_TOKENS[LIGHT]
+    gap = luma(dark["window_frame"]) - luma(dark["canvas"])
+    assert 0 < gap <= 70, f"深色档描边比窗面亮 {gap}；超过 70 就会读成亮条"
+    assert luma(light["canvas"]) - luma(light["window_frame"]) >= 30

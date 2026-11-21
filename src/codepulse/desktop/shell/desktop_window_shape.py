@@ -6,7 +6,13 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QPainter, QPainterPath
 
 WINDOW_RADIUS = 8
+MAIN_PANEL_RADIUS = 12
+MAIN_PANEL_MARGIN = 8
 ANIMATION_BORDER_COLOR = "#536780"
+# 描边宽度（物理像素）。2026-11-21 对齐参考窗口（Windows 11 原生 1px 细边线）
+# 回到 1.0；所有画窗口外框的地方（主窗描边层、启动动画、主题切换揭示层）都取
+# 这一个值，否则圆扫过窗口时描边会忽粗忽细。
+WINDOW_BORDER_THICKNESS = 1.0
 
 
 @lru_cache(maxsize=32)
@@ -39,18 +45,15 @@ def clear_window_corners(painter, bounds, radius=WINDOW_RADIUS, *, bleed=.5, ins
       the extra half pixel keeps the corner from losing coverage at fractional
       DPI, and there is no frame stroke to line up with.
     * `0` — the arc sits on the rect itself, i.e. exactly on the outer edge of
-      the 1px frame stroke that `paint_window_edge` fills along that same rect.
+      the frame stroke that `paint_window_edge` fills along that same rect.
       Right for the window frame: a bled arc leaves the fill underneath (the
       close button's danger-red hover block, say) sticking out past the stroke
       as a second, brighter rim one pixel wide — the corner then reads as a
       double line instead of one round edge.
 
-    `inset` pulls the erased shape inside the rect as well. The window frame
-    asks for one physical pixel: the border ring is 1px thick, and a 1px ring
-    on a 45° arc only covers about half of each pixel it crosses, so whatever
-    sits underneath it tints the line (the red hover block turned the frame
-    edge muddy pink). Erasing the ring's band first lets the ring blend with
-    the desktop instead of with the fill.
+    `inset` pulls the erased shape inside the rect as well. 窗口外框只探半个物理
+    像素（`0.5 / scale`，见 `paint_window_frame`）；再深就会在圆弧上留下一条
+    擦掉又没人补的半透明带，再浅则描边环外侧会和填色混色。
     """
     if radius <= 0:
         return
@@ -76,8 +79,9 @@ def clear_window_corners(painter, bounds, radius=WINDOW_RADIUS, *, bleed=.5, ins
     painter.restore()
 
 
-def window_edge_path(bounds, radius=WINDOW_RADIUS, thickness=1.0, ratio=1.0, hole=None):
-    """窗口描边要填的那一圈：外沿就是窗口轮廓本身，厚度整一格物理像素。
+def window_edge_path(bounds, radius=WINDOW_RADIUS, thickness=WINDOW_BORDER_THICKNESS,
+                     ratio=1.0, hole=None):
+    """窗口描边要填的那一圈：外沿就是窗口轮廓本身，厚度整 `thickness` 格物理像素。
 
     `QPen` 画 1 像素的弧线在圆角处根本落不在形状边界上（实测 1.5 倍缩放下
     弧顶比理想轮廓偏内半个多像素），于是弧线外侧总剩一道"形状填色的亮边"。
@@ -133,11 +137,11 @@ def snap_frame(bounds, ratio: float = 1.0) -> QRectF:
 
 
 def paint_window_edge(painter, bounds, radius=WINDOW_RADIUS, color=None,
-                      *, thickness=1.0, ratio=None, hole=None) -> None:
+                      *, thickness=WINDOW_BORDER_THICKNESS, ratio=None, hole=None) -> None:
     """画窗口那一条边：外沿压在轮廓上，圆角处也只剩这一条线。
 
-    轮廓先吸到设备像素边界（`snap_frame`），否则半格上的轮廓会把这条 1 物理
-    像素的环劈成两行灰度。
+    轮廓先吸到设备像素边界（`snap_frame`），否则半格上的轮廓会把这条整格宽的
+    环劈成两行灰度。
     """
     if radius <= 0 or color is None:
         return
@@ -151,16 +155,74 @@ def paint_window_edge(painter, bounds, radius=WINDOW_RADIUS, color=None,
 
 
 def paint_window_frame(painter, bounds, radius=WINDOW_RADIUS, color=None, *, ratio=None,
-                       hole=None):
+                       thickness=WINDOW_BORDER_THICKNESS, hole=None):
     """Trim the backing surface and fill the same physical-pixel frame ring.
 
     擦除带和描边环必须落在**同一条**吸附后的网格上：只吸环不吸擦除带，擦除
     边界还压在半个像素上，白底照样从那一格里透上来。
+
+    擦除带只准探进轮廓**半个物理像素**（`inset = 0.5 / scale`），正好盖住描边
+    环的外半边：
+
+    * 探得更多（以前是整一个物理像素）会把环的内半边也擦掉，而那一半没有任何
+      东西补回来——擦除和描边两条抗锯齿边界落在同一处，像素透明度只能到
+      `r + (1-e)(1-r)`（实测 α≈0.78，弧线上 2–3 个物理像素宽）。屏幕上的表现
+      是圆角内侧一圈发虚的"脏边"；更糟的是它能透出背后的东西：主题切换的揭示
+      层盖的是**旧帧位图**，这张位图在四个角上就带着那条半透明带，新主题的填色
+      立刻从带里渗上来——"圆还没扫到，四个角先变了颜色"（2026-11-20 用户录屏）。
+    * 一点不探（`inset = 0`）又会让描边环外侧那半个像素和底下的填色混色：关闭钮
+      的红块会把窗口最外一格染成粉色，圆角读成"红 → 线 → 红"的双边（2026-11-05
+      截图）。
+
+    半个像素两头都占：环的内半边压在没被擦的填色上（墨是不透明的，背后的东西
+    透不上来），外半边的填色被擦掉（最外那一格只剩描边本身）。
     """
     scale = ratio or painter_scale(painter)
     frame = snap_frame(QRectF(bounds), scale)
     painter.save()
     painter.setOpacity(1.0)
-    clear_window_corners(painter, frame, radius, bleed=0.0, inset=1.0 / scale, hole=hole)
-    paint_window_edge(painter, frame, radius, color, ratio=scale, hole=hole)
+    clear_window_corners(painter, frame, radius, bleed=0.0, inset=0.5 / scale, hole=hole)
+    paint_window_edge(painter, frame, radius, color, ratio=scale, thickness=thickness, hole=hole)
+    painter.restore()
+
+
+def snap_inside_frame(bounds, ratio: float = 1.0) -> QRectF:
+    """Snap a child frame strictly inside `bounds` on physical device pixels."""
+    ratio = ratio or 1.0
+    left = ceil(bounds.left() * ratio) / ratio
+    top = ceil(bounds.top() * ratio) / ratio
+    right = floor(bounds.right() * ratio) / ratio
+    bottom = floor(bounds.bottom() * ratio) / ratio
+    return QRectF(left, top, max(0.0, right - left), max(0.0, bottom - top))
+
+
+def inset_outside_corners(bounds, radius=MAIN_PANEL_RADIUS, *, ratio: float = 1.0) -> QPainterPath:
+    """Exterior area outside the inset rounded card (pulled in half a physical pixel)."""
+    frame = snap_inside_frame(QRectF(bounds), ratio)
+    half = 0.5 / (ratio or 1.0)
+    inner = frame.adjusted(half, half, -half, -half)
+    r = max(0.0, min(radius, frame.width() / 2, frame.height() / 2) - half)
+    outer = QPainterPath()
+    outer.addRect(QRectF(bounds))
+    rounded = QPainterPath()
+    rounded.addRoundedRect(inner, r, r)
+    return outer.subtracted(rounded)
+
+
+def paint_inset_frame(painter, bounds, radius=MAIN_PANEL_RADIUS, border_color=None,
+                      *, outer_fill=None, thickness=WINDOW_BORDER_THICKNESS, ratio=None):
+    """Fill exterior corner cutouts (optional) and stroke the 1px rounded card border."""
+    scale = ratio or painter_scale(painter)
+    bounds_rect = QRectF(bounds)
+    frame = snap_inside_frame(bounds_rect, scale)
+    r = min(float(radius), frame.width() / 2, frame.height() / 2)
+    if r <= 0:
+        return
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    if outer_fill is not None:
+        painter.fillPath(inset_outside_corners(bounds_rect, r, ratio=scale), outer_fill)
+    if border_color is not None:
+        painter.fillPath(window_edge_path(frame, r, thickness, scale), border_color)
     painter.restore()

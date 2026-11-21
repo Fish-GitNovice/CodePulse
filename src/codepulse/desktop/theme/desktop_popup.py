@@ -17,11 +17,17 @@ from codepulse.desktop.theme.desktop_tooltip import anchored_position
 from codepulse.desktop.theme.desktop_typography import BODY_SIZE, LIGHT_MUTED, SIDEBAR_TITLE_SIZE, apply_font_weight, control_font, ui_px, ui_scale, remember_font
 
 
-POPUP_MARGIN = 8
+# 窗口边缘到卡片的透明环 = 投影的可用宽度。2026-11-21 用户要求弹层读成
+# "悬浮在内容之上的一层"（参考稿：影子宽而软、往下坠）——8px 的环只够画一圈
+# 贴边细影，加宽到 16px 才放得下整套层次投影。布局内边距、卡面对齐的定位
+# 数学都从本常量推导，改这里即全线生效；个别按窗口边定位的调用点见各自
+# 的 POPUP_MARGIN 补偿注释。
+POPUP_MARGIN = 16
 POPUP_ROW_HEIGHT = 30
 POPUP_MAX_WIDTH = 320
-# 投影相对卡片向下的坠量：层次感主要来自底部那一圈更重的影子（参考稿 2026-11-02）。
-SHADOW_DROP = 2
+# 投影相对卡片向下的坠量：层次感主要来自"影子整体往下沉"——上缘短、下缘长，
+# 卡片才像被托在半空而不是贴在纸面（2026-11-21 分层要求）。
+SHADOW_DROP = 4
 
 
 def paint_popup_shadow(painter, surface, radius, *, ring=POPUP_MARGIN, peak=48):
@@ -30,7 +36,7 @@ def paint_popup_shadow(painter, surface, radius, *, ring=POPUP_MARGIN, peak=48):
     `surface` 是卡片矩形，`ring` 是窗口边缘到卡片的透明环宽度。做法是沿环宽
     画一圈圈 1px 的同心圆角矩形，每层的透明度让**累计**覆盖度沿外向内按平方
     曲线上升（逐层做差，telescoping）——肉眼看是一条平滑衰减的模糊影子，
-    而不是一圈圈色带。贴卡处的累计不透明度约 peak×0.77。
+    而不是一圈圈色带。贴卡处的累计不透明度约 peak×0.88（ring=16）。
 
     `WhitePopup` / `HoverCard` / `RoundedMenu`（desktop_menu）三处共用这一套，
     新浮层不要再自己写阴影循环：各处影子深浅不一，同一个界面读起来就不是
@@ -769,7 +775,9 @@ class HoverCard(QWidget):
 
     def _place(self, anchor: QRect) -> None:
         # 顶对齐锚点行：卡片和它标注的那一行从同一条上边线开始，视线不用来回找。
-        position = anchored_position(self.size(), anchor, "right", gap=CARD_GAP,
+        # gap 按卡面到锚点的缝给（与 tooltip 的 TIP_GAP 同源），减掉窗口自带的
+        # POPUP_MARGIN 透明投影环，否则卡面会被环推远一圈。
+        position = anchored_position(self.size(), anchor, "right", gap=CARD_GAP - POPUP_MARGIN,
                                      bounds=self.parentWidget().rect(), align="start")
         self.move(position)
 

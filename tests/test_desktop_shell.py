@@ -378,3 +378,55 @@ def test_header_actions_and_tab_pills_have_balanced_vertical_space(window, mode,
                                   round((start.x()+tab.width()-2)*scale)))]
     assert rows
     assert abs(min(rows) - (image.height() - 1 - max(rows))) <= 2
+
+
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+def test_main_card_has_rounded_inset_frame_and_original_colors(window, mode):
+    from dataclasses import replace
+    from codepulse.desktop.shell.desktop_window_shape import MAIN_PANEL_MARGIN
+    from codepulse.desktop.theme import desktop_theme as theme
+
+    window._apply_settings(replace(window.preferences, theme=mode),
+                           changed_fields={'theme'}, announce=False)
+    QTest.qWait(650)
+    settle(window)
+
+    assert window.main_card.parentWidget() is window.main_panel_shell
+    assert window.main_panel_frame.parentWidget() is window.main_card
+    assert window.workspace_splitter.parentWidget() is window.main_card
+    assert window.topbar.mapTo(window.main_card, QPoint()) == QPoint(0, 0)
+
+    shell = window.main_panel_shell
+    card = window.main_card
+    # Sidebar visible: flush on left (0), outer bezel on right/bottom (MAIN_PANEL_MARGIN).
+    assert card.x() == 0
+    assert shell.width() - (card.x() + card.width()) == MAIN_PANEL_MARGIN
+    assert shell.height() - (card.y() + card.height()) == MAIN_PANEL_MARGIN
+
+    image = shell.grab().toImage()
+    ratio = image.devicePixelRatio()
+
+    def px(img, x, y):
+        return img.pixelColor(round(x * ratio), round(y * ratio))
+
+    assert px(image, 1, 1) == theme.token_color('sidebar')
+    assert px(image, 24, 16) == theme.token_color('topbar')
+    assert px(image, 24, 80) == theme.token_color('canvas')
+    assert px(image, shell.width() - 2, shell.height() // 2) == theme.token_color('canvas_shell')
+    assert px(image, shell.width() // 2, shell.height() - 2) == theme.token_color('canvas_shell')
+
+    # Right workspace open: conversation column and file workspace share the unified rounded card.
+    window.file_workspace.set_open(True)
+    settle(window)
+    assert window.workspace_splitter.sizes()[1] > 0
+    chat_right = window.workspace_column.mapTo(card, QPoint(window.workspace_column.width(), 0)).x()
+    files_left = window.file_workspace.mapTo(card, QPoint()).x()
+    assert chat_right == files_left
+    joined = card.grab().toImage()
+    assert px(joined, card.width() - 2, 1) == theme.token_color('canvas_shell')
+    assert px(joined, card.width() - 24, 80) == theme.token_color('canvas')
+
+    # Sidebar collapsed: left also gains MAIN_PANEL_MARGIN bezel.
+    window._toggle_sidebar()
+    settle(window)
+    assert card.x() == MAIN_PANEL_MARGIN

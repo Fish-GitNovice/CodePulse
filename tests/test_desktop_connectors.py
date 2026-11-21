@@ -194,6 +194,22 @@ def entry(name, *, enabled=True, status="已信任"):
             "on_toggle": None, "on_edit": None}
 
 
+def test_panel_fit_keeps_a_whole_row_and_a_usable_floor(qapp):
+    """按 `min_card_height` 压到底：卡片不超过下界，列表还剩整行可看。
+
+    宿主按"那一行到屏幕底边"给预算，下界就是它跟下方剩余取大的那个数——
+    下界本身给错，卡片要么被压成一条标题，要么又长回设计上限冲出屏幕。
+    """
+    panel = make_panel(qapp, [entry(f"svc-{index}") for index in range(14)])
+
+    floor = panel.min_card_height()
+    assert floor > panel.rows[0].height()
+    panel.fit_to_height(floor)
+    assert panel.height() <= floor
+    assert panel.scroll.height() >= panel.rows[0].height()
+    assert panel.scroll.height() < panel._design_list_cap
+
+
 def test_panel_row_splits_toggle_and_edit(qapp):
     """行尾开关只管启用/停用，点行其它位置进配置——两个命中区不能串。"""
     toggles, edits = [], []
@@ -396,7 +412,7 @@ def test_connector_entry_opens_the_panel_instead_of_settings(window, monkeypatch
     window._open_connector_settings()
     QApplication.processEvents()
 
-    panel = window._add_menu
+    panel = window._add_panel
     assert isinstance(panel, ConnectorPanel)
     assert opened == []
     assert [row.name for row in panel.connector_rows()] == ["echo"]
@@ -407,7 +423,7 @@ def test_connector_entry_opens_the_panel_instead_of_settings(window, monkeypatch
 def test_toggle_writes_the_project_config_and_updates_the_panel(window):
     window._open_connector_settings()
     QApplication.processEvents()
-    panel = window._add_menu
+    panel = window._add_panel
     row = panel.connector_rows()[0]
 
     window._toggle_connector(row)
@@ -428,7 +444,7 @@ def test_toggle_writes_the_project_config_and_updates_the_panel(window):
 def test_toggle_failure_keeps_the_switch_and_says_why(window):
     window._open_connector_settings()
     QApplication.processEvents()
-    panel = window._add_menu
+    panel = window._add_panel
     row = panel.connector_rows()[0]
     # 配置文件在面板打开后被外部改坏：写不进去，开关不能假装成功。
     (window.project / ".codepulse.yaml").write_text("mcp_servers: [oops\n", encoding="utf-8")

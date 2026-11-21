@@ -19,8 +19,8 @@ from collections import deque
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSettings, QSignalBlocker, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImageReader, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QPixmap, QRadialGradient, QShortcut
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSettings, QSignalBlocker, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImageReader, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QPixmap, QRadialGradient, QRegion, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QDialog, QFileDialog, QFrame,
     QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
@@ -50,7 +50,13 @@ from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme import desktop_ui as ui
 from codepulse.desktop.theme.desktop_typography import FONT_FAMILY, FONT_STACK, load_user_fonts, set_ui_height, text_font, ui_px
 from codepulse.desktop.theme.desktop_wallpaper import bounded_number, compose_background
-from codepulse.desktop.shell.desktop_window_shape import WINDOW_RADIUS
+from codepulse.desktop.shell.desktop_window_shape import (
+    MAIN_PANEL_MARGIN,
+    MAIN_PANEL_RADIUS,
+    WINDOW_RADIUS,
+    inset_outside_corners,
+    paint_inset_frame,
+)
 from codepulse.desktop.theme.desktop_tooltip import configure_tooltips
 from codepulse.desktop.theme.desktop_popup import PopupToggle, popup_open
 from codepulse.desktop.chat.desktop_permissions import (PERMISSION_CHOICES, PermissionSelector, desktop_permission_mode,
@@ -223,6 +229,256 @@ EMPTY_COMPOSER_CENTER_RATIO = .55
 
 # 「最近」列表是跨项目的：条目的 UserRole 仍放 session_id（老测试与别的消费方都
 # 认它），项目路径放在这个扩展 role 上，点击/重命名/删除时才知道去哪个项目找文件。
+class _AddCascadeClickGuard(QObject):
+    """「添加」父卡与技能/连接器子卡是两张 Qt::Popup：子卡抓着鼠标 grab 时，
+    落在父卡里的按压会被 Qt 当成"点外部"把**整条弹层链**收掉——2026-11-20
+    用户录屏里"子卡开着，点一下就全没了"就是它。
+
+    这道应用级过滤器把那一下截住：按压落在父卡窗口里时直接吞掉原生事件
+    （Qt 的 popup 关闭逻辑根本不跑），等松开时把点击转交给父卡那一行自己——
+    行为与参考模板一致：**点弹窗内部永不收起**；点动作行走动作，点子卡行
+    重新拉起子卡，点空白留着菜单。
+
+    只认"父卡+子卡都在、且活跃弹层是子卡"的状态：其他弹层组合（单弹层、
+    顶栏菜单）不经过这里，行为照旧。
+    """
+
+    _PRESS_TYPES = (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick)
+
+    def __init__(self, window):
+        super().__init__(window)
+        self._window = window
+        self._pressed_row = None
+
+    @staticmethod
+    def _inside(widget, ancestor):
+        while widget is not None:
+            if widget is ancestor:
+                return True
+            widget = widget.parentWidget()
+        return False
+
+    def eventFilter(self, watched, event):
+        etype = event.type()
+        if etype not in (self._PRESS_TYPES[0], self._PRESS_TYPES[1],
+                         QEvent.Type.MouseButtonRelease):
+            return False
+        if event.button() != Qt.MouseButton.LeftButton:
+            return False
+        window = self._window
+        menu, panel = window._add_menu, window._add_panel
+        if menu is None or panel is None:
+            self._pressed_row = None
+            return False
+        if QApplication.activePopupWidget() is not panel:
+            return False
+        target = QApplication.widgetAt(event.globalPosition().toPoint())
+        if not self._inside(target, menu):
+            # 松开前拖出了父卡：这次点击作废，交回 Qt（父卡仍在，子卡仍在）。
+            if etype == QEvent.Type.MouseButtonRelease:
+                self._pressed_row = None
+            return False
+        if etype == QEvent.Type.MouseButtonRelease:
+            row, self._pressed_row = self._pressed_row, None
+            if row is not None and row.isVisible():
+                row.click()
+            return True
+        # 按压落在父卡里：吞掉，不让 Qt 走"点外部全收"。
+        self._pressed_row = target if isinstance(target, GlassAddRow) else None
+        return True
+
+
+class MainPanelShell(QWidget):
+    """Outer shell framing the rounded main canvas card."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._sidebar = None
+        if parent is not None:
+            parent.installEventFilter(self)
+
+    def bind_sidebar(self, sidebar):
+        self._sidebar = sidebar
+        if sidebar is not None:
+            sidebar.installEventFilter(self)
+        self.sync_margins()
+
+    def sync_margins(self):
+        layout = self.layout()
+        window = self.window()
+        if layout is None or window is None:
+            return
+        if window.isMaximized() or window.isFullScreen():
+            margins = (0, 0, 0, 0)
+        else:
+            sidebar = self._sidebar or getattr(window, "navigation_sidebar", None)
+            sidebar_visible = sidebar is not None and not sidebar.isHidden()
+            left = 0 if sidebar_visible else MAIN_PANEL_MARGIN
+            margins = (left, 0, MAIN_PANEL_MARGIN, MAIN_PANEL_MARGIN)
+        if layout.getContentsMargins() != margins:
+            layout.setContentsMargins(*margins)
+            self.update()
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if watched is self._sidebar and kind in (QEvent.Type.Show, QEvent.Type.Hide):
+            self.sync_margins()
+        elif watched is self.parentWidget() and kind in (QEvent.Type.WindowStateChange, QEvent.Type.Show):
+            self.sync_margins()
+        return super().eventFilter(watched, event)
+
+    def paintEvent(self, event):
+        from codepulse.glass.surface import _EFFECTS_LIGHT_HEADER_VEIL, window_corner_radius, window_surface_path
+        window = self.window()
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(self)))
+            surface = window_surface_path(self)
+            has_wallpaper = False
+            try:
+                has_wallpaper = not window._background_pixmap.isNull()
+            except (AttributeError, RuntimeError):
+                has_wallpaper = False
+            if has_wallpaper:
+                painter.save()
+                painter.setClipPath(surface)
+                origin = self.mapTo(window, QPoint(0, 0))
+                painter.translate(-origin.x(), -origin.y())
+                window._paint_background_image(
+                    painter, soft=not getattr(window, "_wallpaper_effects_active", False))
+                painter.restore()
+                if getattr(window, "_wallpaper_effects_active", False):
+                    if not theme.is_dark():
+                        topbar = getattr(window, "topbar", None)
+                        header_h = topbar.height() if topbar is not None else 46
+                        painter.save()
+                        painter.setClipPath(surface)
+                        painter.fillRect(QRectF(0, 0, self.width(), header_h), QColor(*_EFFECTS_LIGHT_HEADER_VEIL))
+                        painter.restore()
+                else:
+                    veil = QColor(theme.token("canvas_shell"))
+                    veil.setAlpha(246 if theme.is_dark() else 242)
+                    painter.fillPath(surface, veil)
+                return
+            painter.fillPath(surface, theme.token_color("canvas_shell"))
+
+
+class MainPanelFrame(QWidget):
+    """Overlay clipping the 4 corners and stroking the 1px rounded border of `main_card`."""
+
+    def __init__(self, panel):
+        super().__init__(panel)
+        self.setObjectName("mainPanelFrame")
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        panel.installEventFilter(self)
+        window = panel.window()
+        if window is not None and window is not panel:
+            window.installEventFilter(self)
+        self.sync()
+
+    def sync(self):
+        panel = self.parentWidget()
+        if panel is None:
+            return
+        window = self.window()
+        self.setGeometry(panel.rect())
+        w, h = self.width(), self.height()
+        if w > 0 and h > 0:
+            corner = min(w, h, math.ceil(MAIN_PANEL_RADIUS) + 2)
+            edge = 2
+            region = QRegion(0, 0, w, edge)
+            region = region.united(QRegion(0, max(0, h - edge), w, edge))
+            region = region.united(QRegion(0, 0, edge, h))
+            region = region.united(QRegion(max(0, w - edge), 0, edge, h))
+            for x in (0, max(0, w - corner)):
+                for y in (0, max(0, h - corner)):
+                    region = region.united(QRegion(x, y, corner, corner))
+            self.setMask(region)
+        maximized = window is not None and (window.isMaximized() or window.isFullScreen())
+        self.setVisible(not maximized)
+        if not self.isHidden():
+            self.raise_()
+            self.update()
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if watched is self.parentWidget():
+            if kind in (QEvent.Type.Resize, QEvent.Type.Show,
+                        QEvent.Type.DevicePixelRatioChange, QEvent.Type.PaletteChange):
+                self.sync()
+            elif kind == QEvent.Type.ChildAdded:
+                QTimer.singleShot(0, self, self.sync)
+        elif watched is self.window() and kind == QEvent.Type.WindowStateChange:
+            self.sync()
+        return False
+
+    def paintEvent(self, event):
+        panel = self.parentWidget()
+        window = self.window()
+        if panel is None or window is None:
+            return
+        margin = math.ceil(MAIN_PANEL_RADIUS) + 2
+        inner = self.rect().adjusted(margin, margin, -margin, -margin)
+        if inner.isValid() and inner.contains(event.rect()):
+            return
+        scale = self.devicePixelRatioF() or 1.0
+        radius = min(float(MAIN_PANEL_RADIUS), self.width() / 2, self.height() / 2)
+        if radius <= 0:
+            return
+        maximized = window.isMaximized() or window.isFullScreen()
+        if maximized:
+            return
+        border = theme.token_color("canvas_border")
+        sidebar = getattr(window, "navigation_sidebar", None)
+        sidebar_visible = sidebar is not None and not sidebar.isHidden()
+        has_wallpaper = False
+        try:
+            has_wallpaper = not window._background_pixmap.isNull()
+        except (AttributeError, RuntimeError):
+            has_wallpaper = False
+        with QPainter(self) as painter:
+            if has_wallpaper:
+                corners = inset_outside_corners(self.rect(), radius, ratio=scale)
+                painter.save()
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                painter.setClipPath(corners)
+                origin = self.mapTo(window, QPoint(0, 0))
+                painter.translate(-origin.x(), -origin.y())
+                window._paint_background_image(
+                    painter, soft=not getattr(window, "_wallpaper_effects_active", False))
+                painter.translate(origin.x(), origin.y())
+                if getattr(window, "_wallpaper_effects_active", False):
+                    if not theme.is_dark():
+                        from codepulse.glass.surface import _EFFECTS_LIGHT_HEADER_VEIL
+                        topbar = getattr(window, "topbar", None)
+                        header_h = topbar.height() if topbar is not None else 46
+                        painter.fillRect(QRectF(0, 0, self.width(), header_h), QColor(*_EFFECTS_LIGHT_HEADER_VEIL))
+                else:
+                    veil = QColor(theme.token("canvas_shell"))
+                    veil.setAlpha(246 if theme.is_dark() else 242)
+                    painter.fillPath(corners, veil)
+                painter.restore()
+                paint_inset_frame(painter, self.rect(), radius, border, outer_fill=None, ratio=scale)
+            else:
+                top_left_fill = theme.token_color("sidebar" if sidebar_visible else "canvas_shell")
+                other_fill = theme.token_color("canvas_shell")
+                corners = inset_outside_corners(self.rect(), radius, ratio=scale)
+                painter.save()
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                painter.setPen(Qt.PenStyle.NoPen)
+                if top_left_fill == other_fill:
+                    painter.fillPath(corners, other_fill)
+                else:
+                    mid_x = self.width() / 2.0
+                    mid_y = self.height() / 2.0
+                    painter.fillPath(corners, other_fill)
+                    painter.setClipRect(QRectF(0, 0, mid_x, mid_y))
+                    painter.fillPath(corners, top_left_fill)
+                painter.restore()
+                paint_inset_frame(painter, self.rect(), radius, border, outer_fill=None, ratio=scale)
+
+
 class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     """玻璃桌面客户端。
 
@@ -385,6 +641,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._turn_stage = ""
         # 本轮已经切过段的补充（steering_id）：事件重放时不再切第二次。
         self._steering_segments: set[str] = set()
+        # 提交那一刻就切好的那一段（steering_id → 消息行）：事件到达时直接认领，
+        # 不再另起一行——插话当下还在跑的工具行就挂在这一条上。
+        self._steering_rows: dict = {}
+        # 已经在提交那一刻切过段的补充：它的段可能后来又被下一句接走甚至收掉，
+        # 事件到达时不能凭 `_steering_rows` 里有没有来判断要不要再切一刀。
+        self._steering_cut: set[str] = set()
         self._turn_outcome = ''
         self._last_error = ""
         self._stopped = False
@@ -441,7 +703,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._startup_home_conversation = self.conversation
             if (self._settings.value("chat/project_unselected", False, type=bool)
                     or self.project_registry.is_removed(self.project)):
-                self.clear_project_selection(silent=True)
+                # 启动回位不是用户手势：回默认工作区不得撑开空间树（见
+                # clear_project_selection 的 docstring）。
+                self.clear_project_selection(silent=True, reveal_in_sidebar=False)
             self._startup_home_conversation = self.conversation
             self._set_chat_mode(False)
             self._project_restore_done = False
@@ -452,7 +716,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._restore_project_view()
             if (self._settings.value("chat/project_unselected", False, type=bool)
                     or self.project_registry.is_removed(self.project)):
-                self.clear_project_selection()
+                self.clear_project_selection(reveal_in_sidebar=False)
 
         from codepulse.desktop.shell.desktop_config_watch import ModelConfigWatch
         self._model_config_watch = ModelConfigWatch(self)
@@ -531,11 +795,18 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.sessions_box.itemClicked.connect(self._queue_selected_session)
         self.sessions_box.itemActivated.connect(self._queue_selected_session)
         self.sessions_box.menuRequested.connect(self._show_session_menu)
-        self.main_panel = LiquidPanel()
+        self.main_panel = LiquidPanel(radius=MAIN_PANEL_RADIUS)
         self.main_panel.setObjectName("mainGlass")
-        content = QWidget()
-        right.addWidget(content, 1)
-        content_columns = QHBoxLayout(content)
+        self.main_panel_shell = MainPanelShell(self)
+        self.main_panel_shell.setObjectName("mainPanelShell")
+        right.addWidget(self.main_panel_shell, 1)
+        shell_layout = QVBoxLayout(self.main_panel_shell)
+        shell_layout.setContentsMargins(0, 0, MAIN_PANEL_MARGIN, MAIN_PANEL_MARGIN)
+        shell_layout.setSpacing(0)
+        self.main_card = QWidget(self.main_panel_shell)
+        self.main_card.setObjectName("mainCard")
+        shell_layout.addWidget(self.main_card, 1)
+        content_columns = QHBoxLayout(self.main_card)
         content_columns.setContentsMargins(0, 0, 0, 0)
         content_columns.setSpacing(0)
         self.workspace_column = QWidget()
@@ -555,6 +826,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         panel_layout.setSpacing(0)
         self.main_stack = QStackedWidget()
         panel_layout.addWidget(self.main_stack, 1)
+        self.main_panel_frame = MainPanelFrame(self.main_card)
+        self.main_panel_shell.bind_sidebar(self.navigation_sidebar)
         self.chat_panel = QWidget()
         self.main_stack.addWidget(self.chat_panel)
         main = QVBoxLayout(self.chat_panel)
@@ -695,10 +968,20 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         toolbar.setSpacing(5)
         self.toolbar = toolbar
         self.add_button = button("+", self._show_add_menu, "addAttachment", 34)
+        # 「添加」菜单与它右侧那张子卡（技能 / 连接器）是两张浮层：父菜单留在
+        # 原地，子卡贴着父卡右缘展开（参考稿 2026-11-20）。两者一起收、一起换。
         self._add_menu = None
+        self._add_panel = None
+        self._add_panel_anchor = None
+        # 防递归：`_place_add_panel` 里先 fit（会改列表高度），fit 触发
+        # `on_resize` 又回到 `_place_add_panel`。
+        self._placing_panel = False
         # 再点一次「＋」收起菜单，而不是"关掉又立刻打开"。
         self.add_button.popup_toggle = PopupToggle.attach(
             self.add_button, lambda: popup_open(self._add_menu), self._dismiss_add_menu)
+        # 子卡 grab 期间点父卡不能整条收掉（2026-11-20 录屏复现）：装应用级闸。
+        self._cascade_guard = _AddCascadeClickGuard(self)
+        QApplication.instance().installEventFilter(self._cascade_guard)
         self.add_button.setFixedHeight(34)
         self.add_button.setToolTip("添加：文件、引用、目标、计划、技能与连接器")
         self.add_button.setAccessibleName("添加")
@@ -801,6 +1084,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if event.type() == QEvent.Type.DevicePixelRatioChange:
             self._sync_window_shape()
             self.update()
+        elif event.type() in {QEvent.Type.Move, QEvent.Type.Resize} \
+                and (self._add_menu is not None or self._add_panel is not None):
+            # 浮层是独立顶层窗口，不会跟着宿主走：挪窗口/拉大小之后要重挂。
+            self._reposition_open_popups()
         return handled
 
     def eventFilter(self, watched, event):
@@ -1481,7 +1768,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     # 自己画壁纸的子控件：窗口重绘不会顺带把它们重绘（`apply_saved_background`
     # 里那串显式 `panel.update()` 就是为此存在的），叠化的每一帧都要一起刷，
     # 否则侧栏/正文会停在"旧图"或"新图"，只有窗口本体在淡。
-    BACKGROUND_SURFACES = ("navigation_sidebar", "main_panel", "stage", "topbar", "window_bar", "file_workspace")
+    BACKGROUND_SURFACES = ("navigation_sidebar", "main_panel_shell", "main_panel", "main_panel_frame", "stage", "topbar", "window_bar", "file_workspace")
 
     def _refresh_background_surfaces(self):
         for name in self.BACKGROUND_SURFACES:
@@ -1840,7 +2127,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._add_menu.close()
 
     def _add_menu_closed(self):
+        # 父菜单收起 = 整张级联收起：子卡是它的下一层，不能留在屏幕上孤零零一张。
         self._add_menu = None
+        self._close_add_panel()
+        self._sync_add_button_open(False)
 
     def _show_add_menu(self):
         if self._add_menu is not None:
@@ -1851,19 +2141,281 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _open_add_popup(self, actions, heading="添加"):
         """把一张「添加」卡贴着输入卡左缘弹出来。"""
         menu = GlassAddPopup(self.add_button, actions, self.composer.width(),
-                             heading, on_close=self._add_menu_closed)
+                             heading, on_close=self._add_menu_closed,
+                             on_submenu_close=self._close_add_panel)
         self._add_menu = menu
         menu.move(self._add_menu_origin(menu))
         menu.show()
+        self._sync_add_button_open(True)
+
+    def _sync_add_button_open(self, open_):
+        """「＋」触发器的打开态（2026-11-20 对齐原型）。
+
+        菜单开着时按钮常亮一层底色、加号转「×」——这一下它是"收起"的入口，
+        得和静止态区分开。收起只从 `_add_menu_closed` 这一个出口走：点动作、
+        Esc、点外部、再点一次「＋」（`PopupToggle`）最后都汇到这里，四种收起
+        路径按钮都会还原，不需要各自补一份还原逻辑。
+        """
+        state = bool(open_)
+        if self.add_button.property("menuOpen") == state:
+            return
+        self.add_button.setProperty("menuOpen", state)
+        self.add_button.update()
+
+    # ── 右侧子面板（技能 / 连接器）────────────────────────────────
+    #
+    # 参考稿（2026-11-20）是一套两级菜单：父卡列出入口、行尾一个「›」，子卡贴在
+    # 父卡右侧、顶端对齐**它所属的那一行**。以前子卡是按"输入框上方往上长"摆的
+    # （`_add_menu_origin`），一屏放不下就被夹到屏幕最顶上，跟它从哪一行点出来
+    # 毫无关系——用户看到一张悬在窗口外的卡，不知道自己在哪一层。
+
+    def _close_add_panel(self):
+        """收起右侧子卡（不牵连父菜单）。"""
+        panel = self._add_panel
+        self._add_panel = None
+        self._add_panel_anchor = None
+        if panel is None:
+            return
+        try:
+            panel.close()
+        except RuntimeError:
+            pass          # 已随 WA_DeleteOnClose 销毁
+
+    def _add_panel_closed(self):
+        """子卡自己收起了（Esc / 点空白 / 点了卡里的动作）：菜单一起收。"""
+        panel = self._add_panel
+        if panel is None:
+            return        # 已经在 `_close_add_panel` 里摘掉了：这是程序内换卡/父菜单收起
+        self._add_panel = None
+        self._add_panel_anchor = None
+        menu = self._add_menu
+        if menu is not None:
+            clear = getattr(menu, "clear_open_row", None)
+            if callable(clear):
+                clear()
+            self._dismiss_add_menu()
+
+    def _open_add_panel(self, build, anchor):
+        """在父菜单右侧挂一张子卡：先按「行下方剩多少」定尺寸，再摆到那一行旁边。"""
+        self._close_add_panel()
+        panel = build()
+        self._add_panel = panel
+        self._add_panel_anchor = anchor
+        self._fit_add_panel(panel)
+        panel.move(self._submenu_origin(panel, anchor))
+        panel.show()
+        # `show()` 里还会跑一次 polish（字号/主题重贴、滚动区第一次算 viewport、
+        # 行按真实宽度重量），卡片有可能比 show 之前高一截。那时的位置就是照旧
+        # 高度算的：底边冲出屏幕，最后一行（「管理技能」）落到看不见的地方
+        # ——2026-11-20 用户截图。所以显示之后再按**最终**高度收一次尾。正常
+        # 字号档下这一步算出来和 show 前一致（18pt 实测 821,425 578 不变），
+        # 是保险不是主路径。
+        QTimer.singleShot(0, self, lambda: self._settle_add_panel(panel))
+
+    def _panel_bounds(self) -> QRect:
+        """子卡可用的矩形：**主窗口客户区 ∩ 屏幕可用区**。
+
+        以前只用 `screen().availableGeometry()`：窗口一非最大化，子卡就能长到
+        窗口外、漂在桌面上——看起来像另一个应用的窗口，而且和它所属的那一行
+        失去了视觉联系。窗口本身就是"这块界面的边界"，浮层越出去用户就找不到
+        归属。窗口被拖到屏幕外或极小（窗口内根本放不下一张卡）时退回屏幕：
+        宁可越窗，也不要压成一条。
+        """
+        screen = self.screen()
+        area = screen.availableGeometry() if screen is not None else QRect()
+        frame = self.geometry()
+        if area.isNull() or not frame.isValid():
+            return area if not area.isNull() else frame
+        overlap = area.intersected(frame)
+        if overlap.width() < 320 or overlap.height() < 260:
+            return area
+        return overlap
+
+    def _fit_add_panel(self, panel):
+        """按「以父卡中心为轴、上下各还剩多少」给子卡定尺寸。
+
+        子卡与父卡垂直居中（参考图 2026-11-20），比父卡高时向**上下两侧**同时
+        延伸，所以拿掉的不是"父卡顶到窗口底"，而是"中心到最近那条边界"的两倍。
+        列表放不下就自己滚，卡片不会为了塞内容而漂出边界，也不会把两张卡挤散。
+
+        边界太矮（连一张"最小可用卡"都放不下）时退到下界 `min_card_height()`
+        （固定开销 + 两行），由 `_submenu_origin` 的纵向夹边抬进去——这时宁可
+        压短，也不要长到屏幕外。
+        """
+        bounds = self._panel_bounds()
+        if bounds.isNull():
+            return
+
+        floor = getattr(panel, "min_card_height", None)
+        floor = floor() if callable(floor) else ui_px(240)
+        budget = bounds.height() - 8
+        centre = self._submenu_centre()
+        if centre is not None:
+            span = 2 * min(centre - bounds.top() - 4, bounds.bottom() - 4 - centre)
+            budget = min(budget, max(span, floor))
+        panel.fit_to_height(budget)
+
+    def _submenu_centre(self):
+        """子卡纵向的中心（屏幕坐标）：父卡**卡面**中心；没有父卡时用那一行。
+
+        `_fit_add_panel` 与 `_submenu_origin` 必须用同一个中心，否则"按剩下的
+        空间压高度"和"往哪儿放"会各算各的，卡片不是被裁一截就是贴不满意。
+        """
+        from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
+
+        menu = self._add_menu
+        try:
+            if menu is not None:
+                origin = menu.mapToGlobal(QPoint(0, 0))
+                return origin.y() + POPUP_MARGIN + (menu.height() - 2 * POPUP_MARGIN) / 2
+        except RuntimeError:      # 菜单刚被销毁
+            pass
+        anchor = self._add_panel_anchor
+        try:
+            row_top = self._anchor_origin(anchor)
+        except (RuntimeError, AttributeError):
+            return None
+        if row_top is None:
+            return None
+        try:
+            height = anchor.height() if anchor is not None else 0
+        except RuntimeError:
+            height = 0
+        return row_top.y() + height / 2
+
+    def _settle_add_panel(self, panel):
+        """显示后的那一拍：按最终高度重定尺寸并重摆位置。"""
+        if panel is not self._add_panel:
+            return                       # 已经换了卡 / 收起了
+        try:
+            self._fit_add_panel(panel)
+            self._place_add_panel(panel)
+        except RuntimeError:             # 卡已随 WA_DeleteOnClose 销毁
+            pass
+
+    def _place_add_panel(self, panel=None):
+        """子卡尺寸变了（搜索筛掉一批 / 换字号档 / 主窗挪动缩放）后重定尺寸并落位。
+
+        必须**先 fit 再 move**：清空搜索时列表会变长，只 move 不 fit，底边就冲
+        出边界，接着 `_submenu_origin` 只能把整张卡往上抬——卡顶飘到那一行上面
+        去。fit 之后卡高已经在边界内，落位才是纯粹的"贴着那一行"。
+        """
+        panel = panel if panel is not None else self._add_panel
+        anchor = self._add_panel_anchor
+        if panel is None or anchor is None or self._placing_panel:
+            return
+        self._placing_panel = True
+        try:
+            self._fit_add_panel(panel)
+            panel.move(self._submenu_origin(panel, anchor))
+        finally:
+            self._placing_panel = False
+
+    def _reposition_open_popups(self):
+        """主窗移动/缩放后把两张浮层重新挂回去。
+
+        浮层是独立顶层窗口，Qt 不会让它们跟着宿主走：把窗口拖到另一块屏幕、或
+        拉窗口大小时，菜单与子卡会留在原地——视觉上像两张被别人丢下的窗口。
+        这里按当前几何重摆；子卡还会顺带按新边界重新压高度。
+        """
+        menu = self._add_menu
+        if menu is not None:
+            try:
+                menu.move(self._add_menu_origin(menu))
+            except RuntimeError:
+                self._add_menu = None
+        if self._add_panel is not None:
+            try:
+                self._place_add_panel(self._add_panel)
+            except RuntimeError:
+                self._add_panel = None
+
+    def _anchor_origin(self, anchor):
+        """`anchor`（父卡里的那一行）在屏幕上的左上角；拿不到就退回「＋」按钮。
+
+        父卡随 `WA_DeleteOnClose` 销毁后 `mapToGlobal` 会抛 `RuntimeError`，
+        子卡这时还没收完，仍需要有个位置可算。
+        """
+        try:
+            if anchor is not None:
+                return anchor.mapToGlobal(QPoint(0, 0))
+        except RuntimeError:
+            pass
+        return self.add_button.mapToGlobal(QPoint(0, 0))
+
+    def _submenu_origin(self, panel, anchor):
+        """子卡贴父卡右缘展开，**与父卡垂直居中**；右侧放不下就翻到左边。
+
+        形态照参考图（WorkBuddy「添加 › 技能」，2026-11-20 用户第三次比对后定稿）：
+        两张卡并排，子卡比父卡高时向**上下两侧**同时延伸——顶端高于父卡、底端低于
+        父卡，纵向中心对齐。早先那版跟"那一行"齐平，卡片只能从父卡下半截开始往下
+        长，看着像挂在菜单下面的一张独立的卡，而不是同一层的展开。
+
+        横向：两张**卡面**之间留 `ADD_SUBMENU_GAP`（两边各减一个 `POPUP_MARGIN`
+        的透明阴影边，屏幕上那道缝才是这个数）。
+        纵向：中心对齐；`_fit_add_panel` 已按"父卡顶端到边界底边"压过高度，所以
+        只有窗口太矮时才需要夹边。
+        """
+        from codepulse.glass.controls import ADD_SUBMENU_GAP
+        from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
+
+        gap = ui_px(ADD_SUBMENU_GAP)
+        menu = self._add_menu
+        try:
+            origin = menu.mapToGlobal(QPoint(0, 0)) if menu is not None else None
+        except RuntimeError:      # 菜单刚被销毁
+            origin = None
+        if origin is None:
+            # 没有父卡（测试直接调用 / 菜单已销毁）：退回「那一行」甚至「＋」按钮。
+            row_top = self._anchor_origin(anchor)
+            left = row_top.x()
+            try:
+                right = anchor.mapToGlobal(QPoint(anchor.width(), 0)).x()
+            except (RuntimeError, AttributeError):
+                right = self.add_button.mapToGlobal(
+                    QPoint(self.add_button.width(), 0)).x()
+        else:
+            left = origin.x() + POPUP_MARGIN
+            right = origin.x() + menu.width() - POPUP_MARGIN
+
+        centre = self._submenu_centre()
+        if centre is None:
+            centre = self._anchor_origin(anchor).y() + panel.height() / 2
+
+        x = right + gap - POPUP_MARGIN
+        # 卡面对卡面居中：面板控件顶含 POPUP_MARGIN 阴影边，y + h/2 恰是卡面中心，
+        # 不需要再补一次边距（多减一次整体上浮 8px，两张卡的视觉中心错开）。
+        y = round(centre - panel.height() / 2)
+        bounds = self._panel_bounds()
+        if not bounds.isNull():
+            if x + panel.width() > bounds.right() + 1 - 4:
+                # 右边放不下（窗口贴边 / 窗口太窄）：翻到父卡左侧，而不是把它
+                # 推出窗口。
+                x = max(bounds.left() + 4, left - gap - panel.width() + POPUP_MARGIN)
+            y = max(bounds.top() + 4, min(y, bounds.bottom() + 1 - panel.height() - 4))
+        return QPoint(x, y)
 
     def _add_menu_origin(self, menu):
         """贴输入卡左缘向上展开；窗口贴边或分屏时夹回可用区域。
 
         旧版直接 `move(mapToGlobal(...))`：窗口贴屏幕右缘时整张卡会落到屏幕外，
         用户点「＋」看不到任何东西。
+
+        纵向：窗口**底边停在输入卡顶边**（composer.top），一个像素也不往卡里压。
+
+        弹窗自带 POPUP_MARGIN 的透明阴影边（暗卡比窗口小一圈），所以暗卡下沿
+        落在 composer.top-8：仍在「默认工作区」芯片行内（`_layout_stage` 把芯片
+        钉在 `y - picker.height() - 4`，高 30，文字居中在 -26..-10），芯片整行
+        被盖住，只有胶囊那 4px 圆弧底边露在影子底下——静止态它本来就没有底色。
+
+        历史两版都是错的：更早的版本窗口底边还在卡片外一圈，暗卡下沿只到
+        composer.top-16，芯片下半截连字一起露出来；上一版矫枉过正，把窗口压到
+        composer.top+POPUP_MARGIN，暗卡贴住输入卡顶边——代价是那圈**投影**
+        （贴卡处累计约 37/255 黑）整段落在输入卡顶部 8px 上，读起来就是"弹窗
+        挡住了输入框"。停在 composer.top 两头都占：芯片照盖，输入卡零接触。
         """
         anchor = self.composer.mapToGlobal(QPoint(0, 0))
-        x, y = anchor.x(), anchor.y() - menu.height() - 8
+        x, y = anchor.x(), anchor.y() - menu.height()
         screen = self.screen()
         if screen is not None:
             bounds = screen.availableGeometry()
@@ -1902,22 +2454,22 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             None,
             {"icon": "skill", "title": "技能",
              "detail": f"{skills} 个可用" if skills else "暂无可用技能",
-             "callback": self._show_skill_menu, "enabled": bool(skills) and not busy},
+             "submenu": self._show_skill_menu, "enabled": bool(skills) and not busy},
             {"icon": "connector", "title": "连接器",
              "detail": (f"{connectors} 个工具服务" if connectors
                         else "暂无连接器，点击添加"),
-             "callback": self._open_connector_settings},
+             "submenu": self._open_connector_settings},
         ]
 
-    def _open_connector_settings(self):
+    def _open_connector_settings(self, anchor=None):
         """连接器：就地打开管理卡，不再跳「设置 · 工具」。
 
         以前这里 `open_settings("tools")`：用户点的是一个开关，被打断到另一页
-        去填表单，回来还得自己找回对话。现在与技能同形态——输入框旁一张浮层，
-        搜索、启用/停用、改配置、删除都在卡里完成。写盘仍走同一套 config 接口
-        （`desktop_connectors` 只做视图折算与表单，不发明存储）。
+        去填表单，回来还得自己找回对话。现在与技能同形态——「添加」菜单右侧一张
+        浮层，搜索、启用/停用、改配置、删除都在卡里完成。写盘仍走同一套 config
+        接口（`desktop_connectors` 只做视图折算与表单，不发明存储）。
         """
-        self._show_connector_panel()
+        self._show_connector_panel(anchor)
 
     def _connector_rows(self):
         """当前项目的连接器视图模型（含停用项）。
@@ -1935,25 +2487,23 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             logging.getLogger(__name__).warning("无法读取 MCP 连接器配置", exc_info=True)
             return []
 
-    def _show_connector_panel(self):
+    def _show_connector_panel(self, anchor=None):
         from codepulse.glass.controls import ConnectorPanel
         from codepulse.desktop.chat.desktop_connectors import connector_entries
 
         entries = connector_entries(self._connector_rows(),
                                     on_toggle=self._toggle_connector,
                                     on_edit=self._edit_connector)
-        # 列表高度按屏幕留位置：卡片从输入框往上长，小屏上不能顶到屏幕顶。
-        screen = self.screen()
-        available = screen.availableGeometry().height() if screen is not None else 900
-        panel = ConnectorPanel(
-            self.add_button, entries, self.composer.width(), heading="连接器",
-            add=self._add_connector, on_close=self._add_menu_closed,
-            max_list_height=max(60, available - 260),
-            empty_hint="外部 MCP 工具服务能给 Agent 补上网页抓取、数据库、"
-                       "内部系统这类能力。点下面的「添加连接器」填启动命令或地址。")
-        self._add_menu = panel
-        panel.move(self._add_menu_origin(panel))
-        panel.show()
+
+        def build():
+            return ConnectorPanel(
+                self, entries, None, heading="连接器",
+                add=self._add_connector, on_close=self._add_panel_closed,
+                on_resize=self._place_add_panel,
+                empty_hint="外部 MCP 工具服务能给 Agent 补上网页抓取、数据库、"
+                           "内部系统这类能力。点下面的「添加连接器」填启动命令或地址。")
+
+        self._open_add_panel(build, anchor or self.add_button)
 
     def _toggle_connector(self, row):
         """行尾开关：写盘成功才翻转，失败留原状并说明原因。"""
@@ -1968,7 +2518,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._set_status(f"{'启用' if wanted else '停用'} {row.name} 失败："
                              "配置文件可能已被外部改动", timeout_ms=8000)
             return
-        panel = self._add_menu
+        panel = self._add_panel
         if panel is not None and hasattr(panel, "set_enabled"):
             panel.set_enabled(row.name, wanted,
                               status="已启用 · 下一条消息生效" if wanted else "已停用 · 不参与连接")
@@ -2047,15 +2597,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                            name, server_fingerprint(config))
 
     def _dismiss_connector_panel(self):
-        """打开配置窗前先收起浮层：Qt 弹层抢不到焦点会自己 hide，留着会双通知。"""
-        panel = self._add_menu
-        self._add_menu = None
-        if panel is None:
-            return
-        try:
-            panel.close()
-        except RuntimeError:
-            pass  # 浮层已随 WA_DeleteOnClose 销毁
+        """打开配置窗前先把整张级联收起：Qt 弹层抢不到焦点会自己 hide，留着会双通知。"""
+        self._dismiss_add_menu()
 
     def _connector_count(self):
         """本项目 MCP 服务的数量（用户级 + 项目级合并，项目级覆盖同名）。
@@ -2082,8 +2625,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         except Exception:
             return 0
 
-    def _show_skill_menu(self):
-        """技能列表全部展开，描述不截断；多了就滚动，不在中途减掉一批。"""
+    def _show_skill_menu(self, anchor=None):
+        """技能列表全部展开，描述不截断；多了就滚动，不在中途减掉一批。
+
+        `anchor` 是「技能」那一行：子卡贴着它右侧展开、顶端与它齐平（参考稿
+        2026-11-20）。没有锚点（直接调用，例如测试或快捷键）就退回「＋」按钮。
+        """
         skills = self._skill_catalog()
         if not skills:
             return
@@ -2093,22 +2640,19 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                     "active": skill.meta.name in active,
                     "callback": lambda on, target=skill: self._set_skill_state(target, on)}
                    for skill in skills]
-        self._open_skill_panel(entries, f"技能 · {len(entries)} 个")
+        self._open_skill_panel(entries, f"技能 · {len(entries)} 个", anchor)
 
-    def _open_skill_panel(self, entries, heading):
+    def _open_skill_panel(self, entries, heading, anchor=None):
         from codepulse.glass.controls import SkillPanel
 
-        # 列表高度按屏幕留位置：卡片从输入框往上长，小屏上不能顶到屏幕顶。
-        screen = self.screen()
-        available = screen.availableGeometry().height() if screen is not None else 900
-        panel = SkillPanel(self.add_button, entries, self.composer.width(), heading=heading,
-                           install=self._install_skill_from_folder,
-                           manage=self._open_skills_dir,
-                           on_close=self._add_menu_closed,
-                           max_list_height=max(60, available - 220))
-        self._add_menu = panel
-        panel.move(self._add_menu_origin(panel))
-        panel.show()
+        def build():
+            return SkillPanel(self, entries, None, heading=heading,
+                              install=self._install_skill_from_folder,
+                              manage=self._open_skills_dir,
+                              on_close=self._add_panel_closed,
+                              on_resize=self._place_add_panel)
+
+        self._open_add_panel(build, anchor or self.add_button)
 
     def _install_skill_from_folder(self):
         """从本地目录安装技能：选一个含 SKILL.md 的目录，复制进项目技能目录。
@@ -3059,6 +3603,17 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 # 图片芯片的缩略图按钮（自绘图片 + 悬停叉号，底色只当透明图片的衬底）。
                 theme.style_widget(item, "border:none; border-radius:9px; background:@field;")
 
+    def _theme_smooth_requested(self):
+        """整树重贴是否应切片：切换期标记，或本轮还有自己会动的画面。
+
+        `toggle_theme` 在重贴期间置起 `_theme_smooth_restyle`；系统配色、设置页
+        落账这些不经过按钮的路径没有标记，靠 `turn_animating` 兜底——对话进行中
+        的流光圆环、顶部忙线同样不能被一次同步重贴堵住。
+        """
+        from codepulse.desktop.theme.desktop_theme_transition import turn_animating
+
+        return bool(getattr(self, '_theme_smooth_restyle', False)) or turn_animating(self)
+
     def apply_theme(self, name, *, smooth=None):
         """切换浅色 / 深色：改调色板 → 重算样式表 → 重塞亚克力着色 → 整窗重绘。
 
@@ -3072,14 +3627,17 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         每次「保存」都会经 `_restore_preferences` 走到这里——白跑一趟就是一次明显卡顿。
         新控件在构造时就已经按当前档位取过色，跳过不会留下没上色的控件。
 
-        `smooth` 只在屏幕上有东西自己动的时候为真（视频播放 / 网页预览，
-        由 `_theme_smooth_restyle` 标记，见 `toggle_theme`）：整树重贴被切成
-        ~8ms 的小片并还给事件循环，视频帧因此不会被整队堵在事件队列里。
+        `smooth` 只在屏幕上有东西自己动的时候为真（视频播放 / 网页预览由
+        `_theme_smooth_restyle` 标记，见 `toggle_theme`；对话进行中的流光圆环、
+        顶部忙线由 `turn_animating` 兜底，见 `turn_animating`）：整树重贴被切成
+        ~8ms 的小片并还给事件循环，视频帧和动画定时器因此不会被整队堵在事件
+        队列里。后者不依赖标记，是为了让系统配色变化、设置页落账这些不经过
+        `toggle_theme` 的路径在同一轮进行中也拿到同样的待遇。
         """
         application = QApplication.instance()
         chosen = theme.resolve(name, app=application)
         if smooth is None:
-            smooth = bool(getattr(self, '_theme_smooth_restyle', False))
+            smooth = self._theme_smooth_requested()
         if (chosen == theme.current() and self._rendered_theme == chosen
                 and getattr(self, '_rendered_animation_theme', None) == theme.animation_enabled()):
             reference = getattr(self, "reference_chrome", None)
@@ -3093,6 +3651,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         scaling = desktop_scaling.controller(application)
         if scaling is not None:
             scaling.hold()
+        # 切片阀贯穿整条重贴链：refresh_widgets、composer/图标/transcript 落账/
+        # automation/亚克力/scaling 收尾之间的接缝也不许把事件循环堵死。
+        slicer = theme.ThemeSlicer(8 if smooth else None)
         try:
             # 揭示圆从右上角（正是右侧面板那一角）张开，所以面板必须**第一个**
             # 换好：反过来时圆已经扫过面板，面板却还是旧色/旧白底，
@@ -3100,9 +3661,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             workspace = getattr(self, 'file_workspace', None)
             if workspace is not None:
                 workspace.sync_theme()
+            slicer.tick()
             theme.refresh_widgets(self, yield_ms=8 if smooth else None)
+            slicer.tick()
             self._style_composer_surface()
             self._refresh_topbar_icons()
+            slicer.tick()
             capsule = getattr(self, "background_capsule", None)
             if capsule is not None:
                 # 图标是按当前档位的颜色栅格化的 QPixmap，换主题必须重画一遍。
@@ -3110,21 +3674,27 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             reference = getattr(self, "reference_chrome", None)
             if reference:
                 reference.apply()
+            slicer.tick()
             if getattr(self, "acrylic_enabled", False):
                 # 亚克力 tint 是塞给 DWM 的一次性值，重绘不会重设它；档位换了要重新塞。
                 # 只看"上次申请成功过"这个标志，免得对着本来就没开的窗口白调一次 DWM。
                 apply_acrylic(self)
-            self.update()
+            # 揭示遮罩在场时整窗 update 是白跑：遮罩下的重绘被过滤器吃掉，窗口级
+            # 的补画由揭示环逐帧驱动（`ThemeReveal._expose_delta`）。留着这条
+            # 整窗 update，每次切片 yield 都会攒出一次全窗壁纸重刷。
+            if getattr(self, '_theme_reveal', None) is None:
+                self.update()
             # 已渲染的富文本片段带着显式前景色，主题切换必须逐段重上色。
             # `apply_theme` 可能被独立调用（系统配色、外部窗口同步、测试），不能
             # 只依赖 `_on_appearance_changed` 之后那一次 `_apply_appearance`。
             preferences = getattr(self, "_appearance_preferences", None) or self.preferences
             transcript = getattr(self, "transcript", None)
             if transcript is not None and getattr(transcript, "messages", None):
-                transcript.apply_appearance(preferences, {"theme"})
+                transcript.apply_appearance(preferences, {"theme"}, smooth=smooth, slicer=slicer)
+            slicer.tick()
             automation = getattr(self, '_automation_page', None)
             if automation is not None:
-                automation.detail.apply_appearance(preferences, {'theme'})
+                automation.detail.apply_appearance(preferences, {'theme'}, smooth=smooth)
             # 占位符必须**最后**写：上面任何 setStyleSheet（refresh_widgets、reference
             # 的重磨）都会让 Qt 把 QSS 的 color 顺带写进 PlaceholderText，先写会被冲掉。
             self._apply_input_palette()
@@ -3132,6 +3702,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             if scaling is not None:
                 # 只补样式表：字号档没变，`_font()` 那 2000+ 次 QFont 复制是白跑。
                 scaling.release(self, fonts=False)
+            slicer.tick()
         self._rendered_theme = chosen
         self._rendered_animation_theme = theme.animation_enabled()
         return chosen
@@ -3208,8 +3779,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             from codepulse.desktop.theme.desktop_scaling import apply_font_size
             apply_font_size(self, preferences.chat_font_size)
         # 容器部分（滚动条、边距）永远当场生效；逐条重排消息由 `live` 决定。
+        # smooth 与 apply_theme 同一份判断：对话进行中时逐条重贴也切片，别把
+        # 圆环/忙线堵在事件队列里。
         self.transcript.apply_appearance(
-            self._appearance_preferences, None if full else fields, live=live)
+            self._appearance_preferences, None if full else fields,
+            live=live, smooth=self._theme_smooth_requested())
         if full or 'scrollbar_width' in fields:
             self.file_workspace.sync_scrollbars(preferences.scrollbar_width)
         automation = getattr(self, '_automation_page', None)
@@ -4652,7 +5226,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             message.kind = 'pending'
             message.steering_id = getattr(result, 'steering_id', '')
             self._sync_pending_messages()
-            self._set_status('补充已提交，将在下一个安全步骤读取。')
+            self._cut_for_steering(message)
+            self._set_status('补充已提交：模型会先读懂它，正在跑的步骤会尽快让路。')
         else:
             # Preparation/finalization can race with Enter; keep the complete
             # staged draft so Finished can dispatch it instead of stranding it.
@@ -4661,6 +5236,42 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 self._set_status('消息未能提交，请编辑后重试。')
             else:
                 self._set_status('当前任务正在准备或结束，消息已保留，将在本轮结束后发送。')
+
+    def _cut_for_steering(self, message):
+        """插话一提交就把页面切开：旧段封口，还在跑的工具行落到气泡下面。
+
+        以前这一步要等 agent 在下一个安全步骤读到补充、回一条 `user_message`
+        事件才做。工具跑得久（视频生成一分多钟）的那段时间里，页面上就是「正在
+        执行工具…」挂在插入的消息上方、消息下面一片空白——看着像这条补充没人
+        管。现在工具行当场搬到气泡下面继续转，结果也落在那一条上。
+        """
+        previous = self.transcript.current
+        if previous is None or previous.role != 'assistant' or previous.activity is None:
+            return None
+        if not previous.activity.can_cut_for_steering():
+            # 模型正在出字：这时切段会把一句话劈成两半，照旧等 agent 的安全步骤。
+            return None
+        live = previous.release_live_tools()
+        previous.stream.finish()
+        previous.seal_activity()
+        # 这一段要是上一次切段留下的空壳（用户连着补了两句），收掉它：页面上
+        # 不该出现一条既没正文、也没过程的行。只收我们自己切出来的那一段——
+        # 本轮原本那一段哪怕只剩工具行，也是这一轮的落点，不能删。
+        provisional = False
+        for key, row in list(self._steering_rows.items()):
+            if row is previous:
+                self._steering_rows.pop(key, None)
+                self._steering_cut.add(key)
+                provisional = True
+        if provisional and previous.is_blank():
+            self.transcript.remove_message(previous)
+        segment = self._start_message('assistant')
+        self.transcript.start_activity(self._turn_started)
+        segment.adopt_live_tools(live)
+        if message.steering_id:
+            self._steering_rows[message.steering_id] = segment
+            self._steering_cut.add(message.steering_id)
+        return segment
 
     def _withdraw_pending_message(self, message):
         if message not in self._pending_prompt_queue:
@@ -4685,6 +5296,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             elif not message.steering_id or not self.session_runs.unsteer(message.steering_id):
                 self._set_status('这条补充已开始读取，请在输入框继续补充修改。')
                 return False
+            # 提交那一刻切出来的那一段留给本轮继续用：它接的正是还在跑的工具行，
+            # 撤回只把气泡摘掉，不要把这段工作连同过程区一起丢掉。
+            self._steering_rows.pop(message.steering_id, None)
+            self._steering_cut.discard(message.steering_id)
         self._pending_prompt_queue.remove(message)
         self._remove_pending_row(message)
         self._sync_pending_messages()
@@ -5007,6 +5622,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._cancel_requested.clear()
         self._turn_started = time.monotonic()
         self._steering_segments.clear()
+        self._steering_rows.clear()
+        self._steering_cut.clear()
         self._stage("正在连接模型")
         self._turn_outcome = ''
         self._last_error = ""
@@ -5588,6 +6205,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             if navigation is not None:
                 navigation.collapsed_projects.discard(project)
                 navigation.expanded.add(project)
+                navigation.save_expanded()
         self._settings.setValue("chat/project_unselected", self.selected_project is None)
         self.goal_text = str(self._settings.value(self._goal_key(project), ""))
         self._refresh_projects()
@@ -5629,8 +6247,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             elif origin == "current":
                 self._set_status(f"{project.name} 还没有自己的配置，沿用当前模型设置")
 
-    def clear_project_selection(self, *, silent=False):
-        """Leave project chats intact and switch to the separate general workspace."""
+    def clear_project_selection(self, *, silent=False, reveal_in_sidebar=True):
+        """Leave project chats intact and switch to the separate general workspace.
+
+        `reveal_in_sidebar=False` 给**程序性**恢复用（启动时 `project_unselected`
+        的回位、非首页启动的项目回放）：那不是用户手势，不得把「默认工作区」在
+        空间树里撑开——否则每次启动都会把它撑开并把记录写回，用户收起也白收
+        （2026-11-19 用户录屏坐实）。显式切空间（胶囊选择器等）仍默认展开。
+        """
         if self.selected_project is None:
             return
         try:
@@ -5642,7 +6266,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         except OSError as exc:
             self._set_status(f"无法取消项目选择：{exc}")
             return
-        self._set_project(self._general_project, opened=False, silent=silent)
+        self._set_project(self._general_project, opened=False, silent=silent,
+                          reveal_in_sidebar=reveal_in_sidebar)
 
     def closeEvent(self, event):
         session_events = getattr(self, "_account_session_events", None)
@@ -5683,6 +6308,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 退出前把没开始对话的「新任务」清掉——下次启动不该恢复出一条空会话。
         self._discard_blank_session()
         self._remember_project_view()
+        navigation = getattr(self, "sidebar_navigation", None)
+        if navigation is not None:
+            # 空间树展开态落盘（用户手势处已即时保存，这里兜住程序性展开）。
+            navigation.save_expanded()
         if self._remember_geometry and not self._profile_stale():
             self._settings.setValue("geometry", self.saveGeometry())
             self._settings.sync()

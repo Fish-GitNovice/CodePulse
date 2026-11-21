@@ -35,7 +35,7 @@ from PySide6.QtWidgets import QMenu
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.font_catalog import UI_FONT_STACK_CSS
-from codepulse.desktop.theme.desktop_popup import paint_popup_shadow, popup_card_border
+from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, paint_popup_shadow, popup_card_border
 from codepulse.desktop.theme.desktop_typography import BODY_SIZE, control_font
 
 # 与 `GlassSessionPopup` 的 12 对齐：参考稿（2026-11-02）里菜单卡片的圆角明显比
@@ -43,9 +43,10 @@ from codepulse.desktop.theme.desktop_typography import BODY_SIZE, control_font
 MENU_RADIUS = 12
 # 卡片内沿到菜单行的呼吸空间。
 MENU_PAD = 7
-# 窗口边缘到卡片的投影环宽度，与 `WhitePopup` 的 POPUP_MARGIN 一致：
-# 同一个界面上的浮层影子应当是同一种深浅。
-MENU_SHADOW_RING = 8
+# 窗口边缘到卡片的投影环宽度，直接取 `WhitePopup` 的 POPUP_MARGIN：
+# 同一个界面上的浮层影子应当是同一种宽窄深浅（2026-11-21 分层投影加宽后
+# 两处必须同步，这里不再各写一个数）。
+MENU_SHADOW_RING = POPUP_MARGIN
 
 # 分组线的上下留白：比行内边距大一档，菜单才读成"几段"而不是"一串"。
 MENU_RULE_MARGIN = 6

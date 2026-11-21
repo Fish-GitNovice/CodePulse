@@ -26,7 +26,7 @@ def host():
     account = AuthAccount(uid="popup-preview", nickname="fish", email="fish@example.com")
     window.current_account = lambda: account
     chip = AccountChip(account, window)
-    chip.setGeometry(12, 620, 240, ui_px(42))
+    chip.setGeometry(24, 620, 240, ui_px(42))
     window.show()
     window.activateWindow()
     QTest.qWait(80)
@@ -50,7 +50,7 @@ def test_account_menu_slides_up_without_horizontal_or_size_jumps(host, mode, fon
     window, chip = host
     theme.set_theme(mode)
     set_ui_font_size(font_size)
-    chip.setGeometry(12, 620, width, ui_px(42))
+    chip.setGeometry(24, 620, width, ui_px(42))
     open_account_menu(chip, None, window)
     popup = chip.popup
     start = QRect(popup.geometry())
@@ -85,7 +85,7 @@ def test_open_account_menu_keeps_its_size_during_sidebar_resize_and_window_move(
     popup = chip.popup
     QTest.qWait(MENU_REVEAL_MS + 30)
     initial_size = popup.size()
-    chip.setGeometry(12, 600, 360, chip.height())
+    chip.setGeometry(24, 600, 360, chip.height())
     QApplication.processEvents()
     assert surface(popup).left() == chip.mapToGlobal(QPoint()).x()
     assert popup.size() == initial_size

@@ -91,9 +91,11 @@ def test_rail_sits_beside_the_window_edge_scrollbar(window, qapp):
     assert rail_right <= handle_left
     # Anchor to the visible 5px handle, not the full (often transparent)
     # scrollbar slot, so the strip actually reads as flush with the right edge.
+    from codepulse.desktop.shell.desktop_window_shape import MAIN_PANEL_MARGIN
+
     stage_right = window.stage.mapTo(window, QPoint(window.stage.width(), 0)).x()
     assert 0 < stage_right - rail_right <= 12
-    assert abs(scrollbar_left + bar.width() - window.width()) <= 1
+    assert abs(scrollbar_left + bar.width() - (window.width() - MAIN_PANEL_MARGIN)) <= 1
 
 
 def test_hovering_a_dash_opens_the_prompt_card(window, qapp):

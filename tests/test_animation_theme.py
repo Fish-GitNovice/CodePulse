@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QLabel
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_menu import rounded_menu
-from codepulse.desktop.theme.desktop_popup import HoverCard, WhitePopup
+from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, HoverCard, WhitePopup
 from codepulse.desktop.settings.desktop_settings_style import palette as settings_palette
 from codepulse.desktop.workspace.desktop_tables import paint_tables
 from codepulse.desktop.theme.desktop_tooltip import ensure_tip_style
@@ -173,7 +173,9 @@ def test_file_cards_and_popups_share_transparent_fill_and_follow_video(window, t
     assert expected != theme.token_color('sheet')
     assert expected.lightness() > 140
     assert sample(artifact, 275, 65) == expected
-    assert sample(card, card.width() / 2, card.height() - 14) == expected
+    # 卡面下沿往上 4px：窗口底部那一圈是透明投影环（宽 = POPUP_MARGIN），
+    # 环里是影子渐变，不是卡面色。
+    assert sample(card, card.width() / 2, card.height() - POPUP_MARGIN - 4) == expected
     updates = []
     monkeypatch.setattr(card, 'update', lambda: updates.append(True))
     window._refresh_background_surfaces()

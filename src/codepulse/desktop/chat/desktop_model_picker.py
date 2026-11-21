@@ -92,10 +92,10 @@ class ModelReasoningSelector(GlassSelector):
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            hover = not self._hover_suppressed and self.underMouse()
+            hover = self.hover_is_visible()
             if hover or self.paints_keyboard_focus() or self.popup is not None:
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(theme.token_color("hover"))
+                painter.setBrush(theme.token_color("composer_hover"))
                 painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 2.0), 15, 15)
             if self.compact:
                 painter.drawPixmap((self.width() - 18) // 2, (self.height() - 18) // 2,
@@ -155,11 +155,13 @@ class ModelReasoningSelector(GlassSelector):
         """Keep every page in the same menu anchored to the combined entry."""
         origin = self.mapToGlobal(QPoint(0, 0))
         bounds = self.screen().availableGeometry()
-        x = max(bounds.left()+4, min(origin.x()+self.width()-self.popup.width(),
+        # 卡面对齐入口右缘、卡面缝隙 6px：坐标都按窗口矩形算，先把弹窗自带的
+        # POPUP_MARGIN 透明投影环补偿掉，卡面才不会随环宽漂移。
+        x = max(bounds.left()+4, min(origin.x()+self.width()-self.popup.width()+POPUP_MARGIN,
                                      bounds.right()-self.popup.width()-4))
-        y = origin.y()-self.popup.height()-6
+        y = origin.y()-self.popup.height()-6+POPUP_MARGIN
         if y < bounds.top()+4:
-            y = origin.y()+self.height()+6
+            y = origin.y()+self.height()+6-POPUP_MARGIN
         self.popup.move(x, max(bounds.top()+4, min(y, bounds.bottom()-self.popup.height()-4)))
 
 

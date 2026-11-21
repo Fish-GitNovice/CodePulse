@@ -153,8 +153,10 @@ def test_brand_belongs_to_sidebar_column_and_title_stays_in_main_pane(window, mo
     assert image.pixelColor(round(right * scale), round((y + 3) * scale)) != column
     window._toggle_sidebar()
     settle(window)
+    from codepulse.desktop.shell.desktop_window_shape import MAIN_PANEL_MARGIN
+
     assert not brand.isVisible() and header.isVisible()
-    assert header.mapTo(window, QPoint()).x() == 0
+    assert header.mapTo(window, QPoint()).x() == MAIN_PANEL_MARGIN
 
 
 def test_settings_switch_controls_effects_without_theme_write(window):

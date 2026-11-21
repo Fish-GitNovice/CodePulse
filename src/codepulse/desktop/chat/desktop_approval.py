@@ -14,7 +14,7 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_popup import PopupToggle, popup_open
+from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, PopupToggle, popup_open
 from codepulse.desktop.desktop_tools import tool_label
 from codepulse.desktop.theme.desktop_typography import set_ui_height, control_font, ui_px
 from codepulse.glass.controls import GlassSessionPopup
@@ -188,8 +188,11 @@ class ApprovalCard(QWidget):
         corner = self.scope_button.mapToGlobal(QPoint(self.scope_button.width(), 0))
         screen = QApplication.screenAt(corner) or QApplication.primaryScreen()
         bounds = screen.availableGeometry()
-        menu.move(max(bounds.left(), min(corner.x()-menu.width(), bounds.right()-menu.width())),
-                  max(bounds.top(), corner.y()-menu.height()-5))
+        # 卡面右缘对齐按钮右缘、卡面下缘离按钮顶 5px：坐标按窗口矩形算，先
+        # 补偿弹窗自带的 POPUP_MARGIN 透明投影环（2026-11-21 环加宽后不补偿
+        # 卡面会被推离触发器一圈）。
+        menu.move(max(bounds.left(), min(corner.x()-menu.width()+POPUP_MARGIN, bounds.right()-menu.width())),
+                  max(bounds.top(), corner.y()-menu.height()-5+POPUP_MARGIN))
         menu.show()
 
     def close_popup(self):

@@ -7,7 +7,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QDateTime, QEvent, QPoint, QPointF, Qt, QTimer
+from PySide6.QtCore import QDateTime, QEvent, QPoint, QPointF, QRect, Qt, QTimer
 from PySide6.QtGui import (QColor, QContextMenuEvent, QEnterEvent, QFontMetricsF,
                            QPixmap, QTextCursor)
 from PySide6.QtTest import QTest
@@ -19,6 +19,7 @@ from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.chat.desktop_chat import ChatLineEdit, TextContextPopup, show_text_context_popup
 from codepulse.desktop.desktop_glass import CAPABILITY_PULSE_MS
 from codepulse.desktop.theme.desktop_popup import REPLAY_GUARD_MS
+from codepulse.desktop.shell.desktop_aether import NavigationButton
 from codepulse.desktop.shell.desktop_navigation_animation import HeightDisclosure
 from codepulse.conversation import Conversation
 from codepulse.hook import DispatchResult, Event as HookEvent
@@ -1823,8 +1824,12 @@ def test_wallpaper_panels_touch_and_navigation_is_whiter(window):
     ratio = image.devicePixelRatio()
     y = round(window.height() * .52 * ratio)
     side_edge = window.navigation_sidebar.x() + window.navigation_sidebar.width()
+    # 右侧 8px 是新外壳的留白（`MAIN_PANEL_MARGIN`），主体卡片到那里就结束了：
+    # 取样点要收进卡内，否则量到的是外壳底色而不是隔着薄纱的内容区。
+    from codepulse.desktop.shell.desktop_window_shape import MAIN_PANEL_MARGIN
+
     colors = [image.pixelColor(round(x*ratio), y) for x in
-              (side_edge-5, side_edge+5, window.width()-5)]
+              (side_edge-5, side_edge+5, window.width()-MAIN_PANEL_MARGIN-5)]
     # The reference gray stays opaque over wallpaper, without a blue tint leaking through.
     assert colors[0] == theme.token_color('sidebar'), colors[0].name()
     assert colors[0].red() > colors[1].red() + 20, "侧栏应当比内容区更白"
@@ -3287,6 +3292,30 @@ def test_project_tree_keeps_all_histories_and_pin_reorders(window, tmp_path):
     assert window.new_button.isVisible()
 
 
+def test_the_new_task_button_sits_on_a_deeper_surface_than_the_sidebar(qapp):
+    """「新任务」在深色下必须是一块比侧栏更暗的实心块。
+
+    `sheet`(#202022) 与侧栏底 `sidebar`(#1f1f1f) 只差 1 个灰阶，整枚按钮
+    看不见面、只剩外面那圈环，读起来像一张空框（2026-11-20 用户要求"底色
+    加深"）。深色改取 `sheet_alt`；浅色 `sheet`(#ffffff) 压在 #f2f2f2 的
+    侧栏上本来就分得清，跟着换只会更淡，所以只动深色。
+    """
+    from codepulse.desktop.theme import desktop_theme as theme
+    previous = theme.DARK if theme.is_dark() else theme.LIGHT
+    button = NavigationButton("新任务", "plus", elevated=True)
+    try:
+        theme.set_theme(theme.DARK)
+        assert button.fill_token(False) == "sheet_alt"
+        assert (QColor(theme.token("sheet_alt")).lightness()
+                < QColor(theme.token("sidebar")).lightness()), "整块要压得比侧栏底更暗，否则等于没画"
+        theme.set_theme(theme.LIGHT)
+        assert button.fill_token(False) == "sheet"
+    finally:
+        theme.set_theme(previous)
+    # 悬停/聚焦仍是亮起来的那一层，不能比常态更暗。
+    assert button.fill_token(True) == "session_selected"
+
+
 def test_new_chat_button_creates_independent_project_chats_and_preserves_old_history(window, tmp_path):
     peer = tmp_path / "another-project"
     peer.mkdir()
@@ -4615,7 +4644,605 @@ def test_add_menu_reflects_plan_mode_and_goal(window):
     assert window._add_menu is None
 
 
-def test_add_menu_activates_an_installed_skill(window, monkeypatch, tmp_path):
+def test_add_menu_glyphs_cover_every_row_icon():
+    """六行各有自己的图案路径；未登记的名字必须返回 None，退回「只有加号」。
+
+    联网搜索不在这次范围里（2026-11-20 定夺）：就算未来有人给它传图标名，
+    这里也画不出壳。
+    """
+    from codepulse.glass.controls import add_glyph_path
+    for name in ("file", "goal", "plan", "feedback", "skill", "connector"):
+        path = add_glyph_path(name)
+        assert path is not None and not path.isEmpty(), name
+    assert add_glyph_path("") is None
+    assert add_glyph_path("websearch") is None
+
+
+def test_add_rows_paint_the_glyph_column(window, monkeypatch):
+    """行内图案必须真的画进行里：把路径工厂短路成 None，整张卡必须跟着变。
+
+    旧实现回退（图案列被摘掉）时两次抓图会完全一致，这条立刻红。
+    """
+    import codepulse.glass.controls as controls
+
+    window._open_add_popup(window._add_menu_actions())
+    QApplication.processEvents()
+    menu = window._add_menu
+    with_glyph = menu.grab().toImage()
+    assert not with_glyph.isNull()
+    monkeypatch.setattr(controls, "add_glyph_path", lambda name: None)
+    for row in menu.rows:
+        row.update()
+    QApplication.processEvents()
+    without_glyph = menu.grab().toImage()
+    assert without_glyph != with_glyph, "图案列没有被画进行里"
+    window._add_menu.close()
+    QApplication.processEvents()
+
+
+def test_add_rows_lead_with_a_glyph_not_a_plus(window, monkeypatch):
+    """行首是图案不是「＋」：短路图案后，前导列必须完全均匀。
+
+    2026-11-20 用户看录屏后明确撤掉段首加号。直接做颜色分类会被 ClearType 的
+    文字亚像素彩边干扰（灰字边缘会滤出蓝像素），所以用结构性判据：把
+    `add_glyph_path` 短路成 None 后，行首到标题之间不存在任何笔画——加号一旦
+    回来（无论画成 accent 蓝还是别的颜色），这里立刻红。
+    """
+    import codepulse.glass.controls as controls
+
+    window._open_add_popup(window._add_menu_actions())
+    QApplication.processEvents()
+    menu = window._add_menu
+    monkeypatch.setattr(controls, "add_glyph_path", lambda name: None)
+    for row in menu.rows:
+        row.update()
+    QApplication.processEvents()
+    image = menu.grab().toImage()
+    assert not image.isNull()
+    dpr = image.devicePixelRatio() or 1.0
+    for row in menu.rows:
+        geo = row.geometry()
+        # x 12..38（逻辑坐标）：卡面内沿到标题起点（14 是行左缘、39 是标题起点），
+        # 无字无图案；grab 带 DPR，先换算成设备像素再取。
+        strip = image.copy(round(12 * dpr), round(geo.top() * dpr),
+                           round(26 * dpr), round(geo.height() * dpr))
+        base = strip.pixelColor(0, strip.height() // 2)
+        for y in range(strip.height()):
+            for x in range(strip.width()):
+                c = strip.pixelColor(x, y)
+                assert (abs(c.red() - base.red()) <= 6
+                        and abs(c.green() - base.green()) <= 6
+                        and abs(c.blue() - base.blue()) <= 6), \
+                    f"前导列里出现了笔画（回退成了「＋」？）({x},{y}) " \
+                    f"rgb={c.red()},{c.green()},{c.blue()}"
+    window._add_menu.close()
+    QApplication.processEvents()
+
+
+def test_add_menu_opens_without_highlighting_the_first_row(window):
+    """打开态全灰：焦点在首行（键盘可达），但不许亮悬停底（2026-11-20 视频：
+    鼠标不在菜单上「文件」行却亮着）。键盘走方向键时才亮（keyboard_focus 闸）。"""
+    from codepulse.desktop.theme import desktop_theme as theme
+
+    def lit_lately(image, row):
+        geo = row.geometry()
+        # 行左缘内 2px：行块底色覆盖得到、图案/文字画不到的地方。grab 带 DPR，
+        # 坐标先换算成设备像素。
+        dpr = image.devicePixelRatio() or 1.0
+        pixel = image.pixelColor(int((geo.x() + 2) * dpr), int(geo.center().y() * dpr))
+        sheet = theme.token_color("sheet")
+        return any(abs(a - b) > 6 for a, b in
+                   zip((pixel.red(), pixel.green(), pixel.blue()),
+                       (sheet.red(), sheet.green(), sheet.blue())))
+
+    window._open_add_popup(window._add_menu_actions())
+    QApplication.processEvents()
+    menu = window._add_menu
+    row = menu.rows[0]
+    assert row.hasFocus(), "首行没有焦点，键盘用户进不来"
+    image = menu.grab().toImage()
+    assert not lit_lately(image, row), "打开时首行亮着悬停底"
+    # 键盘流程必须仍然点亮：方向键走一格后行块出现。
+    menu.keyboard_focus = True
+    QTest.keyClick(row, Qt.Key.Key_Down)
+    QApplication.processEvents()
+    focused = next(item for item in menu.rows if item.hasFocus())
+    assert focused is not row
+    image = menu.grab().toImage()
+    assert lit_lately(image, focused), "键盘导航没有点亮行块"
+    window._add_menu.close()
+    QApplication.processEvents()
+
+
+def test_cascade_survives_a_click_on_the_parent_menu(window, monkeypatch):
+    """子卡抓着 grab 时点父卡行：菜单必须留着；同一行是收起、别的行是换层。
+
+    2026-11-20 录屏：父卡与子卡是两张 Qt::Popup，子卡抓 grab 期间点父卡被 Qt
+    当成"点外部"，整条弹层链一次收光（"点一次就退出"）。`_AddCascadeClickGuard`
+    在应用层截下那一下、松开时把点击转交回父卡行。这里用窗口系统级点击
+    （QTest 打在 QWindow 上）穿过真实 popup 分发。转交后的行为按 2026-11-20
+    晚定稿的 toggle 语义走：点已展开的那一行 = 收起子卡（菜单留着），点
+    别的子菜单行 = 换层重开。
+    """
+    class FakeSkill:
+        meta = SimpleNamespace(name="demo", description="演示技能")
+        tool_specs = []
+        source = "project"
+        source_dir = "."
+
+    monkeypatch.setattr(window, "_skill_catalog", lambda: [FakeSkill()])
+    window._open_add_popup(window._add_menu_actions())
+    QApplication.processEvents()
+    menu = window._add_menu
+    edge = menu._card_border()
+    assert isinstance(edge, QColor) and edge.alpha() > 0, "卡面细亮边丢了"
+    connector = next(item for item in menu.rows if item.title == "连接器")
+    connector.click()
+    QApplication.processEvents()
+    assert window._add_panel is not None and window._add_panel.isVisible()
+
+    # 点已展开的那一行：只收子卡，父菜单绝不能被整条收掉。
+    local = connector.mapTo(menu, QPoint(connector.width() // 2, connector.height() // 2))
+    QTest.mouseClick(menu.windowHandle(), Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier, local)
+    QApplication.processEvents()
+    assert window._add_menu is not None and menu.isVisible(), \
+        "父卡被一次点击整条收掉"
+    assert window._add_panel is None, \
+        "同一行再点应是 toggle 收起子卡"
+
+    # 点另一行（技能）：转交照旧，子卡跟着那一行换层重开。
+    skill = next(item for item in menu.rows if item.title == "技能")
+    local = skill.mapTo(menu, QPoint(skill.width() // 2, skill.height() // 2))
+    QTest.mouseClick(menu.windowHandle(), Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier, local)
+    QApplication.processEvents()
+    assert window._add_menu is not None and menu.isVisible(), "换层时父卡被收掉"
+    assert window._add_panel is not None and window._add_panel.isVisible(), \
+        "子卡没有跟着父卡行重新打开"
+    window._add_menu.close()
+    QApplication.processEvents()
+
+
+def test_add_button_mirrors_the_menu_open_state(window):
+    """「＋」的打开态跟着菜单走：开=亮底转「×」，收=还原。
+
+    四种收起路径（点动作 / Esc / 点外部 / 再点一次「＋」）最后都汇到
+    `_add_menu_closed` 这一个出口，按钮在这里还原一次就够。
+    """
+    window._open_add_popup(window._add_menu_actions())
+    QApplication.processEvents()
+    assert window._add_menu is not None and window._add_menu.isVisible()
+    assert window.add_button.property("menuOpen") is True
+    window._add_menu.close()
+    QApplication.processEvents()
+    assert window._add_menu is None
+    assert window.add_button.property("menuOpen") is False
+
+
+def test_add_button_open_state_repaints_the_trigger(qapp):
+    """打开态必须换来一次重绘（底色常亮 + 加号转「×」），而不是只改属性。"""
+    from codepulse.glass.controls import LiquidButton
+
+    btn = LiquidButton("+")
+    btn.setObjectName("addAttachment")
+    btn.resize(34, 34)
+    btn.show()
+    qapp.processEvents()
+    rest = btn.grab().toImage()
+    assert not rest.isNull()
+    btn.setProperty("menuOpen", True)
+    btn.update()
+    qapp.processEvents()
+    opened = btn.grab().toImage()
+    assert opened != rest, "菜单打开态没有重绘「＋」触发器"
+    btn.setProperty("menuOpen", False)
+    btn.hide()
+    btn.deleteLater()
+
+
+def test_add_button_glyph_rotates_smoothly_between_plus_and_cross(qapp):
+    """「＋」↔「×」必须走旋转动画：中间帧夹在 0°/45° 之间，收尾整 45°。
+
+    2026-11-20 用户反馈：菜单开合时加号是"直接变化"，要求缓慢过渡。「＋」转
+    45° 就是「×」（端点 5.5/√2 ≈ 3.9 与旧版重合），所以量的是角度，不是像素。
+    """
+    from codepulse.glass.controls import LiquidButton
+
+    btn = LiquidButton("+")
+    btn.setObjectName("addAttachment")
+    btn.resize(34, 34)
+    btn.show()
+    qapp.processEvents()
+    assert btn._glyph_angle == 0.0
+
+    mid = []
+    btn.setProperty("menuOpen", True)
+    for _ in range(5):          # 5 × 30ms = 150ms，动画 240ms 还没走完
+        QTest.qWait(30)
+        mid.append(btn._glyph_angle)
+    assert any(0 < a < 45 for a in mid), f"没有中间过渡帧（直接变化）：{mid}"
+    QTest.qWait(300)            # 收尾后必须停在整 45°
+    qapp.processEvents()
+    assert btn._glyph_angle == 45.0, f"收尾角度 {btn._glyph_angle}"
+
+    # 快速收起：从当前角度折返回 0°，同样要有过渡帧、收尾整 0°。
+    btn.setProperty("menuOpen", False)
+    QTest.qWait(60)
+    assert 0 < btn._glyph_angle < 45, f"折返没有过渡：{btn._glyph_angle}"
+    QTest.qWait(400)
+    qapp.processEvents()
+    assert btn._glyph_angle == 0.0, f"收起收尾角度 {btn._glyph_angle}"
+
+    btn.hide()
+    btn.deleteLater()
+
+
+def test_add_menu_opens_the_skill_panel_beside_the_row(window, monkeypatch):
+    """「技能」是下一层：父菜单留在原地，子卡贴在它右侧、与它垂直居中。
+
+    2026-11-20 参考稿。旧版点「技能」先把父菜单关掉，再把子卡按"输入框上方往上
+    长"摆——一屏放不下就被夹到屏幕最顶上，成了一张悬在窗口外的卡：跟它从哪一行
+    点出来的毫无关系，用户也不知道自己在第几层。
+    """
+    from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
+
+    class FakeSkill:
+        meta = SimpleNamespace(name="demo", description="演示技能")
+        tool_specs = []
+        source = "project"
+        source_dir = "."
+
+    monkeypatch.setattr(window, "_skill_catalog", lambda: [FakeSkill()])
+    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    menu = window._add_menu
+    row = next(item for item in menu.rows if item.title == "技能")
+    assert row.submenu is True, "有下一层的行要画箭头"
+
+    row.click()
+    QApplication.processEvents()
+
+    panel = window._add_panel
+    assert panel is not None and panel is not menu
+    assert menu.isVisible(), "点「技能」把父菜单关掉了，下一层就成了孤儿"
+    assert row.open is True, "展开的那一行没有保持高亮"
+
+    row_top = row.mapToGlobal(QPoint(0, 0))
+    row_right = row.mapToGlobal(QPoint(row.width(), 0))
+    card_left = panel.x() + POPUP_MARGIN
+    card_right = panel.x() + panel.width() - POPUP_MARGIN
+    # 右边放得下就在右边，放不下（窗口贴右缘）才翻到左边；不许压在父卡上。
+    assert card_left >= row_right.x() or card_right <= row_top.x()
+    frame = window.geometry()
+    # 两张卡并排、**纵向中心对齐**（参考图 2026-11-20）：子卡比父卡高时向上下
+    # 两侧同时延伸。中心上下各放得下"半个最小可用卡"时才要求严格居中，否则
+    # 会被边界夹住（那是 `_submenu_origin` 的夹边分支，另有用例覆盖）。
+    menu_top = menu.mapToGlobal(QPoint(0, 0)).y() + POPUP_MARGIN
+    menu_centre = menu_top + (menu.height() - 2 * POPUP_MARGIN) / 2
+    panel_centre = panel.y() + POPUP_MARGIN + (panel.height() - 2 * POPUP_MARGIN) / 2
+    half = panel.min_card_height() / 2
+    if menu_centre - frame.top() - 4 >= half and frame.bottom() - 4 - menu_centre >= half:
+        assert abs(panel_centre - menu_centre) <= 1, "子卡没有和父卡垂直居中"
+    assert panel.y() >= frame.top()
+    assert panel.y() + panel.height() <= frame.bottom() + 1
+
+    menu.close()
+    QApplication.processEvents()
+    assert window._add_panel is None, "父菜单收起了，子卡还挂在屏幕上"
+
+
+def _open_skill_panel(window, monkeypatch, count=3):
+    class FakeSkill:
+        def __init__(self, index):
+            self.meta = SimpleNamespace(name=f"demo-{index}", description="演示技能")
+            self.tool_specs = []
+            self.source = "project"
+            self.source_dir = "."
+
+    monkeypatch.setattr(window, "_skill_catalog", lambda: [FakeSkill(i) for i in range(count)])
+    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    row = next(item for item in window._add_menu.rows if item.title == "技能")
+    row.click()
+    QApplication.processEvents()
+    return window._add_panel, row
+
+
+def test_the_card_never_leaves_the_main_window(window, monkeypatch):
+    """子卡的边界是**主窗口客户区**，不是整屏。
+
+    2026-11-20：`_fit_add_panel` / `_submenu_origin` 以前只认
+    `screen().availableGeometry()`，窗口一非最大化，卡片就能长到窗口外面、漂在
+    桌面上——看起来像另一个应用的窗口，也和它所属的那一行断了视觉联系。这里
+    把窗口缩到明显小于屏幕，卡片的四条边都必须落在客户区里。
+    """
+    from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
+
+    window.resize(900, 560)
+    QApplication.processEvents()
+    panel, row = _open_skill_panel(window, monkeypatch, count=12)
+    assert panel is not None
+
+    frame = window.geometry()
+    card = QRect(panel.x() + POPUP_MARGIN, panel.y() + POPUP_MARGIN,
+                 panel.width() - 2 * POPUP_MARGIN, panel.height() - 2 * POPUP_MARGIN)
+    assert frame.contains(card), f"卡片越出了主窗口：card={card} frame={frame}"
+    assert window.screen().availableGeometry().contains(card)
+    # 缩窗口之后仍然要贴住父卡顶端（父卡在窗口里，高度也够放最小卡）。
+    menu = window._add_menu
+    menu_top = menu.mapToGlobal(QPoint(0, 0)).y() + POPUP_MARGIN
+    menu_centre = menu_top + (menu.height() - 2 * POPUP_MARGIN) / 2
+    card_centre = card.top() + card.height() / 2
+    half = panel.min_card_height() / 2
+    if menu_centre - frame.top() - 4 >= half and frame.bottom() - 4 - menu_centre >= half:
+        assert abs(card_centre - menu_centre) <= 1, "窗口缩小时卡片没跟住父卡中心"
+
+    window._add_menu.close()
+    QApplication.processEvents()
+
+
+def test_moving_the_window_carries_the_open_cards(window, monkeypatch):
+    """拖动主窗时两张浮层要跟着走。
+
+    它们是独立顶层窗口，Qt 不会替宿主搬运：不接这个的话，用户挪一下窗口，
+    菜单和子卡就留在原地——像两张被丢下的窗口。
+    """
+    from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
+
+    panel, row = _open_skill_panel(window, monkeypatch, count=3)
+    menu = window._add_menu
+    before_panel, before_menu = panel.pos(), menu.pos()
+
+    window.move(window.x() - 70, window.y() - 45)
+    QApplication.processEvents()
+
+    assert panel.pos() != before_panel, "主窗移动了，子卡留在原地"
+    assert menu.pos() != before_menu, "主窗移动了，「添加」卡留在原地"
+    menu_top = menu.mapToGlobal(QPoint(0, 0)).y() + POPUP_MARGIN
+    menu_centre = menu_top + (menu.height() - 2 * POPUP_MARGIN) / 2
+    panel_centre = panel.y() + POPUP_MARGIN + (panel.height() - 2 * POPUP_MARGIN) / 2
+    assert abs(panel_centre - menu_centre) <= 1, "移动后子卡没跟住父卡中心"
+
+    window._add_menu.close()
+    QApplication.processEvents()
+
+
+def test_a_menu_near_the_window_bottom_shortens_the_card_instead_of_lifting_it(window, monkeypatch):
+    """父卡贴着窗口底边时，变短的是列表，不是卡片往上飘。
+
+    2026-11-20 用户截图：子卡被顶到父卡上面去，看着像一张跟这一层毫无关系的
+    窗口。现在高度按"父卡顶端到窗口底边"反推（`_fit_add_panel`），卡片死守在
+    父卡旁边，列表自己滚——只有下方连一张最小可用卡都放不下时，才往上借空间。
+    """
+    from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
+
+    class FakeSkill:
+        def __init__(self, index):
+            self.meta = SimpleNamespace(name=f"demo-{index}", description="演示技能")
+            self.tool_specs = []
+            self.source = "project"
+            self.source_dir = "."
+
+    # 列表要够长：只有内容超过设计上限时，"按整屏定高"与"按剩下多少定高"才分得开
+    # ——前者只能往上飘，后者只是列表变短。
+    monkeypatch.setattr(window, "_skill_catalog", lambda: [FakeSkill(i) for i in range(24)])
+    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    menu = window._add_menu
+    row = next(item for item in menu.rows if item.title == "技能")
+    # 边界是**主窗口客户区**（浮层不许飘到桌面上），不是整屏。
+    bounds = window.geometry()
+    # 把父卡整体下移，让它的卡面顶端离窗口底边只剩几十像素。
+    drop = (bounds.bottom() - 60) - (menu.mapToGlobal(QPoint(0, 0)).y() + POPUP_MARGIN)
+    menu.move(menu.x(), menu.y() + drop)
+    QApplication.processEvents()
+
+    row.click()
+    QApplication.processEvents()
+
+    panel = window._add_panel
+    menu_top = menu.mapToGlobal(QPoint(0, 0)).y() + POPUP_MARGIN
+    assert bounds.bottom() + 1 - menu_top < panel.min_card_height(), "这个位置本来就够摆整张卡，用例没测到目标场景"
+    # 整张卡仍在窗口内：居中放不下时被夹边，而不是长出窗口。
+    assert panel.y() >= bounds.top()
+    assert panel.y() + panel.height() <= bounds.bottom() + 1
+    # 压到不超过"最小可用卡"：没有长回设计上限，也没有把唯一一行削一半。
+    assert panel.height() <= panel.min_card_height()
+    assert panel.scroll.height() >= panel.rows[0].height()
+
+
+def test_switching_submenu_rows_keeps_the_menu_and_moves_the_highlight(window, monkeypatch):
+    """在「技能」和「连接器」之间换一层：父菜单不动，高亮跟着换，旧卡让位。"""
+    from codepulse.glass.controls import ConnectorPanel
+
+    class FakeSkill:
+        meta = SimpleNamespace(name="demo", description="演示技能")
+        tool_specs = []
+        source = "project"
+        source_dir = "."
+
+    monkeypatch.setattr(window, "_skill_catalog", lambda: [FakeSkill()])
+    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    menu = window._add_menu
+    skill_row = next(item for item in menu.rows if item.title == "技能")
+    connector_row = next(item for item in menu.rows if item.title == "连接器")
+
+    skill_row.click()
+    QApplication.processEvents()
+    first = window._add_panel
+
+    connector_row.click()
+    QApplication.processEvents()
+    assert window._add_menu is menu and menu.isVisible()
+    panel = window._add_panel
+    assert isinstance(panel, ConnectorPanel) and panel is not first
+    assert [row.open for row in menu.rows if row.submenu] == [False, True]
+    window._add_menu.close()
+    QApplication.processEvents()
+
+
+def test_clicking_the_open_submenu_row_again_collapses_the_panel(window):
+    """子卡开着时再点同一行 = 收起子卡（toggle），父菜单留在原地。
+
+    2026-11-20 录屏：重复点「连接器」走的是重建路径，子卡闪一下又回来，
+    用户读成"再次点击无法收起"。同一行第二次点击必须收起、撤掉行高亮；
+    第三次点击再展开。
+    """
+    from codepulse.glass.controls import ConnectorPanel
+
+    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    menu = window._add_menu
+    connector_row = next(item for item in menu.rows if item.title == "连接器")
+
+    connector_row.click()
+    QApplication.processEvents()
+    assert isinstance(window._add_panel, ConnectorPanel)
+
+    connector_row.click()
+    QApplication.processEvents()
+    assert window._add_panel is None, "同一行再点没有收起子卡"
+    assert window._add_menu is menu and menu.isVisible(), "收起子卡时父菜单被牵连了"
+    assert menu.open_row is None, "行高亮没撤"
+    assert [row.open for row in menu.rows if row.submenu] == [False, False]
+
+    connector_row.click()
+    QApplication.processEvents()
+    assert isinstance(window._add_panel, ConnectorPanel), "第三次点击没有重新展开"
+    window._add_menu.close()
+    QApplication.processEvents()
+
+
+def test_a_real_click_on_the_open_row_collapses_without_killing_the_menu(window):
+    """真实点击（窗口级、穿过 popup grab 与级联闸）重复点同一行：只收子卡。
+
+    2026-11-20 探针复现：子卡抓 grab 期间窗口级点击同一行，走旧重建路径时
+    整条弹层链被一次收光（父菜单也没了）。toggle 路径下这次点击必须只摘子卡，
+    父菜单留着、grab 回到父菜单。
+    """
+    from codepulse.glass.controls import ConnectorPanel
+
+    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    menu = window._add_menu
+    connector_row = next(item for item in menu.rows if item.title == "连接器")
+
+    connector_row.click()
+    QApplication.processEvents()
+    assert isinstance(window._add_panel, ConnectorPanel)
+
+    local = connector_row.mapTo(menu, QPoint(connector_row.width() // 2, connector_row.height() // 2))
+    QTest.mouseClick(menu.windowHandle(), Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier, local)
+    QApplication.processEvents()
+    QTest.qWait(120)
+    QApplication.processEvents()
+
+    assert window._add_panel is None, "真实点击同一行没有收起子卡"
+    assert window._add_menu is menu and menu.isVisible(), \
+        "真实点击同一行把整条弹层链收光了（旧 bug 回归）"
+    window._add_menu.close()
+    QApplication.processEvents()
+
+
+def test_switching_submenus_repaints_the_previous_row_to_rest(window, monkeypatch):
+    """「技能 → 连接器」换卡后，「技能」行不得残留悬停灰底。
+
+    2026-11-21 录屏：子卡（另一张 Qt::Popup）抓着指针的整段时间里，父卡收
+    不到 enter/leave，行又直接读 `underMouse()` 画底色——换卡后旧行的灰底
+    一直亮着。行底色改为按光标几何现算（`_pointer_over`）：指针不在行上，
+    重绘出来就是静止态；「连接器」行则靠 `open` 常亮（它的子卡挂着）。
+    """
+    from PySide6.QtGui import QCursor
+
+    from codepulse.glass.controls import ConnectorPanel
+
+    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    menu = window._add_menu
+    skill_row = next(item for item in menu.rows if item.title == "技能")
+    connector_row = next(item for item in menu.rows if item.title == "连接器")
+
+    elsewhere = window.input.mapToGlobal(QPoint(3, 3))
+    pointer = [elsewhere]
+    monkeypatch.setattr(QCursor, "pos", lambda: pointer[0])
+
+    def shade(row):
+        # 采样行块上沿（标题字之上）：悬停灰底铺满整行，这里只可能是
+        # "卡面" 与 "hover 底" 两种值。
+        return row.grab().toImage().pixelColor(row.width() // 2, 4).lightness()
+
+    rest = shade(skill_row)
+
+    # 指针落在「技能」行上：灰底要亮。enter/leave 一次都没发过也照样亮——
+    # 底色认的是光标几何，不是事件缓存。
+    pointer[0] = skill_row.mapToGlobal(skill_row.rect().center())
+    skill_row.update()
+    hovered = shade(skill_row)
+    assert hovered != rest
+
+    # 换卡：点「连接器」。旧行必须回到静止态（录屏里就是这里灰底不褪）；
+    # 新行因子卡挂着而常亮——哪怕指针已经挪走。
+    pointer[0] = connector_row.mapToGlobal(connector_row.rect().center())
+    connector_row.click()
+    QApplication.processEvents()
+    assert isinstance(window._add_panel, ConnectorPanel)
+    assert [row.open for row in menu.rows if row.submenu] == [False, True]
+    pointer[0] = elsewhere
+    assert shade(skill_row) == rest, "换卡后「技能」行的悬停灰底残留了"
+    assert shade(connector_row) != rest, "「连接器」行的常亮底没画"
+
+    window._add_menu.close()
+    QApplication.processEvents()
+
+
+def test_closing_the_skill_panel_also_closes_the_menu(window, monkeypatch):
+    """子卡自己收起（Esc / 点空白 / 点了卡里的动作）时，父菜单不能留在原地。"""
+    class FakeSkill:
+        meta = SimpleNamespace(name="demo", description="演示技能")
+        tool_specs = []
+        source = "project"
+        source_dir = "."
+
+    monkeypatch.setattr(window, "_skill_catalog", lambda: [FakeSkill()])
+    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    next(item for item in window._add_menu.rows if item.title == "技能").click()
+    QApplication.processEvents()
+    panel = window._add_panel
+    assert panel is not None
+
+    panel.close()
+    QApplication.processEvents()
+    assert window._add_panel is None
+    assert window._add_menu is None, "子卡收起了，父菜单还开着"
+
+
+def test_escape_in_the_skill_panel_closes_both_cards(window, monkeypatch):
+    """Esc 打在子卡的搜索框里：子卡与父菜单一起收，不留一张孤零零的卡。"""
+    class FakeSkill:
+        meta = SimpleNamespace(name="demo", description="演示技能")
+        tool_specs = []
+        source = "project"
+        source_dir = "."
+
+    monkeypatch.setattr(window, "_skill_catalog", lambda: [FakeSkill()])
+    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    next(item for item in window._add_menu.rows if item.title == "技能").click()
+    QApplication.processEvents()
+    panel = window._add_panel
+    assert panel is not None
+
+    QTest.keyClick(panel.search, Qt.Key.Key_Escape)
+    QApplication.processEvents()
+    assert window._add_panel is None
+    assert window._add_menu is None
+
+
+def test_skill_panel_activates_an_installed_skill(window, monkeypatch, tmp_path):
     """技能行走的是 load_skill 那条链路：热读正文、校验预算、进 ActiveSkills。"""
     (tmp_path / "skill-demo").mkdir()
     (tmp_path / "skill-demo" / "SKILL.md").write_text(
@@ -4635,7 +5262,7 @@ def test_add_menu_activates_an_installed_skill(window, monkeypatch, tmp_path):
     assert skill_row.isEnabled()
     skill_row.click()
     QApplication.processEvents()
-    menu = window._add_menu
+    menu = window._add_panel
     assert menu is not None and menu.rows[0].title == "demo"
     menu.rows[0].click()
     QApplication.processEvents()
@@ -4670,7 +5297,7 @@ def test_skill_panel_keeps_running_so_several_skills_can_be_turned_on(window, mo
     QApplication.processEvents()
     next(row for row in window._add_menu.rows if row.title == "技能").click()
     QApplication.processEvents()
-    panel = window._add_menu
+    panel = window._add_panel
     assert panel is not None and [row.title for row in panel.rows] == ["alpha", "beta"]
 
     panel.rows[0].click()
@@ -4710,7 +5337,7 @@ def test_skill_panel_lists_every_skill_with_full_descriptions(window, monkeypatc
     monkeypatch.setattr(window, "_skill_catalog", lambda: [FakeSkill(i) for i in range(30)])
     window._show_skill_menu()
     QApplication.processEvents()
-    panel = window._add_menu
+    panel = window._add_panel
     assert panel is not None
     assert len(panel.rows) == 30
     # 描述原样交给行，由行自己换行；不是提前 elide 过的半句。
@@ -4736,7 +5363,7 @@ def test_skill_panel_search_filters_and_shrinks(window, monkeypatch):
     ])
     window._show_skill_menu()
     QApplication.processEvents()
-    panel = window._add_menu
+    panel = window._add_panel
     tall = panel.height()
     panel.search.setText("pdf")
     QApplication.processEvents()
@@ -4785,3 +5412,83 @@ def test_oversized_file_reports_why_it_was_not_attached(window, tmp_path):
     # 现在必须走 toast，用户才看得到为什么没挂上。
     assert window.status_toast.isVisible()
     assert "96 KB" in window.status_toast._text
+
+
+def test_sidebar_expansion_survives_restart_only_if_left_expanded(window, qapp, tmp_path):
+    """空间树展开态持久化：收起重启还是收起的，展开重启还是展开的。
+
+    旧版 `SidebarNavigation.__init__` 无条件 `self.expanded = {w.project}`，
+    每次启动都把当前空间撑开——用户关闭前明明收起了（2026-11-19 用户报）。
+    现在首次启动（设置里还没有记录）才沿用旧种子；用户展开/收起过之后，
+    重启完全尊重记录。同一测试里再建一个窗口（conftest 把 QSettings 指到
+    本用例的临时 ini）即等于"重启"。
+    """
+    navigation = window.sidebar_navigation
+    # 启动一律读记录：没有记录（首次启动、或老版本下收起过但没落盘）就收起，
+    # 不再有"替用户撑开当前空间"的种子（2026-11-19 用户两轮确认）。
+    assert window.project not in navigation.expanded
+
+    # 用户收起 → 关窗（closeEvent 落盘）→ 重启：保持收起——用户报的场景。
+    navigation.expanded.discard(window.project)
+    navigation.save_expanded()
+    window.close()
+    qapp.processEvents()
+
+    reopened = desktop_glass.SilverDesktopApp(tmp_path)
+    try:
+        reopened.show()
+        qapp.processEvents()
+        assert window.project not in reopened.sidebar_navigation.expanded
+
+        # 用户展开（手势） → 重启：展开态回来了。
+        reopened.sidebar_navigation._toggle_project(window.project)
+        QTest.qWait(400)
+        reopened.close()
+        qapp.processEvents()
+
+        again = desktop_glass.SilverDesktopApp(tmp_path)
+        try:
+            again.show()
+            qapp.processEvents()
+            assert window.project in again.sidebar_navigation.expanded
+        finally:
+            again.close()
+            again.deleteLater()
+    finally:
+        reopened.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qapp.processEvents()
+
+
+def test_startup_restore_to_default_workspace_never_expands_it(qapp, tmp_path, monkeypatch):
+    """启动回位（project_unselected=true → 切回默认工作区）不是用户手势，
+    不得把「默认工作区」在空间树里撑开或写回展开记录。
+
+    用户录屏坐实的回归：每次启动这条链都把默认工作区撑开并即时落盘，
+    用户收起的动作被下次启动的回位覆盖，表现为"重启永远展开"。
+    """
+    from PySide6.QtCore import QSettings
+
+    providers = [SimpleNamespace(name="local", model="test-model")]
+    monkeypatch.setattr(desktop_glass, "load", lambda _path: SimpleNamespace(providers=providers))
+    # conftest 把 _make_settings 指到 tmp_path/desktop.ini；预置"上次在默认
+    # 工作区关闭"的标志，启动项目是用户空间（tmp_path）→ 触发回位链。
+    seed = QSettings(str(tmp_path / "desktop.ini"), QSettings.Format.IniFormat)
+    seed.setValue("chat/project_unselected", True)
+    seed.sync()
+
+    client = desktop_glass.SilverDesktopApp(tmp_path)
+    try:
+        client.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+        client.show()
+        qapp.processEvents()
+        assert client.project == client._general_project, "回位应切到默认工作区"
+        assert client._general_project not in client.sidebar_navigation.expanded
+        assert not client.sidebar_navigation.expanded, "启动回位不该撑开任何空间"
+        stored = client._settings.value("navigation/expandedProjects")
+        assert not stored, f"回位不得把展开态写回记录，实际 {stored!r}"
+    finally:
+        client.close()
+        client.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qapp.processEvents()

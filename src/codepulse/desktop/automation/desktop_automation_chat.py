@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 from codepulse.desktop.automation.desktop_automation_ui import TaskIcon, button
 from codepulse.desktop.chat.desktop_chat import ChatTranscript
 from codepulse.desktop.chat.desktop_model_picker import ModelReasoningSelector
-from codepulse.desktop.theme.desktop_popup import PopupToggle, popup_open
+from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, PopupToggle, popup_open
 from codepulse.desktop.theme.desktop_typography import text_font
 from codepulse.glass import LiquidPanel, PromptEdit, button as chat_button, label
 from codepulse.glass.controls import GlassSelector, GlassSessionPopup
@@ -205,17 +205,19 @@ class TaskConversation(QWidget):
             action.enabledChanged.connect(row.setEnabled)
         corner = self.more.mapToGlobal(QPoint(self.more.width(), self.more.height()))
         bounds = self.more.screen().availableGeometry()
-        menu.move(max(bounds.left(), min(corner.x()-menu.width(), bounds.right()-menu.width()+1)),
-                  max(bounds.top(), min(corner.y()+5, bounds.bottom()-menu.height()+1)))
+        # 卡面右缘对齐按钮右缘、卡面顶缘离按钮底 5px：坐标按窗口矩形算，先
+        # 补偿弹窗自带的 POPUP_MARGIN 透明投影环。
+        menu.move(max(bounds.left(), min(corner.x()-menu.width()+POPUP_MARGIN, bounds.right()-menu.width()+1)),
+                  max(bounds.top(), min(corner.y()+5-POPUP_MARGIN, bounds.bottom()-menu.height()+1)))
         menu.show()
 
     def hideEvent(self, event):
         self._dismiss_actions()
         super().hideEvent(event)
 
-    def apply_appearance(self, preferences, fields=None, *, live=False):
+    def apply_appearance(self, preferences, fields=None, *, live=False, smooth=False):
         from codepulse.desktop.theme import desktop_typography as typography
-        self.transcript.apply_appearance(preferences, fields, live=live)
+        self.transcript.apply_appearance(preferences, fields, live=live, smooth=smooth)
         if fields is None or fields & {'theme', 'chat_font_size', 'chat_font_family'}:
             size, family = preferences.chat_font_size, preferences.chat_font_family
             self.input.setProperty("codepulseAbsoluteTypography", True)

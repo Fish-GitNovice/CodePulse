@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QApplication, QGridLayout, QPushButton, QSizePolic
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.artifacts import (ARTIFACT_TOOLS, IMPLICIT_ARTIFACT_TOOLS, artifact_path, history_artifact_entries,
                         history_artifacts, verification_note)
-from codepulse.desktop.theme.desktop_popup import PopupToggle, popup_open
+from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, PopupToggle, popup_open
 from codepulse.desktop.theme.desktop_tooltip import anchored_position
 from codepulse.desktop.theme.desktop_typography import draw_text_centred, control_font
 
@@ -174,8 +174,9 @@ class ArtifactCard(QPushButton):
         self._menu.installEventFilter(self)
         anchor = QRect(self.more_button.mapToGlobal(self.more_button.rect().topLeft()), self.more_button.size())
         screen = QApplication.screenAt(anchor.center()) or QApplication.primaryScreen()
-        self._menu.move(anchored_position(self._menu.size(), anchor, 'below',
-                                         align='end', gap=4, bounds=screen.availableGeometry()))
+        # gap 按卡面到锚点的缝给：减掉弹窗自带的 POPUP_MARGIN 透明投影环。
+        self._menu.move(anchored_position(self._menu.size(), anchor, 'below', align='end',
+                                         gap=4-POPUP_MARGIN, bounds=screen.availableGeometry()))
         self._menu.show()
 
     def _close_menu(self):

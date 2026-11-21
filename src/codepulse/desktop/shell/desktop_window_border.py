@@ -91,7 +91,10 @@ class WindowBorder(QWidget):
         inner = self.rect().adjusted(margin, margin, -margin, -margin)
         if inner.isValid() and inner.contains(event.rect()):
             return
-        color = QColor(ANIMATION_BORDER_COLOR) if theme.animation_enabled() else theme.token_color("border_strong")
+        # 颜色单开一条 `window_frame`：这圈线的活儿是"把窗口从壁纸上勾出来"，
+        # 和卡片轮廓（`border_strong`）不是一回事——沿用后者时深色档差 20 个
+        # 灰阶，压在亮壁纸边界上等于没画（2026-11-20 用户两张截图）。
+        color = QColor(ANIMATION_BORDER_COLOR) if theme.animation_enabled() else theme.token_color("window_frame")
         radius = window._window_corner_radius()
         with QPainter(self) as painter:
             # 先擦到**描边环的内沿**（不是外沿），再把那一圈环填上。顺序很要紧：
