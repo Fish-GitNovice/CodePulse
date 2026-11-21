@@ -113,7 +113,7 @@ def test_expanded_file_fonts_follow_shared_detail_style_and_live_settings(record
     source = card.code.toPlainText()
     numbers = list(card.code.line_numbers)
     try:
-        for size in (12, 15, 24, 14):
+        for size in (13, 15, 18, 14):
             apply_font_size(record, size)
             card.apply_theme()
             QApplication.processEvents()

@@ -1039,32 +1039,32 @@ def test_appearance_controls_apply_and_persist_immediately(window):
     QApplication.processEvents()
     window._open_settings_now()
     page = window._settings_dialog
-    page.findChild(FontSizeChoice, "appearance_chat_font_size").setValue(20)
+    page.findChild(FontSizeChoice, "appearance_chat_font_size").setValue(16)
     QApplication.processEvents()
     assert window.preferences.glass_opacity == 60
-    assert user.body.font().pixelSize() == 20
+    assert user.body.font().pixelSize() == 16
     assert assistant.body.toPlainText() == "加粗和 代码"
     assert user.body.document().begin().begin().fragment().charFormat().foreground().color().alpha() == 255
     stored = load_preferences(window.preferences_path, 2)
     assert stored.glass_opacity == 60
-    assert stored.chat_font_size == 20
+    assert stored.chat_font_size == 16
     page.reject()
     # 滚动条宽度已不在页面上：关页后经 `_apply_settings` 直改。
-    window._apply_settings(replace(window.preferences, scrollbar_width=28))
+    window._apply_settings(replace(window.preferences, scrollbar_width=16))
     QApplication.processEvents()
     stored = load_preferences(window.preferences_path, 2)
-    assert stored.scrollbar_width == 28
-    assert "width:28px" in window.transcript.verticalScrollBar().styleSheet()
-    # 重新开页再改字号：页面快照携带 sb=28，提交后隐藏值必须原样存活。
+    assert stored.scrollbar_width == 16
+    assert "width:16px" in window.transcript.verticalScrollBar().styleSheet()
+    # 重新开页再改字号：页面快照携带 sb=16，提交后隐藏值必须原样存活。
     window._open_settings_now()
     page = window._settings_dialog
     page.findChild(FontSizeChoice, "appearance_chat_font_size").setValue(18)
     page.accept()
     stored = load_preferences(window.preferences_path, 2)
     assert stored.chat_font_size == 18
-    assert stored.scrollbar_width == 28
+    assert stored.scrollbar_width == 16
     assert window.input.font().pixelSize() == 18
-    assert "width:28px" in window.transcript.verticalScrollBar().styleSheet()
+    assert "width:16px" in window.transcript.verticalScrollBar().styleSheet()
     streamed = window._start_message("assistant")
     streamed.append("新的流式消息")
     assert streamed.body.font().pixelSize() == 18

@@ -78,9 +78,9 @@ def build_transparent_page(b):
     startup_controls = {}
     for field, name, title, description in (
         ("wallpaper_effects_enabled", "settingsWallpaperEffects", "启用透明主题",
-         "动态壁纸与蓝色玻璃配色一起启用，消息、表格、菜单和卡片同步变化；关闭后恢复原浅色／深色主题与壁纸。"),
+         "立即切换动态壁纸与蓝色玻璃配色；消息、表格、菜单与卡片同步变化，关闭后恢复普通浅色／深色主题。"),
         ("startup_animation", "settingsStartupAnimation", "启动动画",
-         "启用透明主题后，启动时播放线稿与网格揭幕；按 Esc 跳过。下次启动生效。"),
+         "仅控制下次启动时是否播放线稿与网格揭幕（不影响上方主题开关的即时切换）；按 Esc 可跳过。"),
     ):
         control = SettingsSwitch()
         control.setObjectName(name)

@@ -56,6 +56,7 @@ from codepulse.desktop.shell.desktop_window_shape import (
     WINDOW_RADIUS,
     inset_outside_corners,
     paint_inset_frame,
+    snap_frame,
 )
 from codepulse.desktop.theme.desktop_tooltip import configure_tooltips
 from codepulse.desktop.theme.desktop_popup import PopupToggle, popup_open
@@ -378,6 +379,7 @@ class MainPanelFrame(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._sync_key = None
         panel.installEventFilter(self)
         window = panel.window()
         if window is not None and window is not panel:
@@ -388,10 +390,15 @@ class MainPanelFrame(QWidget):
         panel = self.parentWidget()
         if panel is None:
             return
-        self.setGeometry(panel.rect())
-        w, h = self.width(), self.height()
+        bounds = panel.rect()
+        w, h = bounds.width(), bounds.height()
+        corner = min(w, h, math.ceil(MAIN_PANEL_RADIUS) + 2) if (w > 0 and h > 0) else 0
+        key = (w, h, corner)
+        if key == self._sync_key:
+            return
+        self._sync_key = key
+        self.setGeometry(bounds)
         if w > 0 and h > 0:
-            corner = min(w, h, math.ceil(MAIN_PANEL_RADIUS) + 2)
             edge = 2
             region = QRegion(0, 0, w, edge)
             region = region.united(QRegion(0, max(0, h - edge), w, edge))
@@ -1178,14 +1185,16 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _window_path(self):
         radius = self._window_corner_radius()
         rect = self.rect()
-        key = (rect.width(), rect.height(), radius)
+        ratio = self.devicePixelRatioF() or 1.0
+        key = (rect.width(), rect.height(), radius, ratio)
         cached = self._window_path_cache
         if cached is not None and cached[0] == key:
             return cached[1]
         path = QPainterPath()
-        # Extend painted coverage beyond the native mask so DPI rounding
-        # cannot leave an unpainted sliver inside the outer corner.
-        path.addRoundedRect(QRectF(rect).adjusted(-.5, -.5, .5, .5), radius, radius)
+        # 与 `WindowBorder` / `paint_window_frame` 走同一条吸附到物理像素的轮廓：
+        # 既覆盖奇数逻辑尺寸在小数 DPI 下的最后一格物理像素，又不会向外多扩半个
+        # 逻辑像素，避免背板、模态压暗遮罩或圆角区域在四角多露出一圈。
+        path.addRoundedRect(snap_frame(QRectF(rect), ratio), radius, radius)
         # 缓存整窗轮廓：视频壁纸模式下每帧有十几块面板各取一次这条路径，
         # 不缓存就是每秒近百次 QPainterPath 重建。返回值只被 translated/
         # intersected/subtracted（都产生新路径），从未被原地改写，可共享。
@@ -1303,8 +1312,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         corner = anchor.mapToGlobal(QPoint(anchor.width(), anchor.height()))
         screen = QApplication.screenAt(corner) or QApplication.primaryScreen()
         bounds = screen.availableGeometry()
-        menu.move(min(corner.x() - menu.width(), bounds.right() - menu.width()),
-                  min(corner.y() + 5, bounds.bottom() - menu.height()))
+        menu.move(max(bounds.left(), min(corner.x() - menu.width(), bounds.right() - menu.width())),
+                  max(bounds.top(), min(corner.y() + 5, bounds.bottom() - menu.height())))
         menu.show()
 
     # ── 会话动作 ────────────────────────────────────────────────────
@@ -1452,7 +1461,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             width = min(width, max(1, round(lane * COMPOSER_CHAT_WIDTH_RATIO)))
         # 「需要你的输入」不参与这一层的排版：它挂在 stage 上、和输入卡同宽，
         # 等下面 `compose_group` 定位好后由末尾的 `relayout()` 贴上去。
-        self.plan_badge.setVisible(self.plan_mode)
+        if self.plan_badge.isHidden() == bool(self.plan_mode):
+            self.plan_badge.setVisible(self.plan_mode)
         visible_controls = [self.toolbar.itemAt(index).widget() for index in range(self.toolbar.count())]
         visible_controls = [widget for widget in visible_controls if widget is not None and not widget.isHidden()]
         # Keep one row. Switch both selectors to icons before their labels
@@ -1497,8 +1507,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         else:
             desired_y = self.stage.height()-height-bottom_margin
         y = min(max(0, desired_y), max(0, self.stage.height()-height-bottom_margin))
-        self.compose_group.setGeometry(x, y, width, height)
-        self.compose_layout.activate()
+        if self.compose_group.geometry().getRect() != (x, y, width, height):
+            self.compose_group.setGeometry(x, y, width, height)
+            self.compose_layout.activate()
         picker = getattr(self, "workspace_picker", None)
         if empty:
             self._sync_greeting()
@@ -2745,6 +2756,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         行挡住了；失败仍然要说，那是用户必须知道的事。
         """
         from codepulse.skills.parser import fresh_body
+        from codepulse.skills import trust as skill_trust
         from codepulse.tool.skill_tool import SkillTool
 
         registry = getattr(self, "skills_registry", None)
@@ -2754,6 +2766,13 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             return False
         try:
             body = fresh_body(skill)
+            catalog = getattr(self, "skills_catalog", None)
+            skill_trust.verify_project_body(
+                skill,
+                body,
+                trust_path=getattr(catalog, "trust_path", self.skill_trust_path),
+                work_dir=getattr(catalog, "work_dir", self.project),
+            )
             provenance = {"source": str(skill.source),
                           "path": str(Path(skill.source_dir) / "SKILL.md")}
             active.validate(skill.meta.name, body, **provenance)
@@ -2883,7 +2902,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if self.busy:
             return
         self.plan_mode = not self.plan_mode
-        self.plan_badge.setVisible(self.plan_mode)
+        if self.plan_badge.isHidden() == bool(self.plan_mode):
+            self.plan_badge.setVisible(self.plan_mode)
         self.permission_menu.setEnabled(not self.plan_mode)
         self._set_status("计划模式：只读调查并制定方案，再次点击“计划”可退出" if self.plan_mode else "已退出计划模式")
         self._layout_stage()
@@ -3813,6 +3833,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 只有 `None` 才等于"整份外观重来"。空集是明确的"这次一个外观字段都没变"
         # ——`controller.preview_fields` 现在按上一次通知求差，落盘和关页都会走到
         # 这里；把空集当完整路径，等于每次关设置页都把所有消息重排一遍。
+        if fields is not None and not fields:
+            return
         full = fields is None or "theme" in fields
         fonts = full or bool(fields & {"chat_font_size", "chat_font_family"})
         if fonts:

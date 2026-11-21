@@ -574,12 +574,22 @@ class CaptionButton(QPushButton):
         # 只有真正压在窗口右上角的那枚按钮才走这条路径。
         if origin.y() > 1 or origin.x() + self.width() < window.width() - 1:
             return None
-        area = QRectF(window.rect()).adjusted(-.5, -.5, .5, .5)
+        from codepulse.desktop.shell.desktop_window_shape import snap_frame
+        scale = self.devicePixelRatioF() or 1.0
+        frame = snap_frame(QRectF(window.rect()), scale)
+        border = window.findChild(QWidget, "windowBorder")
+        # 上方有可见 `WindowBorder` 按 `frame` 精裁时，红块向外多铺 1 个物理像素，
+        # 让圆弧抗锯齿像素完全由纯红提供（不混入底下的深灰标题栏），外侧溢出由
+        # `clear_window_corners` 精确擦除；无边框层时严格贴 `frame`，不外扩。
+        bleed = 1.0 / scale if border is not None and not border.isHidden() else 0.0
+        area = frame.adjusted(-bleed, -bleed, bleed, bleed) if bleed else frame
         path = QPainterPath()
-        path.addRoundedRect(area, radius, radius)
+        path.addRoundedRect(area, radius + bleed, radius + bleed)
         path.translate(-origin.x(), -origin.y())
         bounds = QPainterPath()
-        bounds.addRect(QRectF(self.rect()))
+        right = max(float(self.width()), frame.right() - origin.x())
+        top = min(0.0, frame.top() - origin.y())
+        bounds.addRect(QRectF(0.0, top, right, float(self.height()) - top))
         return path.intersected(bounds)
 
     def paintEvent(self, event):
@@ -1509,6 +1519,13 @@ class PanelSearch(QLineEdit):
         super().paintEvent(event)
 
 
+def _owner_panel(widget):
+    parent = widget.parentWidget()
+    while parent is not None and not hasattr(parent, "keyboard_focus"):
+        parent = parent.parentWidget()
+    return parent
+
+
 class SkillRow(QPushButton):
     """技能行：圆形徽标 + 名称 + 一行说明（放不下就省略，不换行）。
 
@@ -1582,7 +1599,8 @@ class SkillRow(QPushButton):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("hover"))
                 painter.drawRoundedRect(block, ADD_ROW_RADIUS, ADD_ROW_RADIUS)
-            if self.hasFocus() and getattr(self.parentWidget(), "keyboard_focus", False):
+            panel = _owner_panel(self)
+            if self.hasFocus() and getattr(panel, "keyboard_focus", False):
                 painter.setPen(QPen(theme.token_color("focus"), 1.0))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawRoundedRect(block, ADD_ROW_RADIUS, ADD_ROW_RADIUS)
@@ -1641,9 +1659,10 @@ class SkillRow(QPushButton):
             self.click()
             event.accept()
             return
-        parent = self.parentWidget()
-        if parent is not None:
-            parent.keyPressEvent(event)
+    def keyPressEvent(self, event):
+        panel = _owner_panel(self)
+        if panel is not None:
+            panel.keyPressEvent(event)
             return
         super().keyPressEvent(event)
 
@@ -2055,7 +2074,8 @@ class ConnectorRow(QPushButton):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("hover"))
                 painter.drawRoundedRect(block, ADD_ROW_RADIUS, ADD_ROW_RADIUS)
-            if self.hasFocus() and getattr(self.parentWidget(), "keyboard_focus", False):
+            panel = _owner_panel(self)
+            if self.hasFocus() and getattr(panel, "keyboard_focus", False):
                 painter.setPen(QPen(theme.token_color("focus"), 1.0))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawRoundedRect(block, ADD_ROW_RADIUS, ADD_ROW_RADIUS)
@@ -2098,9 +2118,10 @@ class ConnectorRow(QPushButton):
                 self._on_toggle(self)
             event.accept()
             return
-        parent = self.parentWidget()
-        if parent is not None:
-            parent.keyPressEvent(event)
+    def keyPressEvent(self, event):
+        panel = _owner_panel(self)
+        if panel is not None:
+            panel.keyPressEvent(event)
             return
         super().keyPressEvent(event)
 

@@ -170,6 +170,9 @@ def style_tables(document, font):
 
 def reflow_tables(document, width, font):
     """Reduce padding, rather than font size, when columns have less room."""
+    cache = getattr(document, '_codepulse_table_paint_geometry', None)
+    if cache is not None and cache.frames == []:
+        return
     em = QFontMetricsF(font).height()
     for table in tables(document):
         fmt = table.format()

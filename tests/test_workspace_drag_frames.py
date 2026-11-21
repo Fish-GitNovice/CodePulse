@@ -251,7 +251,7 @@ def center_y(widget, rect=None):
 
 
 @pytest.mark.parametrize('mode', ['light', 'dark'])
-@pytest.mark.parametrize('size', [12, 14, 18, 24])
+@pytest.mark.parametrize('size', [13, 14, 16, 18])
 def test_headers_and_toolbar_controls_share_vertical_centers_at_every_font_size(window, mode, size):
     _, workspace = open_workspace(window)
     workspace.open_in_browser()
@@ -302,3 +302,61 @@ def test_headers_and_toolbar_controls_share_vertical_centers_at_every_font_size(
     finally:
         window._appearance_controller.cancel(window)
         settle(window)
+
+
+def test_drag_syncs_chat_layout_in_same_frame_without_window_remask(window, monkeypatch):
+    """拖动提交那一帧里对话列与输入卡同步落位，且不触发整窗重新遮罩。"""
+    splitter, workspace = open_workspace(window)
+    edge = workspace.divider
+    window._set_chat_mode(True)
+    settle(window)
+    for index in range(3):
+        window._start_message('user', f'所以对深圳来说，密集管控核心就这两天。{index}')
+        window._start_message('assistant', 'DeepSeek（深度求索）是一家中国 AI 公司。\n\n' + ('随宽度换行的正文。' * 12))
+    settle(window)
+
+    window_masks = []
+    frame_masks = []
+    orig_win_mask = window.window_resize.setMask
+    orig_frame_mask = window.main_panel_frame.setMask
+    monkeypatch.setattr(window.window_resize, 'setMask',
+                        lambda region: (window_masks.append(region), orig_win_mask(region)))
+    monkeypatch.setattr(window.main_panel_frame, 'setMask',
+                        lambda region: (frame_masks.append(region), orig_frame_mask(region)))
+
+    QTest.mousePress(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
+    splitter.request_resize(splitter.sizes()[0] - 140)
+    splitter.flush_resize()
+    assert window.transcript.width() == window.stage.width()
+    assert not window._compose_relayout.isActive()
+    assert not window_masks
+    assert not frame_masks
+    QTest.mouseRelease(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
+    settle(window)
+
+
+def test_drag_releases_offscreen_user_bubble_widths(window):
+    """挤窄会话列时，离屏的用户长气泡不能把内容区撑出视口并裁掉右缘。"""
+    splitter, workspace = open_workspace(window)
+    edge = workspace.divider
+    transcript = window.transcript
+    window._set_chat_mode(True)
+    settle(window)
+    with transcript.restore_batch():
+        for index in range(8):
+            window._start_message('user', f'所以对深圳来说，最直接影响市民出行的密集管控是这一周左右。第 {index} 条')
+            window._start_message('assistant', '回答正文：' + ('随宽度换行的正文。' * 30))
+    settle(window)
+    transcript.verticalScrollBar().setValue(transcript.verticalScrollBar().maximum())
+    QApplication.processEvents()
+
+    QTest.mousePress(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
+    splitter.request_resize(splitter.sizes()[0] - 320)
+    splitter.flush_resize()
+    QApplication.processEvents()
+    assert transcript.content.width() <= transcript.viewport().width()
+    assert transcript.rows.minimumSize().width() <= transcript.viewport().width()
+
+    QTest.mouseRelease(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
+    final_width = max(150, transcript.viewport().width())
+    assert [row._available_width for row in transcript.messages] == [final_width] * len(transcript.messages)

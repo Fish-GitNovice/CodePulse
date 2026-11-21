@@ -600,7 +600,7 @@ class BackgroundTaskDetail(QWidget):
         theme.style_widget(self.status, "color:@muted; font-size:12px; background:transparent;")
         header.addWidget(self.status, 0)
         self.copy_button = flat_button("", self.copy_output, "backgroundTaskCopy", size=24)
-        self.copy_button.setToolTip("复制定整段输出")
+        self.copy_button.setToolTip("复制完整输出")
         self.copy_button.setAccessibleName("复制后台任务输出")
         header.addWidget(self.copy_button, 0)
         # 这里不用叉号：标签页右上角已经有一个"关标签页"的叉，两个叉挨在一起

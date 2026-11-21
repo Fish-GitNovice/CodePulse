@@ -30,22 +30,36 @@ class ReferenceChrome:
         automation = getattr(w, '_automation_active', False)
         plugins = getattr(w, '_plugins_active', False)
         plugin_config = settings and bool(getattr(w._settings_dialog, '_plugin_id', None))
-        w.side_toggle.setChecked(w.navigation_sidebar.isHidden())
+        side_hidden = w.navigation_sidebar.isHidden()
+        if w.side_toggle.isChecked() != side_hidden:
+            w.side_toggle.setChecked(side_hidden)
         navigation = getattr(w, "sidebar_navigation", None)
         if navigation:
-            navigation.settings_destination.setChecked(settings and not plugin_config)
-        w.conversation_header.setVisible(not (embedded_settings or automation or plugins))
-        w.destination_title.setVisible(embedded_settings or automation or plugins)
-        w.destination_title.setText("插件 / 透明主题" if plugin_config else
-                                   "设置" if embedded_settings else
-                                   "定时任务" if automation else "插件")
-        if hasattr(w, 'schedules_button'):
+            dest_checked = settings and not plugin_config
+            if navigation.settings_destination.isChecked() != dest_checked:
+                navigation.settings_destination.setChecked(dest_checked)
+        show_dest = bool(embedded_settings or automation or plugins)
+        if w.conversation_header.isHidden() != show_dest:
+            w.conversation_header.setVisible(not show_dest)
+        if w.destination_title.isHidden() == show_dest:
+            w.destination_title.setVisible(show_dest)
+        dest_text = ("插件 / 透明主题" if plugin_config else
+                     "设置" if embedded_settings else
+                     "定时任务" if automation else "插件")
+        if w.destination_title.text() != dest_text:
+            w.destination_title.setText(dest_text)
+        if hasattr(w, 'schedules_button') and w.schedules_button.isChecked() != bool(automation):
             w.schedules_button.setChecked(automation)
-        if hasattr(w, 'plugins_button'):
-            w.plugins_button.setChecked(plugins or plugin_config)
-        w.file_workspace.toggle_button.setText('')
+        plugins_checked = bool(plugins or plugin_config)
+        if hasattr(w, 'plugins_button') and w.plugins_button.isChecked() != plugins_checked:
+            w.plugins_button.setChecked(plugins_checked)
+        if w.file_workspace.toggle_button.text():
+            w.file_workspace.toggle_button.setText('')
         count = len(w.file_workspace.paths)
-        w.file_workspace.toggle_button.setAccessibleDescription(f'右侧栏，已打开 {count} 个文件')
-        w.file_workspace.toggle_button.setEnabled(not (embedded_settings or automation or plugins))
+        desc = f'右侧栏，已打开 {count} 个文件'
+        if w.file_workspace.toggle_button.accessibleDescription() != desc:
+            w.file_workspace.toggle_button.setAccessibleDescription(desc)
+        if w.file_workspace.toggle_button.isEnabled() != (not show_dest):
+            w.file_workspace.toggle_button.setEnabled(not show_dest)
         # 面板打开时顶栏那枚开关让位给面板自己的标题栏按钮。
         w.file_workspace.sync_toggle_visibility()

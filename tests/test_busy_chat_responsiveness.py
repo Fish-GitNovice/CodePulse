@@ -375,7 +375,7 @@ def test_stream_batch_survives_theme_font_and_window_changes(window, qapp, appea
     before = current.body.toPlainText()
     with current._render_batch():
         current._render_text('\n\n## 新内容\n\n```python\nprint("done")\n```\n\n', live=False)
-        assert window._apply_settings(replace(window.preferences, theme=appearance, chat_font_size=24),
+        assert window._apply_settings(replace(window.preferences, theme=appearance, chat_font_size=18),
                                       changed_fields={'theme', 'chat_font_size'})
         window.resize(width, 900)
         window._layout_stage()
@@ -383,7 +383,7 @@ def test_stream_batch_survives_theme_font_and_window_changes(window, qapp, appea
     settle(qapp)
     assert current.body.toPlainText().startswith(before)
     assert 'print("done")' in current.body.toPlainText()
-    assert current.font_size == 24
+    assert current.font_size == 18
     assert current._defer_depth == 0
     assert not current._width_dirty and not current._footer_dirty
     assert current._available_width == view.viewport().width()

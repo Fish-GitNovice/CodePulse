@@ -708,7 +708,7 @@ def test_reused_conversation_delegate_follows_live_font_size(qapp, compact):
         typography.set_ui_font_size(14)
         original = render()
         assert render() == original
-        typography.set_ui_font_size(24)
+        typography.set_ui_font_size(18)
         assert render() != original
         typography.set_ui_font_size(14)
         assert render() == original
@@ -1243,7 +1243,9 @@ def test_sidebar_scrollbar_only_paints_while_hovered_without_shifting_content(cl
     enter(sidebar)
     assert bar.property('sidebarHovered')
     shown = thumb_color()
-    assert shown == theme.token_color('faint') and shown != hidden
+    assert shown == theme.token_color('scrollbar') and shown != hidden
+    if not theme.is_dark():
+        assert shown.name() == '#cccccc'
     # Header, nested lists and the settings footer all belong to the sidebar.
     for child in [client.new_button, client.recent_box.viewport(), client.sidebar_navigation.settings_destination]:
         enter(child)

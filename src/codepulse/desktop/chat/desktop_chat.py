@@ -301,6 +301,7 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
         self.setCursorWidth(0)
         # 这一下按下之后出来的选区是人有意拖/双击选的吗（点链接默认不是）。
         self._selection_is_intentional = False
+        self._last_reflow_width = None
         self.anchorClicked.connect(lambda url: open_workspace_link(self, url))
 
     def mouseReleaseEvent(self, event):
@@ -494,7 +495,10 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        reflow_tables(self.document(), self.viewport().width(), self.font())
+        width = self.viewport().width()
+        if width != self._last_reflow_width:
+            self._last_reflow_width = width
+            reflow_tables(self.document(), width, self.font())
         if self._hover_link is not None:
             self._hover_link_rects = self._link_line_rects(self._hover_link)
         self.resized.emit()
@@ -2997,6 +3001,7 @@ class ChatMessage(CodeCardMixin, QWidget):
                  literal=False, appearance=None):
         super().__init__(parent)
         self.role = role
+        self._typography_scale = typography.ui_scale()
         # 行级 QSS 必须赶在子控件之前落下。`apply_appearance` 里的那一笔写在构造
         # 之后，等于让 9 个已经各自带样式表的子控件再整树重解析一次——实测
         # 3.9 ms/条，而在空行上写同一份 STYLE 只要 0.15 ms。差别不是样式表多大，
@@ -3615,37 +3620,42 @@ class ChatMessage(CodeCardMixin, QWidget):
         if self.user_bubble is not None:
             bubble_margins = self.user_bubble.layout().contentsMargins()
             padding += bubble_margins.left()+bubble_margins.right()
-        # Keep the text's full advance width so punctuation never wraps merely
-        # because its ink is narrower. Balance its visible margins below.
-        # Assistant columns already occupy the full reading lane. Measuring
-        # their documents clones and lays out tool output for no width change.
-        width = (limit if self._generating or self.role == 'assistant' else
-                 max(40, natural_text_width(self.body)+padding+(0 if self.role == "user" else 4)))
-        if self.activity is not None and self.role != 'assistant':
-            width = max(width, self._activity_width()+column_margins.left()+column_margins.right())
-            if self.activity.has_reasoning():
-                width = limit
-        if self.summary_card is not None:
-            width = max(width, self.summary_card.sizeHint().width())
-        for button in self._code_buttons:
-            if not button.isHidden():
-                width = max(width, button.sizeHint().width()+60+padding)
-        # 页脚常驻日期后可能比短消息本身更宽。页脚只决定列的可用宽度，
-        # 不能把用户气泡一起撑大，否则短句两侧会留下不对称的空白。
-        content_width = width
-        if self.image_strip is not None:
-            count = len(self.image_thumbnails)
-            width = max(width, count*64+max(0, count-1)*6
-                        + column_margins.left()+column_margins.right())
-        width = max(width, self.footer.sizeHint().width())
-        width = min(limit, width) if self.role == "user" else limit
-        bubble_width = (min(content_width, width, user_limit)
-                        if self.user_bubble is not None else width)
-        self.column.setFixedWidth(width)
+        # Assistant columns always occupy the full reading lane (`limit`), so
+        # measuring natural/button/footer widths only matters for user bubbles.
+        if self.role == "user":
+            width = (limit if self._generating else
+                     max(40, natural_text_width(self.body) + padding))
+            if self.activity is not None:
+                width = max(width, self._activity_width() + column_margins.left() + column_margins.right())
+                if self.activity.has_reasoning():
+                    width = limit
+            if self.summary_card is not None:
+                width = max(width, self.summary_card.sizeHint().width())
+            for button in self._code_buttons:
+                if not button.isHidden():
+                    width = max(width, button.sizeHint().width() + 60 + padding)
+            # 页脚常驻日期后可能比短消息本身更宽。页脚只决定列的可用宽度，
+            # 不能把用户气泡一起撑大，否则短句两侧会留下不对称的空白。
+            content_width = width
+            if self.image_strip is not None:
+                count = len(self.image_thumbnails)
+                width = max(width, count * 64 + max(0, count - 1) * 6
+                            + column_margins.left() + column_margins.right())
+            width = max(width, self.footer.sizeHint().width())
+            width = min(limit, width)
+            bubble_width = (min(content_width, width, user_limit)
+                            if self.user_bubble is not None else width)
+        else:
+            width = limit
+            bubble_width = width
+        if (self.column.minimumWidth(), self.column.maximumWidth()) != (width, width):
+            self.column.setFixedWidth(width)
         if self.user_bubble is not None:
-            self.user_bubble.setFixedWidth(max(1, bubble_width))
+            target_bubble = max(1, bubble_width)
+            if (self.user_bubble.minimumWidth(), self.user_bubble.maximumWidth()) != (target_bubble, target_bubble):
+                self.user_bubble.setFixedWidth(target_bubble)
         if self.image_strip is not None:
-            self._reflow_images(max(1, width-column_margins.left()-column_margins.right()))
+            self._reflow_images(max(1, width - column_margins.left() - column_margins.right()))
         self.body.setLineWrapMode(QTextBrowser.LineWrapMode.FixedPixelWidth)
         wrap_width = max(1, bubble_width-padding)
         if self.body.lineWrapColumnOrWidth() != wrap_width:
@@ -4251,6 +4261,12 @@ class ChatTranscript(QScrollArea):
         self._solid_fade_key = None
         self.content = QWidget()
         self.content.setProperty('_codepulseDeferredTheme', True)
+        self.content._typography_visible_children = lambda: list(self._visible_messages())
+        self._appearance_slice_queue = None
+        self._appearance_slice_timer = QTimer(self)
+        self._appearance_slice_timer.setSingleShot(True)
+        self._appearance_slice_timer.setInterval(0)
+        self._appearance_slice_timer.timeout.connect(self._run_appearance_slice)
         self.rows = QVBoxLayout(self.content)
         self.rows.setContentsMargins(0, 16, 0, 10)
         self.rows.setSpacing(14)
@@ -4280,6 +4296,8 @@ class ChatTranscript(QScrollArea):
         # Early easing frames can still be inside the 24px bottom tolerance.
         # A streamed token must not pull an upward gesture back to the bottom.
         self.follow_bottom = value >= self.verticalScrollBar().maximum()-24 and not leaving_bottom
+        if self._live_resize and any(getattr(m, '_live_frozen', False) for m in self._visible_messages()):
+            self._relayout_rows(changed=(), transient=True)
         self._sync_visible_appearance()
         self._update_edge_fade()
         self._check_earlier_history()
@@ -4330,15 +4348,17 @@ class ChatTranscript(QScrollArea):
         self._syncing_appearance = True
         try:
             signature = message_appearance_signature(self.appearance)
+            scale = typography.ui_scale()
+            scaling = scaling_controller()
             # 进行中的一轮里，当前流式消息往往是最长的那条：逐条重贴照旧同步会
             # 把事件循环又独占十几到几十毫秒（见 `theme.refresh_widgets` 的
             # `yield_ms`）。主题切换期间（调用方传 smooth）逐条之间也 tick 一下
             # 切片阀——那把阀是整条重贴链（窗口 → 消息）共用的 8ms 节拍。
             yield_ms = 8 if smooth else None
             for message in self._visible_messages():
-                if getattr(message, '_appearance_signature', None) != signature:
-                    theme.refresh_widgets(message, yield_ms=yield_ms)
-                    message.apply_appearance(self.appearance, {'theme'})
+                if self._apply_message_appearance(
+                        message, self.appearance, None, scale=scale, scaling=scaling,
+                        signature=signature, full=True, yield_ms=yield_ms):
                     if slicer is not None:
                         slicer.tick()
         finally:
@@ -4594,12 +4614,19 @@ class ChatTranscript(QScrollArea):
                 reflow_all = False
                 self._live_stale = True
                 targets = list(self._visible_messages())
+                for message in targets:
+                    self._unfreeze_live_row(message)
+                self._release_offscreen_widths(targets, available)
             else:
+                self._unfreeze_all_live_rows()
                 targets = self.messages if reflow_all or changed is None else changed
+            any_row_changed = False
             for message in targets:
                 # Older rows arrive from an offscreen page with its own viewport
                 # width. Reflow them even when this viewport has not resized.
-                if reflow_all or adopt_width or message._available_width != available:
+                row_changed = reflow_all or adopt_width or message._available_width != available
+                if row_changed:
+                    any_row_changed = True
                     message.set_width(available)
                     # Commit the column/browser viewport width before measuring
                     # row heights; these nested layouts otherwise update later.
@@ -4608,6 +4635,8 @@ class ChatTranscript(QScrollArea):
                     if message.user_bubble is not None:
                         message.user_bubble.layout().activate()
                     message._fit_body()
+                if not row_changed and transient and not force:
+                    continue
                 # Rich documents can grow during the inner width/layout pass.
                 # Invalidate cached QWidgetItem hints from the column outward,
                 # even on the second pass where the width is already correct.
@@ -4624,12 +4653,64 @@ class ChatTranscript(QScrollArea):
                 # 于是跳过全量重排，离屏行永远停在旧宽度。
                 self._laid_out_width = available
             force = False
-            self.rows.invalidate()
-            self.rows.activate()
+            if any_row_changed or not transient or not self._laid_out_width:
+                self.rows.invalidate()
+                self.rows.activate()
             minimum = self.rows.minimumSize()
-            self.content.resize(max(self.viewport().width(), minimum.width()),
+            target_size = QSize(max(self.viewport().width(), minimum.width()),
                                 max(self.viewport().height(), minimum.height()))
-            self.rows.activate()
+            if self.content.size() != target_size:
+                self.content.resize(target_size)
+                self.rows.activate()
+
+    def _freeze_live_row(self, message):
+        if getattr(message, '_live_frozen', False):
+            return
+        height = message.height() if message.height() > 0 else message.sizeHint().height()
+        column = message.column
+        if column.minimumWidth() > 0:
+            column.setMinimumWidth(0)
+        bubble = message.user_bubble
+        if bubble is not None and bubble.minimumWidth() > 0:
+            bubble.setMinimumWidth(0)
+        message.row_layout.setEnabled(False)
+        message.column_layout.setEnabled(False)
+        if bubble is not None:
+            bubble.layout().setEnabled(False)
+        message.setFixedHeight(max(1, height))
+        message._live_frozen = True
+
+    @staticmethod
+    def _unfreeze_live_row(message):
+        if not getattr(message, '_live_frozen', False):
+            return
+        message._live_frozen = False
+        message.setMinimumHeight(0)
+        message.setMaximumHeight(16777215)
+        if message.user_bubble is not None:
+            message.user_bubble.layout().setEnabled(True)
+        message.column_layout.setEnabled(True)
+        message.row_layout.setEnabled(True)
+
+    def _unfreeze_all_live_rows(self):
+        for message in self.messages:
+            if getattr(message, '_live_frozen', False):
+                self._unfreeze_live_row(message)
+
+    def _release_offscreen_widths(self, visible, available):
+        """过渡宽度下，别让离屏行把内容区撑宽或被 content.resize 逐条重排。
+
+        离屏行在拖动中不换行（见 `begin_live_resize`）。若不锁住它们的内部布局并
+        放开最小宽度，内容区每次改宽都会沿 `rows` 级联触发全部历史行（及内部
+        `ChatTextBrowser`、代码块覆层、应用级事件过滤器）的缩放与布局计算；
+        把离屏行临时定高并冻结内部布局，仅保留外层高度供滚动条计高，松手那次
+        `_unfreeze_all_live_rows` + 全量 `set_width` 再统一收口。
+        """
+        shown = {id(message) for message in visible}
+        for message in self.messages:
+            if id(message) in shown:
+                continue
+            self._freeze_live_row(message)
 
     def _reading_anchor(self):
         """Keep the visible text, rather than a stale pixel scroll value."""
@@ -4693,6 +4774,9 @@ class ChatTranscript(QScrollArea):
         if updates:
             self.setUpdatesEnabled(False)
         self._restore_depth += 1
+        resizable = self.widgetResizable()
+        if resizable:
+            self.setWidgetResizable(False)
         try:
             yield
         finally:
@@ -4705,6 +4789,8 @@ class ChatTranscript(QScrollArea):
                     self._restore_reading_anchor(anchor)
                 self.follow_bottom = following
             finally:
+                if resizable:
+                    self.setWidgetResizable(True)
                 self._restore_depth -= 1
                 self._update_edge_fade()
                 if updates:
@@ -4873,6 +4959,88 @@ class ChatTranscript(QScrollArea):
         if message.role == 'user':
             self.navigationChanged.emit()
 
+    def _cancel_appearance_slice(self):
+        self._appearance_slice_timer.stop()
+        self._appearance_slice_queue = None
+
+    def _apply_message_appearance(self, message, preferences, fields, *, scale=None, scaling=None,
+                                  signature=None, full=False, yield_ms=None):
+        if not isValid(message):
+            return False
+        scale = typography.ui_scale() if scale is None else scale
+        scaling = scaling_controller() if scaling is None else scaling
+        signature = message_appearance_signature(preferences) if signature is None else signature
+        previous_sig = getattr(message, '_appearance_signature', None)
+        needs_scale = scaling is not None and getattr(message, '_typography_scale', scale) != scale
+        needs_msg = previous_sig != signature
+        if not needs_scale and not needs_msg:
+            return False
+        if needs_scale:
+            scaling.sync_deferred_subtree(message, message._typography_scale)
+            message._typography_scale = scale
+        if needs_msg:
+            theme_changed = ((previous_sig is None and full)
+                             or (previous_sig is not None
+                                 and (previous_sig[0] != signature[0] or previous_sig[-1] != signature[-1])))
+            if theme_changed:
+                theme.refresh_widgets(message, yield_ms=yield_ms)
+            apply_fields = fields
+            if apply_fields is None and previous_sig is not None:
+                font_changed = (message.font_size != preferences.chat_font_size
+                                or message.font_family != preferences.chat_font_family)
+                sync_fields = set()
+                if theme_changed:
+                    sync_fields.add('theme')
+                if font_changed:
+                    sync_fields.update(('chat_font_size', 'chat_font_family'))
+                apply_fields = sync_fields or None
+            if scaling is not None:
+                scaling.hold()
+            try:
+                message.apply_appearance(preferences, apply_fields)
+            finally:
+                if scaling is not None:
+                    scaling.release()
+        return True
+
+    def _apply_messages_held(self, messages, preferences, fields):
+        scale = typography.ui_scale()
+        scaling = scaling_controller()
+        signature = message_appearance_signature(preferences)
+        full = fields is None
+        for message in messages:
+            self._apply_message_appearance(
+                message, preferences, fields, scale=scale, scaling=scaling,
+                signature=signature, full=full)
+
+    def _run_appearance_slice(self):
+        queued = self._appearance_slice_queue
+        if not queued:
+            return
+        preferences, fields, pending, index = queued
+        signature = message_appearance_signature(preferences)
+        scale = typography.ui_scale()
+        scaling = scaling_controller()
+        full = fields is None
+        start = time.perf_counter()
+        processed = 0
+        while index < len(pending):
+            message = pending[index]
+            index += 1
+            if not self._apply_message_appearance(
+                    message, preferences, fields, scale=scale, scaling=scaling,
+                    signature=signature, full=full):
+                continue
+            processed += 1
+            if processed and (time.perf_counter() - start) * 1000 >= 8.0:
+                break
+        if index < len(pending):
+            self._appearance_slice_queue = (preferences, fields, pending, index)
+            self._appearance_slice_timer.start(0)
+        else:
+            self._appearance_slice_queue = None
+            self._schedule_scroll()
+
     def apply_appearance(self, preferences, fields=None, *, live=False, smooth=False,
                          slicer=None):
         """`fields` 见 :meth:`ChatMessage.apply_appearance`。
@@ -4893,8 +5061,11 @@ class ChatTranscript(QScrollArea):
         """
         previous = self.appearance
         self.appearance = preferences
-        self.viewport().invalidate_ground()
         full = fields is None or bool(fields & {"theme", "wallpaper_effects_enabled"})
+        touches_messages = fields is None or bool(fields & MESSAGE_APPEARANCE_FIELDS)
+        if live or touches_messages:
+            self._cancel_appearance_slice()
+        self.viewport().invalidate_ground()
         if full:
             self._apply_layout()
         width = preferences.scrollbar_width
@@ -4905,13 +5076,33 @@ class ChatTranscript(QScrollArea):
             # 拖动中：容器已经跟着变了，消息树留给松手后的那次完整落账。
             self._schedule_scroll()
             return
-        if fields is None or (fields & MESSAGE_APPEARANCE_FIELDS):
+        if touches_messages:
             fonts_changed = previous is None or any(
                 getattr(previous, name) != getattr(preferences, name)
                 for name in ('chat_font_size', 'chat_font_family'))
             if fonts_changed or fields is not None and not full:
-                for message in self.messages:
-                    message.apply_appearance(preferences, None if full else fields)
+                msg_fields = None if full else fields
+                top = self.window()
+                if not self.messages:
+                    pass
+                elif (top is not None and not top.isVisible()) or len(self.messages) <= 4:
+                    # 少量消息或无头测试：直接同步落完，即时可读且没有额外定时器开销。
+                    self._apply_messages_held(self.messages, preferences, msg_fields)
+                elif self.isVisible():
+                    visible = list(self._visible_messages())
+                    self._apply_messages_held(visible, preferences, msg_fields)
+                    visible_set = set(visible)
+                    remaining = [m for m in self.messages if m not in visible_set]
+                    if len(remaining) <= 4:
+                        self._apply_messages_held(remaining, preferences, msg_fields)
+                    elif remaining:
+                        self._appearance_slice_queue = (preferences, msg_fields, remaining, 0)
+                        self._appearance_slice_timer.start(0)
+                else:
+                    # 对话区被设置页盖住时不再在点击那一帧同步重排整段长对话：
+                    # 改成 8ms 分片在事件循环空闲时补齐，切回对话时 showEvent 优先补可见行。
+                    self._appearance_slice_queue = (preferences, msg_fields, list(self.messages), 0)
+                    self._appearance_slice_timer.start(0)
             else:
                 if slicer is None and smooth:
                     slicer = theme.ThemeSlicer(8)
@@ -4975,6 +5166,7 @@ class ChatTranscript(QScrollArea):
         self._schedule_scroll()
 
     def clear(self):
+        self._cancel_appearance_slice()
         self._wheel_scroll.stop()
         self._scroll_timer.stop()
         self._reading_position = None
@@ -5138,6 +5330,7 @@ class ChatTranscript(QScrollArea):
         if not self._live_resize:
             return
         self._live_resize = False
+        self._unfreeze_all_live_rows()
         if not self._live_stale:
             return
         self._live_stale = False
@@ -5388,8 +5581,9 @@ class MessageNavigator(QWidget):
         height = self.height()
         y = max(12, (available_height - height) // 2)
         x = max(0, right_edge - self.width())
-        self.move(x, y)
-        self.raise_()
+        if (self.x(), self.y()) != (x, y):
+            self.move(x, y)
+            self.raise_()
 
     def _index_at(self, y: int) -> int:
         if not self._entries:
@@ -5525,14 +5719,13 @@ class MessageNavigator(QWidget):
             for index in range(len(self._entries)):
                 middle = index * self._spacing + self._spacing / 2
                 if index == self._active:
-                    painter.setBrush(theme.token_color("ink") if theme.is_dark()
-                                     else QColor(Qt.GlobalColor.black))
+                    painter.setBrush(theme.token_color("ink" if theme.is_dark() else "ink_soft"))
                     width = NAV_DASH_ACTIVE_W
                 elif self._rail_hovered and index == self._hovered:
                     painter.setBrush(theme.token_color("muted"))
                     width = NAV_DASH_HOVER_W
                 else:
-                    painter.setBrush(theme.token_color("border_strong"))
+                    painter.setBrush(theme.token_color("border_strong" if theme.is_dark() else "line_strong"))
                     width = NAV_DASH_W
                 # Keep the right edge fixed as a hovered dash grows leftward.
                 left = self.width() - NAV_DASH_RIGHT_INSET - width

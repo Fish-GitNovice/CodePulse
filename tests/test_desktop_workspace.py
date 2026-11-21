@@ -789,7 +789,7 @@ def test_document_scrollbars_match_transcript_geometry_hover_and_fade(window, qa
         assert (bar.width() - handle.right() - 1 if orientation == Qt.Orientation.Vertical else
                 bar.height() - handle.bottom() - 1) == RevealScrollBar.HANDLE_RIGHT_GAP
         assert bar.FADE_MS == window.transcript.verticalScrollBar().FADE_MS
-        colors = {QColor(theme.token(name)).rgb() for name in ('faint', 'muted')}
+        colors = {QColor(theme.token(name)).rgb() for name in ('scrollbar', 'scrollbar_hover')}
 
         def visible_pixels():
             image = bar.grab().toImage()
@@ -810,12 +810,12 @@ def test_document_scrollbars_match_transcript_geometry_hover_and_fade(window, qa
         QApplication.sendEvent(bar, QEnterEvent(QPointF(handle.center()), QPointF(handle.center()),
                                               QPointF(bar.mapToGlobal(handle.center()))))
         QTest.qWait(bar.FADE_MS + 40)
-        assert bar.ink_token() == 'muted'
+        assert bar.ink_token() == 'scrollbar_hover'
         ink, ratio = visible_pixels()
         assert ink >= round(4 * ratio)
         bar.sync_handle_hover(QPoint(0, handle.center().y()) if orientation == Qt.Orientation.Vertical
                               else QPoint(handle.center().x(), 0))
-        assert bar.ink_token() == 'faint'
+        assert bar.ink_token() == 'scrollbar'
         bar.setSliderDown(True)
         QTest.mouseMove(preview.viewport(), preview.viewport().rect().center())
         QApplication.sendEvent(bar, QEvent(QEvent.Type.Leave))
@@ -844,7 +844,7 @@ def test_workspace_scrollbar_grab_width_follows_transcript_setting(window):
     workspace = window.file_workspace
     workspace.paginated_preview = PaginatedPreview(workspace.pages)
     workspace.pages.addWidget(workspace.paginated_preview)
-    for width in (28, 10):
+    for width in (16, 10):
         window._apply_settings(replace(window.preferences, scrollbar_width=width),
                                changed_fields={'scrollbar_width'})
         for area in (workspace.document_preview, workspace.text, workspace.document_text,
@@ -863,7 +863,7 @@ def test_workspace_scrollbar_grab_width_follows_transcript_setting(window):
 def test_document_scrollbars_overlay_content_without_edge_strips(window, qapp, mode):
     from dataclasses import replace
 
-    window._apply_settings(replace(window.preferences, theme=mode, scrollbar_width=28),
+    window._apply_settings(replace(window.preferences, theme=mode, scrollbar_width=16),
                            changed_fields={'theme', 'scrollbar_width'})
     workspace = window.file_workspace
     fill = '#e0e7ed' if mode == 'light' else '#303842'

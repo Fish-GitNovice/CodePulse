@@ -378,4 +378,4 @@ class McpToolsSection:
                         "（配置文件可能已被外部改动）")
             return
         self.refresh()
-        self.notify(f"已{'启用' if enabled else '停用'} {row['name']}，下一条消息生效")
+        self.notify(f"保存成功 · 已{'启用' if enabled else '停用'} {row['name']}，下一条消息生效")

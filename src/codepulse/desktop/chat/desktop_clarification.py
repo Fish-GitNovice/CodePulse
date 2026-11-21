@@ -356,6 +356,8 @@ class ClarificationCard(QWidget):
             field.ensureCursorVisible()
 
     def update_submit(self, *_):
+        if self._disposed:
+            return
         typed = bool(self.answer_field.toPlainText().strip())
         self.submit_button.setEnabled(self.options.checkedId() >= 0 or typed)
         # 选了具体选项后，页脚回到"选择一项"的说法；只有"其他"才提示去哪里写字。

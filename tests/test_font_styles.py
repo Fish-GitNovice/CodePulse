@@ -138,8 +138,8 @@ def test_interface_family_stays_separate_from_reading_and_code_across_refreshes(
     label = next(label for label in page.findChildren(QLabel) if label.text() == '字号大小')
     menu = GlassSessionPopup(window, [('打开文件夹', lambda: None)])
     try:
-        for size, family, mode in [(12, 'Segoe UI', 'light'), (24, typography.FONT_FAMILY, 'dark'),
-                                   (18, 'Segoe UI', 'light')]:
+        for size, family, mode in [(13, 'Segoe UI', 'light'), (18, typography.FONT_FAMILY, 'dark'),
+                                   (16, 'Segoe UI', 'light')]:
             window._apply_appearance(replace(window.preferences, chat_font_family=family, chat_font_size=size))
             window.apply_theme(mode)
             refresh_popup_fonts(menu)

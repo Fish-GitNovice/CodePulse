@@ -395,12 +395,12 @@ def test_failed_settings_save_keeps_the_draft_open(window, monkeypatch):
     page = window._settings_dialog
     from codepulse.desktop.settings.desktop_settings_widgets import FontSizeChoice
     count = page.findChild(FontSizeChoice, "appearance_chat_font_size")
-    count.setValue(21)
+    count.setValue(18)
     monkeypatch.setattr(desktop_panels, "save_window_preferences", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
     page.accept()
     settle(window)
     assert window._settings_dialog is page
-    assert count.value() == 21
+    assert count.value() == 18
     feedback = page.findChild(QLabel, "settingsFeedback")
     assert "disk full" in feedback.text()
 

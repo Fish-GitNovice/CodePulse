@@ -37,23 +37,31 @@ class WindowResizeFrame(QWidget):
         self.setStyleSheet('QWidget#windowResizeFrame { background:transparent; border:0; }')
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._sync_key = None
         window.installEventFilter(self)
         self.sync_geometry()
 
     def sync_geometry(self):
         if self.host.isMaximized() or self.host.isFullScreen():
             self._end_drag()
+            self._sync_key = None
             self.hide()
             return
         bounds = self.host.rect()
+        navigation = getattr(self.host, 'navigation_resize', None)
+        nav_rect = (navigation.geometry().getRect()
+                    if navigation is not None and not navigation.isHidden() else None)
+        key = (bounds.getRect(), nav_rect)
+        if key == self._sync_key and not self.isHidden():
+            return
+        self._sync_key = key
         self.setGeometry(bounds)
         # Only the outer ring takes mouse events. Menus, editors and panel
         # splitters in the interior remain ordinary child-widget targets.
         border = self.BORDER
         region = QRegion(bounds).subtracted(QRegion(bounds.adjusted(border, border, -border, -border)))
-        navigation = getattr(self.host, 'navigation_resize', None)
-        if navigation is not None and not navigation.isHidden():
-            region = region.subtracted(QRegion(navigation.geometry()))
+        if nav_rect is not None:
+            region = region.subtracted(QRegion(*nav_rect))
         self.setMask(region)
         self.show()
         self.raise_()

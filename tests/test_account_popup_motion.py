@@ -45,7 +45,7 @@ def surface(popup):
 
 
 @pytest.mark.parametrize("mode", [theme.LIGHT, theme.DARK])
-@pytest.mark.parametrize("font_size,width", [(14, 220), (14, 390), (20, 340)])
+@pytest.mark.parametrize("font_size,width", [(14, 220), (14, 390), (18, 340)])
 def test_account_menu_slides_up_without_horizontal_or_size_jumps(host, mode, font_size, width):
     window, chip = host
     theme.set_theme(mode)

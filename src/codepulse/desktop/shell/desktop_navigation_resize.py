@@ -26,7 +26,7 @@ class NavigationResizeHandle(QWidget):
 
     def __init__(self, window):
         super().__init__(window)
-        self.window = window
+        self.host_window = window
         self.sidebar = window.navigation_sidebar
         self.expanded_width = self.sidebar.width()
         self._drag = None
@@ -37,6 +37,7 @@ class NavigationResizeHandle(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAccessibleName('调整左侧面板宽度')
         self.setAccessibleDescription('拖动调整宽度；缩到默认宽度后再向左拖过一半收起；向右拖过一半展开；Esc 取消')
+        self._sync_key = None
         window.installEventFilter(self)
         self.sidebar.installEventFilter(self)
         self.sync_geometry()
@@ -50,20 +51,29 @@ class NavigationResizeHandle(QWidget):
         return 1160 + max(0, self.expanded_width - self.DEFAULT_WIDTH)
 
     def sync_geometry(self):
-        bar = getattr(self.window, 'window_bar', None)
+        bar = getattr(self.host_window, 'window_bar', None)
         top = bar.geometry().bottom() + 1 if bar is not None else self.sidebar.y()
-        edge = (self.CLOSED_INSET if self.sidebar.isHidden() else
-                self.sidebar.mapTo(self.window, QPoint(self.sidebar.width(), 0)).x() - 1)
+        hidden = self.sidebar.isHidden()
+        edge = (self.CLOSED_INSET if hidden else
+                self.sidebar.mapTo(self.host_window, QPoint(self.sidebar.width(), 0)).x() - 1)
+        rect = (edge, top, self.HIT_WIDTH, max(0, self.host_window.height() - top - 8))
+        key = (rect, hidden)
+        if key == self._sync_key and not self.isHidden():
+            return
+        self._sync_key = key
         # Leave the outer window corners free for native window resizing.
-        self.setGeometry(edge, top, self.HIT_WIDTH, max(0, self.window.height() - top - 8))
-        self.setToolTip('向右拖过侧栏宽度的一半以展开' if self.sidebar.isHidden() else
+        self.setGeometry(*rect)
+        self.setToolTip('向右拖过侧栏宽度的一半以展开' if hidden else
                         '拖动调整宽度，缩到默认宽度后再向左拖过一半以收起')
         self.raise_()
         self.show()
 
     def eventFilter(self, watched, event):
         kind = event.type()
-        if watched is self.window and kind == QEvent.Type.WindowDeactivate:
+        host = getattr(self, "host_window", None)
+        if host is None:
+            return super().eventFilter(watched, event)
+        if watched is host and kind == QEvent.Type.WindowDeactivate:
             self.cancel_drag()
         if kind in (QEvent.Type.Resize, QEvent.Type.Move, QEvent.Type.Show,
                     QEvent.Type.Hide, QEvent.Type.LayoutRequest):
@@ -128,7 +138,7 @@ class NavigationResizeHandle(QWidget):
     def _present(self, closed, width):
         self.sidebar.setFixedWidth(width)
         self.sidebar.setVisible(not closed)
-        self.window.layout().activate()
+        self.host_window.layout().activate()
         self.sync_geometry()
 
     def mouseReleaseEvent(self, event):
@@ -141,12 +151,12 @@ class NavigationResizeHandle(QWidget):
         self._end_drag()
         self.sidebar.setFixedWidth(self.expanded_width)
         if drag.closed != drag.initial_closed:
-            self.window._set_sidebar_visible(opening)
+            self.host_window._set_sidebar_visible(opening)
         else:
             # Failed gestures preserve both visibility and the saved preference.
             self.sidebar.setVisible(opening)
-            QTimer.singleShot(0, self.window, self.window._layout_stage)
-        self.window.layout().activate()
+            QTimer.singleShot(0, self.host_window, self.host_window._layout_stage)
+        self.host_window.layout().activate()
         self.sync_geometry()
         event.accept()
 

@@ -110,6 +110,8 @@ class ModelPickerDialog(GlassDialog):
         layout.addLayout(footer)
 
         self._fill()
+        self._list.itemChanged.connect(lambda *_: self._sync_count())
+        self._search.textChanged.connect(lambda *_: self._sync_count())
         from codepulse.desktop.settings.desktop_settings_style import finish_surface
         finish_surface(self, sheet=True)
         self.resize(ui_px(PICKER_WIDTH), ui_px(PICKER_HEIGHT))
@@ -153,10 +155,15 @@ class ModelPickerDialog(GlassDialog):
                 if self._list.item(row).checkState() == Qt.CheckState.Checked]
 
     def _sync_count(self):
-        total = len(self._visible_items())
+        visible = self._visible_items()
+        visible_checked = sum(1 for item in visible if item.checkState() == Qt.CheckState.Checked)
+        total = self._list.count()
         chosen = len(self._checked())
-        self._toggle_all.setText("取消全选" if chosen else "全选")
-        self._status.setText(f"已选 {chosen} / {total}")
+        self._toggle_all.setText("取消全选" if visible_checked else "全选")
+        if len(visible) == total:
+            self._status.setText(f"已选 {chosen} / {total}")
+        else:
+            self._status.setText(f"已选 {chosen} / {total}（当前显示 {visible_checked} / {len(visible)}）")
         self._accept_button.setEnabled(bool(chosen))
 
     def _accept(self):

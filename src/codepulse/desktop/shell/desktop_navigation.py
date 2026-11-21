@@ -232,9 +232,9 @@ class ConversationDelegate(QStyledItemDelegate):
         elif compact and stamp:
             stamp_width = self._detail_metrics.horizontalAdvance(stamp)
             # 时间和菜单共用右侧区域，切换时保持标题宽度不变。
-            stamp_right = area.right() - 6
-            # 小号时间完整显示；标题在它左侧渐隐，保留一段呼吸空间。
-            reserve = round(area.right() - stamp_right + stamp_width) + typography.ui_px(10)
+            stamp_right = area.right() - 8
+            # 小号时间完整显示；标题在它左侧渐隐，留出干净呼吸缝。
+            reserve = round(area.right() - stamp_right + stamp_width) + typography.ui_px(14)
         else:
             reserve = 36 if compact or show_menu else 12
         top = area.top() + (0 if compact else typography.ui_px(4))
@@ -271,7 +271,7 @@ class ConversationDelegate(QStyledItemDelegate):
         typography.draw_sidebar_text(
             painter, title_rect, title,
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextSingleLine,
-            fade_width=typography.ui_px(18) if compact and title_metrics.horizontalAdvance(title) > title_width else 0)
+            fade_width=typography.ui_px(22) if compact and title_metrics.horizontalAdvance(title) > title_width else 0)
         painter.restore()
         if compact and stamp and not show_menu and not show_running:
             painter.setFont(self._detail_font)

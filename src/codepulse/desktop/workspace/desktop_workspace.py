@@ -5,6 +5,7 @@ from pathlib import Path
 from contextlib import nullcontext
 from functools import lru_cache
 import shutil
+import time
 
 from PySide6.QtCore import (QByteArray, QDir, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt,
                             QThreadPool, QTimer, Slot)
@@ -580,8 +581,9 @@ class WorkspaceFiles(QWidget):
         self.search.textChanged.connect(self._filter)
         self.file_model.setNameFilterDisables(False)
         layout.addWidget(self.tree, 1)
-        find = QShortcut(QKeySequence('Ctrl+F'), self, activated=self.find)
-        find.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        if not hasattr(owner, "code_find"):
+            find = QShortcut(QKeySequence('Ctrl+F'), self, activated=self.find)
+            find.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.root = None
 
     def find(self):
@@ -594,7 +596,7 @@ class WorkspaceFiles(QWidget):
     def sync_project(self, root):
         if self.root != root:
             self.root = root
-            preview = getattr(self, "_html_preview_page", None)
+            preview = getattr(self.owner, "_html_preview_page", None)
             if preview is not None:
                 preview.root = root
             self.search.clear()
@@ -753,6 +755,7 @@ class WorkspaceSplitter(QSplitter):
         self._resize_timer.setSingleShot(True)
         self._resize_timer.setInterval(16)
         self._resize_timer.timeout.connect(self.flush_resize)
+        self._last_flush_at = 0.0
         self.setChildrenCollapsible(False)
         # Qt extends the grab area across the adjoining panes for thin handles.
         # Keep the surfaces flush; WorkspaceEdge paints the separator itself.
@@ -893,10 +896,12 @@ class WorkspaceSplitter(QSplitter):
         """Keep only the latest pointer position for the next live resize frame."""
         self._pending_position = int(position)
         if not self._resize_timer.isActive():
-            self._resize_timer.start()
+            elapsed_ms = (time.monotonic() - self._last_flush_at) * 1000.0
+            self._resize_timer.start(max(0, round(16 - elapsed_ms)))
 
     def flush_resize(self):
         self._resize_timer.stop()
+        self._last_flush_at = time.monotonic()
         position, self._pending_position = self._pending_position, None
         if (position is not None and self.count() > 1 and not self.widget(1).isHidden()
                 and not getattr(self.widget(1), 'expanded', False)):
@@ -908,6 +913,11 @@ class WorkspaceSplitter(QSplitter):
                 # 出一张和新宽度对得上的图。
                 self._freeze_panel()
                 self.moveSplitter(position, 1)
+                # 对话舞台（输入卡、阅读栏可见行、导航条）与分隔条在同一帧同步落位，
+                # 并停掉 `_compose_relayout` 定时器，避免下一拍再重排、重绘第二遍。
+                layout_stage = getattr(self.host, '_layout_stage', None)
+                if callable(layout_stage):
+                    layout_stage()
                 # 逐帧改宽时，内容区新长出来的那条可能收不到 paint 事件（面板自己
                 # 声明了 opaque，子控件的地理位置又没变）；显式把面板和 body 一起
                 # 标脏，让面板的底 + `CanvasPane` 的底当帧补上，别留给下一帧去漏桌面。
@@ -920,13 +930,14 @@ class WorkspaceSplitter(QSplitter):
                 # 却还没画的那一下，窗口合成拿到的就是一片透明——透出来的是桌面
                 # （连桌面图标一起）。`repaint()` 同步把这一帧画完再返回，绘制
                 # 本来就要做，只是从事件队列末尾提到提交这一帧里。
+                # 非最大化状态下 `panel` 不带 `WA_OpaquePaintEvent`，`panel.repaint()`
+                # 会触发同一次窗口背板提交，连同已布局的 `stage` 一起落屏；仅在面板
+                # 自身不透明（最大化）时才补一次 `stage.repaint()`，防止同帧画两遍。
                 panel.repaint()
-                # 反方向同样：面板变窄时会话列长出来的那一竖条也是新的像素。
-                # 只画这条，不整块重画会话区——拖动中这块的成本要留在预算里。
-                grown = self.sizes()[0] - before
                 stage = getattr(self.host, 'stage', None)
-                if grown > 0 and stage is not None:
-                    stage.repaint(QRect(before, 0, grown, stage.height()))
+                if (self.sizes()[0] != before and stage is not None
+                        and panel.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)):
+                    stage.repaint()
 
     def cancel_resize(self):
         self._resize_timer.stop()
@@ -1033,10 +1044,12 @@ class FileWorkspace(QWidget):
         self.setMinimumWidth(WORKSPACE_MIN_WIDTH)
         self.setMaximumWidth(16_777_215)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
-        # 主题切换的延迟边界：面板藏在屏幕外时（聊天模式的常态），refresh_widgets
-        # 不要再下钻这棵 174+ 控件的子树逐个重抛光；showEvent 里一次性补齐。
+        # 主题与字号切换的延迟边界：面板藏在屏幕外时（聊天模式的常态），refresh_widgets
+        # 与字号缩放不要再下钻这棵 174+ 控件的子树逐个重抛光；showEvent 里一次性补齐。
         self.setProperty('_codepulseDeferredTheme', True)
         self.dark = theme.is_dark()
+        from codepulse.desktop.theme.desktop_scaling import mark_deferred_typography
+        mark_deferred_typography(self)
         self.explorer_enabled = False
         self._compact_explorer = False
         self._home_tree = False
@@ -3207,13 +3220,15 @@ class FileWorkspace(QWidget):
     def showEvent(self, event):
         self._sync_surface_opacity()
         super().showEvent(event)
-        # 隐藏期间错过了主题切换（见 sync_theme / _codepulseDeferredTheme）：
-        # 上屏前把登记过的样式模板和调色板一次性补齐，否则面板会以旧档位
-        # 配色闪一帧。refresh_widgets 以 self 为根时不会跳过自己。
+        # 隐藏期间错过了主题或字号切换（见 sync_theme / _codepulseDeferredTheme）：
+        # 上屏前把登记过的样式模板、调色板和字号一次性补齐，否则面板会以旧档位
+        # 闪一帧。refresh_widgets 以 self 为根时不会跳过自己。
         if (self.dark != theme.is_dark()
                 or getattr(self, '_animation_palette', None) != theme.animation_enabled()):
             theme.refresh_widgets(self)
             self.apply_palette()
+        from codepulse.desktop.theme.desktop_scaling import sync_deferred_typography_on_show
+        sync_deferred_typography_on_show(self)
         self._fit_divider()
 
     def _fit_divider(self):

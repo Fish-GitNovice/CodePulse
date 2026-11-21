@@ -420,7 +420,14 @@ class CodeFind(QWidget):
         self.hide()
         self.shortcut = QShortcut(QKeySequence.StandardKey.Find, owner)
         self.shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self.shortcut.activated.connect(self.open)
+        self.shortcut.activated.connect(self._activate_shortcut)
+
+    def _activate_shortcut(self):
+        owner = self.owner
+        if not owner.viewer.isHidden() and owner.pages.currentWidget() is getattr(owner, 'workspace_page', None):
+            owner.workspace_page.find()
+            return
+        self.open()
 
     def open(self):
         owner = self.owner
@@ -431,7 +438,7 @@ class CodeFind(QWidget):
             owner.view_modes.setCurrentIndex(1)
             page = owner.pages.currentWidget()
         if owner.viewer.isHidden() or page not in (
-            owner.text, owner.document_preview, owner.changes_page
+            owner.text, owner.document_preview, owner.document_text, owner.changes_page
         ):
             return
         self.show()

@@ -989,7 +989,7 @@ def build_navigation(n):
     header = QWidget()
     header_layout = QVBoxLayout(header)
     header_layout.setContentsMargins(12, 0, 12, 0)
-    header_layout.setSpacing(8)
+    header_layout.setSpacing(4)
     from codepulse.desktop.shell.desktop_shell import WORKSPACE_HEADER_HEIGHT
     n.sidebar_header = QWidget()
     n.sidebar_header.setObjectName('sidebarHeader')
@@ -1001,20 +1001,20 @@ def build_navigation(n):
     brand.addStretch()
     header_layout.addWidget(n.sidebar_header)
     w.new_button.deleteLater()
-    w.new_button = NavigationButton("新任务", "plus", elevated=True)
+    w.new_button = NavigationButton("新任务", "plus", elevated=True, compact=True)
     w.new_button.clicked.connect(n.new_chat)
     w.new_button.setObjectName("aetherNewChat")
-    w.new_button.setFixedHeight(42)
+    w.new_button.setFixedHeight(36)
     w.new_button.setProperty("navigationGlyph", "plus")
     header_layout.addWidget(w.new_button)
-    w.schedules_button = NavigationButton("定时任务", "clock")
+    w.schedules_button = NavigationButton("定时任务", "clock", compact=True)
     w.schedules_button.setObjectName("aetherSchedules")
     w.schedules_button.setCheckable(True)
     w.schedules_button.setProperty("navigationGlyph", "clock")
     w.schedules_button.setAccessibleName("定时任务")
     w.schedules_button.clicked.connect(w._open_automation)
     header_layout.addWidget(w.schedules_button)
-    w.plugins_button = NavigationButton("插件", "settings_tools")
+    w.plugins_button = NavigationButton("插件", "settings_tools", compact=True)
     w.plugins_button.setObjectName("aetherPlugins")
     w.plugins_button.setCheckable(True)
     w.plugins_button.setProperty("navigationGlyph", "settings_tools")
@@ -1227,7 +1227,7 @@ def refresh_navigation(n):
         "QPushButton#aetherNav:checked { background:@sidebar_selected; color:@ink_soft; }"
         "QPushButton#aetherNewChat { background:@sheet; border:1px solid @border; border-radius:11px; padding:8px 10px; font-size:14px; text-align:left; }"
         "QPushButton#aetherNewChat:hover { border-color:@border_strong; }"
-        "QLabel#brand { font-size:17px; font-weight:700; }"
+        "QLabel#brand { font-size:15px; font-weight:700; }"
         "QPushButton#sideTool { border:0; border-radius:6px; padding:0; background:transparent; }"
         "QPushButton#sideTool:hover { background:@sidebar_hover; }"
         "QPushButton#sideTool:focus { background:@sidebar_hover; }"

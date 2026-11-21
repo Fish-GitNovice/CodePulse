@@ -873,7 +873,10 @@ class ProviderEditor:
             return None
         if not text.isdigit() or int(text) <= 0:
             raise ConfigError(f"{title}必须是正整数（留空表示按模型自动推断）。")
-        return int(text)
+        value = int(text)
+        if value > 10_000_000:
+            raise ConfigError(f"{title}不能超过 10000000（留空表示按模型自动推断）。")
+        return value
 
     def _apply_advanced_state(self, state):
         if state is None or not self._advanced_built:
@@ -1457,6 +1460,7 @@ class ProviderEditor:
         else:
             self._model_labels.pop(model, None)
         self._update_save()
+        self._queue_save(500)
 
     def _rename_model(self, old, field):
         """改模型 ID：就地换掉，重名或留空则退回原值。"""
@@ -1696,6 +1700,9 @@ class ProviderEditor:
             if advanced is not None:
                 changes.update(advanced)
             updated = replace(cfg, **changes)
+            if (updated.context_window is not None and updated.max_output_tokens is not None
+                    and updated.max_output_tokens > updated.context_window):
+                raise ConfigError(f'模型 {model} 的输出上限（{updated.max_output_tokens}）不能大于上下文窗口（{updated.context_window}）。')
             if updated.thinking is False and not can_disable_thinking(updated):
                 raise ConfigError(f'模型 {model} 不支持关闭思考，请选择使用模型默认或开启。')
             result.append(updated)
@@ -1782,6 +1789,8 @@ class ProviderEditor:
         self._empty_removal = False
         self._status.setText(f"已添加 {len(added)} 个模型。")
         self._render_models()
+        if not self._deferred:
+            self._accept()
 
     def _own_job(self, job, done, signal):
         signal.connect(done)

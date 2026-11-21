@@ -913,9 +913,15 @@ class CodeCardMixin:
         整块卡片和复制图标，一篇讲解下来就是十几个空荡荡的框。它按行内
         代码渲染成一枚芯片即可，复制整条消息本来就够用。
         """
+        document = self.body.document()
         if ranges is None:
             ranges = self._code_block_ranges()
-        document = self.body.document()
+        cache_key = (document, document.revision(), len(self._md_text),
+                     tuple(len(source) for source in self._sealed_md_sources),
+                     tuple(ranges))
+        cached = getattr(self, "_framed_blocks_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
         blocks = self._fence_blocks(include_open=True)
         used = [False] * len(blocks)
         framed = []
@@ -938,6 +944,7 @@ class CodeCardMixin:
             used[match] = True
             cursor = match + 1
             framed.append((begin, finish, blocks[match][0] or 'text'))
+        self._framed_blocks_cache = (cache_key, framed)
         return framed
 
     @staticmethod
@@ -1274,6 +1281,14 @@ class CodeCardMixin:
             self._pending_code.hide()
         self.body._code_cards = cards
         self._apply_code_reveal()
+        # 行内代码芯片是文档字符区间，只随文档内容（revision / fenced）变；
+        # 拖动改宽仅改变 viewport().size() 时直接复用，不再重扫全文段落。
+        inline_key = (document, document.revision(), self._md_pending, tuple(ranges))
+        cached_inline = getattr(self, "_inline_codes_cache", None)
+        if cached_inline is not None and cached_inline[0] == inline_key:
+            self.body._inline_codes = cached_inline[1]
+            self.body.viewport().update()
+            return
         # 冻结区的芯片判定不会变，只重扫活尾所在的块。逐块枚举全文档在 140 个
         # 代码块的回答里每帧要跑上万次 fragment 访问。
         checkpoint = 0
@@ -1328,6 +1343,7 @@ class CodeCardMixin:
         if checkpoint > start:
             self._inline_scan = (document, checkpoint,
                                  [span for span in inline if span[1] <= checkpoint])
+        self._inline_codes_cache = (inline_key, inline)
         self.body._inline_codes = inline
         self.body.viewport().update()
 

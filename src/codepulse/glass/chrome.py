@@ -436,10 +436,18 @@ class PromptEdit(ChatPlainTextEdit):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
             self.submitted.emit()
             event.accept()
-        elif event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down) and not self._navigate_history(event.key()):
-            super().keyPressEvent(event)
+        elif (event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down)
+              and self._at_history_edge(event.key())
+              and self._navigate_history(event.key())):
+            event.accept()
+            return
         else:
             super().keyPressEvent(event)
+
+    def _at_history_edge(self, key):
+        cursor = QTextCursor(self.textCursor())
+        move = QTextCursor.MoveOperation.Up if key == Qt.Key.Key_Up else QTextCursor.MoveOperation.Down
+        return not cursor.movePosition(move)
 
     def _complete_command(self):
         """Tab completes the first matching slash command when one applies."""

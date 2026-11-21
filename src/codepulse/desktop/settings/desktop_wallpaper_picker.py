@@ -56,6 +56,11 @@ def build_wallpaper_section(parent, *, option, window, builder, commit,
     def apply(selection: str, *, fit=None) -> bool:
         """改草稿 → 提交 → 失败就回滚草稿，别让界面显示一个没生效的壁纸。"""
         previous = state["selection"]
+        previous_fit = builder._background_fit
+        previous_position = builder._background_position
+        previous_zoom = builder._background_zoom
+        previous_focus_x = builder._background_focus_x
+        previous_focus_y = builder._background_focus_y
         state["selection"] = selection
         builder._background_selection = selection
         if fit is not None:
@@ -69,6 +74,11 @@ def build_wallpaper_section(parent, *, option, window, builder, commit,
             return True
         state["selection"] = previous
         builder._background_selection = previous
+        builder._background_fit = previous_fit
+        builder._background_position = previous_position
+        builder._background_zoom = previous_zoom
+        builder._background_focus_x = previous_focus_x
+        builder._background_focus_y = previous_focus_y
         refresh()
         return False
 

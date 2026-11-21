@@ -106,7 +106,7 @@ def build_settings(builder):
     # QWidget 的样式表底色要这个属性才真画：没有它，`background:@nav`
     # 会被当成透明，左侧继续露出窗底的灰。
     navigation.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-    navigation.setFixedWidth(204)
+    navigation.setFixedWidth(ui_px(204))
     nav = QVBoxLayout(navigation)
     nav.setContentsMargins(16, 24, 16, 20)
     nav.setSpacing(12)
@@ -144,7 +144,7 @@ def build_settings(builder):
             metrics = QFontMetrics(categories.font())
             return QSize(max(ui_px(44), metrics.horizontalAdvance(title) + ui_px(32)),
                          ui_px(COMPACT_ROW_HEIGHT))
-        return QSize(168, ui_px(44))
+        return QSize(ui_px(168), ui_px(44))
 
     def apply_nav_metrics(compact):
         """按当前形态铺图标与行尺寸；主题刷新（`refresh_icons`）也要走这里。"""
@@ -188,7 +188,7 @@ def build_settings(builder):
             nav.setSpacing(12)
             navigation.setMinimumHeight(0)
             navigation.setMaximumHeight(UNBOUNDED)
-            navigation.setFixedWidth(204)
+            navigation.setFixedWidth(ui_px(204))
             categories.setFlow(QListView.Flow.TopToBottom)
             categories.setWrapping(False)
             categories.setTextElideMode(Qt.TextElideMode.ElideRight)
@@ -363,6 +363,10 @@ def build_settings(builder):
     permission.setObjectName("settingsPermission")
     for title, value, _description, _icon in PERMISSION_CHOICES:
         permission.addItem(title, value)
+    if permission.findData(current.permission_mode) < 0 and current.permission_mode:
+        # 保留诸如 plan / acceptEdits 等非下拉常规项，避免修改其他设置时将其覆写成 default。
+        extra_labels = {"plan": "仅规划", "acceptEdits": "自动接受编辑"}
+        permission.addItem(extra_labels.get(current.permission_mode, current.permission_mode), current.permission_mode)
     permission.setCurrentIndex(max(0, permission.findData(current.permission_mode)))
     permission.setMinimumWidth(180)
     group = section(general, "操作授权")
@@ -584,12 +588,16 @@ def build_settings(builder):
             if stack.currentWidget() is empty:
                 show_category(categories.currentRow())
             return
-        if query in "通用设置外观appearance":
-            found.add(category_index["general"])
-        if query in "个人资料账号头像昵称用户名邮箱profileaccount":
-            found.add(category_index[profile_page.NAME])
-        if query in "模型连接服务商密钥apikey接口添加编辑测试图片生成生图image图片视频生成video服务接入comfyui局域网moss工作流":
-            found.add(category_index["models"])
+        tokens = query.split()
+        category_keywords = (
+            ("general", ("通用设置", "外观", "appearance", "字号", "字体", "权限", "用量", "耗时", "推理", "流式")),
+            (profile_page.NAME, ("个人资料", "账号", "头像", "昵称", "用户名", "邮箱", "profile", "account")),
+            ("models", ("模型", "连接", "服务商", "密钥", "apikey", "api key", "接口", "添加", "编辑", "测试",
+                        "图片生成", "生图", "image", "视频生成", "video", "服务接入", "comfyui", "局域网", "moss", "工作流")),
+        )
+        for cat_name, keywords in category_keywords:
+            if tokens and all(any(tok in kw for kw in keywords) for tok in tokens):
+                found.add(category_index[cat_name])
         if found:
             selected = (min(matching_categories) if matching_categories else
                         categories.currentRow() if categories.currentRow() in found else min(found))

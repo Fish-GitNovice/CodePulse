@@ -118,7 +118,7 @@ def test_result_card_has_balanced_vertical_padding(qapp, language, palette, stre
     message = ChatMessage('assistant', '')
     message.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     message.set_width(1360)
-    message.apply_appearance(replace(Preferences(), chat_font_size=20))
+    message.apply_appearance(replace(Preferences(), chat_font_size=18))
     message.show()
     try:
         source = prefix + fenced(CHECK_RESULTS, language)
@@ -438,7 +438,7 @@ def test_code_card_recalculates_height_when_chat_font_size_changes(window, qapp)
     initial = cards_and_buttons(message)[0][0]
     initial_width, initial_height = initial.width(), initial.height()
     assert window._apply_settings(
-        replace(window.preferences, chat_font_size=20), changed_fields={"chat_font_size"}
+        replace(window.preferences, chat_font_size=18), changed_fields={"chat_font_size"}
     )
     settle(qapp)
     enlarged = cards_and_buttons(message)[0][0]
@@ -554,7 +554,7 @@ def test_transcript_scrollbar_reveals_only_while_hovered(window, qapp):
 
 
 def test_transcript_scrollbar_darkens_when_the_handle_is_hovered(window, qapp):
-    """色档与左侧栏一致：显形是 faint，压到把手上再深一档 muted。"""
+    """色档与左侧栏一致：显形是 scrollbar，压到把手上再深一档 scrollbar_hover。"""
     from codepulse.desktop.chat.desktop_chat import RevealScrollBar
 
     bar = window.transcript.verticalScrollBar()
@@ -564,18 +564,18 @@ def test_transcript_scrollbar_darkens_when_the_handle_is_hovered(window, qapp):
     window._start_message('assistant', '\n\n'.join(f'会话内容 {index}' for index in range(80)))
     settle(qapp)
     assert bar.maximum() > 0
-    assert bar.ink_token() == "faint"
+    assert bar.ink_token() == "scrollbar"
     bar.sync_handle_hover(bar.handle_rect().center())
     assert bar._handle_hovered
-    assert bar.ink_token() == "muted"
+    assert bar.ink_token() == "scrollbar_hover"
     # 只在槽里、没压到把手：回到常规档。
     bar.sync_handle_hover(QPoint(0, bar.handle_rect().center().y()))
     assert not bar._handle_hovered
-    assert bar.ink_token() == "faint"
+    assert bar.ink_token() == "scrollbar"
 
 
 @pytest.mark.parametrize("window_width", [940, 1280, 1920])
-@pytest.mark.parametrize("scrollbar_width", [10, 32])
+@pytest.mark.parametrize("scrollbar_width", [6, 10, 16])
 def test_scrollbar_gutter_does_not_change_composer_alignment(window, qapp, window_width, scrollbar_width):
     assert window._apply_settings(replace(window.preferences, scrollbar_width=scrollbar_width),
                                   changed_fields={"scrollbar_width"})

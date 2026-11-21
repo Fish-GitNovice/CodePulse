@@ -209,7 +209,7 @@ def test_expanded_tool_fields_and_output_follow_detail_font_size(record_factory)
     output = record._card.findChild(QPlainTextEdit, 'readableToolOutput')
     labels = record._card.findChildren(QLabel)
     try:
-        for size in (12, 18, 24, 14):
+        for size in (13, 16, 18, 14):
             apply_font_size(record, size)
             QApplication.processEvents()
             for widget in [*labels, output]:
@@ -237,7 +237,7 @@ def test_expanded_cards_share_shell_surface_and_latin_and_chinese_fonts(record_f
         record_factory('web_search', {'query': 'RiskGuard'}, json.dumps({'results': [{'title': 'RiskGuard 项目', 'url': 'https://example.com'}]}))._card,
     ]
     try:
-        for size, mode in ((14, 'light'), (18, 'dark'), (12, 'light')):
+        for size, mode in ((14, 'light'), (18, 'dark'), (13, 'light')):
             apply_font_size(shell, size)
             theme.set_theme(mode)
             for card in [shell, *cards]:
