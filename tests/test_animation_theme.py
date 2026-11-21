@@ -237,7 +237,7 @@ def test_navigation_corner_cutout_matches_the_adjacent_header(window, monkeypatc
         image = window.grab().toImage()
         scale = image.devicePixelRatio()
         corner = sidebar.mapTo(window, QPoint(sidebar.width() - 1, 1))
-        header = window.topbar.mapTo(window, QPoint(6, 1))
+        header = window.topbar.mapTo(window, QPoint(16, 4))
         sample = lambda point: image.pixelColor(round(point.x() * scale), round(point.y() * scale))
         assert sample(corner) == sample(header), 'Rounded cutout must continue the header background'
     toggle(window, False)

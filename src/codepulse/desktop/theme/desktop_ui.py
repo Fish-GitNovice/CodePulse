@@ -140,12 +140,32 @@ class HoverSuppressionMixin:
     """
 
     _hover_suppressed = False
+    # 显式的悬停态。`underMouse()` 只能回答"此刻指针在不在上面"，它变化本身
+    # **不会**让 Qt 重绘——自绘控件没人 update，底圈就不会出现。以前只有
+    # leaveEvent 里 update，于是「鼠标放上去有没有底圈」取决于那一瞬间是否
+    # 恰好还有别的重绘在跑（光标闪烁、chevron 动画、父容器刷新）：有时有，
+    # 有时没有。状态必须由事件驱动写下来，绘制只读它。
+    _hovered = False
 
     def suppress_hover_until_leave(self):
         self._hover_suppressed = True
         self.update()
 
+    def enterEvent(self, event):
+        self._hovered = True
+        super().enterEvent(event)
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        # Enter 会丢：拖动中移入、控件刚被 reparent、弹层收起时的合成事件都可能
+        # 不经过 enterEvent。指针已在控件内再移动时补一次（Qt 会合并 update）。
+        if not self._hovered:
+            self._hovered = True
+            self.update()
+        super().mouseMoveEvent(event)
+
     def leaveEvent(self, event):
+        self._hovered = False
         # Enter is not the reset point: closing the popup can make Qt deliver a
         # synthetic Enter while the pointer never actually left the trigger.
         self._hover_suppressed = False
@@ -153,7 +173,9 @@ class HoverSuppressionMixin:
         self.update()
 
     def hover_is_visible(self) -> bool:
-        return not self._hover_suppressed and self.underMouse()
+        # 标记是主判据；`underMouse()` 兜住"控件出现在指针下方"时 Qt 没派
+        # Enter 的窗口（如从折叠状态展开、被布局挪到指针底下）。
+        return not self._hover_suppressed and (self._hovered or self.underMouse())
 
 
 def display_font(size: float = 34, weight: int = 600, *, tracking: float = DISPLAY_TRACKING) -> QFont:
@@ -578,6 +600,8 @@ class StatusToast(QWidget):
         parent = self.parentWidget()
         if parent is None:
             return
+        # 水平居中锚在整个窗口（对齐 WorkBuddy 的观感）：锚在会话栏上会
+        # 被左侧栏挤得整体偏右，看起来"不在中间"。垂直仍贴会话栏顶。
         panel = getattr(parent, "main_panel", None)
         if panel is not None and panel.width() > 0:
             try:
@@ -587,7 +611,7 @@ class StatusToast(QWidget):
             area = QRectF(origin.x(), origin.y(), panel.width(), panel.height())
         else:
             area = QRectF(0, 0, parent.width(), parent.height())
-        x = round(area.center().x() - self.width() / 2)
+        x = round(parent.width() / 2 - self.width() / 2)
         min_x = 8 - self.SHADOW_PAD
         max_x = max(min_x, parent.width() - self.width() - 8 + self.SHADOW_PAD)
         x = max(min_x, min(x, max_x))

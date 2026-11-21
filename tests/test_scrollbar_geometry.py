@@ -186,3 +186,29 @@ def test_wallpaper_sidebar_has_no_scroll_track_outline(window, qapp, appearance)
     QApplication.sendEvent(bar, event)
     QTest.mouseRelease(bar, Qt.MouseButton.LeftButton, pos=end)
     assert bar.value() > 0
+
+
+def test_reveal_scrollbar_draws_and_clicks_end_arrows(qapp):
+    with scrollbars(qapp, height=300, maximum=1200, page=300) as (bar, _):
+        up = bar.control_rect(QStyle.SubControl.SC_ScrollBarSubLine)
+        down = bar.control_rect(QStyle.SubControl.SC_ScrollBarAddLine)
+        assert up.height() == RevealScrollBar.ARROW_EXTENT
+        assert down.height() == RevealScrollBar.ARROW_EXTENT
+        assert up.bottom() < bar.handle_rect().top()
+        assert down.top() > bar.handle_rect().bottom()
+
+        bar._hovered = True
+        bar._reveal = 1.0
+        bar.setValue(600)
+        qapp.processEvents()
+        image = bar.grab().toImage()
+        ratio = image.devicePixelRatio()
+        handle_x = round(bar.handle_rect().center().x() * ratio)
+        assert any(image.pixelColor(handle_x, y).alpha() > 0
+                   for y in range(round(down.top() * ratio), round(down.bottom() * ratio) + 1))
+
+        before = bar.value()
+        QTest.mouseClick(bar, Qt.MouseButton.LeftButton, pos=down.center())
+        assert bar.value() > before
+        QTest.mouseClick(bar, Qt.MouseButton.LeftButton, pos=up.center())
+        assert bar.value() == before

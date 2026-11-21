@@ -88,6 +88,16 @@ class ThinkingLabel(QLabel):
         self._timer.stop()
         super().hideEvent(event)
 
+    def theme_live_surface(self):
+        """主题揭示遮罩的挖洞钩子（见 desktop_theme_transition）。
+
+        流光和「思考中」的旋转圆环都靠 `time.monotonic()` 相位现算：遮罩若用
+        旧帧位图盖住这一行，相位还在走、像素却是定格的——用户看到的就是
+        "切主题把转圈的小圈圈卡住了"。只要 shimmer 在跑就自报家门；隐藏中
+        没有可挖的像素，不报。
+        """
+        return self._shimmer and self.isVisible()
+
     def paintEvent(self, event):
         now = time.monotonic()
         metrics = self.fontMetrics()

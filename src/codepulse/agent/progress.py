@@ -32,6 +32,10 @@ class StallPolicy:
 
 STALL = StallPolicy()
 
+# 用户插话造成的步骤终止不是「模型卡住了」：把它们计进失败证据，会在用户连续补充时
+# 误判成「反复失败/无进展」而提前收尾——恰恰是用户最需要它继续改的时候。
+STEERING_CODES = frozenset({'user_steering_pending', 'user_steering_interrupted'})
+
 
 def _payload(content):
     """Unwrap Result.to_content and command JSON, including timeout suffixes."""
@@ -159,6 +163,10 @@ class ToolProgress:
         for call in calls:
             result = by_id.get(call.tool_id)
             if result is None:
+                continue
+            unwrapped = _payload(result.content)
+            if isinstance(unwrapped, dict) and unwrapped.get('code') in STEERING_CODES:
+                # 被补充打断 / 让路：既不记成功也不算失败，交给模型重新规划。
                 continue
             local_preview = (call.tool_name == 'start_preview' or
                              (call.tool_name in {'open_preview', 'browser'} and re.search(

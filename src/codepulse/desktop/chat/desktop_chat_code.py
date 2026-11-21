@@ -74,6 +74,36 @@ def _isolated_emphasis(text, paragraph):
     return bool(text != paragraph.strip() and re.fullmatch(r'[\u3400-\u9fff]', text))
 
 
+# 模型写"小节标题"最常用的不是 `###`，而是**整行加粗**：`**他的身份和内容方向**`。
+# 这类段落 headingLevel 是 0、字号等于正文，只有一个 700 的字重——中文黑体
+# 500→700 的笔画差本来就有限，短行看起来甚至比正文更弱，读起来就是"加粗了一行
+# 字"（2026-11-20 用户截图）。识别出来，按三级标题排。
+BOLD_HEADING_MAX_CHARS = 40
+# 以这些收尾的是句子/标签，不是标题。
+BOLD_HEADING_TAIL = '。！？.!?；;，,、：:'
+
+
+def _standalone_bold(block):
+    """整段只有一个加粗 run（`**标题**`）→ 当成伪标题。"""
+    text = block.text().strip()
+    if not 2 <= len(text) <= BOLD_HEADING_MAX_CHARS:
+        return False
+    if text[-1] in BOLD_HEADING_TAIL:
+        return False
+    visible = 0
+    bold = 0
+    iterator = block.begin()
+    while not iterator.atEnd():
+        fragment = iterator.fragment()
+        if fragment.isValid() and fragment.text().strip():
+            length = len(fragment.text())
+            visible += length
+            if fragment.charFormat().fontWeight() >= 600:
+                bold += length
+        iterator += 1
+    return bool(visible) and bold >= visible
+
+
 # 正文里能点的东西：网址与**文件**路径。模型交付时常把产物路径直接写成纯文本
 # （有时还包在一对反引号里），在聊天里就只是一串灰字——既不像链接，也点不动。
 #
@@ -432,6 +462,10 @@ class CodeCardMixin:
                 continue
             level = layout.headingLevel()
             listing = block.textList()
+            # `**小节标题**`（整行加粗）按三级标题排：字号本来就是正文号，只加字重
+            # 在中文黑体上读不出层级。见 `_standalone_bold`。
+            if not level and listing is None and not in_code and _standalone_bold(block):
+                level = 3
             if cursor.currentTable() is None:
                 layout.setAlignment(Qt.AlignmentFlag.AlignLeft)
             layout.setTopMargin(0)
@@ -440,7 +474,10 @@ class CodeCardMixin:
             if in_code:
                 line_height = self.font_size+10
             if level:
-                size = self.font_size + {1: 8, 2: 5, 3: 3}.get(level, 1)
+                # 倍数而不是固定偏移：见 `typography.CHAT_HEADING_SCALES` 的说明。
+                size = max(self.font_size + 2, round(
+                    self.font_size * typography.CHAT_HEADING_SCALES.get(
+                        level, typography.CHAT_HEADING_TAIL_SCALE)))
                 gap = round(self.font_size * (typography.CHAT_HEADING_LIFT_RATIO if level <= 2 else 1.1))
                 layout.setTopMargin(0 if at_start and block.position() == start else gap)
                 layout.setBottomMargin(round(self.font_size * typography.CHAT_HEADING_DROP_RATIO))

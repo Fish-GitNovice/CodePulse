@@ -1,9 +1,32 @@
 """Shared fading scrollbars for the conversation and native workspace views."""
 from PySide6.QtCore import Qt, QEvent, QObject, QPointF, QRect, QRectF, QTimer, QVariantAnimation
-from PySide6.QtGui import QColor, QCursor, QPainter, QPolygonF
+from PySide6.QtGui import QColor, QCursor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QListWidget, QPlainTextEdit, QScrollArea, QScrollBar, QStyle, QStyleOptionSlider
 
 from codepulse.desktop.theme import desktop_theme as theme
+
+
+def _paint_scroll_arrow(painter, center: QPointF, orientation, direction: int, color: QColor) -> None:
+    """Draw a compact rounded-corner triangle arrow centered at `center`."""
+    x, y = center.x(), center.y()
+    if orientation == Qt.Orientation.Vertical:
+        triangle = QPolygonF([
+            QPointF(x - 2.6, y - direction * 1.4),
+            QPointF(x + 2.6, y - direction * 1.4),
+            QPointF(x, y + direction * 2.1),
+        ])
+    else:
+        triangle = QPolygonF([
+            QPointF(x - direction * 1.4, y - 2.6),
+            QPointF(x - direction * 1.4, y + 2.6),
+            QPointF(x + direction * 2.1, y),
+        ])
+    pen = QPen(color, 1.0)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(color)
+    painter.drawPolygon(triangle)
 
 
 class ReasoningScrollBar(QScrollBar):
@@ -112,6 +135,7 @@ class RevealScrollBar(QScrollBar):
     HANDLE_RIGHT_GAP = 2
     HORIZONTAL_HEIGHT = 10
     MIN_HANDLE_LENGTH = 28
+    ARROW_EXTENT = 14
 
     REST_INK = "faint"
     HOVER_INK = "muted"
@@ -125,6 +149,7 @@ class RevealScrollBar(QScrollBar):
         self._overlay = False
         self._hovered = False
         self._handle_hovered = False
+        self._hover_control = QStyle.SubControl.SC_None
         self._reveal = 0.0
         # 没有按键时也要收到 mouseMoveEvent，才能判断光标有没有压在把手上。
         self.setMouseTracking(True)
@@ -236,12 +261,24 @@ class RevealScrollBar(QScrollBar):
         """当前该用的色档：压住把手用深一档，其余用常规档。"""
         return self.HOVER_INK if self._handle_hovered else self.REST_INK
 
+    def control_rect(self, control) -> QRect:
+        option = QStyleOptionSlider()
+        self.initStyleOption(option)
+        return self.style().subControlRect(QStyle.ComplexControl.CC_ScrollBar, option, control, self)
+
     def sync_handle_hover(self, pos) -> None:
-        """按光标位置刷新「是否压在把手上」，只在状态翻转时重绘。"""
+        """按光标位置刷新「是否压在把手或箭头上」，只在状态翻转时重绘。"""
         hovered = self.maximum() > 0 and self.handle_hit_rect().contains(pos)
-        if hovered == self._handle_hovered:
+        control = QStyle.SubControl.SC_None
+        if self.maximum() > 0:
+            option = QStyleOptionSlider()
+            self.initStyleOption(option)
+            control = self.style().hitTestComplexControl(
+                QStyle.ComplexControl.CC_ScrollBar, option, pos, self)
+        if hovered == self._handle_hovered and control == self._hover_control:
             return
         self._handle_hovered = hovered
+        self._hover_control = control
         self.update()
 
     def _sync_handle_hover_from_cursor(self, *_):
@@ -274,6 +311,7 @@ class RevealScrollBar(QScrollBar):
     def leaveEvent(self, event):
         self._hovered = False
         self._handle_hovered = False
+        self._hover_control = QStyle.SubControl.SC_None
         self.sync_reveal()
         super().leaveEvent(event)
 
@@ -291,11 +329,12 @@ class RevealScrollBar(QScrollBar):
         self._fade.stop()
         self._hovered = False
         self._handle_hovered = False
+        self._hover_control = QStyle.SubControl.SC_None
         self._reveal = 0.0
         super().hideEvent(event)
 
     def paintEvent(self, event):
-        # QSS 画透明轨道；把手由这里按显形度补画。
+        # QSS 画透明轨道；把手与两端箭头由这里按显形度补画。
         super().paintEvent(event)
         if self._reveal <= 0.01 or self.maximum() <= 0 or self.width() <= 0:
             return
@@ -304,12 +343,25 @@ class RevealScrollBar(QScrollBar):
             return
         ink = QColor(theme.token_color(self.ink_token()))
         ink.setAlpha(round(ink.alpha() * self._reveal))
+        vertical = self.orientation() == Qt.Orientation.Vertical
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(ink)
             radius = max(2, self.HANDLE_WIDTH // 2)
             painter.drawRoundedRect(QRectF(rect), radius, radius)
+            handle_center = QRectF(rect).center()
+            for control, direction in ((QStyle.SubControl.SC_ScrollBarSubLine, -1),
+                                       (QStyle.SubControl.SC_ScrollBarAddLine, 1)):
+                slot = QRectF(self.control_rect(control))
+                if slot.isEmpty():
+                    continue
+                center = (QPointF(handle_center.x(), slot.center().y()) if vertical
+                          else QPointF(slot.center().x(), handle_center.y()))
+                arrow_ink = QColor(theme.token_color(
+                    self.HOVER_INK if self._hover_control == control else self.REST_INK))
+                arrow_ink.setAlpha(round(arrow_ink.alpha() * self._reveal))
+                _paint_scroll_arrow(painter, center, self.orientation(), direction, arrow_ink)
 
 
 def reveal_scrollbar_style(width: int, orientation=Qt.Orientation.Vertical, *, handle_width=None) -> str:
@@ -325,14 +377,21 @@ def reveal_scrollbar_style(width: int, orientation=Qt.Orientation.Vertical, *, h
         handle = max(2, width - right)
     radius = max(2, handle // 2)
     direction = 'vertical' if vertical else 'horizontal'
-    size = f'width:{width}px; margin:8px 0;' if vertical else f'height:{width}px; margin:0 8px;'
+    arrow = RevealScrollBar.ARROW_EXTENT
+    size = f'width:{width}px; margin:{arrow}px 0;' if vertical else f'height:{width}px; margin:0 {arrow}px;'
     minimum = RevealScrollBar.MIN_HANDLE_LENGTH
     thumb = (f'min-height:{minimum}px; min-width:0; margin:0 {right}px 0 {left}px;' if vertical else
              f'min-width:{minimum}px; min-height:0; margin:{left}px 0 {right}px 0;')
+    sub_pos = 'top' if vertical else 'left'
+    add_pos = 'bottom' if vertical else 'right'
+    arrow_extent = f'height:{arrow}px;' if vertical else f'width:{arrow}px;'
     return (
         f'QScrollBar:{direction} {{ background:transparent; {size} padding:0; border:0; }}'
         f'QScrollBar::handle:{direction} {{ background:transparent; border-radius:{radius}px; {thumb} border:0; }}'
-        'QScrollBar::add-line, QScrollBar::sub-line { width:0; height:0; }'
+        f'QScrollBar::sub-line:{direction} {{ background:transparent; {arrow_extent}'
+        f' subcontrol-origin:margin; subcontrol-position:{sub_pos}; border:0; }}'
+        f'QScrollBar::add-line:{direction} {{ background:transparent; {arrow_extent}'
+        f' subcontrol-origin:margin; subcontrol-position:{add_pos}; border:0; }}'
         'QScrollBar::add-page, QScrollBar::sub-page { background:transparent; }'
         'QScrollBar::up-arrow, QScrollBar::down-arrow, QScrollBar::left-arrow, QScrollBar::right-arrow'
         ' { width:0; height:0; image:none; }'

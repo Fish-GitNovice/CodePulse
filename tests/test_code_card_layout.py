@@ -590,11 +590,11 @@ def test_scrollbar_gutter_does_not_change_composer_alignment(window, qapp, windo
     # 留白取 max(25, 滚动条宽度)：滚动条比 25 宽时卡片右缘正好落在槽位左缘上，
     # 既不越过正文，也不再额外留 14px 净空（那会把两侧留白抬到 42/46）。
     assert scrollbar_left - composer_right >= 0
+    from codepulse.desktop.shell.desktop_window_shape import MAIN_PANEL_MARGIN
+
     stage_right = window.stage.mapTo(window, QPoint(0, 0)).x() + window.stage.width()
     assert abs(scrollbar_left + bar.width() - stage_right) <= 1
-    # The reference puts the scrollbar on the window's absolute right edge,
-    # not merely on the stage edge with a panel margin still outside it.
-    assert abs(scrollbar_left + bar.width() - window.width()) <= 1
+    assert abs(scrollbar_left + bar.width() - (window.width() - MAIN_PANEL_MARGIN)) <= 1
     assert abs(right_edge(user.user_bubble, window) - composer_right) <= 2
     for card in cards_and_buttons(message)[0]:
         card_right = message.body.viewport().mapTo(window, QPoint(0, 0)).x() + card.right()

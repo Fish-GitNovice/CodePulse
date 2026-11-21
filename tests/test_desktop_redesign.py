@@ -110,8 +110,8 @@ def test_status_toast_is_a_white_card_at_the_top_of_the_chat_pane(window):
     panel_origin = window.main_panel.mapTo(window, QPoint())
     assert toast.tone_for(text) == "positive"
     assert toast._tone == "positive"
-    assert abs(toast.geometry().center().x()
-               - (panel_origin.x() + window.main_panel.width() // 2)) <= 1
+    # 水平居中锚在整个窗口（对齐 WorkBuddy），不是被侧栏挤偏的会话栏中心。
+    assert abs(toast.geometry().center().x() - window.width() // 2) <= 1
     card_top = toast.geometry().top() + toast.SHADOW_PAD
     assert panel_origin.y() < card_top <= panel_origin.y() + 16
     assert toast.geometry().bottom() < panel_origin.y() + window.main_panel.height() // 2

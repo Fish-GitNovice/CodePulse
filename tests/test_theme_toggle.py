@@ -5,7 +5,7 @@ import time
 from time import perf_counter
 
 import pytest
-from PySide6.QtCore import QPoint, QRect, Qt, QTimer
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton, QWidget
@@ -76,6 +76,9 @@ def test_click_persists_opposite_theme_and_reveals_from_top_right_corner(window,
     reveal.raise_()
     radius = reveal.max_radius * .45
     reveal.set_radius(radius)
+    # 揭示环的补画是排队的（window.update(ring)）：真实应用里每个动画帧都会
+    # 跑一次事件循环把它兑现，这里同样要还一次事件循环再抓帧。
+    app.processEvents()
     mixed = window.grab().toImage()
     dpr = mixed.devicePixelRatio()
     inside = outside = 0
@@ -187,7 +190,10 @@ def test_running_turn_reveals_theme_while_animation_keeps_advancing(window, app,
     reveal = window._theme_reveal
     assert isinstance(reveal, ThemeReveal) and reveal.live
     assert reveal.isVisible() and reveal.target_snapshot.isNull()
-    assert not reveal.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+    # 遮罩层整体不透明，但"露面"里必须有圆环所在的洞：小圈圈在切换全程照转。
+    label_rect = QRect(label.mapTo(window, QPoint(0, 0)), label.size())
+    assert reveal.exposed.contains(label_rect)
+    assert reveal.mask().contains(QPoint(20, 20)), '左上角此刻仍应被旧帧盖着'
     monkeypatch.setattr(window, 'grab', lambda: pytest.fail('Live animation must not recapture the window.'))
     assert theme.current() == ('dark' if initial == 'light' else 'light')
     assert window.preferences.theme == window._settings.value('preferences/theme') == theme.current()
@@ -240,7 +246,10 @@ def test_starting_a_turn_during_idle_reveal_keeps_circle_and_reveals_live_ui(win
     assert reveal.isVisible() and reveal.live
     assert reveal.radius == radius
     assert not reveal.snapshot.isNull() and reveal.target_snapshot.isNull()
-    assert not reveal.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+    # 转成 live 后，露面 = 揭示圆（此刻还没有会动的小控件可挖洞）。
+    inside_circle = reveal.origin.toPoint() + QPoint(-12, 12)
+    assert reveal.exposed.contains(inside_circle)
+    assert not reveal.exposed.contains(QPoint(20, window.height() - 20))
     complete(window, app)
 
 
@@ -253,6 +262,101 @@ def test_transcript_activity_also_uses_live_circular_reveal(window, app, monkeyp
     assert isinstance(window._theme_reveal, ThemeReveal)
     assert window._theme_reveal.live
     complete(window, app)
+
+
+class _PaintCounter(QWidget):
+    """数自己被重绘了几次：摆在揭示圆最后才扫到的角落。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.paints = 0
+
+    def paintEvent(self, event):
+        self.paints += 1
+
+
+def test_covered_widgets_skip_paints_during_the_reveal(window, app):
+    """旧帧底下的重绘是白画：遮罩层把它们吃掉，整树不许陪跑。
+
+    一次切主题里被遮住的控件原本要陪跑十几帧整窗重刷（实测 100–200ms，
+    这正是"切主题卡一下"的大头）。计数器摆在揭示圆最后才扫到的左下角：
+    圆没扫到之前一次都不许画；圆扫到之后必须真正重绘，露出来的像素是
+    新鲜的新主题。
+    """
+    window._apply_settings(replace(window.preferences, theme='light'), changed_fields={'theme'})
+    counter = _PaintCounter(window)
+    counter.setGeometry(30, window.height() - 260, 160, 120)
+    counter.show()
+    counter.raise_()
+    app.processEvents()
+    baseline = counter.paints
+    assert toggle_theme(window)
+    # 抓旧帧的 window.grab() 会正当渲染一次（旧帧里得有这颗按钮的像素）。
+    after_toggle = counter.paints
+    reveal = window._theme_reveal
+    reveal.animation.pause()
+    reveal.animation.setCurrentTime(0)
+    app.processEvents()
+    assert counter.paints == after_toggle, '圆还没张开，被旧帧盖住的控件不该陪跑重绘'
+    QTest.qWait(150)
+    assert counter.paints == after_toggle, '揭示环扫到左下角之前仍不该陪跑重绘'
+    complete(window, app)
+    app.processEvents()
+    assert counter.paints > after_toggle, '圆扫到之后必须真正重绘（露出的像素是新鲜的）'
+
+
+def test_reveal_leaves_no_stale_pixels_behind(window, app):
+    """被吃掉的旧帧底下重绘，必须在揭示收尾时兑现成新主题。
+
+    遮罩收掉的一瞬 Qt 会把露出的整片区域判脏重画。验证收尾后的窗口与
+    稳定后的窗口逐像素一致——不会留下"迟到的旧色残影"。
+    """
+    window._apply_settings(replace(window.preferences, theme='light'), changed_fields={'theme'})
+    settle(window)
+    before = window.grab()
+    window.theme_toggle.click()
+    complete(window, app)
+    settle(window)
+    after = window.grab()
+    assert before.toImage() != after.toImage(), '主题应当真的翻档'
+    QTest.qWait(120)
+    assert window.grab().toImage() == after.toImage(), '收尾后不得再有像素变化（迟到残影）'
+
+
+@pytest.mark.parametrize('initial', ['light', 'dark'])
+def test_target_snapshot_renders_sidebar_and_child_widgets_without_holes(window, app, initial):
+    """`start()` 隐去遮罩抓目标帧时，事件过滤器不得继续吃掉子控件重绘。
+
+    回归保护：遮罩在 `hide()` 期间仍拦截 `Paint` 会导致 `target_snapshot` 只剩
+    窗口底色、右侧主界面全白/全黑，而自带 `WA_OpaquePaintEvent` 的侧栏滚区
+    (`navigation_scroll`) 更会留下 alpha=0 透明洞，切主题时整块卡在旧主题里。
+    """
+    window._apply_settings(replace(window.preferences, theme=initial), changed_fields={'theme'})
+    settle(window)
+    assert toggle_theme(window)
+    reveal = window._theme_reveal
+    assert not reveal.live and not reveal.target_snapshot.isNull()
+    reveal.animation.pause()
+    target_image = reveal.target_snapshot.toImage()
+    dpr = target_image.devicePixelRatio()
+    # 侧栏滚区与底部输入区在目标帧中必须实际绘出新主题像素（既不透明也不退化成纯窗口底）。
+    scroll = window.navigation_scroll
+    scroll_center = scroll.mapTo(window, scroll.rect().center())
+    scroll_pixel = target_image.pixelColor(round(scroll_center.x() * dpr),
+                                           round(scroll_center.y() * dpr))
+    assert scroll_pixel.alpha() == 255
+    assert scroll_pixel == theme.token_color('sidebar')
+    composer_center = window.composer.mapTo(window, window.composer.rect().center())
+    composer_pixel = target_image.pixelColor(round(composer_center.x() * dpr),
+                                             round(composer_center.y() * dpr))
+    assert composer_pixel == theme.token_color('sheet')
+    complete(window, app)
+    settle(window)
+    settled = window.grab().toImage()
+    assert settled.pixelColor(round(scroll_center.x() * dpr),
+                              round(scroll_center.y() * dpr)) == scroll_pixel
+    assert settled.pixelColor(round(composer_center.x() * dpr),
+                              round(composer_center.y() * dpr)) == composer_pixel
 
 
 def test_failed_save_and_resize_remove_overlay_without_stranding_input(window, app, monkeypatch):
@@ -398,6 +502,126 @@ def test_idle_window_without_motion_keeps_the_synchronous_restyle(window, app, m
     assert toggle_theme(window)
     assert seen == [None]
     window._theme_reveal.finish()
+
+
+def _start_running_turn(window, app):
+    """搭一个"对话正在进行"的最小现场：等待响应相位，圆环与忙线都在跑。"""
+    window._set_chat_mode(True)
+    row = window.transcript.start_message('assistant')
+    window.busy = True
+    window.transcript.set_busy(True)
+    window.transcript.start_activity(time.monotonic())
+    activity = row.activity
+    activity.begin_waiting(1)
+    settle(window)
+    return row, activity
+
+
+def test_turn_indicators_declare_the_live_surface_hook():
+    """进行中的一轮里自己会动的两个指示器必须向主题揭示层自报家门。"""
+    from codepulse.desktop.chat.desktop_thinking import ThinkingLabel
+    from codepulse.glass.chrome import TopBar
+
+    assert callable(getattr(TopBar, 'theme_live_surface', None))
+    assert callable(getattr(TopBar, 'theme_live_rect', None))
+    assert callable(getattr(ThinkingLabel, 'theme_live_surface', None))
+
+
+def test_running_turn_indicators_are_punched_out_of_the_reveal_mask(window, app):
+    """流光圆环（思考中的小圈圈）与顶部忙线必须从旧帧遮罩里挖洞。
+
+    不挖洞时它们要等揭示圆扫到才重新动起来：圆环在窗口底部、忙线横贯顶栏，
+    圆从右上角张开，两者的绝大部分像素在整个 560ms 里都被静止旧帧盖着——
+    用户看到的就是"切主题把动画卡住了"。洞外的普通区域必须保持静止，
+    证明挖洞只给真正在动的指示器。
+    """
+    row, activity = _start_running_turn(window, app)
+    label = activity.phase_label
+    assert label._shimmer and label._timer.isActive()
+    assert window.topbar._timer.isActive()
+    assert toggle_theme(window)
+    reveal = window._theme_reveal
+    reveal.animation.pause()
+    reveal.animation.setCurrentTime(0)      # 圆还没张开：整窗除洞外都是旧帧
+    label_rect = QRect(label.mapTo(window, QPoint(0, 0)), label.size())
+    strip_rect = QRect(window.topbar.mapTo(window, QPoint(0, window.topbar.height() - 3)),
+                       QSize(window.topbar.width(), 3))
+    assert label_rect in reveal.media_rects
+    assert strip_rect in reveal.media_rects
+    assert reveal.exposed.contains(label_rect), '圆环必须整个落在露面里，切换全程照转'
+    assert reveal.exposed.contains(strip_rect), '忙线必须整个落在露面里，切换全程照流'
+
+    def crop(image, rect):
+        scale = image.devicePixelRatio()
+        return image.copy(round(rect.x() * scale), round(rect.y() * scale),
+                          round(rect.width() * scale), round(rect.height() * scale))
+
+    title_rect = QRect(window.theme_toggle.mapTo(window, QPoint(0, 0)),
+                       window.theme_toggle.size())
+    before = window.grab().toImage()
+    QTest.qWait(160)
+    after = window.grab().toImage()
+    assert crop(before, label_rect) != crop(after, label_rect), '流光圆环被主题遮罩冻住了'
+    assert crop(before, strip_rect) != crop(after, strip_rect), '顶部忙线被主题遮罩冻住了'
+    assert crop(before, title_rect) == crop(after, title_rect), '洞外的旧帧必须保持静止'
+    reveal.finish()
+    assert window.busy and row.activity.running
+
+
+def test_running_turn_restyles_the_window_in_slices(window, app, monkeypatch):
+    """进行中的一轮没有视频也要切片：整树重贴不能独占事件循环。
+
+    独占的那 150–280ms 里 16ms/33ms 的动画定时器一个都进不来——这正是
+    "小圈圈和顶部流动条一起卡死"的第二条根因。
+    """
+    _start_running_turn(window, app)
+    seen = []
+    original = theme.refresh_widgets
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get('yield_ms'))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(theme, 'refresh_widgets', spy)
+    ticks = []
+    timer = QTimer(window)
+    timer.setInterval(1)
+    timer.timeout.connect(lambda: ticks.append(1))
+    timer.start()
+    try:
+        assert toggle_theme(window)
+    finally:
+        timer.stop()
+    assert seen and all(value == 8 for value in seen), seen
+    assert ticks, '整树重贴必须把事件循环还回去，否则圆环和忙线全被堵住'
+    window._theme_reveal.finish()
+
+
+def test_apply_theme_during_a_running_turn_slices_even_without_the_toggle(window, app, monkeypatch):
+    """不经过按钮的路径（系统配色、设置页落账）在轮次进行中同样切片。
+
+    `apply_theme` 的默认 smooth 要自己认出"有一轮在跑"，不能只依赖
+    `toggle_theme` 留下的标记。
+    """
+    window._apply_settings(replace(window.preferences, theme='light'), changed_fields={'theme'})
+    window.busy = True
+    seen = []
+    original = theme.refresh_widgets
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get('yield_ms'))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(theme, 'refresh_widgets', spy)
+    try:
+        window.apply_theme('dark')
+        assert seen == [8]
+        window.busy = False
+        seen.clear()
+        window.apply_theme('light')
+        assert seen == [None], '空闲窗口仍走同步全量重贴'
+    finally:
+        window.busy = False
 
 
 

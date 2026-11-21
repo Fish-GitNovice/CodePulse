@@ -562,6 +562,24 @@ class TopBar(QWidget):
     def is_busy(self) -> bool:
         return self._busy
 
+    def theme_live_surface(self):
+        """主题揭示遮罩的挖洞钩子（见 desktop_theme_transition）。
+
+        忙线在流动/呼吸时自己会动：不挖洞就会被切换用的旧帧位图冻住 560ms，
+        用户看到的就是"切主题把顶部的流动条卡住了"。计时器停着（空闲或已
+        淡回静态线）就不算活的——那时整条线是静止的，归旧帧盖着正合适。
+        """
+        return self._timer.isActive()
+
+    def theme_live_rect(self):
+        """会动的只有底部 3px 的状态线：洞只开这一条。
+
+        挖整条顶栏等于让壁纸、标题和右侧开关在圆还没扫到时就按新主题重画；
+        用矩形而不是内层控件，是因为这条线是 TopBar 自己 paintEvent 画的，
+        没有独立的子控件可指（`live_media_rects` 支持 QRect 返回值）。
+        """
+        return QRect(0, max(0, self.height() - 3), self.width(), 3)
+
     def _on_busy_tick(self):
         """推进呼吸与流动。刻意挂在自己身上，窗口销毁随之停止，无需外部清理。"""
         now = QDateTime.currentMSecsSinceEpoch()

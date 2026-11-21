@@ -133,7 +133,7 @@ QPushButton#topBarCircle:hover { background: @hover; }
 QPushButton#windowButton:hover { background: @window_hover; color: @ink; }
 QPushButton#sparkBadge { background: @accent_soft; border: none; border-radius: 14px; padding: 0 13px; color: @accent; font-size:13px; font-weight: 700; }
 QLabel#crumbProject { color: @ink; font-size:15px; font-weight: 700; }
-QLabel#crumbTitle { color: @ink; font-size:16px; font-weight:500; }
+QLabel#crumbTitle { color: @ink; font-size:16px; font-weight: 600; }
 QLabel#crumbSep { color: @faint; font-size:12px; }
 QLabel#crumbDot { color: @muted; font-size: 8px; }
 QListWidget, QTextBrowser, QPlainTextEdit {

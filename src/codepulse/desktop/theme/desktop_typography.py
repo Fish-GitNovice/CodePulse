@@ -37,6 +37,15 @@ CHAT_LINE_HEIGHT_RATIO = 1.65
 CHAT_PARAGRAPH_GAP_RATIO = .95
 CHAT_HEADING_LIFT_RATIO = 1.5
 CHAT_HEADING_DROP_RATIO = .5
+# 正文标题相对正文字号的倍数（h1/h2/h3；h4 及以下统一取 tail）。
+#
+# 以前是固定像素 `font_size + {1:8, 2:5, 3:3}`：这个偏移不随字号档走，而正文
+# 字号是**跟着档位和其它设置一起变的**。18pt + 14px 正文下实测 h3 只比正文高
+# 21%、墨迹密度高 29%，读起来就是"加粗了一行字"——用户 2026-11-20 截图："这个
+# 标题不明显"。参考实现同级标题比正文高 ~90% 的墨迹密度。按比例给倍数，档位
+# 一换整条阶梯跟着长，h3 至少是 1.35 倍。
+CHAT_HEADING_SCALES = {1: 1.8, 2: 1.55, 3: 1.35}
+CHAT_HEADING_TAIL_SCALE = 1.15
 # 行内代码芯片（`permissions.yaml`、`D:\REA`）相对正文的缩放。
 #
 # 等宽字体的 x-height 与等宽字面都比正文那套中文字面大一圈，同号排下去读成

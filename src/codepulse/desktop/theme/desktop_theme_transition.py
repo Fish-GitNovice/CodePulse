@@ -5,8 +5,8 @@ import math
 from dataclasses import replace
 
 from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, Qt, QVariantAnimation
-from PySide6.QtGui import QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QPushButton, QWidget
+from PySide6.QtGui import QPainter, QPainterPath, QPen, QPixmap, QRegion
+from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
 
@@ -28,6 +28,8 @@ def live_media_rects(window):
     洞必须只覆盖**真的在动的那块像素**：`theme_live_rect()` 能给出内层控件时就用
     它，否则退回宿主控件本身。多挖一圈地址栏/工具栏，等于让这些 chrome 在圆还没
     扫到时就按新主题重画——用户看到的就是"主题还没生效，右侧面板周边先变白了"。
+    内层也可以直接给一个**控件坐标系里的 QRect**（顶栏忙线只有底部 3px 在动，
+    整条挖掉会把标题、开关一起提前翻色），这里统一换算成窗口坐标。
     """
     rects = []
     for widget in window.findChildren(QWidget):
@@ -40,24 +42,44 @@ def live_media_rects(window):
         except RuntimeError:
             continue
         target = widget
+        rect = None
         precise = getattr(widget, LIVE_RECT_PROBE, None)
         if callable(precise):
             try:
                 inner = precise()
                 # 内层可能已经跟着标签页销毁了：这时退回宿主矩形。
-                if inner is not None and inner is not widget and inner.isVisible():
+                if isinstance(inner, QRect):
+                    origin = widget.mapTo(window, inner.topLeft())
+                    rect = QRect(origin, inner.size()).intersected(window.rect())
+                elif inner is not None and inner is not widget and inner.isVisible():
                     target = inner
             except RuntimeError:
                 pass
-        try:
-            origin = target.mapTo(window, QPoint(0, 0))
-            size = target.size()
-        except RuntimeError:
-            continue
-        rect = QRect(origin, size).intersected(window.rect())
+        if rect is None:
+            try:
+                origin = target.mapTo(window, QPoint(0, 0))
+                size = target.size()
+            except RuntimeError:
+                continue
+            rect = QRect(origin, size).intersected(window.rect())
         if rect.isValid() and not rect.isEmpty():
             rects.append(rect)
     return rects
+
+
+def turn_animating(window):
+    """本轮对话是否还在进行——流光圆环、顶部忙线这些"自己会动"的指示器都在跑。
+
+    两个决策共用这一份判断：
+
+    * `toggle_theme` 据此把揭示层切成 live 模式（圆内露实时树）；
+    * `apply_theme` 的默认 smooth 据此把整树重贴切片——重贴不能独占事件循环，
+      否则 16ms/33ms 的动画定时器全被堵住，用户看到的就是"切主题把转圈冻住了"。
+    """
+    transcript = getattr(window, 'transcript', None)
+    activity = transcript.activity() if transcript is not None else None
+    return bool(getattr(window, 'busy', False) or getattr(transcript, 'busy', False)
+                or activity is not None and activity.running)
 
 
 class ThemeToggleButton(QPushButton):
@@ -109,22 +131,26 @@ class ThemeToggleButton(QPushButton):
 class ThemeReveal(QWidget):
     """Reveal a cached idle frame or the live UI through an expanding circle."""
     DURATION_MS = 560
+    _PAINT_EVENTS = (QEvent.Type.UpdateRequest, QEvent.Type.Paint)
 
     def __init__(self, window, snapshot, origin, *, live=False, media_rects=()):
         super().__init__(window)
         self.setObjectName('themeReveal')
+        self._host = window
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_NoMousePropagation)
-        # Idle overlays paint every pixel and avoid repainting the tree below;
-        # live overlays leave the revealed circle transparent to that tree.
+        # 整层声明不透明：遮罩外的区域由 setMask 划出去（见 `_apply_mask`），
+        # 遮罩内的每个像素都由旧帧/目标帧画满。
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self.live = live
-        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, not live)
         self.snapshot = snapshot
         self.target_snapshot = QPixmap()
         # 视频 / 网页预览所在的矩形：遮罩在这里留空，画面照常自己刷新。
         self.media_rects = tuple(media_rects)
         self.origin = QPointF(origin)
         self.radius = 0.
+        self.covered = QRegion()
+        self.exposed = QRegion()
         self._finished = False
         self.setGeometry(window.rect())
         self.max_radius = max(math.hypot(corner.x() - self.origin.x(), corner.y() - self.origin.y())
@@ -137,7 +163,35 @@ class ThemeReveal(QWidget):
         self.animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
         self.animation.valueChanged.connect(self.set_radius)
         self.animation.finished.connect(self.finish)
-        window.installEventFilter(self)
+        # 应用级过滤器：重贴期间旧帧底下的重绘全是白画（实测一次切换里
+        # 被遮住的控件要陪跑十几帧整窗重刷，这正是"切主题卡一下"的大头）。
+        # 洞里的画面、揭示圆扫到的地方照常画。
+        QApplication.instance().installEventFilter(self)
+        self._apply_mask()
+
+    def _circle_region(self):
+        """揭示圆的硬边区域；比软圆大 1px，给抗锯齿边缘留足混色的地盘。"""
+        radius = math.ceil(self.radius) + 1
+        center = self.origin.toPoint()
+        return QRegion(center.x() - radius, center.y() - radius, radius * 2, radius * 2,
+                       QRegion.RegionType.Ellipse)
+
+    def _regions(self):
+        """返回（旧帧盖住的区域，露给实时树的区域）。"""
+        covered = QRegion(self.rect())
+        for rect in self.media_rects:
+            covered -= QRegion(rect)
+        circle = self._circle_region() if self.live and self.radius > 0 else QRegion()
+        covered -= circle
+        return covered, QRegion(self.rect()) - covered
+
+    def _apply_mask(self):
+        if self._finished:
+            return
+        covered, exposed = self._regions()
+        self.covered = covered
+        self.exposed = exposed
+        self.setMask(covered)
 
     def start(self):
         # 面板/窗口在重贴期间重排，遮罩可能已经被 `finish()` 收掉（Resize）。
@@ -159,20 +213,47 @@ class ThemeReveal(QWidget):
         self.raise_()
         # Theme stylesheet polishing may reset this attribute; restore it only
         # after the new palette and the overlay's show event have settled.
-        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, not self.live)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        self._apply_mask()
         self.animation.start()
 
     def use_live_target(self):
         # Keep the old frame outside the circle while newly revealed widgets
         # paint normally. Starting a turn must not cancel an in-flight reveal.
+        window = self.parentWidget()
+        previously_covered = self.covered
         self.live = True
         self.target_snapshot = QPixmap()
-        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+        # 新回合刚起步：小圈圈、忙线是"现在才开始动"的，构造时算的洞里没有
+        # 它们——现算一遍，否则转圈会被旧帧冻到揭示圆扫到为止。
+        if window is not None:
+            self.media_rects = tuple(live_media_rects(window))
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        self._apply_mask()
+        self._expose_delta(previously_covered)
         self.update()
 
     def set_radius(self, radius):
+        previously_covered = self.covered
         self.radius = float(radius)
+        self._apply_mask()
+        self._expose_delta(previously_covered)
         self.update()
+
+    def _expose_delta(self, previously_covered):
+        """刚露出来的环让窗口按当前状态补画一圈。
+
+        遮罩收缩本身不保证 Qt 会把新露出的区域判脏；下层控件的重贴重绘又被
+        过滤器吃掉了（在旧帧底下本来就是白画），所以这里显式把环标脏。只有
+        live 揭示需要——空闲揭示圆内画的是静态目标帧，下层不用动。
+        """
+        if self._finished or not self.live:
+            return
+        window = self.parentWidget()
+        if window is not None:
+            newly_exposed = previously_covered - self.covered
+            if not newly_exposed.isEmpty():
+                window.update(newly_exposed)
 
     def paintEvent(self, event):
         circle = QPainterPath()
@@ -201,17 +282,55 @@ class ThemeReveal(QWidget):
         event.accept()
 
     def eventFilter(self, watched, event):
-        if event.type() in {QEvent.Type.Resize, QEvent.Type.Hide, QEvent.Type.Close}:
+        kind = event.type()
+        if watched is self._host and kind in {QEvent.Type.Resize, QEvent.Type.Hide,
+                                              QEvent.Type.Close}:
             self.finish()
-        return False
+            return False
+        # 旧帧底下的重绘是白画：过滤器把它们吃掉，Qt 的重绘管理器就不会在每次
+        # 切片 yield 里为被遮住的控件整片陪跑（实测一次切换因此省掉 100–200ms
+        # 的无效绘制，这正是"切主题卡一下"的大头）。两种事件分开判断：
+        # * Paint 带区域（揭示环的窗口级补画走这条）：按**事件区域**判——
+        #   环片探进露面就不吃，圆扫到哪里哪里重画，露出来的像素是新鲜的；
+        # * UpdateRequest 不带区域：只有控件**整体**都在旧帧底下才敢吃。
+        #   与洞相交的大容器（视口等）照常画——它们每帧多画的那点，换来
+        #   圆扫到时露出的每一像素都新鲜。洞里的视频/小圈圈/忙线矩形整个
+        #   在露面里，天然不会被吃。
+        # self 与独立顶层窗口（弹窗、设置窗）不在管辖范围；遮罩隐藏期间（例如
+        # `start()` 里短暂 `hide()` 后抓新帧，或测试里临时隐藏遮罩抓底图）也不拦。
+        if self._finished or not self.isVisible() or kind not in self._PAINT_EVENTS:
+            return False
+        if not isinstance(watched, QWidget) or watched is self or watched.isWindow():
+            return False
+        # 别用 watched.window()：桌面端有控件挂 `self.window = <宿主>` 属性把
+        # QWidget.window() 遮蔽掉（见 glass.dialog.belongs_to 的注释）。
+        if not self._host.isAncestorOf(watched):
+            return False
+        if kind == QEvent.Type.Paint:
+            # 揭示环的窗口级补画走的就是这条：绘制区域只是环的一小片，按
+            # 事件自带的区域判断——注意 Qt 的 `QRegion.contains(QRect)` 语义是
+            # "相交"而非"全包含"，所以必须反过来判"不与露面相交"，否则
+            # 任何跨进圆内的控件都会被整块吃掉。
+            rect = event.rect()
+            origin = watched.mapTo(self._host, rect.topLeft())
+            area = QRect(origin, rect.size()).intersected(self.rect())
+            return not area.isEmpty() and not self.exposed.intersects(area)
+        # UpdateRequest 不带区域：只有控件**整体**都在旧帧底下才敢吃。与洞相交的
+        # 大容器（视口等）照常画——它们每帧多画的那点，换来的是圆扫到时
+        # 露出来的每一像素都是新鲜的新主题。
+        local = watched.mapTo(self._host, QPoint(0, 0))
+        area = QRect(local, watched.size()).intersected(self.rect())
+        return not area.isEmpty() and not self.exposed.intersects(area)
 
     def finish(self):
         if self._finished:
             return
         self._finished = True
+        application = QApplication.instance()
+        if application is not None:
+            application.removeEventFilter(self)
         window = self.parentWidget()
         if window is not None:
-            window.removeEventFilter(self)
             if getattr(window, '_theme_reveal', None) is self:
                 window._theme_reveal = None
         self.animation.stop()
@@ -227,10 +346,9 @@ def toggle_theme(window):
     target = theme.LIGHT if theme.is_dark() else theme.DARK
     window._dismiss_topbar_menu()
     # Active turns reveal the live tree so streaming and progress keep painting.
-    transcript = getattr(window, 'transcript', None)
-    activity = transcript.activity() if transcript is not None else None
-    running = (getattr(window, 'busy', False) or getattr(transcript, 'busy', False)
-               or activity is not None and activity.running)
+    # 一轮进行中，流光圆环（`PhaseBar`）和顶部忙线（`TopBar`）自己就是会动的
+    # 画面：它们和播放中的视频一样算"活着"，重贴也必须切片（见下）。
+    running = turn_animating(window)
     # 正在播放的视频 / 正在跑的网页同样算"活着"：它们的画面不能被旧帧位图盖住，
     # 否则切换的 560ms 里用户看到的是定格的一张图——这就是"切主题把视频卡住"。
     media = live_media_rects(window)
@@ -250,10 +368,11 @@ def toggle_theme(window):
         reveal.show()
         reveal.raise_()
     try:
-        # 有实时画面时把整树重贴切成小片（见 `apply_theme(smooth=...)`）：否则一次
-        # 150–200ms 的独占会把视频帧全部堵在事件队列里，画面先冻住再跳一格。
+        # 有实时画面（视频/网页）或对话正在进行（流光圆环、顶部忙线）时，把整树
+        # 重贴切成小片（见 `apply_theme(smooth=...)`）：否则一次 150–200ms 的独占
+        # 会把定时器和视频帧全部堵在事件队列里，画面先冻住再跳一格。
         # 半新半旧的中间态由上面的旧帧遮罩盖着，用户看不到。
-        window._theme_smooth_restyle = bool(media) or panel_open
+        window._theme_smooth_restyle = bool(media) or panel_open or bool(running)
         saved = window._apply_settings(replace(window.preferences, theme=target),
                                        changed_fields={'theme'}, announce=False)
     except Exception:

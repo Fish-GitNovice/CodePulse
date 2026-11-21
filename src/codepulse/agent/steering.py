@@ -27,7 +27,11 @@ REASON_INVALID = "invalid"
 REASON_IDLE = "idle"
 
 _STEER_OPENING = "用户在你工作时发来新消息："
-_STEER_CLOSING = "请在完成当前任务前先处理这条消息。"
+# 包装语就是模型侧的「理解指令」：插入的消息默认被读成对当前工作的补充或修正，
+# 而不是一条排队等下一轮的新任务——先校准理解，再动手，才能马上生效。
+_STEER_CLOSING = ("先读懂这条消息再动手：它是对当前工作的补充或修正。"
+                  "先确认它改变了哪些既有结论、文件或做法，再按新要求继续；"
+                  "与它冲突的旧做法一律作废。")
 
 
 def wrap_steering_content(text: str) -> str:

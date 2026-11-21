@@ -88,6 +88,14 @@ LIMIT_NOTICE = MAX_ITERATIONS_NOTICE
 UNKNOWN_TOOL_NOTICE = "连续多次请求了不存在或不可用的工具，已停止自动执行。"
 CANCELLED_NOTICE = "本轮已取消，已保留当前对话历史。"
 ERROR_NOTICE = "本轮执行失败，已保留当前对话历史。"
+# 插话（用户在你干活时发来的补充/修正）在工具执行期间到达：先给正在跑的这一步
+# 一个收尾窗口——毫秒级的读操作能自己跑完，补充在下一个安全步骤照常读到；超过
+# 窗口还没结束就中止它。用户插入的补充通常是对当前做法的修正，让它等一个跑了
+# 一分多钟的视频生成，等于让用户干等一分多钟。
+STEERING_INTERRUPT_GRACE = 1.5
+STEERING_POLL_SECONDS = 0.05
+STEERING_INTERRUPTED_NOTICE = ("已按用户最新补充中止此步骤：执行被中断，可能留下不完整的结果。"
+                               "先读懂这条补充、核实当前状态，再决定继续、重做还是改做。")
 TURN_LIMIT_NOTICE = "本轮已达到时间预算，已停止自动执行；已有结果和修改已保留，未完成部分尚未核实。"
 NO_PROGRESS_NOTICE = "检测到工具调用反复返回相同结果，已停止重复执行；当前对话和已完成的修改均已保留。"
 # 追问被打回之后模型还接着追问，连着两轮就收尾：再问下去只会烧轮次。
@@ -326,6 +334,11 @@ class Agent:
         self.steering = SteeringInbox(self._record_steering, owner=lambda: self.execution_id)
         # 本轮内已注入的插话身份集合：只有这些消息在模型输入投影里带包装。
         self._injected_steering: set[str] = set()
+        # 本轮的插话中止记录（工具名）：补充到达时正在跑的步骤被中止，下一次请求
+        # 要带上「哪一步被补充打断」，否则模型会以为那一步只是没做。
+        self._steering_interrupted: list[str] = []
+        # 生成中途被补充叫停（流已断开、没有 StreamEnd）：请求收尾处按「没收尾」处理。
+        self._steering_cut_stream: bool = False
         self._recovered_results = {}
         self._uncertain_calls = set()
         self._uncertain_browser_opens = set()
@@ -441,10 +454,19 @@ class Agent:
         if events and self.execution_journal is not None and self.execution_id:
             self.execution_journal.checkpoint(self.execution_id, conv.messages())
         if any(event.user_message for event in events):
-            self.context_manager.runtime.append_reminders([
-                '用户在执行过程中补充了消息。结合原任务、已完成步骤和最新要求继续。'
-                '询问进度时简短回答并继续原任务；修改要求时只调整受影响步骤。'
-                '只有用户明确取消或替换目标时才放弃原任务，不重做已完成的操作；权限边界不变。'])
+            reminders = [
+                '用户在执行过程中补充了消息。先读懂这条消息再动手：它通常是对当前做法的补充或修正。'
+                '结合原任务、已完成步骤和最新要求继续。询问进度时简短回答并继续原任务；'
+                '修改要求时只调整受影响步骤。只有用户明确取消或替换目标时才放弃原任务，'
+                '不重做已完成的操作；权限边界不变。',
+                '补充若推翻了前文的结论或已产出的内容（文件、数据、判断、说法），以它为准：'
+                '先说明改变了什么，再修正受影响的部分；与它冲突的旧做法一律作废，不要沿用。']
+            if self._steering_interrupted:
+                steps = '、'.join(dict.fromkeys(self._steering_interrupted))
+                reminders.append(f'补充到达时正在执行的 {steps} 已中止，可能留下不完整结果；'
+                                 '继续前先核实它留下的状态（文件内容、进程、部分输出），再决定重做还是一边修一边继续。')
+                self._steering_interrupted.clear()
+            self.context_manager.runtime.append_reminders(reminders)
         return events
 
     def _project_steering_input(self, messages: list[Message]) -> list[Message]:
@@ -705,6 +727,71 @@ class Agent:
         except Exception as exc:
             record('request_error', error_type=type(exc).__name__)
             raise
+
+    async def _stream_until_steering(self, conv: Conversation, response: _Response,
+                                     request: Request, *, cuttable: bool = True) -> AsyncIterator[Event]:
+        """消费模型输出，同时把「等下一个事件」变成插话检查点。
+
+        插话的落点原来只有两处：每轮开头消费、正文写完之后查缓冲。模型一口气写
+        几十秒的那段时间没有落点——页面已经写着「补充已提交」，模型却还在自说自
+        话地往下写。这里把流投进队列自己按拍取：连续 STEERING_INTERRUPT_GRACE 秒
+        都有未读补充就停掉这次生成（`_steering_cut_stream`），已产出的正文留在
+        历史里，下一条请求带着补充重新规划。
+
+        停流 = 取消 pump 任务 → 关掉 provider 的响应流（连接随之释放），因此不再
+        有 `StreamEnd`、`response.end` 保持 None，调用方必须按「没有收尾信息」处理。
+        """
+        events: asyncio.Queue = asyncio.Queue()
+        done = object()
+        stopped = object()
+
+        async def pump() -> None:
+            try:
+                async with aclosing(self._stream_once(conv, response, request)) as stream:
+                    async for item in stream:
+                        events.put_nowait(item)
+            except asyncio.CancelledError:
+                # 生成方被取消（停止按钮、provider 内部取消、整轮收尾）必须原样
+                # 传成 CancelledError：换成普通结束会让上层把它记成「响应异常结束」，
+                # 取消就变成了失败。
+                events.put_nowait(stopped)
+                raise
+            except Exception as exc:  # 按产出顺序交给消费者抛，重试/压缩逻辑不搬家
+                events.put_nowait(exc)
+            finally:
+                events.put_nowait(done)
+
+        task = asyncio.create_task(pump())
+        deadline = 0.0
+        try:
+            while True:
+                # 检查点放在「每取到一个事件之前」，不能只放在超时分支里：真实端点
+                # 的 token 间隔只有几毫秒，`queue.get()` 几乎不会超时，把判断写在
+                # `except TimeoutError` 里等于这段逻辑永远不执行——文字照样一路写到
+                # 底，用户插的话要等整段写完才被读到。
+                if not cuttable or not self.steering.pending:
+                    deadline = 0.0
+                elif not deadline:
+                    deadline = time.monotonic() + STEERING_INTERRUPT_GRACE
+                elif time.monotonic() >= deadline:
+                    self._steering_cut_stream = True
+                    return
+                try:
+                    async with asyncio.timeout(STEERING_POLL_SECONDS):
+                        item = await events.get()
+                except TimeoutError:
+                    continue
+                if item is stopped:
+                    raise asyncio.CancelledError()
+                if item is done:
+                    return
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     @staticmethod
     def _save(conv: Conversation, response: _Response, *, turn_status='', turn_error='',
@@ -1093,11 +1180,33 @@ class Agent:
 
             workers = [asyncio.create_task(worker()) for _ in range(min(self.max_parallel_tools, len(batch)))]
             remaining = len(batch)
+            started_ids: set[str] = set()
+            interrupted = False
+            steer_deadline = 0.0
             try:
                 while remaining:
-                    call, queued_result = await queue.get()
+                    # 同一条口径：判断在取事件之前每一拍都做，不能只写进超时分支——
+                    # 工具不断上报状态时 `queue.get()` 立即返回，超时分支就永远轮不到。
+                    if self.steering.pending:
+                        if not steer_deadline:
+                            steer_deadline = time.monotonic() + STEERING_INTERRUPT_GRACE
+                        elif time.monotonic() >= steer_deadline:
+                            interrupted = True
+                            break
+                    else:
+                        steer_deadline = 0.0
+                    try:
+                        call, queued_result = await asyncio.wait_for(queue.get(), STEERING_POLL_SECONDS)
+                    except TimeoutError:
+                        # 等待工具时顺带看一眼插话缓冲：这是「插入的消息马上生效」
+                        # 唯一的落点——轮首/轮末的消费点都要等这一批工具跑完，长
+                        # 工具就把补充压到一分多钟之后。收尾窗口之内跑完就照旧，
+                        # 超过窗口则中止，把补充交给模型重新规划。
+                        continue
                     if isinstance(queued_result, BaseException):
                         raise queued_result
+                    if queued_result is None:
+                        started_ids.add(call.tool_id)
                     if isinstance(queued_result, Result):
                         remaining -= 1
                     yield call, queued_result
@@ -1108,6 +1217,25 @@ class Agent:
                 for task in workers:
                     task.cancel()
                 await asyncio.gather(*workers, return_exceptions=True)
+            if interrupted:
+                # 中止必须留痕：结果逐个补齐（历史里 tool_use 与 tool_result 仍然
+                # 成对），模型下一条请求就能看到"哪一步被补充打断、可能留下半成品"，
+                # 而不是看到一条凭空消失的步骤。
+                self._steering_interrupted.extend(call.tool_name for call in calls[index:]
+                                                  if call.tool_id in started_ids)
+                for pending_call in calls[index:]:
+                    if pending_call.tool_id in completed_ids:
+                        continue
+                    if pending_call.tool_id not in started_ids:
+                        # 还没轮到它：界面补一条 START，否则中止提示会挂空行上。
+                        yield pending_call, None
+                    result = Result(STEERING_INTERRUPTED_NOTICE, True, 'user_steering_interrupted')
+                    complete(pending_call, result)
+                    yield pending_call, result
+                if audit is not None:
+                    audit('steering_interrupt', tool_ids=[call.tool_id for call in calls[index:]],
+                          grace_ms=round(STEERING_INTERRUPT_GRACE * 1000, 3))
+                return
             index = end
 
     @staticmethod
@@ -1169,6 +1297,9 @@ class Agent:
         self._task_updates = []
         self._input_failures = {}
         self._injected_steering = set()
+        self._steering_interrupted = []
+        # 生成期被补充叫停的标记：由 `_stream_until_steering` 置位，请求收尾处消费。
+        self._steering_cut_stream = False
         self.reply_review_status = 'disabled'
         self.reply_review_elapsed_ms = 0.0
         # 本轮任务范围：文档任务只允许写出文档，模式（含完全访问）不再等于范围无限。
@@ -1540,7 +1671,9 @@ class Agent:
                     while True:
                         emitted = False
                         try:
-                            async for event in self._stream_once(conv, active_response, request):
+                            async for event in self._stream_until_steering(
+                                    conv, active_response, request,
+                                    cuttable=not final_round and turn_contract is None):
                                 emitted = True
                                 # 记下"只发出、没提交"的工具卡：截断后要把它收尾成
                                 # 未执行，否则重试会多出一张永远停在请求中的幽灵卡。
@@ -1648,8 +1781,45 @@ class Agent:
                     yield Event(usage_by_category=request.usage_by_category,
                                 context_used=sum(request.usage_by_category.values()),
                                 context_size=self.context_manager.context_window)
-                    async for event in self._stream_once(conv, active_response, request):
+                    async for event in self._stream_until_steering(
+                            conv, active_response, request,
+                            cuttable=not final_round and turn_contract is None):
                         yield event
+                if self._steering_cut_stream:
+                    # 生成中途被补充叫停：已经流给用户的正文不能收回去，把它定格成
+                    # 这一段的回复；没执行的工具卡逐个收尾成「未执行」，历史里不留
+                    # 悬空 tool_use。下一次循环开头 `_consume_steering` 就把补充交给
+                    # 模型——这就是「插入消息马上生效」在生成期的落点。
+                    self._steering_cut_stream = False
+                    for obsolete in active_response.calls:
+                        yield Event(tool=ToolEvent(obsolete.tool_id, obsolete.tool_name, obsolete.arguments,
+                                                   ToolPhase.END,
+                                                   Result('补充要求到达，此步骤未执行。', True, 'user_steering_pending'),
+                                                   'not_applied'), iteration=iteration)
+                    active_response.calls.clear()
+                    if active_response.end is not None:
+                        active_response.end = replace(active_response.end, response_items=[])
+                    if active_response.visible_chars < len(active_response.text):
+                        # 尾部可能被语义复核扣着没露出来；停下时补上，别让界面
+                        # 上的正文和落进历史的那份不一样。
+                        tail = active_response.text[active_response.visible_chars:]
+                        active_response.visible_chars = len(active_response.text)
+                        yield Event(text=tail)
+                    if active_response.text.strip():
+                        # 正文被拦腰停住必须给个说法，否则读起来像模型自己断了。
+                        # 注意 notice_kind 不能写 'steering'：界面会拿它去核销待读
+                        # 补充（steering_id 为空时连用户那条气泡一起摘掉）。
+                        yield Event(notice='已按你的补充停下这次回复，正在按新要求重新规划。',
+                                    notice_kind='steering_cut')
+                        self._save(conv, active_response)
+                        response_saved = True
+                        self._usage(conv, active_response, request)
+                    if self._trace is not None:
+                        self._trace.write('steering_cut', iteration=iteration,
+                                          text_chars=len(active_response.text))
+                    yield Event(text_done=True)
+                    yield Event(commit=True)
+                    continue
                 # 续跑闸（对应 WorkBuddy 的 codebuddyShouldKeepTurnAlive）：模型已经
                 # 写完本轮产出，但缓冲里有插话时本轮不许结束——强制再跑一轮而不是
                 # final_output，于是这条插话天然成为下一次模型请求的最新输入。
@@ -1661,11 +1831,24 @@ class Agent:
                                                    Result('补充要求到达，此步骤未执行。', True, 'user_steering_pending'),
                                                    'not_applied'), iteration=iteration)
                     active_response.calls.clear()
-                    active_response.text = '收到补充要求，正在结合已有进度继续。'
                     if active_response.end is not None:
                         active_response.end = replace(active_response.end, response_items=[])
-                    yield Event(reset_text=True)
-                    yield Event(text=active_response.text)
+                    # 已经写完的正文原样留下。以前这里用一句罐头话顶掉它（「收到补充
+                    # 要求，正在结合已有进度继续。」），用户刚看着这段字一个个出现，
+                    # 补充晚到半秒就整段消失——正文是模型真说过的话，也是下一轮修
+                    # 正时唯一的「原来怎么说的」依据，不能吞。只有确实没写出东西时
+                    # 才用占位句，保证这一轮有落脚点。
+                    if active_response.visible_chars < len(active_response.text):
+                        # 语义复核扣着的尾巴先放出来：这一段要进历史了，界面上的
+                        # 正文必须和落进历史的那份一致。
+                        tail = active_response.text[active_response.visible_chars:]
+                        active_response.visible_chars = len(active_response.text)
+                        yield Event(text=tail)
+                    if not active_response.text.strip():
+                        active_response.text = '收到补充要求，正在结合已有进度继续。'
+                        yield Event(text=active_response.text)
+                    yield Event(notice='收到你的补充，正在按新要求继续；上面这段回复保留。',
+                                notice_kind='steering_cut')
                     self._save(conv, active_response)
                     self._usage(conv, active_response, request)
                     response_saved = True

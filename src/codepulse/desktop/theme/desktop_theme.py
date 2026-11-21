@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import re
+from time import perf_counter
 from weakref import WeakSet
 from contextlib import contextmanager
 
@@ -38,9 +39,9 @@ _DARK_SIDEBAR_SELECTION = '#313132'
 # 文本选区与上面那些"面上的选中态"是两件事，必须分开取色。
 #
 # `selected` 描述的是"这一行/这一块被选中"，它只需要比**所在面**高一层灰（深色档
-# #2d2d2e 压在 #2c2c2e 的输入卡上只差 1 个灰阶——作为整行底色靠面积和文字色变浅
-# 来读，勉强够用）。拿它当**文字选区**底就完全看不见：输入框里拖选一段草稿，
-# 高亮块与卡面同色、`selection-color` 又和正文同色，用户在深色档上看到的就是
+# #2d2d2e 曾压在 #2c2c2e 的输入卡上只差 1 个灰阶——2026-11-20 卡面压深到
+# #202022 后差 13 个灰阶，作为整行底色读得出来了）。但拿它当**文字选区**底
+# 曾经过不去：高亮块与卡面同色、`selection-color` 又和正文同色，用户在深色档上看到的就是
 # "拖了没反应"（2026-11-16 反馈）。文字选区必须比卡面明显亮/深一档，且仍保持
 # 中性（不带蓝，与整片中性灰的设计语言一致）。
 _LIGHT_TEXT_SELECTION = '#d8d8dc'
@@ -51,10 +52,12 @@ _DARK_TEXT_SELECTION = '#535355'
 # Interactive states use surface fills rather than extra focus outlines.
 DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'page_veil': '#f6f7f9',
-           'window_bar': '#e9ecf0',
+           'window_bar': '#f2f2f2',
            'window_menu_hover': '#d6dbe2',
            'window_menu_pressed': '#c7ced8',
            'topbar': '#ffffff',
+           'canvas_shell': '#f2f2f2',
+           'canvas_border': '#e3e8ed',
            # 侧栏底色比画布深一档，层次只靠这层面色分——右缘不描边
            # （参考稿 2026-11-01：侧栏 #f2f2f2 直接接到白色画布，没有分割线）。
            'sidebar': '#f2f2f2',
@@ -68,6 +71,7 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            # 压在 #f2f2f2 的侧栏上刚好一层。#ebebeb 比旧值 #e3e3e3 淡一档——
            # 参考图里选中胶囊只比侧栏深 7 个灰阶，旧值压出来像一块实心灰砖。
            'session_selected': '#ebebeb',
+           'session_selected_border': '#dadadc',
            'session_title': '#303030',
            'session_meta': '#757575',
            'sidebar_border': '#dde3e7',
@@ -84,6 +88,12 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'artifact_hover': '#e7e7e7',
            'artifact_pressed': '#dddddd',
            'hover': '#f0f0f0',
+           # 输入卡上的悬停底（flat 选择器：权限 / 模型 / 能力档位）。
+           # 单开一条而不是复用 `hover`：`hover` 是给弹层行、列表行用的，压的是
+           # `sheet_alt`/`canvas`；输入卡的面是纯白 `sheet`，用 #f0f0f0 只差 15 个
+           # 灰阶，胶囊圆角又小，看着像没画（2026-11-20 反馈）。这里取与侧栏悬停
+           # 同档的 #ececee，差 19，读得出边界又不抢强调色。
+           'composer_hover': '#ececee',
            'window_hover': '#e1e1e1',
            'selected': _LIGHT_SELECTION,
            # 文字选区底：白卡上要比 #ebebeb 再深一档才读得出边界。
@@ -103,10 +113,15 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'switch_knob': '#ffffff',
            'border': '#e3e8ed',
            'border_strong': '#cdd6df',
+           # 窗口最外那一圈 1px 描边（`WindowBorder`）。单开一条而不是复用
+           # `border_strong`：`border_strong` 是"卡片外轮廓"的语义，压在窗口
+           # 边缘、外侧又是壁纸时不成立——浅色档窗口面是 #f6f7f9/#ffffff，
+           # 半深的灰蓝才收得住光边壁纸；深色档更要反过来取浅色（见下）。
+           'window_frame': '#bfc8d2',
            # 弹层内部的分组线：菜单分隔线、弹窗里的 group rule。
            # 浅色档与 border 同值（浅色外观是逐轮对截图调出来的，不动）；
            # 深色档不能继续跟 border——border 是"卡片外轮廓"，比卡片底色还深一档，
-           # 压在 #2c2c2e 的卡面上等于没画（用户 2026-11-02 截图：菜单没分层）。
+           # 压在深色卡面上等于没画（用户 2026-11-02 截图：菜单没分层）。
            'divider': '#e3e8ed',
            'hairline': '#dde3e7',
            # 中性灰边框：设置页的卡片/输入框用它。带蓝调的 border 在整片白底上
@@ -165,11 +180,13 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
  # 主界面背景按参考色样统一为中性深灰 RGB(20, 20, 20)。
  'dark': {'user_bg': '#2c2c2e', 'page': '#141414',
           'page_veil': '#141414',
-          # 菜单条压在窗口最上缘，比纸面再暗一档，仍是中性灰（不带蓝）。
-          'window_bar': '#111113',
+          # 菜单条、左侧栏与主画布外围外壳共用一层底色，把圆角卡片衬出来。
+          'window_bar': '#1f1f1f',
           'window_menu_hover': '#262628',
           'window_menu_pressed': '#323234',
-          'topbar': '#141414',
+          'topbar': '#111113',
+          'canvas_shell': '#1f1f1f',
+          'canvas_border': '#27272a',
           # 侧栏比画布亮一档（2026-11-03 用户色样：画布 #141414、侧栏 #1f1f1f）。
           # 层次靠"面抬起来"而不是靠一条描边，所以侧栏分隔线也压到几乎看不见。
           'sidebar': '#1f1f1f',
@@ -182,26 +199,35 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
           'account_avatar_ink': '#ffffff',
           'sidebar_selected': _DARK_SIDEBAR_SELECTION,
           'session_selected': _DARK_SIDEBAR_SELECTION,
+          'session_selected_border': '#4c4c4e',
           'session_title': '#dedede',
           'session_meta': '#929292',
           'sidebar_border': '#272727',
-          'canvas': '#141414',
-          'canvas_veil': '#141414',
-          # 抬起来的那张纸：输入卡、弹层、卡片都是它（参考稿输入卡 #2c2c2e）。
-          'sheet': '#2c2c2e',
-          'sheet_alt': '#232325',
-          'field': '#262628',
-          'artifact_bg': '#232325',
+          'canvas': '#111113',
+          'canvas_veil': '#111113',
+          # 抬起来的那张纸：输入卡、弹层、卡片都是它。2026-11-20 用户反馈
+          # 整体偏亮，从参考稿的 #2c2c2e 压深 12 个灰阶到 #202022；家族里
+          # 的相对灰阶差（field/sheet_alt/hairline 等）跟着平移，没动。
+          'sheet': '#202022',
+          'sheet_alt': '#19191b',
+          'field': '#1a1a1c',
+          'artifact_bg': '#19191b',
           'shell_bg': '#202022',
           'shell_border': '#333335',
           'shell_ink': '#c6c6c8',
           'shell_scrollbar': '#4a4a4d',
-          'artifact_hover': '#2a2a2c',
-          'artifact_pressed': '#323234',
-          'hover': '#242426',
+          'artifact_hover': '#202022',
+          'artifact_pressed': '#28282a',
+          'hover': '#2a2a2c',
+          # 深色档的输入卡面是 #202022，通用 `hover`(#2a2a2c) 压上去只亮
+          # 10 个灰阶——方向对了但偏弱；输入栏的胶囊悬停走专用的
+          # `composer_hover`（见下），这里是弹层行/画布行的通用悬停底。
+          # 取 #313134：比卡面亮 17 个灰阶，与开关关闭轨 `switch_off`(#303032)
+          # 同一档，说明这个亮度在卡面上是被设计认可的可读层次。
+          'composer_hover': '#313134',
           'window_hover': '#2a2a2c',
           'selected': _DARK_SELECTION,
-          # 文字选区底：压在 #2c2c2e 的输入卡上是 #535355，差 23 个灰阶，
+          # 深色档的文字选区底：压在 #202022 的输入卡上是 #535355，明显亮一档，
           # 一眼能看出拖到哪儿；仍是无蓝的中性灰。
           'text_selection': _DARK_TEXT_SELECTION,
           'checked': '#777779',
@@ -210,14 +236,22 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
           # 亮条，比卡片还抢眼），压到比卡面亮一档的中性灰。绿轨在深底上
           # 提亮一档，和参考图里那枚 #34c759 的观感对齐。
           'switch_on': '#34c759',
-          'switch_off': '#3a3a3c',
+          'switch_off': '#303032',
           'switch_knob': '#ffffff',
           'border': '#2a2a2c',
-          'border_strong': '#3a3a3c',
-          # 分组线要**比卡面亮**才看得见：卡面 #2c2c2e 上取 #3f3f43，差 19 个灰阶，
+          # 卡片外轮廓：比卡面亮 16 个灰阶（原来压 #2c2c2e 时是 #3a3a3c，
+          # 卡面压深后跟着平移，轮廓的视觉分量不变）。
+          'border_strong': '#303032',
+          # 窗口最外那一圈 1px 描边（`WindowBorder`）。和 `border_strong` 同值
+          # 的旧值（#3a3a3c / 58）压在 #1f1f1f 侧栏上只差 27 个灰阶，在 1px 细
+          # 线上偏暗读不出来；2026-11-21 对齐参考窗口（Windows 11 原生 1px 边缘线）
+          # 取中性灰 #464648（70，比 #141414 亮 50、比 #1f1f1f 亮 39），既能在四边
+          # 均匀读出细线，又不越过 70 的亮条上限。
+          'window_frame': '#464648',
+          # 分组线要**比卡面亮**才看得见：卡面 #202022 上取 #333337，差 19 个灰阶，
           # 一条 1px 细线刚好读成"这儿断开了"，再亮就会变成一道实线边框。
-          'divider': '#3f3f43',
-          'hairline': '#232325',
+          'divider': '#333337',
+          'hairline': '#19191b',
           'line': '#2a2a2c',
           'line_strong': '#38383a',
           'live': '#3ddc84',
@@ -270,11 +304,12 @@ _animation_theme = False
 ANIMATION_TOKENS = {
     LIGHT: {
         'user_bg': '#cadff5', 'page': '#e5edf7', 'page_veil': '#e5edf7',
-        'canvas': '#e8f0fa', 'canvas_veil': '#e8f0fa', 'sidebar': '#e0e9f5',
+        'canvas': '#e8f0fa', 'canvas_veil': '#e8f0fa', 'canvas_shell': '#e5edf7',
+        'canvas_border': '#9ab6d3', 'sidebar': '#e0e9f5',
         'sidebar_veil': '#e0e9f5', 'topbar': '#e4edf8', 'window_bar': '#dce7f5',
         'sheet': '#e6effb', 'sheet_alt': '#dbe8f7', 'field': '#d5e4f5',
         'wash': '#dce8f7', 'hover': '#cddff1', 'selected': '#bad8ed',
-        'session_selected': '#b5d4e9', 'sidebar_selected': '#b5d4e9',
+        'session_selected': '#b5d4e9', 'session_selected_border': '#4c8aa9', 'sidebar_selected': '#b5d4e9',
         'sidebar_hover': '#cddff1', 'account_card': '#cddff1',
         'border': '#b3c9e0', 'border_strong': '#9ab6d3', 'divider': '#9ab6d3',
         'sidebar_border': '#9ab6d3', 'hairline': '#9ab6d3',
@@ -296,11 +331,12 @@ ANIMATION_TOKENS = {
     },
     DARK: {
         'user_bg': '#294366', 'page': '#080f20', 'page_veil': '#080f20',
-        'canvas': '#0b1428', 'canvas_veil': '#0b1428', 'sidebar': '#0b1223',
+        'canvas': '#0b1428', 'canvas_veil': '#0b1428', 'canvas_shell': '#080f20',
+        'canvas_border': '#476283', 'sidebar': '#0b1223',
         'sidebar_veil': '#0b1223', 'topbar': '#0e192d', 'window_bar': '#0b1425',
         'sheet': '#14223a', 'sheet_alt': '#192d49', 'field': '#1b304c',
         'wash': '#14243c', 'hover': '#223b58', 'selected': '#24495e',
-        'session_selected': '#24495e', 'sidebar_selected': '#24495e',
+        'session_selected': '#24495e', 'session_selected_border': '#67afc9', 'sidebar_selected': '#24495e',
         'sidebar_hover': '#1a3049', 'account_card': '#223b58',
         'border': '#476283', 'border_strong': '#476283', 'divider': '#526b8e',
         'sidebar_border': '#526b8e', 'hairline': '#526b8e',
@@ -335,7 +371,7 @@ _ANIMATION_PALETTES = {mode: {**DESIGN_TOKENS[mode], **overlay}
 # ARGB works in both QColor painters and native QSS/settings palettes. Keep
 # sidebar/session selection independent: its approved solid fill is intentional.
 _ANIMATION_WASH_ALPHA = {
-    'hover': 90, 'selected': 120, 'sheet_alt': 95, 'field': 100, 'wash': 90,
+    'hover': 90, 'composer_hover': 90, 'selected': 120, 'sheet_alt': 95, 'field': 100, 'wash': 90,
     'accent_soft': 100, 'account_card': 95,
     'artifact_hover': 90, 'artifact_pressed': 120,
     'window_hover': 90, 'window_menu_hover': 90, 'window_menu_pressed': 120,
@@ -453,10 +489,14 @@ def paint_animation_surface(widget, painter, rect, radius=14, *, backdrop=False,
     return True
 
 
-def paint_sidebar_row_background(painter, rect):
+def paint_sidebar_row_background(painter, rect, *, selected: bool = False):
     """Keep space and conversation row highlights on the same surface."""
     if animation_enabled():
         paint_surface(painter, rect, 7, fill=token_color('session_selected'), border='focus')
+        return
+    if selected:
+        paint_surface(painter, rect, 7, fill=token_color('session_selected'),
+                      border='session_selected_border')
         return
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(token_color("session_selected"))
@@ -1224,17 +1264,58 @@ def make_light_island(root) -> None:
             style_widget(widget, template, light=True)
 
 
+class ThemeSlicer:
+    """整树重贴的切片阀：任何子步骤之间问一句"该还事件循环了吗"。
+
+    `refresh_widgets` 的循环切片只护住自己的循环；`apply_theme` 的收尾链
+    （composer/顶栏图标/transcript 落账/automation 页/亚克力/scaling 收尾）
+    之间没有天然缝隙，这些段接力起来照样把事件循环堵上一两百毫秒——圆环
+    和忙线就是在这段接力的间隙里断档的。重贴开始时造一个，关键接缝处
+    `tick()` 一下：累计工作满 `yield_ms` 就归还一次事件循环。
+    """
+
+    def __init__(self, yield_ms):
+        self.yield_ms = yield_ms
+        self._mark = perf_counter() if yield_ms else None
+
+    def tick(self):
+        if self._mark is None:
+            return
+        from PySide6.QtCore import QEventLoop
+        from PySide6.QtWidgets import QApplication
+
+        if (perf_counter() - self._mark) * 1000 >= self.yield_ms:
+            # 只放行定时器/绘制，不吃鼠标键盘（与 refresh_widgets 同一口径）。
+            QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+            self._mark = perf_counter()
+
+
 def refresh_widgets(root=None, *, yield_ms: float | None = None) -> None:
     """主题切换后重算所有登记过的样式表，并让绘制型控件重新上色。
 
-    `yield_ms` 是给"屏幕上还有东西在自己动"的场景（视频、网页预览）准备的：
+    `yield_ms` 是给"屏幕上还有东西在自己动"的场景（视频、网页预览、进行中
+    一轮的流光圆环/顶部忙线，见 `desktop_theme_transition.turn_animating`）准备的：
     一次整树重贴实测 104 次 `setStyleSheet`、合计 150–200ms，全程霸占 GUI 线程，
-    期间视频帧只能排队——用户看到的就是"切主题把视频卡住了"。给了这个值就每花掉
-    这么多毫秒把事件循环跑一次（`ExcludeUserInputEvents`：不吃鼠标键盘，避免重入），
+    期间视频帧只能排队、动画定时器一个都进不来——用户看到的就是"切主题把
+    转圈冻住了"。给了这个值就每花掉这么多毫秒把事件循环跑一次
+    （`ExcludeUserInputEvents`：不吃鼠标键盘，避免重入），
     让 Qt 有机会把积压的帧合成出去。默认 `None` 仍是原来的同步全量行为。
     """
     from PySide6.QtWidgets import QApplication, QWidget
     from shiboken6 import isValid
+    from time import perf_counter
+
+    from PySide6.QtCore import QEventLoop
+    slice_start = perf_counter()
+
+    def _yield_if_due():
+        # 遍历与重贴共用一把 8ms 切片刀：几千个控件的 findChildren 递归本身就是
+        # 一段上百毫秒的同步块，不切片的话动画定时器照样被堵死。
+        if yield_ms is not None and (perf_counter() - slice_start) * 1000 >= yield_ms:
+            # 只放行定时器/绘制，不吃鼠标键盘：拖动中的输入不会被这次重排打断。
+            QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+            return True
+        return False
 
     if root is None:
         widgets = QApplication.allWidgets()
@@ -1245,6 +1326,9 @@ def refresh_widgets(root=None, *, yield_ms: float | None = None) -> None:
         widgets, pending, boundaries = [], [root], []
         while pending:
             widget = pending.pop()
+            # `yield_ms` 会让事件循环在遍历途中跑起来，控件可能在此期间被销毁。
+            if not isValid(widget):
+                continue
             if widget is not root and widget.property('_codepulseDeferredTheme'):
                 boundaries.append(widget)
                 # 边界不参与下面的遍历，但要能带着自己那份样式表随主题重算：
@@ -1260,6 +1344,8 @@ def refresh_widgets(root=None, *, yield_ms: float | None = None) -> None:
                 continue
             widgets.append(widget)
             pending.extend(widget.findChildren(QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly))
+            if _yield_if_due():
+                slice_start = perf_counter()
         template = root.property('_codepulseWindowTemplate')
         if template:
             ancestors = {root}
@@ -1274,10 +1360,6 @@ def refresh_widgets(root=None, *, yield_ms: float | None = None) -> None:
                         local = widget.property(STYLE_TEMPLATE_PROPERTY) or widget.styleSheet()
                         widget.setProperty('_codepulseScopeStyle', template)
                         widget.setProperty(STYLE_TEMPLATE_PROPERTY, local)
-    from time import perf_counter
-
-    from PySide6.QtCore import QEventLoop
-    slice_start = perf_counter()
     for widget in widgets:
         # `yield_ms` 会让事件循环在遍历途中跑起来，控件可能在此期间被销毁。
         if not isValid(widget):
@@ -1314,7 +1396,7 @@ __all__ = [
     "SYSTEM", "THEME_CHOICES", "accent", "apply_stylesheet", "color", "css",
     "current", "is_dark", "make_light_island", "paint_sidebar_row_background",
     "paint_switch", "paint_outline", "paint_surface",
-    "refresh_widgets", "resolve", "set_theme", "style_widget",
+    "refresh_widgets", "resolve", "set_theme", "style_widget", "ThemeSlicer",
     "system_scheme_changed", "token", "token_color", "tokens", "border_pen", "outline_pen",
     "ANIMATION_TOKENS", "animation_enabled", "set_animation_theme",
     "animation_surface_color", "paint_animation_surface",
