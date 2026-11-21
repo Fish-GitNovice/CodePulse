@@ -4069,7 +4069,7 @@ def paint_transcript_ground(transcript, target, painter):
     panel = transcript.window().main_panel
     stage = transcript.parentWidget()
     painter.save()
-    painter.fillRect(target.rect(), theme.token_color('canvas'))
+    painter.fillRect(QRectF(0, 0, target.width() + 1, target.height() + 1), theme.token_color('canvas'))
     origin = target.mapTo(panel, QPoint())
     painter.translate(-origin)
     paint_panel_surface(panel, painter, 'mainGlass', divider=False)
@@ -4107,7 +4107,10 @@ class TranscriptViewport(QWidget):
         key = self._signature()
         if key != self._ground_key or self._ground is None:
             ratio = self.devicePixelRatioF()
-            image = QPixmap(max(1, round(self.width() * ratio)), max(1, round(self.height() * ratio)))
+            # Ceil physical pixels so fractional DPI (e.g. 150%) never leaves a
+            # 1px unpainted column/row at the right/bottom edge of the viewport.
+            image = QPixmap(max(1, math.ceil(self.width() * ratio)),
+                            max(1, math.ceil(self.height() * ratio)))
             image.setDevicePixelRatio(ratio)
             with QPainter(image) as painter:
                 paint_transcript_ground(self.parentWidget(), self, painter)
@@ -4162,13 +4165,14 @@ class TranscriptEdgeFade(QWidget):
                 ratio = self.devicePixelRatioF()
                 key = (ground.cacheKey(), self.y(), self.width(), self.height(), ratio, self.bottom)
                 if key != getattr(self, '_band_key', None):
-                    image = QPixmap(max(1, round(self.width() * ratio)), max(1, round(self.height() * ratio)))
+                    image = QPixmap(max(1, math.ceil(self.width() * ratio)),
+                                    max(1, math.ceil(self.height() * ratio)))
                     image.setDevicePixelRatio(ratio)
                     image.fill(Qt.GlobalColor.transparent)
                     with QPainter(image) as layer:
                         layer.drawPixmap(0, -self.y(), ground)
                         layer.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
-                        layer.fillRect(self.rect(), gradient)
+                        layer.fillRect(QRectF(0, 0, self.width() + 1, self.height() + 1), gradient)
                     self._band_key, self._band = key, image
                 painter.drawPixmap(0, 0, self._band)
             else:
@@ -4450,6 +4454,13 @@ class ChatTranscript(QScrollArea):
             signal.connect(handler)
         self._codex_binding = client, handlers, dialogs
 
+    def paintEvent(self, event):
+        if getattr(self, '_local_backdrop', False):
+            with QPainter(self.viewport()) as painter:
+                painter.drawPixmap(0, 0, self.viewport().ground())
+        else:
+            super().paintEvent(event)
+
     def _ensure_edge_fade(self):
         if self.edge_fade is None or self.viewport().graphicsEffect() is not self.edge_fade:
             self.edge_fade = QGraphicsOpacityEffect(self.viewport())
@@ -4463,6 +4474,24 @@ class ChatTranscript(QScrollArea):
             self.viewport().setGraphicsEffect(None)
             self.edge_fade = None
             self._edge_fade_key = None
+
+    def _apply_edge_fade_mask(self, height, top, bottom):
+        effect = self._ensure_edge_fade()
+        effect.setEnabled(top or bottom)
+        if not (top or bottom):
+            return
+        key = (height, top, bottom)
+        if key == self._edge_fade_key:
+            return
+        # Keep the middle fully opaque, including in a short viewport.
+        band = min(28., height/3)
+        mask = QLinearGradient(0, 0, 0, height)
+        mask.setColorAt(0, Qt.GlobalColor.transparent if top else Qt.GlobalColor.black)
+        mask.setColorAt(band/height, Qt.GlobalColor.black)
+        mask.setColorAt(1-band/height, Qt.GlobalColor.black)
+        mask.setColorAt(1, Qt.GlobalColor.transparent if bottom else Qt.GlobalColor.black)
+        effect.setOpacityMask(QBrush(mask))
+        self._edge_fade_key = key
 
     def _update_edge_fade(self):
         """Fade only edges with hidden content, leaving the wallpaper visible."""
@@ -4492,7 +4521,7 @@ class ChatTranscript(QScrollArea):
             # culler treat the viewport as non-opaque and repaint ancestors.
             self._detach_edge_fade()
         else:
-            self._ensure_edge_fade().setEnabled(top or bottom)
+            self._apply_edge_fade_mask(height, top, bottom)
         solid_key = (overlays, local, top, bottom, self.viewport().size(), theme.current())
         if solid_key != self._solid_fade_key:
             band = min(28, height / 3)
@@ -4503,20 +4532,6 @@ class ChatTranscript(QScrollArea):
                 overlay.raise_()
                 overlay.update()
             self._solid_fade_key = solid_key
-        if overlays or not (top or bottom):
-            return
-        key = (height, top, bottom)
-        if key == self._edge_fade_key:
-            return
-        # Keep the middle fully opaque, including in a short viewport.
-        band = min(28., height/3)
-        mask = QLinearGradient(0, 0, 0, height)
-        mask.setColorAt(0, Qt.GlobalColor.transparent if top else Qt.GlobalColor.black)
-        mask.setColorAt(band/height, Qt.GlobalColor.black)
-        mask.setColorAt(1-band/height, Qt.GlobalColor.black)
-        mask.setColorAt(1, Qt.GlobalColor.transparent if bottom else Qt.GlobalColor.black)
-        self.edge_fade.setOpacityMask(QBrush(mask))
-        self._edge_fade_key = key
 
     def _schedule_scroll(self, *_):
         if self._restore_depth:

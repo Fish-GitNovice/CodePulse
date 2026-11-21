@@ -156,25 +156,42 @@ def test_tool_resize_keeps_state_and_only_refits_the_painted_title(window, qapp,
     assert record.failed and '失败' in record.toggle.text()
 
 
-def test_scroll_fade_reuses_mask_until_edges_or_height_change(window, qapp, monkeypatch):
-    view, _ = populate(window, qapp)
-    bar = view.verticalScrollBar()
-    bar.setValue(bar.maximum() // 3)
-    mask = Mock(wraps=view.edge_fade.setOpacityMask)
-    monkeypatch.setattr(view.edge_fade, 'setOpacityMask', mask)
-    for fraction in (.4, .5, .6):
-        bar.setValue(int(bar.maximum() * fraction))
+def test_scroll_fade_reuses_mask_until_edges_or_height_change(qapp, monkeypatch):
+    from PySide6.QtWidgets import QLabel
+    from codepulse.desktop.chat.desktop_chat import ChatTranscript
+
+    view = ChatTranscript()
+    try:
+        view.resize(700, 480)
+        for index in range(30):
+            row = QLabel(f'第 {index} 行内容', view.content)
+            row.setFixedHeight(70)
+            view.rows.addWidget(row)
+        view.show()
+        settle(qapp)
+        view._scroll_timer.stop()
+        bar = view.verticalScrollBar()
+        bar.setValue(bar.maximum() // 3)
         view._update_edge_fade()
-    mask.assert_not_called()
-    bar.setValue(bar.minimum())
-    assert mask.call_count == 1
-    assert view.edge_fade.opacityMask().gradient().stops()[0][1].alpha() == 255
-    bar.setValue(bar.maximum())
-    assert mask.call_count == 2
-    assert view.edge_fade.opacityMask().gradient().stops()[-1][1].alpha() == 255
-    view.resize(view.width(), view.height() - 25)
-    qapp.processEvents()
-    assert view._edge_fade_key[0] == view.viewport().height()
+        mask = Mock(wraps=view.edge_fade.setOpacityMask)
+        monkeypatch.setattr(view.edge_fade, 'setOpacityMask', mask)
+        for fraction in (.4, .5, .6):
+            bar.setValue(int(bar.maximum() * fraction))
+            view._update_edge_fade()
+        mask.assert_not_called()
+        bar.setValue(bar.minimum())
+        assert mask.call_count == 1
+        assert view.edge_fade.opacityMask().gradient().stops()[0][1].alpha() == 255
+        bar.setValue(bar.maximum())
+        assert mask.call_count == 2
+        assert view.edge_fade.opacityMask().gradient().stops()[-1][1].alpha() == 255
+        view.resize(view.width(), view.height() - 25)
+        qapp.processEvents()
+        assert view._edge_fade_key[0] == view.viewport().height()
+    finally:
+        view.close()
+        view.deleteLater()
+        qapp.processEvents()
 
 
 def test_solid_canvas_fades_match_mask_without_viewport_compositing(window, qapp):
@@ -191,7 +208,7 @@ def test_solid_canvas_fades_match_mask_without_viewport_compositing(window, qapp
     bar = view.verticalScrollBar()
     bar.setValue(bar.maximum() // 2)
     qapp.processEvents()
-    assert not view.edge_fade.isEnabled()
+    assert view.viewport().graphicsEffect() is None
     assert view._top_fade.isVisible() and view._bottom_fade.isVisible()
     position = view.viewport().mapTo(window, QPoint(0, 0))
     height = view.viewport().height()
@@ -207,7 +224,7 @@ def test_solid_canvas_fades_match_mask_without_viewport_compositing(window, qapp
     # Compare with the previous alpha-mask rendering of the same content.
     view._top_fade.hide()
     view._bottom_fade.hide()
-    view.edge_fade.setEnabled(True)
+    view._apply_edge_fade_mask(height, True, True)
     qapp.processEvents()
     masked = samples()
     # Full-viewport masks and short bands differ by less than one physical
@@ -219,7 +236,7 @@ def test_solid_canvas_fades_match_mask_without_viewport_compositing(window, qapp
     top_geometry = view._top_fade.geometry()
     bar.setValue(bar.value() + 50)
     assert view._top_fade.geometry() == top_geometry
-    assert not view.edge_fade.isEnabled()
+    assert view.viewport().graphicsEffect() is None
     bar.setValue(bar.minimum())
     assert not view._top_fade.isVisible() and view._bottom_fade.isVisible()
     bar.setValue(bar.maximum())
@@ -233,19 +250,19 @@ def test_background_switch_updates_fade_without_scrolling(window, qapp, tmp_path
     view, _ = populate(window, qapp, tools=0)
     bar = view.verticalScrollBar()
     bar.setValue(bar.maximum() // 2)
-    assert not view.edge_fade.isEnabled()
+    assert view.viewport().graphicsEffect() is None
     picture = QPixmap(8, 8)
     picture.fill(QColor('white'))
     path = tmp_path / 'wallpaper.png'
     assert picture.save(str(path))
     window._settings.setValue('background_image', str(path))
     assert apply_saved_background(window)
-    assert not view.edge_fade.isEnabled()
+    assert view.viewport().graphicsEffect() is None
     assert view._local_backdrop
     assert view._top_fade.isVisible() and view._bottom_fade.isVisible()
     window._settings.remove('background_image')
     assert apply_saved_background(window)
-    assert not view.edge_fade.isEnabled()
+    assert view.viewport().graphicsEffect() is None
     assert view._top_fade.isVisible() and view._bottom_fade.isVisible()
 
 

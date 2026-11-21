@@ -127,8 +127,14 @@ class CenteredSettingsPage(QScrollArea):
         bar = self.verticalScrollBar()
         bar.valueChanged.connect(self._sync_edge_fade)
         bar.rangeChanged.connect(self._sync_edge_fade)
+        from codepulse.desktop.chat.desktop_chat_scroll import SmoothWheelScroll
+        self._wheel_scroll = SmoothWheelScroll(self, immediate_first_step=True)
         self._sync_width()
         self._sync_edge_fade()
+
+    def wheelEvent(self, event):
+        if not self._wheel_scroll.wheel(event):
+            super().wheelEvent(event)
 
     def _sync_width(self):
         available = self.viewport().width()

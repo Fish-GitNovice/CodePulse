@@ -217,7 +217,7 @@ def test_wallpaper_edge_bands_match_transparent_viewport_and_do_not_scroll_the_b
     bar.setValue(bar.maximum() // 2)
     qapp.processEvents()
     assert view._local_backdrop
-    assert not view.edge_fade.isEnabled()
+    assert view.viewport().graphicsEffect() is None
     origin = view.viewport().mapTo(window, QPoint())
     height = view.viewport().height()
 
@@ -237,7 +237,7 @@ def test_wallpaper_edge_bands_match_transparent_viewport_and_do_not_scroll_the_b
     view.viewport().setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
     view._top_fade.hide()
     view._bottom_fade.hide()
-    view.edge_fade.setEnabled(True)
+    view._apply_edge_fade_mask(height, True, True)
     view.viewport().update()
     qapp.processEvents()
     masked = samples()
@@ -289,10 +289,82 @@ def test_cached_chat_ground_tracks_frames_resize_and_appearance(window, qapp, tm
     settle(qapp)
     resized = viewport.ground().cacheKey()
     assert resized != updated
-    assert viewport.ground().deviceIndependentSize().toSize() == viewport.size()
+    ground_size = viewport.ground().deviceIndependentSize()
+    assert abs(ground_size.width() - viewport.width()) < 1.0
+    assert abs(ground_size.height() - viewport.height()) < 1.0
+    assert ground_size.width() >= viewport.width() and ground_size.height() >= viewport.height()
     window._preview_appearance(replace(window.preferences, glass_opacity=20), {'glass_opacity'})
     settle(qapp)
     assert viewport.ground().cacheKey() != resized
 
     viewport.hide()
     assert viewport._ground is None  # Cached sessions release the large bitmap.
+
+
+def test_scrolling_with_hidden_scrollbar_skips_ancestor_repaints(window, qapp, tmp_path):
+    from PySide6.QtCore import QEvent, QObject
+    from PySide6.QtGui import QColor, QPixmap
+    from codepulse.desktop.theme.desktop_background_state import apply_saved_background
+
+    picture = QPixmap(400, 500)
+    picture.fill(QColor('#205477'))
+    path = tmp_path / 'bg.png'
+    assert picture.save(str(path))
+    window._settings.setValue('background_image', str(path))
+    assert apply_saved_background(window)
+    window._background_fade_start = 0.0
+
+    view = window.transcript
+    view.start_message('assistant', 'Scroll occlusion check.\n\n' * 120)
+    settle(qapp)
+    view._scroll_timer.stop()
+    bar = view.verticalScrollBar()
+    bar.setValue(bar.maximum() // 2)
+    settle(qapp)
+    assert view.viewport().graphicsEffect() is None
+    assert not bar.updatesEnabled()
+
+    ancestors = {window, window.main_panel_shell, window.main_panel, window.stage, view}
+    repainted = []
+
+    class PaintSpy(QObject):
+        def eventFilter(self, watched, event):
+            if event.type() == QEvent.Type.Paint and watched in ancestors:
+                repainted.append(type(watched).__name__)
+            return False
+
+    spy = PaintSpy()
+    qapp.installEventFilter(spy)
+    try:
+        for _ in range(4):
+            bar.setValue(bar.value() - 30)
+            qapp.processEvents()
+    finally:
+        qapp.removeEventFilter(spy)
+    assert not repainted, f'Unexpected ancestor repaints during scroll: {repainted}'
+
+
+def test_fractional_dpi_viewport_ground_covers_every_edge_pixel(window, qapp):
+    from PySide6.QtCore import QPoint
+
+    window._apply_settings(replace(window.preferences, theme='dark'),
+                           changed_fields={'theme'}, announce=False)
+    window.resize(1280, 850)
+    view = window.transcript
+    view.start_message('user', '右边缘像素对齐检查')
+    view.start_message('assistant', '正文对齐检查。\n\n' * 60)
+    settle(qapp)
+    view._scroll_timer.stop()
+    view.verticalScrollBar().setValue(view.verticalScrollBar().maximum() // 2)
+    settle(qapp)
+
+    vp = view.viewport()
+    image = window.grab().toImage()
+    ratio = image.devicePixelRatio()
+    origin = vp.mapTo(window, QPoint())
+    x0 = round(origin.x() * ratio)
+    y0 = round(origin.y() * ratio)
+    x1 = round((origin.x() + vp.width()) * ratio) - 1
+    y1 = round((origin.y() + vp.height()) * ratio) - 1
+    assert all(image.pixelColor(x1, y).alpha() == 255 for y in range(y0, y1 + 1))
+    assert all(image.pixelColor(x, y1).alpha() == 255 for x in range(x0, x1 + 1))

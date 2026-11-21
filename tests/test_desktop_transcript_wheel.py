@@ -236,3 +236,77 @@ def test_accepted_child_wheel_notifies_wallpaper_activity(qapp, monkeypatch, tmp
         window.close()
         window.deleteLater()
         qapp.processEvents()
+
+
+def test_continuous_wheel_notches_progress_monotonically_without_overshoot(transcript):
+    bar = transcript.verticalScrollBar()
+    bar.setValue(bar.maximum() // 3)
+    point = transcript.viewport().rect().center()
+    observed = [bar.value()]
+    bar.valueChanged.connect(observed.append)
+    try:
+        for _ in range(4):
+            assert wheel(transcript.viewport(), point, angle=-120)
+            QTest.qWait(35)
+        target = transcript._wheel_scroll.target
+        QTest.qWait(180)
+        assert bar.value() == target
+        assert all(b >= a for a, b in zip(observed, observed[1:]))
+        assert observed[-1] == target
+    finally:
+        bar.valueChanged.disconnect(observed.append)
+
+
+def test_range_shrink_clamps_active_wheel_target(transcript):
+    bar = transcript.verticalScrollBar()
+    bar.setValue(bar.maximum())
+    point = transcript.viewport().rect().center()
+    assert wheel(transcript.viewport(), point, angle=120)
+    assert transcript._wheel_scroll.timer.isActive()
+    # Shrink content below the previous scroll position so rangeChanged fires.
+    while transcript.rows.count() > 10:
+        item = transcript.rows.takeAt(transcript.rows.count() - 1)
+        if item.widget() is not None:
+            item.widget().hide()
+            item.widget().deleteLater()
+    QTest.qWait(180)
+    assert not transcript._wheel_scroll.timer.isActive()
+    assert transcript._wheel_scroll.target <= bar.maximum()
+    assert bar.minimum() <= bar.value() <= bar.maximum()
+
+
+def test_reveal_scroll_area_and_settings_use_smooth_wheel(qapp):
+    from PySide6.QtWidgets import QVBoxLayout, QWidget
+    from codepulse.desktop.settings.desktop_settings_widgets import CenteredSettingsPage
+    from codepulse.desktop.theme.desktop_scrollbars import RevealScrollArea
+
+    area = RevealScrollArea()
+    content = QWidget()
+    content.setFixedHeight(2000)
+    area.setWidget(content)
+    area.setWidgetResizable(True)
+    area.resize(400, 300)
+    area.show()
+
+    settings = CenteredSettingsPage('general')
+    spacer = QWidget()
+    spacer.setFixedHeight(2000)
+    settings.content_layout.addWidget(spacer)
+    settings.resize(500, 300)
+    settings.show()
+    QTest.qWait(30)
+    try:
+        for widget in (area, settings):
+            bar = widget.verticalScrollBar()
+            assert bar.maximum() > 500
+            bar.setValue(0)
+            assert wheel(widget.viewport(), widget.viewport().rect().center(), angle=-120)
+            immediate = bar.value()
+            assert 0 < immediate < widget._wheel_scroll.target
+            QTest.qWait(180)
+            assert bar.value() == widget._wheel_scroll.target
+    finally:
+        for widget in (area, settings):
+            widget.close()
+            widget.deleteLater()
+        qapp.processEvents()

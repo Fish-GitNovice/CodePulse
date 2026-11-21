@@ -29,9 +29,23 @@ class SmoothWheelScroll(QObject):
         self.timer.setInterval(self._frame_interval())
         self.timer.timeout.connect(self.advance)
         view.installEventFilter(self)
+        viewport = view.viewport() if callable(getattr(view, 'viewport', None)) else None
+        if viewport is not None and viewport is not view:
+            viewport.installEventFilter(self)
         self.bar.installEventFilter(self)
         self.bar.sliderPressed.connect(self.stop)
         self.bar.valueChanged.connect(self.external_change)
+        self.bar.rangeChanged.connect(self._clamp_target)
+
+    def _clamp_target(self, minimum: int, maximum: int) -> None:
+        if not self.timer.isActive():
+            self.target = float(self.bar.value())
+            return
+        clamped = max(float(minimum), min(float(maximum), self.target))
+        if clamped != self.target:
+            self.target = clamped
+            if round(self.target) == self.bar.value():
+                self.stop()
 
     def _frame_interval(self) -> int:
         screen = self.view.screen() or QApplication.primaryScreen()

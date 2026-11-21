@@ -3,7 +3,7 @@ import math
 
 from PySide6.QtCore import Qt, QEvent, QObject, QPointF, QRect, QRectF, QTimer, QVariantAnimation
 from PySide6.QtGui import QColor, QCursor, QPainter, QPainterPath
-from PySide6.QtWidgets import QListWidget, QPlainTextEdit, QScrollArea, QScrollBar, QStyle, QStyleOptionSlider
+from PySide6.QtWidgets import QAbstractItemView, QListWidget, QPlainTextEdit, QScrollArea, QScrollBar, QStyle, QStyleOptionSlider
 
 from codepulse.desktop.theme import desktop_theme as theme
 
@@ -194,14 +194,41 @@ class RevealScrollBar(QScrollBar):
         self._hovered = False
         self._handle_hovered = False
         self._hover_control = QStyle.SubControl.SC_None
-        self._reveal = 0.0
+        self._reveal_alpha = 0.0
         # 没有按键时也要收到 mouseMoveEvent，才能判断光标有没有压在把手上。
         self.setMouseTracking(True)
         self._fade = QVariantAnimation(self)
         self._fade.setDuration(self.FADE_MS)
         self._fade.valueChanged.connect(self._on_fade)
+        self._fade.finished.connect(self._schedule_suspend_updates)
         # 滚轮 / 拖动会让把手自己挪走，光标不动也得重算命中，否则色档停在旧位置。
         self.valueChanged.connect(self._sync_handle_hover_from_cursor)
+        # 隐身期停掉重绘请求，防止 QAbstractSlider::setValue 在每次滚轮步进时
+        # 连带把外层透明祖先整链标脏。
+        self.setUpdatesEnabled(False)
+
+    @property
+    def _reveal(self) -> float:
+        return self._reveal_alpha
+
+    @_reveal.setter
+    def _reveal(self, value: float) -> None:
+        self._reveal_alpha = float(value)
+        if self._reveal_alpha > 0.01 and not self.updatesEnabled():
+            self.setUpdatesEnabled(True)
+
+    def _schedule_suspend_updates(self) -> None:
+        QTimer.singleShot(0, self, self._sync_updates_enabled)
+
+    def _sync_updates_enabled(self) -> None:
+        hidden = (self._reveal_alpha <= 0.01
+                  and self._fade.state() != QVariantAnimation.State.Running
+                  and self.reveal_target() == 0.0)
+        if hidden:
+            if self.updatesEnabled():
+                self.setUpdatesEnabled(False)
+        elif not self.updatesEnabled():
+            self.setUpdatesEnabled(True)
 
     def setStyleSheet(self, style):
         self._thumb_base_style = style
@@ -334,8 +361,12 @@ class RevealScrollBar(QScrollBar):
     def sync_reveal(self) -> None:
         """朝 `reveal_target()` 动画；已经到位且没有动画在跑时不空转。"""
         target = self.reveal_target()
+        if target > 0.01 and not self.updatesEnabled():
+            self.setUpdatesEnabled(True)
         running = self._fade.state() == QVariantAnimation.State.Running
         if not running and abs(target - self._reveal) <= 1e-3:
+            if target == 0.0:
+                self._sync_updates_enabled()
             return
         self._fade.stop()
         self._fade.setStartValue(self._reveal)
@@ -343,11 +374,21 @@ class RevealScrollBar(QScrollBar):
         self._fade.start()
 
     def _on_fade(self, value):
+        previous = self._reveal_alpha
         self._reveal = float(value)
-        self.update()
+        if self._reveal_alpha > 0.01 or previous > 0.01:
+            if not self.updatesEnabled():
+                self.setUpdatesEnabled(True)
+            self.update()
+        if (self._reveal_alpha <= 0.01
+                and self._fade.state() != QVariantAnimation.State.Running
+                and self.reveal_target() == 0.0):
+            self._schedule_suspend_updates()
 
     def enterEvent(self, event):
         self._hovered = True
+        if not self.updatesEnabled():
+            self.setUpdatesEnabled(True)
         self.sync_handle_hover(event.position().toPoint())
         self.sync_reveal()
         super().enterEvent(event)
@@ -359,6 +400,11 @@ class RevealScrollBar(QScrollBar):
         self.sync_reveal()
         super().leaveEvent(event)
 
+    def mousePressEvent(self, event):
+        if not self.updatesEnabled():
+            self.setUpdatesEnabled(True)
+        super().mousePressEvent(event)
+
     def mouseMoveEvent(self, event):
         self.sync_handle_hover(event.position().toPoint())
         super().mouseMoveEvent(event)
@@ -369,12 +415,18 @@ class RevealScrollBar(QScrollBar):
         self.sync_reveal()
         self.sync_handle_hover(event.position().toPoint())
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.reveal_target() > 0.01 and not self.updatesEnabled():
+            self.setUpdatesEnabled(True)
+
     def hideEvent(self, event):
         self._fade.stop()
         self._hovered = False
         self._handle_hovered = False
         self._hover_control = QStyle.SubControl.SC_None
-        self._reveal = 0.0
+        self._reveal_alpha = 0.0
+        self.setUpdatesEnabled(False)
         super().hideEvent(event)
 
     def paintEvent(self, event):
@@ -536,6 +588,17 @@ class RevealScrollAreaMixin:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         install_reveal_scrollbars(self)
+        if isinstance(self, QAbstractItemView):
+            self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        if not isinstance(self, QPlainTextEdit):
+            from codepulse.desktop.chat.desktop_chat_scroll import SmoothWheelScroll
+            self._wheel_scroll = SmoothWheelScroll(self, immediate_first_step=True)
+
+    def wheelEvent(self, event):
+        wheel = getattr(self, '_wheel_scroll', None)
+        if wheel is not None and wheel.wheel(event):
+            return
+        super().wheelEvent(event)
 
     def setHorizontalScrollBarPolicy(self, policy):
         super().setHorizontalScrollBarPolicy(policy)
