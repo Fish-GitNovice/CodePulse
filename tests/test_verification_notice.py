@@ -69,3 +69,25 @@ def test_budget_collapses_the_tail_instead_of_every_item():
     assert kept[2].endswith('…') and len(kept[2]) < 120
     assert kept[-1] == '…等 1 项'
     assert sum(len(item) + 2 for item in kept) <= 300
+
+
+def test_read_only_retries_do_not_become_an_acceptance_record():
+    """三个读不到的网页不是「尚未解决」：用户要的是查到的结果，不是失败的账。"""
+    report = {'status': 'partial', 'delivery': {'artifacts': [], 'verified_operations': []},
+              'failed_operations': [{'tool': 'web_fetch', 'target': url, 'failed': True,
+                                     'code': 'web_fetch_error'}
+                                    for url in ('https://www.deepseek.com/', 'https://post.smzdm.com/p/a82rqwx7/',
+                                                'https://www.360kuai.com/pc/958833')]}
+    assert completion_notice(report) == ''
+
+
+def test_a_real_failure_keeps_its_name_and_the_retries_fold_into_one_clause():
+    report = {'status': 'partial', 'delivery': {'artifacts': [], 'verified_operations': []},
+              'failed_operations': [{'tool': 'web_fetch', 'target': 'https://a.example/', 'failed': True,
+                                     'code': 'web_fetch_error'},
+                                    {'tool': 'write', 'target': 'src/app.py', 'failed': True,
+                                     'code': 'read_error'}]}
+    notice = completion_notice(report)
+    assert notice.startswith('验收记录\n· 尚未解决 1 项：src/app.py')
+    assert '另有 1 项读取未成功' in notice
+    assert 'a.example' not in notice

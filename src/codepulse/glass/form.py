@@ -341,7 +341,7 @@ class FormCard(QFrame):
     def _divider(self):
         line = QFrame(self)
         line.setFixedHeight(1)
-        # 深色档的 @border(#2a2a2c) 压在 @sheet(#2c2c2e) 上几乎不可见，分组就散成了
+        # 深色档的 @border 压在 @sheet 上太淡（曾几乎同色），分组就散成了
         # 一列孤立的行；分隔线统一取 @line_strong，两档都能读出"这是一个组"。
         theme.style_widget(line, "background:@line_strong; border:0;")
         return line

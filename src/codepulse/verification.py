@@ -88,19 +88,38 @@ def _record_items(report):
     verified = delivery.get('verified_operations') or []
     if verified:
         items.append(f'已有相关验收证据 {len(verified)} 项')
-    for name, label in (('failed_operations', '尚未解决'), ('unverified_operations', '尚未验收')):
-        operations = report.get(name) or []
-        if operations:
-            body = _operation_text(operations)
-            items.append(f'{label} {len(operations)} 项：{body}' if body else f'{label} {len(operations)} 项')
+    # 只读尝试的失败不进「尚未解决」：来源读不到不证明这件事没做到，同一个回合
+    # 往往已经用别的来源拿到结果。证据层（`reminder`）照旧把事实交给模型，这里
+    # 只决定给人看的那几行——不然每次问答都拖着三四个域名和一句策略原文。
+    unresolved, attempts = [], []
+    for operation in report.get('failed_operations') or []:
+        (attempts if _is_read_only_attempt(operation) else unresolved).append(operation)
+    if unresolved:
+        body = _operation_text(unresolved)
+        items.append(f'尚未解决 {len(unresolved)} 项：{body}' if body else f'尚未解决 {len(unresolved)} 项')
+    unverified = report.get('unverified_operations') or []
+    if unverified:
+        body = _operation_text(unverified)
+        items.append(f'尚未验收 {len(unverified)} 项：{body}' if body else f'尚未验收 {len(unverified)} 项')
     if report.get('unverified_artifacts'):
         items.append('有交付文件尚未完成必要检查')
-    if report.get('status') in {'partial', 'needs_attention'} and not any(
-            item.startswith(('尚未', '有交付')) for item in items):
+    explained = bool(unresolved or unverified or report.get('unverified_artifacts')
+                     or (report.get('ui_quality') or {}).get('missing'))
+    if (report.get('status') in {'partial', 'needs_attention'}
+            and not any(item.startswith(('尚未', '有交付')) for item in items)
+            and (explained or not attempts)):
         items.append('部分验收条件尚未通过或恢复后尚未复验')
     if not items and report.get('checks'):
         items.append('已记录明确条件的验收结果')
+    if items and attempts:
+        items.append(f'另有 {len(attempts)} 项读取未成功')
     return items
+
+
+def _is_read_only_attempt(operation) -> bool:
+    """这条失败是否只该折成计数（只读、无副作用、且不是要用户动手的失败）。"""
+    from .failure_visibility import failure_presentation
+    return failure_presentation(operation.get('tool', ''), operation.get('code', '')) == 'aggregate'
 
 
 def _fit(items, budget=CHAR_BUDGET):
@@ -361,5 +380,8 @@ class CompletionTracker:
         report = self.assessment()
         if report['status'] not in {'partial', 'needs_attention'}:
             return ''
-        items = _record_items(report) or ['部分验收条件尚未通过']
+        # 只有"真的欠了什么"才值得在正文后加一句；只剩几次读不到的只读尝试时闭嘴。
+        items = _record_items(report)
+        if not items:
+            return ''
         return '\n\n' + _render(items, '已保存的修改仍保留；上述步骤不能计为已验证完成')

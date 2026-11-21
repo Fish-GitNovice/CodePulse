@@ -155,6 +155,8 @@ class Registry:
         self._disabled.add(name)
 
     def definitions(self, *, read_only_only: bool = False) -> list[dict[str, Any]]:
+        # 返回的 schema 是深拷贝：调用方（compact 估算、strict 清理、测试）允许
+        # 原地修改而不回写——这是有测试守护的既有契约，不能换成共享快照。
         return [
             {"name": tool.name, "description": tool.description, "input_schema": deepcopy(tool.parameters)}
             for tool in self._tools.values()

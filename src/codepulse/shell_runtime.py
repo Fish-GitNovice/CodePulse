@@ -9,6 +9,11 @@ import shutil
 
 SHELL_NAMES = ("cmd", "powershell", "pwsh", "sh", "bash")
 
+# shell_argv 是每条 run 命令的前置：shutil.which 是全 PATH 扫描，按名字缓存
+# （2026-11-19 性能审计）。找不到的空串同样缓存——中途装 shell 重启生效，
+# 与"进程内 PATH 不变"一致。
+_shell_paths: dict[str, str] = {}
+
 
 def native_shell() -> str:
     return "cmd" if os.name == "nt" else "sh"
@@ -53,7 +58,10 @@ def shell_argv(command: str, shell: str | None = None) -> tuple[str, list[str]]:
     name = shell or native_shell()
     if name not in SHELL_NAMES:
         raise ValueError(f"未知 Shell：{name}")
-    executable = shutil.which(name)
+    executable = _shell_paths.get(name)
+    if executable is None:
+        executable = shutil.which(name) or ''
+        _shell_paths[name] = executable
     if not executable:
         raise FileNotFoundError(f"找不到 Shell：{name}；请使用运行环境中已提供的 Shell")
     if name == "cmd":

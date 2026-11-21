@@ -42,7 +42,10 @@ def test_find_streams_while_content_search_reuses_listing_and_reads_fresh_conten
     assert 'first' in search.grep_sync({'path': str(tmp_path), 'pattern': 'first'}).content
     path.write_text('second', encoding='utf-8')
     assert 'second' in search.grep_sync({'path': str(tmp_path), 'pattern': 'second'}).content
-    assert cached_search.call_count == 2
+    # 清单只枚举一次：Glob 与两次 grep 共用同一份缓存清单（文件更新不改目录
+    # 指纹，清单本就与内容无关）；grep 的子进程每次都按路径读当前内容，所以
+    # "second" 仍然新鲜。新文件/删除的失效刷新由上一条测试覆盖。
+    assert cached_search.call_count == 1
 
 
 def test_new_file_in_existing_empty_directory_and_deletion_are_immediate(tmp_path, cached_search):

@@ -172,3 +172,4 @@ ChatTranscript (QScrollArea)
 | MCP 增删 | `desktop_glass.py` `_mcp_command` / `_verify_mcp_connection` |
 | 团队窗口 | `desktop_glass.py` `_show_teams` + `desktop_loop.py` `TeamRuntime` 装配 |
 | Worktree | `worktree_adapter.py` `WorktreeAdapter` + `desktop_glass.py` `_setup_worktree` |
+- **只读失败折成计数**：`ToolRecord._aggregated` 的行默认 `setVisible(False)`，由 `ActivityPanel._refresh_aggregate_row()` 在 `_process_layout` 索引 1 处挂一行 `ActivityDisclosure`（「另有 N 项未成功 ›」），点开走 `set_revealed(True)` 露出原记录；被同参重试救回来的（`_recovered_failure`）不计入。验收记录旁注（`add_notice`）从 `insertWidget(0)` 改到过程区末尾——它是结尾那句事实，不是标题。

@@ -104,15 +104,77 @@ def _iter_paths(root: Path, *, budget: ScanBudget | None = None) -> Iterator[Pat
         return
     if not root.is_dir():
         raise FileNotFoundError(f"搜索路径不存在：{root}")
-    if budget is not None:
-        yield from _iter_files_uncached(root, budget=budget)
-        return
     sandbox = PathSandbox(root)
-    for candidate in file_lists.files(root, _iter_files_uncached, ignored=IGNORED_DIRS, limit=MAX_SCAN_FILES):
+    # 带 budget 的调用（Glob/Grep 每次都传）同样走缓存：清单命中就省掉一次
+    # git ls-files 子进程（每次工具调用 0.1–0.5s）。budget 只是时间上限——
+    # loader 提前收工时 reasons 非空，FileListCache 据此不缓存部分清单
+    # （2026-11-19 性能审计：此前带 budget 永远绕开缓存）。
+    for candidate in file_lists.files(
+            root, lambda r: _iter_files_uncached(r, budget=budget),
+            ignored=IGNORED_DIRS, limit=MAX_SCAN_FILES, budget=budget):
         # A cached name is never authority to access a path: links, deletions
         # and file contents can change even while the listing remains valid.
-        if sandbox.contains(candidate) and candidate.is_file():
+        # 快路（_clean_relative）与慢路（sandbox.contains 的全路径 resolve）
+        # 同语义，只是把"多数文件没有链接成分"变成便宜的开场检查。
+        if _clean_relative(root, candidate):
+            if candidate.is_file():
+                yield candidate
+        elif sandbox.contains(candidate) and candidate.is_file():
             yield candidate
+
+
+# FILE_ATTRIBUTE_REPARSE_POINT：symlink 与 junction 都带它。Path.is_symlink 只
+# 认前者，Windows 的 junction 会漏——沙箱边界判定必须两者都挡。
+_REPARSE_ATTRIBUTE = 0x400
+
+
+def _clean_relative(root: Path, candidate: Path) -> bool:
+    """candidate 是 root 下的真实相对路径（无 `..`、无链接目录成分）。
+
+    root 由调用方验证过在沙箱内，git/scandir 枚举出的相对名再逐级确认中间
+    目录不是链接，即可免去逐文件 `Path.resolve`（Windows 上每次 0.1–0.3 ms，
+    是 Glob/Grep 每次调用 1–3 秒纯解析开销的主要来源）。任何拿不准的形状
+    （链接成分、越界、无法 lstat）都返回 False，让调用方落回完整的沙箱
+    contains 判定——快路必须与慢路同语义，只是把"多数文件没有链接"变成
+    便宜的开场检查。
+    """
+    try:
+        relative = candidate.relative_to(root)
+    except ValueError:
+        return False
+    parts = relative.parts
+    if not parts or any(part in {"..", "."} for part in parts) or Path(*parts).is_absolute():
+        return False
+    now = monotonic()
+    directory = root
+    for part in parts[:-1]:
+        directory = directory / part
+        key = os.path.normcase(str(directory))
+        clean = _DIR_CLEAN.get(key)
+        if clean is None or now - clean[1] > DIR_CLEAN_TTL:
+            try:
+                verdict = not (os.lstat(directory).st_file_attributes & _REPARSE_ATTRIBUTE)
+            except (OSError, AttributeError):
+                verdict = False
+            if len(_DIR_CLEAN) > 4096:
+                _DIR_CLEAN.clear()
+            clean = (verdict, now)
+            _DIR_CLEAN[key] = clean
+        if not clean[0]:
+            return False
+    try:
+        # 末段若是链接（symlink/junction），也交给慢路 resolve 判边界。
+        if os.lstat(candidate).st_file_attributes & _REPARSE_ATTRIBUTE:
+            return False
+        return True
+    except (OSError, AttributeError):
+        return False
+
+
+# 目录"无链接成分"的缓存：(normcase 路径) -> (是否干净, 时刻)。TTL 与清单缓存
+# 对齐：TTL 内清单本身都不会变，这里的目录结论跟着过期即可。
+_DIR_CLEAN: dict[str, tuple[bool, float]] = {}
+DIR_CLEAN_TTL = 2.0
 
 
 def _iter_files_uncached(root: Path, *, budget: ScanBudget | None = None) -> Iterator[Path]:

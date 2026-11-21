@@ -78,7 +78,7 @@ class FileListCache:
             watched[path] = _stamp(path)
         return watched
 
-    def files(self, root, loader, *, ignored, limit):
+    def files(self, root, loader, *, ignored, limit, budget=None):
         root = root.resolve()
         with self.lock:
             entry = self.entries.pop(root, None) or _Entry()
@@ -101,7 +101,11 @@ class FileListCache:
                 if len(paths) >= limit:
                     break
             result = tuple(paths)
-            if (watched and sum(len(os.fsencode(path)) for path in paths) <= self.max_bytes
+            # budget 被 deadline/上限打断（reasons 非空）说明清单只是部分结果：
+            # 不能当完整清单缓存，否则 2s 内的后续搜索会拿残缺列表。
+            complete = budget is None or not budget.reasons
+            if (complete and watched
+                    and sum(len(os.fsencode(path)) for path in paths) <= self.max_bytes
                     and all(_stamp(path) == stamp for path, stamp in watched.items())):
                 entry.paths, entry.watched = result, watched
                 entry.expires = time.monotonic() + self.ttl

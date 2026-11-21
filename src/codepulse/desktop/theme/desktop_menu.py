@@ -35,7 +35,7 @@ from PySide6.QtWidgets import QMenu
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.font_catalog import UI_FONT_STACK_CSS
-from codepulse.desktop.theme.desktop_popup import paint_popup_shadow
+from codepulse.desktop.theme.desktop_popup import paint_popup_shadow, popup_card_border
 from codepulse.desktop.theme.desktop_typography import BODY_SIZE, control_font
 
 # 与 `GlassSessionPopup` 的 12 对齐：参考稿（2026-11-02）里菜单卡片的圆角明显比
@@ -114,7 +114,10 @@ class RoundedMenu(QMenu):
             paint_popup_shadow(painter, surface, self.corner_radius, ring=MENU_SHADOW_RING)
             # 面和线共用同一张设备像素网格：卡片边就是那一格实线，线内即卡面。
             if not theme.paint_animation_surface(self, painter, surface, self.corner_radius, backdrop=True):
-                theme.paint_surface(painter, surface, self.corner_radius, fill="sheet")
+                # 描边与 WhitePopup 同源：右键菜单和别的浮层必须是同一道轮廓，
+                # 不然同一层浮层出现两种边缘（2026-11-20 用户反馈）。
+                theme.paint_surface(painter, surface, self.corner_radius, fill="sheet",
+                                    border=popup_card_border())
         # 行、图标、勾选、分组线仍由 QMenu 按样式表画：面板是透明的，不会盖住卡片。
         super().paintEvent(event)
 

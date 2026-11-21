@@ -45,10 +45,23 @@ def is_internal_path(name: str) -> bool:
     return any(name == value.rstrip('/') or name.startswith(value) for value in INTERNAL_PATHS)
 
 
+# shutil.which('git') 是全 PATH 扫描，而 execute_git 每个 Git 工具调用都会构建
+# GitRepository——按进程缓存结果（2026-11-19 性能审计）。没找到时空串也会被
+# 缓存：用户中途装好 Git 需要重启应用生效，这与"PATH 在进程内不变"一致。
+_git_executable_cache = None
+
+
+def _git_executable() -> str | None:
+    global _git_executable_cache
+    if _git_executable_cache is None:
+        _git_executable_cache = shutil.which('git') or ''
+    return _git_executable_cache or None
+
+
 class GitRepository:
     def __init__(self, cwd: str | Path, sandbox: PathSandbox):
         self.cwd, self.sandbox = Path(cwd).resolve(), sandbox
-        self.executable = shutil.which('git')
+        self.executable = _git_executable()
 
     async def call(self, root: Path, *arguments: str, read_only: bool = True,
                    stdin: bytes | None = None, timeout: float = 30, limit: int = 120000):

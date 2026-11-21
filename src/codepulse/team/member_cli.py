@@ -5,6 +5,7 @@ import argparse
 import asyncio
 from dataclasses import asdict, replace
 from pathlib import Path
+from time import monotonic
 
 from ..agent.agent_tool import AgentTool, SubAgentHost
 from ..agent import ToolPhase
@@ -65,15 +66,24 @@ async def run(args):
             atomic_json(progress, asdict(member))
             events = asyncio.Queue()
             async def record_progress():
+                # 内存里每个事件都更新，落盘节流到 2 秒一次：atomic_json 是
+                # 临时文件 + fsync + replace，一个 30 工具调用的任务原本要写
+                # 60–100 次；进度档案不需要事件级持久性，结束/异常路径会补
+                # 最后一次（2026-11-19 性能审计）。
+                last_flush = 0.0
                 while True:
                     event = await events.get()
                     if event is None:
-                        return
+                        break
                     if event.tool and event.tool.phase is ToolPhase.END:
                         member.tool_count += 1
                         member.last_activity = event.tool.name
                     member.tokens += event.input_tokens + event.output_tokens
-                    atomic_json(progress, asdict(member))
+                    now = monotonic()
+                    if now - last_flush >= 2.0:
+                        last_flush = now
+                        atomic_json(progress, asdict(member))
+                atomic_json(progress, asdict(member))
             recorder = asyncio.create_task(record_progress())
             try:
                 result = await agent.run_to_completion(conv, "处理团队邮箱中的指令。", events)

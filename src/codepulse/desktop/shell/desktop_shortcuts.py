@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_popup import popup_card_border
 from codepulse.desktop.theme.desktop_typography import set_ui_height, ui_px
 from codepulse.desktop.theme.desktop_ui import MONO_STACK, font_css
 from codepulse.glass.dialog import GlassDialog
@@ -261,7 +262,8 @@ class ShortcutsDialog(GlassDialog):
                 painter.setBrush(QColor(0, 0, 0, round(alpha * 1.6) if theme.is_dark() else alpha))
                 painter.drawRoundedRect(shadow, self.sheet_radius + spread, self.sheet_radius + spread)
             theme.paint_surface(painter, surface, self.sheet_radius,
-                                fill=theme.token_color("sheet"))
+                                fill=theme.token_color("sheet"),
+                                border=popup_card_border())
 
     def apply_filter(self, text: str) -> None:
         query = _fold(text)

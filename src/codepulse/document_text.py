@@ -1,6 +1,7 @@
 """Bounded document text for model attachments; never run on the UI thread."""
 from __future__ import annotations
 
+import os
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +19,14 @@ MAX_CELLS = 50_000
 MAX_PAGES = 500
 MAX_OCR_PAGES = 20
 OCR_SECONDS = 60
+
+# 按文件指纹缓存提取结果：read 工具对文档是分页返回的，而每次翻页都会把
+# 探针子进程、全文提取、OCR 整条管线重跑一遍——文本型 PDF 每页白付 1–7 s，
+# 扫描版更是拿 OCR 预算重复烧（2026-11-19 性能审计 P-1）。指纹含
+# mtime/size，文件被修改即失效；只缓存成功结果（提取失败常与资源预算有关，
+# 让调用方每次重新面对）。4 份 × 192 KB 的上限对内存可忽略。
+_DOCUMENT_CACHE: dict[tuple[str, int, int], DocumentText] = {}
+_DOCUMENT_CACHE_LIMIT = 4
 
 
 @dataclass(frozen=True)
@@ -235,8 +244,13 @@ def read_document(path, cancelled=None):
     _check_cancel(cancelled)
     if not path.is_file():
         raise ValueError('文件不存在或不是普通文件')
-    if path.stat().st_size > DOCUMENT_SIZE_LIMIT:
+    stat = path.stat()
+    if stat.st_size > DOCUMENT_SIZE_LIMIT:
         raise ValueError('文档超过 32 MB，请拆分后添加')
+    cache_key = (os.path.normcase(str(path)), stat.st_mtime_ns, stat.st_size)
+    cached = _DOCUMENT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     suffix = path.suffix.lower()
     if suffix == '.doc':
         raise ValueError('旧版 .doc 文件请先另存为 .docx 后添加')
@@ -251,4 +265,8 @@ def read_document(path, cancelled=None):
     except Exception as exc:
         raise ValueError('无法读取文档，请确认文件未损坏、未加密且格式正确') from exc
     _check_cancel(cancelled)
-    return text.result()
+    document = text.result()
+    if len(_DOCUMENT_CACHE) >= _DOCUMENT_CACHE_LIMIT:
+        _DOCUMENT_CACHE.clear()
+    _DOCUMENT_CACHE[cache_key] = document
+    return document

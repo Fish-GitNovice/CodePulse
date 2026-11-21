@@ -23,6 +23,19 @@ from .child_env import filtered_environment
 # 一旦越线就说明它不是在"慢"，是在构造出来的复杂度里打转。
 PDF_PROBE_SECONDS = 20
 
+# 按文件指纹缓存探测结果：探测要冷启动一个 Python 子进程（解释器 + pypdf 导入
+# + 页树解析，约 0.5–2 s），而 read 分页读同一份 PDF 时每一页都会重跑一遍。
+# 指纹是 (normcase 路径, mtime_ns, size)——文件被替换即失效；只缓存成功结果，
+# 失败（损坏/加密）的处置要求调用方每次重新面对。
+_PROBE_CACHE: dict[tuple[str, int, int], dict] = {}
+_PROBE_CACHE_LIMIT = 16
+
+
+def _probe_key(path):
+    target = Path(path)
+    stat = target.stat()
+    return (os.path.normcase(str(target)), stat.st_mtime_ns, stat.st_size)
+
 
 def _python_executable() -> Path:
     """pythonw.exe 没有控制台，也不适合承载 worker 的 stdio。"""
@@ -39,6 +52,14 @@ def probe_pdf(path, *, timeout: float = PDF_PROBE_SECONDS) -> dict:
     与"解析太慢"，两者的处置都是"不要在这个文件上继续"。
     """
     options = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}
+    try:
+        key = _probe_key(path)
+    except OSError:
+        key = None
+    if key is not None:
+        cached = _PROBE_CACHE.get(key)
+        if cached is not None:
+            return dict(cached)
     try:
         result = subprocess.run(
             [str(_python_executable()), '-m', 'codepulse.pdf_worker'],
@@ -67,6 +88,17 @@ def probe_pdf(path, *, timeout: float = PDF_PROBE_SECONDS) -> dict:
         pages = payload.get('pages')
         if not isinstance(pages, int) or pages < 0:
             raise ValueError('PDF 结构无法解析，文件可能损坏或不是有效 PDF')
+        # 子进程跑完再取指纹：探测的正是这一刻的内容，期间文件被替换也不落脏缓存。
+        if key is None:
+            try:
+                key = _probe_key(path)
+            except OSError:
+                key = None
+        if key is not None:
+            if len(_PROBE_CACHE) >= _PROBE_CACHE_LIMIT:
+                _PROBE_CACHE.clear()
+            _PROBE_CACHE[key] = {'status': 'ok', 'pages': pages,
+                                 'encrypted': bool(payload.get('encrypted'))}
         return {'status': 'ok', 'pages': pages, 'encrypted': bool(payload.get('encrypted'))}
     if status == 'encrypted':
         raise ValueError(payload.get('reason') or 'PDF 已加密，请解密后再添加')

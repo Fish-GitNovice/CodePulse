@@ -16,7 +16,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from ..public_http import PinnedTransport, http_url, public_target
+from ..public_http import PinnedTransport, PublicAddressError, http_url, public_target
 from .catalog import Catalog
 from .types import NAME_PATTERN
 
@@ -72,7 +72,10 @@ def _download(source: str, timeout: float) -> bytes:
         raise ValueError("Skill source 必须是 http(s) URL")
     url = http_url(source)
     for _ in range(5):
-        host, address = public_target(url)
+        try:
+            host, address = public_target(url)
+        except PublicAddressError as exc:
+            raise ValueError(f"Skill 下载失败：{exc}") from exc
         with httpx.Client(transport=PinnedTransport(host, address), trust_env=False,
                           timeout=timeout, follow_redirects=False) as client:
             with client.stream("GET", url) as response:

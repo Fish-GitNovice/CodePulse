@@ -45,9 +45,73 @@ def is_public_address(value: str) -> bool:
         return False
 
 
+# 本机 TUN 代理（Clash / Surge / sing-box 等）把域名解析成这个段的虚拟地址，
+# 连接本身能通，但地址不是真实主机，且会让"公网/内网"的判定失真。
+_FAKE_IP_NETWORKS = (ipaddress.ip_network("198.18.0.0/15"),)
+# 运营商级 NAT 段：不是公网可达地址，部分代理也会从这里取虚拟地址。
+_SHARED_NETWORKS = (ipaddress.ip_network("100.64.0.0/10"),)
+# 云厂商元数据服务：拒绝是安全要求，不是网络问题。
+_METADATA_ADDRESSES = frozenset({
+    "169.254.169.254", "169.254.170.2", "100.100.100.200", "fd00:ec2::254", "fd00:ec2::123",
+})
+
+
+def _address_reason(value: str) -> str:
+    """一句话说明这个地址为什么不能读；公网单播返回空串。"""
+    address = ipaddress.ip_address(value)
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        return _address_reason(str(address.ipv4_mapped))
+    if any(address in network for network in _FAKE_IP_NETWORKS):
+        return "本机代理的 fake-ip 虚拟地址"
+    if str(address) in _METADATA_ADDRESSES:
+        return "云服务器元数据地址"
+    if any(address in network for network in _SHARED_NETWORKS):
+        return "运营商共享地址（CGNAT）"
+    if address.is_loopback:
+        return "本机回环地址"
+    if address.is_link_local:
+        return "链路本地地址"
+    if isinstance(address, ipaddress.IPv6Address) and (address.sixtofour or address.teredo):
+        return "IPv6 隧道地址"
+    if isinstance(address, ipaddress.IPv6Address) and address.is_site_local:
+        return "IPv6 站点本地地址"
+    if address.is_multicast:
+        return "组播地址"
+    if address.is_unspecified:
+        return "未指定地址"
+    if address.is_private:
+        return "内网或共享地址"
+    if address.is_reserved:
+        return "保留地址"
+    if not address.is_global:
+        return "非公网地址"
+    return ""
+
+
+def address_problem(value: str) -> str:
+    """给界面用的一句可行动说明；能读时返回空串。
+
+    折叠行的短原因有长度上限（`desktop_tools._first_failure_line`），
+    所以这里只留"解析到哪 + 为什么 + 怎么办"，完整诊断交给展开后的原始输出。
+    """
+    try:
+        reason = _address_reason(value)
+    except ValueError:
+        return f"无法识别的地址 {value}"
+    if not reason:
+        return ""
+    if "fake-ip" in reason:
+        return f"目标解析到 {value}，本机代理的 fake-ip，请关掉代理或换 DNS"
+    return f"目标解析到 {value}，{reason}，已拒绝"
+
+
 def _checked(addresses: list[str]) -> str:
-    if not addresses or any(not is_public_address(ip) for ip in addresses):
-        raise PublicAddressError("仅允许公共地址，不能访问本机、内网或云元数据服务")
+    if not addresses:
+        raise PublicAddressError("未能解析出任何地址（域名不存在或本机网络不可用）")
+    for address in addresses:
+        problem = address_problem(address)
+        if problem:
+            raise PublicAddressError(problem)
     return addresses[0]
 
 

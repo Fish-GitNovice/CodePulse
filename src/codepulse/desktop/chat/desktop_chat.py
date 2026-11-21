@@ -24,7 +24,7 @@ from codepulse.agent_events import ToolPhase
 # 行数增减估算与终端版共用（终端也要在工具行 / 回合汇总里显示 +A -D）；
 # 放在独立模块避免终端为了一个纯函数把 PySide6 拖进来。
 from codepulse.editstat import EDIT_TOOLS, edit_stats
-from codepulse.failure_visibility import failure_state, recovered_tool_failures
+from codepulse.failure_visibility import failure_presentation, failure_state, recovered_tool_failures
 from codepulse.desktop.desktop_tools import failure_reason, quiet_tool_activity, tool_activity_title, tool_display, tool_icon, tool_summary
 from codepulse.toolnames import canonical_tool_name
 from codepulse.desktop.workspace.desktop_diff import DiffStatsLabel
@@ -40,7 +40,7 @@ from codepulse.desktop.chat import desktop_scrim
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme import desktop_ui as ui
 from codepulse.desktop.theme.desktop_typography import BODY_SIZE, FONT_STACK, UI_SIZE, text_font
-from codepulse.desktop.theme.desktop_popup import POPUP_INK, POPUP_MARGIN, POPUP_MUTED, POPUP_RULE, WhitePopup
+from codepulse.desktop.theme.desktop_popup import POPUP_INK, POPUP_MARGIN, POPUP_MUTED, POPUP_RULE, WhitePopup, popup_card_border
 from codepulse.desktop.chat.desktop_chat_code import (
     CODE_COLORS, CODE_HEADER_HEIGHT, CODE_KEYWORDS, CODE_TOKEN_RE, CODE_VERTICAL_PADDING,
     CodeCardMixin, _isolated_emphasis, chat_font,
@@ -1146,6 +1146,35 @@ def search_card(data, parent=None):
     return card
 
 
+def aggregates_failure(event) -> bool:
+    """这条工具事件的结果是否只该折成计数（只读尝试、且不是要用户动手的失败）。"""
+    result = getattr(event, 'result', None)
+    return bool(result is not None and result.is_error
+                and failure_presentation(event.name, result.code,
+                                         getattr(event, 'execution_status', '')) == 'aggregate')
+
+
+def aggregated_phrase(names) -> str:
+    """折叠行那句提示：能点名就点名，混着就说"项"（措辞只有 `pending_phrase` 一处）。"""
+    pending = pending_phrase([], list(names))
+    return f'另有 {pending}' if pending else ''
+
+
+def pending_phrase(kept, folded) -> str:
+    """摘要末尾那句"没做完"的计数（不带「另有」，由调用方拼）。
+
+    逐条保留的失败也在这里报一句：摘要不再谎称"创建了文件"，但用户得知道
+    这一轮有一件没成——细节仍在过程区那一行里。
+    """
+    if kept:
+        return f'{len(kept) + len(folded)} 项未完成'
+    if not folded:
+        return ''
+    if all(canonical_tool_name(name) == 'web_fetch' for name in folded):
+        return f'{len(folded)} 个网页未读取'
+    return f'{len(folded)} 项未成功'
+
+
 class ToolGlyph(QLabel):
     """工具行的矢量图标；执行中做一次呼吸明暗。
 
@@ -1225,6 +1254,10 @@ class ToolRecord(QFrame):
         self.execution_status = ''
         self._failure_reason_output = None
         self._failure_reason = ''
+        # 只读尝试的失败默认不占行，折进过程区末尾的一行计数；用户点开才露出来。
+        self._quiet_activity = False
+        self._aggregated = False
+        self.revealed = False
         self.user_toggled = False
         self.added = 0
         self.removed = 0
@@ -1392,9 +1425,24 @@ class ToolRecord(QFrame):
         self.toggle.setAccessibleDescription("展开操作详情" if not self.toggle.isChecked() else "收起操作详情")
         self._render_stats()
         quiet = self._recovered_failure or quiet_tool_activity(self.name, self.arguments, self.state, failed=self.failed)
-        if quiet or getattr(self, '_quiet_activity', False):
-            self.setVisible(not quiet)
         self._quiet_activity = quiet
+        # 只读尝试的普通失败不单独出行：同一个失败在摘要、行、验收记录里各说一遍，
+        # 只会把用户想看的结果挤下去。计数与展开入口由 ActivityPanel 统一给。
+        self._aggregated = bool(
+            not quiet and self.failed and self.result is not None
+            and failure_presentation(self.name, self.result.code, self.execution_status) == 'aggregate')
+        self._sync_visibility()
+
+    def _sync_visibility(self):
+        self.setVisible(not self._quiet_activity and (not self._aggregated or self.revealed))
+
+    def set_revealed(self, revealed):
+        """用户点了「另有 N 项未成功」：把折起来的这几条露出来（或再收起）。"""
+        revealed = bool(revealed)
+        if revealed == self.revealed:
+            return
+        self.revealed = revealed
+        self._render_title()
 
     def _render_stats(self):
         """Keep the line delta immediately after the edited filename."""
@@ -1927,6 +1975,8 @@ class ActivityPanel(QWidget):
         # 工具事件不会重复计数。
         self._image_strip = None
         self._image_strip_tools = set()
+        # 「另有 N 项未成功 ›」：只读失败折成的一行，点开才是那几条原始记录。
+        self._aggregate_row = None
         self._deferred_stream = None
         self._thought_rows = {}
         self._active_thought = None
@@ -2001,15 +2051,84 @@ class ActivityPanel(QWidget):
             self._deferred_stream.materialize_history()
 
     def _history_tool_names(self):
+        """摘要只报**有效**操作。
+
+        以前按工具名去重、不看结果，两个 `web_fetch` 全失败时摘要仍写「读取了网页」，
+        而下面三行又写着「未完成」——同一屏里自相矛盾。失败的只读尝试改由
+        `_trial_failures()` 收成一句计数。
+        """
         if self._deferred_stream is not None:
             recovered = recovered_tool_failures(self._deferred_stream.native_tools.values())
             return [event.name for event in self._deferred_stream.native_tools.values()
                     if event.tool_id not in recovered
+                    # 与就地记录同一条口径：失败的不进摘要（含只读尝试与真错误）。
+                    and not (event.result is not None and event.result.is_error)
                     and not quiet_tool_activity(event.name, event.arguments, event.phase.value,
                                                failed=bool(event.result and event.result.is_error))]
         return [record.name for record in self._records.values()
-                if not record._recovered_failure
+                if not record.failed and not record._recovered_failure
                 and not quiet_tool_activity(record.name, record.arguments, record.state, failed=record.failed)]
+
+    def _failure_rows(self):
+        """本轮失败行的两本账：(逐条保留的, 折成计数的)，都是工具名列表。
+
+        摘要只报有效操作，但"逐条保留的失败"确实占着一行——入口得留着，否则
+        一个只失败了的回合会把过程区整块藏掉，用户再也看不到原因。
+        """
+        kept, folded = [], []
+        if self._deferred_stream is not None:
+            recovered = recovered_tool_failures(self._deferred_stream.native_tools.values())
+            for event in self._deferred_stream.native_tools.values():
+                if (event.tool_id in recovered or event.result is None or not event.result.is_error
+                        or quiet_tool_activity(event.name, event.arguments, event.phase.value, failed=True)):
+                    continue
+                (folded if aggregates_failure(event) else kept).append(event.name)
+            return kept, folded
+        for record in self._records.values():
+            if not record.failed or record._recovered_failure or record._quiet_activity:
+                continue
+            (folded if record._aggregated else kept).append(record.name)
+        return kept, folded
+
+    def _trial_failures(self):
+        """被折成计数的只读失败（名字列表）。历史首屏还没建明细时从存档事件取。"""
+        return self._failure_rows()[1]
+
+    def _aggregated_records(self):
+        # 被同参重试救回来的那些已经由 `_recovered_failure` 收走，不再计入聚合行。
+        return [record for record in self._records.values()
+                if record._aggregated and not record._recovered_failure and not record._quiet_activity]
+
+    def _refresh_aggregate_row(self):
+        """把这一轮折起来的只读失败收在过程区末尾，默认收起。"""
+        names = self._trial_failures()
+        records = self._aggregated_records()
+        if not records:
+            # 历史首屏的明细还没建：等展开过程区时再补这一行。
+            if self._aggregate_row is not None:
+                self._aggregate_row.hide()
+            return
+        if self._aggregate_row is None:
+            row = ActivityDisclosure(self.process_content)
+            row.setProperty('persistentDisclosure', True)
+            row.label_font = ui.ui_font(14, 400, tracking=0)
+            row.setFont(row.label_font)
+            row.toggled.connect(self._toggle_aggregated)
+            # 紧跟在工具组之后、验收记录之前。
+            self._process_layout.insertWidget(1, row)
+            self._aggregate_row = row
+        row = self._aggregate_row
+        row.setText(aggregated_phrase(names))
+        row.setVisible(True)
+        row.setAccessibleDescription(
+            '收起这几条记录' if row.isChecked() else '展开这几条未成功的记录')
+
+    def _toggle_aggregated(self, checked):
+        records = self._aggregated_records()
+        def change():
+            for record in records:
+                record.set_revealed(checked)
+        self._change_disclosure(self._aggregate_row, change)
 
     def _reasoning_font(self):
         owner = getattr(self, '_stream_owner', None)
@@ -2143,6 +2262,7 @@ class ActivityPanel(QWidget):
             (f"{action} · {count}" if count else action) if details else text)
         self.summary_toggle.update()
         self._refresh_activities(names=names, details=details)
+        self._refresh_aggregate_row()
 
     def _refresh_activities(self, *, names=None, details=None):
         if names is None:
@@ -2157,6 +2277,7 @@ class ActivityPanel(QWidget):
         }
         parts = list(dict.fromkeys(labels.get(name, '调用了'+tool_display(name)[0])
                                    for name in names))
+        kept, folded = self._failure_rows()
         if self.has_reasoning() and not parts:
             parts.append('进行了思考')
         if self._runs and not parts:
@@ -2164,6 +2285,11 @@ class ActivityPanel(QWidget):
         if self.notices and not parts:
             parts.append('查看运行记录')
         text = '，'.join(parts[:3])+('等' if len(parts) > 3 else '')
+        # 折起来的只读失败只留一句计数：要细节就点过程区末尾那一行。
+        # 一个只失败了的回合也得有入口，所以没成功操作时这句自己顶上去。
+        pending = pending_phrase(kept, folded)
+        if pending:
+            text = f'{text}，另有 {pending}' if text else f'有 {pending}'
         self.activities_toggle.setText(text)
         self.activities_toggle.setAccessibleDescription(
             '收起活动列表' if self.activities_toggle.isChecked() else '展开活动列表')
@@ -2183,7 +2309,9 @@ class ActivityPanel(QWidget):
             deferred_details = any(block.kind == 'thinking' and block.buf
                                    or block.kind == 'text' and i < last_tool and block.buf
                                    for i, block in enumerate(blocks))
-        return bool(deferred_details or names or self._reasoning or self._runs or self.notices)
+        kept, folded = self._failure_rows()
+        return bool(deferred_details or names or self._reasoning or self._runs or self.notices
+                    or kept or folded)
 
     def add_notice(self, text, *, key=None):
         """Keep operational notices inspectable without creating answer rows."""
@@ -2199,7 +2327,9 @@ class ActivityPanel(QWidget):
             # 元数据。整块压到 @activity_ink 后，一屏只剩一个灰：收尾行、工具行、
             # 旁注全是 #747577，看不出哪句该先读（2026-11-16 用户截图）。
             theme.style_widget(self._notices_label, 'color:@ink_soft; font-size:14px; background:transparent;')
-            self._process_layout.insertWidget(0, self._notices_label)
+            # 旁注是"结果之后的一句话"，不是过程区的标题：以前插在 index 0，
+            # 用户还没看到任何结果，先读到一串没做到的条目（2026-11-20 截图）。
+            self._process_layout.addWidget(self._notices_label)
         self._notices_label.setText('\n'.join(self.notices.values()))
         self._notices_label.setVisible(not self.running)
         self._refresh_summary(not self.process_content.isHidden())
@@ -4175,16 +4305,23 @@ class ChatTranscript(QScrollArea):
         if event.angleDelta().y() > 0:
             self._check_earlier_history()
 
-    def _sync_visible_appearance(self):
+    def _sync_visible_appearance(self, *, smooth=False, slicer=None):
         if self.appearance is None or self._restore_depth or getattr(self, '_syncing_appearance', False):
             return
         self._syncing_appearance = True
         try:
             signature = message_appearance_signature(self.appearance)
+            # 进行中的一轮里，当前流式消息往往是最长的那条：逐条重贴照旧同步会
+            # 把事件循环又独占十几到几十毫秒（见 `theme.refresh_widgets` 的
+            # `yield_ms`）。主题切换期间（调用方传 smooth）逐条之间也 tick 一下
+            # 切片阀——那把阀是整条重贴链（窗口 → 消息）共用的 8ms 节拍。
+            yield_ms = 8 if smooth else None
             for message in self._visible_messages():
                 if getattr(message, '_appearance_signature', None) != signature:
-                    theme.refresh_widgets(message)
+                    theme.refresh_widgets(message, yield_ms=yield_ms)
                     message.apply_appearance(self.appearance, {'theme'})
+                    if slicer is not None:
+                        slicer.tick()
         finally:
             self._syncing_appearance = False
 
@@ -4687,7 +4824,8 @@ class ChatTranscript(QScrollArea):
         if message.role == 'user':
             self.navigationChanged.emit()
 
-    def apply_appearance(self, preferences, fields=None, *, live=False):
+    def apply_appearance(self, preferences, fields=None, *, live=False, smooth=False,
+                         slicer=None):
         """`fields` 见 :meth:`ChatMessage.apply_appearance`。
 
         只有"消息真的会变"的字段才值得遍历消息树（每条消息都要重排一次富文本，
@@ -4697,6 +4835,12 @@ class ChatTranscript(QScrollArea):
         `live=True` 是"用户正按着调节控件"的中间态：容器部分（滚动条、边距）照常
         当场生效——那是常量级的；但逐条重排消息整块跳过，留到松手后的完整落账。
         拖动时设置页正盖在对话区上，这些重排本来就看不见。
+
+        `smooth=True` 把逐条消息的重贴也切成 ~8ms 的小片（见
+        `theme.refresh_widgets`）：主题切换时窗口上还盖着旧帧遮罩、圆环和忙线
+        还在跑，逐条重贴不能独占事件循环把它们堵死。`slicer` 是调用方
+        （apply_theme）递进来的切片阀，让"窗口重贴 → 消息落账"这条接力全程共用
+        一把 8ms 的刀；没传就自己造一个。默认 False 是同步全量。
         """
         previous = self.appearance
         self.appearance = preferences
@@ -4720,7 +4864,9 @@ class ChatTranscript(QScrollArea):
                 for message in self.messages:
                     message.apply_appearance(preferences, None if full else fields)
             else:
-                self._sync_visible_appearance()
+                if slicer is None and smooth:
+                    slicer = theme.ThemeSlicer(8)
+                self._sync_visible_appearance(smooth=smooth, slicer=slicer)
         self._schedule_scroll()
 
     def set_busy(self, busy):
@@ -5096,7 +5242,8 @@ class MessageHistoryCard(QWidget):
                 lambda p: _nav_card_shadow_layers(p, surface))
             painter.drawImage(QPointF(0, 0), image)
             if not theme.paint_animation_surface(self, painter, surface, 14, backdrop=True):
-                theme.paint_surface(painter, surface, 14, fill=theme.token_color("sheet"))
+                theme.paint_surface(painter, surface, 14, fill=theme.token_color("sheet"),
+                                    border=popup_card_border())
 
 
 def _nav_card_shadow_layers(painter, surface):

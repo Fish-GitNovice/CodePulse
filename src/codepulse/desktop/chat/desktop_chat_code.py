@@ -107,6 +107,29 @@ LINK_RELATIVE_RE = re.compile(
 # 就是一次字典查找；而"文件是这一轮才写出来的"要能在两秒内认出来。
 RELATIVE_LINK_TTL = 2.0
 
+# 项目根的 resolve 结果缓存（TTL 与 token 缓存对齐）。Windows 上 resolve 是一
+# 整条路径解析链（实测 ~90µs/次），而一次历史恢复会对同一项目根解析几百次
+# ——每个候选 token 都要过它。目录在 TTL 内不会被替换掉内容结构，缓存只是
+# 省掉重复的 syscall；换项目后旧根自然过期（2026-11-19 性能审计）。
+_root_resolves: dict[str, tuple[Path, float]] = {}
+
+
+def resolved_root(root):
+    """`Path(root).resolve()` 的短 TTL 缓存；解析失败返回 None 且不缓存。"""
+    key = str(root)
+    now = time.monotonic()
+    cached = _root_resolves.get(key)
+    if cached is not None and now - cached[1] < RELATIVE_LINK_TTL:
+        return cached[0]
+    try:
+        base = Path(root).resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if len(_root_resolves) > 8:
+        _root_resolves.clear()
+    _root_resolves[key] = (base, now)
+    return base
+
 
 def path_is_file(text):
     """路径末段像不像一个文件名：有后缀，且不是 `.codepulse` 这种隐藏目录。
@@ -136,11 +159,17 @@ def relative_file_href(root, text):
     if not candidate or candidate.startswith('/') or '..' in candidate.split('/'):
         return None
     try:
-        base = Path(root).resolve()
-        path = (base / candidate).resolve()
-        if base != path and base not in path.parents:
+        base = resolved_root(root)
+        if base is None:
             return None
-        if not path.is_file():
+        raw = base / candidate
+        # 不存在的候选先挡掉再 resolve：is_file 是一次 syscall（实测 ~9µs），
+        # 而 resolve 是一整条路径解析链（~95µs）。交付正文里大多数候选并不
+        # 存在，顺序换一下让多数 miss 走快路（2026-11-19 性能审计）。
+        if not raw.is_file():
+            return None
+        path = raw.resolve()
+        if base != path and base not in path.parents:
             return None
     except (OSError, ValueError, RuntimeError):
         return None

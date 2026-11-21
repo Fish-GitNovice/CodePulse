@@ -194,8 +194,10 @@ def test_url_response_download_is_public_and_has_no_credentials(monkeypatch, con
 
 
 def test_private_image_download_rejected_before_connection():
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as exc:
         asyncio.run(images.download_image("http://127.0.0.1/internal"))
+    # 原因要说清"解析到哪"，而不是把「网页读取」的措辞套到图片下载上。
+    assert "127.0.0.1" in str(exc.value) and "网页读取" not in str(exc.value)
 
 
 def test_timeout_and_cancellation_do_not_retry(monkeypatch, config):

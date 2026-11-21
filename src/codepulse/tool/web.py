@@ -536,11 +536,16 @@ class WebSearch(BaseTool):
 
 
 async def _public_target(url: str) -> tuple[str, str]:
+    """解析并校验目标；拒绝原因带解析到的地址，界面上才可行动。
+
+    原因本身不含"网页读取"这类主语：工具行标题已经写了，重复一遍会把
+    「未完成 · 读取网页 · …」撑成一句话，也把真正的地址挤到后面。
+    """
     from ..public_http import PublicAddressError, public_target_async
     try:
         return await public_target_async(url)
     except PublicAddressError as exc:
-        raise WebError(f"网页读取{exc}") from exc
+        raise WebError(str(exc)) from exc
 
 
 def _PinnedTransport(host: str, address: str) -> AsyncPinnedTransport:

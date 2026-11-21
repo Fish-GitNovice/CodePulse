@@ -82,15 +82,21 @@ def test_browser_payload_cannot_reinstate_a_quiet_failure_badge(record_factory):
     assert '连接被拒绝' in record._card.findChild(QLabel, 'browserResultMessage').text()
 
 
-def test_unresolved_ordinary_failure_has_a_neutral_short_notice(record_factory):
+def test_unresolved_read_only_failure_is_folded_but_keeps_a_neutral_short_notice(record_factory):
     output = '文件未找到\n' + 'diagnostic details\n' * 100
     record = record_factory('read', {'path': 'missing.md'}, output, failed=True,
                             code='file_not_found', execution_status='failed')
-    assert not record.isHidden() and record.state == 'notice'
+    # 只读尝试的普通失败默认不占行：折进过程区末尾的「另有 N 项未成功」。
+    # 点开那行之后，这一条仍是原来那句中性说明，不是红色错误横幅。
+    assert record._aggregated and record.isHidden() and record.state == 'notice'
+    record.set_revealed(True)
+    assert not record.isHidden()
     assert record.dot._icon_role == 'activity_ink'
     assert record.toggle.verb == '未完成 · 读取 · 文件未找到'
     assert record.failure_reason() == '文件未找到'
     assert record.output == output and record.failed
+    record.set_revealed(False)
+    assert record.isHidden()
 
 
 def test_failed_title_explains_the_cause_while_details_stay_collapsed(record_factory):

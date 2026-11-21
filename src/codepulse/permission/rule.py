@@ -191,6 +191,9 @@ class RuleSet:
     def __init__(self, cwd: str | Path, user_dir: str | Path | None = None) -> None:
         self.cwd = Path(cwd).resolve()
         self.user_dir = user_dir
+        # 精确规则的 pattern 解析缓存：同一规则的 pattern 与 cwd 都不变，解析
+        # 结果（normcase 绝对串）按内容复用，随规则重载一起重建。
+        self._pattern_cache: dict[tuple[str, str], str] = {}
         self.trust = PolicyTrust(self.cwd, user_dir)
         home = Path(user_dir).expanduser() if user_dir is not None else userdirs.home()
         self.user_dir = home
@@ -277,38 +280,64 @@ class RuleSet:
     def approve_local_directory(self, directory: Path) -> None:
         self.trust.remember("local", entries=(directory_key(directory),))
 
-    def _matches_rule(self, rule: Rule, tool: str, value: str) -> bool:
+    def _matches_rule(self, rule: Rule, tool: str, value: str, *,
+                      path_values: list[str] | None = None,
+                      resolved_normcase: str | None = None) -> bool:
         if rule.tool != "*" and not fnmatch.fnmatchcase(tool, rule.tool):
             return False
-        if tool in {"read", "read_image", "review_ui", "read_document_image", "validate_file", "write", "edit", "generate_image", "generate_video"}:
-            candidate = Path(value).expanduser()
-            if not candidate.is_absolute():
-                candidate = self.cwd / candidate
-            try:
-                resolved = candidate.resolve(strict=False)
-                values = [value.replace("\\", "/"), resolved.as_posix()]
-                try:
-                    values.append(resolved.relative_to(self.cwd).as_posix())
-                except ValueError:
-                    pass  # 受信任目录可以位于项目之外，此时只用绝对路径参与匹配。
-            except (OSError, ValueError, RuntimeError):
-                return False
+        if path_values is not None:
+            # 路径类工具：候选解析（resolve）只依赖 (value, cwd)，与规则无关，
+            # 由 evaluate() 算一次后传入——此前在逐规则循环里重复 resolve，
+            # Windows 上每次 0.1–0.3 ms，30 条规则就是每工具调用 5–20 ms
+            # （2026-11-19 性能审计）。精确规则的 pattern 解析同样按内容缓存。
             if rule.exact:
-                pattern = Path(rule.pattern).expanduser()
-                if not pattern.is_absolute():
-                    pattern = self.cwd / pattern
-                try:
-                    return os.path.normcase(str(pattern.resolve(strict=False))) == os.path.normcase(str(resolved))
-                except (OSError, ValueError, RuntimeError):
-                    return False
+                return self._resolved_pattern(rule.pattern) == resolved_normcase
         else:
-            values = [value]
+            path_values = [value]
             if rule.exact:
                 return rule.pattern == value
         # A bare tool applies to every path, including nested directories.
         if rule.matcher is not None:
-            return matcher_any(rule.matcher, values)
+            return matcher_any(rule.matcher, path_values)
         return rule.pattern == "*"
+
+    def _resolved_path(self, value: str) -> tuple[list[str], str] | None:
+        """路径类工具的候选值集合与 normcase 绝对路径；一次解析供全部规则共用。
+
+        matcher 的值集保持原来的三种形式（原样正斜杠、resolved 绝对 POSIX、
+        项目相对 POSIX）；normcase 形式只给精确规则的整串比较用。
+        """
+        try:
+            candidate = Path(value).expanduser()
+            if not candidate.is_absolute():
+                candidate = self.cwd / candidate
+            resolved = candidate.resolve(strict=False)
+            values = [value.replace("\\", "/"), resolved.as_posix()]
+            try:
+                values.append(resolved.relative_to(self.cwd).as_posix())
+            except ValueError:
+                pass  # 受信任目录可以位于项目之外，此时只用绝对路径参与匹配。
+            return values, os.path.normcase(str(resolved))
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+    def _resolved_pattern(self, pattern: str) -> str:
+        """精确规则的 pattern 解析结果，按 (normcase pattern, cwd) 缓存。"""
+        key = (os.path.normcase(pattern), os.path.normcase(str(self.cwd)))
+        cached = self._pattern_cache.get(key)
+        if cached is not None:
+            return cached
+        target = Path(pattern).expanduser()
+        if not target.is_absolute():
+            target = self.cwd / target
+        try:
+            resolved = os.path.normcase(str(target.resolve(strict=False)))
+        except (OSError, ValueError, RuntimeError):
+            resolved = os.path.normcase(pattern)
+        if len(self._pattern_cache) > 1024:
+            self._pattern_cache.clear()
+        self._pattern_cache[key] = resolved
+        return resolved
 
     def evaluate(self, tool: str, value: str, *, exact_only: bool = False) -> tuple[str, str] | None:
         normalized = normalize_tool(tool)
@@ -316,9 +345,16 @@ class RuleSet:
         blocked = secret_file_reason(normalized, value)
         if blocked is not None:
             return "deny", blocked
+        is_path_tool = normalized in {"read", "read_image", "review_ui", "read_document_image",
+                                      "validate_file", "write", "edit", "generate_image", "generate_video"}
+        resolved = self._resolved_path(value) if is_path_tool else None
+        if is_path_tool and resolved is None:
+            return None
+        path_values, resolved_normcase = resolved if resolved is not None else (None, None)
         matches = [rule for layer in reversed(self.layers) for rule in reversed(layer)
                    if (not exact_only or rule.exact or isinstance(rule.matcher, ExactMatcher))
-                   and self._matches_rule(rule, normalized, value)]
+                   and self._matches_rule(rule, normalized, value,
+                                          path_values=path_values, resolved_normcase=resolved_normcase)]
         if matches:
             chosen = next((rule for rule in matches if rule.effect == "deny"), matches[0])
             return chosen.effect, f"规则 {chosen.source.name}: {chosen.tool}({chosen.pattern})"

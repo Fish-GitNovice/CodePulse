@@ -174,12 +174,13 @@ def dangerous_command_reason(command: str) -> str | None:
     #    双引号内的命令替换（`echo "a$(rm -rf ~)b"`）会被真实执行，不抹。
     # 2. 余下部分统一去引号——为的是认出 `rm -rf "/"`、`rm -rf '$HOME'` 这种
     #    "引号包着受保护目标"的写法——再剥开命令替换，让替换体内的破坏性命令
-    #    也进入模式匹配。
+    #    也进入模式匹配。剥替换与待检串无关的模式匹配无关，提到循环外只算一次。
     masked = _mask_text_sink_arguments(command)
     candidate = masked.replace("\"", "").replace("'", "")
     if _disk_invocation(masked) or _disk_invocation(candidate):
         return '拒绝破坏性磁盘操作'
+    revealed = _reveal_substitutions(candidate)
     for pattern, reason in _PATTERNS:
-        if pattern.search(_reveal_substitutions(candidate)):
+        if pattern.search(revealed):
             return reason
     return None

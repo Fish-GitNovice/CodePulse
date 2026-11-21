@@ -499,7 +499,27 @@ class WhitePopup(QWidget):
             if theme.paint_animation_surface(self, painter, surface, self.corner_radius, backdrop=True):
                 return
             theme.paint_surface(painter, surface, self.corner_radius,
-                                fill=theme.token_color("sheet"))
+                                fill=theme.token_color("sheet"),
+                                border=self._card_border())
+
+    def _card_border(self) -> QColor:
+        """卡面细亮边（2026-11-20 铺开到全部弹窗的统一轮廓）。
+
+        默认取 `popup_card_border()`；个别弹层想换色或去掉，覆写这里即可
+        （GlassAddPopup 那条注释说的"已提升为 WhitePopup 基类默认"就是它）。
+        """
+        return popup_card_border()
+
+def popup_card_border() -> QColor:
+    """弹层统一描边色：所有浮层的卡面轮廓都取这里。
+
+    卡面与投影之间有个分界，整张卡的轮廓才浮出来——不然像「添加」菜单有
+    一道、旁边的子面板没有，同一层浮层两种轮廓（2026-11-20 用户要求铺开到
+    全部弹窗）。深色档白 ~10%；浅色档原是黑 ~10%，压在白卡上读成 #e6e6e6，
+    用户反馈「没有边缘没有颜色」（白底弹窗整个糊进白背景），加深到 ~18%，
+    与参考稿的浅灰描边对齐。个别弹层想换颜色或去掉，覆写 `_card_border` 即可。
+    """
+    return QColor(255, 255, 255, 26) if theme.is_dark() else QColor(13, 13, 16, 45)
 
 
 def style_combo_popup(combo):
@@ -507,7 +527,12 @@ def style_combo_popup(combo):
     view = combo.view()
     white_palette(view)
     white_palette(view.viewport())
-    theme.style_widget(view, COMBO_VIEW_STYLE, light=False)
+    # 列表描边与别的弹层同源（COMBO_VIEW_STYLE 里那道 @border 压白卡太淡）：
+    # 后写的规则覆盖前面的 border，浅色档才有一圈看得见的浅灰边。
+    edge = popup_card_border()
+    theme.style_widget(view, COMBO_VIEW_STYLE +
+                       f"QAbstractItemView {{ border: 1px solid rgba({edge.red()}, {edge.green()}, "
+                       f"{edge.blue()}, {round(edge.alpha() / 255, 3)}) }}", light=False)
     container = view.parentWidget()
     if container is not None:
         white_palette(container)
@@ -755,6 +780,7 @@ class HoverCard(QWidget):
             paint_popup_shadow(painter, surface, 9)
             if theme.paint_animation_surface(self, painter, surface, 9, backdrop=True):
                 return
-            theme.paint_surface(painter, surface, 9, fill=theme.token_color("sheet"))
+            theme.paint_surface(painter, surface, 9, fill=theme.token_color("sheet"),
+                                border=popup_card_border())
 
 

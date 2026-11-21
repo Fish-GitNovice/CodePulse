@@ -214,6 +214,7 @@ def test_collapsed_thoughts_keep_tool_rows_close_together(row, app):
 
 @pytest.mark.parametrize('replay', [False, True])
 def test_only_the_recovered_failure_is_hidden_live_and_in_lazy_history(row, app, replay):
+    """两种"不占行"的理由要分开：只读尝试按计数折起来，恢复过的失败按恢复收起来。"""
     if replay:
         row.stream.begin_history()
     else:
@@ -226,8 +227,10 @@ def test_only_the_recovered_failure_is_hidden_live_and_in_lazy_history(row, app,
     row.stream.tool(ToolEvent('other', 'read', {'path': 'b.txt'}, ToolPhase.END,
                              Result('other file'), 'completed'), immediate=not replay)
     if not replay:
-        assert not row.activity.records['quiet'].isHidden()
-        assert row.activity.records['quiet'].toggle.verb.startswith('未完成')
+        record = row.activity.records['quiet']
+        # 还没有同参重试：它只是被折进「另有 N 项未成功」，不是"已恢复"。
+        assert record.isHidden() and record._aggregated and not record._recovered_failure
+        assert record.toggle.verb.startswith('未完成')
     row.stream.tool(ToolEvent('retry', 'read', {'path': 'a.txt'}, ToolPhase.END,
                              Result('recovered file'), 'completed'), immediate=not replay)
     if replay:
@@ -238,7 +241,7 @@ def test_only_the_recovered_failure_is_hidden_live_and_in_lazy_history(row, app,
     assert activity.has_details()
     activity.ensure_history_details()
     record = activity.records['quiet']
-    assert record.isHidden() and record.failed
+    assert record.isHidden() and record.failed and record._recovered_failure
     activity.finish(elapsed_seconds=3)
     activity.summary_toggle.click()
     activity.apply_layout()
@@ -509,3 +512,70 @@ def test_long_reasoning_stream_keeps_rendering_after_paragraph_breaks(row):
     # 收尾（done=True）会重排一次尾段，走的是同一条渲染路径。
     row.activity.finish()
     assert '第 11 段推理' in thought.browser.toPlainText()
+
+
+def test_read_only_failures_fold_into_one_counted_line(row, app):
+    """读不到的网页不再各占一行，摘要也不再谎称「读取了网页」。
+
+    用户要的是"查到了什么"。三个域名被本机代理挡掉，模型已经用检索结果答完了，
+    同一件事却在摘要、每行、验收记录里各说一遍——这里把它收成一句计数。
+    """
+    row.add_activity(time.monotonic())
+    row.stream.tool(ToolEvent('search', 'web_search', {'query': 'DeepSeek 最新'},
+                              ToolPhase.END, Result('{"results": []}')), immediate=True)
+    for index, url in enumerate(('https://a.example/', 'https://b.example/', 'https://c.example/')):
+        row.stream.tool(ToolEvent(f'fetch{index}', 'web_fetch', {'url': url}, ToolPhase.END,
+                                  Result(f'目标解析到 198.18.0.187，本机代理的 fake-ip，请关掉代理或换 DNS {url}',
+                                         True, 'web_fetch_error'), 'failed'),
+                        immediate=True)
+    activity = row.activity
+    activity.finish(elapsed_seconds=30)
+    app.processEvents()
+
+    # 摘要：只报真的做到了的，再把折起来的收成一句计数。
+    assert activity.activities_toggle.text() == '搜索了网页，另有 3 个网页未读取'
+    # 行：三条都不占位，聚合行在过程区末尾。
+    assert all(activity.records[f'fetch{index}'].isHidden() for index in range(3))
+    assert activity._aggregate_row is not None and not activity._aggregate_row.isHidden()
+    assert activity._aggregate_row.text() == '另有 3 个网页未读取'
+
+    # 点开那一行才露出原始记录（原始原因仍可查证），再点收起。
+    activity.summary_toggle.click()
+    activity.activities_toggle.click()
+    app.processEvents()
+    activity._aggregate_row.click()
+    app.processEvents()
+    assert not activity.records['fetch0'].isHidden()
+    assert '目标解析到 198.18.0.187' in activity.records['fetch0'].output
+    activity._aggregate_row.click()
+    app.processEvents()
+    assert activity.records['fetch0'].isHidden()
+
+
+def test_a_failed_write_keeps_its_own_row_and_the_entry(row, app):
+    """有副作用的失败一条都不能折：那正是"以为改了其实没改"的来源。"""
+    row.add_activity(time.monotonic())
+    row.stream.tool(ToolEvent('w', 'write', {'path': 'src/app.py'}, ToolPhase.END,
+                              Result('磁盘写入失败', True, 'read_error'), 'failed'), immediate=True)
+    activity = row.activity
+    activity.finish(elapsed_seconds=4)
+    app.processEvents()
+    record = activity.records['w']
+    assert not record.isHidden() and not record._aggregated
+    # 没有成功操作时摘要不能变成空行，但也不能再谎报「创建了文件」。
+    # 前面没有有效操作时不加「另有」，否则读起来像漏了半句。
+    assert activity.activities_toggle.text() == '有 1 项未完成'
+    assert activity._aggregate_row is None
+
+
+def test_a_turn_that_only_tried_read_only_calls_still_says_what_happened(row, app):
+    """整轮只有读不到的网页：摘要不能空着，也不能用「另有」开头。"""
+    row.add_activity(time.monotonic())
+    for index in range(2):
+        row.stream.tool(ToolEvent(f'r{index}', 'read', {'path': f'missing{index}.md'}, ToolPhase.END,
+                                  Result('文件未找到', True, 'file_not_found'), 'failed'), immediate=True)
+    activity = row.activity
+    activity.finish(elapsed_seconds=2)
+    app.processEvents()
+    assert activity.activities_toggle.text() == '有 2 项未成功'
+    assert activity.has_details()

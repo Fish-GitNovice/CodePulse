@@ -10,8 +10,23 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..skills import Catalog
-from ..skills.install import default_skills_dir, install_from_url
 from .base import Result, schema
+
+# skills.install 顶层拉 httpx（连着 public_http 的整套传输栈）——TUI 的启动链
+# 在模块导入期就会走到这里，而 install_skill 多数会话一次都不会执行。导入压到
+# 使用点，与 desktop_glass 对同一重依赖的处理一致（2026-11-19 性能审计 P-2）。
+
+
+def _default_skills_dir():
+    from ..skills.install import default_skills_dir
+
+    return default_skills_dir()
+
+
+def _install_from_url(*args, **kwargs):
+    from ..skills.install import install_from_url
+
+    return install_from_url(*args, **kwargs)
 
 
 class InstallSkillTool:
@@ -29,7 +44,7 @@ class InstallSkillTool:
         self.catalog = catalog
         self.work_dir = work_dir
         self.on_reload = on_reload
-        self.user_dir = user_dir if user_dir is not None else default_skills_dir()
+        self.user_dir = user_dir if user_dir is not None else _default_skills_dir()
 
     async def execute(self, args: str | dict[str, Any]) -> Result:
         try:
@@ -41,7 +56,7 @@ class InstallSkillTool:
         except (json.JSONDecodeError, TypeError, ValueError) as exc:
             return Result(str(exc), True, "invalid_arguments")
         try:
-            skill_name = await install_from_url(
+            skill_name = await _install_from_url(
                 source.strip(), self.catalog, self.work_dir, user_dir=self.user_dir, on_reload=self.on_reload
             )
         except (ValueError, OSError) as exc:

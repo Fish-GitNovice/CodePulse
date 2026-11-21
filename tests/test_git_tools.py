@@ -93,12 +93,15 @@ def test_real_remote_roundtrip_and_divergence(workspace):
     commit_file(source, local)
     remote = root / 'remote.git'
     git(root, 'init', '--bare', '--initial-branch=main', str(remote))
-    local('git_remote', {'action': 'add', 'name': 'origin', 'url': str(remote)})
+    # 项目级 Git 工具只收网络 URL（2026-11-17 审计 P2-7：本地路径克隆会把沙箱
+    # 外的仓库读进项目）。这里验证的是 push/fetch/pull 的状态计算，origin 由
+    # 原生 git 直接配置；remote add 的 URL 校验在 validate_git 的单测里。
+    git(source, 'remote', 'add', 'origin', str(remote))
     assert 'origin' in local('git_remotes')['remotes']
     pushed = local('git_push', {'set_upstream': True})
     assert pushed['status']['upstream'] == 'origin/main'
     clone = root / 'clone'
-    call('git_clone', {'path': str(clone), 'url': str(remote)})
+    git(root, 'clone', '--origin', 'origin', str(remote), str(clone))
     other = lambda name, args=None, **kw: call(name, {'path': str(clone), **(args or {})}, **kw)
     commit_file(clone, other, content='remote update\n', message='remote update')
     other('git_push')
@@ -115,7 +118,9 @@ def test_real_remote_roundtrip_and_divergence(workspace):
     assert local('git_status')['head'] == head
     assert local('git_push', ok=False).code == 'git_error'
     assert (source / 'local.txt').exists()
-    assert call('git_clone', {'path': str(clone), 'url': str(remote)}, ok=False).code == 'file_exists'
+    # file_exists 在执行期、连网之前抛出（目标目录非空）；URL 用 validate
+    # 接受的 scp 形式，实际不会连出去。
+    assert call('git_clone', {'path': str(clone), 'url': 'git@localhost:remote.git'}, ok=False).code == 'file_exists'
     local('git_remote', {'action': 'remove', 'name': 'origin'})
     assert not local('git_remotes')['remotes']
 
