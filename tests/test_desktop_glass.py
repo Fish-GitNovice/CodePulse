@@ -2643,7 +2643,10 @@ def test_glass_model_popup_keyboard_selection_and_dismissal(window):
     popup = selector.popup
     assert popup.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
     assert selector.screen().availableGeometry().contains(popup.frameGeometry())
-    assert popup.y()+popup.height() <= selector.mapToGlobal(selector.rect().topLeft()).y()
+    # 卡面悬在触发胶囊正上方（窗口坐标含 POPUP_MARGIN 透明投影环，2026-11-21
+    # 环加宽后窗口底边会盖住胶囊顶上一截环，卡面不许压）。
+    from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN as _ring
+    assert popup.y()+popup.height()-_ring <= selector.mapToGlobal(selector.rect().topLeft()).y()
     QTest.keyClick(popup.rows[0], Qt.Key.Key_Escape)
     QApplication.processEvents()
     assert selector.popup is None
@@ -2740,7 +2743,12 @@ def test_text_context_menus_are_readable_and_localized(window):
     assert [row.title for row in menu.rows] == ["复制", "全选"]
     assert menu.rows[0].isEnabled()
     from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
-    assert menu.grab().toImage().pixelColor(menu.width() // 2, POPUP_MARGIN+4).lightness() > 180
+    # 取样点按**逻辑坐标**算再乘设备比：`grab()` 出来的位图是物理像素，
+    # 投影环加宽到 16 后，按逻辑点直接取会落在环里量到影子。
+    image = menu.grab().toImage()
+    ratio = image.devicePixelRatio()
+    assert image.pixelColor(round(menu.width() / 2 * ratio),
+                            round((POPUP_MARGIN + 4) * ratio)).lightness() > 180
     menu.rows[0].click()
     assert QApplication.clipboard().text() == "这是一条可以复制的回复。"
 
@@ -4702,9 +4710,10 @@ def test_add_rows_lead_with_a_glyph_not_a_plus(window, monkeypatch):
     dpr = image.devicePixelRatio() or 1.0
     for row in menu.rows:
         geo = row.geometry()
-        # x 12..38（逻辑坐标）：卡面内沿到标题起点（14 是行左缘、39 是标题起点），
-        # 无字无图案；grab 带 DPR，先换算成设备像素再取。
-        strip = image.copy(round(12 * dpr), round(geo.top() * dpr),
+        # 行左缘前 2px 到标题起点前 1px（跨度 26：行左缘 +0..+24，标题在 +25），
+        # 无字无图案；x 跟着行几何走——投影环加宽后卡面内沿不再落在固定 x 上，
+        # 写死会把环里的影子渐变扫进来。grab 带 DPR，先换算成设备像素再取。
+        strip = image.copy(round((geo.left() - 2) * dpr), round(geo.top() * dpr),
                            round(26 * dpr), round(geo.height() * dpr))
         base = strip.pixelColor(0, strip.height() // 2)
         for y in range(strip.height()):
@@ -5193,6 +5202,55 @@ def test_switching_submenus_repaints_the_previous_row_to_rest(window, monkeypatc
     pointer[0] = elsewhere
     assert shade(skill_row) == rest, "换卡后「技能」行的悬停灰底残留了"
     assert shade(connector_row) != rest, "「连接器」行的常亮底没画"
+
+    window._add_menu.close()
+    QApplication.processEvents()
+
+
+def test_submenu_clears_stale_hover_on_sibling_when_pointer_moves_to_panel(window, monkeypatch):
+    """子卡抓着指针时，父菜单邻行残留的悬停灰底必须在指针移进子卡后立刻退掉。"""
+    from PySide6.QtGui import QCursor
+
+    class FakeSkill:
+        meta = SimpleNamespace(name="demo", description="演示技能")
+        tool_specs = []
+        source = "project"
+        source_dir = "."
+
+    monkeypatch.setattr(window, "_skill_catalog", lambda: [FakeSkill()])
+    QTest.mouseClick(window.add_button, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    menu = window._add_menu
+    skill_row = next(item for item in menu.rows if item.title == "技能")
+    connector_row = next(item for item in menu.rows if item.title == "连接器")
+
+    pointer = [skill_row.mapToGlobal(skill_row.rect().center())]
+    monkeypatch.setattr(QCursor, "pos", lambda: pointer[0])
+
+    # 1. 模拟键盘曾把焦点停在「连接器」，随后鼠标点开「技能」：只留「技能」亮。
+    menu.keyboard_focus = True
+    connector_row.setFocus()
+    QApplication.processEvents()
+    local_skill = skill_row.mapTo(menu, skill_row.rect().center())
+    QTest.mouseClick(menu.windowHandle(), Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier, local_skill)
+    QApplication.processEvents()
+    panel = window._add_panel
+    assert panel is not None and skill_row.open and not connector_row.open
+    assert not menu.keyboard_focus
+    assert connector_row._lit_drawn is False
+
+    # 2. 指针从父卡「连接器」划进子卡：子卡持 grab 期间，连接器在离开后不能留灰底。
+    pointer[0] = connector_row.mapToGlobal(connector_row.rect().center())
+    connector_row.repaint()
+    assert connector_row._lit_drawn is True
+
+    target = panel.rows[0]
+    pointer[0] = target.mapToGlobal(target.rect().center())
+    QTest.mouseMove(panel.windowHandle(), target.mapTo(panel, target.rect().center()))
+    QApplication.processEvents()
+    assert connector_row._lit_drawn is False
+    assert skill_row._lit_drawn is True
 
     window._add_menu.close()
     QApplication.processEvents()

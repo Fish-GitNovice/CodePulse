@@ -159,6 +159,7 @@ class ProjectActions:
         deleted, failed = self.w.conversation_view.delete_project_sessions(project)
         self.registry.remove(project)
         self.navigation.expanded.discard(project)
+        self.navigation.save_expanded()
         self.navigation.show_all.discard(project)
         self.w._refresh_sessions()
         if failed:

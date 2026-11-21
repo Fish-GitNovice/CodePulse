@@ -260,17 +260,22 @@ class _AddCascadeClickGuard(QObject):
 
     def eventFilter(self, watched, event):
         etype = event.type()
-        if etype not in (self._PRESS_TYPES[0], self._PRESS_TYPES[1],
-                         QEvent.Type.MouseButtonRelease):
-            return False
-        if event.button() != Qt.MouseButton.LeftButton:
-            return False
         window = self._window
         menu, panel = window._add_menu, window._add_panel
         if menu is None or panel is None:
             self._pressed_row = None
             return False
         if QApplication.activePopupWidget() is not panel:
+            return False
+        if etype in (QEvent.Type.MouseMove, QEvent.Type.HoverMove, QEvent.Type.Leave):
+            sync = getattr(menu, "sync_hover", None)
+            if callable(sync):
+                sync()
+            return False
+        if etype not in (self._PRESS_TYPES[0], self._PRESS_TYPES[1],
+                         QEvent.Type.MouseButtonRelease):
+            return False
+        if event.button() != Qt.MouseButton.LeftButton:
             return False
         target = QApplication.widgetAt(event.globalPosition().toPoint())
         if not self._inside(target, menu):
@@ -284,6 +289,11 @@ class _AddCascadeClickGuard(QObject):
                 row.click()
             return True
         # 按压落在父卡里：吞掉，不让 Qt 走"点外部全收"。
+        if getattr(menu, "keyboard_focus", False):
+            menu.keyboard_focus = False
+            sync = getattr(menu, "sync_hover", None)
+            if callable(sync):
+                sync()
         self._pressed_row = target if isinstance(target, GlassAddRow) else None
         return True
 
@@ -308,13 +318,10 @@ class MainPanelShell(QWidget):
         window = self.window()
         if layout is None or window is None:
             return
-        if window.isMaximized() or window.isFullScreen():
-            margins = (0, 0, 0, 0)
-        else:
-            sidebar = self._sidebar or getattr(window, "navigation_sidebar", None)
-            sidebar_visible = sidebar is not None and not sidebar.isHidden()
-            left = 0 if sidebar_visible else MAIN_PANEL_MARGIN
-            margins = (left, 0, MAIN_PANEL_MARGIN, MAIN_PANEL_MARGIN)
+        sidebar = self._sidebar or getattr(window, "navigation_sidebar", None)
+        sidebar_visible = sidebar is not None and not sidebar.isHidden()
+        left = 0 if sidebar_visible else MAIN_PANEL_MARGIN
+        margins = (left, 0, MAIN_PANEL_MARGIN, MAIN_PANEL_MARGIN)
         if layout.getContentsMargins() != margins:
             layout.setContentsMargins(*margins)
             self.update()
@@ -381,7 +388,6 @@ class MainPanelFrame(QWidget):
         panel = self.parentWidget()
         if panel is None:
             return
-        window = self.window()
         self.setGeometry(panel.rect())
         w, h = self.width(), self.height()
         if w > 0 and h > 0:
@@ -395,8 +401,6 @@ class MainPanelFrame(QWidget):
                 for y in (0, max(0, h - corner)):
                     region = region.united(QRegion(x, y, corner, corner))
             self.setMask(region)
-        maximized = window is not None and (window.isMaximized() or window.isFullScreen())
-        self.setVisible(not maximized)
         if not self.isHidden():
             self.raise_()
             self.update()
@@ -425,9 +429,6 @@ class MainPanelFrame(QWidget):
         scale = self.devicePixelRatioF() or 1.0
         radius = min(float(MAIN_PANEL_RADIUS), self.width() / 2, self.height() / 2)
         if radius <= 0:
-            return
-        maximized = window.isMaximized() or window.isFullScreen()
-        if maximized:
             return
         border = theme.token_color("canvas_border")
         sidebar = getattr(window, "navigation_sidebar", None)
@@ -1820,6 +1821,30 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             return BACKGROUND_FADE_MS
         return (time.monotonic() - self._background_fade_start) * 1000.0
 
+    def _draw_clipped_background(self, painter, pixmap):
+        target = QRectF(self.rect())
+        if target.isEmpty() or pixmap.isNull():
+            return
+        if painter.hasClipping():
+            clip = painter.clipBoundingRect().intersected(target)
+            if clip.isEmpty():
+                return
+            sx = pixmap.width() / target.width()
+            sy = pixmap.height() / target.height()
+            x0 = max(0, math.floor(clip.left() * sx))
+            y0 = max(0, math.floor(clip.top() * sy))
+            x1 = min(pixmap.width(), math.ceil(clip.right() * sx))
+            y1 = min(pixmap.height(), math.ceil(clip.bottom() * sy))
+            if x1 <= x0 or y1 <= y0:
+                return
+            painter.drawPixmap(
+                QRectF(x0 / sx, y0 / sy, (x1 - x0) / sx, (y1 - y0) / sy),
+                pixmap,
+                QRectF(x0, y0, x1 - x0, y1 - y0),
+            )
+            return
+        painter.drawPixmap(target, pixmap, QRectF(pixmap.rect()))
+
     def _paint_background_image(self, painter, *, soft=False):
         if (not self._background_pixmap.isNull()
                 and getattr(self, '_background_motion_key', None) == self._background_pixmap.cacheKey()):
@@ -1828,7 +1853,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             # arrives; re-composing it here both stalls the GUI and shades it twice.
             # Source pixels are physical pixels, including on fractional-DPI screens.
             pixmap = self._glass_background_scaled if soft else self._background_scaled
-            painter.drawPixmap(QRectF(self.rect()), pixmap, QRectF(pixmap.rect()))
+            self._draw_clipped_background(painter, pixmap)
             self._paint_background_fade(painter)
             return
         ratio = self.devicePixelRatioF()
@@ -1871,7 +1896,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 self._background_scaled.cacheKey(), self._background_scaled.scaled(
                     96, 96, Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.FastTransformation).toImage())
-        painter.drawPixmap(QPointF(0, 0), self._glass_background_scaled if soft else self._background_scaled)
+        self._draw_clipped_background(painter, self._glass_background_scaled if soft else self._background_scaled)
         self._paint_background_fade(painter)
 
     def _paint_background_fade(self, painter):
@@ -2174,12 +2199,16 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         panel = self._add_panel
         self._add_panel = None
         self._add_panel_anchor = None
-        if panel is None:
-            return
-        try:
-            panel.close()
-        except RuntimeError:
-            pass          # 已随 WA_DeleteOnClose 销毁
+        if panel is not None:
+            try:
+                panel.close()
+            except RuntimeError:
+                pass          # 已随 WA_DeleteOnClose 销毁
+        menu = self._add_menu
+        if menu is not None:
+            sync = getattr(menu, "sync_hover", None)
+            if callable(sync):
+                sync()
 
     def _add_panel_closed(self):
         """子卡自己收起了（Esc / 点空白 / 点了卡里的动作）：菜单一起收。"""
@@ -2204,6 +2233,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._fit_add_panel(panel)
         panel.move(self._submenu_origin(panel, anchor))
         panel.show()
+        menu = self._add_menu
+        if menu is not None:
+            sync = getattr(menu, "sync_hover", None)
+            if callable(sync):
+                sync()
+                QTimer.singleShot(0, menu, sync)
         # `show()` 里还会跑一次 polish（字号/主题重贴、滚动区第一次算 viewport、
         # 行按真实宽度重量），卡片有可能比 show 之前高一截。那时的位置就是照旧
         # 高度算的：底边冲出屏幕，最后一行（「管理技能」）落到看不见的地方
@@ -2401,21 +2436,27 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         旧版直接 `move(mapToGlobal(...))`：窗口贴屏幕右缘时整张卡会落到屏幕外，
         用户点「＋」看不到任何东西。
 
-        纵向：窗口**底边停在输入卡顶边**（composer.top），一个像素也不往卡里压。
+        纵向锚的是**卡面**，不是窗口：卡面下沿钉在 composer.top-8——仍在
+        「默认工作区」芯片行内（`_layout_stage` 把芯片钉在 `y - picker.height() - 4`，
+        高 30，文字居中在 -26..-10），芯片整行被盖住，只有胶囊那 4px 圆弧底边
+        露在影子底下——静止态它本来就没有底色。
 
-        弹窗自带 POPUP_MARGIN 的透明阴影边（暗卡比窗口小一圈），所以暗卡下沿
-        落在 composer.top-8：仍在「默认工作区」芯片行内（`_layout_stage` 把芯片
-        钉在 `y - picker.height() - 4`，高 30，文字居中在 -26..-10），芯片整行
-        被盖住，只有胶囊那 4px 圆弧底边露在影子底下——静止态它本来就没有底色。
+        历史三版：更早的版本窗口底边还在卡片外一圈，暗卡下沿只到 composer.top-16，
+        芯片下半截连字一起露出来；随后一版把窗口压到 composer.top+POPUP_MARGIN，
+        暗卡贴住输入卡顶边——代价是那圈**投影**（当年贴卡处累计约 37/255 黑）
+        整段落进输入卡顶部，读起来就是"弹窗挡住了输入框"；于是窗口底边改停在
+        composer.top。2026-11-21 分层投影把环加宽到 16px 后，"窗口贴 composer.top"
+        会把卡面抬到 composer.top-16，芯片文字下沿整段露在弹层外面——只能回到
+        "卡面钉 composer.top-8"：窗口底边压进输入卡顶边 8px，但压进来的只有环里
+        **最外那段影子尖**（离卡 8px 处累计 48×(8/16)²≈12/255，向下 8px 渐隐到 0），
+        是分层投影落在下层内容上的正常形态，不再有当年那道 37/255 的灰带。
 
-        历史两版都是错的：更早的版本窗口底边还在卡片外一圈，暗卡下沿只到
-        composer.top-16，芯片下半截连字一起露出来；上一版矫枉过正，把窗口压到
-        composer.top+POPUP_MARGIN，暗卡贴住输入卡顶边——代价是那圈**投影**
-        （贴卡处累计约 37/255 黑）整段落在输入卡顶部 8px 上，读起来就是"弹窗
-        挡住了输入框"。停在 composer.top 两头都占：芯片照盖，输入卡零接触。
+        横向：卡面左缘对齐输入卡左缘，窗口坐标先减掉自带的 POPUP_MARGIN 透明环。
         """
+        from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
+
         anchor = self.composer.mapToGlobal(QPoint(0, 0))
-        x, y = anchor.x(), anchor.y() - menu.height()
+        x, y = anchor.x() - POPUP_MARGIN, anchor.y() - menu.height() + POPUP_MARGIN - 8
         screen = self.screen()
         if screen is not None:
             bounds = screen.availableGeometry()

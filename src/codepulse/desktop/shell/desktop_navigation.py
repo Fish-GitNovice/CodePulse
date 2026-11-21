@@ -198,7 +198,7 @@ class ConversationDelegate(QStyledItemDelegate):
         running = bool(index.data(RUNNING_ROLE))
         show_running = self._shows_running(index)
         if selected or hovered:
-            theme.paint_sidebar_row_background(painter, area)
+            theme.paint_sidebar_row_background(painter, area, selected=selected)
 
         ink = theme.token_color("session_title" if compact else "ink_soft")
         if selected:
@@ -310,11 +310,27 @@ class SidebarNavigation:
     def __init__(self, window):
         self.w = w = window
         self.project_actions = ProjectActions(self)
-        self.expanded = {w.project}
+        self.expanded = set()
         self.collapsed_projects = set()
         self._active_project = w.project
         self.show_all = set()
         settings = getattr(w, "_settings", None)
+        # 空间树的展开态记进设置（与 recent/spacesShowAll 同一套口径）。旧版
+        # 这里无条件 `self.expanded = {w.project}`：每次启动都把当前空间撑开，
+        # 用户关闭前收起的动作白收（用户 2026-11-19 报的回归）。现在启动一律
+        # 读记录——没有记录就收起，不再替用户做主（"首次启动撑开"的种子也
+        # 删了：老用户在旧版下收起过但没落盘，会被种子误当成首次启动）。
+        saved = settings.value("navigation/expandedProjects") \
+            if settings is not None else None
+        self.expanded = set()
+        if saved is not None:
+            if isinstance(saved, str):
+                saved = [saved]
+            for raw in saved or []:
+                try:
+                    self.expanded.add(Path(raw).resolve())
+                except OSError:
+                    continue
         self.recent_show_all = bool(settings.value("navigation/recentShowAll", False, type=bool)) \
             if settings is not None else False
         self.spaces_show_all = bool(settings.value("navigation/spacesShowAll", False, type=bool)) \
@@ -856,14 +872,15 @@ class SidebarNavigation:
         container.session_body = body
         container.more_button = None
         if len(sessions) > 5:
-            more = self.utility("收起" if project in self.show_all else "展开全部",
-                                lambda _=False, p=project: self.toggle_all(p),
-                                "展开或收起此项目的会话")
-            more.setCursor(Qt.CursorShape.PointingHandCursor)
-            theme.style_widget(more,
-                "QPushButton { text-align:left; color:@muted; background:transparent; border:0;"
-                " padding:0 0 0 8px; font-size:12px; }"
-                "QPushButton:hover { color:@ink; }")
+            from codepulse.desktop.shell.desktop_aether import ProjectRow, SidebarMoreButton
+            # 与上面缩进的会话标题左缘（ProjectRow.TEXT_LEFT = 36）对齐，而不是贴在
+            # 空间图标左外侧的 8px；同时沿用 SidebarMoreButton，保持字栈与灰阶渲染一致。
+            more = SidebarMoreButton(
+                "收起" if project in self.show_all else "展开全部",
+                left=ProjectRow.TEXT_LEFT,
+            )
+            more.setToolTip("展开或收起此项目的会话")
+            more.clicked.connect(lambda _=False, p=project: self.toggle_all(p))
             layout.addWidget(more)
             container.more_button = more
         self.project_lists[project] = children
@@ -897,11 +914,20 @@ class SidebarNavigation:
         return (project in self.show_all, len(sessions),
                 tuple((s.session_id, self.title(s), self.is_pinned(s.session_id, project)) for s in visible))
 
+    def save_expanded(self):
+        """把空间树展开态写进设置；closeEvent 也会调，兜住程序性展开/收起。"""
+        settings = getattr(self.w, "_settings", None)
+        if settings is None:
+            return
+        settings.setValue("navigation/expandedProjects",
+                          [str(path) for path in self.expanded])
+
     def _toggle_project(self, project):
         """Expand only this group; keep other rows, selections and widgets alive."""
         w = self.w
         self._hide_session_card()
         self.expanded.symmetric_difference_update({project})
+        self.save_expanded()
         expanded = project in self.expanded
         if expanded:
             self.collapsed_projects.discard(project)
@@ -961,6 +987,7 @@ class SidebarNavigation:
             return
         self.collapsed_projects.discard(project)
         self.expanded.add(project)
+        self.save_expanded()
         switched = project != w.project
         if switched:
             # `_set_project` 已经把空间上次的会话、草稿恢复回来了。这里再调一次
@@ -1060,6 +1087,7 @@ class SidebarNavigation:
         self._hide_session_card()
         self.collapsed_projects.discard(project)
         self.expanded.add(project)
+        self.save_expanded()
         if project != w.project:
             if project == w._general_project:
                 w.clear_project_selection()
@@ -1114,6 +1142,7 @@ class SidebarNavigation:
             return
         if w.selected_project is not None:
             self.expanded.add(w.project)
+            self.save_expanded()
         w.project_registry.visit_session(w.project, w.session_id)
         w._set_chat_title("新任务")
         w._remember_project_view()

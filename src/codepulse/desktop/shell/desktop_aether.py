@@ -8,7 +8,7 @@ from pathlib import Path
 from codepulse.desktop import ASSETS
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QFontMetrics, QKeySequence, QPainter, QPainterPath, QPen, QShortcut
+from PySide6.QtGui import QColor, QFontMetrics, QKeySequence, QPainter, QPainterPath, QPen, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit, QPushButton, QScrollArea,
     QSizePolicy, QTabBar, QVBoxLayout, QWidget,
@@ -23,6 +23,7 @@ from codepulse.desktop.theme.desktop_ui import (
 from codepulse.desktop.theme.desktop_typography import draw_sidebar_text, draw_text_centred, control_font, ui_px, set_ui_height
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollBar, install_reveal_scrollbars
 from codepulse.glass.surface import permission_icon, window_corner_radius, window_surface_path, paint_panel_surface
+from codepulse.desktop.shell.desktop_window_shape import paint_crisp_card
 
 
 SETTINGS_GEAR = (ASSETS / "settings-general.svg").read_text(encoding="utf-8").split("\n")[1]
@@ -163,22 +164,47 @@ class NavigationButton(QPushButton):
         self.setFixedHeight(34 if compact else 42)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
+    def fill_token(self, active: bool) -> str:
+        """这一档该铺哪个面色。
+
+        悬停/聚焦与会话行同一层中性灰：`sidebar_hover`(#e0e4e9) 带蓝，点完
+        按钮焦点留在上面，整块就一直是"淡蓝"的。
+
+        抬起的那一档（侧栏顶部的「新任务」）**深色下不能再用 `sheet`**：
+        `sheet`(#202022) 与侧栏底 `sidebar`(#1f1f1f) 只差 1 个灰阶，整枚按钮
+        看不见面、只剩外面那圈环，读起来像一张空框（2026-11-20 用户要求
+        "底色加深"）。深色改取 `sheet_alt`(#19191b)——比侧栏底再暗一档，
+        才成为一块实心块；浅色下 `sheet`(#ffffff) 压在 #f2f2f2 的侧栏上本来
+        就分得清，跟着换成 #f9fafb 反而更淡，所以只动深色。
+        """
+        if active:
+            return "session_selected"
+        if not self.elevated:
+            return "sidebar"
+        return "sheet_alt" if theme.is_dark() else "sheet"
+
     def paintEvent(self, event):
         with QPainter(self) as p:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            # 悬停/聚焦与会话行同一层中性灰：`sidebar_hover`(#e0e4e9) 带蓝，
-            # 点完按钮焦点留在上面，整块就一直是"淡蓝"的。
-            fill = ("session_selected" if self.isChecked() or self.underMouse() or self.hasFocus()
-                    else "sheet" if self.elevated else "sidebar")
+            fill = self.fill_token(self.isChecked() or self.underMouse() or self.hasFocus())
             # 悬停/选中底一律圆角：侧栏底部的「设置」以前画直角矩形，比上面
             # 每一项都硬一截，用户报过「就它是方角」。
             radius = 8 if self.compact else 10
             color = theme.token_color(fill)
             if getattr(self.window(), "_wallpaper_effects_active", False):
                 color.setAlpha(65 if self.elevated or fill == "session_selected" else 0)
-            # 只有抬起的那一档有边线；边线整格落在形状内侧（`paint_surface`）。
-            theme.paint_surface(p, self.rect(), radius, fill=color,
-                                border="border" if self.elevated else None)
+            # 只有抬起的那一档有边线：按设备像素网格对齐控件原点后画 1 物理像素
+            # 填充环（`paint_crisp_card`），避免 150% 缩放下控件 y 落在半格时
+            # 上下边线被抗锯齿劈成两行，颜色取中性细灰（浅色 #e0e0e0，对齐参考稿）。
+            if self.elevated:
+                hover = self.underMouse() or self.hasFocus()
+                if theme.is_dark():
+                    ring = "#54545b" if hover else "#464648"
+                else:
+                    ring = "#d4d4d5" if hover else "#e0e0e0"
+                paint_crisp_card(p, self.rect(), radius, fill=color, border=QColor(ring))
+            else:
+                theme.paint_surface(p, self.rect(), radius, fill=color, border=None)
             ink = "ink_soft"
             icon_size = 16 if self.compact else 20
             glyph(self.symbol, theme.token(ink), self.devicePixelRatioF(), size=icon_size).paint(
@@ -569,10 +595,12 @@ class WorkspacePicker(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
         screen = self.screen() or QApplication.primaryScreen()
         bounds = screen.availableGeometry()
         width, height = self.popup.width(), self.popup.height()
-        x = max(bounds.left()+8, min(anchor.x(), bounds.right()-width-8))
-        y = anchor.y() - height - 6
+        # 卡面左缘对齐胶囊左缘、卡面缝隙 6px：坐标按窗口矩形算，先补偿弹窗
+        # 自带的 POPUP_MARGIN 透明投影环，卡面才不会随环宽漂移。
+        x = max(bounds.left()+8, min(anchor.x()-POPUP_MARGIN, bounds.right()-width-8))
+        y = anchor.y() - height - 6 + POPUP_MARGIN
         if y < bounds.top() + 8:
-            y = anchor.y() + self.height() + 6
+            y = anchor.y() + self.height() + 6 - POPUP_MARGIN
         self.popup.move(x, y)
         self.popup.show()
         self.popup.raise_()
@@ -840,16 +868,28 @@ class NavigationScroll(QScrollArea):
         self.setViewport(NavigationViewport(self))
         self.setVerticalScrollBar(NavigationScrollBar(self))
         install_reveal_scrollbars(self, width=RevealScrollBar.HANDLE_WIDTH + 2)
+        from codepulse.desktop.chat.desktop_chat_scroll import SmoothWheelScroll
+        self._wheel_scroll = SmoothWheelScroll(self, immediate_first_step=True)
+
+    def wheelEvent(self, event):
+        if not self._wheel_scroll.wheel(event):
+            super().wheelEvent(event)
+
+    def paintEvent(self, event):
+        with QPainter(self.viewport()) as painter:
+            if getattr(self.window(), "_wallpaper_effects_active", False):
+                paint_panel_surface(self.viewport(), painter, "sidebar", divider=False)
+                return
+            painter.fillRect(event.rect(), theme.token_color('sidebar'))
 
     def forward_wheel_from(self, viewport):
         viewport.installEventFilter(self)
 
     def eventFilter(self, watched, event):
         if watched != self.viewport() and event.type() == QEvent.Type.Wheel:
-            # Dispatch directly to the scrollbar: QApplication wheel routing
+            # Dispatch directly to smooth wheel / scrollbar: QApplication wheel routing
             # can hit the embedded viewport again and recursively forward it.
-            self.verticalScrollBar().event(event)
-            return True
+            return self._wheel_scroll.wheel(event) or self.verticalScrollBar().event(event)
         return super().eventFilter(watched, event)
 
 
@@ -1183,6 +1223,8 @@ def build_navigation(n):
 
 def refresh_navigation(n):
     w = n.w
+    # 注：`aetherNewChat` 是自绘控件（`NavigationButton.paintEvent`），下面
+    # QSS 里的 background/border 不参与绘制，改它的边缘/颜色要去 paintEvent。
     theme.style_widget(w.navigation_sidebar,
         "QFrame#aetherSidebar { background:transparent; border:0; }"
         "QPushButton#aetherNav { text-align:left; padding:8px 12px; border-radius:10px; color:@ink_soft; }"

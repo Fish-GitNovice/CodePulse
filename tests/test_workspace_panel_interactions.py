@@ -6,7 +6,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 from test_desktop_redesign import app, window, settle
 from codepulse.desktop.workspace.desktop_workspace import (
-    CHAT_MIN_WIDTH, WORKSPACE_COLLAPSE_PULL, WORKSPACE_FLOOR_WIDTH, WORKSPACE_MIN_WIDTH,
+    CHAT_MIN_WIDTH, WORKSPACE_COLLAPSE_PULL, WORKSPACE_MIN_WIDTH, WorkspaceSplitter,
     WORKSPACE_SNAP_DISTANCE,
 )
 
@@ -267,21 +267,20 @@ def test_temporary_window_clamp_keeps_the_dragged_width(window):
     assert window.navigation_sidebar.isVisible()
     assert window.navigation_sidebar.width() == 268
     available = splitter.width() - splitter.handleWidth()
-    # 窄窗口里策略下限让路（640 + 390 放不下），面板退到物理下限。
-    assert splitter.sizes()[0] >= min(CHAT_MIN_WIDTH, available - WORKSPACE_FLOOR_WIDTH)
+    # 窄窗口里右侧栏守住自己的最窄宽度，会话列被压到 390 以下。
+    assert splitter.sizes()[0] >= min(CHAT_MIN_WIDTH, available - WORKSPACE_MIN_WIDTH)
     assert splitter.preferred_width == preferred
     window.resize(1920, 960)
     settle(window)
     assert splitter.sizes()[1] == preferred
 
 
-def test_panel_stops_at_the_comfortable_floor_instead_of_a_sliver(window):
-    """面板最窄只到 `WORKSPACE_MIN_WIDTH`，再往右拖也不动。
+def test_panel_can_be_dragged_down_to_the_narrow_floor(window):
+    """面板最窄就是 `WORKSPACE_MIN_WIDTH`（360），再往右拖也不动。
 
-    面板里嵌的是真网页，站点自己的响应式断点大多在 790 上下：面板掉到 500 附近
-    时网页右侧内容直接溢出被裁、又没有横向滚动条，等于把右栏拖成一条废物缝
-    （2026-11-18 录屏：导航"文创 区网"、AI 浮窗被切在视口外）。所以拖动到策略
-    下限就到底，落盘的宽度也停在这里。
+    这里曾经有第二道"策略下限"640（理由是网页响应式断点）：用户否掉了——
+    窄条预览本身就是右栏的用法之一，能缩到多窄由用户决定。所以拖动到 360
+    就到底，落盘的宽度也停在这里。
     """
     window.resize(1600, 960)
     workspace = window.file_workspace
@@ -306,8 +305,8 @@ def test_panel_stops_at_the_comfortable_floor_instead_of_a_sliver(window):
     assert edge._drag_x is None
 
 
-def test_narrow_window_relaxes_the_comfortable_floor_to_keep_the_chat(window):
-    """窗口放不下 640 + 390 时，策略下限让路到物理下限，而不是把会话列挤没。"""
+def test_narrow_window_keeps_the_panel_at_its_floor(window):
+    """窄窗口里两侧都装不下理想宽度时，面板停在自己的最窄宽度，会话列照常可用。"""
     window.resize(940, 860)
     workspace = window.file_workspace
     workspace.set_open(True)
@@ -315,12 +314,12 @@ def test_narrow_window_relaxes_the_comfortable_floor_to_keep_the_chat(window):
     splitter = window.workspace_splitter
     panel_min, panel_max = splitter.width_limits()
     available = splitter.width() - splitter.handleWidth()
-    assert available - CHAT_MIN_WIDTH < WORKSPACE_MIN_WIDTH      # 确实放不下策略下限
-    assert panel_min == WORKSPACE_FLOOR_WIDTH
+    assert available - CHAT_MIN_WIDTH < WORKSPACE_MIN_WIDTH      # 确实放不下两个下限
+    assert panel_min == WORKSPACE_MIN_WIDTH
     assert panel_min <= panel_max
     assert splitter.sizes()[1] <= panel_max
     assert splitter.sizes()[0] > 0
-    # 窗口恢复后回到策略下限之上，用户记住的宽度没被这次临时钳制改写。
+    # 窗口恢复后回到默认的"对半分"，用户记住的宽度没被这次临时钳制改写。
     window.resize(1600, 860)
     settle(window)
     assert splitter.sizes()[1] >= WORKSPACE_MIN_WIDTH
@@ -328,16 +327,29 @@ def test_narrow_window_relaxes_the_comfortable_floor_to_keep_the_chat(window):
 
 
 def test_saved_width_below_the_floor_is_clamped_up_when_the_panel_opens(window):
-    """老版本存下来的窄宽度（400）不能把面板重新开成一条缝。"""
+    """老版本存下来的过窄宽度（200）不能把面板重新开成一条缝。"""
     window.resize(1600, 960)
-    window._settings.setValue('workspace/width', 420)
+    window._settings.setValue('workspace/width', 200)
     splitter = window.workspace_splitter
-    splitter.preferred_width = 420
+    splitter.preferred_width = 200
     window.file_workspace.set_open(True)
     settle(window)
     assert splitter.sizes()[1] == WORKSPACE_MIN_WIDTH
     # 记住的值保持原样：这是一次显示时的钳制，不是用户的选择。
-    assert splitter.preferred_width == 420
+    assert splitter.preferred_width == 200
+
+
+def test_stale_floor_sized_memory_is_treated_as_unset(window):
+    """旧版本"撞 640 下限"存下来的宽度不算用户的选择，升级后回到对半分默认。"""
+    settings = window._settings
+    settings.setValue('workspace/width', 640)
+    settings.setValue('workspace/widthScheme', 1)
+    assert WorkspaceSplitter._remembered_width(settings) == 0
+    assert settings.value('workspace/width', type=int) == 0
+    assert settings.value('workspace/widthScheme', type=int) == 2
+    # 口径升上来之后，用户拖到哪儿就记哪儿（640 也是合法选择）。
+    settings.setValue('workspace/width', 640)
+    assert WorkspaceSplitter._remembered_width(settings) == 640
 
 
 def test_workspace_header_clicks_do_not_leave_a_focus_background(window):

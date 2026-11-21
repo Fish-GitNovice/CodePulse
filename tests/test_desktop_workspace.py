@@ -12,7 +12,9 @@ from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionSlider, QWidget
 
 from codepulse.desktop import desktop_glass
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.workspace.desktop_workspace import CHAT_MIN_WIDTH, WORKSPACE_MIN_WIDTH
+from codepulse.desktop.workspace.desktop_workspace import (
+    CHAT_MIN_WIDTH, WORKSPACE_MIN_WIDTH, default_panel_width,
+)
 from codepulse.desktop.workspace.desktop_workspace_data import read_preview, search_files, session_changes
 
 
@@ -138,7 +140,12 @@ def test_workspace_is_embedded_and_chat_remains_usable(window, width):
     available = window.workspace_splitter.width() - window.workspace_splitter.handleWidth()
     minimum_chat = min(CHAT_MIN_WIDTH, available - WORKSPACE_MIN_WIDTH)
     assert window.stage.width() >= minimum_chat
-    assert workspace.width() <= 720
+    # 默认宽度是分割条的一半（以前写死 720：1920 的窗口里面板 720、会话列 903，
+    # 面板反而更窄）；窄窗口里由策略/物理下限兜底。
+    panel_min, panel_max = window.workspace_splitter.width_limits()
+    assert workspace.width() == max(panel_min, min(default_panel_width(available), panel_max))
+    if available - CHAT_MIN_WIDTH >= WORKSPACE_MIN_WIDTH:
+        assert workspace.width() == round(available * .5)
     # In the smallest window the sidebar stays open, so the workbench's
     # minimum can occupy more than half of the remaining width.
     assert workspace.width() <= max(WORKSPACE_MIN_WIDTH, window.workspace_column.width())

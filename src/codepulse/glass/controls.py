@@ -120,7 +120,7 @@ class LiquidPanel(QFrame):
         # 每帧重绘都要重画一遍，先渲成位图再贴。
         from codepulse.desktop.theme.desktop_ui import cached_overlay_pixmap, paint_device_ratio
         card = theme.inside_stroke_rect(painter, bounds, 0).translated(0, 2)
-        pad = 11  # 覆盖最外层 spread = 14 × .75 = 10.5 的外扩。
+        pad = 7  # 覆盖最外层 spread = 14 × .4 = 5.6 的外扩。
         dpr = paint_device_ratio(painter)
         image = cached_overlay_pixmap(
             ('composerGlow', round(card.width()), round(card.height()), self.radius,
@@ -135,13 +135,16 @@ class LiquidPanel(QFrame):
 
 
 def _paint_glow_layers(painter, card, radius, dark):
+    # 辉光的"大小"由步距 × 层数决定：2026-11-21 用户反馈边缘泛光太大（参考稿
+    # 是贴着卡面一圈很短的柔光），步距从 .75 收到 .4，最外圈 10.5px → 5.6px。
+    # 层数不减，保证衰减依旧平滑不出色带。
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setPen(Qt.PenStyle.NoPen)
     shadow = theme.token_color("shadow")
     shadow.setAlpha(3 if dark else 1)
     painter.setBrush(shadow)
     for step in range(14, 0, -1):
-        spread = step * .75
+        spread = step * .4
         painter.drawRoundedRect(card.adjusted(-spread, -spread, spread, spread),
                                 radius + spread, radius + spread)
 
@@ -992,6 +995,7 @@ class GlassAddRow(QPushButton):
         # 子面板正挂在这一行旁边：底色要一直亮着。鼠标此刻早已经在面板里，悬停
         # 态已经掉了——不亮的话用户看不出这张面板是从哪一行长出来的。
         self.open = False
+        self._lit_drawn = False
         self.title_font = popup_font(14, 500)
         # `theme.refresh_popup_fonts` 按行内 font 的 pixelSize 重算字号；detail_font
         # 留着是给刷新路径与既有测试用的同一个量（说明文字本身不再绘制）。
@@ -1008,14 +1012,36 @@ class GlassAddRow(QPushButton):
         self.setEnabled(bool(enabled))
         self.clicked.connect(lambda: parent.choose(callback, self))
 
+    def should_highlight(self, keyboard: bool = False) -> bool:
+        """当前这一行是否应点亮底色（真实悬停、对应子卡展开中、或键盘焦点）。"""
+        return bool(
+            self.isEnabled()
+            and (_pointer_over(self) or self.open or (self.hasFocus() and keyboard))
+        )
+
+    def _sync_parent_hover(self) -> None:
+        sync = getattr(self.parentWidget(), "sync_hover", None)
+        if callable(sync):
+            sync()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            parent = self.parentWidget()
+            if parent is not None and getattr(parent, "keyboard_focus", False):
+                parent.keyboard_focus = False
+                self._sync_parent_hover()
+        super().mousePressEvent(event)
+
     def enterEvent(self, event):
         # enter/leave 只当重绘触发器：底色画不画由 `_pointer_over` 现算，事件
         # 本身不记状态——子卡抓着指针时它们根本到不了父卡（见 `_pointer_over`）。
         self.update()
+        self._sync_parent_hover()
         super().enterEvent(event)
 
     def leaveEvent(self, event):
         self.update()
+        self._sync_parent_hover()
         super().leaveEvent(event)
 
     def paintEvent(self, event):
@@ -1029,8 +1055,9 @@ class GlassAddRow(QPushButton):
             # "鼠标不在菜单上「文件」行却亮着"就是它，模板的打开态是全灰的。
             # 悬停走 `_pointer_over` 的几何现算：子卡抓着指针时本行的 leave 被
             # 冻结，`underMouse()` 会把旧悬停一直记着（2026-11-21 录屏）。
-            if self.isEnabled() and (_pointer_over(self) or self.open
-                                     or (self.hasFocus() and keyboard)):
+            lit = self.should_highlight(keyboard)
+            self._lit_drawn = lit
+            if lit:
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(theme.token_color("hover"))
                 painter.drawRoundedRect(block, ADD_ROW_RADIUS, ADD_ROW_RADIUS)
@@ -1083,8 +1110,7 @@ class GlassAddRow(QPushButton):
                           rect.top() + (rect.height() - size) / 2)
         painter.scale(scale, scale)
         keyboard = getattr(self.parentWidget(), "keyboard_focus", False)
-        lit = self.isEnabled() and (_pointer_over(self) or self.open
-                                    or (self.hasFocus() and keyboard))
+        lit = self.should_highlight(keyboard)
         pen = QPen(theme.token_color("ink" if lit else
                                      ("muted" if self.isEnabled() else "faint")),
                    ADD_GLYPH_STROKE)
@@ -1274,7 +1300,18 @@ class GlassAddPopup(GlassPopup):
             if other.open != (other is row):
                 other.open = other is row
                 other.update()
+        self.sync_hover()
         callback(row)
+
+    def sync_hover(self) -> None:
+        """同步每行的悬停/展开高亮，清掉子卡 grab 期间漏掉 leave 的残留底色。"""
+        keyboard = self.keyboard_focus
+        for row in self.rows:
+            check = getattr(row, "should_highlight", None)
+            if not callable(check):
+                continue
+            if getattr(row, "_lit_drawn", False) != check(keyboard):
+                row.update()
 
     def clear_open_row(self):
         """子面板收起了：撤掉那一行的高亮，下次打开菜单从干净状态开始。
@@ -1288,6 +1325,7 @@ class GlassAddPopup(GlassPopup):
             if getattr(row, "open", False):
                 row.open = False
                 row.update()
+        self.sync_hover()
 
     def close_submenu(self):
         closer = self.on_submenu_close

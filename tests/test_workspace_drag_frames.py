@@ -22,12 +22,11 @@ def open_workspace(window):
 
 
 def shrinkable_workspace(window):
-    """打开面板并先放宽 240px，让用例里的"缩小"位移不撞 640 策略下限。
+    """打开面板并从默认的"对半分"再放宽 240px。
 
-    `WORKSPACE_MIN_WIDTH` 起，1600 宽的窗口里面板最多只能缩 26px 就到底；
-    这些用例验证的是**逐帧提交几何**本身，不是在下限上试探（下限另有
-    test_panel_stops_at_the_comfortable_floor_instead_of_a_sliver）。先放宽
-    再缩，位移表保持原样。
+    这些用例验证的是**逐帧提交几何**本身，不是在 `WORKSPACE_MIN_WIDTH` 上
+    试探（下限另有 test_panel_can_be_dragged_down_to_the_narrow_floor）。先
+    放宽再缩，位移表保持原样。
     """
     splitter, workspace = open_workspace(window)
     splitter.moveSplitter(splitter.sizes()[0] - 240, 1)

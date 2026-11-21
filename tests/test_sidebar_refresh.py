@@ -98,8 +98,18 @@ def test_recent_and_space_row_highlights_match(qapp, mode, state):
             assert image.pixelColor(size.width() // 2, size.height() // 2) == theme.token_color('session_selected')
             images.append(image)
         # Keep icons, titles and trailing actions outside the compared regions.
-        for corner in (QRect(0, 0, 8, 8), QRect(0, size.height() - 8, 8, 8)):
-            assert images[0].copy(corner) == images[1].copy(corner)
+        if state == QStyle.StateFlag.State_MouseOver:
+            for corner in (QRect(0, 0, 8, 8), QRect(0, size.height() - 8, 8, 8)):
+                assert images[0].copy(corner) == images[1].copy(corner)
+        else:
+            # 选中会话在胶囊内侧多一圈 1px 边线，悬停行不画这条边线。
+            border = theme.token_color('session_selected_border')
+            assert images[1].pixelColor(size.width() // 2, 1) == border
+            assert images[1].pixelColor(size.width() // 2, size.height() - 2) == border
+            assert images[1].pixelColor(1, size.height() // 2) == border
+            assert images[1].pixelColor(size.width() - 2, size.height() // 2) == border
+            assert images[1].pixelColor(size.width() // 2, 0).alpha() == 0
+            assert images[0].pixelColor(size.width() // 2, 1) == theme.token_color('session_selected')
     finally:
         space.close()
         listing.close()
@@ -108,14 +118,18 @@ def test_recent_and_space_row_highlights_match(qapp, mode, state):
 
 def _surface_bands(image, color, column=None):
     """图像里每一段「卡片底色」连续像素的上下边界（沿一列自上而下扫）。"""
+    palette = color if isinstance(color, (tuple, list)) else (color,)
     x = image.width() // 2 if column is None else column
     bands = []
     start = None
     for y in range(image.height()):
         pixel = image.pixelColor(x, y)
-        solid = (abs(pixel.red() - color.red()) <= 2
-                 and abs(pixel.green() - color.green()) <= 2
-                 and abs(pixel.blue() - color.blue()) <= 2)
+        solid = any(
+            abs(pixel.red() - c.red()) <= 2
+            and abs(pixel.green() - c.green()) <= 2
+            and abs(pixel.blue() - c.blue()) <= 2
+            for c in palette
+        )
         if solid and start is None:
             start = y
         elif not solid and start is not None:
@@ -160,7 +174,7 @@ def test_compact_session_rows_keep_a_visible_gap_between_cards(qapp, mode):
                 delegate.paint(painter, option, listing.model().index(row, 0))
         finally:
             painter.end()
-        bands = _surface_bands(image, surface)
+        bands = _surface_bands(image, (surface, theme.token_color('session_selected_border')))
         assert len(bands) == 2, '相邻两行必须各自是一张卡片，不能连成一片'
         (top, bottom), (next_top, next_bottom) = bands
         # 胶囊在行内上下各内缩 1px：卡片比行矮 2px。
@@ -627,6 +641,9 @@ def client(qapp, monkeypatch, tmp_path):
     persisted = open_desktop_settings(settings_factory=_QSettings)
     persisted.setValue("navigation/recentShowAll", False)
     persisted.setValue("navigation/spacesShowAll", False)
+    # 空间树展开态 2026-11-20 起也会落盘；不回到空，前一个用例点开的空间会被
+    # 下一个用例当成"用户上次留下的展开态"恢复，折叠/展开用例随机一红。
+    persisted.setValue("navigation/expandedProjects", [])
     persisted.sync()
     # 预置档案要写进桌面端的作用域（`sessions/desktop/`）：会话记录按客户端分域后，
     # 按默认（终端）作用域写下的会话，桌面端列表里不会出现。
@@ -646,6 +663,21 @@ def client(qapp, monkeypatch, tmp_path):
     yield window
     window.close()
     window.deleteLater()
+
+
+def expand_default_workspace(client, qapp):
+    """启动默认收起（2026-11-19 展开态持久化后的新契约）。
+
+    需要从"树已展开"起手的用例先走一次用户手势（`_toggle_project`）撑开——
+    旧版靠启动时无条件 `expanded = {w.project}`，那个种子已删：老用户在旧版
+    下收起过但没落盘，重启不能再被撑开。
+    """
+    nav = client.sidebar_navigation
+    if client.project in nav.expanded:
+        return
+    nav._toggle_project(client.project)
+    QTest.qWait(HeightDisclosure.DURATION + 40)
+    qapp.processEvents()
     QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     qapp.processEvents()
 
@@ -1359,6 +1391,7 @@ def test_sidebar_disclosures_animate_reverse_and_keep_rows_separate(client, qapp
     elif section == 'recent':
         toggle, body, reveal = client.recent_heading, client.recent_box, client.recent_reveal
     else:
+        expand_default_workspace(client, qapp)
         toggle = client.project_buttons[client.project]
         body = nav.project_groups[client.project]
         reveal = body.reveal
@@ -1447,6 +1480,7 @@ def test_spaces_disclosure_clips_without_resizing_the_project_tree(client, qapp)
 @pytest.mark.parametrize('default_workspace', [False, True])
 def test_show_all_conversations_animates_in_place_and_reverses(client, qapp, monkeypatch, default_workspace):
     project = _seed_default_workspace(client) if default_workspace else client.project
+    expand_default_workspace(client, qapp)
     client.resize(1200, 1100)
     client.projects_heading.setChecked(True)
     QTest.qWait(HeightDisclosure.DURATION + 40)
@@ -1511,6 +1545,8 @@ def test_show_all_conversations_animates_in_place_and_reverses(client, qapp, mon
 @pytest.mark.parametrize('section', ['spaces', 'project'])
 def test_nested_collapses_do_not_restart_the_parent_animation(client, qapp, section):
     nav = client.sidebar_navigation
+    if section == 'project':
+        expand_default_workspace(client, qapp)
     nav.show_all.add(client.project)
     nav.refresh_projects()
     client.projects_heading.setChecked(True)
@@ -1776,10 +1812,12 @@ def test_hovering_a_session_row_puts_the_card_on_the_right(client, qapp):
 
     card = navigation.hover_card
     assert card.isVisible()
-    # 图五的版式：整张卡贴在行的右侧，不压住这一行、也不盖住下一行
-    assert card.x() == anchor.left() + anchor.width() + CARD_GAP
+    # 图五的版式：卡面贴在行的右侧（缝 = CARD_GAP，与 tooltip 同源），不压住
+    # 这一行、也不盖住下一行。窗口坐标含透明投影环，卡面 = 窗口左缘缩一圈。
+    from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
+    assert card.x() + POPUP_MARGIN == anchor.left() + anchor.width() + CARD_GAP
     assert card.y() == anchor.top()
-    assert card.geometry().left() > anchor.right()
+    assert card.x() + POPUP_MARGIN > anchor.right()
     # 内容来自这一行，且是**短名**而不是完整项目路径
     assert card.title.text() == item.text()
     assert card.project.accessibleName() == client.project.name
@@ -1885,6 +1923,7 @@ def test_a_mouse_move_over_a_row_raises_the_card_without_a_click(client, qapp):
 
 
 def test_sessions_are_nested_under_their_project_row(client, qapp):
+    expand_default_workspace(client, qapp)
     navigation = client.sidebar_navigation
     layout = client.project_tree_layout
     row = client.project_buttons[client.project]
@@ -1903,7 +1942,45 @@ def test_sessions_are_nested_under_their_project_row(client, qapp):
     assert listing.width() == row.width()
 
 
+def test_project_more_button_aligns_with_conversation_titles(client, qapp):
+    from PySide6.QtGui import QRegion
+    from codepulse.desktop.shell.desktop_aether import ProjectRow, SidebarMoreButton
+
+    expand_default_workspace(client, qapp)
+    navigation = client.sidebar_navigation
+    row = client.project_buttons[client.project]
+    listing = navigation.project_lists[client.project]
+    container = navigation.project_groups[client.project]
+    more = container.more_button
+    assert isinstance(more, SidebarMoreButton)
+    assert more.text() == "展开全部"
+    assert more.mapTo(client.project_tree_scroll.widget(), QPoint()).x() == row.x()
+    assert more.width() == row.width()
+    assert more._text_left == ProjectRow.TEXT_LEFT
+
+    def leftmost_ink_x(widget):
+        image = QImage(widget.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        widget.render(image, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+        for x in range(image.width()):
+            for y in range(image.height()):
+                if image.pixelColor(x, y).alpha() > 20:
+                    return x
+        return None
+
+    # 清掉选中/悬停底色，只量第一条会话标题与「展开全部」自身墨迹的左缘。
+    navigation.clear_session_selections()
+    qapp.processEvents()
+    session_left = leftmost_ink_x(listing.viewport())
+    more_left = leftmost_ink_x(more)
+    assert session_left is not None and more_left is not None
+    session_x = listing.viewport().mapTo(container, QPoint()).x() + session_left
+    more_x = more.mapTo(container, QPoint()).x() + more_left
+    assert abs(more_x - session_x) <= 1, f"more={more_x}, session={session_x}"
+
+
 def test_clicking_the_current_project_row_collapses_and_reopens_it(client, qapp):
+    expand_default_workspace(client, qapp)
     navigation = client.sidebar_navigation
     listing = navigation.project_lists[client.project]
     client.project_buttons[client.project].click()
@@ -2041,6 +2118,7 @@ def test_the_space_heading_counts_spaces_not_conversations(client, qapp):
 
 def test_a_space_row_shows_an_open_or_closed_folder_instead_of_a_chevron(client, qapp):
     """开合状态由文件夹本身表达，左侧不再画折叠箭头。"""
+    expand_default_workspace(client, qapp)
     row = client.project_buttons[client.project]
 
     assert not hasattr(row, "ARROW_LEFT"), "折叠箭头已按用户要求删除"
@@ -2073,6 +2151,7 @@ def test_space_row_actions_only_appear_on_mouse_hover(qapp):
 
 def test_the_plus_on_a_space_row_starts_an_empty_task_without_toggling(client, qapp):
     """行尾不再是会话数：那一小块是「+」，点它落一张空白会话页。"""
+    expand_default_workspace(client, qapp)
     navigation = client.sidebar_navigation
     client._open_selected_session(navigation.project_lists[client.project].item(2))
     qapp.processEvents()

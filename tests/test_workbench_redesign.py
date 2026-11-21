@@ -8,6 +8,7 @@ from PySide6.QtGui import QKeyEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
+from codepulse.desktop.workspace.desktop_workspace import default_panel_width
 from codepulse.desktop.workspace.desktop_workspace_browser import browser_url
 from codepulse.desktop.workspace.desktop_workspace_terminal import TerminalScreen
 from test_desktop_workspace import qapp, terminal_ready, wait_until, window
@@ -105,10 +106,12 @@ def test_changes_have_independent_sidebar_and_explicit_selection(window):
     assert any('+value = 42' in content for content in window._attached_files.values())
     workspace.toggle_expanded()
     assert workspace.expanded and window.workspace_column.isHidden()
+    splitter = window.workspace_splitter
     assert workspace.width() > 720
     workspace.toggle_expanded()
     assert not workspace.expanded and window.workspace_column.isVisible()
-    assert workspace.width() <= 720
+    # 回到展开前的分栏：没有记忆宽度时就是分割条的一半（不再是写死的 720）。
+    assert workspace.width() == default_panel_width(splitter.width() - splitter.handleWidth())
 
 
 def test_terminal_screen_preserves_ansi_and_alternate_buffer():

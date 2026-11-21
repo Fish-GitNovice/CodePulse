@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme.desktop_typography import set_ui_height, set_ui_size, text_font
-from codepulse.desktop.theme.desktop_popup import PopupToggle, popup_open
+from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, PopupToggle, popup_open
 from codepulse.desktop.theme.desktop_tooltip import anchored_position
 from codepulse.desktop.workspace.desktop_diff import ADDED_COLOR, REMOVED_COLOR, DiffStatsLabel
 from codepulse.desktop.theme.desktop_scrollbars import (
@@ -40,20 +40,22 @@ from codepulse.desktop.workspace.desktop_workspace_data import (
     INLINE_VIDEO_SUFFIXES, WorkspaceJob, file_stamp, read_preview, search_files, session_changes,
 )
 
-# 右侧栏宽度的两段下限。
+# 右侧栏的最窄宽度：用户把分隔条拖到底、以及写给 Qt 的 `setMinimumWidth` 都是它。
 #
-# `WORKSPACE_MIN_WIDTH` 是**策略**下限：用户拖动时面板最多缩到这里，再窄就没有
-# 使用价值了——面板里嵌的是真网页，站点自己的响应式断点大多在 790 上下，面板
-# 掉到 500 附近时网页右侧内容直接溢出被裁、连横向滚动条都不给（2026-11-18 录屏：
-# 导航"文创 区网"、AI 浮窗被切在视口外）。640 是"还能读完一篇文章"的位置。
-#
-# `WORKSPACE_FLOOR_WIDTH` 是**物理**下限：只写给 Qt 的 `setMinimumWidth`。窗口本身
-# 窄到 640 + 390（会话列下限）都放不下时，策略下限必须让路——否则窗口装不下面板，
-# 会话列被挤成负数。降级由 `WorkspaceSplitter.width_limits()` 按当前可用宽度算，
-# 不是在这里写死。
-WORKSPACE_MIN_WIDTH = 640
-WORKSPACE_FLOOR_WIDTH = 360
-WORKSPACE_DEFAULT_WIDTH = 720
+# 只有一个下限。曾经拆成"策略 640 + 物理 360"两段（理由：面板里嵌真网页，站点
+# 响应式断点大多在 790 上下，掉到 500 附近网页右侧会被裁）——但那让面板最窄只能
+# 到 640，用户否掉了：窄条预览本来就是右栏的一个用法，能不能缩由用户自己决定，
+# 不要用一个"舒适的"下限替他做主。默认打开宽度另算，见 `default_panel_width()`。
+WORKSPACE_MIN_WIDTH = 360
+# 旧版本的第二道下限（拖动到 640 就停）。那个位置曾经被当成"用户记住的宽度"
+# 落盘，于是面板以后永远开在 640——见 `WorkspaceSplitter._remembered_width`。
+LEGACY_PANEL_FLOOR = 640
+# 宽度口径版本号：2 = 默认对半分 + 只有一个 360 下限。
+PANEL_WIDTH_SCHEME = 2
+# 没记忆宽度时面板占分割条的比例（见 `default_panel_width()`）。以前这里是个
+# 固定 720px 的默认宽度，宽窗口上它只占 44%——1920 的窗口里会话列 903、面板
+# 720，面板比会话列还窄一条，网页也够不到 790 那条响应式断点。
+WORKSPACE_DEFAULT_SHARE = .5
 # 会改变工作区状态的 git 工具：Agent 执行成功后要联动刷新 GitControls。
 # 只读的 git_status/git_diff/git_log/git_branches/git_remotes 不在内。
 GIT_MUTATING_TOOLS = frozenset({
@@ -75,6 +77,19 @@ WORKSPACE_CORNER_RADIUS = 16
 
 # 「预览」要真渲染的文件类型：交给 Chromium（`HtmlPreview`），不走 QTextDocument。
 HTML_SUFFIXES = {".html", ".htm"}
+
+
+def default_panel_width(available: int) -> int:
+    """面板没有记忆宽度时的默认宽度：分割条的一半。
+
+    面板与会话列是并排的两块纸，默认就该对半分。写死 720 时宽窗口上只会越看
+    越像一条缝（1920 的窗口里 720 只占 44%，会话列反而有 903）。一半也刚好让
+    会话列的阅读列（面板展开时封顶 780）不至于被挤掉太多。
+
+    这里只管"想要多宽"，下限与窄窗口让路由 `WorkspaceSplitter.width_limits()`
+    再夹一次：窗口窄到一半还不到 `WORKSPACE_MIN_WIDTH` 时由它兜底。
+    """
+    return round(max(1, available) * WORKSPACE_DEFAULT_SHARE)
 
 
 def is_html_file(path) -> bool:
@@ -616,8 +631,12 @@ class WorkspaceFiles(QWidget):
         anchor = self.tree.viewport().mapToGlobal(point)
         screen = QApplication.screenAt(anchor) or QApplication.primaryScreen()
         bounds = screen.availableGeometry()
-        menu.move(min(max(bounds.left()+4, anchor.x()), max(bounds.left()+4, bounds.right()-menu.width()-4)),
-                  min(max(bounds.top()+4, anchor.y()), max(bounds.top()+4, bounds.bottom()-menu.height()-4)))
+        # 卡面落在光标处（与原生 QMenu 一致）：坐标按窗口矩形算，先把弹窗自带的
+        # POPUP_MARGIN 透明投影环从锚点坐标里减掉，再按卡面 4px 边距夹进屏幕。
+        menu.move(min(max(bounds.left()+4-POPUP_MARGIN, anchor.x()-POPUP_MARGIN),
+                      max(bounds.left()+4-POPUP_MARGIN, bounds.right()+POPUP_MARGIN-4-menu.width())),
+                  min(max(bounds.top()+4-POPUP_MARGIN, anchor.y()-POPUP_MARGIN),
+                      max(bounds.top()+4-POPUP_MARGIN, bounds.bottom()+POPUP_MARGIN-4-menu.height())))
         menu.show()
 
 
@@ -722,7 +741,7 @@ class WorkspaceSplitter(QSplitter):
     def __init__(self, host):
         super().__init__(Qt.Orientation.Horizontal)
         self.host = host
-        self.preferred_width = bounded_number(host._settings.value("workspace/width", 0), 0, 0, 16_777_215)
+        self.preferred_width = self._remembered_width(host._settings)
         self._adjusting = False
         self._pending_position = None
         # 拖动分隔条期间：宽度逐帧真变，但"记住宽度"只写内存，落盘留给松手。
@@ -740,6 +759,24 @@ class WorkspaceSplitter(QSplitter):
         self.setHandleWidth(0)
         self.setOpaqueResize(True)
         self.splitterMoved.connect(self._moved)
+
+    @staticmethod
+    def _remembered_width(settings):
+        """读用户记住的面板宽度，顺手作废旧版本"撞下限"留下的值。
+
+        旧版本里拖到 640 策略下限时，那个位置本身会被 `remember_width` 当成
+        用户的宽度落盘：面板从此永远开在 640（用户反馈就是"右侧面板怎么这么
+        小"）。那不是选择，是下限。口径升到 2 之后的第一次启动把 ≤640 的记录
+        当成"没记住"（回到对半分默认），并写下版本号，之后拖到哪儿记哪儿。
+        """
+        width = bounded_number(settings.value("workspace/width", 0), 0, 0, 16_777_215)
+        if settings.value("workspace/widthScheme", 1, type=int) >= PANEL_WIDTH_SCHEME:
+            return width
+        if 0 < width <= LEGACY_PANEL_FLOOR:
+            width = 0
+            settings.setValue("workspace/width", 0)
+        settings.setValue("workspace/widthScheme", PANEL_WIDTH_SCHEME)
+        return width
 
     def createHandle(self):
         handle = WorkspaceHandle(self.orientation(), self)
@@ -778,7 +815,7 @@ class WorkspaceSplitter(QSplitter):
             # Temporary clamps must not overwrite the user's remembered width.
             minimum, maximum = self.width_limits()
             self.widget(1).setMaximumWidth(maximum)
-            preferred = self.preferred_width or min(WORKSPACE_DEFAULT_WIDTH, round(available * .5))
+            preferred = self.preferred_width or default_panel_width(available)
             width = max(minimum, min(int(preferred), maximum))
             self.setSizes([max(1, available - width), width])
         finally:
@@ -898,23 +935,21 @@ class WorkspaceSplitter(QSplitter):
     def width_limits(self):
         """面板此刻能占的（最小, 最大）宽度——两端口径同源。
 
-        窗口够宽时最小就是策略下限 `WORKSPACE_MIN_WIDTH`；窗口窄到连会话列的
-        390 都保不住时，退回物理下限 `WORKSPACE_FLOOR_WIDTH`（宁可面板窄一条，
-        也不让会话列被挤没）。最大宽度用同一份 `room` 算并夹在最小值之上，
+        最小就是 `WORKSPACE_MIN_WIDTH`（拖动下限 = Qt 的物理下限）；最大留给
+        会话列的 `CHAT_MIN_WIDTH`，窗口窄到连它都保不住时最大值退到最小值，
         保证 `min <= max`：否则 `reflow` 的 `max(min, min(preferred, max))` 会
         反过来把面板撑到比可用宽度还宽。
         """
         available = max(1, self.width() - self.handleWidth())
         room = available - CHAT_MIN_WIDTH
-        minimum = max(WORKSPACE_FLOOR_WIDTH, min(WORKSPACE_MIN_WIDTH, room))
-        return minimum, max(minimum, room)
+        return WORKSPACE_MIN_WIDTH, max(WORKSPACE_MIN_WIDTH, room)
 
     def drag_range(self):
         """拖动时允许的会话列宽度区间（面板宽度的镜像）。
 
-        Qt 只知道两侧控件的 `minimumWidth`，那是物理下限；这里再叠上
-        `width_limits()` 的策略下限——用户往右拖到面板 640 就到底，
-        不会继续缩成一条缝。
+        Qt 只知道两侧控件的 `minimumWidth`，这里用 `width_limits()` 把右侧栏
+        的最窄宽度和会话列的最窄宽度折成会话列自己的区间——往左拖会话列到底
+        就停，不会一路把右侧栏挤成负数。
         """
         minimum, maximum = self.getRange(1)
         available = max(1, self.width() - self.handleWidth())
@@ -994,10 +1029,8 @@ class FileWorkspace(QWidget):
         self.host = host
         self.setObjectName("fileWorkspace")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        # 这里只能写**物理**下限：Qt 的最小宽度只有一个值，写策略下限会让
-        # 窄窗口里的布局装不下面板。策略下限由 `width_limits()` 在拖动与
-        # `reflow` 时按可用宽度另行夹紧。
-        self.setMinimumWidth(WORKSPACE_FLOOR_WIDTH)
+        # 唯一的下限：拖动、Qt 的物理最小宽度、`width_limits()` 都是同一个 360。
+        self.setMinimumWidth(WORKSPACE_MIN_WIDTH)
         self.setMaximumWidth(16_777_215)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         # 主题切换的延迟边界：面板藏在屏幕外时（聊天模式的常态），refresh_widgets
@@ -1892,7 +1925,7 @@ class FileWorkspace(QWidget):
         host = self.host
         for _ in range(2):
             for widget in (host, host.right_column, host.workspace_splitter.parentWidget(),
-                           host.workspace_column, host.main_panel, host.main_stack, host.chat_panel):
+                           host.main_panel_shell, host.main_card, host.workspace_column, host.main_panel, host.main_stack, host.chat_panel):
                 layout = widget.layout()
                 if layout is not None:
                     layout.activate()
@@ -2882,7 +2915,7 @@ class FileWorkspace(QWidget):
         anchor = QRect(self.change_menu.mapToGlobal(self.change_menu.rect().topLeft()),
                        self.change_menu.size())
         screen = QApplication.screenAt(anchor.center()) or QApplication.primaryScreen()
-        menu.move(anchored_position(menu.size(), anchor, 'below', align='end', gap=4,
+        menu.move(anchored_position(menu.size(), anchor, 'below', align='end', gap=4-POPUP_MARGIN,
                                     bounds=screen.availableGeometry()))
         menu.show()
 
@@ -3108,7 +3141,7 @@ class FileWorkspace(QWidget):
         anchor = QRect(self.more_button.mapToGlobal(self.more_button.rect().topLeft()),
                        self.more_button.size())
         screen = QApplication.screenAt(anchor.center()) or QApplication.primaryScreen()
-        menu.move(anchored_position(menu.size(), anchor, 'below', align='end', gap=4,
+        menu.move(anchored_position(menu.size(), anchor, 'below', align='end', gap=4-POPUP_MARGIN,
                                     bounds=screen.availableGeometry()))
         menu.show()
 

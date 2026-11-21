@@ -87,16 +87,16 @@ def test_popup_reading_font_survives_polish_and_theme_refresh(qapp, popup_owner,
 
 
 def test_add_menu_dark_card_covers_the_workspace_chip_row(qapp, popup_owner):
-    """「添加」弹窗盖住「默认工作区」芯片行，但不许压到输入卡。
+    """「添加」弹窗盖住「默认工作区」芯片行。
 
-    两个方向一起守：
+    纵向锚的是**卡面**（2026-11-21 分层投影把环加宽到 16px 后重新锚定）：
 
-    * 窗口底边 = composer.top。再往下压（上一版是 composer.top+POPUP_MARGIN）
-      会把卡片那圈投影——贴卡处累计约 37/255 黑——整段铺在输入卡顶部 8px 上，
-      用户看到的就是"弹窗挡住了输入框"。所以这里要的是 **<=**。
-    * 暗卡下沿（窗口底边再缩一圈 POPUP_MARGIN）仍要落在芯片行内。芯片钉在
-      输入卡上方 4px、高 30（`WorkspacePicker.HEIGHT`），文字居中在 -26..-10；
-      下沿到 composer.top-8 就该把整行字吃掉，只留胶囊的圆弧底边。
+    * 卡面下沿钉在 composer.top-8。芯片钉在输入卡上方 4px、高 30
+      （`WorkspacePicker.HEIGHT`），文字居中在 -26..-10；下沿到 composer.top-8
+      就该把整行字吃掉，只留胶囊的圆弧底边。
+    * 窗口底边因此压进输入卡顶边 `POPUP_MARGIN - 8`。压进来的只有环里**最外
+      那段影子尖**（离卡 8px 处累计约 12/255，向下 8px 渐隐到 0）——分层投影
+      落在下层内容上的正常形态；不能再回到当年 37/255 的整段灰带。
     """
     from codepulse.desktop.desktop_glass import SilverDesktopApp
 
@@ -114,9 +114,9 @@ def test_add_menu_dark_card_covers_the_workspace_chip_row(qapp, popup_owner):
     window_bottom = origin.y() + popup.height()
     card_bottom = window_bottom - POPUP_MARGIN
     composer_top = composer.mapToGlobal(QPoint(0, 0)).y()
-    assert window_bottom <= composer_top, (
-        f"弹窗窗口压进了输入卡：底边 {window_bottom} > composer.top {composer_top}")
-    assert 0 < composer_top - card_bottom <= 8, (card_bottom, composer_top)
+    assert card_bottom == composer_top - 8, (card_bottom, composer_top)
+    assert window_bottom <= composer_top + POPUP_MARGIN - 8, (
+        f"弹窗窗口压进输入卡太多：底边 {window_bottom} > composer.top+{POPUP_MARGIN - 8}")
     popup.close()
 
 
@@ -352,16 +352,21 @@ def test_menu_clicks_and_choice_navigation_preserve_callbacks(qapp, popup_owner)
 
 
 def test_hover_card_sits_to_the_right_of_its_row_top_aligned(qapp, popup_owner):
-    """位置只跟锚点有关：右边缘贴出去 `CARD_GAP`，上边跟锚点行齐平。"""
+    """位置只跟锚点有关：卡面右缘贴出去 `CARD_GAP`，上边跟锚点行齐平。
+
+    卡面缝与 tooltip 的 TIP_GAP 同源（见 `HoverCard._place`）：gap 参数已减掉
+    窗口自带的 POPUP_MARGIN 透明投影环，断言按卡面（x + POPUP_MARGIN）算。
+    """
     popup_owner.resize(900, 500)
     card = HoverCard(popup_owner)
     row = QRect(30, 120, 180, 28)
     card.show_for("你好", "刚刚", "CodePulse", row)
     qapp.processEvents()
-    assert card.x() == row.right() + 1 + CARD_GAP
+    assert card.x() + POPUP_MARGIN == row.right() + 1 + CARD_GAP
     assert card.y() == row.top()
-    # 整张卡都在锚点右侧，绝不压住这一行本身、也不遮住下一行
-    assert card.geometry().left() > row.right()
+    # 整张卡（卡面）都在锚点右侧，绝不压住这一行本身、也不遮住下一行；
+    # 窗口左缘含透明投影环，会比卡面凸出一圈。
+    assert card.x() + POPUP_MARGIN > row.right()
     assert card.geometry().bottom() < popup_owner.height()
     card.close()
 
@@ -395,7 +400,8 @@ def test_hover_card_wraps_a_long_project_path_instead_of_stretching(qapp, popup_
     qapp.processEvents()
     ceiling = POPUP_MARGIN * 2 + CARD_PAD_X * 2 + CARD_MAX_TITLE_W
     assert card.width() == ceiling            # 标题被截到上限，宽度不再跟着内容涨
-    assert card.width() <= 320                # 时间和工作区共用底行，不再横向撑宽
+    # 时间和工作区共用底行，不再横向撑宽（卡面宽 = 内容上限，窗口只多两圈投影环）。
+    assert card.width() - 2 * POPUP_MARGIN <= CARD_MAX_TITLE_W + 2 * CARD_PAD_X
     assert card.height() > narrow_height      # 多出来的字换行，而不是撑宽
     assert card.title.height() <= card.title.fontMetrics().lineSpacing() * 2 + 2
     assert card.title.text().endswith("…")
