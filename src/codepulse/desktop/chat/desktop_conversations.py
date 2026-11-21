@@ -1991,6 +1991,12 @@ class DesktopConversationView:
                 elapsed = max(0, turn_ended-turn_started) if turn_started is not None and turn_ended is not None else 0
                 assistant_row.activity.finish(error=turn_error or ('请求失败' if failed else ''),
                                               stopped=stopped, elapsed_seconds=elapsed, needs_input=needs_input)
+                # 验收记录和实时路径落在同一个位置：过程区末尾的旁注，不是正文的一段。
+                # 它要等这一轮的工具都还原完才加，否则会排在失败行前面。
+                notice = getattr(assistant_row, '_history_notice', '')
+                if notice:
+                    assistant_row.activity.add_notice(notice)
+                    assistant_row._history_notice = ''
 
         history = conversation.history
         for index in range(start_index, len(history) if end_index is None else end_index):
@@ -2047,9 +2053,8 @@ class DesktopConversationView:
                         assistant_visible_chars = cut
                 if message.completion_report:
                     from codepulse.verification import completion_notice
-                    notice = completion_notice(message.completion_report)
-                    if notice:
-                        assistant_row.append('\n' + notice + '\n', 'meta')
+                    # 攒到回合末尾再加：这里还没还原这一轮的工具行，直接插会顶到失败行前面。
+                    assistant_row._history_notice = completion_notice(message.completion_report)
             for call in message.tool_uses:
                 arguments = call.input if isinstance(call.input, dict) else {}
                 transcript.tool_event(ToolEvent(call.tool_use_id, call.name, arguments, ToolPhase.REQUESTED))

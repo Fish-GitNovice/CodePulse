@@ -524,17 +524,21 @@ def test_failure_visibility_and_uncertain_status_survive_cold_session_reload(win
     for _ in range(2):
         open_chat(window, 'failure-visibility')
         row = window.transcript.messages[-1]
-        assert row.activity._history_tool_names() == ['run', 'read', 'browser', 'browser', 'run', 'run']
+        # 摘要只报有效操作：这一轮全是失败，所以一个都不报；
+        # 但入口必须还在（逐条保留的失败仍占着行，折起来的那条也算细节）。
+        assert row.activity._history_tool_names() == []
+        assert row.activity.has_details()
         row.activity.ensure_history_details()
         for i, (_, _, code, _, state, title) in enumerate(cases):
             record = row.activity.records[str(i)]
             assert record.failed and record.state == state
             assert record.quiet_failure == (state == 'notice')
-            assert not record.isHidden()
+            # 只读尝试（read + file_not_found）折进计数，其余失败照旧逐条留。
+            assert record.isHidden() == (i == 1)
             assert record.toggle.verb.startswith(title)
             assert record.output == json.loads(blocks[i].content)['content']
         assert row.activity.records['3'].execution_status == 'uncertain'
-        assert row.activity._history_tool_names() == ['run', 'read', 'browser', 'browser', 'run', 'run']
+        assert row.activity._history_tool_names() == []
         open_chat(window, 'beta')
 
 
@@ -561,12 +565,14 @@ def test_recovered_failures_stay_hidden_after_restart_without_hiding_later_unres
         rows = [row for row in window.transcript.messages if row.role == 'assistant']
         assert len(rows) == 2
         assert rows[0].activity._history_tool_names() == ['read']
-        assert rows[1].activity._history_tool_names() == ['read']
+        assert rows[1].activity._history_tool_names() == []
         for row in rows:
             row.activity.ensure_history_details()
         assert rows[0].activity.records['first-failure'].isHidden()
         assert not rows[0].activity.records['retry'].isHidden()
-        assert not rows[1].activity.records['later-failure'].isHidden()
+        # 后一轮没被前一轮的"恢复"牵连：它是没恢复的失败，只被折进计数，不算已恢复。
+        later = rows[1].activity.records['later-failure']
+        assert later.isHidden() and later._aggregated and not later._recovered_failure
         open_chat(window, 'beta')
 
 
@@ -675,7 +681,8 @@ def test_cold_open_leaves_process_unmounted_through_theme_changes_and_cache_swit
     assert activity.elapsed == (conversation.history[-1].created_at - conversation.history[0].created_at)
     assert activity.has_reasoning() and activity.has_details()
     assert '读取文件' in activity.activities_toggle.text()
-    assert '搜索' in activity.activities_toggle.text()
+    # 失败的搜索不再被摘要当成"搜索了文件内容"，只留一句计数（那一行仍在过程区）。
+    assert '另有 1 项未完成' in activity.activities_toggle.text()
     assert not activity._records and not activity._thought_rows and not activity._runs
     for mode in (theme.DARK, theme.LIGHT):
         window.apply_theme(mode)
@@ -818,7 +825,7 @@ def test_first_history_expansion_keeps_details_during_reentrant_layout_queries(w
         assert activity.has_details()
         activity._refresh_summary()
         assert not activity.isHidden()
-        assert activity._history_tool_names() == ['read', 'search']
+        assert activity._history_tool_names() == ['read']
         assert activity.records == {}  # A query must not recursively replay.
         original()
 
@@ -1060,7 +1067,8 @@ def test_browser_cleanup_visibility_survives_lazy_history_and_theme(window, fail
     activity = row.activity
     assert activity._deferred_stream is row.stream
     assert activity.has_details() == failed
-    assert (name in activity._history_tool_names()) == failed
+    # 摘要不把失败报成"关闭了浏览器 / 交付了产物"：那是没做到的事。
+    assert activity._history_tool_names() == []
     activity.ensure_history_details()
     record = activity.records['cleanup']
     assert record.isHidden() == (not failed)
@@ -1072,3 +1080,40 @@ def test_browser_cleanup_visibility_survives_lazy_history_and_theme(window, fail
     open_chat(window, 'beta')
     open_chat(window, 'cleanup-history')
     assert activity.records['cleanup'].isHidden() == (not failed)
+
+
+def test_the_acceptance_record_lands_in_the_process_area_after_reload(window):
+    """验收记录在实时与回放里必须同一个位置：过程区末尾的旁注，不是正文的一段。
+
+    实时路径走 `Event(notice=..)` → `add_notice`；回放若把它拼进正文，
+    用户重开会话会看到同一句话从过程区跳进答复里，还会排在失败行之前。
+    """
+    from codepulse.llm import ToolResultBlock, ToolUseBlock
+    from codepulse.tool import Result
+    conversation = Conversation()
+    conversation.add_user('改一下配置')
+    conversation.add_assistant('', tool_uses=[ToolUseBlock('w1', 'write', {'path': 'src/app.py'})])
+    conversation.add_tool_results([ToolResultBlock(
+        'w1', Result('磁盘写入失败', True, 'read_error').to_content(), True, execution_status='failed')])
+    conversation.add_assistant('改好了。', completion_report={
+        'status': 'partial',
+        'delivery': {'artifacts': [], 'verified_operations': []},
+        'failed_operations': [{'tool': 'write', 'target': 'src/app.py', 'failed': True,
+                               'code': 'read_error'}],
+    })
+    save_session(str(window.project), 'acceptance-record', conversation)
+    window.conversation_view.session_cache.max_pages = 0
+    open_chat(window, 'acceptance-record')
+    row = window.transcript.messages[-1]
+    activity = row.activity
+    assert any(text.startswith('验收记录') for text in activity.notices.values())
+    assert activity._notices_label is not None
+    # 旁注在过程区里，正文里不能再出现一份。
+    assert activity._notices_label.parentWidget() is activity.process_content
+    assert '验收记录' not in row.body.toPlainText()
+    # 失败行照旧逐条留着；旁注排在它后面，而不是顶到过程区第一行。
+    row = activity.records['w1']
+    assert not row.isHidden()
+    layout = activity._process_layout
+    assert layout.indexOf(row) < layout.indexOf(activity._notices_label)
+    assert layout.itemAt(layout.count() - 1).widget() is activity._notices_label
