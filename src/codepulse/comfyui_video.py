@@ -16,11 +16,12 @@ from . import config_trust
 from .config import (ConfigChangedError, ConfigError, _atomic_write_text, _config_project_root,
                      _guard_secret_write, apply_config_trust)
 from .image_generation import ImageGenerationError, borrow_connection, read_mapping
+from .runtime_policy import TURN_HARD_DEADLINE
 
 OUTPUT_CLASSES = {"SaveVideo", "SaveWEBM", "VHS_VideoCombine"}
 VIDEO_SUFFIXES = {".mp4", ".webm", ".mkv"}
 MAX_VIDEO_BYTES = 256 * 1024 * 1024
-MAX_TIMEOUT = 3600
+MAX_TIMEOUT = TURN_HARD_DEADLINE
 
 
 def requested_duration(prompt, seconds=None):

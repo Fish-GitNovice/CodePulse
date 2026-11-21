@@ -20,7 +20,7 @@ from test_comfyui_image import mock_server, workflow  # noqa: F401
 
 @pytest.fixture
 def video_settings():
-    return {"base_url": "http://192.168.1.50:8188", "timeout": 3600,
+    return {"base_url": "http://192.168.1.50:8188", "timeout": 2400,
             "workflow": {
                 "6": {"class_type": "CLIPTextEncode", "inputs": {"text": "positive"}},
                 "7": {"class_type": "CLIPTextEncode", "inputs": {"text": "negative"}},
@@ -86,7 +86,7 @@ def test_discovery_supports_native_and_vhs_outputs(video_settings, kind, output)
         "status": {"completed": True, "status_str": "success"}, "outputs": {"18": {"images": [{"filename": "image.png"}]}}}}, media="video")
     assert settings["workflow"]["9"]["class_type"] == output
     assert settings["bindings"]["prompt"] == "6.text"
-    assert settings["timeout"] == 3600
+    assert settings["timeout"] == 2400
 
 
 def test_video_discovery_without_records_is_actionable():
@@ -319,7 +319,7 @@ def test_primitive_seed_mapping_preserves_connected_inputs(video_settings):
     graph["5"]["inputs"]["unrelated"] = ["120", 0]
     assert [binding for binding, _ in comfy.binding_choices(graph, "seed")] == ["119.value"]
     video_settings["bindings"]["seed"] = "119.value"
-    prepared = comfy.prepare_workflow(video_settings, "moving sky", "auto", output_classes=video.OUTPUT_CLASSES, max_timeout=3600)
+    prepared = comfy.prepare_workflow(video_settings, "moving sky", "auto", output_classes=video.OUTPUT_CLASSES, max_timeout=video.MAX_TIMEOUT)
     assert prepared["119"]["inputs"]["value"] != 123456789
     assert prepared["15"]["inputs"]["noise_seed"] == ["119", 0]
     assert prepared["120"] == graph["120"]

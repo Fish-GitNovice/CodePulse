@@ -151,6 +151,8 @@ def forget_local_directory(cwd: str | Path, directory: str | Path) -> Path:
     resolved = resolved.resolve(strict=False)
     data = _load(target)
     directories = data.get("additionalDirectories")
+    if directories is None:
+        return target
     if isinstance(directories, str):
         directories = data["additionalDirectories"] = [directories]
     if not isinstance(directories, list):

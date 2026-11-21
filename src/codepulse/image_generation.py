@@ -68,9 +68,24 @@ class ImageGenerationConfig:
             raise ConfigError("请填写生图 API 密钥或 ${环境变量名}。")
 
 
+MIN_IMAGE_SIDE = 64
+MAX_IMAGE_SIDE = 4096
+MAX_IMAGE_PIXELS = 40_000_000
+
+
 def validate_size(size):
-    if size != "auto" and not re.fullmatch(r"[1-9]\d{1,3}x[1-9]\d{1,3}", size):
+    if size == "auto":
+        return
+    if not isinstance(size, str) or not re.fullmatch(r"[1-9]\d{1,3}x[1-9]\d{1,3}", size):
         raise ConfigError("图片尺寸请填写 宽x高（如 1536x1024），或 auto；需符合服务支持的尺寸。")
+    width, height = map(int, size.split("x"))
+    if (not MIN_IMAGE_SIDE <= width <= MAX_IMAGE_SIDE
+            or not MIN_IMAGE_SIDE <= height <= MAX_IMAGE_SIDE
+            or width * height > MAX_IMAGE_PIXELS):
+        raise ConfigError(
+            f"图片尺寸需在 {MIN_IMAGE_SIDE}x{MIN_IMAGE_SIDE} 至 {MAX_IMAGE_SIDE}x{MAX_IMAGE_SIDE}"
+            f"（且总像素不超过 {MAX_IMAGE_PIXELS}）之间，或填写 auto。"
+        )
 
 
 def read_mapping(path):
@@ -301,7 +316,7 @@ def encode_image(data, suffix):
         raise ImageGenerationError("生成图片超过 20 MiB 上限。")
     try:
         with Image.open(BytesIO(data)) as image:
-            if image.width * image.height > 40_000_000:
+            if image.width * image.height > MAX_IMAGE_PIXELS:
                 raise ImageGenerationError("生成图片的像素数过大。")
             image.load()
             result = BytesIO()

@@ -206,10 +206,10 @@ class AgentTool:
         if isinstance(definition, Result):
             return definition
         is_fork = definition.is_fork()
-        isolated = definition.isolation == "worktree"
+        isolated = definition.isolation == "worktree" or args.isolation == "worktree"
         if isolated and self.worktree_mgr is None:
             return Result(
-                "该角色要求 Worktree 隔离（isolation: worktree），但当前目录不是 git 仓库根目录，"
+                "请求了 Worktree 隔离（isolation: worktree），但当前目录不是 git 仓库根目录，"
                 "Worktree 功能不可用",
                 True,
                 "worktree_unavailable",

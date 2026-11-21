@@ -945,11 +945,35 @@ def export_session(cwd: str | Path, session_id: str, destination: str | Path, *,
     # Never replace the underlying archive through the export dialog.
     if path.resolve().is_relative_to(sessions_dir(str(cwd)).resolve()):
         raise ValueError("请选择会话存储目录之外的导出位置")
+    def _redact_json(value):
+        if isinstance(value, str):
+            return redact(value)
+        if isinstance(value, list):
+            total = 0
+            items = []
+            for item in value:
+                cleaned, count = _redact_json(item)
+                items.append(cleaned)
+                total += count
+            return items, total
+        if isinstance(value, dict):
+            total = 0
+            out = {}
+            for key, item in value.items():
+                cleaned, count = _redact_json(item)
+                out[key] = cleaned
+                total += count
+            return out, total
+        return value, 0
+
     hits = 0
     if format == "json":
         payload = {"id": session_id, "title": meta.title, "model": meta.model,
                    "provider": meta.provider,
                    "messages": [_message_to_dict(message) for message in conversation.messages()]}
+        payload, hits = _redact_json(payload)
+        if hits:
+            payload["export_note"] = f"导出时已脱敏 {hits} 处疑似凭据；会话原始记录未改动。"
         content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     else:
         lines = [f"# {meta.title}", ""]
@@ -963,16 +987,10 @@ def export_session(cwd: str | Path, session_id: str, destination: str | Path, *,
                 lines.extend((f"### 工具结果：{result.tool_use_id}", "", "```text",
                               result.content, "```", ""))
         content = "\n".join(lines)
-    content, hits = redact(content)
-    if hits:
-        note = f"导出时已脱敏 {hits} 处疑似凭据；会话原始记录未改动。"
-        if format == "markdown":
+        content, hits = redact(content)
+        if hits:
+            note = f"导出时已脱敏 {hits} 处疑似凭据；会话原始记录未改动。"
             content = content.rstrip("\n") + f"\n\n> {note}\n"
-        else:
-            # JSON 不接受注释：写回一个字段，保证仍是可解析的文档。
-            document = json.loads(content)
-            document["export_note"] = note
-            content = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
     path.write_text(content, encoding="utf-8")
     if hits:
         import sys

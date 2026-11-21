@@ -12,9 +12,13 @@ import json
 import math
 
 from .config import ConfigError
+from .runtime_policy import TURN_HARD_DEADLINE
 
 PROFILE = "comfy_best"
-DEFAULT_SERVER = "http://172.20.24.94:8188"
+DEFAULT_SERVER = "http://127.0.0.1:8188"
+MAX_STEPS = 200
+MAX_COMFY_TIMEOUT = TURN_HARD_DEADLINE
+VIDEO_DEFAULT_TIMEOUT = min(2400, MAX_COMFY_TIMEOUT)
 IMAGE_PRESETS = {
     "draft": ("草稿 · 768 × 768 · 10 步", 768, 768, 10),
     "fast": ("快速 · 1024 × 1024 · 15 步", 1024, 1024, 15),
@@ -74,7 +78,7 @@ def generation_parameters(settings, media, **overrides):
         multiple = 32 if media == "video" else 16
         if size != "auto" and any(int(value) % multiple for value in size.split("x")):
             raise ConfigError(f"{('MiniMax 视频' if media == 'video' else 'MOSS 图片')}宽高需要为 {multiple} 的倍数。")
-    for key, title, maximum in (("steps", "采样步数", 10000), ("duration_seconds", "视频时长", 60)):
+    for key, title, maximum in (("steps", "采样步数", MAX_STEPS), ("duration_seconds", "视频时长", 60)):
         if key in values and (type(values[key]) is not int or not 1 <= values[key] <= maximum):
             raise ConfigError(f"{title}需要为 1–{maximum} 的整数。")
     if "audio" in values and values["audio"] not in ("auto", "on", "off"):
@@ -89,7 +93,7 @@ def profile_settings(media, *, address=DEFAULT_SERVER, preset="best"):
         "prompt": "4.text", "width": "6.width", "height": "6.height", "seed": "16.seed"}
     settings = {"profile": PROFILE, "preset": preset, "base_url": address.rstrip("/"),
                 "workflow": workflow, "bindings": bindings,
-                "output_node": "92" if media == "video" else "18", "timeout": 3600 if media == "video" else 600}
+                "output_node": "92" if media == "video" else "18", "timeout": VIDEO_DEFAULT_TIMEOUT if media == "video" else 600}
     return apply_preset(settings, media)
 
 
@@ -147,7 +151,7 @@ async def prepare_memory(client, settings, *, media):
         return
     from .comfyui_image import _json
     from .image_generation import ImageGenerationError
-    required = (52 if media == "视频" else 26) * 2**30
+    required = (52 if media in ("视频", "video") else 26) * 2**30
     stats = await _json(client, "GET", "system_stats")
     system = stats.get("system")
     available = system.get("ram_free") if isinstance(system, dict) else None

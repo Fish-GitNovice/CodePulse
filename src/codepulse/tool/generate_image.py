@@ -5,6 +5,7 @@ import asyncio
 import json
 from pathlib import Path
 
+from ..comfyui_presets import MAX_STEPS
 from ..config import ConfigError
 from .base import BaseTool, Result, schema
 from ..mutations import BackupError, Operation, backup, run_mutation
@@ -34,7 +35,7 @@ class GenerateImage(BaseTool):
         "type": "string", "enum": ["draft", "fast", "best", "ultra", "wide", "portrait"],
         "description": "可选的 MOSS 图片预设；仅在设置中启用 MOSS 预设后使用，省略时沿用设置。"}
     parameters["properties"]["steps"] = {
-        "type": "integer", "minimum": 1, "maximum": 10000,
+        "type": "integer", "minimum": 1, "maximum": MAX_STEPS,
         "description": "可选的 MOSS 采样步数，覆盖设置和默认档位；步数越多通常越慢，按用户要求传。"}
 
     def __init__(self, cwd, sandbox=None, *, config_path=None):

@@ -382,8 +382,9 @@ class PermissionEngine:
                     return PermissionDecision('deny', 'index 必须是 1–10000 的整数', 'invalid_arguments')
                 continue
             if tool in {"generate_image", "generate_video"} and key == "steps":
-                if type(item) is not int or not 1 <= item <= 10000:
-                    return PermissionDecision("deny", "steps 必须是 1–10000 的整数步数", "invalid_arguments")
+                from ..comfyui_presets import MAX_STEPS
+                if type(item) is not int or not 1 <= item <= MAX_STEPS:
+                    return PermissionDecision("deny", f"steps 必须是 1–{MAX_STEPS} 的整数步数", "invalid_arguments")
                 continue
             if tool == "generate_video" and key == "duration_seconds":
                 if isinstance(item, bool) or not isinstance(item, int) or not 1 <= item <= 60:
@@ -481,7 +482,7 @@ class PermissionEngine:
 
         # 任务范围契约排在模式放行与项目命令放行之前：完全访问只放宽「确认次数」，
         # 不放宽「本轮任务范围」。只读命令不受约束——文档任务里读项目是正常的。
-        if tool in WRITE_TOOLS or (tool == "run" and not args.get('env')):
+        if tool in WRITE_TOOLS or tool == "run":
             scoped = self._scope_decision(tool, args)
             if scoped is not None:
                 return scoped

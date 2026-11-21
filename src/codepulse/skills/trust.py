@@ -70,6 +70,22 @@ def is_trusted(trust: dict[str, dict[str, str]], project_root: str, name: str, f
     return trust.get(project_root, {}).get(name) == fingerprint
 
 
+def verify_project_body(skill: Skill, body: str, *, trust_path: str | Path | None, work_dir: str | Path | None) -> None:
+    """复核磁盘现行正文与已批准指纹；未信任或已被改动时抛 ValueError。"""
+    from .types import SkillSource
+
+    if skill.source is not SkillSource.PROJECT or trust_path is None or work_dir is None:
+        return
+    trust = load_trust(Path(trust_path))
+    fingerprint = skill_fingerprint(skill, body=body)
+    root = str(Path(work_dir).resolve())
+    if not is_trusted(trust, root, skill.meta.name, fingerprint):
+        raise ValueError(
+            f"Skill {skill.meta.name} 的正文在确认后被改动过（指纹不一致），"
+            "已拒绝执行；确认新内容请运行 /skill allow " + skill.meta.name
+        )
+
+
 def remember_trust(path: Path | None, project_root: str, name: str, fingerprint: str) -> None:
     """记录一条信任；原子性要求不高，直接覆写即可（最坏情况重问一次）。"""
     trust_path = path or DEFAULT_TRUST_PATH

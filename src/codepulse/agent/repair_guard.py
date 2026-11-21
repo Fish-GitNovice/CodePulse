@@ -81,10 +81,13 @@ class RepairGuard:
         self._root = root
         directory = re.search(r'(?<![\w./\\-])([\w./\\-]+[/\\])\s*下(?:的)?', goal)
         prefix = Path(directory[1]) if directory else Path()
+        def resolve_target(token: str) -> Path:
+            relative = Path(_path_token(token))
+            return (root / (prefix / relative if relative.parent == Path('.') else relative)).resolve()
+
         paths = []
         for match in _PATH.finditer(goal):
-            relative = Path(_path_token(match.group()))
-            path = (root / (prefix / relative if relative.parent == Path('.') else relative)).resolve()
+            path = resolve_target(match.group())
             if path.is_relative_to(root):
                 paths.append(path)
         if not paths:
@@ -114,7 +117,7 @@ class RepairGuard:
                 local = []
                 for part in re.split(r'[，,。;；\n]|\band\b', goal, flags=re.I):
                     references = list(_PATH.finditer(part))
-                    if len(references) == 1 and (root / _path_token(references[0].group())).resolve() == path:
+                    if len(references) == 1 and resolve_target(references[0].group()) == path:
                         local.append(_PATH.sub('', part))
                 context = ' '.join(local)
                 names = {name for name in names if re.search(r'(?<![A-Za-z0-9_.])' + re.escape(name) + r'(?![A-Za-z0-9_.])', context)}

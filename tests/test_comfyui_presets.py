@@ -267,11 +267,11 @@ def test_tools_prioritize_request_then_saved_defaults_then_preset(tmp_path, monk
 
 
 @pytest.mark.parametrize("tool", ["generate_image", "generate_video"])
-@pytest.mark.parametrize("steps", [1, 17, 10000, 0, -1, 10001, True, 2.5, "20"])
+@pytest.mark.parametrize("steps", [1, 17, 200, 0, -1, 201, True, 2.5, "20"])
 def test_custom_steps_permission_validation(tmp_path, tool, steps):
     engine = PermissionEngine(tmp_path, mode="acceptEdits", user_dir=tmp_path / "user")
     decision = engine.check(tool, {"prompt": "sky", "path": "result.mp4" if tool.endswith("video") else "result.png", "steps": steps})
-    assert decision.allowed == (type(steps) is int and 1 <= steps <= 10000)
+    assert decision.allowed == (type(steps) is int and 1 <= steps <= 200)
 
 
 @pytest.mark.parametrize("media,parameters", [

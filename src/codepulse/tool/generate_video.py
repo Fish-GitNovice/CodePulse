@@ -1,6 +1,7 @@
 """Generate and publish one video through a configured remote ComfyUI workflow."""
 import json
 
+from ..comfyui_presets import MAX_COMFY_TIMEOUT, MAX_STEPS
 from ..config import ConfigError
 from ..mutations import BackupError, backup, run_mutation
 from .base import BaseTool, Result, schema
@@ -9,7 +10,7 @@ from .base import BaseTool, Result, schema
 class GenerateVideo(BaseTool):
     name = "generate_video"
     requires_permission = True
-    timeout = 3620
+    timeout = MAX_COMFY_TIMEOUT + 20
     description = (
         "按描述使用设置中的远程 ComfyUI 视频工作流生成并保存一段真实视频。"
         "与生图共用 ComfyUI 服务，聊天模型无需自身支持视频生成。"
@@ -36,7 +37,7 @@ class GenerateVideo(BaseTool):
         "type": "string", "enum": ["auto", "on", "off"],
         "description": "MiniMax 预设的音频：auto 跟随预设，on 生成声音，off 不生成声音。"}
     parameters["properties"]["steps"] = {
-        "type": "integer", "minimum": 1, "maximum": 10000,
+        "type": "integer", "minimum": 1, "maximum": MAX_STEPS,
         "description": "可选的 MiniMax 采样步数，覆盖设置和默认档位，按用户要求传；步数越多通常越慢。"}
 
     def __init__(self, cwd, sandbox=None, *, config_path=None):

@@ -127,9 +127,13 @@ async def _copy_included_ignored(repo_root: Path, wt_path: Path, _dirs: tuple[st
     patterns = read_include_patterns(repo_root)
     if not patterns:
         return
-    for relative in await list_ignored_files(repo_root):
+    matched = 0
+    for relative in await list_ignored_files(repo_root, limit=None):
         if relative.endswith("/") or not _matches(relative, patterns):
             continue
+        matched += 1
+        if matched > MAX_INCLUDE_FILES:
+            break
         source = repo_root / relative
         if not source.is_file():
             continue
@@ -166,14 +170,15 @@ def read_include_patterns(repo_root: str | Path) -> list[str]:
     return patterns
 
 
-async def list_ignored_files(repo_root: str | Path) -> list[str]:
+async def list_ignored_files(repo_root: str | Path, *, limit: int | None = MAX_INCLUDE_FILES) -> list[str]:
     """列出被 .gitignore 忽略的路径（目录以 / 结尾）。"""
     try:
         out = await run_git(repo_root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
     except RuntimeError as exc:
         warn(f"ls-files: {exc}")
         return []
-    return [name for name in out.split("\0") if name][:MAX_INCLUDE_FILES]
+    names = [name for name in out.split("\0") if name]
+    return names[:limit] if limit is not None else names
 
 
 def _matches(relative: str, patterns: list[str]) -> bool:

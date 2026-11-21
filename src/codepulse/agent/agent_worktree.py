@@ -64,7 +64,7 @@ async def run_in_worktree(
     if report.kept:
         final_text = f"{final_text}\n[Worktree 保留在 {report.path}，分支 {report.branch}]".strip()
     if failure is not None:
-        if report.kept:
+        if report.kept and not isinstance(failure, asyncio.CancelledError):
             raise RuntimeError(f"{failure}（Worktree 已保留：{report.path}，分支 {report.branch}）") from failure
         raise failure
     return final_text

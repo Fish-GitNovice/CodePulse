@@ -291,7 +291,12 @@ def test_menu_keyboard_selection_and_theme_readability(window, mode):
     QTest.qWait(30)
     popup = selector.popup
     assert popup is not None
-    sample = popup.grab().toImage().pixelColor(popup.width()//2, 14)
+    # 窗口顶部那一圈是透明投影环（宽度随 `POPUP_MARGIN` 变），写死坐标会量到影子
+    # 或边框上。这里按像素自己找卡面上沿：中轴线上第一个不透明的行就是卡片内沿。
+    image = popup.grab().toImage()
+    column = popup.width() // 2
+    card_top = next(y for y in range(image.height()) if image.pixelColor(column, y).alpha() == 255)
+    sample = image.pixelColor(column, card_top + 3)
     assert abs(sample.lightness() - QColor(theme.token("sheet")).lightness()) < 12
     focused = QApplication.focusWidget()
     QTest.keyClick(focused or popup, Qt.Key.Key_Space)

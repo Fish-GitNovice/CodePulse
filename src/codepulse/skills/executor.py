@@ -80,9 +80,18 @@ class Executor:
         if not self._ready():
             ui.error("模型尚未就绪，请稍后重试。")
             return
-        # 热加载：每次执行重读磁盘上的 SKILL.md，改完立即生效（失败回退缓存）。
+        # 热加载：每次执行重读磁盘上的 SKILL.md，并在项目级 Skill 上复核信任指纹。
         try:
-            skill.prompt_body = fresh_body(skill)
+            body = fresh_body(skill)
+            from . import trust as skill_trust
+
+            skill_trust.verify_project_body(
+                skill,
+                body,
+                trust_path=getattr(self.catalog, "trust_path", None),
+                work_dir=getattr(self.catalog, "work_dir", None),
+            )
+            skill.prompt_body = body
             rendered = render_body(skill, args)
         except ValueError as exc:
             ui.error(str(exc))
@@ -102,7 +111,7 @@ class Executor:
             if context_mode in {"recent", "full"}:
                 if context_mode == "full":
                     provider = self._provider_for(skill)
-                    summary = await ContextManager(provider, new_session_runtime(ui.cwd()))._summary_once(
+                    summary = await ContextManager(provider, new_session_runtime(ui.cwd())).request_summary(
                         ui.recent_messages(10_000)
                     )
                     conversation.add_user(f"<context-summary>\n{summary}\n</context-summary>")

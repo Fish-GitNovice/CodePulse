@@ -361,7 +361,8 @@ def _media_classes(media):
     if media == "video":
         from .comfyui_video import OUTPUT_CLASSES as video_classes
         from .comfyui_video import validate_settings as video_validate
-        return video_classes, video_validate, "视频", 3600
+        from .comfyui_presets import VIDEO_DEFAULT_TIMEOUT
+        return video_classes, video_validate, "视频", VIDEO_DEFAULT_TIMEOUT
     return OUTPUT_CLASSES, validate_settings, "图片", 600
 
 

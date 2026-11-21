@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 from .const import CHARS_PER_TOKEN, FILE_SNAPSHOT_TOKEN_LIMIT, RECENT_FILE_LIMIT
 from .state import RecoveryState
+from ..secret_guard import redact
 
 
 def build_recovery_attachment(state: RecoveryState, tool_defs: list[dict[str, object]]) -> str:
@@ -15,7 +16,7 @@ def build_recovery_attachment(state: RecoveryState, tool_defs: list[dict[str, ob
         rendered = ["## 最近读取的文件"]
         char_limit = int(FILE_SNAPSHOT_TOKEN_LIMIT * CHARS_PER_TOKEN)
         for item in files:
-            content = item.content
+            content, _ = redact(item.content)
             if len(content) > char_limit:
                 content = content[:char_limit].rstrip() + "\n(content truncated)"
             stamp = datetime.fromtimestamp(item.read_at, timezone.utc).astimezone().isoformat(timespec="seconds")

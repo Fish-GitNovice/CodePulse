@@ -126,6 +126,8 @@ class _WindowsDpapi:
         self._blob = DataBlob
         self._crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
         self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        self._kernel32.LocalFree.restype = ctypes.c_void_p
         self._crypt32.CryptProtectData.argtypes = [
             ctypes.POINTER(DataBlob), wintypes.LPCWSTR, ctypes.POINTER(DataBlob),
             ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(DataBlob)]
@@ -147,6 +149,8 @@ class _WindowsDpapi:
         try:
             return self._ctypes.string_at(out.pbData, out.cbData)
         finally:
+            if out.pbData:
+                self._kernel32.LocalFree(out.pbData)
             del buffer
 
     def unprotect(self, payload: bytes) -> bytes:
@@ -158,6 +162,8 @@ class _WindowsDpapi:
         try:
             return self._ctypes.string_at(out.pbData, out.cbData)
         finally:
+            if out.pbData:
+                self._kernel32.LocalFree(out.pbData)
             del buffer
 
 
