@@ -303,7 +303,10 @@ class CodeCardMixin:
         """Append to the unfinished tail; never reparse frozen document ranges."""
         if self._markdown_stream is None:
             self._markdown_stream = MarkdownStream(self)
-            self._markdown_stream.end = self.body.document().characterCount()-1
+            start_pos = self.body.document().characterCount()-1
+            self._markdown_stream.start_pos = start_pos
+            self._markdown_stream.end = start_pos
+            self._markdown_stream.tail_position = start_pos
         self._md_text += text
         cursor = QTextCursor(self.body.document())
         # Replacing the live tail involves removal, insertion and block
@@ -316,6 +319,11 @@ class CodeCardMixin:
                 if labels is None:
                     labels = self._plain_labels = PlainLabelStream()
                 source = labels.render(self._md_text)
+                if labels.revision != self._markdown_stream.label_revision:
+                    self._markdown_stream.reset_document()
+                    self._markdown_stream.label_revision = labels.revision
+                    self._code_ranges_scan.clear()
+                    self._code_ranges_cache.clear()
             else:
                 source = self._md_text
             self._markdown_stream.render(source, done=done, live=live)
@@ -326,8 +334,12 @@ class CodeCardMixin:
         cursor.setPosition(self._md_end)
         self.body.setTextCursor(cursor)
 
-    @staticmethod
-    def _with_hard_breaks(text):
+    _LIST_START_RE = re.compile(r'^([ \t]*)(?:[-*+]|(\d+)[.)])[ \t]+')
+    _ATX_HEADING_RE = re.compile(r'^[ \t]{0,3}#{1,6}[ \t]+')
+    _BOLD_LINE_RE = re.compile(r'^[ \t]{0,3}(?:\*\*(?:(?!\*\*).)+\*\*|__(?:(?!__).)+__)[ \t]*$')
+
+    @classmethod
+    def _with_hard_breaks(cls, text):
         """CommonMark folds a soft break into a space; keep the model's own lines.
 
         Two trailing spaces are CommonMark's hard-break syntax, which renders as
@@ -344,7 +356,19 @@ class CodeCardMixin:
                 continue
             following = lines[index + 1] if index + 1 < len(lines) else ""
             if not in_fence and line.strip() and following.strip():
-                out.append(line.rstrip() + "  ")
+                cur_list = cls._LIST_START_RE.match(line)
+                next_list = cls._LIST_START_RE.match(following)
+                if cur_list and next_list and len(next_list.group(1)) > len(cur_list.group(1)):
+                    out.append(line.rstrip())
+                    if next_list.group(2) is not None and int(next_list.group(2)) != 1:
+                        out.append("")
+                elif cls._BOLD_LINE_RE.match(line) and next_list:
+                    out.append(line.rstrip())
+                    out.append("")
+                elif cls._ATX_HEADING_RE.match(line):
+                    out.append(line)
+                else:
+                    out.append(line.rstrip() + "  ")
             else:
                 out.append(line)
         return "\n".join(out)

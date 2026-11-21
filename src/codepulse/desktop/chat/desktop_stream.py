@@ -134,12 +134,30 @@ class MarkdownStream:
 
     def __init__(self, row):
         self.row = row
+        self.start_pos = 0
+        self.label_revision = 0
         self.frozen = 0
         self.end = 0
         self.tail = ''
         self.code = None
         self.tail_position = 0
         self.parses = 0
+
+    def reset_document(self):
+        if self.start_pos == 0:
+            self.row.body.clear()
+        else:
+            cursor = self._cursor()
+            cursor.setPosition(self.start_pos)
+            cursor.movePosition(QTextCursor.MoveOperation.End, QTextCursor.MoveMode.KeepAnchor)
+            cursor.removeSelectedText()
+            cursor.setBlockFormat(QTextBlockFormat())
+            cursor.setBlockCharFormat(QTextCharFormat())
+        self.frozen = 0
+        self.end = self.start_pos
+        self.tail = ''
+        self.code = None
+        self.tail_position = self.start_pos
 
     def _cursor(self):
         return QTextCursor(self.row.body.document())

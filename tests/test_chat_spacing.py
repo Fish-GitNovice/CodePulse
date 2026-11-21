@@ -40,7 +40,7 @@ def test_section_gaps_remain_compact_after_streaming_and_font_changes(streamed):
             if block.text():
                 if block.blockFormat().headingLevel() and previous is not None:
                     gap = layout.blockBoundingRect(block).top() - layout.blockBoundingRect(previous).bottom()
-                    # 边界要跟着**标题自己的**行盒走：标题阶梯按倍数（h2 = 1.55×）
+                    # 边界要跟着**标题自己的**行盒走：标题阶梯按倍数（h2 = 1.4×）
                     # 之后，行盒比正文高一大截，原来按 `size * 1.8` 卡的口径会把
                     # 正常排版判成"多出一个空行"。真正要挡的是隐藏的 `---` 留下的
                     # 空正文块——它会在上面再加一整行 `chat_line_height`。
@@ -151,3 +151,119 @@ def test_a_fully_bold_line_reads_as_a_section_heading(size):
     assert look('这是一条很长很长的加')[0] == size, "长加粗句被误判成标题"
     row.close()
     row.deleteLater()
+
+
+@pytest.mark.parametrize('streamed', [False, True])
+@pytest.mark.parametrize('source', [
+    ('1. ### 高优先级\n1. 生产环境默认口令\n2. 前端主包过大\n\n'
+     '2. ### 中优先级\n3. 请求鉴权查库\n\n'
+     '3. ### 低优先级\n'),
+    ('1. ### 高优先级\n   1. 生产环境默认口令\n   2. 前端主包过大\n\n'
+     '1. ### 中优先级\n   3. 请求鉴权查库\n\n'
+     '1. ### 低优先级\n'),
+    ('### 高优先级\n1. 生产环境默认口令\n2. 前端主包过大\n\n'
+     '### 中优先级\n3. 请求鉴权查库\n\n'
+     '### 低优先级\n'),
+    ('**高优先级**\n1. 生产环境默认口令\n2. 前端主包过大\n\n'
+     '**中优先级**\n3. 请求鉴权查库\n\n'
+     '**低优先级**\n'),
+    ('### 🔴 高优先级\n1. 生产环境默认口令\n2. 前端主包过大\n\n'
+     '### 🟡 中优先级\n3. 请求鉴权查库\n\n'
+     '### 🟢 低优先级\n'),
+])
+def test_priority_headings_preserve_or_gain_ordinal_numbers(streamed, source):
+    from codepulse.stream_markdown import PlainLabelStream, plain_response_labels
+
+    app = QApplication.instance() or QApplication([])
+    stream = PlainLabelStream()
+    rebuilt = ''
+    for offset in range(0, len(source), 5):
+        rebuilt = stream.render(source[:offset + 5])
+    assert rebuilt == plain_response_labels(source)
+
+    row = ChatMessage('assistant', '')
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    row.show()
+    row.set_width(900)
+    if streamed:
+        row.set_generating(True)
+        for offset in range(0, len(source), 5):
+            row.append(source[offset:offset + 5])
+            row.stream.flush()
+        row.stream.finish()
+        row.set_generating(False)
+    else:
+        row.append(source)
+        row.stream.finish()
+    for _ in range(5):
+        app.processEvents()
+
+    blocks = []
+    block = row.body.document().firstBlock()
+    while block.isValid():
+        if block.text().strip() or block.textList() is not None:
+            tl = block.textList()
+            blocks.append((block.text().strip(), tl.itemText(block) if tl else None))
+        block = block.next()
+
+    assert blocks == [
+        ('1. 高优先级', None),
+        ('生产环境默认口令', '1.\u2002'),
+        ('前端主包过大', '2.\u2002'),
+        ('2. 中优先级', None),
+        ('请求鉴权查库', '3.\u2002'),
+        ('3. 低优先级', None),
+    ]
+    assert '1. 高优先级' in row.copy_text()
+    assert '2. 中优先级' in row.copy_text()
+    assert '3. 低优先级' in row.copy_text()
+    assert row._md_text == source
+    row.close()
+    row.deleteLater()
+
+
+def test_nested_ordered_list_starting_after_two_stays_nested():
+    app = QApplication.instance() or QApplication([])
+    source = ('1. **高优先级**\n   1. 第一项\n   2. 第二项\n\n'
+              '2. **中优先级**\n   3. 第三项\n   4. 第四项\n')
+    row = ChatMessage('assistant', '')
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    row.show()
+    row.set_width(900)
+    row.append(source)
+    row.stream.finish()
+    for _ in range(5):
+        app.processEvents()
+
+    items = []
+    block = row.body.document().firstBlock()
+    while block.isValid():
+        tl = block.textList()
+        if tl is not None:
+            items.append((block.text().strip(), tl.itemText(block), tl.format().indent()))
+        block = block.next()
+
+    assert items == [
+        ('高优先级', '1.\u2002', 1),
+        ('第一项', '1.\u2002', 2),
+        ('第二项', '2.\u2002', 2),
+        ('中优先级', '2.\u2002', 1),
+        ('第三项', '3.\u2002', 2),
+        ('第四项', '4.\u2002', 2),
+    ]
+    row.close()
+    row.deleteLater()
+
+
+def test_isolated_priority_heading_and_fenced_code_stay_literal():
+    from codepulse.stream_markdown import plain_response_labels
+    from codepulse.prompt import build_system_prompt
+
+    isolated = '### 高优先级\n\n只有单独一节说明。\n\n## 建议的修复优先级\n'
+    assert plain_response_labels(isolated) == isolated
+
+    fenced = '```markdown\n### 高优先级\n### 中优先级\n1. ### 保留原样\n```\n'
+    assert plain_response_labels(fenced) == fenced
+
+    prompt = build_system_prompt()
+    assert '### 1. 高优先级' in prompt
