@@ -83,9 +83,9 @@ class McpServerRow(SettingRow):
         storage_label.setToolTip(str(row["storage"]))
         detail_layout.addWidget(storage_label)
         if row["origin"] == "bundled":
-            detail_layout.addWidget(_text_label("随应用自带的固定入口，随 CodePulse 更新，无需信任确认。"))
+            detail_layout.addWidget(_text_label("随应用内置，随更新自动维护。"))
         if row["origin"] == "user":
-            detail_layout.addWidget(_text_label("来自用户级 config.yaml，改动会影响所有项目。"))
+            detail_layout.addWidget(_text_label("来自用户级配置，对所有项目生效。"))
         # 启用/停用与连接器面板里行尾那枚开关是同一个写入口
         # （set_mcp_server_enabled），两处不会各写一份 YAML。
         actions = QHBoxLayout()

@@ -1,8 +1,9 @@
 """Native Markdown reading layout, with an independent source view."""
 import re
-from PySide6.QtGui import QTextBlockFormat, QTextCursor, QTextFormat, QTextFrameFormat, QTextTable
+from PySide6.QtGui import QTextBlockFormat, QTextCursor, QTextFormat, QTextFrameFormat, QTextListFormat, QTextTable
 from PySide6.QtWidgets import QTextEdit
 
+from codepulse.desktop.chat.desktop_chat_code import PRIORITY_TIER_PROP, _standalone_bold, priority_tier
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme.desktop_typography import text_font
@@ -84,7 +85,7 @@ def code_block(block):
 
 def style_markdown(document):
     """Qt's Markdown importer ignores CSS for code and relative heading sizes."""
-    document.setIndentWidth(24)
+    document.setIndentWidth(typography.list_indent_width(16))
     # The native importer can leave a spare paragraph in the first header cell
     # after a fenced block. It shifts that heading below the rest of the row.
     for frame in document.rootFrame().childFrames():
@@ -101,11 +102,19 @@ def refresh_markdown_typography(document):
     """Reflow existing native blocks without reparsing or nesting code frames."""
     body, mono = text_font(16), text_font(15, mono=True)
     document.setDefaultFont(body)
+    seen_lists = set()
     block = document.firstBlock()
     while block.isValid():
         cursor = QTextCursor(block)
         style = block.blockFormat()
         heading, code = style.headingLevel(), code_block(block)
+        quote_level = style.intProperty(QTextFormat.Property.BlockQuoteLevel)
+        listing = block.textList()
+        if not heading and listing is None and not code and not quote_level and _standalone_bold(block):
+            heading = 3
+        style.clearProperty(PRIORITY_TIER_PROP)
+        style.setLeftMargin(0)
+        style.setRightMargin(0)
         ruler = style.hasProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth)
         if ruler:
             style.clearProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth)
@@ -119,10 +128,16 @@ def refresh_markdown_typography(document):
                     round(unit * typography.CHAT_HEADING_SCALES.get(heading, typography.CHAT_HEADING_TAIL_SCALE)))
                 if heading else unit)
         # 与聊天正文同一套阅读节奏（`CHAT_*_RATIO`）：段落要分开，标题要"起块"。
-        style.setTopMargin(round(unit * typography.CHAT_HEADING_LIFT_RATIO) if heading and block.position() else 0)
+        style.setTopMargin(round(unit * typography.chat_heading_lift_ratio(heading))
+                           if heading and block.position() else 0)
         style.setBottomMargin(round(unit * (typography.CHAT_HEADING_DROP_RATIO if heading
                                             else typography.CHAT_PARAGRAPH_GAP_RATIO)))
         style.setLineHeight(round(size * 1.6), QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
+        if heading:
+            tier = priority_tier(block.text())
+            if tier:
+                style.setProperty(PRIORITY_TIER_PROP, tier)
+                style.setLeftMargin(max(10, round(unit * .68)))
         if code:
             style.setTopMargin(round(mono.pixelSize() * .45) if code_block(block.previous()) else 0)
             style.setBottomMargin(0)
@@ -133,8 +148,26 @@ def refresh_markdown_typography(document):
             style.setLineHeight(100, QTextBlockFormat.LineHeightTypes.SingleHeight.value)
             # Preserve indentation and diagrams instead of reflowing code as prose.
             style.setNonBreakableLines(True)
-        elif block.textList():
-            style.setBottomMargin(3)
+        elif listing is not None:
+            style.setBottomMargin(typography.list_item_bottom_margin(unit, block))
+            identity = listing.objectIndex()
+            if identity not in seen_lists:
+                seen_lists.add(identity)
+                list_fmt = listing.format()
+                unordered = list_fmt.style() in {
+                    QTextListFormat.Style.ListDisc,
+                    QTextListFormat.Style.ListCircle,
+                    QTextListFormat.Style.ListSquare,
+                }
+                if unordered:
+                    list_fmt.setStyle(
+                        QTextListFormat.Style.ListDisc
+                        if list_fmt.indent() == 1
+                        else QTextListFormat.Style.ListCircle
+                    )
+                else:
+                    list_fmt.setNumberSuffix(list_fmt.numberSuffix().rstrip() + "\u2002")
+                listing.setFormat(list_fmt)
         elif table:
             style.setTopMargin(0)
             style.setBottomMargin(0)
@@ -146,8 +179,8 @@ def refresh_markdown_typography(document):
             if style.boolProperty(RULE_BLOCK):
                 style.setTopMargin(12)
                 style.setBottomMargin(16)
-        if style.intProperty(QTextFormat.Property.BlockQuoteLevel):
-            style.setLeftMargin(18)
+        if quote_level:
+            style.setLeftMargin(typography.quote_indent_width(unit) + (quote_level - 1) * 10)
             style.setRightMargin(0)
         cursor.setBlockFormat(style)
         if code and not block.text():

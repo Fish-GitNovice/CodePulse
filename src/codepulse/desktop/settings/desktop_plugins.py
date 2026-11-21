@@ -18,7 +18,7 @@ class BuiltinPlugin:
 
 BUILTIN_PLUGINS = (
     BuiltinPlugin('transparent-theme', '透明主题',
-                  '用动态壁纸、玻璃质感和启动动画，定制你的工作空间。', '配置主题'),
+                  '动态壁纸、玻璃质感与启动动画。', '配置主题'),
 )
 
 

@@ -1,6 +1,6 @@
 ---
 name: person
-description: 介绍人物、主播、作者或公众人物：先确定候选身份，用有来源的信息说明平台与作品，人气只按可核实数据
+description: 检索并介绍人物资料
 mode: inline
 ---
 

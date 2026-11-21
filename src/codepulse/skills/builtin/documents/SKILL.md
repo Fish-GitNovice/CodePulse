@@ -1,6 +1,6 @@
 ---
 name: documents
-description: 读取、总结和制作 Word/PDF 等文档，核对内容与真实文件格式
+description: 读写与制作 Word / PDF 文档
 mode: inline
 ---
 

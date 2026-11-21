@@ -12,27 +12,27 @@ from codepulse.git_specs import GIT_TOOL_NAMES, GIT_TITLES
 
 
 TOOL_DESCRIPTIONS = {
-    **{name: title + '，返回实际执行结果并沿用操作权限' for name, title in GIT_TITLES.items()},
-    'read': '读取文本及 PDF、Word、Excel 中的文字和表格',
-    'read_image': '读取本地图片内容，需要模型支持视觉',
-    'read_document_image': '按页查看文档的渲染图像，核对排版、公式与扫描内容',
-    'review_ui': '使用已配置的视觉模型审查网页截图',
-    'validate_file': '重新打开并校验文档、表格、图片与文本文件',
-    'generate_image': '使用图片生成模型或 ComfyUI 生成图片',
-    'generate_video': '使用 ComfyUI 和视频工作流生成视频',
-    'find': '按文件名查找文件', 'search': '在文件中搜索文字',
-    'write': '创建文件或写入完整文件内容', 'edit': '修改现有文件的部分内容',
-    'run': '执行命令、处理数据与运行脚本',
-    'terminal_screenshot': '在独立 Windows 终端执行命令并保存真实窗口截图',
+    **{name: title for name, title in GIT_TITLES.items()},
+    'read': '读取文本与 PDF/Word/Excel',
+    'read_image': '读取本地图片',
+    'read_document_image': '按页查看渲染后的文档图像',
+    'review_ui': '用视觉模型审查网页截图',
+    'validate_file': '校验文档、表格、图片与文本文件',
+    'generate_image': '生成图片',
+    'generate_video': '通过 ComfyUI 生成视频',
+    'find': '查找文件', 'search': '搜索文件内容',
+    'write': '创建与写入文件', 'edit': '修改部分文件内容',
+    'run': '执行命令与脚本',
+    'terminal_screenshot': '终端执行命令并截图',
     'start_preview': '启动本地静态网页预览',
     'web_search': '搜索互联网信息', 'web_fetch': '读取网页内容',
     'get_weather': '查询天气与预报',
-    'browser': '打开网页、点击、填写、截图和下载',
-    'browser_snapshot': '读取浏览器页面和标签状态',
-    'schedule': '创建、修改和管理定时任务', 'schedule_list': '查看定时任务和执行结果',
-    'verify_task': '按任务目标检查实际成果',
-    'task_executions': '查看中断任务的步骤和执行记录',
-    'continue_task': '从中断处继续任务',
+    'browser': '打开并操作网页',
+    'browser_snapshot': '读取浏览器页面状态',
+    'schedule': '创建与管理定时任务', 'schedule_list': '查看定时任务和结果',
+    'verify_task': '检查任务交付成果',
+    'task_executions': '查看任务执行记录',
+    'continue_task': '继续中断的任务',
 }
 TOOL_TITLES = {'write': '创建与写入文件', 'edit': '修改文件内容'}
 TOOL_GROUPS = (
@@ -45,12 +45,12 @@ TOOL_GROUPS = (
     ('定时任务', ('schedule', 'schedule_list')),
 )
 CAPABILITIES = (
-    ('git', 'Git 版本管理', '查看差异、暂存提交、管理分支和同步远端', GIT_TOOL_NAMES),
-    ('web', '联网搜索', '搜索互联网、读取网页和查询天气', ('web_search', 'web_fetch', 'get_weather')),
-    ('browser', '浏览器操作', '打开网页并完成点击、填写、截图等操作', ('browser', 'browser_snapshot')),
-    ('image', '图片生成', '使用已配置的图片模型或 ComfyUI 生成图片', ('generate_image',)),
-    ('video', '视频生成', '使用已配置的 ComfyUI 视频工作流生成视频', ('generate_video',)),
-    ('schedule', '定时任务', '创建和管理任务，查看执行结果', ('schedule', 'schedule_list')),
+    ('git', 'Git 版本管理', '差异、提交、分支与远端同步', GIT_TOOL_NAMES),
+    ('web', '联网搜索', '搜索网页与查询天气', ('web_search', 'web_fetch', 'get_weather')),
+    ('browser', '浏览器操作', '打开网页与交互操作', ('browser', 'browser_snapshot')),
+    ('image', '图片生成', '使用图片模型或 ComfyUI 生成图片', ('generate_image',)),
+    ('video', '视频生成', '使用 ComfyUI 工作流生成视频', ('generate_video',)),
+    ('schedule', '定时任务', '创建和管理定时任务', ('schedule', 'schedule_list')),
 )
 
 
@@ -108,13 +108,13 @@ class BuiltinToolsSection:
             toggle.clicked.connect(
                 lambda _checked, names=names, toggle=toggle: self.apply(
                     {name: toggle.checkState() == Qt.CheckState.Checked for name in names}))
-        group.addWidget(self.note('基础的文件读取、查找与修改由 Agent 按需使用；操作授权沿用当前权限设置。'))
+        group.addWidget(self.note('基础文件工具由 Agent 按需调用并遵循当前权限。'))
 
     def build_advanced(self):
         group = self.section(self.page_layout, '高级设置')
         self.toggle = self._button('展开', 'settingsToolsAdvancedToggle')
         self.toggle.setCheckable(True)
-        self.option(group, '内置工具', self.toggle, '逐项调整基础能力与扩展能力的工具开关')
+        self.option(group, '内置工具', self.toggle, '逐项管理内置工具开关')
         self.body = QWidget()
         self.body.setObjectName('settingsToolsAdvancedBody')
         self.body.setProperty('settingsCategory', group.parentWidget().property('settingsCategory'))
@@ -176,7 +176,7 @@ class BuiltinToolsSection:
             with QSignalBlocker(box):
                 box.setChecked(self.states[name])
             box.setEnabled(not (count == 1 and self.states[name]))
-            box.setToolTip('至少保留一项工具' if not box.isEnabled() else '即时生效，用于后续请求')
+            box.setToolTip('至少保留一项' if not box.isEnabled() else '')
         for key, _title, _description, names in CAPABILITIES:
             selected = sum(self.states[name] for name in names)
             state = (Qt.CheckState.Checked if selected == len(names) else
@@ -186,7 +186,7 @@ class BuiltinToolsSection:
                 box.setCheckState(state)
             box.setEnabled(not (state == Qt.CheckState.Checked and selected == count))
             box.setToolTip('部分启用，点击启用整组' if state == Qt.CheckState.PartiallyChecked else
-                           '至少保留一项工具' if not box.isEnabled() else '即时生效，用于后续请求')
+                           '至少保留一项' if not box.isEnabled() else '')
         visible_count = sum(self.states[name] for name in self.boxes)
         self.summary.setText(f'{visible_count} / {len(self.boxes)} 项工具已启用')
 

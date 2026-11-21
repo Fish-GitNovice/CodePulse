@@ -278,8 +278,6 @@ class StatusBadge(QFrame):
     def set_state(self, text, tone):
         self._text = str(text)
         self.label.setText(self._text)
-        self.label.setToolTip(self._text)
-        self.dot.setToolTip(self._text)
         theme.style_widget(self.dot, "color:@" + self.TONES.get(tone, "faint") + ";")
 
     def text(self):

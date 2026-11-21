@@ -174,7 +174,6 @@ class _Ellipsis(QLabel):
 
     def setText(self, text):
         self._full = str(text)
-        self.setToolTip(self._full)
         self.updateGeometry()
         self._apply()
 
@@ -193,9 +192,12 @@ class _Ellipsis(QLabel):
         if width <= 8:
             # 还没排版：先摆原文，等 resizeEvent 再收敛。
             super().setText(self._full)
+            self.setToolTip("")
             return
-        super().setText(self.fontMetrics().elidedText(
-            self._full, Qt.TextElideMode.ElideRight, max(1, width - 2)))
+        elided = self.fontMetrics().elidedText(
+            self._full, Qt.TextElideMode.ElideRight, max(1, width - 2))
+        super().setText(elided)
+        self.setToolTip(self._full if elided != self._full else "")
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -422,7 +424,7 @@ class MediaEngineSection(QWidget):
         self.sync = QCheckBox("视频复用图片 ComfyUI 地址")
         self.sync.setObjectName("mediaEngineSync")
         self.sync.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.sync.setToolTip("图片和视频跑在同一个 ComfyUI 上时，改一次地址两边同步")
+        self.sync.setToolTip("图片和视频共用同一地址")
         self.sync.toggled.connect(self.sync_toggled)
         head.addStretch()
         head.addWidget(self.sync)
@@ -544,7 +546,7 @@ class ComfyUISettings(QFrame):
         self.ping_button.setObjectName("mediaEnginePing")
         self.ping_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.ping_button.setMinimumHeight(34)
-        self.ping_button.setToolTip("测试连接并测量延迟，不会触发生成")
+        self.ping_button.setToolTip("测量连接延迟")
         self.ping_button.clicked.connect(self.check_connection)
         row.addWidget(self.ping_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -594,7 +596,7 @@ class ComfyUISettings(QFrame):
         self.auto_button = QPushButton("连接并保存")
         self.auto_button.setObjectName("mediaEngineConnect")
         self.auto_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.auto_button.setToolTip("连接成功后自动读取并保存工作流")
+        self.auto_button.setToolTip("连接并读取工作流")
         self.auto_button.clicked.connect(self.auto_configure)
         self.endpoint_field.add_action(self.auto_button)
         self._address_field = QWidget()
@@ -625,8 +627,7 @@ class ComfyUISettings(QFrame):
         self.auth_password.setObjectName(f"comfyui{suffix.title()}AuthPassword")
         self.auth_password.setEchoMode(QLineEdit.EchoMode.Password)
         self.auth_password.setPlaceholderText("密码")
-        self.auth_password.setToolTip("支持 ${环境变量名}，例如 ${COMFYUI_PASS}；"
-                                      "地址里直接粘了 user:pass@ 时，会自动搬到这两个框里")
+        self.auth_password.setToolTip("支持 ${环境变量名}")
         self.reveal = _RevealToggle(self.auth_password)
         # 两栏都套上地址组那层白底边框，否则一边有框一边没框会看着没对齐。
         self.user_box = _EndpointField(self.auth_user)
@@ -654,7 +655,7 @@ class ComfyUISettings(QFrame):
         self.import_button.setObjectName("mediaEngineImport")
         self.import_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.import_button.setMinimumHeight(32)
-        self.import_button.setToolTip("选择 ComfyUI 导出的 API 工作流 JSON：ComfyUI 里 File → Export Workflow (API)")
+        self.import_button.setToolTip("导入 API 工作流 JSON")
         self.import_button.clicked.connect(self.import_workflow)
         self.import_button.hide()
         import_row = QHBoxLayout()
@@ -806,7 +807,7 @@ class ComfyUISettings(QFrame):
         self._inherited = bool(inherited)
         for field in (self.server, self.auth_user, self.auth_password):
             field.setEnabled(not self._inherited)
-        self.server.setToolTip("跟随图片生成使用的 ComfyUI 地址" if self._inherited else "")
+        self.server.setToolTip("跟随图片节点地址" if self._inherited else "")
         self.endpoint_field.set_inherited(self._inherited)
         self.user_box.set_inherited(self._inherited)
         self._password_box.set_inherited(self._inherited)

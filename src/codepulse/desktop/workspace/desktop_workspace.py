@@ -9,7 +9,7 @@ import time
 
 from PySide6.QtCore import (QByteArray, QDir, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt,
                             QThreadPool, QTimer, Slot)
-from PySide6.QtGui import (QColor, QIcon, QKeySequence, QPainter, QPainterPath, QPixmap,
+from PySide6.QtGui import (QColor, QFontMetricsF, QIcon, QKeySequence, QPainter, QPainterPath, QPixmap,
                            QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextFormat)
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
@@ -228,7 +228,7 @@ class WorkspaceEdge(QWidget):
         super().__init__(parent)
         self.setFixedWidth(WORKSPACE_RESIZE_GRIP)
         self.setCursor(Qt.CursorShape.SplitHCursor)
-        self.setToolTip('拖动调整工作台宽度；会话列缩到最窄后再向左拖一段距离才收起')
+        self.setToolTip('拖动调整宽度')
         self._drag_x = None
         self._drag_left = 0
         self._drag_offset = 0
@@ -480,19 +480,35 @@ class DocumentPreview(RevealScrollAreaMixin, QTextBrowser):
         offset_x = self.horizontalScrollBar().value()
         offset_y = self.verticalScrollBar().value()
         layout = self.document().documentLayout()
+        from codepulse.desktop.chat.desktop_chat_code import PRIORITY_TIER_PROP
         from codepulse.desktop.chat.desktop_markdown import RULE_BLOCK
+        tier_tokens = {'high': 'danger', 'medium': 'warning', 'low': 'faint'}
         block = self.cursorForPosition(self.viewport().rect().topLeft()).block()
         with QPainter(self.viewport()) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             while block.isValid():
                 bounds = layout.blockBoundingRect(block).translated(-offset_x, -offset_y)
                 if bounds.top() > self.viewport().height():
                     break
                 if bounds.bottom() >= 0:
                     style = block.blockFormat()
+                    tier = style.property(PRIORITY_TIER_PROP)
                     if style.intProperty(QTextFormat.Property.BlockQuoteLevel):
                         painter.fillRect(QRectF(bounds.left(), bounds.top(), 3, bounds.height()),
                                          theme.token_color('border_strong'))
-                    if style.headingLevel() in (1, 2):
+                    if tier in tier_tokens and block.layout().lineCount() > 0:
+                        line = block.layout().lineAt(0)
+                        char_font = (block.begin().fragment().charFormat().font().resolve(self.document().defaultFont())
+                                     if not block.begin().atEnd() else self.font())
+                        metrics = QFontMetricsF(char_font)
+                        cap = metrics.capHeight() or metrics.ascent() * .72
+                        bar_h = max(12.0, round(cap + 2))
+                        center_y = bounds.top() + line.y() + line.ascent() - cap / 2 + 1.0
+                        painter.setPen(Qt.PenStyle.NoPen)
+                        painter.setBrush(theme.token_color(tier_tokens[tier]))
+                        painter.drawRoundedRect(
+                            QRectF(bounds.left(), center_y - bar_h / 2, 3.0, bar_h), 1.5, 1.5)
+                    elif style.headingLevel() in (1, 2):
                         painter.fillRect(QRectF(bounds.left(), bounds.bottom() + 3, bounds.width(), 1),
                                          theme.token_color('border_strong'))
                     elif style.boolProperty(RULE_BLOCK):
@@ -1208,7 +1224,7 @@ class FileWorkspace(QWidget):
         self.view_modes.setExpanding(False)
         self.view_modes.addTab("预览")
         self.view_modes.addTab("代码")
-        self.view_modes.setTabToolTip(0, "图片、Markdown 与静态 HTML 预览；不执行网页脚本")
+        self.view_modes.setTabToolTip(0, "静态预览，不执行脚本")
         self.view_modes.setTabEnabled(0, False)
         self.view_modes.setTabEnabled(1, False)
         self.view_modes.currentChanged.connect(self._change_view_mode)
@@ -1342,7 +1358,7 @@ class FileWorkspace(QWidget):
         self.attach_button = QPushButton()
         self.attach_button.setObjectName('workspaceAttach')
         self.attach_button.setProperty('preserveEditorSelection', True)
-        self.attach_button.setToolTip('把当前文件或选中的代码作为附件加入当前对话')
+        self.attach_button.setToolTip('加入当前对话')
         self.attach_button.clicked.connect(self.attach_context)
         self.attach_button.setEnabled(False)
         self.attach_button.setProperty('workspaceIcon', 'plus')
@@ -1494,15 +1510,15 @@ class FileWorkspace(QWidget):
         change_actions.setSpacing(6)
         self.open_changed = QPushButton('打开文件')
         self.open_changed.setObjectName('workspaceChangeAction')
-        self.open_changed.setToolTip('在右侧打开选中的文件；也可双击文件行')
+        self.open_changed.setToolTip('打开文件')
         self.open_changed.clicked.connect(self.open_selected_change)
         self.review_changed = QPushButton('加入对话')
         self.review_changed.setObjectName('workspaceChangeAction')
-        self.review_changed.setToolTip('把全部变更差异加入当前对话草稿')
+        self.review_changed.setToolTip('加入全部变更差异')
         self.review_changed.clicked.connect(self.attach_changes)
         self.save_changes = QPushButton('导出补丁')
         self.save_changes.setObjectName('workspaceChangeAction')
-        self.save_changes.setToolTip('把当前变更另存为 .patch 文件')
+        self.save_changes.setToolTip('导出为 .patch')
         self.save_changes.clicked.connect(self.export_patch)
         self.save_changes.setEnabled(False)
         change_actions.addWidget(self.open_changed)

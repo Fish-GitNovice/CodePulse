@@ -95,7 +95,6 @@ class _ElidedLabel(QLabel):
 
     def set_full_text(self, text: str) -> None:
         self._full = text
-        self.setToolTip(text)
         self._apply()
 
     def _apply(self) -> None:
@@ -103,9 +102,12 @@ class _ElidedLabel(QLabel):
         if width <= 8:
             # 还没排版：先摆原文，等 resizeEvent 再收敛。
             super().setText(self._full)
+            self.setToolTip("")
             return
-        super().setText(self.fontMetrics().elidedText(
-            self._full, Qt.TextElideMode.ElideRight, max(1, width - 2)))
+        elided = self.fontMetrics().elidedText(
+            self._full, Qt.TextElideMode.ElideRight, max(1, width - 2))
+        super().setText(elided)
+        self.setToolTip(self._full if elided != self._full else "")
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -389,7 +391,7 @@ class ModelsPage:
         # 生成引擎」一节：两张状态卡片，点「配置」才在卡片里展开表单。
         self.image_combo = AnimatedComboBox(self._overview)
         self.image_combo.setObjectName("settingsImageModel")
-        self.image_combo.setToolTip("生成图片时使用的默认模型")
+        self.image_combo.setToolTip("默认生图模型")
         self.image_combo.currentIndexChanged.connect(self._select_image)
         self._refresh_image_combo()
         from codepulse.desktop.settings.desktop_comfyui import ComfyUISettings, MediaEngineSection
@@ -463,7 +465,6 @@ class ModelsPage:
         label.setObjectName("providerCardTitle")
         label.setProperty("settingsWeight", 500)
         label.setTextFormat(Qt.TextFormat.PlainText)
-        label.setToolTip(title)
         outer.addWidget(label)
         dot = QWidget()
         dot.setObjectName("providerCardDot")
@@ -471,15 +472,14 @@ class ModelsPage:
         dot.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         dot.setToolTip("已配置")
         outer.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
-        models = [f'{model_display_name(self._draft[i])}\n模型 ID：{self._draft[i].model}'
+        models = [self._draft[i].model if model_display_name(self._draft[i]) == self._draft[i].model
+                  else f"{model_display_name(self._draft[i])} ({self._draft[i].model})"
                   for i in indices]
         if len(models) > 1:
             count = QLabel(f"{len(models)} 个模型")
             count.setObjectName("providerCardCount")
-            count.setToolTip("这条连接下的模型：\n" + "\n".join(models))
+            count.setToolTip("\n".join(models))
             outer.addWidget(count, 0, Qt.AlignmentFlag.AlignVCenter)
-        else:
-            row.setToolTip(models[0] if models else "")
         outer.addStretch()
         edit = action("编辑", lambda: self._edit(index))
         edit.setObjectName("providerEdit")
@@ -494,7 +494,7 @@ class ModelsPage:
         delete.setMinimumWidth(48)
         delete.setFlat(True)
         delete.setAccessibleName(f"删除 {title}")
-        delete.setToolTip("删除这个提供商及其全部模型")
+        delete.setToolTip("删除提供商")
         # 最后一条连接不能删：删光了设置页就没有任何模型可选。
         delete.setEnabled(len(indices) < len(self._draft))
         delete.clicked.connect(lambda _checked=False: self._delete(index))

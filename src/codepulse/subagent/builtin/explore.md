@@ -1,6 +1,6 @@
 ---
 name: Explore
-description: 只读调查 Agent，适合检索资料、阅读文件、核对数据与探索代码；不能修改文件
+description: 只读检索资料、阅读文件与探索代码
 disallowedTools:
   - write
   - edit

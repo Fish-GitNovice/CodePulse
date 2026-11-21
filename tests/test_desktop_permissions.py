@@ -74,7 +74,7 @@ def test_full_access_switch_saves_reopens_and_returns_to_default(window, app, ap
     assert not popup.switch.isChecked()
     assert "当前为默认权限" in popup.description.text()
     assert "项目内读取和网页查询自动执行" in popup.description.text()
-    assert "命令以当前系统账号执行，不是系统级隔离" in popup.description.text()
+    assert "命令以当前账号执行，不是系统级隔离" in popup.description.text()
     QTest.mouseClick(popup.switch, Qt.MouseButton.LeftButton)
     app.processEvents()
     dialog = selector.confirmation_dialog

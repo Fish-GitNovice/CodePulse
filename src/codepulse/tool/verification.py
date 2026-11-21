@@ -13,7 +13,7 @@ class VerifyTask(BaseTool):
     read_only = True
     timeout = 150
     description = ('按用户目标执行验收检查，而非仅声明完成。支持 file 格式校验、file_contains 文件文字、'
-                   'json_value 指定字段值、browser 当前页面状态、tool_result 已执行工具的实际结果、'
+                   'json_value 指定字段值、browser 当前页面状态、tool_result 已执行工具的实际结果（必填 tool_id 与非空 contains）、'
                    'ui 已成功 run 输出的 CODEPULSE_UI_TEST 浏览器测试回执（需 tool_id，桌面与窄屏断言和截图）。'
                    'presentation 使用 rules 验收 PPTX 页数、标题占位符/显式字号、正文要点上限、备注、真表格和图表；slide 从 1 开始，省略则检查全部页面。'
                    'checks 必须对应用户要求；不能用文件存在或无关成功代替内容/提交结果验收。')
@@ -29,13 +29,14 @@ class VerifyTask(BaseTool):
                     **{key: {'type': 'boolean'} for key in ('title_placeholder', 'require_table', 'require_chart')},
                 }},
                 'path': {'type': 'string', 'maxLength': 4096},
-                'contains': {'type': 'string', 'minLength': 1, 'maxLength': 8000},
+                'contains': {'type': 'string', 'minLength': 1, 'maxLength': 8000,
+                             'description': '预期包含的非空子串（file_contains 与 tool_result 必填）'},
                 'key': {'type': 'string', 'description': 'JSON 对象中用点分隔的字段路径'},
                 'expected': {'description': 'JSON 字段必须等于的值'},
                 'page_id': {'type': 'string'}, 'url': {'type': 'string'},
                 **{name: BROWSER_READ_SCHEMA['properties'][name]
                    for name in ('locator', 'offset', 'limit', 'snapshot_id')},
-                'tool_id': {'type': 'string', 'description': '可选：将文件或页面条件关联到实际产生该成果的已成功工具步骤 ID；tool_result 必填'},
+                'tool_id': {'type': 'string', 'description': '可选：将文件或页面条件关联到实际产生该成果的已成功工具步骤 ID；tool_result 与 ui 必填（tool_result 须同时提供非空 contains）'},
             }}}}}
 
     async def _execute(self, args):

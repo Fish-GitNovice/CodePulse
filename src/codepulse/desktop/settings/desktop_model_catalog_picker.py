@@ -60,7 +60,7 @@ class ModelPickerDialog(GlassDialog):
         header.addWidget(close, 0, Qt.AlignmentFlag.AlignTop)
         layout.addLayout(header)
 
-        layout.addWidget(_note("以下是模型提供商的可用模型，勾选要添加的模型。"))
+        layout.addWidget(_note("勾选要添加的模型。"))
 
         controls = QHBoxLayout()
         controls.setSpacing(12)

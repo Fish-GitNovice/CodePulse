@@ -1,6 +1,6 @@
 ---
 name: research
-description: 检索公开资料、核对来源与日期，交付有依据的研究、比较与决策建议
+description: 检索公开资料与调研分析
 mode: inline
 ---
 

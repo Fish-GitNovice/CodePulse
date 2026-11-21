@@ -29,10 +29,19 @@ _NAME = r'[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*'
 # 被 missing_repair_target 挡下，最后只能把答案贴在聊天里）。
 _CREATION = re.compile(
     r'新增|新建|创建|添加|补充|补上|加一个|加一项|补一个|补一项|实现|移到|移至|移动到|迁移到'
-    r'|写到|写入|写进|写|输出为|输出到|保存为|保存到|另存为|生成|落盘'
+    r'|写到|写入|写进|写|输出为|输出到|输出|保存为|保存到|另存为|生成|落盘'
     r'|\b(?:add|create|implement|write|save|output|generate)\b', re.I)
 _MODIFY = re.compile(r'修复|修好|挂了|失败|优化|修改|改成|改为|只改|加一行|更新|替换|删除|\b(?:fix|repair|failing|fails|optimize|change|update|replace|delete)\b', re.I)
+_NEGATED_MODIFY = re.compile(
+    r"(?:不要|不许|禁止|无需|无须|不需要|不允许|不能|不可|切勿|勿|不必|不用|不是|并非|绝对不要|绝不|别|"
+    r"(?:do|must|should)\s+not|don.t|never|without)\s*"
+    r"(?:修复|修好|优化|修改|改动|编辑|改成|改为|只改|更新|替换|删除|覆盖|动|"
+    r"fix(?:ing)?|repair(?:ing)?|optimiz(?:e|ing)|chang(?:e|ing)|updat(?:e|ing)|replac(?:e|ing)|delet(?:e|ing)|modify(?:ing)?)"
+    r"[^，,。;；)\）\n]*",
+    re.I,
+)
 _RUN = re.compile(r'运行|执行|\b(?:run|execute)\b', re.I)
+_READ_ONLY_CLAUSE = re.compile(r'读取|查看|阅读|检查|分析|解析|统计|\b(?:read|inspect|check|analyze|parse)\b', re.I)
 # 会落盘/改盘的 shell 形态：这类命令在缺失目标未澄清时仍一律拦住。
 _SHELL_WRITE = re.compile(r'(?<![0-9&])>{1,2}(?!&)\s*\S|\b(?:tee|cp|mv|rm|mkdir|touch|dd|truncate)\b|\bsed\s+-i', re.I)
 
@@ -54,8 +63,8 @@ def _path_token(value: str) -> str:
 
 
 def _creation_clauses(text: str) -> list[str]:
-    text = re.sub(r"(?:不要|不许|禁止|无需|无须|不需要|不允许|不能|不可|切勿|勿|不必|不用|不是|并非|不|避免|别|(?:do|must|should)\s+not|don.t|never|without)\s*(?:新建|新增|创建|添加|补充|补上|加一个|加一项|补一个|补一项|实现|移到|移至|移动到|迁移到|写到|写入|写进|写|输出为|输出到|保存为|保存到|另存为|生成|落盘|creat(?:e|ing)|add(?:ing)?|implement(?:ing)?|writ(?:e|ing)|sav(?:e|ing)|output|generat(?:e|ing))[^，。;；\n]*", '', text, flags=re.I)
-    return [part for part in re.split(r'[，。;；\n]', text) if _CREATION.search(part)]
+    text = re.sub(r"(?:不要|不许|禁止|无需|无须|不需要|不允许|不能|不可|切勿|勿|不必|不用|不是|并非|不|避免|别|(?:do|must|should)\s+not|don.t|never|without)\s*(?:新建|新增|创建|添加|补充|补上|加一个|加一项|补一个|补一项|实现|移到|移至|移动到|迁移到|写到|写入|写进|写|输出为|输出到|输出|保存为|保存到|另存为|生成|落盘|creat(?:e|ing)|add(?:ing)?|implement(?:ing)?|writ(?:e|ing)|sav(?:e|ing)|output|generat(?:e|ing))[^，,。;；\n]*", '', text, flags=re.I)
+    return [part for part in re.split(r'[，,。;；\n]', text) if _CREATION.search(part)]
 
 
 def _authorized(target: _Target, clauses: list[str]) -> bool:
@@ -65,8 +74,10 @@ def _authorized(target: _Target, clauses: list[str]) -> bool:
         tail = re.split(r'(?:并且?|同时|然后|再|\band\b)\s*(?:修复|修好|修改|优化|fix\b|repair\b|update\b)', tail, maxsplit=1, flags=re.I)[0]
         if re.search(r'(?<![A-Za-z0-9_])' + re.escape(target.name) + r'(?![A-Za-z0-9_])', tail):
             return True
-        if target.kind == 'file' and re.search(r'(?<![\w.-])' + re.escape(target.path.name) + r'(?![\w.-])', tail):
-            return True
+        if re.search(r'(?<![\w.-])' + re.escape(target.path.name) + r'(?![\w.-])', tail):
+            if target.kind == 'file' or not re.search(
+                    r'(?:到|至|\b(?:to|into|in)\b)\s*[\w./\\-]*' + re.escape(target.path.name), tail, re.I):
+                return True
         nouns = {'symbol': r'函数|方法|用例|测试|function|method|test',
                  'key': r'键|配置项|字段|key|setting', 'file': r'文件|脚本|file|script'}
         if re.search(r'(?:该|这个|此|缺失的|不存在的|the\s+missing|this)\s*(?:' + nouns[target.kind] + ')', tail, re.I):
@@ -79,20 +90,28 @@ class RepairGuard:
         self._state: dict[_Target, str] = {}
         root = Path(cwd).resolve()
         self._root = root
-        directory = re.search(r'(?<![\w./\\-])([\w./\\-]+[/\\])\s*下(?:的)?', goal)
-        prefix = Path(directory[1]) if directory else Path()
-        def resolve_target(token: str) -> Path:
+
+        def resolve_target(token: str, pos: int = -1) -> Path:
             relative = Path(_path_token(token))
-            return (root / (prefix / relative if relative.parent == Path('.') else relative)).resolve()
+            if relative.parent == Path('.'):
+                clause_start = max((goal.rfind(sep, 0, pos) for sep in '，,。;；\n'), default=-1) + 1 if pos >= 0 else 0
+                clause_prefix = goal[clause_start:pos] if pos >= 0 else goal
+                dirs = list(re.finditer(r'(?:根目录|(?<![\w./\\-])([\w./\\-]+[/\\]))\s*下(?:的)?', clause_prefix))
+                if dirs and dirs[-1][1]:
+                    relative = Path(dirs[-1][1]) / relative
+            return (root / relative).resolve()
 
         paths = []
         for match in _PATH.finditer(goal):
-            path = resolve_target(match.group())
+            path = resolve_target(match.group(), match.start())
             if path.is_relative_to(root):
                 paths.append(path)
         if not paths:
             return
-        clean = _PATH.sub('', goal)
+        positive_goal = _NEGATED_MODIFY.sub('', goal)
+        clean = _PATH.sub('', positive_goal)
+        modifying = bool(_MODIFY.search(positive_goal))
+        running = bool(_RUN.search(positive_goal))
         symbols = set(re.findall(r'(?<![A-Za-z0-9_])test_[A-Za-z0-9_]+(?![A-Za-z0-9_])', clean))
         symbols.update(re.findall(r'(?<![A-Za-z0-9_.])(' + _NAME + r')\s*(?:这个|那个)?\s*(?:函数|方法)', clean))
         symbols.update(re.findall(r'\b(?:function|method)\s+[`\'"]?(' + _NAME + ')', clean, re.I))
@@ -103,10 +122,8 @@ class RepairGuard:
         symbols.update(re.findall(r'::(' + _NAME + ')', clean))
         key_names = set(re.findall(r'(?<![A-Za-z0-9_.])(' + _NAME + r')\s*(?:这个|那个)?\s*(?:配置项|字段|键)', clean))
         key_names.update(re.findall(r'\b(?:key|setting)\s+[`\'"]?(' + _NAME + ')', clean, re.I))
-        if any(path.suffix.lower() in _CONFIG for path in paths):
+        if modifying and any(path.suffix.lower() in _CONFIG for path in paths):
             key_names.update(re.findall(r'(?<![A-Za-z0-9_.])(?:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|[A-Za-z][A-Za-z0-9_]*_[A-Za-z0-9_]+)(?![A-Za-z0-9_])', clean))
-        modifying = bool(_MODIFY.search(goal))
-        running = bool(_RUN.search(goal))
         for path in paths:
             suffix = path.suffix.lower()
             names, kind = (symbols, 'symbol') if suffix in _SOURCE else (key_names, 'key')
@@ -117,18 +134,20 @@ class RepairGuard:
                 local = []
                 for part in re.split(r'[，,。;；\n]|\band\b', goal, flags=re.I):
                     references = list(_PATH.finditer(part))
-                    if len(references) == 1 and resolve_target(references[0].group()) == path:
+                    if len(references) == 1 and resolve_target(references[0].group(), goal.find(part) + references[0].start()) == path:
                         local.append(_PATH.sub('', part))
                 context = ' '.join(local)
                 names = {name for name in names if re.search(r'(?<![A-Za-z0-9_.])' + re.escape(name) + r'(?![A-Za-z0-9_.])', context)}
+            positive_context = _NEGATED_MODIFY.sub('', context)
+            if positive_context and _READ_ONLY_CLAUSE.search(positive_context) and not (
+                    _MODIFY.search(positive_context) or _RUN.search(positive_context)):
+                continue
             if suffix not in _SOURCE | _CONFIG:
                 names = set()
             if names:
                 for name in names:
                     self._state[_Target(path, name, kind)] = 'unverified'
             elif modifying or running:
-                if re.search(r'读取|查看|阅读|\bread\b', context, re.I) and not (_MODIFY.search(context) or _RUN.search(context)):
-                    continue
                 self._state[_Target(path, str(path.relative_to(root)), 'file')] = 'unverified'
         self.authorize(goal)
 

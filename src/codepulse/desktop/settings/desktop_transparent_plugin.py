@@ -78,9 +78,9 @@ def build_transparent_page(b):
     startup_controls = {}
     for field, name, title, description in (
         ("wallpaper_effects_enabled", "settingsWallpaperEffects", "启用透明主题",
-         "立即切换动态壁纸与蓝色玻璃配色；消息、表格、菜单与卡片同步变化，关闭后恢复普通浅色／深色主题。"),
+         "开启动态壁纸与玻璃配色，关闭恢复默认主题。"),
         ("startup_animation", "settingsStartupAnimation", "启动动画",
-         "仅控制下次启动时是否播放线稿与网格揭幕（不影响上方主题开关的即时切换）；按 Esc 可跳过。"),
+         "下次启动时播放，按 Esc 可跳过。"),
     ):
         control = SettingsSwitch()
         control.setObjectName(name)
@@ -95,8 +95,7 @@ def build_transparent_page(b):
     boot_style.setCurrentIndex(max(0, boot_style.findData(current.startup_animation_style)))
     boot_style.setMinimumWidth(180)
     option(startup, "启动动画样式", boot_style,
-           "直接揭幕：人物发光线稿 → 网格扫描 → 彩色壁纸与聊天界面叠化，无介绍和授权步骤。"
-           "全屏影片：播放完整短片。下次启动生效。")
+           "选择直接揭幕或全屏影片（下次启动生效）。")
     def sync_effect_controls(*_):
         active = startup_controls["wallpaper_effects_enabled"].isChecked()
         startup_controls["startup_animation"].setEnabled(active)
@@ -123,7 +122,7 @@ def build_transparent_page(b):
             root.wallpaper_section["refresh"]()
 
     wallpaper = section(general, "壁纸")
-    wallpaper.addWidget(note("可选择本地图片，也可切回默认主题或恢复透明主题。", 12))
+    wallpaper.addWidget(note("选择本地图片，或切换默认与透明主题。", 12))
     root.wallpaper_section = build_wallpaper_section(
         wallpaper, option=option, window=w, builder=b, commit=commit,
         disable_wallpaper=lambda: set_transparent_theme(False),

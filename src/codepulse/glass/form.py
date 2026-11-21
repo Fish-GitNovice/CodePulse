@@ -275,7 +275,6 @@ class FormRow(QWidget):
         theme.style_widget(self.text_label,
             "color:@muted; font-size:14px; background:transparent;" if muted
             else "color:@ink; font-size:14px; background:transparent;")
-        self.text_label.setToolTip(text)
         row.addWidget(self.text_label, 1)
         self.trailing = trailing
         if trailing is not None:
@@ -285,10 +284,12 @@ class FormRow(QWidget):
         super().resizeEvent(event)
         # 路径可能很长：中段省略，保住两头的项目名与末级目录。
         metrics = QFontMetricsF(self.text_label.font())
-        self.text_label.setText(metrics.elidedText(
+        elided = metrics.elidedText(
             self._full_text, Qt.TextElideMode.ElideMiddle,
             max(40, self.width() - ui_px(13) - ui_px(8) - ui_px(18) - ui_px(10) - ui_px(8)
-                - (self.trailing.width() + ui_px(8) if self.trailing is not None else 0))))
+                - (self.trailing.width() + ui_px(8) if self.trailing is not None else 0)))
+        self.text_label.setText(elided)
+        self.text_label.setToolTip(self._full_text if elided != self._full_text else "")
 
     def enterEvent(self, event):
         if self._on_click is not None:

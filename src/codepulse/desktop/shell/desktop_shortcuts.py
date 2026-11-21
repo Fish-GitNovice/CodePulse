@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_popup import popup_card_border
+from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, paint_popup_shadow, popup_card_border
 from codepulse.desktop.theme.desktop_typography import set_ui_height, ui_px
 from codepulse.desktop.theme.desktop_ui import MONO_STACK, font_css
 from codepulse.glass.dialog import GlassDialog
@@ -58,9 +58,10 @@ SECTIONS = (
 _SEPARATORS = re.compile(r"[\s+＋]")
 
 # 窗口内留出的透明边距，用来画卡片外的一圈柔和投影：卡片因此读起来是
-# "浮在父窗口上的一层"，而不是一块平铺的白底。窗口裁剪圆角取两者之和，
-# 让渐变带在四角完整落在可见区域内（见 ShortcutsDialog 的说明）。
-SHADOW_MARGIN = 12
+# "浮在父窗口上的一层"，而不是一块平铺的白底。与弹层投影环（POPUP_MARGIN）
+# 同源同值——浮层影子全项目只有一种画法（2026-11-21），窗口裁剪圆角取两者
+# 之和，让渐变带在四角完整落在可见区域内（见 ShortcutsDialog 的说明）。
+SHADOW_MARGIN = POPUP_MARGIN
 SHEET_RADIUS = 16
 
 
@@ -248,19 +249,14 @@ class ShortcutsDialog(GlassDialog):
         return self.sheet
 
     def paintEvent(self, event):
-        # 自绘"卡片 + 投影"：窗口最外圈保持透明，靠近卡片的几圈极低透明度
-        # 黑色叠成柔和投影，卡片本体不透明（壁纸不会把正文搅灰）。参数和
-        # desktop_popup 的弹层一致，两种浮层看起来是同一套层次。
+        # 自绘"卡片 + 投影"：窗口最外圈保持透明，环里走与所有弹层同一支
+        # `paint_popup_shadow`，卡片本体不透明（壁纸不会把正文搅灰）。
+        # 浮层影子全项目只有一种画法、一种深浅（2026-11-21）。
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             inset = self.shadow
             surface = QRectF(self.rect()).adjusted(inset, inset, -inset, -inset)
-            for spread in range(inset - 1, 0, -1):
-                shadow = surface.adjusted(-spread, -spread + 2, spread, spread + 2)
-                painter.setPen(Qt.PenStyle.NoPen)
-                alpha = (inset - spread) * 2 + 4
-                painter.setBrush(QColor(0, 0, 0, round(alpha * 1.6) if theme.is_dark() else alpha))
-                painter.drawRoundedRect(shadow, self.sheet_radius + spread, self.sheet_radius + spread)
+            paint_popup_shadow(painter, surface, self.sheet_radius)
             theme.paint_surface(painter, surface, self.sheet_radius,
                                 fill=theme.token_color("sheet"),
                                 border=popup_card_border())

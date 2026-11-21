@@ -1,6 +1,6 @@
 ---
 name: spreadsheets
-description: 处理 Excel/CSV/TSV、清洗数据、分析汇总并生成带公式或图表的真实表格
+description: 处理 Excel / CSV 等表格
 mode: inline
 ---
 

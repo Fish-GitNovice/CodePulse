@@ -30,13 +30,19 @@ TEXT_STRATEGY = (QFont.StyleStrategy.PreferOutline | QFont.StyleStrategy.PreferA
 
 CHAT_LETTER_SPACING = 100.
 CHAT_LINE_HEIGHT_RATIO = 1.65
-# 阅读节奏靠这三个比例撑起来，都以正文字号为基准（14px 下：段间 13、
-# 标题上方 21、标题下方 7）。段间距必须明显大于行间余量（约 9px），否则
-# 段落之间与换行看不出区别；标题上方必须明显大于段间距，否则标题会被读成
-# 上一段的结尾——层级只剩"字大一号"这一条线索。
+# 阅读节奏靠这组比例撑起来，都以正文字号为基准（15px 下：行高 25、顶级列表项
+# 间距 8、段间 14、h1/h2 上方 22、h3 上方 20、标题下方 8）。列表项间距必须明显大于
+# 项内折行余量（约 9px 的字面外空隙，Qt 垂直盒下需 >= 8px margin 才读出独立分条），
+# 否则多行审核/诊断条目会糊成一整堵文字；小节标题（含 h3 / 独立加粗小节名）上方也
+# 必须与段间距拉开明显差距，否则标题会贴在上一段末尾。
 CHAT_PARAGRAPH_GAP_RATIO = .95
-CHAT_HEADING_LIFT_RATIO = 1.4
+CHAT_HEADING_LIFT_RATIO = 1.5
+CHAT_HEADING_SUB_LIFT_RATIO = 1.35
+CHAT_HEADING_TAIL_LIFT_RATIO = 1.2
 CHAT_HEADING_DROP_RATIO = .45
+CHAT_LIST_ITEM_GAP_RATIO = .55
+CHAT_NESTED_LIST_GAP_RATIO = .34
+CHAT_QUOTE_GAP_RATIO = .45
 # 正文标题相对正文字号的倍数（h1/h2/h3；h4 及以下统一取 tail）。
 #
 # 克制阶梯（参考成熟桌面工作区排版）：章节层级主要靠 700 字重、上方 LIFT 留白
@@ -104,6 +110,38 @@ def font_base(font, fallback=None):
 
 def chat_line_height(size):
     return round(size * CHAT_LINE_HEIGHT_RATIO)
+
+
+def chat_heading_lift_ratio(level):
+    """不同层级标题的段前留白比例，聊天气泡与文档预览共用同一节奏。"""
+    if level <= 2:
+        return CHAT_HEADING_LIFT_RATIO
+    if level == 3:
+        return CHAT_HEADING_SUB_LIFT_RATIO
+    return CHAT_HEADING_TAIL_LIFT_RATIO
+
+
+def list_indent_width(size):
+    """统一 1~2 位编号与圆点列表的缩进宽度，避免十位编号把整块右推。"""
+    return max(30, round(size * 2.05))
+
+
+def quote_indent_width(size):
+    """引用块左缩进，预留左侧竖线指示条与呼吸空隙。"""
+    return max(16, round(size * 1.1))
+
+
+def list_item_bottom_margin(size, block):
+    """格式塔分组：父项贴近其子项，同级顶级条目拉开间隙，末项退回段间距。"""
+    following = block.next()
+    listing = block.textList()
+    if listing is None or not (following.isValid() and following.textList() is not None):
+        return round(size * CHAT_PARAGRAPH_GAP_RATIO)
+    current_indent = listing.format().indent()
+    next_indent = following.textList().format().indent()
+    if next_indent > current_indent or (current_indent > 1 and next_indent == current_indent):
+        return round(size * CHAT_NESTED_LIST_GAP_RATIO)
+    return round(size * CHAT_LIST_ITEM_GAP_RATIO)
 
 
 # 视觉居中的位移缓存：字体 key → 需要上移的逻辑像素。

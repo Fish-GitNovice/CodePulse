@@ -33,6 +33,22 @@ _LIST_HEADING = re.compile(
     r'^(?P<indent>[ \t]*)(?P<marker>(?P<num>\d+)[.)]|[-*+])[ \t]+'
     r'(?P<hashes>#{1,6})[ \t]+(?P<body>[^\r\n]*)(?P<eol>\r?\n?)$'
 )
+_BOLD_HEADING_MAX_CHARS = 30
+_BOLD_HEADING_TAIL = '。！？.!?；;，,、：:'
+_NUMBERED_ITEM_PREFIX = re.compile(r'^(?:\d+[.)、．]\s*|[（(]\d+[)）]\s*)')
+_ATX_HEADING = re.compile(r'^ {0,3}#{1,6}[ \t]+(?P<body>[^\r\n]*)')
+_BOLD_HEADING = re.compile(
+    r'^ {0,3}(?:\*\*(?P<star>[^*\r\n]+)\*\*|__(?P<under>[^_\r\n]+)__)[ \t]*\r?\n?$'
+)
+# 带显式顺序词的章节（第一阶段 / 第二步 / Phase 2 等）属于分步流程，跨节延续序号是合理的；
+# 其余分类/优先级标题（高优先级 / 中优先级 / 低优先级、主题小节）各节独立，不允许跨节续号。
+_PHASE_HEADING = re.compile(
+    r'(?:阶段|步骤|Step\s*\d+|Phase\s*\d+|Part\s*\d+|第\s*[一二三四五六七八九十\d]+\s*[步阶段章节回篇])',
+    re.IGNORECASE,
+)
+_TOP_ORDERED = re.compile(r'^(?P<num>\d+)(?P<delim>[.)])(?P<gap>[ \t]+)(?P<rest>[^\r\n]*\r?\n?)$')
+_TOP_UNORDERED = re.compile(r'^[-*+][ \t]+')
+_PLAIN_PRIORITY_HEADING = re.compile(r'^【?(?:高|中|低|紧急|重要|次要)优先级】?[：:]?\s*\r?\n?$')
 
 
 @lru_cache(maxsize=64)
@@ -84,6 +100,9 @@ def _new_label_state() -> dict:
         'fence': None,
         'pending_dedent': None,
         'dedent_active': False,
+        'top_ol_last': 0,
+        'section_ol_offset': 0,
+        'awaiting_section_ol': False,
     }
 
 
@@ -92,7 +111,71 @@ def _copy_label_state(state: dict) -> dict:
         'fence': state['fence'],
         'pending_dedent': state['pending_dedent'],
         'dedent_active': state['dedent_active'],
+        'top_ol_last': state['top_ol_last'],
+        'section_ol_offset': state['section_ol_offset'],
+        'awaiting_section_ol': state['awaiting_section_ol'],
     }
+
+
+def _section_heading_text(line: str) -> str | None:
+    atx = _ATX_HEADING.match(line)
+    if atx:
+        return atx.group('body').strip()
+    if _PLAIN_PRIORITY_HEADING.match(line):
+        return line.strip()
+    bold = _BOLD_HEADING.match(line)
+    if not bold:
+        return None
+    text = (bold.group('star') or bold.group('under') or '').strip()
+    if not 2 <= len(text) <= _BOLD_HEADING_MAX_CHARS:
+        return None
+    if _NUMBERED_ITEM_PREFIX.match(text):
+        return None
+    if text[-1] in '：:':
+        stripped = text.rstrip('：:').strip()
+        if 2 <= len(stripped) <= 16 and not any(ch in stripped for ch in _BOLD_HEADING_TAIL):
+            return stripped
+        return None
+    if text[-1] in _BOLD_HEADING_TAIL:
+        return None
+    return text
+
+
+def _normalize_section_ordered_list(line: str, state: dict) -> str:
+    """Restart top-level ordered lists cleanly when chained across category headings."""
+    if not line.strip():
+        return line
+    heading_text = _section_heading_text(line)
+    if heading_text is not None:
+        if _PHASE_HEADING.search(heading_text):
+            state['awaiting_section_ol'] = False
+            state['section_ol_offset'] = 0
+            state['top_ol_last'] = 0
+        else:
+            state['awaiting_section_ol'] = True
+            state['section_ol_offset'] = 0
+        return line
+    top_ol = _TOP_ORDERED.match(line)
+    if top_ol:
+        num = int(top_ol.group('num'))
+        if state['awaiting_section_ol']:
+            state['section_ol_offset'] = (
+                num - 1
+                if state['top_ol_last'] >= 1 and num > state['top_ol_last']
+                else 0
+            )
+            state['awaiting_section_ol'] = False
+        elif state['section_ol_offset'] and num != state['top_ol_last'] + 1:
+            state['section_ol_offset'] = 0
+        state['top_ol_last'] = num
+        if state['section_ol_offset']:
+            reset_num = num - state['section_ol_offset']
+            if reset_num >= 1:
+                return f"{reset_num}{top_ol.group('delim')}{top_ol.group('gap')}{top_ol.group('rest')}"
+        return line
+    if _TOP_UNORDERED.match(line):
+        state['awaiting_section_ol'] = False
+    return line
 
 
 def _maybe_dedent_child(line: str, state: dict) -> str:
@@ -147,7 +230,7 @@ def _label_line(line: str, state: dict) -> str:
     # Require Markdown heading syntax; ordinary sentences are literal.
     if _HEADING_PREFIX.match(line):
         line = _HEADING_ICON.sub(r'\1', line)
-    return line
+    return _normalize_section_ordered_list(line, state)
 
 
 def _label_lines(text: str, fence_or_state):

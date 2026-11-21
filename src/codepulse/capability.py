@@ -11,9 +11,9 @@ from __future__ import annotations
 
 # (显示名, 持久化键, 一句话说明) —— 元组顺序即切换顺序。
 CAPABILITY_MODES = (
-    ("快速", "fast", "简短输出；不改变模型的推理配置"),
-    ("均匀", "balanced", "按问题复杂度匹配篇幅；推理配置独立生效（默认）"),
-    ("极致", "thorough", "充分调查并展开背景、细节、例子与依据；推理配置独立生效"),
+    ("快速", "fast", "简短输出"),
+    ("均匀", "balanced", "默认档位"),
+    ("极致", "thorough", "深入分析与展开"),
 )
 CAPABILITY_ORDER = tuple(mode for _title, mode, _desc in CAPABILITY_MODES)
 CAPABILITY_TITLES = {mode: title for title, mode, _desc in CAPABILITY_MODES}

@@ -21,6 +21,7 @@ from PySide6.QtGui import QColor, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_popup import paint_popup_shadow
 from codepulse.desktop.chat.desktop_attachments import image_pixmap
 
 # 卡片圆角。比对话框的 12 略大一点：没有边框以后，圆角是卡片唯一的轮廓线索。
@@ -28,12 +29,6 @@ CARD_RADIUS = 13
 # 卡片到窗口边缘的最小留白；窗口很大时按短边比例再放宽，免得图贴边显得局促。
 MIN_MARGIN = 36
 MARGIN_RATIO = 0.055
-# 阴影：用多层同心圆角矩形叠出来，比 QGraphicsDropShadowEffect 少一层离屏缓冲，
-# 也不会在透明子控件上踩到 effect 的裁剪问题。
-SHADOW_SPREAD = 22
-SHADOW_STEPS = 13
-SHADOW_DY = 8
-SHADOW_ALPHA = {theme.LIGHT: 3, theme.DARK: 5}
 # 遮罩：浅色档几乎不压——看图时背景还该是背景（图二那种"图片浮在页面上"的观感），
 # 分层交给卡片阴影；深色档必须压重，否则浅色截图和壁纸糊在一起。
 VEIL_ALPHA = {theme.LIGHT: 10, theme.DARK: 120}
@@ -111,7 +106,7 @@ class ImageLightbox(QWidget):
             painter.fillRect(self.rect(), QColor(0, 0, 0, VEIL_ALPHA[key]))
             if card.isEmpty():
                 return
-            self._paint_shadow(painter, card, key)
+            self._paint_shadow(painter, card)
             scaled = self._scaled_pixmap(card)
             path = QPainterPath()
             path.addRoundedRect(card, CARD_RADIUS, CARD_RADIUS)
@@ -123,15 +118,10 @@ class ImageLightbox(QWidget):
             # 框线走形状内侧：1 物理像素整格落在卡片里，外侧不留半条线。
             theme.paint_outline(painter, card, CARD_RADIUS, CARD_BORDER[key])
 
-    def _paint_shadow(self, painter: QPainter, card: QRectF, key: str) -> None:
-        color = QColor(0, 0, 0)
-        color.setAlpha(SHADOW_ALPHA[key])
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(color)
-        for step in range(SHADOW_STEPS, 0, -1):
-            spread = SHADOW_SPREAD * step / SHADOW_STEPS
-            painter.drawRoundedRect(card.adjusted(-spread, -spread + SHADOW_DY, spread, spread + SHADOW_DY),
-                                    CARD_RADIUS + spread, CARD_RADIUS + spread)
+    def _paint_shadow(self, painter: QPainter, card: QRectF) -> None:
+        # 与所有弹层同一支投影画笔（环 12 / 坠 3 / 峰 26）：灯箱卡是大图浮层，
+        # 边缘读起来必须和菜单、悬浮卡是同一档轻晕（2026-11-21）。
+        paint_popup_shadow(painter, card, CARD_RADIUS)
 
     # ---------------------------------------------------------------- 交互
 

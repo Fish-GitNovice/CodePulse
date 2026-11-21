@@ -19,7 +19,7 @@ MAIL = '<rect x="3.2" y="5" width="17.6" height="14" rx="2.6"/><path d="m4 6 8 6
 
 NAME = "profile"
 TITLE = "个人资料"
-DESCRIPTION = "管理你的头像和用户名。"
+DESCRIPTION = "头像与用户名"
 
 
 class ProfileRequests(QObject):
@@ -101,8 +101,10 @@ class ElidedLabel(QLabel):
         self._refresh()
 
     def _refresh(self):
-        super().setText(self.fontMetrics().elidedText(
-            getattr(self, "_full_text", ""), Qt.TextElideMode.ElideRight, max(1, self.width())))
+        full = getattr(self, "_full_text", "")
+        elided = self.fontMetrics().elidedText(full, Qt.TextElideMode.ElideRight, max(1, self.width()))
+        super().setText(elided)
+        self.setToolTip(full if elided != full else "")
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -160,7 +162,6 @@ class ProfileCard(QFrame):
     def set_account(self, account):
         self.account = account
         self.title.setText(account.display_name)
-        self.title.setToolTip(account.display_name)
         self.subtitle.setText(_identifier(account))
         self.avatar.set_value(account.avatar_url)
 
@@ -186,7 +187,7 @@ class ProfileEditor(FormDialog):
         self._saving = False
         self.setObjectName("profileEditor")
         self.avatar = ProfileAvatar(account.avatar_url, size=44, parent=self, editable=True)
-        self.avatar.setToolTip("点击更换头像")
+        self.avatar.setToolTip("更换头像")
         self.avatar.clicked.connect(self.choose_avatar)
         self.change_avatar = self.add_action("更换头像", self.choose_avatar)
         avatar_row = FormRow(text="个人头像", height=72, trailing=self.change_avatar)
@@ -201,11 +202,11 @@ class ProfileEditor(FormDialog):
         self.username.setObjectName("profileUsername")
         self.username.setAccessibleName("用户名")
         self.username.setMaxLength(20)
-        self.username.setToolTip("2–20 位中文、字母、数字或下划线")
+        self.username.setToolTip("2–20 位字符")
         self.add_body(self.username_field)
         self.email_row = FormRow(icon=MAIL, text=account.email or "未设置邮箱", muted=True)
         self.email = self.email_row.text_label
-        self.email.setToolTip(account.email or "未设置邮箱")
+        self.email.setToolTip(account.email or "")
         self.email_card = FormCard(surface="field")
         self.email_card.add_row(self.email_row)
         self.add_body(self.email_card)
@@ -306,7 +307,7 @@ class ProfileEditor(FormDialog):
         self.avatar.set_value(account.avatar_url)
         self.email_row._full_text = account.email or "未设置邮箱"
         self.email.setText(self.email_row._full_text)
-        self.email.setToolTip(self.email_row._full_text)
+        self.email.setToolTip(account.email or "")
         self.saved.emit(account)
         if self._saving:
             self.accept()
@@ -335,7 +336,7 @@ def build_profile_page(page, window, *, section, option, note, actions=None):
     getter = getattr(window, "current_account", None)
     account = getter() if callable(getter) else store.current() if store is not None else None
     if account is None:
-        page.addWidget(note("当前未登录，登录后可管理头像和用户名。"))
+        page.addWidget(note("未登录，登录后可管理资料。"))
         if actions is not None:
             button = QPushButton("登录")
             button.clicked.connect(lambda: window.sign_in())

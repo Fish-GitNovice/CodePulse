@@ -1,6 +1,6 @@
 ---
 name: graphics
-description: 实现和打磨 3D / WebGL / 低多边形场景与图形页面：先定美术方案，再按光照、接地、材质、构图逐项验收
+description: 开发 3D / WebGL 场景页面
 mode: inline
 ---
 

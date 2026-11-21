@@ -1,6 +1,6 @@
 ---
 name: Plan
-description: 计划 Agent，分析需求、制定执行计划但不直接执行；主 Agent 拿到计划后逐步实施
+description: 分析需求并制定执行计划
 disallowedTools:
   - write
   - edit

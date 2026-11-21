@@ -290,7 +290,6 @@ class TaskConversation(QWidget):
         self.permission.blockSignals(False)
         self.permission.setVisible(spec['kind'] == 'agent')
         self.title.setText(spec['name'])
-        self.title.setToolTip(spec['name'])
         key = repr((task_id, spec, task['state'], task.get('next_run_time'),
                     task.get('created'), task.get('updated'), runs))
         if key != self.rendered:

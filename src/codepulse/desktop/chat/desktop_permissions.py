@@ -25,9 +25,9 @@ LEGACY_PERMISSION_MODES = frozenset({"acceptEdits"})
 # test_permission_hint_stays_three_lines_with_a_full_tail。
 PERMISSION_HINTS = {
     "default": ("当前为默认权限。项目内读取和网页查询自动执行，其余先确认；"
-                "命令以当前系统账号执行，不是系统级隔离。"),
+                "命令以当前账号执行，不是系统级隔离。"),
     "bypassPermissions": ("完全访问：联网和操作电脑文件，拒绝规则与危险命令拦截仍有效；"
-                          "命令以当前系统账号执行，不是系统级隔离。"),
+                          "命令以当前账号执行，不是系统级隔离。"),
 }
 
 

@@ -1,6 +1,6 @@
 ---
 name: frontend
-description: 设计和实现网站、落地页、仪表盘及交互页面，建立视觉方向并按桌面与移动端截图迭代
+description: 设计与实现网页及交互界面
 mode: inline
 ---
 

@@ -520,17 +520,26 @@ class StartAction(QPushButton):
 
 
 def _toast_shadow_layers(painter, card, radius, color):
-    """Toast 投影的原始 20 层画法，仅供 `cached_overlay_pixmap` 离线渲染。"""
+    """Toast 投影的原始 12 层画法，仅供 `cached_overlay_pixmap` 离线渲染。
+
+    与 `desktop_popup.paint_popup_shadow` 同一套衰减（峰 26 / 环 12 / 坠 3）：
+    浮层的影子全项目只有一种深浅，Toast 不能比菜单重一档（2026-11-21 用户
+    要求全项目弹层边缘泛光对齐参考稿）。这里自带一份画法而不直接调它，是
+    因为 desktop_popup 反过来要函数级 import 本模块的 `cached_overlay_pixmap`，
+    顶层互相 import 会成环。
+    """
+    ring, peak = 12, 26
+    previous = 0
     painter.setPen(Qt.PenStyle.NoPen)
-    # More, fainter layers than the old seven-layer ring, which read as a dark
-    # outline. This spreads the same shadow over a wider radius.
-    for step in range(20, 0, -1):
-        spread = step * .85
+    for spread in range(ring - 1, 0, -1):
+        edge = (ring - spread) / ring
+        current = round(peak * edge * edge)
         layer = QColor(color)
-        layer.setAlpha(1 + (20 - step) * 2 // 19)
+        layer.setAlpha(max(0, current - previous))
         painter.setBrush(layer)
-        bounds = card.adjusted(-spread, -spread + 2, spread, spread + 4)
+        bounds = card.adjusted(-spread, -spread + 3, spread, spread + 3)
         painter.drawRoundedRect(bounds, radius + spread, radius + spread)
+        previous = current
 
 
 class StatusToast(QWidget):

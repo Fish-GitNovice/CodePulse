@@ -635,6 +635,31 @@ def test_timeout_is_not_automatically_resubmitted_within_same_turn(tmp_path, mon
     assert results[-1].code == 'recovery_required'
 
 
+def test_verified_file_edit_allows_rerunning_previously_nonzero_exit_command(tmp_path, monkeypatch):
+    cmd = {'command': 'python -m pytest -q'}
+    provider = Provider([
+        [ToolCallComplete('t1', 'run', cmd), StreamEnd(stop_reason='tool_calls')],
+        [ToolCallComplete('w1', 'write', {'path': 'app.py', 'content': 'x = 1\n'}), StreamEnd(stop_reason='tool_calls')],
+        [ToolCallComplete('t2', 'run', cmd), StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('测试已通过'), StreamEnd()],
+    ])
+    agent = make_agent(tmp_path, provider)
+    runs = []
+    async def fake_run(args):
+        runs.append(args)
+        if len(runs) == 1:
+            return Result('1 failed', True, 'nonzero_exit')
+        return Result('1 passed', False, 'ok')
+    monkeypatch.setattr(agent.registry.get('run'), 'execute', fake_run)
+    conv = Conversation()
+    conv.add_user('修复代码并重跑测试')
+    events = run(agent, conv)
+    results = [event.tool.result for event in events if event.tool and event.tool.result]
+    assert len(runs) == 2
+    assert results[0].code == 'nonzero_exit'
+    assert not results[2].is_error and results[2].content == '1 passed'
+
+
 def test_fixed_verification_can_pass_but_stale_browser_check_cannot_cover_later_click():
     tracker = CompletionTracker()
     call = ToolCallComplete('check', 'verify_task', {})

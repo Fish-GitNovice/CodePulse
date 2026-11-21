@@ -260,3 +260,244 @@ def test_isolated_priority_heading_and_fenced_code_stay_literal():
 
     prompt = build_system_prompt()
     assert '不要把每一条改动都拆成带编号的标题' in prompt
+    assert '严禁跨小节延续序号' in prompt
+
+
+@pytest.mark.parametrize('streamed', [False, True])
+@pytest.mark.parametrize('heading_tpl', ['**{}**', '**{}：**', '### {}', '{}'])
+def test_cross_section_chained_ordered_lists_reset_under_priority_headings(streamed, heading_tpl):
+    from codepulse.stream_markdown import PlainLabelStream, plain_response_labels
+
+    app = QApplication.instance() or QApplication([])
+    source = (
+        f"{heading_tpl.format('高优先级')}\n\n"
+        "1. 生产环境可能默认使用弱口令\n"
+        "2. 前端主包体积偏大\n\n"
+        f"{heading_tpl.format('中优先级')}\n\n"
+        "3. 每个带 Token 的请求都会查库\n"
+        "4. 物理删除触发条件过严\n"
+        "5. README 已过时\n\n"
+        f"{heading_tpl.format('低优先级')}\n\n"
+        "6. 编译警告来自字段默认值\n"
+        "7. 角色分配未校验禁用状态\n"
+    )
+    stream = PlainLabelStream()
+    rebuilt = ''
+    for offset in range(0, len(source), 7):
+        rebuilt = stream.render(source[:offset + 7])
+    assert rebuilt == plain_response_labels(source)
+    assert stream.revision == 0
+
+    row = ChatMessage('assistant', '')
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    row.show()
+    row.set_width(900)
+    if streamed:
+        row.set_generating(True)
+        for offset in range(0, len(source), 7):
+            row.append(source[offset:offset + 7])
+            row.stream.flush()
+        row.stream.finish()
+        row.set_generating(False)
+    else:
+        row.append(source)
+        row.stream.finish()
+    for _ in range(5):
+        app.processEvents()
+
+    items = []
+    block = row.body.document().firstBlock()
+    while block.isValid():
+        tl = block.textList()
+        if tl is not None:
+            items.append((block.text().strip(), tl.itemText(block), tl.format().start()))
+        block = block.next()
+
+    assert [mark for _txt, mark, _start in items] == [
+        '1.\u2002', '2.\u2002',
+        '1.\u2002', '2.\u2002', '3.\u2002',
+        '1.\u2002', '2.\u2002',
+    ]
+    assert all(start == 1 for _txt, _mark, start in items)
+    assert row._md_text == source
+    row.close()
+    row.deleteLater()
+
+
+def test_phase_headings_preserve_sequential_step_numbers():
+    from codepulse.stream_markdown import plain_response_labels
+
+    phases = (
+        "### 第一阶段：准备\n\n1. 安装依赖\n2. 初始化库\n\n"
+        "### 第二阶段：发布\n\n3. 打包产物\n4. 启动服务\n"
+    )
+    assert plain_response_labels(phases) == phases
+
+    fenced = (
+        "```markdown\n**高优先级**\n1. 甲\n\n**中优先级**\n2. 乙\n```\n"
+    )
+    assert plain_response_labels(fenced) == fenced
+
+
+def test_priority_heading_lift_and_list_item_rhythm_are_well_proportioned():
+    from codepulse.desktop.theme import desktop_typography as typography
+
+    app = QApplication.instance() or QApplication([])
+    source = (
+        "### 高优先级\n\n"
+        "- **生产弱口令**：开发环境凭证被设为默认配置。\n"
+        "- **首屏包偏大**：全量引入 UI 组件导致体积偏高。\n\n"
+        "### 中优先级\n\n"
+        "- **Token 查库热点**：高并发下可能放大数据库压力。\n"
+        "- **文档已过期**：迁移说明未跟进最新版本。\n"
+    )
+    row = ChatMessage('assistant', '')
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    row.show()
+    row.set_width(900)
+    row.apply_appearance(replace(Preferences(), chat_font_size=15))
+    row.append(source)
+    row.stream.finish()
+    for _ in range(5):
+        app.processEvents()
+
+    doc = row.body.document()
+    blocks = []
+    b = doc.firstBlock()
+    while b.isValid():
+        if b.text().strip():
+            blocks.append(b)
+        b = b.next()
+
+    mid_heading = blocks[3]
+    first_item = blocks[1]
+    assert mid_heading.text().strip() == '中优先级'
+    assert mid_heading.blockFormat().topMargin() == round(15 * typography.CHAT_HEADING_SUB_LIFT_RATIO)
+    assert mid_heading.blockFormat().bottomMargin() == round(15 * typography.CHAT_HEADING_DROP_RATIO)
+    assert first_item.blockFormat().bottomMargin() == round(15 * typography.CHAT_LIST_ITEM_GAP_RATIO)
+    assert first_item.blockFormat().bottomMargin() > mid_heading.blockFormat().bottomMargin()
+    assert mid_heading.blockFormat().topMargin() > first_item.blockFormat().bottomMargin()
+    row.close()
+    row.deleteLater()
+
+
+@pytest.mark.parametrize('streamed', [False, True])
+def test_priority_tiers_chapter_hairlines_blockquotes_and_list_alignment(streamed):
+    from codepulse.desktop.chat.desktop_chat_code import MAJOR_DIVIDER_PROP, PRIORITY_TIER_PROP
+    from codepulse.desktop.theme import desktop_typography as typography
+
+    app = QApplication.instance() or QApplication([])
+    source = (
+        "总述一段。\n\n"
+        "> 注意：仅基于静态配置核对。\n\n"
+        "## 分级检查结果\n\n"
+        "### 高优先级\n\n"
+        "- **凭证外泄**：含明文密码。\n\n"
+        "### 中优先级\n\n"
+        "- **查库热点**：可缓存。\n\n"
+        "### 低优先级\n\n"
+        "- **编译警告**：补充注解。\n\n"
+        "## 下一步建议\n\n"
+        "1. **阻断风险**\n"
+        "   1. 去掉默认配置\n"
+        "   2. 显式激活环境\n"
+        "2. **补充测试**\n"
+    )
+    row = ChatMessage('assistant', '')
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    row.show()
+    row.set_width(900)
+    row.apply_appearance(replace(Preferences(), chat_font_size=15))
+    if streamed:
+        row.set_generating(True)
+        for offset in range(0, len(source), 6):
+            row.append(source[offset:offset + 6])
+            row.stream.flush()
+        row.stream.finish()
+        row.set_generating(False)
+    else:
+        row.append(source)
+        row.stream.finish()
+    for _ in range(5):
+        app.processEvents()
+
+    doc = row.body.document()
+    by_text = {}
+    b = doc.firstBlock()
+    while b.isValid():
+        t = b.text().strip()
+        if t:
+            by_text[t] = b
+        b = b.next()
+
+    assert by_text['高优先级'].blockFormat().property(PRIORITY_TIER_PROP) == 'high'
+    assert by_text['中优先级'].blockFormat().property(PRIORITY_TIER_PROP) == 'medium'
+    assert by_text['低优先级'].blockFormat().property(PRIORITY_TIER_PROP) == 'low'
+    assert by_text['高优先级'].blockFormat().leftMargin() >= 10
+    assert not by_text['分级检查结果'].blockFormat().property(PRIORITY_TIER_PROP)
+    assert by_text['分级检查结果'].blockFormat().boolProperty(MAJOR_DIVIDER_PROP)
+    assert by_text['下一步建议'].blockFormat().boolProperty(MAJOR_DIVIDER_PROP)
+
+    quote = by_text['注意：仅基于静态配置核对。']
+    assert quote.blockFormat().leftMargin() == typography.quote_indent_width(15)
+
+    # 格式塔父子列表：父级进入子项紧凑，同级顶级项保持宽松。
+    parent = by_text['阻断风险']
+    assert parent.blockFormat().bottomMargin() == round(15 * typography.CHAT_NESTED_LIST_GAP_RATIO)
+    assert by_text['显式激活环境'].blockFormat().bottomMargin() == round(15 * typography.CHAT_LIST_ITEM_GAP_RATIO)
+
+    # 两位数序号（1..10）与一位数序号保持同一左缩进边界，不再错位。
+    assert doc.indentWidth() == typography.list_indent_width(15)
+    assert by_text['阻断风险'].blockFormat().leftMargin() == 0
+    row.close()
+    row.deleteLater()
+
+
+def test_unindented_sub_bullets_and_document_markdown_parity():
+    from PySide6.QtGui import QTextDocument
+    from codepulse.desktop.chat.desktop_chat_code import PRIORITY_TIER_PROP
+    from codepulse.desktop.chat.desktop_markdown import style_markdown
+    from codepulse.stream_markdown import plain_response_labels
+
+    # 有序条目下穿插未缩进的子要点（- 说明）时，同节后续序号仍按重置后的偏移连续递增。
+    mixed = (
+        "### 高优先级\n\n"
+        "1. 第一项\n"
+        "- 子说明 A\n"
+        "2. 第二项\n\n"
+        "### 中优先级\n\n"
+        "3. 第三项\n"
+        "- 子说明 B\n"
+        "4. 第四项\n"
+    )
+    assert plain_response_labels(mixed) == (
+        "### 高优先级\n\n"
+        "1. 第一项\n"
+        "- 子说明 A\n"
+        "2. 第二项\n\n"
+        "### 中优先级\n\n"
+        "1. 第三项\n"
+        "- 子说明 B\n"
+        "2. 第四项\n"
+    )
+
+    # 右侧文档预览（desktop_markdown）与聊天区共享优先级竖条属性及编号后缀。
+    QApplication.instance() or QApplication([])
+    doc = QTextDocument()
+    doc.setMarkdown("**高优先级**\n\n1. 弱口令\n2. 主包偏大\n\n### 中优先级\n\n- 查库热点\n")
+    style_markdown(doc)
+
+    seen = {}
+    b = doc.firstBlock()
+    while b.isValid():
+        t = b.text().strip()
+        if t:
+            seen[t] = b
+        b = b.next()
+
+    assert seen['高优先级'].blockFormat().property(PRIORITY_TIER_PROP) == 'high'
+    assert seen['中优先级'].blockFormat().property(PRIORITY_TIER_PROP) == 'medium'
+    assert seen['弱口令'].textList().itemText(seen['弱口令']) == '1.\u2002'
+
+
+

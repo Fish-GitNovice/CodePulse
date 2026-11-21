@@ -102,7 +102,6 @@ class _PathLabel(QLabel):
         super().__init__(parent)
         self._full = str(path)
         self.setTextFormat(Qt.TextFormat.PlainText)
-        self.setToolTip(self._full)
         # 水平方向不参与尺寸协商：路径再长也不许把弹窗撑宽，交给 resizeEvent 省略。
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setFixedHeight(ui_px(PATH_HEIGHT))
@@ -111,8 +110,10 @@ class _PathLabel(QLabel):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         metrics = QFontMetricsF(self.font())
-        self.setText(metrics.elidedText(
-            self._full, Qt.TextElideMode.ElideMiddle, max(40, self.width())))
+        elided = metrics.elidedText(
+            self._full, Qt.TextElideMode.ElideMiddle, max(40, self.width()))
+        self.setText(elided)
+        self.setToolTip(self._full if elided != self._full else "")
 
 
 class PermissionConfigDialog(GlassDialog):

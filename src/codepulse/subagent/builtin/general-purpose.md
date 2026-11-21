@@ -1,6 +1,6 @@
 ---
 name: general-purpose
-description: 通用子 Agent，在独立上下文处理研究、写作、文档、数据、本机任务与开发，使用实际获准的工具
+description: 在独立上下文处理通用调查、写作与开发任务
 maxTurns: 30
 ---
 

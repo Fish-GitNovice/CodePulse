@@ -242,7 +242,7 @@ class BackgroundTaskRow(QWidget):
         theme.style_widget(self.status, "color:@faint; font-size:12px; background:transparent;")
         layout.addWidget(self.status, 0)
         self.cancel_button = flat_button("", self._confirm_cancel, "backgroundTaskCancel", size=24)
-        self.cancel_button.setToolTip("取消这个后台任务")
+        self.cancel_button.setToolTip("取消任务")
         self.cancel_button.setAccessibleName("取消后台任务")
         self.cancel_button.hide()
         layout.addWidget(self.cancel_button, 0)
@@ -364,7 +364,7 @@ class BackgroundTaskCapsule(QWidget):
         theme.style_widget(self.panel_title, "color:@ink_soft; font-size:13px; background:transparent;")
         header.addWidget(self.panel_title, 1)
         self.close_button = flat_button("", self.collapse, "backgroundTaskCollapse", size=24)
-        self.close_button.setToolTip("收起后台任务")
+        self.close_button.setToolTip("收起")
         self.close_button.setAccessibleName("收起后台任务")
         header.addWidget(self.close_button, 0)
         panel.addLayout(header)
@@ -600,7 +600,7 @@ class BackgroundTaskDetail(QWidget):
         theme.style_widget(self.status, "color:@muted; font-size:12px; background:transparent;")
         header.addWidget(self.status, 0)
         self.copy_button = flat_button("", self.copy_output, "backgroundTaskCopy", size=24)
-        self.copy_button.setToolTip("复制完整输出")
+        self.copy_button.setToolTip("复制输出")
         self.copy_button.setAccessibleName("复制后台任务输出")
         header.addWidget(self.copy_button, 0)
         # 这里不用叉号：标签页右上角已经有一个"关标签页"的叉，两个叉挨在一起
@@ -609,7 +609,7 @@ class BackgroundTaskDetail(QWidget):
         self.cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.cancel_button.setFont(control_font(12))
         self.cancel_button.setAccessibleName("取消后台任务")
-        self.cancel_button.setToolTip("终止这个后台任务的进程")
+        self.cancel_button.setToolTip("终止进程")
         theme.style_widget(self.cancel_button,
             "QPushButton { background:transparent; border:1px solid @border; border-radius:7px;"
             " padding:3px 9px; color:@danger_ink; font-size:12px; }"

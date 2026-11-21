@@ -256,7 +256,10 @@ def test_capsule_is_inside_chat_upper_right_and_popup_does_not_resize_composer(w
     capsule.pill.click()
     QApplication.processEvents()
     assert capsule.expanded and capsule.popup.isVisible()
-    assert capsule.popup.y() >= capsule.pill.mapToGlobal(QPoint(0, capsule.pill.height())).y()
+    # 弹窗外面有一圈 POPUP_MARGIN 的透明投影环：判"卡面在胶囊下方"要按卡面上沿算，
+    # 直接取窗口 y 会把那圈影子当成卡面（环 16px，必然压到胶囊底边之上）。
+    from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN
+    assert capsule.popup.y() + POPUP_MARGIN > capsule.pill.mapToGlobal(QPoint(0, capsule.pill.height())).y()
     assert window.compose_group.geometry() == before
     QTest.keyClick(capsule.popup, Qt.Key.Key_Escape)
     QApplication.processEvents()

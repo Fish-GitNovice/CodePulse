@@ -309,9 +309,9 @@ def build_settings(builder):
     # 而 stack 序号又被当作分类下标写进 `settingsCategory` 属性。
     profile = scrolling_page(category_index[profile_page.NAME], profile_page.TITLE,
                              profile_page.DESCRIPTION)
-    general = scrolling_page(category_index["general"], "通用设置", "调整常用的界面与会话偏好。")
-    models = scrolling_page(category_index["models"], "模型", "填入各提供商的 API 密钥即可使用其模型。")
-    tools = scrolling_page(category_index["tools"], "工具", "管理扩展能力与 MCP 服务，按需调整高级工具设置。")
+    general = scrolling_page(category_index["general"], "通用设置", "界面与会话偏好")
+    models = scrolling_page(category_index["models"], "模型", "配置模型与 API 密钥")
+    tools = scrolling_page(category_index["tools"], "工具", "管理扩展能力与 MCP 服务")
 
     def section(parent, title):
         frame = QFrame()
@@ -370,22 +370,21 @@ def build_settings(builder):
     permission.setCurrentIndex(max(0, permission.findData(current.permission_mode)))
     permission.setMinimumWidth(180)
     group = section(general, "操作授权")
-    option(group, "默认权限", permission, "选择文件修改与命令执行的授权方式")
+    option(group, "默认权限", permission, "文件修改与命令授权方式")
     queue_send = AnimatedComboBox()
     queue_send.setObjectName("settingsQueueSendMode")
     for title, value, _description in QUEUE_SEND_MODES:
         queue_send.addItem(title, value)
     queue_send.setCurrentIndex(max(0, queue_send.findData(current.queue_send_mode)))
     queue_send.setMinimumWidth(180)
-    option(group, "队列发送方式", queue_send,
-           "回复进行中发送消息的处理方式：立即引导当前回复，或排队等本轮结束后自动发送")
+    option(group, "队列发送方式", queue_send, "忙碌时立即引导或排队发送")
     display = section(general, "对话中展示")
     display_controls = {}
     for field, name, title, description in (
-        ("show_usage", "settingsUsage", "用量", "显示每轮 Token 使用情况"),
-        ("show_elapsed", "settingsElapsed", "耗时", "显示实际响应时间"),
-        ("show_thinking", "settingsThinking", "推理过程", "展示模型提供的思考说明；部分模型不提供"),
-        ("stream_animation", "settingsStreamAnimation", "流式显示动效", "关闭后直接显示已收到的内容。"),
+        ("show_usage", "settingsUsage", "用量", "每轮 Token 用量"),
+        ("show_elapsed", "settingsElapsed", "耗时", "响应耗时"),
+        ("show_thinking", "settingsThinking", "推理过程", "展示模型思考内容"),
+        ("stream_animation", "settingsStreamAnimation", "流式显示动效", "关闭后直接显示内容"),
     ):
         control = SettingsSwitch()
         control.setObjectName(name)

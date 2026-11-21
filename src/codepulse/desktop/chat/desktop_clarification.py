@@ -209,11 +209,17 @@ class ClarificationCard(QWidget):
         later.clicked.connect(self.dismiss)
         header.addWidget(later)
         layout.addLayout(header)
-        title = QLabel(short_question(question.question), self.content)
+        shown_question = short_question(question.question)
+        title = QLabel(shown_question, self.content)
         title.setObjectName('clarificationQuestion')
         title.setTextFormat(Qt.TextFormat.PlainText)
         title.setWordWrap(True)
-        title.setToolTip(question.question + ('\n\n' + question.reason if question.reason else ''))
+        if shown_question != question.question and question.reason:
+            title.setToolTip(question.question + '\n\n' + question.reason)
+        elif shown_question != question.question:
+            title.setToolTip(question.question)
+        elif question.reason:
+            title.setToolTip(question.reason)
         layout.addWidget(title)
         self.options = QButtonGroup(self)
         self.option_buttons = []

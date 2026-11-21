@@ -49,7 +49,7 @@ class GitControls(GitView, QWidget):
             self.expand_untracked = False
             self.repository.setText(root.name)
             self.repository.setToolTip(str(root))
-            self.empty_hint.setText(f'在「{root.name}」创建本地仓库后，就能逐文件暂存、提交和同步。')
+            self.empty_hint.setText(f'在「{root.name}」初始化仓库后即可暂存、提交和同步。')
             self.render_files()
             self._last_refresh = 0
         self.refresh()
@@ -183,9 +183,9 @@ class GitControls(GitView, QWidget):
         changed = self.state.get('files') != state.get('files') or not self.file_rows
         self.state = state
         self.branch.setText(state['branch'])
-        self.branch.setToolTip('切换分支 · ' + state['branch'])
+        self.branch.setToolTip(state['branch'])
         self.sync.setText(f"↓{state['behind']}  ↑{state['ahead']}" if state['upstream'] else '同步')
-        self.sync.setToolTip((state['upstream'] or self.remote_name or '尚未配置远端') + ' · 获取 / 拉取 / 推送')
+        self.sync.setToolTip(state['upstream'] or self.remote_name or '未配置远端')
         if changed:
             self.render_files()
         self._summary()

@@ -342,6 +342,7 @@ class Agent:
         self._recovered_results = {}
         self._uncertain_calls = set()
         self._uncertain_browser_opens = set()
+        self._nonzero_exit_runs: set[str] = set()
         self._browser_was_closed = False
         self.file_history = file_history
         # 本轮任务范围契约（文档任务才激活）；每轮 _run 开头重设。
@@ -750,6 +751,7 @@ class Agent:
                 async with aclosing(self._stream_once(conv, response, request)) as stream:
                     async for item in stream:
                         events.put_nowait(item)
+                        await events.join()
             except asyncio.CancelledError:
                 # 生成方被取消（停止按钮、provider 内部取消、整轮收尾）必须原样
                 # 传成 CancelledError：换成普通结束会让上层把它记成「响应异常结束」，
@@ -781,13 +783,16 @@ class Agent:
                         item = await events.get()
                 except TimeoutError:
                     continue
-                if item is stopped:
-                    raise asyncio.CancelledError()
-                if item is done:
-                    return
-                if isinstance(item, BaseException):
-                    raise item
-                yield item
+                try:
+                    if item is stopped:
+                        raise asyncio.CancelledError()
+                    if item is done:
+                        return
+                    if isinstance(item, BaseException):
+                        raise item
+                    yield item
+                finally:
+                    events.task_done()
         finally:
             if not task.done():
                 task.cancel()
@@ -1059,6 +1064,10 @@ class Agent:
                     detail = ('落盘全文与提交内容一致' if call.tool_name == 'write'
                               else '落盘内容包含目标替换文本')
                     result.content += f'\n程序已读回核验：{detail}。这不代表内容正确性、排版或功能测试已通过。'
+                    # A verified local file edit alters the workspace state, so
+                    # re-running a previously failing test/command is a fresh check.
+                    self._uncertain_calls.difference_update(self._nonzero_exit_runs)
+                    self._nonzero_exit_runs.clear()
             except (OSError, ValueError, UnicodeError) as exc:
                 result = Result(f'写入后的文件核验失败：{exc}', True, 'verification_failed')
         if journal is not None and self.execution_id:
@@ -1067,6 +1076,8 @@ class Agent:
             self._uncertain_calls.add(fingerprint)
             if browser_open:
                 self._uncertain_browser_opens.add(fingerprint)
+            elif call.tool_name == 'run' and result.code == 'nonzero_exit':
+                self._nonzero_exit_runs.add(fingerprint)
         if (browser_close and not result.is_error
                 and (result.verification or {}).get('scope') == 'browser_closed'):
             # A confirmed full close reconciles opening pages, never a click,

@@ -1,6 +1,6 @@
 ---
 name: commit
-description: 分析 git diff 并生成规范的 commit
+description: 分析变更并生成提交信息
 allowed_tools: [run, read, search]
 mode: inline
 ---

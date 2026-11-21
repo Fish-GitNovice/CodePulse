@@ -153,9 +153,9 @@ CHAT_FONT = FONT_FAMILY
 # data 值作为持久化键；description 是下拉展开时每档的说明；prompt 是注入系统提示词、
 # 作用于问答、创作、研究、文件处理与开发任务的行为约束。
 CAPABILITY_MODES = (
-    ("快速", "fast", "优先响应速度与简短输出，适合简单任务", "力求精炼：直接交付任务所需的答案或成果，减少无关展开；保留必要的事实核验、权限检查与结果验证。"),
-    ("均匀", "balanced", "在质量与篇幅之间保持平衡（默认）", "默认档位：完成用户目标，给出必要依据、成果与验证说明，篇幅适中。"),
-    ("极致", "thorough", "深入研究、细致执行并充分验证结果", "深入处理：充分检查材料、证据、替代方案和关键边界，完整交付并验证成果；根据任务选择解释深度，不添加无关内容。"),
+    ("快速", "fast", "简短直接", "力求精炼：直接交付任务所需的答案或成果，减少无关展开；保留必要的事实核验、权限检查与结果验证。"),
+    ("均匀", "balanced", "默认档位", "默认档位：完成用户目标，给出必要依据、成果与验证说明，篇幅适中。"),
+    ("极致", "thorough", "深入细致", "深入处理：充分检查材料、证据、替代方案和关键边界，完整交付并验证成果；根据任务选择解释深度，不添加无关内容。"),
 )
 # data → 提示词，供 TurnRunner 注入生成流程时快速查找。
 CAPABILITY_PROMPTS = {mode: prompt for _title, mode, _desc, prompt in CAPABILITY_MODES}
@@ -990,7 +990,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._cascade_guard = _AddCascadeClickGuard(self)
         QApplication.instance().installEventFilter(self._cascade_guard)
         self.add_button.setFixedHeight(34)
-        self.add_button.setToolTip("添加：文件、引用、目标、计划、技能与连接器")
+        self.add_button.setToolTip("添加")
         self.add_button.setAccessibleName("添加")
         toolbar.addWidget(self.add_button)
         self.permission_menu = PermissionSelector()
@@ -1040,7 +1040,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.stop_button.hide()
         self.send_button = button("↑", self.send, "send", 34)
         self.send_button.setFixedHeight(34)
-        self.send_button.setToolTip("发送消息 · Enter")
+        self.send_button.setToolTip("发送 · Enter")
         self.send_button.setEnabled(False)
         self.send_controls = QStackedWidget()
         self.send_controls.setFrameShape(QFrame.Shape.NoFrame)
@@ -1713,8 +1713,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def _set_chat_title(self, title):
         full = re.sub(r"^[•·]\s*", "", " ".join((title or "").split())).strip() or "新会话"
-        self.chat_title.setText(full if len(full) <= 20 else full[:20].rstrip("，,。.;； ")+"…")
-        self.chat_title.setToolTip(full)
+        shown = full if len(full) <= 20 else full[:20].rstrip("，,。.;； ")+"…"
+        self.chat_title.setText(shown)
+        self.chat_title.setToolTip(full if shown != full else "")
 
     def paintEvent(self, event):
         """Window ground: one sheet of paper (or the chosen photograph).
@@ -2060,7 +2061,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 输入被锁（正在执行 Skill）时发送本来就按不动，别把停止钮挤掉。
         staged = self._composer_has_content() and not self._input_locked
         controls.setCurrentWidget(send if (not self.busy or staged) else self.stop_button)
-        tip = "发送到当前任务 · 排队或引导 · Enter" if self.busy else "发送消息 · Enter"
+        tip = "补充发送 · Enter" if self.busy else "发送 · Enter"
         if send.toolTip() != tip:
             send.setToolTip(tip)
 
@@ -2125,7 +2126,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             thumbnail.clicked.connect(lambda _checked=False, image=image: preview_image(image, self))
             thumbnail.remove_requested.connect(lambda _=None, key=key: self._remove_file(key))
             theme.style_widget(thumbnail, "border:none; border-radius:9px; background:@field;")
-            thumbnail.setToolTip(image.name + " · 点击预览，悬停右上角 × 移除")
+            thumbnail.setToolTip(image.name)
             row.addWidget(thumbnail)
             self.attachment_layout.insertWidget(self.attachment_layout.count()-1, chip)
             self.file_chip_buttons.append(chip)
@@ -2455,11 +2456,12 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         芯片下半截连字一起露出来；随后一版把窗口压到 composer.top+POPUP_MARGIN，
         暗卡贴住输入卡顶边——代价是那圈**投影**（当年贴卡处累计约 37/255 黑）
         整段落进输入卡顶部，读起来就是"弹窗挡住了输入框"；于是窗口底边改停在
-        composer.top。2026-11-21 分层投影把环加宽到 16px 后，"窗口贴 composer.top"
-        会把卡面抬到 composer.top-16，芯片文字下沿整段露在弹层外面——只能回到
-        "卡面钉 composer.top-8"：窗口底边压进输入卡顶边 8px，但压进来的只有环里
-        **最外那段影子尖**（离卡 8px 处累计 48×(8/16)²≈12/255，向下 8px 渐隐到 0），
-        是分层投影落在下层内容上的正常形态，不再有当年那道 37/255 的灰带。
+        composer.top。2026-11-21 投影按参考稿重标定（环 12px、坠 3px、峰 26）后，
+        "窗口贴 composer.top"会把卡面抬到 composer.top-12，芯片文字下沿整段露在
+        弹层外面——回到"卡面钉 composer.top-8"：窗口底边压进输入卡顶边
+        POPUP_MARGIN-8 = 4px，但压进来的只有环里**最外那段影子尖**（离卡 4px 处
+        累计 26×(8/12)²≈12/255，向下 4px 渐隐到 0），是分层投影落在下层内容上的
+        正常形态，不再有当年那道 37/255 的灰带。
 
         横向：卡面左缘对齐输入卡左缘，窗口坐标先减掉自带的 POPUP_MARGIN 透明环。
         """
@@ -2487,28 +2489,27 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         """
         busy = bool(self.busy)
         goal = " ".join((self.goal_text or "").split())
-        goal_detail = (goal if len(goal) <= 11 else goal[:11] + "…") if goal else "设置或查看长期任务目标"
+        goal_detail = (goal if len(goal) <= 11 else goal[:11] + "…") if goal else ""
         skills = self._skill_count()
         connectors = self._connector_count()
         return [
-            {"icon": "file", "title": "文件", "detail": "图片、PDF、Word、Excel",
+            {"icon": "file", "title": "文件", "detail": "",
              "callback": self._choose_files, "enabled": not self._input_locked},
             None,
             {"icon": "goal", "title": "目标", "detail": goal_detail,
              "callback": self._edit_goal, "enabled": not busy},
             {"icon": "plan", "title": "计划",
-             "detail": "已开启，点击退出" if self.plan_mode else "进入或退出计划模式",
+             "detail": "点击退出" if self.plan_mode else "",
              "callback": self._toggle_plan_mode, "enabled": not busy,
              "state": "on" if self.plan_mode else None},
-            {"icon": "feedback", "title": "反馈", "detail": "发送关于当前会话的反馈",
+            {"icon": "feedback", "title": "反馈", "detail": "",
              "callback": self._send_feedback, "enabled": not busy},
             None,
             {"icon": "skill", "title": "技能",
-             "detail": f"{skills} 个可用" if skills else "暂无可用技能",
+             "detail": f"{skills} 个可用" if skills else "暂无技能",
              "submenu": self._show_skill_menu, "enabled": bool(skills) and not busy},
             {"icon": "connector", "title": "连接器",
-             "detail": (f"{connectors} 个工具服务" if connectors
-                        else "暂无连接器，点击添加"),
+             "detail": f"{connectors} 个工具服务" if connectors else "点击添加",
              "submenu": self._open_connector_settings},
         ]
 
@@ -2551,8 +2552,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 self, entries, None, heading="连接器",
                 add=self._add_connector, on_close=self._add_panel_closed,
                 on_resize=self._place_add_panel,
-                empty_hint="外部 MCP 工具服务能给 Agent 补上网页抓取、数据库、"
-                           "内部系统这类能力。点下面的「添加连接器」填启动命令或地址。")
+                empty_hint="暂无连接器，点击下方添加")
 
         self._open_add_panel(build, anchor or self.add_button)
 
@@ -2885,8 +2885,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     def _edit_goal(self):
         if self.busy:
             return
-        goal = self._ask_text("长期任务目标", self.goal_text, "描述你希望 CodePulse 持续关注的目标", "保存",
-                              multiline=True, hint="留空并保存可清除。")
+        goal = self._ask_text("长期任务目标", self.goal_text, "输入持续关注的目标", "保存",
+                              multiline=True, hint="留空可清除")
         if goal is None:
             return
         self.goal_text = goal
@@ -2914,8 +2914,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if not self.conversation.history:
             self._set_status("请先开始一个会话，再发送反馈")
             return
-        feedback = self._ask_text("反馈当前会话", "", "描述哪里需要调整", "发送",
-                                  multiline=True, hint="反馈会作为当前会话的消息发送。")
+        feedback = self._ask_text("反馈当前会话", "", "输入反馈内容", "发送",
+                                  multiline=True)
         if not feedback:
             return
         draft = self.input.toPlainText()
@@ -3127,14 +3127,13 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 selector.setText("Off" if disabled else "Default" if options else "Not supported")
             selector.setEnabled(bool(options) and not disabled)
             if disabled:
-                tooltip = '思考已关闭，可在模型设置中重新开启。'
+                tooltip = '思考已关闭'
             elif downgraded:
-                tooltip = (f"当前模型不支持「{REASONING_TITLES[requested]}」档，"
-                           f"实际按「{reasoning_title(config, level) or 'Default'}」发送。")
+                tooltip = f"不支持「{REASONING_TITLES[requested]}」，按「{reasoning_title(config, level) or 'Default'}」发送"
             elif not options:
-                tooltip = '当前模型接口没有可用的推理等级控制。'
+                tooltip = '不支持推理调节'
             else:
-                tooltip = '选择推理等级'
+                tooltip = '推理等级'
             selector.setToolTip(tooltip)
         self.provider_menu.refresh_summary()
 
@@ -6107,8 +6106,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         session_id = self.session_id
         if not session_id or self.conversation.history:
             return False
-        title = getattr(self, "chat_title", None)
-        title = (title.toolTip() if title is not None else "") or ""
+        # 标题只有被截断时才挂在 tooltip 上（`_set_chat_title`），短标题必须回落到
+        # 文字本身——只看 tooltip 会把「新任务」读成空串，空会话就再也丢不掉了。
+        title = (self._current_session_title() if getattr(self, "chat_title", None) is not None else "") or ""
         if title.strip() not in self.BLANK_SESSION_TITLES:
             return False
         # 输入框里有字、或者挂着附件，也算"有东西要留"：那不是空壳。

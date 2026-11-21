@@ -14,15 +14,15 @@ def new_command_registry() -> Registry:
     for name, description, aliases, arguments in (
         ("settings", "打开设置中心", ("config",), False),
         # 模型切换：面板在输入框上方（/model 无参数），带参数则按序号或名称直接切换。
-        ("model", "选择或切换对话使用的模型", ("models",), True),
-        ("mcp", "查看或管理 MCP 服务器", (), True),
+        ("model", "切换对话模型", ("models",), True),
+        ("mcp", "管理 MCP 服务", (), True),
         ("rewind", "恢复代码与对话检查点", (), False),
         # 性能挡位（能力模式）：桌面端放在输入框下拉里，终端用 Ctrl+G 选择器 +
         # 这条斜杠命令（两者共享同一份状态）。
-        ("capability", "查看或切换性能挡位：fast / balanced / thorough", ("cap",), True),
+        ("capability", "查看或切换性能挡位", ("cap",), True),
         # 图片粘贴：终端把 Ctrl+V 留给自己且只送文本，剪贴板里只有位图时没有入口，
         # 这条命令（与 Ctrl+P 同一实现）把图片存成文件、路径插进输入框。
-        ("paste", "把剪贴板里的图片存为文件并插入路径（Ctrl+P）", ("image", "img"), False),
+        ("paste", "粘贴剪贴板图片（Ctrl+P）", ("image", "img"), False),
     ):
         async def handler(ui, args="", command_name=name):
             ui.extension(command_name, args)

@@ -42,7 +42,7 @@ def fork_definition() -> Definition:
     """
     return Definition(
         name=FORK_NAME,
-        description="Fork 式子 Agent：继承父对话历史，在独立上下文里完成分配的任务",
+        description="继承当前对话并在独立上下文执行任务",
         model="inherit",
         max_turns=0,
         permission_mode="default",

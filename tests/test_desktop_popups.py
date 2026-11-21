@@ -619,11 +619,47 @@ def test_skill_panel_keeps_one_line_per_description(popup_owner):
     assert panel.rows[0].detail == long_text
     # 说明确实放不下：省略号这条路必须被走到。
     assert QFontMetricsF(panel.rows[0].detail_font).horizontalAdvance(long_text) > panel.rows[0]._text_width()
-    # 完整句子仍然读得到（tooltip / 无障碍描述）。
-    assert long_text in panel.rows[0].toolTip()
+    # 被截断的长说明只留正文在 tooltip 里；放得下的短说明不再弹多余气泡。
+    assert panel.rows[0].toolTip() == long_text
+    assert panel.rows[1].toolTip() == ""
     assert bool(panel.rows[0].accessibleDescription())
     assert panel.rows[0].height() == panel.rows[1].height() == ui_px(SKILL_ROW_HEIGHT)
     panel.close()
+    QApplication.processEvents()
+
+
+def test_builtin_skills_fit_one_line_without_tooltip_and_choice_rows_stay_quiet(popup_owner):
+    """内置技能说明不截断也不重复弹气泡；下拉选项行已展示全文，不再额外设 tooltip。"""
+    from codepulse.glass.controls import GlassChoicePopup, GlassSelector, SkillPanel
+    from codepulse.skills.catalog import BUILTIN_DIR
+    from codepulse.skills.parser import parse_skill_dir
+    from codepulse.skills.types import SkillSource
+
+    skills = [
+        {"name": meta.name, "detail": meta.description, "callback": lambda on: None}
+        for meta in (parse_skill_dir(d, SkillSource.BUILTIN).meta
+                     for d in sorted(BUILTIN_DIR.iterdir()) if d.is_dir())
+    ]
+    panel = SkillPanel(popup_owner, skills, 700,
+                       install=lambda: None, manage=lambda: None)
+    panel.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    panel.show()
+    QApplication.processEvents()
+    assert panel.rows and all(row.toolTip() == "" for row in panel.rows)
+    assert all(row.toolTip() == "" for row in panel.actions)
+    panel.close()
+
+    selector = GlassSelector("能力模式")
+    selector.setParent(popup_owner)
+    selector.addItem("快速", "fast", "简短直接")
+    popup = GlassChoicePopup(selector)
+    popup.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    popup.show()
+    QApplication.processEvents()
+    assert popup.rows[0].toolTip() == ""
+    assert popup.rows[0].accessibleDescription() == "简短直接"
+    popup.close()
+    selector.deleteLater()
     QApplication.processEvents()
 
 

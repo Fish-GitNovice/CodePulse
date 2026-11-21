@@ -87,29 +87,29 @@ def register_builtins(reg: Registry) -> None:
         Command("exit", "退出 CodePulse", Kind.UI, action("quit")),
         Command("plan", "进入规划模式", Kind.UI, plan),
         Command("do", "执行已确认的计划", Kind.PROMPT, execute),
-        Command("compact", "手动压缩对话上下文", Kind.UI, action("force_compact")),
-        Command("resume", "选择或恢复历史会话 [id]", Kind.UI, resume, ("r", "history", "sessions"), accepts_arguments=True),
-        Command("clear", "保留旧存档并开始新会话", Kind.UI, action("clear_and_new_session")),
+        Command("compact", "压缩对话上下文", Kind.UI, action("force_compact")),
+        Command("resume", "恢复历史会话 [id]", Kind.UI, resume, ("r", "history", "sessions"), accepts_arguments=True),
+        Command("clear", "开始新会话", Kind.UI, action("clear_and_new_session")),
         Command("help", "查看可用命令", Kind.LOCAL, help_command, ("?",)),
-        Command("status", "查看模式、用量、工具、记忆、模型和目录", Kind.LOCAL, status),
-        Command("memory", "查看记忆文件；rebuild / clear 管理记忆", Kind.LOCAL, memory, accepts_arguments=True, argument_kind=Kind.UI),
-        Command("permission", "查看权限模式；mode <名称> 切换模式", Kind.LOCAL, permission, accepts_arguments=True, argument_kind=Kind.UI),
-        Command("session", "查看当前会话标识与存档路径", Kind.LOCAL, session),
-        Command("schedules", "查看定时任务与结果；pause/resume/delete/run_now/continue_run <id>", Kind.LOCAL, handle_schedules, accepts_arguments=True, argument_kind=Kind.UI),
-        Command('continue', '查看或续做中断执行 [执行ID]；resolve 核对外部操作', Kind.LOCAL, handle_continue,
+        Command("status", "查看当前会话与系统状态", Kind.LOCAL, status),
+        Command("memory", "查看或管理记忆文件", Kind.LOCAL, memory, accepts_arguments=True, argument_kind=Kind.UI),
+        Command("permission", "查看或切换权限模式", Kind.LOCAL, permission, accepts_arguments=True, argument_kind=Kind.UI),
+        Command("session", "查看会话标识与路径", Kind.LOCAL, session),
+        Command("schedules", "查看与管理定时任务", Kind.LOCAL, handle_schedules, accepts_arguments=True, argument_kind=Kind.UI),
+        Command('continue', '查看或续做中断任务', Kind.LOCAL, handle_continue,
                 accepts_arguments=True, argument_kind=Kind.PROMPT),
         # /review 不是内置命令：由内置 review Skill（fork 模式）接管。
         # `allow <名称>` 确认项目级 Skill（skills/trust.py 的信任门）。
-        Command("skill", "列出已加载的 Skill；allow <名称> 确认项目级 Skill", Kind.LOCAL, handle_skill, accepts_arguments=True),
+        Command("skill", "列出或确认 Skill", Kind.LOCAL, handle_skill, accepts_arguments=True),
         # Hook 规则列表，按事件分组显示，末尾标加载来源；`allow <名称>` 确认
         # 项目级 shell / http 动作（hook/trust.py 的信任门）。
-        Command("hooks", "列出已加载的生命周期 Hook；allow <名称> 确认项目级动作", Kind.LOCAL, handle_hooks, accepts_arguments=True),
+        Command("hooks", "列出或确认生命周期 Hook", Kind.LOCAL, handle_hooks, accepts_arguments=True),
         # 子 Agent 角色与后台任务。
-        Command("agents", "列出可用的子 Agent 角色；allow <名称> 确认项目级定义", Kind.LOCAL, handle_agents),
+        Command("agents", "列出或确认子 Agent 角色", Kind.LOCAL, handle_agents),
         Command("teams", "打开团队窗口（Ctrl+T）", Kind.UI, teams, aliases=("team",)),
-        Command("tasks", "列出后台子 Agent 任务", Kind.LOCAL, handle_tasks),
-        Command("task", "查看或取消后台任务：/task info <id> | cancel <id>", Kind.LOCAL, handle_task, accepts_arguments=True),
+        Command("tasks", "列出后台任务", Kind.LOCAL, handle_tasks),
+        Command("task", "查看或取消后台任务", Kind.LOCAL, handle_task, accepts_arguments=True),
         # Git Worktree 隔离副本的手动管理。
-        Command("worktree", "管理隔离副本：create / list / enter / exit / remove", Kind.LOCAL, handle_worktree, accepts_arguments=True),
+        Command("worktree", "管理 Git 隔离副本", Kind.LOCAL, handle_worktree, accepts_arguments=True),
     ):
         reg.register(cmd)

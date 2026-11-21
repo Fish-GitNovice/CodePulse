@@ -1,6 +1,6 @@
 ---
 name: homework
-description: 完成课程练习、编程作业、实验报告与数据作业，按题目要求核对过程和交付文件
+description: 完成课程练习与实验作业
 mode: inline
 ---
 

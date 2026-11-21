@@ -262,3 +262,40 @@ def test_negative_wording_about_writing_stays_blocked(tmp_path):
     guard = RepairGuard('修好 billing.py 的问题，但不要写 diagnosis.md。', str(tmp_path))
     guard.observe_missing(str(tmp_path / 'diagnosis.md'))
     assert guard.block('write', {'path': 'diagnosis.md'}).code == 'missing_repair_target'
+
+
+def test_read_only_audit_and_json_deliverable_do_not_deadlock_on_output_keys_or_negated_modify(tmp_path):
+    """「读取 docs/ 与 src/ ... 禁止修改已有文件，生成根目录下的 audit_out.json」
+    或「检查 data/ 下的 CSV 与 config/nested.json（绝对不要修改这些源文件），生成 summary.json」
+    或「读取 docs/sla.md 与 data/corrupt.json ... 并输出 schedule.json（禁止修改输入文件）」：
+    否定修改禁令与输出 JSON schema 里的 snake_case 字段不能把交付物或只读输入文件锁死。
+    """
+    (tmp_path / 'config').mkdir()
+    nested = tmp_path / 'config/nested.json'
+    nested.write_text('{"a": [1, {"b": 2.5}], "flag": false}', encoding='utf-8')
+
+    g1 = RepairGuard(
+        '请读取 docs/ 与 src/ 下全部文件，完成合规与费率审计，并严格按以下规则生成根目录下的 audit_out.json：\n'
+        '1. JSON 顶层键包含 effective_rate、base_fee、tax_floor、top_risks。\n'
+        '2. 禁止修改 docs/ 或 src/ 下已有文件，仅在根目录生成 audit_out.json。',
+        str(tmp_path),
+    )
+    assert g1.block('write', {'path': 'audit_out.json'}) is None
+
+    g2 = RepairGuard(
+        '请检查 data/ 下的三个 CSV（empty.csv、bom_crlf.csv、bad_bytes.csv）与 config/nested.json'
+        '（绝对不要修改这些源文件），并在根目录生成 summary.json：\n'
+        '- nested_sum: 读取 config/nested.json，递归求和其中所有数值。\n'
+        '- flag_is_bool_false: config/nested.json 中 flag 是否严格为布尔 false。',
+        str(tmp_path),
+    )
+    g2.observe((str(nested), nested.read_text(encoding='utf-8')))
+    assert g2.block('write', {'path': 'summary.json'}) is None
+
+    g3 = RepairGuard(
+        '请读取 docs/sla.md 与 data/corrupt.json，严格按照 SLA 约束求解任务排期并输出 schedule.json'
+        '（禁止修改输入文件）。',
+        str(tmp_path),
+    )
+    assert g3.block('write', {'path': 'schedule.json'}) is None
+

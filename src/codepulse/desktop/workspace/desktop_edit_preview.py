@@ -306,7 +306,6 @@ class FileEditPreview(QFrame):
         self.code = EditCode(self)
         self.code.setObjectName('fileEditCode')
         self.code.setFont(text_font(PREVIEW_FONT_SIZE, mono=True))
-        self.code.setToolTip('行号对应本次编辑片段；删除行为原片段行号，新增行为新片段行号。')
         self.code.set_diff(self.rows, self.kinds)
         layout.addWidget(self.code)
         self.apply_theme()

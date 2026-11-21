@@ -91,7 +91,7 @@ class ApprovalCard(QWidget):
         self.allow_button.clicked.connect(self.accept)
         self.scope_button = QPushButton('⌄')
         self.scope_button.setAccessibleName('选择授权范围')
-        self.scope_button.setToolTip('选择允许本次或允许本会话')
+        self.scope_button.setToolTip('选择授权范围')
         self.scope_button.setFixedWidth(34)
         self.scope_button.clicked.connect(self.toggle_scope)
         PopupToggle.attach(self.scope_button, lambda: popup_open(self.popup), self.close_popup)
@@ -179,7 +179,7 @@ class ApprovalCard(QWidget):
             ('允许本次', self.accept),
             ('允许本会话', lambda: self.answer('allow_session')),
         ], width=190)
-        menu.rows[1].setToolTip('仅当前会话有效，保持当前操作的授权范围；切换会话后失效。')
+        menu.rows[1].setToolTip('仅当前会话有效')
         self.popup = menu
         def cleared():
             if self.popup is menu:

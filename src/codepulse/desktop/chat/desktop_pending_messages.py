@@ -47,11 +47,10 @@ class PendingMessageRow(QFrame):
         self.preview.setFont(control_font(13))
         self.preview.setMinimumWidth(0)
         self.preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.preview.setToolTip(message.text)
         theme.style_widget(self.preview, 'background:transparent; border:none; color:@ink;')
         layout.addWidget(self.preview, 1)
         self.guide_button = self._action('↪ 引导', lambda: guide(message))
-        self.guide_button.setToolTip('提交，作为当前任务的补充；不中断正在执行的工具')
+        self.guide_button.setToolTip('作为当前任务的补充发送')
         self.remove_button = self._action('删除', lambda: remove(message))
         self.edit_button = self._action('编辑消息', lambda: edit(message))
         self.refresh()
@@ -81,8 +80,10 @@ class PendingMessageRow(QFrame):
         self.updateGeometry()
 
     def _elide(self):
-        self.preview.setText(self.preview.fontMetrics().elidedText(
-            self._text, Qt.TextElideMode.ElideRight, max(0, self.preview.width())))
+        elided = self.preview.fontMetrics().elidedText(
+            self._text, Qt.TextElideMode.ElideRight, max(0, self.preview.width()))
+        self.preview.setText(elided)
+        self.preview.setToolTip(self.message.text if elided != self._text else "")
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

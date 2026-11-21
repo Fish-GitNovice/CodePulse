@@ -146,7 +146,6 @@ class AutomationPage(QWidget):
             spec = task['spec']
             item = QListWidgetItem(spec['name'] + '\n' + next_time(task))
             item.setData(Qt.ItemDataRole.UserRole, task['id'])
-            item.setToolTip(spec['name'] + '\n下次执行：' + (task['next_run_time'] or '—'))
             item.setSizeHint(QSize(180, 78))
             self.task_list.addItem(item)
             row = QWidget(objectName='taskListRow')

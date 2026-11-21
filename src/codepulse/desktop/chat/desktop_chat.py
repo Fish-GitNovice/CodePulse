@@ -43,7 +43,7 @@ from codepulse.desktop.theme.desktop_typography import BODY_SIZE, FONT_STACK, UI
 from codepulse.desktop.theme.desktop_popup import POPUP_INK, POPUP_MARGIN, POPUP_MUTED, POPUP_RULE, WhitePopup, paint_popup_shadow, popup_card_border
 from codepulse.desktop.chat.desktop_chat_code import (
     CODE_COLORS, CODE_HEADER_HEIGHT, CODE_KEYWORDS, CODE_TOKEN_RE, CODE_VERTICAL_PADDING,
-    CodeCardMixin, _isolated_emphasis, chat_font,
+    CodeCardMixin, MAJOR_DIVIDER_PROP, PRIORITY_TIER_PROP, _isolated_emphasis, chat_font,
 )
 
 
@@ -564,8 +564,76 @@ class ChatTextBrowser(_SelectableEditor, QTextBrowser):
                                             border="code_border")
             painter.end()
         super().paintEvent(event)
+        self._paint_block_accents(event.rect())
         # 下划线画在文字之上、只在指针压着的那条链接下面。
         self._paint_link_underline()
+
+    def _paint_block_accents(self, dirty_rect):
+        """Draw restrained vertical tier bars, quote rules and chapter hairlines."""
+        doc = self.document()
+        doc_layout = doc.documentLayout()
+        offset_x = self.horizontalScrollBar().value()
+        offset_y = self.verticalScrollBar().value()
+        viewport_w = self.viewport().width()
+        clip_top = dirty_rect.top()
+        clip_bottom = dirty_rect.bottom()
+        block = self.cursorForPosition(QPoint(0, max(0, clip_top))).block()
+        painter = None
+        tier_tokens = {'high': 'danger', 'medium': 'warning', 'low': 'faint'}
+        try:
+            while block.isValid():
+                bounds = doc_layout.blockBoundingRect(block).translated(-offset_x, -offset_y)
+                fmt = block.blockFormat()
+                top_edge = bounds.top() - fmt.topMargin()
+                if top_edge > clip_bottom:
+                    break
+                if bounds.bottom() >= clip_top:
+                    tier = fmt.property(PRIORITY_TIER_PROP)
+                    divider = fmt.boolProperty(MAJOR_DIVIDER_PROP)
+                    quote = fmt.intProperty(QTextFormat.Property.BlockQuoteLevel)
+                    if tier in tier_tokens or divider or quote:
+                        if painter is None:
+                            painter = QPainter(self.viewport())
+                            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                        if divider:
+                            rule_y = round(bounds.top() - max(8, fmt.topMargin() * .55))
+                            painter.fillRect(QRectF(bounds.left(), rule_y, max(0.0, viewport_w - bounds.left()), 1.0),
+                                             theme.token_color('divider'))
+                        if (tier in tier_tokens or quote) and block.layout().lineCount() > 0:
+                            text_layout = block.layout()
+                            first_line = text_layout.lineAt(0)
+                            char_font = (block.begin().fragment().charFormat().font().resolve(doc.defaultFont())
+                                         if not block.begin().atEnd() else self.font())
+                            metrics = QFontMetricsF(char_font)
+                            cap = metrics.capHeight() or metrics.ascent() * .72
+                            painter.setPen(Qt.PenStyle.NoPen)
+                            if tier in tier_tokens:
+                                bar_h = max(12.0, round(cap + 2))
+                                center_y = bounds.top() + first_line.y() + first_line.ascent() - cap / 2 + 1.0
+                                painter.setBrush(theme.token_color(tier_tokens[tier]))
+                                painter.drawRoundedRect(
+                                    QRectF(bounds.left(), center_y - bar_h / 2, 3.0, bar_h), 1.5, 1.5)
+                            if quote:
+                                last_line = text_layout.lineAt(text_layout.lineCount() - 1)
+                                prev_q = (block.previous().isValid()
+                                          and block.previous().blockFormat().intProperty(
+                                              QTextFormat.Property.BlockQuoteLevel))
+                                next_q = (block.next().isValid()
+                                          and block.next().blockFormat().intProperty(
+                                              QTextFormat.Property.BlockQuoteLevel))
+                                bar_top = (bounds.top() - 2.0 if prev_q
+                                           else bounds.top() + first_line.y() + first_line.ascent() - cap - 1.0)
+                                bar_bottom = (bounds.bottom() + fmt.bottomMargin() + 2.0 if next_q
+                                              else bounds.top() + last_line.y() + last_line.ascent()
+                                              + max(2.0, metrics.descent() * .5))
+                                painter.setBrush(theme.token_color('line_strong'))
+                                painter.drawRoundedRect(
+                                    QRectF(bounds.left() + 2, bar_top, 3.0, max(10.0, bar_bottom - bar_top)),
+                                    1.5, 1.5)
+                block = block.next()
+        finally:
+            if painter is not None:
+                painter.end()
 
     def inline_code_rects(self):
         """Diagnostic glyph bounds for wrapped inline code, without painted boxes."""
@@ -1479,7 +1547,7 @@ class ToolRecord(QFrame):
         if self.removed:
             parts.append(f'-{self.removed}')
         self.stats.setText(" ".join(parts))
-        self.stats.setToolTip(f"本次编辑片段：新增 {self.added} 行 / 删除 {self.removed} 行")
+        self.stats.setToolTip(f"+{self.added} / -{self.removed} 行")
         self.stats.show()
         self.toggle.set_inline_suffix(True)
 
@@ -3090,7 +3158,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.body.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.body.viewport().setAutoFillBackground(False)
         self.body.document().setDocumentMargin(0)
-        self.body.document().setIndentWidth(max(24, round(self.font_size * 1.8)))
+        self.body.document().setIndentWidth(typography.list_indent_width(self.font_size))
         self.body.setFont(chat_font())
         self.body.setProperty("codepulseAbsoluteTypography", True)
         self._sync_body_stylesheet()
@@ -3146,7 +3214,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.time_label.setSizePolicy(policy)
         theme.style_widget(self.time_label,
             "QLabel { color:@muted; font-size:12px; background:transparent; border:none; }")
-        self.time_label.setToolTip("时间未记录" if self.clock == "--:--" else "消息时间")
+        self.time_label.setToolTip("时间未记录" if self.clock == "--:--" else "")
         if role == "user":
             footer.addStretch()
         footer.setSpacing(0 if role == "user" else 8)
@@ -3204,7 +3272,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         button.setCursor(Qt.CursorShape.PointingHandCursor)
         button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         button.setAccessibleName("撤回这条补充")
-        button.setToolTip("模型读取之前可以撤回这条补充")
+        button.setToolTip("撤回补充")
         button.setFont(ui.ui_font(12))
         theme.style_widget(button, "QPushButton {background:transparent; border:none;"
                                    " color:@muted; font-size:12px; padding:0 6px;}"
@@ -3237,7 +3305,7 @@ class ChatMessage(CodeCardMixin, QWidget):
             Qt.AlignmentFlag.AlignRight if self.role == "user" else Qt.AlignmentFlag.AlignLeft))
         for image in images:
             thumbnail = ImageThumbnail(image_pixmap(image))
-            thumbnail.setToolTip(image.name + " · 点击预览")
+            thumbnail.setToolTip(image.name)
             thumbnail.setCursor(Qt.CursorShape.PointingHandCursor)
             theme.style_widget(thumbnail, "border:none; padding:0; background:transparent;")
             thumbnail.clicked.connect(lambda _checked=False, image=image: preview_image(image, self))
@@ -3412,6 +3480,7 @@ class ChatMessage(CodeCardMixin, QWidget):
             # 用户消息走同一条路径，目标色是当前主题墨色（见 `_recolor_text`）。
             self._sync_body_stylesheet()
             self._recolor_text()
+            self.body.viewport().update()
         self._show_elapsed = preferences.show_elapsed
         if self.activity is not None:
             self.activity.set_show_elapsed(self._show_elapsed)
@@ -3431,7 +3500,7 @@ class ChatMessage(CodeCardMixin, QWidget):
             cursor.mergeCharFormat(style)
             # Keep code spans monospace and existing bold/italic/error colours.
             self._normalize_text_fonts(0, self.body.document().characterCount()-1)
-            self.body.document().setIndentWidth(max(24, round(self.font_size * 1.8)))
+            self.body.document().setIndentWidth(typography.list_indent_width(self.font_size))
             if self._md_start is not None:
                 self._format_markdown_blocks(self.body.document(), 0, self.body.document().characterCount()-1)
                 self._style_markdown(0, self.body.document().characterCount()-1)
@@ -3514,7 +3583,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         generating = self.role == "assistant" and (
             self._generating or (self.activity is not None and self.activity.running))
         self.time_label.setText(self.clock)
-        self.time_label.setToolTip("时间未记录" if self.clock == "--:--" else "消息时间")
+        self.time_label.setToolTip("时间未记录" if self.clock == "--:--" else "")
         # 时间和复制入口都是消息的一部分，不再要求悬停或键盘聚焦。
         self.time_label.setVisible(True)
         self.copy_button.set_revealed(True)

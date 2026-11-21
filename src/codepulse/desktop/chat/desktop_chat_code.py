@@ -35,6 +35,32 @@ from codepulse.stream_markdown import PlainLabelStream, fence_blocks
 # Fallback status offset while a fence has not yet grown into a card.
 CODE_HEADER_HEIGHT = 22
 CODE_VERTICAL_PADDING = 12
+PRIORITY_TIER_PROP = QTextFormat.Property.UserProperty + 106
+MAJOR_DIVIDER_PROP = QTextFormat.Property.UserProperty + 107
+
+_PRIORITY_HIGH_RE = re.compile(
+    r'^(?:(?:高|紧急|严重)(?:优先级|风险)|Critical(?:\s*/\s*高优先级)?|High\s+Priority|P0(?:\b|[：:\s（(]))',
+    re.I,
+)
+_PRIORITY_MEDIUM_RE = re.compile(
+    r'^(?:(?:中|一般|重要)(?:优先级|风险)|Warning(?:\s*/\s*中优先级)?|Medium\s+Priority|P1(?:\b|[：:\s（(]))',
+    re.I,
+)
+_PRIORITY_LOW_RE = re.compile(
+    r'^(?:(?:低|轻微|次要)(?:优先级|风险)|Info(?:\s*/\s*低优先级)?|Low\s+Priority|P2(?:\b|[：:\s（(]))',
+    re.I,
+)
+
+
+def priority_tier(text: str) -> str | None:
+    """识别成熟报告中的严重度/优先级小节标题，返回 'high' / 'medium' / 'low'。"""
+    cleaned = text.strip().rstrip('：:').strip()
+    if not cleaned or len(cleaned) > 24 or cleaned[-1] in '。！？.!?；;':
+        return None
+    for tier, pattern in (('high', _PRIORITY_HIGH_RE), ('medium', _PRIORITY_MEDIUM_RE), ('low', _PRIORITY_LOW_RE)):
+        if pattern.match(cleaned):
+            return tier
+    return None
 
 # 代码块语法高亮底色（对应 VS Code Light 风格，参考用户提供的截图）。
 # 这里是"浅色档的字面量"，实际取色必须在绘制时过一遍 theme.color()——
@@ -466,7 +492,7 @@ class CodeCardMixin:
         是**片段**：片段的首块即便是标题，也要照常抬头，否则冻结进正文后它比
         定稿少一档上距，定稿时整段又要往下跳一次。
         """
-        document.setIndentWidth(max(24, round(self.font_size * 1.8)))
+        document.setIndentWidth(typography.list_indent_width(self.font_size))
         seen_lists = set()
         number_gutters = {}
         code_ranges = self._code_block_ranges(document=document)
@@ -480,6 +506,8 @@ class CodeCardMixin:
             separator = (not block.text() and cursor.currentTable() is None
                          and block.textList() is None and not in_code)
             layout.clearProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth)
+            layout.clearProperty(PRIORITY_TIER_PROP)
+            layout.clearProperty(MAJOR_DIVIDER_PROP)
             if separator:
                 layout.setTopMargin(0)
                 layout.setBottomMargin(0)
@@ -489,14 +517,17 @@ class CodeCardMixin:
                 continue
             level = layout.headingLevel()
             listing = block.textList()
+            quote_level = layout.intProperty(QTextFormat.Property.BlockQuoteLevel)
             # `**小节标题**`（整行加粗）按三级标题排：字号本来就是正文号，只加字重
             # 在中文黑体上读不出层级。见 `_standalone_bold`。
-            if not level and listing is None and not in_code and _standalone_bold(block):
+            if not level and listing is None and not in_code and not quote_level and _standalone_bold(block):
                 level = 3
             if cursor.currentTable() is None:
                 layout.setAlignment(Qt.AlignmentFlag.AlignLeft)
             layout.setTopMargin(0)
             layout.setBottomMargin(round(self.font_size * typography.CHAT_PARAGRAPH_GAP_RATIO))
+            layout.setLeftMargin(0)
+            layout.setRightMargin(0)
             line_height = typography.chat_line_height(self.font_size)
             if in_code:
                 line_height = self.font_size+10
@@ -506,10 +537,24 @@ class CodeCardMixin:
                 size = max(self.font_size + min_bump, round(
                     self.font_size * typography.CHAT_HEADING_SCALES.get(
                         level, typography.CHAT_HEADING_TAIL_SCALE)))
-                gap = round(self.font_size * (typography.CHAT_HEADING_LIFT_RATIO if level <= 2 else 1.1))
+                gap = round(self.font_size * typography.chat_heading_lift_ratio(level))
                 layout.setTopMargin(0 if at_start and block.position() == start else gap)
                 layout.setBottomMargin(round(self.font_size * typography.CHAT_HEADING_DROP_RATIO))
                 line_height = typography.chat_line_height(size)
+                tier = priority_tier(block.text())
+                if tier:
+                    layout.setProperty(PRIORITY_TIER_PROP, tier)
+                    layout.setLeftMargin(max(10, round(self.font_size * .68)))
+                elif level == 2 and not (at_start and block.position() == start):
+                    previous = block.previous()
+                    while previous.isValid() and not previous.text().strip():
+                        previous = previous.previous()
+                    if not previous.isValid() and document is not self.body.document():
+                        previous = self.body.document().lastBlock()
+                        while previous.isValid() and not previous.text().strip():
+                            previous = previous.previous()
+                    if previous.isValid() and previous.blockFormat().headingLevel() not in (1, 2):
+                        layout.setProperty(MAJOR_DIVIDER_PROP, True)
                 # Markdown's relative FontSizeAdjustment wins over pixel size.
                 # Remove it from each run, preserving links and inline emphasis.
                 runs = []
@@ -527,14 +572,44 @@ class CodeCardMixin:
                     cursor.setPosition(position)
                     cursor.setPosition(position+length, QTextCursor.MoveMode.KeepAnchor)
                     cursor.setCharFormat(emphasis)
-            elif listing is not None:
-                # 列表是长回复里唯一的分条手段：项与项之间要留缝（否则读成一串
-                # 折行的句子），整块结束也要按时退回段间距，别把下一段吸住。
-                layout.setTopMargin(1)
-                following = block.next()
-                layout.setBottomMargin(round(self.font_size * .3)
-                                        if following.isValid() and following.textList()
+            elif quote_level and not in_code:
+                layout.setLeftMargin(typography.quote_indent_width(self.font_size) + (quote_level - 1) * 10)
+                layout.setRightMargin(8)
+                prev_block = block.previous()
+                if not prev_block.isValid() and document is not self.body.document():
+                    prev_block = self.body.document().lastBlock()
+                    while prev_block.isValid() and not prev_block.text().strip():
+                        prev_block = prev_block.previous()
+                prev_quote = (prev_block.isValid()
+                              and prev_block.blockFormat().intProperty(QTextFormat.Property.BlockQuoteLevel))
+                next_quote = (block.next().isValid()
+                              and block.next().blockFormat().intProperty(QTextFormat.Property.BlockQuoteLevel))
+                layout.setTopMargin(0 if prev_quote or (at_start and block.position() == start)
+                                    else round(self.font_size * .25))
+                layout.setBottomMargin(round(self.font_size * typography.CHAT_QUOTE_GAP_RATIO)
+                                        if next_quote
                                         else round(self.font_size * typography.CHAT_PARAGRAPH_GAP_RATIO))
+                quote_ink = theme.token_color('ink_soft')
+                ink_color = theme.color(typography.INK)
+                runs = []
+                iterator = block.begin()
+                while not iterator.atEnd():
+                    fragment = iterator.fragment()
+                    if fragment.isValid():
+                        fmt = fragment.charFormat()
+                        if (not fmt.isAnchor() and not fmt.fontFixedPitch()
+                                and fmt.foreground().color() == ink_color):
+                            runs.append((fragment.position(), fragment.length(), fmt))
+                    iterator += 1
+                for position, length, fmt in runs:
+                    fmt.setForeground(quote_ink)
+                    cursor.setPosition(position)
+                    cursor.setPosition(position + length, QTextCursor.MoveMode.KeepAnchor)
+                    cursor.setCharFormat(fmt)
+            elif listing is not None:
+                # 列表是长回复里主要的分条手段：遵循格式塔分组（父贴近子、同级拉开、末项退回段间距）。
+                layout.setTopMargin(1)
+                layout.setBottomMargin(typography.list_item_bottom_margin(self.font_size, block))
                 # Qt measures a single space glyph for its marker gap, ignoring
                 # word/letter spacing. Stretch the marker-only space advance;
                 # disc/circle geometry uses line height and stays circular.
@@ -542,10 +617,14 @@ class CodeCardMixin:
                 identity = listing.objectIndex()
                 list_style = listing.format().style()
                 unordered = list_style in {QTextListFormat.Style.ListDisc, QTextListFormat.Style.ListCircle, QTextListFormat.Style.ListSquare}
-                marker_font = self._body_font()
                 if unordered:
+                    marker_font = text_font(max(11, round(self.font_size * .85)),
+                                            family=self.font_family, scaled=False)
                     space = QFontMetricsF(marker_font).horizontalAdvance(" ")
                     marker_font.setStretch(round(100 * max(10, self.font_size * .7) / max(1, space)))
+                else:
+                    marker_font = self._body_font()
+                    typography.apply_font_weight(marker_font, 400)
                 marker.setFont(marker_font)
                 marker.setForeground(theme.color(typography.INK))
                 cursor.setBlockCharFormat(marker)

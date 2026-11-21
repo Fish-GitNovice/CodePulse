@@ -136,7 +136,7 @@ class GitView:
         branch.addWidget(self.branch, 1)
         self.sync = QPushButton('同步')
         self.sync.setObjectName('gitQuietButton')
-        self.sync.setToolTip('选择获取、快进拉取或推送')
+        self.sync.setToolTip('获取 / 拉取 / 推送')
         self.sync.clicked.connect(self.sync_menu)
         set_ui_height(self.sync, 28)
         branch.addWidget(self.sync)
@@ -501,10 +501,9 @@ class GitView:
         if root is None:
             return
         dialog = FormDialog(self, '初始化 Git 仓库', width=400,
-                            hint=f'在「{root.name}」里创建一个空仓库，之后就能逐文件暂存、提交和同步。')
+                            hint=f'在「{root.name}」初始化 Git 仓库。')
         dialog.add_body(self._path_card(root))
-        dialog.add_body(self._note('目录里的文件不会被改动、移动或删除；已有文件会先显示为未跟踪。\n'
-                                   '第一次提交之前，随时可以在「…」菜单里撤销。'))
+        dialog.add_body(self._note('不会改动已有文件，首次提交前可撤销。'))
         dialog.footer.addStretch(1)
         dialog.add_footer('取消', dialog.reject, 'outline')
         dialog.add_footer('初始化', lambda: (dialog.accept(), self.perform('git_init', {})), 'primary')
@@ -516,10 +515,9 @@ class GitView:
         if root is None:
             return
         dialog = FormDialog(self, '撤销初始化', width=400,
-                            hint='这个仓库还没有任何提交，撤销只会删掉 .git 元数据目录。')
+                            hint='仅删除 .git 目录，保留文件。')
         dialog.add_body(self._path_card(root))
-        dialog.add_body(self._note('目录里的文件保持原样；撤销后不再被当作仓库，可以重新初始化。\n'
-                                   '因为没有任何提交，删除后无法找回。'))
+        dialog.add_body(self._note('暂无提交记录，删除后无法恢复。'))
         dialog.footer.addStretch(1)
         dialog.add_footer('取消', dialog.reject, 'outline')
         dialog.add_footer('删除 .git', lambda: (dialog.accept(), self._submit(

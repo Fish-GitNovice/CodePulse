@@ -17,26 +17,27 @@ from codepulse.desktop.theme.desktop_tooltip import anchored_position
 from codepulse.desktop.theme.desktop_typography import BODY_SIZE, LIGHT_MUTED, SIDEBAR_TITLE_SIZE, apply_font_weight, control_font, ui_px, ui_scale, remember_font
 
 
-# 窗口边缘到卡片的透明环 = 投影的可用宽度。2026-11-21 用户要求弹层读成
-# "悬浮在内容之上的一层"（参考稿：影子宽而软、往下坠）——8px 的环只够画一圈
-# 贴边细影，加宽到 16px 才放得下整套层次投影。布局内边距、卡面对齐的定位
-# 数学都从本常量推导，改这里即全线生效；个别按窗口边定位的调用点见各自
-# 的 POPUP_MARGIN 补偿注释。
-POPUP_MARGIN = 16
+# 窗口边缘到卡片的透明环 = 投影的可用宽度。参考稿（2026-11-21）的浮层边缘是
+# 一圈**轻而短**的灰晕（约 8~12px、贴卡处 5~8% 黑）加一道浅灰描边——8px 的环画
+# 不开这套衰减，16px 又会让影子重成一坨泛光（用户两轮反馈后标定到 12px）。
+# 布局内边距、卡面对齐的定位数学都从本常量推导，改这里即全线生效；个别按
+# 窗口边定位的调用点见各自的 POPUP_MARGIN 补偿注释。
+POPUP_MARGIN = 12
 POPUP_ROW_HEIGHT = 30
 POPUP_MAX_WIDTH = 320
 # 投影相对卡片向下的坠量：层次感主要来自"影子整体往下沉"——上缘短、下缘长，
-# 卡片才像被托在半空而不是贴在纸面（2026-11-21 分层要求）。
-SHADOW_DROP = 4
+# 卡片才像被托在半空而不是贴在纸面（参考稿的底边晕比顶边略长一截）。
+SHADOW_DROP = 3
 
 
-def paint_popup_shadow(painter, surface, radius, *, ring=POPUP_MARGIN, peak=48):
+def paint_popup_shadow(painter, surface, radius, *, ring=POPUP_MARGIN, peak=26):
     """在卡片四周的透明环里画柔和投影；卡片本体由调用方接着画。
 
     `surface` 是卡片矩形，`ring` 是窗口边缘到卡片的透明环宽度。做法是沿环宽
     画一圈圈 1px 的同心圆角矩形，每层的透明度让**累计**覆盖度沿外向内按平方
     曲线上升（逐层做差，telescoping）——肉眼看是一条平滑衰减的模糊影子，
-    而不是一圈圈色带。贴卡处的累计不透明度约 peak×0.88（ring=16）。
+    而不是一圈圈色带。贴卡处的累计不透明度约 peak×0.84（ring=12）≈ 22/255，
+    对齐参考稿那圈"看得见但不压内容"的轻晕（2026-11-21 用户标定）。
 
     `WhitePopup` / `HoverCard` / `RoundedMenu`（desktop_menu）三处共用这一套，
     新浮层不要再自己写阴影循环：各处影子深浅不一，同一个界面读起来就不是

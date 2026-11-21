@@ -420,7 +420,7 @@ class ProviderEditor:
         self._id = QLineEdit()
         self._id.setObjectName("providerId")
         self._id.setPlaceholderText("acme-gateway")
-        self._id.setToolTip("以小写字母开头，可使用数字、连字符、下划线和点。")
+        self._id.setToolTip("以小写字母开头，支持数字、-、_、.")
         self._id_group = self._field(layout, "Provider ID", self._id)
         self._display_name = QLineEdit()
         self._display_name.setObjectName("providerDisplayName")
@@ -478,7 +478,7 @@ class ProviderEditor:
         self._test_button = action("测试连接", self._test_connection)
         self._test_button.setObjectName("providerTestConnection")
         self._test_button.setMinimumHeight(38)
-        self._test_button.setToolTip("用当前地址与密钥发一次真实请求")
+        self._test_button.setToolTip("发送测试请求")
         keys.addWidget(self._test_button)
         self._key_group = self._field(layout, "API 密钥", key_row)
         # 环境变量提示直接写在密钥框下面：藏进 tooltip 的话，用户只会看到
@@ -519,7 +519,7 @@ class ProviderEditor:
         self._fetch = QPushButton("获取可用模型")
         self._fetch.setObjectName("providerLink")
         self._fetch.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._fetch.setToolTip("向接口请求一次模型清单")
+        self._fetch.setToolTip("获取可用模型列表")
         self._fetch.clicked.connect(self._fetch_models)
         catalog_heading.addWidget(self._fetch)
         layout.addLayout(catalog_heading)
@@ -531,7 +531,7 @@ class ProviderEditor:
         layout.addWidget(self._catalog_hint)
         # 空目录用一块虚线占位撑住这段的高度：空着的时候也得让人看懂
         # "现在模型选择器里什么都没有，但目录外的 ID 照样能发"。
-        self._catalog_empty = QLabel("模型选择器中将不显示任何模型；目录外 ID 仍可直接发送。")
+        self._catalog_empty = QLabel("目录为空；目录外 ID 仍可直接发送。")
         self._catalog_empty.setObjectName("providerCatalogEmpty")
         self._catalog_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._catalog_empty.setWordWrap(True)
@@ -751,7 +751,7 @@ class ProviderEditor:
 
         self._custom_protocol = QCheckBox("自定义协议")
         self._custom_protocol.setObjectName("providerCustomProtocol")
-        self._custom_protocol.setToolTip("地址原样使用，不再自动去掉末尾的 /chat/completions")
+        self._custom_protocol.setToolTip("保留完整接口地址")
         self._custom_protocol.setChecked(bool(getattr(editing, "use_custom_protocol", False)))
         layout.addWidget(self._custom_protocol)
 
@@ -925,12 +925,10 @@ class ProviderEditor:
         self._base_url.setReadOnly(readonly)
         self._base_group.setVisible(not readonly)
         if readonly and preset is not None and preset.base_url:
-            self._base_url.setToolTip(
-                f"该供应商的接口地址固定为 {preset.base_url}；如需改用中转站，请切换到「自定义」。")
+            self._base_url.setToolTip(f"固定地址：{preset.base_url}")
             self._preset.setToolTip(f"接口地址：{preset.base_url}")
         else:
-            self._base_url.setToolTip(
-                "填写 OpenAI 兼容端点；直接粘完整对话地址也可以，保存时会自动去掉 /chat/completions。")
+            self._base_url.setToolTip("填写兼容 API 地址")
             self._preset.setToolTip("")
 
     def _sync_custom_section(self, preset):
@@ -1142,17 +1140,17 @@ class ProviderEditor:
         detected = bool(env_name and os.environ.get(env_name, '').strip())
         if self._api_key.text().strip():
             state = '明文显示' if self._api_key.echoMode() == QLineEdit.EchoMode.Normal else '已隐藏'
-            message = f"支持 ${{环境变量名}}，当前密钥{state}。"
+            message = f"当前{state}，支持 ${{环境变量名}}"
             hint, warning = "", False
         elif preset and not preset.api_key_required:
-            message = "本地服务不要求 API 密钥。"
+            message = "本地服务无需密钥"
             hint, warning = "", False
         elif preset and detected:
-            message = f"已检测到环境变量 {env_name}。"
-            hint, warning = f"已检测到环境变量 {env_name}，可以留空。", False
+            message = f"已检测到 {env_name}"
+            hint, warning = f"已检测到 {env_name}，可留空", False
         else:
-            message = f"填写 API 密钥，或设置环境变量 {env_name}。" if preset else "支持 ${环境变量名} 引用。"
-            hint = (f"未检测到环境变量 {env_name}；填写密钥即可继续。"
+            message = f"填写密钥或设置 {env_name}" if preset else "支持 ${环境变量名}"
+            hint = (f"未检测到 {env_name}，请填写密钥"
                     if preset and preset.api_key_required and env_name else "")
             warning = bool(hint)
         self._api_key.setToolTip(message)
@@ -1284,7 +1282,7 @@ class ProviderEditor:
         ident.setMinimumHeight(30)
         ident.setPlaceholderText("模型 ID")
         ident.setMinimumWidth(0)
-        ident.setToolTip("真正发给接口的模型 ID，例如 glm-5.2")
+        ident.setToolTip("接口模型 ID")
         ident.editingFinished.connect(lambda field=ident, old=model: self._rename_model(old, field))
         box.addWidget(ident, 5)
 
@@ -1293,7 +1291,7 @@ class ProviderEditor:
         label.setMinimumHeight(30)
         label.setPlaceholderText("显示名称")
         label.setMinimumWidth(0)
-        label.setToolTip(label.text() + "（只影响界面显示，留空则按模型 ID 自动生成）")
+        label.setToolTip(label.text() or "留空按模型 ID 生成")
         label.textEdited.connect(lambda text, field=label: field.setToolTip(text))
         label.textEdited.connect(lambda text, key=model: self._remember_model_label(key, text))
         box.addWidget(label, 5)
@@ -1348,7 +1346,7 @@ class ProviderEditor:
             field.setMinimumHeight(30)
             field.setMinimumWidth(0)
             field.setPlaceholderText("按模型自动推断")
-            field.setToolTip(f"{title}（留空表示按模型自动推断）")
+            field.setToolTip(f"{title}，留空自动推断")
             field.textChanged.connect(
                 lambda text, name=model, slot=key: self._remember_capacity(name, slot, text))
             self._capacity_fields[(model, key)] = field
@@ -1874,8 +1872,8 @@ class ProviderEditorPanel(QFrame):
 
     MODES = (("preset", "第三方模型提供商"), ("custom", "自定义模型 API"))
     HINTS = {
-        "preset": "从内置目录中选择 OpenAI、Anthropic、Kimi 等提供商，填入其 API 密钥即可使用。",
-        "custom": "连接中转站、自部署服务或其他兼容 OpenAI / Anthropic 协议的接口，需填写 API 地址、协议和模型。",
+        "preset": "选择内置提供商并填入 API 密钥。",
+        "custom": "接入自定义 API 地址、协议与模型。",
     }
 
     def __init__(self, parent, *, existing, editing=(), credential=None,

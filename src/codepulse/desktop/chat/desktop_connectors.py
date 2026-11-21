@@ -62,9 +62,9 @@ class ConnectorEditorDialog:
         if editing:
             hint = mcp_transport_summary(config)
         else:
-            hint = "外部 MCP 工具服务，连接后它的工具会出现在对话里。"
+            hint = "添加外部 MCP 工具服务。"
         if storage:
-            hint = f"{hint}\n保存到{'用户级' if origin == 'user' else '项目级'}配置：{storage}"
+            hint = f"{hint}\n{'用户级' if origin == 'user' else '项目级'}：{storage}"
         dialog = FormDialog(parent, title, hint=hint, width=440)
         dialog.setObjectName("connectorEditor")
         dialog.setProperty("connectorName", name)
@@ -76,7 +76,7 @@ class ConnectorEditorDialog:
         if editing:
             # 改名字等于换一个连接器（旧条目会留在配置里变成孤儿），编辑时只读。
             name_field.editor.setReadOnly(True)
-            name_field.setToolTip("名称创建后不可修改；需要改名请移除后重新添加。")
+            name_field.setToolTip("名称不可修改")
         dialog.add_body(name_field)
 
         kind = QComboBox(dialog)

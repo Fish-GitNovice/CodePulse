@@ -179,13 +179,13 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
                     )
                 with Vertical(id="settings-main"):
                     yield Static("模型与连接", id="settings-heading")
-                    yield Static("选择 CodePulse 对话使用的模型。API key 仍由配置文件或环境变量管理。", id="settings-description")
+                    yield Static("选择默认对话模型。", id="settings-description")
                     with VerticalScroll(id="settings-pages"):
                         with Vertical(classes="settings-page -visible", id="page-model"):
                             with Horizontal(classes="setting-row"):
                                 with Vertical(classes="setting-copy"):
                                     yield Static("默认模型", classes="setting-label")
-                                    yield Static("切换模型会在确认后清空当前会话。", classes="setting-note")
+                                    yield Static("切换模型后清空当前会话。", classes="setting-note")
                                 yield Select(
                                     [(model, index) for index, (_name, model) in enumerate(self._providers)],
                                     value=self._provider_index,
@@ -196,27 +196,27 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
                             with Horizontal(classes="setting-row"):
                                 with Vertical(classes="setting-copy"):
                                     yield Static("Token 用量", classes="setting-label")
-                                    yield Static("在底部状态栏显示本轮 token 统计。", classes="setting-note")
+                                    yield Static("状态栏显示本轮 Token 统计。", classes="setting-note")
                                 yield Checkbox("显示", value=self._show_usage, id="usage")
                             with Horizontal(classes="setting-row"):
                                 with Vertical(classes="setting-copy"):
                                     yield Static("回复耗时", classes="setting-label")
-                                    yield Static("回复完成后显示本轮耗时。", classes="setting-note")
+                                    yield Static("显示单轮响应耗时。", classes="setting-note")
                                 yield Checkbox("显示", value=self._show_elapsed, id="elapsed")
                             with Horizontal(classes="setting-row"):
                                 with Vertical(classes="setting-copy"):
                                     yield Static("思考过程", classes="setting-label")
-                                    yield Static("流式显示模型推理（需模型支持扩展思考）。", classes="setting-note")
+                                    yield Static("展示模型思考过程。", classes="setting-note")
                                 yield Checkbox("显示", value=self._show_thinking, id="thinking")
                             with Horizontal(classes="setting-row"):
                                 with Vertical(classes="setting-copy"):
                                     yield Static("流式动画", classes="setting-label")
-                                    yield Static("关闭后模型输出收到即显示，不做逐字揭示。", classes="setting-note")
+                                    yield Static("关闭后直接显示内容。", classes="setting-note")
                                 yield Checkbox("启用", value=self._stream_animation, id="stream-animation")
                             with Horizontal(classes="setting-row"):
                                 with Vertical(classes="setting-copy"):
                                     yield Static("工具权限模式", classes="setting-label")
-                                    yield Static("控制写入文件和执行命令前是否需要确认。", classes="setting-note")
+                                    yield Static("文件修改与命令授权方式。", classes="setting-note")
                                 yield Select(
                                     [(f"{MODE_LABELS[mode]}（{MODE_DESCRIPTIONS[mode]}）", mode) for mode in PERMISSION_MODES],
                                     value=getattr(self, "_permission_mode", "default"), allow_blank=False, id="permission-mode",
@@ -225,7 +225,7 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
                             with Horizontal(classes="setting-row"):
                                 with Vertical(classes="setting-copy"):
                                     yield Static("CodePulse 主题", classes="setting-label")
-                                    yield Static("只影响 CodePulse，不修改宿主终端。", classes="setting-note")
+                                    yield Static("仅作用于 CodePulse 界面。", classes="setting-note")
                                 yield Select(
                                     [("跟随宿主终端", "system"), ("CodePulse 深色", "dark"), ("CodePulse 浅色", "light")],
                                     value=self._theme,
@@ -237,7 +237,7 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
                             with Vertical(id="tool-grid"):
                                 for name in BUILTIN_TOOLS:
                                     yield Checkbox(tool_label(name), value=name in self._enabled_tools, id=f"tool-{name}")
-                            yield Static("关闭工具后，模型本轮不会收到对应工具，也无法调用它。", classes="setting-note")
+                            yield Static("关闭后模型将不再调用对应工具。", classes="setting-note")
                     with Horizontal(id="settings-footer"):
                         yield Static("? 帮助   Esc 返回   ↑/↓ 移动   Enter 打开   Ctrl+S 保存", id="settings-hints")
 
@@ -252,10 +252,10 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
 
     def _show_page(self, page: str) -> None:
         titles = {
-            "model": ("模型与连接", "选择 CodePulse 对话使用的模型。API key 仍由配置文件或环境变量管理。"),
-            "chat": ("对话行为", "控制 Agent 循环、token 状态和回复完成提示。"),
-            "appearance": ("界面外观", "调整 CodePulse 自己的界面主题，不会改变宿主终端。"),
-            "tools": ("工具权限", "选择 CodePulse 在对话中可以读取、修改和搜索的资源。"),
+            "model": ("模型与连接", "选择默认对话模型。"),
+            "chat": ("对话行为", "调整用量、耗时、思考展示与权限。"),
+            "appearance": ("界面外观", "调整 CodePulse 界面主题。"),
+            "tools": ("工具权限", "管理对话中可调用的内置工具。"),
         }
         title, description = titles[page]
         self.query_one("#settings-heading", Static).update(title)

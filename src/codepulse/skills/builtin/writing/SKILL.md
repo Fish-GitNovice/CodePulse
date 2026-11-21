@@ -1,6 +1,6 @@
 ---
 name: writing
-description: 写作、润色、翻译、总结和改写，按受众、语气及篇幅直接交付内容
+description: 写作、润色、翻译与改写
 mode: inline
 ---
 

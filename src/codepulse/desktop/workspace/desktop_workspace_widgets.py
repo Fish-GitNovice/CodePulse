@@ -377,7 +377,7 @@ class WorkbenchHome(QFrame):
             item = QListWidgetItem(icon(artifact_icon(path), theme.token('muted'), self.devicePixelRatioF(), 20), path.name)
             item.setSizeHint(QSize(0, 32))
             item.setData(Qt.ItemDataRole.UserRole, path)
-            item.setToolTip(f'{path}\n{file_size(path)}')
+            item.setToolTip(f'{path} · {file_size(path)}')
             self.artifact_list.addItem(item)
         self.artifact_list.setFixedHeight(min(230, max(40, len(paths) * 42)))
         self.artifact_section.setVisible(bool(paths))

@@ -60,11 +60,13 @@ def _project_with_plaintext_key(tmp_path: Path) -> Path:
 
 def test_run_output_is_masked_before_it_enters_the_conversation(tmp_path):
     """`run cat .codepulse/config.yaml` 是最好用的外带手段，输出必须已掩码。"""
+    import os
     project = _project_with_plaintext_key(tmp_path)
     secret_guard.register_secret(FAKE_KEY)  # 等价于配置加载时登记
 
     tool = Bash(project)
-    result = asyncio.run(tool.execute({"command": "cat .codepulse/config.yaml"}))
+    cmd = "type .codepulse\\config.yaml" if os.name == "nt" else "cat .codepulse/config.yaml"
+    result = asyncio.run(tool.execute({"command": cmd}))
     assert FAKE_KEY not in result.content
     assert "[redacted]" in result.content
     # `run` 用结构化字段告知"改写过"，与 `read` 的尾注是两种表达，都要在。
@@ -85,6 +87,7 @@ def test_run_cat_env_is_masked_by_key_shape(tmp_path):
     `.env` 里的写法是 `DB_PASSWORD=...`、`OPENAI_API_KEY=...`，键名带前后缀。
     只认裸 `password` 的正则在这里一个都认不出，等于文件侧拦、内容侧漏。
     """
+    import os
     (tmp_path / ".env").write_text(
         "DB_PASSWORD=hunter2hunter2abc\n"
         "OPENAI_API_KEY=abcdef1234567890\n"
@@ -93,7 +96,8 @@ def test_run_cat_env_is_masked_by_key_shape(tmp_path):
         encoding="utf-8",
     )
     tool = Bash(tmp_path)
-    result = asyncio.run(tool.execute({"command": "cat .env"}))
+    cmd = "type .env" if os.name == "nt" else "cat .env"
+    result = asyncio.run(tool.execute({"command": cmd}))
     for secret in ("hunter2hunter2abc", "abcdef1234567890", "S3cr3tV4lue12345"):
         assert secret not in result.content, secret
     # 不带凭据语义的键保持原样，否则整份 .env 会被涂花。

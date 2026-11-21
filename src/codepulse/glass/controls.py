@@ -700,7 +700,7 @@ class GlassChoiceRow(QPushButton):
         self.setFixedHeight(max(ui_px(48), ui_px(32) + round(bounds.height())) if description else ui_px(POPUP_ROW_HEIGHT))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(title)
-        self.setToolTip(title + ("\n" + description if description else ""))
+        self.setAccessibleDescription(description)
         self.clicked.connect(lambda: popup.choose(index))
 
     def paintEvent(self, event):
@@ -1547,11 +1547,11 @@ class SkillRow(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(title)
         self.setAccessibleDescription(detail)
-        self.setToolTip(title + ("\n" + detail if detail else ""))
         # 宽度由面板给：QPushButton 的 sizeHint 跟着文本走，一条长描述能把卡片
         # 撑得比屏幕还宽。
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._content_width = content_width
+        self._sync_tooltip()
         self.setFixedHeight(self.preferred_height())
         # `on_pick` 是"就地翻转"的路子（技能行）：面板不收起，用户能连着挑
         # 好几个。不给就走 `choose`——动作行（添加/管理）点完就该关。
@@ -1578,6 +1578,19 @@ class SkillRow(QPushButton):
         # 固定行高：说明单行省略以后，行高与文本长度无关——这也是列表整齐的
         # 前提（`_whole_rows_height` 按固定高度累加，不会出现半行）。
         return ui_px(SKILL_ACTION_HEIGHT if not self.detail else SKILL_ROW_HEIGHT)
+
+    def _sync_tooltip(self):
+        if not self.detail:
+            self.setToolTip("")
+            return
+        reserve = ui_px(22) if self.active else 0
+        available = max(1.0, self._text_width() - reserve)
+        clipped = QFontMetricsF(self.detail_font).horizontalAdvance(self.detail) > available
+        self.setToolTip(self.detail if clipped else "")
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_tooltip()
 
     def enterEvent(self, event):
         # enter/leave 只当重绘触发器：底色画不画由 `_pointer_over` 现算。子卡
@@ -1865,6 +1878,7 @@ class SkillPanel(GlassPopup):
         typing = self.search.hasFocus()
         result = callback(wanted)
         row.active = wanted if result is None else bool(result)
+        row._sync_tooltip()
         row.update()
         self._sync_heading()
         # 正在搜索框里筛技能的人，点一行只是想装它：焦点别被按钮抢走，
@@ -1998,7 +2012,7 @@ class ConnectorRow(QPushButton):
         self.setFont(self.title_font)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(self.name)
-        self.setAccessibleDescription(self._tip_text())
+        self.setAccessibleDescription(self._accessible_text())
         self.setToolTip(self._tip_text())
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         set_ui_height(self, CONNECTOR_ROW_HEIGHT)
@@ -2011,16 +2025,11 @@ class ConnectorRow(QPushButton):
         self.setFixedHeight(ui_px(CONNECTOR_ROW_HEIGHT))
 
     def _tip_text(self):
-        lines = [self.name]
-        detail = f"{self.origin_label} · {self.detail}" if self.origin_label else self.detail
-        if detail:
-            lines.append(detail)
-        if self.status:
-            lines.append("状态：" + self.status)
-        else:
-            lines.append("当前：" + self.state_text())
-        lines.append("点右侧开关切换启用 · 点行其它位置配置")
-        return "\n".join(lines)
+        return " · ".join(part for part in (self.detail, self.status) if part)
+
+    def _accessible_text(self):
+        status = self.status or self.state_text()
+        return " · ".join(part for part in (self.origin_label, self.detail, status) if part)
 
     def state_text(self):
         return _CONNECTOR_STATE_TEXT[self.enabled]
@@ -2274,7 +2283,7 @@ class ConnectorPanel(GlassPopup):
             if status is not None:
                 row.status = status
             row.setToolTip(row._tip_text())
-            row.setAccessibleDescription(row._tip_text())
+            row.setAccessibleDescription(row._accessible_text())
             row.update()
         self._sync_heading()
 

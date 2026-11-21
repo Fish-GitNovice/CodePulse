@@ -230,7 +230,7 @@ class TaskForm(QWidget):
             self.permission.addItem(title, mode)
         self.permission.setAccessibleName('执行权限')
         self.permission.setFixedWidth(160)
-        self.permission.setToolTip('任务使用此权限档位和当前启用的工具。需要交互批准的操作会停止并记录。')
+        self.permission.setToolTip('定时任务执行权限')
         access = QHBoxLayout()
         access.addWidget(label('执行权限', 'taskMuted', font_size=13))
         access.addWidget(self.permission)
@@ -253,7 +253,7 @@ class TaskForm(QWidget):
         self.cron = QLineEdit('0 9 * * *')
         self.cron.setPlaceholderText('分 时 日 月 周，例如 0 9 * * 0-4')
         self.cron.setAccessibleName('Cron 表达式')
-        self.cron.setToolTip('分 时 日 月 周；周一为 0，周日为 6。例如：0 9 * * 0-4')
+        self.cron.setToolTip('分 时 日 月 周，如 0 9 * * 0-4')
         self.timing = QStackedWidget()
         for widget in (self.when, self.minutes, self.cron):
             self.timing.addWidget(widget)
@@ -420,7 +420,6 @@ class TaskForm(QWidget):
         key = self.trigger.currentData()
         self.timing.setCurrentIndex(1 if key == 'interval' else 2 if key == 'cron' else 0)
         self.when.setDisplayFormat('HH:mm' if key == 'daily' else 'yyyy-MM-dd HH:mm')
-        self.when.setToolTip('每周按所选日期的星期执行。' if key == 'weekly' else '')
         self.expiry.setEnabled(key != 'date')
         self.sync_expiry()
 
