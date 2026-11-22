@@ -410,17 +410,69 @@ class ImageCanvas(QWidget):
 class DocumentPreview(RevealScrollAreaMixin, QTextBrowser):
     """Static document rendering; embedded scripts and external resources stay inert."""
 
+    def _scan_markdown_features(self):
+        doc = self.document()
+        from codepulse.desktop.chat.desktop_chat_code import PRIORITY_TIER_PROP
+        from codepulse.desktop.chat.desktop_markdown import RULE_BLOCK
+        has_images = False
+        has_accents = False
+        block = doc.begin()
+        while block.isValid():
+            style = block.blockFormat()
+            if (not has_accents and (
+                    style.intProperty(QTextFormat.Property.BlockQuoteLevel)
+                    or style.property(PRIORITY_TIER_PROP) in {'high', 'medium', 'low'}
+                    or style.boolProperty(RULE_BLOCK))):
+                has_accents = True
+            if not has_images:
+                it = block.begin()
+                while not it.atEnd():
+                    if it.fragment().charFormat().isImageFormat():
+                        has_images = True
+                        break
+                    it += 1
+            if has_images and has_accents:
+                break
+            block = block.next()
+        self._has_markdown_images = has_images
+        self._has_block_accents = has_accents
+        self._has_markdown_tables = any(
+            isinstance(c, QTextTable) for c in doc.rootFrame().childFrames()
+        )
+
+    def begin_live_resize(self):
+        self._live_resize = True
+        return True
+
+    def end_live_resize(self):
+        if not getattr(self, '_live_resize', False):
+            return
+        self._live_resize = False
+        self._markdown_layout_width = None
+        self._layout_markdown_page()
+
     def setMarkdown(self, source):
         from codepulse.desktop.chat.desktop_markdown import markdown_code_frames, preserve_quote_lines, style_markdown
         super().setMarkdown(preserve_quote_lines(source))
         self._markdown = True
+        self._live_resize = False
+        self._markdown_layout_width = None
+        self._markdown_image_sizes = {}
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         style_markdown(self.document())
         self._code_frames = tuple(markdown_code_frames(self.document().rootFrame()))
+        self._scan_markdown_features()
         self._layout_markdown_page()
         self.refresh_markdown_colors()
 
     def setHtml(self, source):
         self._markdown = False
+        self._live_resize = False
+        self._has_markdown_images = False
+        self._has_markdown_tables = False
+        self._has_block_accents = False
+        self._markdown_layout_width = None
+        self._markdown_image_sizes = {}
         self._code_frames = ()
         self.setExtraSelections([])
         self.document().setDocumentMargin(16)
@@ -1032,16 +1084,16 @@ class WorkspaceSplitter(QSplitter):
                 panel.update()
                 if body is not None:
                     body.update()
-                # 几何与像素必须同批落定。若 body 已声明 WA_OpaquePaintEvent，只需同步
-                # 重绘 body，避免触发整窗 WA_TranslucentBackground DWM 重合成（实测 ~35ms/帧）；
-                # 仅在没有 body 或最大化时走 panel.repaint()。
+                # 几何与像素必须同批落定，但整窗 WA_TranslucentBackground 下每次
+                # `repaint()` 都会同步触发一次 DWM 重合成；把 stage 与 panel 的脏区
+                # 合并到父容器一次 `repaint()`，避免同一帧连刷两次甚至三次。
                 stage = getattr(self.host, 'stage', None)
+                if self.sizes()[0] != before and stage is not None:
+                    stage.update()
                 if body is not None and not panel.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent):
                     body.repaint()
                 else:
-                    panel.repaint()
-                    if self.sizes()[0] != before and stage is not None:
-                        stage.repaint()
+                    self.repaint()
 
     def cancel_resize(self):
         self._resize_timer.stop()
