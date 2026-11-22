@@ -589,7 +589,7 @@ class Agent:
         return (f'本轮有 {len(items)} 次操作超出文档任务范围，已在确认框单独说明：{shown}{more}。'
                 '如果你只要补文档，可以用检查点把这些改动撤回。')
 
-    async def _stream_once(self, conv: Conversation, response: _Response, request: Request, *, format_retry: bool = True) -> AsyncIterator[Event]:
+    async def _stream_once(self, conv: Conversation, response: _Response, request: Request, *, format_retry: bool = True) -> AsyncGenerator[Event, None]:
         record = self._trace.begin(request, self._trace_iteration)
         review_tail = self.reply_review_provider is not None and request.output_contract is None
         first = set()

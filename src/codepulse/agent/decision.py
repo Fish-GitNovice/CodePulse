@@ -15,10 +15,10 @@ class Clarification:
     question: str
     missing_information: str
     reason: str
-    options: tuple[dict, ...] = ()
+    options: tuple[dict[str, str], ...] = ()
 
     @classmethod
-    def parse(cls, data):
+    def parse(cls, data: object) -> 'Clarification':
         if not isinstance(data, dict):
             raise ValueError('追问必须为对象')
         if set(data)-{'question', 'missing_information', 'reason', 'options'}:
@@ -36,7 +36,8 @@ class Clarification:
                 raise ValueError('每个选项必须包含非空 label 与用户原名 value')
         if len({(o['label'].strip(), o['value'].strip()) for o in options}) != len(options):
             raise ValueError('不能重复同一个选项制造歧义')
-        return cls(*(data[key].strip() for key in ('question', 'missing_information', 'reason')),
+        question, missing_information, reason = (str(data[key].strip()) for key in ('question', 'missing_information', 'reason'))
+        return cls(question, missing_information, reason,
                    tuple({'label': o['label'].strip(), 'value': o['value'].strip()} for o in options))
 
     def redundant_value(self, user_text: str) -> str | None:

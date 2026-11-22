@@ -2269,6 +2269,95 @@ def test_first_prompt_sets_a_short_heading_after_assigning_the_session_id(window
     window.busy = False
 
 
+def _drag_select_title(title):
+    """按住左键从标题左端拖到右端，模拟“长按拖选”。"""
+    QTest.mousePress(title, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                     QPoint(1, title.height() // 2))
+    QTest.mouseMove(title, QPoint(title.width() - 1, title.height() // 2))
+    QApplication.processEvents()
+    QTest.mouseRelease(title, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                       QPoint(title.width() - 1, title.height() // 2))
+    QApplication.processEvents()
+
+
+def _title_context_menu(title):
+    position = title.rect().center()
+    QApplication.sendEvent(title, QContextMenuEvent(
+        QContextMenuEvent.Reason.Mouse, position, title.mapToGlobal(position)))
+    return QApplication.activePopupWidget()
+
+
+TITLE_TEXT = "这是一段可以按住拖选的会话标题"
+
+
+def test_session_title_drag_selects_and_menu_copies(window):
+    window._set_chat_mode(True)
+    window._set_chat_title(TITLE_TEXT)
+    QApplication.processEvents()
+    title = window.chat_title
+    assert title.isVisible()
+    # 只有鼠标选区标志：带 TextSelectableByKeyboard 会在标题里画闪烁光标（白杠）。
+    flags = title.textInteractionFlags()
+    assert flags & Qt.TextInteractionFlag.TextSelectableByMouse
+    assert not flags & Qt.TextInteractionFlag.TextSelectableByKeyboard
+    _drag_select_title(title)
+    assert title.hasSelectedText()
+    assert title.selectedText() == TITLE_TEXT
+
+    QApplication.clipboard().setText("旧内容")
+    QTest.keyClick(title, Qt.Key_C, Qt.ControlModifier)
+    assert QApplication.clipboard().text() == TITLE_TEXT
+
+    menu = _title_context_menu(title)
+    assert isinstance(menu, TextContextPopup)
+    assert [row.title for row in menu.rows] == ["复制", "全选"]
+    menu.rows[0].click()
+    assert QApplication.clipboard().text() == TITLE_TEXT
+
+
+def test_truncated_session_title_menu_copies_full_heading(window):
+    window._set_chat_mode(True)
+    prompt = "调整权限规则与界面行为，保留现有功能并核对所有交互细节"
+    window._set_chat_title(prompt)
+    QApplication.processEvents()
+    title = window.chat_title
+    assert title.text() != prompt and title.toolTip() == prompt
+
+    menu = _title_context_menu(title)
+    assert isinstance(menu, TextContextPopup)
+    # 没有选区时「复制」直接落完整标题，不再重复一条完整标题动作。
+    assert [row.title for row in menu.rows] == ["复制", "全选"]
+    menu.rows[0].click()
+    assert QApplication.clipboard().text() == prompt
+
+    # 截断标题里拖选出的是展示段；此时两条复制并存：选段、完整标题。
+    _drag_select_title(title)
+    assert title.hasSelectedText()
+    shown = title.text()
+    menu = _title_context_menu(title)
+    assert [row.title for row in menu.rows] == ["复制", "复制完整标题", "全选"]
+    # 文案在弹层打开时就定格了：弹层抢焦点后标题选区会归零，比较要拿定格值。
+    menu.rows[0].click()
+    assert QApplication.clipboard().text() == shown
+
+    _drag_select_title(title)
+    menu = _title_context_menu(title)
+    menu.rows[1].click()
+    assert QApplication.clipboard().text() == prompt
+
+
+def test_clicking_input_clears_title_selection(window):
+    window._set_chat_mode(True)
+    window._set_chat_title(TITLE_TEXT)
+    QApplication.processEvents()
+    title = window.chat_title
+    _drag_select_title(title)
+    assert title.hasSelectedText()
+
+    QTest.mouseClick(window.input, Qt.MouseButton.LeftButton)
+    assert not title.hasSelectedText()
+
+
 @pytest.mark.parametrize("approve,expected", [(True, "allow_once"), (False, "deny")])
 def test_permission_dialog_returns_original_decisions(window, approve, expected):
     loop = asyncio.new_event_loop()

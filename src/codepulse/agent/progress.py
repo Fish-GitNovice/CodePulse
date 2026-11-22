@@ -37,7 +37,7 @@ STALL = StallPolicy()
 STEERING_CODES = frozenset({'user_steering_pending', 'user_steering_interrupted'})
 
 
-def _payload(content):
+def _payload(content: object) -> object:
     """Unwrap Result.to_content and command JSON, including timeout suffixes."""
     for _ in range(3):
         if not isinstance(content, str) or not content.lstrip().startswith('{'):
@@ -51,7 +51,7 @@ def _payload(content):
     return content
 
 
-def _failure_key(call, result):
+def _failure_key(call: ToolCallComplete, result: ToolResultBlock) -> bytes | None:
     """Compare actual diagnostics, not the spelling of a failed invocation."""
     payload = _payload(result.content)
     scope = call.arguments.get('path', call.arguments.get('url', ''))
@@ -83,7 +83,7 @@ def _failure_key(call, result):
     return sha256(json.dumps([call.tool_name, scope, diagnostic], ensure_ascii=False).encode('utf-8')).digest()
 
 
-def _routine_success(call, result):
+def _routine_success(call: ToolCallComplete, result: ToolResultBlock) -> bool:
     if result.is_error or result.image is not None:
         return False
     # A successful write or check introduces work/evidence to review. Only
@@ -113,12 +113,12 @@ class ToolProgress:
 
     def __init__(self, policy: StallPolicy | None = None):
         self.policy = policy or STALL
-        self.recent = deque(maxlen=8)
+        self.recent: deque[set[bytes]] = deque(maxlen=8)
         self.stale_rounds = 0
-        self.failures = deque(maxlen=8)
+        self.failures: deque[set[bytes]] = deque(maxlen=8)
         self.failure_rounds = 0
         self.completed = 0
-        self.latest = deque(maxlen=4)
+        self.latest: deque[dict[str, str]] = deque(maxlen=4)
         self.routine_success = False
         self.preview_failures = 0
         self._warning_due = False
@@ -127,16 +127,16 @@ class ToolProgress:
         self.repeated_failures = 0
 
     @property
-    def warning_due(self):
+    def warning_due(self) -> bool:
         return self._warning_due
 
     @property
-    def stalled(self):
+    def stalled(self) -> bool:
         return (self.stale_rounds >= self.policy.stale_rounds or self.failure_rounds >= self.policy.failure_rounds
                 or self.preview_failures >= self.policy.preview_failures
                 or self.repeated_failures >= self.policy.repeated_failures)
 
-    def continuation_reminder(self):
+    def continuation_reminder(self) -> str:
         recovery = ('\n已重复出现相同失败证据。先判断是参数/环境错误、访问限制、网络故障还是目标不存在；'
                     '使用读取日志、检查实际状态或其他可用来源取得新证据，再选择不同方案。'
                     '不要只换命令拼写、URL 参数或无关检查重置失败计数。'

@@ -28,7 +28,7 @@ import inspect
 import json
 from dataclasses import replace
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, AsyncIterator, Literal, Protocol, Union
+from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Literal, Protocol, Union
 
 from ..config import ProviderConfig
 from .output import OutputContract
@@ -278,7 +278,7 @@ def stream_request(
     request: Request,
     *,
     tools: list[dict[str, Any]] | None = None,
-) -> AsyncIterator[StreamEvent]:
+) -> AsyncGenerator[StreamEvent, None]:
     """调用 provider.stream，兼容旧的 stream(conversation, system, tools) 签名。
 
     本仓三个协议适配器的首参都是 Request（见下面的 Provider 协议）；旧签名只

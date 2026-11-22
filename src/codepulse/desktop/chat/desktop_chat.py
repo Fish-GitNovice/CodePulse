@@ -231,10 +231,19 @@ def show_text_context_popup(editor, event, *, link=""):
     actions.append(("全选", "Ctrl+A", editor.selectAll, bool(text)))
     for title, callback, enabled in getattr(editor, "message_actions", lambda: [])():
         actions.append((title, "", callback, enabled))
-    popup = TextContextPopup(editor, actions)
-    editor._text_context_popup = popup
+    open_text_context_popup(editor, event, actions)
+
+
+def open_text_context_popup(owner, event, actions):
+    """把一组建好的 `(标题, 快捷键, 回调, 可用)` 动作按 TextContextPopup 弹在光标处。
+
+    编辑器共用这套文案弹层；会话标题等 QLabel 出身的控件没有编辑器 API，
+    就自己备好动作再借这一条弹出去。
+    """
+    popup = TextContextPopup(owner, actions)
+    owner._text_context_popup = popup
     position = event.globalPos()
-    screen = QApplication.screenAt(position) or editor.screen()
+    screen = QApplication.screenAt(position) or owner.screen()
     bounds = screen.availableGeometry()
     # 卡面落在光标处（与原生 QMenu 一致）：窗口按光标摆会把它自带的
     # POPUP_MARGIN 透明投影环顶在光标前，先把环减掉。

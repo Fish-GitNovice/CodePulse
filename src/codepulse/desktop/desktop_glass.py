@@ -36,7 +36,7 @@ from codepulse.desktop.chat.desktop_attachments import IMAGE_SUFFIXES, MAX_IMAGE
 from codepulse.desktop.chat.desktop_document_attachments import DocumentAttachments
 from codepulse.document_text import DOCUMENT_SUFFIXES
 from codepulse import history as prompt_history
-from codepulse.desktop.chat.desktop_chat import ChatLineEdit, ChatPlainTextEdit, ChatTextBrowser, ChatTranscript, MessageNavigator, NAV_RAIL_EDGE_GAP, TranscriptStage, editors_with_selection
+from codepulse.desktop.chat.desktop_chat import ChatLineEdit, ChatPlainTextEdit, ChatTextBrowser, ChatTranscript, MessageNavigator, NAV_RAIL_EDGE_GAP, TranscriptStage, editors_with_selection, open_text_context_popup
 from codepulse.desktop.chat.desktop_commands import (
     DesktopCommandUI,
     completion_candidates,
@@ -511,6 +511,62 @@ class _QueueWake(QObject):
     wake = Signal()
 
 
+class SessionTitle(QLabel):
+    """会话头部的标题：按住左键拖选、Ctrl+C 复制，右键给一套轻量复制菜单。
+
+    `QLabel` 只有开了 `TextSelectableByMouse` 才肯接下鼠标去做选区（顺带把
+    光标换成 I 型）。不能带 `TextSelectableByKeyboard`：那会让内部控件在
+    获得焦点时画一根闪烁的光标，标题里立着白杠。键盘复制就自己接——
+    `QLabel::keyPressEvent` 对只有鼠标选区的标签一律 ignore。
+    选区状态还要登记进 `editors_with_selection` 的 WeakSet——QLabel 没有
+    `selectionChanged` 信号，只能靠自己的鼠标事件进出；这样点聊天编辑器时
+    窗口的事件过滤器才会顺手把标题选区也清掉。
+    """
+
+    def __init__(self, text="", parent=None):
+        super().__init__(text, parent)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+
+    def keyPressEvent(self, event):
+        if event.matches(QKeySequence.StandardKey.Copy) and self.hasSelectedText():
+            QApplication.clipboard().setText(self.selectedText())
+            return
+        super().keyPressEvent(event)
+
+    def mousePressEvent(self, event):
+        editors_with_selection().discard(self)
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        if self.hasSelectedText():
+            editors_with_selection().add(self)
+
+    def mouseDoubleClickEvent(self, event):
+        super().mouseDoubleClickEvent(event)
+        if self.hasSelectedText():
+            editors_with_selection().add(self)
+
+    def clear_selection(self):
+        self.setSelection(0, 0)
+        editors_with_selection().discard(self)
+
+    def contextMenuEvent(self, event):
+        shown = self.text()
+        full = self.toolTip() or shown
+        selected = self.hasSelectedText()
+        # 文案在弹层打开的那一刻定格：流式更新可能中途换掉标题。
+        copy_text = self.selectedText() if selected else full
+        clipboard = QApplication.clipboard()
+        actions = [("复制", "Ctrl+C", lambda: clipboard.setText(copy_text), bool(shown))]
+        if selected and full != shown:
+            actions.append(("复制完整标题", "", lambda: clipboard.setText(full), True))
+        actions.append(("全选", "Ctrl+A",
+                        lambda: self.setSelection(0, len(shown)), bool(shown)))
+        open_text_context_popup(self, event, actions)
+
+
 class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     """玻璃桌面客户端。
 
@@ -877,7 +933,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         heading = QHBoxLayout(self.conversation_header)
         heading.setContentsMargins(0, 0, 0, 0)
         heading.setSpacing(10)
-        self.chat_title = label("新会话", "crumbTitle")
+        self.chat_title = SessionTitle("新会话")
+        self.chat_title.setObjectName("crumbTitle")
         self.chat_title.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         self.chat_title.setMinimumWidth(0)
         self.chat_title.setMaximumWidth(380)
