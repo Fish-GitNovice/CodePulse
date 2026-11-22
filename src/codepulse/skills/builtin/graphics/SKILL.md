@@ -18,7 +18,7 @@ mode: inline
 
 6. **空气透视**。`Fog(天空色, 40, 160)` 或 `FogExp2`，让远景自动退向天空色；远近同饱和会让画面彻底扁平。天空用带地平线渐变的 shader，并把光源方向画进渐变。
 
-7. **画布分辨率是画质底线**。`renderer.setPixelRatio(Math.min(devicePixelRatio, 2))`，CSS 尺寸与画布同步。150% 缩放的显示器上漏了这一行，整个 3D 部分会比 UI 文字明显糊。
+7. **画布分辨率与性能保护**。按像素预算与视口自适应计算像素比：`const dpr = (area => area > 900_000 ? Math.max(0.75, Math.min(devicePixelRatio, Math.sqrt(900_000 / area))) : Math.min(devicePixelRatio, 1.5))(innerWidth * innerHeight)`，同时同步更新 `renderer.setPixelRatio(dpr)` 与 `composer?.setPixelRatio?.(dpr)`（`init` 与 `resize`/`ResizeObserver` 两处都要调，否则拖宽预览面板时会锁死在初始高 DPR 并把 GPU 填充率拉爆）。长时交互页必须监听 `visibilitychange` 暂停隐藏帧并钳制 `dt <= 0.05`，且避免在 `OrbitControls` 中用 `< 1` 的假 `window.devicePixelRatio`；如果帧耗时持续 > 21ms，按 `1.0 → 0.85 → 0.75` 降一档渲染倍率（并可选关闭高耗能 Bloom/减少粒子）保住 60fps 流畅度，也响应 `codepulse:perfscale` 事件。
 
 8. **构图**。视高 1.2~1.6m，fov 35~50，主体占画面 35~45%，地平线放 1/3 处，前景留 1~2 个框景元素；不要 40% 的画面交给空白天空。
 
