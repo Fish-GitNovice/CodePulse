@@ -69,6 +69,12 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bAKID[A-Za-z0-9]{16,}"), MASK),
     # Azure 共享访问签名。
     (re.compile(r"(?i)[?&]sig=[A-Za-z0-9%\-_.+/]{20,}"), MASK),
+    # URL 查询参数凭据（保留 & / # 分隔符，避免误伤后续正常 query 参数）。
+    (re.compile(
+        r"(?i)([?&][A-Za-z0-9_.\-]*(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token"
+        r"|client[_-]?secret|token|secret|password|passwd|pwd|credential)=)"
+        r"(?!\[redacted\])([^&\s\"'#]{8,})"
+    ), r"\1" + MASK),
     (re.compile(r"\beyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}"), MASK),
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"), MASK),
     # 保留 "Bearer "/"Basic " 前缀，只盖住后面的令牌：模型需要知道这里原本是个认证头。
@@ -90,6 +96,7 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 _ASSIGNMENT = re.compile(
     r"(?i)(?P<head>(?<![A-Za-z0-9_.])[A-Za-z0-9_.\-]*"
     r"(?:api[_-]?key|apikey|access[_-]?key|secret[_-]?key|client[_-]?secret"
+    r"|private[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|session[_-]?secret"
     r"|auth[_-]?token|access[_-]?token|refresh[_-]?token|password|passwd|pwd"
     r"|token|secret|credential)"
     r"(?![A-Za-z])\s*[:=]\s*)"
@@ -98,6 +105,9 @@ _ASSIGNMENT = re.compile(
 
 
 def _mask_assignment(match: re.Match[str]) -> str:
+    value = match.group("value")
+    if value == MASK or value.startswith((MASK + "&", MASK + "#")):
+        return match.group(0)
     quote = match.group("quote")
     return f"{match.group('head')}{quote}{MASK}{quote}"
 

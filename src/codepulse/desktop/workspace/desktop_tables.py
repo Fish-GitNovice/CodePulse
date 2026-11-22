@@ -173,6 +173,12 @@ def reflow_tables(document, width, font):
     cache = getattr(document, '_codepulse_table_paint_geometry', None)
     if cache is not None and cache.frames == []:
         return
+    key = (document.revision(), width, font.key())
+    if getattr(document, '_codepulse_reflow_key', None) == key:
+        return
+    if not document.rootFrame().childFrames():
+        document._codepulse_reflow_key = key
+        return
     em = QFontMetricsF(font).height()
     for table in tables(document):
         fmt = table.format()
@@ -193,6 +199,7 @@ def reflow_tables(document, width, font):
                 changed = True
         if changed:
             table.setFormat(fmt)
+    document._codepulse_reflow_key = (document.revision(), width, font.key())
 
 
 def table_geometry(document, table):

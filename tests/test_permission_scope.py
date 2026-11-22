@@ -181,3 +181,26 @@ def test_development_tasks_keep_running_project_commands(tmp_path):
     _, events, asked = _run_agent(tmp_path, '帮我重构 app.py 的结构', scripts)
     assert not asked and (tmp_path / 'app.py').read_text() == 'print(1)'
     assert not [event for event in events if getattr(event, 'notice_kind', '') == 'task_scope']
+
+
+def test_scope_catches_shell_redirection_and_copy_to_non_document_files(tmp_path):
+    engine = PermissionEngine(tmp_path, mode='bypassPermissions', user_dir=tmp_path / 'u')
+    engine.set_scope(scope_for_turn(DOC_GOAL, tmp_path))
+
+    for command in (
+        'echo patched > src/app.py',
+        'cat x >> config.yaml',
+        'tee manage.py',
+        'sed -i "s/a/b/" src/settings.py',
+        'cp draft.txt app.py',
+    ):
+        decision = engine.check('run', {'command': command})
+        assert (decision.effect, decision.code) == ('ask', 'task_scope'), command
+
+    # 输出到文档后缀、/dev/null、以及引号内比较符 `>` 不能误拦
+    for benign in (
+        'echo notes > draft.md',
+        'python script.py > /dev/null',
+        'python -c "print(2 > 1)"',
+    ):
+        assert engine.check('run', {'command': benign}).code != 'task_scope', benign

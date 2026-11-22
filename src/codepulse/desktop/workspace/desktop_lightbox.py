@@ -24,16 +24,16 @@ from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_popup import paint_popup_shadow
 from codepulse.desktop.chat.desktop_attachments import image_pixmap
 
-# 卡片圆角。比对话框的 12 略大一点：没有边框以后，圆角是卡片唯一的轮廓线索。
-CARD_RADIUS = 13
+# 卡片圆角：与全项目弹窗统一为 14px 柔和圆角。
+CARD_RADIUS = 14
 # 卡片到窗口边缘的最小留白；窗口很大时按短边比例再放宽，免得图贴边显得局促。
 MIN_MARGIN = 36
 MARGIN_RATIO = 0.055
 # 遮罩：浅色档几乎不压——看图时背景还该是背景（图二那种"图片浮在页面上"的观感），
 # 分层交给卡片阴影；深色档必须压重，否则浅色截图和壁纸糊在一起。
 VEIL_ALPHA = {theme.LIGHT: 10, theme.DARK: 120}
-# 图片边缘的细描边：浅色截图压在浅色底上时，全靠这一像素分开。
-CARD_BORDER = {theme.LIGHT: QColor(0, 0, 0, 26), theme.DARK: QColor(255, 255, 255, 28)}
+# 图片边缘的细描边：与全项目弹窗统一的极细轮廓（浅色近 #efefef）。
+CARD_BORDER = {theme.LIGHT: QColor(0, 0, 0, 16), theme.DARK: QColor(255, 255, 255, 22)}
 
 
 class ImageLightbox(QWidget):

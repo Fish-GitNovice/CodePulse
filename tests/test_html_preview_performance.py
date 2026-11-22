@@ -1,0 +1,365 @@
+"""Protective performance guardrails for enlarged HTML/WebGL previews and host stability."""
+import gc
+from types import SimpleNamespace
+
+import pytest
+from PySide6.QtCore import QEvent, QPoint, QSettings, Qt, QUrl
+from PySide6.QtGui import QMouseEvent
+from PySide6.QtTest import QTest
+from PySide6.QtWebEngineCore import QWebEnginePage
+from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
+
+from codepulse.desktop import desktop_glass
+from codepulse.desktop.shell.desktop_boot_animation import create_boot_splash
+from codepulse.desktop.shell.desktop_splash import SplashScreen
+from codepulse.desktop.theme.desktop_wallpaper_motion import WallpaperMotion
+from codepulse.desktop.workspace.desktop_workspace_browser import (
+    PREVIEW_HTTP_CACHE_MAX_BYTES,
+    PREVIEW_PERF_GUARD_NAME,
+    HtmlPreview,
+    WorkspaceBrowser,
+    build_preview_perf_guard_source,
+)
+
+
+@pytest.fixture(scope="module")
+def app():
+    instance = QApplication.instance() or QApplication([])
+    instance.setStyle("Fusion")
+    instance.setQuitOnLastWindowClosed(False)
+    return instance
+
+
+@pytest.fixture
+def window(app, monkeypatch, tmp_path):
+    ini = QSettings(str(tmp_path / "desktop.ini"), QSettings.Format.IniFormat)
+    ini.setValue("preferences/theme", "dark")
+    ini.setValue("preferences/wallpaper_effects_enabled", False)
+    ini.sync()
+    monkeypatch.setattr(
+        "codepulse.desktop.settings.desktop_settings.open_desktop_settings",
+        lambda **_kw: QSettings(str(tmp_path / "desktop.ini"), QSettings.Format.IniFormat),
+    )
+    monkeypatch.setattr(
+        desktop_glass,
+        "load",
+        lambda _: SimpleNamespace(providers=[SimpleNamespace(name="local", model="offline", context_window=200_000)]),
+    )
+    win = desktop_glass.SilverDesktopApp(tmp_path)
+    win.user_config_path = tmp_path / "user-config.yaml"
+    win.show()
+    QApplication.processEvents()
+    yield win
+    win.close()
+    win.deleteLater()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
+
+
+def _wait_until(app, predicate, timeout_ms=6000):
+    steps = max(1, timeout_ms // 40)
+    for _ in range(steps):
+        if predicate():
+            return True
+        QTest.qWait(40)
+        app.processEvents()
+    return bool(predicate())
+
+
+def _run_js(app, page, expr, timeout_ms=2000):
+    box = []
+    wrapped = f"JSON.stringify((() => ({expr}))())"
+    page.runJavaScript(wrapped, box.append)
+    _wait_until(app, lambda: bool(box), timeout_ms=timeout_ms)
+    if not box or not isinstance(box[0], str) or not box[0]:
+        return None
+    import json
+    return json.loads(box[0])
+
+
+def test_configure_desktop_gc_raises_low_thresholds_only():
+    before = gc.get_threshold()
+    try:
+        gc.set_threshold(700, 10, 10)
+        raised = desktop_glass.configure_desktop_gc()
+        assert raised[0] >= 2000 and raised[1] >= 15 and raised[2] >= 30
+        gc.set_threshold(5000, 25, 45)
+        kept = desktop_glass.configure_desktop_gc()
+        assert kept == (5000, 25, 45)
+    finally:
+        gc.set_threshold(*before)
+
+
+def test_html_preview_perf_guard_caps_dpr_above_floor_and_handles_scale(app, tmp_path):
+    """DPR guard must clamp >= 1.0 (preserving OrbitControls `dpr | 0`) and apply adaptive scales."""
+    html_file = tmp_path / "scene.html"
+    html_file.write_text(
+        """<!DOCTYPE html>
+<html><body>
+<canvas id="c"></canvas>
+<script>
+window.__scaleEvents = [];
+window.__appliedPR = [];
+window.__cp = {
+  renderer: {
+    setPixelRatio(r) { window.__appliedPR.push(['renderer', r]); },
+    setSize(w, h) {},
+  },
+  composer: {
+    setPixelRatio(r) { window.__appliedPR.push(['composer', r]); },
+    setSize(w, h) {},
+  },
+};
+window.addEventListener('codepulse:perfscale', (e) => window.__scaleEvents.push(e.detail.scale));
+</script>
+</body></html>""",
+        encoding="utf-8",
+    )
+    host = QWidget()
+    host.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    host.setLayout(QVBoxLayout())
+    host.layout().setContentsMargins(0, 0, 0, 0)
+    preview = HtmlPreview(host)
+    preview.root = tmp_path
+    host.layout().addWidget(preview)
+    host.resize(1300, 900)
+    host.show()
+
+    try:
+        assert preview.load(html_file)
+        assert _wait_until(
+            app,
+            lambda: preview.view is not None and not preview.view.page().isLoading()
+            and bool(_run_js(app, preview.view.page(), "Boolean(window.__codepulsePerfGuard)")),
+            timeout_ms=6000,
+        )
+        assert preview.profile.httpCacheMaximumSize() == PREVIEW_HTTP_CACHE_MAX_BYTES
+        assert preview.profile.scripts().find(PREVIEW_PERF_GUARD_NAME)
+
+        # Effective DPR must be capped safely while never dipping below 1.0 (`dpr | 0` === 1).
+        info = _run_js(
+            app,
+            preview.view.page(),
+            "({dpr: window.devicePixelRatio, bitOr: (window.devicePixelRatio | 0), scale: window.__codepulseRenderScale, overBudget: window.__codepulsePerfGuard.budgetScaleForArea(1400 * 900)})",
+        )
+        assert info["dpr"] >= 1.0 and info["dpr"] <= 1.0
+        assert info["bitOr"] >= 1
+        assert info["scale"] == 1.0
+        assert 0.72 <= info["overBudget"] < 1.0
+
+        # Adaptive scale adjustment updates Three.js renderer + composer without lowering window.devicePixelRatio < 1.
+        _run_js(app, preview.view.page(), "(window.__codepulsePerfGuard.setScale(0.75), true)")
+        state = _run_js(
+            app,
+            preview.view.page(),
+            "({dpr: window.devicePixelRatio, pr: window.__appliedPR, ev: window.__scaleEvents})",
+        )
+        assert state["dpr"] == 1.0
+        assert ["renderer", 0.75] in state["pr"]
+        assert ["composer", 0.75] in state["pr"]
+        assert 0.75 in state["ev"]
+    finally:
+        preview.unload()
+        host.close()
+
+
+def test_html_tab_switch_freezes_and_close_tab_unloads_webgl(app, window, tmp_path):
+    """Switching to code freezes HtmlPreview immediately; closing the HTML tab unloads WebGL/DOM."""
+    html_file = tmp_path / "demo.html"
+    html_file.write_text("<!DOCTYPE html><html><body><h1>Hi</h1><script>window.__ok=1;</script></body></html>", encoding="utf-8")
+    py_file = tmp_path / "note.py"
+    py_file.write_text("print('hi')\n", encoding="utf-8")
+
+    ws = window.file_workspace
+    ws.set_open(True)
+    ws.open_file(py_file)
+    assert _wait_until(app, lambda: ws.active_path == py_file and ws._preview_kind == "text")
+
+    ws.open_file(html_file)
+    assert _wait_until(
+        app,
+        lambda: ws._html_preview_page is not None
+        and ws._html_preview_page.view is not None
+        and not ws._html_preview_page._unloaded
+        and ws.pages.currentWidget() is ws._html_preview_page,
+        timeout_ms=6000,
+    )
+    hp = ws._html_preview_page
+    assert hp.theme_live_surface() is True
+
+    # Switching preview tab to Code stops & freezes Chromium right away.
+    ws.view_modes.setCurrentIndex(1)
+    QApplication.processEvents()
+    assert ws.pages.currentWidget() is ws.text
+    assert hp.view.page().lifecycleState() == QWebEnginePage.LifecycleState.Frozen
+
+    # Back to HTML preview reactivates it, then closing the HTML tab unloads GPU/JS state completely.
+    ws.view_modes.setCurrentIndex(0)
+    assert _wait_until(
+        app,
+        lambda: ws.pages.currentWidget() is hp and hp.view.page().lifecycleState() == QWebEnginePage.LifecycleState.Active,
+        timeout_ms=4000,
+    )
+    html_idx = ws._find_tab(ws.TAB_FILE, html_file)
+    assert html_idx >= 0
+    ws.close_tab(html_idx)
+    QApplication.processEvents()
+    assert hp._unloaded is True
+    assert hp.path is None
+    assert hp.theme_live_surface() is False
+    assert hp.view.url() == QUrl("about:blank")
+    assert hp.view.page().lifecycleState() == QWebEnginePage.LifecycleState.Frozen
+
+
+def test_wallpaper_motion_yields_when_expanded_and_window_skips_covered_surfaces(app, window, monkeypatch):
+    """Expanded HTML workspace pauses wallpaper dispatch & skips redundant covered surface repaints."""
+    ws = window.file_workspace
+    ws.set_open(True)
+    window.showing_chat = True
+
+    stub = QWidget()
+    ws.pages.addWidget(stub)
+    stub.theme_live_surface = lambda: True
+    stub.theme_live_rect = lambda: stub
+    ws.pages.setCurrentWidget(stub)
+    stub.show()
+
+    ws_updates = []
+    monkeypatch.setattr(ws, "update", lambda *a: ws_updates.append(a))
+    ground_invalidations = []
+    monkeypatch.setattr(window.transcript.viewport(), "invalidate_ground", lambda: ground_invalidations.append(True))
+
+    window._refresh_background_surfaces()
+    assert ws_updates == [], "Wallpaper tick should skip FileWorkspace covered by opaque live preview"
+
+    ws.expanded = True
+    ground_invalidations.clear()
+    window._refresh_background_surfaces()
+    assert ground_invalidations == [], "Expanded workspace hides chat stage and must skip ground rebuilds"
+
+    motion_win = QWidget()
+    motion_win._wallpaper_effects_active = False
+    motion_win.resize(1000, 600)
+    motion_win.file_workspace = ws
+    motion = WallpaperMotion(motion_win)
+    try:
+        motion._active = True
+        monkeypatch.setattr(motion, "_visible", lambda: True)
+        dispatched = []
+        monkeypatch.setattr(motion, "_dispatch", dispatched.append)
+        monkeypatch.setattr(motion, "_live_media_visible", lambda: True)
+        frame = SimpleNamespace(isValid=lambda: True, startTime=lambda: 7_000_000)
+
+        # Expanded live workspace pauses wallpaper composition completely.
+        ws.expanded = True
+        motion._frame(frame)
+        assert dispatched == []
+
+        # Enlarged (>= 45% window width) split workspace also yields wallpaper completely.
+        ws.expanded = False
+        ws.resize(520, 600)
+        motion._frame_clock = SimpleNamespace(isValid=lambda: True, elapsed=lambda: 300, start=lambda: None)
+        motion._frame(frame)
+        assert dispatched == []
+
+        # Narrow (< 45% window width) restored split workspace allows throttled 5fps publication.
+        ws.resize(360, 600)
+        motion._frame_clock = SimpleNamespace(isValid=lambda: True, elapsed=lambda: 300, start=lambda: None)
+        motion._frame(frame)
+        assert dispatched == [frame]
+    finally:
+        motion_win.close()
+
+
+def test_desktop_event_filter_skips_hover_ancestry_walk_when_idle(app, window, monkeypatch):
+    """500Hz NoButton hover moves should not trigger WallpaperMotion activity churn or busy checks."""
+    motion_calls = []
+    monkeypatch.setattr(window, "_wallpaper_motion", SimpleNamespace(note_input=lambda *a, **k: motion_calls.append(a)), raising=False)
+    monkeypatch.setattr(window, "_busy", False)
+    target = QWidget(window)
+    target.show()
+    ev = QMouseEvent(
+        QEvent.Type.MouseMove,
+        QPoint(5, 5),
+        QPoint(target.mapToGlobal(QPoint(5, 5))),
+        Qt.MouseButton.NoButton,
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    window.eventFilter(target, ev)
+    assert motion_calls == []
+
+
+def test_workspace_browser_loopback_only_script_and_shutdown_cleanup(app, tmp_path):
+    owner = SimpleNamespace(
+        host=SimpleNamespace(project=tmp_path),
+        TAB_BROWSER="browser",
+        _find_tab=lambda *_args: -1,
+        _tool=lambda *_args: QWidget(),
+    )
+    browser = WorkspaceBrowser(owner)
+    try:
+        assert "location.hostname" in build_preview_perf_guard_source(loopback_only=True)
+        assert browser._ensure_view()
+        assert browser.profile.scripts().find(PREVIEW_PERF_GUARD_NAME)
+        browser.shutdown()
+        assert browser.view.url() == QUrl("about:blank")
+        assert browser.view.page().lifecycleState() == QWebEnginePage.LifecycleState.Frozen
+    finally:
+        browser.close()
+        browser.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
+def test_warm_html_preview_preattaches_frozen_view_before_show(app, monkeypatch, tmp_path):
+    """warm_html_preview() must initialize HtmlPreview while the window is hidden, then freeze."""
+    ini_path = tmp_path / "desktop.ini"
+    monkeypatch.setattr(
+        "codepulse.desktop.settings.desktop_settings.open_desktop_settings",
+        lambda **_kw: QSettings(str(ini_path), QSettings.Format.IniFormat),
+    )
+    monkeypatch.setattr(
+        desktop_glass,
+        "load",
+        lambda _: SimpleNamespace(providers=[SimpleNamespace(name="local", model="offline", context_window=200_000)]),
+    )
+    win = desktop_glass.SilverDesktopApp(tmp_path)
+    try:
+        ws = win.file_workspace
+        assert not win.isVisible()
+        assert ws.warm_html_preview() is True
+        hp = ws._html_preview_page
+        assert hp is not None and hp.view is not None
+        assert hp.view.url() == QUrl("about:blank")
+        assert hp.view.page().lifecycleState() == QWebEnginePage.LifecycleState.Frozen
+        # Subsequent call is a no-op; once visible it also skips.
+        assert ws.warm_html_preview() is False
+
+        html_file = tmp_path / "first.html"
+        html_file.write_text("<!DOCTYPE html><html><body style='background:#111'><p>ok</p></body></html>", encoding="utf-8")
+        ws.open_file(html_file)
+        assert ws.pages.currentWidget() is hp
+        assert _wait_until(
+            app,
+            lambda: hp.view.url().scheme() == "http" and hp.view.page().lifecycleState() == QWebEnginePage.LifecycleState.Active,
+            timeout_ms=6000,
+        )
+    finally:
+        win.close()
+        win.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
+def test_normal_theme_settings_use_minimal_splash_not_animated_reveal(app, tmp_path):
+    s = QSettings(str(tmp_path / "desktop.ini"), QSettings.Format.IniFormat)
+    s.setValue("preferences/theme", "dark")
+    s.setValue("preferences/wallpaper_effects_enabled", False)
+    s.setValue("preferences/startup_animation", True)
+    s.sync()
+    splash = create_boot_splash(s)
+    try:
+        assert type(splash) is SplashScreen
+    finally:
+        splash.close()

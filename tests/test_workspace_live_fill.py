@@ -6,7 +6,7 @@ Chromium 的画面由渲染进程合成，控件几何改了要等它自己再�
 一张位图、每帧只做一次绘制，这一块就永远有人画；贴图**不缩放**（拉伸会同时
 变大变糊），几何停稳就把真渲染换回来。
 """
-from PySide6.QtCore import QEvent
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
@@ -221,3 +221,77 @@ def test_fast_drag_leaves_no_unpainted_pixels_in_the_panel(window):
                 clear += 1
     splitter.finish_live_drag()
     assert clear == 0
+
+
+def test_release_opaque_backdrop_strips_delegate_flag_on_reshow_and_resize(app):
+    """委托控件可能在初始化后或重绘/显示前再次置回 WA_OpaquePaintEvent，守卫必须持续撤掉它。"""
+    from codepulse.desktop.workspace.desktop_workspace_browser import release_opaque_backdrop
+
+    host = QWidget()
+    delegate = QWidget(host)
+    release_opaque_backdrop(host)
+    delegate.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+    QApplication.sendEvent(host, QEvent(QEvent.Type.Resize))
+    assert not delegate.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+    host.deleteLater()
+
+
+def test_expand_transition_hooks_bracket_toggle_expanded(window):
+    """展开与还原工作台时必须调用当前页的 expand 过渡冻结，防止重建期间漏出桌面。"""
+    splitter, workspace = open_workspace(window)
+
+    class ExpandStub(QWidget):
+        events = []
+
+        def begin_expand_transition(self):
+            self.events.append(('begin', workspace.expanded))
+            return True
+
+        def finish_expand_transition(self):
+            self.events.append(('finish', workspace.expanded))
+
+    stub = ExpandStub()
+    workspace.pages.addWidget(stub)
+    workspace.pages.setCurrentWidget(stub)
+
+    workspace.toggle_expanded()
+    settle(window)
+    assert stub.events == [('begin', False), ('finish', True)]
+
+    workspace.toggle_expanded()
+    settle(window)
+    assert stub.events == [('begin', False), ('finish', True), ('begin', True), ('finish', False)]
+
+
+def test_html_preview_defers_viewport_resizes_during_live_drag(app, monkeypatch):
+    """分隔条快速拖拽期间 HtmlPreview 持住视口几何，松手后一次落位。
+
+    拖动中**不**盖静态位图：网页里可能是 Three.js 画布或视频，冻帧会让画面停在
+    起点。改为持住视图几何（每帧不重建 RHI 纹理），由 HtmlPreview 自己的不透底
+    画布补上右侧多出来的一条，松手再一次 `_sync_view_geometry()`。
+    """
+    from codepulse.desktop.workspace.desktop_workspace_browser import HtmlPreview
+
+    monkeypatch.setattr(browser_module, 'screen_snapshot', lambda widget: _sample_pixmap())
+    preview = HtmlPreview()
+    preview.resize(300, 200)
+    stub = QWidget(preview)
+    preview.view = stub
+    preview._sync_view_geometry()
+    preview.show()
+    QApplication.processEvents()
+
+    assert stub.size() == preview.size()
+    assert preview.begin_live_resize()
+    assert preview.freeze.frame is None
+
+    # Drag ticks widen the panel without rebuilding the embedded viewport each frame.
+    for w in (360, 440, 520):
+        preview.resize(w, 200)
+        QApplication.processEvents()
+        assert stub.width() == 300
+
+    preview.end_live_resize()
+    QApplication.processEvents()
+    assert stub.width() == 520
+    preview.close()

@@ -55,6 +55,50 @@ _STATE_CHANGING = re.compile(
     r'|\.sqlite3?\b',
     re.I)
 
+_TOKEN_OR_OP = re.compile(r'"[^"]*"|\'[^\']*\'|[;&|]+|>>|>|\S+')
+_WRITE_SINKS = frozenset({'tee', 'out-file', 'set-content', 'add-content'})
+_IGNORED_SINKS = frozenset({'/dev/null', 'nul', '/dev/stderr', '/dev/stdout', '&1', '&2'})
+
+
+def _non_doc_write_target(command: str) -> str | None:
+    """Detect shell redirections or file copies/edits that target non-document files."""
+    segments: list[list[str]] = [[]]
+    for token in _TOKEN_OR_OP.findall(command):
+        if token in {';', '&', '&&', '|', '||'}:
+            segments.append([])
+        else:
+            segments[-1].append(token)
+    for tokens in segments:
+        candidates: list[str] = []
+        for idx, token in enumerate(tokens):
+            if token in {'>', '>>'} and idx + 1 < len(tokens):
+                candidates.append(tokens[idx + 1])
+            elif token.startswith(('>>', '>')) and len(token) > 1 and not token.startswith('>&'):
+                target = token[2:] if token.startswith('>>') else token[1:]
+                if target:
+                    candidates.append(target)
+        head = Path(tokens[0].strip('"\'').replace('\\', '/')).name.lower() if tokens else ''
+        if head in _WRITE_SINKS:
+            for item in tokens[1:]:
+                if not item.startswith('-'):
+                    candidates.append(item)
+                    break
+        elif head == 'sed' and any(t == '-i' or t.startswith('-i') for t in tokens[1:]):
+            if len(tokens) > 2:
+                candidates.append(tokens[-1])
+        elif head in {'cp', 'mv', 'copy-item', 'move-item'}:
+            non_flags = [t for t in tokens[1:] if not t.startswith('-')]
+            if len(non_flags) >= 2:
+                candidates.append(non_flags[-1])
+        for raw in candidates:
+            target = raw.strip('"\'')
+            normalized = target.replace('\\', '/').lower()
+            if not target or normalized in _IGNORED_SINKS or normalized.startswith('/dev/'):
+                continue
+            if Path(target).suffix.lower() not in DOCUMENT_SUFFIXES:
+                return target
+    return None
+
 
 @dataclass
 class TaskScope:
@@ -78,7 +122,9 @@ class TaskScope:
         return PermissionDecision('ask', reason, 'task_scope')
 
     def check_run(self, command: str) -> PermissionDecision | None:
-        if not self.active or not _STATE_CHANGING.search(command):
+        if not self.active:
+            return None
+        if not _STATE_CHANGING.search(command) and _non_doc_write_target(command) is None:
             return None
         reason = ('本轮是文档任务，该命令会改变项目状态（迁移、启动服务、清库、删改文件或安装依赖），'
                   '超出本轮任务范围；需要真实运行结果时如实说明并留占位，不为了补证据去执行')

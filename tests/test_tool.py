@@ -357,3 +357,63 @@ def test_bash_inner_timeout_kills_process_tree(tmp_path):
         assert not (tmp_path / 'late.txt').exists(), 'child survived the inner timeout'
 
     asyncio.run(exercise())
+
+
+def test_edit_preserves_bom_and_crlf_on_multiline_lf_edits(tmp_path):
+    target = tmp_path / 'win_bom.py'
+    target.write_bytes(b'\xef\xbb\xbfa = 1\r\nb = 2\r\nc = 3\r\n')
+    registry = new_default_registry(tmp_path)
+    shown = run(registry, 'read', {'path': 'win_bom.py'})
+    assert not shown.is_error and '1\ta = 1' in shown.content
+    edited = run(registry, 'edit', {
+        'path': 'win_bom.py',
+        'old_string': 'a = 1\nb = 2',
+        'new_string': 'a = 10\nb = 20',
+    })
+    assert not edited.is_error
+    assert target.read_bytes() == b'\xef\xbb\xbfa = 10\r\nb = 20\r\nc = 3\r\n'
+
+
+def test_file_tools_return_structured_errors_on_directory_missing_and_bad_utf8(tmp_path):
+    registry = new_default_registry(tmp_path)
+    (tmp_path / 'subdir').mkdir()
+    (tmp_path / 'bad.txt').write_bytes(b'ok\n\xff\n')
+
+    for tool, extra in (
+        ('read', {}),
+        ('write', {'content': 'x'}),
+        ('edit', {'old_string': 'a', 'new_string': 'b'}),
+    ):
+        res = run(registry, tool, {'path': 'subdir', **extra})
+        assert res.is_error and res.code == 'is_a_directory', (tool, res)
+
+    missing_edit = run(registry, 'edit', {'path': 'missing.py', 'old_string': 'a', 'new_string': 'b'})
+    assert missing_edit.is_error and missing_edit.code == 'file_not_found'
+
+    bad_edit = run(registry, 'edit', {'path': 'bad.txt', 'old_string': 'ok', 'new_string': 'good'})
+    assert bad_edit.is_error and bad_edit.code == 'decode_error'
+    assert (tmp_path / 'bad.txt').read_bytes() == b'ok\n\xff\n'
+
+
+def test_verify_task_rejects_nonstandard_json_constants(tmp_path):
+    (tmp_path / 'nan.json').write_text('{"score": NaN}', encoding='utf-8')
+    registry = new_default_registry(tmp_path)
+    result = run(registry, 'verify_task', {'checks': [
+        {'kind': 'json_value', 'path': 'nan.json', 'key': 'score', 'expected': None},
+    ]})
+    payload = json.loads(result.content)
+    assert payload['status'] == 'failed'
+    assert not payload['checks'][0]['passed']
+    assert '非标准数值常量' in payload['checks'][0]['error']
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows cmd newline guard')
+def test_windows_cmd_rejects_multiline_command_while_powershell_runs(tmp_path):
+    registry = new_default_registry(tmp_path)
+    blocked = run(registry, 'run', {'command': 'echo line1\necho line2'})
+    assert blocked.is_error and blocked.code == 'multiline_cmd_unsupported'
+
+    ok = run(registry, 'run', {'command': 'Write-Output "line1"\nWrite-Output "line2"', 'shell': 'powershell'})
+    assert not ok.is_error
+    stdout = json.loads(ok.content)['stdout']
+    assert 'line1' in stdout and 'line2' in stdout

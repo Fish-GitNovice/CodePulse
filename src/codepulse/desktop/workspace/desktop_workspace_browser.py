@@ -2,16 +2,20 @@
 from pathlib import Path
 import re
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut, QPainter, QPixmap
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QImage, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
-    QProgressBar, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
+    QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QProgressBar, QPushButton, QVBoxLayout, QWidget,
 )
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_menu import rounded_menu
 from codepulse.desktop.theme.desktop_typography import set_ui_height
+
+PREVIEW_HTTP_CACHE_MAX_BYTES = 16 * 1024 * 1024
+PREVIEW_PERF_GUARD_NAME = "codepulse_preview_perf_guard"
+PREVIEW_MAX_WEBGL_PIXELS = 850_000
 
 # 启动期预热的隐藏视图（含 profile）。首次创建 QWebEngineView/Profile 会同步
 # 加载 QtWebEngine 资源并拉起浏览器与渲染子进程——主窗口已经显示后再做这件事，
@@ -72,6 +76,306 @@ def apply_page_security(page, *, javascript=True):
             settings.setAttribute(attribute, enabled)
 
 
+def configure_preview_page_settings(page):
+    """Trim heavyweight browser features that embedded previews do not need."""
+    if page is None:
+        return
+    try:
+        from PySide6.QtWebEngineCore import QWebEngineSettings
+    except ImportError:
+        return
+    settings = page.settings()
+    for name in ("PluginsEnabled", "ScreenCaptureEnabled", "DnsPrefetchEnabled"):
+        attribute = _web_attribute(QWebEngineSettings, name)
+        if attribute is not None:
+            settings.setAttribute(attribute, False)
+
+
+def configure_preview_profile(profile):
+    """Cap in-memory HTTP cache and avoid persisting preview session cookies."""
+    if profile is None:
+        return
+    if hasattr(profile, "setHttpCacheMaximumSize"):
+        profile.setHttpCacheMaximumSize(PREVIEW_HTTP_CACHE_MAX_BYTES)
+    try:
+        from PySide6.QtWebEngineCore import QWebEngineProfile
+        policy = getattr(QWebEngineProfile, "PersistentCookiesPolicy", None)
+        no_persist = getattr(policy, "NoPersistentCookies", None) if policy is not None else None
+        if no_persist is not None and hasattr(profile, "setPersistentCookiesPolicy"):
+            profile.setPersistentCookiesPolicy(no_persist)
+    except ImportError:
+        pass
+
+
+def build_preview_perf_guard_source(*, max_pixels: int = PREVIEW_MAX_WEBGL_PIXELS,
+                                    dpr_cap: float = 1.0,
+                                    loopback_only: bool = False) -> str:
+    """Build MainWorld script capping WebGL DPR/pixel budget & pausing hidden rAF loops.
+
+    * `window.devicePixelRatio` is always kept >= 1.0 so Three.js `OrbitControls`
+      `(window.devicePixelRatio | 0)` never truncates to 0 and divides by zero.
+    * Native HTML/CSS text and UI HUDs keep full Chromium compositor HiDPI crispness
+      while heavy WebGL canvases scale down within GPU fill-rate budget.
+    """
+    max_px = max(250_000, int(max_pixels))
+    safe_dpr_cap = max(1.0, float(dpr_cap))
+    scope_guard = (
+        "const h = (location && location.hostname) || ''; "
+        "if (h !== '127.0.0.1' && h !== 'localhost' && h !== '::1') return;"
+        if loopback_only else ""
+    )
+    return f"""
+(() => {{
+    if (window.__codepulsePerfGuard) return;
+    {scope_guard}
+    const MAX_PIXELS = {max_px};
+    const DPR_CAP = {safe_dpr_cap:.3f};
+    const MIN_SCALE = 0.72;
+    const TARGET_FRAME_MS = 18.5;
+    const SLOW_FRAME_MS = 20.5;
+    const FAST_FRAME_MS = 13.5;
+
+    const nativeDesc = Object.getOwnPropertyDescriptor(window, 'devicePixelRatio')
+        || (window.Window && Object.getOwnPropertyDescriptor(window.Window.prototype, 'devicePixelRatio'));
+    const getNativeDpr = nativeDesc && nativeDesc.get
+        ? () => Math.max(1, Number(nativeDesc.get.call(window)) || 1)
+        : () => 1;
+    Object.defineProperty(window, 'devicePixelRatio', {{
+        configurable: true,
+        get() {{
+            const nativeDpr = getNativeDpr();
+            return Math.max(1, Math.min(nativeDpr, DPR_CAP));
+        }},
+    }});
+
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    if (typeof origGetContext === 'function') {{
+        HTMLCanvasElement.prototype.getContext = function(type, attrs) {{
+            if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') {{
+                const nextAttrs = attrs && typeof attrs === 'object'
+                    ? (attrs.powerPreference ? attrs : Object.assign({{}}, attrs, {{ powerPreference: 'high-performance' }}))
+                    : {{ powerPreference: 'high-performance' }};
+                return origGetContext.call(this, type, nextAttrs);
+            }}
+            return origGetContext.call(this, type, attrs);
+        }};
+    }}
+
+    let hostPaused = false;
+    let rafLast = 0;
+    let warmupFrames = 0;
+    let emaMs = 16.7;
+    let slowStreak = 0;
+    let fastStreak = 0;
+    let lastAdjustAt = 0;
+    let currentScale = 1.0;
+    let applyingResize = false;
+    const deferredRaf = [];
+    const origRaf = window.requestAnimationFrame ? window.requestAnimationFrame.bind(window) : null;
+    const origCaf = window.cancelAnimationFrame ? window.cancelAnimationFrame.bind(window) : null;
+    let nextVirtualId = 1;
+    const virtualMap = new Map();
+
+    function viewportArea() {{
+        return Math.max(1, (window.innerWidth || 1) * (window.innerHeight || 1));
+    }}
+
+    function budgetScaleForArea(area) {{
+        if (area <= MAX_PIXELS) return 1.0;
+        const ratio = Math.sqrt(MAX_PIXELS / area);
+        return Math.max(MIN_SCALE, Math.min(1.0, Math.round(ratio * 20) / 20));
+    }}
+
+    function applyRenderScale(nextScale) {{
+        const clamped = Math.max(MIN_SCALE, Math.min(1.0, nextScale));
+        if (Math.abs(clamped - currentScale) < 0.03) return;
+        currentScale = clamped;
+        window.__codepulseRenderScale = clamped;
+        const cp = window.__cp;
+        const w = Math.max(1, window.innerWidth || 1);
+        const h = Math.max(1, window.innerHeight || 1);
+        if (cp && cp.renderer && typeof cp.renderer.setPixelRatio === 'function') {{
+            try {{
+                cp.renderer.setPixelRatio(clamped);
+                if (typeof cp.renderer.setSize === 'function') cp.renderer.setSize(w, h, false);
+                if (cp.composer) {{
+                    if (typeof cp.composer.setPixelRatio === 'function') cp.composer.setPixelRatio(clamped);
+                    if (typeof cp.composer.setSize === 'function') cp.composer.setSize(w, h);
+                }}
+                if (cp.bloom && typeof cp.bloom.setSize === 'function') cp.bloom.setSize(w, h);
+            }} catch (_err) {{}}
+        }}
+        try {{
+            window.dispatchEvent(new CustomEvent('codepulse:perfscale', {{
+                detail: {{ scale: clamped, dpr: window.devicePixelRatio, emaMs: Math.round(emaMs * 10) / 10, area: w * h }}
+            }}));
+        }} catch (_err) {{}}
+        if (!applyingResize) {{
+            applyingResize = true;
+            try {{
+                window.dispatchEvent(new Event('resize'));
+            }} finally {{
+                applyingResize = false;
+            }}
+        }}
+    }}
+
+    function evaluateFrameBudget(now, dt) {{
+        if (!(dt > 0 && dt < 250)) return;
+        warmupFrames += 1;
+        if (warmupFrames <= 15) return;
+        emaMs = emaMs * 0.85 + dt * 0.15;
+        const area = viewportArea();
+        const areaTarget = budgetScaleForArea(area);
+        if (emaMs > SLOW_FRAME_MS) {{
+            slowStreak += 1;
+            fastStreak = 0;
+        }} else if (emaMs < FAST_FRAME_MS) {{
+            fastStreak += 1;
+            slowStreak = 0;
+        }} else {{
+            slowStreak = Math.max(0, slowStreak - 1);
+            fastStreak = 0;
+        }}
+        if (now - lastAdjustAt < 1100) return;
+        if (slowStreak >= 18 || (area > MAX_PIXELS && emaMs > TARGET_FRAME_MS && currentScale > areaTarget)) {{
+            const stepped = Math.max(MIN_SCALE, Math.min(areaTarget, currentScale - 0.12));
+            if (stepped < currentScale - 0.03) {{
+                lastAdjustAt = now;
+                slowStreak = 0;
+                applyRenderScale(stepped);
+            }}
+        }} else if (fastStreak >= 90 && currentScale < areaTarget) {{
+            const recovered = Math.min(areaTarget, currentScale + 0.10);
+            if (recovered > currentScale + 0.03) {{
+                lastAdjustAt = now;
+                fastStreak = 0;
+                applyRenderScale(recovered);
+            }}
+        }}
+    }}
+
+    function flushDeferredRaf() {{
+        if (!origRaf || hostPaused || document.hidden || deferredRaf.length === 0) return;
+        const batch = deferredRaf.splice(0, deferredRaf.length);
+        for (const entry of batch) {{
+            if (!virtualMap.has(entry.vid)) continue;
+            const realId = origRaf((ts) => {{
+                virtualMap.delete(entry.vid);
+                onAnimationFrame(entry.cb, ts);
+            }});
+            virtualMap.set(entry.vid, realId);
+        }}
+    }}
+
+    function onAnimationFrame(cb, ts) {{
+        if (hostPaused || document.hidden) {{
+            const vid = nextVirtualId++;
+            virtualMap.set(vid, 0);
+            deferredRaf.push({{ vid, cb }});
+            return;
+        }}
+        const now = typeof ts === 'number' ? ts : performance.now();
+        if (rafLast > 0) {{
+            evaluateFrameBudget(now, now - rafLast);
+        }}
+        rafLast = now;
+        cb(ts);
+    }}
+
+    if (origRaf) {{
+        window.requestAnimationFrame = function(cb) {{
+            if (typeof cb !== 'function') return origRaf(cb);
+            if (hostPaused || document.hidden) {{
+                const vid = nextVirtualId++;
+                virtualMap.set(vid, 0);
+                deferredRaf.push({{ vid, cb }});
+                return -vid;
+            }}
+            return origRaf((ts) => onAnimationFrame(cb, ts));
+        }};
+        if (origCaf) {{
+            window.cancelAnimationFrame = function(id) {{
+                if (typeof id === 'number' && id < 0) {{
+                    const vid = -id;
+                    const realId = virtualMap.get(vid);
+                    virtualMap.delete(vid);
+                    if (realId) origCaf(realId);
+                    return;
+                }}
+                return origCaf(id);
+            }};
+        }}
+    }}
+
+    window.addEventListener('resize', () => {{
+        if (applyingResize) return;
+        const area = viewportArea();
+        const cap = budgetScaleForArea(area);
+        if (area <= MAX_PIXELS && currentScale < 1.0) {{
+            lastAdjustAt = performance.now();
+            applyRenderScale(1.0);
+        }} else if (area > MAX_PIXELS * 1.15 && currentScale > cap && emaMs > SLOW_FRAME_MS) {{
+            lastAdjustAt = performance.now();
+            applyRenderScale(cap);
+        }}
+    }}, {{ passive: true }});
+
+    document.addEventListener('visibilitychange', () => {{
+        if (!document.hidden && !hostPaused) {{
+            rafLast = 0;
+            flushDeferredRaf();
+        }}
+    }});
+
+    window.__codepulseSetHostPaused = function(paused) {{
+        hostPaused = Boolean(paused);
+        if (!hostPaused && !document.hidden) {{
+            rafLast = 0;
+            flushDeferredRaf();
+        }}
+    }};
+
+    window.__codepulseRenderScale = 1.0;
+    window.__codepulsePerfGuard = {{
+        get nativeDpr() {{ return getNativeDpr(); }},
+        get dprCap() {{ return DPR_CAP; }},
+        get scale() {{ return currentScale; }},
+        get emaMs() {{ return emaMs; }},
+        get paused() {{ return hostPaused || document.hidden; }},
+        budgetScaleForArea,
+        setScale: applyRenderScale,
+    }};
+}})();
+"""
+
+
+def install_preview_perf_guard(profile, *, max_pixels: int = PREVIEW_MAX_WEBGL_PIXELS,
+                               dpr_cap: float = 1.0, loopback_only: bool = False):
+    """Install the preview performance & pixel-budget guard onto `profile` idempotently."""
+    if profile is None:
+        return False
+    try:
+        from PySide6.QtWebEngineCore import QWebEngineScript
+    except ImportError:
+        return False
+    scripts = profile.scripts()
+    for existing in scripts.find(PREVIEW_PERF_GUARD_NAME):
+        scripts.remove(existing)
+    script = QWebEngineScript()
+    script.setName(PREVIEW_PERF_GUARD_NAME)
+    script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+    script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+    script.setRunsOnSubFrames(True)
+    script.setSourceCode(build_preview_perf_guard_source(
+        max_pixels=max_pixels,
+        dpr_cap=dpr_cap,
+        loopback_only=loopback_only,
+    ))
+    scripts.insert(script)
+    return True
+
+
 def prewarm_web_engine():
     """预建 Chromium 视图；动画启动在交棒后调用，极简启动卡期间同步调用。
 
@@ -111,25 +415,205 @@ def discard_prewarmed_view():
         view.deleteLater()
 
 
-def release_opaque_backdrop(view):
-    """撤掉 Chromium 委托控件的「这一个矩形我自己画满」声明。
+import time
 
-    `QWebEngineView` 里面那层 `QQuickWidget`（渲染委托）带
-    `WA_OpaquePaintEvent`。Qt 因此认定它盖住的地方不需要别人动手：父控件
-    **连一次 paintEvent 都收不到**（实测子控件重绘时，清掉这一位父控件收到
-    1 次全矩形重绘，留着就是 0 次）。于是「视图活着时先在整块矩形上铺实心
-    canvas」这条兜底从来没被执行过 —— 用例里的替身控件不是不透明的，所以
-    测试绿、真机还是漏。
 
-    真机上漏出来的就是这一条：拖宽右栏时 Chromium 的合成帧比控件窄几十
-    毫秒，多出来的竖条既没有页面、也没有铺底，直接透到工作台的壁纸玻璃上
-    （"壁纸从页面右侧被拉出来一竖条"）。撤掉这一位之后，透明区域下面就是
-    父控件铺的 canvas。属性只在创建时置位，实测 resize / reload 后不会被
-    重新设上。
+_BACKDROP_EVENTS = frozenset((
+    QEvent.Type.ChildAdded,
+    QEvent.Type.Show,
+    QEvent.Type.PolishRequest,
+    QEvent.Type.Polish,
+    QEvent.Type.Resize,
+))
+
+
+def _quick_widget(widget):
+    """Return the first QQuickWidget descendant (QtWebEngine's render delegate), if any."""
+    if widget is None:
+        return None
+    try:
+        from PySide6.QtQuickWidgets import QQuickWidget
+    except ImportError:
+        return None
+    if isinstance(widget, QQuickWidget):
+        return widget
+    children = widget.findChildren(QQuickWidget)
+    return children[0] if children else None
+
+
+def _apply_quick_backdrop(qqw, color):
+    """Keep QtWebEngine's QQuickWidget non-opaque for Qt culling and solid at the RHI clear."""
+    if qqw.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent):
+        qqw.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+    try:
+        qqw.setClearColor(color)
+        quick_win = qqw.quickWindow()
+        if quick_win is not None:
+            quick_win.setColor(color)
+    except RuntimeError:
+        pass
+
+
+class _BackdropGuard(QObject):
+    """Keeps QWebEngineView / QQuickWidget from re-enabling WA_OpaquePaintEvent or transparent clear."""
+
+    def __init__(self, view, clear_color=None):
+        super().__init__(view)
+        self._view = view
+        self._color = QColor(clear_color) if clear_color is not None else None
+        self._watching_paint = False
+        self._on_paint = None
+        self._watched_qqw = None
+        self._qqw_installed = False
+        self._seen_paint = False
+        self.paint_seq = 0
+        self._attach_all()
+
+    def set_color(self, color):
+        self._color = QColor(color) if color is not None else None
+        self._sync_children()
+
+    def watch_paint(self, callback):
+        self._on_paint = callback
+        self._watching_paint = callback is not None
+        self._attach_all()
+        self._sync_qqw_filter()
+
+    def _effective_color(self):
+        return self._color if self._color is not None else theme.token_color('canvas')
+
+    def _attach_all(self):
+        qqw = _quick_widget(self._view)
+        if qqw is not None and qqw is not self._watched_qqw:
+            self._watched_qqw = qqw
+            self._qqw_installed = False
+            self._seen_paint = False
+        self._sync_children()
+        self._sync_qqw_filter()
+
+    def _sync_qqw_filter(self):
+        qqw = self._watched_qqw
+        if qqw is None:
+            return
+        need = (self._watching_paint or not self._seen_paint
+                or qqw.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent))
+        if need and not self._qqw_installed:
+            qqw.installEventFilter(self)
+            self._qqw_installed = True
+        elif not need and self._qqw_installed:
+            qqw.removeEventFilter(self)
+            self._qqw_installed = False
+
+    def _sync_children(self):
+        color = self._effective_color()
+        for child in self._view.findChildren(QWidget):
+            if child.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent):
+                child.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+        qqw = _quick_widget(self._view)
+        if qqw is not None:
+            _apply_quick_backdrop(qqw, color)
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if kind == QEvent.Type.Paint and watched is self._watched_qqw:
+            self._seen_paint = True
+            self.paint_seq += 1
+            if watched.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent):
+                watched.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+            if self._watching_paint:
+                cb = self._on_paint
+                if cb is not None:
+                    QTimer.singleShot(0, self, cb)
+            else:
+                self._sync_qqw_filter()
+            return False
+        if kind not in _BACKDROP_EVENTS:
+            return False
+        if kind == QEvent.Type.ChildAdded:
+            self._attach_all()
+            QTimer.singleShot(0, self, self._attach_all)
+        else:
+            self._sync_children()
+        return False
+
+
+def release_opaque_backdrop(view, clear_color=None):
+    """撤掉 Chromium 委托控件的「这一个矩形我自己画满」声明并锁定实心清屏底色。
+
+    `QWebEngineView` 里面那层 `QQuickWidget`（渲染委托）带 `WA_OpaquePaintEvent`，
+    并且在初始化/重绘时还会把该标记置回 True、清屏色默认透明——一旦触发 RHI 纹理重建，
+    未写满区域就会直接透出下层透明背板或 Windows 桌面。安装轻量事件守卫后，既持续保持
+    非不透明标记让父控件兜底重绘生效，又把 `clearColor` 与 `quickWindow().color()` 锁定
+    为工作区实心 `canvas` 色。
     """
+    if view is None:
+        return
     for child in view.findChildren(QWidget):
         if child.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent):
             child.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+    guard = getattr(view, '_backdrop_guard', None)
+    if guard is None:
+        guard = _BackdropGuard(view, clear_color=clear_color)
+        view._backdrop_guard = guard
+        view.installEventFilter(guard)
+    else:
+        guard.set_color(clear_color)
+
+
+def sync_backdrop_color(view, clear_color=None):
+    """Synchronize QQuickWidget's RHI clear color with the active theme canvas token."""
+    if view is None:
+        return
+    guard = getattr(view, '_backdrop_guard', None)
+    if guard is not None:
+        guard.set_color(clear_color)
+    else:
+        qqw = _quick_widget(view)
+        if qqw is not None:
+            _apply_quick_backdrop(qqw, clear_color or theme.token_color('canvas'))
+
+
+def _notify_live_media_changed(widget):
+    """Invalidate cached live-surface scans in WallpaperMotion on show/hide/load/unload."""
+    if widget is None:
+        return
+    try:
+        top = widget.window()
+    except RuntimeError:
+        return
+    motion = getattr(top, '_wallpaper_motion', None) if top is not None else None
+    hook = getattr(motion, 'note_live_media_changed', None) if motion is not None else None
+    if callable(hook):
+        hook()
+
+
+def _set_page_lifecycle(view, *, active: bool):
+    """Pause/resume QtWebEngine renderer animation ticks when a web preview is hidden."""
+    if view is None:
+        return
+    page_fn = getattr(view, 'page', None)
+    page = page_fn() if callable(page_fn) else None
+    if page is None:
+        return
+    try:
+        url = page.url()
+        if url.isValid() and url.scheme() not in ('', 'about', 'file'):
+            page.runJavaScript(
+                f"window.__codepulseSetHostPaused && window.__codepulseSetHostPaused({str(not active).lower()});"
+            )
+    except Exception:
+        pass
+    try:
+        from PySide6.QtWebEngineCore import QWebEnginePage
+        state_enum = getattr(QWebEnginePage, 'LifecycleState', None)
+        if state_enum is None or not hasattr(page, 'setLifecycleState'):
+            return
+        target = state_enum.Active if active else state_enum.Frozen
+        if page.lifecycleState() != target:
+            page.setLifecycleState(target)
+    except Exception:
+        pass
+    _notify_live_media_changed(view)
 
 
 class LiveResizeFrame(QWidget):
@@ -176,16 +660,49 @@ class LiveResizeFrame(QWidget):
                 painter.drawPixmap(QPoint(0, 0), self._pixmap)
 
 
-def screen_snapshot(widget):
-    """抓一块**屏幕**像素：Chromium 的合成层不在 `QWidget.grab()` 里。
+def _opaque_snapshot_from_image(image: QImage, logical_width: int) -> QPixmap:
+    """Ensure captured web frame never carries alpha=0 holes over a translucent window."""
+    if image.isNull() or image.width() <= 0 or image.height() <= 0:
+        return QPixmap()
+    dpr = image.width() / max(1, logical_width)
+    if image.hasAlphaChannel():
+        w, h = image.width(), image.height()
+        samples = (
+            (0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1),
+            (w // 2, h // 2), (max(0, w - 4), h // 2),
+        )
+        if any(image.pixelColor(sx, sy).alpha() < 255 for sx, sy in samples):
+            backing = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
+            backing.fill(theme.token_color('canvas'))
+            with QPainter(backing) as painter:
+                painter.drawImage(0, 0, image)
+            image = backing
+    shot = QPixmap.fromImage(image)
+    shot.setDevicePixelRatio(dpr)
+    return shot
 
-    抓取区域吃逻辑像素（返回值是物理像素，带 DPR；实测 400 逻辑 px → 600 物理 px），
-    与 `QScreen.grabWindow` 的既有用法一致。窗口不在屏幕上（最小化、离屏平台、
-    有一部分拖到屏幕外、抓屏被系统拒绝）时返回 None——调用方据此退回"逐帧真
-    改宽 + 铺底色"，而不是拿一张缺角的图去糊住页面。
+
+def screen_snapshot(widget):
+    """抓一块网页渲染画面：优先直接从 QQuickWidget RHI 帧缓冲读取，失败再退回屏幕抓取。
+
+    相比 `QScreen.grabWindow(0, ...)`，直接抓 `QQuickWidget.grabFramebuffer()` 既不受窗口
+    部分移出屏幕、浮层遮挡或系统截屏权限限制，又能把未写满区叠回实心 `canvas` 底色，
+    耗时也从 ~5ms 降到 <1ms。普通非 WebEngine 测试控件仍走 `grabWindow` 回退路径。
     """
     if widget is None or widget.width() <= 0 or widget.height() <= 0:
         return None
+    qqw = _quick_widget(widget)
+    if qqw is not None and qqw.width() > 0 and qqw.height() > 0:
+        try:
+            fb = qqw.grabFramebuffer()
+        except RuntimeError:
+            fb = QImage()
+        if not fb.isNull() and fb.width() > 0 and fb.height() > 0:
+            center_alpha = fb.pixelColor(fb.width() // 2, fb.height() // 2).alpha()
+            if center_alpha > 0:
+                shot = _opaque_snapshot_from_image(fb, widget.width())
+                if not shot.isNull():
+                    return shot
     screen = widget.screen()
     if screen is None:
         return None
@@ -231,6 +748,7 @@ class ChromiumFreeze(QObject):
         self._frame = None
         # 只有真的冻过才还原：提示页（视图本来就藏着）不能被"还原"成弹出来。
         self._active = False
+        self._pinned = False
         self._settle = QTimer(self)
         self._settle.setSingleShot(True)
         self._settle.timeout.connect(self._hand_back)
@@ -242,7 +760,7 @@ class ChromiumFreeze(QObject):
     def frame(self):
         return self._frame
 
-    def begin(self):
+    def begin(self, *, pinned: bool = False):
         view = self._view()
         if view is None or not view.isVisible():
             return False
@@ -261,19 +779,39 @@ class ChromiumFreeze(QObject):
         # 视图一直可见，它就会照常按新宽度重排，替身一撤就是对的。
         frame.raise_()
         self._active = True
+        self._pinned = bool(pinned)
         self._owner.installEventFilter(self)
-        self._settle.start(self.SETTLE_MS)
-        self._cap.start(self.HAND_BACK_MS)
+        if self._pinned:
+            self._settle.stop()
+            self._cap.stop()
+        else:
+            self._settle.start(self.SETTLE_MS)
+            self._cap.start(self.HAND_BACK_MS)
+        return True
+
+    def refresh_snapshot(self):
+        view = self._view()
+        frame = self._frame
+        if view is None or frame is None or not self._active:
+            return False
+        pixmap = screen_snapshot(view)
+        if pixmap is None:
+            return False
+        frame.set_frame(pixmap)
+        frame.setGeometry(self._owner.rect())
+        frame.raise_()
         return True
 
     def _hand_back(self):
         """把真实渲染露出来。拖动还在继续也只是"不再盖"，不重新抓图。"""
-        self.end()
+        if not self._pinned:
+            self.end()
 
     def end(self):
         if not self._active:
             return
         self._active = False
+        self._pinned = False
         self._settle.stop()
         self._cap.stop()
         self._owner.removeEventFilter(self)
@@ -301,9 +839,271 @@ class ChromiumFreeze(QObject):
         frame = self._frame
         if frame is not None and frame.isVisible():
             frame.setGeometry(self._owner.rect())
-        if self._active:
+        if self._active and not self._pinned:
             # 每帧重排都重新计时：只有真的停下来才交接给 Chromium。
             self._settle.start(self.SETTLE_MS)
+
+
+class _DeferredWebResize(QObject):
+    """Coordinates live splitter drag and expand transitions for QWebEngineView hosts.
+
+    Resizing `QQuickWidget` / Three.js WebGL render targets on every 16ms drag frame stalls
+    the UI thread (30-160ms/frame) and leaves newly grown RHI texture strips zero-filled with
+    alpha=0, leaking the desktop through translucent windows. Holding view geometry behind an
+    opaque `LiveResizeFrame` during active drags and waiting for an opaque Quick framebuffer
+    before revealing after a sync or expand eliminates both desktop leaks and drag FBO thrash.
+    """
+
+    SETTLE_WAIT_MS = 110
+    CATCHUP_INTERVAL_MS = 380
+    READY_POLL_MS = 56
+    READY_CAP_MS = 450
+
+    def __init__(self, owner, freeze, get_view, set_hold, sync_geometry):
+        super().__init__(owner)
+        self._owner = owner
+        self._freeze = freeze
+        self._get_view = get_view
+        self._set_hold = set_hold
+        self._sync_geometry = sync_geometry
+        self._holding = False
+        self._dragging = False
+        self._awaiting_ready = False
+        self._keep_holding_after = False
+        self._resync_after_commit = False
+        self._last_catchup_at = 0.0
+        self._await_started = 0.0
+        self._last_fb_check = 0.0
+        self._wait_paint_seq = 0
+        self._ready_deadline = 0.0
+        self._target_size = (0, 0)
+
+        self._settle_timer = QTimer(self)
+        self._settle_timer.setSingleShot(True)
+        self._settle_timer.timeout.connect(self._sync_once_during_drag)
+
+        self._ready_timer = QTimer(self)
+        self._ready_timer.setInterval(self.READY_POLL_MS)
+        self._ready_timer.timeout.connect(self._check_ready)
+
+    @property
+    def holding(self):
+        return self._holding
+
+    def begin_drag(self):
+        view = self._get_view()
+        if view is None or not view.isVisible():
+            return False
+        self._ready_timer.stop()
+        self._awaiting_ready = False
+        self._resync_after_commit = False
+        # Do not pin a static LiveResizeFrame over live playback during drag:
+        # holding view geometry keeps WebGL/video animating at full rate while parent
+        # clipping (when shrinking) or opaque canvas backing (when widening) fills
+        # every pixel without desktop leaks.
+        self._dragging = True
+        self._holding = True
+        self._set_hold(True)
+        self._last_catchup_at = time.monotonic()
+        self._settle_timer.start(self.SETTLE_WAIT_MS)
+        return True
+
+    def note_resize(self, width, height):
+        if not self._dragging and not self._awaiting_ready:
+            return
+        self._target_size = (width, height)
+        if not self._dragging:
+            return
+        if self._awaiting_ready:
+            self._resync_after_commit = True
+            return
+        view = self._get_view()
+        shrinking = (view is not None and width <= view.width() and height <= view.height())
+        if shrinking:
+            # While shrinking, live view already covers 100% of the panel without gaps;
+            # keep playback live until drag settles or finishes.
+            self._settle_timer.start(self.SETTLE_WAIT_MS)
+            return
+        elapsed_ms = (time.monotonic() - self._last_catchup_at) * 1000.0
+        if elapsed_ms >= self.CATCHUP_INTERVAL_MS:
+            # Schedule outside resizeEvent so drag geometry paints immediately at 60fps.
+            if not self._settle_timer.isActive() or self._settle_timer.remainingTime() > 0:
+                self._settle_timer.start(0)
+        else:
+            self._settle_timer.start(self.SETTLE_WAIT_MS)
+
+    def _begin_commit_overlay(self):
+        view = self._get_view()
+        if view is None or not view.isVisible():
+            return False
+        if not self._freeze._active:
+            return self._freeze.begin(pinned=True)
+        return True
+
+    def _sync_once_during_drag(self):
+        if not self._dragging:
+            return
+        self._last_catchup_at = time.monotonic()
+        view = self._get_view()
+        if view is None or not view.isVisible():
+            return
+        if view.size() == self._owner.size():
+            return
+        widening = self._owner.width() > view.width() or self._owner.height() > view.height()
+        if widening:
+            self._begin_commit_overlay()
+        self._holding = False
+        self._set_hold(False)
+        self._sync_geometry()
+        if widening and self._freeze._active:
+            guard = getattr(view, '_backdrop_guard', None)
+            self._wait_paint_seq = guard.paint_seq if guard is not None else 0
+            self._await_ready(keep_holding_after=True)
+        else:
+            self._holding = True
+            self._set_hold(True)
+
+    def end_drag(self):
+        was_dragging = self._dragging
+        self._dragging = False
+        self._settle_timer.stop()
+        self._resync_after_commit = False
+        if not was_dragging and self._awaiting_ready:
+            return
+        view = self._get_view()
+        if not was_dragging or view is None or not view.isVisible():
+            self._abort_hold()
+            return
+        if view.size() == self._owner.size():
+            self._holding = False
+            self._set_hold(False)
+            self._freeze.end()
+            return
+        self._begin_commit_overlay()
+        self._holding = False
+        self._set_hold(False)
+        self._sync_geometry()
+        guard = getattr(view, '_backdrop_guard', None)
+        self._wait_paint_seq = guard.paint_seq if guard is not None else 0
+        self._await_ready(keep_holding_after=False)
+
+    def begin_expand(self):
+        view = self._get_view()
+        if view is None or not view.isVisible():
+            return False
+        self._settle_timer.stop()
+        self._ready_timer.stop()
+        self._dragging = False
+        self._awaiting_ready = False
+        started = self._freeze.begin(pinned=True)
+        if not started:
+            return False
+        self._holding = True
+        self._set_hold(True)
+        return True
+
+    def finish_expand(self):
+        view = self._get_view()
+        if not self._holding or view is None or not view.isVisible():
+            self._abort_hold()
+            return
+        self._holding = False
+        self._set_hold(False)
+        self._sync_geometry()
+        guard = getattr(view, '_backdrop_guard', None)
+        self._wait_paint_seq = guard.paint_seq if guard is not None else 0
+        self._await_ready(keep_holding_after=False)
+
+    def cancel(self):
+        self._dragging = False
+        self._settle_timer.stop()
+        self._abort_hold()
+
+    def _abort_hold(self):
+        self._awaiting_ready = False
+        self._resync_after_commit = False
+        self._ready_timer.stop()
+        self._watch_qqw_paint(None)
+        if self._holding:
+            self._holding = False
+            self._set_hold(False)
+            self._sync_geometry()
+        self._freeze.end()
+
+    def _watch_qqw_paint(self, callback):
+        view = self._get_view()
+        guard = getattr(view, '_backdrop_guard', None) if view is not None else None
+        if guard is not None:
+            guard.watch_paint(callback)
+
+    def _await_ready(self, *, keep_holding_after: bool):
+        view = self._get_view()
+        qqw = _quick_widget(view)
+        if qqw is None:
+            self._freeze.end()
+            return
+        now = time.monotonic()
+        self._target_size = (view.width(), view.height())
+        self._awaiting_ready = True
+        self._keep_holding_after = keep_holding_after
+        self._await_started = now
+        self._last_fb_check = 0.0
+        self._ready_deadline = now + (self.READY_CAP_MS / 1000.0)
+        self._watch_qqw_paint(self._check_ready)
+        self._ready_timer.start()
+
+    def _qqw_frame_ready(self, qqw, target_w, target_h):
+        if qqw.width() < max(1, target_w - 2) or qqw.height() < max(1, target_h - 2):
+            return False
+        try:
+            fb = qqw.grabFramebuffer()
+        except RuntimeError:
+            return True
+        if fb.isNull() or fb.width() <= 0 or fb.height() <= 0:
+            return False
+        dpr = qqw.devicePixelRatioF() or 1.0
+        min_phys_w = round(max(1, target_w - 2) * dpr)
+        if fb.width() < min_phys_w - 4:
+            return False
+        y_mid = fb.height() // 2
+        x_right = max(0, fb.width() - 3)
+        y_bot = max(0, fb.height() - 3)
+        return (fb.pixelColor(x_right, y_mid).alpha() == 255
+                and fb.pixelColor(x_right, y_bot).alpha() == 255)
+
+    def _check_ready(self):
+        if not self._awaiting_ready:
+            self._ready_timer.stop()
+            return
+        view = self._get_view()
+        qqw = _quick_widget(view)
+        now = time.monotonic()
+        timed_out = now >= self._ready_deadline
+        if view is None or not view.isVisible() or qqw is None:
+            self._abort_hold()
+            return
+        target_w, target_h = self._target_size
+        if not timed_out:
+            if qqw.width() < max(1, target_w - 2) or qqw.height() < max(1, target_h - 2):
+                return
+            guard = getattr(view, '_backdrop_guard', None)
+            if guard is not None and guard.paint_seq == self._wait_paint_seq and (now - self._await_started) < 0.09:
+                return
+            if (now - self._last_fb_check) < 0.08:
+                return
+            self._last_fb_check = now
+            if not self._qqw_frame_ready(qqw, target_w, target_h):
+                return
+        self._awaiting_ready = False
+        self._ready_timer.stop()
+        self._watch_qqw_paint(None)
+        self._freeze.end()
+        if self._dragging and self._keep_holding_after:
+            self._holding = True
+            self._set_hold(True)
+            if self._resync_after_commit:
+                self._resync_after_commit = False
+                self._settle_timer.start(self.SETTLE_WAIT_MS)
 
 
 def local_file_path(raw, root):
@@ -364,7 +1164,7 @@ def browser_url(raw, root):
     return QUrl('https://www.google.com/search?q=' + bytes(QUrl.toPercentEncoding(text)).decode())
 
 
-class BrowserPages(QStackedWidget):
+class BrowserPages(QFrame):
     """页面区：网页页在前面时自己就是一层实心 canvas。
 
     配合 `release_opaque_backdrop`：撤掉渲染委托的不透明声明后，Qt 会把
@@ -376,9 +1176,81 @@ class BrowserPages(QStackedWidget):
     在前面时才置位 `WA_OpaquePaintEvent`：置位而不画会留下上一帧的残影。
     """
 
+    currentChanged = Signal(int)
+
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self._widgets = []
+        self._current = -1
+        self._held = None
         self._solid = False
+
+    def count(self):
+        return len(self._widgets)
+
+    def indexOf(self, widget):
+        try:
+            return self._widgets.index(widget)
+        except ValueError:
+            return -1
+
+    def widget(self, index):
+        if 0 <= index < len(self._widgets):
+            return self._widgets[index]
+        return None
+
+    def currentIndex(self):
+        return self._current
+
+    def currentWidget(self):
+        return self.widget(self._current)
+
+    def addWidget(self, widget):
+        if widget in self._widgets:
+            return self._widgets.index(widget)
+        widget.setParent(self)
+        index = len(self._widgets)
+        self._widgets.append(widget)
+        widget.setGeometry(self.rect())
+        if self._current == -1:
+            self._current = 0
+            widget.setVisible(True)
+            self.currentChanged.emit(0)
+        else:
+            widget.setVisible(False)
+        return index
+
+    def setCurrentIndex(self, index):
+        if not (0 <= index < len(self._widgets)) or index == self._current:
+            return
+        previous = self.widget(self._current)
+        self._current = index
+        current = self._widgets[index]
+        if current is not self._held:
+            current.setGeometry(self.rect())
+        if previous is not None:
+            previous.setVisible(False)
+        current.setVisible(True)
+        self.currentChanged.emit(index)
+
+    def setCurrentWidget(self, widget):
+        index = self.indexOf(widget)
+        if index >= 0:
+            self.setCurrentIndex(index)
+
+    def set_held_widget(self, widget):
+        self._held = widget
+
+    def sync_widgets_geometry(self):
+        rect = self.rect()
+        for child in self._widgets:
+            if child is not self._held and child.geometry() != rect:
+                child.setGeometry(rect)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.sync_widgets_geometry()
 
     def set_solid(self, solid):
         solid = bool(solid)
@@ -415,7 +1287,15 @@ class HtmlPreview(QWidget):
         self.profile = None
         self.path = None
         self._requested = QUrl()
+        self._unloaded = False
         self.freeze = ChromiumFreeze(self, lambda: self.view)
+        self._web_resize = _DeferredWebResize(
+            self,
+            self.freeze,
+            lambda: self.view,
+            lambda _holding: None,
+            self._sync_view_geometry,
+        )
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -430,6 +1310,12 @@ class HtmlPreview(QWidget):
         self.hint.hide()
         layout.addWidget(self.hint, 1)
 
+    def _sync_view_geometry(self):
+        if self.view is not None and not self._web_resize.holding:
+            target = self.rect()
+            if self.view.geometry() != target:
+                self.view.setGeometry(target)
+
     def _ensure_view(self):
         if self.view is not None:
             return self.view
@@ -441,14 +1327,17 @@ class HtmlPreview(QWidget):
             return None
         view = QWebEngineView(self)
         self.profile = QWebEngineProfile(view)
+        configure_preview_profile(self.profile)
+        install_preview_perf_guard(self.profile)
         page = QWebEnginePage(self.profile, view)
         apply_page_security(page)
+        configure_preview_page_settings(page)
         view.setPage(page)
-        # 必须先撤掉委托的不透明声明，否则下面 paintEvent 里的铺底不会被执行。
-        release_opaque_backdrop(view)
+        # 必须先撤掉委托的不透明声明并锁定清屏底色，否则父控件铺底或 RHI 重建会漏出桌面。
+        release_opaque_backdrop(view, theme.token_color('canvas'))
         view.loadFinished.connect(self._load_finished)
         self.view = view
-        self.layout().addWidget(view, 1)
+        self._sync_view_geometry()
         self.sync_theme()
         self._sync_backdrop()
         return view
@@ -456,6 +1345,7 @@ class HtmlPreview(QWidget):
     def load(self, path):
         """把文件交给 Chromium；同一视图复用，切文件只是换地址。"""
         self.path = Path(path)
+        self._unloaded = False
         view = self._ensure_view()
         if view is None:
             return False
@@ -464,9 +1354,12 @@ class HtmlPreview(QWidget):
         # 其它文件再拼进 `<img src=https://…>` 外发。纯 HTML/CSS 照旧可见。
         apply_page_security(view.page(), javascript=javascript_allowed_for(self._requested))
         self.hint.hide()
+        self._sync_view_geometry()
         view.show()
+        _set_page_lifecycle(view, active=True)
         self._sync_backdrop()
         view.setUrl(self._requested)
+        _notify_live_media_changed(self)
         return True
 
     @staticmethod
@@ -500,15 +1393,38 @@ class HtmlPreview(QWidget):
                 pass
         return QUrl.fromLocalFile(str(path))
 
-    def stop(self):
+    def stop(self, *, freeze: bool = False):
         """离开标签页时停掉页面里的动画循环，别让它在后台继续烧 CPU。"""
+        self._web_resize.cancel()
         if self.view is not None:
             self.view.stop()
+            if freeze or not self.isVisible():
+                _set_page_lifecycle(self.view, active=False)
+
+    def unload(self):
+        """Release active WebGL/DOM GPU buffers and renderer heap when HTML tab closes."""
+        self._web_resize.cancel()
+        self.path = None
+        self._requested = QUrl()
+        self._unloaded = True
+        if self.view is not None:
+            self.view.stop()
+            try:
+                if self.profile is not None and hasattr(self.profile, 'clearAllVisitedLinks'):
+                    self.profile.clearAllVisitedLinks()
+            except Exception:
+                pass
+            if self.view.url() != QUrl('about:blank'):
+                self.view.setUrl(QUrl('about:blank'))
+            _set_page_lifecycle(self.view, active=False)
+        self._sync_backdrop()
+        _notify_live_media_changed(self)
 
     def theme_live_surface(self):
         """Chromium 里的动画（Three.js / canvas / requestAnimationFrame）不受主题影响，
         也不该被主题切换的旧帧遮罩盖住——只要视图可见就算活跃画面。"""
-        return self.view is not None and self.view.isVisible()
+        return (not getattr(self, '_unloaded', False)
+                and self.view is not None and self.view.isVisible())
 
     def paintEvent(self, event):
         # 拖拽改宽面板时 Chromium 的合成帧跟不上：视口里还没渲染到的那条区域
@@ -524,16 +1440,38 @@ class HtmlPreview(QWidget):
                 painter.fillRect(event.rect(), theme.token_color('canvas'))
         super().paintEvent(event)
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_view_geometry()
+        self.freeze.follow()
+        self._web_resize.note_resize(self.width(), self.height())
+
     def showEvent(self, event):
         super().showEvent(event)
+        self._sync_view_geometry()
+        if self.view is not None and self.view.isVisible():
+            _set_page_lifecycle(self.view, active=True)
         self._sync_backdrop()
 
+    def hideEvent(self, event):
+        self._web_resize.cancel()
+        if self.view is not None:
+            _set_page_lifecycle(self.view, active=False)
+        super().hideEvent(event)
+
     def begin_live_resize(self):
-        """分隔条拖动开始：把 Chromium 冻成一张位图（理由见 `LiveResizeFrame`）。"""
-        return self.freeze.begin()
+        """分隔条拖动开始：把 Chromium 冻成一张位图并暂停每帧 RHI 纹理重建。"""
+        return self._web_resize.begin_drag()
 
     def end_live_resize(self):
-        self.freeze.end()
+        self._web_resize.end_drag()
+
+    def begin_expand_transition(self):
+        """面板展开/还原前冻住网页画面，直到目标尺寸首帧提交后再揭示。"""
+        return self._web_resize.begin_expand()
+
+    def finish_expand_transition(self):
+        self._web_resize.finish_expand()
 
     def _sync_backdrop(self):
         """视图可见时本控件整块由自己画满，重画链到此为止（理由见 BrowserPages）。"""
@@ -548,7 +1486,9 @@ class HtmlPreview(QWidget):
 
     def sync_theme(self):
         if self.view is not None:
-            self.view.page().setBackgroundColor(theme.token_color('canvas'))
+            canvas = theme.token_color('canvas')
+            self.view.page().setBackgroundColor(canvas)
+            sync_backdrop_color(self.view, canvas)
 
     def _message(self, text):
         self.hint.setText(text)
@@ -611,6 +1551,13 @@ class WorkspaceBrowser(QWidget):
         layout.addWidget(self.pages, 1)
         # 拖动改宽时的替身盖在页面区上（工具行不盖：它本来就跟得上）。
         self.freeze = ChromiumFreeze(self.pages, lambda: self.view)
+        self._web_resize = _DeferredWebResize(
+            self,
+            self.freeze,
+            lambda: self.view if self.pages.currentWidget() is self.view else None,
+            lambda holding: self.pages.set_held_widget(self.view if holding else None),
+            self.pages.sync_widgets_geometry,
+        )
         # Overlay loading progress instead of inserting/removing layout height:
         # resizing a live Chromium viewport twice causes a visible first-load jump.
         self.progress = QProgressBar(self.pages)
@@ -656,15 +1603,36 @@ class WorkspaceBrowser(QWidget):
         self.pages.set_solid(self.view is not None and self.pages.currentWidget() is self.view)
 
     def begin_live_resize(self):
-        """分隔条拖动开始：冻住网页画面（理由见 `LiveResizeFrame`）。"""
-        return self.freeze.begin()
+        """分隔条拖动开始：冻住网页画面并延后每帧 RHI 纹理重建。"""
+        return self._web_resize.begin_drag()
 
     def end_live_resize(self):
-        self.freeze.end()
+        self._web_resize.end_drag()
+
+    def begin_expand_transition(self):
+        """面板展开/还原前冻住网页画面，直到目标尺寸首帧提交后再揭示。"""
+        return self._web_resize.begin_expand()
+
+    def finish_expand_transition(self):
+        self._web_resize.finish_expand()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.pages.sync_widgets_geometry()
+        if self.view is not None and self.pages.currentWidget() is self.view:
+            _set_page_lifecycle(self.view, active=True)
+
+    def hideEvent(self, event):
+        self._web_resize.cancel()
+        if self.view is not None:
+            _set_page_lifecycle(self.view, active=False)
+        super().hideEvent(event)
 
     def eventFilter(self, watched, event):
         if watched is self.pages and event.type() == QEvent.Type.Resize:
             self.progress.setGeometry(0, 0, self.pages.width(), 2)
+            self.freeze.follow()
+            self._web_resize.note_resize(self.pages.width(), self.pages.height())
         return super().eventFilter(watched, event)
 
     def paintEvent(self, event):
@@ -686,7 +1654,9 @@ class WorkspaceBrowser(QWidget):
         self.mark.setPixmap(icon_pixmap('browser_empty', theme.token('muted'), self.devicePixelRatioF(), 56))
         self.pages.update()
         if self.view is not None:
-            self.view.page().setBackgroundColor(theme.token_color('canvas'))
+            canvas = theme.token_color('canvas')
+            self.view.page().setBackgroundColor(canvas)
+            sync_backdrop_color(self.view, canvas)
 
     def theme_live_surface(self):
         """浏览器标签上的页面（视频站、Three.js demo）切主题时同样不能被冻住。"""
@@ -720,10 +1690,12 @@ class WorkspaceBrowser(QWidget):
             view = self.view
         self.view = view
         # 预热视图可能是在收紧设置之前建的；收养后统一再应用一次。
+        configure_preview_profile(self.profile)
+        install_preview_perf_guard(self.profile, loopback_only=True)
         apply_page_security(self.view.page())
-        # 撤掉渲染委托的不透明声明：否则下面 pages 的实心底和本控件的铺底
-        # 都不会被 Qt 执行，拖宽面板时仍会漏出壁纸（见该函数注释）。
-        release_opaque_backdrop(self.view)
+        configure_preview_page_settings(self.view.page())
+        # 撤掉渲染委托的不透明声明并锁定清屏底色，防止 RHI 纹理重建期漏出桌面。
+        release_opaque_backdrop(self.view, theme.token_color('canvas'))
         self.view.page().newWindowRequested.connect(lambda request: request.openIn(self.view.page()))
         self.profile.downloadRequested.connect(self._download)
         self.view.urlChanged.connect(self._url_changed)
@@ -960,7 +1932,10 @@ class WorkspaceBrowser(QWidget):
         event.acceptProposedAction()
 
     def shutdown(self):
+        self._web_resize.cancel()
         self._cancel_preview('preview_closed', '应用已关闭，预览请求已结束。')
         if self.view is not None:
             self.view.stop()
+            self.view.setUrl(QUrl('about:blank'))
+            _set_page_lifecycle(self.view, active=False)
         discard_prewarmed_view()

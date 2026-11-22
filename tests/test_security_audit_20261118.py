@@ -60,7 +60,6 @@ async def test_mcp_tool_output_masks_registered_secret():
 
 
 # ── M-2：Skill 专属工具输出脱敏 ───────────────────────────────────────────
-@pytest.mark.asyncio
 def test_skill_tool_output_masks_secret_patterns(tmp_path):
     script = tmp_path / "print.py"
     script.write_text("print('sk-abcdef0123456789abcdef')\n", encoding="utf-8")

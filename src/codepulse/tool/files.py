@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .base import BaseTool, MAX_EDIT_BYTES, Result, schema
+from .base import BaseTool, MAX_EDIT_BYTES, Result, SandboxViolation, schema
 from ..mutations import BackupError, FileConflict, backup, run_mutation
 from ..document_text import DOCUMENT_SUFFIXES, read_document
 from ..secret_guard import MASK, redact, redact_with_notice
@@ -67,6 +67,9 @@ class ReadFile(BaseTool):
     async def _execute(self, args: dict[str, Any]) -> Result:
         def read() -> Result:
             path = self.path(args["path"])
+            if path.is_dir():
+                return Result('目标是目录而非文件，请改用 find/search 列出目录或查找内容：' + str(args['path']),
+                              True, 'is_a_directory')
             if args.get('count_rows') or 'stat' in args or 'column' in args:
                 return self._count_rows(path, args.get('stat'), args.get('column'))
             from ..agent.context import current_caller
@@ -162,8 +165,15 @@ class ReadFile(BaseTool):
             return Result(content or "（空文件或已到文件末尾）", file_snapshot=snapshot)
         try:
             return await asyncio.to_thread(read)
+        except SandboxViolation:
+            raise
         except FileNotFoundError:
             return Result('文件不存在，未读取内容：' + str(args['path']), True, 'file_not_found')
+        except IsADirectoryError:
+            return Result('目标是目录而非文件，请改用 find/search 列出目录或查找内容：' + str(args['path']),
+                          True, 'is_a_directory')
+        except OSError as exc:
+            return Result(f'无法读取文件：{exc}', True, 'read_error')
 
     @staticmethod
     def _count_rows(path: Path, operation: str | None = None, column: str | None = None) -> Result:
@@ -268,6 +278,8 @@ class WriteFile(BaseTool):
     async def _execute(self, args: dict[str, Any]) -> Result:
         path = self.path(args["path"])
         def write(operation, history) -> Result:
+            if path.is_dir():
+                return Result('目标是目录而非文件，不能覆盖写入：' + str(args['path']), True, 'is_a_directory')
             data = args["content"].encode("utf-8")
             if len(data) > MAX_EDIT_BYTES:
                 return Result("写入内容超过 16 MiB 上限", True, "size_limit")
@@ -282,10 +294,16 @@ class WriteFile(BaseTool):
             return Result(f"已写入 {path}（{len(data)} 字节）")
         try:
             return await run_mutation(self.cwd, path, write)
+        except SandboxViolation:
+            raise
         except FileConflict as exc:
             return Result(str(exc), True, "file_conflict")
         except BackupError as exc:
             return Result(str(exc), True, "backup_error")
+        except IsADirectoryError:
+            return Result('目标是目录而非文件，不能覆盖写入：' + str(args['path']), True, 'is_a_directory')
+        except OSError as exc:
+            return Result(f'写入文件失败：{exc}', True, 'write_error')
 
 
 class EditFile(BaseTool):
@@ -302,18 +320,35 @@ class EditFile(BaseTool):
             return Result("old_string 不能为空", True, "invalid_arguments")
         path = self.path(args["path"])
         def edit(operation, history) -> Result:
+            if path.is_dir():
+                return Result('目标是目录而非文件，不能编辑：' + str(args['path']), True, 'is_a_directory')
             with path.open("rb") as handle:
                 raw = handle.read(MAX_EDIT_BYTES + 1)
             if len(raw) > MAX_EDIT_BYTES:
                 return Result("文件超过 16 MiB 编辑上限", True, "size_limit")
             if b"\x00" in raw:
                 return Result("不能编辑二进制文件", True, "binary_file")
-            text = raw.decode("utf-8")  # 不转换 CRLF 或 BOM。
+            try:
+                text = raw.decode("utf-8")  # 不转换 CRLF 或 BOM，保持原编码与换行风格。
+            except UnicodeDecodeError:
+                return Result("文件不是合法 UTF-8 文本，无法编辑；请确认源文件编码。", True, "decode_error")
             old = args["old_string"]
+            new = args["new_string"]
             count = text.count(old)
+            if count == 0 and "\r\n" in text and "\r\n" not in old and "\n" in old:
+                # read 工具展示时会按行剥掉 \r\n；唯一匹配 CRLF 版本时沿用文件原有 CRLF 与 BOM。
+                crlf_old = old.replace("\n", "\r\n")
+                crlf_count = text.count(crlf_old)
+                if crlf_count == 1:
+                    old = crlf_old
+                    if "\r\n" not in new:
+                        new = new.replace("\n", "\r\n")
+                    count = 1
+                elif crlf_count > 1:
+                    count = crlf_count
             if count != 1:
                 return Result(f"匹配到 {count} 处：" + ("未找到原文" if count == 0 else "原文不唯一，请提供更长上下文"), True, "match_count")
-            data = text.replace(old, args["new_string"], 1).encode("utf-8")
+            data = text.replace(old, new, 1).encode("utf-8")
             if len(data) > MAX_EDIT_BYTES:
                 return Result("编辑结果超过 16 MiB 上限", True, "size_limit")
             backup(history, path)
@@ -321,7 +356,15 @@ class EditFile(BaseTool):
             return Result(f"已编辑 {path}（唯一匹配替换 1 处）")
         try:
             return await run_mutation(self.cwd, path, edit)
+        except SandboxViolation:
+            raise
         except FileConflict as exc:
             return Result(str(exc), True, "file_conflict")
         except BackupError as exc:
             return Result(str(exc), True, "backup_error")
+        except FileNotFoundError:
+            return Result('文件不存在，无法编辑：' + str(args['path']), True, 'file_not_found')
+        except IsADirectoryError:
+            return Result('目标是目录而非文件，不能编辑：' + str(args['path']), True, 'is_a_directory')
+        except OSError as exc:
+            return Result(f'编辑文件失败：{exc}', True, 'edit_error')

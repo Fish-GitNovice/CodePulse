@@ -94,7 +94,7 @@ class Bash(BaseTool):
     description = (
         "由 Agent 在当前工作目录直接执行命令，无需用户复制到终端。"
         "默认 Windows 使用 cmd，其他系统使用 sh；可用 shell 参数选择 powershell、pwsh、cmd、sh 或 bash（须已安装）。"
-        "PowerShell 脚本直接填写 command 并设置 shell=powershell，无需再嵌套 powershell -Command 或手动转义外层引号。"
+        "Windows 默认 cmd 不支持多行命令或跨行换行（换行后内容会被截断）；多行命令或脚本请务必设置 shell=powershell（无需再嵌套 powershell -Command 或手动转义外层引号）。"
         "每次调用是独立进程；用 env 对象传入临时环境变量，避免 set/export 的引号与跨调用问题。"
         "裸 python 优先使用项目 .venv/venv，否则使用 Agent 的 Python；env 中显式 PATH 可覆盖。"
         "默认仅退出码 0 成功；查询工具以 1 表示无匹配时，可显式设置 expected_exit_codes=[0,1]，真实退出码仍返回。"
@@ -184,6 +184,20 @@ class Bash(BaseTool):
         # ctx cwd（Worktree 副本）优先：命令在哪个目录里跑是显式声明的，不依赖进程 cwd。
         work_dir = cwd_from_ctx() or str(self.cwd)
         shell = args.get("shell") or native_shell()
+        if os.name == "nt" and shell == "cmd" and "\n" in args["command"].strip():
+            return Result(
+                json.dumps(
+                    {
+                        "error": "Windows 默认 cmd 不支持多行命令（换行后内容会被截断丢弃）；"
+                                 "请改用单行命令（可用 && / ;），或指定 shell=\"powershell\" 后再执行。",
+                        "shell": shell,
+                        "cwd": work_dir,
+                    },
+                    ensure_ascii=False,
+                ),
+                True,
+                "multiline_cmd_unsupported",
+            )
         try:
             shell, argv = shell_argv(args["command"], shell)
         except FileNotFoundError as exc:

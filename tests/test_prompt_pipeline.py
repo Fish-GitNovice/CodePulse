@@ -18,7 +18,8 @@ from codepulse.tool import new_default_registry
 class RequestProvider:
     name = "test"
     model = "model-x"
-    context_window = 10000
+    # 规划模式 21 个只读工具 + 环境与能力声明约 9.5k tokens，10k 窗口已贴到安全边界。
+    context_window = 32768
 
     def __init__(self):
         self.requests = []

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from copy import deepcopy
 from typing import Any
 
@@ -164,7 +165,19 @@ def strip_optional_nulls(arguments: dict, schema: dict) -> dict:
     return clean(arguments, schema)
 
 
+_TOOL_DEFS_CACHE: list[tuple[str, bool, list[dict[str, Any]], tuple[dict[str, Any], ...]]] = []
+_TOOL_DEFS_CACHE_MAX = 8
+_TOOL_DEFS_LOCK = threading.Lock()
+
+
 def build_tool_definitions(definitions: list[dict[str, Any]], protocol: str, *, strict: bool = False) -> list[dict[str, Any]]:
+    with _TOOL_DEFS_LOCK:
+        for index, (c_protocol, c_strict, c_defs, c_result) in enumerate(_TOOL_DEFS_CACHE):
+            if c_protocol == protocol and c_strict == strict and c_defs == definitions:
+                if index:
+                    entry = _TOOL_DEFS_CACHE.pop(index)
+                    _TOOL_DEFS_CACHE.insert(0, entry)
+                return [dict(item) for item in c_result]
     result = []
     for definition in definitions:
         parameters = deepcopy(definition["input_schema"])
@@ -184,7 +197,11 @@ def build_tool_definitions(definitions: list[dict[str, Any]], protocol: str, *, 
                 result.append({"type": "function", "function": function})
             else:
                 raise ValueError(f"未知工具协议：{protocol}")
-    return result
+    if len(definitions) <= 256:
+        with _TOOL_DEFS_LOCK:
+            _TOOL_DEFS_CACHE.insert(0, (protocol, strict, [dict(d) for d in definitions], tuple(result)))
+            del _TOOL_DEFS_CACHE[_TOOL_DEFS_CACHE_MAX:]
+    return [dict(item) for item in result]
 
 
 def complete_tool_call(tool_id: str, name: str, raw: str) -> ToolCallComplete:

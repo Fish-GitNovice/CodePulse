@@ -234,3 +234,21 @@ def test_lockfile_pins_fixed_pypdf():
     lock = (ROOT / "uv.lock").read_text(encoding="utf-8")
     block = lock.split('\nname = "pypdf"\n', 1)[1].split("[[package]]", 1)[0]
     assert 'version = "6.21.4"' in block
+
+
+def test_redact_masks_url_query_params_headers_and_is_idempotent():
+    sample = (
+        "GET https://api.example.invalid/v1/items?api_key=secret123456&page=2&token=tok987654321#sec\n"
+        "X-Api-Key: headersecret9988\n"
+        "signing_key = my_signing_key_12345\n"
+    )
+    masked, hits = secret_guard.redact(sample)
+    assert hits == 4
+    assert "secret123456" not in masked
+    assert "tok987654321" not in masked
+    assert "headersecret9988" not in masked
+    assert "my_signing_key_12345" not in masked
+    assert "?api_key=[redacted]&page=2&token=[redacted]#sec" in masked
+    # 幂等：对已脱敏输出二次脱敏不重复计数也不破坏结构
+    again, second_hits = secret_guard.redact(masked)
+    assert second_hits == 0 and again == masked

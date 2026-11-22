@@ -88,10 +88,13 @@ class VerifyTask(BaseTool):
                             return check['contains'] in text, {'path': str(path), 'contains': check['contains']}
                         if 'expected' not in check or not check.get('key'):
                             raise ValueError('需要 key 和 expected')
-                        value = json.loads(path.read_text(encoding='utf-8-sig'))
+                        def reject_constant(token: str) -> None:
+                            raise ValueError(f'JSON 包含非标准数值常量：{token}')
+                        value = json.loads(path.read_text(encoding='utf-8-sig'), parse_constant=reject_constant)
                         for part in check['key'].split('.'):
                             value = value[int(part)] if isinstance(value, list) else value[part]
-                        passed = json.dumps(value, sort_keys=True) == json.dumps(check['expected'], sort_keys=True)
+                        passed = json.dumps(value, sort_keys=True, allow_nan=False) == json.dumps(
+                            check['expected'], sort_keys=True, allow_nan=False)
                         return passed, {'path': str(path), 'key': check['key'], 'actual': value}
                     passed, evidence = await _background(inspect_file)
                 elif kind == 'browser':

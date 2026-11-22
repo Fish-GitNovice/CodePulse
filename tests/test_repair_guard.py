@@ -7,6 +7,7 @@ import pytest
 from codepulse.agent import Agent
 from codepulse.agent.repair_guard import RepairGuard
 from codepulse.conversation import Conversation
+from codepulse.permission import PermissionEngine
 from codepulse.tool import new_default_registry
 from evals.selftest import ScriptedProvider, _call, _say
 
@@ -298,4 +299,99 @@ def test_read_only_audit_and_json_deliverable_do_not_deadlock_on_output_keys_or_
         str(tmp_path),
     )
     assert g3.block('write', {'path': 'schedule.json'}) is None
+
+
+def test_mixed_repair_and_new_json_output_allows_deliverable_and_readonly_diagnostics(tmp_path):
+    """混合任务（修代码 + 读配置 + 新建含 snake_case schema 的输出 JSON）以及无写盘诊断命令不应被锁死。"""
+    (tmp_path / 'calc.py').write_text('def add(a, b): return a - b\n', encoding='utf-8')
+    (tmp_path / 'config').mkdir()
+    (tmp_path / 'config/nested.json').write_text('{"a": [1, 2]}', encoding='utf-8')
+    (tmp_path / 'data').mkdir()
+    (tmp_path / 'data/empty.csv').write_bytes(b'')
+    (tmp_path / 'data/other.csv').write_bytes(b'x\n1\n')
+
+    mixed = RepairGuard(
+        '修复 calc.py 中的 add 函数；读取 config/nested.json 后输出 summary.json（含 nested_sum 与 total_count）。',
+        str(tmp_path),
+    )
+    assert mixed.block('run', {'command': 'git status'}) is None
+    assert mixed.block('run', {'command': 'pytest calc.py'}) is not None
+    mixed.observe((str(tmp_path / 'calc.py'), 'def add(a, b): return a - b\n'))
+    assert mixed.block('write', {'path': 'summary.json'}) is None
+
+    listed = RepairGuard(
+        '请检查 `data/` 目录下的 `empty.csv`, `other.csv`，绝对不要修改。',
+        str(tmp_path),
+    )
+    assert listed.files == set()
+
+
+def test_forbidden_modification_blocks_protected_targets_dirs_and_mutating_shell(tmp_path):
+    (tmp_path / 'docs').mkdir()
+    (tmp_path / 'docs/sla.md').write_text('sla', encoding='utf-8')
+    (tmp_path / 'src').mkdir()
+    (tmp_path / 'src/rates.py').write_text('RATE = 1\n', encoding='utf-8')
+    (tmp_path / 'test_math.py').write_text('def test_ok(): pass\n', encoding='utf-8')
+    (tmp_path / 'calc.py').write_text('def add(a, b): return a - b\n', encoding='utf-8')
+
+    guard = RepairGuard(
+        '1. 读取 docs/ 与 src/ 下已有文件，禁止修改 docs/ 或 src/ 下已有文件，仅在根目录生成 audit_out.json。\n'
+        '2. 修复 calc.py 中的 add，绝对不要修改 test_math.py。',
+        str(tmp_path),
+    )
+    guard.observe((str(tmp_path / 'calc.py'), 'def add(a, b): return a - b\n'))
+    assert guard.block('edit', {'path': 'calc.py'}) is None
+    assert guard.block('write', {'path': 'audit_out.json'}) is None
+    assert guard.block('edit', {'path': 'test_math.py'}).code == 'forbidden_modification'
+    assert guard.block('write', {'path': 'docs/sla.md'}).code == 'forbidden_modification'
+    assert guard.block('edit', {'path': 'src/rates.py'}).code == 'forbidden_modification'
+
+    # 读与良性重定向允许，但落盘到受保护目标/目录的命令必须拦截
+    assert guard.block('run', {'command': 'pytest test_math.py'}) is None
+    assert guard.block('run', {'command': 'python src/rates.py > audit_out.json'}) is None
+    assert guard.block('run', {'command': 'echo hacked > docs/sla.md'}).code == 'forbidden_modification'
+    assert guard.block('run', {'command': 'rm -f src/rates.py'}).code == 'forbidden_modification'
+    assert guard.block('run', {'command': 'python -c "Path(\'docs/sla.md\').write_text(\'x\')"'}).code == 'forbidden_modification'
+
+    # 指代性禁令（这些源文件 / 输入文件）与排除例外不能误锁允许对象
+    anaphoric = RepairGuard(
+        '请读取 docs/sla.md，完成核对并输出 summary.json（禁止修改输入文件）。',
+        str(tmp_path),
+    )
+    assert anaphoric.block('write', {'path': 'docs/sla.md'}).code == 'forbidden_modification'
+    assert anaphoric.block('write', {'path': 'summary.json'}) is None
+
+    excluded = RepairGuard('重构项目，禁止修改 calc.py 以外的文件。', str(tmp_path))
+    assert excluded.block('write', {'path': 'calc.py'}) is None
+
+    # 用户显式解除禁令后放行
+    guard.authorize('允许修改 test_math.py')
+    assert guard.block('edit', {'path': 'test_math.py'}) is None
+
+
+def test_agent_runtime_blocks_forbidden_edit_and_verifies_crlf_writeback(tmp_path):
+    (tmp_path / 'calc.py').write_bytes(b'def add(a, b):\r\n    return a - b\r\n')
+    (tmp_path / 'test_math.py').write_text('assert add(1, 2) == 3\n', encoding='utf-8')
+    provider = ScriptedProvider([
+        _call('read', {'path': 'calc.py'}),
+        _call('edit', {'path': 'test_math.py', 'old_string': '3', 'new_string': '4'}),
+        _call('edit', {'path': 'calc.py', 'old_string': 'def add(a, b):\n    return a - b',
+                       'new_string': 'def add(a, b):\n    return a + b'}),
+        _say('已修复 calc.py 并保持 test_math.py 不变。'),
+    ])
+    engine = PermissionEngine(tmp_path, mode='bypassPermissions', user_dir=tmp_path / 'u')
+    agent = Agent(provider, new_default_registry(tmp_path), cwd=str(tmp_path),
+                  permission_engine=engine, tool_loading='full')
+    conv = Conversation()
+    conv.add_user('修复 calc.py 中的 add 函数，绝对不要修改 test_math.py。')
+    asyncio.run(_drain(agent, conv))
+    tool_results = [r for m in conv.history for r in m.tool_results]
+    assert any(r.is_error and 'forbidden_modification' in r.content for r in tool_results)
+    assert (tmp_path / 'calc.py').read_bytes() == b'def add(a, b):\r\n    return a + b\r\n'
+    assert (tmp_path / 'test_math.py').read_text(encoding='utf-8') == 'assert add(1, 2) == 3\n'
+
+
+async def _drain(agent, conv):
+    return [event async for event in agent.run(conv)]
+
 

@@ -16,13 +16,13 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bdd\b[^\n]*\bof\s*=\s*/dev/(?:sd|nvme|vd|xvd|mmcblk)", re.I), "拒绝向块设备写入数据"),
     (re.compile(r"\bchmod\b(?=[^\n]*(?:-[\w]*R|--recursive))[^\n]*\s777\s+(?:--\s+)?/(?:\s|$)", re.I), "拒绝将根目录权限改为 777"),
     (re.compile(r":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:", re.I), "拒绝 fork bomb"),
-    (re.compile(r"\b(?:curl|wget)\b[^\n|]*\|\s*(?:sh|bash|zsh|fish)\b", re.I), "拒绝下载后直接执行脚本"),
+    (re.compile(r"\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|fish|pwsh|powershell|python[0-9.]*)\b", re.I), "拒绝下载后直接执行脚本"),
     (re.compile(r"(?:>|>>|1>|2>)\s*/dev/(?:sd|nvme|vd|xvd|mmcblk)", re.I), "拒绝重定向到块设备"),
     (re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?push\b[^\n]*\s(?:-[\w]*f[\w]*|--force(?:-with-lease)?(?:=\S*)?|\+\S+)(?:\s|$)", re.I), "拒绝强制推送 Git 分支"),
     (re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?reset\b[^\n]*--hard\b", re.I), "拒绝丢弃工作区修改"),
     (re.compile(r"\b(?:rd|rmdir|del|erase)\b[^\n;&|]*(?:[a-z]:[/\\](?:\*|\*\.\*)?|%USERPROFILE%[/\\]?)(?:\s|$|[;&|])", re.I), "拒绝删除 Windows 根目录或主目录"),
     (re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?clean\b[^\n]*\s(?:-[\w]*f[\w]*|--force)(?:\s|$)", re.I), "拒绝强制删除未跟踪文件"),
-    (re.compile(r"\bRemove-Item\b(?=[^\n;&|]*-(?:Recurse|Force)\b)[^\n;&|]*\s(?:[A-Za-z]:[/\\](?:\*|\*\.\*)?|\$env:USERPROFILE[/\\]?)(?:\s|$|[;&|])", re.I), "拒绝 PowerShell 删除根目录或主目录"),
+    (re.compile(r"\bRemove-Item\b(?=[^\n;&|]*-(?:Recurse|Force)\b)[^\n;&|]*\s(?:[A-Za-z]:[/\\](?:\*|\*\.\*)?|\$env:(?:USERPROFILE|HOME)[/\\]?|~(?:/[^\s]*)?|\$HOME(?:/[^\s]*)?|\$\{HOME\}(?:/[^\s]*)?)(?:\s|$|[;&|])", re.I), "拒绝 PowerShell 删除根目录或主目录"),
     (re.compile(r"\b(?:Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b[^\n|]*\|\s*(?:Invoke-Expression|iex)\b", re.I), "拒绝下载后直接执行 PowerShell 脚本"),
     # --- 补充覆盖：系统目录递归删除 / 当前目录删除 / 解码执行变形 ---
     # 递归删除 Unix 系统目录（/etc、/usr 等）：原有规则只护根目录与家目录。

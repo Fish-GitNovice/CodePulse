@@ -764,6 +764,7 @@ class WorkspaceSplitter(QSplitter):
         self._pending_position = None
         # 拖动分隔条期间：宽度逐帧真变，但"记住宽度"只写内存，落盘留给松手。
         self._live_drag = False
+        self._flushing_resize = False
         self._live_resize_target = None
         # 这次拖动里预览区是否已经冻成位图（第一次真改宽时才冻，见 `_freeze_panel`）。
         self._live_frozen = False
@@ -862,7 +863,8 @@ class WorkspaceSplitter(QSplitter):
         # The pane layouts and their viewport Resize events must settle first.
         # Share the existing zero-delay request instead of reflowing once here
         # at an intermediate width and a second time in the stage's Resize hook.
-        self.host._schedule_compose_relayout()
+        if not self._flushing_resize:
+            self.host._schedule_compose_relayout()
 
     def begin_live_drag(self):
         """分隔条拖动开始：几何逐帧真提交，会话侧进入"只排可见行"的过渡态。"""
@@ -928,18 +930,31 @@ class WorkspaceSplitter(QSplitter):
                 # 第一帧真改宽之前就把画面冻住：这一帧开始就不该再等 Chromium
                 # 出一张和新宽度对得上的图。
                 self._freeze_panel()
-                self.moveSplitter(position, 1)
-                # 对话舞台（输入卡、阅读栏可见行、导航条）与分隔条在同一帧同步落位，
-                # 并停掉 `_compose_relayout` 定时器，避免下一拍再重排、重绘第二遍。
-                layout_stage = getattr(self.host, '_layout_stage', None)
-                if callable(layout_stage):
-                    layout_stage()
+                panel = self.widget(1)
+                body = getattr(panel, 'body', None)
+                viewer = getattr(panel, 'viewer', None)
+                self._flushing_resize = True
+                if body is not None:
+                    body._suppress_resize_update = True
+                if viewer is not None:
+                    viewer._suppress_resize_update = True
+                try:
+                    self.moveSplitter(position, 1)
+                    # 对话舞台（输入卡、阅读栏可见行、导航条）与分隔条在同一帧同步落位，
+                    # 并停掉 `_compose_relayout` 定时器，避免下一拍再重排、重绘第二遍。
+                    layout_stage = getattr(self.host, '_layout_stage', None)
+                    if callable(layout_stage):
+                        layout_stage()
+                finally:
+                    self._flushing_resize = False
+                    if body is not None:
+                        body._suppress_resize_update = False
+                    if viewer is not None:
+                        viewer._suppress_resize_update = False
                 # 逐帧改宽时，内容区新长出来的那条可能收不到 paint 事件（面板自己
                 # 声明了 opaque，子控件的地理位置又没变）；显式把面板和 body 一起
                 # 标脏，让面板的底 + `CanvasPane` 的底当帧补上，别留给下一帧去漏桌面。
-                panel = self.widget(1)
                 panel.update()
-                body = getattr(panel, 'body', None)
                 if body is not None:
                     body.update()
                 # 几何与像素必须同批落定。窗口是半透明的：宽度已经改了、这一块
@@ -1022,8 +1037,10 @@ class CanvasPane(QWidget):
     def resizeEvent(self, event):
         # 新长出来的那一条不一定会收到 paint 事件（面板声明了 opaque，Qt 也就
         # 不替谁擦底）。自己把整块标脏，底和子控件在同一帧里重画。
+        # `flush_resize()` 随后会同步更新并立即 `repaint()`，拖动中跳过多余异步标脏。
         super().resizeEvent(event)
-        self.update()
+        if not getattr(self, '_suppress_resize_update', False):
+            self.update()
 
 
 class CanvasSplitter(QSplitter):
@@ -1036,7 +1053,19 @@ class CanvasSplitter(QSplitter):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.update()
+        if not getattr(self, '_suppress_resize_update', False):
+            self.update()
+
+
+_WORKSPACE_FILTER_EVENTS = frozenset((
+    QEvent.Type.WindowStateChange,
+    QEvent.Type.WindowDeactivate,
+    QEvent.Type.Enter,
+    QEvent.Type.Leave,
+    QEvent.Type.Hide,
+    QEvent.Type.Resize,
+    QEvent.Type.Wheel,
+))
 
 
 class FileWorkspace(QWidget):
@@ -1086,8 +1115,9 @@ class FileWorkspace(QWidget):
         self._preview_stamp = None
         self._preview_kind = None
         # `.html` 的「预览」另走 Chromium（见 `_html_page`）：首个网页产物打开时
-        # 才创建，没用过网页的人不必为它付启动开销。
+        # 才创建，没用过网页的人不必为它付启动开销；启动期 `warm_html_preview()` 可提前就位。
         self._html_preview_page = None
+        self._html_warmed = False
         self._image = None
         self.fit, self.zoom = True, 100
         self.change_rows = []
@@ -1098,6 +1128,7 @@ class FileWorkspace(QWidget):
         self._turn_title = ''
         self._showing_changes = False
         self.expanded = False
+        self._live_resizing = False
         self._build()
         self.apply_palette()
         self.hide()
@@ -1770,6 +1801,39 @@ class FileWorkspace(QWidget):
         page.output.grab()
         self.pages.setCurrentWidget(current)
 
+    def warm_html_preview(self):
+        """Pre-attach HtmlPreview's Chromium RHI surface while the main window is hidden.
+
+        Creating a QQuickWidget-backed QWebEngineView after the translucent desktop window
+        is visible forces DWM / Qt RHI recomposition, flashing the whole interface once on
+        the first HTML preview click after launch.
+        """
+        if self._html_warmed or self._closed or not self.isHidden():
+            return False
+        top = self.window()
+        if top is not None and top.isVisible():
+            return False
+        self._html_warmed = True
+        page = self._html_page()
+        view = page._ensure_view()
+        if view is None:
+            return False
+        from PySide6.QtCore import QUrl
+        from codepulse.desktop.workspace.desktop_workspace_browser import _set_page_lifecycle
+
+        current = self.pages.currentWidget()
+        self.pages.setCurrentWidget(page)
+        page.ensurePolished()
+        view.show()
+        layout = page.layout()
+        if layout is not None:
+            layout.activate()
+        view.setUrl(QUrl('about:blank'))
+        page.grab()
+        _set_page_lifecycle(view, active=False)
+        self.pages.setCurrentWidget(current)
+        return True
+
     def sync_scrollbars(self, width=None):
         if width is None:
             preferences = (getattr(self.host, '_appearance_preferences', None)
@@ -1814,9 +1878,13 @@ class FileWorkspace(QWidget):
         # The project tree has its own workspace tab. File previews always use
         # the whole pane, including when an old directory preference was saved.
         self._compact_explorer = False
-        self.explorer.hide()
-        self.viewer.show()
-        self._place_change_list()
+        if not self.explorer.isHidden():
+            self.explorer.hide()
+        if self.viewer.isHidden():
+            self.viewer.show()
+        narrow = self.width() < 420
+        if self._showing_changes or narrow != getattr(self, '_last_change_narrow', None):
+            self._place_change_list()
 
     def _remember_explorer_width(self, _position, _index):
         if not self._syncing_explorer and not self.explorer.isHidden() and not self.viewer.isHidden():
@@ -1848,6 +1916,11 @@ class FileWorkspace(QWidget):
 
     def toggle_expanded(self):
         self.host.workspace_splitter.cancel_resize()
+        page = self.pages.currentWidget()
+        begin_expand = getattr(page, 'begin_expand_transition', None)
+        finish_expand = getattr(page, 'finish_expand_transition', None)
+        if callable(begin_expand):
+            begin_expand()
         with self.host.transcript.relayout_batch():
             self.expanded = not self.expanded
             self.host.workspace_column.setVisible(not self.expanded)
@@ -1856,12 +1929,17 @@ class FileWorkspace(QWidget):
             self.host.workspace_splitter.reflow()
             self._sync_explorer()
             self._settle_panes()
+            if callable(finish_expand):
+                finish_expand()
             # 收起/展开是整块面板换几何：自己再标脏一次，底和内容在同一帧里落定
             # （录屏里 4.2s / 4.7~4.9s 那两段空白就是过渡帧没画到底）。
             self.update()
         # 同上，而且这一下必须同步：窗口是半透明的，几何变了却还没画的那一帧
         # 会直接透到桌面上。
         self.repaint()
+        motion = getattr(self.host, '_wallpaper_motion', None)
+        if motion is not None and hasattr(motion, 'note_live_media_changed'):
+            motion.note_live_media_changed()
 
     def begin_live_resize(self):
         """分隔条拖动开始：当前页若在放 Chromium 画面，先冻成一张位图。
@@ -1872,15 +1950,20 @@ class FileWorkspace(QWidget):
         之后每帧只剩一次位图绘制（**按原尺寸贴，不缩放**——拉伸会让页面变形），
         面板宽度本身照旧逐帧真排；几何停稳或松手就换回真实渲染。
         """
+        self._live_resizing = True
         page = self.pages.currentWidget()
         hook = getattr(page, 'begin_live_resize', None)
         return bool(hook is not None and hook())
 
     def end_live_resize(self):
+        self._live_resizing = False
         page = self.pages.currentWidget()
         hook = getattr(page, 'end_live_resize', None)
         if hook is not None:
             hook()
+        motion = getattr(self.host, '_wallpaper_motion', None)
+        if motion is not None and hasattr(motion, '_sync_playback'):
+            motion._sync_playback()
 
     def set_open(self, opened):
         if not opened and self.expanded:
@@ -1962,7 +2045,7 @@ class FileWorkspace(QWidget):
             host._layout_stage()
 
     def sync_context(self):
-        if self._closed or self.isHidden():
+        if self._closed or self.isHidden() or getattr(self, '_live_resizing', False):
             return
         root = Path(self.host.project).resolve()
         controller = self.host.session_controller
@@ -2245,9 +2328,9 @@ class FileWorkspace(QWidget):
                     page.load(self.active_path)
                     self.pages.setCurrentWidget(page)
                 else:
-                    if self._html_preview_page is not None:
-                        self._html_preview_page.stop()
                     self.pages.setCurrentWidget(self.text)
+                    if self._html_preview_page is not None:
+                        self._html_preview_page.stop(freeze=True)
                 return
             self.pages.setCurrentWidget(self.document_text if getattr(self, '_textual_document', False) else
                                         self.document_preview if index == 0 else self.text)
@@ -2700,7 +2783,7 @@ class FileWorkspace(QWidget):
         self.code_find.hide()
         self._showing_changes = kind == self.TAB_CHANGES
         if self._html_preview_page is not None and kind != self.TAB_FILE:
-            self._html_preview_page.stop()
+            self._html_preview_page.stop(freeze=True)
         self._sync_viewer_bar(kind)
         self.attach_button.setEnabled(False)
         self.view_modes.setTabEnabled(0, False)
@@ -2777,16 +2860,23 @@ class FileWorkspace(QWidget):
         self.tabs.blockSignals(False)
         if not self.tabs.count():
             self.new_tab()
+            if kind == self.TAB_FILE and is_html_file(payload) and self._html_preview_page is not None:
+                self._html_preview_page.unload()
             return
         # Removing the current tab can keep its numeric index while selecting
         # a different file, so explicitly resolve the active tab again.
         self._tab_changed(self.tabs.currentIndex())
+        if kind == self.TAB_FILE and is_html_file(payload) and self._html_preview_page is not None:
+            current_kind = self._tab_kind(self.tabs.currentIndex())
+            current_payload = self._tab_payload(self.tabs.currentIndex())
+            if current_kind != self.TAB_FILE or not is_html_file(current_payload):
+                self._html_preview_page.unload()
 
     def _load_preview(self, path):
         self._showing_changes = False
         if self._html_preview_page is not None and not is_html_file(path):
             # 换到别的文件：网页预览页要停下，页面里的动画循环不该在后台继续跑。
-            self._html_preview_page.stop()
+            self._html_preview_page.stop(freeze=True)
         self._leave_compact_explorer()
         self._place_change_list()
         self.active_path = path
@@ -2810,8 +2900,13 @@ class FileWorkspace(QWidget):
         self.breadcrumb.setToolTip(str(path))
         self.breadcrumb.hide()
         self.attach_button.setEnabled(False)
-        self.empty.setText("正在读取…")
-        self.pages.setCurrentWidget(self.empty)
+        if (is_html_file(path) and self._html_preview_page is not None
+                and self._html_preview_page.view is not None
+                and (self._html_preview_page.path is None or self._html_preview_page._unloaded)):
+            self.pages.setCurrentWidget(self._html_preview_page)
+        else:
+            self.empty.setText("正在读取…")
+            self.pages.setCurrentWidget(self.empty)
         self._submit("preview", lambda cancel: read_preview(path, cancel))
 
     def _reveal_file(self, path):
@@ -2903,11 +2998,16 @@ class FileWorkspace(QWidget):
 
     def _place_change_list(self):
         # Change review owns its sidebar independently of the optional file tree.
-        self.file_views.setCurrentWidget(self.results if self.search.text().strip() else self.tree)
+        file_view = self.results if self.search.text().strip() else self.tree
+        if self.file_views.currentWidget() is not file_view:
+            self.file_views.setCurrentWidget(file_view)
         if hasattr(self, 'change_splitter'):
             narrow = self.width() < 420
-            self.change_splitter.setOrientation(Qt.Orientation.Vertical if narrow else Qt.Orientation.Horizontal)
-            self.change_sidebar.setMaximumHeight(200 if narrow else 16_777_215)
+            if getattr(self, '_last_change_narrow', None) != narrow:
+                self._last_change_narrow = narrow
+                self.change_splitter.setOrientation(
+                    Qt.Orientation.Vertical if narrow else Qt.Orientation.Horizontal)
+                self.change_sidebar.setMaximumHeight(200 if narrow else 16_777_215)
 
     def _close_change_menu(self):
         if popup_open(self.change_menu_popup):
@@ -3088,8 +3188,14 @@ class FileWorkspace(QWidget):
 
     def _update_file_title(self):
         if self.active_path is not None:
+            key = (self.active_path, self.viewer_name.width())
+            if getattr(self, '_elided_title_key', None) == key:
+                return
+            self._elided_title_key = key
             self.viewer_name.setText(self.viewer_name.fontMetrics().elidedText(
-                self.active_path.name, Qt.TextElideMode.ElideMiddle, max(24, self.viewer_name.width())))
+                self.active_path.name, Qt.TextElideMode.ElideMiddle, max(24, key[1])))
+        else:
+            self._elided_title_key = None
 
     def build_file_menu(self):
         """文件预览的 ⋯ 菜单。
@@ -3210,25 +3316,29 @@ class FileWorkspace(QWidget):
             self.host._set_status("文件已保存", timeout_ms=3000)
 
     def eventFilter(self, watched, event):
+        kind = event.type()
+        if kind not in _WORKSPACE_FILTER_EVENTS:
+            return False
         if watched is self.host:
-            if event.type() == QEvent.Type.WindowStateChange:
+            if kind == QEvent.Type.WindowStateChange:
                 self._sync_surface_opacity()
                 self.update()
-            elif event.type() == QEvent.Type.WindowDeactivate:
+            elif kind == QEvent.Type.WindowDeactivate:
                 self.divider._end_drag()
-        if watched.property('workspaceTabClose') and event.type() in (
+            return False
+        if watched.property('workspaceTabClose') and kind in (
                 QEvent.Type.Enter, QEvent.Type.Leave, QEvent.Type.Hide):
             # 隐藏（切走页签）时收不到 Leave，得在 Hide 上把悬停块收回来，
             # 否则这张页签再出现时会带着别人留下的深色块。
-            self._refresh_tab_close_icon(watched, hovered=event.type() == QEvent.Type.Enter)
+            self._refresh_tab_close_icon(watched, hovered=kind == QEvent.Type.Enter)
         if watched is self.viewer_name:
-            if event.type() == QEvent.Type.Resize:
+            if kind == QEvent.Type.Resize:
                 self._update_file_title()
             return super().eventFilter(watched, event)
         if watched is self.image_scroll.viewport():
-            if event.type() == QEvent.Type.Resize:
+            if kind == QEvent.Type.Resize:
                 QTimer.singleShot(0, self, self._size_image)
-            elif event.type() == QEvent.Type.Wheel and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            elif kind == QEvent.Type.Wheel and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
                 self.alter_zoom(10 if event.angleDelta().y() > 0 else -10)
                 return True
         return super().eventFilter(watched, event)
@@ -3248,8 +3358,10 @@ class FileWorkspace(QWidget):
         self._fit_divider()
 
     def _fit_divider(self):
-        self.divider.setGeometry(0, 0, WORKSPACE_RESIZE_GRIP, self.height())
-        self.divider.raise_()
+        target = QRect(0, 0, WORKSPACE_RESIZE_GRIP, self.height())
+        if self.divider.geometry() != target:
+            self.divider.setGeometry(target)
+            self.divider.raise_()
 
     def resizeEvent(self, event):
         self._sync_surface_opacity()
@@ -3257,13 +3369,23 @@ class FileWorkspace(QWidget):
         self._fit_divider()
         self._sync_explorer()
         self._update_file_title()
-        self.viewer_name.setVisible(self._tab_kind(self.tabs.currentIndex()) == self.TAB_FILE)
-        self.workbench_title.hide()
+        show_file_title = self._tab_kind(self.tabs.currentIndex()) == self.TAB_FILE
+        if self.viewer_name.isVisible() != show_file_title:
+            self.viewer_name.setVisible(show_file_title)
+        if not self.workbench_title.isHidden():
+            self.workbench_title.hide()
+        host_w = max(1, self.host.width()) if hasattr(self.host, 'width') else 1
+        dominant = bool(self.expanded or self.width() >= host_w * 0.45)
+        if dominant != getattr(self, '_last_dominant_width', False):
+            self._last_dominant_width = dominant
+            motion = getattr(self.host, '_wallpaper_motion', None)
+            if motion is not None and hasattr(motion, '_sync_playback'):
+                motion._sync_playback()
 
     def shutdown(self):
         self._closed = True
         if self._html_preview_page is not None:
-            self._html_preview_page.stop()
+            self._html_preview_page.unload()
         if hasattr(self, 'paginated_preview'):
             self.paginated_preview.shutdown()
         if hasattr(self, "video_preview"):

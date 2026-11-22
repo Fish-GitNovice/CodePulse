@@ -1,9 +1,10 @@
 """Local video surface with a retained poster and controls over the picture."""
 from pathlib import Path
+import time
 
 from PySide6.QtCore import (QEasingCurve, QElapsedTimer, QEvent, QPoint, QPropertyAnimation, Property,
-                            QRectF, QSize, Qt, QTimer, QUrl, Signal)
-from PySide6.QtGui import QColor, QGuiApplication, QImage, QLinearGradient, QPainter, QPainterPath
+                            QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal)
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QLinearGradient, QPainter, QPainterPath, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
 from PySide6.QtWidgets import (QGraphicsOpacityEffect, QHBoxLayout, QLabel, QPushButton, QSlider, QStyle,
                                QStyleOptionSlider, QVBoxLayout, QWidget)
@@ -44,32 +45,87 @@ class VideoSurface(QWidget):
         super().__init__(parent)
         self.image = QImage()
         self.outline = _outline_color()
+        self._live_resize = False
+        self._last_decode_at = 0.0
+        self._clip_cache = None
+        self._scaled_cache = None
         self.sink = QVideoSink(self)
         self.sink.videoFrameChanged.connect(self._frame)
+
+    def set_live_resize(self, active: bool):
+        active = bool(active)
+        if active == self._live_resize:
+            return
+        self._live_resize = active
+        if not active:
+            self._scaled_cache = None
+            self.update()
 
     def _frame(self, frame):
         # EndOfMedia sends an invalid frame. Keep the last picture on screen.
         if not frame.isValid():
             return
+        if self._live_resize:
+            now = time.monotonic()
+            if (now - self._last_decode_at) < 0.028:
+                return
+            self._last_decode_at = now
         image = frame.toImage()
         if not image.isNull():
+            self._scaled_cache = None
             self.image = image
             self.update()
             self.frameReady.emit()
 
+    def _rounded_path(self):
+        size = (self.width(), self.height())
+        cached = self._clip_cache
+        if cached is not None and cached[0] == size:
+            return cached[1]
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(self.rect()), self.CORNER_RADIUS, self.CORNER_RADIUS)
+        self._clip_cache = (size, path)
+        return path
+
+    def _scaled_pixmap(self, dpr: float):
+        if self.image.isNull() or self.width() <= 0 or self.height() <= 0:
+            return None
+        phys_w = max(1, round(self.width() * dpr))
+        phys_h = max(1, round(self.height() * dpr))
+        scaled_phys = self.image.size().scaled(phys_w, phys_h, Qt.AspectRatioMode.KeepAspectRatio)
+        key = (self.image.cacheKey(), scaled_phys.width(), scaled_phys.height(), self._live_resize)
+        cached = self._scaled_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        mode = (Qt.TransformationMode.FastTransformation if self._live_resize
+                else Qt.TransformationMode.SmoothTransformation)
+        # Pre-scale large decoded frames once outside clipPath span rasterization.
+        if scaled_phys.width() < self.image.width() or scaled_phys.height() < self.image.height():
+            scaled_img = self.image.scaled(scaled_phys, Qt.AspectRatioMode.IgnoreAspectRatio, mode)
+            pix = QPixmap.fromImage(scaled_img)
+        else:
+            pix = QPixmap.fromImage(self.image)
+        pix.setDevicePixelRatio(dpr)
+        self._scaled_cache = (key, pix)
+        return pix
+
     def paintEvent(self, event):
+        dpr = self.devicePixelRatioF() or 1.0
         with QPainter(self) as painter:
-            path = QPainterPath()
-            path.addRoundedRect(QRectF(self.rect()), self.CORNER_RADIUS, self.CORNER_RADIUS)
+            path = self._rounded_path()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setClipPath(path)
             painter.fillRect(self.rect(), QColor("#111111"))
-            if not self.image.isNull():
-                size = self.image.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
+            pix = self._scaled_pixmap(dpr)
+            if pix is not None:
+                logical_w = pix.width() / dpr
+                logical_h = pix.height() / dpr
+                size = QSize(round(logical_w), round(logical_h)).scaled(
+                    self.size(), Qt.AspectRatioMode.KeepAspectRatio)
                 target = QRectF((self.width()-size.width())/2, (self.height()-size.height())/2,
                                 size.width(), size.height())
-                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-                painter.drawImage(target, self.image)
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, not self._live_resize)
+                painter.drawPixmap(target, pix, QRectF(0, 0, pix.width(), pix.height()))
             painter.setClipping(False)
             # 描边走形状内侧：黑卡片压在浅色画布上时，这一像素就是它的边界。
             from codepulse.desktop.theme import desktop_theme as theme
@@ -330,6 +386,9 @@ class VideoPreview(QWidget):
         self.path = None
         self._priming = False
         self._pending_seek = None
+        self._layout_signature = None
+        self._live_resize = False
+        self._overlays_raised = False
         self.video = VideoSurface(self)
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
@@ -475,7 +534,19 @@ class VideoPreview(QWidget):
         from codepulse.desktop.theme import desktop_theme as theme
         with QPainter(self) as painter:
             theme.paint_media_shadow(painter, QRectF(self.video.geometry()),
-                                     VideoSurface.CORNER_RADIUS)
+                                     VideoSurface.CORNER_RADIUS, fast=self._live_resize)
+
+    def begin_live_resize(self):
+        self._live_resize = True
+        self.video.set_live_resize(True)
+        return True
+
+    def end_live_resize(self):
+        if not self._live_resize:
+            return
+        self._live_resize = False
+        self.video.set_live_resize(False)
+        self.update()
 
     def _drop_fade(self):
         if self.controls_fade is not None:
@@ -538,7 +609,12 @@ class VideoPreview(QWidget):
         self.player.play()
 
     def _frame_ready(self):
-        self._layout_video()
+        image = self.video.image
+        sig = (self.width(), self.height(),
+               image.width() if not image.isNull() else 0,
+               image.height() if not image.isNull() else 0)
+        if sig != self._layout_signature:
+            self._layout_video()
         if self._priming:
             QTimer.singleShot(0, self, self._finish_poster)
 
@@ -629,27 +705,40 @@ class VideoPreview(QWidget):
         面板边缘——切到图片页（左右各 24 留白）时整块画面会"跳"一下。
         """
         image = self.video.image
-        ratio = image.height()/image.width() if not image.isNull() and image.width() else 9/16
+        img_w = image.width() if not image.isNull() else 0
+        img_h = image.height() if not image.isNull() else 0
+        self._layout_signature = (self.width(), self.height(), img_w, img_h)
+        ratio = img_h / img_w if img_w else 9 / 16
         margin = STAGE_MARGIN
         # 面板比两倍留白还窄时不能算出负数宽高。
         margin = min(margin, max(0, (min(self.width(), self.height()) - 2) // 2))
-        available_w = max(1, self.width() - 2*margin)
-        available_h = max(1, self.height() - 2*margin)
+        available_w = max(1, self.width() - 2 * margin)
+        available_h = max(1, self.height() - 2 * margin)
         width = available_w
-        height = round(width*ratio)
+        height = round(width * ratio)
         if height > available_h:
             height = available_h
-            width = max(1, round(height/ratio))
+            width = max(1, round(height / ratio))
         left = (self.width() - width) // 2
         top = (self.height() - height) // 2
-        self.video.setGeometry(left, top, width, height)
+        video_rect = QRect(left, top, width, height)
         controls_height = min(height, CONTROLS_HEIGHT)
-        self.controls.setGeometry(0, height - controls_height, width, controls_height)
-        self.controls.raise_()
-        self.status.setGeometry(16, max(0, height//2-40), max(1, width-32), 80)
-        self.status.raise_()
-        # 投影跟着卡片走：几何变了父层必须重画一次。
-        self.update()
+        controls_rect = QRect(0, height - controls_height, width, controls_height)
+        status_rect = QRect(16, max(0, height // 2 - 40), max(1, width - 32), 80)
+        geo_changed = self.video.geometry() != video_rect
+        if geo_changed:
+            self.video.setGeometry(video_rect)
+        if self.controls.geometry() != controls_rect:
+            self.controls.setGeometry(controls_rect)
+        if self.status.geometry() != status_rect:
+            self.status.setGeometry(status_rect)
+        if not self._overlays_raised:
+            self.controls.raise_()
+            self.status.raise_()
+            self._overlays_raised = True
+        if geo_changed:
+            # 投影跟着卡片走：只有视频矩形真正变化时才重画父层投影。
+            self.update()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

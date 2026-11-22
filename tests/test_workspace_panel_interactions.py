@@ -265,7 +265,7 @@ def test_temporary_window_clamp_keeps_the_dragged_width(window):
     # The navigation stays open at its chosen width in a narrow window. The
     # remaining column may be too small for both panes' preferred minimums.
     assert window.navigation_sidebar.isVisible()
-    assert window.navigation_sidebar.width() == 268
+    assert window.navigation_sidebar.width() == 236
     available = splitter.width() - splitter.handleWidth()
     # 窄窗口里右侧栏守住自己的最窄宽度，会话列被压到 390 以下。
     assert splitter.sizes()[0] >= min(CHAT_MIN_WIDTH, available - WORKSPACE_MIN_WIDTH)

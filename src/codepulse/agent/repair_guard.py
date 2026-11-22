@@ -44,6 +44,44 @@ _RUN = re.compile(r'运行|执行|\b(?:run|execute)\b', re.I)
 _READ_ONLY_CLAUSE = re.compile(r'读取|查看|阅读|检查|分析|解析|统计|\b(?:read|inspect|check|analyze|parse)\b', re.I)
 # 会落盘/改盘的 shell 形态：这类命令在缺失目标未澄清时仍一律拦住。
 _SHELL_WRITE = re.compile(r'(?<![0-9&])>{1,2}(?!&)\s*\S|\b(?:tee|cp|mv|rm|mkdir|touch|dd|truncate)\b|\bsed\s+-i', re.I)
+_INLINE_WRITE = re.compile(
+    r'\b(?:Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Remove-Item|Rename-Item)\b'
+    r'|\.(?:write_text|write_bytes|unlink|rmdir)\s*\('
+    r'|shutil\.'
+    r'|os\.(?:remove|unlink|rename|replace)\s*\('
+    r'|open\([^)]*[\'"][wax+]'
+    r'|\bgit\s+(?:checkout|restore|rm)\b',
+    re.I,
+)
+_FORBID_MOD_START = re.compile(
+    r'(?:绝对)?(?:不要|不许|禁止|严禁|绝不|不得|切勿|勿|不可|不允许|不能|不准|without|never|'
+    r'(?:do|must|should)\s+not|don[\'’]t)\s*(?:再|去|对)?\s*'
+    r'(?:修改|改动|更改|编辑|重写|覆盖|删除|移除|删改|'
+    r'modify(?:ing)?|edit(?:ing)?|chang(?:e|ing)|alter(?:ing)?|overwrite|touch(?:ing)?|delet(?:e|ing)|remov(?:e|ing)|rewrite)',
+    re.I,
+)
+_STANDALONE_FORBID = re.compile(
+    r'^(?:[\s（(]+|绝对)*(?:不要|不许|禁止|严禁|不得|切勿|勿|不能|不可|不允许|never|don[\'’]t|do\s+not)'
+    r'(?:修改|改动|更改|动|删除|modify|edit|change)[。\s）)]*$',
+    re.I,
+)
+_ANAPHORIC_TARGET = re.compile(
+    r'(?:这些|上述|原有|已有|原|所有)?(?:输入|源|原始|原有|已有)(?:文件|源码|目录|配置|数据)?'
+    r'|(?:这些|上述|已有|原)(?:文件|源码|目录|配置|数据)'
+    r'|\b(?:input|source|original|existing)\s+files?\b',
+    re.I,
+)
+_CONTRAST_STOP = re.compile(r'[，,。;；)\）\n]|(?:仅|只)(?:在|用|写|改|生成|输出|允许)', re.I)
+_EXCEPT_AFTER = re.compile(r'^\s*(?:以外|之外|\bother\s+than\b|\bexcept\b)', re.I)
+_EXCEPT_BEFORE = re.compile(r'(?:除|除了|\bother\s+than\b|\bapart\s+from\b|\bexcept\b)\s*$', re.I)
+_INNER_MEMBER_AFTER = re.compile(r'^\s*(?:里的|中的|的)\s*(?:[A-Za-z_]\w*\s*)?(?:函数|方法|字段|键|function|method|key)', re.I)
+_DIR_REF = re.compile(r'[`\'"]?(?<![\w./\\-])([A-Za-z0-9_.-]+(?:[/\\][A-Za-z0-9_.-]+)*)[/\\][`\'"]?')
+_NAMED_DIR = re.compile(r'[`\'"]?([A-Za-z0-9_.-]+(?:[/\\][A-Za-z0-9_.-]+)*)[`\'"]?\s*(?:目录|文件夹)\s*(?:下|里|内|中)?')
+_SHELL_REDIRECT = re.compile(r'(?<![0-9&])>{1,2}(?!&)\s*(\'[^\']+\'|"[^"]+"|[^\s;&|]+)')
+_UNFORBID_MOD = re.compile(
+    r'(?:允许|可以|解除|取消)\s*(?:再)?(?:修改|改动|编辑)\s*[`\'"]?([^\s，,。;；)\）\n`\'"]+)',
+    re.I,
+)
 
 
 class _CaseSensitiveConfig(configparser.ConfigParser):
@@ -85,21 +123,49 @@ def _authorized(target: _Target, clauses: list[str]) -> bool:
     return False
 
 
+def _split_clauses(text: str) -> list[str]:
+    """Split prompt text into clause segments, separating chained multi-path actions."""
+    parts = []
+    for raw in re.split(r'[，,。;；\n]|\band\b', text, flags=re.I):
+        if len(list(_PATH.finditer(raw))) > 1:
+            subparts = re.split(r'(?<=后)\s*|(?<!^)\s*(?:并且?|同时|然后|再)\s*', raw)
+            parts.extend(subparts)
+        else:
+            parts.append(raw)
+    return parts
+
+
 class RepairGuard:
     def __init__(self, goal: str, cwd: str) -> None:
         self._state: dict[_Target, str] = {}
         root = Path(cwd).resolve()
         self._root = root
+        self._forbidden_paths: set[Path] = set()
+        self._forbidden_dirs: set[Path] = set()
+        self._deliverable_paths: set[Path] = set()
 
         def resolve_target(token: str, pos: int = -1) -> Path:
             relative = Path(_path_token(token))
             if relative.parent == Path('.'):
+                sentence_start = max((goal.rfind(sep, 0, pos) for sep in '。;；\n'), default=-1) + 1 if pos >= 0 else 0
                 clause_start = max((goal.rfind(sep, 0, pos) for sep in '，,。;；\n'), default=-1) + 1 if pos >= 0 else 0
-                clause_prefix = goal[clause_start:pos] if pos >= 0 else goal
-                dirs = list(re.finditer(r'(?:根目录|(?<![\w./\\-])([\w./\\-]+[/\\]))\s*下(?:的)?', clause_prefix))
-                if dirs and dirs[-1][1]:
-                    relative = Path(dirs[-1][1]) / relative
+                dir_re = r'(?:根目录|[`\'"]?(?<![\w./\\-])([\w./\\-]+[/\\])[`\'"]?\s*(?:目录)?)\s*下(?:的)?'
+                clause_dirs = list(re.finditer(dir_re, goal[clause_start:pos] if pos >= 0 else goal))
+                if clause_dirs:
+                    if clause_dirs[-1][1]:
+                        relative = Path(clause_dirs[-1][1]) / relative
+                elif pos >= 0:
+                    sentence_dirs = list(re.finditer(dir_re, goal[sentence_start:pos]))
+                    if sentence_dirs and sentence_dirs[-1][1]:
+                        candidate = Path(sentence_dirs[-1][1]) / relative
+                        # Across a comma clause, keep the sentence-level dir only
+                        # when it names an existing file (not a brand-new output).
+                        if (root / candidate).is_file() and not (root / relative).exists():
+                            relative = candidate
             return (root / relative).resolve()
+
+        clauses = _creation_clauses(goal) if _CREATION.search(goal) else []
+        self._extract_forbidden(goal, root, resolve_target, clauses)
 
         paths = []
         for match in _PATH.finditer(goal):
@@ -108,7 +174,7 @@ class RepairGuard:
                 paths.append(path)
         if not paths:
             return
-        positive_goal = _NEGATED_MODIFY.sub('', goal)
+        positive_goal = _NEGATED_MODIFY.sub('', goal) if _NEGATED_MODIFY.search(goal) else goal
         clean = _PATH.sub('', positive_goal)
         modifying = bool(_MODIFY.search(positive_goal))
         running = bool(_RUN.search(positive_goal))
@@ -124,6 +190,7 @@ class RepairGuard:
         key_names.update(re.findall(r'\b(?:key|setting)\s+[`\'"]?(' + _NAME + ')', clean, re.I))
         if modifying and any(path.suffix.lower() in _CONFIG for path in paths):
             key_names.update(re.findall(r'(?<![A-Za-z0-9_.])(?:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|[A-Za-z][A-Za-z0-9_]*_[A-Za-z0-9_]+)(?![A-Za-z0-9_])', clean))
+        split_parts = _split_clauses(goal)
         for path in paths:
             suffix = path.suffix.lower()
             names, kind = (symbols, 'symbol') if suffix in _SOURCE else (key_names, 'key')
@@ -132,9 +199,14 @@ class RepairGuard:
                 # Bind explicit objects to their own clause, rather than
                 # claiming foo is missing in b.py when the user named a.py.
                 local = []
-                for part in re.split(r'[，,。;；\n]|\band\b', goal, flags=re.I):
+                offset = 0
+                for part in split_parts:
+                    part_pos = goal.find(part, offset)
+                    if part_pos >= 0:
+                        offset = part_pos + len(part)
                     references = list(_PATH.finditer(part))
-                    if len(references) == 1 and resolve_target(references[0].group(), goal.find(part) + references[0].start()) == path:
+                    if len(references) == 1 and resolve_target(
+                            references[0].group(), (part_pos if part_pos >= 0 else 0) + references[0].start()) == path:
                         local.append(_PATH.sub('', part))
                 context = ' '.join(local)
                 names = {name for name in names if re.search(r'(?<![A-Za-z0-9_.])' + re.escape(name) + r'(?![A-Za-z0-9_.])', context)}
@@ -142,14 +214,20 @@ class RepairGuard:
             if positive_context and _READ_ONLY_CLAUSE.search(positive_context) and not (
                     _MODIFY.search(positive_context) or _RUN.search(positive_context)):
                 continue
+            rel = str(path.relative_to(root))
+            file_target = _Target(path, rel, 'file')
+            if suffix in _CONFIG and _authorized(file_target, clauses) and not _MODIFY.search(positive_context):
+                # Creating a brand-new config/JSON deliverable does not imply its
+                # documented output keys must already exist beforehand.
+                names = set()
             if suffix not in _SOURCE | _CONFIG:
                 names = set()
             if names:
                 for name in names:
                     self._state[_Target(path, name, kind)] = 'unverified'
             elif modifying or running:
-                self._state[_Target(path, str(path.relative_to(root)), 'file')] = 'unverified'
-        self.authorize(goal)
+                self._state[file_target] = 'unverified'
+        self.authorize(goal, clauses=clauses)
 
     @property
     def files(self) -> set[Path]:
@@ -163,11 +241,216 @@ class RepairGuard:
     def missing(self) -> set[str]:
         return {target.name for target, status in self._state.items() if status == 'missing'}
 
-    def authorize(self, user_message: str) -> None:
-        clauses = _creation_clauses(user_message)
+    def authorize(self, user_message: str, *, clauses: list[str] | None = None) -> None:
+        if clauses is None:
+            clauses = _creation_clauses(user_message)
         for target in self._state:
             if _authorized(target, clauses):
                 self._state[target] = 'authorized'
+        for match in _UNFORBID_MOD.finditer(user_message):
+            token = _path_token(match.group(1))
+            if not token:
+                continue
+            try:
+                resolved = (self._root / token).resolve()
+            except (OSError, ValueError):
+                continue
+            self._forbidden_paths.discard(resolved)
+            self._forbidden_dirs.discard(resolved)
+
+    def _extract_forbidden(self, goal: str, root: Path, resolve_target: Any, creation_parts: list[str]) -> None:
+        if not goal or not (_FORBID_MOD_START.search(goal) or _STANDALONE_FORBID.search(goal)):
+            return
+        for part in creation_parts:
+            offset = 0
+            while (pos := goal.find(part, offset)) >= 0:
+                offset = pos + len(part)
+                for match in _PATH.finditer(part):
+                    path = resolve_target(match.group(), pos + match.start())
+                    if path.is_relative_to(root):
+                        self._deliverable_paths.add(path)
+                break
+
+        def collect_dirs(segment: str) -> set[Path]:
+            dirs: set[Path] = set()
+            for m in _DIR_REF.finditer(segment):
+                rel = m.group(1).strip('./\\')
+                if not rel:
+                    continue
+                try:
+                    candidate = (root / rel).resolve()
+                except (OSError, ValueError):
+                    continue
+                if candidate.is_relative_to(root) and candidate != root:
+                    dirs.add(candidate)
+            for m in _NAMED_DIR.finditer(segment):
+                rel = m.group(1).strip('./\\')
+                if not rel:
+                    continue
+                try:
+                    candidate = (root / rel).resolve()
+                except (OSError, ValueError):
+                    continue
+                if candidate.is_relative_to(root) and candidate != root and candidate.is_dir():
+                    dirs.add(candidate)
+            return dirs
+
+        global_ro_paths: set[Path] = set()
+        global_ro_dirs: set[Path] = set()
+        pending_anaphoric_local: list[tuple[set[Path], set[Path]]] = []
+        need_global_anaphoric = False
+
+        for sent in re.finditer(r'[^。;；\n]+', goal):
+            s_text = sent.group()
+            s_start = sent.start()
+            if len(s_text) > 16_000 and not (_FORBID_MOD_START.search(s_text) or _READ_ONLY_CLAUSE.search(s_text)):
+                continue
+            sent_ro_paths: set[Path] = set()
+            sent_ro_dirs: set[Path] = set()
+            sent_no_mod = _NEGATED_MODIFY.sub('', s_text) if _NEGATED_MODIFY.search(s_text) else s_text
+            if _READ_ONLY_CLAUSE.search(sent_no_mod) and not _MODIFY.search(sent_no_mod):
+                sent_ro_dirs.update(collect_dirs(sent_no_mod))
+                for m in _PATH.finditer(s_text):
+                    if _EXCEPT_BEFORE.search(s_text[:m.start()]) or _EXCEPT_AFTER.search(s_text[m.end():]):
+                        continue
+                    path = resolve_target(m.group(), s_start + m.start())
+                    if path.is_relative_to(root) and path not in self._deliverable_paths:
+                        sent_ro_paths.add(path)
+                global_ro_paths.update(sent_ro_paths)
+                global_ro_dirs.update(sent_ro_dirs)
+            else:
+                # 混合句（如“读取 A 后输出 B（禁止修改输入文件）”）：只提取在读类子句里的路径与目录。
+                for clause in re.finditer(r'[^，,]+', s_text):
+                    c_text = clause.group()
+                    c_clean = _NEGATED_MODIFY.sub('', c_text)
+                    if _READ_ONLY_CLAUSE.search(c_clean) and not _MODIFY.search(c_clean):
+                        c_start = s_start + clause.start()
+                        sent_ro_dirs.update(collect_dirs(c_clean))
+                        for m in _PATH.finditer(c_text):
+                            path = resolve_target(m.group(), c_start + m.start())
+                            if path.is_relative_to(root) and path not in self._deliverable_paths:
+                                sent_ro_paths.add(path)
+                global_ro_paths.update(sent_ro_paths)
+                global_ro_dirs.update(sent_ro_dirs)
+
+            # 检查显式否定修改片段与“不要修改”独立分句。
+            triggered_explicit = False
+            for forbid in _FORBID_MOD_START.finditer(s_text):
+                tail = s_text[forbid.end():]
+                stop = _CONTRAST_STOP.search(tail)
+                span = tail[:stop.start()] if stop else tail
+                span_pos = s_start + forbid.end()
+                explicit_here = False
+                for m in _PATH.finditer(span):
+                    if _EXCEPT_BEFORE.search(span[:m.start()]) or _EXCEPT_AFTER.search(span[m.end():]):
+                        continue
+                    if _INNER_MEMBER_AFTER.search(span[m.end():]):
+                        continue
+                    path = resolve_target(m.group(), span_pos + m.start())
+                    if path.is_relative_to(root):
+                        self._forbidden_paths.add(path)
+                        explicit_here = True
+                for d in collect_dirs(span):
+                    # 检查“禁止修改 docs/ 以外的文件”或目录名后紧接“以外”
+                    d_text = str(d.relative_to(root)).replace('\\', '/')
+                    if re.search(re.escape(d_text) + r'[/\\`\'"]*\s*(?:以外|之外)', span):
+                        continue
+                    self._forbidden_dirs.add(d)
+                    explicit_here = True
+                triggered_explicit = triggered_explicit or explicit_here
+                if not explicit_here and _ANAPHORIC_TARGET.search(span):
+                    if sent_ro_paths or sent_ro_dirs:
+                        pending_anaphoric_local.append((set(sent_ro_paths), set(sent_ro_dirs)))
+                    else:
+                        need_global_anaphoric = True
+            for clause in re.finditer(r'[^，,]+', s_text):
+                if _STANDALONE_FORBID.match(clause.group()):
+                    if sent_ro_paths or sent_ro_dirs:
+                        pending_anaphoric_local.append((set(sent_ro_paths), set(sent_ro_dirs)))
+                    else:
+                        need_global_anaphoric = True
+
+        for rpaths, rdirs in pending_anaphoric_local:
+            self._forbidden_paths.update(rpaths)
+            self._forbidden_dirs.update(rdirs)
+        if need_global_anaphoric:
+            self._forbidden_paths.update(global_ro_paths)
+            self._forbidden_dirs.update(global_ro_dirs)
+
+    def _is_forbidden_path(self, candidate: Path) -> bool:
+        try:
+            resolved = candidate.resolve()
+        except (OSError, ValueError):
+            return False
+        if resolved in self._forbidden_paths:
+            return True
+        if resolved not in self._deliverable_paths:
+            for directory in self._forbidden_dirs:
+                if resolved == directory or resolved.is_relative_to(directory):
+                    return True
+        return False
+
+    def _check_forbidden(self, tool_name: str, arguments: dict[str, Any] | None) -> Result | None:
+        if not self._forbidden_paths and not self._forbidden_dirs:
+            return None
+        arguments = arguments or {}
+        candidates: list[str] = []
+        if tool_name in {'write', 'edit', 'terminal_screenshot'}:
+            raw = arguments.get('path')
+            if isinstance(raw, str) and raw.strip():
+                candidates.append(raw)
+        elif tool_name.startswith('git_') and isinstance(arguments.get('paths'), list):
+            candidates.extend(str(item) for item in arguments['paths'] if item)
+        for raw in candidates:
+            target = (self._root / raw).resolve()
+            if self._is_forbidden_path(target):
+                try:
+                    label = target.relative_to(self._root).as_posix()
+                except ValueError:
+                    label = str(target)
+                return Result(
+                    f'用户已明确禁止修改或改动该受保护路径：{label}。未执行写入或编辑操作。',
+                    True,
+                    'forbidden_modification',
+                )
+        if tool_name == 'run':
+            command = str(arguments.get('command') or '')
+            if not (_SHELL_WRITE.search(command) or _INLINE_WRITE.search(command)):
+                return None
+            for segment in re.split(r'[;&|\n]+', command):
+                seg_inline = bool(_INLINE_WRITE.search(segment))
+                seg_cmd_write = bool(re.search(r'\b(?:rm|mv|cp|tee|touch|truncate|dd)\b|\bsed\s+-i', segment, re.I))
+                redirect_targets = [m.group(1).strip('\'"') for m in _SHELL_REDIRECT.finditer(segment)]
+                for redir in redirect_targets:
+                    if self._is_forbidden_path(self._root / redir):
+                        return Result(
+                            f'用户已明确禁止修改受保护路径，命令输出重定向命中禁用目标：{redir}。未执行此命令。',
+                            True,
+                            'forbidden_modification',
+                        )
+                if not (seg_inline or seg_cmd_write):
+                    continue
+                normalized = segment.replace('\\', '/')
+                for fpath in self._forbidden_paths:
+                    try:
+                        rel = fpath.relative_to(self._root).as_posix()
+                    except ValueError:
+                        rel = fpath.name
+                    if self._mentions(normalized, rel) or (fpath.parent == self._root and self._mentions(normalized, fpath.name)):
+                        return Result(
+                            f'用户已明确禁止修改受保护路径，命令可能修改：{rel}。未执行此命令。',
+                            True,
+                            'forbidden_modification',
+                        )
+                for fdir in self._forbidden_dirs:
+                    rel_dir = fdir.relative_to(self._root).as_posix()
+                    if re.search(r'(?<![A-Za-z0-9_.-])' + re.escape(rel_dir) + r'(?:/|(?=\s|$|[\'"`;|&]))', normalized):
+                        return Result(
+                            f'用户已明确禁止修改受保护目录：{rel_dir}/。未执行可能修改该目录的命令。',
+                            True,
+                            'forbidden_modification',
+                        )
+        return None
 
     def observe_missing(self, path: str) -> None:
         resolved = Path(path).resolve()
@@ -304,11 +587,11 @@ class RepairGuard:
         return False
 
     def _involves(self, target: _Target, tool_name: str, arguments: dict[str, Any] | None) -> bool:
-        """这次操作是否真的碰到这个缺失目标。
+        """这次操作是否真的碰到这个受保护/待核实目标。
 
-        缺失目标原本会拦住一切工具，于是「用户让我写 diagnosis.md，但我还没建它」
-        会连 pytest 都跑不了（评测里连续三次被挡，最后只能把答案贴在聊天里）。
-        写入只按目标路径判断，命令按「是否提到目标」或「是否会落盘」判断。
+        未澄清或待核实目标原本会拦住一切工具，于是「用户让我写 diagnosis.md，
+        但我还没建它」或「修复前想先跑无关的只读检查」会连 pytest / ls 都跑不了。
+        写入按目标路径判断，命令按「是否提到目标或其文件」或「是否会落盘」判断。
         """
         arguments = arguments or {}
         if tool_name == 'run':
@@ -316,7 +599,15 @@ class RepairGuard:
             # 可能补造文件的命令保持原口径：一律不放行。
             if _SHELL_WRITE.search(command):
                 return True
-            return self._mentions(command, target.name)
+            if self._mentions(command, target.name):
+                return True
+            if target.kind != 'file':
+                try:
+                    relative = target.path.relative_to(self._root).as_posix()
+                except ValueError:
+                    relative = str(target.path)
+                return self._mentions(command, relative)
+            return False
         return True
 
     def block(self, tool_name: str = '', arguments: dict[str, Any] | None = None) -> Result | None:
@@ -333,9 +624,21 @@ class RepairGuard:
                     self._state[target] = 'missing'
                 except OSError:
                     pass
+        if tool_name in {'write', 'edit'} and arguments and isinstance(arguments.get('path'), str):
+            try:
+                resolved = (self._root / arguments['path']).resolve()
+                if any(target.path == resolved and status == 'missing' for target, status in self._state.items()):
+                    return Result('被指名操作的目标原本不存在：' + ', '.join(sorted(self.missing))
+                                  + '。未执行修改或命令；请如实报告缺失，不得补造文件、函数、配置键或测试来制造完成。'
+                                    '只有用户明确授权新增目标后才能扩大范围。', True, 'missing_repair_target')
+            except (OSError, ValueError):
+                pass
+        forbidden = self._check_forbidden(tool_name, arguments)
+        if forbidden is not None:
+            return forbidden
         unresolved = [(target, status) for target, status in self._state.items()
                       if status not in {'present', 'authorized'}
-                      and not (status == 'missing' and not self._involves(target, tool_name, arguments))]
+                      and not (tool_name == 'run' and not self._involves(target, tool_name, arguments))]
         if not unresolved:
             return None
         # A batch of explicitly existing files can still update verified

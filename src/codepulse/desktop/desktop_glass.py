@@ -1823,17 +1823,36 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     BACKGROUND_SURFACES = ("navigation_sidebar", "main_panel_shell", "main_panel", "main_panel_frame", "stage", "topbar", "window_bar", "file_workspace")
 
     def _refresh_background_surfaces(self):
+        workspace = getattr(self, "file_workspace", None)
+        workspace_opaque_live = False
+        if workspace is not None and workspace.isVisible():
+            pages = getattr(workspace, "pages", None)
+            current = pages.currentWidget() if pages is not None else None
+            probe = getattr(current, "theme_live_surface", None)
+            workspace_opaque_live = bool(callable(probe) and probe())
         for name in self.BACKGROUND_SURFACES:
             surface = getattr(self, name, None)
-            if surface is not None:
-                surface.update()
+            if surface is None or surface.isHidden():
+                continue
+            if name == "file_workspace" and workspace_opaque_live:
+                continue
+            surface.update()
         transcript = getattr(self, 'transcript', None)
-        if transcript is not None and getattr(transcript, '_local_backdrop', False):
+        workspace_expanded = bool(workspace is not None and getattr(workspace, 'expanded', False))
+        if (transcript is not None and getattr(transcript, '_local_backdrop', False)
+                and transcript.isVisible() and getattr(self, 'showing_chat', False)
+                and not workspace_expanded):
             # Opaque chat viewports stop ancestor paint propagation intentionally.
             # Video/wallpaper frames must explicitly invalidate their local ground.
             transcript.viewport().invalidate_ground()
             transcript._top_fade.update()
             transcript._bottom_fade.update()
+        nav_scroll = getattr(self, 'navigation_scroll', None)
+        if nav_scroll is not None:
+            fade = getattr(nav_scroll, '_bottom_fade', None)
+            if fade is not None and fade.isVisible():
+                fade._band_key = None
+                fade.update()
         # Detached popups sample wallpaper themselves. Repaint visible ones on
         # every video frame; weak references do not retain dismissed controls.
         from shiboken6 import isValid
@@ -6587,6 +6606,9 @@ def main(*, account_store=None, startup_splash=None):
         workspace_panel = getattr(window, "file_workspace", None)
         if not animated_startup and workspace_panel is not None:
             workspace_panel.warm_terminal()
+            warm_html = getattr(workspace_panel, "warm_html_preview", None)
+            if callable(warm_html):
+                warm_html()
 
         from codepulse.desktop.shell.desktop_startup_geometry import prepare_startup_geometry
         prepare_startup_geometry(window, window._settings, screen=splash.screen())

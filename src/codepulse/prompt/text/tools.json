@@ -46,7 +46,7 @@
     },
     {
       "tools": ["run"],
-      "text": "不要把 Bash 的 heredoc、单引号或 PowerShell 的 $变量语法交给 cmd；包含空格的路径正确引用。检查返回的 shell、cwd、exit_code、stdout 和 stderr；查询工具的非零码不一定表示操作故障，不能借此掩盖构建或测试失败。启动结果不明时先检查进程、监听状态和日志；output_complete=false 表示输出管道未完整结束，不等于命令超时，不要据此重启或重复启动。"
+      "text": "不要把 Bash 的 heredoc、跨行换行、单引号或 PowerShell 的 $变量语法交给 cmd（Windows 多行脚本请指定 shell=\"powershell\"）；包含空格的路径正确引用。检查返回的 shell、cwd、exit_code、stdout 和 stderr；查询工具的非零码不一定表示操作故障，不能借此掩盖构建或测试失败。启动结果不明时先检查进程、监听状态和日志；output_complete=false 表示输出管道未完整结束，不等于命令超时，不要据此重启或重复启动。"
     },
     {
       "tools": ["run"],

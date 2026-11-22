@@ -5,9 +5,9 @@ import hashlib
 from pathlib import Path
 import time
 
-from PySide6.QtCore import (QCoreApplication, QElapsedTimer, QEvent, QObject, QSize, QThread, Qt, QTimer, QUrl,
+from PySide6.QtCore import (QCoreApplication, QElapsedTimer, QEvent, QObject, QPoint, QRect, QSize, QThread, Qt, QTimer, QUrl,
                             Signal)
-from PySide6.QtGui import QImage, QPainter, QPixmap
+from PySide6.QtGui import QImage, QPainter, QPixmap, QRegion
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoFrame, QVideoSink
 from PySide6.QtWidgets import QWidget
 
@@ -29,8 +29,8 @@ INPUT_ACTIVE_MS = 400
 WHEEL_FREEZE_MS = 150
 # 按住指针拖动（在右侧网页画布上旋转/拖动画布）与滚轮同等对待：发布一帧就是
 # 一次整窗重绘 + 一次整视口 ground 重建，而此刻 Chromium 自己也要出帧。拖动
-# 尾帧后 150ms 内恢复，松手时背景会跟上，手势本身看不到静止。
-DRAG_FREEZE_MS = 150
+# 尾帧后 220ms 内恢复，松手时背景会跟上，手势本身看不到静止。
+DRAG_FREEZE_MS = 220
 # 屏幕上有**自己会动的画面**（内嵌网页里的 Three.js 画布、视频）时，把壁纸发布
 # 压到 5fps：这些画面每 16ms 就要一次合成，壁纸 24fps 的整窗重绘会和它抢同一条
 # GUI 线程。5fps 的壁纸在被网页盖住大半的窗口里看不出来，画布却拿回了帧预算。
@@ -230,10 +230,11 @@ class WallpaperMotion(QObject):
     def _sync_playback(self):
         if not self._active or self._closed or self._reveal_pending:
             return
+        should_play = self._visible() and not self._live_workspace_occluded()
         if self._stream is not None:
-            self._stream.set_stream_playing(self._visible())
+            self._stream.set_stream_playing(should_play)
             return
-        if not self._visible():
+        if not should_play:
             if self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
                 self._player.pause()
         elif self._player.mediaStatus() in (
@@ -285,7 +286,7 @@ class WallpaperMotion(QObject):
             return
         # 滚轮/拖动期间整段冻结发布，保住 Qt 的滚动位块传输；打字/点击仍有
         # 交互降帧，壁纸不至于在打字时也完全停住。
-        if self._scrolling():
+        if self._scrolling() or self._live_workspace_occluded():
             return
         # 网页画布或视频正在自己刷新时，壁纸让出帧预算：24fps 的整窗重绘会
         # 直接吃掉画布的 1/4 帧。
@@ -354,6 +355,52 @@ class WallpaperMotion(QObject):
                 continue
         return False
 
+    def note_live_media_changed(self):
+        """Force re-evaluation of active WebGL/video occlusion immediately on tab/expand switch."""
+        self._live_scan_at = 0.0
+        self._live_widgets = []
+        if self._active and not self._closed:
+            self._sync_playback()
+
+    def _live_workspace_occluded(self):
+        """True when an enlarged or expanded workspace with live HTML/video dominates the window."""
+        workspace = getattr(self.window, 'file_workspace', None)
+        try:
+            if workspace is None or not workspace.isVisible():
+                return False
+            win_w = max(1, self.window.width()) if hasattr(self.window, 'width') else 1
+            dominant = bool(getattr(workspace, 'expanded', False)) or workspace.width() >= win_w * 0.45
+            if not dominant:
+                return False
+        except RuntimeError:
+            return False
+        return self._live_media_visible()
+
+    def _exposed_window_region(self):
+        """Return visible window region excluding opaque live preview rects when active."""
+        window = self.window
+        rect = window.rect()
+        if rect.isEmpty() or not self._live_widgets:
+            return None
+        region = QRegion(rect)
+        subtracted = False
+        for widget in self._live_widgets:
+            try:
+                if not widget.isVisible():
+                    continue
+                target = widget.theme_live_rect() if hasattr(widget, 'theme_live_rect') else widget
+                if target is None or not target.isVisible():
+                    continue
+                area = QRect(target.mapTo(window, QPoint(0, 0)), target.size()).intersected(rect)
+                if not area.isEmpty():
+                    region = region.subtracted(QRegion(area))
+                    subtracted = True
+            except RuntimeError:
+                continue
+        if not subtracted or region.isEmpty():
+            return None
+        return region
+
     def note_input(self, kind, *, buttons=Qt.MouseButton.NoButton):
         # Hovering is cheap input, not a reason to reduce video cadence. Both
         # the app filter and the window filter forward mouse moves here.
@@ -396,7 +443,7 @@ class WallpaperMotion(QObject):
         params = self._params
         if serial != self._serial or self._closed or not self._active or self._revealing or params is None:
             return
-        if self._scrolling():
+        if self._scrolling() or self._live_workspace_occluded():
             # A frame already being composed when scrolling began must obey
             # the same gate. The decoder keeps running and resumes publication
             # with a fresh frame as soon as interaction finishes.
@@ -422,7 +469,11 @@ class WallpaperMotion(QObject):
         window._background_tint_sample = (pixmap.cacheKey(), tint)
         self._presented_clock = params["source_clock"]
         self._presented_position = params["position_ms"]
-        window.update()
+        exposed = self._exposed_window_region() if self._live_media_visible() else None
+        if exposed is not None:
+            window.update(exposed)
+        else:
+            window.update()
         refresh = getattr(window, "_refresh_background_surfaces", None)
         if refresh is not None:
             refresh()

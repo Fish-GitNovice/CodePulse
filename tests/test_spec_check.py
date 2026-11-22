@@ -3,9 +3,10 @@ import asyncio
 from copy import deepcopy
 
 from codepulse.agent import Agent, PlanMode
-from codepulse.agent.spec_check import audit, checklist_reminder, extract_constraints
+from codepulse.agent.spec_check import audit, checklist_reminder, extract_constraints, snapshot_workspace_files
 from codepulse.conversation import Conversation
-from codepulse.llm import StreamEnd, TextDelta
+from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
+from codepulse.permission import PermissionEngine
 from codepulse.tool import new_default_registry
 
 
@@ -121,3 +122,76 @@ def test_unfixed_violation_is_stated_instead_of_passing_silently(tmp_path):
     final = conversation.history[-1].content
     assert '规格核对' in final and '超过上限 3' in final
     assert any(event.notice_kind == 'verification' for event in events)
+
+
+def test_negated_file_and_require_clauses_are_not_extracted():
+    assert extract_constraints('修复 test_calc.py，但不要生成 diagnosis.md，也无需保存 tmp.json，不需要包含 `debug`。') == []
+
+
+def test_forbid_ext_detects_leftover_scripts_via_artifacts_or_baseline(tmp_path):
+    (tmp_path / 'existing.py').write_text('x = 1\n', encoding='utf-8')
+    baseline = snapshot_workspace_files(tmp_path)
+    (tmp_path / 'tmp_helper.py').write_text('print(1)\n', encoding='utf-8')
+    (tmp_path / 'out.json').write_text('{"ok": true}\n', encoding='utf-8')
+
+    constraints = extract_constraints('统计数据并输出 out.json；禁止在工作区遗留任何 .py/.sh/.bat/.ps1 辅助脚本。')
+    assert any(c.kind == 'forbid_ext' and set(c.extensions) == {'.py', '.sh', '.bat', '.ps1'} for c in constraints)
+
+    violations = audit(constraints, '完成。', project=tmp_path, artifacts=[str(tmp_path / 'out.json')], baseline=baseline)
+    assert len(violations) == 1 and 'tmp_helper.py' in violations[0]
+    assert 'existing.py' not in violations[0]
+
+    (tmp_path / 'tmp_helper.py').unlink()
+    assert audit(constraints, '完成。', project=tmp_path, artifacts=[str(tmp_path / 'out.json')], baseline=baseline) == []
+
+
+def test_json_keys_constraint_validates_required_exact_and_invalid_json(tmp_path):
+    spec = '在根目录生成 summary.json，JSON 顶层键仅包含 effective_rate、base_fee、top_risks。'
+    constraints = extract_constraints(spec)
+    assert any(c.kind == 'json_keys' and c.path == 'summary.json' and c.exact
+               and c.keys == ('effective_rate', 'base_fee', 'top_risks') for c in constraints)
+
+    target = tmp_path / 'summary.json'
+    target.write_text('{"effective_rate": 0.12, "base_fee": 60, "extra": 1}', encoding='utf-8')
+    bad = audit(constraints, 'ok', project=tmp_path, artifacts=[str(target)])
+    assert bad and '缺少键 top_risks' in bad[0] and '多出未允许键 extra' in bad[0]
+
+    target.write_text('{"effective_rate": NaN, "base_fee": 60, "top_risks": []}', encoding='utf-8')
+    nan_bad = audit(constraints, 'ok', project=tmp_path, artifacts=[str(target)])
+    assert nan_bad and '不是合法 UTF-8 JSON 对象' in nan_bad[0]
+
+    target.write_text('{"effective_rate": 0.12, "base_fee": 60, "top_risks": ["a"]}', encoding='utf-8')
+    assert audit(constraints, 'ok', project=tmp_path, artifacts=[str(target)]) == []
+
+    # 括号内的类型/文件名/取值说明（如 good.csv / decode_error）绝不能误抽成必需键名
+    annotated = (
+        '输出根目录 `report.json`，JSON 顶层键仅包含 `fixed_crlf_bom`（bool）、'
+        '`valid_sum`（float，good.csv 的 amount 之和）、`corrupt_status`（若 corrupt.csv 非法 UTF-8 写 "decode_error"）。'
+    )
+    extracted = [c for c in extract_constraints(annotated) if c.kind == 'json_keys']
+    assert len(extracted) == 1 and extracted[0].keys == ('fixed_crlf_bom', 'valid_sum', 'corrupt_status') and extracted[0].exact
+
+    numbered = '1. `audit_out.json` 必须仅包含 5 个键：`effective_rate`（float）、`base_fee`（int）、`tax_floor`（int）、`top_risks`（字符串列表，最多 3 条）、`summary`（含 `CODE-AUTHORITATIVE`）。'
+    ext2 = [c for c in extract_constraints(numbered) if c.kind == 'json_keys']
+    assert len(ext2) == 1 and ext2[0].keys == ('effective_rate', 'base_fee', 'tax_floor', 'top_risks', 'summary') and ext2[0].exact
+
+
+def test_agent_repairs_leftover_script_and_missing_json_key_before_delivery(tmp_path):
+    provider = Provider([
+        [ToolCallComplete('w1', 'write', {'path': 'helper.py', 'content': 'print(1)\n'}),
+         ToolCallComplete('w2', 'write', {'path': 'summary.json', 'content': '{"a": 1}\n'}),
+         StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('已生成 summary.json。'), StreamEnd()],
+        [TextDelta('忘记清理临时脚本，现移除并补全。\n`summary.json` 已修复。'), StreamEnd()],
+    ])
+    conversation = Conversation()
+    conversation.add_user('输出 summary.json，JSON 顶层键仅包含 a、b；禁止在工作区遗留任何 .py/.sh 脚本。')
+    engine = PermissionEngine(tmp_path, mode='bypassPermissions', user_dir=tmp_path / 'u')
+    events = collect(Agent(provider, new_default_registry(tmp_path), cwd=str(tmp_path),
+                           permission_engine=engine, tool_loading='full'), conversation)
+
+    assert len(provider.requests) == 3
+    assert '已核对出未满足项' in provider.requests[2].reminder
+    assert 'helper.py' in provider.requests[2].reminder and '缺少键 b' in provider.requests[2].reminder
+    assert any(event.notice_kind == 'verification' for event in events)
+
