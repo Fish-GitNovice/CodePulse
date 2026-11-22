@@ -4,6 +4,7 @@ from __future__ import annotations
 from codepulse.desktop import PROJECT_ROOT, desktop_events as events
 
 import asyncio
+import gc
 import hashlib
 import json
 import logging
@@ -19,7 +20,7 @@ from collections import deque
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSettings, QSignalBlocker, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSettings, QSignalBlocker, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImageReader, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QPixmap, QRadialGradient, QRegion, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QDialog, QFileDialog, QFrame,
@@ -147,6 +148,7 @@ _ACTIVITY_EVENTS = frozenset({
     QEvent.Type.KeyPress,
     QEvent.Type.Resize,
 })
+_WINDOW_FILTER_EVENTS = _ACTIVITY_EVENTS | frozenset({QEvent.Type.WindowActivate})
 CHAT_FONT = FONT_FAMILY
 
 # 能力模式三档：控制各类任务的处理深度与篇幅。
@@ -250,6 +252,24 @@ class _AddCascadeClickGuard(QObject):
         super().__init__(window)
         self._window = window
         self._pressed_row = None
+        self._installed = False
+
+    def attach(self):
+        if self._installed:
+            return
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+            self._installed = True
+
+    def detach(self):
+        if not self._installed:
+            return
+        self._installed = False
+        self._pressed_row = None
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
 
     @staticmethod
     def _inside(widget, ancestor):
@@ -487,6 +507,10 @@ class MainPanelFrame(QWidget):
                 paint_inset_frame(painter, self.rect(), radius, border, outer_fill=None, ratio=scale)
 
 
+class _QueueWake(QObject):
+    wake = Signal()
+
+
 class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
     """玻璃桌面客户端。
 
@@ -613,7 +637,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self.loop = self.task = self.agent = None
         from codepulse.desktop.chat.desktop_runs import DesktopRuns
         self.session_runs = DesktopRuns(self)
-        self.messages = events.EventQueue(lambda: self.session_controller.identity)
+        self._drain_wake_lock = threading.Lock()
+        self._drain_wake_pending = False
+        self._queue_wake = _QueueWake(self)
+        self._queue_wake.wake.connect(self._schedule_drain, Qt.ConnectionType.QueuedConnection)
+        self.messages = events.EventQueue(lambda: self.session_controller.identity, on_put=self._signal_drain_wake)
         self.conversation_view = DesktopConversationView(self, dialog_factory=GlassDialog,
             session_popup_factory=GlassSessionPopup, button_factory=button, label_factory=label)
         # 会话级 Hook：被挂起等待判定的提交，以及正在飞的会话事件链任务。
@@ -697,7 +725,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         QTimer.singleShot(0, lambda: self.permission_menu.review_pending(automatic=True))
         self._drain_timer = QTimer(self)
         self._drain_timer.timeout.connect(self._drain)
-        self._drain_timer.start(40)
+        if not self.messages.empty():
+            self._drain_timer.start(0)
         from codepulse.desktop.automation.desktop_automation import resume_service_if_configured
         resume_service_if_configured(self)
         # No ambient window repaint timer: task progress starts it when needed.
@@ -986,9 +1015,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 再点一次「＋」收起菜单，而不是"关掉又立刻打开"。
         self.add_button.popup_toggle = PopupToggle.attach(
             self.add_button, lambda: popup_open(self._add_menu), self._dismiss_add_menu)
-        # 子卡 grab 期间点父卡不能整条收掉（2026-11-20 录屏复现）：装应用级闸。
+        # 子卡 grab 期间点父卡不能整条收掉（2026-11-20 录屏复现）：仅在子卡展开期间挂应用级闸。
         self._cascade_guard = _AddCascadeClickGuard(self)
-        QApplication.instance().installEventFilter(self._cascade_guard)
         self.add_button.setFixedHeight(34)
         self.add_button.setToolTip("添加")
         self.add_button.setAccessibleName("添加")
@@ -1099,18 +1127,29 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
     def eventFilter(self, watched, event):
         kind = event.type()
-        if watched is getattr(self, "stage", None) and kind == QEvent.Type.Resize:
+        if kind not in _WINDOW_FILTER_EVENTS:
+            return False
+        if kind == QEvent.Type.Resize and watched is getattr(self, "stage", None):
             relayout = getattr(self, "_compose_relayout", None)
             if relayout is not None:
                 relayout.start()
-        if watched is self and kind == QEvent.Type.WindowActivate:
+        elif kind == QEvent.Type.WindowActivate and watched is self:
             self._sync_appearance()
-        if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton \
+            return super().eventFilter(watched, event)
+        elif kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton \
                 and belongs_to(self, watched):
             self._clear_editor_selection(watched)
-        if kind in _ACTIVITY_EVENTS and belongs_to(self, watched):
+        motion = getattr(self, '_wallpaper_motion', None)
+        # 500Hz hover mouse moves over WebGL / child resize cascades only need activity
+        # tracking when busy or dragging with a pressed mouse button.
+        active_input = (
+            self._busy
+            or (kind != QEvent.Type.Resize
+                and (kind != QEvent.Type.MouseMove
+                     or event.buttons() != Qt.MouseButton.NoButton))
+        )
+        if kind in _ACTIVITY_EVENTS and active_input and belongs_to(self, watched):
             self._keep_animating()
-            motion = getattr(self, '_wallpaper_motion', None)
             if motion is not None:
                 # Accepted wheel events stop at child viewports. The window's
                 # own event filter never sees them, so forward real activity
@@ -2210,6 +2249,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         panel = self._add_panel
         self._add_panel = None
         self._add_panel_anchor = None
+        if hasattr(self, "_cascade_guard"):
+            self._cascade_guard.detach()
         if panel is not None:
             try:
                 panel.close()
@@ -2228,6 +2269,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             return        # 已经在 `_close_add_panel` 里摘掉了：这是程序内换卡/父菜单收起
         self._add_panel = None
         self._add_panel_anchor = None
+        if hasattr(self, "_cascade_guard"):
+            self._cascade_guard.detach()
         menu = self._add_menu
         if menu is not None:
             clear = getattr(menu, "clear_open_row", None)
@@ -2241,6 +2284,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         panel = build()
         self._add_panel = panel
         self._add_panel_anchor = anchor
+        if hasattr(self, "_cascade_guard"):
+            self._cascade_guard.attach()
         self._fit_add_panel(panel)
         panel.move(self._submenu_origin(panel, anchor))
         panel.show()
@@ -5851,6 +5896,24 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
 
         threading.Thread(target=worker, name="team-stop", daemon=True).start()
 
+    def _signal_drain_wake(self):
+        with self._drain_wake_lock:
+            if self._drain_wake_pending:
+                return
+            self._drain_wake_pending = True
+        wake = getattr(self, "_queue_wake", None)
+        if wake is not None:
+            wake.wake.emit()
+
+    def _schedule_drain(self):
+        with self._drain_wake_lock:
+            self._drain_wake_pending = False
+        if getattr(self, "_closing", False):
+            return
+        timer = getattr(self, "_drain_timer", None)
+        if timer is not None and not timer.isActive():
+            timer.start(0)
+
     def _drain(self):
         return self.conversation_view._drain()
 
@@ -6380,6 +6443,8 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         for selector in (self.provider_menu, self.permission_menu):
             if selector.popup is not None:
                 selector.popup.close()
+        self._closing = True
+        self.messages.on_put = None
         self._drain_timer.stop()
         self._light_timer.stop()
         self._status_timer.stop()
@@ -6424,8 +6489,18 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         super().closeEvent(event)
 
 
+def configure_desktop_gc(min_thresholds=(2000, 15, 30)):
+    """Raise generational GC thresholds to prevent 100ms+ gen2 pauses in long sessions."""
+    cur = gc.get_threshold()
+    target = tuple(max(a, b) for a, b in zip(cur, min_thresholds))
+    if target != cur:
+        gc.set_threshold(*target)
+    return gc.get_threshold()
+
+
 def main(*, account_store=None, startup_splash=None):
     """跑起桌面窗口。账号门禁与单实例守卫在 ``desktop_launch.main()`` 里。"""
+    configure_desktop_gc()
     typography.configure_high_dpi()
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("CodePulse")

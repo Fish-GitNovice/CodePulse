@@ -19,33 +19,70 @@ class ConnectionPool:
     def __init__(self):
         self._entries = []
         self._current = {}
+        self._creation_locks = {}
         self._lock = asyncio.Lock()
         self._closed = False
+
+    def _creation_lock(self, kind, key):
+        slot = (kind, key)
+        lock = self._creation_locks.get(slot)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._creation_locks[slot] = lock
+        return lock
 
     async def acquire(self, kind, key, factory, *, reusable=None):
         async with self._lock:
             if self._closed:
                 raise RuntimeError('Project connection pool is closed')
             entry = self._current.get(kind)
-            if entry is None or entry.key != key or (reusable is not None and not reusable(entry.resource)):
-                resource = await factory()
-                if entry is not None:
-                    entry.retired = True
-                entry = ResourceLease(kind, key, resource)
-                self._entries.append(entry)
-                self._current[kind] = entry
-            entry.users += 1
-            return entry
+            if entry is not None and entry.key == key and (reusable is None or reusable(entry.resource)):
+                entry.users += 1
+                return entry
+            creation_lock = self._creation_lock(kind, key)
+        # Never hold the pool state lock across slow network/MCP factories or
+        # unrelated connection teardown; other kinds/sessions proceed freely.
+        async with creation_lock:
+            async with self._lock:
+                if self._closed:
+                    raise RuntimeError('Project connection pool is closed')
+                entry = self._current.get(kind)
+                if entry is not None and entry.key == key and (reusable is None or reusable(entry.resource)):
+                    entry.users += 1
+                    return entry
+            resource = await factory()
+            close_rejected = False
+            async with self._lock:
+                if self._closed:
+                    close_rejected = True
+                else:
+                    previous = self._current.get(kind)
+                    if previous is not None:
+                        previous.retired = True
+                    entry = ResourceLease(kind, key, resource, users=1)
+                    self._entries.append(entry)
+                    self._current[kind] = entry
+                    return entry
+            if close_rejected:
+                try:
+                    await resource.close()
+                except Exception:
+                    pass
+                raise RuntimeError('Project connection pool is closed')
 
     async def release(self, leases, *, background_active=False):
+        obsolete = []
         async with self._lock:
             for entry in leases:
                 entry.users = max(0, entry.users - 1)
             if not background_active:
-                obsolete = [entry for entry in self._entries if entry.retired and not entry.users]
+                obsolete = [entry for entry in self._entries if entry.retired and not entry.users and not entry.closed]
                 for entry in obsolete:
-                    await self._close(entry)
-                self._entries = [entry for entry in self._entries if not entry.closed]
+                    entry.closed = True
+                if obsolete:
+                    self._entries = [entry for entry in self._entries if not entry.closed]
+        if obsolete:
+            await asyncio.gather(*(entry.resource.close() for entry in obsolete), return_exceptions=True)
 
     @staticmethod
     async def _close(entry):
@@ -56,6 +93,11 @@ class ConnectionPool:
     async def close(self):
         async with self._lock:
             self._closed = True
-            await asyncio.gather(*(self._close(entry) for entry in self._entries), return_exceptions=True)
+            entries = [entry for entry in self._entries if not entry.closed]
+            for entry in entries:
+                entry.closed = True
             self._entries.clear()
             self._current.clear()
+            self._creation_locks.clear()
+        if entries:
+            await asyncio.gather(*(entry.resource.close() for entry in entries), return_exceptions=True)

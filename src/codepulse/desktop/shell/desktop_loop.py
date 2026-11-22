@@ -284,7 +284,10 @@ class TurnRunner:
                 ]
                 self.mcp_summary = summary
                 provider_started = time.perf_counter()
-                raw_provider = new_provider(provider_cfg)
+                # SDK client init synchronously loads OS root CA certificates (~25-30 ms per client
+                # on Windows); build candidate providers off the shared worker event loop so other
+                # active sessions keep streaming without jitter.
+                raw_provider = await asyncio.to_thread(new_provider, provider_cfg)
                 client = getattr(raw_provider, '_client', None)
                 pooled_provider = await pool_provider_client(raw_provider, provider_cfg, pool, leases)
                 startup['http_reused'] = pooled_provider and raw_provider._client is not client
@@ -294,12 +297,12 @@ class TurnRunner:
                 if isinstance(provider_cfg, ProviderConfig):
                     from codepulse.reasoning import background_config
                     review_config = background_config(provider_cfg, max_output_tokens=1024)
-                    review_raw = new_provider(review_config)
+                    review_raw = await asyncio.to_thread(new_provider, review_config)
                     pooled_review = await pool_provider_client(review_raw, review_config, pool, leases)
                     reply_review_provider = DesktopProvider(review_raw, review_config)
                 # Model roles keep separate request options and borrow the same
                 # project-owned connection when their transport settings match.
-                summary_raw = summary_provider_for(provider_cfg)
+                summary_raw = await asyncio.to_thread(summary_provider_for, provider_cfg)
                 if summary_raw is not None:
                     pooled_summary = await pool_provider_client(summary_raw, provider_cfg, pool, leases)
                     summary_provider = DesktopProvider(summary_raw, provider_cfg)
@@ -410,10 +413,18 @@ class TurnRunner:
                     pass
                 try:
                     if controller is not None:
-                        controller.save(model=provider_cfg.model, provider=provider_cfg.name)
+                        await asyncio.to_thread(
+                            controller.save, model=provider_cfg.model, provider=provider_cfg.name
+                        )
                     else:
-                        save_session(str(self.project), self.session_id, self.conversation,
-                                     model=provider_cfg.model, provider=provider_cfg.name)
+                        await asyncio.to_thread(
+                            save_session,
+                            str(self.project),
+                            self.session_id,
+                            self.conversation,
+                            model=provider_cfg.model,
+                            provider=provider_cfg.name,
+                        )
                 except Exception as exc:
                     messages.put(events.Failure(f"保存会话失败：{exc}"))
 
@@ -439,9 +450,10 @@ class TurnRunner:
                 if not self.conversation.history:
                     messages.put(events.CommandOutput("当前没有可压缩的对话。", False))
                     return
-                registry = new_default_registry(self.project)
-                provider = DesktopProvider(new_provider(provider_cfg), provider_cfg)
-                summary_raw = summary_provider_for(provider_cfg)
+                registry = await asyncio.to_thread(new_default_registry, self.project)
+                raw_provider = await asyncio.to_thread(new_provider, provider_cfg)
+                provider = DesktopProvider(raw_provider, provider_cfg)
+                summary_raw = await asyncio.to_thread(summary_provider_for, provider_cfg)
                 if summary_raw is not None:
                     summary_provider = DesktopProvider(summary_raw, provider_cfg)
                 manager = ContextManager(provider, runtime, summary_provider=summary_provider)
@@ -472,10 +484,18 @@ class TurnRunner:
                 if self.session_id is not None:
                     try:
                         if controller is not None:
-                            controller.save(model=provider_cfg.model, provider=provider_cfg.name)
+                            await asyncio.to_thread(
+                                controller.save, model=provider_cfg.model, provider=provider_cfg.name
+                            )
                         else:
-                            save_session(str(self.project), self.session_id, self.conversation,
-                                         model=provider_cfg.model, provider=provider_cfg.name)
+                            await asyncio.to_thread(
+                                save_session,
+                                str(self.project),
+                                self.session_id,
+                                self.conversation,
+                                model=provider_cfg.model,
+                                provider=provider_cfg.name,
+                            )
                     except Exception as exc:
                         messages.put(events.Failure(f"保存会话失败：{exc}"))
 

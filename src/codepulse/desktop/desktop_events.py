@@ -121,9 +121,10 @@ def from_legacy(item):
 
 
 class EventQueue(queue.Queue):
-    def __init__(self, identity):
+    def __init__(self, identity, on_put=None):
         super().__init__()
         self.identity = identity
+        self.on_put = on_put
 
     def put(self, item, block=True, timeout=None):
         if not isinstance(item, UiEvent):
@@ -131,6 +132,8 @@ class EventQueue(queue.Queue):
         if item.scope is None:
             item = replace(item, scope=EventScope.session(self.identity()))
         super().put(item, block, timeout)
+        if self.on_put is not None:
+            self.on_put()
 
     def bind(self, scope=None):
         return EventSink(self, scope or EventScope.session(self.identity()))

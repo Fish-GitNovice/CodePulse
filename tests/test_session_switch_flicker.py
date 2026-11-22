@@ -59,8 +59,8 @@ def two_projects(qapp, monkeypatch, tmp_path):
     qapp.processEvents()
 
     client.project_registry.add(proj_b)
-    client.project_registry.visit_session(proj_a, "alpha")
-    client.project_registry.visit_session(proj_b, "beta")
+    client.project_registry.touch_activity(proj_a, "alpha")
+    client.project_registry.touch_activity(proj_b, "beta")
     client._refresh_projects()
     client._refresh_sessions()
     qapp.processEvents()

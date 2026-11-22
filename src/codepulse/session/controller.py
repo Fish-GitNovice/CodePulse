@@ -34,6 +34,7 @@ class SessionController:
         self.running = False
         self.turn_id = ""
         self._turn_prepared = False
+        self._synced_with_archive = False
         self.persistence_error = None
         self._file_history_lock = threading.Lock()
         self._conversation = Conversation()
@@ -73,7 +74,8 @@ class SessionController:
         with self._file_history_lock:
             self._file_history = value
 
-    def bind(self, project, conversation=None, session_id=None, *, active_skills=None, hook_engine=None):
+    def bind(self, project, conversation=None, session_id=None, *, active_skills=None, hook_engine=None,
+             synced: bool = False):
         if self.running:
             raise RuntimeError("不能在回复生成期间切换项目或会话")
         self.close()
@@ -86,6 +88,7 @@ class SessionController:
             self.mcp_session_grants = set()
             self.turn_id = ""
             self._turn_prepared = False
+            self._synced_with_archive = bool(synced)
             self._pending_checkpoints = []
             self.runtime = SessionRuntime(self.project, session_id or sessions.new_session_id())
             self.runtime.active_skills = active_skills
@@ -107,15 +110,23 @@ class SessionController:
             self.session_id = self.session_id or self.runtime.session_id
             self.writer = sessions.Writer(self.project, self.session_id, model=model, provider=provider)
             # A replaced/forked in-memory conversation may have no archive yet.
-            # Seed its existing prefix before the first appended message.
-            _, stored = sessions.load_session(str(self.project), self.session_id)
-            if stored.messages() != self.conversation.messages():
-                self.writer.replace_all(self.conversation.messages())
+            # Seed its existing prefix before the first appended message, skipping
+            # expensive full-archive reloads when empty or freshly synced from disk.
+            if not self.writer.had_records:
+                if self.conversation.history:
+                    self.writer.replace_all(self.conversation.messages())
+            elif not self._synced_with_archive:
+                _, stored = sessions.load_session(str(self.project), self.session_id)
+                if stored.messages() != self.conversation.messages():
+                    self.writer.replace_all(self.conversation.messages())
+            self._synced_with_archive = True
         if model:
             self.writer.model = model
         if provider:
             self.writer.provider = provider
-        self.writer.save_metadata()
+        if ((self.writer.model and self.writer.model != self.writer._recorded_model)
+                or (self.writer.provider and self.writer.provider != self.writer._recorded_provider)):
+            self.writer.save_metadata()
         return self.writer
 
     def append(self, message):
@@ -208,7 +219,11 @@ class SessionController:
         try:
             await self.flush_checkpoints()
             provider = getattr(agent, "provider", None)
-            self.ensure_writer(model=getattr(provider, "model", ""), provider=getattr(provider, "name", ""))
+            await asyncio.to_thread(
+                self.ensure_writer,
+                model=getattr(provider, "model", ""),
+                provider=getattr(provider, "name", ""),
+            )
             events = agent.run(self.conversation) if mode is None else agent.run(self.conversation, mode=mode)
             async for event in events:
                 yield event
@@ -220,7 +235,12 @@ class SessionController:
             finally:
                 self.running = False
                 provider = getattr(agent, "provider", None)
-                self.save(model=getattr(provider, "model", ""), provider=getattr(provider, "name", ""))
+                model_name = getattr(provider, "model", "")
+                provider_name = getattr(provider, "name", "")
+                try:
+                    await asyncio.to_thread(self.save, model=model_name, provider=provider_name)
+                except asyncio.CancelledError:
+                    self.save(model=model_name, provider=provider_name)
 
     def prepare_turn(self):
         if self.running:

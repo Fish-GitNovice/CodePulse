@@ -295,6 +295,8 @@ class Writer:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         _warn_sync_folder(self.path.parent)
         self._lock = threading.RLock()
+        self._dirty_sync = False
+        self.had_records = False
         self._file = self.path.open("ab")
         try:
             self._init_after_open(model, provider)
@@ -305,6 +307,7 @@ class Writer:
             raise
         if legacy is not None:
             metadata, conversation = legacy
+            self.had_records = True
             try:
                 self._write({"type": "snapshot", "messages": [_message_to_dict(m) for m in conversation.messages()],
                              "title": metadata.title, "model": metadata.model, "provider": metadata.provider},
@@ -315,13 +318,15 @@ class Writer:
 
     def _init_after_open(self, model: str, provider: str) -> None:
         self.model, self.provider = model, provider
-        stored = _load_jsonl(self.path, self.session_id, cache_write=False)[0] if self.path.stat().st_size else None
+        size = self.path.stat().st_size
+        self.had_records = bool(size)
+        stored = _load_jsonl(self.path, self.session_id, cache_write=False)[0] if size else None
         self._timestamp_floor = stored.updated_at if stored is not None else 0.0
         self._recorded_model = stored.model if stored is not None else ""
         self._recorded_provider = stored.provider if stored is not None else ""
         self._explicitly_created = stored.explicitly_created if stored is not None else False
         # A truncated crash tail must not consume the first record appended on resume.
-        if self.path.stat().st_size:
+        if size:
             with self.path.open("rb") as handle:
                 handle.seek(-1, os.SEEK_END)
                 if handle.read(1) != b"\n":
@@ -329,21 +334,28 @@ class Writer:
                     self._file.flush()
                     os.fsync(self._file.fileno())
 
-    def _write(self, record: dict, *, timestamp: float | None = None) -> None:
+    def _write(self, record: dict, *, timestamp: float | None = None, sync: bool = True) -> None:
         with self._lock:
             stamp = max(time.time() if timestamp is None else timestamp, self._timestamp_floor + .000001)
             record = {"model": self.model, "provider": self.provider, **record, "ts": stamp}
             self._file.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
-            self.flush()
+            # Flush Python/stdio buffer to OS cache immediately so concurrent
+            # readers see every appended record; defer costly NTFS fsync on hot
+            # streaming appends until flush()/replace_all()/save()/close().
+            self._file.flush()
+            self._dirty_sync = True
+            if sync:
+                os.fsync(self._file.fileno())
+                self._dirty_sync = False
             self._timestamp_floor = stamp
             self._recorded_model = record.get("model", "") or self._recorded_model
             self._recorded_provider = record.get("provider", "") or self._recorded_provider
 
-    def append(self, message: Message, model: str | None = None, is_first: bool = False) -> None:
+    def append(self, message: Message, model: str | None = None, is_first: bool = False, *, sync: bool = False) -> None:
         if model is not None:
             self.model = model
         record = _message_to_dict(message)
-        self._write(record)
+        self._write(record, sync=sync)
 
     def replace_all(self, messages: list[Message]) -> None:
         # Unlike marker + N writes, a crash cannot restore a half-written replacement.
@@ -367,11 +379,20 @@ class Writer:
     def flush(self) -> None:
         with self._lock:
             self._file.flush()
-            os.fsync(self._file.fileno())
+            if self._dirty_sync:
+                os.fsync(self._file.fileno())
+                self._dirty_sync = False
 
     def close(self) -> None:
         with self._lock:
-            self._file.close()
+            if not self._file.closed:
+                try:
+                    if self._dirty_sync:
+                        self._file.flush()
+                        os.fsync(self._file.fileno())
+                        self._dirty_sync = False
+                finally:
+                    self._file.close()
 
     def __enter__(self):
         return self

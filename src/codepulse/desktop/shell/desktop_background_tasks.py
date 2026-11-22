@@ -80,6 +80,7 @@ class BackgroundTaskBoard(QObject):
         self.active_count = 0
         self.cancel_supported = True
         self.version = 0
+        self._last_snapshot_sig = None
         self._listeners = []
         self._hub = background_hub()
         self._unsubscribe = self._hub.subscribe(self._hub_changed)
@@ -124,8 +125,17 @@ class BackgroundTaskBoard(QObject):
         return next((task for task in self.tasks if task.terminal_id == terminal_id), None)
 
     def refresh(self) -> None:
-        tasks = self._hub.snapshot(self.scope())
+        scope = self.scope()
+        tasks = self._hub.snapshot(scope)
         active = sum(1 for task in tasks if task.running)
+        sig = (
+            scope,
+            tuple((task.terminal_id, task.status, bool(task.running), getattr(task, "ended_at", None)) for task in tasks),
+        )
+        # Skip idle 700ms redraws when nothing is running and the snapshot is unchanged.
+        if active == 0 and sig == getattr(self, "_last_snapshot_sig", None):
+            return
+        self._last_snapshot_sig = sig
         self.tasks, self.active_count = tasks, active
         self.version += 1
         for listener in list(self._listeners):
@@ -257,15 +267,24 @@ class BackgroundTaskRow(QWidget):
         self._refresh_icon()
 
     def update_view(self, view) -> None:
-        self._refresh_icon()
+        icon_key = (theme.is_dark(), self.devicePixelRatioF())
+        if getattr(self, "_icon_key", None) != icon_key:
+            self._icon_key = icon_key
+            self._refresh_icon()
         self._running = bool(view.running)
-        self.status.setText(status_text(view))
+        status = status_text(view)
+        if self.status.text() != status:
+            self.status.setText(status)
+        title = short_title(view)
         # 行还没被布局过时 width() 是 0，用面板宽度兜底，免得首帧把标题截成一个字。
         width = self.width() or self.capsule.width() or 320
-        available = max(40, width - self.status.sizeHint().width() - 56)
-        metrics = QFontMetrics(self.name.font())
-        self.name.setText(metrics.elidedText(short_title(view), Qt.TextElideMode.ElideRight, available))
-        self.setAccessibleName(f"后台任务：{short_title(view)}，{status_text(view)}")
+        elide_key = (title, status, width)
+        if getattr(self, "_elide_key", None) != elide_key:
+            self._elide_key = elide_key
+            available = max(40, width - self.status.sizeHint().width() - 56)
+            metrics = QFontMetrics(self.name.font())
+            self.name.setText(metrics.elidedText(title, Qt.TextElideMode.ElideRight, available))
+            self.setAccessibleName(f"后台任务：{title}，{status}")
         self.cancel_button.setVisible(self._running and self.board.cancel_supported and self.underMouse())
 
     def enterEvent(self, event):

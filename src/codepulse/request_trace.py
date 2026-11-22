@@ -41,6 +41,15 @@ def effective_generation(kwargs):
     return values
 
 
+def _same_value(left, right) -> bool:
+    if left is right:
+        return True
+    try:
+        return left == right
+    except Exception:
+        return False
+
+
 def record_transport(request, kwargs, protocol):
     # Match the SDK's final body merge, including any late extra_body override.
     extra = kwargs.get('extra_body')
@@ -50,11 +59,19 @@ def record_transport(request, kwargs, protocol):
     recorder = getattr(request, 'audit', None)
     if recorder is not None:
         # Fingerprint the effective payload; never persist prompt or tool contents.
+        trace = getattr(recorder, '_trace', None)
+        system_val = effective.get('system', effective.get('instructions', ''))
+        tools_val = effective.get('tools', [])
+        if trace is not None:
+            prefix_hash = trace._cached_prefix_digest(system_val, tools_val)
+            input_hashes = trace._cached_input_digests(inputs)
+        else:
+            prefix_hash = digest({'system': system_val, 'tools': tools_val})
+            input_hashes = [digest(item) for item in inputs]
         recorder('transport', protocol=protocol, generation=effective_generation(effective),
                  images=images,
-                 prefix_hash=digest({'system': effective.get('system', effective.get('instructions', '')),
-                                     'tools': effective.get('tools', [])}),
-                 input_hashes=[digest(item) for item in inputs])
+                 prefix_hash=prefix_hash,
+                 input_hashes=input_hashes)
     # All three adapters call this before issuing their HTTP request. A lost
     # image must be an explicit local error, not an ordinary text-only answer.
     if images['missing']:
@@ -69,15 +86,58 @@ class TurnTrace:
         self.provider, self.model, self.origin = provider, model, origin
         self.context = context or {}
         self._previous_transport = None
+        self._dir_ready = False
+        self._tools_meta_cache = None
+        self._prefix_digest_cache = None
+        self._last_input_items = None
+        self._last_input_digests = None
         self.metrics = (TurnMetrics(metrics_directory, self.turn_id, provider=provider, model=model, origin=origin)
                         if metrics_directory is not None else None)
+
+    def _cached_prefix_digest(self, system_val, tools_val) -> str:
+        cached = self._prefix_digest_cache
+        if cached is not None and _same_value(cached[0], system_val) and _same_value(cached[1], tools_val):
+            return cached[2]
+        value = digest({'system': system_val, 'tools': tools_val})
+        self._prefix_digest_cache = (system_val, tools_val, value)
+        return value
+
+    def _cached_input_digests(self, inputs) -> list[str]:
+        if not isinstance(inputs, list):
+            return [digest(item) for item in inputs]
+        prev_items = self._last_input_items
+        prev_hashes = self._last_input_digests
+        hashes: list[str] = []
+        if prev_items is not None and prev_hashes is not None:
+            prev_len = len(prev_items)
+            for idx, item in enumerate(inputs):
+                if idx < prev_len and _same_value(prev_items[idx], item):
+                    hashes.append(prev_hashes[idx])
+                else:
+                    hashes.append(digest(item))
+        else:
+            hashes = [digest(item) for item in inputs]
+        self._last_input_items = list(inputs)
+        self._last_input_digests = hashes
+        return hashes
+
+    def _cached_tools_meta(self, tools) -> list[dict]:
+        cached = self._tools_meta_cache
+        if cached is not None and _same_value(cached[0], tools):
+            return cached[1]
+        meta = [{'name': t['name'], 'schema_hash': digest(t.get('input_schema', {})),
+                 'definition_hash': digest(t)} for t in tools]
+        self._tools_meta_cache = (list(tools), meta)
+        return meta
 
     def write(self, event, **values):
         record = {'version': 1, 'time': time.time(), 'turn_id': self.turn_id,
                   'provider': self.provider, 'model': self.model, 'origin': self.origin,
                   'event': event, **values}
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+            if not self._dir_ready:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self._dir_ready = True
             with self.path.open('a', encoding='utf-8') as stream:
                 stream.write(json.dumps(record, ensure_ascii=False)+'\n')
         except (OSError, TypeError, ValueError):
@@ -99,8 +159,7 @@ class TurnTrace:
                    message_count=len(request.messages),
                    images={'attached': sum(len(m.images) for m in request.messages if m.role == 'user'),
                            'tool_results': sum(r.image is not None for m in request.messages for r in m.tool_results)},
-                   tools=[{'name': t['name'], 'schema_hash': digest(t.get('input_schema', {})),
-                           'definition_hash': digest(t)} for t in request.tools],
+                   tools=self._cached_tools_meta(request.tools),
                    tool_policy=self.context.get('tool_policy', {}),
                    ui_workflow={key: value for key, value in self.context.get('ui_workflow', {}).items()
                                 if (key in {'active', 'game'} and type(value) is bool)
@@ -131,5 +190,6 @@ class TurnTrace:
                     fields['shared_input_items'] = shared
                 self._previous_transport = (prefix, hashes)
             self.write(event, request_id=request_id, iteration=iteration, **fields)
+        record._trace = self
         request.audit = record
         return record

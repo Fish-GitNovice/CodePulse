@@ -97,7 +97,7 @@ def test_sidebar_move_reflows_history_at_the_final_reading_width_once(window, qa
         original(width)
 
     monkeypatch.setattr(row, 'set_width', reflow)
-    window.navigation_resize._present(False, 268 + delta)
+    window.navigation_resize._present(False, window.navigation_resize.DEFAULT_WIDTH + delta)
     window._layout_stage()
     settle(qapp)
     assert widths == [view.viewport().width()]

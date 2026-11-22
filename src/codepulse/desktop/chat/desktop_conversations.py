@@ -496,20 +496,46 @@ class DesktopConversationView:
 
     def _drain(self):
         # Yield to input/paint/cancellation even if the producer continuously
-        # fills the queue. The existing periodic timer resumes in-order work.
+        # fills the queue. Active drains use short coalesced slices and stop
+        # the timer cleanly when idle instead of polling at 25 Hz forever.
         w = self.window
         transcript = w.transcript
+        lock = getattr(w, "_drain_wake_lock", None)
+        if lock is not None:
+            with lock:
+                w._drain_wake_pending = False
         transcript._stream_batch = True
+        self._draining = True
+        self._refresh_pending = False
         try:
             self._drain_batch(time.monotonic() + .008)
         finally:
+            self._draining = False
+            refresh_pending = self._refresh_pending
+            self._refresh_pending = False
             transcript._stream_batch = False
             w.transcript._stream_batch = False
+            end_batch = getattr(transcript, "end_stream_batch", None)
+            if callable(end_batch):
+                end_batch()
+            if refresh_pending:
+                w._refresh_sessions()
+            timer = getattr(w, "_drain_timer", None)
+            if timer is not None and not getattr(w, "_closing", False):
+                runs = getattr(w, "session_runs", None)
+                has_backlog = (not w.messages.empty()) or bool(runs is not None and runs.replay)
+                if has_backlog:
+                    timer.start(8)
+                elif w.busy or (runs is not None and runs.runs):
+                    timer.start(30)
+                else:
+                    timer.stop()
 
     def _drain_batch(self, deadline):
         w = self.window
-        for _ in range(256):
-            if time.monotonic() >= deadline:
+        foreground_count = 0
+        for _ in range(1024):
+            if foreground_count >= 256 or time.monotonic() >= deadline:
                 return
             try:
                 runs = getattr(w, "session_runs", None)
@@ -524,6 +550,7 @@ class DesktopConversationView:
                 elif isinstance(item, events.PreviewRequested):
                     item.reject('preview_scope_changed')
                 continue
+            foreground_count += 1
             if isinstance(item, events.PreviewRequested):
                 if not item.future.done():
                     try:

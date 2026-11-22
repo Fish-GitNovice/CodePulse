@@ -47,7 +47,7 @@ class ModelConfigWatch(QObject):
         self.watcher.directoryChanged.connect(self._schedule)
         # Also covers missed native notifications and not-yet-created parents.
         self.poll = QTimer(self)
-        self.poll.setInterval(1000)
+        self.poll.setInterval(4000)
         self.poll.timeout.connect(self.check_now)
         self.reset()
         self.poll.start()
@@ -102,11 +102,11 @@ class ModelConfigWatch(QObject):
         self._seen = self._signature()
 
     def check_now(self):
-        if self._closed:
+        if self._closed or self.host.busy or self.host._input_locked:
             return
         self._sync_paths()
         current = self._signature()
-        if current == self._seen or self.host.busy or self.host._input_locked:
+        if current == self._seen:
             return
         # Remember invalid revisions too: report once, retry on the next edit.
         self._seen = current

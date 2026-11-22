@@ -117,7 +117,10 @@ class Conversation:
     def _notify(self, callback, value) -> None:
         if callback is not None:
             try:
-                callback(deepcopy(value))
+                # Internal persistence listeners (SessionController / Writer) only read
+                # messages to serialize JSON; shallow-copying lists isolates container edits
+                # without deep-copying multi-megabyte histories on every compaction/append.
+                callback(list(value) if isinstance(value, list) else value)
             except Exception:
                 logging.getLogger(__name__).warning("会话持久化失败", exc_info=True)
 

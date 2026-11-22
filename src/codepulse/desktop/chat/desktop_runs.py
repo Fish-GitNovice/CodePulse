@@ -12,15 +12,62 @@ import logging
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MethodType
 
 from PySide6.QtCore import QSignalBlocker
 
+from codepulse.agent import ToolPhase
 from codepulse.desktop import desktop_events as events
 from codepulse.desktop.shell.desktop_loop import TurnRunner
 from codepulse.desktop.chat.desktop_session_cache import history_version, session_key
 from codepulse.session.controller import SessionController, SessionHost
+
+
+def _is_plain_text_event(ev) -> bool:
+    return bool(
+        getattr(ev, "text", "")
+        and not (
+            ev.thinking or ev.tool is not None or ev.commit or ev.done or ev.err is not None
+            or ev.iteration or ev.input_tokens or ev.output_tokens or ev.stop_reason
+            or ev.cache_read or ev.cache_write or ev.reset_text or ev.compact is not None
+            or ev.notice or ev.notice_kind or ev.retry is not None or ev.outcome or ev.text_done
+            or ev.user_message or ev.user_history_index != -1 or ev.steering_id
+            or ev.plan is not None or ev.usage_by_category is not None
+            or ev.context_used or ev.context_size
+        )
+    )
+
+
+def _is_plain_thinking_event(ev) -> bool:
+    return bool(
+        getattr(ev, "thinking", "")
+        and not (
+            ev.text or ev.tool is not None or ev.commit or ev.done or ev.err is not None
+            or ev.iteration or ev.input_tokens or ev.output_tokens or ev.stop_reason
+            or ev.cache_read or ev.cache_write or ev.reset_text or ev.compact is not None
+            or ev.notice or ev.notice_kind or ev.retry is not None or ev.outcome or ev.text_done
+            or ev.user_message or ev.user_history_index != -1 or ev.steering_id
+            or ev.plan is not None or ev.usage_by_category is not None
+            or ev.context_used or ev.context_size
+        )
+    )
+
+
+def _is_plain_requested_tool_event(ev) -> bool:
+    tool = getattr(ev, "tool", None)
+    return bool(
+        tool is not None and tool.phase == ToolPhase.REQUESTED
+        and not (
+            ev.text or ev.thinking or ev.commit or ev.done or ev.err is not None
+            or ev.iteration or ev.input_tokens or ev.output_tokens or ev.stop_reason
+            or ev.cache_read or ev.cache_write or ev.reset_text or ev.compact is not None
+            or ev.notice or ev.notice_kind or ev.retry is not None or ev.outcome or ev.text_done
+            or ev.user_message or ev.user_history_index != -1 or ev.steering_id
+            or ev.plan is not None or ev.usage_by_category is not None
+            or ev.context_used or ev.context_size
+        )
+    )
 
 
 # Resources and UI state that belong to one session, rather than one window.
@@ -375,6 +422,29 @@ class DesktopRuns:
 
     def owns_page(self, transcript):
         return any(run.page is not None and run.page.transcript is transcript for run in self.runs.values())
+
+    def _append_pending(self, run, item):
+        """Coalesce high-frequency background deltas so restoring a long run stays fast."""
+        if isinstance(item, events.ModelEvent) and run.pending:
+            last = run.pending[-1]
+            if isinstance(last, events.ModelEvent):
+                prev_ev, curr_ev = last.event, item.event
+                if _is_plain_text_event(prev_ev) and _is_plain_text_event(curr_ev):
+                    run.pending[-1] = events.ModelEvent(
+                        replace(prev_ev, text=prev_ev.text + curr_ev.text), scope=item.scope
+                    )
+                    return
+                if _is_plain_thinking_event(prev_ev) and _is_plain_thinking_event(curr_ev):
+                    run.pending[-1] = events.ModelEvent(
+                        replace(prev_ev, thinking=prev_ev.thinking + curr_ev.thinking), scope=item.scope
+                    )
+                    return
+                if _is_plain_requested_tool_event(prev_ev) and _is_plain_requested_tool_event(curr_ev):
+                    if (prev_ev.tool.tool_id == curr_ev.tool.tool_id
+                            and prev_ev.tool.approval_status == curr_ev.tool.approval_status):
+                        run.pending[-1] = item
+                        return
+        run.pending.append(item)
 
     def route(self, item):
         """Buffer only events whose complete immutable identity is still owned."""
