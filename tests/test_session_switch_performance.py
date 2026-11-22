@@ -543,3 +543,31 @@ def test_large_session_arrives_with_its_token_total_warmed(window, qapp):
     started = perf_counter()
     total = conversation.estimate_tokens()
     assert total > 0 and perf_counter() - started < 0.02
+
+
+def test_cross_project_session_open_avoids_duplicate_project_and_skill_setup(window, qapp, monkeypatch, tmp_path):
+    """跨项目打开目标会话时不该白建空会话并把项目列表与技能目录连扫两遍。"""
+    other = tmp_path / "other_project"
+    other.mkdir()
+    conv = Conversation()
+    conv.add_user("你好")
+    conv.add_assistant("在。")
+    save_session(str(other), "cross-1", conv, title="跨项目会话")
+
+    calls = {"new_chat": 0, "refresh_projects": 0, "setup_skills": 0}
+    orig_new_chat = window.new_chat
+    orig_refresh_projects = window._refresh_projects
+    orig_setup_skills = window._setup_skills
+
+    monkeypatch.setattr(window, "new_chat", lambda *a, **kw: (calls.__setitem__("new_chat", calls["new_chat"] + 1), orig_new_chat(*a, **kw))[1])
+    monkeypatch.setattr(window, "_refresh_projects", lambda *a, **kw: (calls.__setitem__("refresh_projects", calls["refresh_projects"] + 1), orig_refresh_projects(*a, **kw))[1])
+    monkeypatch.setattr(window, "_setup_skills", lambda *a, **kw: (calls.__setitem__("setup_skills", calls["setup_skills"] + 1), orig_setup_skills(*a, **kw))[1])
+
+    window.conversation_view._request_session_open(other, "cross-1", title="跨项目会话", from_sidebar=True)
+    qapp.processEvents()
+
+    assert window.project == other.resolve()
+    assert window.session_id == "cross-1"
+    assert calls["new_chat"] == 0
+    assert calls["refresh_projects"] == 0
+    assert calls["setup_skills"] == 1

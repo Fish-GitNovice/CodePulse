@@ -156,7 +156,7 @@ class DesktopConversationView:
         self._loader = LatestSessionLoader()
         self._navigation_timer = QTimer(self._session_load_bridge)
         self._navigation_timer.setSingleShot(True)
-        self._navigation_timer.setInterval(40)
+        self._navigation_timer.setInterval(16)
         self._navigation_timer.timeout.connect(self._open_queued_selection)
         self._pending_selection = None
         self._staged_restore = None
@@ -1611,7 +1611,7 @@ class DesktopConversationView:
         if not valid:
             self._cancel_staged_restore()
             return
-        deadline = time.perf_counter() + .006
+        deadline = time.perf_counter() + .014
         try:
             while time.perf_counter() < deadline:
                 next(job["iterator"])
@@ -1693,7 +1693,7 @@ class DesktopConversationView:
         # （用户报的"每次切换对话整个界面闪一下"就是这么来的）。
         switched = project != w.project
         if switched:
-            w._set_project(project, opened=True, silent=True, reveal_in_sidebar=False)
+            w._set_project(project, opened=True, silent=True, reveal_in_sidebar=False, for_session=True)
             if w.busy or w.project != project:
                 w._set_status(f"无法打开会话：项目 {project} 切换失败")
                 return False
@@ -1808,7 +1808,7 @@ class DesktopConversationView:
         job = self._tail_restore
         if job is None or self._closed:
             return
-        deadline = time.perf_counter() + .006
+        deadline = time.perf_counter() + .014
         try:
             while time.perf_counter() < deadline:
                 next(job["iterator"])

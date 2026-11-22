@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
+from codepulse.desktop.theme.desktop_ui import draw_hairline
 from codepulse.desktop.theme.desktop_typography import set_ui_height, set_ui_size, text_font
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, PopupToggle, popup_open
 from codepulse.desktop.theme.desktop_tooltip import anchored_position
@@ -483,14 +484,16 @@ class DocumentPreview(RevealScrollAreaMixin, QTextBrowser):
         from codepulse.desktop.chat.desktop_chat_code import PRIORITY_TIER_PROP
         from codepulse.desktop.chat.desktop_markdown import RULE_BLOCK
         tier_tokens = {'high': 'danger', 'medium': 'warning', 'low': 'faint'}
-        block = self.cursorForPosition(self.viewport().rect().topLeft()).block()
+        clip_top = dirty.top()
+        clip_bottom = dirty.bottom()
+        block = self.cursorForPosition(QPoint(0, max(0, clip_top))).block()
         with QPainter(self.viewport()) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             while block.isValid():
                 bounds = layout.blockBoundingRect(block).translated(-offset_x, -offset_y)
-                if bounds.top() > self.viewport().height():
+                if bounds.top() > clip_bottom:
                     break
-                if bounds.bottom() >= 0:
+                if bounds.bottom() >= clip_top:
                     style = block.blockFormat()
                     tier = style.property(PRIORITY_TIER_PROP)
                     if style.intProperty(QTextFormat.Property.BlockQuoteLevel):

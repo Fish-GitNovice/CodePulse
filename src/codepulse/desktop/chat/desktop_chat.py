@@ -1807,7 +1807,8 @@ class ProcessHeader(QWidget):
     def paintEvent(self, event):
         if self.property('completed'):
             with QPainter(self) as painter:
-                ui.draw_hairline(painter, 0, self.height() - 1, self.width())
+                ui.draw_hairline(painter, 0, self.height() - 1, self.width(),
+                                 color=theme.token('line_strong'))
 
 
 class ActivityDisclosure(ContentHitButton):

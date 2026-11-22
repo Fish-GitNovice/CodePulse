@@ -553,16 +553,6 @@ class CodeCardMixin:
                 if tier:
                     layout.setProperty(PRIORITY_TIER_PROP, tier)
                     layout.setLeftMargin(max(10, round(self.font_size * .68)))
-                elif level == 2 and not (at_start and block.position() == start):
-                    previous = block.previous()
-                    while previous.isValid() and not previous.text().strip():
-                        previous = previous.previous()
-                    if not previous.isValid() and document is not self.body.document():
-                        previous = self.body.document().lastBlock()
-                        while previous.isValid() and not previous.text().strip():
-                            previous = previous.previous()
-                    if previous.isValid() and previous.blockFormat().headingLevel() not in (1, 2):
-                        layout.setProperty(MAJOR_DIVIDER_PROP, True)
                 # Markdown's relative FontSizeAdjustment wins over pixel size.
                 # Remove it from each run, preserving links and inline emphasis.
                 runs = []

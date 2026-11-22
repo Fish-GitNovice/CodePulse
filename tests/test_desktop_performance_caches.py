@@ -105,7 +105,7 @@ def test_startup_warms_chromium_after_handoff_only(app, monkeypatch, tmp_path, a
     from codepulse.desktop.shell import desktop_startup_geometry
     from codepulse.desktop.settings import desktop_settings
 
-    timers, warmed, terminals = [], [], []
+    timers, warmed, terminals, chats = [], [], [], []
     monkeypatch.setattr(desktop_glass.QTimer, 'singleShot',
                         lambda delay, *args: timers.append((delay, args[-1])))
     monkeypatch.setattr(desktop_workspace_browser, 'prewarm_web_engine', lambda: warmed.append(True))
@@ -120,6 +120,8 @@ def test_startup_warms_chromium_after_handoff_only(app, monkeypatch, tmp_path, a
             super().__init__()
             self._settings = settings
             self.file_workspace = SimpleNamespace(warm_terminal=lambda: terminals.append(True))
+        def warm_chat_surface(self):
+            chats.append(True)
 
     monkeypatch.setattr(desktop_glass, 'SilverDesktopApp', Window)
 
@@ -136,6 +138,7 @@ def test_startup_warms_chromium_after_handoff_only(app, monkeypatch, tmp_path, a
         desktop_glass.main(startup_splash=splash)
         assert bool(warmed) is not animated
         assert bool(terminals) is not animated
+        assert bool(chats) is not animated
         if animated:
             callback = next(cb for delay, cb in timers if delay == 1500)
             callback()
@@ -145,6 +148,7 @@ def test_startup_warms_chromium_after_handoff_only(app, monkeypatch, tmp_path, a
             timers[-1][1]()
             assert warmed == [True]
             assert terminals == [True]
+            assert chats == [True]
     finally:
         splash.close()
         if hasattr(splash, 'window'):

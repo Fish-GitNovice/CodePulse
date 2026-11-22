@@ -6355,8 +6355,53 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._settings.remove(self._project_session_key(self.project))
         self._finish_project_restore()
 
+    def warm_chat_surface(self):
+        """启动后闲时预热一次富文本行、字体枚举与 Markdown 解析，消除首次打开会话的冷启动卡顿。"""
+        if getattr(self, "_chat_warmed", False):
+            return
+        self._chat_warmed = True
+        from codepulse.desktop.chat import desktop_clarification  # noqa: F401
+        from codepulse.desktop.chat.desktop_chat import ChatMessage, ChatTranscript
+
+        scratch = ChatTranscript()
+        scratch.hide()
+        try:
+            scratch.apply_appearance(self._appearance_preferences)
+            row = ChatMessage("assistant", "", scratch, historical=True,
+                              appearance=self._appearance_preferences)
+            row.add_activity()
+            row.stream.begin_history()
+            row.append("`ok`")
+            row.stream.finish()
+        finally:
+            scratch.deleteLater()
+
+    def _prepare_for_session_switch(self):
+        """跨项目切到目标会话前，原地复位旧会话的瞬态字段，避免白建一套空对话与技能目录。"""
+        self._close_settings_page()
+        self._end_session_hooks_for_switch()
+        self._cancel_message_edit(restore=False)
+        self.memory_manager = MemoryManager(self.project)
+        self.instruction_text = load_instructions(self.project)
+        self.session_id = None
+        self._session_ended = False
+        self._session_hooks_started = False
+        self._turn_attachment_context = ""
+        self._turn_stage = self._last_error = self._turn_outcome = ""
+        self._steering_segments.clear()
+        self._steering_rows.clear()
+        self._steering_cut.clear()
+        self._stopped = self._input_locked = False
+        self._pending_prompt_queue.clear()
+        self._drop_pending_guidance()
+        self.input.clear()
+        self.sessions_box.clearSelection()
+        menu = getattr(self, "permission_menu", None)
+        if menu is not None:
+            QTimer.singleShot(0, menu, lambda: menu.review_pending(automatic=True))
+
     def _set_project(self, project: Path, *, opened: bool, silent: bool = False,
-                     reveal_in_sidebar: bool = True):
+                     reveal_in_sidebar: bool = True, for_session: bool = False):
         # `opened` 原本决定要不要在输入框里显示「当前工作文件夹」胶囊。那个胶囊已经删掉
         # （它把系统已知的项目回显进输入框，而输入框的内容是要发给 agent 的），所以这个
         # 参数现在不再影响界面；保留签名是因为调用点很多（侧栏 / 顶部菜单 / 测试）。
@@ -6412,7 +6457,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 navigation.save_expanded()
         self._settings.setValue("chat/project_unselected", self.selected_project is None)
         self.goal_text = str(self._settings.value(self._goal_key(project), ""))
-        self._refresh_projects()
+        if not for_session:
+            self._refresh_projects()
+        elif getattr(self, "sidebar_navigation", None) is None:
+            self.project_registry.persist()
         self._sync_workspace_picker()
         self._refresh_attachments()
         if changed:
@@ -6437,7 +6485,10 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 self._adopt_remembered_catalogue()
             self._rebuild_provider_menu()
             self._restore_preferences()
-            self.new_chat(silent=silent)
+            if for_session:
+                self._prepare_for_session_switch()
+            else:
+                self.new_chat(silent=silent)
             self._setup_worktree()
             self._setup_subagents()
             if not silent:
@@ -6664,11 +6715,15 @@ def main(*, account_store=None, startup_splash=None):
         app.processEvents()
         # With animated startup the terminal renders on its first actual use.
         workspace_panel = getattr(window, "file_workspace", None)
-        if not animated_startup and workspace_panel is not None:
-            workspace_panel.warm_terminal()
-            warm_html = getattr(workspace_panel, "warm_html_preview", None)
-            if callable(warm_html):
-                warm_html()
+        if not animated_startup:
+            if workspace_panel is not None:
+                workspace_panel.warm_terminal()
+                warm_html = getattr(workspace_panel, "warm_html_preview", None)
+                if callable(warm_html):
+                    warm_html()
+            warm_chat = getattr(window, "warm_chat_surface", None)
+            if callable(warm_chat):
+                warm_chat()
 
         from codepulse.desktop.shell.desktop_startup_geometry import prepare_startup_geometry
         prepare_startup_geometry(window, window._settings, screen=splash.screen())
@@ -6685,6 +6740,9 @@ def main(*, account_store=None, startup_splash=None):
                 prewarm_web_engine()
                 if workspace_panel is not None:
                     workspace_panel.warm_terminal()
+                warm_chat = getattr(window, "warm_chat_surface", None)
+                if callable(warm_chat):
+                    warm_chat()
             QTimer.singleShot(1500, window, deferred_prewarm)
         from codepulse.desktop.settings.desktop_appearance_audit import record_appearance_event
 

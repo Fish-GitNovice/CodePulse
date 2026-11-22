@@ -435,8 +435,10 @@ def test_priority_tiers_chapter_hairlines_blockquotes_and_list_alignment(streame
     assert by_text['低优先级'].blockFormat().property(PRIORITY_TIER_PROP) == 'low'
     assert by_text['高优先级'].blockFormat().leftMargin() >= 10
     assert not by_text['分级检查结果'].blockFormat().property(PRIORITY_TIER_PROP)
-    assert by_text['分级检查结果'].blockFormat().boolProperty(MAJOR_DIVIDER_PROP)
-    assert by_text['下一步建议'].blockFormat().boolProperty(MAJOR_DIVIDER_PROP)
+    assert not by_text['分级检查结果'].blockFormat().boolProperty(MAJOR_DIVIDER_PROP)
+    assert not by_text['下一步建议'].blockFormat().boolProperty(MAJOR_DIVIDER_PROP)
+    assert by_text['分级检查结果'].blockFormat().topMargin() == round(15 * typography.CHAT_HEADING_LIFT_RATIO)
+    assert by_text['下一步建议'].blockFormat().topMargin() == round(15 * typography.CHAT_HEADING_LIFT_RATIO)
 
     quote = by_text['注意：仅基于静态配置核对。']
     assert quote.blockFormat().leftMargin() == typography.quote_indent_width(15)
