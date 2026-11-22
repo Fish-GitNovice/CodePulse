@@ -854,8 +854,8 @@ class _DeferredWebResize(QObject):
     before revealing after a sync or expand eliminates both desktop leaks and drag FBO thrash.
     """
 
-    SETTLE_WAIT_MS = 110
-    CATCHUP_INTERVAL_MS = 380
+    SETTLE_WAIT_MS = 90
+    CATCHUP_INTERVAL_MS = 180
     READY_POLL_MS = 56
     READY_CAP_MS = 450
 
@@ -949,19 +949,14 @@ class _DeferredWebResize(QObject):
             return
         if view.size() == self._owner.size():
             return
-        widening = self._owner.width() > view.width() or self._owner.height() > view.height()
-        if widening:
-            self._begin_commit_overlay()
+        # Keep WebGL/video playback live and unblocked during active drag:
+        # never pin a static LiveResizeFrame or stall the GUI thread with grabFramebuffer().
+        # HtmlPreview/BrowserPages opaque canvas backing + clearColor cover any uncovered edge.
         self._holding = False
         self._set_hold(False)
         self._sync_geometry()
-        if widening and self._freeze._active:
-            guard = getattr(view, '_backdrop_guard', None)
-            self._wait_paint_seq = guard.paint_seq if guard is not None else 0
-            self._await_ready(keep_holding_after=True)
-        else:
-            self._holding = True
-            self._set_hold(True)
+        self._holding = True
+        self._set_hold(True)
 
     def end_drag(self):
         was_dragging = self._dragging
@@ -974,18 +969,11 @@ class _DeferredWebResize(QObject):
         if not was_dragging or view is None or not view.isVisible():
             self._abort_hold()
             return
-        if view.size() == self._owner.size():
-            self._holding = False
-            self._set_hold(False)
-            self._freeze.end()
-            return
-        self._begin_commit_overlay()
         self._holding = False
         self._set_hold(False)
-        self._sync_geometry()
-        guard = getattr(view, '_backdrop_guard', None)
-        self._wait_paint_seq = guard.paint_seq if guard is not None else 0
-        self._await_ready(keep_holding_after=False)
+        if view.size() != self._owner.size():
+            self._sync_geometry()
+        self._freeze.end()
 
     def begin_expand(self):
         view = self._get_view()
