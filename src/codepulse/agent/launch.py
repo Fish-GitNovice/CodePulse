@@ -21,7 +21,7 @@ from ..hook import Engine as HookEngine
 from ..llm import Provider
 from ..permission import PermissionEngine, PermissionPrompt
 from ..tool import Registry
-from . import MAX_ITERATIONS, Agent, Origin
+from . import MAX_ITERATIONS, Agent, Event, Origin
 from .context import current_caller
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -47,7 +47,7 @@ class ForkLaunchOpts:
     hook_engine: HookEngine | None = None
     max_iterations: int = MAX_ITERATIONS
     cwd: str | None = None
-    events: asyncio.Queue | None = None
+    events: asyncio.Queue[Event] | None = None
     origin: Origin = "fork"
     denied_tools: list[str] = field(default_factory=list)
     runtime: "SessionRuntime | None" = None

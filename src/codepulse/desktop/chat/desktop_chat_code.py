@@ -358,15 +358,17 @@ class CodeCardMixin:
                     self._framed_prefix_cache = None
             else:
                 source = self._md_text
-            self._markdown_stream.render(source, done=done, live=live)
-            reflow_tables(self.body.document(), self.body.lineWrapColumnOrWidth(), self._body_font())
-            self._style_markdown(self._md_start, self._md_end)
+            plain_tail = self._markdown_stream.render(source, done=done, live=live)
+            if not plain_tail:
+                reflow_tables(self.body.document(), self.body.lineWrapColumnOrWidth(), self._body_font())
+                self._style_markdown(self._md_start, self._md_end)
         finally:
             cursor.endEditBlock()
             self._in_md_append = False
         cursor.setPosition(self._md_end)
         self.body.setTextCursor(cursor)
-        self._refresh_code_overlays()
+        if not plain_tail or not self._generating:
+            self._refresh_code_overlays()
 
     _LIST_START_RE = re.compile(r'^([ \t]*)(?:[-*+]|(\d+)[.)])[ \t]+')
     _ATX_HEADING_RE = re.compile(r'^[ \t]{0,3}#{1,6}[ \t]+')

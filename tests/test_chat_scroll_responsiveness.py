@@ -34,21 +34,35 @@ def test_scrolling_unchanged_history_does_not_restyle_descendants(window, qapp, 
                for row in view._visible_messages())
 
 
-@pytest.mark.parametrize('field,value', [('stream_animation', False), ('show_elapsed', False)])
-def test_lazy_appearance_refresh_applies_a_changed_signature_once(window, qapp, monkeypatch, field, value):
+@pytest.mark.parametrize('field,value,expects_theme_refresh', [
+    ('stream_animation', False, False),
+    ('show_elapsed', False, False),
+    ('theme', 'dark', True),
+])
+def test_lazy_appearance_refresh_applies_a_changed_signature_once(window, qapp, monkeypatch, field, value,
+                                                                   expects_theme_refresh):
     view, _ = populate(window, qapp, tools=0)
     view.verticalScrollBar().setValue(view.verticalScrollBar().maximum() // 2)
     settle(qapp)
     row = next(view._visible_messages())
     # Simulate an offscreen row becoming visible after its preference changed.
-    row._appearance_signature = message_appearance_signature(replace(view.appearance, **{field: value}))
+    if field == 'theme':
+        sig = message_appearance_signature(view.appearance)
+        other_theme = theme.DARK if sig[0] == theme.LIGHT else theme.LIGHT
+        row._appearance_signature = (other_theme, *sig[1:])
+    else:
+        row._appearance_signature = message_appearance_signature(replace(view.appearance, **{field: value}))
     refresh = Mock(wraps=theme.refresh_widgets)
+    apply_row = Mock(wraps=row.apply_appearance)
     monkeypatch.setattr(theme, 'refresh_widgets', refresh)
+    monkeypatch.setattr(row, 'apply_appearance', apply_row)
     view._sync_visible_appearance()
-    assert refresh.call_count == 1
+    assert apply_row.call_count == 1
+    assert refresh.call_count == (1 if expects_theme_refresh else 0)
     assert row._appearance_signature == message_appearance_signature(view.appearance)
     view._sync_visible_appearance()
-    assert refresh.call_count == 1
+    assert apply_row.call_count == 1
+    assert refresh.call_count == (1 if expects_theme_refresh else 0)
 
 
 def test_visible_row_lookup_reads_current_geometry_without_scanning_history():

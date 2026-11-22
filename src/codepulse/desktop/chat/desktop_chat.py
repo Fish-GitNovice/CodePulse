@@ -5358,7 +5358,7 @@ class ChatTranscript(QScrollArea):
                     sync_fields.add('theme')
                 if font_changed:
                     sync_fields.update(('chat_font_size', 'chat_font_family'))
-                apply_fields = sync_fields or None
+                apply_fields = sync_fields
             if scaling is not None:
                 scaling.hold()
             try:

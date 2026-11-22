@@ -125,7 +125,8 @@ def adapt(notification: dict, state=None, *, decoded_output: str = '') -> list[C
     if method == 'turn/completed':
         turn = p['turn']
         events = [{'t': 'error', 'message': turn['error']['message']}] if turn.get('error') else []
-        reason = {'completed': 'end_turn', 'interrupted': 'interrupted', 'failed': 'error'}[turn['status']]
+        # 上游新增状态字符串时按异常收尾降级，而不是让 KeyError 炸掉适配线程。
+        reason = {'completed': 'end_turn', 'interrupted': 'interrupted', 'failed': 'error'}.get(turn['status'], 'error')
         return events+[{'t': 'turn.end', 'reason': reason}]
     if method == 'error':
         events = [{'t': 'error', 'message': p['error']['message']}]

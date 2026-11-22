@@ -89,6 +89,10 @@ STREAM_RETRY_MAX_DELAY = 30.0
 TRUNCATION_MAX_RETRIES = 2
 PLAN_REMINDER_INTERVAL = 4
 MAX_ITERATIONS_NOTICE = "已达到自动执行轮次上限，已停止继续调用工具。"
+
+# 包内跨模块（launch / agent_tool）与 tool 包经 deferred import 使用的公开面：
+# mypy strict 的隐式再导出已关闭，这些名字必须显式声明导出。
+__all__ = ["Agent", "MaxTurnsReached", "Origin", "MAX_ITERATIONS"]
 # Backward-compatible alias for older callers.
 LIMIT_NOTICE = MAX_ITERATIONS_NOTICE
 UNKNOWN_TOOL_NOTICE = "连续多次请求了不存在或不可用的工具，已停止自动执行。"

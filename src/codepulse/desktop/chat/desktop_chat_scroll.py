@@ -67,8 +67,11 @@ class SmoothWheelScroll(QObject):
             self.stop()
 
     def eventFilter(self, watched, event):
+        bar = getattr(self, 'bar', None)
+        if bar is None:
+            return False
         kind = event.type()
-        if watched is self.bar and kind == QEvent.Type.Wheel:
+        if watched is bar and kind == QEvent.Type.Wheel:
             return self.wheel(event)
         if kind in (QEvent.Type.Hide, QEvent.Type.MouseButtonPress, QEvent.Type.KeyPress):
             self.stop()

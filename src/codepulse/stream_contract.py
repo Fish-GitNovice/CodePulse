@@ -55,7 +55,10 @@ def _reduce_legacy(s: State, e) -> State:
     if t == 'turn.stop':
         if e['turnId'] != s.turnId:
             return s
-        phase = {'end': 'done', 'cancel': 'cancelled', 'error': 'error'}[e['reason']]
+        # 与未知事件类型同语义：认不出的 reason 原样忽略，不抛 KeyError。
+        phase = {'end': 'done', 'cancel': 'cancelled', 'error': 'error'}.get(e['reason'])
+        if phase is None:
+            return s
         return replace(s, phase=phase, error=e.get('error'))
     index = next((i for i, b in enumerate(s.blocks) if b.id == e.get('blockId')), -1)
     if t == 'block.start':
@@ -112,7 +115,9 @@ def _reduce(s, e):
     if t == 'error':
         return replace(s, error={'code': 'request_error', 'message': e['message']})
     if t == 'turn.end':
-        phase = {'end_turn': 'done', 'error': 'error', 'interrupted': 'cancelled'}[e['reason']]
+        phase = {'end_turn': 'done', 'error': 'error', 'interrupted': 'cancelled'}.get(e['reason'])
+        if phase is None:
+            return s
         return replace(s, phase=phase, agent_phase='model_done', error=None if e['reason'] == 'end_turn' else s.error,
                        blocks=tuple(replace(b, done=True) for b in s.blocks))
     if t in {'text.delta', 'thought.delta'}:
@@ -123,7 +128,10 @@ def _reduce(s, e):
         if key is None:
             last = s.blocks[-1] if s.blocks else None
             key = last.id if last and last.kind == kind and not last.done else f'{kind}:{len(s.blocks)}'
-        index = next((i for i, b in enumerate(s.blocks) if b.id == key), -1)
+        if s.blocks and s.blocks[-1].id == key:
+            index = len(s.blocks) - 1
+        else:
+            index = next((i for i, b in enumerate(s.blocks) if b.id == key), -1)
         if index >= 0:
             block = s.blocks[index]
             if block.done:
@@ -135,7 +143,7 @@ def _reduce(s, e):
     if t == 'tool.start':
         if any(b.id == e['id'] for b in s.blocks):
             return s
-        blocks = tuple(replace(b, done=True) if b.kind in {'text', 'thinking'} else b for b in s.blocks)
+        blocks = tuple(replace(b, done=True) if b.kind in {'text', 'thinking'} and not b.done else b for b in s.blocks)
         block = Block(e['id'], 'tool', title=e['title'], name=e['title'],
                       tool_kind=e['kind'], status=e['status'], done=e['status'] in {'completed', 'failed'})
         return replace(s, blocks=blocks+(block,))

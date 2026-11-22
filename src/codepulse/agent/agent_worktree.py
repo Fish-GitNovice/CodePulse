@@ -15,9 +15,14 @@ from __future__ import annotations
 import asyncio
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..tool import with_cwd
 from ..worktree import Manager, Worktree
+
+if TYPE_CHECKING:  # pragma: no cover
+    from . import Agent, Event
+    from ..conversation import Conversation
 
 WORKTREE_NOTICE_TEMPLATE = """<worktree-context>
 你当前在一个独立的 Git Worktree 副本中工作，与父 Agent 的工作目录隔离。
@@ -37,12 +42,12 @@ async def run_in_worktree(
     manager: Manager,
     name: str,
     worktree: Worktree,
-    sub_agent,
-    conversation,
+    sub_agent: "Agent",
+    conversation: Conversation,
     prompt: str,
     *,
     parent_cwd: str = "",
-    events: asyncio.Queue | None = None,
+    events: "asyncio.Queue[Event] | None" = None,
 ) -> str:
     """在 Worktree 里把子 Agent 跑到底，并按需清理。
 

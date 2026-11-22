@@ -528,3 +528,53 @@ def test_command_notice_does_not_orphan_the_streaming_markdown_run(rows, app):
     assert '`' not in plain, plain
     assert '**' not in plain, plain
     assert 'backend/：FastAPI 后端' in plain
+
+
+def test_plain_tail_append_skips_redundant_style_and_table_passes(rows, monkeypatch):
+    from unittest.mock import Mock
+    from codepulse.desktop.chat import desktop_chat_code
+
+    row = rows()
+    style = Mock(wraps=row._style_markdown)
+    reflow = Mock(wraps=desktop_chat_code.reflow_tables)
+    monkeypatch.setattr(row, '_style_markdown', style)
+    monkeypatch.setattr(desktop_chat_code, 'reflow_tables', reflow)
+
+    row.append('第一段开始')
+    row.stream.flush()
+    assert style.call_count == 1
+    assert reflow.call_count == 1
+
+    # Incremental plain-text tail appends must not re-run full style/table passes.
+    for chunk in ('继续追加', '更多说明文字', '仍在同一段'):
+        row.append(chunk)
+        row.stream.flush()
+    assert style.call_count == 1
+    assert reflow.call_count == 1
+
+    # Freezing a paragraph runs styling/table passes again as expected.
+    row.append('\n\n第二段')
+    row.stream.flush()
+    assert style.call_count == 2
+    assert reflow.call_count == 2
+
+
+def test_slow_text_block_does_not_starve_thinking_channel_on_first_frame(rows, monkeypatch):
+    from types import SimpleNamespace
+    from codepulse.desktop.chat import desktop_stream
+
+    row = rows()
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(desktop_stream, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    original_render_text = row._render_text
+
+    def slow_text(*args, **kwargs):
+        original_render_text(*args, **kwargs)
+        clock.now += 0.010  # Exceed 6ms frame budget on the first text block.
+
+    monkeypatch.setattr(row, '_render_text', slow_text)
+    row.append('正文' * 20)
+    row.stream.thinking('思考' * 20)
+    row.stream.flush(animate=True)
+    assert row.body.toPlainText()
+    assert row.activity is not None and row.activity._thought_rows

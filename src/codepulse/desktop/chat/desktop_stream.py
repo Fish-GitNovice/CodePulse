@@ -205,7 +205,8 @@ class MarkdownStream:
     def render(self, source, *, done=False, live=False):
         row = self.row
         cut = self.frozen+stable_cut(source[self.frozen:])
-        if cut > self.frozen:
+        froze = cut > self.frozen
+        if froze:
             cursor = self._remove_tail()
             self._separate(cursor)
             self._rich(cursor, source[self.frozen:cut])
@@ -220,10 +221,12 @@ class MarkdownStream:
         incremental = live and not done and tail.startswith(self.tail) and self.code is None and fence is None
         code_append = (fence is not None and self.code is not None
                        and fence[0] == self.code[0] and fence[1].startswith(self.code[1]))
+        plain_tail = False
         if incremental and self.tail:
             cursor = self._cursor()
             cursor.movePosition(QTextCursor.MoveOperation.End)
             cursor.insertText(tail[len(self.tail):], row._plain_stream_format())
+            plain_tail = not froze
         elif code_append:
             cursor = self._cursor()
             cursor.movePosition(QTextCursor.MoveOperation.End)
@@ -260,6 +263,7 @@ class MarkdownStream:
         row._md_pending = bool(fence and not fence[2] and not done)
         row._md_start = 0
         row._md_end = row.body.document().characterCount()-1
+        return plain_tail
 
 
 def regular_process_text(document):
@@ -606,19 +610,33 @@ class StreamRenderer(QObject):
             return
         self.flushes += 1
         deadline = time.monotonic() + .006 if animate else None
+        if animate:
+            block_index = {b.id: i for i, b in enumerate(self.state.blocks)}
+            unrevealed = {
+                i for i, b in enumerate(self.state.blocks)
+                if b.kind in {'text', 'thinking'}
+                and len(self.rendered[b.id].buf if b.id in self.rendered else '') < len(b.buf)
+            }
+        else:
+            block_index = None
+            unrevealed = ()
         with row._stream_frame(), row._render_batch():
             for index, (block, previous) in enumerate(dirty):
                 # One large tool batch must not hold up clicks until every row
-                # is built. Explicit final/history flushes still drain it all.
-                if index and deadline is not None and time.monotonic() >= deadline:
+                # is built. Keep prose/thinking moving in the first frame, and
+                # let explicit final/history flushes drain it all.
+                if (index and deadline is not None
+                        and block.kind in {'tool', 'tool_use', 'tool_result'}
+                        and time.monotonic() >= deadline):
                     break
                 if block.id in hidden:
                     self.rendered[block.id] = block
                     continue
                 if animate and block.kind == 'tool':
-                    preceding = self.state.blocks[:self.state.blocks.index(block)]
-                    if any(b.kind in {'text', 'thinking'} and len(self.rendered[b.id].buf if b.id in self.rendered else '') < len(b.buf) for b in preceding):
+                    idx = block_index[block.id]
+                    if unrevealed and min(unrevealed) < idx:
                         break
+                full_len = len(block.buf)
                 if animate and self.animation and self.animated and block.kind in {'text', 'thinking'} and self.state.phase not in {'error', 'cancelled'}:
                     shown = advance(len(previous.buf) if previous else 0, len(block.buf))
                     block = replace(block, buf=block.buf[:shown], done=block.done and shown == len(block.buf))
@@ -660,6 +678,8 @@ class StreamRenderer(QObject):
                         row.seal_before_tool()
                     self._tool(block, previous)
                 self.rendered[block.id] = block
+                if animate and block.kind in {'text', 'thinking'} and len(block.buf) >= full_len:
+                    unrevealed.discard(block_index[block.id])
             if presentation != self.presented:
                 row.render_presentation(self.state)
                 self.presented = presentation
@@ -676,9 +696,19 @@ class StreamRenderer(QObject):
                     row.activity._waiting_for_response = False
                     row.activity._streaming_response = True
                     row.activity.phase_label.show_status('已中断' if self.state.phase == 'cancelled' else '请求失败')
-            if row._available_width and not row.defer_width:
+            needs_width = (
+                row._available_width and not row.defer_width and (
+                    row.role != 'assistant'
+                    or row.image_strip is not None
+                    or row.column.minimumWidth() != row._available_width
+                    or row.column.maximumWidth() != row._available_width
+                    or row.body.lineWrapColumnOrWidth() <= 0
+                )
+            )
+            if needs_width:
                 row.set_width(row._available_width)
-            row._fit_body()
+            else:
+                row._fit_body()
             row._refresh_footer()
             row.changed.emit()
         if self.pending():
