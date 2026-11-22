@@ -78,38 +78,101 @@ class FileListCache:
             watched[path] = _stamp(path)
         return watched
 
-    def files(self, root, loader, *, ignored, limit, budget=None):
-        root = root.resolve()
+    def _acquire_entry(self, root: Path) -> _Entry:
         with self.lock:
             entry = self.entries.pop(root, None) or _Entry()
             self.entries[root] = entry
             while len(self.entries) > self.capacity:
                 self.entries.popitem(last=False)
+            return entry
+
+    @staticmethod
+    def _fresh_paths(entry: _Entry) -> tuple[Path, ...] | None:
+        if (entry.expires > time.monotonic() and entry.watched
+                and all(_stamp(path) == stamp for path, stamp in entry.watched.items())):
+            return entry.paths
+        return None
+
+    def _safe_watch(self, root: Path, ignored) -> dict | None:
+        try:
+            return self._watch(root, ignored)
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+    def _maybe_store(self, entry: _Entry, paths: list[Path], watched: dict | None,
+                     budget=None, *, store_locked: bool = False) -> tuple[Path, ...]:
+        result = tuple(paths)
+        # budget 被 deadline/上限打断（reasons 非空）说明清单只是部分结果：
+        # 不能当完整清单缓存，否则 2s 内的后续搜索会拿残缺列表。
+        complete = budget is None or not budget.reasons
+        if (complete and watched
+                and sum(len(os.fsencode(path)) for path in paths) <= self.max_bytes
+                and all(_stamp(path) == stamp for path, stamp in watched.items())):
+            if store_locked:
+                entry.paths, entry.watched = result, watched
+                entry.expires = time.monotonic() + self.ttl
+            else:
+                with entry.lock:
+                    entry.paths, entry.watched = result, watched
+                    entry.expires = time.monotonic() + self.ttl
+        return result
+
+    def stream(self, root, loader, *, ignored, limit, budget=None):
+        """Yield ``(path, from_cache)`` lazily so early-break searches stay bounded.
+
+        Cache hits replay stored paths immediately with ``from_cache=True`` so
+        callers re-verify filesystem/link safety. Cache misses stream items from
+        ``loader(root)`` one by one and populate the cache only once the stream
+        completes cleanly without interruption or early break.
+        """
+        root = root.resolve()
+        entry = self._acquire_entry(root)
+        with entry.lock:
+            cached = self._fresh_paths(entry)
+        if cached is not None:
+            for path in cached:
+                yield path, True
+            return
+
+        watched = self._safe_watch(root, ignored)
+        paths = []
+        exhausted = False
+        iterator = iter(loader(root))
+        try:
+            while True:
+                try:
+                    path = next(iterator)
+                except StopIteration:
+                    exhausted = True
+                    break
+                paths.append(path)
+                yield path, False
+                if len(paths) >= limit:
+                    exhausted = True
+                    break
+        finally:
+            close = getattr(iterator, 'close', None)
+            if callable(close):
+                close()
+        if exhausted:
+            self._maybe_store(entry, paths, watched, budget)
+
+    def files(self, root, loader, *, ignored, limit, budget=None):
+        root = root.resolve()
+        entry = self._acquire_entry(root)
         # Separate roots do not serialize their Git processes behind one lock.
         with entry.lock:
-            if (entry.expires > time.monotonic() and entry.watched
-                    and all(_stamp(path) == stamp for path, stamp in entry.watched.items())):
-                return entry.paths
+            cached = self._fresh_paths(entry)
+            if cached is not None:
+                return cached
             entry.expires = 0.
-            try:
-                watched = self._watch(root, ignored)
-            except (OSError, ValueError, RuntimeError):
-                watched = None
+            watched = self._safe_watch(root, ignored)
             paths = []
             for path in loader(root):
                 paths.append(path)
                 if len(paths) >= limit:
                     break
-            result = tuple(paths)
-            # budget 被 deadline/上限打断（reasons 非空）说明清单只是部分结果：
-            # 不能当完整清单缓存，否则 2s 内的后续搜索会拿残缺列表。
-            complete = budget is None or not budget.reasons
-            if (complete and watched
-                    and sum(len(os.fsencode(path)) for path in paths) <= self.max_bytes
-                    and all(_stamp(path) == stamp for path, stamp in watched.items())):
-                entry.paths, entry.watched = result, watched
-                entry.expires = time.monotonic() + self.ttl
-            return result
+            return self._maybe_store(entry, paths, watched, budget, store_locked=True)
 
 
 file_lists = FileListCache()

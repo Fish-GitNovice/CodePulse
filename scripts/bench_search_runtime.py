@@ -25,7 +25,7 @@ async def measure(root, args):
         started = time.perf_counter()
         completed = await asyncio.to_thread(subprocess.run,
             [sys.executable, '-m', 'codepulse.tool._grep_worker'],
-            input=json.dumps(args).encode('utf-8'), capture_output=True, timeout=20, check=True, **options)
+            input=json.dumps({**args, 'base': str(root)}).encode('utf-8'), capture_output=True, timeout=20, check=True, **options)
         expected = json.loads(completed.stdout)
         assert not expected['is_error']
         once.append((time.perf_counter() - started) * 1000)

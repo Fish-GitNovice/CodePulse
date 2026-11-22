@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import fnmatch
 import os
 import re
@@ -109,9 +110,12 @@ def _iter_paths(root: Path, *, budget: ScanBudget | None = None) -> Iterator[Pat
     # git ls-files 子进程（每次工具调用 0.1–0.5s）。budget 只是时间上限——
     # loader 提前收工时 reasons 非空，FileListCache 据此不缓存部分清单
     # （2026-11-19 性能审计：此前带 budget 永远绕开缓存）。
-    for candidate in file_lists.files(
+    for candidate, from_cache in file_lists.stream(
             root, lambda r: _iter_files_uncached(r, budget=budget),
             ignored=IGNORED_DIRS, limit=MAX_SCAN_FILES, budget=budget):
+        if not from_cache:
+            yield candidate
+            continue
         # A cached name is never authority to access a path: links, deletions
         # and file contents can change even while the listing remains valid.
         # 快路（_clean_relative）与慢路（sandbox.contains 的全路径 resolve）
@@ -336,6 +340,8 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
         results = []
         clipped = False
         skipped = 0
+        decode_errors = 0
+        bad_encoding_files: list[str] = []
         if files is None:
             candidates = iter_files(root)
         else:
@@ -353,8 +359,19 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
                 try:
                     data = read()
                     if b"\x00" not in data:
-                        clipped = clipped or len(data) > MAX_CONTENT
-                        text = data[:MAX_CONTENT].decode("utf-8-sig", errors="replace")
+                        content_clipped = len(data) > MAX_CONTENT
+                        clipped = clipped or content_clipped
+                        try:
+                            text = codecs.getincrementaldecoder("utf-8-sig")(errors="strict").decode(
+                                data[:MAX_CONTENT], final=not content_clipped,
+                            )
+                        except UnicodeDecodeError:
+                            text = "\ufffd"
+                        if "\ufffd" in text:
+                            decode_errors += 1
+                            if len(bad_encoding_files) < 5:
+                                bad_encoding_files.append(display_path(file, base))
+                            continue
                         for line_number, line in enumerate(text.splitlines(), 1):
                             if len(line) > 2000:
                                 clipped = True
@@ -376,6 +393,9 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
         content = ("\n".join(results) or "未找到匹配内容") + ("\n[truncated: 搜索结果或扫描内容不完整]" if clipped else "")
         if skipped:
             content += f'\n[truncated: 已跳过 {skipped} 个无法读取的文件；以上仅为可读部分，请换其他相关文件继续查找。]'
+        if decode_errors:
+            names = "、".join(bad_encoding_files) + (" 等" if decode_errors > len(bad_encoding_files) else "")
+            content += f"\n[decode_error: 已跳过 {decode_errors} 个非合法 UTF-8 文件（{names}）；未对其进行文本匹配，请确认源文件编码。]"
         # 搜索是第三个内容出口：`read` 与 `run` 都脱敏了，这里不脱敏就等于
         # 用一句 `search("PASSWORD")` 绕开前两条。匹配行同样是文件原文。
         return Result(redact_with_notice(content))

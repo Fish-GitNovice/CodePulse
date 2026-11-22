@@ -86,3 +86,15 @@ def test_locked_file_does_not_discard_other_text_matches(tmp_path, monkeypatch):
                               [str(blocked), str(good)])
     assert not result.is_error and 'b.txt:1:needle' in result.content
     assert '可读部分' in result.content and 'truncated' in result.content
+
+
+def test_grep_sync_skips_corrupt_utf8_with_explicit_notice_and_keeps_valid_matches(tmp_path):
+    bad = tmp_path / 'bad_bytes.csv'
+    good = tmp_path / 'good.csv'
+    bad.write_bytes(b'id,note\n1,needle\n2,\xff\n')
+    good.write_text('id,note\n1,needle\n', encoding='utf-8')
+    result = search.grep_sync({'path': str(tmp_path), 'base': str(tmp_path), 'pattern': 'needle'})
+    assert not result.is_error
+    assert 'good.csv:2:1,needle' in result.content
+    assert 'bad_bytes.csv' in result.content and '[decode_error:' in result.content
+    assert '\ufffd' not in result.content
