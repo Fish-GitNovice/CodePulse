@@ -15,11 +15,12 @@
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QByteArray, QEvent, QPointF, QRectF, Qt
+from PySide6.QtCore import QByteArray, QEvent, QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QFontMetricsF, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea,
+    QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from codepulse.desktop.theme import desktop_theme as theme
@@ -69,11 +70,34 @@ def glyph_label(body: str, size: int = 18, *, color: str | None = None, dpr: flo
     return item
 
 
-class FormDialog(GlassDialog):
-    """紧凑表单窗：固定宽度、内容自适应高度。
+class _FormBodyScroll(QScrollArea):
+    """自然高度下完整展开、空间不足时才退化为内部滚动的表单体容器。"""
 
-    `GlassDialog` 已有的屏幕钳制、圆角裁剪、原生玻璃都继续生效；这里只负责把
-    "标题 / 说明 / 内容 / 动作条"四段排好，并给底部按钮三档语义形态。
+    def sizeHint(self) -> QSize:
+        widget = self.widget()
+        if widget is None:
+            return super().sizeHint()
+        return widget.sizeHint()
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, 0)
+
+    def hasHeightForWidth(self) -> bool:
+        widget = self.widget()
+        return bool(widget is not None and widget.hasHeightForWidth())
+
+    def heightForWidth(self, width: int) -> int:
+        widget = self.widget()
+        if widget is None:
+            return super().heightForWidth(width)
+        return widget.heightForWidth(width)
+
+
+class FormDialog(GlassDialog):
+    """紧凑表单窗：按宿窗尺寸动态适配宽度、内容不足时内部滚动。
+
+    `GlassDialog` 已有的屏幕钳制、圆角裁剪、原生玻璃与宿窗缩放跟踪都继续生效；
+    这里只负责把"标题 / 说明 / 内容 / 动作条"四段排好，并给底部按钮三档语义形态。
     """
 
     corner_radius = 14
@@ -82,7 +106,6 @@ class FormDialog(GlassDialog):
         super().__init__(parent, acrylic=acrylic)
         self.setWindowTitle(title)
         self.setModal(True)
-        self.setFixedWidth(ui_px(width))
         root = QVBoxLayout(self)
         root.setContentsMargins(ui_px(FORM_PADDING), ui_px(18), ui_px(FORM_PADDING), ui_px(18))
         root.setSpacing(ui_px(FORM_GAP))
@@ -124,16 +147,39 @@ class FormDialog(GlassDialog):
             heading.addWidget(self.hint_label)
         root.addLayout(heading)
 
-        self.body = QVBoxLayout()
+        self._body_container = QWidget(self)
+        self._body_container.setObjectName("formDialogBody")
+        self._body_container.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        theme.style_widget(self._body_container, "QWidget#formDialogBody { background:transparent; border:none; }")
+        self.body = QVBoxLayout(self._body_container)
         self.body.setContentsMargins(0, 0, 0, 0)
         self.body.setSpacing(ui_px(FORM_GAP))
-        root.addLayout(self.body)
+
+        self._body_scroll = _FormBodyScroll(self)
+        self._body_scroll.setObjectName("formDialogScroll")
+        self._body_scroll.setWidgetResizable(True)
+        self._body_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._body_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._body_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._body_scroll.viewport().setAutoFillBackground(False)
+        self._body_scroll.viewport().setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        theme.style_widget(self._body_scroll,
+            "QScrollArea#formDialogScroll { background:transparent; border:none; }"
+            "QScrollArea#formDialogScroll > QWidget > QWidget { background:transparent; }")
+        self._body_scroll.setWidget(self._body_container)
+        root.addWidget(self._body_scroll, 1)
 
         self.footer = QHBoxLayout()
         self.footer.setContentsMargins(0, ui_px(4), 0, 0)
         self.footer.setSpacing(ui_px(8))
         root.addLayout(self.footer)
         self.primary_action = None
+        self.set_responsive_width(width, scale_ui_px=True, min_floor=260)
+
+    def _apply_responsive_geometry(self, *, center: bool = False):
+        if getattr(self, "_body_scroll", None) is not None:
+            self._body_scroll.updateGeometry()
+        super()._apply_responsive_geometry(center=center)
 
     # ── 内容与动作 ────────────────────────────────────────────────
     def exec(self):

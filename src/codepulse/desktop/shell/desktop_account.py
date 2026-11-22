@@ -663,7 +663,6 @@ class SwitchDialog(GlassDialog):
         self.setWindowTitle("切换账号")
         self.setModal(True)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setFixedWidth(ui_px(400))
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 18)
@@ -695,7 +694,7 @@ class SwitchDialog(GlassDialog):
         cancel.clicked.connect(self.reject)
         footer.addWidget(cancel)
         layout.addLayout(footer)
-        self.adjustSize()
+        self.set_responsive_width(400, scale_ui_px=True, min_floor=260)
 
     def _row(self, layout, account):
         active = account.identity == (self.current.identity if self.current else None)
@@ -743,7 +742,6 @@ class HelpDialog(GlassDialog):
         self.setWindowTitle("帮助与建议")
         self.setModal(True)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setFixedWidth(ui_px(420))
         layout = QVBoxLayout(self)
         layout.setContentsMargins(26, 22, 26, 22)
         layout.setSpacing(0)
@@ -778,7 +776,7 @@ class HelpDialog(GlassDialog):
         footer.addStretch()
         footer.addWidget(close)
         layout.addLayout(footer)
-        self.adjustSize()
+        self.set_responsive_width(420, scale_ui_px=True, min_floor=260)
 
     def _action(self, title, handler):
         button = QPushButton(title, self)

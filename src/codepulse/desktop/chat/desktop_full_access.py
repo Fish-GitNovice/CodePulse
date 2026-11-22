@@ -6,7 +6,7 @@ from PySide6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButto
 from codepulse.desktop.settings.desktop_settings_backdrop import paint_surface_tint
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import control_font, ui_px
-from codepulse.glass.dialog import GlassDialog, visible_dialog_area
+from codepulse.glass.dialog import GlassDialog, responsive_dialog_width, visible_dialog_area
 from codepulse.glass.surface import ASSETS_DIR, permission_icon
 
 
@@ -131,8 +131,15 @@ class FullAccessDialog(GlassDialog):
         # once after that commit so shrinking also removes the previous height.
         QTimer.singleShot(0, self, self._fit_typography)
 
+    def _apply_responsive_geometry(self, *, center: bool = False):
+        self._fit_typography()
+        if center and self.isVisible():
+            area = visible_dialog_area(self)
+            if area is not None:
+                self.move(area.center() - self.rect().center())
+
     def _fit_typography(self):
-        width = min(ui_px(520), max(360, self.parentWidget().width()-48))
+        width = responsive_dialog_width(self, ui_px(520), min_floor=ui_px(260))
         self.layout().invalidate()
         self.layout().activate()
         self.setFixedWidth(width)

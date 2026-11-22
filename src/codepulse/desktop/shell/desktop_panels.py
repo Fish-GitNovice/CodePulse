@@ -492,8 +492,7 @@ class WallpaperEditor:
         # The wallpaper editor follows the same palette as the settings page.
         from codepulse.desktop.settings.desktop_settings_style import finish_surface
         finish_surface(self.dialog, sheet=True)
-        screen = window.screen().availableGeometry()
-        self.dialog.resize(min(860, screen.width()-80), min(640, screen.height()-100))
+        self.dialog.set_responsive_size(860, 640, scale_ui_px=False, min_floor_w=340, min_floor_h=280)
 
     def _changed(self, zoom, focus_x, focus_y):
         self.slider.blockSignals(True)

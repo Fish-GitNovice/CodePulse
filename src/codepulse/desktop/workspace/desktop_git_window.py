@@ -95,8 +95,9 @@ class GitWindow(GlassDialog):
         super().__init__(host, acrylic=False)
         self.setObjectName('gitWindow')
         self.setWindowModality(Qt.WindowModality.NonModal)
-        self.setMinimumSize(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT)
-        self.resize(WINDOW_WIDTH, WINDOW_HEIGHT)
+        self.set_responsive_size(WINDOW_WIDTH, WINDOW_HEIGHT, scale_ui_px=False,
+                                 min_floor_w=360, min_floor_h=280)
+        self._keep_centered = False
         QShortcut(QKeySequence('Esc'), self, activated=self.reject)
         self._host = host.window()
         self._open_file = open_file
@@ -114,7 +115,7 @@ class GitWindow(GlassDialog):
         self.splitter.setHandleWidth(1)
         self.splitter.setChildrenCollapsible(False)
         self.controls = GitControls(self.splitter)
-        self.controls.setMinimumWidth(260)
+        self.controls.setMinimumWidth(180)
         self.splitter.addWidget(self.controls)
 
         detail = QWidget()

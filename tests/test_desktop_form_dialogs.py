@@ -214,3 +214,109 @@ def test_form_dialog_without_visible_host_skips_the_scrim(qapp, monkeypatch):
     assert host.findChildren(ModalScrim) == []
     opened[-1].deleteLater()
     host.deleteLater()
+
+
+def test_connector_and_form_dialogs_scale_across_small_normal_and_fullscreen_host(qapp):
+    """添加连接器与表单弹窗必须随宿主缩小、常规、最大化/全屏同步缩放并保底不溢界。"""
+    from PySide6.QtCore import Qt
+
+    from codepulse.desktop.chat.desktop_connectors import ConnectorEditorDialog
+    from codepulse.glass.dialog import visible_dialog_area
+
+    host = QWidget()
+    host.resize(1280, 820)
+    host.show()
+    QApplication.processEvents()
+
+    widths = {}
+    kv_heights = {}
+    try:
+        for mode, action in (
+            ("small", lambda: (host.showNormal(), host.resize(560, 420))),
+            ("normal", lambda: (host.showNormal(), host.resize(1280, 820))),
+            ("maximized", lambda: host.showMaximized()),
+        ):
+            action()
+            QApplication.processEvents()
+            QTest.qWait(40)
+
+            observed = {}
+
+            def capture():
+                dialog = QApplication.activeModalWidget()
+                observed["dialog"] = dialog
+                observed["width"] = dialog.width()
+                observed["height"] = dialog.height()
+                observed["area"] = visible_dialog_area(dialog)
+                observed["frame"] = dialog.frameGeometry()
+                kv = dialog.findChild(QPlainTextEdit, "connectorKv")
+                observed["kv_h"] = kv.height() if kv is not None else 0
+                dialog.reject()
+
+            QTimer.singleShot(80, capture)
+            ConnectorEditorDialog.open(host)
+            QApplication.processEvents()
+            widths[mode] = observed["width"]
+            kv_heights[mode] = observed["kv_h"]
+            assert observed["area"].contains(observed["frame"])
+            assert observed["height"] <= observed["area"].height()
+
+        assert widths["small"] < widths["normal"] < widths["maximized"]
+        assert kv_heights["small"] <= kv_heights["normal"] <= kv_heights["maximized"]
+    finally:
+        host.showNormal()
+        host.close()
+        host.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def test_open_dialogs_resize_live_when_host_shrinks_or_maximizes(qapp):
+    """弹窗打开期间宿窗实时缩小或最大化，弹窗应跟着缩放并重新居中。"""
+    from codepulse.desktop.shell.desktop_shortcuts import ShortcutsDialog
+    from codepulse.desktop.workspace.desktop_git_window import GitWindow
+    from codepulse.glass.dialog import visible_dialog_area
+
+    host = QWidget()
+    host.resize(1280, 820)
+    host.show()
+    QApplication.processEvents()
+
+    dialogs = [
+        FormDialog(host, "实时缩放测试", width=440),
+        ShortcutsDialog(host),
+        GitWindow(host),
+    ]
+    try:
+        for dlg in dialogs:
+            dlg.show()
+            QApplication.processEvents()
+            QTest.qWait(40)
+            normal_size = dlg.size()
+
+            host.resize(560, 440)
+            QApplication.processEvents()
+            QTest.qWait(60)
+            small_size = dlg.size()
+            small_area = visible_dialog_area(dlg)
+            assert small_size.width() < normal_size.width()
+            assert small_area.contains(dlg.frameGeometry())
+
+            host.showMaximized()
+            QApplication.processEvents()
+            QTest.qWait(60)
+            max_size = dlg.size()
+            max_area = visible_dialog_area(dlg)
+            assert max_size.width() > normal_size.width()
+            assert max_area.contains(dlg.frameGeometry())
+
+            host.showNormal()
+            host.resize(1280, 820)
+            QApplication.processEvents()
+            QTest.qWait(40)
+            dlg.close()
+            dlg.deleteLater()
+    finally:
+        host.showNormal()
+        host.close()
+        host.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)

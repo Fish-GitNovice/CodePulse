@@ -114,7 +114,8 @@ class ModelPickerDialog(GlassDialog):
         self._search.textChanged.connect(lambda *_: self._sync_count())
         from codepulse.desktop.settings.desktop_settings_style import finish_surface
         finish_surface(self, sheet=True)
-        self.resize(ui_px(PICKER_WIDTH), ui_px(PICKER_HEIGHT))
+        self.set_responsive_size(PICKER_WIDTH, PICKER_HEIGHT, scale_ui_px=True,
+                                 min_floor_w=300, min_floor_h=280)
 
     # ── 清单 ──────────────────────────────────────────────
 

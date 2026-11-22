@@ -31,7 +31,7 @@ from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import ui_px
 from codepulse.desktop.theme.desktop_ui import MONO_STACK, font_css, ui_font
 from codepulse.glass.controls import LiquidButton
-from codepulse.glass.dialog import GlassDialog
+from codepulse.glass.dialog import GlassDialog, responsive_dialog_width
 
 POLICY_NOTE = ("未信任时只有拒绝规则生效。信任后，下列允许规则和额外目录才会生效；"
                "规则允许的命令使用当前系统账号执行，不是系统级隔离。配置改动后需重新确认。")
@@ -305,9 +305,11 @@ class PermissionConfigDialog(GlassDialog):
         self.details.setFixedHeight(round(line * lines) + 2 * (CODE_PADDING + 1))
 
     def _dialog_width(self) -> int:
-        parent = self.parentWidget()
-        available = parent.width() - 48 if parent is not None else ui_px(DIALOG_WIDTH)
-        return min(ui_px(DIALOG_WIDTH), max(ui_px(340), available))
+        return responsive_dialog_width(self, ui_px(DIALOG_WIDTH), min_floor=ui_px(260))
+
+    def _apply_responsive_geometry(self, *, center: bool = False):
+        self.refresh_typography()
+        super()._apply_responsive_geometry(center=center)
 
     def _content_height(self, width) -> int:
         return self.layout().totalHeightForWidth(width)

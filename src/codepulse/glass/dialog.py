@@ -55,6 +55,76 @@ def visible_dialog_area(dialog: QDialog) -> QRect | None:
     return bounds
 
 
+# 参考主窗尺寸区间：常规桌面窗（1120..1480 × 720..960）保持 1.0× 原始设计稿；
+# 宿窗缩小或放大/全屏时按宿主可视区域平滑缩放，避免小窗挤爆、全屏只占一小块。
+NORMAL_HOST_MIN_WIDTH = 1120
+NORMAL_HOST_MAX_WIDTH = 1480
+NORMAL_HOST_MIN_HEIGHT = 720
+NORMAL_HOST_MAX_HEIGHT = 960
+MAX_DIALOG_SCALE = 1.50
+MAXIMIZED_MIN_SCALE = 1.18
+
+
+def _dialog_host_window(dialog: QDialog) -> QWidget | None:
+    parent = dialog.parentWidget()
+    window = parent.window() if parent is not None else None
+    if window is not None and window is not dialog and window.isVisible():
+        return window
+    return None
+
+
+def _axis_scale(actual: int, min_normal: int, max_normal: int, ref_large: int,
+                *, maximized: bool) -> float:
+    if maximized:
+        return min(MAX_DIALOG_SCALE, max(MAXIMIZED_MIN_SCALE, actual / ref_large))
+    if actual < min_normal:
+        return max(0.55, 0.50 + 0.50 * (actual / min_normal))
+    if actual > max_normal:
+        return min(MAX_DIALOG_SCALE, max(1.0, actual / ref_large))
+    return 1.0
+
+
+def dialog_host_scale(dialog: QDialog) -> tuple[float, float]:
+    """按可见宿主窗口尺寸返回 `(sx, sy)` 缩放系数；无可见宿主时保持 `(1.0, 1.0)`。"""
+    host = _dialog_host_window(dialog)
+    area = visible_dialog_area(dialog) if host is not None else None
+    if host is None or area is None:
+        return 1.0, 1.0
+    maximized = bool(host.windowState() & (Qt.WindowState.WindowMaximized | Qt.WindowState.WindowFullScreen))
+    return (
+        _axis_scale(area.width(), NORMAL_HOST_MIN_WIDTH, NORMAL_HOST_MAX_WIDTH, 1440, maximized=maximized),
+        _axis_scale(area.height(), NORMAL_HOST_MIN_HEIGHT, NORMAL_HOST_MAX_HEIGHT, 920, maximized=maximized),
+    )
+
+
+def responsive_dialog_width(dialog: QDialog, base_width: int, *, min_floor: int = 240,
+                            edge: int = DIALOG_EDGE) -> int:
+    """按宿主窗口比例计算表单/单列弹窗宽度，并钳在当前可用区域内。"""
+    sx, _ = dialog_host_scale(dialog)
+    area = visible_dialog_area(dialog)
+    if area is None:
+        return base_width
+    avail_w = max(1, area.width() - 2 * edge)
+    target = round(base_width * sx)
+    floor = min(min_floor, avail_w)
+    return min(avail_w, max(floor, target))
+
+
+def responsive_dialog_size(dialog: QDialog, base_width: int, base_height: int, *,
+                           min_floor_w: int = 300, min_floor_h: int = 240,
+                           edge: int = DIALOG_EDGE) -> QSize:
+    """按宿主窗口比例计算双轴面板弹窗尺寸，并钳在当前可用区域内。"""
+    sx, sy = dialog_host_scale(dialog)
+    area = visible_dialog_area(dialog)
+    if area is None:
+        return QSize(base_width, base_height)
+    avail_w = max(1, area.width() - 2 * edge)
+    avail_h = max(1, area.height() - 2 * edge)
+    w = min(avail_w, max(min(min_floor_w, avail_w), round(base_width * sx)))
+    h = min(avail_h, max(min(min_floor_h, avail_h), round(base_height * sy)))
+    return QSize(w, h)
+
+
 def fit_dialog_to_screen(dialog: QDialog, *, edge: int = DIALOG_EDGE,
                          position: QPoint | None = None) -> None:
     """把对话框钳进 :func:`visible_dialog_area`：尺寸封顶 + 位置回拉。
@@ -116,22 +186,126 @@ class GlassDialog(QDialog):
 
     corner_radius = 12
     native_border = True
+    _track_host_resize = True
 
     def __init__(self, parent=None, *, acrylic=False):
         super().__init__(parent)
         self._acrylic = acrylic
         self._reclip_timer = None
+        self._host_sync_timer = None
+        self._responsive_width_base: int | None = None
+        self._responsive_width_ui_px = True
+        self._responsive_width_floor = 240
+        self._responsive_size_base: tuple[int, int] | None = None
+        self._responsive_size_ui_px = False
+        self._responsive_size_floors = (300, 240)
+        self._keep_centered = True
+        self._scale_callbacks: list = []
+        self._host_watched = parent.window() if (parent is not None and self._track_host_resize) else None
+        if self._host_watched is not None and self._host_watched is not self:
+            self._host_watched.installEventFilter(self)
         self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         theme.style_widget(self, STYLE)
 
+    def _scaled_px(self, value: int, use_ui_px: bool) -> int:
+        if not use_ui_px:
+            return value
+        from codepulse.desktop.theme.desktop_typography import ui_px
+        return ui_px(value)
+
+    def set_responsive_width(self, base_width: int, *, scale_ui_px: bool = True, min_floor: int = 240):
+        """绑定响应式基准宽度：首次打开与宿窗缩放/全屏时自动适配。"""
+        self._responsive_width_base = int(base_width)
+        self._responsive_width_ui_px = scale_ui_px
+        self._responsive_width_floor = int(min_floor)
+        self._responsive_size_base = None
+        self._apply_responsive_geometry(center=False)
+
+    def set_responsive_size(self, base_width: int, base_height: int, *, scale_ui_px: bool = False,
+                            min_floor_w: int = 300, min_floor_h: int = 240):
+        """绑定响应式基准双轴尺寸：首次打开与宿窗缩放/全屏时自动适配。"""
+        self._responsive_size_base = (int(base_width), int(base_height))
+        self._responsive_size_ui_px = scale_ui_px
+        self._responsive_size_floors = (int(min_floor_w), int(min_floor_h))
+        self._responsive_width_base = None
+        self._apply_responsive_geometry(center=False)
+
+    def _apply_responsive_geometry(self, *, center: bool = False):
+        sx, sy = dialog_host_scale(self)
+        for callback in list(self._scale_callbacks):
+            callback(sx, sy)
+        if self._responsive_size_base is not None:
+            bw, bh = self._responsive_size_base
+            fw, fh = self._responsive_size_floors
+            base_w = self._scaled_px(bw, self._responsive_size_ui_px)
+            base_h = self._scaled_px(bh, self._responsive_size_ui_px)
+            floor_w = self._scaled_px(fw, self._responsive_size_ui_px)
+            floor_h = self._scaled_px(fh, self._responsive_size_ui_px)
+            area = visible_dialog_area(self)
+            target = responsive_dialog_size(self, base_w, base_h,
+                                            min_floor_w=floor_w, min_floor_h=floor_h)
+            if area is not None:
+                avail_w = max(1, area.width() - 2 * DIALOG_EDGE)
+                avail_h = max(1, area.height() - 2 * DIALOG_EDGE)
+                self.setMaximumSize(avail_w, avail_h)
+                self.setMinimumSize(min(floor_w, avail_w), min(floor_h, avail_h))
+            self.resize(target)
+        elif self._responsive_width_base is not None:
+            base_w = self._scaled_px(self._responsive_width_base, self._responsive_width_ui_px)
+            floor_w = self._scaled_px(self._responsive_width_floor, self._responsive_width_ui_px)
+            target_w = responsive_dialog_width(self, base_w, min_floor=floor_w)
+            area = visible_dialog_area(self)
+            if area is not None:
+                avail_h = max(1, area.height() - 2 * DIALOG_EDGE)
+                self.setMaximumHeight(avail_h)
+            self.setFixedWidth(target_w)
+            if self.layout() is not None:
+                self.layout().invalidate()
+                self.layout().activate()
+                target_h = max(self.minimumHeight(), self.layout().totalHeightForWidth(target_w))
+                if area is not None:
+                    target_h = min(target_h, max(1, area.height() - 2 * DIALOG_EDGE))
+                self.resize(target_w, target_h)
+        fit_dialog_to_screen(self)
+        if center and self._keep_centered and self.isVisible():
+            area = visible_dialog_area(self)
+            if area is not None:
+                self.move(area.center() - self.rect().center())
+                fit_dialog_to_screen(self)
+
+    def _schedule_host_sync(self):
+        if self._host_sync_timer is None:
+            self._host_sync_timer = QTimer(self)
+            self._host_sync_timer.setSingleShot(True)
+            self._host_sync_timer.setInterval(0)
+            self._host_sync_timer.timeout.connect(lambda: self._apply_responsive_geometry(center=True))
+        self._host_sync_timer.start()
+
+    def eventFilter(self, watched, event):
+        if watched is self._host_watched and event.type() in (
+                QEvent.Type.Resize, QEvent.Type.WindowStateChange):
+            if self.isVisible():
+                self._schedule_host_sync()
+        return super().eventFilter(watched, event)
+
     def showEvent(self, event):
         super().showEvent(event)
-        # 先钳几何再裁圆角：区域裁剪按最终窗口矩形算，晚一拍又得重裁一次。
-        fit_dialog_to_screen(self)
+        # 在宿窗已可见且窗口已绑定响应式口径时，打开瞬间按当前宿窗尺寸重算并居中。
+        if (_dialog_host_window(self) is not None
+                and (self._responsive_size_base is not None or self._responsive_width_base is not None)):
+            self._apply_responsive_geometry(center=self._keep_centered)
+        else:
+            fit_dialog_to_screen(self)
         if self._acrylic:
             apply_acrylic(self)
         clip_native_glass(self, self.corner_radius, native_border=self.native_border)
+
+    def closeEvent(self, event):
+        if self._host_watched is not None:
+            self._host_watched.removeEventFilter(self)
+            self._host_watched = None
+        super().closeEvent(event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

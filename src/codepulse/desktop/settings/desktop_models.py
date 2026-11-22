@@ -847,7 +847,6 @@ class ModelsPage:
         ui = _ui()
         dialog = ui.GlassDialog(self._list_container, acrylic=False)
         dialog.setWindowTitle("提示")
-        dialog.setMinimumWidth(320)
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(22, 20, 22, 18)
         layout.setSpacing(14)
@@ -856,6 +855,7 @@ class ModelsPage:
         row.addStretch()
         row.addWidget(ui.button("知道了", dialog.accept))
         layout.addLayout(row)
+        dialog.set_responsive_width(360, scale_ui_px=False, min_floor=240)
         dialog.exec()
 
     # ── 结果 ──────────────────────────────────────────────

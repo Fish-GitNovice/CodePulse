@@ -214,7 +214,7 @@ class CancelTaskDialog(GlassDialog):
         self.stop_button.clicked.connect(self.accept)
         actions.addWidget(self.stop_button)
         layout.addLayout(actions)
-        self.setFixedWidth(ui_px(360))
+        self.set_responsive_width(360, scale_ui_px=True, min_floor=240)
 
     def showEvent(self, event):
         super().showEvent(event)

@@ -1209,7 +1209,6 @@ class DesktopConversationView:
         dialog = self.dialog_factory(w)
         dialog.setWindowTitle("重命名会话")
         dialog.setModal(True)
-        dialog.setFixedWidth(420)
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(24, 22, 24, 22)
         layout.setSpacing(15)
@@ -1225,6 +1224,10 @@ class DesktopConversationView:
         actions.addWidget(self.button_factory("取消", dialog.reject))
         actions.addWidget(self.button_factory("保存", dialog.accept, "newChat"))
         layout.addLayout(actions)
+        if hasattr(dialog, "set_responsive_width"):
+            dialog.set_responsive_width(420, scale_ui_px=False, min_floor=260)
+        else:
+            dialog.setFixedWidth(420)
         QTimer.singleShot(0, lambda: (field.setFocus(), field.selectAll()))
         return field.text() if dialog.exec() == QDialog.DialogCode.Accepted else None
 

@@ -130,6 +130,7 @@ class ConnectorEditorDialog:
         kv.setObjectName("connectorKv")
         kv.setPlaceholderText("每行一条 KEY=VALUE")
         kv.setFixedHeight(ui_px(76))
+        dialog._scale_callbacks.append(lambda _sx, sy: kv.setFixedHeight(max(ui_px(56), ui_px(round(76 * sy)))))
         kv.setFont(ui_font(14, 400))
         theme.style_widget(kv,
             "QPlainTextEdit#connectorKv { background:@sheet; border:1px solid @border_strong;"

@@ -155,8 +155,13 @@ class ShortcutsDialog(GlassDialog):
         column.addLayout(self._build_header())
         column.addWidget(self._build_search())
         column.addWidget(self._build_list(), 1)
-        self.resize(ui_px(self.CARD_WIDTH) + 2 * inset, ui_px(self.CARD_HEIGHT) + 2 * inset)
-        self.setMinimumSize(ui_px(430) + 2 * inset, ui_px(300) + 2 * inset)
+        self.set_responsive_size(
+            ui_px(self.CARD_WIDTH) + 2 * inset,
+            ui_px(self.CARD_HEIGHT) + 2 * inset,
+            scale_ui_px=False,
+            min_floor_w=ui_px(300) + 2 * inset,
+            min_floor_h=ui_px(240) + 2 * inset,
+        )
         self.apply_filter("")
 
     def _build_header(self):

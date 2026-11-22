@@ -75,6 +75,7 @@ class FloatingSettingsWindow(GlassDialog):
     """An owned, nonmodal window that stays within the app's visible area."""
 
     corner_radius = 12
+    _track_host_resize = False
 
     def __init__(self, parent):
         super().__init__(parent, acrylic=False)
