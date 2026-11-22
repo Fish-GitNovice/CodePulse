@@ -114,6 +114,39 @@ def test_office_deliverables_keep_their_own_glyph(qapp):
                    for x in range(image.width()) for y in range(image.height()))
 
 
+def test_comprehensive_file_icon_coverage_and_rendering(qapp):
+    """全面覆盖前后端代码、配置、媒体、文本、表格、演示文稿、压缩包等常见文件类型并均可正常渲染。"""
+    from PySide6.QtCore import QSize
+    from codepulse.desktop.workspace.desktop_file_icons import FILE_ICONS, file_icon_kind
+    from codepulse.desktop.workspace.desktop_workspace import icon
+
+    expected = {
+        'slides.pptx': 'presentation_color',
+        'notes.txt': 'text_color',
+        'voice.mp3': 'audio_color',
+        'logo.svg': 'vector_color',
+        'bundle.zip': 'archive_color',
+        'app.js': 'javascript_color',
+        'types.ts': 'typescript_color',
+        'App.tsx': 'react_color',
+        'Page.vue': 'vue_color',
+        'styles.css': 'css_color',
+        'data.json': 'json_color',
+        'schema.sql': 'database_color',
+        'deploy.sh': 'shell_color',
+        'Dockerfile': 'config_color',
+        'main.rs': 'code_color',
+    }
+    for filename, kind in expected.items():
+        assert artifact_icon(Path(filename)) == kind
+        assert file_icon_kind(Path(filename)) == kind
+        image = icon(kind, '#9ca3af', 1.5, size=20).pixmap(QSize(20, 20), 1.5).toImage()
+        assert not image.isNull()
+        assert any(image.pixelColor(x, y).alpha() > 32
+                   for x in range(image.width()) for y in range(image.height())), kind
+    assert FILE_ICONS['markdown'] == FILE_ICONS['markdown_color']
+
+
 def test_delivery_verification_note_comes_from_the_declaration():
     """范围外的成品只能登记、读不到内容：这条标注写在卡片上，不改整轮结论。"""
     from codepulse.desktop.workspace.desktop_artifacts import artifact_note

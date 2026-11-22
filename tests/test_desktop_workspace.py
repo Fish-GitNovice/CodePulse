@@ -1588,8 +1588,12 @@ def test_first_open_terminal_warms_before_show_without_host_layout_request(windo
 @pytest.mark.parametrize("dpr", [1.0, 1.25, 1.5, 2.0])
 @pytest.mark.parametrize("kind", ["folder", "folder_open", "file", "code", "directory", "project",
                                    "workspace", "refresh", "search", "image", "html_color",
-                                   "code_color", "document_color", "sheet_color", "file_color",
-                                   "markdown_color", "python", "config_color", "image_color", "video_color"])
+                                   "css_color", "javascript_color", "typescript_color", "react_color",
+                                   "vue_color", "json_color", "database_color", "shell_color",
+                                   "code_color", "document_color", "sheet_color", "presentation_color",
+                                   "text_color", "file_color", "archive_color", "markdown_color",
+                                   "python", "config_color", "image_color", "video_color",
+                                   "audio_color", "vector_color"])
 def test_workspace_icons_keep_all_edges_at_high_dpi(qapp, kind, dpr):
     from codepulse.desktop.workspace.desktop_workspace import icon
 

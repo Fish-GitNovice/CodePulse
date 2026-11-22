@@ -198,6 +198,7 @@ class WorkbenchChangeDelegate(QStyledItemDelegate):
         return QSize(0, 42)
 
     def paint(self, painter, option, index):
+        from codepulse.desktop.workspace.desktop_file_icons import file_icon_kind
         from codepulse.desktop.workspace.desktop_workspace import paint_icon
         painter.save()
         rect = option.rect.adjusted(4, 2, -4, -2)
@@ -207,8 +208,7 @@ class WorkbenchChangeDelegate(QStyledItemDelegate):
             painter.drawRoundedRect(rect, 7, 7)
         path = PurePosixPath(str(index.data() or '').replace('\\', '/'))
         _, added, removed = index.data(Qt.ItemDataRole.UserRole) or ('M', 0, 0)
-        kind = ('python' if path.suffix == '.py' else 'markdown' if path.suffix == '.md'
-                else 'video_color' if path.suffix.lower() in VIDEO_SUFFIXES else 'code_color')
+        kind = file_icon_kind(path)
         paint_icon(painter, kind, theme.token('muted'),
                    QRect(rect.x() + 8, rect.center().y() - 9, 18, 18))
         painter.setFont(text_font(10, mono=True))
