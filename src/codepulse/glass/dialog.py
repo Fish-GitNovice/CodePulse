@@ -231,10 +231,14 @@ class GlassDialog(QDialog):
         self._responsive_width_base = None
         self._apply_responsive_geometry(center=False)
 
+    def _sync_before_responsive_layout(self):
+        """Hook for subclasses to refresh nested containers after scale callbacks."""
+
     def _apply_responsive_geometry(self, *, center: bool = False):
         sx, sy = dialog_host_scale(self)
         for callback in list(self._scale_callbacks):
             callback(sx, sy)
+        self._sync_before_responsive_layout()
         if self._responsive_size_base is not None:
             bw, bh = self._responsive_size_base
             fw, fh = self._responsive_size_floors
@@ -260,10 +264,21 @@ class GlassDialog(QDialog):
                 avail_h = max(1, area.height() - 2 * DIALOG_EDGE)
                 self.setMaximumHeight(avail_h)
             self.setFixedWidth(target_w)
-            if self.layout() is not None:
-                self.layout().invalidate()
-                self.layout().activate()
-                target_h = max(self.minimumHeight(), self.layout().totalHeightForWidth(target_w))
+            layout = self.layout()
+            if layout is not None:
+                layout.invalidate()
+                layout.activate()
+                # totalHeightForWidth returns -1 when hasHeightForWidth is False;
+                # without a fallback to totalSizeHint, body containers with
+                # minimumSizeHint=(0, 0) collapse to 0px tall on open.
+                content_h = (
+                    layout.totalHeightForWidth(target_w)
+                    if layout.hasHeightForWidth()
+                    else layout.totalSizeHint().height()
+                )
+                if content_h <= 0:
+                    content_h = self.sizeHint().height()
+                target_h = max(self.minimumHeight(), content_h)
                 if area is not None:
                     target_h = min(target_h, max(1, area.height() - 2 * DIALOG_EDGE))
                 self.resize(target_w, target_h)
@@ -291,10 +306,12 @@ class GlassDialog(QDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
-        # 在宿窗已可见且窗口已绑定响应式口径时，打开瞬间按当前宿窗尺寸重算并居中。
-        if (_dialog_host_window(self) is not None
-                and (self._responsive_size_base is not None or self._responsive_width_base is not None)):
-            self._apply_responsive_geometry(center=self._keep_centered)
+        # 在打开瞬间重算响应式几何：即便无可见宿主（或宿主未传），也要按
+        # 填充完内容后的布局重新撑开高度，避免构造期 set_responsive_width 锁死旧高度。
+        if self._responsive_size_base is not None or self._responsive_width_base is not None:
+            self._apply_responsive_geometry(
+                center=self._keep_centered and _dialog_host_window(self) is not None
+            )
         else:
             fit_dialog_to_screen(self)
         if self._acrylic:

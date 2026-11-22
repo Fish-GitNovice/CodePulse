@@ -270,6 +270,39 @@ def test_connector_and_form_dialogs_scale_across_small_normal_and_fullscreen_hos
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
+def test_connector_editor_opens_with_full_body_visible_without_clicking_save(qapp):
+    """无顶部 hint 的表单弹窗（如添加连接器）打开即须展开全部表单控件，不能缩成只剩标题和按钮。"""
+    from codepulse.desktop.chat.desktop_connectors import ConnectorEditorDialog
+
+    host = QWidget()
+    host.resize(1280, 820)
+    host.show()
+    QApplication.processEvents()
+
+    for parent in (host, None):
+        observed = {}
+
+        def capture():
+            dialog = QApplication.activeModalWidget()
+            observed["scroll_h"] = dialog._body_scroll.height()
+            observed["body_sh_h"] = dialog._body_container.sizeHint().height()
+            observed["fields_visible"] = all(
+                (w := dialog.findChild(QWidget, name)) is not None and w.isVisible() and w.height() > 0
+                for name in ("connectorNameField", "connectorKind", "connectorEndpoint", "connectorKv")
+            )
+            dialog.reject()
+
+        QTimer.singleShot(40, capture)
+        ConnectorEditorDialog.open(parent)
+        QApplication.processEvents()
+        assert observed["scroll_h"] >= observed["body_sh_h"] > 0
+        assert observed["fields_visible"] is True
+
+    host.close()
+    host.deleteLater()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
 def test_open_dialogs_resize_live_when_host_shrinks_or_maximizes(qapp):
     """弹窗打开期间宿窗实时缩小或最大化，弹窗应跟着缩放并重新居中。"""
     from codepulse.desktop.shell.desktop_shortcuts import ShortcutsDialog

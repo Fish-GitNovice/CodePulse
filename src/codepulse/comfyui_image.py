@@ -598,7 +598,7 @@ async def submit_workflow(settings, workflow, output_reference, maximum, *, medi
                             raise ImageGenerationError(
                                 f"等待 ComfyUI {media}时连接连续中断（任务 {prompt_id}，已重试 {failures} 次）；"
                                 "任务可能仍在远端执行，请先检查服务记录，避免重复提交。") from exc
-                        await asyncio.sleep(min(POLL_BACKOFF_MAX, float(2 ** (failures - 1))))
+                        await asyncio.sleep(min(POLL_BACKOFF_MAX, float(2 ** min(failures - 1, 20))))
                         continue
                     failures, outage_start = 0, None
                     record = history.get(prompt_id)

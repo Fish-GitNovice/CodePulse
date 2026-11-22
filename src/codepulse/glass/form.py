@@ -176,10 +176,14 @@ class FormDialog(GlassDialog):
         self.primary_action = None
         self.set_responsive_width(width, scale_ui_px=True, min_floor=260)
 
-    def _apply_responsive_geometry(self, *, center: bool = False):
+    def _sync_before_responsive_layout(self):
+        if getattr(self, "body", None) is not None:
+            self.body.invalidate()
+            self.body.activate()
+        if getattr(self, "_body_container", None) is not None:
+            self._body_container.updateGeometry()
         if getattr(self, "_body_scroll", None) is not None:
             self._body_scroll.updateGeometry()
-        super()._apply_responsive_geometry(center=center)
 
     # ── 内容与动作 ────────────────────────────────────────────────
     def exec(self):
