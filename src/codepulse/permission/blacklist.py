@@ -105,7 +105,10 @@ def _split_unquoted(command: str) -> list[str]:
 
 def _segment_head(segment: str) -> str:
     """取该段的程序名（去目录、去包装器前缀、跳过 VAR= 赋值）。"""
-    for token in re.findall(r'''"[^"]*"|'[^']*'|[^\s]+''', segment.lstrip(";&|\n \t")):
+    # 该 pattern 不含捕获组，findall 恒为纯字符串列表；显式标注避免
+    # typeshed 对 str pattern 的宽返回类型把 token 染成 Any。
+    tokens: list[str] = re.findall(r'''"[^"]*"|'[^']*'|[^\s]+''', segment.lstrip(";&|\n \t"))
+    for token in tokens:
         token = token.strip('"\'')
         if _ASSIGNMENT.match(token):
             continue

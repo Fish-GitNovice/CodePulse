@@ -12,11 +12,12 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import yaml
 
 from .matcher import ExactMatcher, Matcher, compile_matcher, matcher_any
+from .models import PermissionEffect, PermissionMode
 from .trust import PolicyTrust, config_fingerprint, directory_key, entry_key
 from .. import userdirs
 
@@ -110,7 +111,7 @@ def secret_file_reason(tool: str, value: str) -> str | None:
 class Rule:
     tool: str
     pattern: str
-    effect: str
+    effect: PermissionEffect
     source: Path
     exact: bool = False
     # 前缀语法编译出的匹配器；裸工具名规则（匹配该工具全部调用）保持 None。
@@ -124,6 +125,7 @@ def _parse_entry(entry: Any, source: Path) -> Rule | None:
     effect = str(entry.get("effect", "")).lower()
     if not isinstance(raw_rule, str) or effect not in {"allow", "deny"}:
         return None
+    effect = cast(PermissionEffect, effect)
     match = re.fullmatch(r"\s*([\w*-]+)\((.*)\)\s*", raw_rule, re.S)
     if not match:
         if not re.fullmatch(r"[\w*-]+", raw_rule.strip()):
@@ -143,7 +145,7 @@ def _parse_entry(entry: Any, source: Path) -> Rule | None:
     return Rule(tool, pattern, effect, source, False, matcher)
 
 
-def _read_policy(path: Path):
+def _read_policy(path: Path) -> tuple[Any, str]:
     try:
         raw = path.read_bytes()
         data = yaml.safe_load(raw.decode("utf-8"))
@@ -152,7 +154,7 @@ def _read_policy(path: Path):
         return None, ""
 
 
-def _rules_from_data(path: Path, data) -> list[Rule]:
+def _rules_from_data(path: Path, data: Any) -> list[Rule]:
     entries = data.get("rules", []) if isinstance(data, dict) else data
     if isinstance(entries, dict):
         entries = [entries]
@@ -204,7 +206,7 @@ class RuleSet:
         self.layers = []
         self.policies = []
         approvals = self.trust.approvals()
-        self.default_mode = "default"
+        self.default_mode: PermissionMode = "default"
         directories: list[Path] = []
         seen: set[str] = set()
         for index, path in enumerate(self.paths):
@@ -230,7 +232,7 @@ class RuleSet:
                 summary.append(f"defaultMode: {mode}")
                 pending = True
                 if trusted:
-                    self.default_mode = mode
+                    self.default_mode = cast(PermissionMode, mode)
             raw_directories = mapping.get("additionalDirectories")
             if isinstance(raw_directories, str):
                 raw_directories = [raw_directories]
@@ -339,7 +341,7 @@ class RuleSet:
         self._pattern_cache[key] = resolved
         return resolved
 
-    def evaluate(self, tool: str, value: str, *, exact_only: bool = False) -> tuple[str, str] | None:
+    def evaluate(self, tool: str, value: str, *, exact_only: bool = False) -> tuple[PermissionEffect, str] | None:
         normalized = normalize_tool(tool)
         # 内置凭据文件拒绝排在一切规则之前：它必须比用户/项目配置更硬。
         blocked = secret_file_reason(normalized, value)

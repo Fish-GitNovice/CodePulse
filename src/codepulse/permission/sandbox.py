@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextvars
 import os
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -26,7 +27,7 @@ _call_grants: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar("c
 
 
 @contextmanager
-def call_grants(paths):
+def call_grants(paths: Iterable[str | os.PathLike[str]]) -> Iterator[None]:
     """把一次已批准的项目外路径下发给沙箱，仅在当前调用（或任务）内有效。"""
     grants: set[str] = set()
     for item in paths:

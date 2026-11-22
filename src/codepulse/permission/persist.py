@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 import os
 import tempfile
+from typing import Any
 
 import yaml
 
@@ -16,7 +17,7 @@ def _local_path(cwd: str | Path) -> Path:
     return Path(cwd).resolve() / ".codepulse" / "permissions.local.yaml"
 
 
-def _load(target: Path) -> dict:
+def _load(target: Path) -> dict[str, Any]:
     try:
         data = yaml.safe_load(target.read_text(encoding="utf-8")) if target.exists() else None
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
@@ -32,7 +33,7 @@ def _load(target: Path) -> dict:
     return data
 
 
-def _write(target: Path, data: dict) -> None:
+def _write(target: Path, data: dict[str, Any]) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:

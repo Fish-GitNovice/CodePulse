@@ -43,13 +43,20 @@ DOCUMENT_SUFFIXES = frozenset({
 
 # 会改变项目状态的命令：迁移、启动服务、清库、删文件、装依赖、回滚工作区。
 # 只列明确会动的动作；转换/排版类命令（pandoc、soffice）与只读 cmdlet（如 Test-Path）不在此列。
+# PowerShell 侧补齐删除家族（Remove-Item 及别名 ri/rd）与注册表/计划任务/格式化：
+# `Format-Table` 这类同名前缀不匹配（format 后面必须紧跟盘符冒号）。
 _STATE_CHANGING = re.compile(
     r'(?:^|[\s&|;("\'])(?:python[0-9.]*\s+-m\s+)?(?:(?:[^\s&|;("\']*[/\\])?manage\.py\s+)?'
     r'(?:migrate|makemigrations|flush|runserver|collectstatic|loaddata|dbshell|sqlflush|'
     r'createsuperuser)(?![-\w./\\])'
     r'|(?:^|[\s&|;("\'])(?:python[0-9.]*\s+-m\s+|(?:[^\s&|;("\']*[/\\])?manage\.py\s+)test(?![-\w./\\])'
     r'|(?<![-\w.])(?:dropdb|createdb|initdb|pg_ctl|mysqldump|psql|mysql)(?![-\w./\\])'
-    r'|(?<![-\w.])(?:rm|del|erase|rmdir|unlink|truncate)(?![-\w./\\])'
+    r'|(?<![-\w.])(?:rm|del|erase|rmdir|unlink|truncate|remove-item)(?![-\w./\\])'
+    r'|(?<![\w./-])(?:ri|rd)(?![-\w./\\])'
+    r'|(?<![-\w.])reg\s+(?:add|delete|import|restore|copy)(?![-\w./\\])'
+    r'|(?<![-\w.])schtasks\s+/(?:create|delete|change)'
+    r'|(?<![-\w.])format\s+[a-z]:'
+    r'|(?<![-\w.])mkfs\b'
     r'|\bshutil\s*\.\s*rmtree\b|\bos\s*\.\s*(?:remove|unlink|rmdir)\b'
     r'|(?<![-\w.])git\s+(?:reset|checkout|clean|revert|stash)(?![-\w./\\])'
     r'|(?<![-\w.])(?:npm|pnpm|yarn|pip|pip3|uv|poetry|conda)\s+(?:install|add|remove|uninstall)(?![-\w./\\])'
@@ -79,6 +86,9 @@ def _non_doc_write_target(command: str) -> str | None:
                 if target:
                     candidates.append(target)
         head = Path(tokens[0].strip('"\'').replace('\\', '/')).name.lower() if tokens else ''
+        if head.endswith('.exe'):
+            # Windows 上以完整可执行名出现的命令（curl.exe、cp.exe）按裸名归类。
+            head = head[:-4]
         if head in _WRITE_SINKS:
             for item in tokens[1:]:
                 if not item.startswith('-'):
@@ -91,6 +101,27 @@ def _non_doc_write_target(command: str) -> str | None:
             non_flags = [t for t in tokens[1:] if not t.startswith('-')]
             if len(non_flags) >= 2:
                 candidates.append(non_flags[-1])
+        elif head in {'curl', 'wget', 'invoke-webrequest', 'iwr'}:
+            # 下载器的落盘参数同样是写落地：curl 的 -o/--output、wget 的 -O/-o/
+            # --output-document、Invoke-WebRequest 的 -OutFile。值可能空格分隔
+            # （-o app.py）、等号连接（--output=app.py）或贴在短旗标上（-oapp.py）。
+            # curl 的 -O 按远端名落盘，把 URL 也当候选交给后缀检查。
+            for idx in range(1, len(tokens)):
+                token = tokens[idx]
+                lowered = token.lower()
+                if lowered in {'-o', '--output', '--output-document', '-outfile'}:
+                    if idx + 1 < len(tokens):
+                        candidates.append(tokens[idx + 1])
+                elif lowered.startswith(('--output=', '--output-document=')):
+                    value = token.split('=', 1)[1]
+                    if value:
+                        candidates.append(value)
+                elif lowered.startswith('-outfile:'):
+                    value = token.split(':', 1)[1]
+                    if value:
+                        candidates.append(value)
+                elif token.startswith('-o') and len(token) > 2 and not token.startswith('--'):
+                    candidates.append(token[2:])
         for raw in candidates:
             target = raw.strip('"\'')
             normalized = target.replace('\\', '/').lower()

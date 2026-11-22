@@ -50,7 +50,7 @@ from ..permission import FILE_TOOLS, PermissionEngine, PermissionPrompt
 from ..permission.scope import TaskScope, scope_for_turn
 from ..permission.sandbox import call_grants
 from .context import active_agent
-from .events import Phase, ToolEvent, ToolPhase
+from .events import Phase as Phase, ToolEvent, ToolPhase
 from .progress import StallPolicy, ToolProgress
 from .budget import TurnBudget, TurnLimits
 from .tool_loading import DISCOVERY_DEFINITION, DISCOVERY_NAME, ToolLoading

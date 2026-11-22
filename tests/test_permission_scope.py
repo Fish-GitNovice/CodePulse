@@ -233,3 +233,45 @@ def test_read_only_cmdlets_and_hyphenated_names_do_not_trigger_task_scope(tmp_pa
     ):
         decision = engine.check('run', {'command': mutating})
         assert (decision.effect, decision.code) == ('ask', 'task_scope'), mutating
+
+
+def test_scope_catches_powershell_deletions_registry_tasks_and_downloader_writes(tmp_path):
+    """PowerShell 删除家族、注册表/计划任务/格式化与下载器落盘参数都要过范围这道门。"""
+    engine = PermissionEngine(tmp_path, mode='bypassPermissions', user_dir=tmp_path / 'u')
+    engine.set_scope(scope_for_turn(DOC_GOAL, tmp_path))
+
+    for command in (
+        'powershell -Command "Remove-Item src/app.py"',
+        'powershell -Command "ri src/app.py"',
+        'rd /s build',
+        'reg add HKCU\\Software\\Evil /v flag',
+        'schtasks /create /tn Task /sc once',
+        'curl -o src/app.py https://example.com',
+        'curl --output=app.py https://example.com',
+        'curl -sL -oapp.py https://example.com',
+        'wget -O app.py https://example.com',
+        'Invoke-WebRequest -Uri https://example.com -OutFile app.py',
+    ):
+        decision = engine.check('run', {'command': command})
+        assert (decision.effect, decision.code) == ('ask', 'task_scope'), command
+
+    # 格式化磁盘黑名单硬拒（deny 优先，与 git clean 同一口径）；范围层同样
+    # 把它标为越界，两层互不依赖。
+    for command in ('format c:', 'mkfs.ext4 /dev/sdb1'):
+        assert engine.check('run', {'command': command}).effect == 'deny', command
+
+
+def test_downloads_without_a_non_document_sink_stay_allowed(tmp_path):
+    """无落盘参数的下载、落到文档后缀、以及同名前缀的排版工具不能误拦。"""
+    engine = PermissionEngine(tmp_path, mode='bypassPermissions', user_dir=tmp_path / 'u')
+    engine.set_scope(scope_for_turn(DOC_GOAL, tmp_path))
+
+    for benign in (
+        'curl -s https://example.com/data.json',
+        'curl -s https://example.com/notes.pdf -o notes.pdf',
+        'wget -O 参考资料.docx https://example.com/doc',
+        'Invoke-WebRequest -Uri https://example.com',
+        'npm run format',
+    ):
+        decision = engine.check('run', {'command': benign})
+        assert decision.code != 'task_scope', benign

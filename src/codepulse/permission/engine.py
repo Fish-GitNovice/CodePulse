@@ -11,7 +11,8 @@ from .blacklist import dangerous_command_reason
 from ..process_guard import ProcessProtectionError, check_process_command
 from .commands import command_kind, command_parts
 from ..shell_runtime import SHELL_NAMES, command_identity, validate_run_options
-from .models import PermissionDecision, PermissionEffect, PermissionMode, PermissionRequest
+from .models import PermissionDecision, PermissionEffect, PermissionMode
+from .models import PermissionRequest as PermissionRequest
 from .persist import persist_local_allow, persist_local_directory
 from .rule import RuleSet, normalize_tool
 from .sandbox import PathSandbox
@@ -119,7 +120,7 @@ class PermissionEngine:
         if mode not in {"default", "acceptEdits", "plan", "bypassPermissions"}:
             raise ValueError(f"未知权限模式：{mode}")
         if self.parent is not None:
-            levels = ("plan", "default", "acceptEdits", "bypassPermissions")
+            levels: tuple[PermissionMode, ...] = ("plan", "default", "acceptEdits", "bypassPermissions")
             mode = levels[min(levels.index(mode), levels.index(self.parent.mode))]
         self.mode: PermissionMode = mode
 
@@ -211,7 +212,7 @@ class PermissionEngine:
             if self.scope is not None and self.scope.active:
                 return PermissionDecision('ask', '本轮是文档任务，Git 修改超出任务范围', 'task_scope')
             if rule:
-                return PermissionDecision(cast(PermissionEffect, rule[0]), rule[1], 'rule')
+                return PermissionDecision(rule[0], rule[1], 'rule')
             if (tool, value) in self._session_allows:
                 return PermissionDecision('allow', '本次会话已允许此 Git 操作', 'session_allow')
             if self.mode == 'bypassPermissions':
@@ -240,7 +241,7 @@ class PermissionEngine:
             if scoped:
                 return scoped
             if rule:
-                return PermissionDecision(cast(PermissionEffect, rule[0]), rule[1], 'rule')
+                return PermissionDecision(rule[0], rule[1], 'rule')
             if (tool, value) in self._session_allows:
                 return PermissionDecision('allow', '本次会话已允许此命令及截图路径', 'session_allow')
             if all(item.effect == 'allow' for item in decisions):
@@ -417,9 +418,9 @@ class PermissionEngine:
                 check_process_command(args['command'])
             except ProcessProtectionError as exc:
                 return PermissionDecision('deny', str(exc), 'process_protected')
-            reason = dangerous_command_reason(args["command"])
-            if reason:
-                return PermissionDecision("deny", reason, "dangerous_command")
+            danger_reason = dangerous_command_reason(args["command"])
+            if danger_reason:
+                return PermissionDecision("deny", danger_reason, "dangerous_command")
             # A denied command cannot hide behind a different shell or a safe
             # first segment. All denies still precede mode and reusable grants.
             for part in [args["command"], *parts]:

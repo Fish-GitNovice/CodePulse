@@ -4,8 +4,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections.abc import Iterable
 from pathlib import Path
 import tempfile
+from typing import Any
 
 import yaml
 
@@ -19,7 +21,7 @@ def config_fingerprint(path: Path, raw: bytes) -> str:
     return hashlib.sha256(identity+b"\0"+raw).hexdigest()
 
 
-def entry_key(kind: str, value) -> str:
+def entry_key(kind: str, value: object) -> str:
     return hashlib.sha256(json.dumps([kind, value], sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
@@ -32,7 +34,7 @@ class PolicyTrust:
         self.root = os.path.normcase(str(cwd.resolve()))
         self.path = Path(user_dir) / "permission_trust.yaml" if user_dir is not None else DEFAULT_TRUST_PATH
 
-    def _load(self, *, strict=False):
+    def _load(self, *, strict: bool = False) -> dict[str, Any]:
         try:
             data = yaml.safe_load(self.path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
@@ -45,11 +47,11 @@ class PolicyTrust:
                 raise ValueError("无法读取权限信任记录，已保留原文件") from exc
             return {}
 
-    def approvals(self):
+    def approvals(self) -> dict[str, Any]:
         root = self._load().get(self.root, {})
         return root if isinstance(root, dict) else {}
 
-    def remember(self, scope, *, fingerprint=None, entries=()):
+    def remember(self, scope: str, *, fingerprint: str | None = None, entries: Iterable[str] = ()) -> None:
         data = self._load(strict=True)
         root = data.setdefault(self.root, {})
         if not isinstance(root, dict):
@@ -65,14 +67,14 @@ class PolicyTrust:
         record["entries"] = sorted(set(item for item in approved if isinstance(item, str)) | set(entries))
         self._write(data)
 
-    def revoke(self, scope):
+    def revoke(self, scope: str) -> None:
         data = self._load(strict=True)
         root = data.get(self.root, {})
         if isinstance(root, dict):
             root.pop(scope, None)
         self._write(data)
 
-    def _write(self, data):
+    def _write(self, data: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = None
         try:
