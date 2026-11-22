@@ -204,3 +204,32 @@ def test_scope_catches_shell_redirection_and_copy_to_non_document_files(tmp_path
         'python -c "print(2 > 1)"',
     ):
         assert engine.check('run', {'command': benign}).code != 'task_scope', benign
+
+
+def test_read_only_cmdlets_and_hyphenated_names_do_not_trigger_task_scope(tmp_path):
+    engine = PermissionEngine(tmp_path, mode='bypassPermissions', user_dir=tmp_path / 'u')
+    engine.set_scope(scope_for_turn(DOC_GOAL, tmp_path))
+
+    for benign in (
+        (
+            'powershell -NoProfile -Command '
+            '"Get-ChildItem \'D:\\workbuddy\' | Select-Object Name,Length | Format-Table -AutoSize; '
+            'Test-Path \'D:\\workbuddy\\resources\\app.asar\'"'
+        ),
+        'powershell -Command "Test-Connection localhost -Count 1"',
+        'test -f draft.md',
+        'pandoc test.md -o out.docx',
+        'cat mysql-notes.md',
+        'echo "this is a test"',
+    ):
+        decision = engine.check('run', {'command': benign})
+        assert decision.effect == 'allow' and decision.code != 'task_scope', benign
+
+    for mutating in (
+        'python manage.py test',
+        './manage.py test',
+        'python -m test',
+        'powershell -Command "rm -rf build"',
+    ):
+        decision = engine.check('run', {'command': mutating})
+        assert (decision.effect, decision.code) == ('ask', 'task_scope'), mutating

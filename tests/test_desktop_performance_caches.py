@@ -144,6 +144,7 @@ def test_startup_warms_chromium_after_handoff_only(app, monkeypatch, tmp_path, a
             splash.hide()
             timers[-1][1]()
             assert warmed == [True]
+            assert terminals == [True]
     finally:
         splash.close()
         if hasattr(splash, 'window'):

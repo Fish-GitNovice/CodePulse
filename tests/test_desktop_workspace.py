@@ -1534,6 +1534,57 @@ def test_terminal_tab_runs_commands_in_a_persistent_shell(window):
     assert workspace.pages.currentWidget() is terminal
 
 
+def test_first_open_terminal_warms_before_show_without_host_layout_request(window, monkeypatch):
+    """即便启动期跳过了预热，面板展开前也必须先预热终端，首次与后续打开终端的布局开销一致。"""
+    from PySide6.QtCore import QEvent, QObject
+    from codepulse.desktop.workspace.desktop_workspace_terminal import WorkspaceTerminal
+
+    monkeypatch.setattr(WorkspaceTerminal, 'focus_input', lambda self: None)
+    workspace = window.file_workspace
+    assert not workspace._terminal_warmed
+    workspace.set_open(True)
+    assert workspace._terminal_warmed
+    QTest.qWait(200)
+
+    class Spy(QObject):
+        def __init__(self):
+            super().__init__()
+            self.host_layouts = 0
+            self.terminal_events = []
+
+        def eventFilter(self, obj, event):
+            if obj is window and event.type() == QEvent.Type.LayoutRequest:
+                self.host_layouts += 1
+            elif obj in (workspace.terminal_page, workspace.terminal_page.output) and event.type() in (
+                QEvent.Type.LayoutRequest, QEvent.Type.PolishRequest,
+            ):
+                self.terminal_events.append(event.type())
+            return False
+
+    spy = Spy()
+    window.installEventFilter(spy)
+    workspace.terminal_page.installEventFilter(spy)
+    workspace.terminal_page.output.installEventFilter(spy)
+    try:
+        index = workspace.open_terminal()
+        QTest.qWait(50)
+        first_host_layouts = spy.host_layouts
+        assert spy.terminal_events == []
+
+        spy.host_layouts = 0
+        workspace.close_tab(index)
+        QTest.qWait(50)
+        spy.host_layouts = 0
+        workspace.open_terminal()
+        QTest.qWait(50)
+        assert first_host_layouts == spy.host_layouts
+        assert spy.terminal_events == []
+    finally:
+        window.removeEventFilter(spy)
+        workspace.terminal_page.removeEventFilter(spy)
+        workspace.terminal_page.output.removeEventFilter(spy)
+
+
 @pytest.mark.parametrize("dpr", [1.0, 1.25, 1.5, 2.0])
 @pytest.mark.parametrize("kind", ["folder", "folder_open", "file", "code", "directory", "project",
                                    "workspace", "refresh", "search", "image", "html_color",

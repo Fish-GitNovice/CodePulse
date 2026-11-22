@@ -6683,6 +6683,8 @@ def main(*, account_store=None, startup_splash=None):
                     return
                 from codepulse.desktop.workspace.desktop_workspace_browser import prewarm_web_engine
                 prewarm_web_engine()
+                if workspace_panel is not None:
+                    workspace_panel.warm_terminal()
             QTimer.singleShot(1500, window, deferred_prewarm)
         from codepulse.desktop.settings.desktop_appearance_audit import record_appearance_event
 

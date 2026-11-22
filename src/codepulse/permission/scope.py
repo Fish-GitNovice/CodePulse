@@ -42,16 +42,17 @@ DOCUMENT_SUFFIXES = frozenset({
 })
 
 # 会改变项目状态的命令：迁移、启动服务、清库、删文件、装依赖、回滚工作区。
-# 只列明确会动的动作；转换/排版类命令（pandoc、soffice）不在此列，不打扰正常出稿。
+# 只列明确会动的动作；转换/排版类命令（pandoc、soffice）与只读 cmdlet（如 Test-Path）不在此列。
 _STATE_CHANGING = re.compile(
-    r'(?:^|[\s&|;(])(?:python[0-9.]*\s+-m\s+)?(?:manage\.py\s+)?'
+    r'(?:^|[\s&|;("\'])(?:python[0-9.]*\s+-m\s+)?(?:(?:[^\s&|;("\']*[/\\])?manage\.py\s+)?'
     r'(?:migrate|makemigrations|flush|runserver|collectstatic|loaddata|dbshell|sqlflush|'
-    r'createsuperuser|test)\b'
-    r'|\b(?:dropdb|createdb|initdb|pg_ctl|mysqldump|psql|mysql)\b'
-    r'|\b(?:rm|del|erase|rmdir|unlink|truncate)\b'
+    r'createsuperuser)(?![-\w./\\])'
+    r'|(?:^|[\s&|;("\'])(?:python[0-9.]*\s+-m\s+|(?:[^\s&|;("\']*[/\\])?manage\.py\s+)test(?![-\w./\\])'
+    r'|(?<![-\w.])(?:dropdb|createdb|initdb|pg_ctl|mysqldump|psql|mysql)(?![-\w./\\])'
+    r'|(?<![-\w.])(?:rm|del|erase|rmdir|unlink|truncate)(?![-\w./\\])'
     r'|\bshutil\s*\.\s*rmtree\b|\bos\s*\.\s*(?:remove|unlink|rmdir)\b'
-    r'|\bgit\s+(?:reset|checkout|clean|revert|stash)\b'
-    r'|\b(?:npm|pnpm|yarn|pip|pip3|uv|poetry|conda)\s+(?:install|add|remove|uninstall)\b'
+    r'|(?<![-\w.])git\s+(?:reset|checkout|clean|revert|stash)(?![-\w./\\])'
+    r'|(?<![-\w.])(?:npm|pnpm|yarn|pip|pip3|uv|poetry|conda)\s+(?:install|add|remove|uninstall)(?![-\w./\\])'
     r'|\.sqlite3?\b',
     re.I)
 

@@ -2008,6 +2008,8 @@ class FileWorkspace(QWidget):
         changed = (not was_hidden) != visible
         transcript = self.host.transcript
         with transcript.relayout_batch() if changed else nullcontext():
+            if visible and was_hidden and not self._terminal_warmed:
+                self.warm_terminal()
             self.setVisible(visible)
             splitter = getattr(self.host, 'workspace_splitter', None)
             if splitter is not None:
@@ -2527,18 +2529,17 @@ class FileWorkspace(QWidget):
             self._terminal_pages.append(terminal)
             self.pages.addWidget(terminal)
             self.sync_scrollbars()
-        # 切页、焦点转移和终端首帧渲染合并成一次上屏：中间任何一帧单独
-        # 露出来，透明主窗都会被 DWM 重新合成，用户看到的就是闪一下。
-        host = self.host
-        updates = host.updatesEnabled()
+        # 切页、焦点转移和终端首帧渲染合并成一次上屏；只冻结工作区面板本身，
+        # 不把整块透明主窗（对话区/侧栏）一起标脏重绘。
+        updates = self.updatesEnabled()
         if updates:
-            host.setUpdatesEnabled(False)
+            self.setUpdatesEnabled(False)
         try:
             return self._open_action_tab(self.TAB_TERMINAL, terminal, 'xterm-256color',
                                          '在项目目录执行命令；cd 切换目录后命令跟着新目录跑')
         finally:
             if updates:
-                host.setUpdatesEnabled(True)
+                self.setUpdatesEnabled(True)
 
     def open_background_task(self, terminal_id: str):
         """后台任务详情：只读输出，按 terminal id 复用同一张标签页。"""
