@@ -210,8 +210,9 @@ def test_hover_card_surface_and_ink_follow_the_theme(qapp, popup_owner, mode):
         assert (surface.red(), surface.green(), surface.blue()) == (sheet.red(), sheet.green(), sheet.blue()), current
         assert surface.alpha() == 255
         ink = theme.token_color("ink").name().lower()
+        muted = theme.token_color("muted").name().lower()
         assert ink in card.title.styleSheet().lower(), (current, card.title.styleSheet())
-        assert ink in card.project.styleSheet().lower(), (current, card.project.styleSheet())
+        assert muted in card.project.styleSheet().lower(), (current, card.project.styleSheet())
     card.close()
 
 
@@ -409,6 +410,11 @@ def test_hover_card_wraps_a_long_project_path_instead_of_stretching(qapp, popup_
     card.show_for("你好", "刚刚", "CodePulse", row)
     qapp.processEvents()
     assert (card.width(), card.height()) == (narrow_width, narrow_height)
+
+    win_path = r"C:\Users\admin\.codepulse\users\0db0f91525639196\chats\roadster-c-ramp\index.html"
+    card.show_for(win_path, "刚刚", "CodePulse", row)
+    qapp.processEvents()
+    assert not card.title.text().splitlines()[0].endswith(":")
     card.close()
 
 
@@ -930,3 +936,61 @@ def test_skill_panel_reports_the_smallest_card_it_can_still_use(popup_owner):
     assert panel.scroll.height() < panel._design_list_cap
     panel.close()
     QApplication.processEvents()
+
+
+def test_hover_card_stacks_folder_and_time_rows(qapp, popup_owner):
+    """悬停卡对齐参考设计：标题中等字重，下方依次叠放工作区行和时钟时间行。"""
+    popup_owner.resize(640, 420)
+    theme.set_theme(theme.LIGHT)
+    card = HoverCard(popup_owner)
+    card.show_for("Fix Rounded Fullscreen UI", "Updated 19:24", "CodePulse", QRect(20, 40, 180, 30))
+    qapp.processEvents()
+    assert card.title.font().weight() == 500
+    assert card.title.geometry().bottom() < card.project_bar.geometry().top()
+    assert card.project_bar.geometry().bottom() < card.meta.geometry().top()
+    assert not card.folder.pixmap().isNull()
+    assert not card.device.pixmap().isNull()
+    card.close()
+
+
+def test_popup_gaussian_shadow_has_smooth_decay_and_subtle_border(qapp, popup_owner):
+    """全项目浮层在浅色下应具备轻柔连续扩散的底部阴影与极细轮廓，不留平直灰条。"""
+    from codepulse.desktop.theme.desktop_popup import WhitePopup, popup_card_border
+    from codepulse.desktop.theme.desktop_ui import StatusToast
+
+    theme.set_theme(theme.LIGHT)
+    edge = popup_card_border()
+    assert edge.alpha() <= 18
+    assert WhitePopup.corner_radius == 14
+
+    popup_owner.resize(480, 260)
+    popup_owner.setStyleSheet("background: #ffffff;")
+    popup_owner.show()
+    card = HoverCard(popup_owner)
+    card.show_for("Fix Rounded Fullscreen UI", "Updated 19:24", "CodePulse", QRect(16, 40, 120, 30))
+    qapp.processEvents()
+
+    image = popup_owner.grab(card.geometry()).toImage()
+    ratio = image.devicePixelRatio() or 1.0
+    cx = round(card.width() * ratio / 2)
+    surface_bottom = round((card.height() - POPUP_MARGIN) * ratio)
+    samples = [
+        image.pixelColor(cx, min(image.height() - 1, surface_bottom + round(d * ratio))).red()
+        for d in range(1, 14)
+    ]
+    # 从贴近下边线处温和变亮到接近纯白，且相邻像素不能出现大段卡死灰条
+    assert samples[0] >= 236
+    assert samples[-1] >= 253
+    assert all(b >= a for a, b in zip(samples, samples[1:])), samples
+
+    toast = StatusToast(popup_owner)
+    toast.show_message("已保存")
+    qapp.processEvents()
+    t_img = popup_owner.grab(toast.geometry()).toImage()
+    t_ratio = t_img.devicePixelRatio() or 1.0
+    t_bottom = round((toast.height() - StatusToast.SHADOW_PAD) * t_ratio)
+    t_edge = t_img.pixelColor(round(toast.width() * t_ratio / 2), t_bottom + 1).red()
+    assert 236 <= t_edge <= 252
+    card.close()
+    toast.hide()
+

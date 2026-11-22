@@ -9,7 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QTimer, Qt
-from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit,
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QPlainTextEdit, QVBoxLayout, QWidget)
 
 from codepulse.desktop.theme import desktop_theme as theme
@@ -21,7 +21,7 @@ from codepulse.desktop.settings.desktop_mcp import (
     mcp_server_rows, mcp_transport_summary as _transport_summary,
     parse_kv_lines as _parse_kv)
 from codepulse.desktop.settings.desktop_settings_widgets import SettingRow, StatusBadge
-from codepulse.desktop.theme.desktop_ui import ui_font
+from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, ui_font
 from codepulse.mcp.trust import describe_config, remember_trust, server_fingerprint
 
 # 分组展示顺序：自带 → 项目级 → 用户级；每组只在实际有成员时渲染。
@@ -150,7 +150,7 @@ class McpAddForm(QFrame):
         self.name.setPlaceholderText("名称（字母、数字、下划线或短横线）")
         layout.addWidget(self.name)
 
-        self.kind = QComboBox()
+        self.kind = AnimatedComboBox()
         self.kind.setObjectName("mcpAddType")
         self.kind.addItem("stdio（本地命令）", "stdio")
         self.kind.addItem("http（远程地址）", "http")

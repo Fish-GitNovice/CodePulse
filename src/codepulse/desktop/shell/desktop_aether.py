@@ -3,12 +3,13 @@
 Only presentation is taken from the prototype; actions use CodePulse's real
 session, project and configuration controllers.
 """
+import math
 from pathlib import Path
 
 from codepulse.desktop import ASSETS
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFontMetrics, QKeySequence, QPainter, QPainterPath, QPen, QShortcut
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFontMetrics, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit, QPushButton, QScrollArea,
     QSizePolicy, QTabBar, QVBoxLayout, QWidget,
@@ -675,7 +676,7 @@ class WorkspaceRow(QPushButton):
 class WorkspacePopup(WhitePopup):
     """带即时搜索的项目菜单，当前项目只用右侧勾选表示。"""
 
-    corner_radius = 12
+    corner_radius = 14
     MAX_VISIBLE_ROWS = 8
 
     def __init__(self, picker, entries, current, on_choose, on_add):
@@ -859,6 +860,94 @@ class NavigationScrollBar(RevealScrollBar):
         self._on_fade(self.reveal_target())
 
 
+class NavigationEdgeFade(QWidget):
+    """视口底端的渐变隐退带：在下方仍有可滚内容时，把列表行平滑融进侧栏底色。"""
+
+    BAND = 40
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._band_key = None
+        self._band = QPixmap()
+        self._strip_key = None
+        self._strip = QImage()
+        self.hide()
+
+    @staticmethod
+    def _alpha_strip(base: QColor, pixels: int, ratio: float) -> QImage:
+        """按物理行生成逐行 premultiplied 遮罩条：避免 QLinearGradient 8-bit 查表在浅底上产生 ±1 灰阶横纹。"""
+        strip = QImage(1, pixels, QImage.Format.Format_ARGB32_Premultiplied)
+        strip.fill(Qt.GlobalColor.transparent)
+        with QPainter(strip) as painter:
+            for row in range(pixels):
+                if row == pixels - 1:
+                    alpha = base.alpha()
+                else:
+                    t = (row + 0.5) / pixels
+                    factor = t * t * (3.0 - 2.0 * t)
+                    alpha = round(base.alpha() * factor)
+                color = QColor(base)
+                color.setAlpha(alpha)
+                painter.fillRect(0, row, 1, 1, color)
+        strip.setDevicePixelRatio(ratio)
+        return strip
+
+    def _solid_strip(self, color: QColor, height: int, ratio: float) -> QImage:
+        pixels = max(1, round(height * ratio))
+        key = (pixels, ratio, color.rgba())
+        if key != self._strip_key or self._strip.isNull():
+            self._strip = self._alpha_strip(color, pixels, ratio)
+            self._strip_key = key
+        return self._strip
+
+    def paintEvent(self, event):
+        height = max(1, self.height())
+        ratio = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        if getattr(self.window(), "_wallpaper_effects_active", False):
+            window = self.window()
+            sidebar = getattr(window, "navigation_sidebar", None)
+            origin = self.mapTo(window, QPoint())
+            bg = getattr(window, "_background_pixmap", None)
+            scaled = getattr(window, "_background_scaled", None)
+            prefs = getattr(window, "_appearance_preferences", None) or getattr(window, "preferences", None)
+            key = (
+                self.width(), height, ratio, origin.x(), origin.y(),
+                sidebar.size() if sidebar is not None else self.size(),
+                theme.current(), theme.animation_enabled(),
+                bg.cacheKey() if bg is not None and not bg.isNull() else 0,
+                scaled.cacheKey() if scaled is not None and not scaled.isNull() else 0,
+                getattr(prefs, "glass_opacity", 40),
+                bool(getattr(window, "_background_fade_start", 0.0)),
+            )
+            if key != self._band_key or self._band.isNull() or getattr(window, "_background_fade_start", 0.0):
+                pixels_w = max(1, math.ceil(self.width() * ratio))
+                pixels_h = max(1, round(height * ratio))
+                image = QPixmap(pixels_w, pixels_h)
+                image.setDevicePixelRatio(ratio)
+                image.fill(Qt.GlobalColor.transparent)
+                mask = self._solid_strip(QColor(0, 0, 0, 255), height, ratio)
+                target = self.parentWidget() or self
+                with QPainter(image) as layer:
+                    if target is not self:
+                        layer.translate(0, -self.y())
+                    paint_panel_surface(target, layer, "sidebar", divider=False)
+                    if target is not self:
+                        layer.translate(0, self.y())
+                    layer.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+                    layer.drawImage(QRectF(0, 0, self.width() + 1, height), mask)
+                self._band_key = key
+                self._band = image
+            with QPainter(self) as painter:
+                painter.drawPixmap(0, 0, self._band)
+            return
+
+        strip = self._solid_strip(theme.token_color("sidebar"), height, ratio)
+        with QPainter(self) as painter:
+            painter.drawImage(QRectF(0, 0, self.width(), height), strip)
+
+
 class NavigationScroll(QScrollArea):
     """Route wheel input over embedded lists to the one sidebar scrollbar."""
 
@@ -869,6 +958,62 @@ class NavigationScroll(QScrollArea):
         install_reveal_scrollbars(self, width=RevealScrollBar.HANDLE_WIDTH + 2)
         from codepulse.desktop.chat.desktop_chat_scroll import SmoothWheelScroll
         self._wheel_scroll = SmoothWheelScroll(self, immediate_first_step=True)
+        self._bottom_fade = NavigationEdgeFade(self.viewport())
+        self.viewport().installEventFilter(self)
+        bar = self.verticalScrollBar()
+        bar.valueChanged.connect(self._update_edge_fade)
+        bar.rangeChanged.connect(self._update_edge_fade)
+
+    def setWidget(self, widget):
+        super().setWidget(widget)
+        self._update_edge_fade()
+
+    def _update_edge_fade(self, *_):
+        fade = getattr(self, "_bottom_fade", None)
+        if fade is None:
+            return
+        viewport = self.viewport()
+        height = viewport.height()
+        width = max(0, viewport.width())
+        bar = self.verticalScrollBar()
+        remaining = max(0, bar.maximum() - bar.value())
+        max_band = min(ui_px(NavigationEdgeFade.BAND), max(0, height // 3))
+        band = min(max_band, remaining * 3) if remaining > 0 and width > 0 else 0
+        if band <= 0:
+            if fade.isVisible():
+                fade.hide()
+            return
+        rect = QRect(0, height - band, width, band)
+        if fade.geometry() != rect:
+            fade.setGeometry(rect)
+        if not fade.isVisible():
+            fade.show()
+        fade.raise_()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_edge_fade()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._update_edge_fade()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.StyleChange, QEvent.Type.FontChange):
+            fade = getattr(self, "_bottom_fade", None)
+            if fade is not None:
+                fade._band_key = None
+            self._update_edge_fade()
+            if fade is not None and fade.isVisible():
+                fade.update()
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        self._update_edge_fade()
+        fade = getattr(self, "_bottom_fade", None)
+        if fade is not None and fade.isVisible():
+            fade.update()
 
     def wheelEvent(self, event):
         if not self._wheel_scroll.wheel(event):
@@ -885,7 +1030,11 @@ class NavigationScroll(QScrollArea):
         viewport.installEventFilter(self)
 
     def eventFilter(self, watched, event):
-        if watched != self.viewport() and event.type() == QEvent.Type.Wheel:
+        if watched is self.viewport():
+            if event.type() == QEvent.Type.ChildAdded and event.child() is not self._bottom_fade:
+                self._bottom_fade.raise_()
+            return super().eventFilter(watched, event)
+        if event.type() == QEvent.Type.Wheel:
             # Dispatch directly to smooth wheel / scrollbar: QApplication wheel routing
             # can hit the embedded viewport again and recursively forward it.
             return self._wheel_scroll.wheel(event) or self.verticalScrollBar().event(event)

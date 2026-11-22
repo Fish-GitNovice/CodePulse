@@ -14,6 +14,19 @@ from .dialog import belongs_to
 from .surface import window_corner_radius, window_surface_path
 
 
+_PROMPT_DROP_EVENTS = frozenset((
+    QEvent.Type.DragEnter,
+    QEvent.Type.DragMove,
+    QEvent.Type.DragLeave,
+    QEvent.Type.Drop,
+))
+_PROMPT_FILTER_EVENTS = _PROMPT_DROP_EVENTS | frozenset((
+    QEvent.Type.Resize,
+    QEvent.Type.MouseMove,
+    QEvent.Type.MouseButtonPress,
+))
+
+
 class SessionList(QListWidget):
     menuRequested = Signal(QPoint)
     # 悬停到某一行 / 离开列表。信息卡由 `SidebarNavigation` 持有，列表只负责报告
@@ -380,30 +393,38 @@ class PromptEdit(ChatPlainTextEdit):
         self._sync_placeholder()
 
     def eventFilter(self, watched, event):
-        if event.type() == QEvent.Type.Resize and watched is self.window():
-            # The window-height cap can change without a change in text width.
-            self.sync_height()
-        if watched is self.viewport() and event.type() == QEvent.Type.MouseMove:
-            # 给 mouseMoveEvent 打标记：这条移动确实经过了视口转发，且局部坐标
-            # 与全局坐标对得上。合成移动（拖动中滚动条把手等几何变化触发的那条）
-            # 虽然也发到视口，但局部坐标是窗口系的（实测 y 偏了整个视口高度），
-            # mapFromGlobal 对不上——不能当拖动位置用。
-            mapped = self.viewport().mapFromGlobal(event.globalPosition().toPoint())
-            local = event.position().toPoint()
-            self._drag_via_viewport = (abs(mapped.x() - local.x()) <= 1
-                                       and abs(mapped.y() - local.y()) <= 1)
-        if (watched is self._attachment_drop_surface and event.type() in {
-                QEvent.Type.DragEnter, QEvent.Type.DragMove,
-                QEvent.Type.DragLeave, QEvent.Type.Drop}):
-            if self._handle_attachment_drag(event):
+        kind = event.type()
+        if kind not in _PROMPT_FILTER_EVENTS:
+            return False
+        viewport = self.viewport()
+        if kind == QEvent.Type.MouseMove:
+            if watched is viewport:
+                # 给 mouseMoveEvent 打标记：这条移动确实经过了视口转发，且局部坐标
+                # 与全局坐标对得上。合成移动（拖动中滚动条把手等几何变化触发的那条）
+                # 虽然也发到视口，但局部坐标是窗口系的（实测 y 偏了整个视口高度），
+                # mapFromGlobal 对不上——不能当拖动位置用。
+                mapped = viewport.mapFromGlobal(event.globalPosition().toPoint())
+                local = event.position().toPoint()
+                self._drag_via_viewport = (abs(mapped.x() - local.x()) <= 1
+                                           and abs(mapped.y() - local.y()) <= 1)
+                return super().eventFilter(watched, event)
+            return False
+        if kind == QEvent.Type.Resize:
+            if watched is self.window():
+                # The window-height cap can change without a change in text width.
+                self.sync_height()
+            return super().eventFilter(watched, event) if watched is viewport else False
+        if kind in _PROMPT_DROP_EVENTS:
+            if watched is self._attachment_drop_surface and self._handle_attachment_drag(event):
                 return True
+            return super().eventFilter(watched, event) if watched is viewport else False
         # Blank glass surfaces and labels do not normally take keyboard focus.
         # Clicking them must still stop the editor's blinking caret.
-        if (event.type() == QEvent.Type.MouseButtonPress and self.hasFocus()
+        if (kind == QEvent.Type.MouseButtonPress and self.hasFocus()
                 and belongs_to(self.window(), watched)
                 and watched is not self and not self.isAncestorOf(watched)):
             self.clearFocus()
-        return super().eventFilter(watched, event)
+        return super().eventFilter(watched, event) if watched is viewport else False
 
     def inputMethodEvent(self, event):
         # IME preedit is not document text yet, but is already visible input.

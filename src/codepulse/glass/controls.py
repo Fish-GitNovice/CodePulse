@@ -120,7 +120,7 @@ class LiquidPanel(QFrame):
         # 每帧重绘都要重画一遍，先渲成位图再贴。
         from codepulse.desktop.theme.desktop_ui import cached_overlay_pixmap, paint_device_ratio
         card = theme.inside_stroke_rect(painter, bounds, 0).translated(0, 2)
-        pad = 7  # 覆盖最外层 spread = 14 × .4 = 5.6 的外扩。
+        pad = 7
         dpr = paint_device_ratio(painter)
         image = cached_overlay_pixmap(
             ('composerGlow', round(card.width()), round(card.height()), self.radius,
@@ -135,18 +135,11 @@ class LiquidPanel(QFrame):
 
 
 def _paint_glow_layers(painter, card, radius, dark):
-    # 辉光的"大小"由步距 × 层数决定：2026-11-21 用户反馈边缘泛光太大（参考稿
-    # 是贴着卡面一圈很短的柔光），步距从 .75 收到 .4，最外圈 10.5px → 5.6px。
-    # 层数不减，保证衰减依旧平滑不出色带。
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setPen(Qt.PenStyle.NoPen)
-    shadow = theme.token_color("shadow")
-    shadow.setAlpha(3 if dark else 1)
-    painter.setBrush(shadow)
-    for step in range(14, 0, -1):
-        spread = step * .4
-        painter.drawRoundedRect(card.adjusted(-spread, -spread, spread, spread),
-                                radius + spread, radius + spread)
+    """输入卡外围的一圈贴边柔光，与弹层共用同一高斯衰减（不露阶梯色带）。"""
+    theme.paint_gaussian_shadow_layers(
+        painter, card, float(radius), 6.5,
+        16.0 if dark else 10.0, dy=0.0, sigma=2.2, steps=24,
+    )
 
 
 class LiquidButton(QPushButton):
@@ -765,7 +758,7 @@ class GlassPopup(WhitePopup):
 
 
 class GlassChoicePopup(GlassPopup):
-    corner_radius = 12
+    corner_radius = 14
 
     def __init__(self, selector):
         super().__init__(selector, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
@@ -1189,7 +1182,7 @@ class GlassAddPopup(GlassPopup):
     它是一张浮层，不是输入区的延伸。
     """
 
-    corner_radius = 12
+    corner_radius = 14
 
     # 卡面细亮边（模板 border-white/[0.09]）已提升为 WhitePopup 基类默认
     # （`desktop_popup.popup_card_border`），所有弹窗统一有一道轮廓线；
@@ -1715,7 +1708,7 @@ class SkillPanel(GlassPopup):
     反推列表能放几行，卡片整体永不越出屏幕。
     """
 
-    corner_radius = 12
+    corner_radius = 14
     on_close = None
     on_resize = None
     _close_notified = False
@@ -2144,7 +2137,7 @@ class ConnectorPanel(GlassPopup):
     会停在"已启用"上。调用方按返回值调 `set_enabled` 回填真实状态。
     """
 
-    corner_radius = 12
+    corner_radius = 14
     on_close = None
     on_resize = None
     _close_notified = False

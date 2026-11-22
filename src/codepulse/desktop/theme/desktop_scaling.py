@@ -21,6 +21,11 @@ from codepulse.desktop.theme import desktop_typography as typography
 ABSOLUTE_TEXT = "codepulseAbsoluteTypography"
 DEFERRED_TYPOGRAPHY = "_codepulseDeferredTypography"
 _FONT_SIZE = re.compile(r"(font-size\s*:\s*)(\d+(?:\.\d+)?)(px|pt)", re.I)
+_TYPOGRAPHY_EVENTS = frozenset((
+    QEvent.Type.Polish,
+    QEvent.Type.StyleChange,
+    QEvent.Type.FontChange,
+))
 
 
 def mark_deferred_typography(widget: QWidget) -> None:
@@ -197,10 +202,10 @@ class TypographyController(QObject):
             widget.setFixedHeight(height)
 
     def eventFilter(self, widget, event):
-        if self.busy or not isinstance(widget, QWidget):
+        if self.busy:
             return False
         kind = event.type()
-        if kind not in {QEvent.Type.Polish, QEvent.Type.StyleChange, QEvent.Type.FontChange}:
+        if kind not in _TYPOGRAPHY_EVENTS or not isinstance(widget, QWidget):
             return False
         self.busy = True
         try:
@@ -400,7 +405,7 @@ def apply_font_size(root, size):
     if changed:
         from codepulse.desktop.theme.desktop_popup import HoverCard
         for widget in list(app.allWidgets()):
-            if isinstance(widget, HoverCard):
+            if isinstance(widget, HoverCard) or widget.property("_codepulseHideOnFontScale"):
                 widget.hide()
         navigation = getattr(root, "sidebar_navigation", None)
         if navigation is not None:

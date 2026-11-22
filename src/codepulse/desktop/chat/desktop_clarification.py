@@ -41,7 +41,7 @@ QUESTION_FREE_TEXT_HINT = '在下方输入框写下你的说明，写完点提�
 
 QUESTION_STYLE = """
 QWidget { font-family:__QUESTION_FONT__; }
-QFrame#clarificationCard { background:@sheet; border:1px solid @border; border-radius:20px; }
+QFrame#clarificationCard { background:@sheet; border:1px solid @line; border-radius:14px; }
 QLabel { background:transparent; border:none; color:@ink; font-size:13px; }
 QLabel#clarificationHeading, QLabel#clarificationHint { color:@muted; font-size:11px; }
 QLabel#clarificationQuestion { font-size:14px; font-weight:500; }

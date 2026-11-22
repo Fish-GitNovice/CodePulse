@@ -218,10 +218,12 @@ def _body_pixel(popup):
 def test_context_popup_is_glass_in_the_wallpaper_theme(window, monkeypatch):
     """透明壁纸档下气泡必须跟其他浮层同一层玻璃，不能还是一块不透明灰板。
 
-    原先 `paintEvent` 写死 `#3f3f3f`：静态主题下没问题，切到动态壁纸主题后
+    原先 `paintEvent` 写死静态深灰：静态主题下没问题，切到动态壁纸主题后
     整窗都是半透明玻璃，只有这枚气泡是不透光的灰方块（用户截图报的"灰底"）。
     """
+    from PySide6.QtGui import QColor
     from codepulse.desktop.theme import desktop_theme as theme
+    from codepulse.desktop.theme.desktop_tooltip import TOOLTIP_BG
 
     popup = window.context_ring.popup
     window.conversation.add_user("你好")
@@ -241,24 +243,30 @@ def test_context_popup_is_glass_in_the_wallpaper_theme(window, monkeypatch):
     assert seen['path'] is not None and seen['path'].contains(QPointF(popup._tip_x, popup.height() - 2)), \
         "采样裁剪没覆盖小三角，三角那几像素只会剩染色、明显发灰"
     glass = _body_pixel(popup)
-    assert glass.getRgb()[:3] != (63, 63, 63) or glass.alpha() < 250, "气泡本体还是不透明灰板"
+    assert glass.getRgb()[:3] != QColor(TOOLTIP_BG).getRgb()[:3] or glass.alpha() < 250, "气泡本体还是不透明灰板"
     # 文字跟着材质翻成墨色；白字压在浅玻璃上会看不见。
     assert theme.token_color('ink').name() in popup.usage.styleSheet()
     window.context_ring.hide_popup()
 
 
-def test_context_popup_keeps_the_solid_tooltip_without_the_wallpaper_theme(window):
-    """静态主题下仍是原来那块深灰提示气泡（不跟随改版，像素不变）。"""
+@pytest.mark.parametrize("theme_name", ["light", "dark"])
+def test_context_popup_keeps_the_solid_tooltip_without_the_wallpaper_theme(window, request, theme_name):
+    """静态主题（浅色/深色）下气泡颜色与原生悬停提示（如「更改模型」）完全一致。"""
+    from PySide6.QtGui import QColor
     from codepulse.desktop.theme import desktop_theme as theme
+    from codepulse.desktop.theme.desktop_tooltip import TOOLTIP_BG, TOOLTIP_FG
 
+    previous_theme = theme.current()
+    request.addfinalizer(lambda: window.apply_theme(previous_theme))
+    window.apply_theme(theme_name)
     assert not theme.animation_enabled()
     popup = window.context_ring.popup
     window.conversation.add_user("你好")
     window.context_ring.show_popup()
     popup.repaint()
     colour = _body_pixel(popup)
-    assert colour.getRgb()[:3] == (63, 63, 63), colour.name()
-    assert '#ffffff' in popup.usage.styleSheet()
+    assert colour.getRgb()[:3] == QColor(TOOLTIP_BG).getRgb()[:3], colour.name()
+    assert TOOLTIP_FG in popup.usage.styleSheet()
     window.context_ring.hide_popup()
 
 

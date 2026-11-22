@@ -1841,11 +1841,11 @@ def test_wallpaper_panels_touch_and_navigation_is_whiter(window):
 
 def test_sidebar_keeps_default_width_and_visibility_when_window_changes(window):
     """窗口变窄或变宽均不自动改变侧栏的尺寸和显隐。"""
-    assert window.navigation_sidebar.width() == 268
+    assert window.navigation_sidebar.width() == 236
     window.resize(1420, 900)
     QApplication.processEvents()
     assert window.navigation_sidebar.isVisible()
-    assert window.navigation_sidebar.width() == 268
+    assert window.navigation_sidebar.width() == 236
     window._toggle_sidebar()
     QApplication.processEvents()
     assert window.navigation_sidebar.isHidden()
@@ -1858,7 +1858,7 @@ def test_sidebar_keeps_default_width_and_visibility_when_window_changes(window):
     window._layout_stage()
     QApplication.processEvents()
     assert window.navigation_sidebar.isVisible()
-    assert window.navigation_sidebar.width() == 268
+    assert window.navigation_sidebar.width() == 236
     window._toggle_sidebar()
     assert window.navigation_sidebar.isHidden()
     window.resize(1420, 900)
@@ -1866,7 +1866,7 @@ def test_sidebar_keeps_default_width_and_visibility_when_window_changes(window):
     window._layout_stage()
     QApplication.processEvents()
     assert window.navigation_sidebar.isHidden()
-    assert window.navigation_sidebar.width() == 268
+    assert window.navigation_sidebar.width() == 236
 
 
 def test_reference_message_footer_stays_visible_without_pin(window):

@@ -13,7 +13,7 @@ from copy import deepcopy
 from PySide6.QtCore import (QEasingCurve, QEvent, QPointF, QRectF, QSize, Qt, QThread,
                             QVariantAnimation, Signal, Slot)
 from PySide6.QtGui import QFontMetrics, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import (QApplication, QBoxLayout, QCheckBox, QComboBox, QFileDialog,
+from PySide6.QtWidgets import (QApplication, QBoxLayout, QCheckBox, QFileDialog,
                                QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
                                QSizePolicy, QToolButton, QVBoxLayout, QWidget)
 
@@ -23,7 +23,7 @@ from codepulse.comfyui_image import (WorkflowUnavailable, auth_fields, discover_
                                      split_credentials, validate_settings, validate_workflow)
 from codepulse.config import ConfigError
 from codepulse.desktop.settings.desktop_provider_editor import FeedbackLabel, action, field_label
-from codepulse.desktop.theme.desktop_ui import draw_chevron, ui_font
+from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, draw_chevron, ui_font
 from codepulse.image_generation import ImageGenerationError
 
 
@@ -573,7 +573,7 @@ class ComfyUISettings(QFrame):
         self._model_row.setVisible(False)
         drawer.addWidget(self._model_row)
 
-        self.backend = QComboBox()
+        self.backend = AnimatedComboBox()
         self.backend.setObjectName("imageGenerationBackend")
         if self.media == "image":
             self.backend.addItem("模型服务", "openai")

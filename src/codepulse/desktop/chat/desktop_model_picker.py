@@ -196,7 +196,7 @@ class ModelSettingsRow(QPushButton):
 
 
 class ModelSettingsPopup(GlassPopup):
-    corner_radius = 12
+    corner_radius = 14
 
     def __init__(self, selector):
         super().__init__(selector)

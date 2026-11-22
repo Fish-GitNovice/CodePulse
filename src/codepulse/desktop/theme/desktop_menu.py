@@ -40,7 +40,7 @@ from codepulse.desktop.theme.desktop_typography import BODY_SIZE, control_font
 
 # 与 `GlassSessionPopup` 的 12 对齐：参考稿（2026-11-02）里菜单卡片的圆角明显比
 # 行内的 hover 块钝，10 和 8px 的行内圆角放在一起几乎分不出来。
-MENU_RADIUS = 12
+MENU_RADIUS = 14
 # 卡片内沿到菜单行的呼吸空间。
 MENU_PAD = 7
 # 窗口边缘到卡片的投影环宽度，直接取 `WhitePopup` 的 POPUP_MARGIN：

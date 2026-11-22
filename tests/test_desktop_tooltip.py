@@ -36,10 +36,14 @@ from PySide6.QtWidgets import QApplication, QLabel, QToolTip, QWidget
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_tooltip import (
     TIP_EVENTS,
+    TIP_MAX_LINES,
+    TIP_MAX_WIDTH,
     TIP_PLACE_EVENTS,
     TIP_SIDE_PROPERTY,
     TIP_STYLE_EVENTS,
-    TIP_MAX_WIDTH,
+    TOOLTIP_FONT_SIZE,
+    TOOLTIP_PADDING_X,
+    TOOLTIP_RADIUS,
     TOOLTIP_STYLE,
     anchored_position,
     configure_tooltips,
@@ -48,7 +52,7 @@ from codepulse.desktop.theme.desktop_tooltip import (
     wrap_tip_text,
 )
 
-TIP_PADDING = 8  # TOOLTIP_STYLE 的 `padding: 4px 8px` 里的左右值
+TIP_PADDING = TOOLTIP_PADDING_X
 
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
@@ -158,6 +162,30 @@ def test_preview_wraps_even_unbroken_paths_and_limits_lines(qapp, text):
     assert all(QFontMetrics(font).horizontalAdvance(line) <= width + 1
                for line in wrapped.splitlines())
     assert '\ufffd' not in wrapped
+
+
+def test_compact_tooltip_bounds_and_clean_path_wrapping(qapp):
+    from codepulse.desktop.theme.desktop_typography import control_font
+    assert TOOLTIP_FONT_SIZE <= 11
+    assert TOOLTIP_RADIUS <= 6
+    assert TIP_MAX_WIDTH <= 300
+    assert TIP_MAX_LINES <= 3
+
+    font = control_font(TOOLTIP_FONT_SIZE)
+    inner_width = TIP_MAX_WIDTH - 2 * TOOLTIP_PADDING_X - 4
+    path = r'C:\Users\admin\.codepulse\users\0db0f91525639196\chats\roadster-c-ramp\index.html'
+    lines = wrap_tip_text(path, font, inner_width, max_lines=TIP_MAX_LINES).splitlines()
+    assert 2 <= len(lines) <= TIP_MAX_LINES
+    assert not lines[0].endswith(':')
+    assert lines[0].endswith('\\')
+    assert ''.join(lines) == path
+
+    for sample in (
+        f'open {path}',
+        'https://docs.python.org/3/library/collections.abc.html#collections.abc.MutableMapping',
+    ):
+        wrapped = wrap_tip_text(sample, font, inner_width, max_lines=TIP_MAX_LINES).splitlines()
+        assert all(not line.endswith(':') for line in wrapped)
 
 
 @pytest.mark.skipif(not has_real_windowing(), reason="离屏平台没有窗口合成")

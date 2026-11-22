@@ -80,7 +80,11 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            'sheet': '#ffffff',
            'sheet_alt': '#f9fafb',
            'field': '#f5f7f9',
-           'artifact_bg': '#f2f2f2',
+           'artifact_bg': '#ffffff',
+           'artifact_border': '#e4e4e7',
+           'artifact_border_hover': '#d4d4d8',
+           'artifact_pill_bg': '#f4f4f6',
+           'artifact_pill_hover': '#e7e8ec',
            'shell_bg': '#f1f2f2',
            'shell_border': '#d9d9d9',
            'shell_ink': '#5f6263',
@@ -89,8 +93,8 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
            # 与 @faint(#9ca3af) 脱钩，避免浅灰侧栏上的滚轮条泛蓝过深。
            'scrollbar': '#cccccc',
            'scrollbar_hover': '#969696',
-           'artifact_hover': '#e7e7e7',
-           'artifact_pressed': '#dddddd',
+           'artifact_hover': '#f4f4f6',
+           'artifact_pressed': '#ebebee',
            'hover': '#f0f0f0',
            # 输入卡上的悬停底（flat 选择器：权限 / 模型 / 能力档位）。
            # 单开一条而不是复用 `hover`：`hover` 是给弹层行、列表行用的，压的是
@@ -216,14 +220,18 @@ DESIGN_TOKENS = {'light': {'user_bg': '#e8f3ff', 'page': '#f6f7f9',
           'sheet_alt': '#19191b',
           'field': '#1a1a1c',
           'artifact_bg': '#19191b',
+          'artifact_border': '#2e2e32',
+          'artifact_border_hover': '#3d3d43',
+          'artifact_pill_bg': '#27272b',
+          'artifact_pill_hover': '#343439',
           'shell_bg': '#202022',
           'shell_border': '#333335',
           'shell_ink': '#c6c6c8',
           'shell_scrollbar': '#4a4a4d',
           'scrollbar': '#77777b',
           'scrollbar_hover': DARK_MUTED,
-          'artifact_hover': '#202022',
-          'artifact_pressed': '#28282a',
+          'artifact_hover': '#222225',
+          'artifact_pressed': '#2d2d32',
           'hover': '#2a2a2c',
           # 深色档的输入卡面是 #202022，通用 `hover`(#2a2a2c) 压上去只亮
           # 10 个灰阶——方向对了但偏弱；输入栏的胶囊悬停走专用的
@@ -321,6 +329,8 @@ ANIMATION_TOKENS = {
         'sidebar_border': '#9ab6d3', 'hairline': '#9ab6d3',
         'line': '#9ab6d3', 'line_strong': '#9ab6d3',
         'artifact_bg': '#dce8f7', 'artifact_hover': '#cddff1', 'artifact_pressed': '#bad8ed',
+        'artifact_border': '#b3c9e0', 'artifact_border_hover': '#9ab6d3',
+        'artifact_pill_bg': '#e6effb', 'artifact_pill_hover': '#cddff1',
         'shell_bg': '#dce8f7', 'shell_border': '#b3c9e0', 'shell_ink': '#35516d',
         'shell_scrollbar': '#9ab6d3', 'scrollbar': '#758ca3', 'scrollbar_hover': '#586f87',
         'code_bg': '#deebf9', 'code_border': '#a7c0db',
@@ -349,6 +359,8 @@ ANIMATION_TOKENS = {
         'sidebar_border': '#526b8e', 'hairline': '#526b8e',
         'line': '#526b8e', 'line_strong': '#526b8e',
         'artifact_bg': '#14243c', 'artifact_hover': '#223b58', 'artifact_pressed': '#294a66',
+        'artifact_border': '#476283', 'artifact_border_hover': '#526b8e',
+        'artifact_pill_bg': '#1b304c', 'artifact_pill_hover': '#223b58',
         'shell_bg': '#101e34', 'shell_border': '#304964', 'shell_ink': '#bbd0e8',
         'shell_scrollbar': '#476283', 'scrollbar': '#7c94b2', 'scrollbar_hover': '#a1b5cf',
         'code_bg': '#0d1931', 'code_border': '#385372',
@@ -638,27 +650,61 @@ MEDIA_SHADOW_STEPS = 8
 MEDIA_SHADOW_SPREAD = 12
 
 
+def paint_gaussian_shadow_layers(painter: QPainter, card: QRectF, radius: float,
+                                 ring: float, peak: float, *,
+                                 dy: float = 4.0, sigma: float = 5.4,
+                                 steps: int = 36, color: QColor | None = None) -> None:
+    """在卡片外环按高斯累积分布叠出一圈无硬边的柔和环境投影。
+
+    与早先从 spread=1 起步、整段平移 SHADOW_DROP 的矩形叠加不同：这里从负内缩
+    s_min 起按高斯 CDF 递增累积不透明度，既消除了卡面下沿的平直灰条，也让
+    上/左/右/下四边按同一条光滑曲线连续淡出。
+    """
+    if ring <= 1 or peak <= 0:
+        return
+    base = QColor(color) if color is not None else token_color("shadow")
+    dy_eff = min(dy, ring * 0.25)
+    sigma_eff = min(sigma, max(1.0, (ring - dy_eff) * 0.46))
+    s_max = max(1.0, ring - dy_eff - 0.5)
+    min_side = min(card.width(), card.height())
+    s_min = -min(2.2 * sigma_eff, min_side * 0.35)
+    if s_max <= s_min:
+        return
+    denom = sigma_eff * math.sqrt(2.0)
+    previous = 0
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    for step in range(steps - 1, -1, -1):
+        s = s_min + (s_max - s_min) * (step / max(1, steps - 1))
+        cum = round(peak * 0.5 * (1.0 - math.erf(s / denom)))
+        delta = cum - previous
+        if delta <= 0:
+            continue
+        layer = QColor(base)
+        layer.setAlpha(min(255, delta))
+        painter.setBrush(layer)
+        r = max(0.0, radius + s)
+        painter.drawRoundedRect(card.adjusted(-s, -s + dy_eff, s, s + dy_eff), r, r)
+        previous = cum
+    painter.restore()
+
+
 def paint_media_shadow(painter: QPainter, rect, radius: float, *,
-                       steps: int = MEDIA_SHADOW_STEPS, spread: int = MEDIA_SHADOW_SPREAD) -> None:
+                       steps: int = MEDIA_SHADOW_STEPS, spread: int = MEDIA_SHADOW_SPREAD,
+                       fast: bool = False) -> None:
     """在一块媒体卡片的**外圈**叠出柔和投影。
 
     调用方必须在这之后才画卡片本身（图片/画面会盖住内侧），投影只留在边缘外。
     视频播放时每帧重绘的是画面子控件，父层这份投影不会跟着重画，等于免费。
     """
-    alpha = 5 if is_dark() else 2
-    frame = QRectF(rect)
-    painter.save()
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setPen(Qt.PenStyle.NoPen)
-    color = QColor(0, 0, 0)
-    color.setAlpha(alpha)
-    painter.setBrush(color)
-    dy = spread / 3
-    for step in range(steps, 0, -1):
-        grow = spread * step / steps
-        painter.drawRoundedRect(frame.adjusted(-grow, -grow + dy, grow, grow + dy),
-                                radius + grow, radius + grow)
-    painter.restore()
+    layer_steps = 6 if fast else max(steps * 3, 24)
+    paint_gaussian_shadow_layers(
+        painter, QRectF(rect), radius, float(spread),
+        32.0 if is_dark() else 16.5,
+        dy=spread / 4.0, sigma=max(2.0, spread * 0.35),
+        steps=layer_steps,
+    )
 
 
 def paint_color(value) -> QColor:

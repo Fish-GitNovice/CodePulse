@@ -116,7 +116,7 @@ def test_open_menu_keeps_following_size_changes_without_closing(window, qapp):
 
 
 def test_tooltip_style_is_idempotent_at_a_large_font_size(window):
-    from codepulse.desktop.theme.desktop_tooltip import ensure_tip_style, TOOLTIP_STYLE
+    from codepulse.desktop.theme.desktop_tooltip import TOOLTIP_FONT_SIZE, ensure_tip_style, TOOLTIP_STYLE
     from codepulse.desktop.theme.desktop_scaling import scaled_stylesheet
     change_size(window, 18)
     tip = QLabel("查看全部产物", window)
@@ -124,7 +124,7 @@ def test_tooltip_style_is_idempotent_at_a_large_font_size(window):
     assert tip.styleSheet() == scaled_stylesheet(TOOLTIP_STYLE)
     tip.ensurePolished()
     assert not ensure_tip_style(tip)
-    assert tip.font().pixelSize() == typography.ui_px(13)
+    assert tip.font().pixelSize() == typography.ui_px(TOOLTIP_FONT_SIZE)
 
 
 def test_conversation_hover_card_follows_size_after_reopening_and_theme_changes(window, qapp):
@@ -153,7 +153,7 @@ def test_new_hover_card_uses_the_current_scale(window, qapp):
     card.show_for("新建的悬停卡", "刚刚", "默认工作区", QRect(30, 120, 180, 30), "摘要内容")
     qapp.processEvents()
     assert card.title.font().pixelSize() == typography.ui_px(typography.SIDEBAR_TITLE_SIZE)
-    assert card.title.font().weight() == 700
+    assert card.title.font().weight() == 500
     assert card.preview.font().pixelSize() == typography.ui_px(13)
     card.hide()
 
@@ -379,7 +379,7 @@ def test_sidebar_reflows_without_replacing_conversations(window):
     assert listing.height() == row_height * listing.count() + 2
 
 
-def test_existing_file_cards_grow_with_their_two_text_lines(window, tmp_path):
+def test_existing_file_cards_scale_compactly_with_font_size(window, tmp_path):
     from codepulse.desktop.workspace.desktop_artifacts import ArtifactCard
     path = tmp_path / "report.txt"
     path.write_text("example", encoding="utf-8")
@@ -387,7 +387,7 @@ def test_existing_file_cards_grow_with_their_two_text_lines(window, tmp_path):
     card.ensurePolished()
     for size in (18, 16, 14):
         change_size(window, size)
-        assert card.height() == typography.ui_px(80)
+        assert card.height() == typography.ui_px(ArtifactCard.COMPACT_HEIGHT)
 
 
 def test_committed_size_restores_full_interface_on_reopen(window, qapp):

@@ -148,7 +148,7 @@ def test_file_cards_and_popups_share_transparent_fill_and_follow_video(window, t
     fixture = tmp_path / 'example.html'
     fixture.write_text('<title>example</title>', encoding='utf-8')
     artifact = ArtifactCard(fixture, window)
-    artifact.setGeometry(400, 240, 300, 80)
+    artifact.setGeometry(400, 240, 300, ArtifactCard.COMPACT_HEIGHT)
     artifact.show()
     popup = WhitePopup(window)
     popup.resize(300, 120)
@@ -172,7 +172,7 @@ def test_file_cards_and_popups_share_transparent_fill_and_follow_video(window, t
     expected = sample(popup, 150, 90)
     assert expected != theme.token_color('sheet')
     assert expected.lightness() > 140
-    assert sample(artifact, 275, 65) == expected
+    assert sample(artifact, 200, 24) == expected
     # 卡面下沿往上 4px：窗口底部那一圈是透明投影环（宽 = POPUP_MARGIN），
     # 环里是影子渐变，不是卡面色。
     assert sample(card, card.width() / 2, card.height() - POPUP_MARGIN - 4) == expected
@@ -233,7 +233,7 @@ def test_navigation_corner_cutout_matches_the_adjacent_header(window, monkeypatc
     monkeypatch.setattr(window, '_paint_background_image',
                         lambda painter, **_kwargs: painter.fillRect(window.rect(), QColor('#345078')))
     sidebar = window.navigation_sidebar
-    for width in (268, 344):
+    for width in (236, 344):
         sidebar.setFixedWidth(width)
         settle(window)
         image = window.grab().toImage()

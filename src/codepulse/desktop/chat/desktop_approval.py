@@ -52,7 +52,7 @@ class ApprovalCard(QWidget):
         self.body = QFrame(self)
         self.body.setObjectName('approvalBody')
         theme.style_widget(self.body,
-            'QFrame#approvalBody { background:@sheet; border:1px solid @border_strong; border-radius:20px; }')
+            'QFrame#approvalBody { background:@sheet; border:1px solid @line; border-radius:14px; }')
         layout = QVBoxLayout(self.body)
         layout.setContentsMargins(20, 16, 20, 16)
         layout.setSpacing(12)

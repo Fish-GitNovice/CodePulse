@@ -12,13 +12,13 @@
 """
 from __future__ import annotations
 
-from PySide6.QtWidgets import QComboBox, QLabel, QPlainTextEdit
+from PySide6.QtWidgets import QLabel, QPlainTextEdit
 
 from codepulse.desktop.settings.desktop_mcp import (
     mcp_definition_from_config, mcp_definition_from_form, mcp_transport_summary)
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import ui_px
-from codepulse.desktop.theme.desktop_ui import ui_font
+from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, ui_font
 
 
 def connector_entry(row: dict, *, on_toggle=None, on_edit=None) -> dict:
@@ -79,7 +79,7 @@ class ConnectorEditorDialog:
             name_field.setToolTip("名称不可修改")
         dialog.add_body(name_field)
 
-        kind = QComboBox(dialog)
+        kind = AnimatedComboBox(dialog)
         kind.setObjectName("connectorKind")
         kind.addItem("stdio（本地命令）", "stdio")
         kind.addItem("http（远程地址）", "http")

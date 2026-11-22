@@ -6,6 +6,9 @@ from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import QWidget, QPushButton
 
 from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_tooltip import (
+    TOOLTIP_FONT_SIZE, TOOLTIP_PADDING_X, TOOLTIP_PADDING_Y, TOOLTIP_RADIUS,
+)
 from codepulse.desktop.theme.desktop_typography import LIGHT_MUTED
 
 ROOT_PROPERTY = "_codepulseSettingsRoot"
@@ -375,8 +378,8 @@ def stylesheet(p):
     QLabel[settingsSectionHeading="true"] { color:@text; font-weight:500; }
     QFrame#typographySpecimen { background:@card; border:1px solid @border; border-radius:14px; }
     QToolTip {
-        background: @text; color: @shell; border: none; border-radius: 4px;
-        padding: 6px 10px; font-size:13px;
+        background: @text; color: @shell; border: none; border-radius: __TIP_RADIUS__px;
+        padding: __TIP_PAD_Y__px __TIP_PAD_X__px; font-size:__TIP_SIZE__px;
     }
     /* ── 多模态生成引擎：状态卡片 + 内联抽屉 ──────────────────────────
        两张引擎卡片沿用提供商卡片的语言（白底、@line_strong 1px 边、圆角 14），
@@ -455,6 +458,10 @@ def stylesheet(p):
     sheet = sheet.replace("__ARROW_UP__", (assets / "scroll-up.svg").as_posix())
     sheet = sheet.replace("__UI_FONT_STACK_CSS__", UI_FONT_STACK_CSS)
     sheet = sheet.replace('__CHECK__', (assets / 'field-check.svg').as_posix())
+    sheet = sheet.replace("__TIP_RADIUS__", str(TOOLTIP_RADIUS))
+    sheet = sheet.replace("__TIP_PAD_Y__", str(TOOLTIP_PADDING_Y))
+    sheet = sheet.replace("__TIP_PAD_X__", str(TOOLTIP_PADDING_X))
+    sheet = sheet.replace("__TIP_SIZE__", str(TOOLTIP_FONT_SIZE))
     for key in sorted(p, key=len, reverse=True):
         sheet = sheet.replace("@" + key, p[key])
     return sheet
@@ -538,7 +545,7 @@ def style_combo_popups(root):
 
     p = palette()
     sheet = (
-        f"background: {p['field']}; border: 1px solid {p['border']}; border-radius: 8px;"
+        f"background: {p['field']}; border: 1px solid {p['border']}; border-radius: 14px;"
     )
     for combo in root.findChildren(QComboBox):
         combo.view().window().setStyleSheet(sheet)

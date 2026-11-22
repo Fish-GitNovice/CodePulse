@@ -520,26 +520,11 @@ class StartAction(QPushButton):
 
 
 def _toast_shadow_layers(painter, card, radius, color):
-    """Toast 投影的原始 12 层画法，仅供 `cached_overlay_pixmap` 离线渲染。
-
-    与 `desktop_popup.paint_popup_shadow` 同一套衰减（峰 26 / 环 12 / 坠 3）：
-    浮层的影子全项目只有一种深浅，Toast 不能比菜单重一档（2026-11-21 用户
-    要求全项目弹层边缘泛光对齐参考稿）。这里自带一份画法而不直接调它，是
-    因为 desktop_popup 反过来要函数级 import 本模块的 `cached_overlay_pixmap`，
-    顶层互相 import 会成环。
-    """
-    ring, peak = 12, 26
-    previous = 0
-    painter.setPen(Qt.PenStyle.NoPen)
-    for spread in range(ring - 1, 0, -1):
-        edge = (ring - spread) / ring
-        current = round(peak * edge * edge)
-        layer = QColor(color)
-        layer.setAlpha(max(0, current - previous))
-        painter.setBrush(layer)
-        bounds = card.adjusted(-spread, -spread + 3, spread, spread + 3)
-        painter.drawRoundedRect(bounds, radius + spread, radius + spread)
-        previous = current
+    """Toast 投影与 `desktop_popup.paint_popup_shadow` 共用同一高斯衰减。"""
+    theme.paint_gaussian_shadow_layers(
+        painter, card, float(radius), 16.0,
+        42.0 if theme.is_dark() else 18.0, color=color,
+    )
 
 
 class StatusToast(QWidget):
@@ -560,6 +545,7 @@ class StatusToast(QWidget):
     ICON_DIAMETER = 18.0
 
     def __init__(self, parent=None):
+        self._watched_targets = ()
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
@@ -569,11 +555,29 @@ class StatusToast(QWidget):
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.hide)
-        if parent is not None:
-            parent.installEventFilter(self)
-            panel = getattr(parent, "main_panel", None)
-            if panel is not None:
-                panel.installEventFilter(self)
+
+    def _set_position_filters(self, active: bool):
+        parent = self.parentWidget()
+        targets = (parent, getattr(parent, "main_panel", None)) if parent is not None else ()
+        if active:
+            if not self._watched_targets:
+                installed = []
+                for target in targets:
+                    if target is not None:
+                        target.installEventFilter(self)
+                        installed.append(target)
+                self._watched_targets = tuple(installed)
+        elif self._watched_targets:
+            for target in self._watched_targets:
+                try:
+                    target.removeEventFilter(self)
+                except RuntimeError:
+                    pass
+            self._watched_targets = ()
+
+    def hideEvent(self, event):
+        self._set_position_filters(False)
+        super().hideEvent(event)
 
     def eventFilter(self, watched, event):
         if self.isVisible() and event.type() in (QEvent.Type.Move, QEvent.Type.Resize):
@@ -601,6 +605,7 @@ class StatusToast(QWidget):
         self.resize(card_width + self.SHADOW_PAD * 2, self.CARD_HEIGHT + self.SHADOW_PAD * 2)
         self._reposition()
         self._timer.stop()
+        self._set_position_filters(True)
         self.show()
         self.raise_()
         self._timer.start(max(900, int(timeout)))
@@ -632,20 +637,16 @@ class StatusToast(QWidget):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             pad = float(self.SHADOW_PAD)
             card = QRectF(self.rect()).adjusted(pad, pad, -pad, -pad)
-            radius = 10.0
-            # A soft, layered shadow. Keeping it inside this widget (instead of
-            # QGraphicsDropShadowEffect) avoids platform-specific clipping and
-            # keeps the grab()/screenshot output identical to what users see.
+            radius = 14.0
             shadow = QColor(theme.token_color("shadow"))
-            # 20 层同心圆角矩形渲一次成位图；内容只跟尺寸/主题有关，逐次重画
-            # 在动态壁纸模式下每秒要重跑几十遍。
             image = cached_overlay_pixmap(
-                ('toastShadow', shadow.rgba(), round(paint_device_ratio(painter), 3)),
+                ('toastShadow', shadow.rgba(), theme.is_dark(), round(paint_device_ratio(painter), 3)),
                 self.rect().size(), paint_device_ratio(painter),
                 lambda p: _toast_shadow_layers(p, card, radius, shadow))
             painter.drawImage(QPointF(0, 0), image)
+            toast_border = theme.token("border") if theme.is_dark() else QColor(0, 0, 0, 16)
             draw_paper(painter, card, radius=radius, fill=theme.token("canvas"),
-                       border=theme.token("border") if theme.is_dark() else None)
+                       border=toast_border)
 
             center = QPointF(card.left() + 17, card.center().y())
             painter.setPen(Qt.PenStyle.NoPen)

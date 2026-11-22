@@ -192,8 +192,8 @@ def test_pinning_a_session_moves_it_to_the_front(window):
     newer.add_user("新会话")
     save_session(str(window.project), "pin-older", older)
     save_session(str(window.project), "pin-newer", newer)
-    window.project_registry.visit_session(window.project, "pin-older")
-    window.project_registry.visit_session(window.project, "pin-newer")
+    window.project_registry.touch_activity(window.project, "pin-older")
+    window.project_registry.touch_activity(window.project, "pin-newer")
     window._refresh_sessions()
 
     def order():

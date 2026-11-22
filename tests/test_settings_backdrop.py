@@ -28,14 +28,14 @@ def test_account_footer_has_no_gradient_or_seam_with_or_without_settings(window,
     # The right padding is outside the account chip, its label and hover fill.
     x = round((footer.width() - 6) * ratio)
     expected = theme.token_color('sidebar')
-    assert all(image.pixelColor(x, y) == expected for y in range(2, image.height() - 2))
+    assert all(image.pixelColor(x, y) == expected for y in range(0, image.height() - 2))
     page = open_settings(window)
     complete_animation(page.backdrop)
     image = window.grab().toImage()
     origin = footer.mapTo(window, QPoint())
     x = round((origin.x() + footer.width() - 6) * ratio)
     colors = [image.pixelColor(x, round((origin.y() + y) * ratio))
-              for y in range(2, footer.height() - 2)]
+              for y in range(0, footer.height() - 2)]
     assert colors and all(color == colors[0] for color in colors)
     assert colors[0].lightness() < expected.lightness()
 

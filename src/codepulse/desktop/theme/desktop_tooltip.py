@@ -52,15 +52,22 @@ from codepulse.font_catalog import UI_FONT_STACK_CSS
 from codepulse.desktop.theme.desktop_typography import control_font
 
 
+TOOLTIP_BG = "#34373c"
+TOOLTIP_FG = "#f5f6f7"
+TOOLTIP_FONT_SIZE = 11
+TOOLTIP_RADIUS = 6
+TOOLTIP_PADDING_Y = 3
+TOOLTIP_PADDING_X = 7
+
 TOOLTIP_STYLE = f"""
 QToolTip, QLabel {{
-    background-color: #34373c;
-    color: #f5f6f7;
+    background-color: {TOOLTIP_BG};
+    color: {TOOLTIP_FG};
     border: none;
-    border-radius: 9px;
-    padding: 4px 8px;
+    border-radius: {TOOLTIP_RADIUS}px;
+    padding: {TOOLTIP_PADDING_Y}px {TOOLTIP_PADDING_X}px;
     font-family: {UI_FONT_STACK_CSS};
-    font-size:13px;
+    font-size:{TOOLTIP_FONT_SIZE}px;
     font-weight: 500;
     opacity: 255;
 }}
@@ -93,17 +100,67 @@ TIP_PLACE_EVENTS = frozenset({
 # 里，早先用 `kind not in TIP_STYLE_EVENTS` 做闸门时它会被直接拦掉，"尺寸变了再摆一次"
 # 这条就形同虚设。
 TIP_EVENTS = TIP_STYLE_EVENTS | TIP_PLACE_EVENTS
+_TIP_WATCH_EVENTS = TIP_EVENTS | frozenset((QEvent.Type.ToolTip, QEvent.Type.Hide))
 
 # 控件用这个属性声明提示固定在哪一侧；缺省按锚点在窗口里的上下半部推。
 TIP_SIDE_PROPERTY = "codepulseTipSide"
 TIP_SIDES = ("above", "below", "right", "left")
 TIP_GAP = 8
-TIP_MAX_WIDTH = 420
+TIP_MAX_WIDTH = 300
+TIP_MAX_LINES = 3
 
 
-def wrap_tip_text(text, font, width, *, max_lines=None):
-    """Wrap paths and commands as well as prose, without interpreting markup."""
-    lines = []
+def _first_line_len(text: str, font, width: int, wrap_mode: QTextOption.WrapMode) -> int:
+    layout = QTextLayout(text, font)
+    option = QTextOption()
+    option.setWrapMode(wrap_mode)
+    layout.setTextOption(option)
+    layout.beginLayout()
+    line = layout.createLine()
+    length = 0
+    if line.isValid():
+        line.setLineWidth(max(1, width))
+        length = line.textLength()
+    layout.endLayout()
+    return length
+
+
+def _pick_line_cut(rem: str, font, width: int, metrics: QFontMetrics) -> int:
+    encoded = rem.encode("utf-16-le")
+    word_u16 = _first_line_len(rem, font, width, QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+    word_len = len(encoded[:word_u16 * 2].decode("utf-16-le"))
+    any_u16 = _first_line_len(rem, font, width, QTextOption.WrapMode.WrapAnywhere)
+    any_len = max(1, len(encoded[:any_u16 * 2].decode("utf-16-le")))
+    chunk = rem[:word_len]
+    # Qt treats ":" before "\" or "/" as a word boundary, stranding "C:" or "https:" on its own line.
+    bad_colon = word_len < len(rem) and chunk.endswith(":") and rem[word_len:word_len + 1] in ("\\", "/")
+    if bad_colon:
+        ws = max(chunk.rfind(" "), chunk.rfind("\t"))
+        cut = ws + 1 if ws > 0 and metrics.horizontalAdvance(rem[:ws]) >= width * 0.35 else any_len
+    else:
+        cut = word_len or any_len
+    # When wrapping inside an unbroken path/URL token, prefer breaking after "/" or "\".
+    if cut < len(rem) and not rem[cut - 1].isspace() and not rem[cut].isspace():
+        prefix = rem[:any_len]
+        token_start = max(prefix.rfind(" "), prefix.rfind("\t")) + 1
+        best_sep = -1
+        for sep in ("\\", "/"):
+            idx = prefix.rfind(sep, token_start)
+            while idx > token_start:
+                if prefix[idx - 1] not in (":", sep):
+                    best_sep = max(best_sep, idx + 1)
+                    break
+                idx = prefix.rfind(sep, token_start, idx)
+        if best_sep > token_start and metrics.horizontalAdvance(rem[:best_sep]) >= width * 0.45:
+            return best_sep
+    return cut
+
+
+def wrap_clamped_lines(text: str, font, width: int, *, max_lines: int | None = None) -> tuple[list[str], bool]:
+    """Wrap *text* within *width* and *max_lines*, keeping paths and URLs intact."""
+    width = max(1, int(width))
+    metrics = QFontMetrics(font)
+    lines: list[str] = []
     truncated = False
     for paragraph in text.splitlines() or [""]:
         if max_lines is not None and len(lines) >= max_lines:
@@ -112,31 +169,34 @@ def wrap_tip_text(text, font, width, *, max_lines=None):
         if not paragraph:
             lines.append("")
             continue
-        layout = QTextLayout(paragraph, font)
-        option = QTextOption()
-        option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
-        layout.setTextOption(option)
-        encoded = paragraph.encode("utf-16-le")
-        layout.beginLayout()
-        while True:
-            line = layout.createLine()
-            if not line.isValid():
-                break
-            line.setLineWidth(max(1, width))
+        pos = 0
+        while pos < len(paragraph):
             if max_lines is not None and len(lines) >= max_lines:
                 truncated = True
                 break
-            start, end = line.textStart(), line.textStart() + line.textLength()
-            lines.append(encoded[start * 2:end * 2].decode("utf-16-le").rstrip())
-        layout.endLayout()
+            rem = paragraph[pos:]
+            if metrics.horizontalAdvance(rem) <= width:
+                lines.append(rem.rstrip())
+                pos = len(paragraph)
+                break
+            cut = _pick_line_cut(rem, font, width, metrics)
+            lines.append(rem[:cut].rstrip())
+            pos += cut
+            while pos < len(paragraph) and paragraph[pos] in (" ", "\t"):
+                pos += 1
         if truncated:
             break
     if truncated and lines:
-        metrics = QFontMetrics(font)
         last = lines[-1].rstrip()
         while last and metrics.horizontalAdvance(last + "…") > width:
             last = last[:-1]
         lines[-1] = last + "…"
+    return lines, truncated
+
+
+def wrap_tip_text(text, font, width, *, max_lines=None):
+    """Wrap paths and commands as well as prose, without interpreting markup."""
+    lines, _ = wrap_clamped_lines(text, font, width, max_lines=max_lines)
     return "\n".join(lines)
 
 
@@ -167,8 +227,9 @@ def ensure_tip_style(tip: QWidget) -> bool:
     from codepulse.desktop.theme.desktop_scaling import scaled_stylesheet
     sheet = TOOLTIP_STYLE
     if theme.animation_enabled():
-        sheet = sheet.replace('#34373c', theme.token('glass_bg')).replace('#f5f6f7', theme.token('ink'))
-        sheet = sheet.replace('border: none;', f"border: 1px solid {theme.token('border_strong')};")
+        sheet = sheet.replace(TOOLTIP_BG, theme.token('glass_bg')).replace(TOOLTIP_FG, theme.token('ink'))
+        edge = 'rgba(255, 255, 255, 0.09)' if theme.is_dark() else 'rgba(0, 0, 0, 0.06)'
+        sheet = sheet.replace('border: none;', f'border: 1px solid {edge};')
     sheet = scaled_stylesheet(sheet)
     if tip.styleSheet() == sheet:
         return False
@@ -177,7 +238,7 @@ def ensure_tip_style(tip: QWidget) -> bool:
     # QTipLabel is a reused native singleton and may be styled before Polish.
     # Give it the final size here, and exclude it from a second global scaling.
     tip.setProperty("codepulseAbsoluteTypography", True)
-    tip.setFont(control_font(13))
+    tip.setFont(control_font(TOOLTIP_FONT_SIZE))
     theme.style_widget(tip, sheet, light=True)
     return True
 
@@ -300,14 +361,14 @@ class _TooltipStyle(QObject):
 
     def eventFilter(self, watched, event):
         kind = event.type()
-        if kind == QEvent.Type.ToolTip and isinstance(watched, QWidget):
+        if kind not in _TIP_WATCH_EVENTS or not isinstance(watched, QWidget):
+            return False
+        if kind == QEvent.Type.ToolTip:
             self._anchor = watched
             return False
-        if (kind == QEvent.Type.Hide and isinstance(watched, QWidget)
-                and watched.windowType() == Qt.WindowType.ToolTip):
-            self._anchor = None
-            return False
-        if kind not in TIP_EVENTS or not isinstance(watched, QWidget):
+        if kind == QEvent.Type.Hide:
+            if watched.windowType() == Qt.WindowType.ToolTip:
+                self._anchor = None
             return False
         if watched.windowType() != Qt.WindowType.ToolTip:
             return False
@@ -347,7 +408,7 @@ class _TooltipStyle(QObject):
                 limit = min(limit, max(32, bounds.width() - 2 * TIP_GAP))
             margins = tip.contentsMargins()
             inner_width = max(1, limit - margins.left() - margins.right() - 4)
-            display = wrap_tip_text(source, tip.font(), inner_width, max_lines=6)
+            display = wrap_tip_text(source, tip.font(), inner_width, max_lines=TIP_MAX_LINES)
             tip.setProperty("_codepulseTipDisplay", display)
             # Commands can contain <, > and &, which are literal tooltip text.
             tip.setTextFormat(Qt.TextFormat.PlainText)
@@ -386,11 +447,11 @@ def configure_tooltips():
         return
     palette = QToolTip.palette()
     for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive, QPalette.ColorGroup.Disabled):
-        palette.setColor(group, QPalette.ColorRole.ToolTipBase, QColor("#34373c"))
+        palette.setColor(group, QPalette.ColorRole.ToolTipBase, QColor(TOOLTIP_BG))
         for role in (QPalette.ColorRole.ToolTipText, QPalette.ColorRole.WindowText, QPalette.ColorRole.Text):
-            palette.setColor(group, role, QColor("#f5f6f7"))
+            palette.setColor(group, role, QColor(TOOLTIP_FG))
     QToolTip.setPalette(palette)
-    QToolTip.setFont(control_font(13))
+    QToolTip.setFont(control_font(TOOLTIP_FONT_SIZE))
     guard = _TooltipStyle(app)
     app.installEventFilter(guard)
     app._codepulse_tooltips = guard

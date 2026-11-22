@@ -51,6 +51,7 @@ from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme.desktop_typography import text_font
 from codepulse.desktop.theme.desktop_popup import style_combo_popup
+from codepulse.desktop.theme.desktop_tooltip import TOOLTIP_BG, TOOLTIP_FG
 from codepulse.desktop.settings.desktop_settings_window import FloatingSettingsWindow
 from codepulse.desktop.theme.desktop_wallpaper import WallpaperCanvas, compose_background
 from codepulse.llm.validator import resolve_context_window
@@ -116,7 +117,7 @@ class ContextPopup(QWidget):
         self._tip_x = 0
         layout = QVBoxLayout(self)
         layout.setContentsMargins(7, 4, 7, 8)
-        self.usage = _card_label(12, "#ffffff")
+        self.usage = _card_label(12, TOOLTIP_FG)
         self.usage.setFont(text_font(12))
         self.usage.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.usage)
@@ -196,9 +197,9 @@ class ContextPopup(QWidget):
         return shape.united(triangle)
 
     def _sync_ink(self) -> None:
-        """文字色跟着材质走：玻璃档用墨色，静态档沿用深底白字。"""
+        """文字色跟着材质走：玻璃档用墨色，静态档沿用原生提示气泡同款前景色。"""
         glass = theme.animation_enabled()
-        colour = theme.token_color("ink") if glass else QColor("#ffffff")
+        colour = theme.token_color("ink") if glass else QColor(TOOLTIP_FG)
         style = ("background: transparent; border: none;"
                  f" color: {colour.name()}; font-size: 12px; font-weight: 500;"
                  f" font-family: {typography.font_css()};")
@@ -226,7 +227,7 @@ class ContextPopup(QWidget):
                 painter.setPen(theme.outline_pen(theme.token_color("border_strong")))
                 painter.drawPath(bubble)
                 return
-            painter.fillPath(bubble, theme.color("#3f3f3f"))
+            painter.fillPath(bubble, theme.color(TOOLTIP_BG))
 
 
 def _card_label(size: int, colour: str) -> QLabel:

@@ -267,7 +267,7 @@ class ComboPopup(WhitePopup):
     """
 
     closed = Signal()
-    corner_radius = 12
+    corner_radius = 14
     EMPTY_HINT = "没有匹配的模型"
 
     def __init__(self, combo):
@@ -450,7 +450,9 @@ class ComboPopup(WhitePopup):
         height = min(max(rows, 1), 8)*ui_px(ChoiceDelegate.HEIGHT)+2*(POPUP_MARGIN+6)
         if self._catalogue:
             height += self._summary.height()
-        width = min(ui_px(360), max(ui_px(146), self.combo.width()+2*POPUP_MARGIN, self._delegate.text_width+74))
+        width = min(ui_px(360), max(ui_px(122) + 2*POPUP_MARGIN,
+                                    self.combo.width()+2*POPUP_MARGIN,
+                                    self._delegate.text_width+50+2*POPUP_MARGIN))
         if self._search is not None:
             # 供应商选择器：搜索框 + 品牌图标，弹层要比普通下拉宽一点才排得下。
             height += self._search.sizeHint().height()

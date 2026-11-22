@@ -22,51 +22,32 @@ from codepulse.desktop.theme.desktop_typography import BODY_SIZE, LIGHT_MUTED, S
 # 不开这套衰减，16px 又会让影子重成一坨泛光（用户两轮反馈后标定到 12px）。
 # 布局内边距、卡面对齐的定位数学都从本常量推导，改这里即全线生效；个别按
 # 窗口边定位的调用点见各自的 POPUP_MARGIN 补偿注释。
-POPUP_MARGIN = 12
+POPUP_MARGIN = 16
 POPUP_ROW_HEIGHT = 30
 POPUP_MAX_WIDTH = 320
-# 投影相对卡片向下的坠量：层次感主要来自"影子整体往下沉"——上缘短、下缘长，
-# 卡片才像被托在半空而不是贴在纸面（参考稿的底边晕比顶边略长一截）。
-SHADOW_DROP = 3
+SHADOW_DROP = 4
 
 
-def paint_popup_shadow(painter, surface, radius, *, ring=POPUP_MARGIN, peak=26):
-    """在卡片四周的透明环里画柔和投影；卡片本体由调用方接着画。
+def paint_popup_shadow(painter, surface, radius, *, ring=POPUP_MARGIN, peak=None):
+    """在卡片 *surface* 四周的透明环里画平滑高斯环境投影；卡片本体由调用方接着画。
 
-    `surface` 是卡片矩形，`ring` 是窗口边缘到卡片的透明环宽度。做法是沿环宽
-    画一圈圈 1px 的同心圆角矩形，每层的透明度让**累计**覆盖度沿外向内按平方
-    曲线上升（逐层做差，telescoping）——肉眼看是一条平滑衰减的模糊影子，
-    而不是一圈圈色带。贴卡处的累计不透明度约 peak×0.84（ring=12）≈ 22/255，
-    对齐参考稿那圈"看得见但不压内容"的轻晕（2026-11-21 用户标定）。
-
-    `WhitePopup` / `HoverCard` / `RoundedMenu`（desktop_menu）三处共用这一套，
-    新浮层不要再自己写阴影循环：各处影子深浅不一，同一个界面读起来就不是
-    同一个高度。
-
-    动态壁纸模式下浮层每帧都在重绘，同心圆环只跟尺寸/圆角有关——按
-    `cached_overlay_pixmap` 渲一次成位图，之后每次只是贴图。
+    `WhitePopup` / `HoverCard` / `RoundedMenu` / `ShortcutsDialog` /
+    `ImageLightbox` 共用这一套，保证全项目所有浮层阴影轻重一致、四边无断层。
     """
     from codepulse.desktop.theme.desktop_ui import cached_overlay_pixmap, paint_device_ratio
     dpr = paint_device_ratio(painter)
-    pad = ring - 1
-    card = QRectF(pad, pad - SHADOW_DROP, surface.width(), surface.height())
+    resolved_peak = float((42.0 if theme.is_dark() else 18.0) if peak is None else peak)
+    pad = int(ring)
+    card = QRectF(pad, pad, surface.width(), surface.height())
     image = cached_overlay_pixmap(
-        ('popupShadow', round(radius), ring, peak, round(dpr, 3)),
+        ('popupShadow', round(radius), ring, resolved_peak, theme.is_dark(), round(dpr, 3)),
         card.size() + QSize(2 * pad, 2 * pad), dpr,
-        lambda p: _popup_shadow_layers(p, card, radius, ring, peak))
-    painter.drawImage(QPointF(surface.left() - pad, surface.top() - pad + SHADOW_DROP), image)
+        lambda p: _popup_shadow_layers(p, card, radius, ring, resolved_peak))
+    painter.drawImage(QPointF(surface.left() - pad, surface.top() - pad), image)
 
 
 def _popup_shadow_layers(painter, card, radius, ring, peak):
-    previous = 0
-    painter.setPen(Qt.PenStyle.NoPen)
-    for spread in range(ring - 1, 0, -1):
-        edge = (ring - spread) / ring
-        current = round(peak * edge * edge)
-        painter.setBrush(QColor(0, 0, 0, max(0, current - previous)))
-        painter.drawRoundedRect(card.adjusted(-spread, -spread + SHADOW_DROP, spread, spread + SHADOW_DROP),
-                                radius + spread, radius + spread)
-        previous = current
+    theme.paint_gaussian_shadow_layers(painter, card, float(radius), float(ring), float(peak))
 # 弹层被"点触发器"那一下收起后，触发器上那道一次性闸门的存活时间（毫秒）。
 # 只用来兜住 Qt 的重放（实测比收起晚不止一轮事件循环），远短于用户再点一次
 # 的正常间隔，不会让人"点了没反应"。
@@ -99,7 +80,7 @@ QPushButton:disabled {{ color: #a0a4aa; }}
 """
 COMBO_VIEW_STYLE = f"""
 QAbstractItemView {{ background: #ffffff; color: {POPUP_INK}; border: 1px solid {POPUP_RULE};
- border-radius: 9px; padding: 5px; selection-background-color: {POPUP_HOVER};
+ border-radius: 14px; padding: 5px; selection-background-color: {POPUP_HOVER};
  selection-color: {POPUP_INK}; outline: none; }}
 QAbstractItemView::item {{ min-height: 30px; border: none; padding: 3px 10px; }}
 QAbstractItemView::item:selected {{ background: {POPUP_HOVER}; color: {POPUP_INK}; }}
@@ -126,6 +107,12 @@ COMBO_VIEW_STYLE = _semantic(COMBO_VIEW_STYLE)
 def _bold(size: int) -> QFont:
     font = control_font(size)
     apply_font_weight(font, 700)
+    return font
+
+
+def _medium(size: int) -> QFont:
+    font = control_font(size)
+    apply_font_weight(font, 500)
     return font
 
 
@@ -336,7 +323,7 @@ def arm_trigger_replay_guard(trigger, ms: int | None = None) -> None:
 
 class WhitePopup(QWidget):
     """Opaque themed menu with a small neutral shadow inside its own bounds."""
-    corner_radius = 9
+    corner_radius = 14
     # 谁点开的这个弹层：按下落在它身上时，用来判断"这一下其实点在触发器上"。
     # 子类在构造里显式登记——`parentWidget()` 不一定就是触发器（顶栏菜单挂在窗口上）。
     trigger = None
@@ -484,9 +471,10 @@ class WhitePopup(QWidget):
         super().mousePressEvent(event)
 
     def _press_on_trigger(self, event) -> bool:
-        # 先排除"点在弹层自己身上"：那是菜单行，不是触发器。不加这条的话，菜单行
-        # 恰好压在触发器上方时也会上闸门，紧跟着的那次点击就被白白吞掉。
-        if self.rect().contains(event.position().toPoint()):
+        # 先排除"点在弹层卡面自己身上"：外圈 POPUP_MARGIN 是透明投影环，若恰好
+        # 搭在触发器上，点到透明环上仍应算"点在触发器上"，不能拦住收起判断。
+        surface = self.rect().adjusted(POPUP_MARGIN, POPUP_MARGIN, -POPUP_MARGIN, -POPUP_MARGIN)
+        if surface.contains(event.position().toPoint()):
             return False
         trigger = self.trigger
         try:
@@ -518,15 +506,12 @@ class WhitePopup(QWidget):
         return popup_card_border()
 
 def popup_card_border() -> QColor:
-    """弹层统一描边色：所有浮层的卡面轮廓都取这里。
+    """弹层统一描边色：全项目浮层卡面的极轻轮廓。
 
-    卡面与投影之间有个分界，整张卡的轮廓才浮出来——不然像「添加」菜单有
-    一道、旁边的子面板没有，同一层浮层两种轮廓（2026-11-20 用户要求铺开到
-    全部弹窗）。深色档白 ~10%；浅色档原是黑 ~10%，压在白卡上读成 #e6e6e6，
-    用户反馈「没有边缘没有颜色」（白底弹窗整个糊进白背景），加深到 ~18%，
-    与参考稿的浅灰描边对齐。个别弹层想换颜色或去掉，覆写 `_card_border` 即可。
+    浅色档取近乎 `#efefef` 的极细灰线（alpha 16），与参考稿一致，只勾出卡片
+    边界而不在白底上生出一条深灰黑框；深色档用微弱白边托起暗面边缘。
     """
-    return QColor(255, 255, 255, 26) if theme.is_dark() else QColor(13, 13, 16, 45)
+    return QColor(255, 255, 255, 22) if theme.is_dark() else QColor(0, 0, 0, 16)
 
 
 def style_combo_popup(combo):
@@ -543,7 +528,7 @@ def style_combo_popup(combo):
     container = view.parentWidget()
     if container is not None:
         white_palette(container)
-        theme.style_widget(container, "QFrame { background: @sheet; border: none; border-radius: 6px; }", light=False)
+        theme.style_widget(container, "QFrame { background: @sheet; border: none; border-radius: 14px; }", light=False)
 
 
 # ── 悬停信息卡 ────────────────────────────────────────────────
@@ -553,16 +538,14 @@ def style_combo_popup(combo):
 # * 它是**子控件**，画在窗口自己的 backing store 里，不是独立顶层窗口——没有焦点 /
 #   激活 / 层级问题，也不会被 Windows 的 popup 语义当成菜单抢走点击；
 # * 卡片本身可点击：悬停先看摘要，点一下直接打开对应会话并跟到最新消息。列表和
-#   卡片之间留出的那条窄走廊由 SidebarNavigation 用短定时器兜住，避免鼠标刚离开
-#   列表、还没进卡片时就被收起；
-# * 尺寸是**算出来的**（宽度有上限、标题最多两行），不是让内容撑开——用户明确要求
-#   "不要这么长"：把整条项目路径铺开会把卡片撑到四百多像素。
+#   工作区按钮（包括「默认工作区」）共用这一张卡，鼠标沿项目移过时只切换内容和位置。
 
 CARD_MAX_TITLE_W = 280
-CARD_PAD_X = 12
-CARD_PAD_Y = 10
+CARD_PAD_X = 16
+CARD_PAD_Y = 14
 CARD_ROW_GAP = 6
 CARD_TITLE_MIN_W = 160
+CARD_RADIUS = 14
 # 卡片与锚点（会话行）之间的缝。跟原生提示的 `TIP_GAP` 同源：两处都是"贴着锚点
 # 留一口气"，数值一致才不会看起来是两套东西。
 CARD_GAP = 10
@@ -621,23 +604,13 @@ class HoverCard(QWidget):
         self.title.setWordWrap(True)
         self.title.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.title.setTextFormat(Qt.TextFormat.PlainText)
-        # 和它所描述的那一行同字号（`SIDEBAR_TITLE_SIZE`）：行里的标题和卡片上的
-        # 标题是同一段文字，差一档字号鼠标一移上去就露馅。层次靠字重区分。
-        self.title.setFont(_bold(SIDEBAR_TITLE_SIZE))
+        # 和它所描述的那一行同字号（`SIDEBAR_TITLE_SIZE`）：用轻盈一档的中等字重，
+        # 既从下方灰阶元信息里提出来，又不显得死板压重。
+        self.title.setFont(_medium(SIDEBAR_TITLE_SIZE))
         # Local size declarations survive the window's QWidget font rule.
         # setFont() alone is overridden when Qt repolishes a cached card.
-        theme.style_widget(self.title, f"color:@ink; font-size:{SIDEBAR_TITLE_SIZE}px; font-weight:700;")
+        theme.style_widget(self.title, f"color:@ink; font-size:{SIDEBAR_TITLE_SIZE}px; font-weight:500;")
         layout.addWidget(self.title)
-        self.meta = QWidget()
-        meta = QHBoxLayout(self.meta)
-        meta.setContentsMargins(0, 0, 0, 0)
-        meta.setSpacing(5)
-        self.device = QLabel()
-        meta.addWidget(self.device)
-        self.time = QLabel("")
-        self.time.setFont(control_font(12))
-        theme.style_widget(self.time, "color:@muted; font-size:12px;")
-        meta.addWidget(self.time)
 
         self.preview = QLabel("")
         self.preview.setWordWrap(True)
@@ -647,23 +620,37 @@ class HoverCard(QWidget):
         self.preview.setVisible(False)
         layout.addWidget(self.preview)
 
-        row = QHBoxLayout()
-        row.setSpacing(7)
+        self.project_bar = QWidget()
+        project_row = QHBoxLayout(self.project_bar)
+        project_row.setContentsMargins(0, 0, 0, 0)
+        project_row.setSpacing(6)
         self.folder = QLabel()
-        row.addWidget(self.folder)
+        project_row.addWidget(self.folder)
         self.project = QLabel("")
         self.project.setTextFormat(Qt.TextFormat.PlainText)
         self.project.setFont(control_font(13))
-        theme.style_widget(self.project, "color:@ink; font-size:13px; font-weight:500;")
-        row.addWidget(self.project)
-        row.addStretch(1)
-        row.addWidget(self.meta)
-        layout.addLayout(row)
+        theme.style_widget(self.project, "color:@muted; font-size:13px; font-weight:400;")
+        project_row.addWidget(self.project)
+        project_row.addStretch(1)
+        layout.addWidget(self.project_bar)
+
+        self.meta = QWidget()
+        meta = QHBoxLayout(self.meta)
+        meta.setContentsMargins(0, 0, 0, 0)
+        meta.setSpacing(6)
+        self.device = QLabel()
+        meta.addWidget(self.device)
+        self.time = QLabel("")
+        self.time.setFont(control_font(12))
+        theme.style_widget(self.time, "color:@muted; font-size:12px; font-weight:400;")
+        meta.addWidget(self.time)
+        meta.addStretch(1)
+        layout.addWidget(self.meta)
 
         # The card itself owns the click; labels must not swallow it.
-        for label in (self.title, self.time, self.device, self.preview,
-                      self.project, self.folder):
-            label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        for child in (self.title, self.time, self.device, self.preview,
+                      self.project, self.folder, self.project_bar, self.meta):
+            child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
 
     def show_for(self, title: str, meta: str, project: str, anchor: QRect,
                  preview: str = "") -> None:
@@ -687,7 +674,7 @@ class HoverCard(QWidget):
 
     def _refresh_theme_palette(self):
         dpr = self.devicePixelRatioF()
-        self.device.setPixmap(glyph_pixmap("card-monitor", theme.token("muted"), 14, dpr))
+        self.device.setPixmap(glyph_pixmap("card-clock", theme.token("muted"), 14, dpr))
         self.folder.setPixmap(glyph_pixmap("card-folder", theme.token("muted"), 15, dpr))
 
     def enterEvent(self, event):
@@ -721,8 +708,7 @@ class HoverCard(QWidget):
         content_width = max(ui_px(CARD_TITLE_MIN_W), min(natural, ui_px(CARD_MAX_TITLE_W)))
         title_height = self._fit_text(self.title, title, content_width)
 
-        meta_width = self.meta.sizeHint().width()
-        project_width = max(1, content_width - self.folder.sizeHint().width() - 14 - meta_width)
+        project_width = max(1, content_width - self.folder.sizeHint().width() - 6)
         project = self.project.text()
         self.project.setText(self.project.fontMetrics().elidedText(project, Qt.TextElideMode.ElideRight, project_width))
         self.project.setMaximumWidth(project_width)
@@ -733,43 +719,37 @@ class HoverCard(QWidget):
             preview_height = self._fit_text(self.preview, preview, content_width)
             preview_block = CARD_ROW_GAP + preview_height
 
-        row_height = max(self.folder.sizeHint().height(),
-                         self.project.sizeHint().height(),
-                         self.project.fontMetrics().height(), self.meta.sizeHint().height())
+        project_height = max(self.folder.sizeHint().height(),
+                             self.project.sizeHint().height(),
+                             self.project.fontMetrics().height())
+        meta_height = max(self.device.sizeHint().height(),
+                          self.time.sizeHint().height(),
+                          self.time.fontMetrics().height())
+        self.project_bar.setFixedHeight(project_height)
+        self.meta.setFixedHeight(meta_height)
         self.setFixedSize(POPUP_MARGIN * 2 + CARD_PAD_X * 2 + content_width,
                           POPUP_MARGIN * 2 + CARD_PAD_Y * 2 + title_height
-                          + preview_block + CARD_ROW_GAP + row_height)
+                          + preview_block + CARD_ROW_GAP + project_height
+                          + CARD_ROW_GAP + meta_height)
 
     @staticmethod
     def _fit_text(label: QLabel, text: str, width: int) -> int:
-        text = " ".join(text.split())
-        shaped = QTextLayout(text, label.font())
-        option = QTextOption()
-        option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
-        shaped.setTextOption(option)
+        from codepulse.desktop.theme.desktop_tooltip import wrap_clamped_lines
+        clean = " ".join(text.split())
+        rows, _ = wrap_clamped_lines(clean, label.font(), width, max_lines=2)
+        display = "\n".join(rows)
+        shaped = QTextLayout(display.replace("\n", "\u2028"), label.font())
         shaped.beginLayout()
         lines = []
-        for _ in range(3):
-            line = shaped.createLine()
-            if not line.isValid():
-                break
-            line.setLineWidth(width)
+        while (line := shaped.createLine()).isValid():
+            line.setLineWidth(max(1, width))
             lines.append(line)
         shaped.endLayout()
-        if len(lines) > 2:
-            last = lines[1]
-            start, end = last.textStart(), last.textStart() + last.textLength()
-            # Qt positions count UTF-16 units, including two units for emoji.
-            encoded = text.encode("utf-16-le")
-            prefix = encoded[:start*2].decode("utf-16-le")
-            tail = encoded[start*2:end*2].decode("utf-16-le")
-            tail = label.fontMetrics().elidedText(tail.rstrip() + "…", Qt.TextElideMode.ElideRight, width)
-            text = prefix.rstrip() + "\n" + tail
-        label.setText(text)
+        label.setText(display)
         label.setFixedWidth(width)
         # QLabel's heightForWidth can retain the previous fixed height when
         # reusing a card. Measure shaped lines so a short preview shrinks again.
-        height = max(label.fontMetrics().height(), ceil(sum(line.height() for line in lines[:2])))
+        height = max(label.fontMetrics().height(), ceil(sum(line.height() for line in lines)))
         height = min(height, label.fontMetrics().lineSpacing() * 2 + 2)
         label.setFixedHeight(height)
         return height
@@ -786,10 +766,10 @@ class HoverCard(QWidget):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             surface = QRectF(self.rect()).adjusted(POPUP_MARGIN, POPUP_MARGIN, -POPUP_MARGIN, -POPUP_MARGIN)
-            paint_popup_shadow(painter, surface, 9)
-            if theme.paint_animation_surface(self, painter, surface, 9, backdrop=True):
+            paint_popup_shadow(painter, surface, CARD_RADIUS)
+            if theme.paint_animation_surface(self, painter, surface, CARD_RADIUS, backdrop=True):
                 return
-            theme.paint_surface(painter, surface, 9, fill=theme.token_color("sheet"),
+            theme.paint_surface(painter, surface, CARD_RADIUS, fill=theme.token_color("sheet"),
                                 border=popup_card_border())
 
 
