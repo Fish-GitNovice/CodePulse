@@ -89,14 +89,19 @@ class LineNumbers(QWidget):
     def paintEvent(self, event):
         editor = self.editor
         code_font = editor.font()
-        gutter_font = QFont(code_font)
-        pixel_size = gutter_font.pixelSize()
-        if pixel_size > 11:
-            gutter_font.setPixelSize(max(10, round(pixel_size * 0.875)))
-        elif gutter_font.pointSizeF() > 9:
-            gutter_font.setPointSizeF(max(8.0, gutter_font.pointSizeF() * 0.875))
-        code_metrics = QFontMetricsF(code_font)
-        gutter_metrics = QFontMetricsF(gutter_font)
+        font_key = code_font.key()
+        cached = getattr(self, '_font_metrics_cache', None)
+        if cached is None or cached[0] != font_key:
+            gutter_font = QFont(code_font)
+            pixel_size = gutter_font.pixelSize()
+            if pixel_size > 11:
+                gutter_font.setPixelSize(max(10, round(pixel_size * 0.875)))
+            elif gutter_font.pointSizeF() > 9:
+                gutter_font.setPointSizeF(max(8.0, gutter_font.pointSizeF() * 0.875))
+            code_metrics = QFontMetricsF(code_font)
+            gutter_metrics = QFontMetricsF(gutter_font)
+            cached = self._font_metrics_cache = (font_key, gutter_font, code_metrics, gutter_metrics)
+        _, gutter_font, code_metrics, gutter_metrics = cached
         with QPainter(self) as painter:
             painter.setPen(theme.token_color('muted'))
             painter.setFont(gutter_font)
