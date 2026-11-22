@@ -386,3 +386,14 @@ def test_over_limit_draft_streams_fully_and_skips_review(tmp_path):
     assert review_visible_chars(draft) == len(draft)
     assert not review.requests and agent.reply_review_status == 'skipped'
     assert ''.join(event.text for event in events) == conv.history[-1].content == draft
+
+
+def test_review_visible_chars_fast_path_matches_protected_and_unprotected_tails():
+    # Plain prose with no protected delimiters takes the fast path cleanly.
+    assert review_visible_chars('第一句完成。第二句完成。有需要随时找我。') == len('第一句完成。第二句完成。')
+    assert review_visible_chars('进行中的半句') == 0
+    # Protected code spans still stream immediately even if they contain risk words.
+    assert review_visible_chars('示例：`有需要随时找我`。') == len('示例：`有需要随时找我`。')
+    assert review_visible_chars('示例：`有需要随时找我。`后续。') == len('示例：`有需要随时找我。`后续。')
+    # Mixed protected split risk still checks masked text accurately (`我是   CodePulse。` triggers review).
+    assert review_visible_chars('我是`x`CodePulse。') == 0

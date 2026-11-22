@@ -13,9 +13,10 @@ import json
 import re
 import time
 
-from ..llm import Message, Request, StreamEnd, System, TextDelta, ToolCallComplete, stream_request
+from ..llm import Message, Provider, Request, StreamEnd, System, TextDelta, ToolCallComplete, stream_request
 from ..llm.output import OutputContract
 from ..llm.errors import NetworkError, RateLimitError
+from ..request_trace import TurnTrace
 
 
 REVIEW_TIMEOUT = 6.0
@@ -81,6 +82,10 @@ class ReviewResult:
 
 
 def _unprotected_text(draft: str) -> str:
+    # Fast-path plain prose: every protected construct starts with one of these
+    # six characters, so scanning avoids regex/lambda allocation on clean tokens.
+    if not any(ch in draft for ch in '`~"“「>'):
+        return draft
     # Keep offsets intact so the streaming boundary refers to the original.
     return PROTECTED_TEXT.sub(lambda match: ' ' * len(match[0]), draft)
 
@@ -100,9 +105,12 @@ def review_visible_chars(draft: str) -> int:
     if len(draft) > MAX_DRAFT_CHARS:
         return len(draft)
     visible = max(0, len(draft) - TAIL_CHARS)
+    boundaries = list(SENTENCE_END.finditer(draft, visible))
+    if not boundaries:
+        return visible
     text = _unprotected_text(draft)
     start = visible
-    for boundary in SENTENCE_END.finditer(draft, visible):
+    for boundary in boundaries:
         if TAIL_RISK.search(text[start:boundary.end()]):
             break
         visible = start = boundary.end()
@@ -154,14 +162,16 @@ def apply_suffix(draft: str, suffix: str, user_text: str, *, latest_user: str | 
     return body
 
 
-async def review_reply(provider, messages, draft: str, *, trace=None, iteration=0, screen: bool = False) -> ReviewResult:
+async def review_reply(provider: Provider, messages: list[Message], draft: str, *,
+                       trace: TurnTrace | None = None, iteration: int = 0,
+                       screen: bool = False) -> ReviewResult:
     """Small no-tool review; at most one transient retry within one deadline."""
     if not draft.strip() or len(draft) > MAX_DRAFT_CHARS:
         return ReviewResult(draft, 'skipped')
     if screen and not needs_review(draft):
         return ReviewResult(draft, 'not_needed')
-    recent = []
-    remaining = MAX_CONTEXT_CHARS
+    recent: list[dict[str, str]] = []
+    remaining = float(MAX_CONTEXT_CHARS)
     user_texts = []
     for message in reversed(messages):
         if message.role == 'user' and not message.tool_results:
