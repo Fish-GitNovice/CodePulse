@@ -1,6 +1,7 @@
 """Native Markdown reading layout, with an independent source view."""
 import re
-from PySide6.QtGui import QTextBlockFormat, QTextCursor, QTextFormat, QTextFrameFormat, QTextListFormat, QTextTable
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QTextBlockFormat, QTextCursor, QTextFormat, QTextFrameFormat, QTextLength, QTextListFormat, QTextTable
 from PySide6.QtWidgets import QTextEdit
 
 from codepulse.desktop.chat.desktop_chat_code import PRIORITY_TIER_PROP, _standalone_bold, priority_tier
@@ -146,8 +147,9 @@ def refresh_markdown_typography(document):
             # Proportional height adds leading after the final line too, making
             # the bottom inset visibly larger. Put spacing between lines only.
             style.setLineHeight(100, QTextBlockFormat.LineHeightTypes.SingleHeight.value)
-            # Preserve indentation and diagrams instead of reflowing code as prose.
-            style.setNonBreakableLines(True)
+            # Wrap long lines inside fenced code blocks when the reading pane narrows
+            # instead of clipping them at the right edge (matches desktop_chat_code.py).
+            style.setNonBreakableLines(False)
         elif listing is not None:
             style.setBottomMargin(typography.list_item_bottom_margin(unit, block))
             identity = listing.objectIndex()
@@ -171,6 +173,7 @@ def refresh_markdown_typography(document):
         elif table:
             style.setTopMargin(0)
             style.setBottomMargin(0)
+            style.setNonBreakableLines(False)
         elif not block.text():
             # Frame boundary paragraphs must not create a blank prose line.
             style.setTopMargin(0)
@@ -218,25 +221,58 @@ def refresh_markdown_typography(document):
     refresh_markdown_frames(document.rootFrame())
 
 
-def refresh_markdown_frames(frame):
+def refresh_markdown_frames(frame, avail_width=None):
+    border_color = theme.token_color('border_strong')
+    border_style = QTextFrameFormat.BorderStyle.BorderStyle_Solid
+    pct_full = QTextLength(QTextLength.Type.PercentageLength, 100)
     for child in frame.childFrames():
         if isinstance(child, QTextTable):
             style = child.format()
-            style.setBorder(1)
-            # Qt defaults to an outset grid, whose bright edges nearly vanish
-            # on white paper. Use one flat, theme-aware color on every edge.
-            style.setBorderStyle(QTextFrameFormat.BorderStyle.BorderStyle_Solid)
-            style.setBorderBrush(theme.token_color('border_strong'))
-            style.setBorderCollapse(True)
-            style.setCellPadding(8)
-            style.setCellSpacing(0)
-            child.setFormat(style)
+            cols = max(1, child.columns())
+            padding = 8
+            if avail_width is not None and avail_width > 0 and cols >= 5 and avail_width < cols * 72:
+                padding = max(2, min(8, int(avail_width / (cols * 16))))
+                target_width = QTextLength(QTextLength.Type.FixedLength, max(48.0, avail_width))
+                target_constraints = [
+                    QTextLength(QTextLength.Type.PercentageLength, 100.0 / cols)
+                ] * cols
+            else:
+                target_width = pct_full
+                target_constraints = []
+            brush = style.borderBrush()
+            changed = (
+                style.border() != 1
+                or style.borderStyle() != border_style
+                or brush.style() != Qt.BrushStyle.SolidPattern
+                or brush.color() != border_color
+                or not style.borderCollapse()
+                or style.cellPadding() != padding
+                or style.cellSpacing() != 0
+                or style.width() != target_width
+                or style.columnWidthConstraints() != target_constraints
+            )
+            if changed:
+                style.setBorder(1)
+                # Qt defaults to an outset grid, whose bright edges nearly vanish
+                # on white paper. Use one flat, theme-aware color on every edge.
+                style.setBorderStyle(border_style)
+                style.setBorderBrush(border_color)
+                style.setBorderCollapse(True)
+                style.setWidth(target_width)
+                if target_constraints:
+                    style.setColumnWidthConstraints(target_constraints)
+                else:
+                    style.clearColumnWidthConstraints()
+                style.setCellPadding(padding)
+                style.setCellSpacing(0)
+                child.setFormat(style)
         elif child.format().boolProperty(CODE_FRAME):
             style = child.frameFormat()
-            style.clearProperty(QTextFormat.Property.BackgroundBrush)
-            style.setBorder(0)
-            child.setFrameFormat(style)
-        refresh_markdown_frames(child)
+            if style.hasProperty(QTextFormat.Property.BackgroundBrush) or style.border() != 0:
+                style.clearProperty(QTextFormat.Property.BackgroundBrush)
+                style.setBorder(0)
+                child.setFrameFormat(style)
+        refresh_markdown_frames(child, avail_width=avail_width)
 
 
 def markdown_code_frames(frame):

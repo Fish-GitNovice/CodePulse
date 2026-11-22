@@ -6,12 +6,14 @@ Chromium 的画面由渲染进程合成，控件几何改了要等它自己再�
 一张位图、每帧只做一次绘制，这一块就永远有人画；贴图**不缩放**（拉伸会同时
 变大变糊），几何停稳就把真渲染换回来。
 """
-from PySide6.QtCore import QEvent, Qt
-from PySide6.QtGui import QColor, QPixmap
+import json
+from PySide6.QtCore import QEvent, QEventLoop, Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QImage, QPixmap
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
 from test_desktop_redesign import app, window, settle
+from test_desktop_workspace import wait_until
 from test_workspace_drag_frames import open_workspace
 from codepulse.desktop.workspace import desktop_workspace_browser as browser_module
 from codepulse.desktop.workspace.desktop_workspace_browser import ChromiumFreeze, LiveResizeFrame
@@ -274,7 +276,7 @@ def test_html_preview_defers_viewport_resizes_during_live_drag(app, monkeypatch)
 
     monkeypatch.setattr(browser_module, 'screen_snapshot', lambda widget: _sample_pixmap())
     preview = HtmlPreview()
-    preview.resize(300, 200)
+    preview.resize(420, 200)
     stub = QWidget(preview)
     preview.view = stub
     preview._sync_view_geometry()
@@ -285,13 +287,176 @@ def test_html_preview_defers_viewport_resizes_during_live_drag(app, monkeypatch)
     assert preview.begin_live_resize()
     assert preview.freeze.frame is None
 
-    # Drag ticks widen the panel without rebuilding the embedded viewport each frame.
-    for w in (360, 440, 520):
+    # Shrink and widen ticks keep live playback uncovered while never exposing transparent pixels.
+    for w in (360, 280, 340, 520):
         preview.resize(w, 200)
         QApplication.processEvents()
-        assert stub.width() == 300
+        assert stub.width() == 420
+        assert preview.freeze.frame is None or preview.freeze.frame.isHidden()
+        shot = preview.grab().toImage()
+        assert shot.pixelColor(shot.width() - 4, shot.height() // 2).alpha() == 255
 
     preview.end_live_resize()
     QApplication.processEvents()
     assert stub.width() == 520
+    preview.close()
+
+
+def test_video_preview_defers_heavy_effects_and_shadow_during_live_drag(app):
+    """视频播放中拖动调整面板宽度时，暂停逐帧高斯阴影与大图重缩放并仅在尺寸变化时排布。"""
+    from PySide6.QtGui import QImage
+    from codepulse.desktop.workspace.desktop_video import VideoPreview
+
+    preview = VideoPreview()
+    preview.resize(480, 320)
+    poster = QImage(640, 360, QImage.Format.Format_RGB32)
+    poster.fill(QColor('#204060'))
+    preview.video.image = poster
+    preview.show()
+    QApplication.processEvents()
+
+    first_sig = preview._layout_signature
+    assert preview.begin_live_resize() is True
+    assert preview._live_resize and preview.video._live_resize
+    preview.resize(340, 320)
+    QApplication.processEvents()
+    assert preview._layout_signature != first_sig
+    preview.end_live_resize()
+    assert not preview._live_resize and not preview.video._live_resize
+    preview.close()
+
+
+def test_image_preview_compresses_synchronously_when_panel_shrinks(window):
+    """缩小右侧面板宽度时，适应视图下的图片会同步压缩，不出现横向滚动条。"""
+    pic = window.project / 'wide.png'
+    image = QImage(885, 543, QImage.Format.Format_ARGB32)
+    image.fill(QColor('#181b22'))
+    assert image.save(str(pic))
+
+    splitter, workspace = open_workspace(window)
+    workspace.open_file(pic)
+    wait_until(lambda: workspace._preview_kind == 'image')
+    QApplication.processEvents()
+    assert workspace.image_scroll.horizontalScrollBar().maximum() == 0
+
+    splitter.begin_live_drag()
+    splitter.request_resize(splitter.width() - 360)
+    splitter.flush_resize()
+    assert workspace.image_scroll.horizontalScrollBar().maximum() == 0
+    assert workspace.canvas.target.width() <= workspace.image_scroll.viewport().width() - 16
+    splitter.finish_live_drag()
+
+
+def test_markdown_preview_compresses_wide_image_and_table_when_narrowed(app, tmp_path):
+    """Markdown 预览收窄时自动压缩宽图、表格与围栏代码块且不出现横向滚动条；原生 HTML 宽表格仍可滚动。"""
+    from codepulse.desktop.chat.desktop_markdown import CODE_FRAME
+    from codepulse.desktop.workspace.desktop_workspace import DocumentPreview
+
+    pic = tmp_path / 'wide.png'
+    image = QImage(885, 543, QImage.Format.Format_ARGB32)
+    image.fill(QColor('#181b22'))
+    assert image.save(str(pic))
+
+    doc = DocumentPreview()
+    doc.resize(620, 500)
+    doc.show()
+    doc.document().setBaseUrl(QUrl.fromLocalFile(str(tmp_path) + '/'))
+    doc.setMarkdown(
+        '![code](wide.png)\n\n'
+        '| ID | 模块/字段 | 结论 | 细节 |\n'
+        '| --- | --- | --- | --- |\n'
+        '| R7 | `firstChunkTime / tokenIntervalArr` | [未知] | `aegis.min-*.js` SSE 统计插件 |\n\n'
+        '```text\n'
+        "  | ② ACP 通知：session/update { sessionUpdate, content, messageId, _meta['codebuddy.ai'] { mode:'stream' } }\n"
+        "  | ④ ConversationNotificationHandler.handle('session/update') -> enqueueOrderedStreamFrame()\n"
+        '```\n'
+    )
+    QApplication.processEvents()
+    assert doc.horizontalScrollBar().maximum() == 0
+
+    doc.resize(360, 500)
+    QApplication.processEvents()
+    assert doc.horizontalScrollBar().maximum() == 0
+    assert doc.document().size().width() <= doc.viewport().width()
+    frame = next(f for f in doc.document().rootFrame().childFrames()
+                 if f.frameFormat().boolProperty(CODE_FRAME))
+    assert doc.document().documentLayout().frameBoundingRect(frame).right() <= doc.viewport().width()
+
+    doc.setHtml('<table width="3000"><tr><td>wide</td></tr></table>')
+    QApplication.processEvents()
+    assert doc.horizontalScrollBar().maximum() > 0
+    doc.close()
+
+
+def test_html_preview_compresses_wide_table_code_and_image_without_horizontal_scrollbar(app, tmp_path):
+    """HtmlPreview 收窄时自动折叠/压缩宽表格、代码块与图片，不出现底部横向滚动条；全屏 canvas 应用不注入。"""
+    from codepulse.desktop.workspace.desktop_workspace_browser import HtmlPreview
+
+    doc_path = tmp_path / 'report.html'
+    doc_path.write_text(
+        '<!doctype html><html><head><style>'
+        'body { background:#0f1116; color:#e5e7eb; margin:0; padding:16px; }'
+        '.card { width:900px; }'
+        'table { border-collapse:collapse; width:920px; }'
+        'th, td { border:1px solid #333; padding:8px; white-space:nowrap; }'
+        '</style></head><body><div class="card">'
+        '<pre>function appendAgentContentChunk(e, t, n, r, i, a, o = false) { return { pendingGuidanceShifted: true }; }</pre>'
+        '<img src="data:image/svg+xml;utf8,<svg xmlns=\'http://www.w3.org/2000/svg\' width=\'885\' height=\'543\'>'
+        '<rect width=\'885\' height=\'543\' fill=\'%23222\'/></svg>" width="885" height="543">'
+        '<table><tr><th>block</th><th>mode</th><th>behavior</th></tr>'
+        '<tr><td><code>text / reasoning 块，streamKey 也可见</code></td><td><code>batch</code></td>'
+        '<td>纯增量，可合并 (<code>patchStage subsequent</code>)</td></tr></table>'
+        '</div></body></html>',
+        encoding='utf-8',
+    )
+    canvas_path = tmp_path / 'canvas.html'
+    canvas_path.write_text(
+        '<!doctype html><html><body style="margin:0;overflow:hidden">'
+        '<canvas id="c" style="width:100vw;height:100vh;display:block"></canvas>'
+        '</body></html>',
+        encoding='utf-8',
+    )
+
+    preview = HtmlPreview()
+    preview.root = tmp_path
+    preview.resize(800, 560)
+    preview.show()
+
+    def load_and_wait(path):
+        loop = QEventLoop()
+        preview._ensure_view()
+        conn = preview.view.loadFinished.connect(lambda _ok: QTimer.singleShot(120, loop.quit))
+        preview.load(path)
+        QTimer.singleShot(5000, loop.quit)
+        loop.exec()
+        preview.view.loadFinished.disconnect(conn)
+
+    def eval_js(expr):
+        out = []
+        loop = QEventLoop()
+        preview.view.page().runJavaScript(f'JSON.stringify({expr})', lambda v: (out.append(v), loop.quit()))
+        QTimer.singleShot(2500, loop.quit)
+        loop.exec()
+        return json.loads(out[0])
+
+    load_and_wait(doc_path)
+    preview.resize(360, 540)
+    wait_until(lambda: eval_js('window.innerWidth') <= 360)
+    metrics = eval_js('''(() => ({
+        hasStyle: !!document.getElementById('codepulse-responsive-fit'),
+        innerWidth: window.innerWidth,
+        docScrollW: document.documentElement.scrollWidth,
+        imgW: Math.round(document.querySelector('img').getBoundingClientRect().width),
+        tblW: Math.round(document.querySelector('table').getBoundingClientRect().width),
+    }))()''')
+    assert metrics['hasStyle'] is True
+    assert metrics['docScrollW'] <= metrics['innerWidth']
+    assert metrics['imgW'] < 360
+    assert metrics['tblW'] < 360
+
+    load_and_wait(canvas_path)
+    canvas_metrics = eval_js('''(() => ({
+        hasStyle: !!document.getElementById('codepulse-responsive-fit'),
+    }))()''')
+    assert canvas_metrics['hasStyle'] is False
     preview.close()

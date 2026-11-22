@@ -8,9 +8,10 @@ import shutil
 import time
 
 from PySide6.QtCore import (QByteArray, QDir, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt,
-                            QThreadPool, QTimer, Slot)
-from PySide6.QtGui import (QColor, QFontMetricsF, QIcon, QKeySequence, QPainter, QPainterPath, QPixmap,
-                           QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextFormat)
+                            QThreadPool, QTimer, QUrl, Slot)
+from PySide6.QtGui import (QColor, QFontMetricsF, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPixmap,
+                           QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor, QTextDocument,
+                           QTextFormat, QTextOption, QTextTable)
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFileSystemModel, QFrame, QHBoxLayout, QLabel, QLineEdit,
@@ -432,6 +433,7 @@ class DocumentPreview(RevealScrollAreaMixin, QTextBrowser):
             cursor = self.textCursor()
             vertical, horizontal = self.verticalScrollBar().value(), self.horizontalScrollBar().value()
             refresh_markdown_typography(self.document())
+            self._scan_markdown_features()
             self.refresh_markdown_colors()
             self.setTextCursor(cursor)
             self.verticalScrollBar().setValue(vertical)
@@ -439,42 +441,115 @@ class DocumentPreview(RevealScrollAreaMixin, QTextBrowser):
         else:
             self.document().setDefaultFont(text_font(16))
 
+    def _fit_markdown_images(self, available_width):
+        """Scale Markdown document images down so narrow side panels do not overflow horizontally."""
+        if not getattr(self, '_has_markdown_images', True):
+            return
+        doc = self.document()
+        cache = getattr(self, '_markdown_image_sizes', None)
+        if cache is None:
+            cache = {}
+            self._markdown_image_sizes = cache
+        updates = []
+        block = doc.begin()
+        base = doc.baseUrl()
+        while block.isValid():
+            it = block.begin()
+            while not it.atEnd():
+                frag = it.fragment()
+                fmt = frag.charFormat()
+                if fmt.isImageFormat():
+                    img = fmt.toImageFormat()
+                    name = img.name()
+                    natural = cache.get(name)
+                    if natural is None:
+                        nat_w = nat_h = 0.0
+                        url = QUrl(name)
+                        res = doc.resource(QTextDocument.ResourceType.ImageResource, url)
+                        if (res is None or (hasattr(res, 'isNull') and res.isNull())) and base.isValid():
+                            resolved = base.resolved(url)
+                            res = doc.resource(QTextDocument.ResourceType.ImageResource, resolved)
+                            if res is None or (hasattr(res, 'isNull') and res.isNull()):
+                                res = self.loadResource(QTextDocument.ResourceType.ImageResource, resolved)
+                        if isinstance(res, (QImage, QPixmap)) and not res.isNull():
+                            nat_w, nat_h = float(res.width()), float(res.height())
+                        elif img.width() > 0 and img.height() > 0:
+                            nat_w, nat_h = float(img.width()), float(img.height())
+                        if nat_w > 0 and nat_h > 0:
+                            natural = (nat_w, nat_h)
+                            cache[name] = natural
+                    if natural is not None:
+                        nat_w, nat_h = natural
+                        target_w = min(nat_w, available_width)
+                        target_h = round(nat_h * (target_w / nat_w), 2)
+                        if abs(img.width() - target_w) >= 0.5 or abs(img.height() - target_h) >= 0.5:
+                            updated = img.toImageFormat()
+                            updated.setWidth(target_w)
+                            updated.setHeight(target_h)
+                            updates.append((frag.position(), frag.length(), updated))
+                it += 1
+            block = block.next()
+        if not updates:
+            return
+        cursor = QTextCursor(doc)
+        cursor.beginEditBlock()
+        for pos, length, updated in updates:
+            cursor.setPosition(pos)
+            cursor.setPosition(pos + length, QTextCursor.MoveMode.KeepAnchor)
+            cursor.setCharFormat(updated)
+        cursor.endEditBlock()
+
     def _layout_markdown_page(self):
         if not getattr(self, '_markdown', False):
             return
         from codepulse.desktop.chat.desktop_markdown import READING_WIDTH
+        viewport_width = self.viewport().width()
         style = self.document().rootFrame().frameFormat()
-        side = max(20, (self.viewport().width() - READING_WIDTH) / 2)
-        if (style.leftMargin(), style.topMargin()) == (side, 36):
+        side = max(20, (viewport_width - READING_WIDTH) / 2)
+        if (style.leftMargin(), style.topMargin()) != (side, 36):
+            style.setLeftMargin(side)
+            style.setRightMargin(side)
+            style.setTopMargin(36)
+            style.setBottomMargin(40)
+            self.document().rootFrame().setFrameFormat(style)
+        if getattr(self, '_live_resize', False):
             return
-        style.setLeftMargin(side)
-        style.setRightMargin(side)
-        style.setTopMargin(36)
-        style.setBottomMargin(40)
-        self.document().rootFrame().setFrameFormat(style)
+        if getattr(self, '_markdown_layout_width', None) != viewport_width:
+            self._markdown_layout_width = viewport_width
+            avail_width = max(48.0, float(viewport_width) - side * 2 - 12.0)
+            self._fit_markdown_images(avail_width)
+            if getattr(self, '_has_markdown_tables', True):
+                root = self.document().rootFrame()
+                if any(isinstance(c, QTextTable) for c in root.childFrames()):
+                    from codepulse.desktop.chat.desktop_markdown import refresh_markdown_frames
+                    refresh_markdown_frames(root, avail_width=avail_width)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._layout_markdown_page()
 
     def paintEvent(self, event):
-        if getattr(self, '_markdown', False):
+        dirty = event.rect()
+        if getattr(self, '_markdown', False) and self._code_frames:
             from codepulse.desktop.chat.desktop_markdown import CODE_RADIUS
             layout = self.document().documentLayout()
+            offset_x = self.horizontalScrollBar().value()
+            offset_y = self.verticalScrollBar().value()
+            dirty_f = QRectF(dirty)
             with QPainter(self.viewport()) as painter:
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                 for frame in self._code_frames:
                     style = frame.frameFormat()
                     area = layout.frameBoundingRect(frame).adjusted(
                         0, style.topMargin(), 0, -style.bottomMargin())
-                    area.translate(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
-                    if area.intersects(QRectF(event.rect())):
+                    area.translate(-offset_x, -offset_y)
+                    if area.intersects(dirty_f):
                         # 底与边分开画：边整格落在形状内侧，不再用逻辑半像素内缩。
                         theme.paint_surface(painter, area, CODE_RADIUS,
                                             fill=theme.token_color('field'),
                                             border='border_strong')
         super().paintEvent(event)
-        if not getattr(self, '_markdown', False):
+        if not getattr(self, '_markdown', False) or not getattr(self, '_has_block_accents', True):
             return
         # QTextDocument has no one-sided block border. Draw the quote rule and
         # heading separator in document coordinates, including scroll offsets.
@@ -511,12 +586,9 @@ class DocumentPreview(RevealScrollAreaMixin, QTextBrowser):
                         painter.setBrush(theme.token_color(tier_tokens[tier]))
                         painter.drawRoundedRect(
                             QRectF(bounds.left(), center_y - bar_h / 2, 3.0, bar_h), 1.5, 1.5)
-                    elif style.headingLevel() in (1, 2):
-                        painter.fillRect(QRectF(bounds.left(), bounds.bottom() + 3, bounds.width(), 1),
-                                         theme.token_color('border_strong'))
                     elif style.boolProperty(RULE_BLOCK):
-                        painter.fillRect(QRectF(bounds.left(), bounds.top(), bounds.width(), 1),
-                                         theme.token_color('border_strong'))
+                        draw_hairline(painter, bounds.left(), bounds.top(), bounds.right(),
+                                      color=theme.token('line_strong'))
                 block = block.next()
 
     def refresh_markdown_colors(self):
@@ -3290,18 +3362,28 @@ class FileWorkspace(QWidget):
         menu.show()
 
     def _size_image(self):
-        if self._image is None:
+        if self._image is None or getattr(self, '_sizing_image', False):
             return
-        viewport = self.image_scroll.viewport().size()
-        factor = min(1.0, max(1, viewport.width() - 16) / self._image.width(),
-                     max(1, viewport.height() - 16) / self._image.height()) if self.fit else 1.0
-        factor *= self.zoom / 100
-        width, height = round(self._image.width() * factor), round(self._image.height() * factor)
-        canvas_width, canvas_height = max(viewport.width(), width + 16), max(viewport.height(), height + 16)
-        self.canvas.resize(canvas_width, canvas_height)
-        self.canvas.target = QRectF((canvas_width - width) / 2, (canvas_height - height) / 2, width, height)
-        self.zoom_label.setText("适应" if self.fit and self.zoom == 100 else f"{self.zoom}%")
-        self.canvas.update()
+        self._sizing_image = True
+        try:
+            viewport = self.image_scroll.viewport().size()
+            max_w = max(1, viewport.width() - 16)
+            max_h = max(1, viewport.height() - 16)
+            factor = min(1.0, max_w / self._image.width(), max_h / self._image.height()) if self.fit else 1.0
+            factor *= self.zoom / 100
+            width, height = round(self._image.width() * factor), round(self._image.height() * factor)
+            if self.fit and self.zoom <= 100:
+                width, height = min(width, max_w), min(height, max_h)
+                canvas_width, canvas_height = viewport.width(), viewport.height()
+            else:
+                canvas_width, canvas_height = max(viewport.width(), width + 16), max(viewport.height(), height + 16)
+            if self.canvas.size() != QSize(canvas_width, canvas_height):
+                self.canvas.resize(canvas_width, canvas_height)
+            self.canvas.target = QRectF((canvas_width - width) / 2, (canvas_height - height) / 2, width, height)
+            self.zoom_label.setText("适应" if self.fit and self.zoom == 100 else f"{self.zoom}%")
+            self.canvas.update()
+        finally:
+            self._sizing_image = False
 
     def alter_zoom(self, delta):
         self.zoom = max(10, min(400, self.zoom + delta))
@@ -3346,7 +3428,7 @@ class FileWorkspace(QWidget):
             return super().eventFilter(watched, event)
         if watched is self.image_scroll.viewport():
             if kind == QEvent.Type.Resize:
-                QTimer.singleShot(0, self, self._size_image)
+                self._size_image()
             elif kind == QEvent.Type.Wheel and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
                 self.alter_zoom(10 if event.angleDelta().y() > 0 else -10)
                 return True

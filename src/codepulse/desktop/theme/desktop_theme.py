@@ -691,19 +691,17 @@ def paint_gaussian_shadow_layers(painter: QPainter, card: QRectF, radius: float,
 
 
 def paint_media_shadow(painter: QPainter, rect, radius: float, *,
-                       steps: int = MEDIA_SHADOW_STEPS, spread: int = MEDIA_SHADOW_SPREAD,
-                       fast: bool = False) -> None:
+                       steps: int = MEDIA_SHADOW_STEPS, spread: int = MEDIA_SHADOW_SPREAD) -> None:
     """在一块媒体卡片的**外圈**叠出柔和投影。
 
     调用方必须在这之后才画卡片本身（图片/画面会盖住内侧），投影只留在边缘外。
     视频播放时每帧重绘的是画面子控件，父层这份投影不会跟着重画，等于免费。
     """
-    layer_steps = 6 if fast else max(steps * 3, 24)
     paint_gaussian_shadow_layers(
         painter, QRectF(rect), radius, float(spread),
         32.0 if is_dark() else 16.5,
         dy=spread / 4.0, sigma=max(2.0, spread * 0.35),
-        steps=layer_steps,
+        steps=max(steps * 3, 24),
     )
 
 

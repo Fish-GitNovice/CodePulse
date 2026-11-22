@@ -67,7 +67,7 @@ class VideoSurface(QWidget):
             return
         if self._live_resize:
             now = time.monotonic()
-            if (now - self._last_decode_at) < 0.028:
+            if (now - self._last_decode_at) < 0.04:
                 return
             self._last_decode_at = now
         image = frame.toImage()
@@ -93,15 +93,14 @@ class VideoSurface(QWidget):
         phys_w = max(1, round(self.width() * dpr))
         phys_h = max(1, round(self.height() * dpr))
         scaled_phys = self.image.size().scaled(phys_w, phys_h, Qt.AspectRatioMode.KeepAspectRatio)
-        key = (self.image.cacheKey(), scaled_phys.width(), scaled_phys.height(), self._live_resize)
+        key = (self.image.cacheKey(), scaled_phys.width(), scaled_phys.height())
         cached = self._scaled_cache
         if cached is not None and cached[0] == key:
             return cached[1]
-        mode = (Qt.TransformationMode.FastTransformation if self._live_resize
-                else Qt.TransformationMode.SmoothTransformation)
-        # Pre-scale large decoded frames once outside clipPath span rasterization.
         if scaled_phys.width() < self.image.width() or scaled_phys.height() < self.image.height():
-            scaled_img = self.image.scaled(scaled_phys, Qt.AspectRatioMode.IgnoreAspectRatio, mode)
+            scaled_img = self.image.scaled(
+                scaled_phys, Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation)
             pix = QPixmap.fromImage(scaled_img)
         else:
             pix = QPixmap.fromImage(self.image)
@@ -116,16 +115,24 @@ class VideoSurface(QWidget):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setClipPath(path)
             painter.fillRect(self.rect(), QColor("#111111"))
-            pix = self._scaled_pixmap(dpr)
-            if pix is not None:
-                logical_w = pix.width() / dpr
-                logical_h = pix.height() / dpr
-                size = QSize(round(logical_w), round(logical_h)).scaled(
-                    self.size(), Qt.AspectRatioMode.KeepAspectRatio)
-                target = QRectF((self.width()-size.width())/2, (self.height()-size.height())/2,
-                                size.width(), size.height())
-                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, not self._live_resize)
-                painter.drawPixmap(target, pix, QRectF(0, 0, pix.width(), pix.height()))
+            if not self.image.isNull():
+                if self._live_resize:
+                    # Direct fast blit avoids per-step QImage.scaled / QPixmap allocations on drag.
+                    size = self.image.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
+                    target = QRectF((self.width()-size.width())/2, (self.height()-size.height())/2,
+                                    size.width(), size.height())
+                    painter.drawImage(target, self.image)
+                else:
+                    pix = self._scaled_pixmap(dpr)
+                    if pix is not None:
+                        logical_w = pix.width() / dpr
+                        logical_h = pix.height() / dpr
+                        size = QSize(round(logical_w), round(logical_h)).scaled(
+                            self.size(), Qt.AspectRatioMode.KeepAspectRatio)
+                        target = QRectF((self.width()-size.width())/2, (self.height()-size.height())/2,
+                                        size.width(), size.height())
+                        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                        painter.drawPixmap(target, pix, QRectF(0, 0, pix.width(), pix.height()))
             painter.setClipping(False)
             # 描边走形状内侧：黑卡片压在浅色画布上时，这一像素就是它的边界。
             from codepulse.desktop.theme import desktop_theme as theme
@@ -529,12 +536,12 @@ class VideoPreview(QWidget):
         画面是子控件、每一帧都在重绘，投影要是画进 VideoSurface 就等于按帧率
         重算十层圆角矩形；画在父层则只在尺寸/主题变化时刷一次。
         """
-        if not self.video.geometry().isValid():
+        if self._live_resize or not self.video.geometry().isValid():
             return
         from codepulse.desktop.theme import desktop_theme as theme
         with QPainter(self) as painter:
             theme.paint_media_shadow(painter, QRectF(self.video.geometry()),
-                                     VideoSurface.CORNER_RADIUS, fast=self._live_resize)
+                                     VideoSurface.CORNER_RADIUS)
 
     def begin_live_resize(self):
         self._live_resize = True

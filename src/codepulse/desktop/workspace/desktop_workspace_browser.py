@@ -1,4 +1,5 @@
 """Lazy embedded browser, with navigation and a quiet new-page surface."""
+import json
 from pathlib import Path
 import re
 
@@ -855,6 +856,7 @@ class _DeferredWebResize(QObject):
     """
 
     SETTLE_WAIT_MS = 90
+    SHRINK_CATCHUP_MS = 100
     CATCHUP_INTERVAL_MS = 180
     READY_POLL_MS = 56
     READY_CAP_MS = 450
@@ -919,14 +921,11 @@ class _DeferredWebResize(QObject):
             return
         view = self._get_view()
         shrinking = (view is not None and width <= view.width() and height <= view.height())
-        if shrinking:
-            # While shrinking, live view already covers 100% of the panel without gaps;
-            # keep playback live until drag settles or finishes.
-            self._settle_timer.start(self.SETTLE_WAIT_MS)
-            return
+        interval_ms = self.SHRINK_CATCHUP_MS if shrinking else self.CATCHUP_INTERVAL_MS
         elapsed_ms = (time.monotonic() - self._last_catchup_at) * 1000.0
-        if elapsed_ms >= self.CATCHUP_INTERVAL_MS:
-            # Schedule outside resizeEvent so drag geometry paints immediately at 60fps.
+        if elapsed_ms >= interval_ms:
+            # Schedule outside resizeEvent so drag geometry paints immediately at 60fps
+            # while responsive HTML content still compresses periodically while shrinking.
             if not self._settle_timer.isActive() or self._settle_timer.remainingTime() > 0:
                 self._settle_timer.start(0)
         else:
@@ -1256,6 +1255,92 @@ class BrowserPages(QFrame):
         super().paintEvent(event)
 
 
+_RESPONSIVE_HTML_FIT_CSS = """
+html, body {
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+    overflow-x: clip !important;
+}
+body, body *:not(svg):not(svg *):not(canvas) {
+    box-sizing: border-box !important;
+}
+body *:not(svg):not(svg *):not(canvas) {
+    max-width: 100% !important;
+    min-width: 0 !important;
+}
+img, video, canvas {
+    max-width: 100% !important;
+    height: auto !important;
+}
+svg {
+    max-width: 100% !important;
+}
+svg[viewBox] {
+    height: auto !important;
+}
+pre, pre code {
+    max-width: 100% !important;
+    white-space: pre-wrap !important;
+    overflow-wrap: anywhere !important;
+    word-break: break-word !important;
+    overflow-x: hidden !important;
+}
+code, p, li, dd, dt, blockquote, figcaption {
+    overflow-wrap: anywhere !important;
+    word-break: break-word !important;
+}
+table {
+    width: 100% !important;
+    max-width: 100% !important;
+    table-layout: auto !important;
+}
+th, td, th *, td * {
+    min-width: 0 !important;
+    max-width: 100% !important;
+    overflow-wrap: anywhere !important;
+    word-break: break-word !important;
+    white-space: normal !important;
+}
+"""
+
+
+def _inject_responsive_fit(page):
+    """Inject responsive wrapping and media-fit CSS into non-canvas HTML previews."""
+    if page is None:
+        return
+    js = f"""
+    (() => {{
+        if (!document || !document.documentElement || !document.body) return;
+        const canvases = Array.from(document.querySelectorAll('canvas'));
+        const w = Math.max(window.innerWidth || 0, 1);
+        const h = Math.max(window.innerHeight || 0, 1);
+        const hasViewportCanvas = canvases.some((c) => {{
+            const r = c.getBoundingClientRect();
+            return (r.width >= w * 0.5 && r.height >= h * 0.45)
+                || (r.width >= 300 && r.height >= 240 && document.body.children.length <= 6);
+        }});
+        const docStyle = getComputedStyle(document.documentElement);
+        const bodyStyle = getComputedStyle(document.body);
+        const lockedViewport = docStyle.overflow === 'hidden'
+            || bodyStyle.overflow === 'hidden'
+            || bodyStyle.overflowY === 'hidden';
+        if (hasViewportCanvas || (canvases.length > 0 && lockedViewport)) return;
+        let style = document.getElementById('codepulse-responsive-fit');
+        if (!style) {{
+            style = document.createElement('style');
+            style.id = 'codepulse-responsive-fit';
+            (document.head || document.documentElement).appendChild(style);
+        }}
+        style.textContent = {json.dumps(_RESPONSIVE_HTML_FIT_CSS)};
+    }})();
+    """
+    try:
+        from PySide6.QtWebEngineCore import QWebEngineScript
+        page.runJavaScript(js, QWebEngineScript.ScriptWorldId.ApplicationWorld)
+    except Exception:
+        page.runJavaScript(js)
+
+
 class HtmlPreview(QWidget):
     """`.html` 文件标签页的「预览」：交给真正的 Chromium 渲染。
 
@@ -1487,7 +1572,12 @@ class HtmlPreview(QWidget):
         self._sync_backdrop()
 
     def _load_finished(self, ok):
-        if ok or self.view is None or not self.isVisible():
+        if ok:
+            if (self.view is not None and not getattr(self, '_unloaded', False)
+                    and self.view.url().toString() != 'about:blank'):
+                _inject_responsive_fit(self.view.page())
+            return
+        if self.view is None or not self.isVisible():
             return
         # 被新的 load() 顶掉时 Chromium 也会发一次失败；此时地址已经是新页面、
         # 或者新页面正在加载，都不是"渲染失败"，别弹假的错误。
