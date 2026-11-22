@@ -1076,6 +1076,77 @@ def test_sidebar_scroll_stops_above_account_footer(client, qapp, appearance, hei
         assert chip_y - footer_top == sidebar.height() - chip_y - chip.height()
 
 
+@pytest.mark.parametrize('appearance', ['light', 'dark'])
+def test_sidebar_bottom_fade_dissolves_list_without_divider_line(client, qapp, appearance):
+    """去掉账号栏顶缘硬分隔线，改由滚动视口底端渐变淡出。"""
+    from codepulse.desktop.shell.desktop_aether import NavigationEdgeFade
+    from codepulse.desktop.theme.desktop_typography import ui_px
+
+    client.apply_theme(appearance)
+    client.resize(1200, 720)
+    client.projects_heading.setChecked(True)
+    client.recent_heading.setChecked(True)
+    QTest.qWait(HeightDisclosure.DURATION + 40)
+    sidebar = client.navigation_sidebar
+    scroll = client.navigation_scroll
+    viewport = scroll.viewport()
+    bar = scroll.verticalScrollBar()
+    fade = scroll._bottom_fade
+    assert isinstance(fade, NavigationEdgeFade)
+    assert fade.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    assert bar.maximum() > ui_px(NavigationEdgeFade.BAND)
+
+    # 停在中部：底端渐隐带显形，贴住视口底缘，且不吞掉鼠标命中。
+    bar.setValue(bar.maximum() // 2)
+    qapp.processEvents()
+    expected_band = min(ui_px(NavigationEdgeFade.BAND), viewport.height() // 3)
+    assert fade.isVisible()
+    assert fade.geometry() == QRect(0, viewport.height() - expected_band, viewport.width(), expected_band)
+    assert viewport.childAt(fade.geometry().center()) is not fade
+
+    # 验证渐隐带内背景纯平无横纹，且贴近底缘的列表墨迹亮度更接近侧栏底色。
+    surface = theme.token_color('sidebar')
+    image = viewport.grab().toImage()
+    ratio = image.devicePixelRatio()
+    bg_x = round(4 * ratio)
+    y_start = round((viewport.height() - expected_band) * ratio)
+    y_end = round(viewport.height() * ratio) - 1
+    assert all(image.pixelColor(bg_x, y) == surface for y in range(y_start, y_end + 1))
+
+    def max_contrast(y0: int, y1: int) -> int:
+        best = 0
+        for y in range(round(y0 * ratio), round(y1 * ratio)):
+            for x in range(round(12 * ratio), round((viewport.width() - 12) * ratio)):
+                pixel = image.pixelColor(x, y)
+                best = max(best, abs(pixel.red() - surface.red())
+                           + abs(pixel.green() - surface.green())
+                           + abs(pixel.blue() - surface.blue()))
+        return best
+
+    unfade_top = max(0, viewport.height() - expected_band - 48)
+    assert max_contrast(unfade_top, unfade_top + 40) > 80
+    # 最底端 ~6px 已完全融入侧栏底色，无生硬截断。
+    assert max_contrast(viewport.height() - 4, viewport.height()) <= 12
+
+    # 账号栏顶缘不再出现 1px 分隔线。
+    footer = sidebar.account_footer
+    footer_img = footer.grab().toImage()
+    right_x = round((footer.width() - 6) * footer_img.devicePixelRatio())
+    assert footer_img.pixelColor(right_x, 0) == surface
+    assert footer_img.pixelColor(right_x, 1) == surface
+
+    # 滚到最底端或内容不溢出时，底端渐隐带自动隐藏，末行保持清晰。
+    bar.setValue(bar.maximum())
+    qapp.processEvents()
+    assert not fade.isVisible()
+
+    client.projects_heading.setChecked(False)
+    client.recent_heading.setChecked(False)
+    QTest.qWait(HeightDisclosure.DURATION + 40)
+    qapp.processEvents()
+    assert bar.maximum() == 0 and not fade.isVisible()
+
+
 @pytest.mark.parametrize('active_default', [True, False])
 def test_overflow_spaces_keep_one_default_workspace_and_the_active_user_space(client, qapp, active_default):
     from codepulse.desktop.shell.desktop_aether import ProjectRow
@@ -1758,7 +1829,11 @@ def test_recent_refresh_reuses_rows_and_preserves_scroll(client, qapp):
     assert bar.value() == 6
 
 
-def test_opening_recent_chat_moves_existing_row_instead_of_replacing_it(client, qapp):
+def test_opening_recent_chat_keeps_rows_in_place(client, qapp):
+    """点开一条会话不再把它顶到最前：「最近」按轮次结束时间排，点击不动顺序。
+
+    顺序没变时行对象也不重建——列表整体保持原样。
+    """
     listing = client.sessions_box
     rows = {listing.item(index).data(Qt.ItemDataRole.UserRole): listing.item(index)
             for index in range(listing.count())}
@@ -1766,13 +1841,14 @@ def test_opening_recent_chat_moves_existing_row_instead_of_replacing_it(client, 
     identity = target.data(Qt.ItemDataRole.UserRole)
     client._open_selected_session(target)
     qapp.processEvents()
-    assert listing.item(0) is target
+    assert listing.item(8) is target
     assert client.session_id == identity
     assert all(listing.item(index) is rows[listing.item(index).data(Qt.ItemDataRole.UserRole)]
                for index in range(listing.count()))
 
 
 def test_clicking_current_chat_keeps_history_rows_and_its_list(client, qapp):
+    """反复点开当前会话：历史行、列表归属都不动，行也停在原来的位置。"""
     listing = client.sessions_box
     target = listing.item(2)
     identity = target.data(Qt.ItemDataRole.UserRole)
@@ -1783,7 +1859,7 @@ def test_clicking_current_chat_keeps_history_rows_and_its_list(client, qapp):
     for _ in range(4):
         client._open_selected_session(target)
         qapp.processEvents()
-        assert listing.item(0) is target
+        assert listing.item(2) is target
         assert client.session_id == identity
         assert client.transcript.messages == history
         assert client.sidebar_navigation.project_lists == projects

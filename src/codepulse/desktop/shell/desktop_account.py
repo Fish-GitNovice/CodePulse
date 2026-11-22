@@ -77,7 +77,7 @@ CHIP_HEIGHT = 37
 CHIP_AVATAR = 26
 # 面板头部头像与侧栏入口保持同尺寸。
 AVATAR_SIZE = CHIP_AVATAR
-# 卡片下缘贴齐账号栏上缘分隔线（与 AccountFooter 上边距 FOOTER_PAD = 8 对齐）。
+# 卡片下缘贴齐账号栏上缘（与 AccountFooter 上边距 FOOTER_PAD = 8 对齐）。
 MENU_GAP = 8
 # 滑入动画参数。淡入必须走**内容重绘**（QGraphicsOpacityEffect），不能动
 # `windowOpacity`：Windows 上 Qt 6 对带半透明背景的 Popup 顶窗不把窗口级
@@ -131,11 +131,11 @@ class _Rule(QWidget):
 
 
 class AccountFooter(QWidget):
-    """固定在侧栏底部的账号栏，沿上缘画一条细分隔线。
+    """固定在侧栏底部的账号栏，与列表共用平铺底色。
 
-    表面与列表共用 `sidebar` 底色，上缘用 `border` 区分账号区。
-    分隔线直接绘在栏内，不改变账号留白或滚动区的边界；栏的锚定见
-    `NavigationSidebar._place_account_footer`，悬停反馈由账号胶囊自绘。
+    表面与列表共用 `sidebar` 底色，不画硬分隔线（列表底端靠滚动视口自带的
+    渐隐带平滑融入底部栏）；栏的锚定见 `NavigationSidebar._place_account_footer`，
+    悬停反馈由账号胶囊自绘。
     """
 
     def __init__(self, parent=None):
@@ -152,11 +152,6 @@ class AccountFooter(QWidget):
                                   bool(window_corner_radius(self)))
             # 表面沿窗口外形铺：左下角是窗口圆角，矩形填充会把它盖成直角。
             painter.fillPath(window_surface_path(self), theme.token_color("sidebar"))
-            # 使用一个物理像素的浅色线，缩放时仍保持纤细，深浅主题自动适配。
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-            painter.setPen(theme.border_pen())
-            edge = .5 / self.devicePixelRatioF()
-            painter.drawLine(QPointF(0, edge), QPointF(self.width(), edge))
 
 
 class AccountChip(QPushButton):
@@ -335,7 +330,7 @@ class AccountRow(QPushButton):
 class AccountPopup(WhitePopup):
     """账号面板：头部身份卡 + 动作列表（未登录时是登录 + 设置）。"""
 
-    corner_radius = 16
+    corner_radius = 14
     WIDTH = 300
 
     def __init__(self, chip, account, store, window):

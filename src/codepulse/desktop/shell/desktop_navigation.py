@@ -414,6 +414,9 @@ class SidebarNavigation:
                 body.reveal.set_expanded(True, self.project_lists[project].height())
             self._fit_session_group(project, group)
         self._sync_project_tree_height()
+        nav_scroll = getattr(self.w, "navigation_scroll", None)
+        if nav_scroll is not None and hasattr(nav_scroll, "_update_edge_fade"):
+            nav_scroll._update_edge_fade()
 
     @staticmethod
     def title(session):
@@ -1138,7 +1141,6 @@ class SidebarNavigation:
         if w.selected_project is not None:
             self.expanded.add(w.project)
             self.save_expanded()
-        w.project_registry.visit_session(w.project, w.session_id)
         w._set_chat_title("新任务")
         w._remember_project_view()
         w._refresh_sessions()

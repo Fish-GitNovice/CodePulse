@@ -789,6 +789,11 @@ class DesktopConversationView:
                             w._pending_prompt = None
                             w._sync_pending_messages()
                         runs.finished()
+                        # 「最近」按轮次结束时间排：本轮收尾这一刻盖时间戳，失败/停止
+                        # 也走到这里（`Finished` 是唯一的轮次终点事件），随后的
+                        # `_refresh_sessions` 把这条会话搬到最前。
+                        if w.session_id is not None:
+                            w.project_registry.touch_activity(w.project, w.session_id)
                     w.busy = False
                     w.transcript.set_busy(False)
                 w.provider_menu.setEnabled(True)
@@ -916,21 +921,18 @@ class DesktopConversationView:
     def _iter_recent_sessions(self):
         """「最近」跨项目汇总：项目下的会话存储仍然分开，列表只是合在一起看。
 
-        只扫已知的那些项目（`project_paths`），按打开时间从新到旧排；没有访问
-        记录的旧会话回落到更新时间，不存在的目录直接跳过。
+        只扫已知的那些项目（`project_paths`），按最近一轮对话结束的时刻从新到旧
+        排；没有活动记录的旧会话回落到更新时间，不存在的目录直接跳过。
         """
         w = self.window
-        live = self._live_conversations()
         entries = []
         for project in w.project_registry.session_paths:
             if not project.is_dir():
                 continue
-            # 当前项目的这个会话是"正开着的"；别的项目里的会话档案不会因这次刷新
-            # 而变，照常走指纹缓存。早先这里还会跳过 `archived` 记过的会话——归档
-            # 入口随右键菜单一起去掉了，那些会话必须回到列表里，否则就永久隐身。
-            for session in list_sessions(str(project), live=live if project == w.project else None):
+            # 前台会话与所有后台仍在跑的会话都用内存历史覆盖，避免流式写入时反复重扫档案。
+            for session in list_sessions(str(project), live=self._live_conversations(project)):
                 entries.append((session, project))
-        entries.sort(key=lambda pair: w.project_registry.last_visited(pair[1], pair[0].session_id) or pair[0].updated_at, reverse=True)
+        entries.sort(key=lambda pair: w.project_registry.last_activity(pair[1], pair[0].session_id) or pair[0].updated_at, reverse=True)
         # Older versions created an empty archive on every New Task click.
         # Show one reusable entry per space without deleting those archives
         # or hiding deliberately named drafts. Prefer the currently open task.
@@ -942,15 +944,23 @@ class DesktopConversationView:
         return [(session, project) for session, project in entries
                 if not is_empty_task(session) or session.session_id == empty_tasks[project]]
 
-    def _live_conversations(self):
-        """{session_id: 内存中的消息}——交给 `list_sessions` 免去重扫当前档案。"""
+    def _live_conversations(self, project=None):
+        """{session_id: 内存中的消息}——交给 `list_sessions` 免去重扫活跃/后台会话档案。"""
         w = self.window
+        target = w.project if project is None else project
+        live = {}
         controller = getattr(w, "session_controller", None)
         session_id = getattr(w, "session_id", None)
-        if controller is None or not session_id or controller.project != w.project:
-            return None
-        messages = controller.conversation.history
-        return {session_id: messages} if messages else None
+        if controller is not None and session_id and controller.project == target and controller.conversation.history:
+            live[session_id] = controller.conversation.history
+        runs = getattr(w, "session_runs", None)
+        if runs is not None:
+            for run in runs.runs.values():
+                run_controller = run.controller
+                run_session_id = getattr(run_controller, "session_id", None)
+                if run_controller.project == target and run_session_id and run_controller.conversation.history:
+                    live[run_session_id] = run_controller.conversation.history
+        return live or None
 
     def _refresh_sessions(self):
         w = self.window
@@ -961,7 +971,7 @@ class DesktopConversationView:
             # 那次调用填；这里不建"第二份列表"。
             return
         entries = w._iter_recent_sessions()
-        # 置顶压过"最近打开"：`_iter_recent_sessions` 是按访问时间排的，置顶要排在最前，
+        # 置顶压过"最近活动"：`_iter_recent_sessions` 是按轮次结束时间排的，置顶要排在最前，
         # 否则「置顶」这个动作在界面上看不出任何变化。
         entries.sort(key=lambda pair: not navigation.is_pinned(pair[0].session_id, pair[1]))
         visible = entries
@@ -1024,9 +1034,10 @@ class DesktopConversationView:
                                 navigation.is_pinned(session.session_id, project))
                                for session, project in display_recent))
             if signature != getattr(recent, "recent_signature", None):
-                # 「最近」按打开时间排序：点开一条，它下一拍就会被顶到最前。行是重建的，
-                # 所以要把用户刚点的那一行按（空间, 会话）重新点亮；只点亮「最近」
-                # 自己这一行，空间树那边不跟随——用户要的是“点哪里只有哪里亮”。
+                # 「最近」按轮次结束时间排序：点开一条不改变顺序，哪条会话的对话先
+                # 结束哪条先到最前。行是重建的，所以要把用户正看着的那一行按
+                # （空间, 会话）重新点亮；只点亮「最近」自己这一行，空间树那边不
+                # 跟随——用户要的是“点哪里只有哪里亮”。
                 clicked = recent.currentItem()
                 key = ((str(w._session_project(clicked)),
                         clicked.data(Qt.ItemDataRole.UserRole))
@@ -1392,7 +1403,8 @@ class DesktopConversationView:
         self._loader.cancel_pending()
         request = self._session_load_generation
         if from_sidebar and session_id == w.session_id and project == w.project:
-            w.project_registry.visit_session(project, session_id)
+            # 点开的就是当前会话：只收掉状态栏提示。不再盖访问时间戳——
+            # 「最近」按轮次结束时间排，点击不改变列表顺序。
             w._set_status("")
             return True
         runs = getattr(w, "session_runs", None)
@@ -1631,7 +1643,7 @@ class DesktopConversationView:
             w._cancel_message_edit()
             self._activate_page(conv, session_key(project, session_id), cached)
             w.conversation = conv
-            w._adopt_session(session_id)
+            w._adopt_session(session_id, synced=True)
             self._view_metadata = metadata
             # 模型是会话级的：这个会话上次用什么，打开就选回什么。
             w._select_session_model(metadata)
@@ -1649,7 +1661,7 @@ class DesktopConversationView:
             w._set_chat_mode(bool(conv.history))
             w._set_chat_title(title)
             w.input.setFocus()
-            w.project_registry.visit_session(project, session_id)
+            # 打开会话不盖时间戳：「最近」按轮次结束时间排，点开谁列表都不动。
             # 这里**不**碰 `navigation.expanded`：打开一条会话不是"展开这个空间"
             # 的手势。从「最近」区点了一条别的空间的会话时，替用户把上面的项目
             # 展开会把下面整段内容推走（用户反馈："点下面一条，上面的项目就自动

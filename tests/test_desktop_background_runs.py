@@ -173,3 +173,53 @@ def test_sidebar_rows_mark_running_sessions(window, agents):
     agents.releases["标点会话"].set()
     pump(window, lambda: not window.session_runs.find(window.project, session_id).running)
     assert not row.data(RUNNING_ROLE)
+
+
+def recent_order(window):
+    """「最近」列表自上而下的会话 id。"""
+    return [window.recent_box.item(row).data(Qt.ItemDataRole.UserRole)
+            for row in range(window.recent_box.count())]
+
+
+def test_background_turn_finishing_moves_its_row_to_the_top(window, agents):
+    """谁先跑完谁置顶：「最近」按轮次结束时间排。
+
+    会话甲先起跑但按住不放；会话乙后起跑却先跑完——甲虽先开始，也要停在乙的
+    下面（开始不算活动）。等甲结束的那一刻，它才越过乙跳到最前。
+    """
+    jia, _, _ = begin(window, agents, "会话甲")
+    window.sidebar_navigation.new_chat()
+    second, _, _ = begin(window, agents, "会话乙")
+    agents.releases["会话乙"].set()
+    pump(window, lambda: not window.busy)
+    order = recent_order(window)
+    assert order.index(second) < order.index(jia), order
+
+    agents.releases["会话甲"].set()
+    pump(window, lambda: not window.session_runs.find(window.project, jia).running)
+    order = recent_order(window)
+    assert order[0] == jia, order
+    assert order.index(jia) < order.index(second), order
+
+
+def test_foreground_turn_finishing_moves_its_row_to_the_top(window, agents):
+    """前台正在看的会话跑完也置顶：结束那一刻盖活动时间戳。
+
+    会话丙跑完压住会话乙之后，点开乙不应改变顺序；乙里再跑完一轮，乙才到最前。
+    """
+    first, _, _ = begin(window, agents, "会话乙")
+    agents.releases["会话乙"].set()
+    pump(window, lambda: not window.busy)
+    window.sidebar_navigation.new_chat()
+    second, _, _ = begin(window, agents, "会话丙")
+    agents.releases["会话丙"].set()
+    pump(window, lambda: not window.busy)
+    assert recent_order(window)[0] == second, recent_order(window)
+
+    window._open_session_by_id(first)
+    assert recent_order(window)[0] == second, recent_order(window)  # 点开乙：顺序不动
+
+    begin(window, agents, "乙的第二轮")
+    agents.releases["乙的第二轮"].set()
+    pump(window, lambda: not window.busy)
+    assert recent_order(window)[0] == first, recent_order(window)

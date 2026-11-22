@@ -154,20 +154,27 @@ class ProjectRegistry:
             self.settings.remove(key)
         self.settings.sync()
 
-    def visit_session(self, project, session_id):
-        key = "recent/"+self.session_key(project)+"/"+session_id
+    def touch_activity(self, project, session_id):
+        """记下这条会话**最近一轮对话结束**的时刻——「最近」列表按它排序。
+
+        只在轮次终结（完成/失败/停止）时调用：点开会话不改变列表顺序，
+        谁先跑完谁到最前。键名用 `activity/` 命名空间，旧版按点击写的
+        `recent/` 值不再参与排序。
+        """
+        key = "activity/"+self.session_key(project)+"/"+session_id
         self.settings.setValue(key, time.time())
 
-    def last_visited(self, project, session_id):
-        key = "recent/"+self.session_key(project)+"/"+session_id
+    def last_activity(self, project, session_id):
+        key = "activity/"+self.session_key(project)+"/"+session_id
         try:
             return float(self.settings.value(key, 0))
         except (TypeError, ValueError, OverflowError):
             return 0.
 
     def forget_session(self, project, session_id):
-        """会话被删除后清掉它的索引项：最近访问时间，以及指向它的「上次停留」。"""
+        """会话被删除后清掉它的索引项：最近活动时间（含旧版访问时间），以及指向它的「上次停留」。"""
         key = self.session_key(project)
+        self.settings.remove("activity/" + key + "/" + session_id)
         self.settings.remove("recent/" + key + "/" + session_id)
         if self.settings.value(key, "") == session_id:
             self.settings.remove(key)

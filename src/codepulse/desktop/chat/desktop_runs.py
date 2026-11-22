@@ -461,13 +461,23 @@ class DesktopRuns:
                 return True
             run.running = False
             self.window._set_status(f"会话的提示词被策略拦截：{run.title}", timeout_ms=5000)
-        run.pending.append(item)
+        self._append_pending(run, item)
         if isinstance(item, events.PermissionNeeded) and not run.waiting:
             run.waiting = True
             self.window._set_status(f"会话需要授权：{run.title}", timeout_ms=5000)
         if isinstance(item, events.Finished):
             run.running = False
-            self.window._refresh_sessions()
+            # 「最近」按轮次结束时间排：后台会话跑完这一刻盖时间戳，随后的刷新
+            # 把它的行搬到最前——谁先跑完谁置顶，与前台会话同一套规则。
+            if run.controller.session_id is not None:
+                self.window.project_registry.touch_activity(
+                    run.controller.project, run.controller.session_id)
+            view = getattr(self.window, "conversation_view", None)
+            if view is not None and getattr(view, "_draining", False):
+                view._sync_running_rows()
+                view._refresh_pending = True
+            else:
+                self.window._refresh_sessions()
             self.window._set_status(f"会话已完成：{run.title}", timeout_ms=3500)
         return True
 
@@ -507,7 +517,6 @@ class DesktopRuns:
         # 恢复的草稿可能非空：按钮要按「有内容 = 发送」重算，不能硬切成停止。
         w._input_changed()
         w.permission_menu.setEnabled(False)
-        w.project_registry.visit_session(project, w.session_id)
         w._set_chat_title(title or run.title)
         w._set_chat_mode(bool(w.conversation.history))
         w._refresh_attachments()

@@ -110,4 +110,13 @@ def apply_saved_background(window) -> bool:
     transcript = getattr(window, 'transcript', None)
     if transcript is not None:
         transcript._update_edge_fade()
+    nav_scroll = getattr(window, 'navigation_scroll', None)
+    if nav_scroll is not None:
+        fade = getattr(nav_scroll, '_bottom_fade', None)
+        if fade is not None:
+            fade._band_key = None
+        if hasattr(nav_scroll, '_update_edge_fade'):
+            nav_scroll._update_edge_fade()
+        if fade is not None and fade.isVisible():
+            fade.update()
     return True

@@ -770,10 +770,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         outer.addLayout(shell, 1)
         from codepulse.desktop.shell.desktop_shell import WINDOW_BAR_HEIGHT, WORKSPACE_HEADER_HEIGHT
         from codepulse.desktop.shell.desktop_aether import NavigationSidebar
+        from codepulse.desktop.shell.desktop_navigation_resize import NavigationResizeHandle
 
         self.navigation_sidebar = NavigationSidebar()
         self.navigation_sidebar.setObjectName("aetherSidebar")
-        self.navigation_sidebar.setFixedWidth(268)
+        self.navigation_sidebar.setFixedWidth(NavigationResizeHandle.DEFAULT_WIDTH)
         shell.addWidget(self.navigation_sidebar)
         self.right_column = QWidget()
         right = QVBoxLayout(self.right_column)
@@ -4376,11 +4377,11 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             names = "、".join(item.meta.name for item in remaining)
             self._command_output(f"仍有 {len(remaining)} 个待确认的 Skill：{names}")
 
-    def _adopt_session(self, session_id):
+    def _adopt_session(self, session_id, *, synced: bool = False):
         """Point the runtime at an existing session so archives stay together."""
         self.session_controller.bind(self.project, self.conversation, session_id,
-                                     active_skills=getattr(self, "active_skills", None), hook_engine=self.hook_engine)
-        self.project_registry.visit_session(self.project, session_id)
+                                     active_skills=getattr(self, "active_skills", None),
+                                     hook_engine=self.hook_engine, synced=synced)
         # 会话指针换了，侧栏高亮要跟着走：`/resume`、启动恢复、切空间这些路径
         # 不经过点击，也不会每次都刷新列表。
         navigation = getattr(self, "sidebar_navigation", None)
@@ -5699,7 +5700,6 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             # The runtime owns the id so compaction archives and spooled tool
             # results land in the same session directory we save to.
             self.session_id = self.context_runtime.session_id
-            self.project_registry.visit_session(self.project, self.session_id)
         if not any(message.role == "user" for message in self.conversation.history):
             self._set_chat_title(prompt)
         self.session_controller.submit_user(prompt, images=list(self._attached_images.values()) if include_attachments else [],
@@ -6023,7 +6023,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         if resize is not None:
             resize.cancel_drag()
             self.navigation_sidebar.setFixedWidth(resize.expanded_width)
-        crowded_width = resize.crowded_width if resize is not None else 1160
+        crowded_width = resize.crowded_width if resize is not None else 1128
         if opening and self.width() < crowded_width and self.file_workspace.requested_open:
             self.file_workspace.set_open(False)
         self.navigation_sidebar.setVisible(opening)
