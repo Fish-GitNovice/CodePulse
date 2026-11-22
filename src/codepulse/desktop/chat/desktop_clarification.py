@@ -14,10 +14,10 @@
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QEasingCurve, QPoint, QSize, Qt, QVariantAnimation
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QSize, Qt, QVariantAnimation
 from PySide6.QtGui import QKeyEvent, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton,
+    QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
@@ -35,9 +35,8 @@ CARD_GAP = 8
 REVEAL_MS = 200
 # 问题行最多显示这么多字：模型的背景叙述不该把卡片撑成一篇文章，全文留在 tooltip。
 QUESTION_TEXT_CHARS = 90
-QUESTION_INPUT_HINT = '写下你的回答，或补充所选项的要求…'
-QUESTION_HINT = '选择一项，或在下方输入框补充说明'
-QUESTION_FREE_TEXT_HINT = '在下方输入框写下你的说明，写完点提交'
+QUESTION_HINT = '选择一项，或在下方自由说明中直接输入'
+QUESTION_FREE_TEXT_HINT = '输入自由说明后按 Enter 或点提交'
 
 QUESTION_STYLE = """
 QWidget { font-family:__QUESTION_FONT__; }
@@ -50,6 +49,12 @@ QPushButton[questionOption="true"] { text-align:left; color:@ink; background:tra
 QPushButton[questionOption="true"]:hover { background:@hover; }
 QPushButton[questionOption="true"]:checked { background:@selected; border-color:@ink_soft; }
 QPushButton[questionOption="true"]:focus { border-color:@ink_soft; }
+QLineEdit#clarificationOtherInput { color:@ink; background:transparent;
+    border:1px solid @border; border-radius:7px; padding:5px 9px; font-size:13px; }
+QLineEdit#clarificationOtherInput:focus { border-color:@ink_soft; }
+QPushButton#clarificationSkip { color:@muted; background:transparent;
+    border:1px solid @border; border-radius:7px; padding:5px 10px; font-size:12px; }
+QPushButton#clarificationSkip:hover { color:@ink; background:@hover; }
 QPushButton#clarificationSubmit { background:@ink; color:@canvas;
     border:none; border-radius:7px; padding:5px 12px; font-size:12px; }
 QPushButton#clarificationSubmit:disabled { background:@selected; color:@muted; }
@@ -89,7 +94,7 @@ def pending_question(conversation):
                 question = Clarification.parse(call.input)
             except (ValueError, TypeError):
                 continue
-            if question.render() == history[-1].content:
+            if not history[-1].content or question.render() == history[-1].content:
                 return question
     # 模型没调 ask_user，直接在正文里写了问题加编号候选（运行时由
     # `agent.pending_question` 认出来并停在等待态）。同一件事，卡片照样得给，
@@ -143,11 +148,7 @@ def show_question(window):
     close_question(window)
     card = ClarificationCard(window, question)
     window._clarification_card = card
-    # 输入框的占位提示临时换成"写答案"，关掉卡片后原样还回去。
-    window._clarification_placeholder = window.input.placeholderText()
-    window.input.setPlaceholderText(QUESTION_INPUT_HINT)
-    # 输入框**不隐藏**：它就在卡片正下方，是自由说明的落点，也随时能改成
-    # 普通的一条消息发出去（那条路径由 `send()` → `close_question` 兜住）。
+    window._clarification_placeholder = None
     window.composer.show()
     # 先按最终尺寸定宽再播生长，否则问题行会按 0 宽折行、量出离谱的高度。
     card.relayout()
@@ -230,12 +231,24 @@ class ClarificationCard(QWidget):
         self.other = self.make_option(f'{len(question.options) + 1}   其他 / 自由说明', -2)
         self.other.clicked.connect(self.details_focus)
         layout.addWidget(self.other)
+        self.other_input = QLineEdit(self.content)
+        self.other_input.setObjectName('clarificationOtherInput')
+        self.other_input.setPlaceholderText('输入其他或补充说明…')
+        self.other_input.installEventFilter(self)
+        self.other_input.textChanged.connect(self._on_other_text_changed)
+        self.other_input.returnPressed.connect(self.submit)
+        layout.addWidget(self.other_input)
         actions = QHBoxLayout()
         actions.setSpacing(8)
         self.hint = QLabel(QUESTION_HINT, self.content)
         self.hint.setObjectName('clarificationHint')
         self.hint.setWordWrap(True)
         actions.addWidget(self.hint, 1)
+        self.skip_button = QPushButton('跳过', self.content)
+        self.skip_button.setObjectName('clarificationSkip')
+        self.skip_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.skip_button.clicked.connect(self.skip)
+        actions.addWidget(self.skip_button)
         self.submit_button = QPushButton('提交 ↑', self.content)
         self.submit_button.setObjectName('clarificationSubmit')
         self.submit_button.setEnabled(False)
@@ -245,8 +258,6 @@ class ClarificationCard(QWidget):
         # 内容多时卡片内部滚动；宽度由 `relayout()` 跟着输入框走。
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.options.buttonToggled.connect(self.update_submit)
-        # 自由说明写在下面的输入框里，所以它一有字就让"提交"可用。
-        window.input.textChanged.connect(self.update_submit)
         shortcut = QShortcut(QKeySequence('Ctrl+Return'), self)
         shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         shortcut.activated.connect(self.submit)
@@ -344,29 +355,35 @@ class ClarificationCard(QWidget):
 
     @property
     def answer_field(self):
-        """自由说明的落点：始终是下方那个正式的输入框。"""
-        return self.owner.input
+        """自由说明的落点：直接内嵌在提问卡第四个选项下方。"""
+        return self.other_input
+
+    def eventFilter(self, watched, event):
+        if watched is self.other_input and event.type() == QEvent.Type.FocusIn:
+            if self.options.checkedId() < 0:
+                self.other.setChecked(True)
+            if self.options.checkedId() == -2:
+                self.hint.setText(QUESTION_FREE_TEXT_HINT)
+        return super().eventFilter(watched, event)
+
+    def _on_other_text_changed(self, text):
+        if text.strip() and self.options.checkedId() < 0:
+            self.other.setChecked(True)
+        self.update_submit()
 
     def details_focus(self):
-        """点「其他 / 自由说明」之后直接就能打字：光标交给输入框，页面提示也换掉。
-
-        按钮自己会抢焦点，用户点完再敲字只会落在按钮上（按钮不接文本键），
-        看起来就是"点了没反应"。所以这里显式把焦点推进输入框。
-        """
+        """点「其他 / 自由说明」后直接把光标交给卡片内的输入框。"""
         self.hint.setText(QUESTION_FREE_TEXT_HINT)
         field = self.answer_field
         field.setFocus(Qt.FocusReason.OtherFocusReason)
-        if hasattr(field, 'moveCursor'):
-            field.moveCursor(QTextCursor.MoveOperation.End)
-        if hasattr(field, 'ensureCursorVisible'):
-            field.ensureCursorVisible()
+        field.setCursorPosition(len(field.text()))
 
     def update_submit(self, *_):
         if self._disposed:
             return
-        typed = bool(self.answer_field.toPlainText().strip())
+        typed = bool(self.answer_field.text().strip())
         self.submit_button.setEnabled(self.options.checkedId() >= 0 or typed)
-        # 选了具体选项后，页脚回到"选择一项"的说法；只有"其他"才提示去哪里写字。
+        # 选了具体选项后，页脚回到"选择一项"的说法；只有"其他"才提示在卡片内输入。
         if self.options.checkedId() != -2:
             self.hint.setText(QUESTION_HINT)
 
@@ -384,15 +401,13 @@ class ClarificationCard(QWidget):
             super().keyPressEvent(event)
 
     def forward_typing(self, event):
-        """卡片拿到焦点时，用户一开口打字就把这一下转给输入框。
-
-        否则卡片占着焦点、`QPlainTextEdit` 收不到按键，用户会以为输入框坏了。
-        """
+        """卡片拿到焦点时，直接打字就自动切到「其他 / 自由说明」并落在卡片内输入框。"""
         text = event.text()
         blocked = (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier
                    | Qt.KeyboardModifier.MetaModifier)
         if not text or not text.strip() or event.modifiers() & blocked:
             return False
+        self.other.setChecked(True)
         field = self.answer_field
         field.setFocus(Qt.FocusReason.OtherFocusReason)
         QApplication.sendEvent(field, QKeyEvent(event.type(), event.key(), event.modifiers(), text))
@@ -412,18 +427,34 @@ class ClarificationCard(QWidget):
         w._layout_stage()
         w.input.setFocus()
 
-    def submit(self):
+    def _can_submit(self):
         w = self.owner
         if self._submitted:
-            return
-        # A stale card must never send an answer into another task or turn.
+            return False
         if (w.busy or w._input_locked or w.conversation is not self.conversation
                 or w.session_controller.identity != self.identity
                 or not w.conversation.history or w.conversation.history[-1] is not self.message):
             self.hint.setText('当前会话状态已改变，请回到对应会话后再回答。')
+            return False
+        return True
+
+    def skip(self):
+        w = self.owner
+        if not self._can_submit():
+            return
+        self._submitted = True
+        self.submit_button.setEnabled(False)
+        self.skip_button.setEnabled(False)
+        self.answer_field.clear()
+        close_question(w)
+        w._submit(f'关于“{self.question.question}”：跳过此问题，请按推荐默认值继续。')
+
+    def submit(self):
+        w = self.owner
+        if not self._can_submit():
             return
         selected = self.options.checkedId()
-        details = self.answer_field.toPlainText().strip()
+        details = self.answer_field.text().strip()
         if selected < 0 and not details:
             return
         parts = [f'关于“{self.question.question}”：']
@@ -437,7 +468,7 @@ class ClarificationCard(QWidget):
             parts.append(f'补充说明：{details}')
         self._submitted = True
         self.submit_button.setEnabled(False)
-        # 这段文字已经变成答案，别让它在输入框里再被发一次。
+        self.skip_button.setEnabled(False)
         self.answer_field.clear()
         close_question(w)
         w._submit('\n'.join(parts))

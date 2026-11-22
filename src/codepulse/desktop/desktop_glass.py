@@ -1670,6 +1670,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             return
         if not self.isVisible() or self.isMinimized():
             return
+        current = self.transcript.current
+        if current is not None and current.turn_head is not None and current.turn_head.activity is not None:
+            current.turn_head.activity.tick()
         activity = self.transcript.activity()
         if activity is not None:
             # 只推时钟。阶段文案由过程区按事件自己写（`_stage()` 只记缓存），
@@ -5363,25 +5366,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 self._set_status('当前任务正在准备或结束，消息已保留，将在本轮结束后发送。')
 
     def _cut_for_steering(self, message):
-        """插话一提交就把页面切开：旧段封口，还在跑的工具行落到气泡下面。
-
-        以前这一步要等 agent 在下一个安全步骤读到补充、回一条 `user_message`
-        事件才做。工具跑得久（视频生成一分多钟）的那段时间里，页面上就是「正在
-        执行工具…」挂在插入的消息上方、消息下面一片空白——看着像这条补充没人
-        管。现在工具行当场搬到气泡下面继续转，结果也落在那一条上。
-        """
+        """插话提交后留在同一轮连续对话里：不封「已完成」，只把后续阶段移到气泡下面。"""
         previous = self.transcript.current
         if previous is None or previous.role != 'assistant' or previous.activity is None:
             return None
-        if not previous.activity.can_cut_for_steering():
-            # 模型正在出字：这时切段会把一句话劈成两半，照旧等 agent 的安全步骤。
+        if previous.activity._streaming_response or previous.activity._response_kind == 'text':
+            # 模型正在出字：等 agent 停流后再切段，避免把同一句话劈成两半。
             return None
-        live = previous.release_live_tools()
-        previous.stream.finish()
-        previous.seal_activity()
-        # 这一段要是上一次切段留下的空壳（用户连着补了两句），收掉它：页面上
-        # 不该出现一条既没正文、也没过程的行。只收我们自己切出来的那一段——
-        # 本轮原本那一段哪怕只剩工具行，也是这一轮的落点，不能删。
+        head = previous.turn_head or previous
         provisional = False
         for key, row in list(self._steering_rows.items()):
             if row is previous:
@@ -5390,9 +5382,39 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 provisional = True
         if provisional and previous.is_blank():
             self.transcript.remove_message(previous)
-        segment = self._start_message('assistant')
-        self.transcript.start_activity(self._turn_started)
-        segment.adopt_live_tools(live)
+            previous = next((seg for seg in reversed([head, *head.turn_segments])
+                             if seg in self.transcript.messages), head)
+        previous.suppress_footer = True
+        previous.stream.feed(previous.stream.adapter.close('text'), immediate=True)
+        previous.stream.flush()
+        previous.set_generating(False)
+        previous._refresh_footer()
+        if previous.activity is not None:
+            previous.activity.phase_label.setVisible(False)
+        started = getattr(self, '_turn_started', time.monotonic())
+        segment = self._start_message('assistant', supersede=False, continuation=True, turn_head=head)
+        self.transcript.start_activity(started, continuation=True)
+        segment.stream.flush()
+        has_waiting = any(
+            record.state == 'waiting'
+            for seg in (head, *head.turn_segments)
+            if seg.activity is not None
+            for record in seg.activity._records.values()
+        )
+        has_running = any(
+            record.state in {'requested', 'start'}
+            for seg in (head, *head.turn_segments)
+            if seg.activity is not None
+            for record in seg.activity._records.values()
+        )
+        if has_waiting:
+            segment.activity._response_kind = 'tool'
+            segment.activity.phase_label.start('等待你的授权')
+        elif has_running:
+            segment.activity._response_kind = 'tool'
+            segment.activity.phase_label.start('正在执行工具…')
+        else:
+            segment.activity.begin_waiting()
         if message.steering_id:
             self._steering_rows[message.steering_id] = segment
             self._steering_cut.add(message.steering_id)
@@ -5421,10 +5443,23 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             elif not message.steering_id or not self.session_runs.unsteer(message.steering_id):
                 self._set_status('这条补充已开始读取，请在输入框继续补充修改。')
                 return False
-            # 提交那一刻切出来的那一段留给本轮继续用：它接的正是还在跑的工具行，
-            # 撤回只把气泡摘掉，不要把这段工作连同过程区一起丢掉。
-            self._steering_rows.pop(message.steering_id, None)
+            seg = self._steering_rows.pop(message.steering_id, None)
             self._steering_cut.discard(message.steering_id)
+            if seg is not None and seg is self.transcript.current and seg.is_blank() and seg.turn_head is not None:
+                chain = [seg.turn_head, *seg.turn_head.turn_segments]
+                idx = chain.index(seg) if seg in chain else -1
+                prev = chain[idx - 1] if idx > 0 else seg.turn_head
+                self.transcript.remove_message(seg)
+                if prev in self.transcript.messages:
+                    self.transcript.current = prev
+                    prev.suppress_footer = False
+                    prev.set_generating(self.busy)
+                    prev._refresh_footer()
+                    if prev.activity is not None and prev.activity.running:
+                        if any(r.state in {'requested', 'start'} for r in prev.activity._records.values()):
+                            prev.activity.phase_label.start('正在执行工具…')
+                        else:
+                            prev.activity.begin_waiting()
         self._pending_prompt_queue.remove(message)
         self._remove_pending_row(message)
         self._sync_pending_messages()
@@ -5543,8 +5578,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
                 self._remove_pending_row(message)
         self._sync_pending_messages()
         if resume and not self.busy and not self._last_error and not self._stopped:
-            self._start_message('assistant')
-            self._launch_turn()
+            prev = next((m for m in reversed(self.transcript.messages) if m.role == 'assistant'), None)
+            head = (prev.turn_head or prev) if prev is not None else None
+            if head is not None:
+                self._start_message('assistant', supersede=False, continuation=True, turn_head=head)
+                self._launch_turn(resuming_head=head)
+            else:
+                self._start_message('assistant')
+                self._launch_turn()
 
     def _retry_failed_reply(self, message):
         if (self.busy or self._input_locked or self._editing_message is not None
@@ -5720,6 +5761,18 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self.session_id = self.context_runtime.session_id
         if not any(message.role == "user" for message in self.conversation.history):
             self._set_chat_title(prompt)
+        answering_input = (
+            self._turn_outcome == 'needs_input'
+            or (bool(self.conversation.history)
+                and self.conversation.history[-1].role == 'assistant'
+                and self.conversation.history[-1].turn_status == 'needs_input')
+        )
+        previous_assistant = (
+            next((m for m in reversed(self.transcript.messages) if m.role == 'assistant'), None)
+            if answering_input and self._editing_message is None else None
+        )
+        resuming_head = ((previous_assistant.turn_head or previous_assistant)
+                         if previous_assistant is not None else None)
         self.session_controller.submit_user(prompt, images=list(self._attached_images.values()) if include_attachments else [],
                                             attachment_context=self._turn_attachment_context, defer_checkpoint=True)
         # Only an accepted user message starts the conversation. Draft edits
@@ -5732,10 +5785,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             self._attached_files.clear()
             self._attached_images.clear()
             self._refresh_attachments()
-        self._start_message("assistant")
-        self._launch_turn()
+        if resuming_head is not None:
+            self._start_message("assistant", supersede=False, continuation=True, turn_head=resuming_head)
+            self._launch_turn(resuming_head=resuming_head)
+        else:
+            self._start_message("assistant")
+            self._launch_turn()
 
-    def _launch_turn(self):
+    def _launch_turn(self, *, resuming_head=None):
         """Start a worker without re-appending an already submitted user message."""
         self.session_controller.prepare_turn()
         # 本轮用哪份模型配置在这里冻结：运行中允许换模型，但那只对下一轮生效。
@@ -5744,7 +5801,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._keep_animating()
         self.transcript.set_busy(True)
         self._cancel_requested.clear()
-        self._turn_started = time.monotonic()
+        prior_elapsed = (resuming_head.activity.elapsed
+                         if resuming_head is not None and resuming_head.activity is not None else 0)
+        self._turn_started = time.monotonic() - prior_elapsed
         self._steering_segments.clear()
         self._steering_rows.clear()
         self._steering_cut.clear()
@@ -5752,7 +5811,9 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         self._turn_outcome = ''
         self._last_error = ""
         self._stopped = False
-        self.transcript.start_activity(self._turn_started)
+        if resuming_head is not None and resuming_head.activity is not None:
+            resuming_head.activity.resume_from_input(self._turn_started)
+        self.transcript.start_activity(self._turn_started, continuation=resuming_head is not None)
         self.permission_menu.setEnabled(False)
         # 开轮时输入框已清空 → 停止钮；若还有草稿（队列续发留下的），留给下一句。
         self._input_changed()

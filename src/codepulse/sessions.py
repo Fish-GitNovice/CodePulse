@@ -411,7 +411,9 @@ def _valid_message(record: dict) -> Message:
     message = _message_from_dict(record)
     if message.role not in {"user", "assistant"} or not isinstance(message.content, str):
         raise ValueError("invalid message")
-    if not (message.content.strip() or message.attachment_context or message.images or message.tool_uses or message.tool_results or message.thinking_blocks or message.response_items):
+    if not (message.content.strip() or message.attachment_context or message.images
+            or message.tool_uses or message.tool_results or message.thinking_blocks
+            or message.response_items or message.turn_status == 'needs_input'):
         raise ValueError("empty message")
     return message
 

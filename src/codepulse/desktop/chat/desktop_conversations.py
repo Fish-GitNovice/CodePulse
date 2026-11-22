@@ -84,6 +84,21 @@ def is_user_turn_record(message) -> bool:
             and not message.tool_results)
 
 
+def is_turn_continuation_user(history, index: int) -> bool:
+    """True when the user message at *index* continues the same assistant turn."""
+    message = history[index]
+    if not is_user_turn_record(message):
+        return False
+    if getattr(message, 'steering_id', ''):
+        return True
+    for prior in reversed(history[:index]):
+        if prior.role == 'user' and not prior.tool_results:
+            return False
+        if prior.role == 'assistant':
+            return prior.turn_status == 'needs_input'
+    return False
+
+
 def count_user_turns(history, end: int) -> int:
     """Count visible user turns in ``history[:end]`` for paginated turn totals."""
     limit = max(0, min(end, len(history)))
@@ -647,13 +662,16 @@ class DesktopConversationView:
                         _segment = w._steering_rows.pop(_steering, None) if _steering else None
                         if _segment is not None and _segment not in w.transcript.messages:
                             _segment = None
-                        if not _cut_early:
-                            # 切段：上一段落到此为止。只 `set_generating(False)` 会把过程区
-                            # 留在 running —— 页脚的时间/复制入口收不回来，phase 行永远停在
-                            # 切断前那一句（「正在执行工具…」），且 33ms 动画一直转。
-                            if _live is not None:
-                                _live.stream.finish()
-                                _live.seal_activity()
+                        _head = ((_live.turn_head or _live)
+                                 if (_live is not None and _live.role == 'assistant') else None)
+                        if not _cut_early and _live is not None and _live.role == 'assistant':
+                            _live.suppress_footer = True
+                            _live.stream.feed(_live.stream.adapter.close('text'), immediate=True)
+                            _live.stream.flush()
+                            _live.set_generating(False)
+                            _live._refresh_footer()
+                            if _live.activity is not None:
+                                _live.activity.phase_label.setVisible(False)
                         # 注入确认：这条补充提交时就已经作为普通用户消息排在对话末尾，
                         # 这里只把它从「未读」交回历史（同一行，不另起一行）。
                         history = w.conversation.history
@@ -686,7 +704,7 @@ class DesktopConversationView:
                             if _segment.activity is not None:
                                 _segment.activity.begin_waiting()
                             else:
-                                w.transcript.start_activity(w._turn_started)
+                                w.transcript.start_activity(w._turn_started, continuation=_head is not None)
                         elif _cut_early:
                             # 后来那句补充已经把页面切到更下面了（这一段只剩认领
                             # 气泡的份）：把当前段还回去，别把还在跑的那段再切一刀。
@@ -699,11 +717,13 @@ class DesktopConversationView:
                                 if _pending.kind == 'pending' and _candidate in w.transcript.messages:
                                     _anchor = _candidate
                                     break
+                            _cont = _head is not None
                             if _anchor is None:
-                                w._start_message('assistant')
+                                w._start_message('assistant', supersede=False, continuation=_cont, turn_head=_head)
                             else:
-                                w.transcript.start_message_before(_anchor, 'assistant')
-                            w.transcript.start_activity(w._turn_started)
+                                w.transcript.start_message_before(
+                                    _anchor, 'assistant', supersede=False, continuation=_cont, turn_head=_head)
+                            w.transcript.start_activity(w._turn_started, continuation=_cont)
                 if getattr(event, 'outcome', ''):
                     w._turn_outcome = event.outcome
                 if getattr(event, 'plan', None) is not None and w.transcript.current is not None:
@@ -858,14 +878,30 @@ class DesktopConversationView:
     def _finish_reply(self):
         w = self.window
         self._sync_reply_timestamp()
-        activity = w.transcript.activity()
-        if activity is not None:
-            activity.finish(w._last_error, w._stopped, needs_input=w._turn_outcome == 'needs_input')
-        if w.transcript.current is not None:
-            w.transcript.current.set_generating(False)
-            # Once execution is complete, expose the whole answer before the
-            # input and model controls become available for the next task.
-            w.transcript.current.stream.flush()
+        tail = w.transcript.current
+        needs_input = w._turn_outcome == 'needs_input'
+        if tail is not None and tail.role == 'assistant':
+            head = tail.turn_head or tail
+            elapsed = (max(0, time.monotonic() - w._turn_started)
+                       if getattr(w, '_turn_started', None) is not None else None)
+            segments = [head, *head.turn_segments]
+            for seg in segments:
+                seg.suppress_footer = seg is not tail
+                if seg.activity is not None:
+                    seg.activity.finish(w._last_error, w._stopped,
+                                        elapsed_seconds=elapsed, needs_input=needs_input)
+                seg.set_generating(False)
+                seg.stream.finish()
+                seg.stream.flush()
+                seg.reveal_artifacts()
+                seg._refresh_footer()
+        else:
+            activity = w.transcript.activity()
+            if activity is not None:
+                activity.finish(w._last_error, w._stopped, needs_input=needs_input)
+            if tail is not None:
+                tail.set_generating(False)
+                tail.stream.flush()
         # 成品的两个落点同一拍：对话里的卡片由 `set_generating(False)` 亮出，
         # 右栏的自动展开也只能到这时再顶开。
         w.file_workspace.reveal_pending_output()
@@ -2017,9 +2053,10 @@ class DesktopConversationView:
 
     @staticmethod
     def _turn_start(history, start):
-        # Tool requests/results are archive records, not independent chat rows.
-        # Never publish half a turn with a different clock or elapsed time.
-        while start > 0 and not (history[start].role == 'user' and not history[start].tool_results):
+        # Tool requests/results and mid-turn continuations are part of the same
+        # turn, not independent chat rows.
+        while start > 0 and not (is_user_turn_record(history[start])
+                                 and not is_turn_continuation_user(history, start)):
             start -= 1
         return start
 
@@ -2069,6 +2106,7 @@ class DesktopConversationView:
         conversation = w.conversation if conversation is None else conversation
         transcript.clear()
         records = {}
+        turn_head = None
         assistant_row = None
         assistant_body_parts = []
         assistant_visible_chars = 0
@@ -2079,22 +2117,45 @@ class DesktopConversationView:
         failed = stopped = False
         earlier_calls = None
 
+        def flush_segment_body(row):
+            if row is None:
+                return
+            row.stream.replaying_history = False
+            if assistant_body_parts:
+                full_body = "".join(assistant_body_parts)
+                if assistant_visible_chars < len(full_body):
+                    row.set_body_preview(full_body)
+
+        def seal_history_segment():
+            if assistant_row is None:
+                return
+            flush_segment_body(assistant_row)
+            assistant_row.stream.finish()
+            assistant_row.suppress_footer = True
+            assistant_row._refresh_footer()
+            if assistant_row.activity is not None:
+                assistant_row.activity.phase_label.hide()
+
         def finish_turn():
-            if assistant_row is not None and assistant_row.activity is not None:
-                assistant_row.stream.replaying_history = False
-                if assistant_body_parts:
-                    full_body = "".join(assistant_body_parts)
-                    if assistant_visible_chars < len(full_body):
-                        assistant_row.set_body_preview(full_body)
-                elapsed = max(0, turn_ended-turn_started) if turn_started is not None and turn_ended is not None else 0
-                assistant_row.activity.finish(error=turn_error or ('请求失败' if failed else ''),
-                                              stopped=stopped, elapsed_seconds=elapsed, needs_input=needs_input)
-                # 验收记录和实时路径落在同一个位置：过程区末尾的旁注，不是正文的一段。
-                # 它要等这一轮的工具都还原完才加，否则会排在失败行前面。
-                notice = getattr(assistant_row, '_history_notice', '')
-                if notice:
-                    assistant_row.activity.add_notice(notice)
-                    assistant_row._history_notice = ''
+            if turn_head is None:
+                return
+            flush_segment_body(assistant_row)
+            elapsed = max(0, turn_ended - turn_started) if turn_started is not None and turn_ended is not None else 0
+            segments = [turn_head, *turn_head.turn_segments]
+            tail = assistant_row if assistant_row in segments else segments[-1]
+            for seg in segments:
+                seg.stream.replaying_history = False
+                seg.suppress_footer = seg is not tail
+                if seg.activity is not None:
+                    seg.activity.finish(error=turn_error or ('请求失败' if failed else ''),
+                                        stopped=stopped, elapsed_seconds=elapsed, needs_input=needs_input)
+                    # 验收记录和实时路径落在同一个位置：过程区末尾的旁注，不是正文的一段。
+                    # 它要等这一轮的工具都还原完才加，否则会排在失败行前面。
+                    notice = getattr(seg, '_history_notice', '')
+                    if notice:
+                        seg.activity.add_notice(notice)
+                        seg._history_notice = ''
+                seg._refresh_footer()
 
         history = conversation.history
         for index in range(start_index, len(history) if end_index is None else end_index):
@@ -2102,16 +2163,24 @@ class DesktopConversationView:
             if message.turn_status == 'steering_pending':
                 continue
             if is_user_turn_record(message):
-                finish_turn()
-                needs_input = False
-                turn_error = ''
-                failed = stopped = False
-                assistant_row = None
-                assistant_body_parts = []
-                assistant_visible_chars = 0
-                turn_started = message.created_at
-                turn_ended = None
-                records.clear()
+                if turn_head is not None and is_turn_continuation_user(history, index):
+                    seal_history_segment()
+                    needs_input = False
+                    assistant_row = None
+                    assistant_body_parts = []
+                    assistant_visible_chars = 0
+                else:
+                    finish_turn()
+                    needs_input = False
+                    turn_error = ''
+                    failed = stopped = False
+                    turn_head = None
+                    assistant_row = None
+                    assistant_body_parts = []
+                    assistant_visible_chars = 0
+                    turn_started = message.created_at
+                    turn_ended = None
+                    records.clear()
                 # 执行中的补充与普通用户消息同一呈现：它就是对话里的一条消息，
                 # 只是当初夹在一轮中间提交（steering_id 仍保留在历史里备用）。
                 row = transcript.start_message("user", message.content[:ASSISTANT_PREVIEW_CHARS], created_at=message.created_at,
@@ -2127,9 +2196,17 @@ class DesktopConversationView:
                 turn_error = message.turn_error or turn_error
                 turn_ended = message.created_at or turn_ended
                 if assistant_row is None:
-                    assistant_row = transcript.start_message("assistant", "", created_at=message.created_at,
-                                                        historical=True)
-                    assistant_row.add_activity()
+                    if turn_head is None:
+                        assistant_row = transcript.start_message("assistant", "", created_at=message.created_at,
+                                                            historical=True)
+                        turn_head = assistant_row
+                        assistant_row.add_activity()
+                    else:
+                        assistant_row = transcript.start_message("assistant", "", created_at=message.created_at,
+                                                            historical=True, supersede=False,
+                                                            continuation=True, turn_head=turn_head)
+                        act = assistant_row.add_activity()
+                        act.suppress_header = True
                     assistant_row.stream.begin_history()
                     assistant_body_parts = []
                     assistant_visible_chars = 0

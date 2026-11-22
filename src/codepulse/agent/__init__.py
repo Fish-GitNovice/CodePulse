@@ -1846,20 +1846,17 @@ class Agent:
                         tail = active_response.text[active_response.visible_chars:]
                         active_response.visible_chars = len(active_response.text)
                         yield Event(text=tail)
-                    if active_response.text.strip():
-                        # 正文被拦腰停住必须给个说法，否则读起来像模型自己断了。
-                        # 注意 notice_kind 不能写 'steering'：界面会拿它去核销待读
-                        # 补充（steering_id 为空时连用户那条气泡一起摘掉）。
-                        yield Event(notice='已按你的补充停下这次回复，正在按新要求重新规划。',
-                                    notice_kind='steering_cut')
+                    if active_response.text.strip() or active_response.thinking:
                         self._save(conv, active_response)
                         response_saved = True
                         self._usage(conv, active_response, request)
                     if self._trace is not None:
                         self._trace.write('steering_cut', iteration=iteration,
                                           text_chars=len(active_response.text))
-                    yield Event(text_done=True)
-                    yield Event(commit=True)
+                    if active_response.text.strip():
+                        yield Event(text_done=True)
+                    if response_saved:
+                        yield Event(commit=True)
                     continue
                 # 续跑闸（对应 WorkBuddy 的 codebuddyShouldKeepTurnAlive）：模型已经
                 # 写完本轮产出，但缓冲里有插话时本轮不许结束——强制再跑一轮而不是
@@ -1874,26 +1871,17 @@ class Agent:
                     active_response.calls.clear()
                     if active_response.end is not None:
                         active_response.end = replace(active_response.end, response_items=[])
-                    # 已经写完的正文原样留下。以前这里用一句罐头话顶掉它（「收到补充
-                    # 要求，正在结合已有进度继续。」），用户刚看着这段字一个个出现，
-                    # 补充晚到半秒就整段消失——正文是模型真说过的话，也是下一轮修
-                    # 正时唯一的「原来怎么说的」依据，不能吞。只有确实没写出东西时
-                    # 才用占位句，保证这一轮有落脚点。
                     if active_response.visible_chars < len(active_response.text):
                         # 语义复核扣着的尾巴先放出来：这一段要进历史了，界面上的
                         # 正文必须和落进历史的那份一致。
                         tail = active_response.text[active_response.visible_chars:]
                         active_response.visible_chars = len(active_response.text)
                         yield Event(text=tail)
-                    if not active_response.text.strip():
-                        active_response.text = '收到补充要求，正在结合已有进度继续。'
-                        yield Event(text=active_response.text)
-                    yield Event(notice='收到你的补充，正在按新要求继续；上面这段回复保留。',
-                                notice_kind='steering_cut')
-                    self._save(conv, active_response)
-                    self._usage(conv, active_response, request)
-                    response_saved = True
-                    yield Event(commit=True)
+                    if active_response.text.strip() or active_response.thinking:
+                        self._save(conv, active_response)
+                        self._usage(conv, active_response, request)
+                        response_saved = True
+                        yield Event(commit=True)
                     continue
                 verified_final = (not stalled and not active_response.calls
                                   and completion.assessment()['status'] == 'completed')
@@ -2103,11 +2091,10 @@ class Agent:
                     await self._dispatch_hook(HookEvent.STOP, iter=iteration, outcome='blocked')
                     return
                 if self.pending_clarification is not None:
-                    question = self.pending_clarification.render()
-                    conv.add_assistant(question, turn_status='needs_input')
+                    # 提问卡已经完整展示问题与选项，不在对话正文重复渲染。
+                    conv.add_assistant('', turn_status='needs_input')
                     outcome = 'needs_input'
-                    yield Event(text=('\n\n' if active_response.text else '')+question,
-                                done=True, outcome='needs_input', stop_reason='needs_input')
+                    yield Event(done=True, outcome='needs_input', stop_reason='needs_input')
                     await self._dispatch_hook(HookEvent.STOP, iter=iteration, outcome='needs_input')
                     return
                 all_unknown = bool(results) and all(item.is_error and self._result_code(item.content) == "unknown_tool" for item in results)

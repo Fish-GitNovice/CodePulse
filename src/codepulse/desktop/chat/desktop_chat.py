@@ -2069,6 +2069,8 @@ class ActivityPanel(QWidget):
         self.started = started
         self.running = started is not None
         self._finished = False
+        self._paused_for_input = False
+        self.suppress_header = False
         self._history_expanded = False
         self._history_choice = False
         self._outcome = "已完成"
@@ -2260,7 +2262,18 @@ class ActivityPanel(QWidget):
         expanded = not self._history_expanded
         self._history_choice = True
         self._history_expanded = expanded
-        self._change_disclosure(self.header, lambda: self.setVisible(expanded))
+        owner = getattr(self, '_stream_owner', None)
+
+        def change():
+            self.setVisible(self.has_own_details() and expanded)
+            if owner is not None:
+                for seg in owner.turn_segments:
+                    if seg.activity is not None:
+                        seg.activity._history_expanded = expanded
+                        seg.activity.setVisible(seg.activity.has_own_details() and expanded)
+                        seg.activity._refresh_summary()
+
+        self._change_disclosure(self.header, change)
 
     def _toggle_activities(self, checked):
         self.set_activities_expanded(checked)
@@ -2351,20 +2364,30 @@ class ActivityPanel(QWidget):
         names = self._history_tool_names()
         tool_count = len(names)
         count = f"{tool_count}次操作" if tool_count else ""
+        own_details = self.has_own_details(names=names)
         details = self.has_details(names=names)
         # Late results may add details, but must never open a completed turn.
         if self._finished:
-            self.setVisible(details and self._history_expanded)
+            self.setVisible(own_details and self._history_expanded)
+        if self.suppress_header:
+            self.elapsed_label.setVisible(False)
+            self.summary_toggle.setVisible(False)
+            self.header.setProperty('completed', self._finished)
+            self.header.setVisible(False)
+            self.header.update()
+            self._refresh_activities(names=names, details=own_details)
+            self._refresh_aggregate_row()
+            return
         timed = self.show_elapsed and self.elapsed >= 1
         text = self._outcome + (f"，用时 {short_duration(self.elapsed)}" if timed else "")
-        visible = self._finished and (details or timed or self._outcome != "已完成")
+        visible = (not self._paused_for_input) and self._finished and (details or timed or self._outcome != "已完成")
         self.summary_toggle.expanded = self._history_expanded
         self.summary_toggle.has_details = details
         self.summary_toggle.setEnabled(details)
         self.summary_toggle.setCursor(Qt.CursorShape.PointingHandCursor if details else Qt.CursorShape.ArrowCursor)
         self.summary_toggle.setText(text)
         self.summary_toggle.setVisible(visible)
-        live = self.running and not self._finished and self.show_elapsed
+        live = (not self._paused_for_input) and self.running and not self._finished and self.show_elapsed
         self.elapsed_label.setVisible(live)
         self.header.setProperty('completed', self._finished)
         self.header.setVisible(live or visible)
@@ -2374,7 +2397,7 @@ class ActivityPanel(QWidget):
         self.summary_toggle.setAccessibleDescription(
             (f"{action} · {count}" if count else action) if details else text)
         self.summary_toggle.update()
-        self._refresh_activities(names=names, details=details)
+        self._refresh_activities(names=names, details=own_details)
         self._refresh_aggregate_row()
 
     def _refresh_activities(self, *, names=None, details=None):
@@ -2408,7 +2431,7 @@ class ActivityPanel(QWidget):
             '收起活动列表' if self.activities_toggle.isChecked() else '展开活动列表')
         self.activities_toggle.setVisible(self._finished and details)
 
-    def has_details(self, *, names=None):
+    def has_own_details(self, *, names=None):
         if names is None:
             names = self._history_tool_names()
         deferred = self._deferred_stream
@@ -2425,6 +2448,17 @@ class ActivityPanel(QWidget):
         kept, folded = self._failure_rows()
         return bool(deferred_details or names or self._reasoning or self._runs or self.notices
                     or kept or folded)
+
+    def has_details(self, *, names=None):
+        if self.has_own_details(names=names):
+            return True
+        if self.suppress_header:
+            return False
+        owner = getattr(self, '_stream_owner', None)
+        if owner is not None:
+            return any(seg.activity is not None and seg.activity.has_own_details()
+                       for seg in owner.turn_segments)
+        return False
 
     def add_notice(self, text, *, key=None):
         """Keep operational notices inspectable without creating answer rows."""
@@ -2733,6 +2767,9 @@ class ActivityPanel(QWidget):
                 return
         if self.running and any(item.state == 'waiting' for item in self._records.values()):
             self.phase_label.start('等待你的授权')
+        owner = getattr(self, '_stream_owner', None)
+        if owner is not None and owner.suppress_footer:
+            self.phase_label.setVisible(False)
         recovered = recovered_tool_failures(self._records.values())
         for previous in self._records.values():
             hidden = previous.tool_id in recovered
@@ -2791,7 +2828,8 @@ class ActivityPanel(QWidget):
     def finish(self, error="", stopped=False, elapsed_seconds=None, *, needs_input=False):
         was_finished = self._finished
         self._finished = True
-        self._outcome = "请求失败" if error else "已停止" if stopped else "等待你回答" if needs_input else "已完成"
+        self._paused_for_input = bool(needs_input and not error and not stopped)
+        self._outcome = "请求失败" if error else "已停止" if stopped else "已完成"
         owner = getattr(self, '_stream_owner', None)
         if owner is not None:
             owner.stream.finish('error' if error else 'cancel' if stopped else 'end',
@@ -2812,7 +2850,7 @@ class ActivityPanel(QWidget):
         if not was_finished:
             self._history_expanded = False
             self._sync_activities_expansion(False)
-        self.setVisible(self._history_expanded)
+        self.setVisible(self.has_own_details() and self._history_expanded)
         self._refresh_summary()
         if self._notices_label is not None:
             self._notices_label.show()
@@ -2826,6 +2864,17 @@ class ActivityPanel(QWidget):
             # 对应 WorkBuddy 的 isFinished 翻转：回合结束自动收起缩略图，
             # 只留「已查看 N 张图像」标题行；用户手动展开过则尊重用户。
             self._image_strip.set_streaming(False)
+        self.changed.emit()
+
+    def resume_from_input(self, started=None):
+        """用户回答追问后恢复同一轮：顶部总耗时继续计时，不拆成两段。"""
+        self._paused_for_input = False
+        self._finished = False
+        self.running = True
+        self._outcome = "已完成"
+        self.started = started if started is not None else time.monotonic() - self.elapsed
+        self.tick()
+        self._refresh_summary(not self.process_content.isHidden())
         self.changed.emit()
 
     def seal(self, note=''):
@@ -3231,6 +3280,9 @@ class ChatMessage(CodeCardMixin, QWidget):
                 self.created_at = time.time()
                 self.clock = message_clock(self.created_at, heading, historical=False)
         self.activity = None
+        self.turn_head = None
+        self.turn_segments = []
+        self.suppress_footer = False
         self.summary_card = None
         self.artifacts = None
         # 本轮还在跑时收到的交付物先记账（路径, 标注），收尾再建卡：卡片是这条
@@ -3645,11 +3697,20 @@ class ChatMessage(CodeCardMixin, QWidget):
             self.set_width(self._available_width)
         self._fit_body()
 
-    def copy_text(self):
+    def _own_copy_text(self):
         if self._full_body_text is not None:
             return (plain_response_labels(self._full_body_text)
                     if self.role == 'assistant' else self._full_body_text)
         parts = [self.activity.sealed_text() if self.activity else "", self.body.toPlainText()]
+        return "\n\n".join(part for part in parts if part)
+
+    def copy_text(self):
+        own = self._own_copy_text()
+        if own or self.turn_head is None:
+            return own
+        # 尾段还没写出文字时，回溯同一回合早先段落已流出的文本，保证复制按钮可用。
+        earlier = [self.turn_head, *self.turn_head.turn_segments]
+        parts = [seg._own_copy_text() for seg in earlier if seg is not self]
         return "\n\n".join(part for part in parts if part)
 
     def set_body_preview(self, full_text):
@@ -3700,6 +3761,19 @@ class ChatMessage(CodeCardMixin, QWidget):
         # 过程区的路径（授权后继续、重试回放）看不见阶段行。
         generating = self.role == "assistant" and (
             self._generating or (self.activity is not None and self.activity.running))
+        if self.role == "assistant" and self.suppress_footer:
+            self.footer.setVisible(False)
+            self.footer_slot.setVisible(False)
+            if self.activity is not None:
+                self.activity.phase_label.setVisible(False)
+            return
+        if (self.role == "assistant" and self.activity is not None and self.activity._paused_for_input
+                and not self.body.toPlainText().strip() and self._full_body_text is None):
+            self.footer.setVisible(False)
+            self.footer_slot.setVisible(False)
+            self.activity.phase_label.setVisible(False)
+            return
+        self.footer_slot.setVisible(True)
         self.time_label.setText(self.clock)
         self.time_label.setToolTip("时间未记录" if self.clock == "--:--" else "")
         # 时间和复制入口都是消息的一部分，不再要求悬停或键盘聚焦。
@@ -3726,9 +3800,10 @@ class ChatMessage(CodeCardMixin, QWidget):
     def set_generating(self, generating):
         if self._generating != generating:
             self._generating = generating
-            if not generating and hasattr(self, 'stream'):
-                self.stream.finish()
-            if not generating:
+            if not generating and not self.suppress_footer and hasattr(self, 'stream'):
+                if self.activity is None or not self.activity.running:
+                    self.stream.finish()
+            if not generating and not self.suppress_footer:
                 # 这一轮已经过去：现在才把运行中收到的成品摆出来。
                 self.reveal_artifacts()
             self._refresh_footer()
@@ -5126,19 +5201,12 @@ class ChatTranscript(QScrollArea):
                             self.setUpdatesEnabled(True)
                     self.navigationChanged.emit()
 
-    def start_message(self, role, text="", heading=None, supersede=True, **metadata):
-        # 所有"一条 assistant 消息接替上一条"的路径都在这里汇合：插话切段、失败
-        # 重发、重放、Codex 新回合。上一条如果还有 running 的过程区，必须就地封段，
-        # 否则它的 phase 行永远停在切断前那一句（常见是「正在执行工具…」），页脚的
-        # 时间/复制入口再也不出现，33ms 动画定时器空转——2026-11-18 截图里那两处
-        # 状态就是"旧段没封 + 新段正常"叠出来的。放在这里而不是各调用方，是因为
-        # 漏掉任何一处都会复现同一个病；`seal_activity()` 自带 `_finished` 幂等。
-        #
-        # `supersede=False` 是给"回合内外挂一条说明"用的（`AssistantMessage` 事件
-        # 插一行通知后把 `current` 还回去）：那条行不接管本轮的输出，封掉旧段反而
-        # 会把还在跑的回合腰斩。历史恢复行与 literal 行同理，不从这条路走。
+    def start_message(self, role, text="", heading=None, supersede=True, continuation=False, turn_head=None, **metadata):
+        # 所有"一条 assistant 消息接替上一条"的路径都在这里汇合：失败重发、重放、
+        # Codex 新回合。如果属于同一连续回合（`continuation=True`），则保留上一段作为
+        # 同一回合的一部分（只隐藏上一段的页脚，不封成「已完成」）。
         previous = self.current
-        if (supersede and role == 'assistant'
+        if (supersede and not continuation and role == 'assistant'
                 and not metadata.get('historical') and not metadata.get('literal')
                 and previous is not None
                 and previous.role == 'assistant'
@@ -5146,6 +5214,15 @@ class ChatTranscript(QScrollArea):
             previous.seal_activity()
         message = ChatMessage(role, heading, self.content,
                               appearance=self.appearance, **metadata)
+        if continuation and role == 'assistant':
+            head = turn_head if turn_head is not None else (
+                (previous.turn_head or previous) if previous is not None and previous.role == 'assistant' else None)
+            if head is not None and head is not message:
+                message.turn_head = head
+                head.turn_segments.append(message)
+                if previous is not None and previous.role == 'assistant':
+                    previous.suppress_footer = True
+                    previous._refresh_footer()
         message.artifact_transcript = self
         root = getattr(self, 'artifact_root', None) if self._restore_depth > 0 else None
         owner = self
@@ -5203,9 +5280,9 @@ class ChatTranscript(QScrollArea):
             self.turnPreviewChanged.emit()
         return row
 
-    def start_message_before(self, anchor, role, text=""):
+    def start_message_before(self, anchor, role, text="", **kwargs):
         """把新行插在 `anchor` 之前——本轮回复要落在还没读到的补充之上。"""
-        row = self.start_message(role, text)
+        row = self.start_message(role, text, **kwargs)
         if anchor not in self.messages:
             return row
         self.messages.remove(row)
@@ -5223,6 +5300,8 @@ class ChatTranscript(QScrollArea):
         """摘掉一条没有进入历史的行（撤回或被策略拦截的补充）。"""
         if message not in self.messages:
             return
+        if message.turn_head is not None and message in message.turn_head.turn_segments:
+            message.turn_head.turn_segments.remove(message)
         self.messages.remove(message)
         self.rows.removeWidget(message)
         message.hide()
@@ -5421,9 +5500,12 @@ class ChatTranscript(QScrollArea):
             self.current.stream.flush()
         self._emit_turn_preview()
 
-    def start_activity(self, started):
+    def start_activity(self, started, *, continuation=False):
         self.current.stream.feed(self.current.stream.adapter.start(started))
-        self.current.add_activity(started)
+        activity = self.current.add_activity(started)
+        if continuation or self.current.turn_head is not None:
+            activity.suppress_header = True
+            activity._refresh_summary(not activity.process_content.isHidden())
         self._schedule_scroll()
         self._emit_turn_preview()
 
@@ -5433,7 +5515,19 @@ class ChatTranscript(QScrollArea):
     def tool_event(self, event):
         if self.current is None or self.current.role != "assistant" or self.current.literal:
             self.start_message("assistant")
-        self.current.stream.tool(event, immediate=not getattr(self, '_stream_batch', False) and not self.current._generating)
+        target = self.current
+        head = target.turn_head or target
+        for segment in (head, *head.turn_segments):
+            if (segment.activity is not None and event.tool_id in segment.activity._records) or (
+                    hasattr(segment, 'stream') and event.tool_id in segment.stream.native_tools):
+                target = segment
+                break
+        target.stream.tool(event, immediate=not getattr(self, '_stream_batch', False) and not target._generating)
+        if target is not self.current and self.current.activity is not None and target.activity is not None:
+            if not any(r.state in {'requested', 'start', 'waiting'}
+                       for seg in (head, *head.turn_segments)
+                       if seg.activity is not None for r in seg.activity._records.values()):
+                self.current.activity.begin_waiting()
         self._schedule_scroll()
         self._emit_turn_preview()
 

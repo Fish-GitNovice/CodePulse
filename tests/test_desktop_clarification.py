@@ -85,7 +85,10 @@ def test_real_tool_opens_three_options_and_free_text_after_cleanup(window, monke
     assert len(dialog.option_buttons) == 3
     assert '自由说明' in dialog.other.text()
     assert not dialog.submit_button.isEnabled()
-    assert '等待你回答' in window.transcript.activity().summary_toggle.text()
+    assert dialog.skip_button.isVisible() and dialog.skip_button.text() == '跳过'
+    assert not window.transcript.activity().header.isVisible()
+    assert '等待你回答' not in window.transcript.activity().summary_toggle.text()
+    assert not window.transcript.messages[-1].body.toPlainText().strip()
     assert pending_question(window.conversation).question == QUESTION['question']
     dialog.dismiss()
     assert window._clarification_card is None
@@ -130,7 +133,7 @@ def test_question_asked_in_prose_still_opens_the_card(window, monkeypatch):
     card = suspend_in_prose(window, monkeypatch)
     assert card is not None and card.isVisible()
     settle(card)
-    assert '等待你回答' in window.transcript.activity().summary_toggle.text()
+    assert not window.transcript.activity().header.isVisible()
     assert [message.role for message in window.conversation.history] == ['user', 'assistant']
     assert window.conversation.history[-1].content == PROSE_QUESTION
     assert len(card.option_buttons) == 3
@@ -149,18 +152,20 @@ def test_question_asked_in_prose_still_opens_the_card(window, monkeypatch):
                                           (None, '做成局域网访问的网页')])
 def test_selection_and_free_text_resume_same_conversation(window, monkeypatch, choice, details):
     dialog = suspend(window, monkeypatch)
+    first_assistant = window.transcript.messages[-1]
     conversation, identity = window.conversation, window.session_id
     if choice is not None:
         dialog.option_buttons[choice].click()
     else:
         dialog.other.click()
         assert not dialog.submit_button.isEnabled()
-    window.input.setPlainText(details)
+    dialog.other_input.setText(details)
     assert dialog.submit_button.isEnabled()
     dialog.submit_button.click()
     assert window._clarification_card is None
     assert window.busy
     assert window.conversation is conversation and window.session_id == identity
+    assert window.transcript.current.turn_head is first_assistant
     assert conversation.history[0].content.endswith('使用 Java')
     answer = conversation.history[-1].content
     assert QUESTION['question'] in answer
@@ -172,13 +177,15 @@ def test_selection_and_free_text_resume_same_conversation(window, monkeypatch, c
     assert len([message for message in conversation.history if message.role == 'user'
                 and not message.tool_results]) == 2
     finish(window)
+    assert first_assistant.activity.header.isVisible()
+    assert not window.transcript.current.activity.header.isVisible()
 
 
 def test_empty_or_later_answer_does_not_advance_the_model(window, monkeypatch):
     dialog = suspend(window, monkeypatch)
     length = len(window.conversation.history)
     dialog.other.click()
-    window.input.setPlainText('   ')
+    dialog.other_input.setText('   ')
     dialog.submit()
     assert len(window.conversation.history) == length
     assert not window.busy
@@ -255,7 +262,7 @@ def test_waiting_question_restores_from_saved_tool_history(window, monkeypatch):
     window._open_selected_session(item)
     QTest.qWait(50)
     assert window._clarification_card.isVisible()
-    assert '等待你回答' in window.transcript.activity().summary_toggle.text()
+    assert not window.transcript.activity().header.isVisible()
 
 
 def test_background_team_report_does_not_answer_the_question(window, monkeypatch):
@@ -286,26 +293,29 @@ def test_card_matches_the_input_box_and_floats_above_it(window, monkeypatch):
     assert window.input.placeholderText() == placeholder
 
 
-def test_typing_on_the_card_hands_the_key_to_the_input_box(window, monkeypatch):
-    """卡片拿着焦点时用户一开口打字，这一下必须落到下面的输入框里。"""
+def test_typing_on_the_card_hands_the_key_to_the_inline_other_input(window, monkeypatch):
+    """卡片拿着焦点时用户一开口打字，自动选中第四项并落进卡片内输入框，不占底部主输入框。"""
     card = suspend(window, monkeypatch)
     card.setFocus()
     QTest.keyClick(card, Qt.Key.Key_W)
-    assert window.input.toPlainText() == 'w'
+    assert card.other.isChecked()
+    assert card.other_input.text() == 'w'
+    assert window.input.toPlainText() == ''
     assert card.submit_button.isEnabled()
 
 
-def test_free_text_option_puts_the_caret_straight_into_the_input_box(window, monkeypatch):
-    """点「其他 / 自由说明」之后就能直接打字：光标已在输入框里，页脚也说清去哪写。"""
+def test_free_text_option_puts_the_caret_straight_into_the_card_input(window, monkeypatch):
+    """点「其他 / 自由说明」之后直接在卡片内打字，不动底部主输入框。"""
     from codepulse.desktop.chat.desktop_clarification import QUESTION_FREE_TEXT_HINT
 
     card = suspend(window, monkeypatch)
     QTest.mouseClick(card.other, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
-    assert QApplication.focusWidget() is window.input
+    assert QApplication.focusWidget() is card.other_input
     assert card.hint.text() == QUESTION_FREE_TEXT_HINT
-    QTest.keyClick(window.input, Qt.Key.Key_W)
-    assert window.input.toPlainText() == 'w'
+    QTest.keyClick(card.other_input, Qt.Key.Key_W)
+    assert card.other_input.text() == 'w'
+    assert window.input.toPlainText() == ''
     # 换成具体选项后，页脚回到"选择一项"的说法。
     card.option_buttons[0].click()
     assert card.hint.text() != QUESTION_FREE_TEXT_HINT
@@ -332,15 +342,28 @@ def test_a_long_question_is_shortened_for_the_card():
     assert short_question('用哪个模型？') == '用哪个模型？'
 
 
-def test_free_text_answer_comes_from_the_input_box_and_is_cleared(window, monkeypatch):
+def test_free_text_answer_comes_from_the_card_input_and_leaves_composer_alone(window, monkeypatch):
+    window.input.setPlainText('主输入框里的草稿')
     card = suspend(window, monkeypatch)
     card.option_buttons[0].click()
-    window.input.setPlainText('标准库就行')
+    card.other_input.setText('标准库就行')
     assert card.submit_button.isEnabled()
     card.submit()
-    assert card.answer_field is window.input
-    assert window.input.toPlainText() == ''
+    assert card.answer_field is card.other_input
+    assert card.other_input.text() == ''
+    assert window.input.toPlainText() == '主输入框里的草稿'
     answer = window.conversation.history[-1].content
     assert 'Web' in answer and '标准库就行' in answer
     assert window._clarification_card is None
+    finish(window)
+
+
+def test_skip_button_submits_skip_and_keeps_same_turn(window, monkeypatch):
+    card = suspend(window, monkeypatch)
+    head = window.transcript.messages[-1]
+    card.skip_button.click()
+    assert window._clarification_card is None
+    assert window.busy
+    assert window.transcript.current.turn_head is head
+    assert '跳过' in window.conversation.history[-1].content
     finish(window)

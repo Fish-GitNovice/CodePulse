@@ -563,6 +563,7 @@ class StreamRenderer(QObject):
         self.defer_history_details = False
         full_text = row._full_body_text
         outcome, elapsed = activity._outcome, activity.elapsed
+        paused = getattr(activity, '_paused_for_input', False)
         try:
             # Keep archived metadata available during replay: synchronous row
             # signals query has_details()/footer/records before all children
@@ -573,7 +574,7 @@ class StreamRenderer(QObject):
             row.reset_body(keep_stream=True)
             self.flush()
             activity.finish(error='请求失败' if outcome == '请求失败' else '',
-                            stopped=outcome == '已停止', needs_input=outcome == '等待你回答',
+                            stopped=outcome == '已停止', needs_input=paused or outcome == '等待你回答',
                             elapsed_seconds=elapsed)
             if full_text is not None:
                 row.set_body_preview(full_text)

@@ -67,7 +67,8 @@ def test_genuinely_missing_information_suspends_without_extra_model_request(tmp_
     ])
     assert len(provider.requests) == 1 and events[-1].outcome == 'needs_input'
     assert conv.history[-1].turn_status == 'needs_input'
-    assert '1. 甲地区' in conv.history[-1].content
+    assert conv.history[-1].content == ''
+    assert '1. 甲地区' not in ''.join(event.text for event in events)
     assert agent.pending_clarification.missing_information == '对象名称'
     assert conv.history[-2].tool_results[0].tool_use_id == 'q'
 

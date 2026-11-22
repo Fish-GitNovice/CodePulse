@@ -244,11 +244,9 @@ def test_a_supplement_stops_a_long_generation_instead_of_waiting_it_out(tmp_path
     assert elapsed < 4, f'约 9 秒的正文不该被整段等完：{elapsed}'
     assert '第299段' not in conv.history[1].content, '后面那些段根本不该被生成'
 
-    # 被停下这件事必须在界面上有说法，否则读起来像模型自己断了。
-    notices = [event.notice for event in events if event.notice]
-    assert any('按你的补充停下' in notice for notice in notices), notices
-    kinds = {event.notice_kind for event in events if event.notice}
-    assert 'steering' not in kinds, '这个 notice 不能走 steering 类别，界面会去核销用户气泡'
+    # 插入消息直接生效，不额外插入罐头通知或合成文本。
+    assert not any(event.notice for event in events if event.notice)
+    assert not any('收到补充要求' in (message.content or '') for message in conv.history)
 
     # 已经流出去的字不能凭空消失：它以 assistant 消息留在历史里，位置在补充之前。
     roles = [(message.role, message.content[:12]) for message in conv.history]
@@ -317,3 +315,33 @@ def test_withdrawing_during_the_generation_lets_it_finish(tmp_path):
     assert any('第19段' in text for text in body), '撤回之后正文应当自然写完'
     assert not any('这条马上撤回' in (message.content or '')
                    for message in provider.requests[-1].messages)
+
+
+def test_empty_response_before_steering_emits_no_canned_placeholder(tmp_path):
+    """补充到达时模型还没写出正文：直接读取补充继续，不注入罐头提示句。"""
+    class EmptyBeforeSteer(Provider):
+        async def stream(self, request):
+            from copy import deepcopy
+            index = len(self.requests)
+            self.requests.append(deepcopy(request))
+            if index == 0:
+                agent.steer('直接用 MCP 连接器')
+                yield StreamEnd()
+            else:
+                yield TextDelta('好的，已通过 MCP 连接器接入。')
+                yield StreamEnd()
+
+    provider = EmptyBeforeSteer([])
+    agent = agent_for(tmp_path, provider)
+    conv = Conversation(); conv.add_user('添加 REA')
+
+    events = asyncio.run(_collect_events(agent, conv))
+    full_text = ''.join(event.text for event in events if event.text)
+    assert '收到补充要求' not in full_text
+    assert not any(event.notice for event in events if event.notice)
+    assert not any('收到补充要求' in (message.content or '') for message in conv.history)
+    assert conv.history[-1].content == '好的，已通过 MCP 连接器接入。'
+
+
+async def _collect_events(agent, conv):
+    return [event async for event in agent.run(conv)]

@@ -214,6 +214,9 @@ def build_chat_completion_messages(messages: list[Message], *, include_reasoning
     for m in messages:
         text = _user_text(m) if m.role == "user" else m.content
         if m.role == "assistant":
+            has_reasoning = include_reasoning and bool(m.thinking_blocks)
+            if not m.content and not m.tool_uses and not has_reasoning:
+                continue
             # content 允许为 None：只有 tool_calls 的消息某些端点拒绝空串
             msg: dict = {"role": "assistant", "content": m.content or None}
             if include_reasoning:

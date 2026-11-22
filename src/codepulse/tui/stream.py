@@ -142,6 +142,9 @@ async def consume_stream(app) -> None:
             else:
                 app.finish_with_success(animate=terminal.stop_reason != "cancelled")
                 if getattr(terminal, 'outcome', '') == 'needs_input':
+                    if agent.pending_clarification is not None and not app.cur_reply:
+                        app.append_reply(agent.pending_clarification.render())
+                        app.commit_reply()
                     app.show_notice('等待补充信息，请直接输入答复继续。')
     except asyncio.CancelledError:
         # Agent.run normally converts cancellation into a balanced terminal event.
