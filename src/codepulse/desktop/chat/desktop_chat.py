@@ -3089,13 +3089,16 @@ class TurnSummaryCard(MessageSurface):
     def __init__(self, files, parent=None):
         super().__init__("assistant")
         self.files = list(files)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         added = sum(item[1] for item in self.files)
         removed = sum(item[2] for item in self.files)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(14, 9, 12, 9)
+        layout.setContentsMargins(14, 7, 12, 7)
         layout.setSpacing(10)
         self.heading = QLabel(f"已编辑 {len(self.files)} 个文件")
-        theme.style_widget(self.heading, "background:transparent; border:none; color:@ink; font-size:15px;")
+        self.heading.setTextFormat(Qt.TextFormat.PlainText)
+        theme.style_widget(self.heading, "background:transparent; border:none; color:@ink; font-size:14px;")
         layout.addWidget(self.heading)
         self.stats = DiffStatsLabel()
         self.stats.setTextFormat(Qt.TextFormat.PlainText)
@@ -3108,11 +3111,29 @@ class TurnSummaryCard(MessageSurface):
         theme.style_widget(self.stats, "background:transparent; border:none; color:@muted; font-size:14px;")
         self.stats.setToolTip(self._tooltip())
         layout.addWidget(self.stats)
+        self.chevron = QLabel("›")
+        self.chevron.setTextFormat(Qt.TextFormat.PlainText)
+        theme.style_widget(self.chevron, "background:transparent; border:none; color:@faint; font-size:15px;")
+        layout.addWidget(self.chevron)
         layout.addStretch()
         self.undo_button = summary_button("撤销", self.undoRequested.emit)
         self.diff_button = summary_button("查看变更", lambda: self.diffRequested.emit(self.files))
         layout.addWidget(self.undo_button)
         layout.addWidget(self.diff_button)
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.diffRequested.emit(self.files)
+
+    def paintEvent(self, event):
+        hovered = self.underMouse()
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            if not theme.paint_animation_surface(self, painter, self.rect(), 12, hover=hovered):
+                fill_token = "artifact_hover" if hovered else "artifact_bg"
+                border_token = "artifact_border_hover" if hovered else "artifact_border"
+                theme.paint_surface(painter, self.rect(), 12, fill=fill_token, border=border_token)
 
     def _tooltip(self):
         lines = [f"{Path(item[0]).name}  +{item[1]} -{item[2]}" for item in self.files]
@@ -3125,12 +3146,12 @@ class TurnSummaryCard(MessageSurface):
 def summary_button(text, callback):
     button = QPushButton(text)
     button.setCursor(Qt.CursorShape.PointingHandCursor)
-    button.setFixedHeight(26)
+    button.setFixedHeight(28)
     theme.style_widget(
         button,
-        "QPushButton { border: 1px solid rgba(150,175,200,150); border-radius: 8px; padding: 0 12px;"
-        " font-size:14px; color: #2b3444; background: rgba(255,255,255,190); }"
-        "QPushButton:hover { background: #ffffff; }"
+        "QPushButton { border: 1px solid @artifact_border; border-radius: 8px; padding: 0 12px;"
+        " font-size:13px; color: @ink; background: @artifact_pill_bg; }"
+        "QPushButton:hover { background: @artifact_pill_hover; border-color: @artifact_border_hover; }"
     )
     button.clicked.connect(callback)
     return button

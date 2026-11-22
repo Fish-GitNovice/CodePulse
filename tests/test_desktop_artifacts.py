@@ -567,6 +567,81 @@ def test_artifact_more_menu_can_be_cancelled_reopened_and_closed_with_card(qapp,
         card.deleteLater()
 
 
+def test_artifact_and_summary_cards_use_compact_bordered_white_idle_and_grey_hover(qapp, tmp_path, request):
+    from PySide6.QtGui import QCursor
+    from codepulse.desktop.chat.desktop_chat import TurnSummaryCard
+    from codepulse.desktop.theme import desktop_theme as theme
+
+    previous = theme.current()
+    request.addfinalizer(lambda: theme.set_theme(previous))
+    theme.set_theme(theme.LIGHT)
+    QCursor.setPos(1800, 1200)
+
+    path = tmp_path / 'index.html'
+    path.write_text('<html></html>', encoding='utf-8')
+    card = ArtifactCard(path)
+    summary = TurnSummaryCard([('index.html', 12, 3)])
+    card.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    summary.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    card.move(0, 0)
+    summary.move(0, 80)
+    card.resize(480, ArtifactCard.COMPACT_HEIGHT)
+    summary.resize(480, 44)
+    card.show()
+    summary.show()
+    qapp.processEvents()
+    try:
+        assert card.height() == ArtifactCard.COMPACT_HEIGHT == 48
+        assert not card.underMouse() and not card._keyboard_focus
+        idle_img = card.grab().toImage()
+        # 顶边 1px 为细腻边缘线（非纯白），卡片内部留白区为纯白底。
+        assert idle_img.pixelColor(240, 0) == theme.token_color('artifact_border')
+        assert idle_img.pixelColor(240, 24) == theme.token_color('artifact_bg')
+
+        card._keyboard_focus = True
+        card.update()
+        qapp.processEvents()
+        hover_img = card.grab().toImage()
+        assert hover_img.pixelColor(240, 0) == theme.token_color('artifact_border_hover')
+        assert hover_img.pixelColor(240, 24) == theme.token_color('artifact_hover')
+
+        assert not summary.underMouse()
+        s_idle = summary.grab().toImage()
+        assert s_idle.pixelColor(240, 0) == theme.token_color('artifact_border')
+        assert s_idle.pixelColor(240, 22) == theme.token_color('artifact_bg')
+
+        assert card.view_button.isVisible() and card.view_button.text() == '查看'
+        assert card.view_button.height() == card.more_button.height()
+        assert not card.more_button.icon().isNull()
+
+        diffs = []
+        summary.diffRequested.connect(diffs.append)
+        QTest.mouseClick(summary, Qt.MouseButton.LeftButton, pos=summary.heading.geometry().center())
+        assert len(diffs) == 1
+    finally:
+        card.close()
+        summary.close()
+        card.deleteLater()
+        summary.deleteLater()
+
+
+def test_artifact_view_button_opens_preview_and_copy_path_action_works(window, qapp, tmp_path):
+    path = window.project / 'preview-target.md'
+    path.write_text('# Preview\nHello', encoding='utf-8')
+    row = window.transcript.start_message('assistant', '已生成。')
+    row.stream.tool(output(path), immediate=True)
+    card = row.artifacts.cards[0]
+    card.view_button.click()
+    wait_until(lambda: window.file_workspace._preview_kind == 'text')
+    assert window.file_workspace.active_path == path
+
+    card.more_button.click()
+    menu = card._menu
+    assert [r.text() for r in menu.rows] == ['打开文件夹', '复制文件路径']
+    menu.rows[1].click()
+    assert QApplication.clipboard().text() == str(path)
+
+
 def test_open_artifact_folder_handles_deleted_file_missing_directory_and_launch_failure(qapp, tmp_path, monkeypatch):
     widget = QWidget()
     statuses, opened = [], []

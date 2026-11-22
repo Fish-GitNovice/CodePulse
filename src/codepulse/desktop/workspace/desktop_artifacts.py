@@ -81,6 +81,8 @@ def open_artifact_folder(widget, path):
 
 
 class ArtifactCard(QPushButton):
+    COMPACT_HEIGHT = 48
+
     def __init__(self, path, parent=None, note=''):
         super().__init__(parent)
         self.path = path
@@ -88,7 +90,7 @@ class ArtifactCard(QPushButton):
         self.note = note
         self.setObjectName('artifactCard')
         from codepulse.desktop.theme.desktop_typography import set_ui_height
-        set_ui_height(self, 80)
+        set_ui_height(self, self.COMPACT_HEIGHT)
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setToolTip(str(path))
@@ -98,52 +100,112 @@ class ArtifactCard(QPushButton):
         self.clicked.connect(lambda: open_artifact(self, self.path))
         self._menu = None
         self._keyboard_focus = False
-        self.more_button = QPushButton('⋯', self)
+        self._controls_key = None
+
+        self.view_button = QPushButton('查看', self)
+        self.view_button.setObjectName('artifactView')
+        self.view_button.setToolTip('在右侧工作台查看')
+        self.view_button.setAccessibleName(f'查看 {path.name}')
+        self.view_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.view_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        theme.style_widget(
+            self.view_button,
+            'QPushButton { background:@artifact_pill_bg; color:@ink;'
+            ' border:1px solid @artifact_border; border-radius:8px; padding:0 10px; }'
+            'QPushButton:hover, QPushButton:focus { background:@artifact_pill_hover;'
+            ' border-color:@artifact_border_hover; }'
+            'QPushButton:pressed { background:@artifact_pressed; }'
+        )
+        self.view_button.clicked.connect(lambda: open_artifact(self, self.path))
+        self.view_button.installEventFilter(self)
+
+        self.more_button = QPushButton('', self)
         self.more_button.setObjectName('artifactMore')
-        self.more_button.setFixedSize(24, 24)
-        self.more_button.setFont(control_font(18))
         self.more_button.setToolTip('更多文件操作')
         self.more_button.setAccessibleName(f'{path.name}，更多文件操作')
         self.more_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.more_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        theme.style_widget(self.more_button,
-            'QPushButton { background:transparent; color:@muted; border:none;'
-            ' border-radius:7px; padding:0; }'
-            'QPushButton:hover, QPushButton:focus { background:@hover; color:@ink; }'
-            'QPushButton:pressed { background:@selected; }')
+        theme.style_widget(
+            self.more_button,
+            'QPushButton { background:transparent; color:@muted;'
+            ' border:1px solid transparent; border-radius:8px; padding:0; }'
+            'QPushButton:hover, QPushButton:focus { background:@artifact_pill_hover;'
+            ' border-color:@artifact_border_hover; color:@ink; }'
+            'QPushButton:pressed { background:@artifact_pressed; }'
+        )
         self.more_button.clicked.connect(self._show_menu)
         self.more_button.installEventFilter(self)
         self.more_button.hide()
         PopupToggle.attach(self.more_button, lambda: popup_open(self._menu), self._close_menu)
+        self._sync_controls()
+
+    def _is_hovered(self):
+        return (self.underMouse() or self.view_button.underMouse() or self.more_button.underMouse()
+                or self._keyboard_focus or self.view_button.hasFocus()
+                or self.more_button.hasFocus() or popup_open(self._menu))
 
     def _sync_more_visibility(self):
-        self.more_button.setVisible(self.isVisible() and (
-            self.underMouse() or self._keyboard_focus or self.more_button.hasFocus() or popup_open(self._menu)))
+        self.more_button.setVisible(self.isVisible() and self._is_hovered())
+        self.update()
+
+    def _sync_controls(self):
+        from codepulse.desktop.theme.desktop_typography import ui_px
+        from codepulse.desktop.workspace.desktop_workspace import icon
+        pill_h = min(ui_px(28), max(22, self.height() - ui_px(16)))
+        pill_w = ui_px(68)
+        self.view_button.setFixedSize(pill_w, pill_h)
+        self.view_button.setFont(control_font(13))
+        self.more_button.setFixedSize(pill_h, pill_h)
+        glyph = ui_px(13)
+        dpr = self.devicePixelRatioF()
+        key = (theme.current(), theme.animation_enabled(), glyph, dpr)
+        if key != self._controls_key:
+            self._controls_key = key
+            self.view_button.setIcon(icon('file', theme.token('ink_soft'), dpr, glyph))
+            self.view_button.setIconSize(QSize(glyph, glyph))
+            more_px = ui_px(15)
+            self.more_button.setIcon(icon('more', theme.token('muted'), dpr, more_px))
+            self.more_button.setIconSize(QSize(more_px, more_px))
+        pill_left = self.width() - ui_px(12) - pill_w
+        show_pill = pill_left >= ui_px(120)
+        self.view_button.setVisible(show_pill)
+        if show_pill:
+            self.view_button.move(pill_left, (self.height() - pill_h) // 2)
+            more_x = max(ui_px(10), pill_left - ui_px(6) - pill_h)
+        else:
+            more_x = max(ui_px(10), self.width() - ui_px(12) - pill_h)
+        self.more_button.move(more_x, (self.height() - pill_h) // 2)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.StyleChange, QEvent.Type.PaletteChange, QEvent.Type.FontChange):
+            self._controls_key = None
+            self._sync_controls()
 
     def enterEvent(self, event):
         super().enterEvent(event)
-        self.more_button.show()
+        self._sync_more_visibility()
 
     def leaveEvent(self, event):
         super().leaveEvent(event)
-        self._sync_more_visibility()
+        QTimer.singleShot(0, self, self._sync_more_visibility)
 
     def focusInEvent(self, event):
         super().focusInEvent(event)
         self._keyboard_focus = event.reason() in {
             Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason, Qt.FocusReason.ShortcutFocusReason}
         self._sync_more_visibility()
-        self.update()
 
     def focusOutEvent(self, event):
         super().focusOutEvent(event)
         self._keyboard_focus = False
-        self.update()
         QTimer.singleShot(0, self, self._sync_more_visibility)
 
     def eventFilter(self, watched, event):
-        if ((watched is self.more_button and event.type() in (QEvent.Type.FocusIn, QEvent.Type.FocusOut))
-                or (watched is self._menu and event.type() == QEvent.Type.Hide)):
+        if watched in (self.view_button, self.more_button) and event.type() in (
+                QEvent.Type.Enter, QEvent.Type.Leave, QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+            QTimer.singleShot(0, self, self._sync_more_visibility)
+        elif watched is self._menu and event.type() == QEvent.Type.Hide:
             QTimer.singleShot(0, self, self._sync_more_visibility)
         return super().eventFilter(watched, event)
 
@@ -151,20 +213,25 @@ class ArtifactCard(QPushButton):
         from codepulse.desktop.workspace.desktop_workspace import icon
         from codepulse.glass.controls import GlassSessionPopup
         from codepulse.desktop.theme.desktop_popup import MENU_ROW_STYLE
-        menu = GlassSessionPopup(self, [('打开文件夹', lambda: open_artifact_folder(self, self.path))])
+        menu = GlassSessionPopup(self, [
+            ('打开文件夹', lambda: open_artifact_folder(self, self.path)),
+            ('复制文件路径', lambda: QApplication.clipboard().setText(str(self.path))),
+        ])
         menu.setObjectName('artifactMenu')
         from codepulse.desktop.theme.desktop_typography import ui_px
         menu.setFixedWidth(ui_px(200))
         menu.trigger = self.more_button
-        row = menu.rows[0]
-        row.setObjectName('artifactOpenFolder')
-        row.setAccessibleName('打开文件夹')
-        # Opening the menu focuses its first action; only pointer hover should
-        # paint this action's background, while keyboard activation still works.
-        theme.style_widget(row, MENU_ROW_STYLE.replace('QPushButton:hover, QPushButton:focus',
-                                                       'QPushButton:hover'))
-        row.setIcon(icon('folder_open', theme.token('ink'), self.devicePixelRatioF(), 18))
-        row.setIconSize(QSize(18, 18))
+        icons = [('artifactOpenFolder', '打开文件夹', 'folder_open'),
+                 ('artifactCopyPath', '复制文件路径', 'copy')]
+        for row, (obj_name, label, icon_kind) in zip(menu.rows, icons):
+            row.setObjectName(obj_name)
+            row.setAccessibleName(label)
+            # Opening the menu focuses its first action; only pointer hover should
+            # paint this action's background, while keyboard activation still works.
+            theme.style_widget(row, MENU_ROW_STYLE.replace('QPushButton:hover, QPushButton:focus',
+                                                           'QPushButton:hover'))
+            row.setIcon(icon(icon_kind, theme.token('ink'), self.devicePixelRatioF(), 18))
+            row.setIconSize(QSize(18, 18))
         return menu
 
     def _show_menu(self):
@@ -185,9 +252,7 @@ class ArtifactCard(QPushButton):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        from codepulse.desktop.theme.desktop_typography import ui_px
-        self.more_button.move(max(0, self.width() - ui_px(14) - self.more_button.width()),
-                              (self.height() - self.more_button.height()) // 2)
+        self._sync_controls()
 
     def hideEvent(self, event):
         self._close_menu()
@@ -196,33 +261,44 @@ class ArtifactCard(QPushButton):
     def paintEvent(self, event):
         from codepulse.desktop.workspace.desktop_workspace import paint_icon
         from codepulse.desktop.theme.desktop_typography import ui_px
+        hovered = self._is_hovered()
+        pressed = self.isDown()
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(Qt.PenStyle.NoPen)
-            token = ('artifact_pressed' if self.isDown() else 'artifact_hover'
-                     if self.underMouse() or self._keyboard_focus else 'artifact_bg')
-            painter.setBrush(theme.token_color(token))
-            radius = ui_px(16)
-            frame = theme.inside_stroke_rect(painter, self.rect(), 2.0)
-            if not theme.paint_animation_surface(self, painter, frame, radius,
-                                                  hover=self.underMouse() or self._keyboard_focus,
-                                                  pressed=self.isDown()):
-                painter.drawRoundedRect(frame, radius, radius)
-            icon_size = ui_px(34)
+            radius = ui_px(12)
+            if not theme.paint_animation_surface(self, painter, self.rect(), radius,
+                                                  hover=hovered, pressed=pressed):
+                fill_token = ('artifact_pressed' if pressed else 'artifact_hover'
+                              if hovered else 'artifact_bg')
+                border_token = 'artifact_border_hover' if (hovered or pressed) else 'artifact_border'
+                theme.paint_surface(painter, self.rect(), radius, fill=fill_token, border=border_token)
+            icon_size = ui_px(20)
             paint_icon(painter, artifact_icon(self.path), theme.token('muted'),
-                       QRect(ui_px(14), (self.height()-icon_size)//2, icon_size, icon_size))
-            text_left = ui_px(56)
-            text_width = max(0, self.width() - text_left - self.more_button.width() - ui_px(28))
-            font = control_font(15)
-            font.setBold(True)
-            painter.setFont(font)
+                       QRect(ui_px(14), (self.height() - icon_size) // 2, icon_size, icon_size))
+            show_pill = not self.view_button.isHidden()
+            more_space = self.more_button.width() + ui_px(12) if not self.more_button.isHidden() else ui_px(10)
+            reserved_right = (self.view_button.width() + ui_px(12) + more_space) if show_pill else more_space + ui_px(8)
+            text_left = ui_px(42)
+            avail_width = max(0, self.width() - text_left - reserved_right)
+            name_font = control_font(14)
+            size_font = control_font(13)
+            painter.setFont(size_font)
+            size_metrics = painter.fontMetrics()
+            size_w = size_metrics.horizontalAdvance(self.size_text)
+            painter.setFont(name_font)
+            name_metrics = painter.fontMetrics()
+            show_size = avail_width >= size_w + ui_px(48)
+            gap = ui_px(8)
+            name_max = max(0, avail_width - size_w - gap) if show_size else avail_width
+            label = name_metrics.elidedText(self.path.name, Qt.TextElideMode.ElideMiddle, name_max)
+            label_w = min(name_max, name_metrics.horizontalAdvance(label))
             painter.setPen(theme.token_color('ink'))
-            label = painter.fontMetrics().elidedText(self.path.name, Qt.TextElideMode.ElideMiddle, text_width)
-            draw_text_centred(painter, QRect(text_left, ui_px(15), text_width, ui_px(26)), label)
-            painter.setFont(control_font(13))
-            painter.setPen(theme.token_color('muted'))
-            detail = painter.fontMetrics().elidedText(self.size_text, Qt.TextElideMode.ElideRight, text_width)
-            draw_text_centred(painter, QRect(text_left, ui_px(43), text_width, ui_px(22)), detail)
+            draw_text_centred(painter, QRect(text_left, 0, max(0, label_w + 2), self.height()), label)
+            if show_size:
+                size_x = text_left + label_w + gap
+                painter.setFont(size_font)
+                painter.setPen(theme.token_color('muted'))
+                draw_text_centred(painter, QRect(size_x, 0, size_w + 2, self.height()), self.size_text)
 
     def set_note(self, note):
         if note == self.note:
