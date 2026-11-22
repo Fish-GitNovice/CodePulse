@@ -363,3 +363,80 @@ def test_normal_theme_settings_use_minimal_splash_not_animated_reveal(app, tmp_p
         assert type(splash) is SplashScreen
     finally:
         splash.close()
+
+
+def test_drag_keeps_html_preview_live_without_freeze_overlay_or_grab(window, tmp_path, monkeypatch):
+    """Dragging the workspace splitter must not freeze live HTML behind LiveResizeFrame or grabFramebuffer."""
+    from PySide6.QtCore import Qt
+
+    from codepulse.desktop.workspace import desktop_workspace_browser as browser_mod
+    from codepulse.desktop.workspace.desktop_workspace import CanvasPane, CanvasSplitter
+
+    html_file = tmp_path / "live_drag.html"
+    html_file.write_text(
+        "<!doctype html><html><body style='margin:0;background:#111'><canvas id='c'></canvas>"
+        "<script>window.__t=0;setInterval(()=>{window.__t++;},16);</script></body></html>",
+        encoding="utf-8",
+    )
+
+    ws = window.file_workspace
+    ws.set_open(True)
+    ws.open_file(html_file)
+    # 网页视图是按需创建的：open_file 之后还要跳过几拍才轮到它，先等实体出现。
+    assert _wait_until(
+        QApplication.instance(),
+        lambda: ws._html_preview_page is not None
+        and ws._html_preview_page.view is not None
+        and ws._html_preview_page.view.isVisible(),
+        timeout_ms=6000,
+    )
+    page_obj = ws._html_preview_page
+
+    # 预览挂在 viewer 这个画布窗格里；body 是承载浏览区的分割器。
+    # 两者的实心与否跟窗口圆角相关（圆角窗口要留缺口），这里只确认结构没换。
+    assert isinstance(ws.body, CanvasSplitter)
+    assert isinstance(ws.viewer, CanvasPane)
+
+    grabs = []
+    real_snapshot = browser_mod.screen_snapshot
+    snapshot_ready = {"on": False}
+
+    def fake_snapshot(*args, **kwargs):
+        grabs.append(1)
+        # 拖动期不该调到它；展开过渡要真拍一帧，否则 freeze.begin 直接放弃。
+        return real_snapshot(*args, **kwargs) if snapshot_ready["on"] else None
+
+    monkeypatch.setattr(browser_mod, "screen_snapshot", fake_snapshot)
+
+    freeze_calls = []
+    orig_begin = page_obj.freeze.begin
+
+    def track_begin(*args, **kwargs):
+        freeze_calls.append((args, kwargs))
+        return orig_begin(*args, **kwargs)
+
+    monkeypatch.setattr(page_obj.freeze, "begin", track_begin)
+
+    # Active drag widening & shrinking must never pin LiveResizeFrame or call screen_snapshot.
+    assert page_obj.begin_live_resize() is True
+    resize_ctrl = page_obj._web_resize
+    assert resize_ctrl.holding is True
+
+    w, h = page_obj.width(), page_obj.height()
+    resize_ctrl.note_resize(w + 140, h)
+    resize_ctrl._sync_once_during_drag()
+    resize_ctrl.note_resize(w - 60, h)
+    resize_ctrl._sync_once_during_drag()
+
+    assert not freeze_calls
+    assert not grabs
+    assert page_obj.freeze.frame is None or not page_obj.freeze.frame.isVisible()
+
+    page_obj.end_live_resize()
+    assert resize_ctrl.holding is False
+
+    # Expand transitions keep their freeze hook behavior intact.
+    snapshot_ready["on"] = True
+    assert page_obj.begin_expand_transition() is True
+    assert len(freeze_calls) == 1
+    page_obj.finish_expand_transition()
