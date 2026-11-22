@@ -74,17 +74,25 @@ def natural_text_width(browser):
     return browser._natural_width_cache[1]
 
 
+def _timestamp_moment(created_at):
+    if created_at is None:
+        return None
+    try:
+        return datetime.fromtimestamp(created_at)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
 def message_clock(created_at=None, heading=None, *, historical=False):
     """Keep original timestamps; missing history must not look newly sent.
 
     时间始终带日期（如 ``10月19日 11:05``），这样跨天阅读时不用回头找上下文。
     """
     if created_at is not None:
-        try:
-            moment = datetime.fromtimestamp(created_at)
-            return f"{moment.month}月{moment.day}日 {moment:%H:%M}"
-        except (TypeError, ValueError, OverflowError, OSError):
+        moment = _timestamp_moment(created_at)
+        if moment is None:
             return "--:--"
+        return f"{moment.month}月{moment.day}日 {moment:%H:%M}"
     clock = re.search(r"\b(?:[01]\d|2[0-3]):[0-5]\d\b", heading or "")
     if clock:
         return clock.group()
@@ -92,6 +100,16 @@ def message_clock(created_at=None, heading=None, *, historical=False):
         return "--:--"
     moment = datetime.now()
     return f"{moment.month}月{moment.day}日 {moment:%H:%M}"
+
+
+def format_navigator_timestamp(created_at=None, clock="") -> str:
+    """Format full date and time for the message navigator hover card."""
+    moment = _timestamp_moment(created_at)
+    if moment is not None:
+        return f"{moment.year}年{moment.month}月{moment.day}日 {moment:%H:%M}"
+    if clock and clock != "--:--":
+        return clock
+    return "时间未记录"
 
 
 def duration(seconds):
@@ -970,7 +988,7 @@ class RowTitle(ContentHitButton):
     def _sync_tooltip(self):
         # Fully visible labels already explain themselves. Only elided content
         # needs a preview; the full command stays in the click-to-open details.
-        from codepulse.desktop.theme.desktop_tooltip import TIP_MAX_WIDTH, wrap_tip_text
+        from codepulse.desktop.theme.desktop_tooltip import TIP_MAX_WIDTH, TOOLTIP_FONT_SIZE, wrap_tip_text
         shown = self._text_layout()[3]
         verb_clipped = self._shown_verb() != self.verb
         clipped = verb_clipped or shown != self.arguments
@@ -978,8 +996,8 @@ class RowTitle(ContentHitButton):
         if self.file_path:
             text = self.file_path
         elif clipped and not self.opened:
-            width = max(1, min(typography.ui_px(TIP_MAX_WIDTH) - 24, self.width()))
-            text = wrap_tip_text(self.verb if verb_clipped else self.arguments, ui.ui_font(13), width, max_lines=2)
+            width = max(1, min(typography.ui_px(TIP_MAX_WIDTH) - 18, self.width()))
+            text = wrap_tip_text(self.verb if verb_clipped else self.arguments, ui.ui_font(TOOLTIP_FONT_SIZE), width, max_lines=2)
         self.setToolTip(text)
 
     def resizeEvent(self, event):
@@ -2709,6 +2727,10 @@ class ActivityPanel(QWidget):
             record.changed.connect(self.changed)
         else:
             record.update_event(event)
+            if (event.phase == ToolPhase.REQUESTED and record.state == 'pending'
+                    and not event.approval_status):
+                self.changed.emit()
+                return
         if self.running and any(item.state == 'waiting' for item in self._records.values()):
             self.phase_label.start('等待你的授权')
         recovered = recovered_tool_failures(self._records.values())
@@ -3166,12 +3188,27 @@ class ChatMessage(CodeCardMixin, QWidget):
         self._code_bottom_inset = False
         # 行内代码芯片的扫描进度（冻结前缀 + 活尾）。
         self._inline_scan = None
+        self._inline_code_prefix_scan = None
+        self._framed_prefix_cache = None
         # 代码卡片几何（按排版键失效）。
         self._card_cache = None
         self._md_pending = False
         self._full_body_text = None
         self.body_expand_button = None
-        self.clock = message_clock(created_at, heading, historical=historical)
+        if created_at is not None:
+            self.created_at = created_at if _timestamp_moment(created_at) is not None else None
+            self.clock = message_clock(created_at, heading, historical=historical)
+        else:
+            clock_match = re.search(r"\b(?:[01]\d|2[0-3]):[0-5]\d\b", heading or "")
+            if clock_match:
+                self.created_at = None
+                self.clock = clock_match.group()
+            elif historical:
+                self.created_at = None
+                self.clock = "--:--"
+            else:
+                self.created_at = time.time()
+                self.clock = message_clock(self.created_at, heading, historical=False)
         self.activity = None
         self.summary_card = None
         self.artifacts = None
@@ -3743,10 +3780,14 @@ class ChatMessage(CodeCardMixin, QWidget):
         activity.adopt_live_tools(records)
 
     def set_timestamp(self, created_at):
+        self.created_at = created_at if _timestamp_moment(created_at) is not None else None
         self.clock = message_clock(created_at, historical=True)
         self._refresh_footer()
         if self._available_width:
             self.set_width(self._available_width)
+        transcript = getattr(self, 'artifact_transcript', None)
+        if transcript is not None and transcript._restore_depth == 0:
+            transcript.turnPreviewChanged.emit()
 
     def render_presentation(self, state):
         if state.phase == 'error':
@@ -4010,6 +4051,8 @@ class ChatMessage(CodeCardMixin, QWidget):
         self._code_ranges_scan.clear()
         self._code_ranges_cache.clear()
         self._inline_scan = None
+        self._inline_code_prefix_scan = None
+        self._framed_prefix_cache = None
         self._code_bottom_inset = False
         self._sealed_md_sources.clear()
         self._md_start = None
@@ -4380,6 +4423,9 @@ class ChatTranscript(QScrollArea):
     # The right-edge message navigator follows user prompts only. This fires
     # when that set changes, not for every streamed assistant token.
     navigationChanged = Signal()
+    # Emitted when a turn's assistant preview or timestamp may have updated;
+    # the navigator ignores it unless the hover card is currently open.
+    turnPreviewChanged = Signal()
 
     # 可见把手固定这个宽度：跟参考界面一样，是一条贴着窗口右缘的细灰线，
     # 不是一条能看出厚度的"轨道"。把手右沿与滚动条右缘（即窗口右缘）之间
@@ -4454,6 +4500,7 @@ class ChatTranscript(QScrollArea):
         self.rows.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.rows.setSizeConstraint(QLayout.SizeConstraint.SetMinAndMaxSize)
         self._earlier_count = 0
+        self._earlier_turn_count = 0
         self._earlier_scheduled = False
         self.setWidget(self.content)
         self.content.setAutoFillBackground(False)
@@ -4737,9 +4784,28 @@ class ChatTranscript(QScrollArea):
     def _schedule_scroll(self, *_):
         if self._restore_depth:
             return
+        if getattr(self, "_stream_batch", False):
+            self._batch_scroll_dirty = True
+            return
         self._update_edge_fade()
         if self.follow_bottom and not self._scroll_timer.isActive():
             self._scroll_timer.start(0)
+
+    def _emit_turn_preview(self):
+        if self._restore_depth != 0:
+            return
+        if getattr(self, "_stream_batch", False):
+            self._batch_preview_dirty = True
+            return
+        self.turnPreviewChanged.emit()
+
+    def end_stream_batch(self):
+        if getattr(self, "_batch_scroll_dirty", False):
+            self._batch_scroll_dirty = False
+            self._schedule_scroll()
+        if getattr(self, "_batch_preview_dirty", False):
+            self._batch_preview_dirty = False
+            self._emit_turn_preview()
 
     def follow_latest(self):
         """Follow the newest message, including after an asynchronous page swap."""
@@ -5094,6 +5160,8 @@ class ChatTranscript(QScrollArea):
         self._schedule_scroll()
         if role == 'user' and self._restore_depth == 0:
             self.navigationChanged.emit()
+        elif self._restore_depth == 0:
+            self.turnPreviewChanged.emit()
         return message
 
     def start_pending_message(self, text, *, created_at=None, images=None, pending=None):
@@ -5110,6 +5178,8 @@ class ChatTranscript(QScrollArea):
         if images:
             row.set_images(images)
         row.refresh_edit_action(self.busy)
+        if self._restore_depth == 0:
+            self.turnPreviewChanged.emit()
         return row
 
     def start_message_before(self, anchor, role, text=""):
@@ -5124,6 +5194,8 @@ class ChatTranscript(QScrollArea):
         self.current = row
         row.show()
         self._schedule_scroll()
+        if self._restore_depth == 0:
+            self.turnPreviewChanged.emit()
         return row
 
     def remove_message(self, message):
@@ -5139,6 +5211,8 @@ class ChatTranscript(QScrollArea):
         self._schedule_scroll()
         if message.role == 'user':
             self.navigationChanged.emit()
+        elif self._restore_depth == 0:
+            self.turnPreviewChanged.emit()
 
     def _cancel_appearance_slice(self):
         self._appearance_slice_timer.stop()
@@ -5308,6 +5382,8 @@ class ChatTranscript(QScrollArea):
             # 成品的另一处落点：右栏的自动展开也等这一轮结束。挂在 `set_busy`
             # 上是把所有收尾路径（原生回合、Codex 传输、失败）一次盖住。
             self.reveal_workspace_output()
+        if self._restore_depth == 0:
+            self.turnPreviewChanged.emit()
 
     def reveal_workspace_output(self):
         """本轮结束：右栏把运行中攒下的自动展开落到实处。"""
@@ -5322,11 +5398,13 @@ class ChatTranscript(QScrollArea):
         self.current.append(text, tag)
         if not getattr(self, '_stream_batch', False) and not self.current._generating:
             self.current.stream.flush()
+        self._emit_turn_preview()
 
     def start_activity(self, started):
         self.current.stream.feed(self.current.stream.adapter.start(started))
         self.current.add_activity(started)
         self._schedule_scroll()
+        self._emit_turn_preview()
 
     def activity(self):
         return self.current.activity if self.current is not None else None
@@ -5336,6 +5414,7 @@ class ChatTranscript(QScrollArea):
             self.start_message("assistant")
         self.current.stream.tool(event, immediate=not getattr(self, '_stream_batch', False) and not self.current._generating)
         self._schedule_scroll()
+        self._emit_turn_preview()
 
     def reasoning(self, text):
         """模型推理增量 → 当前回合过程区的"思考过程"栏。"""
@@ -5345,6 +5424,7 @@ class ChatTranscript(QScrollArea):
         if not getattr(self, '_stream_batch', False) and not self.current._generating:
             self.current.stream.flush()
         self._schedule_scroll()
+        self._emit_turn_preview()
 
     def clear(self):
         self._cancel_appearance_slice()
@@ -5356,15 +5436,23 @@ class ChatTranscript(QScrollArea):
             message.hide()
             message.deleteLater()
         self.messages.clear()
+        self._earlier_turn_count = 0
         self.set_earlier_count(0)
         self.current = None
         self.follow_bottom = True
         self._update_edge_fade()
         self.navigationChanged.emit()
 
-    def set_earlier_count(self, count):
+    def set_earlier_count(self, count, *, earlier_turns=None):
         self._earlier_count = max(0, count)
+        turns_changed = False
+        if earlier_turns is not None:
+            turns = max(0, int(earlier_turns))
+            turns_changed = turns != self._earlier_turn_count
+            self._earlier_turn_count = turns
         QTimer.singleShot(0, self, self._check_earlier_history)
+        if turns_changed and self._restore_depth == 0:
+            self.navigationChanged.emit()
 
     def prepend_history(self, prefix, *, replace_leading=0):
         """Insert only the new older rows; retain the current page and reader."""
@@ -5556,9 +5644,16 @@ NAV_DASH_W = 12
 NAV_DASH_H = 2
 NAV_DASH_HOVER_W = 15
 NAV_DASH_ACTIVE_W = 18
-NAV_CARD_WIDTH = 280
-NAV_ROW_HEIGHT = 28
-NAV_CARD_PAD = 6
+NAV_CARD_WIDTH = 340
+NAV_CARD_PAD_X = 16
+NAV_CARD_PAD_Y = 14
+NAV_CARD_SECTION_GAP = 6
+NAV_CARD_FOOTER_GAP = 8
+NAV_CARD_RADIUS = 14
+NAV_TITLE_MAX_LINES = 2
+NAV_SUMMARY_MAX_LINES = 3
+
+_FENCE_MARKER_RE = re.compile(r"^[ \t]*(?:```|~~~)[^\r\n]*$", re.MULTILINE)
 
 
 def _navigation_text(message) -> str:
@@ -5574,71 +5669,231 @@ def _navigation_text(message) -> str:
     return cached[1]
 
 
-class MessageHistoryRow(QWidget):
-    """A plain, right-aligned prompt in the hover preview."""
+def _prompt_preview_text(message) -> str:
+    """Display text for a user prompt entry, including image-only turns."""
+    text = _navigation_text(message)
+    if text == "（空消息）":
+        images = getattr(message, "image_thumbnails", None)
+        if images:
+            return f"[图片 ×{len(images)}]" if len(images) > 1 else "[图片]"
+    return text
 
-    def __init__(self, index: int, text: str, parent=None):
-        super().__init__(parent)
-        self.setProperty("codepulseAbsoluteTypography", True)
-        self.index = index
-        self.text = text
-        self._active = False
-        self.setFont(chat_font())
-        self.setFixedHeight(NAV_ROW_HEIGHT)
-        # 不挂原生提示：行文本已经完整画在行里，再弹一个黑色 QToolTip 等于把
-        # 同一句话显示两遍（2026-10-20 用户明确不要）。
 
-    def set_active(self, active: bool) -> None:
-        if active != self._active:
-            self._active = active
-            self.update()
+def _clean_preview_source(raw: str) -> str:
+    """Flatten raw Markdown prose (used only for sealed/deferred fallback blocks)."""
+    if not raw or not raw.strip():
+        return ""
+    from codepulse.sessions import _preview_text
 
-    def paintEvent(self, event):
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setFont(self.font())
-            painter.setPen(theme.token_color("ink" if self._active else "ink_soft"))
-            text_rect = self.rect().adjusted(8, 0, -8, 0)
-            label = painter.fontMetrics().elidedText(
-                self.text, Qt.TextElideMode.ElideRight, max(1, text_rect.width()))
-            typography.draw_text_centred(painter, text_rect, label,
-                                         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    labeled = plain_response_labels(raw)
+    cleaned = _preview_text(labeled)
+    if cleaned:
+        return cleaned
+    stripped = _FENCE_MARKER_RE.sub(" ", labeled)
+    return " ".join(stripped.split())
+
+
+def _message_plain_text(message) -> str:
+    """Cached rendered plain text for an assistant row without re-parsing."""
+    if message.body is None:
+        return ""
+    document = message.body.document()
+    key = (document, document.revision())
+    cached = getattr(message, "_plain_preview_cache", None)
+    if cached is None or cached[0] != key:
+        raw = message.body.toPlainText().replace("\ufffc", " ")
+        text = " ".join(raw.split())
+        if not text:
+            md_text = getattr(message, "_md_text", "")
+            if md_text and md_text.strip():
+                text = _clean_preview_source(md_text)
+        cached = message._plain_preview_cache = (key, text)
+    return cached[1]
+
+
+def _turn_preview_data(turn_messages, user_message) -> tuple[str, bool, str, bool]:
+    """Return ``(summary, summary_muted, timestamp, is_active)`` for one turn."""
+    assistants = [m for m in turn_messages
+                  if m.role == "assistant" and not getattr(m, "literal", False)]
+
+    timestamp = ""
+    user_ts = getattr(user_message, "created_at", None)
+    user_clock = getattr(user_message, "clock", "")
+    if _timestamp_moment(user_ts) is not None:
+        timestamp = format_navigator_timestamp(user_ts)
+    elif user_clock and user_clock != "--:--":
+        timestamp = format_navigator_timestamp(None, user_clock)
+    else:
+        assistant_ts = next(
+            (m.created_at for m in assistants
+             if _timestamp_moment(getattr(m, "created_at", None)) is not None),
+            None,
+        )
+        if assistant_ts is not None:
+            timestamp = format_navigator_timestamp(assistant_ts)
+        else:
+            clock = next((getattr(m, "clock", "") for m in assistants
+                          if getattr(m, "clock", "") not in {"", "--:--"}), "")
+            timestamp = format_navigator_timestamp(None, clock)
+
+    is_active = bool(
+        getattr(user_message, "pending_message", None) is not None
+        or any(getattr(a, "_generating", False)
+               or (getattr(a, "activity", None) is not None and a.activity.running)
+               for a in assistants)
+    )
+
+    for a in reversed(assistants):
+        text = _message_plain_text(a)
+        if text:
+            return text, False, timestamp, is_active
+
+    # Fall back to pre-tool sealed prose without triggering ensure_history_details().
+    for a in reversed(assistants):
+        activity = getattr(a, "activity", None)
+        if activity is None:
+            continue
+        if getattr(activity, "_runs", None):
+            prose = "\n\n".join(run.get("text", "") for run in activity._runs if run.get("text", "").strip())
+            cleaned = _clean_preview_source(prose)
+            if cleaned:
+                return cleaned, False, timestamp, is_active
+        deferred = getattr(activity, "_deferred_stream", None)
+        if deferred is not None:
+            notices = deferred.adapter.notices
+            prose = "\n\n".join(
+                block.buf for block in deferred.state.blocks
+                if block.kind == "text" and block.buf.strip()
+                and notices.get(block.id, block.name) not in {"meta", "error", "command"}
+            )
+            cleaned = _clean_preview_source(prose)
+            if cleaned:
+                return cleaned, False, timestamp, is_active
+
+    for a in reversed(assistants):
+        stream_err = getattr(getattr(getattr(a, "stream", None), "state", None), "error", None)
+        failure_card = getattr(a, "failure_card", None)
+        if stream_err or (failure_card is not None and not failure_card.isHidden()):
+            card_text = ""
+            if failure_card is not None and hasattr(failure_card, "details"):
+                card_text = " ".join(failure_card.details.text().split())
+            if card_text:
+                return card_text, True, timestamp, is_active
+            err_msg = ""
+            if isinstance(stream_err, dict):
+                err_msg = " ".join(str(stream_err.get("message") or "").split())
+            return (f"请求失败：{err_msg}" if err_msg else "请求失败"), True, timestamp, is_active
+        activity = getattr(a, "activity", None)
+        if getattr(a, "_generating", False) or (activity is not None and activity.running):
+            phase = activity.phase_label.text().strip() if activity is not None else ""
+            return (phase or "正在回复…"), True, timestamp, is_active
+        if activity is not None:
+            summary_toggle = getattr(activity, "summary_toggle", None)
+            summary_text = summary_toggle.text().strip() if summary_toggle is not None else ""
+            if summary_text:
+                return summary_text, True, timestamp, is_active
+            notice_label = getattr(activity, "_notices_label", None)
+            if notice_label is not None and notice_label.text().strip():
+                return " ".join(notice_label.text().split()), True, timestamp, is_active
+
+    if getattr(user_message, "pending_message", None) is not None:
+        return "等待模型响应…", True, timestamp, is_active
+    return "暂无回复", True, timestamp, is_active
+
+
+def _shape_clamped_lines(text: str, font: QFont, width: int, max_lines: int) -> list[str]:
+    """Wrap *text* into at most *max_lines* lines within *width*, eliding overflow."""
+    from codepulse.desktop.theme.desktop_tooltip import wrap_clamped_lines
+    clean = " ".join((text or "").replace("\ufffc", " ").split())
+    if not clean or max_lines <= 0:
+        return []
+    rows, _ = wrap_clamped_lines(clean, font, max(1, int(width)), max_lines=max_lines)
+    return [row for row in rows if row]
 
 
 class MessageHistoryCard(QWidget):
-    """Compact preview of the prompt under the pointer."""
+    """Rich turn preview card shown beside the right-edge navigator."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setVisible(False)
+        self.setProperty("codepulseAbsoluteTypography", True)
+        self.setProperty("_codepulseHideOnFontScale", True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        margin = POPUP_MARGIN + NAV_CARD_PAD
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(margin, margin, margin, margin)
-        outer.setSpacing(0)
-        self.rows = [MessageHistoryRow(-1, "", self)]
-        outer.addWidget(self.rows[0])
+        self.index = -1
+        self.turn_number = 0
+        self.total = 0
+        self.prompt_text = ""
+        self.summary_text = ""
+        self.position_text = ""
+        self.time_text = ""
+        self.title_lines: list[str] = []
+        self.summary_lines: list[str] = []
+        self._summary_muted = False
         self._active = -1
+        self._title_font = ui.ui_font(14, 700)
+        self._summary_font = ui.ui_font(13, 500)
+        self._footer_font = ui.ui_font(12, 500)
+        self._layout_metrics = (0, 0, 0, 0, 0, 0, 0, 0)
 
-    def set_preview(self, index: int, text: str, active: int, *, font=None) -> None:
-        row = self.rows[0]
-        row.index = index
-        row.text = text
-        row.setFont(font if font is not None else chat_font())
-        metrics = QFontMetrics(row.font())
-        row.setFixedHeight(max(NAV_ROW_HEIGHT, metrics.height()))
-        self.set_active(active)
-        row.update()
+    def set_preview(self, index: int, prompt: str, summary: str = "", *,
+                    turn_number: int | None = None, total: int | None = None,
+                    timestamp: str = "", summary_muted: bool = False,
+                    active: int = -1, font=None) -> None:
+        del font  # Card typography stays on the interface UI scale.
+        self.index = index
+        self.turn_number = turn_number if turn_number is not None else index + 1
+        self.total = total if total is not None else max(1, self.turn_number)
+        self.prompt_text = prompt or "（空消息）"
+        self.summary_text = summary or ""
+        self.position_text = f"{self.turn_number} / {self.total}"
+        self.time_text = timestamp or ""
+        self._summary_muted = bool(summary_muted)
+        self._active = active
+
+        self._title_font = ui.ui_font(14, 700)
+        self._summary_font = ui.ui_font(13, 500)
+        self._footer_font = ui.ui_font(12, 500)
+
+        margin = POPUP_MARGIN
+        pad_x = typography.ui_px(NAV_CARD_PAD_X)
+        pad_y = typography.ui_px(NAV_CARD_PAD_Y)
+        gap_mid = typography.ui_px(NAV_CARD_SECTION_GAP)
+        gap_foot = typography.ui_px(NAV_CARD_FOOTER_GAP)
         parent = self.parentWidget()
-        width = min(NAV_CARD_WIDTH, max(1, parent.width() - NAV_RAIL_WIDTH - 24)) if parent else NAV_CARD_WIDTH
-        # 所有悬停卡统一宽度：从一条短提示移到长提示时卡片不再忽宽忽窄。
-        self.setFixedSize(width, row.height() + 2 * (POPUP_MARGIN + NAV_CARD_PAD))
+        max_w = typography.ui_px(NAV_CARD_WIDTH)
+        width = min(max_w, max(1, parent.width() - NAV_RAIL_WIDTH - 24)) if parent else max_w
+        content_w = max(1, width - 2 * (margin + pad_x))
+
+        self.title_lines = (_shape_clamped_lines(self.prompt_text, self._title_font, content_w, NAV_TITLE_MAX_LINES)
+                            or ["（空消息）"])
+        self.summary_lines = _shape_clamped_lines(
+            self.summary_text, self._summary_font, content_w, NAV_SUMMARY_MAX_LINES)
+
+        title_metrics = QFontMetricsF(self._title_font)
+        title_line_h = max(math.ceil(title_metrics.height()), round(self._title_font.pixelSize() * 1.38))
+        summary_metrics = QFontMetricsF(self._summary_font)
+        summary_line_h = max(math.ceil(summary_metrics.height()), round(self._summary_font.pixelSize() * 1.44))
+        footer_metrics = QFontMetricsF(self._footer_font)
+        footer_h = max(math.ceil(footer_metrics.height()), round(self._footer_font.pixelSize() * 1.35))
+
+        title_h = len(self.title_lines) * title_line_h
+        summary_h = len(self.summary_lines) * summary_line_h
+        body_gap = gap_mid if summary_h else 0
+        surface_h = 2 * pad_y + title_h + body_gap + summary_h + gap_foot + footer_h
+        self._layout_metrics = (
+            pad_x, pad_y, content_w, title_line_h, summary_line_h,
+            body_gap, gap_foot, footer_h,
+        )
+        self.setAccessibleName(
+            " · ".join(part for part in (self.prompt_text, self.summary_text, self.position_text, self.time_text) if part)
+        )
+        self.setFixedSize(width, 2 * margin + surface_h)
+        self.update()
 
     def set_active(self, active: int) -> None:
         self._active = active
-        for row in self.rows:
-            row.set_active(row.index == active)
 
     def show_for(self, rail_rect: QRect) -> None:
         parent = self.parentWidget()
@@ -5647,24 +5902,81 @@ class MessageHistoryCard(QWidget):
         # 卡面右缘离导航栏 8px：x 按"窗口左上角"算，减掉自带的 POPUP_MARGIN
         # 透明投影环，卡面才不会被环推离导航栏一圈。
         x = rail_rect.left() - self.width() - 8 + POPUP_MARGIN
-        y = min(max(8, rail_rect.center().y() - self.height() // 2),
-                max(8, parent.height() - self.height() - 8))
-        self.move(max(8, x), y)
+        y = rail_rect.center().y() - self.height() // 2
+        max_x = max(0, parent.width() - self.width())
+        max_y = max(0, parent.height() - self.height())
+        self.move(max(0, min(x, max_x)), max(0, min(y, max_y)))
         self.show()
         self.raise_()
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
             surface = QRectF(self.rect()).adjusted(
                 POPUP_MARGIN, POPUP_MARGIN, -POPUP_MARGIN, -POPUP_MARGIN)
             # 悬浮卡的影子与其他浮层同一套分层画法（paint_popup_shadow 内部已按
             # 尺寸缓存成位图，动态壁纸模式下每帧只是贴图）——同一个界面读起来
             # 必须是同一种悬浮高度。
-            paint_popup_shadow(painter, surface, 14)
-            if not theme.paint_animation_surface(self, painter, surface, 14, backdrop=True):
-                theme.paint_surface(painter, surface, 14, fill=theme.token_color("sheet"),
+            paint_popup_shadow(painter, surface, NAV_CARD_RADIUS)
+            if not theme.paint_animation_surface(self, painter, surface, NAV_CARD_RADIUS, backdrop=True):
+                theme.paint_surface(painter, surface, NAV_CARD_RADIUS, fill=theme.token_color("sheet"),
                                     border=popup_card_border())
+            pad_x, pad_y, content_w, title_line_h, summary_line_h, body_gap, gap_foot, footer_h = self._layout_metrics
+            if content_w <= 0:
+                return
+            x = surface.left() + pad_x
+            y = surface.top() + pad_y
+
+            painter.setFont(self._title_font)
+            painter.setPen(theme.token_color("ink"))
+            for line in self.title_lines:
+                typography.draw_text_centred(
+                    painter, QRectF(x, y, content_w, title_line_h), line,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                )
+                y += title_line_h
+
+            if self.summary_lines:
+                y += body_gap
+                painter.setFont(self._summary_font)
+                painter.setPen(theme.token_color("muted" if self._summary_muted else "ink_soft"))
+                for line in self.summary_lines:
+                    typography.draw_text_centred(
+                        painter, QRectF(x, y, content_w, summary_line_h), line,
+                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    )
+                    y += summary_line_h
+
+            y += gap_foot
+            footer_rect = QRectF(x, y, content_w, footer_h)
+            painter.setFont(self._footer_font)
+            painter.setPen(theme.token_color("muted"))
+            left_text = self.position_text
+            right_text = self.time_text
+            if left_text and right_text:
+                fm = QFontMetricsF(self._footer_font)
+                gap = typography.ui_px(8)
+                right_w = fm.horizontalAdvance(right_text)
+                avail_left = content_w - right_w - gap
+                if avail_left < fm.horizontalAdvance(left_text):
+                    if avail_left >= fm.horizontalAdvance("1/1"):
+                        left_text = QFontMetrics(self._footer_font).elidedText(
+                            left_text, Qt.TextElideMode.ElideRight, max(1, int(avail_left)))
+                    else:
+                        left_w = fm.horizontalAdvance(left_text)
+                        right_text = QFontMetrics(self._footer_font).elidedText(
+                            right_text, Qt.TextElideMode.ElideLeft, max(1, int(content_w - left_w - gap)))
+            if left_text:
+                typography.draw_text_centred(
+                    painter, footer_rect, left_text,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                )
+            if right_text:
+                typography.draw_text_centred(
+                    painter, footer_rect, right_text,
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                )
 
 
 class MessageNavigator(QWidget):
@@ -5685,6 +5997,9 @@ class MessageNavigator(QWidget):
         self._show_timer = QTimer(self)
         self._show_timer.setSingleShot(True)
         self._show_timer.timeout.connect(self._show_card)
+        self._live_timer = QTimer(self)
+        self._live_timer.setInterval(150)
+        self._live_timer.timeout.connect(self._refresh_visible_card)
         self.setVisible(False)
         if transcript is not None:
             self.bind(transcript)
@@ -5699,14 +6014,19 @@ class MessageNavigator(QWidget):
             return
         old = self._transcript
         if old is not None:
-            try:
-                old.navigationChanged.disconnect(self.refresh)
-                old.verticalScrollBar().valueChanged.disconnect(self._sync_active)
-                old.verticalScrollBar().rangeChanged.disconnect(self._sync_active)
-            except (RuntimeError, TypeError):
-                pass
+            for signal, slot in (
+                (old.navigationChanged, self.refresh),
+                (old.turnPreviewChanged, self._on_turn_preview_changed),
+                (old.verticalScrollBar().valueChanged, self._sync_active),
+                (old.verticalScrollBar().rangeChanged, self._sync_active),
+            ):
+                try:
+                    signal.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
         self._transcript = transcript
         transcript.navigationChanged.connect(self.refresh)
+        transcript.turnPreviewChanged.connect(self._on_turn_preview_changed)
         transcript.verticalScrollBar().valueChanged.connect(self._sync_active)
         transcript.verticalScrollBar().rangeChanged.connect(self._sync_active)
         self.refresh()
@@ -5715,20 +6035,29 @@ class MessageNavigator(QWidget):
         transcript = self._transcript
         if transcript is None:
             return
+        earlier_turns = getattr(transcript, "_earlier_turn_count", 0)
+        hovered_msg = (self._entries[self._hovered][0]
+                       if 0 <= self._hovered < len(self._entries) else None)
+        was_visible = self._card.isVisible() and self._rail_hovered
         messages = [message for message in transcript.messages
                     if message.role == "user" and message.body is not None]
-        texts = [_navigation_text(message) for message in messages]
-        signature = tuple((id(message), text) for message, text in zip(messages, texts))
+        texts = [_prompt_preview_text(message) for message in messages]
+        signature = (earlier_turns, tuple((id(message), text) for message, text in zip(messages, texts)))
         self._entries = list(zip(messages, texts))
+        keep_open = False
         if signature != self._signature:
             self._signature = signature
             self._active = min(max(0, self._active), max(0, len(texts) - 1))
-            self._hovered = -1
-            self._hide_card()
+            if was_visible and hovered_msg is not None and hovered_msg in messages:
+                self._hovered = messages.index(hovered_msg)
+                keep_open = True
+            else:
+                self._hovered = -1
+                self._hide_card()
         self._fit_rail()
         self._sync_active()
         if not self.has_entries:
-            self._card.hide()
+            self._hide_card()
             self.hide()
             return
         parent = self.parentWidget()
@@ -5739,7 +6068,10 @@ class MessageNavigator(QWidget):
                           - ChatTranscript.HANDLE_WIDTH - NAV_RAIL_EDGE_GAP)
             self.place(transcript.height(), rail_right)
             self.raise_()
+            if keep_open:
+                self._show_card()
         else:
+            self._hide_card()
             self.hide()
 
     def _fit_rail(self) -> None:
@@ -5811,19 +6143,73 @@ class MessageNavigator(QWidget):
             self._card.set_active(active)
             self.update()
 
+    def _turn_slice(self, index: int):
+        transcript = self._transcript
+        if transcript is None or not (0 <= index < len(self._entries)):
+            return ()
+        user_msg = self._entries[index][0]
+        next_user = self._entries[index + 1][0] if index + 1 < len(self._entries) else None
+        rows = transcript.messages
+        try:
+            start = rows.index(user_msg) + 1
+        except ValueError:
+            return ()
+        if next_user is None:
+            return rows[start:]
+        try:
+            end = rows.index(next_user, start)
+        except ValueError:
+            return rows[start:]
+        return rows[start:end]
+
+    def _on_turn_preview_changed(self) -> None:
+        if not (self._card.isVisible() and self._rail_hovered and 0 <= self._hovered < len(self._entries)):
+            return
+        transcript = self._transcript
+        if transcript is not None and transcript.busy:
+            if not self._live_timer.isActive():
+                self._live_timer.start()
+            return
+        self._show_card()
+
+    def _refresh_visible_card(self) -> None:
+        if not (self._card.isVisible() and self._rail_hovered and 0 <= self._hovered < len(self._entries)):
+            self._live_timer.stop()
+            return
+        self._show_card()
+
     def _show_card(self) -> None:
         if (not self._rail_hovered or not self.isVisible()
                 or not 0 <= self._hovered < len(self._entries)):
             return
+        transcript = self._transcript
+        if transcript is None:
+            return
         index = self._hovered
         message, text = self._entries[index]
-        self._card.set_preview(index, text, self._active, font=message._body_font())
+        turn_rows = self._turn_slice(index)
+        summary, summary_muted, timestamp, is_active = _turn_preview_data(turn_rows, message)
+        earlier = max(0, int(getattr(transcript, "_earlier_turn_count", 0)))
+        self._card.set_preview(
+            index, text, summary,
+            turn_number=earlier + index + 1,
+            total=earlier + len(self._entries),
+            timestamp=timestamp,
+            summary_muted=summary_muted,
+            active=self._active,
+        )
         target = QRect(self.x(), self.y() + index * self._spacing,
                        self.width(), self._spacing)
         self._card.show_for(target)
+        if is_active:
+            if not self._live_timer.isActive():
+                self._live_timer.start()
+        else:
+            self._live_timer.stop()
 
     def _hide_card(self) -> None:
         self._show_timer.stop()
+        self._live_timer.stop()
         self._card.hide()
 
     def _activate(self, index: int) -> None:
@@ -5863,9 +6249,9 @@ class MessageNavigator(QWidget):
         self._rail_hovered = True
         self._hovered = self._index_at(int(event.position().y()))
         self.update()
-        if self._card.isVisible():
+        if self._card.isVisible() and self._hovered >= 0:
             self._show_card()
-        elif self.has_entries:
+        elif self.has_entries and self._hovered >= 0:
             self._show_timer.start(80)
         super().enterEvent(event)
 

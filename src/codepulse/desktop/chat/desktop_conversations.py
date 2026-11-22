@@ -76,6 +76,20 @@ SYNC_RENDER_BUDGET = HISTORY_PAGE_CHARS
 INITIAL_VIEWPORT_RECORDS = 12
 
 
+def is_user_turn_record(message) -> bool:
+    """True when *message* starts a visible user turn row in the transcript."""
+    return (message.turn_status != 'steering_pending'
+            and message.role == 'user'
+            and (bool(message.content) or bool(message.images))
+            and not message.tool_results)
+
+
+def count_user_turns(history, end: int) -> int:
+    """Count visible user turns in ``history[:end]`` for paginated turn totals."""
+    limit = max(0, min(end, len(history)))
+    return sum(1 for message in history[:limit] if is_user_turn_record(message))
+
+
 class _SessionLoadBridge(QObject):
     """Carry one background archive read back onto the GUI thread.
 
@@ -438,6 +452,11 @@ class DesktopConversationView:
         self._view_history_version = cached.history_version if cached is not None else history_version(conversation)
         self._history_conversation = conversation if cached is not None else None
         self._history_start = cached.history_start if cached is not None else 0
+        if cached is not None and self._history_start > 0:
+            w.transcript.set_earlier_count(
+                self._history_start,
+                earlier_turns=count_user_turns(conversation.history, self._history_start),
+            )
         if self._connected_transcript is not w.transcript:
             # A cached page already has this connection. Keep one per page.
             if not w.transcript.property("sessionHistoryConnected"):
@@ -645,13 +664,20 @@ class DesktopConversationView:
                             _row = next((row for row in w.transcript.messages
                                          if row.role == 'user'
                                          and getattr(row, 'history_index', None) == _index), None)
+                        record = history[_index] if 0 <= _index < len(history) else None
                         if _row is None:
-                            _row = w._start_message('user', event.user_message,
-                                                    history_index=event.user_history_index)
-                            if 0 <= _index < len(history):
-                                _row.set_images(history[_index].images)
+                            _row = w._start_message(
+                                'user',
+                                event.user_message,
+                                created_at=record.created_at if record is not None else None,
+                                history_index=event.user_history_index,
+                            )
+                            if record is not None:
+                                _row.set_images(record.images)
                         else:
                             _row.history_index = _index
+                            if record is not None and record.created_at is not None:
+                                _row.set_timestamp(record.created_at)
                             w.transcript.current = _row
                         if _segment is not None and _segment is _live:
                             # 这一段的工具行刚好收完，阶段行切回「等待模型响应」，
@@ -1765,7 +1791,10 @@ class DesktopConversationView:
             pass
         if job["updates"]:
             page.setUpdatesEnabled(True)
-        page.set_earlier_count(job["start"])
+        page.set_earlier_count(
+            job["start"],
+            earlier_turns=count_user_turns(job["conversation"].history, job["start"]),
+        )
         # 扩页会让起点比初始值更小（一直往前补到铺满视口）；`history_start`
         # 必须跟着走，否则激活后"更早的消息"会漏掉中间那一段。
         ready = job.get("on_ready")
@@ -1911,7 +1940,10 @@ class DesktopConversationView:
                 pass
             self._earlier_restore = None
             self._history_start = job['start']
-            w.transcript.set_earlier_count(job['start'])
+            w.transcript.set_earlier_count(
+                job['start'],
+                earlier_turns=count_user_turns(w.conversation.history, job['start']),
+            )
             w.transcript.prepend_history(page, replace_leading=job['leading'])
             page.deleteLater()
             return
@@ -1957,7 +1989,10 @@ class DesktopConversationView:
                 start_index, fill_viewport=not preserve_scroll and restored_state is None
                 and session_key(w.project, w.session_id) not in self.session_states)
             self.window._layout_stage()
-            w.transcript.set_earlier_count(self._history_start)
+            w.transcript.set_earlier_count(
+                self._history_start,
+                earlier_turns=count_user_turns(w.conversation.history, self._history_start),
+            )
         if restored_state is not None:
             self._restore_session_state(restored_state, rebuilt=True)
         else:
@@ -2066,7 +2101,7 @@ class DesktopConversationView:
             message = history[index]
             if message.turn_status == 'steering_pending':
                 continue
-            if message.role == "user" and (message.content or message.images) and not message.tool_results:
+            if is_user_turn_record(message):
                 finish_turn()
                 needs_input = False
                 turn_error = ''
@@ -2170,4 +2205,7 @@ class DesktopConversationView:
                 yield index
             yield index
         finish_turn()
-        transcript.set_earlier_count(start_index)
+        transcript.set_earlier_count(
+            start_index,
+            earlier_turns=count_user_turns(history, start_index),
+        )

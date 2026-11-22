@@ -341,6 +341,7 @@ class CodeCardMixin:
         # Replacing the live tail involves removal, insertion and block
         # formatting. Publish them together so Qt never lays out the temporary
         # empty paragraph and leaves the final text with no paintable lines.
+        self._in_md_append = True
         cursor.beginEditBlock()
         try:
             if self.role == 'assistant':
@@ -353,6 +354,8 @@ class CodeCardMixin:
                     self._markdown_stream.label_revision = labels.revision
                     self._code_ranges_scan.clear()
                     self._code_ranges_cache.clear()
+                    self._inline_code_prefix_scan = None
+                    self._framed_prefix_cache = None
             else:
                 source = self._md_text
             self._markdown_stream.render(source, done=done, live=live)
@@ -360,8 +363,10 @@ class CodeCardMixin:
             self._style_markdown(self._md_start, self._md_end)
         finally:
             cursor.endEditBlock()
+            self._in_md_append = False
         cursor.setPosition(self._md_end)
         self.body.setTextCursor(cursor)
+        self._refresh_code_overlays()
 
     _LIST_START_RE = re.compile(r'^([ \t]*)(?:[-*+]|(\d+)[.)])[ \t]+')
     _ATX_HEADING_RE = re.compile(r'^[ \t]{0,3}#{1,6}[ \t]+')
@@ -471,6 +476,8 @@ class CodeCardMixin:
         # 是否已关由首块代表：markdown 导入时整段一起带 <pre>，这里的合并也是
         # 整段一次（或上次 _wrap_code_blocks 整段处理过），不会出现段内不一致。
         for begin, finish in ranges:
+            if finish <= start:
+                continue
             cursor = QTextCursor(self.body.document())
             cursor.setPosition(begin)
             if cursor.block().isValid() and cursor.block().blockFormat().nonBreakableLines():
@@ -479,8 +486,9 @@ class CodeCardMixin:
                 wrapping.setNonBreakableLines(False)
                 cursor.mergeBlockFormat(wrapping)
         # 缩进/防裁折行只给真围栏块；行内代码独占行不上框也不动布局。
-        self._wrap_code_blocks(framed)
-        self._refresh_code_overlays()
+        self._wrap_code_blocks([pair for pair in framed if pair[1] > start] if start > 0 else framed)
+        if not getattr(self, "_in_md_append", False):
+            self._refresh_code_overlays()
 
     def _format_markdown_blocks(self, document, start, end, *, at_start=True):
         """A shared reading rhythm for paragraphs, headings and native lists.
@@ -683,8 +691,25 @@ class CodeCardMixin:
         # Frozen Markdown is inserted in pieces. Count the already rendered
         # prefix so each new paragraph cannot restart its own blue allowance.
         if document is not self.body.document():
-            previous = self.body.document().firstBlock()
+            body_doc = self.body.document()
+            scan = getattr(self, "_inline_code_prefix_scan", None)
+            if scan is not None and scan[0] is body_doc:
+                anchor = body_doc.findBlock(scan[1])
+                if anchor.isValid() and anchor.position() == scan[1] and anchor.text() == scan[2]:
+                    previous = anchor
+                    previous_count, previous_highlights, seen = scan[3], scan[4], set(scan[5])
+                else:
+                    previous = body_doc.firstBlock()
+            else:
+                previous = body_doc.firstBlock()
+            checkpoint_saved = False
             while previous.isValid():
+                if not checkpoint_saved and not previous.next().isValid():
+                    self._inline_code_prefix_scan = (
+                        body_doc, previous.position(), previous.text(),
+                        previous_count, previous_highlights, frozenset(seen),
+                    )
+                    checkpoint_saved = True
                 fmt = previous.blockFormat()
                 if not (fmt.hasProperty(QTextFormat.Property.BlockCodeFence)
                         or fmt.hasProperty(QTextFormat.Property.BlockCodeLanguage)):
@@ -1002,13 +1027,31 @@ class CodeCardMixin:
         if cached is not None and cached[0] == cache_key:
             return cached[1]
         blocks = self._fence_blocks(include_open=True)
-        used = [False] * len(blocks)
+        closed_count = len(self._fence_blocks(include_open=False))
+        sealed_lens = tuple(len(source) for source in self._sealed_md_sources)
+        ranges_tuple = tuple(ranges)
+        prefix = getattr(self, "_framed_prefix_cache", None)
         framed = []
-        # 范围与围栏在文档里同序：前一个范围匹配过的围栏不可能再被后面的范围
-        # 用到。记住游标后每次只需从上次命中处继续，否则 R 个代码块就是 R² 次
-        # 比对（140 块的回答实测每帧两次调用共 2.1 秒）。
+        used = [False] * len(blocks)
         cursor = 0
-        for begin, finish in ranges:
+        start_index = 0
+        if (prefix is not None and prefix[0] is document and prefix[1] == sealed_lens
+                and len(ranges_tuple) >= len(prefix[2])
+                and ranges_tuple[:len(prefix[2])] == prefix[2]
+                and prefix[5] <= closed_count):
+            framed = list(prefix[3])
+            for idx in prefix[4]:
+                if idx < len(used):
+                    used[idx] = True
+            cursor = prefix[5]
+            start_index = len(prefix[2])
+        stream = getattr(self, "_markdown_stream", None)
+        frozen_end = stream.end if stream is not None else 0
+        frozen_len = start_index
+        frozen_cursor = cursor
+        frozen_used = set(prefix[4]) if start_index else set()
+        for index in range(start_index, len(ranges_tuple)):
+            begin, finish = ranges_tuple[index]
             lines = []
             block = document.findBlock(begin)
             while block.isValid() and block.position() < finish:
@@ -1021,8 +1064,20 @@ class CodeCardMixin:
             if match is None:
                 continue
             used[match] = True
-            cursor = match + 1
+            cursor = max(cursor, match + 1)
             framed.append((begin, finish, blocks[match][0] or 'text'))
+            if stream is not None and finish <= frozen_end and match < closed_count:
+                frozen_len = index + 1
+                frozen_cursor = cursor
+                frozen_used.add(match)
+        if stream is not None and frozen_len:
+            self._framed_prefix_cache = (
+                document, sealed_lens, ranges_tuple[:frozen_len],
+                tuple(framed[:len(frozen_used)]) if len(framed) == len(frozen_used) else tuple(
+                    item for item in framed if item[1] <= frozen_end
+                ),
+                frozenset(frozen_used), frozen_cursor,
+            )
         self._framed_blocks_cache = (cache_key, framed)
         return framed
 
@@ -1257,7 +1312,7 @@ class CodeCardMixin:
 
     def _refresh_code_overlays(self, *_):
         """维护每个代码块右上角的复制图标与卡片几何。"""
-        if self._defer_depth:
+        if self._defer_depth or getattr(self, "_in_md_append", False):
             self._overlays_dirty = True
             return
         self._pad_code_first_message()
