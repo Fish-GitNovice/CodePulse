@@ -360,3 +360,85 @@ def test_drag_releases_offscreen_user_bubble_widths(window):
     QTest.mouseRelease(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
     final_width = max(150, transcript.viewport().width())
     assert [row._available_width for row in transcript.messages] == [final_width] * len(transcript.messages)
+
+
+def test_document_preview_skips_redundant_frame_reflows_and_full_doc_bounds_during_drag(window, monkeypatch, tmp_path):
+    """Markdown 预览拖动中不重复重设表格格式，也不调用会触发全篇重排的 frameBoundingRect。"""
+    from PySide6.QtGui import QTextTable
+    from codepulse.desktop.chat import desktop_markdown
+    from test_desktop_workspace import wait_until
+
+    md_path = tmp_path / 'report.md'
+    fence = '```'
+    md_path.write_text(
+        '# Report\n\n'
+        '| # | A | B | C |\n|---|---|---|---|\n| 1 | foo | bar | baz |\n\n'
+        f'{fence}python\nx = 1\ny = 2\n{fence}\n',
+        encoding='utf-8',
+    )
+    splitter, workspace = open_workspace(window)
+    workspace.open_file(md_path)
+    doc_preview = workspace.document_preview
+    wait_until(lambda: workspace.pages.currentWidget() is doc_preview)
+    QApplication.processEvents()
+
+    frame_calls = []
+    orig_refresh = desktop_markdown.refresh_markdown_frames
+    monkeypatch.setattr(desktop_markdown, 'refresh_markdown_frames',
+                        lambda *a, **kw: (frame_calls.append(1), orig_refresh(*a, **kw))[1])
+
+    table_sets = []
+    orig_set_format = QTextTable.setFormat
+    monkeypatch.setattr(QTextTable, 'setFormat',
+                        lambda self, fmt: (table_sets.append(1), orig_set_format(self, fmt))[1])
+
+    # Unchanged width/style must not rewrite table formats.
+    desktop_markdown.refresh_markdown_frames(doc_preview.document().rootFrame(), avail_width=500.0)
+    assert not table_sets
+    frame_calls.clear()
+
+    # Dragging the divider puts DocumentPreview into live resize and avoids frameBoundingRect.
+    layout = doc_preview.document().documentLayout()
+    bounds_calls = []
+    orig_fbr = layout.frameBoundingRect
+    monkeypatch.setattr(layout, 'frameBoundingRect',
+                        lambda f: (bounds_calls.append(f), orig_fbr(f))[1])
+
+    edge = workspace.divider
+    origin = edge.mapToGlobal(edge.rect().center())
+    QTest.mousePress(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
+    drag_frame(edge, origin + QPoint(-80, 0))
+    assert doc_preview._live_resize is True
+    assert not frame_calls
+    assert not bounds_calls
+
+    QTest.mouseRelease(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
+    assert doc_preview._live_resize is False
+    assert frame_calls
+
+
+def test_navigation_resize_engages_live_resize_for_transcript_and_workspace(window):
+    """左侧栏拖动同样把对话区与右侧文档页切入 live_resize，松手后恢复。"""
+    from test_desktop_workspace import wait_until
+
+    _, workspace = open_workspace(window)
+    doc_path = window.project / 'note.md'
+    doc_path.write_text('# Title\n\nBody text.', encoding='utf-8')
+    workspace.open_file(doc_path)
+    wait_until(lambda: workspace.pages.currentWidget() is workspace.document_preview)
+    QApplication.processEvents()
+
+    handle = window.navigation_resize
+    origin = handle.mapToGlobal(handle.rect().center())
+    QTest.mousePress(handle, Qt.MouseButton.LeftButton, pos=handle.rect().center())
+    assert window.transcript._live_resize is True
+    assert workspace.document_preview._live_resize is True
+
+    pointer_move(handle, origin + QPoint(40, 0))
+    QApplication.processEvents()
+    assert window.navigation_sidebar.width() == handle.DEFAULT_WIDTH + 40
+
+    QTest.mouseRelease(handle, Qt.MouseButton.LeftButton, pos=handle.rect().center())
+    assert window.transcript._live_resize is False
+    assert workspace.document_preview._live_resize is False
+

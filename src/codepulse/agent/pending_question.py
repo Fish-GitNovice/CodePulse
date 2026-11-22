@@ -47,7 +47,7 @@ def _clean(line: str) -> str:
     return line.strip().strip('*_').strip()
 
 
-def pending_choice(text) -> Clarification | None:
+def pending_choice(text: object) -> Clarification | None:
     """回复以"问题句 + 编号候选"收尾时，还原成一次等待中的追问。"""
     if not isinstance(text, str) or not text.strip():
         return None

@@ -23,8 +23,8 @@ from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any, AsyncGenerator, AsyncIterator, Awaitable, Callable
-from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Awaitable, Callable, Protocol, cast
+from collections.abc import Collection, Sequence
 
 from ..conversation import Conversation
 from ..capability import grow_output_budget, raise_output_budget
@@ -38,11 +38,11 @@ from ..llm import ImageBlock, Message, Provider, Request, StreamEnd, System, Tex
 from ..llm.errors import LLMError, NetworkError, PromptTooLongError, RateLimitError, ResponseIncompleteError, UpstreamError
 from ..llm.output import OutputContract, OutputFormatError, infer_output_contract
 from ..llm.tools import TOOL_ARGUMENT_PREVIEW_BYTES, preview_tool_arguments, strict_schema, strip_optional_nulls
-from ..permission.models import PermissionMode, PermissionRequest
+from ..permission.models import PermissionDecision, PermissionMode, PermissionRequest
 from ..prompt import build_system_prompt, gather_environment, plan_reminder, reply_reminder, render_active_skills_block, render_capabilities, system_reminder
 from ..prompt.scoped import ScopedInstructions
 from ..prompt.projection import is_builtin_system_prompt, project_system_prompt, render_tool_guidance
-from ..tool import Registry, Result
+from ..tool import BaseTool, Registry, Result
 from ..tool.ask_user import MAX_QUESTION_CHAIN, asked_in_chain
 from .pending_question import pending_choice
 from ..toolnames import BUILTIN_TOOL_NAMES, canonical_tool_name
@@ -50,6 +50,12 @@ from ..permission import FILE_TOOLS, PermissionEngine, PermissionPrompt
 from ..permission.scope import TaskScope, scope_for_turn
 from ..permission.sandbox import call_grants
 from .context import active_agent
+if TYPE_CHECKING:  # pragma: no cover
+    from .decision import Clarification
+    from .spec_check import Constraint
+    from ..execution import ExecutionJournal
+    from ..filehistory import FileHistory
+    from ..permission import PermissionDecision
 from .events import Phase as Phase, ToolEvent, ToolPhase
 from .progress import StallPolicy, ToolProgress
 from .budget import TurnBudget, TurnLimits
@@ -262,10 +268,19 @@ class _Response:
     visible_chars: int = 0
 
 
+class ActiveSkills(Protocol):
+    """激活中的 Skill 集合（duck 类型，见 skills.active）：条目可为映射或具名元组。"""
+
+    def prompt_entries(self) -> Sequence[Any]: ...
+    def snapshot(self) -> Sequence[Any]: ...
+
+
 class Agent:
     """执行有界 ReAct 循环，并把每个可观察状态转成事件。"""
 
-    def __init__(self, provider: Provider, registry: Registry, system: str | None = None, *, version: str = "", cwd: str | None = None, max_iterations: int = MAX_ITERATIONS, max_unknown_tool_rounds: int = MAX_UNKNOWN_TOOL_ROUNDS, permission_engine: PermissionEngine | None = None, permission_prompt: PermissionPrompt | None = None, context_runtime: SessionRuntime | None = None, on_loop_complete=None, file_history=None, active_skills=None, allowed_tools: list[str] | None = None, hook_engine: HookEngine | None = None, system_prompt: str | None = None, max_turns: int = 0, permission_mode: PermissionMode | None = None, dont_ask: bool = False, approval_upgrader: ApprovalUpgrader | None = None, denied_tools: list[str] | None = None, origin: Origin = "main", notification_fn=None, tool_filter=None, max_parallel_tools: int = MAX_PARALLEL_TOOLS, summary_provider: Provider | None = None, output_contract: OutputContract | None = None, reply_review_provider: Provider | None = None, turn_limits: TurnLimits | None = None, stall_policy: StallPolicy | None = None, tool_loading: str | None = None) -> None:
+    def __init__(self, provider: Provider, registry: Registry, system: str | None = None, *, version: str = "", cwd: str | None = None, max_iterations: int = MAX_ITERATIONS, max_unknown_tool_rounds: int = MAX_UNKNOWN_TOOL_ROUNDS, permission_engine: PermissionEngine | None = None, permission_prompt: PermissionPrompt | None = None, context_runtime: SessionRuntime | None = None, on_loop_complete: Callable[[Conversation], None] | None = None, file_history: FileHistory | None = None,
+                            active_skills: ActiveSkills | None = None, allowed_tools: list[str] | None = None, hook_engine: HookEngine | None = None, system_prompt: str | None = None, max_turns: int = 0, permission_mode: PermissionMode | None = None, dont_ask: bool = False, approval_upgrader: ApprovalUpgrader | None = None, denied_tools: list[str] | None = None, origin: Origin = "main", notification_fn: Callable[[], list[str]] | None = None,
+                            tool_filter: Callable[[str], bool] | None = None, max_parallel_tools: int = MAX_PARALLEL_TOOLS, summary_provider: Provider | None = None, output_contract: OutputContract | None = None, reply_review_provider: Provider | None = None, turn_limits: TurnLimits | None = None, stall_policy: StallPolicy | None = None, tool_loading: str | None = None) -> None:
         self.provider = provider
         self.tool_loading = tool_loading if tool_loading is not None else os.getenv('CODEPULSE_TOOL_LOADING', 'adaptive')
         if self.tool_loading not in {'full', 'adaptive'}:
@@ -321,11 +336,11 @@ class Agent:
                 self.permission_engine.register_agent_tool(name, registry.is_read_only(name))
         self.permission_prompt = permission_prompt
         self.on_loop_complete = on_loop_complete
-        self.pending_clarification = None
-        self.trace_context = {}
+        self.pending_clarification: Clarification | None = None
+        self.trace_context: dict[str, object] = {}
         self.turn_id = ''
         self._trace_iteration: int = 0
-        self.execution_journal = None
+        self.execution_journal: ExecutionJournal | None = None
         from .context import current_caller
         caller = current_caller()
         if caller is not None and getattr(caller[0], 'execution_journal', None) is not None:
@@ -334,7 +349,7 @@ class Agent:
                                       else ExecutionJournal(self.cwd))
         self.execution_id = ''
         self.resume_execution_id = ''
-        self.completion_report = {}
+        self.completion_report: dict[str, object] = {}
         self._task_goal = ''
         self._task_updates: list[str] = []
         # 交付前规格回查：上一轮核对出的未满足项，和本轮是否已用过那次修补机会。
@@ -351,9 +366,9 @@ class Agent:
         self._steering_interrupted: list[str] = []
         # 生成中途被补充叫停（流已断开、没有 StreamEnd）：请求收尾处按「没收尾」处理。
         self._steering_cut_stream: bool = False
-        self._recovered_results = {}
-        self._uncertain_calls = set()
-        self._uncertain_browser_opens = set()
+        self._recovered_results: dict[str, dict[str, Any]] = {}
+        self._uncertain_calls: set[str] = set()
+        self._uncertain_browser_opens: set[str] = set()
         self._nonzero_exit_runs: set[str] = set()
         self._browser_was_closed = False
         self.file_history = file_history
@@ -504,7 +519,7 @@ class Agent:
 
     # ── Hook 接入───────────────────────────────────────
 
-    def _hook_payload(self, event: HookEvent, **extra) -> dict:
+    def _hook_payload(self, event: HookEvent, **extra: Any) -> dict[str, Any]:
         payload = {
             "event": event.value,
             "session_id": self.context_manager.runtime.session_id,
@@ -514,7 +529,7 @@ class Agent:
         payload.update(extra)
         return payload
 
-    async def _dispatch_hook(self, event: HookEvent, **extra) -> DispatchResult:
+    async def _dispatch_hook(self, event: HookEvent, **extra: Any) -> DispatchResult:
         """派发一个生命周期事件；prompt 动作的文本进入下一轮 reminder 队列。
 
         Hook 是辅助机制：任何意外都在这里被吞掉并记日志，绝不中断 Agent 主流程
@@ -561,7 +576,7 @@ class Agent:
                      if m.role == "user" and not m.tool_results and m.content
                      and m.turn_status != 'steering_pending'), "")
 
-    def _spec_constraints(self):
+    def _spec_constraints(self) -> list[Constraint]:
         """本轮生效的限制型约束：原始目标加后续补充，按出现顺序去重。
 
         只在交付点调用（不逐轮调用）：抽取本身很便宜，但约束一旦进了每轮请求
@@ -602,7 +617,7 @@ class Agent:
         # instead of waiting for the whole response and the execution phase.
         raw_arguments: dict[str, str] = {}
         names: dict[str, str] = {}
-        previews: dict[str, dict] = {}
+        previews: dict[str, dict[str, str]] = {}
         try:
             async for event in stream_request(self.provider, request):
                 kind = ('text' if isinstance(event, TextDelta) and event.text else
@@ -754,7 +769,7 @@ class Agent:
         停流 = 取消 pump 任务 → 关掉 provider 的响应流（连接随之释放），因此不再
         有 `StreamEnd`、`response.end` 保持 None，调用方必须按「没有收尾信息」处理。
         """
-        events: asyncio.Queue = asyncio.Queue()
+        events: asyncio.Queue[Any] = asyncio.Queue()
         done = object()
         stopped = object()
 
@@ -811,7 +826,7 @@ class Agent:
                 await asyncio.gather(task, return_exceptions=True)
 
     @staticmethod
-    def _save(conv: Conversation, response: _Response, *, turn_status='', turn_error='',
+    def _save(conv: Conversation, response: _Response, *, turn_status: str = '', turn_error: str = '',
               completion_report: dict[str, object] | None = None) -> None:
         conv.add_assistant(response.text, tool_uses=[ToolUseBlock(call.tool_id, call.tool_name, call.arguments, call.raw_arguments) for call in response.calls], thinking_blocks=response.thinking, response_items=response.end.response_items if response.end else [], turn_status=turn_status, turn_error=turn_error, completion_report=completion_report)
 
@@ -825,7 +840,7 @@ class Agent:
                               input_includes_cache=end.input_includes_cache, messages=request.messages + [conv.history[-1]],
                               request_overhead_tokens=request_overhead(request))
 
-    def _outside_grants(self, tool_name: str, arguments: dict) -> frozenset[str]:
+    def _outside_grants(self, tool_name: str, arguments: dict[str, Any]) -> frozenset[str]:
         """引擎批准的项目外路径，作为一次性授权下发给工具层沙箱。"""
         engine = self.permission_engine
         if engine is None or tool_name not in FILE_TOOLS | {'browser'}:
@@ -843,8 +858,9 @@ class Agent:
                 continue
         return frozenset(grants)
 
-    def _active_skill_block(self, *, frontend=False, exposed=(), graphics=False) -> str:
-        entries = []
+    def _active_skill_block(self, *, frontend: bool = False, exposed: Collection[str] = (),
+                            graphics: bool = False) -> str:
+        entries: Sequence[Any] = []
         if self.active_skills is not None:
             entries = (self.active_skills.prompt_entries() if hasattr(self.active_skills, 'prompt_entries')
                        else self.active_skills.snapshot())
@@ -876,7 +892,7 @@ class Agent:
                     pass
         return render_active_skills_block(entries)
 
-    async def _execute_one(self, call: ToolCallComplete, mode: PlanMode, conv: Conversation, approval_lock: asyncio.Lock | None = None, *, on_complete=None, on_state: Callable[[ToolCallComplete, str], None] | None = None) -> Result:
+    async def _execute_one(self, call: ToolCallComplete, mode: PlanMode, conv: Conversation, approval_lock: asyncio.Lock | None = None, *, on_complete: Callable[[ToolCallComplete, Result], None] | None = None, on_state: Callable[[ToolCallComplete, str], None] | None = None) -> Result:
         """PreToolUse → 权限判定与执行 → PostToolUse，工具级的两个 Hook 点都在这里。
 
         PreToolUse 在权限引擎之前派发：Hook 可以先于静态权限规则做基于参数的
@@ -1068,8 +1084,12 @@ class Agent:
                 result = Result(f'工具内部异常（{type(exc).__name__}），未能取得完整结果；'
                                 '请先核对执行状态，再决定是否重试。', True, 'internal_error')
         if cached is None and not result.is_error and call.tool_name in {'write', 'edit'}:
-            def check_write():
-                path = self.registry.get(call.tool_name).path(call.arguments['path'])
+            write_tool = self.registry.get(call.tool_name)
+
+            def check_write() -> dict[str, str]:
+                if write_tool is None:
+                    raise RuntimeError(f"工具 {call.tool_name} 不在注册表中，无法读回核验")
+                path = cast(BaseTool, write_tool).path(call.arguments['path'])
                 content = path.read_bytes()
                 if call.tool_name == 'write':
                     passed = content == call.arguments['content'].encode('utf-8')
@@ -1083,8 +1103,9 @@ class Agent:
                 return {'status': 'passed' if passed else 'failed', 'path': str(path),
                         'sha256': hashlib.sha256(content).hexdigest(), 'scope': 'written_content'}
             try:
-                result.verification = await asyncio.to_thread(check_write)
-                if result.verification['status'] == 'failed':
+                verification = await asyncio.to_thread(check_write)
+                result.verification = verification
+                if verification['status'] == 'failed':
                     result.is_error, result.code = True, 'verification_failed'
                 else:
                     detail = ('落盘全文与提交内容一致' if call.tool_name == 'write'
@@ -1114,7 +1135,7 @@ class Agent:
             self._browser_was_closed = True
         return result
 
-    async def _resolve_ask(self, call: ToolCallComplete, decision, approval_lock: asyncio.Lock | None = None, *, on_state: Callable[[ToolCallComplete, str], None] | None = None) -> str:
+    async def _resolve_ask(self, call: ToolCallComplete, decision: PermissionDecision, approval_lock: asyncio.Lock | None = None, *, on_state: Callable[[ToolCallComplete, str], None] | None = None) -> str:
         """把 Ask 决策变成具体答复。
 
         ``approval_lock`` 由只读并发批次传入：一次 gather 里可能有多个调用同时
@@ -1152,10 +1173,10 @@ class Agent:
         await self._dispatch_hook(HookEvent.NOTIFICATION, kind="approval", detail=tool_name)
         return await self.permission_prompt(request)
 
-    async def _execute(self, calls: list[ToolCallComplete], mode: PlanMode, conv: Conversation, *, on_complete=None, audit=None) -> AsyncGenerator[tuple[ToolCallComplete, Result | ToolEvent | None], None]:
+    async def _execute(self, calls: list[ToolCallComplete], mode: PlanMode, conv: Conversation, *, on_complete: Callable[[ToolCallComplete, Result], None] | None = None, audit: Callable[..., None] | None = None) -> AsyncGenerator[tuple[ToolCallComplete, Result | ToolEvent | None], None]:
         """按只读连续批次并发执行，写操作和命令保持串行。"""
         completed_ids = set()
-        def complete(call, result):
+        def complete(call: ToolCallComplete, result: Result) -> None:
             if call.tool_id not in completed_ids:
                 completed_ids.add(call.tool_id)
                 if on_complete is not None:
@@ -1379,7 +1400,7 @@ class Agent:
                                 origin=self.origin, context=self.trace_context,
                                 metrics_directory=self.context_manager.runtime.root / '.codepulse' / 'metrics' / 'turns')
         startup = self.trace_context.get('startup')
-        if startup:
+        if isinstance(startup, dict):
             self._trace.write('startup', **{name: value for name, value in startup.items()
                               if name in {'mcp_reused', 'http_reused', 'mcp_connect_ms', 'provider_prepare_ms', 'duration_ms'}
                               and isinstance(value, (int, float, bool))})
@@ -1712,7 +1733,7 @@ class Agent:
                             context_size=self.context_manager.context_window)
                 try:
                     truncated = 0
-                    pending_tools: dict[str, tuple[str, dict]] = {}
+                    pending_tools: dict[str, tuple[str, dict[str, Any]]] = {}
                     while True:
                         emitted = False
                         try:
@@ -2042,16 +2063,17 @@ class Agent:
                 self._usage(conv, active_response, request)
                 response_saved = True
                 pending_calls = list(active_response.calls)
-                if journal_started:
-                    await asyncio.to_thread(self.execution_journal.checkpoint, self.execution_id, conv.messages())
+                journal = self.execution_journal
+                if journal_started and journal is not None:
+                    await asyncio.to_thread(journal.checkpoint, self.execution_id, conv.messages())
                 yield Event(commit=True)
                 results = completed_results
-                def execution_status(call, result):
+                def execution_status(call: ToolCallComplete, result: Result) -> str:
                     from ..execution import result_status
-                    return result_status(result, self._tool_is_read_only(call.tool_name)
-                                         and not call.tool_name.startswith('mcp__'))
+                    return str(result_status(result, self._tool_is_read_only(call.tool_name)
+                                             and not call.tool_name.startswith('mcp__')))
 
-                def accept_result(call, result):
+                def accept_result(call: ToolCallComplete, result: Result) -> None:
                     completion.observe(call, result, read_only=self._tool_is_read_only(call.tool_name)
                                        and not call.tool_name.startswith('mcp__'))
                     results.append(ToolResultBlock(call.tool_id, result.to_content(), result.is_error,
@@ -2078,8 +2100,9 @@ class Agent:
                 order = {call.tool_id: index for index, call in enumerate(active_response.calls)}
                 results.sort(key=lambda result: order[result.tool_use_id])
                 conv.add_tool_results(results)
-                if journal_started:
-                    await asyncio.to_thread(self.execution_journal.checkpoint, self.execution_id, conv.messages())
+                journal = self.execution_journal
+                if journal_started and journal is not None:
+                    await asyncio.to_thread(journal.checkpoint, self.execution_id, conv.messages())
                 pending_calls = []
                 # 追问被打回（重复确认 / 同一问题再问 / 追问超预算）说明模型不肯自己决定。
                 # 连着两轮都在追问上打转就收尾；中间干过活（这轮没有打回）就重新计数，
@@ -2192,9 +2215,10 @@ class Agent:
                             history[index] = replace(history[index], completion_report=self.completion_report)
                             conv.replace_messages(history)
                         break
-                if journal_started:
+                journal = self.execution_journal
+                if journal_started and journal is not None:
                     status = self.completion_report['status'] if outcome == 'answered' else outcome
-                    await asyncio.to_thread(self.execution_journal.checkpoint, self.execution_id, conv.messages(),
+                    await asyncio.to_thread(journal.checkpoint, self.execution_id, conv.messages(),
                                             status=status, report=self.completion_report)
             finally:
                 if lease is not None:
@@ -2239,7 +2263,7 @@ class Agent:
         return ((name == DISCOVERY_NAME and self._discovery_allowed())
                 or self.registry.is_read_only(name))
 
-    def _apply_denied(self, tool_defs: list[dict]) -> list[dict]:
+    def _apply_denied(self, tool_defs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         denied = self.denied_tools | self.capability_denied_tools
         if not denied:
             return tool_defs
@@ -2259,7 +2283,7 @@ class Agent:
         return ""
 
     @staticmethod
-    def _forward_event(event: Event, queue: asyncio.Queue) -> None:
+    def _forward_event(event: Event, queue: asyncio.Queue[Event]) -> None:
         """只转发聚合需要的事件：工具结束（计数 + 最近活动）与 token 用量。
 
         队列是给 TaskManager / 界面看的，丢了不影响子 Agent 的执行，所以满员
@@ -2272,22 +2296,23 @@ class Agent:
                         input_tokens=event.input_tokens, output_tokens=event.output_tokens,
                         cache_read=event.cache_read, cache_write=event.cache_write)
         if tool is not None:
-            queue.codepulse_last_activity = tool.name
+            # TaskManager 在队列对象上挂的动态标记（跨模块协议），绕过静态属性检查。
+            setattr(queue, "codepulse_last_activity", tool.name)
         try:
             queue.put_nowait(payload)
         except asyncio.QueueFull:
             # UI detail may be dropped; counters must remain lossless when an
             # inline task runs before the background consumer is attached.
-            pending = getattr(queue, "codepulse_overflow", {})
+            pending: dict[str, Any] = getattr(queue, "codepulse_overflow", {})
             if payload.tool is not None:
                 pending['tool_count'] = pending.get('tool_count', 0) + 1
                 pending['last_activity'] = payload.tool.name
             for source, target in (('input_tokens', 'input'), ('output_tokens', 'output'),
                                    ('cache_read', 'cache_read'), ('cache_write', 'cache_write')):
                 pending[target] = pending.get(target, 0) + getattr(payload, source)
-            queue.codepulse_overflow = pending
+            setattr(queue, "codepulse_overflow", pending)
 
-    async def run_to_completion(self, conv: Conversation, task: str = "", events: asyncio.Queue | None = None) -> str:
+    async def run_to_completion(self, conv: Conversation, task: str = "", events: asyncio.Queue[Event] | None = None) -> str:
         """子 Agent 的「跑到底」执行：任务注入 → 循环 → 返回最终文本。
 
         复用主循环 ``run``，所以 Hook 派发、权限判定、上下文压缩的行为完全一致；

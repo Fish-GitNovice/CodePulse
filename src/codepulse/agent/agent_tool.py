@@ -24,7 +24,7 @@ import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 from ..prompt import build_system_prompt, compose_role_prompt
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from ..conversation import Conversation
 from ..hook import Engine as HookEngine
@@ -36,10 +36,14 @@ from ..task import Manager
 from ..tool import Registry, Result, cwd_from_ctx
 from ..tool.filter import FilterParams, apply_agent_tool_filter, background_denied_tools
 from ..worktree import Manager as WorktreeManager, random_agent_name
-from . import MAX_ITERATIONS, Agent, MaxTurnsReached
+from . import MAX_ITERATIONS, Agent, Event, MaxTurnsReached
 from .agent_worktree import run_in_worktree
 from .context import current_caller
 from .fork import build_forked_messages, is_fork_context
+
+if TYPE_CHECKING:  # pragma: no cover
+    from ..filehistory import FileHistory
+    from ..team.manager import TeamManager
 
 # 前台子 Agent 的等待上限：超时切后台，主 Agent 不再阻塞。
 AUTO_BACKGROUND_SECONDS = 120.0
@@ -64,7 +68,7 @@ class SubAgentHost:
     cwd: str = ""
     system_prompt: str = ""          # 父 Agent 渲染好的系统提示，Fork 路径要继承
     max_iterations: int = MAX_ITERATIONS
-    file_history: object | None = None
+    file_history: FileHistory | None = None
     # 角色定义了 model 时用它换一个 provider；没有工厂就沿用当前 provider。
     provider_factory: Callable[[str], Provider | None] | None = None
 
@@ -124,7 +128,7 @@ class AgentTool:
         *,
         bg_enabled: bool = True,
         worktree_mgr: WorktreeManager | None = None,
-        team_mgr=None,
+        team_mgr: TeamManager | None = None,
     ) -> None:
         self.catalog = catalog
         self.task_manager = task_manager
@@ -259,6 +263,10 @@ class AgentTool:
     ) -> Result:
         """isolation: worktree：开独立工作目录 → 跑子 Agent → 按变更决定保留或清理。"""
         manager = self.worktree_mgr
+        if manager is None:
+            # 构造时 manager 为 None 意味着当前目录不是 git 仓库根（或管理器初始化失败）：
+            # isolation 在入口就该失败，而不是拖到 Worktree 创建时炸 AttributeError。
+            return Result("当前目录不是 git 仓库根，无法在独立 Worktree 中隔离运行。", True, "worktree_unavailable")
         name = random_agent_name()
         try:
             worktree = await manager.create(name, "HEAD", manual=False)
@@ -382,19 +390,25 @@ class AgentTool:
         )
 
     @staticmethod
-    def _provider_for(host: SubAgentHost, definition: Definition, args: AgentArgs) -> Provider | None:
+    def _provider_for(host: SubAgentHost, definition: Definition, args: AgentArgs) -> Provider:
         """调用参数优先，其次角色定义；都没有（或为 inherit）就沿用父 provider。"""
         wanted = args.model or definition.model
         if not wanted or wanted == "inherit" or host.provider_factory is None:
-            return host.provider
-        try:
-            return host.provider_factory(wanted) or host.provider
-        except Exception as exc:  # 换模型失败不该让整次委派失败
-            print(f"[subagent] warning: 无法为 model={wanted} 建立 provider（{exc}），沿用父 provider", file=sys.stderr)
-            return host.provider
+            provider = host.provider
+        else:
+            try:
+                provider = host.provider_factory(wanted) or host.provider
+            except Exception as exc:  # 换模型失败不该让整次委派失败
+                print(f"[subagent] warning: 无法为 model={wanted} 建立 provider（{exc}），沿用父 provider", file=sys.stderr)
+                provider = host.provider
+        if provider is None:
+            # fail closed：没有 provider 的子 Agent 起不来，这里给出明确原因，
+            # 而不是把 None 塞进 Agent 后在第一轮请求里炸出难懂的栈。
+            raise ValueError("子 Agent 没有可用 Provider：host.provider 为空，且调用参数/角色定义都没有指定模型")
+        return provider
 
     @staticmethod
-    def _upgrader(host: SubAgentHost, label: str):
+    def _upgrader(host: SubAgentHost, label: str) -> Callable[[PermissionRequest], Awaitable[tuple[str, bool]]] | None:
         base = host.permission_prompt
         if base is None:
             return None
@@ -406,7 +420,7 @@ class AgentTool:
         return upgrade
 
     async def _run_inline(self, agent: Agent, conv: Conversation, task_text: str, args: AgentArgs) -> Result:
-        events: asyncio.Queue = asyncio.Queue(maxsize=FOREGROUND_EVENT_QUEUE)
+        events: asyncio.Queue[Event] = asyncio.Queue(maxsize=FOREGROUND_EVENT_QUEUE)
         work = asyncio.create_task(self.task_manager.run_inline(agent, conv, task_text, events))
         try:
             # shield：超时只是「不等了」，子 Agent 继续在后台跑，不重头再来。

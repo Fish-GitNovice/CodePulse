@@ -170,6 +170,8 @@ def style_tables(document, font):
 
 def reflow_tables(document, width, font):
     """Reduce padding, rather than font size, when columns have less room."""
+    if getattr(document, '_codepulse_live_resize', False):
+        return
     cache = getattr(document, '_codepulse_table_paint_geometry', None)
     if cache is not None and cache.frames == []:
         return
@@ -194,7 +196,10 @@ def reflow_tables(document, width, font):
             constraints = _column_constraints(
                 fmt.property(_COLUMN_WEIGHTS), fmt.property(_INDEX_TEXT_WIDTH),
                 width - document.documentMargin() * 2, padding)
-            if fmt.columnWidthConstraints() != constraints:
+            existing = fmt.columnWidthConstraints()
+            if (len(existing) != len(constraints)
+                    or any(abs(a.rawValue() - b.rawValue()) * max(1.0, width) / 100.0 >= 1.0
+                           for a, b in zip(existing, constraints))):
                 fmt.setColumnWidthConstraints(constraints)
                 changed = True
         if changed:
@@ -275,8 +280,23 @@ class _TablePaintGeometry(QObject):
             frames = []
             for table in tables(document):
                 if table.format().property(_ROUNDED_TABLE):
-                    padding = table.format().cellPadding() + 2
-                    bounds = self.layout.frameBoundingRect(table).adjusted(-padding, -padding, padding, padding)
+                    fmt = table.format()
+                    pad = fmt.cellPadding() + 4
+                    rows = table.rows()
+                    cols = table.columns()
+                    if rows > 0 and cols > 0:
+                        first_b = table.cellAt(0, 0).firstCursorPosition().block()
+                        last_b = table.cellAt(rows - 1, cols - 1).lastCursorPosition().block()
+                        r0 = self.layout.blockBoundingRect(first_b)
+                        r1 = self.layout.blockBoundingRect(last_b)
+                        bounds = QRectF(
+                            0.0,
+                            r0.top() - pad - fmt.topMargin(),
+                            max(1.0, document.textWidth() if document.textWidth() > 0 else 10000.0),
+                            max(1.0, r1.bottom() - r0.top() + pad * 2 + fmt.topMargin() + fmt.bottomMargin()),
+                        )
+                    else:
+                        bounds = self.layout.frameBoundingRect(table).adjusted(-pad, -pad, pad, pad)
                     frames.append((bounds, table))
             frames.sort(key=lambda item: item[0].top())
             # Prefix maxima also handle nested tables whose vertical ranges

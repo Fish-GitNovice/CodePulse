@@ -33,11 +33,24 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
         self._sync_lines()
 
     def setPlainText(self, text):
+        self._live_resize = False
         self.highlighter.visible_blocks = (0, 0)
         super().setPlainText(text)
         self.refresh_colors()
 
+    def begin_live_resize(self):
+        self._live_resize = True
+        return True
+
+    def end_live_resize(self):
+        if not getattr(self, '_live_resize', False):
+            return
+        self._live_resize = False
+        self.refresh_colors()
+
     def refresh_colors(self, *_):
+        if getattr(self, '_live_resize', False):
+            return
         if self.highlighter.document() is None or getattr(self, '_refreshing_colors', False):
             return
         self._refreshing_colors = True
@@ -65,6 +78,9 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
         super().resizeEvent(event)
         if hasattr(self, 'highlighter'):
             self.refresh_colors()
+        overlay = getattr(self, '_scrollbar_overlay', None)
+        if overlay is not None:
+            overlay.sync()
 
     def _sync_lines(self, *_):
         self.line_numbers = range(1, self.blockCount() + 1)

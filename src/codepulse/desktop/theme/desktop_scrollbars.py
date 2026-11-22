@@ -535,6 +535,7 @@ class ScrollBarOverlay(QObject):
         return False
 
     def sync(self):
+        self._layout.stop()
         if self._syncing:
             return
         self._syncing = True

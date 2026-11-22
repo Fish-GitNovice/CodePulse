@@ -460,7 +460,17 @@ class DocumentPreview(RevealScrollAreaMixin, QTextBrowser):
         self._markdown_image_sizes = {}
         self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         style_markdown(self.document())
-        self._code_frames = tuple(markdown_code_frames(self.document().rootFrame()))
+        doc = self.document()
+        self._code_frames = tuple(markdown_code_frames(doc.rootFrame()))
+        self._code_frame_ends = tuple(frame.lastPosition() for frame in self._code_frames)
+        self._code_frame_blocks = tuple(
+            (frame.firstPosition(),
+             doc.findBlock(frame.firstPosition()),
+             doc.findBlock(max(frame.firstPosition(), frame.lastPosition() - 1)),
+             frame.frameFormat().padding())
+            for frame in self._code_frames
+        )
+        self._code_frame_rect_cache = None
         self._scan_markdown_features()
         self._layout_markdown_page()
         self.refresh_markdown_colors()
@@ -474,6 +484,9 @@ class DocumentPreview(RevealScrollAreaMixin, QTextBrowser):
         self._markdown_layout_width = None
         self._markdown_image_sizes = {}
         self._code_frames = ()
+        self._code_frame_ends = ()
+        self._code_frame_blocks = ()
+        self._code_frame_rect_cache = None
         self.setExtraSelections([])
         self.document().setDocumentMargin(16)
         self.document().setDefaultFont(text_font(16))
@@ -485,6 +498,7 @@ class DocumentPreview(RevealScrollAreaMixin, QTextBrowser):
             cursor = self.textCursor()
             vertical, horizontal = self.verticalScrollBar().value(), self.horizontalScrollBar().value()
             refresh_markdown_typography(self.document())
+            self._code_frame_rect_cache = None
             self._scan_markdown_features()
             self.refresh_markdown_colors()
             self.setTextCursor(cursor)
@@ -579,27 +593,77 @@ class DocumentPreview(RevealScrollAreaMixin, QTextBrowser):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._layout_markdown_page()
+        overlay = getattr(self, '_scrollbar_overlay', None)
+        if overlay is not None:
+            overlay.sync()
 
     def paintEvent(self, event):
         dirty = event.rect()
         if getattr(self, '_markdown', False) and self._code_frames:
+            from bisect import bisect_left
             from codepulse.desktop.chat.desktop_markdown import CODE_RADIUS
-            layout = self.document().documentLayout()
+            doc = self.document()
+            layout = doc.documentLayout()
             offset_x = self.horizontalScrollBar().value()
             offset_y = self.verticalScrollBar().value()
             dirty_f = QRectF(dirty)
-            with QPainter(self.viewport()) as painter:
-                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-                for frame in self._code_frames:
-                    style = frame.frameFormat()
-                    area = layout.frameBoundingRect(frame).adjusted(
-                        0, style.topMargin(), 0, -style.bottomMargin())
-                    area.translate(-offset_x, -offset_y)
+            cache_key = (doc.revision(), self.viewport().width(), doc.defaultFont().key())
+            rect_cache = getattr(self, '_code_frame_rect_cache', None)
+            if rect_cache is None or rect_cache[0] != cache_key:
+                rect_cache = (cache_key, {})
+                self._code_frame_rect_cache = rect_cache
+            rects = rect_cache[1]
+            top_pos = self.cursorForPosition(QPoint(0, max(0, dirty.top()))).block().position()
+            bottom_block = self.cursorForPosition(
+                QPoint(max(0, self.viewport().width() - 1), max(0, min(self.viewport().height() - 1, dirty.bottom())))
+            ).block()
+            bottom_pos = bottom_block.position() + bottom_block.length()
+            ends = getattr(self, '_code_frame_ends', None)
+            blocks = getattr(self, '_code_frame_blocks', None)
+            if ends is not None and len(ends) == len(self._code_frames):
+                start_idx = max(0, bisect_left(ends, top_pos) - 1)
+            else:
+                start_idx = 0
+            painter = None
+            try:
+                if blocks is not None and len(blocks) == len(self._code_frames):
+                    entries = blocks[start_idx:]
+                else:
+                    entries = [
+                        (f.firstPosition(),
+                         doc.findBlock(f.firstPosition()),
+                         doc.findBlock(max(f.firstPosition(), f.lastPosition() - 1)),
+                         f.frameFormat().padding())
+                        for f in self._code_frames[start_idx:]
+                    ]
+                for fid, b0, b1, pad in entries:
+                    if ends is not None and fid > bottom_pos + 2:
+                        break
+                    base_area = rects.get(fid)
+                    if base_area is None:
+                        # 用 blockBoundingRect 起止块拼出帧矩形：与 frameBoundingRect 像素一致，
+                        # 但不会触发 QTextDocumentLayout 对全篇离屏内容的强制重排。
+                        r0 = layout.blockBoundingRect(b0)
+                        r1 = r0 if b0 == b1 else layout.blockBoundingRect(b1)
+                        base_area = QRectF(
+                            r0.left() - pad,
+                            r0.top() - pad,
+                            r0.width() + 2 * pad,
+                            r1.bottom() - r0.top() + 2 * pad,
+                        )
+                        rects[fid] = base_area
+                    area = base_area.translated(-offset_x, -offset_y)
                     if area.intersects(dirty_f):
+                        if painter is None:
+                            painter = QPainter(self.viewport())
+                            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                         # 底与边分开画：边整格落在形状内侧，不再用逻辑半像素内缩。
                         theme.paint_surface(painter, area, CODE_RADIUS,
                                             fill=theme.token_color('field'),
                                             border='border_strong')
+            finally:
+                if painter is not None:
+                    painter.end()
         super().paintEvent(event)
         if not getattr(self, '_markdown', False) or not getattr(self, '_has_block_accents', True):
             return
@@ -896,6 +960,7 @@ class WorkspaceSplitter(QSplitter):
         # 这次拖动里预览区是否已经冻成位图（第一次真改宽时才冻，见 `_freeze_panel`）。
         self._live_frozen = False
         self._resize_timer = QTimer(self)
+        self._resize_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._resize_timer.setSingleShot(True)
         self._resize_timer.setInterval(16)
         self._resize_timer.timeout.connect(self.flush_resize)

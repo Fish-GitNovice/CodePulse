@@ -1302,8 +1302,14 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 不设 GDI 区域：区域是 1 位掩码，会把窗口自己画的抗锯齿圆角整列切成
         # 阶梯（用户放大截图报的就是这个）。窗口有逐像素 alpha，外形交给
         # `_window_path()` 画，四个角才是真正光滑的圆弧。
-        clip_native_glass(self, radius if self._window_corner_radius() else 0,
-                          native_border=False, region=False)
+        corner = radius if self._window_corner_radius() else 0
+        clip_native_glass(self, corner, native_border=False, region=False)
+        main_panel = getattr(self, "main_panel", None)
+        if main_panel is not None:
+            from codepulse.glass.surface import window_corner_radius
+            opaque = window_corner_radius(main_panel) == 0
+            if main_panel.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent) != opaque:
+                main_panel.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, opaque)
 
     def _invalidate_compose_chain(self):
         """把 composer 的三层 sizeHint 缓存全部作废。
@@ -1560,34 +1566,51 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         # 等下面 `compose_group` 定位好后由末尾的 `relayout()` 贴上去。
         if self.plan_badge.isHidden() == bool(self.plan_mode):
             self.plan_badge.setVisible(self.plan_mode)
-        visible_controls = [self.toolbar.itemAt(index).widget() for index in range(self.toolbar.count())]
-        visible_controls = [widget for widget in visible_controls if widget is not None and not widget.isHidden()]
-        # Keep one row. Switch both selectors to icons before their labels
-        # become fragments; measure expanded hints so resizing cannot oscillate.
-        margins = self.composer.layout().contentsMargins()
-        reserved = margins.left() + margins.right() + 6 + (len(visible_controls)-1)*self.toolbar.spacing()
-        reserved += sum(min(widget.maximumWidth(), max(widget.minimumWidth(), widget.sizeHint().width()))
-                        for widget in visible_controls
-                        if widget not in (self.provider_menu, self.permission_menu))
-        available = max(0, width-reserved)
-        permission_hint = self.permission_menu.expanded_size_hint().width()
-        model_hint = self.provider_menu.expanded_size_hint().width()
-        compact = available < permission_hint + min(typography.ui_px(160), model_hint)
-        if compact != self.provider_menu.compact:
-            self.context_ring.update()
-        self.permission_menu.set_compact(compact)
-        self.provider_menu.set_compact(compact)
-        if compact:
-            self.permission_menu.setMaximumWidth(self.permission_menu.sizeHint().width())
-            self.provider_menu.setMaximumWidth(self.provider_menu.sizeHint().width())
+        live_workspace_drag = bool(getattr(getattr(self, "workspace_splitter", None), "_live_drag", False))
+        # 输入卡的高度只由这四项驱动：待发列表/附件条/编辑行的显隐 + 输入框高度。
+        # 拖动分隔条跳过 compact 重测时，签名不变才允许沿用缓存高度——拖动中途
+        # 打字、挂附件、进编辑模式都会改签名，于是自动退回完整测量，不会把
+        # 拖拽开始时的旧高度一路钉到松手。
+        input_box = getattr(self, "input", None)
+        compose_shape = (self.pending_messages.isVisible(), self.attachment_strip.isVisible(),
+                         self.edit_notice.isVisible(), input_box.height() if input_box is not None else 0)
+        # 拖动分隔条且输入卡宽度未变时跳过工具栏 compact 重测与 sizeHint 链作废。
+        if not (live_workspace_drag and width == getattr(self, "_live_drag_compose_width", None)
+                and compose_shape == getattr(self, "_live_drag_compose_shape", None)
+                and self.compose_group.height() > 0):
+            visible_controls = [self.toolbar.itemAt(index).widget() for index in range(self.toolbar.count())]
+            visible_controls = [widget for widget in visible_controls if widget is not None and not widget.isHidden()]
+            # Keep one row. Switch both selectors to icons before their labels
+            # become fragments; measure expanded hints so resizing cannot oscillate.
+            margins = self.composer.layout().contentsMargins()
+            reserved = margins.left() + margins.right() + 6 + (len(visible_controls)-1)*self.toolbar.spacing()
+            reserved += sum(min(widget.maximumWidth(), max(widget.minimumWidth(), widget.sizeHint().width()))
+                            for widget in visible_controls
+                            if widget not in (self.provider_menu, self.permission_menu))
+            available = max(0, width-reserved)
+            permission_hint = self.permission_menu.expanded_size_hint().width()
+            model_hint = self.provider_menu.expanded_size_hint().width()
+            compact = available < permission_hint + min(typography.ui_px(160), model_hint)
+            if compact != self.provider_menu.compact:
+                self.context_ring.update()
+            self.permission_menu.set_compact(compact)
+            self.provider_menu.set_compact(compact)
+            if compact:
+                self.permission_menu.setMaximumWidth(self.permission_menu.sizeHint().width())
+                self.provider_menu.setMaximumWidth(self.provider_menu.sizeHint().width())
+            else:
+                permission_width = min(permission_hint, available-85)
+                self.permission_menu.setMaximumWidth(permission_width)
+                self.provider_menu.setMaximumWidth(min(320, available-permission_width))
+            # 读 sizeHint 前先作废三层缓存：附件条显隐/输入框增矮发生在任何路径上
+            # （含定时器回调）都可能带着陈旧缓存进来，不失效就会把旧几何钉死。
+            self._invalidate_compose_chain()
+            height = self.compose_layout.sizeHint().height()
+            self._live_drag_compose_width = width if live_workspace_drag else None
+            self._live_drag_compose_shape = compose_shape
+            self._live_drag_compose_height = height
         else:
-            permission_width = min(permission_hint, available-85)
-            self.permission_menu.setMaximumWidth(permission_width)
-            self.provider_menu.setMaximumWidth(min(320, available-permission_width))
-        # 读 sizeHint 前先作废三层缓存：附件条显隐/输入框增矮发生在任何路径上
-        # （含定时器回调）都可能带着陈旧缓存进来，不失效就会把旧几何钉死。
-        self._invalidate_compose_chain()
-        height = self.compose_layout.sizeHint().height()
+            height = self._live_drag_compose_height
         # 横向落位：**恒居中**。见 _composer_cap 的说明——参考录屏里不论面板
         # 开还是关，卡片左右留白都相等（收起 422/420 物理，展开 95/97 物理）。
         # 曾经在面板开着时把左缘钉在 gutter（"再往左靠点"），但封顶后多出来的
@@ -1657,7 +1680,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
         reference = getattr(self, "reference_chrome", None)
         if reference:
             reference.sync()
-        if navigation:
+        if navigation and not live_workspace_drag:
             navigation.fit_projects()
         if resize is not None:
             resize.sync_geometry()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+import math
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -116,12 +117,45 @@ class LiquidPanel(QFrame):
 
     def paint_composer_glow(self, painter, bounds):
         """Paint outside the card on its stage, keeping text sharp and layout intact."""
-        # 14 层极淡的同心辉光只跟卡片尺寸/圆角/主题有关：动态壁纸模式下舞台
-        # 每帧重绘都要重画一遍，先渲成位图再贴。
+        # 14 层极淡的同心辉光只跟卡片尺寸/圆角/主题有关：横向上中间直边处处相等，
+        # 拆成「左圆角 + 拉伸中段 + 右圆角」三段贴图后，面板拖动改宽时不再每像素
+        # 重算 24 层高斯模糊（零位图重建）。
         from codepulse.desktop.theme.desktop_ui import cached_overlay_pixmap, paint_device_ratio
         card = theme.inside_stroke_rect(painter, bounds, 0).translated(0, 2)
         pad = 7
         dpr = paint_device_ratio(painter)
+        cap = pad + math.ceil(self.radius) + pad
+        mid = 4
+        if card.width() >= 2 * cap - 2 * pad + mid:
+            tpl_w = 2 * cap + mid
+            tpl_h = card.height() + 2 * pad
+            image = cached_overlay_pixmap(
+                ('composerGlow3', round(card.height()), self.radius,
+                 theme.is_dark(), round(dpr, 3)),
+                QSize(math.ceil(tpl_w), math.ceil(tpl_h)), dpr,
+                lambda p: _paint_glow_layers(
+                    p, QRectF(pad, pad, tpl_w - 2 * pad, card.height()),
+                    self.radius, theme.is_dark()))
+            left = card.left() - pad
+            top = card.top() - pad
+            total_w = card.width() + 2 * pad
+            total_h = card.height() + 2 * pad
+            src_h = image.height()
+            cap_px = cap * dpr
+            mid_px = mid * dpr
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.drawImage(
+                QRectF(left, top, cap, total_h), image,
+                QRectF(0, 0, cap_px, src_h))
+            painter.drawImage(
+                QRectF(left + cap, top, total_w - 2 * cap, total_h), image,
+                QRectF(cap_px, 0, mid_px, src_h))
+            painter.drawImage(
+                QRectF(left + total_w - cap, top, cap, total_h), image,
+                QRectF(cap_px + mid_px, 0, cap_px, src_h))
+            painter.restore()
+            return
         image = cached_overlay_pixmap(
             ('composerGlow', round(card.width()), round(card.height()), self.radius,
              theme.is_dark(), round(dpr, 3)),

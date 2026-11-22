@@ -38,6 +38,12 @@ class NavigationResizeHandle(QWidget):
         self.setAccessibleName('调整左侧面板宽度')
         self.setAccessibleDescription('拖动调整宽度；缩到默认宽度后再向左拖过一半收起；向右拖过一半展开；Esc 取消')
         self._sync_key = None
+        self._live_targets = []
+        self._pending_present = None
+        self._present_timer = QTimer(self)
+        self._present_timer.setSingleShot(True)
+        self._present_timer.setInterval(0)
+        self._present_timer.timeout.connect(self._flush_present)
         window.installEventFilter(self)
         self.sidebar.installEventFilter(self)
         self.sync_geometry()
@@ -88,9 +94,28 @@ class NavigationResizeHandle(QWidget):
         offset = (self.HIT_WIDTH / 2 - 1 if closed else
                   x - self.sidebar.mapToGlobal(QPoint(width, 0)).x())
         self._drag = _EdgeDrag(closed, width, closed, width, x, x, width, offset)
+        self._begin_live_resize()
         self.setFocus(Qt.FocusReason.MouseFocusReason)
         self.grabMouse()
         event.accept()
+
+    def _begin_live_resize(self):
+        self._live_targets = []
+        transcript = getattr(self.host_window, 'transcript', None)
+        if transcript is not None and hasattr(transcript, 'begin_live_resize'):
+            transcript.begin_live_resize()
+            self._live_targets.append(transcript)
+        workspace = getattr(self.host_window, 'file_workspace', None)
+        if workspace is not None and workspace.isVisible() and hasattr(workspace, 'begin_live_resize'):
+            if workspace.begin_live_resize():
+                self._live_targets.append(workspace)
+
+    def _finish_live_resize(self):
+        targets, self._live_targets = self._live_targets, []
+        for target in targets:
+            hook = getattr(target, 'end_live_resize', None)
+            if callable(hook):
+                hook()
 
     def _track(self, event):
         drag = self._drag
@@ -126,7 +151,15 @@ class NavigationResizeHandle(QWidget):
                 drag.closed = True
                 drag.anchor_x = x
         if previous != (drag.closed, drag.width):
-            self._present(drag.closed, drag.width)
+            self._pending_present = (drag.closed, drag.width)
+            if not self._present_timer.isActive():
+                self._present_timer.start()
+
+    def _flush_present(self):
+        self._present_timer.stop()
+        pending, self._pending_present = self._pending_present, None
+        if pending is not None:
+            self._present(*pending)
 
     def mouseMoveEvent(self, event):
         if not self.dragging:
@@ -138,12 +171,16 @@ class NavigationResizeHandle(QWidget):
         self.sidebar.setFixedWidth(width)
         self.sidebar.setVisible(not closed)
         self.host_window.layout().activate()
+        layout_stage = getattr(self.host_window, '_layout_stage', None)
+        if callable(layout_stage):
+            layout_stage()
         self.sync_geometry()
 
     def mouseReleaseEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton or not self.dragging:
             return super().mouseReleaseEvent(event)
         self._track(event)
+        self._flush_present()
         drag = self._drag
         opening = not drag.closed
         self.expanded_width = drag.width
@@ -160,7 +197,10 @@ class NavigationResizeHandle(QWidget):
         event.accept()
 
     def _end_drag(self):
+        self._present_timer.stop()
+        self._pending_present = None
         self._drag = None
+        self._finish_live_resize()
         if QWidget.mouseGrabber() is self:
             self.releaseMouse()
 

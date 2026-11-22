@@ -26,6 +26,7 @@ from .context import current_caller
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..compact import SessionRuntime
+    from ..filehistory import FileHistory
 
 
 @dataclass
@@ -51,7 +52,7 @@ class ForkLaunchOpts:
     origin: Origin = "fork"
     denied_tools: list[str] = field(default_factory=list)
     runtime: "SessionRuntime | None" = None
-    file_history: object | None = None
+    file_history: FileHistory | None = None
 
 
 async def launch_fork(opts: ForkLaunchOpts) -> str:

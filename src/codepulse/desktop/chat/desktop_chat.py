@@ -3976,6 +3976,22 @@ class ChatMessage(CodeCardMixin, QWidget):
         else:
             width = limit
             bubble_width = width
+        self.body.setLineWrapMode(QTextBrowser.LineWrapMode.FixedPixelWidth)
+        wrap_width = max(1, bubble_width-padding)
+        transcript = getattr(self, 'artifact_transcript', None)
+        live_resize = bool(getattr(transcript, '_live_resize', False))
+        doc = self.body.document()
+        if live_resize:
+            doc._codepulse_live_resize = True
+        else:
+            if getattr(doc, '_codepulse_live_resize', False):
+                doc._codepulse_live_resize = False
+                self.body._last_reflow_width = None
+            if self.body._last_reflow_width != wrap_width:
+                self.body._last_reflow_width = wrap_width
+                reflow_tables(doc, wrap_width, self.body.font())
+        if self.body.lineWrapColumnOrWidth() != wrap_width:
+            self.body.setLineWrapColumnOrWidth(wrap_width)
         if (self.column.minimumWidth(), self.column.maximumWidth()) != (width, width):
             self.column.setFixedWidth(width)
         if self.user_bubble is not None:
@@ -3984,10 +4000,6 @@ class ChatMessage(CodeCardMixin, QWidget):
                 self.user_bubble.setFixedWidth(target_bubble)
         if self.image_strip is not None:
             self._reflow_images(max(1, width - column_margins.left() - column_margins.right()))
-        self.body.setLineWrapMode(QTextBrowser.LineWrapMode.FixedPixelWidth)
-        wrap_width = max(1, bubble_width-padding)
-        if self.body.lineWrapColumnOrWidth() != wrap_width:
-            self.body.setLineWrapColumnOrWidth(wrap_width)
         self._fit_body()
 
 
@@ -4466,6 +4478,19 @@ class TranscriptViewport(QWidget):
     def paintEvent(self, event):
         transcript = self.parentWidget()
         if getattr(transcript, '_local_backdrop', False):
+            host = transcript.window()
+            bg = getattr(host, '_background_pixmap', None)
+            if getattr(transcript, '_live_resize', False) and bg is not None and bg.isNull():
+                # 拖动中纯色背景无需每帧重分配视口级 QPixmap；松手后再由 end_live_resize 收口缓存。
+                with QPainter(self) as painter:
+                    painter.fillRect(event.rect(), theme.token_color('canvas'))
+                    stage = transcript.parentWidget()
+                    composer = getattr(stage, 'composer', None)
+                    if composer is not None and composer.isVisible():
+                        origin = composer.mapTo(self, QPoint())
+                        if origin.y() - 8 < self.height():
+                            composer.paint_composer_glow(painter, QRect(origin, composer.size()))
+                return
             with QPainter(self) as painter:
                 painter.drawPixmap(0, 0, self.ground())
         else:
@@ -4499,6 +4524,11 @@ class TranscriptEdgeFade(QWidget):
         with QPainter(self) as painter:
             transcript = self.parentWidget().parentWidget()
             if getattr(transcript, '_local_backdrop', False):
+                host = transcript.window()
+                bg = getattr(host, '_background_pixmap', None)
+                if getattr(transcript, '_live_resize', False) and bg is not None and bg.isNull():
+                    painter.fillRect(event.rect(), gradient)
+                    return
                 # Only these two 28px strips need alpha compositing. The message
                 # viewport itself stays opaque and avoids a full-window repaint.
                 ground = self.parentWidget().ground()
@@ -4952,7 +4982,7 @@ class ChatTranscript(QScrollArea):
             passes = 1
         else:
             passes = 2 if (force or available_width != self._laid_out_width) else 1
-        for _ in range(passes):
+        for pass_index in range(passes):
             available = max(150, self.viewport().width())
             reflow_all = force or available != self._laid_out_width
             if reflow_all:
@@ -4987,8 +5017,11 @@ class ChatTranscript(QScrollArea):
                     message.column_layout.activate()
                     if message.user_bubble is not None:
                         message.user_bubble.layout().activate()
+                    before_h = message.body.height()
                     message._fit_body()
-                if not row_changed and transient and not force:
+                    if transient and not force and message.body.height() == before_h:
+                        continue
+                elif transient and not force:
                     continue
                 # Rich documents can grow during the inner width/layout pass.
                 # Invalidate cached QWidgetItem hints from the column outward,
@@ -5015,6 +5048,8 @@ class ChatTranscript(QScrollArea):
             if self.content.size() != target_size:
                 self.content.resize(target_size)
                 self.rows.activate()
+            if pass_index == 0 and passes > 1 and max(150, self.viewport().width()) == available:
+                break
 
     def _freeze_live_row(self, message):
         if getattr(message, '_live_frozen', False):
@@ -5082,9 +5117,12 @@ class ChatTranscript(QScrollArea):
                             key=lambda message: message.y() + message.height())
         for message in self.messages[first:]:
             top = message.mapTo(self.viewport(), QPoint()).y()
-            browsers = message.findChildren(QTextBrowser) + message.findChildren(QPlainTextEdit)
-            browsers = [browser for browser in browsers if browser.isVisible()]
-            browsers.sort(key=lambda browser: browser.viewport().mapTo(self.viewport(), QPoint()).y())
+            if message.activity is None or message.activity.process_content.isHidden():
+                browsers = [message.body] if message.body.isVisible() else []
+            else:
+                browsers = message.findChildren(QTextBrowser) + message.findChildren(QPlainTextEdit)
+                browsers = [browser for browser in browsers if browser.isVisible()]
+                browsers.sort(key=lambda browser: browser.viewport().mapTo(self.viewport(), QPoint()).y())
             for browser in browsers:
                 origin = browser.viewport().mapTo(self.viewport(), QPoint()).y()
                 if origin + browser.viewport().height() <= 0:
@@ -5724,7 +5762,14 @@ class ChatTranscript(QScrollArea):
         if not self._live_resize:
             return
         self._live_resize = False
+        for message in self.messages:
+            doc = message.body.document()
+            if getattr(doc, '_codepulse_live_resize', False):
+                doc._codepulse_live_resize = False
+                message.body._last_reflow_width = None
         self._unfreeze_all_live_rows()
+        if self._local_backdrop:
+            self.viewport().invalidate_ground()
         if not self._live_stale:
             return
         self._live_stale = False

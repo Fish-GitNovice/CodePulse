@@ -38,6 +38,7 @@ class WindowResizeFrame(QWidget):
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._sync_key = None
+        self._live_targets = []
         window.installEventFilter(self)
         self.sync_geometry()
 
@@ -99,6 +100,7 @@ class WindowResizeFrame(QWidget):
                 self._edges = edges
                 self._origin = QRect(self.host.geometry())
                 self._press = event.globalPosition().toPoint()
+                self._begin_live_resize()
                 self.setFocus(Qt.FocusReason.MouseFocusReason)
                 self.grabMouse()
                 event.accept()
@@ -142,7 +144,23 @@ class WindowResizeFrame(QWidget):
             return
         super().keyPressEvent(event)
 
+    def _begin_live_resize(self):
+        self._live_targets = []
+        transcript = getattr(self.host, 'transcript', None)
+        if transcript is not None and hasattr(transcript, 'begin_live_resize'):
+            transcript.begin_live_resize()
+            self._live_targets.append(transcript)
+        workspace = getattr(self.host, 'file_workspace', None)
+        if workspace is not None and workspace.isVisible() and hasattr(workspace, 'begin_live_resize'):
+            if workspace.begin_live_resize():
+                self._live_targets.append(workspace)
+
     def _end_drag(self):
         self._edges = Qt.Edge(0)
+        targets, self._live_targets = self._live_targets, []
+        for target in targets:
+            hook = getattr(target, 'end_live_resize', None)
+            if callable(hook):
+                hook()
         if QWidget.mouseGrabber() is self:
             self.releaseMouse()
