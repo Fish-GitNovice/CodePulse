@@ -2,8 +2,8 @@
 import re
 from pathlib import PurePosixPath
 
-from PySide6.QtCore import QRect, Qt, Signal
-from PySide6.QtGui import QPainter, QSyntaxHighlighter, QTextCharFormat
+from PySide6.QtCore import QPointF, QRect, Qt, Signal
+from PySide6.QtGui import QFont, QFontMetricsF, QPainter, QSyntaxHighlighter, QTextCharFormat
 from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QVBoxLayout, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
@@ -88,9 +88,18 @@ class LineNumbers(QWidget):
 
     def paintEvent(self, event):
         editor = self.editor
+        code_font = editor.font()
+        gutter_font = QFont(code_font)
+        pixel_size = gutter_font.pixelSize()
+        if pixel_size > 11:
+            gutter_font.setPixelSize(max(10, round(pixel_size * 0.875)))
+        elif gutter_font.pointSizeF() > 9:
+            gutter_font.setPointSizeF(max(8.0, gutter_font.pointSizeF() * 0.875))
+        code_metrics = QFontMetricsF(code_font)
+        gutter_metrics = QFontMetricsF(gutter_font)
         with QPainter(self) as painter:
             painter.setPen(theme.token_color('muted'))
-            painter.setFont(editor.font())
+            painter.setFont(gutter_font)
             block = editor.firstVisibleBlock()
             while block.isValid():
                 area = editor.blockBoundingGeometry(block).translated(editor.contentOffset())
@@ -99,8 +108,19 @@ class LineNumbers(QWidget):
                 index = block.blockNumber()
                 number = editor.line_numbers[index] if index < len(editor.line_numbers) else None
                 if block.isVisible() and area.bottom() >= event.rect().top() and number is not None:
-                    painter.drawText(QRect(0, round(area.top()), self.width() - self.GUTTER_INSET, round(area.height())),
-                                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, str(number))
+                    layout = block.layout()
+                    if layout is not None and layout.lineCount() > 0:
+                        line0 = layout.lineAt(0)
+                        baseline_y = area.top() + line0.y() + line0.ascent()
+                    else:
+                        baseline_y = area.top() + code_metrics.ascent()
+                    # Align the gutter digit's cap-height center with the code line's optical center
+                    # (braces/lowercase descenders sit slightly lower than cap-height center).
+                    optical_mid = baseline_y - 0.38 * code_metrics.capHeight()
+                    gutter_baseline = optical_mid + 0.5 * gutter_metrics.capHeight()
+                    label = str(number)
+                    text_x = self.width() - self.GUTTER_INSET - gutter_metrics.horizontalAdvance(label)
+                    painter.drawText(QPointF(text_x, gutter_baseline), label)
                 block = block.next()
 
 

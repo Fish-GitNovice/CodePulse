@@ -1451,7 +1451,6 @@ class FileWorkspace(QWidget):
         self.text.setObjectName("workspaceText")
         self.text.setReadOnly(True)
         self.text.setFont(text_font(13, mono=True))
-        self.text.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.pages.addWidget(self.text)
         self.image_scroll = RevealScrollArea()
         self.image_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -1568,7 +1567,6 @@ class FileWorkspace(QWidget):
         self.diff.highlighter.setDocument(None)
         self.diff.setReadOnly(True)
         self.diff.setFont(text_font(13, mono=True))
-        self.diff.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.diff.setPlaceholderText("这个会话还没有改动过的文件")
         self.diff_highlighter = DiffHighlighter(self.diff.document())
         self._change_layout.addWidget(self.change_actions)
@@ -1797,6 +1795,7 @@ class FileWorkspace(QWidget):
         page = self.terminal_page
         current = self.pages.currentWidget()
         self.pages.setCurrentWidget(page)
+        self.sync_scrollbars()
         page.ensurePolished()
         page.output.ensurePolished()
         layout = page.layout()

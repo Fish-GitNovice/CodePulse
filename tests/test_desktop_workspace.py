@@ -1899,3 +1899,77 @@ def test_image_card_hugs_the_stage_margin_instead_of_floating(window):
         assert min(margins) == pytest.approx(STAGE_MARGIN, abs=1), (size, margins)
         # 等比：卡片宽高比忠实原图，不被拉扁。
         assert abs(target.width() / target.height() - 1600 / 900) < .02, (size, target)
+
+
+def test_workspace_code_scrollbars_hug_outer_edges_despite_padding(window, qapp):
+    """Padded workspace editors still dock overlay scrollbars to the outer right/bottom edges."""
+    from PySide6.QtWidgets import QPlainTextEdit
+    from codepulse.desktop.theme.desktop_scrollbars import RevealScrollBar
+
+    path = window.project / 'scroll_edge.py'
+    path.write_text('\n'.join(f'line_{i} = {i}' for i in range(120)), encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.open_file(path)
+    wait_until(lambda: workspace.text.toPlainText().startswith('line_0'))
+    qapp.processEvents()
+
+    editor = workspace.text
+    vertical = editor.verticalScrollBar()
+    assert isinstance(vertical, RevealScrollBar)
+    assert vertical.maximum() > 0
+    assert editor.viewport().geometry().right() < editor.rect().right()
+    assert vertical.geometry().right() == editor.rect().right()
+    assert vertical.geometry().top() == editor.rect().top()
+    assert vertical.geometry().bottom() == editor.rect().bottom()
+
+    doc_text = workspace.document_text
+    doc_text.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+    doc_text.setPlainText('\n'.join('wide_column ' * 40 for _ in range(80)))
+    workspace.pages.setCurrentWidget(doc_text)
+    wait_until(lambda: doc_text.verticalScrollBar().maximum() > 0 and doc_text.horizontalScrollBar().maximum() > 0)
+    qapp.processEvents()
+    vbar, hbar = doc_text.verticalScrollBar(), doc_text.horizontalScrollBar()
+    assert vbar.geometry().right() == doc_text.rect().right()
+    assert hbar.geometry().bottom() == doc_text.rect().bottom()
+    assert hbar.geometry().right() == vbar.geometry().left() - 1
+
+
+def test_workspace_code_wraps_on_shrink_and_keeps_numbers_at_first_line(window, qapp):
+    """Shrinking the right panel wraps code instead of sliding it behind line numbers."""
+    from PySide6.QtGui import QTextOption
+    from PySide6.QtWidgets import QPlainTextEdit
+
+    long_line = 'sys.path.insert(0, ' + repr('segment/' * 18) + ')'
+    source = f'import sys\n{long_line}\nprint("done")\n'
+    path = window.project / 'wrap_check.py'
+    path.write_text(source, encoding='utf-8')
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.open_file(path)
+    wait_until(lambda: workspace.text.toPlainText() == source)
+    qapp.processEvents()
+
+    for code in (workspace.text, workspace.diff):
+        assert code.lineWrapMode() == QPlainTextEdit.LineWrapMode.WidgetWidth
+        assert code.wordWrapMode() == QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere
+        assert code.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+
+    editor = workspace.text
+    splitter = window.workspace_splitter
+    available = max(1, splitter.width() - splitter.handleWidth())
+    splitter.setSizes([available - WORKSPACE_MIN_WIDTH, WORKSPACE_MIN_WIDTH])
+    qapp.processEvents()
+
+    assert editor.horizontalScrollBar().maximum() == 0
+    wrapped_block = editor.document().findBlockByNumber(1)
+    assert wrapped_block.layout().lineCount() > 1
+
+    # Line number 2 must sit on the first visual line of block 1, not centered across all wrapped lines.
+    digits = _ink_bands(editor, editor.gutter.geometry().right() - 40, editor.gutter.geometry().right())
+    first_visual_y = editor.blockBoundingGeometry(wrapped_block).translated(editor.contentOffset()).top()
+    first_visual_y += editor.viewport().geometry().top()
+    first_line_h = wrapped_block.layout().lineAt(0).height()
+    assert len(digits) >= 3
+    number_mid = (digits[1][0] + digits[1][1]) / 2
+    assert first_visual_y <= number_mid <= first_visual_y + first_line_h

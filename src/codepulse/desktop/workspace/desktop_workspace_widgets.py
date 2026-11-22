@@ -3,7 +3,7 @@ from pathlib import Path, PurePosixPath
 import re
 
 from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QShortcut, QTextCursor
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QShortcut, QTextCursor, QTextOption
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit, QPushButton,
     QSizePolicy, QStyledItemDelegate, QStyle, QTreeView, QVBoxLayout, QWidget,
@@ -25,6 +25,9 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
         self.setObjectName('workspaceCode')
         self.highlighter.visible_blocks = (0, 0)
         self.setFont(text_font(15, mono=True))
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.blockCountChanged.connect(self._sync_lines)
         self.verticalScrollBar().valueChanged.connect(self.refresh_colors)
         self._sync_lines()

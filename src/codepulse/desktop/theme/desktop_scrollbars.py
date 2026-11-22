@@ -545,18 +545,20 @@ class ScrollBarOverlay(QObject):
                              and vertical.maximum() > vertical.minimum())
             show_horizontal = (area.horizontalScrollBarPolicy() != Qt.ScrollBarPolicy.ScrollBarAlwaysOff
                                and horizontal.maximum() > horizontal.minimum())
-            rect = area.viewport().geometry()
-            width = max(0, min(rect.width(), vertical.overlay_extent()))
-            height = max(0, min(rect.height(), horizontal.overlay_extent()))
-            key = (rect.x(), rect.y(), rect.width(), rect.height(), width, height,
-                   show_vertical, show_horizontal)
+            bounds = area.rect()
+            viewport = area.viewport().geometry()
+            width = max(0, min(bounds.width(), vertical.overlay_extent()))
+            height = max(0, min(bounds.height(), horizontal.overlay_extent()))
+            h_left = max(bounds.left(), viewport.left())
+            h_width = max(0, bounds.right() - h_left + 1 - (width if show_vertical else 0))
+            key = (bounds.x(), bounds.y(), bounds.width(), bounds.height(),
+                   h_left, width, height, show_vertical, show_horizontal)
             if key == self._geometry_key:
                 return
             self._geometry_key = key
-            vertical.setGeometry(rect.right() - width + 1, rect.top(), width,
-                                 max(0, rect.height() - (height if show_horizontal else 0)))
-            horizontal.setGeometry(rect.left(), rect.bottom() - height + 1,
-                                   max(0, rect.width() - (width if show_vertical else 0)), height)
+            vertical.setGeometry(bounds.right() - width + 1, bounds.top(), width,
+                                 max(0, bounds.height() - (height if show_horizontal else 0)))
+            horizontal.setGeometry(h_left, bounds.bottom() - height + 1, h_width, height)
             vertical.setVisible(show_vertical)
             horizontal.setVisible(show_horizontal)
             vertical.raise_()
