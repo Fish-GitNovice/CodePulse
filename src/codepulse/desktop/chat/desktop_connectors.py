@@ -12,13 +12,38 @@
 """
 from __future__ import annotations
 
-from PySide6.QtWidgets import QLabel, QPlainTextEdit
+from PySide6.QtCore import QTimer, Qt
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QVBoxLayout, QWidget
 
 from codepulse.desktop.settings.desktop_mcp import (
     mcp_definition_from_config, mcp_definition_from_form, mcp_transport_summary)
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import ui_px
 from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, ui_font
+
+
+def _field_group(parent, title: str, control: QWidget, *, note: str = "") -> tuple[QWidget, QLabel]:
+    """标签 + 输入控件的一组竖排：把不同形态的控件收进同一套视觉节奏。"""
+    group = QWidget(parent)
+    box = QVBoxLayout(group)
+    box.setContentsMargins(0, 0, 0, 0)
+    box.setSpacing(ui_px(5))
+    header = QHBoxLayout()
+    header.setContentsMargins(0, 0, 0, 0)
+    header.setSpacing(ui_px(6))
+    title_label = QLabel(title, group)
+    title_label.setFont(ui_font(13, 600))
+    theme.style_widget(title_label, "color:@ink_soft; font-size:13px; font-weight:600; background:transparent;")
+    header.addWidget(title_label)
+    header.addStretch(1)
+    if note:
+        note_label = QLabel(note, group)
+        note_label.setFont(ui_font(12, 400))
+        theme.style_widget(note_label, "color:@muted; font-size:12px; font-weight:400; background:transparent;")
+        header.addWidget(note_label)
+    box.addLayout(header)
+    box.addWidget(control)
+    return group, title_label
 
 
 def connector_entry(row: dict, *, on_toggle=None, on_edit=None) -> dict:
@@ -55,52 +80,63 @@ class ConnectorEditorDialog:
     @staticmethod
     def open(parent, *, name: str = "", config=None, origin: str = "project",
              storage=None, on_submit=None, on_remove=None):
-        from codepulse.glass.form import FormDialog, FormField
+        from codepulse.glass.form import ROW_HEIGHT, FormDialog, FormField
 
         editing = config is not None
         title = f"连接器 · {name}" if editing else "添加连接器"
-        if editing:
-            hint = mcp_transport_summary(config)
-        else:
-            hint = "添加外部 MCP 工具服务。"
-        if storage:
-            hint = f"{hint}\n{'用户级' if origin == 'user' else '项目级'}：{storage}"
-        dialog = FormDialog(parent, title, hint=hint, width=440)
+        dialog = FormDialog(parent, title, width=440)
         dialog.setObjectName("connectorEditor")
         dialog.setProperty("connectorName", name)
+        dpr = parent.devicePixelRatioF() if parent else 0.0
 
-        name_field = FormField(placeholder="名称（字母、数字、下划线或短横线）",
-                               initial=name, dpr=parent.devicePixelRatioF() if parent else 0.0,
-                               parent=dialog)
+        name_field = FormField(
+            placeholder="字母、数字、下划线或短横线",
+            initial=name,
+            dpr=dpr,
+            parent=dialog,
+            surface="sheet_alt" if editing else "sheet",
+        )
         name_field.setObjectName("connectorNameField")
         if editing:
             # 改名字等于换一个连接器（旧条目会留在配置里变成孤儿），编辑时只读。
             name_field.editor.setReadOnly(True)
             name_field.setToolTip("名称不可修改")
-        dialog.add_body(name_field)
+        name_group, _ = _field_group(
+            dialog, "名称", name_field, note="不可修改" if editing else "")
+        dialog.add_body(name_group)
 
         kind = AnimatedComboBox(dialog)
         kind.setObjectName("connectorKind")
+        kind.setFixedHeight(ui_px(ROW_HEIGHT))
+        kind.setFont(ui_font(15, 500))
         kind.addItem("stdio（本地命令）", "stdio")
         kind.addItem("http（远程地址）", "http")
-        dialog.add_body(kind)
+        theme.style_widget(kind,
+            "QComboBox#connectorKind { background:@sheet; border:1px solid @border_strong;"
+            " border-radius:10px; padding:0 32px 0 12px; color:@ink; font-size:15px; font-weight:500; }"
+            "QComboBox#connectorKind:hover, QComboBox#connectorKind:focus { border-color:@focus; }")
+        kind_group, _ = _field_group(dialog, "连接方式", kind)
+        dialog.add_body(kind_group)
 
         prefill = mcp_definition_from_config(config) if editing else {}
-        endpoint = FormField(placeholder="启动命令，如：npx -y some-mcp-server",
+        endpoint = FormField(placeholder="如：npx -y some-mcp-server",
                              initial=prefill.get("endpoint", prefill.get("url", "")),
-                             dpr=parent.devicePixelRatioF() if parent else 0.0,
-                             parent=dialog)
+                             dpr=dpr, parent=dialog)
         endpoint.setObjectName("connectorEndpoint")
-        dialog.add_body(endpoint)
+        endpoint_group, endpoint_label = _field_group(dialog, "启动命令", endpoint)
+        dialog.add_body(endpoint_group)
 
         kv = QPlainTextEdit(dialog)
         kv.setObjectName("connectorKv")
-        kv.setPlaceholderText("环境变量（每行 KEY=VALUE，可留空）")
-        kv.setFixedHeight(ui_px(64))
+        kv.setPlaceholderText("每行一条 KEY=VALUE")
+        kv.setFixedHeight(ui_px(76))
+        kv.setFont(ui_font(14, 400))
         theme.style_widget(kv,
-            "QPlainTextEdit { background:@sheet; border:1px solid @border_strong; border-radius:10px;"
-            " padding:8px 10px; color:@ink; font-size:13px; }")
-        dialog.add_body(kv)
+            "QPlainTextEdit#connectorKv { background:@sheet; border:1px solid @border_strong;"
+            " border-radius:10px; padding:8px 12px; color:@ink; font-size:14px; font-weight:400; }"
+            "QPlainTextEdit#connectorKv:focus { border-color:@focus; }")
+        kv_group, kv_label = _field_group(dialog, "环境变量", kv, note="可选")
+        dialog.add_body(kv_group)
 
         if editing:
             kind.setCurrentIndex(0 if config.type == "stdio" else 1)
@@ -109,11 +145,11 @@ class ConnectorEditorDialog:
 
         def kind_changed(index):
             http = kind.itemData(index) == "http"
+            endpoint_label.setText("远程地址" if http else "启动命令")
             endpoint.editor.setPlaceholderText(
-                "远程地址，如：https://example.com/mcp" if http
-                else "启动命令，如：npx -y some-mcp-server")
-            kv.setPlaceholderText("请求头（每行 KEY=VALUE，可留空）" if http
-                                  else "环境变量（每行 KEY=VALUE，可留空）")
+                "如：https://example.com/mcp" if http
+                else "如：npx -y some-mcp-server")
+            kv_label.setText("请求头" if http else "环境变量")
         kind.currentIndexChanged.connect(kind_changed)
         if editing:
             kind_changed(kind.currentIndex())
@@ -149,6 +185,9 @@ class ConnectorEditorDialog:
                 return fail(message)
             dialog.accept()
 
+        name_field.editor.returnPressed.connect(submit)
+        endpoint.editor.returnPressed.connect(submit)
+
         dialog.footer.addStretch(1)
         if editing and on_remove is not None:
             def arm_remove():
@@ -167,5 +206,6 @@ class ConnectorEditorDialog:
             remove_button._armed = False
         dialog.add_footer("取消", dialog.reject, "ghost")
         dialog.add_footer("保存", submit, "primary")
+        QTimer.singleShot(0, endpoint.set_focus if editing else name_field.set_focus)
         dialog.exec()
         return dialog

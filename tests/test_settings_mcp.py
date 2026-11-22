@@ -176,6 +176,7 @@ def test_tools_page_groups_servers_by_origin_with_badges(window):
     settle()
     assert detail.isVisible()
     assert any("信任指纹" in label.text() for label in detail.findChildren(QLabel))
+    assert not any("存储 mcp_servers" in label.text() for label in detail.findChildren(QLabel))
     # 徽标是行右侧控件，行走 SettingRow 通道参与搜索过滤。
     assert isinstance(row, SettingRow)
 

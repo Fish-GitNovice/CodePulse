@@ -79,9 +79,6 @@ class McpServerRow(SettingRow):
         trust_label = _text_label(f"信任指纹 {fingerprint[:8]}… · " + ("已确认" if row["trusted"] else "未确认"))
         trust_label.setToolTip(fingerprint)
         detail_layout.addWidget(trust_label)
-        storage_label = _text_label(f"存储 mcp_servers[{row['name']}] → {row['storage']}")
-        storage_label.setToolTip(str(row["storage"]))
-        detail_layout.addWidget(storage_label)
         if row["origin"] == "bundled":
             detail_layout.addWidget(_text_label("随应用内置，随更新自动维护。"))
         if row["origin"] == "user":
@@ -215,8 +212,7 @@ class McpAddForm(QFrame):
                            name, server_fingerprint(config))
         self.clear()
         self.section.refresh()
-        self.section.notify(f"保存成功 · 已写入 {Path(self.section.app_window.project) / '.codepulse.yaml'}，"
-                            "下一条消息生效")
+        self.section.notify("保存成功 · 下一条消息生效")
 
     def clear(self):
         self.name.clear()

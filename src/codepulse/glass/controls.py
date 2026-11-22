@@ -1457,6 +1457,12 @@ def _paint_row_glyph(painter, rect: QRectF, kind: str):
         painter.drawLine(QPointF(cx, top), QPointF(cx - inner.width() * 0.26, top + inner.height() * 0.26))
         painter.drawLine(QPointF(cx, top), QPointF(cx + inner.width() * 0.26, top + inner.height() * 0.26))
         painter.drawLine(QPointF(inner.left(), bottom), QPointF(inner.right(), bottom))
+    elif kind == "add":
+        # 细线加号：用于「添加连接器」等新建动作，与托盘图标统一笔画粗细。
+        cy = inner.center().y()
+        arm = min(inner.width(), inner.height()) * 0.38
+        painter.drawLine(QPointF(cx - arm, cy), QPointF(cx + arm, cy))
+        painter.drawLine(QPointF(cx, cy - arm), QPointF(cx, cy + arm))
     else:
         # 同心圆环（设置）：外环 + 中心实点。
         painter.drawEllipse(inner)
@@ -2193,20 +2199,15 @@ class ConnectorPanel(GlassPopup):
                                on_toggle=entry.get("on_toggle"), on_edit=entry.get("on_edit"))
             self.rows.append(row)
             rows_layout.addWidget(row)
-        if not self.rows and empty_hint:
-            hint = SkillRow("尚未连接任何外部工具", empty_hint, lambda: None, self,
-                            content_width=self._content_width, glyph="import")
-            hint.setEnabled(False)
-            self.rows.append(hint)
-            rows_layout.addWidget(hint)
         rows_layout.addStretch(1)
         self.scroll.setWidget(content)
         layout.addWidget(self.scroll)
 
         self.actions = []
         if add is not None:
-            layout.addSpacing(ui_px(SKILL_ACTION_GAP))
-            self.actions.append(self._action("添加连接器", "import", add))
+            if self.rows:
+                layout.addSpacing(ui_px(SKILL_ACTION_GAP))
+            self.actions.append(self._action("添加连接器", "add", add))
             for row in self.actions:
                 layout.addWidget(row)
         self._sync_heading()
@@ -2226,16 +2227,21 @@ class ConnectorPanel(GlassPopup):
         self._sync_list_height()
 
     def _sync_list_height(self):
-        visible = [row for row in self.rows if not row.isHidden()]
-        heights = [row.height() for row in visible]
-        gap = round(ui_px(CONNECTOR_ROW_GAP))
-        natural = sum(heights) + gap * max(0, len(visible) - 1)
-        floor = min(ui_px(ADD_ROW_HEIGHT), natural) if visible else ui_px(28)
-        cap = max(self._max_list_height, floor)
-        if natural > cap:
-            # 整行窗口：连接器行是单行 38，切一半比技能行更明显。
-            natural = max(_whole_rows_height(heights, gap, cap), floor)
-        self.scroll.setFixedHeight(natural)
+        if not self.rows:
+            self.scroll.setFixedHeight(0)
+            self.scroll.setVisible(False)
+        else:
+            self.scroll.setVisible(True)
+            visible = [row for row in self.rows if not row.isHidden()]
+            heights = [row.height() for row in visible]
+            gap = round(ui_px(CONNECTOR_ROW_GAP))
+            natural = sum(heights) + gap * max(0, len(visible) - 1)
+            floor = min(ui_px(ADD_ROW_HEIGHT), natural) if visible else ui_px(28)
+            cap = max(self._max_list_height, floor)
+            if natural > cap:
+                # 整行窗口：连接器行是单行 38，切一半比技能行更明显。
+                natural = max(_whole_rows_height(heights, gap, cap), floor)
+            self.scroll.setFixedHeight(natural)
         self.layout().activate()
         # 与 SkillPanel 同一本账：卡片高度 = 布局最小值（见那处的说明）。
         self.setFixedHeight(self.layout().minimumSize().height())
@@ -2251,6 +2257,8 @@ class ConnectorPanel(GlassPopup):
 
     def min_card_height(self):
         """再压也要放得下的部分：固定开销 + 两行列表（理由见 SkillPanel 同名方法）。"""
+        if not self.rows:
+            return _list_chrome_height(self)
         return (_list_chrome_height(self) + ui_px(ADD_ROW_HEIGHT) * 2
                 + ui_px(CONNECTOR_ROW_GAP))
 

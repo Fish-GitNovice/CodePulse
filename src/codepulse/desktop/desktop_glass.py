@@ -2616,8 +2616,7 @@ class SilverDesktopApp(SessionHost, TurnRunner, QWidget):
             return ConnectorPanel(
                 self, entries, None, heading="连接器",
                 add=self._add_connector, on_close=self._add_panel_closed,
-                on_resize=self._place_add_panel,
-                empty_hint="暂无连接器，点击下方添加")
+                on_resize=self._place_add_panel)
 
         self._open_add_panel(build, anchor or self.add_button)
 

@@ -761,7 +761,7 @@ class HelpDialog(GlassDialog):
         layout.addLayout(rows)
         layout.addSpacing(16)
 
-        note = QLabel(f"CodePulse {__version__} · 账号数据保存在 {getattr(store, 'root', '本机')}", self)
+        note = QLabel(f"CodePulse {__version__}", self)
         note.setWordWrap(True)
         note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         theme.style_widget(note, "color:@muted; background:transparent; border:none; font-size:12px;")

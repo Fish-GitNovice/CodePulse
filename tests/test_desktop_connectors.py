@@ -309,6 +309,8 @@ def test_panel_empty_state_still_offers_the_add_action(qapp):
     panel = ConnectorPanel(None, [], 420, heading="连接器", add=lambda: added.append(True),
                            empty_hint="外部 MCP 工具服务能给 Agent 补上网页抓取。")
     assert not panel.connector_rows()
+    assert not panel.rows
+    assert panel.scroll.isHidden()
     assert panel.heading.text() == "连接器"
     panel.actions[0].click()
     assert added == [True]
@@ -328,10 +330,17 @@ def test_editor_rejects_a_missing_name_and_then_submits(qapp, tmp_path):
             None, name="", config=None, origin="project",
             storage=tmp_path / ".codepulse.yaml",
             on_submit=lambda name, definition: submitted.append((name, definition)) or None)
+        from codepulse.desktop.theme.desktop_ui import AnimatedComboBox
+
         name_field = dialog.findChild(FormField, "connectorNameField")
+        kind = dialog.findChild(AnimatedComboBox, "connectorKind")
         endpoint = dialog.findChild(FormField, "connectorEndpoint")
         error = dialog.findChild(QLabel, "connectorError")
         save = dialog.findChild(QPushButton, "formPrimary")
+
+        assert dialog.hint_label is None
+        assert not any(".codepulse" in lbl.text() for lbl in dialog.findChildren(QLabel))
+        assert kind is not None and kind.height() == name_field.height()
 
         save.click()
         assert submitted == []
